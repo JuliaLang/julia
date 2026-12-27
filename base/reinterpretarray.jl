@@ -467,7 +467,8 @@ end
 end
 
 function _is_scalar_reinterpret_applicable(T, S)
-    isprimitivetype(S) && isprimitivetype(T) && Core.bitsizeof(T) === Core.bitsizeof(S)
+    # a `Bool` is reinterpreted as the byte that it is stored in
+    isprimitivetype(S) && isprimitivetype(T) && cld(Core.bitsizeof(T), 8) === cld(Core.bitsizeof(S), 8)
 end
 
 @propagate_inbounds function _getindex_ra(a::NonReshapedReinterpretArray{T,N,S}, i1::Int, tailinds::TT) where {T,N,S,TT}
@@ -830,7 +831,8 @@ end
 
 @assume_effects :foldable function has_bit_padding(::Type{T}) where T
     if isprimitivetype(T)
-        return Core.bitsizeof(T) % 8 != 0
+        # the unused bits of a `Bool` are not padding
+        return datatype_haspadding(T) && Core.bitsizeof(T) % 8 != 0
     end
     T isa Union && return any(has_bit_padding, uniontypes(T))
     for i in 1:fieldcount(T)

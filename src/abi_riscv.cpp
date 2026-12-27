@@ -85,8 +85,6 @@ Type *get_llvm_inttype(jl_datatype_t *dt, LLVMContext &ctx) const
 {
     assert(jl_is_primitivetype(dt));
     assert(!is_floattype(dt));
-    if (dt == jl_bool_type)
-        return getInt8Ty(ctx);
     if (dt == jl_int32_type)
         return getInt32Ty(ctx);
     if (dt == jl_int64_type)

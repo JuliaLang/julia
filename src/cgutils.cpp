@@ -260,7 +260,7 @@ static DIType *_julia_type_to_di(jl_codegen_output_t *ctx, jl_debugcache_t &debu
         return ditype;
     const char *tname = jl_symbol_name(jdt->name->name);
     if (jl_is_primitivetype(jt)) {
-        uint64_t SizeInBits = jl_datatype_nbits(jdt);
+        uint64_t SizeInBits = 8 * jl_datatype_size(jdt);
         ditype = dbuilder->createBasicType(tname, SizeInBits, llvm::dwarf::DW_ATE_unsigned);
     }
     else if (jl_is_structtype(jt) && !jl_is_layout_opaque(jdt->layout) && !jl_is_array_type(jdt)) {
