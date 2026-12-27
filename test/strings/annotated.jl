@@ -160,6 +160,16 @@ end
     @test repeat(str1[1], 3) == Base.AnnotatedString("ttt", [(1:3, :label, 5)])
     @test reverse(str1) == Base.AnnotatedString("tset", [(1:4, :label, 5)])
     @test reverse(str2) == Base.AnnotatedString("esac", [(2:3, :label, "oomph")])
+    # an empty region stays empty
+    @test Base.annotations(reverse(Base.AnnotatedString("éa", [(3:2, :a, 1)]))) == [(region=2:1, label=:a, value=1)]
+    @test isempty(only(Base.annotations(reverse(Base.AnnotatedString("aé", [(2:1, :a, 1)])))).region)
+    # the last character of the string or of a region can have several code units
+    @test reverse(Base.AnnotatedString("aéb🍕", [(1:1, :a, 1), (2:3, :é, 2), (2:4, :éb, 3), (1:5, :all, 4)])) ==
+        Base.AnnotatedString("🍕béa", [(8:8, :a, 1), (6:7, :é, 2), (5:7, :éb, 3), (1:8, :all, 4)])
+    let str = Base.annotate!(Base.AnnotatedString("aé"), :a, 1)
+        @test reverse(reverse(str)) == str
+        @test isempty(Base.annotations(Base.annotate!(reverse(str), :a, nothing)))
+    end
 end
 
 @testset "Unicode" begin
