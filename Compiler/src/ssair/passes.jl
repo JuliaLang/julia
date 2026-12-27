@@ -2354,6 +2354,20 @@ function is_legal_bb_drop(_ir::IRCode, bbidx::Int, bb::BasicBlock)
     return true
 end
 
+# Delete the branch at `ssa`, both ways of which lead to the next block. This keeps the error that
+# it throws if the condition is not a `Bool`.
+function delete_noop_branch!(ir::IRCode, ssa::SSAValue)
+    inst = ir[ssa]
+    (; cond) = inst[:stmt]::GotoIfNot
+    if widenconst(argextype(cond, ir)) <: Bool
+        ir[ssa] = nothing
+    else
+        inst[:stmt] = Expr(:call, GlobalRef(Core, :typeassert), cond, GlobalRef(Core, :Bool))
+        inst[:type] = Bool
+    end
+    return nothing
+end
+
 function legalize_bb_drop_pred!(ir::IRCode, bb::BasicBlock, bbidx::Int, bbs::Vector{BasicBlock}, dropped_bbs::Vector{Int})
     (bbidx-1) in bb.preds || return true
     last_fallthrough = bbidx-1
@@ -2374,7 +2388,7 @@ function legalize_bb_drop_pred!(ir::IRCode, bb::BasicBlock, bbidx::Int, bbs::Vec
                 return false
             end
         end
-        ir[last_fallthrough_term_ssa] = nothing
+        delete_noop_branch!(ir, last_fallthrough_term_ssa)
         kill_edge!(bbs, last_fallthrough, terminator.dest)
     elseif isa(terminator, GotoNode)
         return true
@@ -2687,11 +2701,11 @@ function cfg_simplify!(ir::IRCode)
         @assert length(new_bb.succs) <= 2
         length(new_bb.succs) <= 1 && continue
         if new_bb.succs[1] == new_bb.succs[2]
-            old_bb2 = findfirst(x::Int->x==bbidx, bb_rename_pred)::Int
-            terminator = ir[SSAValue(last(bbs[old_bb2].stmts))]
-            @assert terminator[:stmt] isa GotoIfNot
-            # N.B.: The dest will be renamed in process_node! below
-            terminator[:stmt] = GotoNode(terminator[:stmt].dest::Int)
+            # The last of the merged blocks. Blocks that were dropped have the same number in `bb_rename_pred`
+            old_bb2 = follow_map(merged_succ, result_bbs[bbidx])
+            # One of the two ways falls through, so no `GotoNode` is needed
+            @assert new_bb.succs[1] == bbidx + 1
+            delete_noop_branch!(ir, SSAValue(last(bbs[old_bb2].stmts)))
             pop!(new_bb.succs)
             new_succ = cresult_bbs[new_bb.succs[1]]
             for (i, nsp) in enumerate(new_succ.preds)
