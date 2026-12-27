@@ -64,6 +64,14 @@ end
     @test testval("1_000"  , 1000  |> Int64)
     @test testval("+1_000" , 1000  |> Int64)
     @test testval("-1_000" , -1000 |> Int64)
+    # the smallest type that fits is used, whatever the number of digits
+    for T in (Int64, Int128), x in (typemin(T), typemax(T))
+        @test testval(string(x), x)
+    end
+    @test testval(string(big(typemin(Int64)) - 1), Int128(typemin(Int64)) - 1)
+    @test testval(string(big(typemax(Int64)) + 1), Int128(typemax(Int64)) + 1)
+    @test testval(string(big(typemin(Int128)) - 1), big(typemin(Int128)) - 1)
+    @test testval(string(big(typemax(Int128)) + 1), big(typemax(Int128)) + 1)
 
     @test testval("0x6E", 0x6E|> UInt64)
     @test testval("0x8f1e", 0x8f1e|> UInt64)
