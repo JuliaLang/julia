@@ -162,6 +162,20 @@ end
 
 @test merge(NamedTuple(), [:a=>1, :b=>2, :c=>3, :a=>4, :c=>5]) == (a=4, b=2, c=5)
 @test merge((c=0, z=1), [:a=>1, :b=>2, :c=>3, :a=>4, :c=>5]) == (c=5, z=1, a=4, b=2)
+@test merge((a=1,), zip([:b, :a], [2, 3])) === (a=3, b=2)
+@test merge((a=1,), zip([:b, :b], [2, 3])) === (a=1, b=3)
+@test merge((a=1,), zip([:b, :c], [2])) === (a=1, b=2)
+@test merge((a=1,), zip([:b], [2, 3])) === (a=1, b=2)
+@test merge((a=1,), zip([:b, :c], Iterators.repeated(0))) === (a=1, b=0, c=0)
+@test @inferred((x -> merge((a=1,), zip((:b, :c), x)))((2, 3.0))) === (a=1, b=2, c=3.0)
+@test merge((;), zip((:b, :a), (a=1, b=2))) === (b=1, a=2)
+@test merge((;), zip((:b, :b), (1, 2))) === (b=2,)
+let q = [:a, :a, :b, :b]
+    # the keys are only iterated once
+    @test merge((;), zip((popfirst!(q) for _ in 1:2), 1:2)) === (a=2,)
+end
+const names32 = ntuple(i -> Symbol(:k, i), 32)
+@test @inferred((x -> merge((;), zip(names32, x)).k1)(ntuple(identity, 32))) === 1
 
 # https://github.com/JuliaLang/julia/issues/59292
 @test merge((; a = 1), Base.Pairs((; b = 2, c = 3), (:b,))) == (a = 1, b = 2)

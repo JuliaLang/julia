@@ -345,7 +345,19 @@ merge(a::NamedTuple{()}, b::NamedTuple)     = b
 
 merge(a::NamedTuple, b::Iterators.Pairs{<:Any,<:Any,Nothing,<:NamedTuple}) = merge(a, getfield(b, :data))
 
-merge(a::NamedTuple, b::Iterators.Zip{<:Tuple{Any,Any}}) = merge(a, NamedTuple{Tuple(b.is[1])}(b.is[2]))
+# keep this inferable for constant names of any number
+function unique_names(names::Tuple{Vararg{Symbol}})
+    @_total_meta
+    return allunique(names)
+end
+
+function merge(a::NamedTuple, b::Iterators.Zip{<:Tuple{Tuple{Vararg{Symbol}},Any}})
+    ks, vs = b.is
+    if haslength(vs) && length(ks) == length(vs) && unique_names(ks)
+        return merge(a, NamedTuple{ks}(Tuple(vs)))
+    end
+    return invoke(merge, Tuple{NamedTuple, Any}, a, b)
+end
 
 merge(a::NamedTuple, b::NamedTuple, cs::NamedTuple...) = merge(merge(a, b), cs...)
 
