@@ -545,6 +545,33 @@ end
     @test exp2(-(Int128(2)^70) - 1022) === 0.0
 end
 
+@testset "exp Float32 monotonicity on fma hardware" begin
+    if has_fma_Float32()
+        x1, x2 = -2.49968052f-01, -2.49968037f-01
+        y1, y2 = -3.10920179f-02, -3.10920160f-02
+        @test exp(x1) <= exp(x2)
+        @test exp(y1) <= exp(y2)
+    end
+end
+
+@testset "exp2 Float32 monotonicity on fma hardware" begin
+    if has_fma_Float32()
+        x1, x2 = -4.94067281f-01, -4.94067252f-01
+        y1, y2 = -7.51925167f-03, -7.51925120f-03
+        @test exp2(x1) <= exp2(x2)
+        @test exp2(y1) <= exp2(y2)
+    end
+end
+
+@testset "exp10 Float32 monotonicity on fma hardware" begin
+    if has_fma_Float32()
+        x1, x2 = -1.11882947f-01, -1.11882940f-01
+        y1, y2 = 1.75937310f-01, 1.75937325f-01
+        @test exp10(x1) <= exp10(x2)
+        @test exp10(y1) <= exp10(y2)
+    end
+end
+
 @testset "deg2rad/rad2deg" begin
     @testset "$T" for T in (Int, Float16, Float32, Float64, BigFloat)
         @test deg2rad(T(180)) ≈ 1pi
