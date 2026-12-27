@@ -112,3 +112,26 @@ generic_map_tests(asyncmap, asyncmap!)
 run_map_equivalence_tests(asyncmap)
 using Base.Unicode: uppercase
 @test asyncmap(uppercase, "Hello World!") == map(uppercase, "Hello World!")
+
+# worker failure drains remaining workers before throwing
+let r = zeros(Int, 2), started = Base.Event(), gate = Base.Event()
+    @test_throws CapturedException asyncmap!(r, 1:2; ntasks=2) do i
+        if i == 1
+            wait(started)
+            @async (yield(); yield(); notify(gate))
+            error("boom")
+        end
+        notify(started); wait(gate); i
+    end
+    @test r == [0, 2]
+end
+
+# producer failure (throwing iterator) closes channel and drains live workers
+let done = Ref(false), started = Base.Event(), gate = Base.Event()
+    unblock = @async (wait(started); yield(); yield(); notify(gate))
+    @test_throws ErrorException("iter") asyncmap((i == 2 ? error("iter") : i for i in 1:3); ntasks=2) do i
+        notify(started); wait(gate); done[] = true; i
+    end
+    wait(unblock)
+    @test done[]
+end

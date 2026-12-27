@@ -262,20 +262,42 @@ end
 function wait_done(state::AsyncCollectorState)
     close(state.chnl)
 
-    # wait for all tasks to finish
-    foreach(x->(v=fetch(x); isa(v, Exception) && throw(v)), state.worker_tasks)
+    first_err = nothing
+    for t in state.worker_tasks
+        try
+            v = fetch(t; cancel=nothing)
+            if first_err === nothing && v isa Exception
+                first_err = v
+            end
+        catch e
+            if first_err === nothing
+                first_err = e
+            end
+        end
+    end
     empty!(state.worker_tasks)
+    first_err !== nothing && throw(first_err)
+    return nothing
 end
 
 function iterate(itr::AsyncCollector, state::AsyncCollectorState)
-    if itr.nt_check && (length(state.worker_tasks) < itr.ntasks())
-        start_worker_task!(state.worker_tasks, state.exec_func, state.chnl, state.batch_size)
-    end
+    y = try
+        if itr.nt_check
+            nt = itr.ntasks()::Int
+            nt < 0 && throw(ArgumentError(lazy"ntasks function must return a nonnegative integer. ntasks()=$nt"))
+            if length(state.worker_tasks) < nt
+                start_worker_task!(state.worker_tasks, state.exec_func, state.chnl, state.batch_size)
+            end
+        end
 
-    # Get index and mapped function arguments from enumeration iterator.
-    y = !isnothing(state.enum_state) ?
-        iterate(itr.enumerator, state.enum_state) :
-        iterate(itr.enumerator)
+        # Get index and mapped function arguments from enumeration iterator.
+        !isnothing(state.enum_state) ?
+            iterate(itr.enumerator, state.enum_state) :
+            iterate(itr.enumerator)
+    catch
+        wait_done(state)
+        rethrow()
+    end
     if isnothing(y)
         wait_done(state)
         return nothing
@@ -285,10 +307,7 @@ function iterate(itr::AsyncCollector, state::AsyncCollectorState)
         put!(state.chnl, (i, args))
     catch
         # Prefer throwing a worker exception over the put! failure.
-        for t in state.worker_tasks
-            v = fetch(t)
-            isa(v, Exception) && throw(v)
-        end
+        wait_done(state)
         rethrow()
     end
 
