@@ -620,6 +620,9 @@ end
     @test_throws ArgumentError parse(Complex{Int}, "3 + 4.2im")
     @test_throws ArgumentError parse(ComplexF64, "3 β+ 4im")
     @test_throws ArgumentError parse(ComplexF64, "3 + 4αm")
+    for T in (Int, Float64), bad in ("1+2imabc", "2im!", "2im 3", " ")
+        @test_throws ArgumentError parse(Complex{T}, bad)
+    end
 end
 
 @testset "parse and tryparse type inference" begin

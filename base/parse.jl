@@ -305,7 +305,8 @@ function tryparse_internal(::Type{Complex{T}}, s::DenseUTF8String, i::Int, e::In
     end
 
     # find trailing im/i/j
-    iᵢ = something(findprev(in(('m','i','j')), s, e), 0)
+    iᵢ = findprev(!isspace, s, e)::Int # blank strings were handled above
+    s[iᵢ] in ('m','i','j') || (iᵢ = 0)
     if iᵢ > 0 && s[iᵢ] == 'm' # im
         iᵢ = prevind(s, iᵢ)
         if iᵢ < i || s[iᵢ] != 'i'
@@ -315,7 +316,7 @@ function tryparse_internal(::Type{Complex{T}}, s::DenseUTF8String, i::Int, e::In
     end
 
     if i₊ == 0 # purely real or imaginary value
-        if iᵢ > i && !(iᵢ == i+1 && s[i] in ('+','-')) # purely imaginary (not "±inf")
+        if iᵢ > i # purely imaginary
             x = tryparse_internal(T, s, i, prevind(s, iᵢ), raise)
             x === nothing && return nothing
             return Complex{T}(zero(x),x)
