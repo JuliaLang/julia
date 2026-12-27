@@ -4650,7 +4650,10 @@ void jl_init_types(void) JL_GC_DISABLED
 
     jl_bool_type = NULL;
     jl_bool_type = jl_new_primitivetype((jl_value_t*)jl_symbol("Bool"), core,
-                                        jl_any_type, jl_emptysvec, 8);
+                                        jl_any_type, jl_emptysvec, 1);
+    // Unlike in other types, the unused bits have to be zero, so they are not padding
+    static const jl_datatype_layout_t bool_layout = {1, 0, 0, -1, 1, { .isbitsegal=1, .unused_bits=7 }};
+    jl_bool_type->layout = &bool_layout;
     XX(bool);
     jl_false = jl_permbox8(jl_bool_type, jl_bool_tag, 0);
     jl_true  = jl_permbox8(jl_bool_type, jl_bool_tag, 1);

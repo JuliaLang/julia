@@ -215,10 +215,11 @@ primitive type declarations:
 
 ```julia
 primitive type Char 32 end
-primitive type Bool <: Integer 8 end
+primitive type Bool <: Integer 1 end
 ```
-The number after the name indicates how many bits of storage the type requires. Currently,
-only sizes that are multiples of 8 bits are supported.
+The number after the name indicates how many bits a value of the type has. Values are stored in
+whole bytes, so `bitsizeof(Bool)` is 1, but `sizeof(Bool)` is also 1. Widths that are not
+multiples of 8 bits are an expert-only feature.
 The [`Bool`](@ref) declaration shows how a primitive type can be optionally
 declared to be a subtype of some supertype.
 """

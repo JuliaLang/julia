@@ -2579,7 +2579,7 @@ for x in xs5165
 end
 
 # issue #31486
-f31486(x::Bool, y::Bool, z::Bool) = Core.Intrinsics.bitcast(UInt8, Core.Intrinsics.add_int(x, Core.Intrinsics.add_int(y, z)))
+f31486(x::Bool, y::Bool, z::Bool) = Core.Intrinsics.zext_int(UInt8, Core.Intrinsics.add_int(x, Core.Intrinsics.add_int(y, z)))
 @test f31486(false, false, true) == 0x01
 @test f31486(false, true, true) == 0x00
 @test f31486(true, true, true) == 0x01

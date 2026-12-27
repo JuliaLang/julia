@@ -1166,6 +1166,7 @@ function bitstring(x::T) where {T}
     end
     return str
 end
+bitstring(x::Bool) = bitstring(UInt8(x)) # the byte that it is stored in
 
 """
     digits([T<:Integer], n::Integer; base::T = 10, pad::Integer = 1)

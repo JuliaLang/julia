@@ -816,6 +816,12 @@ julia> reinterpret(Tuple{UInt16, UInt8}, (0x01, 0x0203))
 function reinterpret(::Type{Out}, x) where {Out}
     @inline
     if isprimitivetype(Out) && isprimitivetype(typeof(x))
+        # a `Bool` is reinterpreted as the byte that it is stored in
+        if x isa Bool && bitsizeof(Out) == 8
+            return zext_int(Out, x)
+        elseif Out === Bool && bitsizeof(x) == 8
+            return trunc_int(Bool, x)
+        end
         return bitcast(Out, x)
     end
     # only available when Base is fully loaded.
@@ -881,7 +887,7 @@ not a `DataType`. Any other type or object throws an error.
 
 This may differ from `8*sizeof(T)`: `sizeof` rounds the value bytes up to a multiple of the type's
 alignment (see the manual section on primitive types), and the bits past the declared width are
-padding.
+unused. For example, a `Bool` has one bit, but is stored in a byte.
 
 See also [`sizeof`](@ref).
 
