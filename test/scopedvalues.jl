@@ -299,3 +299,22 @@ end
     new = Base.ScopedValues.Scope(nothing)
     @test current_scope_after_setfield(current_task(), new) === new
 end
+
+# Reading a ScopedValue with a default calls a `Fix1` with no arguments. That call must
+# not go through the generic tuple-splitting method of `Fix`, whose inference for an
+# empty tuple reaches `similar(Vector{Union{}}, ...)`: a package method of `similar` for
+# its own element type (which also applies to `Union{}`) then invalidated all code that
+# reads a ScopedValue, every logging macro included.
+@testset "reading a ScopedValue does not depend on `similar`" begin
+    script = """
+        const sv = Base.ScopedValues.ScopedValue(1)
+        readsv() = sv[]
+        logdebug() = @debug "message"
+        readsv(); logdebug()
+        cis = [Base.method_instance(f, ()).cache for f in (readsv, logdebug)]
+        struct El end
+        Base.similar(::Type{Vector{T}}, dims::Tuple{Int}) where {T<:El} = Vector{T}(undef, dims)
+        print(join([ci.max_world == typemax(UInt) for ci in cis], " "))
+        """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $script`) == "true true"
+end

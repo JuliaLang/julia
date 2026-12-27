@@ -203,7 +203,8 @@ cache.
 
 The cache is stored in `cache/v<major>.<minor>/objcache-lmdb1/<target>` in the first depot of
 [`JULIA_DEPOT_PATH`](@ref JULIA_DEPOT_PATH), or in the directory given by
-`JULIA_OBJCACHE_PATH`. It is disabled on network file systems.
+`JULIA_OBJCACHE_PATH`. It is disabled on network and cluster file systems, and on Linux on
+FUSE mounts. `JULIA_OBJCACHE_PATH` can name a directory on a local file system instead.
 
 `JULIA_OBJCACHE_CAPACITY` sets the size in bytes at which the least recently used entries
 start to be removed (512 MiB by default, 32 MiB on 32-bit systems). The file keeps its size
@@ -656,11 +657,12 @@ event listener for just-in-time (JIT) profiling.
     This environment variable only has an effect if Julia was compiled with JIT
     profiling support, using either
     * Intel's [VTune™ Amplifier](https://software.intel.com/en-us/vtune)
-      (`USE_INTEL_JITEVENTS` set to `1` in the build configuration), or
+      (`USE_INTEL_JITEVENTS` set to `1` in the build configuration). This integration is enabled
+      by default on x86-64 Linux.
     * [OProfile](https://oprofile.sourceforge.io/news/) (`USE_OPROFILE_JITEVENTS` set to `1`
       in the build configuration).
     * [Perf](https://perf.wiki.kernel.org) (`USE_PERF_JITEVENTS` set to `1`
-      in the build configuration). This integration is enabled by default.
+      in the build configuration). This integration is enabled by default on Linux.
 
 ### [`ENABLE_GDBLISTENER`](@id ENABLE_GDBLISTENER)
 

@@ -10,17 +10,20 @@ clients is not guaranteed (or MAP_SHARED may not even be supported),
 and lock implementations are frequently broken or unavailable, which
 can corrupt the database or wedge every client of the environment.
 
-Detect well-known network filesystems in mdb_env_open() and refuse to
-open the environment with a new MDB_REMOTE_FS error code.  Detection
-uses statfs(2) f_type magic numbers on Linux, the MNT_LOCAL mount flag
-on macOS and the BSDs, and GetDriveType() on Windows.  Filesystems
-that cannot be identified are presumed to be local.
+Detect well-known network and cluster filesystems in mdb_env_open()
+and refuse to open the environment with a new MDB_REMOTE_FS error
+code.  Detection uses statfs(2) f_type magic numbers on Linux, the
+MNT_LOCAL mount flag on macOS and the BSDs, and GetDriveType() on
+Windows.  On Linux every FUSE mount counts as remote, because the
+magic number does not tell sshfs, ceph-fuse or virtiofs from a local
+FUSE filesystem.  Filesystems that cannot be identified are presumed
+to be local.
 
 Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
 ---
- libraries/liblmdb/lmdb.h |  4 ++-
- libraries/liblmdb/mdb.c  | 72 ++++++++++++++++++++++++++++++++++++++++
- 2 files changed, 75 insertions(+), 1 deletion(-)
+ libraries/liblmdb/lmdb.h |  4 +-
+ libraries/liblmdb/mdb.c  | 85 ++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 88 insertions(+), 1 deletion(-)
 
 diff --git a/libraries/liblmdb/lmdb.h b/libraries/liblmdb/lmdb.h
 index 164caa9..9693f08 100644
@@ -39,7 +42,7 @@ index 164caa9..9693f08 100644
  
  /** @brief Statistics for a database in the environment */
 diff --git a/libraries/liblmdb/mdb.c b/libraries/liblmdb/mdb.c
-index c20786d..cff8140 100644
+index c20786d..c9179ad 100644
 --- a/libraries/liblmdb/mdb.c
 +++ b/libraries/liblmdb/mdb.c
 @@ -1927,6 +1927,7 @@ static char *const mdb_errstr[] = {
@@ -50,7 +53,7 @@ index c20786d..cff8140 100644
  };
  
  char *
-@@ -6249,6 +6250,73 @@ mdb_env_envflags(MDB_env *env)
+@@ -6249,6 +6250,86 @@ mdb_env_envflags(MDB_env *env)
  # error "Persistent DB flags & env flags overlap, but both go in mm_flags"
  #endif
  
@@ -80,7 +83,10 @@ index c20786d..cff8140 100644
 +	return GetDriveTypeW(vol) == DRIVE_REMOTE;
 +#elif defined(__linux__)
 +	/* Linux statfs(2) has no local/remote flag; compare f_type against
-+	 * the known network filesystem magic numbers from statfs(2).
++	 * the magic numbers of the known network and cluster filesystems.
++	 * All of FUSE counts as remote: its network and cluster filesystems
++	 * (sshfs, ceph-fuse, GlusterFS, virtiofs, ...) cannot be told from
++	 * its local ones.
 +	 */
 +	static const unsigned long remote_magics[] = {
 +		0x6969,		/* NFS */
@@ -97,6 +103,16 @@ index c20786d..cff8140 100644
 +		0x01161970,	/* GFS2 */
 +		0x7461636f,	/* OCFS2 */
 +		0x786f4256,	/* VirtualBox shared folders */
++		0xbacbacbc,	/* VMware shared folders */
++		0x7c7c6673,	/* Parallels shared folders */
++		0x47504653,	/* GPFS */
++		0x19830326,	/* BeeGFS */
++		0xaad7aaea,	/* PanFS */
++		0x20030528,	/* OrangeFS */
++		0x013111a8,	/* IBRIX */
++		0xbeefdead,	/* StorNext */
++		0x61636673,	/* ACFS */
++		0x65735546,	/* FUSE */
 +	};
 +	struct statfs st;
 +	unsigned i;
@@ -124,7 +140,7 @@ index c20786d..cff8140 100644
  int ESECT
  mdb_env_open(MDB_env *env, const char *path, unsigned int flags, mdb_mode_t mode)
  {
-@@ -6304,6 +6372,10 @@ mdb_env_open(MDB_env *env, const char *path, unsigned int flags, mdb_mode_t mode
+@@ -6304,6 +6385,10 @@ mdb_env_open(MDB_env *env, const char *path, unsigned int flags, mdb_mode_t mode
  			flags |= MDB_RAWPART | MDB_NOSUBDIR;
  	}
  #endif

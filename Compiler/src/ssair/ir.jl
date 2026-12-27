@@ -46,6 +46,7 @@ block_for_inst(cfg::CFG, inst::Int) = block_for_inst(cfg.index, inst)
 @inline function basic_blocks_starts(stmts::Vector{Any})
     jump_dests = BitSet()
     push!(jump_dests, 1) # function entry point
+    phis_start = 1 # with only φ-nodes and deleted statements (`nothing`) from here to `idx`
     # First go through and compute jump destinations
     for idx in 1:length(stmts)
         stmt = stmts[idx]
@@ -74,11 +75,13 @@ block_for_inst(cfg::CFG, inst::Int) = block_for_inst(cfg.index, inst)
             end
         end
         if isa(stmt, PhiNode)
+            # An edge names the last statement of its block. If that block falls through, nothing
+            # else shows where the block of the φ-node starts.
             for edge in stmt.edges
-                if edge == idx - 1
-                    push!(jump_dests, idx)
-                end
+                phis_start <= edge+1 <= idx && push!(jump_dests, Int(edge)+1)
             end
+        elseif stmt !== nothing
+            phis_start = idx+1
         end
     end
     # and add one more basic block start after the last statement
@@ -406,6 +409,10 @@ struct NewNodeInfo
     # Place the new instruction after this instruction (but in the same BB if this is an implicit terminator)
     attach_after::Bool
 end
+# Sort key giving the order in which new nodes are placed when materialized:
+# by position, with `attach_after` nodes after the statement at that position,
+# and by insertion index `idx` among nodes with the same position.
+new_node_order(info::NewNodeInfo, idx::Int) = (2info.pos + info.attach_after, idx)
 struct NewNodeStream
     stmts::InstructionStream
     info::Vector{NewNodeInfo}
@@ -879,9 +886,8 @@ mutable struct IncrementalCompact
     renamed_new_nodes::Bool
 
     function IncrementalCompact(code::IRCode, cfg_transform::CFGTransformState)
-        # Sort by position with attach after nodes after regular ones
         info = code.new_nodes.info
-        perm = sort!(collect(eachindex(info)); by=i::Int->(2info[i].pos+info[i].attach_after, i))
+        perm = sort!(collect(eachindex(info)); by=i::Int->new_node_order(info[i], i))
         new_len = length(code.stmts) + length(info)
         result = InstructionStream(new_len)
         code.debuginfo.codelocs = result.line
@@ -1026,10 +1032,9 @@ function dominates_ssa(compact::IncrementalCompact, domtree::DomTree, x::AnySSAV
         end
         if x′.id == y′.id
             if xinfo !== nothing && yinfo !== nothing
-                if xinfo.attach_after == yinfo.attach_after
-                    return x.id < y.id
-                end
-                return yinfo.attach_after
+                # Both are `compact.new_new_nodes` entries (`NewSSAValue(-idx)`),
+                # which are placed in `new_node_order` by the next compaction.
+                return new_node_order(xinfo, -x.id) < new_node_order(yinfo, -y.id)
             elseif xinfo !== nothing
                 return !xinfo.attach_after
             elseif yinfo !== nothing
@@ -1799,10 +1804,7 @@ function process_node!(compact::IncrementalCompact, result_idx::Int, inst::Instr
                 compact.ir.cfg.blocks[active_bb], idx) && argextype(values[1], compact) === inst[:type]
             # There's only one predecessor left - just replace it
             v = values[1]
-            @assert !isa(v, NewSSAValue)
-            if isa(v, SSAValue)
-                used_ssas[v.id] -= 1
-            end
+            kill_current_use!(compact, v)
             ssa_rename[idx] = v
         else
             result[result_idx][:stmt] = PhiNode(edges, values)
@@ -2045,19 +2047,15 @@ function iterate_compact(compact::IncrementalCompact)
     if cfg_transforms_enabled && active_bb > 1 && active_bb <= length(bb_rename_succ) && bb_rename_succ[active_bb] <= -1
         # Dead block, so kill the entire block.
         compact.idx = last(bb.stmts)
-        # Pop any remaining insertion nodes
+        # Pop any remaining insertion nodes, also those attached after the last statement
         while compact.new_nodes_idx <= length(compact.perm)
             entry = compact.ir.new_nodes.info[compact.perm[compact.new_nodes_idx]]
-            if !(entry.attach_after ? entry.pos <= compact.idx - 1 : entry.pos <= compact.idx)
-                break
-            end
+            entry.pos <= compact.idx || break
             compact.new_nodes_idx += 1
         end
         while !isempty(compact.pending_perm)
             info = compact.pending_nodes.info[compact.pending_perm[1]];
-            if !(info.attach_after ? info.pos <= compact.idx - 1 : info.pos <= compact.idx)
-                break
-            end
+            info.pos <= compact.idx || break
             heappop!(compact.pending_perm, By(x::Int -> compact.pending_nodes.info[x].pos))
         end
         # Move to next block

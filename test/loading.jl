@@ -3119,6 +3119,34 @@ end
     end
 end
 
+# Precompilation must pick the dependency build that loading picks: the first valid
+# one in depot order, even when a later depot has a newer one.
+@testset "precompile uses the loader's cache order" begin
+    mktempdir() do dir
+        write(joinpath(dir, "Project.toml"), """
+            [deps]
+            Unicode = "4ec0a83e-493e-50e2-b9ac-8f72acf5a8f5"
+            """)
+        script = """
+            id = Base.identify_package("Unicode")
+            newer, _ = Base.compilecache(id)
+            pushfirst!(DEPOT_PATH, mktempdir())
+            preferred, _ = Base.compilecache(id)
+            # backdate the first depot's build
+            file = Base.Filesystem.open(preferred, Base.Filesystem.JL_O_RDWR)
+            Base.Filesystem.futime(file, 1.0, 1.0)
+            close(file)
+            @assert Base.parse_cache_buildid(preferred) != Base.parse_cache_buildid(newer)
+            selected = only(Base.Precompilation.precompilepkgs([id]))
+            using Unicode
+            @assert Base.parse_cache_buildid(selected)[1] == Base.module_build_id(Unicode)
+            """
+        cmd = `$(Base.julia_cmd()) --startup-file=no --pkgimages=no --project=$dir -e $script`
+        @test success(addenv(cmd, "JULIA_DEPOT_PATH" => joinpath(dir, "depot"),
+                                  "JULIA_LOAD_PATH" => Sys.iswindows() ? "@;@stdlib" : "@:@stdlib"))
+    end
+end
+
 @testset "CACHE_FETCH_HOOK" begin
     mktempdir() do dir
         # a minimal package to precompile/load in child processes

@@ -208,7 +208,6 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
                               // canonical (type-tag-derived) spelling of the same
                               // binding (see `jl_varbinding_t.lb_spell`)
     int intersection;         // true iff subtype is being called from intersection
-    int emptiness_only;       // true iff intersection only needs to test for emptiness
     int triangular;           // when intersecting Ref{X} with Ref{<:Y}
     int ignore_lb_required;   // true while checking a variable's declared bound
     int closed_inputs;        // true iff the top-level inputs have no free typevars, so a
@@ -1958,6 +1957,22 @@ static int may_capture_free_var(jl_value_t *t, jl_tvar_t *v, jl_stenv_t *e) JL_N
     return !e->closed_inputs && jl_has_typevar(t, v);
 }
 
+// Replace `var` in the bound `t` by `*val`. If that makes an invalid type, `*val` becomes a new variable.
+static jl_value_t *substitute_bound(jl_value_t *t, jl_tvar_t *var, jl_value_t **val JL_REQUIRE_ROOTED_SLOT,
+                                    jl_varbinding_t *outermost) JL_CANSAFEPOINT
+{
+    jl_value_t *res = NULL;
+    JL_TRY {
+        res = jl_substitute_var(t, var, *val);
+    }
+    JL_CATCH {
+        *val = (jl_value_t*)jl_new_typevar(var->name, *val, *val);
+        push_innervar(outermost, *val);
+        res = jl_substitute_var(t, var, *val);
+    }
+    return res;
+}
+
 static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8_t R, jl_param_pos_t param) JL_CANSAFEPOINT
 {
     u = unalias_unionall(u, e);
@@ -2090,9 +2105,9 @@ static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8
                     push_innervar(outermost, new_tvar);
             }
             if (ub_has_var)
-                btemp->ub = jl_substitute_var(btemp->ub, old_tvar, (jl_value_t*)new_tvar);
+                btemp->ub = substitute_bound(btemp->ub, old_tvar, &new_tvar, outermost);
             if (lb_has_var)
-                btemp->lb = jl_substitute_var(btemp->lb, old_tvar, (jl_value_t*)new_tvar);
+                btemp->lb = substitute_bound(btemp->lb, old_tvar, &new_tvar, outermost);
         }
 
         if (new_tvar && btemp->innervars != NULL) {
@@ -2105,12 +2120,12 @@ static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8
                 JL_GC_PUSH2(&lb, &ub);
                 if (jl_has_typevar(ivar->lb, old_tvar)) {
                     lb = ivar->lb;
-                    lb = jl_substitute_var(lb, old_tvar, (jl_value_t*)new_tvar);
+                    lb = substitute_bound(lb, old_tvar, &new_tvar, outermost);
                     jl_gc_write((jl_value_t*)ivar, ivar->lb, jl_value_t, lb);
                 }
                 if (jl_has_typevar(ivar->ub, old_tvar)) {
                     ub = ivar->ub;
-                    ub = jl_substitute_var(ub, old_tvar, (jl_value_t*)new_tvar);
+                    ub = substitute_bound(ub, old_tvar, &new_tvar, outermost);
                     jl_gc_write((jl_value_t*)ivar, ivar->ub, jl_value_t, ub);
                 }
                 JL_GC_POP();
@@ -3637,7 +3652,6 @@ static void init_stenv(jl_stenv_t *e, jl_value_t **env, int envsz)
     e->spell_channel = BOUND_EGAL;
     e->value_descent = 0;
     e->intersection = 0;
-    e->emptiness_only = 0;
     e->triangular = 0;
     e->ignore_lb_required = 0;
     e->closed_inputs = 0;
@@ -4383,7 +4397,7 @@ JL_DLLEXPORT int jl_isa(jl_value_t *x, jl_value_t *t)
 
 static jl_value_t *intersect(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param) JL_CANSAFEPOINT;
 
-static jl_value_t *intersect_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAFEPOINT;
+static jl_value_t *intersect_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, int emptiness_only) JL_CANSAFEPOINT;
 
 // intersect in nested union environment, similar to subtype_ccheck
 static jl_value_t *intersect_aside(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, int depth)
@@ -4424,7 +4438,7 @@ static jl_value_t *intersect_aside(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, 
     jl_saved_unionstate_t oldRunions; push_unionstate(&oldRunions, &e->Runions);
     int savedepth = e->invdepth;
     e->invdepth = depth;
-    jl_value_t *res = intersect_all(x, y, e);
+    jl_value_t *res = intersect_all(x, y, e, 0);
     e->invdepth = savedepth;
     pop_unionstate(&e->Runions, &oldRunions);
     if (bbprev) e->vars->prev = bbprev;
@@ -4446,8 +4460,8 @@ static jl_value_t *intersect_union(jl_value_t *x, jl_uniontype_t *u, jl_stenv_t 
             e->vars = NULL;
         }
         jl_saved_unionstate_t oldRunions; push_unionstate(&oldRunions, &e->Runions);
-        a = R ? intersect_all(x, u->a, e) : intersect_all(u->a, x, e);
-        b = R ? intersect_all(x, u->b, e) : intersect_all(u->b, x, e);
+        a = R ? intersect_all(x, u->a, e, 0) : intersect_all(u->a, x, e, 0);
+        b = R ? intersect_all(x, u->b, e, 0) : intersect_all(u->b, x, e, 0);
         pop_unionstate(&e->Runions, &oldRunions);
         if (vars) e->vars = vars;
         jl_value_t *i = simple_join(a,b);
@@ -6524,7 +6538,7 @@ static int merge_env(jl_stenv_t *e, jl_savedenv_t *me, jl_savedenv_t *se, int co
     return count + 1;
 }
 
-static jl_value_t *intersect_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e)
+static jl_value_t *intersect_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, int emptiness_only)
 {
     e->Runions.depth = 0;
     e->Runions.more = 0;
@@ -6540,12 +6554,12 @@ static jl_value_t *intersect_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e)
     if (is[0] == jl_bottom_type) {
         restore_env(e, &se, 1);
     }
-    else if (!e->emptiness_only && has_next_union_state(e, 1)) {
+    else if (!emptiness_only && has_next_union_state(e, 1)) {
         niter = merge_env(e, &me, &se, niter);
         restore_env(e, &se, 1);
     }
     while (next_union_state(e, 1)) {
-        if (e->emptiness_only && is[0] != jl_bottom_type)
+        if (emptiness_only && is[0] != jl_bottom_type)
             break;
         e->Runions.depth = 0;
         e->Runions.more = 0;
@@ -6554,7 +6568,7 @@ static jl_value_t *intersect_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e)
         if (is[1] == jl_bottom_type) {
             restore_env(e, &se, 1);
         }
-        else if (niter > 0 || (!e->emptiness_only && has_next_union_state(e, 1))) {
+        else if (niter > 0 || (!emptiness_only && has_next_union_state(e, 1))) {
             niter = merge_env(e, &me, &se, niter);
             restore_env(e, &se, 1);
         }
@@ -6606,11 +6620,10 @@ static jl_value_t *intersect_types(jl_value_t *x, jl_value_t *y, int emptiness_o
     }
     init_stenv(&e, NULL, 0);
     e.intersection = 1;
-    e.emptiness_only = emptiness_only;
     e.closed_inputs = -1;
     e.inputs[0] = x;
     e.inputs[1] = y;
-    jl_value_t *ans = intersect_all(x, y, &e);
+    jl_value_t *ans = intersect_all(x, y, &e, emptiness_only);
     free_stenv(&e);
     return ans;
 }
@@ -6798,7 +6811,7 @@ jl_value_t *jl_type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t *
         if (szb)
             memset(env, 0, szb*sizeof(void*));
         e.envsz = szb;
-        *ans = intersect_all(a, b, &e);
+        *ans = intersect_all(a, b, &e, 0);
         free_stenv(&e);
         if (*ans == jl_bottom_type) goto bot;
         // TODO: code dealing with method signatures is not able to handle unions, so if

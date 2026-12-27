@@ -1849,3 +1849,31 @@ if threadpoolsize(:default) > 1
         @test (@atomic c.x) == 1
     end
 end
+
+# Threads that create opaque closures with the same signature share a wrapper, and must wait for the
+# thread that compiles it
+@testset "concurrent opaque closure construction" begin
+    @noinline call_oc(oc, x, y) = oc(x, x, y)
+    for k in 1:10
+        name = gensym(:OCArg)
+        @eval mutable struct $name; x::Int; end
+        T = @eval $name # a new type, so that the wrapper is not compiled yet
+        ir = first(only(Base.code_ircode((a, b, c) -> c, (T, T, T))))
+        ir.argtypes[1] = Tuple{}
+        ocs = Vector{Any}(undef, 4 * nthreads())
+        started = Atomic{Int}(0)
+        @threads :static for t in 1:nthreads()
+            atomic_add!(started, 1)
+            while started[] < nthreads()
+                GC.safepoint()
+            end
+            for i in t:nthreads():length(ocs)
+                ocs[i] = Core.OpaqueClosure(ir)
+            end
+        end
+        @test all(ocs) do oc
+            y = invokelatest(T, k)
+            invokelatest(call_oc, oc, y, y) === y
+        end
+    end
+end

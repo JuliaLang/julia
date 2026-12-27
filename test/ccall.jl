@@ -2351,6 +2351,18 @@ end
     @test all(m -> foreign_ids(Base.uncompressed_ir(m).code) == [(m, 1), (m, 2)], methods(loop_foreign_calls))
 end
 
+for (T, f) in ((Signed, identity), (Unsigned, ~)) # both methods are defined from the same lowered `CodeInfo`
+    global loop_cfunction_callee = f
+    global loop_cfunction(x::S) where {S<:T} =
+        ccall(@cfunction(loop_cfunction_callee, Ref{S}, (Ref{S},)), Ref{S}, (Ref{S},), x)
+    global loop_cfunction_opaque(x::T) =
+        (Base.Experimental.@opaque y -> ccall(@cfunction(loop_cfunction_callee, Int, (Int,)), Int, (Int,), y))(x)
+end
+@testset "cfunction in methods with the same lowered code" begin
+    @test (loop_cfunction(1), loop_cfunction(0x01)) === (1, ~0x01)
+    @test (loop_cfunction_opaque(1), loop_cfunction_opaque(0x01)) === (1, ~1)
+end
+
 # Explicit IDs from copied IR are preserved and validated at method definition.
 id_ccall_expr(meta) = Expr(:foreigncall, Expr(:tuple, QuoteNode(:jl_object_id)), UInt, Core.svec(Any), 0, QuoteNode(meta), 1)
 id_cglobal_expr(id) = Expr(:foreignglobal, Expr(:tuple, QuoteNode(:jl_n_threads)), QuoteNode(id))
@@ -2549,4 +2561,20 @@ Base.@ccallable "ccallable_default_name" l()::Cint = Cint(6)
 Base.@ccallable ccallable_default_name()::Cint = Cint(7)
 @test_throws Base.Compiler.CCallableConflict Base.Compiler.enqueue_specializations!(
     false, Any[only(methods(l)), only(methods(ccallable_default_name))], Any[])
+end
+
+struct LargeVarargResult
+    a::Float64
+    b::Int64
+    pad::NTuple{6,Int64}
+end
+vararg_sret() = @ccall libccalltest.test_va_sret(1.5::Cdouble; 2::Cint)::LargeVarargResult
+@testset "variadic ccall with an indirect result" begin
+    r = vararg_sret()
+    @test (r.a, r.b) == (1.5, 2)
+    # these C ABIs return a 64-byte aggregate through a hidden result pointer
+    if Sys.ARCH in (:x86_64, :i686, :aarch64, :armv7l, :riscv64, :powerpc64le)
+        ir = sprint(io -> code_llvm(io, vararg_sret, (); raw=true, optimize=false))
+        @test occursin(r"call void \(ptr, double, \.\.\.\)", ir)
+    end
 end

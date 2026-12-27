@@ -668,6 +668,28 @@ end
 
 struct GhostStruct end
 @test unsafe_load(Ptr{GhostStruct}(rand(Int))) === GhostStruct()
+mutable struct EmptyMutable end
+let load_atomic(p) = unsafe_load(p, :sequentially_consistent)
+    @test load_atomic(Ptr{EmptyMutable}(0)) isa EmptyMutable
+end
+
+# `Ptr{Type{Union{}}}` is the same type as `Ptr{typeof(Union{})}`. Test the intrinsics in
+# compiled code and, if the type isn't known, in the runtime.
+for TT in (Ptr{Type{Union{}}}, Ptr)
+    (function (r, x)
+        p = r[]
+        T = Type{Union{}}
+        @test Core.Intrinsics.pointerref(p, 1, 1) === x
+        @test Core.Intrinsics.pointerset(p, x, 1, 1) === p
+        @test_throws TypeError Core.Intrinsics.pointerset(p, nothing, 1, 1)
+        @test Core.Intrinsics.atomic_pointerref(p, :sequentially_consistent) === x
+        @test Core.Intrinsics.atomic_pointerset(p, x, :sequentially_consistent) === p
+        @test Core.Intrinsics.atomic_pointerswap(p, x, :sequentially_consistent) === x
+        @test Core.Intrinsics.atomic_pointermodify(p, Returns(x), nothing, :sequentially_consistent) === Pair{T,T}(x, x)
+        @test Core.Intrinsics.atomic_pointerreplace(p, x, x, :sequentially_consistent, :sequentially_consistent) === ReplaceType{T}((x, true))
+        @test Core.Intrinsics.atomic_pointerreplace(p, nothing, x, :sequentially_consistent, :sequentially_consistent) === ReplaceType{T}((x, false))
+    end)(Ref{TT}(Ptr{Type{Union{}}}(0)), Union{})
+end
 
 # macro to verify and compare the compiled output of an intrinsic with its runtime version
 macro test_intrinsic(intr, args...)

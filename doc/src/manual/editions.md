@@ -104,10 +104,14 @@ or lower.
 
 ### 1.14
 
-The only changes in edition 1.14 are parsing changes.
+Most changes in edition 1.14 are parsing changes.
 
 - The `typegroup` form is now supported
 - Labeled and value-carrying `break` and `continue` are now supported
 - Wrapping arithmetic operators (e.g. `+%`) are now supported
 - Space-separated macrocall arguments may now span multiple lines when the
   macrocall is wrapped with parentheses
+- If a module imports a name explicitly (as in `import A: x` or `using A: x`) and
+  then imports it back from another module that got it from there, for example
+  from its own submodule, these imports form a cycle. The name is undefined, and
+  there is a warning. In edition 1.13, the module still gets the name from `A`.

@@ -250,7 +250,8 @@ void ObjCache::initDB()
         // These are expected conditions, not errors: record them so the
         // REPL banner can explain why the cache is disabled.
         if (Err == MDB_REMOTE_FS)
-            DisabledNotice = "the cache directory is on a network filesystem";
+            DisabledNotice = "the cache directory is on a network, cluster or FUSE "
+                             "filesystem (JULIA_OBJCACHE_PATH can name a local directory)";
         else if (Err == MDB_PIDNS_MISMATCH)
             DisabledNotice = "it is in use by a process in a different pid namespace";
         // The data file was written by another LMDB version, or the lock region
@@ -744,7 +745,7 @@ void ObjCache::shutdown()
             if (Elapsed < milliseconds(1))
                 std::this_thread::yield();
             else
-                std::this_thread::sleep_for(milliseconds(1));
+                uv_sleep(1);
         }
         if (WriterExited.load(memory_order_acquire)) {
             uv_thread_join(&WriterThread);

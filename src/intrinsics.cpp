@@ -853,7 +853,7 @@ static jl_cgval_t emit_pointerref(jl_codectx_t &ctx, ArrayRef<jl_cgval_t> argv) 
     jl_value_t *aty = e.typ;
     if (!jl_is_cpointer_type(aty))
         return emit_runtime_pointerref(ctx, argv);
-    jl_value_t *ety = jl_tparam0(aty);
+    jl_value_t *ety = normalize_typeofbottom_layout_alias(jl_tparam0(aty));
     if (jl_is_typevar(ety))
         return emit_runtime_pointerref(ctx, argv);
     if (!is_valid_intrinsic_elptr(ety)) {
@@ -930,7 +930,7 @@ static jl_cgval_t emit_pointerset(jl_codectx_t &ctx, ArrayRef<jl_cgval_t> argv) 
     jl_value_t *aty = e.typ;
     if (!jl_is_cpointer_type(aty))
         return emit_runtime_pointerset(ctx, argv);
-    jl_value_t *ety = jl_tparam0(aty);
+    jl_value_t *ety = normalize_typeofbottom_layout_alias(jl_tparam0(aty));
     if (jl_is_typevar(ety))
         return emit_runtime_pointerset(ctx, argv);
     if (align.constant == NULL || !jl_is_long(align.constant))
@@ -1044,7 +1044,7 @@ static jl_cgval_t emit_atomic_pointerref(jl_codectx_t &ctx, ArrayRef<jl_cgval_t>
     jl_value_t *aty = e.typ;
     if (!jl_is_cpointer_type(aty) || !ord.constant || !jl_is_symbol(ord.constant))
         return emit_runtime_call(ctx, atomic_pointerref, argv, 2);
-    jl_value_t *ety = jl_tparam0(aty);
+    jl_value_t *ety = normalize_typeofbottom_layout_alias(jl_tparam0(aty));
     if (jl_is_typevar(ety))
         return emit_runtime_call(ctx, atomic_pointerref, argv, 2);
     enum jl_memory_order order = jl_get_atomic_order((jl_sym_t*)ord.constant, true, false);
@@ -1079,6 +1079,11 @@ static jl_cgval_t emit_atomic_pointerref(jl_codectx_t &ctx, ArrayRef<jl_cgval_t>
         assert(jl_is_datatype(ety));
         Value *strct = emit_allocobj(ctx, (jl_datatype_t*)ety, true);
         setName(ctx.emission_context, strct, "atomic_pointerref_box");
+        if (nb == 0) { // there is nothing to load
+            if (order > jl_memory_order_monotonic)
+                ctx.builder.CreateFence(llvm_order);
+            return mark_julia_type(ctx, strct, true, ety);
+        }
         Value *thePtr = emit_unbox(ctx, getPointerTy(ctx.builder.getContext()), e);
         Type *loadT = Type::getIntNTy(ctx.builder.getContext(), nb * 8);
         LoadInst *load = ctx.builder.CreateAlignedLoad(loadT, thePtr, Align(nb));
@@ -1141,7 +1146,7 @@ static bool emit_atomic_pointerop(jl_codectx_t &ctx, jl_cgval_t *ret, intrinsic 
         if (!failord.constant || !jl_is_symbol(failord.constant))
             return false;
     }
-    jl_value_t *ety = jl_tparam0(aty);
+    jl_value_t *ety = normalize_typeofbottom_layout_alias(jl_tparam0(aty));
     if (jl_is_typevar(ety))
         return false;
     enum jl_memory_order order = jl_get_atomic_order((jl_sym_t*)ord.constant, op != StoreKind::Set, true);
@@ -1287,13 +1292,15 @@ static jl_cgval_t emit_ifelse(jl_codectx_t &ctx, jl_cgval_t c, jl_cgval_t x, jl_
    if (t1 != t2) {
         // if they aren't the same type, use the expr type
         // to instantiate a union-split optimization
-        x = update_julia_type(ctx, x, rt_hint);
-        y = update_julia_type(ctx, y, rt_hint);
+        x = update_julia_type(ctx, x, rt_hint, true);
+        y = update_julia_type(ctx, y, rt_hint, true);
         t1 = x.typ;
         t2 = y.typ;
-        if (t1 == jl_bottom_type)
+        // the condition may exclude the type of one of the values from rt_hint:
+        // that value is never selected, so use the other one
+        if (t1 == jl_bottom_type || (jl_is_concrete_type(t1) && !jl_subtype(t1, rt_hint)))
             return y;
-        if (t2 == jl_bottom_type)
+        if (t2 == jl_bottom_type || (jl_is_concrete_type(t2) && !jl_subtype(t2, rt_hint)))
             return x;
         if (t1 != t2 && jl_is_uniontype(rt_hint) && is_uniontype_anyunboxed(rt_hint)) {
             x = convert_julia_type_to_union(ctx, x, rt_hint, false);
@@ -1335,15 +1342,14 @@ static jl_cgval_t emit_ifelse(jl_codectx_t &ctx, jl_cgval_t c, jl_cgval_t x, jl_
             Value *y_vboxed = y.Vboxed;
             Value *x_ptr = NULL;
             Value *y_ptr = NULL;
-            if (!x.isghost && x.constant) {
+            // n.b. LLVM can fold loads from the `data_pointer` of a constant without references, but not from its box
+            if (!x.isghost && x.constant && x.inline_roots.empty()) {
                 x_ptr = data_pointer(ctx, x);
-                x_vboxed = boxed(ctx, x);
             } else if (!x.isghost && x.V != NULL) {
                 x_ptr = maybe_decay_tracked(ctx, x.V);
             }
-            if (!y.isghost && y.constant) {
+            if (!y.isghost && y.constant && y.inline_roots.empty()) {
                 y_ptr = data_pointer(ctx, y);
-                y_vboxed = boxed(ctx, y);
             } else if (!y.isghost && y.V != NULL) {
                 y_ptr = maybe_decay_tracked(ctx, y.V);
             }
@@ -1387,40 +1393,29 @@ static jl_cgval_t emit_ifelse(jl_codectx_t &ctx, jl_cgval_t c, jl_cgval_t x, jl_
                 }
             }
             Value *tindex;
-            if (!x_tindex && x.constant) {
-                x_tindex = ConstantInt::get(getInt8Ty(ctx.builder.getContext()), get_box_tindex((jl_datatype_t*)jl_typeof(x.constant), t1));
-            }
-            if (!y_tindex && y.constant) {
-                y_tindex = ConstantInt::get(getInt8Ty(ctx.builder.getContext()), get_box_tindex((jl_datatype_t*)jl_typeof(y.constant), t1));
-            }
             if (x_tindex && y_tindex) {
                 tindex = ctx.builder.CreateSelect(isfalse, y_tindex, x_tindex);
             }
             else {
-                PHINode *ret = PHINode::Create(getInt8Ty(ctx.builder.getContext()), 2);
-                BasicBlock *post = BasicBlock::Create(ctx.builder.getContext(), "post", ctx.f);
-                BasicBlock *compute = BasicBlock::Create(ctx.builder.getContext(), "compute_tindex", ctx.f);
-                // compute tindex if we select the previously-boxed value
-                if (x_tindex) {
-                    assert(y.isboxed && y.V);
-                    ctx.builder.CreateCondBr(isfalse, compute, post);
-                    ret->addIncoming(x_tindex, ctx.builder.GetInsertBlock());
-                    ctx.builder.SetInsertPoint(compute);
-                    tindex = compute_tindex_unboxed(ctx, y, t1);
-                }
-                else {
-                    assert(x.isboxed);
-                    ctx.builder.CreateCondBr(isfalse, post, compute);
-                    ret->addIncoming(y_tindex, ctx.builder.GetInsertBlock());
-                    ctx.builder.SetInsertPoint(compute);
-                    tindex = compute_tindex_unboxed(ctx, x, t1);
-                }
-                compute = ctx.builder.GetInsertBlock(); // could have changed
-                ctx.builder.CreateBr(post);
-                ret->addIncoming(tindex, compute);
-                ctx.builder.SetInsertPoint(post);
-                ctx.builder.Insert(ret);
-                tindex = ret;
+                // one value is only a box: if it is selected, compute its tindex and load its roots
+                const jl_cgval_t &box = x_tindex ? y : x;
+                assert(box.isboxed && box.V);
+                bool allunbox;
+                size_t nbytes, align, min_align, union_roots;
+                union_alloca_type((jl_uniontype_t*)t1, allunbox, nbytes, align, min_align, union_roots);
+                assert(nroots <= union_roots);
+                ifelse_roots.resize(union_roots, Vnull);
+                ifelse_roots.push_back(x_tindex ? x_tindex : y_tindex);
+                Value *isbox = x_tindex ? isfalse : ctx.builder.CreateNot(isfalse);
+                emit_guarded_test(ctx, isbox, ifelse_roots, [&] () JL_CANSAFEPOINT {
+                    jl_cgval_t split = convert_julia_type_to_union(ctx, box, t1, false);
+                    SmallVector<Value *, 0> split_roots(union_roots, Vnull);
+                    for (size_t i = 0; i < split.inline_roots.size(); i++)
+                        split_roots[i] = split.inline_roots.get(ctx, i);
+                    split_roots.push_back(split.TIndex);
+                    return split_roots;
+                });
+                tindex = ifelse_roots.pop_back_val();
                 setName(ctx.emission_context, tindex, "ifelse_tindex");
             }
             jl_cgval_t ret = mark_julia_slot(ifelse_result, t1, tindex, ifelse_ai, jl_gc_roots_t(std::move(ifelse_roots)));

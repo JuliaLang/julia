@@ -1853,3 +1853,10 @@ end
     @test_throws ErrorException("too many parameters for type `Array`: expected 2, got 4") Array{1,2,3,4}
     @test_throws ErrorException("too many parameters for type `BitArray`: expected 1, got 2") BitArray{1,2}
 end
+
+@testset "showerror_nostdio prints the message literally" begin
+    code = """Base.showerror_nostdio(ErrorException("boom"), "100%% full")"""
+    err = IOBuffer()
+    run(pipeline(`$(Base.julia_cmd()) --startup-file=no -e $code`; stderr=err))
+    @test occursin("100%% full:", String(take!(err)))
+end

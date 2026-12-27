@@ -100,8 +100,8 @@ function Base.getproperty(c::Completion, name::Symbol)
         return getfield(c, :field)::Symbol
     elseif name === :method
         return getfield(c, :method)::Method
-    elseif name === :bslash
-        return getfield(c, :bslash)::String
+    elseif name === :bslash # `BslashCompletion` field renamed to `completion`
+        return getfield(c, :completion)::String
     elseif name === :text
         return getfield(c, :text)::String
     elseif name === :key
@@ -121,6 +121,7 @@ _completion_text(c::PackageCompletion) = c.package
 _completion_text(c::PropertyCompletion) = sprint(Base.show_sym, c.property)
 _completion_text(c::FieldCompletion) = sprint(Base.show_sym, c.field)
 _completion_text(c::MethodCompletion) = repr(c.method)
+_completion_text(c::BslashCompletion) = c.completion
 _completion_text(c::ShellCompletion) = c.text
 _completion_text(c::DictCompletion) = c.key
 _completion_text(c::KeywordArgumentCompletion) = c.kwarg*'='
@@ -660,6 +661,22 @@ function CC.const_prop_argument_heuristic(interp::REPLInterpreter, arginfo::CC.A
     return @invoke CC.const_prop_argument_heuristic(interp::CC.AbstractInterpreter, arginfo::CC.ArgInfo, sv::CC.InferenceState)
 end
 
+# Mutable constants are read as they are now, without the effects of earlier statements (e.g.
+# `unlock` sees a lock that isn't held), so don't trust them to prove that a call never returns.
+function CC.abstract_call_method_with_const_args(interp::REPLInterpreter,
+        result::CC.MethodCallResult, @nospecialize(f), arginfo::CC.ArgInfo, si::CC.StmtInfo,
+        match::Core.MethodMatch, sv::CC.InferenceState,
+        invokecall::Union{Nothing,CC.InvokeCall}=nothing)
+    ret = @invoke CC.abstract_call_method_with_const_args(interp::CC.AbstractInterpreter,
+        result::CC.MethodCallResult, f::Any, arginfo::CC.ArgInfo, si::CC.StmtInfo,
+        match::Core.MethodMatch, sv::CC.InferenceState,
+        invokecall::Union{Nothing,CC.InvokeCall})
+    if ret !== nothing && ret.rt === Union{} && result.rt !== Union{}
+        return nothing
+    end
+    return ret
+end
+
 # Perform some post-hoc mutation on lowered code, as expected by some abstract interpretation
 # routines, especially for `:foreigncall` and `:cglobal`.
 function resolve_toplevel_symbols!(src::Core.CodeInfo, mod::Module)
@@ -668,7 +685,7 @@ function resolve_toplevel_symbols!(src::Core.CodeInfo, mod::Module)
         #=jl_module_t *m=# mod::Any,
         #=jl_svec_t *sparam_vals=# Core.svec()::Any,
         #=jl_value_t *binding_edge=# C_NULL::Ptr{Cvoid},
-        #=int binding_effects=# 0::Int)::Cvoid
+        #=int binding_effects=# 0::Cint)::Cvoid
     return src
 end
 

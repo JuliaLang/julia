@@ -833,3 +833,50 @@ using REPL.REPLCompletions: completions
     Compiler.typeinf_ext_toplevel(interp, mi, Compiler.SOURCE_MODE_NOT_REQUIRED)
     true
 end
+
+# `get_inference_world` returns a `UInt`; asserting that avoids dynamic dispatch through
+# `WorldRange(::UnitRange)` -> `first(::UnitRange)` -> `convert` when `interp` is abstract
+# and packages have defined additional `AbstractInterpreter`s.
+for Interp in (:WorldAgeInterp1, :WorldAgeInterp2, :WorldAgeInterp3, :WorldAgeInterp4)
+    @eval struct $Interp <: Compiler.AbstractInterpreter
+        world::UInt
+    end
+    @eval Compiler.get_inference_world(interp::$Interp) = interp.world
+    @eval Compiler.cache_owner(::$Interp) = nothing
+end
+let
+    function has_call(src::Core.CodeInfo, target; include_invoke::Bool=false)
+        gr = GlobalRef(Compiler, nameof(target))
+        base_gr = GlobalRef(Base, nameof(target))
+        return any(src.code) do stmt
+            if Meta.isexpr(stmt, :call)
+                return stmt.args[1] === gr || stmt.args[1] === base_gr || stmt.args[1] === target
+            elseif include_invoke && Meta.isexpr(stmt, :invoke)
+                return stmt.args[2] === gr || stmt.args[2] === base_gr || stmt.args[2] === target
+            end
+            return false
+        end
+    end
+    typed = code_typed(Compiler.code_cache, (Compiler.AbstractInterpreter,))
+    @test !isempty(typed)
+    for (src, _) in typed
+        @test !has_call(src, Compiler.WorldRange)
+        @test !has_call(src, Compiler.InternalCodeCache)
+    end
+    typed = code_typed(Compiler.method_table, (Compiler.AbstractInterpreter,))
+    @test !isempty(typed)
+    for (src, _) in typed
+        @test !has_call(src, Compiler.InternalMethodTable)
+    end
+    typed = code_typed(Compiler.typeinf_ext, (Compiler.AbstractInterpreter, Core.MethodInstance, UInt8))
+    @test !isempty(typed)
+    for (src, _) in typed
+        @test !has_call(src, Compiler.WorldRange)
+    end
+    @test Compiler.WorldRange(UInt(1):UInt(5)) === Compiler.WorldRange(UInt(1), UInt(5))
+    @test Compiler.WorldRange(1:5) === Compiler.WorldRange(UInt(1), UInt(5))
+    @test Compiler.WorldRange(5:3) === Compiler.WorldRange(UInt(5), UInt(4))
+    src = only(code_typed(Compiler.WorldRange, (UnitRange,)))[1]
+    @test !has_call(src, first; include_invoke=true)
+    @test !has_call(src, last; include_invoke=true)
+end

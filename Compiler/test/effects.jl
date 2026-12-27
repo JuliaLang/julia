@@ -16,6 +16,41 @@ end
     nothing
 end
 
+# Splatting an `Array` or `Memory` reads its elements: an `#undef` element throws
+# `UndefRefError`, and the result depends on the current contents
+splat_any(xs...) = xs
+splat_one(x) = x
+for T in (Vector{Any}, Memory{Any}, Vector{Vector{Float64}}, Vector{Union{}},
+          Vector{Some{Any}}, # stored inline, but with a pointer that can be `#undef`
+          AtomicMemory{Union{Int,Nothing}}, GenericMemory{K,Union{Int,Nothing}} where K)
+    @test !Compiler.is_nothrow(Base.infer_effects(a -> splat_any(a...), (T,)))
+end
+for T in (Vector{Int}, Memory{Int}, AtomicMemory{Int}, Vector{Union{Int,Nothing}})
+    @test Compiler.is_nothrow(Base.infer_effects(a -> splat_any(a...), (T,)))
+    @test !Compiler.is_consistent(Base.infer_effects(a -> splat_any(a...), (T,)))
+end
+@test UndefRefError <: Base.infer_exception_type(a -> splat_one(a...), (Vector{Vector{Float64}},))
+splat_undef_unused() = (splat_any(Vector{Any}(undef, 1)...); nothing)
+@test !fully_eliminated(splat_undef_unused, ())
+@test_throws UndefRefError splat_undef_unused()
+const SPLAT_GLOBAL = Any[1]
+@test !Compiler.is_consistent(Base.infer_effects(() -> splat_one(SPLAT_GLOBAL...), ()))
+
+# `memoryrefget` throws `UndefRefError` for an `#undef` element: atomic memory boxes isbits
+# unions, so they can be `#undef` there
+for (T, order) in ((MemoryRef{Any}, :not_atomic), (MemoryRef{Some{Any}}, :not_atomic),
+                   (Core.AtomicMemoryRef{Any}, :monotonic),
+                   (Core.AtomicMemoryRef{Union{Int,Nothing}}, :monotonic))
+    argtypes = Any[T, Core.Const(order), Core.Const(false)]
+    @test !Compiler.builtin_nothrow(Compiler.fallback_lattice, Core.memoryrefget, argtypes, Any)
+end
+for (T, order) in ((MemoryRef{Int}, :not_atomic), (MemoryRef{Union{Int,Nothing}}, :not_atomic),
+                   (Core.AtomicMemoryRef{Int}, :monotonic))
+    argtypes = Any[T, Core.Const(order), Core.Const(false)]
+    @test Compiler.builtin_nothrow(Compiler.fallback_lattice, Core.memoryrefget, argtypes, Any)
+end
+@test UndefRefError <: Base.infer_exception_type(m -> m[1], (AtomicMemory{Union{Int,Nothing}},))
+
 # Test that effect modeling for return_type doesn't incorrectly pick
 # up the effects of the function being analyzed
 f_throws() = error()
@@ -1096,6 +1131,39 @@ end
 @eval new_typeeq_rep(T::Type{NewTypeEqRep{Int}}, x::Int) = ($(Expr(:new, :T, :x)); nothing)
 @eval splatnew_typeeq_rep(T::Type{NewTypeEqRep{Int}}, x::Int) = ($(Expr(:splatnew, :T, :((x,)))); nothing)
 @eval splatnew_const_typeeq_rep(T::Type{NewTypeEqRep{Int}}) = ($(Expr(:splatnew, :T, :((1,)))); nothing)
+# `Tuple` parameter validity and layout
+tuple_apply_nothrow(f, @nospecialize(argtypes...)) = Compiler.is_nothrow(Base.infer_effects(x -> (f(x); nothing), argtypes))
+@test tuple_apply_nothrow(x -> Tuple{x, Vararg{Int}}, Type{AbstractVector{<:Real}})
+@test tuple_apply_nothrow(x -> Tuple{x}, Union{Symbol, Int})
+@test !tuple_apply_nothrow(x -> Tuple{x}, Type{<:Integer})        # `Union{}`
+@test !tuple_apply_nothrow(x -> Tuple{x}, Core.TypeofBottom)
+@test !tuple_apply_nothrow(x -> Tuple{x}, String)
+@test !tuple_apply_nothrow(x -> Tuple{Vararg{Int}, x}, Type{AbstractVector{<:Real}})
+@test !tuple_apply_nothrow(x -> Tuple{x, Vararg{Union{}, 1}}, Type{AbstractVector{<:Real}})
+# 2049 homogeneous 16-byte vector elements require 65536-byte alignment.
+const V66129 = VecElement{UInt128}
+function tuple_layout_66129(b::Bool)
+    x = b ? V66129 : Int
+    Tuple{x, x, Vararg{V66129, 2047}}
+    return 42
+end
+@test !Compiler.is_nothrow(Base.infer_effects(tuple_layout_66129, (Bool,)))
+@test_throws "alignment out of bounds" tuple_layout_66129(true)
+@test tuple_layout_66129(false) == 42
+@test !tuple_apply_nothrow(x -> Tuple{x, Vararg{V66129, 2048}}, Type{>:V66129})
+@test !tuple_apply_nothrow(b -> Tuple{b ? V66129 : Int, Vararg{V66129, 2048}}, Bool)
+# A nonconcrete spelling of V66129 normalizes to the same concrete field.
+const Alias66129 = VecElement{T} where UInt128<:T<:UInt128
+@test !tuple_apply_nothrow(x -> Tuple{x, Alias66129, Vararg{V66129, 2047}}, Type{>:V66129})
+# a signature that `invoke` has resolved is not built again at run time (#65904)
+invoke_sig(v, xs...) = v[1]
+for f in (v -> invoke(invoke_sig, Tuple{AbstractVector{<:Real}}, v),
+          v -> invoke(invoke_sig, Tuple{Vector{<:Real}}, v),
+          v -> invoke(invoke_sig, Tuple{Vector{<:Real}, Int}, v, 1),
+          v -> invoke(invoke_sig, Tuple{Union{Nothing, Vector{<:Real}}}, v))
+    ci = only(code_typed(f, (Vector{Float64},)))[1]
+    @test !any(x -> Meta.isexpr(x, :call) && x.args[1] == GlobalRef(Core, :apply_type), ci.code)
+end
 # `Core.apply_type(Union, T)` returns `T` itself, which is not necessarily a `DataType`
 @eval Base.@nospecializeinfer apply_union_typeeq_rep(@nospecialize(T::Type{NewTypeEqRep{Int}}), x::Int) =
     ($(Expr(:new, :(Core.apply_type(Union, T)), :x)); nothing)
@@ -1608,6 +1676,23 @@ let; Base.Experimental.@force_compile; func52843(); end
 @test !Compiler.is_consistent(Base.infer_effects(getindex, (UnitRange{Int},Int)))
 @test !Compiler.is_consistent(Base.infer_effects(getindex, (Base.OneTo{Int},Int)))
 
+# the only inconsistent statement reaches the return value through a loop phi
+const post_opt_loop_ref = Ref(1)
+Base.@assume_effects :terminates_locally function post_opt_loop_read(n::Int)
+    r = 0
+    i = 0
+    while i < n
+        r = post_opt_loop_ref[]
+        i += 1
+    end
+    return r
+end
+post_opt_loop_const() = post_opt_loop_read(3)
+@test !Compiler.is_consistent(Base.infer_effects(post_opt_loop_read, (Int,)))
+@test post_opt_loop_const() == 1
+post_opt_loop_ref[] = 2
+@test post_opt_loop_const() == 2
+
 @noinline f53613() = @assert isdefined(@__MODULE__, :v53613)
 g53613() = f53613()
 h53613() = g53613()
@@ -1622,10 +1707,10 @@ global v53613 = nothing
 @test h53613() === nothing
 
 # tuple/svec effects
-@test Base.infer_effects((Vector{Any},)) do xs
+@test Base.infer_effects((Tuple{Vararg{Any}},)) do xs
     Core.tuple(xs...)
 end |> Compiler.is_nothrow
-@test Base.infer_effects((Vector{Any},)) do xs
+@test Base.infer_effects((Tuple{Vararg{Any}},)) do xs
     Core.svec(xs...)
 end |> Compiler.is_nothrow
 
