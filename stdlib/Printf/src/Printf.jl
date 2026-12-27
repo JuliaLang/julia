@@ -884,7 +884,7 @@ function plength(f::Spec{T}, x) where {T <: Chars}
     return Base.checked_add(max(f.width, w), ncodeunits(c) - w)
 end
 
-plength(f::Spec{Pointer}, x) = max(f.width, 2 * sizeof(x) + 2)
+plength(f::Spec{Pointer}, x) = plength(ptrfmt(f, x), UInt64(x))
 
 function plength(f::Spec{T}, x) where {T <: Strings}
     str = string(x)
