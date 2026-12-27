@@ -1699,7 +1699,7 @@ STATIC_INLINE int jl_is_layout_opaque(const jl_datatype_layout_t *l) JL_NOTSAFEP
 }
 
 // inline, as it is on the hot paths of subtyping and method lookup (emitted in jltypes.c)
-JL_DLLEXPORT inline jl_value_t *jl_unwrap_unionall(jl_value_t *v JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT
+JL_DLLEXPORT_INLINE jl_value_t *jl_unwrap_unionall(jl_value_t *v JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT
 {
     while (jl_typetagis(v, jl_unionall_tag << 4))
         v = ((jl_unionall_t*)v)->body;
@@ -2136,14 +2136,14 @@ STATIC_INLINE int jl_egal_(const jl_value_t *a JL_MAYBE_UNROOTED, const jl_value
 // The common cases of `jl_has_free_typevars` and `jl_has_typevar` are inline, as subtyping
 // calls them mostly on a datatype or a typevar (emitted in jltypes.c)
 JL_DLLEXPORT int jl_has_free_typevars_slow(jl_value_t *v) JL_NOTSAFEPOINT;
-JL_DLLEXPORT inline int jl_has_free_typevars(jl_value_t *v) JL_NOTSAFEPOINT
+JL_DLLEXPORT_INLINE int jl_has_free_typevars(jl_value_t *v) JL_NOTSAFEPOINT
 {
     if (jl_is_datatype(v))
         return ((jl_datatype_t*)v)->hasfreetypevars;
     return jl_is_typevar(v) || jl_has_free_typevars_slow(v);
 }
 JL_DLLEXPORT int jl_has_typevar_slow(jl_value_t *t, jl_tvar_t *v) JL_NOTSAFEPOINT;
-JL_DLLEXPORT inline int jl_has_typevar(jl_value_t *t, jl_tvar_t *v) JL_NOTSAFEPOINT
+JL_DLLEXPORT_INLINE int jl_has_typevar(jl_value_t *t, jl_tvar_t *v) JL_NOTSAFEPOINT
 {
     if (jl_is_typevar(t))
         return t == (jl_value_t*)v; // its bounds are not entered
