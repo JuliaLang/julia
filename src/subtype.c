@@ -4934,6 +4934,12 @@ static jl_value_t *omit_bad_union(jl_value_t *u, jl_tvar_t *t) JL_CANSAFEPOINT
     return res;
 }
 
+// Whether `t` is a variable that was declared to be `Union{}`
+static int is_bottom_var(jl_value_t *t) JL_NOTSAFEPOINT
+{
+    return jl_is_typevar(t) && ((jl_tvar_t*)t)->ub == jl_bottom_type;
+}
+
 // TODO: fuse with reachable_var?
 static int has_typevar_via_flatten_env(jl_value_t *x, jl_tvar_t *t, jl_ivarbinding_t *allvars, int8_t *checked) JL_NOTSAFEPOINT
 {
@@ -5103,7 +5109,10 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
                     set_ivar_slot(btemp, btemp->lb, jl_substitute_var(ilb, vb->var, varval));
                 }
                 JL_CATCH {
-                    res = jl_bottom_type;
+                    if (is_bottom_var((jl_value_t*)vb->var))
+                        set_ivar_slot(btemp, btemp->lb, jl_type_unionall(vb->var, ilb));
+                    else
+                        res = jl_bottom_type;
                 }
             }
             else if (ilb == (jl_value_t*)vb->var) {
@@ -5125,6 +5134,8 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
             }
             if (varval) {
                 iub = jl_substitute_var_nothrow(iub, vb->var, varval, 2);
+                if (iub == NULL && is_bottom_var((jl_value_t*)vb->var))
+                    iub = jl_type_unionall(vb->var, *btemp->ub);
                 if (iub == NULL)
                     res = jl_bottom_type;
                 else
@@ -5297,6 +5308,7 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
         if (varval) {
             // you can construct `T{x} where x` even if T's parameter is actually
             // limited. in that case we might get an invalid instantiation here.
+            iub = res;
             res = jl_substitute_var_nothrow(res, vb->var, varval, 2);
             // simplify chains of UnionAlls where bounds become equal
             while (res != NULL && jl_is_unionall(res) && obviously_egal(((jl_unionall_t*)res)->var->lb,
@@ -5304,8 +5316,10 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
                 jl_unionall_t * ures = (jl_unionall_t *)res;
                 res = jl_substitute_var_nothrow(ures->body, ures->var, ures->var->lb, 2);
             }
+            // There is no `Tuple{Union{}}`, but `Tuple{T} where T<:Union{}` is a type. So keep the
+            // variable if it was declared like this.
             if (res == NULL)
-                res = jl_bottom_type;
+                res = is_bottom_var((jl_value_t*)vb->var) ? jl_type_unionall(vb->var, iub) : jl_bottom_type;
         }
         else {
             // re-fresh newvar if bounds changed.
@@ -6133,6 +6147,15 @@ static int var_always_occurs_as_parameter(jl_value_t *t, jl_tvar_t *var, int par
 static jl_value_t *intersect(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param)
 {
     if (x == y) return y;
+    if (param != PARAM_INVARIANT) {
+        // `Union{}` is below every type, so keep such a variable instead of returning its bound, which
+        // means that there is no intersection. `Tuple{T} where T<:Union{}` has no instances, but it can
+        // be a parameter.
+        if (is_bottom_var(x) && (jl_is_type(y) || jl_is_typevar(y)))
+            return x;
+        if (is_bottom_var(y) && (jl_is_type(x) || jl_is_typevar(x)))
+            return y;
+    }
     if (jl_is_typevar(x)) {
         if (jl_is_typevar(y)) {
             int xinner = 0, yinner = 0;

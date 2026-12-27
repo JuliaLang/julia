@@ -3316,6 +3316,16 @@ typeintersect(Tuple{typeof(convert),
     @test !(Tuple{Tuple{Ref{M} where M<:Union{Int,Tuple{L}}} where L<:Union{}, Ref{Ref{Union{}}}} <: Tuple{Tuple{T}, Ref{T}} where T)
     @test Ref{Tuple{Ref{L}, Union{Int, Tuple{L}}} where L} <:
         Ref{Union{Tuple{Ref{Union{}}, T}, Tuple{Ref{L}, Union{Int, Tuple{L}}} where L}} where T
+    # `E[]` is in both types
+    let E = Tuple{<:Union{}}
+        @testintersect(Tuple{Any,Vector{<:E}}, Tuple{Int,Vector{<:NTuple{N,Any}}} where N, Tuple{Int,Vector{<:E}})
+        @testintersect(Tuple{Any,Vector{<:E}}, Tuple{Int,Vector{<:Tuple{S}}} where S, Tuple{Int,Vector{<:E}})
+    end
+    # the same in the bounds of another variable
+    let A = Tuple{Vector{<:Tuple{S}},Vector{S}} where S
+        @test Tuple{Vector{Union{}},Vector{Int}} <: typeintersect(A, Tuple{Vector{<:Tuple{T}} where T<:Union{},Any})
+        @test Tuple{Vector{Tuple{Int}},Vector{Int}} <: typeintersect(A, Tuple{Vector{>:Tuple{T}} where T<:Union{},Any})
+    end
 end
 
 # issue #61917: an existential var inside an invariant constructor must not be
