@@ -192,6 +192,7 @@ using Main: samepath
         @test normpath(normpath(S(joinpath("a", "..", "b", ".", "c")))) == normpath(S(joinpath("a", "..", "b", ".", "c")))
     end
     @test relpath(S(joinpath("foo","bar")), S("foo")) == "bar"
+    @test relpath(S(joinpath("foo","bar"))) == joinpath("foo","bar")
 
     @testset "splitpath" begin
         @test splitpath(S(joinpath("a","b","c"))) == ["a", "b", "c"]
