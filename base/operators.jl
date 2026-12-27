@@ -99,6 +99,8 @@ function getproperty(T::DataType, s::Symbol)
     s === :super && return supertype(T)
     return getfield(T, s)
 end
+# the properties of a `DataType` are still exactly its fields, see `_hasdotproperty`
+const _getproperty_datatype_default = Core._which(Tuple{typeof(getproperty),DataType,Symbol})::Method
 supertype(T::UnionAll) = (@_foldable_meta; UnionAll(T.var, supertype(T.body)))
 # `TypeEgal{T}` (instance `T` by egality) refines `Type{T}`, which sits directly below `AnyType`
 supertype(::TypeEq) = Core.AnyType

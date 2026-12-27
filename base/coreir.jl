@@ -98,6 +98,7 @@ function Base.getproperty(pstruct::Core.PartialStruct, name::Symbol)
     name === :undefs && return getfield(pstruct, :undefs)::Vector{Union{Nothing,Bool}}
     return getfield(pstruct, name)
 end
+Base.hasproperty(pstruct::Core.PartialStruct, name::Symbol) = hasfield(Core.PartialStruct, name)
 
 """
     struct InterConditional

@@ -400,6 +400,18 @@
 (define (just-line? ex)
   (and (pair? ex) (eq? (car ex) 'line) (atom? (cadr ex)) (or (atom? (caddr ex)) (nothing? (caddr ex)))))
 
+;; `x.f(args...)` calls the global function `f` when `x` has no property `f`. A macro that
+;; writes such a call means the `f` of its own module, so the name is replaced with a
+;; `(globalref m f)`, which lowering splits into the property name and the module.
+(define (dotcall-callee-name f)
+  (and (pair? f) (eq? (car f) '|.|) (length= f 3)
+       (pair? (caddr f)) (memq (car (caddr f)) '(quote inert))
+       (symbol? (cadr (caddr f)))
+       (cadr (caddr f))))
+
+(define (resolve-dotcall-callee f m resolve)
+  `(|.| ,(resolve (cadr f)) (,(car (caddr f)) (globalref ,m ,(dotcall-callee-name f)))))
+
 (define (resolve-expansion-vars- e env m lno parent-scope inarg)
   (cond ((or (eq? e 'begin) (eq? e 'end) (eq? e 'ccall) (eq? e 'cglobal) (underscore-symbol? e))
          e)
@@ -544,7 +556,17 @@
            ((call)
             (let ((resolve (lambda (x) (resolve-expansion-vars-with-new-env x env m lno parent-scope inarg))))
               (or (resolve-ccall-cconv e resolve)
+                  (and m (dotcall-callee-name (cadr e))
+                       `(call ,(resolve-dotcall-callee (cadr e) m resolve) ,@(map resolve (cddr e))))
                   (cons 'call (map resolve (cdr e))))))
+
+           ((|.|)
+            (let ((resolve (lambda (x) (resolve-expansion-vars-with-new-env x env m lno parent-scope inarg))))
+              ;; x.f.(args...)
+              (if (and m (length= e 3) (dotcall-callee-name (cadr e))
+                       (pair? (caddr e)) (eq? (car (caddr e)) 'tuple))
+                  `(|.| ,(resolve-dotcall-callee (cadr e) m resolve) ,(resolve (caddr e)))
+                  (cons '|.| (map resolve (cdr e))))))
 
            ;; todo: trycatch
            (else

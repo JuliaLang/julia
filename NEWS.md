@@ -4,6 +4,12 @@ Julia v1.15 Release Notes
 New language features
 ---------------------
 
+* Uniform function call syntax: `x.f(args...)` now calls the global function `f` as `f(x, args...)`
+  when `x` has no property `f`, so that calls can be chained as in `xs.sort().reverse().first()`.
+  A property still comes first, so a call that works today keeps its meaning. A module on the left
+  is never treated this way. The functions of `Base` that take a function first keep it first:
+  `xs.map(g)` calls `map(g, xs)`. See the manual section on method call syntax for the details.
+
 Language changes
 ----------------
 

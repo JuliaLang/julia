@@ -435,7 +435,6 @@ end
         # oddly, bool and nothing don't work unquoted in flisp
         field_inner in [true,
                         nothing,
-                        GlobalRef(Core, :Type),
                         Expr(:string, "s", "tr"),
                         Expr(:string, "s", Expr(:call, string, :tr))],
         field in [Expr(:inert, field_inner),
@@ -446,6 +445,19 @@ end
         @test jl_eval(test_mod, Expr(:block, Expr(:., test_mod.gs, field));
                       edition) ==
             ("got", field_inner)
+    end
+
+    # A quoted `GlobalRef` is how a macro's `x.f(args...)` records the module of the macro, so
+    # it names the property `f`.
+    @testset "arg2 quoted GlobalRef" for edition in [JL_OLD_EDITION, JL_NEW_EDITION],
+        gr in [GlobalRef(Core, :Type), GlobalRef(Base, :sin)],
+        field in [Expr(:inert, gr), QuoteNode(gr)]
+
+        @test fl_eval(test_mod, Expr(:block, Expr(:., test_mod.gs, field))) ==
+            ("got", gr.name)
+        @test jl_eval(test_mod, Expr(:block, Expr(:., test_mod.gs, field));
+                      edition) ==
+            ("got", gr.name)
     end
 
     @testset "arg2 non-inert non-atom should throw" for edition in [JL_OLD_EDITION, JL_NEW_EDITION],

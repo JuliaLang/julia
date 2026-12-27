@@ -476,6 +476,7 @@ const All16{T,N} = Tuple{T,T,T,T,T,T,T,T,
     s == :itr && depwarn("use keys(kwargs) instead of kwargs.itr", :getproperty, force=true)
     return getfield(x, s)
 end
+hasproperty(x::Pairs, s::Symbol) = hasfield(typeof(x), s)
 
 # This function was marked as experimental and not exported.
 @deprecate catch_stack(task=current_task(); include_bt=true) current_exceptions(task; backtrace=include_bt) false
@@ -499,6 +500,7 @@ function getproperty(ci::CodeInfo, s::Symbol)
     s === :inlineable && return Core.Compiler.is_inlineable(ci)
     return getfield(ci, s)
 end
+hasproperty(ci::CodeInfo, s::Symbol) = s === :inlineable || hasfield(CodeInfo, s)
 
 function setproperty!(ci::CodeInfo, s::Symbol, v)
     s === :inlineable && return Core.Compiler.set_inlineable!(ci, v)
@@ -665,6 +667,8 @@ end
     end
     return getfield(x, s)
 end
+hasproperty(x::TypeEq, s::Symbol) =
+    s === :parameters || s === :name || s === :hash || hasfield(typeof(x), s)
 
 @noinline function typename(x::TypeEq)
     depwarn_if_not_pure("calling `typename` on `Type` is deprecated. If for detection, use `Base.isType(x)`.", :typename)
@@ -699,6 +703,8 @@ end
     end
     return getfield(x, s)
 end
+hasproperty(x::Core.TypeEgal, s::Symbol) =
+    s === :parameters || s === :name || s === :hash || hasfield(typeof(x), s)
 
 @noinline function typename(x::Core.TypeEgal)
     depwarn_if_not_pure("calling `typename` on `Type` is deprecated. If for detection, use `Base.isType(x)`.", :typename)

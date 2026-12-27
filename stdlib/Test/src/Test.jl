@@ -2567,6 +2567,11 @@ function _inferred(ex, mod, allow = :(Union{}))
     end
     Meta.isexpr(ex, :call)|| error("@inferred requires a call expression")
     farg = ex.args[1]
+    if Meta.isexpr(farg, :., 2) && farg.args[2] isa QuoteNode && farg.args[2].value isa Symbol
+        # `x.f(args...)` may call the function `f(x, args...)`
+        farg = Expr(:call, GlobalRef(Base, :dotresolve), farg.args[1], farg.args[2], mod)
+        ex = Expr(:call, farg, ex.args[2:end]...)
+    end
     if isa(farg, Symbol) && farg !== :.. && first(string(farg)) == '.'
         farg = Symbol(string(farg)[2:end])
         ex = Expr(:call, GlobalRef(Test, :_materialize_broadcasted),

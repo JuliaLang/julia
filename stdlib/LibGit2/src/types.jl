@@ -1059,6 +1059,7 @@ function Base.getproperty(obj::AbstractGitObject, name::Symbol)
         return getfield(obj, name)
     end
 end
+Base.hasproperty(obj::AbstractGitObject, name::Symbol) = hasfield(typeof(obj), name)
 
 Base.isempty(obj::AbstractGitObject) = (obj.ptr == C_NULL)
 

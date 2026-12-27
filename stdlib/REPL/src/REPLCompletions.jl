@@ -55,6 +55,12 @@ struct FieldCompletion <: Completion
     field::Symbol
 end
 
+# A function `func` that `x.func(args...)` calls as `func(x, args...)`
+struct DotCallCompletion <: Completion
+    parent::Module
+    func::String
+end
+
 struct MethodCompletion <: Completion
     tt # may be used by an external consumer to infer return type, etc.
     method::Method
@@ -111,6 +117,8 @@ function Base.getproperty(c::Completion, name::Symbol)
     end
     return getfield(c, name)
 end
+Base.hasproperty(c::Completion, name::Symbol) =
+    hasfield(typeof(c), name === :bslash ? :completion : name)
 
 _completion_text(c::TextCompletion) = c.text
 _completion_text(c::KeywordCompletion) = c.keyword
@@ -120,6 +128,7 @@ _completion_text(c::ModuleCompletion) = c.mod
 _completion_text(c::PackageCompletion) = c.package
 _completion_text(c::PropertyCompletion) = sprint(Base.show_sym, c.property)
 _completion_text(c::FieldCompletion) = sprint(Base.show_sym, c.field)
+_completion_text(c::DotCallCompletion) = c.func
 _completion_text(c::MethodCompletion) = repr(c.method)
 _completion_text(c::BslashCompletion) = c.completion
 _completion_text(c::ShellCompletion) = c.text
@@ -248,6 +257,109 @@ function complete_symbol!(suggestions::Vector{Completion},
     elseif @isdefined(t) && field_completion_eligible(t)
         # Looking for a member of a type
         add_field_completions!(suggestions, name, t)
+    end
+    # Looking for a function that `x.name(args...)` calls as `name(x, args...)`. Before any of
+    # the name is typed, the properties are listed alone if there are any.
+    if !isempty(name) || isempty(suggestions)
+        if @isdefined(val)
+            add_dotcall_completions!(suggestions, name, Core.Typeof(val), context_module)
+        elseif @isdefined(t)
+            add_dotcall_completions!(suggestions, name, t, context_module)
+        end
+    end
+    return suggestions
+end
+
+# Whether `x.name(args...)` can call a function `name` for `x::t`, which mirrors
+# `Base._hasdotproperty`: not when `t` overloads `getproperty` without saying which properties
+# it has, since every name is a property then.
+function dotcall_completion_eligible(@nospecialize t)
+    if isa(t, Union)
+        return dotcall_completion_eligible(t.a) && dotcall_completion_eligible(t.b)
+    end
+    (isconcretetype(t) || t <: Type) || return false
+    t <: Module && return false
+    m = Core._which(Tuple{typeof(getproperty),t,Symbol})
+    (m === Base._getproperty_default || m === Base._getproperty_type_default ||
+     m === Base._getproperty_datatype_default) && return true
+    return Core._which(Tuple{typeof(Base.hasproperty),t,Symbol}) !== Base._hasproperty_default ||
+           Core._which(Tuple{typeof(propertynames),t}) !== Base._propertynames_default
+end
+
+# How closely the declared type `T` of an argument fits a receiver of type `t`: the number of
+# steps up from `t` to the first of its supertypes that `T` is specific to. `nothing` if `T`
+# accepts anything.
+function dotcall_receiver_distance(@nospecialize(t), @nospecialize(T))
+    T === Any && return nothing
+    t isa DataType || return 0
+    distance = 0
+    while t !== Any
+        T <: Base.typename(t).wrapper && return distance
+        t = supertype(t)
+        distance += 1
+    end
+    return typemax(Int) # declared, but not for this family of types: a `Union`, say
+end
+
+# A function that accepts anything as the receiver is offered once this much of its name is typed
+const DOTCALL_UNTYPED_MIN_PREFIX = 3
+# About how many functions are offered when no part of the name is typed
+const DOTCALL_NO_PREFIX_MAX = 150
+
+function add_dotcall_completions!(suggestions::Vector{Completion}, name::String, @nospecialize(t),
+                                  context_module::Module)
+    dotcall_completion_eligible(t) || return suggestions
+    noprefix = isempty(name)
+    noprefix && t <: Type && return suggestions
+    taken = Set{String}(completion_text(c) for c in suggestions)
+    world = Base.get_world_counter()
+    bydistance = Dict{Int,Vector{String}}()
+    for s in names(context_module; all=true, imported=true, usings=true)
+        str = String(s)
+        startswith(str, name) || continue
+        (startswith(str, '#') || startswith(str, '@') || str in taken) && continue
+        Base.isidentifier(s) || continue # `x.+(y)` is not a call of `+`
+        (isdefinedglobal(context_module, s) && !Base.isdeprecated(context_module, s)) || continue
+        f = getglobal(context_module, s)
+        (f isa Function || f isa Type) || continue
+        noprefix && f isa Type && continue # constructors are not what is looked for here
+        # the receiver is the first argument, or a later one for `xs.map(g)` and the like
+        at = Base._dotfix_position(f)
+        before = ntuple(Returns(Any), at - 1)
+        matches = Base._methods_by_ftype(Tuple{Core.Typeof(f),before...,t,Vararg{Any}}, -1, world)
+        (matches isa Vector && !isempty(matches)) || continue
+        # the closest fit among the methods that take the receiver
+        distance = nothing
+        for match in matches
+            method = (match::Core.MethodMatch).method
+            sig = Base.unwrap_unionall(method.sig)::DataType
+            i = min(at + 1, length(sig.parameters))
+            i >= 2 || continue
+            T = Base.rewrap_unionall(Base.unwrapva(sig.parameters[i]), method.sig)
+            d = dotcall_receiver_distance(t, T)
+            d === nothing && continue
+            distance = distance === nothing ? d : min(distance, d)
+        end
+        if noprefix
+            # too many functions apply to list them all: see below
+            (distance === nothing || distance == typemax(Int)) && continue
+            push!(get!(Vector{String}, bydistance, distance), str)
+        elseif distance !== nothing || length(name) >= DOTCALL_UNTYPED_MIN_PREFIX
+            # Functions that accept anything as the receiver are not listed for a short prefix:
+            # there are too many
+            push!(suggestions, DotCallCompletion(context_module, str))
+        end
+    end
+    # With no prefix, the functions written for the type of the receiver come first, then
+    # those for its supertype, and so on for as long as the list stays short.
+    count = 0
+    for distance in sort!(collect(keys(bydistance)))
+        strs = bydistance[distance]
+        count > 0 && count + length(strs) > DOTCALL_NO_PREFIX_MAX && break
+        for str in strs
+            push!(suggestions, DotCallCompletion(context_module, str))
+        end
+        count += length(strs)
     end
     return suggestions
 end
@@ -776,12 +888,31 @@ repl_eval_ex(:((1, 2).first), @__MODULE__)
 repl_eval_ex(:(identity((1, 2)...)), @__MODULE__)
 repl_eval_ex(:(invoke(identity, Tuple{Any}, 1)), @__MODULE__)
 
+# The function and the type of the receiver of the `DotFix` type(s) `t`, which is what `x.f`
+# resolves to when `x` has no property `f`. A receiver of several possible types gives a `Union`
+# of them. `nothing` if `t` can be anything else, such as a property.
+function dotfix_function_and_receiver(@nospecialize t)
+    if t isa Union
+        a = dotfix_function_and_receiver(t.a)
+        b = dotfix_function_and_receiver(t.b)
+        (a === nothing || b === nothing || a[1] !== b[1]) && return nothing
+        return a[1], Union{a[2], b[2]}
+    end
+    (t isa DataType && t <: Base.DotFix) || return nothing
+    return t.parameters[1], t.parameters[2]
+end
+
 # Method completion on function call expression that look like :(max(1))
 MAX_METHOD_COMPLETIONS::Int = 40
-function _complete_methods(ex_org::Expr, context_module::Module, shift::Bool)
+# `receiver_first`, if given, is set to the arguments of the other call that `x.f(args...)` can
+# still become, see below.
+function _complete_methods(ex_org::Expr, context_module::Module, shift::Bool,
+                           receiver_first::Union{Nothing,Base.RefValue{Any}}=nothing)
     isempty(ex_org.args) && return 2, nothing, [], Set{Symbol}()
     # Desugar do block call into call with lambda
+    isdo = false
     if ex_org.head === :do && length(ex_org.args) >= 2
+        isdo = true
         ex_call = ex_org.args[1]
         ex_args = [x for x in ex_call.args if !(x isa Expr && x.head === :parameters)]
         ex_params = findfirst(x -> x isa Expr && x.head === :parameters, ex_call.args)
@@ -789,22 +920,56 @@ function _complete_methods(ex_org::Expr, context_module::Module, shift::Bool)
         ex_params !== nothing && push!(new_args, ex_call.args[ex_params])
         ex_org = Expr(:call, new_args...)
     end
-    funct = repl_eval_ex(ex_org.args[1], context_module)
+    callee = ex_org.args[1]
+    if isexpr(callee, :., 2) && (name = callee.args[2]; name isa QuoteNode && name.value isa Symbol)
+        # `x.f(`: the property `f`, or the function `f` with `x` as its first argument
+        callee = Expr(:call, GlobalRef(Base, :dotresolve), callee.args[1], name, context_module)
+    end
+    funct = repl_eval_ex(callee, context_module)
     funct === nothing && return 2, nothing, [], Set{Symbol}()
     funct = CC.widenconst(funct)
     args_ex, kwargs_ex, kwargs_flag = complete_methods_args(ex_org, context_module, true, true)
+    dotfix = dotfix_function_and_receiver(funct)
+    if dotfix !== nothing
+        funct, receiver = dotfix
+        # With a `do` block, the block stays the first argument. Otherwise the receiver is first,
+        # except for the functions that take a function first (`xs.map(g)`).
+        at = isdo ? 2 : Base._dotfix_position(funct isa DataType && isdefined(funct, :instance) ? funct.instance : nothing)
+        if isdo
+            insert!(args_ex, min(at, length(args_ex) + 1), receiver)
+        else
+            if length(args_ex) < at - 1
+                # `xs.map(`: the arguments that come before the receiver are not written yet.
+                # Without them the call is `map(xs)`, with them `map(g, xs)`.
+                receiver_first === nothing || (receiver_first[] = Any[receiver, args_ex...])
+                append!(args_ex, Any[Any for _ in length(args_ex)+1:at-1])
+            end
+            insert!(args_ex, at, receiver)
+        end
+    end
     return kwargs_flag, funct, args_ex, kwargs_ex
 end
 
 # cursor_pos: either :positional (complete either kwargs or positional) or :kwargs (beyond semicolon)
 function complete_methods(ex_org::Expr, context_module::Module=Main, shift::Bool=false, cursor_pos::Symbol=:positional)
-    kwargs_flag, funct, args_ex, kwargs_ex = _complete_methods(ex_org, context_module, shift)::Tuple{Int, Any, Vector{Any}, Set{Symbol}}
+    receiver_first = Ref{Any}(nothing)
+    kwargs_flag, funct, args_ex, kwargs_ex = _complete_methods(ex_org, context_module, shift, receiver_first)::Tuple{Int, Any, Vector{Any}, Set{Symbol}}
     out = Completion[]
     # Allow more arguments when cursor before semicolon, even if kwargs are present
     cursor_pos == :positional && kwargs_flag == 1 && (kwargs_flag = 0)
     kwargs_flag == 2 && return out # one of the kwargs is invalid
     kwargs_flag == 0 && push!(args_ex, Vararg{Any}) # allow more arguments if there is no semicolon
-    complete_methods!(out, funct, args_ex, kwargs_ex, shift ? -2 : MAX_METHOD_COMPLETIONS, kwargs_flag == 1)
+    max_methods = shift ? -2 : MAX_METHOD_COMPLETIONS
+    args_first = receiver_first[]
+    if args_first isa Vector{Any}
+        # the call with only the arguments written so far, which takes the receiver first
+        complete_methods!(out, funct, args_first, kwargs_ex, max_methods, true)
+        filter!(c -> c isa MethodCompletion, out)
+    end
+    more = Completion[]
+    complete_methods!(more, funct, args_ex, kwargs_ex, max_methods, kwargs_flag == 1)
+    seen = Set{Method}(c.method for c in out if c isa MethodCompletion)
+    append!(out, Iterators.filter(c -> !(c isa MethodCompletion && c.method in seen), more))
     return out
 end
 

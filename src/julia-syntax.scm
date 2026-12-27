@@ -2143,6 +2143,33 @@
          `(call (top Flatten) ,gen)
          gen))))
 
+;; UFCS: `x.f(args...)` calls the property `f` of `x` if there is one, and the global function
+;; `f(x, args...)` otherwise. Both are reached through `dotresolve(x, :f, mod)`, where `mod` is
+;; the module that `f` is looked up in. When a macro wrote the call, the macro expander has
+;; replaced the name with a `(globalref mod f)` to record the macro's module.
+;; (A reference to a global of Core is written `(core f)` once the expression has been through
+;; `Expr`.)
+(define (dotname-module name)
+  (cond ((globalref? name)                          (cadr name))
+        ((and (pair? name) (eq? (car name) 'core))  '(core Core))
+        (else                                       #f)))
+
+(define (dotname-symbol name)
+  (cond ((globalref? name) (caddr name))
+        ((pair? name)      (cadr name))
+        (else              name)))
+
+(define (dotcall-callee? f)
+  (and (pair? f) (eq? (car f) '|.|) (length= f 3)
+       (pair? (caddr f)) (memq (car (caddr f)) '(quote inert))
+       (let ((name (cadr (caddr f))))
+         (or (symbol? name) (dotname-module name)))))
+
+(define (dotcall-resolve f)
+  (let* ((name (cadr (caddr f)))
+         (mod  (or (dotname-module name) '(thismodule))))
+    `(call (top dotresolve) ,(cadr f) (inert ,(dotname-symbol name)) ,mod)))
+
 (define (ref-to-view expr)
   (cond ((and (pair? expr) (eq? (car expr) 'ref))
          (let* ((ex (partially-expand-ref expr))
@@ -2179,12 +2206,15 @@
     (cond ((and (length= e 3) (eq? (car e) '|.|))
            (let ((f (cadr e)) (x (caddr e)))
              (cond ((or (atom? x) (eq? (car x) 'quote) (eq? (car x) 'inert) (eq? (car x) '$))
-                    `(call (top getproperty) ,f ,x))
+                    ;; a macro's `x.f(args...)` records its module in the name, see `dotcall-callee?`
+                    (if (and (pair? x) (memq (car x) '(quote inert)) (dotname-module (cadr x)))
+                        `(call (top getproperty) ,f (inert ,(dotname-symbol (cadr x))))
+                        `(call (top getproperty) ,f ,x)))
                    ((eq? (car x) 'tuple)
                     (if (and (eq? (identifier-name f) '^) (length= x 3) (integer? (caddr x)))
                         (make-fuse '(top literal_pow)
                                    (list f (cadr x) (expand-forms `(call (call (core apply_type) (top Val) ,(caddr x))))))
-                        (make-fuse f (cdr x))))
+                        (make-fuse (if (dotcall-callee? f) (dotcall-resolve f) f) (cdr x))))
                    (else
                     (error (string "invalid syntax \"" (deparse e) "\""))))))
           ((and (pair? e) (eq? (car e) 'call))
@@ -2784,6 +2814,8 @@
 
    'call
    (lambda (e)
+     (if (and (length> e 1) (dotcall-callee? (cadr e)))
+         (expand-forms `(call ,(dotcall-resolve (cadr e)) ,@(cddr e)))
      (if (length> e 2)
          (let ((f (cadr e)))
            (cond ((dotop-named? f)
@@ -2860,7 +2892,7 @@
                     `(block (= ,r ,(map expand-forms e)) (latestworld-if-toplevel) ,r)))
                  (else
                   (map expand-forms e))))
-         (map expand-forms e)))
+         (map expand-forms e))))
 
    'foreigncall
    (lambda (e)
@@ -2883,9 +2915,15 @@
             (argl (cddr call))
             (af   (caddr e)))
        (expand-forms
-        (if (has-parameters? argl)
-            `(call ,f ,(car argl) ,af ,@(cdr argl))
-            `(call ,f ,af ,@argl)))))
+        (if (dotcall-callee? f)
+            ;; the block stays the first argument of the function: f(block, x, args...)
+            (let ((c (dotcall-resolve f)))
+              (if (has-parameters? argl)
+                  `(call (top dotdo) ,(car argl) ,c ,af ,@(cdr argl))
+                  `(call (top dotdo) ,c ,af ,@argl)))
+            (if (has-parameters? argl)
+                `(call ,f ,(car argl) ,af ,@(cdr argl))
+                `(call ,f ,af ,@argl))))))
 
    'tuple
    (lambda (e)
