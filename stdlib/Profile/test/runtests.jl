@@ -205,6 +205,7 @@ end
     @test Profile.callers("busywait") isa Vector
     let (data, lidict) = Profile.retrieve()
         @test Profile.callers("busywait", data, lidict) isa Vector
+        @test Profile.callers(busywait, data, lidict) isa Vector
     end
     # data saved on a host with a different word size is accepted (`UInt` there may
     # not be `UInt` here), rather than hitting a MethodError

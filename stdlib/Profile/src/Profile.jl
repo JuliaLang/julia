@@ -698,7 +698,7 @@ function callers(funcname::String, bt::Vector, lidict::LineInfoDict; kwargs...)
     return callers(funcname, flatten(bt, lidict)...; kwargs...)
 end
 callers(funcname::String; kwargs...) = callers(funcname, retrieve()...; kwargs...)
-callers(func::Function, bt::Vector, lidict::LineInfoFlatDict; kwargs...) =
+callers(func::Function, bt::Vector, lidict::Union{LineInfoDict, LineInfoFlatDict}; kwargs...) =
     callers(string(func), bt, lidict; kwargs...)
 callers(func::Function; kwargs...) = callers(string(func), retrieve()...; kwargs...)
 
