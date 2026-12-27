@@ -516,6 +516,10 @@
     XX(jl_vprintf) \
     XX(jl_wakeup_thread) \
     XX(jl_wakeup_threadpool) \
+    XX(jl_register_netpoll) \
+    XX(jl_unregister_netpoll) \
+    XX(jl_netpoll_wake_eventfd) \
+    XX(jl_netpoll_wake_pipe) \
     XX(jl_write_compiler_output) \
     XX(jl_membarrier) \
 
