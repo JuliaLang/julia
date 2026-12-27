@@ -2399,6 +2399,20 @@ end
         r = StepRangeLen(T(0), s, L(11))
         @test collect(reverse(r)) == reverse(collect(r))
     end
+    # complex numbers
+    for T in (Int128, BigInt, Rational{BigInt}), st in (s, s*im, Complex(s, -s)), L in (Int, UInt)
+        r = StepRangeLen(Complex{T}(1), st, L(22), L(11))
+        v = [1 + i*big(st) for i in -10:11]
+        @test (@inferred r[1]) == v[1]
+        @test collect(r) == v
+        @test (@inferred r[1:2:21]) == v[1:2:21]
+        @test (@inferred reverse(r)) == reverse(v)
+        @test (@inferred broadcast(*, 20, r)) == 20 .* v
+        @test (@inferred r - 20 .* r) == -19 .* v
+        @test range(Complex{T}(0); step=st, length=L(12)) == v[11:22] .- 1
+        @test range(; stop=Complex{T}(0), step=st, length=L(11)) == v[1:11] .- 1
+    end
+    @test StepRangeLen(big(1) + 0im, UInt(2), 3, 2) == [-1, 1, 3]
     # the empty range ends one step before its start
     for T in (Int8, Int64, Int128, BigInt), st in (Int8(2), Int8(-2), 0x02, Int64(2)), l in (0, 0x00, UInt64(0))
         @test isempty(range(T(0); step=st, length=l))
@@ -3054,7 +3068,7 @@ end
     @testset "$(typeof(r))" for r in (0:Int8(100):300, 0:0xc8:600, 300:Int8(-128):0,
             0x0400:Int8(-100):0x0200, big(0):typemax(Int):4*big(typemax(Int)), 0//1:Int8(100):300//1,
             range(UInt(0), step=0xc8, length=4), StepRangeLen(300, Int8(-128), 4, 2),
-            StepRangeLen(0 + 1im, Int8(100), 4))
+            StepRangeLen(0 + 1im, Int8(100), 4), StepRangeLen(0 + 1im, Complex{Int8}(100, -100), 4))
         v = collect(r)
         for x in (Int8(3), 0x03, 3, Int8(3)//Int8(1), Complex{Int8}(3, 0))
             @test x .* r == x * r == x .* v

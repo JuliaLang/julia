@@ -58,6 +58,8 @@ const _UnsignedOrComplex = Union{Unsigned, Complex{<:Unsigned}}
 const _WrappingOrComplex = Union{_RangeWrappingInteger, Complex{<:_RangeWrappingInteger}}
 
 _wide_step(::Type{Complex{T}}, st::Integer) where {T<:Real} = _wide_step(T, st)
+_wide_step(::Type{Complex{T}}, st::Complex{<:Integer}) where {T<:Real} =
+    Complex(_wide_step(T, real(st)), _wide_step(T, imag(st)))
 # not a `Float64` for a narrower `T`, which would widen the elements of a sum of two ranges
 _wide_step(::Type{Complex{T}}, st::Integer) where {T<:AbstractFloat} = convert(T, st)
 _wide_step(::Type{Complex{T}}, st::Complex{<:Integer}) where {T<:AbstractFloat} = convert(Complex{T}, st)
@@ -70,8 +72,10 @@ float(::Type{Complex{T}}) where {T} = Complex{float(T)}
 # see range.jl
 _range_offset(::Type, i::L, j::L, step::Complex{<:AbstractFloat}) where {L<:Integer} =
     _range_offset(i, j, step)
-_range_offset(::Type{Complex{T}}, i::L, j::L, step::Integer) where {T<:AbstractFloat, L<:Integer} =
+_range_offset(::Type{Complex{T}}, i::L, j::L, step::Integer) where {T<:Real, L<:Integer} =
     _range_offset(T, i, j, step)
+_range_offset(::Type{Complex{T}}, i::L, j::L, step::Complex{<:Integer}) where {T<:Real, L<:Integer} =
+    Complex(_range_offset(T, i, j, real(step)), _range_offset(T, i, j, imag(step)))
 _range_offset(::Type{Complex{T}}, i::L, j::L, step::Complex{<:Integer}) where {T<:AbstractFloat, L<:Integer} =
     _range_offset(i, j, convert(Complex{promote_type(T, Float64)}, step))
 unwrapped_step(::Type{T}, r::StepRangeLen{<:Any,<:Any,<:Complex{<:Union{UInt32,UInt64,UInt128}}}) where {T} =
