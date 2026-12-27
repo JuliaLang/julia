@@ -2637,6 +2637,38 @@ precompile_test_harness("edge verification: dependency methods are trusted") do 
     @test out == "ext dep MethodError"
 end
 
+# A lookup in an old world must not mark its result as the latest one, since loading an
+# image trusts that mark instead of doing the lookup.
+precompile_test_harness("edge verification: lookup in an old world") do load_path
+    write(joinpath(load_path, "OldWorldDep.jl"),
+        """
+        module OldWorldDep
+        f(x) = :any
+        f(x, ::Int...) = :varargs
+        f(::Int) = :int
+        end
+        """)
+    write(joinpath(load_path, "OldWorldUser.jl"),
+        """
+        module OldWorldUser
+        using OldWorldDep
+        callf() = OldWorldDep.f("a")
+        precompile(callf, ())
+        end
+        """)
+    Base.compilecache(Base.PkgId("OldWorldDep"))
+    Base.compilecache(Base.PkgId("OldWorldUser"))
+    out = trusted_edge_test_output(load_path, DEPOT_PATH[1], """
+        using OldWorldDep
+        world = Base.get_world_counter()
+        OldWorldDep.f(::String) = :session
+        print(Base.invoke_in_world(world, OldWorldDep.f, "a"), " ")
+        using OldWorldUser
+        print(Base.invokelatest(OldWorldUser.callf))
+        """)
+    @test out == "any session"
+end
+
 precompile_test_harness("Generator nospecialize") do load_path
     write(joinpath(load_path, "GenNoSpec.jl"),
         """

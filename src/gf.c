@@ -1803,17 +1803,16 @@ static void cache_insert(
             min_valid == jl_atomic_load_relaxed(&definition->primary_world) &&
             !(jl_atomic_load_relaxed(&newmeth->dispatch_status) & METHOD_SIG_LATEST_ONLY);
 
-        // Combined trylock for both dispatch_status setting and max_world restoration
-        if ((should_set_dispatch_status || unconstrained_max) &&
+        // Combined trylock for both dispatch_status setting and max_world restoration,
+        // which are both right only if the result holds in the latest world
+        if (unconstrained_max &&
             jl_atomic_load_relaxed(&jl_world_counter) == current_world) {
             JL_LOCK(&world_counter_lock);
             if (jl_atomic_load_relaxed(&jl_world_counter) == current_world) {
                 if (should_set_dispatch_status) {
                     jl_atomic_store_relaxed(&newmeth->dispatch_status, METHOD_SIG_LATEST_ONLY);
                 }
-                if (unconstrained_max) {
-                    jl_atomic_store_relaxed(&newentry->max_world, ~(size_t)0);
-                }
+                jl_atomic_store_relaxed(&newentry->max_world, ~(size_t)0);
             }
             JL_UNLOCK(&world_counter_lock);
         }
