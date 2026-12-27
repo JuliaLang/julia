@@ -7,9 +7,9 @@ LLVM_ASSERT_JLL_VER := 23.1.4+5
 # Version number of LLVM
 LLVM_VER := 23.1.4
 # Git branch name in `LLVM_GIT_URL` repository
-LLVM_BRANCH=julia-23.1.4-5
+LLVM_BRANCH=julia23-next
 # Git ref in `LLVM_GIT_URL` repository
-LLVM_SHA1=julia-23.1.4-5
+LLVM_SHA1=40f01858ae9124fae51db4140dc23e79d6370b55
 
 ## Following options are used to automatically fetch patchset from Julia's fork.  This is
 ## useful if you want to build an external LLVM while still applying Julia's patches.
@@ -20,4 +20,4 @@ LLVM_JULIA_DIFF_GITHUB_REPO := https://github.com/llvm/llvm-project
 # Base GitHub ref for generating the diff.
 LLVM_BASE_REF := llvm:llvmorg-23.1.4
 # Julia fork's GitHub ref for generating the diff.
-LLVM_JULIA_REF := JuliaLang:$(LLVM_SHA1)
+LLVM_JULIA_REF := KenoAIStaging:$(LLVM_SHA1)
