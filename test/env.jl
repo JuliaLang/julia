@@ -40,6 +40,20 @@ let
     @test withenv(f, "KEY" => "VALUE")
 end
 
+@testset "withenv with different key types" begin
+    k1, k2 = randstring(25), randstring(25)
+    withenv(k1 => "1", SubString(k2) => "2", SubString(k1) => "3") do
+        @test ENV[k1] == "3"
+        @test ENV[k2] == "2"
+    end
+    @test !haskey(ENV, k1)
+    @test !haskey(ENV, k2)
+    withenv(k1 => "1", Base.AnnotatedString(k1, [(1:1, :a, 1)]) => "2") do
+        @test ENV[k1] == "2"
+    end
+    @test !haskey(ENV, k1)
+end
+
 @testset "withenv with a repeated key" begin
     key = randstring(25)
     withenv(key => "1", key => "2") do
