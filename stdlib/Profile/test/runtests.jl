@@ -477,6 +477,31 @@ end
     good
 end
 
+if Sys.islinux()
+    # The first sample must not need the lock of the dynamic linker, since the thread that
+    # is being sampled may hold it
+    @testset "sampling a thread in `dlsym`" begin
+        script = """
+            using Profile
+            lookup() = while Profile.len_data() == 0
+                ccall(:dlsym, Ptr{Cvoid}, (Ptr{Cvoid}, Cstring), C_NULL, "jl_nonexistent_symbol")
+            end
+            precompile(lookup, ())
+            @profile lookup()
+            """
+        # only the first sample of a process can deadlock, and not every time
+        for _ in 1:5
+            p = run(`$(Base.julia_cmd()) --startup-file=no -e $script`, devnull, stdout, stderr; wait=false)
+            # should be under 10 seconds, so give it 2 minutes then report failure
+            exited = timedwait(() -> process_exited(p), 120) === :ok
+            # a deadlocked process doesn't handle SIGQUIT
+            exited || kill(p, Base.SIGKILL)
+            @test success(p)
+            exited || break
+        end
+    end
+end
+
 if Sys.isbsd() || Sys.islinux()
     @testset "SIGINFO/SIGUSR1 profile triggering" begin
         let cmd = Base.julia_cmd()

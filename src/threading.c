@@ -400,8 +400,6 @@ JL_DLLEXPORT uint64_t jl_get_ptls_rng(void) JL_NOTSAFEPOINT
     return jl_current_task->ptls->rngseed;
 }
 
-typedef void (*unw_tls_ensure_func)(void) JL_NOTSAFEPOINT;
-
 // set thread local rng
 JL_DLLEXPORT void jl_set_ptls_rng(uint64_t new_seed) JL_NOTSAFEPOINT
 {
@@ -484,14 +482,7 @@ jl_ptls_t jl_init_threadtls(int16_t tid)
     jl_fence();
     uv_mutex_unlock(&tls_lock);
 
-#if !defined(_OS_WINDOWS_) && !defined(JL_DISABLE_LIBUNWIND) && !defined(LLVMLIBUNWIND) && !defined(JL_USE_FRAMEHOP)
-    // ensures libunwind TLS space for this thread is allocated eagerly
-    // to make unwinding async-signal-safe even when using thread local caches.
-    unw_tls_ensure_func jl_unw_ensure_tls = NULL;
-    jl_dlsym(jl_RTLD_DEFAULT_handle, "unw_ensure_tls", (void**)&jl_unw_ensure_tls, 0, 1);
-    if (jl_unw_ensure_tls)
-        jl_unw_ensure_tls();
-#endif
+    jl_unw_ensure_tls();
 
     return ptls;
 }
