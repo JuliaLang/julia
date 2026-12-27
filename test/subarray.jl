@@ -871,6 +871,13 @@ end
     @test @inferred(Base.unaliascopy(V))::typeof(V) == V == A[i1, 1:5, i2, i3]
     V = view(A, i1, 1:5, i3, i2)
     @test @inferred(Base.unaliascopy(V))::typeof(V) == V == A[i1, 1:5, i3, i2]
+    # more indices than their element type can count
+    a = collect(1:256)
+    i4 = repeat(UInt8[3, 2], 128)
+    V = view(a, i4)
+    @test @inferred(Base.unaliascopy(V))::typeof(V) == V == a[i4]
+    @views a[1:256] .= a[i4]
+    @test a == i4
 
     @testset "custom ranges" begin
         struct MyStepRange{T} <: OrdinalRange{T,T}
