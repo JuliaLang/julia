@@ -609,6 +609,14 @@ end
     @test length(r) == 366
 end
 
+@testset "iterating over more than typemax(Int32) elements" begin
+    r = DateTime(2020):Millisecond(1):DateTime(2021)
+    # A loop up to there takes seconds, so advance the index in the state instead.
+    # It must not wrap around where `Int` has 32 bits.
+    _, (len, i) = iterate(r)
+    @test iterate(r, (len, i + typemax(Int32)))[1] == r[Int64(typemax(Int32)) + 2]
+end
+
 # Issue #48209
 @testset "steprange_last overflow" begin
     epoch = Date(Date(1) - Day(1))
