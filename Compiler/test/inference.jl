@@ -9606,4 +9606,24 @@ end
 @test Base.infer_return_type(reassigned_load_assigned_copy, (Any,)) == Int
 @test reassigned_load_assigned_copy(1.5) === 0
 
+# a callee that assigns its argument slot says nothing about the argument of the caller
+const reassigned_argument_ref = Ref(true)
+function gen_reassigned_argument(world::UInt, source, _, x)
+    ci = make_codeinfo(Any[
+        Expr(:(=), SlotNumber(2), 1),
+        Expr(:call, getindex, GlobalRef(@__MODULE__, :reassigned_argument_ref)),
+        ReturnNode(SSAValue(2)),
+    ]; slottypes=Any[Any, Any])
+    ci.slotnames = Symbol[:var"#self#", :x]
+    ci.nargs = 2
+    ci.isva = false
+    ci
+end
+@eval function reassigned_argument(x)
+    $(Expr(:meta, :generated, gen_reassigned_argument))
+    $(Expr(:meta, :generated_only))
+end
+reassigned_argument_caller(x) = reassigned_argument(x) ? x + 10 : 0
+@test reassigned_argument_caller(3) === 13
+
 end # module inference
