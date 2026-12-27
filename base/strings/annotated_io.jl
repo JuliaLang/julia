@@ -255,10 +255,12 @@ function replace(out::AnnotatedIOBuffer, str::AnnotatedString, pat_f::Pair...; c
     bytepos = bytestart = firstindex(str.string)
     replacements = [(region = (bytestart - 1):(bytestart - 1), offset = position(out))]
     nrep = 1
-    while nrep <= count
+    atend = false
+    while nrep <= count && !atend
         repspans, ridx, xspan, newbytes, bytepos = @inline _replace_once(
             out.io, str.string, bytestart, e1, patterns, replacers, repspans, count, nrep, bytepos)
-        first(xspan) >= e1 && break
+        first(xspan) > e1 && break
+        atend = first(xspan) == e1 # an empty match at the end is the last one
         nrep += 1
         # NOTE: When the replaced pattern ends with a multi-codeunit character,
         # `xspan` only covers up to the start of that character. However,
@@ -272,7 +274,8 @@ function replace(out::AnnotatedIOBuffer, str::AnnotatedString, pat_f::Pair...; c
         destoff = first(xspan) - 1 + drift
         push!(replacements, thisrep)
         replacement = replacers[ridx]
-        _isannotated(replacement) || continue
+        # `newbytes` is 0 if an empty match right after another match was skipped
+        newbytes > 0 && _isannotated(replacement) || continue
         annots = annotations(replacement)
         annots′ = if eltype(annots) == Annotation # When it's a char not a string
             region = 1:newbytes

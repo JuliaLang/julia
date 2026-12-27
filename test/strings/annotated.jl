@@ -446,6 +446,16 @@ end
                 astr("heLo", (3:3, :red))
             @test replace(astr("ab", (1:2, :red)), r"" => "^") ==
                 astr("^a^b^", (2:2, :red), (4:4, :red))
+            @test replace(astr("ab", (1:2, :red)), r"$" => astr("X", (1:1, :blue))) ==
+                astr("abX", (1:2, :red), (3:3, :blue))
+            @test replace(astr("abc"), r"b" => "", r"$" => astr("X", (1:1, :blue)), count=2) ==
+                astr("acX", (3:3, :blue))
+            @test replace(astr(""), "" => astr("X", (1:1, :blue))) == astr("X", (1:1, :blue))
+            # annotations are only added for text that was inserted
+            let str = replace(astr("abc"), r"b*" => astr("X", (1:1, :blue)))
+                @test all(a -> String(str)[a.region] == "X", Base.annotations(str))
+                @test length(Base.annotations(str)) == count('X', String(str))
+            end
             @test replace(astr("abc", (1:3, :red)), r"b?" => "X") ==
                 astr("XaXcX", (2:2, :red), (4:4, :red))
             @test replace(astr("aaa", (1:3, :red)), r"a+" => "b") ==
