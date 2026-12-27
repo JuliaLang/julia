@@ -1980,7 +1980,7 @@ end
     A = Any[1,2,3]
     @test prepend!(A, view(A, 2:3)) == Any[2,3,1,2,3]
     A = [1,2,3]
-    @test prepend!(A, view(reinterpret(UInt64, A), 2:3)) == [2,3,1,2,3]
+    @test prepend!(A, view(reinterpret(UInt, A), 2:3)) == [2,3,1,2,3]
     A = [1,2,3,4]
     @test prepend!(A, view(A, [1 2; 3 4])) == [1,3,2,4,1,2,3,4]
     A = [1,2,3,4]
