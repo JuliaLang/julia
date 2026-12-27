@@ -181,10 +181,11 @@ end
         Base.annotations.([SubString(astr, 1, 3), SubString(astr, 6, lastindex(astr))])
     # Other predicates can look at the annotations
     @test findall(c -> !isempty(Base.annotations(c)), Base.AnnotatedString("abcd", [(2:3, :x, 1)])) == [2, 3]
-    # The annotations are not read for each character, or copied for each part
+    # The annotations are not read for each character, or copied for each part. Count allocations and
+    # not bytes, which for a large `Memory` depend on how much `malloc` gives
     let str(n) = Base.AnnotatedString("ab\n"^1000, [(3i+1:3i+2, :x, i) for i in 0:n-1]),
         none = str(0), many = str(999)
-        allocs(f, s) = @allocated f(s)
+        allocs(f, s) = @allocations f(s)
         for f in (split, s -> split(s, '\n'), s -> split(s, "b\n"), s -> rsplit(s, ('\n', ' ')), s -> rsplit(s, "b\n"),
                   s -> findall('\n', s), s -> Base.AnnotatedString(SubString(s, 2998, 2999)))
             allocs(f, none)
