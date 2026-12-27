@@ -188,6 +188,9 @@ function reprocess_instruction!(interp::AbstractInterpreter, inst::Instruction, 
             return false
         elseif head === :leave
             return false
+        elseif head === :invoke_modify
+            # Currently not modeled
+            return false
         else
             Core.println(stmt)
             error("reprocess_instruction!: unhandled expression found")
