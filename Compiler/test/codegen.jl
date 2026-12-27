@@ -906,7 +906,7 @@ end
 # LLVM knows that a store to a field leaves the other fields of the object alone. Otherwise, the loop would remain.
 mutable struct UnitCounter2; s::String; n::Int; last::Tuple{String,Int}; end
 count_units2(cs, s, k) = (c = cs[1]; for i in 1:k; c.n += ncodeunits(c.s); c.last = (s, i); end)
-if !is_debug_build && opt_level >= 2 && !coverage
+if !is_debug_build && opt_level >= 2 && !coverage && Base.USING_STOCK_GC # the write barrier of MMTk keeps the loop
     @test !occursin("phi", get_llvm(count_units2, Tuple{Vector{UnitCounter2},String,Int}, false))
 end
 
