@@ -39,11 +39,11 @@ macro nloops(N, itersym, rangeexpr, args...)
     _nloops(N, itersym, true, rangeexpr, args...)
 end
 
-function _nloops(N::Int, itersym::Symbol, esc_rng::Bool, arraysym::Symbol, args::Expr...)
+function _nloops(N::Int, itersym::Symbol, esc_rng::Bool, arraysym::Symbol, args...)
     _nloops(N, itersym, false, :(d->axes($(esc(arraysym)), d)), args...)
 end
 
-function _nloops(N::Int, itersym::Symbol, esc_rng::Bool, rangeexpr::Expr, args::Expr...)
+function _nloops(N::Int, itersym::Symbol, esc_rng::Bool, rangeexpr::Expr, args...)
     if rangeexpr.head !== :->
         throw(ArgumentError("second argument must be an anonymous function expression to compute the range"))
     end
@@ -57,8 +57,9 @@ function _nloops(N::Int, itersym::Symbol, esc_rng::Bool, rangeexpr::Expr, args::
         itervar = esc(itervar)
         rng = inlineanonymous(rangeexpr, dim)
         esc_rng && (rng = esc(rng))
-        preexpr = length(args) > 1 ? esc(inlineanonymous(args[1], dim)) : nothing
-        postexpr = length(args) > 2 ? esc(inlineanonymous(args[2], dim)) : nothing
+        preexpr, postexpr = map((1, 2)) do i
+            length(args) > i && args[i] !== :nothing ? esc(inlineanonymous(args[i], dim)) : nothing
+        end
         ex = quote
             for $itervar = $rng
                 $preexpr

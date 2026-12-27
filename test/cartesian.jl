@@ -6,6 +6,17 @@ ex = Base.Cartesian.exprresolve(:(if 5 > 4; :x; else :y; end))
 
 @test Base.Cartesian.lreplace_string!("val_col", Base.Cartesian.LReplace{String}(:col, "col", 1)) == "val_1"
 @test Base.setindex(CartesianIndex(1,5,4),3,2) == CartesianIndex(1, 3, 4)
+@testset "`@nloops` with expressions that are not an `Expr`" begin
+    A = ones(2, 3)
+    n = 0
+    Base.Cartesian.@nloops 2 i A nothing d -> (n += d) begin end
+    @test n == 2*3 + 2*3
+    Base.Cartesian.@nloops 2 i A nothing nothing (n += 1)
+    @test n == 2*3 + 2*3 + 2*3
+    n = 2*3 + 2*3
+    Base.Cartesian.@nloops 2 i A d -> (n -= d) nothing
+    @test n == 0
+end
 @testset "Expression Resolve" begin
     @test Base.Cartesian.exprresolve(:(1 + 3)) == 4
     ex1 = Expr(:ref, [1, 2, 3], 2)
