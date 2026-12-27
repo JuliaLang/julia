@@ -222,6 +222,10 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
     // Each intersect_all starts a new scope.
     int vararg_elements;
     unsigned nchoices; // how often a union was intersected, or Varargs were taken as empty
+    // Two Varargs in a parameter have elements in common, but were not taken as empty
+    int8_t nonempty_varargs;
+    // Take them as empty if `<:` doesn't find that their elements can be equal
+    int8_t empty_varargs;
 } jl_stenv_t;
 
 // state manipulation utilities
@@ -3680,6 +3684,7 @@ static void init_stenv(jl_stenv_t *e, jl_value_t **env, int envsz)
     e->Loffset = 0;
     e->vararg_elements = 0;
     e->nchoices = 0;
+    e->nonempty_varargs = e->empty_varargs = 0;
     e->Lunions.depth = 0;      e->Runions.depth = 0;
     e->Lunions.more = 0;       e->Runions.more = 0;
     e->Lunions.used = 0;       e->Runions.used = 0;
@@ -5643,6 +5648,22 @@ static int set_vararg_length(jl_varbinding_t *N, ssize_t n, jl_stenv_t *e) JL_CA
     return N == NULL || !jl_is_long(N->lb) || jl_unbox_long(N->lb) == n;
 }
 
+static int equal_in_env_existential(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAFEPOINT
+{
+    jl_savedenv_t se;
+    save_env(e, &se, 1);
+    int eq = subtype_in_env_existential(x, y, e);
+    if (eq) {
+        restore_env(e, &se, 1);
+        flip_offset(e);
+        eq = subtype_in_env_existential(y, x, e);
+        flip_offset(e);
+    }
+    restore_env(e, &se, 1);
+    free_env(&se);
+    return eq;
+}
+
 static jl_value_t *intersect_varargs(jl_vararg_t *vmx, jl_vararg_t *vmy, ssize_t offset, jl_stenv_t *e, jl_param_pos_t param) JL_CANSAFEPOINT
 {
     // Vararg: covariant in first parameter, invariant in second
@@ -5677,6 +5698,20 @@ static jl_value_t *intersect_varargs(jl_vararg_t *vmx, jl_vararg_t *vmy, ssize_t
     }
     if (ii == jl_bottom_type)
         return jl_bottom_type;
+    // In an invariant parameter, both tuples have to be the same type. If the element types can't be
+    // equal, the Varargs have to be empty. As in `subtype`, `Tuple{Vararg{T}}` is not taken as the
+    // type `Tuple{}` there, so a Vararg without a length is not empty.
+    if (param == PARAM_INVARIANT && xp2 && yp2) {
+        e->nonempty_varargs = 1;
+        if (e->empty_varargs) {
+            JL_GC_PUSH1(&ii);
+            if (!equal_in_env_existential(xp1, yp1, e))
+                ii = jl_bottom_type;
+            JL_GC_POP();
+            if (ii == jl_bottom_type)
+                return jl_bottom_type;
+        }
+    }
     if (!xp2 && !yp2) {
         if (obviously_egal(xp1, ii))
             ii = (jl_value_t*)vmx;
@@ -5941,7 +5976,7 @@ static jl_value_t *intersect_sub_datatype(jl_datatype_t *xd, jl_datatype_t *yd, 
     return (jl_value_t*)xd;
 }
 
-static jl_value_t *intersect_invariant(jl_value_t *x, jl_value_t *y, jl_stenv_t *e)
+static jl_value_t *intersect_invariant_(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAFEPOINT
 {
     if (e->Loffset == 0 && !jl_has_free_typevars(x) && !jl_has_free_typevars(y)) {
         return (jl_subtype(x,y) && jl_subtype(y,x)) ? y : NULL;
@@ -5962,21 +5997,32 @@ static jl_value_t *intersect_invariant(jl_value_t *x, jl_value_t *y, jl_stenv_t 
         flip_vars(e); flip_offset(e);
         return jl_bottom_type;
     }
-    jl_savedenv_t se;
     JL_GC_PUSH1(&ii);
-    save_env(e, &se, 1);
-    if (!subtype_in_env_existential(x, y, e))
+    if (!equal_in_env_existential(x, y, e))
         ii = NULL;
-    else {
-        restore_env(e, &se, 1);
-        flip_offset(e);
-        if (!subtype_in_env_existential(y, x, e))
-            ii = NULL;
-        flip_offset(e);
-    }
-    restore_env(e, &se, 1);
-    free_env(&se);
     JL_GC_POP();
+    return ii;
+}
+
+// Return NULL if `x` and `y` can't be equal
+static jl_value_t *intersect_invariant(jl_value_t *x, jl_value_t *y, jl_stenv_t *e)
+{
+    if (e->empty_varargs || !jl_is_tuple_type(jl_unwrap_unionall(x)) || !jl_is_tuple_type(jl_unwrap_unionall(y)))
+        return intersect_invariant_(x, y, e);
+    int8_t nonempty = e->nonempty_varargs;
+    jl_savedenv_t se;
+    save_env(e, &se, 1);
+    e->nonempty_varargs = 0;
+    jl_value_t *ii = intersect_invariant_(x, y, e);
+    if (ii == NULL && e->nonempty_varargs) {
+        // Only do this now, since `<:` can also miss that the elements of Varargs can be equal
+        restore_env(e, &se, 1);
+        e->empty_varargs = 1;
+        ii = intersect_invariant_(x, y, e);
+        e->empty_varargs = 0;
+    }
+    e->nonempty_varargs |= nonempty;
+    free_env(&se);
     return ii;
 }
 

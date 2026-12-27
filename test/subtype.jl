@@ -3945,6 +3945,11 @@ end
                                                             Tuple{Any, Vararg{Tuple{Vararg{Union{Missing,String}}}}})
 @test typeintersect(Ref{NTuple{M,NTuple{M,Tuple{Vararg{Vector{S}}}}}} where {M,S}, Ref{NTuple{M,Tuple{Any,Vararg{NTuple{M,Vector{T}},N}}}} where {M,N,T}) === Ref{Tuple{}}
 
+# If the elements of `Vararg`s in a parameter can't be equal, there are none. But `<:` can miss that they can be equal.
+@test typeintersect(Ref{NTuple{N,Int}} where N, Ref{NTuple{N,Real}} where N) === Ref{Tuple{}}
+@test Tuple{Val{0}, Ref{Tuple{Ref{Tuple{}}}}} <: typeintersect(Tuple{Val{N}, Ref{NTuple{M,Ref{NTuple{N,X}} where X}}} where {N,M},
+                                                               Tuple{Val{0}, Ref{NTuple{L,Ref{Z}}}} where {L,Z})
+
 # issue #65566: each variable of a `Union` member used to be intersected twice, nested
 struct Cache65566{P, M} end
 struct Problem65566{A, B, C, D, E, F, G, H, I, J} end
