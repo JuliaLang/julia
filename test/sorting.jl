@@ -841,6 +841,20 @@ end
         @test partialsort(v, k) == partialsort(v, k; scratch)
         @test partialsort!(copy(v), k) == partialsort!(copy(v), k; scratch)
     end
+    # The size of the vector is not a multiple of the element size of the scratch space
+    for (v, S) in ((Float32.(25:-1:1), Int64), (Int8.(31:-1:1), Int64),
+                   ([(i, i, i) for i in Int64(25):-1:1], Int128))
+        for n in (0, 49, 50)
+            @test partialsort!(copy(v), 10; scratch=Vector{S}(undef, n)) == v[end-9]
+        end
+    end
+    # a scratch space that is already large enough keeps its size
+    scratch = Vector{UInt64}(undef, 100)
+    @test partialsort!(Float64.(25:-1:1), 10; scratch) == 10
+    @test length(scratch) == 100
+    # elements without a size
+    @test partialsort!(collect(25:-1:1), 10; scratch=Nothing[]) == 10
+    @test partialsort!(fill(nothing, 25), 10; scratch=Int[], lt=Returns(false)) === nothing
 end
 
 @testset "sorting preserves identity" begin
