@@ -1127,6 +1127,17 @@ end
     @test Base.mightalias(@view(C[begin:2:end, :, 1]), view(A, :, :, 2)) # This is overly conservative
 end
 
+@testset "aliasing checks with arrays of CartesianIndex" begin
+    M = [1 2 3; 4 5 6; 7 8 9]
+    inds = [CartesianIndex(3, 3), CartesianIndex(2, 2), CartesianIndex(1, 1)]
+    for row in (1, 1:1, [1]), I in (inds, StepRangeLen(inds[1], CartesianIndex(-1, -1), 3))
+        @test Base.mightalias(view(M, row, :), view(M, I))
+        @test Base.mightalias(view(M, I), view(M, row, :))
+    end
+    @views M[1, :] .= M[inds]
+    @test M == [9 5 1; 4 5 6; 7 8 9]
+end
+
 @testset "aliasing check with reshaped subarrays" begin
     C = rand(2,1)
     V1 = @view C[1, :]
