@@ -2845,14 +2845,22 @@ function keywords_method_def_expr(ctx, src, mtable, sparams, argl, body, rett, o
                 # static parameters don't have values yet, so don't assert the
                 # declared kw type here if it contains any static params.  bad
                 # types will trigger a MethodError when calling body instead.
+                getkw_tmp = ssavar(ctx, decl)
+                check_kw = @ast ctx decl [:if
+                    [:call "isa"::core getkw_tmp decl[2]]
+                    (::nothing)
+                    [:call "throw"::core
+                        [:new "TypeError"::core
+                            "keyword argument"::symbol
+                            sym decl[2] getkw_tmp]]]
+                # the positional args may leave a static parameter without a value
+                for sp in mapindex(pos_sparams, 1)
+                    contains_identifier(decl[2], sp) || continue
+                    check_kw = @ast ctx decl [:if [:isdefined sp] check_kw (::nothing)]
+                end
                 get_kw = @ast ctx decl [:block
-                    getkw_tmp := get_kw
-                    [:if [:call "isa"::core getkw_tmp decl[2]]
-                        (::nothing)
-                        [:call "throw"::core
-                            [:new "TypeError"::core
-                                "keyword argument"::symbol
-                                sym decl[2] getkw_tmp]]]
+                    [:(=) getkw_tmp get_kw]
+                    check_kw
                     getkw_tmp]
             end
             push!(kw_assigns, @ast ctx decl [:(=) tmp [:block

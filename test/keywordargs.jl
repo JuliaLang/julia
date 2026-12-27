@@ -133,6 +133,14 @@ end
     @test f30792(2im) === Int
     @test f30792(2im, b=3) === Int
     @test_throws TypeError f30792(2im, b=3.0)
+
+    # type parameter that the positional arguments may leave without a value
+    kwf9(x::Union{T,Nothing}; k::T=1) where {T} = T
+    @test kwf9(nothing; k=2.5) === Float64
+    @test_throws TypeError kwf9(1; k=2.5)
+    kwf10(x::T...; k::Vector{T}=[1]) where {T} = T
+    @test kwf10(; k=[2.5]) === Float64
+    @test_throws MethodError kwf10(; k=2.5)
 end
 # try to confuse it with quoted symbol
 kwf8(x::MIME{:T};k::T=0) where {T} = 0

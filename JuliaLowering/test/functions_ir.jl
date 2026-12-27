@@ -2022,30 +2022,33 @@ end
     9   (= slot₇/#kwtmp# %₈)
     10  slot₇/#kwtmp#
     11  (call core.isdefined slot₂/kws :b)
-    12  (gotoifnot %₁₁ label₂₃)
+    12  (gotoifnot %₁₁ label₂₆)
     13  (call core.getfield slot₂/kws :b)
-    14  static_parameter₁
-    15  (call core.isa %₁₃ %₁₄)
-    16  (gotoifnot %₁₅ label₁₈)
-    17  (goto label₂₁)
-    18  static_parameter₁
-    19  (new core.TypeError :keyword argument :b %₁₈ %₁₃)
-    20  (call core.throw %₁₉)
-    21  (= slot₇/#kwtmp# %₁₃)
-    22  (goto label₂₅)
-    23  TestMod.b_def
-    24  (= slot₇/#kwtmp# %₂₃)
-    25  slot₇/#kwtmp#
-    26  (call top.keys slot₂/kws)
-    27  (call core.tuple :a :b)
-    28  (call top.diff_names %₂₆ %₂₇)
-    29  (call top.isempty %₂₈)
-    30  (gotoifnot %₂₉ label₃₂)
-    31  (goto label₃₃)
-    32  (call top.kwerr slot₂/kws slot₃/#self# slot₄/x)
-    33  TestMod.#f_kw_sparams#kw_body#5
-    34  (call %₃₃ %₁₀ %₂₅ slot₃/#self# slot₄/x)
-    35  (return %₃₄)
+    14  (isdefined static_parameter₁)
+    15  (gotoifnot %₁₄ label₂₄)
+    16  static_parameter₁
+    17  (call core.isa %₁₃ %₁₆)
+    18  (gotoifnot %₁₇ label₂₀)
+    19  (goto label₂₃)
+    20  static_parameter₁
+    21  (new core.TypeError :keyword argument :b %₂₀ %₁₃)
+    22  (call core.throw %₂₁)
+    23  (goto label₂₄)
+    24  (= slot₇/#kwtmp# %₁₃)
+    25  (goto label₂₈)
+    26  TestMod.b_def
+    27  (= slot₇/#kwtmp# %₂₆)
+    28  slot₇/#kwtmp#
+    29  (call top.keys slot₂/kws)
+    30  (call core.tuple :a :b)
+    31  (call top.diff_names %₂₉ %₃₀)
+    32  (call top.isempty %₃₁)
+    33  (gotoifnot %₃₂ label₃₅)
+    34  (goto label₃₆)
+    35  (call top.kwerr slot₂/kws slot₃/#self# slot₄/x)
+    36  TestMod.#f_kw_sparams#kw_body#5
+    37  (call %₃₆ %₁₀ %₂₈ slot₃/#self# slot₄/x)
+    38  (return %₃₇)
 35  latestworld
 36  TestMod.f_kw_sparams
 37  (return %₃₆)
