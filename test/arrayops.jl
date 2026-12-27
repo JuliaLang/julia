@@ -1497,6 +1497,12 @@ end
     b = [3, 1, 4, 2]
     copyto!(view(a, b), a)
     @test a == [2 1; 4 3]
+
+    # a mask that spans more than one chunk of a BitArray
+    B = falses(65)
+    B[1] = true
+    B[trues(65)] = view(B, 65:-1:1)
+    @test findall(B) == [65]
 end
 
 @testset "Base.mightalias unit tests" begin
