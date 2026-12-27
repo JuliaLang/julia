@@ -384,7 +384,9 @@ $(BUILDDIR)/jl_codegen_hash.inc: $(CODEGEN_SRCS_HASH) $(HEADERS) $(LLVM_CONFIG_A
 	    $(CXX) $(LLVM_CXXFLAGS) $(SHIPFLAGS) $(JCPPFLAGS) $(JCXXFLAGS) $(CXX_DISABLE_ASSERTION) -E -P -MD -MP -MT $@ -MF $$TMPFILE.d.tmp $$f >> $$TMPFILE.i || exit 1; \
 	    cat $$TMPFILE.d.tmp >> $$TMPFILE.d; \
 	done; \
-	cat /dev/null $(LLVM_HASH_LIBS) >> $$TMPFILE.i || exit 1; \
+	for f in $(LLVM_HASH_LIBS); do \
+	    $(SHA256SUM) < $$f >> $$TMPFILE.i || exit 1; \
+	done; \
 	$(SHA256SUM) < $$TMPFILE.i | sed -E 's/^([0-9a-f]+).*/#define JL_CODEGEN_SRC_HASH "\1"/g' > $$TMPFILE; \
 	rm -f $$TMPFILE.i $$TMPFILE.d.tmp; \
 	mv $$TMPFILE.d $@.d; \
