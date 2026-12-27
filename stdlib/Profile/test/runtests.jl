@@ -251,6 +251,14 @@ end
         "     3         3 /a/file1.jl     1 f1"]
     @test printed(format = :flat, C = true)[end] == "     1         1 libc.c          ? cfun"
     @test_throws "output format :bogus not recognized" printed(format = :bogus)
+    # the function column takes all the width that the other columns leave
+    for n in (25, 40)
+        io = IOBuffer()
+        func = "f"^n
+        Profile.print(IOContext(io, :displaysize => (50, 80)), Profile.add_fake_meta(UInt64[1, 0]),
+            Dict{UInt64,Vector{StackFrame}}(1 => [sf(Symbol(func), "f.jl", 1)]); format = :flat)
+        @test occursin(func, String(take!(io)))
+    end
 
     @test Profile.callers("f1", data, lidict; filename = "/a/file1.jl") == [(3, lidict[0x1002][1]), (1, lidict[0x1003][1])]
     @test Profile.callers("f2", data, lidict; filename = "/a/file2.jl", linerange = 1:5) == [(2, lidict[0x1003][1]), (1, lidict[0x1001][1])]

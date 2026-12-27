@@ -998,13 +998,8 @@ function print_flat(io::IO, lilist::Vector{StackFrame},
     wline = max(5, ndigits(maxline))
     ntext = max(20, cols - wcounts - wself - wline - 3)
     maxfunc += 25 # for type signatures
-    if maxfile + maxfunc <= ntext
-        wfile = maxfile
-        wfunc = ntext - maxfunc # take the full width (for type sig)
-    else
-        wfile = 2*ntext÷5
-        wfunc = 3*ntext÷5
-    end
+    wfile = maxfile + maxfunc <= ntext ? maxfile : min(maxfile, 2*ntext÷5)
+    wfunc = ntext - wfile # take the full width (for type sig)
     println(io, lpad("Count", wcounts, " "), " ", lpad("Overhead", wself, " "), " ",
             rpad("File", wfile, " "), " ", lpad("Line", wline, " "), " Function")
     println(io, lpad("=====", wcounts, " "), " ", lpad("========", wself, " "), " ",
