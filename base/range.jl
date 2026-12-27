@@ -1468,7 +1468,7 @@ _reverse(r::LinRange{T}, ::Colon) where {T} = typeof(r)(r.stop, r.start, length(
 ## sorting ##
 
 issorted(r::AbstractUnitRange) = true
-issorted(r::AbstractRange) = length(r) <= 1 || step(r) >= zero(step(r))
+issorted(r::AbstractRange) = isempty(r) || _has_length_one(r) || step(r) >= zero(step(r))
 
 sort(r::AbstractUnitRange) = r
 sort!(r::AbstractUnitRange) = r
