@@ -1517,6 +1517,76 @@ mktempdir() do dir
         end
     end
 
+    @testset "Use objects of closed repo" begin
+        repo = LibGit2.GitRepo(cache_repo)
+        head_name = LibGit2.with(LibGit2.name, LibGit2.head(repo))
+        ref = LibGit2.GitReference(repo, head_name)
+        cmt = LibGit2.GitCommit(repo, "HEAD")
+        tree = LibGit2.GitTree(repo, "HEAD^{tree}")
+        idx = LibGit2.GitIndex(repo)
+        diff = LibGit2.diff_tree(repo, tree, tree)
+        ann = LibGit2.GitAnnotated(repo, "HEAD")
+        description = LibGit2.GitDescribeResult(repo)
+        walker = LibGit2.push_head!(LibGit2.GitRevWalker(repo))
+        remote = LibGit2.GitRemoteAnon(repo, cache_repo)
+        rebase = LibGit2.GitRebase(repo, ann, LibGit2.GitAnnotated(repo, "HEAD~1"),
+                                   opts=LibGit2.RebaseOptions(inmemory=Cint(1)))
+        sig = convert(LibGit2.GitSignature, test_sig)
+        callbacks = LibGit2.RemoteCallbacks()
+        head_oid = LibGit2.GitHash(cmt)
+        close(repo)
+        open_repo = LibGit2.GitRepo(cache_repo)
+        open_tree = LibGit2.GitTree(open_repo, "HEAD^{tree}")
+
+        # libgit2 would use the freed repository in these
+        for (T, fs) in [
+                "GitReference" => [() -> LibGit2.ishead(ref), () -> LibGit2.upstream(ref),
+                                   () -> LibGit2.peel(ref), () -> LibGit2.target!(ref, head_oid),
+                                   () -> LibGit2.delete_branch(ref), () -> LibGit2.GitAnnotated(open_repo, ref)],
+                "GitCommit" => [() -> LibGit2.parent(cmt, 1), () -> LibGit2.GitTree(cmt),
+                                () -> LibGit2.peel(cmt), () -> LibGit2.GitShortHash(cmt),
+                                () -> LibGit2.GitDescribeResult(cmt), () -> LibGit2.cherrypick(open_repo, cmt)],
+                "GitTree" => [() -> tree["$test_dir/file"], () -> haskey(tree, test_dir),
+                              () -> LibGit2.treewalk((root, entry) -> Cint(0), tree),
+                              () -> LibGit2.read_tree!(idx, tree),
+                              () -> LibGit2.diff_tree(open_repo, tree), () -> LibGit2.diff_tree(open_repo, tree, cached=true),
+                              () -> LibGit2.diff_tree(open_repo, tree, open_tree), () -> LibGit2.diff_tree(open_repo, open_tree, tree),
+                              () -> LibGit2.apply_to_tree(open_repo, tree, diff)],
+                "GitAnnotated" => [() -> LibGit2.merge!(open_repo, [ann])],
+                "GitDescribeResult" => [() -> LibGit2.format(description)],
+                "GitRevWalker" => [() -> iterate(walker), () -> LibGit2.push_head!(walker),
+                                   () -> LibGit2.push!(walker, head_oid), () -> LibGit2.push!(walker, "HEAD~1..HEAD")],
+                "GitRemote" => [() -> LibGit2.fetch(remote, String[]), () -> LibGit2.push(remote, String[]),
+                                () -> LibGit2.connect(remote, LibGit2.Consts.DIRECTION_FETCH, callbacks)],
+                "GitRebase" => [() -> iterate(rebase), () -> LibGit2.commit(rebase, sig),
+                                () -> LibGit2.finish(rebase, sig), () -> LibGit2.abort(rebase)]]
+            for f in fs
+                @test_throws AssertionError("the repository of this $T is closed") f()
+            end
+        end
+
+        # These only need the object
+        @test sprint(show, ref) == "GitReference:\nBranch with name $head_name\nRepository is closed.\n"
+        @test LibGit2.GitHash(ref) == head_oid
+        @test LibGit2.parentcount(cmt) == 1
+        @test LibGit2.filename(tree[1]) == test_dir
+        @test LibGit2.name(remote) == ""
+
+        # A detached remote never had a repository
+        LibGit2.with(LibGit2.GitRemoteDetached(cache_repo)) do remote
+            LibGit2.connect(remote, LibGit2.Consts.DIRECTION_FETCH, callbacks)
+            @test LibGit2.connected(remote)
+        end
+
+        # They can still be closed
+        for obj in (ref, cmt, tree, idx, diff, ann, description, walker, remote, rebase)
+            close(obj)
+            @test isempty(obj)
+        end
+        close(open_tree)
+        close(open_repo)
+    end
+
     @testset "Show closed repo" begin
         # Make sure this doesn't crash
         buf = IOBuffer()

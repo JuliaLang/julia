@@ -29,6 +29,7 @@ end
 function Base.iterate(w::GitRevWalker, _state=nothing)
     ensure_initialized()
     id_ptr = Ref(GitHash())
+    check_repository(w)
     err = ccall((:git_revwalk_next, libgit2), Cint,
                 (Ptr{GitHash}, Ptr{Cvoid}), id_ptr, w)
     if err == Cint(Error.GIT_OK)
@@ -51,6 +52,7 @@ during the walk.
 """
 function push_head!(w::GitRevWalker)
     ensure_initialized()
+    check_repository(w)
     @check ccall((:git_revwalk_push_head, libgit2), Cint, (Ptr{Cvoid},), w)
     return w
 end
@@ -64,12 +66,14 @@ of that year as `cid` and then passing the resulting `w` to [`LibGit2.map`](@ref
 """
 function push!(w::GitRevWalker, cid::GitHash)
     ensure_initialized()
+    check_repository(w)
     @check ccall((:git_revwalk_push, libgit2), Cint, (Ptr{Cvoid}, Ptr{GitHash}), w, Ref(cid))
     return w
 end
 
 function push!(w::GitRevWalker, range::AbstractString)
     ensure_initialized()
+    check_repository(w)
     @check ccall((:git_revwalk_push_range, libgit2), Cint, (Ptr{Cvoid}, Ptr{UInt8}), w, range)
     return w
 end

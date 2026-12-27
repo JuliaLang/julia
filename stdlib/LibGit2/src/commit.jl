@@ -168,6 +168,7 @@ See also [`parentcount`](@ref), [`parent_id`](@ref).
 """
 function parent(c::GitCommit, n)
     ptr_ref = Ref{Ptr{Cvoid}}()
+    check_repository(c)
     @check ccall((:git_commit_parent, libgit2), Cint,
                  (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}, Cuint), ptr_ref, c, n - 1)
     return GitCommit(c.owner, ptr_ref[])

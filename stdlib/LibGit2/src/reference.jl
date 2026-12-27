@@ -139,6 +139,7 @@ end
 function ishead(ref::GitReference)
     isempty(ref) && return false
     ensure_initialized()
+    check_repository(ref)
     err = ccall((:git_branch_is_head, libgit2), Cint,
                   (Ptr{Cvoid},), ref)
     return err == 1
@@ -174,7 +175,9 @@ function Base.show(io::IO, ref::GitReference)
         println(io, "Remote with name ", name(ref))
     elseif isbranch(ref)
         println(io, "Branch with name ", name(ref))
-        if ishead(ref)
+        if isempty(repository(ref))
+            println(io, "Repository is closed.")
+        elseif ishead(ref)
             println(io, "Branch is HEAD.")
         else
             println(io, "Branch is not HEAD.")
@@ -200,6 +203,7 @@ then `ref` will be peeled until an object other than a [`GitTag`](@ref) is obtai
 function peel(::Type{T}, ref::GitReference) where T<:GitObject
     ensure_initialized()
     obj_ptr_ptr = Ref{Ptr{Cvoid}}(C_NULL)
+    check_repository(ref)
     @check ccall((:git_reference_peel, libgit2), Cint,
                  (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}, Cint), obj_ptr_ptr, ref, Consts.OBJECT(T))
     return T(ref.owner, obj_ptr_ptr[])
@@ -249,6 +253,7 @@ Delete the branch pointed to by `branch`.
 """
 function delete_branch(branch::GitReference)
     ensure_initialized()
+    check_repository(branch)
     @check ccall((:git_branch_delete, libgit2), Cint, (Ptr{Cvoid},), branch)
 end
 
@@ -308,6 +313,7 @@ function upstream(ref::GitReference)
     isempty(ref) && return nothing
     ensure_initialized()
     ref_ptr_ptr = Ref{Ptr{Cvoid}}(C_NULL)
+    check_repository(ref)
     err = ccall((:git_branch_upstream, libgit2), Cint,
                   (Ref{Ptr{Cvoid}}, Ptr{Cvoid},), ref_ptr_ptr, ref)
     if err != Int(Error.GIT_OK)
@@ -327,6 +333,7 @@ repository(ref::GitReference) = ref.owner
 function target!(ref::GitReference, new_oid::GitHash; msg::AbstractString="")
     ensure_initialized()
     ref_ptr_ptr = Ref{Ptr{Cvoid}}(C_NULL)
+    check_repository(ref)
     @check ccall((:git_reference_set_target, libgit2), Cint,
              (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}, Ptr{GitHash}, Cstring),
              ref_ptr_ptr, ref, Ref(new_oid), isempty(msg) ? C_NULL : msg)

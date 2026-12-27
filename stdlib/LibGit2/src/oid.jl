@@ -159,6 +159,7 @@ unambiguously identify the object in the repository.
 function GitShortHash(obj::GitObject)
     ensure_initialized()
     buf_ref = Ref(Buffer())
+    check_repository(obj)
     @check ccall((:git_object_short_id, libgit2), Cint,
                  (Ptr{Buffer},Ptr{Cvoid}), buf_ref, obj)
     sid = GitShortHash(buf_ref[])

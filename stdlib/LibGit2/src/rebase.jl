@@ -47,6 +47,7 @@ end
 
 function Base.iterate(rb::GitRebase, _state=nothing)
     ensure_initialized()
+    check_repository(rb)
     rb_op_ptr_ptr = Ref{Ptr{RebaseOperation}}(C_NULL)
     GC.@preserve rb begin
         err = ccall((:git_rebase_next, libgit2), Cint,
@@ -76,6 +77,7 @@ the commit has already been applied.
 """
 function commit(rb::GitRebase, sig::GitSignature)
     ensure_initialized()
+    check_repository(rb)
     oid_ptr = Ref(GitHash())
     try
         @check ccall((:git_rebase_commit, libgit2), Error.Code,
@@ -100,6 +102,7 @@ rebase had completed), and `-1` for other errors.
 """
 function abort(rb::GitRebase)
     ensure_initialized()
+    check_repository(rb)
     return ccall((:git_rebase_abort, libgit2), Csize_t,
                       (Ptr{Cvoid},), rb)
 end
@@ -113,6 +116,7 @@ rebase finishes successfully, `-1` if there is an error.
 """
 function finish(rb::GitRebase, sig::GitSignature)
     ensure_initialized()
+    check_repository(rb)
     return ccall((:git_rebase_finish, libgit2), Csize_t,
                   (Ptr{Cvoid}, Ptr{SignatureStruct}),
                    rb, sig)

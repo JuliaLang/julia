@@ -2,6 +2,7 @@
 
 function GitTree(c::GitCommit)
     tree_out = Ref{Ptr{Cvoid}}(C_NULL)
+    check_repository(c)
     @check ccall((:git_commit_tree, libgit2), Cint, (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}), tree_out, c)
     GitTree(repository(c), tree_out[])
 end
@@ -47,6 +48,7 @@ that the entry will be skipped if `post` is `false`.
 """
 function treewalk(f, tree::GitTree, post::Bool = false)
     ensure_initialized()
+    check_repository(tree)
     # NOTE: don't use @check/GitError directly, because the code can be arbitrary
     payload = Any[ tree, f ]
     cbf = @cfunction(function treewalk_callback(root_cstr::Cstring, entry_ptr::Ptr{Cvoid}, payload::Vector{Any})::Cint
@@ -189,6 +191,7 @@ function _getindex(tree::GitTree, target::AbstractString)
     end
 
     entry = Ref{Ptr{Cvoid}}(C_NULL)
+    check_repository(tree)
     err = ccall((:git_tree_entry_bypath, libgit2), Cint, (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}, Cstring), entry, tree, target)
     err == Int(Error.ENOTFOUND) && return nothing
     err < 0 && throw(Error.GitError(err))
@@ -246,6 +249,7 @@ function apply_to_tree(repo::GitRepo, preimage::GitTree, diff::GitDiff, options:
     ensure_initialized()
     out_index_ptr = Ref{Ptr{Cvoid}}(C_NULL)
     opts_ptr = Ref(options)
+    check_repository(preimage)
     @check ccall((:git_apply_to_tree, libgit2), Cint,
                  (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{ApplyOptions}),
                  out_index_ptr, repo, preimage, diff, opts_ptr)
