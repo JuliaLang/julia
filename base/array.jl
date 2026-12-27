@@ -3313,7 +3313,7 @@ vectorfilter(T::Type, f, v) = T[x for x in v if f(x)]
 
 function intersect(itr, itrs...)
     T = promote_eltype(itr, itrs...)
-    keep = intersect!(Set{T}(itr), itrs...)
+    keep = intersect!(Set{eltype(itr)}(itr), itrs...)
     vectorfilter(T, _shrink_filter!(keep), itr)
 end
 
