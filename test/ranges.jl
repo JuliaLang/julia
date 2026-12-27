@@ -2576,18 +2576,104 @@ end
                 @test (@inferred broadcast(+, r, x)) == [6, 4, 2] .+ x
                 @test (@inferred broadcast(+, x, r)) == x .+ [6, 4, 2]
                 @test (@inferred broadcast(-, r, x)) == [6, 4, 2] .- x
+                @test (@inferred broadcast(-, x, r)) == x .- [6, 4, 2]
+                @test (@inferred broadcast(*, r, x)) == (@inferred broadcast(*, x, r)) == x .* [6, 4, 2]
+                @test (@inferred broadcast(/, r, x)) == (@inferred broadcast(\, x, r)) == [6, 4, 2] ./ x
                 @test sum(r .+ x) == 12 + 3x
             end
             # the step is still unsigned if the elements are
             @test (r .+ 1).step === r.step
             @test r .+ 1 == [7, 5, 3]
+            @test 3 .* r == [18, 12, 6]
+            @test 10 .- r == [4, 6, 8]
+            @test (@inferred reverse(r)) == [2, 4, 6]
+            @test .-r == .-T[6, 4, 2]
+            # conversions
+            @test (@inferred float(r)) == (@inferred broadcast(big, r)) == [6, 4, 2]
+            for F in (T <: Complex ? (ComplexF64, Complex{BigInt}) : (Float32, Float64, BigFloat, BigInt))
+                @test (@inferred StepRangeLen{F}(r)) == StepRangeLen{F,F,F,Int}(r) == [6, 4, 2]
+            end
+            for r2 in (StepRangeLen(0.5, 1, 3), StepRangeLen(big(1), 1, 3), 0.5:2.5)
+                T <: Complex && r2 === 0.5:2.5 && continue # no complex `TwicePrecision`
+                v = collect(r2)
+                @test (@inferred r + r2) == (@inferred r2 + r) == [6, 4, 2] + v
+                @test (@inferred r - r2) == [6, 4, 2] - v
+                @test (@inferred r2 - r) == v - [6, 4, 2]
+            end
         end
         @test 0.5 .+ (T(2) .* s) == [2.5, 4.5, 6.5]
+        T <: Complex || @test (0.5:2.5) - (T(2) .* s) == [-1.5, -2.5, -3.5]
+    end
+    for r in ((UInt128(2) .* (0x1:0x3))[3:-1:1], UInt(2) .* (4 .- (1:3)))
+        @test r + (UInt128(1):UInt128(3)) == (UInt128(1):UInt128(3)) + r == [7, 6, 5]
+        @test r + (Int128(1):Int128(3)) == [7, 6, 5]
     end
     @test (Complex{UInt}(2, 1) .* (1:3))[3:-1:1] .+ 0.5 == [6.5 + 3im, 4.5 + 2im, 2.5 + 1im]
     # this step is positive
     @test typemax(UInt) .* (0:1) .+ 0.5 == [0.5, typemax(UInt) + 0.5]
     @test typemax(UInt) .* (0:1) .+ big(1) == [1, big(typemax(UInt)) + 1]
+    @test big(2) .* (typemax(UInt) .* (0:1)) == [0, 2*big(typemax(UInt))]
+    @test StepRangeLen{Float64,Float64,UInt,Int}(typemax(UInt) .* (0:1)).step === typemax(UInt)
+    # and this one is negative
+    r = (typemax(UInt) .* (0:1))[2:-1:1]
+    @test r .+ big(1) == [big(typemax(UInt)) + 1, 1]
+    @test big(2) .* r == [2*big(typemax(UInt)), 0]
+    @test reverse(r) == [0, typemax(UInt)]
+    # the signed step doesn't change the type of the elements, also not in ranges computed from them
+    for L in (Int, UInt), T in (UInt, UInt128), (v, st) in ((2:2:6, 2), (6:-2:2, -2)), i in 1:3
+        r = StepRangeLen(T(v[i]), st % T, L(3), L(i))
+        @test r == v
+        @test r + StepRangeLen(T(1)//T(2), T(1), 3) == v .+ (1:3) .- 1//2
+        for (r2, v2) in ((r .+ 1//2, v .+ 1//2), (1//2 .* r, v .* 1//2), (r ./ (2//1), v .// 2))
+            @test r2 isa AbstractRange{Rational{T}}
+            @test r2 == v2
+            @test sum(r2) == sum(v2)
+            @test r2 + r2 isa AbstractRange{Rational{T}}
+            @test r2 + r2 == 2 .* v2
+            @test 2 .\ r2 isa AbstractRange{Rational{T}}
+            @test 2 .\ r2 == v2 ./ 2
+            @test 0.5f0 .\ r2 isa AbstractRange{Float32}
+            @test 0.5f0 .\ r2 == 2 .* v2
+            @test float(r2) isa AbstractRange{Float64}
+            @test float(r2) == v2
+        end
+    end
+    @test (UInt(1):UInt(2):UInt(5)) .+ 1//2 isa AbstractRange{Rational{UInt}}
+end
+
+@testset "negative steps that wrapped around, and integer types of packages" begin
+    # like the types of SaferIntegers.jl, this can't be combined with an `Int128`
+    struct SignedNumber <: Signed
+        n::Int
+    end
+    Base.promote_rule(::Type{SignedNumber}, ::Type{<:Union{Int32,UInt32,Int64,UInt64}}) =
+        SignedNumber
+    # this has no signed type of its own
+    struct IntegerNumber <: Integer
+        n::Int
+    end
+    Base.promote_rule(::Type{IntegerNumber}, ::Type{<:Base.BitInteger}) = IntegerNumber
+    for T in (SignedNumber, IntegerNumber)
+        @eval begin
+            (::Type{$T})(x::$T) = x
+            Base.:-(x::$T) = $T(-x.n)
+            Base.:(==)(x::$T, y::$T) = x.n == y.n
+        end
+        for f in (:+, :-, :*)
+            @eval Base.$f(x::$T, y::$T) = $T($f(x.n, y.n))
+        end
+        for r in (UInt(2) .* (1:3), (UInt(2) .* (1:3))[3:-1:1])
+            v = Int.(collect(r))
+            for r2 in (T(5) .+ r, r .+ T(5), T(5) .- r, r .- T(5), T(5) .* r, r .* T(5), StepRangeLen{T}(r))
+                @test eltype(r2) === T
+            end
+            @test collect(T(5) .+ r) == collect(r .+ T(5)) == T.(5 .+ v)
+            @test collect(T(5) .- r) == T.(5 .- v)
+            @test collect(r .- T(5)) == T.(v .- 5)
+            @test collect(T(5) .* r) == collect(r .* T(5)) == T.(5 .* v)
+            @test collect(StepRangeLen{T}(r)) == T.(v)
+        end
+    end
 end
 
 @testset "eltype of range(::Integer; step::Rational, length) (#37295)" begin
@@ -2967,6 +3053,7 @@ end
         @test r - r2 == [6, 4, 2] - collect(r2)
         @test r2 - r == collect(r2) - [6, 4, 2]
     end
+    @test eltype(StepRangeLen(0.5f0, 1, 3) - StepRangeLen(1, 1, 3)) === Float32
     @test reverse(StepRangeLen(0, Int8(-128), 3)) == [-256, -128, 0]
 end
 

@@ -65,8 +65,10 @@ function _range_offset(::Type{T}, i::L, j::L, step::S) where {T, L<:Integer, S}
         # `Float16` and `Float32` can be too narrow for the step or the number of steps.
         return _range_offset(i, j, _wide_step(T, step))
     end
-    if !(L <: Unsigned) || T <: Union{L, Rational{L}, Complex{L}, Complex{Rational{L}}}
-        # If the elements are unsigned like the indices, they wrap around in the same way
+    # If the elements are unsigned like the indices, they wrap around in the same way. Rational
+    # numbers don't, but they only need a negative `n` if the step has a wider, signed type.
+    if !(L <: Unsigned) || T <: Union{L, Complex{L}} ||
+       (T <: Union{Rational{L}, Complex{Rational{L}}} && promote_type(T, S) === T)
         n = _range_wrapping_sub(i, j)
     else
         # An `L` can't represent a negative number of steps, nor its product with the step. A
@@ -812,22 +814,33 @@ step(r::LinRange) = (last(r)-first(r))/r.lendiv
 step_hp(r::StepRangeLen) = r.step
 step_hp(r::AbstractRange) = step(r)
 
-# `r.step`, for a range with the elements of `r` plus or minus a number, which have type `T`. If the
-# elements of `r` wrap around, a negative step can be unsigned, as in `(UInt(2) .* (1:3))[3:-1:1]`.
-# Convert it to a signed number, unless a `T` wraps around in the same way.
+# `r.step`, for a range with elements of type `T` that are those of `r` plus or minus a number.
+# If the elements of `r` wrap around, a negative step can be unsigned, as in
+# `(UInt(2) .* (1:3))[3:-1:1]`. Convert it to a signed number, unless a `T` wraps around in the
+# same way.
 unwrapped_step(::Type, r::StepRangeLen) = r.step
 unwrapped_step(::Type{T}, r::StepRangeLen{<:Any,<:Any,<:Union{UInt32,UInt64,UInt128}}) where {T} =
-    _unwrapped_step(T, r, real)
-function _unwrapped_step(::Type{T}, r::StepRangeLen{U}, part::F) where {T, U, F}
-    Wrapping = Union{_RangeWrappingInteger, Complex{<:_RangeWrappingInteger}}
+    _unwrapped_step(T, r, real, T <: AbstractFloat ? promote_type(T, Float64) : T)
+# This converts to `F` if that is the type of a float or a wider integer, and to the signed type
+# of the same size if `F` is a `Signed` or `Unsigned` type of a package, unless that is like
+# `BigInt`. Otherwise, it uses a signed integer that can represent every step.
+function _unwrapped_step(::Type{T}, r::StepRangeLen{U}, part::P, ::Type{F}) where {T, U, P, F}
     st = part(r.step)
     # a step that is narrower than the elements or an index difference doesn't wrap around
-    U <: Wrapping && sizeof(st) >= max(sizeof(Int), sizeof(real(U))) || return st
-    T <: Wrapping && sizeof(real(T)) <= sizeof(st) && return st
-    W = T <: AbstractFloat ? promote_type(T, Float64) : typeof(signed(widen(st)))
-    # a positive step looks like a negative one if it is that large, but not in the elements
-    return signed(st) < 0 && part(last(r)) <= part(first(r)) ? -convert(W, -st) : convert(W, st)
+    U <: _WrappingOrComplex && sizeof(st) >= max(sizeof(Int), sizeof(real(U))) || return st
+    T <: _WrappingOrComplex && sizeof(real(T)) <= sizeof(st) && return st
+    isconcretetype(T) || return st # like the elements, which may keep their type
+    W = F <: Union{AbstractFloat,_RangeWrappingInteger} ? F :
+        F <: Union{Signed,Unsigned} && isbitstype(F) ? typeof(signed(zero(F))) : typeof(signed(widen(st)))
+    # A large positive step looks like a negative one, but the elements don't. A large negative step
+    # looks like a positive one, but there can only be two elements then.
+    negative = signed(st) < 0 ? part(last(r)) <= part(first(r)) :
+        length(r) == 2 && part(last(r)) < part(first(r))
+    return negative ? -convert(W, -st) : convert(W, st)
 end
+
+# The same without rounding it to a float, to convert `r` to a range with elements of type `T`
+exact_step(::Type{T}, r::StepRangeLen) where {T} = unwrapped_step(T <: AbstractFloat ? BigInt : T, r)
 
 # The step `st` of `r`, to compute the step of another range from it. Arithmetic on a step with
 # a narrower integer type than the elements could overflow although the new elements all fit in
@@ -843,6 +856,21 @@ _wide_step(::Type{T}, st::_RangeWrappingInteger) where {T<:Union{UInt8, UInt16, 
     sizeof(st) < sizeof(T) ? st % signed(T) : st
 _wide_step(::Type{T}, st::Integer) where {T<:AbstractFloat} =
     convert(promote_type(T, Float64) === Float64 ? Float64 : T, st)
+
+# The same for the step of a range with elements of type `T` that are those of `r` multiplied or
+# divided by a number. If they don't wrap around like those of `r`, a negative step must be signed.
+wide_step(::Type, r::StepRangeLen) = wide_step(r, r.step)
+wide_step(::Type{T}, r::StepRangeLen{<:Any,<:Any,<:Union{UInt32,UInt64,UInt128}}) where {T} =
+    wide_step(r, _unwrapped_step(T, r, real, T <: Complex ? real(T) : T))
+
+# The negative of the step `st` of `r`. An unsigned step can be a negative one that wrapped around
+# if it is as wide as the elements and an index difference. Then so can its negative, and it doesn't
+# have to fit in a signed type.
+function negated_step(r::StepRangeLen, st=r.step)
+    st = wide_step(r, st)
+    wraps = eltype(r) <: _WrappingOrComplex && st isa Union{UInt32,UInt64,UInt128} && sizeof(st) >= sizeof(Int)
+    return wraps ? -signed(st) : negate(st)
+end
 
 # Needed to ensure `has_offset_axes` can constant-fold.
 has_offset_axes(::StepRange) = false
@@ -1502,9 +1530,11 @@ function promote_rule(::Type{StepRangeLen{T1,R1,S1,L1}},::Type{StepRangeLen{T2,R
 end
 StepRangeLen{T,R,S,L}(r::StepRangeLen{T,R,S,L}) where {T,R,S,L} = r
 StepRangeLen{T,R,S,L}(r::StepRangeLen) where {T,R,S,L} =
-    StepRangeLen{T,R,S,L}(convert(R, r.ref), convert(S, r.step), convert(L, r.len), convert(L, r.offset))
-StepRangeLen{T}(r::StepRangeLen) where {T} =
-    StepRangeLen(convert(T, r.ref), convert(T, r.step), r.len, r.offset)
+    StepRangeLen{T,R,S,L}(convert(R, r.ref), convert(S, exact_step(T, r)), convert(L, r.len), convert(L, r.offset))
+function StepRangeLen{T}(r::StepRangeLen) where {T}
+    ref = convert(T, r.ref)
+    StepRangeLen(ref, convert(T, exact_step(typeof(ref), r)), r.len, r.offset)
+end
 
 promote_rule(a::Type{StepRangeLen{T,R,S,L}}, ::Type{OR}) where {T,R,S,L,OR<:AbstractRange} =
     promote_rule(a, StepRangeLen{eltype(OR), eltype(OR), eltype(OR), Int})
@@ -1567,7 +1597,7 @@ function _reverse(r::StepRangeLen{T,R,<:Any,L}, ::Colon) where {T,R,L}
     # invalid. As `reverse(r)` is also empty, any offset would work so we keep
     # `r.offset`
     offset = isempty(r) ? r.offset : length(r)-r.offset+1
-    step = negate(wide_step(r, r.step))
+    step = negated_step(r)
     return StepRangeLen{T,R,typeof(step),L}(r.ref, step, length(r), offset)
 end
 _reverse(r::LinRange{T}, ::Colon) where {T} = typeof(r)(r.stop, r.start, length(r))
@@ -1653,18 +1683,42 @@ function +(r1::StepRangeLen{T,S}, r2::StepRangeLen{T,S}) where {T,S}
     len = length(r1)
     (len == length(r2) ||
      throw(DimensionMismatch("argument dimensions must match: length of r1 is $len, length of r2 is $(length(r2))")))
-    StepRangeLen(first(r1)+first(r2), wide_step(r1)+wide_step(r2), len)
+    x, step = first(r1)+first(r2), wide_step(r1)+wide_step(r2)
+    # a signed step can be wider than unsigned elements
+    T <: _RationalOrComplex && return StepRangeLen{typeof(x)}(x, step, len)
+    return StepRangeLen(x, step, len)
+end
+
+function +(r1::StepRangeLen, r2::StepRangeLen)
+    _have_integer_steps(r1, r2) && return _add_integer_steps(+, r1, r2)
+    return +(promote(r1, r2)...)
 end
 
 function -(r1::StepRangeLen, r2::StepRangeLen)
-    # `-r2` could wrap around in a narrower type than that of the result
-    r1.step isa Integer && r2.step isa Integer || return +(r1, -r2)
+    _have_integer_steps(r1, r2) && return _add_integer_steps(-, r1, r2)
+    if eltype(r2) <: _UnsignedOrComplex
+        # `-r2` wraps around, so negate the converted range
+        r1p, r2p = promote(r1, r2)
+        return +(r1p, -r2p)
+    end
+    return +(r1, -r2)
+end
+
+_have_integer_steps(r1::StepRangeLen, r2::StepRangeLen) =
+    r1.step isa _IntegerOrComplex && r2.step isa _IntegerOrComplex
+
+# `r1 + r2` or `r1 - r2`. The common type of the two steps, or `-r2`, could wrap around although
+# the elements of the result don't, so don't promote or negate the ranges.
+function _add_integer_steps(f::F, r1::StepRangeLen, r2::StepRangeLen) where {F}
     len = length(r1)
     (len == length(r2) ||
      throw(DimensionMismatch("argument dimensions must match: length of r1 is $len, length of r2 is $(length(r2))")))
-    d = first(r1) - first(r2)
-    st1, st2 = unwrapped_step(typeof(d), r1), unwrapped_step(typeof(d), r2)
-    StepRangeLen(d, wide_step(r1, st1) - wide_step(r2, st2), len)
+    x = f(first(r1), first(r2))
+    st1, st2 = unwrapped_step(typeof(x), r1), unwrapped_step(typeof(x), r2)
+    step = f(wide_step(r1, st1), wide_step(r2, st2))
+    # a float step can be wider than the elements
+    step isa _FloatOrComplex && return StepRangeLen{typeof(x)}(x, step, len)
+    return StepRangeLen(x, step, len)
 end
 
 # Modular arithmetic on ranges
