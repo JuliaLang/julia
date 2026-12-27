@@ -66,6 +66,8 @@ namespace jl_alloc {
         llvm::SmallSet<llvm::Instruction*,16> uses;
         llvm::SmallSet<llvm::CallInst*,4> preserves;
         std::map<uint32_t,Field> memops;
+        // The offset and size of each memset, which isn't in `memops`
+        llvm::SmallVector<std::pair<uint32_t,uint32_t>,4> memsets;
         // Completely unknown use
         bool escaped:1;
         // Address is leaked to functions that doesn't care where the object is allocated.
@@ -120,11 +122,14 @@ namespace jl_alloc {
             uses.clear();
             preserves.clear();
             memops.clear();
+            memsets.clear();
         }
         void dump(llvm::raw_ostream &OS);
         void dump();
         bool addMemOp(llvm::Instruction *inst, unsigned opno, uint32_t offset, llvm::Type *elty,
                       bool isload, bool isstore, const llvm::DataLayout &DL);
+        // Whether there is a memset that sets only a part of this field
+        bool hasPartialMemset(uint32_t offset, uint32_t size) const;
         std::pair<const uint32_t,Field> &getField(uint32_t offset, uint32_t size, llvm::Type *elty);
         std::map<uint32_t,Field>::iterator findLowerField(uint32_t offset)
         {
