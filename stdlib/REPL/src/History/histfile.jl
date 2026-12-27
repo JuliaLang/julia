@@ -123,27 +123,35 @@ function update!(hist::HistoryFile)
                     pos += 1
                 end
                 metastart = pos
-                metaend = findnext(bytes, pos, UInt8(':'))
+                lineend = findnext(bytes, pos, UInt8('\n'))
+                metaend = findnext(bytes, pos, UInt8(':'), lineend)
+                if bytes[metaend] != UInt8(':')
+                    pos = lineend + 1
+                    continue
+                end
                 pos = metaend + 1
-                while pos < length(bytes) && bytes[pos] == UInt8(' ')
+                while pos < lineend && bytes[pos] == UInt8(' ')
                     pos += 1
                 end
                 valstart = pos
-                valend = findnext(bytes, pos, UInt8('\n'))
-                pos = valend + 1
+                valstop = lineend - 1
+                if valstop >= valstart && bytes[valstop] == UInt8('\r')
+                    valstop -= 1
+                end
+                pos = lineend + 1
                 if isstrmatch(bytes, metastart, "mode:")
-                    mode = if isstrmatch(bytes, valstart, "julia") && bytes[valstart + ncodeunits("julia")] ∈ (UInt8('\n'), UInt8('\r'))
+                    mode = if isstrmatch(bytes, valstart, "julia") && valstop == valstart + ncodeunits("julia") - 1
                         :julia
-                    elseif isstrmatch(bytes, valstart, "help") && bytes[valstart + ncodeunits("help")] ∈ (UInt8('\n'), UInt8('\r'))
+                    elseif isstrmatch(bytes, valstart, "help") && valstop == valstart + ncodeunits("help") - 1
                         :help
-                    elseif all(>(0x5a), view(bytes, valstart:valend-1))
-                        Symbol(bytes[valstart:valend-1])
+                    elseif all(>(0x5a), view(bytes, valstart:valstop))
+                        Symbol(bytes[valstart:valstop])
                     else
-                        Symbol(lowercase(String(bytes[valstart:valend-1])))
+                        Symbol(lowercase(String(bytes[valstart:valstop])))
                     end
                 elseif isstrmatch(bytes, metastart, "time:")
-                    valend = min(valend, valstart + ncodeunits("0000-00-00 00:00:00"))
-                    timestr = String(bytes[valstart:valend-1]) # It would be nice to avoid the string, but oh well
+                    timeend = min(valstop + 1, valstart + ncodeunits("0000-00-00 00:00:00"))
+                    timestr = String(bytes[valstart:timeend-1]) # It would be nice to avoid the string, but oh well
                     timeval = tryparse(DateTime, timestr, REPL_DATE_FORMAT)
                     if !isnothing(timeval)
                         time = timeval
@@ -152,7 +160,7 @@ function update!(hist::HistoryFile)
             end
             if pos >= length(bytes)
                 # Potentially incomplete entry; roll back to start
-                seek(file, offset + entrystart - 1)
+                pos = entrystart
                 break
             elseif bytes[pos] == UInt8(' ')
                 @warn S"Malformed history content: expected line to start with {success:'\\t'} at byte {emphasis:$(offset + pos - 1)} in \
@@ -178,15 +186,17 @@ function update!(hist::HistoryFile)
                 end
             end
             contentend, pos = pos, contentstart
-            content = Vector{UInt8}(undef, contentend - contentstart - nlines)
+            has_trailing_nl = bytes[contentend] == UInt8('\n')
+            content = Vector{UInt8}(undef, contentend - contentstart - nlines + !has_trailing_nl)
             bytescopied = 0
             while pos < contentend
                 lineend = findnext(bytes, pos, UInt8('\n'))
-                nbytes = lineend - pos - (lineend == contentend)
+                nbytes = lineend - pos - (lineend == contentend && has_trailing_nl)
                 copyto!(content, bytescopied + 1, bytes, pos + 1, nbytes)
                 bytescopied += nbytes
                 pos = lineend + 1
             end
+            pos = contentend + 1
             entry = HistEntry(mode, time, String(content), histindex += 1)
             push!(records, entry)
         end
