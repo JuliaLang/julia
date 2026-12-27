@@ -1413,6 +1413,9 @@ end
     @test mapslices(identity, [1 2; 3 4], dims=(2,2)) == [1 2; 3 4] # previously an error
     @test_broken @inferred(mapslices(identity, [1 2; 3 4], dims=(2,2))) == [1 2; 3 4]
     @test mapslices(x -> x[1] == 1 ? [7, 7] : 5, [1 2 3; 4 5 6], dims=1) == [7 5 5; 7 5 5]
+    # the function may resize the slice
+    @test mapslices(pop!, [1 2 3; 4 5 6], dims=1) == [4 5 6]
+    @test mapslices(x -> sum(push!(x, 100)), [1 2 3; 4 5 6], dims=1) == [105 107 109]
 
     # type inference in mapslices
     a_ = @inferred (a -> mapslices(identity, reshape(a, size(a)..., 1, 1), dims=(3,4)))(a)
