@@ -346,6 +346,9 @@ end
     @test (Printf.@sprintf "%#-5.0s" :test) == "     "
     @test (Printf.@sprintf "%#.1s" "test") == "\""
     @test (Printf.@sprintf "%#.1s" :test) == ":"
+    # nothing is printed, also no characters of width 0
+    @test (Printf.@sprintf "%#.0s" "\ntest") == ""
+    @test (Printf.@sprintf "%3.0s" "\ntest") == "   "
 
     # issue #41068
     @test Printf.@sprintf("%.2s", "föó") == "fö"
