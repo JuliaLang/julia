@@ -593,6 +593,40 @@ void abort_with_error(int full)
     abort();
 }
 
+static uintptr_t dead_object; // the complement, so that it doesn't look like a reference
+static int dead_object_found = 0;
+
+static void dead_object_scanner(int full)
+{
+    if (jl_gc_internal_obj_base_ptr((void *)~dead_object))
+        dead_object_found = 1;
+}
+
+// Enabling support for conservative scanning runs a full collection. The scanner must not find an
+// object there that died before, in a page that a quick sweep skipped.
+static void enable_conservative_support(void)
+{
+    jl_svec_t *objs = jl_alloc_svec(1000);
+    JL_GC_PUSH1(&objs);
+    jl_gc_enable(0);
+    for (size_t i = 0; i < jl_svec_len(objs); i++)
+        jl_svecset(objs, i, jl_alloc_svec(1));
+    jl_gc_enable(1);
+    jl_gc_collect(JL_GC_INCREMENTAL);
+    dead_object = ~(uintptr_t)jl_svecref(objs, 500);
+    jl_svecset(objs, 500, jl_nothing);
+    jl_gc_collect(JL_GC_INCREMENTAL);
+    jl_gc_set_cb_root_scanner(dead_object_scanner, 1);
+    if (jl_gc_enable_conservative_gc_support() < 0)
+        abort();
+    jl_gc_set_cb_root_scanner(dead_object_scanner, 0);
+    JL_GC_POP();
+    if (dead_object_found) {
+        fprintf(stderr, "found a dead object in a skipped page\n");
+        exit(1);
+    }
+}
+
 static volatile int tagged_root_fins_ran = 0;
 
 static void tagged_root_finalizer(void *o)
@@ -682,8 +716,7 @@ int main()
     jl_options.nthreads_per_pool = ntpp;
 
     jl_init();
-    if (jl_gc_enable_conservative_gc_support() < 0)
-        abort();
+    enable_conservative_support();
     ptls = jl_get_ptls_states();
     jl_gc_set_cb_root_scanner(root_scanner, 1);
     jl_gc_set_cb_task_scanner(task_scanner, 1);

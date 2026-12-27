@@ -210,6 +210,8 @@ static int64_t perm_scanned_bytes; // old bytes scanned while marking
 static int64_t heap_size_after_last_full_gc = 0;
 static int have_full_gc_baseline = 0; // heap_size_after_last_full_gc is set
 int prev_sweep_full = 1;
+// Counts the sweeps of the pools, see `last_sweep` in `jl_gc_pagemeta_t`
+static uint32_t gc_sweep_number = 0;
 int current_sweep_full = 0;
 int next_sweep_full = 0;
 int under_pressure = 0;
@@ -1387,6 +1389,7 @@ FORCE_INLINE int gc_sweep_page_cells(gc_page_profiler_serializer_t *s, jl_gc_pag
     // unlink writes may target it - and freed by the next sweep).
     assert(!freedall || lim_newpages < data + GC_PAGE_SZ || has_weakproc);
     pg->has_marked = has_marked;
+    pg->last_sweep = gc_sweep_number;
     // cells marked only for finalization are promoted below like any other
     // marked cell, but will be dead by the next collection: make sure the
     // next quick sweep visits this page to free them
@@ -1915,6 +1918,8 @@ static void gc_sweep_pool(void) JL_NOTSAFEPOINT
             push_lf_back_nosync(&ptls2->gc_tls.page_metadata_allocd, pg);
         }
     }
+
+    gc_sweep_number++;
 
     // update metadata of pages that were pointed to by freelist or newpages from a pool
     // i.e. pages being the current allocation target
@@ -5014,6 +5019,10 @@ JL_DLLEXPORT jl_value_t *jl_gc_internal_obj_base_ptr(void *p)
         }
         // Not a freelist entry, therefore a valid object.
     valid_object:
+        // If the last sweep skipped this page, the old objects that weren't marked then are dead,
+        // and what they reference may be freed already.
+        if (cell->bits.gc == GC_OLD && meta->last_sweep != gc_sweep_number)
+            return NULL;
         // We have to treat objects with type `jl_buff_tag` differently,
         // as they must not be passed to the usual marking functions.
         // Note that jl_buff_tag is real pointer into libjulia,
