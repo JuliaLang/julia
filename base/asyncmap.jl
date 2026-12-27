@@ -93,10 +93,7 @@ function asyncmap(f::F, c...; ntasks=0, batch_size=nothing) where {F}
     return _asyncmap_result(v, src)
 end
 
-@inline function _upper_bound(itr)
-    T = Base._return_type(_iterator_upper_bound, Tuple{typeof(itr)})
-    return T === Union{} ? Any : T
-end
+@inline _upper_bound(itr) = Base._return_type(_iterator_upper_bound, Tuple{typeof(itr)})
 
 @inline _asyncmap_eltype(f::F, ::Nothing, c...) where {F} = _upper_bound(Generator(f, c...))
 _asyncmap_eltype(f, _, c...) = Any

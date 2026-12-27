@@ -155,6 +155,10 @@ let
     f_union(x) = x > 0 ? "a" : nothing
     @test Core.Compiler.return_type(asyncmap, Tuple{typeof(f_union), Vector{Int}}) ==
         Union{Vector{Nothing}, Vector{Union{Nothing, String}}, Vector{String}}
+    # `Union{}` eltype parity with `map`
+    @test asyncmap(x -> error("x"), Int[]; ntasks=2) isa Vector{Union{}}
+    @test asyncmap(identity, Union{}[]; ntasks=2) isa Vector{Union{}}
+    @test_throws CapturedException asyncmap(x -> error("x"), [1, 2]; ntasks=2)
     # heterogeneous iterator state types across iterations
     @test asyncmap(x -> x + 1, Iterators.flatten((1:2, [3.0, 4.0])); ntasks=2) == [2.0, 3.0, 4.0, 5.0]
 end
