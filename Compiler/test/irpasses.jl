@@ -851,6 +851,7 @@ function each_stmt_a_bb(stmts, preds, succs)
     empty!(ir.stmts.info); append!(ir.stmts.info, [NoCallInfo() for _ = 1:length(stmts)])
     empty!(ir.cfg.blocks); append!(ir.cfg.blocks, [BasicBlock(StmtRange(i, i), preds[i], succs[i]) for i = 1:length(stmts)])
     empty!(ir.cfg.index);  append!(ir.cfg.index,  [i for i = 2:length(stmts)])
+    append!(ir.argtypes, Any[Bool for _ = 1:6])
     Compiler.verify_ir(ir)
     return ir
 end
@@ -1048,6 +1049,75 @@ loop_in_catch_caller2(x::Int) = loop_in_catch_middle(x, true)
 let ir = only(Base.code_ircode(loop_in_catch_caller2, (Int,)))[1]
     Compiler.verify_ir(ir)
     @test count(stmt -> isa(stmt, EnterNode), ir.stmts.stmt) == 1 # inlined
+end
+
+# `cfg_simplify!` must keep the error for a condition that is not a `Bool` if both ways of the
+# branch lead to the same block, but nothing if there can't be an error
+for code in (Any[
+            # Block 1
+            GotoIfNot(Argument(2), 3),
+            # Block 2 (dropped)
+            nothing,
+            # Block 3
+            ReturnNode(1)
+        ], Any[
+            # Block 1
+            GotoIfNot(Argument(2), 5),
+            # Block 2 (both ways of the branch lead here once block 4 is dropped)
+            Expr(:call, GlobalRef(Core, :donotdelete), 1),
+            GotoIfNot(Argument(3), 6),
+            # Block 3
+            ReturnNode(1),
+            # Block 4
+            GotoNode(2),
+            # Block 5
+            ReturnNode(2),
+        ], Any[
+            # Block 1
+            GotoNode(3),
+            # Block 2 (dropped, and stands before its predecessor)
+            GotoNode(4),
+            # Block 3
+            GotoIfNot(Argument(2), 2),
+            # Block 4 (both ways of the branch lead here once block 2 is dropped)
+            Expr(:call, GlobalRef(Core, :donotdelete), 1),
+            GotoIfNot(Argument(3), 7),
+            # Block 5
+            ReturnNode(1),
+            # Block 6
+            ReturnNode(2),
+        ]), T in (Bool, Any, Union{Nothing,Bool}, Nothing)
+    ir = make_ircode(copy(code); slottypes=Any[Tuple{}, T, Bool])
+    ir = Compiler.cfg_simplify!(ir)
+    Compiler.verify_ir(ir)
+    @test !any(stmt -> isa(stmt, GotoIfNot) && stmt.cond === Argument(2), ir.stmts.stmt)
+    @test count(iscall((ir, typeassert)), ir.stmts.stmt) == (T !== Bool)
+end
+# Inlining a const-propagated callee runs `cfg_simplify!` on it
+@inline function noop_branch_empty(@nospecialize(flag), verbose::Bool)
+    if flag
+        verbose && println("message")
+    end
+    return 1
+end
+noop_branch_empty_caller(flags::Vector{Any}) = noop_branch_empty(flags[1], false)
+@test noop_branch_empty_caller(Any[true]) == noop_branch_empty_caller(Any[false]) == 1
+@test_throws TypeError noop_branch_empty_caller(Any[nothing])
+@inline function noop_branch_backwards(@nospecialize(flag), verbose::Bool)
+    if flag
+        @label start
+        verbose && println("message")
+    else
+        @goto start
+    end
+    return 1
+end
+noop_branch_backwards_caller(flags::Vector{Any}) = noop_branch_backwards(flags[1], false)
+@test noop_branch_backwards_caller(Any[true]) == noop_branch_backwards_caller(Any[false]) == 1
+@test_throws TypeError noop_branch_backwards_caller(Any[nothing])
+# without an error to keep, nothing of the branch is left
+let src = code_typed1(flag -> noop_branch_empty(flag, false), (Bool,))
+    @test !any(x -> isa(x, GotoIfNot) || iscall((src, typeassert), x), src.code)
 end
 
 # Issue #29213
