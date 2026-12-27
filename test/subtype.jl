@@ -3998,6 +3998,50 @@ let A = Tuple{Problem65566, Int, Union{C1, C2}} where {
     @test @elapsed(typeintersect(A, B)) < 10
 end
 
+# if a union is below another one, its members are below the whole other one, not below one member
+let f(::Vector{Pair{K,Union{Missing,T}}}, ::Vector{T}) where {K,T} = Missing <: T,
+    g(r) = f(r[1]::Vector{<:Pair{Symbol,Union{Missing,Int}}}, r[2])
+    @test g(Any[Pair{Symbol,Union{Missing,Int}}[], Union{Missing,Int}[]])
+end
+@testintersect(Tuple{Ref{Union{Missing,Int}},Vector{<:Vector{Union{Missing,Int}}}},
+               Tuple{Ref{T},Vector{Vector{Union{Missing,T}}}} where T,
+               Tuple{Ref{Union{Missing,Int}},Vector{Vector{Union{Missing,Int}}}})
+# also if the bound has a variable of its own
+@test Tuple{Vector{Vector{Union{Missing,Int}}},Ref{Union{Missing,Int}}} <:
+    typeintersect(Tuple{Vector{<:(Vector{Union{Missing,S}} where S<:Real)},Any},
+                  Tuple{Vector{Vector{Union{Missing,T}}},Ref{T}} where T)
+# the elements of a `Vararg` can be of different members
+let S = Tuple{Vector{T},Vector{Tuple{Vararg{Union{Missing,T}}}}} where T,
+    A = Tuple{Vector{Int},Vector{<:Tuple{Vararg{Union{Missing,Int}}}}}
+    @test Tuple{Vector{Int},Vector{Tuple{Vararg{Union{Missing,Int}}}}} <: typeintersect(A, S)
+end
+# with variables in two members, other arguments can decide which one is equal to which member of the bound
+let U = Union{Int,Ref{Int}}, V = Union{Int,Ref{Int},Ref{Ref{Int}}},
+    S = Tuple{Vector{Vector{Union{S,T}}},Vector{Union{Ref{T},S}}} where {S,T}
+    @test Tuple{Vector{Vector{U}},Vector{V}} <: typeintersect(Tuple{Vector{<:Vector{U}},Vector{V}}, S)
+end
+let U = Union{Ref{Int},Ref{Ref{Int}}}, S = Tuple{Vector{Vector{Union{Ref{T},S}}},Vector{S}} where {S,T}
+    @test Tuple{Vector{Vector{U}},Vector{Ref{Int}}} <: typeintersect(Tuple{Vector{<:Vector{U}},Vector{Ref{Int}}}, S)
+end
+# a variable that is also in another argument, like this `S`, isn't used as a bound
+let A = Tuple{Vector{<:Vector{Union{S,R}}},Vector{Union{Missing,S}}} where {S<:Real,R}, U = Union{Missing,Int}
+    @test Tuple{Vector{Vector{U}},Vector{U}} <:
+        typeintersect(A, Tuple{Vector{Vector{Union{Missing,T}}},Vector{Union{Missing,T}}} where T)
+end
+# also if this variable was renamed since: `T` has the bound `Union{Nothing,S}`, with the `S` of an earlier round
+@test typeintersect(Tuple{Pair{NTuple{N,T},T},Pair{A,Union{A,Int}}} where {T,N,A<:Ref{T}},
+                    Tuple{Pair{NTuple{N,Union{Nothing,S}}},Pair{Ref{Union{Nothing,S}},Union{Ref{Union{Nothing,S}},Int}}} where {N,S}) ==
+    (Tuple{Pair{NTuple{N,T},T},Pair{Ref{T},Union{Ref{T},Int}}} where {N,T>:Nothing})
+# a variable of an inner `where` stands for all its values, so `X` doesn't get a bound
+let P = Vector{Union{Missing,X}} where X<:Int
+    @test Tuple{Vector{Vector{P}},Vector{Int}} <: typeintersect(Tuple{Vector{Vector{S}},Vector{Int}} where S<:P,
+        Tuple{Vector{Vector{Vector{Union{Missing,X}} where X<:Union{Int,T}}},Vector{T}} where T)
+end
+# a type that is known exactly stays as it is
+@test typeintersect(Tuple{Ref{<:Union{Missing,Int}},Vector{Union{Missing,Int}}},
+                    Tuple{Ref{T},Vector{Union{Missing,T}}} where T) ==
+    (Tuple{Ref{T},Vector{Union{Missing,Int}}} where T<:Union{Missing,Int})
+
 # `obviously_unequal` looks inside `Type{X}`
 let unequal(a, b) = ccall(:jl_obviously_unequal, Cint, (Any, Any), a, b) != 0
     @test unequal(Type{Int}, Type{Integer})
