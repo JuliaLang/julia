@@ -5564,6 +5564,19 @@ static jl_value_t *intersect_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_
                 vb.lb = vb.var->lb;
                 vb.ub = vb.var->ub;
             }
+            if (vb.max_offset > 0 && vb.lb == vb.ub && jl_is_typevar(vb.lb) &&
+                u->var->lb == jl_bottom_type && u->var->ub == (jl_value_t*)jl_any_type) {
+                // The second intersection takes the variable as the length without the first `max_offset`
+                // elements. But if the first one equated it with a variable that has a value, this is the
+                // whole length, so start without it. (With other bounds, `intersect` can't use an offset.)
+                jl_varbinding_t *eq = lookup(e, (jl_tvar_t*)vb.lb);
+                while (eq != NULL && eq->lb == eq->ub && jl_is_typevar(eq->lb))
+                    eq = lookup(e, (jl_tvar_t*)eq->lb);
+                if (eq != NULL && jl_is_long(eq->lb)) {
+                    vb.lb = u->var->lb;
+                    vb.ub = u->var->ub;
+                }
+            }
             restore_env(e, &se, vb.constraintkind == 1 ? 1 : 0);
             vb.occurs = vb.occurs_cov = vb.occurs_inv = vb.cov_diag = 0;
             res = intersect_unionall_(t, u, e, R, param, &vb);
@@ -5613,6 +5626,18 @@ static int intersect_vararg_length(jl_value_t *v, ssize_t n, jl_stenv_t *e, int8
             return 0;
     }
     return 1;
+}
+
+// Set the length `N` of a Vararg to `n`. Return 0 if `N` already has another value.
+static int set_vararg_length(jl_varbinding_t *N, ssize_t n, jl_stenv_t *e) JL_CANSAFEPOINT
+{
+    assert(e->Loffset == 0);
+    if (set_var_to_const(N, jl_box_long(n), e, 0) != jl_bottom_type)
+        return 1;
+    // This also fails if `N` is equal to another variable, or has a bound, as in `N<:S`
+    while (N != NULL && N->lb == N->ub && jl_is_typevar(N->lb))
+        N = lookup(e, (jl_tvar_t*)N->lb);
+    return N == NULL || !jl_is_long(N->lb) || jl_unbox_long(N->lb) == n;
 }
 
 static jl_value_t *intersect_varargs(jl_vararg_t *vmx, jl_vararg_t *vmy, ssize_t offset, jl_stenv_t *e, jl_param_pos_t param) JL_CANSAFEPOINT
@@ -5809,14 +5834,11 @@ static jl_value_t *intersect_tuple(jl_datatype_t *xd, jl_datatype_t *yd, jl_sten
                 assert(ylen == NULL || jl_is_typevar(ylen));
                 if (ylen) yb = lookup(e, (jl_tvar_t*)ylen);
                 int len = i > j ? i : j;
-                if ((xb && jl_is_long(xb->lb) && llx-1+jl_unbox_long(xb->lb) != len) ||
-                    (yb && jl_is_long(yb->lb) && lly-1+jl_unbox_long(yb->lb) != len)) {
+                if ((xb && !set_vararg_length(xb, len-llx+1, e)) ||
+                    (yb && !set_vararg_length(yb, len-lly+1, e))) {
                     res = jl_bottom_type;
                 }
                 else {
-                    assert(e->Loffset == 0);
-                    if (xb) set_var_to_const(xb, jl_box_long(len-llx+1), e, 0);
-                    if (yb) set_var_to_const(yb, jl_box_long(len-lly+1), e, 1);
                     np = len;
                     p = NULL;
                 }

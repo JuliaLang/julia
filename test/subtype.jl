@@ -3930,6 +3930,12 @@ end
     @test typeintersect(Tuple{Tuple{T},T,Any} where T, Tuple{S,S,U} where S where U) === Union{}
 end
 
+# The length of an empty `Vararg` can't have two values, but two lengths can be equal
+@test typeintersect(Tuple{NTuple{N,Int}, Vararg{Tuple{Int,Int,Vararg{String,N}}}} where N, Tuple{T,Vararg{T}} where T) == Tuple{NTuple{N,Int}} where N
+@test typeintersect(Tuple{Ref{NTuple{N,Int}}, NTuple{N,String}} where N, Tuple{Ref{NTuple{N,Int}}, NTuple{N,Int}} where N) == Tuple{Ref{Tuple{}}, Tuple{}}
+# `L` is equal to `M` and known when the intersection is repeated
+@test typeintersect(Tuple{NTuple{M,Int}, Vararg{NTuple{N,String},N}} where {N,M}, NTuple{L,NTuple{L,Int}} where L) == Tuple{Tuple{Int}}
+
 # issue #65566: each variable of a `Union` member used to be intersected twice, nested
 struct Cache65566{P, M} end
 struct Problem65566{A, B, C, D, E, F, G, H, I, J} end
