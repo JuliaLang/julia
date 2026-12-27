@@ -1733,7 +1733,7 @@ size_t jl_static_show_func_sig_(JL_STREAM *s, jl_value_t *type, jl_static_show_c
         }
     }
     n += jl_printf(s, ")");
-    if (jl_is_unionall(tvars)) {
+    if (depth != NULL) {
         depth -= nvars - 1;
         int first = 1;
         n += jl_printf(s, " where {");
