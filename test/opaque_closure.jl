@@ -493,7 +493,7 @@ end
     Core.eval(m, quote
         callee(::Int) = 1
         # too many methods for an edge from a call with an argument of unknown type
-        for T in (Int8, Int16, Int32, UInt8, UInt16)
+        for T in (Int8, Int16, Int128, UInt8, UInt16) # not `Int`, on any system
             @eval callee(::$(Expr(:$, :T))) = 0
         end
         partial(x, y) = (used(y); $(oc_expr(true)))
