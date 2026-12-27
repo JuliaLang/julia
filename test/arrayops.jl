@@ -3611,6 +3611,8 @@ end
     @test Base.wrap(Array, memref2, (3, 2)) == ones(Int, 3, 2)
     @test_throws DimensionMismatch Base.wrap(Array, memref2, 9)
     @test_throws DimensionMismatch Base.wrap(Array, memref2, 10)
+    @test_throws ArgumentError Base.wrap(Array, mem, -1)
+    @test_throws ArgumentError Base.wrap(Array, memref2, (-1,))
 end
 
 @testset "Memory size" begin

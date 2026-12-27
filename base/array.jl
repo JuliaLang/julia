@@ -3353,6 +3353,8 @@ function _wrap(ref::MemoryRef{T}, dims::NTuple{N, Int}) where {T, N}
     mem = ref.mem
     mem_len = length(mem) + 1 - memoryrefoffset(ref)
     len = Core.checked_dims(dims...)
+    # `checked_dims` does not check a single dimension
+    len >= 0 || throw(ArgumentError("invalid Array dimensions"))
     @boundscheck mem_len >= len || invalid_wrap_err(mem_len, dims, len)
     return ref
 end
