@@ -4013,3 +4013,32 @@ end
 let f(::Val{N}, ::Vararg{Int,N}) where {T,N<:T} = N
     @test f(Val(1), 1) == 1
 end
+
+# The lower bound of a value can have a variable, too.
+let f(::Val{T}, ::Val{N}) where {N,T>:N} = (T, N)
+    @test f(Val(1), Val(1)) == (1, 1)
+    @test_throws MethodError f(Val(1), Val(2))
+end
+@test Tuple{Val{1},Val{2}} <: (Tuple{Val{N},Val{M}} where {M,T>:M,N<:T}) # `T` is `Any`
+@test !(Tuple{Val{1},Val{2}} <: (Tuple{Val{N},Val{T}} where {M,T>:M,N<:T}))
+@test Tuple{Val{1},Val{1}} <: typeintersect(Tuple{Val{1},Any}, Tuple{Val{T},Val{N}} where {N,T>:N})
+@test typeintersect(Tuple{Val{2},Val{1},Any}, Tuple{Val{N},Val{T},Ref{T}} where {N,T>:N}) === Union{}
+# 1 is only an upper bound of `S`, so `T` can be `Any`
+let A = Tuple{Val{M},Val{2},Val{L}} where {M,L<:M}, B = Tuple{Val{1},Val{N},Val{S}} where {N,T>:N,S<:T}
+    @test Tuple{Val{1},Val{2},Val{1}} <: typeintersect(A, B)
+    @test Tuple{Val{1},Val{2},Val{1}} <: typeintersect(B, A)
+end
+@test Tuple{Val{2},Tuple{Int,Int}} <:
+    typeintersect(Tuple{Val{2},Tuple{Vararg{Int}}}, Tuple{Val{S},NTuple{T,Int}} where {N,T>:N,S<:T})
+# A length below 2 is 2
+@test Tuple{Val{2},Tuple{Int,Int},Tuple{Int,Int}} <:
+    typeintersect(Tuple{Val{N},NTuple{T,Int},NTuple{N,Int}} where {N,T<:N},
+                  Tuple{Val{2},NTuple{M,Int},NTuple{L,Int}} where {M,L>:M})
+# `S` isn't known in the lower bound of `T`
+@test Tuple{Val{2},Val{2}} <: typeintersect(Tuple{Val{N},Val{T}} where {N,S,S<:T<:N}, Tuple{Val{2},Any})
+@test Tuple{Tuple{Int},Val{1},Val{1}} <:
+    typeintersect(Tuple{NTuple{T,Int},Val{S},Val{N}} where {N,S,T>:Union{S,N}},
+                  Tuple{Tuple{Vararg{Int}},Any,Val{1}})
+# `T` isn't 1 if there are no elements
+@test Tuple{Tuple{},Val{2}} <:
+    typeintersect(Tuple{Tuple{Vararg{Val{1}}},Any}, Tuple{Tuple{Vararg{Val{T}}},Val{T}} where {N,T>:N})
