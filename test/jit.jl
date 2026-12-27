@@ -205,22 +205,37 @@ end
                     @eval \$f(1)
                 end
             end
-            compile(1:600)
-            enabled = ccall(:jl_objcache_kv_enabled, Cint, ()) != 0
-            if enabled
-                # The writer works through its queue in order, so once this entry is stored
-                # the evictions above are done, however far the writer had fallen behind.
-                ccall(:jl_objcache_kv_put, Cint, (Cstring, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t),
-                      "eviction-test", "key", 3, "value", 5)
+            put(key, n) = ccall(:jl_objcache_kv_put, Cint, (Cstring, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t),
+                                "eviction-test", key, sizeof(key), zeros(UInt8, n), n)
+            isstored(key) = ccall(:jl_objcache_kv_get, Any, (Cstring, Ptr{UInt8}, Csize_t),
+                                  "eviction-test", key, sizeof(key)) !== nothing
+            # The writer works through its queue in order, so once this entry is stored
+            # it is done with the ones before, however far it had fallen behind.
+            function wait_for_writer(key)
+                put(key, 1)
                 for _ in 1:1200
-                    ccall(:jl_objcache_kv_get, Any, (Cstring, Ptr{UInt8}, Csize_t),
-                          "eviction-test", "key", 3) === nothing || break
+                    isstored(key) && break
                     sleep(0.1)
                 end
             end
+            enabled = ccall(:jl_objcache_kv_enabled, Cint, ()) != 0
+            missing_entries = String[]
+            if enabled
+                # An entry that can never fit evicts nothing
+                put("small", 160 << 10)
+                put("too large", 520 << 10)
+                wait_for_writer("key1")
+                isstored("small") || push!(missing_entries, "small")
+                # This one only fits once everything else is evicted
+                put("large", 400 << 10)
+                wait_for_writer("key2")
+                isstored("large") || push!(missing_entries, "large")
+            end
+            compile(1:600)
+            enabled && wait_for_writer("key3")
             # exit with these writes still pending
             compile(601:700)
-            print(enabled ? "enabled" : "disabled")
+            print(enabled ? "enabled" : "disabled", isempty(missing_entries) ? "" : " without \$missing_entries")
         """
         cmd = addenv(
             `$(Base.julia_cmd()) --startup-file=no --color=no -e $script`,

@@ -818,8 +818,9 @@ void ObjCache::writerThread()
             MDB_val Key = mdbVal(ObjKey);
             if (Obj) {
                 // Cache miss - write object
-                if (objectPageEstimate(Obj->getBufferSize(), PageSize) >
-                    OBJCACHE_EVICT_MAX_ENTRY_PAGES) {
+                if (Obj->getBufferSize() > OBJCACHE_CAPACITY ||
+                    objectPageEstimate(Obj->getBufferSize(), PageSize) >
+                        OBJCACHE_EVICT_MAX_ENTRY_PAGES) {
                     Obj.reset();
                     continue;
                 }
@@ -1042,9 +1043,12 @@ bool ObjCache::maybeEvictLRU(MDBTxn &Txn, size_t RoomFor)
             return false;
         }
         if (Evicted.empty()) {
-            if (BatchErr)
+            if (BatchErr) {
                 checkMDB(BatchErr);
-            return false;
+                return false;
+            }
+            // Nothing is left to evict
+            return Used() <= OBJCACHE_CAPACITY;
         }
 
         int Err = BatchErr ? BatchErr : Txn.commit();
