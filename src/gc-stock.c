@@ -521,6 +521,10 @@ static void sweep_weak_processing(void) JL_NOTSAFEPOINT
                 }
                 links[j].pprev = NULL;
             }
+            // The parents may be freed already, but the cell of a pool object stays until the next
+            // sweep. A conservative scan must not find it, so give it the tag of a buffer, which
+            // `jl_gc_internal_obj_base_ptr` skips.
+            jl_astaggedvalue(s)->header = jl_buff_tag;
         }
         lst->len = 0;
     }
@@ -1308,6 +1312,8 @@ FORCE_INLINE int gc_sweep_page_cells(gc_page_profiler_serializer_t *s, jl_gc_pag
     int freedall = 1;
     int has_marked = 0;
     int has_young = 0;
+    // The quick sweep after a full one finds the pages with dead cells by their `prev_nold`.
+    const int revisit_promoted = !current_sweep_full && jl_gc_conservative_gc_support_enabled();
     // recomputed from the page's live contents: a page keeps its
     // has_weak_processing flag only while it still holds a live source
     // that future sweeps must detect (one with parents) or retain (one
@@ -1364,6 +1370,9 @@ FORCE_INLINE int gc_sweep_page_cells(gc_page_profiler_serializer_t *s, jl_gc_pag
         else { // marked young or old
             if (current_sweep_full || bits == GC_MARKED) { // old enough
                 bits = v->bits.gc = GC_OLD; // promote
+                // The next quick sweep must free this cell if it is dead by then. A conservative
+                // scan could find it later, when the objects it references are already freed.
+                has_young |= revisit_promoted;
             }
             prev_nold++;
             has_marked |= gc_marked(bits);
