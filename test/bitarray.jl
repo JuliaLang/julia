@@ -721,6 +721,10 @@ timesofar("indexing")
         @test isequal(Array(prepend!(b1, i2)), prepend!(i1, b2))
         @test bitcheck(b1)
     end
+    for items in ([true false; false true], fill(true))
+        @test prepend!(falses(2), items) == prepend!([false, false], items)
+        @test append!(falses(2), items) == append!([false, false], items)
+    end
 
     b1 = bitrand(v1)
     i1 = Array(b1)
