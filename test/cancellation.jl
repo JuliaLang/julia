@@ -2573,6 +2573,29 @@ Sys.isunix() && @testset "^C" begin
     @test !occursin("fatal", output)
     @test p.exitcode == 0
 
+    # ^C also wakes the tasks that wait under the pressed episode if that
+    # episode ends before a dispatch pass has run. The signal thread marks the
+    # source; no pass can run then, as the only thread doesn't yield.
+    output, p = run_with_sigint("""
+        for next_episode in (Base.sigint_new_episode!, Base.sigint_close_episode!)
+            src = Base.CancellationTokenSource()
+            tok = Base.sigint_new_episode!(src)
+            t = Base.ScopedValues.with(() -> (@async sleep(100)), Base.CANCEL_TOKEN => tok)
+            yield()
+            ccall(:kill, Cint, (Cint, Cint), getpid(), Base.SIGINT)
+            while Base.cancel_severity(src) === nothing
+                GC.safepoint()
+            end
+            next_episode()
+            Base.ScopedValues.with(Base.CANCEL_TOKEN => nothing) do
+                println(nameof(next_episode), ": ", timedwait(() -> istaskfailed(t), 20))
+            end
+        end
+    """, []; threads=1)
+    @test occursin("sigint_new_episode!: ok", output)
+    @test occursin("sigint_close_episode!: ok", output)
+    @test p.exitcode == 0
+
     # ^C on a Threads.@threads loop raises a catchable CompositeException
     # instead of killing the process (issue #56462)
     output, p = run_with_sigint("""
