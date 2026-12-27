@@ -1170,22 +1170,22 @@ _indicesmightoverlap(A::Tuple{}, B::Tuple{}) = true
 _indicesmightoverlap(A::Tuple{}, B::Tuple) = error("malformed subarray")
 _indicesmightoverlap(A::Tuple, B::Tuple{}) = error("malformed subarray")
 # For ranges, it's relatively cheap to construct the intersection
-@inline function _indicesmightoverlap(A::Tuple{AbstractRange, Vararg{Any}}, B::Tuple{AbstractRange, Vararg{Any}})
+@inline function _indicesmightoverlap(A::Tuple{AbstractRange{<:Real}, Vararg{Any}}, B::Tuple{AbstractRange{<:Real}, Vararg{Any}})
     !isempty(intersect(A[1], B[1])) ? _indicesmightoverlap(tail(A), tail(B)) : false
 end
 # But in the common AbstractUnitRange case, there's an even faster shortcut
-@inline function _indicesmightoverlap(A::Tuple{AbstractUnitRange, Vararg{Any}}, B::Tuple{AbstractUnitRange, Vararg{Any}})
+@inline function _indicesmightoverlap(A::Tuple{AbstractUnitRange{<:Real}, Vararg{Any}}, B::Tuple{AbstractUnitRange{<:Real}, Vararg{Any}})
     max(first(A[1]),first(B[1])) <= min(last(A[1]),last(B[1])) ? _indicesmightoverlap(tail(A), tail(B)) : false
 end
 # And we can check scalars against each other and scalars against arrays quite easily
 @inline _indicesmightoverlap(A::Tuple{Real, Vararg{Any}}, B::Tuple{Real, Vararg{Any}}) =
     A[1] == B[1] ? _indicesmightoverlap(tail(A), tail(B)) : false
-@inline _indicesmightoverlap(A::Tuple{Real, Vararg{Any}}, B::Tuple{AbstractArray, Vararg{Any}}) =
+@inline _indicesmightoverlap(A::Tuple{Real, Vararg{Any}}, B::Tuple{AbstractArray{<:Real}, Vararg{Any}}) =
     A[1] in B[1] ? _indicesmightoverlap(tail(A), tail(B)) : false
-@inline _indicesmightoverlap(A::Tuple{AbstractArray, Vararg{Any}}, B::Tuple{Real, Vararg{Any}}) =
+@inline _indicesmightoverlap(A::Tuple{AbstractArray{<:Real}, Vararg{Any}}, B::Tuple{Real, Vararg{Any}}) =
     B[1] in A[1] ? _indicesmightoverlap(tail(A), tail(B)) : false
 # And small arrays are quick, too
-@inline function _indicesmightoverlap(A::Tuple{AbstractArray, Vararg{Any}}, B::Tuple{AbstractArray, Vararg{Any}})
+@inline function _indicesmightoverlap(A::Tuple{AbstractArray{<:Real}, Vararg{Any}}, B::Tuple{AbstractArray{<:Real}, Vararg{Any}})
     if length(A[1]) == 1
         return A[1][1] in B[1] ? _indicesmightoverlap(tail(A), tail(B)) : false
     elseif length(B[1]) == 1
@@ -1196,6 +1196,7 @@ end
     end
 end
 # And in general, checking the intersection is too much work
+# (arrays of CartesianIndex span several dimensions, so the indices after them don't line up)
 _indicesmightoverlap(A::Tuple{Any, Vararg{Any}}, B::Tuple{Any, Vararg{Any}}) = true
 
 function copyto!(dest::AbstractArray{T1,N}, Rdest::CartesianIndices{N},
@@ -1635,22 +1636,6 @@ fill!(V::SubArray{Bool, <:Any, <:BitArray, <:Tuple{AbstractUnitRange{Int}, Varar
 end
 
 ## isassigned
-
-@generated function isassigned(B::BitArray, I_0::Int, I::Int...)
-    N = length(I)
-    quote
-        @nexprs $N d->(I_d = I[d])
-        stride = 1
-        index = I_0
-        @nexprs $N d->begin
-            l = size(B,d)
-            stride *= l
-            @boundscheck 1 <= I_{d-1} <= l || return false
-            index += (I_d - 1) * stride
-        end
-        return isassigned(B, index)
-    end
-end
 
 @propagate_inbounds isassigned(A::AbstractArray, i::CartesianIndex) = isassigned(A, Tuple(i)...)
 @propagate_inbounds function isassigned(A::AbstractArray, i::Union{Integer, CartesianIndex}...)
