@@ -1266,7 +1266,9 @@ end
 
 # Print the global name of the type `tn`, or that of its instance if `globfunc`. If the name has
 # another value now, print it with `@world`, so that it can still be evaluated.
-function show_global_name(io::IO, tn::Core.TypeName, globfunc::Bool,
+# `@constprop :none` since the name of a type is almost always a constant for inference, which would
+# then analyze all of this once more for each new type that something shows.
+@constprop :none function show_global_name(io::IO, tn::Core.TypeName, globfunc::Bool,
                           from::Union{Module,Nothing}=get(io, :module, Main)::Union{Module,Nothing})
     sym = (globfunc ? tn.singletonname : tn.name)::Symbol
     quo = false
