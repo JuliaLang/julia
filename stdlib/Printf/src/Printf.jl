@@ -528,7 +528,7 @@ function fmt(buf, pos, arg, spec::Spec{T}) where {T <: Floats}
             # C11-compliant general format
             prec = prec == 0 ? 1 : prec
             # format the value in scientific notation and parse the exponent part
-            exp = let p = Ryu.writeexp(buf, pos, x, prec)
+            exp = let p = Ryu.writeexp(buf, pos, x, prec - 1)
                 b1, b2, b3, b4 = buf[p-4], buf[p-3], buf[p-2], buf[p-1]
                 Z = UInt8('0')
                 if b1 == UInt8('e')
