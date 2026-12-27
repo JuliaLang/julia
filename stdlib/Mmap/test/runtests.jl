@@ -217,6 +217,11 @@ b = @inferred mmap(s, BitArray, (17,13))
 @test Test._check_bitarray_consistency(b)
 @test b == trues(17,13)
 @test_throws ArgumentError mmap(s, BitArray, (7,3))
+b = mmap(s, BitArray, (0,3))
+@test b == falses(0,3)
+@test Mmap.sync!(b) === nothing
+Sys.isunix() && @test Mmap.madvise!(b) === nothing
+@test_throws ArgumentError mmap(s, BitArray, (0,3), -1)
 
 # Memory-mapped BitArray dimensions must be checked before computing the mapped size.
 overflow_dim = Int(typemax(UInt) ÷ 3 + 1)

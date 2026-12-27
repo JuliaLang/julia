@@ -430,10 +430,9 @@ function mmap(io::IO,
 
     len = checked_bytesize(dims, Base.aligned_sizeof(T))
     len >= 0 || throw(ArgumentError("requested size must be ≥ 0, got $len"))
+    offset >= 0 || throw(ArgumentError("requested offset must be ≥ 0, got $offset"))
     len == 0 && return Array{T}(undef, dims)
     len < typemax(Int) - PAGESIZE || throw(ArgumentError("requested size must be < $(typemax(Int)-PAGESIZE), got $len"))
-
-    offset >= 0 || throw(ArgumentError("requested offset must be ≥ 0, got $offset"))
 
     # shift `offset` to start of page boundary
     offset_page::Int64 = div(offset, PAGESIZE) * PAGESIZE
@@ -556,6 +555,7 @@ function mmap(io::IO, ::Type{<:BitArray}, dims::NTuple{N,Integer},
     n = Core.checked_dims(dims...)
     nc = Base.num_bit_chunks(n)
     chunks = mmap(io, Vector{UInt64}, (nc,), offset; grow=grow, shared=shared)
+    n == 0 && return BitArray{N}(undef, dims)
     if !isreadonly(io)
         chunks[end] &= Base._msk_end(n)
     else
@@ -627,6 +627,7 @@ Forces synchronization between the in-memory version of a memory-mapped `Array` 
 [`BitArray`](@ref) and the on-disk version.
 """
 function sync!(m::Array, flags::Integer=MS_SYNC)
+    sizeof(m) == 0 && return nothing # not a mapping
     ptr, len = page_aligned_region(pointer(m), sizeof(m))
     GC.@preserve m @static if Sys.isunix()
         systemerror("msync",
@@ -687,6 +688,7 @@ Advises the kernel on the intended usage of the memory-mapped `array`, with the 
 `flag` being one of the available `MADV_*` constants.
 """
 function madvise!(m::Array, flag::Integer=MADV_NORMAL)
+    sizeof(m) == 0 && return nothing # not a mapping
     ptr, len = page_aligned_region(pointer(m), sizeof(m))
     GC.@preserve m begin
         systemerror("madvise",
