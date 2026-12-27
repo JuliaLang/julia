@@ -706,6 +706,34 @@ static void test_dead_object_not_found(void)
     }
 }
 
+static uintptr_t dead_source = 0;
+static int dead_source_found = 0;
+
+static void dead_source_scanner(int full)
+{
+    if (jl_gc_internal_obj_base_ptr((void *)~dead_source))
+        dead_source_found = 1;
+}
+
+// A dead cancellation source stays in its page for one more collection than its parent.
+static void test_dead_cancel_source_not_found(void)
+{
+    jl_gc_enable(0);
+    aux_roots[0] = checked_eval_string("Core._new_cancel_source(Core._new_cancel_source())");
+    dead_source = ~(uintptr_t)aux_roots[0];
+    jl_gc_enable(1);
+    jl_gc_collect(JL_GC_INCREMENTAL);
+    aux_roots[0] = NULL;
+    jl_gc_collect(JL_GC_INCREMENTAL);
+    jl_gc_set_cb_root_scanner(dead_source_scanner, 1);
+    jl_gc_collect(JL_GC_INCREMENTAL);
+    jl_gc_set_cb_root_scanner(dead_source_scanner, 0);
+    if (dead_source_found) {
+        fprintf(stderr, "found a dead cancellation source\n");
+        exit(1);
+    }
+}
+
 int main()
 {
     // Install callbacks. This should happen before `jl_init()` and
@@ -780,6 +808,7 @@ int main()
     jl_gc_set_cb_task_scanner(task_scanner, 0);
     test_tagged_immediate_roots();
     test_dead_object_not_found();
+    test_dead_cancel_source_not_found();
     jl_gc_set_cb_task_scanner(task_scanner, 1);
 }
 

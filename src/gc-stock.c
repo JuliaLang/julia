@@ -521,6 +521,10 @@ static void sweep_weak_processing(void) JL_NOTSAFEPOINT
                 }
                 links[j].pprev = NULL;
             }
+            // The parents may be freed already, but the cell of a pool object stays until the next
+            // sweep. A conservative scan must not find it, so give it the tag of a buffer, which
+            // `jl_gc_internal_obj_base_ptr` skips.
+            jl_astaggedvalue(s)->header = jl_buff_tag;
         }
         lst->len = 0;
     }
