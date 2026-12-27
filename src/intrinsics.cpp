@@ -190,7 +190,7 @@ static Constant *julia_const_to_llvm(jl_codectx_t &ctx, const void *ptr, jl_data
     // julia_type_to_llvm as this will be assumed by the callee.
     Type *lt = julia_struct_to_llvm(ctx, (jl_value_t*)bt, NULL);
 
-    if (jl_is_vecelement_type((jl_value_t*)bt) && !jl_is_uniontype(jl_tparam0(bt)))
+    while (jl_is_vecelement_type((jl_value_t*)bt) && !jl_is_uniontype(jl_tparam0(bt)))
         bt = (jl_datatype_t*)jl_tparam0(bt);
 
     if (bt == jl_bool_type)

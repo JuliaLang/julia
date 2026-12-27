@@ -77,6 +77,13 @@ end
 const_vecelement_bool() = Ref(VecElement(true))[]
 @test const_vecelement_bool() === VecElement(true)
 
+# constants with nested `VecElement`s
+primitive type P7 7 end
+for x in (Core.Intrinsics.trunc_int(P7, 0x05), (1, 0x02))
+    v = VecElement(VecElement(x))
+    @test @eval((() -> Ref($v)[])()) === v
+end
+
 # test for alignment agreement (#32414)
 @noinline function bar32414(a)
     v = ntuple(w -> VecElement(Float64(10w)), Val(8))
