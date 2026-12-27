@@ -530,6 +530,10 @@ end
     @test Printf.@sprintf("%320f", big"2.0") == " "^312 * "2.000000"
     @test Printf.@sprintf("%s%320f", "a"^100, big"2.0") == "a"^100 * " "^312 * "2.000000"
     @test Printf.@sprintf("%s%f", "a"^100, big"1e400") == "a"^100 * Printf.@sprintf("%f", big"1e400")
+    # and with something behind the BigFloat, if it needs new room or fits into the rest of the buffer
+    @test Printf.@sprintf("%f m", big"1e400") == Printf.@sprintf("%f", big"1e400") * " m"
+    @test Printf.@sprintf("%f%s", big"1e400", "b"^1000) == Printf.@sprintf("%f", big"1e400") * "b"^1000
+    @test Printf.@sprintf("%8193f!", big"2.0") == " "^8185 * "2.000000!"
 
     # Check bug with precision > length of string
     @test Printf.@sprintf("%4.2s", "a") == "   a"
