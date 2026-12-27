@@ -141,8 +141,9 @@ codeunit(s::SubString) = codeunit(s.string)::CodeunitType
 length(s::SubString) = length(s.string, s.offset+1, s.offset+s.ncodeunits)
 length(s::SubString{<:StringView}) = _length(s)
 # nothrow: SubString invariants guarantee 0 ≤ offset and offset+ncodeunits ≤ ncodeunits(string),
-# so the bounds-check inside `_length` cannot fail. The others are needed because of @inbounds.
-@assume_effects :consistent :effect_free :nothrow length(s::SubString{String}) = _length(s)
+# so the bounds-check inside `_length` cannot fail. The others are needed because of the @inbounds
+# after that check.
+@assume_effects :consistent :effect_free :noub :nothrow length(s::SubString{String}) = _length(s)
 
 # If `s` starts inside a character of its parent (see `raw_substring`), iteration gives the
 # continuation bytes there as characters of their own. The 3-arg `length` of the parent does
