@@ -1840,6 +1840,24 @@ end
     end
 end
 
+# The JIT forgets top-level code once it runs, also if another thread still publishes that code
+nthreads() > 1 && @testset "top-level code that is compiled while other threads compile" begin
+    stop = Atomic{Bool}(false)
+    tasks = map(2:nthreads()) do _
+        @spawn while !stop[]
+            f = @eval $(gensym())(x) = x + 1
+            invokelatest(f, 1)
+        end
+    end
+    n = 0
+    for _ in 1:1000
+        n += @eval ccall(:jl_ver_major, Cint, ()) == VERSION.major # a `ccall` isn't interpreted
+    end
+    stop[] = true
+    foreach(wait, tasks)
+    @test n == 1000
+end
+
 # TODO: @big_expr was originally 4000 (more-or-less flisp's limit), but JL runs
 # out of stack space sooner
 @test_broken false
