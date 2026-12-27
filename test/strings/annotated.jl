@@ -420,6 +420,17 @@ end
     end
 
     @testset "Pattern Types" begin
+        @testset "Function replacement" begin
+            @test replace(astr("a bc", (1:4, :red)), r"\w+" => s -> astr(uppercase(s), (1:ncodeunits(s), :blue))) ==
+                astr("A BC", (2:2, :red), (1:1, :blue), (3:4, :blue))
+            @test replace(astr("abc"), islowercase => c -> Base.AnnotatedChar(c, [(label=:face, value=:blue)]), count=2) ==
+                astr("abc", (1:2, :blue))
+            @test replace(astr("abc", (1:3, :red)), "a" => uppercase, "c" => s -> astr("X", (1:1, :blue))) ==
+                astr("AbX", (2:2, :red), (3:3, :blue))
+            # the function is not called for an empty match right after another match
+            @test replace(astr("a"), 'a' => "A", r"$" => uppercase) == astr("A")
+        end
+
         @testset "Char" begin
             @test replace(astr("hello", (1:5, :red)), 'l' => 'L') ==
                 astr("heLLo", (1:2, :red), (5:5, :red))

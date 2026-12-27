@@ -248,6 +248,9 @@ function replace(out::AnnotatedIOBuffer, str::AnnotatedString, pat_f::Pair...; c
         write(out, str)
         return out
     end
+    # Keep the last value returned by a replacement function, since it can have annotations.
+    lastvalue = Ref{Any}()
+    replacers = map(r -> r isa Function ? x -> (lastvalue[] = r(x)) : r, replacers)
     # Modelled after `Base.annotated_chartransform`, but needing
     # to handle a bit more complexity.
     isappending = eof(out)
@@ -273,9 +276,11 @@ function replace(out::AnnotatedIOBuffer, str::AnnotatedString, pat_f::Pair...; c
         thisrep = (region = xspan, offset = drift + newbytes - length(xspan))
         destoff = first(xspan) - 1 + drift
         push!(replacements, thisrep)
+        # no bytes are added if an empty match right after another match was skipped
+        newbytes > 0 || continue
         replacement = replacers[ridx]
-        # `newbytes` is 0 if an empty match right after another match was skipped
-        newbytes > 0 && _isannotated(replacement) || continue
+        replacement isa Function && (replacement = lastvalue[])
+        _isannotated(replacement) || continue
         annots = annotations(replacement)
         annots′ = if eltype(annots) == Annotation # When it's a char not a string
             region = 1:newbytes
