@@ -584,6 +584,35 @@ static void buildScalarOptimizerPipeline(FunctionPassManager &FPM, PassBuilder *
     FPM.addPass(AfterScalarOptimizationMarkerPass());
 }
 
+namespace {
+// Workloads often use small inputs, so short loops in the profile are not a reason to
+// avoid vectorizing.
+struct DropProfiledTripCountsPass : OptionalPassInfoMixin<DropProfiledTripCountsPass> {
+    PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) JL_NOTSAFEPOINT {
+        if (!F.getEntryCount())
+            return PreservedAnalyses::all();
+        bool changed = false;
+        for (Loop *L : AM.getResult<LoopAnalysis>(F).getLoopsInPreorder()) {
+            BasicBlock *Latch = L->getLoopLatch();
+            if (!L->isInnermost() || !Latch || !L->isLoopExiting(Latch))
+                continue;
+            Instruction *Term = Latch->getTerminator();
+            if (Term->getMetadata(LLVMContext::MD_prof)) {
+                Term->setMetadata(LLVMContext::MD_prof, nullptr);
+                changed = true;
+            }
+        }
+        if (!changed)
+            return PreservedAnalyses::all();
+        PreservedAnalyses PA;
+        PA.preserveSet<CFGAnalyses>();
+        PA.abandon<BranchProbabilityAnalysis>();
+        PA.abandon<BlockFrequencyAnalysis>();
+        return PA;
+    }
+};
+} // namespace
+
 static void buildVectorPipeline(FunctionPassManager &FPM, PassBuilder *PB, OptimizationLevel O, const OptimizationOptions &options) JL_NOTSAFEPOINT {
     FPM.addPass(BeforeVectorizationMarkerPass());
     if (getSpeedupLevel(O) >= 2) {
@@ -600,6 +629,7 @@ static void buildVectorPipeline(FunctionPassManager &FPM, PassBuilder *PB, Optim
         FPM.addPass(createFunctionToLoopPassAdaptor(std::move(LPM), /*UseMemorySSA=*/false));
         FPM.addPass(LoopDistributePass());
         FPM.addPass(InjectTLIMappings());
+        FPM.addPass(DropProfiledTripCountsPass());
         FPM.addPass(LoopVectorizePass());
         FPM.addPass(InferAlignmentPass());
         FPM.addPass(LoopLoadEliminationPass());
