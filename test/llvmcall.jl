@@ -499,3 +499,171 @@ end
     script = "using Libdl; print(any(contains(\"openlibm\"), Libdl.dllist()))"
     @test read(`$(Base.julia_cmd()) --startup-file=no -e $script`, String) == "false"
 end
+
+# 3-tuple llvmcall((mod, entry, globals), ...) binds external @llvmcall_jl_global_<i>
+# declarations in the LLVM module to relocatable Julia object slots.
+@testset "3-tuple llvmcall global relocations" begin
+    ws = Sys.WORD_SIZE
+    al = sizeof(Ptr{Cvoid})
+
+    struct LLVMCallRelocStruct
+        x::Int
+    end
+
+    const_ref = Ref(42)
+    const_bits = (123456, 789)
+    const_mi = first(Base.method_instances(+, Tuple{Int, Int}, Base.get_world_counter()))
+    const_bnd = convert(Core.Binding, GlobalRef(@__MODULE__, :LLVMCallRelocStruct))
+
+    # Nested Tuple evaluated via static_eval SSA chasing
+    f_static_tuple() = llvmcall(("""
+        @llvmcall_jl_global_0 = external constant ptr
+        define ptr addrspace(10) @entry() {
+            %v = load ptr addrspace(10), ptr @llvmcall_jl_global_0
+            ret ptr addrspace(10) %v
+        }""", "entry", (LLVMCallRelocStruct,)), Any, Tuple{})
+    @test f_static_tuple() === LLVMCallRelocStruct
+
+    # Empty Tuple of globals
+    f_empty_tuple() = llvmcall(("""
+        define i32 @entry() {
+            ret i32 7
+        }""", "entry", ()), Int32, Tuple{})
+    @test f_empty_tuple() === Int32(7)
+
+    # All Julia value categories
+    load_ir = """
+        @llvmcall_jl_global_0 = external global ptr
+        define ptr addrspace(10) @entry() {
+            %v = load ptr addrspace(10), ptr @llvmcall_jl_global_0, align $al
+            ret ptr addrspace(10) %v
+        }"""
+    for val in (const_ref, const_bits, 123456789, nothing, true, false, (),
+                Int64, Float64, String, LLVMCallRelocStruct, :llvmcall_reloc_sym,
+                const_mi, const_bnd)
+        ft = @eval () -> llvmcall(($load_ir, "entry", ($(QuoteNode(val)),)), Any, Tuple{})
+        @test Base.invokelatest(ft) === val
+    end
+
+    # Sparse globals: module only references a subset of the tuple indices, and ignores
+    # non-index globals sharing the prefix
+    r1, r2, r3 = Ref(10), Ref(20), Ref(30)
+    f_sparse = @eval () -> llvmcall(($"""
+        @llvmcall_jl_global_1 = external global ptr
+        @llvmcall_jl_global_foo = internal global i32 5
+        define ptr addrspace(10) @entry() {
+            %x = load i32, ptr @llvmcall_jl_global_foo
+            %v = load ptr addrspace(10), ptr @llvmcall_jl_global_1, align $al
+            ret ptr addrspace(10) %v
+        }""", "entry", ($(QuoteNode(r1)), $(QuoteNode(r2)), $(QuoteNode(r3)))), Any, Tuple{})
+    @test Base.invokelatest(f_sparse) === r2
+
+    # Multiple globals in one module, duplicate target values, smalltag select,
+    # non-inlined internal callee, word-typed slot, and GC safepoint
+    f_multi = @eval (c::Bool) -> llvmcall(($"""
+        @llvmcall_jl_global_0 = external global ptr
+        @llvmcall_jl_global_1 = external global ptr
+        @llvmcall_jl_global_2 = external global ptr
+        @llvmcall_jl_global_3 = external global ptr
+        @llvmcall_jl_global_4 = external global i$ws
+        declare void @ijl_gc_collect(i32)
+        define internal ptr addrspace(10) @helper(i1 %b) noinline {
+            %p = select i1 %b, ptr @llvmcall_jl_global_2, ptr @llvmcall_jl_global_3
+            %t = load ptr addrspace(10), ptr %p, align $al
+            call void @ijl_gc_collect(i32 0)
+            ret ptr addrspace(10) %t
+        }
+        define ptr addrspace(10) @entry(i8 %c) {
+            %b = trunc i8 %c to i1
+            %a = load ptr addrspace(10), ptr @llvmcall_jl_global_0, align $al
+            %d = load ptr addrspace(10), ptr @llvmcall_jl_global_1, align $al
+            %same = icmp eq ptr addrspace(10) %a, %d
+            %w = load i$ws, ptr @llvmcall_jl_global_4, align $al
+            %w2 = load i$ws, ptr @llvmcall_jl_global_0, align $al
+            %wsame = icmp eq i$ws %w, %w2
+            %ok = and i1 %same, %wsame
+            br i1 %ok, label %good, label %bad
+        good:
+            %r = call ptr addrspace(10) @helper(i1 %b)
+            ret ptr addrspace(10) %r
+        bad:
+            ret ptr addrspace(10) %a
+        }""", "entry", ($(QuoteNode(const_ref)), $(QuoteNode(const_ref)),
+                        Int64, LLVMCallRelocStruct, $(QuoteNode(const_ref)))),
+        Any, Tuple{Bool}, c)
+    @test Base.invokelatest(f_multi, true) === Int64
+    @test Base.invokelatest(f_multi, false) === LLVMCallRelocStruct
+    @test !isempty(sprint(code_llvm, f_multi, Tuple{Bool}))
+
+    # Two llvmcalls in the same function reusing @llvmcall_jl_global_0 with different
+    # values and value types
+    load_word_ir = """
+        @llvmcall_jl_global_0 = external global i$ws
+        define ptr addrspace(10) @entry() {
+            %v = load ptr addrspace(10), ptr @llvmcall_jl_global_0, align $al
+            ret ptr addrspace(10) %v
+        }"""
+    f_two_calls = @eval () -> begin
+        a = llvmcall(($load_ir, "entry", ($(QuoteNode(r1)),)), Any, Tuple{})
+        b = llvmcall(($load_word_ir, "entry", ($(QuoteNode(r2)),)), Any, Tuple{})
+        return (a, b)
+    end
+    @test Base.invokelatest(f_two_calls) === (r1, r2)
+
+    # Unused declared global in IR is accepted and cleanly dropped
+    f_unused_gv = @eval () -> llvmcall(("""
+        @llvmcall_jl_global_0 = external global ptr
+        define i32 @entry() {
+            ret i32 11
+        }""", "entry", ($(QuoteNode(r1)),)), Int32, Tuple{})
+    @test Base.invokelatest(f_unused_gv) === Int32(11)
+
+    # Validation error cases
+    bad_cases = Any[
+        # wrong tuple length
+        @eval(() -> llvmcall(("""define void @entry() { ret void }""",), Cvoid, Tuple{})),
+        @eval(() -> llvmcall(("""define void @entry() { ret void }""", "entry", (), ()), Cvoid, Tuple{})),
+        # globals not a Tuple
+        @eval(() -> llvmcall(($load_ir, "entry", 123), Any, Tuple{})),
+        @eval(() -> llvmcall(($load_ir, "entry", $(Any[1])), Any, Tuple{})),
+        # index out of range
+        @eval(() -> llvmcall(($load_ir, "entry", ()), Any, Tuple{})),
+        @eval(() -> llvmcall(($"""
+            @llvmcall_jl_global_1 = external global ptr
+            define ptr addrspace(10) @entry() {
+                %v = load ptr addrspace(10), ptr @llvmcall_jl_global_1, align $al
+                ret ptr addrspace(10) %v
+            }""", "entry", (1,)), Any, Tuple{})),
+        # non-declaration global
+        @eval(() -> llvmcall(($"""
+            @llvmcall_jl_global_0 = internal global ptr null
+            define ptr addrspace(10) @entry() {
+                %v = load ptr addrspace(10), ptr @llvmcall_jl_global_0, align $al
+                ret ptr addrspace(10) %v
+            }""", "entry", (1,)), Any, Tuple{})),
+        # thread-local global
+        @eval(() -> llvmcall(($"""
+            @llvmcall_jl_global_0 = external thread_local global ptr
+            define ptr addrspace(10) @entry() {
+                %v = load ptr addrspace(10), ptr @llvmcall_jl_global_0, align $al
+                ret ptr addrspace(10) %v
+            }""", "entry", (1,)), Any, Tuple{})),
+        # non-zero address space
+        @eval(() -> llvmcall(($"""
+            @llvmcall_jl_global_0 = external addrspace(1) global ptr
+            define ptr addrspace(10) @entry() {
+                %v = load ptr addrspace(10), ptr addrspace(1) @llvmcall_jl_global_0, align $al
+                ret ptr addrspace(10) %v
+            }""", "entry", (1,)), Any, Tuple{})),
+        # non-pointer / non-word type
+        @eval(() -> llvmcall(("""
+            @llvmcall_jl_global_0 = external global {}
+            define void @entry() { ret void }""", "entry", (1,)), Cvoid, Tuple{})),
+        @eval(() -> llvmcall(("""
+            @llvmcall_jl_global_0 = external global i8
+            define void @entry() { ret void }""", "entry", (1,)), Cvoid, Tuple{})),
+    ]
+    for f in bad_cases
+        @test_throws ErrorException Base.invokelatest(f)
+    end
+end

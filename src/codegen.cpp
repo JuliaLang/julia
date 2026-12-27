@@ -3669,7 +3669,7 @@ static jl_value_t *binding_const_world1(jl_binding_t *bnd) JL_CANSAFEPOINT
 
 // try to statically evaluate, NULL if not possible. note that this may allocate, and as
 // such the resulting value should not be embedded directly in the generated code.
-static jl_value_t *static_eval(jl_codectx_t &ctx, jl_value_t *ex) JL_CANSAFEPOINT
+static jl_value_t *static_eval(jl_codectx_t &ctx, jl_value_t *ex, ssize_t max_idx = SSIZE_MAX) JL_CANSAFEPOINT
 {
     if (jl_is_binding_partition(ex)) {
         jl_binding_partition_t *bpart = (jl_binding_partition_t*)ex;
@@ -3692,7 +3692,13 @@ static jl_value_t *static_eval(jl_codectx_t &ctx, jl_value_t *ex) JL_CANSAFEPOIN
         ssize_t idx = ((jl_ssavalue_t*)ex)->id - 1;
         assert(idx >= 0);
         if (ctx.ssavalue_assigned[idx]) {
-            return ctx.SAvalues[idx].constant;
+            if (ctx.SAvalues[idx].constant)
+                return ctx.SAvalues[idx].constant;
+            if (idx < max_idx) {
+                jl_value_t *def = jl_array_ptr_ref((jl_array_t*)ctx.source->code, idx);
+                if (jl_is_expr(def))
+                    return static_eval(ctx, def, idx);
+            }
         }
         return NULL;
     }
@@ -3713,16 +3719,16 @@ static jl_value_t *static_eval(jl_codectx_t &ctx, jl_value_t *ex) JL_CANSAFEPOIN
     if (jl_is_expr(ex)) {
         jl_expr_t *e = (jl_expr_t*)ex;
         if (e->head == jl_call_sym) {
-            jl_value_t *f = static_eval(ctx, jl_exprarg(e, 0));
+            jl_value_t *f = static_eval(ctx, jl_exprarg(e, 0), max_idx);
             if (f) {
                 if (jl_array_dim0(e->args) == 3 && (f == BUILTIN(getfield) || f == BUILTIN(getglobal))) {
-                    m = (jl_module_t*)static_eval(ctx, jl_exprarg(e, 1));
+                    m = (jl_module_t*)static_eval(ctx, jl_exprarg(e, 1), max_idx);
                     // Check the tag before evaluating `s` so that a value of random
                     // type won't be corrupted.
                     if (!m || !jl_is_module(m))
                         return NULL;
                     // Assumes that the module is rooted somewhere.
-                    s = (jl_sym_t*)static_eval(ctx, jl_exprarg(e, 2));
+                    s = (jl_sym_t*)static_eval(ctx, jl_exprarg(e, 2), max_idx);
                     if (s && jl_is_symbol(s)) {
                         jl_binding_t *bnd = jl_get_module_binding(m, s, 1);
                         jl_value_t *v = binding_const_world1(bnd);
@@ -3739,7 +3745,7 @@ static jl_value_t *static_eval(jl_codectx_t &ctx, jl_value_t *ex) JL_CANSAFEPOIN
                     JL_GC_PUSHARGS(v, n+1);
                     v[0] = f;
                     for (i = 0; i < n; i++) {
-                        v[i+1] = static_eval(ctx, jl_exprarg(e, i+1));
+                        v[i+1] = static_eval(ctx, jl_exprarg(e, i+1), max_idx);
                         if (v[i+1] == NULL) {
                             JL_GC_POP();
                             return NULL;
@@ -11490,12 +11496,12 @@ void emit_llvmcall_modules(jl_codegen_output_t &out)
     if (!out.llvmcall_modules.empty()) {
         auto &M = out.get_module();
         Linker L{M};
-        for (auto &Mod : out.llvmcall_modules) {
+        for (auto &Entry : out.llvmcall_modules) {
             SmallVector<std::string, 1> Exports;
-            for (const auto &F : Mod->functions())
+            for (const auto &F : Entry.M->functions())
                 if (!F.isDeclaration())
                     Exports.push_back(F.getName().str());
-            bool error = L.linkInModule(std::move(Mod));
+            bool error = L.linkInModule(std::move(Entry.M));
             assert(!error && "linking llvmcall modules failed");
             (void)error;
             // local definitions may be gone (the linker drops those that nothing
@@ -11503,7 +11509,18 @@ void emit_llvmcall_modules(jl_codegen_output_t &out)
             for (auto FN : Exports)
                 if (Function *F = M.getFunction(FN))
                     F->setLinkage(GlobalVariable::InternalLinkage);
+            for (size_t i = 0; i < Entry.globals.size(); ++i) {
+                if (!Entry.globals[i])
+                    continue;
+                GlobalVariable *GV = M.getNamedGlobal("llvmcall_jl_global_" + std::to_string(i));
+                if (!GV)
+                    continue;
+                Constant *Slot = cast<Constant>((Value *)Entry.globals[i]);
+                GV->replaceAllUsesWith(Slot);
+                GV->eraseFromParent();
+            }
         }
+        out.llvmcall_modules.clear();
     }
 }
 
