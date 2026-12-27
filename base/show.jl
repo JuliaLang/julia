@@ -2319,8 +2319,10 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
                     for a in func_args
                         push!(parts, sprint(show_list, Any[a], "", indent, func_prec, quote_level, true; context=io))
                     end
-                    spaced = any(startswith(':'), @view parts[2:end]) ||
-                        any(ends_in_quoted_operator, @view func_args[1:end-1])
+                    # (Without `@view`: `any` for a `SubArray` of unknown type makes it slower to load
+                    # packages that add methods to `any`.)
+                    spaced = any(i -> startswith(parts[i], ':'), 2:na) ||
+                        any(i -> ends_in_quoted_operator(func_args[i]), 1:na-1)
                     sep = spaced ? " : " : ":"
                     func_prec <= prec && print(io, '(')
                     join(io, parts, sep)
