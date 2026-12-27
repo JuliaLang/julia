@@ -381,10 +381,12 @@ end
 
 @testset "random time between samples (#9224)" begin
     n_, delay_ = Profile.init()
-    delay = 0.01
+    # On FreeBSD in CI, most of the times are the same with a delay of 10 ms, probably because
+    # its timer is too coarse
+    delay = Sys.isfreebsd() ? 0.1 : 0.01
     Profile.init(; delay)
     Profile.clear()
-    t = @elapsed @profile busywait(2, 20)
+    t = @elapsed @profile busywait(Sys.isfreebsd() ? 5 : 2, 20)
     data = Profile.fetch()
     task = UInt(pointer_from_objref(current_task()))
     clocks = [data[i - Profile.META_OFFSET_CPUCYCLECLOCK] for i in eachindex(data) if
