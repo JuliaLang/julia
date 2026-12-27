@@ -1074,6 +1074,211 @@ import .Foo28190.Libdl; import Libdl
     end
 end
 
+@testset "definition_records" begin
+    # Evaluate `files` in a new module with recording enabled
+    function record(f, files::Pair...; mapexpr=identity, throws=false)
+        mktempdir() do dir
+            for (name, text) in files
+                write(joinpath(dir, name), text)
+            end
+            main = joinpath(dir, first(first(files)))
+            mod = Module(:Rec)
+            previous = Base.record_definitions(true)
+            try
+                @test current_task().definition_record === nothing
+                if throws
+                    @test_throws LoadError Base.include(mapexpr, mod, main)
+                else
+                    Base.include(mapexpr, mod, main)
+                end
+                @test current_task().definition_record === nothing
+                @test !haskey(task_local_storage(), :STATEMENT_RECORDER)
+            finally
+                Base.record_definitions(previous)
+            end
+            invokelatest(f, mod, main, Base.definition_records(main))
+        end
+    end
+    text(r) = String(codeunits(read(r.file, String))[r.bytes])
+    summary(r) = (nameof(r.mod), r.line, text(r))
+
+    # Statements of files and of module bodies, in order
+    record("main.jl" => """
+        x = "α"; y = 2
+        # comment
+        module A
+            f() = 1
+            g() = 2; h() = 3
+            module B
+                b() = 1
+            end
+            c() = 1
+        end
+        "doc"
+        module D
+            d() = 1
+            module E
+                e() = 1
+            end
+            d() = 1
+        end
+        "doc" z() = 1
+        """) do mod, main, records
+        @test all(r -> r.file == main && isempty(r.includes), records)
+        A = match(r"module A.*?\nend"s, read(main, String)).match
+        D = match(r"\"doc\"\nmodule D.*?\nend"s, read(main, String)).match
+        # `@doc` adds a statement to the module
+        isdoc = [r.mod !== mod && isempty(r.bytes) for r in records]
+        @test findall(isdoc) == [length(records) - 1]
+        records = records[.!isdoc]
+        @test summary.(records) == [
+            (:Rec, 1, "x = \"α\"; y = 2"),
+            (:Rec, 3, A),
+            (:A, 4, "f() = 1"),
+            (:A, 5, "g() = 2"),
+            (:A, 5, " h() = 3"),
+            (:A, 6, "module B\n        b() = 1\n    end"),
+            (:B, 7, "b() = 1"),
+            (:A, 9, "c() = 1"),
+            (:Rec, 11, D),
+            (:D, 13, "d() = 1"),
+            (:D, 14, "module E\n        e() = 1\n    end"),
+            (:E, 15, "e() = 1"),
+            (:D, 17, "d() = 1"),
+            (:Rec, 19, "\"doc\" z() = 1")]
+        @test records[3].mod === mod.A
+        @test records[6].mod === mod.A && records[7].mod === mod.A.B
+        # The hash of a statement is that of the statement parsed by itself
+        for r in records
+            st = Meta.parseall(text(r); type=Base.Syntax, mod=r.mod, filename="none")
+            @test r.hash === Base.syntax_hash(only(Base.children(st))) !== nothing
+        end
+    end
+
+    # Other code that a statement evaluates belongs to the statement
+    record("main.jl" => """
+        @eval e() = 1
+        for T in (:Int, :Bool)
+            @eval f(::\$T) = 1
+        end
+        @eval module M
+            m() = 1
+        end
+        include_string(@__MODULE__, "a = 1\\nb = 2", @__FILE__)
+        """) do mod, main, records
+        @test mod.b == 2 && mod.M.m() == 1
+        @test [(r.mod, r.line) for r in records] == [(mod, 1), (mod, 2), (mod, 5), (mod, 8)]
+    end
+
+    # A module made by a macro
+    record("main.jl" => """
+        include("macro.jl")
+
+        @makemodule N n() = 1
+        """,
+        "macro.jl" => """
+        macro makemodule(name, ex)
+            return esc(Expr(:toplevel, Expr(:module, true, name, Expr(:block, :(own() = 1), ex))))
+        end
+        """) do mod, main, records
+        @test mod.N.n() == mod.N.own() == 1
+        @test [(r.mod, r.line) for r in records] == [(mod, 1), (mod, 3), (mod.N, 3), (mod.N, 3)]
+    end
+
+    # A statement that defines several modules by way of a macro
+    record("main.jl" => """
+        macro toplevel(ex)
+            return esc(Expr(:toplevel, ex.args...))
+        end
+        @toplevel begin
+            module A
+                module B
+                    b() = 1
+                end
+            end
+            module C
+                c() = 1
+            end
+        end
+        """) do mod, main, records
+        @test [(nameof(r.mod), r.line) for r in records] ==
+            [(:Rec, 1), (:Rec, 4), (:A, 6), (:B, 7), (:C, 11)]
+        @test text.(records[4:5]) == ["b() = 1", "c() = 1"]
+    end
+
+    # Includes, with paths that are not literal, in other modules, and in child tasks
+    record("main.jl" => """
+        module A end
+        include("a.jl")
+        foreach(i -> include("a\$i.jl"), 1:2)
+        Base.include(A, "a1.jl")
+        @sync for i in 1:2
+            Threads.@spawn include(joinpath(@__DIR__, "a\$i.jl"))
+        end
+        """,
+        "a.jl" => "x = 1\ninclude(\"empty.jl\")", "a1.jl" => "x1 = 1", "a2.jl" => "x2 = 1",
+        "empty.jl" => "") do mod, main, records
+        path(name) = joinpath(dirname(main), name)
+        a, a1, a2, empty = path.(("a.jl", "a1.jl", "a2.jl", "empty.jl"))
+        @test [r.includes for r in records[1:4]] ==
+            [[], [(mod, a)], [(mod, a1), (mod, a2)], [(mod.A, a1)]]
+        @test issetequal(records[5].includes, [(mod, a1), (mod, a2)])
+        @test [r.includes for r in Base.definition_records(a)] == [[], [(mod, empty)]]
+        @test [r.mod for r in Base.definition_records(a1)] == [mod, mod.A, mod]
+        @test Base.definition_records(empty) == []
+        @test Base.definition_records(path("missing.jl")) === nothing
+    end
+
+    # An error ends the records at the statement that threw it
+    record("main.jl" => "module A\nf() = 1\nerror()\ng() = 1\nend\nh() = 1"; throws=true) do mod, main, records
+        @test [r.line for r in records] == [1, 2, 3]
+    end
+
+    # `mapexpr` leaves only the line
+    double(ex) = ex isa Expr && ex.head === :(=) ? :($(ex.args[1]) = 2 * $(ex.args[2])) : ex
+    record("main.jl" => "\nx = 1\nmodule A\ny = 1\nend"; mapexpr=double) do mod, main, records
+        @test mod.x == 2
+        @test [(r.mod, r.line) for r in records] == [(mod, 2), (mod, 3), (mod.A, 4)]
+        @test all(r -> isempty(r.bytes), records)
+        @test records[1].hash === Base.syntax_hash(Base.expr_to_syntax(double(:(x = 1))))
+    end
+
+    # Nothing is recorded by default
+    mktempdir() do dir
+        file = joinpath(dir, "main.jl")
+        write(file, "x = 1")
+        Base.include(Module(), file)
+        @test Base.definition_records(file) === nothing
+    end
+end
+
+# `--cache-definitions` applies to this process and to those that precompile packages
+@testset "--cache-definitions" begin
+    mktempdir() do dir
+        write(joinpath(dir, "RecordsOwnFile.jl"), """
+            module RecordsOwnFile
+            const lines = [r.line for r in something(Base.definition_records(@__FILE__), [])]
+            end
+            """)
+        script = joinpath(dir, "main.jl")
+        write(script, """
+            using RecordsOwnFile
+            print(length(something(Base.definition_records(@__FILE__), [])), " [", join(RecordsOwnFile.lines, ", "), "]")
+            """)
+        run_script(flag) = readchomp(addenv(
+            `$(Base.julia_cmd()) --startup-file=no $flag $script`,
+            "JULIA_LOAD_PATH" => dir, "JULIA_DEPOT_PATH" => mktempdir()))
+        @test run_script("--cache-definitions=yes") == "2 [1, 2]"
+        @test run_script("--cache-definitions=no") == "0 []"
+        # The flisp evaluator does not support it
+        err = IOBuffer()
+        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --cache-definitions=yes $script`,
+                     "JULIA_USE_FLISP_LOWERING" => "1")
+        @test !success(pipeline(cmd; stderr=err))
+        @test occursin("requires JuliaLowering", String(take!(err)))
+    end
+end
+
 @testset "`::AbstractString` constraint on the path argument to `include`" begin
     for m ∈ (NotPkgModule, evalfile("testhelpers/just_module.jl"))
         @Core.latestworld

@@ -1126,6 +1126,7 @@ JL_DLLEXPORT jl_task_t *jl_new_task(jl_value_t *start, jl_value_t *completion_fu
     jl_atomic_store_relaxed(&t->_isexception, 0);
     // Inherit scope from parent task
     jl_gc_write_fresh(t, t->scope, jl_value_t, ct->scope);
+    jl_gc_write_fresh(t, t->definition_record, jl_value_t, ct->definition_record);
     // Fork task-local random state from parent
     jl_rng_split(t->rngState, ct->rngState);
     // there is no active exception handler available on this stack yet
@@ -1538,6 +1539,7 @@ jl_task_t *jl_init_root_task(jl_ptls_t ptls, void *stack_lo, void *stack_hi)
     ct->donenotify = jl_nothing;
     jl_atomic_store_relaxed(&ct->_isexception, 0);
     jl_gc_write_fresh(ct, ct->scope, jl_value_t, jl_nothing);
+    ct->definition_record = jl_nothing;
     ct->eh = NULL;
     ct->gcstack = NULL;
     ct->excstack = NULL;

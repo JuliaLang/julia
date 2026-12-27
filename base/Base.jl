@@ -311,6 +311,7 @@ include("uuid.jl")
 include("pkgid.jl")
 include("toml/toml.jl")
 include("linking.jl")
+include("definition_records.jl")
 include("loading.jl")
 include("loading_cache.jl")
 

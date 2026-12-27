@@ -256,6 +256,7 @@ function julia_cmd(julia=joinpath(Sys.BINDIR, julia_exename()); cpu_target::Unio
     if opts.compress_sysimage == 1
         push!(addflags, "--compress-sysimage=yes")
     end
+    opts.cache_definitions == 1 && push!(addflags, "--cache-definitions=yes")
     return `$julia -C $cpu_target -J$image_file $addflags`
 end
 

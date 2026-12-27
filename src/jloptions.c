@@ -158,6 +158,7 @@ JL_DLLEXPORT void jl_init_options(void) JL_NOTSAFEPOINT
                         0, // heap-target-increment
                         0, // trace_compile_timing
                         0, // trace-eval
+                        0, // cache-definitions
                         0, // task_metrics
                         -1, // timeout_for_safepoint_straggler_s
                         0, // gc_sweep_always_full
@@ -372,6 +373,8 @@ static const char opts_hidden[] =
     " --permalloc-pkgimg={yes|no*}                  Copy the data section of package images into memory\n\n"
 
     " --trace-eval={loc|full|no*}                   Show the expression being evaluated before eval.\n"
+    " --cache-definitions={yes|no*}                 Record each statement of the source files that\n"
+    "                                               are evaluated by `include`\n"
     " --hard-heap-limit=<size>[<unit>]              Set a hard limit on the heap size: if we ever\n"
     "                                               go above this limit, we will abort. The value\n"
     "                                               may be specified as a number of bytes,\n"
@@ -452,6 +455,7 @@ JL_DLLEXPORT void jl_parse_opts(int *argcp, char ***argvp)
            opt_gc_threads,
            opt_permalloc_pkgimg,
            opt_trace_eval,
+           opt_cache_definitions,
            opt_experimental_features,
            opt_compress_sysimage,
            opt_target_sanitize,
@@ -528,6 +532,7 @@ JL_DLLEXPORT void jl_parse_opts(int *argcp, char ***argvp)
         { "gc-sweep-always-full", no_argument, 0, opt_gc_sweep_always_full },
         { "compress-sysimage", required_argument, 0, opt_compress_sysimage },
         { "trace-eval",       optional_argument, 0, opt_trace_eval },
+        { "cache-definitions", required_argument, 0, opt_cache_definitions },
         { "target-sanitize", required_argument, 0, opt_target_sanitize },
         { 0, 0, 0, 0 }
     };
@@ -1133,6 +1138,14 @@ restart_switch:
                 jl_options.trace_eval = 0;
             else
                 jl_errorf("julia: invalid argument to --trace-eval={yes|no} (%s)", optarg);
+            break;
+        case opt_cache_definitions:
+            if (!strcmp(optarg,"yes"))
+                jl_options.cache_definitions = 1;
+            else if (!strcmp(optarg,"no"))
+                jl_options.cache_definitions = 0;
+            else
+                jl_errorf("julia: invalid argument to --cache-definitions={yes|no} (%s)", optarg);
             break;
         case opt_task_metrics:
             if (!strcmp(optarg, "no"))

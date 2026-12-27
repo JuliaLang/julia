@@ -316,6 +316,11 @@ Only shows the outermost expression being evaluated, not internal function calls
 Can be controlled programmatically via Base.TRACE_EVAL.
 
 .TP
+--cache-definitions={yes|no*}
+Record each statement of the source files that are evaluated by `include`.
+See Base.definition_records.
+
+.TP
 --task-metrics={yes|no*}
 Enable the collection of per-task metrics.
 

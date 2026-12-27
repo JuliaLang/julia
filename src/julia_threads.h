@@ -544,6 +544,9 @@ typedef struct JL_GC_TRACKED_TYPE _jl_task_t {
     // the cached scoped-default resolution for the task's current scope
     // (still a governing source, so the scanning semantics are unchanged).
     _Atomic(jl_value_t *) bound_cancel_token;
+    // The `Base.DefinitionRecord` of the source statement being evaluated, or `nothing`.
+    // Inherited by child tasks.
+    jl_value_t *definition_record;
 
 // hidden state:
 
