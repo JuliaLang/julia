@@ -1699,6 +1699,8 @@ end
     cmd = addenv(setenv(``, "é" => "1"), "A" => "2"; inherit=false)
     @test issetequal(cmd.env, ["é=1", "A=2"])
     @test addenv(``, ["éa=1"], inherit=false).env == ["éa=1"]
+    @test sort(addenv(``, split("a=1 é=2"), inherit=false).env) == ["a=1", "é=2"]
+    @test addenv(``, [Base.AnnotatedString("a=1")], inherit=false).env == ["a=1"]
 end
 
 @testset "setenv with dir (with tests for #42131)" begin
