@@ -859,9 +859,15 @@ static void jl_exit_thread0(int signo, jl_bt_element_t *bt_data, size_t bt_size)
     mach_port_t thread = pthread_mach_thread_np(ptls2->system_id);
 
     host_thread_state_t state;
-    if (!jl_thread_suspend_and_get_state2(0, &state)) {
-        // thread 0 is gone? just do the signal ourself
-        jl_raise(signo);
+    while (1) {
+        if (!jl_thread_suspend_and_get_state2(0, &state)) {
+            // thread 0 is gone? just do the signal ourself
+            jl_raise(signo);
+        }
+        if (!jl_thread0_waits_for_gc(ptls2))
+            break;
+        jl_thread_resume(0);
+        uv_sleep(1);
     }
 
     ptls2->bt_size = bt_size; // <= JL_MAX_BT_SIZE

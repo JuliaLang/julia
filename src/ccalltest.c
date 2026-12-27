@@ -1040,6 +1040,24 @@ DLLEXPORT struct_va_sret test_va_sret(double a, ...) {
     return r;
 }
 
+#ifndef _OS_WINDOWS_
+#include <errno.h>
+#include <signal.h>
+#include <time.h>
+#include <unistd.h>
+
+// A signal handler that sends SIGTERM to this process, and returns one second later (used in
+// test/cmdlineargs.jl)
+DLLEXPORT void sigterm_and_sleep(int sig)
+{
+    int last_errno = errno;
+    kill(getpid(), SIGTERM);
+    struct timespec left = {1, 0};
+    while (nanosleep(&left, &left) == -1 && errno == EINTR) { }
+    errno = last_errno;
+}
+#endif
+
 // Exercise ABI classification at register boundaries; sentinels detect miscounts.
 typedef struct {
     int64_t i[8];

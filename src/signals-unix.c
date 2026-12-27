@@ -380,6 +380,23 @@ static void jl_exit_thread0_wake(jl_ptls_t ptls2, int signo) JL_NOTSAFEPOINT JL_
     uv_mutex_unlock(&ptls2->sleep_lock);
 }
 
+// Thread 0 is suspended, to redirect it to the exit. Return whether it first has to finish waiting for a
+// collection. Otherwise `safepoint_cond_end` still counts it as a waiter, and the next broadcast, at the
+// end of another collection, can wait for it forever. It may also hold `safepoint_lock` or its `sleep_lock`.
+static int jl_thread0_waits_for_gc(jl_ptls_t ptls2) JL_NOTSAFEPOINT
+{
+    // This doesn't take long, since `signal_listener` has disabled the GC and waited for a running
+    // collection. But if another thread has suspended thread 0, it may never continue.
+    if (jl_atomic_load_relaxed(&ptls2->gc_state) == JL_GC_STATE_WAITING &&
+        jl_atomic_load_relaxed(&ptls2->suspend_count) == 0)
+        return 1;
+    // The wait ends in `jl_safepoint_wait_thread_resume`, which changes the state before it unlocks this
+    if (uv_mutex_trylock(&ptls2->sleep_lock) != 0)
+        return 1;
+    uv_mutex_unlock(&ptls2->sleep_lock);
+    return 0;
+}
+
 #if defined(HAVE_MACH)
 #include "signals-mach.c"
 #else
@@ -741,22 +758,26 @@ static void jl_exit_thread0(int signo, jl_bt_element_t *bt_data, size_t bt_size)
 {
     jl_ptls_t ptls2 = jl_atomic_load_relaxed(&jl_all_tls_states)[0];
     bt_context_t signal_context;
-    // This also makes sure `sleep` is aborted.
-    if (jl_thread_suspend_and_get_state(0, 30, &signal_context)) {
-        thread0_exit_signo = signo;
-        ptls2->bt_size = bt_size; // <= JL_MAX_BT_SIZE
-        memcpy(ptls2->bt_data, bt_data, ptls2->bt_size * sizeof(bt_data[0]));
-        if (jl_atomic_load_relaxed(&ptls2->sleep_parked)) {
-            jl_exit_thread0_wake(ptls2, signo);
+    while (1) {
+        // This also makes sure `sleep` is aborted.
+        if (!jl_thread_suspend_and_get_state(0, 30, &signal_context)) {
+            // thread 0 is gone? just do the exit ourself
+            jl_raise(signo);
         }
-        else {
-            jl_atomic_store_release(&ptls2->signal_request, 3);
-            jl_thread_resume(0); // resume with message 3 (call jl_exit_thread0_cb)
-        }
+        if (!jl_thread0_waits_for_gc(ptls2))
+            break;
+        jl_thread_resume(0);
+        uv_sleep(1);
+    }
+    thread0_exit_signo = signo;
+    ptls2->bt_size = bt_size; // <= JL_MAX_BT_SIZE
+    memcpy(ptls2->bt_data, bt_data, ptls2->bt_size * sizeof(bt_data[0]));
+    if (jl_atomic_load_relaxed(&ptls2->sleep_parked)) {
+        jl_exit_thread0_wake(ptls2, signo);
     }
     else {
-        // thread 0 is gone? just do the exit ourself
-        jl_raise(signo);
+        jl_atomic_store_release(&ptls2->signal_request, 3);
+        jl_thread_resume(0); // resume with message 3 (call jl_exit_thread0_cb)
     }
 }
 

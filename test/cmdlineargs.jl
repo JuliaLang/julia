@@ -109,6 +109,41 @@ if Sys.isunix()
         @test occursin("==== Done", err_s)
     end
 
+    # The handler of SIGALRM sends the SIGTERM. It likely runs while the main thread waits for a
+    # collection, and then keeps it there for another second. This doesn't happen each time, so try
+    # it a few times. Nothing may be compiled then, since the exit can't interrupt that safely.
+    @testset "SIGTERM while the main thread waits for the GC" begin
+        script = """
+            const data = [Ref(i) for i in 1:10^6] # so that a collection takes a while
+            const ready = Threads.Atomic{Bool}(false)
+            function main()
+                ready[] = true
+                while true
+                    GC.safepoint()
+                end
+            end
+            handler = cglobal((:sigterm_and_sleep, "libccalltest"))
+            @ccall signal(14::Cint, handler::Ptr{Cvoid})::Ptr{Cvoid} # SIGALRM
+            Threads.@spawn begin
+                while !ready[]
+                    GC.safepoint()
+                end
+                @ccall alarm(1::Cuint)::Cuint
+                while true
+                    GC.gc()
+                    @ccall gc_safe=true usleep(1000::Cuint)::Cint
+                end
+            end
+            main()
+        """
+        cmd = `$(Base.julia_cmd()) --startup-file=no --threads=2 -e $script`
+        ps = [run(pipeline(cmd, stdout=devnull, stderr=devnull), wait=false) for _ in 1:3]
+        t = Timer(_ -> foreach(p -> kill(p, Base.SIGKILL), ps), 60)
+        foreach(wait, ps)
+        close(t)
+        @test all(p -> p.termsignal == Base.SIGTERM, ps)
+    end
+
     # issue #50743
     @testset "abort backtrace reaches Julia" begin
         script = """
