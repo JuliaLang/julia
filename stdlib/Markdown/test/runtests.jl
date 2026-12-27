@@ -536,6 +536,8 @@ end
     @test latex(md"`a_b`") == "\\texttt{a\\_b}\n\n"
     @test latex(md"~~a_b~~") == "\\sout{a\\_b}\n\n"
     @test latex(md"[a_b](https://julialang.org/a_b)") == "\\href{https://julialang.org/a_b}{a\\_b}\n\n"
+    @test latex(md"**[a](https://julialang.org/a%20b#c)**") ==
+        "\\textbf{\\href{https://julialang.org/a\\%20b\\#c}{a}}\n\n"
     @test latex(md"![a_b](c_d.png)") ==
         "\\begin{figure}\n\\centering\n\\includegraphics{c_d.png}\n\\caption{a\\_b}\n\\end{figure}\n\n\n"
     @test latex(Markdown.parse("```styled\n{red:hi}\n```")) == "\\begin{verbatim}\nhi\n\\end{verbatim}\n"

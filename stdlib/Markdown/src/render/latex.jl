@@ -183,7 +183,8 @@ latexinline(io::IO, f::Footnote) = print(io, "\\footnotemark[", f.id, "]")
 
 function latexinline(io::IO, md::Link)
     wrapinline(io, "href") do
-        print(io, md.url)
+        # LaTeX reads these characters before `\href` does if the link is inside another command
+        print(io, replace(md.url, '%' => "\\%", '#' => "\\#"))
     end
     print(io, "{")
     latexinline(io, md.text)
