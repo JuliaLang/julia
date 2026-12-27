@@ -306,6 +306,8 @@ end
     @test Printf.@sprintf("%+s", "Hallo heimur") == "Hallo heimur"
     @test Printf.@sprintf("% s", "Hallo heimur") == "Hallo heimur"
     @test Printf.@sprintf("%+ s", "Hallo heimur") == "Hallo heimur"
+    @test Printf.@sprintf("%8.3s", Base.AnnotatedString("Hallo", [(1:5, :face, :red)])) == "     Hal"
+    @test Printf.@sprintf("%s", Base.AnnotatedString("\xc0\x81\xff")) == "\xc0\x81\xff"
     @test Printf.@sprintf("%1s", "Hallo heimur") == "Hallo heimur"
     @test Printf.@sprintf("%20s", "Hallo") == "               Hallo"
     @test Printf.@sprintf("%-20s", "Hallo") == "Hallo               "

@@ -288,7 +288,7 @@ const HEX = b"0123456789ABCDEF"
 # write out a single arg according to format options
 # char
 @inline function writechar(buf, pos, c)
-    u = bswap(reinterpret(UInt32, c))
+    u = bswap(reinterpret(UInt32, Char(c)))
     while true
         buf[pos] = u % UInt8
         pos += 1
