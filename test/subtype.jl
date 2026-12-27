@@ -4004,3 +4004,12 @@ struct XInvalidUpper{A, B<:(Ref{<:Complex{A}})} end
 # A value that isn't a type can't be in a `Union`
 @test typeintersect(Tuple{Any, Any, Val{:q}}, Tuple{Union{T,Int}, Union{T,Type}, Val{T}} where T) == Tuple{Int, Type, Val{:q}}
 @test _type_intersect(Tuple{Val{:q}, Union{T,S}} where {T, S}, Tuple{Val{T}, T} where T) == Tuple{Val{:q}, :q}
+# The upper bound of a value, like a length, can have a variable. Large numbers aren't cached.
+let A = Tuple{Val{1000},NTuple{1000,Int}}
+    @test A <: (Tuple{Val{N},NTuple{N,Int}} where {T,N<:T})
+    @test A <: (Tuple{Val{N},NTuple{N,Int}} where {T,N<:Union{T,Int}})
+end
+@test !(Tuple{Ref{Val{2}},Val{2}} <: (Tuple{Ref{Union{Val{S},Val{T}}},Val{S}} where {T,S<:Real}))
+let f(::Val{N}, ::Vararg{Int,N}) where {T,N<:T} = N
+    @test f(Val(1), 1) == 1
+end
