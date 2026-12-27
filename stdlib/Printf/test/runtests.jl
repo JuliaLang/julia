@@ -426,6 +426,13 @@ end
             "InvalidFormatStringError: 'y' is not a valid type specifier\n" *
             "    \"ab \e[31m%y\e[39m cd\"\n\e[31m        -^\e[39m\n"
     end
+    let err = try Printf.Format("éb %π cd") catch e; e end
+        @test sprint(showerror, err) == """
+            InvalidFormatStringError: 'π' is not a valid type specifier
+                "éb %π cd"
+                    -^
+            """
+    end
     @test_throws Printf.InvalidFormatStringError Printf.Format("%+")
     @test_throws Printf.InvalidFormatStringError Printf.Format("%.")
     @test_throws Printf.InvalidFormatStringError Printf.Format("%.0")

@@ -111,16 +111,16 @@ function Base.showerror(io::IO, err::InvalidFormatStringError)
     io_has_color = get(io, :color, false)::Bool
 
     println(io, "InvalidFormatStringError: ", err.message)
-    print(io, "    \"", @view(err.format[begin:prevind(err.format, err.start_color)]))
+    prefix = @view err.format[begin:prevind(err.format, err.start_color)]
+    print(io, "    \"", prefix)
     invalid_text = @view err.format[err.start_color:err.end_color]
 
     printstyled(io, invalid_text, color=:red)
 
-    # +1 is okay, since all format characters are single bytes
-    println(io, @view(err.format[err.end_color+1:end]), "\"")
+    println(io, @view(err.format[nextind(err.format, err.end_color):end]), "\"")
 
-    arrow_error = '-'^(length(invalid_text)-1)
-    arrow = "    " * ' '^err.start_color * arrow_error * "^\n"
+    arrow_error = '-'^(textwidth(invalid_text)-1)
+    arrow = "    " * ' '^(1 + textwidth(prefix)) * arrow_error * "^\n"
     if io_has_color
         printstyled(io, arrow, color=:red)
     else
@@ -242,7 +242,7 @@ function Format(f::AbstractString)
             pos += 1
         end
         # parse type
-        !(b in b"diouxXDOUeEfFgGaAcCsSpn") && throw(InvalidFormatStringError("'$(Char(b))' is not a valid type specifier", f, last_percent_pos, pos-1))
+        !(b in b"diouxXDOUeEfFgGaAcCsSpn") && throw(InvalidFormatStringError("'$(f[pos-1])' is not a valid type specifier", f, last_percent_pos, pos-1))
         type = Val{Char(b)}
         if type <: Ints && parsedprecdigits && !dynamic_precision
             # note - we should also set zero to false if dynamic precision >= 0
