@@ -381,7 +381,7 @@ jl_value_t *stk_make()
 {
     jl_value_t *hdr =
             jl_gc_alloc_typed(ptls, sizeof(jl_value_t *), datatype_stack);
-    JL_GC_PUSH1(hdr);
+    JL_GC_PUSH1(&hdr);
     *(dynstack_t **)hdr = NULL;
     dynstack_t *stk = allocate_stack_mem(8);
     *(dynstack_t **)hdr = stk;
@@ -684,9 +684,12 @@ static void dead_stack_scanner(int full)
 // what the object references.
 static void test_dead_object_not_found(void)
 {
+    // A quick sweep only frees objects that survived at most one collection, so keep the GC off here.
+    jl_gc_enable(0);
     // Keep other objects on the same page alive.
     for (size_t i = 0; i < NAUXROOTS; i++)
         aux_roots[i] = stk_make();
+    jl_gc_enable(1);
     size_t n = NAUXROOTS / 2;
     dead_stack = ~(uintptr_t)aux_roots[n];
     dead_stack_data = ~(uintptr_t)stk_blob(aux_roots[n]);
