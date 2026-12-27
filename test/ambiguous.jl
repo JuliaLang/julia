@@ -1680,4 +1680,30 @@ let r = Ref{Vector}(Union{}[])
     @test BottomUnionInterference.call(BottomUnionInterference.g, r) === :specific
 end
 
+# A new ambiguity must invalidate the calls of the old winner, also when the old winner beats a
+# third method that beats the new one, or when it replaced a method with the same signature
+module NewAmbiguity
+beats(x) = 1
+beats(x::Union{Int,String}, y...) = 2
+replaced(::Any, ::Int) = 1
+replaced(::Any, ::Int) = 2
+call_beats() = beats(1)
+invoke_beats() = invoke(beats, Tuple{Int}, 1)
+call_replaced() = replaced(1, 1)
+invoke_replaced() = invoke(replaced, Tuple{Int,Int}, 1, 1)
+splat(f, args...) = f(args...)
+end
+let callers = (NewAmbiguity.call_beats, NewAmbiguity.invoke_beats, NewAmbiguity.call_replaced, NewAmbiguity.invoke_replaced)
+    @test all(f -> f() == 2, callers)
+    @test NewAmbiguity.beats(1) == 2
+    @test NewAmbiguity.replaced(1, 1) == 2
+    @eval NewAmbiguity beats(x, y::Int...) = 3
+    @eval NewAmbiguity replaced(::Int, ::Any) = 3
+    for f in callers
+        @test_throws MethodError Base.invokelatest(f)
+    end
+    @test_throws MethodError NewAmbiguity.splat(NewAmbiguity.beats, 1)
+    @test_throws MethodError NewAmbiguity.splat(NewAmbiguity.replaced, 1, 1)
+end
+
 nothing
