@@ -16,10 +16,7 @@ abstract type Enum{T<:Integer} end
 
 basetype(::Type{<:Enum{T}}) where {T<:Integer} = T
 
-basevalue(x::Enum{T}) where {T<:Integer} = bitcast(T, x)
-basevalue(x::Enum{Bool}) = reinterpret(Bool, x)
-
-(::Type{T})(x::Enum{T2}) where {T<:Integer,T2<:Integer} = T(basevalue(x))::T
+(::Type{T})(x::Enum{T2}) where {T<:Integer,T2<:Integer} = T(bitcast(T2, x))::T
 Base.cconvert(::Type{T}, x::Enum{T2}) where {T<:Integer,T2<:Integer} = T(x)::T
 Base.write(io::IO, x::Enum{T}) where {T<:Integer} = write(io, T(x))
 Base.read(io::IO, ::Type{T}) where {T<:Enum} = T(read(io, basetype(T)))
@@ -220,13 +217,13 @@ macro enum(T::Union{Symbol,Expr}, syms...)
         i += oneunit(i)
     end
     # With one bit, an enum of `Bool`s would have padding, unlike a `Bool`
-    nbits, cast = basetype === Bool ? (8, :reinterpret) : (Core.bitsizeof(basetype), :bitcast)
+    nbits = basetype === Bool ? 8 : Core.bitsizeof(basetype)
     blk = quote
         # enum definition
         Base.@__doc__(primitive type $(esc(typename)) <: Enum{$(basetype)} $(nbits) end)
         function $(esc(typename))(x::Integer)
             $(membershiptest(:x, values)) || enum_argument_error($(Expr(:quote, typename)), x)
-            return $(cast)($(esc(typename)), convert($(basetype), x))
+            return bitcast($(esc(typename)), convert($(basetype), x))
         end
         Enums.namemap(::Type{$(esc(typename))}) = $(esc(namemap))
         Base.typemin(x::Type{$(esc(typename))}) = $(esc(typename))($lo)

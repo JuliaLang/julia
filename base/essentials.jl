@@ -816,12 +816,6 @@ julia> reinterpret(Tuple{UInt16, UInt8}, (0x01, 0x0203))
 function reinterpret(::Type{Out}, x) where {Out}
     @inline
     if isprimitivetype(Out) && isprimitivetype(typeof(x))
-        # a `Bool` is reinterpreted as the byte that it is stored in
-        if x isa Bool && bitsizeof(Out) == 8
-            return zext_int(Out, x)
-        elseif Out === Bool && bitsizeof(x) == 8
-            return trunc_int(Bool, x)
-        end
         return bitcast(Out, x)
     end
     # only available when Base is fully loaded.
