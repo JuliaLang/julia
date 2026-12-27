@@ -1934,6 +1934,12 @@ static void recache_method(
         // a UnionAll or free-typevar signature (e.g. the specTypes of a sig-widened
         // MethodInstance) can never serve as an exact-dispatch cache key
         cache_with_orig = 1;
+    // An entry keyed by the compilation signature would run every call it matches
+    // with `newmeth`'s static parameters. When `tt` does not determine them
+    // (such as `T` for `::Type{T}` given a `Type`), another call may still
+    // determine them, and `newmeth` cannot serve it.
+    for (size_t i = 0; !cache_with_orig && i < jl_svec_len(newmeth->sparam_vals); i++)
+        cache_with_orig = jl_is_svec(jl_svecref(newmeth->sparam_vals, i));
     if (cache_with_orig && (orig_in_cache || tt == NULL)) {
         if (mc) JL_UNLOCK(&mc->writelock);
         return; // the entry for `tt` alone is sufficient (or no orig tt to cache with)
@@ -2086,15 +2092,6 @@ JL_DLLEXPORT void jl_recache_method_by_type(jl_value_t *tt, jl_svec_t *sparams,
         // that `tt` determines, so `newmeth` cannot serve this call. Leave it
         // to dispatch to cache a MethodInstance with the call's parameters.
         return;
-    // The entry is keyed by the compilation signature, so every call it matches
-    // would run with `newmeth`'s static parameters. When `tt` does not determine
-    // them either (such as `T` for `::Type{T}` given a `Type`), a call may still
-    // determine them, and `newmeth` cannot serve it.
-    for (size_t i = 0; i < jl_svec_len(newmeth->sparam_vals); i++) {
-        jl_value_t *sp = jl_svecref(newmeth->sparam_vals, i);
-        if (jl_is_svec(sp))
-            return;
-    }
     jl_method_t *definition = newmeth->def.method;
     if (!jl_is_dispatch_tupletype(tt))
         tt = NULL;

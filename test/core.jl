@@ -9191,6 +9191,16 @@ caller_unbound_sparam(a, v) = op_unbound_sparam(a, v[1])
 @test caller_unbound_sparam(Float32, Union{Int,Float64}[1]) === Float32
 @test op_unbound_sparam(Int8, 1.0) === Float64
 
+# a dispatched or invoked call that leaves `T` undetermined must not cache its
+# MethodInstance for the calls that determine `T`
+union_unbound_sparam(::Union{Type{T}, Type{Type{Type{Int}}}}) where {T<:Number} = @isdefined(T) ? T : :undef
+@test Base.inferencebarrier(union_unbound_sparam)(Type{Type{Int}}) === :undef
+@test Base.inferencebarrier(union_unbound_sparam)(Int) === Int
+let sig = Tuple{Union{Type{T}, Type{Type{Type{Int}}}}} where {T<:Number}
+    @test Base.inferencebarrier(invoke)(union_unbound_sparam, sig, Type{Type{Int}}) === :undef
+    @test Base.inferencebarrier(invoke)(union_unbound_sparam, sig, Int) === Int
+end
+
 # issue #64751: both methods are partial matches with the same compilation signature;
 # recording the varargs one must leave dispatch to the tuple one alone
 f64751(::DataType, ::Tuple) = :tuple
