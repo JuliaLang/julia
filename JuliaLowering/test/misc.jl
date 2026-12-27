@@ -261,6 +261,18 @@ end
     ccall((:ctest, libccalltest_var), Complex{Int}, (Complex{Int},), 10 + 20im)
 """) === 11 + 18im
 
+# Arguments are evaluated left to right, whatever their types are
+@test JuliaLowering.include_string(test_mod, """
+let args = Any[(10, 20), 1]
+    ccall(:jl_get_nth_field, Any, (Any, Csize_t), popfirst!(args), popfirst!(args))
+end
+""") == 20
+@test JuliaLowering.include_string(test_mod, """
+let x = (10, 20)
+    ccall(:jl_get_nth_field, Any, (Any, Csize_t), x, (x = (30, 40); 1))
+end
+""") == 20
+
 @testset "(robot-generated) ccall (sym, lib) tuple: globals and hygiene" for edition in [JL_OLD_EDITION, JL_NEW_EDITION]
     # library is a module-qualified global
     jl_eval(test_mod, """

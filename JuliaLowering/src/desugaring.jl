@@ -1895,7 +1895,7 @@ function expand_ccall(ctx, ex)
         end
         exarg = expand_forms_2(ctx, arg)
         if is_core_Any(raw_argt)
-            push!(unsafe_args, exarg)
+            push!(unsafe_args, emit_assign_tmp(sctx, exarg))
         else
             cconverted_arg = emit_assign_tmp(sctx,
                 @ast ctx argt [:call
