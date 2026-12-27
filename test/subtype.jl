@@ -3855,6 +3855,41 @@ let A = Tuple{Real, Vector{S}} where S<:(Union{Nothing,U} where U<:Tuple{Real,Re
     @test B{Int} <: typeintersect(A, B)
     @test B{Int} <: typeintersect(B, A)
 end
+# `C<:Int` and `C<:T` don't say that `T<:Int`
+@testintersect(
+    Tuple{Vector{Real}, Vector{<:Vector{<:Int}}},
+    Tuple{Vector{T}, Vector{Vector{C}}} where {T, C<:T},
+    Tuple{Vector{Real}, Vector{Vector{C}}} where C<:Int
+)
+@testintersect(
+    Tuple{Vector{Real}, Vector{<:Tuple{<:Integer}}},
+    Tuple{Vector{T}, Vector{Tuple{C}}} where {T, C<:T},
+    Tuple{Vector{Real}, Vector{Tuple{C}}} where C<:Integer
+)
+# But this needs `V<:Integer` and `W<:Integer`, since it has to hold for all `X<:V` and `Y<:W`
+@testintersect(
+    Ref{<:Pair{<:Integer, <:Tuple{Integer}}},
+    Ref{Pair{X, Tuple{Y}} where {X<:V, Y<:W}} where {V, W},
+    Ref{Pair{X, Tuple{Y}} where {X<:V, Y<:W}} where {V<:Integer, W<:Integer}
+)
+# Here, one `Y<:T` is enough
+@testintersect(
+    Tuple{Vector{Any}, Ref{Ref{S}}} where S<:Vector{<:Integer},
+    Tuple{Vector{T}, Ref{<:(Ref{Vector{Y}} where Y<:T)}} where T,
+    Tuple{Vector{Any}, Ref{Ref{Vector{Y}}}} where Y<:Integer
+)
+# The `where X` has to stay inside of the `Ref`
+@test Tuple{Int, Ref{Pair{Union{X, Missing}, X} where X<:Union{Int, String}}} <: typeintersect(
+    Tuple{Any, Ref{Pair{Union{X, Y}, X} where X<:Union{Int, String}}} where Y,
+    Tuple{Int, Ref{T}} where {W, T<:(Pair{Union{Z, W}, Z} where Z<:Union{Int, String})})
+# `Z` becomes the bound of `X`, so it has to stand for all types that `X` stands for
+@test Ref{Tuple{Missing, Missing}} <: typeintersect(
+    Ref{Tuple{X, X} where X<:Union{Missing, Y}} where Y,
+    Ref{<:(Tuple{Z, Union{Missing, Int}} where Z)})
+# The same for a `Z` that has to be equal to `X`
+@test Tuple{Int, Ref{Vector{X} where X<:Int}} <: typeintersect(
+    Tuple{Any, Ref{Vector{X} where X<:Union{Int, Y}}} where Y<:Union{Int, Missing},
+    Tuple{Int, Ref{T}} where {W, S<:Vector{Int}, T<:(Vector{Union{Z, S}} where Z<:Union{Int, W})})
 
 @testintersect(Tuple{T, Vararg{Tuple{T, Int}}} where T,
                Tuple{Any, Vararg{Tuple{String, Float64}}},
