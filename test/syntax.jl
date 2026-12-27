@@ -4973,3 +4973,38 @@ end
     @test isempty(filter(s -> OperatorQueries.base_info(s) != OperatorQueries.juliasyntax_info(s), sample))
     @test Base.isoperator(:+) && Base.isunaryoperator(:-) && Base.operator_precedence(:*) == 12
 end
+
+@testset "syntax_hash" begin
+    parse_all(str) = Meta.parseall(str; filename="none", mod=@__MODULE__, type=Base.Syntax)
+    h(str) = Base.syntax_hash(parse_all(str))
+
+    # Position, whitespace, comments and spelling do not matter
+    ref = h("function f(x)\n    return x + 1000\nend")
+    @test ref isa UInt64
+    @test h("\n\n# comment\nfunction f( x ) # another\n  return (x+1_000)\n\nend") === ref
+    @test h("function f(x)\n    return +(x, 1000)\nend") === ref
+
+    # Content does, including the type of a literal
+    stmts = ["function f(y)\n    return x + 1000\nend", "f(x) = x + 1000",
+             "1", "1.0", "1.0f0", "0x01", "0x0001", "true", "'\\x01'", "\"1\"", "-0.0", "0.0",
+             "x", ":x", "\"x\"", "var\"1\"", "nothing", "f()", "f", "(f,)", "f(a, b)", "f(a)(b)",
+             "f(a(b))", "f(a, b())", "[a, b]", "[a b]", "a.b", "a .+ b", "a + b",
+             "\"doc\" f() = 1", "Core.@doc \"doc\" f() = 1", "@doc \"doc\" f() = 1"]
+    hashes = h.(stmts)
+    @test all(x -> x isa UInt64, hashes)
+    @test allunique([ref; hashes])
+
+    # No later part of a statement discards the contribution of an earlier part
+    @test allunique([h("f(a$i, b, (c, \"d\"), 1)") for i in 1:1000])
+
+    # The value can be compared in another process
+    code = "\"doc\"\nf(x::T) where {T} = g(x, 1, 2.5, 'c', \"s\", :sym, `cmd`)"
+    script = "print(Base.syntax_hash(Meta.parseall($(repr(code)); filename=\"none\", mod=Main, type=Base.Syntax)))"
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $script`) == string(h(code))
+
+    # Objects without a reproducible hash
+    @test Base.syntax_hash(Base.expr_to_syntax(:(f(x) = 1))) isa UInt64
+    @test Base.syntax_hash(Base.expr_to_syntax(:(f(x) = $(Ref(1))))) === nothing
+    @test Base.syntax_hash(Base.expr_to_syntax(:(f(x) = $Int))) === nothing
+    @test Base.syntax_hash(Base.expr_to_syntax(:(f(x) = $(GlobalRef(@__MODULE__, :g))))) === nothing
+end
