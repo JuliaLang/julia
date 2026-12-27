@@ -350,8 +350,8 @@ end
             %y = call i64 @llvmcall_missing_ir(i64 %x)
             ret i64 %y
         }""", "entry"), Int64, Tuple{Int64}, x)
-    @test_throws "could not load symbol \"llvmcall_missing_ir\"" missing_ir(1)
-    @test_throws "could not load symbol \"llvmcall_missing_ir\"" missing_ir(1)
+    @test_throws "could not load symbol \"llvmcall_missing_ir\"" missing_ir(Int64(1))
+    @test_throws "could not load symbol \"llvmcall_missing_ir\"" missing_ir(Int64(1))
 
     missing_ccall(c, x) = c ? ccall("extern llvmcall_missing_ccall", llvmcall, Any, (Any,), x) : x
     @test_throws "could not load symbol \"llvmcall_missing_ccall\"" missing_ccall(true, 1)
@@ -381,7 +381,7 @@ end
             %p = phi ptr [ @llvmcall_missing_phi, %top ], [ @llvmcall_missing_phi, %top ], [ null, %other ]
             ret ptr %p
         }""", "entry"), Ptr{Cvoid}, Tuple{Int64}, x)
-    @test_throws "could not load symbol \"llvmcall_missing_phi\"" missing_phi(1)
+    @test_throws "could not load symbol \"llvmcall_missing_phi\"" missing_phi(Int64(1))
 
     @static if !Sys.iswindows()
         # The JIT cannot link a missing `extern_weak` symbol on Windows
