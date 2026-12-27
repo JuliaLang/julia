@@ -890,6 +890,30 @@ end
         V = view(a, MyStepRange(2:2:1))
         @test @inferred(Base.unaliascopy(V))::typeof(V) == V
     end
+
+    @testset "ranges that are not trimmed next to indices of other dimensions" begin
+        A = reshape(collect(1:240), 4, 5, 4, 3)
+        r = Base.IdentityUnitRange(2:3)
+        cart = [CartesianIndex(1, 2), CartesianIndex(4, 3)]
+        for I in Any[(1, :, r, :), (r, 2, r, :), (:, 1, 2, r), (r, 2, 1, 1), (2, 3, r, 1),
+                     (1, :, Base.StepRangeLen(1, 1, 3), 1), (1, Base.IdentityUnitRange(3:2), :, 1),
+                     (fill(2), r, :, 1), (r, fill(2), 1, 1), ([1 2; 3 4], r, r, 1), (r, [1 2; 3 4], r, 1),
+                     (cart, r, :), (r, cart, r), (r, 1, cart), (permutedims(cart), r, 1),
+                     (A[:, :, 1, 1] .> 9, r, r), ([CartesianIndex()], 1, :, 1:2:3, Base.StepRangeLen(1, 1, 3))]
+            V = view(A, I...)
+            @test @inferred(Base.unaliascopy(V))::typeof(V) == V
+        end
+
+        # the source of an assignment is copied when it overlaps with the destination
+        A = reshape(collect(1:18), 2, 3, 3, 1)
+        view(A, 1, :, view([3, 1, 2], r), :) .= view(A, 1, :, r, :)
+        @test A[1, :, :, 1] == [7 13 13; 9 15 15; 11 17 17]
+        @test A[2, :, :, 1] == [2 8 14; 4 10 16; 6 12 18]
+        A = reshape(collect(1:5), 5, 1)
+        r = Base.IdentityUnitRange(2:5)
+        view(A, view([5, 1, 2, 3, 4], r), 1) .= view(A, r, 1)
+        @test A == [2; 3; 4; 5; 5;;]
+    end
 end
 
 @testset "issue #27632" begin

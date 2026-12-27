@@ -120,8 +120,9 @@ function unaliascopy(V::SubArray{T,N,A,I,LD}) where {T,N,A<:Array,I<:Tuple{Varar
     @noinline # rarely taken: keep the copy loop out of broadcast callers
     dest = Array{T}(undef, _trimmedshape(V.indices...))
     trimmedpind = _trimmedpind(V.indices...)
-    vdest = trimmedpind isa Tuple{Vararg{Union{Slice,Colon}}} ? dest : view(dest, trimmedpind...)
-    src = view(V, _trimmedvind(V.indices...)...)
+    vdest = trimmedpind isa Tuple{Vararg{Union{ScalarIndex,Slice,Colon}}} ? dest : view(dest, trimmedpind...)
+    trimmedvind = _trimmedvind(V.indices...)
+    src = trimmedvind isa Tuple{Vararg{Colon}} ? V : view(V, trimmedvind...)
     copyto_unaliased!(IndexStyle(vdest), vdest, IndexStyle(src), src)
     indices = map(_trimmedindex, V.indices)
     if LD
@@ -140,7 +141,9 @@ _trimmedshape(i::AbstractArray{<:AbstractCartesianIndex{0}}, rest...) = _trimmed
 _trimmedshape(i::AbstractArray{<:AbstractCartesianIndex{N}}, rest...) where {N} = (length(i), ntuple(Returns(1), Val(N - 1))..., _trimmedshape(rest...)...)
 _trimmedshape() = ()
 # We can avoid the repetition from `AbstractArray{CartesianIndex{0}}`
-_trimmedpind(i, rest...) = (map(Returns(:), axes(i))..., _trimmedpind(rest...)...)
+# `_trimmedpind` indexes the trimmed parent, so it needs one index per dimension of `_trimmedshape`
+_trimmedpind(i, rest...) = (map(Returns(:), _trimmedshape(i))..., _trimmedpind(rest...)...)
+_trimmedpind(::ScalarIndex, rest...) = (1, _trimmedpind(rest...)...)
 _trimmedpind(i::AbstractRange, rest...) = (i, _trimmedpind(rest...)...)
 _trimmedpind(i::Union{UnitRange,StepRange,OneTo}, rest...) = ((:), _trimmedpind(rest...)...)
 _trimmedpind(i::AbstractArray{<:AbstractCartesianIndex{0}}, rest...) = _trimmedpind(rest...)
