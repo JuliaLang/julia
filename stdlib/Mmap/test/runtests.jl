@@ -69,6 +69,12 @@ close(s)
 
 # negative length
 @test_throws ArgumentError mmap(file, Vector{UInt8}, -1)
+let sz = filesize(file)
+    s = open(file, "r+")
+    @test_throws ArgumentError mmap(s, Matrix{UInt8}, (-64, -64))
+    close(s)
+    @test filesize(file) == sz # not grown
+end
 # negative offset
 @test_throws ArgumentError mmap(file, Vector{UInt8}, 1, -1)
 

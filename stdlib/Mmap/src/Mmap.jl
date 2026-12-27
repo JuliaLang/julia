@@ -346,6 +346,7 @@ end
 function checked_bytesize(dims::Tuple, elsize::Integer)
     len = elsize
     for l in dims
+        l >= 0 || throw(ArgumentError("requested dimensions must be ≥ 0, got $dims"))
         len, overflow = Base.Checked.mul_with_overflow(promote(len, l)...)
         overflow && throw(ArgumentError("requested size prod($dims) * $elsize too large, would overflow typeof(size) == $(typeof(len))"))
     end
