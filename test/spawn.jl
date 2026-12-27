@@ -1742,6 +1742,11 @@ if isfile(cshcmd)
 end
 
 @test Base.shell_escape_csh() == Base.shell_escape_csh(``) == ""
+if !Sys.iswindows()
+    # a POSIX shell treats a backslash in double quotes as an escape
+    args = ["'\\", "\"; echo", "'\\\\x\\\"'"]
+    @test readlines(`sh -c $("printf '%s\\n' " * Base.shell_escape_csh(args...))`) == args
+end
 
 @testset "shell escaping on Windows" begin
     # Note  argument A can be parsed both as A or "A".
