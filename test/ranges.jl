@@ -3263,6 +3263,32 @@ end
 @test length(range(typemax(Int), length=0, step=UInt(2))) === 0
 @test isempty(range(typemax(Int), length=0, step=UInt(2)))
 
+@testset "range with an unsigned length of zero" begin
+    for L in (UInt8, UInt16, UInt32, UInt64, UInt128)
+        # `L` can be narrower than the type of the start or stop, or not
+        for T in (Int8, Int16, Int32, Int64, Int128, BigInt, UInt64, Float64, Rational{Int})
+            r = @inferred range(T(5); length=L(0))
+            @test isempty(r)
+            @test length(r) == 0
+            @test first(r) == 5
+            @test typeof(r) === typeof(range(T(5); length=L(1)))
+            r = @inferred range(; stop=T(5), length=L(0))
+            @test isempty(r)
+            @test length(r) == 0
+            @test first(r) == 6
+            @test typeof(r) === typeof(range(; stop=T(5), length=L(1)))
+        end
+        @test range(5; length=L(0)) == 5:4
+        @test isempty(range('c'; length=L(0)))
+        @test isempty(range(; stop='c', length=L(0)))
+        # shorter by one than a range with one element
+        @test range(5; length=L(1)) == range(; stop=5, length=L(1)) == 5:5
+    end
+    # the empty range is the same as with a signed length
+    @test range(5; length=0x00) === range(5; length=0) === 5:4
+    @test range(; stop=5, length=0x00) === range(; stop=5, length=0) === 6:5
+end
+
 @test length(range(1, length=typemax(Int128))) === typemax(Int128)
 
 @testset "firstindex(::StepRange{<:Base.BitInteger})" begin
