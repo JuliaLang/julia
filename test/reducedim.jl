@@ -324,6 +324,48 @@ end
     end
 end
 
+@testset "findmin/findmax if `f` returns values of different types" begin
+    half(x) = x > 0 ? x / 2 : 0
+    pos(x) = x < 0 ? 0 : x
+    big_missing(x) = x > 3 ? missing : x
+    @testset for (f, A, Tmin, Tmax) in Any[
+            (half, [-1 2 0; 3 4 5], Float64, Float64),
+            (half, [-1 -2; -3 -4], Int, Int),
+            (pos, [1.5 -2.0; -1.0 3.0], Float64, Float64),
+            (pos, [-1.5 -2.0; 1.0 3.5], Int, Float64),
+            (big_missing, [1.0 3.0; 4.0 2.0], Union{Missing,Float64}, Union{Missing,Float64}),
+            (big_missing, [1.0 3.0; 2.0 2.0], Float64, Float64),
+            (x -> ismissing(x) ? x : cos(x), [missing 1; 2 3], Union{Missing,Float64}, Union{Missing,Float64}),
+            (x -> x > 3 ? 1e300x : x, Float32[1 2; 4 5], Float32, Float64),
+            # the values are too close to each other for a Float32
+            (x -> x == 1 ? x : x == 2 ? 0.1 : 0.1000000005, Float32[1 2; 1 3], Float64, Float64),
+            # promotion would throw or change the values
+            (x -> x > 3 ? -1 : x, UInt[1 5; 3 2], Integer, UInt),
+            (x -> x > 3 ? -1 : x, Rational{UInt}[1 5; 3 2], Real, Rational{UInt}),
+            (x -> x > 3 ? 2^24 + x : Float32(x), [1 5; 3 2], Float32, Real),
+            # no `f`, but the elements have different types
+            (identity, Union{Int,Float64}[1 0.5; 2 3], Float64, Int),
+            (identity, Union{Int,Float64}[1.0 2; 0.5 3], Float64, Float64),
+            (abs, Real[1 -2; 2.5 3], Real, Real),
+        ]
+        B = Array{Any}(map(f, A)) # can hold all values as they are
+        for (op, T) in ((findmin, Tmin), (findmax, Tmax)), dims in (1, 2)
+            rval, rind = op(f, A; dims)
+            @test isequal((rval, rind), op(B; dims))
+            dims == 1 && @test typeof(rval) == Matrix{T}
+        end
+    end
+    @test argmin(Union{Int,Float64}[1 0.5], dims=2) == [CartesianIndex(1, 2);;]
+    @test findmax(half, [-1, 3, 2], dims=1) == ([1.5], [2])
+    @test findmax(half, [-1 3; 2 1], dims=(1, 2)) == ([1.5;;], [CartesianIndex(1, 2);;])
+    @test findmax(half, [-1 3], dims=3) == ([0 1.5], [CartesianIndex(1, 1) CartesianIndex(1, 2)])
+    # the type of the result is still known if `f` always returns the same type
+    for A in (rand(-5:5, 3, 3), rand(3, 3), Union{Missing,Float64}[1 missing; 2 3]), f in (identity, abs2, inv)
+        @test typeof(@inferred(findmin(f, A, dims=1))[1]) == typeof(@inferred(findmax(f, A, dims=1))[1]) ==
+            Matrix{Base.promote_op(f, eltype(A))}
+    end
+end
+
 
 @testset "missing in findmin/findmax" begin
     B = [1.0 missing NaN;
