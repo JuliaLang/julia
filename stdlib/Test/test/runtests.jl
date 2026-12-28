@@ -33,6 +33,9 @@ import Logging: Debug, Info, Warn, AboveMaxLevel, with_logger, @logmsg
     @test 1 .< 2 .< 3
     @test 1 < 2 .== 2
     @test !(1 .< 2 .< 2)
+    # Test a function whose name starts with a `.`
+    var".f"(x) = x
+    @test var".f"(true)
 end
 
 

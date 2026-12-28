@@ -674,17 +674,16 @@ end
 # We can't use `pairs(kw)` because that fails for e.g. `kw = [(:atol, 0.1)]`
 _to_pair_iterator(; kw...) = (k => v for (k, v) in kw)
 
+is_dotted_operator(@nospecialize op) = op isa Symbol && Meta.is_dotted_operator(op)
+
 # Escapes all of the positional arguments and keywords of a function such that we can call
 # the function at runtime.
 function _escape_call(@nospecialize ex)
     if isa(ex, Expr) && ex.head === :call
         # Update broadcast comparison calls to the function call syntax
         # (e.g. `1 .== 1` becomes `(==).(1, 1)`)
-        func_str = string(ex.args[1])
-        # Check if this is a broadcast operator (starts with '.' and has more characters that aren't '.')
-        is_broadcast = length(func_str) >= 2 && first(func_str) == '.' && any(c -> c != '.', func_str[2:end])
-        escaped_func = if is_broadcast
-            esc(Expr(:., Symbol(func_str[2:end])))
+        escaped_func = if is_dotted_operator(ex.args[1])
+            esc(Expr(:., Symbol(string(ex.args[1])[2:end])))
         else
             esc(ex.args[1])
         end
@@ -762,7 +761,7 @@ function get_test_result(ex, source)
     # Normalize non-dot comparison operator calls to :comparison expressions
     is_splat = x -> isa(x, Expr) && x.head === :...
     if isa(ex, Expr) && ex.head === :call && length(ex.args) == 3 &&
-        first(string(ex.args[1])) != '.' && !is_splat(ex.args[2]) && !is_splat(ex.args[3]) &&
+        !is_dotted_operator(ex.args[1]) && !is_splat(ex.args[2]) && !is_splat(ex.args[3]) &&
         (ex.args[1] === :(==) || Base.operator_precedence(ex.args[1]) == comparison_prec)
         ex = Expr(:comparison, ex.args[2], ex.args[1], ex.args[3])
 
@@ -773,7 +772,7 @@ function get_test_result(ex, source)
         ex = Expr(:comparison, ex.args[1], ex.head, ex.args[2])
     end
     # A dotted operator in a chain, as in `a .< b .< c`, is not a function that can be passed on
-    if isa(ex, Expr) && ex.head === :comparison && all(op -> first(string(op)) != '.', ex.args[2:2:end])
+    if isa(ex, Expr) && ex.head === :comparison && !any(is_dotted_operator, @view ex.args[2:2:end])
         # pass all terms of the comparison to `eval_test_comparison`, as a list
         escaped_terms = Any[esc(arg) for arg in ex.args]
         testret = :(eval_test_comparison(
@@ -2568,7 +2567,7 @@ function _inferred(ex, mod, allow = :(Union{}))
     end
     Meta.isexpr(ex, :call)|| error("@inferred requires a call expression")
     farg = ex.args[1]
-    if isa(farg, Symbol) && farg !== :.. && first(string(farg)) == '.'
+    if is_dotted_operator(farg)
         farg = Symbol(string(farg)[2:end])
         ex = Expr(:call, GlobalRef(Test, :_materialize_broadcasted),
             farg, ex.args[2:end]...)
