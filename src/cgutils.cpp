@@ -2456,9 +2456,9 @@ static void emit_typecheck(jl_codectx_t &ctx, const jl_cgval_t &x, jl_value_t *t
     }
 }
 
-// The store-to-global form of `emit_typecheck`, matching where the runtime calls `jl_type_error_global`.
-static void emit_typecheck_global(jl_codectx_t &ctx, const jl_cgval_t &x, jl_value_t *type,
-                                  const Twine &fname, jl_module_t *mod, jl_sym_t *sym) JL_CANSAFEPOINT
+// The form of `emit_typecheck` for errors that are more than a message: `emit_throw` emits the call that throws.
+template<typename Func>
+static void emit_typecheck_or(jl_codectx_t &ctx, const jl_cgval_t &x, jl_value_t *type, Func &&emit_throw) JL_CANSAFEPOINT
 {
     Value *istype = emit_isa(ctx, x, type, Twine()).first;
     if (auto *C = dyn_cast<ConstantInt>(istype)) {
@@ -2473,16 +2473,37 @@ static void emit_typecheck_global(jl_codectx_t &ctx, const jl_cgval_t &x, jl_val
         ctx.builder.CreateCondBr(istype, passBB, failBB);
         ctx.builder.SetInsertPoint(failBB);
     }
-    Value *msg_val = stringConstPtr(ctx.emission_context, ctx.builder, fname);
-    ctx.builder.CreateCall(prepare_call(jltypeerror_global_func), {
-            msg_val,
-            maybe_decay_untracked(ctx, literal_pointer_val(ctx, (jl_value_t*)mod)),
-            maybe_decay_untracked(ctx, literal_pointer_val(ctx, (jl_value_t*)sym)),
-            maybe_decay_untracked(ctx, literal_pointer_val(ctx, type)),
-            mark_callee_rooted(ctx, boxed(ctx, x))});
+    emit_throw();
     ctx.builder.CreateUnreachable();
     passBB->insertInto(ctx.f);
     ctx.builder.SetInsertPoint(passBB);
+}
+
+// The store-to-global form of `emit_typecheck`, matching where the runtime calls `jl_type_error_global`.
+static void emit_typecheck_global(jl_codectx_t &ctx, const jl_cgval_t &x, jl_value_t *type,
+                                  const Twine &fname, jl_module_t *mod, jl_sym_t *sym) JL_CANSAFEPOINT
+{
+    emit_typecheck_or(ctx, x, type, [&] () JL_CANSAFEPOINT {
+        Value *msg_val = stringConstPtr(ctx.emission_context, ctx.builder, fname);
+        ctx.builder.CreateCall(prepare_call(jltypeerror_global_func), {
+                msg_val,
+                maybe_decay_untracked(ctx, literal_pointer_val(ctx, (jl_value_t*)mod)),
+                maybe_decay_untracked(ctx, literal_pointer_val(ctx, (jl_value_t*)sym)),
+                maybe_decay_untracked(ctx, literal_pointer_val(ctx, type)),
+                mark_callee_rooted(ctx, boxed(ctx, x))});
+    });
+}
+
+// The form of `emit_typecheck` for the value `x` that the target `f` of a `@cfunction` returned.
+// By then `f` is no longer on the stack, so the error itself has to say which function it was.
+static void emit_typecheck_cfunction(jl_codectx_t &ctx, const jl_cgval_t &x, jl_value_t *type, const jl_cgval_t &f) JL_CANSAFEPOINT
+{
+    emit_typecheck_or(ctx, x, type, [&] () JL_CANSAFEPOINT {
+        ctx.builder.CreateCall(prepare_call(jltypeerror_cfunction_func), {
+                mark_callee_rooted(ctx, boxed(ctx, f)),
+                maybe_decay_untracked(ctx, literal_pointer_val(ctx, type)),
+                mark_callee_rooted(ctx, boxed(ctx, x))});
+    });
 }
 
 static Value *emit_isconcrete(jl_codectx_t &ctx, Value *typ)
