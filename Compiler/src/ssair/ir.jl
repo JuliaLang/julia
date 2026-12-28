@@ -1821,7 +1821,7 @@ function process_node!(compact::IncrementalCompact, result_idx::Int, inst::Instr
             values = Any[]
             for value in stmt.values
                 if isa(value, SSAValue)
-                    blk = block_for_inst(compact.ir.cfg, value.id)
+                    blk = block_for_inst(compact.ir, value.id)
                     if bb_rename_pred[blk] < 0
                         continue
                     end

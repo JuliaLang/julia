@@ -2697,6 +2697,24 @@ let ir = make_ircode(Any[
     @test ir[only(phic.values)][:stmt] === UpsilonNode(3)
     @test ir[SSAValue(last(ir.cfg.blocks[3].stmts))][:stmt] === ReturnNode()
 end
+# An `ϒ` that was inserted before compacting is in the block that it was inserted into
+let ir = make_ircode(Any[
+        # block 1
+        EnterNode(4),
+        # block 2
+        Expr(:leave, SSAValue(1)),
+        # block 3
+        ReturnNode(0),
+        # block 4
+        PhiCNode(Any[]),
+        ReturnNode(SSAValue(4)),
+    ])
+    upsilon = Compiler.NewInstruction(UpsilonNode(1), Int)
+    push!(ir[SSAValue(4)][:stmt].values, Compiler.insert_node!(ir, SSAValue(2), upsilon))
+    ir = Compiler.compact!(ir, true)
+    phic = only(filter(stmt -> isa(stmt, PhiCNode), ir.stmts.stmt))
+    @test ir[only(phic.values)][:stmt] === UpsilonNode(1)
+end
 
 # JuliaLang/julia#65450: when SROA forwards the stored value to a field read, it must keep
 # the type inference narrowed the read to, even if the stored value has a wider type
