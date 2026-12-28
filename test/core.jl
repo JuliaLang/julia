@@ -2077,6 +2077,13 @@ let
     aaa = unsafe_wrap(Array, pointer(a), (1, 1))
     @test size(aaa) == (1, 1)
     @test aaa[1] == a[1]
+    # dims of different integer types (#52308)
+    for T in (Array, Array{Int}, Matrix{Int}), dims in ((Int32(1), Int64(3)), (Int64(1), 0x03), (true, big(3)))
+        aaa = unsafe_wrap(T, pointer(a), dims)
+        @test aaa isa Matrix{Int}
+        @test aaa == [1 2 3]
+    end
+    @test_throws MethodError unsafe_wrap(Vector{Int}, pointer(a), (Int32(1), Int64(3)))
     @test_throws InexactError unsafe_wrap(Array, pointer(a), -3)
     # Misaligned pointer
     res = @test_throws ArgumentError unsafe_wrap(Array, pointer(a) + 1, length(a))
@@ -7202,6 +7209,13 @@ let
         m = unsafe_wrap(Memory{Int}, pointer(a), (3,))
         @test m == a
         @test m isa Memory{Int}
+        m = unsafe_wrap(Memory{Int}, pointer(a), (Int32(3),))
+        @test m == a
+        @test m isa Memory{Int}
+        # `Memory` has one dimension
+        @test_throws MethodError unsafe_wrap(Memory{Int}, pointer(a), ())
+        @test_throws MethodError unsafe_wrap(Memory{Int}, pointer(a), (1, 3))
+        @test_throws MethodError unsafe_wrap(Memory{Int}, pointer(a), (Int32(1), Int64(3)))
     end
     # The data pointer of an empty `Memory` can be null
     m = unsafe_wrap(Memory{Int}, Ptr{Int}(C_NULL), 0)
