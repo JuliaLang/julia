@@ -379,6 +379,18 @@ STATIC_INLINE uint32_t jl_int32hash_fast(uint32_t a)
 }
 
 
+// Zero the unused bits of a primitive value, which go up to its `sizeof`
+STATIC_INLINE void clear_unused_bits(char *data, jl_datatype_t *dt) JL_NOTSAFEPOINT
+{
+    if (dt->layout->flags.unused_bits) {
+        size_t nbits = jl_datatype_nbits(dt);
+        size_t nb = nbits / 8; // whole bytes of the value
+        if (nbits % 8)
+            ((uint8_t*)data)[nb++] &= 0xff >> (8 - nbits % 8);
+        memset(data + nb, 0, jl_datatype_size(dt) - nb);
+    }
+}
+
 static inline void memassign_safe(int hasptr, char *dst, const jl_value_t *src, size_t nb) JL_NOTSAFEPOINT
 {
     assert(nb == jl_datatype_size(jl_typeof(src)));
