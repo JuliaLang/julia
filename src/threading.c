@@ -939,6 +939,10 @@ void jl_init_threading(void)
 
 uv_barrier_t thread_init_done;
 
+// The affinity mask to start subprocesses with (`uv_cpumask_size()` entries), or NULL to let them
+// inherit the mask of the thread that starts them.
+char *jl_startup_cpumask = NULL;
+
 // The first CPU after `cpu` in the affinity mask `allowed`, or simply the next one if
 // the mask is unknown.
 static int next_allowed_cpu(const char *allowed, int masksize, int cpu)
@@ -979,8 +983,7 @@ void jl_start_threads(void)
     if (exclusive) {
         // Each thread needs a CPU of its own, so check against the affinity mask, not
         // against the parallelism budget (CPU quota, JULIA_CPU_THREADS) that `auto` uses.
-        allowed = (char*)alloca(cpumasksize);
-        memset(allowed, 0, cpumasksize); // libuv only fills uv_cpumask_size() entries
+        allowed = (char*)calloc_s(cpumasksize); // libuv only fills uv_cpumask_size() entries
         uvtid = uv_thread_self();
         int ncpus = 0;
         if (uv_thread_getaffinity(&uvtid, allowed, cpumasksize) == 0) {
@@ -988,6 +991,7 @@ void jl_start_threads(void)
                 ncpus += allowed[i] != 0;
         }
         else { // affinity mask unavailable (macOS): fall back to CPUs 0 to N-1
+            free(allowed);
             allowed = NULL;
             ncpus = jl_cpu_threads();
         }
@@ -995,6 +999,9 @@ void jl_start_threads(void)
             jl_printf(JL_STDERR, "ERROR: Too many threads requested for %s option.\n", MACHINE_EXCLUSIVE_NAME);
             exit(1);
         }
+#ifndef _OS_WINDOWS_ // there, subprocesses inherit the mask of the process, not of a thread
+        jl_startup_cpumask = allowed;
+#endif
         memset(mask, 0, cpumasksize);
 
         // If there are no interactive threads, the master thread is in the

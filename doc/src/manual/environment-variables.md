@@ -441,7 +441,8 @@ pinned to its own CPU, in order, from the CPUs the process is allowed to run on
 (on platforms that support thread affinity, i.e. not macOS). Requesting more
 default-pool threads than there are such CPUs is an error.
 [Interactive threads](@ref man-threadpools) remain under the control of the
-operating system scheduler.
+operating system scheduler. Subprocesses may use all the CPUs that Julia was
+allowed to run on when it started, unless [`setcpuaffinity`](@ref) says otherwise.
 
 Otherwise, Julia lets the operating system handle thread policy.
 

@@ -66,6 +66,8 @@ Multi-threading changes
 * With `JULIA_EXCLUSIVE=1`, default-pool threads are pinned to the CPUs of the inherited affinity
   mask, in order, instead of to CPUs `0` to `N-1`. Their number is limited by that mask rather
   than by `Sys.EFFECTIVE_CPU_THREADS` ([#64613]).
+* With `JULIA_EXCLUSIVE=1`, a subprocess may now use all the CPUs that Julia was started with, not
+  just the CPU of the thread that starts it. Use `setcpuaffinity` to pin a subprocess ([#42338]).
 * The floating-point control state (the rounding mode set by `setrounding`, together with the
   exception masks and flush-to-zero bits) is now saved and restored on every task switch, so it
   behaves as task-local state: a new task inherits the state of the task that created it, and a
