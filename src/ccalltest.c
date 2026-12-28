@@ -1157,6 +1157,7 @@ typedef double abi_V2d __attribute__((vector_size(16)));
 typedef struct { double d; abi_V1d v; } abi_S_dV1;
 typedef struct { double d; abi_V2i v; } abi_S_dV2i;
 typedef struct { abi_V1f v; } abi_S_V1f;
+typedef struct { abi_V2d v; } abi_S_V2d;
 typedef struct { __int128 x; } abi_A16;
 ABI_FP1(Float32, float)
 ABI_FP1(Float64, double)
@@ -1185,6 +1186,7 @@ ABI_BASIC(V2d, abi_V2d)
 ABI_BASIC(S_dV1, abi_S_dV1)
 ABI_BASIC(S_dV2i, abi_S_dV2i)
 ABI_BASIC(S_V1f, abi_S_V1f)
+ABI_BASIC(S_V2d, abi_S_V2d)
 ABI_I128(A16, abi_A16)
 ABI_VA_I128(Int128, __int128)
 ABI_VA_BASIC(S_f, abi_S_f)
