@@ -1788,14 +1788,20 @@ function run_package_callbacks(modkey::PkgId)
     run_extension_callbacks(modkey)
     assert_havelock(require_lock)
     unlock(require_lock)
+    # These callbacks are not run again for this package, so a cancellation from before must not
+    # stop them
+    tok = CANCEL_TOKEN[]
+    tok !== nothing && iscancelled(tok) && (tok = nothing)
     try
-        for callback in package_callbacks
+        ScopedValues.@with CANCEL_TOKEN => tok for callback in package_callbacks
             invokelatest(callback, modkey)
         end
     catch
         # Try to continue loading if a callback errors
         errs = current_exceptions()
-        @error "Error during package callback" exception=errs
+        # Printing can throw if the task is cancelled, and the caller may still have to register
+        # other packages
+        ScopedValues.@with CANCEL_TOKEN => nothing @error "Error during package callback" exception=errs
     finally
         lock(require_lock)
     end
@@ -2008,8 +2014,10 @@ function run_extension_callbacks(extid::ExtensionId)
             rethrow()
         else
             errs = current_exceptions()
-            @error "Error during loading of extension $(extid.id.name) of $(extid.parentid.name), \
-                use `Base.retry_load_extensions()` to retry." exception=errs
+            # Printing can throw if the task is cancelled, and the caller would then not record the
+            # failure
+            ScopedValues.@with CANCEL_TOKEN => nothing @error "Error during loading of extension \
+                $(extid.id.name) of $(extid.parentid.name), use `Base.retry_load_extensions()` to retry." exception=errs
         end
         false
     finally
