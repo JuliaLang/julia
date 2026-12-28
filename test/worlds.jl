@@ -580,6 +580,21 @@ end
 Base.delete_method(which(AmbiguousDeletionFallback.f, (Symbol, AmbiguousDeletionFallback.I)))
 @test AmbiguousDeletionFallback.g(AmbiguousDeletionFallback.N(), AmbiguousDeletionFallback.I()) === false
 
+# A method that replaced another one still becomes ambiguous with a new method (the replaced
+# method stays in the table)
+module AmbiguousReplacement
+f(::Union{Int,Nothing}, ::Any) = :old
+g(x) = f(x, x)
+end
+@test AmbiguousReplacement.g(1) === :old
+@eval AmbiguousReplacement f(::Union{Int,Nothing}, ::Any) = :new
+@test AmbiguousReplacement.f(1, 1) === :new
+@test AmbiguousReplacement.g(1) === :new
+@eval AmbiguousReplacement f(::Int, ::Any...) = :ambiguous
+@test_throws "is ambiguous" AmbiguousReplacement.f(1, 1)
+@test_throws "is ambiguous" AmbiguousReplacement.g(1)
+@test AmbiguousReplacement.f(nothing, 1) === :new
+
 # Generated functions without edges must have min_world = 1.
 # N.B.: If changing this, move this test to precompile and make sure
 # that the specialization survives revalidation.
