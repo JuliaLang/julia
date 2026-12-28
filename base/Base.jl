@@ -346,6 +346,7 @@ Meta._isoperator(s) = JuliaSyntax.operator_info(s).isop
 Meta.isunaryoperator(s::Symbol) = JuliaSyntax.operator_info(s).unary
 Meta.is_unary_and_binary_operator(s::Symbol) = JuliaSyntax.operator_info(s).unary_binary
 Meta.is_syntactic_operator(s::Symbol) = JuliaSyntax.operator_info(s).syntactic
+Meta.is_dotted_operator(s::Symbol) = JuliaSyntax.operator_info(s).dotted
 operator_precedence(s::Symbol) = Int(JuliaSyntax.operator_info(s).prec)
 
 include(@__MODULE__, string(DATAROOT, "julia/JuliaLowering/src/JuliaLowering.jl"))
