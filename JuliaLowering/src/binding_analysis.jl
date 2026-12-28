@@ -71,6 +71,12 @@ Fields:
 - `decl`: variables scoped in current scope (via `local` or an argument)
 - `decl_outside_loop`: variables scoped in scope outside loop (via `local` or an argument)
 - `args`: argument variables (never undefined, special handling in mark_used!)
+- `skippable`: `always_defined` variables of the scopes that `@goto` enters from outside,
+  from the start of the scope up to the next label with `mark_skipping_label!`.  Until
+  then, the assignment still comes before all uses, so a use or capture doesn't remove the
+  variable from `unused`.
+- `seen_at_goto`: for the label at the start of a loop that `@goto` enters, but only from
+  before the loop, `seen` at the first such `@goto`
 """
 mutable struct DefUseState
     const lambda_id::ScopeId
@@ -80,6 +86,8 @@ mutable struct DefUseState
     decl::Set{IdTag}
     decl_outside_loop::Set{IdTag}
     const args::Set{IdTag}
+    const skippable::Set{IdTag}
+    const seen_at_goto::Dict{String, Set{IdTag}}
 
     function DefUseState(lambda_id, ctx, candidates)
         unused = copy(candidates)
@@ -96,7 +104,8 @@ mutable struct DefUseState
                 push!(args, id)
             end
         end
-        return new(lambda_id, unused, live, seen, decl, decl_outside_loop, args)
+        return new(lambda_id, unused, live, seen, decl, decl_outside_loop, args,
+                   Set{IdTag}(), Dict{String, Set{IdTag}}())
     end
 end
 
@@ -147,14 +156,14 @@ end
 # Note: arguments are only "used" for purposes of this analysis when
 # they are captured, since they are never undefined.
 function du_mark_used!(state::DefUseState, var_id)
-    if var_id in state.unused && !(var_id in state.args)
+    if var_id in state.unused && !(var_id in state.args) && !(var_id in state.skippable)
         delete!(state.unused, var_id)
     end
 end
 
 # When a variable is captured by a nested lambda before being assigned
 function du_mark_captured!(state::DefUseState, var_id)
-    if var_id in state.unused
+    if var_id in state.unused && !(var_id in state.skippable)
         delete!(state.unused, var_id)
     end
 end
@@ -203,16 +212,32 @@ function du_visit!(ctx, state::DefUseState, e)
 
     elseif k == :symboliclabel
         # Must check BEFORE is_leaf since symboliclabel is a leaf node
-        du_kill!(state)
+        getmeta(e, :skips_scope_start, false) && empty!(state.skippable)
+        # `seen_at_goto` has an entry if this is the start of a loop that `@goto` only enters
+        # from before it.  If a live variable was seen at the first of these `@goto`s, its
+        # single assignment comes before all of them, without a `@label` between it and the
+        # loop.  So it runs before the loop is entered, also by `@goto`, and stays live.
+        killed = setdiff(state.live, get(state.seen_at_goto, syntax_name(e), ()))
+        union!(state.unused, killed)
+        setdiff!(state.live, killed)
         return true
 
     elseif k == :label
         du_kill!(state)
         return false
 
-    elseif k === :break || k === :symbolicgoto
-        # this kill!() is not required for soundness since these are branch points
-        # not merge points, but it's here for parity with flisp
+    elseif k === :break
+        # Skip the first child (break target label), as for :symbolicblock
+        has_label = numchildren(e) >= 2 && du_visit!(ctx, state, e[2])
+        du_kill!(state) # not necessary, but included for flisp parity
+        return has_label
+
+    elseif k === :symbolicgoto
+        # this kill!() is not required for soundness since this is a branch point
+        # not a merge point, but it's here for parity with flisp
+        for start in getmeta(e, :starts, ())
+            state.seen_at_goto[start] = copy(state.seen)
+        end
         du_kill!(state)
         return false
 
@@ -240,9 +265,14 @@ function du_visit!(ctx, state::DefUseState, e)
         # Note: For typed locals like `local x::T`, the :local node only
         # contains the BindingId after desugaring. The type info is in
         # a separate :decl node. So we only need to handle :bindingid here.
-        for child in children(e)
-            if head(child) == :bindingid
-                du_declare!(state, syntax_id(child))
+        # Ignore the declarations that `handle_jumps_into_scopes!` adds to outer scopes.
+        if numchildren(e) == 1 && head(e[1]) == :bindingid
+            id = syntax_id(e[1])
+            b = get_binding(ctx, id)
+            if b.is_decl_skippable && b.is_always_defined
+                push!(state.skippable, id)
+            else
+                du_declare!(state, id)
             end
         end
         return false
@@ -378,6 +408,8 @@ function _analyze_lambda_vars!(ctx::VariableAnalysisContext, ex)
         from_outer_lambda && continue
         if b.is_assigned_once && b.kind in (:local, :argument)
             push!(candidates, id)
+        elseif b.is_decl_skippable
+            b.is_always_defined = false
         end
     end
     isempty(candidates) && return
@@ -391,6 +423,11 @@ function _analyze_lambda_vars!(ctx::VariableAnalysisContext, ex)
         [:generated_lambda _ _ _ body] -> du_visit!(ctx, state, body)
     end
 
+    for id in candidates
+        b = get_binding(ctx, id)
+        # `@goto` may skip the assignment at the start of the scope
+        b.is_decl_skippable && (b.is_always_defined = false)
+    end
     for id in union(state.live, state.unused)
         if id in state.seen
             b = get_binding(ctx, id)

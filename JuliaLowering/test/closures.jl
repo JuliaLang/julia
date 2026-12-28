@@ -432,6 +432,105 @@ let
 end
 """) isa Core.Box
 
+@testset "`@goto` into a scope" for run in (jl_eval, fl_eval)
+    # The variables are new in each iteration, also if `@goto` enters the loop from outside
+    @test run(@newmod(), """
+    function f()
+        fs = []
+        i = 0
+        while i < 2
+            i += 1
+            @goto outside
+            let x
+                @label inside
+                x = i
+                push!(fs, () -> x += 1)
+            end
+        end
+        return [f() for f in fs]
+        @label outside
+        @goto inside
+    end
+    f()
+    """) == [2, 3]
+
+    # not captured
+    @testset "$read" for (x, read) in [
+            :x => "x + 1", :y => "y + 1", :z => "z + 1", :x => "w = @label out break out x"
+        ]
+        @test_throws UndefVarError(x, :local) run(@newmod(), """
+        for i in 1:2
+            i > 1 && @goto inside
+            let x = i, y = i
+                local z = i
+                @label inside
+                $read
+                y = 0
+            end
+        end
+        """)
+    end
+
+    # The code around the scope is only a `let`, or a signature (not fixed in flisp)
+    @test run(@newmod(), "let; @goto inside; let x = 1; @label inside; x = 2; (() -> x)(); end; end") == 2
+    run === jl_eval && @test run(@newmod(), """
+    f(x::(@goto inside; let T = 1; @label inside; T = Int; (() -> T)() end)) = x
+    f(2)
+    """) == 2
+
+    # Leaving the scope and coming back doesn't make a new variable
+    @test run(@newmod(), """
+    function f()
+        let x = 1
+            g = () -> (x += 1)
+            @goto outside
+            @label back
+            return g()
+        end
+        @label outside
+        @goto back
+    end
+    f()
+    """) == 2
+
+    # The jump skips the assignment that comes before the closure
+    @testset "$body" for body in [
+            "skip && @goto inside; let x = v; @label back; return () -> x; @label inside; @goto back; end"
+            "skip && @goto inside; let x = v; while true; return () -> x; @label inside; end; end"
+            "skip && @goto inside; x = v; v > 1 && @goto inside; while true; return () -> x; @label inside; end"
+            """skip && @goto after; x = v; v > 1 && @goto inside; while true; return () -> x; @label inside; end
+               @label after; @goto inside"""
+        ]
+        @test_throws UndefVarError(:x, :local) run(@newmod(), "(function (skip, v); $body; end)(true, 1)()")
+    end
+
+    # Closures get the value itself if it is always assigned before
+    @test run(@newmod(), """
+    function f()
+        fs = []
+        i = 0
+        z = -1
+        i == 0 && @goto inside
+        while i < 3
+            push!(fs, () -> z)
+            let x = 10i
+                for j in 1:2
+                    j > 1 && @goto next
+                    push!(fs, () -> x)
+                    @label next
+                    x < 0 && push!(fs, () -> x)
+                end
+                @label inside
+                y = (i += 1)
+                i > 0 && push!(fs, () -> y)
+            end
+        end
+        return [getfield(f, 1) for f in fs]
+    end
+    f()
+    """) == [1, -1, 10, 2, -1, 20, 3]
+end
+
 # Argument reassigned inside loop - needs Box (argument is implicitly declared outside loop) (issue #37690)
 @test JuliaLowering.include_string(test_mod, """
 begin
