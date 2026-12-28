@@ -995,11 +995,9 @@ typedef struct {
 } jl_uuid_t;
 
 // Reading or writing requires `lock`:
-//   scanned_methods, usings
+//   scanned_methods, usings, usings_backedges
 // Reading or writing requires `Base.require_lock`:
 //   uuid
-// Reading or writing requires `world_counter_lock`:
-//   usings_backedges (TODO)
 // No lock is required to read these fields, set once on construction:
 //   name, parent, file, line, build_id, uuid, nospecialize, optlevel, compile,
 //   infer, iistopmod, max_methods
@@ -1011,7 +1009,7 @@ struct JL_GC_TRACKED_TYPE _jl_module_t {
     _Atomic(jl_genericmemory_t*) bindingkeyset; // index lookup by name into bindings
     jl_sym_t *file;
     int32_t line;
-    jl_value_t *usings_backedges;
+    jl_value_t *usings_backedges; // modules that are `using` this one, or WeakRefs to them
     jl_value_t *scanned_methods;
     // hidden fields:
     arraylist_t usings; /* arraylist of struct jl_module_using */  // modules with all bindings potentially imported
@@ -2372,7 +2370,7 @@ JL_DLLEXPORT void jl_set_module_infer(jl_module_t *self, int value);
 JL_DLLEXPORT int jl_get_module_infer(jl_module_t *m);
 JL_DLLEXPORT void jl_set_module_max_methods(jl_module_t *self, int value);
 JL_DLLEXPORT int jl_get_module_max_methods(jl_module_t *m);
-JL_DLLEXPORT jl_value_t *jl_get_module_usings_backedges(jl_module_t *m);
+JL_DLLEXPORT jl_value_t *jl_get_module_usings_backedges(jl_module_t *m) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_get_module_binding_or_nothing(jl_module_t *m, jl_sym_t *s) JL_CANSAFEPOINT;
 
 // get binding for reading

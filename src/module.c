@@ -1651,14 +1651,44 @@ JL_DLLEXPORT void jl_import_module(jl_task_t *ct, jl_module_t *JL_NONNULL m, jl_
     jl_declare_constant_val2(b, m, name, (jl_value_t*)import, PARTITION_KIND_CONST_IMPORT);
 }
 
+// Drop the entries of `users`, a list like `usings_backedges`, whose module was freed. If
+// `unwrap` is set, replace the remaining WeakRefs by their modules.
+static void filter_usings_backedges(jl_array_t *users, int unwrap) JL_CANSAFEPOINT
+{
+    size_t i, ins = 0, n = jl_array_nrows(users);
+    for (i = 0; i < n; i++) {
+        jl_value_t *edge = jl_array_ptr_ref(users, i);
+        jl_value_t *user = edge;
+        if (jl_typetagis(edge, jl_weakref_type))
+            user = jl_atomic_load_relaxed(&((jl_weakref_t*)edge)->value);
+        if (user == jl_nothing)
+            continue;
+        jl_array_ptr_set(users, ins, unwrap ? user : edge);
+        ins++;
+    }
+    jl_array_del_end(users, n - ins);
+}
+
+// Record that `to` is `using` `from`. This must not keep `to` alive, so it is held by a
+// WeakRef, except if it is in an image and never freed (or if WeakRef does not exist yet).
 void jl_add_usings_backedge(jl_module_t *from, jl_module_t *to)
 {
+    jl_value_t *edge = (jl_value_t*)to;
+    JL_GC_PUSH1(&edge);
+    // not `jl_object_in_image`, which doesn't know an image that is still being loaded
+    if (jl_weakref_type != NULL && !jl_astaggedvalue(to)->bits.perm)
+        edge = (jl_value_t*)jl_gc_new_weakref(edge);
     JL_LOCK(&from->lock);
     if (from->usings_backedges == jl_nothing) {
         jl_gc_write(from, from->usings_backedges, jl_value_t, (jl_value_t*)jl_alloc_vec_any(0));
     }
-    jl_array_ptr_1d_push((jl_array_t*)from->usings_backedges, (jl_value_t*)to);
+    jl_array_t *users = (jl_array_t*)from->usings_backedges;
+    // make room before the list has to grow
+    if (jl_array_nrows(users) == jl_array_maxsize(users))
+        filter_usings_backedges(users, 0);
+    jl_array_ptr_1d_push(users, edge);
     JL_UNLOCK(&from->lock);
+    JL_GC_POP();
 }
 
 void jl_module_initial_using(jl_module_t *to, jl_module_t *from)
@@ -1759,11 +1789,19 @@ JL_DLLEXPORT void jl_module_using(jl_module_t *to, jl_module_t *from, size_t fla
     JL_UNLOCK(&world_counter_lock);
 }
 
+// Return a new list of the modules that are `using` `m`, or `nothing` if there never were any
 JL_DLLEXPORT jl_value_t *jl_get_module_usings_backedges(jl_module_t *m)
 {
-    // We assume the caller holds the world_counter_lock, which is the only place we set this
-    // TODO: We may want to make this more precise with the module lock
-    return m->usings_backedges;
+    jl_value_t *users = jl_nothing;
+    JL_GC_PUSH1(&users);
+    JL_LOCK(&m->lock);
+    if (m->usings_backedges != jl_nothing) {
+        users = (jl_value_t*)jl_array_copy((jl_array_t*)m->usings_backedges);
+        filter_usings_backedges((jl_array_t*)users, 1);
+    }
+    JL_UNLOCK(&m->lock);
+    JL_GC_POP();
+    return users;
 }
 
 JL_DLLEXPORT size_t jl_module_scanned_methods_length(jl_module_t *m) JL_CANSAFEPOINT

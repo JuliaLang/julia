@@ -759,7 +759,9 @@ static void jl_queue_module_for_serialization(jl_serializer_state *s, jl_module_
         record_field_change((jl_value_t*)m, (jl_value_t**)&m->scanned_methods, jl_nothing);
     }
     else {
-        jl_queue_for_serialization(s, m->usings_backedges);
+        // nothing in an image is freed, so its list has no WeakRefs
+        record_field_change((jl_value_t*)m, (jl_value_t**)&m->usings_backedges, jl_get_module_usings_backedges(m));
+        jl_queue_for_serialization(s, get_replaceable_field(&m->usings_backedges, 1));
         jl_queue_for_serialization(s, m->scanned_methods);
     }
 }
@@ -2997,6 +2999,7 @@ static void jl_strip_all_docmeta(jl_array_t *mod_array) JL_CANSAFEPOINT
 
 jl_genericmemory_t *jl_global_roots_list;
 jl_genericmemory_t *jl_global_roots_keyset;
+jl_array_t *jl_typename_roots; // the TypeNames made in this process
 static size_t jl_global_roots_max; // slot just past the last key of jl_global_roots_list
 jl_mutex_t global_roots_lock;
 
@@ -3121,6 +3124,21 @@ JL_DLLEXPORT jl_value_t *jl_as_global_root(jl_value_t *val, int insert)
     }
     JL_UNLOCK(&global_roots_lock);
     return val;
+}
+
+// Keep a new TypeName, and with it its types and their singleton instances, alive forever.
+// `jl_is_globally_rooted` relies on this, and so does the GC: it doesn't mark the type of an
+// object, so an object could outlive its type if that was only reachable from its module.
+void jl_root_new_typename(jl_typename_t *tn)
+{
+    if (jl_global_roots_list == NULL)
+        return; // the builtin types are made before the global roots exist, and always reachable
+    JL_LOCK(&global_roots_lock);
+    // Not in `jl_global_roots_list`, whose keys are looked up by hash and saved in the system image
+    if (jl_typename_roots == NULL)
+        jl_typename_roots = jl_alloc_vec_any(0);
+    jl_array_ptr_1d_push(jl_typename_roots, (jl_value_t*)tn);
+    JL_UNLOCK(&global_roots_lock);
 }
 
 // Companion to jl_collect_methtable_from_mod: method tables owned by the worklist
@@ -4286,20 +4304,21 @@ invalidated:
         jl_sym_t *name = b->globalref->name;
         JL_LOCK(&mod->lock);
         jl_atomic_store_release(&mod->export_set_changed_since_require_world, 1);
-        if (mod->usings_backedges != jl_nothing) {
-            for (size_t i = 0; i < jl_array_len(mod->usings_backedges); i++) {
-                jl_module_t *edge = (jl_module_t*)jl_array_ptr_ref(mod->usings_backedges, i);
+        JL_UNLOCK(&mod->lock);
+        jl_value_t *users = jl_get_module_usings_backedges(mod);
+        if (users != jl_nothing) {
+            JL_GC_PUSH1(&users);
+            for (size_t i = 0; i < jl_array_nrows(users); i++) {
+                jl_module_t *edge = (jl_module_t*)jl_array_ptr_ref(users, i);
                 jl_binding_t *importee = jl_get_module_binding(edge, name, 0);
                 if (!importee)
                     continue;
                 if (!jl_atomic_load_relaxed(&importee->partitions))
                     continue;
-                JL_UNLOCK(&mod->lock);
                 jl_validate_binding_partition(importee, jl_atomic_load_relaxed(&importee->partitions), mod_idx, 0, 0);
-                JL_LOCK(&mod->lock);
             }
+            JL_GC_POP();
         }
-        JL_UNLOCK(&mod->lock);
         return 0;
     }
     return 1;

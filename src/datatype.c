@@ -98,6 +98,9 @@ JL_DLLEXPORT jl_typename_t *jl_new_typename_in(jl_sym_t *name, jl_module_t *modu
     jl_atomic_store_relaxed(&tn->max_args, 0);
     tn->constprop_heustic = 0;
     tn->concrete_only = 0;
+    JL_GC_PUSH1(&tn);
+    jl_root_new_typename(tn);
+    JL_GC_POP();
     return tn;
 }
 
