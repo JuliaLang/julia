@@ -436,12 +436,8 @@ end
     @test_throws ArgumentError parse(Rational{Int}, "-100   -10")
     @test_throws ArgumentError parse(Rational{Int}, "100 -10" )
     @test_throws ArgumentError parse(Rational{Int}, "100   -10")
-    try  # issue 44570
-       parse(Rational{BigInt}, "100 10")
-       @test_broken false
-    catch
-       @test_broken true
-    end
+    @test_throws ArgumentError parse(Rational{BigInt}, "100 10") # issue #44570
+    @test_throws ArgumentError parse(Rational{BigInt}, "1 0//3")
 
     # A few tests for other Integer types
     @test parse(Rational{Bool}, "true") == true // true

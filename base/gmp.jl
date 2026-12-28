@@ -329,11 +329,18 @@ function tryparse_internal(::Type{BigInt}, s::AbstractString, startpos::Int, end
         raise && throw(ArgumentError("premature end of integer: $(repr(bstr))"))
         return nothing
     end
+    # GMP checks the digits, but skips whitespace between them, accepts another sign and stops
+    # at a NUL. So make sure that none of these is left, except for whitespace at the end.
+    j = Base.skipspace_back(bstr, i, ncodeunits(bstr))
+    valid = i <= j
+    for k in i:j # without an early exit, so that it vectorizes
+        valid &= UInt8('0') <= @inbounds(codeunit(bstr, k)) <= UInt8('z')
+    end
     z = BigInt()
-    if Base.containsnul(bstr)
-        err = -1 # embedded NUL char (not handled correctly by GMP)
-    else
-        err = GC.@preserve bstr MPZ.set_str!(z, pointer(bstr)+(i-firstindex(bstr)), base)
+    err = -1
+    if valid
+        str = j == ncodeunits(bstr) ? bstr : bstr[1:j]
+        err = GC.@preserve str MPZ.set_str!(z, pointer(str, i), base)
     end
     if err != 0
         raise && throw(ArgumentError("invalid BigInt: $(repr(bstr))"))
