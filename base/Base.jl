@@ -465,9 +465,10 @@ The caller chooses the source's place in the cancellation graph. The REPL
 passes a fresh *evaluation* source - a child of the session source (see the
 session tree in base/client.jl) - so work an evaluation leaves behind stays
 sweepable via [`cancel_session_work!`](@ref) after its episode closes. The
-session-covering episode installed by `_start` is deliberately a standalone
-root: everything outside per-evaluation scopes (including the REPL's own
-machinery) runs under it, and a session sweep must never cancel that.
+episodes installed by `_start`, for the startup files, the program and the
+interactive session, are deliberately standalone roots: everything outside
+per-evaluation scopes (including the REPL's own machinery) runs under them,
+and a session sweep must never cancel that.
 """
 function sigint_new_episode!(src::CancellationTokenSource=CancellationTokenSource())
     _sigint_foreground_task[] = current_task()

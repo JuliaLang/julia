@@ -2797,6 +2797,62 @@ Sys.isunix() && @testset "^C" begin
     @test p.exitcode == 0
 end
 
+# ^C in a program or a startup file cancels the scope that it runs in. The
+# error must be displayed outside of that scope, and an interactive session
+# goes on after it. The files do here what ^C does, without a signal.
+@testset "cancelled program or startup file" begin
+    mktempdir() do dir
+        cancelled = joinpath(dir, "cancelled.jl")
+        write(cancelled, """
+            Base.cancel!(Base.CANCEL_TOKEN[].source)
+            sleep(0.1)
+            println("FAIL: not cancelled")
+            """)
+        mkdir(joinpath(dir, "config"))
+        cp(cancelled, joinpath(dir, "config", "startup.jl"))
+        program = joinpath(dir, "program.jl")
+        write(program, """
+            sleep(0.1)
+            # ^C must cancel the scope of the program, also after a startup file
+            Base._sigint_episode[][1] === Base.CANCEL_TOKEN[].source || error("wrong scope for ^C")
+            println("program done")
+            """)
+
+        exe = joinpath(Sys.BINDIR, Base.julia_exename())
+        function run_julia(args; stdin=devnull)
+            cmd = addenv(`$exe --color=no --banner=no $args`,
+                         "JULIA_DEPOT_PATH" => dir, "JULIA_FALLBACK_REPL" => "true")
+            out = Pipe()
+            p = run(pipeline(cmd; stdin, stdout=out, stderr=out), wait=false)
+            close(out.in)
+            output = read(out, String)
+            wait(p)
+            # the error is displayed, and only once
+            @test count("CancellationRequest: Safe Cancellation", output) == 1
+            @test count("Stacktrace:", output) == 1
+            @test !occursin("caused by", output)
+            @test !occursin("FAIL", output)
+            return output, p.exitcode
+        end
+
+        # not interactive: the error ends the process
+        output, exitcode = run_julia(`--startup-file=no $cancelled`)
+        @test exitcode == 1
+        output, exitcode = run_julia(`--startup-file=yes $program`)
+        @test !occursin("program done", output)
+        @test exitcode == 1
+
+        # interactive: the session goes on and reads its input
+        output, exitcode = run_julia(`--startup-file=no -i $cancelled`, stdin=IOBuffer("6 * 7\n"))
+        @test endswith(output, "\n42\n")
+        @test exitcode == 0
+        output, exitcode = run_julia(`--startup-file=yes -i $program`, stdin=IOBuffer("6 * 7\n"))
+        @test occursin("program done", output)
+        @test endswith(output, "\n42\n")
+        @test exitcode == 0
+    end
+end
+
 
 # Real console-^C coverage on Windows: CTRL_C_EVENT can only target process
 # group 0 ("every process on this console"), so the scenario gets a console
