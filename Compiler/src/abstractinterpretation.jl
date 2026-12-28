@@ -2296,6 +2296,7 @@ function form_partially_defined_struct(𝕃ᵢ::AbstractLattice, @nospecialize(o
     fldidx === nothing && return nothing
     if isa(obj, PartialStruct)
         _getundefs(obj)[fldidx] === false && return nothing
+        obj.fields[fldidx] === Union{} && return nothing # `Union{}` field never transitions to be defined
         newundefs = copy(_getundefs(obj))
         newundefs[fldidx] = false
         return PartialStruct(𝕃ᵢ, obj.typ, newundefs, copy(obj.fields))
@@ -3316,7 +3317,7 @@ function abstract_eval_new(interp::AbstractInterpreter, e::Expr, sstate::Stateme
                         push!(ats, ft)
                         if ft === Union{} # `Union{}`-typed field is never initialized
                             push!(undefs, true)
-                        elseif isconcretetype(ft) && datatype_pointerfree(ft) # this check is probably incomplete
+                        elseif isconcretetype(ft) && allocatedinline(ft) && datatype_pointerfree(ft) # this check is probably incomplete
                             push!(undefs, false)
                         # TODO If we can implement the query such that it accurately
                         #      identifies fields that never be `#undef'd, we can make the

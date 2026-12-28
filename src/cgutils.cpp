@@ -1683,6 +1683,7 @@ static bool has_known_null_nullptr(Type *T)
 // ctx.builder.CreateIsNotNull(v) lowers incorrectly in non-standard
 // address spaces where null is not zero
 // TODO: adapt to https://github.com/llvm/llvm-project/pull/131557 once merged
+// true if `v` is not null
 static Value *null_pointer_cmp(jl_codectx_t &ctx, Value *v)
 {
     ++EmittedNullchecks;
@@ -1900,10 +1901,8 @@ static Value *emit_exactly_isa(jl_codectx_t &ctx, const jl_cgval_t &arg, jl_data
         else if (arg.Vboxed) {
             // test for (arg.TIndex == UNION_BOX_MARKER && typeof(arg.V) == type)
             Value *isboxed = ctx.builder.CreateICmpEQ(arg.TIndex, ConstantInt::get(getInt8Ty(ctx.builder.getContext()), UNION_BOX_MARKER));
-            if (could_be_null) {
-                isboxed = ctx.builder.CreateAnd(isboxed,
-                    ctx.builder.CreateNot(null_pointer_cmp(ctx, arg.Vboxed)));
-            }
+            if (could_be_null)
+                isboxed = ctx.builder.CreateAnd(isboxed, null_pointer_cmp(ctx, arg.Vboxed));
             setName(ctx.emission_context, isboxed, "isboxed");
             BasicBlock *currBB = ctx.builder.GetInsertBlock();
             BasicBlock *isaBB = BasicBlock::Create(ctx.builder.getContext(), "isa", ctx.f);
@@ -1929,12 +1928,12 @@ static Value *emit_exactly_isa(jl_codectx_t &ctx, const jl_cgval_t &arg, jl_data
             return ConstantInt::get(getInt1Ty(ctx.builder.getContext()), 0);
         }
     }
-    Value *isnull = NULL;
+    Value *notnull = NULL;
     if (could_be_null && arg.isboxed) {
-        isnull = null_pointer_cmp(ctx, arg.Vboxed);
+        notnull = null_pointer_cmp(ctx, arg.Vboxed);
     }
     Constant *Vfalse = ConstantInt::get(getInt1Ty(ctx.builder.getContext()), 0);
-    return emit_guarded_test(ctx, isnull, Vfalse, [&]{
+    return emit_guarded_test(ctx, notnull, Vfalse, [&]{
         auto isa = ctx.builder.CreateICmpEQ(emit_typeof(ctx, arg, false, true), emit_tagfrom(ctx, dt));
         setName(ctx.emission_context, isa, "exactly_isa");
         return isa;
@@ -3648,10 +3647,16 @@ static Value *load_i8box(jl_codectx_t &ctx, Value *v, jl_datatype_t *ty)
 static Value *_boxed_special(jl_codectx_t &ctx, const jl_cgval_t &vinfo, Type *t)
 {
     jl_value_t *jt = vinfo.typ;
+    // A phi node may box an undefined value, whose bits are poison. Its box is never used, but it
+    // must still be an object, since it may be a gc root. So freeze the bits before they select one
+    // of the preallocated boxes: from a table, or for a `Bool`, `jl_true` or `jl_false`.
+    auto frozen_value = [&] () {
+        return ctx.builder.CreateFreeze(as_value(ctx, t, vinfo));
+    };
     if (jt == (jl_value_t*)jl_bool_type)
-        return track_pjlvalue(ctx, julia_bool(ctx, ctx.builder.CreateTrunc(as_value(ctx, t, vinfo), getInt1Ty(ctx.builder.getContext()))));
+        return track_pjlvalue(ctx, julia_bool(ctx, ctx.builder.CreateTrunc(frozen_value(), getInt1Ty(ctx.builder.getContext()))));
     if (t == getInt1Ty(ctx.builder.getContext()))
-        return track_pjlvalue(ctx, julia_bool(ctx, as_value(ctx, t, vinfo)));
+        return track_pjlvalue(ctx, julia_bool(ctx, frozen_value()));
 
     if (ctx.linfo && jl_is_method(ctx.linfo->def.method) && vinfo.inline_roots.empty() && !vinfo.ispointer()) { // don't bother codegen pre-boxing for toplevel
         if (Constant *c = dyn_cast<Constant>(vinfo.V)) {
@@ -3669,7 +3674,7 @@ static Value *_boxed_special(jl_codectx_t &ctx, const jl_cgval_t &vinfo, Type *t
     assert(jl_is_datatype(jb));
     Value *box = NULL;
     if (jb == jl_int8_type)
-        box = track_pjlvalue(ctx, load_i8box(ctx, as_value(ctx, t, vinfo), jb));
+        box = track_pjlvalue(ctx, load_i8box(ctx, frozen_value(), jb));
     else if (jb == jl_int16_type)
         box = call_with_attrs(ctx, box_int16_func, as_value(ctx, t, vinfo));
     else if (jb == jl_int32_type)
@@ -3682,7 +3687,7 @@ static Value *_boxed_special(jl_codectx_t &ctx, const jl_cgval_t &vinfo, Type *t
     //  box = ctx.builder.CreateCall(box_float64_func, as_value(ctx, t, vinfo);
     // for Float64, fall through to generic case below, to inline alloc & init of Float64 box. cheap, I know.
     else if (jb == jl_uint8_type)
-        box = track_pjlvalue(ctx, load_i8box(ctx, as_value(ctx, t, vinfo), jb));
+        box = track_pjlvalue(ctx, load_i8box(ctx, frozen_value(), jb));
     else if (jb == jl_uint16_type)
         box = call_with_attrs(ctx, box_uint16_func, as_value(ctx, t, vinfo));
     else if (jb == jl_uint32_type)

@@ -43,6 +43,7 @@
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/MDBuilder.h>
+#include <llvm/IR/ValueHandle.h>
 #include <llvm/Analysis/InstructionSimplify.h>
 
 // support
@@ -1473,10 +1474,14 @@ static const auto pointer_from_objref_func = new JuliaFunction<>{
 static const auto gc_loaded_func = new JuliaFunction<>{
     "julia.gc_loaded",
     // # memory(none) nosync nounwind speculatable willreturn norecurse
-    // declare nonnull noundef ptr(Loaded) @"julia.gc_loaded"(ptr(Tracked) nocapture nonnull noundef readnone, ptr nonnull noundef readnone)
+    // declare nonnull ptr(Loaded) @"julia.gc_loaded"(ptr(Tracked) nocapture readnone, ptr nonnull readnone)
     //  top:
     //   %metadata GC base pointer is ptr(Tracked)
     //   ret addrspacecast ptr to ptr(Loaded)
+    // LLVM may run this call where the program doesn't access the data, e.g. in front of the null
+    // check of the object. The object can be null and the data pointer undefined there, so nothing
+    // here can be `noundef`. `nonnull` alone allows LLVM to use another value instead of null. That
+    // is fine for the data pointer, but the object is also a GC root, which LLVM doesn't know.
     [](LLVMContext &C) { return FunctionType::get(PointerType::get(C, AddressSpace::Loaded),
             {JuliaType::get_prjlvalue_ty(C), getPointerTy(C)}, false); },
     [](LLVMContext &C) {
@@ -1489,10 +1494,9 @@ static const auto gc_loaded_func = new JuliaFunction<>{
         FnAttrs.addMemoryAttr(MemoryEffects::none());
         AttrBuilder RetAttrs(C);
         RetAttrs.addAttribute(Attribute::NonNull);
-        RetAttrs.addAttribute(Attribute::NoUndef);
         return AttributeList::get(C, AttributeSet::get(C,FnAttrs), AttributeSet::get(C,RetAttrs),
-                { Attributes(C, {Attribute::NonNull, Attribute::NoUndef, Attribute::ReadNone, Attribute::NoCapture}),
-                  Attributes(C, {Attribute::NonNull, Attribute::NoUndef, Attribute::ReadNone}) });
+                { Attributes(C, {Attribute::ReadNone, Attribute::NoCapture}),
+                  Attributes(C, {Attribute::NonNull, Attribute::ReadNone}) });
                   },
 };
 
@@ -1973,7 +1977,11 @@ public:
     bool external_linkage = false;
     const jl_cgparams_t *params = NULL;
 
-    SmallVector<std::unique_ptr<Module>, 0> llvmcall_modules;
+    struct jl_llvmcall_module_t {
+        std::unique_ptr<Module> M;
+        SmallVector<WeakTrackingVH, 0> globals;
+    };
+    SmallVector<jl_llvmcall_module_t, 0> llvmcall_modules;
 
     jl_codectx_t(LLVMContext &llvmctx, jl_codegen_params_t &params, size_t min_world, size_t max_world)
       : builder(llvmctx),
@@ -3025,7 +3033,7 @@ static void emit_depwarn_check(jl_codectx_t &ctx, jl_binding_t *b)
 
 // try to statically evaluate, NULL if not possible. note that this may allocate, and as
 // such the resulting value should not be embedded directly in the generated code.
-static jl_value_t *static_eval(jl_codectx_t &ctx, jl_value_t *ex)
+static jl_value_t *static_eval(jl_codectx_t &ctx, jl_value_t *ex, ssize_t max_idx = SSIZE_MAX)
 {
     if (jl_is_symbol(ex)) {
         jl_sym_t *sym = (jl_sym_t*)ex;
@@ -3045,7 +3053,13 @@ static jl_value_t *static_eval(jl_codectx_t &ctx, jl_value_t *ex)
         ssize_t idx = ((jl_ssavalue_t*)ex)->id - 1;
         assert(idx >= 0);
         if (ctx.ssavalue_assigned[idx]) {
-            return ctx.SAvalues[idx].constant;
+            if (ctx.SAvalues[idx].constant)
+                return ctx.SAvalues[idx].constant;
+            if (idx < max_idx) {
+                jl_value_t *def = jl_array_ptr_ref((jl_array_t*)ctx.source->code, idx);
+                if (jl_is_expr(def))
+                    return static_eval(ctx, def, idx);
+            }
         }
         return NULL;
     }
@@ -3070,16 +3084,16 @@ static jl_value_t *static_eval(jl_codectx_t &ctx, jl_value_t *ex)
     if (jl_is_expr(ex)) {
         jl_expr_t *e = (jl_expr_t*)ex;
         if (e->head == jl_call_sym) {
-            jl_value_t *f = static_eval(ctx, jl_exprarg(e, 0));
+            jl_value_t *f = static_eval(ctx, jl_exprarg(e, 0), max_idx);
             if (f) {
                 if (jl_array_dim0(e->args) == 3 && (f == BUILTIN(getfield) || f == BUILTIN(getglobal))) {
-                    m = (jl_module_t*)static_eval(ctx, jl_exprarg(e, 1));
+                    m = (jl_module_t*)static_eval(ctx, jl_exprarg(e, 1), max_idx);
                     // Check the tag before evaluating `s` so that a value of random
                     // type won't be corrupted.
                     if (!m || !jl_is_module(m))
                         return NULL;
                     // Assumes that the module is rooted somewhere.
-                    s = (jl_sym_t*)static_eval(ctx, jl_exprarg(e, 2));
+                    s = (jl_sym_t*)static_eval(ctx, jl_exprarg(e, 2), max_idx);
                     if (s && jl_is_symbol(s)) {
                         jl_binding_t *bnd = jl_get_module_binding(m, s, 1);
                         int possibly_deprecated = 0;
@@ -3100,7 +3114,7 @@ static jl_value_t *static_eval(jl_codectx_t &ctx, jl_value_t *ex)
                     JL_GC_PUSHARGS(v, n+1);
                     v[0] = f;
                     for (i = 0; i < n; i++) {
-                        v[i+1] = static_eval(ctx, jl_exprarg(e, i+1));
+                        v[i+1] = static_eval(ctx, jl_exprarg(e, i+1), max_idx);
                         if (v[i+1] == NULL) {
                             JL_GC_POP();
                             return NULL;
@@ -5833,7 +5847,9 @@ static jl_cgval_t emit_isdefined(jl_codectx_t &ctx, jl_value_t *sym, int allow_i
     return mark_julia_type(ctx, isnull, false, jl_bool_type);
 }
 
-static jl_cgval_t emit_varinfo(jl_codectx_t &ctx, jl_varinfo_t &vi, jl_sym_t *varname) {
+// `is_phic`: this is the slot of a PhiC node. If the value is undefined, it may hold a null box,
+// but there is no error for that here, since a PhiC node may copy a value that is never used.
+static jl_cgval_t emit_varinfo(jl_codectx_t &ctx, jl_varinfo_t &vi, jl_sym_t *varname, bool is_phic=false) {
     jl_cgval_t v;
     Value *isnull = NULL;
     if (vi.boxroot == NULL || vi.pTIndex != NULL) {
@@ -5897,7 +5913,7 @@ static jl_cgval_t emit_varinfo(jl_codectx_t &ctx, jl_varinfo_t &vi, jl_sym_t *va
         Value *box_isnull = NULL;
         if (vi.usedUndef)
             box_isnull = ctx.builder.CreateICmpNE(boxed, Constant::getNullValue(ctx.types().T_prjlvalue));
-        maybe_mark_load_dereferenceable(boxed, vi.usedUndef || vi.pTIndex, vi.value.typ);
+        maybe_mark_load_dereferenceable(boxed, vi.usedUndef || vi.pTIndex || is_phic, vi.value.typ);
         if (vi.pTIndex) {
             // value is either boxed in the stack slot, or unboxed in value
             // as indicated by testing (pTIndex & UNION_BOX_MARKER)
@@ -6101,7 +6117,7 @@ static void emit_ssaval_assign(jl_codectx_t &ctx, ssize_t ssaidx_0based, jl_valu
         if (it == ctx.phic_slots.end()) {
             it = ctx.phic_slots.emplace(ssaidx_0based, jl_varinfo_t(ctx.builder.getContext())).first;
         }
-        slot = emit_varinfo(ctx, it->second, jl_symbol("phic"));
+        slot = emit_varinfo(ctx, it->second, jl_symbol("phic"), /*is_phic*/true);
         // `emit_varinfo` copied the contents somewhere rooted independently of the
         // slot, and this is the only read of it, so the slot is now dead (#52533).
         emit_phic_slot_clear(ctx, it->second, /*dead*/true);
@@ -6122,6 +6138,17 @@ static void emit_ssaval_assign(jl_codectx_t &ctx, ssize_t ssaidx_0based, jl_valu
     }
     ctx.SAvalues[ssaidx_0based] = slot; // now SAvalues[ssaidx_0based] contains the SAvalue
     ctx.ssavalue_assigned[ssaidx_0based] = true;
+}
+
+// The tindex for storing a union to a place without a box. There, 0 and UNION_BOX_MARKER are not
+// valid, but `tindex` is one of them if the value is undefined (or has a type that is not in the
+// union, and so is never read). Such a value may still be copied or boxed, so it needs any inbounds
+// tindex.
+static Value *inbounds_tindex(jl_codectx_t &ctx, Value *tindex)
+{
+    tindex = ctx.builder.CreateAnd(tindex, ConstantInt::get(getInt8Ty(ctx.builder.getContext()), ~UNION_BOX_MARKER));
+    return ctx.builder.CreateSelect(ctx.builder.CreateIsNull(tindex),
+            ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 0x01), tindex);
 }
 
 static void emit_varinfo_assign(jl_codectx_t &ctx, jl_varinfo_t &vi, jl_cgval_t rval_info, jl_value_t *l=NULL, bool allow_mismatch=false)
@@ -6154,12 +6181,14 @@ static void emit_varinfo_assign(jl_codectx_t &ctx, jl_varinfo_t &vi, jl_cgval_t 
         }
         else {
             assert(rval_info.isboxed || rval_info.constant);
-            tindex = compute_tindex_unboxed(ctx, rval_info, vi.value.typ);
+            tindex = compute_tindex_unboxed(ctx, rval_info, vi.value.typ, /*maybenull*/allow_mismatch);
             if (vi.boxroot)
                 tindex = ctx.builder.CreateOr(tindex, ConstantInt::get(getInt8Ty(ctx.builder.getContext()), UNION_BOX_MARKER));
             else
                 rval_info.TIndex = tindex;
         }
+        if (allow_mismatch && !vi.boxroot)
+            tindex = inbounds_tindex(ctx, tindex);
         ctx.builder.CreateStore(tindex, vi.pTIndex, vi.isVolatile);
     }
 
@@ -8513,6 +8542,8 @@ static jl_llvm_functions_t
     // First go through and collect all branch targets, so we know where to
     // split basic blocks.
     std::set<int> branch_targets; // 1-indexed, sorted
+    // 1-indexed, with only phi nodes and deleted statements (`nothing`) from here to `i`
+    size_t phis_start = 1;
     for (size_t i = 0; i < stmtslen; ++i) {
         jl_value_t *stmt = jl_array_ptr_ref(stmts, i);
         if (jl_is_gotoifnot(stmt)) {
@@ -8544,13 +8575,17 @@ static jl_llvm_functions_t
                 branch_targets.insert(i + 2);
         }
         else if (jl_is_phinode(stmt)) {
+            // An edge names the last statement of its block. If that block falls through,
+            // nothing else shows where the block of the phi node starts.
             jl_array_t *edges = (jl_array_t*)jl_fieldref_noalloc(stmt, 0);
             for (size_t j = 0; j < jl_array_nrows(edges); ++j) {
                 size_t edge = jl_array_data(edges, int32_t)[j];
-                if (edge == i)
-                    branch_targets.insert(i + 1);
+                if (phis_start <= edge + 1 && edge <= i)
+                    branch_targets.insert(edge + 1);
             }
         }
+        if (stmt != jl_nothing && !jl_is_phinode(stmt))
+            phis_start = i + 2;
     }
 
     // step 2. process var-info lists to see what vars need boxing
@@ -9906,7 +9941,7 @@ static jl_llvm_functions_t
                 if (val.typ == (jl_value_t*)jl_bottom_type) {
                     if (VN)
                         V = undef_value_for_type(VN->getType());
-                    RTindex = UndefValue::get(getInt8Ty(ctx.builder.getContext()));
+                    RTindex = ConstantInt::get(getInt8Ty(ctx.builder.getContext()), UNION_BOX_MARKER);
                 }
                 else if (jl_is_concrete_type(val.typ) || val.constant) {
                     size_t tindex = get_box_tindex((jl_datatype_t*)(val.constant ? jl_typeof(val.constant) : val.typ), phiType);
@@ -9955,6 +9990,8 @@ static jl_llvm_functions_t
                 }
                 if (VN)
                     VN->addIncoming(V, ctx.builder.GetInsertBlock());
+                else if (RTindex != val.TIndex)
+                    RTindex = inbounds_tindex(ctx, RTindex);
                 if (TindexN)
                     TindexN->addIncoming(RTindex, ctx.builder.GetInsertBlock());
             }
@@ -9986,15 +10023,10 @@ static jl_llvm_functions_t
                 continue;
             ctx.builder.SetInsertPoint(FromBB->getTerminator());
             // PHI is undef on this branch. But still may need to put a valid pointer in place.
-            Value *RTindex = TindexN ? UndefValue::get(getInt8Ty(ctx.builder.getContext())) : NULL;
-            if (VN) {
-                Value *undef = undef_value_for_type(VN->getType());
-                VN->addIncoming(undef, FromBB);
-                if (TindexN) // let the runtime / optimizer know this is unknown / boxed / null, so that it won't try to union_move / copy it later
-                    RTindex = ConstantInt::get(getInt8Ty(ctx.builder.getContext()), UNION_BOX_MARKER);
-            }
-            if (TindexN)
-                TindexN->addIncoming(RTindex, FromBB);
+            if (VN)
+                VN->addIncoming(undef_value_for_type(VN->getType()), FromBB);
+            if (TindexN) // UNION_BOX_MARKER lets the runtime / optimizer know this is unknown / boxed / null, so that it won't try to union_move / copy it later
+                TindexN->addIncoming(ConstantInt::get(getInt8Ty(ctx.builder.getContext()), VN ? UNION_BOX_MARKER : 0x01), FromBB);
             if (dest)
                 ctx.builder.CreateLifetimeStart(dest);
             for (size_t nr = 0; nr < roots.size(); nr++)
@@ -10074,20 +10106,33 @@ static jl_llvm_functions_t
 
     // link the dependent llvmcall modules, but switch their function's linkage to internal
     // so that they don't conflict when they show up in the execution engine.
-    Linker L(*jl_Module);
-    for (auto &Mod : ctx.llvmcall_modules) {
-        SmallVector<std::string, 1> Exports;
-        for (const auto &F: Mod->functions())
-            if (!F.isDeclaration())
-                Exports.push_back(F.getName().str());
-        bool error = L.linkInModule(std::move(Mod));
-        assert(!error && "linking llvmcall modules failed");
-        (void)error;
-        // local definitions may be gone (the linker drops those that nothing
-        // references) or unnamed, and those are internal already
-        for (auto FN: Exports)
-            if (Function *F = jl_Module->getFunction(FN))
-                F->setLinkage(GlobalVariable::InternalLinkage);
+    if (!ctx.llvmcall_modules.empty()) {
+        Linker L(*jl_Module);
+        for (auto &Entry : ctx.llvmcall_modules) {
+            SmallVector<std::string, 1> Exports;
+            for (const auto &F : Entry.M->functions())
+                if (!F.isDeclaration())
+                    Exports.push_back(F.getName().str());
+            bool error = L.linkInModule(std::move(Entry.M));
+            assert(!error && "linking llvmcall modules failed");
+            (void)error;
+            // local definitions may be gone (the linker drops those that nothing
+            // references) or unnamed, and those are internal already
+            for (auto FN : Exports)
+                if (Function *F = jl_Module->getFunction(FN))
+                    F->setLinkage(GlobalVariable::InternalLinkage);
+            for (size_t i = 0; i < Entry.globals.size(); ++i) {
+                if (!Entry.globals[i])
+                    continue;
+                GlobalVariable *GV = jl_Module->getNamedGlobal("llvmcall_jl_global_" + std::to_string(i));
+                if (!GV)
+                    continue;
+                Constant *Slot = cast<Constant>((Value *)Entry.globals[i]);
+                GV->replaceAllUsesWith(Slot);
+                GV->eraseFromParent();
+            }
+        }
+        ctx.llvmcall_modules.clear();
     }
 
     JL_GC_POP();

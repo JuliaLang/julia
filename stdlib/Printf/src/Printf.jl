@@ -507,10 +507,10 @@ function fmt(buf, pos, arg, spec::Spec{T}) where {T <: Floats}
                 siz = length(buf) - pos + 1
                 str = string(spec; modifier="R")
                 required_length = _snprintf(pointer(buf, pos), siz, str, x)
-                if required_length > siz
+                if required_length >= siz
                     required_length > __BIG_FLOAT_MAX__ &&
                         throw(ArgumentError("The given BigFloat requires $required_length bytes to be printed, which is more than the maximum of $__BIG_FLOAT_MAX__ bytes supported."))
-                    resize!(buf, required_length + 1)
+                    resize!(buf, pos + required_length)
                     required_length = _snprintf(pointer(buf, pos), required_length + 1, str, x)
                 end
                 required_length > 0 || throw(ArgumentError("The given BigFloat would produce less than the maximum allowed number of bytes $__BIG_FLOAT_MAX__, but still couldn't be printed fully for an unknown reason."))
@@ -877,7 +877,7 @@ function plength(f::Spec{T}, x) where {T <: Chars}
     return max(f.width, w) + (ncodeunits(c) - w)
 end
 
-plength(f::Spec{Pointer}, x) = max(f.width, 2 * sizeof(x) + 2)
+plength(f::Spec{Pointer}, x) = plength(ptrfmt(f, x), UInt64(x))
 
 function plength(f::Spec{T}, x) where {T <: Strings}
     str = string(x)

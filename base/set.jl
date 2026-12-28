@@ -927,14 +927,14 @@ function _replace!(new::Callable, res::AbstractArray, A::AbstractArray, count::I
                 @inbounds A[i] = y
             end
         else
-            for i in eachindex(A)
+            for i in eachindex(A, res)
                 @inbounds Ai = A[i]
                 y = new(Ai)
                 @inbounds res[i] = y
             end
         end
     else
-        for i in eachindex(A)
+        for i in eachindex(A, res)
             @inbounds Ai = A[i]
             if c < count
                 y = new(Ai)

@@ -157,6 +157,13 @@ timesofar("promotions")
         @check_bit_operation copyto!(b2, u1) T
     end
 
+    @testset "isassigned" begin
+        b = falses(2, 2, 2)
+        for I in ((2, 2, 2), (1, 1), (1, 3, 1), (1, 1, 3), (1, 1, 1, 1), (1, 1, 1, 2), (1, 1, typemin(Int) + 1))
+            @test isassigned(b, I...) == checkbounds(Bool, b, I...)
+        end
+    end
+
     @testset "copyto!" begin
         let b1 = trues(1)
             @test all(copyto!(b1, []))

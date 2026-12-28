@@ -665,6 +665,26 @@ let code = Any[
     @test Compiler.verify_ir(ir) === nothing
 end
 
+# Nodes attached after the last statement of a dead block are deleted with it, whether they were
+# inserted before or during the compaction
+for during_compaction in (false, true)
+    ir = make_ircode(Any[
+        # block 1
+        GotoIfNot(false, 3),
+        # block 2 (dead)
+        Expr(:call, println),
+        # block 3
+        ReturnNode(nothing),
+    ])
+    inst = NewInstruction(Expr(:call, print), Nothing)
+    during_compaction || insert_node!(ir, SSAValue(2), inst, #=attach_after=#true)
+    compact = Compiler.IncrementalCompact(ir, #=allow_cfg_transforms=#true)
+    during_compaction && insert_node!(compact, SSAValue(2), inst, #=attach_after=#true)
+    for _ in compact; end
+    ir = Compiler.finish(compact)
+    @test !any(iscall((ir, print)), ir.stmts.stmt)
+end
+
 # compact constant PiNode
 let code = Any[
         PiNode(0.0, Const(0.0))
@@ -942,3 +962,45 @@ function f62818(c)
 end
 @test only(Base.return_types(f62818, Tuple{Nothing})) === Nothing
 @test f62818(nothing) === nothing
+
+# A block that is only entered by falling through starts after the edge of its φ-node, which can
+# be before the φ-node: there may be deleted statements in between
+let code = Any[
+        # block 1
+        GotoIfNot(Argument(2), 3)
+        # block 2
+        ReturnNode(0)
+        # block 3
+        nothing
+        # block 4
+        nothing
+        PhiNode(Int32[3], Any[1])
+        ReturnNode(SSAValue(5))
+    ]
+    ssavaluetypes = Any[Any, Any, Nothing, Nothing, Int, Any]
+    ir = make_ircode(code; ssavaluetypes, slottypes=Any[Any,Bool])
+    @test [first(bb.stmts) for bb in ir.cfg.blocks] == [1, 2, 3, 4]
+    oc = Core.OpaqueClosure(ir)
+    @test oc(true) == 0
+    @test oc(false) == 1
+end
+# the optimizer deletes the φ-node of `a`, which comes before the one of `b`
+function deleted_phi_before_phi()
+    a = 1
+    b = 1
+    t = 0
+    while true
+        t = 10
+        while true
+            done = Ref(true)
+            done[] && break
+            t = a
+        end
+        a += 1
+        b += 1
+        done = Ref(true)
+        done[] && break
+    end
+    return b + t
+end
+@test deleted_phi_before_phi() == 12

@@ -1219,7 +1219,8 @@ end
 
 reverse(p::ProductIterator) = ProductIterator(Base.map(reverse, p.iterators))
 last(p::ProductIterator) = Base.map(last, p.iterators)
-intersect(a::ProductIterator, b::ProductIterator) = ProductIterator(intersect.(a.iterators, b.iterators))
+intersect(a::ProductIterator{<:NTuple{N,Any}}, b::ProductIterator{<:NTuple{N,Any}}) where {N} =
+    ProductIterator(intersect.(a.iterators, b.iterators))
 
 # flatten an iterator of iterators
 

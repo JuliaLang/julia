@@ -408,6 +408,44 @@ define ptr addrspace(10) @two_objref_fields_no_merge(ptr addrspace(10) %a, ptr a
 }
 ; CHECK-LABEL: }{{$}}
 
+; A memset that begins in a field without any other use still sets the fields behind it.
+; CHECK-LABEL: @memset_unused_field
+; CHECK-NOT: @julia.gc_alloc_obj
+; CHECK: call void @llvm.memset.p0.i64(ptr [[LAST:%.*]], i8 0, i64 8, i1 false)
+; CHECK: [[Y:%.*]] = load i64, ptr [[LAST]]
+; CHECK: add i64 {{.*}}, [[Y]]
+define i64 @memset_unused_field(ptr %ptls) {
+  %v = call noalias ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 24, ptr addrspace(10) @tag) #7
+  %first = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  store i64 1, ptr addrspace(11) %first, align 8
+  %unused = getelementptr inbounds i8, ptr addrspace(11) %first, i64 8
+  call void @llvm.memset.p11.i64(ptr addrspace(11) align 8 %unused, i8 0, i64 16, i1 false)
+  %last = getelementptr inbounds i8, ptr addrspace(11) %first, i64 16
+  %x = load i64, ptr addrspace(11) %first, align 8
+  %y = load i64, ptr addrspace(11) %last, align 8
+  %sum = add i64 %x, %y
+  ret i64 %sum
+}
+; CHECK-LABEL: }{{$}}
+
+; An object isn't split if a memset sets only a part of a reference.
+; CHECK-LABEL: @memset_partial_objref
+; CHECK: @julia.gc_alloc_obj
+; CHECK: call void @llvm.memset.p11.i64(ptr {{.*}}, i8 0, i64 12, i1 false)
+; CHECK: ret ptr
+define ptr addrspace(10) @memset_partial_objref(ptr %ptls, ptr addrspace(10) %a) {
+  %v = call noalias ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 24, ptr addrspace(10) @tag) #7
+  %first = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  %x = load i64, ptr addrspace(11) %first, align 8
+  %unused = getelementptr inbounds i8, ptr addrspace(11) %first, i64 8
+  %ref = getelementptr inbounds i8, ptr addrspace(11) %first, i64 16
+  store ptr addrspace(10) %a, ptr addrspace(11) %ref, align 8
+  call void @llvm.memset.p11.i64(ptr addrspace(11) align 8 %unused, i8 0, i64 12, i1 false)
+  %y = load ptr addrspace(10), ptr addrspace(11) %ref, align 8
+  ret ptr addrspace(10) %y
+}
+; CHECK-LABEL: }{{$}}
+
 ; An object whose fields are all references, read at an unknown offset, is moved to the
 ; stack whole. Its slots are cleared where it was allocated, every time, since the fields
 ; it leaves undefined are otherwise only cleared when the GC lowers the allocation.

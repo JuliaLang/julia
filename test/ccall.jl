@@ -2067,3 +2067,15 @@ Base.@ccallable ccallable_default_name()::Cint = Cint(7)
 @test_throws Base.Compiler.CCallableConflict Base.Compiler.enqueue_specializations!(
     false, Any[only(methods(l)), only(methods(ccallable_default_name))], Any[])
 end
+
+for (T, f) in ((Signed, identity), (Unsigned, ~)) # both methods are defined from the same lowered `CodeInfo`
+    global loop_cfunction_callee = f
+    global loop_cfunction(x::S) where {S<:T} =
+        ccall(@cfunction(loop_cfunction_callee, Ref{S}, (Ref{S},)), Ref{S}, (Ref{S},), x)
+    global loop_cfunction_opaque(x::T) =
+        (Base.Experimental.@opaque y -> ccall(@cfunction(loop_cfunction_callee, Int, (Int,)), Int, (Int,), y))(x)
+end
+@testset "cfunction in methods with the same lowered code" begin
+    @test (loop_cfunction(1), loop_cfunction(0x01)) === (1, ~0x01)
+    @test (loop_cfunction_opaque(1), loop_cfunction_opaque(0x01)) === (1, ~1)
+end

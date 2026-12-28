@@ -79,6 +79,16 @@ AllocUseInfo::getField(uint32_t offset, uint32_t size, Type *elty)
     return *memops.emplace(new_offset, std::move(field)).first;
 }
 
+bool AllocUseInfo::hasPartialMemset(uint32_t offset, uint32_t size) const
+{
+    for (auto [start, len] : memsets) {
+        if (start < offset + size && start + len > offset &&
+            (start > offset || start + len < offset + size))
+            return true;
+    }
+    return false;
+}
+
 bool AllocUseInfo::addMemOp(Instruction *inst, unsigned opno, uint32_t offset,
                                        Type *elty, bool isload, bool isstore, const DataLayout &DL)
 {
@@ -227,6 +237,10 @@ void jl_alloc::runEscapeAnalysis(llvm::CallInst *I, EscapeAnalysisRequiredArgs r
                              UINT32_MAX - cur.offset)) {
                             LLVM_DEBUG(dbgs() << "Memset inst has unknown offset\n");
                             required.use_info.hasunknownmem = true;
+                        }
+                        else {
+                            uint32_t size = cast<ConstantInt>(call->getArgOperand(2))->getLimitedValue();
+                            required.use_info.memsets.push_back({cur.offset, size});
                         }
                         return true;
                     }

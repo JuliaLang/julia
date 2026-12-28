@@ -635,9 +635,10 @@ function lift_comparison_leaves!(@specialize(tfunc),
     (lifted_val, nest) = perform_lifting!(compact,
         visited_philikes, cmp, Bool, lifted_leaves::LiftedLeaves, val, nothing)
 
-    compact[idx] = (lifted_val::LiftedValue).val
-
+    # In a loop, the comparison can be a value of the φ-node, so replace it last
     finish_phi_nest!(compact, nest)
+
+    compact[idx] = (lifted_val::LiftedValue).val
 end
 
 struct IfElseCall
@@ -1730,7 +1731,7 @@ function try_resolve_finalizer!(ir::IRCode, alloc_idx::Int, finalizer_idx::Int, 
     loc = insert_idx === nothing ? first(ir.cfg.blocks[insert_bb].stmts) : insert_idx::Int
     attach_after = insert_idx !== nothing
 
-    finalizer_stmt = ir[SSAValue(finalizer_idx)][:stmt]
+    finalizer_stmt = ir[SSAValue(finalizer_idx)][:stmt]::Expr
     argexprs = Any[finalizer_stmt.args[2], finalizer_stmt.args[3]]
     flag = info isa FinalizerInfo ? flags_for_effects(info.effects) : IR_FLAG_NULL
     if length(finalizer_stmt.args) >= 4
@@ -2264,7 +2265,24 @@ end
 function is_legal_bb_drop(ir::IRCode, bbidx::Int, bb::BasicBlock)
     # For the time being, don't drop the first bb, because it has special predecessor semantics.
     bbidx == 1 && return false
+    # The same holds for a catch block. Without it, the `:enter` would lead straight to the
+    # successor, whose φ nodes can't take a value from there, only `PhiCNode`s can.
+    0 in bb.preds && return false
     return true
+end
+
+# Delete the branch at `ssa`, both ways of which lead to the next block. This keeps the error that
+# it throws if the condition is not a `Bool`.
+function delete_noop_branch!(ir::IRCode, ssa::SSAValue)
+    inst = ir[ssa]
+    (; cond) = inst[:stmt]::GotoIfNot
+    if widenconst(argextype(cond, ir)) <: Bool
+        ir[ssa] = nothing
+    else
+        inst[:stmt] = Expr(:call, GlobalRef(Core, :typeassert), cond, GlobalRef(Core, :Bool))
+        inst[:type] = Bool
+    end
+    return nothing
 end
 
 function legalize_bb_drop_pred!(ir::IRCode, bb::BasicBlock, bbidx::Int, bbs::Vector{BasicBlock}, dropped_bbs::Vector{Int})
@@ -2287,7 +2305,7 @@ function legalize_bb_drop_pred!(ir::IRCode, bb::BasicBlock, bbidx::Int, bbs::Vec
                 return false
             end
         end
-        ir[last_fallthrough_term_ssa] = nothing
+        delete_noop_branch!(ir, last_fallthrough_term_ssa)
         kill_edge!(bbs, last_fallthrough, terminator.dest)
     elseif isa(terminator, GotoNode)
         return true
@@ -2314,6 +2332,18 @@ function ascend_eliminated_preds(bbs::Vector{BasicBlock}, pred::Int)
         pred = bbs[pred].preds[1]
     end
     return pred
+end
+
+# Collect the blocks that lead to `bb` once the blocks in `dropped_bbs` are gone
+function undropped_preds!(preds::Vector{Int}, bbs::Vector{BasicBlock}, dropped_bbs::Vector{Int}, bb::Int)
+    if isempty(searchsorted(dropped_bbs, bb))
+        push!(preds, ascend_eliminated_preds(bbs, bb))
+    else
+        for pred in bbs[bb].preds
+            undropped_preds!(preds, bbs, dropped_bbs, pred)
+        end
+    end
+    return preds
 end
 
 # Compute (renamed) successors and predecessors given (renamed) block
@@ -2386,6 +2416,13 @@ function cfg_simplify!(ir::IRCode)
                     merged_succ[idx] = succ
                 end
             elseif merge_into[idx] == 0 && is_bb_empty(ir, bb) && is_legal_bb_drop(ir, idx, bb)
+                # A cycle of empty blocks is an endless loop. Keep one of its blocks.
+                target = succ
+                while target != idx && !isempty(searchsorted(dropped_bbs, target))
+                    target = bbs[target].succs[1]
+                end
+                target == idx && continue
+
                 # If this BB is empty, we can still merge it as long as none of our successor's phi nodes
                 # reference our predecessors.
                 #
@@ -2398,15 +2435,20 @@ function cfg_simplify!(ir::IRCode)
                 # where we rely on the empty basic block to disambiguate the ϕ-node's value
 
                 found_interference = false
-                preds = Int[ascend_eliminated_preds(bbs, pred) for pred in bb.preds]
-                for idx in bbs[succ].stmts
+                preds = Int[]
+                edge_preds = Int[]
+                for idx in bbs[target].stmts
                     stmt = ir[SSAValue(idx)][:stmt]
-                    stmt === nothing && continue
-                    isa(stmt, PhiNode) || break
+                    is_valid_phiblock_stmt(stmt) || break
+                    isa(stmt, PhiNode) || continue
+                    if isempty(preds) # collecting them can be slow, so only do it for a φ-node
+                        for pred in bb.preds
+                            undropped_preds!(preds, bbs, dropped_bbs, pred)
+                        end
+                    end
                     for edge in stmt.edges
-                        edge = ascend_eliminated_preds(bbs, Int(edge))
-                        for pred in preds
-                            if pred == edge
+                        for edge in undropped_preds!(empty!(edge_preds), bbs, dropped_bbs, Int(edge))
+                            if edge in preds
                                 found_interference = true
                                 @goto done
                             end
@@ -2601,11 +2643,11 @@ function cfg_simplify!(ir::IRCode)
         @assert length(new_bb.succs) <= 2
         length(new_bb.succs) <= 1 && continue
         if new_bb.succs[1] == new_bb.succs[2]
-            old_bb2 = findfirst(x::Int->x==bbidx, bb_rename_pred)::Int
-            terminator = ir[SSAValue(last(bbs[old_bb2].stmts))]
-            @assert terminator[:stmt] isa GotoIfNot
-            # N.B.: The dest will be renamed in process_node! below
-            terminator[:stmt] = GotoNode(terminator[:stmt].dest::Int)
+            # The last of the merged blocks. Blocks that were dropped have the same number in `bb_rename_pred`
+            old_bb2 = follow_map(merged_succ, result_bbs[bbidx])
+            # One of the two ways falls through, so no `GotoNode` is needed
+            @assert new_bb.succs[1] == bbidx + 1
+            delete_noop_branch!(ir, SSAValue(last(bbs[old_bb2].stmts)))
             pop!(new_bb.succs)
             new_succ = cresult_bbs[new_bb.succs[1]]
             for (i, nsp) in enumerate(new_succ.preds)

@@ -107,6 +107,11 @@ static jl_opaque_closure_t *new_opaque_closure(jl_tupletype_t *argt, jl_value_t 
                 (jl_fptr_args_t)jl_fptr_const_opaque_closure_typeerror;
             captures = ci->rettype_const;
         }
+        if (!(specsigflags & JL_CI_FLAGS_SPECPTR_SPECIALIZED)) {
+            // Compiled callers pass the arguments of `specptr` with the specialized signature,
+            // but this code does not use it, for example because all arguments are boxed.
+            specptr = NULL; // this will force codegen of the unspecialized version
+        }
     }
 
     jl_value_t *oc_type JL_ALWAYS_LEAFTYPE = jl_apply_type2((jl_value_t*)jl_opaque_closure_type, (jl_value_t*)argt, selected_rt);
@@ -121,7 +126,10 @@ static jl_opaque_closure_t *new_opaque_closure(jl_tupletype_t *argt, jl_value_t 
             jl_emit_codeinst_to_jit(ci, NULL); // confusing this actually calls jl_emit_oc_wrapper and never actually compiles ci (which would be impossible since it cannot have source)
             jl_compile_codeinst(ci);
         }
-        specptr = jl_atomic_load_relaxed(&ci->specptr.fptr);
+        // another thread may still be compiling the wrapper, so wait until its `specptr` is available
+        uint8_t wrapper_flags;
+        jl_callptr_t wrapper_invoke;
+        jl_read_codeinst_invoke(ci, &wrapper_flags, &wrapper_invoke, &specptr, 1);
     }
     jl_opaque_closure_t *oc = (jl_opaque_closure_t*)jl_gc_alloc(ct->ptls, sizeof(jl_opaque_closure_t), oc_type);
     oc->source = source;

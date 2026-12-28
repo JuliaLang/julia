@@ -1851,6 +1851,16 @@ let src = code_typed1((AtomicMemoryRef{Int},)) do a
     end
     @test count(isinvokemodify(:+), src.code) == 1
 end
+# irinterp must accept an `:invoke_modify` with a constant argument
+Base.@assume_effects :foldable function irinterp_invoke_modify(x, y)
+    a = Atomic{Int}(x)
+    @atomic a.x += y
+    return @atomic a.x
+end
+let f = x -> irinterp_invoke_modify(x, 3)
+    @test count(isinvokemodify(:+), code_typed1(f, (Int,)).code) == 1
+    @test f(4) == 7
+end
 
 # apply `ssa_inlining_pass` multiple times
 func_mul_int(a::Int, b::Int) = Core.Intrinsics.mul_int(a, b)

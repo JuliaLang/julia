@@ -4624,6 +4624,69 @@ let x = Tuple{Int,Any}[
     @test map(x->x[1] == 0 ? 0 : Compiler.get_enter_idx(handlers[x[1]]), handler_at) == first.(x)
 end
 
+# Every way to get to a statement has to lead to the same handler and exception
+for code in Vector{Any}[
+        # by a goto that leaves the `try` without a :leave
+        [EnterNode(3), Core.GotoNode(1), Core.ReturnNode(1)],
+        # by a gotoifnot that leaves the `catch` block without a :pop_exception
+        [EnterNode(4), Expr(:leave, Core.SSAValue(1)), Core.ReturnNode(1),
+         Core.GotoIfNot(Core.SlotNumber(2), 3), Core.ReturnNode(1)],
+        # into a catch block, and into a try block
+        [Core.GotoIfNot(Core.SlotNumber(2), 4), EnterNode(4), Core.ReturnNode(), Core.ReturnNode(1)],
+        [Core.GotoIfNot(Core.SlotNumber(2), 3), EnterNode(4), Core.ReturnNode(), Core.ReturnNode(1)],
+    ]
+    @test_throws "unbalanced try/catch" Compiler.compute_trycatch(code)
+end
+
+# A block can end with a call that throws, without any successors. Block 2 doesn't lead to the
+# `:leave` that follows it.
+let ir = make_ircode(Any[
+        #= 1=# Core.GotoIfNot(Core.Argument(2), 5),
+        #= 2=# Expr(:call, GlobalRef(Core, :throw), 1),
+        #= 3=# Expr(:leave, Core.SSAValue(5)),
+        #= 4=# Core.ReturnNode(1),
+        #= 5=# EnterNode(7),
+        #= 6=# Core.GotoNode(3),
+        #= 7=# Expr(:pop_exception, Core.SSAValue(5)),
+        #= 8=# Core.ReturnNode(2)
+    ]; verify=false)
+    ir.stmts[2][:type] = Union{}
+    Compiler.kill_edge!(ir.cfg.blocks, 2, 3)
+    Compiler.verify_ir(ir)
+    (;handler_at) = Compiler.compute_trycatch(ir)
+    @test handler_at == [(0, 0), (0, 0), (1, 0), (0, 0), (0, 0), (1, 0), (0, 1), (0, 0)]
+end
+
+# With `@goto`, the code of a `try` can precede the code that leads to its `:enter`. The outer
+# `catch` block has to see what is assigned after the inner `try`.
+function assign_after_nested_try(stop)
+    x = 1
+    try
+        @goto check
+        @label work
+        try; yield(); catch; end
+        x = "new"
+        error()
+        @label check
+        yield()
+        stop && return nothing
+        @goto work
+    catch
+        return x
+    end
+end
+@test Base.infer_return_type(assign_after_nested_try, (Bool,)) === Union{Nothing,Int,String}
+@test assign_after_nested_try(false) == "new"
+# a `try` in dead code
+@test Base.infer_return_type((Int,)) do x
+    try
+        return x
+        try; yield(); finally; yield(); end
+    catch
+        return 0
+    end
+end === Int
+
 @test only(Base.return_types((Bool,)) do y
         x = 1
         try
@@ -5066,6 +5129,9 @@ let ⊑ = Compiler.partialorder(Compiler.fallback_lattice)
         @test c ⋢ t1 && t1 ⋢ c && c ⊑ t2 && t2 ⋢ c
         t3 = PartialStruct(𝕃, Partial4, Union{Nothing,Bool}[false,false,nothing], Any[Const(1), Const("x"), Float64])
         @test c ⋢ t3 && t3 ⋢ c
+        # `t3` doesn't say that the `Float64` field is defined. If the merge did, inference of a loop
+        # might never end.
+        @test t3 ⊑ t3 ⊔ c
     end
 
     let c = Const(Ref{Any}(1))
@@ -5095,6 +5161,8 @@ let ⊑ = Compiler.partialorder(Compiler.fallback_lattice)
         c = a ⊔ b
         @test c isa PartialStruct && Compiler.n_initialized(c) == 1
     end
+    # nothing is known about the writable field, so there is no need for a `PartialStruct`
+    @test Const(Ref{Any}(1)) ⊔ Const(Ref{Any}(2)) === Base.RefValue{Any}
 end
 
 # strict undef information of `PartialStruct`
@@ -5114,6 +5182,36 @@ end == Val{true}
     Val(isdefined(StrictUndefXY1(42,nothing), :y))
 end == Val{true}
 
+# a field that isn't stored inline can be undefined, even if its type contains no references
+struct StrictUndefSelfRef{N} # not stored inline since it refers to itself
+    x::Int
+    y::NTuple{N,StrictUndefSelfRef{0}}
+end
+struct StrictUndefBoxed{Y}
+    x
+    y::Y
+    StrictUndefBoxed{Y}(x) where Y = new{Y}(x)
+end
+isdefined_strict_undef(::Type{Y}, x) where Y = Val(isdefined(StrictUndefBoxed{Y}(x), :y))
+getfield_strict_undef(::Type{Y}, x) where Y = StrictUndefBoxed{Y}(x).y
+for Y in (Base.RefValue{Int}, BigInt, StrictUndefSelfRef{0})
+    @test Base.datatype_pointerfree(Y) && !Base.allocatedinline(Y)
+    @test Base.infer_return_type(isdefined_strict_undef, (Type{Y},Int)) >: Val{false}
+    @test !Compiler.is_nothrow(Base.infer_effects(getfield_strict_undef, (Type{Y},Int)))
+    @test isdefined_strict_undef(Y, 42) === Val(false)
+    @test (try; getfield_strict_undef(Y, 42); catch; :caught; end) === :caught
+end
+mutable struct StrictUndefLazy
+    const f
+    value::BigInt
+    StrictUndefLazy(f) = new(f)
+end
+function make_strict_undef_lazy(f)
+    l = StrictUndefLazy(f)
+    return isdefined(l, :value) ? l.value : (l.value = f())
+end
+@test make_strict_undef_lazy(() -> big(42)) == 42
+
 mutable struct StrictUndefXY2{X,Y}
     const x::X
     y::Y
@@ -5126,6 +5224,21 @@ end == Val{false}
 @test Base.infer_return_type() do
     Val(isdefined(StrictUndefXY2{Bool}(42), :y))
 end == Val{true}
+# `isdefined` on a variable whose field is never defined
+@test Base.infer_return_type() do
+    xy = StrictUndefXY2{Union{}}(42)
+    Val(isdefined(xy, :y))
+end == Val{false}
+struct StrictUndefXY3
+    x
+    y
+    StrictUndefXY3(x) = new(x)
+end
+const strict_undef_xy3 = (StrictUndefXY3(1), StrictUndefXY3(2))
+@test Base.infer_return_type((Bool,)) do b
+    xy = b ? strict_undef_xy3[1] : strict_undef_xy3[2]
+    Val(isdefined(xy, :y))
+end == Val{false}
 let rt = Base.infer_return_type((Bool,)) do b
         xy = StrictUndefXY2{Any}(42)
         if b
@@ -5134,6 +5247,26 @@ let rt = Base.infer_return_type((Bool,)) do b
         Val(isdefined(xy, :y))
     end
     @test rt >: Val{false} && rt >: Val{true}
+end
+
+# whether a writable field of a constant is defined can change after inference
+mutable struct StrictUndefConst
+    x # always set by the constructor
+    const y
+    z
+    w::Union{}
+    StrictUndefConst(x) = new(x)
+end
+let 𝕃 = Compiler.fallback_lattice, ⊔ = Compiler.join(𝕃)
+    a, b = Const(StrictUndefConst(1)), Const(StrictUndefConst(2))
+    undefs = [false, true, nothing, true]
+    @test (a ⊔ b).undefs == undefs
+    a.val.z = b.val.z = 1
+    @test (a ⊔ b).undefs == undefs
+    # an object for which `z` is known to be defined
+    c = PartialStruct(𝕃, StrictUndefConst, Union{Nothing,Bool}[false, true, false, true],
+        Any[Any, Union{}, Any, Union{}])
+    @test (a ⊔ c).undefs == undefs
 end
 
 # Test that a function-wise `@max_methods` works as expected
@@ -6814,6 +6947,24 @@ end
 @test Base.infer_return_type() do
     Val(concrete_eval_eligible_if_false(42., 5, false) == 5sin(42.))
 end == Val{true}
+
+# irinterp removes one of the two entries of a loop that contains a `catch` block
+@noinline irinterp_loop_op(n::Int) = n > 100 ? throw(DomainError(n)) : n - 1
+Base.@assume_effects :terminates_locally @inline function irinterp_two_entry_loop(b::Bool, n::Int)
+    b && @goto body
+    @goto check
+    @label body
+    try
+        n = irinterp_loop_op(n)
+    catch
+        n = 3
+    end
+    @label check
+    n -= 1
+    n > 0 && @goto body
+    return n
+end
+@test Base.infer_return_type(n -> irinterp_two_entry_loop(false, n), (Int,)) === Int
 
 # irinterp must keep splats precise after the optimizer turns them into `Core.svec` calls
 const SPLAT_SVEC_NAMES = ntuple(i -> Symbol(:a, i), 33)

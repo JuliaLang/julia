@@ -524,6 +524,8 @@ end
 # intersection
 @test intersect(product(1:3, 4:6), product(2:4, 3:5)) == Iterators.ProductIterator((2:3, 4:5))
 @test intersect(product(1:3, [4 5 ; 6 7]), product(2:4, [7 6 ; 5 4])).iterators == (2:3, [4, 6, 5, 7])
+@test isempty(intersect(product(1:3), product(1:2, 1:2)))
+@test isempty(intersect(product(1:3, 1:2), product(1:3, 1:2, 1:2)))
 
 # flatten
 # -------

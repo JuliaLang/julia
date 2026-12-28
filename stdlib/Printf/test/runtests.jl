@@ -22,6 +22,14 @@ using Test, Printf
     #40318
     @test @sprintf("%p", 0xfffffffffffe0000) == "0xfffffffffffe0000"
 
+    # the sign flags and the minimum number of digits need room in the buffer
+    @test @sprintf("%+p", 0xfffffffffffe1234) == "+0xfffffffffffe1234"
+    @test @sprintf("% p", 0xfffffffffffe1234) == " 0xfffffffffffe1234"
+    @test @sprintf("%+p", 0xfffe1234) == "+0xfffe1234"
+    @test @sprintf("%p", 0x12) == "0x00000012"
+    @test @sprintf("%p", 0x1234) == "0x00001234"
+    @test @sprintf("%-12p|", true) == "0x00000001  |"
+
 end
 
 @testset "%a" begin
@@ -460,6 +468,11 @@ end
 
     # Check that Printf does not attempt to output more than 8KiB worth of digits
     @test_throws ArgumentError Printf.@sprintf("%f", parse(BigFloat, "1e99999"))
+
+    # Check BigFloat buffer resizing at exact capacity and with preceding output (#64204, #64185)
+    @test Printf.@sprintf("%320f", big"2.0") == " "^312 * "2.000000"
+    @test Printf.@sprintf("%s%320f", "a"^100, big"2.0") == "a"^100 * " "^312 * "2.000000"
+    @test Printf.@sprintf("%s%f", "a"^100, big"1e400") == "a"^100 * Printf.@sprintf("%f", big"1e400")
 
     # Check bug with precision > length of string
     @test Printf.@sprintf("%4.2s", "a") == "   a"

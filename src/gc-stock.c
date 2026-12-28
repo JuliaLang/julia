@@ -901,6 +901,8 @@ static void gc_sweep_page(gc_page_profiler_serializer_t *s, jl_gc_pool_t *p, jl_
     {   // scope to avoid clang goto errors
         int has_marked = 0;
         int has_young = 0;
+        // The quick sweep after a full one finds the pages with dead cells by their `prev_nold`.
+        const int revisit_promoted = !current_sweep_full && jl_gc_conservative_gc_support_enabled();
         int16_t prev_nold = 0;
         int pg_nfree = 0;
         jl_taggedvalue_t *fl = NULL;
@@ -934,6 +936,9 @@ static void gc_sweep_page(gc_page_profiler_serializer_t *s, jl_gc_pool_t *p, jl_
             else { // marked young or old
                 if (current_sweep_full || bits == GC_MARKED) { // old enough
                     bits = v->bits.gc = GC_OLD; // promote
+                    // The next quick sweep must free this cell if it is dead by then. A conservative
+                    // scan could find it later, when the objects it references are already freed.
+                    has_young |= revisit_promoted;
                 }
                 prev_nold++;
                 has_marked |= gc_marked(bits);
