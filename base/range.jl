@@ -73,6 +73,11 @@ Since `:2 isa Int`, it does *not* create a range in indexing: `v[:2] == v[2] != 
 # (:)(start::A, step, stop::C) where {A<:Real,C<:Real}
 function _colon(start::T, step, stop::T) where T
     T′ = typeof(start+zero(step))
+    if step isa AbstractFloat
+        # `StepRange` would throw too, but the caller never asked for one
+        throw(ArgumentError(LazyString("cannot construct range from start::", typeof(start),
+            ", step::", typeof(step), " and stop::", typeof(stop))))
+    end
     StepRange(convert(T′,start), step, convert(T′,stop))
 end
 
