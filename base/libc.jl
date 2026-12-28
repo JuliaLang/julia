@@ -161,17 +161,15 @@ flush_cstdio() = ccall(:jl_flush_cstdio, Cvoid, ())
 
 ## time-related functions ##
 
-# TODO: check for usleep errors?
+# Block the thread for `ns` nanoseconds. A signal can end this early.
 if Sys.isunix()
-    systemsleep(s::Real) = ccall(:usleep, Int32, (UInt32,), round(UInt32, s*1e6))
+    _systemsleep(ns::UInt64) = ccall(:usleep, Int32, (UInt32,), cld(ns, 1_000))
 elseif Sys.iswindows()
-    function systemsleep(s::Real)
-        ccall(:Sleep, stdcall, Cvoid, (UInt32,), round(UInt32, s * 1e3))
-        return Int32(0)
-    end
+    _systemsleep(ns::UInt64) = ccall(:Sleep, stdcall, Cvoid, (UInt32,), cld(ns, 1_000_000))
 else
     error("systemsleep undefined for this OS")
 end
+
 """
     systemsleep(s::Real)
 
@@ -179,9 +177,26 @@ Suspends execution for `s` seconds.
 This function does not yield to Julia's scheduler and therefore blocks
 the Julia thread that it is running on for the duration of the sleep time.
 
+A cancellation of the scoped token (see [`Base.CANCEL_TOKEN`](@ref)), for example by `^C`,
+ends the sleep within about 0.1 seconds by throwing a [`Base.CancellationRequest`](@ref).
+
 See also [`sleep`](@ref).
 """
-systemsleep
+function systemsleep(s::Real)
+    ns = round(UInt64, s * 1e9)
+    start = time_ns()
+    elapsed = UInt64(0)
+    while true
+        # A cancellation does not end a foreign call, so look for one every 0.1 seconds.
+        # `^C` also needs the safepoint: it is delivered only after a garbage collection that
+        # has started, which waits for this thread.
+        GC.safepoint()
+        Base.checkcancel(Base.default_cancel_source())
+        _systemsleep(min(ns - elapsed, UInt64(100_000_000)))
+        elapsed = time_ns() - start
+        elapsed < ns || return Int32(0)
+    end
+end
 
 struct TimeVal
    sec::Int64
