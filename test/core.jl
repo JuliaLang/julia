@@ -4330,6 +4330,12 @@ end
 @test_throws TypeError Union{Int, 1}
 
 @test_throws ErrorException Vararg{Any,-2}
+# issue #56791: the length of a `Vararg` cannot be a `Union`
+@test_throws TypeError(:Vararg, "count", Int, Union{Int,Char}) Vararg{Int,Union{Int,Char}}
+@test_throws TypeError(:Vararg, "count", Int, Union{Int,Char}) NTuple{Union{Int,Char},Int}
+@test_throws TypeError Vararg{Int,Union{T,S}} where {T,S}
+@test_throws TypeError Tuple{Vararg{Int,Union{T,S}}} where {T,S}
+@test_throws TypeError Vararg{Int,Union{Vector{T},Int} where T}
 # Disabled due to #39698, see src/jltypes.c
 #@test_throws ErrorException Vararg{Int, N} where N<:T where T
 #@test_throws ErrorException Vararg{Int, N} where N<:Integer
@@ -4338,7 +4344,7 @@ end
 mutable struct FooNTuple{N}
     z::Tuple{Integer, Vararg{Int, N}}
 end
-for i in (-1, typemin(Int), 0x01)
+for i in (-1, typemin(Int), 0x01, Union{Int,Char})
     T = FooNTuple{i}
     @test T.parameters[1] == i
     @test fieldtypes(T) == (Union{},)
