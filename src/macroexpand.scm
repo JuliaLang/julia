@@ -580,10 +580,15 @@
            ((using import export meta line inbounds boundscheck loopinfo inline noinline purity) (map unescape e))
            ((macrocall) e) ; invalid syntax anyways, so just act like it's quoted.
            ((symboliclabel) e)
-           ((symbolicgoto) e)
+           ((symbolicgoto continue) e)
            ((symbolicblock)
             ;; recursively expand the body of a symbolic block
             `(symbolicblock ,(cadr e) ,(resolve-expansion-vars- (caddr e) env m lno parent-scope inarg)))
+           ((break)
+            ;; (break), (break label) or (break label value)
+            (if (length> e 2)
+                `(break ,(cadr e) ,(resolve-expansion-vars-with-new-env (caddr e) env m lno parent-scope inarg))
+                e))
            ((struct)
             `(struct ,(cadr e) ,(resolve-expansion-vars- (caddr e) env m lno parent-scope inarg)
                      ,(map (lambda (x)
@@ -820,6 +825,15 @@
        (or (eq? s 'loop-exit)
            (eq? s 'loop-cont))))
 
+;; rename the label of a `break` or `continue`, which may be escaped
+(define (rename-exit-label s relabels parent-scope)
+  (cond ((and (pair? s) (eq? (car s) 'escape))
+         (if (null? parent-scope)
+             (rename-exit-label (cadr s) relabels parent-scope)
+             (apply rename-exit-label (cadr s) parent-scope)))
+        ((or (null? parent-scope) (not (symbol? s))) s)
+        (else (get relabels s s))))
+
 (define (rename-symbolic-labels- e relabels parent-scope)
   (cond
    ((or (not (pair? e)) (quoted? e)) e)
@@ -845,23 +859,14 @@
           `(symbolicblock ,s ,(rename-symbolic-labels- (caddr e) relabels parent-scope))
           (let* ((havelabel (if (or (null? parent-scope) (not (symbol? s))) s (get relabels s #f)))
                  (newlabel (if havelabel havelabel (named-gensy s))))
-            (if (not havelabel) (put! relabels s newlabel))
+            (if (not havelabel)
+                (begin (put! relabels s newlabel)
+                       ;; `continue s` leaves the block `s#cont` in a loop
+                       (put! relabels (symbol (string s "#cont")) (symbol (string newlabel "#cont")))))
             `(symbolicblock ,newlabel ,(rename-symbolic-labels- (caddr e) relabels parent-scope))))))
-   ((and (eq? (car e) 'break) (pair? (cdr e)) (symbol? (cadr e)))
-    ;; rename break label if it exists in relabels
-    ;; Skip renaming for default-scope labels (`_`, `_#cont`)
-    (let* ((s (cadr e))
-           (newlabel (if (or (null? parent-scope) (default-scope-label? s)) s (get relabels s s))))
-      (if (length> e 2)
-          ;; break label val
-          `(break ,newlabel ,(rename-symbolic-labels- (caddr e) relabels parent-scope))
-          ;; break label
-          `(break ,newlabel))))
-   ((and (eq? (car e) 'continue) (pair? (cdr e)) (symbol? (cadr e)))
-    ;; rename continue label if it exists in relabels
-    (let* ((s (cadr e))
-           (newlabel (if (null? parent-scope) s (get relabels s s))))
-      `(continue ,newlabel)))
+   ((and (memq (car e) '(break continue)) (pair? (cdr e)))
+    `(,(car e) ,(rename-exit-label (cadr e) relabels parent-scope)
+      ,@(map (lambda (x) (rename-symbolic-labels- x relabels parent-scope)) (cddr e))))
    (else
     (cons (car e)
           (map (lambda (x) (rename-symbolic-labels- x relabels parent-scope))
