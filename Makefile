@@ -509,6 +509,10 @@ endif
 	-rm -f $(DESTDIR)$(datarootdir)/julia/stdlib/$(VERSDIR)/*/build-compiled
 	-rm -f $(DESTDIR)$(datarootdir)/julia/stdlib/$(VERSDIR)/*/build-checked
 	-rm -rf $(DESTDIR)$(datarootdir)/julia/cache
+	# Remove what only concerns the source repositories (.github, .ci, .gitignore and so on), but
+	# not `.pkg`, which Pkg reads, nor hidden files further down, which can be test data
+	-rm -f $(foreach dir,base test Compiler JuliaLowering JuliaSyntax,$(DESTDIR)$(datarootdir)/julia/$(dir)/.gitignore)
+	-find $(DESTDIR)$(datarootdir)/julia/stdlib/$(VERSDIR) -mindepth 2 -maxdepth 2 -name '.*' ! -name .pkg -exec rm -rf '{}' +
 	find $(DESTDIR)$(datarootdir)/julia/stdlib -type f ! -perm -0111 -exec chmod a-w '{}' +
 	# Copy in beautiful new man page
 	$(INSTALL_F) $(build_man1dir)/julia.1 $(DESTDIR)$(man1dir)/
