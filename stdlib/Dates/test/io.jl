@@ -479,6 +479,22 @@ end
     @test Dates.parse_components(str, Dates.DateFormat(escaped_format)) == parsed
 end
 
+# A backslash that is itself escaped does not escape the format code after it
+@testset "Issue #31248" begin
+    d = Dates.Date(2019, 3, 4)
+    @test Dates.format(d, raw"yyyy\\yyyy-mm") == raw"2019\2019-03"
+    for (f, str) in ((raw"yyyy\\mm\\dd", raw"2019\03\04"),
+                     (raw"\\yyyy-mm-dd", raw"\2019-03-04"),
+                     (raw"yyyy\\\\mm-dd", raw"2019\\03-04"),
+                     # an odd number of backslashes still escapes the code
+                     (raw"yyyy\mm-dd", raw"2019m3-04"),
+                     (raw"yyyy\\\mm-dd", raw"2019\m3-04"))
+        @test Dates.format(d, f) == str
+        @test Dates.format(d, Dates.DateFormat(f)) == str
+        @test Dates.Date(str, f) == d
+    end
+end
+
 @testset "Issue 10817" begin
     @test Dates.Date("Apr 01 2014", "uuu dd yyyy") == Dates.Date(2014, 4, 1)
     @test_throws ArgumentError Dates.Date("Apr 01 xx 2014", "uuu dd zz yyyy")

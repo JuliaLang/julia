@@ -387,7 +387,9 @@ const CONVERSION_TRANSLATIONS = IdDict{Type, Any}(
 # threads simultaneously modify `CONVERSION_SPECIFIERS` and construct `DateFormat`s).
 function compute_dateformat_regex(conversion_specifiers)
     letters = String(collect(keys(conversion_specifiers)))
-    return Regex("(?<!\\\\)([\\Q$letters\\E])\\1*")
+    # Two backslashes stand for a literal one, so a code is escaped only if an odd number of
+    # them precedes it. `\K` keeps the escaped backslashes out of the match.
+    return Regex(raw"(?<!\\)(?:\\\\)*\K([\Q" * letters * raw"\E])\1*")
 end
 const DATEFORMAT_REGEX_LOCK = ReentrantLock()
 const DATEFORMAT_REGEX_HASH = Ref(hash(keys(CONVERSION_SPECIFIERS)))
@@ -429,7 +431,8 @@ For example a `dt` string of "1996-01-15T00:00:00.0" would have a `format` strin
 "y-m-dTH:M:S.s". If you need to use a code character as a delimiter you can escape it using
 backslash. The date "1995y01m" would have the format "y\\ym\\m". It is safest to escape
 every letter that is meant literally, because new codes can be added (Julia 1.14 added
-`n`) and packages can define their own (TimeZones.jl adds `z` and `Z`).
+`n`) and packages can define their own (TimeZones.jl adds `z` and `Z`). A backslash that is
+meant literally has to be escaped by another backslash.
 
 Note that 12:00AM corresponds to 00:00 (midnight), and 12:00PM corresponds to 12:00 (noon).
 When parsing a time with a `p` specifier, any hour (either `H` or `I`) is interpreted as a 12-hour clock, so the `I` code is mainly useful for output.
