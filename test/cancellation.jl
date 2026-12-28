@@ -1645,7 +1645,8 @@ end
 
 @testset "cancellation of closewrite (shutdown) waits" begin
     p = linked_pipe()
-    try
+    # closewrite refuses a duplex pipe (e.g. on FreeBSD) without waiting
+    isreadable(p.in) ? close(p) : try
         # A blocked write keeps the shutdown request (which queues behind it)
         # from completing; the closewrite wait must still be interruptible.
         big = zeros(UInt8, BIG_WRITE)
@@ -1659,6 +1660,29 @@ end
         @test !istaskdone(ts)
         cancel!(srcs)
         expect_cancelled(ts)
+        cancel!(srcw)
+        @test_throws TaskFailedException wait(tw)
+    finally
+        close(p)
+    end
+end
+
+@testset "cancellation of closewrite while it flushes" begin
+    p = linked_pipe()
+    try
+        Base.buffer_writes(p.in, 64)
+        # the flush queues behind a blocked write
+        tw, srcw = cancellable(() -> write(p.in, zeros(UInt8, BIG_WRITE)))
+        @test timedwait(() -> parked_on(tw, p.in), 10.0) == :ok
+        write(p.in, "abcd") # lands in the send buffer
+        srcc = CancellationTokenSource()
+        tc = @async closewrite(p.in; cancel=CancellationToken(srcc))
+        @test timedwait(() -> parked_on(tc, p.in), 10.0) == :ok
+        cancel!(srcc)
+        expect_cancelled(tc)
+        # nothing was shut down or lost
+        @test iswritable(p.in)
+        @test bytesavailable(p.in.sendbuf) == 4
         cancel!(srcw)
         @test_throws TaskFailedException wait(tw)
     finally
