@@ -3597,6 +3597,52 @@ precompile_test_harness("inferred code without pkgimages") do load_path
     end
 end
 
+# Each part of an image has a copy of the operators of `@atomic`, so that it can inline them, but
+# only one part can define the slot with the address of the version for the CPU
+if Base.JLOptions().use_pkgimages == 1
+    precompile_test_harness("Atomic operators in images in several parts for several CPU targets") do load_path
+        write(joinpath(load_path, "AtomicOpParts.jl"),
+            raw"""
+            module AtomicOpParts
+            using Base.Cartesian: @nexprs
+            mutable struct A
+                @atomic x::Int64
+            end
+            function op(x, y) # has a loop, so it is also cloned for the target without `clone_all`
+                for _ in 1:3
+                    x = 3x + y
+                end
+                return x
+            end
+            f(a, y) = @atomic a.x op y
+            g(a, y) = @atomic a.x op y
+            precompile(f, (A, Int64))
+            precompile(g, (A, Int64))
+            for i in 1:80 # enough code for two parts
+                h = Symbol(:h, i)
+                @eval function $h(s)
+                    for _ in 1:3
+                        @nexprs 50 j -> s = (s * $i) ⊻ j
+                    end
+                    return s
+                end
+                @eval precompile($h, (Int64,))
+            end
+            end
+            """)
+        withenv("JULIA_CPU_TARGET" => "native;native,clone_all;native,base(1)",
+                "JULIA_IMAGE_THREADS" => "2") do
+            Base.compilecache(Base.PkgId("AtomicOpParts"))
+        end
+        M = @eval (using AtomicOpParts; AtomicOpParts)
+        invokelatest() do
+            a = M.A(1)
+            @test M.f(a, Int64(2)) === (Int64(1) => Int64(53))
+            @test M.g(a, Int64(2)) === (Int64(53) => Int64(1457))
+        end
+    end
+end
+
 precompile_test_harness("llvmcall validation") do load_path
     write(joinpath(load_path, "LLVMCall.jl"),
         """
