@@ -343,5 +343,37 @@ using Test
             ccall(:setitimer, Cint, (Cint, Ptr{Int}, Ptr{Cvoid}), 0, [0, 1000, 0, 1000], C_NULL)
             """))
     end
+    # JuliaLang/julia#65939
+    @testset "finalizers run at exit only on the exiting thread" begin
+        # The finalizer of `stdout` writes the output to the file. The spawned tasks try to
+        # take the finalizers from the exiting thread, and then never finish running them.
+        # They win this race only now and then, so repeat it.
+        julia_expr = """
+        const exiting_thread = Threads.threadid()
+        const nstarted = Threads.Atomic{Int}(0)
+        for _ in 1:7
+            Threads.@spawn begin
+                Threads.atomic_add!(nstarted, 1)
+                while true
+                    GC.disable_finalizers()
+                    GC.enable_finalizers() # runs pending finalizers
+                    GC.safepoint()
+                    t = time_ns() + rand(0:200_000)
+                    while time_ns() < t; end
+                end
+            end
+        end
+        while nstarted[] < 7; yield(); end
+        f(_) = while Threads.threadid() != exiting_thread; GC.safepoint(); end
+        const objs = [finalizer(f, Ref(i)) for i in 1:100_000]
+        atexit(() -> println("last line"))
+        """
+        outfile = joinpath(atexit_temp_dir, "stdout.txt")
+        outputs = map(1:20) do _
+            run(pipeline(`$(Base.julia_cmd()) -t8 -e $(julia_expr)`; stdout = outfile))
+            return read(outfile, String)
+        end
+        @test all(==("last line\n"), outputs)
+    end
     rm(atexit_temp_dir; force = true, recursive = true)
 end
