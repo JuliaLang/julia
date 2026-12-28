@@ -2176,17 +2176,25 @@ static int get_intersect_visitor(jl_typemap_entry_t *oldentry, struct typemap_in
     assert(jl_atomic_load_relaxed(&oldentry->min_world) <= jl_atomic_load_relaxed(&closure->newentry->min_world) && "old method cannot be newer than new method");
     //assert(jl_atomic_load_relaxed(&oldentry->max_world) != jl_atomic_load_relaxed(&closure->newentry->min_world) && "method cannot be added at the same time as method deleted");
     assert((jl_atomic_load_relaxed(&oldentry->max_world) == ~(size_t)0));
-    // don't need to consider other similar methods if this oldentry will always fully intersect with them and dominates all of them
     if (closure->match.issubty // e.g. jl_subtype(closure->newentry.sig, oldentry->sig)
         && jl_subtype(oldmethod->sig, (jl_value_t*)closure->newentry->sig)) { // e.g. jl_type_equal(closure->newentry->sig, oldentry->sig)
+        // Of the methods with an equal signature, record only the newest one (`intersect_matches`
+        // adds it to `shadowed`). It replaced the others, which are still valid, but which a lookup
+        // drops (see `is_replaced_in_matches`). Recording those too would make every redefinition
+        // of a method cost more than the one before.
         if (closure->replaced == NULL || jl_atomic_load_relaxed(&closure->replaced->min_world) < jl_atomic_load_relaxed(&oldentry->min_world))
             closure->replaced = oldentry; // must pick the newest insertion (both are still valid)
+        // The new method takes the place of this oldentry, so it has to be compared with the methods
+        // that this one dominates too: don't let `typemap_bottom_search` skip them.
     }
-    if (closure->shadowed == NULL)
-        closure->shadowed = (jl_value_t*)jl_alloc_vec_any(0);
-    // Record every intersecting method so the interference relation is complete.
-    jl_array_ptr_1d_push((jl_array_t*)closure->shadowed, (jl_value_t*)oldmethod);
-    typemap_bottom_search(oldentry, &closure->match);
+    else {
+        // Record every other intersecting method so the interference relation is complete.
+        if (closure->shadowed == NULL)
+            closure->shadowed = (jl_value_t*)jl_alloc_vec_any(0);
+        jl_array_ptr_1d_push((jl_array_t*)closure->shadowed, (jl_value_t*)oldmethod);
+        // don't need to consider other similar methods if this oldentry will always fully intersect with them and dominates all of them
+        typemap_bottom_search(oldentry, &closure->match);
+    }
     return 1;
 }
 
@@ -2226,6 +2234,11 @@ static jl_value_t *intersect_matches(jl_typemap_t *defs, jl_typemap_intersection
     env.match.ti = NULL;
     if (replaced)
         *replaced = env.replaced;
+    if (env.replaced) {
+        if (env.shadowed == NULL)
+            env.shadowed = (jl_value_t*)jl_alloc_vec_any(0);
+        jl_array_ptr_1d_push((jl_array_t*)env.shadowed, (jl_value_t*)env.replaced->func.method);
+    }
     JL_GC_POP();
     return env.shadowed;
 }
@@ -3183,7 +3196,8 @@ static int has_key(jl_genericmemory_t *keys, jl_value_t *key)
 
 // Check if m2 is in m1's interferences set, which means !morespecific(m1, m2)
 // for two methods that were at any point live in the same table at the same time
-// over some type-intersection
+// over some type-intersection (except if they have an equal signature and m2 is not
+// the method that replaced m1, but a later one)
 static int method_in_interferences(jl_method_t *m2, jl_method_t *m1)
 {
     return has_key(jl_atomic_load_relaxed(&m1->interferences), (jl_value_t*)m2);
@@ -3879,6 +3893,19 @@ void jl_method_table_activate_with_record(jl_method_t *method, jl_array_t *recor
             if (!m2 || m == m2)
                 continue;
             if (method_in_interferences(m, m2)) {
+                jl_genericmemory_t *m2_interferences = jl_atomic_load_relaxed(&m2->interferences);
+                ssize_t idx;
+                size_t m2_max = jl_idset_max(m2_interferences);
+                m2_interferences = jl_idset_put_key(m2_interferences, (jl_value_t*)method, &m2_max, &idx);
+                jl_gc_write_atomic(m2, m2->interferences, jl_genericmemory_t, m2_interferences, release);
+            }
+        }
+        // `d` lacks the methods that the new one overlaps only where a `Type{Union{}}` method hides
+        // them (see `typemap_bottom_search`). If they are ambiguous, the new one took over its side of
+        // that above, so add the other side, or they would seem more specific once that method is deleted.
+        for (size_t i = 0; i < interferences->length; i++) {
+            jl_method_t *m2 = (jl_method_t*)jl_genericmemory_ptr_ref(interferences, i);
+            if (m2 && method_in_interferences(m, m2) && !method_in_interferences(method, m2)) {
                 jl_genericmemory_t *m2_interferences = jl_atomic_load_relaxed(&m2->interferences);
                 ssize_t idx;
                 size_t m2_max = jl_idset_max(m2_interferences);
@@ -5937,6 +5964,25 @@ static int sort_mlmatches(jl_array_t *t, size_t idx, arraylist_t *visited, array
 }
 
 
+// Whether the method matched at `idx` was replaced by a newer method in the method list `t`
+// that has an equal signature. Then it can never be selected, whatever it is recorded to
+// interfere with, which may not include that newer method (see `get_intersect_visitor`).
+static int is_replaced_in_matches(jl_array_t *t, size_t idx) JL_CANSAFEPOINT
+{
+    jl_method_t *m = ((jl_method_match_t*)jl_array_ptr_ref(t, idx))->method;
+    if (jl_atomic_load_relaxed(&m->dispatch_status) & METHOD_SIG_LATEST_WHICH)
+        return 0; // never replaced
+    size_t world = jl_atomic_load_relaxed(&m->primary_world);
+    size_t len = jl_array_nrows(t);
+    for (size_t i = 1; i < len; i++) {
+        // search backwards from `idx`, as the method table usually has the replacement right before `m`
+        jl_method_t *m2 = ((jl_method_match_t*)jl_array_ptr_ref(t, idx >= i ? idx - i : idx + len - i))->method;
+        if (jl_atomic_load_relaxed(&m2->primary_world) > world && jl_types_equal(m2->sig, m->sig))
+            return 1;
+    }
+    return 0;
+}
+
 // Sort the intersecting matches in `t` (a Vector{Any} of MethodMatch, as
 // collected for a single query type) into dispatch order, removing every match
 // that can never be the dispatch target over its intersection with the query
@@ -5961,6 +6007,19 @@ static ssize_t sort_method_matches(jl_array_t *t, int lim, int include_ambiguous
     int has_ambiguity = 0;
     size_t i, j, len = jl_array_nrows(t);
     size_t len_in = len;
+
+    if (len > 1) {
+        // Remove the replaced methods, since the interference records don't fully relate them to
+        // each other (the newest one with a given signature always stays, so it is found below
+        // even though earlier slots are being overwritten).
+        for (i = 0, j = 0; i < len; i++) {
+            if (!is_replaced_in_matches(t, i))
+                jl_array_ptr_set(t, j++, jl_array_ptr_ref(t, i));
+        }
+        if (j != len)
+            jl_array_del_end(t, len - j);
+        len = j;
+    }
 
     // the 'minmax' method is a method that (1) fully-covers the queried type, and (2) is
     // more-specific than any other fully-covering method (but if !all_subtypes, there are
