@@ -4083,6 +4083,12 @@ end
     end
 end
 
+# the upper bound of an inner forall var can be the outer existential var, or a union with it
+let Q(T) = Union{Vector{T}, AbstractVector}
+    f(::Vector{Tuple{Q(T), Pair{<:T,<:Union{T,Int}}, T}}) where {T} = T
+    @test f((Tuple{Q(T), Pair{<:T,<:T}, T} where T<:Real)[]) === Real
+end
+
 # a var in the upper bound of a binder nested in a lower bound occurs in a triangular position
 let A = Tuple{V, Tuple{S, S} where S>:Tuple{Tuple{T, T} where T<:V}} where V, B = Tuple{Int, Any}
     X = Tuple{Int, Tuple{S, S} where S>:Tuple{Tuple{T, T} where T<:Integer}}
