@@ -1279,6 +1279,43 @@ end
     end
 end
 
+# issue #50039
+@testset "comparing ranges that differ only between their ends" begin
+    for (r, s) in [(0:1/24:365-1/48-0.001, 0:1/24:365-1/48),
+                   # Float64 is enough to compute the elements of Float32 ranges
+                   (StepRangeLen{Float32}(0.0, 0.1, 1001), StepRangeLen{Float32}(0.0, 0.1*(1+1e-8), 1001)),
+                   # the same step, but another reference
+                   (StepRangeLen(0.0, 0.1, 11), StepRangeLen(0.5, 0.1, 11, 6)),
+                   (StepRangeLen(0.0, 0.1, 11), StepRangeLen{Float64,Float64,Float64,Int128}(0.5, 0.1, 11, 6))]
+        @test first(r) == first(s) && step(r) == step(s) && last(r) == last(s) && length(r) == length(s)
+        @test collect(r) != collect(s)
+        @test r != s
+        @test s != r
+        @test r == r == copy(r) == collect(r)
+        @test s == s == copy(s) == collect(s)
+    end
+    # equal elements from another reference or step
+    @test 0.0:0.5:5.0 == StepRangeLen(0.0, 0.5, 11) == StepRangeLen(2.5, 0.5, 11, 6)
+    @test StepRangeLen(1e16, 0.1, 3) == StepRangeLen(1e16, 0.2, 3)
+    @test StepRangeLen(2, 0, 3) == StepRangeLen(2, 0, 3, 2) != StepRangeLen(2, 0, 4)
+    @test 1:2:5 == StepRangeLen(3, 2, 3, 2) == 1:2:5 != StepRangeLen(3, 2, 4, 2)
+    # an integer range with a float step rounds, and an unsigned step can wrap around
+    let r = Int64(2)^53-1:Int64(1):Int64(2)^53+2, s = StepRangeLen{Int64}(first(r), 1.0, 4)
+        @test first(r) == first(s) && step(r) == step(s) && last(r) == last(s)
+        @test collect(r) != collect(s)
+        @test r != s
+        @test s != r
+    end
+    @test UInt(5):-1:UInt(3) == UInt(1) .* (UInt(5):-1:UInt(3)) == UInt(5):-1:UInt(3)
+    @test 0x00:0x02:0x06 != StepRangeLen(0x00, 0x02, 0) != 0x00:0x02:0x06
+    # NaN is not equal to itself
+    for r in (StepRangeLen(NaN, 1.0, 3), StepRangeLen(0.0, NaN, 3), StepRangeLen(0.0, Inf, 3, 2))
+        @test any(isnan, r)
+        @test r != r
+        @test isequal(r, r)
+    end
+end
+
 @testset "comparing UnitRanges and OneTo" begin
     @test 1:2:10 == 1:2:10 != 1:3:10 != 1:3:13 != 2:3:13 == 2:3:11 != 2:11
     @test 1:1:10 == 1:10 == 1:10 == Base.OneTo(10) == Base.OneTo(10)
