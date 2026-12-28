@@ -1011,6 +1011,30 @@ end
     @test md"*a* `b` *c*" == MD(Paragraph([Italic("a"), " ", Code("b"), " ", Italic("c")]))
 end
 
+@testset "interpolations bind more tightly than emphasis" begin
+    # issue #43001: a delimiter inside an interpolated expression can't close emphasis
+    @test Markdown.parse(raw"a*$(x*y)") == MD(Paragraph(["a*", :(x*y)]))
+    @test Markdown.parse(raw"*$(x*y)* b*") == MD(Paragraph([Italic([:(x*y)]), " b*"]))
+    @test Markdown.parse(raw"**a $(f(\"**\")) b**") == MD(Paragraph([Bold(["a ", :(f("**")), " b"])]))
+    @test Markdown.parse(raw"_$(x_)_") == MD(Paragraph([Italic([:x_])]))
+    @test Markdown.parse(raw"~$(~x)~") == MD(Paragraph([Strikethrough([:(~x)])]))
+    @test Markdown.parse(raw"~~$(x[~~y])~~") == MD(Paragraph([Strikethrough([:(x[~~y])])]))
+    @test Markdown.parse(raw"*$[x*y, z]*") == MD(Paragraph([Italic([:([x*y, z])])]))
+    @test Markdown.parse(raw"*$(α*β) γ* δ") == MD(Paragraph([Italic([:(α*β), " γ"]), " δ"]))
+    @test Markdown.parse(raw"*$(`*`)*") == MD(Paragraph([Italic([:(`*`)])]))
+    @test Markdown.parse(raw"*$(a*b)$*") == MD(Paragraph([Italic([LaTeX("(a*b)")])]))
+    # a delimiter that ends an interpolated name still does
+    @test Markdown.parse(raw"_$x_ *$x*") == MD(Paragraph([Italic([:x]), " ", Italic([:x])]))
+    @test Markdown.parse(raw"*$x$*") == MD(Paragraph([Italic([LaTeX("x")])]))
+    # an escaped dollar sign or an invalid expression doesn't hide a delimiter
+    @test Markdown.parse(raw"*\$(x*y)") == MD(Paragraph([Italic(["\$", "(x"]), "y)"]))
+    @test Markdown.parse(raw"*\\$(x*y)*") == MD(Paragraph([Italic(["\\", :(x*y)])]))
+    @test Markdown.parse(raw"*$(x y* z)") == MD(Paragraph([Italic(["\$(x y"]), " z)"]))
+    @test Markdown.parse(raw"*$(0, 1]$* (a)") == MD(Paragraph([Italic([LaTeX("(0, 1]")]), " (a)"]))
+    # nor does anything in a flavor without interpolation
+    @test Markdown.parse(raw"*$(x*y)"; flavor=:common) == MD(Paragraph([Italic(["\$(x"]), "y)"]))
+end
+
 @testset "Admonitions" begin
     t_1 =
         """
@@ -1645,6 +1669,7 @@ end
     @test contains_X(md"**$x**") # Bold
     @test contains_X(md"*$x*") # Italic
     @test contains_X(md"~$x~") # Strikethrough
+    @test contains_X(md"*$(x*x)*") # Italic, with its delimiter in the expression (issue #43001)
     @test contains_X( # Table
         md"""
         | name |
