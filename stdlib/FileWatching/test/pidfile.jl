@@ -187,11 +187,6 @@ end
 
         @test_throws Pidfile.PidlockedError open_exclusive("pidfile", wait=false)
 
-        sleep(1)
-        @test !deleted[]
-
-        @test_throws Pidfile.PidlockedError open_exclusive("pidfile", wait=false)
-
         wait(rmtask)
         @test deleted[]
         f2 = open_exclusive("pidfile", wait=false)::File
@@ -204,46 +199,32 @@ end
 
 @assert !ispath("pidfile")
 @testset "open_exclusive: break lock" begin
-    # each case waits for its own lock to go stale, so they run at the same time
-    @sync begin
-        @async @testset "using stale_age without lock refreshing" begin
-            t = @elapsed f = open_exclusive("pidfile-norefresh", poll_interval=3, stale_age=10, refresh=0)::File
-            try
-                write_pidfile(f, getpid())
-            finally
-                close(f)
-            end
-            @test t < 2
-            t = @elapsed f = open_exclusive("pidfile-norefresh", poll_interval=3, stale_age=1, refresh=0)::File
-            close(f)
-            @test 20 < t < 50
-            rm("pidfile-norefresh")
+    # A lock must be broken when it is older than `factor * stale_age`, and not before. Its age is
+    # set through its mtime, with no upper limit on how long anything takes.
+    function test_break_lock(factor; pid=getpid(), kwargs...)
+        function set_age(f, age)
+            t = time() - age
+            futime(f, t, t)
         end
+        path = tempname(dir, cleanup=false)
+        f1 = open_exclusive(path, wait=false)::File
+        pid === nothing || write_pidfile(f1, pid)
+        set_age(f1, 1000 * factor - 500)
+        @test_throws Pidfile.PidlockedError open_exclusive(path; wait=false, stale_age=1000, kwargs...)
+        set_age(f1, 1000 * factor + 500)
+        f2 = open_exclusive(path; wait=false, stale_age=1000, kwargs...)::File
 
-        @async @testset "using stale_age with lock refreshing on (default)" begin
-            t = @elapsed f = open_exclusive("pidfile-refresh", poll_interval=3, stale_age=10)::File
-            try
-                write_pidfile(f, getpid())
-            finally
-                close(f)
-            end
-            @test t < 2
-            t = @elapsed f = open_exclusive("pidfile-refresh", poll_interval=3, stale_age=5)::File
-            close(f)
-            @test 20 < t < 50
-            rm("pidfile-refresh")
-        end
-
-        @async @testset "without a pid in the file" begin
-            t = @elapsed f = open_exclusive("pidfile-nopid", poll_interval=3, stale_age=10)::File
-            close(f)
-            @test t < 2
-            t = @elapsed f = open_exclusive("pidfile-nopid", poll_interval=3, stale_age=10)::File
-            close(f)
-            @test 8 < t < 25
-            rm("pidfile-nopid")
-        end
+        # this lock goes stale while we wait, normally between the checks after 1 s and 2 s
+        pid === nothing || write_pidfile(f2, pid)
+        set_age(f2, factor - 1.5)
+        t = mtime(f2)
+        f3 = open_exclusive(path; poll_interval=3, stale_age=1, kwargs...)::File
+        @test time() - t > factor
+        foreach(close, (f1, f2, f3))
     end
+    @testset "using stale_age without lock refreshing" test_break_lock(25, refresh=0)
+    @testset "using stale_age with lock refreshing on (default)" test_break_lock(5)
+    @testset "without a pid in the file" test_break_lock(1, pid=nothing)
 end
 
 @testset "open_exclusive: other errors" begin
@@ -274,15 +255,13 @@ end
     @test istaskdone(waittask) && fetch(waittask)
     @test !close(lockf)
     finalize(lockf1)
-    t = @elapsed lockf2 = mkpidlock("pidfile")
-    @test t < 2
+    lockf2 = mkpidlock("pidfile", wait=false)
     @test !close(lockf1)
 
     # test manual breakage of the lock
     # is correctly handled
     @test Pidfile.tryrmopenfile("pidfile")
-    t = @elapsed lockf3 = mkpidlock("pidfile")
-    @test t < 2
+    lockf3 = mkpidlock("pidfile", wait=false)
     @test isopen(lockf2.fd)
     @test !close(lockf2)
     @test !isopen(lockf2.fd)
