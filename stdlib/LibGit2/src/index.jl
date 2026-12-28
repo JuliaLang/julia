@@ -100,6 +100,7 @@ Read the tree `tree` (or the tree pointed to by `treehash` in the repository own
 """
 function read_tree!(idx::GitIndex, tree::GitTree)
     ensure_initialized()
+    check_repository(tree)
     @check ccall((:git_index_read_tree, libgit2), Cint,
                  (Ptr{Cvoid}, Ptr{Cvoid}), idx, tree)
 end
