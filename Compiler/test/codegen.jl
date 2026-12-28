@@ -1990,6 +1990,27 @@ cancellation_binding_barrier(src) = Core.cancellation_point!(src)
     end
 end
 
+# Atomic operations that write a struct of just one reference use a tracked pointer and not an
+# integer, so that late-gc-lowering sees what has to stay rooted.
+struct AtomicOneRef
+    x::Base.RefValue{Int}
+end
+mutable struct AtomicOneRefField
+    @atomic x::AtomicOneRef
+    AtomicOneRefField() = new()
+end
+one_ref_replace(a, x, y) = @atomicreplace a.x x => y
+one_ref_swap(a, x) = @atomicswap a.x = x
+one_ref_once(a, x) = @atomiconce a.x = x
+one_ref_store(a, x) = (@atomic a.x = x; nothing)
+@testset "atomic operations on a struct of one reference" begin
+    A, T, ptr = AtomicOneRefField, AtomicOneRef, "ptr addrspace(10)"
+    @test occursin(Regex("cmpxchg ptr addrspace\\(11\\) %[^ ]+, \\Q$ptr\\E %[^ ]+, \\Q$ptr\\E %"), get_llvm(one_ref_replace, Tuple{A,T,T}, true, false, false))
+    @test occursin(Regex("atomicrmw xchg ptr addrspace\\(11\\) %[^ ]+, \\Q$ptr\\E %"), get_llvm(one_ref_swap, Tuple{A,T}, true, false, false))
+    @test occursin(Regex("cmpxchg ptr addrspace\\(11\\) %[^ ]+, \\Q$ptr\\E null, \\Q$ptr\\E %"), get_llvm(one_ref_once, Tuple{A,T}, true, false, false))
+    @test occursin(Regex("store atomic \\Q$ptr\\E %[^ ]+, ptr addrspace\\(11\\) %[^ ]+ seq_cst"), get_llvm(one_ref_store, Tuple{A,T}, true, false, false))
+end
+
 # Test phi node codegen for union types with inline roots
 function union_phi_inline_roots(x::Bool)
     if x

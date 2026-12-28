@@ -2904,11 +2904,12 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
     unsigned nb = 0;
     bool tracked_pointers = false;
     Value *r = nullptr;
-    // An atomic operation on an immutable with references has an integer as its operand. If that
-    // is loaded from the memory of `x`, LLVM may use the integer of an earlier load instead, from
-    // before a safepoint, and late-gc-lowering doesn't know that it has references to root. So
-    // load the references as tracked pointers. `emit_unbox` and `emit_unbox_store` store them in
-    // the stack slot from which the integer is loaded, and they are rooted from there on.
+    // An atomic operation on an immutable with references has an integer as its operand, unless
+    // it is just one reference. If that integer is loaded from the memory of `x`, LLVM may use the
+    // integer of an earlier load instead, from before a safepoint, and late-gc-lowering doesn't
+    // know that it has references to root. So load the references as tracked pointers.
+    // `emit_unbox` and `emit_unbox_store` store them in the stack slot from which the integer is
+    // loaded, and they are rooted from there on.
     auto with_inline_roots = [&](const jl_cgval_t &x) JL_CANSAFEPOINT {
         if (!intcast_eltyp || !tracked_pointers || x.isghost || x.constant || !x.inline_roots.empty() || !x.ispointer())
             return x;
@@ -2967,7 +2968,12 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
         }
         if (!isboxed && Order != AtomicOrdering::NotAtomic && !elty->isIntOrPtrTy()) {
             intcast_eltyp = elty;
-            elty = Type::getIntNTy(ctx.builder.getContext(), 8 * nb);
+            // A struct of just one reference is accessed as a tracked pointer, like a boxed field:
+            // late-gc-lowering then roots the operands itself, without a stack slot.
+            if (tracked_pointers && nb == sizeof(void*))
+                elty = ctx.types().T_prjlvalue;
+            else
+                elty = Type::getIntNTy(ctx.builder.getContext(), 8 * nb);
             if (op != StoreKind::Set) {
                 intcast = emit_static_alloca(ctx, elty, Align(alignment));
                 setName(ctx.emission_context, intcast, "atomic_store_box");
