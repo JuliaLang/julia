@@ -935,6 +935,9 @@ end
 @test cfunction_sparam_env(nothing, 1, "s") === "s"
 cfunction_undef_sparam_env(::Union{Nothing,Ref{S}}) where {S} = @cfunction(identity, Ptr{Cvoid}, (Ptr{S},))
 @test_throws UndefVarError(:S, :static_parameter) cfunction_undef_sparam_env(nothing)
+cfunction_sparam_env_ret(::Union{Nothing,Ref{S}}, ::Type{T}) where {S,T} = @cfunction(identity, Vector{T}, (Any,))
+@test ccall(cfunction_sparam_env_ret(nothing, Int), Any, (Any,), [1]) == [1]
+@test_throws TypeError ccall(cfunction_sparam_env_ret(nothing, Int), Any, (Any,), 1)
 
 # closure cfunction which never returns and has no parameter attributes of its own
 let cfun_noreturn_int(@nospecialize f) = @cfunction($f, Union{}, (Int,)),
@@ -1064,8 +1067,8 @@ for (t, v) in ((Complex{Int32}, :ci32), (Complex{Int64}, :ci64),
         if a isa Complex
             local mkcb(::Type{T}) where {T} = @cfunction($fname, Ref{Complex{T}}, (Ref{Any},))
             @test ccall(mkcb(typeof(a.re)), Any, (Ref{Any},), $v) === $v
+            @test_throws TypeError ccall(mkcb(UInt32), Any, (Ref{Any},), $v)
         end
-        #FIXME: @test_throws TypeError ccall(mkcb(UInt32), Any, (Ref{Any},), $v)
     end
 end
 
@@ -1114,6 +1117,25 @@ handle26078 = @cfunction(unstable26078, Int32, (Int32,))
 let f = @cfunction(Base.last, String, (Tuple{Int,String},))
     # String inside a struct is a pointer even though String.size == 0
     @test ccall(f, Ref{String}, (Tuple{Int,String},), (1, "a string?")) === "a string?"
+end
+
+# return type that depends on a static parameter
+cfun_getindex(x) = x[]
+@noinline cfun_ret_ref(::Type{T}) where {T} = @cfunction(cfun_getindex, Ref{T}, (Any,))
+@noinline cfun_ret_array(::Type{T}) where {T} = @cfunction(cfun_getindex, Vector{T}, (Any,))
+@noinline cfun_ret_ptr(::Type{T}) where {T} = @cfunction(cfun_getindex, Ptr{T}, (Any,))
+@testset "cfunction return type with a static parameter" begin
+    call_any(p, x) = ccall(p, Any, (Any,), Ref{Any}(x))
+    call_ptr(p, x) = ccall(p, Ptr{Cvoid}, (Any,), Ref{Any}(x))
+    @test call_any(cfun_ret_ref(Float64), 1.5) === 1.5
+    @test_throws TypeError call_any(cfun_ret_ref(Int), 1.5)
+    @test_throws TypeError call_any(cfun_ret_ref(String), 1.5)
+    @test call_any(cfun_ret_ref(Union{Int,String}), "a") === "a"
+    @test_throws TypeError call_any(cfun_ret_ref(Union{Int,String}), 1.5)
+    @test call_any(cfun_ret_array(Int), [1]) == [1]
+    @test_throws TypeError call_any(cfun_ret_array(Int), [1.5])
+    @test call_ptr(cfun_ret_ptr(Int), Ptr{Int}(8)) === Ptr{Cvoid}(8)
+    @test_throws TypeError call_ptr(cfun_ret_ptr(Int), Ptr{Cvoid}(8))
 end
 
 # issue 17219
