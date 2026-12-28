@@ -3185,6 +3185,29 @@ end
     @test a[UInt(1)] == -1
 end
 
+@testset "indexing a float range with BigInts (#40014)" begin
+    r = 0.1:0.1:1.0
+    @testset "$s" for s in (5:2:5, 5:2:7, 7:-2:5, 1:3:10, 10:-3:1, 2:1:3, 5:2:3)
+        q = @inferred r[big(first(s)):big(step(s)):big(last(s))]
+        @test q == r[s] == collect(r)[s]
+        @test typeof(q.ref) === typeof(q.step) === typeof(r.step)
+        # ... but the step still has twice the precision of a `Float64`
+        length(s) > 1 && @test big(q.step) ≈ step(s) * big(r.step) rtol=2.0^-100
+    end
+    @test (@inferred r[big(2):big(3)]) + r[2:3] == r[big(2):big(3)] * 2 == [0.4, 0.6]
+
+    # more elements than an `Int` can count
+    n = big(2)^70
+    r = range(0.0, 1.0; length=n+1)
+    @test r[1:n÷4:n+1] == 0:0.25:1
+    @test r[n+1:-n÷2:1] == 1:-0.5:0
+    @test (@inferred r[3:4]) == [2/n, 3/n]
+
+    # the high part of the step is zero
+    r = range(nextfloat(0.0), 1e-322; length=5)
+    @test r[big(4):big(-2):big(1)] == r[4:-2:1] == collect(r)[4:-2:1]
+end
+
 @testset "StepRangeLen of CartesianIndex-es" begin
     CIstart = CartesianIndex(2,3)
     CIstep = CartesianIndex(1,1)

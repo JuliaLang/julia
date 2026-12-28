@@ -494,6 +494,15 @@ function _getindex_hiprec(r::StepRangeLen{<:Any,<:TwicePrecision,<:TwicePrecisio
     TwicePrecision(x_hi, x_lo)
 end
 
+# `step * n` for a number of steps `n`, without changing the type of a step of hardware floats.
+# (If `n` is a `BigInt`, `step * n` is a `TwicePrecision{BigFloat}`.)
+_scale_step(step::TwicePrecision, n::Integer) = step * n
+function _scale_step(step::TwicePrecision{T}, n::Integer) where {T<:IEEEFloat}
+    promote_type(T, typeof(n)) === T && return step * n
+    # `step` may have been split so that `step.hi` is zero, which `*` doesn't support
+    TwicePrecision{T}(add12(step.hi, step.lo)...) * TwicePrecision{T}(n)
+end
+
 function getindex(r::StepRangeLen{T,<:TwicePrecision,<:TwicePrecision}, s::OrdinalRange{S}) where {T, S<:Integer}
     @boundscheck checkbounds(r, s)
     len = length(s)
@@ -520,14 +529,14 @@ function getindex(r::StepRangeLen{T,<:TwicePrecision,<:TwicePrecision}, s::Ordin
         if sstep == 1 || len < 2
             newstep = rstep #* one(sstep)
         else
-            newstep = rstep * sstep
+            newstep = _scale_step(rstep, sstep)
             newstep = twiceprecision(newstep, nbitslen(T, len, soffset))
         end
         soffset = max(oneunit(L), soffset)
         if ioffset == r.offset
             return StepRangeLen{T}(r.ref, newstep, len, soffset)
         else
-            return StepRangeLen{T}(r.ref + (ioffset-r.offset)*rstep, newstep, len, soffset)
+            return StepRangeLen{T}(r.ref + _scale_step(rstep, ioffset-r.offset), newstep, len, soffset)
         end
     end
 end
