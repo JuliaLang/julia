@@ -1790,13 +1790,23 @@ end
     exact = exact && !has_free_typevars(s)
     u = unwrap_unionall(s)
     if isa(u, Union)
+        # For a `UnionAll`, `fieldtype` rewraps the `Union` of the members' field types, not
+        # each of them as done here, so the result is only `==`.
+        egal = egal && !isa(s, UnionAll)
         ta0 = _fieldtype_tfunc(𝕃, rewrap_unionall(u.a, s), name, exact, egal)
         tb0 = _fieldtype_tfunc(𝕃, rewrap_unionall(u.b, s), name, exact, egal)
-        ta0 ⊑ tb0 && return tb0
-        tb0 ⊑ ta0 && return ta0
+        ta0 === Bottom && return tb0
+        tb0 === Bottom && return ta0
         ta, exacta, _, istypea = instanceof_tfunc(ta0, false)
         tb, exactb, _, istypeb = instanceof_tfunc(tb0, false)
-        if exact && exacta && exactb
+        # Unless `name` is constant, `ta0` and `tb0` merge the types of all fields. They may
+        # then be for different fields, and a member may not have the field at all.
+        samefield = isa(name, Const)
+        if samefield || (exacta && exactb)
+            ta0 ⊑ tb0 && return tb0
+            tb0 ⊑ ta0 && return ta0
+        end
+        if samefield && exact && exacta && exactb
             return egal ? Const(Union{ta, tb}) : Type{Union{ta, tb}}
         end
         if istypea && istypeb
