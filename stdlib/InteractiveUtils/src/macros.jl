@@ -2,8 +2,7 @@
 
 # macro wrappers for various reflection functions
 
-using Base: insert!, replace_ref_begin_end!,
-    infer_return_type, infer_exception_type, infer_effects, code_ircode, isexpr
+using Base: insert!, infer_return_type, infer_exception_type, infer_effects, code_ircode, isexpr
 
 # defined in Base so it's possible to time all imports, including InteractiveUtils and its deps
 # via. `Base.@time_imports` etc.
@@ -256,18 +255,58 @@ function gen_call(fcn, args, where_params, kws; use_signature_tuple::Bool, not_a
     end
 end
 
-function expand_ref_begin_end!(f::Function, ex, __module__::Module)
-    @assert ex isa Expr && ex.head === :ref "expected :ref"
-    arr = ex.args[1]
-    # We expect a :ref if and only if no begin/ends were found
-    new = replace_ref_begin_end!(__module__, ex)
-    isexpr(new, :ref) && return f(new)
-    if isexpr(arr, :(::), 1) || isexpr(arr, :(::), 2) || isexpr(arr, :..., 1)
-        return Expr(:call, error, "`begin` or `end` cannot be used with a type-annotated left-hand side argument for an indexing syntax")
+# To get the types of the indices in `array[inds...]`, we evaluate `x[inds...]`, where `x` is an
+# `IndexTypes` that stands for `array`. This is still an indexing expression, so lowering expands the
+# macros in it and replaces `begin` and `end`, exactly as it does in `array[inds...]`.
+struct IndexTypes
+    array::Any # undefined if there is no value, but only a type
+    IndexTypes() = new()
+    IndexTypes(@nospecialize(array)) = new(array)
+end
+
+# An index that is given as a type annotation `::T`
+struct AnnotatedIndex
+    type::Any
+end
+
+function Base.getindex(::IndexTypes, @nospecialize(inds...))
+    types = Any[]
+    for i in 1:length(inds)
+        ind = inds[i]
+        push!(types, isa(ind, AnnotatedIndex) ? ind.type : Core.Typeof(ind))
     end
-    ref = pop!(new.args)
-    @assert ref isa Expr && ref.head === :ref "expected :ref"
-    return Expr(:block, esc(new), f(ref))
+    return types
+end
+# These are the functions that lowering calls for `begin` and `end`
+Base.firstindex(x::IndexTypes, dim...) = firstindex(indexed_array(x), dim...)
+Base.lastindex(x::IndexTypes, dim...) = lastindex(indexed_array(x), dim...)
+Base.axes(x::IndexTypes, dim) = axes(indexed_array(x), dim)
+
+function indexed_array(x::IndexTypes)
+    isdefined(x, :array) || error("`begin` or `end` cannot be used with a type-annotated left-hand side argument for an indexing syntax")
+    return x.array
+end
+
+function mark_annotated_index(@nospecialize ex)
+    if isexpr(ex, :(::)) || (isexpr(ex, :..., 1) && isexpr(ex.args[1], :(::)))
+        return :($AnnotatedIndex($(get_typeof(ex))))
+    end
+    return ex
+end
+
+# Split the indexing expression `ex` into two arguments for `gen_call`: one for the array, and one for
+# all indices, which has to be evaluated after the first one.
+function split_ref(ex::Expr)
+    array = ex.args[1]
+    unescaped = Meta.unescape(array)
+    if isexpr(unescaped, :(::)) || isexpr(unescaped, :..., 1)
+        x = :($IndexTypes())
+    else
+        x = gensym(:x) # evaluate `array` only once
+        array = Expr(:block, :(local $x = $IndexTypes($array)), :($x.array))
+    end
+    inds = Any[reescape(mark_annotated_index, ind) for ind in ex.args[2:end]]
+    return array, Ref(:($x[$(inds...)]...))
 end
 
 is_code_macro(fcn) = startswith(string(fcn), "code_")
@@ -468,9 +507,8 @@ function gen_call_with_extracted_types(__module__, fcn, ex0, kws = Expr[]; is_so
                 if lhs.head === :(.)
                     return gen_call(fcn, Any[Base.setproperty!, lhs.args..., rhs], where_params, kws; use_signature_tuple)
                 elseif lhs.head === :ref
-                    return expand_ref_begin_end!(lhs, __module__) do ex
-                        gen_call(fcn, Any[setindex!, ex.args[1], rhs, ex.args[2:end]...], where_params, kws; use_signature_tuple)
-                    end
+                    array, inds = split_ref(lhs)
+                    return gen_call(fcn, Any[setindex!, array, rhs, inds], where_params, kws; use_signature_tuple)
                 end
             end
         elseif ex0.head === :vcat || ex0.head === :typed_vcat
@@ -491,9 +529,8 @@ function gen_call_with_extracted_types(__module__, fcn, ex0, kws = Expr[]; is_so
                 return gen_call(fcn, Any[f, ex0.args...], where_params, kws; use_signature_tuple)
             end
         elseif ex0.head === :ref
-            return expand_ref_begin_end!(ex0, __module__) do ex
-                gen_call(fcn, Any[getindex, ex.args...], where_params, kws; use_signature_tuple)
-            end
+            array, inds = split_ref(ex0)
+            return gen_call(fcn, Any[getindex, array, inds], where_params, kws; use_signature_tuple)
         elseif ex0.head === :ncat || ex0.head === :typed_ncat
             if ex0.head === :ncat
                 f = Base.hvncat
