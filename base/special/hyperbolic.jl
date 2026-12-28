@@ -147,12 +147,16 @@ TANH_LARGE_X(::Type{Float64}) = 44.0
 TANH_LARGE_X(::Type{Float32}) = 18.0f0
 TANH_SMALL_X(::Type{Float64}) = 1.0
 TANH_SMALL_X(::Type{Float32}) = 1.3862944f0       #2*log(2)
+# Add the leading term `x` last: rounding 1 + x^2*q(x^2) before multiplying by `x`
+# would make tanh decrease between some adjacent inputs.
 @inline function tanh_kernel(x::Float64)
-    return x*evalpoly(x*x, (1.0, -0.33333333333332904, 0.13333333333267555,
-                            -0.05396825393066753, 0.02186948742242217,
-                            -0.008863215974794633, 0.003591910693118715,
-                            -0.0014542587440487815, 0.0005825521659411748,
-                            -0.00021647574085351332, 5.5752458452673005e-5))
+    x2 = x*x
+    q = evalpoly(x2, (-0.33333333333332904, 0.13333333333267555,
+                      -0.05396825393066753, 0.02186948742242217,
+                      -0.008863215974794633, 0.003591910693118715,
+                      -0.0014542587440487815, 0.0005825521659411748,
+                      -0.00021647574085351332, 5.5752458452673005e-5))
+    return muladd(x*x2, q, x)
 end
 @inline function tanh_kernel(x::Float32)
     x2 = x*x

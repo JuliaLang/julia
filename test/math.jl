@@ -1388,6 +1388,16 @@ end
     @test tanh(-y) <= tanh(-x)
 end
 
+@testset "tanh Float64 monotonicity" begin
+    x = 0.49360127159251305
+    @test tanh(x) <= tanh(nextfloat(x))
+    @test tanh(-nextfloat(x)) <= tanh(-x)
+    # adjacent inputs, the last ones on both sides of the switch to the `exp` branch
+    for x in (0.249, 0.4936, 0.5)
+        @test issorted(tanh(nextfloat(x, n)) for n in -10^4:10^4)
+    end
+end
+
 @testset "asinh" begin
     for T in (Float16, Float32, Float64)
         @test asinh(zero(T)) === zero(T)
