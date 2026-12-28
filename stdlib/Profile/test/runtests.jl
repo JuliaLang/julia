@@ -348,6 +348,11 @@ end
     Profile.Allocs.clear()
 end
 
+@testset "Libc.systemsleep is not cut short by profiling signals" begin
+    @test (@elapsed @profile Libc.systemsleep(0.5)) > 0.45
+    Profile.clear()
+end
+
 @testset "setting sample count and delay in init" begin
     n_, delay_ = Profile.init()
     n_original = n_
