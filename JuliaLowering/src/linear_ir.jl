@@ -78,6 +78,7 @@ mutable struct LinearIRContext <: AbstractLoweringContext
     const symbolic_jump_targets::Dict{NameKey,JumpTarget}
     const symbolic_jump_origins::Vector{JumpOrigin}
     const symbolic_block_labels::Set{NameKey}  # labels that are symbolic blocks (not allowed as @goto targets)
+    const try_ends::Dict{IdTag,Int}  # position of the `leave` before each `else` block, by `catch` label
     const meta::Dict{Symbol, Any}
     const mod::Module
 end
@@ -95,7 +96,8 @@ function LinearIRContext(ctx, is_toplevel_thunk, lambda_bindings)
                     Dict{NameKey,JumpTarget}(), Tuple{NameKey, Bool}[],
                     SyntaxList(), SyntaxList(),
                     Vector{FinallyHandler}(), Dict{NameKey,JumpTarget}(),
-                    Vector{JumpOrigin}(), Set{NameKey}(), Dict{Symbol, Any}(), ctx.mod)
+                    Vector{JumpOrigin}(), Set{NameKey}(), Dict{IdTag,Int}(),
+                    Dict{Symbol, Any}(), ctx.mod)
 end
 
 function current_lambda_bindings(ctx::LinearIRContext)
@@ -154,6 +156,7 @@ function compile_args(ctx, args)
     # left-to-right evaluation semantics.
     all_simple = all(a->is_simple_arg(ctx, a), args)
     args_out = SyntaxList()
+    nlabels = length(ctx.symbolic_jump_targets)
     for arg in args
         arg_val = compile(ctx, arg, true, false)
         if isnothing(arg_val)
@@ -164,6 +167,15 @@ function compile_args(ctx, args)
             push!(args_out, arg_val)
         else
             push!(args_out, emit_assign_tmp(ctx, arg_val))
+        end
+    end
+    if length(ctx.symbolic_jump_targets) > nlabels
+        # `@goto` to a label in a later argument can skip the assignment of a local
+        # which is always defined where it's evaluated, so check that again.
+        for (i, arg) in enumerate(args_out)
+            if head(arg) == :bindingid && !is_ssa(ctx, arg) && get_binding(ctx, arg).kind == :local
+                args_out[i] = emit_assign_tmp(ctx, arg)
+            end
         end
     end
     return args_out
@@ -633,6 +645,7 @@ function compile_try(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
             emit(ctx, try_val) # TODO: Only for any side effects ?
         end
         emit(ctx, @ast ctx ex [:leave handler_token])
+        ctx.try_ends[syntax_id(catch_label)] = length(ctx.code)
         pop!(ctx.handler_token_stack)
         # Else block code
         else_val = compile(ctx, else_block, needs_value, in_tail_pos)
@@ -687,6 +700,10 @@ function compile_try(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
             if !isnothing(next_action_label)
                 emit(ctx, next_action_label)
             end
+        end
+        if in_tail_pos && isempty(finally_handler.exit_actions)
+            # Nothing leaves the `try` block, for example due to a loop made of `@goto`
+            emit_return(ctx, nothing_(ctx, ex)) # unreachable
         end
     else
         @assert !isnothing(catch_block)
@@ -787,7 +804,11 @@ function compile(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
                     r
                 end
             else
-                emit_assignment(ctx, ex, lhs, rhs, k)
+                r = emit_assignment(ctx, ex, lhs, rhs, k)
+                # The value never completes, so this isn't reached.  But `flow_graph` needs a
+                # jump or `return` at the end of the code, and of each branch in tail position.
+                in_tail_pos && emit_return(ctx, nothing_(ctx, ex))
+                r
             end
         end
         k == :constdecl && emit_latestworld(ctx, ex)
@@ -1184,6 +1205,326 @@ function unnecessary_newvar_ids(ctx, stmts)
     ids_assigned_before_branch
 end
 
+# The position of the label which `ex` may jump to, if any
+function jump_target(label_positions, ex)
+    k = head(ex)
+    label = k == :goto ? ex[1] :
+        k == :gotoifnot ? ex[2] :
+        k == :(=) && head(ex[2]) == :enter ? ex[2][1] : nothing
+    isnothing(label) ? nothing : label_positions[syntax_id(label)]
+end
+
+struct FlowGraph
+    cfg::Base.Compiler.CFG
+    domtree::Base.Compiler.DomTree
+end
+
+# Basic blocks and dominators of the linear code.  With `all_code`, unreachable code after
+# a jump or `return` counts as reachable, as if there was a condition.  The jumps at the
+# positions `removed` are not taken.
+function flow_graph(ctx, label_positions; all_code, removed=())
+    code = ctx.code
+    stmts = Any[]
+    for (i, ex) in enumerate(code)
+        k, to = head(ex), jump_target(label_positions, ex)
+        i in removed && (k = :return)
+        if !all_code && k == :gotoifnot && head(ex[1]) == :value && ex[1].value === true
+            k, to = :none, nothing # `while true` is only left by a jump
+        end
+        next = findnext(e->head(e) != :tombstone, code, i + 1)
+        falls_through = all_code && !isnothing(next) && head(code[next]) != :label
+        push!(stmts, k == :return ? (falls_through ? nothing : Core.ReturnNode(nothing)) :
+                     k == :gotoifnot || k == :goto && falls_through ? Core.GotoIfNot(nothing, to) :
+                     k == :goto ? Core.GotoNode(to) :
+                     !isnothing(to) ? Core.EnterNode(to) : nothing)
+    end
+    cfg = Base.Compiler.compute_basic_blocks(stmts)
+    # Any block of a `try` may throw, but only the `enter` has an edge to the `catch` block
+    # so far.  The `else` block is between these too, but an error there isn't caught.
+    for (i, ex) in enumerate(stmts)
+        ex isa Core.EnterNode || continue
+        catch_block = Base.Compiler.block_for_inst(cfg, ex.catch_dest)
+        try_end = get(ctx.try_ends, syntax_id(code[i][2][1]), ex.catch_dest - 1)
+        for b in Base.Compiler.block_for_inst(cfg, i)+1:Base.Compiler.block_for_inst(cfg, try_end)
+            push!(cfg.blocks[b].succs, catch_block)
+            push!(cfg.blocks[catch_block].preds, b)
+        end
+    end
+    FlowGraph(cfg, Base.Compiler.construct_domtree(cfg))
+end
+
+block_of(flow::FlowGraph, i) = Base.Compiler.block_for_inst(flow.cfg, i)
+
+function dominates(flow::FlowGraph, i, j)
+    bi, bj = block_of(flow, i), block_of(flow, j)
+    bi == bj ? i <= j : Base.Compiler.dominates(flow.domtree, bi, bj)
+end
+
+is_reachable(flow::FlowGraph, i) =
+    !Base.Compiler.bb_unreachable(flow.domtree, block_of(flow, i))
+
+# The positions where control flow which has passed block `b` starts over: the start of
+# the next iteration of a `while` or `for` loop around `b`, or within that, a label which
+# every path to `b` passes, as in a loop made of `@goto`.  That's not a label up to block
+# `last`, where the values computed in `b` are used.
+# `loop_ends` has the last block of each `while` or `for` loop, by the first one.
+function restart_positions(flow::FlowGraph, loop_ends, b, last)
+    blocks = flow.cfg.blocks
+    positions = Int[]
+    any(i->any(<=(b), blocks[i].succs), b:length(blocks)) || return positions
+    starts_loop(s) = s < b <= get(loop_ends, s, 0)
+    # Blocks which can get to `b` within the same iteration
+    before = BitSet(b)
+    todo = [b]
+    while !isempty(todo)
+        s = pop!(todo)
+        for p in blocks[s].preds
+            (p == 0 || p in before) && continue
+            # Not back into the previous iteration of a loop which starts at `s`
+            starts_loop(s) && s <= p <= loop_ends[s] && continue
+            Base.Compiler.dominates(flow.domtree, s, p) && continue
+            push!(before, p)
+            push!(todo, p)
+        end
+    end
+    # A jump to a label up to `last` may also provide the value, so start from all of them
+    seen = BitSet(b:last)
+    append!(todo, b:last)
+    while !isempty(todo)
+        for s in blocks[pop!(todo)].succs
+            s in seen && continue
+            push!(seen, s)
+            if starts_loop(s) || s in before && Base.Compiler.dominates(flow.domtree, s, b)
+                push!(positions, first(blocks[s].stmts))
+            else
+                push!(todo, s)
+            end
+        end
+    end
+    positions
+end
+
+function _find_ssa_uses!(ctx, uses, ex, i)
+    if is_ssa(ctx, ex)
+        push!(get!(()->Int[], uses, syntax_id(ex)), i)
+    elseif !(is_leaf(ex) || is_quoted(ex) || head(ex) == :code_info)
+        foreach(e->_find_ssa_uses!(ctx, uses, e, i), children(ex))
+    end
+end
+
+# The name of the builtin or `Base` function which `ex` calls, if that's what it does
+builtin_name(ex) =
+    head(ex) == :call && head(ex[1]) in (:top, :core) ? syntax_name(ex[1]) : ""
+
+# Is `ex` made of constants, type parameters and names of globals only, like `A.B{T,(1,2)}`?
+function is_global_type(ctx, defs, ex)
+    is_ssa(ctx, ex) && (ex = defs[syntax_id(ex)])
+    if head(ex) == :bindingid
+        get_binding(ctx, ex).kind in (:global, :static_parameter)
+    elseif head(ex) == :call
+        builtin_name(ex) in ("apply_type", "fieldtype", "getproperty", "tuple") &&
+            all(e->is_global_type(ctx, defs, e), children(ex)[2:end])
+    else
+        is_leaf(ex)
+    end
+end
+
+# Does `ex` make a type, or a tuple with a type which it makes?
+function makes_type(ctx, defs, ex)
+    is_ssa(ctx, ex) && (ex = defs[syntax_id(ex)])
+    f = builtin_name(ex)
+    f in ("apply_type", "fieldtype") ||
+        f == "tuple" && any(e->makes_type(ctx, defs, e), children(ex)[2:end])
+end
+
+# If `ex` only reads a variable, or is a name like `A.b` in a module, or a tuple made of
+# these, add statements to `out` which evaluate it, and return the result.  They go to
+# `undef_label` if a variable is undefined.  Otherwise return nothing.
+# The value may not be needed, so this doesn't call a user's `getproperty`, and only makes
+# types if `make_types` is true, since that can throw an error.  It never makes them from
+# local variables, which may not have the right values for that yet.
+# `defs` has the definitions of the SSA values.
+function emit_plain_read(ctx, out, defs, ex, undef_label, make_types)
+    is_ssa(ctx, ex) &&
+        return emit_plain_read(ctx, out, defs, defs[syntax_id(ex)], undef_label, make_types)
+    k = head(ex)
+    isdef = nothing
+    if k == :call
+        f = builtin_name(ex)
+        # `getfield` reads a captured variable, or the contents of its box.  If the
+        # variable has a type, that's in a `typeassert`.
+        (f == "getfield" ? head(ex[3]) in (:symbol, :value) :
+            f == "typeassert" ? is_ssa(ctx, ex[2]) &&
+                builtin_name(defs[syntax_id(ex[2])]) == "getfield" :
+            f == "getproperty" ? head(ex[3]) == :symbol :
+            f in ("apply_type", "fieldtype") ? make_types && is_global_type(ctx, defs, ex) :
+            f == "tuple") || return nothing
+        args = SyntaxList(ex[1])
+        for e in children(ex)[2:end]
+            # If a variable has a value, making its type didn't throw an error
+            arg = emit_plain_read(ctx, out, defs, e, undef_label,
+                                  make_types || f == "typeassert")
+            isnothing(arg) && return nothing
+            push!(args, arg)
+        end
+        ex = @mknode(ex; children=args)
+        if f == "getproperty"
+            is_module = ssavar(ctx, ex)
+            push!(out, @ast ctx ex [:(=) is_module [:call "isa"::core ex[2] "Module"::core]])
+            push!(out, @ast ctx ex [:gotoifnot is_module undef_label])
+        end
+        if f in ("getfield", "getproperty")
+            isdef = @ast ctx ex [:call "isdefined"::core ex[2] ex[3]]
+        end
+    elseif k == :globalref
+        isdef = @ast ctx ex [:call
+            "isdefinedglobal"::core ex.mod::value syntax_name(ex)::symbol]
+    elseif k == :bindingid
+        b = get_binding(ctx, ex)
+        b.kind == :typevar && return nothing
+        # Other internal variables have a value which is computed
+        b.is_internal && b.kind == :local && !(b.id in values(ctx.argmap)) && return nothing
+        isdef = b.kind == :global ?
+            (@ast ctx ex [:call "isdefinedglobal"::core b.mod::value b.name::symbol]) :
+            (@ast ctx ex [:isdefined ex])
+    elseif k in (:top, :core) || is_simple_atom(ctx, ex)
+        return ex
+    elseif k != :static_parameter
+        return nothing
+    end
+    if !isnothing(isdef)
+        cond = ssavar(ctx, ex)
+        push!(out, @ast ctx ex [:(=) cond isdef])
+        push!(out, @ast ctx ex [:gotoifnot cond undef_label])
+    end
+    tmp = ssavar(ctx, ex)
+    push!(out, @ast ctx ex [:(=) tmp ex])
+    tmp
+end
+
+# The definition of an SSA value must dominate its uses.  `@goto` can break that by
+# jumping into a construct which defines values at its start: it skips the iterator
+# and state of a `for` loop, and the arguments of a call to the left of the label.
+#
+# Keep such a value in a slot too, and use that where the definition may have been
+# skipped.  The slot is undefined unless the definition was passed since the code
+# around it started, for example the current iteration of an outer loop.  So jumping
+# back into a construct continues with its values, but there are none if it didn't
+# start.  Then a value which is just a variable or name is read at the jump instead, and a
+# type like `A.B{T}` is made where it is used.  Other values stay undefined, and using them
+# throws an `UndefVarError`.
+#
+# This doesn't find the start of every loop made of `@goto`s, for example if the loop has
+# more than one entry, so there the value from an earlier iteration may be used.
+function use_slots_for_skipped_ssavalues!(ctx::LinearIRContext)
+    isempty(ctx.symbolic_jump_origins) && return
+    code = ctx.code
+    label_positions = Dict{IdTag,Int}()
+    defs = Dict{IdTag,SyntaxTree}()
+    uses = Dict{IdTag,Vector{Int}}()
+    for (i, ex) in enumerate(code)
+        if head(ex) == :label
+            label_positions[syntax_id(ex)] = i
+        elseif head(ex) == :(=)
+            is_ssa(ctx, ex[1]) && (defs[syntax_id(ex[1])] = ex[2])
+            _find_ssa_uses!(ctx, uses, ex[2], i)
+        else
+            _find_ssa_uses!(ctx, uses, ex, i)
+        end
+    end
+    # All `@goto`s, by the position of their label
+    jumps = Tuple{Int,Int}[]
+    for origin in ctx.symbolic_jump_origins
+        from = findnext(ex->head(ex) == :goto, code, origin.index)
+        push!(jumps, (jump_target(label_positions, code[from]), from))
+    end
+    sort!(jumps)
+    symbolic = Set(last.(jumps))
+    flow = flow_graph(ctx, label_positions; all_code=true)
+    loop_ends = Dict{Int,Int}()
+    for (i, ex) in enumerate(code)
+        head(ex) == :goto && !(i in symbolic) || continue
+        to = jump_target(label_positions, ex)
+        to < i && (loop_ends[block_of(flow, to)] = block_of(flow, i))
+    end
+    restarts = Dict{Tuple{Int,Int},Vector{Int}}()
+
+    new_stmts = Dict{Int,Vector{SyntaxTree}}() # By the position to insert them at
+    insert_at!(i, ex) = push!(get!(SyntaxList, new_stmts, i), ex)
+    for def in 1:length(code)
+        ex = code[def]
+        head(ex) == :(=) && is_ssa(ctx, ex[1]) || continue
+        id = syntax_id(ex[1])
+        haskey(uses, id) || continue
+        # The value is only used within the construct which defines it, so only a
+        # jump into the code before the last use can skip the definition
+        last_use = last(uses[id])
+        entries = jumps[searchsortedfirst(jumps, (def, 0)):searchsortedlast(jumps, (last_use, 0))]
+        filter!(((_, from),)->!(def < from < last_use), entries)
+        all(((_, from),)->dominates(flow, def, from), entries) && continue
+        skipped_uses = filter(i->is_reachable(flow, i) && !dominates(flow, def, i), uses[id])
+        if head(ex[2]) == :gc_preserve_begin
+            # The token can't be stored in a slot, so this is an error, even if the end of the
+            # block can't be reached.  The compiler may be able to remove the jump, so only
+            # throw it when the jump is reached.
+            # Jumping back into the block is fine if only another such jump skips the start
+            flow1 = flow_graph(ctx, label_positions; all_code=false, removed=last.(entries))
+            for (_, from) in entries
+                (!is_reachable(flow1, from) || dominates(flow1, def, from)) && continue
+                # The new jump is never reached.  It's not a `return` since that would
+                # have to leave the `try` blocks around it.
+                err_label = make_label(ctx, code[from])
+                label_positions[syntax_id(err_label)] = from
+                insert_at!(from, err_label)
+                insert_at!(from, @ast ctx code[from] [:call "error"::top
+                    "attempt to jump into `GC.@preserve` block"::value])
+                code[from] = @ast ctx code[from] [:goto err_label]
+            end
+            continue
+        end
+        isempty(skipped_uses) && continue
+        name = "#$(get_binding(ctx, id).name)#"
+        if head(ex[2]) == :bindingid && !is_ssa(ctx, ex[2])
+            var = get_binding(ctx, ex[2]).name
+            isempty(var) || (name = var) # So an error is about that variable
+        end
+        slot = new_local_binding(ctx, ex[1], name)
+        insert_at!(1, @ast ctx code[1] [:newvar slot])
+        insert_at!(def + 1, @ast ctx ex [:(=) slot ex[1]])
+        blocks = (block_of(flow, def), block_of(flow, last_use))
+        for i in get!(()->restart_positions(flow, loop_ends, blocks...), restarts, blocks)
+            insert_at!(head(code[i]) == :label ? i + 1 : i, @ast ctx code[i] [:newvar slot])
+        end
+        make_types = makes_type(ctx, defs, ex[2]) && is_global_type(ctx, defs, ex[2])
+        for i in (make_types ? skipped_uses : last.(entries))
+            read = SyntaxList()
+            done_label = make_label(ctx, ex)
+            val = emit_plain_read(ctx, read, defs, ex[2], done_label, make_types)
+            isnothing(val) && break
+            isdef = ssavar(ctx, ex)
+            skipped = ssavar(ctx, ex)
+            insert_at!(i, @ast ctx ex [:(=) isdef [:isdefined slot]])
+            insert_at!(i, @ast ctx ex [:(=) skipped [:call "not_int"::top isdef]])
+            insert_at!(i, @ast ctx ex [:gotoifnot skipped done_label])
+            append!(new_stmts[i], read)
+            insert_at!(i, @ast ctx ex [:(=) slot val])
+            insert_at!(i, done_label)
+        end
+        for i in skipped_uses
+            tmp = ssavar(ctx, ex[1])
+            insert_at!(i, @ast ctx code[i] [:(=) tmp slot])
+            code[i] = _replace_binding_ids(ctx, Dict(id=>syntax_id(tmp)), code[i])
+        end
+    end
+    isempty(new_stmts) && return
+    old_code = copy(code)
+    empty!(code)
+    for (i, ex) in enumerate(old_code)
+        haskey(new_stmts, i) && append!(code, new_stmts[i])
+        push!(code, ex)
+    end
+end
+
 # flisp: compile-body
 function compile_body(ctx::LinearIRContext, ex)
     compile(ctx, ex, true, true)
@@ -1219,8 +1560,9 @@ function compile_body(ctx::LinearIRContext, ex)
         ctx.code[i] = @ast ctx origin.goto [:goto target.label]
     end
 
-    # Filter out unnecessary newvar nodes
+    # Filter out unnecessary newvar nodes, but none of those for skipped SSA values
     ids_assigned_before_branch = unnecessary_newvar_ids(ctx, ctx.code)
+    use_slots_for_skipped_ssavalues!(ctx)
     filter!(ctx.code) do ex
         !(head(ex) == :newvar && syntax_id(ex[1]) in ids_assigned_before_branch)
     end
