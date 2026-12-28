@@ -56,3 +56,8 @@ aliasof(d::DataType, b) = Binding(parentmodule(d), nameof(d))
 aliasof(λ::Function, b) = Binding(parentmodule(λ), nameof(λ))
 aliasof(m::Module,   b) = Binding(m, nameof(m))
 aliasof(other,       b) = b
+function aliasof(u::UnionAll, b)
+    # Only for a parametric type itself, not for an alias of an instance, such as `Vector`
+    d = Base.unwrap_unionall(u)
+    return d isa DataType && d.name.wrapper === u ? aliasof(d, b) : b
+end

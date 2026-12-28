@@ -2433,6 +2433,8 @@ end
 # Test import from module
 @test readchomp(`$(Base.julia_cmd()) -e 'module Hello; export main; (@main)(args) = println("hello"); end; using .Hello'`) == "hello"
 @test readchomp(`$(Base.julia_cmd()) -e 'module Hello; export main; (@main)(args) = println("hello"); end; import .Hello'`) == ""
+# A `main` with more than one source is not an entry point, but not an error either (#60102)
+@test readchomp(`$(Base.julia_cmd()) -e 'module Hello; export main; main(args) = println("hello"); end; module Alias; import ..Hello; export main; const main = Hello.main; end; using .Hello, .Alias'`) == ""
 
 @testset "--heap-size-hint" begin
     exename = `$(Base.julia_cmd())`

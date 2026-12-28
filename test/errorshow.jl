@@ -1397,6 +1397,21 @@ module D_53000
     f() = 1.0
 end
 
+# `g` is a constant with more than one source here (#60102)
+module E_53000
+    module Def
+        export g
+        g() = 0.0
+    end
+    module Alias
+        import ..Def
+        export g
+        const g = Def.g
+    end
+    using .Def, .Alias
+    export g
+end
+
 C_inner_53000 = "I'm a decoy with the same name as C_inner_53000!"
 
 Base.Experimental.register_error_hint(Base.UndefVarError_hint, UndefVarError)
@@ -1412,6 +1427,7 @@ Base.Experimental.register_error_hint(Base.UndefVarError_hint, UndefVarError)
     @test occursin("Hint: a global variable of this name also exists in $mod.D_53000.", errormsg)
     @test occursin("- Also declared public in $mod.C_outer_53000", errormsg)
     @test occursin("- Also exported by $mod.C_outer_53000.C_inner_53000 (loaded but not imported in Main).", errormsg)
+    @test sprint(Base._UndefVarError_warnfor, [E_53000], :g) == "\nHint: a global variable of this name also exists in $mod.E_53000."
     copy!(Base.loaded_modules_order, old_modules_order)
 end
 @testset " test the functionality of `UndefVarError_hint` against import clashes" begin

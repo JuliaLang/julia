@@ -1006,26 +1006,40 @@ JL_DLLEXPORT jl_binding_t *jl_get_binding_wr(jl_module_t *m JL_PROPAGATES_ROOT, 
     return b;
 }
 
-// Follow the imports of `b` in `world`, including implicit imports of constants, and return the
-// binding at the end. Its name can differ from that of `b` (`using A: x as y`).
-JL_DLLEXPORT jl_binding_t *jl_get_ultimate_binding(jl_binding_t *b, size_t world) JL_CANSAFEPOINT
+// Implementation of the two functions below. If there is no unique binding at the end, because a
+// constant was implicitly imported from several bindings, set `*unique` to 0 and return the binding
+// that has these implicit imports.
+static jl_binding_t *get_ultimate_binding(jl_binding_t *b, size_t world, int *unique) JL_CANSAFEPOINT
 {
+    *unique = 1;
     jl_binding_partition_t *bpart = jl_get_binding_partition(b, world);
     jl_walk_binding_inplace(&b, &bpart, world);
     if (jl_binding_kind(bpart) == PARTITION_KIND_IMPLICIT_CONST) {
         struct implicit_search_resolution resolution = jl_resolve_implicit_import(b, NULL, world, 0);
-        if (!resolution.debug_only_ultimate_binding)
-            jl_error("Constant binding was imported from multiple modules");
-        b = resolution.debug_only_ultimate_binding;
+        if (resolution.debug_only_ultimate_binding)
+            b = resolution.debug_only_ultimate_binding;
+        else
+            *unique = 0;
     }
     return b;
 }
 
-// return module of binding
+// Follow the imports of `b` in `world`, including implicit imports of constants, and return the
+// binding at the end. Its name can differ from that of `b` (`using A: x as y`). A constant that
+// comes from several bindings is only followed to the binding that imports it from all of them.
+JL_DLLEXPORT jl_binding_t *jl_get_ultimate_binding(jl_binding_t *b, size_t world) JL_CANSAFEPOINT
+{
+    int unique;
+    return get_ultimate_binding(b, world, &unique);
+}
+
+// Return the module of the binding that `var` resolves to in `m`, or NULL if `var` is a constant
+// that was implicitly imported from several bindings, so that no single module owns it.
 JL_DLLEXPORT jl_module_t *jl_get_module_of_binding(jl_module_t *m, jl_sym_t *var) JL_CANSAFEPOINT
 {
-    jl_binding_t *b = jl_get_module_binding(m, var, 1);
-    return jl_get_ultimate_binding(b, jl_current_task->world_age)->globalref->mod;
+    int unique;
+    jl_binding_t *b = get_ultimate_binding(jl_get_module_binding(m, var, 1), jl_current_task->world_age, &unique);
+    return unique ? b->globalref->mod : NULL;
 }
 
 static NOINLINE void print_backdate_admonition(jl_binding_t *b) JL_NOTSAFEPOINT

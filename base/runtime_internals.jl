@@ -226,9 +226,11 @@ end
 # `@deprecate` deprecates a method rather than the binding, so it is intentionally not reported here.
 isdeprecated(m::Module, s::Symbol) = ccall(:jl_is_binding_deprecated, Cint, (Any, Any), m, s) != 0
 
+# The module that owns the binding that `s` resolves to in `m`, or `nothing` if there is no single
+# owner, because `s` is a constant that several modules in the `using`s of `m` define (with the same value).
 function binding_module(m::Module, s::Symbol)
     p = ccall(:jl_get_module_of_binding, Ptr{Cvoid}, (Any, Any), m, s)
-    p == C_NULL && return m
+    p == C_NULL && return nothing
     return unsafe_pointer_to_objref(p)::Module
 end
 

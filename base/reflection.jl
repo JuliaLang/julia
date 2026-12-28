@@ -1090,7 +1090,9 @@ function which(mdl::Module, symbol::Symbol)
     if !isdefinedglobal(mdl, symbol)
         error("\"$symbol\" is not defined in module $mdl")
     end
-    return binding_module(mdl, symbol)
+    owner = binding_module(mdl, symbol)
+    owner === nothing && error("Constant binding was imported from multiple modules")
+    return owner
 end
 
 # function reflection

@@ -467,6 +467,39 @@ end
     end
 end
 
+# issue #60102: names that are the same constant in several `using`ed modules
+module MultiSource60102
+    export Inner, func, @mac, Typ, Param
+    "Inner docstring 60102"
+    module Inner end
+    "func docstring 60102"
+    func() = 1
+    "mac docstring 60102"
+    macro mac() end
+    "Typ docstring 60102"
+    struct Typ end
+    "Param docstring 60102"
+    struct Param{T} end
+end
+module MultiSourceAlias60102
+    import ..MultiSource60102 as M
+    export func, @mac, Typ, Param
+    const func = M.func
+    const var"@mac" = M.var"@mac"
+    const Typ = M.Typ
+    const Param = M.Param
+end
+module MultiSourceUser60102
+    using ..MultiSource60102, ..MultiSource60102.Inner, ..MultiSourceAlias60102
+end
+@testset "help for constants with several sources (#60102)" begin
+    @testset "$name" for name in ("Inner", "func", "@mac", "Typ", "Param")
+        docstr = string(eval(REPL.helpmode(IOBuffer(), name, MultiSourceUser60102)))
+        @test contains(docstr, "$(lstrip(name, '@')) docstring 60102")
+        @test Base.Docs.hasdoc(MultiSourceUser60102, Symbol(name))
+    end
+end
+
 module TestSuggestPublic
     export dingo
     public dango
