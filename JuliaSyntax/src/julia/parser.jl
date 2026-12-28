@@ -3759,8 +3759,10 @@ function parse_atom(ps::ParseState, check_identifiers=true, has_unary_prefix=fal
                 bump(ps, TRIVIA_FLAG)
             else
                 # 'a  ==>  (char 'a' (error-t))
-                bump_invisible(ps, K"error", TRIVIA_FLAG,
-                               error="unterminated character literal")
+                bump_invisible(ps, K"error", TRIVIA_FLAG)
+                # Start at the opening quote, because the literal may extend
+                # over many lines, up to the end of the file.
+                emit_diagnostic(ps, mark, error="unterminated character literal")
             end
         end
         emit(ps, mark, K"char")

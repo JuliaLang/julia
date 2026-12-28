@@ -254,9 +254,23 @@ end
     @test diagnostic("x = '\\k'") ==
         Diagnostic(6, 7, :error, "invalid escape sequence")
     @test diagnostic("'\\", allow_multiple=true) == [
-        Diagnostic(2, 2, :error, "invalid escape sequence"),
-        Diagnostic(3, 2, :error, "unterminated character literal")
+        Diagnostic(1, 2, :error, "unterminated character literal"),
+        Diagnostic(2, 2, :error, "invalid escape sequence")
     ]
+    # Missing closing quote (issue #53563)
+    @test diagnostic("x = '") ==
+        Diagnostic(6, 5, :error, "unterminated character literal")
+    @test diagnostic("x = 'a") ==
+        Diagnostic(5, 6, :error, "unterminated character literal")
+    @test diagnostic("x = 'abc") ==
+        Diagnostic(5, 8, :error, "unterminated character literal")
+    @test diagnostic("'\n\n") ==
+        Diagnostic(1, 3, :error, "unterminated character literal")
+    @test diagnostic("x = 'a\ny = 2\n") ==
+        Diagnostic(5, 13, :error, "unterminated character literal")
+    # Whitespace before the closing quote, due to a tokenization error
+    @test diagnostic("x in'cd '") ==
+        Diagnostic(6, 7, :error, "character literal contains multiple characters")
     # Various cases from Base
     @test diagnostic("'\\xff\\xff\\xff\\xff'") ==
         Diagnostic(2, 17, :error, "character literal contains multiple characters")
