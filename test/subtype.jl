@@ -4117,6 +4117,10 @@ end
     @test typeintersect(Tuple{Tuple{T},T,Any} where T, Tuple{S,S,U} where S where U) === Union{}
 end
 
+# a length difference where only the shorter tuple has a known length
+@test typeintersect(Tuple{Tuple{Tuple{Int,Vararg{Int}}}, Vararg{Tuple{NTuple{N,Int}, Vararg{Int,N}}}} where N, Tuple{Vararg{T}} where T) ==
+    Tuple{Tuple{Tuple{Int,Vararg{Int}}}}
+
 # issue #65566: each variable of a `Union` member used to be intersected twice, nested
 struct Cache65566{P, M} end
 struct Problem65566{A, B, C, D, E, F, G, H, I, J} end
