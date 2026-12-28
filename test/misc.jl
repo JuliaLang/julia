@@ -704,6 +704,11 @@ end
 @test summarysize(Vector{Union{Nothing,Missing}}(undef, 16)) < summarysize(Vector{Union{Nothing,Missing}}(undef, 32))
 @test summarysize(Vector{Nothing}(undef, 16)) == summarysize(Vector{Nothing}(undef, 32))
 @test summarysize(S32881()) == sizeof(Int)
+# issue #54023 - the length and the trailing NUL byte of a String are part of its size
+for s in ("", "hey", "1234567", "\0", "∀x")
+    @test summarysize(s) == sizeof(Int) + ncodeunits(s) + 1
+    @test summarysize(s; count=true) == 1
+end
 # issue #64767
 @test summarysize(Type{Int8}) == sizeof(Int)
 
