@@ -524,6 +524,27 @@ end
     @test parse_dl_name_version("libfoo-bar.dll", "windows") == ("libfoo-bar", nothing)
 end
 
+@testset "version symbols of libstdc++" begin
+    # `dlsym` doesn't find these symbols before glibc 2.28, and then we look for them in the file.
+    # Both must work with any glibc. On other platforms, the symbols may not exist.
+    file_has_symbol = BinaryPlatforms._file_has_symbol
+    has_version_symbol = BinaryPlatforms._has_version_symbol
+    if Sys.islinux() && libc(HostPlatform()) == "glibc"
+        for path in filter(p -> startswith(basename(p), "libstdc++.so"), Libdl.dllist())
+            handle = Libdl.dlopen(path, Libdl.RTLD_NOLOAD)
+            for name in ("GLIBCXX_3.4", "GLIBCXX_3.4.18")
+                @test file_has_symbol(path, name)
+                @test has_version_symbol(handle, name)
+            end
+            @test !file_has_symbol(path, "GLIBCXX_3.4.9999")
+            @test !has_version_symbol(handle, "GLIBCXX_3.4.9999")
+            Libdl.dlclose(handle)
+        end
+    end
+    @test !file_has_symbol(joinpath(@__DIR__, "does-not-exist.so"), "GLIBCXX_3.4")
+    @test !file_has_symbol(@__FILE__, "GLIBCXX_3.4")
+end
+
 @testset "Sys.is* overloading" begin
     # Test that we can indeed ask if something is linux or windows, etc...
     @test Sys.islinux(P("aarch64", "linux"))
