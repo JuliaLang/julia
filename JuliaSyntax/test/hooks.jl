@@ -113,7 +113,7 @@ end
         @test Meta.isexpr(err, :incomplete)
         @test err.args[1] isa Meta.ParseError
         exc = err.args[1]
-        @test exc.msg == "ParseError:\n# Error @ none:1:2\n\"\n#└ ── unterminated string literal"
+        @test exc.msg == "ParseError:\n# Error @ none:1:1\n\"\n╙ ── unterminated string literal"
         @test exc.detail isa JuliaSyntax.ParseError
         @test exc.detail.incomplete_tag === :string
 
