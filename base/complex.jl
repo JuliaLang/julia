@@ -1169,3 +1169,8 @@ end
 eps(z::Complex{<:AbstractFloat}) = hypot(eps(real(z)), eps(imag(z)))
 
 eps(::Type{Complex{T}}) where {T<:AbstractFloat} = sqrt(2*one(T))*eps(T)
+
+## Elements of `LinRange` ##
+
+_lerpi(j, d, a::Complex, b::Complex) =
+    Complex(_lerpi(j, d, real(a), real(b)), _lerpi(j, d, imag(a), imag(b)))

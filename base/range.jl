@@ -1026,7 +1026,16 @@ function unsafe_getindex(r::StepRangeLen{T}, i::Integer) where T
 end
 unsafe_getindex(r::LinRange, i::Integer) = lerpi(i-oneunit(i), r.lendiv, r.start, r.stop)
 
-lerpi(j::Integer, d::Integer, a::T, b::T) where {T<:Number} = T(_lerp(j/d, a, b))
+lerpi(j::Integer, d::Integer, a::T, b::T) where {T<:Number} = T(_lerpi(j, d, a, b))
+
+# `lerpi` without the conversion to the element type. Arrays apply this to their elements.
+_lerpi(j, d, a, b) = _lerp(j/d, a, b)
+
+function _lerpi(j, d, a::T, b::T) where {T<:AbstractFloat}
+    # `j/d` is normally a `Float64`, which is not enough if `T` is more precise
+    F = promote_type(T, typeof(j/d))
+    return _lerp(F(j)/d, a, b)
+end
 
 function _lerp(t, a, b)
     s = one(t)
