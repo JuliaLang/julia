@@ -2870,6 +2870,21 @@ let src = code_typed1(()) do
     @test count(iscall((src, isdefined)), src.code) == 0
 end
 
+# only eliminate `isdefined` and `getfield` with an atomic ordering if that is valid
+let f(x) = isdefined(Ref(x), :x, true)
+    @test_throws TypeError f(1)
+end
+let f(x, order) = getfield(Ref(x), :x, order, :not_atomic) # the last argument is `boundscheck`
+    src = code_typed1(f, (Int,Int))
+    @test count(iscall((src, getfield)), src.code) == 1
+    @test_throws TypeError f(1, 1)
+end
+let f(x) = getfield(Some(x), :value, :acquire, :not_atomic)
+    @test_throws TypeError f(1)
+end
+@test fully_eliminated(x -> getfield(Ref(x), :x, :not_atomic, true), (Int,); retval=Core.Argument(2))
+@test fully_eliminated(x -> isdefined(Ref(x), :x, :not_atomic), (Int,); retval=true)
+
 # eliminating a `setfield!` must keep its return value
 sroa_setfield_return(y::Int) = setfield!(Ref(0), :x, y)
 let src = code_typed1(sroa_setfield_return, (Int,))

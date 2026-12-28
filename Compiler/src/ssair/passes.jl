@@ -1525,8 +1525,9 @@ function sroa_pass!(ir::IRCode, inlining::Union{Nothing,InliningState}=nothing)
             end
         elseif f === getfield
             3 <= length(stmt.args) <= 5 || continue
-            if length(stmt.args) == 5
-                field_ordering = argextype(stmt.args[5], compact)
+            if length(stmt.args) == 5 # both an ordering and a `boundscheck`
+                field_ordering = argextype(stmt.args[4], compact)
+                widenconst(argextype(stmt.args[5], compact)) === Bool || continue
             elseif length(stmt.args) == 4
                 field_ordering = argextype(stmt.args[4], compact)
                 widenconst(field_ordering) === Bool && (field_ordering = :unspecified)
@@ -1536,7 +1537,6 @@ function sroa_pass!(ir::IRCode, inlining::Union{Nothing,InliningState}=nothing)
             is_isdefined = true
             if length(stmt.args) == 4
                 field_ordering = argextype(stmt.args[4], compact)
-                widenconst(field_ordering) === Bool && (field_ordering = :unspecified)
             end
         elseif f === Core.finalizer
             3 <= length(stmt.args) <= 5 || continue
