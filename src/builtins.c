@@ -3083,6 +3083,17 @@ int equiv_type(jl_value_t *ta, jl_value_t *tb, int supers) JL_CANSAFEPOINT
         a = jl_instantiate_unionall(ua, (jl_value_t*)ub->var);
         b = ub->body;
     }
+    // The check above compared UnionAlls, whose equality depends neither on the names nor on
+    // the order of their variables: `Super{A,B} where {A,B}` == `Super{B,A} where {A,B}`.
+    // Now that the parameters are known to match, put those of ta in place of those of tb
+    // and compare the supertypes again, with these variables free.
+    if (supers) {
+        b = jl_substitute_datatype((jl_value_t*)jl_atomic_load_relaxed(&dtb->super), dtb, dta);
+        for (size_t i = 0; i < jl_nparams(dta); i++)
+            b = jl_substitute_var(b, (jl_tvar_t*)jl_tparam(dtb, i), jl_tparam(dta, i));
+        if (!jl_types_equal((jl_value_t*)jl_atomic_load_relaxed(&dta->super), b))
+            goto no;
+    }
     JL_GC_POP();
     return 1;
  no:

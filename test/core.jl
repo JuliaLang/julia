@@ -6422,6 +6422,40 @@ end
 # make sure in either case that the field type matches the definition
 @test fieldtype(DictLike, 1) === DictLike
 
+# issue #47939, type redefinitions that use other parameters in the supertype
+module M47939
+using Test
+abstract type S{X,Y} end
+function redefine(def1, def2)
+    Core.eval(@__MODULE__, def1)
+    old = Core.eval(@__MODULE__, :T)
+    Core.eval(@__MODULE__, def2)
+    return old, Core.eval(@__MODULE__, :T)
+end
+@testset "$(def(:(S{A,B})).head) type" for def in (super -> :(abstract type T{A,B} <: $super end),
+                                                   super -> :(primitive type T{A,B} <: $super 8 end),
+                                                   super -> :(struct T{A,B} <: $super; x::A; end))
+    for (super1, super2) in ((:(S{A,B}), :(S{A,B})),
+                             (:(S{A,Int}), :(S{A,Int})),
+                             (:(S{T{A,B},Int}), :(S{T{A,B},Int})),
+                             (:(S{Union{A,Vector{B}},B}), :(S{Union{Vector{B},A},B})),
+                             (:(S{Vector{<:A},T}), :(S{Vector{<:A},T})))
+        old, new = redefine(def(super1), def(super2))
+        @test new === old
+    end
+    for (super1, super2, super) in ((:(S{A,B}), :(S{B,A}), S{String,Int}),
+                                    (:(S{A,Int}), :(S{B,Int}), S{String,Int}),
+                                    (:(S{Vector{<:A},B}), :(S{Vector{<:B},A}), S{Vector{<:String},Int}))
+        old, new = redefine(def(super1), def(super2))
+        @test new !== old
+        @test supertype(new{Int,String}) == super
+    end
+    old, new = redefine(def(:(S{T{A,B},Int})), def(:(S{T{B,A},Int})))
+    @test new !== old
+    @test supertype(new{Int,String}) === S{new{String,Int},Int}
+end
+end # module M47939
+
 # initialization of Vector{Core.TypeofBottom}
 let a = Vector{Core.TypeofBottom}(undef, 2)
     @test a[1] == Union{}
