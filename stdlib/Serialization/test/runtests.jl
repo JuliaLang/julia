@@ -656,6 +656,41 @@ let s = join(rand('a':'z', 1024)), io = IOBuffer()
     @test Base.summarysize(s2) < 2*sizeof(s)
 end
 
+# issue #56815: the body of an anonymous function with keyword arguments is a global function,
+# if the anonymous function is created at top level. `@eval` does that here.
+@testset "anonymous functions with keyword arguments" begin
+    roundtrip(x) = deserialize(IOBuffer(sprint(serialize, x)))
+    f = @eval Main ((x, y::T=1; p=x, kw...) where {T}) -> (x, y, p, T, values(kw))
+    outer = @eval Main (; p=2) -> ((; q=p) -> (p, q))
+    body = Base.bodyfunction(which(outer, ()))
+    @test parentmodule(body) === Main
+    fs = roundtrip((f, outer, body))
+    for (f2, outer2, body2) in (fs, roundtrip(fs))
+        @test f2 !== f && outer2 !== outer && body2 !== body
+        @test invokelatest(f2, 3) === (3, 1, 3, Int, (;))
+        @test invokelatest(f2, 3, 'a'; q=4, p=5) === (3, 'a', 5, Char, (; q=4))
+        @test invokelatest(invokelatest(outer2)) === (2, 2)
+        @test invokelatest(invokelatest(outer2; p=3); q=4) === (3, 4)
+        @test invokelatest(invokelatest(body2, 5, outer2)) === (5, 5)
+    end
+    # A new process does not have a function with the name of the body
+    code = "using Serialization; f, outer = deserialize(stdin); print((f(3; p=5, q=4), outer()(q=4)))"
+    cmd = `$(Base.julia_cmd()) --startup-file=no -e $code`
+    @test read(pipeline(IOBuffer(sprint(serialize, (f, outer))), cmd), String) ==
+        string(((3, 1, 5, Int, (; q=4)), (2, 4)))
+
+    # The body of a global function is sent by name, as the function itself, until its name is redefined
+    named = @eval Main named56815(; p=2) = p
+    body = Base.bodyfunction(which(named, ()))
+    @test roundtrip((named, body)) === (named, body)
+    @test Base.uncompressed_ast(roundtrip(which(named, ()))).code == Base.uncompressed_ast(which(named, ())).code
+    @eval Main const named56815 = nothing
+    named2 = roundtrip(named)
+    @test named2 !== named
+    @test invokelatest(named2) === 2
+    @test invokelatest(named2; p=3) === 3
+end
+
 # issue #39895
 @eval Main begin
     using Serialization

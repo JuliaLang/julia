@@ -580,7 +580,7 @@ function serialize(s::AbstractSerializer, meth::Method)
     serialize(s, meth.constprop)
     serialize(s, meth.purity)
     if isdefined(meth, :source)
-        serialize(s, Base._uncompressed_ast(meth))
+        serialize(s, embed_anonymous_kwbody(Base._uncompressed_ast(meth)))
     else
         serialize(s, nothing)
     end
@@ -776,6 +776,42 @@ function serialize_typename(s::AbstractSerializer, t::Core.TypeName)
     nothing
 end
 
+# The body of a function with keyword arguments is a function of its own. Its arguments are the
+# keyword arguments, the original function and the positional arguments. If the original function
+# was defined at top level, its methods refer to this function by name, as a global.
+# If the global `name` of `Main` is such a function, for an original function that is sent whole,
+# return it, else `nothing`. It has to be sent whole, too: the receiver may not have it, and if it
+# does, the method does not accept the new type that the original function gets there (#56815).
+function anonymous_kwbody(name::Symbol)
+    unsafe_load(unsafe_convert(Ptr{UInt8}, name)) == UInt8('#') || return nothing # hidden name
+    invokelatest(isdefinedglobal, Main, name) || return nothing
+    f = invokelatest(getglobal, Main, name)
+    isa(f, Function) && typeof(f).name.singletonname === name || return nothing
+    for m in methods(f)
+        params = (unwrap_unionall(m.sig)::DataType).parameters
+        0 < m.nkw <= length(params) - 2 || continue
+        original = params[m.nkw + 2]
+        isa(original, DataType) && should_send_whole_type(original) && return f
+    end
+    return nothing
+end
+
+# Put the functions that `anonymous_kwbody` finds into the code, in place of their names.
+function embed_anonymous_kwbody(src::CodeInfo)
+    copied = false
+    for (i, x) in pairs(src.code)
+        isa(x, GlobalRef) && x.mod === Main || continue
+        f = anonymous_kwbody(x.name)
+        f === nothing && continue
+        if !copied
+            src = copy(src)
+            copied = true
+        end
+        src.code[i] = f
+    end
+    return src
+end
+
 # decide whether to send all data for a type (instead of just its name)
 function should_send_whole_type(t::DataType)
     tn = t.name
@@ -784,6 +820,7 @@ function should_send_whole_type(t::DataType)
     name = tn.singletonname
     mod = tn.module
     mod === __deserialized_types__ && return true
+    mod === Main && isa(anonymous_kwbody(name), t) && return true
     isanonfunction = mod === Main && # only Main
         t.super === Function && # only Functions
         unsafe_load(unsafe_convert(Ptr{UInt8}, tn.name)) == UInt8('#') && # hidden type
