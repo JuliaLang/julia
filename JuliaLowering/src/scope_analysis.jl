@@ -250,7 +250,8 @@ function needs_resolution(ex)
 end
 
 # Resolve a (sym, layer) in the current scope.  GlobalRefs may skip this step.
-function resolve_name(ctx, ex; exclude_toplevel_globals=false)
+function resolve_name(ctx, ex; exclude_toplevel_globals=false,
+                      exclude_typevars=false)
     # TODO: probably want to cache these lookups
     nk = NameKey(ex)
     ex.mod isa Module || for sid in Iterators.reverse(ctx.scope_stack)
@@ -258,6 +259,7 @@ function resolve_name(ctx, ex; exclude_toplevel_globals=false)
         isnothing(bid) && continue
         b = get_binding(ctx, bid)
         if b.kind === :typevar
+            exclude_typevars && continue
             # only visible to lifted scopes in the same lambda (we should only
             # hit this when we filter sparams with `used_typevars`)
             s0 = ctx.scopes[ctx.scope_stack[end]]
@@ -700,6 +702,16 @@ function _resolve_scopes(ctx::ScopeResolutionContext, ex::SyntaxTree,
             end
         end
         resolved
+    elseif k == :function_type || k == :method
+        # The first child is usually the name of the function.  A static
+        # parameter can have the same name, as in `T(x::T) where T`, but doesn't
+        # hide a local function here.  It does hide a global one (see issue
+        # #32531).
+        f = head(ex[1]) === :identifier ?
+            resolve_name(ctx, ex[1]; exclude_typevars=true) : nothing
+        fname = !isnothing(f) && f.kind === :local ?
+            newleaf(ex[1], :bindingid, f.id) : _resolve_scopes(ctx, ex[1], scope)
+        @ast ctx ex [k fname _resolve_scopes(ctx, children(ex)[2:end], scope)...]
     elseif k == :constdecl
         if !is_top_scope(enclosing_lambda(ctx, scope))
             throw(LoweringError(ex, "unsupported `const` inside function"))
