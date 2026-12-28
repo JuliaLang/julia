@@ -3985,7 +3985,7 @@ function intrinsic_exct(𝕃::AbstractLattice, f::IntrinsicFunction, argtypes::V
         warg1 = widenconst(arg1)
         warg2 = widenconst(arg2)
         if !(warg1 === warg2 && isprimitivetype(warg1))
-            return Union{TypeError, DivideError}
+            return Union{ErrorException, DivideError}
         end
         if !div_nothrow(f, arg1, arg2)
             return DivideError
