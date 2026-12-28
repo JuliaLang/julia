@@ -875,6 +875,10 @@ end
 
     @test_throws "dot expressions are not lowered to a single function call" @which a .= 1 + 2
     @test_throws "syntax:" @eval @which round(1; digits(3))
+
+    # issue #40073: no argument at all
+    @test_throws "@code_warntype expects one non-keyword argument" @eval @code_warntype
+    @test_throws "@code_typed expects one non-keyword argument" @eval @code_typed
 end
 
 using InteractiveUtils: editor, editor_matches, define_editor, find_source, EDITOR_CALLBACKS
