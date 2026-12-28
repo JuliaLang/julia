@@ -606,3 +606,19 @@ let interp = InvalidationTester()
     @test ci.max_world != typemax(UInt)
     @test ci.max_world <= world
 end
+
+# Packages extend `sizeof(::Type)`, which must not invalidate the compiler.
+module ExtendedSizeof
+    struct Sized end
+end
+let isvalid(mi) = isdefined(mi, :cache) && mi.cache.max_world == typemax(UInt)
+    mis = map([(Compiler.count_const_size, (Any, Bool)),
+               (Compiler.is_valid_type_for_apply_rewrite,
+                (Any, Compiler.OptimizationParams))]) do (f, types)
+        @test precompile(f, types)
+        only(Base.method_instances(f, types, Base.get_world_counter()))
+    end
+    @test all(isvalid, mis)
+    @eval Base.sizeof(::Type{ExtendedSizeof.Sized}) = 1
+    @test all(isvalid, mis)
+end

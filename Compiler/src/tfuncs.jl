@@ -2750,7 +2750,7 @@ function unsafe_memoryref_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, 
     memtype = widenconst(argtypes[1])
     isconcretetype(memtype) && memtype <: MemoryRef || return false
     S = memtype.parameters[2]
-    isbitstype(S) && sizeof(S) > 0 || return false
+    isbitstype(S) && Core.sizeof(S) > 0 || return false
     widenconst(argtypes[3]) <: Int || return false
     if isget
         typ = argtypes[2]

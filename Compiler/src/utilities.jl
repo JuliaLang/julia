@@ -54,7 +54,7 @@ function count_const_size(@nospecialize(x), count_self::Bool = true)
     end
     isbits(x) && return Core.sizeof(x)
     dt = typeof(x)
-    sz = count_self ? sizeof(dt) : 0
+    sz = count_self ? Core.sizeof(dt) : 0
     sz > MAX_INLINE_CONST_SIZE && return MAX_INLINE_CONST_SIZE + 1
     dtfd = DataTypeFieldDesc(dt)
     for i = 1:Int(datatype_nfields(dt))
