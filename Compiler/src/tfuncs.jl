@@ -211,8 +211,8 @@ add_tfunc(mul_float, 2, 2, math_tfunc, 4)
 add_tfunc(div_float, 2, 2, math_tfunc, 10)
 add_tfunc(min_float, 2, 2, math_tfunc, 1)
 add_tfunc(max_float, 2, 2, math_tfunc, 1)
-add_tfunc(fma_float, 3, 3, math_tfunc, 8)
-add_tfunc(muladd_float, 3, 3, math_tfunc, 8)
+add_tfunc(fma_float, 3, 3, math_tfunc, 4)
+add_tfunc(muladd_float, 3, 3, math_tfunc, 4)
 
 # fast arithmetic
 add_tfunc(neg_float_fast, 1, 1, math_tfunc, 1)

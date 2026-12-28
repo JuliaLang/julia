@@ -2852,6 +2852,18 @@ let m = Module()
     @test assign_cost == Compiler.T_FFUNC_COST[Compiler.find_tfunc(Core.setglobal!)]
 end
 
+# `muladd` and `fma` must not cost more than the multiplication and addition they replace, or
+# `evalpoly` is inlined for fewer coefficients than Horner's rule written out with `*` and `+`
+let cost(f) = Compiler.T_IFUNC_COST[Int(reinterpret(Int32, f)) + 1]
+    mul_add_cost = cost(Core.Intrinsics.mul_float) + cost(Core.Intrinsics.add_float)
+    @test cost(Core.Intrinsics.muladd_float) <= mul_add_cost
+    @test cost(Core.Intrinsics.fma_float) <= mul_add_cost
+end
+let src = code_typed1((x, p) -> evalpoly(x, p), (Float64, NTuple{20,Float64}))
+    @test count(isinvoke(:evalpoly), src.code) == 0
+    @test count(iscall((src, Core.Intrinsics.muladd_float)), src.code) == 19
+end
+
 # `typename` of a non-constant `DataType` is inlined rather than left as a dynamic call,
 # and still folds for a constant argument
 let src = code_typed1((DataType,)) do x
