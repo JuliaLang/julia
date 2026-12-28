@@ -469,9 +469,18 @@ function keyworddoc(__source__, __module__, str, def::Base.BaseDocs.Keyword)
     return :($setindex!($(keywords), $docstr, $(esc(quot(def.name)))); nothing)
 end
 
+# The binding to document when the definition of `b` has returned `f`. This is not `b` if macro
+# hygiene has resolved the name in another module.
+definedbinding(b::Binding, @nospecialize f) = defined(b) && resolve(b) === f ? b : aliasof(f, b)
+
 function objectdoc(__source__, __module__, str, def, expr, sig = :(Union{}))
     @nospecialize str def expr sig
     binding = esc(bindingexpr(namify(expr)))
+    if isexpr(def, :macro) || (isexpr(def, :global, 1) && Base.is_function_def(def.args[1]))
+        # A macro that returns one of these without `esc` defines it in its own module, not in
+        # `__module__`, so get the binding from the result of the definition (`val` below)
+        binding = :($definedbinding($binding, val))
+    end
     docstr  = esc(docexpr(__source__, __module__, lazy_iterpolate(str), metadata(__source__, __module__, expr, false)))
     # Store the result of the definition and return it after documenting
     docex = :($(doc!)($__module__, $binding, $docstr, $(esc(sig))))
