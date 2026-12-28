@@ -1010,6 +1010,73 @@ end
     @test read(io) == data
 end
 
+@testset "#65759 data that cannot be resized or replaced" begin
+    new_data() = view(collect(b"_abcdef_"), 2:7)
+    new_buffer(; kws...) = IOBuffer(new_data(); read=true, write=true, truncate=false, kws...)
+
+    # There is no way to make room, and trying to leaves the buffer as it was
+    io = seekend(new_buffer())
+    @test_throws ArgumentError write(io, 0x01)
+    @test_throws ArgumentError write(io, "xyz")
+    @test_throws ArgumentError truncate(io, 7)
+    @test_throws ArgumentError copy(io)
+    @test position(io) == 6
+    @test take!(io) == b"abcdef"
+    # `take!` ends the ownership of the data, so this would need new storage too
+    @test_throws ArgumentError write(io, 0x01)
+    @test_throws ArgumentError truncate(io, 1)
+    @test_throws ArgumentError copy(io)
+    @test close(io) === nothing
+
+    # No new storage is needed if `maxsize` limits the buffer to the data ...
+    io = seek(new_buffer(maxsize=6), 4)
+    @test write(io, "xyz") == 2
+    @test write(io, 0x01) == 0
+    @test take!(io) == b"abcdxy"
+
+    strided = view(collect(0x01:0x08), 1:2:7)
+    io = seekend(IOBuffer(strided; read=true, write=true, truncate=false, maxsize=4))
+    @test write(io, "xyz") == 0
+    @test take!(io) == [0x01, 0x03, 0x05, 0x07]
+    @test strided == [0x01, 0x03, 0x05, 0x07]
+
+    # ... or if the data has enough room
+    io = new_buffer()
+    truncate(io, 2)
+    truncate(io, 5)
+    @test take!(io) == b"ab\0\0\0"
+
+    # ... or if compaction makes enough room: it moves the bytes that are left to the start
+    for maxsize in (6, 8)
+        io = PipeBuffer(new_data(); maxsize)
+        @test read(io, 4) == b"abcd"
+        @test write(io, "xyz") == 3
+        @test read(io) == b"efxyz"
+    end
+    io = PipeBuffer(new_data())
+    @test read(io) == b"abcdef"
+    @test write(io, "xyz") == 3
+    @test read(io) == b"xyz"
+    @test position(io) == 9
+
+    io = new_buffer()
+    @test close(io) === nothing
+    @test !isopen(io)
+end
+
+@testset "growing data that is not a Memory" begin
+    # `similar` of a `GenericArray` is a `GenericArray`, so it can be replaced
+    io = IOBuffer(Test.GenericArray(collect(b"abc")); read=true, write=true, truncate=false)
+    @test read(io, UInt8) == UInt8('a')
+    io2 = copy(io)
+    seekend(io)
+    @test write(io, "def") == 3
+    @test take!(io) == b"abcdef"
+    @test typeof(io2) == typeof(io)
+    @test read(io2) == b"bc"
+    @test close(io2) === nothing
+end
+
 @testset "Writing Char to full buffer" begin
     io = IOBuffer(;maxsize=1)
     write(io, 'a')
