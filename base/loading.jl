@@ -3218,6 +3218,16 @@ function __require(into::Module, mod::Symbol)
         # Core.println("require($(PkgId(into)), $mod) -> $uuidkey_env")
         if uuidkey_env === nothing
             where = PkgId(into)
+            pkg = package_of_toplevel_module(where)
+            if pkg != where
+                if identify_package_env(pkg, String(mod)) !== nothing
+                    throw(ArgumentError("""
+                    Cannot load (`using/import`) module $mod into module $into
+                    because package `$(pkg.name)` is expected to load its dependencies in the module `$(pkg.name)`:
+                    check for typos in package module name"""))
+                end
+                where = pkg
+            end
             if where.uuid === nothing
                 hint, dots = invokelatest(check_for_hint, into, mod)
                 hint_message = hint ? ", maybe you meant `import/using $(dots)$(mod)`" : ""
@@ -3252,6 +3262,18 @@ function __require(into::Module, mod::Symbol)
         LOADING_CACHE[] = outer
     end
     end
+end
+
+# While a package is loaded, all modules that its code defines at top level get the UUID of the
+# package, whatever their names are. Return the package that is being loaded if `where` identifies
+# such a module, and otherwise `where`.
+function package_of_toplevel_module(where::PkgId)
+    assert_havelock(require_lock)
+    (where.uuid === nothing || haskey(package_locks, where)) && return where
+    for pkg in keys(package_locks)
+        pkg.uuid === where.uuid && return pkg
+    end
+    return where
 end
 
 function find_unsuitable_manifests_versions()
