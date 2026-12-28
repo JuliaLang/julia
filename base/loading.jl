@@ -220,10 +220,12 @@ mutable struct CachedTOMLDict
     mtime::Float64
     size::Int64
     hash::UInt32
+    time::Float64 # when the file was read
     d::Dict{String, Any}
 end
 
 function CachedTOMLDict(p::TOML.Parser, path::String)
+    t = time()
     s = stat(path)
     content = read(path)
     crc32 = _crc32c(content)
@@ -235,26 +237,28 @@ function CachedTOMLDict(p::TOML.Parser, path::String)
         s.mtime,
         s.size,
         crc32,
+        t,
         d,
    )
 end
 
 function get_updated_dict(p::TOML.Parser, f::CachedTOMLDict)
+    t = time()
     s = stat(f.path)
-    # note, this might miss very rapid in-place updates, such that mtime is
-    # identical but that is solvable by not doing in-place updates, and not
-    # rapidly changing these files
-    if s.inode != f.inode || s.mtime != f.mtime || f.size != s.size
+    # Some file systems store the time in units of up to 2 seconds. So if the file had just been
+    # changed when it was read, it can have been changed again and still have the same `mtime`.
+    if s.inode != f.inode || s.mtime != f.mtime || f.size != s.size || f.time - f.mtime < 2
         content = read(f.path)
         new_hash = _crc32c(content)
         if new_hash != f.hash
-            f.inode = s.inode
-            f.mtime = s.mtime
-            f.size = s.size
-            f.hash = new_hash
             TOML.reinit!(p, String(content); filepath=f.path)
-            return f.d = TOML.parse(p)
+            f.d = TOML.parse(p) # if this throws, the next call has to try again
+            f.hash = new_hash
         end
+        f.inode = s.inode
+        f.mtime = s.mtime
+        f.size = s.size
+        f.time = t
     end
     return f.d
 end
