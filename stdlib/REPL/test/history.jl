@@ -115,6 +115,33 @@ const HISTORY_SAMPLE_INCOMPLETE = """
             @test length(hist) == 0
             close(hist)
         end
+        @testset "Line number in warnings" begin
+            # The warnings give the position in the file, also after an incremental read (#60751)
+            write(hpath, HISTORY_SAMPLE_FORMAT_2)
+            hist = HistoryFile(hpath)
+            @test_logs update!(hist)
+            open(io -> write(io, "\0\0\n", HISTORY_SAMPLE_FORMAT_2), hpath, append=true)
+            nbytes = ncodeunits(HISTORY_SAMPLE_FORMAT_2)
+            warning = Regex("^Malformed history entry: .* at line 10 \\(byte $nbytes\\) in ")
+            # `hist` has read the first 9 lines already
+            hist_new = HistoryFile(hpath)
+            for h in (hist, hist_new)
+                @test_logs (:warn, warning) update!(h)
+                @test length(h) == 6
+                @test_logs update!(h)
+                @test length(h) == 6
+                close(h)
+            end
+            for content in ("    foo", "foo")
+                write(hpath, "# time: 2025-10-18 18:20:59Z\n# mode: julia\n", content, "\n")
+                hist = HistoryFile(hpath)
+                @test_logs(
+                    (:warn, r"^Malformed history content: .* at line 3 \(byte 43\) in "),
+                    (:warn, r"^Malformed history entry: .* at line 3 \(byte 43\) in "),
+                    update!(hist))
+                close(hist)
+            end
+        end
         @testset "Spaces instead of tabs" begin
             write(hpath, HISTORY_SAMPLE_BAD_SPACES)
             hist = HistoryFile(hpath)
