@@ -193,6 +193,13 @@ sockets_watchdog_timer = Timer(_ -> killjob("KILLING BY SOCKETS TEST WATCHDOG\n"
     @test_throws "too many fields in IPv6 address" parse(IPv6, "1:2:3:4:5:6:7::1.2.3.4")
     @test_throws ArgumentError parse(IPv6, "::1:2:3:4:5:6:1.2.3.4")
     @test_throws ArgumentError parse(IPv6, "1:2:3:4:5:6:7:1.2.3.4")
+    # ...and stray whitespace, signs or overlong fields are not accepted there
+    for s in ["\t1:2:3:4:5:6:7::", "+1:2:3:4:5:6:7::", " 1:2:3:4:5:6:7::", "::1:2:3:4:5:6:7 ",
+              "::1:2:3:4:5:6:7\n", "+::1:2:3:4:5:6:7", "::+1:2:3:4:5:6:7", "1:2:3: 4:5:6:7::",
+              "00001:2:3:4:5:6:7::", "::1:2:3:4:5:6:10000", "::1:2:3:4:5: 1.2.3.4",
+              "::1:2:3:4:5:+1.2.3.4", "::1:2:3:4:5:1.2.3.4 "]
+        @test_throws ArgumentError parse(IPv6, s)
+    end
     @test_throws "empty field in IPv4 address" parse(IPv4, "1..2.3")
 
     @test_throws ArgumentError IPv4(-1)

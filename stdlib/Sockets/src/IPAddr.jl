@@ -247,10 +247,16 @@ function parse(::Type{IPv6}, str::AbstractString)
     # split("::1:2:3:4:5:6:7", ':') == ["", "", "1", ..., "7"] has 9 fields,
     # and "::1:2:3:4:5:1.2.3.4" has 8 fields with an embedded IPv4 address.
     # Drop one of the two empty fields so that such addresses are parsed like
-    # any other address with a "::".
+    # any other address with a "::". Only do this when every other field is
+    # strictly well formed (1 to 4 ASCII hex digits, or a dotted IPv4 suffix
+    # of ASCII digits), since `parse(Int, f, base=16)` and `parse(IPv4, f)`
+    # also accept whitespace and signs.
     ipv4_suffix = occursin('.', fields[end])
     if count(isempty, fields) == 2 &&
-       ((length(fields) == 9 && !ipv4_suffix) || (length(fields) == 8 && ipv4_suffix))
+       ((length(fields) == 9 && !ipv4_suffix) || (length(fields) == 8 && ipv4_suffix)) &&
+       all(f -> isempty(f) || (ncodeunits(f) <= 4 && all(c -> isascii(c) && isxdigit(c), f)),
+           ipv4_suffix ? fields[1:end-1] : fields) &&
+       (!ipv4_suffix || all(c -> c == '.' || (isascii(c) && isdigit(c)), fields[end]))
         if isempty(fields[1]) && isempty(fields[2])
             popfirst!(fields)
         elseif length(fields) == 9 && isempty(fields[end-1]) && isempty(fields[end])
