@@ -3764,7 +3764,11 @@
 
 ;; names of arguments and local vars
 (define (lambda-all-vars e)
-  (append (lam:argnames e) (caddr e)))
+  (let ((locl (lam:vinfo e)))
+    (append (lam:argnames e)
+            (if (or (null? locl) (symbol? (car locl)))
+                locl
+                (map vinfo:name (car locl)))))) ; already visited by `analyze-vars`
 
 ;; compute set of non-global variables referenced in a lambda but not bound by it
 (define (free-vars- e tab)
@@ -3795,6 +3799,51 @@
               vi)
     tab))
 
+;; find all subexprs of `e` with one of the given heads, except in closures
+(define (find-in-lambda heads e)
+  (expr-find-all (lambda (x) (and (pair? x) (memq (car x) heads)))
+                 e identity
+                 (lambda (x) (not (and (pair? x) (memq (car x) '(lambda module toplevel)))))))
+
+;; closure conversion copies the declared type of a variable to every assignment, and to every
+;; read if the variable is boxed. a copy can be in a closure that captures the variable, so
+;; every lambda with a copy needs variables of its own for those that are local to the type.
+;; this includes the names of closures in the type, but `resolve-scopes` has moved their
+;; declarations to the surrounding scope, so declare them in the type again.
+(define (declare-closures-inside typ)
+  (let ((names (filter (lambda (n) (and (symbol? n) (eqv? (string.char (string n) 0) #\#)))
+                       (map method-expr-name (find-in-lambda '(method) typ)))))
+    (if (null? names)
+        typ
+        `(block ,@(map (lambda (n) `(local ,n)) (delete-duplicates names)) ,typ))))
+
+;; store the types of `var::T` declarations in `e`, the body of a lambda, in the var-info records
+(define (set-declared-types! e captvars tab)
+  (for-each
+   (lambda (d)
+     (let ((vi (get tab (cadr d) #f)))
+       (if vi
+           (begin (if (not (equal? (vinfo:type vi) '(core Any)))
+                      (error (string "multiple type declarations for \""
+                                     (cadr d) "\"")))
+                  (if (assq (cadr d) captvars)
+                      (error (string "type of \"" (cadr d)
+                                     "\" declared in inner scope")))
+                  (vinfo:set-type! vi (declare-closures-inside (caddr d)))))))
+   (find-in-lambda '(decl) e)))
+
+;; the declared types of `vars`, and of the variables that these types refer to
+(define (declared-types vars tab (seen (table)))
+  (apply append
+         (map (lambda (v)
+                (let ((vi (get tab v #f)))
+                  (if (or (not vi) (has? seen v))
+                      '()
+                      (begin (put! seen v #t)
+                             (cons (vinfo:type vi)
+                                   (declared-types (free-vars (vinfo:type vi)) tab seen))))))
+              vars)))
+
 ;; env:      list of vinfo (should not include globals)
 ;; captvars: list of vinfo
 ;; sp:       list of symbol
@@ -3805,19 +3854,21 @@
   (let* ((args (lam:args e))
          (locl (lam:vinfo e))
          (allv (nconc (map arg-name args) locl))
-         (fv   (let* ((fv (diff (free-vars (lam:body e)) allv))
-                      ;; add variables referenced in declared types for free vars
-                      (dv (apply nconc (map (lambda (v)
-                                              (let ((vi (get tab v #f)))
-                                                (if vi (free-vars (vinfo:type vi)) '())))
-                                            fv))))
-                 (append (diff dv fv) fv)))
+         (fv   (diff (free-vars (lam:body e)) allv))
+         (types (declared-types fv tab))
+         ;; variables that are local to declared types for free vars
+         (tlocl (diff (delete-duplicates
+                       (map cadr (find-in-lambda '(local local-def) `(block ,@types))))
+                      (append allv fv)))
+         ;; add other variables referenced in declared types for free vars
+         (fv   (append (diff (apply append (map free-vars types)) (append tlocl fv)) fv))
          (sig-fv (if methsig (free-vars methsig) '()))
          ;; make var-info records for vars introduced by this lambda
          (vi   (nconc
                 (map (lambda (decl) (make-var-info (decl-var decl)))
                      args)
-                (map make-var-info locl)))
+                (map make-var-info locl)
+                (map (lambda (v) (get tab v #f)) tlocl)))
          (capt-sp (filter (lambda (v) (or (and (memq v fv) (not (memq v new-sp)))
                                           (memq v sig-fv)))
                           sp))
@@ -3830,11 +3881,13 @@
          (new-env (append vi
                           ;; new environment: add our vars
                           (filter (lambda (v) (not (memq (vinfo:name v) allv)))
-                                  env))))
+                                  env)))
+         (new-tab (vinfo-to-table new-env)))
+    (set-declared-types! (lam:body e) cv new-tab)
     (analyze-vars (lam:body e)
                   new-env
                   cv (delete-duplicates (append new-sp sp))
-                  (vinfo-to-table new-env))
+                  new-tab)
     ;; mark all the vars we capture as captured
     (for-each (lambda (v) (vinfo:set-capt! v #t))
               cv)
@@ -3897,17 +3950,14 @@
            (for-each (lambda (x) (analyze-vars x env captvars sp tab))
                      (cdr e))))
         ((decl)
-         ;; handle var::T declaration by storing the type in the var-info
-         ;; record. for non-symbols or globals, emit a type assertion.
-         (let ((vi (get tab (cadr e) #f)))
-           (if vi
-               (begin (if (not (equal? (vinfo:type vi) '(core Any)))
-                          (error (string "multiple type declarations for \""
-                                         (cadr e) "\"")))
-                      (if (assq (cadr e) captvars)
-                          (error (string "type of \"" (cadr e)
-                                         "\" declared in inner scope")))
-                      (vinfo:set-type! vi (caddr e))))))
+         ;; for non-symbols or globals, emit a type assertion. for locals,
+         ;; `set-declared-types!` stored the type in the var-info record.
+         (analyze-vars (caddr e) env captvars sp tab)
+         ;; there can be several copies of the type, so its variables are not single-assigned
+         (for-each (lambda (x)
+                     (let ((vi (get tab (cadr x) #f)))
+                       (if vi (vinfo:set-sa! vi #f))))
+                   (find-in-lambda '(= method) (caddr e))))
         ((lambda)
          (analyze-vars-lambda e env captvars sp '() #f tab))
         ((with-static-parameters)
@@ -3990,8 +4040,9 @@ f(x) = yt(x)
 ;                 (false) ,(length fields))))
 
 
+;; also removes the declared type, which can contain closures that have not been converted
 (define (vinfo:not-capt vi)
-  (list (car vi) (cadr vi) (logand (caddr vi) (lognot 1))))
+  (list (car vi) '(core Any) (logand (caddr vi) (lognot 1))))
 
 (define (clear-capture-bits vinfos)
   (map vinfo:not-capt vinfos))
@@ -4090,6 +4141,12 @@ f(x) = yt(x)
             `((call (core declare_global) ,(cadr ref) (inert ,(caddr ref)) (true))
               (latestworld))))))
 
+;; convert a copy of the declared type of a variable. each copy defines its own closures, so
+;; use empty tables, and look for the methods of these closures only in `typ`.
+(define (cl-convert-declared-type typ fname lam interp opaq toplevel-pure parsed-method-stack globals locals)
+  (cl-convert typ fname `(lambda ,(lam:args lam) ,(lam:vinfo lam) ,typ)
+              (table) (table) #f interp opaq toplevel-pure parsed-method-stack globals locals))
+
 ;; convert assignment to a closed variable to a setfield! call.
 ;; while we're at it, generate `convert` calls for variables with
 ;; declared types.
@@ -4106,14 +4163,14 @@ f(x) = yt(x)
             (closed (and cv (vinfo:asgn cv) (vinfo:capt cv)))
             (capt   (and vi (vinfo:asgn vi) (vinfo:capt vi))))
        (if (and (not closed) (not capt) (equal? vt '(core Any)))
-           (if (or (local-in? var lam) (underscore-symbol? var))
+           (if (or (local-in? var lam locals) (underscore-symbol? var))
                `(= ,var ,rhs0)
                (convert-global-assignment var rhs0 globals lam toplevel-pure))
            (let* ((rhs1 (if (or (simple-atom? rhs0)
                                 (equal? rhs0 '(the_exception)))
                             rhs0
                             (make-ssavalue)))
-                  (rhs  (convert-for-type-decl rhs1 (cl-convert vt fname lam #f #f #f interp opaq toplevel-pure parsed-method-stack (table) locals) #t lam))
+                  (rhs  (convert-for-type-decl rhs1 (cl-convert-declared-type vt fname lam interp opaq toplevel-pure parsed-method-stack (table) locals) #t lam))
                   (ex (cond (closed `(call (core setfield!)
                                            ,(if interp
                                                 `($ ,var)
@@ -4252,7 +4309,7 @@ f(x) = yt(x)
 
 (define lambda-opt-ignored-exprs
   (Set '(quote top core lineinfo line inert local-def unnecessary copyast
-         meta inbounds boundscheck loopinfo decl aliasscope popaliasscope
+         meta inbounds boundscheck loopinfo aliasscope popaliasscope
          thunk with-static-parameters toplevel-only
          global globalref global-if-global assign-const-if-global isglobal thismodule thisfunction
          const atomic null true false ssavalue toplevel module lambda
@@ -4280,6 +4337,7 @@ f(x) = yt(x)
   ;; are never used undef.
   (let ((vi     (car (lam:vinfo lam)))
         (args   (lam:argnames lam))
+        (types  (table))  ;; declared types of variables
         (decl   (table))
         (outer-decl (table))
         (unused (table))  ;; variables not (yet) used (read from) in the current block
@@ -4297,7 +4355,9 @@ f(x) = yt(x)
     ;; This populates the initial `unused` table.
     (for-each (lambda (v)
                 (if (vinfo:sa v)
-                    (put! unused (car v) #t)))
+                    (put! unused (car v) #t))
+                (if (not (equal? (vinfo:type v) '(core Any)))
+                    (put! types (car v) (vinfo:type v))))
               vi)
     ;; Initialize decl with arguments since they're implicitly declared outside any loop
     (for-each (lambda (arg)
@@ -4351,9 +4411,22 @@ f(x) = yt(x)
              (let ((any (eager-any visit (butlast (cdr e)))))
                (or (visit-test (last e)) any)))
             (else (visit e))))
+    ;; closure conversion evaluates the declared type of a variable at each assignment, and
+    ;; at each read of a boxed variable. such a read only matters for arguments, since other
+    ;; variables were assigned before.
+    (define (visit-declared-type var)
+      (let ((typ (get types var #f)))
+        (if typ
+            (begin (del! types var) ;; the type can refer to the variable
+                   (begin0 (visit typ)
+                           (put! types var typ)))
+            #f)))
     (define (visit e)
       ;; returns whether e contained a symboliclabel
-      (cond ((atom? e) (if (symbol? e) (mark-used e))
+      (cond ((atom? e)
+             (if (symbol? e)
+                 (begin (mark-used e)
+                        (if (memq e args) (visit-declared-type e))))
              #f)
             ((and (eq? (car e) 'local-def) (length> e 2))
              (put! skippable (cadr e) #t)
@@ -4435,14 +4508,20 @@ f(x) = yt(x)
                      (begin (kill) #t)
                      (begin (restore prev) #f)))))
             ((eq? (car e) '=)
-             (begin0 (visit (caddr e))
-                     (assign! (cadr e))))
+             (let* ((label?  (visit (caddr e)))
+                    (label2? (visit-declared-type (cadr e))))
+               (assign! (cadr e))
+               (or label? label2?)))
+            ((eq? (car e) 'decl)
+             ;; the type of a local variable is not evaluated here
+             (if (symbol? (cadr e)) #f (eager-any visit (cdr e))))
             ((eq? (car e) 'local)
              ;; ignore declarations added to outer scopes by `handle-jumps-into-scopes!`
              (if (length= e 2)
                  (declare! (cadr e)))
              #f)
             ((eq? (car e) 'method)
+             (visit-declared-type (cadr e))
              (if (length> e 2)
                  (let* ((mn          (method-expr-name e))
                         ;; a method expression captures a variable if any methods for
@@ -4535,7 +4614,7 @@ f(x) = yt(x)
                  (val (if (equal? typ '(core Any))
                           val
                           `(call (core typeassert) ,val
-                                 ,(let ((convt (cl-convert typ fname lam namemap defined toplevel interp opaq toplevel-pure parsed-method-stack globals locals)))
+                                 ,(let ((convt (cl-convert-declared-type typ fname lam interp opaq toplevel-pure parsed-method-stack globals locals)))
                                     (if (or (symbol-like? convt) (quoted? convt))
                                         convt
                                         (renumber-assigned-ssavalues convt)))))))
@@ -4798,7 +4877,10 @@ f(x) = yt(x)
                         (typedef  ;; expression to define the type
                          (let* ((fieldtypes (map (lambda (v)
                                                    (cond ((is-var-boxed? v lam) '(core Box))
-                                                         ((is-var-nospecialize? v lam) (vinfo:type (assq v (car (lam:vinfo lam)))))
+                                                         ((is-var-nospecialize? v lam)
+                                                          (let ((typ (vinfo:type (assq v (car (lam:vinfo lam))))))
+                                                            ;; there are no local variables at the top level
+                                                            (if (null? (free-vars typ)) typ '(core Any))))
                                                          (else (make-ssavalue))))
                                                  capt-vars))
                                 (para (append closure-param-syms
@@ -5593,7 +5675,8 @@ f(x) = yt(x)
             ((local-def) #f)
             ((local) #f)
             ((moved-local)
-             (set-car! (lam:vinfo lam) (append (car (lam:vinfo lam)) `((,(cadr e) Any 2))))
+             (if (not (assq (cadr e) (car (lam:vinfo lam))))
+                 (set-car! (lam:vinfo lam) (append (car (lam:vinfo lam)) `((,(cadr e) Any 2)))))
              #f)
             ((atomic) (error "misplaced atomic declaration"))
             ((isdefined throw_undef_if_not) (if tail (emit-return tail e) e))
