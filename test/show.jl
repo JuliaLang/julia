@@ -272,6 +272,18 @@ end
 @test_repr "(>:)(b, c; a = 1)"
 @test_repr "(&)(b, c; a = 1)"
 @test_repr "==(1, 2, atol = 0.1)"
+
+# calls of operators that are not calls without the parentheses
+for op in ("<:", ">:", "&", "\$"), args in ("", "a", "a...", "a..., b", "a, b, c", "(a, b)")
+    local s = "($op)($args)"
+    local ex = Meta.parse(s)
+    @test ex.head === :call
+    @test string(ex) == s
+end
+@test string(:(Val{(<:)(a...)})) == "Val{(<:)(a...)}"
+@test string(Expr(:call, GlobalRef(Core, :<:), :(a...))) == "(<:)(a...)"
+@test_repr "Val{<:(a...)}"
+@test_repr "-(a, b, c)"
 @test repr(:(1:2...)) == ":(1:2...)"
 
 @test repr(:(1 := 2)) == ":(1 := 2)"
