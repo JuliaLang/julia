@@ -4102,6 +4102,96 @@ end
 
 wait_until(f) = while !f(); sleep(0.05); end
 
+# Each request gets the cache files and the errors of its own packages and flags, whether it started
+# the run or was merged into it
+@testset "results of merged precompilepkgs requests" begin
+    mkdepottempdir() do depot
+        flagfile(name) = joinpath(depot, name)
+        project_path = write_precompile_env(depot, [
+            ("BlockingPkg", "c1400000-0000-0000-0000-000000000001", String[]),
+            ("UserPkg", "c1400000-0000-0000-0000-000000000002", ["BlockingPkg"]),
+            ("FailingPkg", "c1400000-0000-0000-0000-000000000003", String[]),
+            ("DependentPkg", "c1400000-0000-0000-0000-000000000004", ["FailingPkg"]),
+            ("PickyPkg", "c1400000-0000-0000-0000-000000000005", String[]),
+        ])
+        write_blocking_pkg(depot, "BlockingPkg", String[], flagfile("started"), flagfile("signal"))
+        write_blocking_pkg(depot, "FailingPkg", String[], flagfile("failing"), flagfile("fail"))
+        check_bounds = Base.CacheFlags().check_bounds == 1 ? 2 : 1
+        other_flags = `--check-bounds=$(check_bounds == 1 ? "yes" : "no")` => Base.CacheFlags(; check_bounds)
+        for (name, fails) in ("FailingPkg" => "true", "PickyPkg" => "Base.JLOptions().check_bounds == $check_bounds")
+            open(io -> print(io, "$fails && error(\"expected failure\")"), joinpath(depot, "dev", name, "src", "$name.jl"), "a")
+        end
+        with_precompile_env(depot, project_path) do
+            BG = Base.Precompilation.BG
+            request(names...; kws...) = @async sort!(basename.(dirname.(Base.Precompilation.precompilepkgs(
+                collect(Base.identify_package.(names)); ignore_loaded=false, io=IOBuffer(), fancyprint=false, kws...))))
+            starter = request("BlockingPkg", "PickyPkg"; _from_loading=true)
+            local same, internal, unknown, gone, user, failing
+            try
+                wait_until(() -> isfile(flagfile("started")) && has_cachefile(depot, "PickyPkg") || istaskdone(starter))
+                same = request("BlockingPkg", "PickyPkg")
+                internal = request("PickyPkg"; configs=other_flags, internal_call=true)
+                unknown = @async Base.Precompilation.precompilepkgs(["UnknownPkg"]; io=devnull)
+                gone = request("FailingPkg"; _from_loading=true)
+                wait_until(() -> isfile(flagfile("failing")) || istaskdone(starter))
+                schedule(gone, ErrorException("gone"); error=true)
+                user = request("UserPkg"; configs=other_flags) # BlockingPkg is pending for the usual flags
+                failing = [request("FailingPkg"), request("DependentPkg"; _from_loading=true)]
+                touch(flagfile("fail"))
+                @test timedwait(() -> istaskdone(failing[2]), 300) === :ok # doesn't wait for BlockingPkg
+                @test !istaskdone(starter)
+            finally
+                foreach(name -> touch(flagfile(name)), ("fail", "signal"))
+            end
+            @test fetch(starter) == fetch(same) == ["BlockingPkg", "PickyPkg"]
+            @test fetch(user) == ["UserPkg"]
+            for t in failing
+                @test_throws r"The following 1 package failed to precompile:\s+FailingPkg" wait(t)
+            end
+            @test_throws "Unknown package: UnknownPkg" wait(unknown)
+            # the monitor shows the failures of the calls that can't throw, here PickyPkg for `internal`
+            # and FailingPkg for `gone`
+            @test isempty(fetch(internal))
+            result = BG.result
+            @test occursin("The following 2 packages failed to precompile:", result)
+            @test !occursin("package was skipped", result)
+            @test occursin("4 dependencies successfully precompiled", result) # two for each set of flags
+            # another run starts as soon as that of `starter` is over
+            starter = request("BlockingPkg")
+            while BG.task === nothing && !istaskdone(starter); yield(); end
+            while BG.task !== nothing; yield(); end
+            Base.Precompilation.precompilepkgs(["PickyPkg"]; ignore_loaded=false, io=devnull)
+            @test fetch(starter) == ["BlockingPkg"]
+        end
+    end
+end
+
+# After Ctrl-C, loading stops for the packages that the run did not get to finish
+@testset "loading a package in a merged request that is interrupted" begin
+    mkdepottempdir() do depot
+        flagfile(name) = joinpath(depot, name)
+        names = ("BlockingPkg", "MergedPkg")
+        project_path = write_precompile_env(depot, [
+            (name, "c1800000-0000-0000-0000-00000000000$i", String[]) for (i, name) in enumerate(names)])
+        for name in names
+            write_blocking_pkg(depot, name, String[], flagfile("started_$name"), flagfile("signal"))
+        end
+        with_precompile_env(depot, project_path) do
+            starter, merged = map(names) do name
+                t = @async Base.Precompilation.precompilepkgs([Base.identify_package(name)];
+                    _from_loading=true, ignore_loaded=false, io=IOBuffer(), fancyprint=false)
+                wait_until(() -> isfile(flagfile("started_$name")) || istaskdone(t))
+                t
+            end
+            # as the monitor does for Ctrl-C if the workers don't end by themselves
+            Base.Precompilation.stop_background_precompile(; graceful=true)
+            Base.Precompilation.broadcast_signal(Base.SIGKILL)
+            @test_throws "Precompilation was canceled, so the package was not loaded" wait(merged)
+            wait(starter; throw=false)
+        end
+    end
+end
+
 # A request made while a run is going is merged into it
 @testset "precompilepkgs request merged into a running session" begin
     mkdepottempdir() do depot
@@ -4116,7 +4206,7 @@ wait_until(f) = while !f(); sleep(0.05); end
             io1 = IOBuffer()
             io2 = IOBuffer()
             t1 = @async Base.Precompilation.precompilepkgs(["BlockingPkg"]; io=IOContext(io1, :color => false), fancyprint=false)
-            local t2
+            local t2, t3
             try
                 wait_until(() -> isfile(started))
                 @test Base.Precompilation.is_precompiling_in_background()
@@ -4126,18 +4216,24 @@ wait_until(f) = while !f(); sleep(0.05); end
                 pop!(LOAD_PATH)
                 t2 = @async Base.Precompilation.precompilepkgs(["MergedPkg"]; io=IOContext(io2, :color => false), fancyprint=false)
                 wait_until(() -> has_cachefile(depot, "MergedPkg"))
+                # a package that only the environment of the merged request has
+                Base.set_active_project(write_precompile_env(joinpath(depot, "other"), [
+                    ("OtherPkg", "c1000000-0000-0000-0000-000000000003", String[])]))
+                t3 = @async Base.Precompilation.precompilepkgs(["OtherPkg"]; io=IOBuffer())
+                @test timedwait(() -> has_cachefile(depot, "OtherPkg"), 300) === :ok
                 @test !istaskdone(t1)
             finally
                 touch(signal)
             end
             paths1 = fetch(t1)
             paths2 = fetch(t2)
+            @test occursin("OtherPkg", only(fetch(t3)))
             @test any(path -> occursin("BlockingPkg", path), paths1)
             @test length(paths2) == 1 && occursin("MergedPkg", only(paths2))
             @test occursin("Merging precompilation request into existing run...", takestring!(io2))
             output = takestring!(io1)
             @test occursin("✓ MergedPkg", output) && occursin("✓ BlockingPkg", output)
-            @test occursin("2 dependencies successfully precompiled in", output)
+            @test occursin("3 dependencies successfully precompiled in", output)
         end
     end
 end
