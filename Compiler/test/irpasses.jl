@@ -2742,6 +2742,24 @@ let rf = (acc, x) -> ifelse(x > acc[1], (x,), (acc[1],))
     @test ir isa Compiler.IRCode
 end
 
+# The value of a φ-node with a single predecessor can be a node that SROA has just inserted
+inserted_phi_fail(i) = (Ref(false)[] || error("failed"); nothing) # inferred to return `nothing`
+let f = function (n)
+        p = (x = 0,)
+        for i in 1:n
+            p = p.x < 100 ? (x = i,) : inserted_phi_fail(i)
+        end
+        return p.x
+    end
+    try
+        Compiler.__set_check_ssa_counts(true)
+        @test !any(isnew, code_typed1(f, (Int,)).code)
+    finally
+        Compiler.__set_check_ssa_counts(false)
+    end
+    @test f(3) == 3
+end
+
 # Test that SROA lifting cache deduplicates phi nodes when multiple
 # getfield calls access the same field of the same phi node.
 struct LiftCachePoint
