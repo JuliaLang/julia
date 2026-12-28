@@ -738,6 +738,28 @@ mktempdir() do dir
             end
             @test count == 2
         end
+
+        # The entries of the first file stay valid when the iterator gets to the second one
+        path1, path2 = joinpath(dir, "testconfig1"), joinpath(dir, "testconfig2")
+        write(path1, "[one]\n\tkey = first value\n\tnovalue\n")
+        write(path2, "[two]\n\tkey = second value\n")
+        LibGit2.with(LibGit2.GitConfig(path1, LibGit2.Consts.CONFIG_LEVEL_GLOBAL)) do cfg
+            LibGit2.addfile(cfg, path2, LibGit2.Consts.CONFIG_LEVEL_LOCAL)
+            for iter in (LibGit2.GitConfigIter(cfg), LibGit2.GitConfigIter(cfg, r"^(one|two)\."))
+                GC.@preserve iter begin
+                    entries = collect(iter)
+                    GC.gc()
+                    @test [unsafe_string(e.name) for e in entries] == ["one.key", "one.novalue", "two.key"]
+                    @test unsafe_string(entries[1].value) == "first value"
+                    @test entries[2].value == C_NULL
+                    @test unsafe_string(entries[3].value) == "second value"
+                    if hasfield(LibGit2.ConfigEntry, :origin_path)
+                        @test basename.(unsafe_string.(getfield.(entries, :origin_path))) ==
+                            ["testconfig1", "testconfig1", "testconfig2"]
+                    end
+                end
+            end
+        end
     end
 
     @testset "Initializing repository" begin
