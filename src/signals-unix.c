@@ -125,9 +125,9 @@ static int is_addr_on_sigstack(jl_ptls_t ptls, void *ptr) JL_NOTSAFEPOINT
             (char*)ptr <= (char*)ptls->signal_stack + (ptls->signal_stack_size ? ptls->signal_stack_size : sig_stack_size));
 }
 
-// Modify signal context `_ctx` so that `fptr` will execute when the signal returns
+// Modify signal context `_ctx` so that `fptr` will execute when the signal returns, on the stack below `rsp`
 // The function `fptr` itself must not return.
-JL_NO_ASAN static void jl_call_in_ctx(jl_ptls_t ptls, void (*fptr)(void) JL_CANSAFEPOINT, int sig, void *_ctx)
+JL_NO_ASAN static void jl_call_in_ctx(jl_ptls_t ptls, void (*fptr)(void) JL_CANSAFEPOINT, int sig, void *_ctx, uintptr_t rsp)
 {
     // Modifying the ucontext should work but there is concern that
     // sigreturn oriented programming mitigation can work against us
@@ -136,7 +136,6 @@ JL_NO_ASAN static void jl_call_in_ctx(jl_ptls_t ptls, void (*fptr)(void) JL_CANS
     // checks that the syscall is made in the signal handler and that
     // the ucontext address is valid. Hopefully the value of the ucontext
     // will not be part of the validation...
-    uintptr_t rsp = jl_get_rsp_from_ctx(_ctx);
     rsp = (rsp - 256) & ~(uintptr_t)15; // redzone and re-alignment
     assert(rsp % 16 == 0);
 #if defined(_OS_LINUX_) && defined(_CPU_X86_64_)
@@ -764,11 +763,32 @@ static int jl_thread0_on_sigstack(jl_ptls_t ptls2) JL_NOTSAFEPOINT
     return usr2_on_sigstack && jl_atomic_load_relaxed(&ptls2->suspend_count) == 0;
 }
 
+// If thread 0 can't leave the signal stack, the exit gets a new stack of `sig_stack_size` bytes: this one,
+// or NULL if there is no memory. There can be only one exit, see `thread0_exit_count`.
+static char *thread0_exit_stack = NULL;
+extern const size_t jl_guard_size; // in gc-stacks.c
+
+// Not `jl_malloc_stack`: the listener has no task, and the suspended thread can hold the lock of the pool
+static char *alloc_exit_stack(void) JL_NOTSAFEPOINT
+{
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef _OS_OPENBSD_
+    flags |= MAP_STACK;
+#endif
+    void *stk = mmap(NULL, sig_stack_size, PROT_READ | PROT_WRITE, flags, -1, 0);
+    if (stk == MAP_FAILED)
+        return NULL;
+#ifndef _OS_OPENBSD_ // it has guard pages already
+    mprotect(stk, jl_guard_size, PROT_NONE); // as for other stacks, since C code can skip a single page
+#endif
+    return (char*)stk;
+}
+
 static void jl_exit_thread0(int signo, jl_bt_element_t *bt_data, size_t bt_size)
 {
     jl_ptls_t ptls2 = jl_atomic_load_relaxed(&jl_all_tls_states)[0];
     bt_context_t signal_context;
-    // The handler can be stuck, for example in the report of a crash. Then exit on the signal stack anyway.
+    // The handler can be stuck, for example in the report of a crash. Then exit anyway, on a new stack.
     uint64_t sigstack_deadline = uv_hrtime() + 5 * (uint64_t)1000000000;
     while (1) {
         // This also makes sure `sleep` is aborted.
@@ -789,6 +809,8 @@ static void jl_exit_thread0(int signo, jl_bt_element_t *bt_data, size_t bt_size)
         jl_exit_thread0_wake(ptls2, signo);
     }
     else {
+        if (usr2_on_sigstack)
+            thread0_exit_stack = alloc_exit_stack();
         jl_atomic_store_release(&ptls2->signal_request, 3);
         jl_thread_resume(0); // resume with message 3 (call jl_exit_thread0_cb)
     }
@@ -921,7 +943,7 @@ void usr2_handler(int sig, siginfo_t *info, void *ctx) JL_CANSAFEPOINT
         // switch to ptls->abandon_to. On refusal the requester observes the
         // verdict and withdraws; the current task continues untouched.
         if (jl_abandon_try_commit(ptls)) {
-            jl_call_in_ctx(ptls, jl_abandon_task_cb, sig, ctx);
+            jl_call_in_ctx(ptls, jl_abandon_task_cb, sig, ctx, jl_get_rsp_from_ctx(ctx));
         }
     }
     if (reqflags & (JL_SIGNAL_REQ_CANCEL | JL_SIGNAL_REQ_PREEMPT)) {
@@ -968,7 +990,15 @@ void usr2_handler(int sig, siginfo_t *info, void *ctx) JL_CANSAFEPOINT
     sig_atomic_t processing = -1;
     jl_atomic_cmpswap(&ptls->signal_request, &processing, 0);
     if (request == 3) {
-        jl_call_in_ctx(ct->ptls, jl_exit_thread0_cb, sig, ctx);
+        uintptr_t rsp = jl_get_rsp_from_ctx(ctx);
+        if (thread0_exit_stack != NULL) {
+            // The exit goes on as the current task, and can switch to others, so this is its stack now
+            ct->ctx.stkbuf = thread0_exit_stack;
+            ct->ctx.bufsz = sig_stack_size;
+            ct->ctx.copy_stack = 0;
+            rsp = (uintptr_t)thread0_exit_stack + sig_stack_size;
+        }
+        jl_call_in_ctx(ct->ptls, jl_exit_thread0_cb, sig, ctx, rsp);
     }
     errno = errno_save;
 }

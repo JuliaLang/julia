@@ -1047,13 +1047,15 @@ DLLEXPORT struct_va_sret test_va_sret(double a, ...) {
 #include <time.h>
 #include <unistd.h>
 
-// A signal handler that sends SIGTERM to this process, and returns one second later (used in
-// test/cmdlineargs.jl)
+DLLEXPORT int sigterm_sleep_seconds = 1;
+
+// A signal handler that sends SIGTERM to this process, and returns `sigterm_sleep_seconds` later
+// (used in test/cmdlineargs.jl)
 DLLEXPORT void sigterm_and_sleep(int sig)
 {
     int last_errno = errno;
     kill(getpid(), SIGTERM);
-    struct timespec left = {1, 0};
+    struct timespec left = {sigterm_sleep_seconds, 0};
     while (nanosleep(&left, &left) == -1 && errno == EINTR) { }
     errno = last_errno;
 }
