@@ -254,9 +254,5 @@ end
 3   (goto label₆)
 4   TestMod.b
 5   (= slot₁/ %₄)
-6   (isdefined slot₁/)
-7   (gotoifnot %₆ label₉)
-8   (goto label₁₀)
-9   (= slot₁/ core.nothing)
-10  slot₁/
-11  (return %₁₀)
+6   slot₁/
+7   (return %₆)
