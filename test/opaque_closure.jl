@@ -448,3 +448,16 @@ end
     @test call_oc(oc, Ref(1), Ref(2))[] == 2
     @test call_oc(oc, Ref(1), Ref(3))[] == 5
 end
+
+@testset "invoke OC" begin
+    let oc = @opaque (x::Int) -> x + 1
+        @test invoke(oc, Tuple{Int}, 5) == 6
+    end
+    let oc = @opaque (a::Int, b::Int) -> a * b
+        @test invoke(oc, Tuple{Int, Int}, 3, 4) == 12
+    end
+    let c = 10
+        oc = @opaque (x::Int) -> x + c
+        @test invoke(oc, Tuple{Int}, 5) == 15
+    end
+end
