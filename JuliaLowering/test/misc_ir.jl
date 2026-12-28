@@ -129,13 +129,18 @@ _ + 1
 3   (call core.tuple 1 2)
 4   (call %₂ %₃)
 5   TestMod.c
-6   (call core.tuple %₅)
-7   (call core.apply_type core.NamedTuple %₆)
-8   TestMod.d
-9   (call core.tuple %₈)
-10  (call %₇ %₉)
-11  (call top.merge %₄ %₁₀)
-12  (return %₁₁)
+6   (call core.isa %₅ core.Symbol)
+7   (gotoifnot %₆ label₉)
+8   (goto label₁₁)
+9   (new core.TypeError :named tuple field name "" core.Symbol %₅)
+10  (call core.throw %₉)
+11  (call core.tuple %₅)
+12  (call core.apply_type core.NamedTuple %₁₁)
+13  TestMod.d
+14  (call core.tuple %₁₃)
+15  (call %₁₂ %₁₄)
+16  (call top.merge %₄ %₁₅)
+17  (return %₁₆)
 
 ########################################
 # Error: Named tuple with repeated fields

@@ -213,6 +213,16 @@ end
         @test kwf1(0; p[1]=>p[2], q[1]=>q[2]) == 310
         @test kwf1(0; q[1]=>q[2], hundreds=4) == 410
     end
+    # issue #49084: a computed keyword must be a Symbol
+    err(key) = TypeError(Symbol("keyword argument name"), "", Symbol, key)
+    @test_throws err("c") Dict("a" => "b"; "c" => "d")
+    for key in ("tens", 1, nothing, Int)
+        @test_throws err(key) kwf1(1; key => 2)
+        @test_throws err(key) kwf1(1; hundreds=3, key => 2)
+        @test_throws err(key) kwf1.([1, 2]; key => 2)
+    end
+    @test sprint(showerror, err("c")) ==
+        "TypeError: in keyword argument name, expected Symbol, got a value of type String"
 end
 @testset "with anonymous functions, issue #2773" begin
     f = (x;a=1,b=2)->(x, a, b)
