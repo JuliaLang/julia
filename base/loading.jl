@@ -3019,8 +3019,16 @@ function _include_dependency!(dep_list::Vector{Any}, track_dependencies::Bool,
     if !track_dependencies[]
         if !path_may_be_dir && !isfile(path)
             throw(SystemError("opening file $(repr(path))", Libc.ENOENT))
-        elseif path_may_be_dir && !Filesystem.isreadable(path)
-            throw(SystemError("opening file or folder $(repr(path))", Libc.ENOENT))
+        elseif path_may_be_dir
+            # the check of `Filesystem.isreadable`, which does not tell why it fails
+            R_OK = 0x04
+            err = ccall(:jl_fs_access, Cint, (Cstring, Cint), path, R_OK)
+            if err != 0
+                # libuv's error codes are `-errno`, except on Windows
+                errnum = !Sys.iswindows() ? -err :
+                         err in (UV_EACCES, UV_EPERM) ? Libc.EACCES : Libc.ENOENT
+                throw(SystemError("opening file or folder $(repr(path))", errnum))
+            end
         end
     else
         @lock require_lock begin
