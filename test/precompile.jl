@@ -3374,6 +3374,36 @@ precompile_test_harness("inlined frames of code compiled after loading") do load
     @test readchomp(`$(Base.julia_cmd()) --startup-file=no --pkgimages=no -E $(testcode)`) == "true"
 end
 
+precompile_test_harness("line numbers of code inferred again for the image") do load_path
+    write(joinpath(load_path, "InferredAgain.jl"),
+        """
+        module InferredAgain
+        g(n) = n <= 0 ? 0 : f(n - 1)
+        @noinline function f(n)
+            x = g(n - 1) + g(n - 2) + g(n - 3)
+            n == 0 && error("stop") # line 5
+            return x
+        end
+        # Infer `f` as part of a cycle, where `g` is not inlined into it, and compile that
+        Base.infer_return_type(g, (Int,))
+        f(1)
+        # Drop its source, as loading it from an image does. The code of this image is then
+        # from another inference, which inlines `g`
+        let ci = Base.method_instance(f, (Int,)).cache
+            @atomic :release ci.inferred = nothing
+        end
+        end
+        """)
+    testcode = """
+        insert!(LOAD_PATH, 1, $(repr(load_path)))
+        insert!(DEPOT_PATH, 1, $(repr(load_path)))
+        using InferredAgain
+        st = try InferredAgain.f(0) catch; stacktrace(catch_backtrace()) end
+        only(fr.line for fr in st if fr.func === :f)
+    """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no --pkgimages=yes -E $(testcode)`) == "5"
+end
+
 precompile_test_harness("BindingReplaceDisallow") do load_path
     write(joinpath(load_path, "BindingReplaceDisallow.jl"),
         """

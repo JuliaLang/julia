@@ -388,6 +388,8 @@ static int queueing_done;
 #endif
 // internal arrays whose memory is written only up to the array length (memory => array)
 static htable_t memory_trims;
+// debuginfo of the source each CodeInstance was compiled from for the image
+static htable_t compiled_debuginfo;
 
 // queued objects whose identity does not matter, keyed by content (idset uses egal),
 // so only one object per distinct content is serialized
@@ -1156,8 +1158,16 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
             jl_value_t *src = get_replaceable_field((jl_value_t**)&ci->inferred, 1);
             if (!(src && (jl_is_string(src) || jl_is_code_info(src)))) {
                 ci_fptrs_t fptrs = ci_native_code(ci);
-                if (fptrs.invoke.kind != FUNCTION_NATIVE && fptrs.specptr.kind != FUNCTION_NATIVE)
+                if (fptrs.invoke.kind != FUNCTION_NATIVE && fptrs.specptr.kind != FUNCTION_NATIVE) {
                     record_field_change((jl_value_t*)ci, (jl_value_t**)&ci->debuginfo, (jl_value_t*)jl_nulldebuginfo);
+                }
+                else if (!image_options.strip_metadata) {
+                    // Backtraces look up the statements of the native code in this debuginfo, but
+                    // that code may be from a later inference than `ci`, optimized differently
+                    void *di = ptrhash_get(&compiled_debuginfo, ci);
+                    if (di != HT_NOTFOUND)
+                        record_field_change((jl_value_t*)ci, (jl_value_t**)&ci->debuginfo, (jl_value_t*)di);
+                }
             }
         }
     }
@@ -3248,6 +3258,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
     queueing_done = 0;
 #endif
     htable_new(&memory_trims, 0);
+    htable_new(&compiled_debuginfo, 0);
     // the replacements recorded below are only reachable from these tables
     int en = jl_gc_enable(0);
     if (worklist)
@@ -3320,9 +3331,18 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
         arraylist_grow(&external_fns, num_external_fns);
         jl_get_llvm_external_fns(native_functions, &num_external_fns,
                                  (jl_code_instance_t *)external_fns.items);
+        jl_array_t *codeinfos = (jl_array_t*)jl_svecref(image_code, 0);
+        for (size_t i = 0; i < jl_array_nrows(codeinfos); i++) {
+            jl_value_t *item = jl_array_ptr_ref(codeinfos, i);
+            if (!jl_is_code_instance(item))
+                continue;
+            jl_code_info_t *src = (jl_code_info_t*)jl_array_ptr_ref(codeinfos, ++i);
+            void **bp = ptrhash_bp(&compiled_debuginfo, item);
+            if (*bp == HT_NOTFOUND) // only the first source is compiled
+                *bp = src->debuginfo;
+        }
         if (image_options.trim) {
             // Record MethodInstances for user-provided code
-            jl_array_t *codeinfos = (jl_array_t*)jl_svecref(image_code, 0);
             for (size_t i = 0; i < jl_array_nrows(codeinfos); i++) {
                 jl_value_t *item = jl_array_ptr_ref(codeinfos, i);
                 if (jl_is_code_instance(item))
@@ -3652,6 +3672,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
     htable_free(&deferred_fields);
 #endif
     htable_free(&memory_trims);
+    htable_free(&compiled_debuginfo);
     htable_free(&serialization_order);
     content_dedup_list = NULL;
     content_dedup_keyset = NULL;
