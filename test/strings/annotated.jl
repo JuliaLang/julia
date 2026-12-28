@@ -36,6 +36,12 @@
     @test SubString("me") != str[3:4]
     @test Base.AnnotatedString(str[3:4]) == SubString(str, 3, 4)
     @test repeat(SubString(str, 3, 4), 2) == repeat(Base.AnnotatedString(str[3:4]), 2)
+    @test Base.AnnotatedString(str[3:4], [(1:1, :new, 0x04)]) ==
+        Base.AnnotatedString("me", [(1:2, :thing, 0x01), (1:2, :all, 0x03), (1:1, :new, 0x04)])
+    for sub in (convert(Base.AnnotatedString, str[3:6]), [str, str[3:6]][2], [str[3:6], "x", str][1])
+        @test sub isa Base.AnnotatedString{String}
+        @test sub == str[3:6]
+    end
     @test reverse(SubString(str, 3, 4)) == reverse(Base.AnnotatedString(str[3:4]))
     @test Base.AnnotatedString(str[3:4]) ==
         Base.AnnotatedString("me", [(1:2, :thing, 0x01), (1:2, :all, 0x03)])
@@ -132,6 +138,29 @@ end
             @test getfield(m0, f) == getfield(m1, f)
         end
     end
+    # Matches in a substring, or in an annotated string that wraps one
+    let wrapped = Base.AnnotatedString(SubString("∀ some string", 5), Base.annotations(str))
+        for s in (SubString(str, 3), wrapped, SubString(wrapped, 3)), re in (r"(.)(x)?(s)", r"e", r"", r"x")
+            plain = String(s)
+            ms = [match(re, s), match(re, s, 4), eachmatch(re, s)...]
+            plain_ms = [match(re, plain), match(re, plain, 4), eachmatch(re, plain)...]
+            @test length(ms) == length(plain_ms)
+            part(sub) = SubString(s, sub.offset + 1, prevind(s, sub.offset + sub.ncodeunits + 1))
+            part(::Nothing) = nothing
+            for (m, plain_m) in zip(ms, plain_ms)
+                @test isnothing(m) == isnothing(plain_m)
+                isnothing(plain_m) && continue
+                @test m.match == part(plain_m.match)
+                @test m.captures == part.(plain_m.captures)
+                @test m.offset == plain_m.offset
+                @test m.offsets == plain_m.offsets
+            end
+        end
+    end
+    @test Base.annotations(match(r"m(.*)n", SubString(str, 2)).captures[1]) ==
+        [(region=1:1, label=:thing, value=0x01), (region=1:6, label=:all, value=0x03), (region=3:6, label=:other, value=0x02)]
+    @test chopprefix(SubString(str, 3), r"m") == str[4:11]
+    @test chopsuffix(SubString(str, 3, 8), r"t.") == str[3:6]
     @test lpad(str, 12) ==
         Base.AnnotatedString(" some string", [(2:5, :thing, 0x01),
                                       (2:12, :all, 0x03),
@@ -154,6 +183,9 @@ end
     @test join((String(str1), str1), ' ') ==
         Base.AnnotatedString("test test", [(6:9, :label, 5)])
     @test join(("test", Base.AnnotatedString("case")), ' ') isa Base.AnnotatedString{String}
+    @test join(split(str, ' '), '-') == join(Tuple(split(str, ' ')), '-') ==
+        Base.AnnotatedString("some-string", [(1:4, :thing, 0x01), (1:4, :all, 0x03),
+                                     (6:11, :all, 0x03), (6:11, :other, 0x02)])
     @test repeat(str1, 2) == Base.AnnotatedString("testtest", [(1:8, :label, 5)])
     @test repeat(str2, 2) == Base.AnnotatedString("casecase", [(2:3, :label, "oomph"),
                                                        (6:7, :label, "oomph")])
@@ -480,6 +512,19 @@ end
             source3 = astr("annotation", (1:10, :emphasis))
             @test replace(astr("replace me", (1:10, :red)), "me" => SubString(source3, 1:2)) ==
                 astr("replace an", (1:8, :red), (9:10, :emphasis))
+            # The string to replace in
+            sub = SubString(astr("∀ foo bar", (1:7, :red), (9:11, :green)), 5) # "foo bar"
+            @test replace(sub, "foo" => "x") == astr("x bar", (3:5, :green))
+            @test replace(sub, r"o+" => astr("0", (1:1, :blue)), 'r' => "z") ==
+                astr("f0 baz", (1:1, :red), (4:5, :green), (2:2, :blue))
+            for unchanged in (replace(sub), replace(sub, "x" => "y"), replace(sub, "foo" => "x", count=0))
+                @test unchanged isa Base.AnnotatedString{String}
+                @test unchanged == sub
+            end
+            out = Base.AnnotatedIOBuffer()
+            @test replace(out, sub, "foo" => "x", count=1) === out
+            @test read(seekstart(out), Base.AnnotatedString) == astr("x bar", (3:5, :green))
+            @test sprint(replace, sub, "foo" => "x") == "x bar"
         end
     end
 
