@@ -475,12 +475,16 @@ int jl_gc_debug_check_other(void)
 void jl_gc_debug_fprint_status(ios_t *s) JL_NOTSAFEPOINT
 {
     if (!GC_DEBUG_ENV_ENABLED) {
+        // Add the counts since the last collection, which are still per thread. This runs in
+        // signal handlers, so it cannot use `jl_gc_num`, which takes a lock.
         // May not be accurate but should be helpful enough
-        uint64_t pool_count = gc_num.poolalloc;
-        uint64_t big_count = gc_num.bigalloc;
+        jl_gc_num_t num = gc_num;
+        combine_thread_gc_counts(&num);
+        uint64_t pool_count = num.poolalloc;
+        uint64_t big_count = num.bigalloc;
         jl_safe_fprintf(s, "Allocations: %" PRIu64 " "
                         "(Pool: %" PRIu64 "; Big: %" PRIu64 "); GC: %d\n",
-                        pool_count + big_count, pool_count, big_count, gc_num.pause);
+                        pool_count + big_count, pool_count, big_count, num.pause);
         return;
     }
     uint64_t pool_count = jl_gc_debug_env.pool.num;

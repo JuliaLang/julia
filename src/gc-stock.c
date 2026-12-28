@@ -844,7 +844,7 @@ static void combine_gc_num(jl_gc_num_t *dest, jl_thread_gc_num_common_t *num) JL
     dest->freed += jl_atomic_load_relaxed(&num->free_acc);
 }
 
-static void combine_thread_gc_counts(jl_gc_num_t *dest) JL_NOTSAFEPOINT
+void combine_thread_gc_counts(jl_gc_num_t *dest)
 {
     int gc_n_threads;
     jl_ptls_t* gc_all_tls_states;
