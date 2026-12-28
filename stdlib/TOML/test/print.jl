@@ -249,6 +249,26 @@ inline_tables = IdSet{Dict}([d])
 s = "{a = 1, b = 2}"
 @test toml_str(d; sorted=true, inline_tables) == s
 
+# an array with a table in `inline_tables` is printed inline
+d = Dict("a" => [Dict("c" => 1), Dict("c" => 2)], "b" => Dict("a" => [Dict("c" => 3)]))
+inline_tables = IdSet{Dict}([d["a"][2], d["b"]["a"][1]])
+s = """
+a = [{c = 1}, {c = 2}]
+
+[b]
+a = [{c = 3}]
+"""
+@test toml_str(d; sorted=true, inline_tables) == s
+@test roundtrip(s)
+
+# inline tables are sorted with `by` too
+d = Dict("a" => Dict[Dict(:z => 1, "aa" => 2), Dict("c" => 3)])
+inline_tables = IdSet{Dict}([d["a"][2]])
+@test toml_str(d; sorted=true, by=string, inline_tables) == "a = [{aa = 2, z = 1}, {c = 3}]\n"
+d["a"][1] = Dict("x" => :val)
+@test sprint(io -> TOML.print(_ -> Dict(:z => 1, "aa" => 2), io, d; sorted=true, by=string, inline_tables)) ==
+    "a = [{x = {aa = 2, z = 1}}, {c = 3}]\n"
+
 
 # multiline strings (#55083)
 s = """

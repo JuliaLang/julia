@@ -3391,6 +3391,13 @@ end
 @testset "irrational special values" begin
     for v ∈ (π, ℯ, γ, catalan, φ)
         @test v === typemin(v) === typemax(v)
+        for x in (NaN, NaN32, big(NaN))
+            @test cmp(v, x) == -1
+            @test cmp(x, v) == 1
+            @test cmp(<, v, x) == cmp(<, x, v) == 0
+            @test cmp(isless, v, x) == -1
+            @test cmp(isless, x, v) == 1
+        end
     end
 end
 
