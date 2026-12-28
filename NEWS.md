@@ -24,6 +24,8 @@ Language changes
   `missing`, as it already did for tuples with more than 32 elements and for arrays. Tuples
   with fewer elements used to treat any such result as `true`, so that, for example, two tuples
   of SIMD vectors compared as equal when their elements differed ([#65678]).
+* A static parameter can no longer have the name of the global function whose method declares it,
+  as in `f(x::f) where f = x`. This used to add the method to `TypeVar` and not to `f` ([#32531]).
 
 Compiler/Runtime improvements
 -----------------------------

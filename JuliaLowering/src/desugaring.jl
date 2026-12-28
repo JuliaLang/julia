@@ -3014,6 +3014,23 @@ expand_function_arg(ctx, arg, used) = @stm arg begin
     _ -> @ast ctx arg [:(::) fix_argname(ctx, arg, used) "Any"::core]
 end
 
+# Static parameters are visible in the whole signature, including the function
+# name.  One with the same name takes the place of the function, and the method
+# would be added to `TypeVar` (issue #32531).  This is an error for global
+# functions, and for the first part of a dotted name.  Flisp lowering allows it
+# for local functions, so for a plain name, scope analysis has to decide.
+function check_name_not_sparam(ctx, name, sparams, is_dotted=false)
+    k = head(name)
+    k === :overlay && return check_name_not_sparam(ctx, name[2], sparams)
+    k === :. && return check_name_not_sparam(ctx, name[1], sparams, true)
+    i = findfirst(sp->is_same_identifier_like(sp[1], name), sparams)
+    (isnothing(i) || name.mod isa Module) && return nothing
+    sp = sparams[i][1]
+    is_dotted && throw(LoweringError(
+        sp, "function name conflicts with static parameter `$(syntax_name(sp))`"))
+    @ast ctx sp [:assert "not_global_function"::symbol sp]
+end
+
 # Normalize and expand all positional arguments to (:: identifier t), then call
 # a helper to create the method(s).
 function expand_function_def(ctx, src, raw_args, wheres, body, rett)
@@ -3037,7 +3054,8 @@ function expand_function_def(ctx, src, raw_args, wheres, body, rett)
         end
     end
     sparams = mapsyntax(typevar_bounds, wheres)
-    if has_kws
+    name_check = check_name_not_sparam(ctx, raw_args[1], sparams)
+    mdefs = if has_kws
         keywords_method_def_expr(
             ctx, src, mtable, sparams, argl, body, rett, overlay)
     elseif overlay
@@ -3056,6 +3074,7 @@ function expand_function_def(ctx, src, raw_args, wheres, body, rett)
                 [:block method_def_expr(ctx, src, mtable, sparams, argl, body, rett)]]
             [:removable mtable]]
     end
+    isnothing(name_check) ? mdefs : @ast ctx src [:block name_check mdefs]
 end
 
 expand_opaque_closure(ctx, ex) = @stm ex begin

@@ -648,6 +648,11 @@ function _resolve_scopes(ctx::ScopeResolutionContext, ex::SyntaxTree,
                     throw(LoweringError(v, "`outer` annotations must match with a local variable in an outer scope but no such variable was found"))
                 end
             end
+        elseif etype == "not_global_function"
+            b = resolve_name(ctx, ex[2])
+            if isnothing(b) || b.kind === :global
+                throw(LoweringError(ex[2], "function name conflicts with static parameter `$(syntax_name(ex[2]))`"))
+            end
         elseif etype == "global_toplevel_only"
             if !is_top_scope(scope)
                 e = ex[2][1]
