@@ -407,6 +407,13 @@ function check_open(x::Union{LibuvStream, LibuvServer})
     end
 end
 
+# Serialization and precompilation turn `handle` into a null pointer, but keep `status`.
+# Code that tests only `status` has to call this before it passes the handle to libuv.
+function check_handle(x::Union{LibuvStream, LibuvServer})
+    x.handle === C_NULL && throw(ArgumentError("stream not initialized"))
+    nothing
+end
+
 function wait_readnb(x::LibuvStream, nb::Int, tok::MaybeToken=default_cancel_token())
     # fast path before iolock acquire
     bytesavailable(x.buffer) >= nb && return
@@ -881,6 +888,7 @@ end
 function close_handle(stream::Union{LibuvStream, LibuvServer})
     iolock_begin()
     if stream.status == StatusInit
+        check_handle(stream)
         ccall(:jl_forceclose_uv, Cvoid, (Ptr{Cvoid},), stream.handle)
         stream.status = StatusClosing
     elseif isopen(stream)
@@ -1196,6 +1204,7 @@ function open_pipe!(p::PipeEndpoint, handle::OS_HANDLE)
     if p.status != StatusInit
         error("pipe is already in use or has been closed")
     end
+    check_handle(p)
     err = ccall(:uv_pipe_open, Int32, (Ptr{Cvoid}, OS_HANDLE), p.handle, handle)
     uv_error("pipe_open", err)
     p.status = StatusOpen

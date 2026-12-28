@@ -1,6 +1,6 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-using Random, Sockets
+using Random, Serialization, Sockets
 
 mktempdir() do dir
 
@@ -803,6 +803,15 @@ end
     @test_throws "pipe is already in use" Base.open_pipe!(p.out, Base.INVALID_OS_HANDLE)
     @test Base.start_reading(p.out) == -1
     Sys.iswindows() || @test_throws "invalid stdio type" open(Base.INVALID_OS_HANDLE)
+
+    # serialization makes the handles null, but keeps the status (#43525)
+    io = IOBuffer()
+    serialize(io, Pipe())
+    p = deserialize(seekstart(io))
+    @test p.in.handle == C_NULL
+    @test p.in.status == Base.StatusInit
+    @test_throws "stream not initialized" Base.link_pipe!(p)
+    @test_throws "stream not initialized" close(p)
 end
 
 # A read above `SZ_UNBUFFERED_IO` puts the data directly into the array of its caller.
