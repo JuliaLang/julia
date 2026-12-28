@@ -337,6 +337,7 @@ Base.@assume_effects
 ## Managing deprecations
 ```@docs
 Base.@deprecate
+Base.@deprecate_binding
 Base.depwarn
 ```
 
