@@ -546,6 +546,23 @@ end
         @test_throws MethodError (Dates.Month(1) + Dates.Day(1)) - t1
         @test_throws MethodError (Dates.Hour(1) + Dates.Minute(1)) - t3
     end
+    @testset "zero-dimensional arrays" begin
+        # unlike an explicit broadcast, these return an array
+        for x in (Dates.Date(2009, 1, 1), Dates.DateTime(2009, 1, 1))
+            for y in (Dates.Day(1), Dates.Month(1) + Dates.Day(1))
+                @test (fill(x) + y)::Array{typeof(x), 0} == fill(x + y)
+                @test (y + fill(x))::Array{typeof(x), 0} == fill(x + y)
+                @test (x + fill(y))::Array{typeof(x), 0} == fill(x + y)
+                @test (fill(y) + x)::Array{typeof(x), 0} == fill(x + y)
+                @test (fill(x) - y)::Array{typeof(x), 0} == fill(x - y)
+                @test (view([x], 1) + y)::Array{typeof(x), 0} == fill(x + y)
+                @test fill(x) .+ y === x + y
+            end
+            y = x - Dates.Day(1)
+            @test (fill(x) - y)::Array{typeof(x - y), 0} == fill(x - y)
+            @test (x - fill(y))::Array{typeof(x - y), 0} == fill(x - y)
+        end
+    end
     @testset "TimeZone" begin
         # best we can get in Dates as there is no other tz functionality
         @test ((a, _) -> now(typeof(a))).(UTC(), [1,2,3]) isa Vector{DateTime}
