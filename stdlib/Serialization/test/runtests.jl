@@ -941,6 +941,51 @@ end
     @test serialize_roundtrip(Dict) === Dict
 end
 
+module SerializeWrapperVars
+struct A{T}; x::T; end
+struct B{T,S}; x::T; y::S; end
+struct C{T,S<:AbstractVector{T}}; x::T; y::S; end
+end
+
+@testset "UnionAll binding the variables of a type wrapper" begin
+    # such a type must not read back with its variables free or reordered
+    (; A, B, C) = SerializeWrapperVars
+    T, S = Base.unwrap_unionall(B).parameters
+    b = B{T,S}
+    sigs = Any[only(methods(W)).sig for W in (A{Int}, B{Int,Int}, C{Int,Vector{Int}})]
+    types = Any[sigs..., Base.rewrap_unionall(Vector{A.body}, A), UnionAll(T, Tuple{B.body}),
+                UnionAll(A.var, Tuple{A.body, A}), UnionAll(A.var, Tuple{Vararg{A.body}}),
+                UnionAll(A.var, Union{Int, A.body}), UnionAll(A.var, Tuple{Ref{<:A.body}}),
+                UnionAll(S, UnionAll(T, b)), UnionAll(T, Tuple{Base.rename_unionall(B.body)})]
+    for t in types
+        t2 = serialize_roundtrip(t)
+        @test t2 == t
+        @test !Base.has_free_typevars(t2)
+    end
+    @test Tuple{Type{A{Int}}, Int} <: serialize_roundtrip(sigs[1])
+    @test serialize_roundtrip(UnionAll(S, UnionAll(T, b))){Int} == (B{T,Int} where T)
+
+    t2 = serialize_roundtrip(UnionAll(T, b))
+    @test t2.body.parameters[1] === t2.var
+    @test t2.body.parameters[2].name === :S
+
+    for (W, sig) in zip((A, B, C), sigs), x in (W, W.body, Base.unwrap_unionall(W))
+        x1, sig1, x2, sig2 = serialize_roundtrip((x, sig, x, sig))
+        @test x1 === x2 === x
+        @test sig1 == sig2 == sig
+    end
+
+    W = Core.eval(Serialization.__deserialized_types__, :(struct SerWhole{T}; x::T; end; SerWhole))
+    sig = only(methods(W{Int})).sig
+    for x in ((W, sig, W.body), (sig, W, W.body), (W.body, sig, W))
+        x2 = serialize_roundtrip(x)
+        W2 = x2[findfirst(==(W), x)]
+        @test W2 !== W
+        @test x2[findfirst(==(W.body), x)] === W2.body
+        @test x2[findfirst(==(sig), x)] == Tuple{Type{W2{T}} where T, Any}
+    end
+end
+
 @testset "serialization errors" begin
     @test_throws ErrorException("cannot serialize a running Task") serialize(IOBuffer(), current_task())
     buf = IOBuffer()
