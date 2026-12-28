@@ -353,10 +353,19 @@ end
 
 function unsafe_write(f::File, buf::Ptr{UInt8}, len::UInt, offset::Int64=Int64(-1))
     check_open(f)
-    err = ccall(:jl_fs_write, Int32, (OS_HANDLE, Ptr{UInt8}, Csize_t, Int64),
-                f.handle, buf, len, offset)
-    uv_error("write", err)
-    return len
+    written = UInt(0)
+    while true
+        # libuv refuses to write more than this at once (`UV__IO_MAX_BYTES`)
+        nbytes = min(len - written, UInt(0x7ffff000))
+        ret = ccall(:jl_fs_write, Int32, (OS_HANDLE, Ptr{UInt8}, Csize_t, Int64),
+                    f.handle, buf + written, nbytes, offset)
+        uv_error("write", ret)
+        written += ret % UInt
+        # A short write does not say what stopped it, such as a full disk, but an attempt to
+        # write the rest does. Give up if that makes no progress.
+        (written == len || ret == 0) && return written
+        offset >= 0 && (offset += ret)
+    end
 end
 
 write(f::File, c::UInt8) = write(f, Ref{UInt8}(c))

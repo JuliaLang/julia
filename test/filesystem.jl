@@ -81,3 +81,61 @@ end
 @testset "write return type" begin
     @test Base.return_types(write, (Base.Filesystem.File, UInt8)) == [Int]
 end
+
+@testset "write all data to a `File`, or throw" begin
+    # A file size limit stands in for a full disk. It is for the whole process, so use another one.
+    script = raw"""
+        using Test
+        using Base.Filesystem: JL_O_WRONLY, JL_O_CREAT, JL_O_TRUNC
+        path = ARGS[1]
+        newfile() = Base.Filesystem.open(path, JL_O_WRONLY | JL_O_CREAT | JL_O_TRUNC, 0o600)
+
+        function with_file_size_limit(f, limit)
+            # from /usr/include/sys/resource.h and signal.h
+            RLIMIT_FSIZE, SIGXFSZ, SIG_IGN = 1, 25, Ptr{Cvoid}(1)
+            ccall(:signal, Ptr{Cvoid}, (Cint, Ptr{Cvoid}), SIGXFSZ, SIG_IGN)
+            old = Ref{NTuple{2,Culong}}()
+            systemerror("getrlimit", ccall(:getrlimit, Cint, (Cint, Ptr{Cvoid}), RLIMIT_FSIZE, old) != 0)
+            new = Ref((Culong(limit), old[][2]))
+            systemerror("setrlimit", ccall(:setrlimit, Cint, (Cint, Ptr{Cvoid}), RLIMIT_FSIZE, new) != 0)
+            try
+                f()
+            finally
+                ccall(:setrlimit, Cint, (Cint, Ptr{Cvoid}), RLIMIT_FSIZE, old)
+            end
+        end
+
+        # the event loop runs on thread 1
+        for (tid, pool) in ((1, :interactive), (2, :default))
+            on_thread(f) = fetch(Threads.@spawn pool (Threads.threadid(), try f() catch e; e.code end))
+
+            f = newfile()
+            @test on_thread(() -> write(f, "abcdef")) == (tid, 6)
+            str = "XY"
+            @test on_thread(() -> GC.@preserve str unsafe_write(f, pointer(str), UInt(2), Int64(1))) == (tid, 2)
+            @test write(f, "g") == 1
+            close(f)
+            @test read(path, String) == "aXYdefg"
+
+            if Sys.isunix()
+                f = newfile()
+                data = rand(UInt8, 3000)
+                @test on_thread(() -> with_file_size_limit(() -> write(f, data), 1000)) == (tid, Base.UV_EFBIG)
+                close(f)
+                @test read(path) in (data[1:1000], UInt8[]) # some systems refuse the whole write
+
+                if Sys.WORD_SIZE == 64 # more than the operating system accepts at once
+                    f = Base.Filesystem.open("/dev/null", JL_O_WRONLY)
+                    data = Vector{UInt8}(undef, 3 * 2^30)
+                    @test on_thread(() -> write(f, data)) == (tid, length(data))
+                    close(f)
+                end
+            end
+        end
+    """
+    mktempdir() do dir
+        cmd = `$(Base.julia_cmd()) --startup-file=no --threads=1,1 -e $script $(joinpath(dir, "file"))`
+        # the limit would also apply to the file of the native code cache
+        @test success(pipeline(addenv(cmd, "JULIA_OBJCACHE" => "0"); stdout, stderr))
+    end
+end
