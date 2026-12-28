@@ -150,6 +150,7 @@ module Issue41061
     f_nested(x::Vector{Vector{Float64}}) = 1
     f_nt(x::@NamedTuple{a::Int64, b::String}) = 1
     f_nt_mismatched(x::@NamedTuple{a::Int64}) = 1
+    f_nt_operator(x::@NamedTuple{var"+"::Int64}) = 1
     f_alias(x::AliasT{Int64}) = 1
     f_pair_str(x::Pair{Int64,Float64}, y::String) = 1
     struct ThreeParam{A,B,C} end
@@ -173,6 +174,8 @@ end
     # NamedTuple with matching field names diffs per-field
     Base.show_method_candidates(buf41061, MethodError(Issue41061.f_nt, ((a=1.0, b=:x),)))
     @test occursin("::@NamedTuple{a::!Matched{Int64}, b::!Matched{String}}", String(take!(buf41061)))
+    Base.show_method_candidates(buf41061, MethodError(Issue41061.f_nt_operator, ((var"+"=1.0,),)))
+    @test occursin("::@NamedTuple{var\"+\"::!Matched{Int64}}", String(take!(buf41061)))
     # NamedTuples with mismatched field names fall back to whole-arg highlight
     Base.show_method_candidates(buf41061, MethodError(Issue41061.f_nt_mismatched, ((b=Int64(1),),)))
     @test occursin("!Matched::@NamedTuple{a::Int64}", String(take!(buf41061)))

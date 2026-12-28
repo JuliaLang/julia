@@ -213,7 +213,7 @@ function show(io::IO, t::NamedTuple)
         typeinfo = get(io, :typeinfo, Any)
         print(io, "(")
         for i = 1:n
-            show_sym(io, fieldname(typeof(t), i))
+            show_namedtuple_key(io, fieldname(typeof(t), i))
             print(io, " = ")
             show(IOContext(io, :typeinfo =>
                            t isa typeinfo <: NamedTuple ? fieldtype(typeinfo, i) : Any),
