@@ -713,6 +713,15 @@ function has_other_free_typevars(@nospecialize(x), free_before)
     return false
 end
 
+# Whether `env` has a TypeVar that isn't in `applied`, the alias applied to `env`, so that there is
+# no value to show for this parameter. For example, `NTuple{0,T}` is `Tuple{}` for any `T`.
+function has_unused_typevar(env::SimpleVector, @nospecialize(applied))
+    for p in env
+        p isa TypeVar && !has_typevar(applied, p) && return true
+    end
+    return false
+end
+
 # Return a copy of the type alias `alias` with every bounded binder replaced by
 # an unbounded one, so that `typeintersect_env` can match an open `x` (whose free
 # typevars are not yet known to satisfy the alias' bounds) against the alias.
@@ -781,12 +790,15 @@ function make_typealias(@nospecialize(x::Type), io::Union{IO,Nothing}=nothing)
                                 # union, and the non-matching branch of the
                                 # union has additional restrictions on the
                                 # bounds of the environment that are not met by
-                                # the instantiation found above
+                                # the instantiation found above, or if a part of
+                                # the alias that `x` doesn't have is invalid, as
+                                # `NTuple{0,Tuple{Union{}}}`
                                 alias{env...}
                             catch ex
-                                ex isa TypeError || rethrow()
+                                ex isa Union{TypeError,ErrorException} || rethrow()
                                 continue
                             end
+                        has_unused_typevar(env, applied) && continue
                         applied = rewrap_free_typevars(applied, free_before)
                         has_other_free_typevars(applied, free_before) && continue
                         applied == body || continue # it couldn't figure out the parameter matching
@@ -1063,13 +1075,16 @@ function make_typealiases(@nospecialize(x::Type))
                                 # union, and the non-matching branch of the
                                 # union has additional restrictions on the
                                 # bounds of the environment that are not met by
-                                # the instantiation found above
+                                # the instantiation found above, or if a part of
+                                # the alias that `x` doesn't have is invalid, as
+                                # `NTuple{0,Tuple{Union{}}}`
                                 alias{env...}
                             catch ex
-                                ex isa TypeError || rethrow()
+                                ex isa Union{TypeError,ErrorException} || rethrow()
                                 continue
                             end
                     end
+                    has_unused_typevar(env, applied) && continue
                     ul = unionlen(applied)
                     for p in xenv
                         applied = rewrap_unionall(applied, p)
