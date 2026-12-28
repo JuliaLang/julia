@@ -22,6 +22,7 @@ _register_if_missing(Base.transpose_adjoint_hint_handler, MethodError)
 _register_if_missing(Base.fielderror_listfields_hint_handler, FieldError)
 _register_if_missing(Base.fielderror_dict_hint_handler, FieldError)
 _register_if_missing(Base.apply_type_unionall_hint_handler, TypeError)
+_register_if_missing(Base.issubtype_typevar_hint_handler, TypeError)
 @testset "SystemError" begin
     err = try; systemerror("reason", Cint(0)); false; catch ex; ex; end::SystemError
     errs = sprint(Base.showerror, err)
@@ -2128,6 +2129,28 @@ end
     @test !occursin("Hint:", sprint(showerror, try typeassert(Int64, UnionAll) catch e; e end))
     @test_throws ErrorException("too many parameters for type `Array`: expected 2, got 4") Array{1,2,3,4}
     @test_throws ErrorException("too many parameters for type `BitArray`: expected 1, got 2") BitArray{1,2}
+end
+
+# issue #53060
+@testset "TypeError hint for `<:` with a type variable" begin
+    err_str(ex) = try Core.eval(Module(), ex); "" catch e; sprint(showerror, e) end
+    hint(T) = "Hint: `$T` is a type variable. To constrain it, write the bound where it is introduced"
+    for ex in (:(abstract type Foo{T} <: AbstractVector{T<:Integer} end),
+               :(struct Foo{T} <: AbstractVector{T<:Integer} end),
+               :(struct Foo{T}; x::Vector{T<:Integer}; end),
+               :(abstract type Foo{T} <: AbstractVector{Integer<:T<:Real} end),
+               :(abstract type Foo{T} <: AbstractVector{T>:Integer} end),
+               :(Vector{T<:Integer} where T),
+               :(f(::Vector{T<:Integer}) where {T} = 1))
+        @test startswith(err_str(ex), "TypeError: in <:, expected Type, got a value of type TypeVar\n" * hint(:T))
+    end
+    @test occursin(hint(:N), err_str(:(abstract type Foo{T,N} <: AbstractArray{T,N<:Integer} end)))
+    # the syntax that the hint suggests
+    @test isempty(err_str(:(abstract type Foo{T<:Integer} <: AbstractVector{T} end)))
+    @test isempty(err_str(:(Vector{T} where T<:Integer)))
+    # other uses of `<:` with something that is not a type, and other functions
+    @test !occursin("Hint:", err_str(:(1 <: Integer)))
+    @test !occursin("Hint:", err_str(:(typeassert($(TypeVar(:T)), Type))))
 end
 
 @testset "showerror_nostdio prints the message literally" begin

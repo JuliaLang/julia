@@ -1726,6 +1726,19 @@ end
 
 Experimental.register_error_hint(apply_type_unionall_hint_handler, TypeError)
 
+# Display a hint in case the user tries to constrain a type parameter where it is used,
+# e.g. `Foo{T} <: AbstractVector{T<:Integer}`
+function issubtype_typevar_hint_handler(io, ex)
+    @nospecialize
+    if ex.func === :<: && ex.got isa TypeVar
+        T = ex.got.name
+        print(io, "\nHint: `", T, "` is a type variable. To constrain it, write the bound where it is introduced, ",
+              "for example `Foo{", T, "<:Integer} <: AbstractVector{", T, "}` or `Vector{", T, "} where ", T, "<:Integer`.")
+    end
+end
+
+Experimental.register_error_hint(issubtype_typevar_hint_handler, TypeError)
+
 function UndefVarError_hint(io::IO, ex::UndefVarError)
     var = ex.var
     if isdefined(ex, :scope)
