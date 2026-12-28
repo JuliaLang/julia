@@ -3801,7 +3801,7 @@ function abstract_eval_isdefinedglobal(interp::AbstractInterpreter, mod::Module,
     if allow_import !== true
         gr = GlobalRef(mod, sym)
         partition = lookup_binding_partition!(interp, gr, sv)
-        if allow_import !== true && !is_leaf_partition(partition)
+        if allow_import !== true && is_some_imported(binding_kind(partition))
             if allow_import === false
                 rt = Const(false)
             else
