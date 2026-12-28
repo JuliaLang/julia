@@ -144,6 +144,61 @@ if Sys.isunix()
         @test all(p -> p.termsignal == Base.SIGTERM, ps)
     end
 
+    # The exit switches to another task, which stops at GC safepoints. These signals use the signal
+    # stack, too. Collect only while that task runs, since the exit is slow otherwise.
+    # The exit waits five seconds for the handler, and then starts on a new stack.
+    @testset "SIGTERM while the main thread is on the signal stack for $seconds s" for seconds in (1, 6)
+        script = """
+            const ready = Threads.Atomic{Bool}(false)
+            const collecting = Threads.Atomic{Bool}(false)
+            const ncollections = Threads.Atomic{Int}(0)
+            function stop_at_safepoints()
+                collecting[] = true
+                while ncollections[] < 10
+                    GC.safepoint()
+                end
+                collecting[] = false
+            end
+            atexit() do
+                wait(@async stop_at_safepoints())
+                print("done")
+            end
+            function main()
+                ready[] = true
+                while true
+                    GC.safepoint()
+                end
+            end
+            handler = cglobal((:sigterm_and_sleep, "libccalltest"))
+            unsafe_store!(cglobal((:sigterm_sleep_seconds, "libccalltest"), Cint), $seconds)
+            @ccall "libccalltest".signal_on_sigstack(14::Cint, handler::Ptr{Cvoid})::Cint # SIGALRM
+            Threads.@spawn begin
+                while !ready[]
+                    GC.safepoint()
+                end
+                @ccall alarm(1::Cuint)::Cuint
+                while !collecting[]
+                    GC.safepoint()
+                end
+                while collecting[]
+                    GC.gc(false)
+                    Threads.atomic_add!(ncollections, 1)
+                end
+            end
+            main()
+        """
+        cmd = `$(Base.julia_cmd()) --startup-file=no --threads=2 -e $script`
+        out = IOBuffer()
+        err = IOBuffer()
+        p = run(pipeline(cmd, stdout=out, stderr=err), wait=false)
+        t = Timer(_ -> kill(p, Base.SIGKILL), 60)
+        wait(p)
+        close(t)
+        p.termsignal == Base.SIGTERM || print(stderr, String(take!(err))) # the reports of the signals
+        @test p.termsignal == Base.SIGTERM
+        @test String(take!(out)) == "done"
+    end
+
     # issue #50743
     @testset "abort backtrace reaches Julia" begin
         script = """
