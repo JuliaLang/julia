@@ -1307,6 +1307,25 @@ end
     @test [3u:-u:-3u;] == [range(3u, stop=-3u, length=7);] == [3:-1:-3;].*u
 end
 
+@testset "ranges whose (stop-start)/step underflows for type $T" for T = (Float16, Float32, Float64)
+    z = zero(T)
+    u = eps(z)
+    m = floatmax(T)
+    for start in (z, -z, u, -u), step in (T(5), m)
+        # `stop` is on the wrong side of `start`
+        @test [start:step:prevfloat(start);] == []
+        @test [start:-step:nextfloat(start);] == []
+        @test [range(start; step, stop=prevfloat(start));] == []
+        # `stop` is before the second element
+        @test [start:step:nextfloat(start);] == [start]
+        @test [start:-step:prevfloat(start);] == [start]
+        # `stop` is equal to `start`
+        @test [start:step:start;] == [start:-step:start;] == [start]
+    end
+    @test [z:m:-z;] == [z:-m:-z;] == [-z:m:z;] == [-z:-m:z;] == [z]
+    @test isempty(z:T(Inf):-u)
+end
+
 @testset "range with very large endpoints for type $T" for T = (Float32, Float64)
     largeint = Int(min(maxintfloat(T), typemax(Int)))
     a = floatmax()

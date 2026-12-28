@@ -430,7 +430,8 @@ function (:)(start::T, step::T, stop::T) where T<:IEEEFloat
     if lf < 0
         len = 0
     elseif lf == 0
-        len = 1
+        # an empty range can get here too, if the quotient underflowed to -0.0
+        len = _isemptyrange(start, step, stop) ? 0 : 1
     else
         len = round(Int, lf) + 1
         stop′ = start + (len-1)*step
