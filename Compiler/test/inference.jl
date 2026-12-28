@@ -2868,6 +2868,10 @@ let setfield!_nothrow(@nospecialize xs...) =
     @test !setfield!_nothrow(Union{Base.RefValue,Some{Any}}, Symbol, Int)
     @test !setfield!_nothrow(Union{Base.RefValue{Any},Some{Any}}, Int, Int)
     @test !setfield!_nothrow(Union{Base.RefValue,Some{Any}}, Int, Int)
+    # only an upper bound of the type of the field is known
+    @test !setfield!_nothrow(Base.RefValue, Const(:x), Int)
+    # the type of this field is known, although another type parameter isn't
+    @test setfield!_nothrow(XY{<:Any,Any}, Const(:y), Int)
     @test !setfield!_nothrow(Any, Symbol, Int)
     @test !setfield!_nothrow(Any, Int, Int)
     @test !setfield!_nothrow(Any, Any, Int)
@@ -6812,6 +6816,12 @@ function make_strict_undef_lazy(f)
     return isdefined(l, :value) ? l.value : (l.value = f())
 end
 @test make_strict_undef_lazy(() -> big(42)) == 42
+
+# the type of a field can be `Union{}`, if inference only knows an upper bound of it
+@test !Compiler.getfield_nothrow(Compiler.fallback_lattice, StrictUndefBoxed{<:Int}, Const(:y), true)
+getfield_undef_upper(ts, x) = (StrictUndefBoxed{ts[1]}(x).y; nothing) # the read isn't used, but can throw
+@test_throws UndefRefError getfield_undef_upper(Type{<:Int}[Union{}], 42)
+@test getfield_undef_upper(Type{<:Int}[Int], 42) === nothing
 
 mutable struct StrictUndefXY2{X,Y}
     const x::X
