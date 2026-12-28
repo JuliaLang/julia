@@ -1660,6 +1660,31 @@ function f_EA_refine(ax, b)
 end
 @test Compiler.is_effect_free(Base.infer_effects(f_EA_refine, (Base.RefValue{Int},Int)))
 
+# A call that writes only to its argument in the first round of a loop, and also to a global
+# in the later ones, must not be refined to :effect_free
+mutable struct EALoopType; T::DataType; end
+const ea_loop_type = EALoopType(Float64)
+const ea_loop_count = Ref(0)
+@noinline function ea_loop_set!(x::Base.RefValue{Int}, @nospecialize(T::DataType))
+    x[] = 1
+    T === Int || (ea_loop_count[] += 1)
+    return nothing
+end
+Base.@assume_effects :terminates_locally function ea_loop(n::Int)
+    T = Int
+    i = 0
+    while i < n
+        ea_loop_set!(Ref(0), T)
+        T = ea_loop_type.T
+        i += 1
+    end
+    return nothing
+end
+@test !Compiler.is_effect_free(Base.infer_effects(ea_loop, (Int,)))
+ea_loop_caller() = (@noinline(ea_loop(3)); nothing)
+ea_loop_caller()
+@test ea_loop_count[] == 2
+
 function issue51837(; openquotechar::Char, newlinechar::Char)
     ncodeunits(openquotechar) == 1 || throw(ArgumentError("`openquotechar` must be a single-byte character"))
     if !isnothing(newlinechar)

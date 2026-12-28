@@ -63,6 +63,9 @@ const IR_FLAGS_REMOVABLE = IR_FLAG_EFFECT_FREE | IR_FLAG_NOTHROW | IR_FLAG_TERMI
 # qualification, not membership in this conjunction.
 const IR_FLAGS_NEEDS_EA = IR_FLAG_EFIIMO | IR_FLAG_INACCESSIBLEMEM_OR_ARGMEM
 
+# All the flags that `flags_for_effects` may set
+const IR_FLAGS_FOR_EFFECTS = IR_FLAGS_EFFECTS | IR_FLAGS_NEEDS_EA | IR_FLAG_RSIIMO
+
 has_flag(curr::UInt32, flag::UInt32) = (curr & flag) == flag
 
 function iscallstmt(@nospecialize stmt)
