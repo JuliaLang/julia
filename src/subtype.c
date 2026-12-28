@@ -2289,6 +2289,10 @@ static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8
     if (vb.lb == vb.ub) {
         new_tvar = vb.lb;
     }
+    else if (!jl_is_typevar_bound(vb.ub)) {
+        // A value that isn't a type can't be a bound of a result typevar, either.
+        vb.ub = (jl_value_t*)jl_any_type;
+    }
 
     // It is possible for bounds of outer existential vars to refer to universally qualified
     // inner vars. In this case, we should treat this variable as universally qualified over
@@ -5330,6 +5334,15 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
         }
     }
 
+    if (!varval) {
+        // A bound can be a value that isn't a type, such as 1 for `T<:N` with `N = 1`, but not in a
+        // type variable. Leave it out, also for the variables that take over the bounds of this one.
+        if (!jl_is_typevar_bound(vb->lb))
+            vb->lb = jl_bottom_type;
+        if (!jl_is_typevar_bound(vb->ub))
+            vb->ub = (jl_value_t*)jl_any_type;
+    }
+
     // TODO: this can prevent us from matching typevar identities later
     if (!varval && (vb->lb != vb->var->lb || vb->ub != vb->var->ub))
         newvar = jl_new_typevar(vb->var->name, vb->lb, vb->ub);
@@ -5400,7 +5413,7 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
     int8_t *checked = (int8_t *)alloca(vcount);
     for (jl_ivarbinding_t *btemp = allvars, *pbtemp = NULL; btemp != NULL; btemp = btemp->next) {
         int bdepth0 = btemp->root->depth0;
-        int innerflag = 0;
+        int innerflag = 0, substitute = 0;
         ivar = *btemp->var;
         ilb = *btemp->lb;
         iub = *btemp->ub;
@@ -5412,12 +5425,7 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
                 return jl_bottom_type;
             }
             if (varval) {
-                JL_TRY {
-                    set_ivar_slot(btemp, btemp->lb, jl_substitute_var(ilb, vb->var, varval));
-                }
-                JL_CATCH {
-                    res = jl_bottom_type;
-                }
+                substitute = 1;
             }
             else if (ilb == (jl_value_t*)vb->var) {
                 set_ivar_slot(btemp, btemp->lb, vb->lb);
@@ -5437,11 +5445,7 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
                 }
             }
             if (varval) {
-                iub = jl_substitute_var_nothrow(iub, vb->var, varval, 2);
-                if (iub == NULL)
-                    res = jl_bottom_type;
-                else
-                    set_ivar_slot(btemp, btemp->ub, iub);
+                substitute = 1;
             }
             else if (iub == (jl_value_t*)vb->var) {
                 // TODO: this loses some constraints, such as in this test, where we replace T4<:S3 (e.g. T4==S3 since T4 only appears covariantly once) with T4<:Any
@@ -5452,6 +5456,15 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
             }
             else {
                 innerflag |= 2;
+            }
+        }
+        if (substitute) {
+            if (jl_substitute_var_in_bounds(&ilb, &iub, vb->var, varval)) {
+                set_ivar_slot(btemp, btemp->lb, ilb);
+                set_ivar_slot(btemp, btemp->ub, iub);
+            }
+            else {
+                res = jl_bottom_type;
             }
         }
         if (innerflag) {
@@ -6942,6 +6955,12 @@ static int merge_env(jl_stenv_t *e, jl_savedenv_t *me, jl_savedenv_t *se, int co
     return count + 1;
 }
 
+// Whether `v` can be a member of a `Union`
+static int is_type_or_typevar(jl_value_t *v) JL_NOTSAFEPOINT
+{
+    return jl_is_type(v) || jl_is_typevar(v);
+}
+
 static jl_value_t *intersect_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, int emptiness_only)
 {
     e->Runions.depth = 0;
@@ -6983,7 +7002,10 @@ static jl_value_t *intersect_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, in
             is[0] = is[1];
         else if (is[1] != jl_bottom_type) {
             // TODO: the repeated subtype checks in here can get expensive
-            is[0] = jl_type_union(is, 2);
+            if (is_type_or_typevar(is[0]) && is_type_or_typevar(is[1]))
+                is[0] = jl_type_union(is, 2);
+            else
+                is[0] = y; // contains the intersection, too
         }
         total_iter++;
         if (has_next_union_state(e, 1) && (niter > 4 || total_iter > 400000)) {
@@ -7064,8 +7086,9 @@ jl_svec_t *jl_outer_unionall_vars(jl_value_t *u)
 
 // For (possibly unions or unionalls of) tuples `a` and `b`, return the tuple of
 // pointwise unions. Note that this may in general be wider than `Union{a,b}`.
-// If `a` and `b` are not (non va-)tuples of equal length (or unions or unionalls
-// of such), return NULL.
+// If one of them is known to have no instances (`has_concrete_subtype` is not set),
+// return the other one. Otherwise, if `a` and `b` are not (non va-)tuples of equal
+// length (or unions or unionalls of such), return NULL.
 static jl_value_t *switch_union_tuple(jl_value_t *a, jl_value_t *b) JL_CANSAFEPOINT
 {
     if (jl_is_unionall(a)) {
@@ -7118,6 +7141,11 @@ static jl_value_t *switch_union_tuple(jl_value_t *a, jl_value_t *b) JL_CANSAFEPO
         JL_GC_POP();
         return ans;
     }
+    // `Tuple{:q}` has no instances, and `:q` can't be in a `Union` below
+    if (jl_is_datatype(a) && !((jl_datatype_t*)a)->has_concrete_subtype)
+        return b;
+    if (jl_is_datatype(b) && !((jl_datatype_t*)b)->has_concrete_subtype)
+        return a;
     if (!jl_is_tuple_type(a) || !jl_is_tuple_type(b)) {
         return NULL;
     }

@@ -812,7 +812,8 @@ static int has_covariant_var(jl_datatype_t *ttypes, jl_tvar_t *tv)
 // Wrap `t` in the unionalls surrounding `u`, as `jl_rewrap_unionall`, except that `tv` is
 // instantiated as `Union{}` at the `where` that binds it, so that it is also substituted
 // into the bounds of the typevars bound inside it. Returns NULL if that is not a valid
-// instantiation. Reuses the wrappers of `u` while `t` is still its body.
+// instantiation, but if it's only a bound that is not valid, the result can be larger instead.
+// Reuses the wrappers of `u` while `t` is still its body.
 static jl_value_t *rewrap_unionall_bottom(jl_value_t *t, jl_value_t *u, jl_tvar_t *tv) JL_CANSAFEPOINT
 {
     if (!jl_is_unionall(u))
@@ -823,7 +824,7 @@ static jl_value_t *rewrap_unionall_bottom(jl_value_t *t, jl_value_t *u, jl_tvar_
         return NULL;
     JL_GC_PUSH1(&t);
     if (ua->var == tv)
-        t = jl_substitute_var_nothrow(t, tv, jl_bottom_type, 1);
+        t = jl_substitute_var_nothrow(t, tv, jl_bottom_type, 2);
     else if (t == ua->body)
         t = u;
     else
@@ -848,9 +849,9 @@ static jl_value_t *typemap_bottom_calls(struct typemap_intersection_env *closure
     if (jl_is_typeeq(ty) && jl_is_typevar(jl_typeeq_T(ty))) {
         // `T` must be `Union{}`, so instantiate it as that at its `where` to form a tighter
         // bound in case `T` got used elsewhere too, which is exact (up to its own bound, when
-        // that is open). If that is not a valid instantiation (e.g. `T` is also a `Vararg`
-        // count, or a parameter of `B{X>:Int}`), there are no such calls, and so any method
-        // "covers" them.
+        // that is open, and up to bounds that are not valid then). If that is not a valid
+        // instantiation (e.g. `T` is also a `Vararg` count, or `B{X>:Int}` has it as a parameter
+        // and isn't in a bound), there are no such calls, and so any method "covers" them.
         tv = (jl_tvar_t*)jl_typeeq_T(ty);
         if (!jl_parameter_includes_bottom((jl_value_t*)tv)) {
             // `T` above a non-empty `lb` cannot be `Union{}`: there are no such calls
