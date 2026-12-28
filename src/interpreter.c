@@ -403,7 +403,7 @@ static NOINLINE jl_value_t *eval_value_full(jl_value_t *e, interpreter_state *s)
             if (var == jl_getfield_undefref_sym)
                 jl_throw(jl_undefref_exception);
             else
-                jl_undefined_var_error(var, (jl_value_t*)jl_local_sym);
+                jl_undefined_var_error(var, nargs == 3 ? args[2] : (jl_value_t*)jl_local_sym);
         }
         return jl_nothing;
     }

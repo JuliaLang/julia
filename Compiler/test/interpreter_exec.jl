@@ -137,6 +137,20 @@ let m = Meta.@lower 1 + 1
     @test isempty(current_exceptions())
 end
 
+# The third argument of `:throw_undef_if_not` is the scope of the error
+let m = Meta.@lower 1 + 1
+    @assert Meta.isexpr(m, :thunk)
+    src = m.args[1]::CodeInfo
+    for (args, scope) in ((Any[:T, false], :local), (Any[:T, false, :static_parameter], :static_parameter))
+        src.code = Any[Expr(:throw_undef_if_not, args...), ReturnNode()]
+        nstmts = length(src.code)
+        src.ssavaluetypes = nstmts
+        src.ssaflags = fill(zero(UInt32), nstmts)
+        src.debuginfo = Core.DebugInfo(:none)
+        @test_throws UndefVarError(:T, scope) @eval $m
+    end
+end
+
 # The interpreter must enforce the same memory-order rules as codegen.
 iscall_gr(x, name) = Meta.isexpr(x, :call) && x.args[1] == GlobalRef(Core, name)
 global exec_gp_g::Int = 1
