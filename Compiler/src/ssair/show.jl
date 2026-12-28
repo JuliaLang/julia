@@ -969,7 +969,19 @@ end
 function default_config(code::IRCode; debuginfo = :source_inline)
     return IRShowConfig(get_debuginfo_printer(code, debuginfo); bb_color=:normal)
 end
-default_config(code::CodeInfo; debuginfo = :source) = IRShowConfig(get_debuginfo_printer(code, debuginfo))
+
+# Whether `code` has been through the optimizer. `CodeInfo` has no flag for this, but its
+# `debuginfo` tells: lowering sets `def` to a file name, which inference keeps, while the
+# optimizer always creates a new `DebugInfo` for the `MethodInstance` that it was run on.
+function is_optimized(code::CodeInfo)
+    # only a count in lowered code (and in constant results, which contain no calls)
+    code.ssavaluetypes isa Vector{Any} || return false
+    return code.debuginfo.def isa MethodInstance
+end
+
+function default_config(code::CodeInfo; debuginfo = :source)
+    return IRShowConfig(get_debuginfo_printer(code, debuginfo); label_dynamic_calls=is_optimized(code))
+end
 function default_config(io::IO, src)
     debuginfo = get(io, :debuginfo, nothing)
     debuginfo !== nothing && return default_config(src; debuginfo)

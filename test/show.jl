@@ -3033,6 +3033,33 @@ let src = code_typed(gcd, (Int, Int), debuginfo=:source)[1][1]
     @test pop!(lines) == "   !!! ──       unreachable::#UNDEF"
 end
 
+# Calls are labeled as `dynamic`, `builtin` or `intrinsic` only in optimized code (#59687)
+module IRShowLabels
+    any_global::Any = sin
+    call_const(x) = sin(x)
+    call_arg(f, x) = f(x)
+    call_sparam(::Val{T}) where {T} = T(1)
+    call_global() = any_global(1.0) # looks the same before and after optimization
+end
+@testset "call labels in CodeInfo" begin
+    has_labels(src; kwargs...) = occursin(r"\b(dynamic|builtin|intrinsic) ", sprint(io -> show(io, src; kwargs...)))
+    @test !has_labels(Meta.lower(Main, :(sin(1.0))).args[1])
+    for (f, types) in ((IRShowLabels.call_const, (Any,)), (IRShowLabels.call_arg, (Any, Any)),
+                       (IRShowLabels.call_sparam, (Val,)), (IRShowLabels.call_global, ()))
+        @test !has_labels(only(code_lowered(f, types)))
+        for debuginfo in (:source, :none)
+            unopt = only(code_typed(f, types; optimize=false, debuginfo))[1]
+            @test !has_labels(unopt)
+            @test !has_labels(unopt; debuginfo=:none)
+            @test !contains(sprint(IRShow.show_ir, unopt), "dynamic ")
+            opt = only(code_typed(f, types; optimize=true, debuginfo))[1]
+            @test has_labels(opt)
+            @test has_labels(opt; debuginfo=:none)
+            @test contains(sprint(IRShow.show_ir, opt), "dynamic ")
+        end
+    end
+end
+
 @testset "printing and interpolating nothing" begin
     @test sprint(print, nothing) == "nothing"
     @test string(nothing) == "nothing"
