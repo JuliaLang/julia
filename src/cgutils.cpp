@@ -1465,6 +1465,12 @@ static void split_value_into(jl_codectx_t &ctx, const jl_cgval_t &x, Align align
     }
     if (x.V == nullptr && x.constant == nullptr)
         return;
+    if (jl_is_primitivetype(typ) && typ->layout->flags.unused_bits) {
+        // don't copy the unused bits
+        Value *unboxed = emit_unbox(ctx, julia_type_to_llvm(ctx, x.typ), x, align_src);
+        emit_unbox_store(ctx, jl_cgval_t(unboxed, x.typ, NULL), dst, dst_ai, align_src, align_dst, isVolatileStore);
+        return;
+    }
     Value *src;
     std::tie(src, src_ai) = data_pointer_ai(ctx, value_to_pointer(ctx, x));
     bool hasptr = typ->layout->first_ptr >= 0;

@@ -1261,3 +1261,20 @@ end
     @test !Base.datatype_haspadding(Bool)
     @test Base.datatype_haspadding(OneBit.Bool)
 end
+
+primitive type UnusedBits5 5 end
+struct UnusedBitsField{T}; x::T; end
+mutable struct UnusedBitsUnion{T}; x::Union{T,Nothing}; end
+@testset "stores zero the unused bits" begin
+    T = UnusedBits5
+    x = Core.Intrinsics.trunc_int(T, 0x03)
+    firstbyte(r) = GC.@preserve r unsafe_load(Ptr{UInt8}(pointer_from_objref(r)))
+    dirty(r) = (GC.@preserve r unsafe_store!(Ptr{UInt8}(pointer_from_objref(r)), 0xe3); r)
+    @noinline to_tuple!(to, from) = (to[] = (from[].x, 7); to)
+    @noinline to_union!(to, from) = (to.x = from[].x; to)
+    @noinline copy_union!(to, from) = (to.x = from.x; to)
+    from = dirty(Ref(UnusedBitsField{T}(x)))
+    @test firstbyte(to_tuple!(Ref((x, 0)), from)) === 0x03
+    @test firstbyte(to_union!(UnusedBitsUnion{T}(nothing), from)) === 0x03
+    @test firstbyte(copy_union!(UnusedBitsUnion{T}(nothing), dirty(UnusedBitsUnion{T}(x)))) === 0x03
+end

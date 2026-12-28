@@ -555,6 +555,13 @@ static void emit_unbox_store(jl_codectx_t &ctx, const jl_cgval_t &x, Value *dest
         return;
     }
 
+    if (jl_is_primitivetype(x.typ) && ((jl_datatype_t*)x.typ)->layout->flags.unused_bits) {
+        // don't copy the unused bits
+        Value *unboxed = emit_unbox(ctx, julia_type_to_llvm(ctx, x.typ), x, align_src);
+        emit_unbox_store(ctx, jl_cgval_t(unboxed, x.typ, NULL), dest, dest_ai, align_src, align_dst, isVolatile);
+        return;
+    }
+
     emit_memcpy(ctx, dest, dest_ai, x, jl_datatype_size(x.typ), Align(align_dst), align_src ? *align_src : Align(julia_alignment(x.typ)), isVolatile);
 }
 
