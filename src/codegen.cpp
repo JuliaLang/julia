@@ -5599,7 +5599,7 @@ static bool emit_builtin_call(jl_codectx_t &ctx, jl_cgval_t *ret, jl_value_t *f,
                 jl_aliasinfo_t ai = memorybuf_aliasinfo(ctx, layout);
                 LoadInst *fldv = ctx.builder.CreateAlignedLoad(ctx.types().T_prjlvalue, elem, ctx.types().alignof_ptr);
                 fldv->setOrdering(Order);
-                ai.decorateInst(fldv);
+                ai.decorateInst(mark_load_noundef(fldv));
                 Value *isdef = ctx.builder.CreateIsNotNull(fldv);
                 setName(ctx.emission_context, isdef, fname);
                 if (oob) {
@@ -6190,7 +6190,7 @@ isdefined_unknown_idx:
                 Value *addr = objref_slot(ctx, obj, offs * sizeof(jl_value_t*));
                 // emit this using the same type as emit_getfield_knownidx
                 // so that LLVM may be able to load-load forward them and fold the result
-                fldv = ai.decorateInst(ctx.builder.CreateAlignedLoad(ctx.types().T_prjlvalue, addr, ctx.types().alignof_ptr));
+                fldv = ai.decorateInst(mark_load_noundef(ctx.builder.CreateAlignedLoad(ctx.types().T_prjlvalue, addr, ctx.types().alignof_ptr)));
                 cast<LoadInst>(fldv)->setOrdering(order <= jl_memory_order_notatomic ? AtomicOrdering::Unordered : get_llvm_atomic_order(order));
             }
             else {
@@ -6931,6 +6931,7 @@ static jl_cgval_t emit_checked_var(jl_codectx_t &ctx, Value *bp, jl_sym_t *name,
     if (isvol)
         v->setVolatile(true);
     v->setOrdering(order == AtomicOrdering::NotAtomic ? AtomicOrdering::Unordered : order);
+    mark_load_noundef(v);
     if (ai) {
         ai.decorateInst(v);
     }

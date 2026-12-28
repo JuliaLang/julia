@@ -484,4 +484,257 @@ exit:
   ret void
 }
 
+; A barrier in front of the loop reads the tags of the parent and the children on every
+; path. If the store may never run, they must be known to be objects.
+
+@object_global = external constant ptr
+declare void @may_throw()
+declare ptr addrspace(10) @new_object()
+
+; The variable is null if it is undefined.
+; CHECK-LABEL: @keep_write_barrier_null_child
+; CHECK: preheader:
+; CHECK-NEXT: {{.*}} = phi
+; CHECK-NEXT: br label %loop
+; CHECK: store:
+; CHECK-NEXT: call void {{.*}}@julia.field_write_barrier.p11
+define void @keep_write_barrier_null_child(ptr addrspace(10) noundef nonnull %parent, i1 %defined, i64 %n) {
+top:
+  %slot = addrspacecast ptr addrspace(10) %parent to ptr addrspace(11)
+  br i1 %defined, label %define, label %preheader
+define:
+  %object = call nonnull ptr addrspace(10) @new_object()
+  br label %preheader
+preheader:
+  %child = phi ptr addrspace(10) [ null, %top ], [ %object, %define ]
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %preheader ], [ %inext, %latch ]
+  %notfirst = icmp ne i64 %i, 0
+  %cond = and i1 %defined, %notfirst
+  br i1 %cond, label %store, label %latch
+store:
+  call void (ptr addrspace(10), ptr addrspace(11), ptr addrspace(10), ...) @julia.field_write_barrier.p11(ptr addrspace(10) %parent, ptr addrspace(11) %slot, ptr addrspace(10) %child)
+  br label %latch
+latch:
+  %inext = add i64 %i, 1
+  %done = icmp eq i64 %inext, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+
+; CHECK-LABEL: @keep_write_barrier_poison_child
+; CHECK: preheader:
+; CHECK-NEXT: {{.*}} = phi
+; CHECK-NEXT: br label %loop
+; CHECK: store:
+; CHECK-NEXT: call void {{.*}}@julia.field_write_barrier.p11
+define void @keep_write_barrier_poison_child(ptr addrspace(10) noundef nonnull %parent, i1 %defined, i1 %done) {
+top:
+  %slot = addrspacecast ptr addrspace(10) %parent to ptr addrspace(11)
+  br i1 %defined, label %define, label %preheader
+define:
+  %object = call nonnull ptr addrspace(10) @new_object()
+  br label %preheader
+preheader:
+  %child = phi ptr addrspace(10) [ poison, %top ], [ %object, %define ]
+  br label %loop
+loop:
+  br i1 %defined, label %store, label %latch
+store:
+  call void (ptr addrspace(10), ptr addrspace(11), ptr addrspace(10), ...) @julia.field_write_barrier.p11(ptr addrspace(10) %parent, ptr addrspace(11) %slot, ptr addrspace(10) %child)
+  br label %latch
+latch:
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+
+; CHECK-LABEL: @keep_write_barrier_null_parent
+; CHECK: preheader:
+; CHECK-NOT: call
+; CHECK: br label %loop
+; CHECK: store:
+; CHECK-NEXT: call void {{.*}}@julia.field_write_barrier.p11
+define void @keep_write_barrier_null_parent(ptr addrspace(10) noundef %parent, ptr addrspace(10) noundef nonnull %child, i1 %defined, i1 %done) {
+top:
+  br label %preheader
+preheader:
+  %slot = addrspacecast ptr addrspace(10) %parent to ptr addrspace(11)
+  br label %loop
+loop:
+  br i1 %defined, label %store, label %latch
+store:
+  call void (ptr addrspace(10), ptr addrspace(11), ptr addrspace(10), ...) @julia.field_write_barrier.p11(ptr addrspace(10) %parent, ptr addrspace(11) %slot, ptr addrspace(10) %child)
+  br label %latch
+latch:
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+
+; The call may throw before the first store.
+; CHECK-LABEL: @keep_write_barrier_behind_throw
+; CHECK: loop:
+; CHECK-NEXT: call void @may_throw()
+; CHECK-NEXT: call void {{.*}}@julia.field_write_barrier.p11
+define void @keep_write_barrier_behind_throw(ptr addrspace(10) noundef nonnull %parent, ptr addrspace(10) %child, i1 %done) {
+top:
+  %slot = addrspacecast ptr addrspace(10) %parent to ptr addrspace(11)
+  br label %preheader
+preheader:
+  br label %loop
+loop:
+  call void @may_throw()
+  call void (ptr addrspace(10), ptr addrspace(11), ptr addrspace(10), ...) @julia.field_write_barrier.p11(ptr addrspace(10) %parent, ptr addrspace(11) %slot, ptr addrspace(10) %child)
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+
+; A stack slot may not have been written yet.
+; CHECK-LABEL: @keep_write_barrier_stack_child
+; CHECK: preheader:
+; CHECK-NEXT: br label %loop
+; CHECK: store:
+; CHECK-NEXT: call void {{.*}}@julia.field_write_barrier.p11
+define void @keep_write_barrier_stack_child(ptr addrspace(10) noundef nonnull %parent, i1 %defined, i1 %done) {
+top:
+  %stack = alloca ptr addrspace(10), align 8
+  %slot = addrspacecast ptr addrspace(10) %parent to ptr addrspace(11)
+  br i1 %defined, label %define, label %join
+define:
+  %object = call nonnull ptr addrspace(10) @new_object()
+  store ptr addrspace(10) %object, ptr %stack, align 8
+  br label %join
+join:
+  %child = load ptr addrspace(10), ptr %stack, align 8, !nonnull !{}
+  br label %preheader
+preheader:
+  br label %loop
+loop:
+  br i1 %defined, label %store, label %latch
+store:
+  call void (ptr addrspace(10), ptr addrspace(11), ptr addrspace(10), ...) @julia.field_write_barrier.p11(ptr addrspace(10) %parent, ptr addrspace(11) %slot, ptr addrspace(10) %child)
+  br label %latch
+latch:
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+
+; A load that isn't `noundef` may have been moved to where the program doesn't run it. `%object`
+; can be of a type without this field then.
+; CHECK-LABEL: @keep_write_barrier_speculated_child
+; CHECK: preheader:
+; CHECK-NEXT: br label %loop
+; CHECK: store:
+; CHECK-NEXT: call void {{.*}}@julia.field_write_barrier.p11
+define void @keep_write_barrier_speculated_child(ptr addrspace(10) noundef nonnull %parent, ptr addrspace(10) noundef nonnull align 8 dereferenceable(8) %object, i1 %hasfield, i1 %done) {
+top:
+  %slot = addrspacecast ptr addrspace(10) %parent to ptr addrspace(11)
+  %field = addrspacecast ptr addrspace(10) %object to ptr addrspace(11)
+  %child = load ptr addrspace(10), ptr addrspace(11) %field, align 8, !nonnull !{}
+  br label %preheader
+preheader:
+  br label %loop
+loop:
+  br i1 %hasfield, label %store, label %latch
+store:
+  call void (ptr addrspace(10), ptr addrspace(11), ptr addrspace(10), ...) @julia.field_write_barrier.p11(ptr addrspace(10) %parent, ptr addrspace(11) %slot, ptr addrspace(10) %child)
+  br label %latch
+latch:
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+
+; Arguments, results of calls and `noundef` loads are objects, unless they are null.
+; CHECK-LABEL: @hoist_write_barrier_known_objects
+; CHECK: preheader:
+; CHECK-NEXT: {{.*}} = phi
+; CHECK-NEXT: call void {{.*}}@julia.field_write_barrier.p11
+; CHECK-NEXT: br label %loop
+; CHECK: loop:
+; CHECK-NOT: write_barrier
+; CHECK: ret void
+define void @hoist_write_barrier_known_objects(ptr addrspace(10) noundef nonnull %parent, ptr addrspace(10) noundef nonnull %arg, i1 %c, i1 %cond, i1 %done) {
+top:
+  %slot = addrspacecast ptr addrspace(10) %parent to ptr addrspace(11)
+  %object = call nonnull ptr addrspace(10) @new_object()
+  %loaded = load ptr addrspace(10), ptr addrspace(11) %slot, align 8, !noundef !{}
+  %isnull = icmp eq ptr addrspace(10) %loaded, null
+  br i1 %isnull, label %exit, label %pass
+pass:
+  br i1 %c, label %other, label %preheader
+other:
+  br label %preheader
+preheader:
+  %phi = phi ptr addrspace(10) [ %arg, %pass ], [ %object, %other ]
+  br label %loop
+loop:
+  call void @may_throw()
+  br i1 %cond, label %store, label %latch
+store:
+  call void (ptr addrspace(10), ptr addrspace(11), ptr addrspace(10), ...) @julia.field_write_barrier.p11(ptr addrspace(10) %parent, ptr addrspace(11) %slot, ptr addrspace(10) %loaded, ptr addrspace(11) %slot, ptr addrspace(10) %phi)
+  br label %latch
+latch:
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+
+; A constant object is known through its `addrspacecast`, and the tag of the constant null isn't read.
+; CHECK-LABEL: @hoist_write_barrier_constants
+; CHECK: preheader:
+; CHECK-NEXT: {{.*}} = phi
+; CHECK-NEXT: call void {{.*}}@julia.field_write_barrier.p11
+; CHECK-NEXT: br label %loop
+; CHECK: loop:
+; CHECK-NOT: write_barrier
+; CHECK: ret void
+define void @hoist_write_barrier_constants(ptr addrspace(10) noundef nonnull %arg, i1 %c, i1 %cond, i1 %done) {
+top:
+  %global = load ptr, ptr @object_global, align 8, !nonnull !{}
+  %parent = addrspacecast ptr %global to ptr addrspace(10)
+  %slot = addrspacecast ptr addrspace(10) %parent to ptr addrspace(11)
+  br i1 %c, label %other, label %preheader
+other:
+  br label %preheader
+preheader:
+  %phi = phi ptr addrspace(10) [ %arg, %top ], [ addrspacecast (ptr inttoptr (i64 4096 to ptr) to ptr addrspace(10)), %other ]
+  br label %loop
+loop:
+  br i1 %cond, label %store, label %latch
+store:
+  call void (ptr addrspace(10), ptr addrspace(11), ptr addrspace(10), ...) @julia.field_write_barrier.p11(ptr addrspace(10) %parent, ptr addrspace(11) %slot, ptr addrspace(10) null, ptr addrspace(11) %slot, ptr addrspace(10) %phi)
+  br label %latch
+latch:
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+
+; The store is sure to run, once the barrier in front of it has left the loop as well.
+; CHECK-LABEL: @hoist_write_barriers_sure_to_run
+; CHECK: preheader:
+; CHECK-NEXT: call void {{.*}}@julia.field_write_barrier.p11(ptr addrspace(10) %parent, ptr addrspace(11) %slot, ptr addrspace(10) %child1)
+; CHECK-NEXT: call void {{.*}}@julia.field_write_barrier.p11(ptr addrspace(10) %parent, ptr addrspace(11) %slot, ptr addrspace(10) %child2)
+; CHECK-NEXT: br label %loop
+define void @hoist_write_barriers_sure_to_run(ptr addrspace(10) %parent, ptr addrspace(10) %child1, ptr addrspace(10) %child2, i1 %done) {
+top:
+  %slot = addrspacecast ptr addrspace(10) %parent to ptr addrspace(11)
+  br label %preheader
+preheader:
+  br label %loop
+loop:
+  call void (ptr addrspace(10), ptr addrspace(11), ptr addrspace(10), ...) @julia.field_write_barrier.p11(ptr addrspace(10) %parent, ptr addrspace(11) %slot, ptr addrspace(10) %child1)
+  call void (ptr addrspace(10), ptr addrspace(11), ptr addrspace(10), ...) @julia.field_write_barrier.p11(ptr addrspace(10) %parent, ptr addrspace(11) %slot, ptr addrspace(10) %child2)
+  call void @may_throw()
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+
 ; CHECK: attributes [[NODUP]] = { noduplicate }

@@ -2867,3 +2867,85 @@ function handler_unrelated(n::Int)
 end
 handler_unrelated(1)
 @test @allocated(handler_unrelated(10)) == 0
+
+# A write barrier must not move in front of a loop if the store may never run and the new
+# value or the object that is written to can be undefined.
+mutable struct LoopBarrier; x::Any; LoopBarrier() = new(); end
+const loop_barrier_obj = LoopBarrier()
+const loop_barrier_mem = Memory{Any}(undef, 4)
+@noinline loop_barrier_str(n) = string(n)::String
+@noinline loop_barrier_getobj() = loop_barrier_obj
+@noinline loop_barrier_getmem() = loop_barrier_mem
+@noinline function loop_barrier_child(n, m)
+    local q
+    b = loop_barrier_getobj()
+    if n > 1
+        q = loop_barrier_str(n)
+    end
+    for i in 1:m
+        if n > 1 && i > 1
+            b.x = q
+        end
+    end
+    return n
+end
+@noinline function loop_barrier_parent(n, m)
+    local b
+    q = loop_barrier_str(n)
+    if n > 1
+        b = loop_barrier_getobj()
+    end
+    for i in 1:m
+        if n > 1 && i > 1
+            b.x = q
+        end
+    end
+    return n
+end
+@noinline function loop_barrier_slot(n, m)
+    local r
+    q = loop_barrier_str(n)
+    if n > 1
+        r = memoryref(loop_barrier_getmem(), n)
+    end
+    for i in 1:m
+        if n > 1 && i > 1
+            r[] = q
+        end
+    end
+    return n
+end
+# Here LLVM sees that `x` is `s`, but not that its type is wrong, so it moves the load of the
+# field in front of the loop, too.
+struct LoopBarrierName; name::String; other::Any; end
+struct LoopBarrierMem; mem::Memory{Any}; other::Any; end
+mutable struct LoopBarrierInts; a::Int; b::Int; end
+@noinline function loop_barrier_loaded_child(b, s::LoopBarrierInts, @nospecialize(t), m)
+    x = ifelse(m < typemax(Int) || m > 0, s, t)
+    for i in 1:m
+        if x isa LoopBarrierName && i > 1
+            b.x = x.name
+        end
+    end
+    return m
+end
+@noinline function loop_barrier_loaded_parent(q, s::LoopBarrierInts, @nospecialize(t), m)
+    x = ifelse(m < typemax(Int) || m > 0, s, t)
+    for i in 1:m
+        if x isa LoopBarrierMem && i > 1
+            @inbounds x.mem[i] = q
+        end
+    end
+    return m
+end
+@testset "write barrier of a store in a loop that never runs" begin
+    GC.gc(); GC.gc() # the barrier only looks at the new value if the object is old
+    @test loop_barrier_child(1, 3) == 1
+    @test loop_barrier_parent(1, 3) == 1
+    @test loop_barrier_slot(1, 3) == 1
+    @test loop_barrier_loaded_child(loop_barrier_obj, LoopBarrierInts(5, 5), 1, 3) == 3
+    @test loop_barrier_loaded_parent("q", LoopBarrierInts(5, 5), 1, 3) == 3
+    @test loop_barrier_child(2, 3) == 2 && loop_barrier_obj.x == "2"
+    @test loop_barrier_parent(3, 3) == 3 && loop_barrier_obj.x == "3"
+    @test loop_barrier_slot(4, 3) == 4 && loop_barrier_mem[4] == "4"
+end
