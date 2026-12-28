@@ -1218,6 +1218,30 @@ let mi = Base.method_instance(sin, (Float64,))
     @test sprint(show, mi_info) == "InferenceFrameInfo for sin(::Float64)"
 end
 
+# For a top-level thunk, this shows the location of its code
+let src = Meta.lower(@__MODULE__, :(for i in 1:2; end)).args[1]::Core.CodeInfo
+    file, line = Compiler.IRShow.debuginfo_firstline(src.debuginfo)
+    shown(mi) = sprint(show, Compiler.Timings.InferenceFrameInfo(mi, Compiler.VarState[], Any[], 0))
+    prefix = "Toplevel InferenceFrameInfo thunk from $(@__MODULE__) starting at "
+
+    # the first cache entry holds the lowered code, and has no `debuginfo`
+    mi = @ccall jl_method_instance_for_thunk(src::Any, (@__MODULE__)::Any)::Ref{Core.MethodInstance}
+    @test mi.cache.owner === :uninferred && !isdefined(mi.cache, :debuginfo)
+    @test shown(mi) == "$prefix$file:$line"
+
+    # no cache
+    mi = @ccall jl_new_method_instance_uninit()::Ref{Core.MethodInstance}
+    mi.specTypes = Tuple{}
+    mi.def = @__MODULE__
+    @test !isdefined(mi, :cache)
+    @test shown(mi) == "$prefix<unknown>"
+
+    # the first cache entry has `debuginfo`, but no code
+    @atomic mi.cache = Core.CodeInstance(mi, #=owner=#nothing, Any, Any, nothing, #=inferred=#nothing,
+        Int32(0), UInt(1), typemax(UInt), UInt32(0), nothing, src.debuginfo, Core.svec())
+    @test shown(mi) == "$prefix$file:$line"
+end
+
 function roundtrip_di(codelocs, firstline, nstmts)
     str = ccall(:jl_compress_codelocs,
                 Any, (Int32, Any, Int), firstline, codelocs, nstmts)::String;
