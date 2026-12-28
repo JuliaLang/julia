@@ -60,9 +60,11 @@ import REPL.LineEdit
 import ..FakeTerminals: FakeTerminal
 
 struct MockHistoryFile end
+Base.length(::MockHistoryFile) = 0
 
 mutable struct MockHistoryProvider <: LineEdit.HistoryProvider
     history::MockHistoryFile
+    cur_idx::Int
     last_buffer::IOBuffer
     last_mode::Union{Nothing,LineEdit.Prompt}
     mode_mapping::Dict{Symbol,LineEdit.Prompt}
@@ -75,7 +77,7 @@ LineEdit.add_history(::MockHistoryProvider, s) = nothing
     term = FakeTerminal(IOBuffer(), IOBuffer(), IOBuffer())
     main_mode = LineEdit.Prompt("julia> ")
     dummy_pkg_mode = LineEdit.Prompt("pkg> ")
-    history = MockHistoryProvider(MockHistoryFile(), IOBuffer(), nothing,
+    history = MockHistoryProvider(MockHistoryFile(), 1, IOBuffer(), nothing,
                                   Dict(:julia => main_mode, :pkg => dummy_pkg_mode))
     main_mode.hist = dummy_pkg_mode.hist = history
     interface = LineEdit.ModalInterface(LineEdit.TextInterface[main_mode, dummy_pkg_mode])
@@ -97,7 +99,7 @@ LineEdit.add_history(::MockHistoryProvider, s) = nothing
     for key in ("\x12", "\x13")
         main_mode = LineEdit.Prompt("julia> "; keymap_dict=prompt_keymap)
         pkg_mode = LineEdit.Prompt("pkg> "; keymap_dict=prompt_keymap)
-        main_mode.hist = pkg_mode.hist = MockHistoryProvider(MockHistoryFile(), IOBuffer(), nothing,
+        main_mode.hist = pkg_mode.hist = MockHistoryProvider(MockHistoryFile(), 1, IOBuffer(), nothing,
             Dict(:julia => main_mode, :pkg => pkg_mode))
         term = FakeTerminal(IOBuffer(key * "\r"), IOBuffer(), IOBuffer(), false)
         mistate = LineEdit.init_state(term, LineEdit.ModalInterface(LineEdit.TextInterface[main_mode, pkg_mode]))
