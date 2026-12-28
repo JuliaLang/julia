@@ -185,10 +185,13 @@ mutable struct UDPSocket <: LibuvStream
     status::Int
     recvnotify::Base.ThreadSynchronizer
     cond::Base.ThreadSynchronizer
+    # A datagram that `uv_recvcb` received when nobody was waiting for it
+    # any more, kept for the next `recvfrom`. Protected by the iolock.
+    undelivered::Union{Nothing, Tuple{Union{InetAddr{IPv4}, InetAddr{IPv6}}, Vector{UInt8}}}
 
     function UDPSocket(handle::Ptr{Cvoid}, status)
         cond = Base.ThreadSynchronizer()
-        udp = new(handle, status, Base.ThreadSynchronizer(cond.lock), cond)
+        udp = new(handle, status, Base.ThreadSynchronizer(cond.lock), cond, nothing)
         associate_julia_struct(udp.handle, udp)
         finalizer(uvfinalize, udp)
         return udp
@@ -361,6 +364,12 @@ function recvfrom(sock::UDPSocket; cancel::Base.CancelTokenArg=Base.DEFAULT_CANC
         error("UDPSocket is not initialized and open")
     end
     check_handle(sock)
+    undelivered = sock.undelivered
+    if undelivered !== nothing
+        sock.undelivered = nothing
+        iolock_end()
+        return undelivered
+    end
     # Don't ask uv_is_active: it is also true while a send is pending
     if sock.status != StatusActive
         err = ccall(:uv_udp_recv_start, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}),
@@ -382,10 +391,10 @@ function recvfrom(sock::UDPSocket; cancel::Base.CancelTokenArg=Base.DEFAULT_CANC
         return (from, data)
     catch
         # A cancelled (or otherwise interrupted) wait must not leave
-        # continuous reception running with nobody waiting: a datagram
-        # arriving after this unwind would be consumed by the callback and
-        # dropped (`recvnotify` is edge-triggered), starving the next
-        # recvfrom. Mirror the callback's stop logic; the iolock must be
+        # continuous reception running with nobody waiting: later datagrams
+        # belong in the kernel buffer. (One that arrived before this point
+        # was kept by the callback in `sock.undelivered`.) Mirror the
+        # callback's stop logic; the iolock must be
         # (re)taken first - iolock before recvnotify is the callback's lock
         # order (a wait-throw released this frame's level already).
         locked && (unlock(sock.recvnotify); locked = false)
@@ -440,7 +449,12 @@ function uv_recvcb(handle::Ptr{Cvoid}, nread::Cssize_t, buf::Ptr{Cvoid}, addr::P
                 port = ntoh(ccall(:jl_sockaddr_port6, UInt16, (Ptr{Cvoid},), addr))
             end
             from = InetAddr(host, port)
-            notify(sock.recvnotify, (from, buf), all=false)
+            if notify(sock.recvnotify, (from, buf), all=false) == 0
+                # The last waiter was cancelled, but has not run yet to stop
+                # reception. That happens below, before another datagram can
+                # arrive, so there is never more than one to keep.
+                sock.undelivered = (from, buf)
+            end
         end
         if sock.status == StatusActive && isempty(sock.recvnotify)
             sock.status = StatusOpen

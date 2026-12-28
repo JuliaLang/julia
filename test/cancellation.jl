@@ -2166,8 +2166,20 @@ end
     t2 = @async Sockets.recvfrom(udp)
     @test timedwait(() -> istaskdone(t2), 10.0) == :ok
     @test fetch(t2)[2] == b"ping"
+    # A datagram that arrives before the cancelled task has run finds
+    # reception still active, but no waiter. It is kept for the next recvfrom.
+    src = CancellationTokenSource()
+    t = @async Sockets.recvfrom(udp; cancel=CancellationToken(src))
+    @test timedwait(() -> is_parked(t), 10.0) == :ok
+    cancel!(src)
+    Sockets.send(sender, Sockets.localhost, port, "first")
+    expect_cancelled(t)
+    Sockets.send(sender, Sockets.localhost, port, "second")
+    t2 = @async [String(Sockets.recv(udp)) for _ in 1:2]
+    @test timedwait(() -> istaskdone(t2), 10.0) == :ok
     close(sender)
-    close(udp)
+    close(udp) # ends t2 if a datagram is missing
+    @test fetch(t2) == ["first", "second"]
 end
 
 @testset "Libc.systemsleep" begin
