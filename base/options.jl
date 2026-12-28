@@ -75,6 +75,7 @@ struct JLOptions
     target_sanitize_thread::Int8
     target_sanitize_address::Int8
     coverage_exclude::Ptr{UInt8}
+    malloc_tracked_path::Ptr{UInt8}
 end
 
 # This runs early in the sysimage when `!=` is not defined yet
@@ -133,6 +134,12 @@ function unsafe_load_commands(v::Ptr{Ptr{UInt8}})
     return cmds
 end
 
+# Whether `--code-coverage=@<paths>` selects `file`
 function is_file_tracked(file::Symbol)
     return ccall(:jl_is_file_tracked, Cint, (Any,), file) == 1
+end
+
+# Whether `--track-allocation=@<paths>` selects `file`
+function is_file_malloc_tracked(file::Symbol)
+    return ccall(:jl_is_file_malloc_tracked, Cint, (Any,), file) == 1
 end

@@ -10764,7 +10764,7 @@ static jl_llvm_functions_t
     //     instead of control flow order.
     auto in_tracked_path = [] (StringRef file) {
         // Symbol names and literals are NUL-terminated.
-        return jl_path_is_tracked(file.data());
+        return jl_path_is_malloc_tracked(file.data());
     };
     bool mod_is_tracked = in_tracked_path(ctx.file);
     // Treat an unknown-module frame with an absolute path as user code. This
