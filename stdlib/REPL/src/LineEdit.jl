@@ -2403,6 +2403,9 @@ const escape_defaults = merge!(
         "\eOH"  => KeyAlias("\e[H"),
         "\eOF"  => KeyAlias("\e[F"),
     ),
+    # Enter with modifiers in foot and Ghostty, and in xterm with `modifyOtherKeys`
+    AnyDict("\e[27;$(m);13~" => KeyAlias("\r") for m in (2, 5, 6)), # Shift, Ctrl, Ctrl-Shift
+    AnyDict("\e[27;$(m);13~" => KeyAlias("\e\r") for m in (3, 4, 7, 8)), # the same with Meta
     # set mode commands
     AnyDict("\e[$(c)h" => nothing for c in 1:20),
     # reset mode commands
@@ -3253,6 +3256,8 @@ const prefix_history_keymap = merge!(
     ),
     # VT220 editing commands
     AnyDict("\e[$(n)~" => "*" for n in 1:8),
+    # Enter with modifiers
+    AnyDict("\e[27;$(m);13~" => "*" for m in 2:8),
     # set mode commands
     AnyDict("\e[$(c)h" => "*" for c in 1:20),
     # reset mode commands
