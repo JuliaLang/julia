@@ -9051,7 +9051,9 @@ static jl_cgval_t emit_abi_call(jl_codectx_t &ctx, jl_value_t *declrt, jl_value_
         }
     }
     else {
-        // emit a dispatch
+        // emit a dispatch, in the latest world like above (the world age of the calling task
+        // may be older, and is not set at all if the runtime just adopted this thread)
+        emit_tls_world_age_store(ctx, emit_world_counter_load(ctx));
         Value *ret = emit_jlcall(ctx, jlapplygeneric_func, NULL, inputargs, nargs, julia_call);
         retval = mark_julia_type(ctx, ret, true, jl_any_type);
         // inline a call to typeassert here

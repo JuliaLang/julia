@@ -1131,6 +1131,20 @@ end
     @test test_40164() == [Struct40164(0, 1, 2)]
 end
 
+# like other cfunctions, closures run in the latest world, not in that of the caller
+# (which a thread that Julia did not start does not have)
+@testset "world age of cfunction closures" begin
+    f = @eval cfun_world_age(x) = 1
+    function call_after_def(f)
+        cf = @cfunction($f, Int, (Int,))
+        @eval cfun_world_age(x::Int) = 2
+        world = Base.tls_world_age()
+        r = GC.@preserve cf ccall(cf.ptr, Int, (Int,), 0)
+        return r, Base.tls_world_age() == world
+    end
+    @test call_after_def(f) == (2, true)
+end
+
 else
 
 @test_broken "cfunction: no support for closures on this platform" === nothing
