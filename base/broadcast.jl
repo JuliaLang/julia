@@ -1328,6 +1328,11 @@ function __dot__(x::Expr)
                                Symbol('.', arg) : arg for (i, arg) in pairs(dotargs))...)
     elseif x.head === :$
         x.args[1]
+    elseif x.head === :tuple # don't add dots to `(x=..., y=...)` named tuples or arguments
+        Expr(:tuple, (Meta.isexpr(arg, :(=)) ? undot(dotarg) : dotarg
+                      for (arg, dotarg) in zip(x.args, dotargs))...)
+    elseif x.head === :-> # don't add dots to `(x=...) -> ...` or `(x; y=...) -> ...` arguments
+        Expr(:->, undot(dotargs[1]), dotargs[2])
     elseif x.head === :let # don't add dots to `let x=...` assignments
         Expr(:let, undot(dotargs[1]), dotargs[2])
     elseif x.head === :for # don't add dots to for x=... assignments

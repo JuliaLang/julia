@@ -298,6 +298,31 @@ end
     end
 end
 
+# issue #45804
+@testset "interaction of @. with named tuples" begin
+    let x = [1,2,3], a = [0,0,0]
+        @test (@. (a = x + 1,)) == (; a = [2,3,4])
+        @test (@. (a = x + 1, b = (c = 2x,), x)) == (; a = [2,3,4], b = (; c = [2,4,6]), x)
+        @test a == [0,0,0]
+        # but assignments that do not name a field still get dotted
+        @test (@. (a .= x + 1, 1)) === (a, 1)
+        @test a == [2,3,4]
+        @test (@. (a += 1, 1)) === (a, 1)
+        @test a == [3,4,5]
+        @test (@. ((a = 2x; a), 1)) === (a, 1)
+        @test a == [2,4,6]
+    end
+end
+
+@testset "interaction of @. with default arguments" begin
+    let x = [1,2,3]
+        @test (@. (p, q = 2p) -> p * q)(x) == [2,8,18]
+        @test (@. (p; q = 2p) -> p * q)(x) == [2,8,18]
+        @test (@. (p = 2x) -> p * x)() == [2,8,18]
+        @test (@. function (p, q = 2p); p * q; end)(x) == [2,8,18]
+    end
+end
+
 # PR #17510: Fused in-place assignment
 let x = [1:4;], y = x
     y .= 2:5
