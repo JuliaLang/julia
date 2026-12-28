@@ -23,8 +23,10 @@
     _colon(OrderStyle(T), ArithmeticStyle(T), start, step, stop)
 _colon(::Ordered, ::Any, start::T, step, stop::T) where {T} = StepRange(start, step, stop)
 # for T<:Union{Float16,Float32,Float64} see twiceprecision.jl
-_colon(::Ordered, ::ArithmeticRounds, start::T, step, stop::T) where {T} =
-    StepRangeLen(start, step, _colon_length(start, step, stop))
+function _colon(::Ordered, ::ArithmeticRounds, start::T, step, stop::T) where {T}
+    r = StepRangeLen(start, step, _colon_length(start, step, stop))
+    return _colon_misses_stop(r, start, step, stop) ? StepRangeLen(start, step, length(r) + 1) : r
+end
 _colon(::Any, ::Any, start::T, step, stop::T) where {T} =
     StepRangeLen(start, step, _colon_length(start, step, stop))
 function _colon_length(start, step, stop)
@@ -32,6 +34,14 @@ function _colon_length(start, step, stop)
     empty = _isemptyrange(start, step, stop)
     len = convert(Integer, fld((empty ? start : stop) - start, step)) + 1
     return empty ? zero(len) : len
+end
+# Whether `r`, the range for `start:step:stop`, leaves out `stop` although its next element would
+# hit it. The length can be one too small because it is computed from rounded numbers. But if
+# `start + n*step == stop`, it has to be `n + 1`, even if the last element isn't `stop` (#20373).
+function _colon_misses_stop(r, start, step, stop)
+    len = length(r)
+    return len > 0 && unsafe_getindex(r, len + 1) == stop && last(r) != stop &&
+        start + (len-1)*step != stop
 end
 
 const _RangeWrappingInteger = Union{
