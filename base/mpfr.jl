@@ -1367,6 +1367,12 @@ function decompose(x::BigFloat)::Tuple{BigInt, Int, Int}
     s, x.exp - 8b, x.sign
 end
 
+# only allocate for the product if it doesn't fit in an `Int`
+function Base._range_offset(::Type{BigFloat}, i::Int, j::Int, step::Int)
+    x, overflow = Base.mul_with_overflow(i - j, step)
+    return overflow ? BigFloat(i - j) * step : x
+end
+
 function lerpi(j::Integer, d::Integer, a::BigFloat, b::BigFloat)
     t = BigFloat(j)/d
     # rounding can make `t` 1 before the end, and less than 1 at the end

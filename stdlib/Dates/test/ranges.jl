@@ -651,6 +651,13 @@ end
     @test length(r) == 366
 end
 
+@testset "negative steps with an unsigned length" begin
+    @test range(Date(2020); step=Day(-1), length=UInt(3)) == Date(2020):Day(-1):Date(2019, 12, 30)
+    @test range(DateTime(2020); step=Hour(-1), length=UInt(3)) == DateTime(2020):Hour(-1):DateTime(2019, 12, 31, 22)
+    @test range(; stop=Date(2020), step=Month(-1), length=UInt(3)) == Date(2020, 3):Month(-1):Date(2020)
+    @test last(range(Date(2020); step=Day(-1), length=0xff)) == Date(2020) - Day(254)
+end
+
 # Issue #48209
 @testset "steprange_last overflow" begin
     epoch = Date(Date(1) - Day(1))

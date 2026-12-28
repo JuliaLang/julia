@@ -4,8 +4,9 @@ module Sort
 
 using Base.Order
 
-using Base: copymutable, midpoint, require_one_based_indexing, uinttype, tail,
-    sub_with_overflow, add_with_overflow, BitIntegerType, top_set_bit, uabs, maybe_unsigned
+using Base: copymutable, midpoint, require_one_based_indexing, step_divisor, uinttype, tail,
+    sub_with_overflow, add_with_overflow, BitIntegerType, top_set_bit, uabs, maybe_unsigned,
+    _first_and_step, _NarrowStepRangeLen
 
 import Base:
     sort,
@@ -252,33 +253,39 @@ _uabs_step(h::Real, d::Integer) = round(widen(typeof(d)), abs(h))
 
 function searchsortedlast(a::AbstractRange{<:Real}, x::Real, o::FastRangeOrderings)::keytype(a)
     require_one_based_indexing(a)
-    f, h, l = first(a), step(a), last(a)
+    f, l = first(a), last(a)
+    f0, h = _first_and_step(a, f)
     if lt(o, x, f)
         0
     elseif h == 0 || !lt(o, x, l)
         length(a)
     else
-        n = round(Integer, (x - f) / h + 1)
+        n = round(Integer, (x - f0) / h + 1)
+        # `f0` isn't rounded, but the ends are, so `x` can be a bit beyond them
+        a isa _NarrowStepRangeLen && (n = clamp(n, 1, length(a)))
         lt(o, x, a[n]) ? n - 1 : n
     end
 end
 
 function searchsortedfirst(a::AbstractRange{<:Real}, x::Real, o::FastRangeOrderings)::keytype(a)
     require_one_based_indexing(a)
-    f, h, l = first(a), step(a), last(a)
+    f, l = first(a), last(a)
+    f0, h = _first_and_step(a, f)
     if !lt(o, f, x)
         1
     elseif h == 0 || lt(o, l, x)
         length(a) + 1
     else
-        n = round(Integer, (x - f) / h + 1)
+        n = round(Integer, (x - f0) / h + 1)
+        # `f0` isn't rounded, but the ends are, so `x` can be a bit beyond them
+        a isa _NarrowStepRangeLen && (n = clamp(n, 1, length(a)))
         lt(o, a[n], x) ? n + 1 : n
     end
 end
 
 function searchsortedlast(a::AbstractRange{<:Integer}, x::Real, o::FastRangeOrderings)::keytype(a)
     require_one_based_indexing(a)
-    f, h, l = first(a), step(a), last(a)
+    f, h, l = first(a), step_divisor(a), last(a)
     if lt(o, x, f)
         0
     elseif h == 0 || !lt(o, x, l)
@@ -291,7 +298,7 @@ end
 
 function searchsortedfirst(a::AbstractRange{<:Integer}, x::Real, o::FastRangeOrderings)::keytype(a)
     require_one_based_indexing(a)
-    f, h, l = first(a), step(a), last(a)
+    f, h, l = first(a), step_divisor(a), last(a)
     if !lt(o, f, x)
         1
     elseif h == 0 || lt(o, l, x)
