@@ -705,6 +705,36 @@ end
     end
 end
 
+# issue #65711: the operator of a dotted `GlobalRef` is looked up in the module
+# of the `GlobalRef`, whatever the operator means where it is used
+@testset "dotted operator as a GlobalRef" begin
+    bare_mod = Core.eval(test_mod, :(baremodule DottedGlobalRefBare end))
+    own_mod = @newmod(:DottedGlobalRefOwn)
+    Core.eval(own_mod, quote
+        +(xs...) = "own +"
+        <(xs...) = "own <"
+        <=(xs...) = "own <="
+        ^(xs...) = "own ^"
+    end)
+    gr(op) = GlobalRef(Base, op)
+    with_local(op, ex) = Expr(:let, Expr(:(=), op, "local"), ex)
+
+    cases = [
+        (:+, Expr(:call, gr(:.+), [1, 2], 3)) => [4, 5]
+        (:+, Expr(:call, gr(:.+), Expr(:call, gr(:.+), [1, 2], 3), 4)) => [8, 9]
+        (:^, Expr(:call, gr(:.^), [1, 2], 3)) => [1, 8]
+        (:<, Expr(:comparison, [1, 2], gr(:.<), 2)) => [true, false]
+        (:<, Expr(:comparison, [1, 2], gr(:.<), 2, gr(:.<=), 3)) => [true, false]
+        (:<, Expr(:comparison, 1, gr(:<), 2, gr(:.<=), [1, 2])) => [false, true]
+    ]
+    for ((op, ex), expected) in cases, edition in (JL_OLD_EDITION, JL_NEW_EDITION)
+        @test fl_eval(own_mod, ex) == expected
+        @test jl_eval(own_mod, ex; edition) == expected
+        @test jl_eval(bare_mod, ex; edition) == expected
+        @test jl_eval(test_mod, with_local(op, ex); edition) == expected
+    end
+end
+
 @testset "quoted import path components" begin
     local run(s) = JuliaLowering.include_string(test_mod, s)
 

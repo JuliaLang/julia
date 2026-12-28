@@ -54,11 +54,8 @@ function dst_separate_dotop(ctx, st::SyntaxTree)
         dotop_s = syntax_name(st)
         !is_dotted_operator(dotop_s) && return est_to_dst(ctx, st)
         op_s = dotop_s[nextind(dotop_s,1):end]
-        op_leaf = newleaf(st, :identifier, op_s)
+        op_leaf = @mknode(st; value=op_s) # keeps `mod`, for GlobalRef
         return @ast _ st [:. op_leaf]
-    elseif k === :value && st.value isa GlobalRef &&
-        is_dotted_operator(string(st.value.name))
-        @jl_assert false (st, "TODO: handle dotted globalref")
     else
         return est_to_dst(ctx, st)
     end
