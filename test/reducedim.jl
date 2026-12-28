@@ -879,6 +879,43 @@ end
     @test (@inferred maximum(Float64, reshape(1:4,2,:); dims = 2)) == reshape([3,4],2,1)
 end
 
+@testset "minimum/maximum/extrema over dims with missing if `f` changes the type" begin
+    skip(f) = x -> ismissing(x) ? x : f(x)
+    for (T, f, S) in ((Int8, x -> 1000x, Int),
+                      (Int8, x -> Base.inferencebarrier(1000x), Int),
+                      (Int, x -> x / 2, Float64),
+                      (Float64, skip(x -> Int64(2)^60 + Int64(x)), Int64),
+                      (Int, skip(x -> big(x)^30), BigInt))
+        A = Union{Missing, T}[missing 5 3; 1 6 2]
+        B = Union{Missing, S}[f(x) for x in A]
+        for op in (minimum, maximum, extrema)
+            for dims in (1, 2, 3)
+                @test isequal(op(f, A; dims), op(B; dims))
+            end
+            @test eltype(op(f, A; dims=1)) == eltype(op(B; dims=1))
+        end
+    end
+    # more than 16 elements in a contiguous slice
+    A = Matrix{Union{Missing, Int8}}(reshape(1:60, 20, 3))
+    A[1] = missing
+    @test isequal(minimum(x -> 1000x, A; dims=1), [missing 21000 41000])
+    @test isequal(maximum(x -> 1000x, A; dims=1), [missing 40000 60000])
+    @test isequal(extrema(x -> 1000x, A; dims=1), [(missing, missing) (21000, 40000) (41000, 60000)])
+    # `f` returns unordered values for elements that are ordered
+    A = [missing 5 3; 1 6 2]
+    for f in (skip(x -> x == 5 ? NaN : x / 4), skip(x -> x == 5 ? missing : isodd(x)))
+        B = map(f, A)
+        @test isequal(minimum(f, A; dims=1), minimum(B; dims=1))
+        @test isequal(maximum(f, A; dims=1), maximum(B; dims=1))
+        @test isequal(extrema(f, A; dims=1), extrema(B; dims=1))
+    end
+    # some values fit into the array type only after a conversion
+    A = [missing -1.0; 2.5 2.5]
+    @test isequal(maximum(skip(x -> x > 0 ? x : 0), A; dims=1), [missing 2.5])
+    A = Union{Missing, Int, Float64}[missing 1; 2.5 0.5]
+    @test isequal(minimum(A; dims=1), [missing 0.5])
+end
+
 @testset "Min/Max initialization test" begin
     A = Vector{Union{Missing,Int}}(1:4)
     A[2] = missing
