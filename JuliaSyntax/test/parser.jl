@@ -149,6 +149,8 @@ tests = [
         # A dotted operator directly following a float literal
         "1.1.∈a"      => "(dotcall-i 1.1 ∈ a)"
         ":. == :."    => "(call-i (quote-: .) == (quote-: .))"
+        # Whitespace separates `..` from the dot of a dotted operator
+        ":.. .== x"   => "(dotcall-i (quote-: (DotsIdentifier-2)) == x)"
         # Comparison chains
         "x < y < z"   => "(comparison x < y < z)"
         "x == y < z"  => "(comparison x == y < z)"
@@ -179,6 +181,7 @@ tests = [
         "'a'..'b'"   => "(call-i (char 'a') (DotsIdentifier-2) (char 'b'))"
         "a..\$b"     => "(call-i a (DotsIdentifier-2) (\$ b))"
         "a..::b"     => "(call-i a (DotsIdentifier-2) (::-pre b))"
+        "a.. .+b"    => "(call-i a (DotsIdentifier-2) (dotcall-pre + b))"
         "a … b"      => "(call-i a … b)"
         "a .… b"     => "(dotcall-i a … b)"
         "[1 :a]"     => "(hcat 1 (quote-: a))"
@@ -186,6 +189,9 @@ tests = [
         "x..."     => "(... x)"
         "x:y..."   => "(... (call-i x : y))"
         "x..y..."  => "(... (call-i x (DotsIdentifier-2) y))"
+        ":.. ..."  => "(... (quote-: (DotsIdentifier-2)))"
+        # No whitespace allowed inside `...`
+        "x.. ."    => "(call-i x (DotsIdentifier-2) (error .))"
     ],
     JuliaSyntax.parse_invalid_ops => [
         "a--b"  =>  "(call-i a (ErrorInvalidOperator) b)"
@@ -280,10 +286,12 @@ tests = [
         ".&"   =>  "(. &)"
         # Standalone non-dotted operators
         "+)"   =>  "+"
+        "..)"  =>  "(DotsIdentifier-2)"
         # Call with type parameters or non-unary prefix call
         "+{T}(x::T)"  =>  "(call (curly + T) (::-i x T))"
         "*(x)"        =>  "(call * x)"
         ".*(x)"       =>  "(call (. *) x)"
+        "..(x)"       =>  "(call (DotsIdentifier-2) x)"
         # Prefix function calls for operators which are both binary and unary
         "+(a,b)"   =>  "(call + a b)"
         "+(a,)"    =>  "(call-, + a)"
@@ -332,6 +340,8 @@ tests = [
         "/x"     => "(call-pre (error /) x)"
         "+₁ x"   => "(call-pre (error +₁) x)"
         ".<: x"  => "(dotcall-pre (error (. <:)) x)"
+        "..x"    => "(call-pre (error (DotsIdentifier-2)) x)"
+        "..[x]"  => "(call-pre (error (DotsIdentifier-2)) (vect x))"
         "?\"str\"" => """(call-pre (error ?) (string "str"))"""
     ],
     JuliaSyntax.parse_factor => [
@@ -938,6 +948,9 @@ tests = [
         "(x,)"        =>  "(tuple-p-, x)"
         "(x,y)"       =>  "(tuple-p x y)"
         "(x=1, y=2)"  =>  "(tuple-p (= x 1) (= y 2))"
+        # `..` is an ordinary operator, not a syntactic one
+        "(.., x)"     =>  "(tuple-p (DotsIdentifier-2) x)"
+        "(..)"        =>  "(parens (DotsIdentifier-2))"
         # Named tuples with initial semicolon
         "(;)"         =>  "(tuple-p (parameters))"
         "(; a=1)"     =>  "(tuple-p (parameters (= a 1)))"
