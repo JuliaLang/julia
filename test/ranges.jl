@@ -546,6 +546,15 @@ end
         @test reverse(reverse(typemin(T):2:typemax(T))) == typemin(T):2:typemax(T)
         @test reverse(StepRangeLen(T(1), T(2), 3)) == T[5, 3, 1]
     end
+    @testset "reverse with a step of typemin($T)" for T in (Int8, Int16, Int32, Int64, Int128)
+        s = typemin(T)
+        @test_throws OverflowError reverse(T(0):s:s)
+        @test_throws OverflowError sort(T(0):s:s)
+        # The negated step does not matter for less than two elements
+        @test reverse(T(3):s:T(3)) === T(3):s:T(3)
+        @test isempty(reverse(T(3):s:T(5)))
+    end
+    @test_throws OverflowError reverse(1000:Int8(-128):0)
     @testset "intersect" begin
         @test intersect(1:5, 2:3) === 2:3
         @test intersect(-3:5, 2:8) === 2:5
