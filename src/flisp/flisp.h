@@ -77,7 +77,7 @@ typedef struct {
 #define fits_fixnum(x) (((x)>>29) == 0 || (~((x)>>29)) == 0)
 #endif
 #define fits_bits(x,b) (((x)>>(b-1)) == 0 || (~((x)>>(b-1))) == 0)
-#define uintval(x)  (((unsigned int)(x))>>3)
+#define uintval(x)  (((uintptr_t)(x))>>3)
 #define builtin(n) tagptr((((int)n)<<3), TAG_FUNCTION)
 #define iscons(x)    (tag(x) == TAG_CONS)
 #define issymbol(x)  (tag(x) == TAG_SYM)
