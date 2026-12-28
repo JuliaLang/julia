@@ -42,6 +42,7 @@ function wraplines(content::Union{Annot, SubString{<:Annot}}, width::Integer = 8
         elseif s[i] == '\n'
             push!(lines, content[nextind(s, lastwrap):prevind(s, i)])
             lastwrap = i
+            most_recent_break_opportunity = 1 # none in the new line yet
             column = 0
         elseif column >= width && most_recent_break_opportunity > 1
             if lastwrap == most_recent_break_opportunity
