@@ -1018,7 +1018,7 @@ end
 _in_unit_range(v::UnitRange, val, i::Integer) = i > 0 && val <= v.stop && val >= v.start
 
 function _getindex(v::UnitRange{T}, i::Integer) where T
-    val = convert(T, v.start + (i - oneunit(i)))
+    val = convert(T, v.start + _index_offset(T, i, oneunit(i)))
     @boundscheck _in_unit_range(v, val, i) || throw_boundserror(v, i)
     val
 end
@@ -1026,16 +1026,34 @@ end
 const OverflowSafe = Union{Bool,Int8,Int16,Int32,Int64,Int128,
                            UInt8,UInt16,UInt32,UInt64,UInt128}
 
+# The number of steps from index `i0` to index `i`, to compute an element of a range with
+# arithmetic in type `T`. It is signed, because an unsigned offset would make the element
+# unsigned too, and at least as wide as `Int`, because the product of a narrow offset and
+# a narrow step could overflow. If `T` is a machine integer, a large unsigned offset can
+# wrap around, but then the arithmetic does so as well, and the element is right.
+_index_offset(::Type, i, i0) = i - i0
+function _index_offset(::Type{T}, i::OverflowSafe, i0::OverflowSafe) where {T}
+    I = promote_type(typeof(i), typeof(i0), Int)
+    if isconcretetype(T) && T <: OverflowSafe
+        S = signed(promote_type(T, I))
+    else
+        S = I <: Unsigned ? widen(signed(I)) : I
+    end
+    return _range_wrapping_sub(i % S, i0 % S)
+end
+
 function _getindex(v::UnitRange{T}, i::Integer) where {T<:OverflowSafe}
-    val = v.start + (i - oneunit(i))
+    val = v.start + _index_offset(T, i, oneunit(i))
     @boundscheck _in_unit_range(v, val, i) || throw_boundserror(v, i)
     val % T
 end
 
 let BitInteger64 = Union{Int8,Int16,Int32,Int64,UInt8,UInt16,UInt32,UInt64} # for bootstrapping
     global function checkbounds(::Type{Bool}, v::StepRange{<:BitInteger64, <:BitInteger64}, i::BitInteger64)
-        res = widemul(step(v), i-oneunit(i)) + first(v)
-        (0 < i) & ifelse(0 < step(v), res <= last(v), res >= last(v))
+        # both are exact, even if the types of the step and the index are narrow or unsigned
+        offset = widemul(step(v), i-oneunit(i))
+        last_offset = signed(widen(last(v))) - signed(widen(first(v)))
+        (0 < i) & ifelse(0 < step(v), offset <= last_offset, offset >= last_offset)
     end
 end
 
@@ -1043,7 +1061,10 @@ end
 # it assumes the index is inbounds but does not segfault even if the index is out of bounds.
 # it does not check if the index isa bool.
 unsafe_getindex(v::OneTo{T}, i::Integer) where T = convert(T, i)
-unsafe_getindex(v::AbstractRange{T}, i::Integer) where T = convert(T, first(v) + (i - oneunit(i))*step_hp(v))
+function unsafe_getindex(v::AbstractRange{T}, i::Integer) where T
+    st = step_hp(v)
+    convert(T, first(v) + _index_offset(promote_type(T, typeof(st)), i, oneunit(i))*st)
+end
 function unsafe_getindex(r::StepRangeLen{T}, i::Integer) where T
     u = oftype(r.offset, i) - r.offset
     convert(T, (r.ref + u*r.step))
@@ -1092,9 +1113,8 @@ function getindex(r::AbstractUnitRange, s::AbstractUnitRange{T}) where {T<:Integ
         return range(first(s) ? first(r) : last(r), length = last(s))
     else
         f = first(r)
-        start = oftype(f, f + first(s) - firstindex(r))
-        len = length(s)
-        stop = oftype(f, isempty(s) ? _empty_stop(start, step(r)) : _range_wrapping_add(start, len - oneunit(len)))
+        start = oftype(f, f + _index_offset(typeof(f), first(s), firstindex(r)))
+        stop = oftype(f, isempty(s) ? _empty_stop(start, step(r)) : f + _index_offset(typeof(f), last(s), firstindex(r)))
         return range(start, stop)
     end
 end
@@ -1103,6 +1123,16 @@ function getindex(r::OneTo{T}, s::OneTo) where T
     @inline
     @boundscheck checkbounds(r, s)
     return OneTo(T(s.stop))
+end
+
+# An unsigned step that is at least as wide as `T` would make a slice of a range of signed
+# integers unsigned. If the step is too large for the signed type, there is at most one index,
+# and the value of the step does not matter.
+_unit_range_slice_step(::Type, st) = st
+function _unit_range_slice_step(::Type{T}, st::Union{UInt8,UInt16,UInt32,UInt64,UInt128}) where
+        {T<:Union{Int8,Int16,Int32,Int64,Int128}}
+    S = promote_type(T, typeof(st))
+    return clamp(st, S <: Signed ? S : signed(promote_type(S, Int)))
 end
 
 function getindex(r::AbstractUnitRange, s::StepRange{T}) where {T<:Integer}
@@ -1114,10 +1144,9 @@ function getindex(r::AbstractUnitRange, s::StepRange{T}) where {T<:Integer}
         return range(first(s) ? first(r) : last(r), step=oneunit(eltype(r)), length=len)
     else
         f = first(r)
-        start = oftype(f, f + s.start - firstindex(r))
-        st = step(s)
-        len = length(s)
-        stop = oftype(f, isempty(s) ? _empty_stop(start, st) : start + (len - oneunit(len)) * st)
+        start = oftype(f, f + _index_offset(typeof(f), first(s), firstindex(r)))
+        st = _unit_range_slice_step(typeof(f), step(s))
+        stop = oftype(f, isempty(s) ? _empty_stop(start, st) : f + _index_offset(typeof(f), last(s), firstindex(r)))
         return range(start, stop; step=st)
     end
 end
