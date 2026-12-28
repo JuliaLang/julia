@@ -1295,16 +1295,34 @@ function intersect(r::AbstractUnitRange{<:Integer}, s::StepRange{<:Integer})
         return StepRange(first(i), oneunit(step(i)), last(i))
     end
     T = promote_type(eltype(r), eltype(s))
-    if isempty(s)
-        StepRange{T}(first(r), +step(s), first(r)-step(s))
-    else
-        sta, ste, sto = first_step_last_ascending(s)
-        lo = first(r)
-        hi = last(r)
-        i0 = max(sta, lo + mod(sta - lo, ste))
-        i1 = min(sto, hi - mod(hi - sta, ste))
-        StepRange{T}(i0, ste, i1)
+    sta, ste, sto = first_step_last_ascending(s)
+    if ste < zero(ste)
+        # Negating a step of `typemin` overflowed. Only a second element needs the step.
+        sta < sto && throw(OverflowError("cannot negate a range step of typemin"))
+        ste = oneunit(ste)
     end
+    lo = max(first(r), sta)
+    hi = min(last(r), sto)
+    if lo <= hi
+        lo = convert(T, _range_wrapping_add(lo, _mod_difference(sta, lo, ste)))
+    end
+    if lo > hi
+        # The stop of an empty range is `start - 1`, which an unsigned type needs to be >= 0.
+        if T <: Unsigned || ste isa Unsigned
+            lo = max(lo, oneunit(lo))
+        end
+        return StepRange{T}(lo, ste, lo - oneunit(lo))
+    end
+    hi = convert(T, _range_wrapping_sub(hi, _mod_difference(hi, sta, ste)))
+    return StepRange{T}(lo, ste, hi)
+end
+
+# `mod(x - y, m)` for `m > 0`, also if `x - y` overflows
+function _mod_difference(x::Integer, y::Integer, m)
+    a, b = mod(x, m), mod(y, m)
+    d = a >= b ? a - b : m - (b - a)
+    # A signed type makes it possible to add it to a negative number, with wrapping
+    return d isa Unsigned ? d % promote_typeof(x, y) : d
 end
 
 function first_step_last_ascending(r::StepRange)
