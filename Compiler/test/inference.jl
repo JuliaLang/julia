@@ -9433,6 +9433,37 @@ end >: ConcurrencyViolationError
     swapglobal!(@__MODULE__, :swapglobal!_xxx, x, :acquire_release)
 end >: ConcurrencyViolationError)
 
+# the order for failure must not be stronger than the one for success
+module CmpswapGlobalOrder
+    global x::Int = 1
+    replace(::Val{success}, ::Val{failure}) where {success, failure} =
+        replaceglobal!(@__MODULE__, :x, 1, 1, success, failure)
+    once(::Val{success}, ::Val{failure}) where {success, failure} =
+        setglobalonce!(@__MODULE__, :x, 1, success, failure)
+    caught(f, args...) = try
+        f(args...)
+        nothing
+    catch err
+        typeof(err)
+    end
+end
+let orders = (:not_atomic, :unordered, :monotonic, :acquire, :release, :acquire_release, :sequentially_consistent)
+    for success in orders, failure in orders
+        exct = try
+            Base.inferencebarrier(replaceglobal!)(CmpswapGlobalOrder, :x, 1, 1, success, failure)
+            nothing
+        catch err
+            typeof(err)
+        end
+        @test exct in (nothing, ConcurrencyViolationError)
+        args = (Val(success), Val(failure))
+        for f in (CmpswapGlobalOrder.replace, CmpswapGlobalOrder.once)
+            @test (ConcurrencyViolationError <: Base.infer_exception_type(f, typeof(args))) === (exct !== nothing)
+            @test CmpswapGlobalOrder.caught(f, args...) === exct
+        end
+    end
+end
+
 # `replaceglobal!` reads the binding it writes, so it can throw `UndefVarError`
 @test Base.infer_exception_type((Module,)) do m
     replaceglobal!(m, :swapglobal!_xxx, 1, 2)

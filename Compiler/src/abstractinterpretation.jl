@@ -2970,13 +2970,10 @@ function abstract_eval_setglobalonce!(interp::AbstractInterpreter, sv::AbsIntSta
     if !isvarargtype(argtypes[end])
         if length(argtypes) in (4, 5, 6)
             cm = abstract_eval_setglobal!(interp, sv, saw_latestworld, argtypes[2], argtypes[3], argtypes[4])
-            if length(argtypes) >= 5
-                goe = global_order_exct(argtypes[5], #=loading=#true, #=storing=#true)
-                cm = merge_exct(cm, goe)
-            end
-            if length(argtypes) == 6
-                goe = global_order_exct(argtypes[6], #=loading=#true, #=storing=#false)
-                cm = merge_exct(cm, goe)
+            if length(argtypes) == 5
+                cm = merge_exct(cm, global_order_exct(argtypes[5], #=loading=#true, #=storing=#true))
+            elseif length(argtypes) == 6
+                cm = merge_exct(cm, global_order_exct(argtypes[5], argtypes[6]))
             end
             return CallMeta(Bool, cm.exct, cm.effects, cm.info)
         else
@@ -2996,13 +2993,10 @@ function abstract_eval_replaceglobal!(interp::AbstractInterpreter, sv::AbsIntSta
             # `expected` is merely compared
             cm = abstract_eval_rmwglobal!(interp, sv, saw_latestworld, argtypes[2], argtypes[3], argtypes[5])
             sg = cm.first
-            if length(argtypes) >= 6
-                goe = global_order_exct(argtypes[6], #=loading=#true, #=storing=#true)
-                sg = merge_exct(sg, goe)
-            end
-            if length(argtypes) == 7
-                goe = global_order_exct(argtypes[7], #=loading=#true, #=storing=#false)
-                sg = merge_exct(sg, goe)
+            if length(argtypes) == 6
+                sg = merge_exct(sg, global_order_exct(argtypes[6], #=loading=#true, #=storing=#true))
+            elseif length(argtypes) == 7
+                sg = merge_exct(sg, global_order_exct(argtypes[6], argtypes[7]))
             end
             sg.rt === Bottom && return sg
             T = cm.second

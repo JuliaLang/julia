@@ -4390,6 +4390,19 @@ function global_order_exct(@nospecialize(o), loading::Bool, storing::Bool)
     end
 end
 
+# the same for the two orders of an operation that stores only on success
+function global_order_exct(@nospecialize(success), @nospecialize(failure))
+    exct = Union{global_order_exct(success, #=loading=#true, #=storing=#true),
+                 global_order_exct(failure, #=loading=#true, #=storing=#false)}
+    if exct === Union{}
+        # each is valid, but the one for failure must not be stronger than the one for success
+        success_order = get_atomic_order((success::Const).val::Symbol, #=loading=#true, #=storing=#true)
+        failure_order = get_atomic_order((failure::Const).val::Symbol, #=loading=#true, #=storing=#false)
+        failure_order.x > success_order.x && return ConcurrencyViolationError
+    end
+    return exct
+end
+
 @nospecs function get_binding_type_nothrow(𝕃::AbstractLattice, M, s)
     ⊑ = partialorder(𝕃)
     return M ⊑ Module && s ⊑ Symbol
