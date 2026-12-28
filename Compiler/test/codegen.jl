@@ -2340,6 +2340,19 @@ end
     @test isequal(Any[x for x in (Union{}, 1.0)], Any[Union{}, 1.0])
 end
 
+# A constant type with free type variables in a union that inference gives
+open_type_return(b) = b ? Vector.body : 1
+open_type_variable(b) = (x = b ? Vector.body : 1; (x, 2))
+open_type_ifelse(b) = ifelse(b, Vector.body, 1)
+@testset "union with a constant type that has free type variables" begin
+    for f in (open_type_return, open_type_ifelse)
+        @test f(true) === Vector.body
+        @test f(false) === 1
+    end
+    @test open_type_variable(true) === (Vector.body, 2)
+    @test open_type_variable(false) === (1, 2)
+end
+
 # a value split out of a union keeps its box when it is boxed again, and gets a
 # new box when it arrived unboxed
 @noinline getu_union(v, i) = i == 0 ? v[1]::Union{Int, String} : i
