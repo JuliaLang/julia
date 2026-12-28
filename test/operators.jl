@@ -233,6 +233,26 @@ end
     @test B == [true false false]
     B = 3 .> [1 -1 5] .> 0
     @test B == [true false false]
+
+    # An operand between a scalar and a dotted operator is needed even if the scalar
+    # comparison is skipped (#62454). Try the default lowering and the one in Scheme.
+    fl_eval(m, ex) = Core.eval(m, Base.fl_lower(m, ex, Base.get_world_counter(), false,
+                                                LineNumberNode(0))[1])
+    @testset for eval_in in (Core.eval, fl_eval)
+        # returns the value of the chain and the operands `f(x)` that were evaluated
+        eval_chain(ex) = eval_in(@__MODULE__, :(let log = [], f(x) = (push!(log, x); x)
+            ($ex, sort!(log))
+        end))
+        @test eval_chain(:(f(1) < f(0) < f(2) < f(3) .< f(4))) == (false, [0, 1, 3, 4])
+        @test eval_chain(:(f(1) < f(2) < f(3) < f(4) .< f(5))) == (true, 1:5)
+        @test eval_chain(:(f(1) < f(0) < f(2) .< f(3) .< f(4))) == (false, 0:4)
+        @test eval_chain(:(1 < 0 < 3 .< f(4) .< f(5))) == (false, 4:5)
+        @test eval_chain(:(f(3) .< f(4) < f(1) < f(2) < f(5) .< f(6))) == (false, [1, 3, 4, 5, 6])
+        between = eval_in(@__MODULE__,
+            :((lo, hi, x, w) -> lo < hi < identity(x) .< sqrt.(w) .< 100))
+        @test @invokelatest(between(1, 2, 3, [16.0, 4.0])) == [true, false]
+        @test @invokelatest(between(2, 1, 3, [16.0, 4.0])) == [false, false]
+    end
 end
 
 struct TypeWrapper
