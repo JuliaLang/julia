@@ -1262,6 +1262,96 @@ end
     @test check_sync_end_race() === nothing
 end
 
+# If a task is interrupted just after it was woken, or while it runs, this must not end its next
+# wait too, which has nothing to do with it.
+if threadpoolsize(:default) > 1
+    @testset "interrupting a task from a pool with several threads" begin
+        heaps = Base.Partr.heaps[Threads._sym_to_tpid(:default) + 1]
+        queued(t) = sum(heaps) do heap
+            @lock heap.lock count(i -> heap.tasks[i] === t, 1:heap.ntasks)
+        end
+        # Let only this thread run `t`. If the current task is sticky, `t` then stays in the
+        # multiqueue until the current task waits.
+        pin(t) = @test ccall(:jl_set_task_tid, Cint, (Any, Cint), t, Threads.threadid() - 1) == 1
+        function pinned_task(f)
+            t = Task(f)
+            t.sticky = false
+            pin(t)
+            return t
+        end
+        err = ErrorException("interrupt")
+        interrupt(t) = schedule(t, err; error=true)
+        # Return the exception from `f()`, and whether the next wait lasted until somebody had
+        # notified `c`. Don't test the value that `wait` returns: it can get lost if a leftover
+        # wakeup resumes the task while `notify` wakes it.
+        function interrupted_then_wait(f, c, notified)
+            e = try; f(); catch e; e; end
+            return (e, @lock c (wait(c); notified[]))
+        end
+        function wake_and_fetch(t, c, notified)
+            @test timedwait(() -> queued(t) == 0, 60) == :ok
+            @test timedwait(() -> istaskdone(t) || @lock(c, notified[] = notify(c) == 1), 60) == :ok
+            return fetch(t)
+        end
+
+        wait(Threads.@spawn :default begin
+            current_task().sticky = true
+
+            @testset "just woken, $name" for (name, f) in (
+                    "schedule" => interrupt,
+                    "throwto" => t -> yield(@task Base.throwto(t, err)))
+                c, notified = Threads.Condition(), Ref(false)
+                t = pinned_task(() -> interrupted_then_wait(() -> @lock(c, wait(c)), c, notified))
+                yield(t) # returns when `t` waits, which also unpins it
+                pin(t)
+                @test @lock(c, notify(c)) == 1
+                @test queued(t) == 1
+                f(t)
+                @test queued(t) <= 1
+                @test wake_and_fetch(t, c, notified) == (err, true)
+            end
+
+            @testset "running" begin
+                c, notified = Threads.Condition(), Ref(false)
+                started, interrupted = Threads.Atomic{Bool}(false), Threads.Atomic{Bool}(false)
+                t = Threads.@spawn begin
+                    started[] = true
+                    while !interrupted[]
+                        GC.safepoint()
+                    end
+                    interrupted_then_wait(yield, c, notified)
+                end
+                while !started[]
+                    yield()
+                end
+                interrupt(t)
+                interrupted[] = true
+                @test wake_and_fetch(t, c, notified) == (err, true)
+            end
+
+            # This also tests that the heaps stay in order when a task is removed from the middle.
+            @testset "not started" begin
+                tasks = [pinned_task(() -> i) for i in 1:500]
+                for (i, t) in enumerate(tasks)
+                    t.priority = (37i % 101) % UInt16
+                    schedule(t)
+                end
+                foreach(interrupt, tasks[1:2:end])
+                @test unique(map(queued, tasks)) == [1]
+                for heap in heaps
+                    @lock heap.lock begin
+                        prio = [heap.tasks[i].priority for i in 1:heap.ntasks]
+                        @test all(i -> prio[(i - 2) ÷ 8 + 1] <= prio[i], 2:length(prio))
+                        @test heap.priority == minimum(prio; init=typemax(UInt16))
+                    end
+                end
+                foreach(t -> wait(t; throw=false), tasks)
+                @test all(i -> tasks[i].result === (isodd(i) ? err : i), 1:500)
+            end
+        end)
+    end
+end
+
 @testset "no lost wakeups under bursty spawn (#61820, #50425)" begin
     # A multiqueue insert wakes one thread in the pool; bursts of tasks spawned
     # across an idle pool must all still run to completion (regression smoke test

@@ -430,7 +430,11 @@ function notify(c::GenericCondition, @nospecialize(arg), all, error)
         t = @atomic :monotonic w.task
         t isa Task || continue
         claim_wait(t, w) || continue
-        schedule(t, arg, error=error)
+        if error
+            deliver_claimed_wake!(t, w, arg)
+        else
+            schedule(t, arg)
+        end
         cnt += 1
         all || break
     end

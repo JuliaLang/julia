@@ -1523,7 +1523,7 @@ function _uv_write_wait(s::LibuvStream, p::Ptr{UInt8}, n::UInt,
         # callback for a single-request write, the pending count reaching
         # zero for a split one (whose wake also carries the first real
         # error of any chunk)
-        nwritten = wait()::Csize_t
+        nwritten = wait_claimed(w)::Csize_t
         sigatomic_begin()
     catch err
         # (catch restored the sigatomic level from the try entry)
@@ -1622,7 +1622,7 @@ function _uv_write_cancelled_finish(s::LibuvStream, w::WaitEntry, uvw::Ptr{Cvoid
             if !(wait_recheck(sw, w) && disarm!(ct, w))
                 iolock_end()
                 try
-                    nwritten = wait()::Csize_t
+                    nwritten = wait_claimed(w)::Csize_t
                     awaited = true
                 catch
                     # escalated (or interrupted) during the teardown wait:

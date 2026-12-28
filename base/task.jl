@@ -1439,6 +1439,12 @@ function schedule(t::Task, @nospecialize(arg); error=false)
     if error
         # Interrupt path: Unconditionally remove the wait (if any)
         # TODO: This should use the proper cancellation system instead
+        if t.queue === nothing && (@atomic :monotonic t.waiting_on) === nothing
+            # `t` may have been woken already, and tasks in the multiqueue have no `queue`.
+            # Search it before the claim below: if `t` is running, it can start to wait
+            # during the search, and `enq_work` would refuse it.
+            Partr.multiq_delete!(t)
+        end
         w = @atomicswap t.waiting_on = nothing
         w isa WaitEntry && try_unlink_claimed!(w)
         q = t.queue
