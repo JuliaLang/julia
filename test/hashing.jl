@@ -261,6 +261,31 @@ let a = TypeVar(:T), b = TypeVar(:T)
     @test UnionAll(a, Pair{a,b}) !== UnionAll(b, Pair{b,b})
 end
 
+# `===` depends on where the variables are bound, and not on which `TypeVar`s the types share
+let T = TypeVar(:T), U = TypeVar(:T), V = TypeVar(:T)
+    f(::Type{S}) where {S} = S{Int, String}
+    @test f(UnionAll(T, UnionAll(U, Pair{T, U}))) === Pair{Int, String}
+    @test f(UnionAll(U, UnionAll(T, Pair{T, U}))) === Pair{String, Int}
+    # the variable that is free in one type is bound in the other one
+    @test UnionAll(T, Pair{T, U}) !== UnionAll(U, Pair{T, U})
+    @test UnionAll(T, Pair{T, U}) === UnionAll(V, Pair{V, U}) !== UnionAll(V, Pair{V, T})
+
+    shared(T, U) = Any[Pair{T, U}, Union{Ref{T}, Pair{T, U}}, Type{Tuple{Int, Vararg{T, U}}},
+                       Vector{S} where S<:Pair{T, U}]
+    nested(T, U) = Any[
+        Any[UnionAll(T, UnionAll(U, S)) for S in shared(T, U)];
+        Any[UnionAll(U, UnionAll(T, S)) for S in shared(T, U)];
+        UnionAll(T, Tuple{T, UnionAll(U, Pair{T, U})});
+        UnionAll(T, Tuple{T, UnionAll(T, Pair{T, T})})] # the inner `T` shadows the outer one
+    vals_a = nested(T, U)
+    for vals_b in (vals_a, nested(U, T), nested(V, TypeVar(:T)), nested(T, V))
+        for (i, a) in enumerate(vals_a), (j, b) in enumerate(vals_b)
+            @test (a === b) == (b === a) == (i == j)
+            @test (a === b) == (objectid(a) == objectid(b))
+        end
+    end
+end
+
 # issue #26038
 let p1 = Ptr{Int8}(1), p2 = Ptr{Int32}(1), p3 = Ptr{Int8}(2)
     @test p1 == p2
