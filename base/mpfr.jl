@@ -81,6 +81,8 @@ convert(::Type{MPFRRoundingMode}, ::RoundingMode{:ToZero})   = MPFRRoundToZero
 convert(::Type{MPFRRoundingMode}, ::RoundingMode{:Up})       = MPFRRoundUp
 convert(::Type{MPFRRoundingMode}, ::RoundingMode{:Down})     = MPFRRoundDown
 convert(::Type{MPFRRoundingMode}, ::RoundingMode{:FromZero}) = MPFRRoundFromZero
+convert(::Type{MPFRRoundingMode}, r::RoundingMode) =
+    throw(ArgumentError("MPFR does not support the rounding mode $r"))
 
 function convert(::Type{RoundingMode}, r::MPFRRoundingMode)
     if r == MPFRRoundNearest
