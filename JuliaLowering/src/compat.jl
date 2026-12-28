@@ -592,8 +592,13 @@ function est_to_dst(ctx::SyntaxCompatContext, st::SyntaxTree)
          when=(meta=est_syntax_name(s, "");
                !ctx.toplevel && numchildren(st) > 1 &&
                meta in ("nospecialize", "specialize"))) ->
-             # Should be handled in the function case
-             newleaf(st, :nothing)
+             # Arguments should be marked in the function case.  Scope analysis
+             # checks that the names here are arguments.
+             @ast _ st [:block
+                 (@ast(_, v, [:assert meta::symbol v])
+                  for v in vs if head(v) === :identifier)...
+                 (::nothing)
+             ]
         ([:meta s gen], when=est_syntax_name(s, "") === "generated") ->
             @ast _ st [:meta @mknode(s; head=:symbol) rec(ctx, gen)]
         [:meta syms...] ->

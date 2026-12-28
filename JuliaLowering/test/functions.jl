@@ -758,6 +758,49 @@ end
               (bad(0), bad())
           end); edition=JL_NEW_EDITION) == (0, 1)
 
+    # Issue #49512: A local variable is an error in any edition, and other names
+    # that are not arguments only in the new one.
+    @testset "non-argument in the body" for (ex, is_local) in [
+            :(function (a); @nospecialize x; x = 1; end) => true
+            :(function (a); @specialize x; local x = 1; end) => true
+            :(function (); @nospecialize x; x = 1; end) => true
+            :(function (); @specialize x; x = 1; end) => true
+            :(function ((a, b), c); @nospecialize a; end) => true
+            :(function (a); let b = a; @nospecialize b; end; end) => true
+            :(function (a; k=1); @nospecialize a x; x = k; end) => true
+            :(a->(@nospecialize x; x = a)) => true
+            :(function (a); @nospecialize x; a; end) => false
+            :(function (); @nospecialize x; end) => false
+            :(function (a; k=1); @nospecialize a k x; end) => false
+            :(function (a::T) where {T}; @nospecialize T; T; end) => false
+            :(let x = 1; a->(@nospecialize x; x + a); end) => false
+            :((x->(a->(@nospecialize x; x + a)))(1)) => false
+        ]
+        msg = "which is not an argument of this function"
+        @test_throws msg jl_eval(test_mod, ex; edition=JL_NEW_EDITION)
+        if is_local
+            @test_throws msg jl_eval(test_mod, ex; edition=JL_OLD_EDITION)
+            @test_throws "applied to a non-argument" fl_eval(test_mod, ex)
+        else
+            @test jl_eval(test_mod, ex; edition=JL_OLD_EDITION) isa Function
+            @test fl_eval(test_mod, ex) isa Function
+        end
+    end
+
+    @testset "argument in the body" for ex in [
+            :(function (a, b::Int, c=1, d...); @nospecialize a b c d; end)
+            :(function (a, b::Int, c=1, d...); @specialize a b c d; end)
+            :(function (a; k, l::Int=1, m...); @nospecialize a k l m; end)
+            :(function (a, (b, c), d); @nospecialize a d; b; end)
+            :(function (a::T) where {T}; @nospecialize a; a = a; end)
+            :(function (a); let; @nospecialize a; end; end)
+            :(function (a); () -> a; @nospecialize a; a = 1; end)
+            :(a->(@nospecialize a; a))
+        ]
+        @test jl_eval(test_mod, ex; edition=JL_NEW_EDITION) isa Function
+        @test jl_eval(test_mod, ex; edition=JL_OLD_EDITION) isa Function
+    end
+
     @testset "kwargs" for expander in [fl_macroexpand, (_,x)->x]
         local f
         @test (f = jl_eval(test_mod, expander(
