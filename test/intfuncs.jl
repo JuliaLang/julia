@@ -158,6 +158,25 @@ is_effect_free(args...) = Core.Compiler.is_effect_free(Base.infer_effects(args..
     @test gcd(typemax(UInt), -16) == 1
     @test gcd(typemax(UInt), BigInt(1236189723689716298376189726398761298361892)) == 1
 
+    # one signed and one unsigned argument, which is not narrower: |typemin| fits into the result
+    for (S, U) in ((Int8, UInt8), (Int8, UInt16), (Int32, UInt32), (Int64, UInt64), (Int64, UInt128), (Int128, UInt128))
+        m, n = typemin(S), U(typemax(S)) + U(1)
+        for (x, y) in ((m, U(12)), (U(12), m))
+            @test gcd(x, y) === U(4)
+        end
+        for (x, y) in ((m, U(4)), (U(4), m), (m, n), (n, m))
+            @test lcm(x, y) === n
+        end
+        @test gcd(m, U(0)) === gcd(U(0), m) === n
+        @test lcm(m, U(0)) === lcm(U(0), m) === U(0)
+        for y in (U(0), U(3), U(12), n, typemax(U))
+            d, u, v = gcdx(m, y)
+            @test d === gcd(m, y)
+            @test u * (m % U) + v * y == d # modulo 2^k
+            @test gcdx(y, m) === (d, v, u)
+        end
+    end
+
     @testset "effects" begin
         @test is_effect_free(gcd, Tuple{Int,Int})
         @test is_effect_free(lcm, Tuple{Int,Int})
