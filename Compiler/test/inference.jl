@@ -5463,6 +5463,37 @@ Base.iterate(::Itr41839_3 ) = rand(Bool) ? nothing : (nothing, 1)
 Base.iterate(::Itr41839_3 , i) = i < 16 ? (i, i + 1) : nothing
 @test only(Base.return_types(f_splat, (Itr41839_3,))) <: Tuple{Vararg{Union{Nothing, Int}}}
 
+# a splat takes the first two fields of whatever `iterate` returns
+struct IteratePair; n::Int; end
+Base.iterate(x::IteratePair, i=1) = i > x.n ? nothing : (i => i + 1)
+struct IterateTriple; n::Int; end
+Base.iterate(x::IterateTriple, i=1) = i > x.n ? nothing : (i, i + 1, 0)
+struct IterateTripleOnce; end
+Base.iterate(::IterateTripleOnce, i=1) = i === 1 ? (i, i + 1, 0) : nothing
+struct IterateNoPair; done::Bool; end
+Base.iterate(x::IterateNoPair, i=1) = x.done ? nothing : (i,)
+struct IterateNoPairLater; n::Int; end
+Base.iterate(x::IterateNoPairLater, i=1) = i > x.n ? 0.5 : i > 10 ? nothing : (i, i + 1)
+@test f_splat(IteratePair(3)) === f_splat(IterateTriple(3)) === (1, 2, 3)
+@test f_splat(IterateTripleOnce()) === (1,)
+@test f_splat(IterateNoPair(true)) === ()
+@test_throws BoundsError f_splat(IterateNoPair(false))
+@test_throws BoundsError f_splat(IterateNoPairLater(1))
+for T in (IteratePair, IterateTriple, IterateTripleOnce, IterateNoPair, IterateNoPairLater)
+    @test !Compiler.is_nothrow(Base.infer_effects(f_splat, (T,)))
+    @test Tuple{Int} <: only(Base.return_types(f_splat, (T,)))
+end
+
+# the effects of `iterate` count for every state, also if the elements are already known to be `Any`
+struct IterateAnyThrow; done::Bool; x::Any; end
+Base.iterate(itr::IterateAnyThrow) = itr.done ? nothing : (itr.x, 1)
+Base.iterate(itr::IterateAnyThrow, ::Int) = (itr.x, "state")
+Base.iterate(itr::IterateAnyThrow, ::String) = throw(DomainError(itr))
+@noinline ignore_splatted(xs...) = nothing
+ignore_splat(itr) = (ignore_splatted(itr...); nothing)
+@test !Compiler.is_nothrow(Base.infer_effects(ignore_splat, (IterateAnyThrow,)))
+@test_throws DomainError ignore_splat(IterateAnyThrow(false, 1))
+
 # issue #32699
 f32699(a) = (id = a[1],).id
 @test only(Base.return_types(f32699, (Vector{Union{Int,Missing}},))) == Union{Int,Missing}
