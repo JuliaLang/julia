@@ -101,7 +101,7 @@ declare ptr addrspace(10) @julia.typeof(ptr addrspace(10))
 define ptr addrspace(10) @objref_slot(ptr %ptls, ptr addrspace(10) %ref) {
   %obj = call noalias ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 16, ptr addrspace(10) @tag)
   %data = addrspacecast ptr addrspace(10) %obj to ptr addrspace(11)
-  call void @llvm.memset.p11.i64(ptr addrspace(11) align 8 %data, i8 0, i64 12, i1 false)
+  call void @llvm.memset.p11.i64(ptr addrspace(11) align 8 %data, i8 0, i64 16, i1 false)
   %field = getelementptr inbounds i8, ptr addrspace(11) %data, i64 8
   store ptr addrspace(10) %ref, ptr addrspace(11) %field, align 8
   %slot = call ptr addrspace(11) @julia.objref_slot.p11(ptr addrspace(11) %field)
