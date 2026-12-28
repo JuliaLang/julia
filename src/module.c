@@ -119,7 +119,7 @@ struct implicit_search_resolution {
     size_t deprecation_flags;
 };
 
-static const size_t DEPWARN_FLAGS = PARTITION_FLAG_DEPRECATED | PARTITION_FLAG_DEPWARN | PARTITION_FLAG_IMPLICITLY_DEPRECATED;
+#define DEPWARN_FLAGS (PARTITION_FLAG_DEPRECATED | PARTITION_FLAG_DEPWARN | PARTITION_FLAG_IMPLICITLY_DEPRECATED)
 
 // Flags to carry over when replacing a partition. Deprecation set by implicit resolution
 // belongs to the imported binding, so it does not survive replacement; explicitly set

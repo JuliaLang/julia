@@ -18,7 +18,7 @@ extern "C" {
 gc_heapstatus_t gc_heap_stats = {0};
 
 // Memory upper bound on 32-bit systems
-const uint64_t max_mem_32bit_systems = 1536 * 1024 * 1024; // 1.5 GiB
+#define MAX_MEM_32BIT_SYSTEMS (1536ULL * 1024 * 1024) // 1.5 GiB
 // Julia's GC heuristics will try to keep the heap size below the `max_total_memory` soft limit,
 // but they are allowed to exceed it, instead of aborting the process.
 // This parameter can be changed via `jl_gc_set_max_memory()`.
@@ -26,13 +26,13 @@ const uint64_t max_mem_32bit_systems = 1536 * 1024 * 1024; // 1.5 GiB
 #define PETA_BYTE (1024ULL * 1024 * 1024 * 1024 * 1024)
 static uint64_t max_total_memory = 2 * PETA_BYTE;
 #else
-static uint64_t max_total_memory = max_mem_32bit_systems;
+static uint64_t max_total_memory = MAX_MEM_32BIT_SYSTEMS;
 #endif
 
 #ifdef _P64
-static const size_t default_collect_interval = 5600 * 1024 * sizeof(void*); // ~45 MiB
+#define DEFAULT_COLLECT_INTERVAL (5600 * 1024 * sizeof(void*)) // ~45 MiB
 #else
-static const size_t default_collect_interval = 3200 * 1024 * sizeof(void*); // ~12 MiB
+#define DEFAULT_COLLECT_INTERVAL (3200 * 1024 * sizeof(void*)) // ~12 MiB
 #endif
 
 // ID of first GC thread
@@ -158,8 +158,8 @@ static int64_t last_gc_total_bytes = 0;
 static uint64_t old_pause_time = 1e7; // 10 ms
 static uint64_t old_mut_time = 1e9; // 1 second
 static uint64_t old_heap_size = 0;
-static uint64_t old_alloc_diff = default_collect_interval;
-static uint64_t old_freed_diff = default_collect_interval;
+static uint64_t old_alloc_diff = DEFAULT_COLLECT_INTERVAL;
+static uint64_t old_freed_diff = DEFAULT_COLLECT_INTERVAL;
 static uint64_t gc_end_time = 0;
 static int thrash_counter = 0;
 static int thrashing = 0;
@@ -2006,9 +2006,9 @@ static void gc_sweep_pool(void) JL_NOTSAFEPOINT
 
     // Keep the pages the mutator will need before the next collection: one
     // allocation interval, as set by the last collection (but at least
-    // `default_collect_interval`). Releasing them would only make the mutator
+    // `DEFAULT_COLLECT_INTERVAL`). Releasing them would only make the mutator
     // fault them back in.
-    uint64_t interval = default_collect_interval;
+    uint64_t interval = DEFAULT_COLLECT_INTERVAL;
     uint64_t target = jl_atomic_load_relaxed(&gc_heap_stats.heap_target);
     if (target > old_heap_size && target - old_heap_size > interval)
         interval = target - old_heap_size;
@@ -4058,8 +4058,8 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
 
         // compute some guardrails values
         uint64_t min_target_allocs = heap_size / 20; // minimum 5% of current heap
-        if (min_target_allocs < default_collect_interval / 8) // unless the heap is small
-            min_target_allocs = default_collect_interval / 8;
+        if (min_target_allocs < DEFAULT_COLLECT_INTERVAL / 8) // unless the heap is small
+            min_target_allocs = DEFAULT_COLLECT_INTERVAL / 8;
         // the target may rise by at most `overallocation` above the heap size before this collection
         uint64_t max_target_allocs = freed_diff +
             overallocation(before_free_heap_size, before_free_heap_size, user_max);
@@ -4089,8 +4089,8 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
         }
         // and set the heap detection threshold
         target_heap = target_allocs + heap_size;
-        if (target_heap < default_collect_interval) {
-            target_heap = default_collect_interval;
+        if (target_heap < DEFAULT_COLLECT_INTERVAL) {
+            target_heap = DEFAULT_COLLECT_INTERVAL;
             reason = " min heap";
         }
         jl_atomic_store_relaxed(&gc_heap_stats.heap_target, target_heap);
@@ -4630,11 +4630,11 @@ void jl_gc_init(void)
     uv_mutex_init(&gc_big_sweep_lock);
     arraylist_new(&remset_weak_refs, 0);
     jl_init_shared_free_stacks();
-    jl_atomic_store_relaxed(&gc_heap_stats.heap_target, default_collect_interval);
+    jl_atomic_store_relaxed(&gc_heap_stats.heap_target, DEFAULT_COLLECT_INTERVAL);
     if (jl_options.hard_heap_limit != 0) {
         jl_atomic_store_relaxed(&gc_heap_stats.heap_target, jl_options.hard_heap_limit);
     }
-    gc_num.interval = default_collect_interval;
+    gc_num.interval = DEFAULT_COLLECT_INTERVAL;
     gc_num.allocd = 0;
     jl_atomic_fetch_add_relaxed(&foreign_gc_num.allocd, -(int64_t)gc_num.interval);
     gc_num.max_pause = 0;
@@ -4668,7 +4668,7 @@ void jl_gc_init(void)
 JL_DLLEXPORT void jl_gc_set_max_memory(uint64_t max_mem)
 {
 #ifdef _P32
-    max_mem = max_mem < max_mem_32bit_systems ? max_mem : max_mem_32bit_systems;
+    max_mem = max_mem < MAX_MEM_32BIT_SYSTEMS ? max_mem : MAX_MEM_32BIT_SYSTEMS;
 #endif
     max_total_memory = max_mem;
 }

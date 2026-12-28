@@ -45,7 +45,10 @@ JL_DLLEXPORT uint8_t jl_sysimage_coverage_config(void) JL_NOTSAFEPOINT
 
 #define logdata_blocksize 32 // target getting nearby lines in the same general cache area and reducing calls to malloc by chunking
 typedef _Atomic(uint64_t) logdata_counter_t;
-typedef logdata_counter_t logdata_block[logdata_blocksize];
+// This is a struct because GCC 7 rejects uses of a typedef for an array of atomics.
+typedef struct {
+    logdata_counter_t counters[logdata_blocksize];
+} logdata_block;
 
 // Per-file line data: a growable array of logdata_block pointers, indexed by block number.
 typedef struct {
@@ -122,9 +125,9 @@ static logdata_counter_t *allocLine(logdata_vec_t *vec, int line) JL_NOTSAFEPOIN
         vec->blocks[block] = (logdata_block *)calloc_s(sizeof(logdata_block));
     }
     logdata_block *data = vec->blocks[block];
-    if (jl_atomic_load_relaxed(&(*data)[line]) == 0)
-        jl_atomic_store_relaxed(&(*data)[line], 1);
-    return &(*data)[line];
+    if (jl_atomic_load_relaxed(&data->counters[line]) == 0)
+        jl_atomic_store_relaxed(&data->counters[line], 1);
+    return &data->counters[line];
 }
 
 // Code coverage
@@ -376,8 +379,8 @@ static void clear_log_data(logdata_t *logData) JL_NOTSAFEPOINT
             if (vec->blocks[j]) {
                 logdata_block *data = vec->blocks[j];
                 for (int k = 0; k < logdata_blocksize; k++) {
-                    if (jl_atomic_load_relaxed(&(*data)[k]) > 0)
-                        jl_atomic_store_relaxed(&(*data)[k], 1);
+                    if (jl_atomic_load_relaxed(&data->counters[k]) > 0)
+                        jl_atomic_store_relaxed(&data->counters[k], 1);
                 }
             }
         }
@@ -483,7 +486,7 @@ static void write_log_data(logdata_t *logData, const char *extension) JL_NOTSAFE
                 if (block < values->len) {
                     data = values->blocks[block];
                 }
-                uint64_t value = data ? jl_atomic_load_relaxed(&(*data)[l]) : 0;
+                uint64_t value = data ? jl_atomic_load_relaxed(&data->counters[l]) : 0;
                 if (++l >= logdata_blocksize) {
                     l = 0;
                     block++;
@@ -530,7 +533,7 @@ static void write_lcov_data(logdata_t *logData, const char *outfile) JL_NOTSAFEP
             if (values->blocks[j]) {
                 logdata_block *data = values->blocks[j];
                 for (int k = 0; k < logdata_blocksize; k++) {
-                    uint64_t cov = jl_atomic_load_relaxed(&(*data)[k]);
+                    uint64_t cov = jl_atomic_load_relaxed(&data->counters[k]);
                     if (cov > 0) {
                         n_instrumented++;
                         if (cov > 1)
