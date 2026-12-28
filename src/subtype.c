@@ -821,9 +821,35 @@ static jl_datatype_t *super_named(jl_datatype_t *dt JL_PROPAGATES_ROOT, jl_typen
     return dt;
 }
 
+// Whether `t` can't be below `ub`, whatever values their typevars have. Every member of a
+// union `t` has to be below `ub`. If there are typevars, only typenames are compared: `t` or
+// one of its supertypes needs the name of a type in `ub`.
+static int never_below(jl_value_t *t, jl_value_t *ub, int member) JL_CANSAFEPOINT
+{
+    while (jl_is_typevar(ub))
+        ub = ((jl_tvar_t*)ub)->ub;
+    // without typevars, a `t` that isn't in a union is left to the intersection
+    if (member && !jl_is_uniontype(t) && !jl_has_free_typevars(t) && !jl_has_free_typevars(ub))
+        return !jl_subtype(t, ub);
+    t = jl_unwrap_unionall(t);
+    ub = jl_unwrap_unionall(ub);
+    if (jl_is_uniontype(t))
+        return never_below(((jl_uniontype_t*)t)->a, ub, 1) || never_below(((jl_uniontype_t*)t)->b, ub, 1);
+    if (jl_is_uniontype(ub))
+        return never_below(t, ((jl_uniontype_t*)ub)->a, 0) && never_below(t, ((jl_uniontype_t*)ub)->b, 0);
+    // a `Type` has no name, and `DataType <: Type`
+    if (!jl_is_datatype(t) || !jl_is_datatype(ub) || t == (jl_value_t*)jl_any_type || ub == (jl_value_t*)jl_any_type)
+        return 0;
+    jl_datatype_t *dt = (jl_datatype_t*)t, *du = (jl_datatype_t*)ub;
+    return dt->name != du->name && super_named(dt, du->name, 1) == jl_any_type;
+}
+
 // Whether the type parameters `x` and `y` (in the same invariant position) can never be
-// equal, as their bounds (a typevar's upper bound) have unrelated typenames.
-static int params_never_equal(jl_value_t *x, jl_value_t *y) JL_CANSAFEPOINT
+// equal, as their bounds (a typevar's upper bound) have unrelated typenames. If `inputs`
+// is set, they are parts of the types that an intersection starts with, and a type equal to
+// a typevar must be below its bound. That doesn't hold for the types that an intersection
+// has in its environment: they can have the bound `Integer` in place of a `T<:Integer`.
+static int params_never_equal(jl_value_t *x, jl_value_t *y, int inputs) JL_CANSAFEPOINT
 {
     int tvx = jl_is_typevar(x), tvy = jl_is_typevar(y);
     if (tvx && tvy)
@@ -831,6 +857,8 @@ static int params_never_equal(jl_value_t *x, jl_value_t *y) JL_CANSAFEPOINT
     if (tvx || tvy) {
         if (!jl_is_type(tvx ? y : x))
             return 0; // a typevar may stand for a value
+        if (inputs)
+            return tvx ? never_below(y, ((jl_tvar_t*)x)->ub, 0) : never_below(x, ((jl_tvar_t*)y)->ub, 0);
         if (tvx)
             x = ((jl_tvar_t*)x)->ub;
         else
@@ -847,7 +875,7 @@ static int params_never_equal(jl_value_t *x, jl_value_t *y) JL_CANSAFEPOINT
 
 // `covariant`: `a` and `b` are compared as sets of values (not as invariant parameters),
 // so a typevar admits only the values of its upper bound
-static int obviously_disjoint_(jl_value_t *a, jl_value_t *b, int specificity, int covariant) JL_CANSAFEPOINT
+static int obviously_disjoint_(jl_value_t *a, jl_value_t *b, int specificity, int covariant, int inputs) JL_CANSAFEPOINT
 {
     if (covariant) {
         while (jl_is_typevar(a))
@@ -864,20 +892,20 @@ static int obviously_disjoint_(jl_value_t *a, jl_value_t *b, int specificity, in
     if (jl_is_unionall(a)) a = jl_unwrap_unionall(a);
     if (jl_is_unionall(b)) b = jl_unwrap_unionall(b);
     if (jl_is_uniontype(a))
-        return obviously_disjoint_(((jl_uniontype_t *)a)->a, b, specificity, covariant) &&
-               obviously_disjoint_(((jl_uniontype_t *)a)->b, b, specificity, covariant);
+        return obviously_disjoint_(((jl_uniontype_t *)a)->a, b, specificity, covariant, inputs) &&
+               obviously_disjoint_(((jl_uniontype_t *)a)->b, b, specificity, covariant, inputs);
     if (jl_is_uniontype(b))
-        return obviously_disjoint_(a, ((jl_uniontype_t *)b)->a, specificity, covariant) &&
-               obviously_disjoint_(a, ((jl_uniontype_t *)b)->b, specificity, covariant);
+        return obviously_disjoint_(a, ((jl_uniontype_t *)b)->a, specificity, covariant, inputs) &&
+               obviously_disjoint_(a, ((jl_uniontype_t *)b)->b, specificity, covariant, inputs);
     if (!specificity && (jl_is_some_Type(a) || jl_is_some_Type(b))) {
         if (jl_is_some_Type(a) && jl_is_some_Type(b)) {
             // the members are the types `==` to each parameter; a concrete type is never
             // `==` to a type it is disjoint from
             jl_value_t *ta = jl_some_Type_T(a), *tb = jl_some_Type_T(b);
             if (jl_has_free_typevars(ta) || jl_has_free_typevars(tb))
-                return params_never_equal(ta, tb);
-            return ((jl_is_concrete_type(ta) || jl_is_concrete_type(tb)) && obviously_disjoint_(ta, tb, 0, 0)) ||
-                   params_never_equal(ta, tb);
+                return params_never_equal(ta, tb, inputs);
+            return ((jl_is_concrete_type(ta) || jl_is_concrete_type(tb)) && obviously_disjoint_(ta, tb, 0, 0, inputs)) ||
+                   params_never_equal(ta, tb, inputs);
         }
         // the members are type objects, which only a supertype of some kind can hold
         jl_value_t *d = jl_is_some_Type(a) ? b : a;
@@ -938,7 +966,7 @@ static int obviously_disjoint_(jl_value_t *a, jl_value_t *b, int specificity, in
             }
             if (jl_is_typevar(ai) || jl_is_typevar(bi)) {
                 // it's possible that Union{} is in this intersection
-                if (!specificity && !istuple && params_never_equal(ai, bi))
+                if (!specificity && !istuple && params_never_equal(ai, bi, inputs))
                     return 1;
                 continue;
             }
@@ -946,7 +974,7 @@ static int obviously_disjoint_(jl_value_t *a, jl_value_t *b, int specificity, in
                 if (jl_is_type(bi)) {
                     if (istuple && (ai == jl_bottom_type || bi == jl_bottom_type))
                         ; // TODO: this can return 1 if and when Tuple{Union{}} === Union{}
-                    else if (obviously_disjoint_(ai, bi, specificity, istuple && covariant))
+                    else if (obviously_disjoint_(ai, bi, specificity, istuple && covariant, inputs))
                         return 1;
                 }
                 else if (ai != (jl_value_t*)jl_any_type) {
@@ -970,7 +998,14 @@ static int obviously_disjoint_(jl_value_t *a, jl_value_t *b, int specificity, in
 
 int obviously_disjoint(jl_value_t *a, jl_value_t *b, int specificity) JL_CANSAFEPOINT
 {
-    return obviously_disjoint_(a, b, specificity, !specificity);
+    return obviously_disjoint_(a, b, specificity, !specificity, 0);
+}
+
+// The same for the types that an intersection starts with (see `params_never_equal`), also if it's a
+// separate one that is needed during another, as in `simple_intersect`
+static int inputs_obviously_disjoint(jl_value_t *a, jl_value_t *b) JL_CANSAFEPOINT
+{
+    return obviously_disjoint_(a, b, 0, 1, 1);
 }
 
 // compute a least upper bound of `a` and `b`
@@ -6619,7 +6654,7 @@ static jl_value_t *intersect_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, in
 static jl_value_t *intersect_types(jl_value_t *x, jl_value_t *y, int emptiness_only) JL_CANSAFEPOINT
 {
     jl_stenv_t e;
-    if (obviously_disjoint(x, y, 0))
+    if (inputs_obviously_disjoint(x, y))
         return jl_bottom_type;
     if (jl_is_dispatch_tupletype(x) || jl_is_dispatch_tupletype(y)) {
         if (jl_subtype(x, y))
@@ -6777,7 +6812,7 @@ static int might_intersect_concrete(jl_value_t *a) JL_NOTSAFEPOINT
 jl_value_t *jl_type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t **penv, int *issubty)
 {
     if (issubty) *issubty = 0;
-    if (obviously_disjoint(a, b, 0)) {
+    if (inputs_obviously_disjoint(a, b)) {
         if (issubty && a == jl_bottom_type) *issubty = 1;
         return jl_bottom_type;
     }
