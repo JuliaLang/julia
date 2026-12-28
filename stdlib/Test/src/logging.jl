@@ -1,6 +1,6 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-using Logging: AbstractLogger, Info, LogLevel, Logging, with_logger
+using Logging: AbstractLogger, Info, LogLevel, Logging, current_logger, with_logger
 import Base: occursin
 using Base: @lock
 
@@ -46,6 +46,7 @@ mutable struct TestLogger <: AbstractLogger
     shouldlog_args  # Guarded by lock.
     message_limits::Dict{Any,Int}  # Guarded by lock.
     respect_maxlog::Bool
+    strict_min_level::Bool  # Ignore messages that only `JULIA_DEBUG` enables.
 end
 
 """
@@ -85,10 +86,16 @@ Test Passed
 ```
 """
 TestLogger(; min_level=Info, catch_exceptions=false, respect_maxlog=true) =
-    TestLogger(ReentrantLock(), LogRecord[], min_level, catch_exceptions, nothing, Dict{Any, Int}(), respect_maxlog)
+    TestLogger(ReentrantLock(), LogRecord[], min_level, catch_exceptions, nothing, Dict{Any, Int}(), respect_maxlog, false)
 Logging.min_enabled_level(logger::TestLogger) = logger.min_level
 
 function Logging.shouldlog(logger::TestLogger, level, _module, group, id)
+    # The current logger only gets to see a message below its `min_level` if `JULIA_DEBUG`
+    # enables it. Another logger may also pass on such a message to this one on purpose.
+    if logger.strict_min_level && convert(LogLevel, level)::LogLevel < logger.min_level &&
+            current_logger() === logger
+        return false
+    end
     @lock logger.lock begin
         if get(logger.message_limits, id, 1) > 0
             logger.shouldlog_args = (level, _module, group, id)
@@ -121,8 +128,9 @@ end
 # Catch exceptions for the test logger only if specified
 Logging.catch_exceptions(logger::TestLogger) = logger.catch_exceptions
 
-function collect_test_logs(f; kwargs...)
-    logger = TestLogger(; kwargs...)
+collect_test_logs(f; kwargs...) = collect_test_logs(f, TestLogger(; kwargs...))
+
+function collect_test_logs(f, logger::TestLogger)
     value = with_logger(f, logger)
     @lock logger.lock begin
         return copy(logger.logs), value
@@ -182,7 +190,8 @@ of log records: the `min_level` keyword controls the minimum log level which
 will be collected for the test, the `match_mode` keyword defines how matching
 will be performed (the default `:all` checks that all logs and patterns match
 pairwise; use `:any` to check that the pattern matches at least once somewhere
-in the sequence.)
+in the sequence.)  If the [`JULIA_DEBUG`](@ref JULIA_DEBUG) environment variable enables
+messages below `min_level`, they are ignored, except with `match_mode=:any`.
 
 The most useful log pattern is a simple tuple of the form `(level,message)`.
 A different number of tuple elements may be used to match other log metadata,
@@ -308,7 +317,11 @@ end
 function match_logs(f, patterns...; match_mode::Symbol=:all, kwargs...)
     match_mode === :all || match_mode === :any ||
         throw(ArgumentError("`match_mode` must be `:all` or `:any`, got $(repr(match_mode))"))
-    logs, value = collect_test_logs(f; kwargs...)
+    logger = TestLogger(; kwargs...)
+    # With `:any`, additional messages cannot make the test fail, and some tests set
+    # `JULIA_DEBUG` to match the debug messages of a particular module.
+    logger.strict_min_level = match_mode === :all
+    logs, value = collect_test_logs(f, logger)
     if match_mode === :all
         didmatch = length(logs) == length(patterns) &&
             all(occursin(p, l) for (p,l) in zip(patterns, logs))

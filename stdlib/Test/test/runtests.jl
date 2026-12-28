@@ -5,7 +5,7 @@ using Test: guardseed, _should_escape_call, _escape_call, _to_pair_iterator
 using Serialization
 using Distributed: RemoteException
 
-import Logging: Debug, Info, Warn, AboveMaxLevel, with_logger, @logmsg
+import Logging: Logging, Debug, Info, Warn, AboveMaxLevel, current_logger, with_logger, @logmsg
 
 @test isempty(Test.detect_closure_boxes(Test))
 
@@ -1537,6 +1537,15 @@ end
 
 erronce() = @error "an error" maxlog=1
 
+# Passes on all messages, whatever the level of the wrapped logger
+struct PassAllLogger <: Logging.AbstractLogger
+    logger
+end
+Logging.min_enabled_level(::PassAllLogger) = Logging.BelowMinLevel
+Logging.shouldlog(l::PassAllLogger, args...) = Logging.shouldlog(l.logger, args...)
+Logging.handle_message(l::PassAllLogger, args...; kwargs...) =
+    Logging.handle_message(l.logger, args...; kwargs...)
+
 @testset "@test_logs" begin
     function foo(n)
         @info "Doing foo with n=$n"
@@ -1564,6 +1573,23 @@ erronce() = @error "an error" maxlog=1
     @test_logs (Info,"Doing foo with n=2") (Debug,"Iteration 1") (Debug,"Iteration 2") min_level=Debug foo(2)
 
     @test_logs (Debug,"Iteration 5") min_level=Debug match_mode=:any foo(10)
+
+    # `JULIA_DEBUG` does not override `min_level` (#50431)
+    withenv("JULIA_DEBUG" => "all") do
+        @test_logs (Info,"Doing foo with n=2") foo(2)
+        @test_logs min_level=Warn foo(2)
+        @test_logs (Debug,"Iteration 1") min_level=Debug @debug "Iteration 1"
+        # but it can still enable messages for `match_mode=:any`, and for a `TestLogger`
+        @test_logs (Debug,"Iteration 2") match_mode=:any foo(2)
+        @test length(Test.collect_test_logs(() -> foo(2))[1]) == 3
+    end
+    @test_logs (Info,"Doing foo with n=2") withenv(() -> foo(2), "JULIA_DEBUG" => "all")
+    # Another logger may override it
+    for debug in (nothing, "all")
+        withenv("JULIA_DEBUG" => debug) do
+            @test_logs (Debug,"foo") with_logger(() -> @debug("foo"), PassAllLogger(current_logger()))
+        end
+    end
 
     # Respect `maxlog` (#41625). We check we only find one logging message.
     @test_logs (:error, "an error") (erronce(); erronce())
