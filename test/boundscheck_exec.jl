@@ -470,4 +470,42 @@ inbounds_copyto!(a, b, c, d, e, f) = @inbounds copyto!(a, b, c, d, e, f)
     @test_throws ArgumentError inbounds_copyto!(zeros(3), CartesianIndices((1:0,)), zeros(3), CartesianIndices((1:2,)))
 end
 
+struct WrongLength # returns 1:n
+    len::Int
+    n::Int
+end
+Base.length(itr::WrongLength) = itr.len
+Base.iterate(itr::WrongLength, i=1) = i > itr.n ? nothing : (i, i + 1)
+
+struct WrongAxes # returns 1:n
+    dims::Dims{2}
+    n::Int
+end
+Base.IteratorSize(::Type{WrongAxes}) = Base.HasShape{2}()
+Base.IteratorEltype(::Type{WrongAxes}) = Base.EltypeUnknown()
+Base.axes(itr::WrongAxes) = map(Base.OneTo, itr.dims)
+Base.iterate(itr::WrongAxes, i=1) = i > itr.n ? nothing : (i, i + 1)
+
+@testset "collect more elements than the length of the iterator" begin
+    # issue #41214
+    itr = WrongLength(3, 5)
+    @test_throws BoundsError([1, 2, 3], 4) [x for x in itr]
+    @test_throws BoundsError([1, 2, 3], 4) map(identity, itr)
+    @test_throws BoundsError([nothing, nothing, nothing], 4) [nothing for _ in itr]
+    @test_throws BoundsError [x for x in WrongLength(3, 10^7)]
+    # the element type is widened before the end, and at the first element that does not fit
+    @test_throws BoundsError([1.0, 2, 3], 4) [x == 1 ? 1.0 : x for x in itr]
+    @test_throws BoundsError([1, 2, 3], 4) [x == 4 ? 4.0 : x for x in itr]
+    @test_throws BoundsError([1 3; 2 4], 5) collect(WrongAxes((2, 2), 5))
+    @test_throws BoundsError([1 3; 2 4], 5) [x for x in WrongAxes((2, 2), 5)]
+    @test [x for x in WrongLength(5, 5)] == 1:5
+    @test collect(WrongAxes((2, 2), 4)) == [x for x in WrongAxes((2, 2), 4)] == [1 3; 2 4]
+
+    # issue #46879
+    a = [1]
+    @test_throws BoundsError([1], 2) map(x -> (x < 5 && push!(a, x + 1); x), a)
+    a = [1]
+    @test_throws BoundsError map(x -> (x < 5 && push!(a, x + 1)), a)
+end
+
 end
