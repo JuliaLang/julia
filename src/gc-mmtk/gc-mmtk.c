@@ -313,11 +313,7 @@ JL_DLLEXPORT int jl_gc_enable(int on)
     ptls->disable_gc = (on == 0);
     if (on && !prev) {
         // disable -> enable
-        int now_enabled = mmtk_enable_collection();
-        if (now_enabled) {
-            gc_num.allocd += gc_num.deferred_alloc;
-            gc_num.deferred_alloc = 0;
-        }
+        mmtk_enable_collection();
     }
     else if (prev && !on) {
         // enable -> disable
@@ -1051,6 +1047,8 @@ JL_DLLEXPORT void jl_gc_update_stats(uint64_t inc, size_t mmtk_live_bytes, bool 
     gc_num.total_time += inc;
     gc_num.pause += 1;
     gc_num.full_sweep += !(is_nursery_gc);
+    // Include what was deferred while the GC was disabled. The world is still stopped here.
+    gc_num.allocd += jl_atomic_exchange_relaxed((_Atomic(int64_t)*)&gc_num.deferred_alloc, 0);
     gc_num.total_allocd += gc_num.allocd;
     gc_num.allocd = 0;
     live_bytes = mmtk_live_bytes;
