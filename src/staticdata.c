@@ -109,9 +109,27 @@ static void image_tree_retire(void *snapshot) JL_NOTSAFEPOINT
     jl_gc_add_quiescent(jl_current_task->ptls, (void**)snapshot, free);
 }
 
+// The options in `JULIA_LLVM_ARGS`, or NULL if there are none. LLVM parses them when it is
+// initialized, so package code that changes the variable later has no influence.
+static char *initial_llvm_args = NULL;
+
+static void init_llvm_args(void) JL_NOTSAFEPOINT
+{
+    const char *name = "JULIA_LLVM_ARGS";
+    char empty;
+    size_t size = sizeof(empty);
+    if (uv_os_getenv(name, &empty, &size) != UV_ENOBUFS)
+        return;
+    initial_llvm_args = (char*)malloc_s(size);
+    int err = uv_os_getenv(name, initial_llvm_args, &size);
+    assert(err == 0);
+    (void)err;
+}
+
 void jl_init_staticdata(void)
 {
     eyt_tree_init(&image_tree, image_tree_retire);
+    init_llvm_args();
 }
 
 // HT_NOTFOUND is a valid integer ID, so we store the integer ids mangled.
@@ -3700,6 +3718,10 @@ static void jl_write_header_for_incremental(ios_t *f, jl_array_t *worklist, jl_a
     write_uint16(f, (jl_cache_flags() & ~1) | (emit_split ? 1 : 0));
     // coverage instrumentation of the image, part of the cache identity
     write_uint8(f, jl_image_coverage_config());
+    // options for LLVM that the native code was compiled with, also part of the cache identity
+    size_t nargs = emit_split && initial_llvm_args ? strlen(initial_llvm_args) : 0;
+    write_int32(f, nargs);
+    ios_write(f, initial_llvm_args, nargs);
     // write the syntax version marker. Note that unlike a VersionNumber, this is
     // private to the serialization format and only needs to be reloaded by the
     // same version of Julia that wrote it. As a result, we don't store the full
@@ -4733,6 +4755,7 @@ static void jl_validate_cache_file(const jl_image_buf_t *buf, jl_array_t *depmod
     if (!jl_match_cache_flags_current(read_uint16(&f)))
         jl_image_fatal("The cache file for %s was compiled with different flags.", what);
     int coverage_ok = jl_match_cache_coverage(jl_image_coverage_config(), read_uint8(&f));
+    ios_skip(&f, read_int32(&f)); // LLVM options, which only matter for the choice of a cache file
 
     (void)read_uint8(&f); // syntax_version
 

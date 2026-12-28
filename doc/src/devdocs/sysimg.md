@@ -230,7 +230,7 @@ format of heap images (also called a `.ji`) will be described first.
 | Field                 | Encoding  | Notes                                                              |
 |:----------------------|:----------|:-------------------------------------------------------------------|
 | `magic`               | 8 bytes   | `fb 6a 6c 69 0d 0a 1a 0a` / `"\373jli\r\n\032\n"`                  |
-| `format_version`      | u16       | Currently `20`                                                     |
+| `format_version`      | u16       | Currently `21`                                                     |
 | `bom`                 | u16       | Byte order mark, `0xfeff`                                          |
 | `pointer_size`        | u8        | `sizeof(void*)`                                                    |
 | `reserved`            | u8        | 0                                                                  |
@@ -323,6 +323,7 @@ main header.  It starts at offset `header_size` from the start of the `.ji`.
 |:-------------------|:---------|:-------------------------------------------------------------------------|
 | `cache_flags`      | u16      |                                                                          |
 | `coverage`         | u8       |                                                                          |
+| `llvm_args`        | variable | See below                                                                |
 | `syntax_version`   | u8       |                                                                          |
 | `result_modules`   | variable | Multiple, see below                                                      |
 | `deps_size`        | u64      | Byte length of this field, `dependencies` and `prefs_blob`, for skipping |
@@ -353,6 +354,16 @@ with the command line options for the running Julia process (see
 |     0 | `JL_IMAGE_COVERAGE_NONE`  | No code coverage support     |
 |     1 | `JL_IMAGE_COVERAGE_HIT`   | `--code-coverage-mode=hit`   |
 |     2 | `JL_IMAGE_COVERAGE_COUNT` | `--code-coverage-mode=count` |
+
+##### LLVM options
+
+The value of [`JULIA_LLVM_ARGS`](@ref JULIA_LLVM_ARGS) for the process that wrote the
+image.  It is empty if `use_pkgimages` is not set.
+
+| Field              | Encoding |
+|:-------------------|:---------|
+| `llvm_args_length` | i32      |
+| `llvm_args`        | bytes    |
 
 ##### Result modules
 The `result_modules` list contains an entry for each top-level module defined by
