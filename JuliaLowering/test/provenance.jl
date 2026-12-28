@@ -443,3 +443,119 @@ end
         ]
     end
 end
+
+@testset "Methods and modules given to a macro" begin
+    # (func, line) of the frames from the caller of `error` to the function whose
+    # name matches `last_name`, when `name` is called
+    function thrown_frames(mod, name, last_name=Regex("^$name\$"))
+        frames = try
+            Base.invokelatest(@invokelatest(getglobal(mod, name)), "")
+            @test false=="expected error"
+        catch
+            stacktrace(catch_backtrace())
+        end
+        i = findfirst(f->occursin(last_name, string(f.func)), frames)
+        return [(f.func, f.line) for f in frames[2:i]]
+    end
+    mexp = Symbol("macro expansion")
+    code = """
+        macro as_is(ex)
+            esc(ex)
+        end
+        macro in_block(ex)
+            quote
+                nothing
+                \$(esc(ex))
+            end
+        end
+        macro def(name)
+            :(\$(esc(name))(x) = error(x))     # 11
+        end
+
+        "doc"
+        function documented(x)
+            y = x
+            error(y)                          # 17
+        end
+
+        "doc"
+        documented_short(x) = error(x)        # 21
+
+        "doc"
+        struct Documented
+            a
+            Documented(x) = error(x)          # 26
+        end
+
+        "doc"
+        @generated function documented_gen(x)
+            error("in the generator")         # 31
+        end
+
+        @in_block function surrounded(x)
+            error(x)                          # 35
+        end
+
+        @as_is @in_block function surrounded_twice(x)
+            error(x)                          # 39
+        end
+
+        @static if true
+            "doc"
+            function static_documented(x)
+                f = y -> error(y)             # 45
+                f(x)                          # 46
+            end
+
+            function static_macro(x)
+                @in_block begin               # 50
+                    error(x)                  # 51
+                end
+            end
+
+            @def static_defined               # 55
+        end
+
+        @def defined                          # 58
+        """
+    # Locations are byte ranges in the first case, and lines in the second
+    @testset "$(typeof(ex))" for ex in (
+            JuliaSyntax.parseall(SyntaxTree, code; filename="margs.jl"),
+            Meta.parseall(code; filename="margs.jl"))
+        mod = Module()
+        JuliaLowering.eval(mod, ex)
+        @test thrown_frames(mod, :documented) == [(:documented, 17)]
+        @test thrown_frames(mod, :documented_short) == [(:documented_short, 21)]
+        @test thrown_frames(mod, :Documented) == [(:Documented, 26)]
+        @test last.(thrown_frames(mod, :documented_gen, r"documented_gen@generator")) ==
+            [31]
+        @test thrown_frames(mod, :surrounded) == [(:surrounded, 35)]
+        @test thrown_frames(mod, :surrounded_twice) == [(:surrounded_twice, 39)]
+        let frames = thrown_frames(mod, :static_documented)
+            @test last.(frames) == [45, 46]
+            @test mexp ∉ first.(frames)
+        end
+        # Macros that are used in the method, or define it, still have a frame
+        @test thrown_frames(mod, :static_macro) == [(mexp, 51), (:static_macro, 50)]
+        @test thrown_frames(mod, :static_defined) == [(mexp, 11), (:static_defined, 55)]
+        @test thrown_frames(mod, :defined) == [(mexp, 11), (:defined, 58)]
+    end
+
+    let mod = Module()
+        JuliaLowering.include_string(mod, """
+            "doc"
+            module Documented
+                f(x) = error(x)               # 3
+                const toplevel_frames = try
+                    error()                   # 5
+                catch
+                    stacktrace(catch_backtrace())
+                end
+            end
+            """, "margs.jl")
+        mod = @invokelatest mod.Documented
+        @test thrown_frames(mod, :f) == [(:f, 3)]
+        frame = @invokelatest(mod.toplevel_frames)[2]
+        @test (frame.func, frame.line) == (Symbol("top-level scope"), 5)
+    end
+end
