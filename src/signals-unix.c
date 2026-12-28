@@ -1414,6 +1414,14 @@ static void *signal_listener(void *arg) JL_NOTSAFEPOINT
 #if defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 199309L
     siginfo_t info;
 #endif
+#if !defined(HAVE_MACH) && !defined(JL_DISABLE_LIBUNWIND) && !defined(LLVMLIBUNWIND) && !defined(JL_USE_FRAMEHOP)
+    // The first step allocates libunwind's thread-local storage for this thread. glibc can take
+    // locks of the dynamic loader and of malloc for that. Do it now, before this thread suspends
+    // another one that may hold them (in dlopen, dladdr or malloc).
+    bt_context_t context;
+    memset(&context, 0, sizeof(context));
+    rec_backtrace_ctx(signal_bt_data, JL_BT_MAX_ENTRY_SIZE + 1, &context, NULL);
+#endif
 #ifdef HAVE_KEVENT
     struct kevent ev;
     int parent_gone = 0;

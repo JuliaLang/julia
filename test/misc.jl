@@ -2005,4 +2005,23 @@ if !Sys.iswindows() && !running_under_rr()
             wait(p)
         end
     end
+
+    # The signal thread must not need a lock of the dynamic loader that the main thread holds
+    Sys.islinux() && @testset "SIGTERM during dlopen" begin
+        script = raw"""
+            # `dlopen` of a named pipe holds the locks until `cat` ends
+            fifo = Libc.mkfifo(joinpath(ARGS[1], "fifo"))
+            p = open(`sh -c "exec >$fifo; kill $(getpid()); cat"`, "w")
+            ccall(:dlopen, Ptr{Cvoid}, (Cstring, Cint), fifo, 1)
+            """
+        mktempdir() do dir
+            # -t1,0, since the exit may wait for another thread that needs the same locks
+            cmd = `$(interrupt_test_exe()) --startup-file=no -t1,0 -e $script $dir`
+            p = run(cmd, devnull, devnull, devnull; wait=false)
+            timedwait(() -> process_exited(p), 60)
+            kill(p, Base.SIGKILL)
+            wait(p)
+            @test p.termsignal == Base.SIGTERM
+        end
+    end
 end
