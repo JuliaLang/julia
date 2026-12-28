@@ -2229,6 +2229,29 @@ end
 end
 @test f33135(0) == 1
 
+# A label can have the name of a captured variable that is stored in a box
+function label_named_like_boxed_argument(x)
+    g = () -> x += 1
+    @label x
+    g() < 6 && @goto x
+    return x
+end
+@test label_named_like_boxed_argument(3) == 6
+# or of a variable that is used only in the signature of a local method, or only outside of it
+function label_named_like_signature_local()
+    n = 1
+    @label T
+    g(::(T = Int; T), ::(@label n; Int)) = n
+    return g(2, 3)
+end
+@test label_named_like_signature_local() == 1
+# A label is not a use of the static parameter, so the type of `g` doesn't depend on it
+function label_named_like_static_parameter(::T) where {T}
+    g(::(@label T; Int)) = 1
+    return length(typeof(g).parameters)
+end
+@test label_named_like_static_parameter(3) == 0
+
 # issue #33227
 @test Meta.isexpr(Meta.lower(Main, :((@label a; @goto a))), :thunk)
 
