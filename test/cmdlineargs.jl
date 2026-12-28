@@ -2311,6 +2311,38 @@ end
     end
 end
 
+# if the file given to the driver cannot be read, all stack frames are internal (issue #49876)
+let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
+    mktempdir() do dir
+        missing_file = joinpath(dir, "missing.jl")
+        unreadable = joinpath(dir, "unreadable.jl")
+        write(unreadable, "1")
+        chmod(unreadable, 0o000)
+        cases = [(missing_file, Libc.ENOENT)]
+        # root can read all files, and so can everybody on Windows
+        if !Sys.iswindows() && Libc.geteuid() != 0
+            push!(cases, (unreadable, Libc.EACCES))
+        end
+        for (file, errno) in cases, cmd in (`$exename $file`, `$exename -L $file -e 1`)
+            (success, out, err) = readchomperrors(cmd)
+            @test !success
+            @test occursin("ERROR: SystemError: opening file $(repr(file)): $(Libc.strerror(errno))", err)
+            @test !occursin("Stacktrace", err)
+        end
+
+        # but show which code includes a missing file
+        script = joinpath(dir, "script.jl")
+        write(script, "f() = include(\"missing.jl\")\nf()\n")
+        for (cmd, frame) in ((`$exename $script`, "f()"),
+                             (`$exename -e "include($(repr(missing_file)))"`, "top-level scope"))
+            (success, out, err) = readchomperrors(cmd)
+            @test !success
+            @test occursin("SystemError: opening file $(repr(missing_file))", err)
+            @test occursin(frame, err)
+        end
+    end
+end
+
 # FIXME: Issue #57103: MMTK currently does not use --heap-size-hint since it only
 # supports setting up a hard limit unlike the Stock GC
 # which takes it as a soft limit. For now, we skip the tests below for MMTk

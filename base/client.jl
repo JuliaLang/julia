@@ -210,6 +210,14 @@ function is_driver_machinery(frame)
     return frame.func in (:eval, :include_string, :_include, :include, :fl_toplevel_eval)
 end
 
+# What `_include` calls to find and read a file, before any code from it can run
+function is_include_file_access(frame)
+    frame.from_c && return false
+    mod = parentmodule(frame)
+    (mod === Base || mod === nothing) || return false
+    return frame.func in (:_include_dependency, :_include_dependency!, :read)
+end
+
 function scrub_repl_backtrace(bt)
     if bt !== nothing && !(bt isa Vector{Any}) # ignore our sentinel value types
         bt = bt isa Vector{StackFrame} ? copy(bt) : stacktrace(bt)
@@ -224,7 +232,10 @@ function scrub_repl_backtrace(bt)
             end
             deleteat!(bt, eval_ind:length(bt))
             while !isempty(bt) && is_driver_machinery(bt[end])
-                pop!(bt)
+                frame = pop!(bt)
+                if frame.func === :_include && !isempty(bt) && is_include_file_access(bt[end])
+                    empty!(bt) # the file could not be read, so no user code has run
+                end
             end
         end
     end
