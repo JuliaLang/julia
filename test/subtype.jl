@@ -3614,6 +3614,17 @@ let X = Tuple{Ref{A}, Ref{B}} where {A, A<:B<:Ref{A}}, Y = Tuple{Ref{A}, Ref{B}}
     @test Tuple{Tuple{W}, Ref{Int}} <: typeintersect(Tuple{Tuple{Union{Ref{Int},Y}}, Ref{Int}},
                                                      Tuple{Tuple{S}, Ref{T}} where {T, S<:Union{Ref{T},X}})
 end
+# through a `where` in a bound, too
+let X = Tuple{Ref{Union{Vector{X}, Y} where X}, Ref{Y}} where Y,
+    Y = Tuple{Ref{T}, Ref{T}} where T<:(Union{String, Vector{X}} where X)
+    @test Tuple{Ref{Vector}, Ref{Vector}} <: typeintersect(X, Y)
+end
+# but the variable of the `where` doesn't lead to one outside of it, even if they are the same object
+let G = Union{Missing, Vector{S}, S} where S>:Int,
+    X = Ref{Tuple{G, Ref{Union{Vector{S}, A} where S<:A}}} where A>:Int,
+    Y = Ref{Tuple{Union{Ref{S}, S} where S<:A, Ref{Union{Vector{S}, S} where S<:A}}} where A
+    @test Ref{Tuple{G, Ref{Any}}} <: typeintersect(Y, X)
+end
 # also an intersection of a var with a type, in an invariant position or in a check of bounds
 for (X, Y, T) in (
     (Tuple{Ref{Union{Int,B}}, Ref{A}, Ref{B}} where {A, Int<:B<:Union{Int,Ref{Ref{A}}}},

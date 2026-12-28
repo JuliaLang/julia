@@ -826,13 +826,6 @@ JL_DLLEXPORT int jl_obviously_unequal(jl_value_t *a, jl_value_t *b)
     return obviously_unequal(a, b);
 }
 
-static int in_union(jl_value_t *u, jl_value_t *x) JL_NOTSAFEPOINT
-{
-    if (u == x) return 1;
-    if (!jl_is_uniontype(u)) return 0;
-    return in_union(((jl_uniontype_t*)u)->a, x) || in_union(((jl_uniontype_t*)u)->b, x);
-}
-
 // Whether one of `x` and `y` is a `Union` and the other one is a value that is not a type, like
 // the parameter of `Val{2}`. As a `Union` is a type, they can't be equal, which an invariant
 // parameter requires. Comparing the members one by one would miss that: a typevar in the `Union`
@@ -5202,15 +5195,25 @@ static int subtype_in_env_nonexistential(jl_value_t *x, jl_value_t *y, jl_stenv_
 }
 
 // See if var y is reachable from x via bounds; used to avoid cycles.
-static int _reachable_var(jl_value_t *x, jl_tvar_t *y, jl_stenv_t *e, jl_typeenv_t *log) JL_NOTSAFEPOINT
+// `binders` has the vars of the `where`s entered in x. Such a var is neither y nor one in the env, even if it is
+// the same object.
+static int _reachable_var(jl_value_t *x, jl_tvar_t *y, jl_stenv_t *e, jl_typeenv_t *log, jl_typeenv_t *binders) JL_NOTSAFEPOINT
 {
-    if (in_union(x, (jl_value_t*)y))
-        return 1;
+    if (jl_is_unionall(x)) {
+        jl_typeenv_t newbinders = { ((jl_unionall_t*)x)->var, NULL, binders };
+        return _reachable_var(((jl_unionall_t*)x)->body, y, e, log, &newbinders);
+    }
     if (jl_is_uniontype(x) || jl_is_intersecttype(x))
-        return _reachable_var(((jl_uniontype_t *)x)->a, y, e, log) ||
-               _reachable_var(((jl_uniontype_t *)x)->b, y, e, log);
+        return _reachable_var(((jl_uniontype_t *)x)->a, y, e, log, binders) ||
+               _reachable_var(((jl_uniontype_t *)x)->b, y, e, log, binders);
     if (!jl_is_typevar(x))
         return 0;
+    for (jl_typeenv_t *t = binders; t != NULL; t = t->prev) {
+        if (x == (jl_value_t *)t->var)
+            return 0;
+    }
+    if (x == (jl_value_t*)y)
+        return 1;
     jl_typeenv_t *t = log;
     while (t != NULL) {
         if (x == (jl_value_t *)t->var)
@@ -5224,12 +5227,12 @@ static int _reachable_var(jl_value_t *x, jl_tvar_t *y, jl_stenv_t *e, jl_typeenv
     jl_value_t *lb = xv == NULL ? ((jl_tvar_t*)x)->lb : xv->lb;
     jl_value_t *ub = xv == NULL ? ((jl_tvar_t*)x)->ub : xv->ub;
     jl_typeenv_t newlog = { (jl_tvar_t*)x, NULL, log };
-    return _reachable_var(ub, y, e, &newlog) || _reachable_var(lb, y, e, &newlog);
+    return _reachable_var(ub, y, e, &newlog, NULL) || _reachable_var(lb, y, e, &newlog, NULL);
 }
 
 static int reachable_var(jl_value_t *x, jl_tvar_t *y, jl_stenv_t *e) JL_NOTSAFEPOINT
 {
-    return _reachable_var(x, y, e, NULL);
+    return _reachable_var(x, y, e, NULL, NULL);
 }
 
 // check whether setting v == t implies v == SomeType{v}, which is unsatisfiable.
