@@ -173,26 +173,35 @@ Base.@constprop :none function lookup(pointer::Ptr{Cvoid})
     di = let x = frames[end][4]
         x isa Core.CodeInstance && isdefined(x, :debuginfo) ? x.debuginfo : nothing
     end
-    if pc <= 0 || !(di isa Core.DebugInfo)
-        out = Vector{StackFrame}(undef, length(frames))
-        for i in 1:length(frames)
-            f = frames[i]
-            @assert length(f) == 7 "corrupt return from jl_lookup_code_address"
-            func = f[1]::Symbol
-            file = f[2]::Symbol
-            linenum = f[3]::Int
-            linfo = f[4]
-            from_c = f[5]::Bool
-            inlined = f[6]::Bool
-            sv_pc = from_c ? f[7]::Int : 0
-            out[i] = StackFrame(
-                func, file, linenum, linfo, from_c, inlined, pointer, sv_pc,
-                nothing)
+    rebuild = pc > 0 && di isa Core.DebugInfo
+    n = length(frames)
+    if rebuild
+        # Keep the frames of any functions that LLVM inlined into this one: they
+        # end at the last inlined frame that has its own PC.
+        n -= 1
+        while n > 0 && frames[n][7]::Int == 0
+            n -= 1
         end
-    else
-        out = Vector{StackFrame}()
-        _add_di_frames!(out, pointer, di, pc)
-        reverse!(out)
+    end
+    out = Vector{StackFrame}(undef, n)
+    for i in 1:n
+        f = frames[i]
+        @assert length(f) == 7 "corrupt return from jl_lookup_code_address"
+        func = f[1]::Symbol
+        file = f[2]::Symbol
+        linenum = f[3]::Int
+        linfo = f[4]
+        from_c = f[5]::Bool
+        inlined = f[6]::Bool
+        sv_pc = from_c ? f[7]::Int : 0
+        out[i] = StackFrame(
+            func, file, linenum, linfo, from_c, inlined, pointer, sv_pc,
+            nothing)
+    end
+    if rebuild
+        di_frames = Vector{StackFrame}()
+        _add_di_frames!(di_frames, pointer, di, pc)
+        append!(out, reverse!(di_frames))
     end
     return out
 end
