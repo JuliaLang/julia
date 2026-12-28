@@ -54,6 +54,19 @@ end
     @test occursin("Couldn't find 'mutable s'", str)
 end
 
+# The best match is printed even if it does not fit in the terminal (#47158)
+@testset "suggestions that do not fit in the terminal" begin
+    for columns in (1, 20)
+        buf = IOBuffer()
+        io = IOContext(buf, :displaysize => (24, columns))
+        eval(REPL.helpmode(io, "mutable s"))
+        lines = split(String(take!(buf)), '\n'; keepempty=false)
+        @test lines[1] == "search: 'mutable struct'"
+        @test lines[2] == "Couldn't find 'mutable s'"
+        @test occursin(r"^Perhaps you meant \S+$", lines[3])
+    end
+end
+
 @testset "non-loaded packages in doc search" begin
     temp_package = mktempdir()
     write(joinpath(temp_package, "Project.toml"),

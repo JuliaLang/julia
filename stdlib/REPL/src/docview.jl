@@ -892,7 +892,8 @@ function printmatches(io::IO, word, matches; cols::Int = _displaysize(io)[2])
     total = 0
     for match in matches
         ml = matchlength(match)
-        total + ml + 1 > cols && break
+        # Print the best match even if it does not fit
+        total > 0 && total + ml + 1 > cols && break
         fuzzyscore(word, match) < 0.5 && break
         print(io, " ")
         printmatch(io, word, match)
@@ -907,7 +908,8 @@ function print_joined_cols(io::IO, ss::Vector{AccessibleBinding}, delim = "", la
     total = 0
     for outer i = 1:length(ss)
         total += matchlength(ss[i])
-        total + max(i-2,0)*length(delim) + (i>1 ? 1 : 0)*length(last) > cols && (i-=1; break)
+        # Print the first item even if it does not fit
+        i > 1 && total + (i-2)*length(delim) + length(last) > cols && (i-=1; break)
     end
     join(io, ss[1:i], delim, last)
 end
