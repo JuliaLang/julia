@@ -262,33 +262,112 @@
       (list (cadr name))
       '()))
 
-;; resolve-expansion-vars-with-new-env, but turn on `inarg` if we get inside
-;; a formal argument list. `e` in general might be e.g. `(f{T}(x)::T) where T`,
-;; and we want `inarg` to be true for the `(x)` part.
-(define (resolve-in-lhs e env m lno parent-scope inarg)
-  (define (recur x) (resolve-in-lhs x env m lno parent-scope inarg))
-  (define (other x) (resolve-expansion-vars-with-new-env x env m lno parent-scope inarg))
-  (define (arg x)
-    (if (and (pair? x) (eq? (car x) 'parameters))
-        (cons 'parameters (keyword-args (cdr x)))
-        (resolve-expansion-vars-with-new-env x env m lno parent-scope #t)))
-  ;; The default value of a keyword argument does not see its own name, nor those after it. If it assigns
-  ;; to such a name, then this is another variable.
-  (define (env-for-default lst)
-    (let ((names (safe-arg-names (filter (lambda (x) (not (vararg? x))) lst))))
-      (new-expansion-env-for (car lst) (foldl remove-from-env env names) #t)))
-  (define (keyword-args lst)
-    (if (null? lst)
-        '()
-        (cons (resolve-expansion-vars- (car lst) (if (kwarg? (car lst)) (env-for-default lst) env)
-                                       m lno parent-scope #f)
-              (keyword-args (cdr lst)))))
+;; extend `outerenv` with those of the variables `names` that `env` has
+(define (add-to-outerenv names env outerenv)
+  (append (filter pair? (map (lambda (name) (assq name env)) names))
+          outerenv))
+
+;; Resolve the signature of a function, or the left side of an assignment. `e` in general might be e.g.
+;; `(f{T}(x)::T) where T`. `env` has all variables of the function, but only its body and return type see
+;; them. Other types and default values are evaluated outside of the function, with `outerenv`.
+(define (resolve-in-lhs e env outerenv m lno parent-scope inarg)
+  (define (recur x outerenv) (resolve-in-lhs x env outerenv m lno parent-scope inarg))
+  (define (other x env) (resolve-expansion-vars-with-new-env x env m lno parent-scope inarg))
+  (define (args lst outerenv) (resolve-arglist lst env outerenv m lno parent-scope))
+  (define (with-typevars lst) (add-to-outerenv (typevar-names lst) env outerenv))
   (case (and (pair? e) (car e))
-    ((where) `(where ,(recur (cadr e)) ,@(map other (cddr e))))
-    ((|::|)  `(|::| ,(recur (cadr e)) ,(other (caddr e))))
-    ((call)  `(call ,(other (cadr e)) ,@(map arg (cddr e))))
-    ((tuple) `(tuple ,@(map arg (cdr e))))
-    (else (other e))))
+    ((where) (let ((outerenv (with-typevars (cddr e))))
+               `(where ,(recur (cadr e) outerenv) ,@(map (lambda (x) (other x outerenv)) (cddr e)))))
+    ((|::|)  `(|::| ,(recur (cadr e) outerenv) ,(other (caddr e) env)))
+    ((call)  (let ((name (cadr e)))
+               (case (and (pair? name) (car name))
+                 ;; in `(f::T)(x)`, `f` is the first argument
+                 ((|::|) `(call ,@(args (cdr e) outerenv)))
+                 ((curly) `(call ,(other name env) ,@(args (cddr e) (with-typevars (cddr name)))))
+                 (else   `(call ,(other name env) ,@(args (cddr e) outerenv))))))
+    ((tuple) `(tuple ,@(args (cdr e) outerenv)))
+    (else (other e env))))
+
+;; Resolve a formal argument list. The type of an argument sees none of the arguments. Its default value
+;; sees those before it, but not the variables that one of them is destructured into.
+(define (resolve-arglist lst env outerenv m lno parent-scope)
+  (define (resolve x env inarg (outermost #f))
+    (resolve-expansion-vars-with-new-env x env m lno parent-scope inarg outermost))
+  (define (destructured? x)
+    (and (length> x 1)
+         (or (eq? (car x) 'tuple)
+             (and (memq (car x) '(kw = |::| ...)) (destructured? (cadr x))))))
+  ;; as in the body, an escaped name counts as well, but not if another argument has the same name
+  (define (escaped-names x)
+    (filter (lambda (name) (let ((v (assq name env))) (and v (eq? (cdr v) name))))
+            (safe-arg-names (list x) #t)))
+  (define (add-arg x defaultenv)
+    (if (destructured? x)
+        defaultenv
+        (add-to-outerenv (append (safe-arg-names (list x)) (escaped-names x)) env defaultenv)))
+  (define (resolve-name x keyword)
+    (cond ((and (pair? x) (eq? (car x) '|::|))
+           `(|::| ,@(map (lambda (x) (resolve-name x keyword)) (butlast (cdr x)))
+                  ,(resolve (last x) outerenv #f)))
+          ;; don't transform the names of keyword arguments
+          (keyword (unescape x))
+          (else    (resolve x env #t))))
+  (define (resolve-arg x defaultenv keyword)
+    (cond ((and (length= x 3) (memq (car x) '(kw =)))
+           `(,(car x) ,(resolve-name (cadr x) keyword) ,(resolve (caddr x) defaultenv #f #t)))
+          ((and (length= x 2) (eq? (car x) '...))
+           `(... ,(resolve-name (cadr x) #f)))
+          ((and (pair? x) (eq? (car x) '|::|))
+           (resolve-name x #f))
+          (else (resolve x env (not keyword)))))
+  (let loop ((lst        lst)
+             (defaultenv outerenv)
+             (keyword    #f))
+    (cond ((null? lst) '())
+          ((and (pair? (car lst)) (eq? (caar lst) 'parameters))
+           ;; keyword arguments are first in the list, but see all positional ones
+           (cons `(parameters ,@(loop (cdar lst) (foldl add-arg defaultenv (cdr lst)) #t))
+                 (loop (cdr lst) defaultenv keyword)))
+          (else
+           (cons (resolve-arg (car lst) defaultenv keyword)
+                 (loop (cdr lst) (add-arg (car lst) defaultenv) keyword))))))
+
+;; Turn property destructuring of an argument, `function f((; a, b)) body end`, into
+;; `function f(x) local a = x.a; local b = x.b; body end`, since the variables get new names, but not the
+;; properties. `var?` is false for an escaped name that is a global variable where it comes from.
+(define (lower-property-args e var?)
+  (define stmts '())
+  (define (property-destructuring? x)
+    (and (length= x 2) (pair? (cadr x)) (eq? (caadr x) 'parameters)
+         (every (lambda (x) (or (symbol? x) (and (symbol? (unescape x)) (var? x)))) (cdadr x))))
+  (define (lower-arg x)
+    (case (and (length> x 1) (car x))
+      ((tuple)
+       (if (property-destructuring? x)
+           (let ((arg (gensy)))
+             (for-each (lambda (v)
+                         (set! stmts (cons `(local (= ,v (|.| ,arg (inert ,(unescape v))))) stmts)))
+                       (cdadr x))
+             arg)
+           (cons 'tuple (map lower-arg (cdr x)))))
+      ((kw = |::| ...) `(,(car x) ,(lower-arg (cadr x)) ,@(cddr x)))
+      (else x)))
+  (define (lower-sig x)
+    (case (and (pair? x) (car x))
+      ((where |::|) `(,(car x) ,(lower-sig (cadr x)) ,@(cddr x)))
+      ((call)       `(call ,(cadr x) ,@(map lower-arg (cddr x))))
+      ((tuple)      (cons 'tuple (map lower-arg (cdr x))))
+      (else x)))
+  (if (not (length= e 3))
+      e
+      (let ((sig  (lower-sig (if (eq? (car e) '->) (tuple-wrap-arrow-sig (cadr e)) (cadr e))))
+            (body (caddr e)))
+        (if (null? stmts)
+            e
+            (list (car e) sig
+                  (insert-after-meta (if (and (pair? body) (eq? (car body) 'block)) body `(block ,body))
+                                     ;; a function without a body returns `nothing`
+                                     (reverse! (cons '(null) stmts))))))))
 
 ;; given the LHS of e.g. `x::Int -> y`, wrap the signature in `tuple` to normalize
 (define (tuple-wrap-arrow-sig e)
@@ -299,12 +378,6 @@
         ((eq? (car e) 'tuple)  e)
         ((eq? (car e) 'escape) `(escape ,(tuple-wrap-arrow-sig (cadr e))))
         (else                  `(tuple ,e))))
-
-;; remove the innermost variable called `name`
-(define (remove-from-env name env)
-  (cond ((null? env)              '())
-        ((eq? (caar env) name)    (cdr env))
-        (else                     (cons (car env) (remove-from-env name (cdr env))))))
 
 (define (new-expansion-env-for x env (outermost #f))
   (let ((introduced (pattern-expand1 vars-introduced-by-patterns x)))
@@ -331,13 +404,22 @@
                    (keywords-introduced-by x))
               env)))))))
 
+(define (function-or-macro-def? e)
+  (or (function-def? e) (and (pair? e) (eq? (car e) 'macro))))
+
 (define (resolve-expansion-vars-with-new-env x env m lno parent-scope inarg (outermost #f))
-  (if (and (pair? x) (eq? (car x) 'let))
-      ;; let is strange in that it needs both old and new envs within
-      ;; the same expression
-      (resolve-let x env m lno parent-scope inarg outermost)
-      (resolve-expansion-vars-
-       x (new-expansion-env-for x env outermost) m lno parent-scope inarg)))
+  (cond ((and (pair? x) (eq? (car x) 'let))
+         ;; let is strange in that it needs both old and new envs within
+         ;; the same expression
+         (resolve-let x env m lno parent-scope inarg outermost))
+        ((function-or-macro-def? x)
+         (let ((x (lower-property-args
+                   x (lambda (v) (symbol? (resolve-expansion-vars- v '() m lno parent-scope #t))))))
+           (resolve-expansion-vars-
+            x (new-expansion-env-for x env outermost) m lno parent-scope inarg env)))
+        (else
+         (resolve-expansion-vars-
+          x (new-expansion-env-for x env outermost) m lno parent-scope inarg))))
 
 (define (reescape ux x)
   (if (and (pair? x) (eq? (car x) 'escape))
@@ -454,7 +536,8 @@
 (define (just-line? ex)
   (and (pair? ex) (eq? (car ex) 'line) (atom? (cadr ex)) (or (atom? (caddr ex)) (nothing? (caddr ex)))))
 
-(define (resolve-expansion-vars- e env m lno parent-scope inarg)
+;; If `e` defines a function, `env` has its variables, and `outerenv` those around it.
+(define (resolve-expansion-vars- e env m lno parent-scope inarg (outerenv env))
   (cond ((or (eq? e 'begin) (eq? e 'end) (eq? e 'ccall) (eq? e 'cglobal) (underscore-symbol? e))
          e)
         ((symbol? e)
@@ -519,11 +602,11 @@
                        (cdr e))))
 
            ((->)
-            `(-> ,(resolve-in-lhs (tuple-wrap-arrow-sig (cadr e)) env m lno parent-scope inarg)
+            `(-> ,(resolve-in-lhs (tuple-wrap-arrow-sig (cadr e)) env outerenv m lno parent-scope inarg)
                  ,(resolve-expansion-vars-with-new-env (caddr e) env m lno parent-scope inarg)))
 
-           ((= function)
-             `(,(car e) ,(resolve-in-lhs (cadr e) env m lno parent-scope inarg)
+           ((= function macro)
+             `(,(car e) ,(resolve-in-lhs (cadr e) env outerenv m lno parent-scope inarg)
                         ,@(map (lambda (x)
                                    (resolve-expansion-vars-with-new-env x env m lno parent-scope inarg))
                                  (cddr e))))
