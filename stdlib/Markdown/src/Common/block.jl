@@ -221,7 +221,7 @@ function footnote(stream::IO, block::MD)
                     break
                 end
             end
-            content = parse(seekstart(buffer)).content
+            content = parse(seekstart(buffer), flavor = config(block)).content
             push!(block, Footnote(ref, content))
             return true
         end
@@ -415,7 +415,7 @@ function list(stream::IO, block::MD)
             item.indent = ncodeunits(marker) + 1
             line = readindented(stream, 1; column = ncodeunits(marker))
             # There may be nothing after the marker of an empty item.
-            push!(list.items, parsecontent(item, julia, line === nothing ? readline(stream, keep=true) : line))
+            push!(list.items, parsecontent(item, config(block), line === nothing ? readline(stream, keep=true) : line))
         end
         return true
     end
