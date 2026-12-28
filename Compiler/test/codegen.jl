@@ -1667,6 +1667,22 @@ let
    nothing
 end
 
+# The right side of an assignment to a variable can read its value from before an exception
+module UninferredSlotReads
+    Base.Experimental.@compiler_options infer=false
+    function isdefined_in_catch()
+        local x
+        try
+            x = 1
+            error()
+        catch
+            x = @isdefined(x)
+            return x
+        end
+    end
+end
+@test UninferredSlotReads.isdefined_in_catch()
+
 # Test that turning an implicit import into an explicit one doesn't pessimize codegen
 module TurnedIntoExplicit
     using Test
