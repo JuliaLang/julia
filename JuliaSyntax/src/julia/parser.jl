@@ -2395,8 +2395,11 @@ function parse_function_signature(ps::ParseState, is_function::Bool)
                 # If token_after_paren is a newline, this is an anonymous function
                 has_newline_after_paren = _maybe_grouping_parens && token_after_paren == K"NewlineWs"
                 # Get the next significant token to determine if we need to parse a call
-                next_kind = peek(ps, 2, skip_newlines=_maybe_grouping_parens && !has_newline_after_paren)
-                _needs_parse_call = next_kind ∈ KSet"( ."
+                skip_newlines = _maybe_grouping_parens && !has_newline_after_paren
+                next_kind = peek(ps, 2, skip_newlines=skip_newlines)
+                # In `function (x) ..(x, 1) end`, `..` starts the body
+                _needs_parse_call = next_kind == K"(" ||
+                    (next_kind == K"." && peek(ps, 3, skip_newlines=skip_newlines) != K".")
                 _is_anon_func = (!_needs_parse_call && !_parsed_call) || had_commas
                 return (needs_parameters      = _is_anon_func,
                         is_anon_func          = _is_anon_func,
@@ -2413,6 +2416,7 @@ function parse_function_signature(ps::ParseState, is_function::Bool)
                 # function (x,y) end    ==>  (function (tuple-p x y) (block))
                 # function (x=1) end    ==>  (function (tuple-p (= x 1)) (block))
                 # function (;x=1) end   ==>  (function (tuple-p (parameters (= x 1))) (block))
+                # function (x) ..(x) end ==> (function (tuple-p x) (block (call (DotsIdentifier-2) x)))
                 # function (f(x),) end  ==>  (function (tuple-p (call f x)) (block))
                 ambiguous_parens = opts.maybe_grouping_parens &&
                                    peek_behind(ps).kind in KSet"macrocall $"
@@ -2456,8 +2460,9 @@ function parse_function_signature(ps::ParseState, is_function::Bool)
         # function A.f()   end    ==>  (function (call (. A f)) (block))
         parse_call_chain(ps, mark)
         sig_kind = peek_behind(ps).kind
-        if sig_kind in KSet"Identifier var $" && peek(ps, skip_newlines=true) == K"end"
+        if sig_kind in KSet"Identifier DotsIdentifier var $" && peek(ps, skip_newlines=true) == K"end"
             # function f end ==> (function f)
+            # function .. end ==> (function (DotsIdentifier-2))
             # function $f end ==> (function $f)
             return false
         elseif sig_kind == K"macrocall"
@@ -2575,9 +2580,10 @@ function parse_catch(ps::ParseState)
     else
         # try x catch e y end   ==>  (try (block x) (catch e (block y)))
         # try x catch $e y end  ==>  (try (block x) (catch ($ e) (block y)))
+        # try x catch ..; y end ==>  (try (block x) (catch (DotsIdentifier-2) (block y)))
         m = position(ps)
         parse_eq_star(ps)
-        if !(peek_behind(ps).kind in KSet"Identifier var $")
+        if !(peek_behind(ps).kind in KSet"Identifier DotsIdentifier var $")
             # try x catch e+3 y end  ==>  (try (block x) (catch (error (call-i e + 3)) (block y)))
             emit(ps, m, K"error", error="a variable name is expected after `catch`")
         end

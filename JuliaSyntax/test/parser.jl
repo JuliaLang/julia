@@ -146,6 +146,7 @@ tests = [
         "x < y"       => "(call-i x < y)"
         "x .< y"      => "(dotcall-i x < y)"
         "x .<: y"     => "(dotcall-i x <: y)"
+        ":..isa T"    => "(call-i (quote-: (DotsIdentifier-2)) isa T)"
         # A dotted operator directly following a float literal
         "1.1.∈a"      => "(dotcall-i 1.1 ∈ a)"
         ":. == :."    => "(call-i (quote-: .) == (quote-: .))"
@@ -176,6 +177,10 @@ tests = [
         "-1e10..2"   => "(call-i -1.0e10 (DotsIdentifier-2) 2)"
         "0x1p3..2"   => "(call-i 8.0 (DotsIdentifier-2) 2)"
         "a..+b"      => "(call-i a (DotsIdentifier-2) (error-t) (call-pre + b))"
+        # The word operators are ordinary names there
+        "a..isa(b, T)" => "(call-i a (DotsIdentifier-2) (call isa b T))"
+        "a..in"      => "(call-i a (DotsIdentifier-2) in)"
+        "a..where(b)" => "(call-i a (DotsIdentifier-2) (call where b))"
         # `..` may be directly followed by the operand-starting operators `: :: $ '`
         "a..:b"      => "(call-i a (DotsIdentifier-2) (quote-: b))"
         "'a'..'b'"   => "(call-i (char 'a') (DotsIdentifier-2) (char 'b'))"
@@ -795,6 +800,8 @@ tests = [
         "function (x)\n() end" =>  "(function (tuple-p x) (block (tuple-p)))"
         "function (x,y) end"   =>  "(function (tuple-p x y) (block))"
         "function (x,y,) end"  =>  "(function (tuple-p-, x y) (block))"
+        "function (x) ..(x) end" => "(function (tuple-p x) (block (call (DotsIdentifier-2) x)))"
+        "function (x,y) ..(x,y) end" => "(function (tuple-p x y) (block (call (DotsIdentifier-2) x y)))"
         "function (x=1) end"   =>  "(function (tuple-p (= x 1)) (block))"
         "function (;x=1) end"  =>  "(function (tuple-p (parameters (= x 1))) (block))"
         "function (f(x),) end" =>  "(function (tuple-p-, (call f x)) (block))"
@@ -830,7 +837,10 @@ tests = [
         "function f \n\n end" =>  "(function f)"
         "function \$f end"    =>  "(function (\$ f))"
         "function var\".\" end" => "(function (var .))"
+        "function .. end"     =>  "(function (DotsIdentifier-2))"
+        "function ... end"    =>  "(function (error (error (DotsIdentifier-3))) (block))"
         "macro f end"         =>  "(macro f)"
+        "macro .. end"        =>  "(macro (DotsIdentifier-2))"
         # Function argument list
         "function f(x,y) end"    =>  "(function (call f x y) (block))"
         "function f{T}() end"    =>  "(function (call (curly f T)) (block))"
@@ -872,6 +882,7 @@ tests = [
         "try x catch e y end"   =>  "(try (block x) (catch e (block y)))"
         "try x catch \$e y end" =>  "(try (block x) (catch (\$ e) (block y)))"
         "try x catch var\"#\" y end" => "(try (block x) (catch (var #) (block y)))"
+        "try x catch ..; y end" => "(try (block x) (catch (DotsIdentifier-2) (block y)))"
         "try x catch e+3 y end" =>  "(try (block x) (catch (error (call-i e + 3)) (block y)))"
         "try x finally y end"   =>  "(try (block x) (finally (block y)))"
         # v1.8 only

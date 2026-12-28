@@ -119,6 +119,8 @@
                 Expr(:function, :f)
             @test parsestmt("macro f end") ==
                 Expr(:macro, :f)
+            @test parsestmt("function .. end") ==
+                Expr(:function, :..)
 
             # weird cases with extra parens
             @test parsestmt("function (f() where T) end") ==

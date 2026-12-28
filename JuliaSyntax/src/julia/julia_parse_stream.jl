@@ -314,8 +314,10 @@ function bump_dotted(ps, isdot, t, flags=EMPTY_FLAGS; emit_dot_node=false, remap
             # ambiguous and requires a space (the lexer used to glue these into
             # an invalid operator token). The quote/interpolation/char operators
             # `: :: $ '` begin an operand rather than continuing the operator,
-            # so `a..:b`, `a..$b` and `'a'..'b'` are allowed.
-            if is_operator(nt) && !preceding_whitespace(nt) && !(kind(nt) in KSet": :: $ '")
+            # so `a..:b`, `a..$b` and `'a'..'b'` are allowed. The same goes for
+            # word operators, which are ordinary names here: `a..isa(b, T)`.
+            if is_operator(nt) && !is_word_operator(nt) && !preceding_whitespace(nt) &&
+                    !(kind(nt) in KSet": :: $ '")
                 # a..+b  => (call-i a .. (error-t) (call + b))
                 bump_invisible(ps, K"error", TRIVIA_FLAG,
                     error="`..` here is interpreted as a binary operator. A space is required if followed by another operator.")
