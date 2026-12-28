@@ -58,6 +58,7 @@ public:
     void visitGetElementPtrInst(GetElementPtrInst &GEP);
     void visitIntToPtrInst(IntToPtrInst &IPI);
     void visitPtrToIntInst(PtrToIntInst &PII);
+    void visitPtrToAddrInst(PtrToAddrInst &PAI);
     void visitCallInst(CallInst &CI);
 
     void checkStoreInst(Type *VTy, unsigned AS, Value &SI);
@@ -222,8 +223,8 @@ void GCInvariantVerifier::visitCallInst(CallInst &CI) {
     }
 }
 
-/* These next two are caught by the regular verifier on LLVM 5.0+, but we
-   may want to run this on earlier LLVM versions. */
+/* LLVM must not introduce these next three for non-integral pointers, but its
+   regular verifier accepts them. */
 void GCInvariantVerifier::visitIntToPtrInst(IntToPtrInst &IPI) {
     Check(!isSpecialAS(IPI.getAddressSpace()),
           "Illegal inttoptr", &IPI);
@@ -232,6 +233,11 @@ void GCInvariantVerifier::visitIntToPtrInst(IntToPtrInst &IPI) {
 void GCInvariantVerifier::visitPtrToIntInst(PtrToIntInst &PII) {
     Check(!isSpecialAS(PII.getPointerAddressSpace()),
           "Illegal ptrtoint", &PII);
+}
+
+void GCInvariantVerifier::visitPtrToAddrInst(PtrToAddrInst &PAI) {
+    Check(!isSpecialAS(PAI.getPointerAddressSpace()),
+          "Illegal ptrtoaddr", &PAI);
 }
 
 PreservedAnalyses GCInvariantVerifierPass::run(Function &F, FunctionAnalysisManager &AM) {

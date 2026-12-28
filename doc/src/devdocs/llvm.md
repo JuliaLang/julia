@@ -335,7 +335,7 @@ the operation is a noop, the resulting pointer will not be validly storable
 to a GC slot and may thus not be in this address space. If such a pointer
 is required, it should be decayed to addrspace Derived first.
 
-Lastly, we disallow `inttoptr`/`ptrtoint` instructions in these address spaces.
+Lastly, we disallow `inttoptr`/`ptrtoint`/`ptrtoaddr` instructions in these address spaces.
 Having these instructions would mean that some `i64` values are really GC tracked.
 This is problematic, because it breaks that stated requirement that we're able
 to identify GC-relevant pointers. This invariant is accomplished using the LLVM
