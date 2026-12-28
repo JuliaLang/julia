@@ -606,6 +606,13 @@ end
 global active_repl::Any
 global active_repl_backend = nothing
 
+# Whether the top-level statement `stmt` ends in `;`, which asks not to show its value. The
+# parser puts such a statement in a `toplevel` node, and the source of that has the `;`.
+function ends_with_semicolon(stmt::Syntax)
+    source = prov_end(stmt)
+    return head(source) === :toplevel && numchildren(source) > 0 && head(source[end]) === :var";"
+end
+
 function run_fallback_repl(interactive::Bool)
     let input = stdin
         if isa(input, File) || isa(input, IOStream)
@@ -615,7 +622,7 @@ function run_fallback_repl(interactive::Bool)
                 # if we get back a list of statements, eval them sequentially
                 # as if we had parsed them sequentially
                 for stmt in children(ex)
-                    eval_user_input(stderr, stmt, true)
+                    eval_user_input(stderr, stmt, !ends_with_semicolon(stmt))
                 end
             else
                 eval_user_input(stderr, ex, true)
@@ -637,7 +644,9 @@ function run_fallback_repl(interactive::Bool)
                             break
                         end
                     end
-                    eval_user_input(stderr, ex, true)
+                    show_value = !(isa(ex, Syntax) && numchildren(ex) > 0 &&
+                                   ends_with_semicolon(ex[end]))
+                    eval_user_input(stderr, ex, show_value)
                 catch err
                     isa(err, InterruptException) ? print("\n\n") : rethrow()
                 end
