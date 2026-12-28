@@ -333,6 +333,60 @@ end
     end
 end
 
+# `@assume_effects` in the code that a `@generated` function returns (issue #60711)
+@generated generated_override(x) = x <: Integer ?
+    :(Base.@assume_effects :total; rand()) : :(rand())
+@test Compiler.is_foldable_nothrow(Base.infer_effects(generated_override, (Int,)))
+@test !Compiler.is_consistent(Base.infer_effects(generated_override, (Float64,)))
+@test fully_eliminated(() -> (generated_override(1); nothing))
+@test !fully_eliminated(() -> (generated_override(1.0); nothing))
+Base.@assume_effects :nothrow @generated generated_override_both() =
+    :(Base.@assume_effects :effect_free; rand())
+let effects = Base.infer_effects(generated_override_both)
+    @test Compiler.is_nothrow(effects) && Compiler.is_effect_free(effects)
+    @test !Compiler.is_consistent(effects)
+end
+# it applies to calls that lead back to the function, also from other functions
+@generated generated_recur1(x) = quote
+    Base.@assume_effects :terminates_globally
+    x == 0 && return 1
+    0 ≤ x < 20 || error("bad fact")
+    return generated_recur2(x)
+end
+generated_recur2(x) = x * generated_recur1(x-1)
+@test Compiler.is_foldable(Base.infer_effects(x -> generated_recur1(x), (Int,)))
+@test Compiler.is_foldable(Base.infer_effects(x -> generated_recur2(x), (Int,)))
+@test fully_eliminated(() -> generated_recur1(12) + generated_recur2(12))
+# and in semi-concrete evaluation
+@generated generated_recur3(x, n) = quote
+    Base.@assume_effects :terminates_globally
+    n == 0 ? x : x + generated_recur3(1.0, n - 1)
+end
+@test !any(isinvoke(:generated_recur3), get_code(x -> generated_recur3(x, 3), (Float64,)))
+# but if a generator derives a `CodeInfo` from the code of some method, the settings
+# of that method say nothing about the result
+global generated_derived_count::Int = 0
+generated_derived_callee() = 1
+generated_derived_counting_callee() = (global generated_derived_count += 1)
+Base.@assume_effects :total generated_derived_from() = generated_derived_callee()
+const generated_derived_method = only(methods(generated_derived_from))
+function generated_derived_gen(::UInt, ::Method, @nospecialize self)
+    src = Base.uncompressed_ir(generated_derived_method)
+    replace_callee(@nospecialize x) =
+        x === GlobalRef(@__MODULE__, :generated_derived_callee) ?
+            GlobalRef(@__MODULE__, :generated_derived_counting_callee) :
+        x isa Expr ? Expr(x.head, Any[replace_callee(a) for a in x.args]...) : x
+    src.code = Any[replace_callee(x) for x in src.code]
+    return src
+end
+@eval function generated_derived()
+    $(Expr(:meta, :generated, generated_derived_gen))
+    $(Expr(:meta, :generated_only))
+end
+@test !Compiler.is_effect_free(Base.infer_effects(generated_derived))
+(() -> (generated_derived(); nothing))()
+@test generated_derived_count == 1
+
 # control flow backedge should taint `terminates`
 @test Base.infer_effects((Int,)) do n
     for i = 1:n; end

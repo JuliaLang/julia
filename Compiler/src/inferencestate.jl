@@ -431,7 +431,7 @@ mutable struct InferenceState{I<:AbstractInterpreter}
 
         if def isa Method
             nonoverlayed = is_nonoverlayed(def) ? ALWAYS_TRUE :
-                is_effect_overridden(def, :consistent_overlay) ? CONSISTENT_OVERLAY :
+                is_effect_overridden(body_effects_override(mi, src), :consistent_overlay) ? CONSISTENT_OVERLAY :
                 ALWAYS_FALSE
             ipo_effects = Effects(ipo_effects; nonoverlayed)
         end
@@ -1362,19 +1362,43 @@ spec_info(sv::IRInterpretationState) = sv.spec_info
 propagate_inbounds(sv::AbsIntState) = spec_info(sv).propagate_inbounds
 method_for_inference_limit_heuristics(sv::AbsIntState) = spec_info(sv).method_for_inference_limit_heuristics
 
+# The `Base.@assume_effects` settings for the entire body `src` of `mi`. The settings that a
+# `@generated` function returns as part of its code are only in `src`, not in the method.
+# Ignore them if the generator returned a `CodeInfo` instead of an expression: it may have
+# derived that from the code of another method. The settings of that method are then still
+# in `src`, but need not hold for the derived code.
+function body_effects_override(mi::MethodInstance, src::CodeInfo)
+    def = mi.def
+    isa(def, Method) || return decode_effects_override(0x0000)
+    purity = def.purity
+    if has_expr_generator(def)
+        purity |= src.purity
+    end
+    return decode_effects_override(purity)
+end
+body_effects_override(sv::InferenceState) = body_effects_override(sv.linfo, sv.src)
+function body_effects_override(sv::IRInterpretationState)
+    # Settings that are only in the source are not known here, as for those of statements
+    def = sv.mi.def
+    return decode_effects_override(isa(def, Method) ? def.purity : 0x0000)
+end
+
+function has_expr_generator(method::Method)
+    hasgenerator(method) || return false
+    generator = method.generator
+    return isa(generator, Core.GeneratedFunctionStub) ||
+        (isdefinedglobal(Base, :SyntaxGeneratedFunctionStub) &&
+         isa(generator, Base.SyntaxGeneratedFunctionStub))
+end
+
 function is_effect_overridden(sv::AbsIntState, effect::Symbol)
-    if is_effect_overridden(frame_instance(sv), effect)
+    if is_effect_overridden(body_effects_override(sv), effect)
         return true
     elseif is_effect_overridden(decode_statement_effects_override(sv), effect)
         return true
     end
     return false
 end
-function is_effect_overridden(mi::MethodInstance, effect::Symbol)
-    def = mi.def
-    return isa(def, Method) && is_effect_overridden(def, effect)
-end
-is_effect_overridden(method::Method, effect::Symbol) = is_effect_overridden(decode_effects_override(method.purity), effect)
 is_effect_overridden(override::EffectsOverride, effect::Symbol) = getfield(override, effect)
 
 has_conditional(𝕃::AbstractLattice, ::InferenceState) = has_conditional(𝕃)

@@ -543,8 +543,8 @@ end
 # before `finishinfer!(caller)`, which replaces the statement overrides in
 # `caller.src.ssaflags`.
 function cycle_call_effects(callee::InferenceState, caller::InferenceState, pc::Int)
-    effects = effects_for_cycle(callee, callee.linfo.def::Method)
-    if is_effect_overridden(frame_instance(caller), :terminates_globally)
+    effects = effects_for_cycle(callee)
+    if is_effect_overridden(body_effects_override(caller), :terminates_globally)
         effects = Effects(effects; terminates=true)
     end
     effects = adjust_noub_for_inbounds(effects, caller, pc)
@@ -728,9 +728,8 @@ function cycle_fix_limited(@nospecialize(typ), sv::InferenceState, cycleid::Int)
     return typ
 end
 
-function adjust_effects(ipo_effects::Effects, def::Method)
+function adjust_effects(ipo_effects::Effects, override::EffectsOverride)
     # override the analyzed effects using manually annotated effect settings
-    override = decode_effects_override(def.purity)
     if is_effect_overridden(override, :consistent)
         ipo_effects = Effects(ipo_effects; consistent=ALWAYS_TRUE)
     end
@@ -811,13 +810,7 @@ function adjust_effects(sv::InferenceState)
         end
     end
 
-    # override the analyzed effects using manually annotated effect settings
-    def = sv.linfo.def
-    if isa(def, Method)
-        ipo_effects = adjust_effects(ipo_effects, def)
-    end
-
-    return ipo_effects
+    return adjust_effects(ipo_effects, body_effects_override(sv))
 end
 
 function refine_exception_type(@nospecialize(exc_bestguess), ipo_effects::Effects)
@@ -1453,7 +1446,8 @@ function MethodCallResult(::AbstractInterpreter, sv::AbsIntState, method::Method
                           @nospecialize(rt), @nospecialize(exct), effects::Effects,
                           edge::Union{Nothing,CodeInstance}, edgecycle::Bool, edgelimited::Bool,
                           edgerecursed::Bool, call_result::Union{Nothing,InferredCallResult} = nothing;
-                          force_edgecycle::Bool = true, needs_mi_edge::Bool = false)
+                          force_edgecycle::Bool = true, needs_mi_edge::Bool = false,
+                          override::EffectsOverride = decode_effects_override(method.purity))
     if force_edgecycle && edge === nothing && call_result === nothing
         edgecycle = edgelimited = true
     end
@@ -1463,7 +1457,7 @@ function MethodCallResult(::AbstractInterpreter, sv::AbsIntState, method::Method
     if is_effect_overridden(sv, :terminates_globally)
         # this frame is known to terminate
         effects = Effects(effects, terminates=true)
-    elseif is_effect_overridden(method, :terminates_globally)
+    elseif is_effect_overridden(override, :terminates_globally)
         # this edge is known to terminate
         effects = Effects(effects; terminates=true)
     elseif edgecycle
@@ -1536,7 +1530,7 @@ function _schedule_edge_infer_task!(caller::AbsIntState, frame::InferenceState, 
             # Do not expose this frame's provisional CI. The ordinary Method/MI lookup
             # edge is sufficient until the cycle resolves, and an existing published
             # target may still be reused when one was available at scheduling time.
-            effects = effects_for_cycle(frame, method)
+            effects = effects_for_cycle(frame)
             add_cycle_backedge!(caller, frame)
         end
         # Both provisional SCC results and completed tombstones can contribute body
@@ -1554,7 +1548,7 @@ function _schedule_edge_infer_task!(caller::AbsIntState, frame::InferenceState, 
         # by `abstract_call_method` instead of inferring a new cycle from target absence.
         mresult[] = MethodCallResult(interp, caller, method, bestguess, exc_bestguess, effects,
             edge, edgecycle, edgelimited, edgerecursed, call_result;
-            force_edgecycle=false, needs_mi_edge)
+            force_edgecycle=false, needs_mi_edge, override=body_effects_override(frame))
         return true
     end
     push!(caller.tasks, get_infer_result)
@@ -1651,7 +1645,7 @@ function typeinf_edge(interp::AbstractInterpreter, method::Method, @nospecialize
     # return the current knowledge about this cycle
     frame = frame::InferenceState
     update_valid_age!(caller, get_inference_world(interp), frame.valid_worlds)
-    effects = effects_for_cycle(frame, method)
+    effects = effects_for_cycle(frame)
     bestguess = frame.bestguess
     exc_bestguess = refine_exception_type(frame.exc_bestguess, effects)
     add_cycle_backedge!(caller, frame)
@@ -1663,15 +1657,16 @@ function typeinf_edge(interp::AbstractInterpreter, method::Method, @nospecialize
     end
     return Future(MethodCallResult(interp, caller, method, bestguess, exc_bestguess, effects,
         edge, edgecycle, edgelimited, edgerecursed;
-        force_edgecycle=false, needs_mi_edge=edge === nothing))
+        force_edgecycle=false, needs_mi_edge=edge === nothing,
+        override=body_effects_override(frame)))
 end
 
-# The effects of a call into the in-progress `frame` of `method`.
+# The effects of a call into the in-progress `frame`.
 # The `:terminates` effect bit must be conservatively tainted unless recursion cycle has
 # been fully resolved. As for other effects, there's no need to taint them at this moment
 # because they will be tainted as we try to resolve the cycle.
-effects_for_cycle(frame::InferenceState, method::Method) =
-    adjust_effects(Effects(frame.ipo_effects; terminates=false), method)
+effects_for_cycle(frame::InferenceState) =
+    adjust_effects(Effects(frame.ipo_effects; terminates=false), body_effects_override(frame))
 
 function cached_return_type(code::CodeInstance)
     rettype = code.rettype
