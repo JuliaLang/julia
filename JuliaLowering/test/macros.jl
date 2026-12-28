@@ -275,6 +275,25 @@ end
     # hygiene
     run("let eval_result = 0; @eval 1+1; eval_result; end") == 0
 
+    # a struct body containing `@eval` gets no extra fields (issue #65559)
+    run(raw"""
+    struct EvalInStruct{T}
+        val::T
+        is_default::Bool
+        EvalInStruct{T}(val::T, is_default::Bool) where {T} = new{T}(val, is_default)
+        @eval mk_eval_in_struct(t::T) where {T} =
+            $(Expr(:new, :(EvalInStruct{T}), :t, true))
+        @eval EvalMod in_struct_evalmod() = 1
+    end
+    """)
+    Core.@latestworld
+    @test fieldnames(test_mod.EvalInStruct) === (:val, :is_default)
+    @test test_mod.mk_eval_in_struct(3) === test_mod.EvalInStruct{Int}(3, true)
+    @test test_mod.EvalMod.in_struct_evalmod() == 1
+    run("struct OnlyEvalInStruct; @eval nothing; end")
+    Core.@latestworld
+    @test fieldnames(test_mod.OnlyEvalInStruct) === ()
+
     @testset "(AI) single-arg @eval does not over-preserve hygiene" for edition in (JL_OLD_EDITION, JL_NEW_EDITION)
         root = @newmod(root)
         jl_eval(root, raw"""
