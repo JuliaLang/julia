@@ -714,6 +714,22 @@ end
     @test may_refer.(Core.eval(m, :creators)) == (true, false, false, false)
 end
 
+# optimized IR in a module whose code is interpreted
+module InterpretedOpaqueClosures
+    Base.Experimental.@compiler_options compile=min
+end
+let ir = first(only(Base.code_ircode(+, (Int, Int))))
+    ir.argtypes[1] = Tuple{}
+    oc = Core.OpaqueClosure(ir; mod=InterpretedOpaqueClosures)
+    @test oc isa Core.OpaqueClosure{Tuple{Int, Int}, Int}
+    @test oc(40, 2) == 42
+    @test length(code_typed(oc)) == 1
+    # a `ccall` still needs the compiler
+    ir = first(only(Base.code_ircode(x -> @ccall(abs(x::Cint)::Cint), (Cint,))))
+    ir.argtypes[1] = Tuple{}
+    @test Core.OpaqueClosure(ir; mod=InterpretedOpaqueClosures)(Cint(-42)) == 42
+end
+
 # 49659: signature-scoped typevar shouldn't fail in lowering
 @test_throws "must be a tuple type" @opaque ((x::T,y::T) where {T}) -> 123
 

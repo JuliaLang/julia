@@ -1039,13 +1039,16 @@ jl_value_t *jl_code_or_ci_for_interpreter(jl_method_instance_t *mi JL_PROPAGATES
         }
         else {
             jl_code_instance_t *cache = jl_atomic_load_relaxed(&mi->cache);
-            jl_code_instance_t *uninferred = jl_cached_uninferred(cache, world);
-            if (!uninferred) {
-                assert(mi->def.method->generator);
-                src = jl_code_for_staged(mi, world, &uninferred);
+            jl_code_instance_t *ci = cache;
+            // Without a generator, this is an opaque closure constructed from optimized IR, and `cache` has the code.
+            if (mi->def.method->generator) {
+                ci = jl_cached_uninferred(cache, world);
+                if (!ci)
+                    src = jl_code_for_staged(mi, world, &ci);
             }
-            ret = (jl_value_t*)uninferred;
-            src = (jl_code_info_t*)jl_atomic_load_relaxed(&uninferred->inferred);
+            ret = (jl_value_t*)ci;
+            if (ci)
+                src = (jl_code_info_t*)jl_atomic_load_relaxed(&ci->inferred);
         }
     }
     else {
