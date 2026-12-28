@@ -1565,6 +1565,17 @@ end
 
 @test !Base.ismutationfree(Core.SimpleVector)
 
+# the fields of a `NamedTuple` depend on the parameters
+struct NamedTupleField
+    nt::NamedTuple
+end
+for T in (NamedTuple, NamedTuple{(:a,)}, NamedTuple{(:a,),<:Tuple{Any}}, NamedTuple{(:a,),Tuple{Any}}, NamedTupleField)
+    @test !Base.ismutationfree(T)
+    @test !Base.isidentityfree(T)
+end
+@test Base.ismutationfree(@NamedTuple{a::Int})
+@test Base.isidentityfree(@NamedTuple{a::Int})
+
 module TestNames
 
 public publicized

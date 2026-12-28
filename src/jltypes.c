@@ -6001,7 +6001,10 @@ void jl_init_types(void) JL_GC_DISABLED
     jl_datatype_t *ntt = jl_new_datatype(jl_symbol("NamedTuple"), core, jl_any_type, tv,
                                          jl_emptysvec, jl_emptysvec, jl_emptysvec, 0, 0, 0);
     jl_namedtuple_type = (jl_unionall_t*)ntt->name->wrapper;
-    ((jl_datatype_t*)jl_unwrap_unionall((jl_value_t*)jl_namedtuple_type))->layout = NULL;
+    // This was computed for a type without fields, but the fields depend on the parameters
+    jl_datatype_t *ntt_primary = (jl_datatype_t*)jl_unwrap_unionall((jl_value_t*)jl_namedtuple_type);
+    ntt_primary->layout = NULL;
+    ntt_primary->ismutationfree = ntt_primary->isidentityfree = 0;
     jl_namedtuple_typename = ntt->name;
 
     // Variable-sized (see jl_cancel_source_t) - only the fixed fields are exposed to
