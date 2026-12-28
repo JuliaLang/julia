@@ -216,7 +216,11 @@ mutable struct PrecompileJob
     # notified when the job is done, or earlier for a circular dependency or if the run is stopped
     const done::Base.Event
     const packages::RequestedPackages
-    PrecompileJob(packages) = new(JOB_PENDING, 0.0, "", IOBuffer(), Int32(0), false, "", false, "", UInt64(0), nothing, Base.Event(), packages)
+    const keep_old_builds::Threads.Atomic{Bool}  # see `compilecache`; the jobs for the same package and flags share it
+    const replaces::Union{Nothing, PrecompileJob}  # the finished job of an earlier request for the same version
+    PrecompileJob(packages, keep_old_builds=Threads.Atomic{Bool}(false), replaces=nothing) =
+        new(JOB_PENDING, 0.0, "", IOBuffer(), Int32(0), false, "", false, "", UInt64(0), nothing, Base.Event(), packages,
+            keep_old_builds, replaces)
 end
 
 is_pending(j::PrecompileJob)    = j.status == JOB_PENDING
@@ -2859,15 +2863,20 @@ cachefile_candidates(pkg::PkgId, sourcespec::Base.PkgLoadSpec) =
 
 function add_cachefile!(s::PrecompileSession, pkg::PkgId, job::PrecompileJob, cachefile::String)
     @lock s.cache_lock begin
-        job.cachefile = cachefile
-        # the latest one first, since `preresolved_closure` takes that one
-        pushfirst!(filter!(!=(cachefile), job.packages.cachepath_cache[pkg]), cachefile)
+        # The earlier requests for this version have to use this file, too, for their unfinished jobs
+        # and as their result. The file that they had can be deleted.
+        while job !== nothing
+            job.cachefile = cachefile
+            # the latest one first, since `preresolved_closure` takes that one
+            pushfirst!(filter!(!=(cachefile), job.packages.cachepath_cache[pkg]), cachefile)
+            job = job.replaces
+        end
     end
 end
 
 # The cache files of the packages that were requested
-requested_cachefiles(requested_pkgids::Vector{PkgId}, jobs::Dict{PkgConfig, PrecompileJob}) =
-    String[job.cachefile for ((pkg, _), job) in jobs if pkg in requested_pkgids && job.cachefile !== nothing]
+requested_cachefiles(s::PrecompileSession, requested_pkgids::Vector{PkgId}, jobs::Dict{PkgConfig, PrecompileJob}) =
+    @lock s.cache_lock String[job.cachefile for ((pkg, _), job) in jobs if pkg in requested_pkgids && job.cachefile !== nothing]
 
 # Start the `new_jobs` of a request. Its other `jobs` are those of earlier requests that are still running.
 function spawn_precompile_tasks!(s::PrecompileSession, packages::RequestedPackages;
@@ -3018,7 +3027,8 @@ function spawn_precompile_tasks!(s::PrecompileSession, packages::RequestedPackag
                             Base.compilecache(pkg, sourcespec, std_wr, std_wr, !s.ignore_loaded;
                                               flags=flags_, cacheflags, loadable_exts, signal_channel=make_signal_channel(),
                                               pid_channel=pid_ch, report_timing=true,
-                                              preresolved=preresolved_closure(s, packages, pkg))
+                                              preresolved=preresolved_closure(s, packages, pkg),
+                                              job.keep_old_builds)
                         end
                         if ret isa Exception
                             mark_soft_error!(job)
@@ -3173,13 +3183,18 @@ function drain_work_channel!(s::PrecompileSession, work_channel::Channel{Precomp
                 @lock s.print_lock for pkgid in keys(new_dd), config in request.configs
                     pkg_config = (pkgid, config)
                     job = get(s.jobs, pkg_config, nothing)
-                    if job === nothing || (@atomic job.done.set) ||
-                            !is_same_package(job.packages, packages, pkgid, get!(Dict{PkgId, Bool}, known, job.packages))
-                        job = s.jobs[pkg_config] = new_jobs[pkg_config] = PrecompileJob(packages)
-                        push!(s.all_jobs, pkg_config => job)
-                    else
+                    same = job !== nothing &&
+                        is_same_package(job.packages, packages, pkgid, get!(Dict{PkgId, Bool}, known, job.packages))
+                    if same && !(@atomic job.done.set)
                         # the jobs that depend on this one use the cache files that it makes
                         @lock s.cache_lock packages.cachepath_cache[pkgid] = job.packages.cachepath_cache[pkgid]
+                    else
+                        keep_old_builds = job === nothing ? Threads.Atomic{Bool}(false) : job.keep_old_builds
+                        # the cache files of two versions can have the same slot, and other jobs can need either
+                        job === nothing || same || (keep_old_builds[] = true)
+                        job = PrecompileJob(packages, keep_old_builds, same ? job : nothing)
+                        s.jobs[pkg_config] = new_jobs[pkg_config] = job
+                        push!(s.all_jobs, pkg_config => job)
                     end
                     jobs[pkg_config] = job
                 end
@@ -3213,7 +3228,7 @@ function drain_work_channel!(s::PrecompileSession, work_channel::Channel{Precomp
                         # also wait for the jobs of other requests
                         foreach(job -> wait(job.done), values(jobs))
                         put_failures!(s, request, effective_pkgids, jobs) && return
-                        paths = requested_cachefiles(effective_pkgids, jobs)
+                        paths = requested_cachefiles(s, effective_pkgids, jobs)
                         request._from_loading && filter!(p -> checked_now!(s, p), paths)
                         if request._from_loading && (recheck || isempty(paths)) && should_stop(s)
                             # an empty list would make loading take the package from source, and
@@ -3509,7 +3524,7 @@ function report_precompile_results!(s::PrecompileSession, requested_pkgids::Vect
         # otherwise the loader would load the package from source without a cache
         throw(PkgPrecompileError("Precompilation was canceled, so the package was not loaded."))
     end
-    return requested_cachefiles(requested_pkgids, own_jobs)
+    return requested_cachefiles(s, requested_pkgids, own_jobs)
 end
 
 # The actual precompilation implementation (mode-agnostic)

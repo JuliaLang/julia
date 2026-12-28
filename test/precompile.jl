@@ -5098,6 +5098,52 @@ end
     end
 end
 
+# If a package is updated or edited during a run, the earlier and the later request can need different
+# cache files for it, which have the same slot
+@testset "precompilepkgs request after a change of the packages" begin
+    mkdepottempdir() do depot
+        started = joinpath(depot, "started")
+        signal = joinpath(depot, "signal")
+        uuid(i) = "c2600000-0000-0000-0000-00000000000$i"
+        project_path = write_precompile_env(depot, [
+            ("BlockingPkg", uuid(1), String[]),
+            ("EarlyPkg", uuid(2), String[]), # both versions are compiled before BlockingPkg is done
+            ("LatePkg", uuid(3), ["BlockingPkg"]), # only the new version is
+            ("DependentPkg", uuid(4), ["BlockingPkg", "EarlyPkg", "LatePkg"]),
+            ("EditedPkg", uuid(5), String[]), # edited without a new version
+            ("NextPkg", uuid(6), ["EditedPkg"]), # compiled when the job for EditedPkg is done
+            ("LastPkg", uuid(7), ["NextPkg"]), # compiled when the job for NextPkg is done
+            ("SharedJobPkg", uuid(8), ["BlockingPkg", "EditedPkg"])])
+        write_blocking_pkg(depot, "BlockingPkg", String[], started, signal)
+        write_precompile_env(joinpath(depot, "new"), [("EarlyPkg", uuid(2), String[]), ("LatePkg", uuid(3), String[])])
+        manifest = joinpath(project_path, "Manifest.toml")
+        new_manifest = replace(read(manifest, String), "deps = [\"BlockingPkg\"]\n" => "",
+            r"\.\./dev/(EarlyPkg|LatePkg)" => s"../new/dev/\1")
+        with_precompile_env(depot, project_path) do
+            precompile() = @async Base.Precompilation.precompilepkgs(; io=devnull)
+            isprecompiled(name) = Base.isprecompiled(Base.identify_package(name); ignore_loaded=true)
+            Base.require(Main, :EditedPkg) # so that its first cache file is not deleted
+            requests = [precompile()]
+            try
+                wait_until(() -> isfile(started) && has_cachefile(depot, "EarlyPkg") && has_cachefile(depot, "LastPkg") ||
+                    istaskdone(requests[1]))
+                write(manifest, new_manifest)
+                write(joinpath(depot, "dev", "EditedPkg", "src", "EditedPkg.jl"), "module EditedPkg\nedited = true\nend\n")
+                push!(requests, precompile())
+                @test timedwait(() -> all(isprecompiled, ("EarlyPkg", "LatePkg", "NextPkg")), 300) === :ok
+            finally
+                touch(signal)
+            end
+            for t in requests
+                @test all(isfile, fetch(t))
+            end
+            @test all(isprecompiled, ("DependentPkg", "SharedJobPkg"))
+            # only the files of another version are kept
+            @test length(Base.find_all_in_cache_path(Base.identify_package("NextPkg"))) == 1
+        end
+    end
+end
+
 # TypeEq payloads that mention package-image datatypes must be restored as new
 # before restore-side type-cache lookup compares them to cached types.
 @testset "precompile TypeEq references to new datatypes" begin
