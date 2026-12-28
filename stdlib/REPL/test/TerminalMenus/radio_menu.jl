@@ -46,6 +46,31 @@ end
     TerminalMenus.printmenu(buf, radio_menu, 2; init=true)
     @test String(take!(buf)) == "\e[2KI> 2"
 end
+@testset "lines wider than the screen (#39198)" begin
+    # the lines that are drawn on a screen of 12 columns
+    function drawn(menu)
+        str = sprint(context=:displaysize => (24, 12)) do io
+            TerminalMenus.printmenu(io, menu, 1; init=true)
+        end
+        lines = split(str, "\r\n")
+        @test all(startswith("\e[2K"), lines)
+        return chopprefix.(lines, "\e[2K")
+    end
+    @test drawn(RadioMenu(["a"^9, "b"^10, "c"^200]; charset=:ascii)) ==
+        [" > aaaaaaaaa", "   bbbbbbbb…", "   cccccccc…"]
+    # wide characters, tabs and invalid UTF-8
+    @test drawn(RadioMenu(["ハ"^4, "ハ"^5, "a\tb", "abcdef\tb", "\xff"^9, "\xff"^10]; charset=:ascii)) ==
+        [" > ハハハハ", "   ハハハハ…", "   a\tb", "   abcdef…", "   " * "\xff"^9, "   " * "\xff"^8 * "…"]
+    # escape sequences take no space, and are kept after the cut
+    red(text) = "\e[1;31m$text\e(B\e[m"
+    link(text) = "\e]8;;https://julialang.org\e\\$text\e]8;;\e\\"
+    @test drawn(RadioMenu([red("a"^9), red("b"^10), link("c"^9), link("d"^10)]; charset=:ascii)) ==
+        [" > " * red("a"^9), "   " * red("b"^8) * "…", "   " * link("c"^9), "   " * link("d"^8) * "…"]
+    # the header, and the legacy interface
+    @test drawn(MultiSelectMenu(["aaaaa", "bbbbbb"]; charset=:ascii)) ==
+        ["[press: Ent…", " > [ ] aaaaa", "   [ ] bbbb…"]
+    @test drawn(RadioMenu(["a"^9, "b"^10]; warn=false))[2] == "   bbbbbbbb…"
+end
 
 # Test using stdin
 radio_menu = RadioMenu(string.(1:10); charset=:ascii)
