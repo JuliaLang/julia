@@ -91,7 +91,13 @@ end
 
 function showerror(io::IO, e::IOError)
     print(io, "IOError: ", e.msg)
-    if e.code == UV_ENOENT && '~' in e.msg
+    e.code == UV_ENOENT && show_tilde_hint(io, e.msg)
+    nothing
+end
+
+# Explain a "no such file" error if a `~` in the path may be the reason for it.
+function show_tilde_hint(io::IO, msg::String)
+    if '~' in msg
         print(io, "\nMany shells expand '~' to the home directory in unquoted strings. To replicate this behavior, call",
                   " `expanduser` to expand the '~' character to the user’s home directory.")
     end

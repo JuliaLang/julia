@@ -160,6 +160,8 @@ function showerror(io::IO, ex::SystemError)
     else
         print(io, "SystemError (with $extrainfo): $(ex.prefix): ", errstring)
     end
+    ex.errnum == Libc.ENOENT && show_tilde_hint(io, ex.prefix)
+    nothing
 end
 
 showerror(io::IO, ::DivideError) = print(io, "DivideError: integer division error")
