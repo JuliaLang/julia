@@ -775,6 +775,21 @@ let fptr = @cfunction(struct_simd, Struct_SimdT{Int}, ()), T = Type{Type{Int}}
     end
 end
 
+# C code can rely on the alignment of the type for the memory of the result, which can be more than
+# the one of an object. On x86-64, the address of this memory is the first argument.
+mutable struct Struct_SimdM
+    v::NTuple{8,VecElement{Float32}}
+    n::Int
+end
+simd_misalign(p::Ptr{Int}) = (unsafe_store!(p, UInt(p) % 32, 5); nothing) # sets the field `n`
+if Sys.ARCH === :x86_64
+    for T in (Struct_SimdT{Int}, Struct_SimdM)
+        f = @eval @noinline (fptr, pad...) -> ccall(fptr, $T, ()).n
+        fptr = @cfunction(simd_misalign, Cvoid, (Ptr{Int},))
+        @test all(n -> Base.invokelatest(f, fptr, ntuple(identity, n)...) == 0, 0:3)
+    end
+end
+
 let a, a2, x
     a = Struct_Big(424,-5,Int8('Z'))
     a2 = copy(a)
