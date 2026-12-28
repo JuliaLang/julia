@@ -1173,6 +1173,44 @@ end
     @test broadcast(-, T(1):3) == -T(1):-1:-T(3)
     @test broadcast(-, 2, T(1):3) == T(1):-1:-T(1)
 end
+@testset "negating a step of typemin($T)" for T in (Int8, Int16, Int32, Int64, Int128)
+    s = typemin(T)
+    r = T(5):s:s+T(5)
+    @test_throws OverflowError (-r)
+    @test_throws OverflowError (.-r)
+    @test_throws OverflowError (T(0) .- r)
+    @test_throws OverflowError ((T(1)//T(2)) .- r)
+    # The step of the result is a float
+    @test 1.5 .- r == 1.5 .- Vector(r)
+    @test π .- r ≈ π .- Vector(r) # not equal, since the range has more than the `Float64` value of `π`
+    # The elements of the result wrap around, and differ by `typemin` again
+    @test T(7) .- r == T(7) .- Vector(r)
+    @test -(T(0):s:s) == .-(T(0):s:s) == T(0) .- (T(0):s:s) == [T(0), s]
+    # Fewer than two elements don't need the negated step
+    for start in (T(-1), T(0), T(5)), x in (T(0), T(7), s, typemax(T), 1.5)
+        r1 = start:s:start
+        @test -r1 == .-r1 == [-start]
+        @test x .- r1 == [x - start]
+        r0 = start:s:T(6)
+        @test isempty(r0) && isempty(-r0) && isempty(.-r0) && isempty(x .- r0)
+        @test typeof(-r0) === typeof(-r1) && typeof(x .- r0) === typeof(x .- r1)
+    end
+end
+@testset "negating a step of typemin of a smaller type than the elements" begin
+    r = 1000:Int8(-128):0
+    @test_throws OverflowError (-r)
+    @test_throws OverflowError (.-r)
+    @test_throws OverflowError (7 .- r)
+    @test 0.5 .- r == 0.5 .- Vector(r)
+end
+@testset "subtracting a range with an integer step from a float" begin
+    # The negated step doesn't fit into the signed type
+    @test 1.5 .- StepRange(0x00, 0x82, 0x82) == [1.5, -128.5]
+    # A `BigInt` step makes the result a range of `BigFloat`s, as for `.+`
+    r = StepRange(1, big(2), 5)
+    @test eltype(1.5 .- r) === eltype(1.5 .+ r) === BigFloat
+    @test 1.5 .- r == [0.5, -1.5, -3.5]
+end
 @testset "operations between ranges and arrays" for T in (Int, UInt, Int128)
     @test all(([T(1):5;] + (T(5):-1:1)) .=== T(6))
     @test all(((T(5):-1:1) + [T(1):5;]) .=== T(6))
