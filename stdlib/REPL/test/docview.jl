@@ -475,6 +475,49 @@ dango() = "🍡"
     @test startswith(lines[1], "search: dango TestSuggestPublic.dango dingo")
 end
 
+module TestSuggestUnresolved
+    module A
+        export ambiguous_name
+        ambiguous_name(x::Int) = x + 1
+    end
+    module B
+        export ambiguous_name, undefined_export
+        public undefined_public
+        ambiguous_name(x::String) = x
+    end
+    using .A, .B
+    global unassigned_name
+end
+@testset "names that do not resolve are not suggested as they are (#22155, #36633)" begin
+    help_text(s) = string(eval(REPL.helpmode(IOBuffer(), s, TestSuggestUnresolved)))
+    help_lines(s) = map(strip, split(get_help_io(s, TestSuggestUnresolved), '\n'; keepempty=false))
+    suggestions(line, pre) = split(chopprefix(line, pre), r", | or | "; keepempty=false)
+
+    # An ambiguous name is accessible only when it is qualified
+    lines = help_lines("ambiguous_name")
+    qualified = ["A.ambiguous_name", "B.ambiguous_name"]
+    @test issetequal(first(suggestions(lines[1], "search:"), 2), qualified)
+    @test lines[2] == "Couldn't find ambiguous_name"
+    @test issetequal(first(suggestions(lines[3], "Perhaps you meant"), 2), qualified)
+    @test "ambiguous_name" ∉ [suggestions(lines[1], "search:"); suggestions(lines[3], "Perhaps you meant")]
+    @test occursin("ambiguous_name` is ambiguous: two or more modules export", help_text("ambiguous_name"))
+
+    # A name that is exported, public or explicitly imported, but not defined, does not exist
+    @test_warn "undeclared at import time" @eval TestSuggestUnresolved import .B: undefined_public
+    for name in ("undefined_export", "undefined_public")
+        lines = help_lines(name)
+        @test lines[2] == "Couldn't find $name"
+        @test !any(contains(name), [lines[1]; lines[3:end]])
+        @test occursin("$name` does not exist.", help_text(name))
+    end
+
+    # A global that was declared, but not assigned, does exist
+    lines = help_lines("unassigned_name")
+    @test startswith(lines[1], "search: unassigned_name")
+    @test !any(contains("Couldn't find"), lines)
+    @test occursin("unassigned_name` exists, but has not been assigned a value.", help_text("unassigned_name"))
+end
+
 @testset "readme of a module loaded from a bare file" begin
     mktempdir() do dir
         write(joinpath(dir, "BareReadmeMod.jl"), "__precompile__(false); module BareReadmeMod end")

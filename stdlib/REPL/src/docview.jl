@@ -341,9 +341,13 @@ function summarize(binding::Binding, sig)
     else
         println(io, "No documentation found.\n")
         quot = any(isspace, sprint(print, binding)) ? "'" : ""
-        bpart = Base.lookup_binding_partition(Base.tls_world_age(), convert(Core.Binding, GlobalRef(binding.mod, binding.var)))
-        if Base.binding_kind(bpart) === Base.PARTITION_KIND_GUARD
+        kind = Base.binding_kind(binding.mod, binding.var)
+        if kind === Base.PARTITION_KIND_GUARD
             println(io, "Binding ", quot, "`", binding, "`", quot, " does not exist.")
+        elseif kind === Base.PARTITION_KIND_FAILED
+            println(io, "Binding ", quot, "`", binding, "`", quot, " is ambiguous: two or more modules ",
+                    "export different bindings with this name. Try explicitly importing it from a ",
+                    "particular module, or qualifying the name with the module it should come from.")
         else
             println(io, "Binding ", quot, "`", binding, "`", quot, " exists, but has not been assigned a value.")
         end
@@ -468,10 +472,11 @@ end
 # This type is returned from `accessible` and denotes a binding that is accessible within
 # some context. It differs from `Base.Docs.Binding`, which is also used by the REPL, in
 # that it doesn't track the defining module for a symbol unless the symbol is public but
-# not exported, i.e. it's accessible but requires qualification. Using this type rather
-# than `Base.Docs.Binding` simplifies things considerably, partially because REPL searching
-# is based on `String`s, which this type stores, but `Base.Docs.Binding` stores a module
-# and symbol and does not have any notion of the context from which the binding is accessed.
+# not exported, or ambiguous because several modules export it, i.e. it's accessible but
+# requires qualification. Using this type rather than `Base.Docs.Binding` simplifies things
+# considerably, partially because REPL searching is based on `String`s, which this type
+# stores, but `Base.Docs.Binding` stores a module and symbol and does not have any notion of
+# the context from which the binding is accessed.
 struct AccessibleBinding
     source::Union{String,Nothing}
     name::String
@@ -597,7 +602,7 @@ function repl(io::IO, s::Symbol; brief::Bool=true, mod::Module=Main, internal_ac
     quote
         repl_latex($io, $str)
         repl_search($io, $str, $mod)
-        $(if !isdefined(mod, s) && !haskey(keywords, s) && !Base.isoperator(s)
+        $(if !binding_exists(mod, s) && !haskey(keywords, s) && !Base.isoperator(s)
                :(repl_corrections($io, $str, $mod))
           end)
         $(_repl(s, brief, mod, internal_accesses))
@@ -925,13 +930,30 @@ print_correction(word, mod::Module) = print_correction(stdout, word, mod)
 
 moduleusings(mod) = ccall(:jl_module_usings, Any, (Any,), mod)
 
+# Whether the name `s` resolves to a binding in `mod`, which may not have a value yet. This is
+# not the case for a name that was exported or imported but never defined, nor for an
+# ambiguous one.
+function binding_exists(mod::Module, s::Symbol)
+    bpart = Base.lookup_binding_partition(Base.tls_world_age(), GlobalRef(mod, s))
+    kind = Base.binding_kind(bpart)
+    if Base.is_some_explicit_imported(kind)
+        imported = (Base.partition_restriction(bpart)::Core.Binding).globalref
+        return binding_exists(imported.mod, imported.name)
+    end
+    return kind !== Base.PARTITION_KIND_GUARD && kind !== Base.PARTITION_KIND_FAILED
+end
+
 function accessible(mod::Module)
     bindings = Set(AccessibleBinding(s) for s in names(mod; all=true, imported=true)
-                   if !isdeprecated(mod, s))
+                   if !isdeprecated(mod, s) && binding_exists(mod, s))
     for used in moduleusings(mod)
         m = used::Module
-        union!(bindings, (AccessibleBinding(m, s) for s in names(m)
-                          if !isdeprecated(m, s)))
+        for s in names(m)
+            (isdeprecated(m, s) || !binding_exists(m, s)) && continue
+            ambiguous = Base.binding_kind(mod, s) === Base.PARTITION_KIND_FAILED
+            push!(bindings, ambiguous ? AccessibleBinding(String(nameof(m)), String(s)) :
+                                        AccessibleBinding(m, s))
+        end
     end
     union!(bindings, (AccessibleBinding(k) for k in keys(Base.Docs.keywords)))
     filter!(b -> !occursin('#', b.name), bindings)
