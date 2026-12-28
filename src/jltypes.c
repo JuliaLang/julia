@@ -220,6 +220,19 @@ static int may_become_bottom(jl_value_t *v, jl_typeenv_t *env) JL_NOTSAFEPOINT
     return r;
 }
 
+// Can substituting typevars turn `Type{X}` into `Type{Union{}}`? (conservative) For this, `X` has to
+// consist of typevars. An `X` like `Tag{T}` can be invalid for some `T`, but then `Type{X}` is, too.
+static int type_param_may_be_bottom(jl_value_t *X) JL_NOTSAFEPOINT
+{
+    while (jl_is_unionall(X)) // `Union{S,T} where S<:T`
+        X = ((jl_unionall_t*)X)->body;
+    if (jl_is_uniontype(X)) {
+        jl_uniontype_t *u = (jl_uniontype_t*)X;
+        return type_param_may_be_bottom(u->a) && type_param_may_be_bottom(u->b);
+    }
+    return jl_is_typevar(X) || jl_is_intersecttype(X) || jl_is_typeapp(X);
+}
+
 // What `layout_uses_free_typevars` assumes about a type that may turn into `Union{}`, which is
 // laid out unlike it
 typedef enum {
@@ -260,8 +273,8 @@ static int fields_use_free_typevars(jl_svec_t *types, size_t ninit, jl_typeenv_t
 // Does the layout of a field or union member of type `v` depend on the typevars free outside
 // `env`? With `LAYOUT_MAY_BE_UNSET`, the layout is also used where no value of `v` exists, so `v`
 // may also turn into `Union{}`. That is so for a field that `new` leaves unset, a union member,
-// the parameter of a `Type{X}`, and every field of a struct in such a place. It is also so for any
-// field of a primary type, whose layout is also the one of instantiations without values.
+// and every field of a struct in such a place. It is also so for any field of a primary type, whose
+// layout is also the one of instantiations without values.
 static int layout_uses_free_typevars(jl_value_t *v, jl_typeenv_t *env, layout_mode_t mode, layout_seen_t *seen) JL_CANSAFEPOINT
 {
     while (1) {
@@ -343,11 +356,9 @@ static int layout_uses_free_typevars(jl_value_t *v, jl_typeenv_t *env, layout_mo
            v = ((jl_uniontype_t*)v)->b;
         }
         else if (jl_is_some_Type(v)) {
-            if (layout_always_boxed(v, env))
-                return 0;
-            if (mode == LAYOUT_SET)
-                mode = LAYOUT_MAY_BE_UNSET;
-            v = jl_some_Type_T(v);
+            // A `Type{X}` is a reference to a type, whatever the layout of `X` is, except for
+            // `Type{Union{}}`, which needs no space.
+            return !layout_always_boxed(v, env) && type_param_may_be_bottom(jl_some_Type_T(v));
         }
         else if (jl_is_vararg(v)) {
             jl_vararg_t *vm = (jl_vararg_t*)v;
