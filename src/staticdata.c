@@ -849,6 +849,25 @@ JL_DLLEXPORT int jl_image_drops_source(jl_method_t *def, uint32_t ipo_effects)
     return !effects_foldable(ipo_effects);
 }
 
+// An OpaqueClosure refers to native code and to a world of this process, so it cannot be used in
+// another one. It can be stored inline in other objects, where it is unset if `source` is NULL.
+static void check_no_opaque_closure(jl_datatype_t *t, const char *data) JL_CANSAFEPOINT
+{
+    if (t->name == jl_opaque_closure_typename) {
+        if (((jl_opaque_closure_t*)data)->source != NULL)
+            jl_error("OpaqueClosure cannot be serialized");
+        return;
+    }
+    size_t i, nf = jl_datatype_nfields(t);
+    for (i = 0; i < nf; i++) {
+        if (jl_field_isptr(t, i))
+            continue;
+        jl_datatype_t *ft = (jl_datatype_t*)jl_field_type_concrete(t, i);
+        if (jl_is_datatype(ft) && ft->layout->npointers > 0) // not an isbits Union
+            check_no_opaque_closure(ft, data + jl_field_offset(t, i));
+    }
+}
+
 // Anything that requires uniquing or fixing during deserialization needs to be "toplevel"
 // in serialization (i.e., have its own entry in `serialization_order`). Consequently,
 // objects that act as containers for other potentially-"problematic" objects must add such "children"
@@ -1167,7 +1186,9 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
             uint16_t elsz = layout->size;
             size_t i, l = m->length;
             size_t j, np = layout->npointers;
+            size_t lock_size = layout->flags.arrayelem_islocked ? LLT_ALIGN(sizeof(jl_mutex_t), JL_SMALL_BYTE_ALIGNMENT) : 0;
             for (i = 0; i < l; i++) {
+                check_no_opaque_closure((jl_datatype_t*)jl_tparam1(t), data + lock_size);
                 for (j = 0; j < np; j++) {
                     uint32_t ptr = jl_ptr_offset(t, j);
                     jl_value_t *fld = get_replaceable_field(&((jl_value_t**)data)[ptr], 1);
@@ -1226,6 +1247,7 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
             //}
         }
         char *data = (char*)jl_data_ptr(v);
+        check_no_opaque_closure(t, data);
         size_t i, np = layout->npointers;
         size_t fldidx = 1;
         for (i = 0; i < np; i++) {
