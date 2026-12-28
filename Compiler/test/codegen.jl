@@ -2426,6 +2426,115 @@ function hoisted_gc_loaded(c, m, use)
 end
 @test hoisted_gc_loaded(false, Memory{Int}(undef, 1), fill(false, 3)) == -1
 
+# `Expr(:loopinfo)` annotates the innermost loop around it. If the optimizer removes that loop,
+# the annotation must not end up on another one.
+let simd = Expr(:loopinfo, Symbol("julia.simdloop"), nothing),
+    unroll(n) = Expr(:loopinfo, (Symbol("llvm.loop.unroll.count"), n))
+    @eval begin
+        @noinline throw_loopinfo(i) = throw(ArgumentError(string(i)))
+        function loopinfo_inner_for(x, y)
+            s = 0.0
+            for j in 1:length(x)
+                @inbounds s += x[j]
+                for i in 1:1
+                    @inbounds y[i] = 1.0
+                    $simd
+                end
+            end
+            return s
+        end
+        function loopinfo_inner_break(x, y)
+            s = 0.0
+            for j in 1:length(x)
+                @inbounds s += x[j]
+                while true
+                    @inbounds y[1] = 1.0
+                    $simd
+                    break
+                end
+            end
+            return s
+        end
+        function loopinfo_inner_goto(x, y) # both loops start at the same statement
+            s = 0.0
+            j = 0
+            @label outer
+            @label inner
+            @inbounds y[1] = 1.0
+            $simd
+            false && @goto inner
+            (j += 1) > length(x) && return s
+            @inbounds s += x[j]
+            @goto outer
+        end
+        function loopinfo_inner_throw(x, y)
+            s = 0.0
+            flag = isempty(y)
+            for j in 1:length(x)
+                if flag
+                    @simd for i in 1:j
+                        throw_loopinfo(i)
+                    end
+                end
+                @inbounds s += x[j]
+            end
+            return s
+        end
+        function loopinfo_loop_before(x, y)
+            for i in 1:1
+                @inbounds y[i] = 1.0
+                $simd
+            end
+            s = 0.0
+            for j in 1:length(x)
+                @inbounds s += x[j]
+            end
+            return s
+        end
+        @inline function loopinfo_callee(y, n)
+            for i in 1:n
+                @inbounds y[i] = 1.0
+                $simd
+            end
+        end
+        function loopinfo_inlined(x, y)
+            s = 0.0
+            for j in 1:length(x)
+                @inbounds s += x[j]
+                loopinfo_callee(y, 1)
+            end
+            return s
+        end
+        function loopinfo_both(x, y)
+            s = 0.0
+            for j in 1:length(x)
+                $(unroll(3))
+                @inbounds s += x[j]
+                for i in 1:1
+                    @inbounds y[i] = 1.0
+                    $(unroll(5))
+                end
+            end
+            return s
+        end
+    end
+end
+@testset "loopinfo of a removed loop" begin
+    x = repeat([1e16, 1.0, -1e16, 1.0], 100)
+    function matches(r, f)
+        ir = get_llvm(f, Tuple{Vector{Float64}, Vector{Float64}}, true, true, false)
+        return [m.match for m in eachmatch(r, ir)]
+    end
+    for f in (loopinfo_inner_for, loopinfo_inner_break, loopinfo_inner_goto, loopinfo_inner_throw,
+              loopinfo_loop_before, loopinfo_inlined)
+        @test f(x, [0.0]) == 1.0
+        @test isempty(matches(r"br .*!llvm\.loop.*", f))
+    end
+    @test loopinfo_both(x, [0.0]) == 1.0
+    @test length(matches(r"br .*!llvm\.loop.*", loopinfo_both)) == 1
+    @test matches(r"llvm\.loop\.unroll\.count\", i64 \d", loopinfo_both) == ["llvm.loop.unroll.count\", i64 3"]
+end
+
 # MemorySanitizer: Clang checks `noundef` arguments and return values before passing them
 # along, and then doesn't pass their shadow, so our C ABI signatures must mark the same
 # values `noundef` as Clang does.
