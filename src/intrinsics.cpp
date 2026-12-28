@@ -631,6 +631,10 @@ static jl_cgval_t generic_bitcast(jl_codectx_t &ctx, ArrayRef<jl_cgval_t> argv) 
         emit_error(ctx, "bitcast: argument bitsize does not match bitsize of target type");
         return jl_cgval_t();
     }
+    if (!bitcast_addrspaces_valid((jl_value_t*)bt, v.typ)) {
+        emit_error(ctx, "bitcast: invalid conversion to or from a pointer in a GC address space");
+        return jl_cgval_t();
+    }
 
     assert(!v.isghost);
     Value *vx = NULL;

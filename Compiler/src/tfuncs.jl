@@ -170,8 +170,38 @@ end
 # conversion
 # ----------
 
+# The LLVM address space of the pointer type `t`, or -1 if `t` is not a pointer type, or
+# `nothing` if the address space is not known
+function bitcast_addrspace(@nospecialize(t))
+    t <: Ptr && return Int64(0)
+    t <: Core.LLVMPtr || return Int64(-1)
+    as = (unwrap_unionall(t)::DataType).parameters[2]
+    isa(as, TypeVar) && return nothing
+    return isa(as, Union{Int32,Int64}) ? Int64(as) : Int64(-1)
+end
+
+# Whether the address spaces of the primitive types `to` and `from` allow a `bitcast`, or
+# `nothing` if this is not known. A pointer in one of the address spaces of the GC (10 to 13)
+# is not an integer in LLVM, and only a few address space casts are valid for it.
+# Keep this in sync with `bitcast_addrspaces_valid` in src/julia_internal.h.
+function bitcast_addrspaces_valid(@nospecialize(to), @nospecialize(from))
+    (to <: Core.LLVMPtr || from <: Core.LLVMPtr) || return true # fast path
+    to_as, from_as = bitcast_addrspace(to), bitcast_addrspace(from)
+    (to_as === nothing || from_as === nothing) && return nothing
+    to_gc, from_gc = 10 <= to_as <= 13, 10 <= from_as <= 13
+    (to_as == from_as || !(to_gc || from_gc)) && return true
+    return from_as == 0 || (from_as == 10 && (to_as == 11 || to_as == 12))
+end
+
 @nospecs bitcast_tfunc(𝕃::AbstractLattice, t, x) = bitcast_tfunc(widenlattice(𝕃), t, x)
-@nospecs bitcast_tfunc(::JLTypeLattice, t, x) = instanceof_tfunc(t, true)[1]
+@nospecs function bitcast_tfunc(::JLTypeLattice, t, x)
+    ty = instanceof_tfunc(t, true)[1]
+    xty = widenconst(x)
+    if isprimitivetype(ty) && isprimitivetype(xty) && bitcast_addrspaces_valid(ty, xty) === false
+        return Bottom
+    end
+    return ty
+end
 @nospecs conversion_tfunc(𝕃::AbstractLattice, t, x) = conversion_tfunc(widenlattice(𝕃), t, x)
 @nospecs conversion_tfunc(::JLTypeLattice, t, x) = instanceof_tfunc(t, true)[1]
 
@@ -3716,6 +3746,7 @@ function intrinsic_exct(𝕃::AbstractLattice, f::IntrinsicFunction, argtypes::V
         if !(nbits === xnbits || (ty === Bool && xnbits === 8) || (xty === Bool && nbits === 8))
             return ErrorException
         end
+        bitcast_addrspaces_valid(ty, xty) === true || return ErrorException
         return Union{}
     end
 
