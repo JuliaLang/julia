@@ -379,6 +379,28 @@ end
     end
 end
 
+# signatures that share a `TypeVar`, but use it a different number of times
+let T = TypeVar(:T),
+    a = UnionAll(T, Tuple{T, Any, T}),
+    b = UnionAll(T, Tuple{Vararg{T}})
+    @test  args_morespecific(a, b)
+    @test !args_morespecific(b, a)
+end
+let T = TypeVar(:T),
+    c = Tuple{T}, # the same object in both signatures
+    a = UnionAll(T, Tuple{c, Vararg{Ref{T}}}),
+    b = UnionAll(T, Tuple{c, Vararg{Integer}})
+    @test  args_morespecific(a, b)
+    @test !args_morespecific(b, a)
+end
+module SharedTypeVarSpecificity
+    const Alias{R,S,T} = Tuple{Union{R,T}, Ref{T}, Vararg{S}}
+    f(::Alias{Any,Union{}}) = 1 # Tuple{Any, Ref{T}} where T
+    f(::Alias{Union{},Int}) = 2 # Tuple{T, Ref{T}, Vararg{Int}} where T
+end
+@test SharedTypeVarSpecificity.f((1, Ref(1))) == 2
+@test SharedTypeVarSpecificity.f((1, Ref(1.0))) == 1
+
 # requires assertions enabled
 let root = NTuple
     N = root.var
