@@ -1621,6 +1621,56 @@ end
 @test docstrings_equal(@doc(DocsTypevar.g(::Int)), doc"g int")
 @test docstrings_equal(@doc(DocsTypevar.g(::Vector{Int})), doc"g vec")
 
+# issue #51906: type parameters that are not a name
+module I51906
+struct S{K} end
+"symbol b" S{:b}(x) = 1
+"symbol c" S{:c}(x) = 1
+"Int" S{1}(x) = 1
+"UInt8" S{0x01}(x) = 1
+"tuple" S{(1,)}(x) = 1
+"type" S{Vector{Int}}(x) = 1
+"bound" S{<:Integer}(x) = 1
+@eval @doc "interpolated" S{$Float64}(x) = 1
+"two arguments" S{:b}(x, y) = 1
+# a type variable, escaped by a macro
+macro doc_only()
+    T = esc(:T)
+    return :(@doc "escaped" $(esc(:S)){$T}(x::Vector{$T}, y, z))
+end
+@doc_only
+end
+@test docstrings_equal(
+    @doc(I51906.S),
+    doc"""
+    symbol b
+
+    symbol c
+
+    Int
+
+    UInt8
+
+    tuple
+
+    type
+
+    bound
+
+    interpolated
+
+    two arguments
+
+    escaped
+    """
+)
+@test docstrings_equal(@doc(I51906.S{:b}(::Int, ::Int)), doc"two arguments")
+@test docstrings_equal(@doc(I51906.S{(1,)}(::Int, ::Int)), doc"two arguments")
+@test docstrings_equal(@doc(I51906.S{Int}(::Vector{Int}, ::Int, ::Int)), doc"escaped")
+@test docstrings_equal(@doc(Array{Float64, 1}(undef, 3)), @doc(Array))
+@test Docs.signature(:(S{T<:Real, 1}(x::T))) ==
+    :((Union{Tuple{T}, Tuple{var"1"}} where var"1"<:Any) where T<:Real)
+
 # issue #22105
 module I22105
     lineno = @__LINE__
