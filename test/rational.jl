@@ -958,6 +958,12 @@ end
     @test rationalize(Int8, 0.995) == 126//127
     @test rationalize(Int8, -1.1531944694388938) == -128//111
     @test rationalize(Int16, 3e-5) == 1//32767
+
+    # types without `typemax`: `inv(x)` is infinite, or (for `1e-10pi`) `Int` overflows
+    @testset for T in (BigInt, Integer), x in (1e-310, 1f-39, Float16(1.305e-5), 1e-10pi)
+        @test 0 ≤ rationalize(T, x) ≤ 2x
+        @test -2x ≤ rationalize(T, -x; tol=0) ≤ 0
+    end
 end
 
 @testset "Irrational vs Rational{BigInt} comparison (#60769)" begin
