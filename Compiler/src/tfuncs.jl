@@ -2046,7 +2046,7 @@ function apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospe
                 end
             else
                 istype || return false
-                if isa(u.var.ub, TypeVar)
+                if isa(u.var.lb, TypeVar) || isa(u.var.ub, TypeVar)
                     return false
                 end
                 Tub = T
