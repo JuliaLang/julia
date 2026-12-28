@@ -3,7 +3,7 @@
 ### Multidimensional iterators
 module IteratorsMD
     import .Base: eltype, length, size, first, last, in, getindex, setindex!,
-                  min, max, zero, oneunit, isless, eachindex,
+                  min, max, minmax, zero, oneunit, isless, eachindex,
                   convert, show, iterate, promote_rule, to_indices, copy,
                   isassigned, lastindex, firstindex
 
@@ -134,6 +134,8 @@ module IteratorsMD
         CartesianIndex{N}(map(min, index1.I, index2.I))
     @inline max(index1::CartesianIndex{N}, index2::CartesianIndex{N}) where {N} =
         CartesianIndex{N}(map(max, index1.I, index2.I))
+    @inline minmax(index1::CartesianIndex{N}, index2::CartesianIndex{N}) where {N} =
+        (min(index1, index2), max(index1, index2))
 
     @inline (*)(a::Integer, index::CartesianIndex{N}) where {N} = CartesianIndex{N}(map(x->a*x, index.I))
     @inline (*)(index::CartesianIndex, a::Integer) = *(a,index)
