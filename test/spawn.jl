@@ -1109,6 +1109,9 @@ mktempdir() do dir
     end
     @test read(outfile, String) == "tofile\n"
     @test (`$echocmd hi > $devnull`).handle === devnull
+    # `>>` to a stream is the same as `>`
+    run(`$echocmd tobuf >> $buf`)
+    @test String(take!(buf)) == "tobuf\n"
 
     # Interpolated arg in pipe
     word = "interp_arg"
@@ -1290,6 +1293,34 @@ let a = pipeline(`a`, `b`), b = pipeline(`a`, `b`)
     @test pipeline(`a`, stdout="f") != pipeline(`a`, stdout=Base.FileRedirect("f", true))
     @test pipeline(`a`, stdout=`b`) != pipeline(`a`, stderr=`b`)
     @test (`a` & `b`) == (`a` & `b`) != (`a` & `c`)
+end
+
+# `append` applies to files and is ignored for streams and commands (issue #45096)
+@testset "pipeline with append=true and a target that is not a file" begin
+    for target in (stdout, devnull, IOBuffer(), RawFD(1), `b`)
+        @test pipeline(`a`, stdout=target, append=true) == pipeline(`a`, stdout=target)
+        @test pipeline(`a`, stderr=target, append=true) == pipeline(`a`, stderr=target)
+    end
+    for append in (false, true)
+        target = Base.FileRedirect("f", append)
+        @test pipeline(`a`, stdout=target, append=true) == pipeline(`a`, stdout="f", append=true)
+        @test pipeline(`a`, stderr=target, append=true) == pipeline(`a`, stderr="f", append=true)
+    end
+    @test_throws ArgumentError pipeline(`a`, append=true)
+    oe = `$shcmd -c 'echo out; echo err >&2'`
+    mktempdir() do dir
+        log = joinpath(dir, "log")
+        write(log, "old\n")
+        buf = IOBuffer()
+        run(pipeline(oe, stdout=log, stderr=buf, append=true))
+        @test read(log, String) == "old\nout\n"
+        @test String(take!(buf)) == "err\n"
+        run(pipeline(oe, stdout=buf, stderr=log, append=true))
+        @test read(log, String) == "old\nout\nerr\n"
+        @test String(take!(buf)) == "out\n"
+        run(pipeline(oe, stdout=buf, stderr=buf, append=true))
+        @test String(take!(buf)) == "out\nerr\n"
+    end
 end
 
 # Parsing of pipelines and redirections
