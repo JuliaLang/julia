@@ -216,9 +216,8 @@ function promotecache!(interp::AbstractInterpreter, caller::InferenceState)
         # still be demoted here. If a winner appeared during optimization, `ci` may
         # already occur in optimized IR and must be published even if equivalent.
         if result.replacement_ci !== nothing
-            equivalent = find_equivalent_cached_ci(
-                interp, ci, result.valid_worlds)
-            if equivalent === nothing
+            cached = find_invocable_cached_ci(interp, ci, result.valid_worlds)
+            if cached === nothing
                 # The early winner was sufficient to keep this provisional CI out
                 # of optimizer state, but it cannot represent the completed result's
                 # return ABI. Publish the now-complete CI normally.
@@ -226,7 +225,7 @@ function promotecache!(interp::AbstractInterpreter, caller::InferenceState)
                 caller.cache_mode &= ~CACHE_MODE_LOCAL
                 result.replacement_ci = nothing
             else
-                result.replacement_ci = equivalent
+                result.replacement_ci = cached
             end
         end
         if !iszero(caller.cache_mode & CACHE_MODE_GLOBAL)
@@ -333,8 +332,9 @@ function finish_nocycle(interp::AbstractInterpreter, frame::InferenceState{I}, t
     validation_world = get_world_counter()
     time_before = finish!(interp::I, frame, validation_world, time_before)
     promotecache!(interp::I, frame)
-    if (!iszero(frame.cache_mode & (CACHE_MODE_GLOBAL | CACHE_MODE_ROOT)) &&
-            isdefined(frame.result, :ci))
+    if ((!iszero(frame.cache_mode & (CACHE_MODE_GLOBAL | CACHE_MODE_ROOT)) ||
+             frame.result.replacement_ci !== nothing) &&
+            !frame.result.tombstone && isdefined(frame.result, :ci))
         # After validation, under the world_counter_lock, set max_world to typemax(UInt) for all dependencies
         # (recursively). From that point onward the ordinary backedge mechanism is responsible for maintaining
         # validity.
@@ -502,8 +502,9 @@ function finish_cycle(interp::AbstractInterpreter, frames::Vector{AbsIntState{I}
     for frameid = cycleid:length(frames)
         caller = frames[frameid]::InferenceState
         promotecache!(caller.interp::I, caller)
-        if (!iszero(caller.cache_mode & CACHE_MODE_GLOBAL) &&
-                isdefined(caller.result, :ci))
+        if ((!iszero(caller.cache_mode & (CACHE_MODE_GLOBAL | CACHE_MODE_ROOT)) ||
+                 caller.result.replacement_ci !== nothing) &&
+                !caller.result.tombstone && isdefined(caller.result, :ci))
             push!(cis, caller.result.ci)
         end
     end
@@ -1949,47 +1950,75 @@ function find_cached_ci(interp::AbstractInterpreter, cache::InternalCodeCache,
     return nothing
 end
 
-function ci_is_equivalent_winner(candidate::CodeInstance, ci::CodeInstance,
-                                 valid_worlds::WorldRange)
+# Whether `a` and `b` are called with the same signature and return type.
+ci_has_same_abi(a::CodeInstance, b::CodeInstance) =
+    a.def === b.def && isdefined(a, :rettype) && a.rettype === b.rettype
+
+# Whether calls to `ci` in `valid_worlds` can invoke `candidate` instead, once it is
+# compiled. The source of `ci` may not be valid for `candidate`: use
+# `find_equivalent_cached_ci` for that.
+function ci_is_invocable(candidate::CodeInstance, ci::CodeInstance, valid_worlds::WorldRange)
     return (candidate !== ci &&
-        ci_worlds_cover(candidate, valid_worlds) &&
-        candidate.def === ci.def &&
         candidate.owner === ci.owner &&
         isdefined(candidate, :inferred, :acquire) &&
-        isdefined(candidate, :rettype) &&
-        candidate.rettype === ci.rettype)
+        ci_worlds_cover(candidate, valid_worlds) &&
+        ci_has_same_abi(candidate, ci))
 end
 
-function find_equivalent_cached_ci(interp::AbstractInterpreter, cache,
-                                   ci::CodeInstance, valid_worlds::WorldRange)
+function find_invocable_cached_ci(interp::AbstractInterpreter, cache,
+                                  ci::CodeInstance, valid_worlds::WorldRange)
     candidate = get(cache, get_ci_mi(ci), nothing)
     return (candidate isa CodeInstance &&
-        ci_is_equivalent_winner(candidate, ci, valid_worlds)) ? candidate : nothing
+        ci_is_invocable(candidate, ci, valid_worlds)) ? candidate : nothing
 end
 
-function find_equivalent_cached_ci(interp::AbstractInterpreter,
-                                   cache::OverlayCodeCache, ci::CodeInstance,
-                                   valid_worlds::WorldRange)
-    return find_equivalent_cached_ci(
+function find_invocable_cached_ci(interp::AbstractInterpreter,
+                                  cache::OverlayCodeCache, ci::CodeInstance,
+                                  valid_worlds::WorldRange)
+    return find_invocable_cached_ci(
         interp, cache.globalcache, ci, valid_worlds)
 end
 
-function find_equivalent_cached_ci(::AbstractInterpreter,
-                                   ::InternalCodeCache, ci::CodeInstance,
-                                   valid_worlds::WorldRange)
+function find_invocable_cached_ci(::AbstractInterpreter,
+                                  ::InternalCodeCache, ci::CodeInstance,
+                                  valid_worlds::WorldRange)
     candidate = ci_cache_head(get_ci_mi(ci))
     while candidate !== nothing
-        ci_is_equivalent_winner(candidate, ci, valid_worlds) && return candidate
+        ci_is_invocable(candidate, ci, valid_worlds) && return candidate
         candidate = ci_cache_next(candidate)
     end
     return nothing
 end
 
-function find_equivalent_cached_ci(interp::AbstractInterpreter, ci::CodeInstance,
-                                   valid_worlds::WorldRange)
+function find_invocable_cached_ci(interp::AbstractInterpreter, ci::CodeInstance,
+                                  valid_worlds::WorldRange)
     cache = code_cache(interp, valid_worlds)
-    return find_equivalent_cached_ci(interp, cache, ci, valid_worlds)
+    return find_invocable_cached_ci(interp, cache, ci, valid_worlds)
 end
+
+# Find a cached CodeInstance that the source of `ci` can be compiled for: it has the same
+# ABI and is valid in exactly the same worlds.
+# TODO: its edges must also cover those of `ci` (#62021)
+function find_equivalent_cached_ci(::AbstractInterpreter, cache, ci::CodeInstance)
+    candidate = get(cache, get_ci_mi(ci), nothing)
+    candidate isa CodeInstance && candidate !== ci || return nothing
+    equiv = ccall(:jl_is_ci_equiv, Cint, (Any, Any, UInt), ci, candidate, 0) != 0
+    return equiv ? candidate : nothing
+end
+
+function find_equivalent_cached_ci(interp::AbstractInterpreter,
+                                   cache::OverlayCodeCache, ci::CodeInstance)
+    return find_equivalent_cached_ci(interp, cache.globalcache, ci)
+end
+
+function find_equivalent_cached_ci(::AbstractInterpreter,
+                                   ::InternalCodeCache, ci::CodeInstance)
+    candidate = ccall(:jl_get_ci_equiv, Any, (Any, UInt), ci, 0)::CodeInstance
+    return candidate === ci ? nothing : candidate
+end
+
+find_equivalent_cached_ci(interp::AbstractInterpreter, ci::CodeInstance) =
+    find_equivalent_cached_ci(interp, code_cache(interp), ci)
 
 function find_local_cached_ci(interp::AbstractInterpreter, mi::MethodInstance,
                               valid_worlds::WorldRange, source_mode::UInt8)
@@ -2576,9 +2605,7 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
             end
         end
         if iszero(ccall(:jl_mi_cache_has_ci, Cint, (Any, Any), mi, callee))
-            valid_worlds = WorldRange(get_inference_world(workqueue.interp)::UInt)
-            cached = find_equivalent_cached_ci(
-                workqueue.interp, callee, valid_worlds)
+            cached = find_equivalent_cached_ci(workqueue.interp, callee)
             if cached === nothing
                 # make sure callee is cached, as required by jl_add_codeinsts_to_jit
                 code_cache(workqueue.interp)[mi] = callee
@@ -2712,8 +2739,7 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
                                 trim, external_linkage)
                 # try to reuse an existing CodeInstance from before to avoid making duplicates in the cache
                 if iszero(ccall(:jl_mi_cache_has_ci, Cint, (Any, Any), mi, callee))
-                    cached = find_equivalent_cached_ci(
-                        interp, callee, WorldRange(world))
+                    cached = find_equivalent_cached_ci(interp, callee)
                     if cached === nothing
                         code_cache(interp)[mi] = callee
                     else
