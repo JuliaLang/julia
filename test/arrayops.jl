@@ -1527,6 +1527,32 @@ end
     @test @views mightalias(B[1:2], A[1:2])
     @test @views !mightalias(B[1:end÷2], A[end÷2+1:end])
 
+    # Ranges whose intersection can't be computed in their own type
+    for (r, s, alias) in (
+            (Int8(23):Int8(3):Int8(38), Int8(1):Int8(5):Int8(26), true),
+            (Int8(24):Int8(3):Int8(39), Int8(1):Int8(5):Int8(26), false),
+            (0x03:0x03:0x06, 0x01:0x02:0x03, true),
+            (0x02:0x03:0x05, 0x01:0x02:0x03, false),
+            (UInt(6):UInt(7), 3:3:6, true),
+            (UInt(6):UInt(7), 5:3:8, false),
+            # The least common multiple of the steps doesn't fit in the type of the steps
+            (1:Int8(100):901, 1:Int8(99):892, true),
+            (1:Int8(100):1001, 1:Int8(90):901, true),
+            (1:Int8(100):901, 2:Int8(90):812, false),
+            # A step that can't be negated
+            (1:Int8(33):232, 1000:Int8(-128):1, true),
+            (2:Int8(33):233, 1000:Int8(-128):1, false))
+        for (dest, src) in ((r, s), (s, r))
+            D = collect(1:1001)
+            @test mightalias(view(D, dest), view(D, src)) == alias
+            @test copyto!(view(D, dest), view(D, src)) == src
+        end
+    end
+    # A step that doesn't fit in an `Int`
+    r = 0x03:typemax(UInt):0x03
+    @test @views mightalias(A[r, 1:2], A[1:2:5, 1:2])
+    @test @views !mightalias(A[r, 1:2], A[2:2:4, 1:2])
+
     C = trues(5,4)
     @test mightalias(C, reshape(C,10,2))
     b = BitVector([1, 0, 0, 0])
