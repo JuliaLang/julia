@@ -4356,12 +4356,13 @@ static Value *emit_bits_compare(jl_codectx_t &ctx, const jl_cgval_t &arg1, const
         Value *varg2 = emit_unbox(ctx, at, arg2);
         for (size_t i = 0, l = jl_svec_len(types); i < l; i++) {
             jl_value_t *fldty = jl_svecref(types, i);
+            Type *fldT = julia_type_to_llvm(ctx, fldty);
             Value *subAns, *fld1, *fld2;
             fld1 = ctx.builder.CreateExtractElement(varg1, ConstantInt::get(getInt32Ty(ctx.builder.getContext()), i)),
             fld2 = ctx.builder.CreateExtractElement(varg2, ConstantInt::get(getInt32Ty(ctx.builder.getContext()), i)),
             subAns = emit_bits_compare(ctx,
-                    mark_julia_type(ctx, fld1, false, fldty),
-                    mark_julia_type(ctx, fld2, false, fldty));
+                    mark_julia_type(ctx, trunc_struct_helper(ctx, fld1, fldT), false, fldty),
+                    mark_julia_type(ctx, trunc_struct_helper(ctx, fld2, fldT), false, fldty));
             answer = ctx.builder.CreateAnd(answer, subAns);
         }
         return answer;
@@ -4993,7 +4994,7 @@ static bool emit_builtin_call(jl_codectx_t &ctx, jl_cgval_t *ret, jl_value_t *f,
         if (jl_is_some_Type(ta.typ) && !jl_has_free_typevars(ta.typ) &&
             jl_is_some_Type(tb.typ) && !jl_has_free_typevars(tb.typ)) {
             int issub = jl_subtype(jl_some_Type_T(ta.typ), jl_some_Type_T(tb.typ));
-            *ret = mark_julia_type(ctx, ConstantInt::get(getInt8Ty(ctx.builder.getContext()), issub), false, jl_bool_type);
+            *ret = mark_julia_type(ctx, ConstantInt::get(getInt1Ty(ctx.builder.getContext()), issub), false, jl_bool_type);
             return true;
         }
     }
@@ -5998,7 +5999,7 @@ isdefined_unknown_idx:
             Value *vidx = emit_unbox(ctx, ctx.types().T_size, fld);
             vidx = ctx.builder.CreateSub(vidx, ConstantInt::get(ctx.types().T_size, 1));
             Value *isd = ctx.builder.CreateCall(prepare_call(jlfieldisdefinedchecked_func), { boxed(ctx, obj), vidx });
-            isd = ctx.builder.CreateTrunc(isd, getInt8Ty(ctx.builder.getContext()));
+            isd = ctx.builder.CreateTrunc(isd, getInt1Ty(ctx.builder.getContext()));
             *ret = mark_julia_type(ctx, isd, false, jl_bool_type);
             return true;
         }

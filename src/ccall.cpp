@@ -1044,19 +1044,22 @@ static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nar
             JL_GC_POP();
             return jl_cgval_t();
         }
-        argtypes.push_back(t);
+        // for compatibility, a `Bool` is an `i8` in the signature
+        Type *argt = toboxed ? t : _julia_type_to_llvm(&ctx.emission_context, ctx.builder.getContext(), tti, nullptr, false, /*i8_bool*/true);
+        argtypes.push_back(argt);
         jl_value_t *argi = args[4 + i];
         jl_cgval_t arg = emit_expr(ctx, argi);
 
         Value *v = julia_to_native(ctx, t, toboxed, tti, NULL, arg, false, i);
         bool issigned = jl_signed_type && jl_subtype(tti, (jl_value_t*)jl_signed_type);
-        argvals[i] = llvm_type_rewrite(ctx, v, t, issigned);
+        argvals[i] = zext_struct_helper(ctx, llvm_type_rewrite(ctx, v, t, issigned), argt);
     }
 
     // Determine return type
     jl_value_t *rtt = rt;
     bool retboxed;
-    Type *rettype = julia_type_to_llvm(ctx, rtt, &retboxed);
+    Type *jlrettype = julia_type_to_llvm(ctx, rtt, &retboxed);
+    Type *rettype = _julia_type_to_llvm(&ctx.emission_context, ctx.builder.getContext(), rtt, nullptr, false, /*i8_bool*/true);
 
     // Make sure to find a unique name
     std::string ir_name;
@@ -1341,7 +1344,7 @@ static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nar
         return jl_cgval_t();
     }
 
-    return mark_julia_type(ctx, inst, retboxed, rtt);
+    return mark_julia_type(ctx, trunc_struct_helper(ctx, inst, jlrettype), retboxed, rtt);
 }
 
 // --- code generator for ccall itself ---
@@ -1453,6 +1456,12 @@ public:
             const jl_cgval_t *cancel_guard) const JL_CANSAFEPOINT; // NULL, or (fn, state)
 
 private:
+// C uses all 8 bits of a `Bool` in a register
+Type *c_register_type(jl_value_t *jt, Type *t) const
+{
+    return !llvmcall && is_bool_type(jt) ? getInt8Ty(t->getContext()) : t;
+}
+
 std::string generate_func_sig() JL_CANSAFEPOINT
 {
     assert(rt && !jl_is_abstract_ref_type(rt));
@@ -1490,7 +1499,7 @@ std::string generate_func_sig() JL_CANSAFEPOINT
         else {
             prt = abi->preferred_llvm_type((jl_datatype_t*)rt, true, LLVMCtx);
             if (prt == NULL)
-                prt = lrt;
+                prt = c_register_type(rt, lrt);
         }
     }
 
@@ -1506,7 +1515,7 @@ std::string generate_func_sig() JL_CANSAFEPOINT
             isboxed = false;
         }
         else if (llvmcall && jl_is_llvmpointer_type(tti)) {
-            t = bitstype_to_llvm(tti, LLVMCtx, true);
+            t = bitstype_to_llvm(tti, LLVMCtx);
             tti = (jl_value_t*)jl_voidpointer_type;
             isboxed = false;
         }
@@ -1538,7 +1547,7 @@ std::string generate_func_sig() JL_CANSAFEPOINT
         else {
             pat = abi->preferred_llvm_type((jl_datatype_t*)tti, false, LLVMCtx);
             if (pat == NULL)
-                pat = t;
+                pat = c_register_type(tti, t);
         }
 
         bool promoted = false;

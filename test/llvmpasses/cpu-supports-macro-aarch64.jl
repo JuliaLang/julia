@@ -11,7 +11,7 @@ include(joinpath("..", "testhelpers", "llvmpasses.jl"))
 # CHECK-LABEL: @julia_query_neon
 # CHECK-NOT: julia.cpu.supports
 # CHECK-NOT: jl_cpu_supports
-# CHECK: ret i8 {{[01]}}
+# CHECK: ret i1 {{(true|false)}}
 query_neon() = Base.@cpu_supports aarch64 neon
 emit(query_neon)
 
@@ -19,7 +19,7 @@ emit(query_neon)
 # CHECK-LABEL: @julia_query_multi
 # CHECK-NOT: julia.cpu.supports
 # CHECK-NOT: jl_cpu_supports
-# CHECK: ret i8 {{[01]}}
+# CHECK: ret i1 {{(true|false)}}
 query_multi() = Base.@cpu_supports aarch64 neon "fp-armv8"
 emit(query_multi)
 
@@ -27,7 +27,7 @@ emit(query_multi)
 # CHECK-LABEL: @julia_query_sve_bitperm
 # CHECK-NOT: julia.cpu.supports
 # CHECK-NOT: jl_cpu_supports
-# CHECK: ret i8 {{[01]}}
+# CHECK: ret i1 {{(true|false)}}
 query_sve_bitperm() = Base.@cpu_supports aarch64 "sve-bitperm"
 emit(query_sve_bitperm)
 
@@ -35,7 +35,7 @@ emit(query_sve_bitperm)
 # CHECK-LABEL: @julia_query_a78
 # CHECK-NOT: julia.cpu.supports
 # CHECK-NOT: jl_cpu_supports
-# CHECK: ret i8 {{[01]}}
+# CHECK: ret i1 {{(true|false)}}
 query_a78() = Base.@cpu_supports aarch64 "cortex-a78"
 emit(query_a78)
 
@@ -43,7 +43,7 @@ emit(query_a78)
 # CHECK-LABEL: @julia_query_crossarch
 # CHECK-NOT: julia.cpu.supports
 # CHECK-NOT: jl_cpu_supports
-# CHECK: ret i8 0
+# CHECK: ret i1 false
 query_crossarch() = Base.@cpu_supports x86_64 avx2
 emit(query_crossarch)
 

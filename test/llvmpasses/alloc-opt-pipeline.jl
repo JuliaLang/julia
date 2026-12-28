@@ -19,5 +19,5 @@ end
 # CHECK: top:
 # CHECK-NOT: @jl_gc_small_alloc
 # CHECK: extractelement
-# CHECK: ret i8
+# CHECK: ret i1
 emit(haszerolayout, NTuple{32,VecElement{UInt8}})
