@@ -6863,7 +6863,10 @@ static jl_cgval_t emit_call(jl_codectx_t &ctx, jl_expr_t *ex, jl_value_t *rt, bo
     // have non-standard (aka invalid) evaluation semantics, so we must handle these first
     if (f.constant && jl_is_intrinsic(f.constant)) {
         JL_I::intrinsic fi = (intrinsic)*(uint32_t*)jl_data_ptr(f.constant);
-        return emit_intrinsic(ctx, fi, args, nargs - 1);
+        unsigned expected_nargs = jl_intrinsic_nargs((int)fi);
+        // with a wrong number of arguments, call `jl_f_intrinsic_call` below, which throws
+        if (fi == JL_I::cglobal || !expected_nargs || expected_nargs == nargs - 1)
+            return emit_intrinsic(ctx, fi, args, nargs - 1);
     }
 
     size_t n_generic_args = nargs;
