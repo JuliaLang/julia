@@ -1,4 +1,4 @@
-DELIMITEDFILES_BRANCH = main
-DELIMITEDFILES_SHA1 = 9614b48b2450e766cc25cc20dc14c51276d3a373
-DELIMITEDFILES_GIT_URL := https://github.com/JuliaData/DelimitedFiles.jl.git
-DELIMITEDFILES_TAR_URL = https://api.github.com/repos/JuliaData/DelimitedFiles.jl/tarball/$1
+DELIMITEDFILES_BRANCH = next
+DELIMITEDFILES_SHA1 = e6262abc5853dd73f40aad3be645af3aa44c96d8
+DELIMITEDFILES_GIT_URL := https://github.com/KenoAIStaging/DelimitedFiles.jl.git
+DELIMITEDFILES_TAR_URL = https://api.github.com/repos/KenoAIStaging/DelimitedFiles.jl/tarball/$1

@@ -1,4 +1,4 @@
-LINEARALGEBRA_BRANCH = master
-LINEARALGEBRA_SHA1 = 499d6d69fc6af93a5b53a383eadc5214ccaba070
-LINEARALGEBRA_GIT_URL := https://github.com/JuliaLang/LinearAlgebra.jl.git
-LINEARALGEBRA_TAR_URL = https://api.github.com/repos/JuliaLang/LinearAlgebra.jl/tarball/$1
+LINEARALGEBRA_BRANCH = next
+LINEARALGEBRA_SHA1 = 00f83318b50dd6335ee481f8e4323f0184b5abf4
+LINEARALGEBRA_GIT_URL := https://github.com/KenoAIStaging/LinearAlgebra.jl.git
+LINEARALGEBRA_TAR_URL = https://api.github.com/repos/KenoAIStaging/LinearAlgebra.jl/tarball/$1
