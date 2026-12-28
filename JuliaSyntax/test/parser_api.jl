@@ -169,6 +169,46 @@ end
             @(a)
             #└─┘ ── parenthesizing macro names is unnecessary"""
     end
+
+    # Test that the start of an unclosed block is shown (JuliaLang/julia#52674)
+    try
+        parseall(SyntaxNode, """
+            function f()
+              if x
+              endif
+            end
+
+            g() = 1
+            """, filename="somefile.jl", first_line=11)
+        @assert false "error should be thrown"
+    catch exc
+        @test exc isa JuliaSyntax.ParseError
+        @test sprint(showerror, exc) == """
+            ParseError:
+            # Error @ somefile.jl:17:1
+            g() = 1
+            └ ── Expected `end`
+            # Note @ somefile.jl:11:1
+            function f()
+            └──────┘ ── to close this block"""
+    end
+
+    try
+        # Test that the note of a later error is not shown with the first error
+        parseall(SyntaxNode, """
+            function f()
+              x -- y
+            """, filename="somefile.jl")
+        @assert false "error should be thrown"
+    catch exc
+        @test exc isa JuliaSyntax.ParseError
+        @test sprint(showerror, exc) == """
+            ParseError:
+            # Error @ somefile.jl:2:5
+            function f()
+              x -- y
+            #   └┘ ── invalid operator"""
+    end
 end
 
 tokensplit(str; kws...) = [kind(tok) => untokenize(tok, str) for tok in tokenize(str; kws...)]

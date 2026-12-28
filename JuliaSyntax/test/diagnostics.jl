@@ -116,11 +116,14 @@ end
     @test diagnostic("global const x") ==
         Diagnostic(1, 14, :error, "expected assignment after `const`")
 
-    @test diagnostic("(for i=1; println())") ==
+    @test diagnostic("(for i=1; println())", allow_multiple=true) == [
         Diagnostic(20, 19, :error, "Expected `end`")
+        Diagnostic(2, 4, :note, "to close this block")
+    ]
     @test diagnostic("(try i=1; println())", allow_multiple=true) == [
         Diagnostic(2, 19, :error, "try without catch or finally")
         Diagnostic(20, 19, :error, "Expected `end`")
+        Diagnostic(2, 4, :note, "to close this block")
     ]
 
     let msg = "invalid iteration spec: destructuring requires parentheses, as in `(x, y) in iter`"
@@ -179,6 +182,52 @@ end
     @test diagnostic("a[1, x.begin\nx.end]") == Diagnostic(13, 12, :error, "Expected `]` or `,`")
     @test diagnostic("a[f(begin ), 1\nend]") == Diagnostic(15, 14, :error, "Expected `]` or `,`")
     @test diagnostic("a[1, begin ") == Diagnostic(11, 10, :error, "Expected `]` or `,`")
+end
+
+@testset "missing `end`" begin
+    # The note points to the keyword which starts the innermost unclosed block
+    @testset "$keyword" for (before, keyword, after) in [
+            ("x = ",   "begin",      "\n a"),
+            ("",       "quote",      "\n a"),
+            ("",       "while",      " x\n a"),
+            ("",       "for",        " x in y\n a"),
+            ("",       "let",        " x = 1\n a"),
+            ("",       "if",         " x\n a"),
+            ("",       "if",         " x\n a\nelseif y\n b\nelse\n c"),
+            ("",       "function",   " f()\n a"),
+            ("",       "macro",      " m()\n a"),
+            ("",       "abstract",   " type A"),
+            ("",       "primitive",  " type A 8"),
+            ("",       "struct",     " A\n a"),
+            ("",       "mutable",    " struct A\n a"),
+            ("",       "typegroup",  "\n struct A end"),
+            ("",       "module",     " A\n a"),
+            ("",       "baremodule", " A\n a"),
+            ("",       "try",        "\n a\ncatch\n b"),
+            ("f(x)  ", "do",         " y\n a"),
+        ]
+        block = before * keyword * after * "\n"
+        for outer in ("", "function g()\n")
+            str = outer * block
+            i = ncodeunits(outer * before) + 1
+            n = ncodeunits(str)
+            @test diagnostic(str, allow_multiple=true, version=v"1.14")[1:2] == [
+                Diagnostic(n+1, n, :error, "Expected `end`")
+                Diagnostic(i, i + ncodeunits(keyword) - 1, :note, "to close this block")
+            ]
+        end
+        @test diagnostic(block * "end", allow_multiple=true, version=v"1.14") == []
+    end
+    # An unexpected token is not a missing `end`
+    @test diagnostic("begin\n a b\nend") == Diagnostic(9, 8, :error, "Expected `end`")
+    @test diagnostic("if x\n a b\nelse\nend", only_first=true) ==
+        Diagnostic(9, 8, :error, "Expected `end`")
+    # Notes stay with their error when sorting by position
+    @test diagnostic("begin\n a.[x]\n", allow_multiple=true) == [
+        Diagnostic(8, 12, :error, "brackets are not allowed after `.`")
+        Diagnostic(14, 13, :error, "Expected `end`")
+        Diagnostic(1, 5, :note, "to close this block")
+    ]
 end
 
 @testset "parser warnings" begin

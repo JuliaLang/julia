@@ -147,8 +147,11 @@ end
 # closing tokens.
 #
 # If `error` is set, it replaces the default "Expected ..." message.
+#
+# If `opener`, the token which starts the block, is given, a note points to it when
+# the closing token is missing: this is often noticed only at the end of the file.
 function bump_closing_token(ps, closing_kind, alternative_closer_hint=nothing;
-                            error=nothing)
+                            error=nothing, opener=nothing)
     # todo: Refactor with recover() ?
     if peek(ps) == closing_kind
         bump_trivia(ps)
@@ -172,6 +175,10 @@ function bump_closing_token(ps, closing_kind, alternative_closer_hint=nothing;
             break
         end
         bump(ps)
+    end
+    if !isnothing(opener) && position(ps) == mark
+        # No note if tokens were skipped: the first of them is the likely mistake.
+        emit_diagnostic(ps, byte_range(opener), note="to close this block")
     end
     # mark as trivia => ignore in AST.
     emit(ps, mark, K"error", TRIVIA_FLAG)
@@ -1971,7 +1978,8 @@ end
 # flisp: parse-resword
 function parse_resword(ps::ParseState)
     bump_trivia(ps, skip_newlines=true)
-    word = peek(ps)
+    opener = peek_full_token(ps)
+    word = kind(opener)
     v_1_14_break_cont_ret = ps.stream.version >= (1,14)
     if v_1_14_break_cont_ret && (word == K"break" || word == K"continue" || word == K"return")
         # "Non-delimited" reserved words don't have an `end` delimiter and
@@ -1992,7 +2000,7 @@ function parse_resword(ps::ParseState)
         # begin\na\nb\nend  ==>  (block a b)
         bump(ps, TRIVIA_FLAG)
         parse_block_inner(ps, parse_docstring)
-        bump_closing_token(ps, K"end")
+        bump_closing_token(ps, K"end"; opener)
         emit(ps, mark, K"block")
         if word == K"quote"
             # quote end       ==>  (quote (block))
@@ -2005,7 +2013,7 @@ function parse_resword(ps::ParseState)
         bump(ps, TRIVIA_FLAG)
         parse_cond(ps)
         parse_block(ps)
-        bump_closing_token(ps, K"end")
+        bump_closing_token(ps, K"end"; opener)
         emit(ps, mark, K"while")
     elseif word == K"for"
         # for x in xs end  ==>  (for (iteration (in x xs)) (block))
@@ -2013,7 +2021,7 @@ function parse_resword(ps::ParseState)
         bump(ps, TRIVIA_FLAG)
         parse_iteration_specs(ps)
         parse_block(ps)
-        bump_closing_token(ps, K"end")
+        bump_closing_token(ps, K"end"; opener)
         emit(ps, mark, K"for")
     elseif word == K"let"
         bump(ps, TRIVIA_FLAG)
@@ -2043,7 +2051,7 @@ function parse_resword(ps::ParseState)
         end
         # let\na\nb\nend    ==>  (let (block) (block a b))
         parse_block(ps)
-        bump_closing_token(ps, K"end")
+        bump_closing_token(ps, K"end"; opener)
         emit(ps, mark, K"let")
     elseif word == K"if"
         parse_if_elseif(ps)
@@ -2096,7 +2104,7 @@ function parse_resword(ps::ParseState)
             # function f() \n a \n b end  ==> (function (call f) (block a b))
             # function f() end            ==> (function (call f) (block))
             parse_block(ps)
-            bump_closing_token(ps, K"end")
+            bump_closing_token(ps, K"end"; opener)
             emit(ps, mark, word)
         else
             # Function/macro definition with no methods
@@ -2122,7 +2130,7 @@ function parse_resword(ps::ParseState)
         bump(ps, TRIVIA_FLAG)
         parse_subtype_spec(ps)
         bump_semicolon_trivia(ps)
-        bump_closing_token(ps, K"end")
+        bump_closing_token(ps, K"end"; opener)
         emit(ps, mark, K"abstract")
     elseif word in KSet"struct mutable"
         # struct A <: B \n a::X \n end  ==>  (struct (<: A B) (block (::-i a X)))
@@ -2140,7 +2148,7 @@ function parse_resword(ps::ParseState)
         bump(ps, TRIVIA_FLAG)
         parse_subtype_spec(ps)
         parse_block(ps, ps1->parse_docstring(ps1, parse_struct_field))
-        bump_closing_token(ps, K"end")
+        bump_closing_token(ps, K"end"; opener)
         emit(ps, mark, K"struct", is_mut ? MUTABLE_FLAG : EMPTY_FLAGS)
     elseif word == K"primitive"
         # primitive type A 32 end             ==> (primitive A 32)
@@ -2155,14 +2163,14 @@ function parse_resword(ps::ParseState)
             parse_cond(ps)
         end
         bump_semicolon_trivia(ps)
-        bump_closing_token(ps, K"end")
+        bump_closing_token(ps, K"end"; opener)
         emit(ps, mark, K"primitive")
     elseif word == K"typegroup"
         # Grouped type definitions (mutually recursive)
         # typegroup struct A ... end end  ==> (typegroup (block ...))
         bump(ps, TRIVIA_FLAG)
         parse_block(ps, parse_docstring)
-        bump_closing_token(ps, K"end")
+        bump_closing_token(ps, K"end"; opener)
         emit(ps, mark, K"typegroup")
         min_supported_version(v"1.14", ps, mark, "typegroup")
     elseif word == K"try"
@@ -2250,7 +2258,7 @@ function parse_resword(ps::ParseState)
         # module A \n a \n b \n end  ==>  (module A (block a b))
         # module A \n "x"\na \n end  ==>  (module A (block (doc (string "x") a)))
         parse_block(ps, parse_public)
-        bump_closing_token(ps, K"end")
+        bump_closing_token(ps, K"end"; opener)
         emit(ps, mark, K"module",
              word == K"baremodule" ? BARE_MODULE_FLAG : EMPTY_FLAGS)
     elseif word in KSet"export public"
@@ -2277,7 +2285,8 @@ end
 # if a xx elseif b yy else zz end   ==>  (if a (block xx) (elseif b (block yy) (block zz)))
 function parse_if_elseif(ps, is_elseif=false, is_elseif_whitespace_err=false)
     mark = position(ps)
-    word = peek(ps)
+    opener = peek_full_token(ps)
+    word = kind(opener)
     if is_elseif_whitespace_err
         # Only get here on recovery from error case - pretend we're parsing elseif.
         word = K"elseif"
@@ -2316,7 +2325,7 @@ function parse_if_elseif(ps, is_elseif=false, is_elseif_whitespace_err=false)
         end
     end
     if !is_elseif
-        bump_closing_token(ps, K"end")
+        bump_closing_token(ps, K"end"; opener)
     end
     emit(ps, mark, word)
 end
@@ -2517,6 +2526,7 @@ end
 # flisp: embedded in parse_resword
 function parse_try(ps)
     mark = position(ps)
+    opener = peek_full_token(ps)
     bump(ps, TRIVIA_FLAG)
     parse_block(ps)
     has_catch = false
@@ -2566,7 +2576,7 @@ function parse_try(ps)
         # try x end  ==>  (try (block x) (error-t))
         bump_invisible(ps, K"error", TRIVIA_FLAG)
     end
-    bump_closing_token(ps, K"end")
+    bump_closing_token(ps, K"end"; opener)
     emit(ps, mark, K"try")
     if missing_recovery
         emit_diagnostic(ps, mark, error="try without catch or finally")
@@ -2600,6 +2610,7 @@ end
 # flisp: parse-do
 function parse_do(ps::ParseState)
     mark = position(ps)
+    opener = peek_full_token(ps)
     bump(ps, TRIVIA_FLAG) # do
     ps = normal_context(ps)
     m = position(ps)
@@ -2615,7 +2626,7 @@ function parse_do(ps::ParseState)
     end
     emit(ps, m, K"tuple")
     parse_block(ps)
-    bump_closing_token(ps, K"end")
+    bump_closing_token(ps, K"end"; opener)
     emit(ps, mark, K"do")
 end
 
