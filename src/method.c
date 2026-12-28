@@ -1361,10 +1361,6 @@ JL_DLLEXPORT jl_method_t* jl_method_def(jl_svec_t *argdata,
     JL_GC_PUSH4(&ft, &f, &m, &argtype);
     size_t i, na = jl_svec_len(atypes);
 
-    argtype = jl_apply_tuple_type(atypes, 1);
-    if (!jl_is_datatype(argtype))
-        jl_error("invalid type in method definition (Union{})");
-
     if (!mt)
         mt = jl_method_table;
     jl_methtable_t *external_mt = mt == jl_method_table ? NULL : mt;
@@ -1417,6 +1413,12 @@ JL_DLLEXPORT jl_method_t* jl_method_def(jl_svec_t *argdata,
                               line);
         }
     }
+    // Needs the checks above: for an invalid type, this would throw an error about
+    // a `Tuple` that the user did not write, instead of one that names the argument.
+    argtype = jl_apply_tuple_type(atypes, 1);
+    if (!jl_is_datatype(argtype))
+        jl_error("invalid type in method definition (Union{})");
+
     for (i = jl_svec_len(tvars); i > 0; i--) {
         jl_value_t *tv = jl_svecref(tvars, i - 1);
         if (!jl_is_typevar(tv))

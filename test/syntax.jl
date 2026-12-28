@@ -544,6 +544,23 @@ let m_error, error_out, filename = Base.source_path()
     m_error = try @eval method_c6(a::Vararg{:A}) = 1; catch e; e; end
     error_out = sprint(showerror, m_error)
     @test startswith(error_out, "ArgumentError: invalid type for argument a in method definition for method_c6 at $filename:")
+
+    # issue #53179
+    m_error = try @eval method_c6(a::Union{}) = 1; catch e; e; end
+    error_out = sprint(showerror, m_error)
+    @test startswith(error_out, "ArgumentError: invalid type for argument a in method definition for method_c6 at $filename:")
+
+    m_error = try @eval method_c6(::Union{}) = 1; catch e; e; end
+    error_out = sprint(showerror, m_error)
+    @test startswith(error_out, "ArgumentError: invalid type for argument number 1 in method definition for method_c6 at $filename:")
+
+    m_error = try @eval struct StructC6; a::Union{}; end; catch e; e; end
+    error_out = sprint(showerror, m_error)
+    @test startswith(error_out, "ArgumentError: invalid type for argument a in method definition for StructC6 at $filename:")
+
+    m_error = try @eval method_c6(a::Vararg{Union{}}, b) = 1; catch e; e; end
+    error_out = sprint(showerror, m_error)
+    @test startswith(error_out, "ArgumentError: Vararg on non-final argument in method definition for method_c6 at $filename:")
 end
 
 # issue #7272
