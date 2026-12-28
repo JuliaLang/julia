@@ -1739,8 +1739,9 @@ function try_inline_finalizer!(ir::IRCode, argexprs::Vector{Any}, idx::Int,
     src_inlining_policy(inlining.interp, mi, src, info, IR_FLAG_NULL) || return false
     src, spec_info, di = retrieve_ir_for_inlining(code, src)
 
-    # For now: Require finalizer to only have one basic block
+    # For now: Require finalizer to only have one basic block, which continues the current one
     length(src.cfg.blocks) == 1 || return false
+    needs_split_before(src) && return false
 
     # Ok, we're committed to inlining the finalizer
     add_inlining_edge!(et, code)
@@ -2912,8 +2913,9 @@ function cfg_simplify!(ir::IRCode)
                     sizehint!(edges, length(phi.edges)); sizehint!(values, length(phi.values))
                     for old_index in 1:length(phi.edges)
                         old_edge = phi.edges[old_index]
-                        new_edge = bb_rename_pred[old_edge]
-                        if new_edge > 0
+                        # The edge from the function entry (0) stays, since the first block does
+                        new_edge = old_edge == 0 ? 0 : bb_rename_pred[old_edge]
+                        if new_edge > 0 || old_edge == 0
                             push!(edges, new_edge)
                             if isassigned(phi.values, old_index)
                                 val = process_phinode_value(phi.values, old_index, late_fixup, already_inserted, compact.result_idx, ssa_rename, used_ssas, new_new_used_ssas, true, nothing)

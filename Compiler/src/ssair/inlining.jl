@@ -117,18 +117,28 @@ function inline_into_block!(state::CFGInliningState, block::Int)
     return
 end
 
+# The first block of an inlinee continues the block of the call, unless there are other edges to it.
+# If it lost those, because the loop that it started was folded away, there can still be φ-nodes in it,
+# which have to stay at the start of a block.
+function needs_split_before(inlinee::IRCode)
+    bb = inlinee.cfg.blocks[1]
+    length(bb.preds) > 1 && return true
+    for idx in bb.stmts
+        stmt = inlinee[SSAValue(idx)][:stmt]
+        isa(stmt, PhiNode) && return true
+        is_valid_phiblock_stmt(stmt) || return false
+    end
+    return false
+end
+
 function cfg_inline_item!(ir::IRCode, idx::Int, todo::InliningTodo, state::CFGInliningState, from_unionsplit::Bool=false)
     inlinee_cfg = todo.ir.cfg
     # Figure out if we need to split the BB
-    need_split_before = false
+    need_split_before = needs_split_before(todo.ir)
     block = block_for_inst(ir, idx)
     inline_into_block!(state, block)
 
-    if length(inlinee_cfg.blocks[1].preds) > 1
-        need_split_before = true
-    else
-        @assert inlinee_cfg.blocks[1].preds[1] == 0
-    end
+    @assert need_split_before || inlinee_cfg.blocks[1].preds[1] == 0
     post_bb_id = length(state.new_cfg_blocks) + length(inlinee_cfg.blocks) + (need_split_before ? 1 : 0)
 
     push!(state.todo_bbs, (length(state.new_cfg_blocks) - 1 + (need_split_before ? 1 : 0), post_bb_id))
@@ -391,7 +401,7 @@ function ir_inline_item!(compact::IncrementalCompact, idx::Int, argexprs::Vector
     else
         bb_offset, post_bb_id = popfirst!(todo_bbs)
         # This implements the need_split_before flag above
-        need_split_before = length(item.ir.cfg.blocks[1].preds) > 1
+        need_split_before = needs_split_before(item.ir)
         if need_split_before
             finish_current_bb!(compact, 0)
         end
@@ -1736,7 +1746,7 @@ function linear_inline_eligible(ir::IRCode)
     terminator = ir[SSAValue(last(ir.cfg.blocks[1].stmts))][:stmt]
     isa(terminator, ReturnNode) || return false
     isdefined(terminator, :val) || return false
-    return true
+    return !needs_split_before(ir)
 end
 
 function early_inline_special_case(ir::IRCode, stmt::Expr, flag::UInt32,
