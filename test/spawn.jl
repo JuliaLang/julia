@@ -301,6 +301,59 @@ let out = Pipe(),
     @test_throws Base.IOError getpid(proc)
 end
 
+@testset "close flushes the send buffer" begin
+    function linked_pipe()
+        p = Pipe()
+        Base.link_pipe!(p; reader_supports_async=true, writer_supports_async=true)
+        return p.out, p.in
+    end
+    function connected_sockets()
+        server = listen(ip"127.0.0.1", 0)
+        client = connect(ip"127.0.0.1", getsockname(server)[2])
+        conn = accept(server)
+        close(server)
+        return conn, client
+    end
+    for connected in (linked_pipe, connected_sockets)
+        out, in = connected()
+        Base.buffer_writes(in, 64)
+        write(in, "hello")
+        @test bytesavailable(in.sendbuf) == 5
+        close(in)
+        @test read(out, String) == "hello"
+        close(out)
+
+        # more than the operating system takes at once
+        out, in = connected()
+        data = rand(UInt8, 8_000_000)
+        Base.buffer_writes(in, 2 * length(data))
+        write(in, data)
+        @test bytesavailable(in.sendbuf) == length(data)
+        t = @async close(in)
+        @test read(out) == data
+        wait(t)
+        close(out)
+    end
+
+    # the data cannot be written: close the stream without an error
+    out, in = linked_pipe()
+    Base.buffer_writes(in, 64)
+    write(in, "hello")
+    close(out)
+    @test close(in) === nothing
+    @test !isopen(in)
+    s = Base.buffer_writes(Base.PipeEndpoint(), 64) # not connected to anything
+    write(s, "hello")
+    @test close(s) === nothing
+
+    p = open(catcmd, "r+")
+    Base.buffer_writes(p.in, 64)
+    write(p, "hello")
+    close(p.in)
+    @test read(p, String) == "hello"
+    @test success(p)
+end
+
 @testset "closing the write end of a pipe" begin
     p = Pipe()
     Base.link_pipe!(p; reader_supports_async=true, writer_supports_async=true)
