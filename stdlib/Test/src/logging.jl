@@ -275,7 +275,7 @@ macro test_logs(exs...)
     expression = exs[end]
     orig_expr = QuoteNode(expression)
     sourceloc = QuoteNode(__source__)
-    Base.remove_linenums!(quote
+    replace_linenums!(quote
         if $(skip !== nothing && esc(skip))
             Test.record(Test.get_testset(), Broken(:skipped, $orig_expr))
             nothing
@@ -311,7 +311,7 @@ macro test_logs(exs...)
                 value
             end
         end
-    end)
+    end, __source__)
 end
 
 function match_logs(f, patterns...; match_mode::Symbol=:all, kwargs...)
