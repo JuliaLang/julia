@@ -193,6 +193,9 @@ Standard library changes
   of the result from the reduced values, instead of converting them to the type of `init`. The example
   used to throw an `InexactError` for most arrays of `Float64`. This also means that the sums of an
   `Int32` array with `init=Int32(0)` are now of type `Int`, as they are without `dims`.
+* Reading from an `IOStream` that is closed or was not opened for reading now throws an
+  `ArgumentError`, like reading from such an `IOBuffer`, instead of returning no data or throwing
+  an `EOFError` ([#50584]).
 
 #### Dates
 

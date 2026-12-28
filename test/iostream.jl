@@ -199,7 +199,7 @@ end
     # a file that is not open for reading
     open(tempname(), "w") do io
         for f in reads, _ in 1:2 # trying again does not help
-            @test errnum(f, io) == Libc.EBADF
+            @test_throws ArgumentError("read failed, IOStream is not readable") f(io)
             @test !islocked(io.lock)
         end
     end
@@ -337,6 +337,47 @@ if Sys.isunix()
         # not `ESPIPE`, from the attempt to move the offset over the unwritten part
         @test_throws SystemError(name, Libc.EPIPE) f(io)
         close(io)
+    end
+end
+
+@testset "reads from an IOStream that isn't readable (#50584)" begin
+    mktempdir() do dir
+        path = joinpath(dir, "file")
+        write(path, "some text")
+        closed = open(path)
+        read(closed, UInt8) # puts the rest into the buffer
+        close(closed)
+        writeonly = open(path, "a")
+        write(writeonly, ", and more")
+        output = open(joinpath(dir, "output"), "w")
+        @test eof(closed)
+        for io in (writeonly, closed)
+            @test !isreadable(io)
+            for f in (read, readavailable, readline, peek,
+                      io -> read(io, String),
+                      io -> read(io, 3),
+                      io -> read(io, 3, all=false),
+                      io -> read(io, UInt8),
+                      io -> read(io, Int32),
+                      io -> read(io, Char),
+                      io -> read!(io, zeros(UInt8, 3)),
+                      io -> readbytes!(io, zeros(UInt8, 3)),
+                      io -> readbytes!(io, zeros(UInt8, 3), all=false),
+                      io -> readuntil(io, 0x0a),
+                      io -> readuntil(io, 'x'),
+                      io -> readuntil(io, 'é'),
+                      io -> copyuntil(IOBuffer(), io, 'x'),
+                      io -> copyuntil(output, io, 'x'),
+                      io -> copyline(IOBuffer(), io))
+                @test_throws ArgumentError("read failed, IOStream is not readable") f(io)
+                @test !islocked(io.lock)
+            end
+        end
+        close(output)
+        # the failed reads leave the stream writable
+        write(writeonly, "!")
+        close(writeonly)
+        @test read(path, String) == "some text, and more!"
     end
 end
 
