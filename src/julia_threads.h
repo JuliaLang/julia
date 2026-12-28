@@ -313,6 +313,8 @@ typedef struct _jl_tls_states_t {
     uv_cond_t wake_signal;
     // nonzero while jl_task_get_next takes, waits on or holds sleep_lock
     _Atomic(int8_t) sleep_parked;
+    // nonzero while the thread takes or holds coverage_lock (see src/coverage.c)
+    _Atomic(int8_t) coverage_locked;
 #endif
 } jl_tls_states_t;
 
