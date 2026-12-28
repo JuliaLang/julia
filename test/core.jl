@@ -6467,6 +6467,25 @@ struct T20999
 end
 @test T20999 !== orig_T20999
 
+# a type definition replaces a constant that holds an instance of a type with the same definition
+@testset "redefine an instantiated type: $(def.head) $inst" for
+        def in (:(struct X{T,S}; x::T; end), :(abstract type X{T,S} end), :(primitive type X{T,S} 8 end)),
+        inst in (:(X{Int,Int}), :(X{Int,S} where S), :(X{T,T} where T), :(X{T,S} where {S,T}),
+                 :(X{T,S} where {T<:Integer,S}))
+    m1, m2 = Module(), Module()
+    Core.eval(m1, def)
+    Core.eval(m2, :(const X = $(Core.eval(m1, inst))))
+    Core.eval(m2, def)
+    @test parentmodule(Core.eval(m2, :X)) === m2
+end
+# `X{T} where T` is the same type as `X`, but doesn't have its field types
+let m1 = Module(), m2 = Module()
+    Core.eval(m1, :(struct X{T}; x::T; end))
+    Core.eval(m2, :(const X = $(Core.eval(m1, :(X{T} where T)))))
+    Core.eval(m2, :(struct X{T}; x::Vector{T}; end))
+    @test fieldtype(Core.eval(m2, :(X{Int})), 1) === Vector{Int}
+end
+
 # issue #54757, type redefinitions with recursive reference in supertype
 struct T54757{A>:Int,N} <: AbstractArray{Tuple{X,Tuple{Vararg},Union{T54757{Union{X,Integer}},T54757{A,N}},Vararg{Y,N}} where {X,Y<:T54757}, N}
     x::A
