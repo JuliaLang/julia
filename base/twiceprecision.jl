@@ -409,8 +409,11 @@ function (:)(start::T, step::T, stop::T) where T<:IEEEFloat
                 # integer when T has little precision (e.g. Float16)
                 start_n *= div(den, start_d)
                 step_n *= div(den, step_d)
-                len = max(0, Int(div(den*stop_n - stop_d*start_n + step_n*stop_d, step_n*stop_d)))
-                # Integer ops could overflow, so check that this makes sense
+                # stop-start and step as multiples of 1/(den*stop_d); the products can overflow Int
+                span = widemul(den, stop_n) - widemul(stop_d, start_n)
+                stride = widemul(step_n, stop_d)
+                len = Int(max(0, div(span + stride, stride)))
+                # The rationals only approximate the inputs, so check that this makes sense
                 if isbetween(start, start + (len-1)*step, stop + step/2) &&
                         !isbetween(start, start + len*step, stop)
                     # Return a 2x precision range
