@@ -41,6 +41,11 @@ mutable struct ClosureConversionCtx <: AbstractLoweringContext
     # has declared so far.  An entry is removed when it is used to declare `f` in
     # front of the loop (see `:bindingid` in `_convert_closures`).
     const loop_functions::Dict{IdTag,SyntaxTree}
+    # Locals for which a `:local` statement has been converted
+    const declared_locals::Set{IdTag}
+    # Those that `convert_local_function_decl` declared, until the `:local` statement
+    # of their own scope is converted
+    const early_locals::Set{IdTag}
 end
 
 function current_lambda_bindings(ctx::ClosureConversionCtx)
@@ -426,6 +431,22 @@ function convert_local_function_decl(ctx, ex)
     type_params = mapsyntax(capt_sp) do sp
         is_self_captured(ctx, sp) ? captured_var_access(ctx, sp) : sp
     end
+    # A captured variable may come from the signature of a method which is evaluated
+    # after this: at top level any method of the function, in a loop there one that
+    # follows the loop.  But the closure needs the variable's box now, so declare the
+    # variable here, or in `toplevel_stmts` if the methods go there as well, e.g. in
+    # front of the loop.  If a function around this captures the variable, it already
+    # has the box.
+    early_decls = SyntaxList()
+    for id in field_orig_bindings
+        if get_binding(ctx, id).is_signature_local && !(id in ctx.declared_locals) &&
+                !is_self_captured(ctx, binding_ex(ctx, id))
+            decl = @ast ctx ex [:local binding_ex(ctx, id)]
+            push!(ctx.toplevel ? early_decls : ctx.toplevel_stmts,
+                  _convert_closures(ctx, decl))
+            push!(ctx.early_locals, id)
+        end
+    end
     init_closure_args = SyntaxList()
     for (id, boxed, nospec) in zip(field_orig_bindings, field_is_box, field_is_nospec)
         field_val = binding_ex(ctx, id)
@@ -443,6 +464,7 @@ function convert_local_function_decl(ctx, ex)
     end
     ctx.closure_structs[ck] = clstruct = ssavar(ctx, ex[1])
     @ast ctx ex [:block
+        early_decls...
         define_clstruct
         (::latestworld_if_toplevel)
         closure_type := if isempty(type_params)
@@ -471,7 +493,8 @@ function map_cl_convert(ctx::ClosureConversionCtx, ex)
             ctx.closure_bindings, ctx.capture_rewriting, ctx.top_bindings,
             ctx.lambda_bindings, ctx.sp_typevars, false, ctx.lifted,
             ctx.toplevel_pure, ctx.toplevel_stmts, ctx.closure_infos,
-            ctx.closure_structs, false, Dict{IdTag,SyntaxTree}())
+            ctx.closure_structs, false, Dict{IdTag,SyntaxTree}(),
+            ctx.declared_locals, ctx.early_locals)
         mapchildren(e->_convert_closures(loop_ctx, e), ex)
     else
         toplevel_stmts = SyntaxList()
@@ -480,7 +503,8 @@ function map_cl_convert(ctx::ClosureConversionCtx, ex)
             ctx.closure_bindings, ctx.capture_rewriting, ctx.top_bindings,
             ctx.lambda_bindings, ctx.sp_typevars, true, ctx.lifted,
             ctx.toplevel_pure, toplevel_stmts, ctx.closure_infos,
-            ctx.closure_structs, false, ctx.loop_functions)
+            ctx.closure_structs, false, ctx.loop_functions,
+            ctx.declared_locals, ctx.early_locals)
         res = mapchildren(e->_convert_closures(ctx2, e), ex)
         if isempty(toplevel_stmts)
             res
@@ -546,7 +570,8 @@ function _convert_closures(ctx::ClosureConversionCtx, ex)
                 ctx.closure_bindings, ctx.capture_rewriting, ctx.top_bindings,
                 ctx.lambda_bindings, ctx.sp_typevars, ctx.toplevel, ctx.lifted,
                 ctx.toplevel_pure, ctx.toplevel_stmts, ctx.closure_infos,
-                ctx.closure_structs, !ctx.toplevel, ctx.loop_functions)
+                ctx.closure_structs, !ctx.toplevel, ctx.loop_functions,
+                ctx.declared_locals, ctx.early_locals)
             make_globaldecl(ctx, ex, binfo.mod, binfo.name, true, _convert_closures(ctx2, ex[2]))
         else
             newleaf(ex, :tombstone)
@@ -563,9 +588,14 @@ function _convert_closures(ctx::ClosureConversionCtx, ex)
             ex[1].value.mod, String(ex[1].value.name)
         end
         @ast ctx ex [:unused_only make_globaldecl(ctx, ex, mod, name, false)]
+    elseif k == :local && syntax_id(ex[1]) in ctx.early_locals
+        # Done already by `convert_local_function_decl`
+        delete!(ctx.early_locals, syntax_id(ex[1]))
+        newleaf(ex, :tombstone)
     elseif k == :local
         var = ex[1]
         binfo = get_binding(ctx, var)
+        push!(ctx.declared_locals, binfo.id)
         if is_boxed(binfo)
             @ast ctx ex [:(=) var [:call "Box"::core]]
         elseif !binfo.is_always_defined
@@ -657,7 +687,8 @@ function _convert_closures(ctx::ClosureConversionCtx, ex)
             ctx.top_bindings, ctx.lambda_bindings, ctx.sp_typevars,
             ctx.toplevel, true, ctx.toplevel_pure, ctx.toplevel_stmts,
             ctx.closure_infos, ctx.closure_structs,
-            ctx.moved || is_closure && !ctx.toplevel, ctx.loop_functions)
+            ctx.moved || is_closure && !ctx.toplevel, ctx.loop_functions,
+            ctx.declared_locals, ctx.early_locals)
         tvs = map_cl_convert(ctx2, ex[2])
         assign_fname = !is_closure ? nothing : let ck = closure_key(ctx, name)
             cl_ssa = get(ctx.closure_structs, ck, nothing)
@@ -702,7 +733,8 @@ function _convert_closures(ctx::ClosureConversionCtx, ex)
             ctx.closure_bindings, capture_rewrites, ctx.top_bindings,
             ctx.lambda_bindings, ctx.sp_typevars, false, false,
             ctx.toplevel_pure, ctx.toplevel_stmts, ctx.closure_infos,
-            ctx.closure_structs, false, ctx.loop_functions)
+            ctx.closure_structs, false, ctx.loop_functions,
+            ctx.declared_locals, ctx.early_locals)
         argt = _convert_closures(ctx, ex[2])
         rt_lb = _convert_closures(ctx, ex[3])
         rt_ub = _convert_closures(ctx, ex[4])
@@ -753,7 +785,7 @@ function closure_convert_lambda(ctx, ex, sps)
         k === :toplevel_lambda, k === :toplevel_lambda,
         ctx.toplevel_pure && k == :generated_lambda,
         ctx.toplevel_stmts, ctx.closure_infos, ctx.closure_structs,
-        false, ctx.loop_functions)
+        false, ctx.loop_functions, ctx.declared_locals, ctx.early_locals)
     lambda_children = SyntaxList()
     push!(lambda_children, ex[1])
     push!(lambda_children, ex[2])
@@ -821,7 +853,8 @@ Invariants:
                                    false, true, true, SyntaxList(),
                                    Dict{ClosureKey,ClosureInfo}(),
                                    Dict{ClosureKey,SyntaxTree}(),
-                                   false, Dict{IdTag,SyntaxTree}())
+                                   false, Dict{IdTag,SyntaxTree}(),
+                                   Set{IdTag}(), Set{IdTag}())
     ex_out = closure_convert_lambda(ctx_out, ex, children(ex[3]))
     if !isempty(ctx_out.toplevel_stmts)
         throw(LoweringError(first(ctx_out.toplevel_stmts), "top level code was found outside any top level context. `@generated` functions may not contain closures, including `do` syntax and generators/comprehension"))
