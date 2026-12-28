@@ -4206,6 +4206,51 @@ end
     end
 end
 
+# If the scope of a run is cancelled while another task holds the lock of the channel for the process
+# id of a worker, the worker slot is still released, and with it the token of the shared jobserver
+@testset "cancelled precompilepkgs releases its worker slots" begin
+    mkdepottempdir() do depot
+        project_path = write_precompile_env(depot, [("CancelledPkg", "c2200000-0000-0000-0000-000000000001", String[])])
+        script = """
+            # this process owns the jobserver, so that `precompilepkgs` does not remove it
+            @assert Base.Precompilation.setup_precompile_jobserver!(1) === :created
+            const source = Base.CancellationTokenSource()
+            const channel = Ref{Channel{Int32}}()
+            const unlocked = Base.Event()
+            @eval Base function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectable,
+                                             internal_stdout::Redirectable, keep_loaded_modules::Bool;
+                                             pid_channel::Channel{Int32}, kws...)
+                Main.channel[] = pid_channel
+                locked = Event()
+                ScopedValues.with(CANCEL_TOKEN => nothing) do
+                    Threads.@spawn begin
+                        @lock pid_channel (notify(locked); sleep(1))
+                        notify(Main.unlocked)
+                    end
+                end
+                wait(locked)
+                cancel!(Main.source)
+                error("cancelled")
+            end
+            Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(source)) do
+                try
+                    Base.Precompilation.precompilepkgs(; io=devnull)
+                catch err
+                    err isa Base.CancellationRequest || rethrow()
+                end
+            end
+            wait(unlocked)
+            released = timedwait(() -> ccall(:jl_precompile_jobserver_acquire, Cint, ()) == 1, 10)
+            print("released: ", released, ", channel open: ", isopen(channel[]))
+            """
+        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --project=$project_path -e $script`,
+                     "JULIA_DEPOT_PATH" => depot * (Sys.iswindows() ? ";" : ":"),
+                     "JULIA_NUM_PRECOMPILE_TASKS" => "2", "JULIA_PRECOMPILE_THREADS" => "1",
+                     "JULIA_PRECOMPILE_JOBSERVER" => nothing)
+        @test readchomp(cmd) == "released: ok, channel open: false"
+    end
+end
+
 # A package whose cache file lock is held elsewhere waits for it, and says who holds it
 @testset "precompilepkgs waits for a held cache file lock" begin
     mkdepottempdir() do depot

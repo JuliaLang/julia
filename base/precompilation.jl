@@ -3026,9 +3026,12 @@ function spawn_precompile_tasks!(s::PrecompileSession;
                             Base.close_pipe_sync(std_wr)
                             wait(t_monitor)
                         finally
-                            close(pid_ch)
-                            @lock s.print_lock clear_pid!(job)
-                            Base.release(s.parallel_limiter)
+                            # shielded, so that the worker slot is released even if the scope is cancelled
+                            Base.ScopedValues.@with Base.CANCEL_TOKEN => nothing begin
+                                close(pid_ch)
+                                @lock s.print_lock clear_pid!(job)
+                                Base.release(s.parallel_limiter)
+                            end
                         end
                     end
                 else

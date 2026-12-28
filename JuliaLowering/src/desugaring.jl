@@ -2486,7 +2486,7 @@ function pos_opt_args(argl::Vector{SyntaxTree})
     @jl_assert let pos = head(argl[end]) === :parameters ? argl[1:end-1] : argl
         # no optargs, or optargs until the end (maybe excluding vararg, kws)
         opt_end in (-1,lastindex(pos),lastindex(pos)-1)
-    end argl[end]
+    end argl[opt_end+1]
     argl[opt_start:opt_end]
 end
 
