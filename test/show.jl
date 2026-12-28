@@ -2025,6 +2025,22 @@ end
 @test repr(GlobalRef(Main, :+)) == ":(Main.:+)"
 @test repr(GlobalRef(Main, :(:))) == ":(Main.:(:))"
 
+# Operators that need parentheses after a `:`
+for op in ("==", "===", "=>", "==₁", "===₁", "=>₁", "==′′", "..")
+    opsym = Symbol(op)
+    @test repr(opsym) == ":($op)"
+    @test eval(Meta.parse(repr(opsym))) === opsym
+    @test_repr "a.:($op)"
+    @test_repr "a.:($op).(x)"
+    @test_repr "f(:($op))"
+    @test repr(GlobalRef(Main, opsym)) == ":(Main.:($op))"
+    @test repr(Expr(:., GlobalRef(Main, opsym), Expr(:tuple, :x))) == ":(Main.:($op).(x))"
+end
+for op in ("!=₁", "<=₁", ".==", ".==₁", "-->₁", "≡")
+    @test repr(Symbol(op)) == ":$op"
+    @test_repr "a.:$op.(x)"
+end
+
 # Test compact printing of homogeneous tuples
 @test repr(NTuple{7,Int64}) == "NTuple{7, Int64}"
 @test repr(Tuple{Float64, Float64, Float64, Float64}) == "NTuple{4, Float64}"
@@ -2763,6 +2779,11 @@ end
 module UnexportedOperators
 function + end
 function == end
+function ==₁ end
+(..)(a, b) = nothing
+struct ⊕ end
+struct ⊞{T} end
+struct ==₂ end
 end
 
 @testset "Parseable printing of types" begin
@@ -2770,6 +2791,15 @@ end
     @test repr(typeof(Base.show_default)) == "typeof(Base.show_default)"
     @test repr(typeof(UnexportedOperators.:+)) == "typeof($(curmod_prefix)UnexportedOperators.:+)"
     @test repr(typeof(UnexportedOperators.:(==))) == "typeof($(curmod_prefix)UnexportedOperators.:(==))"
+    @test repr(typeof(UnexportedOperators.:(==₁))) == "typeof($(curmod_prefix)UnexportedOperators.:(==₁))"
+    @test repr(UnexportedOperators.:⊕) == "$(curmod_prefix)UnexportedOperators.:⊕"
+    @test repr(UnexportedOperators.:⊞{Bool}()) == "$(curmod_prefix)UnexportedOperators.:⊞{Bool}()"
+    let T = UnexportedOperators.:(==₂)
+        # after `T` is replaced, it prints as `@world(UnexportedOperators.:(==₂), 1:2)`
+        @eval UnexportedOperators struct ==₂; x::Int; end
+        @test startswith(repr(T), "@world($(curmod_prefix)UnexportedOperators.:(==₂), ")
+        @test eval(Meta.parse(repr(T))) === T
+    end
     anonfn = x->2x
     modname = string(@__MODULE__)
     anonfn_type_repr = "$modname.var\"$(typeof(anonfn).name.name)\""
@@ -2780,6 +2810,33 @@ end
     clo = mkclosure(10)
     @test repr("text/plain", clo) == "$(typeof(clo).name.singletonname) (generic function with 1 method)"
     @test repr(UnionAll) == "UnionAll"
+end
+
+@testset "Parseable printing of operator functions" begin
+    # from a module where they are not visible
+    for (f, str) in (UnexportedOperators.:+     => ":+",
+                     UnexportedOperators.:(==)  => ":(==)",
+                     UnexportedOperators.:(==₁) => ":(==₁)",
+                     UnexportedOperators.:(..)  => ":(..)")
+        str = "$(curmod_prefix)UnexportedOperators.$str"
+        @test repr(f) == str
+        @test repr(f => 1) == "($str) => 1"
+        @test eval(Meta.parse(str)) === f
+        @test isequal(eval(Meta.parse(repr(Any[1 f 2]))), Any[1 f 2])
+    end
+
+    # `in` and `isa` are infix operators, too
+    for (x, str) in ((in => 1)   => "(in) => 1",
+                     (isa => in) => "(isa) => (in)",
+                     (in ∘ sin)  => "(in) ∘ sin",
+                     (sin ∘ isa) => "sin ∘ (isa)",
+                     (!in)       => "!(in)")
+        @test repr(x) == str
+        @test eval(Meta.parse(str)) === x
+        @test repr(Any[2 x]) == "Any[2 $str]"
+        @test isequal(eval(Meta.parse("Any[2 $str]")), Any[2 x])
+    end
+    @test repr(in) == "in"
 end
 
 let x = TypeVar(:_), y = TypeVar(:_)

@@ -628,8 +628,10 @@ function show_function(io::IO, f::Function, compact::Bool, fallback::Function)
         mod = get(io, :module, UsesBaseOnly)
         if !(isvisible(fname.singletonname, fname.module, mod) || fname.module === mod)
             print(io, fname.module, ".")
+            show_field_sym(io, fname.singletonname)
+        else
+            show_sym(io, fname.singletonname)
         end
-        show_sym(io, fname.singletonname)
     elseif was_global_function(fname)
         show_global_name(io, fname, true, get(io, :module, UsesBaseOnly)::Union{Module,Nothing})
     else
@@ -1390,9 +1392,9 @@ end
         if isdefined(tn, :module) && (from === nothing || !isvisible(sym, tn.module, from))
             show(io, tn.module)
             print(io, ".")
-            if globfunc && isoperator(sym)
+            if isoperator(sym)
                 print(io, ':')
-                if sym in quoted_syms
+                if needs_quote_parens(sym)
                     print(io, '(')
                     quo = true
                 end
@@ -1661,6 +1663,9 @@ isdelimited(io::IO, x::Function) = !isoperator(nameof(x)) # don't print `x`, it 
 # without its explicit type (like in "Pair{Integer,Integer}(1, 2)")
 isdelimited(io::IO, p::Pair) = !(has_tight_type(p) || get(io, :typeinfo, Any) == typeof(p))
 
+# these are infix operators for the parser, although `isoperator` is false for their names
+isdelimited(io::IO, ::Union{typeof(in), typeof(isa)}) = false
+
 function gettypeinfos(io::IO, p::Pair)
     typeinfo = get(io, :typeinfo, Any)
     p isa typeinfo <: Pair ?
@@ -1887,7 +1892,11 @@ show_unquoted(io::IO, ex, indent::Int, prec::Int, ::Int) = show_unquoted(io, ex,
 ## AST printing constants ##
 
 const indent_width = 4
-const quoted_syms = Set{Symbol}([:(:),:(::),:(:=),:(=),:(==),:(===),:(=>)])
+# Operators that need parentheses after a `:`, as in `:(==)`. Otherwise, the `:` and a `:` or `=` at
+# their start read as `::` or `:=`, and `..` and a dot after it, as in `a.:(..).(x)`, read as `...`.
+const quoted_syms = Set{Symbol}([:(:),:(::),:(:=),:(=),:(==),:(===),:(=>),:(..)])
+# Whether `sym` is one of them, or one with a suffix, as in `:(==₁)`
+needs_quote_parens(sym::Symbol) = sym in quoted_syms || (startswith(string(sym), '=') && isoperator(sym))
 const uni_syms = Set{Symbol}([:(::), :(<:), :(>:)])
 const uni_ops = Set{Symbol}([:(+), :(-), :(!), :(¬), :(~), :(√), :(∛), :(∜), :(∓), :(±),
                              :.+, :.-, :.~, :.∓, :.±])
@@ -1990,7 +1999,7 @@ function ends_in_quoted_operator(@nospecialize(ex))
     else
         return false
     end
-    return isa(sym, Symbol) && isoperator(sym) && !isidentifier(sym) && !(sym in quoted_syms)
+    return isa(sym, Symbol) && isoperator(sym) && !isidentifier(sym) && !needs_quote_parens(sym)
 end
 
 ## AST printing helpers ##
@@ -2149,6 +2158,17 @@ function show_sym(io::IO, sym::Symbol; allow_macroname=false)
     end
 end
 
+# Print `sym` as it would appear after `M.`, where operators are quoted, as in `M.:+` and `M.:(==)`
+function show_field_sym(io::IO, sym::Symbol)
+    quoted = isoperator(sym)
+    parens = quoted && needs_quote_parens(sym)
+    quoted && print(io, ':')
+    parens && print(io, '(')
+    show_sym(io, sym)
+    parens && print(io, ')')
+    nothing
+end
+
 ## AST printing ##
 
 function show_unquoted(io::IO, val::SSAValue, ::Int, ::Int)
@@ -2183,7 +2203,7 @@ function show_globalref(io::IO, ex::GlobalRef; allow_macroname=false)
     print(io, ex.mod)
     print(io, '.')
     quoted = !isidentifier(ex.name) && !startswith(string(ex.name), "@")
-    parens = quoted && (!isoperator(ex.name) || (ex.name in quoted_syms))
+    parens = quoted && (!isoperator(ex.name) || needs_quote_parens(ex.name))
     quoted && print(io, ':')
     parens && print(io, '(')
     show_sym(io, ex.name, allow_macroname=allow_macroname)
@@ -2220,7 +2240,7 @@ show_interpolated_arg(io::IO, @nospecialize(x)) = show(io, x)
 show_interpolated_arg(io::IO, x::LineNumberNode) = show_default(io, x)
 
 function show_quoted_sym(io::IO, sym::Symbol)
-    if sym in quoted_syms
+    if needs_quote_parens(sym) && is_normalized_name(string(sym))
         print(io, ":(", sym, ")")
     else
         if isidentifier(sym) ||
@@ -2413,7 +2433,7 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
                 parens && print(io, ')')
             else
                 if isa(field, Symbol)
-                    parens = field in quoted_syms
+                    parens = needs_quote_parens(field)
                     quoted = parens || isoperator(field)
                 else
                     parens = quoted = true
