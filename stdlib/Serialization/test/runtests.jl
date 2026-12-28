@@ -1241,3 +1241,45 @@ end
     @test s.counter == 0
     @test isempty(s.backref_table)
 end
+
+# Knows the objects of several streams, like the serializers of Distributed
+mutable struct SharingSerializer{I<:IO} <: AbstractSerializer
+    io::I
+    counter::Int
+    table::IdDict{Any,Any}
+    pending_refs::Vector{Int}
+    known_object_data::Dict{UInt64,Any}
+end
+SharingSerializer(io::IO, known) = SharingSerializer(io, 0, IdDict{Any,Any}(), Int[], known)
+Serialization.lookup_object_number(s::SharingSerializer, n::UInt64) = get(s.known_object_data, n, nothing)
+function Serialization.remember_object(s::SharingSerializer, @nospecialize(o), n::UInt64)
+    s.known_object_data[n] = o
+    nothing
+end
+
+@testset "a function that arrives in several streams" begin
+    f = @eval Main x -> (y -> x + y)
+    io = IOBuffer()
+    serialize(SharingSerializer(io, Dict{UInt64,Any}()), f)
+    data = take!(io)
+    for n in 0:5:length(data)-1
+        # the rest of the first stream arrives only after the second one was read
+        known = Dict{UInt64,Any}()
+        io = Base.BufferStream()
+        write(io, data[1:n])
+        t = @async deserialize(SharingSerializer(io, known))
+        yield()
+        f2 = deserialize(SharingSerializer(IOBuffer(data), known))
+        @test nameof(f2) === nameof(f)
+        @test invokelatest(invokelatest(f2, 1), 2) === 3
+        write(io, data[n+1:end])
+        @test fetch(t) === f2
+
+        # the first stream ends early
+        known = Dict{UInt64,Any}()
+        @test_throws EOFError deserialize(SharingSerializer(IOBuffer(data[1:n]), known))
+        f2 = deserialize(SharingSerializer(IOBuffer(data), known))
+        @test nameof(f2) === nameof(f)
+        @test invokelatest(invokelatest(f2, 1), 2) === 3
+    end
+end
