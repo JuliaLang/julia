@@ -74,6 +74,30 @@ let m = Meta.@lower 1 + 1
     @test (:b, :a, :c, :b) === @eval $m
 end
 
+# a node may copy an undefined value if nothing uses the copy
+let m = Meta.@lower 1 + 1
+    src = m.args[1]::CodeInfo
+    src.code = Any[
+        GotoNode(3),
+        nothing,
+        PhiNode(Int32[2], Any[1]), # NULL
+        SSAValue(3),
+        PiNode(SSAValue(3), Int),
+        EnterNode(10),
+        UpsilonNode(SSAValue(3)),
+        Expr(:leave, SSAValue(6)),
+        ReturnNode(true),
+        PhiCNode(Any[SSAValue(7)]),
+        ReturnNode(false),
+    ]
+    nstmts = length(src.code)
+    src.ssavaluetypes = nstmts
+    src.ssaflags = fill(zero(UInt32), nstmts)
+    src.debuginfo = Core.DebugInfo(:none)
+    Compiler.verify_ir(Compiler.inflate_ir(src))
+    @test @eval $m
+end
+
 let m = Meta.@lower 1 + 1
     @assert Meta.isexpr(m, :thunk)
     src = m.args[1]::CodeInfo
