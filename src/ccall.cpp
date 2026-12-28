@@ -1759,6 +1759,22 @@ static const std::string verify_ccall_sig(jl_value_t *&rt, jl_value_t *at,
     return "";
 }
 
+// Keep the roots of a ccall alive across an LLVM intrinsic that is emitted for the call. The
+// `jl_roots` operand bundle of an actual call isn't enough for that: LLVM can replace an intrinsic
+// with other instructions, such as a small memcpy with a load and a store, which drops the bundle.
+static CallInst *emit_ccall_preserve_begin(jl_codectx_t &ctx, ArrayRef<Value*> gc_uses)
+{
+    if (gc_uses.empty())
+        return nullptr;
+    return ctx.builder.CreateCall(prepare_call(gc_preserve_begin_func), gc_uses);
+}
+
+static void emit_ccall_preserve_end(jl_codectx_t &ctx, CallInst *token)
+{
+    if (token)
+        ctx.builder.CreateCall(prepare_call(gc_preserve_end_func), {token});
+}
+
 const int fc_args_start = 6;
 
 // Expr(:foreigncall, pointer, rettype, (argtypes...), nreq,
@@ -1969,7 +1985,9 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
                 if (retval->getType()->isIntegerTy()) // the argument was declared as an integer
                     retval = emit_inttoptr(ctx, retval, ctx.types().T_ptr);
                 // the object has to be alive here, and is rooted through the result from here on
+                CallInst *preserve = emit_ccall_preserve_begin(ctx, gc_uses);
                 retval = emit_pointer_to_objref(ctx, retval);
+                emit_ccall_preserve_end(ctx, preserve);
             }
         }
         JL_GC_POP();
@@ -2263,6 +2281,7 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
         const jl_cgval_t &src = argv[1];
         const jl_cgval_t &n = argv[2];
         Value *destp = emit_unbox(ctx, ctx.types().T_ptr, drop_inline_roots(dst));
+        CallInst *preserve = emit_ccall_preserve_begin(ctx, gc_uses);
         ctx.builder.CreateMemCpy(
                 destp,
                 MaybeAlign(1),
@@ -2270,6 +2289,7 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
                 MaybeAlign(1),
                 emit_unbox(ctx, ctx.types().T_size, drop_inline_roots(n)),
                 false);
+        emit_ccall_preserve_end(ctx, preserve);
         JL_GC_POP();
         return rt == (jl_value_t*)jl_nothing_type ? ghostValue(ctx, jl_nothing_type) :
             mark_or_box_ccall_result(ctx, destp, retboxed, rt, unionall, static_rt);
@@ -2282,12 +2302,14 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
         Value *destp = emit_unbox(ctx, ctx.types().T_ptr, drop_inline_roots(dst));
         Value *val32 = emit_unbox(ctx, getInt32Ty(ctx.builder.getContext()), drop_inline_roots(val));
         Value *val8 = ctx.builder.CreateTrunc(val32, getInt8Ty(ctx.builder.getContext()), "memset_val");
+        CallInst *preserve = emit_ccall_preserve_begin(ctx, gc_uses);
         ctx.builder.CreateMemSet(
             destp,
             val8,
             emit_unbox(ctx, ctx.types().T_size, drop_inline_roots(n)),
             MaybeAlign(1)
         );
+        emit_ccall_preserve_end(ctx, preserve);
         JL_GC_POP();
         return rt == (jl_value_t*)jl_nothing_type ? ghostValue(ctx, jl_nothing_type) :
             mark_or_box_ccall_result(ctx, destp, retboxed, rt, unionall, static_rt);
@@ -2298,7 +2320,7 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
         const jl_cgval_t &src = argv[1];
         const jl_cgval_t &n = argv[2];
         Value *destp = emit_unbox(ctx, ctx.types().T_ptr, drop_inline_roots(dst));
-
+        CallInst *preserve = emit_ccall_preserve_begin(ctx, gc_uses);
         ctx.builder.CreateMemMove(
                 destp,
                 MaybeAlign(0),
@@ -2306,6 +2328,7 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
                 MaybeAlign(0),
                 emit_unbox(ctx, ctx.types().T_size, drop_inline_roots(n)),
                 false);
+        emit_ccall_preserve_end(ctx, preserve);
         JL_GC_POP();
         return rt == (jl_value_t*)jl_nothing_type ? ghostValue(ctx, jl_nothing_type) :
             mark_or_box_ccall_result(ctx, destp, retboxed, rt, unionall, static_rt);
@@ -2599,7 +2622,10 @@ jl_cgval_t function_sig_t::emit_a_ccall(
 
     // Potentially we could add gc_uses to `gc-transition`, instead of emitting them separately as jl_roots
     SmallVector<OperandBundleDef, 2> bundles;
-    if (!gc_uses.empty())
+    CallInst *preserve = nullptr;
+    if (llvmcall && cast<Function>(llvmf)->isIntrinsic())
+        preserve = emit_ccall_preserve_begin(ctx, gc_uses);
+    else if (!gc_uses.empty())
         bundles.push_back(OperandBundleDef("jl_roots", gc_uses));
     if (gc_safe)
         bundles.push_back(OperandBundleDef("gc-transition", get_current_ptls(ctx)));
@@ -2611,6 +2637,7 @@ jl_cgval_t function_sig_t::emit_a_ccall(
     // opaque to LLVM, like a call through a looked-up pointer
     if (native)
         ret->addFnAttr(Attribute::NoBuiltin);
+    emit_ccall_preserve_end(ctx, preserve);
 
     if (cancel_guard) {
         // Unpublish the handler slot. (The cancellation LLVM pass does not

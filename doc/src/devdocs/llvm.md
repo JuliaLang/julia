@@ -373,6 +373,12 @@ The GC root placement pass will treat the `jl_roots` operand bundle as if it wer
 a regular operand. However, as a final step, after the GC roots are inserted,
 it will drop the operand bundle to avoid confusing instruction selection.
 
+If the code generator emits an LLVM intrinsic for the [`ccall`](@ref), as for `memcpy`,
+an operand bundle is not enough: the optimizer may replace the intrinsic with other
+instructions, such as a load and a store, which do not have the bundle. The intrinsic
+is therefore put between `llvm.julia.gc_preserve_begin` and `llvm.julia.gc_preserve_end`,
+like the code in a [`GC.@preserve`](@ref) block.
+
 ### Supporting [`pointer_from_objref`](@ref)
 
 [`pointer_from_objref`](@ref) is special because it requires the user to take
