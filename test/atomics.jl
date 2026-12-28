@@ -83,7 +83,8 @@ let (x, y) = (Complex{Int128}(10, 30), Complex{Int128}(20, 40))
     mr = AtomicMemory{Pair{typeof(x),typeof(y)}}(undef, 20)
     @test 64 == sizeof(r) < sizeof(ar)
     @test sizeof(ar) == sizeof(r) + Int(fieldoffset(typeof(ar), 1))
-    @test_broken Base.elsize(mr) == sizeof(ar)
+    @test Base.elsize(mr) == sizeof(ar)
+    @test Base.elsize(AtomicMemory{Union{Nothing,typeof(x)}}) == sizeof(Ptr{Cvoid}) # boxed
     @test sizeof(mr) == length(mr) * (sizeof(r) + 16)
 end
 
@@ -1366,12 +1367,8 @@ end
 struct TwoInlinePtr;   a::Any; b::Any;         end
 struct ThreeInlinePtr; a::Any; b::Any; c::Any; end
 function raw_element_ptrs(mem::GenericMemory)
-    elsz = sizeof(eltype(mem))
-    nptrs = elsz ÷ sizeof(Ptr{Cvoid})
-    # Locked AtomicMemory slots are larger than sizeof(eltype): each slot is prefixed
-    # by a mutex word padded to JL_SMALL_BYTE_ALIGNMENT. Skip that prefix.
-    slot_overhead = length(mem) > 0 ? (sizeof(mem) ÷ length(mem) - elsz) : 0
-    base = Ptr{UInt}(pointer(mem)) + slot_overhead
+    nptrs = sizeof(eltype(mem)) ÷ sizeof(Ptr{Cvoid})
+    base = Ptr{UInt}(pointer(mem))
     return ntuple(i -> unsafe_load(base, i), nptrs)
 end
 # Ordering is passed via Val so the codegen path still sees a constant symbol
@@ -1406,6 +1403,21 @@ test_memory_unset_multiptr(ThreeInlinePtr, Memory{ThreeInlinePtr},       Val(:no
 test_memory_unset_multiptr(TwoInlinePtr,   AtomicMemory{TwoInlinePtr},   Val(:unordered))
 # atomic memory with element size > MAX_POINTERATOMIC_SIZE: clears via lock + memset
 test_memory_unset_multiptr(ThreeInlinePtr, AtomicMemory{ThreeInlinePtr}, Val(:unordered))
+
+@testset "write, read! and pointer of AtomicMemory{$(typeof(x))}" for x in ((1, 2, 3, 4), (0x01, 0x02, 0x03))
+    mem = AtomicMemory{typeof(x)}(undef, 2)
+    @atomic mem[1] = x
+    @atomic mem[2] = reverse(x)
+    data = sprint(write, [x, reverse(x)])
+    for A in (mem, view(mem, 1:2), reinterpret(eltype(x), mem))
+        @test sprint(write, A) == data
+    end
+    @test unsafe_load(pointer(mem, 2)) === reverse(x)
+    @test unsafe_load(Ptr{typeof(x)}(pointer(memoryref(mem, 2)))) === reverse(x)
+    mem0 = unsafe_wrap(typeof(mem), Ptr{typeof(x)}(C_NULL), 0)
+    @test pointer(mem0) == pointer(memoryref(mem0)) == C_NULL
+    @test_throws CanonicalIndexError read!(IOBuffer(data), mem)
+end
 
 # Test the public atomic unsetindex! overloads for memory references and memory.
 @testset "unsetindex_atomic!" begin

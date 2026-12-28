@@ -938,11 +938,18 @@ function write(s::IO, A::AbstractArray; cancel::CancelTokenArg=DEFAULT_CANCEL)
     return nb
 end
 
+# Whether the memory holds nothing but the elements. In an `AtomicMemory`, there can be a
+# lock before each element, or padding after it.
+_has_only_elements(A::AbstractArray) = true
+_has_only_elements(A::AtomicMemory) = datatype_layoutsize(typeof(A)) == aligned_sizeof(eltype(A))
+_has_only_elements(A::Union{SubArray,ReshapedArray,ReinterpretArray}) = _has_only_elements(parent(A))
+
 function write(s::IO, A::StridedArray; cancel::CancelTokenArg=DEFAULT_CANCEL)
     check_cancel_arg(cancel)
     if !isbitstype(eltype(A))
         error("`write` is not supported on non-isbits arrays")
     end
+    _has_only_elements(A) || return invoke(write, Tuple{IO, AbstractArray}, s, A; cancel=nothing)
     _checkcontiguous(Bool, A) &&
         return GC.@preserve A unsafe_write(s, pointer(A), elsize(A) * length(A))
     sz::Dims = size(A)
@@ -1019,7 +1026,7 @@ read(s::IO, ::Type{Ptr{T}}) where {T} = convert(Ptr{T}, read(s, UInt))
 
 function read!(s::IO, A::AbstractArray{T}; cancel::CancelTokenArg=DEFAULT_CANCEL) where {T}
     check_cancel_arg(cancel)
-    if isbitstype(T) && _checkcontiguous(Bool, A)
+    if isbitstype(T) && _checkcontiguous(Bool, A) && _has_only_elements(A)
         GC.@preserve A unsafe_read(s, pointer(A), elsize(A) * length(A))
     else
         if isbitstype(T)
@@ -1059,7 +1066,7 @@ end
 
 function read!(s::IO, A::StridedArray{T}; cancel::CancelTokenArg=DEFAULT_CANCEL) where {T}
     check_cancel_arg(cancel)
-    if !isbitstype(T) || _checkcontiguous(Bool, A)
+    if !isbitstype(T) || _checkcontiguous(Bool, A) || !_has_only_elements(A)
         return invoke(read!, Tuple{IO, AbstractArray}, s, A; cancel=nothing)
     end
     sz::Dims = size(A)
