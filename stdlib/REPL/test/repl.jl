@@ -679,6 +679,7 @@ for prompt = ["TestΠ", () -> randstring(rand(1:10))]
         # test that history_first jumps to beginning of current session's history
         @test hp.start_idx == 11
         hp.start_idx -= 5 # temporarily alter history
+        append!(hp.session_idxs, 6:10)
         @test REPL.repl_filename(repl, hp) == "REPL[5]"
         LineEdit.history_first(s, hp)
         @test hp.cur_idx == 6
@@ -689,6 +690,7 @@ for prompt = ["TestΠ", () -> randstring(rand(1:10))]
         LineEdit.history_last(s, hp)
         @test hp.cur_idx-1 == length(hp.history)
         hp.start_idx += 5
+        empty!(hp.session_idxs)
         LineEdit.move_line_start(s)
         @test position(LineEdit.buffer(s)) == 0
 
@@ -2238,6 +2240,60 @@ fake_repl() do stdin_write, stdout_read, repl
 
     write(stdin_write, '\x04')
     Base.wait(repltask)
+end
+
+# Test that entries that other sessions add to the history file don't change the numbers
+# of the inputs of this session, nor where its history starts.
+fake_repl() do stdin_write, stdout_read, repl
+    errormonitor(@async write(devnull, stdout_read)) # drain the output pipe
+    repl.interface = REPL.setup_interface(repl)
+    repl_mode = repl.interface.modes[1]
+    hp = repl_mode.hist
+
+    hist_path = tempname()
+    function other_session(content)
+        open(hist_path, "a") do io
+            print(io, "# time: 2026-01-01 00:00:00Z\n# mode: julia\n\t", content, '\n')
+        end
+    end
+    other_session("old")
+    hp.history = REPL.History.HistoryFile(hist_path)
+    @test REPL.history_do_initialize(hp)
+    REPL.history_reset_state(hp)
+    REPL.numbered_prompt!(repl, REPL.REPLBackend())
+
+    s = LineEdit.init_state(repl.t, repl.interface)
+    repl.mistate = s
+    # The prompt before the input, and the file name that it is evaluated with
+    function submit(input)
+        prompt = LineEdit.prompt_string(repl_mode)
+        LineEdit.edit_insert(s, input)
+        LineEdit.commit_line(s)
+        LineEdit.reset_state(s)
+        return prompt, REPL.repl_filename(repl, hp)
+    end
+
+    other_session("other 1")
+    @test submit("a") == ("In [1]: ", "REPL[1]")
+    other_session("other 2")
+    other_session("other 3")
+    @test submit("b") == ("In [2]: ", "REPL[2]")
+    # A repeated input is not added to the history, and shares its number
+    @test submit("b") == ("In [3]: ", "REPL[2]")
+    @test submit("c") == ("In [3]: ", "REPL[3]")
+    # Unless it repeats an entry of another session
+    other_session("other 4")
+    REPL.History.update!(hp.history)
+    REPL.history_reset_state(hp)
+    @test submit("other 4") == ("In [4]: ", "REPL[4]")
+    @test submit("d") == ("In [5]: ", "REPL[5]")
+
+    @test [entry.content for entry in hp.history] ==
+        ["old", "other 1", "a", "other 2", "other 3", "b", "c", "other 4", "d"]
+    @test [hp.history[i].content for i in hp.session_idxs] == ["a", "b", "c", "other 4", "d"]
+    LineEdit.history_first(s, hp)
+    @test buffercontents(LineEdit.buffer(s)) == "a"
+    close(hp.history)
 end
 
 fake_repl() do stdin_write, stdout_read, repl
