@@ -170,6 +170,8 @@ A `while` loop parses as `(while condition body)`.
 
 A `for` loop parses as `(for (= var iter) body)`. If there is more than one iteration specification,
 they are parsed as a block: `(for (block (= v1 iter1) (= v2 iter2)) body)`.
+Lowering also accepts `(call in var iter)`, which is how `var in iter` parses on its own, in place of
+`(= var iter)`, both here and in a `generator`.
 
 `break` and `continue` are parsed as 0-argument expressions `(break)` and `(continue)`.
 

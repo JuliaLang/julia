@@ -68,6 +68,9 @@ function dst_eq_to_in(ctx, st::SyntaxTree)
                        [:iteration map_dst_eq_to_in(ctx, is)...]]
         [:(=) l r] ->
             @ast _ st [:in est_to_dst(ctx, l) est_to_dst(ctx, r)]
+        # `l in r` or `l ∈ r`; see `vst1_iter`
+        [:call _ l r] ->
+            @ast _ st [:in est_to_dst(ctx, l) est_to_dst(ctx, r)]
     end
 end
 function map_dst_eq_to_in(ctx, sl)
@@ -423,13 +426,13 @@ function est_to_dst(ctx::SyntaxCompatContext, st::SyntaxTree)
         [:inert _] -> st
         [:module _...] -> st
         [:toplevel _...] -> st
-        [:for [:(=) _ _] body] ->
-            @ast _ st [:for [:iteration(st[1]) dst_eq_to_in(ctx, st[1])] rec(ctx, body)]
         [:for [:block iters...] body] ->
             @ast _ st [:for
                 [:iteration(st[1]) map_dst_eq_to_in(ctx, iters)...]
                 rec(ctx, body)
             ]
+        [:for iter body] ->
+            @ast _ st [:for [:iteration(iter) dst_eq_to_in(ctx, iter)] rec(ctx, body)]
         (_, when=(k = head(st); k === :tuple || k === :vect || k === :braces)) ->
             @ast _ st [k dst_sink_parameters(ctx, children(st))...]
         (_, when=(k = head(st); k === :curly || k === :ref)) ->

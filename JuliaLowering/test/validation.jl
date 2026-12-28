@@ -186,6 +186,13 @@ end
 
 @test !vst1_ok(Expr(:const, Expr(:global, :x)))
 
+# Only a two-argument call to `in` or `∈` can replace the `=` of an iteration specification
+@test vst1_ok(Expr(:for, :(i in 1:3), Expr(:block)))
+@test !vst1_ok(Expr(:for, :(f(i, 1:3)), Expr(:block)))
+@test !vst1_ok(Expr(:for, :(in(i)), Expr(:block)))
+@test !vst1_ok(Expr(:for, :(in(i, 1:3, 1)), Expr(:block)))
+@test !vst1_ok(Expr(:for, :(1 in 1:3), Expr(:block)))
+
 # calldecl name should be syntax
 @test !vst1_ok(Expr(:function, Expr(:call, Base.view, :A), Expr(:block)))
 @test !vst1_ok(Expr(:(=), Expr(:call, Base.view, :A, :idx), 2))

@@ -330,3 +330,25 @@ end
     @test fl_eval(test_mod, ex) == Int[2,4,6]
     @test jl_eval(test_mod, ex; edition=JL_NEW_EDITION) == Int[2,4,6]
 end
+
+# JuliaLang/julia#35532
+@testset "iteration specification given as a call to `$op`" for op in (:in, :∈)
+    evals = (fl_eval, (mod, ex) -> jl_eval(mod, ex; edition=JL_OLD_EDITION), jl_eval)
+    @testset for eval_ in evals
+        spec(lhs, itr) = Expr(:call, op, lhs, itr)
+        compr(args...) = Expr(:comprehension, Expr(:generator, args...))
+        @test eval_(test_mod, :(collect($(Expr(:generator, :(2i), spec(:i, :(1:3))))))) == [2, 4, 6]
+        @test eval_(test_mod, compr(:(2i), spec(:i, :(1:3)))) == [2, 4, 6]
+        @test eval_(test_mod, compr(:((i, j)), spec(:i, :(1:2)), :(j = 3:4))) ==
+            [(1, 3) (1, 4); (2, 3) (2, 4)]
+        # The condition of a filter is not a specification
+        @test eval_(test_mod, compr(:i, Expr(:filter, spec(:i, :(2:5)), spec(:i, :(1:3))))) == [2, 3]
+        @test eval_(test_mod, Expr(:comprehension, Expr(:flatten, Expr(:generator,
+            Expr(:generator, :((i, j)), spec(:j, :(1:i))), spec(:i, :(1:2)))))) ==
+                [(1, 1), (2, 1), (2, 2)]
+        let r = eval_(test_mod, Expr(:typed_comprehension, :Float64,
+                                     Expr(:generator, :(2i), spec(:i, :(1:3)))))
+            @test r isa Vector{Float64} && r == [2, 4, 6]
+        end
+    end
+end

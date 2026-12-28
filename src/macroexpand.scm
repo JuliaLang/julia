@@ -744,13 +744,41 @@
 (define (rename-symbolic-labels e)
   (rename-symbolic-labels- e (table) '()))
 
+;; The parser makes the iteration specification `(= x itr)`, but `x in itr` quoted on its own
+;; is `(call in x itr)`. Rewrite the call to the assignment where a specification is expected.
+(define (iterspec-call-to-assignment e)
+  (cond ((atom? e) e)
+        ((and (eq? (car e) 'call) (length= e 4) (memq (cadr e) '(in ∈)))
+         `(= ,@(cddr e)))
+        ((atom? (cdr e)) e)
+        ((memq (car e) '(escape hygienic-scope))
+         (list* (car e) (iterspec-call-to-assignment (cadr e)) (cddr e)))
+        ((eq? (car e) 'block)  ;; several specifications in a `for`
+         (cons (car e) (map iterspec-call-to-assignment (cdr e))))
+        ((eq? (car e) 'filter) ;; `(filter cond spec...)` in a `generator`
+         (list* (car e) (cadr e) (map iterspec-call-to-assignment (cddr e))))
+        (else e)))
+
+;; Skip what is still to be expanded, like the arguments of a `macrocall` that is left over
+;; from a `macroexpand` with `recursive=false`.
+(define (expand-iterspec-calls e)
+  (if (or (atom? e) (memq (car e) '(quote inert macrocall module toplevel)))
+      e
+      (let ((e (cond ((and (eq? (car e) 'for) (length= e 3))
+                      `(for ,(iterspec-call-to-assignment (cadr e)) ,(caddr e)))
+                     ((and (eq? (car e) 'generator) (length> e 2))
+                      (list* (car e) (cadr e) (map iterspec-call-to-assignment (cddr e))))
+                     (else e))))
+        (cons (car e) (map expand-iterspec-calls (cdr e))))))
+
 ;; macro expander entry point
 
 ;; TODO: delete this file and fold this operation into resolve-scopes
 (define (julia-expand-macroscope e)
   (julia-expand-macroscopes-
    (rename-symbolic-labels
-    (julia-expand-quotes e))))
+    (expand-iterspec-calls
+     (julia-expand-quotes e)))))
 
 (define (julia-bq-macro x)
   (julia-bq-expand x 0))
