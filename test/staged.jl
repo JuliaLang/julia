@@ -350,6 +350,20 @@ let tup = g_vararg_generated()
     @test only(code_lowered(only(methods(f_vararg_generated)).generator.gen)).slotflags[5] == 0x00
 end
 
+# issue #59094: a generator that uses the length of a `Vararg` must not run while that is unknown
+@generated length_known_59094(t::Tuple{Vararg{Any,N}}) where {N} = :($(N isa Int))
+@generated length_known_va_59094(xs::Vararg{Any,N}) where {N} = :($(N isa Int))
+@generated length_compare_59094(t::NTuple{N,T}) where {N,T} = :(1 <= $N)
+@generated length_unused_59094(t::Tuple{Vararg{Any,N}}) where {N} = :(N + 1)
+let r = Ref{Any}((1, 2))
+    @test (r -> length_known_59094(r[]::Tuple))(r)
+    @test (r -> length_known_va_59094((r[]::Tuple)...))(r)
+    @test Base.infer_return_type(length_compare_59094, (Tuple{Vararg{Int}},)) === Any
+    # it may still run if it does not use the length
+    @test (r -> length_unused_59094(r[]::Tuple))(r) === 3
+    @test Base.infer_return_type(length_unused_59094, (Tuple,)) === Int
+end
+
 # respect a given linetable in code generation
 # https://github.com/JuliaLang/julia/pull/47750
 let world = Base.get_world_counter()

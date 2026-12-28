@@ -1960,7 +1960,9 @@ function may_invoke_generator(method::Method, @nospecialize(atype), sparams::Sim
     (nslots >= firstarg + length(sparams) + length(at.parameters)) || return false
 
     for i = 1:nsparams
-        if isa(sparams[i], SimpleVector)
+        # A static parameter whose value is not known is an `svec(tvar, constrained)` marker, or
+        # `Vararg` if it is the unknown length `N` of a `Vararg{T,N}`
+        if isa(sparams[i], SimpleVector) || isvarargtype(sparams[i])
             if (ast_slotflag(code, firstarg + i) & SLOT_USED) != 0
                 return false
             end
