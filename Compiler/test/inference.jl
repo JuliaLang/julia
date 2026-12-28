@@ -9361,6 +9361,10 @@ let rt = Base.infer_return_type(NestedTVarSPtype.mk, (Vector, Any))
     @test rt <: (NestedTVarSPtype.ParamStruct{1, 1, Tuple{Colon}, B, Tuple{UnitRange{Int}}} where B<:Tuple{Vector})
 end
 
+# a static parameter can be a value that is not a type, like `:a`, if its bound allows another one that can
+sparam_bounded_by_sparam(::Val{X}, ::Val{S}) where {S, X<:(Union{S, Vector{T}} where T)} = X
+@test Base.infer_return_type(sparam_bounded_by_sparam, (Val, Val)) === Any
+
 # `Compiler.return_type` on an `OpaqueClosure` should model the declared
 # return type stored in the OC type without inspecting the OC source.
 @test Base.infer_return_type() do
