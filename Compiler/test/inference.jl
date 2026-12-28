@@ -8092,6 +8092,41 @@ end
 @test Base.infer_exception_type(new_too_few_args_inexact, (Type{<:NewArgCount},)) ==
     Union{ErrorException,TypeError}
 
+# `:new` throws a `TypeError` for a type with free type variables
+struct NewTypeVarParameter{T}
+    x::T
+    NewTypeVarParameter(x) = (T = TypeVar(:T); new{T}(x))
+end
+@test !Compiler.is_nothrow(Base.infer_effects(NewTypeVarParameter, (Int,)))
+@test_throws TypeError NewTypeVarParameter(1)
+struct NewFreeTypeVars{S,T}
+    x::S
+    y::T
+end
+@eval new_free_typevars() = $(Expr(:new, NewFreeTypeVars.body.body, 1, 2))
+@eval new_free_typevars_unionall() = $(Expr(:new, NewFreeTypeVars.body, 1, 2))
+@eval new_free_typevars_getfield() = $(Expr(:new, NewFreeTypeVars.body.body, 1, 2)).x
+@eval new_free_typevars_hiddenfields() = $(Expr(:new, Memory.body))
+for f in (new_free_typevars, new_free_typevars_unionall, new_free_typevars_getfield,
+          new_free_typevars_hiddenfields)
+    @test Base.infer_return_type(f, ()) === Union{}
+    @test Base.infer_exception_type(f, ()) == TypeError
+    @test !Compiler.is_nothrow(Base.infer_effects(f, ()))
+    @test_throws TypeError f()
+end
+# a value that is only known to be `==` to such a type may be a type that `:new` accepts
+let T = NewFreeTypeVars.body.body
+    @eval new_free_typevars_inexact(T) = $(Expr(:new, :(T::$(Type{T})), 1, 2))
+    @test Base.infer_return_type(new_free_typevars_inexact, (Any,)) !== Union{}
+    @test_throws TypeError new_free_typevars_inexact(T)
+end
+let T = NewFreeTypeVars{Int,Type{Union{Vector{TypeVar(:T)},Vector}}}
+    @eval new_free_typevars_equal(T) = $(Expr(:new, :(T::$(Type{T})), 1, Vector))
+    @test NewFreeTypeVars{Int,Type{Vector}} == T
+    @test new_free_typevars_equal(NewFreeTypeVars{Int,Type{Vector}}) ===
+        NewFreeTypeVars{Int,Type{Vector}}(1, Vector)
+end
+
 # exception types of atomic intrinsics (#63357)
 function atomic_load_invalid_order(p::Ptr{Int})
     try
