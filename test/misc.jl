@@ -101,6 +101,9 @@ let
     @test warning_str == """
         WARNING: Method definition (::Main.var"#g#outer##0")() in module Main at none:4 overwritten on the same line.
         """
+    # the body function of a method with keyword arguments isn't an anonymous function
+    script = "$redir_err; for i in 1:2; global h(; k=i) = k; end"
+    @test read(`$exename --warn-overwrite=no --startup-file=no -e $script`, String) == ""
 end
 
 # Debugging tool: return the current state of the enable_finalizers counter.

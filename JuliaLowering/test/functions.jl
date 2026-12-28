@@ -2784,6 +2784,29 @@ end
         Tuple{typeof(identity), Int}, nothing, 1, Base.get_world_counter())
         @test only(ms).method.module === Base
     end
+
+    # keyword methods in a loop over types and in a loop over method tables
+    @eval OverlayModule Base.Experimental.@MethodTable mt2
+    JL.include_string(OverlayModule, """
+    for T in (Int, String)
+        Base.Experimental.@overlay mt abs(x::T; k=1) = (T, k)
+    end
+    for t in (mt, mt2)
+        Base.Experimental.@overlay t abs2(x::Int; k=1) = (x, k)
+    end
+    """)
+    find_method(sig, mt) =
+        only(Base._methods_by_ftype(sig, mt, 1, Base.get_world_counter())).method
+    @test invoke(abs, find_method(Tuple{typeof(abs), Int}, OverlayModule.mt), 2) == (Int, 1)
+    @test invoke(abs, find_method(Tuple{typeof(abs), String}, OverlayModule.mt), "") == (String, 1)
+    let ms = [find_method(Tuple{typeof(abs2), Int}, t) for t in (OverlayModule.mt, OverlayModule.mt2)],
+        body = only(filter(startswith("#t#kw_body#") ∘ string, names(OverlayModule; all=true))),
+        body_sig = Tuple{getglobal(OverlayModule, body), Any, typeof(abs2), Int}
+        @test [invoke(abs2, m, 2) for m in ms] == [(2, 1), (2, 1)]
+        # Both use the same body method, so it must not be defined again for `mt2`
+        # (that would be an error during precompilation)
+        @test find_method(body_sig, nothing).primary_world < ms[1].primary_world
+    end
 end
 
 # Static parameters are visible in the whole signature, so a method for one of

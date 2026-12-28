@@ -3026,6 +3026,11 @@ function keywords_method_def_expr(ctx, src, mtable, sparams, argl, body, rett, o
                 SyntaxList(arg1, arg2, pargl...), kwcall_body)
         end
     end
+    # Closure conversion doesn't lift the body method of a global function out of a loop.
+    # It has to do so for overlays if the method table is a local variable, because a
+    # loop over method tables would define the same body method for each of them.
+    is_global = head(mtable) === :identifier ? @ast(ctx, mtable, [:isglobal mtable]) :
+        @ast(ctx, src, true::value)
     if overlay || head(mtable) === :nothing
         ret = @ast ctx src (::nothing)
         if overlay
@@ -3035,14 +3040,14 @@ function keywords_method_def_expr(ctx, src, mtable, sparams, argl, body, rett, o
             mdefs2 = @ast ctx src [:(=) ret mdefs2]
         end
         @ast ctx src [:block
-            [:function_decl m1_name]
+            [:function_decl m1_name is_global]
             [:method_defs m1_name method_def_sparams(ctx, src, sparams) mdefs1]
             [:method_defs (::nothing) method_def_sparams(ctx, src, pos_sparams) mdefs2]
             [:method_defs (::nothing) method_def_sparams(ctx, src, pos_sparams) mdefs3]
             ret]
     else
         @ast ctx src [:block
-            [:function_decl m1_name]
+            [:function_decl m1_name is_global]
             [:no_method_defs m1_name] # hack: define closure type for next decl
             [:function_decl mtable]
             [:method_defs m1_name method_def_sparams(ctx, src, sparams) mdefs1]
