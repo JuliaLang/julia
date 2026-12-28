@@ -527,6 +527,67 @@ JL_DLLEXPORT jl_array_t *jl_find_free_typevars(jl_value_t *v)
     return out;
 }
 
+typedef struct JL_GC_TRACKED_TYPE {
+    jl_svec_t *params;
+    htable_t *group; // may be NULL
+    jl_tvar_t *found;
+} outer_typevar_t;
+
+static int outer_typevar_visit(jl_value_t *t, int pos, jl_typeenv_t *binders, void *ctx) JL_NOTSAFEPOINT
+{
+    if (!jl_is_typevar(t))
+        return jl_is_known_closed(t) ? -1 : 0;
+    if (typeenv_has(binders, (jl_tvar_t*)t))
+        return 0;
+    outer_typevar_t *env = (outer_typevar_t*)ctx;
+    for (size_t i = 0; i < jl_svec_len(env->params); i++) {
+        if (jl_svecref(env->params, i) == t)
+            return 0;
+    }
+    if (env->group != NULL && ptrhash_get(env->group, t) != HT_NOTFOUND)
+        return 0;
+    env->found = (jl_tvar_t*)t;
+    return 1;
+}
+
+JL_TYPE_WALKER(outer_typevar_walk, outer_typevar_visit)
+
+static void check_typedef_part(jl_sym_t *name, const char *kind, const char *part, jl_sym_t *part_name,
+                               jl_value_t *t, outer_typevar_t *env)
+{
+    if (outer_typevar_walk(t, 0, NULL, env))
+        jl_exceptionf(jl_argumenterror_type,
+                      "invalid %s in definition of %s: %s%s references %s, which is neither "
+                      "a type parameter of %s nor a type whose definition is complete",
+                      kind, jl_symbol_name(name), part, part_name ? jl_symbol_name(part_name) : "",
+                      jl_symbol_name(env->found->name), jl_symbol_name(name));
+}
+
+// Check that the definition of the type `name` has no free typevars but its
+// own parameters and those in `group`, the placeholders of the typegroup.
+// The name and the parameters of a struct are typevars while the struct is
+// defined, and a type that is defined inside of its definition can refer to
+// them. Nothing would replace them in that type, so refuse it.
+// `fieldnames` with `fieldtypes`, and `group`, may be NULL.
+void jl_check_typedef_typevars(jl_sym_t *name, jl_svec_t *params, jl_value_t *super,
+                               jl_svec_t *fieldnames, jl_svec_t *fieldtypes, htable_t *group)
+{
+    outer_typevar_t env = { params, group, NULL };
+    for (size_t i = 0; i < jl_svec_len(params); i++) {
+        jl_tvar_t *p = (jl_tvar_t*)jl_svecref(params, i);
+        if (jl_is_typevar(p)) {
+            check_typedef_part(name, "type parameter bound", "bound of ", p->name, p->lb, &env);
+            check_typedef_part(name, "type parameter bound", "bound of ", p->name, p->ub, &env);
+        }
+    }
+    check_typedef_part(name, "subtyping", "supertype", NULL, super, &env);
+    if (fieldtypes != NULL) {
+        for (size_t i = 0; i < jl_svec_len(fieldtypes); i++)
+            check_typedef_part(name, "field type", "type of ", (jl_sym_t*)jl_svecref(fieldnames, i),
+                               jl_svecref(fieldtypes, i), &env);
+    }
+}
+
 // test whether a type has vars bound by the given environment
 static int bound_typevar_visit(jl_value_t *v, int pos, jl_typeenv_t *binders, void *env) JL_NOTSAFEPOINT
 {

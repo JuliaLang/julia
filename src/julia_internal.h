@@ -1226,6 +1226,8 @@ void jl_compute_field_offsets(jl_datatype_t *st) JL_CANSAFEPOINT;
 void jl_copy_layout(jl_datatype_t *st, jl_datatype_t *from) JL_NOTSAFEPOINT;
 void jl_check_valid_supertype(jl_value_t *super, const char *type_name) JL_CANSAFEPOINT;
 void jl_check_field_types(jl_svec_t *ftypes, jl_sym_t *type_name);
+void jl_check_typedef_typevars(jl_sym_t *name, jl_svec_t *params, jl_value_t *super,
+                               jl_svec_t *fieldnames, jl_svec_t *fieldtypes, htable_t *group) JL_CANSAFEPOINT;
 void jl_module_run_initializer(jl_module_t *m) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_binding_t *jl_get_module_binding(jl_module_t *m JL_PROPAGATES_ROOT, jl_sym_t *var, int alloc) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_binding_deprecation_warning(jl_binding_t *b) JL_CANSAFEPOINT;
