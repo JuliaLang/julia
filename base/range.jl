@@ -406,13 +406,19 @@ function steprange_last(start, step, stop)::typeof(stop)
             # Compute remainder as a non-negative number:
             if absdiff isa Signed && absdiff < zero(absdiff)
                 # unlikely, but handle the signed overflow case with unsigned rem
-                overflow_case(absdiff, absstep) = (@noinline; convert(typeof(absdiff), unsigned(absdiff) % absstep))
+                function overflow_case(absdiff, absstep)
+                    @noinline
+                    uabsdiff = unsigned(absdiff)
+                    # this can wrap around if `absstep` does not fit in the type of `absdiff`,
+                    # and then `last` below wraps around back into the range
+                    return oftype(uabsdiff, uabsdiff % absstep) % typeof(absdiff)
+                end
                 remain = overflow_case(absdiff, absstep)
             else
                 remain = convert(typeof(absdiff), absdiff % absstep)
             end
             # Move `stop` closer to `start` if there is a remainder:
-            last = stop > start ? stop - remain : stop + remain
+            last = stop > start ? _range_wrapping_sub(stop, remain) : _range_wrapping_add(stop, remain)
         end
     end
     return last
@@ -421,10 +427,18 @@ end
 function steprange_last_empty(start::Integer, step, stop)::typeof(stop)
     # empty range has a special representation where stop = start-1,
     # which simplifies arithmetic for Signed numbers
-    if step > zero(step)
-        last = _range_wrapping_sub(start, oneunit(step))
+    if start isa _RangeWrappingInteger && stop isa _RangeWrappingInteger
+        # Use the type of the elements, since `step` can be unsigned even if they are not
+        # (if their type is abstract, `start` and `stop` can have different types)
+        start = start % typeof(stop)
+        delta = oneunit(stop)
     else
-        last = _range_wrapping_add(start, oneunit(step))
+        delta = oneunit(step)
+    end
+    if step > zero(step)
+        last = _range_wrapping_sub(start, delta)
+    else
+        last = _range_wrapping_add(start, delta)
     end
     return last
 end
