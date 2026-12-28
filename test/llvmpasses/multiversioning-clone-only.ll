@@ -7,11 +7,12 @@
 ; CHECK: @jl_fvar_idxs = hidden constant [1 x i32] zeroinitializer
 ; CHECK: @jl_gvar_idxs = hidden constant [0 x i32] zeroinitializer
 ; OPAQUE: @subtarget_cloned_gv = hidden global ptr null
+; OPAQUE: @subtarget_cloned_const = private unnamed_addr global ptr null
 ; OPAQUE: @subtarget_cloned.reloc_slot = hidden global ptr @subtarget_cloned.autoinit_trampoline
 ; CHECK: @jl_fvar_count = hidden constant i64 1
 ; OPAQUE: @jl_fvar_ptrs = hidden global [1 x ptr] [ptr @subtarget_cloned]
-; CHECK: @jl_clone_slots = hidden constant [5 x i32]
-; CHECK-SAME: i32 2, i32 0, {{.*}} sub {{.*}}@subtarget_cloned.reloc_slot{{.*}}@jl_clone_slots
+; CHECK: @jl_clone_slots = hidden constant [7 x i32]
+; CHECK-SAME: i32 3, i32 0, {{.*}} sub {{.*}}@subtarget_cloned_const{{.*}} sub {{.*}}@subtarget_cloned.reloc_slot{{.*}}@jl_clone_slots
 ; CHECK: @jl_clone_idxs = hidden constant [13 x i32]
 ; COM: TODO actually check the clone idxs maybe?
 ; OPAQUE: @jl_clone_ptrs = hidden constant [4 x ptr] [ptr @subtarget_cloned.1, ptr @subtarget_cloned.2, ptr @subtarget_cloned, ptr @subtarget_cloned]
@@ -22,6 +23,8 @@
 @jl_fvar_idxs = hidden constant [1 x i32] [i32 0], align 8
 @jl_gvar_idxs = hidden constant [0 x i32] zeroinitializer, align 8
 @subtarget_cloned_gv = hidden global i64* bitcast (i32 (i32)* @subtarget_cloned to i64*), align 8
+; COM: this is written when the image is loaded, so it can't stay constant
+@subtarget_cloned_const = private unnamed_addr constant ptr @subtarget_cloned, align 8
 
 @subtarget_cloned_aliased = alias i32 (i32), i32 (i32)* @subtarget_cloned
 

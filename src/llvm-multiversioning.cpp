@@ -382,7 +382,13 @@ static void annotate_module_clones(Module &M) {
                 if (!uses.done()) {
                     bool slot = false;
                     for (; !uses.done(); uses.next()) {
-                        if (isa<GlobalAlias>(uses.get_info().val)) {
+                        auto val = uses.get_info().val;
+                        // The passes that run before the functions are cloned can replace a load
+                        // from a constant (or from a local variable without stores) by the
+                        // function, which is then used by an instruction after all.
+                        bool foldable = isa<GlobalVariable>(val) &&
+                            (cast<GlobalVariable>(val)->isConstant() || val->hasLocalLinkage());
+                        if (isa<GlobalAlias>(val) || (subtarget_cloned[i] && foldable)) {
                             slot = true;
                             break;
                         }
@@ -844,7 +850,9 @@ void CloneCtx::fix_gv_uses()
                 val = cast<GlobalVariable>(info.val);
             }
             assert(info.use->getOperandNo() == 0);
-            assert(!val->isConstant());
+            // The relocation is written when the image is loaded, so this can't stay in read-only
+            // memory, even if it holds a constant, like a function pointer that is copied from it.
+            val->setConstant(false);
             auto fid = get_func_id(orig_f);
             auto addr = ConstantExpr::getPtrToInt(val, T_size);
             if (info.offset)
