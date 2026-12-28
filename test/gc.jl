@@ -277,6 +277,41 @@ function weakref_generations_test()
     @test weakrefs_cleared(wrs)
 end
 
+# `GC.gc()` collects all garbage, even if the GC is already marking concurrently. That marking
+# keeps the objects that were reachable when it started, and those allocated since.
+@testset "full collection during a concurrent one" begin
+    # in a new process, because MMTk doesn't mark concurrently if the heap is nearly full
+    code = """
+        const root = Ref{Any}()
+        const sink = Ref{Any}()
+        # not inlined, so that the compiler doesn't run the finalizer by itself
+        @noinline function counted(finalized)
+            x = Ref(0)
+            finalizer(_ -> finalized[] += 1, x)
+            return x
+        end
+        function finalized_by_full_collection(delay)
+            finalized = Ref(0)
+            root[] = counted(finalized)
+            pauses = Base.gc_num().pause
+            while Base.gc_num().pause == pauses # until the GC starts by itself
+                sink[] = Vector{Any}(undef, 100)
+            end
+            root[] = nothing
+            counted(finalized)
+            # with a delay, the GC is done marking, but waits for the safepoint in `GC.gc()`
+            Libc.systemsleep(delay)
+            GC.gc()
+            return finalized[]
+        end
+        for delay in (0, 0.5), _ in 1:3
+            n = finalized_by_full_collection(delay)
+            n == 2 || error("finalized \$n of 2 objects with a delay of \$delay s")
+        end
+        """
+    @test success(pipeline(`$(Base.julia_cmd()) --startup-file=no --threads=1 -e $code`; stdout, stderr))
+end
+
 #FIXME: Issue #57103 disabling tests for MMTk, since
 # they rely on information that is specific to the stock GC.
 @static if Base.USING_STOCK_GC
