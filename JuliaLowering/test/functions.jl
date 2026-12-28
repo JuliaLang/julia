@@ -2165,6 +2165,67 @@ end
         """; edition) == 10
     end
 
+    @testset "destructured args: `return` in the generator" begin
+        for (code, expected) in [
+                (raw"""
+                @generated function fdr_long((a, b)); return @legacy_quote_to_syntax :(a + b); end
+                fdr_long((1, 2))
+                """, 3),
+                (raw"""
+                @generated fdr_short((; x, y); k=0) = (return @legacy_quote_to_syntax :(x - y + k))
+                fdr_short((y=1, x=2)), fdr_short((y=1, x=2); k=3)
+                """, (1, 4)),
+                (raw"""
+                function fdr_partial((a, b), c=10)
+                    if @generated
+                        return @legacy_quote_to_syntax :(a + b + c)
+                    else
+                        return "nongen"
+                    end
+                end
+                fdr_partial((1, 2)), fdr_partial((1, 2), 3)
+                """, (13, 6)),
+                # Only some paths return, and only from the generator itself
+                (raw"""
+                @generated function fdr_paths((a, b)::T) where {T}
+                    inner(x) = return x
+                    for i in 1:fieldcount(T)
+                        try
+                            fieldtype(T, i) == Int && return @legacy_quote_to_syntax :((a, $(inner(i))))
+                        finally
+                            map(x -> (return x), 1:2)
+                        end
+                    end
+                    @legacy_quote_to_syntax quote
+                        a > 0 && return b
+                        a
+                    end
+                end
+                fdr_paths((1, 2)), fdr_paths((1.0, 2)), fdr_paths((1.0, 2.0)), fdr_paths((-1.0, 2.0))
+                """, ((1, 1), (1.0, 2), 2.0, -1.0)),
+                (raw"""
+                @generated function fdr_nested((a, b)::Tuple{T, T}) where {T}
+                    return (T == Int && return @legacy_quote_to_syntax :(a - b);
+                            @legacy_quote_to_syntax :(a + b))
+                end
+                fdr_nested((1, 2)), fdr_nested((1.0, 2.0))
+                """, (-1, 3.0)),
+                (raw"""
+                @generated fdr_underscore((a, _), (_, _), c) = @legacy_quote_to_syntax :(a + c)
+                @generated fdr_underscore((a, _), (_, _)) = (return @legacy_quote_to_syntax :(a))
+                fdr_underscore((1, 2), (3, 4), 5), fdr_underscore((1, 2), (3, 4))
+                """, (6, 1))]
+            @test jl_eval(test_mod, code; edition) == expected
+            edition == JL_OLD_EDITION && @test fl_eval(test_mod, code) == expected
+        end
+        # The returned value is checked as without destructured args
+        edition == JL_OLD_EDITION || @test_throws(
+            "expected `Syntax` from generated function", jl_eval(test_mod, raw"""
+            @generated function fdr_expr((a, b)); return :(a + b); end
+            fdr_expr((1, 2))
+            """; edition))
+    end
+
     @testset "keyword args" begin
         genfunc_f = jl_eval(test_mod, raw"""
         function (parg::Tuple{T}; kw) where {T}
