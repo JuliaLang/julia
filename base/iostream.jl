@@ -603,10 +603,13 @@ function readbytes_all!(s::IOStream, b::MutableDenseArrayType{UInt8}, nb::Intege
                     rethrow()
                 end
             end
+            n = min(lb-nr, nb-nr)
             thisr = Int(ccall(:ios_readall, Csize_t, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t),
-                            s.ios, pointer(b, nr+1), min(lb-nr, nb-nr)))
+                            s.ios, pointer(b, nr+1), n))
             nr += thisr
-            (nr == nb || thisr == 0 || _eof_nolock(s)) && break
+            # `ios_readall` gives less than `n` only at the end. Do not look for the end again
+            # then: a terminal would wait for more input.
+            (nr == nb || thisr < n || _eof_nolock(s)) && break
         end
         nr < nb && (err = _readerror_nolock(s))
         l && unlock(slock)
@@ -669,24 +672,25 @@ function read(s::IOStream)
         nb = ccall(:ios_fillbuf, Cssize_t, (Ptr{Cvoid},), s.ios)
         err = _readerror_nolock(s)
         err == 0 || throw_readerror(s, err)
-        if nb != -1
+        if nb == 0
+            b = StringVector(0)
+        elseif nb != -1
+            # This was all of a regular file. But a pipe, a terminal or a file in `/proc` can
+            # give less than requested before its end, so go on until there is no more data.
             b = StringVector(nb)
-            readbytes_all!(s, b, nb)
+            nr = readbytes_all!(s, b, typemax(Int))
+            resize!(b, nr)
         else
-            sz = try # filesize is just a hint, so ignore if it fails
-                filesize(s)
-            catch ex
-                ex isa IOError || rethrow()
-                Int64(-1)
-            end
+            # The size is just a hint. It is -1 for a pipe, and 0 for some other special files.
+            sz = ccall(:ios_filesize, Int64, (Ptr{Cvoid},), s.ios)
             if sz > 0
                 pos = position(s)
                 if pos > 0
                     sz -= pos
                 end
             end
-            b = StringVector(sz < 0 ? 1024 : sz)
-            nr = readbytes_all!(s, b, sz < 0 ? typemax(Int) : sz)
+            b = StringVector(sz <= 0 ? 1024 : sz)
+            nr = readbytes_all!(s, b, sz <= 0 ? typemax(Int) : sz)
             resize!(b, nr)
         end
         return b

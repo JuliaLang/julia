@@ -2340,6 +2340,14 @@ end
 # issue #39259, shadowing `ARGS`
 @test "" == test_read_success(`$(Base.julia_cmd()) --startup-file=no -e 'ARGS=1'`)
 
+if Sys.isunix()
+    @testset "program file that is a pipe" begin
+        code = "println(PROGRAM_FILE); foreach(println, ARGS)"
+        cmd = `$(Base.julia_cmd()) --startup-file=no /dev/stdin foo bar`
+        @test readlines(pipeline(cmd, stdin=IOBuffer(code))) == ["/dev/stdin", "foo", "bar"]
+    end
+end
+
 @testset "- as program file reads from stdin" begin
     for args in (`- foo bar`, `-- - foo bar`)
         cmd = `$(Base.julia_cmd()) --startup-file=no $(args)`

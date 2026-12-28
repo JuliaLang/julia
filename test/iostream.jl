@@ -107,6 +107,30 @@ end
     end
 end
 
+if Sys.isunix()
+    isdefined(Main, :FakePTYs) || @eval Main include("testhelpers/FakePTYs.jl")
+    @testset "read all of a file of unknown size" begin
+        # more data in a pipe than fits into the buffer
+        mktempdir() do dir
+            data = rand(UInt8, 200_000)
+            file = joinpath(dir, "file")
+            write(file, data)
+            fifo = Libc.mkfifo(joinpath(dir, "fifo"))
+            writer = run(`sh -c 'cat "$1" > "$2"' sh $file $fifo`, wait=false)
+            @test read(fifo) == data
+            @test success(writer)
+        end
+        # a terminal gives one line at a time, and a single empty read at the end (^D)
+        Main.FakePTYs.with_fake_pty() do pts, ptm
+            terminal = fdio(Base.cconvert(Cint, pts), true)
+            write(ptm, "a\nb\n\x04c\n\x04")
+            @test read(terminal, String) == "a\nb\n"
+            @test read(terminal, String) == "c\n"
+            close(terminal)
+        end
+    end
+end
+
 @testset "issue #27951" begin
     a = UInt8[1 3; 2 4]
     s = view(a, [1,2], :)

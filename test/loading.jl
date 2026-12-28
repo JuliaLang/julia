@@ -742,6 +742,21 @@ end
     exc.prefix
 end == "opening file $(repr(joinpath(@__DIR__, "notarealfile.jl")))"
 
+@testset "include of a path that is not a regular file" begin
+    mktempdir() do dir
+        missing_file = joinpath(dir, "missing.jl")
+        for (path, errnum) in ((missing_file, Libc.ENOENT), (dir, Libc.EISDIR))
+            err = try; include(path); catch e; e; end
+            @test err isa SystemError
+            @test err.prefix == "opening file $(repr(path))"
+            @test err.errnum == errnum
+        end
+    end
+    if Sys.isunix()
+        @test include("/dev/null") === nothing
+    end
+end
+
 old_act_proj = Base.ACTIVE_PROJECT[]
 pushfirst!(LOAD_PATH, "@")
 try

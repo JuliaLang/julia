@@ -3051,9 +3051,15 @@ function _include_dependency!(dep_list::Vector{Any}, track_dependencies::Bool,
         path = normpath(joinpath(dirname(prev), _path))
     end
     if !track_dependencies[]
-        if !path_may_be_dir && !isfile(path)
-            throw(SystemError("opening file $(repr(path))", Libc.ENOENT))
-        elseif path_may_be_dir
+        if !path_may_be_dir
+            # Do not require a regular file: code can also come from a pipe or a device.
+            st = stat(path)
+            if !ispath(st)
+                throw(SystemError("opening file $(repr(path))", Libc.ENOENT))
+            elseif isdir(st)
+                throw(SystemError("opening file $(repr(path))", Libc.EISDIR))
+            end
+        else
             # the check of `Filesystem.isreadable`, which does not tell why it fails
             R_OK = 0x04
             err = ccall(:jl_fs_access, Cint, (Cstring, Cint), path, R_OK)
