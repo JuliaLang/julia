@@ -293,4 +293,30 @@ const (; pd_const_a, pd_const_b) = (pd_const_a = 1, pd_const_b = 2)
 @test test_mod.pd_const_a == 1 && isconst(test_mod, :pd_const_a)
 @test test_mod.pd_const_b == 2 && isconst(test_mod, :pd_const_b)
 
+# Names of only underscores are read as properties, but not assigned
+@test JuliaLowering.include_string(test_mod, """
+let
+    (; a, _, __::Int) = (a=1, _=2, __=3)
+    a
+end
+""") == 1
+@test_throws FieldError JuliaLowering.include_string(test_mod, """
+let
+    (; a, _) = (a=1, b=2)
+end
+""")
+@test JuliaLowering.include_string(test_mod, """
+let f((; a, _), b) = (a, b)
+    f((a=1, _=2), 3)
+end
+""") == (1, 3)
+@test JuliaLowering.include_string(test_mod, """
+[a for (; _, a) in [(a=1, _=2), (a=3, _=4)]]
+""") == [1, 3]
+@test JuliaLowering.include_string(test_mod, """
+const (; pd_const_c, _) = (pd_const_c = 3, _ = 4)
+""") == (pd_const_c = 3, _ = 4)
+@test test_mod.pd_const_c == 3 && isconst(test_mod, :pd_const_c)
+@test !isdefined(test_mod, :_)
+
 end

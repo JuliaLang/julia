@@ -439,9 +439,10 @@ function expand_property_destruct(ctx, ex, is_const)
     stmts = SyntaxList()
     rhs1 = emit_assign_tmp(stmts, ctx, expand_forms_2(ctx, rhs))
     for prop in children(params)
-        propname = head(prop) == :identifier                           ? prop    :
-                   head(prop) == :(::) && head(prop[1]) == :identifier ? prop[1] :
-                   throw(LoweringError(prop, "invalid assignment location"))
+        propname = head(prop) == :(::) ? prop[1] : prop
+        if head(propname) != :identifier && head(propname) != :placeholder
+            throw(LoweringError(prop, "invalid assignment location"))
+        end
         asgn = @ast ctx rhs1 [:(=)
             prop
             [:call
