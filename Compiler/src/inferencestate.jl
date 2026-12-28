@@ -409,7 +409,9 @@ mutable struct InferenceState{I<:AbstractInterpreter}
             bb_vartable1[i] = VarState(argtyp, #= ssadef =# 0, i > nargtypes)
         end
         src.ssavaluetypes = ssavaluetypes = Any[ NOT_FOUND for _ = 1:nssavalues ]
-        ssaflags = copy(src.ssaflags)
+        # An `@assume_effects` on a block of code sets the flags of all its statements. For calls, they are
+        # set anew when these are analyzed, but not for jumps, which must never look removable.
+        ssaflags = UInt32[flag & ~(IR_FLAG_EFFECT_FREE | IR_FLAG_TERMINATES) for flag in src.ssaflags]
 
         unreachable = BitSet()
         pclimitations = IdSet{InferenceState}()
