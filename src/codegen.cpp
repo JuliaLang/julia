@@ -8479,7 +8479,7 @@ static Function *emit_modifyhelper(jl_codectx_t &ctx2, const jl_cgval_t &op, con
     ArgTy.push_back(elty);
     if (rhs.V)
         ArgTy.push_back(rhs.V->getType());
-    if (rhs.Vboxed)
+    if (rhs.Vboxed && !rhs.isboxed) // `V` is the same value if `isboxed`
         ArgTy.push_back(rhs.Vboxed->getType());
     if (rhs.TIndex)
         ArgTy.push_back(rhs.TIndex->getType());
@@ -8498,7 +8498,7 @@ static Function *emit_modifyhelper(jl_codectx_t &ctx2, const jl_cgval_t &op, con
     if (rhs.V)
         rhs.V = &*AI++;
     if (rhs.Vboxed)
-        rhs.Vboxed = &*AI++;
+        rhs.Vboxed = rhs.isboxed ? rhs.V : &*AI++;
     if (rhs.TIndex)
         rhs.TIndex = &*AI++;
     if (!rhs.inline_roots.empty()) {

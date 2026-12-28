@@ -3098,7 +3098,7 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
         SmallVector<Value*,0> Args = {ptr, op, ctx.builder.getInt8((unsigned)Order), ctx.builder.getInt8(SyncScope::System)};
         if (rhs.V)
             Args.push_back(rhs.V);
-        if (rhs.Vboxed)
+        if (rhs.Vboxed && !rhs.isboxed)
             Args.push_back(rhs.Vboxed);
         if (rhs.TIndex)
             Args.push_back(rhs.TIndex);
