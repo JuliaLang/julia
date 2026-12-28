@@ -1795,7 +1795,7 @@ WIN_LD_EXE_CRT_START := $(build_private_libdir)/crt2.o $(build_private_libdir)/c
 WIN_LD_CRT_END_OBJ := $(build_private_libdir)/crtend.o
 WIN_LD_CRT_END := $(WIN_MINGW_CRT_LIBS) $(WIN_LD_CRT_END_OBJ)
 WIN_LD_STDCXX := $(build_shlibdir)/$(call versioned_libname,libstdc++,6)
-WIN_SYSTEM_LIBS := -lpsapi -lkernel32 -lws2_32 -liphlpapi -lwinmm -ldbghelp -luserenv -lsecur32 -lsynchronization -latomic -lole32
+WIN_SYSTEM_LIBS := -lpsapi -lkernel32 -lws2_32 -liphlpapi -lwinmm -ldbghelp -luserenv -lsecur32 -lsynchronization -latomic -lole32 -lntdll
 DLLTOOL := $(CROSS_COMPILE)dlltool
 ifeq ($(BINARY),64)
 DLLTOOL_MACHINE := i386:x86-64

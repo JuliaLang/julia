@@ -16,6 +16,7 @@
 #include <malloc.h>
 #include <io.h>
 #include <fcntl.h>
+#include <winternl.h>
 #define fileno _fileno
 //#define lseek _lseek
 #else
@@ -999,6 +1000,8 @@ static int open_cloexec(const char *path, int flags, mode_t mode)
 }
 #endif
 
+static ios_t *_ios_fd(ios_t *s, long fd, int isfile, int own);
+
 ios_t *ios_file(ios_t *s, const char *fname, int rd, int wr, int create, int trunc)
 {
     int flags;
@@ -1036,7 +1039,7 @@ ios_t *ios_file(ios_t *s, const char *fname, int rd, int wr, int create, int tru
     if (fd == -1)
         goto open_file_err;
 
-    s = ios_fd(s, fd, 1, 1);
+    s = _ios_fd(s, fd, 1, 1);
     s->fpos = 0;
     if (!rd)
         s->readable = 0;
@@ -1085,7 +1088,8 @@ ios_t *ios_static_buffer(ios_t *s, char *buf, size_t sz)
     return s;
 }
 
-ios_t *ios_fd(ios_t *s, long fd, int isfile, int own)
+// The stream is marked as readable and writable, whatever the descriptor allows.
+static ios_t *_ios_fd(ios_t *s, long fd, int isfile, int own)
 {
     _ios_init(s);
     s->fd = fd;
@@ -1097,6 +1101,31 @@ ios_t *ios_fd(ios_t *s, long fd, int isfile, int own)
         s->bm = bm_none;
     if (fd == STDOUT_FILENO)
         s->bm = bm_line;
+    return s;
+}
+
+// The stream is readable and writable if the descriptor is. If the system does not tell, for
+// example because the descriptor is not open, it is marked as both.
+ios_t *ios_fd(ios_t *s, long fd, int isfile, int own)
+{
+    if (_ios_fd(s, fd, isfile, own) == NULL)
+        return NULL;
+#if defined(_OS_WINDOWS_)
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    PUBLIC_OBJECT_BASIC_INFORMATION info;
+    if (h != INVALID_HANDLE_VALUE &&
+        NT_SUCCESS(NtQueryObject(h, ObjectBasicInformation, &info, sizeof(info), NULL))) {
+        s->readable = (info.GrantedAccess & FILE_READ_DATA) != 0;
+        s->writable = (info.GrantedAccess & (FILE_WRITE_DATA | FILE_APPEND_DATA)) != 0;
+    }
+#else
+    int flags = fcntl(fd, F_GETFL);
+    if (flags != -1) {
+        int mode = flags & O_ACCMODE;
+        s->readable = mode == O_RDONLY || mode == O_RDWR;
+        s->writable = mode == O_WRONLY || mode == O_RDWR;
+    }
+#endif
     return s;
 }
 
@@ -1117,21 +1146,23 @@ void ios_init_stdstreams(void)
     _setmode(STDERR_FILENO, _O_BINARY);
 #endif
 
+    // The access mode that these descriptors have now does not matter: another file can take
+    // their place later, for example by `redirect_stderr`.
     ios_stdin = (ios_t*)malloc_s(sizeof(ios_t));
-    ios_fd(ios_stdin, STDIN_FILENO, 0, 0);
+    _ios_fd(ios_stdin, STDIN_FILENO, 0, 0);
 
     ios_stdout = (ios_t*)malloc_s(sizeof(ios_t));
-    ios_fd(ios_stdout, STDOUT_FILENO, 0, 0);
+    _ios_fd(ios_stdout, STDOUT_FILENO, 0, 0);
     ios_stdout->bm = bm_line;
 
     ios_stderr = (ios_t*)malloc_s(sizeof(ios_t));
-    ios_fd(ios_stderr, STDERR_FILENO, 0, 0);
+    _ios_fd(ios_stderr, STDERR_FILENO, 0, 0);
     ios_stderr->bm = bm_none;
 
     // this 'safe' variant must use `bm_none` to avoid memory allocation
     // in an async-signal context
     ios_safe_stderr = (ios_t*)malloc_s(sizeof(ios_t));
-    ios_fd(ios_safe_stderr, STDERR_FILENO, 0, 0);
+    _ios_fd(ios_safe_stderr, STDERR_FILENO, 0, 0);
     ios_safe_stderr->bm = bm_none;
 }
 

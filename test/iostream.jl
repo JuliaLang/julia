@@ -278,6 +278,23 @@ end
     @test all(T -> T === Bool, Base.return_types(eof, (IO,)))
 end
 
+@testset "access mode of a file descriptor" begin
+    mktemp() do path, _
+        write(path, "abc")
+        for (mode, readable, writable) in (("r", true, false), ("a", false, true), ("r+", true, true))
+            open(path, mode) do file
+                io = fdio(Base.cconvert(Cint, fd(file)))
+                @test isreadable(io) == readable
+                @test iswritable(io) == writable
+                writable || @test_throws ArgumentError write(io, "x")
+                # `fdopen` refuses a mode that the descriptor does not allow
+                @test close(Libc.FILE(io)) === nothing
+            end
+        end
+        @test read(path, String) == "abc"
+    end
+end
+
 @testset "fd" begin
     @test open(fd, tempname(), "w") isa RawFD
 end
