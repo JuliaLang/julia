@@ -916,6 +916,10 @@ tests = [
         "outer <| x = rhs"  =>  "(iteration (in (call-i outer <| x) rhs))"
         "outer i = rhs"     =>  "(iteration (in (outer i) rhs))"
         "outer (x,y) = rhs" =>  "(iteration (in (outer (tuple-p x y)) rhs))"
+        # Recovery from missing parentheses
+        "x, y in iter"      =>  "(iteration (in (error (tuple x y)) iter))"
+        "x in xs, i, (a, b) in iter, y in ys"  =>  "(iteration (in x xs) (in (error (tuple i (tuple-p a b))) iter) (in y ys))"
+        "x, outer (a, b) in iter"  =>  "(iteration (in (error (tuple x (outer (tuple-p a b)))) iter))"
     ],
     JuliaSyntax.parse_paren => [
         # Tuple syntax with commas
@@ -1364,6 +1368,7 @@ parsestmt_test_specs = [
     "(x for x = xs a)"      =>  "(parens (generator x (iteration (in x xs))) (error-t a))"
     "(x for x = xs a, b)"   =>  "(parens (generator x (iteration (in x xs))) (error-t a ✘ b))"
     "f(x for x = xs a)"     =>  "(call f (generator x (iteration (in x xs))) (error-t a))"
+    "f(x for x = xs, a, b)" =>  "(call f (generator x (iteration (in x xs) (in a (error b)))))"
 
     # typegroup as identifier on older versions
     ((v=v"1.12",), "typegroup = 3")  =>  "(= typegroup 3)"
