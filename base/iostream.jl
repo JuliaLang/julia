@@ -458,7 +458,8 @@ function readavailable(s::IOStream; cancel::CancelTokenArg=DEFAULT_CANCEL)
     lock(s.lock)
     nb = ccall(:jl_nb_available, Int32, (Ptr{Cvoid},), s.ios)
     if nb == 0
-        ccall(:ios_fillbuf, Cssize_t, (Ptr{Cvoid},), s.ios)
+        # not `ios_fillbuf`, which reads nothing if the buffer is full but used up
+        ccall(:ios_readprep, Csize_t, (Ptr{Cvoid}, Csize_t), s.ios, 1)
         nb = ccall(:jl_nb_available, Int32, (Ptr{Cvoid},), s.ios)
         err = _readerror_nolock(s)
         if err != 0

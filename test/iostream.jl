@@ -273,6 +273,35 @@ end
     end
 end
 
+@testset "readavailable(::IOStream) refills a buffer that is used up" begin
+    mktemp() do path, file
+        data = rand(UInt8, 100_000)
+        write(file, data)
+        close(file)
+        for n in (0, 10)
+            open(path) do io
+                result = read(io, n)
+                while true
+                    chunk = readavailable(io)
+                    isempty(chunk) && break
+                    append!(result, chunk)
+                end
+                @test result == data
+                @test eof(io)
+            end
+        end
+        # the buffer can also be full of data that was written
+        n = open(length∘readavailable, path)
+        @test 0 < n < length(data)
+        open(path, "r+") do io
+            write(io, zeros(UInt8, n))
+            chunk = readavailable(io)
+            @test !isempty(chunk)
+            @test chunk == data[n .+ eachindex(chunk)]
+        end
+    end
+end
+
 @testset "inference" begin
     @test all(T -> T <: Union{UInt, Int}, Base.return_types(unsafe_write, (IO, Ptr{UInt8}, UInt)))
     @test all(T -> T === Bool, Base.return_types(eof, (IO,)))
