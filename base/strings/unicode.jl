@@ -430,7 +430,7 @@ false
 function islowercase(c::AbstractChar)
     # `unsafe_codepoint` is sound here because of the `ismalformed` guard;
     # this lets the compiler infer `:nothrow` for `islowercase(::Char)`.
-    ismalformed(c) ? false :
+    ismalformed(c) || isoverlong(c) ? false :
         !iszero(@assume_effects :foldable :nothrow @ccall utf8proc_islower(unsafe_codepoint(c)::UInt32)::Cint)
 end
 
@@ -459,7 +459,7 @@ false
 function isuppercase(c::AbstractChar)
     # `unsafe_codepoint` is sound here because of the `ismalformed` guard;
     # this lets the compiler infer `:nothrow` for `isuppercase(::Char)`.
-    ismalformed(c) ? false :
+    ismalformed(c) || isoverlong(c) ? false :
         !iszero(@assume_effects :foldable :nothrow @ccall utf8proc_isupper(unsafe_codepoint(c)::UInt32)::Cint)
 end
 

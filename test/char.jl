@@ -391,6 +391,7 @@ end
             @test f(ch) === ch
             @test f(s) == s
         end
+        @test !isuppercase(ch) && !islowercase(ch)
         @test uppercasefirst(s * "bc") == s * "bc"
         @test lowercasefirst(s * "BC") == s * "BC"
     end
