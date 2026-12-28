@@ -16,6 +16,17 @@ declare ptr @ijl_box_int64(i64)
 declare ptr @ijl_apply_generic(ptr, ptr, i32)
 declare i32 @tail_target(ptr)
 declare ptr @julia.pointer_from_objref(ptr addrspace(11))
+declare ptr addrspace(10) @next_object(ptr addrspace(11))
+declare <2 x ptr addrspace(10)> @next_objects()
+declare i64 @next_value(i64)
+declare token @llvm.julia.gc_preserve_begin(...)
+declare void @llvm.julia.gc_preserve_end(token)
+declare void @fill(ptr)
+declare void @gather(<2 x ptr addrspace(11)>)
+declare <4 x ptr addrspace(11)> @llvm.vector.insert.v4p11.v2p11(<4 x ptr addrspace(11)>, <2 x ptr addrspace(11)>, i64)
+
+@constant = private unnamed_addr constant i64 1
+@table = private unnamed_addr constant [2 x ptr addrspace(11)] [ptr addrspace(11) addrspacecast (ptr @constant to ptr addrspace(11)), ptr addrspace(11) null]
 
 ; Test basic cancellation point lowering with reset_ctx cleared before return
 define i32 @test_cancellation_point() {
@@ -27,8 +38,7 @@ entry:
 ; CHECK: %reset_ctx_ptr = getelementptr i8, ptr %current_task
 ; If this frame's region is still published (an earlier point of this frame
 ; established it and nothing tore it), the whole establishment - safepoint
-; included - is skipped: every delivery throws, so landing at the earlier
-; setjmp is equivalent.
+; included - is skipped: landing at the earlier setjmp is equivalent.
 ; CHECK: %reset_ctx_prev = load atomic volatile ptr, ptr %reset_ctx_ptr monotonic
 ; CHECK-NEXT: %region_live = icmp eq ptr %reset_ctx_prev, %cancel_ucontext
 ; CHECK-NEXT: br i1 %region_live, label %cancel_pt_cont, label %cancel_establish
@@ -379,6 +389,289 @@ entry:
   %result = call i32 @julia.cancellation_point()
   %r = musttail call ptr @julia.pointer_from_objref(ptr addrspace(11) %obj)
   ret ptr %r
+}
+
+; %field changes in each round and is used behind the point. LateLowerGC could
+; not root it if it were loaded from an alloca, so its object is saved instead.
+define void @test_changing_derived(ptr addrspace(11) %field0) {
+entry:
+; CHECK-LABEL: @test_changing_derived
+; CHECK: %reset_ctx_prev = load atomic volatile ptr, ptr %reset_ctx_ptr monotonic
+; CHECK-NEXT: store atomic volatile ptr null, ptr %reset_ctx_ptr monotonic
+; CHECK-NEXT: fence syncscope("singlethread") seq_cst
+; CHECK-NEXT: %region_live = icmp eq ptr %reset_ctx_prev, %cancel_ucontext
+; CHECK-NEXT: store volatile ptr addrspace(10) %obj, ptr %obj.saved
+; CHECK-NEXT: br i1 %region_live, label %cancel_update, label %cancel_establish
+; CHECK: cancel_update:
+; CHECK-NEXT: store atomic volatile ptr %cancel_ucontext, ptr %reset_ctx_ptr release
+; CHECK: cancel_pt_cont:
+; CHECK-NEXT: [[OBJ:%.*]] = load volatile ptr addrspace(10), ptr %obj.saved
+; CHECK-NEXT: [[FIELD:%.*]] = addrspacecast ptr addrspace(10) [[OBJ]] to ptr addrspace(11)
+; CHECK-NEXT: call ptr addrspace(10) @next_object(ptr addrspace(11) [[FIELD]])
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %obj0 = call ptr addrspace(10) @next_object(ptr addrspace(11) %field0)
+  br label %loop
+loop:
+  %obj = phi ptr addrspace(10) [ %obj0, %entry ], [ %next, %loop ]
+  %field = addrspacecast ptr addrspace(10) %obj to ptr addrspace(11)
+  %result = call i32 @julia.cancellation_point()
+  %next = call ptr addrspace(10) @next_object(ptr addrspace(11) %field), !julia.reset_safe !0
+  br label %loop
+}
+
+; %field is an address in %memory or in %obj, as for a small union. A reset needs
+; the address, and the object if there is one.
+define void @test_changing_derived_phi(ptr %memory) {
+entry:
+; CHECK-LABEL: @test_changing_derived_phi
+; CHECK: [[OBJ:%.*]] = phi ptr addrspace(10) [ null, %entry ], [ %obj, %cancel_pt_cont ]
+; CHECK: %field.address = addrspacecast ptr addrspace(11) %field to ptr
+; CHECK-DAG: store volatile ptr %field.address, ptr %field.address.saved
+; CHECK-DAG: store volatile ptr addrspace(10) [[OBJ]], ptr [[SAVED:%.*]], align
+; CHECK: call i32 @{{.*}}setjmp
+; CHECK-DAG: [[ADDRESS:%.*]] = load volatile ptr, ptr %field.address.saved
+; CHECK-DAG: [[OBJ:%.*]] = load volatile ptr addrspace(10), ptr [[SAVED]]
+; CHECK: [[LOADED:%.*]] = call ptr addrspace(13) @julia.gc_loaded(ptr addrspace(10) [[OBJ]], ptr [[ADDRESS]])
+; CHECK-NEXT: [[FIELD:%.*]] = addrspacecast ptr addrspace(13) [[LOADED]] to ptr addrspace(11)
+; CHECK-NEXT: call ptr addrspace(10) @next_object(ptr addrspace(11) [[FIELD]])
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %unboxed = addrspacecast ptr %memory to ptr addrspace(11)
+  br label %loop
+loop:
+  %field = phi ptr addrspace(11) [ %unboxed, %entry ], [ %boxed, %loop ]
+  %result = call i32 @julia.cancellation_point()
+  %obj = call ptr addrspace(10) @next_object(ptr addrspace(11) %field), !julia.reset_safe !0
+  %boxed = addrspacecast ptr addrspace(10) %obj to ptr addrspace(11)
+  br label %loop
+}
+
+; %slot is the address of a reference in %obj, or in the data of a Memory
+define void @test_changing_objref_slot(ptr addrspace(11) %field0) {
+entry:
+; CHECK-LABEL: @test_changing_objref_slot
+; CHECK: %slot.address = addrspacecast ptr addrspace(11) %slot to ptr
+; CHECK: %data_slot.address = addrspacecast ptr addrspace(13) %data_slot to ptr
+; CHECK: cancel_pt_cont:
+; CHECK-DAG: [[OBJ:%.*]] = load volatile ptr addrspace(10), ptr %obj.saved
+; CHECK-DAG: [[SLOT:%.*]] = load volatile ptr, ptr %slot.address.saved
+; CHECK-DAG: [[DATA_SLOT:%.*]] = load volatile ptr, ptr %data_slot.address.saved
+; CHECK-DAG: call ptr addrspace(13) @julia.gc_loaded(ptr addrspace(10) [[OBJ]], ptr [[SLOT]])
+; CHECK-DAG: call ptr addrspace(13) @julia.gc_loaded(ptr addrspace(10) [[OBJ]], ptr [[DATA_SLOT]])
+; CHECK: load atomic ptr addrspace(10), ptr addrspace(11)
+; CHECK: load atomic ptr addrspace(10), ptr addrspace(13)
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %obj0 = call ptr addrspace(10) @next_object(ptr addrspace(11) %field0)
+  br label %loop
+loop:
+  %obj = phi ptr addrspace(10) [ %obj0, %entry ], [ %next, %loop ]
+  %derived = addrspacecast ptr addrspace(10) %obj to ptr addrspace(11)
+  %field = getelementptr inbounds i8, ptr addrspace(11) %derived, i64 8
+  %slot = call ptr addrspace(11) @julia.objref_slot.p11(ptr addrspace(11) %field)
+  %raw = call ptr @julia.pointer_from_objref(ptr addrspace(11) %derived)
+  %data = call ptr addrspace(13) @julia.gc_loaded(ptr addrspace(10) %obj, ptr %raw)
+  %data_slot = call ptr addrspace(13) @julia.objref_slot.p13(ptr addrspace(13) %data)
+  %result = call i32 @julia.cancellation_point()
+  %x = load atomic ptr addrspace(10), ptr addrspace(11) %slot unordered, align 8
+  %y = load atomic ptr addrspace(10), ptr addrspace(13) %data_slot unordered, align 8
+  %x_derived = addrspacecast ptr addrspace(10) %x to ptr addrspace(11)
+  %y_derived = addrspacecast ptr addrspace(10) %y to ptr addrspace(11)
+  %z = call ptr addrspace(10) @next_object(ptr addrspace(11) %x_derived), !julia.reset_safe !0
+  %next = call ptr addrspace(10) @next_object(ptr addrspace(11) %y_derived), !julia.reset_safe !0
+  br label %loop
+}
+declare ptr addrspace(13) @julia.gc_loaded(ptr addrspace(10), ptr)
+declare ptr addrspace(13) @julia.objref_slot.p13(ptr addrspace(13))
+
+; The same for the elements of a vector, as the LoopVectorizer makes for a gather
+define void @test_changing_derived_vector(ptr addrspace(11) %field) {
+entry:
+; CHECK-LABEL: @test_changing_derived_vector
+; CHECK: cancel_pt_cont:
+; CHECK: [[OBJ:%.*]] = load volatile ptr addrspace(10), ptr %obj.saved
+; CHECK: call ptr addrspace(13) @julia.gc_loaded(ptr addrspace(10) [[OBJ]], ptr
+; CHECK: call ptr addrspace(13) @julia.gc_loaded(ptr addrspace(10) [[OBJ]], ptr
+; CHECK: [[FIELDS0:%.*]] = insertelement <2 x ptr addrspace(11)> poison, ptr addrspace(11) %{{.*}}, i64 0
+; CHECK-NEXT: [[FIELDS:%.*]] = insertelement <2 x ptr addrspace(11)> [[FIELDS0]], ptr addrspace(11) %{{.*}}, i64 1
+; CHECK-NEXT: call void @gather(<2 x ptr addrspace(11)> [[FIELDS]])
+  %pgcstack = call ptr @julia.get_pgcstack()
+  br label %loop
+loop:
+  %obj = call ptr addrspace(10) @next_object(ptr addrspace(11) %field)
+  %derived = addrspacecast ptr addrspace(10) %obj to ptr addrspace(11)
+  %fields = getelementptr i8, ptr addrspace(11) %derived, <2 x i64> <i64 8, i64 72>
+  %result = call i32 @julia.cancellation_point()
+  call void @gather(<2 x ptr addrspace(11)> %fields), !julia.reset_safe !0
+  br label %loop
+}
+
+; The objects of %all are only in its upper half, and %i is not constant.
+define void @test_changing_element(i64 %i) {
+entry:
+; CHECK-LABEL: @test_changing_element
+; CHECK-DAG: [[OBJ0:%.*]] = extractelement <2 x ptr addrspace(10)> %objs, i64 0
+; CHECK-DAG: [[OBJ1:%.*]] = extractelement <2 x ptr addrspace(10)> %objs, i64 1
+; CHECK: [[ALL0:%.*]] = insertelement <4 x ptr addrspace(10)> <ptr addrspace(10) null, ptr addrspace(10) null, {{.*}}>, ptr addrspace(10) [[OBJ0]], i64 2
+; CHECK: [[ALL:%.*]] = insertelement <4 x ptr addrspace(10)> [[ALL0]], ptr addrspace(10) [[OBJ1]], i64 3
+; CHECK-NEXT: [[OBJ:%.*]] = extractelement <4 x ptr addrspace(10)> [[ALL]], i64 %i
+; CHECK: store volatile ptr addrspace(10) [[OBJ]], ptr %.saved
+  %pgcstack = call ptr @julia.get_pgcstack()
+  br label %loop
+loop:
+  %objs = call <2 x ptr addrspace(10)> @next_objects()
+  %derived = addrspacecast <2 x ptr addrspace(10)> %objs to <2 x ptr addrspace(11)>
+  %all = call <4 x ptr addrspace(11)> @llvm.vector.insert.v4p11.v2p11(<4 x ptr addrspace(11)> poison, <2 x ptr addrspace(11)> %derived, i64 2)
+  %one = extractelement <4 x ptr addrspace(11)> %all, i64 %i
+  %result = call i32 @julia.cancellation_point()
+  call ptr addrspace(10) @next_object(ptr addrspace(11) %one), !julia.reset_safe !0
+  br label %loop
+}
+
+; LateLowerGC accepts the load of a derived pointer if it finds the constant
+; memory by the address. That is loaded from an alloca behind the point.
+define void @test_changing_table_address(i64 %i0) {
+entry:
+; CHECK-LABEL: @test_changing_table_address
+; CHECK: [[ADDRESS:%.*]] = load volatile ptr, ptr %address.saved
+; CHECK-NEXT: [[RAW:%.*]] = load ptr, ptr [[ADDRESS]]
+; CHECK-NEXT: [[FIELD:%.*]] = addrspacecast ptr [[RAW]] to ptr addrspace(11)
+; CHECK-NEXT: call ptr addrspace(10) @next_object(ptr addrspace(11) [[FIELD]])
+  %pgcstack = call ptr @julia.get_pgcstack()
+  br label %loop
+loop:
+  %i = phi i64 [ %i0, %entry ], [ %inext, %loop ]
+  %address = getelementptr inbounds [2 x ptr addrspace(11)], ptr @table, i64 0, i64 %i
+  %result = call i32 @julia.cancellation_point()
+  %field = load ptr addrspace(11), ptr %address
+  call ptr addrspace(10) @next_object(ptr addrspace(11) %field), !julia.reset_safe !0
+  %inext = call i64 @next_value(i64 %i), !julia.reset_safe !0
+  br label %loop
+}
+
+; Nothing uses %obj and %owner behind the point, but they have to stay alive there.
+define void @test_changing_preserved(ptr addrspace(11) %field) {
+entry:
+; CHECK-LABEL: @test_changing_preserved
+; CHECK: %inner = getelementptr
+; CHECK-NEXT: store atomic volatile ptr null, ptr %reset_ctx_ptr monotonic
+; CHECK-NEXT: fence syncscope("singlethread") seq_cst
+; CHECK-NEXT: store volatile ptr addrspace(10) %obj, ptr %obj.preserved
+; CHECK-NEXT: store volatile ptr addrspace(10) %owner, ptr %owner.preserved
+; CHECK: cancel_pt_cont:
+; CHECK-NEXT: call void @some_safe_call()
+; CHECK-NEXT: store atomic volatile ptr null, ptr %reset_ctx_ptr monotonic
+; CHECK-NEXT: fence syncscope("singlethread") seq_cst
+; CHECK-NEXT: store volatile ptr addrspace(10) null, ptr %obj.preserved
+; CHECK-NEXT: store volatile ptr addrspace(10) null, ptr %owner.preserved
+; CHECK-NEXT: br label %loop
+  %pgcstack = call ptr @julia.get_pgcstack()
+  br label %loop
+loop:
+  %obj = call ptr addrspace(10) @next_object(ptr addrspace(11) %field)
+  %owner = call ptr addrspace(10) @next_object(ptr addrspace(11) %field)
+  %owner_derived = addrspacecast ptr addrspace(10) %owner to ptr addrspace(11)
+  %inner = getelementptr inbounds i8, ptr addrspace(11) %owner_derived, i64 8
+  %token = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %obj, ptr addrspace(11) %inner)
+  %result = call i32 @julia.cancellation_point()
+  call void @some_safe_call(), !julia.reset_safe !0
+  call void @llvm.julia.gc_preserve_end(token %token)
+  br label %loop
+}
+
+; %x is only computed after the store has ended the region, so it is up to date
+; in its slot whenever the region is found published. It has to be saved since
+; LLVM may move the addition behind the point, where %i may have changed.
+define void @test_changing_after_clear(i64 %i0, ptr %p) {
+entry:
+; CHECK-LABEL: @test_changing_after_clear
+; CHECK: br i1 %region_live, label %cancel_pt_cont, label %cancel_establish
+; CHECK: store volatile i64 %x, ptr %x.saved
+; CHECK-NEXT: call i32 @{{.*}}setjmp
+; CHECK: [[X:%.*]] = load volatile i64, ptr %x.saved
+; CHECK-NEXT: %inext = call i64 @next_value(i64 [[X]])
+  %pgcstack = call ptr @julia.get_pgcstack()
+  br label %loop
+loop:
+  %i = phi i64 [ %i0, %entry ], [ %inext, %loop ]
+  store i64 %i, ptr %p
+  %x = add i64 %i, 1
+  %result = call i32 @julia.cancellation_point()
+  %inext = call i64 @next_value(i64 %x), !julia.reset_safe !0
+  br label %loop
+}
+
+; A reset goes on from the point that was crossed last, which may be another one
+; than that of the setjmp. %i is stored at the first point only, since it is the
+; same at the second.
+define void @test_two_points() {
+entry:
+; CHECK-LABEL: @test_two_points
+; CHECK: store volatile i64 %i, ptr %i.saved
+; CHECK-NEXT: store volatile i32 1, ptr %cancel_last_point
+; CHECK: call i32 @{{.*}}setjmp
+; CHECK-NEXT: store atomic volatile ptr %cancel_ucontext, ptr %reset_ctx_ptr release
+; CHECK-NEXT: br label %cancel_landing
+; CHECK: call void @some_unsafe_call()
+; CHECK-NOT: %i.saved
+; CHECK: store volatile i32 0, ptr %cancel_last_point
+; CHECK: call i32 @{{.*}}setjmp
+; CHECK-NEXT: store atomic volatile ptr %cancel_ucontext, ptr %reset_ctx_ptr release
+; CHECK-NEXT: br label %cancel_landing
+; CHECK: cancel_landing:
+; CHECK: [[LAST:%.*]] = load volatile i32, ptr %cancel_last_point
+; CHECK-NEXT: switch i32 [[LAST]], label %cancel_pt_cont [
+; CHECK-NEXT: i32 1, label %cancel_pt_cont1
+; CHECK: cancel_pt_cont:
+; CHECK-NEXT: [[I:%.*]] = load volatile i64, ptr %i.saved
+; CHECK-NEXT: %inext = call i64 @next_value(i64 [[I]])
+  %pgcstack = call ptr @julia.get_pgcstack()
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inext, %loop ]
+  %result1 = call i32 @julia.cancellation_point()
+  call void @some_unsafe_call()
+  %result2 = call i32 @julia.cancellation_point()
+  %inext = call i64 @next_value(i64 %i), !julia.reset_safe !0
+  br label %loop
+}
+
+; %x is computed only once, but does not dominate the block that both `setjmp`s
+; lead to.
+define void @test_two_branches(i1 %c) {
+entry:
+; CHECK-LABEL: @test_two_branches
+; CHECK: store volatile i64 %x, ptr %x.saved
+; CHECK: [[X:%.*]] = load volatile i64, ptr %x.saved
+; CHECK-NEXT: call i64 @next_value(i64 [[X]])
+  %pgcstack = call ptr @julia.get_pgcstack()
+  br i1 %c, label %left, label %right
+left:
+  %x = call i64 @next_value(i64 0)
+  %result1 = call i32 @julia.cancellation_point()
+  call i64 @next_value(i64 %x), !julia.reset_safe !0
+  ret void
+right:
+  %result2 = call i32 @julia.cancellation_point()
+  ret void
+}
+
+; %memory is still needed behind the point when the next round overwrites it, so
+; the region has to end before the call even though it is reset_safe.
+define void @test_overwritten_memory() {
+entry:
+; CHECK-LABEL: @test_overwritten_memory
+; CHECK: loop:
+; CHECK-NEXT: store atomic volatile ptr null, ptr %reset_ctx_ptr monotonic
+; CHECK-NEXT: fence syncscope("singlethread") seq_cst
+; CHECK-NEXT: call void @fill(ptr %memory)
+  %memory = alloca i64
+  %pgcstack = call ptr @julia.get_pgcstack()
+  br label %loop
+loop:
+  call void @fill(ptr %memory), !julia.reset_safe !0
+  %result = call i32 @julia.cancellation_point()
+  %x = load i64, ptr %memory
+  call i64 @next_value(i64 %x), !julia.reset_safe !0
+  br label %loop
 }
 
 !0 = !{}
