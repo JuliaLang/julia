@@ -311,11 +311,13 @@ function annotatedstring(@nospecialize(xs...))
             end
             print(s, x.string)
         elseif x isa SubString{<:AnnotatedString}
+            # Read the fields once: `x` has no concrete type here, so each access is slow
+            offset, substop = x.offset, x.offset + x.ncodeunits
             for annot in x.string.annotations
                 start, stop = first(annot.region), last(annot.region)
-                if start <= x.offset + x.ncodeunits && stop > x.offset
-                    rstart = size + max(0, start - x.offset - 1) + 1
-                    rstop = size + min(stop, x.offset + x.ncodeunits) - x.offset
+                if start <= substop && stop > offset
+                    rstart = size + max(0, start - offset - 1) + 1
+                    rstop = size + min(stop, substop) - offset
                     push!(annotations, @inline(setindex(annot, rstart:rstop, :region)))
                 end
             end
