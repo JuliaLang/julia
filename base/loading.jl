@@ -277,6 +277,7 @@ end
 
 struct LoadingCache
     load_path::Vector{String}
+    active_project::Union{Nothing, String}
     dummy_uuid::Dict{String, UUID}
     env_project_file::Dict{String, Union{Bool, String}}
     project_file_manifest_path::Dict{String, Union{Nothing, String}}
@@ -286,8 +287,10 @@ struct LoadingCache
     located::Dict{Tuple{PkgId, Union{String, Nothing}}, Union{Tuple{PkgLoadSpec, String}, Nothing}}
 end
 const LOADING_CACHE = Ref{Union{LoadingCache, Nothing}}(nothing) # n.b.: all access to and through this are protected by require_lock
-LoadingCache() = LoadingCache(
-    load_path(),
+# for the environment of `parent`, or for the active one if that is `nothing`
+LoadingCache(parent=loading_cache()) = LoadingCache(
+    load_path(parent),
+    parent === nothing ? active_project() : parent.active_project,
     Dict{String, UUID}(),
     Dict{String, Union{Bool, String}}(),
     Dict{String, Union{Nothing, String}}(),
@@ -296,12 +299,13 @@ LoadingCache() = LoadingCache(
     Dict{String, Union{Nothing, Tuple{PkgId, String}}}(),
     Dict{Tuple{PkgId, Union{String, Nothing}}, Union{Tuple{PkgLoadSpec, String}, Nothing}}()
 )
-# a precompile session's cache, seen by its own tasks only; also protected by require_lock
+# the cache of a request to a precompile session, seen only by tasks of that session; also protected by
+# require_lock
 const SESSION_LOADING_CACHE = ScopedValues.ScopedValue{Union{LoadingCache, Nothing}}(nothing)
 function loading_cache()
-    cache = LOADING_CACHE[]
+    cache = SESSION_LOADING_CACHE[]
     cache === nothing || return cache
-    return SESSION_LOADING_CACHE[]
+    return LOADING_CACHE[]
 end
 
 
@@ -4151,6 +4155,12 @@ function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectab
     @nospecialize internal_stderr internal_stdout
     # decide where to put the resulting cache file
     cachepath = compilecache_dir(pkg)
+    # The name of that file contains a hash of the project. Another one can be activated while the package
+    # is compiled, and `prune_cachefiles` would then delete the files of that one.
+    project = @lock require_lock begin
+        cache = loading_cache()
+        something(cache === nothing ? active_project() : cache.active_project, "")
+    end
 
     # the modules that we want the precompile process to preserve
     preresolved = pin_loaded_modules(preresolved, keep_loaded_modules)
@@ -4213,7 +4223,7 @@ function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectab
             # actually know what the list of compile-time preferences are without compiling)
             header_flags = Ref{UInt32}()
             modules, _, required_modules, _, prefs_blob = parse_cache_header(tmppath, header_flags)
-            slot_cachefile = compilecache_path(pkg, prefs_blob; flags=cacheflags)
+            slot_cachefile = compilecache_path(pkg, prefs_blob; flags=cacheflags, project)
 
             # an image with no native code is not split, and gets no object to link
             has_native = header_flags[] & JI_FLAG_SPLIT != 0

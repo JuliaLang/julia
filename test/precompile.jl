@@ -4059,11 +4059,12 @@ end
     pid = Int32(getpid())
     stats = PC.process_stats(pid)
     @test PC.process_stats(Int32(-1)) == (cpu_ns=UInt64(0), rss_bytes=UInt64(0))
-    job = PC.PrecompileJob()
+    packages = PC.RequestedPackages("", PC.build_dep_graph(PC.ExplicitEnv(nothing), false, false, Base.PkgId[]))
+    job = PC.PrecompileJob(packages)
     PC.set_pid!(job, pid)
     jobs = Dict{PC.PkgConfig, PC.PrecompileJob}(
         (Base.PkgId("WithPid"), `` => Base.CacheFlags()) => job,
-        (Base.PkgId("NoPid"), `` => Base.CacheFlags()) => PC.PrecompileJob())
+        (Base.PkgId("NoPid"), `` => Base.CacheFlags()) => PC.PrecompileJob(packages))
     cpu_pcts = Dict{Int32, Float64}()
     rss = Dict{Int32, UInt64}()
     prev_cpu_times = Dict{Int32, UInt64}()
@@ -4753,6 +4754,89 @@ end
                 Base.set_active_project(old_proj)
                 append!(empty!(DEPOT_PATH), original_depot_path)
             end
+        end
+    end
+end
+
+# A run compiles the packages of each request for the environment that was active when the request was made,
+# also if the environments have different versions of a package, or different preferences for it
+@testset "precompilepkgs requests from other environments merged into a running session" begin
+    mkdepottempdir() do depot
+        started = joinpath(depot, "started")
+        signal = joinpath(depot, "signal")
+        pkg = Base.PkgId(Base.UUID("c1100000-0000-0000-0000-000000000002"), "DependentPkg")
+        project_path = write_precompile_env(depot, [
+            ("BlockingPkg", "c1100000-0000-0000-0000-000000000001", String[]),
+            (pkg.name, string(pkg.uuid), ["BlockingPkg"]),
+            ("UserPkg", "c1100000-0000-0000-0000-000000000003", [pkg.name])])
+        write_blocking_pkg(depot, "BlockingPkg", String[], started, signal)
+        other_project_path = write_precompile_env(joinpath(depot, "other"), [(pkg.name, string(pkg.uuid), String[])])
+        # an environment that only has another preference for the package
+        open(joinpath(depot, "dev", pkg.name, "src", "$(pkg.name).jl"), "a") do io
+            print(io, "Base.record_compiletime_preference($(repr(pkg.uuid)), \"key\")")
+        end
+        preference_path = cp(project_path, joinpath(depot, "preference"))
+        for (path, key) in (project_path => true, preference_path => 1) # not the same, although `true == 1`
+            write(joinpath(path, "LocalPreferences.toml"), "[$(pkg.name)]\nkey = $key\n")
+        end
+        # `require` installs a cache of its environment for all tasks while it loads a package
+        install_cache() = @lock Base.require_lock begin
+            Base.LOADING_CACHE[] = nothing
+            Base.LOADING_CACHE[] = Base.LoadingCache()
+        end
+        isprecompiled(name) = Base.Precompilation.in_environment(
+            () -> Base.isprecompiled(Base.identify_package(name)), Base.LoadingCache(nothing))
+        precompile(io=devnull) = Base.Precompilation.precompilepkgs(; io)
+        with_precompile_env(depot, project_path) do
+            t = @async precompile()
+            try
+                wait_until(() -> isfile(started) || istaskdone(t))
+                Base.set_active_project(preference_path)
+                io = IOBuffer()
+                same_version = @async precompile(io)
+                wait_until(() -> position(io) > 0) # merged
+                install_cache()
+                Base.set_active_project(other_project_path)
+                other = @async precompile()
+                @test timedwait(() -> isprecompiled(pkg.name), 300) === :ok
+                install_cache()
+                touch(signal)
+                foreach(wait, (t, other, same_version))
+                @test occursin("6 dependencies successfully precompiled", Base.Precompilation.BG.result)
+                for path in (project_path, preference_path)
+                    Base.set_active_project(path)
+                    @test isprecompiled("UserPkg")
+                end
+            finally
+                touch(signal)
+                @lock Base.require_lock Base.LOADING_CACHE[] = nothing
+            end
+        end
+    end
+end
+
+# A run keeps the cache files of another environment that is active when a package has been compiled
+@testset "precompilepkgs while another environment is active" begin
+    mkdepottempdir() do depot
+        started = joinpath(depot, "started")
+        signal = joinpath(depot, "signal")
+        pkgs = [("BlockingPkg", "c1200000-0000-0000-0000-000000000001", String[]),
+                ("DependentPkg", "c1200000-0000-0000-0000-000000000002", ["BlockingPkg"])]
+        project_path = write_precompile_env(depot, pkgs)
+        write_blocking_pkg(depot, "BlockingPkg", String[], started, signal)
+        other_project_path = write_precompile_env(joinpath(depot, "other"), pkgs)
+        with_precompile_env(depot, other_project_path) do
+            dependent = only(Base.Precompilation.precompilepkgs(["DependentPkg"]; io=devnull))
+            Base.set_active_project(project_path)
+            t = @async Base.Precompilation.precompilepkgs(; io=devnull)
+            try
+                wait_until(() -> isfile(started) || istaskdone(t))
+                Base.set_active_project(other_project_path)
+            finally
+                touch(signal)
+            end
+            wait(t)
+            @test isfile(dependent)
         end
     end
 end
