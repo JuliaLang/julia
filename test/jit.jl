@@ -1,6 +1,7 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
 using Core: CodeInstance, MethodInstance
+using Libdl
 using Test
 
 struct TestOwner end
@@ -259,6 +260,33 @@ end
                        if startswith(line, "evict_batch,")]
             @test length(batches) > 1
             @test all(n -> 1 <= n <= 64, batches)
+        end
+    end
+end
+
+# LMDB's locks only work between processes on one machine, so the cache must not be used on a
+# network file system. The preloaded libccalltest makes `statfs` report the given type.
+Sys.islinux() && @testset "object-cache on network file systems" begin
+    mktempdir() do dir
+        script = """
+            enabled = ccall(:jl_objcache_kv_enabled, Cint, ()) != 0
+            notice = ccall(:jl_objcache_disabled_notice, Ptr{UInt8}, ())
+            print(notice == C_NULL ? enabled : unsafe_string(notice))
+        """
+        status(type) = read(addenv(
+            `$(Base.julia_cmd()) --startup-file=no -e $script`,
+            "JULIA_OBJCACHE" => "1",
+            "JULIA_OBJCACHE_PATH" => joinpath(dir, string(type)),
+            "LD_PRELOAD" => Libdl.dlpath("libccalltest"),
+            "CCALLTEST_FS_TYPE" => string(type),
+        ), String)
+        if status(0xef53) != "true" # ext4
+            @test_skip false # the cache is disabled here
+        else
+            @testset "$name" for (name, type) in ("NFS" => 0x6969, "GPFS" => 0x47504653)
+                @test startswith(status(type), "the cache directory is on a network")
+                @test !ispath(joinpath(dir, string(type), "data.mdb"))
+            end
         end
     end
 end
