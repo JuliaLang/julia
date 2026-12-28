@@ -883,6 +883,8 @@ end
     irest = ntuple(one, ndims(L.mask)-1)
     return iterate(L, (1, 1, irest, @inbounds Bc[1]))
 end
+@inline iterate(L::LogicalIndex{CartesianIndex{0},<:BitArray}) =
+    L.sum == 0 ? nothing : (CartesianIndex(), (1, 1, (), zero(UInt64)))
 @inline function iterate(L::LogicalIndex{<:Any,<:BitArray}, (i1, Bi, irest, c))
     Bc = L.mask.chunks
     while c == 0
@@ -936,6 +938,16 @@ ensure_indexable(I::Tuple{}) = ()
 @inline ensure_indexable(I::Tuple{Any, Vararg{Any}}) = (I[1], ensure_indexable(tail(I))...)
 @inline ensure_indexable(I::Tuple{LogicalIndex, Vararg{Any}}) = (collect(I[1]), ensure_indexable(tail(I))...)
 
+# A mask may have extra trailing dimensions of length 1. As a view collects the mask anyway, drop them
+# there, rather than add them to the parent: Base can't reshape an array to offset axes.
+@inline function rm_singleton_indices(ndims::NTuple{M,Any}, J1::LogicalIndex{CartesianIndex{N}}, Js...) where {M,N}
+    J1′ = N::Int > M::Int ? _leading_dims(J1, Val(M))::Vector{CartesianIndex{M}} : J1
+    return (J1′, rm_singleton_indices(IteratorsMD._splitrest(ndims, index_ndims(J1)), Js...)...)
+end
+_leading_dims(J, ::Val{M}) where {M} = CartesianIndex{M}[CartesianIndex(ntuple(d -> I[d], Val(M))) for I in J]
+# don't infer this if the number of dimensions is not known
+typeof(_leading_dims).name.concrete_only = true
+
 # In simple cases, we know that we don't need to use axes(A). Optimize those
 # until Julia gets smart enough to elide the call on its own:
 @inline to_indices(A, I::Tuple{Vararg{Union{Integer, CartesianIndex}}}) = to_indices(A, (), I)
@@ -974,6 +986,10 @@ end
 @inline to_indices(A, I::Tuple{AbstractArray{Bool}}) = (_maybe_linear_logical_index(IndexStyle(A), A, I[1]),)
 _maybe_linear_logical_index(::IndexStyle, A, i) = to_index(A, i)
 _maybe_linear_logical_index(::IndexLinear, A, i) = LogicalIndex{Int}(i)
+# The linear indices of a vector start where its axis does, but those of a mask that is not a vector
+# start at 1. Unless both are the same, use the cartesian indices of the mask.
+@inline _maybe_linear_logical_index(::IndexLinear, A::AbstractVector, i) =
+    ndims(i) == 1 || axes1(A) isa AbstractOneTo ? LogicalIndex{Int}(i) : to_index(A, i)
 
 # Colons get converted to slices by `uncolon`
 @inline to_indices(A, inds, I::Tuple{Colon, Vararg}) =
