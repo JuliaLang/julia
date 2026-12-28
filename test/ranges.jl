@@ -2152,6 +2152,30 @@ end
     @test r[2] ≈ big(-1.0)/3
 end
 
+@testset "elements of LinRange{BigFloat} are monotonic" begin
+    a = big"0.9"
+    b = nextfloat(a)
+    @test issorted(collect(LinRange(a, b, 10)))
+    @test issorted(collect(LinRange(b, a, 10)); rev=true)
+    @test all(==(a), LinRange(a, a, 10))
+    @test collect(LinRange(big"-90.0", big"180.0", 4)) == [-90, 0, 90, 180]
+
+    # `b - a` overflows
+    m = floatmax(BigFloat)
+    r = collect(LinRange(-m, m, 10))
+    @test issorted(r)
+    @test all(isfinite, r)
+
+    # the length and the ends need more bits than the elements have
+    c = big"2.7"
+    setprecision(BigFloat, 8) do
+        r = collect(LinRange(a, c, 258))
+        @test issorted(r)
+        @test r[1] == BigFloat(a)
+        @test r[end] == BigFloat(c)
+    end
+end
+
 @testset "issue #20520" begin
     r = range(1.3173739f0, stop=1.3173739f0, length=3)
     @test length(r) == checked_length(r) == 3

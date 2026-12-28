@@ -1367,7 +1367,11 @@ end
 
 function lerpi(j::Integer, d::Integer, a::BigFloat, b::BigFloat)
     t = BigFloat(j)/d
-    fma(t, b, fma(-t, a, a))
+    # rounding can make `t` 1 before the end, and less than 1 at the end
+    (j == d || isone(t)) && return BigFloat(b)
+    # monotonic in `t`, the same formula as in `_lerp`
+    Δ = b - a
+    return isfinite(Δ) ? a + t*Δ : (1 - t)*a + t*b
 end
 
 # flags
