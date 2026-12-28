@@ -2226,13 +2226,14 @@ static jl_value_t *subtype_unionall_envout_value(jl_value_t *t, jl_unionall_t *u
             return marker;
         return lb;
     }
+    // `lb` is `Union{}` and `vb->ub` is not, so these bounds allow several values, and the runtime
+    // takes the var as undefined (see `jl_sparam_defined_value`). They can come from an invariant
+    // position, too: `Int == Union{Int,T}` holds for every `T<:Int`.
     if (lb == u->var->lb && vb->ub == u->var->ub && !*new_tvar)
-        return wrap_tvar_env((jl_value_t*)u->var, constrained);
-    if (!*new_tvar) {
+        return wrap_tvar_env((jl_value_t*)u->var, 0);
+    if (!*new_tvar)
         *new_tvar = (jl_value_t*)jl_new_typevar(u->var->name, vb->lb, vb->ub);
-        return wrap_tvar_env(*new_tvar, constrained);
-    }
-    return wrap_tvar_env(*new_tvar, constrained);
+    return wrap_tvar_env(*new_tvar, 0);
 }
 
 // Whether `t` may contain `v` as a free input typevar, which is not in `e->vars`
