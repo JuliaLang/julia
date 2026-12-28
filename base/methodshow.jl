@@ -194,7 +194,7 @@ function functionloc(m::Method)
     if ln <= 0
         error("could not determine location of method definition")
     end
-    return (find_source_file(string(file)), ln)
+    return (find_source_file(file, m.module), ln)
 end
 
 """
@@ -364,7 +364,7 @@ function show_method_table(io::IO, ms::MethodList, max::Int=-1, header::Bool=tru
 
             file, line = updated_methodloc(meth)
             if last_shown_line_infos !== nothing
-                push!(last_shown_line_infos, (string(file), line))
+                push!(last_shown_line_infos, (something(find_source_file(file, meth.module), file), line))
             end
         else
             rest += 1
@@ -392,7 +392,7 @@ function inbase(m::Module)
         parent === m ? false : inbase(parent)
     end
 end
-fileurl(file) = let f = find_source_file(file); f === nothing ? "" : "file://"*f; end
+fileurl(file, m=nothing) = let f = find_source_file(file, m); f === nothing ? "" : "file://"*f; end
 
 function url(m::Method)
     M = parentmodule(m)
@@ -425,7 +425,7 @@ function url(m::Method)
                         if startswith(path, root)
                             "https://github.com/$u/tree/$commit"*chopprefix(path, root)*"#L$line"
                         else
-                            fileurl(file)
+                            fileurl(file, M)
                         end
                     end
                 end
@@ -434,7 +434,7 @@ function url(m::Method)
             # oops, this was a bad idea
         end
     end
-    return fileurl(file)
+    return fileurl(file, M)
 end
 
 function show(io::IO, ::MIME"text/html", m::Method)
@@ -501,7 +501,7 @@ function show(io::IO, mime::MIME"text/plain", mt::AbstractVector{Method})
         show(io, m)
         file, line = updated_methodloc(m)
         if last_shown_line_infos !== nothing
-            push!(last_shown_line_infos, (string(file), line))
+            push!(last_shown_line_infos, (something(find_source_file(file, m.module), file), line))
         end
     end
     first && summary(io, mt)

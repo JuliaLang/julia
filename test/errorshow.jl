@@ -1073,6 +1073,33 @@ end
     @test getline(outputc) == getline(output0) + 2
 end
 
+@testset "Location of stack frames of Base in another directory" begin
+    # Ctrl-Q in the REPL opens the files that are listed in `last_shown_line_infos` (#25757)
+    frames = try
+        include_string(Module(), "@lock ReentrantLock() error()", "error.jl")
+    catch
+        stacktrace(catch_backtrace())[1:3]
+    end
+    @test [frame.func for frame in frames] == [:error, Symbol("macro expansion"), Symbol("top-level scope")]
+    mktempdir() do dir
+        cd(dir) do
+            foreach(touch, ("error.jl", "lock.jl"))
+            infos = Tuple{String,Int}[]
+            Base.show_backtrace(IOContext(IOBuffer(), :last_shown_line_infos => infos), frames)
+            files = first.(infos)
+            @test basename.(files) == ["error.jl", "lock.jl", "error.jl"]
+            @test all(file -> isabspath(file) && isfile(file), files[1:2])
+            # the last frame is not from Base, although Base has a file with that name
+            @test files[3] == "error.jl"
+
+            output = withenv("JULIA_STACKTRACE_EXPAND_BASEPATHS" => "true") do
+                sprint(Base.show_backtrace, frames)
+            end
+            @test occursin(joinpath("base", "error.jl"), output)
+        end
+    end
+end
+
 
 # issue #30633
 @test_throws ArgumentError("invalid index: \"foo\" of type String") [1]["foo"]

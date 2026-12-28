@@ -1059,6 +1059,39 @@ end
     @test_throws "could not determine location" functionloc(MethodShowMod.noline)
 end
 
+@testset "method show: files of Base in another directory" begin
+    # The recorded paths are relative to the directory of Base, not to the current one (#31961)
+    ms = Method[which(+, (Int, Int)), which(Core.eval, (Module, Any)), which(sin, (Float64,)),
+                only(methods(Base.Compiler.ssa_inlining_pass!))]
+    mktempdir() do dir
+        cwd = mkpath(joinpath(dir, "a", "base"))
+        for m in ms
+            isabspath(string(m.file)) && continue
+            file = joinpath(cwd, string(m.file))
+            mkpath(dirname(file))
+            write(file, "not in Base")
+        end
+        cd(cwd) do
+            for m in ms
+                file, _ = functionloc(m)
+                @test isabspath(file) && basename(file) == basename(string(m.file))
+                @test isfile(file) && read(file, String) != "not in Base"
+            end
+            @test isabspath(chopprefix(Base.fileurl("boot.jl", Core), "file://"))
+            infos = Tuple{String,Int}[]
+            show(IOContext(IOBuffer(), :last_shown_line_infos => infos), "text/plain", ms)
+            @test infos == functionloc.(ms)
+            show(IOContext(IOBuffer(), :last_shown_line_infos => infos), "text/plain", methods(Base.inbase))
+            @test infos == functionloc.(methods(Base.inbase))
+
+            # other modules can have a file with such a name
+            mod = Module()
+            include_string(mod, "f() = 1", "boot.jl")
+            @test functionloc(@invokelatest mod.f) == ("boot.jl", 1)
+        end
+    end
+end
+
 # Method location correction (Revise integration)
 dummyloc(m::Method) = :nofile, Int32(123456789)
 Base.methodloc_callback[] = dummyloc
