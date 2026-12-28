@@ -923,6 +923,12 @@ function negated_step(r::StepRangeLen, st=r.step)
     return wraps ? -signed(st) : negate(st)
 end
 
+# The step `st`, to negate it. An unsigned step that is narrower than an `Int` doesn't wrap around,
+# because its products with the index differences are `Int`s. So its negative can be one, too, while
+# the signed type of its size can't represent all of them.
+int_step(st) = st
+int_step(st::Union{UInt8, UInt16, UInt32}) = sizeof(st) < sizeof(Int) ? Int(st) : st
+
 # Needed to ensure `has_offset_axes` can constant-fold.
 has_offset_axes(::StepRange) = false
 
@@ -1517,7 +1523,7 @@ issubset(r::AbstractUnitRange{<:Integer}, s::AbstractUnitRange{<:Integer}) =
 
 -(r::OrdinalRange) = range(-first(r), step=negate(step(r)), length=length(r))
 function -(r::StepRangeLen{T,<:Any,<:Any,L}) where {T,L}
-    ref, step = -wide_ref(r), -wide_step(r, r.step)
+    ref, step = -wide_ref(r), negated_step(r, int_step(r.step))
     return StepRangeLen{T,typeof(ref),typeof(step),L}(ref, step, r.len, r.offset)
 end
 function -(r::LinRange)
@@ -1648,7 +1654,7 @@ function _reverse(r::StepRangeLen{T,R,<:Any,L}, ::Colon) where {T,R,L}
     # invalid. As `reverse(r)` is also empty, any offset would work so we keep
     # `r.offset`
     offset = isempty(r) ? r.offset : length(r)-r.offset+1
-    step = negated_step(r)
+    step = negated_step(r, int_step(r.step))
     return StepRangeLen{T,R,typeof(step),L}(r.ref, step, length(r), offset)
 end
 _reverse(r::LinRange{T}, ::Colon) where {T} = typeof(r)(r.stop, r.start, length(r))

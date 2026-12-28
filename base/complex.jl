@@ -63,6 +63,9 @@ _wide_step(::Type{Complex{T}}, st::Complex{<:Integer}) where {T<:Real} =
 # not a `Float64` for a narrower `T`, which would widen the elements of a sum of two ranges
 _wide_step(::Type{Complex{T}}, st::Integer) where {T<:AbstractFloat} = convert(T, st)
 _wide_step(::Type{Complex{T}}, st::Complex{<:Integer}) where {T<:AbstractFloat} = convert(Complex{T}, st)
+int_step(st::Complex{<:Union{UInt8, UInt16, UInt32}}) = Complex(int_step(real(st)), int_step(imag(st)))
+negate(st::Complex{<:Union{UInt8, UInt16, UInt32}}) =
+    sizeof(real(st)) < sizeof(Int) ? Complex(negate(real(st)), negate(imag(st))) : -st
 _wide_ref(::Type{Complex{T}}, ref::Integer) where {T<:_RangeWrappingInteger} = _wide_ref(T, ref)
 _wide_ref(::Type{Complex{T}}, ref::Complex{<:Integer}) where {T<:_RangeWrappingInteger} =
     Complex(_wide_ref(T, real(ref)), _wide_ref(T, imag(ref)))

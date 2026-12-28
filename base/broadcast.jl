@@ -9,7 +9,7 @@ module Broadcast
 
 using .Base.Cartesian
 using .Base: OneTo, tail, isoperator, promote_typejoin, promote_typejoin_union, unalias, negate, wide_step, wide_ref,
-    unwrapped_step, negated_step, resplit_step
+    unwrapped_step, negated_step, int_step, resplit_step
 import .Base: copy, copyto!, axes
 export broadcast, broadcast!, BroadcastStyle, broadcast_axes, broadcastable, dotview, @__dot__, BroadcastFunction
 
@@ -1212,7 +1212,7 @@ broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::StepRangeLen{T}, x::Number) 
     StepRangeLen{typeof(T(r.ref)-x)}(wide_ref(r) - x, unwrapped_step(typeof(T(r.ref)-x), r), length(r), r.offset)
 function broadcasted(::DefaultArrayStyle{1}, ::typeof(-), x::Number, r::StepRangeLen{T}) where T
     S = typeof(x-T(r.ref))
-    StepRangeLen{S}(x - wide_ref(r), negated_step(r, unwrapped_step(S, r)), length(r), r.offset)
+    StepRangeLen{S}(x - wide_ref(r), negated_step(r, int_step(unwrapped_step(S, r))), length(r), r.offset)
 end
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::LinRange, x::Number) = LinRange(r.start - x, r.stop - x, length(r))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), x::Number, r::LinRange) = LinRange(x - r.start, x - r.stop, length(r))

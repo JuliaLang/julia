@@ -2864,6 +2864,29 @@ end
     end
 end
 
+@testset "negating a range with a step of type $T" for T in (UInt8, UInt16, UInt32)
+    big_step = T(9) << (8sizeof(T) - 4) # doesn't fit in the signed type
+    for r in (T(2) .* (T(1):T(3)), StepRangeLen(T(1), big_step, 2), StepRangeLen(Complex{T}(2, 1), Complex{T}(2, 1), 3),
+              StepRangeLen(Complex{T}(big_step, 5), Complex{T}(big_step, 3), UInt(2), UInt(2)), StepRangeLen(Complex{T}(4, 2), T(3), 3, 2))
+        v = collect(r)
+        for x in (0.5, 5, big(5), big(1)//2, 0.5im, 5 + 2im)
+            @test (@inferred broadcast(-, x, r)) == x .- v
+            @test eltype(x .- r) === eltype(x .- v)
+        end
+        @test (@inferred reverse(r)) == reverse(v)
+        i = r.offset
+        @test (@inferred -r)[i] === -v[i]
+    end
+    for r in (T(2) .* (T(1):T(3)), StepRangeLen(Complex{T}(2, 1), Complex{T}(2, 1), 3))
+        v = collect(r)
+        @test -r == (@inferred broadcast(-, r)) == -v
+        @test eltype(-r) === eltype(.-r) === eltype(v)
+        @test 0.5f0 .- r == 0.5f0 .- v
+        @test T(9) .- r == T(9) .- v
+        @test Complex{T}(9, 9) .- r == Complex{T}(9, 9) .- v
+    end
+end
+
 @testset "eltype of range(::Integer; step::Rational, length) (#37295)" begin
     r = range(1, step=1//2, length=3)
     @test r == [1//1, 3//2, 2//1]
