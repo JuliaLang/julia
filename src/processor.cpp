@@ -797,6 +797,42 @@ static void check_target_bases(const std::vector<tp::LLVMTargetSpec> &specs) JL_
     }
 }
 
+// Print the CPUs and features of this architecture, and the syntax of a target string.
+static void print_cpu_target_help()
+{
+    tp::print_cpu_targets();
+    printf("\nAvailable CPU features:\n");
+    for (uint32_t i = 0; i < tp::num_features; i++) {
+        const auto &feature = tp::feature_table[i];
+        // The others, e.g. tuning flags and kernel-only instructions, are not passed to LLVM.
+        if (tp::feature_test(&tp::llvm_feature_mask, feature.bit) || feature.is_featureset)
+            printf("  %-26s - %s\n", feature.name, feature.desc);
+    }
+    printf("\n"
+           "A target for `-C` (`--cpu-target`) or `JULIA_CPU_TARGET` is the name of a CPU,\n"
+           "optionally followed by features to enable (`+`) or disable (`-`):\n"
+           "\n"
+           "  <cpu>[,+<feature>][,-<feature>]...\n"
+           "\n"
+           "`native` is the host CPU. `sysimage` stands for all targets of the current\n"
+           "system image. It has to be the first target, without features or options.\n"
+           "\n"
+           "A system or package image can be compiled for several targets, separated by `;`.\n"
+           "The best one for the CPU is selected when the image is loaded. Such targets can\n"
+           "also have these options, separated by `,` like the features:\n"
+           "\n"
+           "  clone_all   compile all functions for this target, instead of only those that\n"
+           "              are likely to benefit from its features\n"
+           "  base(<n>)   use the code of target <n> for the other functions; <n> has to be\n"
+           "              0 (the first one, default) or an earlier target with `clone_all`\n"
+           "  opt_size    optimize for size where that hardly affects performance\n"
+           "  min_size    optimize for size even if that reduces performance\n"
+           "\n"
+           "For example, `JULIA_CPU_TARGET=\"sysimage;native,clone_all\"` compiles package\n"
+           "images for the targets of the system image and for the host CPU. See also\n"
+           "https://docs.julialang.org/en/v1/devdocs/sysimg/#sysimg-multi-versioning\n");
+}
+
 // Validate cpu_target string before any processing.
 // Called from init.c early in startup.
 extern "C" void jl_check_cpu_target(const char *cpu_target, int imaging)
@@ -811,7 +847,7 @@ extern "C" void jl_check_cpu_target(const char *cpu_target, int imaging)
 
     // Handle "help": print available CPU targets and exit
     if (target_str == "help" || target_str.find(",help") != std::string::npos) {
-        tp::print_cpu_targets();
+        print_cpu_target_help();
         exit(0);
     }
 
