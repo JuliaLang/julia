@@ -2467,3 +2467,60 @@ function loop_try_refs(ns)
     return out
 end
 @test getindex.(loop_try_refs([-1, -2])) == [-1, -2]
+
+# issue #64790: a reference that is stored in an object as plain bits, by a memcpy or by an atomic
+# store of an integer, has to be rooted through the object like any other
+mutable struct RefBitsBox
+    o::Any
+end
+struct RefBitsElt
+    o::Any
+end
+struct RefBitsPair
+    elt::RefBitsElt
+    k::Int8
+end
+mutable struct RefBitsAtomic
+    @atomic elt::RefBitsElt
+    RefBitsAtomic() = new()
+end
+@noinline refbits_obj() = Ref{Any}(preserved_obj(1))
+@noinline refbits_pair() = Ref{Any}(RefBitsPair(RefBitsElt(preserved_obj(1)), 1))
+@noinline refbits_take!(r::Ref{Any}) = (x = r[]; r[] = nothing; x)
+@noinline refbits_box() = RefBitsBox(preserved_obj(1))
+@noinline refbits_clear!(b::RefBitsBox) = (b.o = nothing; nothing)
+@noinline refbits_freed() = (GC.gc(true); preserved_weakref[].value === nothing)
+@noinline function refbits_unsafe_load()
+    box = refbits_box()
+    copy = GC.@preserve box unsafe_load(Ptr{RefBitsBox}(pointer_from_objref(box)))
+    refbits_clear!(box)
+    return GC.@preserve copy refbits_freed()
+end
+@noinline function refbits_ref()
+    ref = Ref(refbits_take!(refbits_pair())::RefBitsPair)
+    return GC.@preserve ref refbits_freed()
+end
+@noinline function refbits_boxed_field()
+    pair = refbits_take!(refbits_pair())::RefBitsPair
+    box = RefBitsBox(pair.elt)
+    return GC.@preserve box refbits_freed()
+end
+@noinline function refbits_atomic_field()
+    a = RefBitsAtomic()
+    @atomic a.elt = RefBitsElt(refbits_take!(refbits_obj()))
+    return GC.@preserve a refbits_freed()
+end
+@noinline function refbits_atomic_memory()
+    obj = refbits_obj()
+    m = AtomicMemory{RefBitsElt}(undef, 1)
+    @atomic m[1] = RefBitsElt(obj[])
+    refbits_take!(obj)
+    return GC.@preserve m refbits_freed()
+end
+@testset "references stored as plain bits" begin
+    @test !refbits_unsafe_load()
+    @test !refbits_ref()
+    @test !refbits_boxed_field()
+    @test !refbits_atomic_field()
+    @test !refbits_atomic_memory()
+end

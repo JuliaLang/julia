@@ -621,6 +621,97 @@ define void @refs_unknown_offset_uninitialized(i64 %i, ptr addrspace(10) %a, ptr
   ret void
 }
 
+; A reference can be stored in an object without being visible as one: with a `memcpy`, or as an
+; integer if the store is atomic. Only the object itself roots such a reference, so it stays on
+; the heap if that can be needed later. The operand bundle tells where the references are.
+; CHECK-LABEL: @refbits_memcpy_preserve
+; CHECK: %v = call {{.*}}@julia.gc_alloc_obj
+; CHECK: call void @llvm.memcpy
+; CHECK: @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
+; CHECK-LABEL: }{{$}}
+define void @refbits_memcpy_preserve(ptr %src) {
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %ptls = call ptr @julia.ptls_states()
+  %v = call noalias nonnull align 8 dereferenceable(16) ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 16, ptr addrspace(10) @tag) #7 [ "julia.gc_alloc_ptr_offsets"(i64 8) ]
+  %v_derived = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  call void @llvm.memcpy.p11.p0.i64(ptr addrspace(11) align 8 %v_derived, ptr align 8 %src, i64 16, i1 false)
+  %tok = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
+  call void @external_function()
+  call void @llvm.julia.gc_preserve_end(token %tok)
+  ret void
+}
+
+; CHECK-LABEL: @refbits_store_preserve
+; CHECK: %v = call {{.*}}@julia.gc_alloc_obj
+; CHECK: store atomic i64 %bits
+; CHECK: @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
+; CHECK-LABEL: }{{$}}
+define void @refbits_store_preserve(i64 %bits) {
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %ptls = call ptr @julia.ptls_states()
+  %v = call noalias nonnull align 8 dereferenceable(8) ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 8, ptr addrspace(10) @tag) #4 [ "julia.gc_alloc_ptr_offsets"(i64 0) ]
+  %v_derived = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  store atomic i64 %bits, ptr addrspace(11) %v_derived seq_cst, align 8
+  %tok = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
+  call void @external_function()
+  call void @llvm.julia.gc_preserve_end(token %tok)
+  ret void
+}
+
+; CHECK-LABEL: @refbits_store_load
+; CHECK: %v = call {{.*}}@julia.gc_alloc_obj
+; CHECK: store atomic i64 %bits
+; CHECK: load atomic i64
+; CHECK-LABEL: }{{$}}
+define i64 @refbits_store_load(i64 %bits) {
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %ptls = call ptr @julia.ptls_states()
+  %v = call noalias nonnull align 8 dereferenceable(8) ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 8, ptr addrspace(10) @tag) #4 [ "julia.gc_alloc_ptr_offsets"(i64 0) ]
+  %v_derived = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  store atomic i64 %bits, ptr addrspace(11) %v_derived seq_cst, align 8
+  call void @external_function()
+  %load = load atomic i64, ptr addrspace(11) %v_derived seq_cst, align 8
+  ret i64 %load
+}
+
+; The reference is stored, but never needed.
+; CHECK-LABEL: @refbits_unused
+; CHECK-NOT: @julia.gc_alloc_obj
+; CHECK: call void @llvm.memcpy
+; CHECK-NOT: @julia.gc_alloc_obj
+; CHECK-LABEL: }{{$}}
+define i64 @refbits_unused(ptr %src) {
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %ptls = call ptr @julia.ptls_states()
+  %v = call noalias nonnull align 8 dereferenceable(16) ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 16, ptr addrspace(10) @tag) #7 [ "julia.gc_alloc_ptr_offsets"(i64 8) ]
+  %v_derived = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  call void @llvm.memcpy.p11.p0.i64(ptr addrspace(11) align 8 %v_derived, ptr align 8 %src, i64 16, i1 false)
+  call void @external_function()
+  %load = load i64, ptr addrspace(11) %v_derived, align 8
+  ret i64 %load
+}
+
+; This integer is not at the offset of a reference.
+; CHECK-LABEL: @bits_store_preserve
+; CHECK: [[SLOT:%.*]] = alloca i64
+; CHECK-NOT: @julia.gc_alloc_obj
+; CHECK: store i64 %bits, ptr [[SLOT]]
+; CHECK: call token (...) @llvm.julia.gc_preserve_begin()
+; CHECK: load i64, ptr [[SLOT]]
+; CHECK-LABEL: }{{$}}
+define i64 @bits_store_preserve(i64 %bits) {
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %ptls = call ptr @julia.ptls_states()
+  %v = call noalias nonnull align 8 dereferenceable(16) ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 16, ptr addrspace(10) @tag) #4 [ "julia.gc_alloc_ptr_offsets"(i64 8) ]
+  %v_derived = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  store i64 %bits, ptr addrspace(11) %v_derived, align 8
+  %tok = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
+  call void @external_function()
+  call void @llvm.julia.gc_preserve_end(token %tok)
+  %load = load i64, ptr addrspace(11) %v_derived, align 8
+  ret i64 %load
+}
+
 declare ptr @julia.ptls_states()
 
 declare ptr @julia.pointer_from_objref(ptr addrspace(11))
