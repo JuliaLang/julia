@@ -2227,6 +2227,26 @@ scale_forwarding!(b::ForwardingMatrix, a::ForwardingMatrix) = (b .= 2.0 .* a)
     end
 end
 
+# The data of an array and memory behind a `Ptr` are in different address spaces, which must not
+# keep LLVM from checking at run time that they do not overlap
+function double_from_ptr!(a, p)
+    @inbounds for i in eachindex(a)
+        a[i] = 2 * unsafe_load(p, i)
+    end
+    return a
+end
+@testset "loops over arrays and pointers vectorize (#63599)" begin
+    x = ones(Float32, 100)
+    GC.@preserve x begin
+        @test double_from_ptr!(zeros(Float32, 100), pointer(x)) == fill(2f0, 100)
+        double_from_ptr!(view(x, 2:100), pointer(x))
+        @test x == 2f0 .^ (0:99)
+    end
+    if !is_debug_build && opt_level >= 2 && !coverage && Sys.ARCH in (:x86_64, :aarch64)
+        @test occursin(r"load <\d+ x float>", get_llvm(double_from_ptr!, Tuple{Vector{Float32}, Ptr{Float32}}))
+    end
+end
+
 # A union phi whose incoming value is a singleton constant that the union stores unboxed
 # must not carry a box pointer (regression from #55045)
 struct UnionPhiStart end

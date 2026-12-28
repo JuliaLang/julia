@@ -5,8 +5,12 @@
 #include <llvm-c/Core.h>
 #include <llvm-c/Types.h>
 
+#include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/Statistic.h>
 #include <llvm/Analysis/CFG.h>
+#include <llvm/Analysis/LoopAccessAnalysis.h>
+#include <llvm/Analysis/LoopInfo.h>
 #include <llvm/IR/Value.h>
 #include <llvm/IR/ValueMap.h>
 #include <llvm/IR/Constants.h>
@@ -20,6 +24,8 @@
 #include <llvm/IR/Verifier.h>
 #include <llvm/Pass.h>
 #include <llvm/Support/Debug.h>
+#include <llvm/Transforms/Utils/BasicBlockUtils.h>
+#include <llvm/Transforms/Utils/Local.h>
 
 #include <set>
 
@@ -29,6 +35,9 @@
 #define DEBUG_TYPE "propagate_julia_addrspaces"
 
 using namespace llvm;
+
+STATISTIC(UnifiedLoops,
+          "Number of loops whose untracked accesses were moved to a GC address space");
 
 /* This pass performs propagation of addrspace information that is legal from
    the frontend definition, but illegal by general IR semantics. In particular,
@@ -351,4 +360,142 @@ PreservedAnalyses PropagateJuliaAddrspacesPass::run(Function &F, FunctionAnalysi
     } else {
         return PreservedAnalyses::all();
     }
+}
+
+/* UnifyLoopAddrspaces lets LLVM vectorize loops that access untracked memory (e.g. through
+   a `Ptr`) as well as the data of an object. This may take a check at run time that the two
+   do not overlap, but LLVM only compares pointers in the same address space, so the pass
+   casts the untracked ones to that of the data.
+
+   The pointer to the data has to keep its address space, since the comparison is a use of
+   the object, which has to be alive for it. The cast of an untracked pointer is legal, as
+   long as no object is loaded through it: LateLowerGCFrame may assume that such an object
+   is rooted by the one that the address belongs to.
+*/
+
+// If `L` can't be vectorized for lack of a check that untracked memory and the data of an
+// object don't overlap, get the address space of that data, or else `Generic`.
+static unsigned findUncheckedData(Loop &L, LoopAccessInfoManager &LAIs) JL_NOTSAFEPOINT
+{
+    // LoopAccessAnalysis keeps the pointers if it gives up because of their address spaces
+    const RuntimePointerChecking &Checks = *LAIs.getInfo(L).getRuntimePointerChecking();
+    unsigned NumPointers = Checks.Pointers.size();
+    for (unsigned i = 0; i < NumPointers; i++) {
+        unsigned AS = getValueAddrSpace(Checks.Pointers[i].PointerValue);
+        if (AS != AddressSpace::Loaded && AS != AddressSpace::Derived)
+            continue;
+        for (unsigned j = 0; j < NumPointers; j++) {
+            if (getValueAddrSpace(Checks.Pointers[j].PointerValue) ==
+                    AddressSpace::Generic &&
+                Checks.needsChecking(i, j))
+                return AS;
+        }
+    }
+    return AddressSpace::Generic;
+}
+
+static bool unifyLoopAddrspaces(Loop &L, LoopAccessInfoManager &LAIs) JL_NOTSAFEPOINT
+{
+    SmallVector<Instruction *, 8> Accesses;
+    SmallSetVector<Value *, 16> Pointers;
+    bool HasData = false;
+    for (BasicBlock *BB : L.blocks()) {
+        for (Instruction &I : *BB) {
+            Value *Ptr = getLoadStorePointerOperand(&I);
+            if (!Ptr)
+                continue;
+            if (getValueAddrSpace(Ptr) != AddressSpace::Generic) {
+                HasData = true;
+                continue;
+            }
+            if (CountTrackedPointers(getLoadStoreType(&I)).count != 0)
+                return false;
+            Accesses.push_back(&I);
+            Pointers.insert(Ptr);
+        }
+    }
+    if (!HasData || Accesses.empty())
+        return false;
+    // Find the pointers that the addresses are computed from. This includes GEPs outside of
+    // the loop, since ScalarEvolution can't relate the results of different casts.
+    SmallVector<Value *, 8> Bases;
+    SmallVector<Instruction *, 16> Computed;
+    for (unsigned i = 0; i < Pointers.size(); i++) {
+        auto *I = dyn_cast<Instruction>(Pointers[i]);
+        bool InLoop = I && L.contains(I);
+        if (I && (isa<GetElementPtrInst>(I) || (InLoop && isa<PHINode, SelectInst>(I)))) {
+            Computed.push_back(I);
+            for (Value *Op : I->operands()) {
+                if (Op->getType()->isPointerTy())
+                    Pointers.insert(Op);
+            }
+        }
+        else if (InLoop) {
+            return false;
+        }
+        else {
+            Bases.push_back(Pointers[i]);
+        }
+    }
+    unsigned AS = findUncheckedData(L, LAIs);
+    if (AS == AddressSpace::Generic)
+        return false;
+
+    // Cast the bases, and compute the other pointers from these casts
+    Type *CastTy = PointerType::get(L.getHeader()->getContext(), AS);
+    BasicBlock &Entry = L.getHeader()->getParent()->getEntryBlock();
+    SmallDenseMap<Value *, Instruction *> Casts;
+    for (Value *Base : Bases) {
+        auto *I = dyn_cast<Instruction>(Base);
+        auto InsertPt = I ? *I->getInsertionPointAfterDef() : Entry.getFirstInsertionPt();
+        Casts[Base] = new AddrSpaceCastInst(Base, CastTy, "", InsertPt);
+    }
+    for (Instruction *I : Computed) {
+        Instruction *Cast = I->clone();
+        Cast->mutateType(CastTy);
+        Cast->insertBefore(I->getIterator());
+        Cast->takeName(I);
+        Casts[I] = Cast;
+    }
+    for (Instruction *I : Computed) {
+        for (Use &Op : Casts[I]->operands()) {
+            if (Instruction *Cast = Casts.lookup(Op))
+                Op = Cast;
+        }
+    }
+    for (Instruction *I : Accesses) {
+        unsigned OpIndex = isa<LoadInst>(I) ? LoadInst::getPointerOperandIndex() :
+                                              StoreInst::getPointerOperandIndex();
+        I->setOperand(OpIndex, Casts[I->getOperand(OpIndex)]);
+    }
+    SmallVector<WeakTrackingVH, 16> Unused(Computed.begin(), Computed.end());
+    RecursivelyDeleteTriviallyDeadInstructionsPermissive(Unused);
+    DeleteDeadPHIs(L.getHeader());
+    UnifiedLoops++;
+    return true;
+}
+
+PreservedAnalyses UnifyLoopAddrspacesPass::run(Function &F, FunctionAnalysisManager &AM)
+{
+    LoopInfo &LI = AM.getResult<LoopAnalysis>(F);
+    if (LI.empty())
+        return PreservedAnalyses::all();
+    LoopAccessInfoManager &LAIs = AM.getResult<LoopAccessAnalysis>(F);
+    bool Changed = false;
+    for (Loop *L : LI.getLoopsInPreorder()) {
+        if (L->isInnermost())
+            Changed |= unifyLoopAddrspaces(*L, LAIs);
+    }
+    if (!Changed) {
+        // LoopVectorize simplifies the loops before it asks for this again
+        PreservedAnalyses PA = PreservedAnalyses::all();
+        PA.abandon<LoopAccessAnalysis>();
+        return PA;
+    }
+#ifdef JL_VERIFY_PASSES
+    assert(!verifyLLVMIR(F));
+#endif
+    PreservedAnalyses PA;
+    PA.preserveSet<CFGAnalyses>();
+    return PA;
 }

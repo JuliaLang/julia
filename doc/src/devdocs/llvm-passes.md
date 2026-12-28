@@ -121,6 +121,14 @@ Julia does not have the concept of a program stack as a place to allocate mutabl
 
 This pass is used to propagate Julia-specific address spaces through operations on pointers. LLVM is not allowed to introduce or remove addrspacecast instructions by optimizations, so this pass acts to eliminate redundant addrspace casts by replacing operations with their equivalent in a Julia address space. For more information on Julia's address spaces, see (TODO link to llvm.md).
 
+### UnifyLoopAddrspaces
+
+* Filename: `llvm-propagate-addrspaces.cpp`
+* Class Name: `UnifyLoopAddrspacesPass`
+* Opt Name: `function(UnifyLoopAddrspaces)`
+
+This pass lets the loop vectorizer handle loops that access both an array and memory behind a `Ptr`. LLVM only emits runtime checks for overlap between pointers in the same address space. The pass runs right before `LoopVectorize`, and if such a check is missing, it casts the untracked pointers of the loop to the address space of the array data. The array data has to stay in its address space, so that the check counts as a use of the array. Loops that load or store object references through an untracked pointer are left alone, since an object loaded through a cast pointer might not get a root.
+
 ### JuliaLICM
 
 * Filename: `llvm-julia-licm.cpp`
