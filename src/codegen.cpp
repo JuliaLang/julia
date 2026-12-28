@@ -4340,6 +4340,10 @@ static Value *emit_bits_compare(jl_codectx_t &ctx, const jl_cgval_t &arg1, const
 
     if (at->isIntegerTy() || at->isPointerTy() || at->isFloatingPointTy()) {
         Type *at_int = INTT(at, ctx.emission_context.DL);
+        while (jl_is_vecelement_type(argty))
+            argty = jl_svecref(((jl_datatype_t*)argty)->types, 0);
+        if (argty == (jl_value_t*)jl_bool_type)
+            at_int = getInt1Ty(ctx.builder.getContext());
         Value *varg1 = emit_unbox(ctx, at_int, arg1);
         Value *varg2 = emit_unbox(ctx, at_int, arg2);
         return ctx.builder.CreateICmpEQ(varg1, varg2);

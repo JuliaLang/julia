@@ -1284,4 +1284,9 @@ mutable struct BoolUnionField; x::Union{Bool,Nothing}; end
     @test from_c(b) === expected
     @test to_c(setbyte!(BoolUnionField(false))) === b & 0x01
     @test getbyte(copy_field!(BoolField(iseven(b)), setbyte!(BoolUnionField(false)))) === b & 0x01
+    vec = Ref(VecElement(false))
+    GC.@preserve vec unsafe_store!(Ptr{UInt8}(pointer_from_objref(vec)), b)
+    @noinline same(r, x) = r[] === x
+    @test same(vec, VecElement(isodd(b)))
+    @test !same(vec, VecElement(iseven(b)))
 end
