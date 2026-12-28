@@ -219,6 +219,9 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
     int intersection;         // true iff subtype is being called from intersection
     int triangular;           // when intersecting Ref{X} with Ref{<:Y}
     int in_bound;             // when intersecting the bound of a variable
+    int optional;             // when intersecting types that don't have to match: the bounds of a variable,
+                              // which can be `Union{}`, members of a union, which can match others, or
+                              // the elements of a `Vararg`, which can be empty
     int ignore_lb_required;   // true while checking a variable's declared bound
     int closed_inputs;        // true iff the top-level inputs have no free typevars, so a
                               // UnionAll var can only alias one already in `vars`;
@@ -3754,6 +3757,7 @@ static void init_stenv(jl_stenv_t *e, jl_value_t **env, int envsz)
     e->intersection = 0;
     e->triangular = 0;
     e->in_bound = 0;
+    e->optional = 0;
     e->ignore_lb_required = 0;
     e->closed_inputs = 0;
     e->inputs[0] = e->inputs[1] = NULL;
@@ -4523,10 +4527,12 @@ static jl_value_t *intersect_aside(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, 
         }
     }
     jl_saved_unionstate_t oldRunions; push_unionstate(&oldRunions, &e->Runions);
-    int savedepth = e->invdepth, save_in_bound = e->in_bound;
+    int savedepth = e->invdepth, save_in_bound = e->in_bound, save_optional = e->optional;
     e->invdepth = depth;
     e->in_bound = 1;
+    e->optional = 1;
     jl_value_t *res = intersect_all(x, y, e, 0);
+    e->optional = save_optional;
     e->invdepth = savedepth;
     e->in_bound = save_in_bound;
     pop_unionstate(&e->Runions, &oldRunions);
@@ -4549,8 +4555,11 @@ static jl_value_t *intersect_union(jl_value_t *x, jl_uniontype_t *u, jl_stenv_t 
             e->vars = NULL;
         }
         jl_saved_unionstate_t oldRunions; push_unionstate(&oldRunions, &e->Runions);
+        int save_optional = e->optional;
+        e->optional = 1;
         a = R ? intersect_all(x, u->a, e, 0) : intersect_all(u->a, x, e, 0);
         b = R ? intersect_all(x, u->b, e, 0) : intersect_all(u->b, x, e, 0);
+        e->optional = save_optional;
         pop_unionstate(&e->Runions, &oldRunions);
         if (vars) e->vars = vars;
         jl_value_t *i = simple_join(a,b);
@@ -5935,6 +5944,8 @@ static jl_value_t *intersect_tuple(jl_datatype_t *xd, jl_datatype_t *yd, jl_sten
             jl_savedenv_t se;
             save_env(e, &se, 1);
             e->vararg_elements++;
+            int save_optional = e->optional;
+            e->optional = 1;
             ii = intersect_varargs((jl_vararg_t*)xi,
                                    (jl_vararg_t*)yi,
                                    lly - llx, // xi's offset: {A^n...,Vararg{T,N}} ∩ {Vararg{S,M}}
@@ -5942,6 +5953,7 @@ static jl_value_t *intersect_tuple(jl_datatype_t *xd, jl_datatype_t *yd, jl_sten
                                    e,
                                    param);
             e->vararg_elements--;
+            e->optional = save_optional;
             if (ii == jl_bottom_type)
                 restore_env(e, &se, 1);
             free_env(&se);
@@ -6266,27 +6278,36 @@ static int has_typevar_via_env(jl_value_t *x, jl_tvar_t *t, jl_stenv_t *e)
 }
 
 // Check if a type variable always occurs as a parameter in a datatype. (e.g. Set{x}, Union{Set{x},Val{x}}, ...)
-static int var_always_occurs_as_parameter(jl_value_t *t, jl_tvar_t *var, int param) JL_NOTSAFEPOINT
+// `param` is 1 for an element of a tuple, and 2 inside of a parameter. With `exact`, only return 1 if a
+// subtype of `t` that is equal to `var` would have to contain itself. That isn't so for a `Vararg` that can
+// be empty, or for an abstract type like `Ref{x}`: `struct S <: Ref{S} end`.
+static int var_always_occurs_as_parameter(jl_value_t *t, jl_tvar_t *var, int param, int exact) JL_NOTSAFEPOINT
 {
     if (t == (jl_value_t*)var)
-        return param;
+        return param != 0;
     else if (jl_is_uniontype(t)) {
-        return var_always_occurs_as_parameter(((jl_uniontype_t*)t)->a, var, 0) &&
-               var_always_occurs_as_parameter(((jl_uniontype_t*)t)->b, var, 0);
+        return var_always_occurs_as_parameter(((jl_uniontype_t*)t)->a, var, 0, exact) &&
+               var_always_occurs_as_parameter(((jl_uniontype_t*)t)->b, var, 0, exact);
     }
     else if (jl_is_unionall(t)) {
         if (((jl_unionall_t*)t)->var == var)
             return 0;
-        return var_always_occurs_as_parameter(((jl_unionall_t*)t)->body, var, param);
+        return var_always_occurs_as_parameter(((jl_unionall_t*)t)->body, var, param, exact);
     }
     else if (jl_is_vararg(t)) {
         jl_vararg_t *vm = (jl_vararg_t*)t;
-        return (vm->T != NULL && var_always_occurs_as_parameter(vm->T, var, param)) ||
-               (vm->N != NULL && var_always_occurs_as_parameter(vm->N, var, param)) ;
+        // Inside of a parameter, `Tuple{Vararg{x}}` always contains `x`, but `NTuple{N,x}` doesn't if `N` is 0
+        if (exact && (param != 2 || vm->N != NULL))
+            return 0;
+        return (vm->T != NULL && var_always_occurs_as_parameter(vm->T, var, param, exact)) ||
+               (vm->N != NULL && var_always_occurs_as_parameter(vm->N, var, param, exact)) ;
     }
     else if (jl_is_datatype(t)) {
+        int tuple = param != 2 && jl_is_tuple_type(t);
+        if (exact && param != 2 && !tuple && jl_is_abstracttype(t))
+            return 0;
         for (size_t i = 0; i < jl_nparams(t); i++) {
-            if (var_always_occurs_as_parameter(jl_tparam(t, i), var, 1))
+            if (var_always_occurs_as_parameter(jl_tparam(t, i), var, tuple ? 1 : 2, exact))
                 return 1;
         }
         return 0;
@@ -6384,6 +6405,7 @@ static jl_value_t *intersect(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_par
                     return jl_bottom_type;
                 }
                 int ccheck;
+                int equal = !e->optional; // do the two vars have to be equal?
                 if (R) flip_offset(e);
                 if (xlb == xub && ylb == yub &&
                     jl_has_typevar(xlb, (jl_tvar_t *)y) &&
@@ -6393,10 +6415,14 @@ static jl_value_t *intersect(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_par
                     // 2) Y<:X<:Y && Val{X}<:Y<:Val{X} => Val{Y}<:Y<:Val{Y}
                     ccheck = 0;
                 }
-                else if (var_always_occurs_as_parameter(xub, (jl_tvar_t*)y, 0) ||
-                         var_always_occurs_as_parameter(yub, (jl_tvar_t*)x, 0)) {
-                    // special case for X<:Val{Y} ∩ Y
+                else if (var_always_occurs_as_parameter(xub, (jl_tvar_t*)y, 0, equal && xlb != xub) ||
+                         var_always_occurs_as_parameter(yub, (jl_tvar_t*)x, 0, equal && ylb != yub)) {
+                    // special case for X<:Val{Y} ∩ Y. Both can only be `Union{}`, so make it the upper bound of
+                    // both, unless they don't have to be equal. If X is equal to a type with Y as a parameter,
+                    // there is no solution, even if that type is abstract.
                     ccheck = 0;
+                    if (equal && xoffset == 0 && subtype_in_env_existential(x, jl_bottom_type, e))
+                        (void)subtype_in_env_existential(y, jl_bottom_type, e);
                 }
                 else if (yub == xub ||
                     (subtype_by_bounds(xlb, yub, e) && subtype_by_bounds(ylb, xub, e))) {
