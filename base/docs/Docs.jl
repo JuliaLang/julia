@@ -248,7 +248,7 @@ end
 """
     Docs.doc!(__module__, binding, str, sig)
 
-Adds a new docstring `str` to the docsystem of `__module__` for `binding` and signature `sig`.
+Add a new docstring `str` to the docsystem of `__module__` for `binding` and signature `sig`.
 """
 function doc!(__module__::Module, b::Binding, str::DocStr, @nospecialize sig = Union{})
     # Module docstrings are in the module itself

@@ -271,7 +271,7 @@ Lexer(str::AbstractString) = Lexer(IOBuffer(str))
 """
     tokenize(x)
 
-Returns an `Iterable` containing the tokenized input. Can be reverted by e.g.
+Return an `Iterable` containing the tokenized input. Can be reverted by e.g.
 `join(untokenize.(tokenize(x)))`.
 """
 tokenize(x) = Lexer(x)
@@ -309,28 +309,28 @@ startpos(l::Lexer) = l.token_startpos
 """
     peekchar(l::Lexer)
 
-Returns the next character without changing the lexer's state.
+Return the next character without changing the lexer's state.
 """
 peekchar(l::Lexer) = l.chars[2]
 
 """
 dpeekchar(l::Lexer)
 
-Returns the next two characters without changing the lexer's state.
+Return the next two characters without changing the lexer's state.
 """
 dpeekchar(l::Lexer) = l.chars[2], l.chars[3]
 
 """
 peekchar3(l::Lexer)
 
-Returns the next three characters without changing the lexer's state.
+Return the next three characters without changing the lexer's state.
 """
 peekchar3(l::Lexer) = l.chars[2], l.chars[3], l.chars[4]
 
 """
     _position(l::Lexer)
 
-Returns the current position.
+Return the current position.
 """
 _position(l::Lexer) = l.charspos[1]
 
@@ -344,7 +344,7 @@ _eof(l::Lexer) = eof(l.io)
 """
     start_token!(l::Lexer)
 
-Updates the lexer's state such that the next `RawToken` will start at the current
+Update the lexer's state such that the next `RawToken` will start at the current
 position.
 """
 function start_token!(l::Lexer)
@@ -354,7 +354,7 @@ end
 """
     readchar(l::Lexer)
 
-Returns the next character and increments the current position.
+Return the next character and increment the current position.
 """
 function readchar(l::Lexer)
     c = readchar(l.io)
@@ -366,8 +366,8 @@ end
 """
     accept(l::Lexer, f::Union{Function, Char, Vector{Char}, String})
 
-Consumes the next character `c` if either `f::Function(c)` returns true, `c == f`
-for `c::Char` or `c in f` otherwise. Returns `true` if a character has been
+Consume the next character `c` if either `f::Function(c)` returns true, `c == f`
+for `c::Char` or `c in f` otherwise. Return `true` if a character has been
 consumed and `false` otherwise.
 """
 @inline function accept(l::Lexer, f::Union{Function, Char, Vector{Char}, String})
@@ -386,7 +386,7 @@ end
 """
     accept_batch(l::Lexer, f)
 
-Consumes all following characters until `accept(l, f)` is `false`.
+Consume all following characters until `accept(l, f)` is `false`.
 """
 @inline function accept_batch(l::Lexer, f)
     ok = false
@@ -399,7 +399,7 @@ end
 """
     emit(l::Lexer, kind::Kind)
 
-Returns a `RawToken` of kind `kind` and starts a new `RawToken`.
+Return a `RawToken` of kind `kind` and start a new `RawToken`.
 """
 function emit(l::Lexer, kind::Kind)
     tok = RawToken(kind, startpos(l), _position(l) - 1, PREC_NONE)
@@ -458,7 +458,7 @@ end
 """
     next_token(l::Lexer)
 
-Returns the next `RawToken`.
+Return the next `RawToken`.
 """
 function next_token(l::Lexer, start = true)
     start && start_token!(l)

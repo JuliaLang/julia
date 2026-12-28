@@ -139,7 +139,7 @@ end
 """
     code_warntype([io::IO], f, types; debuginfo=:default, optimize=false)
 
-Prints lowered and type-inferred ASTs for the methods matching the given generic function
+Print lowered and type-inferred ASTs for the methods matching the given generic function
 and type signature to `io` which defaults to `stdout`. The ASTs are annotated in such a way
 as to cause non-concrete types which may be problematic for performance to be emphasized
 (if color is available, displayed in red). This serves as a warning of potential type instability.
@@ -344,7 +344,7 @@ end
 """
     code_llvm([io=stdout,], f, types; raw=false, dump_module=false, optimize=true, debuginfo=:default, llvm_options="")
 
-Prints the LLVM bitcodes generated for running the method matching the given generic
+Print the LLVM bitcodes generated for running the method matching the given generic
 function and type signature to `io`.
 
 If the `optimize` keyword is `false`, the code will be shown before LLVM optimizations.
@@ -381,7 +381,7 @@ code_llvm(args...; kwargs...) = (@nospecialize; code_llvm(stdout, args...; kwarg
 """
     code_native([io=stdout,], f, types; syntax=:intel, debuginfo=:default, binary=false, dump_module=true, raw=false)
 
-Prints the native assembly instructions generated for running the method matching the given
+Print the native assembly instructions generated for running the method matching the given
 generic function and type signature to `io`.
 
 * Set assembly syntax by setting `syntax` to `:intel` (default) for intel syntax or `:att` for AT&T syntax.

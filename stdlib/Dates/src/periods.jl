@@ -215,7 +215,7 @@ CompoundPeriod(p::Period...) = CompoundPeriod(Period[p...])
 """
     canonicalize(::Period)::CompoundPeriod
 
-Reduces the `Period` into its canonical form by applying the following rules:
+Reduce the `Period` into its canonical form by applying the following rules:
 
 * Any `Period` large enough be partially representable by a coarser `Period` will be broken
   into multiple `Period`s (eg. `Hour(30)` becomes `Day(1) + Hour(6)`)

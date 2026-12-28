@@ -1564,7 +1564,7 @@ show_supertypes(typ::DataType) = show_supertypes(stdout, typ)
 """
     @show exs...
 
-Prints one or more expressions, and their results, to `stdout`, and returns the last result.
+Print one or more expressions, and their results, to `stdout`, and return the last result.
 
 See also [`show`](@ref), [`@info`](@ref man-logging), [`println`](@ref).
 

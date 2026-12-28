@@ -686,7 +686,7 @@ and monotonic: observers (including future registrants) see the cancellation
 until the source is discarded, and repeated calls only have an effect when
 they *escalate* the severity ([`CANCEL_REQUEST_SAFE`](@ref) ->
 [`CANCEL_REQUEST_ABANDON_EXTERNAL`](@ref) ->
-[`CANCEL_REQUEST_ABANDON_ALL`](@ref)). Returns whether the call changed the
+[`CANCEL_REQUEST_ABANDON_ALL`](@ref)). Return whether the call changed the
 state.
 
 Computations governed by a token of `src` or a descendant observe the cancellation at
@@ -727,7 +727,7 @@ signal-based delivery is best-effort and can be missed while a reset point
 is unpublished). Used by the ^C machinery when a press finds the episode
 source already marked cancelled (e.g. by the C-side fast path in
 `jl_sigint_request_cancellation`, which cannot wake parked waiters itself).
-Returns whether the source was cancelled at all.
+Return whether the source was cancelled at all.
 """
 function redeliver!(src::CancellationTokenSource)
     st = @atomic :acquire src.state
@@ -937,7 +937,7 @@ additionally giving the optimizer license to establish this point as a
 cancellation reset point: when compiled, the source is published as the token
 binding governing the current computation, and the runtime may asynchronously
 unwind execution to the nearest preceding cancellation point when the source
-is cancelled. Returns a status byte: `0x00` if nothing is pending, the
+is cancelled. Return a status byte: `0x00` if nothing is pending, the
 (nonzero) severity if `src` is cancelled, with the `0x40` bit set if a
 cooperative yield (preemption) was requested.
 

@@ -147,7 +147,7 @@ end
     GitDiff(content::AbstractString)
 
 Parse a diff from a buffer. The `content` should be in unified diff format.
-Returns a [`GitDiff`](@ref) object.
+Return a [`GitDiff`](@ref) object.
 
 This is equivalent to [`git_diff_from_buffer`](https://libgit2.org/libgit2/#HEAD/group/diff/git_diff_from_buffer).
 

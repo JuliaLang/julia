@@ -1064,7 +1064,7 @@ end
         ...
     end
 
-Tells the compiler to infer `f` using the declared types of `@nospecialize`d arguments.
+Tell the compiler to infer `f` using the declared types of `@nospecialize`d arguments.
 This can be used to limit the number of compiler-generated specializations during inference.
 
 `@nospecializeinfer` can be applied immediately before a function definition or within a function body.
@@ -1106,7 +1106,7 @@ end
 """
     @propagate_inbounds
 
-Tells the compiler to inline a function while retaining the caller's inbounds context.
+Tell the compiler to inline a function while retaining the caller's inbounds context.
 
 An [`@inbounds`](@ref) block only elides the [`@boundscheck`](@ref) blocks of functions that
 are inlined directly into it, i.e. one level of inlining deep. Marking a function with
@@ -1147,7 +1147,7 @@ end
 """
     @polly
 
-Tells the compiler to apply the polyhedral optimizer Polly to a function.
+Tell the compiler to apply the polyhedral optimizer Polly to a function.
 """
 macro polly(ex)
     esc(isa(ex, Expr) ? pushmeta!(ex, :polly) : ex)
@@ -1592,7 +1592,7 @@ end
     @atomicswap m[idx] = new
     @atomicswap :sequentially_consistent m[idx] = new
 
-Stores `new` into `a.b.x` (`m[idx]` in case of reference) and returns the old
+Store `new` into `a.b.x` (`m[idx]` in case of reference) and return the old
 value of `a.b.x` (the old value stored at `m[idx]`, respectively).
 
 This operation translates to a `swapproperty!(a.b, :x, new)` or,

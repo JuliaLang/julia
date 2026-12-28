@@ -439,7 +439,7 @@ end
 """
     libc(p::AbstractPlatform)
 
-Get the libc for the given `Platform` object as a `String`.  Returns `nothing` on
+Get the libc for the given `Platform` object as a `String`.  Return `nothing` on
 platforms with no explicit `libc` choices (which is most platforms).
 
 # Examples
@@ -459,7 +459,7 @@ libc(p::AbstractPlatform) = get(tags(p), "libc", nothing)
 """
     call_abi(p::AbstractPlatform)
 
-Get the call ABI for the given `Platform` object as a `String`.  Returns `nothing` on
+Get the call ABI for the given `Platform` object as a `String`.  Return `nothing` on
 platforms with no explicit `call_abi` choices (which is most platforms).
 
 # Examples
@@ -791,7 +791,7 @@ end
 """
     parse(::Type{Platform}, triplet::AbstractString)
 
-Parses a string platform triplet back into a `Platform` object.
+Parse a string platform triplet back into a `Platform` object.
 """
 function Base.parse(::Type{Platform}, triplet::String; validate_strict::Bool = false)
     m = match(triplet_regex, triplet)
@@ -1038,8 +1038,8 @@ end
 """
     detect_libgfortran_version()
 
-Inspects the current Julia process to determine the libgfortran version this Julia is
-linked against (if any).  Returns `nothing` if no libgfortran version dependence is
+Inspect the current Julia process to determine the libgfortran version this Julia is
+linked against (if any).  Return `nothing` if no libgfortran version dependence is
 detected.
 """
 function detect_libgfortran_version()
@@ -1075,7 +1075,7 @@ end
 """
     detect_libstdcxx_version(max_minor_version::Int=typemax(Int))
 
-Inspects the currently running Julia process to find out what version of libstdc++
+Inspect the currently running Julia process to find out what version of libstdc++
 it is linked against (if any).  `max_minor_version` is the latest version in the
 3.4 series of GLIBCXX where the search is performed.
 
@@ -1111,7 +1111,7 @@ end
 """
     detect_cxxstring_abi()
 
-Inspects the currently running Julia process to see what version of the C++11 string ABI
+Inspect the currently running Julia process to see what version of the C++11 string ABI
 it was compiled with (this is only relevant if compiled with `g++`; `clang` has no
 incompatibilities yet, bless its heart).  In reality, this actually checks for symbols
 within LLVM, but that is close enough for our purposes, as you can't mix configurations

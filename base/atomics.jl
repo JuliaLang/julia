@@ -83,8 +83,8 @@ inc_lock_conflict_count() = atomic_add!(LOCK_CONFLICT_COUNT, 1)
 
 Atomically compare-and-set `x`
 
-Atomically compares the value in `x` with `cmp`. If equal, write
-`newval` to `x`. Otherwise, leaves `x` unmodified. Returns the old
+Atomically compare the value in `x` with `cmp`. If equal, write
+`newval` to `x`. Otherwise, leave `x` unmodified. Return the old
 value in `x`. By comparing the returned value to `cmp` (via `===`) one
 knows whether `x` was modified and now holds the new value `newval`.
 
@@ -118,7 +118,7 @@ function atomic_cas! end
 
 Atomically exchange the value in `x`
 
-Atomically exchanges the value in `x` with `newval`. Returns the **old**
+Atomically exchange the value in `x` with `newval`. Return the **old**
 value.
 
 For further details, see LLVM's `atomicrmw xchg` instruction.
@@ -142,7 +142,7 @@ function atomic_xchg! end
 
 Atomically add `val` to `x`
 
-Performs `x[] += val` atomically. Returns the **old** value. Not defined for
+Perform `x[] += val` atomically. Return the **old** value. Not defined for
 `Atomic{Bool}`.
 
 For further details, see LLVM's `atomicrmw add` instruction.
@@ -166,7 +166,7 @@ function atomic_add! end
 
 Atomically subtract `val` from `x`
 
-Performs `x[] -= val` atomically. Returns the **old** value. Not defined for
+Perform `x[] -= val` atomically. Return the **old** value. Not defined for
 `Atomic{Bool}`.
 
 For further details, see LLVM's `atomicrmw sub` instruction.
@@ -190,7 +190,7 @@ function atomic_sub! end
 
 Atomically bitwise-and `x` with `val`
 
-Performs `x[] &= val` atomically. Returns the **old** value.
+Perform `x[] &= val` atomically. Return the **old** value.
 
 For further details, see LLVM's `atomicrmw and` instruction.
 
@@ -213,7 +213,7 @@ function atomic_and! end
 
 Atomically bitwise-nand (not-and) `x` with `val`
 
-Performs `x[] = ~(x[] & val)` atomically. Returns the **old** value.
+Perform `x[] = ~(x[] & val)` atomically. Return the **old** value.
 
 For further details, see LLVM's `atomicrmw nand` instruction.
 
@@ -236,7 +236,7 @@ function atomic_nand! end
 
 Atomically bitwise-or `x` with `val`
 
-Performs `x[] |= val` atomically. Returns the **old** value.
+Perform `x[] |= val` atomically. Return the **old** value.
 
 For further details, see LLVM's `atomicrmw or` instruction.
 
@@ -259,7 +259,7 @@ function atomic_or! end
 
 Atomically bitwise-xor (exclusive-or) `x` with `val`
 
-Performs `x[] \$= val` atomically. Returns the **old** value.
+Perform `x[] \$= val` atomically. Return the **old** value.
 
 For further details, see LLVM's `atomicrmw xor` instruction.
 
@@ -282,7 +282,7 @@ function atomic_xor! end
 
 Atomically store the maximum of `x` and `val` in `x`
 
-Performs `x[] = max(x[], val)` atomically. Returns the **old** value.
+Perform `x[] = max(x[], val)` atomically. Return the **old** value.
 
 For further details, see LLVM's `atomicrmw max` instruction.
 
@@ -305,7 +305,7 @@ function atomic_max! end
 
 Atomically store the minimum of `x` and `val` in `x`
 
-Performs `x[] = min(x[], val)` atomically. Returns the **old** value.
+Perform `x[] = min(x[], val)` atomically. Return the **old** value.
 
 For further details, see LLVM's `atomicrmw min` instruction.
 
@@ -365,7 +365,7 @@ atomic_max!(x::Atomic, v) = (@atomic :acquire_release x.value max v).first
 
 Insert a sequential-consistency memory fence
 
-Inserts a memory fence with sequentially-consistent ordering
+Insert a memory fence with sequentially-consistent ordering
 semantics. There are algorithms where this is needed, i.e. where an
 acquire/release ordering is insufficient.
 

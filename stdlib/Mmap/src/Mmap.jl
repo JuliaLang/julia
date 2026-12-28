@@ -626,7 +626,7 @@ end
 """
     Mmap.sync!(array)
 
-Forces synchronization between the in-memory version of a memory-mapped `Array` or
+Force synchronization between the in-memory version of a memory-mapped `Array` or
 [`BitArray`](@ref) and the on-disk version.
 """
 function sync!(m::Array, flags::Integer=MS_SYNC)
@@ -686,7 +686,7 @@ end
 @doc """
     Mmap.madvise!(array, flag::Integer = Mmap.MADV_NORMAL)
 
-Advises the kernel on the intended usage of the memory-mapped `array`, with the intent
+Advise the kernel on the intended usage of the memory-mapped `array`, with the intent
 `flag` being one of the available `MADV_*` constants.
 """
 function madvise!(m::Array, flag::Integer=MADV_NORMAL)

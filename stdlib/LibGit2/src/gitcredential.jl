@@ -56,7 +56,7 @@ end
 """
     ismatch(url, git_cred)::Bool
 
-Checks if the `git_cred` is valid for the given `url`.
+Check if the `git_cred` is valid for the given `url`.
 """
 function ismatch(url::AbstractString, git_cred::GitCredential)
     isempty(url) && return true

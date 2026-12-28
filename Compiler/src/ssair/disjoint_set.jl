@@ -81,7 +81,7 @@ find_root!(s::IntDisjointSet{T}, x::T) where {T<:Integer} = find_root_impl!(s.pa
 """
     in_same_set(s::IntDisjointSet{T}, x::T, y::T)
 
-Returns `true` if `x` and `y` belong to the same subset in `s`, and `false` otherwise.
+Return `true` if `x` and `y` belong to the same subset in `s`, and `false` otherwise.
 """
 in_same_set(s::IntDisjointSet{T}, x::T, y::T) where {T<:Integer} = find_root!(s, x) == find_root!(s, y)
 
@@ -125,7 +125,7 @@ end
     push!(s::IntDisjointSet{T})
 
 Make a new subset with an automatically chosen new element `x`.
-Returns the new element. Throw an `ArgumentError` if the
+Return the new element. Throw an `ArgumentError` if the
 capacity of the set would be exceeded.
 """
 function push!(s::IntDisjointSet{T}) where {T<:Integer}

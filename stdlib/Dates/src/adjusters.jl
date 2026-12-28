@@ -27,7 +27,7 @@ Base.trunc(t::Time, ::Type{Nanosecond})  = t
 """
     trunc(dt::TimeType, ::Type{Period})::TimeType
 
-Truncates the value of `dt` according to the provided `Period` type.
+Truncate the value of `dt` according to the provided `Period` type.
 
 # Examples
 ```jldoctest
@@ -41,7 +41,7 @@ Dates.trunc(::Dates.TimeType, ::Type{Dates.Period})
 """
     firstdayofweek(dt::TimeType)::TimeType
 
-Adjusts `dt` to the Monday of its week.
+Adjust `dt` to the Monday of its week.
 
 # Examples
 ```jldoctest
@@ -57,7 +57,7 @@ firstdayofweek(dt::T) where T<:AbstractDateTime = T(firstdayofweek(Date(dt)))
 """
     lastdayofweek(dt::TimeType)::TimeType
 
-Adjusts `dt` to the Sunday of its week.
+Adjust `dt` to the Sunday of its week.
 
 # Examples
 ```jldoctest
@@ -73,7 +73,7 @@ lastdayofweek(dt::T) where T<:AbstractDateTime = T(lastdayofweek(Date(dt)))
 """
     firstdayofmonth(dt::TimeType)::TimeType
 
-Adjusts `dt` to the first day of its month.
+Adjust `dt` to the first day of its month.
 
 # Examples
 ```jldoctest
@@ -89,7 +89,7 @@ firstdayofmonth(dt::T) where T<:AbstractDateTime = T(firstdayofmonth(Date(dt)))
 """
     lastdayofmonth(dt::TimeType)::TimeType
 
-Adjusts `dt` to the last day of its month.
+Adjust `dt` to the last day of its month.
 
 # Examples
 ```jldoctest
@@ -108,7 +108,7 @@ lastdayofmonth(dt::T) where T<:AbstractDateTime = T(lastdayofmonth(Date(dt)))
 """
     firstdayofyear(dt::TimeType)::TimeType
 
-Adjusts `dt` to the first day of its year.
+Adjust `dt` to the first day of its year.
 
 # Examples
 ```jldoctest
@@ -124,7 +124,7 @@ firstdayofyear(dt::T) where T<:AbstractDateTime = T(firstdayofyear(Date(dt)))
 """
     lastdayofyear(dt::TimeType)::TimeType
 
-Adjusts `dt` to the last day of its year.
+Adjust `dt` to the last day of its year.
 
 # Examples
 ```jldoctest
@@ -143,7 +143,7 @@ lastdayofyear(dt::T) where T<:AbstractDateTime = T(lastdayofyear(Date(dt)))
 """
     firstdayofquarter(dt::TimeType)::TimeType
 
-Adjusts `dt` to the first day of its quarter.
+Adjust `dt` to the first day of its quarter.
 
 # Examples
 ```jldoctest
@@ -166,7 +166,7 @@ firstdayofquarter(dt::T) where T<:AbstractDateTime = T(firstdayofquarter(Date(dt
 """
     lastdayofquarter(dt::TimeType)::TimeType
 
-Adjusts `dt` to the last day of its quarter.
+Adjust `dt` to the last day of its quarter.
 
 # Examples
 ```jldoctest
@@ -210,7 +210,7 @@ end
     adjust(df, start[, step, limit])::TimeType
     adjust(df, start)::TimeType
 
-Adjusts the date in `start` until the `f::Function` passed using `df` returns `true`.
+Adjust the date in `start` until the `f::Function` passed using `df` returns `true`.
 The optional `step` parameter dictates the change in `start` on every iteration.
 If `limit` iterations occur, then an [`ArgumentError`](@ref) is thrown.
 
@@ -418,7 +418,7 @@ ISDAYOFWEEK = Dict(Mon => DateFunction(ismonday, Date(0)),
 """
     tonext(dt::TimeType, dow::Int; same::Bool=false)::TimeType
 
-Adjusts `dt` to the next day of week corresponding to `dow` with `1 = Monday, 2 = Tuesday,
+Adjust `dt` to the next day of week corresponding to `dow` with `1 = Monday, 2 = Tuesday,
 etc`. Setting `same=true` allows the current `dt` to be considered as the next `dow`,
 allowing for no adjustment to occur.
 """
@@ -428,7 +428,7 @@ tonext(dt::TimeType, dow::Int; same::Bool=false) = adjust(ISDAYOFWEEK[dow], same
 """
     tonext(func::Function, dt::TimeType; step=Day(1), limit=10000, same=false)::TimeType
 
-Adjusts `dt` by iterating at most `limit` iterations by `step` increments until `func`
+Adjust `dt` by iterating at most `limit` iterations by `step` increments until `func`
 returns `true`. `func` must take a single `TimeType` argument and return a [`Bool`](@ref).
 `same` allows `dt` to be considered in satisfying `func`.
 """
@@ -439,7 +439,7 @@ end
 """
     toprev(dt::TimeType, dow::Int; same::Bool=false)::TimeType
 
-Adjusts `dt` to the previous day of week corresponding to `dow` with `1 = Monday, 2 =
+Adjust `dt` to the previous day of week corresponding to `dow` with `1 = Monday, 2 =
 Tuesday, etc`. Setting `same=true` allows the current `dt` to be considered as the previous
 `dow`, allowing for no adjustment to occur.
 """
@@ -448,7 +448,7 @@ toprev(dt::TimeType, dow::Int; same::Bool=false) = adjust(ISDAYOFWEEK[dow], same
 """
     toprev(func::Function, dt::TimeType; step=Day(-1), limit=10000, same=false)::TimeType
 
-Adjusts `dt` by iterating at most `limit` iterations by `step` increments until `func`
+Adjust `dt` by iterating at most `limit` iterations by `step` increments until `func`
 returns `true`. `func` must take a single `TimeType` argument and return a [`Bool`](@ref).
 `same` allows `dt` to be considered in satisfying `func`.
 """
@@ -460,7 +460,7 @@ end
 """
     tofirst(dt::TimeType, dow::Int; of=Month)::TimeType
 
-Adjusts `dt` to the first `dow` of its month. Alternatively, `of=Year` will adjust to the
+Adjust `dt` to the first `dow` of its month. Alternatively, `of=Year` will adjust to the
 first `dow` of the year.
 """
 function tofirst(dt::TimeType, dow::Int; of::Union{Type{Year}, Type{Month}}=Month)
@@ -472,7 +472,7 @@ end
 """
     tolast(dt::TimeType, dow::Int; of=Month)::TimeType
 
-Adjusts `dt` to the last `dow` of its month. Alternatively, `of=Year` will adjust to the
+Adjust `dt` to the last `dow` of its month. Alternatively, `of=Year` will adjust to the
 last `dow` of the year.
 """
 function tolast(dt::TimeType, dow::Int; of::Union{Type{Year}, Type{Month}}=Month)

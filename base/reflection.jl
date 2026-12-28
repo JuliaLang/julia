@@ -1370,7 +1370,7 @@ end
 """
     @invoke f(arg::T, ...; kwargs...)
 
-Provides a convenient way to call [`invoke`](@ref) by expanding
+Provide a convenient way to call [`invoke`](@ref) by expanding
 `@invoke f(arg1::T1, arg2::T2; kwargs...)` to `invoke(f, Tuple{T1,T2}, arg1, arg2; kwargs...)`.
 When an argument's type annotation is omitted, it's replaced with `Core.Typeof` that argument.
 To invoke a method where an argument is untyped or explicitly typed as `Any`, annotate the
@@ -1455,7 +1455,7 @@ end
 """
     @invokelatest f(args...; kwargs...)
 
-Provides a convenient way to call [`invokelatest`](@ref).
+Provide a convenient way to call [`invokelatest`](@ref).
 `@invokelatest f(args...; kwargs...)` will simply be expanded into
 `Base.invokelatest(f, args...; kwargs...)`.
 

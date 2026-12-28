@@ -530,7 +530,7 @@ An internal function that sorts `v` using the algorithm `a` under the ordering `
 subject to specifications provided in `kw` (such as `lo` and `hi` in which case it only
 sorts `view(v, lo:hi)`)
 
-Returns a scratch space if provided or constructed during the sort, or `nothing` if
+Return a scratch space if provided or constructed during the sort, or `nothing` if
 no scratch space is present.
 
 !!! note

@@ -705,7 +705,7 @@ rest(itr) = itr
 """
     peel(iter)
 
-Returns the first element and an iterator over the remaining elements.
+Return the first element and an iterator over the remaining elements.
 
 If the iterator is empty return `nothing` (like `iterate`).
 

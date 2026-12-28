@@ -440,10 +440,10 @@ end
     from_interprocedural!(interp::AbstractInterpreter, rt, sv::AbsIntState,
                           arginfo::ArgInfo, maybecondinfo) -> newrt
 
-Converts inter-procedural return type `rt` into a local lattice element `newrt`,
+Convert inter-procedural return type `rt` into a local lattice element `newrt`,
 that is appropriate in the context of current local analysis frame `sv`, especially:
-- unwraps `rt::LimitedAccuracy` and collects its limitations into the current frame `sv`
-- converts boolean `rt` to new boolean `newrt` in a way `newrt` can propagate extra conditional
+- unwrap `rt::LimitedAccuracy` and collect its limitations into the current frame `sv`
+- convert boolean `rt` to new boolean `newrt` in a way `newrt` can propagate extra conditional
   refinement information, e.g. translating `rt::InterConditional` into `newrt::Conditional`
   that holds a type constraint information about a variable in `sv`
 

@@ -142,7 +142,7 @@ isdirty(repo::GitRepo, paths::AbstractString=""; cached::Bool=false) =
 """
     LibGit2.isdiff(repo::GitRepo, treeish::AbstractString, pathspecs::AbstractString=""; cached::Bool=false)
 
-Checks if there are any differences between the tree specified by `treeish` and the
+Check if there are any differences between the tree specified by `treeish` and the
 tracked files in the working tree (if `cached=false`) or the index (if `cached=true`).
 `pathspecs` are the specifications for options for the diff.
 
@@ -255,7 +255,7 @@ end
 """
     fetch(repo::GitRepo; kwargs...)
 
-Fetches updates from an upstream of the repository `repo`.
+Fetch updates from an upstream of the repository `repo`.
 
 The keyword arguments are:
   * `remote::AbstractString="origin"`: which remote, specified by name,
@@ -322,7 +322,7 @@ end
 """
     push(repo::GitRepo; kwargs...)
 
-Pushes updates to an upstream of `repo`.
+Push updates to an upstream of `repo`.
 
 The keyword arguments are:
   * `remote::AbstractString="origin"`: the name of the upstream remote to push to.
@@ -1097,7 +1097,7 @@ end
 """
     trace_set(level::Union{Integer,GIT_TRACE_LEVEL})
 
-Sets the system tracing configuration to the specified level.
+Set the system tracing configuration to the specified level.
 """
 function trace_set(level::Union{Integer,Consts.GIT_TRACE_LEVEL}, cb=trace_cb())
     ensure_initialized()

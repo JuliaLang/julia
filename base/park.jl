@@ -111,10 +111,10 @@ disarm!(ct::Task, w::WaitEntry) = (@atomicreplace ct.waiting_on w => nothing).su
     park!(ws, w::WaitEntry, first::Bool) -> Bool
 
 Phases 3-5 of the protocol over the flat waitable iterable `ws`: arm
-`w`, enqueue it with every waitable, and run the rechecks. Returns
+`w`, enqueue it with every waitable, and run the rechecks. Return
 `true` when the task is parked - a wake is (or will be) in flight, and
 the caller must suspend through [`wait_safe_interrupt`](@ref) to consume
-it. Returns `false` when a waitable fired and the self-claim won:
+it. Return `false` when a waitable fired and the self-claim won:
 nothing is in flight, and the caller owns the outcome (for a fired
 source, re-checking cancellation - `checkcancel` - throws the refusal
 exactly like the entry check) as well as every remaining registration

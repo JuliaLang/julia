@@ -748,7 +748,7 @@ end
 """
     widenconst(x) -> t::Type
 
-Widens extended lattice element `x` to native `Type` representation.
+Widen extended lattice element `x` to native `Type` representation.
 """
 widenconst(::AnyConditional) = Bool
 widenconst(a::AnyMustAlias) = widenconst_split(widenmustalias(a))

@@ -379,7 +379,7 @@ function apply_expansion_layer(ctx, st::SyntaxTree, sc_in::SyntaxContext, done,
 end
 
 """
-Expands macros and quote/interpolation forms.
+Expand macros and quote/interpolation forms.
 """
 function expand_forms_1(ctx::MacroExpansionContext, st::SyntaxTree)
     k = head(st)

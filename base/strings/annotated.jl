@@ -509,7 +509,7 @@ This works by comparing the number of code units of each character before and
 after transforming with `f`, recording and aggregating any differences, then
 applying them to the annotation regions.
 
-Returns an `AnnotatedString{String}` (regardless of the original underlying
+Return an `AnnotatedString{String}` (regardless of the original underlying
 string type of `str`).
 """
 function annotated_chartransform(f::Function, str::AnnotatedString, state=nothing)

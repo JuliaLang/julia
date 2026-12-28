@@ -417,8 +417,8 @@ prepare_args(::Tuple{}, ::Tuple) = ()
 """
     combine_styles(cs...)::BroadcastStyle
 
-Decides which `BroadcastStyle` to use for any number of value arguments.
-Uses [`BroadcastStyle`](@ref) to get the style for each argument, and uses
+Decide which `BroadcastStyle` to use for any number of value arguments.
+This uses [`BroadcastStyle`](@ref) to get the style for each argument, and
 [`result_style`](@ref) to combine styles.
 
 # Examples
@@ -442,7 +442,7 @@ combine_styles(c1, c2) = result_style(combine_styles(c1), combine_styles(c2))
 """
     result_style(s1::BroadcastStyle[, s2::BroadcastStyle])::BroadcastStyle
 
-Takes one or two `BroadcastStyle`s and combines them using [`BroadcastStyle`](@ref) to
+Take one or two `BroadcastStyle`s and combine them using [`BroadcastStyle`](@ref) to
 determine a common `BroadcastStyle`.
 
 # Examples

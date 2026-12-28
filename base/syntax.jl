@@ -490,7 +490,7 @@ API.  As of writing this, the user has more freedom than they should have.
 """
 
 """
-Returns [st.source, st.source.source, ..., textref]
+Return [st.source, st.source.source, ..., textref]
 """
 function provenance(st::Syntax)
     prov = Syntax[]

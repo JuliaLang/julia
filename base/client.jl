@@ -873,7 +873,7 @@ new_evaluation_cancel_source!() =
 
 Cancel every still-running piece of work started under the current
 interactive session's evaluations (see the session-source tree above) and
-start a fresh session epoch. Returns whether there was a session to sweep.
+start a fresh session epoch. Return whether there was a session to sweep.
 The REPL binds this to a repeated `^C` at an empty prompt.
 """
 function cancel_session_work!()

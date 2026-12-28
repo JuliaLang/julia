@@ -315,7 +315,7 @@ x::EscapeInfo ⋤ₑ y::EscapeInfo = !(y ⊑ₑ x)
 """
     x::EscapeInfo ⊔ₑ y::EscapeInfo -> EscapeInfo
 
-Computes the join of `x` and `y` in the partial order defined by [`EscapeInfo`](@ref).
+Compute the join of `x` and `y` in the partial order defined by [`EscapeInfo`](@ref).
 """
 x::EscapeInfo ⊔ₑ y::EscapeInfo = begin
     # fast path: better to avoid top join
@@ -444,7 +444,7 @@ end
 
 Try to convert analyzable IR element `x::Union{Argument,SSAValue}` to
 its unique identifier number `xidx` that is valid in the analysis context of `estate`.
-Returns `nothing` if `x` isn't maintained by `estate` and thus unanalyzable (e.g. `x::GlobalRef`).
+Return `nothing` if `x` isn't maintained by `estate` and thus unanalyzable (e.g. `x::GlobalRef`).
 
 `irval` is the inverse function of `iridx` (not formally), i.e.
 `irval(iridx(x::Union{Argument,SSAValue}, state), state) === x`.
@@ -464,7 +464,7 @@ end
 """
     irval(xidx::Int, estate::EscapeState) -> x::Union{Argument,SSAValue}
 
-Converts its unique identifier number `xidx` to the original IR element `x::Union{Argument,SSAValue}`
+Convert its unique identifier number `xidx` to the original IR element `x::Union{Argument,SSAValue}`
 that is analyzable in the context of `estate`.
 
 `iridx` is the inverse function of `irval` (not formally), i.e.
@@ -574,7 +574,7 @@ end
 """
     analyze_escapes(ir::IRCode, nargs::Int, get_escape_cache) -> estate::EscapeState
 
-Analyzes escape information in `ir`:
+Analyze escape information in `ir`:
 - `nargs`: the number of actual arguments of the analyzed call
 - `get_escape_cache(::MethodInstance) -> Union{Bool,ArgEscapeCache}`:
   retrieves cached argument escape information
@@ -897,7 +897,7 @@ is_nothrow(ir::IRCode, pc::Int) = has_flag(ir[SSAValue(pc)], IR_FLAG_NOTHROW)
 """
     escape_exception!(astate::AnalysisState, tryregions::Vector{UnitRange{Int}})
 
-Propagates escapes via exceptions that can happen in `tryregions`.
+Propagate escapes via exceptions that can happen in `tryregions`.
 
 Naively it seems enough to propagate escape information imposed on `:the_exception` object,
 but actually there are several other ways to access the exception object such as
@@ -1021,7 +1021,7 @@ end
 """
     from_interprocedural(argescape::ArgEscapeInfo, pc::Int) -> x::EscapeInfo
 
-Reinterprets the escape information imposed on the call argument which is cached as `argescape`
+Reinterpret the escape information imposed on the call argument which is cached as `argescape`
 in the context of the caller frame, where `pc` is the SSA statement number of the return value.
 """
 function from_interprocedural(argescape::ArgEscapeInfo, pc::Int)

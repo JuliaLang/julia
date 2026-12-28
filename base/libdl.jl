@@ -192,7 +192,7 @@ end
 """
     find_library(names [, locations])
 
-Searches for the first library in `names` in the paths in the `locations` list,
+Search for the first library in `names` in the paths in the `locations` list,
 `DL_LOAD_PATH`, or system library paths (in that order) which can successfully be dlopen'd.
 A single name or location can be given without a list around it.
 On success, the return value will be one of the names (potentially prefixed by one of the

@@ -351,7 +351,7 @@ daysinmonth(y,m) = DAYSINMONTH[m] + (m == 2 && isleapyear(y))
     validargs(::Type{<:TimeType}, args...)::Union{ArgumentError, Nothing}
 
 Determine whether the given arguments constitute valid inputs for the given type.
-Returns either an `ArgumentError`, or [`nothing`](@ref) in case of success.
+Return either an `ArgumentError`, or [`nothing`](@ref) in case of success.
 """
 function validargs end
 

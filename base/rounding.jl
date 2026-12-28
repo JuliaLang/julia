@@ -319,7 +319,7 @@ end
 
 If `yes` is `false`, subsequent floating-point operations follow rules for IEEE arithmetic
 on subnormal values ("denormals"). Otherwise, floating-point operations are permitted (but
-not required) to convert subnormal inputs or outputs to zero. Returns `true` unless
+not required) to convert subnormal inputs or outputs to zero. Return `true` unless
 `yes==true` but the hardware does not support zeroing of subnormal numbers.
 
 `set_zero_subnormals(true)` can speed up some computations on some hardware. However, it can
@@ -353,7 +353,7 @@ using .Rounding
     round(x, [r::RoundingMode]; digits::Integer=0, base = 10)
     round(x, [r::RoundingMode]; sigdigits::Integer, base = 10)
 
-Rounds the number `x`.
+Round the number `x`.
 
 Without keyword arguments, `x` is rounded to an integer value, returning a value of type
 `T`, or of the same type of `x` if no `T` is provided. An [`InexactError`](@ref) will be

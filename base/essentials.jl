@@ -153,7 +153,7 @@ end
 """
     @isdefined(s)::Bool
 
-Tests whether variable `s` is defined in the current scope.
+Test whether variable `s` is defined in the current scope.
 
 See also [`isdefined`](@ref) for field properties and [`isassigned`](@ref) for
 array indexes or [`haskey`](@ref) for other mappings.
@@ -937,7 +937,7 @@ esc(@nospecialize(e)) = Expr(:escape, e)
 """
     @boundscheck(blk)
 
-Annotates the expression `blk` as a bounds checking block, allowing it to be elided by [`@inbounds`](@ref).
+Annotate the expression `blk` as a bounds checking block, allowing it to be elided by [`@inbounds`](@ref).
 
 !!! note
     The function in which `@boundscheck` is written must be inlined into
@@ -985,7 +985,7 @@ end
 """
     @inbounds(blk)
 
-Eliminates array bounds checking within expressions.
+Eliminate array bounds checking within expressions.
 
 In the example below the in-range check for referencing
 element `i` of array `A` is skipped to improve performance.
@@ -1021,13 +1021,13 @@ end
 """
     @label name
 
-Labels a statement with the symbolic label `name`. The label marks the end-point
+Label a statement with the symbolic label `name`. The label marks the end-point
 of an unconditional jump with [`@goto name`](@ref).
 
     @label expr
     @label name expr
 
-Creates a labeled block that can be exited early with `break` / `break _ value` or
+Create a labeled block that can be exited early with `break` / `break _ value` or
 `break name value`. The block evaluates to `value` if it is left by a `break` with a value,
 to `nothing` if it is left by a `break` without one, and otherwise to the result of `expr`.
 

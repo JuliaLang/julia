@@ -179,7 +179,7 @@ Base.position(h::FILE) = ccall(:ftell, Clong, (Ptr{Cvoid},), h.ptr)
 """
     flush_cstdio()
 
-Flushes the C `stdout` and `stderr` streams (which may have been written to by external C code).
+Flush the C `stdout` and `stderr` streams (which may have been written to by external C code).
 """
 flush_cstdio() = ccall(:jl_flush_cstdio, Cvoid, ())
 
@@ -197,7 +197,7 @@ end
 """
     systemsleep(s::Real)
 
-Suspends execution for `s` seconds.
+Suspend execution for `s` seconds.
 This function does not yield to Julia's scheduler and therefore blocks
 the Julia thread that it is running on for the duration of the sleep time.
 

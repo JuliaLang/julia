@@ -7,7 +7,7 @@
 """
     @nospecs def
 
-Adds `@nospecialize` annotation to non-annotated arguments of `def`.
+Add `@nospecialize` annotation to non-annotated arguments of `def`.
 ```julia
 (Core.Compiler) julia> @macroexpand @nospecs function tfunc(𝕃::AbstractLattice, x, y::Bool, zs...)
                            x, ys

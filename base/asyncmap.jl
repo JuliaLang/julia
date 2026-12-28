@@ -5,7 +5,7 @@ using Base.Iterators: Enumerate
 """
     asyncmap(f, c...; ntasks=0, batch_size=nothing)
 
-Uses multiple concurrent tasks to map `f` over a collection (or multiple
+Use multiple concurrent tasks to map `f` over a collection (or multiple
 equal length collections). For multiple collection arguments, `f` is
 applied elementwise.
 

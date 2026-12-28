@@ -82,7 +82,7 @@ end
 """
     paynehanek(x::Float64)
 
-Reduce `x >= 1` modulo π/16 for arbitrarily large `x`, using the Payne-Hanek algorithm. Returns
+Reduce `x >= 1` modulo π/16 for arbitrarily large `x`, using the Payne-Hanek algorithm. Return
 `(n, z_hi, z_lo)` with `0 <= n <= 32`, `|z_hi + z_lo| <= 1/2` and `|z_lo| < ulp(z_hi)`, such that
 ``x ≡ π/16*(n + z_{hi} + z_{lo}) \\pmod{2π}``.
 """

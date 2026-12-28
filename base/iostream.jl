@@ -335,7 +335,7 @@ Open a file in a mode specified by five boolean keyword arguments:
 | `append`   | seek to end            | `false`                                 |
 
 The default when no keywords are passed is to open files for reading only.
-Returns a stream for accessing the opened file.
+Return a stream for accessing the opened file.
 
 The stream is closed automatically when it is garbage collected, but since it is not known
 when that happens, call [`close`](@ref) explicitly (or use the `open(f::Function, filename)` form,

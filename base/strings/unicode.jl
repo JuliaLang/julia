@@ -409,7 +409,7 @@ isassigned(c) = UTF8PROC_CATEGORY_CN < category_code(c) <= UTF8PROC_CATEGORY_CO
 """
     islowercase(c::AbstractChar)::Bool
 
-Tests whether a character is a lowercase letter (according to the Unicode
+Test whether a character is a lowercase letter (according to the Unicode
 standard's `Lowercase` derived property).
 
 See also [`isuppercase`](@ref).
@@ -438,7 +438,7 @@ end
 """
     isuppercase(c::AbstractChar)::Bool
 
-Tests whether a character is an uppercase letter (according to the Unicode
+Test whether a character is an uppercase letter (according to the Unicode
 standard's `Uppercase` derived property).
 
 See also [`islowercase`](@ref).
@@ -465,7 +465,7 @@ end
 """
     iscased(c::AbstractChar)::Bool
 
-Tests whether a character is cased, i.e. is lower-, upper- or title-cased.
+Test whether a character is cased, i.e. is lower-, upper- or title-cased.
 
 See also [`islowercase`](@ref), [`isuppercase`](@ref).
 """
@@ -480,7 +480,7 @@ end
 """
     isdigit(c::AbstractChar)::Bool
 
-Tests whether a character is an ASCII decimal digit (`0`-`9`).
+Test whether a character is an ASCII decimal digit (`0`-`9`).
 
 See also: [`isletter`](@ref).
 
@@ -524,7 +524,7 @@ isletter(c::AbstractChar) = UTF8PROC_CATEGORY_LU <= category_code(c) <= UTF8PROC
 """
     isnumeric(c::AbstractChar)::Bool
 
-Tests whether a character is numeric.
+Test whether a character is numeric.
 A character is classified as numeric if it belongs to the Unicode general category Number,
 i.e. a character whose category code begins with 'N'.
 
@@ -553,7 +553,7 @@ isnumeric(c::AbstractChar) = UTF8PROC_CATEGORY_ND <= category_code(c) <= UTF8PRO
 """
     iscntrl(c::AbstractChar)::Bool
 
-Tests whether a character is a control character.
+Test whether a character is a control character.
 Control characters are the non-printing characters of the Latin-1 subset of Unicode.
 
 # Examples
@@ -570,7 +570,7 @@ iscntrl(c::AbstractChar) = c <= '\x1f' || '\x7f' <= c <= '\u9f'
 """
     ispunct(c::AbstractChar)::Bool
 
-Tests whether a character belongs to the Unicode general category Punctuation, i.e. a
+Test whether a character belongs to the Unicode general category Punctuation, i.e. a
 character whose category code begins with 'P'.
 
 !!! note
@@ -598,7 +598,7 @@ ispunct(c::AbstractChar) = UTF8PROC_CATEGORY_PC <= category_code(c) <= UTF8PROC_
 """
     isspace(c::AbstractChar)::Bool
 
-Tests whether a character is any whitespace character. Includes ASCII characters '\\t',
+Test whether a character is any whitespace character. Includes ASCII characters '\\t',
 '\\n', '\\v', '\\f', '\\r', and ' ', Latin-1 character U+0085, and characters in Unicode
 categories Zs, Zl and Zp. This is the Unicode `White_Space` property.
 
@@ -628,7 +628,7 @@ true
 """
     isprint(c::AbstractChar)::Bool
 
-Tests whether a character is printable, including spaces, but not a control character.
+Test whether a character is printable, including spaces, but not a control character.
 
 # Examples
 ```jldoctest

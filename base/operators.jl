@@ -320,7 +320,7 @@ isunordered(::Missing) = true
     !=(x, y)
     ≠(x,y)
 
-Not-equals comparison operator. Always gives the opposite answer as [`==`](@ref).
+Not-equals comparison operator. Always give the opposite answer as [`==`](@ref).
 
 # Implementation
 New types should generally not implement this, and rely on the fallback definition
@@ -371,7 +371,7 @@ import Core: !==
     !==(x, y)
     ≢(x,y)
 
-Always gives the opposite answer as [`===`](@ref).
+Always give the opposite answer as [`===`](@ref).
 
 # Examples
 ```jldoctest
@@ -592,7 +592,7 @@ minmax(x,y) = isless(y, x) ? (y, x) : (x, y)
 """
     identity(x)
 
-The identity function. Returns its argument.
+The identity function. Return `x`.
 
 See also [`one`](@ref), [`oneunit`](@ref), [`LinearAlgebra.I`](@ref).
 
@@ -912,7 +912,7 @@ const ÷ = div
 """
     mod1(x, y)
 
-Equivalent to `rem(x, y, RoundUp) + x*sign(y)`. Returns a value in the range
+Equivalent to `rem(x, y, RoundUp) + x*sign(y)`. Return a value in the range
 ``(0, y]`` for positive `y` and ``[-|y|,0)`` for negative `y`.
 
 With integer arguments and positive `y`, this is equal to `mod(x, 1:y)`, and hence natural for

@@ -76,7 +76,7 @@ const ConfiguredMenu = _ConfiguredMenu{<:AbstractConfig}
 """
     pick(m::AbstractMenu, cursor::Int)
 
-Defines what happens when a user presses the Enter key while the menu is open.
+Define what happens when a user presses the Enter key while the menu is open.
 If `true` is returned, `request()` will exit.
 `cursor` indexes the position of the selection.
 """
@@ -176,7 +176,7 @@ number used for the initial cursor position. `cursor` can be either an
 `Int` or a `RefValue{Int}`. The latter is useful for observation and
 control of the cursor position from the outside.
 
-Returns `selected(m)`.
+Return `selected(m)`.
 
 !!! compat "Julia 1.6"
     The `cursor` argument requires Julia 1.6 or later.
@@ -338,7 +338,7 @@ end
 Display the state of a menu. `init=true` causes `m.pageoffset` to be initialized to start printing at
 or just above the current cursor location; when `init` is false, the terminal will
 preserve the current setting of `m.pageoffset` and overwrite the previous display.
-Returns `newstate`, which can be passed in as `oldstate` on the next call to allow accurate
+Return `newstate`, which can be passed in as `oldstate` on the next call to allow accurate
 overwriting of the previous display. Lines wider than `displaysize(out)` are cut off, since
 overwriting relies on each line taking one row of the screen.
 
