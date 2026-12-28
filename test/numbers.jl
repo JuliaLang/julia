@@ -3401,6 +3401,21 @@ end
     end
 end
 
+@testset "division and remainder of two irrationals (#56004)" begin
+    # two irrationals are converted to `Float64`, also when they have the same type
+    @test mod(π, π) === rem(π, π) === 0.0
+    @test div(π, π) === fld(π, π) === cld(π, π) === 1.0
+    for x in (π, ℯ, γ, catalan, φ), y in (π, ℯ, γ, catalan, φ)
+        for f in (rem, mod, div, fld, cld, divrem, fldmod)
+            @test f(x, y) === f(Float64(x), Float64(y))
+        end
+        for r in (RoundNearest, RoundNearestTiesAway, RoundNearestTiesUp,
+                  RoundToZero, RoundFromZero, RoundUp, RoundDown)
+            @test div(x, y, r) === div(Float64(x), Float64(y), r)
+        end
+    end
+end
+
 @testset "rem rounded to nearest w/wo ties (#60916)" begin
     Random.seed!(123)
     setprecision(BigFloat, 64) do
