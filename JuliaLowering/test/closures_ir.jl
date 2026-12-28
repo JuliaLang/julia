@@ -50,8 +50,7 @@ end
 6   TestMod.#no_method_f#no_method_f##0
 7   (new %₆)
 8   (= slot₁/no_method_f %₇)
-9   slot₁/no_method_f
-10  (return %₉)
+9   (return %₇)
 
 ########################################
 # Closure which sets the value of a captured variable

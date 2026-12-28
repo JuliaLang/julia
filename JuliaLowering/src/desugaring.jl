@@ -4560,9 +4560,8 @@ function expand_forms_2(ctx::DesugaringContext, ex::SyntaxTree, docs=nothing)
         if numchildren(ex) == 1
             return @ast ctx ex [:block
                 [:global_if_global ex[1]]
-                [:function_decl ex[1]]
-                [:no_method_defs ex[1]]
-                ex[1]]
+                setmeta!(@ast(ctx, ex, [:function_decl ex[1]]), :no_methods, true)
+                [:no_method_defs ex[1]]]
         end
         sig, wheres = flatten_wheres(ex[1])
         name, args, rett = @stm sig begin

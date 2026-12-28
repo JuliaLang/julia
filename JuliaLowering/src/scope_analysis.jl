@@ -90,8 +90,9 @@ mutable struct ScopeResolutionContext <: AbstractLoweringContext
     const goto_scopes::Vector{Tuple{SyntaxTree, ScopeId, Vector{LoopStmts}, Bool}}
     # The loops around the expression that is being resolved
     const loops::Vector{LoopStmts}
-    # The scope of the first `function_decl` of each function in each lambda.  If
-    # the function is local, closure conversion creates its closure there.
+    # The scope of the first `function_decl` of each function in each lambda, apart
+    # from those for `function f end`.  If the function is local, closure conversion
+    # creates its closure there.
     const closure_scopes::Dict{Tuple{IdTag, ScopeId}, ScopeId}
 end
 
@@ -338,8 +339,8 @@ end
 
 # The scope in which to declare the local `ex`, which is assigned in `scope`.
 # This is `scope`, unless `ex` is the internal function with the body of a keyword
-# method of a local function `f` that is already defined in this lambda.  The
-# closure `f` is created at its first definition and captures `ex`, so `ex` has to
+# method of a local function `f` that already has a method in this lambda.  The
+# closure `f` is created at its first method and captures `ex`, so `ex` has to
 # exist there: use the innermost scope that contains both.  The scope of `f` can be
 # too wide: closures from different iterations of a loop need an `ex` each.
 function kw_body_scope(ctx, scope::ScopeInfo, ex)
@@ -734,7 +735,8 @@ function _resolve_scopes(ctx::ScopeResolutionContext, ex::SyntaxTree,
                     global method definition needs to be placed at the top \
                     level, or use `eval()`"""))
             end
-            get!(ctx.closure_scopes, (syntax_id(name), scope.lambda_id), scope.id)
+            getmeta(ex, :no_methods, false) ||
+                get!(ctx.closure_scopes, (syntax_id(name), scope.lambda_id), scope.id)
         end
         resolved
     elseif k == :function_type || k == :method
@@ -940,6 +942,15 @@ function closure_key(ctx, ex)
     @jl_assert head(ex) === :bindingid ex
     ClosureKey(syntax_id(ex), ctx.lambda_bindings.scope_id)
 end
+
+# `function f end` doesn't create the closure `f` if the same lambda also defines
+# methods of `f`.  The first of these in the source creates it: the closure stores
+# the captured variables, and those of an inner scope don't exist yet at
+# `function f end`.
+function is_redundant_function_decl(ctx, ck, ex)
+    getmeta(ex, :no_methods, false) && !isempty(ctx.closure_bindings[ck].lambdas)
+end
+
 function current_closure_bindings(ctx)
     isempty(ctx.closure_key_stack) && return nothing
     get(ctx.closure_bindings, ctx.closure_key_stack[end], nothing)

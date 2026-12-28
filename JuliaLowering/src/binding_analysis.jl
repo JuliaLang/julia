@@ -286,12 +286,12 @@ function du_visit!(ctx, state::DefUseState, e)
         return false
 
     elseif k == :function_decl
-        # [function_decl] defines and instantiates the closure type
+        # The [function_decl] that creates the closure captures its variables
         @assert head(e[1]) == :bindingid
         func_id = syntax_id(e[1])
         func_id in state.seen && return false
         ck = ClosureKey(func_id, state.lambda_id)
-        if haskey(ctx.closure_bindings, ck)
+        if haskey(ctx.closure_bindings, ck) && !is_redundant_function_decl(ctx, ck, e)
             for lam in ctx.closure_bindings[ck].lambdas
                 for (id, capt) in lam.locals_capt
                     capt && du_mark_captured!(state, id)
