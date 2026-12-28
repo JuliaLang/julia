@@ -2946,6 +2946,22 @@ function demangle_function_name(name::AbstractString)
     return name
 end
 
+# Move the `where`s of a called type to the end of its signature: return
+# `Tuple{Type{Foo{T}}, Any} where T` for the equal `Tuple{Type{Foo{T}} where T, Any}`, which is
+# the signature of a default constructor, so that it is shown as `Foo{T}(::Any) where T`.
+# Any other signature is returned as is. That includes one with `where`s of its own, whose
+# names could be the same.
+function move_constructor_wheres(@nospecialize(sig))
+    if isa(sig, DataType) && !isempty(sig.parameters)
+        ft = sig.parameters[1]
+        uwft = unwrap_unionall(ft)
+        if isa(ft, UnionAll) && isType(uwft) && !isa(type_parameter(uwft), TypeVar)
+            return rewrap_unionall(Tuple{uwft, sig.parameters[2:end]...}, ft)
+        end
+    end
+    return sig
+end
+
 # show the called object in a signature, given its type `ft`
 # `io` should contain the UnionAll env of the signature
 function show_signature_function(io::IO, @nospecialize(ft), demangle=false, fargname="", html=false, qualified=false)
@@ -2988,6 +3004,7 @@ function show_tuple_as_call(out::IO, name::Symbol, sig::Type;
                             demangle=false, kwargs=nothing, argnames=nothing,
                             qualified=false, hasfirst=true)
     # print a method signature tuple for a lambda definition
+    hasfirst && (sig = move_constructor_wheres(sig))
     if sig === Tuple
         print(out, demangle ? demangle_function_name(name) : name, "(...)")
         return

@@ -681,6 +681,32 @@ let err_str,
     @test err_str == "(::$(curmod_prefix)FunctionLike)() at $sn:$(method_defs_lineno + 7)"
 end
 
+# In the signature of a default constructor, the `where` is around the type of the called object
+struct WithDefaultConstructors{T<:Real,S<:AbstractVector{T}}
+    x::S
+end
+struct WithUnionAllInSignature{T} end
+(::Type{WithUnionAllInSignature{T}} where T)(x::Vector{T}) where T = x
+let T = WithDefaultConstructors{Int,Vector{Int}},
+    name = "$(curmod_prefix)WithDefaultConstructors{T, S}",
+    wheres = " where {T<:Real, S<:AbstractVector{T}}"
+
+    m = which(T, (Any,))
+    @test m.sig isa DataType
+    @test startswith(sprint(show, m), "$name(x)$wheres @ ")
+    @test startswith(repr("text/html", m), "$name(x)<i> where {T")
+    @test sprint(Base.show_tuple_as_call, m.name, m.sig) == "$name(::Any)$wheres"
+    err_str = @except_str T() MethodError
+    @test occursin("Closest candidates are:\n  $name(!Matched::Any)$wheres\n", err_str)
+
+    # here the two `T` are different variables, so both `where`s are needed
+    U = WithUnionAllInSignature{Int}
+    name = "$(curmod_prefix)WithUnionAllInSignature{T}"
+    @test startswith(sprint(show, which(U, (Vector{Int},))), "(::Type{$name} where T)(x::Vector{T}) where T @ ")
+    err_str = @except_str U(1) MethodError
+    @test occursin("\n  (::Type{$name} where T)(!Matched::Vector{T}) where T\n", err_str)
+end
+
 # Issue #20108
 let err, buf = IOBuffer()
     try Array() catch err end
