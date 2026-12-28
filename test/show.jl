@@ -2310,6 +2310,36 @@ end
     @test sprint(show, Val(true))     == "Val{true}()"     # Val of a value
 end
 
+# Two types that differ only in the type of an integer parameter must not look the same (#57189)
+@testset "printing of integers in type parameters" begin
+    @testset for I in (Int8, Int16, Int32, Int64, Int128)
+        seven = I === Int ? "7" : "$I(7)"
+        @testset for (T, str) in (
+                Val{I(7)}                       => "Val{$seven}",
+                Val{(I(7),)}                    => "Val{($seven,)}",
+                Val{((I(7), :a), 0x07)}         => "Val{(($seven, :a), 0x07)}",
+                Val{(a = I(7),)}                => "Val{(a = $seven,)}",
+                Val{(a = (I(7),), var"b c" = 1.5)} => "Val{(a = ($seven,), var\"b c\" = 1.5)}",
+                Tuple{I(7), I(7)}               => "Tuple{$seven, $seven}",
+                Tuple{Int, Vararg{I(7)}}        => "Tuple{$Int, Vararg{$seven}}",
+                NamedTuple{(:a,), Tuple{I(7)}}  => "@NamedTuple{a::$seven}",
+                Type{I(7)}                      => "Type{$seven}",
+                Array{Int8, I(7)}               => "Array{Int8, $seven}",
+                AbstractArray{<:Any, I(7)}      => "AbstractArray{<:Any, $seven}",
+                Vector{Val{I(7)}}               => "Vector{Val{$seven}}")
+            @test eval(Meta.parse(str)) === T
+            @test repr(T) == str
+        end
+        for x in (typemin(I), typemax(I))
+            @test eval(Meta.parse(repr(Val{x}))) === Val{x}
+        end
+    end
+    @test repr(Val{()}) == "Val{()}"
+    @test repr(Val{(;)}) == "Val{NamedTuple()}"
+    # outside of types, integers are still shown without their type
+    @test repr((Int16(7), (a = Int16(7),))) == "(7, (a = 7,))"
+end
+
 @testset "printing of Pair's" begin
     for (p, s) in (Pair(1.0,2.0)                          => "1.0 => 2.0",
                    Pair(Pair(1,2), Pair(3,4))             => "(1 => 2) => (3 => 4)",
