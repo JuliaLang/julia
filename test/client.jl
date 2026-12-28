@@ -111,3 +111,83 @@ end
     @test !occursin("_repl_entry", outstr)
     @test !occursin(r"\.[/\\]client.jl", outstr)
 end
+
+isdefined(Main, :FakePTYs) || @eval Main include("testhelpers/FakePTYs.jl")
+
+# ^C cancels the user code that is running, but the session goes on after it. The code here
+# does itself what a ^C does, without a signal: it cancels the source of the current ^C epoch.
+@testset "cancelled input" begin
+    cancel = "Base.cancel!(Base._sigint_episode[][1]); sleep(0.1); println(\"FAIL: not cancelled\")"
+    exe = joinpath(Sys.BINDIR, Base.julia_exename())
+    function check_output(output, exitcode; ncancelled)
+        @test count("CancellationRequest: Safe Cancellation", output) == ncancelled
+        @test !occursin("caused by", output)
+        @test !occursin("FAIL", output)
+        @test occursin(r"^(julia> )?42$"m, replace(output, "\r" => "", r"\e\[[0-9;]*m" => ""))
+        @test exitcode == 0
+    end
+
+    mktempdir() do dir
+        # the evaluation of the first statement and the display of the value of the fourth are
+        # cancelled
+        input = """
+            $cancel
+            struct CancelledShow; end
+            @eval (Base.show(io::IO, ::CancelledShow) = ($cancel); nothing)
+            CancelledShow()
+            6 * 7
+            """
+        file = joinpath(dir, "input.jl")
+        write(file, input)
+        @testset "from a $kind, color=$color" for kind in ("file", "pipe"), color in ("no", "yes")
+            stdin = kind == "file" ? file : IOBuffer(input)
+            out = Pipe()
+            p = run(pipeline(`$exe --startup-file=no --color=$color`; stdin, stdout=out, stderr=out), wait=false)
+            close(out.in)
+            output = read(out, String)
+            wait(p)
+            check_output(output, p.exitcode, ncancelled=2)
+        end
+
+        # in a terminal, which echoes the input
+        Sys.isunix() || return
+        function run_on_pty(args, input, env...)
+            local output, p
+            Main.FakePTYs.with_fake_pty() do pts, ptm
+                cmd = addenv(`$exe --startup-file=no --banner=no -q $args`, "TERM" => "dumb", env...)
+                p = run(detach(cmd), pts, pts, pts, wait=false)
+                Base.close_stdio(pts)
+                write(ptm, input)
+                buf = IOBuffer()
+                try
+                    while !eof(ptm)
+                        write(buf, readavailable(ptm))
+                    end
+                catch e
+                    e isa Base.IOError || rethrow() # EIO, since the process has exited
+                end
+                output = String(take!(buf))
+                wait(p)
+            end
+            return output, p.exitcode
+        end
+
+        @testset "fallback REPL, color=$color" for color in ("no", "yes")
+            output, exitcode = run_on_pty(`--color=$color`, "$cancel\n6 * 7\nexit()\n",
+                                          "JULIA_FALLBACK_REPL" => "true")
+            check_output(replace(output, cancel => ""), exitcode, ncancelled=1)
+        end
+
+        # the other hooks still run, and the REPL starts
+        @testset "atreplinit hook" begin
+            hooks = joinpath(dir, "hooks.jl")
+            write(hooks, """
+                atreplinit(repl -> println("last hook"))
+                atreplinit(repl -> ($cancel))
+                """)
+            output, exitcode = run_on_pty(`--color=no -i $hooks`, "6 * 7\nexit()\n")
+            check_output(output, exitcode, ncancelled=1)
+            @test occursin("last hook", output)
+        end
+    end
+end
