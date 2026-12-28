@@ -303,7 +303,7 @@ function _compute_eltype(@nospecialize t)
         return promote_typejoin(_compute_eltype(rewrap_unionall(t´.a, t)),
                                 _compute_eltype(rewrap_unionall(t´.b, t)))
     end
-    p = (t´::DataType).parameters
+    p = (t´::DataType).parameters::Core.SimpleVector
     length(p) == 0 && return Union{}
     elt = rewrap_unionall(unwrapva(p[1]), t)
     elt isa Type || return Union{} # Tuple{2} is legal as a Type, but the eltype is Union{} since it is uninhabited
@@ -392,8 +392,8 @@ end
 function _front_type(@nospecialize T::Type{<:Tuple})
     @_foldable_meta
     (T isa DataType && !isvatuple(T)) || return Tuple
-    params = (T::DataType).parameters
-    return Tuple{params[1:(length(params)::Int - 1)]...}
+    params = (T::DataType).parameters::Core.SimpleVector
+    return Tuple{params[1:(length(params) - 1)]...}
 end
 
 function map(f, t::Any32)
