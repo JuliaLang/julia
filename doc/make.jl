@@ -75,7 +75,7 @@ end
 # Because we have standard libraries that are hosted outside of the julia repo,
 # but their docs are included in the manual, we need to populate the remotes argument
 # of makedocs(), to make sure that Documenter knows how to resolve the directories
-# in stdlib/ to the correct remote Git repositories (for source and edit links).
+# in STDLIB_DIR to the correct remote Git repositories (for source and edit links).
 #
 # This function parses the *.version files in stdlib/, returning a dictionary with
 # all the key-value pairs from those files. *_GIT_URL and *_SHA1 fields are the ones
@@ -92,17 +92,27 @@ function parse_stdlib_version_file(path)
     end
     return values
 end
+
+# The stdlib/ directory of the julia repo. Documenter passes `filename` relative to STDLIB_DIR.
+struct JuliaStdlibRemote <: Documenter.Remotes.Remote
+    julia::Documenter.Remotes.GitHub
+end
+Documenter.Remotes.repourl(remote::JuliaStdlibRemote) = Documenter.Remotes.repourl(remote.julia)
+Documenter.Remotes.fileurl(remote::JuliaStdlibRemote, ref, filename, linerange) =
+    Documenter.Remotes.fileurl(remote.julia, ref, "stdlib/$filename", linerange)
+
 # This generates the value that will be passed to the `remotes` argument of makedocs(),
 # by looking through all *.version files in stdlib/.
 documenter_stdlib_remotes = let stdlib_dir = realpath(joinpath(@__DIR__, "..", "stdlib")),
-                                stdlib_build_dir = joinpath(buildrootdoc, "..", "stdlib")
+                                julia_remote = Documenter.Remotes.GitHub("JuliaLang", "julia"),
+                                julia_sha = Base.GIT_VERSION_INFO.commit
     # Get a list of all *.version files in stdlib/..
     version_files = filter(readdir(stdlib_dir)) do fname
         isfile(joinpath(stdlib_dir, fname)) && endswith(fname, ".version")
     end
     # .. and then parse them, each becoming an entry for makedocs's remotes.
     # The values for each are of the form path => (remote, sha1), where
-    #  - path: the path to the stdlib package's root directory, i.e. "stdlib/$PACKAGE"
+    #  - path: the path to the stdlib package's root directory, i.e. "$STDLIB_DIR/$PACKAGE"
     #  - remote: a Documenter.Remote object, pointing to the Git repository where package is hosted
     #  - sha1: the SHA1 of the commit that is included with the current Julia version
     remotes_list = map(version_files) do version_fname
@@ -121,23 +131,18 @@ documenter_stdlib_remotes = let stdlib_dir = realpath(joinpath(@__DIR__, "..", "
             haskey(versionfile, sha_key) || error("Missing $(sha_key) in $version_fname")
             versionfile[sha_key]
         end
-        # Construct the absolute (local) path to the stdlib package's root directory
-        package_root_dir = joinpath(stdlib_build_dir, "$(package)-$(package_sha)")
-        # Documenter needs package_root_dir to exist --- it's just a sanity check it does on the remotes= keyword.
-        # In normal (local) builds, this will be the case, since the Makefiles will have unpacked the standard
-        # libraries. However, on CI we do this thing where we actually build docs in a clean worktree, just
-        # unpacking the `usr/` directory from the main build, and the unpacked stdlibs will be missing, and this
-        # will cause Documenter to throw an error. However, we don't _actually_ need the source files of the standard
-        # libraries to be present, so we just generate empty root directories to satisfy the check in Documenter.
-        isdir(package_root_dir) || mkpath(package_root_dir)
-        package_root_dir => (remote, package_sha)
+        # In a normal build, this is a symlink to stdlib/$PACKAGE-$SHA1, which Documenter resolves. On CI,
+        # we build the docs in a clean worktree with an installed Julia in usr/, where it is a directory.
+        joinpath(STDLIB_DIR, package) => (remote, package_sha)
     end
     Dict(
         # We also add the root of the repository to `remotes`, because we do not always build the docs in a
         # checked out JuliaLang/julia repository. In particular, when building Julia from tarballs, there is no
         # Git information available. And also the way the BuildKite CI is configured to check out the code means
         # that in some circumstances the Git repository information is incorrect / no available via Git.
-        dirname(@__DIR__) => (Documenter.Remotes.GitHub("JuliaLang", "julia"), Base.GIT_VERSION_INFO.commit),
+        dirname(@__DIR__) => (julia_remote, julia_sha),
+        # The other standard libraries. This only matters if they are not symlinks into stdlib/, see above.
+        STDLIB_DIR => (JuliaStdlibRemote(julia_remote), julia_sha),
         remotes_list...
     )
 end
@@ -541,6 +546,15 @@ for stdlib in STDLIB_DOCS
         maybe_revise(:(using $(stdlib.stdlib)));
         recursive=true,
     )
+end
+# Docstrings record where their source file was when Julia was built. An installed Julia is usually
+# somewhere else, and Documenter leaves out the source link if the file does not exist. The julia that
+# runs this may also have its own standard libraries, but the remotes above are those of STDLIB_DIR.
+for stdlib in STDLIB_DOCS, mod in Documenter.submodules(Base.root_module(Base, stdlib.stdlib))
+    for multidoc in values(Docs.meta(mod)), docstr in values(multidoc.docs)
+        path = Base.fixup_stdlib_path(docstr.data[:path])
+        docstr.data[:path] = normpath(replace(path, Sys.STDLIB => STDLIB_DIR))
+    end
 end
 # A few standard libraries need more than just the module itself in the DocTestSetup.
 # This overwrites the existing ones from above though, hence the warn=false.
