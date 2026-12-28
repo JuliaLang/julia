@@ -521,6 +521,8 @@ function _resolve_scopes(ctx::ScopeResolutionContext, ex::SyntaxTree,
             syntax_id(arg_bindings[1])
         end
         body = _resolve_scopes(ctx, ex[3], newscope)
+        rett = numchildren(ex) == 4 ?
+            _resolve_scopes(ctx, ex[4], newscope) : nothing
         body_stmts = newscope.stmts
         add_local_decls!(ctx, body_stmts, ex, newscope)
         thisfunction = get(ctx.thisfunction_var, newscope.id, nothing)
@@ -532,21 +534,26 @@ function _resolve_scopes(ctx::ScopeResolutionContext, ex::SyntaxTree,
             end
             push!(body_stmts, @ast ctx ex [:(=) thisfunction::bindingid tfself])
         end
-        if head(ex[3]) == :block
+        if !isnothing(rett)
+            # The return type can use and assign arguments and the body's outermost local
+            # variables.  Evaluate it after the `:local` statements above, which can make
+            # these variables undefined or give them a new box.  `closure_convert_lambda`
+            # puts the boxes of arguments in front of all these statements.
+            push!(body_stmts, @ast ctx rett [:return_type rett])
+        end
+        if head(ex[3]) == :block && numchildren(body) > 0
             append!(body_stmts, children(body))
         else
-            # `handle_jumps_into_scopes!` may add to this block, if `ex[3]` is a scope
+            # `handle_jumps_into_scopes!` may add to this block, if `ex[3]` is a scope.
+            # An empty block has to stay: as the last statement, it returns `nothing`
             push!(body_stmts, body)
         end
-        ret_var = numchildren(ex) == 4 ?
-            _resolve_scopes(ctx, ex[4], newscope) : nothing
         pop!(ctx.scope_stack)
         @ast ctx ex [k
             LambdaBindings(self_id, newscope.id, newscope.locals_capt)::lambdabindings
             arg_bindings
             [:block sparam_bindings...]
             scope_stmts_block(ex, newscope)
-            ret_var
         ]
     elseif k == :scope_block
         newscope = enter_scope!(ctx, ex)
@@ -1027,7 +1034,7 @@ function analyze_variables!(ctx, ex)
             lbs, false, ctx.method_def_stack,
             ctx.closure_key_stack, ctx.closure_bindings,
             ctx.sp_typevars, ctx.tv_deps, ctx.types_in_analysis)
-            foreach(e->analyze_variables!(ctx2, e), ex[4:end])
+            analyze_variables!(ctx2, ex[4])
         end
     else
         for e in children(ex)
