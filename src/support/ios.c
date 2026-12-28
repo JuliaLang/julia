@@ -320,14 +320,10 @@ static size_t _ios_read(ios_t *s, char *dest, size_t n, int all)
         s->fpos = -1;
         if (n > MOST_OF(s->maxsize)) {
             // doesn't fit comfortably in buffer; go direct
-            if (all) {
-                //result = _os_read_all(s->fd, dest, n, &got);
-                _os_read_all(s->fd, dest, n, &got);
-            }
-            else {
-                //result = _os_read(s->fd, dest, n, &got);
-                _os_read(s->fd, dest, n, &got);
-            }
+            if (all)
+                s->errcode = _os_read_all(s->fd, dest, n, &got);
+            else
+                s->errcode = _os_read(s->fd, dest, n, &got);
             tot += got;
             if (got == 0)
                 s->_eof = 1;
@@ -335,10 +331,7 @@ static size_t _ios_read(ios_t *s, char *dest, size_t n, int all)
         }
         else {
             // refill buffer
-            if (_os_read(s->fd, s->buf, (size_t)s->maxsize, &got)) {
-                s->_eof = 1;
-                return tot;
-            }
+            s->errcode = _os_read(s->fd, s->buf, (size_t)s->maxsize, &got);
             if (got == 0) {
                 s->_eof = 1;
                 return tot;
@@ -386,8 +379,8 @@ size_t ios_readprep(ios_t *s, size_t n)
     }
     size_t got;
     s->fpos = -1;
-    int result = _os_read(s->fd, s->buf+s->size, (size_t)(s->maxsize - s->size), &got);
-    if (result)
+    s->errcode = _os_read(s->fd, s->buf+s->size, (size_t)(s->maxsize - s->size), &got);
+    if (s->errcode)
         return space;
     s->size += got;
     return (size_t)(s->size - s->bpos);
@@ -652,10 +645,22 @@ int ios_eof_blocking(ios_t *s)
         return (s->_eof ? 1 : 0);
     if (s->fd == -1)
         return 1;
+    if (s->errcode) // not reported yet; do not lose it by reading again
+        return 1;
 
     if (ios_readprep(s, 1) < 1)
         return 1;
     return 0;
+}
+
+int ios_readerror(ios_t *s)
+{
+    int err = s->errcode;
+    if (err) {
+        s->errcode = 0;
+        s->_eof = 0; // this was not the end of the file, so let the next read try again
+    }
+    return err;
 }
 
 int ios_flush(ios_t *s)
