@@ -649,6 +649,27 @@ let
     close(t)
 end
 
+@testset "Timer with a very long timeout or interval (#33469)" begin
+    due_in(t) = ccall(:uv_timer_get_due_in, UInt64, (Ptr{Cvoid},), t)
+    # `sec * 1000` is more than typemax(UInt32), typemax(Int64) or typemax(UInt64)
+    for sec in (18446744073709552, 9223372036854776, 4294968, typemax(Int64), typemax(UInt64),
+                typemax(Int128), big(2)^100, 9223372036854776//1, 1e16, floatmax(), Inf, Inf16, big(Inf))
+        t = Timer(sec)
+        @test due_in(t) > 4000000000
+        @test t.timeout == min(sec, 1e16)
+        close(t)
+        t = Timer(0, interval=sec)
+        @test wait(t) === nothing # by now, the timer waits for the interval
+        @test due_in(t) > 4000000000
+        @test t.interval == min(sec, 1e16)
+        close(t)
+    end
+    for sec in (NaN, -1, -Inf)
+        @test_throws ArgumentError Timer(sec)
+        @test_throws ArgumentError Timer(0, interval=sec)
+    end
+end
+
 # make sure repeating timers work
 @noinline function make_unrooted_timer(a)
     t = Timer(0.0, interval = 0.1)
