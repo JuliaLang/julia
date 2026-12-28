@@ -1249,6 +1249,24 @@ static jl_module_t *jl_binding_dbgmodule(jl_binding_t *b)
     return b->globalref->mod;
 }
 
+// Raise the error for a method definition by the name `b`, which refers to the non-constant global
+// `ownerb` (`b` itself, or what it was explicitly imported from).
+static void JL_NORETURN jl_nonconst_function_name_error(jl_binding_t *b, jl_binding_t *ownerb) JL_CANSAFEPOINT
+{
+    const char *name = jl_symbol_name(b->globalref->name);
+    const char *owner = jl_module_debug_name(ownerb->globalref->mod);
+    const char *owner_name = jl_symbol_name(ownerb->globalref->name);
+    jl_value_t *v = jl_atomic_load_relaxed(&ownerb->value);
+    JL_GC_PUSH1(&v);
+    // For any other value, the qualified definition would add a call method to all instances of its type
+    if (v && (jl_is_type(v) || jl_isa(v, (jl_value_t*)jl_function_type)))
+        jl_errorf("cannot define function %s; it already refers to the non-constant global variable %s.%s.\n"
+                  "Hint: To add a method to the current value of `%s`, qualify the name as `%s.%s` in the method signature.",
+                  name, owner, owner_name, name, jl_symbol_name(b->globalref->mod->name), name);
+    jl_errorf("cannot define function %s; it already refers to the non-constant global variable %s.%s.",
+              name, owner, owner_name);
+}
+
 // Look at the given binding and decide whether to add a new method to an existing generic function
 // or ask for the creation of a new generic function (NULL return), checking various error conditions
 // along the way.
@@ -1263,9 +1281,6 @@ JL_DLLEXPORT jl_value_t *jl_get_existing_strong_gf(jl_binding_t *b, size_t new_w
         check_safe_newbinding(b->globalref->mod, b->globalref->name);
         return NULL;
     }
-    if (!jl_bkind_is_some_import(kind)) {
-        jl_errorf("cannot define function %s; it already has a value", jl_symbol_name(b->globalref->name));
-    }
     jl_binding_t *ownerb = b;
     jl_walk_binding_inplace(&ownerb, &bpart, new_world);
     jl_value_t *f = NULL;
@@ -1276,6 +1291,8 @@ JL_DLLEXPORT jl_value_t *jl_get_existing_strong_gf(jl_binding_t *b, size_t new_w
             check_safe_newbinding(b->globalref->mod, b->globalref->name);
             return NULL;
         }
+        if (jl_binding_kind(bpart) == PARTITION_KIND_GLOBAL)
+            jl_nonconst_function_name_error(b, ownerb);
         jl_module_t *from = jl_binding_dbgmodule(b);
         assert(from); // Can only be NULL if implicit, which we excluded above
         jl_errorf("invalid method definition in %s: imported function %s.%s does not exist",

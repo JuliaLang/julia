@@ -3046,6 +3046,27 @@ import ..Mod4: undefined_imported_function
 end
 @test_throws ErrorException("invalid method definition in Mod5: imported function Mod4.undefined_imported_function does not exist") Core.eval(Mod5, :(undefined_imported_function(x::Int) = x))
 
+# issue #45253 - defining a method by the name of a non-constant global
+module Mod45253
+struct A end
+alias = A
+notfunc = 5
+end
+module Mod45253Import
+import ..Mod45253: alias as also_alias, notfunc
+end
+@test_throws ErrorException("cannot define function alias; it already refers to the non-constant global variable Mod45253.alias.\n" *
+    "Hint: To add a method to the current value of `alias`, qualify the name as `Mod45253.alias` in the method signature.") Core.eval(Mod45253, :(alias(x) = x))
+@test_throws ErrorException("cannot define function also_alias; it already refers to the non-constant global variable Mod45253.alias.\n" *
+    "Hint: To add a method to the current value of `also_alias`, qualify the name as `Mod45253Import.also_alias` in the method signature.") Core.eval(Mod45253Import, :(also_alias(x) = x))
+for m in (Mod45253, Mod45253Import)
+    @test_throws ErrorException("cannot define function notfunc; it already refers to the non-constant global variable Mod45253.notfunc.") Core.eval(m, :(notfunc(x) = x))
+end
+Core.eval(Mod45253, :(Mod45253.alias(x) = (1, x)))
+Core.eval(Mod45253Import, :(Mod45253Import.also_alias(x, y) = (2, x, y)))
+@test Mod45253.A(3) == (1, 3)
+@test Mod45253.A(3, 4) == (2, 3, 4)
+
 z = 42
 import .z as also_z
 @test also_z == 42
