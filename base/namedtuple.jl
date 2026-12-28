@@ -345,7 +345,19 @@ merge(a::NamedTuple{()}, b::NamedTuple)     = b
 
 merge(a::NamedTuple, b::Iterators.Pairs{<:Any,<:Any,Nothing,<:NamedTuple}) = merge(a, getfield(b, :data))
 
-merge(a::NamedTuple, b::Iterators.Zip{<:Tuple{Any,Any}}) = merge(a, NamedTuple{Tuple(b.is[1])}(b.is[2]))
+# `merge` also gets what is splatted into the keyword arguments of a call
+FieldNameTypeError(@nospecialize(name)) =
+    TypeError(:var"keyword argument or named tuple field name", "", Symbol, name)
+
+function merge(a::NamedTuple, b::Iterators.Zip{<:Tuple{Any,Any}})
+    names = Tuple(b.is[1])
+    if !(names isa Tuple{Vararg{Symbol}})
+        for name in names
+            name isa Symbol || throw(FieldNameTypeError(name))
+        end
+    end
+    merge(a, NamedTuple{names}(b.is[2]))
+end
 
 merge(a::NamedTuple, b::NamedTuple, cs::NamedTuple...) = merge(merge(a, b), cs...)
 
@@ -366,7 +378,7 @@ function merge(a::NamedTuple, itr)
     vals = Any[]
     inds = IdDict{Symbol,Int}()
     for (k, v) in itr
-        k = k::Symbol
+        k isa Symbol || throw(FieldNameTypeError(k))
         oldind = get(inds, k, 0)
         if oldind > 0
             vals[oldind] = v
