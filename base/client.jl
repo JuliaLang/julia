@@ -118,11 +118,22 @@ _repl_cmd(@nospecialize(cmd), out) =
 _succeeded(p::Process) = success(p)
 _succeeded(p::ProcessChain) = success(p.processes[end])
 
+# Whether the scope that the command runs in has been cancelled, usually by ^C.
+function _repl_cmd_cancelled()
+    tok = default_cancel_token()
+    return tok !== nothing && iscancelled(tok)
+end
+
 # Display the current exception without its backtrace, which is not useful to the user.
 function _display_repl_cmd_error()
     lasterr = current_exceptions()
     lasterr = ExceptionStack(NamedTuple[(exception = e[1], backtrace = [] ) for e in lasterr])
-    invokelatest(display_error, lasterr)
+    if _repl_cmd_cancelled()
+        # shield the display, which the cancelled scope would cancel as well
+        ScopedValues.@with(CANCEL_TOKEN => nothing, invokelatest(display_error, lasterr))
+    else
+        invokelatest(display_error, lasterr)
+    end
     return nothing
 end
 
@@ -130,8 +141,10 @@ repl_cmd(cmd, out) = (_repl_cmd(cmd, out); nothing)
 
 # Build the command that `f` returns and run it as `_repl_cmd` does, for a command in a
 # sequence typed in REPL shell mode. Returns whether it succeeded; any error, including one
-# building the command, is displayed and counts as a failure.
+# building the command, is displayed and counts as a failure. After a ^C, the rest of the
+# sequence does not run.
 function _repl_cmd_step(f, out)
+    _repl_cmd_cancelled() && return false
     try
         return _repl_cmd(f(), out)
     catch
