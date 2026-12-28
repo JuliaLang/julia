@@ -388,6 +388,33 @@ end
 @test typejoin(Tuple{Tuple{T, T, Any}} where T, Tuple{T, T, Vector{T}} where T) == Tuple{Any,Vararg{Any}}
 @test typejoin(Tuple{T, T, T} where T, Tuple{T, T, Vector{T}} where T) == Tuple{Any,Any,Any}
 
+# issue #24582: a variable of the result must not become diagonal if it has to cover the
+# values of a variable that is not
+let A = Tuple{T, Ref{T}, T} where T, B = Tuple{T, Ref, T} where T
+    @test typejoin(A, B) === typejoin(B, A) === Tuple{Any, Ref, Any}
+    x = (1, Ref{Any}(2), "a")
+    @test x isa A
+    @test only(vcat(A[x], B[])) === x
+end
+for (A, B, J) in Any[
+        (Tuple{Tuple{Vararg{T}}, Ref{T}} where T<:Number, Tuple{Tuple{}, Int},
+            Tuple{Tuple{Vararg{Number}}, Any}),
+        (Tuple{Union{Nothing, Tuple{T, T}}, Ref{T}} where T, Tuple{Nothing, Int},
+            Tuple{Union{Nothing, Tuple{Any, Any}}, Any}),
+        (Tuple{Tuple{T, Ref{T}, T}, Int} where T, Tuple{Tuple{T, Ref, T} where T, Float64},
+            Tuple{Tuple{Any, Ref, Any}, Real}),
+        (Tuple{Union{Nothing, Ref{S}}, Ref{T}} where {T, S<:Tuple{T, T}}, Tuple{Nothing, Int},
+            Tuple{Union{Nothing, Ref{S}}, Any} where S<:Tuple{Any, Any}),
+        # here the variable is diagonal in the argument too
+        (Tuple{Union{Nothing, Tuple{T, T}}, Int} where T, Tuple{Nothing, Float64},
+            Tuple{Union{Nothing, Tuple{T, T}}, Real} where T),
+        # the upper bound cannot be the type of a tuple field
+        (Tuple{Union{Nothing, Tuple{T}}, Int} where T<:Union{}, Tuple{Nothing, Float64},
+            Tuple{Union{Nothing, Tuple{T}}, Real} where T<:Union{})]
+    @test A <: J && B <: J
+    @test typejoin(A, B) == typejoin(B, A) == J
+end
+
 # issue #61876: a UnionAll operand over a bounded type parameter must still join
 # to the common wrapper rather than collapsing to Any (a free TypeVar parameter
 # no longer subtypes a bounded wrapper var, so typejoin detects shared families
