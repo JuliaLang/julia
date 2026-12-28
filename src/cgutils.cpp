@@ -3305,7 +3305,9 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
                                    isboxed ? AtomicOrdering::Release : AtomicOrdering::NotAtomic);
             }
             else {
-                assert(!isboxed && rhs.typ == jltype);
+                // `Union{}` if `op` never returns a value for the field: this is dead code
+                // then, and `emit_unbox_store` emits nothing
+                assert(!isboxed && (rhs.typ == jltype || rhs.typ == jl_bottom_type));
                 emit_unbox_store(ctx, rhs, ptr, ai, MaybeAlign(), Align(alignment));
             }
             ctx.builder.CreateBr(DoneBB);
