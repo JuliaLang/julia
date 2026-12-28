@@ -157,9 +157,18 @@ function versioninfo(io::IO=stdout; verbose::Bool=false)
         end
     end
 
-    if verbose
+    cpus = try
+        Sys.cpu_info()
+    catch e
+        # The system may not let us read this, e.g. `/proc/stat` on Android
+        e isa Base.IOError || rethrow()
+        Sys.CPUinfo[]
+    end
+    if isempty(cpus)
+        println(io, "  CPU: ", Sys.CPU_THREADS, " × ", Sys.CPU_NAME)
+    elseif verbose
         cpuio = IOBuffer() # print cpu_summary with correct alignment
-        Sys.cpu_summary(cpuio)
+        Sys.cpu_summary(cpuio, cpus)
         for (i, _line) in enumerate(split(chomp(takestring!(cpuio)), "\n"))
             prefix = i == 1 ? "  CPU: " : "       "
             line = if i == 1
@@ -170,8 +179,7 @@ function versioninfo(io::IO=stdout; verbose::Bool=false)
             println(io, prefix, line)
         end
     else
-        cpu = Sys.cpu_info()
-        println(io, "  CPU: ", length(cpu), " × ", cpu[1].model, " (", Sys.CPU_NAME, ")")
+        println(io, "  CPU: ", length(cpus), " × ", cpus[1].model, " (", Sys.CPU_NAME, ")")
     end
 
     if verbose
