@@ -3930,7 +3930,11 @@ function builtin_exct(𝕃::AbstractLattice, @nospecialize(f::Builtin), argtypes
     if isa(f, IntrinsicFunction)
         return intrinsic_exct(𝕃, f, argtypes)
     elseif f === Core._svec_ref
-        return BoundsError
+        ⊑ = partialorder(𝕃)
+        if length(argtypes) == 2 && !isvarargtype(argtypes[2]) &&
+                argtypes[1] ⊑ SimpleVector && argtypes[2] ⊑ Int
+            return BoundsError
+        end
     end
     return Any
 end
