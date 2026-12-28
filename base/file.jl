@@ -379,20 +379,21 @@ function checkfor_mv_cp_cptree(src::AbstractString, dst::AbstractString, txt::Ab
         throw(ArgumentError("'$dst' is inside '$src'; a directory cannot be moved or copied into itself."))
     end
     if ispath(dst)
+        # `force=true` does not help in these two cases, so they come before the advice to use it.
+        # Check for issue when: (src == dst) or when one is a link to the other
+        # https://github.com/JuliaLang/julia/pull/11172#issuecomment-100391076
+        if Base.samefile(src, dst)
+            abs_src = islink(src) ? abspath(readlink(src)) : abspath(src)
+            abs_dst = islink(dst) ? abspath(readlink(dst)) : abspath(dst)
+            throw(ArgumentError(string("'src' and 'dst' refer to the same file/dir. ",
+                                       "This is not supported.\n  ",
+                                       "`src` refers to: $(abs_src)\n  ",
+                                       "`dst` refers to: $(abs_dst)\n")))
+        end
+        if _is_within(src_path, dst_path)
+            throw(ArgumentError("'$dst' contains '$src', so it cannot be removed before $(txt)."))
+        end
         if force
-            # Check for issue when: (src == dst) or when one is a link to the other
-            # https://github.com/JuliaLang/julia/pull/11172#issuecomment-100391076
-            if Base.samefile(src, dst)
-                abs_src = islink(src) ? abspath(readlink(src)) : abspath(src)
-                abs_dst = islink(dst) ? abspath(readlink(dst)) : abspath(dst)
-                throw(ArgumentError(string("'src' and 'dst' refer to the same file/dir. ",
-                                           "This is not supported.\n  ",
-                                           "`src` refers to: $(abs_src)\n  ",
-                                           "`dst` refers to: $(abs_dst)\n")))
-            end
-            if _is_within(src_path, dst_path)
-                throw(ArgumentError("'$dst' contains '$src', so it cannot be removed before $(txt)."))
-            end
             rm(dst; recursive=true, force=true)
         else
             throw(ArgumentError(string("'$dst' exists. `force=true` ",

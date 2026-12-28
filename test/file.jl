@@ -2008,6 +2008,35 @@ mktempdir() do dir
     @test mkpath(namepath_dirpath) == namepath_dirpath
 end
 
+# `force=true` is only recommended where it helps
+@testset "mv and cp onto the source or a directory containing it (#55833)" begin
+    mktempdir() do dir
+        file = joinpath(dir, "file")
+        other = joinpath(dir, "other")
+        write(file, "file")
+        write(other, "other")
+        for f in (mv, cp)
+            for force in (false, true)
+                @test_throws "refer to the same file/dir" f(file, file; force)
+                @test_throws "refer to the same file/dir" f(dir, dir; force)
+                @test_throws "so it cannot be removed" f(file, dir; force)
+            end
+            @test_throws "`force=true` is required to remove" f(file, other)
+        end
+        @test read(file, String) == "file"
+        @test read(other, String) == "other"
+        if !Sys.iswindows()
+            link = joinpath(dir, "link")
+            symlink(file, link)
+            for f in (mv, cp), (src, dst) in ((file, link), (link, file), (link, link))
+                @test_throws "refer to the same file/dir" f(src, dst)
+            end
+            @test islink(link)
+            @test read(file, String) == "file"
+        end
+    end
+end
+
 @testset "mv and cp do not destroy the source" begin
     mktempdir() do dir
         # a destination that contains the source is not removed
