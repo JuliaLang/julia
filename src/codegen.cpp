@@ -2778,11 +2778,11 @@ static bool valid_as_globalinit(const Value *v) {
     return isa<Constant>(v);
 }
 
-static Type *zext_struct_type(Type *T);
+static Type *zext_struct_type(jl_codectx_t &ctx, Type *T);
+static Type *c_storage_type(Type *T);
 static Value *zext_struct(jl_codectx_t &ctx, Value *V);
 static Value *zext_struct_helper(jl_codectx_t &ctx, Value *V, Type *T2);
 static Value *trunc_struct_helper(jl_codectx_t &ctx, Value *V, Type *T2);
-static Type *julia_memory_access_type(Type *register_type, jl_value_t *jt);
 
 // TODO: in the future, assume all callers will handle the interior pointers separately, and have
 // have zext_struct strip them out, so we aren't saving those to the stack here causing shadow stores
@@ -2790,7 +2790,7 @@ static Type *julia_memory_access_type(Type *register_type, jl_value_t *jt);
 static inline jl_cgval_t value_to_pointer(jl_codectx_t &ctx, Value *v, jl_value_t *typ, Value *tindex) JL_CANSAFEPOINT
 {
     Value *loc;
-    v = zext_struct_helper(ctx, v, julia_memory_access_type(v->getType(), typ));
+    v = zext_struct(ctx, v);
     Align align(julia_alignment(typ));
     // A write-once copy of the value, so it keeps the type's access tag and the
     // `immutdata` region the value has anywhere else.
@@ -6891,7 +6891,7 @@ static jl_cgval_t emit_varinfo(jl_codectx_t &ctx, jl_varinfo_t &vi, jl_sym_t *va
                 setName(ctx.emission_context, ssaslot, varslot->getName() + StringRef(".ssa"));
                 ssaslot->insertAfter(varslot);
                 if (vi.isVolatile) {
-                    Value *unbox = ctx.builder.CreateAlignedLoad(zext_struct_type(ssaslot->getAllocatedType()), varslot, varslot->getAlign(), true);
+                    Value *unbox = ctx.builder.CreateAlignedLoad(zext_struct_type(ctx, ssaslot->getAllocatedType()), varslot, varslot->getAlign(), true);
                     stack_ai.decorateInst(ctx.builder.CreateAlignedStore(unbox, ssaslot, ssaslot->getAlign()));
                 }
                 else {
@@ -8773,7 +8773,7 @@ static Function *gen_cfun_wrapper(
                 }
                 else {
                     // make no alignment assumption about pointer from C
-                    val = ctx.builder.CreateAlignedLoad(zext_struct_type(T), val, Align(1));
+                    val = ctx.builder.CreateAlignedLoad(c_storage_type(T), val, Align(1));
                     inputarg = mark_julia_type(ctx, trunc_struct_helper(ctx, val, T), false, jargty);
                 }
             }
@@ -8834,7 +8834,7 @@ static Function *gen_cfun_wrapper(
                 assert(jl_is_datatype(jargty));
                 if (sig.byRefList[i]) {
                     // unknown alignment from C
-                    val = ctx.builder.CreateAlignedLoad(zext_struct_type(sig.fargt[i]), val, Align(1));
+                    val = ctx.builder.CreateAlignedLoad(c_storage_type(sig.fargt[i]), val, Align(1));
                     val = trunc_struct_helper(ctx, val, sig.fargt[i]);
                 }
                 else {
@@ -8899,7 +8899,7 @@ static Function *gen_cfun_wrapper(
         Value *v = emit_unbox(ctx, sig.lrt, retval);
         r = llvm_type_rewrite(ctx, v, prt, issigned);
         if (sig.sret) {
-            ctx.builder.CreateStore(zext_struct(ctx, r), sretPtr);
+            ctx.builder.CreateStore(zext_struct_helper(ctx, r, c_storage_type(r->getType())), sretPtr);
             r = NULL;
         }
     }
@@ -10821,7 +10821,7 @@ static jl_llvm_functions_t
                 }
                 else if (retvalinfo.V) {
                     Align align(returninfo.union_align);
-                    Value *unboxed = zext_struct_helper(ctx, retvalinfo.V, julia_memory_access_type(retvalinfo.V->getType(), jlrettype));
+                    Value *unboxed = zext_struct(ctx, retvalinfo.V);
                     sret_ai.decorateInst(ctx.builder.CreateAlignedStore(unboxed, sret, align));
                     assert(retvalinfo.TIndex == NULL && "unreachable"); // unimplemented representation
                 }

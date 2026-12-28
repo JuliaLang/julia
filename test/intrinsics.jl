@@ -182,15 +182,15 @@ end
         @test count("zeroext", narrow_call) == (Sys.ARCH === :riscv64 ? 0 : 2)
         bitcast_ir = sprint(io -> code_llvm(io, bitcast17, Tuple{Any};
             debuginfo=:none, optimize=false))
-        @test occursin(r"\bload i24\b", bitcast_ir)
-        # Aggregate elements are still reached at the byte-rounded width. On
-        # 32-bit targets the tuple is returned through sret as a single memcpy
-        # instead, which never materializes the elements.
+        @test occursin(r"\bload i32\b", bitcast_ir)
+        # The elements of a tuple take their full size too. On 32-bit targets
+        # the tuple is returned through sret as a single memcpy instead, which
+        # never materializes the elements.
         if Sys.WORD_SIZE == 64
             tuple_ir = sprint(io -> code_llvm(io, load_tuple17, Tuple{Any};
                 debuginfo=:none, optimize=false))
-            @test occursin(r"\bload \[2 x i24\]", tuple_ir)
-            @test occursin(r"\btrunc i24\b", tuple_ir)
+            @test occursin(r"\bload \[2 x i32\]", tuple_ir)
+            @test occursin(r"\btrunc i32\b", tuple_ir)
         end
     end
 
@@ -1277,4 +1277,18 @@ mutable struct UnusedBitsUnion{T}; x::Union{T,Nothing}; end
     @test firstbyte(to_tuple!(Ref((x, 0)), from)) === 0x03
     @test firstbyte(to_union!(UnusedBitsUnion{T}(nothing), from)) === 0x03
     @test firstbyte(copy_union!(UnusedBitsUnion{T}(nothing), dirty(UnusedBitsUnion{T}(x)))) === 0x03
+end
+
+primitive type UnusedBits24 24 end # the padding is a whole byte
+@testset "storing a returned tuple zeroes the padding of its elements" begin
+    @noinline tuple2(r) = (r[], r[])
+    @noinline store!(v, r) = (v[1] = tuple2(r); nothing)
+    v = Memory{NTuple{2,UnusedBits24}}(undef, 1)
+    GC.@preserve v begin
+        p = Ptr{UInt32}(pointer(v))
+        unsafe_store!(p, 0xffffffff, 1)
+        unsafe_store!(p, 0xffffffff, 2)
+        store!(v, Ref(Core.Intrinsics.trunc_int(UnusedBits24, 0x00123456)))
+        @test (unsafe_load(p, 1), unsafe_load(p, 2)) === (0x00123456, 0x00123456)
+    end
 end

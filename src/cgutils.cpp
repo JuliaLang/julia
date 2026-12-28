@@ -761,30 +761,6 @@ static size_t julia_memory_alignment(const jl_datatype_layout_t *layout)
     return std::min((size_t)layout->alignment, (size_t)JL_HEAP_ALIGNMENT);
 }
 
-// Byte-rounded type for accessing an integer in Julia memory: an odd-bit
-// integer is stored zero-extended to whole bytes. Non-integers pass through.
-static Type *julia_primitive_storage_type(Type *register_type)
-{
-    auto *IT = dyn_cast<IntegerType>(register_type);
-    if (!IT)
-        return register_type;
-    unsigned storage_bits = alignTo(IT->getBitWidth(), 8);
-    if (storage_bits == IT->getBitWidth())
-        return register_type;
-    return IntegerType::get(IT->getContext(), storage_bits);
-}
-
-// The width `jt` occupies in memory. A primitive type's size is its value bytes
-// rounded up to a multiple of its alignment, so an odd-bit integer is reached with
-// one power-of-two access rather than several.
-static Type *julia_memory_access_type(Type *register_type, jl_value_t *jt)
-{
-    if (jl_is_primitivetype(jt) && register_type->isIntegerTy() &&
-            cast<IntegerType>(register_type)->getBitWidth() == jl_datatype_nbits((jl_datatype_t*)jt))
-        return Type::getIntNTy(register_type->getContext(), 8 * jl_datatype_size(jt));
-    return zext_struct_type(register_type);
-}
-
 static inline void maybe_mark_argument_dereferenceable(AttrBuilder &B, jl_value_t *jt) JL_CANSAFEPOINT
 {
     B.addAttribute(Attribute::NonNull);
@@ -2606,7 +2582,7 @@ static jl_cgval_t typed_load(jl_codectx_t &ctx, Value *ptr, Value *idx_0based, j
     // The GEP above indexes by the allocation size; the access itself covers the
     // whole element, which for a primitive type is wider than its register type.
     if (Order == AtomicOrdering::NotAtomic) {
-        elty = julia_memory_access_type(elty, jltype);
+        elty = zext_struct_type(ctx, elty);
     }
     else {
         if (!isboxed && !elty->isIntOrPtrTy()) {
@@ -2803,7 +2779,7 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
         realelty = elty;
         // Memory accesses cover the whole element; realelty stays the register width.
         if (Order == AtomicOrdering::NotAtomic)
-            elty = julia_memory_access_type(elty, jltype);
+            elty = zext_struct_type(ctx, elty);
         else if (isa<IntegerType>(elty)) {
             unsigned nb2 = PowerOf2Ceil(nb);
             unsigned bitwidth = cast<IntegerType>(elty)->getBitWidth();
