@@ -2033,6 +2033,50 @@ end
     let src = code_typed1(f18, ())
         @test count(iscall((src, Core.finalizer)), src.code) == 1
     end
+    # `h` still holds the object of the last iteration, before and after the next one is allocated
+    function f19(n)
+        h = Ref{Any}()
+        while true
+            GC.@preserve h (n -= 1)
+            o = DoAllocWithField(1)
+            h[] = o
+            n > 0 || return
+        end
+    end
+    @test count_inlined_finalizers(f19, 3) == 0
+    function f20(n)
+        h = Ref{Any}()
+        while true
+            o = DoAllocWithField(1)
+            v = (h, n)
+            GC.@preserve v (n -= 1)
+            h[] = o
+            n > 0 || return
+        end
+    end
+    @test count_inlined_finalizers(f20, 3) == 0
+    # this one is new in each iteration
+    function f21(n)
+        while true
+            o = DoAllocWithField(1)
+            h = Ref{Any}(o)
+            GC.@preserve h (n -= 1)
+            n > 0 || return
+        end
+    end
+    @test count_inlined_finalizers(f21, 3) == 3
+    # a `String` can't hold an object
+    @noinline use_string(o::DoAllocWithField, s::String) = (o.x = 1; nothing)
+    @noinline make_string(n) = Base.inferencebarrier("a")::String
+    function f22(n)
+        s = make_string(n)
+        while true
+            o = DoAllocWithField(1)
+            use_string(o, s)
+            (n -= 1) > 0 || return
+        end
+    end
+    @test count_inlined_finalizers(f22, 3) == 3
 end
 # A finalizer that may not terminate could wait for what the function does after the last use.
 function finalizer_with_loop(n)

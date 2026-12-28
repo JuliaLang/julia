@@ -1913,9 +1913,35 @@ function add_preserve_exits!(ir::IRCode, domtree::DomTree, uses::Vector{SSAUse},
     return has_exit
 end
 
+# Whether something may hold the object allocated by `alloc_idx` that is not always allocated after
+# it. In a loop, this can still hold the object of an earlier iteration, and keep it alive with
+# `GC.@preserve`, when `alloc_idx` has already allocated the next one.
+function is_held_by_older(ir::IRCode, domtree::DomTree, estate::EscapeAnalysis.EscapeState, alloc_idx::Int)
+    alloc_bb = block_for_inst(ir, alloc_idx)
+    liveness = estate[SSAValue(alloc_idx)].Liveness
+    # An object is live wherever something is that holds it, so look at all operands there
+    for idx in liveness
+        stmt = ir[SSAValue(idx)][:stmt]
+        isexpr(stmt, :gc_preserve_end) && (stmt = ir[stmt.args[1]::SSAValue][:stmt])
+        for ur in userefs(stmt)
+            val = ur[]
+            isa(val, SSAValue) && val.id != alloc_idx || continue
+            def = ir[val]
+            # This can't hold an object, e.g. a `String`. Its `Liveness` is not recorded.
+            is_identity_free_argtype(def[:type]) && continue
+            estate[val].Liveness ⊆ liveness || continue
+            isnew = isexpr(def[:stmt], :new) || is_known_call(def[:stmt], tuple, ir)
+            isnew && alloc_idx < val.id <= length(ir.stmts) &&
+                dominates(domtree, alloc_bb, block_for_inst(ir, val.id)) && continue
+            return true
+        end
+    end
+    return false
+end
+
 function try_resolve_finalizer!(ir::IRCode, alloc_idx::Int, finalizer_idx::Int, defuse::SSADefUse,
         inlining::InliningState, lazydomtree::LazyDomtree,
-        lazypostdomtree::LazyPostDomtree, @nospecialize(info::CallInfo))
+        lazypostdomtree::LazyPostDomtree, @nospecialize(info::CallInfo), has_older_holder::Bool)
     # For now, require that:
     # 1. The allocation dominates the finalizer registration
     # 2. The insertion block for the finalizer is the post-dominator of all
@@ -1924,8 +1950,9 @@ function try_resolve_finalizer!(ir::IRCode, alloc_idx::Int, finalizer_idx::Int, 
     #    if there are loops, and the object is not used after that. So the
     #    registration dominates the insertion block, is not reached again before
     #    it, and there is a new allocation before the insertion block or a use
-    #    is reached again. (If a loop before the insertion block never ends, the
-    #    finalizer doesn't run.)
+    #    is reached again. If something older may hold the object, there is no
+    #    new allocation after the insertion block. (If a loop before the
+    #    insertion block never ends, the finalizer doesn't run.)
     # 4. The path from the finalizer registration to the finalizer inlining
     #    location is nothrow
     #
@@ -1980,6 +2007,12 @@ function try_resolve_finalizer!(ir::IRCode, alloc_idx::Int, finalizer_idx::Int, 
     end
     for x in defuse.defs
         block_for_inst(ir, x) in after_blocks && return nothing
+    end
+    if has_older_holder
+        # The new allocation doesn't end the uses of an object that is still held
+        for pred in ir.cfg.blocks[alloc_bb].preds
+            (pred == insert_bb || pred in after_blocks) && return nothing
+        end
     end
 
     if !OptimizationParams(inlining.interp).assume_fatal_throw
@@ -2293,6 +2326,7 @@ function sroa_mutables!(ir::IRCode, defuses::IdDict{Int,Tuple{SPCSet,SSADefUse}}
     end
     # Insert the finalizers only now, because they have to come after the φ-nodes inserted above
     for (defidx, finalizer_idx, defuse, has_other_uses) in finalizers
+        has_older_holder = false
         if has_other_uses
             nargs = length(ir.argtypes) # COMBAK this might need to be `Int(opt.src.nargs)`
             estate = EscapeAnalysis.analyze_escapes(ir, nargs, 𝕃ₒ, get_escape_cache(inlining.interp))
@@ -2301,6 +2335,7 @@ function sroa_mutables!(ir::IRCode, defuses::IdDict{Int,Tuple{SPCSet,SSADefUse}}
             hasaliases = EscapeAnalysis.getaliases(SSAValue(defidx), estate) !== nothing
             einfo = estate[SSAValue(defidx)]
             (!hasaliases && EscapeAnalysis.has_no_escape(einfo)) || continue
+            has_older_holder = is_held_by_older(ir, get!(lazydomtree), estate, defidx)
             already = BitSet(use.idx for use in defuse.uses)
             for idx = einfo.Liveness
                 if idx ∉ already
@@ -2309,7 +2344,7 @@ function sroa_mutables!(ir::IRCode, defuses::IdDict{Int,Tuple{SPCSet,SSADefUse}}
             end
         end
         try_resolve_finalizer!(ir, defidx, finalizer_idx, defuse, inlining::InliningState,
-            lazydomtree, lazypostdomtree, ir[SSAValue(finalizer_idx)][:info])
+            lazydomtree, lazypostdomtree, ir[SSAValue(finalizer_idx)][:info], has_older_holder)
     end
 end
 
