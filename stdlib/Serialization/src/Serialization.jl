@@ -503,15 +503,19 @@ end
 # TODO: make this bidirectional, so objects can be sent back via the same key
 const object_numbers = WeakKeyDict()
 const obj_number_salt = Ref{UInt64}(0)
+# all serializers share these numbers, and several threads can serialize at the same time
+const object_numbers_lock = ReentrantLock()
 function object_number(::AbstractSerializer, @nospecialize(l))
     global obj_number_salt, object_numbers
-    if haskey(object_numbers, l)
-        return object_numbers[l]
+    @lock object_numbers_lock begin
+        if haskey(object_numbers, l)
+            return object_numbers[l]
+        end
+        ln = obj_number_salt[]
+        object_numbers[l] = ln
+        obj_number_salt[] += 1
+        return ln::UInt64
     end
-    ln = obj_number_salt[]
-    object_numbers[l] = ln
-    obj_number_salt[] += 1
-    return ln::UInt64
 end
 
 lookup_object_number(::AbstractSerializer, ::UInt64) = nothing
