@@ -1892,6 +1892,9 @@ end
 
     @testset begin
         @test_throws InterruptException throw(InterruptException())
+        @test_throws InterruptException() throw(InterruptException())
+        # It is rethrown if a value of another type is expected
+        @test_throws InterruptException (@test_throws ErrorException("") throw(InterruptException()))
     end
 
     mktemp() do f, _
