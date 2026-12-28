@@ -108,6 +108,10 @@ enum class CPU : uint32_t {
     amd_znver3,
     amd_znver4,
     amd_znver5,
+
+    x86_64_v2,
+    x86_64_v3,
+    x86_64_v4,
 };
 
 static constexpr size_t feature_sz = 12;
@@ -192,6 +196,9 @@ static constexpr FeatureDep deps[] = {
 // We require cx16 on 64bit by default. This can be overwritten with `-cx16`
 // This isn't really compatible with 32bit but we mask it off there with required LLVM version
 constexpr auto generic = get_feature_masks(cx16);
+constexpr auto x86_64_v2 = generic | get_feature_masks(sse3, ssse3, sse41, sse42, popcnt, sahf);
+constexpr auto x86_64_v3 = x86_64_v2 | get_feature_masks(avx, avx2, bmi, bmi2, f16c, fma, lzcnt, movbe, xsave);
+constexpr auto x86_64_v4 = x86_64_v3 | get_feature_masks(avx512f, avx512bw, avx512cd, avx512dq, avx512vl);
 constexpr auto bonnell = get_feature_masks(sse3, ssse3, cx16, movbe, sahf);
 constexpr auto silvermont = bonnell | get_feature_masks(sse41, sse42, popcnt,
                                                         pclmul, prfchw, rdrnd);
@@ -321,6 +328,11 @@ static constexpr CPUSpec<CPU, feature_sz> cpus[] = {
     {"znver3", CPU::amd_znver3, CPU::amd_znver2, 120000, Feature::znver3},
     {"znver4", CPU::amd_znver4, CPU::amd_znver3, 160000, Feature::znver4},
     {"znver5", CPU::amd_znver5, CPU::amd_znver4, 190000, Feature::znver5},
+#ifdef _CPU_X86_64_
+    {"x86-64-v2", CPU::x86_64_v2, CPU::generic, 0, Feature::x86_64_v2},
+    {"x86-64-v3", CPU::x86_64_v3, CPU::generic, 0, Feature::x86_64_v3},
+    {"x86-64-v4", CPU::x86_64_v4, CPU::generic, 0, Feature::x86_64_v4},
+#endif
 };
 static constexpr size_t ncpu_names = sizeof(cpus) / sizeof(cpus[0]);
 
@@ -967,12 +979,12 @@ static TargetData<feature_sz> arg_target_data(const TargetData<feature_sz> &arg,
         cpu_features = &spec->features;
     }
     else {
-        res.en.flags |= JL_TARGET_UNKNOWN_NAME;
+        // Without the features of the CPU, the target cannot be checked against the host
+        // or against the targets of an image.
+        jl_errorf("Invalid CPU name \"%s\".", res.name.c_str());
     }
-    if (cpu_features) {
-        for (size_t i = 0; i < feature_sz; i++) {
-            res.en.features[i] |= (*cpu_features)[i];
-        }
+    for (size_t i = 0; i < feature_sz; i++) {
+        res.en.features[i] |= (*cpu_features)[i];
     }
     enable_depends(res.en.features);
     // Mask our rdrand/rdseed/rtm/xsaveopt features that LLVM doesn't use and rr disables
@@ -985,11 +997,8 @@ static TargetData<feature_sz> arg_target_data(const TargetData<feature_sz> &arg,
         }
     }
     disable_depends(res.en.features);
-    if (cpu_features) {
-        // If the base feature if known, fill in the disable features
-        for (size_t i = 0; i < feature_sz; i++) {
-            res.dis.features[i] = feature_masks[i] & ~res.en.features[i];
-        }
+    for (size_t i = 0; i < feature_sz; i++) {
+        res.dis.features[i] = feature_masks[i] & ~res.en.features[i];
     }
     return res;
 }
