@@ -30,6 +30,10 @@ using Test, Printf
     @test @sprintf("%p", 0x1234) == "0x00001234"
     @test @sprintf("%-12p|", true) == "0x00000001  |"
 
+    # the `0` flag adds digits to the minimum number
+    @test @sprintf("%020p", UInt64(0x12)) == "0x000000000000000012"
+    @test @sprintf("%+020p", UInt64(0x12)) == "+0x00000000000000012"
+
 end
 
 @testset "%a" begin
@@ -826,6 +830,7 @@ end
     @test Printf.@sprintf("%*.*d", 10, 4, 12)    == "      0012"
     @test Printf.@sprintf("%+*.*d", 10, 4, 12)   == "     +0012"
     @test Printf.@sprintf("%0*.*d", 10, 4, 12)   == "      0012"
+    @test Printf.@sprintf("%0*d", typemin(Int), 12) == "12"
 
     @test Printf.@sprintf("%*d%*d%*d", 4, 12, 4, 13, 4, 14)  == "  12  13  14"
     @test Printf.@sprintf("%*d%*d%*d", 4, 12, 5, 13, 6, 14)  == "  12   13    14"
