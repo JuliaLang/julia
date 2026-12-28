@@ -171,6 +171,25 @@ let dl = C_NULL
     end
 end
 
+# test that `dlpath(name)` does not unload a library that it had to load (issue #39715), and
+# does not keep a library loaded that was loaded already
+let libname = "libccalllazyfoo.$(Libdl.dlext)",
+    path = joinpath(private_libdir, libname),
+    isloaded() = any(p -> basename(p) == libname, dllist())
+
+    @test !isloaded()
+    @test Base.samefile(dlpath(path), path)
+    @test isloaded()
+    dl = dlopen(path)
+    @test dlpath(path) == dlpath(dl)
+    # Drop our reference, and the one from the first `dlpath`
+    dlclose(dl)
+    @test isloaded()
+    dlclose(dl)
+    @test !isloaded()
+end
+@test_throws ErrorException dlpath("./foo")
+
 # opening a library that does not exist throws an ErrorException
 @test_throws ErrorException Libdl.dlopen("./foo")
 
