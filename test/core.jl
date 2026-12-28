@@ -10128,6 +10128,18 @@ let r = f_def_typevar_with_lowerbound(1.0)
 end
 f_value_typevar_with_lowerbound(x::T) where {T>:Int} = T
 @test_throws UndefVarError(:T, :static_parameter) f_value_typevar_with_lowerbound(1.0)
+# A call that leaves no type but the declared bound defines `T`
+f_only_typevar_with_lowerbound(::Type{>:T}) where {T>:Int} = T
+@test f_only_typevar_with_lowerbound(Int) === Int
+# `T` could also be `Vector`
+f_more_typevar_with_lowerbound(::Type{>:Vector{<:T}}) where {T>:Vector{Int}} = T
+@test_throws UndefVarError(:T, :static_parameter) f_more_typevar_with_lowerbound(Vector{<:Vector})
+# `Type{<:Ref{Int}}` leaves only `Int`, but includes the call with `Union{}`, which doesn't
+f_ref_typevar_with_lowerbound(::Type{<:Ref{>:T}}) where {T>:Int} = @isdefined(T)
+@test !(r -> f_ref_typevar_with_lowerbound(r[]))(Ref{Type{<:Ref{Int}}}(Union{}))
+# `T` is the argument, not the equal declared bound
+f_inv_typevar_with_lowerbound(::Type{T}) where {T>:(Tuple{S} where S<:Int)} = T
+@test f_inv_typevar_with_lowerbound(Tuple{Int}) === Tuple{Int}
 
 # Static parameters constrained indirectly through other static-parameter bounds
 # are defined.
