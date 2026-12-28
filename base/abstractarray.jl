@@ -3667,10 +3667,33 @@ end
 
 # multi-item push!, pushfirst! (built on top of type-specific 1-item version)
 # (note: must not cause a dispatch loop when 1-item case is not defined)
+# Recursion gives better inference for a few items of different types, but many items would
+# overflow the stack, so these make the same calls in a loop.
 push!(A, a, b) = push!(push!(A, a), b)
-push!(A, a, b, c...) = push!(push!(A, a, b), c...)
+function push!(A, a, b, c...)
+    @_terminates_locally_meta
+    n = length(c)
+    n <= 8 && return push!(push!(A, a, b), c...)
+    A = push!(A, a, b)
+    for i in 1:2:n-1
+        A = push!(A, c[i], c[i+1])
+    end
+    return isodd(n) ? push!(A, c[n]) : A
+end
 pushfirst!(A, a, b) = pushfirst!(pushfirst!(A, b), a)
-pushfirst!(A, a, b, c...) = pushfirst!(pushfirst!(A, c...), a, b)
+function pushfirst!(A, a, b, c...)
+    @_terminates_locally_meta
+    n = length(c)
+    n <= 8 && return pushfirst!(pushfirst!(A, c...), a, b)
+    if isodd(n)
+        A = pushfirst!(A, c[n])
+        n -= 1
+    end
+    for i in n-1:-2:1
+        A = pushfirst!(A, c[i], c[i+1])
+    end
+    return pushfirst!(A, a, b)
+end
 
 # sizehint! does nothing by default
 sizehint!(a::AbstractVector, _) = a

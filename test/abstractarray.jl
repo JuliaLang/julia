@@ -1456,6 +1456,21 @@ push_slightly_abstract_namedtuple(v::Vector{@NamedTuple{x::Int,y::Any}}, x::Int,
     pushfirst!(tpa, 6, 5, 4, 3, 2)
     @test tpa.data == reverse(collect(1:6))
 
+    # many items must not overflow the stack (#47896)
+    let xs = collect(1:10_000)
+        run_with_stack(f, xs, size) = fetch(schedule(Task(() -> f(xs), size)))
+        push_all(xs) = push!(Set{Int}(), xs...)
+        pushfirst_all(xs) = pushfirst!(TestPushArray{Int, 2}(Int[]), xs...)
+        for f in (push_all, pushfirst_all)
+            run_with_stack(f, xs[1:100], 0) # compile everything on a stack of the default size
+        end
+        @test run_with_stack(push_all, xs, 1024 * 1024) == Set(xs)
+        @test run_with_stack(pushfirst_all, xs, 1024 * 1024) == xs
+        for f in (push!, pushfirst!), ys in (1:11, 1:12) # an odd and an even number in the loops
+            @test f(TestPushArray{Int, 2}(Int[]), ys...) == ys
+        end
+    end
+
     let src = code_typed1(push_slightly_abstract_namedtuple, (Vector{@NamedTuple{x::Int,y::Any}},Int,Any))
         # After optimization, all `push!` and `convert` calls should have been inlined
         @test all((x)->!iscall((src, push!))(x) && !iscall((src, convert))(x), src.code)
