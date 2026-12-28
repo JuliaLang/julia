@@ -1447,6 +1447,75 @@ end
     end
 end
 
+# A `yield` that fails must not leave the task in the multiqueue. Else the task is resumed
+# later, in the middle of a wait that has nothing to do with it (#64406).
+if threadpoolsize(:default) > 1
+    @testset "failed yield" begin
+        # Return the error of `f()`, called in a new task, and whether this leaves the task queued.
+        error_and_queued(f) = fetch(Threads.@spawn :default begin
+            ct = current_task()
+            err = f()
+            queued = any(Base.Partr.heaps[Threads._sym_to_tpid(:default) + 1]) do heap
+                @lock heap.lock any(i -> heap.tasks[i] === ct, 1:heap.ntasks)
+            end
+            (err, queued)
+        end)
+        error_of(f) = try; f(); nothing; catch e; e; end
+        function error_in_finalizer(f)
+            ct = current_task()
+            err = Ref{Any}()
+            # try again if the finalizer runs on another thread
+            run(x) = (current_task() === ct ? (err[] = error_of(f)) : finalizer(run, x); nothing)
+            @noinline register() = (finalizer(run, Ref(0)); nothing)
+            register()
+            while !isassigned(err)
+                GC.gc()
+            end
+            return err[]
+        end
+
+        in_finalizer = ErrorException("task switch not allowed from inside gc finalizer")
+        let l = ReentrantLock()
+            @lock l @test error_and_queued() do
+                # `yield()` switches to this task rather than to the current one
+                spawn_pinned(() -> nothing, Threads.threadid())
+                error_in_finalizer(() -> lock(l)) # contended, so it calls `yield()`
+            end == (in_finalizer, false)
+        end
+        let t = Task(() -> nothing)
+            @test error_and_queued(() -> error_in_finalizer(() -> yield(t))) == (in_finalizer, false)
+            @test !istaskstarted(t)
+        end
+        @test error_and_queued() do
+            t = Task(() -> nothing)
+            ccall(:jl_set_task_tid, Cint, (Any, Cint), t, other_default_tid() - 1)
+            error_of(() -> yield(t))
+        end == (ErrorException("cannot switch to task running on another thread"), false)
+    end
+end
+
+@testset "deleting from a multiqueue heap" begin
+    heap = Base.Partr.taskheap()
+    tasks = [Task(() -> nothing) for _ in 1:100]
+    for (i, t) in enumerate(tasks)
+        t.priority = (37i % 101) % UInt16
+        heap.tasks[i] = t
+        @atomic heap.ntasks = i % Int32
+        Base.Partr.multiq_sift_up(heap, i % Int32)
+    end
+    for t in tasks
+        n = heap.ntasks
+        idx = findfirst(i -> heap.tasks[i] === t, 1:n)
+        Base.Partr.multiq_deleteat!(heap, idx % Int32)
+        rest = heap.tasks[1:n-1]
+        @test heap.ntasks == n - 1
+        @test !isassigned(heap.tasks, n)
+        @test t ∉ rest
+        @test all(i -> rest[(i - 2) ÷ 8 + 1].priority <= rest[i].priority, 2:n-1)
+        @test heap.priority == (n == 1 ? typemax(UInt16) : minimum(t -> t.priority, rest))
+    end
+end
+
 # issue #41546, thread-safe package loading
 @testset "package loading" begin
     ntasks = max(threadpoolsize(:default), 4)

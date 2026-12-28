@@ -1373,6 +1373,18 @@ function enq_work(t::Task)
     return t
 end
 
+# Undo `enq_work(ct)` for the current task, if nothing took it out of the queue since.
+function unenq_work(ct::Task)
+    q = ct.queue
+    if q === nothing
+        # tasks in the multiqueue have no `queue`
+        Partr.multiq_delete!(ct)
+    else
+        list_deletefirst!(q::StickyWorkqueue, ct)
+    end
+    return nothing
+end
+
 function schedule(t::Task)
     # [task] created -scheduled-> wait_time
     maybe_record_enqueued!(t)
@@ -1530,7 +1542,7 @@ function yield()
     try
         wait()
     catch
-        q = ct.queue; q === nothing || list_deletefirst!(q::StickyWorkqueue, ct)
+        unenq_work(ct)
         rethrow()
     end
 end
@@ -1546,6 +1558,7 @@ immediately yields to `t` before calling the scheduler.
 Throws a `ConcurrencyViolationError` if `t` is the currently running task.
 """
 function yield(t::Task, @nospecialize(x=nothing))
+    check_switch_allowed()
     ct = current_task()
     t === ct && throw(ConcurrencyViolationError("Cannot yield to currently running task!"))
     (t._state === task_state_runnable && t.queue === nothing &&
@@ -1556,8 +1569,13 @@ function yield(t::Task, @nospecialize(x=nothing))
     maybe_record_enqueued!(t)
     setfield!(t, :result, x)
     enq_work(ct)
-    set_next_task(t)
-    return try_yieldto(ensure_rescheduled)
+    try
+        set_next_task(t)
+        return try_yieldto(ensure_rescheduled)
+    catch
+        unenq_work(ct)
+        rethrow()
+    end
 end
 
 """
