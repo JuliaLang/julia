@@ -60,6 +60,7 @@
 // for outputting disassembly
 #include <llvm/TargetParser/Triple.h>
 #include <llvm/AsmParser/Parser.h>
+#include <llvm/Analysis/RuntimeLibcallInfo.h>
 #include <llvm/Analysis/TargetTransformInfo.h>
 #include <llvm/BinaryFormat/COFF.h>
 #include <llvm/BinaryFormat/MachO.h>
@@ -1166,6 +1167,7 @@ static void jl_dump_asm_internal(
 }
 
 /// addPassesToX helper drives creation and initialization of TargetPassConfig.
+/// Keep this in sync with the function of the same name in LLVM's CodeGenTargetMachineImpl.cpp.
 static MCContext *
 addPassesToGenerateCode(CodeGenTargetMachineImpl *TM, PassManagerBase &PM) {
     TargetPassConfig *PassConfig = TM->createPassConfig(PM);
@@ -1174,6 +1176,11 @@ addPassesToGenerateCode(CodeGenTargetMachineImpl *TM, PassManagerBase &PM) {
     MachineModuleInfoWrapperPass *MMIWP =
         new MachineModuleInfoWrapperPass(TM);
     PM.add(MMIWP);
+    // Without this, the passes below get an empty list of the library functions they can call.
+    const TargetOptions &Options = TM->Options;
+    PM.add(new RuntimeLibraryInfoWrapper(
+        TM->getTargetTriple(), Options.ExceptionModel, Options.FloatABIType,
+        Options.EABIVersion, Options.MCOptions.ABIName, Options.VecLib));
     if (PassConfig->addISelPasses())
         return NULL;
     PassConfig->addMachinePasses();
