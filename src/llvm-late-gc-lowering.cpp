@@ -2,7 +2,9 @@
 
 #include "llvm-gc-interface-passes.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/InlineAsm.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/Support/Casting.h"
 
@@ -190,7 +192,8 @@ static std::pair<Value*,int> FindBaseValue(const State &S, Value *V, bool UseCac
                         Value *Mask = II->getArgOperand(1);
                         Value *Passthrough = II->getArgOperand(2);
                         if (!isa<Constant>(Mask) || !cast<Constant>(Mask)->isAllOnesValue()) {
-                            assert(isa<UndefValue>(Passthrough) && "unimplemented");
+                            // undef until DefinePointers made it null
+                            assert(isa<Constant>(Passthrough) && cast<Constant>(Passthrough)->isNullValue() && "unimplemented");
                             (void)Passthrough;
                         }
                         CurrentV = II->getOperand(0);
@@ -1203,17 +1206,6 @@ State LateLowerGCFrame::LocalScan(Function &F) {
                     if (II->getIntrinsicID() == Intrinsic::masked_load ||
                         II->getIntrinsicID() == Intrinsic::masked_gather) {
                         if (auto VTy = dyn_cast<VectorType>(II->getType())) {
-                            if (CountTrackedPointers(VTy->getElementType()).count) {
-                                // LLVM sometimes tries to materialize these operations with undefined pointers in our non-integral address space.
-                                // Hopefully LLVM didn't already propagate that information and poison our users. Set those to NULL now.
-                                // LLVM 22 dropped the alignment operand from masked.load/gather,
-                                // shifting the passthrough operand from index 3 down to 2.
-                                unsigned passthruIdx = 2;
-                                Value *passthru = II->getArgOperand(passthruIdx);
-                                if (isa<UndefValue>(passthru)) {
-                                    II->setArgOperand(passthruIdx, Constant::getNullValue(passthru->getType()));
-                                }
-                            }
                             if (hasLoadedTy(VTy->getElementType())) {
                                 // These are not real defs
                                 continue;
@@ -2787,6 +2779,88 @@ void LateLowerGCFrame::PlaceRootsAndUpdateCalls(ArrayRef<int> Colors, int PreAss
     }
 }
 
+// Replace the undefined GC pointers in a constant by null. An aggregate that is undefined as a
+// whole becomes zero. `BecomesTracked`: the constant is a pointer in address space 0, or a
+// vector of them, that is cast to a GC pointer later, so treat it like one.
+static Constant *DefinePointers(Constant *C, bool BecomesTracked)
+{
+    if (!BecomesTracked && CountTrackedPointers(C->getType()).count == 0)
+        return C;
+    if (isa<UndefValue>(C)) // includes poison
+        return Constant::getNullValue(C->getType());
+    if (!isa<ConstantAggregate>(C))
+        return C;
+    SmallVector<Constant*, 4> Elts;
+    for (Use &Elt : C->operands())
+        Elts.push_back(DefinePointers(cast<Constant>(Elt), BecomesTracked));
+    if (auto *ST = dyn_cast<StructType>(C->getType()))
+        return ConstantStruct::get(ST, Elts);
+    if (auto *AT = dyn_cast<ArrayType>(C->getType()))
+        return ConstantArray::get(AT, Elts);
+    return ConstantVector::get(Elts);
+}
+
+// A GC pointer that the program doesn't use can be undef or poison. For an undefined variable,
+// codegen uses null, but LLVM may merge that with other values: `select i1 poison, ptr null,
+// ptr null` is poison. For LLVM this makes no difference. But if another path uses the pointer
+// later, it is live at a safepoint, and we may store it into the GC frame. The GC would then
+// follow whatever happens to be in the register.
+//
+// So before we look for roots, replace undef and poison by null, and freeze the condition of
+// each select, so that it gives one of its two values. Then phi nodes, selects and shuffles of
+// defined pointers are defined. This stays so: a later pass may replace an undefined value by a
+// defined one, but not the other way round, except on paths that the program never takes.
+//
+// Loads, calls and `extractelement` with a variable index are left alone. We rely on codegen
+// that they give null or an object, also on paths where the result isn't used.
+static void DefinePointers(Function &F)
+{
+    // LLVM also merges pointers in address space 0 and casts the result to a GC pointer. Constants,
+    // for instance, are loaded as such pointers (see `literal_pointer_val`). Find those casts, and
+    // the phi nodes, selects and vector instructions that their operands come from.
+    SmallSetVector<Instruction*, 8> Untracked;
+    for (Instruction &I : instructions(F)) {
+        if (auto *ASCI = dyn_cast<AddrSpaceCastInst>(&I)) {
+            if (CountTrackedPointers(ASCI->getDestTy()).count && !CountTrackedPointers(ASCI->getSrcTy()).count)
+                Untracked.insert(ASCI);
+        }
+    }
+    for (size_t i = 0; i < Untracked.size(); i++) {
+        for (Value *V : Untracked[i]->operands()) {
+            if (V->getType()->isPtrOrPtrVectorTy() &&
+                (isa<PHINode>(V) || isa<SelectInst>(V) || isa<FreezeInst>(V) || isa<InsertElementInst>(V) ||
+                 isa<ExtractElementInst>(V) || isa<ShuffleVectorInst>(V)))
+                Untracked.insert(cast<Instruction>(V));
+        }
+    }
+    for (Instruction &I : make_early_inc_range(instructions(F))) {
+        bool BecomesTracked = Untracked.contains(&I);
+        for (Use &U : I.operands()) {
+            if (auto *C = dyn_cast<Constant>(U))
+                U.set(DefinePointers(C, BecomesTracked && C->getType()->isPtrOrPtrVectorTy()));
+        }
+        if (!BecomesTracked && CountTrackedPointers(I.getType()).count == 0)
+            continue;
+        if (auto *SI = dyn_cast<SelectInst>(&I)) {
+            Value *Cond = SI->getCondition();
+            if (!isGuaranteedNotToBeUndefOrPoison(Cond, nullptr, SI))
+                SI->setCondition(new FreezeInst(Cond, Cond->getName() + ".fr", SI->getIterator()));
+        }
+        else if (auto *SVI = dyn_cast<ShuffleVectorInst>(&I)) {
+            // Take the elements that the mask leaves undefined from a vector of nulls.
+            auto *VTy = dyn_cast<FixedVectorType>(SVI->getType());
+            if (!VTy || !is_contained(SVI->getShuffleMask(), PoisonMaskElem))
+                continue;
+            SmallVector<int, 8> Mask;
+            for (int Elt : SVI->getShuffleMask())
+                Mask.push_back(Mask.size() + (Elt == PoisonMaskElem ? VTy->getNumElements() : 0));
+            auto *Defined = new ShuffleVectorInst(SVI, Constant::getNullValue(VTy), Mask, "",
+                                                  std::next(SVI->getIterator()));
+            SVI->replaceUsesWithIf(Defined, [=](Use &U) { return U.getUser() != Defined; });
+        }
+    }
+}
+
 bool LateLowerGCFrame::runOnFunction(Function &F, bool *CFGModified) {
     if (F.hasFnAttribute("thunk"))
         return false;
@@ -2821,6 +2895,7 @@ bool LateLowerGCFrame::runOnFunction(Function &F, bool *CFGModified) {
         }
     }
     if (pgcstack) {
+      DefinePointers(F);
       State S = LocalScan(F);
       ElideFreshWriteBarriers(F, S);
       // If there is no safepoint after the first reachable def, then we don't need any roots (even those for allocas)
