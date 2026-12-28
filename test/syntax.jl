@@ -5318,11 +5318,21 @@ end
 # Capturing a @nospecialize argument should result in an Any field in the closure
 module NoSpecClosure
     K(@nospecialize(x)) = y -> x
+    function K_body(x)
+        @nospecialize
+        y -> x
+    end
+    @nospecialize
+    K_module(x) = y -> x
+    @specialize
+    K_reset(x) = y -> x
 end
-let f = NoSpecClosure.K(1)
+for K in (NoSpecClosure.K, NoSpecClosure.K_body, NoSpecClosure.K_module) # issue #60303
+    f = K(1)
     @test f(2) == 1
     @test typeof(f).parameters == Core.svec()
 end
+@test typeof(NoSpecClosure.K_reset(1)).parameters == Core.svec(Int)
 
 @testset "@__FUNCTION__ and Expr(:thisfunction)" begin
     @testset "Basic usage" begin

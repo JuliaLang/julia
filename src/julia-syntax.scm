@@ -3893,6 +3893,18 @@
                                    (declared-types (free-vars (vinfo:type vi)) tab seen))))))
               vars)))
 
+;; apply the `@nospecialize` and `@specialize` annotations in the lambda body `e`, in order,
+;; to `vi`, the vinfos of its arguments. without names, they apply to all of `vi`.
+(define (apply-nospecialize-metas! e vi)
+  (cond ((atom? e) #f)
+        ((or (argwide-nospecialize-meta? e) (nospecialize-meta? e))
+         (for-each (lambda (v)
+                     (if (or (null? (cddr e)) (memq (vinfo:name v) (cddr e)))
+                         (vinfo:set-nospecialize! v (eq? (cadr e) 'nospecialize))))
+                   vi))
+        ((not (or (quoted? e) (memq (car e) '(lambda module toplevel))))
+         (for-each (lambda (x) (apply-nospecialize-metas! x vi)) (cdr e)))))
+
 ;; env:      list of vinfo (should not include globals)
 ;; captvars: list of vinfo
 ;; sp:       list of symbol
@@ -3933,6 +3945,12 @@
                                   env)))
          (new-tab (vinfo-to-table new-env)))
     (set-declared-types! (lam:body e) cv new-tab)
+    (if (pair? args)
+        ;; the function itself is always specialized on
+        (let ((argvi (cdr (list-head vi (length args)))))
+          (if (module-nospecialize?)
+              (for-each (lambda (v) (vinfo:set-nospecialize! v #t)) argvi))
+          (apply-nospecialize-metas! (lam:body e) argvi)))
     (analyze-vars (lam:body e)
                   new-env
                   cv (delete-duplicates (append new-sp sp))
@@ -3959,11 +3977,7 @@
          ((symbol? e)
           (let ((vi (get tab e #f)))
             (if vi
-                (vinfo:set-read! vi #t))))
-         ((nospecialize-meta? e)
-          (let ((vi (get tab (caddr e) #f)))
-            (if vi
-                (vinfo:set-nospecialize! vi #t)))))
+                (vinfo:set-read! vi #t)))))
         e)
       (case (car e)
         ((local)

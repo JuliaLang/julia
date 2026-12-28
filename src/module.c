@@ -817,6 +817,11 @@ JL_DLLEXPORT void jl_set_module_nospecialize(jl_module_t *self, int on)
     self->nospecialize = (on ? -1 : 0);
 }
 
+JL_DLLEXPORT int jl_get_module_nospecialize(jl_module_t *m)
+{
+    return m->nospecialize != 0;
+}
+
 JL_DLLEXPORT void jl_set_module_optlevel(jl_module_t *self, int lvl)
 {
     self->optlevel = lvl;

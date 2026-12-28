@@ -201,10 +201,18 @@ struct LambdaBindings
     # vars present, where we tell if a binding is captured by comparing
     # this.scope_id with the BindingInfo's scope_id.
     locals_capt::Dict{IdTag,Bool}
+    # Whether arguments without an annotation of their own are `@nospecialize`
+    nospecialize::Bool
 end
 
 LambdaBindings(self::IdTag = 0, scope_id::ScopeId = 0) =
-    LambdaBindings(self, scope_id, Dict{IdTag,Bool}())
+    LambdaBindings(self, scope_id, Dict{IdTag,Bool}(), false)
+
+# Does `@nospecialize` apply to `b`, an argument or local of this lambda?
+function is_nospecialize_arg(bindings::LambdaBindings, b::BindingInfo)
+    b.is_nospecialize || (bindings.nospecialize && b.kind === :argument &&
+                          !b.is_specialize && b.id != bindings.self)
+end
 
 function init_lambda_binding(bindings::LambdaBindings, b::BindingInfo, capt::Bool)
     bindings.locals_capt[b.id] = capt

@@ -334,6 +334,15 @@ function module_unique_name(mod::Module, funcname::AbstractString)
         reserve_module_binding_i(mod, funcname)
 end
 
+# Is `@nospecialize` in effect for the methods that are defined in `mod` from now on?
+function module_nospecialize(mod::Module)
+    @static if VERSION < v"1.15.0-DEV"
+        false # (JETLS) no accessor for this before 1.15
+    else
+        @ccall(jl_get_module_nospecialize(mod::Module)::Cint) != 0
+    end
+end
+
 # Return true if a `name` is defined in and *by* the module `mod`.
 # Has no side effects, unlike isdefined()
 #
