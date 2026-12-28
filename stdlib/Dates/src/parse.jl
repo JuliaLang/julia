@@ -312,11 +312,10 @@ function Base.parse(::Type{DateTime}, s::AbstractString, ::typeof(ISODateTimeFor
             c != '.' && break error
             i > end_pos && break done
 
-            let val = tryparsenext_base10(s, i, end_pos, 1, 3)
+            let val = tryparsenext(DatePart{'s'}(1, false), s, i, end_pos)
                 val === nothing && break error
-                tms, j = val
-                tms *= 10 ^ (3 - (j - i))
-                j > end_pos || break error
+                tms, i = val
+                i > end_pos || break error
             end
         end
 

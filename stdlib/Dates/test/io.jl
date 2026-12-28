@@ -430,6 +430,10 @@ end
     @test parse(Dates.DateTime, "2024-05-21T10:57:22", Dates.ISODateTimeFormat) == dt
     @test parse(Dates.DateTime, "+2024-05-21T10:57:22", Dates.ISODateTimeFormat) == dt
     @test parse(Dates.DateTime, "-2024-05-21T10:57:22", Dates.ISODateTimeFormat) == neg_dt
+    # digits past the milliseconds must be zero, as for `tryparse`
+    @test parse(Dates.DateTime, "2024-05-21T10:57:22.5", Dates.ISODateTimeFormat) == dt + Dates.Millisecond(500)
+    @test parse(Dates.DateTime, "2024-05-21T10:57:22.123000", Dates.ISODateTimeFormat) == dt + Dates.Millisecond(123)
+    @test_throws ArgumentError parse(Dates.DateTime, "2024-05-21T10:57:22.1234", Dates.ISODateTimeFormat)
 
     @test_throws ArgumentError parse(Dates.DateTime, "-", Dates.ISODateTimeFormat)
     @test_throws ArgumentError parse(Dates.DateTime, "+", Dates.ISODateTimeFormat)

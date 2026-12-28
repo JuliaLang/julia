@@ -2206,6 +2206,15 @@ end
         @test output == "…[printing stopped after displaying 0 bytes; $hint]"
         @test sprint(io -> show(REPL.LimitIO(io, 5), "abc")) == "\"abc\""
         @test_throws REPL.LimitIOException(1) sprint(io -> show(REPL.LimitIO(io, 1), "abc"))
+        # the limit holds for single bytes, and after it was reached
+        let buf = IOBuffer(), io = REPL.LimitIO(buf, 3)
+            for x in (UInt8('a'), "bcd", "efg", UInt8('h'))
+                try write(io, x) catch e; e isa REPL.LimitIOException || rethrow() end
+            end
+            @test String(take!(buf)) == "abc"
+            @test write(REPL.LimitIO(buf, 1), 0x61) == 1
+            @test_throws REPL.LimitIOException(0) write(REPL.LimitIO(buf, 0), 0x61)
+        end
 
         # displaying objects at the REPL sometimes needs access to displaysize, like Dict
         @test displaysize(IOContext(REPL.LimitIO(stdout, 100), stdout)) == displaysize(stdout)
@@ -2581,6 +2590,13 @@ end
             Base.wait(repltask)
         end
     end
+end
+
+@testset "merge_annotations" begin
+    a = Base.AnnotatedString("abc", [(1:1, :face, :red)])
+    b = Base.AnnotatedString("abc", [(2:3, :face, :blue)])
+    merged = REPL.StylingPasses.merge_annotations([a, b])
+    @test merged == Base.AnnotatedString("abc", [(1:1, :face, :red), (2:3, :face, :blue)])
 end
 
 # Test find_enclosing_parens boundary conditions and multi-byte handling
