@@ -408,6 +408,36 @@ end
     end
 end
 
+# C code does not expect that its standard streams are non-blocking
+Sys.islinux() && @testset "C stdio on inherited pipes" begin
+    script = """
+        # more than a pipe can hold
+        c_print(s) = for _ in 1:2000; @ccall puts((s^99)::Cstring)::Cint; end
+        println(stderr, "ready")
+        c = @ccall getchar()::Cint # waits for the input
+        c_print("a")
+        redirect_stdout(() -> nothing, devnull)
+        c_print("b") # also after a redirection
+        Libc.flush_cstdio()
+        println(c)
+        """
+    in, out, err = Pipe(), Pipe(), Pipe()
+    p = run(pipeline(`$(Base.julia_cmd()) --startup-file=no -e $script`,
+                     stdin=in, stdout=out, stderr=err), wait=false)
+    foreach(close, (in.out, out.in, err.in))
+    @test readline(err) == "ready"
+    sleep(1)
+    write(in, "x")
+    close(in)
+    sleep(1)
+    lines = readlines(out)
+    @test count(==("a"^99), lines) == 2000
+    @test count(==("b"^99), lines) == 2000
+    @test last(lines) == string(Int('x'))
+    @test read(err, String) == ""
+    @test success(p)
+end
+
 @testset "redirect_stdio" begin
 
     function hello_err_out()

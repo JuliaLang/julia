@@ -44,6 +44,11 @@ extern void jl_fin_stackwalk(void);
 #include <unistd.h>
 #endif
 
+#ifdef _OS_LINUX_
+#include <sys/vfs.h>
+#include <linux/magic.h>
+#endif
+
 // list of modules being deserialized with __init__ methods
 jl_array_t *jl_module_init_order;
 
@@ -485,6 +490,31 @@ static int uv_dup(uv_os_fd_t fd, uv_os_fd_t* dupfd) {
 }
 #endif
 
+#ifdef _OS_LINUX_
+// Libuv makes its pipes non-blocking. This is a property of the open file, which `fd` shares
+// with descriptor 0, 1 or 2 and with other processes, and C's stdio drops output if a write
+// fails with EAGAIN. So let `fd` refer to an open file of its own, as uv_tty_init does for a
+// terminal. If that is not possible (e.g. for a socket), `fd` stays as it is.
+static void reopen_pipe(int fd) JL_NOTSAFEPOINT
+{
+    int flags = fcntl(fd, F_GETFL);
+    if (flags == -1)
+        return;
+    // If the writers of a named pipe are gone already, poll does not tell a new reader about it,
+    // which would wait forever.
+    struct statfs st;
+    if ((flags & O_ACCMODE) == O_RDONLY && (fstatfs(fd, &st) || st.f_type != PIPEFS_MAGIC))
+        return;
+    char path[32];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    int newfd = open(path, flags | O_NONBLOCK | O_CLOEXEC);
+    if (newfd == -1)
+        return;
+    dup3(newfd, fd, O_CLOEXEC);
+    close(newfd);
+}
+#endif
+
 static void *init_stdio_handle(const char *stdio, uv_os_fd_t fd, int readable) JL_NOTSAFEPOINT
 {
     void *handle;
@@ -537,6 +567,9 @@ static void *init_stdio_handle(const char *stdio, uv_os_fd_t fd, int readable) J
         }
         break;
     case UV_NAMED_PIPE:
+#ifdef _OS_LINUX_
+        reopen_pipe(fd);
+#endif
         handle = malloc_s(sizeof(uv_pipe_t));
         if ((err = uv_pipe_init(jl_io_loop, (uv_pipe_t*)handle, 0))) {
             jl_errorf("error initializing %s in uv_pipe_init: %s (%s %d)", stdio, uv_strerror(err), uv_err_name(err), err);
@@ -582,6 +615,11 @@ static void init_stdio(void) JL_NOTSAFEPOINT
     JL_STDIN  = (uv_stream_t*)init_stdio_handle("stdin", UV_STDIN_FD, 1);
     JL_STDOUT = (uv_stream_t*)init_stdio_handle("stdout", UV_STDOUT_FD, 0);
     JL_STDERR = (uv_stream_t*)init_stdio_handle("stderr", UV_STDERR_FD, 0);
+#ifndef _OS_WINDOWS_
+    jl_uv_keep_inherited_fd(STDIN_FILENO, (uv_handle_t*)JL_STDIN);
+    jl_uv_keep_inherited_fd(STDOUT_FILENO, (uv_handle_t*)JL_STDOUT);
+    jl_uv_keep_inherited_fd(STDERR_FILENO, (uv_handle_t*)JL_STDERR);
+#endif
     jl_flush_cstdio();
 }
 
