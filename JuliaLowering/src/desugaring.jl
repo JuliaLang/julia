@@ -3676,12 +3676,24 @@ function _rewrite_ctor_new_calls(ctx, ex0, global_struct_name, ctor_sparams::Vec
     kw_arg_i = findfirst(e->(k = head(e); k == :kw), e0args)
     ex = if !isnothing(kw_arg_i)
         throw(LoweringError(e0args[kw_arg_i], "`new` does not accept keyword arguments"))
-    elseif head(e0args[end]) === :parameters # flisp oversight
-        if is_flisp_compat(ex0)
-            @mknode(ex0; children=e0args[1:end-1])
-        else
-            throw(LoweringError(e0args[end], "`new` does not accept keyword arguments"))
+    elseif head(e0args[end]) === :parameters
+        kws = e0args[end]
+        # flisp oversight: `new(args...; kws...)` works if `kws` is empty at runtime
+        if !is_flisp_compat(ex0) || any(e->head(e) !== :..., children(kws))
+            throw(LoweringError(kws, "`new` does not accept keyword arguments"))
         end
+        ex1 = @mknode(ex0; children=e0args[1:end-1])
+        if numchildren(kws) > 0
+            checked = @ast ctx ex0 [:block
+                obj := ex1
+                # MethodError if there are any keywords
+                [:call "tuple"::core kws]
+                obj
+            ]
+            return _rewrite_ctor_new_calls(ctx, checked, global_struct_name, ctor_sparams,
+                                           struct_typevars, ctor_self, field_types)
+        end
+        ex1
     else
         ex0
     end
@@ -3783,7 +3795,7 @@ function _constructor_min_initialized(ex::SyntaxTree)
             # or in the case of splatnew this is enforced by the runtime.
             typemax(Int)
         else
-            numchildren(ex) - 1
+            count(e->head(e) !== :parameters, ex[2:end])
         end
         min(n, minimum(_constructor_min_initialized, ex[2:end], init=typemax(Int)))
     elseif !is_leaf(ex)
