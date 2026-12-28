@@ -824,8 +824,10 @@ function should_send_whole_type(t::DataType)
     isanonfunction = mod === Main && # only Main
         t.super === Function && # only Functions
         unsafe_load(unsafe_convert(Ptr{UInt8}, tn.name)) == UInt8('#') && # hidden type
-        (!isdefined(mod, name) || t != typeof(getglobal(mod, name))) # XXX: 95% accurate test for this being an inner function
-        # TODO: more accurate test? (tn.name !== "#" name)
+        # The type of a global function `f` is named `#f`, that of an inner function `#f#...`, also
+        # if the global `f` holds it (#61063). With a `gensym` name, an inner function can look like
+        # a global one, but no global holds it. Send a global function whole too if `f` was redefined.
+        (!isdefined(mod, name) || t != typeof(getglobal(mod, name)) || tn.name !== Symbol('#', name))
     return isanonfunction
 end
 
