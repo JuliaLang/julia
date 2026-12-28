@@ -875,7 +875,8 @@ static void aot_link_output(jl_codegen_output_t &out) JL_CANSAFEPOINT
             !(jl_atomic_load_relaxed(&ci->flags) & JL_CI_FLAGS_FROM_IMAGE))
             ci = jl_get_ci_equiv_range(ci);
         jl_codeinst_funcs_t<Value *> funcs;
-        if (it != out.ci_funcs.end()) {
+        // A constant has no code, so an opaque closure that returns one calls `jl_invoke_oc`.
+        if (it != out.ci_funcs.end() && it->second.invoke_api != JL_INVOKE_CONST) {
             funcs = {it->second.invoke_api, it->second.invoke, it->second.specptr};
         }
         else if (out.external_linkage && api == JL_INVOKE_SPECSIG &&
@@ -890,10 +891,18 @@ static void aot_link_output(jl_codegen_output_t &out) JL_CANSAFEPOINT
         }
 
         if (funcs.invoke_api != api) {
-            assert(api == JL_INVOKE_SPECSIG); // Only possibility right now
-            Function *f = emit_specsig_to_fptr1(out, ci, funcs.specptr);
-            funcs.invoke_api = JL_INVOKE_SPECSIG;
-            funcs.specptr = f;
+            if (api == JL_INVOKE_ARGS) {
+                // An opaque closure is created with both entry points of its code.
+                assert(funcs.invoke_api == JL_INVOKE_SPECSIG && funcs.invoke);
+                funcs.invoke_api = JL_INVOKE_ARGS;
+                funcs.specptr = funcs.invoke;
+            }
+            else {
+                assert(api == JL_INVOKE_SPECSIG);
+                Function *f = emit_specsig_to_fptr1(out, ci, funcs.specptr);
+                funcs.invoke_api = JL_INVOKE_SPECSIG;
+                funcs.specptr = f;
+            }
         }
 
         target.decl->replaceAllUsesWith(funcs.specptr);

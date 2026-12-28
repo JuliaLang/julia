@@ -659,6 +659,19 @@ end
     @test call_oc(oc, Ref(1), Ref(3))[] == 5
 end
 
+# Compiled code can create a closure that is interpreted when it is called
+module OCCompileMin
+Base.Experimental.@compiler_options compile=min
+using Base.Experimental: @opaque
+# `ccall` requires the compiler
+create(y) = (ccall(:jl_ver_major, Cint, ()); @opaque (x, r...)->(x + y, r))
+end
+@testset "interpreted closure created by compiled code" begin
+    oc = OCCompileMin.create(3)
+    @test oc(1) === (4, ())
+    @test oc(1, 2) === (4, (2,))
+end
+
 @testset "free typevars in the signature are rejected" begin
     ci = Base.uncompressed_ir(first(methods(identity)))
     tv = TypeVar(:T)
