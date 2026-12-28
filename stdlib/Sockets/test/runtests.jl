@@ -583,7 +583,21 @@ end
             @test inetaddr.host == ip"127.0.0.1" && String(data) == "WORLD HELLO"
             wait(tsk)
         end
-        close(a)
+        # recv has to start reception even if a send on the same socket is pending (#57001)
+        let msg = "HELLO SELF"
+            tsk = @async GC.@preserve msg begin
+                Base.iolock_begin()
+                Sockets._send_async(a, ip"127.0.0.1", aport, msg)
+                Base.iolock_end()
+                String(recv(a))
+            end
+            set_sockets_watchdog_state("UDP IPv4 recv during a pending send";
+                details=(host=ip"127.0.0.1", port=aport),
+                sockets=(receiver=a,), tasks=(receiver=tsk,))
+            @test timedwait(() -> istaskdone(tsk), 60) === :ok
+            close(a) # ends the recv if it hangs
+            @test fetch(tsk) == msg
+        end
         close(b)
     end
 

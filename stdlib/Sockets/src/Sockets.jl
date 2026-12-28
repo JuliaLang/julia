@@ -361,7 +361,8 @@ function recvfrom(sock::UDPSocket; cancel::Base.CancelTokenArg=Base.DEFAULT_CANC
         error("UDPSocket is not initialized and open")
     end
     check_handle(sock)
-    if ccall(:uv_is_active, Cint, (Ptr{Cvoid},), sock.handle) == 0
+    # Don't ask uv_is_active: it is also true while a send is pending
+    if sock.status != StatusActive
         err = ccall(:uv_udp_recv_start, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}),
                     sock,
                     @cfunction(Base.uv_alloc_buf, Cvoid, (Ptr{Cvoid}, Csize_t, Ptr{Cvoid})),
