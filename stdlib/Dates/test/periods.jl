@@ -56,6 +56,8 @@ end
     @test rem(Dates.Year(-10), Dates.Year(4)) == Dates.Year(-2)
     @test rem(Dates.Year(10), 4) == Dates.Year(2)
     @test rem(Dates.Year(-10), 4) == Dates.Year(-2)
+    @test rem(Dates.Second(5), Dates.Second(2), RoundNearestTiesUp) == Dates.Second(-1)
+    @test rem(Dates.Minute(-5), Dates.Second(120), RoundNearestTiesAway) == Dates.Second(60)
 end
 
 y = Dates.Year(1)
