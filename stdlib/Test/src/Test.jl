@@ -2208,6 +2208,21 @@ is_failfast_error(::FailFastError) = true
 is_failfast_error(err::LoadError) = is_failfast_error(err.error) # handle `include` barrier
 is_failfast_error(@nospecialize _) = false
 
+# All-underscore variables can be assigned, but not read. Give those in the assignment target
+# `lhs` a name, so that the value that is assigned to `lhs` can be shown.
+function name_underscores(@nospecialize(lhs))
+    if lhs isa Symbol
+        return Base._is_all_underscore(lhs) ? gensym(lhs) : lhs
+    elseif Meta.isexpr(lhs, :(::), 2) && lhs.args[1] isa Symbol
+        # an assignment to `_::T` ignores the `T`, so drop it with the `_`
+        var = name_underscores(lhs.args[1])
+        return var === lhs.args[1] ? lhs : var
+    elseif Meta.isexpr(lhs, (:tuple, :...))
+        return Expr(lhs.head, mapany(name_underscores, lhs.args)...)
+    end
+    return lhs
+end
+
 """
 Generate the code for an `@testset` with a `let` argument.
 """
@@ -2221,26 +2236,17 @@ function testset_context(args, ex)
 
     let_ex = ex.args[1]
 
-    if Meta.isexpr(let_ex, :(=))
-        contexts = Any[let_ex.args[1]]
-    elseif Meta.isexpr(let_ex, :block)
-        contexts = Any[]
-        for assign_ex in let_ex.args
-            if Meta.isexpr(assign_ex, :(=))
-                push!(contexts, assign_ex.args[1])
-            else
-                error("Malformed `let` expression is given")
-            end
-        end
-    else
-        error("Malformed `let` expression is given")
-    end
+    assignments = Meta.isexpr(let_ex, :block) ? let_ex.args : Any[let_ex]
+    bindings = Expr(:block)
     test_ex = ex.args[2]
-    for context in contexts
-        test_ex = :($Test.@with_testset($ContextTestSet($(QuoteNode(context)), $context; $options...), $test_ex))
+    for assign_ex in assignments
+        Meta.isexpr(assign_ex, :(=)) || error("Malformed `let` expression is given")
+        context = assign_ex.args[1]
+        var = name_underscores(context)
+        push!(bindings.args, Expr(:(=), var, assign_ex.args[2]))
+        test_ex = :($Test.@with_testset($ContextTestSet($(QuoteNode(context)), $var; $options...), $test_ex))
     end
-    ex.args[2] = test_ex
-    return esc(ex)
+    return esc(Expr(:let, bindings, test_ex))
 end
 
 function insert_toplevel_latestworld(@nospecialize(tests))
@@ -2359,12 +2365,12 @@ function testset_forloop(args, testloop, source)
 
     if desc === nothing
         # No description provided. Generate from the loop variable names
-        v = loopvars[1].args[1]
-        desc = Expr(:string, "$v = ", esc(v)) # first variable
-        for l = loopvars[2:end]
+        desc = Expr(:string)
+        for (i, l) in pairs(loopvars)
             v = l.args[1]
-            push!(desc.args, ", $v = ")
-            push!(desc.args, esc(v))
+            var = name_underscores(v)
+            push!(desc.args, i == 1 ? "$v = " : ", $v = ", esc(var))
+            loopvars[i] = Expr(:(=), var, l.args[2])
         end
     end
 
