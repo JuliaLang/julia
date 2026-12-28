@@ -633,6 +633,65 @@ rm(f)
 
 end # mktempdir() do dir
 
+# issue #52122
+@testset "read a `Filesystem.File` that is not a regular file" begin
+    data = rand(UInt8, 3000)
+    function pipe()
+        rd, wr = Base.link_pipe(false, false)
+        rd, wr = Base.Filesystem.File(rd), Base.Filesystem.File(wr)
+        @test write(wr, data) == 3000
+        return rd, wr
+    end
+
+    rd, wr = pipe()
+    @test read(rd, 10) == data[1:10]
+    first_part = readavailable(rd) # this doesn't wait until `wr` is closed
+    @test !isempty(first_part)
+    close(wr)
+    @test [first_part; read(rd)] == data[11:end]
+    @test read(rd) == read(rd, 10) == readavailable(rd) == UInt8[]
+    close(rd)
+
+    rd, wr = pipe()
+    close(wr)
+    b = zeros(UInt8, 10)
+    @test readbytes!(rd, b) === 10
+    @test b == data[1:10]
+    @test readbytes!(rd, b, 1500) === 1500
+    @test b == data[11:1510]
+    @test readbytes!(rd, b, 5000) === 1490
+    @test b == [data[1511:end]; data[1501:1510]] # not made smaller
+    @test readbytes!(rd, b) === 0
+    @test length(b) == 1500
+    close(rd)
+
+    if Sys.isunix()
+        mktempdir() do dir
+            path = Libc.mkfifo(joinpath(dir, "fifo"))
+            rd = Base.Filesystem.open(path, Base.JL_O_RDONLY | Base.JL_O_NONBLOCK)
+            wr = Base.Filesystem.open(path, Base.JL_O_WRONLY)
+            @test_throws "EAGAIN" read(rd, 5)
+            write(wr, "abc")
+            @test read(rd, 5) == b"abc" # and not an error because there is no more yet
+            write(wr, "def")
+            @test read(rd) == b"def"
+            close(wr)
+            @test read(rd, 5) == b""
+            close(rd)
+        end
+
+        io = Base.Filesystem.open("/dev/zero", Base.JL_O_RDONLY)
+        @test read(io, 5000) == zeros(UInt8, 5000)
+        close(io)
+    end
+
+    if Sys.islinux() && isfile("/proc/version") # its size is 0
+        io = Base.Filesystem.open("/proc/version", Base.JL_O_RDONLY)
+        @test read(io, String) == read("/proc/version", String) != ""
+        close(io)
+    end
+end
+
 @testset "countlines" begin
     @test countlines(IOBuffer("")) == 0
     @test countlines(IOBuffer("\n")) == 1
