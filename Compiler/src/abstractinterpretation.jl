@@ -3547,7 +3547,7 @@ function abstract_eval_isdefinedglobal(interp::AbstractInterpreter, sv::AbsIntSt
     elseif length(argtypes) > 6
         return CallMeta(Union{}, ArgumentError, EFFECTS_THROWS, NoCallInfo())
     else
-        return CallMeta(Bool, Union{ConcurrencyViolationError, TypeError, UndefVarError}, generic_isdefinedglobal_effects, NoCallInfo())
+        return CallMeta(Bool, generic_getglobal_exct, generic_isdefinedglobal_effects, NoCallInfo())
     end
 end
 

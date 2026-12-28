@@ -6795,6 +6795,8 @@ end == TypeError
 @test Base.infer_return_type(() -> isdefinedglobal(@__MODULE__, :x, 1)) === Union{}
 @test Base.infer_exception_type(() -> isdefinedglobal(@__MODULE__, :x, 1)) === TypeError
 @test TypeError <: Base.infer_exception_type(() -> isdefinedglobal(@__MODULE__, :x, true, 1))
+# with a splat of unknown length, there can also be too many arguments
+@test ArgumentError <: Base.infer_exception_type((m, xs) -> isdefinedglobal(m, xs...), (Module, Tuple{Vararg{Symbol}}))
 @test Base.infer_exception_type((Module, Symbol, Any)) do m, s, b
     isdefinedglobal(m, s, b)
 end === Union{TypeError, UndefVarError}
