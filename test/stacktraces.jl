@@ -438,6 +438,30 @@ let caller_of_error = function (f, args...; kws...)
     @test !st[2].inlined
 end
 
+# LLVM merges the two calls of `f_check` into one that has no line. The frame must not show
+# the line of the code before it instead.
+const f_check_fails = Ref(true)
+@noinline f_check(a) = f_check_fails[] ? error("stop") : nothing
+function f_merged_calls(b, x, d)
+    a = Any[x]
+    if b
+        d[x] = 1
+        f_check(a)
+    elseif x < 5
+        d[x] = 2
+        f_check(a)
+    end
+    return a
+end; f_merged_calls_line = (@__LINE__) - 6
+let st = try
+        Base.inferencebarrier(f_merged_calls)(true, 1, Dict{Any,Any}())
+    catch
+        stacktrace(catch_backtrace())
+    end
+    sf = only(filter(sf -> sf.func === :f_merged_calls, st))
+    @test sf.line in (0, f_merged_calls_line)
+end
+
 # The generated inner method has no source location of its own.
 macro wrap_in_closure(f)
     body = f.args[2]
