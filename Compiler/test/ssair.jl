@@ -92,6 +92,14 @@ Base.Experimental.@compiler_options compile=min
 include("interpreter_exec.jl")
 end
 
+# Test that a long row of dead blocks does not overflow the stack
+let code = Any[GotoIfNot(true, 3), (ReturnNode(i) for i in 1:100_000)...]
+    ir = make_ircode(code; verify=false)
+    ir = Compiler.compact!(ir, true)
+    @test Compiler.verify_ir(ir) === nothing
+    @test length(ir.cfg.blocks) == 3
+end
+
 # PR #32145
 # Make sure IncrementalCompact can handle blocks with predecessors of index 0
 # while removing blocks with no predecessors.
