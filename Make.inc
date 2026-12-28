@@ -549,7 +549,9 @@ MACOSX_VERSION_MIN := 11.0
 endif
 endif
 
-# These are lazy expansion variables, so that arguments can be added to them later and they'll affect all of these uses too
+# These are lazy expansion variables, so that arguments can be added to them later and they'll affect all of these uses too.
+# Add flags to the _COMMON variables unless only one compiler accepts them: the Clang analysis tools in src/Makefile
+# use the _CLANG variables, also in a build with GCC, so they do not see what is added to JCFLAGS etc.
 JCFLAGS_COMMON     = -std=gnu11 -pipe $(fPIC) -fno-strict-aliasing -D_FILE_OFFSET_BITS=64 -Wformat -Wformat-security
 JCFLAGS_CLANG      = $(JCFLAGS_COMMON)
 JCFLAGS_GCC        = $(JCFLAGS_COMMON) -fno-gnu-unique
@@ -851,8 +853,8 @@ SANITIZE_OPTS += -fsanitize=memory -fsanitize-memory-param-retval -fno-omit-fram
 ifeq ($(SANITIZE_MEMORY_ORIGINS),1)
 SANITIZE_OPTS += -fsanitize-memory-track-origins
 # clang has no macro for this
-JCFLAGS += -D_COMPILER_MSAN_ORIGINS_ENABLED_
-JCXXFLAGS += -D_COMPILER_MSAN_ORIGINS_ENABLED_
+JCFLAGS_COMMON += -D_COMPILER_MSAN_ORIGINS_ENABLED_
+JCXXFLAGS_COMMON += -D_COMPILER_MSAN_ORIGINS_ENABLED_
 endif
 SANITIZE_LDFLAGS += $(SANITIZE_OPTS)
 ifneq ($(findstring $(OS),Linux FreeBSD OpenBSD),)
@@ -870,8 +872,8 @@ endif
 ifeq ($(SANITIZE_OPTS),)
 $(error SANITIZE=1, but no sanitizer selected, set either SANITIZE_MEMORY, SANITIZE_THREAD, or SANITIZE_ADDRESS)
 endif
-JCXXFLAGS += $(SANITIZE_OPTS)
-JCFLAGS += $(SANITIZE_OPTS)
+JCXXFLAGS_COMMON += $(SANITIZE_OPTS)
+JCFLAGS_COMMON += $(SANITIZE_OPTS)
 JLDFLAGS += $(SANITIZE_LDFLAGS)
 endif # SANITIZE
 
@@ -887,19 +889,19 @@ endif
 TAR += --no-same-owner
 
 ifeq ($(WITH_GC_VERIFY), 1)
-JCXXFLAGS += -DGC_VERIFY
-JCFLAGS += -DGC_VERIFY
+JCXXFLAGS_COMMON += -DGC_VERIFY
+JCFLAGS_COMMON += -DGC_VERIFY
 endif
 
 ifneq ($(JL_STACK_SIZE),)
-JCXXFLAGS += -DJL_STACK_SIZE=$(JL_STACK_SIZE)
-JCFLAGS += -DJL_STACK_SIZE=$(JL_STACK_SIZE)
+JCXXFLAGS_COMMON += -DJL_STACK_SIZE=$(JL_STACK_SIZE)
+JCFLAGS_COMMON += -DJL_STACK_SIZE=$(JL_STACK_SIZE)
 endif
 
 
 ifeq ($(WITH_GC_DEBUG_ENV), 1)
-JCXXFLAGS += -DGC_DEBUG_ENV
-JCFLAGS += -DGC_DEBUG_ENV
+JCXXFLAGS_COMMON += -DGC_DEBUG_ENV
+JCFLAGS_COMMON += -DGC_DEBUG_ENV
 endif
 
 # By default we use the stock GC
@@ -909,33 +911,33 @@ WITH_THIRD_PARTY_GC ?= 0
 USE_THIRD_PARTY_GC := $(shell echo $(WITH_THIRD_PARTY_GC) | tr A-Z a-z)
 
 # NB: When adding a new GC, make sure to add -DWITH_THIRD_PARTY_HEAP=<#NEW_GC>
-# to the variables JCFLAGS and JCXXFLAGS according to the mapping (MMTK=1, #NEW_GC=2)
+# to the variables JCFLAGS_COMMON and JCXXFLAGS_COMMON according to the mapping (MMTK=1, #NEW_GC=2)
 
 ifeq (${USE_THIRD_PARTY_GC},mmtk)
-JCXXFLAGS += -DWITH_THIRD_PARTY_HEAP=1 -DGC_BARRIER_ON_TASKS
-JCFLAGS += -DWITH_THIRD_PARTY_HEAP=1 -DGC_BARRIER_ON_TASKS
+JCXXFLAGS_COMMON += -DWITH_THIRD_PARTY_HEAP=1 -DGC_BARRIER_ON_TASKS
+JCFLAGS_COMMON += -DWITH_THIRD_PARTY_HEAP=1 -DGC_BARRIER_ON_TASKS
 
 # Use StickyImmix as the default MMTk plan.
 MMTK_PLAN ?= StickyImmix
 
 # Must specify a supported MMTk plan: Immix, StickyImmix, or ConcurrentImmix
 ifeq (${MMTK_PLAN},Immix)
-JCXXFLAGS += -DMMTK_PLAN_IMMIX -DMMTK_PLAN=\"Immix\"
-JCFLAGS += -DMMTK_PLAN_IMMIX -DMMTK_PLAN=\"Immix\"
+JCXXFLAGS_COMMON += -DMMTK_PLAN_IMMIX -DMMTK_PLAN=\"Immix\"
+JCFLAGS_COMMON += -DMMTK_PLAN_IMMIX -DMMTK_PLAN=\"Immix\"
 else ifeq (${MMTK_PLAN},StickyImmix)
-JCXXFLAGS += -DMMTK_PLAN_STICKYIMMIX -DMMTK_PLAN=\"StickyImmix\"
-JCFLAGS += -DMMTK_PLAN_STICKYIMMIX -DMMTK_PLAN=\"StickyImmix\"
+JCXXFLAGS_COMMON += -DMMTK_PLAN_STICKYIMMIX -DMMTK_PLAN=\"StickyImmix\"
+JCFLAGS_COMMON += -DMMTK_PLAN_STICKYIMMIX -DMMTK_PLAN=\"StickyImmix\"
 else ifeq (${MMTK_PLAN}, ConcurrentImmix)
-JCXXFLAGS += -DMMTK_PLAN_CONCURRENTIMMIX -DMMTK_PLAN=\"ConcurrentImmix\" -DGC_BARRIER_SNAPSHOT
-JCFLAGS += -DMMTK_PLAN_CONCURRENTIMMIX -DMMTK_PLAN=\"ConcurrentImmix\" -DGC_BARRIER_SNAPSHOT
+JCXXFLAGS_COMMON += -DMMTK_PLAN_CONCURRENTIMMIX -DMMTK_PLAN=\"ConcurrentImmix\" -DGC_BARRIER_SNAPSHOT
+JCFLAGS_COMMON += -DMMTK_PLAN_CONCURRENTIMMIX -DMMTK_PLAN=\"ConcurrentImmix\" -DGC_BARRIER_SNAPSHOT
 else
 $(error "Unsupported MMTk plan: $(MMTK_PLAN). Supported plan(s): Immix, StickyImmix, or ConcurrentImmix.")
 endif
 
 # Julia's MMTk support does not support moving just yet
 MMTK_MOVING ?= 0
-JCXXFLAGS += -DMMTK_MOVING=$(MMTK_MOVING)
-JCFLAGS += -DMMTK_MOVING=$(MMTK_MOVING)
+JCXXFLAGS_COMMON += -DMMTK_MOVING=$(MMTK_MOVING)
+JCFLAGS_COMMON += -DMMTK_MOVING=$(MMTK_MOVING)
 
 # Location of the in-tree MMTk integration.
 MMTK_DIR := $(JULIAHOME)/src/gc-mmtk
@@ -950,45 +952,45 @@ $(error "Unsupported third-party GC: $(WITH_THIRD_PARTY_GC). Supported option(s)
 endif
 
 ifeq ($(WITH_DTRACE), 1)
-JCXXFLAGS += -DUSE_DTRACE
-JCFLAGS += -DUSE_DTRACE
+JCXXFLAGS_COMMON += -DUSE_DTRACE
+JCFLAGS_COMMON += -DUSE_DTRACE
 DTRACE := dtrace
 endif
 
 ifeq ($(WITH_ITTAPI), 1)
-JCXXFLAGS += -DUSE_ITTAPI
-JCFLAGS += -DUSE_ITTAPI
+JCXXFLAGS_COMMON += -DUSE_ITTAPI
+JCFLAGS_COMMON += -DUSE_ITTAPI
 LIBITTAPI:=-littnotify
 endif
 
 ifeq ($(WITH_TRACY), 1)
-JCXXFLAGS += -DUSE_TRACY -DTRACY_ENABLE -DTRACY_FIBERS -I$(build_includedir)/tracy
-JCFLAGS += -DUSE_TRACY -DTRACY_ENABLE -DTRACY_FIBERS -I$(build_includedir)/tracy
+JCXXFLAGS_COMMON += -DUSE_TRACY -DTRACY_ENABLE -DTRACY_FIBERS -I$(build_includedir)/tracy
+JCFLAGS_COMMON += -DUSE_TRACY -DTRACY_ENABLE -DTRACY_FIBERS -I$(build_includedir)/tracy
 LIBTRACYCLIENT:=-lTracyClient
 endif
 ifeq ($(WITH_TRACY_CALLSTACKS), 1)
-JCXXFLAGS += -DTRACY_CALLSTACK=32
-JCFLAGS += -DTRACY_CALLSTACK=32
+JCXXFLAGS_COMMON += -DTRACY_CALLSTACK=32
+JCFLAGS_COMMON += -DTRACY_CALLSTACK=32
 LIBTRACYCLIENT:=-lTracyClient
 endif
 
 ifeq ($(WITH_APPLE_OSLOG), 1)
 ifeq ($(OS), Darwin)
-JCXXFLAGS += -DUSE_APPLE_OSLOG
-JCFLAGS += -DUSE_APPLE_OSLOG
+JCXXFLAGS_COMMON += -DUSE_APPLE_OSLOG
+JCFLAGS_COMMON += -DUSE_APPLE_OSLOG
 else
 $(warning "WITH_APPLE_OSLOG=1 is only supported on Darwin, ignoring")
 endif
 endif
 
 ifeq ($(WITH_TIMING_COUNTS), 1)
-JCXXFLAGS += -DUSE_TIMING_COUNTS
-JCFLAGS += -DUSE_TIMING_COUNTS
+JCXXFLAGS_COMMON += -DUSE_TIMING_COUNTS
+JCFLAGS_COMMON += -DUSE_TIMING_COUNTS
 endif
 
 ifeq ($(WITH_NVTX), 1)
-JCXXFLAGS += -DUSE_NVTX
-JCFLAGS += -DUSE_NVTX
+JCXXFLAGS_COMMON += -DUSE_NVTX
+JCFLAGS_COMMON += -DUSE_NVTX
 endif
 
 ifneq ($(findstring $(OS),WINNT FreeBSD OpenBSD),)
@@ -1008,8 +1010,8 @@ else
 endif
 
 JLDFLAGS += $(LINKER_GC_LDFLAGS)
-JCFLAGS += $(LINKER_GC_CFLAGS)
-JCXXFLAGS += $(LINKER_GC_CXXFLAGS)
+JCFLAGS_COMMON += $(LINKER_GC_CFLAGS)
+JCXXFLAGS_COMMON += $(LINKER_GC_CXXFLAGS)
 
 endif
 
@@ -1174,7 +1176,7 @@ endif
 
 # If we are running on powerpc64le or ppc64le, set certain options automatically
 ifneq (,$(filter $(ARCH), powerpc64le ppc64le))
-JCFLAGS += -fsigned-char
+JCFLAGS_COMMON += -fsigned-char
 OPENBLAS_DYNAMIC_ARCH:=1
 OPENBLAS_TARGET_ARCH:=POWER8
 BINARY:=64
@@ -1203,7 +1205,7 @@ endif
 
 # On 32-bit x86, make sure not to use 80-bit x87 math when we want 64-bit math.
 ifeq ($(ISX86)$(BINARY),132)
-JCFLAGS += -mfpmath=sse
+JCFLAGS_COMMON += -mfpmath=sse
 endif
 
 # File name of make binary-dist result
@@ -1237,7 +1239,7 @@ endif
 
 # If we are running on ARM, set certain options automatically
 ifneq (,$(findstring arm,$(ARCH)))
-JCFLAGS += -fsigned-char
+JCFLAGS_COMMON += -fsigned-char
 OPENBLAS_TARGET_ARCH:=ARMV7
 BINARY:=32
 endif
@@ -1306,7 +1308,7 @@ ifneq ($(OS),WINNT)
 # Windows headers with this configuration conflicts with LLVM
 # (Symbol renames are done with macros)
 # We mainly need this on linux for cgmemmgr so don't worry about windows for now...
-JCXXFLAGS += -D_FILE_OFFSET_BITS=64
+JCXXFLAGS_COMMON += -D_FILE_OFFSET_BITS=64
 endif
 
 # Set some ARCH-specific flags
@@ -1363,7 +1365,7 @@ ifneq ($(findstring $(OS),Darwin OpenBSD),)
 JCPPFLAGS_COMMON+=-DLLVMLIBUNWIND
 else ifeq ($(USE_SYSTEM_LIBUNWIND), 1)
 # Only for linux and freebsd since we want to use not yet released gnu libunwind features
-JCFLAGS+=-DSYSTEM_LIBUNWIND
+JCFLAGS_COMMON+=-DSYSTEM_LIBUNWIND
 JCPPFLAGS_COMMON+=-DSYSTEM_LIBUNWIND
 endif
 endif
@@ -1497,8 +1499,8 @@ endif
 
 ifeq ($(WITH_MIMALLOC), 1)
   MIMALLOC := $(build_libdir)/libmimalloc.a
-  JCFLAGS += -DMIMALLOC_ENABLED
-  JCXXFLAGS += -DMIMALLOC_ENABLED
+  JCFLAGS_COMMON += -DMIMALLOC_ENABLED
+  JCXXFLAGS_COMMON += -DMIMALLOC_ENABLED
 else
   MIMALLOC :=
 endif
