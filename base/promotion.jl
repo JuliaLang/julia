@@ -425,9 +425,7 @@ not_sametype(x, y) = nothing
 
 function sametype_error(input)
     @noinline
-    error("promotion of types ",
-          join(map(x->string(typeof(x)), input), ", ", " and "),
-          " failed to change any arguments")
+    error(LazyString("promotion of types ", _join_comma_and(map(typeof, input)...), " failed to change any arguments"))
 end
 
 +(x::Number, y::Number) = +(promote(x,y)...)
