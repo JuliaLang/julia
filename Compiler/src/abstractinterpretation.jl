@@ -3206,11 +3206,19 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
             end
             return CallMeta(pT, exct, effects, call.info)
         end
-    elseif la == 2 && f === Core.typename
+    elseif la == 2 && f === Core.typename && !isvarargtype(argtypes[2])
         return Future{CallMeta}(call, interp, sv) do call, interp, sv
+            argtype = widenconst(argtypes[2])
+            argtype <: Type || return call
+            local rt = typename_static(argtypes[2]) # not the `rt` above, which would be boxed
+            # `typename` throws for a `Union` of types with different names
+            if !(isa(rt, Const) || argtype <: DataType)
+                local effects = Effects(EFFECTS_TOTAL; nothrow=false)
+                return CallMeta(rt, Core.TypeNameError, effects, call.info)
+            end
             # wrap `call.info` so that a call that does not fold to a constant can still be
             # inlined, rather than left as a dynamic dispatch
-            return CallMeta(typename_static(argtypes[2]), Bottom, EFFECTS_TOTAL, MethodResultPure(call.info))
+            return CallMeta(rt, Bottom, EFFECTS_TOTAL, MethodResultPure(call.info))
         end
     elseif f === Core._hasmethod
         return Future{CallMeta}(call, interp, sv) do call, interp, sv

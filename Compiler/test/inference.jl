@@ -5611,6 +5611,35 @@ for badf in [getfield_const_typename_bad1, getfield_const_typename_bad2]
     @test_throws TypeError badf()
 end
 
+# `typename` throws for what is not a type, and for unions of types with different names
+call_typename(x) = Base.typename(x)
+typename_or_nothing(x) = try Base.typename(x) catch; nothing end
+has_typename(x) = (Base.typename(x); true)
+@test typename_or_nothing(Int) === Int.name
+@test typename_or_nothing(Union{Vector{Int},Matrix}) === Base.unwrap_unionall(Array).name
+@test typename_or_nothing(Union{Int,String}) === nothing
+@test typename_or_nothing(1) === nothing
+@test has_typename(Int)
+@test_throws Core.TypeNameError has_typename(Union{Int,String})
+@test_throws Core.TypeNameError has_typename(1)
+for (T, exct) in ((DataType, Union{}), (Type{Array}, Union{}), (Type{<:Array}, Core.TypeNameError),
+                  (Type, Core.TypeNameError), (Int, Core.TypeNameError))
+    @test Base.infer_exception_type(call_typename, (T,)) === exct
+    @test Compiler.is_nothrow(Base.infer_effects(call_typename, (T,))) == (exct === Union{})
+    @test Compiler.is_foldable(Base.infer_effects(call_typename, (T,)))
+end
+@test Base.infer_return_type(call_typename, (Type,)) === Core.TypeName
+@test Base.infer_return_type(call_typename, (Type{Union{Int,String}},)) === Union{}
+typename_of_egal() = Base.typename(Core.Typeof(Int)) # n.b. deprecated, but does not throw
+@test Base.infer_return_type(typename_of_egal, ()) === Core.TypeName
+typename_of_condition(x) = Base.typename(x isa Int)
+@test Base.infer_return_type(typename_of_condition, (Int,)) === Union{}
+@test Base.infer_exception_type(typename_of_condition, (Int,)) === Core.TypeNameError
+@test_throws Core.TypeNameError typename_of_condition(1)
+struct HasTypeName; x::Int; end
+Core.typename(x::HasTypeName) = x.x
+@test call_typename(HasTypeName(1)) === 1
+
 # tfuncs precision with vararg argument
 apply_fargs(f, args...) = f(args...)
 @test only(Base.return_types(apply_fargs, Tuple{typeof(sizeof), Vararg{DataType}})) == Int
