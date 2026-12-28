@@ -4069,6 +4069,68 @@ static jl_value_t *inst_super(jl_datatype_t *primarydt, jl_datatype_t *ndt, jl_t
     return super;
 }
 
+static int distinct_free_typevar_visit(jl_value_t *v, int pos, jl_typeenv_t *binders, void *env) JL_NOTSAFEPOINT
+{
+    if (jl_is_known_closed(v))
+        return -1;
+    if (jl_is_typevar(v) && !typeenv_has(binders, (jl_tvar_t*)v)) {
+        arraylist_t *vars = (arraylist_t*)env;
+        for (size_t i = 0; i < vars->len; i++) {
+            if (vars->items[i] == (void*)v)
+                return 0;
+        }
+        arraylist_push(vars, v);
+    }
+    return 0;
+}
+
+JL_TYPE_WALKER(distinct_free_typevars_walk, distinct_free_typevar_visit)
+
+// Do `a` and `b` differ only in what their free typevars are? `avars` are those of `a`, each
+// once, in the order in which they occur. Their bounds don't count: they may differ, too.
+static int types_equiv_renamed(jl_value_t *a, arraylist_t *avars, jl_value_t *b) JL_NOTSAFEPOINT
+{
+    int equiv = 0;
+    size_t i, n = avars->len;
+    arraylist_t bvars;
+    arraylist_new(&bvars, 0);
+    distinct_free_typevars_walk(b, 0, NULL, &bvars);
+    if (bvars.len == n) {
+        jl_typeenv_t *env = (jl_typeenv_t*)alloca(n * sizeof(jl_typeenv_t));
+        for (i = 0; i < n; i++) {
+            env[i].var = (jl_tvar_t*)avars->items[i];
+            env[i].val = (jl_value_t*)bvars.items[i];
+            env[i].prev = i == 0 ? NULL : &env[i - 1];
+        }
+        equiv = jl_types_struct_equiv_env(a, b, n == 0 ? NULL : &env[n - 1]);
+    }
+    arraylist_free(&bvars);
+    return equiv;
+}
+
+// Is there a type on `stack` that differs from `dt` only in what its free typevars are? Then
+// computing the supertype of `dt` would repeat what is in progress already. A type without free
+// typevars ends the search: `lookup_type_stack` finds that one from now on, so what was begun
+// before it isn't repeated (and that may be the field types, not the supertype).
+static int renamed_type_on_stack(jl_typestack_t *stack, jl_datatype_t *dt) JL_NOTSAFEPOINT
+{
+    int found = 0;
+    arraylist_t vars;
+    arraylist_new(&vars, 0);
+    for (; stack != NULL && !found; stack = stack->prev) {
+        jl_datatype_t *tt = stack->tt;
+        if (tt != NULL && !tt->hasfreetypevars)
+            break;
+        if (tt == NULL || tt->name != dt->name)
+            continue;
+        if (vars.len == 0)
+            distinct_free_typevars_walk((jl_value_t*)dt, 0, NULL, &vars);
+        found = types_equiv_renamed((jl_value_t*)dt, &vars, (jl_value_t*)tt);
+    }
+    arraylist_free(&vars);
+    return found;
+}
+
 // Finish `ndt`, which has its name, parameters and memoized flags and sits on
 // top of `stack`: look the key up once more under `typecache_lock` (it was
 // taken for a cacheable, non-deferred type), then compute the layout, the
@@ -4120,6 +4182,12 @@ static jl_value_t *inst_datatype_complete(jl_datatype_t *ndt, jl_typestack_t *st
         // here without `check`. Their supertype is seldom needed, and making it looks up the
         // types in it by comparing, which may rename again, without end. So leave it unset:
         // `jl_datatype_compute_super` fills it in on demand.
+    }
+    else if (!super_pending && !cacheable && renamed_type_on_stack(stack->prev, ndt)) {
+        // The supertype of `W{A,B}` in `abstract type W{A,B} <: Ref{W{B}} end` contains
+        // `W{B,C}`, that of `W{B,C}` contains `W{C,D}`, and so on, each with another
+        // typevar. This would not end, and only repeats what is on the stack already, so
+        // leave it unset, too.
     }
     else if (!super_pending) {
         if (super_cycle_on_stack(stack->prev, tn, (jl_value_t*)jl_atomic_load_relaxed(&primarydt->super)) &&
@@ -4334,6 +4402,18 @@ static jl_value_t *inst_tuple_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_
     return t;
 }
 
+// Would the variable of `ua` capture one that is free in the values which `env` puts into its
+// body? `S{B}` in the definition of `S{A,B}` puts `B` for `A` into `S{A,B} where B`, whose
+// own `B` is the same variable.
+static int unionall_captures(jl_unionall_t *ua, jl_typeenv_t *env) JL_NOTSAFEPOINT
+{
+    for (; env != NULL; env = env->prev) {
+        if (env->var != ua->var && jl_has_typevar(env->val, ua->var) && jl_has_typevar(ua->body, env->var))
+            return 1;
+    }
+    return 0;
+}
+
 // Whether `env` replaces a member of the union `t`, or `t` itself, by a value that isn't a type
 static int has_value_member(jl_value_t *t, jl_typeenv_t *env) JL_NOTSAFEPOINT
 {
@@ -4419,7 +4499,7 @@ static jl_value_t *inst_type_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_t
             t = NULL;
         }
         else {
-            if (lb == ua->var->lb && var == ua->var->ub)
+            if (lb == ua->var->lb && var == ua->var->ub && !unionall_captures(ua, env))
                 var = (jl_value_t*)ua->var;
             // If the upper bound was invalid, `Union{}` itself takes the place of the variable, and the
             // `where` is dropped below. But an unused `where` is kept there, so it needs a variable.
@@ -4836,6 +4916,11 @@ JL_DLLEXPORT jl_datatype_t *jl_datatype_compute_super(jl_datatype_t *ndt JL_PROP
             JL_UNLOCK(&typecache_lock);
             return NULL;
         }
+    }
+    // the same for a type with free typevars, which comes back with other ones
+    if (ndt->hasfreetypevars && renamed_type_on_stack(stack, ndt)) {
+        JL_UNLOCK(&typecache_lock);
+        return NULL;
     }
     // `ndt` is lent with the stack, or the check above never sees it: a cache
     // lookup made for this declaration asks subtyping for this very supertype,
