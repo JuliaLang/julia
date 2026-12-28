@@ -11200,6 +11200,9 @@ static jl_llvm_functions_t
     DenseMap<size_t, BasicBlock*> come_from_bb;
     int cursor = 0;
     int current_label = 0;
+    // To count lines for code coverage: the statements that may run before each branch target
+    const bool count_lines = coverage_mode != JL_LOG_NONE && jl_options.code_coverage_mode != JL_COVERAGE_MODE_HIT;
+    DenseMap<size_t, SmallVector<size_t, 2>> branches_to;
     auto find_next_stmt = [&] (int seq_next) {
         // new style ir is always in dominance order, but frontend IR might not be
         // `seq_next` is the next statement we want to emit
@@ -11229,6 +11232,33 @@ static jl_llvm_functions_t
             if (!getTerminatorOrNull(nextbb->second)) {
                 // New BB
                 ctx.builder.SetInsertPoint(nextbb->second);
+                // Coverage visits a line if the statement before it is on another one. At the
+                // start of a block that is the branch to it, not the last statement emitted.
+                // There may be several, so if only hits are recorded, always visit the line.
+                // To count, take the branch that has the least in common with the block: it
+                // is better to count a line twice than to miss one that ran.
+                if (count_lines && update_lineinfo(item + 1)) {
+                    SmallVector<DebugLineTable, 0> target(new_lineinfo), least;
+                    size_t least_common = SIZE_MAX;
+                    for (size_t pc : branches_to[item + 1]) {
+                        while (pc > 0 && !update_lineinfo(pc))
+                            pc--;
+                        if (pc == 0) // the entry of the function
+                            new_lineinfo.assign(1, topinfo);
+                        size_t common = 0;
+                        while (common < target.size() && common < new_lineinfo.size() &&
+                               target[common].sameframe(new_lineinfo[common]))
+                            common++;
+                        if (common < least_common) {
+                            least_common = common;
+                            least = new_lineinfo;
+                        }
+                    }
+                    new_lineinfo = least;
+                }
+                else if (coverage_mode != JL_LOG_NONE) {
+                    new_lineinfo.clear();
+                }
                 cursor = item;
                 current_label = item;
                 // `Expr(:loopinfo)` only applies to the jump at the end of its own BB
@@ -11352,6 +11382,20 @@ static jl_llvm_functions_t
         BasicBlock *bb = BasicBlock::Create(ctx.builder.getContext(),
             "L" + std::to_string(label), f);
         BB[label] = bb;
+    }
+    if (count_lines) {
+        if (BB.count(1)) // a loop can start at the first statement
+            branches_to[1].push_back(0);
+        for (size_t i = 0; i < stmtslen; i++) {
+            jl_value_t *stmt = jl_array_ptr_ref(stmts, i);
+            size_t label = jl_is_gotonode(stmt) ? jl_gotonode_label(stmt) :
+                           jl_is_gotoifnot(stmt) ? jl_gotoifnot_label(stmt) :
+                           jl_is_enternode(stmt) ? jl_enternode_catch_dest(stmt) : 0;
+            if (label != 0)
+                branches_to[label].push_back(i + 1);
+            if (!jl_is_gotonode(stmt) && !jl_is_returnnode(stmt) && BB.count(i + 2))
+                branches_to[i + 2].push_back(i + 1);
+        }
     }
 
     new_lineinfo.push_back(topinfo);
