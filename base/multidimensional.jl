@@ -1021,7 +1021,18 @@ getindex(t::Tuple,  i::CartesianIndex{1}) = getindex(t, i.I[1])
 
 @inline function _getindex(l::IndexStyle, A::AbstractArray, I::Union{Real, AbstractArray}...)
     @boundscheck checkbounds(A, I...)
-    return _unsafe_getindex(l, _maybe_reshape(l, A, I...), I...)
+    A′ = _maybe_first_dim(A, I...)
+    return _unsafe_getindex(l, _maybe_reshape(l, A′, I...), I...)
+end
+# An array of `CartesianIndex{1}` is an index into the first dimension, and so is an index beside an
+# array of `CartesianIndex{0}`: that is how their bounds are checked. But the access to an element
+# takes it as a linear index, which is not the same if the first axis does not start at 1. In that
+# case, index into the vector along the first dimension. The omitted dimensions have length 1.
+@inline function _maybe_first_dim(A::AbstractArray, I...)
+    index_ndims(I...) isa Tuple{Any} || return A
+    length(I) == 1 && !(I[1] isa AbstractArray{CartesianIndex{1}}) && return A # linear index
+    ndims(A) > 1 && !(axes1(A) isa AbstractOneTo) || return A
+    return SubArray(A, (Slice(axes1(A)), map(first, tail(axes(A)))...))
 end
 # But we can speed up IndexCartesian arrays by reshaping them to the appropriate dimensionality:
 _maybe_reshape(::IndexLinear, A::AbstractArray, I...) = A
@@ -1073,7 +1084,8 @@ end
 function _setindex!(l::IndexStyle, A::AbstractArray, x, I::Union{Real, AbstractArray}...)
     @inline
     @boundscheck checkbounds(A, I...)
-    _unsafe_setindex!(l, _maybe_reshape(l, A, I...), x, I...)
+    A′ = _maybe_first_dim(A, I...)
+    _unsafe_setindex!(l, _maybe_reshape(l, A′, I...), x, I...)
     A
 end
 
