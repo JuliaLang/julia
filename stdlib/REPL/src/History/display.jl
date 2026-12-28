@@ -505,10 +505,10 @@ Tabs are expanded to spaces, since terminals give them a width that `textwidth` 
 function highlightcand(cand::HistEntry)
     content = replace(cand.content, '\t' => "    ")
     if cand.mode === :julia
-        highlight(content)
-    else
-        S"$content"
+        highlighted = try_highlight(() -> highlight(content))
+        isnothing(highlighted) || return highlighted
     end
+    S"$content"
 end
 
 """

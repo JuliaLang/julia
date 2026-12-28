@@ -10,7 +10,55 @@ using JuliaSyntaxHighlighting
 import Base: AnnotatedString, annotate!, annotations, JuliaSyntax
 
 export StylingPass, StylingContext, SyntaxHighlightPass, RegionHighlightPass,
-       EnclosingParenHighlightPass, apply_styling_passes, merge_annotations
+       EnclosingParenHighlightPass, apply_styling_passes, merge_annotations,
+       try_highlight, report_highlighting_error
+
+# Set by the first error in highlighting, which turns off all highlighting in this session.
+highlighting_failed::Bool = false
+# That error and its backtrace, until it is reported.
+highlighting_error::Any = nothing
+
+function __init__()
+    # Don't inherit a failure from precompilation
+    global highlighting_failed = false
+    global highlighting_error = nothing
+end
+
+"""
+    try_highlight(f)
+
+Return `f()`, or `nothing` if it throws or if highlighting failed before.
+
+Highlighting runs while the user is typing, so an error in it must not get in the way.
+The caller should show the text without highlighting instead, and call
+[`report_highlighting_error`](@ref) once the terminal is ready for a message.
+"""
+function try_highlight(f::Function)
+    highlighting_failed && return nothing
+    try
+        return f()
+    catch e
+        e isa InterruptException && rethrow()
+        global highlighting_failed = true
+        global highlighting_error = (e, catch_backtrace())
+        return nothing
+    end
+end
+
+"""
+    report_highlighting_error(prepare = Returns(nothing))
+
+Log the error that turned off highlighting, unless there is none or it was logged before.
+`prepare` is called first if there is something to log.
+"""
+function report_highlighting_error(prepare::Function = Returns(nothing))
+    err = highlighting_error
+    err === nothing && return nothing
+    global highlighting_error = nothing
+    prepare()
+    @error "Error while highlighting code. Highlighting is now off for the rest of this session." exception=err
+    return nothing
+end
 
 # Context information passed to all styling passes
 struct StylingContext
@@ -57,12 +105,7 @@ end
 struct SyntaxHighlightPass <: StylingPass end
 
 function (::SyntaxHighlightPass)(input::String, ast, ::StylingContext)
-    try
-        return JuliaSyntaxHighlighting.highlight(input, ast)
-    catch e
-        @error "Error in SyntaxHighlightPass" exception=(e, catch_backtrace()) maxlog=1
-        return AnnotatedString(input)
-    end
+    return JuliaSyntaxHighlighting.highlight(input, ast)
 end
 
 # Applies inverse video styling to the selected region
@@ -95,15 +138,11 @@ function (pass::EnclosingParenHighlightPass)(input::String, ast, context::Stylin
         return result
     end
 
-    try
-        paren_pairs = find_enclosing_parens(input, ast, context.cursor_pos)
+    paren_pairs = find_enclosing_parens(input, ast, context.cursor_pos)
 
-        for (open_pos, close_pos) in paren_pairs
-            annotate!(result, open_pos:open_pos, :face, pass.face)
-            annotate!(result, close_pos:close_pos, :face, pass.face)
-        end
-    catch e
-        @error "Error in EnclosingParenHighlightPass" exception=(e, catch_backtrace()) maxlog=1
+    for (open_pos, close_pos) in paren_pairs
+        annotate!(result, open_pos:open_pos, :face, pass.face)
+        annotate!(result, close_pos:close_pos, :face, pass.face)
     end
 
     return result

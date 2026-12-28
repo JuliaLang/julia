@@ -3,6 +3,7 @@
 module History
 
 using ..REPL: REPL
+using ..REPL.StylingPasses: try_highlight, report_highlighting_error
 
 using StyledStrings: @styled_str as @S_str, Face, addface!, face!, annotations, AnnotatedIOBuffer, AnnotatedString, AnnotatedChar
 using JuliaSyntaxHighlighting: highlight

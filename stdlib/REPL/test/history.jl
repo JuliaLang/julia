@@ -532,6 +532,16 @@ end
         for mode in (:julia, :shell)
             @test '\t' ∉ String(highlightcand(HistEntry(mode, now(UTC), "a\tb", 1)))
         end
+        # Nothing is highlighted once highlighting has failed (#63106)
+        cand = HistEntry(:julia, now(UTC), "function", 1)
+        @test !isempty(Base.annotations(highlightcand(cand)))
+        REPL.StylingPasses.highlighting_failed = true
+        try
+            @test highlightcand(cand) == "function"
+            @test isempty(Base.annotations(highlightcand(cand)))
+        finally
+            REPL.StylingPasses.highlighting_failed = false
+        end
         # Every boxed line must exactly fill the box
         for content in (" "^200 * "\nx", "x\n" * " "^100 * "\n" * "y"^100, "x\n" * " "^100 * "y")
             io = IOBuffer()
