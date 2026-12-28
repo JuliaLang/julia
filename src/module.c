@@ -955,7 +955,7 @@ void check_safe_newbinding(jl_module_t *m, jl_sym_t *var)
     }
 }
 
-static jl_module_t *jl_binding_dbgmodule(jl_binding_t *b) JL_CANSAFEPOINT JL_GLOBALLY_ROOTED;
+static jl_module_t *jl_binding_dbgmodule(jl_binding_t *b, jl_sym_t **name) JL_CANSAFEPOINT JL_GLOBALLY_ROOTED;
 
 // Raise the error for a write to a binding that is not a writable global.
 static void JL_NORETURN jl_binding_not_writable_error(jl_binding_t *b, jl_module_t *m, jl_sym_t *s, enum jl_partition_kind kind) JL_CANSAFEPOINT
@@ -973,13 +973,14 @@ static void JL_NORETURN jl_binding_not_writable_error(jl_binding_t *b, jl_module
                     jl_symbol_name(m->name), jl_symbol_name(s));
     }
     else {
-        jl_module_t *from = jl_binding_dbgmodule(b);
+        jl_sym_t *from_name;
+        jl_module_t *from = jl_binding_dbgmodule(b, &from_name);
         if (from == m || !from)
             jl_errorf("cannot assign a value to imported variable %s.%s",
                       jl_symbol_name(m->name), jl_symbol_name(s));
         else
             jl_errorf("cannot assign a value to imported variable %s.%s from module %s",
-                      jl_symbol_name(from->name), jl_symbol_name(s), jl_symbol_name(m->name));
+                      jl_symbol_name(from->name), jl_symbol_name(from_name), jl_symbol_name(m->name));
     }
 }
 
@@ -1240,12 +1241,16 @@ JL_DLLEXPORT jl_value_t *jl_bpart_get_restriction_value(jl_binding_partition_t *
 
 // for error message printing: look up the module that exported a binding to m as var
 // this might not be the same as the owner of the binding, since the binding itself may itself have been imported from elsewhere
-static jl_module_t *jl_binding_dbgmodule(jl_binding_t *b)
+// `*name` is set to the name in that module, which is different from var after `using A: x as var`
+static jl_module_t *jl_binding_dbgmodule(jl_binding_t *b, jl_sym_t **name)
 {
+    *name = b->globalref->name;
     jl_binding_partition_t *bpart = jl_get_binding_partition(b, jl_current_task->world_age);
     enum jl_partition_kind kind = jl_binding_kind(bpart);
     if (jl_bkind_is_some_binding_import(kind) || jl_bkind_is_some_cyclic_import(kind)) {
-        return ((jl_binding_t*)bpart->restriction)->globalref->mod;
+        jl_globalref_t *gr = ((jl_binding_t*)bpart->restriction)->globalref;
+        *name = gr->name;
+        return gr->mod;
     }
     if (kind == PARTITION_KIND_IMPLICIT_CONST) {
         struct implicit_search_resolution resolution = jl_resolve_implicit_import(b, NULL, jl_current_task->world_age, 1);
@@ -1283,14 +1288,17 @@ static void print_module_path(JL_STREAM *s, jl_module_t *m) JL_CANSAFEPOINT
     jl_static_show_symbol(s, m->name);
 }
 
-static NOINLINE void print_constructor_admonition(jl_binding_t *b, jl_module_t *from, int is_implicit) JL_CANSAFEPOINT
+// `from` and `from_name` are what `jl_binding_dbgmodule` returned for `b`
+static NOINLINE void print_constructor_admonition(jl_binding_t *b, jl_module_t *from, jl_sym_t *from_name, int is_implicit) JL_CANSAFEPOINT
 {
     // People copy the code in the hints, so it must be valid also for an operator or a nested module
-    ios_t name, path, qualifier;
+    ios_t name, source_name, path, qualifier;
     ios_mem(&name, 0);
+    ios_mem(&source_name, 0);
     ios_mem(&path, 0);
     ios_mem(&qualifier, 0);
     jl_static_show_symbol((JL_STREAM*)&name, b->globalref->name);
+    jl_static_show_symbol((JL_STREAM*)&source_name, from_name);
     if (from) {
         print_module_path((JL_STREAM*)&path, from);
         // `using A.B` makes `B` available, but not `A`. `using A.B: T` makes neither available.
@@ -1304,6 +1312,7 @@ static NOINLINE void print_constructor_admonition(jl_binding_t *b, jl_module_t *
         ios_puts(jl_module_debug_name(from), &qualifier);
     }
     ios_putc('\0', &name);
+    ios_putc('\0', &source_name);
     ios_putc('\0', &path);
     ios_putc('\0', &qualifier);
     jl_printf(JL_STDERR, "WARNING: Constructor for type \"%s\" was extended in `%s` without explicit qualification or import.\n",
@@ -1311,14 +1320,16 @@ static NOINLINE void print_constructor_admonition(jl_binding_t *b, jl_module_t *
     int line = jl_atomic_load_relaxed(&jl_lineno);
     if (line > 0)
         jl_printf(JL_STDERR, "  likely near %s:%d\n", jl_atomic_load_relaxed(&jl_filename), line);
+    int renamed = from_name != b->globalref->name;
     jl_printf(JL_STDERR, "  NOTE: Assumed \"%s\" refers to `%s.%s`. This behavior is deprecated and may differ in future versions.\n"
                          "  NOTE: This behavior may have differed in Julia versions prior to 1.12.\n"
                          "  Hint: If you intended to create a new generic function of the same name, use `function %s end`.\n"
-                         "  Hint: To silence the warning, qualify `%s` as `%s.%s` in the method signature or explicitly `import %s: %s`.\n",
-        jl_symbol_name(b->globalref->name), path.buf, name.buf,
-        name.buf, name.buf, qualifier.buf, name.buf,
-        path.buf, name.buf);
+                         "  Hint: To silence the warning, qualify `%s` as `%s.%s` in the method signature or explicitly `import %s: %s%s%s`.\n",
+        jl_symbol_name(b->globalref->name), path.buf, source_name.buf,
+        name.buf, name.buf, qualifier.buf, source_name.buf,
+        path.buf, source_name.buf, renamed ? " as " : "", renamed ? name.buf : "");
     ios_close(&name);
+    ios_close(&source_name);
     ios_close(&path);
     ios_close(&qualifier);
 }
@@ -1349,10 +1360,11 @@ JL_DLLEXPORT jl_value_t *jl_get_existing_strong_gf(jl_binding_t *b, size_t new_w
         }
         if (jl_binding_kind(bpart) == PARTITION_KIND_GLOBAL)
             jl_nonconst_function_name_error(b, ownerb);
-        jl_module_t *from = jl_binding_dbgmodule(b);
+        jl_sym_t *from_name;
+        jl_module_t *from = jl_binding_dbgmodule(b, &from_name);
         assert(from); // Can only be NULL if implicit, which we excluded above
         jl_errorf("invalid method definition in %s: imported function %s.%s does not exist",
-                    jl_module_debug_name(b->globalref->mod), jl_module_debug_name(from), jl_symbol_name(b->globalref->name));
+                    jl_module_debug_name(b->globalref->mod), jl_module_debug_name(from), jl_symbol_name(from_name));
     }
     int istype = f && jl_is_type(f);
     if (!istype) {
@@ -1363,22 +1375,24 @@ JL_DLLEXPORT jl_value_t *jl_get_existing_strong_gf(jl_binding_t *b, size_t new_w
         else if (kind != PARTITION_KIND_IMPORTED) {
             // TODO: we might want to require explicitly importing types to add constructors
             //       or we might want to drop this error entirely
-            jl_module_t *from = jl_binding_dbgmodule(b);
+            jl_sym_t *from_name;
+            jl_module_t *from = jl_binding_dbgmodule(b, &from_name);
             assert(from); // Can only be NULL if implicit, which we excluded above
             jl_errorf("invalid method definition in %s: function %s.%s must be explicitly imported to be extended",
-                        jl_module_debug_name(b->globalref->mod), jl_module_debug_name(from), jl_symbol_name(b->globalref->name));
+                        jl_module_debug_name(b->globalref->mod), jl_module_debug_name(from), jl_symbol_name(from_name));
         }
     }
     else if (kind != PARTITION_KIND_IMPORTED) {
         int should_error = strcmp(jl_symbol_name(b->globalref->name), "=>") == 0;
-        jl_module_t *from = jl_binding_dbgmodule(b);
+        jl_sym_t *from_name;
+        jl_module_t *from = jl_binding_dbgmodule(b, &from_name);
         if (should_error) {
             jl_errorf("invalid method definition in %s: function %s.%s must be explicitly imported to be extended",
-                        jl_module_debug_name(b->globalref->mod), jl_module_debug_name(from), jl_symbol_name(b->globalref->name));
+                        jl_module_debug_name(b->globalref->mod), jl_module_debug_name(from), jl_symbol_name(from_name));
         }
         else if (!(jl_atomic_fetch_or_relaxed(&b->flags, BINDING_FLAG_DID_PRINT_IMPLICIT_IMPORT_ADMONITION) &
                                               BINDING_FLAG_DID_PRINT_IMPLICIT_IMPORT_ADMONITION)) {
-            print_constructor_admonition(b, from, jl_bkind_is_some_implicit(kind));
+            print_constructor_admonition(b, from, from_name, jl_bkind_is_some_implicit(kind));
         }
     }
     return f;
