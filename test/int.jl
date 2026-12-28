@@ -54,6 +54,34 @@ using Random
         end
     end
 end
+
+# issue #24437: a `Signed` type needs no more than `-x` and `<` for flipsign, copysign and abs
+struct MyInt24437 <: Signed
+    x::Int
+    MyInt24437(x::Int) = new(x)
+end
+Base.:-(a::MyInt24437) = MyInt24437(-a.x)
+Base.:<(a::MyInt24437, b::MyInt24437) = a.x < b.x
+Base.promote_rule(::Type{MyInt24437}, ::Type{Int}) = MyInt24437
+@testset "flipsign/copysign/abs for a new Signed type" begin
+    for x in (3, -3)
+        a = MyInt24437(x)
+        @test abs(a) === MyInt24437(3)
+        for y in (4, -4, Int8(-4), 0x04, true, big(4), big(-4), 1//2, -1//2, -pi,
+                  Float16(-4), -4.0f0, 4.0, -0.0, big(-4.0))
+            @test flipsign(a, y) === MyInt24437(flipsign(x, y))
+            @test copysign(a, y) === MyInt24437(copysign(x, y))
+        end
+        for y in (4, -4)
+            b = MyInt24437(y)
+            @test flipsign(a, b) === MyInt24437(flipsign(x, y))
+            @test copysign(a, b) === MyInt24437(copysign(x, y))
+            @test flipsign(x, b) === flipsign(x, y)
+            @test copysign(x, b) === copysign(x, y)
+        end
+    end
+end
+
 @testset "signed and unsigned" begin
     @test signed(3) === 3
     @test signed(UInt(3)) === 3
