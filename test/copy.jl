@@ -141,6 +141,24 @@ struct Nullable14027{T}
 end
 @test !deepcopy(Nullable14027{Array}()).hasvalue
 
+@testset "deepcopy of AtomicMemory" begin
+    v = [1]
+    mem = AtomicMemory{Any}(undef, 4)
+    @atomic mem[1] = v
+    @atomic mem[2] = v
+    @atomic mem[3] = mem
+    c = deepcopy(mem)
+    @test c[1] == v && c[1] !== v
+    @test c[2] === c[1]
+    @test c[3] === c
+    @test !isassigned(c, 4)
+    mem = AtomicMemory{NTuple{4,Int}}(undef, 1) # the element has a lock
+    @atomic mem[1] = (1, 2, 3, 4)
+    c = deepcopy(mem)
+    @test c == mem && c !== mem
+    @test_throws ErrorException("deepcopy of OncePerThread not supported") deepcopy(OncePerThread(() -> 1))
+end
+
 @testset "issue #15250" begin
     a1 = Core.svec(1, 2, 3, [])
     a2 = Core.svec(1, 2, 3)
