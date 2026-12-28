@@ -10374,6 +10374,48 @@ let T = TypeVar(:T)
     @test Union{T, a} == Union{a, T} == Union{T, Int64, Vector}
 end
 
+# This transform must not make a variable diagonal in one component that is not
+# diagonal in the whole, because it occurs in invariant position in another one.
+let Pt = Union{Tuple{T,T}, Vector{T}} where T<:Real
+    f(::Nothing) = 1
+    f(::Union{Nothing, Pt}) = 2
+    f(::Any) = 3
+    @test (1, 2.0) isa Pt
+    @test (1, 2.0) isa Union{Nothing, Pt}
+    @test f((1, 1)) == f((1, 2.0)) == f([1]) == 2
+    @test f((1, "")) == f(Any[1]) == 3
+    @test Pt <: Union{Nothing, Pt} == Union{Pt, Nothing}
+    @test Union{Union{Nothing, Pt}, Missing} == Union{Nothing, Union{Missing, Pt}}
+    @test Union{Pt, Vector{Int}, Tuple{Int, Float64}} === Pt
+    @test Union{Nothing, Union{Tuple{Real, Real}, Vector{T}} where T<:Real} == Union{Nothing, Pt}
+end
+let V = Vector{T} where T<:Real
+    for (X, x) in Any[
+            (Union{Tuple{Vararg{T}}, Vector{T}} where T, (1, 2.0)),
+            (Union{Tuple{Tuple{T}, Union{T, Nothing}}, Type{T}} where T, ((1,), 2.0)),
+            # diagonal in a bound
+            (Union{S, Vector{T}} where {T, S<:Tuple{T, T}}, (1, 2.0)),
+            (Union{Tuple{T, S}, Vector{T}} where {T, S<:T}, (1, 2.0)),
+            # the invariant occurrence is in a bound
+            (Union{Tuple{T, T}, Set{S}} where {T, S<:Vector{T}}, (1, 2.0)),
+            # inside another `Union` and `where`
+            (Union{Vector{T}, Union{Tuple{S, S, T, T}, Vector{S}} where S} where T, (1, 2.0, 1, 2.0)),
+            ]
+        @test x isa X
+        @test x isa Union{Nothing, X}
+        @test x isa Union{X, Nothing}
+        @test X <: Union{Nothing, X}
+        # also as a parameter of another type
+        @test Tuple{typeof(x)} <: Tuple{Union{Nothing, X}}
+    end
+    # it still applies where it makes no difference
+    @test Union{Nothing, Union{T, Vector{T}} where T<:Real} === Union{Nothing, Real, V}
+    @test Union{Nothing, Union{Tuple{T, T}, Tuple{T}} where T} ===
+        Union{Nothing, Tuple{T} where T, Tuple{T, T} where T}
+    @test Union{Nothing, Union{Tuple{T, T, Vector{T}}, Vector{T}} where T<:Real} ===
+        Union{Nothing, V, Tuple{T, T, Vector{T}} where T<:Real}
+end
+
 # Vector/Memory with Type{Union{}} elements: the element layout aliases the
 # typeof(Union{}) singleton (cf. normalize_typeofbottom_layout_alias), so the
 # elements are stored inline with zero size and reads produce the value
