@@ -340,13 +340,15 @@ function sendfile(dst::File, src::File, src_offset::Int64, bytes::Int)
     check_open(dst)
     check_open(src)
     while true
-        nsent = min(typemax(Cssize_t), bytes) # biggest allowed chunk
-        result = ccall(:jl_fs_sendfile, Int32, (OS_HANDLE, OS_HANDLE, Int64, Csize_t),
-                       src.handle, dst.handle, src_offset, nsent)
-        uv_error("sendfile", result)
+        # libuv refuses to send more than this at once (`UV__IO_MAX_BYTES`)
+        nbytes = min(bytes, Int(0x7ffff000))
+        nsent = ccall(:jl_fs_sendfile, Int32, (OS_HANDLE, OS_HANDLE, Int64, Csize_t),
+                      src.handle, dst.handle, src_offset, nbytes)
+        uv_error("sendfile", nsent)
         bytes -= nsent
         src_offset += nsent
-        bytes <= 0 && break
+        # it can send fewer bytes than requested, but sends none only at the end of `src`
+        (bytes <= 0 || nsent == 0) && break
     end
     nothing
 end
