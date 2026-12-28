@@ -3089,27 +3089,21 @@ end
 findall(pred::Fix2{typeof(in)}, x::AbstractArray) = _findin(x, pred.x)
 findall(pred::Fix2{typeof(in)}, x::Tuple) = _findin(x, pred.x)
 
+# The values that are in bounds for the `i`th of `n` indices into `A`
+index_axis(A::AbstractArray, i::Int, n::Int) = n == 1 ? eachindex(IndexLinear(), A) : axes(A, i)
+
 # Copying subregions
-function indcopy(sz::Dims, I::Vector)
+function indcopy(A::AbstractArray, I::Union{Vector, GenericMemory})
     n = length(I)
-    s = sz[n]
-    for i = n+1:length(sz)
-        s *= sz[i]
-    end
-    dst = eltype(I)[_findin(I[i], i < n ? (1:sz[i]) : (1:s)) for i = 1:n]
-    src = eltype(I)[I[i][_findin(I[i], i < n ? (1:sz[i]) : (1:s))] for i = 1:n]
+    dst = eltype(I)[_findin(I[i], index_axis(A, i, n)) for i = 1:n]
+    src = eltype(I)[I[i][dst[i]] for i = 1:n]
     dst, src
 end
 
-function indcopy(sz::Dims, I::Tuple{Vararg{RangeIndex}})
+function indcopy(A::AbstractArray, I::Tuple{Vararg{RangeIndex}})
     n = length(I)
-    _s = sz[n]
-    for i = n+1:length(sz)
-        _s *= sz[i]
-    end
-    s = _s
-    dst::typeof(I) = ntuple(i-> _findin(I[i], i < n ? (1:sz[i]) : (1:s)), n)::typeof(I)
-    src::typeof(I) = ntuple(i-> I[i][_findin(I[i], i < n ? (1:sz[i]) : (1:s))], n)::typeof(I)
+    dst::typeof(I) = ntuple(i-> _findin(I[i], index_axis(A, i, n)), n)::typeof(I)
+    src::typeof(I) = ntuple(i-> I[i][dst[i]], n)::typeof(I)
     dst, src
 end
 

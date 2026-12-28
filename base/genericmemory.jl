@@ -401,18 +401,6 @@ function findall(pred::Fix2{typeof(in),<:Union{Memory{<:Real},Real}}, x::Memory{
     end
 end
 
-# Copying subregions
-function indcopy(sz::Dims, I::GenericMemory)
-    n = length(I)
-    s = sz[n]
-    for i = n+1:length(sz)
-        s *= sz[i]
-    end
-    dst = eltype(I)[_findin(I[i], i < n ? (1:sz[i]) : (1:s)) for i = 1:n]
-    src = eltype(I)[I[i][_findin(I[i], i < n ? (1:sz[i]) : (1:s))] for i = 1:n]
-    dst, src
-end
-
 # get, set(once), modify, swap and replace at index, atomically
 function getindex_atomic(mem::GenericMemory, order::Symbol, i::Int)
     @_propagate_inbounds_meta
