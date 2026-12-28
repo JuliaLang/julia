@@ -469,6 +469,11 @@ $(build_libdir)/libclang_rt.osx.a: $(build_prefix)/manifest/compilerrt
 	rm -rf $(build_libdir)/darwin
 install-compilerrt: $(build_libdir)/libclang_rt.osx.a
 install-llvm: install-compilerrt
+# it was moved, so the uninstaller does not find it by its name in the tarball
+uninstall-compilerrt: pre-uninstall-compilerrt
+pre-uninstall-compilerrt:
+	-rm -f $(build_libdir)/libclang_rt.osx.a
+.PHONY: pre-uninstall-compilerrt
 endif
 
 endif # USE_BINARYBUILDER_LLVM
