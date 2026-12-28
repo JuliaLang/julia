@@ -2797,6 +2797,23 @@ end
     @test range(1.0, step = big(1.0), length=10) == big(1.0):1:10
 end
 
+@testset "ranges from an irrational constant to itself" begin
+    for (x, y) in ((π, ℯ), (ℯ, π))
+        f = Float64(x)
+        @test @inferred(x:x) === f:1.0:f
+        @test @inferred(x:1:x) === f:1.0:f
+        @test @inferred(x:-1:x) === f:-1.0:f
+        @test @inferred(x:0x01:x) === f:1.0:f
+        @test @inferred(x:1//2:x) === f:0.5:f
+        @test @inferred(x:y:x) === f:Float64(y):f
+        @test range(x, x) === range(x, x; step=1) === f:1.0:f
+        @test collect(x:1:x) == [f]
+        @test x:big(1):x == [big(x)]
+        @test x:x:x == [x]
+        @test_throws ArgumentError x:0:x
+    end
+end
+
 @testset "mod with ranges" begin
     for n in -10:10
         @test mod(n, 0:4) == mod(n, 5)
