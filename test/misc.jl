@@ -503,6 +503,14 @@ begin
     @test compiles[2] <= compiles[1]
 end
 
+# issue #54845: looking up a return type that is already inferred is not compile time
+let types = Any[Int, Float64]
+    lookup() = for _ in 1:1000; Base.promote_op(+, types...); end
+    lookup()
+    # try again in case another task compiled something in the meantime
+    @test any(_ -> iszero((@timed lookup()).compile_time), 1:10)
+end
+
 macro capture_stdout(ex)
     quote
         mktemp() do fname, f
