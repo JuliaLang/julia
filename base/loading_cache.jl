@@ -208,14 +208,14 @@ function built_against_other_sources(required_modules::Vector{Pair{PkgId,UInt128
         (origin === nothing || origin.path === nothing || origin.cachepath === nothing) && continue
         path = locate_package(dep)
         path === nothing || samefile(path, origin.path) || return true
-        loaded_build_sources_changed(origin.cachepath) && return true
+        loaded_build_sources_changed(origin.cachepath, origin.path) && return true
     end
     return false
 end
 
-function loaded_build_sources_changed(cachefile::String)
+function loaded_build_sources_changed(cachefile::String, entry_path::String)
     includes = try
-        parse_cache_header(cachefile)[2][1]
+        parse_cache_header(cachefile; entry_path)[2][1]
     catch e
         e isa InterruptException && rethrow()
         return true # can't tell, so keep the environment's build
