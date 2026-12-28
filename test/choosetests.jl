@@ -23,7 +23,7 @@ const TESTNAMES = [
         "errorshow", "sets", "goto", "llvmcall", "llvmcall2", "ryu",
         "some", "meta", "stacktraces", "docs", "gc",
         "misc", "threads", "stress", "binaryplatforms","stdlib_dependencies", "atexit",
-        "enums", "cmdlineargs", "int", "interpreter",
+        "enums", "cmdlineargs", "bugreport", "int", "interpreter",
         "checked", "bitset", "floatfuncs", "precompile", "precompile_distributed",
         "relocatedepot",
         "boundscheck", "error", "ambiguous", "cartesian", "osutils",
@@ -45,6 +45,7 @@ const INTERNET_REQUIRED_LIST = [
     "LibGit2",
     "Pkg",
     "TOML",
+    "bugreport", # installs BugReporting from the General registry
     "download",
 ]
 
