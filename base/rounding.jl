@@ -291,6 +291,21 @@ function _convert_rounding(::Type{T}, x::Real, r::RoundingMode{:FromZero}) where
         y < x ? nextfloat(y) : y
     end
 end
+function _convert_rounding(::Type{T}, x::Real, r::Union{RoundingMode{:NearestTiesUp},RoundingMode{:NearestTiesAway}}) where T<:AbstractFloat
+    y = _convert_rounding(T, x, RoundToZero)
+    y == x && return y
+    neg = x < 0.0
+    mid = _midpoint_from_zero(y, neg)
+    away = x == mid ? tie_breaker_rounds_away_from_zero(r, neg) : neg ? x < mid : x > mid
+    away ? (neg ? prevfloat(y) : nextfloat(y)) : y
+end
+
+# The exact midpoint between `y` and the next value away from zero, which is below `y` if
+# `neg`. It has one significant bit more than `y`. See mpfr.jl for `Float64` and `BigFloat`.
+function _midpoint_from_zero(y::AbstractFloat, neg::Bool)
+    half = widen(eps(y)) / 2
+    neg ? widen(y) - half : widen(y) + half
+end
 
 
 # Default definitions

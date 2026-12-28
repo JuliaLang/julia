@@ -330,6 +330,7 @@ include("cmem.jl")
 
 function nextfloat end
 function prevfloat end
+function eps end
 include("rounding.jl")
 include("float.jl")
 

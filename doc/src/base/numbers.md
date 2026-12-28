@@ -130,6 +130,7 @@ Base.nextfloat
 Base.prevfloat
 Base.isinteger
 Base.isreal
+Core.Float16(::Any)
 Core.Float32(::Any)
 Core.Float64(::Any)
 Base.Rounding.rounding
