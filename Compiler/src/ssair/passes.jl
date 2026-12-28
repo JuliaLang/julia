@@ -574,7 +574,8 @@ end
     lift_comparison!(cmp, compact::IncrementalCompact, idx::Int, stmt::Expr, 𝕃ₒ::AbstractLattice)
 
 Replaces `cmp(φ(x, y)::Union{X,Y}, constant)` by `φ(cmp(x, constant), cmp(y, constant))`,
-where `cmp(x, constant)` and `cmp(y, constant)` can be replaced with constant `Bool`eans.
+where `cmp(x, constant)` and `cmp(y, constant)` can be replaced with constant `Bool`eans,
+or by `isa` tests of the elements if `cmp` is `isa` and `x` or `y` is a call of `tuple`.
 It helps codegen avoid generating expensive code for `cmp` with `Union` types.
 In particular, this is supposed to improve the performance of the iteration protocol:
 ```julia
@@ -652,6 +653,7 @@ function lift_comparison_leaves!(@specialize(tfunc),
 
     # check if we can evaluate the comparison for each one of the leaves
     lifted_leaves = nothing
+    tuple_leaves = nothing # leaves to compare by element: the leaf, the `tuple` call, the comparisons
     for i = 1:length(leaves)
         leaf = leaves[i]
         result = tfunc(𝕃ₒ, argextype(leaf, compact), cmp)
@@ -661,7 +663,37 @@ function lift_comparison_leaves!(@specialize(tfunc),
             end
             lifted_leaves[leaf] = LiftedValue(result.val)
         else
-            return # TODO In some cases it might be profitable to hoist the comparison here
+            # TODO In some cases it might be profitable to hoist other comparisons here
+            tfunc === isa_tfunc || return
+            # The replacement of a `Core.ifelse` is inserted after it, which goes wrong at the end of
+            # a dead block (#66046)
+            all(ssa::AnySSAValue->isa(compact[ssa][:stmt], PhiNode), visited_philikes) || return
+            split = split_tuple_isa(compact, leaf, cmp, 𝕃ₒ)
+            split === nothing && return
+            call, element_isas = split
+            if tuple_leaves === nothing
+                tuple_leaves = Tuple{Any,AnySSAValue,Vector{Expr}}[]
+            end
+            push!(tuple_leaves, (leaf, call, element_isas))
+        end
+    end
+    if tuple_leaves !== nothing
+        if lifted_leaves === nothing
+            lifted_leaves = LiftedLeaves()
+        end
+        for (leaf, call, element_isas) in tuple_leaves
+            haskey(lifted_leaves, leaf) && continue
+            result = nothing
+            for element_isa in element_isas
+                ssa = insert_node!(compact, call, NewInstruction(element_isa, Bool))
+                if result === nothing
+                    result = ssa
+                else
+                    and_expr = Expr(:call, GlobalRef(Core.Intrinsics, :and_int), result, ssa)
+                    result = insert_node!(compact, call, NewInstruction(and_expr, Bool))
+                end
+            end
+            lifted_leaves[leaf] = LiftedValue(result)
         end
     end
 
@@ -678,6 +710,38 @@ function lift_comparison_leaves!(@specialize(tfunc),
     finish_phi_nest!(compact, nest, has_ifelse ? false : SKIP_TOKEN)
 
     compact[idx] = (lifted_val::LiftedValue).val
+end
+
+# If `leaf` is a call `tuple(x, y, ...)` and `cmp` the type `Tuple{X,Y,...}`, return the position
+# of the call and those of `isa(x, X)`, `isa(y, Y)`, ... that are not known to be `true`. They are
+# all `true` if and only if `isa(leaf, cmp)` is, but they do not need the tuple.
+function split_tuple_isa(compact::IncrementalCompact, @nospecialize(leaf), @nospecialize(cmp),
+                         𝕃ₒ::AbstractLattice)
+    isa(leaf, AnySSAValue) || return nothing
+    typ, isexact = instanceof_tfunc(cmp, true)
+    isexact && isa(typ, DataType) && typ.name === Tuple.name || return nothing
+    (isvatuple(typ) || has_free_typevars(typ)) && return nothing
+    def, leaf = walk_to_def(compact, leaf)
+    # `insert_node!` cannot insert before a statement that is itself new
+    isa(leaf, SSAValue) || (isa(leaf, OldSSAValue) && leaf.id <= length(compact.ir.stmts)) || return nothing
+    is_known_call(def, tuple, compact) || return nothing
+    args = (def::Expr).args
+    length(args) == 1 + length(typ.parameters) || return nothing
+    element_isas = Expr[]
+    for i = 1:length(typ.parameters)
+        elt, elt_typ = args[1 + i], typ.parameters[i]
+        # `(Int,)` is a `Tuple{DataType}` and not a `Tuple{Type{Int}}`, although `Int isa Type{Int}`
+        elt_typ === Any || isconcretetype(elt_typ) || !hasintersect(elt_typ, Type) || return nothing
+        if isa(leaf, OldSSAValue) && isa(elt, SSAValue)
+            elt = OldSSAValue(elt.id)
+        end
+        result = isa_tfunc(𝕃ₒ, argextype(elt, compact), Const(elt_typ))
+        result === Const(true) && continue
+        result === Bool || return nothing
+        push!(element_isas, Expr(:call, GlobalRef(Core, :isa), elt, elt_typ))
+    end
+    isempty(element_isas) && return nothing
+    return Pair{AnySSAValue,Vector{Expr}}(leaf, element_isas)
 end
 
 struct IfElseCall
