@@ -1007,6 +1007,20 @@ end
     end
 end
 
+@testset "UnionAll that binds the type variables of a wrapper in another order" begin
+    A, B = Pair.var, Pair.body.var
+    inner = UnionAll(A, Pair{A,B}) # `B` is free
+    swapped = UnionAll(B, inner)   # `B` is the first parameter
+    @test swapped{Int} == Pair{<:Any,Int}
+    for T in (swapped, UnionAll(B, Vector{inner}))
+        @test serialize_roundtrip(T) === T
+    end
+    # a free variable is read back as a new one, but the same one in the whole stream
+    for (B2, inner2) in (serialize_roundtrip((B, inner)), reverse(serialize_roundtrip((inner, B))))
+        @test UnionAll(B2, inner2) === swapped
+    end
+end
+
 @testset "UnionAll with free type variables" begin
     # the body of a type wrapper, with its outer variable left free
     @test serialize_roundtrip(Dict.body) === Dict.body
