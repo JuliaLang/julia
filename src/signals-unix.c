@@ -125,9 +125,9 @@ static int is_addr_on_sigstack(jl_ptls_t ptls, void *ptr) JL_NOTSAFEPOINT
             (char*)ptr <= (char*)ptls->signal_stack + (ptls->signal_stack_size ? ptls->signal_stack_size : sig_stack_size));
 }
 
-// Modify signal context `_ctx` so that `fptr` will execute when the signal returns
+// Modify signal context `_ctx` so that `fptr` will execute when the signal returns, on the stack below `rsp`
 // The function `fptr` itself must not return.
-JL_NO_ASAN static void jl_call_in_ctx(jl_ptls_t ptls, void (*fptr)(void) JL_CANSAFEPOINT, int sig, void *_ctx)
+JL_NO_ASAN static void jl_call_in_ctx(jl_ptls_t ptls, void (*fptr)(void) JL_CANSAFEPOINT, int sig, void *_ctx, uintptr_t rsp)
 {
     // Modifying the ucontext should work but there is concern that
     // sigreturn oriented programming mitigation can work against us
@@ -136,7 +136,6 @@ JL_NO_ASAN static void jl_call_in_ctx(jl_ptls_t ptls, void (*fptr)(void) JL_CANS
     // checks that the syscall is made in the signal handler and that
     // the ucontext address is valid. Hopefully the value of the ucontext
     // will not be part of the validation...
-    uintptr_t rsp = jl_get_rsp_from_ctx(_ctx);
     rsp = (rsp - 256) & ~(uintptr_t)15; // redzone and re-alignment
     assert(rsp % 16 == 0);
 #if defined(_OS_LINUX_) && defined(_CPU_X86_64_)
@@ -900,7 +899,12 @@ void usr2_handler(int sig, siginfo_t *info, void *ctx) JL_CANSAFEPOINT
         // switch to ptls->abandon_to. On refusal the requester observes the
         // verdict and withdraws; the current task continues untouched.
         if (jl_abandon_try_commit(ptls)) {
-            jl_call_in_ctx(ptls, jl_abandon_task_cb, sig, ctx);
+            // The stack of the task may be almost full, so use the signal stack, unless the interrupted code is
+            // on it already or this thread has none of ours (`is_addr_on_sigstack` is true for both).
+            uintptr_t rsp = jl_get_rsp_from_ctx(ctx);
+            if (!is_addr_on_sigstack(ptls, (void*)rsp))
+                rsp = (uintptr_t)ptls->signal_stack + (ptls->signal_stack_size ? ptls->signal_stack_size : sig_stack_size);
+            jl_call_in_ctx(ptls, jl_abandon_task_cb, sig, ctx, rsp);
         }
     }
     if (reqflags & (JL_SIGNAL_REQ_CANCEL | JL_SIGNAL_REQ_PREEMPT)) {
@@ -946,7 +950,10 @@ void usr2_handler(int sig, siginfo_t *info, void *ctx) JL_CANSAFEPOINT
     sig_atomic_t processing = -1;
     jl_atomic_cmpswap(&ptls->signal_request, &processing, 0);
     if (request == 3) {
-        jl_call_in_ctx(ct->ptls, jl_exit_thread0_cb, sig, ctx);
+        // The callback clears `ct->eh` itself, but it can overflow the stack before that. The interrupted
+        // code must not get this exception, since it could catch it and go on.
+        ct->eh = NULL;
+        jl_call_in_ctx(ct->ptls, jl_exit_thread0_cb, sig, ctx, jl_get_rsp_from_ctx(ctx));
     }
     errno = errno_save;
 }
@@ -1756,6 +1763,10 @@ void jl_install_default_signal_handlers(void)
     sigemptyset(&act.sa_mask);
     act.sa_sigaction = usr2_handler; // NOLINT(julia-first-decl-annotations)
     act.sa_flags = SA_SIGINFO | SA_RESTART;
+    // With rr, the frame of a second handler with SA_ONSTACK can overwrite that of the first, if the first
+    // is in a system call (rr-debugger/rr#3903).
+    if (!jl_running_under_rr(0))
+        act.sa_flags |= SA_ONSTACK;
     if (sigaction(SIGUSR2, &act, NULL) < 0) {
         jl_errorf("fatal error: sigaction: %s", strerror(errno));
     }

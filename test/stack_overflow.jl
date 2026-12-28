@@ -52,3 +52,19 @@ if !Sys.iswindows()
         """
     @test success(pipeline(`$(Base.julia_cmd()) -e $code`; stderr=devnull))
 end
+
+# The profiler sends a signal to a task that has no room for the signal frame on its stack. macOS and Windows
+# stop threads without a signal, and with rr, the signal is not handled on the signal stack.
+if (Sys.islinux() || Sys.isfreebsd()) && ccall(:jl_running_under_rr, Cint, (Cint,), 0) == 0
+    code = """
+        using Profile
+        function overflow()
+            for _ in 1:1000
+                ccall(:jl_cpu_pause, Cvoid, ())
+            end
+            Base.inferencebarrier(overflow)() + 1
+        end
+        @profile wait(schedule(Task(() -> for _ in 1:20; try overflow() catch end; end, 32 * 1024)))
+        """
+    @test success(pipeline(`$(Base.julia_cmd()) -e $code`; stderr=devnull))
+end
