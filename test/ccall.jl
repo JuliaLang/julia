@@ -751,6 +751,30 @@ end
 test_struct_big(Struct_Big)
 test_struct_big(Struct_BigI)
 
+# the type of the result is only computed at run time
+struct Struct_BigT{T}
+    x::Int
+    y::Int
+    z::Int8
+end
+@noinline test_big_unknown(a, ::Type{T}) where {T} =
+    ccall((:test_big, libccalltest), Struct_BigT{T}, (Struct_BigI,), a)
+@test test_big_unknown(Struct_BigI(424, -5, Int8('Z')), Type{Type{Int}}) ===
+    Struct_BigT{Type{Type{Int}}}(425, -7, 'Z' - 'A')
+
+# the same for a vector that needs more alignment than an object has; `pad` moves the stack slot
+struct Struct_SimdT{T}
+    v::NTuple{8,VecElement{Float32}}
+    n::Int
+end
+struct_simd() = Struct_SimdT{Int}(ntuple(i -> VecElement(Float32(i)), 8), 9)
+@noinline struct_simd_unknown(fptr, ::Type{T}, pad...) where {T} = ccall(fptr, Struct_SimdT{T}, ())
+let fptr = @cfunction(struct_simd, Struct_SimdT{Int}, ()), T = Type{Type{Int}}
+    @test all(0:3) do n
+        struct_simd_unknown(fptr, T, ntuple(identity, n)...) === Struct_SimdT{T}(struct_simd().v, 9)
+    end
+end
+
 let a, a2, x
     a = Struct_Big(424,-5,Int8('Z'))
     a2 = copy(a)

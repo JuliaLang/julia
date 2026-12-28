@@ -1399,7 +1399,8 @@ static Value *box_ccall_result(jl_codectx_t &ctx, Value *result, Value *runtime_
     return strct;
 }
 
-static jl_cgval_t mark_or_box_ccall_result(jl_codectx_t &ctx, Value *result, bool isboxed, jl_value_t *rt, jl_unionall_t *unionall, bool static_rt) JL_CANSAFEPOINT
+// `isslot` is whether `result` is the address of a stack slot with the value
+static jl_cgval_t mark_or_box_ccall_result(jl_codectx_t &ctx, Value *result, bool isboxed, jl_value_t *rt, jl_unionall_t *unionall, bool static_rt, bool isslot=false) JL_CANSAFEPOINT
 {
     if (!static_rt) {
         assert(!isboxed && jl_is_datatype(rt) && ctx.spvals_ptr && unionall);
@@ -1412,9 +1413,11 @@ static jl_cgval_t mark_or_box_ccall_result(jl_codectx_t &ctx, Value *result, boo
             error_unless(ctx, ctx.builder.CreateICmpEQ(npointers, ConstantInt::get(npointers->getType(), 0)),
                          "ccall: return type struct fields cannot contain a reference");
         }
-        Value *strct = box_ccall_result(ctx, result, runtime_dt, rt);
+        Value *strct = isslot ? emit_new_bits(ctx, runtime_dt, result) : box_ccall_result(ctx, result, runtime_dt, rt);
         return mark_julia_type(ctx, strct, true, rt); // TODO: jl_rewrap_unionall(rt, unionall)
     }
+    if (isslot)
+        return mark_julia_slot(result, rt, NULL, ctx.alias().stack);
     return mark_julia_type(ctx, result, isboxed, rt);
 }
 
@@ -2479,7 +2482,8 @@ jl_cgval_t function_sig_t::emit_a_ccall(
     bool sretboxed = false;
     if (sret) {
         assert(!retboxed && jl_is_datatype(rt) && "sret return type invalid");
-        if (jl_is_pointerfree(rt)) {
+        if (!static_rt || jl_is_pointerfree(rt)) {
+            // if not `static_rt`, this is copied to a box of the actual type below
             result = emit_static_alloca(ctx, lrt, Align(julia_alignment(rt)));
             setName(ctx.emission_context, result, "ccall_sret");
             sretty = lrt;
@@ -2704,8 +2708,8 @@ jl_cgval_t function_sig_t::emit_a_ccall(
             // something alloca'd above is SSA. A primitive is reloaded instead,
             // keeping only its value bits: a C function returning `_BitInt(N)`
             // leaves the bits above N unspecified.
-            if (static_rt && !jl_is_primitivetype(rt))
-                return mark_julia_slot(result, rt, NULL, ctx.alias().stack);
+            if (!jl_is_primitivetype(rt))
+                return mark_or_box_ccall_result(ctx, result, jlretboxed, rt, unionall_env, static_rt, /*isslot*/true);
             ++SRetCCalls;
             result = ctx.builder.CreateLoad(zext_struct_type(sretty), result);
             setName(ctx.emission_context, result, "returned");
