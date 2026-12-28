@@ -388,8 +388,8 @@ function checkfor_mv_cp_cptree(src::AbstractString, dst::AbstractString, txt::Ab
         # Check for issue when: (src == dst) or when one is a link to the other
         # https://github.com/JuliaLang/julia/pull/11172#issuecomment-100391076
         if Base.samefile(src, dst)
-            abs_src = islink(src) ? abspath(readlink(src)) : abspath(src)
-            abs_dst = islink(dst) ? abspath(readlink(dst)) : abspath(dst)
+            abs_src = _resolved_path(src, false)
+            abs_dst = _resolved_path(dst, false)
             throw(ArgumentError(string("'src' and 'dst' refer to the same file/dir. ",
                                        "This is not supported.\n  ",
                                        "`src` refers to: $(abs_src)\n  ",
@@ -530,8 +530,8 @@ end
 function _mv_replace(src::AbstractString, dst::AbstractString)
     # This check is copied from checkfor_mv_cp_cptree
     if ispath(dst) && Base.samefile(src, dst)
-        abs_src = islink(src) ? abspath(readlink(src)) : abspath(src)
-        abs_dst = islink(dst) ? abspath(readlink(dst)) : abspath(dst)
+        abs_src = _resolved_path(src, false)
+        abs_dst = _resolved_path(dst, false)
         throw(ArgumentError(string("'src' and 'dst' refer to the same file/dir. ",
                                    "This is not supported.\n  ",
                                    "`src` refers to: $(abs_src)\n  ",
