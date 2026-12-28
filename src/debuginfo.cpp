@@ -469,7 +469,8 @@ void JITDebugInfoRegistry::registerJITObject(
                 ObjectCopy,
                 (size_t)SectionSize,
                 SectionAddr - SectionLoadAddr,
-                Section->getIndex()
+                Section->getIndex(),
+                {}
                 }});
         });
     }
@@ -1330,6 +1331,40 @@ int jl_DI_for_fptr(uint64_t fptr, uint64_t *symsize, uint64_t *slide,
     return found;
 }
 
+// Find the name of the function that contains `pointer` in the symbol table of its JIT object.
+// *name is not changed if there is none.
+static void get_jit_function_name(size_t pointer, char **name) JL_NOTSAFEPOINT
+{
+    if (!jl_lock_profile_wr())
+        return;
+    auto &objmap = getJITDebugRegistry().getObjectMap();
+    auto fit = objmap.lower_bound(pointer);
+    if (fit != objmap.end() && pointer < fit->first + fit->second.SectionSize) {
+        auto &info = fit->second;
+        auto *object = info.object->object.get(); // unpacked by jl_DI_for_fptr
+        if (object && info.symbols.empty()) {
+            object::SectionRef Section = *std::next(object->section_begin(), info.SectionIndex);
+            for (const object::SymbolRef &sym : object->symbols()) {
+                // Skip mapping symbols (such as `$x` on AArch64) and the like
+                if (!Section.containsSymbol(sym) || cantFail(sym.getType()) != object::SymbolRef::ST_Function)
+                    continue;
+                // The last symbol wins if several have the same address: in Mach-O objects for
+                // AArch64, LLVM first defines a symbol `ltmpN` for the start of the section.
+                info.symbols[cantFail(sym.getAddress())] = cantFail(sym.getName());
+            }
+        }
+        auto sym = info.symbols.lower_bound(pointer + info.slide);
+        if (sym != info.symbols.end()) {
+            StringRef nameref = sym->second;
+            if (object->isMachO())
+                nameref.consume_front("_"); // == DataLayout::getGlobalPrefix
+            if (!nameref.empty())
+                jl_copy_str(name, nameref.str().c_str());
+        }
+    }
+    jl_unlock_profile_wr();
+}
+
 // Set *name and *filename to either NULL or malloc'd string
 extern "C" JL_DLLEXPORT_CODEGEN int jl_getFunctionInfo_impl(jl_frame_t **frames_out, size_t pointer, int skipC, int noInline) JL_NOTSAFEPOINT
 {
@@ -1347,6 +1382,12 @@ extern "C" JL_DLLEXPORT_CODEGEN int jl_getFunctionInfo_impl(jl_frame_t **frames_
     if (jl_DI_for_fptr(pointer, &symsize, &slide, &Section, &context)) {
         frames[0].ci = getJITDebugRegistry().lookupCodeInstance(pointer);
         int nf = lookup_pointer(Section, context, frames_out, pointer, slide, true, noInline);
+        if (nf == 1 && !(*frames_out)[0].func_name) {
+            // There is no debug info for this code, for example because it is a jlcall wrapper.
+            // Use the name of its symbol then, as for code in an image.
+            get_jit_function_name(pointer, &(*frames_out)[0].func_name);
+            nf = lookup_pointer(object::SectionRef(), NULL, frames_out, pointer, slide, true, noInline);
+        }
         return nf;
     }
     return jl_getDylibFunctionInfo(frames_out, pointer, skipC, noInline);

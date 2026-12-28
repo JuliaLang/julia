@@ -123,17 +123,19 @@ private:
         ~LazyObjectInfo() JL_NOTSAFEPOINT = default;
     };
 
+    template<typename KeyT, typename ValT>
+    using rev_map = std::map<KeyT, ValT, std::greater<KeyT>>;
+
     struct SectionInfo {
         LazyObjectInfo *object;
         size_t SectionSize;
         uint64_t slide;
         uint64_t SectionIndex;
+        // names of the functions by address in the object, filled in on the first use
+        rev_map<uint64_t, llvm::StringRef> symbols;
         SectionInfo() = delete;
         ~SectionInfo() JL_NOTSAFEPOINT = default;
     };
-
-    template<typename KeyT, typename ValT>
-    using rev_map = std::map<KeyT, ValT, std::greater<KeyT>>;
 
     typedef rev_map<size_t, SectionInfo> objectmap_t;
     typedef rev_map<uint64_t, jl_object_file_entry_t> objfilemap_t;

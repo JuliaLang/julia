@@ -493,6 +493,23 @@ end
     end
 end
 
+# Code that the JIT compiled without debug info is shown with the name of its symbol. This is
+# the case for all code with -g0, and always for the `jfptr` wrapper through which
+# `invokelatest` calls `f` (#47934).
+@testset "names of code without debug info ($g)" for g in ("-g0", "-g1")
+    script = """
+        @noinline f(x) = (global bt = filter!(ip -> ip isa Ptr, backtrace()); x)
+        Base.invokelatest(f, 1)
+        foreach(ip -> ccall(:jl_gdblookup, Cvoid, (Ptr{Cvoid},), ip), bt)
+        print(stacktrace(bt)[1].func)
+        """
+    err = PipeBuffer()
+    cmd = `$(Base.julia_cmd()) $g --startup-file=no -e $script`
+    @test read(pipeline(cmd; stderr=err), String) == "f"
+    @test contains(read(err, String),
+                   r"^f at .*\njfptr_f_\d+ at \(unknown file\) \(unknown line\)\r?$"m)
+end
+
 # Recording backtraces while the JIT registers code used to deadlock on 32-bit
 # Windows, the only platform where this can deadlock; the timeout also catches severe
 # starvation of the JIT by the throwing threads. Runs in a child process, so that a hang
