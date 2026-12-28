@@ -1251,6 +1251,29 @@ f20872(::Val, ::Val) = false
 @test !Core._hasmethod(Tuple{})
 @test Base.method_instance(Tuple{}) === nothing
 
+# `method_instance` rejects types that the arguments of a call can't have: it would add an entry
+# for them to the dispatch cache, which a call that a more specific method covers would find
+method_instance_types(::Integer) = 1
+method_instance_types(::Int) = 2
+method_instance_types(::Vector) = 3
+method_instance_types(::Vector{Int}) = 4
+method_instance_types(::Any...) = 5
+method_instance_types(::Symbol...) = 6
+method_instance_types(::Type) = 7
+let f = method_instance_types
+    for tt in Any[Tuple{Integer}, Tuple{Union{Int,Bool}}, Tuple{Vector}, Tuple{Vector{T}} where T<:Integer,
+                  Tuple{Vararg{Symbol}}, Tuple{Vararg{TypeVar(:T)}}, Tuple{Type}, Tuple{DataType}]
+        @test_throws ArgumentError Base.method_instance(f, tt)
+    end
+    @test_throws ArgumentError Base.method_instance((typeof(f), Integer))
+    @test map(args -> f(args...), ((1,), ([1],), (:a, :b), (Int,))) == (2, 4, 6, 7)
+    # `Type{T}` stands for the argument `T`
+    mi = Base.method_instance(f, (Type{Int},))
+    @test mi isa Core.MethodInstance
+    @test mi === Base.method_instance(Base.typesof(f, Int))
+    @test Base.method_instance(Tuple{Type{Int}, Float64}) === Base.method_instance(Int, (Float64,))
+end
+
 # @locals
 using Base: @locals
 let

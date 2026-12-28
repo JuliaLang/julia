@@ -3992,6 +3992,12 @@ JL_DLLEXPORT jl_value_t *jl_method_lookup_by_tt(jl_tupletype_t *tt, size_t world
     }
     if (tt == jl_emptytuple_type)
         return jl_nothing;
+    // The lookup adds a cache entry for `tt`. Calls search the cache with the types of their
+    // arguments, so they would also find an entry for abstract types, even if a more specific
+    // method covers the call.
+    if (!jl_is_datatype(tt) || !tt->isdispatchtuple)
+        jl_exceptionf(jl_argumenterror_type, "signature is not a dispatch tuple, so calls with it "
+                      "may run different method instances; use `which` or `Base.method_instances`");
     jl_methcache_t *mc = mt->cache;
     jl_method_instance_t *mi = jl_mt_assoc_by_type(mt, mc, tt, world);
     if (!mi)
