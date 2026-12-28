@@ -2362,6 +2362,19 @@ end
     @test_warn r"Method definition \(::.*#g#f.*\)\(\) in module anonymous at" @test_throws UndefVarError fl_eval(Module(), ex_undef_inner)
     @test_warn r"Method definition \(::.*#g#f.*\)\(\) in module anonymous at" @test_throws UndefVarError jl_eval(Module(), ex_undef_inner)
 
+    # `g` is created with its first method, when `y` doesn't exist yet.  There is no useful
+    # meaning for that (issue #15602), but it shouldn't crash
+    ex_capture_from_inner_scope = :(function f()
+        for i in [1]
+            i == 1 && (g() = 1)
+            let y = i
+                g(x) = y += x
+            end
+        end
+    end; f())
+    @test_throws UndefVarError(:y, :local) jl_eval(Module(), ex_capture_from_inner_scope)
+    @test_throws UndefVarError(:y, :local) fl_eval(Module(), ex_capture_from_inner_scope)
+
     # `function g end` doesn't create the closure if there are methods
     ex_undef_inner_short = :(function f()
         for i in 1:0

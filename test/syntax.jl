@@ -2113,6 +2113,18 @@ function captured_and_shadowed_sp(x::T) where T
 end
 @test captured_and_shadowed_sp(1) === (Int, 0)
 
+# `g` is created with its first method, when `y` doesn't exist yet.  There is no useful
+# meaning for that (issue #15602), but it shouldn't crash
+function capture_from_inner_scope()
+    for i in [1]
+        i == 1 && (g() = 1)
+        let y = i
+            g(x) = y += x
+        end
+    end
+end
+@test_throws UndefVarError(:y, :local) capture_from_inner_scope()
+
 function capture_with_conditional_label()
     @goto foo
     x = 1
