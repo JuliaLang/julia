@@ -467,6 +467,16 @@ end |> !Compiler.is_consistent
     end
     return nothing
 end |> Compiler.is_foldable
+# an allocation that is returned as an element of a `SimpleVector`
+@noinline new_in_svec(n::Int) = Core.svec(Ref(n))
+@noinline new_in_svec_field(n::Int) = Some(Core.svec(Ref(n)))
+@test !Compiler.is_consistent(Base.infer_effects(new_in_svec, (Int,)))
+@test !Compiler.is_consistent(Base.infer_effects(new_in_svec_field, (Int,)))
+@test !(() -> new_in_svec(1) === new_in_svec(1))()
+@test !(() -> new_in_svec_field(1) === new_in_svec_field(1))()
+@test Base.infer_effects((Int,)) do x
+    return Core.svec(Ref(x)[], :a) # the `Ref` is not returned
+end |> Compiler.is_consistent
 
 # a `NamedTuple` of unknown type can hold a mutable object
 struct NamedTupleField
