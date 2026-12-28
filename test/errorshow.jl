@@ -1415,6 +1415,45 @@ redirect_stdio(stderr=devnull) do
 end
 @test_throws "Suggestion: this global was imported from `Base.imported_undefined_binding_60227` but not assigned a value." Core.eval(ImportedUndef, :imported_undefined_binding_60227)
 
+# Names that are exported under a new name do not exist in the module that defines them
+module RenamedExportHint
+    module Impl
+        export slow
+        fast() = 1
+        slow() = 2
+        global variable = 3
+    end
+    module Tools
+        using ..Impl: fast as quick, fast as slow, variable as setting
+        export quick, slow, setting
+    end
+    module Umbrella
+        using ..Tools
+        export quick, setting
+    end
+    module OtherTools
+        using ..Impl: slow as quick
+        public quick
+    end
+end
+
+@testset "UndefVarError hint for names that are exported under a new name" begin
+    (; Impl, Tools, Umbrella, OtherTools) = RenamedExportHint
+    hints(modules, var) = Set(split(sprint(Base._UndefVarError_warnfor, modules, var), "\nHint: ")[2:end])
+    exists_in(modules...) = Set("a global variable of this name also exists in $m." for m in modules)
+    # `Impl.quick` and `Impl.setting` do not exist
+    for var in (:quick, :setting)
+        @test hints([Tools], var) == exists_in(Tools)
+        @test hints([Umbrella], var) == exists_in(Umbrella)
+        @test hints([Tools, Umbrella], var) == exists_in(Tools, Umbrella)
+    end
+    # `Impl.slow` exists, but is another function than `Tools.slow`
+    @test hints([Tools], :slow) == exists_in(Tools)
+    @test hints([Impl, Tools], :slow) == exists_in(Impl, Tools)
+    # `Tools.quick` and `OtherTools.quick` are different functions from the same module
+    @test hints([Tools, OtherTools], :quick) == exists_in(Tools, OtherTools)
+end
+
 # Module for UndefVarError world age testing
 module TestWorldAgeUndef end
 

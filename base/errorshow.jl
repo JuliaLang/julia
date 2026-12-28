@@ -1867,7 +1867,10 @@ function _UndefVarError_warnfor(io::IO, modules, var::Symbol)
             continue
         end
 
-        binding_m = Base.binding_module(m, var)
+        # If an import renamed the variable on the way to `m`, the module that defines it
+        # has no variable of this name, or a different one, so name `m` itself
+        origin = ultimate_binding(tls_world_age(), GlobalRef(m, var)).globalref
+        binding_m = origin.name === var ? origin.mod : m
         if !haskey(to_warn_about, binding_m)
             to_warn_about[binding_m] = [m]
         else
