@@ -3510,9 +3510,26 @@ end
 struct ReusedTypeVar{T}
     a::Tuple{Vararg{T}}
     b::Tuple{Ref{T},Vararg{T}}
+    # no other test has this inner type, so none with another `T` comes from the type cache
+    c::Tuple{Tuple{T,T,Val{:ReusedTypeVar}},Ref{T}}
 end
 @testset "typevar bound in two places" begin
     @test Tuple{Tuple{Int}, Tuple{Ref{Any},Any,Any}} <: Tuple{fieldtype(ReusedTypeVar, :a), fieldtype(ReusedTypeVar, :b)}
+    # `T` is diagonal in `Y`, but not in `X`
+    let (_, R, X) = fieldtypes(ReusedTypeVar), Y = Union{Ref{U}, Tuple{fieldtype(X, 1),Any}} where U
+        @test !(X <: Y)
+        @test !(Tuple{X, Tuple{Ref{Any},Any,Any}} <: Tuple{Y, R})
+    end
+    # only the bound of `D`, or only that of `C`, depends on the first parameter
+    let A = TypeVar(:A), C = TypeVar(:C, A), D = TypeVar(:D, A), t() = Ref{Tuple{A,C,D}}, body = t()
+        for (tx, ty) in ((body, body), (t(), t()))
+            x = UnionAll(A, UnionAll(C, UnionAll(A, UnionAll(D, tx))))
+            y = UnionAll(A, UnionAll(D, UnionAll(A, UnionAll(C, ty))))
+            @test !(x <: y)
+            @test x != y
+            @test Ref{Tuple{Int,String,Int}} <: Union{x, y}
+        end
+    end
 end
 
 # `TypeEgal{T}`: the egality-based dual of `Type{T}`, whose only instance is `T`
