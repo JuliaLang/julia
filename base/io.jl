@@ -1014,7 +1014,7 @@ function read(s::IO, T::Union{Type{Int16},Type{UInt16},Type{Int32},Type{UInt32},
     return r[]
 end
 
-read(s::IO, ::Type{Bool}) = (read(s, UInt8) != 0)
+read(s::IO, ::Type{Bool}) = reinterpret(Bool, read(s, UInt8))
 read(s::IO, ::Type{Ptr{T}}) where {T} = convert(Ptr{T}, read(s, UInt))
 
 function read!(s::IO, A::AbstractArray{T}; cancel::CancelTokenArg=DEFAULT_CANCEL) where {T}
