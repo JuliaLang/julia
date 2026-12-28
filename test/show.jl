@@ -521,6 +521,56 @@ f
 end
 """
 
+# issue #56198: a condition that is a block or a quote
+@weak_test_repr """if begin
+# line meta
+a = 1
+# line meta
+a < b
+end
+# line meta
+c
+else
+# line meta
+d
+end
+"""
+
+@weak_test_repr """if a
+# line meta
+b
+elseif begin
+# line meta
+c
+# line meta
+d
+end
+# line meta
+e
+end
+"""
+
+@weak_test_repr "while (a; b); c; end"
+@weak_test_repr "if begin end; a; end"
+@weak_test_repr "if :(a + b); c; end"
+@weak_test_repr "while :(a + b); c; end"
+# the parser wraps the condition of `elseif` in a block, but a macro may put its own block there
+@test string(Expr(:if, :a, :b, Expr(:elseif, Expr(:block, :c, :d), :e))) == """
+    if a
+        b
+    elseif begin
+            c
+            d
+        end
+        e
+    end"""
+@test string(Base.remove_linenums!(:(if a; b; elseif c; d; end))) == """
+    if a
+        b
+    elseif c
+        d
+    end"""
+
 @weak_test_repr """f(x, y) do z, w
 # line meta
 a
