@@ -242,6 +242,13 @@ The result of a macro expansion is automatically wrapped in `(hygienic-scope blo
 to represent the result of the new scope. The user can insert `(escape block)` inside
 to interpolate code from the caller. The lno is the `__source__` argument of the macro, if included.
 
+If an argument of a `macrocall` is `(macroexpanded ex)`, then the macros in `ex` are expanded first, and
+the macro gets the result as this argument. Every macro name in `ex` is looked up in the module where it
+was written, even if the `macrocall` is itself the result of a macro. In contrast,
+`macroexpand(__module__, ex)` looks up all of them in the module of the outermost caller. This form is
+internal, and only macros that take `Expr` support it. `@view` and `@views` use it if there is a macro
+in their argument.
+
 
 ## Lowered form
 

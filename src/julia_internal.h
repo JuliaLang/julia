@@ -2683,6 +2683,7 @@ JL_DLLEXPORT int jl_isabspath(const char *in) JL_NOTSAFEPOINT;
     XX(local_sym) \
     XX(loopinfo_sym) \
     XX(macrocall_sym) \
+    XX(macroexpanded_sym) \
     XX(max_methods_sym) \
     XX(meta_sym) \
     XX(method_sym) \
