@@ -1252,12 +1252,12 @@ end
 end
 
 # Keys that reach the modes and history of the REPL through the real input loop.
-function press_repl!(setup, keys)
+function press_repl!(setup, keys; auto_insert_closing_bracket=true)
     term = FakeTerminal(IOBuffer(keys * "\r"), IOBuffer(), IOBuffer(), false)
     repl = REPL.LineEditREPL(term, false)
     repl.history_file = false
-    repl.options = REPL.Options(confirm_exit=false, style_input=false, hint_tab_completes=false,
-                                auto_insert_closing_bracket=true)
+    repl.options = REPL.Options(; confirm_exit=false, style_input=false, hint_tab_completes=false,
+                                auto_insert_closing_bracket)
     repl.interface = REPL.setup_interface(repl)
     s = repl.mistate = LineEdit.init_state(term, repl.interface)
     setup(repl, s)
@@ -1315,6 +1315,22 @@ press_repl!(keys) = press_repl!((_...) -> nothing, keys)
     @test input(s) == "x]"
     repl, s = press_repl!("[]+1")
     @test input(s) == "[]+1"
+
+    # The option for bracket insertion can change after the interface is set up (#64976)
+    for mode in ("", ";", "?"), (keys, with, without) in (
+            ("(", "()", "("),
+            ("a[1", "a[1]", "a[1"),
+            ("{}", "{}", "{}"),
+            ("\"a", "\"a\"", "\"a"),
+            ("()\e[D\x7f", "", ")"),
+        ), enable in (true, false)
+        repl, s = press_repl!(mode * keys; auto_insert_closing_bracket=!enable) do repl, s
+            repl.options.auto_insert_closing_bracket = enable
+        end
+        # Enter only starts a new line in most of these inputs
+        text = replace(input(s), '\n' => "")
+        @test ((mode * keys, enable) => text) == ((mode * keys, enable) => (enable ? with : without))
+    end
 
     # shift-tab also offers names that the module didn't define, for that one press
     @eval Main module ShiftTabTest; const sina = 1; end
