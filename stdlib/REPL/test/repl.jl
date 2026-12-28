@@ -2597,6 +2597,9 @@ end
     b = Base.AnnotatedString("abc", [(2:3, :face, :blue)])
     merged = REPL.StylingPasses.merge_annotations([a, b])
     @test merged == Base.AnnotatedString("abc", [(1:1, :face, :red), (2:3, :face, :blue)])
+    # the annotations refer to the indices of the string, so its type is kept
+    merged = REPL.StylingPasses.merge_annotations([Base.AnnotatedString(SubString("abc"))])
+    @test Base.unannotate(merged) isa SubString{String}
 end
 
 # Test find_enclosing_parens boundary conditions and multi-byte handling
