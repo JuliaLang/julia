@@ -2914,7 +2914,8 @@ function spawn_precompile_tasks!(s::PrecompileSession, packages::RequestedPackag
             job = get(new_jobs, pkg_config, nothing)
             job === nothing && continue
             if sourcespec === nothing
-                mark_failed!(job, "Error: Missing source file for $(pkg)")
+                parent = get(s.ext_to_parent, pkg, nothing)
+                mark_failed!(job, "Error: " * Base.package_not_found_message(pkg, nothing, parent))
                 mark_completed_pkgid!(pkg)
                 @lock s.print_lock (s.n_done += 1)
                 notify(job.done)

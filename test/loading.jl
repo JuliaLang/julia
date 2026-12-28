@@ -2156,6 +2156,66 @@ end
     end
 end
 
+@testset "missing source file of an extension or a package (#49414)" begin
+    mkdepottempdir() do dir
+        env = mkpath(joinpath(dir, "env"))
+        parent_uuid = "e4000000-0000-0000-0000-000000000001"
+        dep_uuid = "e4000000-0000-0000-0000-000000000002"
+        missing_uuid = "e4000000-0000-0000-0000-000000000003"
+        for name in ("MisplacedParent", "MisplacedDep")
+            mkpath(joinpath(env, name, "src"))
+            write(joinpath(env, name, "src", "$name.jl"), "module $name end\n")
+        end
+        # extensions belong in `ext`
+        write(joinpath(env, "MisplacedParent", "src", "MisplacedExt.jl"), "module MisplacedExt end\n")
+        write(joinpath(env, "Project.toml"), """
+            [deps]
+            MisplacedParent = "$parent_uuid"
+            MisplacedDep = "$dep_uuid"
+            NoSource = "$missing_uuid"
+            """)
+        write(joinpath(env, "Manifest.toml"), """
+            manifest_format = "2.0"
+            [[deps.MisplacedParent]]
+            path = "MisplacedParent"
+            uuid = "$parent_uuid"
+            weakdeps = ["MisplacedDep"]
+                [deps.MisplacedParent.extensions]
+                MisplacedExt = "MisplacedDep"
+            [[deps.MisplacedDep]]
+            path = "MisplacedDep"
+            uuid = "$dep_uuid"
+            [[deps.NoSource]]
+            path = "NoSource"
+            uuid = "$missing_uuid"
+            """)
+        script = """
+            using MisplacedParent, MisplacedDep
+            print_error(f) = try f() catch err; showerror(stderr, err) end
+            print_error(() -> Base.require(Main, :NoSource))
+            println(stderr, "\nprecompiling")
+            print_error(() -> Base.Precompilation.precompilepkgs())
+            """
+        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --color=no -e $script`,
+                     "JULIA_LOAD_PATH" => env, "JULIA_PROJECT" => env,
+                     "JULIA_DEPOT_PATH" => joinpath(dir, "depot") * (Sys.iswindows() ? ';' : ':'))
+        err = IOBuffer()
+        @test success(pipeline(cmd; stderr=err))
+        errtext = String(take!(err))
+        ext = Base.PkgId(Base.uuid5(Base.UUID(parent_uuid), "MisplacedExt"), "MisplacedExt")
+        extdir = joinpath("MisplacedParent", "ext")
+        loading, precompiling = split(errtext, "\nprecompiling\n")
+        for text in (loading, precompiling)
+            @test occursin("Extension MisplacedExt [$(ext.uuid)] of MisplacedParent is required but its source file was not found", text)
+            @test occursin(joinpath(extdir, "MisplacedExt.jl"), text)
+            @test occursin(joinpath(extdir, "MisplacedExt", "MisplacedExt.jl"), text)
+            @test occursin("Package NoSource [$missing_uuid] is required but its source file was not found", text)
+            @test occursin(joinpath("NoSource", "src", "NoSource.jl"), text)
+            @test !occursin("Pkg.instantiate()", text)
+        end
+    end
+end
+
 pkgimage(val) = val == 1 ? `--pkgimages=yes` : `--pkgimages=no`
 opt_level(val) = `-O$val`
 debug_level(val) = `-g$val`
