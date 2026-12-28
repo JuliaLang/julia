@@ -165,7 +165,7 @@ function bump_closing_token(ps, closing_kind, alternative_closer_hint=nothing;
     end
     # We didn't find the closing token. Read ahead in the stream
     mark = position(ps)
-    emit_diagnostic(ps, mark, mark, error=errmsg)
+    emit_diagnostic(ps, mark, mark, error=errmsg * index_begin_hint(ps, closing_kind))
     while true
         k = peek(ps)
         if is_closing_token(ps, k) && !(k in KSet", ;")
@@ -178,6 +178,46 @@ function bump_closing_token(ps, closing_kind, alternative_closer_hint=nothing;
     if peek(ps) == closing_kind
         bump(ps, TRIVIA_FLAG)
     end
+end
+
+# If the syntax error at the next token is likely due to a `begin ... end` block
+# inside `a[...]`, where `begin` is an index, return a hint to append to the error
+# message, and otherwise an empty string.
+#
+# The `begin` has been parsed as an identifier by now, so look for it in the
+# output, back to the innermost open bracket. It was meant to start a block if
+# the error comes directly after it, or if the error is an unexpected `end` and the
+# `begin` stands alone like that of a block:
+#
+# T[x, begin y end]   Error at `y`
+# T[begin x; y end]   Error at `end`
+# a[begin:2, x end]   Error at `end`, but not due to `begin`
+function index_begin_hint(ps::ParseState, closing_kind=K"None")
+    # Before `]`, `end_symbol` doesn't tell, because parse_array resets it
+    ps.end_symbol || closing_kind == K"]" || return ""
+    k = peek(ps, skip_newlines=true)
+    k == K"end" || !is_closing_token(ps, k) || return ""
+    output = ps.stream.output
+    depth = 0
+    next_kind = K"Whitespace"
+    for i in length(output):-1:2
+        is_terminal(output[i]) || continue
+        ki = kind(output[i])
+        if ki in KSet") ] }"
+            depth += 1
+        elseif ki in KSet"( [ {"
+            depth == 0 && break
+            depth -= 1
+        elseif depth == 0 && ki == K"Identifier" && output[i].orig_kind == K"begin" &&
+                (is_whitespace(next_kind) || next_kind == K";") &&
+                !(kind(output[i-1]) in KSet". : @ $") # x.begin, :begin, @begin, $begin
+            return " (inside `T[...]`, `begin` is an index; use `let; ... end` for a block)"
+        end
+        # Except at an `end`, only a `begin` directly before the error matters
+        k == K"end" || is_whitespace(ki) || break
+        next_kind = ki
+    end
+    return ""
 end
 
 # Read tokens until we find an expected closing token.
@@ -220,7 +260,7 @@ end
 function bump_disallowed_space(ps)
     if preceding_whitespace(peek_token(ps))
         bump_trivia(ps, TRIVIA_FLAG, skip_newlines=false,
-                    error="whitespace is not allowed here")
+                    error="whitespace is not allowed here" * index_begin_hint(ps))
     end
 end
 
@@ -724,7 +764,8 @@ function parse_cond(ps::ParseState)
         bump(ps, TRIVIA_FLAG)
     else
         # a ? b c  ==>  (? a b (error-t) c)
-        bump_invisible(ps, K"error", TRIVIA_FLAG, error="`:` expected in `?` expression")
+        bump_invisible(ps, K"error", TRIVIA_FLAG,
+                       error="`:` expected in `?` expression" * index_begin_hint(ps))
     end
     t = peek_token(ps; skip_newlines = true)
     if !preceding_whitespace(t)
