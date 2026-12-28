@@ -722,7 +722,8 @@ end
     """) == (1,)
 
     # all positional arg forms
-    @testset for arg0 in [:x, :(x::Type), :(::Type), :(_), :(_::Type)],
+    @testset for arg0 in [:x, :(x::Type), :(::Type), :(_), :(_::Type),
+                          :((x, y)), :((x, y)::Type), :((; x)), :((; x)::Type)],
         arg1 in [arg0, Expr(:..., arg0)],
         arg2 in [arg1, Expr(:kw, arg1, :Int)],
         expander in [fl_macroexpand,

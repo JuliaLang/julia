@@ -434,7 +434,8 @@ function est_to_dst(ctx::SyntaxCompatContext, st::SyntaxTree)
         [:for iter body] ->
             @ast _ st [:for [:iteration(iter) dst_eq_to_in(ctx, iter)] rec(ctx, body)]
         (_, when=(k = head(st); k === :tuple || k === :vect || k === :braces)) ->
-            @ast _ st [k dst_sink_parameters(ctx, children(st))...]
+            # keep the `meta` that `apply_arg_meta` puts on a destructured argument
+            @mknode(st; children=dst_sink_parameters(ctx, children(st)))
         (_, when=(k = head(st); k === :curly || k === :ref)) ->
             @ast _ st [k dst_separate_dotop(ctx, st[1])
                        dst_sink_parameters(ctx, children(st)[2:end])...]
