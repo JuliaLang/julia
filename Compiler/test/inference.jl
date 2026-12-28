@@ -4077,6 +4077,29 @@ from_interconditional_check41(y) = y.s === :a
     return nothing
 end === Union{Val{:a},Nothing}
 
+# constant propagation gets an argument that aliases a field of another argument as `MustAlias`:
+# the callee can still return a refinement of that argument
+Base.@constprop :aggressive aliased_arg_check1(strict, _, y) = strict ? isa(y, Int) : isa(y, Integer)
+Base.@constprop :aggressive function aliased_arg_check2(strict, _, y)
+    if strict ? isa(y, Int) : isa(y, Integer)
+        return true
+    end
+    return false
+end
+Base.@constprop :aggressive function aliased_arg_check3(strict, x, y)
+    x.f2 && return false
+    return strict ? isa(y, Int) : isa(y, Integer)
+end
+for check in (aliased_arg_check1, aliased_arg_check2, aliased_arg_check3)
+    @test Base.infer_return_type((AliasableFields{Any,Bool},)) do x
+        y = x.f1
+        if check(true, x, y)
+            return y
+        end
+        return 0
+    end === Int
+end
+
 # prioritize constraints on slot objects
 # https://github.com/aviatesk/JET.jl/issues/509
 struct JET509

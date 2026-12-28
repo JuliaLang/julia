@@ -4606,7 +4606,7 @@ end
         if isa(rt, Conditional)
             id = rt.slot
             if 1 ≤ id ≤ info.nargs
-                old_id_type = widenconditional(info.slottypes[id]) # same as `(states[1]::VarTable)[id].typ`
+                old_id_type = widenslotwrapper(info.slottypes[id]) # same as `(states[1]::VarTable)[id].typ`
                 if (!(rt.thentype ⊑ᵢ old_id_type) || old_id_type ⊑ᵢ rt.thentype) &&
                    (!(rt.elsetype ⊑ᵢ old_id_type) || old_id_type ⊑ᵢ rt.elsetype)
                    # discard this `Conditional` since it imposes
@@ -4655,7 +4655,7 @@ end
     ⊑ᵢ = ⊑(typeinf_lattice(info.interp))
     change = info.changes[slot_id]
     change.ssadef == 0 || return rt # the slot no longer holds the argument
-    old = info.slottypes[slot_id]
+    old = widenmustalias(info.slottypes[slot_id]) # the argument may alias a field of another one
     new = widenslotwrapper(change.typ) # avoid nested conditional
     if isvarargtype(old) || isvarargtype(new)
         return rt
@@ -4788,7 +4788,7 @@ function update_bestguess!(interp::AbstractInterpreter, frame::InferenceState,
     # narrow representation of bestguess slightly to prepare for tmerge with rt
     if rt isa InterConditional && bestguess isa Const && bestguess.val isa Bool
         slot_id = rt.slot
-        old_id_type = widenconditional(slottypes[slot_id])
+        old_id_type = widenslotwrapper(slottypes[slot_id])
         if bestguess.val === true && rt.elsetype !== Bottom
             bestguess = InterConditional(slot_id, old_id_type, Bottom)
         elseif bestguess.val === false && rt.thentype !== Bottom
@@ -4797,7 +4797,7 @@ function update_bestguess!(interp::AbstractInterpreter, frame::InferenceState,
     # or narrow representation of rt slightly to prepare for tmerge with bestguess
     elseif bestguess isa InterConditional && rt isa Const && rt.val isa Bool
         slot_id = bestguess.slot
-        old_id_type = widenconditional(slottypes[slot_id])
+        old_id_type = widenslotwrapper(slottypes[slot_id])
         if rt.val === true && bestguess.elsetype !== Bottom
             rt = InterConditional(slot_id, old_id_type, Bottom)
         elseif rt.val === false && bestguess.thentype !== Bottom
