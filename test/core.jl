@@ -559,6 +559,52 @@ let W = Union{S1,S2} where {S1<:Int,S2<:Int}
     @test pinnedspell_caller_62001(Ref(1), Ref{Any}(W)) === true
 end
 
+# An argument like `x::T` or `Vector{<:T}` only bounds a static parameter, so its spelling
+# does not count if another argument determines the parameter. If several do that with the
+# same authority, the first one counts. An inferred caller that knows a type argument only
+# up to `==` must not claim more than that (#61325).
+bound_type_61325(x::T, ::Type{T}) where {T} = T
+type_bound_61325(::Type{T}, x::T) where {T} = T
+elbound_type_61325(x::Vector{<:T}, ::Type{T}) where {T} = T
+type_elbound_61325(::Type{T}, x::Vector{<:T}) where {T} = T
+type_type_61325(::Type{T}, ::Type{T}) where {T} = T
+bound_bound_subtype_61325(x::T, y::T, ::Type{<:T}) where {T} = T
+subtype_bound_bound_61325(::Type{<:T}, x::T, y::T) where {T} = T
+let W = Union{S1,S2} where {S1<:Int,S2<:Int},
+    R = Union{S1,S2} where {S1<:Real,S2<:Real}
+
+    @test W == Int && W !== Int
+    @test R == Real && R !== Real
+
+    @test bound_type_61325(1, W) === type_bound_61325(W, 1) === W
+    @test bound_type_61325(1, R) === type_bound_61325(R, 1) === R
+    @test elbound_type_61325([1], W) === type_elbound_61325(W, [1]) === W
+    @test type_type_61325(W, Int) === W
+    @test type_type_61325(Int, W) === Int
+
+    @test !(r -> bound_type_61325(1, r[]::Type{Int}) === Int)(Ref{Any}(W))
+    @test !(r -> type_bound_61325(r[]::Type{Int}, 1) === Int)(Ref{Any}(W))
+    @test !(r -> bound_type_61325(1, r[]::Type{Real}) === Real)(Ref{Any}(R))
+    @test !((r, x) -> bound_type_61325(x[]::Real, r[]::Type{Real}) === Real)(Ref{Any}(R), Ref{Any}(1))
+    @test !(r -> elbound_type_61325([1], r[]::Type{Int}) === Int)(Ref{Any}(W))
+    @test !((r, x) -> elbound_type_61325(x[], r[]::Type{Int}) === Int)(Ref{Any}(W), Ref{Any}([1]))
+    @test !(r -> type_type_61325(r[]::Type{Int}, Int) === Int)(Ref{Any}(W))
+    @test (r -> type_type_61325(Int, r[]::Type{Int}) === Int)(Ref{Any}(W))
+
+    # the spelling does not affect whether the method applies, also if inference does not
+    # know the types of all arguments
+    @test bound_bound_subtype_61325(1, 2, W) == bound_bound_subtype_61325(1, 2, Int) == Int
+    @test (r -> bound_bound_subtype_61325(r[]::Real, 2, W))(Ref{Any}(1)) == Int
+    @test subtype_bound_bound_61325(W, 1, 2) == Int
+    @test (r -> subtype_bound_bound_61325(W, r[]...))(Ref{Any}([1, 2])) == Int
+    for q in (Tuple{Real,Real,Core.TypeEgal{W}}, Tuple{Real,Int,Core.TypeEgal{W}}, Tuple{Real,Int,Type{W}})
+        @test Tuple{Int,Int,q.parameters[3]} <: typeintersect(q, Tuple{T,T,Type{<:T}} where T)
+    end
+    @test typeintersect(Tuple{Real,Real,Core.TypeEgal{Vector}}, Tuple{T,T,Type{<:T}} where T) === Union{}
+end
+# with a known type argument, `T` is known up to `===`, whatever is known about the other
+@test Base.infer_return_type(type_elbound_61325, (Core.TypeEgal{Int}, Any)) === Core.TypeEgal{Int}
+
 # promote_typejoin returns a Union only with Nothing/Missing combined with concrete types
 for T in (Nothing, Missing)
     @test Base.promote_typejoin(Int, Float64) === Real

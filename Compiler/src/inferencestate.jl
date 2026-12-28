@@ -1018,10 +1018,13 @@ end
 # to `Type{output_tvar}` rewrapped against free typevars of `specTypes`.
 function sptype_for_tvar(vᵢ::TypeVar, output_tvar::TypeVar, sigtypes::Core.SimpleVector,
                          @nospecialize(specTypes), v_egal::Bool=false)
+    pinned = output_tvar.lb === output_tvar.ub && !has_free_typevars(output_tvar.lb)
     for j = 1:length(sigtypes)
         sⱼ = sigtypes[j]
         if isType(sⱼ) && type_parameter(sⱼ) === vᵢ
-            # `arg::Type{T}` pins the sparam to the arg's type
+            # `arg::Type{T}` pins the sparam to the arg's type. If subtyping found the
+            # value, use that: it can come from another arg, and is then only `==`
+            pinned && break
             return fieldtype(specTypes, j)
         elseif (va = va_from_vatuple(sⱼ)) !== nothing
             # `::Tuple{.., Vararg{_,vᵢ}}` means `vᵢ` is the Int length
@@ -1085,12 +1088,7 @@ function sparam_definitely_egal_from_spec(v::TypeVar, sigtypes::Core.SimpleVecto
     spec isa DataType || return false
     for i = 1:min(length(sigtypes), length(spec.parameters))
         sigarg = sigtypes[i]
-        specarg = spec.parameters[i]
         sigarg_unwrapped = unwrap_unionall(sigarg)
-        if sigarg_unwrapped === v
-            isdispatchelem(specarg) && return true
-            continue
-        end
         if sigarg_unwrapped isa TypeVar && has_invariant_sparam_occurrence(sigarg_unwrapped.ub, v)
             return true
         end
@@ -1099,10 +1097,6 @@ function sparam_definitely_egal_from_spec(v::TypeVar, sigtypes::Core.SimpleVecto
         end
         sig_type_arg = type_arg_parameter(sigarg)
         sig_type_arg === nothing && continue
-        if sig_type_arg === v
-            specarg isa Core.TypeEgal && return true
-            continue
-        end
         if sig_type_arg isa TypeVar && has_invariant_sparam_occurrence(sig_type_arg.ub, v)
             return true
         end
