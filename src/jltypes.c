@@ -2003,24 +2003,11 @@ struct _jl_typestack_t;
 typedef struct _jl_typestack_t jl_typestack_t;
 
 static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value_t **iparams, size_t ntp,
-                                       jl_typestack_t *stack, jl_typeenv_t *env, int check, int nothrow) JL_CANSAFEPOINT;
+                                       jl_typestack_t *stack, int check, int nothrow) JL_CANSAFEPOINT;
 static jl_value_t *inst_type_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_t *stack, int check, int nothrow) JL_CANSAFEPOINT;
 static jl_value_t *jl_apply_tuple_type_v_(jl_value_t **p, size_t np, jl_svec_t *params, int check) JL_CANSAFEPOINT;
 static jl_svec_t *compute_fieldtypes_(jl_datatype_t *st, void *stack, int cacheable) JL_CANSAFEPOINT;
-static jl_svec_t *inst_fieldtypes(jl_datatype_t *st, void *stack, int cacheable, int *failed) JL_CANSAFEPOINT;
-
-// Build an environment mapping a TypeName's parameters to parameter values.
-// This is the environment needed for instantiating a type's supertype and field types.
-static jl_value_t *inst_datatype_env(jl_value_t *dt, jl_svec_t *p, jl_value_t **iparams, size_t ntp,
-                                     jl_typestack_t *stack, jl_typeenv_t *env, int c, int nothrow) JL_CANSAFEPOINT
-{
-    if (jl_is_datatype(dt))
-        return inst_datatype_inner((jl_datatype_t*)dt, p, iparams, ntp, stack, env, 1, nothrow);
-    assert(jl_is_unionall(dt));
-    jl_unionall_t *ua = (jl_unionall_t*)dt;
-    jl_typeenv_t e = { ua->var, iparams[c], env };
-    return inst_datatype_env(ua->body, p, iparams, ntp, stack, &e, c + 1, nothrow);
-}
+static jl_svec_t *inst_fieldtypes(jl_datatype_t *st, jl_typestack_t *stack, int cacheable, int *failed) JL_CANSAFEPOINT;
 
 // Substitute `params[i]`, ..., `params[n-1]` for the variables of the outermost UnionAlls of `tc`,
 // with the values of the variables around `tc` in `env`. Throw if a parameter is not within the
@@ -2086,7 +2073,7 @@ static jl_value_t *apply_type_(jl_value_t *tc, jl_value_t **params, size_t n) JL
         jl_value_t *u = jl_unwrap_unionall(tc);
         if (jl_is_datatype(u) && n == jl_nparams((jl_datatype_t*)u) &&
             ((jl_datatype_t*)u)->name->wrapper == tc) {
-            return inst_datatype_env(tc, NULL, params, n, NULL, NULL, 0, 0);
+            return inst_datatype_inner((jl_datatype_t*)u, NULL, params, n, NULL, 1, 0);
         }
     }
     if (n == 0)
@@ -2679,7 +2666,8 @@ static void region_late_end(jl_deferred_typecache_t *r, size_t mark) JL_CANSAFEP
         if (!jl_is_datatype(t) || t->types != NULL ||
                 ((jl_datatype_t*)jl_unwrap_unionall(t->name->wrapper))->types == NULL)
             continue;
-        low = region_low(r, (jl_value_t*)jl_publish_fieldtypes(t, inst_fieldtypes(t, typecache_stack, 1, NULL)), low);
+        jl_typestack_t top = { t, typecache_stack };
+        low = region_low(r, (jl_value_t*)jl_publish_fieldtypes(t, inst_fieldtypes(t, &top, 1, NULL)), low);
     }
     if (low != REGION_NONE) {
         // the others may mention one that depends on `low` now
@@ -3502,7 +3490,7 @@ static jl_value_t *jl_tupletype_fill(size_t n, jl_value_t *t, int check, int not
         check = 0; // remember that checks are already done now
     }
     p = (jl_value_t*)jl_svec_fill(n, t);
-    p = inst_datatype_inner(jl_anytuple_type, (jl_svec_t*)p, jl_svec_data((jl_svec_t*)p), n, stack, NULL, check, nothrow);
+    p = inst_datatype_inner(jl_anytuple_type, (jl_svec_t*)p, jl_svec_data((jl_svec_t*)p), n, stack, check, nothrow);
     JL_GC_POP();
     return p;
 }
@@ -3573,13 +3561,13 @@ static int super_cycle_on_stack(jl_typestack_t *stack, jl_typename_t *tn, jl_val
     return 0;
 }
 
-static jl_value_t *inst_datatype_complete(jl_datatype_t *dt, jl_datatype_t *ndt, jl_typestack_t *stack,
-                                          jl_typeenv_t *env, int check, int nothrow, int cacheable, int defer) JL_CANSAFEPOINT;
-static jl_value_t *inst_datatype_region(jl_datatype_t *dt, jl_datatype_t *ndt, jl_typestack_t *stack,
-                                        jl_typeenv_t *env, int check, int nothrow, int low) JL_CANSAFEPOINT;
+static jl_value_t *inst_datatype_complete(jl_datatype_t *ndt, jl_typestack_t *stack,
+                                          int check, int nothrow, int cacheable, int defer) JL_CANSAFEPOINT;
+static jl_value_t *inst_datatype_region(jl_datatype_t *ndt, jl_typestack_t *stack,
+                                        int check, int nothrow, int low) JL_CANSAFEPOINT;
 
 static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value_t **iparams, size_t ntp,
-                                       jl_typestack_t *stack, jl_typeenv_t *env, int check, int nothrow)
+                                       jl_typestack_t *stack, int check, int nothrow)
 {
     jl_typestack_t top;
     jl_typename_t *tn = dt->name;
@@ -3669,8 +3657,7 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
                     !jl_has_free_typevars(pi) && jl_types_equal(pi, tw)) {
                 if (p == NULL) {
                     // Normalize a copy rather than the caller's iparams: those
-                    // may be the only root of values that are still in use,
-                    // such as the env built by inst_datatype_env.
+                    // may be the only root of values that are still in use.
                     p = jl_alloc_svec_uninit(ntp);
                     for (size_t k = 0; k < ntp; k++)
                         jl_gc_write_fresh(p, jl_svec_data(p)[k], jl_value_t, iparams[k]);
@@ -3739,7 +3726,7 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
                     jl_svecset(p, i, va0);
                 size_t np = jl_svec_len(p);
                 jl_value_t **pp = jl_svec_data(p);
-                jl_value_t *ndt = inst_datatype_inner(jl_anytuple_type, p, pp, np, stack, NULL, check, nothrow);
+                jl_value_t *ndt = inst_datatype_inner(jl_anytuple_type, p, pp, np, stack, check, nothrow);
                 JL_GC_POP();
                 return ndt;
             }
@@ -3781,9 +3768,8 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
         if (closed) {
             // Now this type may be cacheable, and what was skipped above for a parameter
             // with free typevars (normalization to a wrapper and the check of its bounds)
-            // applies, so start again with the new parameters. This can't use `env`: it has
-            // the old parameters, which may give a field a type that still has the typevars.
-            jl_value_t *t = inst_datatype_env(tn->wrapper, NULL, iparams, ntp, stack, NULL, 0, nothrow);
+            // applies, so start again with the new parameters.
+            jl_value_t *t = inst_datatype_inner(dt, NULL, iparams, ntp, stack, 1, nothrow);
             JL_GC_POP();
             return t;
         }
@@ -3791,7 +3777,7 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
             // If this changed something, we need to check the cache again, in
             // case we missed the match earlier before the normalizations
             //
-            // e.g. return inst_datatype_inner(dt, p, iparams, ntp, stack, env, 0);
+            // e.g. return inst_datatype_inner(dt, p, iparams, ntp, stack, 0);
             if (cacheable) {
                 jl_value_t *lkup = (jl_value_t*)lookup_type(tn, iparams, ntp);
                 if (lkup == NULL)
@@ -3927,9 +3913,9 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
     top.prev = stack;
     stack = &top;
     if (cacheable)
-        res = inst_datatype_region(dt, ndt, stack, env, check, nothrow, low);
+        res = inst_datatype_region(ndt, stack, check, nothrow, low);
     else
-        res = inst_datatype_complete(dt, ndt, stack, env, check, nothrow, cacheable, defer);
+        res = inst_datatype_complete(ndt, stack, check, nothrow, cacheable, defer);
     JL_GC_POP();
     return res;
 }
@@ -3937,8 +3923,8 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
 // Complete the cacheable `ndt` under `typecache_lock`, as a frame of the
 // current region (`typecache_region`), or of a new one if there is none.
 // `low` is the level of what its parameters mention
-static jl_value_t *inst_datatype_region(jl_datatype_t *dt, jl_datatype_t *ndt, jl_typestack_t *stack,
-                                        jl_typeenv_t *env, int check, int nothrow, int low)
+static jl_value_t *inst_datatype_region(jl_datatype_t *ndt, jl_typestack_t *stack,
+                                        int check, int nothrow, int low)
 {
     int defer = low == 0;
     jl_value_t *res = NULL;
@@ -3968,7 +3954,7 @@ static jl_value_t *inst_datatype_region(jl_datatype_t *dt, jl_datatype_t *ndt, j
     typecache_region = region;
     volatile int done = 0;
     JL_TRY {
-        res = inst_datatype_complete(dt, ndt, stack, env, check, nothrow, 1, defer);
+        res = inst_datatype_complete(ndt, stack, check, nothrow, 1, defer);
         region_pop_frame(region, level);
         done = 1;
         if (res == (jl_value_t*)ndt) {
@@ -4090,8 +4076,8 @@ static jl_value_t *inst_super(jl_datatype_t *primarydt, jl_datatype_t *ndt, jl_t
 // subtyping, which may compute a lazy supertype whose instantiation reaches
 // the key of `ndt` itself; it finds `ndt` on the stack (`typecache_stack`).
 // Returns the cached type if one exists, NULL for a `nothrow` failure, else `ndt`
-static jl_value_t *inst_datatype_complete(jl_datatype_t *dt, jl_datatype_t *ndt, jl_typestack_t *stack,
-                                          jl_typeenv_t *env, int check, int nothrow, int cacheable, int defer)
+static jl_value_t *inst_datatype_complete(jl_datatype_t *ndt, jl_typestack_t *stack,
+                                          int check, int nothrow, int cacheable, int defer)
 {
     jl_typename_t *tn = ndt->name;
     int istuple = (tn == jl_tuple_typename);
@@ -4143,8 +4129,8 @@ static jl_value_t *inst_datatype_complete(jl_datatype_t *dt, jl_datatype_t *ndt,
             jl_errorf("supertype declaration of %s applies it at structurally increasing parameters, "
                       "so its supertypes cannot be instantiated", jl_symbol_name(tn->name));
         }
-        // from the declaration, not from `dt`: it may be a template loaded from an
-        // image, with its supertype unset
+        // from the declaration, not from the template that is applied: it may be
+        // loaded from an image, with its supertype unset
         if (!cacheable && super_applies_types(primarydt)) {
             if (inst_super(primarydt, ndt, stack, nothrow) == NULL)
                 return NULL;
@@ -4161,9 +4147,7 @@ static jl_value_t *inst_datatype_complete(jl_datatype_t *dt, jl_datatype_t *ndt,
     }
     if (late)
         region_late_end(region, mark);
-    jl_svec_t *ftypes = dt->types;
-    if (ftypes == NULL)
-        ftypes = primarydt->types;
+    jl_svec_t *ftypes = primarydt->types;
     // `partial` is drained only when the definition completes, so a type made
     // afterwards never goes there, even from a template whose supertype is
     // unset: its supertype and field types are computed lazily
@@ -4182,13 +4166,12 @@ static jl_value_t *inst_datatype_complete(jl_datatype_t *dt, jl_datatype_t *ndt,
             jl_publish_fieldtypes(ndt, ftypes);
         }
         else if (cacheable && region->late_level == -1) { // else `region_late_end` does this
-            // recursively instantiate the types of the fields
-            // a lazy query does not publish the field types of a frame
+            // recursively instantiate the types of the fields, also from the declaration
+            // and with the normalized parameters of `ndt`: the field types of the
+            // template, or the parameters as they were given, may lead to another layout.
+            // A lazy query does not publish the field types of a frame
             // (`region_hold_write`), so this sets them
-            if (dt->types == NULL)
-                jl_publish_fieldtypes(ndt, inst_fieldtypes(ndt, stack, cacheable && !defer, NULL));
-            else
-                jl_publish_fieldtypes(ndt, inst_ftypes(ftypes, env, stack, cacheable && !defer, NULL));
+            jl_publish_fieldtypes(ndt, inst_fieldtypes(ndt, stack, cacheable && !defer, NULL));
         }
     }
 
@@ -4198,7 +4181,7 @@ static jl_value_t *inst_datatype_complete(jl_datatype_t *dt, jl_datatype_t *ndt,
 
 static jl_value_t *jl_apply_tuple_type_v_(jl_value_t **p, size_t np, jl_svec_t *params, int check)
 {
-    return inst_datatype_inner(jl_anytuple_type, params, p, np, NULL, NULL, check, 0);
+    return inst_datatype_inner(jl_anytuple_type, params, p, np, NULL, check, 0);
 }
 
 JL_DLLEXPORT jl_value_t *jl_apply_tuple_type(jl_svec_t *params, int check)
@@ -4240,7 +4223,7 @@ jl_tupletype_t *jl_inst_arg_tuple_type(jl_value_t *arg1, jl_value_t **args, size
             }
             jl_svecset(params, i, ai);
         }
-        tt = (jl_datatype_t*)inst_datatype_inner(jl_anytuple_type, params, jl_svec_data(params), nargs, NULL, NULL, 1, 0);
+        tt = (jl_datatype_t*)inst_datatype_inner(jl_anytuple_type, params, jl_svec_data(params), nargs, NULL, 1, 0);
         JL_GC_POP();
     }
     return tt;
@@ -4346,7 +4329,7 @@ static jl_value_t *inst_tuple_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_
         bound |= (pi != elt);
     }
     if (t != NULL && bound)
-        t = inst_datatype_inner(tt, ip_heap, iparams, ntp, stack, env, check, nothrow);
+        t = inst_datatype_inner(tt, ip_heap, iparams, ntp, stack, check, nothrow);
     JL_GC_POP();
     return t;
 }
@@ -4575,7 +4558,7 @@ static jl_value_t *inst_type_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_t
     }
     // if t's parameters are not bound in the environment, return it uncopied (#9378)
     if (t != NULL && bound)
-        t = inst_datatype_inner(tt, NULL, iparams, ntp, stack, env, check, nothrow);
+        t = inst_datatype_inner(tt, NULL, iparams, ntp, stack, check, nothrow);
     JL_GC_POP();
     return t;
 }
@@ -4739,8 +4722,8 @@ jl_vararg_t *jl_wrap_vararg(jl_value_t *t, jl_value_t *n, int check, int nothrow
     return wrap_vararg_(t, n, check, nothrow, NULL);
 }
 
-// Instantiate the field types of `st` from its type's declaration
-static jl_svec_t *inst_fieldtypes(jl_datatype_t *st, void *stack, int cacheable, int *failed) JL_CANSAFEPOINT
+// Instantiate the field types of `st`, which is on top of `stack`, from its type's declaration
+static jl_svec_t *inst_fieldtypes(jl_datatype_t *st, jl_typestack_t *stack, int cacheable, int *failed) JL_CANSAFEPOINT
 {
     assert(st->name != jl_namedtuple_typename && st->name != jl_tuple_typename);
     jl_datatype_t *wt = (jl_datatype_t*)jl_unwrap_unionall(st->name->wrapper);
@@ -4757,12 +4740,7 @@ static jl_svec_t *inst_fieldtypes(jl_datatype_t *st, void *stack, int cacheable,
         env[i].val = jl_svecref(st->parameters, i);
         env[i].prev = i == 0 ? NULL : &env[i - 1];
     }
-    // a lazy query continues the stack of the instantiation it is nested in.
-    // Unlike `jl_datatype_compute_super`, it does not lend `st`: the types left
-    // lazy are those of a type with free typevars, or of a provisional type the
-    // loader lends itself (`jl_lookup_or_defer_type_`)
-    jl_typestack_t top = { st, stack ? (jl_typestack_t*)stack : typecache_stack_held() };
-    return inst_ftypes(wt->types, &env[n - 1], &top, cacheable, failed);
+    return inst_ftypes(wt->types, &env[n - 1], stack, cacheable, failed);
 }
 
 // The result is not always kept (in `st` or in the region): the caller roots it
@@ -4777,8 +4755,13 @@ static jl_svec_t *compute_fieldtypes_(jl_datatype_t *st, void *stack, int cachea
     int complete = region != NULL && region->complete && typecache_stack == NULL;
     jl_svec_t *types = (jl_svec_t*)region_pending_write(region, st, 1);
     int failed = 0, held = types != NULL;
+    // a lazy query continues the stack of the instantiation it is nested in.
+    // Unlike `jl_datatype_compute_super`, it does not lend `st`: the types left
+    // lazy are those of a type with free typevars, or of a provisional type the
+    // loader lends itself (`jl_lookup_or_defer_type_`)
+    jl_typestack_t top = { st, stack ? (jl_typestack_t*)stack : typecache_stack_held() };
     if (!held)
-        types = inst_fieldtypes(st, stack, cacheable, &failed);
+        types = inst_fieldtypes(st, &top, cacheable, &failed);
     // a field that failed in a region that is still building types may have
     // failed on its state (such as a supertype still being computed): it is not
     // kept, and the next query computes it again

@@ -9332,6 +9332,37 @@ end
 # avoid impossible normalization (don't try to form Tuple{Complex{String}} here)
 @test Tuple{Complex{T} where String<:T<:String} == Tuple{Complex{T} where String<:T<:String}
 
+# the field types, and so the layout, depend only on the type's parameters, not on how it was made
+struct FieldOfParam1{T}
+    x::T
+end
+struct FieldOfParam2{T}
+    x::T
+end
+struct FieldUnionOfParams{A,B}
+    x::Union{A,B}
+end
+struct FourValueParams{A,B,C,D}
+    x::Int8
+end
+let T = FieldOfParam1{Tuple{S} where S<:Int} # the parameter becomes `Tuple{Int}`
+    @test T === FieldOfParam1{Tuple{Int}}
+    @test fieldtypes(T) === (Tuple{Int},)
+    @test isbitstype(T)
+end
+let A = FieldOfParam2{Complex{S} where U<:S<:Int} where U
+    @test !isconcretetype(fieldtype(A, :x)) # computes and keeps the field types of `A`
+    T = A{Int}
+    @test T === FieldOfParam2{Complex{Int}}
+    @test fieldtypes(T) === (Complex{Int},)
+    @test isbitstype(T)
+end
+let X = FourValueParams{1,1,1,1}, Y = FourValueParams{1,1,1,2}, A = FieldUnionOfParams{U,Y} where U
+    @test !isconcretetype(fieldtype(A, :x))
+    # the order of the components decides what the selector byte of the field means
+    @test fieldtypes(A{X}) === (Union{X,Y},)
+end
+
 # control over compilation/interpreter
 @testset "Experimental.@force_compile" begin
     function trim_after_eval(str::AbstractString)
