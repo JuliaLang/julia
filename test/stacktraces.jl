@@ -487,6 +487,35 @@ let st = try
     end
 end
 
+# When `f_inner5` is inferred first, `f_parent5` is inferred as a part of its cycle, before
+# `f_inner5` can be inlined into it. To compile `f_parent5`, it is inferred again and
+# `f_inner5` is inlined, so that code has other statements than the cached CodeInstance.
+f_inner5(n) = n <= 0 ? (n == -9 && error("inlined"); 0) : f_parent5(n - 1)
+f_inner5_line = (@__LINE__) - 1
+@noinline function f_parent5(n)
+    x = f_inner5(n - 1) + f_inner5(n - 2) + f_inner5(n - 3)
+    n == 0 && error("stop")
+    n == -1 && error("stop")
+    n == -2 && error("stop")
+    n == -3 && error("stop")
+    return x
+end; f_parent5_line = (@__LINE__) - 6
+@test Base.infer_return_type(f_inner5, (Int,)) === Int
+@testset "code inferred again to compile it: f_parent5($n)" for (n, offset) in
+        (0 => 1, -1 => 2, -2 => 3, -3 => 4, -6 => 0)
+    st = try f_parent5(n) catch; stacktrace(catch_backtrace()) end
+    i = findfirst(sf -> sf.func === :f_parent5, st)::Int
+    @test st[i].line == f_parent5_line + offset
+    @test st[i].linfo.def === only(methods(f_parent5))
+    if n == -6
+        @test st[i-1].func === :f_inner5 && st[i-1].inlined
+        @test st[i-1].line == f_inner5_line
+        @test st[i-1].linfo.def === only(methods(f_inner5))
+    else
+        @test st[i-1].func === :error
+    end
+end
+
 @inline f_inner3(x) = x > 0 ? x : error("neg: $x")
 function f_parent3(a, b, c, d)
     s = 0
