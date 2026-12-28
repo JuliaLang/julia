@@ -1070,7 +1070,7 @@ function lex_digit(l::Lexer, kind)
             elseif isfloat
                 return emit(l, K"ErrorHexFloatMustContainP") # `0x.` `0x1.0`
             end
-            is_bin_oct_hex_int = !isfloat
+            is_bin_oct_hex_int = true # or a hex float, which needs the same check
         elseif pc == 'b'
             readchar(l)
             had_digits = accept_number(l, isbinary)
@@ -1088,7 +1088,7 @@ function lex_digit(l::Lexer, kind)
             if !had_digits || isdigit(pc) || is_identifier_start_char(pc)
                 accept_batch(l, c->isdigit(c) || is_identifier_start_char(c))
                 # `0x` `0xg` `0x_` `0x-`
-                # `0b123` `0o78p` `0xenomorph` `0xaα`
+                # `0b123` `0o78p` `0xenomorph` `0xaα` `0x1p1x` `0x1.0p1x`
                 return emit(l, K"ErrorInvalidNumericConstant")
             end
         end
