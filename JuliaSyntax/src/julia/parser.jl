@@ -145,16 +145,23 @@ end
 #
 # Crude recovery heuristic: bump any tokens which aren't block or bracket
 # closing tokens.
-function bump_closing_token(ps, closing_kind, alternative_closer_hint=nothing)
+#
+# If `error` is set, it replaces the default "Expected ..." message.
+function bump_closing_token(ps, closing_kind, alternative_closer_hint=nothing;
+                            error=nothing)
     # todo: Refactor with recover() ?
     if peek(ps) == closing_kind
         bump_trivia(ps)
         bump(ps, TRIVIA_FLAG)
         return
     end
-    errmsg = "Expected `$(untokenize(closing_kind))`"
-    if !isnothing(alternative_closer_hint)
-        errmsg *= alternative_closer_hint
+    if isnothing(error)
+        errmsg = "Expected `$(untokenize(closing_kind))`"
+        if !isnothing(alternative_closer_hint)
+            errmsg *= alternative_closer_hint
+        end
+    else
+        errmsg = error
     end
     # We didn't find the closing token. Read ahead in the stream
     mark = position(ps)
@@ -3397,7 +3404,19 @@ function parse_brackets(after_parse::F,
         end
     end
     release_positions(ps.stream, params_positions)
-    bump_closing_token(ps, closing_kind, " or `,`")
+    errmsg = nothing
+    if closing_kind == K"]"
+        # A space separates array elements after a comma did. Either of them can
+        # be the mistake, so don't just ask for another `,`. At a newline, a
+        # missing `,` or `]` is more likely.
+        # [x, y z]     ==>  (vect x y (error-t z))
+        # [x, y; z w]  ==>  (vect x y (parameters z) (error-t w))
+        t = peek_token(ps, skip_newlines=false)
+        if preceding_whitespace(t) && kind(t) != K"NewlineWs" && !is_closing_token(ps, t)
+            errmsg = "cannot mix comma and space separators in an array expression"
+        end
+    end
+    bump_closing_token(ps, closing_kind, " or `,`", error=errmsg)
     return (; opts..., delim_flags=trailing_comma ? TRAILING_COMMA_FLAG : EMPTY_FLAGS)
 end
 
