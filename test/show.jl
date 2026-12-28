@@ -626,6 +626,11 @@ end
         @test Meta.isidentifier(Symbol(normalized))
         @test Meta.parse(spelling) === Symbol(normalized)
         @test repr(sym) == "Symbol($(repr(spelling)))"
+        # `var"..."` keeps the spelling
+        ex = Expr(:call, :f, sym)
+        @test eval(Meta.parse(repr(ex))) == ex
+        nt = NamedTuple{(sym,)}((1,))
+        @test eval(Meta.parse(repr(nt))) === nt
     end
 end
 

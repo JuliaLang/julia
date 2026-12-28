@@ -413,9 +413,10 @@ function parse_julia_literal(txtbuf::Vector{UInt8}, head::SyntaxHead, srcrange)
         parse_uint_literal(val_str, k)
     elseif is_identifier(k)
         if has_flags(head, RAW_STRING_FLAG)
+            # `var"name"` is exactly `Symbol("name")`, so don't normalize it
             io = IOBuffer()
             unescape_raw_string(io, txtbuf, first(srcrange), last(srcrange)+1, false)
-            Symbol(normalize_identifier(String(take!(io))))
+            Symbol(String(take!(io)))
         else
             Symbol(normalize_identifier(val_str))
         end
