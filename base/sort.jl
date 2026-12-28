@@ -4,7 +4,7 @@ module Sort
 
 using Base.Order
 
-using Base: copymutable, midpoint, require_one_based_indexing, uinttype, tail,
+using Base: copymutable, midpoint, require_one_based_indexing, step_divisor, uinttype, tail,
     sub_with_overflow, add_with_overflow, BitIntegerType, top_set_bit, uabs, maybe_unsigned
 
 import Base:
@@ -272,7 +272,7 @@ end
 
 function searchsortedlast(a::AbstractRange{<:Integer}, x::Real, o::FastRangeOrderings)::keytype(a)
     require_one_based_indexing(a)
-    f, h, l = first(a), step(a), last(a)
+    f, h, l = first(a), step_divisor(a), last(a)
     if lt(o, x, f)
         0
     elseif h == 0 || !lt(o, x, l)
@@ -288,7 +288,7 @@ end
 
 function searchsortedfirst(a::AbstractRange{<:Integer}, x::Real, o::FastRangeOrderings)::keytype(a)
     require_one_based_indexing(a)
-    f, h, l = first(a), step(a), last(a)
+    f, h, l = first(a), step_divisor(a), last(a)
     if !lt(o, f, x)
         1
     elseif h == 0 || lt(o, l, x)

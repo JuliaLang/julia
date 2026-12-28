@@ -861,6 +861,23 @@ end
 # The same without rounding it to a float, to convert `r` to a range with elements of type `T`
 exact_step(::Type{T}, r::StepRangeLen) where {T} = unwrapped_step(T <: AbstractFloat ? BigInt : T, r)
 
+# Whether `step(r)` is a negative number that wrapped around in an unsigned type, as in the example
+# above. It looks like a positive one if it is large, but then there are only two elements. A step
+# that is narrower than the elements or an index difference doesn't wrap around.
+const _MaybeWrappedStepRange = StepRangeLen{<:_RangeWrappingInteger,<:Any,<:Union{UInt32,UInt64,UInt128}}
+has_wrapped_step(r::AbstractRange) = false
+has_wrapped_step(r::_MaybeWrappedStepRange) =
+    sizeof(step(r)) >= max(sizeof(Int), sizeof(eltype(r))) && length(r) > 1 &&
+    (signed(step(r)) < 0 || length(r) == 2) && last(r) < first(r)
+
+# A step by which to divide the distance of two elements of `r`. That is `step(r)`, or its negative
+# if it wrapped around.
+step_divisor(r::AbstractRange) = has_wrapped_step(r) ? -step(r) : step(r)
+
+# The step of a range of indices of an array. They fit in an `Int`, and so does their difference.
+index_step(r::AbstractRange) = Int(step(r))
+index_step(r::_MaybeWrappedStepRange) = step(r) % Int
+
 # The step `st` of `r`, to compute the step of another range from it. Arithmetic on a step with
 # a narrower integer type than the elements could overflow although the new elements all fit in
 # theirs. So convert such a step to an integer type as wide as that of the elements, which is
@@ -1041,7 +1058,7 @@ first one.
 function argmin(r::AbstractRange)
     if isempty(r)
         throw(ArgumentError("range must be non-empty"))
-    elseif step(r) > 0
+    elseif step(r) > 0 && !has_wrapped_step(r)
         firstindex(r)
     else
         lastindex(r)
@@ -1058,7 +1075,7 @@ first one.
 function argmax(r::AbstractRange)
     if isempty(r)
         throw(ArgumentError("range must be non-empty"))
-    elseif step(r) > 0
+    elseif step(r) > 0 && !has_wrapped_step(r)
         lastindex(r)
     else
         firstindex(r)
@@ -1466,7 +1483,7 @@ function _findin(r::AbstractRange{<:Integer}, span::AbstractUnitRange{<:Integer}
     lr = last(r)
     if isempty(r) || isempty(span) || max(fr, lr) < fspan || min(fr, lr) > lspan
         ifirst, ilast = 1, 0
-    elseif step(r) >= 0
+    elseif step(r) >= 0 && !has_wrapped_step(r)
         ifirst = searchsortedfirst(r, fspan)
         ilast = searchsortedlast(r, lspan)
     else
@@ -1626,6 +1643,8 @@ _reverse(r::LinRange{T}, ::Colon) where {T} = typeof(r)(r.stop, r.start, length(
 issorted(r::AbstractUnitRange) = true
 issorted(r::AbstractRange) = length(r) <= 1 || step(r) >= zero(step(r))
 
+issorted(r::_MaybeWrappedStepRange) = !has_wrapped_step(r)
+
 sort(r::AbstractUnitRange) = r
 sort!(r::AbstractUnitRange) = r
 
@@ -1667,7 +1686,7 @@ in(x::Integer, r::AbstractUnitRange{<:Integer}) = (first(r) <= x) & (x <= last(r
 in(x::Real, r::AbstractRange{T}) where {T<:Integer} =
     isinteger(x) && !isempty(r) &&
     (iszero(step(r)) ? x == first(r) : (x >= minimum(r) && x <= maximum(r) &&
-        (mod(convert(T,x),step(r))-mod(first(r),step(r)) == 0)))
+        (mod(convert(T,x),step_divisor(r))-mod(first(r),step_divisor(r)) == 0)))
 in(x::AbstractChar, r::AbstractRange{<:AbstractChar}) =
     !isempty(r) &&
     (iszero(step(r)) ? x == first(r) : (x >= minimum(r) && x <= maximum(r) &&

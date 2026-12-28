@@ -2723,6 +2723,62 @@ end
     end
 end
 
+@testset "sorting and searching a range of $T whose negative step wrapped around" for T in (UInt, UInt128)
+    for r in ((T(2) .* (1:3))[3:-1:1], T(3) .* (4:-1:0), StepRangeLen(T(9), -T(3), UInt(4), UInt(1)),
+              StepRangeLen(T(7), -T(7), 2),
+              # the step looks like a positive one if it is large
+              StepRangeLen(typemax(T) - T(1), T(3), 2))
+        v = collect(r)
+        @test step(r) isa T
+        @test !(@inferred issorted(r))
+        @test sort(r) == sort(v)
+        @test sortperm(r) == sortperm(v)
+        @test (argmin(r), argmax(r)) == (argmin(v), argmax(v)) == (length(r), 1)
+        for x in Any[0:10; 4.0; 4.5; 0x03; typemax(T) - T(1)]
+            @test (@inferred in(x, r)) == (x in v)
+            @test searchsorted(r, x; rev=true) == searchsorted(v, x; rev=true)
+        end
+        for span in (1:3, 0:6, 5:5, 20:30)
+            @test findall(in(span), r) == findall(in(span), v)
+        end
+        for r2 in (T(0):T(2):T(8), T(1):T(3):T(10), T(3) .* (0:3), StepRangeLen(T(8), -T(3), 3), r)
+            @test isdisjoint(r, r2) == isdisjoint(r2, r) == isdisjoint(v, collect(r2))
+            @test sort(intersect(r, r2)) == sort(intersect(v, r2))
+        end
+    end
+    # these steps are positive
+    for r in (T(3) .* (0:4), StepRangeLen(T(1), typemax(T) - T(1), 2), StepRangeLen(T(7), T(0), 3))
+        @test issorted(r)
+        @test sort(r) === r
+        @test all(in(r), collect(r))
+        @test !(T(5) in r)
+        @test searchsorted(r, T(5)) == searchsorted(collect(r), T(5))
+    end
+    @test argmin(T(3) .* (0:4)) == 1
+    @test argmax(T(3) .* (0:4)) == 5
+    # fewer than two elements
+    for r in (StepRangeLen(T(7), -T(3), 0), StepRangeLen(T(7), -T(3), 1))
+        @test issorted(r)
+        @test (T(7) in r) == (length(r) == 1)
+        @test !(T(4) in r)
+    end
+end
+@testset "view with a range of indices whose negative step wrapped around" begin
+    A = reshape(collect(1:60), 10, 6)
+    for r in ((UInt(2) .* (1:3))[3:-1:1], StepRangeLen(UInt128(6), -UInt128(2), 3), StepRangeLen(UInt(6), -UInt(2), 1))
+        v = collect(r)
+        @test view(vec(A), r) == vec(A)[v]
+        @test view(A, r, 2) == A[v, 2]
+        @test view(A, 3, r) == A[3, v]
+        @test view(A, r, r) == A[v, v]
+        length(r) > 1 || continue
+        @test strides(view(vec(A), r)) == (-2,)
+        @test strides(view(A, r, r)) == (-2, -20)
+        @test (@inferred view(vec(A), reshape(r, 1, 3))) == [6 4 2]
+        @test strides(view(vec(A), reshape(r, 1, 3))) == (-2, -2)
+    end
+end
+
 @testset "eltype of range(::Integer; step::Rational, length) (#37295)" begin
     r = range(1, step=1//2, length=3)
     @test r == [1//1, 3//2, 2//1]

@@ -620,8 +620,9 @@ isdisjoint(a) = Fix2(isdisjoint, a)
 _overlapping_range_isdisjoint(a::AbstractRange{T}, b::AbstractRange{T}) where T = invoke(isdisjoint, Tuple{Any,Any}, a, b)
 
 function _overlapping_range_isdisjoint(a::AbstractRange{T}, b::AbstractRange{T}) where T<:Integer
-    if abs(step(a)) == abs(step(b))
-        return mod(minimum(a), step(a)) != mod(minimum(b), step(a))
+    sa, sb = step_divisor(a), step_divisor(b)
+    if abs(sa) == abs(sb)
+        return mod(minimum(a), sa) != mod(minimum(b), sa)
     else
         return invoke(isdisjoint, Tuple{Any,Any}, a, b)
     end
