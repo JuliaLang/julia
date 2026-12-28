@@ -991,10 +991,12 @@ function analyze_variables!(ctx, ex)
             b = get_binding(ctx, lhs)
             add_assign!(b)
             ensure_captured!(ctx, b)
-            if !isnothing(b.type)
+            if !isnothing(b.type) && !(b.id in ctx.types_in_analysis)
                 # Assignments introduce a variable's type later during closure
                 # conversion, but we must model that explicitly here.
+                push!(ctx.types_in_analysis, b.id)
                 analyze_variables!(ctx, binding_type_ex(ctx, b))
+                delete!(ctx.types_in_analysis, b.id)
             end
         end
         analyze_variables!(ctx, ex[2])

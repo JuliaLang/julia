@@ -2290,6 +2290,42 @@ end
    @test test_mod.f_boxed_localvar_typed([3, 1, 2], -1) == [1]
    @test only(Base.return_types(test_mod.f_boxed_localvar_typed, (Vector{Int}, Int))) ===
        Vector{Int}
+
+   # declared types may mention the variable itself (issue #37868)
+   for ev in (fl_eval, jl_eval)
+       @test ev(Module(), """
+       function f(a)
+           a::typeof(a) = a
+           g(b) = (a = b + a)
+           g(3.0)
+           a
+       end
+       f(1)
+       """) === 4
+       @test ev(Module(), """
+       function f(a, b)
+           a::typeof(b) = a
+           b::typeof(a) = b
+           g() = (a = 3.0; b = 4.0)
+           g()
+           (a, b)
+       end
+       f(1, 2)
+       """) === (3, 4)
+       @test_throws UndefVarError(:a, :local) ev(Module(), """
+       let
+           local a::typeof(a) = 1
+           g() = (a = 2)
+           g()
+       end
+       """)
+       @test ev(Module(), """
+       let
+           a::(a = Int) = 1.0
+           a
+       end
+       """) === 1
+   end
 end
 
 @testset "closures in declared types" begin
