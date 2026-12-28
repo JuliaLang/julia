@@ -455,6 +455,28 @@ end
     end
 end
 
+@testset "source file below a Project file: $(repr(project))" for (project, valid) in [
+        "name = \"Foo\"" => true,
+        "version = \"1.0.0\"" => false,             # no name
+        "name = \"Foo\"\n<<<<<<< HEAD" => false,    # not TOML
+        "name = \"Foo\"\nuuid = \"123\"" => false,  # malformed uuid
+        "name = 3" => false]                        # not a string
+    mktempdir() do dir
+        write(joinpath(dir, "Project.toml"), project)
+        file = joinpath(dir, "file.jl")
+        touch(file)
+        data = Profile.add_fake_meta(UInt64[1, 0])
+        lidict = Dict{UInt64,Vector{StackFrame}}(
+            UInt64(1) => [StackFrame(:f, Symbol(file), 1, nothing, false, false, UInt64(0))])
+        @testset for format in [:flat, :tree]
+            io = IOBuffer()
+            Profile.print(IOContext(io, :displaysize => (50, 2000)), data, lidict; format)
+            # the full path, unless there is a name to shorten it
+            @test occursin(valid ? joinpath(" @Foo", "file.jl") : " " * file, String(take!(io)))
+        end
+    end
+end
+
 function run_with_watchdog(cmd, timeout=600)
     p = open(cmd)
     t = Timer(timeout) do _

@@ -641,11 +641,17 @@ function short_path(spath::Symbol, filenamecache::Dict{Symbol, Tuple{String,Stri
                     for proj in Base.project_names
                         project_file = joinpath(root, proj)
                         if Base.isfile_casesensitive(project_file)
-                            pkgid = Base.project_file_name_uuid(project_file, "")
-                            isempty(pkgid.name) && return path, "", path # bad Project file
+                            pkgname = try
+                                Base.project_file_name_uuid(project_file, "").name
+                            catch err
+                                # a syntax error, a malformed uuid, or an entry of the wrong type
+                                err isa Union{Base.TOML.ParserError, ArgumentError, TypeError} || rethrow()
+                                ""
+                            end
+                            isempty(pkgname) && return path, "", path # bad Project file
                             # return the joined the module name prefix and path suffix
                             _short_path = path[nextind(path, sizeof(root)):end]
-                            return path, string("@", pkgid.name), _short_path
+                            return path, string("@", pkgname), _short_path
                         end
                     end
                 end
