@@ -6,6 +6,9 @@
 /*.pdb
 /*.exp
 /*.lto
+/*.o.d*
+/*.obj.d*
+/lib*.d*
 
 /boot.j.inc
 /julia_flisp.boot
