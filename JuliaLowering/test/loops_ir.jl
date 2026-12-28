@@ -166,3 +166,21 @@ let
 #             ⊔
         nothing
     end
+
+########################################
+# Error: `outer` with a global declared outside of any local scope
+begin
+    global i
+    for outer i = 1:2
+        nothing
+    end
+end
+#---------------------
+syntax: `outer` annotations must match with a local variable in an outer scope but no such variable was found
+@ :3
+begin
+    global i
+    for outer i = 1:2
+#             ⊔
+        nothing
+    end

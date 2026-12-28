@@ -643,8 +643,10 @@ function _resolve_scopes(ctx::ScopeResolutionContext, ex::SyntaxTree,
         etype = extension_type(ex)
         if etype == "require_existing_locals"
             for v in ex[2:end]
-                b = resolve_name(ctx, v)
-                if isnothing(b) || !(b.kind in (:local, :argument))
+                # A variable declared `global` is fine too, except at top level:
+                # outside of soft scope, the loop would assign a new local then
+                b = resolve_name(ctx, v; exclude_toplevel_globals=true)
+                if isnothing(b) || !(b.kind in (:local, :argument, :global))
                     throw(LoweringError(v, "`outer` annotations must match with a local variable in an outer scope but no such variable was found"))
                 end
             end
