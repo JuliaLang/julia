@@ -1050,12 +1050,14 @@ end
     ndims(A) > 1 && !(axes1(A) isa AbstractOneTo) || return A
     return SubArray(A, (Slice(axes1(A)), map(first, tail(axes(A)))...))
 end
-# But we can speed up IndexCartesian arrays by reshaping them to the appropriate dimensionality:
+# But we can speed up linear indexing into IndexCartesian arrays by reshaping them to a vector.
+# Several indices need no reshape: `A[i, j, ...]` itself handles omitted and extra trailing
+# dimensions, whereas a reshaped array has lost the offsets of the axes.
 _maybe_reshape(::IndexLinear, A::AbstractArray, I...) = A
 _maybe_reshape(::IndexCartesian, A::AbstractVector, I...) = A
 @inline _maybe_reshape(::IndexCartesian, A::AbstractArray, I...) = __maybe_reshape(A, index_ndims(I...))
-@inline __maybe_reshape(A::AbstractArray{T,N}, ::NTuple{N,Any}) where {T,N} = A
-@inline __maybe_reshape(A::AbstractArray, ::NTuple{N,Any}) where {N} = reshape(A, Val(N))
+@inline __maybe_reshape(A::AbstractArray, ::NTuple{1,Any}) = reshape(A, Val(1))
+@inline __maybe_reshape(A::AbstractArray, ::Tuple) = A
 
 function _unsafe_getindex(::IndexStyle, A::AbstractArray, I::Vararg{Union{Real, AbstractArray}, N}) where N
     # This is specifically not inlined to prevent excessive allocations in type unstable code

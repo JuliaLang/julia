@@ -1011,6 +1011,17 @@ end
     @test axes(B) == Base.IdentityUnitRange.((-10:-9, 9:10))
 end
 
+@testset "omitted trailing dimensions" begin
+    A = OffsetArray(reshape(collect(1:6), 3, 2, 1), 0:2, 0:1, 5:5)
+    B = PermutedDimsArray(PermutedDimsArray(A, (2, 1, 3)), (2, 1, 3)) # IndexCartesian
+    @test B[0:2, 0:1] == [1 4; 2 5; 3 6]
+    @test B[:, 1] == OffsetArray([4, 5, 6], 0:2)
+    @test B[1, :] == OffsetArray([2, 5], 0:1)
+    @test B[2:4] == [2, 3, 4]
+    B[0:1, 1] = [-4, -5]
+    @test vec(parent(A)) == [1, 2, 3, -4, -5, 6]
+end
+
 @testset "nextprod with offset factors" begin
     @test nextprod(OffsetVector([2, 3, 5], -2), 105) == nextprod([2, 3, 5], 105) == 108
 end
