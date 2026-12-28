@@ -254,6 +254,9 @@ eachindex(itr::SkipMissing) =
     Iterators.filter(i -> !ismissing(@inbounds(itr.x[i])), eachindex(itr.x))
 keys(itr::SkipMissing) =
     Iterators.filter(i -> !ismissing(@inbounds(itr.x[i])), keys(itr.x))
+# The fallback zips `keys(itr)` with `itr`. That cannot be reversed, as `findlast` needs,
+# because the lengths of both are unknown.
+pairs(itr::SkipMissing) = Generator(i -> i => @inbounds(itr[i]), keys(itr))
 @propagate_inbounds function getindex(itr::SkipMissing, I...)
     v = itr.x[I...]
     ismissing(v) && throw(MissingException(LazyString("the value at index ", I, " is missing")))

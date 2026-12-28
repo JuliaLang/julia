@@ -457,7 +457,12 @@ end
         @test_throws MissingException x[2]
         @test_throws BoundsError x[6]
         @test findfirst(==(2), x) == 3
+        @test findlast(==(2), x) == 3
+        @test findlast(==(1), x) == 1
+        @test findlast(==(3), x) === nothing
         @test findall(==(2), x) == [3]
+        @test collect(pairs(x)) == [1 => 1, 3 => 2]
+        @test collect(Iterators.reverse(pairs(x))) == [3 => 2, 1 => 1]
         @test argmin(x) == 1
         @test findmin(x) == (1, 1)
         @test argmax(x) == 3
@@ -473,6 +478,8 @@ end
         @test_throws BoundsError x[5]
         @test_throws BoundsError x[3, 1]
         @test findfirst(==(2), x) == CartesianIndex(1, 2)
+        @test findlast(==(1), x) == CartesianIndex(2, 1)
+        @test findlast(>(0), x) == CartesianIndex(1, 2)
         @test findall(==(2), x) == [CartesianIndex(1, 2)]
         @test argmin(x) == CartesianIndex(2, 1)
         @test findmin(x) == (1, CartesianIndex(2, 1))
@@ -485,12 +492,16 @@ end
             @test_throws BoundsError x[3]
             @test_throws BoundsError x[3, 1]
             @test findfirst(==(2), x) === nothing
+            @test findlast(==(2), x) === nothing
             @test isempty(findall(==(2), x))
             @test_throws "reducing over an empty collection is not allowed" argmin(x)
             @test_throws "reducing over an empty collection is not allowed" findmin(x)
             @test_throws "reducing over an empty collection is not allowed" argmax(x)
             @test_throws "reducing over an empty collection is not allowed" findmax(x)
         end
+
+        @test findlast(skipmissing((true, missing, true, false, missing))) == 3
+        @test findall(==(3), skipmissing(Dict(:a => 1, :b => missing, :c => 3))) == [:c]
     end
 
     @testset "mapreduce" begin
