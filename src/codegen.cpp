@@ -60,6 +60,7 @@
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/IR/Verifier.h> // for llvmcall validation
 #include <llvm/IR/PassTimingInfo.h>
+#include <llvm/IR/ReplaceConstant.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
 
 // C API

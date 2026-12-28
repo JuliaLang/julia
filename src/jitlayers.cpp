@@ -569,6 +569,7 @@ jl_emit_codeinsts_to_jit_impl(jl_code_instance_t **codeinsts, jl_code_info_t **s
         return;
 
     emit_llvmcall_modules(out);
+    jl_ExecutionEngine->markMissingSymbols(*mod, out.llvmcall_externs); // may safepoint
 
     auto &ES = jl_ExecutionEngine->getExecutionSession();
     jl_emitted_output_t emitted =
@@ -2313,6 +2314,38 @@ void JuliaOJIT::addOutput(jl_emitted_output_t O)
     check(JD.define(MU, JD.getDefaultResourceTracker()));
 }
 
+void JuliaOJIT::markMissingSymbols(Module &M, const std::set<std::string> &Names)
+{
+    SmallVector<std::pair<StringRef, orc::SymbolStringPtr>, 0> Externs;
+    orc::SymbolLookupSet Symbols;
+    for (auto &Name : Names) {
+        auto *GV = M.getNamedValue(Name);
+        // An extern_weak symbol is null if it does not exist, and the JIT cannot link external
+        // thread-local symbols at all.
+        if (!GV || !GV->isDeclaration() || GV->hasExternalWeakLinkage() || GV->isThreadLocal())
+            continue;
+        auto Sym = mangle(Name);
+        Symbols.add(Sym, orc::SymbolLookupFlags::WeaklyReferencedSymbol);
+        Externs.push_back({Name, std::move(Sym)});
+    }
+    if (Externs.empty())
+        return;
+    // Search what modules in JD are linked with
+    auto SearchOrder = JD.withLinkOrderDo(
+        [](const orc::JITDylibSearchOrder &O) JL_NOTSAFEPOINT { return O; });
+    auto Found = cantFail(::safelookupFlags(ES, SearchOrder, std::move(Symbols)));
+    for (auto &[Name, Sym] : Externs) {
+        if (Found.count(Sym))
+            continue;
+        M.getOrInsertNamedMetadata("julia.missing_symbols")
+            ->addOperand(MDNode::get(M.getContext(), MDString::get(M.getContext(), Name)));
+        // Else LLVM would assume that a variable can be loaded from, and could move loads of it,
+        // and so the lookups, out of branches that are not taken.
+        if (auto *GV = M.getNamedGlobal(Name))
+            GV->setLinkage(GlobalValue::ExternalWeakLinkage);
+    }
+}
+
 orc::JITDylib& JuliaOJIT::createJITDylib(StringRef NamePrefix)
 {
     // Create a new JITDylib with unique name
@@ -2940,6 +2973,7 @@ void JuliaOJIT::optimizeModule(Module &M)
     if (!OCache.isEnabled())
         optimizeDLSyms(M);
     (*Optimizers)(M);
+    emit_missing_symbol_lookups(M);
     if (!OCache.isEnabled())
         (*JITPointers)(M);
     // Windows needs some inline asm to help
