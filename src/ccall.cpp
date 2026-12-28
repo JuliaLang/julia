@@ -840,21 +840,90 @@ static bool is_foreign_target_intrinsic(jl_codectx_t &ctx, Intrinsic::ID ID, Str
     return true;
 }
 
+static bool bind_llvmcall_globals(
+        jl_codectx_t &ctx, Module &Mod, jl_value_t *globals,
+        SmallVectorImpl<WeakTrackingVH> &relocs) JL_CANSAFEPOINT
+{
+    size_t nglobals = jl_nfields(globals);
+    SmallVector<std::pair<size_t, GlobalVariable *>, 4> gvs;
+
+    // Validate all matching declarations before mutating Mod or ctx.emission_context.
+    for (GlobalVariable &GV : Mod.globals()) {
+        StringRef name = GV.getName();
+        if (!name.consume_front("llvmcall_jl_global_"))
+            continue;
+        size_t idx = 0;
+        if (name.empty() || name.getAsInteger(10, idx) || std::to_string(idx) != name)
+            continue;
+        if (idx >= nglobals) {
+            emit_error(ctx, "Global variable '" + GV.getName().str() +
+                       "' index out of range for globals tuple of length " +
+                       std::to_string(nglobals));
+            return false;
+        }
+        if (!GV.isDeclaration()) {
+            emit_error(ctx, "Global variable '" + GV.getName().str() +
+                       "' passed to llvmcall must be an external declaration");
+            return false;
+        }
+        if (GV.isThreadLocal()) {
+            emit_error(ctx, "Global variable '" + GV.getName().str() +
+                       "' passed to llvmcall cannot be thread-local");
+            return false;
+        }
+        if (GV.getAddressSpace() != 0) {
+            emit_error(ctx, "Global variable '" + GV.getName().str() +
+                       "' passed to llvmcall must be in address space 0");
+            return false;
+        }
+        if (!GV.getValueType()->isPointerTy() && GV.getValueType() != ctx.types().T_size) {
+            emit_error(ctx, "Global variable '" + GV.getName().str() +
+                       "' passed to llvmcall must have pointer or word type");
+            return false;
+        }
+        gvs.emplace_back(idx, &GV);
+    }
+
+    if (gvs.empty())
+        return true;
+
+    jl_value_t *gval = NULL;
+    JL_GC_PUSH1(&gval);
+    for (auto &[idx, gv] : gvs) {
+        if (gv->use_empty()) {
+            gv->eraseFromParent();
+            continue;
+        }
+        if (relocs.size() <= idx)
+            relocs.resize(idx + 1);
+        gval = jl_fieldref(globals, idx);
+        relocs[idx] = literal_pointer_val_slot(ctx.emission_context, gval);
+        gv->setLinkage(GlobalVariable::ExternalLinkage);
+        gv->setVisibility(GlobalValue::DefaultVisibility);
+        gv->setDLLStorageClass(GlobalValue::DefaultStorageClass);
+    }
+    JL_GC_POP();
+    return true;
+}
+
 static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs) JL_CANSAFEPOINT
 {
     ++EmittedLLVMCalls;
     // parse and validate arguments
     //
-    // two forms of llvmcall are supported:
-    // - llvmcall(ir, (rettypes...), (argtypes...), args...)
+    // three forms of llvmcall are supported:
+    // - llvmcall(ir, rettype, Tuple{argtypes...}, args...)
     //   where `ir` represents IR that should be pasted in a function body
-    // - llvmcall((mod, fn), (rettypes...), (argtypes...), args...)
-    //   where `mod` represents the assembly of an entire LLVM module,
+    // - llvmcall((mod, fn), rettype, Tuple{argtypes...}, args...)
+    //   where `mod` represents the assembly or bitcode of an entire LLVM module,
     //   and `fn` the name of the function to call
+    // - llvmcall((mod, fn, globals), rettype, Tuple{argtypes...}, args...)
+    //   where `globals` is a Tuple of Julia values bound to external global
+    //   slot declarations `llvmcall_jl_global_0`, `llvmcall_jl_global_1`, ... in `mod`
     JL_NARGSV(llvmcall, 3);
-    jl_value_t *rt = NULL, *at = NULL, *ir = NULL, *entry = NULL;
+    jl_value_t *rt = NULL, *at = NULL, *ir = NULL, *entry = NULL, *globals = NULL;
     jl_value_t *ir_arg = args[1];
-    JL_GC_PUSH4(&ir, &rt, &at, &entry);
+    JL_GC_PUSH5(&ir, &rt, &at, &entry, &globals);
     if (jl_is_ssavalue(ir_arg))
         ir_arg = jl_array_ptr_ref((jl_array_t*)ctx.source->code, ((jl_ssavalue_t*)ir_arg)->id - 1);
     ir = static_eval(ctx, ir_arg);
@@ -890,9 +959,10 @@ static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nar
         }
     }
     if (jl_is_tuple(ir)) {
-        // if the IR is a tuple, we expect (mod, fn)
-        if (jl_nfields(ir) != 2) {
-            emit_error(ctx, "Tuple as first argument to llvmcall must have exactly two children");
+        // if the IR is a tuple, we expect (mod, fn) or (mod, fn, globals)
+        size_t ntuple = jl_nfields(ir);
+        if (ntuple != 2 && ntuple != 3) {
+            emit_error(ctx, "Tuple as first argument to llvmcall must have two or three children");
             JL_GC_POP();
             return jl_cgval_t();
         }
@@ -901,6 +971,14 @@ static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nar
             emit_error(ctx, "Function name passed to llvmcall must be a string");
             JL_GC_POP();
             return jl_cgval_t();
+        }
+        if (ntuple == 3) {
+            globals = jl_fieldref(ir, 2);
+            if (!jl_is_tuple(globals)) {
+                emit_error(ctx, "Globals passed to llvmcall must be a Tuple");
+                JL_GC_POP();
+                return jl_cgval_t();
+            }
         }
         ir = jl_fieldref(ir, 0);
 
@@ -1210,6 +1288,12 @@ static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nar
         JL_GC_POP();
         return jl_cgval_t();
     }
+    SmallVector<WeakTrackingVH, 0> relocs;
+    if (globals != NULL && !bind_llvmcall_globals(ctx, *Mod, globals, relocs)) {
+        JL_GC_POP();
+        return jl_cgval_t();
+    }
+
     def->setLinkage(GlobalVariable::LinkOnceODRLinkage);
 
     // generate a call
@@ -1222,7 +1306,7 @@ static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nar
     // save the module to be linked later.
     // we cannot do this right now, because linking mutates the destination module,
     // which might invalidate LLVM values cached in cgval_t's (specifically constant arrays)
-    ctx.emission_context.llvmcall_modules.push_back(std::move(Mod));
+    ctx.emission_context.llvmcall_modules.push_back({std::move(Mod), std::move(relocs)});
 
     JL_GC_POP();
 
