@@ -29,6 +29,11 @@ end
 Base.IndexStyle(::Type{<:Const}) = IndexLinear()
 Base.size(C::Const) = size(C.a)
 Base.axes(C::Const) = axes(C.a)
+# As a `DenseArray`, a `Const` must be able to describe and point to its memory
+Base.elsize(::Type{<:Const{T}}) where {T} = Base.elsize(Array{T})
+Base.cconvert(::Type{P}, C::Const) where {P<:Ptr} = Base.cconvert(P, C.a)
+Base.dataids(C::Const) = Base.dataids(C.a)
+Base.unaliascopy(C::Const) = typeof(C)(Base.unaliascopy(C.a))
 Base.@assume_effects :noub_if_noinbounds function Base.getindex(A::Const, i::Int)
     @inline
     @boundscheck Base.checkbounds(A.a, i)
