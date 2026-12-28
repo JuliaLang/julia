@@ -1043,6 +1043,7 @@ DLLEXPORT struct_va_sret test_va_sret(double a, ...) {
 #ifndef _OS_WINDOWS_
 #include <errno.h>
 #include <signal.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1055,6 +1056,17 @@ DLLEXPORT void sigterm_and_sleep(int sig)
     struct timespec left = {1, 0};
     while (nanosleep(&left, &left) == -1 && errno == EINTR) { }
     errno = last_errno;
+}
+
+// `signal`, but the handler runs on the signal stack
+DLLEXPORT int signal_on_sigstack(int sig, void (*handler)(int))
+{
+    struct sigaction act;
+    memset(&act, 0, sizeof(act));
+    sigemptyset(&act.sa_mask);
+    act.sa_handler = handler;
+    act.sa_flags = SA_ONSTACK;
+    return sigaction(sig, &act, NULL);
 }
 #endif
 

@@ -586,6 +586,7 @@ JL_NO_ASAN static void segv_handler(int sig, siginfo_t *info, void *context) JL_
 
 pthread_mutex_t in_signal_lock; // shared with jl_delete_thread
 static bt_context_t *usr2_signal_context; // protected by in_signal_lock
+static int usr2_on_sigstack; // whether that context is on the signal stack; protected by in_signal_lock
 static int exit_signal_cond = -1;
 static int signal_caught_cond = -1;
 static int signals_inflight = 0;
@@ -754,17 +755,29 @@ void jl_exit_thread0_pending_cb(void) JL_CANSAFEPOINT
         jl_exit_thread0_cb();
 }
 
+// Thread 0 is suspended, to redirect it to the exit. Return whether it is in a signal handler that it first
+// has to leave. An exit on the signal stack can switch to another task, and the next signal, for example at a
+// GC safepoint, then overwrites the frames of the exit.
+static int jl_thread0_on_sigstack(jl_ptls_t ptls2) JL_NOTSAFEPOINT
+{
+    // If another thread has suspended thread 0, it waits in `segv_handler`, and may never leave
+    return usr2_on_sigstack && jl_atomic_load_relaxed(&ptls2->suspend_count) == 0;
+}
+
 static void jl_exit_thread0(int signo, jl_bt_element_t *bt_data, size_t bt_size)
 {
     jl_ptls_t ptls2 = jl_atomic_load_relaxed(&jl_all_tls_states)[0];
     bt_context_t signal_context;
+    // The handler can be stuck, for example in the report of a crash. Then exit on the signal stack anyway.
+    uint64_t sigstack_deadline = uv_hrtime() + 5 * (uint64_t)1000000000;
     while (1) {
         // This also makes sure `sleep` is aborted.
         if (!jl_thread_suspend_and_get_state(0, 30, &signal_context)) {
             // thread 0 is gone? just do the exit ourself
             jl_raise(signo);
         }
-        if (!jl_thread0_waits_for_gc(ptls2))
+        if (!jl_thread0_waits_for_gc(ptls2) &&
+            !(jl_thread0_on_sigstack(ptls2) && uv_hrtime() < sigstack_deadline))
             break;
         jl_thread_resume(0);
         uv_sleep(1);
@@ -925,6 +938,7 @@ void usr2_handler(int sig, siginfo_t *info, void *ctx) JL_CANSAFEPOINT
     }
     if (request == 1) {
         usr2_signal_context = jl_to_bt_context(ctx);
+        usr2_on_sigstack = jl_is_on_sigstack(ptls, (void*)jl_get_rsp_from_ctx(ctx), ctx);
         // acknowledge that we saw the signal_request and set usr2_signal_context
         int err;
         eventfd_t got = 1;
