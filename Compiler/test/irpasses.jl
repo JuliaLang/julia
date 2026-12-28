@@ -1664,6 +1664,31 @@ end
 @test wrap1_wrap1_wrapper(true, 1, 1.0) === 1.0
 @test wrap1_wrap1_wrapper(false, 1, 1.0) === 1
 
+# When SROA lifts a field through `ifelse`, it must not create a `Core.ifelse` with an argument that
+# can be undefined
+struct IfElseUndef
+    x
+    y
+    IfElseUndef(x) = new(x)
+    IfElseUndef(x, y) = new(x, y)
+end
+ifelse_undef_field(c, x) = ifelse(c, IfElseUndef(x), IfElseUndef(x, 5)).y
+@test_throws UndefRefError ifelse_undef_field(true, 1)
+# undefined on one edge of a φ-node
+ifelse_undef_edge(c, d, x, y) = ifelse(c, d ? IfElseUndef(x) : IfElseUndef(x, y), IfElseUndef(x, nothing)).y
+@test_throws UndefRefError ifelse_undef_edge(true, true, 1, "y")
+# The edge with `nothing` has no value for `inner`. That is always an `IfElseUndef`, but if SROA lifts it,
+# it then also lifts `y`
+struct IfElseWrap
+    inner::IfElseUndef
+end
+function ifelse_pruned_edge(c, d, x, y)
+    a = d ? nothing : IfElseWrap(IfElseUndef(x, y))
+    r = ifelse(c, a, IfElseWrap(IfElseUndef(x, nothing)))
+    return r === nothing ? 0 : r.inner.y
+end
+@test ifelse_pruned_edge(true, true, 1, "y") === 0
+
 # Regression test for #61740: `sroa_mutables!` previously asserted
 # `widenconst(:type)::DataType`, which broke after #61719 extended
 # `PartialStruct` to wrap parametric (UnionAll) types from `:new`.

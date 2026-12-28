@@ -270,18 +270,22 @@ Starting at `val` walk use-def chains to get all the leaves feeding into this `v
 
 `predecessors(def, compact)` is a callback which should return the set of possible
 predecessors for a "phi-like" node (PhiNode or Core.ifelse) or `nothing` otherwise.
+
+Returns the leaves, the visited phi-like nodes, and whether an edge of a `PhiNode` was left out
+because its type does not intersect `typeconstraint`.
 """
 function walk_to_defs(compact::IncrementalCompact, @nospecialize(defssa), @nospecialize(typeconstraint), predecessors::Pre, 𝕃ₒ::AbstractLattice) where {Pre}
     visited_philikes = AnySSAValue[]
-    isa(defssa, AnySSAValue) || return Any[defssa], visited_philikes
+    isa(defssa, AnySSAValue) || return Any[defssa], visited_philikes, false
     def = compact[defssa][:stmt]
     if predecessors(def, compact) === nothing
-        return Any[defssa], visited_philikes
+        return Any[defssa], visited_philikes, false
     end
     visited_constraints = IdDict{AnySSAValue, Any}()
     worklist_defs = AnySSAValue[]
     worklist_constraints = Any[]
     leaves = Any[]
+    pruned_phi_edge = false
     push!(worklist_defs, defssa)
     push!(worklist_constraints, typeconstraint)
     while !isempty(worklist_defs)
@@ -303,7 +307,10 @@ function walk_to_defs(compact::IncrementalCompact, @nospecialize(defssa), @nospe
                     val = OldSSAValue(val.id)
                 end
                 edge_typ = argextype_widened(val, compact)
-                hasintersect(edge_typ, typeconstraint) || continue
+                if !hasintersect(edge_typ, typeconstraint)
+                    pruned_phi_edge |= isa(def, PhiNode)
+                    continue
+                end
                 push!(possible_predecessors, n)
             end
             for n in possible_predecessors
@@ -342,7 +349,7 @@ function walk_to_defs(compact::IncrementalCompact, @nospecialize(defssa), @nospe
             push!(leaves, defssa)
         end
     end
-    return leaves, visited_philikes
+    return leaves, visited_philikes, pruned_phi_edge
 end
 
 function record_immutable_preserve!(new_preserves::Vector{Any}, def::Expr, compact::IncrementalCompact)
@@ -1569,12 +1576,18 @@ function sroa_pass!(ir::IRCode, inlining::Union{Nothing,InliningState}=nothing)
         field = try_compute_fieldidx_stmt(compact, stmt, struct_typ)
         field === nothing && continue
 
-        leaves, visited_philikes = collect_leaves(compact, val, struct_typ, 𝕃ₒ, phi_or_ifelse_predecessors)
+        leaves, visited_philikes, pruned_phi_edge = collect_leaves(compact, val, struct_typ, 𝕃ₒ, phi_or_ifelse_predecessors)
         isempty(leaves) && continue
 
         lifted_result = lift_leaves(compact, field, leaves, 𝕃ₒ)
         lifted_result === nothing && continue
         lifted_leaves, any_undef = lifted_result
+        if (any_undef || pruned_phi_edge) &&
+           any(ssa::AnySSAValue -> !isa(compact[ssa][:stmt], PhiNode), visited_philikes)
+            # A `PhiNode` can lack a value for an edge, but an argument of `Core.ifelse` needs one:
+            # codegen may read the type tag of both arguments, whichever is selected
+            continue
+        end
 
         result_t = Union{}
         for v in values(lifted_leaves)
