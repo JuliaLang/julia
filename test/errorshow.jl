@@ -1897,18 +1897,76 @@ end
     # Depending on the debug info available, the sorter frame carries a `MethodInstance`, a
     # `CodeInstance`, or no code at all, so check every spelling rather than just the one
     # this platform happens to produce.
-    kwframe = st[findfirst(frame -> iskwsorterframe(frame, kwsorter_outer), st)]
+    ikwframe = findfirst(frame -> iskwsorterframe(frame, kwsorter_outer), st)
+    kwframe, bodyframe = st[ikwframe], st[ikwframe-1]
     mi = kwframe.linfo isa Core.CodeInstance ? kwframe.linfo.def : kwframe.linfo
     @test mi isa Core.MethodInstance
     userframe = Base.StackTraces.StackFrame(:f, Symbol("user.jl"), 1)
-    kept(frame) = [f.func for (f, _) in Base.process_backtrace(Base.StackFrame[frame, userframe])]
+    kept(frames...) = [f.func for (f, _) in Base.process_backtrace(Base.StackFrame[frames..., userframe])]
     @testset "linfo::$(nameof(typeof(linfo)))" for linfo in Any[mi, mi.cache]
         # recognized by its signature, whichever way the code is attached
-        @test kept(Base.StackTraces.StackFrame(kwframe.func, kwframe.file, kwframe.line,
-                                               linfo, false, false, 0)) == [:f]
+        frame = Base.StackTraces.StackFrame(kwframe.func, kwframe.file, kwframe.line,
+                                            linfo, false, false, 0)
+        @test kept(bodyframe, frame) == [bodyframe.func, :f]
     end
     # with no code attached at all, the frame is recognized by name instead
     @test kept(Base.StackTraces.StackFrame(:kwcall, Symbol("none"), 1)) == [:f]
+end
+
+# If the keyword sorter throws, or a default value that it evaluates, then its frame is the
+# only one for the called function. It is shown as a call of that function (#48670, #53963).
+kwsorter_default(; a = kwsorter_inner(1), b::Int = 2) = a
+kwsorter_undef(x::T; a, b = 1) where {T} = a
+kwsorter_optional(x,
+                  y = 1;
+                  a = kwsorter_inner(1),
+                  b = 2) = error()
+kwsorter_nested(; a = kwsorter_outer(s = 3), b = 2) = a
+Base.@kwdef struct KwsorterKwdef
+    a::Int = kwsorter_inner(1)
+    b::Int = 2
+end
+(::KwsorterKwdef)(; a = kwsorter_inner(1), b = 2) = a
+@testset "kwcall frames without a frame for the body" begin
+    function frames_of(f)
+        bt = try
+            f()
+            return nothing
+        catch
+            catch_backtrace()
+        end
+        str = sprint(Base.show_backtrace, bt)
+        @test !occursin("kwcall", str)
+        return [m[1] for m in eachmatch(r"\] (.*kwsorter.*)"i, str)]
+    end
+    inner = "kwsorter_inner(s::$Int)"
+    @test frames_of(() -> kwsorter_default(b = 1)) == [inner, "kwsorter_default(; b::$Int)"]
+    @test frames_of(() -> kwsorter_default(a = 1, b = "")) == # TypeError
+        ["kwsorter_default(; a::$Int, b::String)"]
+    @test frames_of(() -> kwsorter_undef('x'; b = 1)) == ["kwsorter_undef(x::Char; b::$Int)"]
+    # `invokelatest` has a `kwcall` method, but no frame of its own without keywords
+    @test frames_of(() -> invokelatest(kwsorter_default; b = 1)) ==
+        [inner, "kwsorter_default(; b::$Int)"]
+    # there is one sorter for each number of positional arguments
+    @test frames_of(() -> kwsorter_optional('x'; b = 1)) ==
+        [inner, "kwsorter_optional(x::Char, y::$Int; b::$Int)"]
+    @test frames_of(() -> kwsorter_optional('x'; a = 1)) ==
+        ["kwsorter_optional(x::Char, y::$Int; a::$Int, b::$Int)"]
+    # the body that ran is that of another function
+    @test frames_of(() -> kwsorter_nested(b = 1)) ==
+        [inner, "kwsorter_outer(; s::$Int)", "kwsorter_nested(; b::$Int)"]
+    # with "macro expansion" frames
+    @test frames_of(() -> KwsorterKwdef(b = 1)) == [inner, "$KwsorterKwdef(; b::$Int)"]
+    @test frames_of(() -> KwsorterKwdef(a = 1, b = "")) ==
+        ["$KwsorterKwdef(a::$Int, b::String)", "$KwsorterKwdef(; a::$Int, b::String)"]
+    @test frames_of(() -> KwsorterKwdef(1, 2)(b = 1)) == [inner, "(::$KwsorterKwdef)(; b::$Int)"]
+    # no method accepts the keywords, so none was called
+    @test !any(startswith("kwsorter"), frames_of(() -> kwsorter_default(a = 1, c = 1)))
+    # without the types of a call, the names of the keywords are not known
+    m = which(Core.kwcall, Tuple{@NamedTuple{b::Int}, typeof(kwsorter_undef), Char})
+    frame = Base.StackTraces.StackFrame(m.name, m.file, m.line, m, false, false, 0)
+    @test sprint(Base.StackTraces.show_spec_linfo, frame; context = :backtrace => true) ==
+        "kwsorter_undef(x::T; kws...) where T"
 end
 
 # Test Base.print_with_compare in convert MethodErrors

@@ -317,6 +317,12 @@ function frame_mi(lkup::StackFrame)
     return code
 end
 
+# Whether `m` is a method of `Core.kwcall` for calls of some function with keyword arguments.
+# Usually it is the keyword sorter that lowering makes for a method with keyword arguments:
+# it evaluates the default values and then calls the method that has the body.
+is_kwcall_method(m::Method) = m.name !== :kwcall &&
+    m.sig <: Tuple{typeof(Core.kwcall),NamedTuple,Any,Vararg}
+
 function frame_location(frame::StackFrame)
     if frame.from_c
         Base.Compiler.SourceLocation(0,0,frame.pc,0,frame.line,0)
@@ -403,6 +409,22 @@ function show_spec_sig(io::IO, m::Method, @nospecialize(sig::Type))
                                 demangle=true,
                                 kwargs=zip(kwnames, kwarg_types),
                                 argnames=argnames[m.nkw+2:end])
+    elseif get(io, :backtrace, false)::Bool && is_kwcall_method(m)
+        # in backtraces, rearrange call kwcall(kws, func, pos_args...) to func(pos_args...; kws...)
+        uw = Base.unwrap_unionall(sig)::DataType
+        pos_sig = Base.rewrap_unionall(Tuple{uw.parameters[3:end]...}, sig)
+        kwt = fieldtype(sig, 2)
+        uw_kwt = Base.unwrap_unionall(kwt)
+        kwnames = uw_kwt isa DataType ? uw_kwt.parameters[1] : nothing
+        if kwnames isa Tuple
+            kwargs = Any[(kwnames[i], fieldtype(kwt, i)) for i = 1:length(kwnames)]
+        else
+            kwargs = Any[(:kws, pairs(NamedTuple))] # unknown keywords, printed as `kws...`
+        end
+        Base.show_tuple_as_call(io, m.name, pos_sig;
+                                demangle=true,
+                                kwargs=isempty(kwargs) ? nothing : kwargs,
+                                argnames=argnames[3:end])
     else
         Base.show_tuple_as_call(io, m.name, sig; demangle=true, argnames)
     end
