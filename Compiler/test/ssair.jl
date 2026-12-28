@@ -1196,6 +1196,56 @@ end
 @test_throws UndefVarError undef_phicnode55388(true, true, true)
 @test undef_phicnode55388(false, false, false) === nothing
 
+# Compaction also deletes unused φ, φᶜ and ϒ nodes if they have no defined value (#53640)
+let code = Any[
+        # block 1
+        Expr(:call, :opaque),
+        GotoIfNot(SSAValue(1), 4),
+        # block 2
+        nothing,
+        # block 3
+        PhiNode(Int32[2, 3], Vector{Any}(undef, 2)),
+        ReturnNode(nothing),
+    ]
+    ir = make_ircode(code; ssavaluetypes=Any[Any, Any, Nothing, Union{}, Any])
+    ir[SSAValue(4)][:flag] |= Compiler.IR_FLAGS_REMOVABLE
+    ir = Compiler.compact!(ir)
+    Compiler.verify_ir(ir)
+    @test !any(@nospecialize(x) -> isa(x, PhiNode), ir.stmts.stmt)
+end
+function undef_unused_phi53640(stop, x)
+    while true
+        local y
+        try
+            maythrow55388(x)
+        catch
+            maythrow55388(x)
+        end
+        stop && return y
+    end
+end
+function undef_unused_upsilon53640(x)
+    local y
+    try
+        maythrow55388(x)
+        y = 1
+        maythrow55388(x)
+    catch
+        return @isdefined(y) && y === nothing
+    end
+    return true
+end
+for (f, argt) in ((undef_unused_phi53640, (Bool, Union{Nothing,Int})),
+                  (undef_unused_upsilon53640, (Union{Nothing,Int},)))
+    ir = first(only(Base.code_ircode(f, argt)))
+    @test any(@nospecialize(x) -> isa(x, UpsilonNode), ir.stmts.stmt)
+    @test !any(ir.stmts) do inst
+        isa(inst[:stmt], Union{PhiNode,PhiCNode,UpsilonNode}) && inst[:type] === Union{}
+    end
+end
+@test_throws UndefVarError undef_unused_phi53640(true, 1)
+@test !undef_unused_upsilon53640(nothing)
+
 # a loop at the start of a catch block, so the catch block is also the loop header
 function catch_loop_header(r)
     x = 0
