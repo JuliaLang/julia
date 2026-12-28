@@ -192,6 +192,9 @@ unsafe_convert(::Type{Ptr{T}}, r::Ref{NTuple{N,T}}) where {N,T} =
     convert(Ptr{T}, unsafe_convert(Ptr{NTuple{N,T}}, r))
 unsafe_convert(::Type{Ptr{T}}, r::Ptr{NTuple{N,T}}) where {N,T} =
     convert(Ptr{T}, r)
+# Every tuple is an NTuple{N,Any}, but its data is not an array of references in general.
+# As Ref{Any}, pass a reference to the tuple itself, as for any other value.
+cconvert(::Type{Ref{Any}}, t::Tuple) = Ref{Any}(t)
 
 ###
 
