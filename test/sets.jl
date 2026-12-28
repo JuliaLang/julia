@@ -530,6 +530,57 @@ end
     @test !isdisjoint(eps()/4:.1:.71, 0:.1:1)
 end
 
+# issues #61893 and #63313: like `Set`, all set functions compare elements with `isequal`,
+# whatever the types and lengths of their arguments
+@testset "set functions compare with isequal" begin
+    elts = Any[0, 0.0, -0.0, 1, 1.0, complex(1.0, -0.0), NaN, missing, [NaN], 1 => NaN]
+    containers = (identity, Set, v -> (x for x in v), v -> Iterators.filter(Returns(true), v))
+    for x in elts, y in elts, n in (1, 100), F in containers, G in containers
+        a, b = F(fill!(Vector{Any}(undef, n), x)), G(fill!(Vector{Any}(undef, n), y))
+        eq = isequal(x, y)
+        @test issubset(a, b) === eq
+        @test issetequal(a, b) === eq
+        @test isdisjoint(a, b) === !eq
+        @test isempty(intersect(a, b)) === !eq
+    end
+    for (a, b) in (((0.0,), (-0.0,)), ([-0.0], fill(0.0, 70)), ([-0.0], fill(0.0, 71)))
+        @test !issubset(a, b)
+        @test isdisjoint(a, b)
+    end
+    @test (NaN, missing) ⊆ (1, missing, NaN)
+    @test !isdisjoint((NaN,), (1, NaN))
+
+    # `in` is fast for these. For ranges, it ignores the sign of a zero.
+    elts = Any[0, 0.0, -0.0, 1, 1.0, complex(0.0), complex(0.0, -0.0), complex(1.0, -0.0),
+               NaN, missing, "a"]
+    for r in (0:5, 1:5, 4:-2:-4, big(0):big(5), Base.IdentityUnitRange(-2:2), 0//1:1//2:3//1,
+              0.0:0.5:5.0, 1.0:-0.5:-1.0, range(0.0, 0.0, length=3), LinRange(-1.0, 1.0, 3),
+              # these contain -0.0
+              -StepRangeLen(0.0, 1.0, 3), LinRange(-1.0, -0.0, 3),
+              BitSet(0:5), BitSet(1:5))
+        for x in elts
+            isin = any(isequal(x), collect(r))
+            @test issubset(Any[x], r) === isin
+            @test isdisjoint(Any[x], r) === !isin
+            @test isdisjoint(r, Any[x]) === !isin
+            @test isempty(intersect(Any[x], r)) === !isin
+            @test isempty(intersect(r, Any[x])) === !isin
+            @test isempty(intersect(Set(Any[x]), r)) === !isin
+        end
+    end
+    @test isempty(intersect(0.0:1.0:2.0, -StepRangeLen(0.0, 1.0, 3)))
+    @test isdisjoint(0.0:1.0:2.0, -StepRangeLen(0.0, 1.0, 3))
+
+    # `in` compares the values of a dictionary with `==`
+    for (x, y) in ((0.0, -0.0), (NaN, NaN), (missing, missing), (1, 1.0))
+        d = Dict(1 => y, 2 => y)
+        eq = isequal(x, y)
+        @test issubset([1 => x], d) === eq
+        @test isdisjoint([1 => x], d) === !eq
+        @test isempty(intersect(Set([1 => x]), d)) === !eq
+    end
+end
+
 @testset "unique" begin
     u = @inferred(unique([1, 1, 2]))
     @test in(1, u)
@@ -1080,6 +1131,8 @@ Base.IteratorSize(::Type{<:OpenInterval}) = Base.SizeUnknown()
     i = OpenInterval(2, 4)
     @test 3 ∈ i
     @test issubset(3, i)
+    @test issubset([2.5, 3], i)
+    @test !issubset([2, 3], i)
 end
 
 @testset "IdSet" begin
