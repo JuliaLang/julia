@@ -2645,7 +2645,8 @@ end
 
 # returns `nothing` if require found a precompile cache for this sourcepath, but couldn't load it or it was stale
 # returns the set of modules restored if the cache load succeeded
-@constprop :none function _require_search_from_serialized(pkg::PkgId, sourcespec::PkgLoadSpec, build_id::UInt128, stalecheck::Bool; @nospecialize(reasons::Union{Dict{Symbol,Int},Nothing}=nothing), DEPOT_PATH::typeof(DEPOT_PATH)=DEPOT_PATH)
+# if `env` is given, dependencies are looked up only there, and not in the load path
+@constprop :none function _require_search_from_serialized(pkg::PkgId, sourcespec::PkgLoadSpec, build_id::UInt128, stalecheck::Bool; @nospecialize(reasons::Union{Dict{Symbol,Int},Nothing}=nothing), DEPOT_PATH::typeof(DEPOT_PATH)=DEPOT_PATH, env::Union{Nothing,String}=nothing)
     assert_havelock(require_lock)
     newdeps = PkgId[]
     try_build_ids = UInt128[build_id]
@@ -2672,7 +2673,7 @@ end
             tried += 1
             trusted = path_to_try === pre
             # Checksums read the whole file, so check them after the deps.
-            staledeps = stale_cachefile(pkg, build_id, sourcespec, path_to_try; reasons,
+            staledeps = stale_cachefile(pkg, build_id, sourcespec, path_to_try; reasons, env,
                                         stalecheck = stalecheck && !trusted, verify_checksums = false, check_prefs = !trusted)
             if staledeps === true
                 continue
@@ -2724,7 +2725,7 @@ end
                     privatedep = maybe_loaded_precompile(modkey, modbuild_id)
                     for modpath_to_try in modpaths
                         modtrusted = modpath_to_try === mpre
-                        modstaledeps = stale_cachefile(modkey, modbuild_id, modspec, modpath_to_try;
+                        modstaledeps = stale_cachefile(modkey, modbuild_id, modspec, modpath_to_try; env,
                                                        stalecheck = stalecheck && !modtrusted, verify_checksums = !modtrusted && privatedep === nothing, split_checksums = false,
                                                        check_prefs = !modtrusted)
                         if modstaledeps === true
@@ -2756,7 +2757,10 @@ end
                     dep = staledeps[i]
                     dep isa Module && continue
                     modspec, modkey, modbuild_id, modcachepath, modstaledeps, modocachepath = dep::Tuple{PkgLoadSpec, PkgId, UInt128, String, Vector{Any}, Union{Nothing, String}}
-                    set_pkgorigin_version_path(modkey, modspec.path)
+                    # if another copy is loaded publicly, `pathof` must keep describing that one
+                    if env === nothing || maybe_root_module(modkey) === nothing
+                        set_pkgorigin_version_path(modkey, modspec.path, env)
+                    end
                     dep = _include_from_serialized(modkey, modcachepath, modocachepath, modstaledeps; register = stalecheck)
                     if !isa(dep, Module)
                         @debug "Rejecting cache file $path_to_try because required dependency $modkey failed to load from cache file for $modcachepath." exception=dep
@@ -2787,8 +2791,10 @@ end
                     end_loading(modkey, nothing)
                 end
                 for modkey in newdeps
+                    # a private copy gets its extension triggers once it is loaded publicly
+                    stalecheck || continue
                     insert_extension_triggers(modkey)
-                    stalecheck && run_package_callbacks(modkey)
+                    run_package_callbacks(modkey)
                 end
                 empty!(newdeps)
             end
@@ -3476,7 +3482,8 @@ function unreference_module(key::PkgId)
 end
 
 # whoever takes the package_locks[pkg] must call this function immediately
-function set_pkgorigin_version_path(pkg::PkgId, path::String)
+# give `env` if `path` was found there, and not through the load path
+function set_pkgorigin_version_path(pkg::PkgId, path::String, env::Union{Nothing,String}=nothing)
     assert_havelock(require_lock)
     pkgorigin = get!(PkgOrigin, pkgorigins, pkg)
     # Pkg needs access to the version of packages in the sysimage.
@@ -3484,7 +3491,7 @@ function set_pkgorigin_version_path(pkg::PkgId, path::String)
         pkgorigin.version = get_pkgversion_from_path(joinpath(dirname(path), ".."))
     end
     pkgorigin.path = path
-    pkgorigin.revision = get_pkgrevision_from_env(pkg, path)
+    pkgorigin.revision = env === nothing ? get_pkgrevision_from_env(pkg, path) : nothing
     nothing
 end
 
@@ -3792,8 +3799,8 @@ function __require_stdlib(package_uuidkey::PkgId, ext::Union{Nothing, String}, f
             else
                 sourcepath = find_ext_path(normpath(joinpath(env, package_uuidkey.name)), ext)
             end
-            set_pkgorigin_version_path(this_uuidkey, sourcepath)
-            newm = _require_search_from_serialized(this_uuidkey, PkgLoadSpec(sourcepath, LATEST_EDITION), UInt128(0), false; DEPOT_PATH=depot_path)
+            set_pkgorigin_version_path(this_uuidkey, sourcepath, env)
+            newm = _require_search_from_serialized(this_uuidkey, PkgLoadSpec(sourcepath, LATEST_EDITION), UInt128(0), false; DEPOT_PATH=depot_path, env)
         end
     finally
         end_loading(this_uuidkey, newm)
@@ -5459,7 +5466,8 @@ end
 @constprop :none function stale_cachefile(modkey::PkgId, build_id::UInt128, modspec::PkgLoadSpec, cachefile::String;
                                           ignore_loaded::Bool=false, requested_flags::CacheFlags=CacheFlags(),
                                           reasons::Union{Dict{Symbol,Int},Nothing}=nothing, stalecheck::Bool=true,
-                                          verify_checksums::Bool=true, split_checksums::Bool=true, check_prefs::Bool=true)
+                                          verify_checksums::Bool=true, split_checksums::Bool=true, check_prefs::Bool=true,
+                                          env::Union{Nothing,String}=nothing)
     # n.b.: this function does nearly all of the file validation, not just those checks related to stale, so the name is potentially unclear
     io = try
         open(cachefile, "r")
@@ -5597,8 +5605,8 @@ end
                     return true # Won't be able to fulfill dependency
                 end
             end
-            spec = locate_package_load_spec(req_key) # TODO: add env and/or skip this when stalecheck is false
-            if spec === nothing
+            spec = env === nothing ? locate_package_load_spec(req_key) : manifest_uuid_load_spec(env, req_key)
+            if !(spec isa PkgLoadSpec)
                 @debug "Rejecting cache file $cachefile because dependency $req_key not found."
                 record_reason(reasons, :dep_missing)
                 return true # Won't be able to fulfill dependency

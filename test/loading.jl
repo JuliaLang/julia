@@ -3129,6 +3129,53 @@ end
     @test success(pipeline(cmd; stdout, stderr))
 end
 
+@testset "require_stdlib in an environment with an invalid project or manifest" begin
+    # The REPL and its Pkg mode must load there too, if the bundled caches can be used
+    flags = `--check-bounds=auto --code-coverage=none --pkgimages=yes`
+    script = """
+    REPL = Base.require_stdlib(Base.PkgId(Base.UUID("3fa0cd96-eef1-5676-8a61-b3b8758bbffb"), "REPL"))
+    REPL.load_pkg() isa Module || exit(1)
+    """
+    conflict = "<<<<<<< HEAD\n"
+    for files in (("Project.toml" => conflict,), ("Project.toml" => "[deps]\n", "Manifest.toml" => conflict))
+        dir = mktempdir()
+        for (name, content) in files
+            write(joinpath(dir, name), content)
+        end
+        cmd = addenv(`$(Base.julia_cmd()) $flags --startup-file=no --project=$dir -e $script`,
+                     "JULIA_LOAD_PATH" => Sys.iswindows() ? "@;@stdlib" : "@:@stdlib")
+        @test success(pipeline(cmd; stdout, stderr))
+    end
+end
+
+@testset "path of a stdlib that is loaded both with require_stdlib and from the environment" begin
+    # `require_stdlib` loads the bundled copy of Printf, on which Dates depends
+    flags = `--check-bounds=auto --code-coverage=none --pkgimages=yes`
+    depot_path = mkdepottempdir()
+    dir = mktempdir()
+    printf_uuid = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+    mkpath(joinpath(dir, "Printf", "src"))
+    write(joinpath(dir, "Printf", "Project.toml"), "name = \"Printf\"\nuuid = \"$printf_uuid\"\nversion = \"99.0.0\"\n")
+    write(joinpath(dir, "Printf", "src", "Printf.jl"), "module Printf\nend\n")
+    load_private = """
+    Base.require_stdlib(Base.PkgId(Base.UUID("ade2ca70-3891-5945-98fb-dc099432e06a"), "Dates"))
+    """
+    check_private = """
+    private = only(Base.loaded_precompiles[Base.PkgId(Base.UUID($(repr(printf_uuid))), "Printf")])
+    @test pathof(private) == joinpath(Sys.STDLIB, "Printf", "src", "Printf.jl")
+    """
+    load_public = "using Printf"
+    check_public = "@test pathof(Printf) == $(repr(joinpath(dir, "Printf", "src", "Printf.jl")))"
+    sep = Sys.iswindows() ? ';' : ':'
+    for steps in ((load_private, check_private, load_public, check_public),
+                  (load_public, load_private, check_public))
+        script = join(("using Test", "pushfirst!(LOAD_PATH, $(repr(dir)))", steps...), '\n')
+        cmd = addenv(`$(Base.julia_cmd()) $flags --startup-file=no -e $script`,
+                     "JULIA_DEPOT_PATH" => depot_path * sep)
+        @test success(pipeline(cmd; stdout, stderr))
+    end
+end
+
 @testset "dependency loaded with require_stdlib is checked against the environment" begin
     # A manifest from before JuliaSyntaxHighlighting changed its UUID (#59365).
     depot_path = mkdepottempdir()
