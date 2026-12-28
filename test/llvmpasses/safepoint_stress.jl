@@ -27,3 +27,34 @@ println("""
     ret void
 }
 """)
+
+# `%arg` stays in the GC frame, so the error branches don't store it again. The checks have no
+# safepoint: this takes many minutes if the pass goes back through them for each error branch.
+println("""
+define void @stress_blocks(ptr %cond) {
+    %pgcstack = call ptr @julia.get_pgcstack()
+    %arg = call ptr addrspace(10) @alloc()
+    call void @one_arg_boxed(ptr addrspace(10) %arg)
+    br label %check1
+""")
+
+# CHECK-LABEL: @stress_blocks
+# CHECK: store ptr addrspace(10) %arg,
+# CHECK: err50000:
+# CHECK-NEXT: call void @one_arg_boxed(ptr addrspace(10) %arg)
+for i = 1:50000
+    println("""
+    check$i:
+        %cond$i = load volatile i1, ptr %cond
+        br i1 %cond$i, label %err$i, label %check$(i+1)
+    err$i:
+        call void @one_arg_boxed(ptr addrspace(10) %arg)
+        unreachable
+    """)
+end
+
+println("""
+check50001:
+    ret void
+}
+""")
