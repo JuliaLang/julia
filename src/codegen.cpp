@@ -2865,6 +2865,9 @@ static inline jl_cgval_t mark_julia_type(jl_codectx_t &ctx, Value *v, bool isbox
         return ghostValue(ctx, typ);
     if (isboxed)
         return jl_cgval_t(v, isboxed, typ, NULL, best_aliasinfo(ctx, typ), jl_gc_roots_t());
+    // A byte from memory or from C can have more than the lowest bit set
+    if (v && typ == (jl_value_t*)jl_bool_type && !v->getType()->isIntegerTy(1))
+        v = ctx.builder.CreateTrunc(v, getInt1Ty(ctx.builder.getContext()));
     if (v && v->getType()->isAggregateType()) {
         // eagerly put this back onto the stack
         // llvm mem2reg pass will remove this if unneeded

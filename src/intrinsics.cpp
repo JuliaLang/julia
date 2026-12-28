@@ -194,7 +194,7 @@ static Constant *julia_const_to_llvm(jl_codectx_t &ctx, const void *ptr, jl_data
         bt = (jl_datatype_t*)jl_tparam0(bt);
 
     if (bt == jl_bool_type)
-        return ConstantInt::get(getInt8Ty(ctx.builder.getContext()), (*(const uint8_t*)ptr) ? 1 : 0);
+        return ConstantInt::get(getInt8Ty(ctx.builder.getContext()), *(const uint8_t*)ptr & 1);
 
     if (type_is_ghost(lt))
         return PoisonValue::get(lt);
@@ -495,16 +495,12 @@ static Value *emit_unbox(jl_codectx_t &ctx, Type *to, const jl_cgval_t &x, Maybe
         jl_aliasinfo_t ai = x.aliasinfo;
         Instruction *unbox_load = ai.decorateInst(ctx.builder.CreateLoad(getInt8Ty(ctx.builder.getContext()), p));
         setName(ctx.emission_context, unbox_load, p->getName() + ".unbox");
-        if (x.typ == (jl_value_t*)jl_bool_type)
+        if (x.typ == (jl_value_t*)jl_bool_type && x.isboxed) // `jl_true` or `jl_false`
             unbox_load->setMetadata(LLVMContext::MD_range, MDNode::get(ctx.builder.getContext(), {
                 ConstantAsMetadata::get(ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 0)),
                 ConstantAsMetadata::get(ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 2)) }));
-        Value *unboxed;
-        if (to->isIntegerTy(1))
-            unboxed = ctx.builder.CreateTrunc(unbox_load, to);
-        else
-            unboxed = unbox_load; // `to` must be Int8Ty
-        return unboxed;
+        Value *unboxed = ctx.builder.CreateTrunc(unbox_load, getInt1Ty(ctx.builder.getContext()));
+        return ctx.builder.CreateZExt(unboxed, to); // `to` is i1 or i8
     }
 
     Align alignment = align ? *align :
@@ -549,6 +545,14 @@ static void emit_unbox_store(jl_codectx_t &ctx, const jl_cgval_t &x, Value *dest
     if (!x.ispointer()) { // already unboxed, but sometimes need conversion (e.g. f32 -> i32)
         assert(x.V);
         Value *unboxed = zext_struct_helper(ctx, x.V, julia_memory_access_type(x.V->getType(), x.typ));
+        StoreInst *store = ctx.builder.CreateAlignedStore(unboxed, dest, align_dst);
+        store->setVolatile(isVolatile);
+        dest_ai.decorateInst(store);
+        return;
+    }
+
+    if (x.typ == (jl_value_t*)jl_bool_type) { // don't copy the unused bits
+        Value *unboxed = emit_unbox(ctx, getInt8Ty(ctx.builder.getContext()), x);
         StoreInst *store = ctx.builder.CreateAlignedStore(unboxed, dest, align_dst);
         store->setVolatile(isVolatile);
         dest_ai.decorateInst(store);
@@ -631,6 +635,9 @@ static jl_cgval_t generic_bitcast(jl_codectx_t &ctx, ArrayRef<jl_cgval_t> argv) 
         vx = v.V;
     else if (v.constant)
         vx = julia_const_to_llvm(ctx, v.constant);
+
+    if (vx == NULL && v.typ == (jl_value_t*)jl_bool_type)
+        vx = emit_unbox(ctx, getInt1Ty(ctx.builder.getContext()), v);
 
     if (vx == NULL) {
         // try to load as original Type, to preserve llvm optimizations

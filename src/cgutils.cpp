@@ -2660,15 +2660,6 @@ static jl_cgval_t typed_load(jl_codectx_t &ctx, Value *ptr, Value *idx_0based, j
         if (first_ptr)
             null_pointer_check(ctx, first_ptr, nullcheck);
     }
-    if (jltype == (jl_value_t*)jl_bool_type) { // "freeze" undef memory to a valid value
-        // NOTE: if we zero-initialize arrays, this optimization should become valid
-        //load->setMetadata(LLVMContext::MD_range, MDNode::get(ctx.builder.getContext(), {
-        //    ConstantAsMetadata::get(ConstantInt::get(T_int8, 0)),
-        //    ConstantAsMetadata::get(ConstantInt::get(T_int8, 2)) }));
-        if (intcast)
-            instr = ctx.builder.CreateAlignedLoad(intcast->getAllocatedType(), intcast, Align(alignment));
-        instr = ctx.builder.CreateTrunc(instr, getInt1Ty(ctx.builder.getContext()));
-    }
     if (instr)
         return mark_julia_type(ctx, instr, isboxed, jltype);
     else

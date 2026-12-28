@@ -1261,3 +1261,27 @@ end
     @test !Base.datatype_haspadding(Bool)
     @test Base.datatype_haspadding(OneBit.Bool)
 end
+
+# Memory and C can hold a byte other than 0 or 1 for a `Bool`. Loads take the lowest bit, and
+# stores and `ccall` arguments are always 0 or 1.
+mutable struct BoolField; x::Bool; end
+mutable struct BoolUnionField; x::Union{Bool,Nothing}; end
+@testset "Bool with other bits set: $(repr(b))" for b in (0x02, 0x03, 0xfe, 0xff)
+    setbyte!(r) = (GC.@preserve r unsafe_store!(Ptr{UInt8}(pointer_from_objref(r)), b); r)
+    getbyte(r) = GC.@preserve r unsafe_load(Ptr{UInt8}(pointer_from_objref(r)))
+    uses(x) = (UInt8(x), Int(x), x ? 1 : 2, !x, x === true, Core.bitcast(UInt8, x))
+    @noinline load_field(r) = (x = r.x; x isa Bool ? uses(x) : nothing)
+    @noinline load_index(t, i) = uses(t[i])
+    @noinline copy_field!(to, from) = (x = from.x; x isa Bool && (to.x = x); to)
+    byte = @cfunction(identity, UInt8, (UInt8,))
+    @noinline from_c(b) = uses(ccall(byte, Bool, (UInt8,), b))
+    @noinline to_c(r) = (x = r.x; x isa Bool ? ccall(byte, UInt8, (Bool,), x) : nothing)
+
+    expected = uses(isodd(b))
+    @test load_field(setbyte!(BoolField(false))) === expected
+    @test load_field(setbyte!(BoolUnionField(false))) === expected
+    @test load_index(reinterpret(NTuple{2,Bool}, [b, 0x00])[1], 1) === expected
+    @test from_c(b) === expected
+    @test to_c(setbyte!(BoolUnionField(false))) === b & 0x01
+    @test getbyte(copy_field!(BoolField(iseven(b)), setbyte!(BoolUnionField(false)))) === b & 0x01
+end
