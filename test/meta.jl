@@ -461,6 +461,51 @@ end
     # the flisp parser reports errors as plain strings
     fl_parse(args...) = Base.fl_parse(args..., (1, 14))
     @test_throws Meta.ParseError("\"*\" is not a unary operator") Meta.parse("1 +* 2", 1; _parse=fl_parse)
+
+    # `type` decides what is returned, also if the parser only knows `Expr`
+    for str in ("x", "1", ":x", "\"s\"", "f(x) = 1", "f(", "1 +* 2", "1 2")
+        ex = Meta.parse(str; raise=false, type=Base.Syntax, _parse=fl_parse)
+        @test ex isa Base.Syntax
+        @test Base.syntax_to_expr(ex) == Meta.parse(str; raise=false, _parse=fl_parse)
+    end
+    @test Meta.parse(" "; type=Base.Syntax, _parse=fl_parse) === nothing
+    @test_throws Meta.ParseError("\"*\" is not a unary operator") Meta.parse("1 +* 2"; type=Base.Syntax, _parse=fl_parse)
+    ex, pos = Meta.parseatom("x y", 1; filename="a.jl", lineno=3, type=Base.Syntax, _parse=fl_parse)
+    @test Base.first_linenode(ex) == LineNumberNode(3, Symbol("a.jl"))
+    @test pos == 2
+end
+
+# Like the registered versions of JuliaSyntax, which know neither editions nor `Syntax`
+module OldParser
+const _has_v1_10_hooks = true
+parser_hook(code, filename, lineno, offset, options) =
+    Base.JuliaSyntax.core_parser_hook(code, filename, lineno, offset, options)
+end
+
+@testset "Core._parse may return Expr" begin
+    orig_parser = Core._parse
+    Core._setparser!(OldParser.parser_hook)
+    try
+        m = Module()
+        @test include_string(m, "x = 1\nx + 1") == 2
+        @test include_string(ex -> :(2 * $ex), m, "x + 2") == 6
+        for (str, T) in ("x = 1\n\nerror()" => ErrorException, "x = 1\n\nf(" => Meta.ParseError)
+            err = try
+                include_string(m, str, "a.jl")
+            catch e
+                e
+            end
+            @test err isa LoadError
+            @test (err.file, err.line) == ("a.jl", 3)
+            @test err.error isa T
+        end
+        # the REPLs read another line if the input is incomplete
+        ex = Base.parse_input_line("function f()"; type=Base.Syntax)
+        @test ex isa Base.Syntax
+        @test Base.head(ex) === :incomplete
+    finally
+        Core._setparser!(orig_parser)
+    end
 end
 
 const escape_test_var = :from_caller
