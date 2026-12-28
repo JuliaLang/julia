@@ -799,6 +799,18 @@ end
     @test A == [1 2; 3 10]
 end
 
+@testset "get with a default for a range with offset axes" begin
+    v = OffsetArray([10, 20, 30], 0:2)
+    @test get(v, axes(v, 1), -1) == v
+    A = [1 3; 2 4]
+    for X in (v, parent(v), A), r in (0:2, -1:1, 2:7, -5:9, 20:22, -9:-7, 4:3), i1 in (-2, 1, 3)
+        I = OffsetArrays.IdOffsetRange(values=r, indices=i1:i1+length(r)-1)
+        R = get(X, I, -1)
+        @test axes(R) == axes(I)
+        @test all(i -> R[i] == get(X, I[i], -1), eachindex(I))
+    end
+end
+
 @testset "IdentityUnitRange indexing" begin
     a = OffsetVector(3:4, 2:3)
     ax = IdentityUnitRange(2:3)

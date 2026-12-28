@@ -1670,6 +1670,7 @@ get(f::Callable, A::AbstractArray, I::Dims) = checkbounds(Bool, A, I...) ? A[I..
 function get!(X::AbstractVector{T}, A::AbstractVector, I::Union{AbstractRange,AbstractVector{Int}}, default::T) where T
     # 1d is not linear indexing
     ind = findall(in(axes1(A)), I)
+    isempty(ind) && return fill!(X, default)
     X[ind] = A[I[ind]]
     Xind = axes1(X)
     fill!(view(X, first(Xind):first(ind)-1), default)
@@ -1679,9 +1680,10 @@ end
 function get!(X::AbstractArray{T}, A::AbstractArray, I::Union{AbstractRange,AbstractVector{Int}}, default::T) where T
     # Linear indexing
     ind = findall(in(1:length(A)), I)
+    isempty(ind) && return fill!(X, default)
     X[ind] = A[I[ind]]
-    fill!(view(X, 1:first(ind)-1), default)
-    fill!(view(X, last(ind)+1:length(X)), default)
+    fill!(view(X, firstindex(X):first(ind)-1), default)
+    fill!(view(X, last(ind)+1:lastindex(X)), default)
     X
 end
 
