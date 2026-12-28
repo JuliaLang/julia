@@ -1273,10 +1273,12 @@ mutable struct UnusedBitsUnion{T}; x::Union{T,Nothing}; end
     @noinline to_tuple!(to, from) = (to[] = (from[].x, 7); to)
     @noinline to_union!(to, from) = (to.x = from[].x; to)
     @noinline copy_union!(to, from) = (to.x = from.x; to)
+    @noinline to_pointer!(to, from) = (GC.@preserve to unsafe_store!(Ptr{T}(pointer_from_objref(to)), from[].x); to)
     from = dirty(Ref(UnusedBitsField{T}(x)))
     @test firstbyte(to_tuple!(Ref((x, 0)), from)) === 0x03
     @test firstbyte(to_union!(UnusedBitsUnion{T}(nothing), from)) === 0x03
     @test firstbyte(copy_union!(UnusedBitsUnion{T}(nothing), dirty(UnusedBitsUnion{T}(x)))) === 0x03
+    @test firstbyte(to_pointer!(Ref(x), from)) === 0x03
 end
 
 primitive type UnusedBits24 24 end # the padding is a whole byte

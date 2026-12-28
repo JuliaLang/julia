@@ -992,10 +992,7 @@ static jl_cgval_t emit_pointerset(jl_codectx_t &ctx, ArrayRef<jl_cgval_t> argv) 
         setName(ctx.emission_context, im1, "pointerset_offset");
         auto gep = emit_ptrgep(ctx, thePtr, im1);
         setName(ctx.emission_context, gep, "pointerset_ptr");
-        if (!x.inline_roots.empty())
-            recombine_value(ctx, x, gep, jl_aliasinfo_t(), Align(align_nb), false);
-        else
-            emit_memcpy(ctx, gep, jl_aliasinfo_t(), x, size, Align(align_nb), Align(julia_alignment(ety)));
+        emit_unbox_store(ctx, x, gep, jl_aliasinfo_t(), Align(julia_alignment(ety)), Align(align_nb), false);
     }
     else {
         bool isboxed;
