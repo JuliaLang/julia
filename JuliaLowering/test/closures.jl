@@ -1884,7 +1884,7 @@ end
     """) == (1,2)
 
     # Inner methods in control flow are known to be buggy/discouraged
-    @test_warn r"Method definition inner\(\).*overwritten" @test JuliaLowering.include_string(test_mod, """
+    @test_warn r"Method definition \(::.*#inner#.*\)\(\).*overwritten" @test JuliaLowering.include_string(test_mod, """
     begin
         function f_if_redefines_inner(cond)
             function inner(); 1; end
@@ -1897,7 +1897,7 @@ end
     end
     """) == (2,2)
 
-    @test_warn r"Method definition inner\(\).*overwritten" @test JuliaLowering.include_string(test_mod, """
+    @test_warn r"Method definition \(::.*#inner#.*\)\(\).*overwritten" @test JuliaLowering.include_string(test_mod, """
     begin
         function f_let_redefines_inner()
             local a,b
@@ -2297,8 +2297,8 @@ end
         g() = 2
         g()
     end; f())
-    @test_warn "Method definition g() in module anonymous at" @test_throws UndefVarError fl_eval(Module(), ex_undef_inner)
-    @test_warn "Method definition g() in module anonymous at" @test_throws UndefVarError jl_eval(Module(), ex_undef_inner)
+    @test_warn r"Method definition \(::.*#g#f.*\)\(\) in module anonymous at" @test_throws UndefVarError fl_eval(Module(), ex_undef_inner)
+    @test_warn r"Method definition \(::.*#g#f.*\)\(\) in module anonymous at" @test_throws UndefVarError jl_eval(Module(), ex_undef_inner)
 
     # flisp's "scan the thunk for non-short method defs upon seeing a short
     # method def" behaviour is not currently implemented
