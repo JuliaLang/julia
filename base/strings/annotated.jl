@@ -581,8 +581,7 @@ function eachregion(s::AnnotatedString, subregion::UnitRange{Int}=firstindex(s):
         return RegionIterator(s.string, UnitRange{Int}[], Vector{Annotation}[])
     events = annotation_events(s, subregion)
     isempty(events) && return RegionIterator(s.string, [subregion], [Annotation[]])
-    annotvals = Annotation[
-        (; label, value) for (; label, value) in annotations(s)]
+    strannots = annotations(s) # For the whole string, so copy only those that a region needs
     regions = Vector{UnitRange{Int}}()
     annots = Vector{Vector{Annotation}}()
     pos = first(events).pos
@@ -594,7 +593,7 @@ function eachregion(s::AnnotatedString, subregion::UnitRange{Int}=firstindex(s):
     for event in events
         if event.pos != pos
             push!(regions, pos:prevind(s, event.pos))
-            push!(annots, annotvals[activelist])
+            push!(annots, Annotation[Annotation(strannots[i]) for i in activelist])
             pos = event.pos
         end
         if event.active

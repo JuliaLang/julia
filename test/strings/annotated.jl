@@ -422,6 +422,15 @@ end
     @test annregions("𝟏x", [(1:4, :face, :red)]) ==
         [("𝟏", [(:face, :red)]),
          ("x", [])]
+    # The annotations of the rest of the string are not copied for a substring
+    let str(n) = Base.AnnotatedString("ab "^n, [(3i+1:3i+2, :face, Symbol(:f, i)) for i in 0:n-1]),
+        few = SubString(str(3), 4, 6), many = SubString(str(1000), 4, 6)
+        allocs(s) = @allocated Base.eachregion(s)
+        @test collect(Base.eachregion(many)) == collect(Base.eachregion(few)) ==
+            [("ab", [(label=:face, value=:f1)]), (" ", [])]
+        allocs(few)
+        @test allocs(many) == allocs(few)
+    end
 end
 
 @testset "Replacement" begin
