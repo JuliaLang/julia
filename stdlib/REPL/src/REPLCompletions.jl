@@ -365,7 +365,16 @@ end
 
 function joinpath_withsep(dir, path; dirsep)
     dir == "" && return path
-    dir[end] == dirsep ? dir * path : dir * dirsep * path
+    # A root directory ends with a separator already, on Windows with either `/` or `\`
+    Base.Filesystem.isseparator(dir[end]) ? dir * path : dir * dirsep * path
+end
+
+# The separator with which to complete `path`, given that of the platform. Windows accepts both
+# `/` and `\`, so continue with the last one in `path`, rather than replace what was typed.
+function typed_dirsep(path, dirsep)
+    dirsep == '\\' || return dirsep
+    i = findlast(in(('/', '\\')), path)
+    return i === nothing ? dirsep : path[i]
 end
 
 const PATH_cache_lock = Base.ReentrantLock()
@@ -1485,7 +1494,8 @@ function complete_path_string(path, hint::Bool=false;
         p
     end
 
-    paths, dir, success = complete_path(path; dirsep, kws...)
+    sep = typed_dirsep(path, dirsep)
+    paths, dir, success = complete_path(path; dirsep=sep, kws...)
 
     # For string literals (not backtick commands): when the path already exists
     # or has no completions, expand ~ to the absolute path so the user sees the
@@ -1511,7 +1521,7 @@ function complete_path_string(path, hint::Bool=false;
     local dir_for_paths = dir
 
     map!(paths) do c::PathCompletion
-        p = joinpath_withsep(dir_for_paths, c.path; dirsep)
+        p = joinpath_withsep(dir_for_paths, c.path; dirsep=sep)
         PathCompletion(escape(p))
     end
     return sort!(paths, by=p->p.path), success

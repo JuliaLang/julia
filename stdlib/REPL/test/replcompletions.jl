@@ -1392,11 +1392,11 @@ let current_dir, forbidden
                 e isa Base.IOError && occursin("ELOOP", e.msg)
             end
             c, r = test_complete("\"$(escape_string(path))/selfsym")
-            @test c == [escape_string(joinpath(path, "selfsymlink")) * "\""]
+            @test c == ["$(escape_string(path))/selfsymlink\""]
             # Directly before an existing closing quote, which gets replaced too
             s = "f(\"$(escape_string(path))/selfsym|\")"
             c, r = test_complete_pos(s)
-            @test c == [escape_string(joinpath(path, "selfsymlink")) * "\""]
+            @test c == ["$(escape_string(path))/selfsymlink\""]
             @test r == 4:lastindex(s) - 2
         end
     end
@@ -1633,7 +1633,7 @@ if Sys.iswindows()
         s = "cd(\"../"
         c,r = test_complete(s)
         @test r == 5:7
-        @test "..\\\\$temp_name\\\\" in c
+        @test "../$temp_name/" in c
 
         s = "cd(\"$(file[1:2])"
         c,r = test_complete(s)
@@ -1641,6 +1641,27 @@ if Sys.iswindows()
         @test (length(c) > 1 && file in c) || (["$file\""] == c)
     end
     rm(tmp)
+
+    # No second separator after the root of a drive (issue #60342)
+    @test "C:/Users/" in test_complete("\"C:/Us")[1]
+    @test "C:\\\\Users\\\\" in test_complete("\"C:\\\\Us")[1]
+    @test "'C:\\Users/'" in test_scomplete("cd C:\\\\Us")[1]
+end
+
+# On Windows, where `dirsep` is '\\', paths in strings are completed with the separator that was
+# typed last, so that the completion starts with what was typed (issue #60342)
+mktempdir() do path
+    complete(s) = completion_text.(REPLCompletions.complete_path_string(s; string_escape=true, dirsep='\\')[1])
+    dir = replace(realpath(path), '\\' => '/')
+    mkpath(joinpath(path, "source", "repos"))
+    root, top = splitpath(dir)
+    @test "$root$top/" in complete("$root$top")
+    @test complete("$dir/sou") == ["$dir/source/"]
+    @test complete("$dir/source/") == ["$dir/source/repos/"]
+    @test test_complete("\"$dir/source/r")[1] == ["$dir/source/repos/"]
+    cd(path) do
+        @test complete("sou") == ["source\\\\"]
+    end
 end
 
 # Completing in the middle of a path also replaces the rest of it if the completion ends with it
