@@ -290,7 +290,7 @@ static const char opts[]  =
     " --check-bounds={yes|no|auto*}                 Emit bounds checks always, never, or respect\n"
     "                                               @inbounds declarations ($)\n"
     " --math-mode={ieee|user*}                      Always follow `ieee` floating point semantics or\n"
-    "                                               respect `@fastmath` declarations\n\n"
+    "                                               respect `@fastmath` declarations ($)\n\n"
 #ifdef USE_POLLY
     " --polly={yes*|no}                             Enable or disable the polyhedral optimizer Polly\n"
     "                                               (overrides @polly declaration)\n"

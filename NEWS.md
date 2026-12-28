@@ -78,6 +78,9 @@ Compiler/Runtime improvements
 Command-line option changes
 ---------------------------
 
+* `--math-mode=ieee` now also applies to the native code of precompiled packages. Sessions with
+  this option use package images of their own, so packages are precompiled again when they are
+  first loaded with it.
 * `--code-coverage=-<paths>` records no coverage for files under the given paths, and
   optimizes their code as if coverage were off, so that instrumenting a test suite does not change
   how its own functions are compiled.

@@ -575,20 +575,21 @@ static void write_mod_list(ios_t *s, jl_array_t *a)
 #define OPT_LEVEL 6
 #define DEBUG_LEVEL 1
 
-JL_DLLEXPORT uint8_t jl_cache_flags(void)
+JL_DLLEXPORT uint16_t jl_cache_flags(void)
 {
-    // OOICCDDP
-    uint8_t flags = 0;
+    // MOOICCDDP
+    uint16_t flags = 0;
     flags |= (jl_options.use_pkgimages & 1); // 0-bit
     flags |= (jl_options.debug_level & 3) << DEBUG_LEVEL; // 1-2 bit
     flags |= (jl_options.check_bounds & 3) << 3; // 3-4 bit
     flags |= (jl_options.can_inline & 1) << 5; // 5-bit
     flags |= (jl_options.opt_level & 3) << OPT_LEVEL; // 6-7 bit
+    flags |= (jl_options.fast_math == JL_OPTIONS_FAST_MATH_OFF) << 8; // 8-bit
     return flags;
 }
 
 
-JL_DLLEXPORT uint8_t jl_match_cache_flags(uint8_t requested_flags, uint8_t actual_flags)
+JL_DLLEXPORT uint8_t jl_match_cache_flags(uint16_t requested_flags, uint16_t actual_flags)
 {
     uint8_t supports_pkgimage = (requested_flags & 1);
     uint8_t is_pkgimage = (actual_flags & 1);
@@ -604,7 +605,7 @@ JL_DLLEXPORT uint8_t jl_match_cache_flags(uint8_t requested_flags, uint8_t actua
     }
 
     // 2. Check all flags, except opt level and debug level must be exact
-    uint8_t mask = (~(3u << OPT_LEVEL) & ~(3u << DEBUG_LEVEL)) & 0x7f;
+    uint16_t mask = (~(3u << OPT_LEVEL) & ~(3u << DEBUG_LEVEL)) & 0x1ff;
     if ((actual_flags & mask) != (requested_flags & mask))
         return 0;
     // 3. allow for higher optimization and debug level flags in cache to minimize required compile option combinations
@@ -612,7 +613,7 @@ JL_DLLEXPORT uint8_t jl_match_cache_flags(uint8_t requested_flags, uint8_t actua
            ((actual_flags >> DEBUG_LEVEL) & 3) >= ((requested_flags >> DEBUG_LEVEL) & 3);
 }
 
-JL_DLLEXPORT uint8_t jl_match_cache_flags_current(uint8_t flags)
+JL_DLLEXPORT uint8_t jl_match_cache_flags_current(uint16_t flags)
 {
     return jl_match_cache_flags(jl_cache_flags(), flags);
 }
@@ -628,7 +629,7 @@ static void jl_init_git_commit(void) JL_CANSAFEPOINT
 
 
 // "magic" string and version header of .ji file
-static const int JI_FORMAT_VERSION = 19;
+static const int JI_FORMAT_VERSION = 20;
 static const char JI_MAGIC[] = "\373jli\r\n\032\n"; // based on PNG signature
 static const uint16_t BOM = 0xFEFF; // byte-order marker
 

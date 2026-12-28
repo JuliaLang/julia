@@ -230,7 +230,7 @@ format of heap images (also called a `.ji`) will be described first.
 | Field                 | Encoding  | Notes                                                              |
 |:----------------------|:----------|:-------------------------------------------------------------------|
 | `magic`               | 8 bytes   | `fb 6a 6c 69 0d 0a 1a 0a` / `"\373jli\r\n\032\n"`                  |
-| `format_version`      | u16       | Currently `19`                                                     |
+| `format_version`      | u16       | Currently `20`                                                     |
 | `bom`                 | u16       | Byte order mark, `0xfeff`                                          |
 | `pointer_size`        | u8        | `sizeof(void*)`                                                    |
 | `reserved`            | u8        | 0                                                                  |
@@ -321,7 +321,7 @@ main header.  It starts at offset `header_size` from the start of the `.ji`.
 
 | Field              | Encoding | Notes                                                                    |
 |:-------------------|:---------|:-------------------------------------------------------------------------|
-| `cache_flags`      | u8       |                                                                          |
+| `cache_flags`      | u16      |                                                                          |
 | `coverage`         | u8       |                                                                          |
 | `syntax_version`   | u8       |                                                                          |
 | `result_modules`   | variable | Multiple, see below                                                      |
@@ -335,6 +335,7 @@ main header.  It starts at offset `header_size` from the start of the `.ji`.
 
 | Bits | Name            | Notes                                                                           |
 |-----:|:----------------|:--------------------------------------------------------------------------------|
+|    8 | `ieee_math`     | Written with `--math-mode=ieee`                                                 |
 |  7-6 | `opt_level`     | Optimization level (`-On`)                                                      |
 |    5 | `inline`        | Inlining enabled (`--inline=no/yes`)                                            |
 |  4-3 | `check_bounds`  | Bounds-checking: 0 = auto, 1 = always, 2 = never (`--check-bounds=auto/yes/no`) |

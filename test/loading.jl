@@ -2176,10 +2176,11 @@ end
     @test cf.check_bounds == opts.check_bounds
     @test cf.inline == opts.can_inline
     @test cf.opt_level == opts.opt_level
+    @test cf.ieee_math == (opts.fast_math == 2)
 
+    julia = joinpath(Sys.BINDIR, Base.julia_exename())
     # OOICCDDP
     for (P, D, C, I, O) in Iterators.product(0:1, 0:2, 0:2, 0:1, 0:3)
-        julia = joinpath(Sys.BINDIR, Base.julia_exename())
         script = """
         let
             cf = Base.CacheFlags()
@@ -2194,22 +2195,32 @@ end
         cmd = `$julia $(pkgimage(P)) $(opt_level(O)) $(debug_level(D)) $(check_bounds(C)) $(inline(I)) -e $script`
         @test success(pipeline(cmd; stdout, stderr))
     end
+    for mode in ("user", "ieee")
+        @test readchomp(`$julia --math-mode=$mode -e 'print(Base.CacheFlags().ieee_math)'`) == string(mode == "ieee")
+    end
 
-    cf = Base.CacheFlags(255)
+    cf = Base.CacheFlags(511)
     @test cf.use_pkgimages
     @test cf.debug_level == 3
     @test cf.check_bounds == 3
     @test cf.inline
     @test cf.opt_level == 3
+    @test cf.ieee_math
     @test cf.coverage == 0
-    @test repr(cf) == "CacheFlags(; use_pkgimages=true, debug_level=3, check_bounds=3, inline=true, opt_level=3, coverage=0)"
+    @test repr(cf) == "CacheFlags(; use_pkgimages=true, debug_level=3, check_bounds=3, inline=true, opt_level=3, ieee_math=true, coverage=0)"
 
     # Round trip CacheFlags
     @test parse(Base.CacheFlags, repr(cf)) == cf
 
+    user = Base.CacheFlags(cf; ieee_math=false)
+    @test user == Base.CacheFlags(255)
+    @test parse(Base.CacheFlags, repr(user)) == user
+    @test Base.translate_cache_flags(cf, user) == ["--math-mode=ieee"]
+    @test Base.translate_cache_flags(user, cf) == ["--math-mode=user"]
+
     # Image workers need only the counter mode, independent of report scope.
     counted = Base.CacheFlags(cf; coverage=2)
-    @test repr(counted) == "CacheFlags(; use_pkgimages=true, debug_level=3, check_bounds=3, inline=true, opt_level=3, coverage=2, coverage_path=nothing)"
+    @test repr(counted) == "CacheFlags(; use_pkgimages=true, debug_level=3, check_bounds=3, inline=true, opt_level=3, ieee_math=true, coverage=2, coverage_path=nothing)"
     @test parse(Base.CacheFlags, repr(counted)) == counted
     @test Base.translate_cache_flags(counted, cf) == ["--code-coverage=user", "--code-coverage-mode=count"]
     @test Base.translate_cache_flags(Base.CacheFlags(cf; coverage=1), cf) == ["--code-coverage=user", "--code-coverage-mode=hit"]
