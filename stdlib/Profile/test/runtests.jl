@@ -719,7 +719,9 @@ end
     mktempdir() do tmpdir
         out_file = joinpath(tmpdir, "io_method.heapsnapshot")
         run(`$(Base.julia_cmd()) --startup-file=no -e "using Profile; open(io -> Profile.take_heap_snapshot(io, true), ARGS[1], \"w\")" $out_file`)
-        @test filesize(out_file) > 0
+        # the second argument, `all_one`, makes the size of every node one
+        self_sizes = snapshot_array(read(out_file, String), "nodes")[4:7:end]
+        @test unique(self_sizes) == [1]
     end
 end
 end
