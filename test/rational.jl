@@ -811,6 +811,45 @@ end
     @test 1 // (typemax(Int128) + BigInt(1)) - 2 == (1 + BigInt(2)*typemin(Int128)) // (BigInt(1) + typemax(Int128))
 end
 
+@testset "rem, mod and div if the common denominator overflows (#36423)" begin
+    m = typemax(Int)
+    @test rem(1//m, 2) === rem(1//m, 2//1) === mod(1//m, 2) === 1//m
+    @test rem(5//m, 1//2) === mod(5//m, 1//2) === 5//m
+    @test rem(m, 2//3) === mod(m, 2//3) === 1//3
+    @test div(1//m, 2) === div(1//m, 2//1) === fld(1//m, 2) === cld(-1//m, 2) === 0
+    @test cld(1//m, 2) === -fld(-1//m, 2) === 1
+    @test divrem(1//m, 2) === (0, 1//m)
+    @test_throws OverflowError mod(-1//m, 2)
+    @test_throws OverflowError div(m, 1//2)
+
+    # with different types, the type of the result does not depend on overflow
+    @test (@inferred rem(-1//m, typemax(UInt))) === -1//m
+    @test (@inferred mod(1//m, typemax(UInt))) === UInt(1)//UInt(m)
+    @test (@inferred rem(1//m, Int8(2)//Int8(1))) === 1//m
+    @test (@inferred div(Int8(1)//Int8(3), m)) === 0
+    @test (@inferred div(m, Int8(3)//Int8(2), RoundNearest)) === round(Int, 2big(m)//3)
+
+    # the result is exact if it is representable, and an error otherwise
+    fits(T, x::Integer) = typemin(T) <= x <= typemax(T)
+    fits(T, x::Rational) = fits(T, numerator(x)) && fits(T, denominator(x))
+    for T in (Int8, UInt8, Int, Int128)
+        ints = T[typemin(T), 2, 5, typemax(T)]
+        T <: Signed && push!(ints, -5)
+        rationals = [n//d for n in ints for d in T[1, 3, typemax(T) - 1]]
+        for (xs, ys) in ((rationals, ints), (ints, rationals), (rationals, rationals)),
+            x in xs, y in ys, f in (rem, mod, div, fld, cld)
+
+            iszero(y) && continue
+            exact = f(big(x), big(y))
+            if fits(T, exact)
+                @test f(x, y) === (exact isa Rational ? Rational{T} : T)(exact)
+            else
+                @test_throws OverflowError f(x, y)
+            end
+        end
+    end
+end
+
 @testset "Promotions on binary operations with Rationals (#36277)" begin
     inttypes = (Base.BitInteger_types..., BigInt)
     for T in inttypes, S in inttypes
