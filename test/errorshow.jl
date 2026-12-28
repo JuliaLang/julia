@@ -498,6 +498,60 @@ end
 @test repr("text/plain", FunctionLike()) == "(::$(curmod_prefix)FunctionLike) (generic function with 0 methods)"
 @test occursin(r"^@doc \(macro with \d+ method[s]?\)$", repr("text/plain", getfield(Base, Symbol("@doc"))))
 
+# Issue 16490: a keyword argument with the wrong type that is not found before the method body is called
+module KwMismatch16490
+    default(a, b; c::Float64 = a * b) = c
+    later(x...; a = 1, b::Union{Nothing,Int} = "", kws...) = b
+    struct Constructed
+        Constructed(; x::AbstractString = nothing) = new()
+    end
+    struct Callable{T} end
+    (::Callable{T})(x = 1; a::T = "") where {T} = a
+    sparam_kw(; a::Vector{T}) where {T} = a
+    sparam_pos(x::T; a::T = 1) where {T} = a
+    sparam_both(; a::Vector{T} = [1], b::Vector{T} = [1.0]) where {T} = b
+    sparam_bound(; a::T = 1, b::Vector{T} = [1.0]) where {T} = b
+    typeval(; T::Type{<:Integer} = Float64) = T
+    body(; a::Int) = no_such_method(a)
+    no_such_method() = 1
+end
+@testset "keyword argument type mismatch in the method body's signature" begin
+    M = KwMismatch16490
+    msg(name, call, expected, got) =
+        "MethodError: in keyword argument $name of $call, expected $expected, got $got\n" *
+        "If the call did not pass `$name`, its default value has the wrong type."
+    of_type(T) = "a value of type $T"
+
+    err_str = @except_str M.default(5, 10) MethodError
+    @test err_str == msg("c", "default(::$Int, ::$Int)", Float64, of_type(Int))
+    # the caller's value is checked first
+    err_str = @except_str M.default(5, 10, c=3) TypeError
+    @test err_str == "TypeError: in keyword argument c, expected Float64, got a value of type $Int"
+    err_str = @except_str M.later(1, 'a'; z=1) MethodError
+    @test err_str == msg("b", "later(::$Int, ::Char)", Union{Nothing,Int}, of_type(String))
+    err_str = @except_str M.Constructed() MethodError
+    @test err_str == msg("x", "$M.Constructed()", AbstractString, of_type(Nothing))
+    err_str = @except_str M.Callable{Int}()() MethodError
+    @test err_str == msg("a", "(::$M.Callable{$Int})(::$Int)", Int, of_type(String))
+
+    # static parameters
+    err_str = @except_str M.sparam_kw(a=1) MethodError
+    @test err_str == msg("a", "sparam_kw()", Vector, of_type(Int))
+    err_str = @except_str M.sparam_pos(2.0) MethodError
+    @test err_str == msg("a", "sparam_pos(::Float64)", Float64, of_type(Int))
+    err_str = @except_str M.sparam_both() MethodError
+    @test err_str == msg("b", "sparam_both()", Vector{Int}, of_type(Vector{Float64}))
+    err_str = @except_str M.sparam_bound() MethodError
+    @test err_str == msg("b", "sparam_bound()", "Vector consistent with the other arguments", of_type(Vector{Float64}))
+
+    err_str = @except_str M.typeval() MethodError
+    @test err_str == msg("T", "typeval()", Type{<:Integer}, "Type{Float64}")
+
+    # other errors are not affected
+    err_str = @except_str M.body(a=1) MethodError
+    @test startswith(err_str, "MethodError: no method matching no_such_method(::$Int)\n")
+end
+
 # Issue 34636
 let err_str
     err_str = @except_str 1 + rand(5) MethodError
