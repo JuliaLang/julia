@@ -2888,11 +2888,22 @@ function _return_type_opaque_closure(@nospecialize(oc::Core.OpaqueClosure), t::D
     return ocrt
 end
 
+# Call `args[1]`, a function of this module, on the other `args` in a world that has its methods.
+function call_in_compiler_world(args::Vector{Any})
+    if Compiler !== Base.Compiler
+        # The typeinf world can be older than a separately loaded copy of the compiler, so run
+        # that in the world of the caller. Still enter it through `jl_call_in_typeinf_world`, which
+        # also keeps inference from seeing that the caller is a generator.
+        args = Any[Core.invoke_in_world, tls_world_age(), args...]
+    end
+    return ccall(:jl_call_in_typeinf_world, Any, (Ptr{Any}, Cint), args, length(args))
+end
+
 function return_type(@nospecialize(f), t::DataType) # this method has a special tfunc
     isa(f, Core.OpaqueClosure) && return _return_type_opaque_closure(f, t)
     world = tls_world_age()
     args = Any[_return_type, NativeInterpreter(world), Tuple{Core.Typeof(f), t.parameters...}]
-    return ccall(:jl_call_in_typeinf_world, Any, (Ptr{Any}, Cint), args, length(args))
+    return call_in_compiler_world(args)
 end
 
 function return_type(@nospecialize(f), t::DataType, world::UInt)
@@ -2907,7 +2918,7 @@ end
 
 function return_type(t::DataType, world::UInt)
     args = Any[_return_type, NativeInterpreter(world), t]
-    return ccall(:jl_call_in_typeinf_world, Any, (Ptr{Any}, Cint), args, length(args))
+    return call_in_compiler_world(args)
 end
 
 function _return_type(interp::AbstractInterpreter, t::DataType)
