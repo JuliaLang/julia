@@ -443,10 +443,12 @@ jl_value_t *jl_bitcast(jl_value_t *ty, jl_value_t *v)
         jl_error("bitcast: target type not a leaf primitive type");
     if (!jl_is_primitivetype(jl_typeof(v)))
         jl_error("bitcast: value not a primitive type");
-    if (jl_datatype_nbits((jl_datatype_t*)jl_typeof(v)) != jl_datatype_nbits((jl_datatype_t*)ty))
+    if (!jl_bitcast_size_matches((jl_datatype_t*)jl_typeof(v), (jl_datatype_t*)ty))
         jl_error("bitcast: argument bitsize does not match bitsize of target type");
     if (ty == jl_typeof(v))
         return v;
+    if (ty == (jl_value_t*)jl_bool_type)
+        return *(uint8_t*)jl_data_ptr(v) & 1 ? jl_true : jl_false;
     return jl_new_bits(ty, jl_data_ptr(v));
 }
 

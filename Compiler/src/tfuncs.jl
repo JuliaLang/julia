@@ -3659,7 +3659,12 @@ function intrinsic_exct(𝕃::AbstractLattice, f::IntrinsicFunction, argtypes::V
         if !isconcrete
             return Union{ErrorException, TypeError}
         end
-        if !(isprimitivetype(ty) && isprimitivetype(xty) && primitive_bitsizeof(ty) === primitive_bitsizeof(xty))
+        if !(isprimitivetype(ty) && isprimitivetype(xty))
+            return ErrorException
+        end
+        nbits, xnbits = primitive_bitsizeof(ty), primitive_bitsizeof(xty)
+        # a `Bool` can also be cast from and to 8 bits
+        if !(nbits === xnbits || (ty === Bool && xnbits === 8) || (xty === Bool && nbits === 8))
             return ErrorException
         end
         return Union{}

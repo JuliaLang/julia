@@ -1234,12 +1234,20 @@ end
     for (op, x) in ((:trunc_int, 0x03), (:trunc_int, 2), (:fptosi, 0.7), (:fptoui, 0.7))
         check(op, Bool, x)
     end
+    # `bitcast` also accepts the byte that a `Bool` is stored in, of which it only takes one bit
+    for (T, x) in ((UInt8, true), (Int8, true), (UInt8, false), (Bool, 0x00), (Bool, 0x01), (Bool, 0x02), (Bool, Int8(-1)))
+        check(:bitcast, T, x)
+    end
+    @test Core.bitcast(UInt8, true) === 0x01
+    @test Core.bitcast(Bool, 0xff) === true
     # a type with more bits than a `Bool` has, but fewer than it is stored in
     T, u = TestUInt5, Core.Intrinsics.trunc_int(TestUInt5, 0x15)
     for (op, args, result) in ((:zext_int, (T, true), Core.Intrinsics.trunc_int(T, 0x01)),
                                (:trunc_int, (Bool, u), true),
                                (:trunc_int, (T, true), ErrorException),
-                               (:zext_int, (Bool, u), ErrorException))
+                               (:zext_int, (Bool, u), ErrorException),
+                               (:bitcast, (T, true), ErrorException),
+                               (:bitcast, (Bool, u), ErrorException))
         check(op, args...)
         @test outcome(getglobal(Core.Intrinsics, op), args...) === result
         # Inference must not remove an unused call that throws.
