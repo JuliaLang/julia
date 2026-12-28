@@ -414,6 +414,10 @@
                       (or (identifier-start-char? nxt)
                           (memv nxt '(#\( #\[ #\{ #\@ #\` #\~ #\"))))))
           (error (string "numeric constant \"" s "\" cannot be implicitly multiplied because it ends with \".\"")))
+      ;; there are no binary or octal float literals
+      (if (and (or (eq? pred char-bin?) (eq? pred char-oct?))
+               (string.find s "."))
+          (error (string "invalid numeric constant \"" s "\"")))
       ;; n is #f for integers > typemax(UInt64)
       (cond (is-hex-float-literal (numchk n s) (double n))
             ((eq? pred char-hex?) (fix-uint-neg neg (sized-uint-literal n s 4)))
