@@ -2384,7 +2384,8 @@ end
 # issue 57143
 @testset "binary 🢲" begin
     @test Meta.parse("a 🢲 b") == Expr(:call, :🢲, :a, :b)
-    # an operator only with a `.` prefix
+    @test Meta.parse("a🢲b") == Expr(:call, :🢲, :a, :b)
+    @test repr(:(M.:🢲)) == ":(M.:🢲)"
     @test Core.eval(Module(), :(let 🢲 = +; [1] .🢲 [2]; end)) == [3]
 end
 

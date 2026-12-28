@@ -151,11 +151,6 @@ function _operator_info(s::String)
     end
     s, suffixed = _strip_suffix(s)
     isempty(s) && return NOT_AN_OP
-    if !dotted && s == "🢲"
-        # an identifier character (see jl_id_start_char), but still present
-        # in the flisp precedence table; the dotted form is a normal operator
-        return OperatorInfo(false, false, false, false, Cint(PREC_ARROW))
-    end
     if _compound_assign(s)
         # `\$` cannot be dotted, including in its compound-assignment form
         (dotted && startswith(s, "\$")) && return NOT_AN_OP
