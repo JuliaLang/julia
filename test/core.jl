@@ -10558,6 +10558,7 @@ module Issue61347
 abstract type A{T} end
 abstract type C{Y, Z} end
 struct Swap{T, U} <: C{Swap{U, T}, U} end  # finite: the parameters only move
+struct Bounded{T, U} <: A{Bounded{V, T} where {W, V<:Bounded{Int, W}}} end  # finite, too
 end
 let M = Issue61347
     @test_throws "structurally increasing" @eval M struct S2{T} <: A{S2{A{T}}} end
