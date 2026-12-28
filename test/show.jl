@@ -4088,6 +4088,62 @@ end
           "\e[31m%5\e[39m"
 end
 
+# These were printed as text that parses to another expression, or not at all
+@testset "expressions that did not parse back" begin
+    @testset "quoted expression as a branch or body" begin
+        ex = :(true ? :(f(x)) : :(g(x)))
+        @test string(ex) == "if true\n    :(f(x))\nelse\n    :(g(x))\nend"
+        @test eval(Meta.parse(string(ex))) == :(f(x))
+        @test eval(eval(Meta.parse(repr(ex)))) == :(f(x))
+        @test string(Expr(:if, :c, Expr(:quote, Expr(:block, :a, :b)))) ==
+            "if c\n    quote\n        a\n        b\n    end\nend"
+    end
+
+    @testset "`:` followed by whitespace" begin
+        @test string(:(c ? 1 : (:))) == "if c\n    1\nelse\n    (:)\nend"
+        for s in ("begin; (:); a; end", "begin; return (:); a; end", "f() do; (:); end",
+                  "[(:) for i in x]", "((:) for i in x for j in y)", "a[(b; (:))]")
+            test_repr(s, true)
+        end
+        @test string(:(f(:, x[:]))) == "f(:, x[:])"
+    end
+
+    @testset "$item in a row or macro call" for item in (
+            "::T", "<:T", ">:T", "::T = 1", ".-x", ".-x * b", "+", "==", ":", "*()",
+            "!=()", "-->(b, c, d)", "in", "in(b, c, d)", "isa => 1", "where")
+        for s in ("[a ($item)]", "[($item) a]", "[a ($item) b; c d e]", "T[a ($item)]",
+                  "@m a ($item)", "@m ($item) a")
+            test_repr(s, true)
+        end
+    end
+    @test string(:([a -b !c :d inner (::T)])) == "[a -b !c :d inner (::T)]"
+    @test string(Meta.parse("[a \$b &c]")) == "[a \$b &c]"
+    @test endswith(string(:(@m ::S (::T) -x (+))), "@m ::S (::T) -x (+)")
+
+    # `begin` is an index there
+    @testset "block in `T[...]`" begin
+        for s in ("T[(() -> f(x)) for x in y]", "T[(a; b) c]", "T[(a; b); c]", "T[(a; b);; c]")
+            test_repr(s, true)
+        end
+    end
+
+    @testset "$cond as a condition" for cond in ("a = b", "a += b", "a .= b", "a := b", "a ~ b", "a => b")
+        for s in ("(x for i in A if ($cond))", "if ($cond); x; end", "while ($cond); x; end",
+                  "if a; x; elseif ($cond); y; else; z; end")
+            test_repr(s, true)
+        end
+    end
+    @test string(:(x for i in A if a == b || c)) == "(x for i = A if a == b || c)"
+
+    @testset "line numbers between the bindings of `$head`" for head in (:let, :for)
+        l = LineNumberNode(1, :none)
+        str = "$head #= none:1 =# x = 1, #= none:1 =# #= none:1 =# y = 2 #= none:1 =#\n    x\nend"
+        @test string(Expr(head, Expr(:block, l, :(x = 1), l, l, :(y = 2), l), Expr(:block, :x))) == str
+        @test Base.remove_linenums!(Meta.parse(str)) ==
+            Expr(head, Expr(:block, :(x = 1), :(y = 2)), Expr(:block, :x))
+    end
+end
+
 @testset "showarg" begin
     @test sprint(Base.showarg, Int, true) == "Type{$Int}"
     @test sprint(Base.showarg, Int, false) == "::Type{$Int}"
