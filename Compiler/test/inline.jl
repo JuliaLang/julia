@@ -639,6 +639,25 @@ let src = code_typed1((Integer,)) do x
     @test count(iscall((src, fresh_edge_noinlined)), src.code) == 0 # should be idempotent
 end
 
+# a callsite `@inline` applies to every match, also after one of them returned `Any`
+# https://github.com/JuliaLang/julia/issues/51270
+@noinline callsite_inline_any(x) = Base.inferencebarrier(x)
+let src = code_typed1((Union{Int8,Int16,Int32},)) do x
+        @inline callsite_inline_any(x)
+    end
+    @test count(isinvoke(:callsite_inline_any), src.code) == 0
+    @test count(iscall((src, callsite_inline_any)), src.code) == 0
+end
+@noinline callsite_inline_methods(x::Int) = Base.inferencebarrier(x)
+@noinline callsite_inline_methods(x::Symbol) = Base.inferencebarrier(x)
+@noinline callsite_inline_methods(x::AbstractString) = Base.inferencebarrier(x)
+let src = code_typed1((Any,)) do x
+        @inline callsite_inline_methods(x)
+    end
+    @test count(isinvoke(:callsite_inline_methods), src.code) == 0
+    @test count(iscall((src, callsite_inline_methods)), src.code) == 0
+end
+
 # force constant-prop' for `setproperty!`
 # https://github.com/JuliaLang/julia/pull/41882
 let code = @eval Module() begin

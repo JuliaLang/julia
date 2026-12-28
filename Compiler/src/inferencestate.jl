@@ -1479,8 +1479,10 @@ end
 bail_out_toplevel_call(::AbstractInterpreter, sv::InferenceState) = sv.restrict_abstract_call_sites
 bail_out_toplevel_call(::AbstractInterpreter, ::IRInterpretationState) = false
 
-bail_out_call(::AbstractInterpreter, state::InferenceLoopState, ::InferenceState) =
-    state.rt === Any && !is_foldable(state.effects)
+bail_out_call(::AbstractInterpreter, state::InferenceLoopState, sv::InferenceState) =
+    state.rt === Any && !is_foldable(state.effects) &&
+    # to inline a call annotated with `@inline`, the inliner needs the inferred source of all matches
+    !is_stmt_inline(get_curr_ssaflag(sv))
 bail_out_call(::AbstractInterpreter, state::InferenceLoopState, ::IRInterpretationState) =
     state.rt === Any && !is_foldable(state.effects)
 
