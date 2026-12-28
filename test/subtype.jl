@@ -1187,7 +1187,8 @@ function test_intersection()
         for V in (Vector{X} where X<:B, Vector{X} where X>:B)
             I, E = intersection_env(Tuple{Type{Vector{A}},V}, sig)
             @test I === Tuple{Type{Vector{A}},Vector{A}}
-            @test E[1] == A
+            # only known up to `==`, since `Type{Vector{A}}` includes other spellings
+            @test (E[1] isa Core.SimpleVector ? E[1][1].lb : E[1]) == A
             @testintersect(Tuple{Type{Vector{A}},V}, sig, Tuple{Type{Vector{A}},Vector{A}})
         end
     end
@@ -3831,6 +3832,7 @@ end
 # `TypeEgal{T}`: the egality-based dual of `Type{T}`, whose only instance is `T`
 # itself (`===`); free typevars are disallowed
 _typeegal_id(::Type{T}) where {T} = T
+struct BoundedByParam{T,S<:AbstractVector{T}} end
 @testset "TypeEgal" begin
     TE = Core.TypeEgal
     # membership is by egality (`===`), not type equality
@@ -3929,6 +3931,41 @@ _typeegal_id(::Type{T}) where {T} = T
         # with no canonical contributor, the value's own spelling binds
         _, E = intersection_env(Tuple{TE{W}}, Tuple{Type{T}} where T)
         @test E[1] === W
+    end
+    # a parameter of a type with typevars is only known up to `==` if it has several
+    # usual spellings, as the type caches keep the one that was used first
+    let V2 = Vector{S} where S
+        @test V2 == Vector && V2 !== Vector
+        env1(x, y) = intersection_env(x, y)[2][1]
+        pinned_marker(e, t) = e isa Core.SimpleVector && e[2] === true &&
+            (e[1]::TypeVar).lb === (e[1]::TypeVar).ub === t
+        for X in (Vector, V2, Tuple{Vector}, NTuple{N,Int} where N, Union{Int,V2})
+            @test pinned_marker(env1(Tuple{Pair{B,X} where B}, Tuple{Pair{B,T}} where {T,B}), X)
+            @test pinned_marker(env1(Tuple{Ref{Pair{B,X}} where B}, Tuple{Ref{Pair{B,T}}} where {T,B}), X)
+            @test pinned_marker(env1(Tuple{TE{X}, Pair{B,X} where B}, Tuple{Type{T}, Pair{B,T}} where {T,B}), X)
+        end
+        for X in (Int, Any, Array, Pair, Vector{Int}, Vector{V2}, Tuple{Int,String}, Union{Int,Missing})
+            @test env1(Tuple{Pair{B,X} where B}, Tuple{Pair{B,T}} where {T,B}) === X
+        end
+        # one certain occurrence of such a type is enough
+        for X in (Int, Array)
+            @test env1(Tuple{TE{X}, Pair{B,X} where B}, Tuple{Type{T}, Pair{B,T}} where {T,B}) === X
+            @test env1(Tuple{Type{X}, Vector{X}}, Tuple{Type{T}, Vector{T}} where T) === X
+            @test pinned_marker(env1(Tuple{Type{X}, TE{X}}, Tuple{Type{T}, Type{T}} where T), X)
+        end
+        # the first argument that is a type supplies the value
+        for X in (Int, Array, Vector)
+            @test env1(Tuple{TE{X}, Type{X}}, Tuple{Type{T}, Type{T}} where T) === X
+        end
+        # a missing parameter with a bound does not make the others of a known type uncertain
+        for X in (Int, Vector)
+            @test env1(Tuple{TE{BoundedByParam{X}}}, Tuple{Type{BoundedByParam{T}}} where T) === X
+            @test env1(Tuple{TE{BoundedByParam{X}}}, Tuple{Type{<:BoundedByParam{T}}} where T) === X
+        end
+        # a type without typevars is the only one with its parameters
+        P = Pair{Int8,V2}
+        @test env1(Tuple{P}, Tuple{Pair{B,T}} where {T,B}) === P.parameters[2]
+        @test env1(Tuple{TE{P}}, Tuple{Type{Pair{B,T}}} where {T,B}) === P.parameters[2]
     end
     # LHS union branches that pin a variable through different certainty
     # spellings (an `==`-pinned marker from the `Type{Int}` branch, a plain

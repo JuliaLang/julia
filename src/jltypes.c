@@ -737,7 +737,7 @@ JL_DLLEXPORT int jl_get_size(jl_value_t *val, size_t *pnt)
 
 // --- type union ---
 
-int jl_count_union_components(jl_value_t *v)
+int jl_count_union_components(jl_value_t *v) JL_NOTSAFEPOINT
 {
     size_t c = 0;
     while (jl_is_uniontype(v)) {
@@ -940,6 +940,50 @@ static int union_sort_cmp(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
             return jl_is_some_Type(a) ? -1 : 1;
         return type_name_cmp(jl_unwrap_unionall(a), jl_unwrap_unionall(b));
     }
+}
+
+// Whether a type parameter that is written as `t` is often another object, because `t` has
+// more than one usual spelling, such as `Vector` and `Vector{S} where S`. The type caches
+// compare parameters by `==`, so the parameter keeps the spelling that was used first.
+// Normalization of parameters (see `normalize_unionalls`) and the cache itself leave only one
+// spelling of the wrapper of a type, and of any closed `DataType` that is not a tuple type.
+// Other objects are `==` to those too, but only if they are written with unusual bounds, such
+// as `Ref{S} where Int<:S<:(Union{A,B} where {A<:Int,B<:Int})`, and they are not considered.
+// Free typevars of `t` count as having one spelling.
+JL_DLLEXPORT int jl_param_has_spellings(jl_value_t *t) JL_NOTSAFEPOINT
+{
+    if (!jl_is_type(t) || t == jl_bottom_type || jl_is_typeegal(t))
+        return 0;
+    if (t == (jl_value_t*)jl_typeofbottom_type || t == (jl_value_t*)jl_anytype_type)
+        return 1; // `Type{Union{}}` and `Type`
+    if (jl_is_typeeq(t))
+        return jl_typeeq_T(t) == jl_bottom_type || jl_param_has_spellings(jl_typeeq_T(t));
+    if (jl_is_uniontype(t)) {
+        int i, n = jl_count_union_components(t);
+        for (i = 0; i < n; i++) {
+            jl_value_t *c = jl_nth_union_component(t, i);
+            // `Union{Tuple{A},Tuple{B}}` is `Tuple{Union{A,B}}`
+            if (jl_is_tuple_type(c) || jl_param_has_spellings(c))
+                return 1;
+            // is the order the one in which the components were written?
+            if (i > 0 && union_sort_cmp(jl_nth_union_component(t, i - 1), c) >= 0)
+                return 1;
+        }
+        return 0;
+    }
+    jl_value_t *ut = jl_unwrap_unionall(t);
+    if (jl_is_datatype(ut) && ((jl_datatype_t*)ut)->name->wrapper == t)
+        return 0;
+    if (!jl_is_tuple_type(t))
+        return !jl_is_datatype(t);
+    size_t i, n = jl_nparams(t);
+    for (i = 0; i < n; i++) {
+        jl_value_t *p = jl_tparam(t, i);
+        // `Tuple{Vararg{T}}` is `Tuple{Vararg{T,N}} where N`
+        if (jl_is_vararg(p) || jl_is_uniontype(p) || jl_param_has_spellings(p))
+            return 1;
+    }
+    return 0;
 }
 
 static int count_union_components(jl_value_t **types, size_t n, int widen)
