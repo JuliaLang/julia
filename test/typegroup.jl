@@ -461,6 +461,38 @@ using Test
         end
     end
 
+    @testset "types dropped with one that can't be made" begin
+        abstract type TG_DropAbs{X} end
+        abstract type TG_DropBounded{X<:TG_DropAbs{<:Vector}} end
+        struct TG_DropFails{X} <: TG_DropBounded{X} end
+        struct TG_DropField{X}; a::TG_DropFails{X}; end
+        # `TG_DropB{Int}`, made for the supertype of `TG_DropA{Int}`
+        typegroup
+            struct TG_DropA{T} <: TG_DropAbs{Tuple{TG_DropA{Int}, TG_DropB{T}}} end
+            struct TG_DropC <: TG_DropAbs{TG_DropField{TG_DropA{Int}}} end
+            struct TG_DropB{T} end
+        end
+        @test supertype(TG_DropA{Int}).parameters[1].parameters[2] === TG_DropB{Int}
+    end
+
+    @testset "a type begun for a supertype has a field that isn't complete" begin
+        abstract type TG_LateAbs{X} end
+        struct TG_LateBox{X} end
+        # `TG_LateC{Int}` is begun for `TG_LateB{Int}`, and its layout needs that of `TG_LateA{Int}`
+        typegroup
+            struct TG_LateA{T}
+                x::T
+                b::Ptr{TG_LateB{T}}
+            end
+            struct TG_LateB{T} <: TG_LateAbs{TG_LateBox{TG_LateC{T}}} end
+            struct TG_LateC{T}
+                a::TG_LateA{T}
+            end
+        end
+        @test isbitstype(TG_LateA{Int})
+        @test isbitstype(TG_LateC{Int})
+    end
+
     @testset "self-referential supertype parameter" begin
         # Node{T} <: AbstractVector{Node{T}} -- type references itself in supertype params
         typegroup

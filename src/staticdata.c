@@ -4455,6 +4455,7 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
             assert(newdt->hash == dt->hash);
             jl_finalize_import(&s, i, (uintptr_t)newdt);
         }
+        jl_typecache_region_fieldtypes(&region);
         jl_typecache_region_layouts(&region);
     }
     JL_CATCH {
