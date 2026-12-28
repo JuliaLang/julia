@@ -499,13 +499,15 @@ function fmt(buf, pos, arg, spec::Spec{T}) where {T <: Floats}
     if x isa BigFloat
         if isfinite(x)
             GC.@preserve buf begin
-                siz = length(buf) - pos + 1
+                # only use what is reserved for `arg`, the rest is for what follows
+                # (which can overwrite the NUL at the end)
+                siz = min(length(buf) - pos + 1, plength(spec, arg) + 1)
                 str = string(spec; modifier="R")
                 required_length = _snprintf(pointer(buf, pos), siz, str, x)
                 if required_length >= siz
                     required_length > __BIG_FLOAT_MAX__ &&
                         throw(ArgumentError("The given BigFloat requires $required_length bytes to be printed, which is more than the maximum of $__BIG_FLOAT_MAX__ bytes supported."))
-                    resize!(buf, pos + required_length)
+                    resize!(buf, length(buf) + required_length + 1 - siz)
                     required_length = _snprintf(pointer(buf, pos), required_length + 1, str, x)
                 end
                 required_length > 0 || throw(ArgumentError("The given BigFloat would produce less than the maximum allowed number of bytes $__BIG_FLOAT_MAX__, but still couldn't be printed fully for an unknown reason."))
