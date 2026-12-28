@@ -3310,6 +3310,26 @@ h_line() = f_line()
 @test sprint(Base.show_unquoted, Core.Compiler.Argument(23)) == "_23"
 @test sprint(Base.show_unquoted, Core.Compiler.Argument(-2)) == "_-2"
 
+# A quoted IR node is a value, so what is printed for it has to give the same node
+for x in (GlobalRef(Base, :sin), GlobalRef(Main, :+), GlobalRef(Base.Threads, :(==)),
+          GlobalRef(Core, Symbol("@doc")), GlobalRef(Main, Symbol("a b")),
+          Core.SSAValue(1), Core.SlotNumber(2), Core.GotoNode(3), Core.GotoIfNot(Core.SSAValue(1), 3),
+          Core.ReturnNode(), Core.ReturnNode(GlobalRef(Base, :sin)), Core.UpsilonNode(:a))
+    for quoted in (QuoteNode(x), Expr(:quote, x), Expr(:inert, x)),
+        ex in (quoted, Expr(:call, :f, quoted), QuoteNode(quoted), Expr(:quote, quoted))
+
+        @test eval(Meta.parse(repr(ex))) == ex
+    end
+end
+@test repr(QuoteNode(GlobalRef(Base, :sin))) == ":(\$(QuoteNode(GlobalRef(Base, :sin))))"
+@test repr(Expr(:quote, GlobalRef(Base, :sin))) == ":(\$(Expr(:quote, GlobalRef(Base, :sin))))"
+@test string(QuoteNode(GlobalRef(Base, :sin))) == "\$(QuoteNode(GlobalRef(Base, :sin)))"
+@test sprint(show, QuoteNode(Core.SlotNumber(2)); context=:SOURCE_SLOTNAMES=>["#self#", "x"]) ==
+    ":(\$(QuoteNode($(Core.SlotNumber)(2))))"
+@test eval(eval(Meta.parse(repr(@macroexpand @invokelatest sin(0.0))))) === 0.0
+# but as an operand it is code
+@test repr(Expr(:foo, GlobalRef(Base, :sin), Core.SSAValue(1), Core.SlotNumber(2))) ==
+    ":(\$(Expr(:foo, :(Base.sin), :(%1), :(_2))))"
 
 eval(Meta.parse("""function my_fun28173(x)
     y = if x == 1

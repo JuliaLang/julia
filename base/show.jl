@@ -2229,7 +2229,7 @@ function show_unquoted(io::IO, ex::QuoteNode, indent::Int, _prec::Int)
         # QuoteNode does not allows for interpolation, so if ex.value is an
         # Expr it should be shown with quote_level equal to zero.
         # Calling show(io, ex.value) like this implicitly enforce that.
-        show_interpolated_arg(io, ex.value)
+        show_quoted_value(io, ex.value)
         print(io, "))")
     end
 end
@@ -2237,7 +2237,25 @@ end
 # Show an argument of the calls in `$(QuoteNode(x))` and `$(Expr(head, x...))`, which has to
 # evaluate to `x`. `show` prints a LineNumberNode as a comment, so call its constructor.
 show_interpolated_arg(io::IO, @nospecialize(x)) = show(io, x)
-show_interpolated_arg(io::IO, x::LineNumberNode) = show_default(io, x)
+# (`inferencebarrier`, since packages with `show` methods for their types would otherwise invalidate
+# the code that prints an `Expr`)
+show_interpolated_arg(io::IO, x::LineNumberNode) = inferencebarrier(show_default)(io, x)
+
+# Show the argument of the call in `$(QuoteNode(x))`, `$(Expr(:quote, x))` or `$(Expr(:inert, x))`.
+# `show` prints these IR nodes as the code that they stand for, for example `:(Base.sin)`, which
+# evaluates to something else. A quoted node is a value, so call its constructor.
+show_quoted_value(io::IO, @nospecialize(x)) = show_interpolated_arg(io, x)
+function show_quoted_value(io::IO, @nospecialize(x::Union{GlobalRef, SlotNumber, SSAValue,
+                                                         GotoNode, GotoIfNot, ReturnNode, UpsilonNode}))
+    inferencebarrier(show)(io, typeof(x)) # as above
+    print(io, '(')
+    for i in 1:(x isa GlobalRef ? 2 : nfields(x)) # without the binding of the GlobalRef
+        isdefined(x, i) || break # e.g. `ReturnNode()`
+        i > 1 && print(io, ", ")
+        show_quoted_value(io, getfield(x, i))
+    end
+    print(io, ')')
+end
 
 function show_quoted_sym(io::IO, sym::Symbol)
     if needs_quote_parens(sym) && is_normalized_name(string(sym))
@@ -2380,7 +2398,7 @@ function show_unquoted_expr_fallback(io::IO, ex::Expr)
     show(io, ex.head)
     for arg in ex.args
         print(io, ", ")
-        show_interpolated_arg(io, arg)
+        is_quoted(ex) ? show_quoted_value(io, arg) : show_interpolated_arg(io, arg)
     end
     print(io, "))")
 end
