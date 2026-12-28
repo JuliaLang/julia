@@ -354,6 +354,14 @@ end
     let (x, y, z) = (1, 3, 7)
         h = UInt(9)
         @test hash(x => (y => z), h) != hash((x => y) => z, h)
+        @test hash(x => ((y => z) => 9), h) != hash(((x => y) => z) => 9, h)
+    end
+end
+
+@testset "seeds of nested containers don't cancel" begin
+    nest(f, x, n) = n == 0 ? x : f(nest(f, x, n - 1))
+    for f in (tuple, x -> (a = x,), QuoteNode, fill), x in (1.5, (1, 2)), h in (UInt(0), Base.HASH_SEED)
+        @test allunique([hash(nest(f, x, n), h) for n in 0:4])
     end
 end
 

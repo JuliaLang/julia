@@ -298,7 +298,7 @@ end
 
 # `hash(t, h)` for a `VerTuple`, without dispatching on its type
 function hash_idents(@nospecialize(t::VerTuple), h::UInt)
-    h ⊻= tuplehash_seed
+    h = h +% tuplehash_seed
     for i in length(t):-1:1
         h = hash(t[i]::Union{UInt64,String}, h)
     end
