@@ -2003,7 +2003,11 @@ function show_block(io::IO, head, args::Vector, body, indent::Int, quote_level::
     last_binding = something(findlast(x -> !isa(x, LineNumberNode), args), 0)
     for (i, arg) in enumerate(args)
         print(io, ' ')
-        show_unquoted(io, arg, indent + indent_width, prec, quote_level)
+        if head === :for
+            show_iteration_spec(io, arg, indent + indent_width, quote_level)
+        else
+            show_unquoted(io, arg, indent + indent_width, prec, quote_level)
+        end
         i < last_binding && !isa(arg, LineNumberNode) && print(io, ',')
     end
 
@@ -2248,12 +2252,28 @@ function show_generator(io, ex::Expr, indent, quote_level)
         show_generator_body(io, fg.args[1], indent, quote_level)
         for r in ranges
             print(io, " for ")
-            show_list(io, r, ", ", indent, 0, quote_level)
+            show_iteration_specs(io, r, indent, quote_level)
         end
     else
         show_generator_body(io, ex.args[1], indent, quote_level)
         print(io, " for ")
-        show_list(io, ex.args[2:end], ", ", indent, 0, quote_level)
+        show_iteration_specs(io, ex.args[2:end], indent, quote_level)
+    end
+end
+
+# Show the `i = itr, j = itr` of a `for` loop or generator. Unlike in an assignment, only operators
+# that bind tighter than a comparison can be used in `itr` without parentheses.
+function show_iteration_specs(io::IO, specs::Vector, indent::Int, quote_level::Int)
+    for (i, spec) in enumerate(specs)
+        i > 1 && print(io, ", ")
+        show_iteration_spec(io, spec, indent + indent_width, quote_level)
+    end
+end
+function show_iteration_spec(io::IO, @nospecialize(spec), indent::Int, quote_level::Int)
+    if is_expr(spec, :(=), 2)
+        show_list(io, (spec::Expr).args, " = ", indent, prec_comparison, quote_level, true)
+    else
+        show_unquoted(io, spec, indent, 0, quote_level)
     end
 end
 
@@ -2581,7 +2601,7 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
     elseif head === :filter && nargs >= 2
         for i = 2:nargs
             i > 2 && print(io, ", ")
-            show_unquoted(io, args[i], indent, 0, quote_level)
+            show_iteration_spec(io, args[i], indent, quote_level)
         end
         print(io, " if ")
         show_unquoted(io, args[1], indent, prec_pair, quote_level)
