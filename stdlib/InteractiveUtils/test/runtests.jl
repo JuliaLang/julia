@@ -29,6 +29,34 @@ struct B20086{T,N} <: A20086{T,N} end
 @test subtypes(A20086{T,3} where T) == [B20086{T,3} where T]
 @test subtypes(A20086{Int,3}) == [B20086{Int,3}]
 
+# Issue #50354: `subtypes` finds the types in modules made with `Module()`
+abstract type A50354 end
+module M50354
+    const constructed = Module(:OtherName) # its parent is `Main`, not `M50354`
+    # the search must enter each module only once
+    const alias = constructed
+    const enclosing = parentmodule(M50354)
+end
+@testset "subtypes in constructed modules" begin
+    m = M50354.constructed
+    @eval m abstract type Foo end
+    @eval m struct Bar <: Foo end
+    @eval m struct Baz <: $A50354 end
+    @eval m module Inner
+        struct Qux <: $A50354 end
+    end
+    @test subtypes(m.Foo) == [m.Bar]
+    @test subtypes(A50354) == [m.Baz, m.Inner.Qux]
+    # a search in one module stays in that module and its submodules
+    @test isempty(subtypes(M50354, A50354))
+
+    # no binding refers to this module
+    unbound = Module()
+    @eval unbound abstract type Foo end
+    @eval unbound struct Bar <: Foo end
+    @test subtypes(unbound.Foo) == [unbound.Bar]
+end
+
 # supertypes
 @test supertypes(B20086) == (B20086, A20086, Any)
 @test supertypes(B20086{Int}) == (B20086{Int}, A20086{Int}, Any)
