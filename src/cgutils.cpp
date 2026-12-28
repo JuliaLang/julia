@@ -1439,6 +1439,22 @@ static void emit_memcpy(jl_codectx_t &ctx, Value *dst, jl_aliasinfo_t const &dst
         try_emit_typed_copy(ctx, dst, dst_ai, src_ptr, src_ai, (jl_datatype_t*)src.typ, sz,
                             align_dst, align_src, is_volatile))
         return;
+    // LLVM replaces a memcpy of up to 8 bytes with a load and store of an integer. If that
+    // holds a reference, late-gc-lowering cannot tell, and does not root it when LLVM uses
+    // the integer across a safepoint. So copy the references in such a small value as tracked
+    // pointers. A larger memcpy stays a copy from the source object, which is then rooted.
+    constexpr uint64_t max_integer_memcpy_size = 8;
+    jl_datatype_t *typ = (jl_datatype_t*)src.typ;
+    if (sz <= max_integer_memcpy_size && jl_is_concrete_type(src.typ) && typ->layout->npointers > 0) {
+        assert(sz == jl_datatype_size(typ));
+        // LLVM doesn't move a volatile load in front of a check, so that one needs no `objref_slot`
+        jl_gc_roots_t roots(needs_objref_slot(src) && !is_volatile ?
+                            extract_gc_roots(ctx, src, typ->layout->npointers) :
+                            extract_gc_roots(ctx, src_ptr, typ, typ->layout->npointers, src_ai, is_volatile));
+        recombine_value(ctx, mark_julia_slot(src_ptr, src.typ, NULL, src_ai, std::move(roots)),
+                        dst, dst_ai, align_dst, is_volatile);
+        return;
+    }
     emit_memcpy_llvm(ctx, dst, dst_ai, src_ptr, src_ai, sz, align_dst, align_src, is_volatile);
 }
 
