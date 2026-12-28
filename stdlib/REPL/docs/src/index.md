@@ -943,13 +943,12 @@ It is possible to get an interface which is similar to the IPython REPL and the 
 
 ```julia
 atreplinit() do repl
-    @eval begin
-        import REPL
-        if !isdefined($repl, :interface)
-            $repl.interface = REPL.setup_interface($repl)
-        end
-        REPL.numbered_prompt!($repl)
+    # Take the module from `repl`, since `import REPL` may load a different copy
+    REPL = parentmodule(typeof(repl))
+    if !isdefined(repl, :interface)
+        repl.interface = REPL.setup_interface(repl)
     end
+    REPL.numbered_prompt!(repl)
 end
 ```
 
