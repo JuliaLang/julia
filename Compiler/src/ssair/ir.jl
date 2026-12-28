@@ -1500,16 +1500,21 @@ end
 
 # Used in inlining before we start compacting - Only works at the CFG level
 function kill_edge!(bbs::Vector{BasicBlock}, from::Int, to::Int, callback=nothing)
-    preds, succs = bbs[to].preds, bbs[from].succs
-    deleteat!(preds, findfirst(x::Int->x==from, preds)::Int)
-    deleteat!(succs, findfirst(x::Int->x==to, succs)::Int)
-    if length(preds) == 0
-        for succ in copy(bbs[to].succs)
-            kill_edge!(bbs, to, succ, callback)
+    # There can be any number of dead blocks in a row, so this uses a list of edges instead of recursing
+    worklist = Pair{Int,Int}[Pair{Int,Int}(from, to)]
+    while !isempty(worklist)
+        (pred, bb) = pop!(worklist)
+        preds, succs = bbs[bb].preds, bbs[pred].succs
+        deleteat!(preds, findfirst(x::Int->x==pred, preds)::Int)
+        deleteat!(succs, findfirst(x::Int->x==bb, succs)::Int)
+        if length(preds) == 0
+            for succ in bbs[bb].succs
+                push!(worklist, Pair{Int,Int}(bb, succ))
+            end
         end
-    end
-    if callback !== nothing
-        callback(from, to)
+        if callback !== nothing
+            callback(pred, bb)
+        end
     end
 end
 
@@ -1530,35 +1535,48 @@ block statements in `to` have already been processed, so the active BB may only
 scan the compacted prefix when `to == active_bb`. `from` and `to` are non-renamed indices.
 """
 function kill_edge_terminator!(compact::IncrementalCompact, active_bb::Int, from::Int, to::Int)
-    # Note: We recursively kill as many edges as are obviously dead.
-    (; bb_rename_pred, bb_rename_succ, result_bbs, domtree, domtree_cache) = compact.cfg_transform
-    # The recursion can get to a dead block more than once, by different paths. This edge may then
-    # be gone already: `from` has no number any more, or is no longer in `preds`.
-    bb_rename_pred[from] < 0 && return nothing
+    (; bb_rename_pred, bb_rename_succ, result_bbs) = compact.cfg_transform
+    new_from, new_to = bb_rename_pred[from], bb_rename_succ[to]
+    succs = result_bbs[new_from].succs
+    deleteat!(succs, findfirst(x::Int->x==new_to, succs)::Int)
+    # Note: We kill as many edges as are obviously dead. There can be any number of dead blocks in
+    #       a row, so this keeps a list of them (with their old and new index) instead of recursing.
+    dead_bbs = Pair{Int,Int}[]
+    kill_incoming_edge!(compact, dead_bbs, active_bb, from, new_from, to)
+    while !isempty(dead_bbs)
+        (dead_bb, new_dead_bb) = pop!(dead_bbs)
+        dead_succs = result_bbs[new_dead_bb].succs
+        for new_succ in dead_succs
+            succ = findfirst(x::Int->x==new_succ, bb_rename_pred)
+            succ === nothing && continue # already dead
+            kill_incoming_edge!(compact, dead_bbs, active_bb, dead_bb, new_dead_bb, succ)
+        end
+        empty!(dead_succs)
+    end
+    nothing
+end
+
+# Remove an edge from `to`, but not from the successors of `from`. If this makes `to` unreachable, kill
+# the block and add it to `dead_bbs`, for the caller to kill the edges to its successors.
+function kill_incoming_edge!(compact::IncrementalCompact, dead_bbs::Vector{Pair{Int,Int}}, active_bb::Int,
+                             from::Int, new_from::Int, to::Int)
+    (; bb_rename_succ, result_bbs, domtree, domtree_cache) = compact.cfg_transform
     preds = result_bbs[bb_rename_succ[to]].preds
-    succs = result_bbs[bb_rename_pred[from]].succs
-    pred_idx = findfirst(x::Int->x==bb_rename_pred[from], preds)
-    pred_idx === nothing && return nothing
+    pred_idx = findfirst(x::Int->x==new_from, preds)
+    pred_idx === nothing && return nothing # `to` is already dead
     deleteat!(preds, pred_idx)
-    deleteat!(succs, findfirst(x::Int->x==bb_rename_succ[to], succs)::Int)
     if domtree !== nothing
         if isempty(domtree.nodes) # the first deleted edge
             update_domtree!(result_bbs, domtree, true, 0; cache=domtree_cache::DomTreeCache)
         else
-            domtree_delete_edge!(domtree, result_bbs, bb_rename_pred[from], bb_rename_succ[to];
+            domtree_delete_edge!(domtree, result_bbs, new_from, bb_rename_succ[to];
                                  cache=domtree_cache::DomTreeCache)
         end
     end
     # Check if the block is now dead
     if length(preds) == 0 || (domtree !== nothing && bb_unreachable(domtree, bb_rename_succ[to]))
-        to_succs = result_bbs[bb_rename_succ[to]].succs
-        for succ in copy(to_succs)
-            new_succ = findfirst(x::Int->x==succ, bb_rename_pred)
-            new_succ === nothing && continue
-            kill_edge_terminator!(compact, active_bb, to, new_succ)
-        end
+        push!(dead_bbs, Pair{Int,Int}(to, bb_rename_succ[to]))
         empty!(preds)
-        empty!(to_succs)
         if to < active_bb
             # Kill all statements in the block
             stmts = result_bbs[bb_rename_succ[to]].stmts
@@ -1584,7 +1602,7 @@ function kill_edge_terminator!(compact::IncrementalCompact, active_bb::Int, from
                 stmt = compact.result[idx][:stmt]
                 is_valid_phiblock_stmt(stmt) || break
                 isa(stmt, PhiNode) || continue
-                i = findfirst(x::Int32->x==bb_rename_pred[from], stmt.edges)
+                i = findfirst(x::Int32->x==new_from, stmt.edges)
                 if i !== nothing
                     isassigned(stmt.values, i) && kill_current_use!(compact, stmt.values[i])
                     deleteat!(stmt.edges, i)
