@@ -177,20 +177,29 @@ abstract type A end
 #---------------------
 1   (call core.declare_global TestMod :A false)
 2   latestworld
-3   (call core.svec)
-4   (call core._abstracttype TestMod :A %₃)
-5   (= slot₁/A %₄)
-6   (call core._setsuper! %₄ core.Any)
-7   (call core._typebody! slot₁/A)
-8   (call core.isdefinedglobal TestMod :A false)
-9   (gotoifnot %₈ label₁₄)
-10  TestMod.A
-11  (call core._equiv_typedef %₁₀ %₄)
-12  (gotoifnot %₁₁ label₁₄)
-13  (goto label₁₆)
-14  (call core.declare_const TestMod :A %₄)
-15  latestworld
-16  (return core.nothing)
+3   (= slot₁/A (call core.TypeVar :A))
+4   (call core.svec)
+5   (call core.svec)
+6   (call core.svec)
+7   (call core.svec)
+8   (call core.svec %₄ %₅ %₆ false 0 core.Any %₇ :abstract)
+9   (call core.isdefinedglobal TestMod :A false)
+10  (gotoifnot %₉ label₁₄)
+11  TestMod.A
+12  (= slot₂/ %₁₁)
+13  (goto label₁₅)
+14  (= slot₂/ core.nothing)
+15  slot₂/
+16  slot₁/A
+17  (call core.svec %₁₆)
+18  (call core.svec %₈)
+19  (call core.svec %₁₅)
+20  (call core.resolve_typegroup TestMod %₁₇ %₁₈ %₁₉)
+21  (= slot₁/A (call core.getfield %₂₀ 1))
+22  slot₁/A
+23  (call core.declare_const TestMod :A %₂₂)
+24  latestworld
+25  (return core.nothing)
 
 ########################################
 # Abstract type definition with supertype
@@ -198,21 +207,30 @@ abstract type A <: B end
 #---------------------
 1   (call core.declare_global TestMod :A false)
 2   latestworld
-3   (call core.svec)
-4   (call core._abstracttype TestMod :A %₃)
-5   (= slot₁/A %₄)
-6   TestMod.B
-7   (call core._setsuper! %₄ %₆)
-8   (call core._typebody! slot₁/A)
-9   (call core.isdefinedglobal TestMod :A false)
-10  (gotoifnot %₉ label₁₅)
-11  TestMod.A
-12  (call core._equiv_typedef %₁₁ %₄)
-13  (gotoifnot %₁₂ label₁₅)
-14  (goto label₁₇)
-15  (call core.declare_const TestMod :A %₄)
-16  latestworld
-17  (return core.nothing)
+3   (= slot₁/A (call core.TypeVar :A))
+4   (call core.svec)
+5   (call core.svec)
+6   (call core.svec)
+7   TestMod.B
+8   (call core.svec)
+9   (call core.svec %₄ %₅ %₆ false 0 %₇ %₈ :abstract)
+10  (call core.isdefinedglobal TestMod :A false)
+11  (gotoifnot %₁₀ label₁₅)
+12  TestMod.A
+13  (= slot₂/ %₁₂)
+14  (goto label₁₆)
+15  (= slot₂/ core.nothing)
+16  slot₂/
+17  slot₁/A
+18  (call core.svec %₁₇)
+19  (call core.svec %₉)
+20  (call core.svec %₁₆)
+21  (call core.resolve_typegroup TestMod %₁₈ %₁₉ %₂₀)
+22  (= slot₁/A (call core.getfield %₂₁ 1))
+23  slot₁/A
+24  (call core.declare_const TestMod :A %₂₃)
+25  latestworld
+26  (return core.nothing)
 
 ########################################
 # Abstract type definition with multiple typevars
@@ -220,22 +238,31 @@ abstract type A{X, Y <: X} end
 #---------------------
 1   (call core.declare_global TestMod :A false)
 2   latestworld
-3   (= slot₂/X (call core.TypeVar :X))
-4   (= slot₃/Y (call core.TypeVar :Y slot₂/X))
-5   (call core.svec slot₂/X slot₃/Y)
-6   (call core._abstracttype TestMod :A %₅)
-7   (= slot₁/A %₆)
-8   (call core._setsuper! %₆ core.Any)
-9   (call core._typebody! slot₁/A)
-10  (call core.isdefinedglobal TestMod :A false)
-11  (gotoifnot %₁₀ label₁₆)
-12  TestMod.A
-13  (call core._equiv_typedef %₁₂ %₆)
-14  (gotoifnot %₁₃ label₁₆)
-15  (goto label₁₈)
-16  (call core.declare_const TestMod :A %₆)
-17  latestworld
-18  (return core.nothing)
+3   (= slot₁/A (call core.TypeVar :A))
+4   (= slot₂/X (call core.TypeVar :X))
+5   (= slot₃/Y (call core.TypeVar :Y slot₂/X))
+6   (call core.svec slot₂/X slot₃/Y)
+7   (call core.svec)
+8   (call core.svec)
+9   (call core.svec)
+10  (call core.svec %₆ %₇ %₈ false 0 core.Any %₉ :abstract)
+11  (call core.isdefinedglobal TestMod :A false)
+12  (gotoifnot %₁₁ label₁₆)
+13  TestMod.A
+14  (= slot₄/ %₁₃)
+15  (goto label₁₇)
+16  (= slot₄/ core.nothing)
+17  slot₄/
+18  slot₁/A
+19  (call core.svec %₁₈)
+20  (call core.svec %₁₀)
+21  (call core.svec %₁₇)
+22  (call core.resolve_typegroup TestMod %₁₉ %₂₀ %₂₁)
+23  (= slot₁/A (call core.getfield %₂₂ 1))
+24  slot₁/A
+25  (call core.declare_const TestMod :A %₂₄)
+26  latestworld
+27  (return core.nothing)
 
 ########################################
 # Error: Abstract type definition with bad signature
@@ -283,20 +310,30 @@ primitive type P 8 end
 #---------------------
 1   (call core.declare_global TestMod :P false)
 2   latestworld
-3   (call core.svec)
-4   (call core._primitivetype TestMod :P %₃ 8)
-5   (= slot₁/P %₄)
-6   (call core._setsuper! %₄ core.Any)
-7   (call core._typebody! slot₁/P)
-8   (call core.isdefinedglobal TestMod :P false)
-9   (gotoifnot %₈ label₁₄)
-10  TestMod.P
-11  (call core._equiv_typedef %₁₀ %₄)
-12  (gotoifnot %₁₁ label₁₄)
-13  (goto label₁₆)
-14  (call core.declare_const TestMod :P %₄)
-15  latestworld
-16  (return core.nothing)
+3   (= slot₁/P (call core.TypeVar :P))
+4   (call core.svec)
+5   (call core.svec)
+6   (call core.svec)
+7   (call core.svec)
+8   (newvar slot₂/P)
+9   (call core.svec %₄ %₅ %₆ false 0 core.Any %₇ :primitive 8)
+10  (call core.isdefinedglobal TestMod :P false)
+11  (gotoifnot %₁₀ label₁₅)
+12  TestMod.P
+13  (= slot₃/ %₁₂)
+14  (goto label₁₆)
+15  (= slot₃/ core.nothing)
+16  slot₃/
+17  slot₁/P
+18  (call core.svec %₁₇)
+19  (call core.svec %₉)
+20  (call core.svec %₁₆)
+21  (call core.resolve_typegroup TestMod %₁₈ %₁₉ %₂₀)
+22  (= slot₁/P (call core.getfield %₂₁ 1))
+23  slot₁/P
+24  (call core.declare_const TestMod :P %₂₃)
+25  latestworld
+26  (return core.nothing)
 
 ########################################
 # Complex primitive type definition
@@ -304,23 +341,33 @@ primitive type P{X,Y} <: Z 32 end
 #---------------------
 1   (call core.declare_global TestMod :P false)
 2   latestworld
-3   (= slot₂/X (call core.TypeVar :X))
-4   (= slot₃/Y (call core.TypeVar :Y))
-5   (call core.svec slot₂/X slot₃/Y)
-6   (call core._primitivetype TestMod :P %₅ 32)
-7   (= slot₁/P %₆)
-8   TestMod.Z
-9   (call core._setsuper! %₆ %₈)
-10  (call core._typebody! slot₁/P)
-11  (call core.isdefinedglobal TestMod :P false)
-12  (gotoifnot %₁₁ label₁₇)
-13  TestMod.P
-14  (call core._equiv_typedef %₁₃ %₆)
-15  (gotoifnot %₁₄ label₁₇)
-16  (goto label₁₉)
-17  (call core.declare_const TestMod :P %₆)
-18  latestworld
-19  (return core.nothing)
+3   (= slot₁/P (call core.TypeVar :P))
+4   (= slot₂/X (call core.TypeVar :X))
+5   (= slot₃/Y (call core.TypeVar :Y))
+6   (call core.svec slot₂/X slot₃/Y)
+7   (call core.svec)
+8   (call core.svec)
+9   TestMod.Z
+10  (call core.svec)
+11  (newvar slot₄/P)
+12  (call core.svec %₆ %₇ %₈ false 0 %₉ %₁₀ :primitive 32)
+13  (call core.isdefinedglobal TestMod :P false)
+14  (gotoifnot %₁₃ label₁₈)
+15  TestMod.P
+16  (= slot₅/ %₁₅)
+17  (goto label₁₉)
+18  (= slot₅/ core.nothing)
+19  slot₅/
+20  slot₁/P
+21  (call core.svec %₂₀)
+22  (call core.svec %₁₂)
+23  (call core.svec %₁₉)
+24  (call core.resolve_typegroup TestMod %₂₁ %₂₂ %₂₃)
+25  (= slot₁/P (call core.getfield %₂₄ 1))
+26  slot₁/P
+27  (call core.declare_const TestMod :P %₂₆)
+28  latestworld
+29  (return core.nothing)
 
 ########################################
 # Primitive type definition with computed size (should this be allowed??)
@@ -328,22 +375,32 @@ primitive type P P_nbits() end
 #---------------------
 1   (call core.declare_global TestMod :P false)
 2   latestworld
-3   (call core.svec)
-4   TestMod.P_nbits
-5   (call %₄)
-6   (call core._primitivetype TestMod :P %₃ %₅)
-7   (= slot₁/P %₆)
-8   (call core._setsuper! %₆ core.Any)
-9   (call core._typebody! slot₁/P)
-10  (call core.isdefinedglobal TestMod :P false)
-11  (gotoifnot %₁₀ label₁₆)
-12  TestMod.P
-13  (call core._equiv_typedef %₁₂ %₆)
-14  (gotoifnot %₁₃ label₁₆)
-15  (goto label₁₈)
-16  (call core.declare_const TestMod :P %₆)
-17  latestworld
-18  (return core.nothing)
+3   (= slot₁/P (call core.TypeVar :P))
+4   (call core.svec)
+5   (call core.svec)
+6   (call core.svec)
+7   (call core.svec)
+8   (newvar slot₂/P)
+9   TestMod.P_nbits
+10  (call %₉)
+11  (call core.svec %₄ %₅ %₆ false 0 core.Any %₇ :primitive %₁₀)
+12  (call core.isdefinedglobal TestMod :P false)
+13  (gotoifnot %₁₂ label₁₇)
+14  TestMod.P
+15  (= slot₃/ %₁₄)
+16  (goto label₁₈)
+17  (= slot₃/ core.nothing)
+18  slot₃/
+19  slot₁/P
+20  (call core.svec %₁₉)
+21  (call core.svec %₁₁)
+22  (call core.svec %₁₈)
+23  (call core.resolve_typegroup TestMod %₂₀ %₂₁ %₂₂)
+24  (= slot₁/P (call core.getfield %₂₃ 1))
+25  slot₁/P
+26  (call core.declare_const TestMod :P %₂₅)
+27  latestworld
+28  (return core.nothing)
 
 ########################################
 # Empty struct

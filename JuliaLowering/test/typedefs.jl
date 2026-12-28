@@ -1131,6 +1131,32 @@ end
     """; edition) == -1
 end
 
+@testset "the supertype only sees a placeholder for the type" for eval_ in (jl_eval, fl_eval)
+    m = @newmod()
+    eval_(m, "const seen = []; see(T) = (push!(seen, T); Any)")
+    eval_(m, "abstract type A <: see(A) end")
+    eval_(m, "primitive type P <: see(P) 8 end")
+    eval_(m, "struct S <: see(S) end")
+    @test length(m.seen) == 3
+    @test all(T -> T isa TypeVar, m.seen)
+
+    # also if a closure captures it
+    eval_(m, "abstract type AC <: (() -> Ref{AC})() end")
+    @test supertype(m.AC) === Ref{m.AC}
+    eval_(m, "primitive type PC <: (() -> Ref{PC})() 8 end")
+    @test supertype(m.PC) === Ref{m.PC}
+    eval_(m, "struct SC <: (() -> Ref{SC})() end")
+    @test supertype(m.SC) === Ref{m.SC}
+
+    # or in a definition that a macro returns without `esc`
+    Core.eval(m, :(macro self(); :(abstract type AM <: Ref{AM} end); end))
+    eval_(m, :(@self))
+    @test supertype(m.AM) === Ref{m.AM}
+
+    # nor can the size of a primitive type depend on the type
+    @test_throws UndefVarError(:PS, :local) eval_(m, "primitive type PS 8 * sizeof(PS) end")
+end
+
 @testset "(AI) type def in local scope: name conflicts" for edition in (JL_OLD_EDITION, JL_NEW_EDITION)
     for src in ("""let S = 1
                     struct S; x::Int; end

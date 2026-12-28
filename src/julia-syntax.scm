@@ -1056,47 +1056,32 @@
              (hardscope)
              ,@(map (lambda (c) (rewrite-ctor c name params field-names field-types)) defs))))))))
 
-(define (abstract-type-def-expr name params super)
+;; Abstract and primitive types use the typegroup mechanism, too, so that `super` can only
+;; see a placeholder for `name`, and not a type whose supertype is not known yet.
+;; `kind` is `abstract`, or `primitive`, which is followed by the number of bits.
+(define (abstract-or-primitive-type-def-expr kind name params super . nbits)
   (receive
    (params bounds) (sparam-name-bounds params)
-   `(block
-     (global ,name)
-     (scope-block
-      (block
-       (local-def ,name)
-       ,@(map (lambda (v) `(local ,v)) params)
-       ,@(map (lambda (n v) (make-assignment n (bounds-to-TypeVar v #t))) params bounds)
-       (toplevel-only abstract_type)
-       (= ,name (call (core _abstracttype) (thismodule) (inert ,name) (call (core svec) ,@params)))
-       (call (core _setsuper!) ,name ,super)
-       (call (core _typebody!) ,name)
-       (if (&& (call (core isdefinedglobal) (thismodule) (inert ,name) (false))
-               (call (core _equiv_typedef) (globalref (thismodule) ,name) ,name))
-           (null)
-           (const (globalref (thismodule) ,name) ,name))
-       (latestworld)
-       (null))))))
-
-(define (primitive-type-def-expr n name params super)
-  (receive
-   (params bounds) (sparam-name-bounds params)
-   `(block
-     (global ,name)
-     (scope-block
-      (block
-       (local-def ,name)
-       ,@(map (lambda (v) `(local ,v)) params)
-       ,@(map (lambda (n v) (make-assignment n (bounds-to-TypeVar v #t))) params bounds)
-       (toplevel-only primitive_type)
-       (= ,name (call (core _primitivetype) (thismodule) (inert ,name) (call (core svec) ,@params) ,n))
-       (call (core _setsuper!) ,name ,super)
-       (call (core _typebody!) ,name)
-       (if (&& (call (core isdefinedglobal) (thismodule) (inert ,name) (false))
-               (call (core _equiv_typedef) (globalref (thismodule) ,name) ,name))
-           (null)
-           (const (globalref (thismodule) ,name) ,name))
-       (latestworld)
-       (null))))))
+   (let* ((info-var (make-ssavalue))
+          (sdef `(scope-block
+                  (block
+                   (hardscope)
+                   ,@(map (lambda (v) `(local ,v)) params)
+                   ,@(map (lambda (n v) (make-assignment n (bounds-to-TypeVar v #t))) params bounds)
+                   (toplevel-only ,(symbol (string kind "_type")))
+                   (= ,info-var (call (core svec)
+                     (call (core svec) ,@params)
+                     (call (core svec))
+                     (call (core svec))
+                     (false) 0 ,super (call (core svec)) (inert ,kind)
+                     ;; the size cannot depend on the type: `name` is not defined there
+                     ,@(map (lambda (n) `(scope-block (block (hardscope) (local ,name) ,n)))
+                            nbits)))))))
+     (replace-type-constructors
+      (expand-forms
+       `(block
+         (global ,name)
+         ,(typegroup-scope-block (list name) (list sdef) (list info-var))))))))
 
 ;; take apart a type signature, e.g. T{X} <: S{Y}
 (define (analyze-type-sig ex)
@@ -1409,9 +1394,10 @@
 
 ;; Generate the scope-block that creates TypeVar placeholders, evaluates
 ;; struct info, resolves the typegroup, and binds the results as globals.
-;; Shared by both expand-struct-def and expand-typegroup-def.
+;; Shared by abstract-or-primitive-type-def-expr, expand-struct-def and expand-typegroup-def.
 (define (typegroup-scope-block names sdefs info-vars)
   (let ((old-type-vars (map (lambda (_) (make-ssavalue)) names))
+        (type-vars (map (lambda (_) (make-ssavalue)) names))
         (result-var (make-ssavalue)))
     `(scope-block
       (block
@@ -1430,11 +1416,13 @@
                  (call (core svec) ,@old-type-vars)))
         ;; Extract results using getfield (not tuple destructuring, which
         ;; requires indexed_iterate and is unavailable during bootstrap)
-        ,@(let loop ((ns names) (i 1) (acc '()))
-            (if (null? ns) (reverse acc)
-                (loop (cdr ns) (+ i 1)
-                      (cons `(= ,(car ns) (call (core getfield) ,result-var ,i)) acc))))
-        ,@(map (lambda (n) `(const (globalref (thismodule) ,n) ,n)) names)
+        ,@(let loop ((vs type-vars) (i 1) (acc '()))
+            (if (null? vs) (reverse acc)
+                (loop (cdr vs) (+ i 1)
+                      (cons `(= ,(car vs) (call (core getfield) ,result-var ,i)) acc))))
+        ,@(map (lambda (n v) `(= ,n ,v)) names type-vars)
+        ;; not from the locals, which are in a Box if a closure has captured them
+        ,@(map (lambda (n v) `(const (globalref (thismodule) ,n) ,v)) names type-vars)
         (latestworld)
         (null)))))
 
@@ -2835,17 +2823,15 @@
    'abstract
    (lambda (e)
      (let ((sig (cadr e)))
-       (expand-forms
-        (receive (name params super) (analyze-type-sig sig)
-                 (abstract-type-def-expr name params super)))))
+       (receive (name params super) (analyze-type-sig sig)
+                (abstract-or-primitive-type-def-expr 'abstract name params super))))
 
    'primitive
    (lambda (e)
      (let ((sig (cadr e))
            (n   (caddr e)))
-       (expand-forms
-        (receive (name params super) (analyze-type-sig sig)
-                 (primitive-type-def-expr n name params super)))))
+       (receive (name params super) (analyze-type-sig sig)
+                (abstract-or-primitive-type-def-expr 'primitive name params super n))))
 
    'comparison
    (lambda (e) (expand-forms (expand-compare-chain (cdr e))))

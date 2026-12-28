@@ -800,6 +800,47 @@ using Test
         @test TG_NestOkOuter{Int}(TG_NestOkInner{Int,Ref{Int}}(1)).x.x === 1
     end
 
+    # Abstract and primitive types have the same placeholder while their supertype is evaluated
+    @testset "abstract and primitive types" begin
+        @test_throws TypeError @eval abstract type TG_AbsArray <: (Vector{TG_AbsArray}(undef, 1); Any) end
+        @test_throws TypeError @eval primitive type TG_PrimArray <: (Vector{TG_PrimArray}(undef, 1); Any) 8 end
+        @test_throws ArgumentError @eval abstract type TG_AbsMethod <: (global _tg_abs_f; _tg_abs_f(::TG_AbsMethod) = 1; Any) end
+        leak = Ref{Any}()
+        grab(T) = (leak[] = T; error("stop"))
+        @test_throws "stop" @eval abstract type TG_AbsLeak <: $grab(TG_AbsLeak) end
+        @test leak[] isa TypeVar
+        @test_throws "stop" @eval primitive type TG_PrimLeak <: $grab(TG_PrimLeak) 8 end
+        @test leak[] isa TypeVar
+
+        # The supertype may use the type as a parameter
+        @eval abstract type TG_AbsSelf{T} <: AbstractDict{TG_AbsSelf{T},Vector{<:TG_AbsSelf{Int}}} end
+        @test supertype(TG_AbsSelf{String}) === AbstractDict{TG_AbsSelf{String},Vector{<:TG_AbsSelf{Int}}}
+        @test isabstracttype(TG_AbsSelf{String})
+        @eval primitive type TG_PrimSelf{T} <: Ref{Tuple{TG_PrimSelf{T},TG_PrimSelf{Int}}} 24 end
+        @test supertype(TG_PrimSelf{Int8}) === Ref{Tuple{TG_PrimSelf{Int8},TG_PrimSelf{Int}}}
+        @test isprimitivetype(TG_PrimSelf{Int8}) && isbitstype(TG_PrimSelf{Int8})
+        @test sizeof(TG_PrimSelf{Int8}) == 4 && sizeof(eltype(TG_PrimSelf{Int8})) == 8
+        @test Base.allocatedinline(eltype(TG_PrimSelf{Int8}))
+        @eval abstract type TG_AbsInner{T} <: Ref{Tuple{Type{TG_AbsInner},Vararg{TG_AbsInner{T}}}} end
+        @test supertype(TG_AbsInner{Int}) === Ref{Tuple{Type{TG_AbsInner},Vararg{TG_AbsInner{Int}}}}
+        @test_throws TypeError @eval abstract type TG_AbsBadParam{T} <: Ref{Dict{TG_AbsBadParam{T},"a"}} end
+
+        # An equivalent definition keeps the type
+        old = (TG_AbsSelf, TG_PrimSelf)
+        @eval abstract type TG_AbsSelf{T} <: AbstractDict{TG_AbsSelf{T},Vector{<:TG_AbsSelf{Int}}} end
+        @eval primitive type TG_PrimSelf{T} <: Ref{Tuple{TG_PrimSelf{T},TG_PrimSelf{Int}}} 24 end
+        @test (TG_AbsSelf, TG_PrimSelf) === old
+        @eval primitive type TG_PrimSelf{T} <: Ref{Tuple{TG_PrimSelf{T},TG_PrimSelf{Int}}} 32 end
+        @test TG_PrimSelf !== old[2]
+
+        @test_throws "a type cannot subtype itself" @eval abstract type TG_AbsSub <: TG_AbsSub end
+        @test_throws "can only subtype abstract types" @eval abstract type TG_AbsVec <: Vector{TG_AbsVec} end
+        @test_throws "bound of T references TG_AbsBound" @eval abstract type TG_AbsBound{T<:TG_AbsBound} end
+        @test_throws UndefVarError(:TG_PrimSize, :local) @eval primitive type TG_PrimSize 8 * sizeof(TG_PrimSize) end
+        @test_throws "invalid number of bits" @eval primitive type TG_PrimBits 0 end
+        @test_throws "invalid declaration" @eval primitive type TG_PrimBits nothing end
+    end
+
     # Constructing a typegroup type while types are still being defined should error, not crash
     @testset "method call on incomplete typegroup type" begin
         @test_throws MethodError eval(:(typegroup

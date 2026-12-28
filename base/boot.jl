@@ -260,34 +260,6 @@ export
 const getproperty = getfield # TODO: use `getglobal` for modules instead
 const setproperty! = setfield!
 
-abstract type Number end
-abstract type Real     <: Number end
-abstract type AbstractFloat <: Real end
-abstract type Integer  <: Real end
-abstract type Signed   <: Integer end
-abstract type Unsigned <: Integer end
-
-primitive type Float16 <: AbstractFloat 16 end
-primitive type Float32 <: AbstractFloat 32 end
-primitive type Float64 <: AbstractFloat 64 end
-
-primitive type BFloat16 <: AbstractFloat 16 end
-
-#primitive type Bool <: Integer 1 end
-abstract type AbstractChar end
-primitive type Char <: AbstractChar 32 end
-
-primitive type Int8    <: Signed   8 end
-#primitive type UInt8   <: Unsigned 8 end
-primitive type Int16   <: Signed   16 end
-#primitive type UInt16  <: Unsigned 16 end
-#primitive type Int32   <: Signed   32 end
-#primitive type UInt32  <: Unsigned 32 end
-#primitive type Int64   <: Signed   64 end
-#primitive type UInt64  <: Unsigned 64 end
-primitive type Int128  <: Signed   128 end
-primitive type UInt128 <: Unsigned 128 end
-
 if Int === Int64
     const UInt = UInt64
 else
@@ -444,7 +416,7 @@ kwftype(@nospecialize(t)) = typeof(kwcall)
 Union{}(a...) = throw(ArgumentError("cannot construct a value of type Union{} for return result"))
 kwcall(kwargs, ::Type{Union{}}, a...) = Union{}(a...)
 
-# resolve_typegroup must be defined before any struct definition, since all structs
+# resolve_typegroup must be defined before any type definition, since all of them
 # are now lowered using the typegroup mechanism (for #60919 safety).
 function resolve_typegroup(mod::Module, typevars::SimpleVector, struct_infos::SimpleVector, old_types::SimpleVector)
     n = _svec_len(typevars)
@@ -511,6 +483,34 @@ function apply_type_or_typeapp(@nospecialize(tc), @nospecialize params...)
     # All concrete -- real apply_type
     return apply_type(tc, params...)
 end
+
+abstract type Number end
+abstract type Real     <: Number end
+abstract type AbstractFloat <: Real end
+abstract type Integer  <: Real end
+abstract type Signed   <: Integer end
+abstract type Unsigned <: Integer end
+
+primitive type Float16 <: AbstractFloat 16 end
+primitive type Float32 <: AbstractFloat 32 end
+primitive type Float64 <: AbstractFloat 64 end
+
+primitive type BFloat16 <: AbstractFloat 16 end
+
+#primitive type Bool <: Integer 1 end
+abstract type AbstractChar end
+primitive type Char <: AbstractChar 32 end
+
+primitive type Int8    <: Signed   8 end
+#primitive type UInt8   <: Unsigned 8 end
+primitive type Int16   <: Signed   16 end
+#primitive type UInt16  <: Unsigned 16 end
+#primitive type Int32   <: Signed   32 end
+#primitive type UInt32  <: Unsigned 32 end
+#primitive type Int64   <: Signed   64 end
+#primitive type UInt64  <: Unsigned 64 end
+primitive type Int128  <: Signed   128 end
+primitive type UInt128 <: Unsigned 128 end
 
 abstract type Exception end
 struct ErrorException <: Exception

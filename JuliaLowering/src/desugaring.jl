@@ -3421,6 +3421,49 @@ function expand_typevars(ctx, type_params)
     return (typevar_names, typevar_stmts)
 end
 
+# Statements that pass the type info in `info_var` to `resolve_typegroup`, assign the type
+# to `name`, until then the TypeVar placeholder for it, and define `globalref`.
+function resolve_type_stmts(ctx, ex, name, globalref, info_var)
+    mod = syntax_module(globalref)
+    stmts = SyntaxList()
+
+    # Look up old type for redefinition equivalence check
+    old_type_var = ssavar(ctx, ex, "old_type")
+    push!(stmts, @ast ctx ex [:(=)
+        old_type_var
+        [:if
+            [:call "isdefinedglobal"::core
+                mod::value
+                name=>:symbol
+                false::value]
+            globalref
+            nothing_(ctx, ex)
+        ]
+    ])
+
+    # Call resolve_typegroup and extract the single result with getfield
+    push!(stmts, @ast ctx ex [:(=)
+        name
+        [:call "getfield"::core
+            [:call "resolve_typegroup"::core
+                mod::value
+                [:call "svec"::core name]
+                [:call "svec"::core info_var]
+                [:call "svec"::core old_type_var]
+            ]
+            1::value
+        ]
+    ])
+
+    # Bind to global constant
+    push!(stmts, @ast ctx ex [:constdecl globalref name])
+
+    # latestworld + nothing
+    push!(stmts, @ast ctx ex (::latestworld))
+    push!(stmts, nothing_(ctx, ex))
+    return stmts
+end
+
 function expand_abstract_or_primitive_type(ctx, ex)
     is_abstract = head(ex) == :abstract
     if is_abstract
@@ -3429,50 +3472,41 @@ function expand_abstract_or_primitive_type(ctx, ex)
         @jl_assert head(ex) == :primitive ex
         @jl_assert numchildren(ex) == 2 ex
     end
-    nbits = is_abstract ? nothing : ex[2]
+    kind = is_abstract ? "abstract" : "primitive"
     name, type_params, supertype = analyze_type_sig(ctx, ex[1])
-    name, _ = relayer_global_if_unhygienic(ctx, name)
     typevar_names, typevar_stmts = expand_typevars(ctx, type_params)
-    newtype_var = ssavar(ctx, ex, "new_type")
-    @ast ctx ex [:block
+    global_name, _ = relayer_global_if_unhygienic(ctx, name)
+    globalref = @mknode(global_name; mod=syntax_module(global_name))
+    info_var = ssavar(ctx, ex, "type_info")
+    result = @ast ctx ex [:block
         [:global name]
-        [:scope_block [:hard_scope]
-            [:block
-                [:local name]
-                [:always_defined name]
+        [:assert "toplevel_only"::symbol [:syntaxinert ex]]
+        [:scope_block [:hard_scope] [:block
+            # As for structs, the supertype can only see a placeholder for the type
+            [:local name]
+            [:(=) name [:call "TypeVar"::core name=>:symbol]]
+            [:scope_block [:hard_scope] [:block
                 typevar_stmts...
-                [:(=)
-                    newtype_var
-                    [:call
-                        (is_abstract ? "_abstracttype" : "_primitivetype")::core
-                        syntax_module(name)::value
-                        name=>:symbol
-                        [:call "svec"::core typevar_names...]
-                        if !is_abstract
-                            nbits
-                        end
-                    ]
-                ]
-                [:(=) name newtype_var]
-                [:call "_setsuper!"::core newtype_var supertype]
-                [:call "_typebody!"::core name]
-            ]
-        ]
-        [:assert "toplevel_only"::symbol [:syntaxinert ex] ]
-        [:if
-            [:&&
-                [:call
-                   "isdefinedglobal"::core
-                   syntax_module(name)::value
-                   name=>:symbol
-                   false::value]
-                [:call "_equiv_typedef"::core name newtype_var]
-            ]
-            nothing_(ctx, ex)
-            [:constdecl name newtype_var]
-        ]
+                [:(=) info_var [:call "svec"::core
+                    [:call "svec"::core typevar_names...]
+                    [:call "svec"::core]
+                    [:call "svec"::core]
+                    false::value
+                    0::value
+                    supertype
+                    [:call "svec"::core]
+                    kind::symbol
+                    if !is_abstract
+                        # The size cannot depend on the type: `name` is not defined there
+                        [:scope_block [:hard_scope] [:block [:local name] ex[2]]]
+                    end
+                ]]
+            ]]
+            resolve_type_stmts(ctx, ex, name, globalref, info_var)...
+        ]]
         nothing_(ctx, ex)
     ]
+    return _replace_type_constructors(ctx, expand_forms_2(ctx, result))
 end
 
 function _match_struct_field(x0)
@@ -4172,40 +4206,7 @@ function expand_struct_def(ctx, ex, docs)
         [:block inner_stmts...]
     ])
 
-    # Look up old type for redefinition equivalence check
-    old_type_var = ssavar(ctx, ex, "old_type")
-    push!(stmts, @ast ctx ex [:(=)
-        old_type_var
-        [:if
-            [:call "isdefinedglobal"::core
-                struct_mod::value
-                struct_name=>:symbol
-                false::value]
-            struct_globalref
-            nothing_(ctx, ex)
-        ]
-    ])
-
-    # Call resolve_typegroup and extract the single result with getfield
-    push!(stmts, @ast ctx ex [:(=)
-        struct_name
-        [:call "getfield"::core
-            [:call "resolve_typegroup"::core
-                struct_mod::value
-                [:call "svec"::core struct_name]
-                [:call "svec"::core info_var]
-                [:call "svec"::core old_type_var]
-            ]
-            1::value
-        ]
-    ])
-
-    # Bind to global constant
-    push!(stmts, @ast ctx ex [:constdecl struct_globalref struct_name])
-
-    # latestworld + nothing
-    push!(stmts, @ast ctx ex (::latestworld))
-    push!(stmts, nothing_(ctx, ex))
+    append!(stmts, resolve_type_stmts(ctx, ex, struct_name, struct_globalref, info_var))
 
     # Constructor definitions — placed outside the scope_block so that
     # type names in constructor bodies resolve to globals, not captured locals.
@@ -4635,7 +4636,7 @@ function expand_forms_2(ctx::DesugaringContext, ex::SyntaxTree, docs=nothing)
     elseif k == :export || k == :public
         expand_public(ctx, ex)
     elseif k == :abstract || k == :primitive
-        expand_forms_2(ctx, expand_abstract_or_primitive_type(ctx, ex))
+        expand_abstract_or_primitive_type(ctx, ex)
     elseif k == :struct
         expand_struct_def(ctx, ex, docs)
     elseif k == :typegroup
