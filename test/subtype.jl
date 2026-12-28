@@ -3385,6 +3385,34 @@ mutable struct _Sub61634b{T,F} <: _Abs61634b{T,F,2} end
 @test eltype(_Abs61634a) === Any
 @test eltype(_Sub61634b{Float64}) === Any
 
+# `Tuple{T,S}` is tried first, and matches until `y` is looked at. The value that this gave `S`
+# is not an argument against the one from the member `S`.
+let f(x::Union{Tuple{T,S},S}, y::T) where {T,S} = (T, @isdefined(S) ? S : nothing),
+    g(x::Union{T,S}, y::T) where {T,S} = (T, @isdefined(S) ? S : nothing),
+    sig = Tuple{Union{Tuple{T,S},S},T} where {T,S}
+    @test f((1, "a"), 2) === (Int, String)
+    @test f((1, "a"), 2.0) === (Float64, Tuple{Int,String})
+    @test g(1, 2) === (Int, nothing)
+    @test g(1, 2.0) === (Float64, Int)
+    @test intersection_env(Tuple{Tuple{Int,String},Float64}, sig)[2] == Core.svec(Float64, Tuple{Int,String})
+    # a union on the left still needs the values of all of its members
+    env = intersection_env(Tuple{Tuple{Int,String},Union{Int,Float64}}, sig)[2]
+    @test env[1][2] && env[2][2]
+end
+# If the left side is not a single call, some of the calls may match the choice that failed:
+# `Real` doesn't fit the diagonal `T`, but `f(1, 2)` does, and leaves `S` undefined. In the same
+# way, `h(1, Int)` matches `Type{Int}`, which `DataType` doesn't.
+let f(x::T, y::Union{T,S}) where {T,S} = @isdefined(S) ? S : nothing,
+    h(x::T, y::Union{Type{Int},T,S}) where {T,S} = @isdefined(S) ? S : nothing,
+    call_f(v) = f(v[1], 2),
+    call_h(v) = h(1, v[1])
+    @test f(1, 2) === call_f(Real[1]) === nothing
+    @test f(1.0, 2) === call_f(Real[1.0]) === Int
+    @test h(1, Int) === call_h(DataType[Int]) === nothing
+    @test h(1, String) === call_h(DataType[String]) === DataType
+    @test !intersection_env(Tuple{Real,Int}, Tuple{T,Union{T,S}} where {T,S})[2][2][2]
+end
+
 # TypeVar constrainedness quality
 let e = only(intersection_env(Tuple{Ref}, Tuple{Ref{T}} where T)[2])
     @test e isa Core.SimpleVector && e[1] isa TypeVar && e[2]

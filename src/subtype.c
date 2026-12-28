@@ -4139,9 +4139,13 @@ static int exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_savede
         if (subtype(x, y, e, param))
             return 1;
         if (next_union_state(e, 1)) {
-            // We preserve `envout` here as `subtype_unionall` needs previous assigned env values.
+            // Preserve `envout` here: `subtype_unionall` needs the values assigned for earlier
+            // members of a `Union` in `x`, and a choice that failed for `x` may still match some
+            // of the calls that `x` stands for. But if `x` is the signature of a single call,
+            // only the choice that matches counts, so forget the values from this one.
             int oldidx = e->envidx;
-            e->envidx = e->envsz;
+            if (!jl_is_dispatch_tupletype(x))
+                e->envidx = e->envsz;
             restore_env(e, se, 1);
             e->envidx = oldidx;
         }
