@@ -1140,6 +1140,9 @@ struct Callable end
 (::Callable)(x::Float64) = 2
 (::Callable)(x::String) = 3
 const h = Callable()
+struct Red end
+Base.show(io::IO, ::Red) = printstyled(io, "Red()", color=:red)
+red(::T) where {T<:Val{Red()}} = 1
 Core.eval(@__MODULE__,
           Expr(:function, Expr(:call, :nofile), Expr(:block, LineNumberNode(1, :none), nothing)))
 Core.eval(@__MODULE__, Expr(:function, Expr(:call, :noline), Expr(:block, nothing)))
@@ -1160,6 +1163,16 @@ end
     @test startswith(lines[1], "# 3 methods for callable object")
     @test lines[end] == "... 2 methods not shown"
     @test startswith(sprint(Base.show_method_table, methods(MethodShowMod.f), -1, false), "\n [1] f(")
+end
+
+@testset "method show: no colors in HTML" begin
+    for f in (MethodShowMod.f, MethodShowMod.red)
+        ms = methods(f)
+        @test occursin("\e[", repr("text/plain", ms, context = :color => true))
+        for x in (ms, first(ms), collect(ms))
+            @test repr("text/html", x, context = :color => true) == repr("text/html", x)
+        end
+    end
 end
 
 @testset "method show: vectors of methods" begin
