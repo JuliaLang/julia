@@ -602,7 +602,7 @@ struct ExplicitEnv
                                       SHA1,     # `git-tree-sha1` entry
                                       String,   # `path` entry
                                       Nothing,  # stdlib (no `path` nor `git-tree-sha1`)
-                                      Missing}} # not present in the manifest
+                                      Missing}} # not present in the manifest, nor a stdlib
     #prefs::Union{Nothing, Dict{String, Any}}
     #local_prefs::Union{Nothing, Dict{String, Any}}
 end
@@ -704,11 +704,6 @@ function ExplicitEnv(envpath::String)
     extensions = Dict{UUID, Dict{String, Vector{String}}}()
     name_to_uuid = Dict{String, UUID}()
     lookup_strategy = Dict{UUID, Union{SHA1, String, Nothing, Missing}}()
-    if stdlibs_only
-        for uuid in values(project_deps)
-            lookup_strategy[uuid] = nothing
-        end
-    end
 
     sizehint!(deps, length(manifest_d))
     sizehint!(weakdeps, length(manifest_d))
@@ -803,6 +798,7 @@ function ExplicitEnv(envpath::String)
                 deps_pkg = UUID[]
                 sizehint!(deps_pkg, length(deps))
                 for dep in deps
+                    haskey(name_to_uuid, dep) || continue # loading does not find it either
                     push!(deps_pkg, name_to_uuid[dep])
                 end
                 d_expanded[pkg] = deps_pkg
@@ -838,11 +834,17 @@ function ExplicitEnv(envpath::String)
         lookup_strategy[proj_uuid] = entry_point
     end
 
-    fixup_stdlib_deps!(deps_expanded, weakdeps_expanded, extensions_expanded, names, lookup_strategy)
-
     # Everything that does not yet have a lookup_strategy is missing from the manifest
     for (_, uuid) in project_deps
         get!(lookup_strategy, uuid, missing)
+    end
+
+    fixup_stdlib_deps!(deps_expanded, weakdeps_expanded, extensions_expanded, names, lookup_strategy)
+
+    # Loading can't find a package that is missing from the manifest, unless it is a stdlib,
+    # so leave it out of the dependencies. Otherwise its dependents would wait for it.
+    for pkg_deps in values(deps_expanded)
+        filter!(in(keys(deps_expanded)), pkg_deps)
     end
 
     #=
@@ -931,6 +933,8 @@ function fixup_stdlib_deps!(deps::Dict{UUID, Vector{UUID}}, weakdeps::Dict{UUID,
         project_d = parsed_toml(project_file)
         project_uuid = get(project_d, "uuid", nothing)::Union{String, Nothing}
         (project_uuid !== nothing && UUID(project_uuid) == uuid) || continue
+        # a dependency of the project that is not in the manifest is loaded as a stdlib too
+        lookup_strategy[uuid] === missing && (lookup_strategy[uuid] = nothing)
         project_deps = get(Dict{String, Any}, project_d, "deps")::Dict{String, Any}
         project_weakdeps = get(Dict{String, Any}, project_d, "weakdeps")::Dict{String, Any}
         project_extensions = get(Dict{String, Any}, project_d, "extensions")::Dict{String, Any}
@@ -1100,9 +1104,10 @@ function build_dep_graph(env::ExplicitEnv, manifest::Bool, _from_loading::Bool, 
     for uuid in root_uuids
         _collect_reachable!(pkg_uuids, env.deps, uuid)
     end
+    # a root that is missing from the manifest can't be loaded, so it doesn't trigger extensions
+    filter!(in(keys(env.deps)), pkg_uuids)
 
     for dep in pkg_uuids
-        haskey(env.deps, dep) || continue
         pkg = PkgId(dep, env.names[dep])
         Base.in_sysimage(pkg) && continue
         deps = [PkgId(x, env.names[x]) for x in env.deps[dep]]

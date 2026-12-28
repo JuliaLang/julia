@@ -3835,6 +3835,90 @@ end
     end
 end
 
+# The project lists dependencies that the manifest lacks, as after adding them without `Pkg.resolve()` (#60053)
+@testset "dependencies missing from the manifest" begin
+    mkdepottempdir() do depot
+        root, other, notinstalled = "e2000000-0000-0000-0000-00000000000" .* ("1", "2", "3")
+        dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
+        otherpath = mkpath(joinpath(depot, "dev", "Other"))
+        mkpath(joinpath(otherpath, "src"))
+        mkpath(joinpath(otherpath, "ext"))
+        write(joinpath(otherpath, "Project.toml"), """
+            name = "Other"
+            uuid = "$other"
+
+            [weakdeps]
+            NotInstalled = "$notinstalled"
+
+            [extensions]
+            OtherExt = "NotInstalled"
+            """)
+        write(joinpath(otherpath, "src", "Other.jl"), "module Other end")
+        write(joinpath(otherpath, "ext", "OtherExt.jl"), "module OtherExt\nusing Other, NotInstalled\nend")
+        deps = """
+            [deps]
+            Dates = "$dates"
+            NotInstalled = "$notinstalled"
+            Other = "$other"
+            """
+        # `extra` is what the entry of `Other` has besides
+        function write_env(name, project, extra="")
+            dir = mkpath(joinpath(depot, name))
+            write(joinpath(dir, "Project.toml"), project)
+            write(joinpath(dir, "Manifest.toml"), """
+                manifest_format = "2.0"
+
+                [[deps.Other]]
+                path = $(repr(otherpath))
+                uuid = "$other"
+                $extra
+                    [deps.Other.weakdeps]
+                    NotInstalled = "$notinstalled"
+
+                    [deps.Other.extensions]
+                    OtherExt = "NotInstalled"
+                """)
+            return dir
+        end
+        # The depot path lacks the caches of the standard libraries, so Dates has to be precompiled before Root.
+        function run_env(dir, code)
+            out, err = IOBuffer(), IOBuffer()
+            cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --color=no --project=$dir -e $code`,
+                         "JULIA_DEPOT_PATH" => depot, "JULIA_LOAD_PATH" => "@")
+            ok = success(pipeline(cmd; stdout=out, stderr=err))
+            return ok, takestring!(out), takestring!(err)
+        end
+
+        rootdir = write_env("Root", "name = \"Root\"\nuuid = \"$root\"\n" * deps)
+        rootfile = joinpath(mkpath(joinpath(rootdir, "src")), "Root.jl")
+        write(rootfile, "module Root\nusing Dates, Other\nend")
+        env = Base.Precompilation.ExplicitEnv(joinpath(rootdir, "Project.toml"))
+        @test issetequal(env.deps[Base.UUID(root)], Base.UUID.((dates, other)))
+        @test env.lookup_strategy[Base.UUID(dates)] === nothing
+        @test env.lookup_strategy[Base.UUID(notinstalled)] === missing
+
+        ok, out, err = run_env(rootdir, "using Root; print(Root.Dates.Day(1))")
+        @test ok && out == "1 day"
+        ok, out, err = run_env(rootdir, "print(length(Base.Precompilation.precompilepkgs()))")
+        @test ok && out == "3" # Root, Dates and Other
+        # a package that does load what is missing gets the error of loading
+        write(rootfile, "module Root\nusing NotInstalled\nend")
+        ok, out, err = run_env(rootdir, "using Root")
+        @test !ok && occursin("Package NotInstalled [$notinstalled] is required but does not seem to be installed", err)
+
+        # In a project that isn't a package, the missing dependency is only the trigger of an extension
+        ok, out, err = run_env(write_env("plain", deps), "using Other; print(length(Base.Precompilation.precompilepkgs()))")
+        @test ok && out == "2" # Dates and Other
+        @test !occursin("OtherExt", err)
+
+        # The manifest itself can list a dependency that has no entry
+        for (name, extra) in ("names" => "deps = [\"Foo\"]", "uuids" => "deps = {Foo = \"$root\"}")
+            ok, out, err = run_env(write_env(name, deps, extra), "using Other; print(length(Base.Precompilation.precompilepkgs()))")
+            @test ok && out == "2"
+        end
+    end
+end
+
 @testset "ExplicitEnv takes the project and stdlib extensions from where loading does" begin
     mktempdir() do dir
         root, dep1, dep2 = Base.UUID.("e1000000-0000-0000-0000-00000000000" .* ("1", "2", "3"))
