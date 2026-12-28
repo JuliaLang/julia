@@ -5048,14 +5048,24 @@ JL_DLLEXPORT jl_value_t *jl_invoke(jl_value_t *F, jl_value_t **args, uint32_t na
 // so that from then on they go straight there.
 JL_DLLEXPORT jl_value_t *jl_invoke_deferred(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_code_instance_t *codeinst)
 {
-    size_t world = jl_current_task->world_age;
+    jl_task_t *ct = jl_current_task;
+    size_t last_age = ct->world_age;
     jl_method_instance_t *mfunc = jl_get_ci_mi(codeinst);
+    if (jl_is_method(mfunc->def.value) && mfunc->def.method->is_for_opaque_closure)
+        ct->world_age = ((jl_opaque_closure_t*)F)->world; // as jl_invoke_oc does
+    size_t world = ct->world_age;
     jl_code_instance_t *compiled = NULL;
     jl_callptr_t invoke = jl_method_compiled_callptr(mfunc, world, &compiled);
-    if (!invoke)
-        return _jl_invoke_compile(F, args, nargs, mfunc, world, TRIGGER_FOREIGN, codeinst);
-    jl_jit_link_deferred_stubs(codeinst);
-    return verify_type(invoke(F, args, nargs, compiled));
+    jl_value_t *ret;
+    if (invoke) {
+        jl_jit_link_deferred_stubs(codeinst);
+        ret = verify_type(invoke(F, args, nargs, compiled));
+    }
+    else {
+        ret = _jl_invoke_compile(F, args, nargs, mfunc, world, TRIGGER_FOREIGN, codeinst);
+    }
+    ct->world_age = last_age;
+    return ret;
 }
 
 jl_value_t *jl_invoke_target(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_value_t *target)

@@ -688,3 +688,59 @@ end
     @test_throws ErrorException oc_freetv_va_unused()
     @test_throws ErrorException oc_freetv_ub_used()
 end
+
+# The code that creates a closure is often compiled before the code of the closure, as is a call in a
+# branch that might not run. The calls must still not box the arguments once the closure is compiled.
+oc_create_add(y) = @opaque (x::Float64) -> x + y
+function oc_sum(oc, n)
+    s = 0.0
+    for i in 1:n
+        s += oc(Float64(i))::Float64
+    end
+    return s
+end
+function oc_create_sum(y, n)
+    oc = @opaque (x::Float64) -> (@noinline; x + y)
+    s = 0.0
+    if n > 10
+        for i in 1:n
+            s += oc(Float64(i))
+        end
+    end
+    return s
+end
+oc_create_vararg(y) = @opaque (x::Int, r::Int...) -> (x + y, r)
+oc_call(oc, args...) = oc(args...)
+@testset "closure compiled after the code that creates it" begin
+    allocated(f, args...) = (f(args...); @allocated f(args...))
+    oc = oc_create_add(1.0)
+    @test allocated(oc_sum, oc, 1000) < 1000
+    @test allocated(oc_create_sum, 1.0, 1000) < 1000
+    @test oc_sum(oc, 1000) === oc_create_sum(1.0, 1000) === 501500.0
+    @test invokelatest(oc, 2.0) === invokelatest(oc, 2.0) === 3.0
+    oc = oc_create_vararg(1)
+    @test oc_call(oc, 1, 2, 3) === invokelatest(oc, 1, 2, 3) === (2, (2, 3))
+end
+
+# A closure runs in the world it was created in, also if it is only compiled later
+oc_world_callee() = 0
+oc_create_world() = @opaque (x::Int) -> oc_world_callee() + x
+let oc = oc_create_world(), oc2 = oc_create_world()
+    @eval oc_world_callee() = 1
+    for _ in 1:2
+        @test invokelatest(oc_call, oc, 0) === 0
+        @test invokelatest(oc2, 0) === 0
+    end
+    @test invokelatest(oc_create_world)(0) === 1
+end
+# In top-level code, that can be a new one each time
+oc_world_redefine(i) = @eval oc_world_callee() = $i
+let results = Int[]
+    @eval for i in 1:3
+        oc = $(Expr(:opaque_closure, Tuple{Int}, Union{}, Any, true, :(x -> oc_world_callee() + x)))
+        push!($results, invokelatest(oc_call, oc, 0))
+        oc_world_redefine(i + 1)
+        Core.@latestworld
+    end
+    @test results == 1:3
+end

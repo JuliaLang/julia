@@ -485,9 +485,6 @@ static void emit_deferred_trampolines(jl_codegen_output_t &out) JL_CANSAFEPOINT
             continue;
         if (ci->owner != jl_nothing || jl_atomic_load_relaxed(&ci->invoke) != NULL)
             continue;
-        jl_method_instance_t *mi = jl_get_ci_mi(ci);
-        if (jl_is_method(mi->def.value) && mi->def.method->is_for_opaque_closure)
-            continue;
         calls.push_back({ci, static_cast<jl_invoke_api_t>(api)});
     }
     // In the order codegen named the calls, not that of call_targets, which depends on where
@@ -2551,8 +2548,11 @@ void JuliaOJIT::linkDeferredStubs(jl_code_instance_t *CI)
             continue;
         auto &Stubs = It->second;
         for (size_t i = 0; i < Stubs.size();) {
-            if (Stubs[i].second == API) {
-                Stubs[i].first->store(SpecPtr, std::memory_order_release);
+            // `Invoke` takes boxed arguments also if the code is specialized. An opaque closure
+            // is created with a pointer for each API.
+            if (Stubs[i].second == API || Stubs[i].second == JL_INVOKE_ARGS) {
+                Stubs[i].first->store(Stubs[i].second == API ? SpecPtr : (void *)Invoke,
+                                      std::memory_order_release);
                 Stubs[i] = Stubs.back();
                 Stubs.pop_back();
             }
@@ -2900,9 +2900,9 @@ orc::SymbolStringPtr JuliaOJIT::linkCallTarget(orc::MaterializationResponsibilit
     // We also generate a tojlinvoke to handle args1 -> specsig.
     CISymbolPtr Trampoline;
     if (!Sym || Sym->invoke_api != API) {
-        jl_method_instance_t *MI = jl_get_ci_mi(CI);
+        // An opaque closure that returns a constant never gets any code to point at.
         bool Deferred = !Sym && CI->owner == jl_nothing &&
-            !(jl_is_method(MI->def.value) && MI->def.method->is_for_opaque_closure);
+            jl_atomic_load_relaxed(&CI->invoke) != jl_fptr_const_return_addr;
         auto TSym = ES.intern(Names("tojlinvoke#", name_from_method_instance(jl_get_ci_mi(CI)), "#"));
         Trampoline.specptr = mangle(*TSym);
         Trampoline.invoke_api = API;
