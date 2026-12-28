@@ -407,14 +407,6 @@ region_active(s::ModeState) = :off
 
 input_string(s::PromptState) = takestring!(copy(s.input_buffer))::String
 
-input_string_newlines(s::PromptState) = count(c->(c == '\n'), input_string(s))
-function input_string_newlines_aftercursor(s::PromptState)
-    str = input_string(s)
-    isempty(str) && return 0
-    rest = str[nextind(str, position(s)):end]
-    return count(c->(c == '\n'), rest)
-end
-
 struct EmptyCompletionProvider <: CompletionProvider end
 struct EmptyHistoryProvider <: HistoryProvider end
 
@@ -592,8 +584,8 @@ end
 
 # Show available completions
 function show_completions(s::PromptState, completions::Vector{String}, internal::Vector{String}=String[])
-    # skip any lines of input after the cursor
-    cmove_down(terminal(s), input_string_newlines_aftercursor(s))
+    # skip any rows of input after the cursor
+    cmove_down(terminal(s), s.ias.num_rows - s.ias.curs_row)
     println(terminal(s))
     multiline = any(Base.Fix1(occursin, '\n'), completions) || any(Base.Fix1(occursin, '\n'), internal)
     for group in (completions, internal)
@@ -611,10 +603,9 @@ function show_completions(s::PromptState, completions::Vector{String}, internal:
         end
     end
 
-    # make space for the prompt
-    for i = 1:input_string_newlines(s)
-        println(terminal(s))
-    end
+    # the next refresh draws the input below the list, where there is nothing to clear
+    s.ias = InputAreaState(0, 0)
+    nothing
 end
 
 function show_completion_columns(s::PromptState, completions::Vector{String})
@@ -825,8 +816,8 @@ function maybe_show_hint(term::AbstractTerminal, s::PromptState, available_width
             s.hint = nothing
             return nothing
         end
-        # Make room for the hint if there is input after the cursor
-        eof(buffer(s)) || print(term, "\e[", hint_width, "@")
+        # Make room for the hint if there is input after the cursor (a count of 0 would mean 1)
+        eof(buffer(s)) || hint_width == 0 || print(term, "\e[", hint_width, "@")
         Base.printstyled(IOContext(term, :color => hascolor(terminal(s))), s.hint, color=:light_black)
         cmove_left(term, hint_width)
         s.hint = "" # being "" signals to do one clear line remainder to clear the hint next time the screen is refreshed

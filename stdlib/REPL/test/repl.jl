@@ -2413,6 +2413,13 @@ end
             (Terminals.cmove_line_up, (2,), "\e[2A\r"),
             (Terminals.cmove_line_down, (), "\e[1B\r"),
             (Terminals.cmove_line_down, (2,), "\e[2B\r"),
+            # terminals take a count of 0 as 1
+            (Terminals.cmove_up, (0,), ""),
+            (Terminals.cmove_down, (0,), ""),
+            (Terminals.cmove_right, (0,), ""),
+            (Terminals.cmove_left, (0,), ""),
+            (Terminals.cmove_line_up, (0,), "\r"),
+            (Terminals.cmove_line_down, (0,), "\r"),
             (Terminals.cmove_col, (1,), "\r"),
             (Terminals.cmove_col, (5,), "\r\e[4C"),
             (Terminals.enable_bracketed_paste, (), "\e[?2004h"),

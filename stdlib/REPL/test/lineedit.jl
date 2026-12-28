@@ -1040,26 +1040,26 @@ end
     # LineEdit.MULTICOLUMN_THRESHOLD, they should be in a single column.
     strings = ["abcdef", "123456", "ijklmn"]
     @assert length(strings) < LineEdit.MULTICOLUMN_THRESHOLD
-    @test getcompletion(strings) == "\033[0B\n\rabcdef\n\r123456\n\rijklmn\n"
+    @test getcompletion(strings) == "\n\rabcdef\n\r123456\n\rijklmn\n"
 
     # But with more than the threshold there should be multiple columns
     strings2 = repeat(["foo"], LineEdit.MULTICOLUMN_THRESHOLD + 1)
-    @test getcompletion(strings2) == "\033[0B\n\rfoo\r\e[5Cfoo\n\rfoo\r\e[5Cfoo\n\rfoo\r\e[5Cfoo\n"
+    @test getcompletion(strings2) == "\n\rfoo\r\e[5Cfoo\n\rfoo\r\e[5Cfoo\n\rfoo\r\e[5Cfoo\n"
 
     # Check that newlines in completions are handled correctly (issue #45836)
     strings3 = ["abcdef", "123456\nijklmn"]
-    @test getcompletion(strings3) == "\033[0B\nabcdef\n123456\nijklmn\n"
+    @test getcompletion(strings3) == "\nabcdef\n123456\nijklmn\n"
 
     # Internal names come after the public ones, under a header and in their own columns.
     # Lists without internal names get no header, as checked above.
     named = [LineEdit.NamedCompletion("b", "b", true), LineEdit.NamedCompletion("a"),
              LineEdit.NamedCompletion("long_internal", "long_internal", true)]
-    @test getcompletion(named) == "\033[0B\n\ra\n\rInternal:\n\rb\n\rlong_internal\n"
+    @test getcompletion(named) == "\n\ra\n\rInternal:\n\rb\n\rlong_internal\n"
     named2 = vcat(map(LineEdit.NamedCompletion, strings2),
                   [LineEdit.NamedCompletion("internal", "internal", true) for _ in strings2])
     @test getcompletion(named2) ==
-        "\033[0B\n" * "\rfoo\r\e[5Cfoo\n" ^ 3 * "\rInternal:\n" * "\rinternal\r\e[10Cinternal\n" ^ 3
-    @test getcompletion([LineEdit.NamedCompletion("x", "x", true)]) == "\033[0B\n\rInternal:\n\rx\n"
+        "\n" * "\rfoo\r\e[5Cfoo\n" ^ 3 * "\rInternal:\n" * "\rinternal\r\e[10Cinternal\n" ^ 3
+    @test getcompletion([LineEdit.NamedCompletion("x", "x", true)]) == "\n\rInternal:\n\rx\n"
 end
 
 # Some terminals send Enter with modifiers as "\e[27;<modifiers>;13~" (#48955).
@@ -1293,6 +1293,18 @@ end
     @test complete("f\t", ["", "foo"])[1] == "f"
     @test complete("f\t", ["abc", "xyz"])[1] == "f"
 
+    # The list starts in the row after the input, wherever the cursor is, and the input is
+    # drawn again right below the list, without clearing any row (issue #50787).
+    for (keys, moves) in (
+            ("foo", "\r\e[9C"),
+            ("x\e\rfoo", "\r\e[9C"),                       # the last of two lines
+            ("foo\e\rx\e\ry\e[A\e[A\x05", "\r\e[9C\e[2B"), # the first of three lines
+            ("x"^80 * " foo", "\r\e[10C"),                 # the last row of a wrapped line
+            ("foo " * "x"^80 * "\x01\ef", "\r\e[9C\e[1B")) # the first row of a wrapped line
+        text, out = complete(keys * "\t\t", named)
+        @test occursin(moves * "\n\rfoo1\n\rfoo2\n\r\e[0Ktest> ", out)
+    end
+
     # should_complete only lists, even for one choice
     text, out = complete("f\t", ["foo"]; should_complete=false)
     @test text == "f"
@@ -1405,6 +1417,19 @@ end
     foreach(c -> edit_insert(s, c), "if x")
     LineEdit.edit_insert_newline(s)
     @test pass.inputs == ["i", "if", "if ", "if x", "if x\n"]
+end
+
+# A combining character joins the character before the cursor, and nothing else moves.
+@testset "Hints of width zero" begin
+    for trailing in ("", ")")
+        term = FakeTerminal(IOBuffer(), IOBuffer(), IOBuffer(), false)
+        s = LineEdit.init_state(term, LineEdit.Prompt("julia> "))
+        LineEdit.replace_line(s, "an" * trailing)
+        seek(buffer(s), 2)
+        s.hint = "\u0302"
+        LineEdit.refresh_line(s)
+        @test endswith(String(take!(term.out_stream)), "an$trailing\r\e[9C\u0302")
+    end
 end
 
 # Test bracket insertion functionality
