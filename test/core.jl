@@ -10758,3 +10758,11 @@ end
 let varindex(::Type{T}) where {T} = findfirst(p -> p === T.var, T.body.parameters)
     @test varindex(Array{T,1} where T) == 1
 end
+
+# inferring a top-level expression must not change its source, which may run again
+let thk = Meta.lower(@__MODULE__, :(let s = 0; for i in 1:3; s += i; end; s; end))
+    src = thk.args[1]::Core.CodeInfo
+    @test Core.eval(@__MODULE__, thk) == 6
+    @test src.ssavaluetypes isa Int
+    @test Core.eval(@__MODULE__, thk) == 6
+end
