@@ -1339,6 +1339,9 @@ dottable(x) = false # avoid dotting spliced objects (e.g. view calls inserted by
 # don't add dots to dot operators
 dottable(x::Symbol) = (!isoperator(x) || first(string(x)) != '.' || x === :..) && x !== :(:)
 dottable(x::Expr) = x.head !== :$
+# in the signature of a type definition, `S{T<:A} <: B`, nothing gets a dot; only remove `$`
+unsplice(x) = x
+unsplice(x::Expr) = x.head === :$ ? x.args[1] : Expr(x.head, Base.mapany(unsplice, x.args)...)
 undot(x) = x
 function undot(x::Expr)
     if x.head === :.=
@@ -1368,6 +1371,12 @@ function __dot__(x::Expr)
         Expr(:let, undot(dotargs[1]), dotargs[2])
     elseif x.head === :for # don't add dots to for x=... assignments
         Expr(:for, undot(dotargs[1]), dotargs[2])
+    elseif x.head === :struct
+        Expr(:struct, dotargs[1], unsplice(x.args[2]), dotargs[3])
+    elseif x.head === :abstract
+        Expr(:abstract, unsplice(x.args[1]))
+    elseif x.head === :primitive
+        Expr(:primitive, unsplice(x.args[1]), dotargs[2])
     elseif x.head === :generator || x.head === :filter
         Expr(x.head, dotargs[1], map(undot, dotargs[2:end])...)
     elseif (x.head === :(=) || x.head === :function || x.head === :macro) &&

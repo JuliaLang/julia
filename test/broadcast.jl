@@ -286,6 +286,23 @@ let x = [1,2,3]
     @test (x .=== 1:3 .=== [1,2,3]) == @.(x === 1:3 === [1,2,3]) == [true, true, true]
 end
 
+# interaction of @. with type definitions (`<:` is not an operator in their signatures)
+@. abstract type AtDotAbstract{T, Int<:S<:Real} <: Real end
+@. struct AtDotStruct{T<:Vector{<:Real}, S>:Int} <: Real; x::T; y::S; end
+@. mutable struct AtDotMutable{T<:Real} <: AtDotAbstract{T, Integer}; x::T; end
+@. primitive type AtDotPrimitive <: Unsigned 8 * 2 end
+@. struct $(AtDotSpliced{T<:Real} <: Real); x::T; end
+@. struct AtDotSplicedParam <: AbstractArray{Int, $(1 + 1)}; end
+@testset "interaction of @. with type definitions" begin
+    @test (AtDotAbstract{T, S} where {T, Int<:S<:Real}) == AtDotAbstract <: Real
+    @test (AtDotStruct{T, S} where {T<:Vector{<:Real}, S>:Int}) == AtDotStruct <: Real
+    @test (AtDotMutable{T} where {T<:Real}) == AtDotMutable <: AtDotAbstract{<:Real, Integer}
+    @test AtDotPrimitive <: Unsigned
+    @test sizeof(AtDotPrimitive) == 2
+    @test (AtDotSpliced{T} where {T<:Real}) == AtDotSpliced <: Real
+    @test AtDotSplicedParam <: AbstractMatrix{Int}
+end
+
 @testset "interaction of @. with generators" begin
     @test [(x,y,a,b) for x in 1:2, y in 3:4 for a in 5:6, b in 7:8 if true] ==
         @. [(x,y,a,b) for x in 1:2, y in 3:4 for a in 5:6, b in 7:8 if true]
