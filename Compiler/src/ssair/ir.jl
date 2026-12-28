@@ -408,10 +408,14 @@ end
 # by position, with `attach_after` nodes after the statement at that position,
 # and by insertion index `idx` among nodes with the same position. But a `PhiNode` goes
 # before the other nodes with its position, even if it was inserted later, because it has
-# to be at the start of its block. (This is not done for the `pending_nodes` of an
-# `IncrementalCompact`.)
+# to be at the start of its block.
 new_node_order(info::NewNodeInfo, @nospecialize(stmt), idx::Int) =
-    (2info.pos + info.attach_after, !isa(stmt, PhiNode), idx)
+    (insertion_point(info), !isa(stmt, PhiNode), idx)
+# The same for the `pending_nodes` of an `IncrementalCompact`, but without the rule for `PhiNode`s
+new_node_order(info::NewNodeInfo, idx::Int) = (insertion_point(info), idx)
+# A number for each place between two statements: `2pos` is before the statement at `pos`, but after
+# the nodes attached after the previous one (`2pos-1`)
+insertion_point(info::NewNodeInfo) = 2info.pos + info.attach_after
 struct NewNodeStream
     stmts::InstructionStream
     info::Vector{NewNodeInfo}
@@ -876,7 +880,7 @@ mutable struct IncrementalCompact
     new_new_nodes::NewNodeStream  # New nodes that were before the compaction point at insertion time
     new_new_used_ssas::Vector{Int}
     pending_nodes::NewNodeStream  # New nodes that were after the compaction point at insertion time
-    pending_perm::Vector{Int} # pending_nodes.info[pending_perm] is in min-heap order by pos
+    pending_perm::Vector{Int} # min-heap of indices into `pending_nodes`, ordered by `pending_order`
 
     # State
     idx::Int
@@ -907,7 +911,7 @@ mutable struct IncrementalCompact
     # For inlining
     function IncrementalCompact(parent::IncrementalCompact, code::IRCode, result_offset)
         info = code.new_nodes.info
-        perm = sort!(collect(eachindex(info)); by=i::Int->(info[i].pos, i))
+        perm = sort!(collect(eachindex(info)); by=i::Int->new_node_order(info[i], i))
         new_len = length(code.stmts) + length(info)
         ssa_rename = Any[SSAValue(i) for i = 1:new_len]
         bb_rename = Vector{Int}()
@@ -1066,9 +1070,14 @@ function count_added_node!(compact::IncrementalCompact, @nospecialize(v))
     return needs_late_fixup
 end
 
+pending_order(compact::IncrementalCompact) = By(x::Int->new_node_order(compact.pending_nodes.info[x], x))
+
 function add_pending!(compact::IncrementalCompact, pos::Int, attach_after::Bool)
     node = add_inst!(compact.pending_nodes, pos, attach_after)
-    heappush!(compact.pending_perm, length(compact.pending_nodes), By(x::Int->compact.pending_nodes.info[x].pos))
+    # Drop the node if compaction has already skipped its block, because it is dead
+    if block_for_inst(compact.ir.cfg, pos) >= compact.active_bb
+        heappush!(compact.pending_perm, length(compact.pending_nodes), pending_order(compact))
+    end
     return node
 end
 
@@ -1086,6 +1095,13 @@ function recompute_newinst_flag(newinst::NewInstruction, src::Union{IRCode,Incre
     flag = newinst.flag
     flag !== nothing && return flag
     return recompute_effects_flags(fallback_lattice, newinst.stmt, newinst.type, src)
+end
+
+# Whether compaction has left the place where a pending node was to be inserted. Until the statement at
+# `compact.idx` is placed, nodes can still go to `2idx-1` and `2idx`, unless a block ended in between.
+function is_place_passed(compact::IncrementalCompact, old::OldSSAValue)
+    info = compact.pending_nodes.info[old.id - length(compact.ir.stmts) - length(compact.ir.new_nodes)]
+    return insertion_point(info) < 2compact.idx - 1 || block_for_inst(compact.ir.cfg, info.pos) < compact.active_bb
 end
 
 function insert_node!(compact::IncrementalCompact, @nospecialize(before), newinst::NewInstruction, attach_after::Bool=false)
@@ -1109,7 +1125,11 @@ function insert_node!(compact::IncrementalCompact, @nospecialize(before), newins
         end
     elseif isa(before, OldSSAValue)
         pos = before.id
-        if pos < compact.idx
+        # If compaction has left the place of a pending node, insert next to the placed statement. The entry
+        # of a pending node in `ssa_rename` is the node itself until it is placed, and stays so if its dead
+        # block is skipped.
+        if pos < compact.idx || (is_pending(compact, before) && compact.ssa_rename[pos] !== before &&
+                                 is_place_passed(compact, before))
             renamed = compact.ssa_rename[pos]::AnySSAValue
             count_added_node!(compact, newinst.stmt)
             newline = something(newinst.line, compact.result[renamed.id][:line])
@@ -1959,13 +1979,18 @@ Returns true if there are new/pending instructions enqueued for insertion into
 `compact` on any instruction in the range `1:idx`. Otherwise, returns false.
 """
 function stmts_awaiting_insertion(compact::IncrementalCompact, idx::Int)
+    return min(next_new_point(compact), next_pending_point(compact)) <= 2idx + 1
+end
 
-    new_node_waiting = compact.new_nodes_idx <= length(compact.perm) &&
-        compact.ir.new_nodes.info[compact.perm[compact.new_nodes_idx]].pos <= idx
-    pending_node_waiting = !isempty(compact.pending_perm) &&
-        compact.pending_nodes.info[compact.pending_perm[1]].pos <= idx
-
-    return new_node_waiting || pending_node_waiting
+# The `insertion_point` of the next node from `compact.ir.new_nodes`, and of the next pending one. If
+# they are the same, the former goes first, since the pending node was inserted later.
+function next_new_point(compact::IncrementalCompact, i::Int=compact.new_nodes_idx)
+    i > length(compact.perm) && return typemax(Int)
+    return insertion_point(compact.ir.new_nodes.info[compact.perm[i]])
+end
+function next_pending_point(compact::IncrementalCompact)
+    isempty(compact.pending_perm) && return typemax(Int)
+    return insertion_point(compact.pending_nodes.info[compact.pending_perm[1]])
 end
 
 function process_newnode!(compact::IncrementalCompact, new_idx::Int, new_node_entry::Instruction, new_node_info::NewNodeInfo, idx::Int, active_bb::Int, do_rename_ssa::Bool)
@@ -1978,8 +2003,8 @@ function process_newnode!(compact::IncrementalCompact, new_idx::Int, new_node_en
     # If this instruction has reverse affinity and we were at the end of a basic block,
     # finish it now.
     if new_node_info.attach_after && idx == last(bb.stmts)+1 && !stmts_awaiting_insertion(compact, idx-1)
-        active_bb += 1
         finish_current_bb!(compact, active_bb, old_result_idx)
+        active_bb += 1
     end
     return (old_result_idx, result_idx, active_bb)
 end
@@ -1989,6 +2014,16 @@ struct CompactPeekIterator
     start_idx::Int
     end_idx::Int
     include_stmts_before_start::Bool
+    pending::Vector{Int} # the entries of `compact.pending_perm` in this range, sorted by `pending_order`
+    function CompactPeekIterator(compact::IncrementalCompact, start_idx::Int, end_idx::Int,
+                                 include_stmts_before_start::Bool)
+        start_point = 2start_idx - include_stmts_before_start
+        end_point = end_idx > 0 ? 2end_idx : typemax(Int)
+        info = compact.pending_nodes.info
+        pending = filter(i::Int->start_point <= insertion_point(info[i]) <= end_point, compact.pending_perm)
+        sort!(pending; by=pending_order(compact).by)
+        return new(compact, start_idx, end_idx, include_stmts_before_start, pending)
+    end
 end
 CompactPeekIterator(compact::IncrementalCompact, start_idx::Int, end_idx::Int) =
     CompactPeekIterator(compact, start_idx, end_idx, false)
@@ -1998,41 +2033,25 @@ function CompactPeekIterator(compact::IncrementalCompact, start_idx::Int)
     return CompactPeekIterator(compact, start_idx, 0)
 end
 
-function entry_at_idx(entry::NewNodeInfo, idx::Int, start_idx::Int, include_stmts_before_start::Bool)
-    if entry.attach_after
-        if !include_stmts_before_start
-            entry.pos >= start_idx || return false
-        end
-        return entry.pos == idx - 1
-    else
-        return entry.pos == idx
-    end
-end
-
 function iterate(it::CompactPeekIterator, (idx, aidx, bidx)::NTuple{3, Int}=(it.start_idx, it.compact.new_nodes_idx, 1))
     if it.end_idx > 0 && idx > it.end_idx
         return nothing
     end
 
-    # TODO: Take advantage of the fact that these arrays are sorted
     # TODO: this return value design is horrible
     compact = it.compact
-    if compact.new_nodes_idx <= length(compact.perm)
-        new_nodes = compact.ir.new_nodes
-        for eidx in aidx:length(compact.perm)
-            if entry_at_idx(new_nodes.info[compact.perm[eidx]], idx, it.start_idx, it.include_stmts_before_start)
-                entry = new_nodes.stmts[compact.perm[eidx]]
-                return (entry[:stmt], (idx, eidx+1, bidx))
-            end
-        end
+    start_point = 2it.start_idx - it.include_stmts_before_start
+    while (new_point = next_new_point(compact, aidx)) < start_point
+        aidx += 1
     end
-    if !isempty(compact.pending_perm)
-        for eidx in bidx:length(compact.pending_perm)
-            if entry_at_idx(compact.pending_nodes.info[compact.pending_perm[eidx]], idx, it.start_idx, it.include_stmts_before_start)
-                entry = compact.pending_nodes.stmts[compact.pending_perm[eidx]]
-                return (entry[:stmt], (idx, aidx, eidx+1))
-            end
-        end
+    pending_point = bidx > length(it.pending) ? typemax(Int) :
+        insertion_point(compact.pending_nodes.info[it.pending[bidx]])
+    if new_point <= min(pending_point, 2idx)
+        entry = compact.ir.new_nodes.stmts[compact.perm[aidx]]
+        return (entry[:stmt], (idx, aidx+1, bidx))
+    elseif pending_point <= 2idx
+        entry = compact.pending_nodes.stmts[it.pending[bidx]]
+        return (entry[:stmt], (idx, aidx, bidx+1))
     end
     idx > length(compact.ir.stmts) && return nothing
     return (compact.ir.stmts[idx][:stmt], (idx + 1, aidx, bidx))
@@ -2055,7 +2074,7 @@ function iterate_compact(compact::IncrementalCompact)
     active_bb = compact.active_bb
 
     old_result_idx = compact.result_idx
-    if idx > length(compact.ir.stmts) && (compact.new_nodes_idx > length(compact.perm))
+    if idx > length(compact.ir.stmts) && !stmts_awaiting_insertion(compact, idx)
         return nothing
     end
     if length(compact.result) < old_result_idx
@@ -2075,7 +2094,7 @@ function iterate_compact(compact::IncrementalCompact)
         while !isempty(compact.pending_perm)
             info = compact.pending_nodes.info[compact.pending_perm[1]];
             info.pos <= compact.idx || break
-            heappop!(compact.pending_perm, By(x::Int -> compact.pending_nodes.info[x].pos))
+            heappop!(compact.pending_perm, pending_order(compact))
         end
         # Move to next block
         compact.idx += 1
@@ -2086,9 +2105,8 @@ function iterate_compact(compact::IncrementalCompact)
             return Pair{Int,Int}(compact.idx-1, old_result_idx)
         end
     end
-    if compact.new_nodes_idx <= length(compact.perm) &&
-        (info = compact.ir.new_nodes.info[compact.perm[compact.new_nodes_idx]];
-         info.attach_after ? info.pos == idx - 1 : info.pos == idx)
+    new_point = next_new_point(compact)
+    if new_point <= 2idx && new_point <= next_pending_point(compact)
         new_idx = compact.perm[compact.new_nodes_idx]
         compact.new_nodes_idx += 1
         new_node_entry = compact.ir.new_nodes.stmts[new_idx]
@@ -2099,10 +2117,8 @@ function iterate_compact(compact::IncrementalCompact)
         compact.active_bb = active_bb
         old_result_idx == result_idx && @goto restart
         return Pair{Int,Int}(new_idx, old_result_idx)
-    elseif !isempty(compact.pending_perm) &&
-        (info = compact.pending_nodes.info[compact.pending_perm[1]];
-         info.attach_after ? info.pos == idx - 1 : info.pos == idx)
-        new_idx = heappop!(compact.pending_perm, By(x::Int -> compact.pending_nodes.info[x].pos))
+    elseif next_pending_point(compact) <= 2idx
+        new_idx = heappop!(compact.pending_perm, pending_order(compact))
         new_node_entry = compact.pending_nodes.stmts[new_idx]
         new_node_info = compact.pending_nodes.info[new_idx]
         new_idx += length(compact.ir.stmts) + length(compact.ir.new_nodes)

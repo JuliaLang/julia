@@ -374,10 +374,15 @@ function _already_inserted_ssa(compact::IncrementalCompact, processed_idx::Int,
     end
     id -= length(compact.ir.stmts)
     if id <= length(compact.ir.new_nodes)
-        next = compact.new_nodes_idx # the nodes before it in `perm` have been compacted or skipped
-        next > length(compact.perm) && return true
-        next, info = compact.perm[next], compact.ir.new_nodes.info
-        return new_node_order(info[id], id) < new_node_order(info[next], next)
+        perm, info = compact.perm, compact.ir.new_nodes.info
+        point = insertion_point(info[id])
+        # the nodes before `new_nodes_idx` in `perm` have been compacted or skipped
+        for i in compact.new_nodes_idx:length(perm)
+            next_point = insertion_point(info[perm[i]])
+            next_point == point || return next_point > point
+            perm[i] == id && return false
+        end
+        return true
     end
     id -= length(compact.ir.new_nodes)
     @assert id <= length(compact.pending_nodes)
