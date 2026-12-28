@@ -175,6 +175,9 @@ Standard library changes
 
 #### Dates
 
+* Adding a period to a range of `Time`s, or subtracting one, now returns a `Vector` instead of a
+  range, as broadcasting does. The result was empty if one end of the range passed midnight.
+
 #### InteractiveUtils
 
 #### JuliaSyntaxHighlighting
