@@ -115,3 +115,8 @@ Most changes in edition 1.14 are parsing changes.
   then imports it back from another module that got it from there, for example
   from its own submodule, these imports form a cycle. The name is undefined, and
   there is a warning. In edition 1.13, the module still gets the name from `A`.
+
+### 1.15
+
+- `import A: ..` imports the function named `..` from `A`; older editions require
+  parentheses, as in `import A: (..)`

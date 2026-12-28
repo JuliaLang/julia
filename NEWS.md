@@ -30,6 +30,8 @@ New language features
   and a fresh ^C epoch is re-armed at each prompt; a script that catches a ^C
   cancellation continues under the cancelled scope unless it re-arms one itself
   (`ScopedValues.@with Base.CANCEL_TOKEN => Base.sigint_new_episode!() ...`) ([#60281]).
+* In edition 1.15, a function named `..` can be imported without parentheses, as in `import A: ..` or
+  `using A: .., x`. Older editions only accept `import A: (..)` ([#29131]).
 
 Language changes
 ----------------

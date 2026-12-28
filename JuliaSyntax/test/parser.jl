@@ -963,6 +963,21 @@ tests = [
         "import A.⋆.f"  =>  "(import (importpath A ⋆ f))"
         "import A..."   =>  "(import (importpath A (DotsIdentifier-2)))"
         "import A; B"   =>  "(import (importpath A))"
+        # Two dots without a name after them import the .. operator
+        ((v=v"1.15",), "import A: ..") =>  "(import (: (importpath A) (importpath (DotsIdentifier-2))))"
+        ((v=v"1.15",), "using A: .., x") =>  "(using (: (importpath A) (importpath (DotsIdentifier-2)) (importpath x)))"
+        ((v=v"1.15",), "import A: x, .. as y") =>  "(import (: (importpath A) (importpath x) (as (importpath (DotsIdentifier-2)) y)))"
+        ((v=v"1.15",), "import A: ..\nx") =>  "(import (: (importpath A) (importpath (DotsIdentifier-2))))"
+        ((v=v"1.15",), "import A: ..; x") =>  "(import (: (importpath A) (importpath (DotsIdentifier-2))))"
+        ((v=v"1.15",), "import A: .. end") =>  "(import (: (importpath A) (importpath (DotsIdentifier-2))))"
+        ((v=v"1.14",), "import A: ..") =>  "(import (: (importpath A) (importpath (error (DotsIdentifier-2)))))"
+        ((v=v"1.14",), "import A: (..)") =>  "(import (: (importpath A) (importpath (parens (DotsIdentifier-2)))))"
+        # But not one or three dots, or two in the module path
+        ((v=v"1.15",), "import A: ..x") =>  "(import (: (importpath A) (importpath . . x)))"
+        ((v=v"1.15",), "import A: .") =>  "(import (: (importpath A) (importpath . (error (error)))))"
+        ((v=v"1.15",), "import A: . .") =>  "(import (: (importpath A) (importpath . . (error (error)))))"
+        ((v=v"1.15",), "import A: ...") =>  "(import (: (importpath A) (importpath . . . (error (error)))))"
+        ((v=v"1.15",), "import ..") =>  "(import (importpath . . (error (error))))"
         # Colons not allowed first in import paths
         # but are allowed in trailing components (#473)
         "using :A"         =>  "(using (importpath (error (quote-: A))))"

@@ -871,6 +871,8 @@
         @test parsestmt("import A") == Expr(:import, Expr(:., :A))
         @test parsestmt("import A.(:b).:c: x.:z", ignore_warnings=true) ==
             Expr(:import, Expr(Symbol(":"), Expr(:., :A, :b, :c), Expr(:., :x, :z)))
+        @test parsestmt("import A: .., x", version=v"1.15") ==
+            Expr(:import, Expr(Symbol(":"), Expr(:., :A), Expr(:., :..), Expr(:., :x)))
         # Stupid parens and quotes in import paths
         @test parsestmt("import A.:+", ignore_warnings=true) ==
             Expr(:import, Expr(:., :A, :+))
