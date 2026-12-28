@@ -798,6 +798,42 @@ end
     @test length(d) == 30
 end
 
+@testset "issue #64237, assigning to existing keys of an IdDict during iteration" begin
+    # `ndeleted` entries that were deleted before must not make an assignment move the others
+    function churned(n, ndeleted)
+        d = IdDict{Int,Int}(i => i for i in 1:n)
+        for i in 1:ndeleted
+            d[-i] = 0
+            delete!(d, -i)
+        end
+        return d
+    end
+    for n in 1:12
+        expected = Dict(i => i + 100 for i in 1:n)
+        @test all(0:100) do ndeleted
+            d = churned(n, ndeleted)
+            ht = d.ht
+            d[n] = n
+            d.ht === ht
+        end
+        @test all(0:100) do ndeleted
+            d = churned(n, ndeleted)
+            map!(v -> v + 100, values(d))
+            Dict(d) == expected
+        end
+        @test all(0:100) do ndeleted
+            d = churned(n, ndeleted)
+            mergewith!((a, b) -> a + 100, d, d)
+            Dict(d) == expected
+        end
+    end
+    # a new key still drops the deleted entries
+    d = churned(3, 24)
+    d[4] = 4
+    @test d.ndel < 24
+    @test Dict(d) == Dict(i => i for i in 1:4)
+end
+
 
 @testset "Issue #7944" begin
     d = Dict{Int,Int}()
