@@ -1907,14 +1907,14 @@ static jl_svec_t *inst_fieldtypes(jl_datatype_t *st, void *stack, int cacheable,
 // Build an environment mapping a TypeName's parameters to parameter values.
 // This is the environment needed for instantiating a type's supertype and field types.
 static jl_value_t *inst_datatype_env(jl_value_t *dt, jl_svec_t *p, jl_value_t **iparams, size_t ntp,
-                                     jl_typestack_t *stack, jl_typeenv_t *env, int c) JL_CANSAFEPOINT
+                                     jl_typestack_t *stack, jl_typeenv_t *env, int c, int nothrow) JL_CANSAFEPOINT
 {
     if (jl_is_datatype(dt))
-        return inst_datatype_inner((jl_datatype_t*)dt, p, iparams, ntp, stack, env, 1, 0);
+        return inst_datatype_inner((jl_datatype_t*)dt, p, iparams, ntp, stack, env, 1, nothrow);
     assert(jl_is_unionall(dt));
     jl_unionall_t *ua = (jl_unionall_t*)dt;
     jl_typeenv_t e = { ua->var, iparams[c], env };
-    return inst_datatype_env(ua->body, p, iparams, ntp, stack, &e, c + 1);
+    return inst_datatype_env(ua->body, p, iparams, ntp, stack, &e, c + 1, nothrow);
 }
 
 static jl_value_t *apply_type_(jl_value_t *tc, jl_value_t **params, size_t n) JL_CANSAFEPOINT
@@ -1944,7 +1944,7 @@ static jl_value_t *apply_type_(jl_value_t *tc, jl_value_t **params, size_t n) JL
         jl_value_t *u = jl_unwrap_unionall(tc);
         if (jl_is_datatype(u) && n == jl_nparams((jl_datatype_t*)u) &&
             ((jl_datatype_t*)u)->name->wrapper == tc) {
-            return inst_datatype_env(tc, NULL, params, n, NULL, NULL, 0);
+            return inst_datatype_env(tc, NULL, params, n, NULL, NULL, 0, 0);
         }
     }
     JL_GC_PUSH1(&tc);
@@ -3583,19 +3583,32 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
 
     // try to simplify some type parameters
     if (check) {
-        int changed = 0;
-        if (istuple) // normalization might change Tuple's, but not other types's, cacheable status
+        int changed = 0, closed = 0;
+        if (istuple) // normalization might change Tuple's cacheable status
             cacheable = 1;
         size_t i;
         for (i = 0; i < ntp; i++) {
             jl_value_t *pi = iparams[i];
             jl_value_t *newp = normalize_unionalls(pi, stack);
             if (newp != pi) {
+                // normalization can remove free typevars, e.g. `T` from `Union{S,T} where S`,
+                // which is `Any`
+                if (!istuple && !cacheable && jl_has_free_typevars(pi) && !jl_has_free_typevars(newp))
+                    closed = 1;
                 jl_gc_write(p, iparams[i], jl_value_t, newp);
                 changed = 1;
             }
             if (istuple && cacheable && !jl_is_concrete_type(newp))
                 cacheable = 0;
+        }
+        if (closed) {
+            // Now this type may be cacheable, and what was skipped above for a parameter
+            // with free typevars (normalization to a wrapper and the check of its bounds)
+            // applies, so start again with the new parameters. This can't use `env`: it has
+            // the old parameters, which may give a field a type that still has the typevars.
+            jl_value_t *t = inst_datatype_env(tn->wrapper, NULL, iparams, ntp, stack, NULL, 0, nothrow);
+            JL_GC_POP();
+            return t;
         }
         if (changed) {
             // If this changed something, we need to check the cache again, in
