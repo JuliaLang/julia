@@ -1005,7 +1005,18 @@ int timer_graceperiod_elapsed(void)
 #include <string.h>  // for memset
 
 static timer_t timerprof;
-static struct itimerspec itsprof;
+
+// Start the timer for one sample
+static int profile_arm_timer(void) JL_NOTSAFEPOINT
+{
+    uint64_t delay = profile_random_delay(nsecprof);
+    struct itimerspec itsprof;
+    itsprof.it_interval.tv_sec = 0;
+    itsprof.it_interval.tv_nsec = 0;
+    itsprof.it_value.tv_sec = delay / GIGA;
+    itsprof.it_value.tv_nsec = delay % GIGA;
+    return timer_settime(timerprof, 0, &itsprof, NULL);
+}
 
 JL_DLLEXPORT int jl_profile_start_timer(uint8_t all_tasks)
 {
@@ -1031,12 +1042,7 @@ JL_DLLEXPORT int jl_profile_start_timer(uint8_t all_tasks)
         return -2;
     }
 
-    // Start the timer
-    itsprof.it_interval.tv_sec = 0;
-    itsprof.it_interval.tv_nsec = 0;
-    itsprof.it_value.tv_sec = nsecprof / GIGA;
-    itsprof.it_value.tv_nsec = nsecprof % GIGA;
-    if (timer_settime(timerprof, 0, &itsprof, NULL) == -1) {
+    if (profile_arm_timer() == -1) {
         profile_running = 0;
         profile_all_tasks = 0;
         uv_mutex_unlock(&bt_data_prof_lock);
@@ -1641,7 +1647,7 @@ static void *signal_listener(void *arg) JL_NOTSAFEPOINT
         if (profile_running) {
             jl_check_profile_autostop();
 #if defined(HAVE_TIMER)
-            timer_settime(timerprof, 0, &itsprof, NULL);
+            profile_arm_timer();
 #endif
         }
 #endif

@@ -291,7 +291,7 @@ If your typical backtrace is 20 instruction pointers, then you can collect 50000
 suggests a statistical uncertainty of less than 1%. This may be good enough for most applications.
 
 Consequently, you are more likely to need to modify `delay`, expressed in seconds, which sets
-the amount of time that Julia gets between snapshots to perform the requested computations. A
+the average amount of time that Julia gets between snapshots to perform the requested computations. A
 very long-running job might not need frequent backtraces. The default setting is `delay = 0.001`.
 Of course, you can decrease the delay as well as increase it; however, the overhead of profiling
 grows once the delay becomes similar to the amount of time needed to take a backtrace (~30 microseconds
