@@ -2371,6 +2371,29 @@ struct var"%X%" end  # Invalid name without '#'
 @test occursin(".var\"#X#\"", static_shown(var"#X#"))  # Leading `.` tests it printed a module name.
 @test occursin(r"Set{var\"[^\"]+\"} where var\"[^\"]+\"", static_shown(Set{<:Any}))
 
+# `_` can't be used as a value, so a type variable with this name is shown with a number
+@testset "static_show() of a type variable named $name" for name in ("_", "__")
+    a, b, c = TypeVar(Symbol(name)), TypeVar(Symbol(name)), TypeVar(Symbol(name), Integer)
+    d = TypeVar(Symbol(name), Ref{a})
+    @testset for (ty, str) in (
+            UnionAll(a, Pair{a, a}) => "Pair{_1, _1} where _1",
+            UnionAll(c, Ref{c}) => "Ref{_1} where _1<:Integer",
+            UnionAll(a, UnionAll(b, Pair{b, a})) => "Pair{_2, _1} where _2 where _1",
+            UnionAll(a, UnionAll(d, Pair{a, d})) => "Pair{_1, _2} where _2<:Ref{_1} where _1",
+            # side by side, and the same variable twice
+            UnionAll(a, Pair{UnionAll(b, Pair{a, b}), UnionAll(c, Pair{a, c})}) =>
+                "Pair{Pair{_1, _2} where _2, Pair{_1, _2} where _2<:Integer} where _1",
+            UnionAll(a, Pair{a, UnionAll(a, Pair{a, a})}) =>
+                "Pair{_1, Pair{_1, _1} where _1} where _1",
+        )
+        str = replace(str, "_" => name)
+        @test static_shown(ty) == str
+        @test ty == eval(Meta.parse(str))
+    end
+    @test static_shown(UnionAll(a, UnionAll(d, Tuple{typeof(sin), a, d})); func_sig=true) ==
+        replace("sin(_1, _2) where {_1, _2<:Ref{_1}}", "_" => name)
+end
+
 # Test that static_shown is returning valid, correct julia expressions
 @testset "static_show() prints valid julia" begin
     @testset for v in (

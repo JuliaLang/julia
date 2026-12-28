@@ -907,7 +907,15 @@ static int tvar_name_in_use(const char *name, jl_unionall_t *ua, struct recur_li
 }
 
 // Enough space for the name of the variable of `ua` with a number appended
-#define TVAR_NAME_BUFSIZE(ua) (strlen(jl_symbol_name((ua)->var->name)) + 12)
+#define TVAR_NAME_BUFSIZE(ua) TVAR_NAME_BUFSIZE_((ua)->var)
+#define TVAR_NAME_BUFSIZE_(var) (strlen(jl_symbol_name((var)->name)) + 12)
+
+// Julia code cannot use a name of only underscores as a value, so a type variable
+// with such a name is always shown with a number, as in `Base.show`.
+static int tvar_name_needs_number(const char *name) JL_NOTSAFEPOINT
+{
+    return name[0] == '_' && name[strspn(name, "_")] == '\0';
+}
 
 // Choose the name to show for the variable of the UnionAll `item->v`. As in
 // `Base.show`, a number is appended if the name would otherwise hide the variable
@@ -917,10 +925,30 @@ static void choose_tvar_name(struct recur_list *item, char *buf, size_t bufsize)
     jl_unionall_t *ua = (jl_unionall_t*)item->v;
     const char *name = jl_symbol_name(ua->var->name);
     item->tvar_name = name;
-    for (unsigned i = 1; tvar_name_in_use(item->tvar_name, ua, item->prev); i++) {
+    for (unsigned i = 1; (i == 1 && tvar_name_needs_number(name)) ||
+                         tvar_name_in_use(item->tvar_name, ua, item->prev); i++) {
         snprintf(buf, bufsize, "%s%u", name, i);
         item->tvar_name = buf;
     }
+}
+
+// Choose the name to show for a variable that is not bound by a UnionAll in `outer`. If
+// it needs a number, take the first one that is not shown for the variable of any of those.
+static const char *choose_free_tvar_name(jl_tvar_t *var, struct recur_list *outer, char *buf, size_t bufsize) JL_NOTSAFEPOINT
+{
+    const char *name = jl_symbol_name(var->name);
+    if (!tvar_name_needs_number(name))
+        return name;
+    struct recur_list *p;
+    unsigned i = 1;
+    do {
+        snprintf(buf, bufsize, "%s%u", name, i++);
+        for (p = outer; p != NULL; p = p->prev) {
+            if (jl_is_unionall(p->v) && strcmp(p->tvar_name, buf) == 0)
+                break;
+        }
+    } while (p != NULL);
+    return buf;
 }
 
 // Show a type variable under the given name, with its bounds
@@ -1340,10 +1368,14 @@ static size_t jl_static_show_x_(JL_STREAM *out, jl_value_t *v, jl_datatype_t *vt
         while (p != NULL && !(jl_is_unionall(p->v) && ((jl_unionall_t*)p->v)->var == var))
             p = p->prev;
         // show type-var bounds only if they aren't going to be printed by UnionAll later
-        if (p != NULL)
+        if (p != NULL) {
             n += jl_static_show_name(out, p->tvar_name);
-        else
-            n += jl_static_show_tvar(out, var, jl_symbol_name(var->name), depth, ctx);
+        }
+        else {
+            size_t bufsize = TVAR_NAME_BUFSIZE_(var);
+            const char *name = choose_free_tvar_name(var, depth, (char*)alloca(bufsize), bufsize);
+            n += jl_static_show_tvar(out, var, name, depth, ctx);
+        }
     }
     else if (vt == jl_module_type) {
         jl_module_t *m = (jl_module_t*)v;
