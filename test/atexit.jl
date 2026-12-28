@@ -174,6 +174,20 @@ using Test
             @test p_script.exitcode == expected_exit_code
         end
     end
+    # JuliaLang/julia#65667
+    @testset "exit() does not wait for a thread of the default pool" begin
+        julia_expr = """
+        const busy = Threads.Atomic{Bool}(false)
+        Threads.@spawn :default (busy[] = true; while busy[]; GC.safepoint(); end)
+        while !busy[]; yield(); end
+        exit(11)
+        """
+        p = run(`$(Base.julia_cmd()) -t1,1 -e $(julia_expr)`; wait = false)
+        @test timedwait(() -> process_exited(p), 60) === :ok
+        kill(p, Base.SIGKILL)
+        wait(p)
+        @test p.exitcode == 11
+    end
     @testset "test calling atexit() in parallel with running atexit hooks." begin
         # These tests cover 3 parallelism cases, as described by the following comments.
         julia_expr_list = Dict(

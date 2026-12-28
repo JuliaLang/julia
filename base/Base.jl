@@ -626,19 +626,16 @@ function start_sigint_listener()
     # handles left (as in a headless script), which would make the ^C
     # notification undeliverable exactly when it matters. The atexit hook
     # below closes the handle before the event loop is drained for exit.
-    listeners = Task[]
     Threads.threadpoolsize(:interactive) > 0 &&
-        push!(listeners, errormonitor(Threads.@spawn :interactive sigint_listener(cond)))
-    push!(listeners, errormonitor(Threads.@spawn :default sigint_listener(cond)))
+        errormonitor(Threads.@spawn :interactive sigint_listener(cond))
+    errormonitor(Threads.@spawn :default sigint_listener(cond))
     atexit() do
         # destroy this callback when exiting
         ccall(:jl_set_sigint_cond, Cvoid, (Ptr{Cvoid},), C_NULL)
-        # this will prompt any ongoing or pending event to flush also
+        # This also ends the listeners. Don't wait for them: a listener cannot run while its
+        # pool is busy (e.g. with a REPL hint task inferring a slow call), so exit() would hang.
+        # If they have not handled a ^C yet, it no longer matters.
         close(cond)
-        # error-propagation is not needed, since the errormonitor will handle printing that better
-        for t in listeners
-            t === current_task() || _wait(t)
-        end
     end
     finalizer(cond) do c
         # if something goes south, still make sure we aren't keeping a reference in C to this
