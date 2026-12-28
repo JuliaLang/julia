@@ -1296,6 +1296,27 @@ static void jl_fprint_debugloc(ios_t *s, jl_debuginfo_t *debuginfo, jl_value_t *
     }
 }
 
+// Return the code that runs in an interpreter frame (or NULL if that is unknown), and in `*def`
+// its method instance, or its module if it is top-level code.
+static jl_code_info_t *jl_bt_interp_frame_source(jl_bt_element_t *bt_entry, jl_value_t **def) JL_NOTSAFEPOINT
+{
+    jl_value_t *code = jl_bt_entry_jlvalue(bt_entry, 0);
+    if (jl_is_code_instance(code)) {
+        jl_code_instance_t *ci = (jl_code_instance_t*)code;
+        *def = (jl_value_t*)ci->def;
+        code = jl_atomic_load_relaxed(&ci->inferred);
+    }
+    else if (jl_is_method_instance(code)) {
+        // When interpreting a method instance, need to unwrap to find the code info
+        *def = code;
+        code = ((jl_method_instance_t*)code)->def.method->source;
+    }
+    else {
+        *def = jl_bt_entry_jlvalue(bt_entry, 1);
+    }
+    return code && jl_is_code_info(code) ? (jl_code_info_t*)code : NULL;
+}
+
 // Print code location for backtrace buffer entry at *bt_entry
 void jl_fprint_bt_entry_codeloc(ios_t *s, jl_bt_element_t *bt_entry) JL_NOTSAFEPOINT
 {
@@ -1304,20 +1325,9 @@ void jl_fprint_bt_entry_codeloc(ios_t *s, jl_bt_element_t *bt_entry) JL_NOTSAFEP
     }
     else if (jl_bt_entry_tag(bt_entry) == JL_BT_INTERP_FRAME_TAG) {
         size_t ip = jl_bt_entry_header(bt_entry); // zero-indexed
-        jl_value_t *code = jl_bt_entry_jlvalue(bt_entry, 0);
-        jl_value_t *def = (jl_value_t*)jl_core_module; // just used as a token here that isa Module
-        if (jl_is_code_instance(code)) {
-            jl_code_instance_t *ci = (jl_code_instance_t*)code;
-            def = (jl_value_t*)ci->def;
-            code = jl_atomic_load_relaxed(&ci->inferred);
-        } else if (jl_is_method_instance(code)) {
-            jl_method_instance_t *mi = (jl_method_instance_t*)code;
-            def = code;
-            // When interpreting a method instance, need to unwrap to find the code info
-            code = mi->def.method->source;
-        }
-        if (jl_is_code_info(code)) {
-            jl_code_info_t *src = (jl_code_info_t*)code;
+        jl_value_t *def = NULL;
+        jl_code_info_t *src = jl_bt_interp_frame_source(bt_entry, &def);
+        if (src) {
             // See also the debug info handling in codegen.cpp.
             jl_fprint_debugloc(s, src->debuginfo, def, ip + 1, 0);
         }
@@ -1331,6 +1341,114 @@ void jl_fprint_bt_entry_codeloc(ios_t *s, jl_bt_element_t *bt_entry) JL_NOTSAFEP
         jl_safe_fprintf(s, "Non-native bt entry with tag and header bits 0x%" PRIxPTR "\n",
                         bt_entry[1].uintptr);
     }
+}
+
+// Set `*file` and `*line` to the location of the innermost function (or top-level code) running
+// at `pc` that is not part of Base or Core, if there is one. A line that comes from a macro
+// replaces the line of the macro call only if both are in the same file: in `@testset begin ... end`
+// it is a line of the block, but in `@test x` it is one of Test.jl.
+static void jl_debuginfo_user_codeloc(jl_debuginfo_t *debuginfo, jl_value_t *func, size_t pc,
+                                      const char **file, int *line) JL_NOTSAFEPOINT
+{
+    while (pc > 0) {
+        if (!jl_is_symbol(debuginfo->def))
+            func = debuginfo->def;
+        struct jl_codeloc_t stmt = jl_uncompress1_codeloc(debuginfo, pc);
+        if (stmt.loc < 0)
+            break; // broken debug info
+        if (jl_is_debuginfo(debuginfo->linetable)) {
+            jl_debuginfo_user_codeloc((jl_debuginfo_t*)debuginfo->linetable, func, stmt.loc, file, line);
+        }
+        else {
+            const char *stmt_file = jl_cdi_file(debuginfo);
+            int stmt_line = jl_cdi_firstxy(debuginfo, pc).first;
+            jl_module_t *m = func ? jl_debuginfo_module1(func) : NULL;
+            int usable = func ? !jl_is_submodule(m, jl_base_module) && !jl_is_submodule(m, jl_core_module) :
+                                *file && strcmp(*file, stmt_file) == 0;
+            if (usable && stmt_line > 0 && *stmt_file) {
+                *file = stmt_file;
+                *line = stmt_line;
+            }
+        }
+        if (stmt.to == 0)
+            break;
+        debuginfo = (jl_debuginfo_t*)jl_svecref(debuginfo->edges, stmt.to - 1);
+        func = NULL;
+        pc = stmt.pc;
+    }
+}
+
+// The same for compiled top-level code. The backtrace cannot find its code instance, but its line
+// table has the inlined frames, innermost first. It does not tell their modules, so that only
+// those in the same file are used.
+static void jl_toplevel_frames_user_codeloc(jl_frame_t *frames, int n,
+                                            const char **file, int *line) JL_NOTSAFEPOINT
+{
+    jl_frame_t *top = n > 0 ? &frames[n - 1] : NULL;
+    if (!top || top->fromC || top->ci || top->line <= 0 || !top->file_name ||
+        !top->func_name || strcmp(top->func_name, "top-level scope") != 0)
+        return;
+    *file = jl_symbol_name(jl_symbol(top->file_name)); // the caller frees `frames`
+    *line = top->line;
+    for (int i = n - 2; i >= 0; i--) {
+        if (frames[i].line > 0 && frames[i].file_name && strcmp(frames[i].file_name, top->file_name) == 0)
+            *line = frames[i].line;
+    }
+}
+
+// Find the location of the code that a warning is about: the innermost frame on the stack that is
+// not part of Base or Core, since `M.x` is a call of `Base.getproperty`, for example. Without such
+// a frame, it is the top-level expression that is being evaluated. Returns 0 if it is unknown.
+int jl_user_codeloc(const char **file, int *line)
+{
+    jl_bt_element_t bt_data[256]; // only the innermost frames matter
+    size_t bt_size = rec_backtrace(bt_data, sizeof(bt_data) / sizeof(bt_data[0]), 1);
+    int toplevel_line = jl_atomic_load_relaxed(&jl_lineno); // not positive if unknown
+    *file = NULL;
+    for (size_t i = 0; i < bt_size; i += jl_bt_entry_size(bt_data + i)) {
+        jl_bt_element_t *bt_entry = bt_data + i;
+        jl_debuginfo_t *debuginfo = NULL;
+        jl_value_t *def = NULL;
+        size_t pc = 0;
+        if (jl_bt_is_native(bt_entry)) {
+            jl_frame_t *frames = NULL;
+            int n = jl_getFunctionInfo(&frames, bt_entry[0].uintptr, 1, 0);
+            jl_toplevel_frames_user_codeloc(frames, n, file, line);
+            for (int j = 0; j < n; j++) {
+                jl_frame_t *frame = &frames[j];
+                // The debug info of the outermost frame describes what is inlined into it
+                if (j == n - 1 && !frame->fromC && frame->ci) {
+                    debuginfo = jl_atomic_load_relaxed(&frame->ci->debuginfo);
+                    def = frame->ci->def;
+                    if (jl_is_abioverride(def))
+                        def = (jl_value_t*)((jl_abi_override_t*)def)->def;
+                    pc = frame->pc;
+                }
+                free(frame->func_name);
+                free(frame->file_name);
+            }
+            free(frames);
+        }
+        else if (jl_bt_entry_tag(bt_entry) == JL_BT_INTERP_FRAME_TAG) {
+            jl_code_info_t *src = jl_bt_interp_frame_source(bt_entry, &def);
+            if (src)
+                debuginfo = src->debuginfo;
+            pc = jl_bt_entry_header(bt_entry) + 1;
+        }
+        if (debuginfo && jl_is_debuginfo(debuginfo))
+            jl_debuginfo_user_codeloc(debuginfo, def, pc, file, line);
+        if (*file)
+            return 1;
+        // `eval` can access a global without a frame for the evaluated code, which is then at `jl_lineno`
+        if (toplevel_line > 0 && def && jl_is_method_instance(def)) {
+            jl_method_t *m = ((jl_method_instance_t*)def)->def.method;
+            if (jl_is_method(m) && m->module == jl_core_module && m->name == jl_eval_sym)
+                break;
+        }
+    }
+    *file = jl_atomic_load_relaxed(&jl_filename);
+    *line = toplevel_line;
+    return toplevel_line > 0;
 }
 
 
