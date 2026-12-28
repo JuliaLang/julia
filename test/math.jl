@@ -955,6 +955,7 @@ end
         @test modf(T(-0.0)) === (T(-0.0), T(-0.0))
         @test modf(T(-1.0)) === (T(-0.0), T(-1.0))
     end
+    @test modf(missing) === (missing, missing)
 end
 
 @testset "frexp" begin

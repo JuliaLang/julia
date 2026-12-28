@@ -1170,7 +1170,11 @@ julia> modf(-3.5)
 (-0.5, -3.0)
 ```
 """
-modf(x) = isinf(x) ? (flipsign(zero(x), x), x) : (rem(x, one(x)), trunc(x))
+function modf(x)
+    # `isinf(missing)` is `missing`, and so are both parts below
+    coalesce(isinf(x), false) && return (flipsign(zero(x), x), x)
+    return (rem(x, one(x)), trunc(x))
+end
 
 function modf(x::T) where T<:IEEEFloat
     isinf(x) && return (copysign(zero(T), x), x)
