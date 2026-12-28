@@ -171,7 +171,7 @@
 (define (unescape-global-lhs e env m lno parent-scope inarg)
   (cond ((not (pair? e)) e)
         ((eq? (car e) 'escape) (unescape-global-lhs (cadr e) env m lno parent-scope inarg))
-        ((memq (car e) '(parameters tuple))
+        ((memq (car e) '(parameters tuple |...|))
          (list* (car e) (map (lambda (e)
                           (unescape-global-lhs e env m lno parent-scope inarg))
                         (cdr e))))
