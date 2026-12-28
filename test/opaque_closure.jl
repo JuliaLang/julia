@@ -509,6 +509,112 @@ let ir = first(only(Base.code_ircode(sin, (Int,))))
     @test oc(1) == sin(1)
 end
 
+# Interpreting optimized IR runs the Upsilons placed before an `:enter`, whose
+# values a PhiC in the catch block sees when the `try` throws right away
+@noinline maythrow_upsilon(x) = x > 0 ? error("boom") : x
+function upsilon_before_enter(x)
+    y = 1
+    try
+        y = maythrow_upsilon(x)
+    catch
+    end
+    return y
+end
+function upsilon_before_enter_loop(n)
+    s = 0
+    for i in 1:n
+        y = i
+        try
+            y = maythrow_upsilon(isodd(i) ? 1 : -i)
+        catch
+            s += 10y
+        end
+        s += y
+    end
+    return s
+end
+for (f, args) in ((upsilon_before_enter, (1, -5)), (upsilon_before_enter_loop, (0, 1, 4)))
+    ir = first(only(Base.code_ircode(f, (Int,))))
+    @test any(x -> x isa Core.UpsilonNode, ir.stmts.stmt)
+    ir.argtypes[1] = Tuple{}
+    oc = Core.OpaqueClosure(ir; do_compile=false)
+    for x in args
+        @test oc(x) === f(x)
+    end
+end
+
+global unassigned_global::Int
+@testset "interpreted optimized code with `try`" begin
+    # The loops start with φ nodes after two ϒ nodes, after a φᶜ node and after `leave`
+    function loops(n)
+        local y, z
+        try
+            y = z = 0
+            while y < 3
+                y += 1
+                y > n && error()
+            end
+        catch
+            for i in 1:3
+                y += i
+            end
+        else
+            while y < 6
+                y += 1
+            end
+        end
+        return y, z
+    end
+    # φ nodes after `enter`, and a loop back to the φᶜ nodes that swaps two of them. The only use
+    # of `b` is in a dead branch, which leaves `nothing` between the ϒ nodes of `a` and `c`
+    function swap_loop(n)
+        a, b, c = 1, 0, 5
+        try
+            while true
+                a += 1
+                a > n && error()
+            end
+        catch
+            while n > 0
+                a, c = c, a
+                x = 0
+                while true
+                    Base.donotdelete(x)
+                    Ref(true)[] && break
+                    x = b
+                end
+                b = n
+                n -= 1
+            end
+        end
+        return a, c
+    end
+    # The global read between `enter` and the φ node throws
+    function global_read(n)
+        try
+            unassigned_global
+            while n > 0
+                n -= 1
+            end
+        catch
+            return true
+        end
+    end
+    # The `enter` of a `@with` block that is taken not to throw has no catch block
+    function scope_only(n)
+        try
+            Base.ScopedValues.@with Base.ScopedValues.ScopedValue(0) => n (Base.@assume_effects :nothrow error())
+        catch
+            return true
+        end
+    end
+    for (f, n, result) in ((loops, 1, (8, 0)), (loops, 3, (6, 0)), (swap_loop, 1, (5, 2)), (global_read, 1, true), (scope_only, 1, true))
+        ir = first(only(Base.code_ircode(f, (Int,))))
+        ir.argtypes[1] = Tuple{}
+        @test Core.OpaqueClosure(ir; do_compile=false)(n) === result
+    end
+end
+
 function typed_add54236(::Type{T}) where T
     return @opaque (x::Int)->T(x) + T(1)
 end
