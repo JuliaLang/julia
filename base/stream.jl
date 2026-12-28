@@ -1334,19 +1334,36 @@ function readbytes!(s::LibuvStream, a::Vector{UInt8}, nb::Int; cancel::CancelTok
     else
         initsize = length(a)
         newbuf = _truncated_pipebuffer(a; maxsize=nb)
-        nread = try
-            s.buffer = newbuf
-            write(newbuf, sbuf)
+        ptr = sbuf.ptr
+        write(newbuf, sbuf)
+        s.buffer = newbuf
+        try
             wait_locked(s, newbuf, nb, tok)
-            bytesavailable(newbuf)
-        finally
-            s.buffer = sbuf
+        catch
+            unread_buffer!(s, newbuf, sbuf, ptr)
+            rethrow()
         end
+        s.buffer = sbuf
+        nread = bytesavailable(newbuf)
         _take!(a, _unsafe_take!(newbuf))
         length(a) >= initsize || resize!(a, initsize)
     end
     iolock_end()
     return nread
+end
+
+# A large read of `s` failed while it had the temporary buffer `newbuf` in the place of `sbuf`.
+# Leave all data in the stream, as a small read does: undo the move of the first bytes, which
+# began at `ptr` in `sbuf`, and add everything that is in `newbuf`.
+function unread_buffer!(s::LibuvStream, newbuf::IOBuffer, sbuf::IOBuffer, ptr::Int)
+    iolock_begin() # the caller has lost the lock if its wait threw an error
+    s.buffer = sbuf
+    sbuf.ptr = ptr
+    sbuf.size = ptr - 1
+    # shielded, since the reason can be that the token of this task has been cancelled
+    write(sbuf, view(newbuf.data, newbuf.ptr:newbuf.size); cancel=nothing)
+    iolock_end()
+    nothing
 end
 
 function read(stream::LibuvStream; cancel::CancelTokenArg=DEFAULT_CANCEL)
@@ -1384,13 +1401,16 @@ function unsafe_read(s::LibuvStream, p::Ptr{UInt8}, nb::UInt; cancel::CancelToke
         unsafe_read(sbuf, p, nb)
     else
         newbuf = _truncated_pipebuffer(unsafe_wrap(Array, p, nb); maxsize=Int(nb))
+        ptr = sbuf.ptr
+        write(newbuf, sbuf)
+        s.buffer = newbuf
         try
-            s.buffer = newbuf
-            write(newbuf, sbuf)
             wait_locked(s, newbuf, Int(nb), tok)
-        finally
-            s.buffer = sbuf
+        catch
+            unread_buffer!(s, newbuf, sbuf, ptr)
+            rethrow()
         end
+        s.buffer = sbuf
     end
     iolock_end()
     nothing
