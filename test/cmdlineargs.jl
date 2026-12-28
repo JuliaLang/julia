@@ -994,6 +994,50 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             @test allequal(values(counts)) context=counts
         end
 
+        # A closure inlined into a Base function is user code, including the lines that
+        # a macro has from its caller or from its own definition.
+        mktempdir() do tdir
+            tdir = realpath(tdir)
+            macrofile = joinpath(tdir, "macros.jl")
+            srcfile = joinpath(tdir, "user.jl")
+            write(macrofile, """
+                macro in_base(ex)
+                    quote
+                        Base.call_inlined() do
+                            x = \$(esc(ex))
+                            x + 1
+                        end
+                    end
+                end
+                """)
+            write(srcfile, """
+                include("macros.jl")
+                @eval Base @noinline call_inlined(f) = @inline f()
+                function f(c)
+                    @in_base begin
+                        z = c + 1
+                        if c > 1
+                            z += 1
+                        end
+                        z
+                    end
+                end
+                exit((f(1), f(2)) == (3, 5) ? 0 : 1)
+                """)
+            for mode in (`--code-coverage=user`, `--code-coverage=@$tdir`)
+                outfile = joinpath(dir, "closure.info")
+                @test success(`$cov_exename --code-coverage=$outfile $mode $srcfile`)
+                records = split(read(outfile, String), "end_of_record")
+                rm(outfile)
+                for (file, lines) in ((macrofile, (4, 5)), (srcfile, (5, 6, 7, 9)))
+                    record = only(filter(contains("SF:" * file), records))
+                    for ln in lines
+                        @test contains(record, Regex("^DA:$ln,[1-9]", "m")) context=(mode, ln, record)
+                    end
+                end
+            end
+        end
+
         # interpreted code is tracked too, including under --compile=min (#37059)
         let topfile = realpath(joinpath(helperdir, "coverage_toplevel.jl"))
             for extra in (``, `--compile=min`)
