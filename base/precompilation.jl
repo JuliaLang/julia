@@ -2915,6 +2915,7 @@ function spawn_precompile_tasks!(s::PrecompileSession;
                         single_requested_pkg)
 
                     name = describe_pkg(s, pkg, is_project_dep, is_serial_dep, flags, cacheflags)
+                    pid_ch = Channel{Int32}(1)
                     try
                         @lock s.print_lock begin
                             !s.fancyprint && isempty(s.pkg_queue) && BG.monitoring && print_header(s)
@@ -2933,7 +2934,6 @@ function spawn_precompile_tasks!(s::PrecompileSession;
                             flags
                         end
 
-                        pid_ch = Channel{Int32}(1)
                         if from_loading && pkg in requested_pkgids
                             Base.errormonitor(Threads.@spawn :samepool begin
                                 pid = try; take!(pid_ch); catch; Int32(0); end
@@ -3026,7 +3026,7 @@ function spawn_precompile_tasks!(s::PrecompileSession;
                             Base.close_pipe_sync(std_wr)
                             wait(t_monitor)
                         finally
-                            try; close(pid_ch); catch; end
+                            close(pid_ch)
                             @lock s.print_lock clear_pid!(job)
                             Base.release(s.parallel_limiter)
                         end

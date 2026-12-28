@@ -380,7 +380,7 @@ end
     elseif f === :aux
         _set_slot_aux!(getfield(s, :entry), getfield(s, :i), v::UInt64)
     else
-        throw(FieldError(WaitSlotRef, f))
+        throw(FieldError(typeof(s), f))
     end
     return v
 end
