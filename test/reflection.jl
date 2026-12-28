@@ -1517,6 +1517,13 @@ end
 @test Base.ismutationfree(typeof(Type{Int}))
 
 @test !Base.ismutationfree(Core.SimpleVector)
+# This is computed with the layout, which nothing did before for these types. It fails for the second one.
+struct LazyFlags{T,N}
+    x::NTuple{N,NTuple{2^16,Int}}
+    y::Ptr{T}
+end
+@test Base.ismutationfree(LazyFlags{<:Any,2}) && Base.isidentityfree(LazyFlags{<:Any,2})
+@test !Base.ismutationfree(LazyFlags{<:Any,10^4}) && !Base.isidentityfree(LazyFlags{<:Any,10^4})
 
 module TestNames
 

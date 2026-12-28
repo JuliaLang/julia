@@ -68,6 +68,7 @@ end
 const DATATYPE_TYPES_FIELDINDEX = fieldindex(DataType, :types)
 const DATATYPE_NAME_FIELDINDEX = fieldindex(DataType, :name)
 const DATATYPE_SUPER_FIELDINDEX = fieldindex(DataType, :super)
+const DATATYPE_FLAGS_FIELDINDEX = fieldindex(DataType, :flags)
 
 ##########
 # tfuncs #
@@ -3047,12 +3048,16 @@ const CORE_FLOAT_TYPES = Union{Core.BFloat16, Float16, Float32, Float64}
 
 # `DataType.super` and `DataType.types` are write-once slots filled lazily: a slot
 # that is unset now can be filled later, so `isdefined` or an `UndefRefError` for
-# it is not `:consistent` even though `DataType` is otherwise mutation free
-function is_lazy_datatype_field_argtype(@nospecialize(obj), @nospecialize(name))
+# it is not `:consistent` even though `DataType` is otherwise mutation free. Some of
+# the bits in `DataType.flags` are computed together with the layout, which can
+# happen when the type is already in use, so its value is not `:consistent`, either.
+# (`isset`: whether the field is known to be set)
+function is_lazy_datatype_field_argtype(@nospecialize(obj), @nospecialize(name), isset::Bool)
     hasintersect(widenconst(ignorelimited(obj)), DataType) || return false
     name isa Const || return true
     fidx = _getfield_fieldindex(DataType, name)
-    return fidx == DATATYPE_SUPER_FIELDINDEX || fidx == DATATYPE_TYPES_FIELDINDEX
+    return fidx == DATATYPE_FLAGS_FIELDINDEX ||
+        (!isset && (fidx == DATATYPE_SUPER_FIELDINDEX || fidx == DATATYPE_TYPES_FIELDINDEX))
 end
 
 function isdefined_effects(𝕃::AbstractLattice, argtypes::Vector{Any})
@@ -3069,7 +3074,7 @@ function isdefined_effects(𝕃::AbstractLattice, argtypes::Vector{Any})
         # Some bindings/fields are not allowed to transition from defined to undefined or the reverse, so even
         # if the object is not immutable, we can prove `:consistent`-cy of this:
         consistent = ALWAYS_TRUE
-    elseif is_mutation_free_argtype(wobj) && is_lazy_datatype_field_argtype(wobj, sym)
+    elseif is_mutation_free_argtype(wobj) && is_lazy_datatype_field_argtype(wobj, sym, false)
         # mutation free makes it `:consistent` below (`inaccessiblememonly`), but a
         # lazily filled slot is not
         consistent = ALWAYS_FALSE
@@ -3164,9 +3169,8 @@ function getfield_effects(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospeci
         # :consistent if the argtype is immutable or the field is const
         consistent = ALWAYS_TRUE
     elseif is_mutation_free_argtype(obj)
-        # or if the object is mutation free, unless a lazily filled slot may throw now and succeed later
-        consistent = nothrow || !is_lazy_datatype_field_argtype(obj, argtypes[2]) ?
-            ALWAYS_TRUE : ALWAYS_FALSE
+        # or if the object is mutation free, unless the field is set lazily
+        consistent = is_lazy_datatype_field_argtype(obj, argtypes[2], nothrow) ? ALWAYS_FALSE : ALWAYS_TRUE
     else
         consistent = CONSISTENT_IF_INACCESSIBLEMEMONLY
     end

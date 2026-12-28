@@ -100,6 +100,8 @@ lazy_super_isdef(T) = isdefined(T, :super)
 let
     @test !Compiler.is_consistent(Base.infer_effects(lazy_super_get, (DataType,)))
     @test !Compiler.is_consistent(Base.infer_effects(lazy_super_isdef, (DataType,)))
+    # some of the flags are only computed with the layout
+    @test !Compiler.is_consistent(Base.infer_effects(T -> getfield(T, :flags), (DataType,)))
     # the other fields of a type are still foldable
     @test Compiler.is_foldable(Base.infer_effects(T -> getfield(T, :name), (DataType,)))
     # an object that may be a type but is not mutation free keeps the usual answer
