@@ -344,7 +344,8 @@ end
 # strings
 function fmt(buf, pos, arg, spec::Spec{T}) where {T <: Strings}
     leftalign, hash, width, prec = spec.leftalign, spec.hash, spec.width, spec.precision
-    str = string(arg)
+    # a zero-width character, like a newline, would fit into a precision of 0
+    str = prec == 0 ? "" : string(arg)
     slen = textwidth(str)::Int + (hash ? arg isa AbstractString ? 2 : 1 : 0)
     op = p = prec == -1 ? slen : min(slen, prec)
     if !leftalign && width > p
@@ -353,7 +354,7 @@ function fmt(buf, pos, arg, spec::Spec{T}) where {T <: Strings}
             pos += 1
         end
     end
-    if hash
+    if hash && p > 0
         if arg isa Symbol
             buf[pos] = UInt8(':')
             pos += 1
