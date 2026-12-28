@@ -226,8 +226,10 @@ function _assert_syntax(st::Syntax, parents::Vector{Syntax})
     nothing
 end
 
+# Stands for the old node if `@mknode` isn't given one.  This constant is then part
+# of the lowered code, so it must be a valid node for `show` to print that.
 const _DEFAULT_NODE = Syntax(
-    :none, nothing, nothing, LineNumberNode(0), SyntaxContext(Core, (0, 0)))
+    :tombstone, nothing, nothing, LineNumberNode(0), SyntaxContext(Core, (0, 0)))
 
 const DEBUG_LOWERING = true
 

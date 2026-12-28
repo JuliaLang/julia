@@ -5,6 +5,10 @@ using JuliaLowering: @stm
     @test assert_syntax(st) === nothing
     @test_throws "needs value" @mknode(;source=st, context=st.context, head=:identifier)
     @test_throws "unrecognized leaf" @mknode(st; head=:code_info, children=nothing)
+
+    # Lowered code that makes a node without an old one can be printed
+    new_node(source, context) = @mknode(;source, context, head=:nothing)
+    @test occursin("::tombstone", sprint(show, only(code_lowered(new_node))))
 end
 
 @testset "flatten_blocks" begin
