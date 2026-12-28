@@ -2339,6 +2339,16 @@ end
     # left-alignment when not using the "=>" symbol
     @test replstr(Any[Pair{Integer,Int64}(1, 2), Pair{Integer,Int64}(33, 4)]) ==
         "2-element Vector{Any}:\n Pair{Integer, Int64}(1, 2)\n Pair{Integer, Int64}(33, 4)"
+    # no alignment for a first field that takes several lines (#50396)
+    @test replstr([Expr(:block, :a) => 1, Expr(:block, :a, :b) => 2]) ==
+        "2-element Vector{Pair{Expr, $Int}}:\n quote\n    a\nend => 1\n quote\n    a\n    b\nend => 2"
+    @test replstr(Any[Expr(:block, :a, :b) => 1, 2 => 3, 44 => 5]) ==
+        "3-element Vector{Any}:\n     quote\n    a\n    b\nend => 1\n  2 => 3\n 44 => 5"
+    @test replstr(Any[1 => Expr(:block, :a), 22 => 3]) ==
+        "2-element Vector{Any}:\n  1 => quote\n    a\nend\n 22 => 3"
+    # strings are not elided in a pair
+    @test replstr(["a"^200 => 1, "b" => 2]) ==
+        "2-element Vector{Pair{String, $Int}}:\n \"$("a"^200)\" => 1\n $(" "^199)\"b\" => 2"
 end
 
 @testset "alignment for complex arrays" begin # (#34763)
