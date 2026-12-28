@@ -3065,14 +3065,22 @@ function indexin(a, b::AbstractArray)
     ]
 end
 
-function _findin(a::Union{AbstractArray, Tuple}, b::AbstractSet)
+function _findin(a::Union{AbstractArray, Tuple}, b)
+    # `b` needs no conversion to a `Set` if `in` is fast for it and compares like `isequal`.
+    # For a range of integers this holds if the elements of `a` are integers as well,
+    # but not for others: `-0.0 in 0:1` is `true`, and `missing in 0:1` is `missing`.
+    fastin = b isa AbstractSet || (b isa OrdinalRange{<:Integer,<:Integer} && eltype(a) <: Integer)
+    return _findin_fast(a, fastin ? b : Set(b))
+end
+
+# A function of its own, because the type of `Set(b)` is not always inferred
+function _findin_fast(a::Union{AbstractArray, Tuple}, b)
     ind  = Vector{eltype(keys(a))}()
     @inbounds for (i,ai) in pairs(a)
         ai in b && push!(ind, i)
     end
     ind
 end
-_findin(a::Union{AbstractArray, Tuple}, b) = _findin(a, Set(b))
 
 # If two collections are already sorted, _findin can be computed with
 # a single traversal of the two collections. This is much faster than

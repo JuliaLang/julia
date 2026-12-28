@@ -454,6 +454,24 @@ end
         @test findall(in(a), a)       == [1,2]
     end
 
+    @testset "findall(in(r), a) for a range r of integers" begin
+        # `r` must not be copied: these ranges are too long for a `Set`
+        for r in (1:typemax(Int), Base.OneTo(typemax(Int)), big(1):big(2)^70),
+            a in ([3, -2, 1], Int8[3, -2, 1], view([3, -2, 1], :), (3, -2, 1))
+            @test @inferred(findall(in(r), a)) == [1, 3]
+        end
+        for r in (big(1):2:big(2)^70, big(2)^70+1:-2:big(1))
+            @test findall(in(r), [3, -2, 4, 1]) == [1, 4]
+        end
+        @test get(1:typemax(Int), [[3, -2, 1]], 0) == [3, 0, 1]
+
+        for r in (-3:4, 0x02:0x05, 5:-2:-3, 0xfa:Int8(-7):0x03, false:true, 3:2),
+            a in ([3, -2, 300, 0, 1, -3], 0x00:0x03:0xff, [1 250; 5 -1], trues(2), (0x05, 3, true), Int[], ())
+            @test findall(in(r), a) == findall(in(Set(r)), a)
+        end
+        @test findall(in(1:2), [missing, 2, 3]) == [2]
+    end
+
     @test findall(in([1, 2]), 2) == [1]
     @test findall(in([1, 2]), 3) == []
 
