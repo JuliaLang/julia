@@ -592,6 +592,24 @@ end
     end
 end
 
+# its definition rounds twice, and the errors go in opposite directions
+struct NegInvPi <: AbstractIrrational end
+Base.BigFloat(::NegInvPi) = -inv(big(π))
+
+@testset "irrational to `BigFloat` with a `RoundingMode` (#34103)" begin
+    @testset "$c" for c in (π, ℯ, γ, φ, catalan, NegInvPi())
+        exact = setprecision(() -> big(c), BigFloat, 2000)
+        for r in (RoundNearest, RoundToZero, RoundFromZero, RoundUp, RoundDown), p in (1:70..., 256, 1000)
+            x = BigFloat(c, r; precision = p)
+            @test precision(x) == p
+            @test x == BigFloat(exact, r; precision = p)
+        end
+        @test BigFloat(c, RoundDown) < c < BigFloat(c, RoundUp)
+        @test setprecision(() -> precision(BigFloat(c, RoundUp)), BigFloat, 100) == 100
+        @test_throws DomainError BigFloat(c, RoundUp; precision = 0)
+    end
+end
+
 @testset "Rounding to floating point types with RoundFromZero #55820" begin
     @testset "Testing float types: $f" for f ∈ (Float16, Float32, Float64, BigFloat)
         @testset "Testing value types: $t" for t ∈ (Bool, Rational{Int8})
