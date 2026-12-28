@@ -1855,6 +1855,20 @@ end
     @test stack(collect, ips; dims=3) == ips_cat3  # ... and for array accumulation
     @test stack(collect.(ips); dims=3) == ips_cat3
 
+    # Slices whose axes differ in type from the new axis, issue #64093
+    for sz in ((3,), (2, 3), (2, 3, 4))
+        xs = [rand(sz...) for _ in 1:5]
+        sized = [SizedArray{sz}(x) for x in xs]
+        offset = [OffsetArray(x, map(Returns(-1), sz)) for x in xs]
+        for dims in 1:length(sz)+1
+            X = stack(xs; dims)
+            @test @inferred(stack(sized; dims)) == X
+            Y = @inferred(stack(offset; dims))
+            @test parent(Y) == X
+            @test axes(Y) == ntuple(d -> d == dims ? (1:5) : axes(X, d) .- 1, ndims(X))
+        end
+    end
+
     # Trivial, because numbers are iterable:
     @test stack(abs2, 1:3) == [1, 4, 9] == collect(Iterators.flatten(abs2(x) for x in 1:3))
 
