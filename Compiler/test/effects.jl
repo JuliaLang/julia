@@ -544,6 +544,45 @@ end |> Compiler.is_consistent
 @test Base.infer_effects() do
     Maybe{Some{Base.RefValue{Int}}}()
 end |> Compiler.is_consistent
+# a `Union` field may be stored inline, too
+@test Base.infer_effects() do
+    Maybe{Union{Int,Float64}}()
+end |> !Compiler.is_consistent
+@test Base.infer_effects() do
+    Maybe{Union{Int,String}}()
+end |> Compiler.is_consistent
+mutable struct UninitField{T}
+    a::Int
+    x::T
+    UninitField{T}() where T = new{T}(1)
+end
+@noinline getfield_a(x::UninitField) = x.a
+@noinline read_uninit(::Type{T}) where T = (x = UninitField{T}(); getfield_a(x) == 1 ? x.x : nothing)
+read_uninit_union() = read_uninit(Union{Int,Float64})
+@test Base.infer_effects(read_uninit_union) |> !Compiler.is_consistent
+@test !fully_eliminated() do
+    read_uninit_union() # this call shouldn't be concrete evaluated
+end
+# whether the field is stored inline may depend on a type that isn't known
+@test Base.infer_effects((Type{<:Real},)) do T
+    Maybe{T}()
+end |> !Compiler.is_consistent
+read_uninit_unknown() = (T = Ref{Any}(Int); read_uninit(T[])::Int)
+@test Base.infer_effects(read_uninit_unknown) |> !Compiler.is_consistent
+@test !fully_eliminated() do
+    read_uninit_unknown() # this call shouldn't be concrete evaluated
+end
+struct UninitUnknown{T,S}
+    x::T
+    y::S
+    z::Union{Nothing,Vector{T}}
+    UninitUnknown{T,S}(x) where {T,S} = new{T,S}(x)
+end
+@eval new_uninit_unknown(::Type{T}, ::Type{S}, x) where {T,S} =
+    $(Expr(:new, :(UninitUnknown{T,S}), :x))
+for (S, consistent) in (Int => false, Union{Int,Float64} => false, Union{Int,String} => true, String => true)
+    @test Compiler.is_consistent(Base.infer_effects(new_uninit_unknown, (Type{<:Real},Type{S},Any))) == consistent
+end
 # the field type of an uninitialized inline field may have no layout
 mutable struct UninitSubArray{T<:Real}
     a::Int

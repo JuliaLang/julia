@@ -3467,14 +3467,26 @@ function abstract_eval_call(interp::AbstractInterpreter, e::Expr, sstate::Statem
     end
 end
 
+# Whether the field may be stored inline without containing any reference. If `new` has no
+# value for such a field, reading it doesn't throw, but returns arbitrary data.
 function is_field_pointerfree(dt::DataType, fidx::Int)
-    dt.layout::Ptr{Cvoid} == C_NULL && return false
-    DataTypeFieldDesc(dt)[fidx].isptr && return false
-    ft = fieldtype(dt, fidx)
-    ft isa DataType || return false
-    # Without a field layout, conservatively treat the allocation as inconsistent.
-    ft.layout::Ptr{Cvoid} == C_NULL && return true
-    return datatype_pointerfree(ft)
+    if dt.layout::Ptr{Cvoid} != C_NULL && DataTypeFieldDesc(dt)[fidx].isptr
+        return false
+    end
+    return is_fieldtype_pointerfree(fieldtype(dt, fidx))
+end
+
+function is_fieldtype_pointerfree(@nospecialize ft)
+    if isa(ft, Union)
+        # a `Union` is only stored inline if this holds for all of its elements
+        return is_fieldtype_pointerfree(ft.a) && is_fieldtype_pointerfree(ft.b)
+    elseif isa(ft, DataType)
+        (isabstracttype(ft) || ismutabletype(ft)) && return false
+        allocatedinline(ft) && return datatype_pointerfree(ft)
+    end
+    # Be conservative if the layout may depend on a type that is not known here. Besides,
+    # `Type{Union{}}` is stored inline, although it is not a `DataType`.
+    return has_free_typevars(ft) || allocatedinline(ft)
 end
 
 # The helpers below loop instead of calling `any` or `all` with a closure, since a closure
