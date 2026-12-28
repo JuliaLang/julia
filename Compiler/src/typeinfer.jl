@@ -957,6 +957,10 @@ function Base.iterate(it::ForwardToBackedgeIterator, i::Int = 1)
             continue
         elseif isa(item, Core.Binding)
             return ((nothing, item), i + 1)
+        elseif isa(item, ImportStatus)
+            # the `Binding` is an edge as well (see `GlobalAccessInfo`)
+            i += 1
+            continue
         end
         if isa(item, CodeInstance)
             item = get_ci_mi(item)

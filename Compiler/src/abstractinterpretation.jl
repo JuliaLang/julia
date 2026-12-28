@@ -3823,7 +3823,7 @@ function abstract_eval_isdefinedglobal(interp::AbstractInterpreter, mod::Module,
         effects = Effects(generic_isdefinedglobal_effects, nothrow=true)
     end
 @label done
-    return CallMeta(RTEffects(rt, Union{}, effects), GlobalAccessInfo(convert(Core.Binding, gr)))
+    return CallMeta(RTEffects(rt, Union{}, effects), GlobalAccessInfo(convert(Core.Binding, gr), allow_import !== true))
 end
 
 function abstract_eval_isdefinedglobal(interp::AbstractInterpreter, @nospecialize(M), @nospecialize(s), @nospecialize(allow_import_arg), @nospecialize(order_arg), saw_latestworld::Bool, sv::AbsIntState)

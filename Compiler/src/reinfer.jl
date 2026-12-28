@@ -4,8 +4,8 @@ using ..Compiler.Base
 using ..Compiler: _findsup, store_backedges, JLOptions, get_world_counter,
     _methods_by_ftype, get_methodtable, get_ci_mi, should_instrument,
     morespecific, RefValue, get_require_world, Vector, IdDict, IdSet,
-    binding_access_range, is_leaf_partition, WorldWithRange, WorldRange, min_world, max_world
-using .Core: CodeInstance, MethodInstance
+    binding_access_range, lookup_binding_partition, binding_kind, is_some_imported, is_leaf_partition, WorldWithRange, WorldRange, min_world, max_world
+using .Core: CodeInstance, ImportStatus, MethodInstance
 
 const CI_FLAGS_NATIVE_CACHE_VALID = 0b1000
 const WORLD_AGE_REVALIDATION_SENTINEL::UInt = 1
@@ -101,6 +101,19 @@ end
 function binding_access_range_at(b::Core.Binding, world::UInt)
     wr, _ = binding_access_range(b, WorldWithRange(world, WorldRange(get_require_world(), world)), false)
     return wr
+end
+
+# The world range around `world` in which `b` always is an import, or never
+function import_status_range_at(b::Core.Binding, world::UInt)
+    partition = lookup_binding_partition(world, b)
+    imported = is_some_imported(binding_kind(partition))
+    min, max = partition.min_world, partition.max_world
+    while min > get_require_world()
+        partition = lookup_binding_partition(min - 1, b)
+        is_some_imported(binding_kind(partition)) == imported || break
+        min = partition.min_world
+    end
+    return WorldRange(min, max)
 end
 
 # Whether an access to `b` can resolve differently now than it did in any process that serialized code against it.
@@ -317,9 +330,9 @@ function verify_method(codeinst::CodeInstance, validation_world::UInt, workspace
                         min_valid2, max_valid2 = verify_call(sig, initial.callees, j+2, nmatches, world, fully_covers, possibly_ambiguous, workspace, initial.image)
                         j += 2 + nmatches
                         edge = sig
-                    elseif edge isa Core.Binding
+                    elseif edge isa Union{Core.Binding,ImportStatus}
                         j += 1
-                        if isdefined(edge, :partitions)
+                        if edge isa Core.Binding && isdefined(edge, :partitions)
                             # The usual case: the binding still has the leaf partition it had at
                             # the require world. The access range is then that partition's, which
                             # constrains neither end of the range found so far.
@@ -330,7 +343,8 @@ function verify_method(codeinst::CodeInstance, validation_world::UInt, workspace
                             end
                         end
                         # Check that what of and how this code accessed the leaf partition is still valid.
-                        wr = binding_access_range_at(edge, validation_world)
+                        wr = edge isa ImportStatus ? import_status_range_at(edge.binding, validation_world) :
+                            binding_access_range_at(edge, validation_world)
                         if min_world(wr) > get_require_world()
                             # Nothing can be backdated before the require world, so an access
                             # whose range does not reach it cannot be shown valid at all.

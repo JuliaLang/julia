@@ -742,6 +742,13 @@ struct PossiblyAmbiguous
     PossiblyAmbiguous() = new()
 end
 
+# An edge of code that depends on whether `binding` itself is an import, as `isdefinedglobal(m, s, false)` does.
+# Other code only depends on what an access to a binding gives, and has the `Binding` as an edge.
+struct ImportStatus
+    binding::Binding
+    ImportStatus(binding::Binding) = new(binding)
+end
+
 eval(Core, quote
     GotoNode(label::Int) = $(Expr(:new, :GotoNode, :label))
     NewvarNode(slot::SlotNumber) = $(Expr(:new, :NewvarNode, :slot))

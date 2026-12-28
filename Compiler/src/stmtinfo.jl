@@ -128,13 +128,13 @@ function _materialize_inference_edges!(edges::Vector{Any}, source::Union{Vector{
             if !(i > 1 && source[i - 1] isa PossiblyAmbiguous)
                 for j = i + 2:last
                     target = source[j]
-                    if target isa Union{Method,MethodInstance,CodeInstance,Core.Binding}
+                    if target isa Union{Method,MethodInstance,CodeInstance,Core.Binding,ImportStatus}
                         standalone[target] = false
                     end
                 end
             end
             i = last + 1
-        elseif edge isa Union{Method,MethodInstance,CodeInstance,Core.Binding}
+        elseif edge isa Union{Method,MethodInstance,CodeInstance,Core.Binding,ImportStatus}
             i += 1
             seen = haskey(standalone, edge)
             standalone[edge] = false
@@ -185,7 +185,7 @@ function materialize_inference_edges(source::Union{Vector{Any},SimpleVector})
         edge = edges[i]
         if edge isa Int
             i += 2 + abs(edge)
-        elseif edge isa Union{Method,MethodInstance,CodeInstance,Core.Binding,PossiblyAmbiguous}
+        elseif edge isa Union{Method,MethodInstance,CodeInstance,Core.Binding,ImportStatus,PossiblyAmbiguous}
             i += 1
         else
             target = edges[i + 1]
@@ -813,9 +813,12 @@ perform such accesses.
 """
 struct GlobalAccessInfo <: CallInfo
     b::Core.Binding
+    uses_import_status::Bool # whether the result also depends on whether `b` itself is an import
 end
+GlobalAccessInfo(b::Core.Binding) = GlobalAccessInfo(b, false)
 function add_edges_impl(edges::Vector{Any}, info::GlobalAccessInfo)
     push!(edges, info.b)
+    info.uses_import_status && push!(edges, ImportStatus(info.b))
 end
 
 @specialize
