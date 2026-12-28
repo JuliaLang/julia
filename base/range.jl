@@ -1281,15 +1281,14 @@ function ==(r::AbstractRange, s::AbstractRange)
     return true
 end
 
-function cmp(r1::T, r2::T) where {T <: AbstractRange}
-    firstindex(r1) == firstindex(r2) || return cmp(firstindex(r1), firstindex(r2))
-    (isempty(r1) || isempty(r2)) && return cmp(isempty(r2), isempty(r1))
-    first(r1) != first(r2) && return cmp(first(r1), first(r2))
-    # Assume that ranges are monotonic and use the last shared element as a high precision proxy for step.
-    n = min(lastindex(r1), lastindex(r2))
-    x1, x2 = r1[n], r2[n]
-    x1 != x2 && return cmp(x1, x2)
-    cmp(length(r1), length(r2))
+function cmp(r1::T, r2::T) where {T<:OrdinalRange}
+    # The first element and the step determine all elements of an `OrdinalRange` up to its end.
+    # That is not so for `StepRangeLen` and `LinRange`, whose `step` may be rounded.
+    if firstindex(r1) == firstindex(r2) && isequal(first(r1), first(r2)) && isequal(step(r1), step(r2))
+        return cmp(length(r1), length(r2))
+    end
+    # Usually finds a difference in the first two elements
+    return invoke(cmp, Tuple{AbstractVector, AbstractVector}, r1, r2)
 end
 
 intersect(r::OneTo, s::OneTo) = OneTo(min(r.stop,s.stop))
