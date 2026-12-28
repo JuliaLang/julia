@@ -152,7 +152,7 @@ function update!(hist::HistoryFile)
             end
             if pos >= length(bytes)
                 # Potentially incomplete entry; roll back to start
-                seek(file, offset + entrystart - 1)
+                pos = entrystart
                 break
             elseif bytes[pos] == UInt8(' ')
                 @warn S"Malformed history content: expected line to start with {success:'\\t'} at byte {emphasis:$(offset + pos - 1)} in \
@@ -176,6 +176,11 @@ function update!(hist::HistoryFile)
                 else
                     break
                 end
+            end
+            if bytes[pos] != UInt8('\n')
+                # Incomplete last line; roll back to the start of the entry
+                pos = entrystart
+                break
             end
             contentend, pos = pos, contentstart
             content = Vector{UInt8}(undef, contentend - contentstart - nlines)
