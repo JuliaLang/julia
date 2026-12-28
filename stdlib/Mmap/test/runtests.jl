@@ -384,6 +384,38 @@ elseif Sys.isfreebsd()
 
 end
 
+@testset "shared=false" begin
+    mktemp() do file, io
+        write(io, zeros(UInt8, 16))
+        seekstart(io)
+        shared = mmap(io, Vector{UInt8}, 16)
+        private = mmap(io, Vector{UInt8}, 16; shared=false)
+        private .= 0x01
+        Mmap.sync!(private)
+        @test all(==(0x01), private)
+        @test all(==(0x00), shared)
+        shared .= 0x02
+        @test all(==(0x01), private)
+        Mmap.munmap!(shared)
+        Mmap.munmap!(private)
+
+        bits = mmap(io, BitArray, 128; shared=false)
+        bits .= false
+        Mmap.sync!(bits)
+        @test !any(bits)
+        Mmap.munmap!(bits)
+        @test read(file) == fill(0x02, 16)
+
+        # The file still grows if the array does not fit
+        private = mmap(io, Vector{UInt8}, 32; shared=false)
+        private .= 0x01
+        Mmap.munmap!(private)
+        contents = read(file)
+        @test length(contents) == 32
+        @test contents[1:16] == fill(0x02, 16)
+    end
+end
+
 @testset "SharedMemory" begin
     # Keep machine-global shared memory names unique to this test process.
     shm_name = "/jlsharedsegment_$(Base.Libc.getpid())_$(string(rand(UInt32), base=16))"
@@ -512,6 +544,20 @@ end
         m1 .= 1
         @test all(m1 .== 1)
         @test all(m2 .== 1)
+        close(io1); close(io2); finalize(m1); finalize(m2); GC.gc()
+    end
+
+    # macOS supports only `MAP_SHARED` for shared memory objects
+    Sys.isapple() || @testset "Named SharedMemory mmaps with shared=false" begin
+        io1 = open(Mmap.SharedMemory, shm_name, 12; readonly = false, create = true)
+        io2 = open(Mmap.SharedMemory, shm_name, 12; readonly = false, create = false)
+        m1 = mmap(io1, Vector{UInt8}, 12)
+        m1 .= 1
+        m2 = mmap(io2, Vector{UInt8}, 12; shared = false)
+        @test all(m2 .== 1)
+        m2 .= 2
+        @test all(m2 .== 2)
+        @test all(m1 .== 1)
         close(io1); close(io2); finalize(m1); finalize(m2); GC.gc()
     end
 
