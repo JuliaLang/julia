@@ -982,6 +982,48 @@ end
     @test serialize_roundtrip(Dict) === Dict
 end
 
+# issue #65362
+struct Wrapper65362{T}
+    x::T
+end
+struct Recursive65362{T}
+    x::T
+    next::Union{Nothing, Recursive65362{T}}
+end
+struct Bounded65362{S, T<:AbstractVector{S}}
+    x::T
+end
+
+@testset "UnionAll that binds the type variables of a wrapper" begin
+    body = Base.unwrap_unionall(Wrapper65362)
+    rewrap(T) = UnionAll(Wrapper65362.var, T)
+    sig = only(methods(Wrapper65362{Int})).sig # the default constructor
+    types = Any[
+        Wrapper65362, # the others must not refer back to the body of this one
+        sig,
+        only(methods(Recursive65362)).sig,
+        rewrap(Vector{body}),
+        rewrap(Tuple{Wrapper65362.var, Vararg{body}}),
+        rewrap(Union{Vector{Int}, Vector{body}}),
+        rewrap(Tuple{S, S} where S<:body),
+        Base.rewrap_unionall(Ref{Base.unwrap_unionall(Bounded65362)}, Bounded65362),
+        UnionAll(Bounded65362.var, Ref{Bounded65362.body}),
+        rewrap(Tuple{Wrapper65362, body}), # binds the variable twice
+    ]
+    for back in (map(serialize_roundtrip, types), serialize_roundtrip(types))
+        @test !any(Base.has_free_typevars, back)
+        @test all(splat(==), zip(back, types))
+        @test Tuple{Type{Wrapper65362{Int}}, Int} <: back[2]
+    end
+    # The signature of the outer constructor binds the same variable, but contains only the wrapper,
+    # not its body. So it is written as it is, and a repeated one can refer back to it.
+    outer = only(methods(Wrapper65362)).sig
+    @test outer.var === Wrapper65362.var
+    s = Serializer(IOBuffer())
+    serialize(s, outer)
+    @test Serialization._getcycle(s, outer.body) != -1
+end
+
 @testset "serialization errors" begin
     @test_throws ErrorException("cannot serialize a running Task") serialize(IOBuffer(), current_task())
     buf = IOBuffer()

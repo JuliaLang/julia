@@ -12,7 +12,8 @@ module Serialization
 import Base: Bottom, unsafe_convert
 import Base.ScopedValues: ScopedValue, with
 import Core: svec, SimpleVector
-using Base: @assume_effects, unaliascopy, unwrap_unionall, require_one_based_indexing, ntupleany
+using Base: @assume_effects, unaliascopy, unwrap_unionall, require_one_based_indexing, ntupleany,
+    has_free_typevars, isType, isvarargtype, type_parameter
 using Core.IR
 
 export serialize, deserialize, AbstractSerializer, Serializer
@@ -837,6 +838,27 @@ end
 
 serialize(s::AbstractSerializer, ::Type{Bottom}) = write_as_tag(s.io, BOTTOM_TAG)
 
+# whether `t` contains the body of a type wrapper that has `var` as one of its parameters
+function has_wrapper_typevar(@nospecialize(t), var::TypeVar)
+    if isa(t, DataType)
+        has_free_typevars(t) || return false
+        iswrapper = t === unwrap_unionall(t.name.wrapper)
+        for p in t.parameters
+            (iswrapper ? p === var : has_wrapper_typevar(p, var)) && return true
+        end
+    elseif isType(t)
+        return has_wrapper_typevar(type_parameter(t), var)
+    elseif isa(t, Union)
+        return has_wrapper_typevar(t.a, var) || has_wrapper_typevar(t.b, var)
+    elseif isa(t, UnionAll)
+        return has_wrapper_typevar(t.var.lb, var) || has_wrapper_typevar(t.var.ub, var) ||
+            (t.var !== var && has_wrapper_typevar(t.body, var)) # `t` can bind `var` again
+    elseif isvarargtype(t)
+        return isdefined(t, :T) && has_wrapper_typevar(t.T, var)
+    end
+    return false
+end
+
 function serialize(s::AbstractSerializer, u::UnionAll)
     writetag(s.io, UNIONALL_TAG)
     n = 0; t = u
@@ -850,8 +872,16 @@ function serialize(s::AbstractSerializer, u::UnionAll)
         serialize(s, t)
     else
         write(s.io, UInt8(0))
-        serialize(s, u.var)
-        serialize(s, u.body)
+        var, body = u.var, u.body
+        if has_wrapper_typevar(body, var)
+            # The body of a wrapper is written without its parameters and is read back with the
+            # wrapper's own variables, so the variable that is read back for `var` would not
+            # bind them. Rename `var`, so that these parameters are written out.
+            var = TypeVar(var.name, var.lb, var.ub)
+            body = u{var}
+        end
+        serialize(s, var)
+        serialize(s, body)
     end
 end
 
