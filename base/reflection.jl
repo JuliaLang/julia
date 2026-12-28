@@ -1413,6 +1413,7 @@ julia> @macroexpand @invoke (xs::Xs)[i::I] = v::V
 """
 macro invoke(ex)
     topmod = _topmod(__module__)
+    ex, assignments = extract_ref_begin_end(__module__, ex)
     f, args, kwargs = destructure_callex(topmod, ex)
     types = Expr(:curly, :Tuple)
     out = Expr(:call, GlobalRef(Core, :invoke))
@@ -1432,6 +1433,7 @@ macro invoke(ex)
             push!(types.args, Expr(:call, GlobalRef(Core, :Typeof), esc(arg)))
         end
     end
+    isempty(assignments) || return Expr(:block, mapany(esc, assignments)..., out)
     return out
 end
 
@@ -1478,6 +1480,7 @@ It also supports the following syntax:
 """
 macro invokelatest(ex)
     topmod = _topmod(__module__)
+    ex, assignments = extract_ref_begin_end(__module__, ex)
     f, args, kwargs = destructure_callex(topmod, ex)
 
     if !isa(f, GlobalRef)
@@ -1513,11 +1516,46 @@ macro invokelatest(ex)
     append!(out_gr.args, Any[esc(arg) for arg in args])
 
     if isa(f, GlobalRef)
+        isempty(assignments) || return Expr(:block, mapany(esc, assignments)..., out_gr)
         return out_gr
     end
 
     # f::Symbol
     return :($check ? $out_gr : $out_f)
+end
+
+# For macros that turn `x[inds...]` or `x[inds...] = v` into a call: lowering doesn't see then that
+# `inds` are indices, so replace `begin` and `end` in them here. Returns the new expression, and
+# assignments to temporary variables that have to be evaluated before it.
+function extract_ref_begin_end(mod::Module, @nospecialize(ex))
+    if isexpr(ex, :(=), 2)
+        lhs, assignments = extract_ref_begin_end(mod, ex.args[1])
+        return Expr(:(=), lhs, ex.args[2]), assignments
+    end
+    # `replace_ref_begin_end!` expands the macros in `inds` as if they were written in `mod`, which
+    # is wrong if another macro made this expression, so use it only if there is something to replace
+    if !isexpr(ex, :ref) || !any(has_ref_begin_or_end, ex.args[2:end])
+        return ex, Any[]
+    end
+    # `begin` and `end` in `x` belong to an enclosing `:ref`, so keep `x` out of the replacement.
+    # The type in `x::T` or `i::T` has to stay in place, since `@invoke` uses it for the signature.
+    isannotated(@nospecialize a) = isexpr(a, :(::), 2)
+    x, inds... = mapany(a -> isannotated(a) ? a.args[1] : a, ex.args)
+    S = gensym(:S)
+    block = replace_ref_begin_end!(mod, Expr(:ref, S, inds...))
+    isexpr(block, :block) || (block = Expr(:block, block))
+    ref = pop!(block.args)::Expr
+    for (i, a) in enumerate(ex.args)
+        isannotated(a) && (ref.args[i] = Expr(:(::), ref.args[i], a.args[2]))
+    end
+    assignments = filter!(a -> !isa(a, LineNumberNode), block.args)
+    return ref, pushfirst!(assignments, :(local $S = $x))
+end
+
+# Whether the index `ex` has a `begin` or `end` that does not belong to a `:ref` inside of it
+function has_ref_begin_or_end(@nospecialize ex)
+    isa(ex, Expr) || return ex === :begin || ex === :end
+    return any(has_ref_begin_or_end, isexpr(ex, :ref) ? ex.args[1:1] : ex.args)
 end
 
 function destructure_callex(topmod::Module, @nospecialize(ex))

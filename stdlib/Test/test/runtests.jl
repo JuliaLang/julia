@@ -1157,6 +1157,21 @@ Base.getindex(a::SillyArray, i) = rand() > 0.5 ? 0 : false
     @test (@inferred (1:3)[2]) == 2
     test_result = @test_throws ErrorException (@inferred SillyArray()[2])
     @test occursin("Bool", test_result.value.msg)
+
+    a = [10, 20, 30]
+    @test (@inferred a[begin]) == 10
+    @test (@inferred a[end - 1]) == 20
+    @test (@inferred Nothing Union{Int, Nothing}[1, nothing][end]) === nothing
+    @test_throws ErrorException @inferred Any[1, 2][end]
+    # `end` belongs to the innermost indexing expression around it
+    b = [1, 2]
+    @test a[@inferred b[end]] == 20
+    @test a[@inferred fill(end, 2)[1]] == 30
+    # several indices
+    A = reshape(1:24, 2, 3, 4)
+    I = (2, 3)
+    @test (@inferred A[end, begin, end]) == A[2, 1, 4]
+    @test (@inferred A[I..., end]) == A[2, 3, 4]
 end
 # Issue #14928
 # Make sure abstract error type works.

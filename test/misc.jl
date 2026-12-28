@@ -1188,6 +1188,18 @@ let foo() = begin
     @test foo() == 1
 end
 
+module IndexingMacros
+macro plus1(i)
+    return :($(esc(i)) + 1)
+end
+macro next_latest(a, i)
+    return :(@invokelatest $(esc(a))[@plus1($(esc(i)))])
+end
+macro last_latest(a)
+    return :(@invokelatest $(esc(a))[end])
+end
+end
+
 module atinvokelatest
 f(x) = 1
 g(x, y; z=0) = x * y + z
@@ -1265,6 +1277,45 @@ let call_test() = begin
         @invokelatest r[] = 42
         @test r[] == 42
     end
+
+    @testset "`begin` and `end` in `@invokelatest` indexing" begin
+        a = [10, 20, 30]
+        @test @invokelatest(a[begin]) == 10
+        @test @invokelatest(a[end - 1]) == 20
+        @test @invokelatest(a[identity(@something(nothing, end))]) == 30
+        @test @invokelatest((a::Vector{Int})[end::Int]) == 30
+        @invokelatest a[end] = 31
+        @test a == [10, 20, 31]
+
+        # they belong to the innermost indexing expression around them
+        outer = [1, 2, 3, 4]
+        b = [1, 3]
+        @test outer[@invokelatest b[end]] == 3
+        @test outer[@invokelatest identity(end)] == 4
+        @test outer[@invokelatest fill(end, 2)[1]] == 4
+        @test outer[@invokelatest fill(end, 2)[end]] == 4
+        @test @invokelatest(a[b[end]]) == 31
+        outer[(@invokelatest b[end] = end; 1)] = 5
+        @test b == [1, 4]
+        @test outer == [5, 2, 3, 4]
+
+        # several indices
+        A = reshape(1:24, 2, 3, 4)
+        I = (2, 3)
+        @test @invokelatest(A[end, begin, end]) == A[2, 1, 4]
+        @test @invokelatest(A[I..., end]) == A[2, 3, 4]
+
+        # the indexed object is evaluated once, before the value and the indices
+        log = Symbol[]
+        logged(name, x) = (push!(log, name); x)
+        @invokelatest logged(:a, a)[logged(:i, end)] = logged(:v, 32)
+        @test log == [:a, :v, :i]
+        @test a == [10, 20, 32]
+
+        # in the result of a macro that uses a macro of its own module
+        @test (IndexingMacros.@next_latest a 1) == 20
+        @test outer[IndexingMacros.@last_latest b] == 4
+    end
 end
 
 abstract type InvokeX end
@@ -1282,6 +1333,13 @@ struct InvokeXs2 <: InvokeXs
 end
 Base.getindex(xs::InvokeXs2, idx::Int) = xs.xs[idx]
 Base.setindex!(xs::InvokeXs2, @nospecialize(v::Any), idx::Int) = xs.xs[idx] = v
+Base.firstindex(::InvokeXs) = 1
+Base.lastindex(xs::InvokeXs2) = length(xs.xs)
+
+struct InvokeMatrix <: AbstractMatrix{Any} end
+Base.size(::InvokeMatrix) = (2, 3)
+Base.getindex(::InvokeMatrix, i::Integer, j::Integer) = (:Integer, i, j)
+Base.getindex(::InvokeMatrix, i::Int, j::Int) = (:Int, i, j)
 
 @testset "@invoke macro" begin
     # test against `invoke` doc example
@@ -1358,6 +1416,25 @@ Base.setindex!(xs::InvokeXs2, @nospecialize(v::Any), idx::Int) = xs.xs[idx] = v
         @test x.x == (1, 2)
         @invoke r[] = 42
         @test r[] == 42
+    end
+
+    # `begin` and `end` in indexing expressions
+    let xs = InvokeXs2(Any[1, 2, 3]), outer = [10, 20, 30, 40]
+        @test @invoke((xs::InvokeXs2)[begin::Int]) == 1
+        @test @invoke(xs[end]) == 3
+        @test_throws "overload InvokeXs" @invoke (xs::InvokeXs)[end::Int]
+        @test_throws "overload InvokeXs" @invoke (xs::InvokeXs)[end::Int] = 4
+        @invoke (xs::InvokeXs2)[end::Int] = 4::Any
+        @test xs.xs == [1, 2, 4]
+        @test outer[@invoke xs[end]] == 40
+        @test outer[@invoke fill(end, 2)[1]] == 40
+    end
+    let A = InvokeMatrix(), I = (2,)
+        @test @invoke((A::InvokeMatrix)[end::Int, end::Int]) == (:Int, 2, 3)
+        @test @invoke((A::InvokeMatrix)[end::Integer, end::Integer]) == (:Integer, 2, 3)
+        # the types also have to stay in the signature if the indices are stored in variables
+        @test @invoke((A::InvokeMatrix)[1::Integer, end::Integer, ()...]) == (:Integer, 1, 3)
+        @test @invoke((A::InvokeMatrix)[I..., end]) == (:Int, 2, 3)
     end
 end
 
