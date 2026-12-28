@@ -225,7 +225,7 @@ extern JL_HIDDEN struct jl_internal_global internal_global;
 
 // Generated macros to access globals
 void JL_UV_LOCK(void) JL_CANSAFEPOINT;
-#define JL_UV_UNLOCK() JL_UNLOCK(&jl_uv_mutex)
+void JL_UV_UNLOCK(void) JL_CANSAFEPOINT;
 extern _Atomic(unsigned) _threadedregion;
 extern _Atomic(uint16_t) io_loop_tid;
 
