@@ -2160,10 +2160,14 @@ end
 
 # static_show
 
-function static_shown(x)
+function static_shown(x; func_sig::Bool=false)
     p = Pipe()
     Base.link_pipe!(p, reader_supports_async=true, writer_supports_async=true)
-    ccall(:jl_static_show, Csize_t, (Ptr{Cvoid}, Any), p.in, x)
+    if func_sig
+        ccall(:jl_static_show_func_sig, Csize_t, (Ptr{Cvoid}, Any), p.in, x)
+    else
+        ccall(:jl_static_show, Csize_t, (Ptr{Cvoid}, Any), p.in, x)
+    end
     @async close(p.in)
     return read(p.out, String)
 end
@@ -2307,6 +2311,45 @@ struct var"%X%" end  # Invalid name without '#'
             # BFloat16
         )
         @test v === eval(Meta.parse(static_shown(v)))
+    end
+end
+
+# Nested type variables with the same name must not be mixed up (#58588)
+@testset "static_show() of type variables with the same name" begin
+    A, B, T1 = TypeVar(:T), TypeVar(:T), TypeVar(:T1)
+    ref(var::TypeVar, body) = Ref{UnionAll(var, body)}
+    @testset for (ty, str) in (
+            UnionAll(A, ref(B, Pair{B, Ref{A}})) => "Ref{Pair{T1, Ref{T}} where T1} where T",
+            # the name with a number can be in use, too
+            UnionAll(T1, ref(A, ref(B, Pair{Pair{T1, A}, B}))) =>
+                "Ref{Ref{Pair{Pair{T1, T}, T2} where T2} where T} where T1",
+            UnionAll(A, ref(B, ref(T1, Pair{Pair{A, B}, T1}))) =>
+                "Ref{Ref{Pair{Pair{T, T1}, T11} where T11} where T1} where T",
+            let D = TypeVar(Symbol("#s")), E = TypeVar(Symbol("#s"))
+                UnionAll(D, ref(E, Pair{D, E}))
+            end => "Ref{Pair{var\"#s\", var\"#s1\"} where var\"#s1\"} where var\"#s\"",
+            # in the bounds of another variable
+            let D = TypeVar(:T, Ref{A}, Any)
+                UnionAll(A, ref(D, Pair{A, D}))
+            end => "Ref{Pair{T, T1} where Ref{T}<:T1<:Any} where T",
+            let D = TypeVar(:D, ref(B, Pair{A, B}))
+                UnionAll(A, ref(D, Ref{D}))
+            end => "Ref{Ref{D} where D<:Ref{Pair{T, T1} where T1}} where T",
+            # no renaming if the outer variable is not used inside
+            UnionAll(A, Pair{A, UnionAll(B, Ref{B})}) => "Pair{T, Ref{T} where T} where T",
+            # the same variable twice
+            let D = TypeVar(:T, Integer)
+                UnionAll(D, Pair{D, UnionAll(D, Ref{D})})
+            end => "Pair{T, Ref{T} where T<:Integer} where T<:Integer",
+        )
+        @test static_shown(ty) == str
+        @test ty == eval(Meta.parse(str))
+    end
+
+    f58588(::(Ref{Pair{T, Z} where T} where Z){Ref{T}}) where {T} = nothing
+    @test endswith(static_shown(only(methods(f58588))), "(Ref{Pair{T1, Ref{T}} where T1}) where {T}")
+    let D = TypeVar(:T, Ref{A}), sig = UnionAll(A, UnionAll(D, Tuple{typeof(sin), A, D}))
+        @test static_shown(sig; func_sig=true) == "sin(T, T1) where {T, T1<:Ref{T}}"
     end
 end
 
