@@ -422,6 +422,24 @@ define ptr addrspace(10) @objref_no_multiloc(ptr addrspace(10) %val) {
 }
 ; CHECK-LABEL: }{{$}}
 
+; Test that a `gc_preserve_begin` that must not be duplicated stays so with other operands
+; CHECK-LABEL: @preserve_noduplicate
+; CHECK-NOT: @julia.gc_alloc_obj
+; CHECK: call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %val) [[NODUP:#[0-9]+]]
+; CHECK: ret void
+define void @preserve_noduplicate(ptr addrspace(10) %val) {
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %ptls = call ptr @julia.ptls_states()
+  %v = call noalias nonnull align 8 dereferenceable(8) ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 8, ptr addrspace(10) @tag) #7
+  %v_derived = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  store ptr addrspace(10) %val, ptr addrspace(11) %v_derived, align 8, !tbaa !20
+  %w = call noalias ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 8, ptr addrspace(10) @tag) #7
+  %tok = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) nonnull %w, ptr addrspace(10) %v) noduplicate
+  call void @external_function()
+  ret void
+}
+; CHECK-LABEL: }{{$}}
+
 ; Test that an allocation with ref fields and an escaped address stays on the heap.
 ; pointer_from_objref sets addrescaped; the ref store sets has_ref.
 ; moveToStack with has_ref would create alloca T_prjlvalue[], causing the GC to
@@ -719,3 +737,5 @@ define void @field_barrier_elided_parent(ptr %ptls, ptr addrspace(10) %child) {
   store ptr addrspace(10) %child, ptr addrspace(11) %slot
   ret void
 }
+
+; CHECK: attributes [[NODUP]] = { noduplicate }
