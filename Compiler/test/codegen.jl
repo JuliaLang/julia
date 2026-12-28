@@ -105,6 +105,22 @@ if !is_debug_build && opt_level > 0
     @test !occursin(" call ", strip_debug_calls(get_llvm(identity, Tuple{String})))
 end
 
+# LLVM passes wide vectors in different registers depending on the features of the CPU, so on
+# x86, where only those of up to 16 bytes are always passed in the same way, use references
+if Sys.ARCH in (:x86_64, :i686)
+    for (N, T, llvmT) in ((2, Float64, "double"), (4, Float32, "float"), (16, Int8, "i8"),
+                          (3, Float64, "double"), (8, Float32, "float"), (32, Int8, "i8"))
+        def = only(eachmatch(r"^define .*"m, get_llvm(identity, Tuple{NTuple{N, VecElement{T}}}))).match
+        vec = "<$N x $llvmT>"
+        if N * sizeof(T) <= 16
+            @test occursin(Regex("define .*$vec @julia_identity_\\d+\\($vec "), def)
+        else
+            @test occursin("sret($vec)", def)
+            @test count(vec, def) == 1
+        end
+    end
+end
+
 jl_string_ptr(s::String) = ccall(:jl_string_ptr, Ptr{UInt8}, (Any,), s)
 core_sizeof(o) = Core.sizeof(o)
 function test_loads_no_call(ir, load_types)

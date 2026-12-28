@@ -18,6 +18,6 @@ end
 # CHECK-LABEL: @julia_haszerolayout
 # CHECK: top:
 # CHECK-NOT: @jl_gc_small_alloc
-# CHECK: extractelement
+# CHECK: {{extractelement|load i128}}
 # CHECK: ret i8
 emit(haszerolayout, NTuple{32,VecElement{UInt8}})

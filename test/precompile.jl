@@ -6251,6 +6251,33 @@ precompile_test_harness("JIT names of image methods") do dir
     end
 end
 
+precompile_test_harness("SIMD vectors passed between code for different CPUs") do dir
+    # The image is made for the least CPU that the system image supports (on x86-64, usually
+    # one without AVX), and the functions that call into it are compiled for this CPU
+    write(joinpath(dir, "NarrowVectors.jl"),
+          """
+          module NarrowVectors
+              @noinline digits(v) = foldl((s, x) -> 10s + Int(x.value), v; init=0)
+              @noinline shift(v, x) = map(e -> VecElement(typeof(e.value)(e.value + x)), v)
+              for (N, T) in ((2, Float64), (4, Float64), (8, Float64), (8, Float32), (8, Int64))
+                  precompile(digits, (NTuple{N, VecElement{T}},))
+                  precompile(shift, (NTuple{N, VecElement{T}}, Int))
+              end
+          end
+          """)
+    withenv("JULIA_CPU_TARGET" => first(eachsplit(Sys.sysimage_target(), ';'))) do
+        Base.compilecache(Base.PkgId("NarrowVectors"))
+    end
+    @eval using NarrowVectors
+    for (N, T, d) in ((2, Float64, 12), (4, Float64, 1234), (8, Float64, 12345678),
+                      (8, Float32, 12345678), (8, Int64, 12345678))
+        v = ntuple(i -> VecElement(T(i)), N)
+        @test invokelatest(@eval(v -> NarrowVectors.digits(v)), v) == d
+        @test invokelatest(@eval(v -> NarrowVectors.shift(v, 1)), v) ===
+              ntuple(i -> VecElement(T(i + 1)), N)
+    end
+end
+
 # A worker whose parent gets killed should not keep precompiling as an orphan
 @testset "precompilation worker exits with its parent" begin
     julia = `$(Base.julia_cmd()) --startup-file=no`
