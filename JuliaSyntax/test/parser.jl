@@ -633,6 +633,9 @@ tests = [
         # Adjoint
         "f'"  => "(call-post f ')"
         "f'ᵀ" => "(call-post f 'ᵀ)"
+        "f'ᵀ'.x" => "(. (call-post (call-post f 'ᵀ) ') x)"
+        "f'ᵀ'ᵀ(x)" => "(call (call-post (call-post f 'ᵀ) 'ᵀ) x)"
+        "f(g'ᵀ')" => "(call f (call-post (call-post g 'ᵀ) '))"
         # Curly calls
         "S {a}"   => "(curly S (error-t) a)"
         "A.@S{a}" => "(macrocall (. A (macro_name S)) (braces a))"

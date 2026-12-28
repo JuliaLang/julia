@@ -407,16 +407,16 @@ function emit(l::Lexer, kind::Kind)
 end
 
 function emit_operator(l::Lexer, kind::Kind, precedence::PrecedenceLevel, take_suffix=optakessuffix(kind))
+    # Record the kind without the suffix, so that `lex_prime` takes the second
+    # `'` in `x'ᵀ'` for an operator, too.
+    l.last_token = kind
     if take_suffix
         while isopsuffix(peekchar(l))
             readchar(l)
             kind = K"Operator"
         end
     end
-    tok = RawToken(kind, startpos(l), _position(l) - 1, precedence)
-
-    l.last_token = kind
-    return tok
+    return RawToken(kind, startpos(l), _position(l) - 1, precedence)
 end
 
 # Check whether the operator just lexed forms a compound assignment like `+=`,
