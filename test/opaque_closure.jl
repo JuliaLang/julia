@@ -398,6 +398,50 @@ oc_check_unknown_ret(T::Ref{Any}, x) = (@opaque Tuple{Any}->(T[]) y -> y)(x)
     @test_throws TypeError oc_check_unknown_ret(Ref{Any}(Int), "a")
 end
 
+# These checks are inserted, so the call is still inlined
+oc_inline_check_order(log, x, y) = (@opaque Tuple{Int,Int}->Int (a, b) -> (push!(log, a); b > 0 ? log[1] : b))(x, y)
+oc_inline_check_small(r, s) = (@opaque (x::Int, y::Int) -> (x, y))(r[], s[])
+oc_inline_check_unused(x) = ((@opaque Tuple{Any}->Int y -> y)(x); 1)
+oc_inline_check_loop(x) = (@opaque Tuple{Any}->Int y -> (for i = 1:3; y === i && return i; end; y))(x)
+oc_inline_check_both(x) = (@opaque Tuple{Union{Int,Float64}}->Int y -> y)(x)
+@eval oc_inline_check_range(x) = $(Expr(:opaque_closure, :(Tuple{Any}), :(Union{}), :Int, true, :(y -> y)))(x)
+@testset "inlined type checks" begin
+    for f in (oc_inline_check_unused, oc_inline_check_loop, oc_inline_check_both, oc_inline_check_range,
+              x -> (@opaque (y::Int, z) -> (y, z))(x, x), x -> (@opaque Tuple{Any}->Int y -> y)(x) + 1)
+        for argt in (Any, Union{Int,Float64})
+            err = try f(Ref{argt}(2.5)[]) catch e; e end
+            @test err === TypeError(:typeassert, "", Int, 2.5)
+        end
+    end
+    @test oc_inline_check_unused(2) === 1
+    @test oc_inline_check_loop(3) === oc_inline_check_both(3) === oc_inline_check_range(3) === 3
+    # the arguments are checked in their order and before the body runs, the result after it
+    log = Any[]
+    @test (try oc_inline_check_order(log, 'a', 'b') catch e; e.got end) === 'a'
+    @test (try oc_inline_check_order(log, 1, 'b') catch e; e.got end) === 'b'
+    @test isempty(log)
+    @test oc_inline_check_order(log, 1, 2) === 1
+    log[1] = "a"
+    @test (try oc_inline_check_order(log, 3, 2) catch e; e.got end) === "a"
+    @test log == Any["a", 3]
+    # the same for a body that is inlined
+    refs(x, y) = (Ref{Any}(x), Ref{Any}(y))
+    @test oc_inline_check_small(refs(1, 2)...) === (1, 2)
+    @test (try oc_inline_check_small(refs('a', 'b')...) catch e; e.got end) === 'a'
+    @test (try oc_inline_check_small(refs(1, 'b')...) catch e; e.got end) === 'b'
+    let code = only(code_typed(oc_inline_check_small, NTuple{2,Base.RefValue{Any}}))[1].code
+        @test !any(stmt -> Meta.isexpr(stmt, (:new_opaque_closure, :invoke)), code)
+        @test count(stmt -> Meta.isexpr(stmt, :call) && stmt.args[1] === GlobalRef(Core, :typeassert), code) == 2
+    end
+    # only the checks that are needed are inserted
+    for (f, n) in ((x -> (@opaque (y::Int, z) -> (y, z))(x, x), 1), (x -> (@opaque (y::Int...) -> y)(1, x), 1),
+                   (oc_check_ret, 1), (oc_inline_check_unused, 1), (oc_inline_check_loop, 1), (oc_inline_check_both, 2))
+        code = only(code_typed(f, (Any,)))[1].code
+        @test !any(stmt -> Meta.isexpr(stmt, (:new_opaque_closure, :invoke)), code)
+        @test count(stmt -> Meta.isexpr(stmt, :call) && stmt.args[1] === GlobalRef(Core, :typeassert), code) == n
+    end
+end
+
 @testset "OC stacktraces" begin
     local oc = (@opaque (x::Bool, y::String)->throw(y))
     let buf = IOBuffer()
