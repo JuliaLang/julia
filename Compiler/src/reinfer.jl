@@ -276,7 +276,9 @@ function verify_method(codeinst::CodeInstance, validation_world::UInt, workspace
 
             # Check for invalidation of GlobalRef edges
             if (initial.def.did_scan_source & 0x1) == 0x0
-                scan_new_method!(initial.def, validation_world, image_deps_unreplaced(initial.image))
+                image_backedges_only = external_blob_index(initial.def) == initial.image &&
+                    image_deps_unreplaced(initial.image)
+                scan_new_method!(initial.def, validation_world, image_backedges_only)
             end
             if (initial.def.did_scan_source & 0x4) != 0x0
                 maxworld = 0
