@@ -778,52 +778,51 @@ function construct_ssa!(ci::CodeInfo, ir::IRCode, sv::OptimizationState,
             stmt = code[idx]
             (isa(stmt, PhiNode) || (isexpr(stmt, :(=)) && isa(stmt.args[2], PhiNode))) && continue
             if isa(stmt, NewvarNode)
-                incoming_vals[slot_id(stmt.slot)] = Pair{Any, Any}(UNDEF_TOKEN, false)
-                has_pinode[slot_id(stmt.slot)] = false
-                code[idx] = nothing
+                # resetting a slot is a store of an undefined value
+                stmt = Expr(:(=), stmt.slot, UNDEF_TOKEN)
             else
                 stmt = rename_uses!(ir, ci, idx, stmt, incoming_vals)
                 if stmt === nothing && isa(code[idx], Union{ReturnNode, GotoIfNot}) && idx == last(cfg.blocks[item].stmts)
                     # preserve the CFG
                     stmt = ReturnNode()
                 end
-                code[idx] = stmt
-                # Record a store
-                if isexpr(stmt, :(=))
-                    arg1 = stmt.args[1]
-                    if isa(arg1, SlotNumber)
-                        id = slot_id(arg1)
-                        val = stmt.args[2]
-                        # Having UNDEF_TOKEN appear on the RHS is possible if we're on a dead branch.
-                        # Do something reasonable here, by marking the LHS as undef as well.
-                        if val !== UNDEF_TOKEN
-                            thisdef = true
-                            typ = typ_for_val(val, ci, ir, idx, sv.slottypes)
-                            thisval = make_ssa!(ci, code, idx, typ)
-                        else
-                            code[idx] = nothing
-                            typ = Union{}
-                            thisval = UNDEF_TOKEN
-                            thisdef = false
-                        end
-                        incoming_vals[id] = Pair{Any, Any}(thisval, thisdef)
-                        has_pinode[id] = false
-                        enter_idx = idx
-                        while (handler = gethandler(handler_info, enter_idx)) !== nothing
-                            enter_idx = get_enter_idx(handler)
-                            enter_node = code[enter_idx]::EnterNode
-                            leave_block = block_for_inst(cfg, enter_node.catch_dest)
-                            cidx = findfirst((; slot)::NewPhiCNode2->slot_id(slot)==id,
-                                new_phic_nodes[leave_block])
-                            if cidx !== nothing
-                                node = thisdef ? UpsilonNode(thisval) : UpsilonNode()
-                                insert = new_phic_nodes[leave_block][cidx].insert
-                                push!(insert.node.values,
-                                      NewSSAValue(insert_node!(ir, idx, NewInstruction(node, typ), true).id - length(ir.stmts)))
-                                if insert.undef_node !== nothing
-                                    push!(insert.undef_node.values,
-                                          NewSSAValue(insert_node!(ir, idx, NewInstruction(UpsilonNode(thisdef), Bool), true).id - length(ir.stmts)))
-                                end
+            end
+            code[idx] = stmt
+            # Record a store
+            if isexpr(stmt, :(=))
+                arg1 = stmt.args[1]
+                if isa(arg1, SlotNumber)
+                    id = slot_id(arg1)
+                    val = stmt.args[2]
+                    # The RHS is UNDEF_TOKEN for a NewvarNode, and can be if we're on a dead branch.
+                    # Mark the LHS as undef as well.
+                    if val !== UNDEF_TOKEN
+                        thisdef = true
+                        typ = typ_for_val(val, ci, ir, idx, sv.slottypes)
+                        thisval = make_ssa!(ci, code, idx, typ)
+                    else
+                        code[idx] = nothing
+                        typ = Union{}
+                        thisval = UNDEF_TOKEN
+                        thisdef = false
+                    end
+                    incoming_vals[id] = Pair{Any, Any}(thisval, thisdef)
+                    has_pinode[id] = false
+                    enter_idx = idx
+                    while (handler = gethandler(handler_info, enter_idx)) !== nothing
+                        enter_idx = get_enter_idx(handler)
+                        enter_node = code[enter_idx]::EnterNode
+                        leave_block = block_for_inst(cfg, enter_node.catch_dest)
+                        cidx = findfirst((; slot)::NewPhiCNode2->slot_id(slot)==id,
+                            new_phic_nodes[leave_block])
+                        if cidx !== nothing
+                            node = thisdef ? UpsilonNode(thisval) : UpsilonNode()
+                            insert = new_phic_nodes[leave_block][cidx].insert
+                            push!(insert.node.values,
+                                  NewSSAValue(insert_node!(ir, idx, NewInstruction(node, typ), true).id - length(ir.stmts)))
+                            if insert.undef_node !== nothing
+                                push!(insert.undef_node.values,
+                                      NewSSAValue(insert_node!(ir, idx, NewInstruction(UpsilonNode(thisdef), Bool), true).id - length(ir.stmts)))
                             end
                         end
                     end
