@@ -1681,6 +1681,26 @@ test_repr("a.:(begin
 test_repr("a.:(=)")
 test_repr("a.:(:)")
 test_repr("(:).a")
+# `a.$b` has a QuoteNode as its field, `a.:($b)` a :quote (#37651)
+for field in ("\$b", ":(\$b)", "\$(b + c)", "\$(\$b)", ":(\$\$b)", ":(b + \$c)", ":(:(\$b))",
+              ":(b.\$c)", ":(b.:(\$c))", "\$b.\$c", "\$b(1)", "\$b[1]"),
+    str in ("a.$field", ":(a.$field)", "f(a.$field)")
+
+    ex = Meta.parse(str)
+    @test string(ex) == str
+    @test eval(Meta.parse(repr(ex))) == ex
+end
+for x in (Expr(:$, :b), Expr(:$, Expr(:foo)), :(b + c), Expr(:foo), Expr(:quote, Expr(:foo)),
+          QuoteNode(:b), QuoteNode(:(b + c)), QuoteNode(Expr(:$, :b)))
+    for q in (QuoteNode(x), Expr(:quote, x)),
+        ex in (Expr(:., :a, q), Expr(:., :a, Expr(:quote, Expr(:., :b, q))))
+
+        @test eval(Meta.parse(repr(ex))) == ex
+    end
+end
+@test repr(Meta.parse("a.\$b")) == ":(a.\$(:(\$(Expr(:\$, :b)))))"
+@test repr(Meta.parse("a.:(\$b)")) == ":(a.:(\$b))"
+@test repr(Meta.parse("a.:(b + c)")) == ":(a.:(b + c))"
 @test eval(eval(Meta.parse(repr(:`ls x y`)))) == `ls x y`
 @test repr(Expr(:., :a, :b, :c)) == ":(\$(Expr(:., :a, :b, :c)))"
 @test repr(Expr(:., :a, :b)) == ":(\$(Expr(:., :a, :b)))"
