@@ -704,7 +704,7 @@ min_enabled_level(logger::SimpleLogger) = logger.min_level
 
 catch_exceptions(logger::SimpleLogger) = false
 
-function handle_message(logger::SimpleLogger, level::LogLevel, message, _module, group, id,
+function handle_message(logger::SimpleLogger, level, message, _module, group, id,
                         filepath, line; kwargs...)
     @nospecialize
     maxlog = get(kwargs, :maxlog, nothing)
@@ -718,7 +718,7 @@ function handle_message(logger::SimpleLogger, level::LogLevel, message, _module,
     buf = IOBuffer()
     stream::IO = logger.stream
     iob = IOContext(buf, stream)
-    levelstr = level == Warn ? "Warning" : string(level)
+    levelstr = level === Warn ? "Warning" : string(level)::String
     msglines = eachsplit(chomp(convert(String, string(message))::String), '\n')
     msg1, rest = Iterators.peel(msglines)
     println(iob, "┌ ", levelstr, ": ", msg1)

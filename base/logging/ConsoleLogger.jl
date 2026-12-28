@@ -68,6 +68,7 @@ function default_logcolor(level::LogLevel)
     level < Error ? Base.warn_color()  :
                     Base.error_color()
 end
+default_logcolor(level) = default_logcolor(convert(LogLevel, level)::LogLevel)
 
 function default_metafmt(level::LogLevel, _module, group, id, file, line)
     @nospecialize
@@ -85,6 +86,16 @@ function default_metafmt(level::LogLevel, _module, group, id, file, line)
     end
     !isempty(suffix) && (suffix = "@ " * suffix)
     return color, prefix, suffix
+end
+
+# Custom log level types look like the `LogLevel` they convert to, but keep their own name.
+# This is a separate method so that defining such a type doesn't invalidate the one above.
+function default_metafmt(level, _module, group, id, file, line)
+    @nospecialize
+    std_level = convert(LogLevel, level)::LogLevel
+    color, _, suffix = default_metafmt(std_level, _module, group, id, file, line)
+    # don't infer `string` for all types that a level can have
+    return color, string(Base.inferencebarrier(string)(level)::String, ':'), suffix
 end
 
 # Length of a string as it will appear in the terminal (after ANSI color codes
@@ -108,7 +119,7 @@ function termlength(str)
     return N
 end
 
-function handle_message(logger::ConsoleLogger, level::LogLevel, message, _module, group, id,
+function handle_message(logger::ConsoleLogger, level, message, _module, group, id,
                         filepath, line; kwargs...)
     @nospecialize
     hasmaxlog = haskey(kwargs, :maxlog) ? 1 : 0
