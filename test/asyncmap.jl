@@ -20,6 +20,12 @@ let nt=0
 end
 @test length(unique(asyncmap(x->(yield();objectid(current_task())), 1:200; ntasks=nt_func))) == 7
 
+# ntasks as an integer of another type than `Int` (issue #42332)
+@testset "ntasks of type $(typeof(n))" for n in (Int32(3), Int64(3), 0x03, big(3))
+    @test length(unique(asyncmap(x->(yield();objectid(current_task())), 1:20; ntasks=n))) == 3
+    @test length(unique(asyncmap(x->(yield();objectid(current_task())), 1:20; ntasks=()->n))) == 3
+end
+
 # batch mode tests
 let ctr=0
     global next_ctr
@@ -54,6 +60,7 @@ len_only_iterable = (1,2,3,4,5)
 @test_throws ArgumentError asyncmap(identity, 1:10; batch_size="10")
 @test_throws ArgumentError asyncmap(identity, 1:10; ntasks="10")
 @test_throws ArgumentError asyncmap(identity, 1:10; ntasks=() -> -1)
+@test_throws ArgumentError asyncmap(identity, 1:10; ntasks=() -> Int32(-1))
 
 # Check that we throw a `CapturedException` holding the stacktrace if `f` throws
 f42105(i) = i == 5 ? error("captured") :  i
