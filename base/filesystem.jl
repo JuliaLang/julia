@@ -199,6 +199,36 @@ end
 
 isopen(f::File) = f.open
 
+# Return whether `f` can be read, and whether it can be written. This asks the operating system,
+# since a `File` can also wrap a handle that was not opened by `Filesystem.open`.
+# An invalid handle allows neither.
+function access_mode(f::File)
+    isopen(f) || return (false, false)
+    @static if Sys.iswindows()
+        ObjectBasicInformation = 0
+        FILE_READ_DATA = 0x1
+        FILE_WRITE_DATA = 0x2
+        FILE_APPEND_DATA = 0x4 # replaces FILE_WRITE_DATA for JL_O_APPEND
+        info = zeros(UInt32, 14) # PUBLIC_OBJECT_BASIC_INFORMATION, stays 0 on error
+        ccall((:NtQueryObject, "ntdll"), stdcall, Int32,
+              (OS_HANDLE, Int32, Ptr{UInt32}, UInt32, Ptr{UInt32}),
+              f.handle, ObjectBasicInformation, info, sizeof(info), C_NULL)
+        access = info[2] # GrantedAccess
+        return (access & FILE_READ_DATA != 0,
+                access & (FILE_WRITE_DATA | FILE_APPEND_DATA) != 0)
+    else
+        F_GETFL = 3
+        O_ACCMODE = 3
+        # an error, -1, gives 3 here, which is none of the modes below
+        mode = ccall(:fcntl, Cint, (OS_HANDLE, Cint, Cint...), f.handle, F_GETFL) & O_ACCMODE
+        return (mode == JL_O_RDONLY || mode == JL_O_RDWR,
+                mode == JL_O_WRONLY || mode == JL_O_RDWR)
+    end
+end
+
+isreadable(f::File) = access_mode(f)[1]
+iswritable(f::File) = access_mode(f)[2]
+
 function check_open(f::File)
     if !isopen(f)
         throw(ArgumentError("file is closed"))

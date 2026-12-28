@@ -35,6 +35,37 @@ mktempdir() do dir
 
 end
 
+@testset "isreadable and iswritable of a `File`" begin
+    (; JL_O_RDONLY, JL_O_WRONLY, JL_O_RDWR, JL_O_APPEND) = Base.Filesystem
+    mktemp() do path, io
+        write(io, "Hello, world!")
+        close(io)
+        for (flags, readable, writable) in ((JL_O_RDONLY, true, false),
+                                            (JL_O_WRONLY, false, true),
+                                            (JL_O_WRONLY | JL_O_APPEND, false, true),
+                                            (JL_O_RDWR, true, true),
+                                            (JL_O_RDWR | JL_O_APPEND, true, true))
+            f = Base.Filesystem.open(path, flags)
+            @test isreadable(f) == readable
+            @test iswritable(f) == writable
+            @test isreadonly(f) == (readable && !writable)
+            # a `File` made from a handle does not know the flags
+            f2 = Base.Filesystem.File(Libc.dup(fd(f)))
+            @test isreadable(f2) == readable
+            @test iswritable(f2) == writable
+            close(f2)
+            if !Sys.iswindows() # there, `Libc.FILE` does not support `File`
+                file = Libc.FILE(f)
+                @test position(file) == 0
+                close(file)
+            end
+            close(f)
+            @test !isreadable(f)
+            @test !iswritable(f)
+        end
+    end
+end
+
 import Base.Filesystem: S_IRUSR, S_IRGRP, S_IROTH
 @testset "types of permission mask constants" begin
     @test S_IRUSR & ~S_IRGRP == S_IRUSR
