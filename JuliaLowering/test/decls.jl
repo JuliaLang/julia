@@ -248,6 +248,12 @@ test_mod_2 = Module()
     @test Base.binding_kind(test_mod_2, :v6) == Base.PARTITION_KIND_CONST
 end
 
+@testset "latestworld-if-toplevel as a value" for run in (jl_eval, fl_eval)
+    ex = Expr(Symbol("latestworld-if-toplevel"))
+    @test run(test_mod, ex) === nothing
+    @test run(test_mod, :((if true; $ex; end,))) === (nothing,)
+end
+
 @testset "decls on functions" begin
     # local
     @gensym func func2

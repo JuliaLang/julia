@@ -1094,6 +1094,7 @@ function compile(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
         end
     elseif k == :latestworld_if_toplevel
         ctx.is_toplevel_thunk && emit_latestworld(ctx, ex)
+        compile(ctx, @ast(ctx, ex, (::nothing)), needs_value, in_tail_pos)
     elseif k == :unused_only
         if needs_value && !in_tail_pos
             throw(LoweringError(
