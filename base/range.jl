@@ -984,6 +984,15 @@ function isassigned(r::AbstractRange, i::Integer)
     i isa Bool && throw(ArgumentError("invalid index: $i of type Bool"))
     firstindex(r) <= i <= lastindex(r)
 end
+function isassigned(r::AbstractRange, i1::Integer, i2::Integer, I::Integer...)
+    @inline
+    checkbounds(Bool, r, _to_range_indices(r, (i1, i2, I...))...)
+end
+
+# Like `to_indices`, but keep the integers that an `Int` cannot represent, because a range can
+# have more than `typemax(Int)` elements.
+_to_range_indices(r::AbstractRange, I::Tuple{Vararg{Integer}}) =
+    map(i -> typemin(Int) <= i <= typemax(Int) ? to_index(r, i) : i, I)
 
 # `_getindex` is like `getindex` but does not check if `i isa Bool`
 function _getindex(v::AbstractRange, i::Integer)
