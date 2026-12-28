@@ -230,6 +230,39 @@ end
     close(outio)
 end
 
+# A socket cannot seek, just like a serial port or a terminal.
+Sys.isunix() && @testset "writing after reading without seek (#39727, #50410)" begin
+    fds = Vector{Cint}(undef, 2)
+    Base.uv_error("socketpair", ccall(:uv_socketpair, Cint,
+        (Cint, Cint, Ptr{Cint}, Cint, Cint), 1 #= SOCK_STREAM =#, 0, fds, 0, 0))
+    io = fdio(fds[1], true)
+    device = open(RawFD(fds[2]))
+
+    # all input was read
+    write(device, "hello")
+    @test String(read(io, 5)) == "hello"
+    write(io, "world")
+    flush(io)
+    @test String(read(device, 5)) == "world"
+
+    # some input was read ahead, but not used yet
+    write(device, "ABCDEFGH")
+    @test read(io, Char) == 'A'
+    @test write(io, "stop") == 4
+    @test write(io, UInt8('!')) == 1
+    flush(io)
+    @test String(read(device, 5)) == "stop!"
+    @test bytesavailable(io) == 7
+    write(device, "IJ")
+    closewrite(device)
+    @test read(io, String) == "BCDEFGHIJ"
+
+    write(io, "end")
+    close(io)
+    @test read(device, String) == "end"
+    close(device)
+end
+
 @testset "issue #36004" begin
     f = tempname()
     open(f, "w") do io
