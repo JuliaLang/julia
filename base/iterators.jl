@@ -15,7 +15,7 @@ using .Base:
     AbstractRange, AbstractUnitRange, UnitRange, LinearIndices, TupleOrBottom,
     :, |, +, -, *, !==, !, ==, !=, <=, <, >, >=, =>, missing,
     any, eachindex, ntuple, zero, identity, reduce, in, firstindex, lastindex,
-    tail, fieldtypes, min, max, zero, oneunit, promote, promote_shape, LazyString,
+    tail, fieldtypes, min, max, typemax, zero, oneunit, promote, promote_shape, LazyString,
     afoldl, mod1, @default_eltype
 using .Core
 using Core: @doc
@@ -1474,15 +1474,24 @@ function length(itr::PartitionIterator)
     return cld(l, itr.n)
 end
 
+# The last index of the partition that starts at index `i`
+function partition_end(itr::PartitionIterator{<:AbstractArray}, i)
+    r = i + itr.n - 1
+    r < i && (r = typemax(r)) # the sum overflowed
+    return min(r, lastindex(itr.c))
+end
+
+# The state is the first index of the next partition. After the last one, it is past the end,
+# or wraps around to a value before the first index if the last index is `typemax`.
 function iterate(itr::PartitionIterator{<:AbstractRange}, state = firstindex(itr.c))
-    state > lastindex(itr.c) && return nothing
-    r = min(state + itr.n - 1, lastindex(itr.c))
+    firstindex(itr.c) <= state <= lastindex(itr.c) || return nothing
+    r = partition_end(itr, state)
     return @inbounds itr.c[state:r], r + 1
 end
 
 function iterate(itr::PartitionIterator{<:AbstractArray}, state = firstindex(itr.c))
-    state > lastindex(itr.c) && return nothing
-    r = min(state + itr.n - 1, lastindex(itr.c))
+    firstindex(itr.c) <= state <= lastindex(itr.c) || return nothing
+    r = partition_end(itr, state)
     return @inbounds Base.view(itr.c, state:r), r + 1
 end
 
