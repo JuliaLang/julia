@@ -240,7 +240,7 @@ end
 function _actually_return(ctx, ex)
     # TODO: Handle the implicit return coverage hack for #53354 ?
     if (rett = rettype(ctx); !isnothing(rett))
-        ex = compile(ctx, convert_for_type_decl(ctx, rett, ex, rett, true), true, false)
+        ex = compile(ctx, convert_for_type_decl(ctx, ex, ex, rett, true), true, false)
     end
     simple_ret_val = isempty(ctx.catch_token_stack) ?
         # returning lambda directly is needed for @generated
