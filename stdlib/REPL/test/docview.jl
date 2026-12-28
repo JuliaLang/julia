@@ -38,6 +38,9 @@ end
     @test REPL.docsearch(["x", :yb], "b")
     @test !REPL.docsearch(["x"], "b")
     @test (@test_logs (:warn, "Unable to search documentation of type $Int") REPL.docsearch(1, "b")) == false
+    # the string is searched for literally, also if it contains `\E`
+    @test occursin("Base.println", sprint(REPL.apropos, "PRINTLN("))
+    @test isempty(sprint(REPL.apropos, "no such docs\\E|println"))
 end
 
 @testset "quoting in doc search" begin
