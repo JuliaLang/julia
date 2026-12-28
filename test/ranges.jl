@@ -3646,6 +3646,40 @@ end
     @test StepRange(r) isa StepRange{Date,Day}
 end
 
+@testset "cmp of integer ranges whose length overflows" begin
+    lo, hi = typemin(Int), typemax(Int)
+    # In lexicographic order
+    ranges = AbstractRange[
+        1:0,
+        lo:lo,
+        lo:0,
+        lo:hi,
+        lo:2:0,
+        lo:2:hi,
+        0:0,
+        0:-1:lo,
+        0:5,
+        0:1:6,
+        0:hi,
+        0:2:4,
+        0:2:hi,
+        5:5,
+        5:-1:lo,
+        hi:hi,
+        hi:-1:5,
+        hi:-1:0,
+        hi:-1:lo,
+        Base.IdentityUnitRange(2:3),
+        Base.IdentityUnitRange(2:hi),
+    ]
+    for (i, a) in pairs(ranges), (j, b) in pairs(ranges)
+        @test cmp(a, b) == cmp(i, j)
+    end
+    @test sort([0:hi, 0:5]) == [0:5, 0:hi]
+    @test cmp(UInt(0):typemax(UInt), UInt(0):UInt(5)) == 1
+    @test cmp(Int128(0):typemax(Int128), 0:5) == 1
+end
+
 const EXAMPLE_RANGES = AbstractRange[
     1:10,
     1:5,
