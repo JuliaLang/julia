@@ -1042,15 +1042,36 @@ function detect_libgfortran_version()
     return version
 end
 
+# GCC calls the file `libstdc++.so.6.0.N` if `GLIBCXX_3.4.N` is its latest symbol version:
+# https://gcc.gnu.org/onlinedocs/libstdc++/manual/abi.html
+function _libstdcxx_version_from_filename(path::String, max_minor_version::Int)
+    # This is usually a symlink that has only the major version, such as `libstdc++.so.6`
+    filename = basename(ispath(path) ? realpath(path) : path)
+    m = match(r"^libstdc\+\+\.so\.6\.0\.(\d+)$", filename)
+    m === nothing && return nothing
+    minor_version = min(parse(Int, m[1]::SubString{String}), max_minor_version)
+    # Like the search for symbols below, support versions down to GCC v4.8
+    return minor_version < 18 ? nothing : VersionNumber(3, 4, minor_version)
+end
+
 """
     detect_libstdcxx_version(max_minor_version::Int=typemax(Int))
 
 Inspects the currently running Julia process to find out what version of libstdc++
 it is linked against (if any).  `max_minor_version` is the latest version in the
 3.4 series of GLIBCXX where the search is performed.
+
+With musl, libstdc++ has no symbol versions, so the version is taken from the name of
+the library file.  Returns `nothing` if that name does not include the full version.
 """
 function detect_libstdcxx_version(max_minor_version::Int=typemax(Int))
     # Brute-force our way through GLIBCXX_* symbols to discover which version we're linked against
+    # With musl, libstdc++ doesn't have those, so go by the name of the file instead
+    if occursin("-musl", Base.BUILD_TRIPLET)
+        libstdcxx_paths = filter!(x -> startswith(basename(x), "libstdc++.so"), Libdl.dllist())
+        isempty(libstdcxx_paths) && return nothing
+        return _libstdcxx_version_from_filename(first(libstdcxx_paths), max_minor_version)
+    end
     libstdcxx = _get_libstdcxx_handle()
 
     version = nothing

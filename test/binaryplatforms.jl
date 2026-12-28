@@ -537,6 +537,35 @@ end
     @test !Sys.isbsd(P("x86_64", "linux"; libc="musl"))
 end
 
+@testset "libstdc++ version from the file name" begin
+    # With musl, `libstdc++` has no symbol versions, so we have only the name of the file
+    from_filename = BinaryPlatforms._libstdcxx_version_from_filename
+    mktempdir() do dir
+        path = joinpath(dir, "libstdc++.so.6.0.33")
+        touch(path)
+        @test from_filename(path, 99) == v"3.4.33"
+        @test from_filename(path, 30) == v"3.4.30"
+        @test from_filename(path, 18) == v"3.4.18"
+        @test from_filename(path, 17) === nothing
+        if Sys.isunix()
+            link = joinpath(dir, "libstdc++.so.6")
+            symlink(basename(path), link)
+            @test from_filename(link, 99) == v"3.4.33"
+        end
+
+        # A copy may have only the major version in its name
+        path = joinpath(mkdir(joinpath(dir, "copy")), "libstdc++.so.6")
+        touch(path)
+        @test from_filename(path, 99) === nothing
+    end
+
+    if libc(HostPlatform()) == "musl"
+        paths = filter(contains("libstdc++.so"), Libdl.dllist())
+        expected = isempty(paths) ? nothing : from_filename(first(paths), 99)
+        @test detect_libstdcxx_version(99) == expected
+    end
+end
+
 @testset "Compiler ABI detection" begin
     # Let's check and ensure that we can autodetect the currently-running Julia process
     @test detect_libgfortran_version() !== nothing
