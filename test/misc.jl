@@ -1705,6 +1705,13 @@ let script = """
     end
 end
 
+# `jl_prepend_cwd` must fit the cwd, a '/', the string and a NUL in its 1024-byte buffer (issue #65794)
+let prepend_cwd(str) = ccall(:jl_prepend_cwd, Any, (Any,), str)
+    longest = "a"^(1024 - ncodeunits(pwd()) - 2)
+    @test prepend_cwd(longest) == string(pwd(), '/', longest)
+    @test_throws ErrorException prepend_cwd(longest * "a")
+end
+
 # issue #41656
 run(`$(Base.julia_cmd()) -e 'isempty(x) = true'`)
 
