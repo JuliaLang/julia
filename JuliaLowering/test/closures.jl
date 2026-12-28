@@ -1702,6 +1702,9 @@ end
         end
         """) == (1,2,3)
     end
+
+    # A method of a global function doesn't belong to the local one
+    @test fl_eval(@newmod(), "let; f() = 0; let x = 1; global f(y) = x; end; f(); end") === 0
 end
 
 @testset "captured type declarations" begin
