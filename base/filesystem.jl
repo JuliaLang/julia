@@ -185,9 +185,9 @@ function open(path::AbstractString, flags::Integer, mode::Integer=0)
     req = Libc.malloc(_sizeof_uv_fs)
     local handle
     try
-        ret = ccall(:uv_fs_open, Int32,
-                    (Ptr{Cvoid}, Ptr{Cvoid}, Cstring, Int32, Int32, Ptr{Cvoid}),
-                    C_NULL, req, path, flags, mode, C_NULL)
+        # GC-safe, since this may block for long (see `Base.open`)
+        ret = @ccall gc_safe=true uv_fs_open(C_NULL::Ptr{Cvoid}, req::Ptr{Cvoid}, path::Cstring,
+                                             flags::Int32, mode::Int32, C_NULL::Ptr{Cvoid})::Int32
         handle = ccall(:uv_fs_get_result, Cssize_t, (Ptr{Cvoid},), req)
         uv_fs_req_cleanup(req)
         ret < 0 && uv_error("open($(repr(path)), $flags, $mode)", ret)
