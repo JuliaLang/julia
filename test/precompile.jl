@@ -3871,6 +3871,69 @@ end
     end
 end
 
+@testset "extensions that an extension depends on" begin
+    mktempdir() do dir
+        a, b, c, d, e = Base.UUID.("e5000000-0000-0000-0000-00000000000" .* string.(1:5))
+        project_file = joinpath(dir, "Project.toml")
+        write(project_file, """
+            [deps]
+            A = "$a"
+            B = "$b"
+            D = "$d"
+            """)
+        write(joinpath(dir, "Manifest.toml"), """
+            manifest_format = "2.0"
+
+            [[deps.A]]
+            path = "A"
+            uuid = "$a"
+            weakdeps = ["B", "C"]
+
+                [deps.A.extensions]
+                ABExt = "B"
+                ABCExt = ["B", "C"]
+
+            [[deps.B]]
+            deps = ["C", "E"]
+            path = "B"
+            uuid = "$b"
+
+            [[deps.C]]
+            path = "C"
+            uuid = "$c"
+            weakdeps = ["B"]
+
+                [deps.C.extensions]
+                CBExt = "B"
+
+            [[deps.D]]
+            path = "D"
+            uuid = "$d"
+            weakdeps = ["A"]
+
+                [deps.D.extensions]
+                DAExt = "A"
+
+            [[deps.E]]
+            path = "E"
+            uuid = "$e"
+            weakdeps = ["B"]
+
+                [deps.E.extensions]
+                EBExt = "B"
+            """)
+        env = Base.Precompilation.ExplicitEnv(project_file)
+        graph = Base.Precompilation.build_dep_graph(env, false, false, Base.PkgId[])
+        ext_deps(name) = sort!([dep.name for (ext, deps) in graph.direct_deps if ext.name == name for dep in deps if haskey(graph.ext_to_parent, dep)])
+        # B depends on C and E, so it loads these extensions alone, and neither depends on the other
+        @test ext_deps("CBExt") == ext_deps("EBExt") == []
+        @test ext_deps("ABExt") == ["CBExt", "EBExt"]
+        # a strict superset of the triggers of ABExt and CBExt
+        @test ext_deps("ABCExt") == ["ABExt", "CBExt", "EBExt"]
+        @test ext_deps("DAExt") == []
+    end
+end
+
 # Write dev packages, given as (name, uuid, deps), into the depot, and a project that depends on all of them
 function write_precompile_env(depot, pkgs)
     project = "[deps]\n"
