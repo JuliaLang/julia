@@ -257,3 +257,55 @@ end
         @test_throws ArgumentError write(file, "x")
     end
 end
+
+@testset "truncate(::IOStream) after reading (#48667)" begin
+    # truncating keeps the position, and reading then goes on with what the file contains now
+    data = String('a':'z')
+    resized(s, n) = first(s, n) * "\0"^max(n - length(s), 0)
+    mktemp() do path, file
+        for pos in (5, 26), n in (0, 5, 10, 30)
+            contents = resized(data, n)
+            write(path, data)
+            seekstart(file)
+            @test read(file, pos) == codeunits(data)[1:pos]
+            truncate(file, n)
+            @test position(file) == pos
+            @test read(file, String) == contents[pos+1:end]
+
+            write(path, data)
+            seekstart(file)
+            read(file, pos)
+            truncate(file, n)
+            write(file, "X")
+            flush(file)
+            @test read(path, String) == resized(contents, pos) * "X" * contents[pos+2:end]
+
+            # with nothing buffered
+            write(path, data)
+            seek(file, pos)
+            truncate(file, n)
+            @test bytesavailable(file) == 0
+            @test read(file, String) == contents[pos+1:end]
+        end
+        write(path, data)
+        seekend(file)
+        truncate(file, 30)
+        @test read(file, UInt8) == 0x00
+    end
+
+    # a stream that can't seek keeps exactly the data that was read ahead
+    if Sys.isunix()
+        rd, wr = Base.link_pipe(false, false)
+        input = fdio(Base.cconvert(Cint, rd), true)
+        output = fdio(Base.cconvert(Cint, wr), true)
+        write(output, "abc")
+        close(output)
+        @test read(input, Char) == 'a'
+        @test_throws SystemError truncate(input, 0)
+        @test read(input, 2) == b"bc"
+        @test_throws SystemError truncate(input, 1024)
+        @test bytesavailable(input) == 0
+        @test isempty(read(input))
+        close(input)
+    end
+end
