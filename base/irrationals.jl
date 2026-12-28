@@ -107,6 +107,16 @@ end
 
 float(::Type{<:AbstractIrrational}) = Float64
 
+# `x - T(x)` would be computed in the precision of `T`, where it is zero
+function _irrational_to_twiceprecision(::Type{T}, x::AbstractIrrational) where {T<:AbstractFloat}
+    hi = T(x)
+    lo = setprecision(BigFloat, 2*precision(T) + 32) do
+        BigFloat(x)::BigFloat - hi
+    end
+    TwicePrecision{T}(hi, T(lo))
+end
+TwicePrecision{T}(x::AbstractIrrational) where {T<:AbstractFloat} = _irrational_to_twiceprecision(T, x)
+
 ==(::Irrational{s}, ::Irrational{s}) where {s} = true
 ==(::AbstractIrrational, ::AbstractIrrational) = false
 
@@ -294,11 +304,95 @@ function irrational(sym, val, def)
         @assert isa(big($esym), BigFloat)
         @assert Float64($esym) == Float64(big($esym))
         @assert Float32($esym) == Float32(big($esym))
+        let tp64 = _irrational_to_twiceprecision(Float64, $esym)
+            (::Type{TwicePrecision{Float64}})(::Irrational{$qsym}) = tp64
+        end
     end
 end
 
 big(x::AbstractIrrational) = BigFloat(x)
 big(::Type{<:AbstractIrrational}) = BigFloat
+
+## ranges
+
+# Ranges of `Float64` are computed in twice precision. Use twice the precision for the irrational
+# as well, instead of rounding it to `Float64` before the range is made.
+#
+# The methods for ranges are limited to types from Base, to avoid ambiguities with the range and
+# length types of packages. Ranges of an unsigned length are left out if `offset` could be more than
+# 1, since indexing computes `i - offset` in the type of the length.
+
+for op in (:+, :-, :*, :/)
+    @eval $op(x::TwicePrecision{<:AbstractFloat}, y::AbstractIrrational) = $op(promote(x, y)...)
+end
+
+# `TwicePrecision` needs a signed integer type that can also hold the value rounded to a float
+_widen_integer(x::BitInteger) = signed(widen(x))
+_widen_integer(x::Real) = x
+_steprangelen_hp(::Type{T}, ref::Real, step::Real, len::Integer, offset::Integer) where {T<:IEEEFloat} =
+    steprangelen_hp(T, _widen_integer(ref), _widen_integer(step), nbitslen(T, len, offset), len, offset)
+
+function _irrational_range(ref::Real, step::Real, len::Integer, offset::Integer)
+    T = float(promote_type(typeof(ref), typeof(step)))
+    T <: IEEEFloat && return _steprangelen_hp(T, ref, step, len, offset)
+    StepRangeLen(promote(ref, step)..., len, offset)
+end
+
+range_start_length(a::AbstractIrrational, len::BitSigned) = range_start_step_length(a, 1, len)
+range_stop_length(a::AbstractIrrational, len::BitSigned) = range_step_stop_length(1, a, len)
+
+for (A, B) in ((AbstractIrrational, Union{AbstractIrrational,AbstractFloat,Integer}),
+               (Union{AbstractFloat,Integer}, AbstractIrrational),
+               # these two avoid ambiguities with the methods in twiceprecision.jl
+               (AbstractIrrational, IEEEFloat), (IEEEFloat, AbstractIrrational))
+    @eval begin
+        range_start_step_length(a::$A, step::$B, len::BitSigned) =
+            _irrational_range(a, step, len + 0, 1) # promote len with Int
+        range_step_stop_length(step::$A, stop::$B, len::BitSigned) =
+            _irrational_range(stop, step, len + 0, max(len + 0, 1))
+    end
+end
+
+const _BitUnitRange = Union{OneTo{<:BitInteger}, UnitRange{<:BitInteger}}
+const _BitStepRange = Union{StepRange{<:BitSigned,<:BitInteger}, StepRange{<:BitUnsigned,<:BitUnsigned}}
+
+# Convert a range of integers to a range of `Float64` in twice precision. As in `floatrange`, `ref`
+# is the element with the smallest magnitude. A zero then stays exact when the range is scaled.
+function _twiceprecision_range(r::Union{_BitUnitRange,_BitStepRange})
+    len = length(r) + 0 # promote with Int
+    a, s = first(r), step(r)
+    n = zero(len) # number of steps from a to ref
+    if len > 1 && signbit(a) != signbit(s)
+        n = min(div(uabs(a), uabs(s), RoundNearest), len - 1) % typeof(len)
+    end
+    ref = (a + n*s) % typeof(a)
+    _steprangelen_hp(Float64, ref, s, len, n + 1)
+end
+_twiceprecision_range(r::StepRangeLen{Float64,TwicePrecision{Float64},TwicePrecision{Float64}}) = r
+
+for R in (_BitUnitRange, _BitStepRange), op in (:+, :-)
+    @eval begin
+        Broadcast.broadcasted(style::Broadcast.DefaultArrayStyle{1}, ::typeof($op), r::$R, x::AbstractIrrational) =
+            broadcasted(style, $op, _twiceprecision_range(r), x)
+        Broadcast.broadcasted(style::Broadcast.DefaultArrayStyle{1}, ::typeof($op), x::AbstractIrrational, r::$R) =
+            broadcasted(style, $op, x, _twiceprecision_range(r))
+    end
+end
+
+# `*` and `/` split the new step for the length of the range, which broadcasting does not
+for R in (Union{_BitUnitRange,_BitStepRange},
+          StepRangeLen{Float64,TwicePrecision{Float64},TwicePrecision{Float64}})
+    @eval begin
+        Broadcast.broadcasted(::Broadcast.DefaultArrayStyle{1}, ::typeof(*), x::AbstractIrrational, r::$R) =
+            x * _twiceprecision_range(r)
+        Broadcast.broadcasted(::Broadcast.DefaultArrayStyle{1}, ::typeof(*), r::$R, x::AbstractIrrational) =
+            _twiceprecision_range(r) * x
+        Broadcast.broadcasted(::Broadcast.DefaultArrayStyle{1}, ::typeof(/), r::$R, x::AbstractIrrational) =
+            _twiceprecision_range(r) / x
+        Broadcast.broadcasted(::Broadcast.DefaultArrayStyle{1}, ::typeof(\), x::AbstractIrrational, r::$R) =
+            _twiceprecision_range(r) / x
+    end
+end
 
 # align along = for nice Array printing
 function alignment(io::IO, x::AbstractIrrational)
