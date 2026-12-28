@@ -1562,6 +1562,11 @@ end
                """)
 end
 
+@testset "interpolation with a mismatched bracket is text" begin
+    @test Markdown.parse(raw"cost $(0, 1] here") == MD(Paragraph([raw"cost $(0, 1] here"]))
+    @test Markdown.parse(raw"$[0, 1) here") == MD(Paragraph([raw"$[0, 1) here"]))
+end
+
 @testset "issue #37232: linebreaks" begin
     s = @md_str """
        Misc:\\

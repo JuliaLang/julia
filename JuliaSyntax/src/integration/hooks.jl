@@ -61,7 +61,14 @@ end
 # next if the incomplete stream was to continue. (Though this is just rough. In
 # practice several categories are combined for the purposes of the REPL -
 # perhaps we can/should do something more precise in the future.)
-function _incomplete_tag(theerror::ErrorSpec, codelen)
+function _incomplete_tag(stream::ParseStream, theerror::ErrorSpec)
+    if peek(stream; skip_newlines=true) != K"EndMarker"
+        # The parser stopped before the end of the input, for example at the
+        # `]` in `(0, 1]` with the `:atom` rule. Appending to the input can't
+        # complete the expression then.
+        return :none
+    end
+    codelen = last_non_whitespace_byte(stream)
     i = theerror.child_idx
     c = theerror.node
     kp = theerror.parent_kind
@@ -173,9 +180,8 @@ function core_parser_hook(code, filename::String, lineno::Int, offset::Int,
         end
 
         if any_error(stream)
-            pos_before_comments = last_non_whitespace_byte(stream)
             errspec = first_tree_error(stream)
-            tag = _incomplete_tag(errspec, pos_before_comments)
+            tag = _incomplete_tag(stream, errspec)
             exc = ParseError(stream, filename=filename, first_line=lineno,
                              incomplete_tag=tag)
             msg = sprint(showerror, exc)
@@ -263,9 +269,8 @@ end
 
             ex = build_tree(Syntax, stream; filename=filename, first_line=lineno)
             if any_error(stream)
-                pos_before_comments = last_non_whitespace_byte(stream)
                 errspec = first_tree_error(stream)
-                tag = _incomplete_tag(errspec, pos_before_comments)
+                tag = _incomplete_tag(stream, errspec)
                 exc = ParseError(stream, filename=filename, first_line=lineno,
                                  incomplete_tag=tag)
                 msg = sprint(showerror, exc)
