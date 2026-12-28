@@ -3489,7 +3489,7 @@ function builtin_tfunction(interp::AbstractInterpreter, @nospecialize(f), argtyp
                            sv::Union{AbsIntState, Nothing})
     𝕃ᵢ = typeinf_lattice(interp)
     # Early constant evaluation for foldable builtins with all const args
-    if isa(f, IntrinsicFunction) ? is_pure_intrinsic_infer(f) : (contains_is(_PURE_BUILTINS, f) || (contains_is(_CONSISTENT_BUILTINS, f) && contains_is(_EFFECT_FREE_BUILTINS, f)))
+    if isa(f, IntrinsicFunction) ? (is_pure_intrinsic_infer(f) && intrinsic_noub(f, argtypes)) : (contains_is(_PURE_BUILTINS, f) || (contains_is(_CONSISTENT_BUILTINS, f) && contains_is(_EFFECT_FREE_BUILTINS, f)))
         if is_all_const_arg(argtypes, 1)
             argvals = collect_const_args(argtypes, 1)
             try
@@ -3581,11 +3581,15 @@ function builtin_exct(𝕃::AbstractLattice, @nospecialize(f::Builtin), argtypes
     return Any
 end
 
+# Whether the operands are known to be valid for the division `f`. If they are not,
+# `checked_*` intrinsics throw, and the others have undefined behavior.
 function div_nothrow(f::IntrinsicFunction, @nospecialize(arg1), @nospecialize(arg2))
     isa(arg2, Const) || return false
     den_val = arg2.val
     _iszero(den_val) && return false
-    f !== Intrinsics.checked_sdiv_int && return true
+    # Only `checked_srem_int` defines the remainder of typemin(T)/-1
+    (f === Intrinsics.checked_sdiv_int || f === Intrinsics.sdiv_int ||
+     f === Intrinsics.srem_int) || return true
     # Nothrow as long as we additionally don't do typemin(T)/-1
     return !_isneg1(den_val) || (isa(arg1, Const) && !_istypemin(arg1.val))
 end
@@ -3771,6 +3775,20 @@ function intrinsic_nothrow(f::IntrinsicFunction, argtypes::Vector{Any})
     return intrinsic_exct(SimpleInferenceLattice.instance, f, argtypes) === Union{}
 end
 
+# Query whether the given intrinsic is free of undefined behavior. This only models division.
+function intrinsic_noub(f::IntrinsicFunction, argtypes::Vector{Any})
+    (f === Intrinsics.sdiv_int || f === Intrinsics.udiv_int ||
+     f === Intrinsics.srem_int || f === Intrinsics.urem_int) || return true
+    (length(argtypes) == 2 && !hasvarargtype(argtypes)) || return false
+    arg1, arg2 = argtypes[1], argtypes[2]
+    isa(arg2, Const) || return false
+    T = typeof(arg2.val)
+    if !(isprimitivetype(T) && hasintersect(widenconst(arg1), T))
+        return true # must throw and noub
+    end
+    return div_nothrow(f, arg1, arg2)
+end
+
 function _is_effect_free_infer(f::IntrinsicFunction)
      return !(f === Intrinsics.pointerset ||
               f === Intrinsics.atomic_pointerref ||
@@ -3814,7 +3832,8 @@ function intrinsic_effects(f::IntrinsicFunction, argtypes::Vector{Any})
     end
     nothrow = intrinsic_nothrow(f, argtypes)
     inaccessiblememonly = is_effect_free && !(f === Intrinsics.pointerref) ? ALWAYS_TRUE : ALWAYS_FALSE
-    return Effects(EFFECTS_TOTAL; consistent, effect_free, nothrow, inaccessiblememonly)
+    noub = intrinsic_noub(f, argtypes) ? ALWAYS_TRUE : ALWAYS_FALSE
+    return Effects(EFFECTS_TOTAL; consistent, effect_free, nothrow, inaccessiblememonly, noub)
 end
 
 # TODO: this function is a very buggy and poor model of the return_type function

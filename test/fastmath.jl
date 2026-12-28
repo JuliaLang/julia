@@ -347,6 +347,19 @@ end
     end
 end
 
+# `rem` by zero must not reach the unchecked integer division (issue #56057)
+@testset "rem by zero" begin
+    rem_fast_zero(x, y) = try
+        @fastmath rem(x, y)
+    catch
+        nothing
+    end
+    for T in (Float16, Float32, Float64), x in (T(5), T(-5), T(0)), y in (T(0), T(-0.0))
+        @test rem_fast_zero(x, y) === T(NaN)
+        @test @eval((() -> @fastmath rem($x, $y))()) === T(NaN) # with constant arguments
+    end
+end
+
 @testset "non-numeric fallbacks" begin
     @test (@fastmath :(:sin)) == :(:sin)
     @test (@fastmath "a" * "b") == "ab"

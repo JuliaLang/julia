@@ -329,6 +329,8 @@ sincos_fast(v) = (sin_fast(v), cos_fast(v))
 
 
 function rem_fast(x::T, y::T) where {T<:FloatTypes}
+    Base.@assume_effects :noub # `rem_internal` is only reached with `y != 0`
+    iszero(y) && return T(NaN)
     return @fastmath copysign(Base.rem_internal(abs(x), abs(y)), x)
 end
 

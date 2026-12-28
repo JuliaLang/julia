@@ -1832,6 +1832,41 @@ end |> !Compiler.is_nothrow
     return Core.Intrinsics.uitofp(Int64, x)
 end |> !Compiler.is_nothrow
 
+# The unchecked divisions have undefined behavior for a zero divisor, and the signed ones also
+# for `typemin(T) ÷ -1` (https://github.com/JuliaLang/julia/issues/56057)
+unchecked_sdiv(x, y) = Core.Intrinsics.sdiv_int(x, y)
+unchecked_udiv(x, y) = Core.Intrinsics.udiv_int(x, y)
+unchecked_srem(x, y) = Core.Intrinsics.srem_int(x, y)
+unchecked_urem(x, y) = Core.Intrinsics.urem_int(x, y)
+for f in (unchecked_sdiv, unchecked_udiv, unchecked_srem, unchecked_urem)
+    @test !Compiler.is_noub(Base.infer_effects(f, (Int, Int)))
+    @test !Compiler.is_noub(Base.infer_effects(x -> f(x, 0), (Int,)))
+    @test Compiler.is_foldable_nothrow(Base.infer_effects(x -> f(x, 3), (Int,)))
+    # inference must not run the undefined division, nor take it for one that throws
+    @test Base.infer_return_type(() -> f(1, 0), ()) === Int
+    @test fully_eliminated(() -> f(7, 3), (); retval=f(7, 3))
+end
+for f in (unchecked_sdiv, unchecked_srem)
+    @test !Compiler.is_noub(Base.infer_effects(x -> f(x, -1), (Int,)))
+    @test !Compiler.is_noub(Base.infer_effects(() -> f(typemin(Int), -1), ()))
+    @test Base.infer_return_type(() -> f(typemin(Int), -1), ()) === Int
+    @test fully_eliminated(() -> f(7, -1), (); retval=f(7, -1))
+end
+for f in (unchecked_udiv, unchecked_urem)
+    @test Compiler.is_noub(Base.infer_effects(x -> f(x, -1), (Int,)))
+end
+let argtypes = Any[Int, Core.Const(-1)]
+    @test !Compiler.intrinsic_nothrow(Core.Intrinsics.checked_sdiv_int, argtypes)
+    @test Compiler.intrinsic_nothrow(Core.Intrinsics.checked_srem_int, argtypes)
+end
+# these check the divisor before they use an unchecked division
+for f in (fld, cld), T in (Int8, Int32, Int64)
+    @test Compiler.is_foldable(Base.infer_effects(f, (T, T)))
+end
+for f in (rem, mod, Base.FastMath.rem_fast), T in (Float16, Float32, Float64)
+    @test Compiler.is_foldable(Base.infer_effects(f, (T, T)))
+end
+
 # effects modeling for pointer-related intrinsics
 let effects = Base.infer_effects(Core.Intrinsics.pointerref, Tuple{Vararg{Any}})
     @test !Compiler.is_consistent(effects)
