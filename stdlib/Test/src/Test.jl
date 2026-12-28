@@ -387,6 +387,9 @@ struct Threw <: ExecutionResult
     source::LineNumberNode
 end
 
+# For the `x` of a failed `x isa T`, whose value alone often doesn't show why it failed
+quoted_with_type(x) = Expr(:(::), quoted(x), typeof(x))
+
 function eval_test_comparison(comparison::Expr, ops::Vector{Any}, source::LineNumberNode, negate::Bool=false)
     comparison.head === :comparison || throw(ArgumentError("$comparison is not a comparison expression"))
     comparison_args = comparison.args
@@ -402,8 +405,11 @@ function eval_test_comparison(comparison::Expr, ops::Vector{Any}, source::LineNu
         end
     end
 
+    failed = res === negate
     for i = 1:2:n
-        comparison_args[i] = quoted(comparison_args[i])
+        arg = comparison_args[i]
+        show_type = failed && i < n && comparison_args[i+1] === isa
+        comparison_args[i] = show_type ? quoted_with_type(arg) : quoted(arg)
     end
     for i = 2:2:n
         comparison_args[i] = ops[i]
@@ -426,6 +432,9 @@ function eval_test_function(func, args, kwargs, quoted_func::Union{Expr,Symbol},
     # the arguments evaluated
     kw_suffix = ""
     quoted_args = mapany(quoted, args)
+    if func === isa && res === negate
+        quoted_args[1] = quoted_with_type(args[1])
+    end
     if quoted_func === :≈ && !res
         kw_suffix = " ($(join(["$k=$v" for (k, v) in kwargs], ", ")))"
     elseif !isempty(kwargs)
