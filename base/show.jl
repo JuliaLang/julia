@@ -403,6 +403,7 @@ IOContext(io::IO, context::IO) = IOContext(io, ioproperties(context))
 
 """
     IOContext(io::IO, KV::Pair...)
+    IOContext(io::IO, KVs::Tuple{Vararg{Pair}})
 
 Create an `IOContext` that wraps a given stream, adding the specified `key=>value` pairs to
 the properties of that stream (note that `io` can itself be an `IOContext`).
@@ -435,6 +436,9 @@ The following properties are in common use:
 
 !!! compat "Julia 1.14"
     The `:hexunsigned` option requires Julia 1.14 or later.
+
+!!! compat "Julia 1.15"
+    Passing the pairs as a tuple requires Julia 1.15 or later.
 
 # Examples
 
@@ -476,6 +480,7 @@ short
 ```
 """
 IOContext(io::IO, KV::Pair, KVs::Pair...) = IOContext(IOContext(io, KV), KVs...)
+IOContext(io::IO, KVs::Tuple{Vararg{Pair}}) = IOContext(io, KVs...)
 
 show(io::IO, ctx::IOContext) = (print(io, "IOContext("); show(io, ctx.io); print(io, ")"))
 

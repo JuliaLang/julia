@@ -26,6 +26,10 @@ const IRShow = Base.Compiler.IRShow
     @test ioc.dict == Base.ImmutableDict(Base.ImmutableDict{Symbol, Any}(:x, 1),
                                          :y => 2)
     @test Base.ImmutableDict((key => ioc[key] for key in keys(ioc))...) == ioc.dict
+    # a tuple of pairs is the same as the pairs themselves
+    @test IOContext(io, (:x => 1, :y => 2)) === IOContext(io, :x => 1, :y => 2)
+    @test IOContext(ioc, (:x => 3,)) === IOContext(ioc, :x => 3)
+    @test IOContext(ioc, ()) === ioc
     @test keys(IOBuffer()) isa Base.KeySet
     @test length(keys(IOBuffer())) == 0
 end
@@ -2772,6 +2776,8 @@ end
     @test repr("image/png", UInt8[2,3,4,7]) == UInt8[2,3,4,7]
     @test repr("text/plain", 3.141592653589793) == "3.141592653589793"
     @test repr("text/plain", 3.141592653589793, context=:compact=>true) == "3.14159"
+    @test repr("text/plain", (3.141592653589793, 0x0f), context=(:compact=>true, :hexunsigned=>false)) ==
+        "(3.14159, UInt8(15))"
     @test repr("text/plain", context=:compact=>true) == "\"text/plain\""
     @test repr(MIME("text/plain"), context=:compact=>true) == "MIME type text/plain"
 end

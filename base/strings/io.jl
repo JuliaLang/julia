@@ -103,9 +103,7 @@ julia> sprint(showerror, BoundsError([1], 100))
 """
 function sprint(f::Function, args...; context=nothing, sizehint::Integer=0)
     s = IOBuffer(sizehint=sizehint)
-    if context isa Tuple
-        f(IOContext(s, context...), args...)
-    elseif context !== nothing
+    if context !== nothing
         f(IOContext(s, context), args...)
     else
         f(s, args...)

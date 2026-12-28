@@ -124,6 +124,9 @@ New library features
   once and shares it between both streams, as in ``` `cmd >x 2>&1` ```. Before, the streams
   could overwrite each other's output, and a not-yet-open `PipeEndpoint` received only one of them.
 * `Base.enumerate(itr; from=1)` now accepts an optional starting point `from` for the enumeration.
+* `IOContext(io, pairs)` accepts a tuple of `:key => value` pairs, and so does the `context` keyword
+  argument of `repr(mime, x)`, `Base64.base64encode` and `Base64.stringmime`, as that of `sprint` and
+  `repr(x)` already did ([#58461]).
 
 * In a command literal, a redirection to `/dev/null` now means `devnull` on every system,
   including Windows, so that, for example, ``` `cmd 2>/dev/null` ``` is portable.

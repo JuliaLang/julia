@@ -164,9 +164,9 @@ returned for MIME types with textual representations (such as `"text/html"` or
 `Vector{UInt8}`. (The function `istextmime(mime)` returns whether or not Julia
 treats a given `mime` type as text.)
 
-The optional keyword argument `context` can be set to `:key=>value` pair
-or an `IO` or [`IOContext`](@ref) object whose attributes are used for the I/O
-stream passed to `show`.
+The optional keyword argument `context` can be set to a `:key=>value` pair, a
+tuple of `:key=>value` pairs, or an `IO` or [`IOContext`](@ref) object whose
+attributes are used for the I/O stream passed to `show`.
 
 As a special case, if `x` is an `AbstractString` (for textual MIME types) or a
 `Vector{UInt8}` (for binary MIME types), the `repr` function assumes that
@@ -178,6 +178,9 @@ In particular, `repr("text/plain", x)` is typically a "pretty-printed" version
 of `x` designed for human consumption.  See also [`repr(x)`](@ref) to instead
 return a string corresponding to [`show(x)`](@ref) that may be closer to how
 the value of `x` would be entered in Julia.
+
+!!! compat "Julia 1.15"
+    Passing a tuple to keyword `context` requires Julia 1.15 or later.
 
 # Examples
 ```jldoctest
