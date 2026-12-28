@@ -173,11 +173,14 @@ struct Fail <: Result
             string(orig_expr),
             data === nothing ? nothing : string(data),
             string(isa(data, Type) ? typeof(value) : value),
-            context,
+            with_testset_context(context),
             source,
             message_only,
             backtrace)
     end
+
+    # Internal constructor for replacing the context while keeping the rest (used by ContextTestSet)
+    Fail(t::Fail, context::Union{Nothing, String}) = new(t.test_type, t.orig_expr, t.data, t.value, context, t.source, t.message_only, t.backtrace)
 end
 
 # Deprecated fallback constructor without `context` argument (added in Julia 1.9). Remove in Julia 2.0.
@@ -281,7 +284,7 @@ struct Error <: Result
             string(orig_expr),
             value,
             bt_str,
-            context,
+            with_testset_context(context),
             source)
     end
 
@@ -1485,7 +1488,11 @@ struct ContextTestSet <: AbstractTestSet
     parent_ts::AbstractTestSet
     context_name::Union{Symbol, Expr}
     context::Any
+    outer_context::Union{Nothing, ContextTestSet}
 end
+
+ContextTestSet(parent_ts::AbstractTestSet, name::Union{Symbol, Expr}, @nospecialize(context)) =
+    ContextTestSet(parent_ts, name, context, nothing)
 
 function ContextTestSet(name::Union{Symbol, Expr}, @nospecialize(context))
     if (name isa Expr) && (name.head != :tuple)
@@ -1493,15 +1500,32 @@ function ContextTestSet(name::Union{Symbol, Expr}, @nospecialize(context))
     end
     return ContextTestSet(get_testset(), name, context)
 end
+
+unwrap_testset(ts::AbstractTestSet) = ts
+unwrap_testset(ts::ContextTestSet) = unwrap_testset(ts.parent_ts)
+
+function append_context(context, c::ContextTestSet)
+    ctx = string(c.context_name, " = ", c.context)
+    return context === nothing ? ctx : string(context, "\n              ", ctx)
+end
+
+# Attach the active context when a result is created so that it also reaches
+# results recorded inside nested test sets.
+function with_testset_context(context)
+    c = TESTSET_CONTEXT[]
+    while c !== nothing
+        context = append_context(context, c)
+        c = c.outer_context
+    end
+    return context
+end
+
 record(c::ContextTestSet, t) = record(c.parent_ts, t)
 function record(c::ContextTestSet, t::Fail)
-    context = string(c.context_name, " = ", c.context)
-    context = t.context === nothing ? context : string(t.context, "\n              ", context)
-    record(c.parent_ts, Fail(t.test_type, t.orig_expr, t.data, t.value, context, t.source, t.message_only))
+    record(c.parent_ts, Fail(t, append_context(t.context, c)))
 end
 function record(c::ContextTestSet, t::Error)
-    context = string(c.context_name, " = ", c.context)
-    context = t.context === nothing ? context : string(t.context, "\n              ", context)
+    context = append_context(t.context, c)
     # Create a new Error with the same data but updated context using internal constructor
     new_error = Error(t.test_type, t.orig_expr, t.value, t.backtrace, context, t.source)
     record(c.parent_ts, new_error)
@@ -2420,6 +2444,7 @@ end
 
 const CURRENT_TESTSET = ScopedValue{AbstractTestSet}(FallbackTestSet())
 const TESTSET_DEPTH = ScopedValue{Int}(0)
+const TESTSET_CONTEXT = ScopedValue{Union{Nothing, ContextTestSet}}(nothing)
 const TESTSET_PRINT_ENABLE = ScopedValue{Bool}(true)
 const TEST_RECORD_PASSES = LazyScopedValue{Bool}(OncePerProcess{Bool}() do
     return Base.get_bool_env("JULIA_TEST_RECORD_PASSES", false; throw=true)
@@ -2430,11 +2455,18 @@ end)
 
 macro with_testset(ts, expr)
     quote
-        print_testset_verbose(:enter, $(esc(ts)))
+        local testset = $(esc(ts))
+        local is_context = testset isa ContextTestSet
+        print_testset_verbose(:enter, testset)
         try
-            @with(CURRENT_TESTSET => $(esc(ts)), TESTSET_DEPTH => get_testset_depth() + 1, $(esc(expr)))
+            @with(CURRENT_TESTSET => is_context ? unwrap_testset(testset) : testset,
+                  TESTSET_DEPTH => is_context ? get_testset_depth() : get_testset_depth() + 1,
+                  TESTSET_CONTEXT => is_context ?
+                      ContextTestSet(testset.parent_ts, testset.context_name, testset.context, TESTSET_CONTEXT[]) :
+                      TESTSET_CONTEXT[],
+                  $(esc(expr)))
         finally
-            print_testset_verbose(:exit, $(esc(ts)))
+            print_testset_verbose(:exit, testset)
         end
     end
 end
