@@ -2417,8 +2417,11 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
         show_generator(io, ex, indent, quote_level)
         print(io, ')')
 
-    elseif head === :filter && nargs == 2
-        show_unquoted(io, args[2], indent, 0, quote_level)
+    elseif head === :filter && nargs >= 2
+        for i = 2:nargs
+            i > 2 && print(io, ", ")
+            show_unquoted(io, args[i], indent, 0, quote_level)
+        end
         print(io, " if ")
         show_unquoted(io, args[1], indent, 0, quote_level)
 
