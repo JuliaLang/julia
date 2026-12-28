@@ -63,7 +63,9 @@ end
         lines = split(String(take!(buf)), '\n'; keepempty=false)
         @test lines[1] == "search: 'mutable struct'"
         @test lines[2] == "Couldn't find 'mutable s'"
-        @test occursin(r"^Perhaps you meant \S+$", lines[3])
+        eval(REPL.helpmode(io, "prinln"))
+        lines = split(String(take!(buf)), '\n'; keepempty=false)
+        @test occursin(r"^Perhaps you meant \S+$", lines[end])
     end
 end
 
@@ -486,6 +488,13 @@ dango() = "🍡"
     # Prioritize exported/local names if they exactly match
     lines = helplines("dango")
     @test startswith(lines[1], "search: dango TestSuggestPublic.dango dingo")
+end
+@testset "only similar names are suggested" begin
+    candidates = map(REPL.AccessibleBinding, [:pointer, :print, :println, :findmax])
+    @test string.(REPL.levsort("prinnln", candidates)) == ["println", "print"]
+    @test string.(REPL.levsort("prinnln", candidates[2:3])) == ["println", "print"]
+    @test isempty(REPL.levsort("zzqqzzqqxxjj", candidates))
+    @test helplines("zzqqzzqqxxjj") == ["search:", "Couldn't find zzqqzzqqxxjj"]
 end
 
 module TestSuggestUnresolved
