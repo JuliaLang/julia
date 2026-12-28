@@ -51,6 +51,34 @@ for (T, order) in ((MemoryRef{Int}, :not_atomic), (MemoryRef{Union{Int,Nothing}}
 end
 @test UndefRefError <: Base.infer_exception_type(m -> m[1], (AtomicMemory{Union{Int,Nothing}},))
 
+# these builtins check the memory order also if the bounds check is disabled
+for T in (Memory{Int}, AtomicMemory{Int}),
+    order in (:not_atomic, :unordered, :monotonic, :acquire, :release, :acquire_release, :sequentially_consistent, :other),
+    (f, args) in ((Core.memoryrefget, ()), (Core.const_memoryrefget, ()), (Core.memoryref_isassigned, ()),
+                  (Core.memoryrefunset!, ()), (Core.memoryrefset!, (1,)))
+    ref = memoryref(T(undef, 1))
+    nothrow = try
+        Base.inferencebarrier(f)(ref, args..., order, false)
+        true
+    catch err
+        err isa ConcurrencyViolationError || rethrow()
+        false
+    end
+    argtypes = Any[typeof(ref), map(Core.Const, args)..., Core.Const(order), Core.Const(false)]
+    @test Compiler.builtin_nothrow(Compiler.fallback_lattice, f, argtypes, Any) === nothrow
+end
+@test !Compiler.builtin_nothrow(Compiler.fallback_lattice, Core.memoryrefget,
+    Any[MemoryRef{Int}, Symbol, Core.Const(false)], Any)
+@test !Compiler.builtin_nothrow(Compiler.fallback_lattice, Core.memoryrefget,
+    Any[GenericMemoryRef{<:Any,Int}, Core.Const(:not_atomic), Core.Const(false)], Any)
+memoryset_wrong_order(ref) = try
+    Core.memoryrefset!(ref, 1, :monotonic, false)
+    nothing
+catch err
+    typeof(err)
+end
+@test memoryset_wrong_order(memoryref(Memory{Int}(undef, 1))) === ConcurrencyViolationError
+
 # Test that effect modeling for return_type doesn't incorrectly pick
 # up the effects of the function being analyzed
 f_throws() = error()

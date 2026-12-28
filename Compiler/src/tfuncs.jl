@@ -3037,6 +3037,7 @@ function memoryrefop_builtin_common_nothrow(𝕃::AbstractLattice, argtypes::Vec
     boundscheck = argtypes[3 + ismemoryset]
     memtype = widenconst(argtypes[1])
     memoryref_builtin_common_typecheck(𝕃, boundscheck, memtype, order) || return false
+    memoryref_order_nothrow(memtype, order, #=storing=#ismemoryset || f === memoryrefunset!) || return false
     if ismemoryset
         # Additionally check element type compatibility
         memoryset_typecheck(𝕃, memtype, argtypes[2]) || return false
@@ -3079,6 +3080,18 @@ end
 @nospecs function memoryref_builtin_common_typecheck(𝕃::AbstractLattice, boundscheck, memtype, order)
     ⊑ = partialorder(𝕃)
     return boundscheck ⊑ Bool && memtype ⊑ GenericMemoryRef && order ⊑ Symbol
+end
+
+# The order has to fit the memory, also if the bounds check is disabled.
+@nospecs function memoryref_order_nothrow(memtype, order, storing::Bool)
+    isa(order, Const) || return false
+    order = get_atomic_order(order.val::Symbol, #=loading=#!storing, storing)
+    if memtype <: GenericMemoryRef{:not_atomic}
+        return order === MEMORY_ORDER_NOTATOMIC
+    elseif memtype <: GenericMemoryRef{:atomic}
+        return order !== MEMORY_ORDER_NOTATOMIC && order !== MEMORY_ORDER_INVALID
+    end
+    return false
 end
 
 function memorynew_nothrow(argtypes::Vector{Any})
