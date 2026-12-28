@@ -669,6 +669,24 @@ let # lifting `isdefined` through Core.ifelse
     @test count(iscall((src, isdefined)), src.code) == 0
 end
 
+# in a loop, the comparison can compare its own last result
+for (init, compare) in (
+        (1, :(z isa Int)),
+        (nothing, :(z === nothing)),
+        (Some(1), :(isdefined(z, :value))),
+        (1, :(Core.ifelse(n > 3, 1, z isa Int))))
+    f = @eval function (n::Int)
+        z = $init
+        for _ in 1:n
+            z = $compare
+        end
+        return z
+    end
+    ir = first(only(Base.code_ircode(f, (Int,))))
+    ir.argtypes[1] = Tuple{}
+    @test map(Core.OpaqueClosure(ir), 0:3) == [init, true, false, false]
+end
+
 mutable struct Foo30594; x::Float64; end
 Base.copy(x::Foo30594) = Foo30594(x.x)
 function add!(p::Foo30594, off::Foo30594)
