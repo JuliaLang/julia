@@ -2651,6 +2651,33 @@ module M54082 end
     end
 end
 
+# Issue #52683: `@test_throws` with an exception value that has undefined fields
+struct Err52683 <: Exception
+    a
+    b
+    Err52683() = new()
+    Err52683(a) = new(a)
+    Err52683(a, b) = new(a, b)
+end
+@testset "@test_throws with undefined fields" begin
+    @test_throws BoundsError() throw(BoundsError())
+    @test_throws BoundsError([1]) throw(BoundsError([1]))
+    @test_throws Err52683() throw(Err52683())
+    @test_throws Err52683(1) throw(Err52683(1))
+    # An undefined field matches only an undefined field, and the defined ones have to be equal.
+    let results = @testset NoThrowTestSet begin
+            @test_throws BoundsError() [1][2]
+            @test_throws BoundsError([1], 2) throw(BoundsError())
+            @test_throws Err52683(1) throw(Err52683(2))
+            @test_throws Err52683(1) throw(Err52683(1, 2))
+            @test_throws Err52683(1, 2) throw(Err52683(1))
+            @test_throws UndefVarError(:var, Main) throw(UndefVarError(:var))
+        end
+        @test length(results) == 6
+        @test all(r -> r isa Test.Fail, results)
+    end
+end
+
 @testset "Set RNG of testset" begin
     rng1 = Xoshiro(0x2e026445595ed28e, 0x07bb81ac4c54926d, 0x83d7d70843e8bad6, 0xdbef927d150af80b, 0xdbf91ddf2534f850)
     rng2 = Xoshiro(0xc380f460355639ee, 0xb39bc754b7d63bbf, 0x1551dbcfb5ed5668, 0x71ab5a18fec21a25, 0x649d0c1be1ca5436)
