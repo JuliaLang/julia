@@ -424,6 +424,16 @@ struct Cfg61876{O<:Integer, T} <: AbstractCfg61876{O} end
 @test typejoin(Cfg61876{<:Integer, Tuple{Int,Int}}, Cfg61876{Int, Tuple{Int}}) === Cfg61876
 @test typejoin(Cfg61876{<:Integer, Int}, AbstractCfg61876{Int}) === AbstractCfg61876
 
+# the arguments may bind the same TypeVar, here because one of them contains the other
+let A = Tuple{Tuple{R, R} where R<:V, V} where V, B = Tuple{A, Int}, x = ((1, 2), 3)
+    @test typejoin(A, B) === typejoin(B, A) === Tuple{Tuple{Any, Any}, Any}
+    @test x isa A
+    @test vcat(A[x], B[(x, 4)]) == [x, (x, 4)]
+end
+let A = Tuple{V, Tuple{R, R} where R<:V} where V # overflowed the stack
+    @test typejoin(A, Tuple{Int, A}) === typejoin(Tuple{Int, A}, A) === Tuple{Any, Tuple{Any, Any}}
+end
+
 # issue #26321
 struct T26321{N,S<:NTuple{N}}
     t::S

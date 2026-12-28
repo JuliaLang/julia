@@ -2353,16 +2353,18 @@ static jl_value_t *subtype_unionall_envout_value(jl_value_t *t, jl_unionall_t *u
     return wrap_tvar_env(*new_tvar, 0);
 }
 
-// Whether `t` may contain `v` as a free input typevar, which is not in `e->vars`
-// and so is invisible to `unalias_unionall`. Closed inputs have no such
-// occurrences; that is only computed once a non-trivial `t` is seen.
+// Whether binding `v` to compare its UnionAll with `t` may capture a free input typevar,
+// which is not in `e->vars` and so is invisible to `unalias_unionall`. It can occur in
+// `t`, but also in the bounds of the variables in `e->vars`, so look for it in the inputs.
+// Closed inputs have no such occurrences; that is only computed if it matters.
 static int may_capture_free_var(jl_value_t *t, jl_tvar_t *v, jl_stenv_t *e) JL_NOTSAFEPOINT
 {
-    if (jl_is_datatype(t) && !((jl_datatype_t*)t)->hasfreetypevars)
+    if (e->vars == NULL && jl_is_known_closed(t))
         return 0;
     if (e->closed_inputs < 0)
         e->closed_inputs = !jl_has_free_typevars(e->inputs[0]) && !jl_has_free_typevars(e->inputs[1]);
-    return !e->closed_inputs && jl_has_typevar(t, v);
+    return !e->closed_inputs &&
+        (jl_has_typevar(e->inputs[0], v) || jl_has_typevar(e->inputs[1], v));
 }
 
 // Replace `var` in the bound `t` by `*val`. If that makes an invalid type, `*val` becomes a new variable.
@@ -4166,7 +4168,7 @@ static int forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl
     return sub;
 }
 
-static void init_stenv(jl_stenv_t *e, jl_value_t **env, int envsz)
+static void init_stenv(jl_stenv_t *e, jl_value_t *x, jl_value_t *y, jl_value_t **env, int envsz)
 {
     e->vars = NULL;
     e->envsz = envsz;
@@ -4187,8 +4189,9 @@ static void init_stenv(jl_stenv_t *e, jl_value_t **env, int envsz)
     e->optional = 0;
     e->ignore_lb_required = 0;
     e->open_depth = 0;
-    e->closed_inputs = 0;
-    e->inputs[0] = e->inputs[1] = NULL;
+    e->closed_inputs = -1;
+    e->inputs[0] = x;
+    e->inputs[1] = y;
     e->intersecting = NULL;
     e->gave_up = 0;
     e->cchecks = NULL;
@@ -4659,10 +4662,7 @@ JL_DLLEXPORT int jl_subtype_env(jl_value_t *x, jl_value_t *y, jl_value_t **env, 
     else {
         obvious_subtype = 3;
     }
-    init_stenv(&e, env, envsz);
-    e.closed_inputs = -1;
-    e.inputs[0] = x;
-    e.inputs[1] = y;
+    init_stenv(&e, x, y, env, envsz);
     int subtype = forall_exists_subtype(x, y, &e, PARAM_NONE);
     free_stenv(&e);
     assert(obvious_subtype == 3 || obvious_subtype == subtype || jl_has_free_typevars(x) || jl_has_free_typevars(y));
@@ -4676,7 +4676,7 @@ JL_DLLEXPORT int jl_subtype_env(jl_value_t *x, jl_value_t *y, jl_value_t **env, 
 static int subtype_in_env(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAFEPOINT
 {
     jl_stenv_t e2;
-    init_stenv(&e2, NULL, 0);
+    init_stenv(&e2, x, y, NULL, 0);
     e2.vars = e->vars;
     e2.intersection = e->intersection;
     e2.invdepth = e->invdepth;
@@ -4761,7 +4761,7 @@ JL_DLLEXPORT int jl_types_equal(jl_value_t *a, jl_value_t *b)
     if (subtype_ab != 3 || subtype_ba != 0)
 #endif
     {
-        init_stenv(&e, NULL, 0);
+        init_stenv(&e, a, b, NULL, 0);
         int subtype = forall_exists_subtype(a, b, &e, PARAM_NONE);
         free_stenv(&e);
         assert(subtype_ab == 3 || subtype_ab == subtype || jl_has_free_typevars(a) || jl_has_free_typevars(b));
@@ -4780,7 +4780,7 @@ JL_DLLEXPORT int jl_types_equal(jl_value_t *a, jl_value_t *b)
     if (subtype_ba != 3 || subtype_ab != 0)
 #endif
     {
-        init_stenv(&e, NULL, 0);
+        init_stenv(&e, b, a, NULL, 0);
         int subtype = forall_exists_subtype(b, a, &e, PARAM_NONE);
         free_stenv(&e);
         assert(subtype_ba == 3 || subtype_ba == subtype || jl_has_free_typevars(a) || jl_has_free_typevars(b));
@@ -7420,11 +7420,8 @@ static jl_value_t *intersect_types(jl_value_t *x, jl_value_t *y, int emptiness_o
         else
             return jl_bottom_type;
     }
-    init_stenv(&e, NULL, 0);
+    init_stenv(&e, x, y, NULL, 0);
     e.intersection = 1;
-    e.closed_inputs = -1;
-    e.inputs[0] = x;
-    e.inputs[1] = y;
     jl_value_t *ans = intersect_all(x, y, &e, emptiness_only);
     free_stenv(&e);
     return ans;
@@ -7735,11 +7732,8 @@ jl_value_t *jl_type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t *
         if (jl_is_dispatch_tupletype(a) || jl_is_dispatch_tupletype(b))
             goto bot;
         jl_stenv_t e;
-        init_stenv(&e, NULL, 0);
+        init_stenv(&e, a, b, NULL, 0);
         e.intersection = 1;
-        e.closed_inputs = -1;
-        e.inputs[0] = a;
-        e.inputs[1] = b;
         e.envout = env;
         if (szb)
             memset(env, 0, szb*sizeof(void*));
@@ -8217,7 +8211,7 @@ static int eq_msp(jl_value_t *a, jl_value_t *b, jl_typeenv_t *env) JL_CANSAFEPOI
     if (subtype_ab != 3 || subtype_ba != 0)
 #endif
     {
-        init_stenv(&e, NULL, 0);
+        init_stenv(&e, a, b, NULL, 0);
         int subtype = forall_exists_subtype(a, b, &e, PARAM_NONE);
         assert(subtype_ab == 3 || subtype_ab == subtype || jl_has_free_typevars(a) || jl_has_free_typevars(b));
 #ifndef NDEBUG
@@ -8237,7 +8231,7 @@ static int eq_msp(jl_value_t *a, jl_value_t *b, jl_typeenv_t *env) JL_CANSAFEPOI
     if (subtype_ba != 3 || subtype_ab != 0)
 #endif
     {
-        init_stenv(&e, NULL, 0);
+        init_stenv(&e, b, a, NULL, 0);
         int subtype = forall_exists_subtype(b, a, &e, PARAM_NONE);
         assert(subtype_ba == 3 || subtype_ba == subtype || jl_has_free_typevars(a) || jl_has_free_typevars(b));
 #ifndef NDEBUG
@@ -8280,10 +8274,7 @@ static int sub_msp(jl_value_t *x, jl_value_t *y, jl_typeenv_t *env) JL_CANSAFEPO
             y = jl_type_unionall(env->var, y);
         env = env->prev;
     }
-    init_stenv(&e, NULL, 0);
-    e.closed_inputs = -1;
-    e.inputs[0] = x;
-    e.inputs[1] = y;
+    init_stenv(&e, x, y, NULL, 0);
     int subtype = forall_exists_subtype(x, y, &e, PARAM_NONE);
     assert(obvious_sub == 3 || obvious_sub == subtype || jl_has_free_typevars(x) || jl_has_free_typevars(y));
 #ifndef NDEBUG
