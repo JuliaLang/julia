@@ -3827,20 +3827,28 @@
 
 ;; compute set of non-global variables referenced in a lambda but not bound by it
 (define (free-vars- e tab)
+  (define (free-vars-in-lambda lam sp)
+    (let ((bound (table)))
+      (for-each (lambda (b) (put! bound b #t)) sp)
+      (for-each (lambda (b) (put! bound b #t)) (lambda-all-vars lam))
+      (for-each (lambda (v) (if (not (has? bound v)) (put! tab v #t)))
+                (free-vars (lam:body lam))))
+    tab)
   (cond ((or (eq? e UNUSED) (underscore-symbol? e)) tab)
         ((symbol? e) (put! tab e #t))
         ((and (pair? e) (memq (car e) '(global globalref))) tab)
         ((and (pair? e) (memq (car e) '(symbolicblock break))) ;; skip the label
          (if (length> e 2) (free-vars- (caddr e) tab) tab))
-        ((and (pair? e) (eq? (car e) 'with-static-parameters)) (free-vars- (cadr e) tab))
         ((or (atom? e) (quoted? e)) tab)
         ((memq (car e) '(symboliclabel symbolicgoto)) tab)
         ((eq? (car e) 'lambda)
-         (let ((bound (table)))
-           (for-each (lambda (b) (put! bound b #t)) (lambda-all-vars e))
-           (for-each (lambda (v) (if (not (has? bound v)) (put! tab v #t)))
-                     (free-vars (lam:body e))))
-         tab)
+         (free-vars-in-lambda e '()))
+        ((eq? (car e) 'with-static-parameters)
+         (free-vars-in-lambda (cadr e) (cddr e)))
+        ((and (eq? (car e) 'method) (length> e 2))
+         (free-vars- (cadr e) tab)
+         (free-vars- (caddr e) tab)
+         (free-vars-in-lambda (cadddr e) (method-expr-static-parameters e)))
         (else
          (for-each (lambda (x) (free-vars- x tab))
                    (cdr e))
@@ -3912,6 +3920,35 @@
         ((not (or (quoted? e) (memq (car e) '(lambda module toplevel))))
          (for-each (lambda (x) (apply-nospecialize-metas! x vi)) (cdr e)))))
 
+;; rename free variables of `e`, which `resolve-scopes` has processed, but not `analyze-vars`
+(define (rename-free-vars e renames)
+  (define (rename x) (rename-free-vars x renames))
+  (define (rename-in-lambda lam sp)
+    (let ((bound (append sp (lambda-all-vars lam))))
+      `(lambda ,(lam:args lam) ,(lam:vinfo lam)
+               ,(rename-free-vars (lam:body lam)
+                                  (filter (lambda (r) (not (memq (car r) bound))) renames)))))
+  (cond ((null? renames) e)
+        ((symbol? e)     (lookup e renames e))
+        ((atom? e)       e)
+        ((nospecialize-meta? e)
+         `(meta ,(cadr e) ,@(map rename (cddr e))))
+        ((memq (car e) '(break symbolicblock)) ;; (cadr e) is a label
+         `(,(car e) ,(cadr e) ,@(map rename (cddr e))))
+        ((or (quoted? e)
+             (memq (car e) '(global module toplevel toplevel-only symbolicgoto symboliclabel)))
+         e)
+        ((eq? (car e) 'lambda)
+         (rename-in-lambda e '()))
+        ((eq? (car e) 'with-static-parameters)
+         `(with-static-parameters ,(rename-in-lambda (cadr e) (cddr e)) ,@(cddr e)))
+        ((and (eq? (car e) 'method) (length> e 2))
+         `(method ,(rename (cadr e))
+                  ,(rename (caddr e))
+                  ,(rename-in-lambda (cadddr e) (method-expr-static-parameters e))))
+        (else
+         (cons (car e) (map rename (cdr e))))))
+
 ;; env:      list of vinfo (should not include globals)
 ;; captvars: list of vinfo
 ;; sp:       list of symbol
@@ -3922,14 +3959,25 @@
   (let* ((args (lam:args e))
          (locl (lam:vinfo e))
          (allv (nconc (map arg-name args) locl))
-         (fv   (diff (free-vars (lam:body e)) allv))
+         (fv   (diff (free-vars (lam:body e)) (append allv new-sp)))
          (types (declared-types fv tab))
+         ;; add variables referenced in declared types for free vars
+         (dv   (delete-duplicates (apply append (map free-vars types))))
+         ;; closure conversion copies these types into this lambda, where they must not
+         ;; refer to its own variables of the same name, so rename those
+         (renames (map (lambda (v) (cons v (named-gensy v)))
+                       (intersect (append allv new-sp) dv)))
+         (rename  (lambda (x) (rename-free-vars x renames)))
+         (args    (map rename args))
+         (locl    (map rename locl))
+         (allv    (map rename allv))
+         (new-sp  (map rename new-sp))
+         (body    (rename (lam:body e)))
          ;; variables that are local to declared types for free vars
          (tlocl (diff (delete-duplicates
                        (map cadr (find-in-lambda '(local local-def) `(block ,@types))))
                       (append allv fv)))
-         ;; add other variables referenced in declared types for free vars
-         (fv   (append (diff (apply append (map free-vars types)) (append tlocl fv)) fv))
+         (fv   (append (diff dv (append tlocl fv)) fv))
          (sig-fv (if methsig (free-vars methsig) '()))
          ;; make var-info records for vars introduced by this lambda
          (vi   (nconc
@@ -3937,37 +3985,37 @@
                      args)
                 (map make-var-info locl)
                 (map (lambda (v) (get tab v #f)) tlocl)))
-         (capt-sp (filter (lambda (v) (or (and (memq v fv) (not (memq v new-sp)))
-                                          (memq v sig-fv)))
+         (capt-sp (filter (lambda (v) (or (memq v fv) (memq v sig-fv)))
                           sp))
          ;; captured vars: vars from the environment that occur
          ;; in our set of free variables (fv).
-         (cv    (append (filter (lambda (v) (and (memq (vinfo:name v) fv)
-                                                 (not (memq (vinfo:name v) new-sp))))
+         (cv    (append (filter (lambda (v) (memq (vinfo:name v) fv))
                                 env)
                         (map make-var-info capt-sp)))
          (new-env (append vi
                           ;; new environment: add our vars
-                          (filter (lambda (v) (not (memq (vinfo:name v) allv)))
+                          (filter (lambda (v) (not (or (memq (vinfo:name v) allv)
+                                                       (memq (vinfo:name v) new-sp))))
                                   env)))
          (new-tab (vinfo-to-table new-env)))
-    (set-declared-types! (lam:body e) cv new-tab)
+    (set-declared-types! body cv new-tab)
     (if (pair? args)
         ;; the function itself is always specialized on
         (let ((argvi (cdr (list-head vi (length args)))))
           (if (module-nospecialize?)
               (for-each (lambda (v) (vinfo:set-nospecialize! v #t)) argvi))
-          (apply-nospecialize-metas! (lam:body e) argvi)))
-    (analyze-vars (lam:body e)
+          (apply-nospecialize-metas! body argvi)))
+    (analyze-vars body
                   new-env
-                  cv (delete-duplicates (append new-sp sp))
+                  cv (delete-duplicates (append new-sp (diff sp allv)))
                   new-tab)
     ;; mark all the vars we capture as captured
     (for-each (lambda (v) (vinfo:set-capt! v #t))
               cv)
-    (set-car! (cddr e)
-              ;; `closure-method-sparams` needs new-sp first, and in order
-              `(,vi ,cv 0 ,(append new-sp (diff capt-sp new-sp))))
+    (set-cdr! e `(,args
+                  ;; `closure-method-sparams` needs new-sp first, and in order
+                  (,vi ,cv 0 ,(append new-sp (diff capt-sp new-sp)))
+                  ,body))
     e))
 
 ;; this pass records information about variables used by closure conversion.
@@ -4959,12 +5007,16 @@ f(x) = yt(x)
                                                  (map (lambda (methdef)
                                                         (map car (cadr (lam:vinfo (cadddr methdef)))))
                                                       alldefs))))
-                        (all-sparams   (delete-duplicates  ;; static params from all definitions
-                                        (apply append
-                                               (if lam2 (lam:sp lam2) '())
-                                               (map (lambda (methdef) (lam:sp (cadddr methdef)))
-                                                    alldefs))))
-                        (capt-sp (simple-sort (intersect all-capt-vars all-sparams))) ; the intersection is the list of sparams that need to be captured
+                        ;; do this for each definition, since one can capture a variable with
+                        ;; the name of another one's own sparam
+                        (captured-sparams (lambda (l)
+                                            (intersect (map car (cadr (lam:vinfo l))) (lam:sp l))))
+                        (capt-sp (simple-sort
+                                  (delete-duplicates  ;; sparams that need to be captured
+                                   (apply append
+                                          (if lam2 (captured-sparams lam2) '())
+                                          (map (lambda (methdef) (captured-sparams (cadddr methdef)))
+                                               alldefs)))))
                         (capt-vars (diff all-capt-vars capt-sp)) ; remove capt-sp from capt-vars
                         (not-label (lambda (ex) (not (and (pair? ex)
                                                           (memq (car ex) '(symboliclabel symbolicgoto))))))

@@ -2395,6 +2395,129 @@ end
     end
 end
 
+@testset "name clashes between closures and declared types" begin
+    # The declared type of a variable is copied into the closures that assign or read
+    # the variable. The names in it still refer to the variables of the outer function.
+    for ev in (fl_eval, jl_eval)
+        @test ev(Module(), """
+        function largest()
+            T = Int
+            n::T = 0
+            update(T) = (n = max(n, sizeof(T)))
+            update(Int8); update(Int16)
+            n
+        end
+        largest()
+        """) === 2
+        @test ev(Module(), """
+        function f(::Type{T}, S) where T
+            n::T = 0
+            m::S = 0
+            foreach(T -> (n += sizeof(T)), (Int8, Int16))
+            foreach(S -> (m += S), (1.0, 2.0))
+            (n, m, (T -> (n, T))(5.0))
+        end
+        f(Int, Int)
+        """) === (3, 3, (3, 5.0))
+        @test ev(Module(), """
+        function f()
+            T = Int
+            x::T = 1
+            g(a::T, S) where {T} = (h(T) = (S = x = T; T); (h(2.0), T, S, x))
+            k(; T = 3.0, y = T) = (x = T; (T, y, x))
+            o = Base.Experimental.@opaque T -> (x = T; (T, x))
+            (g(1.0, 1), k(), o(4.0),
+             Base.method_argnames(only(methods(g)))[2:end], Base.kwarg_decl(only(methods(k))))
+        end
+        f()
+        """) == ((2.0, Float64, 2.0, 2), (3.0, 3.0, 3), (4.0, 4), [:a, :S], [:T, :y])
+        # The type refers to a variable whose own type has the clash
+        @test ev(Module(), """
+        function f()
+            T = Int
+            y::T = 0
+            (() -> y = 1)()
+            x::typeof(y) = 1
+            g(T) = (x = T; x)
+            g(2.0)
+        end
+        f()
+        """) === 2
+        @test ev(Module(), """
+        let T = Int, x::T = 1
+            global g(T) = (x = T; (T, x))
+        end
+        g(2.0)
+        """) === (2.0, 2)
+        # The static parameter `x` has nothing to do with the variable `x`
+        @test ev(Module(), """
+        function f()
+            T = Int
+            x::T = 1
+            g(::x) where {x} = (h(T) = (x, T); h(2))
+            g(3.0)
+        end
+        f()
+        """) === (Float64, 2)
+    end
+
+    # TODO: JuliaLowering doesn't support local variables in the declared type of a
+    # captured variable yet
+    @test fl_eval(Module(), """
+    function f(data)
+        acc::(Vector{T} where T<:Real) = Int[]
+        add(x::T) where {T} = (acc = push!(copy(acc), x); T)
+        return [add(d) for d in data], acc
+    end
+    f([1, 2])
+    """) == ([Int, Int], [1, 2])
+    @test fl_eval(Module(), """
+    function f()
+        x::(Vector{T} where T<:Real) = [1]
+        y::(let n = Int; Vector{n}; end) = [1]
+        g() = (T = 5; n = 6; x = [2.0]; y = [3.0]; (T, n))
+        h(T, n) = (x, y, T, n)
+        k() = (T(n) = 2n; x = [T(4)]; T(5))
+        (g(), h(7, 8), k(), x)
+    end
+    f()
+    """) == ((5, 6), ([2.0], [3], 7, 8), 10, [8])
+end
+
+@testset "static parameters and variables of the same name" begin
+    for ev in (fl_eval, jl_eval)
+        # One method captures `T`, another one has a static parameter `T`
+        @test ev(Module(), """
+        function f()
+            T = 1
+            g(x) = (T, x)
+            g(x::T, y) where {T} = T
+            (g(2), g(2.0, 3))
+        end
+        f()
+        """) === ((1, 2), Float64)
+        # An argument hides a static parameter
+        @test ev(Module(), """
+        function f(::Type{T}) where T
+            g(T) = (() -> T)()
+            g("a")
+        end
+        f(Int)
+        """) == "a"
+        # `g` doesn't capture the last `T`, which isn't defined yet
+        @test ev(Module(), """
+        function f()
+            g() = (h(::T) where {T} = T; h(1))
+            r = g()
+            let T = 2
+                (r, T)
+            end
+        end
+        f()
+        """) === (Int, 2)
+    end
+end
+
 @testset "captured type declarations" begin
    JuliaLowering.include_string(test_mod, """
    function f_boxed_typed_capture(v, k)
