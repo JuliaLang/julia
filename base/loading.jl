@@ -4420,10 +4420,16 @@ function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectab
         if signal_channel !== nothing
             close(signal_channel)
         end
-        rm(tmppath, force=true)
-        if cache_objects
-            rm(tmppath_o::String, force=true)
-            rm(tmppath_so, force=true)
+        # Windows can refuse to remove a file that another program, such as a virus scanner, has open.
+        # This must not change the result of the build. `mktemp` has registered these files, so what
+        # is left of them is removed at exit.
+        for path in (cache_objects ? (tmppath, tmppath_o::String, tmppath_so) : (tmppath,))
+            try
+                rm(path; force=true)
+            catch e
+                e isa IOError || rethrow()
+                @debug "Could not remove a temporary cache file" path exception=e
+            end
         end
     end
     if p.exitcode == 125

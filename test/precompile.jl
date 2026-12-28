@@ -2370,6 +2370,36 @@ precompile_test_harness("WindowsCacheOverwrite") do load_path
     end
 end
 
+# A temporary file that cannot be removed does not change the result of the build (#61188)
+precompile_test_harness("temporary file that cannot be removed") do load_path
+    Base.CacheFlags().use_pkgimages || return # no object file to replace
+    for (name, code) in (("KeptTempFile", ""), ("KeptTempFileOptOut", "__precompile__(false)"))
+        # On Windows, this happens while another program has the file open. Here the package replaces
+        # its object file, which is not written without native code, by a directory that is not empty.
+        write(joinpath(load_path, "$name.jl"),
+            """
+            module $name
+            let path = unsafe_string(Base.JLOptions().outputo)
+                rm(path)
+                mkpath(joinpath(path, "dir"))
+            end
+            $code
+            end # module
+            """)
+        pkg = Base.PkgId(name)
+        result = Base.compilecache(pkg)
+        if isempty(code)
+            cachefile, ocachefile = result
+            @test isfile(cachefile)
+            @test ocachefile === nothing
+        else
+            @test result == Base.PrecompilableError()
+        end
+        tmpdir = only(filter(isdir, readdir(Base.compilecache_dir(pkg); join=true)))
+        rm(tmpdir; recursive=true)
+    end
+end
+
 precompile_test_harness("Issue #48391") do load_path
     write(joinpath(load_path, "I48391.jl"),
         """
