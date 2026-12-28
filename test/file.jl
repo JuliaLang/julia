@@ -2373,6 +2373,39 @@ end
     @test s === lstat(".", f)
 end
 
+@testset "64-bit device and inode numbers (#36749)" begin
+    # Few file systems have large numbers, so put them into the `uv_stat_t` of a normal file. That
+    # begins with the `UInt64`s st_dev, st_mode, st_nlink, st_uid, st_gid, st_rdev and st_ino.
+    f, io = mktemp()
+    close(io)
+    buf = zeros(UInt8, ccall(:jl_sizeof_stat, Int32, ()))
+    @test ccall(:jl_stat, Int32, (Cstring, Ptr{UInt8}), f, buf) == 0
+    fields = reinterpret(UInt64, buf)
+    @test (fields[1], fields[6], fields[7]) .% UInt32 ==
+        (stat(f).device, stat(f).rdev, stat(f).inode) .% UInt32
+    function stat_with(; dev=fields[1], rdev=fields[6], ino=fields[7])
+        newbuf = copy(buf)
+        reinterpret(UInt64, newbuf)[[1, 6, 7]] = [dev, rdev, ino]
+        return Base.Filesystem.StatStruct(f, newbuf, Int32(0))
+    end
+
+    # the second and third differ only in the high half, the last two only in the lowest bit
+    large = [0x0000000100000001, 0xa000010000000000, 0xa000020000000000, 0xa000020000000001]
+    for n in large
+        @test stat_with(dev=n).device === n % UInt
+        @test stat_with(rdev=n).rdev === n % UInt
+        @test stat_with(ino=n).inode === n % UInt
+    end
+    if UInt === UInt64
+        for n in large, m in large
+            @test Base.samefile(stat_with(ino=n), stat_with(ino=m)) == (n == m)
+            @test Base.samefile(stat_with(dev=n), stat_with(dev=m)) == (n == m)
+            # loading uses this to recognize cache files
+            @test (Base.file_identity(stat_with(ino=n)) == Base.file_identity(stat_with(ino=m))) == (n == m)
+        end
+    end
+end
+
 mutable struct URI50890; f::String; end
 Base.joinpath(x::URI50890) = URI50890(x.f)
 @test_throws "stat not implemented" stat(URI50890("."))

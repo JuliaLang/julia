@@ -4515,12 +4515,14 @@ end
 
 # Cache files whose checksums passed in this process; a replaced file gets a new key.
 # Only the precompile driver's freshness scan uses it; loading checks only .ji-only caches.
-const checksums_valid = Set{NTuple{2, NTuple{5, Float64}}}() # protected by require_lock
+const checksums_valid = Set{NTuple{2, NTuple{5, UInt64}}}() # protected by require_lock
 
-file_identity(st::StatStruct) = (Float64(st.device), Float64(st.inode), Float64(st.size), st.mtime, st.ctime)
+# All bits of each number, since a `Float64` can't tell large inode numbers apart
+file_identity(st::StatStruct) = (UInt64(st.device), UInt64(st.inode), UInt64(st.size),
+                                 reinterpret(UInt64, st.mtime), reinterpret(UInt64, st.ctime))
 
 function checksum_key(io::IOStream, ocachefile::Union{Nothing, String})
-    oid = ocachefile === nothing ? ntuple(_ -> 0.0, 5) : file_identity(stat(ocachefile))
+    oid = ocachefile === nothing ? ntuple(_ -> UInt64(0), 5) : file_identity(stat(ocachefile))
     return (file_identity(stat(io)), oid)
 end
 
