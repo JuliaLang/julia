@@ -2634,7 +2634,7 @@ end
             readuntil(stdout_read, "julia> ")
             write(stdin_write, "begin\n")
             readuntil(stdout_read, "begin")
-            write(stdin_write, "    local test_var_for_highlighting = 42 # SENTINEL3\n")
+            write(stdin_write, "    local test_var_for_highlighting = 42 # SENTINEL3")
             s = readuntil(stdout_read, "# SENTINEL3", keep=true)
             # Should contain highlighting - the "local" keyword should be styled
             @test occursin(r"\e\[[0-9;]*m.*local", s)

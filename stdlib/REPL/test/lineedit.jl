@@ -1295,6 +1295,50 @@ end
     end
 end
 
+# Records each input that gets highlighted.
+struct RecordingPass <: REPL.StylingPasses.StylingPass
+    inputs::Vector{String}
+end
+function (pass::RecordingPass)(input::String, ast, ::REPL.StylingPasses.StylingContext)
+    push!(pass.inputs, input)
+    return Base.AnnotatedString(input)
+end
+
+# Text that arrives at once is neither highlighted for each character nor indented (#58153).
+@testset "input that arrives at once" begin
+    function type(keys; kwargs...)
+        pass = RecordingPass(String[])
+        term = FakeTerminal(IOBuffer(keys), IOBuffer(), IOBuffer())
+        repl = REPL.LineEditREPL(term, true)
+        repl.options = REPL.Options(; kwargs...)
+        prompt = LineEdit.Prompt("test> "; repl, styling_passes=[pass], on_enter=s->endswith(content(s), "end"))
+        s = LineEdit.init_state(term, LineEdit.ModalInterface(LineEdit.TextInterface[prompt]))
+        LineEdit.prompt!(term, s.interface, s)
+        return LineEdit.state(s), pass.inputs
+    end
+    # ends the input with Enter, with the end of the input, or with a key that does nothing
+    code = "if x\n        y = \"$("z"^100)\"\n    foo(y)\n    end"
+    for last_key in ("\r", "", "\e[15~"), first_key in ("", "\x01", "ab\e[D\x7f\x04")
+        s, highlighted = type(first_key * replace(code, '\n' => '\r') * last_key;
+                              auto_indent_time_threshold=1e-9)
+        @test content(s) == code
+        @test last(highlighted) == code
+        @test length(highlighted) <= 1 + length(first_key)
+    end
+    # zero turns the detection of pasted text off
+    s, _ = type("  if x\ry\rend\r"; auto_indent_time_threshold=0.0)
+    @test content(s) == "  if x\n  y\n  end"
+
+    # characters that arrive one by one are highlighted at once
+    pass = RecordingPass(String[])
+    term = FakeTerminal(IOBuffer(), IOBuffer(), IOBuffer())
+    prompt = LineEdit.Prompt("test> "; repl=REPL.LineEditREPL(term, true), styling_passes=[pass])
+    s = LineEdit.init_state(term, prompt)
+    foreach(c -> edit_insert(s, c), "if x")
+    LineEdit.edit_insert_newline(s)
+    @test pass.inputs == ["i", "if", "if ", "if x", "if x\n"]
+end
+
 # Test bracket insertion functionality
 @testset "Bracket insertion" begin
     # Test bracket insertion with a fake REPL that has bracket completion enabled
