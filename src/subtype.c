@@ -5581,6 +5581,81 @@ static int var_occurs_inside(jl_value_t *v, jl_tvar_t *var, int want_inv) JL_NOT
     return var_occurs_inside_walk(v, 0, NULL, &ctx);
 }
 
+typedef struct {
+    jl_tvar_t *var;
+    int count;
+} count_covariant_ctx_t;
+
+static int count_covariant_visit(jl_value_t *v, int pos, jl_typeenv_t *binders, void *ctx_) JL_NOTSAFEPOINT
+{
+    count_covariant_ctx_t *ctx = (count_covariant_ctx_t*)ctx_;
+    if (v == (jl_value_t*)ctx->var) {
+        if (pos & JL_WALK_INVARIANT)
+            return 1;
+        // the element type of a `Vararg` can match many times
+        ctx->count += (pos & JL_WALK_VARARG) ? 2 : 1;
+        return 0;
+    }
+    if (jl_is_unionall(v) && ((jl_unionall_t*)v)->var == ctx->var)
+        return -1; // shadowed
+    if (jl_is_known_closed(v))
+        return -1;
+    return 0;
+}
+
+JL_TYPE_WALKER(count_covariant_walk, count_covariant_visit)
+
+// the number of times that `var` occurs in covariant position in `v`, or -1 if
+// it also occurs in invariant position
+static int count_covariant(jl_value_t *v, jl_tvar_t *var) JL_NOTSAFEPOINT
+{
+    count_covariant_ctx_t ctx = { var, 0 };
+    return count_covariant_walk(v, 0, NULL, &ctx) ? -1 : ctx.count;
+}
+
+// Can `var` be diagonal if a component of the union `t` is wrapped in it alone?
+// `count` is the number of its occurrences in the bounds of the variables between
+// `var` and `t`. This is conservative: not all of the occurrences need to be used
+// together, and the component may not use the variables in between.
+static int maybe_diagonal_in_component(jl_value_t *t, jl_tvar_t *var, int count) JL_NOTSAFEPOINT
+{
+    while (1) {
+        if (jl_is_uniontype(t)) {
+            if (maybe_diagonal_in_component(((jl_uniontype_t*)t)->a, var, count))
+                return 1;
+            t = ((jl_uniontype_t*)t)->b;
+        }
+        else if (jl_is_unionall(t) && jl_is_uniontype(jl_unwrap_unionall(t))) {
+            jl_unionall_t *ua = (jl_unionall_t*)t;
+            int nlb = count_covariant(ua->var->lb, var);
+            int nub = count_covariant(ua->var->ub, var);
+            count += (nlb > 0 ? nlb : 0) + (nub > 0 ? nub : 0);
+            if (ua->var == var)
+                return count > 1; // shadowed
+            t = ua->body;
+        }
+        else {
+            int n = count_covariant(t, var);
+            return n >= 0 && count + n > 1;
+        }
+    }
+}
+
+// Is `Union{A, B} where T` the same type as `Union{A where T, B where T}`? Not
+// if `T` occurs more than once in `A`, and in invariant position only in `B`:
+// then it is diagonal in `A where T`, but not in the former (see
+// `subtype_unionall`). The answer 0 is conservative.
+int jl_unionall_distributes(jl_unionall_t *u) JL_NOTSAFEPOINT
+{
+    while (1) {
+        if (unionall_body_occurs_inv(u) && maybe_diagonal_in_component(u->body, u->var, 0))
+            return 0;
+        if (!jl_is_unionall(u->body))
+            return 1;
+        u = (jl_unionall_t*)u->body;
+    }
+}
+
 static jl_value_t *omit_bad_union(jl_value_t *u, jl_tvar_t *t) JL_CANSAFEPOINT
 {
     if (!jl_has_typevar(u, t))

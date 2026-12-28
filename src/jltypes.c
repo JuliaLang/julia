@@ -986,6 +986,14 @@ JL_DLLEXPORT int jl_param_has_spellings(jl_value_t *t) JL_NOTSAFEPOINT
     return 0;
 }
 
+// Can this component of a `Union` be replaced by several, by switching the
+// UnionAll and the union in it?
+static int is_flattenable_unionall(jl_value_t *e)
+{
+    return jl_is_unionall(e) && jl_is_uniontype(jl_unwrap_unionall(e)) &&
+           jl_unionall_distributes((jl_unionall_t*)e);
+}
+
 static int count_union_components(jl_value_t **types, size_t n, int widen)
 {
     size_t i, c = 0;
@@ -996,7 +1004,7 @@ static int count_union_components(jl_value_t **types, size_t n, int widen)
             c += count_union_components(&u->a, 1, widen);
             e = u->b;
         }
-        if (widen && jl_is_unionall(e) && jl_is_uniontype(jl_unwrap_unionall(e))) {
+        if (widen && is_flattenable_unionall(e)) {
             jl_uniontype_t *u = (jl_uniontype_t*)jl_unwrap_unionall(e);
             c += count_union_components(&u->a, 2, widen);
         }
@@ -1017,7 +1025,7 @@ static void flatten_type_union(jl_value_t **types, size_t n, jl_value_t **out, s
             flatten_type_union(&u->a, 1, out, idx, widen);
             e = u->b;
         }
-        if (widen && jl_is_unionall(e) && jl_is_uniontype(jl_unwrap_unionall(e))) {
+        if (widen && is_flattenable_unionall(e)) {
             // flatten this UnionAll into place by switching the union and unionall
             jl_uniontype_t *u = (jl_uniontype_t*)jl_unwrap_unionall(e);
             size_t old_idx = *idx;
