@@ -559,6 +559,34 @@ function f(::g) where {g}
 end
 
 ########################################
+# Error: Local function used as a type in the signature of an inner function
+function f()
+    Point(x::Int) = Point(Float64(x))
+    isindomain(p::Point) = !isinf(p.x)
+end
+#---------------------
+syntax: local variable `Point` cannot be used in the signature of an inner function
+@ :3
+function f()
+    Point(x::Int) = Point(Float64(x))
+    isindomain(p::Point) = !isinf(p.x)
+#                 └───┘
+end
+
+########################################
+# Error: Argument captured by a closure in the signature of an inner function
+function f(T)
+    g(x::Vector{(() -> T)()}) = x
+end
+#---------------------
+syntax: argument `T` cannot be used in the signature of an inner function
+@ :2
+function f(T)
+    g(x::Vector{(() -> T)()}) = x
+#                └─────┘
+end
+
+########################################
 # Opaque closure (y is single-assigned before capture, no Box needed)
 let y = 1
     Base.Experimental.@opaque (x, z::T)->2x + y - z

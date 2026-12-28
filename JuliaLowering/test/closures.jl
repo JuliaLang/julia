@@ -1065,18 +1065,50 @@ func_in_own_sp(func_in_own_sp)
 
     # Runtime state of enclosing functions can't be used in hoisted method
     # signatures or typevar bounds (flisp errors identically).
-    @test_throws LoweringError JuliaLowering.include_string(test_mod, """
-    function f_local_in_closure_sig(x)
-        g(y::typeof(x)) = y
-        g
+    @testset "outer variable in signature: $sig" for sig in [
+            "g(y::T) = y"
+            "g(y::S) where {S<:T} = y"
+            "g(y::T = 1) = y"
+            "g(; y::T = 1) = y"
+            "(y::T) -> y"
+            "g(y::(T = Int)) = y"
+            "g(::Val{@isdefined(T)}) = 1"
+            "g(y::(() -> T)()) = y"
+            "g(y::(() -> (T = Int))()) = y"
+            "g(y::(Base.Experimental.@opaque () -> T)()) = y"
+            "g(y::(h(z::T) = z; Int)) = y"
+            "k = () -> (g(y::T) = y)"
+        ]
+        msg(var) = "$var `T` cannot be used in the signature of an inner function"
+        @test_throws msg("argument") JuliaLowering.include_string(
+            test_mod, "function f_outer_in_sig(T); $sig; end")
+        @test_throws msg("local variable") JuliaLowering.include_string(
+            test_mod, "function f_outer_in_sig(); T = Int; $sig; end")
+        # Reassigned in a closure, so boxed
+        @test_throws msg("argument") JuliaLowering.include_string(
+            test_mod, "function f_outer_in_sig(T); r() = (T = Any); $sig; end")
     end
-    """)
-    @test_throws LoweringError JuliaLowering.include_string(test_mod, """
-    function f_local_in_closure_spbound(x)
-        g(y::T) where {T<:typeof(x)} = y
-        g
+    # A signature can use its own variables, those of top-level code, and static parameters
+    @test JuliaLowering.include_string(test_mod, """
+    let T = Int
+        global function f_sig_ok(x::S) where S
+            g(y::T, z::(U = Int; (() -> U)()), w::S) = y + z + w
+            g(1, 2, x)
+        end
+        f_sig_ok(3)
     end
-    """)
+    """) == 6
+    # It can also add a method to an outer function, but not use that function
+    @test JuliaLowering.include_string(test_mod, """
+    function f_outer_method_in_sig()
+        h(x) = x
+        g(y::(h() = 1; Int)) = y + h()
+        g(h(1))
+    end
+    f_outer_method_in_sig()
+    """) == 2
+    @test_throws "local variable `h` cannot be used in the signature" JuliaLowering.include_string(
+        test_mod, "function f_outer_in_sig(); h(x) = x; g(y::(h() = 1; typeof(h))) = y; end")
 
     # Global method definitions can't be nested inside functions (flisp errors
     # identically).

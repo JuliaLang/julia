@@ -235,6 +235,16 @@ function convert_assignment(ctx, ex)
     end
 end
 
+# The signature of an inner function is evaluated in the top-level thunk, so it can't
+# use the variables of the functions around it.  Throw if `b`, which is needed in the
+# thunk, isn't one of the thunk's own variables `top`.
+function check_signature_variable(top::LambdaBindings, srcref, b::BindingInfo)
+    if b.kind in (:local, :argument) && !b.is_ssa && b.lambda_id != top.scope_id
+        throw(LoweringError(srcref, "$(_var_str(b.kind)) `$(b.name)` cannot be used in \
+                                     the signature of an inner function"))
+    end
+end
+
 # Compute fields for a closure type, one field for each captured variable.
 function closure_type_fields(ctx, srcref, closure_binds, is_opaque)
     capt_locals = Set{IdTag}()
@@ -282,6 +292,8 @@ function closure_type_fields(ctx, srcref, closure_binds, is_opaque)
     field_inds = Dict{IdTag,Int}()
     field_is_box = Vector{Bool}()
     for (i,id) in enumerate(field_orig_bindings)
+        ctx.lifted &&
+            check_signature_variable(ctx.top_bindings, srcref, get_binding(ctx, id))
         push!(field_is_box, is_boxed(ctx, id))
         field_inds[id] = i
     end
