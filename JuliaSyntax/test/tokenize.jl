@@ -688,6 +688,10 @@ end
     @test toks("0b ") == ["0b"=>K"ErrorInvalidNumericConstant", " "=>K"Whitespace"]
     @test onlytok("0b101__101") == K"ErrorInvalidNumericConstant"
     @test onlytok("0b123") == K"ErrorInvalidNumericConstant"
+    # there are no binary float literals
+    @test onlytok("0b1.") == K"ErrorInvalidNumericConstant"
+    @test onlytok("0b1.1") == K"ErrorInvalidNumericConstant"
+    @test onlytok("0b1.2") == K"ErrorInvalidNumericConstant"
 end
 
 @testset "octal literals" begin
@@ -696,6 +700,10 @@ end
 
     @test onlytok("0o") == K"ErrorInvalidNumericConstant"
     @test onlytok("0o78p") == K"ErrorInvalidNumericConstant"
+    # there are no octal float literals
+    @test onlytok("0o17.") == K"ErrorInvalidNumericConstant"
+    @test onlytok("0o17.4") == K"ErrorInvalidNumericConstant"
+    @test onlytok("0o17.8") == K"ErrorInvalidNumericConstant"
     @test toks("0o ") == ["0o"=>K"ErrorInvalidNumericConstant", " "=>K"Whitespace"]
 end
 
@@ -763,6 +771,8 @@ end
     @test toks("1...")   == ["1"=>K"Integer",  "."=>K".", "."=>K".", "."=>K"."]
     @test toks(".1..")   == [".1"=>K"Float",    "."=>K".", "."=>K"."]
     @test toks("0x01..") == ["0x01"=>K"HexInt", "."=>K".", "."=>K"."]
+    @test toks("0b01..") == ["0b01"=>K"BinInt", "."=>K".", "."=>K"."]
+    @test toks("0o01..") == ["0o01"=>K"OctInt", "."=>K".", "."=>K"."]
     @test toks("1e1..2") == ["1e1"=>K"Float", "."=>K".", "."=>K".", "2"=>K"Integer"]
     @test toks("1.1e1..2") == ["1.1e1"=>K"Float", "."=>K".", "."=>K".", "2"=>K"Integer"]
     @test toks("0x1p3..2") == ["0x1p3"=>K"Float", "."=>K".", "."=>K".", "2"=>K"Integer"]
@@ -783,6 +793,8 @@ end
     @test toks("1e1.−")  == ["1e1"=>K"Float", "."=>K".", "−"=>K"-"]
     @test toks("1.1.−")  == ["1.1"=>K"Float", "."=>K".", "−"=>K"-"]
     @test toks("0x1p3.−") == ["0x1p3"=>K"Float", "."=>K".", "−"=>K"-"]
+    @test toks("0b1.−") == ["0b1"=>K"BinInt", "."=>K".", "−"=>K"-"]
+    @test toks("0o1.−") == ["0o1"=>K"OctInt", "."=>K".", "−"=>K"-"]
     # ... including operators which have their own kind rather than being in
     # the generic operator table
     @test toks("1e1.∈")  == ["1e1"=>K"Float", "."=>K".", "∈"=>K"∈"]
@@ -791,6 +803,7 @@ end
     # Non-dottable operators are not ok
     @test toks("1e1.\$")  == ["1e1."=>K"ErrorInvalidNumericConstant", "\$"=>K"$"]
     @test toks("1.1.\$")  == ["1.1."=>K"ErrorInvalidNumericConstant", "\$"=>K"$"]
+    @test toks("0b1.\$")  == ["0b1."=>K"ErrorInvalidNumericConstant", "\$"=>K"$"]
 
     # Ambiguous dotted operators
     @test toks("1.+") == ["1."=>K"ErrorAmbiguousNumericConstant", "+"=>K"+"]

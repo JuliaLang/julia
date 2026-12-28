@@ -1775,6 +1775,9 @@ end
 # #60189
 @test_parseerror "0x1p3.2"
 
+# there are no binary float literals
+@test_parseerror "0b1.1"
+
 # #22523 #22712
 @test_parseerror "a?b:c"
 @test_parseerror "a ?b:c"

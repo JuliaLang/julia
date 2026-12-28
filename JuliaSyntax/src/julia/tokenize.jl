@@ -1083,9 +1083,14 @@ function lex_digit(l::Lexer, kind)
             is_bin_oct_hex_int = true
         end
         if is_bin_oct_hex_int
-            pc = peekchar(l)
+            pc,ppc = dpeekchar(l)
             @assert @isdefined(had_digits)
-            if !had_digits || isdigit(pc) || is_identifier_start_char(pc)
+            if pc == '.' && ppc != '.' && !is_dottable_operator_start_char(ppc)
+                # Only hex literals can have a fractional part
+                accept_batch(l, c->(c == '.' || isdigit(c)))
+                # `0b1.` `0b1.1` `0o17.4`
+                return emit(l, K"ErrorInvalidNumericConstant")
+            elseif !had_digits || isdigit(pc) || is_identifier_start_char(pc)
                 accept_batch(l, c->isdigit(c) || is_identifier_start_char(c))
                 # `0x` `0xg` `0x_` `0x-`
                 # `0b123` `0o78p` `0xenomorph` `0xaα` `0x1p1x` `0x1.0p1x`
