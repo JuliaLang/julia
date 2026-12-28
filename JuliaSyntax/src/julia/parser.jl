@@ -3540,7 +3540,9 @@ function parse_brackets(after_parse::F,
             errmsg = "cannot mix comma and space separators in an array expression"
         end
     end
-    bump_closing_token(ps, closing_kind, " or `,`", error=errmsg)
+    # Do not suggest a `,` if the unexpected token is one, as in `f(,)`
+    bump_closing_token(ps, closing_kind, peek(ps) == K"," ? nothing : " or `,`",
+                       error=errmsg)
     return (; opts..., delim_flags=trailing_comma ? TRAILING_COMMA_FLAG : EMPTY_FLAGS)
 end
 
