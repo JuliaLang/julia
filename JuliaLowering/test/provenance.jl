@@ -47,6 +47,63 @@ end
     end
 end
 
+@testset "Generated functions keep the line numbers of an `Expr`" begin
+    # The frame that called `error`
+    function throwing_frame(f, args...)
+        try
+            Base.invokelatest(f, args...)
+            @test false=="expected error"
+        catch
+            fr = stacktrace(catch_backtrace())[2]
+            return (fr.func, basename(string(fr.file)), fr.line)
+        end
+    end
+
+    JuliaLowering.include_string(test_mod, raw"""
+    @generated function f_gen_lines(x)
+        ex = quote
+            y = x + 1
+            error("line 4")
+        end
+        ex
+    end
+    @generated function f_gen_lines_return(x)
+        return quote
+            y = x + 1
+            error("line 11")
+        end
+    end
+    @generated f_gen_no_lines(x) = :(error("line 14"))
+    function f_partially_gen_lines((a, b))
+        c = a + b
+        c == 1 && error("line 17")
+        if @generated
+            quote
+                c == 2 && error("line 20")
+                $(:(c == 3 && error("line 21")))
+            end
+        else
+            error("not generated")
+        end
+        if @generated
+            :(c == 4 && error("line 26"))
+        else
+        end
+        error("line 30")
+    end
+    """, "gen_lines.jl")
+    @test throwing_frame(test_mod.f_gen_lines, 1) ==
+        (:f_gen_lines, "gen_lines.jl", 4)
+    @test throwing_frame(test_mod.f_gen_lines_return, 1) ==
+        (:f_gen_lines_return, "gen_lines.jl", 11)
+    @test throwing_frame(test_mod.f_gen_no_lines, 1) ==
+        (:f_gen_no_lines, "gen_lines.jl", 14)
+    @testset "c == $c" for (c, line) in (1=>17, 2=>20, 3=>21, 4=>26, 5=>30)
+        @test throwing_frame(test_mod.f_partially_gen_lines, (0, c)) ==
+            (:f_partially_gen_lines, "gen_lines.jl", line)
+    end
+end
+
 @testset "Assignments sunk into blocks are located at their last expressions" begin
     function frames_to(f, name)
         frames = try
