@@ -271,6 +271,17 @@ end
     Meta.parse("\"foo\r\nbar\"") == Meta.parse("\"foo\rbar\"") == Meta.parse("\"foo\nbar\"")
 @test '\r' == first("\r") == first("\r\n") # still allow explicit \r
 
+# issue #38908 -- the same in raw strings and commands, also after a backslash
+@testset "line endings after a backslash in raw strings" begin
+    for parse in (Meta.parse, Base.JuliaSyntax.fl_parse), eol in ("\n", "\r\n", "\r")
+        rawstr(s) = parse(s).args[end]
+        @test rawstr("raw\"a\\$(eol)b$(eol)c\"") == "a\\\nb\nc"
+        @test rawstr("raw\"a\\\\$(eol)$(eol)b\"") == "a\\\\\n\nb"
+        @test rawstr("raw\"\"\"$(eol)  a\\$(eol)  b$(eol)  c\"\"\"") == "a\\\nb\nc"
+        @test rawstr("`a\\$(eol)b$(eol)c`") == "a\\\nb\nc"
+    end
+end
+
 # allow invalid UTF-8 in string literals
 @test "\ud800"[1] == Char(0xd800)
 @test "\udfff"[1] == Char(0xdfff)

@@ -2483,8 +2483,7 @@
                         (loop nxch b e 0 bds)))
                    (else
                     (io.write b (string.rep "\\" count))
-                    (write-char nxch b)
-                    (loop (read-char p) b e 0 (update-bidi-state bds nxch)))))
+                    (loop nxch b e 0 bds))))
            (let ((nxch (not-eof-for delim (read-char p))))
              (write-char #\\ b)
              (if (eqv? nxch #\return)

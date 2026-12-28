@@ -237,6 +237,15 @@ end
     @test unesc_raw("x\\\\\\`x",  true) == "x\\`x"
     # '\\ ' ==> '\\ '
     @test unesc_raw("\\\\ ",      true) == "\\\\ "
+
+    # Newline normalization, also after backslashes
+    for is_cmd in (false, true)
+        @test unesc_raw("a\nb\rc\r\nd", is_cmd) == "a\nb\nc\nd"
+        @test unesc_raw("a\\\nb\\\rc\\\r\nd", is_cmd) == "a\\\nb\\\nc\\\nd"
+        @test unesc_raw("a\\\\\r\nb", is_cmd) == "a\\\\\nb"
+        @test unesc_raw("a\\\r\r\nb", is_cmd) == "a\\\n\nb"
+        @test unesc_raw("a\\\r", is_cmd) == "a\\\n"
+    end
 end
 
 @testset "Normalization of identifiers" begin
