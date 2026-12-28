@@ -287,7 +287,14 @@ struct LoadingCache
     located::Dict{Tuple{PkgId, Union{String, Nothing}}, Union{Tuple{PkgLoadSpec, String}, Nothing}}
     task::Task # that made it
 end
-const LOADING_CACHE = Ref{Union{LoadingCache, Nothing}}(nothing) # n.b.: all access to and through this are protected by require_lock
+# The cache that a task installs while it loads a package. Another task can load one from another
+# environment at the same time, because `require` releases `require_lock` while it waits.
+# n.b.: `require_lock` protects what the caches contain, except for `load_path` and `active_project`,
+# which don't change
+struct LoadingCacheRef end
+const LOADING_CACHE = LoadingCacheRef()
+getindex(::LoadingCacheRef) = get(task_local_storage(), :loading_cache, nothing)::Union{LoadingCache, Nothing}
+setindex!(::LoadingCacheRef, cache::Union{LoadingCache, Nothing}) = task_local_storage(:loading_cache, cache)
 # for the environment of `parent`, or for the active one if that is `nothing`
 LoadingCache(parent=loading_cache()) = LoadingCache(
     load_path(parent),
@@ -301,8 +308,7 @@ LoadingCache(parent=loading_cache()) = LoadingCache(
     Dict{Tuple{PkgId, Union{String, Nothing}}, Union{Tuple{PkgLoadSpec, String}, Nothing}}(),
     current_task()
 )
-# the cache of a request to a precompile session, seen only by tasks of that session; also protected by
-# require_lock
+# the cache of a request to a precompile session, seen only by tasks of that session
 const SESSION_LOADING_CACHE = ScopedValues.ScopedValue{Union{LoadingCache, Nothing}}(nothing)
 function loading_cache()
     cache = SESSION_LOADING_CACHE[]
@@ -3144,6 +3150,7 @@ function __require(into::Module, mod::Symbol)
         end
         return _require_prelocked(uuidkey)
     end
+    outer = LOADING_CACHE[] # a package that is loaded from source runs its `using` in the task that loads it
     LOADING_CACHE[] = LoadingCache()
     try
         uuidkey_env = identify_package_env(into, String(mod))
@@ -3181,7 +3188,7 @@ function __require(into::Module, mod::Symbol)
         end
         return _require_prelocked(uuidkey, env)
     finally
-        LOADING_CACHE[] = nothing
+        LOADING_CACHE[] = outer
     end
     end
 end
