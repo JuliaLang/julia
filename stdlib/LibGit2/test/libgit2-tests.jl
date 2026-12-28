@@ -152,6 +152,29 @@ end
     @test sig3.email == sig.email
 end
 
+# `close` is the finalizer of the LibGit2 objects, and a finalizer must not wait for a lock
+@testset "`close` does not wait for `ensure_initialized`" begin
+    mktempdir() do dir
+        repo = LibGit2.init(dir)
+        sig = convert(LibGit2.GitSignature, LibGit2.Signature("AAA", "AAA@BBB.COM"))
+        lock(LibGit2.ENSURE_INITIALIZED_LOCK) do
+            for obj in (sig, repo)
+                t = @async close(obj)
+                @test timedwait(() -> istaskdone(t), 10; pollint=0.01) === :ok
+                @test isempty(obj)
+            end
+        end
+    end
+    # the finalizer of an object that is left at exit
+    code = """
+        import LibGit2
+        const sig = convert(LibGit2.GitSignature, LibGit2.Signature("AAA", "AAA@BBB.COM"))
+        """
+    err = IOBuffer()
+    @test success(pipeline(`$(Base.julia_cmd()) --startup-file=no -e $code`; stderr=err))
+    @test !occursin("error in running finalizer", String(take!(err)))
+end
+
 @testset "Default config" begin
     with_libgit2_temp_home() do _tmphome
         cfg = LibGit2.GitConfig()
