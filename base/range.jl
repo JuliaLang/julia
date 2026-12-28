@@ -906,6 +906,14 @@ wide_step(::Type, r::StepRangeLen) = wide_step(r, r.step)
 wide_step(::Type{T}, r::StepRangeLen{<:Any,<:Any,<:Union{UInt32,UInt64,UInt128}}) where {T} =
     wide_step(r, _unwrapped_step(T, r, real, T <: Complex ? real(T) : T))
 
+# `r.ref`, to compute that of another range from it. It can have another type than the elements, too,
+# as in `range(UInt(7); step=big(0.5), length=3)`, so convert it in the same way as the step. But it
+# is an element, so it can stay unsigned if they are.
+wide_ref(r::StepRangeLen) = _wide_ref(eltype(r), r.ref)
+_wide_ref(::Type{T}, ref) where {T} = _wide_step(T, ref)
+_wide_ref(::Type{T}, ref::Integer) where {T<:Union{UInt8, UInt16, UInt32, UInt64, UInt128}} =
+    ref isa Unsigned && promote_type(T, typeof(ref)) === T ? convert(T, ref) : ref
+
 # The negative of the step `st` of `r`. An unsigned step can be a negative one that wrapped around
 # if it is as wide as the elements and an index difference. Then so can its negative, and it doesn't
 # have to fit in a signed type.
@@ -1508,9 +1516,9 @@ issubset(r::AbstractUnitRange{<:Integer}, s::AbstractUnitRange{<:Integer}) =
 ## linear operations on ranges ##
 
 -(r::OrdinalRange) = range(-first(r), step=negate(step(r)), length=length(r))
-function -(r::StepRangeLen{T,R,<:Any,L}) where {T,R,L}
-    step = -wide_step(r, r.step)
-    return StepRangeLen{T,R,typeof(step),L}(-r.ref, step, r.len, r.offset)
+function -(r::StepRangeLen{T,<:Any,<:Any,L}) where {T,L}
+    ref, step = -wide_ref(r), -wide_step(r, r.step)
+    return StepRangeLen{T,typeof(ref),typeof(step),L}(ref, step, r.len, r.offset)
 end
 function -(r::LinRange)
     start = -r.start

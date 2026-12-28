@@ -60,6 +60,10 @@ AbstractFloat(x::AbstractIrrational) = Float64(x)::Float64
 Float16(x::AbstractIrrational) = Float16(Float32(x)::Float32)
 Complex{T}(x::AbstractIrrational) where {T<:Real} = Complex{T}(T(x))
 
+# see range.jl. Arithmetic on `x` returns a `Float64`, which isn't precise enough for wider floats.
+wide_ref(r::StepRangeLen{T,<:AbstractIrrational}) where {T<:AbstractFloat} =
+    T <: IEEEFloat ? r.ref : convert(T, r.ref)
+
 function _irrational_to_rational_at_current_precision(::Type{T}, x::AbstractIrrational) where {T <: Integer}
     bx = BigFloat(x)
     r = rationalize(T, bx, tol = 0)

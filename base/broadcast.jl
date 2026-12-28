@@ -8,8 +8,8 @@ Module containing the broadcasting implementation.
 module Broadcast
 
 using .Base.Cartesian
-using .Base: OneTo, tail, isoperator, promote_typejoin, promote_typejoin_union, unalias, negate, wide_step, unwrapped_step,
-    negated_step, resplit_step
+using .Base: OneTo, tail, isoperator, promote_typejoin, promote_typejoin_union, unalias, negate, wide_step, wide_ref,
+    unwrapped_step, negated_step, resplit_step
 import .Base: copy, copyto!, axes
 export broadcast, broadcast!, BroadcastStyle, broadcast_axes, broadcastable, dotview, @__dot__, BroadcastFunction
 
@@ -1179,11 +1179,11 @@ broadcasted(::DefaultArrayStyle{1}, ::typeof(+), r::AbstractRange) = r
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::AbstractRange) = range(-first(r), step=negate(step(r)), length=length(r))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::OrdinalRange) = range(-first(r), -last(r), step=negate(step(r)))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::StepRangeLen) =
-    StepRangeLen(-r.ref, negated_step(r), length(r), r.offset)
+    StepRangeLen(-wide_ref(r), negated_step(r), length(r), r.offset)
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::LinRange) = LinRange(-r.start, -r.stop, length(r))
 # the step can be a wider float than the elements
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::StepRangeLen{T}) where {T<:AbstractFloat} =
-    StepRangeLen{T}(-r.ref, negated_step(r), length(r), r.offset)
+    StepRangeLen{T}(-wide_ref(r), negated_step(r), length(r), r.offset)
 
 # For #18336 we need to prevent promotion of the step type:
 broadcasted(::DefaultArrayStyle{1}, ::typeof(+), r::AbstractRange, x::Number) = range(first(r) + x, step=step(r), length=length(r))
@@ -1195,9 +1195,9 @@ broadcasted(::DefaultArrayStyle{1}, ::typeof(+), x::Integer, r::AbstractUnitRang
 broadcasted(::DefaultArrayStyle{1}, ::typeof(+), r::AbstractUnitRange, x::Real) = range(first(r) + x, length=length(r))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(+), x::Real, r::AbstractUnitRange) = range(x + first(r), length=length(r))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(+), r::StepRangeLen{T}, x::Number) where T =
-    StepRangeLen{typeof(T(r.ref)+x)}(r.ref + x, unwrapped_step(typeof(T(r.ref)+x), r), length(r), r.offset)
+    StepRangeLen{typeof(T(r.ref)+x)}(wide_ref(r) + x, unwrapped_step(typeof(T(r.ref)+x), r), length(r), r.offset)
 broadcasted(::DefaultArrayStyle{1}, ::typeof(+), x::Number, r::StepRangeLen{T}) where T =
-    StepRangeLen{typeof(x+T(r.ref))}(x + r.ref, unwrapped_step(typeof(x+T(r.ref)), r), length(r), r.offset)
+    StepRangeLen{typeof(x+T(r.ref))}(x + wide_ref(r), unwrapped_step(typeof(x+T(r.ref)), r), length(r), r.offset)
 broadcasted(::DefaultArrayStyle{1}, ::typeof(+), r::LinRange, x::Number) = LinRange(r.start + x, r.stop + x, length(r))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(+), x::Number, r::LinRange) = LinRange(x + r.start, x + r.stop, length(r))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(+), r1::AbstractRange, r2::AbstractRange) = r1 + r2
@@ -1209,10 +1209,10 @@ broadcasted(::DefaultArrayStyle{1}, ::typeof(-), x::Integer, r::OrdinalRange) = 
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::AbstractUnitRange, x::Integer) = range(first(r) - x, last(r) - x)
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::AbstractUnitRange, x::Real) = range(first(r) - x, length=length(r))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::StepRangeLen{T}, x::Number) where T =
-    StepRangeLen{typeof(T(r.ref)-x)}(r.ref - x, unwrapped_step(typeof(T(r.ref)-x), r), length(r), r.offset)
+    StepRangeLen{typeof(T(r.ref)-x)}(wide_ref(r) - x, unwrapped_step(typeof(T(r.ref)-x), r), length(r), r.offset)
 function broadcasted(::DefaultArrayStyle{1}, ::typeof(-), x::Number, r::StepRangeLen{T}) where T
     S = typeof(x-T(r.ref))
-    StepRangeLen{S}(x - r.ref, negated_step(r, unwrapped_step(S, r)), length(r), r.offset)
+    StepRangeLen{S}(x - wide_ref(r), negated_step(r, unwrapped_step(S, r)), length(r), r.offset)
 end
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::LinRange, x::Number) = LinRange(r.start - x, r.stop - x, length(r))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), x::Number, r::LinRange) = LinRange(x - r.start, x - r.stop, length(r))
@@ -1222,7 +1222,7 @@ broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r1::AbstractRange, r2::Abstract
 broadcasted(::DefaultArrayStyle{1}, ::typeof(*), x::Number, r::AbstractRange) = StepRangeLen(x*first(r), x*wide_step(r), length(r))
 function broadcasted(::DefaultArrayStyle{1}, ::typeof(*), x::Number, r::StepRangeLen{T}) where {T}
     S = typeof(x*T(r.ref))
-    StepRangeLen{S}(x*r.ref, resplit_step(x*wide_step(S, r), r), length(r), r.offset)
+    StepRangeLen{S}(x*wide_ref(r), resplit_step(x*wide_step(S, r), r), length(r), r.offset)
 end
 broadcasted(::DefaultArrayStyle{1}, ::typeof(*), x::Number, r::LinRange) = LinRange(x * r.start, x * r.stop, r.len)
 broadcasted(::DefaultArrayStyle{1}, ::typeof(*), x::AbstractFloat, r::OrdinalRange) =
@@ -1231,7 +1231,7 @@ broadcasted(::DefaultArrayStyle{1}, ::typeof(*), x::AbstractFloat, r::OrdinalRan
 broadcasted(::DefaultArrayStyle{1}, ::typeof(*), r::AbstractRange, x::Number) = StepRangeLen(first(r)*x, wide_step(r)*x, length(r))
 function broadcasted(::DefaultArrayStyle{1}, ::typeof(*), r::StepRangeLen{T}, x::Number) where {T}
     S = typeof(T(r.ref)*x)
-    StepRangeLen{S}(r.ref*x, resplit_step(wide_step(S, r)*x, r), length(r), r.offset)
+    StepRangeLen{S}(wide_ref(r)*x, resplit_step(wide_step(S, r)*x, r), length(r), r.offset)
 end
 broadcasted(::DefaultArrayStyle{1}, ::typeof(*), r::LinRange, x::Number) = LinRange(r.start * x, r.stop * x, r.len)
 broadcasted(::DefaultArrayStyle{1}, ::typeof(*), r::OrdinalRange, x::AbstractFloat) =
@@ -1248,7 +1248,7 @@ broadcasted(::DefaultArrayStyle{1}, ::typeof(/), r::AbstractRange, x::Number) =
     range(first(r)/x, step=dividend(r, wide_step(r))/x, length=length(r))
 function broadcasted(::DefaultArrayStyle{1}, ::typeof(/), r::StepRangeLen{T}, x::Number) where {T}
     S = typeof(T(r.ref)/x)
-    StepRangeLen{S}(dividend(r, r.ref)/x, resplit_step(dividend(r, wide_step(S, r))/x, r), length(r), r.offset)
+    StepRangeLen{S}(dividend(r, wide_ref(r))/x, resplit_step(dividend(r, wide_step(S, r))/x, r), length(r), r.offset)
 end
 broadcasted(::DefaultArrayStyle{1}, ::typeof(/), r::LinRange, x::Number) = LinRange(r.start / x, r.stop / x, r.len)
 
@@ -1256,7 +1256,7 @@ broadcasted(::DefaultArrayStyle{1}, ::typeof(\), x::Number, r::AbstractRange) =
     range(x\first(r), step=x\dividend(r, wide_step(r)), length=length(r))
 function broadcasted(::DefaultArrayStyle{1}, ::typeof(\), x::Number, r::StepRangeLen{T}) where {T}
     S = typeof(x\T(r.ref))
-    StepRangeLen{S}(x\dividend(r, r.ref), resplit_step(x\dividend(r, wide_step(S, r)), r), length(r), r.offset)
+    StepRangeLen{S}(x\dividend(r, wide_ref(r)), resplit_step(x\dividend(r, wide_step(S, r)), r), length(r), r.offset)
 end
 broadcasted(::DefaultArrayStyle{1}, ::typeof(\), x::Number, r::LinRange) = LinRange(x \ r.start, x \ r.stop, r.len)
 

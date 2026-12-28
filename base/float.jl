@@ -1178,7 +1178,7 @@ float(r::UnitRange) = float(r.start):float(last(r))
 function float(r::StepRangeLen{T}) where {T}
     F = typeof(float(T(r.ref)))
     step = oftype(float(r.step), unwrapped_step(F, r))
-    StepRangeLen{F}(float(r.ref), step, length(r), r.offset)
+    StepRangeLen{F}(float(wide_ref(r)), step, length(r), r.offset)
 end
 function float(r::LinRange)
     LinRange(float(r.start), float(r.stop), length(r))

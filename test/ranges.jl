@@ -2818,6 +2818,52 @@ end
     end
 end
 
+@testset "arithmetic on ranges whose reference has another type than the elements" begin
+    hi = typemax(Int)
+    for r in (range(UInt(7); step=big(0.5), length=3), range(hi; step=big(0.5), length=3), range(-hi - 1; step=big(-1)//2, length=3),
+              range(UInt(7); step=big(1)//2, length=3), StepRangeLen(UInt(7), 0.5, 3), StepRangeLen{Float32}(UInt(7), 0.5, 3, 2),
+              StepRangeLen(Int8(100), 1, 3), StepRangeLen(0x07, big(2), 3))
+        v = collect(r)
+        @test (@inferred -r) == (@inferred broadcast(-, r)) == .-v
+        @test eltype(-r) === eltype(.-r) === eltype(v)
+        @test (@inferred float(r)) == float(v)
+        @test (@inferred r - r) == zero(v)
+        for x in (1, -100, Int8(100), UInt(3), 0.5, big(1))
+            @test (@inferred broadcast(+, r, x)) == (@inferred broadcast(+, x, r)) == v .+ x
+            @test (@inferred broadcast(-, r, x)) == v .- x
+            @test (@inferred broadcast(-, x, r)) == x .- v
+            @test (@inferred broadcast(*, r, x)) == (@inferred broadcast(*, x, r)) == v .* x
+            @test (@inferred broadcast(/, r, x)) == (@inferred broadcast(\, x, r)) ≈ v ./ x
+            @test eltype(r .+ x) === eltype(v .+ x)
+        end
+    end
+    # like the elements, the reference is a `Float64`
+    for x in (1, -100, 0.5)
+        @test StepRangeLen(hi, 0.5, 3) .+ x == collect(StepRangeLen(hi, 0.5, 3)) .+ x
+        @test x .* StepRangeLen(hi, 0.5, 3) == x .* collect(StepRangeLen(hi, 0.5, 3))
+    end
+    # not rounded to a `Float64`
+    r = range(1; step=big(0.5), length=3) ./ 3
+    @test r[1] == big(1)/3
+    @test r ≈ big.([2, 3, 4])/6 rtol=1e-70
+    r = range(Int64(2)^60 + 1; step=big(0.5), length=3)
+    @test float(r) == r
+    r = range(pi; step=big(0.5), length=3)
+    v = big(pi) .+ [0, 0.5, 1]
+    @test (@inferred -r) == .-r == -v
+    @test 1 .+ r ≈ v .+ 1 rtol=1e-70
+    @test 1 .- r ≈ 1 .- v rtol=1e-70
+    @test 3 .* r ≈ 3 .* v rtol=1e-70
+    # complex numbers
+    for r in (range(UInt(7); step=0.5im, length=3), range(hi; step=big(0.5)*im, length=3), StepRangeLen(Complex{UInt}(7, 1), 0.5, 3))
+        v = collect(r)
+        @test (@inferred -r) == .-r == -v
+        @test 1 .- r == 1 .- v
+        @test -10 .+ r == -10 .+ v
+        @test -2 .* r == -2 .* v
+    end
+end
+
 @testset "eltype of range(::Integer; step::Rational, length) (#37295)" begin
     r = range(1, step=1//2, length=3)
     @test r == [1//1, 3//2, 2//1]
