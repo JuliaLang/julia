@@ -1471,7 +1471,7 @@ end
 # flisp: parse-factor
 function parse_factor(ps::ParseState)
     mark = position(ps)
-    parse_call(ps)
+    parse_call(ps, true)
     parse_factor_with_initial_ex(ps, mark)
 end
 
@@ -1528,15 +1528,20 @@ end
 # parse function call, indexing, dot, and transpose expressions
 # also handles looking for syntactic reserved words
 #
+# `maybe_arrow_args` is true if this may be the start of the left hand side of
+# `->`. Only there are parentheses which come right before `->` an argument list:
+# (x)->y     ==>  (-> (tuple-p x) y)
+# a::(T)->y  ==>  (-> (tuple (::-i a (parens T))) y)
+#
 # flisp: parse-call
-function parse_call(ps::ParseState)
+function parse_call(ps::ParseState, maybe_arrow_args=false)
     if peek_initial_reserved_words(ps)
         parse_resword(ps)
     else
         mark = position(ps)
         # f(x)   ==>  (call f x)
         # $f(x)  ==>  (call ($ f) x)
-        parse_unary_prefix(ps)
+        parse_unary_prefix(ps, maybe_arrow_args)
         parse_call_chain(ps, mark)
     end
 end
@@ -1548,7 +1553,7 @@ end
 # $a   ==>  ($ a)
 #
 # flisp: parse-unary-prefix
-function parse_unary_prefix(ps::ParseState, has_unary_prefix=false)
+function parse_unary_prefix(ps::ParseState, maybe_arrow_args=false)
     mark = position(ps)
     (isdot, isassign, t) = peek_dotted_op_token(ps)
     k = kind(t)
@@ -1567,7 +1572,7 @@ function parse_unary_prefix(ps::ParseState, has_unary_prefix=false)
                 # $a   ==>  ($ a)
                 # $$a  ==>  ($ ($ a))
                 # $&a  ==>  ($ (& a))
-                parse_unary_prefix(ps, true)
+                parse_unary_prefix(ps)
             end
             # Only need PREFIX_OP_FLAG for ::
             f = k == K"::" ? PREFIX_OP_FLAG : EMPTY_FLAGS
@@ -1575,7 +1580,7 @@ function parse_unary_prefix(ps::ParseState, has_unary_prefix=false)
         end
     else
         # .&(x,y)  ==>  (call .& x y)
-        parse_atom(ps, true, has_unary_prefix)
+        parse_atom(ps, true, maybe_arrow_args)
     end
 end
 
@@ -3331,7 +3336,7 @@ end
 # *very* overloaded!
 #
 # flisp: parse-paren / parse-paren-
-function parse_paren(ps::ParseState, check_identifiers=true, has_unary_prefix=false)
+function parse_paren(ps::ParseState, check_identifiers=true, maybe_arrow_args=false)
     ps = ParseState(ps, range_colon_enabled=true,
                     space_sensitive=false,
                     where_enabled=true,
@@ -3367,7 +3372,7 @@ function parse_paren(ps::ParseState, check_identifiers=true, has_unary_prefix=fa
         opts = parse_brackets(ps, K")", bare_parens=true) do had_commas, had_splat, num_semis, num_subexprs
             is_tuple = had_commas || (had_splat && num_semis >= 1) ||
                        (initial_semi && (num_semis == 1 || num_subexprs > 0)) ||
-                       (peek(ps, 2) == K"->" && (peek_behind(ps).kind != K"where" && !has_unary_prefix))
+                       (maybe_arrow_args && peek(ps, 2) == K"->" && peek_behind(ps).kind != K"where")
             return (needs_parameters=is_tuple,
                     is_tuple=is_tuple,
                     is_block=num_semis > 0)
@@ -3754,7 +3759,7 @@ end
 # the syntactic operators or closing tokens.
 #
 # flisp: parse-atom
-function parse_atom(ps::ParseState, check_identifiers=true, has_unary_prefix=false)
+function parse_atom(ps::ParseState, check_identifiers=true, maybe_arrow_args=false)
     bump_trivia(ps)
     mark = position(ps)
     (leading_dot, leading_isassign, leading_tok) = peek_dotted_op_token(ps)
@@ -3943,7 +3948,7 @@ function parse_atom(ps::ParseState, check_identifiers=true, has_unary_prefix=fal
             bump(ps, remap_kind=K"Identifier")
         end
     elseif leading_kind == K"(" # parens or tuple
-        parse_paren(ps, check_identifiers, has_unary_prefix)
+        parse_paren(ps, check_identifiers, maybe_arrow_args)
     elseif leading_kind == K"[" # cat expression
         bump(ps, TRIVIA_FLAG)
         ckind, cflags, dim = parse_cat(ps, K"]", ps.end_symbol)

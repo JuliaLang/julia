@@ -80,6 +80,7 @@
         @test parsestmt(Expr, "x+y\nz", 1)     == (:(x+y), 4)
         @test parseatom(Expr, "x+y\nz", 1) == (:x, 2)
         @test parseatom(Expr, "x+y\nz", 5) == (:z, 6)
+        @test parseatom(Expr, "(x) -> y", 1) == (:x, 4)
 
         # SubString
         @test parsestmt(Expr, SubString("α+x\ny"), 1)  == (:(α+x), 5)
