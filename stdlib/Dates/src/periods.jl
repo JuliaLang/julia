@@ -450,7 +450,18 @@ Base.isless(x::OtherPeriod, y::FixedPeriod) = throw(MethodError(isless, (x, y)))
 
 Base.isless(x::Period, y::CompoundPeriod) = CompoundPeriod(x) < y
 Base.isless(x::CompoundPeriod, y::Period) = x < CompoundPeriod(y)
-Base.isless(x::CompoundPeriod, y::CompoundPeriod) = tons(x) < tons(y)
+function Base.isless(x::CompoundPeriod, y::CompoundPeriod)
+    isbuiltin(p) = p isa Union{FixedPeriod, OtherPeriod}
+    if all(isbuiltin, x.periods) && all(isbuiltin, y.periods)
+        return exact_tons(x) < exact_tons(y)
+    end
+    # Period types defined elsewhere need not be a whole number of nanoseconds long
+    return tons(x) < tons(y)
+end
+# Like tons, but without overflow and rounding. The average lengths of Month, Quarter and
+# Year are whole numbers of nanoseconds, too.
+exact_tons(p::Union{FixedPeriod, OtherPeriod}) = Int128(value(p)) * Int128(tons(oneunit(p)))
+exact_tons(c::CompoundPeriod) = sum(exact_tons, c.periods; init = Int128(0))
 # truncating conversions to milliseconds, nanoseconds and days:
 # overflow can happen for periods longer than ~300,000 years
 toms(c::Nanosecond)  = div(value(c), 1000000, RoundNearest)
