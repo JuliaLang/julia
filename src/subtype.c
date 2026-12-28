@@ -389,7 +389,7 @@ static jl_value_t *pick_union_element(jl_value_t *u JL_PROPAGATES_ROOT, jl_stenv
         }                                                           \
     } while (0);
 
-static int current_env_length(jl_stenv_t *e)
+static int current_env_length(jl_stenv_t *e) JL_NOTSAFEPOINT
 {
     jl_varbinding_t *v = e->vars;
     int len = 0;
@@ -441,23 +441,29 @@ static void set_env_root(jl_svec_t *sv, jl_value_t **slot, jl_value_t *val) JL_N
     *slot = val;
 }
 
+// the svec with the saved bounds if there are too many of them for `se->roots`, or NULL
+static jl_svec_t *saved_env_svec(jl_savedenv_t *se) JL_NOTSAFEPOINT
+{
+    if (se->gcframe.nroots != JL_GC_ENCODE_PUSHARGS(1))
+        return NULL;
+    jl_svec_t *sv = (jl_svec_t*)se->roots[0];
+    assert(sv && jl_is_svec(sv));
+    return sv;
+}
+
+// the saved `lb`, `ub` and `innervars` of each variable
+static jl_value_t **saved_env_roots(jl_savedenv_t *se, int *nroots) JL_NOTSAFEPOINT
+{
+    jl_svec_t *sv = saved_env_svec(se);
+    *nroots = sv ? jl_svec_len(sv) : JL_GC_DECODE_NROOTS(se->gcframe.nroots);
+    return sv ? jl_svec_data(sv) : se->roots;
+}
+
 static void re_save_env(jl_stenv_t *e, jl_savedenv_t *se, int root)
 {
-    jl_value_t **roots = NULL;
-    jl_svec_t *sv = NULL;
     int nroots = 0;
-    if (root) {
-        if (se->gcframe.nroots == JL_GC_ENCODE_PUSHARGS(1)) {
-            sv = (jl_svec_t*)se->roots[0];
-            assert(jl_is_svec(sv));
-            roots = jl_svec_data(sv);
-            nroots = jl_svec_len(sv);
-        }
-        else {
-            roots = se->roots;
-            nroots = JL_GC_DECODE_NROOTS(se->gcframe.nroots);
-        }
-    }
+    jl_svec_t *sv = root ? saved_env_svec(se) : NULL;
+    jl_value_t **roots = root ? saved_env_roots(se, &nroots) : NULL;
     jl_varbinding_t *v = e->vars;
     int i = 0, j = 0;
     while (v != NULL) {
@@ -550,20 +556,8 @@ static void free_stenv(jl_stenv_t *e) JL_NOTSAFEPOINT
 
 static void restore_env(jl_stenv_t *e, jl_savedenv_t *se, int root) JL_NOTSAFEPOINT
 {
-    jl_value_t *JL_NONNULL *roots = NULL;
     int nroots = 0;
-    if (root) {
-        if (se->gcframe.nroots == JL_GC_ENCODE_PUSHARGS(1)) {
-            jl_svec_t *sv = (jl_svec_t*)se->roots[0];
-            assert(jl_is_svec(sv));
-            roots = jl_svec_data(sv);
-            nroots = jl_svec_len(sv);
-        }
-        else {
-            roots = se->roots;
-            nroots = JL_GC_DECODE_NROOTS(se->gcframe.nroots);
-        }
-    }
+    jl_value_t *JL_NONNULL *roots = root ? saved_env_roots(se, &nroots) : NULL;
     jl_varbinding_t *v = e->vars;
     int i = 0, j = 0;
     while (v != NULL) {
@@ -1065,19 +1059,12 @@ static int vb_body_occurs_inv(jl_varbinding_t *vb) JL_NOTSAFEPOINT;
 
 static int env_unchanged(jl_stenv_t *e, jl_savedenv_t *se) JL_NOTSAFEPOINT
 {
-    jl_value_t **roots = NULL;
-    if (se->gcframe.nroots == JL_GC_ENCODE_PUSHARGS(1)) {
-        jl_svec_t *sv = (jl_svec_t*)se->roots[0];
-        assert(jl_is_svec(sv));
-        roots = jl_svec_data(sv);
-    }
-    else if (se->gcframe.nroots) {
-        roots = se->roots;
-    }
+    int nroots = 0;
+    jl_value_t **roots = saved_env_roots(se, &nroots);
     jl_varbinding_t *v = e->vars;
     int i = 0, j = 2;
     while (v != NULL) {
-        assert(roots != NULL);
+        assert(i < nroots);
         if (v->concrete != se->buf[j+7])
             return 0; // check if a variable became concrete
         if (v->existential) {
@@ -5496,12 +5483,9 @@ static void snapshot_env_extra(jl_stenv_t *e, size_t *ninner) JL_NOTSAFEPOINT
 // the inner variables that `snapshot_env_extra` counted.
 static int env_unchanged_since(jl_stenv_t *e, jl_savedenv_t *se, const size_t *ninner) JL_NOTSAFEPOINT
 {
-    jl_value_t **roots = NULL;
-    if (se->gcframe.nroots == JL_GC_ENCODE_PUSHARGS(1))
-        roots = jl_svec_data((jl_svec_t*)se->roots[0]);
-    else if (se->gcframe.nroots)
-        roots = se->roots;
-    if (roots == NULL)
+    int nroots = 0;
+    jl_value_t **roots = saved_env_roots(se, &nroots);
+    if (nroots == 0)
         return e->vars == NULL;
     int i = 0;
     for (jl_varbinding_t *v = e->vars; v != NULL; v = v->prev, i++) {
@@ -6468,26 +6452,12 @@ static int merge_env(jl_stenv_t *e, jl_savedenv_t *me, jl_savedenv_t *se, int co
         save_env(e, me, 1);
         return 1;
     }
-    jl_value_t **merged = NULL;
-    jl_value_t **saved = NULL;
-    jl_svec_t *msv = NULL;
-    int nroots = 0;
-    assert(se->gcframe.nroots == me->gcframe.nroots);
-    if (se->gcframe.nroots == JL_GC_ENCODE_PUSHARGS(1)) {
-        jl_svec_t *sv = (jl_svec_t*)se->roots[0];
-        assert(jl_is_svec(sv));
-        saved = jl_svec_data(sv);
-        nroots = jl_svec_len(sv);
-        msv = (jl_svec_t*)me->roots[0];
-        assert(jl_is_svec(msv));
-        merged = jl_svec_data(msv);
-        assert(nroots == jl_svec_len(msv));
-    }
-    else {
-        saved = se->roots;
-        merged = me->roots;
-        nroots = JL_GC_DECODE_NROOTS(se->gcframe.nroots);
-    }
+    int nroots = 0, nmerged = 0;
+    jl_value_t **saved = saved_env_roots(se, &nroots);
+    jl_value_t **merged = saved_env_roots(me, &nmerged);
+    jl_svec_t *msv = saved_env_svec(me);
+    JL_GC_PROMISE_ROOTED(msv); // clang-sagc doesn't know this came from our GC frame
+    assert(nroots == nmerged);
     assert(nroots == current_env_length(e) * 3);
     assert(nroots % 3 == 0);
     int m = 0, n = 0;
