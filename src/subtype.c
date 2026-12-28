@@ -7512,12 +7512,12 @@ jl_value_t *jl_type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t *
     }
     if (sz == 0 && szb > 0) {
         jl_unionall_t *ub = (jl_unionall_t*)b;
-        while (jl_is_unionall(ub)) {
+        for (i = 0; jl_is_unionall(ub); i++) {
             int constrained = constrains_param_static(ub->var, ub->body, 1);
             // if the value can violate the bound, use a variable without one
             jl_tvar_t *v = !unionall_body_occurs_inv(ub) && kind_violates_bound(ub->var->ub) ?
                            ((jl_unionall_t*)jl_type_type)->var : ub->var;
-            env[i++] = wrap_tvar_env((jl_value_t*)v, constrained);
+            env[i] = wrap_tvar_env((jl_value_t*)v, constrained);
             ub = (jl_unionall_t*)ub->body;
         }
         sz = szb;
