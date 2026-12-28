@@ -78,20 +78,19 @@ static __attribute__((constructor)) void _jl_init_safe_restore(void)
 
 JL_DLLEXPORT jl_jmp_buf *jl_get_safe_restore(void)
 {
+    jl_task_t *ct = jl_get_current_task();
+    if (ct != NULL && ct->ptls)
+        return ct->ptls->safe_restore; // on macOS, another thread clears this after a fault (`jl_throw_in_state`)
     return (jl_jmp_buf*)pthread_getspecific(jl_safe_restore_key);
 }
 
 JL_DLLEXPORT void jl_set_safe_restore(jl_jmp_buf *sr)
 {
     jl_task_t *ct = jl_get_current_task();
-    if (ct != NULL && ct->ptls) {
-        if (sr == NULL)
-            pthread_setspecific(jl_safe_restore_key, (void*)sr);
+    if (ct != NULL && ct->ptls)
         ct->ptls->safe_restore = sr;
-        if (sr == NULL)
-            return;
-    }
-    pthread_setspecific(jl_safe_restore_key, (void*)sr);
+    else
+        pthread_setspecific(jl_safe_restore_key, (void*)sr);
 }
 #endif
 

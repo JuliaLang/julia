@@ -74,6 +74,7 @@ void __cdecl crt_sig_handler(int sig, int num)
         if (sig == SIGSEGV) { // restarting jl_ or profile
             jl_jmp_buf *saferestore = jl_get_safe_restore();
             if (saferestore) {
+                jl_set_safe_restore(NULL); // see `segv_handler` in signals-unix.c
                 signal(sig, (void (__cdecl *)(int))crt_sig_handler);
                 jl_longjmp(*saferestore, 1);
                 return;
@@ -145,6 +146,7 @@ static void jl_throw_in_ctx(jl_task_t *ct, jl_value_t *excpt, PCONTEXT ctxThread
 {
     jl_jmp_buf *saferestore = jl_get_safe_restore();
     if (saferestore) { // restarting jl_ or profile
+        jl_set_safe_restore(NULL); // see `segv_handler` in signals-unix.c
         if (!jl_simulate_longjmp(*saferestore, ctxThread, 1))
             abort();
         return;

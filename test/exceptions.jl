@@ -445,3 +445,15 @@ end
         @test fp_live_across_call(_ -> ccall(:raise, Cint, (Cint,), 8 #= SIGFPE =#), v, -100 .* v) == Tuple(v)
     end
 end
+
+@testset "fault while handling a fault in `jl_`" begin
+    mktemp() do path, io
+        # as the stream, this memory causes a fault on every write (all bits set, or it could be a libuv stream)
+        write(io, fill(0xff, 4096))
+        close(io)
+        stream = open(Mmap.mmap, path)
+        @test_throws ReadOnlyMemoryError @ccall jl_safe_static_show(stream::Ptr{Cvoid}, nothing::Any)::Csize_t
+        @test_throws ErrorException error()
+        finalize(stream)
+    end
+end
