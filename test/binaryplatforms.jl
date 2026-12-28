@@ -569,6 +569,14 @@ end
 @testset "Compiler ABI detection" begin
     # Let's check and ensure that we can autodetect the currently-running Julia process
     @test detect_libgfortran_version() !== nothing
+    # A system image without CompilerSupportLibraries_jll may have no `libgfortran` to detect
+    script = """
+        filter!(((id, _),) -> id.name != "CompilerSupportLibraries_jll", Base.loaded_modules)
+        has_libgfortran = any(contains("libgfortran"), Base.Libc.Libdl.dllist())
+        version = Base.BinaryPlatforms.detect_libgfortran_version()
+        exit((version !== nothing) == has_libgfortran ? 0 : 1)
+        """
+    @test success(pipeline(`$(Base.julia_cmd()) --startup-file=no -e $script`; stderr))
 
     # We run these to get coverage, but we can't test anything, because we could be built
     # with `clang`, which wouldn't have any `libstdc++` constraints at all
