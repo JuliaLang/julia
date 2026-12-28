@@ -3,6 +3,7 @@
 ; RUN: opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='ExpandAtomicModify' -S %s | FileCheck %s
 
 declare {i8, i8} @julia.atomicmodify.i8(ptr, ptr, i8, i8, ...)
+declare {i1, i1} @julia.atomicmodify.i1(ptr, ptr, i8, i8, ...)
 declare {double, double} @julia.atomicmodify.f64(ptr, ptr, i8, i8, ...)
 declare double @llvm.maxnum.f64(double %Val0, double %Val1)
 
@@ -301,4 +302,43 @@ top:
   %oldnew = call {i8, i8} (ptr, ptr, i8, i8, ...) @julia.atomicmodify.i8(ptr align(1) %a, ptr @2, i8 5, i8 1, i8 %b, ptr @0)
   %oldval = extractvalue {i8, i8} %oldnew, 0
   ret i8 %oldval
+}
+
+define i1 @xchg.i1(i1 %x, i1 %y) {
+    ret i1 %y
+}
+
+define i1 @xor.i1(i1 %x, i1 %y) {
+    %z = xor i1 %x, %y
+    ret i1 %z
+}
+
+define internal i1 @xchg.i1.indirect(i1 %x, i1 %y) unnamed_addr {
+    %z = call i1 @xchg.i1(i1 %x, i1 %y)
+    ret i1 %z
+}
+
+define i1 @modify_i1_xchg(ptr %a, i1 %b) {
+; CHECK-LABEL: @modify_i1_xchg
+; CHECK: [[val:%.*]] = zext i1 %b to i8
+; CHECK: [[old:%.*]] = atomicrmw xchg ptr %a, i8 [[val]] release, align 1
+; CHECK: [[oldval:%.*]] = trunc i8 [[old]] to i1
+; CHECK: ret i1 [[oldval]]
+top:
+  %oldnew = call {i1, i1} (ptr, ptr, i8, i8, ...) @julia.atomicmodify.i1(ptr align(1) %a, ptr @xchg.i1.indirect, i8 5, i8 1, i1 %b)
+  %oldval = extractvalue {i1, i1} %oldnew, 0
+  ret i1 %oldval
+}
+
+define i1 @modify_i1_xor(ptr %a, i1 %b) {
+; CHECK-LABEL: @modify_i1_xor
+; CHECK: [[loaded:%.*]] = trunc i8 %loaded to i1
+; CHECK: [[newval:%.*]] = call i1 @xor.i1(i1 [[loaded]], i1 %b)
+; CHECK: [[new:%.*]] = zext i1 [[newval]] to i8
+; CHECK: cmpxchg ptr %a, i8 %loaded, i8 [[new]] release monotonic, align 1
+; CHECK: ret i1 [[newval]]
+top:
+  %oldnew = call {i1, i1} (ptr, ptr, i8, i8, ...) @julia.atomicmodify.i1(ptr align(1) %a, ptr @xor.i1, i8 5, i8 1, i1 %b)
+  %newval = extractvalue {i1, i1} %oldnew, 1
+  ret i1 %newval
 }

@@ -2033,3 +2033,14 @@ mutable struct ConstAtomicField
     const @atomic x::Int
 end
 @test occursin(r"load atomic .* acquire", get_llvm(r -> getfield(r, :x, :acquire), Tuple{ConstAtomicField}))
+
+# replacing the value in `modifyfield!` is a single instruction, also for a type with padding
+primitive type ModifyBits17 17 end
+mutable struct ModifyField{T}
+    @atomic x::T
+end
+for T in (Bool, Int32, ModifyBits17)
+    ir = get_llvm((r, v) -> modifyfield!(r, :x, (_, v) -> v, v, :monotonic), Tuple{ModifyField{T}, T})
+    @test occursin("atomicrmw xchg", ir)
+    @test !occursin("cmpxchg", ir)
+end

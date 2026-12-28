@@ -2887,7 +2887,7 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
         store_ai.decorateInst(store);
         instr = store;
     }
-    else if (op == StoreKind::Modify && modifyop && !needlock && Order != AtomicOrdering::NotAtomic && !isboxed && realelty == elty && !intcast && elty->isIntegerTy() && !jl_type_hasptr(jltype) &&
+    else if (op == StoreKind::Modify && modifyop && !needlock && Order != AtomicOrdering::NotAtomic && !isboxed && !intcast && realelty->isIntegerTy() && !jl_type_hasptr(jltype) &&
              (cmpop.isghost || cmpop.constant)) {
         // emit this only if we have a possibility of optimizing it
         // (cmpop is used inside the helper function, so it cannot refer to a value of this function)
@@ -2900,15 +2900,15 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
             rhs = jl_cgval_t(emit_unbox(ctx, julia_type_to_llvm(ctx, rhs.typ), rhs), rhs.typ, NULL);
         }
         bool gcstack_arg = JL_FEAT_TEST(ctx,gcstack_arg);
-        Function *op = emit_modifyhelper(ctx, cmpop, *modifyop, jltype, elty, rhs, fname, gcstack_arg);
+        Function *op = emit_modifyhelper(ctx, cmpop, *modifyop, jltype, realelty, rhs, fname, gcstack_arg);
         std::string intr_name = "julia.atomicmodify.i";
-        intr_name += utostr(cast<IntegerType>(elty)->getBitWidth());
+        intr_name += utostr(cast<IntegerType>(realelty)->getBitWidth());
         intr_name += ".p";
         intr_name += utostr(ptr->getType()->getPointerAddressSpace());
         FunctionCallee intr = jl_Module->getOrInsertFunction(intr_name,
-                FunctionType::get(StructType::get(elty, elty), {ptr->getType(), ctx.builder.getPtrTy(), ctx.builder.getInt8Ty(), ctx.builder.getInt8Ty()}, true),
-                AttributeList::get(elty->getContext(),
-                  Attributes(elty->getContext(), {Attribute::NoMerge}), // prevent llvm from merging calls to different functions
+                FunctionType::get(StructType::get(realelty, realelty), {ptr->getType(), ctx.builder.getPtrTy(), ctx.builder.getInt8Ty(), ctx.builder.getInt8Ty()}, true),
+                AttributeList::get(realelty->getContext(),
+                  Attributes(realelty->getContext(), {Attribute::NoMerge}), // prevent llvm from merging calls to different functions
                   AttributeSet(), {}));
         SmallVector<Value*,0> Args = {ptr, op, ctx.builder.getInt8((unsigned)Order), ctx.builder.getInt8(SyncScope::System)};
         if (rhs.V)
