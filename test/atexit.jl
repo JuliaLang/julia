@@ -85,6 +85,31 @@ using Test
             @test p_script.exitcode == expected_exit_code
         end
     end
+    @testset "the main task ends while another task runs the exit hooks" begin
+        # The exit code is that of `exit`, and all hooks run to their end.
+        for (spawn, last_line) in (("@async", ""), ("Threads.@spawn", "error()"))
+            julia_expr = """
+            const hook_waits = Base.Event()
+            atexit(() -> print("c"))
+            atexit() do
+                print("a")
+                notify(hook_waits)
+                sleep(1) # enough time for the main task to end
+                print("b")
+            end
+            $spawn exit(3)
+            wait(hook_waits)
+            $last_line
+            """
+            for cmd in (_atexit_tests_gen_cmd_eval(julia_expr),
+                        _atexit_tests_gen_cmd_script(atexit_temp_dir, julia_expr))
+                out = IOBuffer()
+                p = run(pipeline(ignorestatus(cmd); stdout = out, stderr = devnull))
+                @test p.exitcode == 3
+                @test String(take!(out)) == "abc"
+            end
+        end
+    end
     @testset "test exit codes other than 0 or 1" begin
         julia_expr_list = Dict(
             # ++++++++++++++++++++++++++++++++++++++++++++++++++++++++
