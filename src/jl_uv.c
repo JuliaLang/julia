@@ -1125,18 +1125,21 @@ JL_DLLEXPORT int jl_tcp_quickack(uv_tcp_t *handle, int on)
 
 #endif
 
+// Whether to use `SO_REUSEPORT`. All supported Unix systems have it (Linux since 3.9), and
+// Windows does not. On Darwin, connections from a reused port can fail (#38812), so say no there
+// too, although `jl_tcp_reuseport` works.
 JL_DLLEXPORT int jl_has_so_reuseport(void)
 {
-#if defined(SO_REUSEPORT) && !defined(_OS_DARWIN_)
-    return 1;
-#else
+#if defined(_OS_WINDOWS_) || defined(_OS_DARWIN_)
     return 0;
+#else
+    return 1;
 #endif
 }
 
 JL_DLLEXPORT int jl_tcp_reuseport(uv_tcp_t *handle)
 {
-#if defined(SO_REUSEPORT)
+#ifndef _OS_WINDOWS_
     int fd = (handle)->io_watcher.fd;
     int yes = 1;
     if (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, sizeof(yes))) {
