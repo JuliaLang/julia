@@ -878,17 +878,25 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
     jl_queue_for_serialization_(s, (jl_value_t*)t, 1);
     const jl_datatype_layout_t *layout = t->layout;
 
-    if ((s->incremental || image_options.trim) && jl_is_datatype(v)) {
+    if (jl_is_datatype(v)) {
         jl_datatype_t *dt = (jl_datatype_t*)v;
         jl_datatype_t *super = jl_atomic_load_relaxed(&dt->super);
+        if (super == NULL) {
+            // leave it unset in the image, even if the subtyping in should_store_source
+            // computes it before the image is written: that supertype may not be queued.
+            // (record_field_change would ignore the value that the field has already)
+            ptrhash_put(&field_replace, (void*)&dt->super, NULL);
+        }
         // leave an instantiation's super unset (unless it already points outside
         // the image): the loading process may hold its own copy with it unset (from
         // another image), and the loader cannot uniquify it in place, so
         // `jl_datatype_compute_super` computes it on first demand. A trimmed image
         // drops it too, so that the supertypes nothing else reaches are trimmed
-        if (super != NULL && (!s->incremental || !jl_object_in_image((jl_value_t*)super)) &&
-                (jl_value_t*)dt != jl_unwrap_unionall(dt->name->wrapper))
+        else if ((s->incremental || image_options.trim) &&
+                 (!s->incremental || !jl_object_in_image((jl_value_t*)super)) &&
+                 (jl_value_t*)dt != jl_unwrap_unionall(dt->name->wrapper)) {
             record_field_change((jl_value_t*)dt, (jl_value_t**)&dt->super, NULL);
+        }
     }
 
     if (!recursive)

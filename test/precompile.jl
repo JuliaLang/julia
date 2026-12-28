@@ -6636,6 +6636,30 @@ precompile_test_harness("pkgimage type cache dedup with unset supertype") do dir
     @test npartial() == n
 end
 
+precompile_test_harness("system image without native code of a type with an unset supertype") do dir
+    # `Vector{S}` is loaded with its supertype unset. Whether the image stores the source
+    # of `f` depends on a subtype query, which computes it after the type was queued.
+    write(joinpath(dir, "HeapImageDep.jl"),
+          """
+          module HeapImageDep
+              struct S end
+              # foldable but not inlineable, so the package image stores its source
+              Base.@assume_effects :foldable @noinline f(v::AbstractVector, n::Int) =
+                  n < 2 ? length(v) : f(v, n - 1) + f(v, n - 2)
+              precompile(f, (Vector{S}, Int))
+          end
+          """)
+    Base.compilecache(Base.PkgId("HeapImageDep"))
+    ji_file = joinpath(dir, "sys.ji")
+    cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --output-ji $ji_file -e "using HeapImageDep"`,
+                 "JULIA_LOAD_PATH" => join(LOAD_PATH, Sys.iswindows() ? ';' : ':'),
+                 "JULIA_DEPOT_PATH" => join(DEPOT_PATH, Sys.iswindows() ? ';' : ':'))
+    err = IOBuffer()
+    @test success(pipeline(cmd; stderr=err))
+    @test String(take!(err)) == "" # shows the objects that were not queued
+    @test isfile(ji_file)
+end
+
 precompile_test_harness("pkgimage value parameters of new types") do dir
     # A lookup hashes a value parameter through its type's field types, so a type that
     # is new to the process must have them while the imports are resolved.
