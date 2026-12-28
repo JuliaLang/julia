@@ -4532,8 +4532,10 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
         jl_typecache_region_end(&region, 0);
         jl_rethrow();
     }
+    // This unlocks `typecache_lock` once, so it goes before the `JL_TRY`: leaving
+    // that restores the sigatomic level from its entry
+    jl_typecache_region_end(&region, 1);
     { JL_TRY {
-        jl_typecache_region_end(&region, 1);
         // these have a parameter new to the process, so none is cached yet.
         // Cache them all before any is compared: a comparison may compute the
         // lazy supertype of one, which instantiates another

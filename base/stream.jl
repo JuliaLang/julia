@@ -1978,11 +1978,15 @@ function flush(s::LibuvStream; cancel::CancelTokenArg=DEFAULT_CANCEL)
             return
         end
     end
+    iolock_end()
     # zero write from a random pointer to flush current queue, ignoring any
     # errors from it: previously queued writes have already reported their
     # errors to their writers, and the peer closing the stream after a
     # completed exchange must not make flush throw
     try
+        # The write releases the iolock, so take it inside of the `try`:
+        # leaving the `try` restores the sigatomic level from its entry
+        iolock_begin()
         _uv_write_owned(s, Ptr{UInt8}(Base.eventloop()), UInt(0), cancel, nothing, false)
     catch ex
         ex isa IOError || rethrow()

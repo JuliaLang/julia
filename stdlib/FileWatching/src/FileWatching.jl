@@ -599,11 +599,14 @@ Base.stat(pfw::PollingFileWatcher) = Base.Filesystem.checkstat(@lock pfw.notify 
 
 # n.b. this _wait may return spuriously early with a timedout event
 function _wait(fdw::_FDWatcher, mask::FDEvent, tok::Base.MaybeToken)
-    iolock_begin()
     preserve_handle(fdw)
-    lock(fdw.notify)
-    locked = true
+    locked = false
     try
+        # Every exit from the `try` releases the iolock, so take it inside:
+        # leaving the `try` restores the sigatomic level from its entry
+        iolock_begin()
+        lock(fdw.notify)
+        locked = true
         events = FDEvent(fdw.events & mask.events)
         if !isopen(fdw) # !open
             throw(EOFError())
