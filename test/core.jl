@@ -10295,6 +10295,15 @@ struct Bar{T}; x::Foo{T, Nothing}; end
 end
 @test fieldtype(LazySuperBound.Bar{LazySuperBound.NewT}, :x) === LazySuperBound.Foo{LazySuperBound.NewT, Nothing}
 
+# making the union asks `N{Int} <: A{Int}`, which the declared supertype of `N` can tell
+module SuperInOwnUnion
+abstract type A{X} end
+struct N{T} <: A{Vector{Union{A{T}, N{T}}}} end
+end
+let A = SuperInOwnUnion.A, N = SuperInOwnUnion.N
+    @test supertype(N{Int}) === A{Vector{Union{A{Int}, N{Int}}}}
+end
+
 # the bound check of an instantiation's supertype needs that supertype: a circular
 # constraint, as for a definition, not an infinite recursion
 module SuperSeesItself
