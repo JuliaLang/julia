@@ -1145,6 +1145,57 @@ using Test
         @test isbitstype(TG_OrderP) && sizeof(TG_OrderP) == 3 * sizeof(Int)
         @test isbitstype(TG_OrderS{Int8}) && isbitstype(TG_OrderU)
         @test sizeof(TG_OrderU) == 5 && fieldoffset(TG_OrderU, 2) == 3
+        # nor does the order of the fields matter for the flags that come with the layouts
+        @eval typegroup
+            struct TG_FlagP; s::String; a::Union{Nothing,TG_FlagQ{Int}}; end
+            struct TG_FlagQ{T}; x::T; end
+        end
+        @test Base.ismutationfree(TG_FlagP) && Base.isidentityfree(TG_FlagP)
+        # what the layouts depend on is decided for all members before the first layout
+        @eval typegroup
+            struct TG_LayoutP; a::TG_LayoutQ{Int}; end
+            struct TG_LayoutQ{T}; u::Union{Nothing,Int}; end
+            # each has a fixed size only if the other one does
+            struct TG_LayoutR{T}; s::Ptr{TG_LayoutS{T}}; end
+            struct TG_LayoutS{T}; r::Ptr{TG_LayoutR{T}}; end
+            # here the second one has none, which is only found after the first one was looked at
+            struct TG_LayoutU{T}; v::Ptr{TG_LayoutV{T}}; end
+            struct TG_LayoutV{T}; w::TG_LayoutW{T}; end
+            struct TG_LayoutW{T<:Integer} end
+        end
+        @test isbitstype(TG_LayoutQ{Int}) && isbitstype(TG_LayoutP)
+        @test sizeof(TG_LayoutR) == sizeof(TG_LayoutS) == sizeof(Ptr{Cvoid})
+        @test_throws ErrorException sizeof(TG_LayoutU)
+        # field types that mention the new version of an unchanged member aren't kept
+        @eval struct TG_DropKey{T}; x::Int; end
+        @eval struct TG_DropUser{S, T}; x::T; key::TG_DropKey{Tuple{R, R} where R>:S}; end
+        @eval typegroup struct TG_DropA{T}; x::Int; end; struct TG_DropB{T}; end; end
+        @eval typegroup
+            struct TG_DropA{T}; x::Int; end
+            struct TG_DropB{T}
+                x::Ptr{TG_DropKey{Tuple{R, R} where R>:TG_DropA}}
+                y::TG_DropUser{Any, Ptr{TG_DropB{T}}}
+            end
+        end
+        @test fieldtype(TG_DropUser{Any, Ptr{TG_DropB{Int}}}, :key) === TG_DropKey{Tuple{Any, Any}}
+        # nor those that mention an instantiation that fails while it is laid out. (The field types of
+        # a type with the free typevar V are computed lazily, here for the layout of `TG_Fail{Any}`,
+        # which asks for a type that is equal to the one of the field in `TG_FailUser`.)
+        V = TypeVar(:V)
+        @eval primitive type TG_FailBig 2^23 - 8 end
+        @eval typegroup
+            struct TG_FailTarget{A, T, X}; a::A; b::Type{Ptr{TG_Fail{T}}}; end
+            struct TG_FailMiddle{T, X}; x::TG_FailTarget{Tuple{Any, Any}, T, X}; end
+            struct TG_Fail{T}
+                p::Ptr{TG_Fail{T}}
+                x::Some{TG_FailMiddle{T, $V}}
+                big::NTuple{2048, TG_FailBig}
+                TG_Fail() = nothing
+            end
+        end
+        @eval struct TG_FailUser{T}; x::TG_FailTarget{Tuple{S, S} where S>:TG_FailUser, Any, $V}; end
+        @test_throws "exceeds the page size" TG_Fail{Any}
+        @test fieldtype(fieldtype(TG_FailUser, :x), :b) === Union{}
         # a key without a stable hash is found among many deferred types
         @eval typegroup
             struct TG_ManyDeferred
