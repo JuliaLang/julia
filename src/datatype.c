@@ -1369,6 +1369,46 @@ JL_DLLEXPORT jl_value_t *jl_atomic_swap_bits(jl_value_t *dt, char *dst, const jl
     return v;
 }
 
+// Like `jl_egal__bits`, but also ignores the unused bits of a `Bool`
+static int value_bits_equal(const char *a, const char *b, jl_datatype_t *dt) JL_NOTSAFEPOINT
+{
+    if (dt == jl_bool_type)
+        return ((*a ^ *b) & 1) == 0;
+    size_t nf = jl_datatype_nfields(dt);
+    if (nf == 0)
+        return jl_egal__bits((const jl_value_t*)a, (const jl_value_t*)b, dt);
+    for (size_t i = 0; i < nf; i++) {
+        size_t offs = jl_field_offset(dt, i);
+        const char *fa = a + offs;
+        const char *fb = b + offs;
+        if (jl_field_isptr(dt, i)) {
+            jl_value_t *pa = *(jl_value_t**)fa;
+            jl_value_t *pb = *(jl_value_t**)fb;
+            if (pa != pb && (pa == NULL || pb == NULL || !jl_egal(pa, pb)))
+                return 0;
+            continue;
+        }
+        jl_value_t *ft = jl_field_type_concrete(dt, i);
+        if (jl_is_uniontype(ft)) {
+            size_t sel = jl_field_size(dt, i) - 1;
+            if (fa[sel] != fb[sel])
+                return 0;
+            ft = jl_nth_union_component(ft, (uint8_t)fa[sel]);
+        }
+        ft = normalize_typeofbottom_layout_alias(ft);
+        int32_t first_ptr = ((jl_datatype_t*)ft)->layout->first_ptr;
+        if (first_ptr >= 0) {
+            jl_value_t *pa = ((jl_value_t**)fa)[first_ptr];
+            jl_value_t *pb = ((jl_value_t**)fb)[first_ptr];
+            if (pa == NULL && pb == NULL)
+                continue; // both are #undef, whatever their other bits are
+        }
+        if (!value_bits_equal(fa, fb, (jl_datatype_t*)ft))
+            return 0;
+    }
+    return 1;
+}
+
 JL_DLLEXPORT int jl_atomic_bool_cmpswap_bits(char *dst, const jl_value_t *expected, const jl_value_t *src, int nb)
 {
     // dst must have the required alignment for an atomic of the given size
@@ -1379,7 +1419,11 @@ JL_DLLEXPORT int jl_atomic_bool_cmpswap_bits(char *dst, const jl_value_t *expect
     }
     else if (nb == 1) {
         uint8_t y = *(uint8_t*)expected;
-        success = jl_atomic_cmpswap((_Atomic(uint8_t)*)dst, &y, *(uint8_t*)src);
+        uint8_t z = *(uint8_t*)src;
+        success = jl_atomic_cmpswap((_Atomic(uint8_t)*)dst, &y, z);
+        // `expected` doesn't have the unused bits of a `Bool` in memory, so retry with them
+        while (!success && jl_is_bool(expected) && ((y ^ *(uint8_t*)expected) & 1) == 0)
+            success = jl_atomic_cmpswap((_Atomic(uint8_t)*)dst, &y, z);
     }
     else if (nb == 2) {
         uint16_t y = *(uint16_t*)expected;
@@ -1415,8 +1459,8 @@ JL_DLLEXPORT int jl_atomic_cmpswap_bits(jl_datatype_t *dt, jl_value_t *y /* NEW 
     // dst must have the required alignment for an atomic of the given size
     // n.b.: this does not spuriously fail if there are padding bits
     int success;
-    // Whether `expected` can have bits that are not part of the value. The cmpswap compares those
-    // too, so retry it if only they differ, and MSAN should not report that they are undefined.
+    // The cmpswap also compares bits that are not part of the value, so retry it if only they differ.
+    // If they are padding, MSAN should not report that they are undefined.
     int undefbits = dt->layout->flags.haspadding || !dt->layout->flags.isbitsegal;
     jl_datatype_t *et = (jl_datatype_t*)jl_typeof(expected);
     if (nb == 0) {
@@ -1430,9 +1474,9 @@ JL_DLLEXPORT int jl_atomic_cmpswap_bits(jl_datatype_t *dt, jl_value_t *y /* NEW 
             while (1) {
                 success = jl_atomic_cmpswap((_Atomic(uint8_t)*)dst, y8, z8);
                 // A failure leaves the current bytes in `y`. If they differ from
-                // `expected` only in padding bits, the values are `===`: retry with
+                // `expected` only in unused bits, the values are the same: retry with
                 // them, here and for the larger sizes below.
-                if (success || !undefbits || !jl_egal__bits(y, expected, dt))
+                if (success || !value_bits_equal((char*)y, (char*)expected, dt))
                     break;
             }
         }
@@ -1440,6 +1484,8 @@ JL_DLLEXPORT int jl_atomic_cmpswap_bits(jl_datatype_t *dt, jl_value_t *y /* NEW 
             *y8 = jl_atomic_load((_Atomic(uint8_t)*)dst);
             success = 0;
         }
+        if (dt == jl_bool_type)
+            *y8 &= 1;
     }
     else if (nb == 2) {
         uint16_t *y16 = (uint16_t*)y;
@@ -1450,7 +1496,7 @@ JL_DLLEXPORT int jl_atomic_cmpswap_bits(jl_datatype_t *dt, jl_value_t *y /* NEW 
             uint16_t z16 = *(uint16_t*)src;
             while (1) {
                 success = jl_atomic_cmpswap((_Atomic(uint16_t)*)dst, y16, z16);
-                if (success || !undefbits || !jl_egal__bits(y, expected, dt))
+                if (success || !value_bits_equal((char*)y, (char*)expected, dt))
                     break;
             }
         }
@@ -1468,7 +1514,7 @@ JL_DLLEXPORT int jl_atomic_cmpswap_bits(jl_datatype_t *dt, jl_value_t *y /* NEW 
             uint32_t z32 = zext_read32(src, nb);
             while (1) {
                 success = jl_atomic_cmpswap((_Atomic(uint32_t)*)dst, y32, z32);
-                if (success || !undefbits || !jl_egal__bits(y, expected, dt))
+                if (success || !value_bits_equal((char*)y, (char*)expected, dt))
                     break;
             }
         }
@@ -1487,7 +1533,7 @@ JL_DLLEXPORT int jl_atomic_cmpswap_bits(jl_datatype_t *dt, jl_value_t *y /* NEW 
             uint64_t z64 = zext_read64(src, nb);
             while (1) {
                 success = jl_atomic_cmpswap((_Atomic(uint64_t)*)dst, y64, z64);
-                if (success || !undefbits || !jl_egal__bits(y, expected, dt))
+                if (success || !value_bits_equal((char*)y, (char*)expected, dt))
                     break;
             }
         }
@@ -1507,7 +1553,7 @@ JL_DLLEXPORT int jl_atomic_cmpswap_bits(jl_datatype_t *dt, jl_value_t *y /* NEW 
             while (1) {
                 success = jl_atomic_cmpswap((_Atomic(jl_uint128_t)*)dst, &y128, z128);
                 assign_uint128(y, y128, nb);
-                if (success || !undefbits || !jl_egal__bits(y, expected, dt)) {
+                if (success || !value_bits_equal((char*)y, (char*)expected, dt)) {
                     break;
                 }
             }
@@ -2207,8 +2253,8 @@ inline jl_value_t *modify_bits(jl_value_t *ty, char *p, uint8_t *psel, jl_value_
         else {
             char *px = lock(p, parent, needlock, isatomic);
             int success = memcmp(px, (char*)r, fsz) == 0;
-            if (!success && (!((jl_datatype_t*)rty)->layout->flags.isbitsegal || ((jl_datatype_t*)rty)->layout->flags.haspadding))
-                success = jl_egal__bits((jl_value_t*)px, r, (jl_datatype_t*)rty);
+            if (!success)
+                success = value_bits_equal(px, (char*)r, (jl_datatype_t*)rty);
             // `op` may have moved the union to another arm; then retry without writing
             if (success && isunion)
                 success = (rty == normalize_typeofbottom_layout_alias(jl_nth_union_component(ty, *psel)));
@@ -2324,8 +2370,8 @@ inline jl_value_t *replace_bits(jl_value_t *ty, char *p, uint8_t *psel, jl_value
         success = (rty == jl_typeof(expected));
         if (success) {
             success = memcmp((char*)r, (char*)expected, rsz) == 0;
-            if (!success && (!((jl_datatype_t*)rty)->layout->flags.isbitsegal || ((jl_datatype_t*)rty)->layout->flags.haspadding))
-                success = jl_egal__bits(r, expected, (jl_datatype_t*)rty);
+            if (!success)
+                success = value_bits_equal((char*)r, (char*)expected, (jl_datatype_t*)rty);
         }
         *((uint8_t*)r + fsz) = success ? 1 : 0;
         if (success) {

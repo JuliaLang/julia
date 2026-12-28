@@ -785,6 +785,21 @@ static Type *julia_memory_access_type(Type *register_type, jl_value_t *jt)
     return zext_struct_type(register_type);
 }
 
+// Whether equal values of type `dt` can have different bits in memory
+static bool has_unused_bits(jl_datatype_t *dt) JL_NOTSAFEPOINT
+{
+    if (dt == jl_bool_type || dt->layout->flags.haspadding || !dt->layout->flags.isbitsegal)
+        return true;
+    for (size_t i = 0, nf = jl_datatype_nfields(dt); i < nf; i++) {
+        if (jl_field_isptr(dt, i))
+            continue;
+        jl_value_t *ft = normalize_typeofbottom_layout_alias(jl_field_type_concrete(dt, i));
+        if (has_unused_bits((jl_datatype_t*)ft))
+            return true;
+    }
+    return false;
+}
+
 static inline void maybe_mark_argument_dereferenceable(AttrBuilder &B, jl_value_t *jt) JL_CANSAFEPOINT
 {
     B.addAttribute(Attribute::NonNull);
@@ -2956,8 +2971,7 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
             }
             else if (!isboxed) {
                 assert(jl_is_concrete_type(jltype));
-                needloop = ((jl_datatype_t*)jltype)->layout->flags.haspadding ||
-                          !((jl_datatype_t*)jltype)->layout->flags.isbitsegal;
+                needloop = has_unused_bits((jl_datatype_t*)jltype);
                 Value *SameType = emit_isa(ctx, cmpop, jltype, Twine()).first;
                 if (SameType != ConstantInt::getTrue(ctx.builder.getContext())) {
                     BasicBlock *SkipBB = BasicBlock::Create(ctx.builder.getContext(), "skip_xchg", ctx.f);
