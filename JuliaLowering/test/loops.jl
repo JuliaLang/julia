@@ -221,6 +221,51 @@ let
 end
 """)
 
+# Jumps in the assignment to the loop variable. `continue` skips to the next element,
+# so the iteration state must have been assigned before.
+@testset "jump in loop variable $lhs" for (lhs, itr) in [
+        "i::T" => "1:3"
+        "(i, j::T)" => "zip(1:3, 4:6)"
+        "(; i, j::T)" => "[(i=1, j=4), (i=2, j=5), (i=3, j=6)]"
+        "k in 1:1, i::T" => "1:3"
+    ], run in (jl_eval, fl_eval)
+    code(jump) = """
+    let a = [], n = 0
+        for $(replace(lhs, "T" => "((n += 1) == 1 ? $jump : Int)")) in $itr
+            push!(a, i)
+            @label skip
+        end
+        a
+    end
+    """
+    @test run(test_mod, code("continue")) == [2, 3]
+    @test run(test_mod, code("(@goto skip)")) == [2, 3]
+    @test run(test_mod, code("break")) == []
+end
+
+@testset "continue in every loop variable" for run in (jl_eval, fl_eval)
+    f = run(test_mod, """
+    function (T)
+        a = []
+        for j in 1:2
+            for i::@something(T, continue) in 1:2
+                push!(a, i)
+            end
+        end
+        a
+    end
+    """)
+    @test Base.invokelatest(f, Int) == [1, 2, 1, 2]
+    @test Base.invokelatest(f, nothing) == []
+end
+
+# ... which is not possible in a comprehension, or for the variable of an outer loop
+@testset "invalid continue in loop variable" for run in (jl_eval, fl_eval)
+    @test_throws "continue" run(test_mod, "[i for i::(continue) in 1:3]")
+    @test_throws "continue" run(test_mod, "Int[i for i::(continue) in 1:3]")
+    @test_throws "continue" run(test_mod, "for i::(continue) in 1:3, j in 1:2; end")
+end
+
 end
 
 

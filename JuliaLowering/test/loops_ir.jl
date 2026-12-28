@@ -68,10 +68,10 @@ end
 5   (call top.not_int %₄)
 6   (gotoifnot %₅ label₁₉)
 7   slot₁/
-8   (= slot₂/x (call core.getfield %₇ 1))
-9   (call core.getfield %₇ 2)
+8   (call core.getfield %₇ 2)
+9   (= slot₂/x (call core.getfield %₇ 1))
 10  TestMod.body
-11  (= slot₁/ (call top.iterate %₁ %₉))
+11  (= slot₁/ (call top.iterate %₁ %₈))
 12  slot₁/
 13  (call core.=== %₁₂ core.nothing)
 14  (call top.not_int %₁₃)
@@ -98,8 +98,8 @@ end
 5   (call top.not_int %₄)
 6   (gotoifnot %₅ label₃₆)
 7   slot₁/
-8   (= slot₂/x (call core.getfield %₇ 1))
-9   (call core.getfield %₇ 2)
+8   (call core.getfield %₇ 2)
+9   (= slot₂/x (call core.getfield %₇ 1))
 10  TestMod.ys
 11  (= slot₃/ (call top.iterate %₁₀))
 12  slot₃/
@@ -109,16 +109,16 @@ end
 16  slot₂/x
 17  (= slot₄/x %₁₆)
 18  slot₃/
-19  (= slot₅/y (call core.getfield %₁₈ 1))
-20  (call core.getfield %₁₈ 2)
+19  (call core.getfield %₁₈ 2)
+20  (= slot₅/y (call core.getfield %₁₈ 1))
 21  (= slot₄/x 10)
-22  (= slot₃/ (call top.iterate %₁₀ %₂₀))
+22  (= slot₃/ (call top.iterate %₁₀ %₁₉))
 23  slot₃/
 24  (call core.=== %₂₃ core.nothing)
 25  (call top.not_int %₂₄)
 26  (gotoifnot %₂₅ label₂₈)
 27  (goto label₁₆)
-28  (= slot₁/ (call top.iterate %₁ %₉))
+28  (= slot₁/ (call top.iterate %₁ %₈))
 29  slot₁/
 30  (call core.=== %₂₉ core.nothing)
 31  (call top.not_int %₃₀)
