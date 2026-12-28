@@ -857,6 +857,28 @@ isinf_real(x::Real) = isinf(x)
 isinf_real(x::Complex) = isinf(real(x)) && isfinite(imag(x))
 isinf_real(x::Number) = false
 
+# For complex z, sinpi(z) and cospi(z) grow like exp(π*abs(imag(z))), and may overflow even if
+# sinc(z) and cosc(z) are finite. If this is why q, the value computed from them, is not finite,
+# return f(s, c, z)*E instead, where E = exp(π*abs(imag(z)))/2, sinpi(z) == s*E and
+# cospi(z) == c*E up to rounding. The function f must be linear in (s, c).
+function rescale_sincospi(f, q::Complex{T}, z::Complex{T}) where {T<:AbstractFloat}
+    x, y = reim(z)
+    # cosh(π*y) and abs(sinh(π*y)) must both round to E
+    if !isfinite(x) || abs(tanh(pi*y)) != 1
+        return q
+    end
+    # The result is infinite long before this limit, and beyond it the signs of its real and
+    # imaginary parts no longer depend on abs(y). So this gives the right infinity for y == ±Inf.
+    y = clamp(y, -inv(eps(T)), inv(eps(T)))
+    sx, cx = sincospi(x)
+    s = Complex(sx, flipsign(cx, y))
+    c = Complex(cx, -flipsign(sx, y))
+    # Multiply by E in two steps, so that nothing overflows unless the result does.
+    # e must be finite, since 0*Inf is NaN.
+    e = min(exp(abs(y)*(T(pi)/2)), floatmax(T))
+    return (f(s, c, Complex(x, y))*e)*(e/2)
+end
+
 """
     sinc(x::T) where {T <: Number} -> float(T)
 
@@ -868,11 +890,16 @@ See also [`cosc`](@ref), its derivative.
 """
 sinc(x::Number) = _sinc(float(x))
 sinc(x::Integer) = iszero(x) ? one(x) : zero(x)
-_sinc(x::Number) = iszero(x) ? one(x) : isinf_real(x) ? zero(x) : sinpi(x)/(pi*x)
+_sinc(x::Number) = iszero(x) ? one(x) : isinf_real(x) ? zero(x) : _sinc_generic(x)
+_sinc_generic(x::Number) = sinpi(x)/(pi*x)
+function _sinc_generic(x::Complex{<:AbstractFloat})
+    q = sinpi(x)/(pi*x)
+    return isfinite(q) ? q : rescale_sincospi((s, c, z) -> s/z/pi, q, x)
+end
 _sinc_threshold(::Type{Float64}) = 0.001
 _sinc_threshold(::Type{Float32}) = 0.05f0
 @inline _sinc(x::Union{T,Complex{T}}) where {T<:Union{Float32,Float64}} =
-    fastabs(x) < _sinc_threshold(T) ? evalpoly(x^2, (T(1), -T(pi)^2/6, T(pi)^4/120)) : isinf_real(x) ? zero(x) : sinpi(x)/(pi*x)
+    fastabs(x) < _sinc_threshold(T) ? evalpoly(x^2, (T(1), -T(pi)^2/6, T(pi)^4/120)) : isinf_real(x) ? zero(x) : _sinc_generic(x)
 _sinc(x::Float16) = Float16(_sinc(Float32(x)))
 _sinc(x::ComplexF16) = ComplexF16(_sinc(ComplexF32(x)))
 
@@ -890,6 +917,11 @@ cosc(x::Number) = _cosc(float(x))
 function _cosc_generic(x)
     pi_x = pi * x
     (pi_x*cospi(x)-sinpi(x))/(pi_x*x)
+end
+function _cosc_generic(x::Complex{<:AbstractFloat})
+    pi_x = pi * x
+    q = (pi_x*cospi(x)-sinpi(x))/(pi_x*x)
+    return isfinite(q) ? q : rescale_sincospi((s, c, z) -> (c - s/(pi*z))/z, q, x)
 end
 function _cosc(x::Number)
     # naive cosc formula is susceptible to catastrophic

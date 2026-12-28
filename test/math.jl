@@ -819,6 +819,27 @@ end
     end
 end
 
+# issue #14914
+@testset "sinc/cosc with a large imaginary part" begin
+    xs = (0, 0.25, 0.5, 0.8, 1, 1.5, 2, 1000, 12345.5)
+    @testset "$f(::Complex{$T})" for f in (sinc, cosc), T in (Float32, Float64)
+        # sinpi and cospi overflow for most of these, but sinc and cosc don't
+        for y in (T === Float32 ? (27.5, 28.25, 28.75, 29.25) : (223.5, 225.75, 226.25, 226.75)),
+            x in xs, sx in (1, -1), sy in (1, -1)
+
+            z = Complex{T}(sx*x, sy*y)
+            @test isfinite(f(z))
+            @test f(z) ≈ Complex{T}(f(big(z))) rtol=1000*eps(T)
+        end
+    end
+    @testset "$f(::Complex{$T}) is infinite" for f in (sinc, cosc), T in (Float16, Float32, Float64, BigFloat)
+        for y in (1000, Inf), x in xs, sx in (1, -1), sy in (1, -1)
+            z = Complex{T}(sx*x, sy*y)
+            @test ComplexF64(f(z)) == ComplexF64(f(complex(big(real(z)), big(sy*1000))))
+        end
+    end
+end
+
 @testset "accuracy of `sinpi`, `cospi` around the origin" begin
     for f in (sinpi, cospi)
         for t in (Float32, Float64)
