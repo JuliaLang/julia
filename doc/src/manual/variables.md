@@ -244,12 +244,12 @@ functions that mutate one or more of their arguments have names ending with `!`.
 While Julia imposes few restrictions on valid names, it has become useful to adopt the following
 conventions:
 
-  * Names of variables are in lower case.
-  * Word separation can be indicated by underscores (`'_'`), but use of underscores is discouraged
-    unless the name would be hard to read otherwise.
+  * Names of variables are in lower case. Word separation can be indicated by underscores (`'_'`),
+    but use of underscores is discouraged unless the name would be hard to read otherwise.
   * Names of `Type`s and `Module`s begin with a capital letter and word separation is shown with upper
     camel case instead of underscores.
-  * Names of `function`s and `macro`s are in lower case, without underscores.
+  * Names of `function`s and `macro`s are in snake case: lower case, with words separated by
+    underscores, as in [`count_zeros`](@ref).
   * Functions that write to their arguments have names that end in `!`. These are sometimes called
     "mutating" or "in-place" functions because they are intended to produce changes in their arguments
     after the function is called, not just return a value.
