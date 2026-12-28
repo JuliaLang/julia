@@ -182,6 +182,9 @@ lattice element, `LimitedAccuracy(T)` is considered ε smaller than the
 corresponding lattice element `T`, but in particular, all lattice elements that
 are `⊑ T` (but not equal `T`) are also `⊑ LimitedAccuracy(T)`.
 
+If two `LimitedAccuracy` elements wrap equal types, the wider one is the one that lacks the
+outermost cause that they do not have in common. It is widened to `T` no later than the other.
+
 The `causes` list is used to determine whether a particular cause of limitation is
 inevitable and if so, widening `LimitedAccuracy(T)` back to `T`. For example,
 in the call stacks above, if any call to `A` always leads back to `A`, then
@@ -395,6 +398,19 @@ end
 ignorelimited(@nospecialize typ) = typ
 ignorelimited(typ::LimitedAccuracy) = typ.typ
 
+# Compare the causes of two `LimitedAccuracy` elements that wrap equal types.
+# `merge_causes` returns one of the two sets, so this has to be a total order.
+function issubcauses(causesa::IdSet{InferenceState}, causesb::IdSet{InferenceState})
+    outermost = typemax(Int) # of the causes that are only in `causesa`
+    for cause in causesa
+        cause in causesb || (outermost = min(outermost, cause.frameid))
+    end
+    for cause in causesb
+        cause in causesa || cause.frameid >= outermost || return false
+    end
+    return true
+end
+
 # lattice order
 # =============
 
@@ -414,7 +430,7 @@ ignorelimited(typ::LimitedAccuracy) = typ.typ
 
     # a and b's unlimited types are equal.
     isa(a, LimitedAccuracy) || return false # b is limited, so ε smaller
-    return b.causes ⊆ a.causes
+    return issubcauses(a.causes, b.causes)
 end
 
 @nospecializeinfer function ⊑(lattice::AnyConditionalsLattice, @nospecialize(a), @nospecialize(b))
