@@ -59,6 +59,7 @@ typedef struct {
     jl_value_t *gcroot[2];     // GC roots for strings [f_name, f_lib]
 
     const jl_codegen_output_t::foreign_link_policy_t *link; // set if linked natively
+    Constant *native;          // the symbol itself, if linked natively but bound lazily
 
     // Static name resolution (compile-time known)
     const char *f_name;        // static function name
@@ -161,8 +162,9 @@ static Value *runtime_sym_lookup(
     // otherwise it emits:
     //   global void **llvmgv
     //   if (*llvmgv == NULL)
-    //       *llvmgv = jl_lazy_load_and_lookup(f_lib_expr, f_name_expr);
+    //       *llvmgv = jl_lazy_load_and_lookup(f_lib_expr, f_name_expr, native);
     //   return (*llvmgv)
+    // where `native` is the symbol for the system linker to resolve, if linked natively
     auto T_pvoidfunc = getPointerTy(irbuilder.getContext());
     BasicBlock *enter_bb = irbuilder.GetInsertBlock();
     BasicBlock *dlsym_lookup = BasicBlock::Create(irbuilder.getContext(), "dlsym");
@@ -222,7 +224,10 @@ static Value *runtime_sym_lookup(
             lib_val = boxed(ctx, emit_expr(ctx, symarg.f_lib_expr));
         else
             lib_val = ConstantPointerNull::get(ctx.types().T_prjlvalue);
-        llvmf = irbuilder.CreateCall(prepare_call(jllazydlsym_func), {lib_val, fname_val});
+        Value *native = symarg.native;
+        if (native == nullptr)
+            native = ConstantPointerNull::get(getPointerTy(irbuilder.getContext()));
+        llvmf = irbuilder.CreateCall(prepare_call(jllazydlsym_func), {lib_val, fname_val, native});
     }
     StoreInst *store = irbuilder.CreateAlignedStore(llvmf, llvmgv, Align(sizeof(void*)));
     store->setAtomic(AtomicOrdering::Release);
@@ -682,6 +687,16 @@ static void set_native_link_storage(jl_codectx_t &ctx, GlobalValue *GV,
         GV->setDLLStorageClass(GlobalValue::DLLImportStorageClass);
 }
 
+// Same as a typical "PTLS" link, but with the `native` field setup by the linker
+static Value *emit_native_link(jl_codectx_t &ctx, native_sym_arg_t symarg, GlobalValue *GV) JL_CANSAFEPOINT
+{
+    set_native_link_storage(ctx, GV, *symarg.link);
+    if (symarg.f_lib_expr == nullptr)
+        return GV;
+    symarg.native = GV;
+    return runtime_sym_lookup(ctx, symarg, ctx.f);
+}
+
 // `id` is the ID of the `ccall` or `cglobal` (svec(owner, k[, convention])), or NULL
 static void interpret_foreignsymbol(jl_codectx_t &ctx, native_sym_arg_t &out, jl_value_t *arg,
                                     jl_value_t *id) JL_CANSAFEPOINT
@@ -697,15 +712,22 @@ static void interpret_foreignsymbol(jl_codectx_t &ctx, native_sym_arg_t &out, jl
 
     // Check if this is a tuple (normalized by julia-syntax.scm)
     if (jl_is_expr(arg) && ((jl_expr_t*)arg)->head == jl_tuple_sym) {
-        // A native link gives the linker symbol, so skip the name and library lookup.
+        size_t nargs = jl_expr_nargs(arg);
+        jl_array_t *tuple_args = ((jl_expr_t*)arg)->args;
+
+        // A native link gives the linker symbol, so skip the name lookup.
         out.link = native_link(ctx, id);
         if (out.link) {
             out.f_name = out.link->symbol;
+            if (nargs == 2) {
+                // A library object (e.g. a `LazyLibrary`) must still be opened on first use
+                jl_value_t *lib_arg = jl_array_ptr_ref(tuple_args, 1);
+                jl_value_t *lib_val = static_eval(ctx, lib_arg);
+                if (lib_val == nullptr || !(jl_is_symbol(lib_val) || jl_is_string(lib_val)))
+                    out.f_lib_expr = lib_arg;
+            }
             return;
         }
-
-        size_t nargs = jl_expr_nargs(arg);
-        jl_array_t *tuple_args = ((jl_expr_t*)arg)->args;
 
         if (nargs == 1) {
             // Single element tuple: (func_name,) - use default library
@@ -785,16 +807,14 @@ static jl_cgval_t emit_cglobal(jl_codectx_t &ctx, jl_value_t **args, size_t narg
         JL_GC_PUSH2(&sym.gcroot[0], &sym.gcroot[1]);
         interpret_foreignsymbol(ctx, sym, arg, nargs == 2 ? jl_quotenode_value(args[1]) : NULL);
         Value *res;
-        if (auto *link = sym.link) {
-            // the symbol itself, for the system linker to resolve
+        if (sym.link) {
             assert(sym.f_name != nullptr); // set from `link` by interpret_foreignsymbol
             GlobalValue *GV = jl_Module->getNamedValue(sym.f_name);
             if (GV == nullptr)
                 GV = new GlobalVariable(*jl_Module, getInt8Ty(ctx.builder.getContext()),
                                         /*isConstant=*/false, GlobalVariable::ExternalLinkage,
                                         nullptr, sym.f_name);
-            set_native_link_storage(ctx, GV, *link);
-            res = GV;
+            res = emit_native_link(ctx, sym, GV);
         }
         else {
             res = runtime_sym_lookup(ctx, sym, ctx.f);
@@ -2336,14 +2356,12 @@ jl_cgval_t function_sig_t::emit_a_ccall(
             emit_error(ctx, "ccall: Had name expression, but symbol lookup was disabled");
         llvmf = jl_Module->getOrInsertFunction(symarg.f_name, functype).getCallee();
     }
-    else if (auto *link = symarg.link) {
-        // a direct call, for the system linker to resolve
+    else if (symarg.link) {
         ++NativeCCalls;
         llvmf = jl_Module->getOrInsertFunction(symarg.f_name, functype).getCallee();
-        if (auto *F = dyn_cast<Function>(llvmf); F && F->isDeclaration()) {
+        if (auto *F = dyn_cast<Function>(llvmf); F && F->isDeclaration())
             F->setCallingConv(cc);
-            set_native_link_storage(ctx, F, *link);
-        }
+        llvmf = emit_native_link(ctx, symarg, cast<GlobalValue>(llvmf));
         native = true;
     }
     else {

@@ -702,7 +702,7 @@ jl_value_t *jl_lookup_foreignsymbol(jl_value_t *v)
             jl_error("cglobal function name tuple can have at most 2 elements");
         }
     }
-    void *ptr = jl_lazy_load_and_lookup(f_lib, v);
+    void *ptr = jl_lazy_load_and_lookup(f_lib, v, NULL);
     JL_GC_POP();
     jl_value_t *jv = jl_gc_alloc(jl_current_task->ptls, sizeof(void*), jl_voidpointer_type);
     *(void**)jl_data_ptr(jv) = ptr;
