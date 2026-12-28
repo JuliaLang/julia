@@ -526,6 +526,44 @@ let f = f54357(+, Tuple{Int,Int})
     @test g(32.0, 34.0) === 66.0
 end
 
+# A function that creates a closure must only refer to the compiled code of the closure if it is
+# invalidated together with that code
+@testset "code of the closure is invalidated after it was compiled" begin
+    m = Module()
+    oc_expr(allow_partial) =
+        Expr(:opaque_closure, Tuple{Int}, Int, Int, allow_partial, :(y -> callee(x)::Int + y))
+    Core.eval(m, quote
+        callee(::Int) = 1
+        # too many methods for an edge from a call with an argument of unknown type
+        for T in (Int8, Int16, Int128, UInt8, UInt16) # not `Int`, on any system
+            @eval callee(::$(Expr(:$, :T))) = 0
+        end
+        partial(x, y) = (used(y); $(oc_expr(true)))
+        no_partial(x, y) = (used(y); $(oc_expr(false)))
+        @inline inlined(x) = $(oc_expr(false))
+        no_partial_inlined(x, y) = (used(y); inlined(x))
+        # inference only looks at the closure for `x::Any`, but codegen knows the type of `x`
+        Base.@nospecializeinfer @inline inlined_nospec(@nospecialize(x)) = $(oc_expr(true))
+        partial_inlined_nospec(x, y) = (used(y); inlined_nospec(x))
+        creators = (partial, no_partial, no_partial_inlined, partial_inlined_nospec)
+        call(oc) = oc(0)
+        # `invokelatest` keeps `create` from being inlined and compiled again here
+        results(y) = Any[call(invokelatest(create, 1, y)) for create in creators]
+        @noinline used(::Int) = nothing
+    end)
+    # compile the closures, and then other code that creates them
+    @test @invokelatest(m.results(1)) == [1, 1, 1, 1]
+    Core.eval(m, :(@noinline used(::Float64) = nothing))
+    @test @invokelatest(m.results(1.0)) == [1, 1, 1, 1]
+    Core.eval(m, :(callee(::Int) = 2))
+    @test @invokelatest(m.results(1)) == [2, 2, 2, 2]
+    @test @invokelatest(m.results(1.0)) == [2, 2, 2, 2]
+    # code that has an edge may still refer to the code of the closure directly
+    may_refer(f) = only(stmt.args[4] for stmt in only(code_typed(f, (Int, Int)))[1].code
+                        if Meta.isexpr(stmt, :new_opaque_closure))
+    @test may_refer.(Core.eval(m, :creators)) == (true, false, false, false)
+end
+
 # 49659: signature-scoped typevar shouldn't fail in lowering
 @test_throws "must be a tuple type" @opaque ((x::T,y::T) where {T}) -> 123
 
