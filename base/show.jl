@@ -1,7 +1,7 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-using .Meta: _isoperator, is_id_start_char, is_unary_and_binary_operator,
-    is_valid_identifier
+using .Meta: _isoperator, is_id_start_char, is_normalized_name,
+    is_unary_and_binary_operator, is_valid_identifier
 
 function show(io::IO, ::MIME"text/plain", u::UndefInitializer)
     show(io, u)
@@ -2042,7 +2042,8 @@ function show_quoted_sym(io::IO, sym::Symbol)
     if sym in quoted_syms
         print(io, ":(", sym, ")")
     else
-        if isidentifier(sym) || (_isoperator(sym) && sym !== Symbol("'"))
+        if isidentifier(sym) ||
+                (_isoperator(sym) && sym !== Symbol("'") && is_normalized_name(string(sym)))
             print(io, ":", sym)
         else
             print(io, "Symbol(", repr(String(sym)), ")")

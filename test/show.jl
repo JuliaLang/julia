@@ -625,6 +625,21 @@ end
     end
 end
 
+# issue #60429: The same for an operator's spelling.
+@testset "Operator normalization" begin
+    for (spelling, normalized) in (("\u2212", "-"), ("\u00b7", "\u22c5"), ("\u0387", "\u22c5"),
+                                   (".\u2212", ".-"), ("\u2212=", "-="), ("\u2212\u2081", "-\u2081"),
+                                   ("<\u0338", "\u226e"), ("+\u0340", "+\u0300"))
+        sym = Symbol(spelling)
+        @test Meta.isoperator(sym)
+        @test repr(sym) == "Symbol($(repr(spelling)))"
+        @test eval(Meta.parse(repr(sym))) === sym
+        sym = Symbol(normalized)
+        @test repr(sym) == ":$normalized"
+        @test eval(Meta.parse(repr(sym))) === sym
+    end
+end
+
 # issue #32408: Printing of names which are invalid identifiers
 # Invalid identifiers which need `var` quoting:
 @test sprint(show, Expr(:call, :foo, Symbol("##")))   == ":(foo(var\"##\"))"
