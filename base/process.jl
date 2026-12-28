@@ -316,6 +316,10 @@ setup_stdio(stdio::AbstractPipe, readable::Bool) =
     setup_stdio(readable ? pipe_reader(stdio) : pipe_writer(stdio), readable)
 
 function setup_stdio(stdio::IOStream, child_readable::Bool)
+    # The child gets only the descriptor. Let it start at the position of the stream,
+    # after everything that was written to it.
+    bad = @_lock_ios stdio ccall(:ios_sync_offset, Cint, (Ptr{Cvoid},), stdio.ios) != 0
+    systemerror("flush", bad)
     io = RawFD(fd(stdio))
     return (io, false)
 end

@@ -97,6 +97,8 @@ JL_DLLEXPORT int ios_trunc(ios_t *s, size_t size) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int ios_eof(ios_t *s);
 JL_DLLEXPORT int ios_eof_blocking(ios_t *s);
 JL_DLLEXPORT int ios_flush(ios_t *s) JL_NOTSAFEPOINT;
+// flush, and make the file offset of the descriptor agree with the position of the stream
+JL_DLLEXPORT int ios_sync_offset(ios_t *s) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int ios_close(ios_t *s) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int ios_isopen(ios_t *s);
 JL_DLLEXPORT char *ios_take_buffer(ios_t *s, size_t *psize) JL_NOTSAFEPOINT;  // nul terminate and release buffer to caller

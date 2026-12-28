@@ -703,6 +703,24 @@ int ios_flush(ios_t *s)
     return 0;
 }
 
+// Prepare for another user of the same descriptor, such as a child process that inherits it:
+// write out our data, move the file offset back over the data that we read ahead, and forget
+// the offset and whether it is at the end, since the other user can move it. If the descriptor
+// is not seekable, the data that was read ahead stays in the buffer.
+// Returns the same as ios_flush.
+int ios_sync_offset(ios_t *s)
+{
+    int err = ios_flush(s);
+    if (s->bm == bm_mem)
+        return err;
+    if (s->state == bst_rd && s->size > 0 &&
+        lseek(s->fd, (off_t)(s->bpos - s->size), SEEK_CUR) != (off_t)-1)
+        s->bpos = s->size = 0;
+    s->fpos = -1;
+    s->_eof = 0;
+    return err;
+}
+
 int ios_close(ios_t *s)
 {
     int err = ios_flush(s);
