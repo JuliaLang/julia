@@ -10807,6 +10807,7 @@ static jl_llvm_functions_t
         ssize_t line0; // if this represents pc=1, then also cover the entry to the function (pc=0)
         StringRef deffile;
         ssize_t defline; // for an inlined frame, the definition line of its method, covered on entry to the frame
+        jl_value_t *func; // rooted by src->debuginfo
         bool is_user_code;
         int32_t edgeid;
         bool sameframe(const DebugLineTable &other) const {
@@ -10819,12 +10820,56 @@ static jl_llvm_functions_t
     topinfo.line = toplineno;
     topinfo.line0 = 0;
     topinfo.defline = 0;
+    topinfo.func = (jl_value_t*)lam;
     topinfo.is_user_code = mod_is_user_mod;
     topinfo.loc = topdebugloc;
     topinfo.edgeid = 0;
     SmallVector<DebugLineTable, 0> prev_lineinfo, new_lineinfo;
     // toplevel code has no CodeInstance for a backtrace to rebuild its frames from
     const bool inline_scopes = ctx.params->debug_info_inline_scopes || !jl_is_method(ctx.linfo->def.method);
+    // Without inline scopes, backtraces find the inlined frames by the statement number in the
+    // DWARF column. LLVM drops the column when it merges two statements, but it keeps their
+    // nearest common scope. So put a statement with inlined frames in nested scopes, which
+    // stand for the functions of these frames, from the outermost to the innermost, and then
+    // for their lines. The discriminator of such a scope says which frames it stands for.
+    // The line table only has the discriminator of the innermost scope, so give each statement
+    // its own innermost scope without one: then only merged code takes more space.
+    // To save compile time, do this only for statements that an error can come from.
+    auto can_show_in_backtrace = [&](size_t i) {
+        jl_value_t *stmt = jl_array_ptr_ref(stmts, i);
+        if (jl_is_expr(stmt) && ((jl_expr_t*)stmt)->head == jl_invoke_sym)
+            return true;
+        return i >= jl_array_dim0(src->ssaflags) ||
+            (jl_array_data(src->ssaflags, uint32_t)[i] & IR_FLAG_NOTHROW) == 0;
+    };
+    std::map<std::pair<DIScope*, SmallVector<uintptr_t, 4>>, DIScope*> frame_scopes;
+    auto nest_in_frame_scopes = [&](DILocation *loc, size_t outerpc) -> DILocation* {
+        DIScope *scope = loc->getScope();
+        DIFile *difile = scope->getFile();
+        uint32_t depth = 0;
+        auto nest = [&](ArrayRef<uintptr_t> key, jl_shared_lines_t lines) {
+            DIScope *&inner = frame_scopes[{scope, SmallVector<uintptr_t, 4>(key)}];
+            if (!inner)
+                inner = dbuilder.createLexicalBlockFile(scope, difile,
+                    jl_encode_shared_frames(outerpc, depth, lines));
+            scope = inner;
+        };
+        SmallVector<uintptr_t, 8> all_lines;
+        for (const DebugLineTable &info : ArrayRef(new_lineinfo).drop_front()) {
+            if (depth == JL_SHARED_FRAMES_MAX_DEPTH)
+                break;
+            depth++;
+            // `outerpc` stands for all statements in this scope, so they need the same outermost line
+            nest({(uintptr_t)info.func, (uintptr_t)info.file.data(), loc->getLine()}, JL_SHARED_FUNCTIONS);
+            all_lines.push_back(info.line);
+        }
+        nest(all_lines.back(), JL_SHARED_INNERMOST_LINE);
+        nest(all_lines, JL_SHARED_ALL_LINES);
+        // if the statement number doesn't fit into the column, keep the discriminator instead
+        if (loc->getColumn() != 0)
+            scope = DILexicalBlockFile::getDistinct(ctx.builder.getContext(), scope, difile, 0);
+        return DILocation::get(ctx.builder.getContext(), loc->getLine(), loc->getColumn(), scope, NULL);
+    };
     auto update_lineinfo = [&](size_t outerpc) {
         std::function<bool(jl_debuginfo_t *, jl_value_t *, size_t, size_t, bool)>
             append_lineinfo = [&](jl_debuginfo_t *debuginfo, jl_value_t *func, size_t to,
@@ -10854,6 +10899,7 @@ static jl_llvm_functions_t
                     if (pc > 0 && jl_is_string(debuginfo->linetable))
                         info.line = std::max(0, jl_cdi_firstxy(debuginfo, pc).first);
                     info.defline = to != 0 ? coverageDefLine(func, info.deffile) : 0;
+                    info.func = func;
                     info.line0 = 0;
                     if (pc == 1) {
                         int32_t line0 = jl_cdi_external_firstline(debuginfo);
@@ -10932,11 +10978,15 @@ static jl_llvm_functions_t
         prev_lineinfo.truncate(0);
         std::swap(prev_lineinfo, new_lineinfo);
         bool updated = append_lineinfo(src->debuginfo, (jl_value_t*)lam, 0, outerpc, true);
-        if (!updated)
+        if (!updated) {
             std::swap(prev_lineinfo, new_lineinfo);
-        else
-            assert(new_lineinfo.size() > 0);
-        return updated;
+            return false;
+        }
+        assert(new_lineinfo.size() > 0);
+        if (debug_enabled && !inline_scopes && new_lineinfo.size() > 1 &&
+            outerpc <= JL_SHARED_FRAMES_MAX_PC && can_show_in_backtrace(outerpc - 1))
+            new_lineinfo.back().loc = nest_in_frame_scopes(new_lineinfo.front().loc, outerpc);
+        return true;
     };
 
     SmallVector<MDNode*, 0> aliasscopes;

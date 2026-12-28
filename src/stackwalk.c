@@ -1050,6 +1050,93 @@ static int jl_unw_step(bt_cursor_t *cursor, int from_signal_handler, uintptr_t *
 }
 #endif
 
+typedef struct {
+    jl_value_t *func;
+    const char *file;
+    int line;
+} debuginfo_frame_t;
+
+// Append the frames of statement `pc` to the `n` ones in `frames`, outermost first, in the
+// same order as `update_lineinfo` in codegen.cpp. Returns the new number of frames, which
+// can be more than the `max` ones that are stored. Adds none if `pc` is out of range.
+static size_t debuginfo_frames(jl_debuginfo_t *debuginfo, jl_value_t *func, size_t pc,
+                               debuginfo_frame_t *frames, size_t n, size_t max) JL_NOTSAFEPOINT
+{
+    if (!jl_is_symbol(debuginfo->def)) // this is a path or
+        func = debuginfo->def; // this is inlined code
+    struct jl_codeloc_t stmt = jl_uncompress1_codeloc(debuginfo, pc);
+    if (stmt.loc < 0)
+        return n;
+    if (pc > 0 && jl_is_debuginfo(debuginfo->linetable)) {
+        n = debuginfo_frames((jl_debuginfo_t*)debuginfo->linetable, func, stmt.loc, frames, n, max);
+    }
+    else {
+        if (n < max) {
+            int line = pc > 0 ? jl_cdi_firstxy(debuginfo, pc).first : stmt.loc;
+            frames[n].func = func;
+            frames[n].file = jl_cdi_file(debuginfo);
+            frames[n].line = line < 0 ? 0 : line;
+        }
+        n++;
+    }
+    if (stmt.to != 0)
+        n = debuginfo_frames((jl_debuginfo_t*)jl_svecref(debuginfo->edges, stmt.to - 1), NULL,
+                             stmt.pc, frames, n, max);
+    return n;
+}
+
+// If `frames` is for merged code, add the inlined frames that the merged statements have in
+// common. Returns the new number of frames.
+static int add_shared_frames(jl_frame_t **frames, int n) JL_NOTSAFEPOINT
+{
+    if (n != 1)
+        return n;
+    jl_frame_t outer = (*frames)[0];
+    if (outer.fromC || outer.shared_frames == 0 || outer.ci == NULL)
+        return n;
+    jl_debuginfo_t *di = jl_atomic_load_relaxed(&outer.ci->debuginfo);
+    if (di == NULL || !jl_is_debuginfo(di))
+        return n;
+    jl_value_t *def = (jl_value_t*)jl_get_ci_mi(outer.ci);
+    size_t pc = outer.shared_frames >> 9;
+    size_t depth = (outer.shared_frames >> 2) & JL_SHARED_FRAMES_MAX_DEPTH;
+    int lines = outer.shared_frames & 3;
+
+    debuginfo_frame_t found[JL_SHARED_FRAMES_MAX_DEPTH + 1], other[JL_SHARED_FRAMES_MAX_DEPTH + 1];
+    // ignore debuginfo that isn't from the same code
+    if (debuginfo_frames(di, def, pc, found, 0, depth + 1) <= depth || found[0].line != outer.line)
+        return n;
+    if (lines != JL_SHARED_ALL_LINES) {
+        // Every statement with these frames may be one of the merged ones, so keep only the
+        // lines that are the same in all of them.
+        int innermost_line = found[depth].line;
+        size_t nother;
+        for (pc = 1; (nother = debuginfo_frames(di, def, pc, other, 0, depth + 1)) != 0; pc++) {
+            int same = nother > depth && other[0].line == found[0].line;
+            for (size_t i = 0; same && i <= depth; i++)
+                same = other[i].func == found[i].func && other[i].file == found[i].file;
+            for (size_t i = 1; same && i <= depth; i++) {
+                if (other[i].line != found[i].line)
+                    found[i].line = 0;
+            }
+        }
+        if (lines == JL_SHARED_INNERMOST_LINE)
+            found[depth].line = innermost_line;
+    }
+
+    free(*frames);
+    *frames = (jl_frame_t*)calloc(depth + 1, sizeof(jl_frame_t));
+    (*frames)[depth] = outer;
+    for (size_t i = 1; i <= depth; i++) {
+        jl_frame_t *frame = &(*frames)[depth - i];
+        jl_copy_str(&frame->func_name, jl_debuginfo_name(found[i].func));
+        jl_copy_str(&frame->file_name, found[i].file);
+        frame->line = found[i].line;
+        frame->inlined = 1;
+    }
+    return depth + 1;
+}
+
 JL_DLLEXPORT jl_value_t *jl_lookup_code_address(void *ip, int skipC) JL_CANSAFEPOINT
 {
     jl_task_t *ct = jl_current_task;
@@ -1057,6 +1144,7 @@ JL_DLLEXPORT jl_value_t *jl_lookup_code_address(void *ip, int skipC) JL_CANSAFEP
     int8_t gc_state = jl_gc_safe_enter(ct->ptls);
     int n = jl_getFunctionInfo(&frames, (uintptr_t)ip, skipC, 0);
     jl_gc_safe_leave(ct->ptls, gc_state);
+    n = add_shared_frames(&frames, n);
     jl_value_t *rs = (jl_value_t*)jl_alloc_svec(n);
     JL_GC_PUSH1(&rs);
     for (int i = 0; i < n; i++) {
@@ -1116,6 +1204,7 @@ void jl_fprint_native_codeloc(ios_t *s, uintptr_t ip) JL_NOTSAFEPOINT
     jl_frame_t *frames = NULL;
     int n = jl_getFunctionInfo(&frames, ip, 0, 0);
     int i;
+    n = add_shared_frames(&frames, n);
 
     // Like StackTraces.lookup: when DWARF gives a statement index for the outermost
     // frame, rebuild the inlined frames from the CodeInstance debuginfo, since image
