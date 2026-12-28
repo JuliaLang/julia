@@ -581,12 +581,12 @@ end
         end
         g()""")
     # A genuine (local-name / escaping) closure captures the type as a *field*.
-    @test_throws ErrorException cc("""
+    @test_throws LoweringError cc("""
         let t = Csize_t
             g() = ccall(:strlen, t, (Cstring,), "asdfg")
             g()
         end""")
-    @test_throws ErrorException cc("""
+    @test_throws LoweringError cc("""
         let a = Cstring
             g(s) = ccall(:strlen, Csize_t, (a,), s)
             g("asdfg")
@@ -607,7 +607,7 @@ end
             @cfunction(fcb, RT, (Int,))
         end
         g()""")
-    @test_throws UndefVarError cc("""
+    @test_throws LoweringError cc("""
         let RT = Int
             fcb(x) = x + 1
             g() = @cfunction(fcb, RT, (Int,))
@@ -620,7 +620,7 @@ end
             ccall((:ctest, lib), Complex{Int}, (Complex{Int},), 10+20im)
         end
         g()""")
-    @test_throws TypeError cc("""
+    @test_throws LoweringError cc("""
         let lib = "libccalltest"
             g() = ccall((:ctest, lib), Complex{Int}, (Complex{Int},), 10+20im)
             g()
@@ -652,6 +652,27 @@ end
         g() = ccall(nm, Csize_t, (Cstring,), "asdfg")
         g()
     end""")
+
+    # issue #64074: the error names the operand, whether or not the captured
+    # variable is boxed, and whatever captures it
+    for (operand, x, expr) in [
+            ("ccall return type", "Int", "ccall(:f, x, ())"),
+            ("ccall argument type", "Int", "ccall(:f, Cvoid, (Ptr{x},), C_NULL)"),
+            ("function name and library expression", "\"lib\"", "ccall((:f, x), Cvoid, ())"),
+            ("function name and library expression", "\"lib\"", "cglobal((:f, x))"),
+            ("cfunction return type", "Int", "@cfunction(identity, x, (Int,))"),
+            ("cfunction argument type", "Int", "@cfunction(identity, Int, (x,))")]
+        msg = "$operand cannot reference local variable"
+        @test_throws msg cc("let x = $x; () -> $expr; end")
+        @test_throws msg cc("let x = nothing; () -> (x = $x; $expr); end")
+        @test_throws msg cc("let x = $x; Base.Experimental.@opaque () -> $expr; end")
+        @test_throws msg cc("let x = nothing; global g() = (x = $x; $expr); end")
+        @test_throws msg cc("let x; global g() = $expr; x = $x; end")
+    end
+    # An opaque closure has its static parameters in fields too
+    @test_throws "ccall return type cannot reference local variable" cc("""
+        g(::Type{T}) where {T} = Base.Experimental.@opaque () -> ccall(:f, T, ())
+        """)
 end
 
 @testset "CodeInfo: has_image_globalref" begin
