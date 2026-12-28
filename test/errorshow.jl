@@ -420,8 +420,18 @@ let undefvar
     @test err_str == "TypeError: in <:, expected Type, got a value of type String"
     err_str = @except_str AbstractString <: "" TypeError
     @test err_str == "TypeError: in <:, expected Type, got a value of type String"
+    # issue #39786
+    invalid_param_str(T) = "TypeError: values of type $T are not valid as type parameters. " *
+        "Valid type parameters are types, isbits values, symbols, modules, " *
+        "and tuples of isbits values, symbols, or modules"
     err_str = @except_str Type{""} TypeError
-    @test err_str == "TypeError: in Type, in parameter, expected Type, got a value of type String"
+    @test err_str == invalid_param_str("String")
+    err_str = @except_str Ref{big(1)} TypeError
+    @test err_str == invalid_param_str("BigInt")
+    err_str = @except_str Val(big(1.0)) TypeError
+    @test err_str == invalid_param_str("BigFloat")
+    err_str = @except_str Val{(Int,)} TypeError
+    @test err_str == invalid_param_str("Tuple{DataType}")
     err_str = @except_str TypeWithIntParam{Any} TypeError
     @test err_str == "TypeError: in TypeWithIntParam, in T, expected T<:Integer, got Type{Any}"
     err_str = @except_str TypeWithIntParam{Int64,Vector{Float64}} TypeError
