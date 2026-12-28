@@ -621,6 +621,7 @@ end
     y = BigInt(1)
     @test y % Signed === y
     @test_throws MethodError y % Unsigned
+    @test Base.GMP.ZERO % Bool === false
 end
 
 @testset "conversion to Float" begin
