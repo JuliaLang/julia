@@ -2659,6 +2659,10 @@ end
         return Bottom
     end
 
+    # A call checks the arguments and the return value against the declared types, so it can
+    # only be inferred from the source if these types are known exactly.
+    (argt_exact && ub_exact) || return t
+
     return PartialOpaque(t, tuple_tfunc(𝕃, env), mi, source.val)
 end
 

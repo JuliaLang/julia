@@ -3221,17 +3221,18 @@ function abstract_call_opaque_closure(interp::AbstractInterpreter, closure::Part
                 end
             end
         end
-        if check # analyze implicit type asserts on argument and return type
-            ftt = closure.typ
-            rty = (unwrap_unionall(ftt)::DataType).parameters[2]
-            rty = rewrap_unionall(rty isa TypeVar ? rty.ub : rty, ftt)
-            if !(rt ⊑ rty && match.spec_types ⊑ ocsig_box.contents)
-                effects = Effects(effects; nothrow=false)
-                exct = exct ⊔ TypeError
-            end
-        end
+        ftt = closure.typ
+        rty = (unwrap_unionall(ftt)::DataType).parameters[2]
+        rty = rewrap_unionall(rty isa TypeVar ? rty.ub : rty, ftt)
+        # analyze implicit type asserts on argument and return type
+        needs_typecheck = check && !(rt ⊑ rty && match.spec_types ⊑ ocsig_box.contents)
         rt = from_interprocedural!(interp, rt, sv, arginfo, match.spec_types, vtypes)
-        info = OpaqueClosureCallInfo(edge, match, call_result, result.needs_mi_edge)
+        if needs_typecheck
+            rt = tmeet(typeinf_lattice(interp), rt, rty)
+            effects = Effects(effects; nothrow=false)
+            exct = exct ⊔ TypeError
+        end
+        info = OpaqueClosureCallInfo(edge, match, call_result, result.needs_mi_edge, needs_typecheck)
         return CallMeta(rt, exct, effects, info)
     end
 end

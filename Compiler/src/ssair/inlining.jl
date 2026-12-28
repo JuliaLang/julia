@@ -1586,6 +1586,8 @@ end
 function handle_opaque_closure_call!(todo::Vector{Pair{Int,Any}},
     ir::IRCode, idx::Int, stmt::Expr, info::OpaqueClosureCallInfo,
     flag::UInt32, sig::Signature, state::InliningState)
+    # TODO: We could insert the type checks and continue on
+    info.needs_typecheck && return nothing
     result = info.result
     if isa(result, ConcreteResult)
         item = concrete_result_item(result, info.edge, info.match, info, state)
