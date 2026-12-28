@@ -114,8 +114,17 @@ fm_fast_64_upd(x) = @fastmath (r=x; r+=eps64_2; r+=eps64_2)
             @test @fastmath(isfinite(x))
             @test !@fastmath(isinf(x))
             @test !@fastmath(isnan(x))
-            @test !@fastmath(issubnormal(x))
         end
+    end
+end
+
+@testset "issubnormal (#58392)" begin
+    # no fast-math flag allows ignoring subnormal numbers
+    for T in (Float16, Float32, Float64)
+        for x in (nextfloat(zero(T)), prevfloat(zero(T)), prevfloat(floatmin(T)))
+            @test @fastmath(issubnormal(x))
+        end
+        @test !@fastmath(issubnormal(floatmin(T)))
     end
 end
 
@@ -263,6 +272,10 @@ end
     @test @fastmath(minimum!(abs2, x1, x .+ im)) ≈ minimum(abs2, x .+ im; dims=1)
 end
 
+@testset "standalone dotted operator (#53494)" begin
+    @test @fastmath(mapreduce(x -> (x - 1, x + 1), .+, [1.0, 2.0, 3.0])) == (3.0, 9.0)
+end
+
 @testset "issue #10544" begin
     a = fill(1.,2,2)
     b = fill(1.,2,2)
@@ -311,19 +324,28 @@ end
     @test @fastmath (1 + 1 / n) ^ 4503599627370496 ≈ ℯ
 end
 
-# Test that x^2 is inlined to fmul for all float types (issue #60639)
+# Test that x^2 and x^3 are inlined to fmul for all float types (issue #60639),
+# with the fast-math flags (issue #45271)
 @testset "pow_fast inlining for literal powers" begin
-    for T in (Float16, Float32, Float64)
-        f(x) = @fastmath x^2
-        llvm = sprint(code_llvm, f, (T,))
-        # Should be inlined to fmul, not call power_by_squaring
-        @test occursin("fmul", llvm)
-        @test !occursin("power_by_squaring", llvm)
+    for T in (Float16, Float32, Float64, ComplexF32, ComplexF64)
+        f2(x) = @fastmath x^2
+        f3(x) = @fastmath x^3
+        for f in (f2, f3)
+            llvm = sprint(code_llvm, f, (T,))
+            # Should be inlined to fmul, not call power_by_squaring
+            @test occursin("fmul fast", llvm)
+            @test !occursin("power_by_squaring", llvm)
+        end
     end
 end
 
 # Test correctness of pow_fast for Float32/Float16 with various exponents (issue #60639)
 @testset "pow_fast correctness" begin
+    for T in (Float16, Float32, Float64, ComplexF32, ComplexF64)
+        x = convert(T, T <: Complex ? 1.5 - 2.5im : 2.5)
+        @test (@fastmath x^2)::T ≈ x^2
+        @test (@fastmath x^3)::T ≈ x^3
+    end
     for T in (Float16, Float32)
         x = T(2.5)
         # Exponents that fit in Int32
@@ -344,6 +366,19 @@ end
     Base.cos(outer::FloatWrapper) = cos(outer.inner)
     for zilch in (FloatWrapper(0.0), 0, 0 + 0 * im)
         @test (@fastmath sincos(zilch)) == (0, 1)
+    end
+end
+
+# `rem` by zero must not reach the unchecked integer division (issue #56057)
+@testset "rem by zero" begin
+    rem_fast_zero(x, y) = try
+        @fastmath rem(x, y)
+    catch
+        nothing
+    end
+    for T in (Float16, Float32, Float64), x in (T(5), T(-5), T(0)), y in (T(0), T(-0.0))
+        @test rem_fast_zero(x, y) === T(NaN)
+        @test @eval((() -> @fastmath rem($x, $y))()) === T(NaN) # with constant arguments
     end
 end
 
@@ -372,6 +407,24 @@ end
     @test i == 1
 end
 
+@testset "chained comparisons with @." begin
+    a = [1, 5]; b = [2.0, 4.0]; c = [3, 6]
+    @test (@fastmath @. a < b < c) == [true, false]
+    @test (@fastmath @. a <= b != c) == [true, false]
+    @test (@fastmath @. c > b >= a == a) == [true, false]
+    @test (@fastmath @. 1 < b < 3) == [true, false]
+    @test (@fastmath @. a < b ≈ [2, 4]) == [true, false]
+    @test (@fastmath @. a' < b < c) == [true false; true false]
+    @test (@fastmath @. @. a < b < c) == [true, false]
+    y = zeros(2)
+    @fastmath @. y = ifelse(a < b < c, 1.0, 2.0)
+    @test y == [1.0, 2.0]
+    # each operand is evaluated once
+    n = 0
+    @test (@fastmath @. a < $(n += 1; b) < c) == [true, false]
+    @test n == 1
+end
+
 @testset "@fastmath-related crash (#49907)" begin
     x = @fastmath maximum(Float16[1,2,3]; init = Float16(0))
     @test x == Float16(3)
@@ -381,6 +434,26 @@ end
     # Bug caught in https://github.com/JuliaLang/julia/pull/54513#discussion_r1620553369
     x = @fastmath 1. + 1. + 1f0
     @test x == 3.0
+end
+
+@testset "exact numbers of different types (#58188)" begin
+    # the plain operations give a result for these, but `promote` throws
+    for (x, y) in ((-1, UInt(1)), (UInt(1), -1), (Int8(-2), 0x0001), (0x01, Int8(-2)))
+        @test_throws InexactError promote(x, y)
+        for op in (:+, :-, :*, :/, :(==), :!=, :<, :<=, :>, :>=, :cmp, :rem, :min, :max, :minmax, :atan)
+            @test @eval(@fastmath $op($x, $y)) === @eval($op($x, $y))
+        end
+        for op in (:+, :*, :min, :max)
+            @test @eval(@fastmath $op($x, $y, $x)) === @eval($op($x, $y, $x))
+            @test @eval(@fastmath $op($x, $y, $x, $y)) === @eval($op($x, $y, $x, $y))
+        end
+    end
+    @test @fastmath(-1//2 < UInt(1))
+    @test @fastmath(UInt(4)^(-1//2)) === 0.5
+    @test @fastmath((1 - im) * UInt(1)) === (1 - im) * UInt(1)
+    @test @fastmath(minimum(Integer[UInt(1), -1])) === -1
+    # with a floating-point number, all arguments are still promoted
+    @test @fastmath(-1 + UInt(1) + 1.5f0) === 1.5f0
 end
 
 # fastmath functions that are nothrow should be removable if unused
@@ -393,4 +466,73 @@ end
             @test Core.Compiler.is_removable_if_unused(Base.infer_effects(f, (T,)))
         end
     end
+end
+
+macro fm_quoted(ex)
+    return QuoteNode(ex)
+end
+macro fm_add_max(ex)
+    return quote
+        max = 1.0 # a variable of the macro, not the function
+        max + $(esc(ex))
+    end
+end
+macro fm_nested(ex)
+    return :(@fm_add_max $(esc(ex)) * 2.0)
+end
+macro fm_fastmath(ex)
+    return :(@fastmath @inbounds $(esc(ex)))
+end
+module FastMathPrivateMacro
+macro twice(ex)
+    return :(2 * $(esc(ex)))
+end
+macro fast_twice(ex)
+    return :(@fastmath @twice($(esc(ex))))
+end
+end
+
+@testset "other macros in the argument (#65183)" begin
+    fast(ex) = Base.remove_linenums!(macroexpand(@__MODULE__, :(@fastmath $ex)))
+    y_1, y_2, y_3 = 1.0, 2.0, 3.0
+    @test (@fastmath Base.@nexprs 2 j -> x_j = y_{j + 1} * 4.0) == 12.0
+    @test fast(:(Base.@nexprs 2 j -> x_j = y_{j + 1} * 4.0)) == Base.remove_linenums!(quote
+        x_1 = Base.FastMath.mul_fast(y_2, 4.0)
+        x_2 = Base.FastMath.mul_fast(y_3, 4.0)
+    end)
+    @test (@fastmath @fm_quoted a + sin(b)^2) == :(a + sin(b)^2)
+
+    # only code from the argument is changed
+    @test (@fastmath @fm_add_max y_2 * y_3) == 7.0
+    @test (@fastmath @fm_nested y_2 * y_3) == 13.0
+    ex = fast(:(@fm_nested y_2 * y_3))
+    @test occursin("mul_fast(y_2, y_3)", string(ex))
+    @test !occursin("add_fast", string(ex))
+    @test !occursin("max_fast", string(ex))
+
+    # the argument contains code from the caller of another macro
+    @test (@fm_fastmath @fm_add_max y_2 * y_3) == 7.0
+    @test occursin("mul_fast", string(macroexpand(@__MODULE__, :(@fm_fastmath @fm_add_max a * b))))
+
+    # macros that need a name
+    @test Core.eval(@__MODULE__, :(@fastmath @isdefined max))
+    @test (@fastmath @invokelatest max(1.0, 2.0)) == 2.0
+
+    # `@fastmath` in the result of a macro, with a macro that is not defined here
+    @test (FastMathPrivateMacro.@fast_twice y_2 + y_3) == 10.0
+    @test_throws "`@fm_undefined` not defined" fast(:(@fm_undefined a + b))
+
+    # `@.` and other macros between `@fastmath` and the operators don't disable fast math
+    @test fast(:(@. a + sin(b))) == :(Base.FastMath.add_fast.(a, Base.FastMath.sin_fast.(b)))
+    @test fast(:(Base.@. a + b)) == :(Base.FastMath.add_fast.(a, b))
+    @test occursin("add_fast.(", string(fast(:(@views @. a = b + c[:, 1]))))
+    function sum_simd(a)
+        s = zero(eltype(a))
+        @fastmath @inbounds @simd for i in eachindex(a)
+            s += a[i]
+        end
+        return s
+    end
+    @test sum_simd([1.0, 2.0, 3.0]) == 6.0
+    @test occursin("fadd fast", sprint(code_llvm, sum_simd, (Vector{Float64},)))
 end

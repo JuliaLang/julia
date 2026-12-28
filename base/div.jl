@@ -89,6 +89,12 @@ without any intermediate rounding.
 - if `r == RoundNearest`, then the result is exact, and in the interval
   ``[-|y| / 2, |y| / 2]``. See also [`RoundNearest`](@ref).
 
+- if `r == RoundNearestTiesAway` or `r == RoundNearestTiesUp`, then the result is exact, and in
+  the interval ``[-|y| / 2, |y| / 2]``. It differs from the result for `RoundNearest` only if
+  `x / y` is halfway between two integers: the result then has the opposite sign of `x` for
+  `RoundNearestTiesAway`, and the opposite sign of `y` for `RoundNearestTiesUp`. See also
+  [`RoundNearestTiesAway`](@ref), [`RoundNearestTiesUp`](@ref).
+
 - if `r == RoundToZero` (default), then the result is exact, and in the interval
   ``[0, |y|)`` if `x` is positive, or ``(-|y|, 0]`` otherwise. See also [`RoundToZero`](@ref).
 
@@ -106,6 +112,9 @@ without any intermediate rounding.
 
 !!! compat "Julia 1.9"
     `RoundFromZero` requires at least Julia 1.9.
+
+!!! compat "Julia 1.14"
+    `RoundNearestTiesAway` and `RoundNearestTiesUp` require at least Julia 1.14.
 
 # Examples:
 ```jldoctest
@@ -127,13 +136,41 @@ rem(x, y, r::RoundingMode)
 rem(x, y, ::RoundingMode{:ToZero}) = rem(x, y)
 rem(x, y, ::RoundingMode{:Down}) = mod(x, y)
 rem(x, y, ::RoundingMode{:Up}) = mod(x, -y)
-rem(x, y, r::RoundingMode{:Nearest}) = x - y * div(x, y, r)
+# not `mod(x, -y)` if `-y` wraps around, since `y` is unsigned or `typemin`
+rem(x::AbstractFloat, y::Integer, r::RoundingMode{:Up}) = rem(promote(x, y)..., r)
+function rem(x::Real, y::Integer, r::RoundingMode{:Up})
+    if y isa Signed && !(x isa Signed)
+        # the common type of `x` and `y` can be unsigned
+        z = -y
+        z == y || return mod(x, z)
+    end
+    x isa Integer || return rem(promote(x, y)..., r)
+    x, y = _promote_if_signed(x, y)
+    m = mod(x, y)
+    return m - (iszero(m) ? zero(y) : y)
+end
+function rem(x, y, r::Union{typeof(RoundNearest),
+                            typeof(RoundNearestTiesAway),
+                            typeof(RoundNearestTiesUp)})
+    x - y * div(x, y, r)
+end
 rem(x::Integer, y::Integer, r::RoundingMode{:Nearest}) = divrem(x, y, r)[2]
+# Promote like `div`. The generic formula is inexact if `x` or `y` is a float, and can wrap
+# around for an unsigned rational and an integer.
+function rem(x::Real, y::Real, r::RoundingMode{:Nearest})
+    typeof(x) === typeof(y) && return x - y * div(x, y, r)
+    rem(promote(x, y)..., r)
+end
 function rem(x::Integer, y::Integer, rnd::Union{typeof(RoundNearestTiesAway),
                                                 typeof(RoundNearestTiesUp)})
     divrem(x, y, rnd)[2]
 end
+# `mod` of a signed and a narrower unsigned integer is unsigned. That can't represent a negative
+# remainder, but their common type can.
+_promote_if_signed(x, y) = (x, y)
+_promote_if_signed(x::Signed, y::Unsigned) = promote_typeof(x, y) <: Signed ? promote(x, y) : (x, y)
 function rem(x, y, ::typeof(RoundFromZero))
+    x, y = _promote_if_signed(x, y)
     signbit(x) == signbit(y) ? rem(x, y, RoundUp) : rem(x, y, RoundDown)
 end
 function rem(x::AbstractFloat, y::AbstractFloat, rnd::Union{typeof(RoundNearestTiesAway),
@@ -148,6 +185,13 @@ function rem(x::AbstractFloat, y::AbstractFloat, rnd::Union{typeof(RoundNearestT
             abs(rem(x, y)) != abs(y)/2 && return mod(x, -y)
     end
     rnd === RoundNearestTiesUp || signbit(x) == signbit(y) ? mod(x, -y) : r
+end
+# Promote like `div`. For mixed types, `x - y * div(x, y, rnd)` is inexact if one of them is
+# a float, and can wrap around for an unsigned rational and an integer.
+function rem(x::Real, y::Real, rnd::Union{typeof(RoundNearestTiesAway),
+                                          typeof(RoundNearestTiesUp)})
+    typeof(x) === typeof(y) && return x - y * div(x, y, rnd)
+    rem(promote(x, y)..., rnd)
 end
 
 """
@@ -468,6 +512,7 @@ end
 # single truncated division gives the floor. No multiply-back, so a constant `y` lowers to a bare
 # multiply-shift. Division errors are checked on the original operands.
 function div(x::T, y::T, ::typeof(RoundDown)) where T<:BitSigned
+    @_noub_meta # `_sdiv_nocheck` is only reached with a valid divisor
     (iszero(y) | ((x == typemin(T)) & (y == -1))) && throw(DivideError())
     k = 8sizeof(T) - 1
     dsign = y >> k
@@ -486,6 +531,7 @@ function div(x::T, y::T, ::typeof(RoundUp)) where T<:Integer
 end
 # as for `RoundDown`: step `x` toward zero when the signs agree, then round the truncation up
 function div(x::T, y::T, ::typeof(RoundUp)) where T<:BitSigned
+    @_noub_meta # `_sdiv_nocheck` is only reached with a valid divisor
     (iszero(y) | ((x == typemin(T)) & (y == -1))) && throw(DivideError())
     s = ifelse(y < 0, -(x < 0) % T, (x > 0) % T)
     return _sdiv_nocheck(x -% s, y) +% (s != 0)

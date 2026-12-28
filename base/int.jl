@@ -191,13 +191,13 @@ flipsign(x::BitSigned, y::BitSigned) = flipsign_int(promote(x, y)...) % typeof(x
 flipsign(x::Signed, y::Float16) = flipsign(x, bitcast(Int16, y))
 flipsign(x::Signed, y::Float32) = flipsign(x, bitcast(Int32, y))
 flipsign(x::Signed, y::Float64) = flipsign(x, bitcast(Int64, y))
-flipsign(x::Signed, y::Real)    = flipsign(x, -oftype(x, signbit(y)))
+flipsign(x::Signed, y::Real)    = signbit(y) ? -x : x
 
-copysign(x::Signed, y::Signed)  = flipsign(x, x ⊻ y)
+copysign(x::BitSigned, y::BitSigned) = flipsign(x, x ⊻ y)
 copysign(x::Signed, y::Float16) = copysign(x, bitcast(Int16, y))
 copysign(x::Signed, y::Float32) = copysign(x, bitcast(Int32, y))
 copysign(x::Signed, y::Float64) = copysign(x, bitcast(Int64, y))
-copysign(x::Signed, y::Real)    = copysign(x, -oftype(x, signbit(y)))
+copysign(x::Signed, y::Real)    = signbit(x) != signbit(y) ? -x : x
 
 """
     abs(x)

@@ -454,6 +454,24 @@ end
         @test findall(in(a), a)       == [1,2]
     end
 
+    @testset "findall(in(r), a) for a range r of integers" begin
+        # `r` must not be copied: these ranges are too long for a `Set`
+        for r in (1:typemax(Int), Base.OneTo(typemax(Int)), big(1):big(2)^70),
+            a in ([3, -2, 1], Int8[3, -2, 1], view([3, -2, 1], :), (3, -2, 1))
+            @test @inferred(findall(in(r), a)) == [1, 3]
+        end
+        for r in (big(1):2:big(2)^70, big(2)^70+1:-2:big(1))
+            @test findall(in(r), [3, -2, 4, 1]) == [1, 4]
+        end
+        @test get(1:typemax(Int), [[3, -2, 1]], 0) == [3, 0, 1]
+
+        for r in (-3:4, 0x02:0x05, 5:-2:-3, 0xfa:Int8(-7):0x03, false:true, 3:2),
+            a in ([3, -2, 300, 0, 1, -3], 0x00:0x03:0xff, [1 250; 5 -1], trues(2), (0x05, 3, true), Int[], ())
+            @test findall(in(r), a) == findall(in(Set(r)), a)
+        end
+        @test findall(in(1:2), [missing, 2, 3]) == [2]
+    end
+
     @test findall(in([1, 2]), 2) == [1]
     @test findall(in([1, 2]), 3) == []
 
@@ -510,6 +528,15 @@ end
     @test X == Xv
     X2 = get(A, Vector{Int}[[2:4;], [9:-2:-13;]], 0)
     @test X == X2
+    # tuples of index vectors and of other types of ranges, issue #64281
+    @test get(A, ([2:4;], [9:-2:-13;]), 0) == X
+    for I in (([4, 2, 2], [9, 1, 8]), (2:4, [9, 1, 8]), (view([3, 0], :), 8:-1:7),
+              (Int[], [8, 9]), ([4, 5], [1, 2]), ([24, 25, 1],), axes(zeros(4, 9)),
+              (0x02:0x04, big(7):big(9)))
+        X = @inferred get(A, I, 0)
+        @test X == [checkbounds(Bool, A, i...) ? A[i...] : 0 for i in Iterators.product(I...)]
+        @test X == get!(fill(-1, size(X)), A, I, 0)
+    end
 end
 @testset "arrays as dequeues" begin
     l = Any[1]
@@ -567,6 +594,35 @@ end
     @test length(v.ref.mem) == 100
     @test v == 0:10
     @test nassigned(v) == 11
+
+    # test that `append!` can read an array that shares the memory in which it moves the data
+    function queue(n, removed)
+        v = string.(1:n)
+        foreach(_ -> popfirst!(v), 1:removed)
+        return v
+    end
+    v = queue(64, 60)
+    @test append!(v, vec(reshape(v, 2, 2))) == string.([61:64; 61:64])
+    @test length(v.ref.mem) == 64 # the data was moved
+    v = queue(64, 60)
+    @test append!(v, view(reshape(v, 2, 2), 2, :)) == string.([61:64; 62; 64])
+    v = queue(64, 60)
+    @test append!(v, v, vec(reshape(v, 2, 2)), view(v, 1:2)) == string.([61:64; 61:64; 61:64; 61:62])
+    v = queue(64, 60)
+    @test append!(v, reshape(v, 2, 2)) == string.([61:64; 61:64])
+    v = queue(64, 60)
+    @test append!(v, PermutedDimsArray(reshape(v, 2, 2), (2, 1))) == string.([61:64; 61; 63; 62; 64])
+    # `unalias` throws for these arrays, because the copy has another type
+    v = queue(64, 60)
+    @test append!(v, OffsetArray(view(vec(reshape(v, 2, 2)), [4, 1]), 1)) == string.([61:64; 64; 61])
+    v = string.(1:4)
+    @test append!(v, OffsetArray(view(vec(reshape(v, 2, 2)), [4, 1]), 1), v) == string.([1:4; 4; 1; 1:4])
+    v = queue(64, 60)
+    @test append!(v, OffsetArray(view(reshape(v, 2, 2), :, [2, 1]), 1, 1)) == string.([61:64; 63; 64; 61; 62])
+    # elements that are stored inline are not unset, but could be overwritten too early
+    v = collect(1:24)
+    foreach(_ -> popfirst!(v), 1:14)
+    @test append!(v, PermutedDimsArray(reshape(v, 2, 5), (2, 1))) == [15:24; 15:2:23; 16:2:24]
 end
 
 @testset "growat!" begin
@@ -1527,6 +1583,32 @@ end
     @test @views mightalias(B[1:2], A[1:2])
     @test @views !mightalias(B[1:end÷2], A[end÷2+1:end])
 
+    # Ranges whose intersection can't be computed in their own type
+    for (r, s, alias) in (
+            (Int8(23):Int8(3):Int8(38), Int8(1):Int8(5):Int8(26), true),
+            (Int8(24):Int8(3):Int8(39), Int8(1):Int8(5):Int8(26), false),
+            (0x03:0x03:0x06, 0x01:0x02:0x03, true),
+            (0x02:0x03:0x05, 0x01:0x02:0x03, false),
+            (UInt(6):UInt(7), 3:3:6, true),
+            (UInt(6):UInt(7), 5:3:8, false),
+            # The least common multiple of the steps doesn't fit in the type of the steps
+            (1:Int8(100):901, 1:Int8(99):892, true),
+            (1:Int8(100):1001, 1:Int8(90):901, true),
+            (1:Int8(100):901, 2:Int8(90):812, false),
+            # A step that can't be negated
+            (1:Int8(33):232, 1000:Int8(-128):1, true),
+            (2:Int8(33):233, 1000:Int8(-128):1, false))
+        for (dest, src) in ((r, s), (s, r))
+            D = collect(1:1001)
+            @test mightalias(view(D, dest), view(D, src)) == alias
+            @test copyto!(view(D, dest), view(D, src)) == src
+        end
+    end
+    # A step that doesn't fit in an `Int`
+    r = 0x03:typemax(UInt):0x03
+    @test @views mightalias(A[r, 1:2], A[1:2:5, 1:2])
+    @test @views !mightalias(A[r, 1:2], A[2:2:4, 1:2])
+
     C = trues(5,4)
     @test mightalias(C, reshape(C,10,2))
     b = BitVector([1, 0, 0, 0])
@@ -1540,6 +1622,16 @@ end
     @test @views mightalias(AA[1:1], AA[1:2])
 
     @test @views !mightalias(zeros(0)[:], zeros(0, 0)[:, :])
+
+    # A step that cannot be negated
+    D = collect(1:1000)
+    r = 1000:Int8(-128):1
+    @test last(r) == 104
+    for (u, alias) in ((1:1000, true), (101:108, true), (1:103, false), (105:200, false))
+        @test mightalias(view(D, u), view(D, r)) == alias
+        @test mightalias(view(D, r), view(D, u)) == alias
+    end
+    @test copyto!(view(D, 101:108), view(D, r)) == r
 end
 
 @testset "lexicographic comparison" begin
@@ -1724,6 +1816,15 @@ end
     eoa = OffsetArray([], -5)
     filter!(x -> x > 5, eoa)
     @test isempty(eoa)
+
+    # vectors with a fixed length are not modified if they would have to shrink (#53920)
+    for a in (view([1, 2, 3, 4], :), copyto!(Memory{Int}(undef, 4), 1:4),
+              reinterpret(UInt, [1, 2, 3, 4]), OffsetArray([1, 2, 3, 4], -5))
+        @test_throws MethodError filter!(iseven, a)
+        @test collect(a) == 1:4
+        @test filter!(>(0), a) === a
+        @test collect(a) == 1:4
+    end
 end
 
 @testset "filter curried #41173" begin
@@ -1988,6 +2089,26 @@ end
     @test prepend!(A, view(A, 5:-1:1)) == [5,4,3,2,1,1,2,3,4,5]
     A = Any[1,2,3]
     @test prepend!(A, view(A, 2:3)) == Any[2,3,1,2,3]
+    A = [1,2,3]
+    @test prepend!(A, view(reinterpret(UInt, A), 2:3)) == [2,3,1,2,3]
+    A = [1,2,3,4]
+    @test prepend!(A, view(A, [1 2; 3 4])) == [1,3,2,4,1,2,3,4]
+    A = [1,2,3,4]
+    @test prepend!(A, reshape(view(A, 1:4), 2, 2)) == [1,2,3,4,1,2,3,4]
+
+    # iterators that get longer as the vector grows (`check` stops an endless loop)
+    check(x, A) = length(A) < 100 ? x : error("vector grows without end")
+    A = [1,2,3]
+    @test append!(A, (check(10x, A) for x in A)) == [1,2,3,10,20,30]
+    A = [4.0,9.0]
+    @test append!(A, (-sqrt(x) for x in A)) == [4,9,-2,-3] # no `sqrt` of a new element
+    A = [1,2,3]
+    @test append!(A, (check(x, A) for x in transpose(A))) == [1,2,3,1,2,3]
+    A = OffsetVector([1,2,3], 0:2)
+    @test append!(A, (check(10x, A) for x in A)) == OffsetVector([1,2,3,10,20,30], 0:5)
+    A = [1,2,3]
+    prepend!(A, (check(10x, A) for x in A)) # the new elements are not specified
+    @test length(A) == 6 && A[4:6] == [1,2,3]
 
     # iterators with length:
     @test append!([1,2], (9,8)) == [1,2,9,8] == push!([1,2], (9,8)...)
@@ -2018,6 +2139,27 @@ end
     @test prepend!(A, OffsetArray(A, 0), A, [1]) == [1]
     A = [1, 2]
     @test append!(A, view(A, 2:-1:1), OffsetArray(A, 5)) == [1, 2, 2, 1, 1, 2]
+    # with a conversion, an iterator, or another type of vector, they are added one by one
+    A = [1.0, 2.0, 3.0]
+    @test append!(A, [1, 2], A) == [1, 2, 3, 1, 2, 1, 2, 3]
+    A = [1.0, 2.0, 3.0]
+    @test prepend!(A, A, [1, 2]) == [1, 2, 3, 1, 2, 1, 2, 3]
+    A = [1, 2, 3]
+    @test append!(A, A, (0 for _ in 1:2), A) == [1, 2, 3, 1, 2, 3, 0, 0, 1, 2, 3]
+    A = [1, 2, 3]
+    @test prepend!(A, view(A, 2:3), (0 for _ in 1:2)) == [2, 3, 0, 0, 1, 2, 3]
+    A = [1, 2, 3, 4] # the copy of the last argument has another type
+    @test append!(A, [0.0], OffsetArray(view(A, [1 2; 3 4]), 5, 5)) == [1, 2, 3, 4, 0, 1, 3, 2, 4]
+    A = Float64[]
+    @test append!(A, [1], A) == [1]
+    A = Float64[]
+    @test prepend!(A, A, [1]) == [1]
+    A = BitVector([1, 0, 0])
+    @test append!(A, A, A) == [1, 0, 0, 1, 0, 0, 1, 0, 0]
+    A = BitVector([1, 0, 0])
+    @test prepend!(A, view(A, 2:3), [true, true]) == [0, 0, 1, 1, 1, 0, 0]
+    A = OffsetVector([1, 2, 3], 0:2)
+    @test append!(A, A, A) == OffsetVector([1, 2, 3, 1, 2, 3, 1, 2, 3], 0:8)
 
     # offset array
     @test append!([1,2], OffsetArray([9,8], (-3,))) == [1,2,9,8]
@@ -2304,6 +2446,9 @@ end
 
     @test min(CartesianIndex((2,3)), CartesianIndex((5,2))) == CartesianIndex((2,2))
     @test max(CartesianIndex((2,3)), CartesianIndex((5,2))) == CartesianIndex((5,3))
+    # minmax agrees with min and max, not with isless (issue #60934)
+    @test minmax(CartesianIndex((2,3)), CartesianIndex((5,2))) == (CartesianIndex((2,2)), CartesianIndex((5,3)))
+    @test minmax(CartesianIndex((5,2)), CartesianIndex((2,3))) == (CartesianIndex((2,2)), CartesianIndex((5,3)))
 
     @test Tuple(I1) == (2,3,0)
 
@@ -3461,6 +3606,31 @@ end
     end
 end
 
+@testset "setindex! from a source without linear indexing" begin
+    A = zeros(Int, 4, 4, 4)
+    Is = Any[([1 5; 64 7],), (:, [CartesianIndex(1, 2), CartesianIndex(4, 3)])]
+    for i in (2, 2:3, [3, 1], [2, 2], [1 2; 4 3], fill(3), [true, false, true, false], OffsetArray([4, 1, 2], -2))
+        push!(Is, (i, :, 2:3), (:, 3, i))
+    end
+    for I in Is
+        sz = Base.index_sizes(to_indices(A, I)...)
+        X = reshape(1:prod(sz), sz)
+        V = view(zeros(Int, sz .+ 2), map(n -> 2:n+1, sz)...) # not contiguous
+        V .= X
+        expected = setindex!(copy(A), X, I...)
+        @test setindex!(copy(A), V, I...) == expected
+        @test setindex!(PermutedDimsArray(copy(A), (3, 1, 2)), V, I...) == expected
+    end
+
+    # the axes of the source are not those of the indices
+    B = reshape(Vector(1:25), 5, 5)
+    @test setindex!(zeros(Int, 3, 3), OffsetArray(view(B, 2:4, 2:4), -2, -2), :, :) == B[2:4, 2:4]
+    # the source shares memory with the destination, which can also be an index
+    @test setindex!(copy(B), B[1:3, 1:3], 2:4, 2:4) == setindex!(B, view(B, 1:3, 1:3), 2:4, 2:4)
+    J = [3 1; 2 2; 1 3]
+    @test setindex!(copy(J), J[[2, 1, 3], :], J[:, 1], :) == setindex!(J, view(J, [2, 1, 3], :), view(J, :, 1), :)
+end
+
 @testset "setindex! with a LogicalIndex from to_indices (#64386)" begin
     A = zeros(4)
     A[only(to_indices(A, ([true, false, true, false],)))] = [1.0, 2.0]
@@ -3698,8 +3868,8 @@ end
         @test findall(in(y isa Vector ? mem(Float64, y) : y), mem(Int, x)) == findall(in(y), x)
     end
 
-    @test Base.indcopy((4, 5), mem(UnitRange{Int}, [2:6, 3:7])) == Base.indcopy((4, 5), [2:6, 3:7])
-    @test Base.indcopy((4, 5), mem(UnitRange{Int}, [2:6, 3:7])) == ([1:3, 1:3], [2:4, 3:5])
+    @test Base.indcopy(zeros(4, 5), mem(UnitRange{Int}, [2:6, 3:7])) == Base.indcopy(zeros(4, 5), [2:6, 3:7])
+    @test Base.indcopy(zeros(4, 5), mem(UnitRange{Int}, [2:6, 3:7])) == ([1:3, 1:3], [2:4, 3:5])
 
     # copying between element types keeps unassigned entries unassigned
     s = Memory{String}(undef, 4)

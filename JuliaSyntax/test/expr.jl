@@ -119,6 +119,8 @@
                 Expr(:function, :f)
             @test parsestmt("macro f end") ==
                 Expr(:macro, :f)
+            @test parsestmt("function .. end") ==
+                Expr(:function, :..)
 
             # weird cases with extra parens
             @test parsestmt("function (f() where T) end") ==
@@ -156,6 +158,8 @@
                      Expr(:tuple, Expr(:parameters)),
                      Expr(:block, LineNumberNode(1), :c))
             @test parsestmt("a::T -> b") ==
+                Expr(:->, Expr(:(::), :a, :T), Expr(:block, LineNumberNode(1), :b))
+            @test parsestmt("a::(T) -> b") ==
                 Expr(:->, Expr(:(::), :a, :T), Expr(:block, LineNumberNode(1), :b))
         end
 
@@ -338,6 +342,8 @@
         @test parsestmt("`", ignore_errors=true) ==
             Expr(:macrocall, GlobalRef(Core, Symbol("@cmd")), LineNumberNode(1),
                  Expr(:string, Expr(:error)))
+        @test parsestmt("\"\$(x y)\"", ignore_errors=true) ==
+            Expr(:string, Expr(:block, :x, Expr(:error, :y)))
     end
 
     @testset "Char conversions" begin
@@ -508,6 +514,9 @@
         @test parsestmt("f(.+)")   == Expr(:call, :f, Expr(:., :+))
         @test parsestmt("(a, .+)") == Expr(:tuple, :a, Expr(:., :+))
         @test parsestmt("A.:.+")   == Expr(:., :A, QuoteNode(Symbol(".+")))
+        @test parsestmt("\"\$(.+)\"") == Expr(:string, Expr(:., :+))
+        @test parsestmt("\"a\$((.+))b\"") == Expr(:string, "a", Expr(:., :+), "b")
+        @test parsestmt("\"\"\"\n  a\$(.+)\n  b\"\"\"") == Expr(:string, "a", Expr(:., :+), "\nb")
 
         # Issue #341
         @test parsestmt("./x", ignore_errors=true) == Expr(:call, Expr(:error, Expr(:., :/)), :x)
@@ -577,6 +586,10 @@
         @test parsestmt("@var\"\\\"\" a") == Expr(:macrocall, Symbol("@\""), LineNumberNode(1), :a)
         @test parsestmt("A.@var\"#\" a") == Expr(:macrocall, Expr(:., :A, QuoteNode(Symbol("@#"))), LineNumberNode(1), :a)
 
+        # compound assignment operators
+        @test parsestmt("@+= a") == Expr(:macrocall, Symbol("@+="), LineNumberNode(1), :a)
+        @test parsestmt("A.@+= a") == Expr(:macrocall, Expr(:., :A, QuoteNode(Symbol("@+="))), LineNumberNode(1), :a)
+
         # Square brackets
         @test parsestmt("@S[a,b]") ==
             Expr(:macrocall, Symbol("@S"), LineNumberNode(1), Expr(:vect, :a, :b))
@@ -595,6 +608,14 @@
         @test parsestmt("var\"\\\\\\\"\"") == Symbol("\\\"")
         @test parsestmt("var\"\\\\x\"")    == Symbol("\\\\x")
         @test parsestmt("var\"x\"+y")      == Expr(:call, :+, :x, :y)
+
+        # The name is not normalized, unlike that of an ordinary identifier
+        @testset "var\"$(escape_string(s))\"" for s in
+                ("e\u0301", "\u00b5", "\u025b", "\u00b7", "\u0387", "\u2212", "\u210f", "c (\u00b5M)")
+            @test parsestmt("var\"$s\"")    === Symbol(s)
+            @test parsestmt("a.var\"$s\"")  == Expr(:., :a, QuoteNode(Symbol(s)))
+            @test parsestmt("@var\"$s\" a") == Expr(:macrocall, Symbol("@", s), LineNumberNode(1), :a)
+        end
     end
 
     @testset "vect" begin
@@ -850,6 +871,8 @@
         @test parsestmt("import A") == Expr(:import, Expr(:., :A))
         @test parsestmt("import A.(:b).:c: x.:z", ignore_warnings=true) ==
             Expr(:import, Expr(Symbol(":"), Expr(:., :A, :b, :c), Expr(:., :x, :z)))
+        @test parsestmt("import A: .., x", version=v"1.15") ==
+            Expr(:import, Expr(Symbol(":"), Expr(:., :A), Expr(:., :..), Expr(:., :x)))
         # Stupid parens and quotes in import paths
         @test parsestmt("import A.:+", ignore_warnings=true) ==
             Expr(:import, Expr(:., :A, :+))
@@ -857,6 +880,8 @@
             Expr(:import, Expr(:., :A, :+))
         @test parsestmt("import A.:(+)", ignore_warnings=true) ==
             Expr(:import, Expr(:., :A, :+))
+        @test parsestmt("import A.:+=", ignore_warnings=true) ==
+            Expr(:import, Expr(:., :A, :+=))
         @test parsestmt("import A.:(+) as y", ignore_warnings=true, version=v"1.6") ==
             Expr(:import, Expr(:as, Expr(:., :A, :+), :y))
     end

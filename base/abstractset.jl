@@ -8,13 +8,36 @@ function copy!(dst::AbstractSet, src::AbstractSet)
     union!(empty!(dst), src)
 end
 
+# `x in itr` as the functions below understand it: they treat their arguments as sets, so they
+# compare elements with `isequal`, like `Set`, while `in` uses `==` for most collections.
+function _in_set(x, itr)
+    # sets have their own notion of equality, and something that can't be iterated,
+    # such as an interval of real numbers, is defined by `in` alone
+    (hasfastin(itr) || !applicable(iterate, itr)) && return x in itr
+    return any(isequal(x), itr)::Bool
+end
+_in_set(x, d::AbstractDict) = x isa Pair ? in(x, d, isequal) : x in d
+_in_set(x, r::AbstractRange) = x !== missing && (x in r)::Bool
+function _in_set(x::Real, r::AbstractRange{<:Real})
+    x in r || return false
+    iszero(x) || return true
+    # `in` ignores the sign of a zero, so compare with the zeros in `r`
+    eltype(r) <: Integer && return isequal(x, zero(eltype(r)))
+    f, st = _first_and_step(r)
+    n = iszero(st) ? 1 : _nearest_index((x - f) / st + 1, length(r))
+    # like `in`, look at the neighbours: they can round to zero, too, but to one of the other sign
+    return any(i -> isequal(x, r[begin - 1 + i]), max(n - 1, 1):min(n + 1, length(r)))
+end
+_in_set(itr) = Fix2(_in_set, itr)
+
 ## set operations (union, intersection, symmetric difference)
 
 """
     union(s, itrs...)
     ∪(s, itrs...)
 
-Construct an object containing all distinct elements from all of the arguments.
+Construct an object containing all distinct elements from all of the arguments,
+as determined by [`isequal`](@ref).
 
 The first argument controls what kind of container is returned.
 If this is an array, it maintains the order in which elements first appear.
@@ -119,7 +142,8 @@ end
     intersect(s, itrs...)
     ∩(s, itrs...)
 
-Construct the set containing those elements which appear in all of the arguments.
+Construct the set containing those elements which appear in all of the arguments,
+as determined by [`isequal`](@ref).
 
 The first argument controls what kind of container is returned.
 If this is an array, it maintains the order in which elements first appear.
@@ -177,7 +201,7 @@ end
 intersect(s) = union(s)
 function intersect(s::AbstractSet, itr)
     if haslength(itr) && hasfastin(itr) && length(s) < length(itr)
-        return mapfilter(in(itr), push!, s, emptymutable(s, setop_eltype(s, itr)))
+        return mapfilter(_in_set(itr), push!, s, emptymutable(s, setop_eltype(s, itr)))
     else
         return mapfilter(in(s), push!, itr, emptymutable(s, setop_eltype(s, itr)))
     end
@@ -206,7 +230,8 @@ intersect!(s::AbstractSet, itr) =
 """
     setdiff(s, itrs...)
 
-Construct the set of distinct elements in `s` but not in any of the iterables in `itrs`.
+Construct the set of distinct elements in `s` but not in any of the iterables in `itrs`,
+as determined by [`isequal`](@ref).
 If `s` is not an `AbstractSet` (e.g. an array), the result is a `Vector` without duplicates
 that maintains the order in which elements first appear in `s`.
 
@@ -268,7 +293,8 @@ end
 """
     symdiff(s, itrs...)
 
-Construct the symmetric difference of elements in the passed in sets.
+Construct the symmetric difference of elements in the passed in sets,
+as determined by [`isequal`](@ref).
 When `s` is not an `AbstractSet`, the order is maintained.
 
 See also [`symdiff!`](@ref), [`setdiff`](@ref), [`union`](@ref), [`intersect`](@ref).
@@ -322,9 +348,16 @@ function ⊇ end
     ⊆(a, b)::Bool
     ⊇(b, a)::Bool
 
-Determine whether every element of `a` is also in `b`, using [`in`](@ref).
+Determine whether every element of `a` is also an element of `b`.
+
+Elements are compared with [`isequal`](@ref), as if `a` and `b` were [`Set`](@ref)s. The result
+can therefore differ from that of `all(in(b), a)`, since [`in`](@ref) uses [`==`](@ref) for
+most collections.
 
 See also [`⊊`](@ref), [`⊈`](@ref), [`∩`](@ref intersect), [`∪`](@ref union), [`contains`](@ref).
+
+!!! compat "Julia 1.15"
+    Before Julia 1.15, elements were compared with `==` for some types and lengths of `b`.
 
 # Examples
 ```jldoctest
@@ -336,6 +369,12 @@ false
 
 julia> [1, 2, 3] ⊇ [1, 2]
 true
+
+julia> [NaN] ⊆ [1.0, NaN]
+true
+
+julia> [-0.0] ⊆ [0.0, 1.0]
+false
 ```
 """
 issubset, ⊆, ⊇
@@ -356,7 +395,7 @@ function issubset(a, b)
         end
     end
     for elt in a
-        elt in b || return false
+        _in_set(elt, b) || return false
     end
     return true
 end
@@ -514,8 +553,8 @@ used to implement specialized methods.
 """
     issetequal(a, b)::Bool
 
-Determine whether `a` and `b` have the same elements. Equivalent
-to `a ⊆ b && b ⊆ a` but more efficient when possible.
+Determine whether `a` and `b` have the same elements, as determined by [`isequal`](@ref).
+Equivalent to `a ⊆ b && b ⊆ a` but more efficient when possible.
 
 See also [`isdisjoint`](@ref), [`union`](@ref).
 
@@ -562,13 +601,18 @@ issetequal(a) = Fix2(issetequal, a)
 """
     isdisjoint(a, b)::Bool
 
-Determine whether the collections `a` and `b` are disjoint.
+Determine whether the collections `a` and `b` are disjoint, i.e. have no elements in common,
+as determined by [`isequal`](@ref).
 Equivalent to `isempty(a ∩ b)` but more efficient when possible.
 
 See also [`intersect`](@ref), [`isempty`](@ref), [`issetequal`](@ref).
 
 !!! compat "Julia 1.5"
     This function requires at least Julia 1.5.
+
+!!! compat "Julia 1.15"
+    Before Julia 1.15, elements were compared with [`==`](@ref) for some types and lengths of
+    `a` and `b`.
 
 # Examples
 ```jldoctest
@@ -581,10 +625,10 @@ true
 """
 function isdisjoint(a, b)
     function _isdisjoint(a, b)
-        hasfastin(b) && return !any(in(b), a)
-        hasfastin(a) && return !any(in(a), b)
+        hasfastin(b) && return !any(_in_set(b), a)
+        hasfastin(a) && return !any(_in_set(a), b)
         haslength(b) && length(b) < FASTIN_SET_THRESHOLD &&
-            return !any(in(b), a)
+            return !any(_in_set(b), a)
         return !any(in(Set(b)), a)
     end
     if haslength(a) && haslength(b) && length(b) < length(a)
@@ -620,8 +664,9 @@ isdisjoint(a) = Fix2(isdisjoint, a)
 _overlapping_range_isdisjoint(a::AbstractRange{T}, b::AbstractRange{T}) where T = invoke(isdisjoint, Tuple{Any,Any}, a, b)
 
 function _overlapping_range_isdisjoint(a::AbstractRange{T}, b::AbstractRange{T}) where T<:Integer
-    if abs(step(a)) == abs(step(b))
-        return mod(minimum(a), step(a)) != mod(minimum(b), step(a))
+    sa, sb = step_divisor(a), step_divisor(b)
+    if abs(sa) == abs(sb)
+        return mod(minimum(a), sa) != mod(minimum(b), sa)
     else
         return invoke(isdisjoint, Tuple{Any,Any}, a, b)
     end

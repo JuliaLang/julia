@@ -15,7 +15,7 @@ using .Base:
     AbstractRange, AbstractUnitRange, UnitRange, LinearIndices, TupleOrBottom,
     :, |, +, -, *, !==, !, ==, !=, <=, <, >, >=, =>, missing,
     any, eachindex, ntuple, zero, identity, reduce, in, firstindex, lastindex,
-    tail, fieldtypes, min, max, zero, oneunit, promote, promote_shape, LazyString,
+    tail, fieldtypes, min, max, typemax, zero, oneunit, promote, promote_shape, LazyString,
     afoldl, mod1, @default_eltype
 using .Core
 using Core: @doc
@@ -705,7 +705,7 @@ rest(itr) = itr
 """
     peel(iter)
 
-Returns the first element and an iterator over the remaining elements.
+Return the first element and an iterator over the remaining elements.
 
 If the iterator is empty return `nothing` (like `iterate`).
 
@@ -875,7 +875,13 @@ julia> collect(Iterators.drop(a,4))
 """
 drop(xs, n::Integer) = Drop(xs, Int(n))
 drop(xs::Take, n::Integer) = Take(drop(xs.xs, Int(n)), max(0, xs.n - Int(n)))
-drop(xs::Drop, n::Integer) = Drop(xs.xs, Int(n) + xs.n)
+function drop(xs::Drop, n::Integer)
+    m = Int(n)
+    # check this here, since the sum can be non-negative even if `m` is negative
+    m < 0 && throw(ArgumentError("Drop length must be non-negative"))
+    # saturate instead of overflowing for huge `n` such as `typemax(Int)`
+    return Drop(xs.xs, m > typemax(Int) - xs.n ? typemax(Int) : m + xs.n)
+end
 
 eltype(::Type{Drop{I}}) where {I} = eltype(I)
 IteratorEltype(::Type{Drop{I}}) where {I} = IteratorEltype(I)
@@ -1474,15 +1480,24 @@ function length(itr::PartitionIterator)
     return cld(l, itr.n)
 end
 
+# The last index of the partition that starts at index `i`
+function partition_end(itr::PartitionIterator{<:AbstractArray}, i)
+    r = i + itr.n - 1
+    r < i && (r = typemax(r)) # the sum overflowed
+    return min(r, lastindex(itr.c))
+end
+
+# The state is the first index of the next partition. After the last one, it is past the end,
+# or wraps around to a value before the first index if the last index is `typemax`.
 function iterate(itr::PartitionIterator{<:AbstractRange}, state = firstindex(itr.c))
-    state > lastindex(itr.c) && return nothing
-    r = min(state + itr.n - 1, lastindex(itr.c))
+    firstindex(itr.c) <= state <= lastindex(itr.c) || return nothing
+    r = partition_end(itr, state)
     return @inbounds itr.c[state:r], r + 1
 end
 
 function iterate(itr::PartitionIterator{<:AbstractArray}, state = firstindex(itr.c))
-    state > lastindex(itr.c) && return nothing
-    r = min(state + itr.n - 1, lastindex(itr.c))
+    firstindex(itr.c) <= state <= lastindex(itr.c) || return nothing
+    r = partition_end(itr, state)
     return @inbounds Base.view(itr.c, state:r), r + 1
 end
 

@@ -360,7 +360,7 @@ function fma_emulated(a::T, b::T, c::T) where {T<:Union{Float16, Float32}}
     return T(reinterpret(W, u))
 end
 
-""" Splits a Float64 into a hi bit and a low bit where the high bit has 27 trailing 0s and the low bit has 26 trailing 0s"""
+""" Split a Float64 into a hi bit and a low bit where the high bit has 27 trailing 0s and the low bit has 26 trailing 0s"""
 @inline function splitbits(x::Float64)
     hi = truncbits(x, 27)
     return hi, x-hi

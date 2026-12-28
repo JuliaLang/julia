@@ -3,7 +3,15 @@
 Julia provides a rich interface to deal with streaming I/O objects such as terminals, pipes and
 TCP sockets.
 These objects allow data to be sent and received in a stream-like fashion, which means that data is processed sequentially as it becomes available.
-This interface, though asynchronous at the system level, is presented in a synchronous manner to the programmer.
+
+  * A *terminal*, also called TTY, is the window in which a command-line program such as `julia` runs.
+    It displays what the program writes, and the program reads what you type.
+  * A *pipe* connects two programs, or two parts of one program. What is written to one end can be
+    read from the other end.
+  * A *TCP socket* is one end of a network connection to another program, which may run on
+    another computer.
+
+Julia's interface to them, though asynchronous at the system level, is presented in a synchronous manner to the programmer.
 This is achieved by making heavy use of Julia cooperative threading ([coroutine](@ref man-tasks))
 functionality.
 
@@ -205,23 +213,32 @@ julia> open("hello.txt") do f
 "HELLO AGAIN."
 ```
 
-If you want to redirect stdout to a file
+### [Redirecting the standard streams](@id man-redirect-standard-streams)
 
-```# Open file for writing
-out_file = open("output.txt", "w")
+Every program starts with three streams: the standard input ([`stdin`](@ref)), the standard output
+([`stdout`](@ref)), and the standard error ([`stderr`](@ref)), which is for error messages, warnings
+and log messages. When you run `julia` in a terminal, all three are normally connected to that
+terminal. With [`redirect_stdio`](@ref) you can connect them to something else while a function runs,
+for example to write what it prints to a file:
 
-# Redirect stdout to file
-redirect_stdout(out_file) do
-    # Your code here
-    println("This output goes to `out_file` via the `stdout` variable.")
-end
+```julia-repl
+julia> redirect_stdio(stdout="output.txt") do
+           println("This goes to the file.")
+       end
 
-# Close file
-close(out_file)
-
+julia> read("output.txt", String)
+"This goes to the file.\n"
 ```
 
-Redirecting stdout to a file can help you save and analyze program output, automate processes, and meet compliance requirements.
+This affects the whole process: all tasks, C libraries that print something on their own, and
+programs that you start with [`run`](@ref). Therefore, the target must be something that the operating
+system knows, such as a file, a terminal, a pipe, or [`devnull`](@ref), which discards all output.
+It cannot be an [`IOBuffer`](@ref).
+
+To get the output as a string, redirect to a [`Pipe`](@ref), as shown in the documentation of
+[`redirect_stdout`](@ref). No redirection is necessary for a function that takes the output stream as its
+first argument, as [`show`](@ref) does: `sprint(show, x)` returns what `show(io, x)` prints
+(see [`sprint`](@ref)).
 
 ## A simple TCP example
 

@@ -157,7 +157,7 @@ end
 
 function append_filtered_mod_names!(ffunc::Function, suggestions::Vector{Completion},
                                     mod::Module, name::String, complete_internal_only::Bool,
-                                    mark_internal::Bool)
+                                    mark_internal::Bool, in_var::Bool)
     imported = usings = !complete_internal_only
     ssyms = names(mod; all=true, imported, usings)
     filter!(ffunc, ssyms)
@@ -177,9 +177,10 @@ function append_filtered_mod_names!(ffunc::Function, suggestions::Vector{Complet
 
     for s in ssyms
         completes_global(String(s), name) || continue
-        text = sprint((io,s)->Base.show_sym(io, s; allow_macroname=true), s)
+        text = sprint((io,s)->Base.show_sym(io, s; allow_macroname=!in_var), s)
         push!(suggestions, ModuleCompletion(mod, text, mark_internal && !Base.ispublic(mod, s)))
     end
+    in_var && return suggestions # var"raw" doesn't name the macro of raw""
     appendmacro!(suggestions, mod, macros, "_str", "\"", mark_internal)
     appendmacro!(suggestions, mod, macros, "_cmd", "`", mark_internal)
     return suggestions
@@ -189,7 +190,8 @@ end
 function complete_symbol!(suggestions::Vector{Completion},
                           @nospecialize(prefix), name::String, context_module::Module;
                           complete_modules_only::Bool=false,
-                          shift::Bool=false)
+                          shift::Bool=false,
+                          in_var::Bool=false)
     local mod, t, val
     complete_internal_only = isempty(name)
     # Only mark internal names when a module is named explicitly. Without a prefix, the
@@ -222,7 +224,7 @@ function complete_symbol!(suggestions::Vector{Completion},
         let mod_for_check = mod,
             modname = nameof(mod_for_check),
             is_main = mod_for_check === Main
-            append_filtered_mod_names!(suggestions, mod, name, complete_internal_only, mark_internal) do s::Symbol
+            append_filtered_mod_names!(suggestions, mod, name, complete_internal_only, mark_internal, in_var) do s::Symbol
                 if Base.isdeprecated(mod_for_check, s)
                     return false
                 elseif s === modname
@@ -363,7 +365,16 @@ end
 
 function joinpath_withsep(dir, path; dirsep)
     dir == "" && return path
-    dir[end] == dirsep ? dir * path : dir * dirsep * path
+    # A root directory ends with a separator already, on Windows with either `/` or `\`
+    Base.Filesystem.isseparator(dir[end]) ? dir * path : dir * dirsep * path
+end
+
+# The separator with which to complete `path`, given that of the platform. Windows accepts both
+# `/` and `\`, so continue with the last one in `path`, rather than replace what was typed.
+function typed_dirsep(path, dirsep)
+    dirsep == '\\' || return dirsep
+    i = findlast(in(('/', '\\')), path)
+    return i === nothing ? dirsep : path[i]
 end
 
 const PATH_cache_lock = Base.ReentrantLock()
@@ -723,6 +734,59 @@ function expr_has_error(@nospecialize(e))
     any(expr_has_error, e.args)
 end
 
+# If `stmt` calls a builtin of `Core` on a global, as lowering does to declare and assign one,
+# return the name of the builtin and the global.
+function lowered_global_call(@nospecialize(stmt))
+    isexpr(stmt, :call) && length(stmt.args) >= 3 || return nothing
+    f, mod, name = stmt.args
+    f isa GlobalRef && f.mod === Core && mod isa Module && name isa QuoteNode || return nothing
+    s = name.value
+    s isa Symbol || return nothing
+    return f.name, GlobalRef(mod, s)
+end
+
+# Nothing in `src` is run, so when inference reads a global that `src` assigns, it would find the
+# old value, or none. It would also give up on all calls after the `:latestworld` that follows the
+# declaration of such a global. Replace these globals with slots, whose types inference tracks.
+# Return the slot of each global.
+function replace_assigned_globals!(src::Core.CodeInfo)
+    slots = IdDict{GlobalRef,Core.SlotNumber}()
+    for stmt in src.code
+        f, g = @something lowered_global_call(stmt) continue
+        f === :setglobal! && !haskey(slots, g) || continue
+        push!(src.slotnames, g.name)
+        push!(src.slotflags, 0x00)
+        slots[g] = Core.SlotNumber(length(src.slotnames))
+    end
+    isempty(slots) && return slots
+
+    code = src.code
+    types = IdDict{GlobalRef,Any}() # as declared in `src`
+    for (i, stmt) in pairs(code)
+        # reads
+        if stmt isa GlobalRef
+            code[i] = get(slots, stmt, stmt)
+            continue
+        elseif isexpr(stmt, :(=)) && stmt.args[2] isa GlobalRef
+            stmt.args[2] = get(slots, stmt.args[2], stmt.args[2])
+            continue
+        end
+        # declarations and assignments
+        f, g = @something lowered_global_call(stmt) continue
+        haskey(slots, g) || continue
+        if f === :declare_global
+            length(stmt.args) == 5 && (types[g] = stmt.args[5])
+            code[i] = nothing
+            isexpr(code[i+1], :latestworld) && (code[i+1] = nothing)
+        elseif f === :get_binding_type
+            code[i] = @something get(types, g, nothing) Core.get_binding_type(g.mod, g.name)
+        elseif f === :setglobal!
+            code[i] = Expr(:(=), slots[g], stmt.args[4])
+        end
+    end
+    return slots
+end
+
 # lower `ex` and run type inference on the resulting top-level expression
 function repl_eval_ex(@nospecialize(ex), context_module::Module; limit_aggressive_inference::Bool=false)
     expr_has_error(ex) && return nothing
@@ -743,11 +807,17 @@ function repl_eval_ex(@nospecialize(ex), context_module::Module; limit_aggressiv
     lwr isa Expr || return Const(lwr) # `ex` is literal
     isexpr(lwr, :thunk) || return nothing # lowered to `Expr(:error, ...)` or similar
     src = lwr.args[1]::Core.CodeInfo
+    slots = replace_assigned_globals!(src)
 
     mi = construct_toplevel_mi(src, context_module)
     interp = REPLInterpreter(limit_aggressive_inference)
     result = CC.InferenceResult(mi)
     frame = CC.InferenceState(result, src, #=cache=#:no, interp)
+    vartable = frame.bb_states[1].vartable
+    for (g, slot) in slots
+        value = try_eval_global(g, context_module)
+        value === nothing || (vartable[slot.id] = CC.VarState(value, #=ssadef=#0, #=undef=#false))
+    end
 
     # NOTE Use the fixed world here to make `REPLInterpreter` robust against
     #      potential invalidations of `Core.Compiler` methods.
@@ -1206,7 +1276,8 @@ function completions(string::String, pos::Int, context_module::Module=Main, shif
     # Symbol completion
     # TODO: Should completions replace the identifier at the cursor?
     looks_like_ident = Base.isidentifier(@view string[intersect(char_range(cur), 1:pos)])
-    if cur.parent !== nothing && kind(cur.parent) === K"var"
+    in_var = cur.parent !== nothing && kind(cur.parent) === K"var"
+    if in_var
         # Replace the entire var"foo", but search using only "foo".
         r = intersect(char_range(cur.parent), 1:pos)
         r2 = char_range(children_nt(cur.parent)[1])
@@ -1225,7 +1296,7 @@ function completions(string::String, pos::Int, context_module::Module=Main, shif
 
     complete_modules_only = false
     prefix = node_prefix(cur, context_module)
-    comp_keywords = prefix === nothing && !isempty(s)
+    comp_keywords = prefix === nothing && !isempty(s) && !in_var
 
     # Complete loadable module names:
     #   import Mod TAB
@@ -1249,8 +1320,20 @@ function completions(string::String, pos::Int, context_module::Module=Main, shif
         complete_keyval!(suggestions, s)
     end
 
-    complete_symbol!(suggestions, prefix, s, context_module; complete_modules_only, shift)
-    return sort_suggestions(), r, true
+    complete_symbol!(suggestions, prefix, s, context_module; complete_modules_only, shift, in_var)
+    sort_suggestions()
+
+    if in_var
+        # Completions replace the entire var"foo", so a closing quote right after the cursor has to
+        # go too. But if there are several and all need var"", only their common prefix `var"fo` is
+        # inserted, and the quote still closes it.
+        contents, has_quote = find_delim(cur.parent, K"\"", K"\"")
+        if has_quote === true && last(contents) == pos &&
+            (length(suggestions) == 1 || !all(c -> startswith(completion_text(c), "var\""), suggestions))
+            r = first(r):nextind(string, pos)
+        end
+    end
+    return suggestions, r, true
 end
 
 function close_path_completion(path)
@@ -1470,7 +1553,8 @@ function complete_path_string(path, hint::Bool=false;
         p
     end
 
-    paths, dir, success = complete_path(path; dirsep, kws...)
+    sep = typed_dirsep(path, dirsep)
+    paths, dir, success = complete_path(path; dirsep=sep, kws...)
 
     # For string literals (not backtick commands): when the path already exists
     # or has no completions, expand ~ to the absolute path so the user sees the
@@ -1496,7 +1580,7 @@ function complete_path_string(path, hint::Bool=false;
     local dir_for_paths = dir
 
     map!(paths) do c::PathCompletion
-        p = joinpath_withsep(dir_for_paths, c.path; dirsep)
+        p = joinpath_withsep(dir_for_paths, c.path; dirsep=sep)
         PathCompletion(escape(p))
     end
     return sort!(paths, by=p->p.path), success

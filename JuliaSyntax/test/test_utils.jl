@@ -103,13 +103,7 @@ end
 # Compare Expr from reference parser expression to JuliaSyntax parser, ignoring
 # differences due to bugs in the reference parser.
 function exprs_roughly_equal(fl_ex, ex)
-    if fl_ex isa Float64 && Meta.isexpr(ex, :call, 3) &&
-                            ex.args[1] == :* &&
-                            ex.args[2] == fl_ex &&
-                            (ex.args[3] == :f || ex.args[3] == :f0)
-        # 0x1p0f
-        return true
-    elseif !(fl_ex isa Expr) || !(ex isa Expr)
+    if !(fl_ex isa Expr) || !(ex isa Expr)
         if fl_ex isa String && ex isa String
             if fl_ex == ex
                 return true

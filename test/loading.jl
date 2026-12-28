@@ -742,6 +742,21 @@ end
     exc.prefix
 end == "opening file $(repr(joinpath(@__DIR__, "notarealfile.jl")))"
 
+@testset "include of a path that is not a regular file" begin
+    mktempdir() do dir
+        missing_file = joinpath(dir, "missing.jl")
+        for (path, errnum) in ((missing_file, Libc.ENOENT), (dir, Libc.EISDIR))
+            err = try; include(path); catch e; e; end
+            @test err isa SystemError
+            @test err.prefix == "opening file $(repr(path))"
+            @test err.errnum == errnum
+        end
+    end
+    if Sys.isunix()
+        @test include("/dev/null") === nothing
+    end
+end
+
 old_act_proj = Base.ACTIVE_PROJECT[]
 pushfirst!(LOAD_PATH, "@")
 try
@@ -1044,6 +1059,48 @@ end
             popfirst!(LOAD_PATH)
             popfirst!(DEPOT_PATH)
         end
+    end
+end
+
+# Each package gets its own UUID and edition if another one is loaded before its module is evaluated,
+# also if the module is in a file that is included into `@__MODULE__` or `Base.__toplevel__`
+@testset "overlapping loads from source" begin
+    mktempdir() do dir
+        pkgs = [Base.PkgId(Base.UUID(rand(UInt128)), name) for name in ("OverlapA", "OverlapB")]
+        for ((; uuid, name), toplevel) in zip(pkgs, ("@__MODULE__", "Base.__toplevel__"))
+            src = mkpath(joinpath(dir, name, "src"))
+            write(joinpath(dir, name, "Project.toml"), "name = \"$name\"\nuuid = \"$uuid\"\n")
+            write(joinpath(src, "$name.jl"), "__precompile__(false); Base.include($toplevel, \"impl.jl\")")
+            write(joinpath(src, "impl.jl"), "module $name end")
+        end
+        mods = Module[]
+        reached = Channel{Nothing}(2)
+        go = Dict("$name.jl" => Base.Event() for (; name) in pkgs)
+        # called right before a file is evaluated
+        function callback(mod, path)
+            push!(mods, mod)
+            event = get(go, basename(path), nothing)
+            event === nothing || (put!(reached, nothing); wait(event))
+        end
+        pushfirst!(LOAD_PATH, dir)
+        push!(Base.include_callbacks, callback)
+        try
+            tasks = map(pkgs) do pkg
+                task = @async Base.require(pkg)
+                bind(reached, task) # `take!` throws if the load fails
+                take!(reached)
+                task
+            end
+            for (pkg, task) in zip(pkgs, tasks)
+                notify(go["$(pkg.name).jl"])
+                m = fetch(task)
+                @test (Base.PkgId(m), Core.get_edition(m)) == (pkg, Base.OLDEST_EDITION)
+            end
+        finally
+            pop!(Base.include_callbacks)
+            popfirst!(LOAD_PATH)
+        end
+        @test mods == fill(Base.__toplevel__, 4)
     end
 end
 
@@ -1658,6 +1715,57 @@ end
     end
 end
 
+@testset "error for a missing package names the environment to instantiate #50948" begin
+    mktempdir() do dir
+        uuid = "7a7dd4b2-0a4f-4d2f-9c55-0d6a7c7e5f10"
+        pkg = PkgId(UUID(uuid), "NotInstalled")
+        mkpath(joinpath(dir, "pkg", "src"))
+        write(joinpath(dir, "pkg", "src", "NotInstalled.jl"), "module NotInstalled end")
+        listed = "[deps]\nNotInstalled = \"$uuid\"\n"
+        entry(source) = "manifest_format = \"2.0\"\n[[deps.NotInstalled]]\nuuid = \"$uuid\"\n$source\n"
+        not_in_depot = entry("git-tree-sha1 = \"$(repeat('0', 40))\"")
+        for (name, project, manifest) in (("complete", listed, entry("path = \"../pkg\"")),
+                                          ("not_in_depot", listed, not_in_depot),
+                                          ("not_in_manifest", listed, "manifest_format = \"2.0\"\n"),
+                                          ("no_manifest", listed, nothing),
+                                          ("indirect", "", not_in_depot),
+                                          ("unrelated", "", "manifest_format = \"2.0\"\n"))
+            env = mkdir(joinpath(dir, name))
+            write(joinpath(env, "Project.toml"), project)
+            manifest === nothing || write(joinpath(env, "Manifest.toml"), manifest)
+        end
+        old_load_path = copy(LOAD_PATH)
+        function load_error(envs, args...)
+            copy!(LOAD_PATH, [joinpath(dir, env) for env in envs])
+            err = try
+                Base.require(args...)
+            catch err
+                err
+            end
+            @test err isa ArgumentError
+            @test occursin("is required but does not seem to be installed:\n", err.msg)
+            return err.msg
+        end
+        hint(env) = " - Run `Pkg.instantiate()` in the environment $(repr(joinpath(dir, env))) to install all recorded dependencies.\n"
+        try
+            # the environment that lists the package, although the next one has it
+            for env in ("not_in_depot", "not_in_manifest", "no_manifest")
+                @test occursin(hint(env), load_error([env], Main, :NotInstalled))
+                @test occursin(hint(env), load_error(["unrelated", env, "complete"], Main, :NotInstalled))
+            end
+            # an environment before that one can end the search too
+            @test occursin(hint("indirect"), load_error(["indirect", "complete"], Main, :NotInstalled))
+            @test occursin(hint("indirect"), load_error(["unrelated", "indirect", "complete"], pkg))
+            # no environment records the package
+            for (env, pkg) in (("unrelated", pkg), ("complete", PkgId("NotInstalled")))
+                @test occursin(" - Run `Pkg.instantiate()` to install all recorded dependencies.\n", load_error([env], pkg))
+            end
+        finally
+            copy!(LOAD_PATH, old_load_path)
+        end
+    end
+end
+
 # A package loading something that is not its dependency points at manifests resolved by another julia
 @testset "missing dependency error lists manifests from other julia versions" begin
     mktempdir() do dir
@@ -1694,6 +1802,77 @@ end
             @test occursin("different DEV version", err.msg) == (this_version == "$(Base.thispatch(VERSION))-DEV")
             @test occursin("\n    $(envs["current"])\n", err.msg) == (this_version == "$(Base.thispatch(VERSION))-DEV")
             @test occursin("Try `Pkg.instantiate()`", err.msg)
+        finally
+            copy!(LOAD_PATH, old_load_path)
+        end
+    end
+end
+
+@testset "entry-point file whose name has the wrong case #29938" begin
+    mktempdir() do dir
+        uuid = "46c74a11-416d-571a-8466-59f4bcfc4ddb"
+        pkg = PkgId(UUID(uuid), "WrongCase")
+        pkgs = mkdir(joinpath(dir, "pkgs"))
+        project = joinpath(pkgs, "WrongCase")
+        file = joinpath(mkpath(joinpath(project, "src")), "wrongcase.jl")
+        write(joinpath(project, "Project.toml"), "name = \"WrongCase\"\nuuid = \"$uuid\"\n")
+        env = mkdir(joinpath(dir, "env"))
+        write(joinpath(env, "Project.toml"), "[deps]\nWrongCase = \"$uuid\"\n")
+        write(joinpath(env, "Manifest.toml"), """
+            manifest_format = "2.0"
+            [[deps.WrongCase]]
+            path = "../pkgs/WrongCase"
+            uuid = "$uuid"
+            """)
+        files = mkdir(joinpath(dir, "files"))
+        message(file) = "- The file $(repr(file)) was ignored, because its name differs in case from \"WrongCase.jl\".\n"
+        old_load_path = copy(LOAD_PATH)
+        function load_error(path, args...)
+            copy!(LOAD_PATH, [path])
+            err = try
+                Base.require(args...)
+            catch err
+                err
+            end
+            @test err isa ArgumentError
+            return err.msg
+        end
+        try
+            # the generic messages if there is no such file, also if a directory has the name
+            mkdir(joinpath(files, "wrongcase.jl"))
+            for path in (env, project)
+                msg = load_error(path, Main, :WrongCase)
+                @test occursin("its source file was not found", msg) && !occursin("ignored", msg)
+            end
+            for path in (pkgs, files)
+                msg = load_error(path, Main, :WrongCase)
+                @test occursin("not found in current path.\n- Run `import Pkg;", msg) && !occursin("ignored", msg)
+            end
+            rm(joinpath(files, "wrongcase.jl"))
+
+            # a dependency in the manifest, the active project, a dependency in a package directory
+            write(file, "module WrongCase end")
+            for (path, args) in ((env, (Main, :WrongCase)), (project, (Main, :WrongCase)), (pkgs, (pkg,)))
+                msg = load_error(path, args...)
+                @test occursin("entry-point file was not found:\n " * message(file), msg)
+                @test !occursin("Pkg.instantiate", msg)
+            end
+            # packages and files in a directory in the load path
+            write(joinpath(files, "wrongcase.jl"), "module WrongCase end")
+            for (path, file) in ((pkgs, file), (files, joinpath(files, "wrongcase.jl")))
+                msg = load_error(path, Main, :WrongCase)
+                @test occursin("not found in current path.\n" * message(file) * "- Otherwise, run `import Pkg;", msg)
+            end
+            # not the reason if the package there has another UUID or name
+            renamed = mkdir(joinpath(pkgs, "Renamed"))
+            write(joinpath(renamed, "Project.toml"), "name = \"Other\"\nuuid = \"$uuid\"\n")
+            write(joinpath(mkdir(joinpath(renamed, "src")), "Renamed.jl"), "module Renamed end")
+            msg = load_error(pkgs, Main, :Renamed)
+            @test occursin("not found in current path.\n- Run `import Pkg;", msg) && !occursin("ignored", msg)
+            for (path, name) in ((pkgs, "Renamed"), (pkgs, "WrongCase"), (files, "WrongCase"))
+                msg = load_error(path, PkgId(UUID(UInt128(1)), name))
+                @test occursin("does not seem to be installed", msg) && !occursin("ignored", msg)
+            end
         finally
             copy!(LOAD_PATH, old_load_path)
         end
@@ -1997,6 +2176,101 @@ end
             @test occursin("Hello x-package ext-to-ext!", String(read(cmd)))
         end
 
+        # An extension of a dependency of a trigger, which is loaded wherever the trigger is
+        mktempdir() do dir
+            solvers, matrices, other = ("e4000000-0000-0000-0000-00000000000$i" for i in 1:3)
+            for (path, content) in (
+                    "Solvers/Project.toml" => """
+                        name = "Solvers"
+                        uuid = "$solvers"
+                        version = "0.1.0"
+
+                        [weakdeps]
+                        Matrices = "$matrices"
+
+                        [extensions]
+                        SolversMatricesExt = "Matrices"
+                        """,
+                    "Solvers/src/Solvers.jl" => "module Solvers; function solve end; end",
+                    "Solvers/ext/SolversMatricesExt.jl" =>
+                        "module SolversMatricesExt; using Solvers, Matrices; Solvers.solve(::Matrices.M) = :solved; end",
+                    "Matrices/Project.toml" => """
+                        name = "Matrices"
+                        uuid = "$matrices"
+                        version = "0.1.0"
+
+                        [deps]
+                        Solvers = "$solvers"
+                        """,
+                    "Matrices/src/Matrices.jl" =>
+                        "module Matrices; import Solvers; struct M end; solve() = Solvers.solve(M()); end",
+                    "Other/Project.toml" => """
+                        name = "Other"
+                        uuid = "$other"
+                        version = "0.1.0"
+
+                        [weakdeps]
+                        Matrices = "$matrices"
+
+                        [extensions]
+                        OtherMatricesExt = "Matrices"
+                        """,
+                    "Other/src/Other.jl" => "module Other; end",
+                    "Other/ext/OtherMatricesExt.jl" =>
+                        "module OtherMatricesExt; using Other, Matrices; const result = Matrices.solve(); end",
+                    "Env/Project.toml" => """
+                        [deps]
+                        Matrices = "$matrices"
+                        Other = "$other"
+                        """,
+                    "Env/Manifest.toml" => """
+                        manifest_format = "2.0"
+
+                        [[deps.Matrices]]
+                        deps = ["Solvers"]
+                        path = "../Matrices"
+                        uuid = "$matrices"
+                        version = "0.1.0"
+
+                        [[deps.Other]]
+                        path = "../Other"
+                        uuid = "$other"
+                        version = "0.1.0"
+                        weakdeps = ["Matrices"]
+
+                            [deps.Other.extensions]
+                            OtherMatricesExt = "Matrices"
+
+                        [[deps.Solvers]]
+                        path = "../Solvers"
+                        uuid = "$solvers"
+                        version = "0.1.0"
+                        weakdeps = ["Matrices"]
+
+                            [deps.Solvers.extensions]
+                            SolversMatricesExt = "Matrices"
+                        """)
+                file = joinpath(dir, path)
+                mkpath(dirname(file))
+                write(file, content)
+            end
+            for disable_parallel_precompile in (false, true)
+                mkdepottempdir() do depot
+                    code = """
+                    Base.disable_parallel_precompile = $disable_parallel_precompile
+                    using Other, Matrices
+                    print(Base.get_extension(Other, :OtherMatricesExt).result)
+                    """
+                    cmd = `$(Base.julia_cmd()) --startup-file=no -e $code`
+                    cmd = addenv(cmd,
+                        "JULIA_LOAD_PATH" => joinpath(dir, "Env"),
+                        "JULIA_DEPOT_PATH" => depot * sep,
+                    )
+                    @test read(cmd, String) == "solved"
+                end
+            end
+        end
+
         # Extensions for "parent" dependencies
         # (i.e. an `ExtAB`  where A depends on / loads B, but B provides the extension)
 
@@ -2052,7 +2326,7 @@ end
         write(joinpath(dir, "RetryParent", "src", "RetryParent.jl"), "module RetryParent end\n")
         extfile = joinpath(dir, "RetryParent", "ext", "RetryExt.jl")
         # fail before the module is created, so the retry reads the file again
-        write(extfile, "error(\"broken extension\")\nmodule RetryExt end\n")
+        write(extfile, "Base.cancel!(Main.source)\nerror(\"broken extension\")\nmodule RetryExt end\n")
         bodyextfile = joinpath(dir, "RetryParent", "ext", "RetryBodyExt.jl")
         write(bodyextfile, "module RetryBodyExt\nerror(\"broken extension body\")\nend\n")
         write(joinpath(dir, "RetryDep", "Project.toml"), """
@@ -2066,7 +2340,13 @@ end
             loads_broken() && error("broken package loaded")
             # a second load finds the partly defined module
             loads_broken() || error("the partly defined module was dropped")
-            using RetryParent, RetryDep
+            using RetryParent
+            # RetryExt cancels this task before it fails, and the error reports still have to work
+            source = Base.CancellationTokenSource()
+            push!(Base.package_callbacks, _ -> (sleep(0); error("broken callback")))
+            Base.ScopedValues.@with Base.CANCEL_TOKEN => Base.CancellationToken(source) Base.require(Main, :RetryDep)
+            empty!(Base.package_callbacks)
+            using RetryDep
             isext() = Base.get_extension(RetryParent, :RetryExt) isa Module
             isext() && error("extension loaded")
             write($(repr(bodyextfile)), "module RetryBodyExt\nfixed() = true\nend\n")
@@ -2096,6 +2376,7 @@ end
         @test ok
         @test count("Error during loading of extension RetryExt of RetryParent, use `Base.retry_load_extensions()` to retry", errtext) == 2
         @test occursin("broken extension", errtext)
+        @test occursin("broken callback", errtext)
         # the retry returns the partly defined module without reading the fixed file (#25720)
         @test_broken occursin("body extension reread: true", errtext)
         lines = split(String(take!(out)), '\n'; keepempty=false)
@@ -2104,6 +2385,66 @@ end
             "2.0 ms  RetryDep",
             "┌ 2.0 ms RetryDep.__init__() 50.00% compilation time (50% recompilation)",
             "├ 2.0 ms RetryDep.__init__()"]
+    end
+end
+
+@testset "missing source file of an extension or a package (#49414)" begin
+    mkdepottempdir() do dir
+        env = mkpath(joinpath(dir, "env"))
+        parent_uuid = "e4000000-0000-0000-0000-000000000001"
+        dep_uuid = "e4000000-0000-0000-0000-000000000002"
+        missing_uuid = "e4000000-0000-0000-0000-000000000003"
+        for name in ("MisplacedParent", "MisplacedDep")
+            mkpath(joinpath(env, name, "src"))
+            write(joinpath(env, name, "src", "$name.jl"), "module $name end\n")
+        end
+        # extensions belong in `ext`
+        write(joinpath(env, "MisplacedParent", "src", "MisplacedExt.jl"), "module MisplacedExt end\n")
+        write(joinpath(env, "Project.toml"), """
+            [deps]
+            MisplacedParent = "$parent_uuid"
+            MisplacedDep = "$dep_uuid"
+            NoSource = "$missing_uuid"
+            """)
+        write(joinpath(env, "Manifest.toml"), """
+            manifest_format = "2.0"
+            [[deps.MisplacedParent]]
+            path = "MisplacedParent"
+            uuid = "$parent_uuid"
+            weakdeps = ["MisplacedDep"]
+                [deps.MisplacedParent.extensions]
+                MisplacedExt = "MisplacedDep"
+            [[deps.MisplacedDep]]
+            path = "MisplacedDep"
+            uuid = "$dep_uuid"
+            [[deps.NoSource]]
+            path = "NoSource"
+            uuid = "$missing_uuid"
+            """)
+        script = """
+            using MisplacedParent, MisplacedDep
+            print_error(f) = try f() catch err; showerror(stderr, err) end
+            print_error(() -> Base.require(Main, :NoSource))
+            println(stderr, "\nprecompiling")
+            print_error(() -> Base.Precompilation.precompilepkgs())
+            """
+        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --color=no -e $script`,
+                     "JULIA_LOAD_PATH" => env, "JULIA_PROJECT" => env,
+                     "JULIA_DEPOT_PATH" => joinpath(dir, "depot") * (Sys.iswindows() ? ';' : ':'))
+        err = IOBuffer()
+        @test success(pipeline(cmd; stderr=err))
+        errtext = String(take!(err))
+        ext = Base.PkgId(Base.uuid5(Base.UUID(parent_uuid), "MisplacedExt"), "MisplacedExt")
+        extdir = joinpath("MisplacedParent", "ext")
+        loading, precompiling = split(errtext, "\nprecompiling\n")
+        for text in (loading, precompiling)
+            @test occursin("Extension MisplacedExt [$(ext.uuid)] of MisplacedParent is required but its source file was not found", text)
+            @test occursin(joinpath(extdir, "MisplacedExt.jl"), text)
+            @test occursin(joinpath(extdir, "MisplacedExt", "MisplacedExt.jl"), text)
+            @test occursin("Package NoSource [$missing_uuid] is required but its source file was not found", text)
+            @test occursin(joinpath("NoSource", "src", "NoSource.jl"), text)
+            @test !occursin("Pkg.instantiate()", text)
+        end
     end
 end
 
@@ -2127,10 +2468,11 @@ end
     @test cf.check_bounds == opts.check_bounds
     @test cf.inline == opts.can_inline
     @test cf.opt_level == opts.opt_level
+    @test cf.ieee_math == (opts.fast_math == 2)
 
+    julia = joinpath(Sys.BINDIR, Base.julia_exename())
     # OOICCDDP
     for (P, D, C, I, O) in Iterators.product(0:1, 0:2, 0:2, 0:1, 0:3)
-        julia = joinpath(Sys.BINDIR, Base.julia_exename())
         script = """
         let
             cf = Base.CacheFlags()
@@ -2145,26 +2487,46 @@ end
         cmd = `$julia $(pkgimage(P)) $(opt_level(O)) $(debug_level(D)) $(check_bounds(C)) $(inline(I)) -e $script`
         @test success(pipeline(cmd; stdout, stderr))
     end
+    for mode in ("user", "ieee")
+        @test readchomp(`$julia --math-mode=$mode -e 'print(Base.CacheFlags().ieee_math)'`) == string(mode == "ieee")
+    end
 
-    cf = Base.CacheFlags(255)
+    cf = Base.CacheFlags(511)
     @test cf.use_pkgimages
     @test cf.debug_level == 3
     @test cf.check_bounds == 3
     @test cf.inline
     @test cf.opt_level == 3
+    @test cf.ieee_math
     @test cf.coverage == 0
-    @test repr(cf) == "CacheFlags(; use_pkgimages=true, debug_level=3, check_bounds=3, inline=true, opt_level=3, coverage=0)"
+    @test repr(cf) == "CacheFlags(; use_pkgimages=true, debug_level=3, check_bounds=3, inline=true, opt_level=3, ieee_math=true, coverage=0)"
 
     # Round trip CacheFlags
     @test parse(Base.CacheFlags, repr(cf)) == cf
 
+    user = Base.CacheFlags(cf; ieee_math=false)
+    @test user == Base.CacheFlags(255)
+    @test parse(Base.CacheFlags, repr(user)) == user
+    @test Base.translate_cache_flags(cf, user) == ["--math-mode=ieee"]
+    @test Base.translate_cache_flags(user, cf) == ["--math-mode=user"]
+
     # Image workers need only the counter mode, independent of report scope.
     counted = Base.CacheFlags(cf; coverage=2)
-    @test repr(counted) == "CacheFlags(; use_pkgimages=true, debug_level=3, check_bounds=3, inline=true, opt_level=3, coverage=2, coverage_path=nothing)"
+    @test repr(counted) == "CacheFlags(; use_pkgimages=true, debug_level=3, check_bounds=3, inline=true, opt_level=3, ieee_math=true, coverage=2, coverage_path=nothing)"
     @test parse(Base.CacheFlags, repr(counted)) == counted
     @test Base.translate_cache_flags(counted, cf) == ["--code-coverage=user", "--code-coverage-mode=count"]
     @test Base.translate_cache_flags(Base.CacheFlags(cf; coverage=1), cf) == ["--code-coverage=user", "--code-coverage-mode=hit"]
     @test Base.translate_cache_flags(cf, counted) == ["--code-coverage=none"]
+
+    # LLVM options are shown only if there are any. An image without options serves all requests.
+    llvm = Base.CacheFlags(cf; llvm_args="-a=\"\$b\" -c")
+    @test repr(llvm) == "CacheFlags(; use_pkgimages=true, debug_level=3, check_bounds=3, inline=true, opt_level=3, ieee_math=true, coverage=0, llvm_args=\"-a=\\\"\\\$b\\\" -c\")"
+    @test parse(Base.CacheFlags, repr(llvm)) == llvm != cf
+    @test_throws "Malformed CacheFlags string" parse(Base.CacheFlags, "CacheFlags(; llvm_args=1)")
+    @test Base.match_cache_llvm_args(llvm, llvm)
+    @test Base.match_cache_llvm_args(llvm, cf)
+    @test !Base.match_cache_llvm_args(cf, llvm)
+    @test !Base.match_cache_llvm_args(Base.CacheFlags(cf; llvm_args="-c"), llvm)
 
     # Counts can serve hit requests, but not the other way around.
     for (requested, compatible) in ((1, (1, 2)), (2, (2,)))
@@ -2910,6 +3272,53 @@ end
     end
 end
 
+# The search for a workspace looks at directories that the user did not name (#65043)
+@testset "workspace search ignores inaccessible directories" begin
+    mktempdir() do dir
+        locked = joinpath(dir, "locked")
+        proj_file = joinpath(dir, "Active", "Project.toml")
+        foreach(mkpath, (joinpath(locked, "Member"), dirname(proj_file), joinpath(dir, "Foo", "src")))
+        foo_uuid = "11111111-1111-1111-1111-111111111111"
+        write(joinpath(dir, "Project.toml"), """
+            [workspace]
+            projects = ["locked/Member", "Active"]
+            """)
+        write(joinpath(dir, "Manifest.toml"), """
+            manifest_format = "2.0"
+            [[deps.Foo]]
+            path = "Foo"
+            uuid = "$foo_uuid"
+            version = "0.1.0"
+            """)
+        write(proj_file, """
+            [deps]
+            Foo = "$foo_uuid"
+            """)
+        write(joinpath(dir, "Foo", "Project.toml"), """
+            name = "Foo"
+            uuid = "$foo_uuid"
+            version = "0.1.0"
+            """)
+        write(joinpath(dir, "Foo", "src", "Foo.jl"), "module Foo end")
+        old_load_path = copy(LOAD_PATH)
+        # Root has access anyway, and on Windows `chmod` changes ACLs, which can't always be undone.
+        # The results are the same there.
+        Sys.iswindows() || chmod(locked, 0o000)
+        try
+            # as for an ancestor of the project that must not be examined
+            @test Base.env_project_file(joinpath(locked, "nonexistent")) === false
+            # as a member of the workspace
+            @test Base.base_project(proj_file) == joinpath(dir, "Project.toml")
+            @test Base.Precompilation.collect_workspace_deps(proj_file) == Dict(Base.UUID(foo_uuid) => "Foo")
+            copy!(LOAD_PATH, [dirname(proj_file)])
+            @test Base.locate_package(Base.identify_package("Foo")) == joinpath(dir, "Foo", "src", "Foo.jl")
+        finally
+            copy!(LOAD_PATH, old_load_path)
+            Sys.iswindows() || chmod(locked, 0o700)
+        end
+    end
+end
+
 @testset "project path handling" begin
     old_load_path = copy(LOAD_PATH)
     try
@@ -3020,6 +3429,53 @@ end
     cmd = addenv(`$(Base.julia_cmd()) --check-bounds=auto --startup-file=no -e $script`,
                  "JULIA_DEPOT_PATH" => depot_path * sep, "JULIA_LOAD_PATH" => dir)
     @test success(pipeline(cmd; stdout, stderr))
+end
+
+@testset "require_stdlib in an environment with an invalid project or manifest" begin
+    # The REPL and its Pkg mode must load there too, if the bundled caches can be used
+    flags = `--check-bounds=auto --code-coverage=none --pkgimages=yes`
+    script = """
+    REPL = Base.require_stdlib(Base.PkgId(Base.UUID("3fa0cd96-eef1-5676-8a61-b3b8758bbffb"), "REPL"))
+    REPL.load_pkg() isa Module || exit(1)
+    """
+    conflict = "<<<<<<< HEAD\n"
+    for files in (("Project.toml" => conflict,), ("Project.toml" => "[deps]\n", "Manifest.toml" => conflict))
+        dir = mktempdir()
+        for (name, content) in files
+            write(joinpath(dir, name), content)
+        end
+        cmd = addenv(`$(Base.julia_cmd()) $flags --startup-file=no --project=$dir -e $script`,
+                     "JULIA_LOAD_PATH" => Sys.iswindows() ? "@;@stdlib" : "@:@stdlib")
+        @test success(pipeline(cmd; stdout, stderr))
+    end
+end
+
+@testset "path of a stdlib that is loaded both with require_stdlib and from the environment" begin
+    # `require_stdlib` loads the bundled copy of Printf, on which Dates depends
+    flags = `--check-bounds=auto --code-coverage=none --pkgimages=yes`
+    depot_path = mkdepottempdir()
+    dir = mktempdir()
+    printf_uuid = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+    mkpath(joinpath(dir, "Printf", "src"))
+    write(joinpath(dir, "Printf", "Project.toml"), "name = \"Printf\"\nuuid = \"$printf_uuid\"\nversion = \"99.0.0\"\n")
+    write(joinpath(dir, "Printf", "src", "Printf.jl"), "module Printf\nend\n")
+    load_private = """
+    Base.require_stdlib(Base.PkgId(Base.UUID("ade2ca70-3891-5945-98fb-dc099432e06a"), "Dates"))
+    """
+    check_private = """
+    private = only(Base.loaded_precompiles[Base.PkgId(Base.UUID($(repr(printf_uuid))), "Printf")])
+    @test pathof(private) == joinpath(Sys.STDLIB, "Printf", "src", "Printf.jl")
+    """
+    load_public = "using Printf"
+    check_public = "@test pathof(Printf) == $(repr(joinpath(dir, "Printf", "src", "Printf.jl")))"
+    sep = Sys.iswindows() ? ';' : ':'
+    for steps in ((load_private, check_private, load_public, check_public),
+                  (load_public, load_private, check_public))
+        script = join(("using Test", "pushfirst!(LOAD_PATH, $(repr(dir)))", steps...), '\n')
+        cmd = addenv(`$(Base.julia_cmd()) $flags --startup-file=no -e $script`,
+                     "JULIA_DEPOT_PATH" => depot_path * sep)
+        @test success(pipeline(cmd; stdout, stderr))
+    end
 end
 
 @testset "dependency loaded with require_stdlib is checked against the environment" begin
@@ -3356,4 +3812,33 @@ end
         print(ci.max_world == typemax(UInt), " ", load() isa Module)
         """
     @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $script`) == "true true"
+end
+
+@testset "changes of a cached TOML file" begin
+    mktempdir() do dir
+        file = joinpath(dir, "Project.toml")
+        cache = Base.TOMLCache(Base.TOML.Parser{nothing}())
+        parsed() = Base.parsed_toml(file, cache, ReentrantLock())
+        # Give each version of the file the same `mtime`, like changes in quick succession on a
+        # file system that stores full seconds. It is in the future, so that the test does not
+        # depend on the speed of the machine.
+        t = ceil(time()) + 1000
+        function write_at_t(str)
+            write(file, str)
+            io = Base.Filesystem.open(file, Base.JL_O_RDWR)
+            Base.Filesystem.futime(io, t, t)
+            close(io)
+        end
+        write_at_t("a = 1")
+        @test parsed() == Dict("a" => 1)
+        write_at_t("a = 2")
+        @test mtime(file) == t
+        @test parsed() == Dict("a" => 2)
+        # A file that can't be parsed throws each time
+        write_at_t("a = ")
+        @test_throws Base.TOML.ParserError parsed()
+        @test_throws Base.TOML.ParserError parsed()
+        write_at_t("a = 3")
+        @test parsed() == Dict("a" => 3)
+    end
 end

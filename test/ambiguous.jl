@@ -42,7 +42,7 @@ let err = try
     errstr = String(take!(io))
     @test occursin("  ambig(x, y::Integer)\n    @ $curmod_str", errstr)
     @test occursin("  ambig(x::Integer, y)\n    @ $curmod_str", errstr)
-    @test occursin("Possible fix, define\n  ambig(::Integer, ::Integer)", errstr)
+    @test occursin("Possible fix, define\n  $(curmod_prefix)ambig(::Integer, ::Integer)", errstr)
 end
 
 @test_warn "declares type variable S but does not use it" @eval ambig_with_bounds(x, ::Int, ::T) where {T<:Integer,S} = 0
@@ -55,7 +55,55 @@ let err = try
     io = IOBuffer()
     Base.showerror(io, err)
     lines = split(String(take!(io)), '\n')
-    @test lines[end-1] == "  ambig_with_bounds(::$Int, ::$Int, ::T) where T<:Integer"
+    @test lines[end-1] == "  $(curmod_prefix)ambig_with_bounds(::$Int, ::$Int, ::T) where T<:Integer"
+end
+
+# The suggested definition can be copied (#43519, #53123, #50246)
+module AmbigHint
+    export ambig_exported, AmbigExported
+    struct P{A} end
+    struct AmbigExported end
+    ambig_exported(x::Integer, y) = 1
+    ambig_exported(x, y::Int) = 1
+    ==(x::Integer, y) = 1
+    ==(x, y::Int) = 1
+    AmbigExported(x::Integer, y) = 1
+    AmbigExported(x, y::Int) = 1
+    (::AmbigExported)(x::Integer, y) = 1
+    (::AmbigExported)(x, y::Int) = 1
+    g(x::S, y) where {A, S<:P{A}} = 1
+    g(x, y::S) where {A, S<:P{A}} = 1
+    h(x::AbstractVector{S}, y) where {S<:Number} = 1
+    h(x, y::AbstractVector{S}) where {S<:Integer} = 1
+    const U = Union{Number, Matrix{Tuple{Float64, Float64}}, Vector{Tuple{Float64, Float64}}}
+    k(x::U, y, z...) = 1
+    k(x, y::U, z::U...) = 1
+end
+module AmbigHintUser
+    using ..AmbigHint
+end
+@testset "suggested definition for $f" for (f, args, suggestion) in Any[
+        (AmbigHint.ambig_exported, (1, 1), "$AmbigHint.ambig_exported(::Integer, ::$Int)"),
+        (AmbigHint.AmbigExported, (1, 1), "$AmbigHint.AmbigExported(::Integer, ::$Int)"),
+        (AmbigHint.AmbigExported(), (1, 1), nothing),
+        (AmbigHint.:(==), (1, 1), "$AmbigHint.:(==)(::Integer, ::$Int)"),
+        (AmbigHint.g, (AmbigHint.P{1}(), AmbigHint.P{2}()), nothing),
+        (AmbigHint.h, ([1.0], [1]), nothing),
+        (AmbigHint.k, (1, 1, 1), nothing)]
+    err = try
+        f(args...)
+    catch e
+        e
+    end::MethodError
+    truncated = Ref(false)
+    # the context that the REPL uses, in a module that sees the exported names
+    str = sprint(showerror, err; context=(:displaysize => (24, 80), :module => AmbigHintUser,
+                                          :stacktrace_types_limited => truncated))
+    hint = split(split(str, "Possible fix, define\n  ")[2], '\n')[1]
+    suggestion === nothing || @test hint == suggestion
+    @test !occursin('…', hint)
+    Core.eval(AmbigHintUser, Meta.parse("$hint = :resolved"))
+    @test invokelatest(f, args...) === :resolved
 end
 
 ## Other ways of accessing functions
@@ -74,8 +122,9 @@ let io = IOBuffer()
     cf = @eval @cfunction(ambig, Int, (UInt8, Int))  # test for a crash (doesn't throw an error)
     @test_throws(MethodError(ambig, (UInt8(1), Int(2)), get_world_counter()),
                  ccall(cf, Int, (UInt8, Int), 1, 2))
-    @test_throws("Calling invoke(f, t, args...) would throw:\nMethodError: no method matching ambig",
-                 which(ambig, (UInt8, Int)))
+    ambigmsg = "Calling invoke(f, t, args...) would throw:\nMethodError: ambig(::UInt8, ::$Int) is ambiguous."
+    @test_throws ambigmsg which(ambig, (UInt8, Int))
+    @test_throws ambigmsg which(Tuple{typeof(ambig), UInt8, Int})
     @test length(code_typed(ambig, (UInt8, Int))) == 0
 end
 
@@ -688,6 +737,7 @@ module BottomFixedArity
     k(::Type{Union{}}, ::Int) = 0
     k(::Type{<:X}, ::Float64) = "X"
     k(::Type{<:X}, ::Int, ::Int) = "XX"
+    struct A{T>:Int} end
     for i in 1:8
         Y = Symbol(:Y, i)
         @eval abstract type $Y end
@@ -699,6 +749,12 @@ end
     @test BottomFixedArity.k(Union{}, 1.0) == "X"
     ms = Base._methods_by_ftype(Tuple{typeof(BottomFixedArity.k), Type{<:AbstractString}, Any}, -1, world)
     @test which(BottomFixedArity.k, (Type{<:BottomFixedArity.X}, Float64)) in [m.method for m in ms]
+    # there are such calls even if a bound isn't valid for `T = Union{}`
+    ms = Base._methods_by_ftype(Tuple{typeof(BottomFixedArity.k), Type{T}, S} where {T<:AbstractString, S>:BottomFixedArity.A{T}}, -1, world)
+    @test which(BottomFixedArity.k, (Type{<:BottomFixedArity.X}, Float64)) in [m.method for m in ms]
+    # `S` isn't used, but its bound isn't valid for `T = Union{}`
+    @test_warn "declares type variable S but does not use it" @eval BottomFixedArity k(::Type{T}, ::Int) where {T, S<:A{T}} = "S"
+    @test BottomFixedArity.k(Int, 1) == "S"
     @test BottomFixedArity.k(Union{}, 1, 2) == "XX"
     ms = Base._methods_by_ftype(Tuple{typeof(BottomFixedArity.k), Type{<:AbstractString}, Int, Vararg{Any}}, -1, world)
     @test which(BottomFixedArity.k, (Type{<:BottomFixedArity.X}, Int, Int)) in [m.method for m in ms]
@@ -1661,5 +1717,130 @@ let ambig = Ref{Int32}(0),
     @test length(ms) == 2 && ambig[] == 1
 end
 @test_throws MethodError BottomGuardReplace.f(String[], Union{})
+
+# Of the methods with an equal signature, a new one is only recorded with the one it replaces.
+# The others are still in the method table, but lookups must neither return them nor let them
+# cause an ambiguity, also after one of them is deleted.
+module RedefinedMethod
+f(x::Int) = 0
+# a specificity cycle, whose members a lookup reports without a winner
+cyc(::Integer, ::Vararg{Union{Int,String}}) = 1
+cyc(::Integer, ::Vararg{String}) = 2
+cyc(::T, ::Vararg{T}) where {T<:Integer} = 3
+# enough methods to skip those that `bot(::Type{Union{}})` hides
+bot(::Type{Union{}}) = 1
+for T in (:AbstractString, :Number, :AbstractChar, :AbstractArray, :AbstractDict, :AbstractSet, :IO,
+          :Exception, :Tuple, :Function, :Ref, :Expr, :Symbol, :Module, :Task)
+    @eval bot(::Type{<:$T}) = 2
+end
+# two methods that are ambiguous only at `Union{}`, which a later one hides
+for i in 1:12
+    @eval hid(::Val{$i}) = 0
+end
+hid(::Type{<:Number}) = 1
+hid(::Type{<:AbstractString}) = 2
+hid(::Type{Union{}}) = 3
+end
+function matches_and_ambig(@nospecialize(sig), world=Base.get_world_counter())
+    ambig = Ref{Int32}(0)
+    ms = Base._methods_by_ftype(sig, nothing, -1, world, true, Ref{UInt}(typemin(UInt)), Ref{UInt}(typemax(UInt)), ambig)
+    return Method[m.method for m in ms], ambig[]
+end
+@testset "interferences and lookups of a redefined method" begin
+    f = RedefinedMethod.f
+    mInt = which(f, Tuple{Int})
+    defs = Method[]
+    worlds = UInt[]
+    for i in 1:10
+        @eval RedefinedMethod f(x) = $i
+        push!(defs, which(f, Tuple{Any}))
+        push!(worlds, Base.get_world_counter())
+    end
+    interferences(m) = Set{Method}(m.interferences[i] for i in eachindex(m.interferences) if isassigned(m.interferences, i))
+    @test all(i -> interferences(defs[i]) == Set((mInt, defs[i + 1])), 1:9)
+    @test interferences(defs[10]) == Set((mInt,))
+    sig = Tuple{typeof(f), Integer}
+    @test all(i -> matches_and_ambig(sig, worlds[i]) == ([mInt, defs[i]], 0), 1:10)
+    # now `defs[4]` and `defs[6]` are not related to each other
+    Base.delete_method(defs[5])
+    @test matches_and_ambig(sig) == ([mInt, defs[10]], 0)
+    foreach(Base.delete_method, defs[7:10])
+    @test matches_and_ambig(sig) == ([mInt, defs[6]], 0)
+    @test @invokelatest(f("")) == 6
+    Base.delete_method(defs[6])
+    @test matches_and_ambig(sig) == ([mInt, defs[4]], 0)
+    @test all(i -> matches_and_ambig(sig, worlds[i]) == ([mInt, defs[i]], 0), 1:10)
+
+    cyc = RedefinedMethod.cyc
+    old = which(cyc, Tuple{Integer, Vararg{String}})
+    @eval RedefinedMethod cyc(::Integer, ::Vararg{String}) = 4
+    ms, ambig = matches_and_ambig(Tuple{typeof(cyc), Int})
+    @test length(ms) == 3 && !(old in ms) && ambig == 1
+
+    bot = RedefinedMethod.bot
+    old = which(bot, Tuple{Type{Union{}}})
+    @eval RedefinedMethod bot(::Type{Union{}}) = 3
+    new = which(bot, Tuple{Type{Union{}}})
+    sig = Tuple{typeof(bot), Type{<:Union{Missing,Nothing}}}
+    @test matches_and_ambig(sig) == ([new], 0)
+    Base.delete_method(old)
+    @test matches_and_ambig(sig) == ([new], 0)
+    @test @invokelatest(bot(Union{})) == 3
+
+    # a method that is replaced while `hid(::Type{Union{}})` hides that it is ambiguous with another one
+    hid = RedefinedMethod.hid
+    @eval RedefinedMethod hid(::Type{<:Number}) = 4
+    Base.delete_method(which(hid, Tuple{Type{Union{}}}))
+    ms, ambig = matches_and_ambig(Tuple{typeof(hid), Type{Union{}}})
+    @test Set(ms) == Set((which(hid, Tuple{Type{Int}}), which(hid, Tuple{Type{String}}))) && ambig == 1
+    @test_throws MethodError @invokelatest(hid(Union{}))
+end
+
+# The error for an ambiguous call with keyword arguments shows calls and methods of the function,
+# not of `Core.kwcall`, and defining what it suggests resolves the ambiguity (#49555)
+ambig_kw(x::Int, y; a=1) = 1
+ambig_kw(x, y::Int; a=1, b=2, kw...) = 2
+struct AmbigKw{T} end
+AmbigKw{T}(x::Int, y; a=1) where {T} = 1
+AmbigKw{T}(x, y::Int; a=1) where {T} = 2
+(::AmbigKw)(x::S, y...; a=1) where {S<:Integer} = 1
+(f::AmbigKw)(x, y::Int...; a=1) = 2
+@testset "ambiguous call with keywords: $call" for (f, call, candidates, fix) in Any[
+        (ambig_kw, "ambig_kw(::$Int, ::$Int; a::String)",
+         ["ambig_kw(x::$Int, y; a)", "ambig_kw(x, y::$Int; a, b, kw...)"],
+         "ambig_kw(::$Int, ::$Int; kws...)"),
+        (AmbigKw{Int}, "AmbigKw{$Int}(::$Int, ::$Int; a::String)",
+         ["$(curmod_prefix)AmbigKw{T}(x::$Int, y; a) where T",
+          "$(curmod_prefix)AmbigKw{T}(x, y::$Int; a) where T"],
+         "AmbigKw{T}(::$Int, ::$Int; kws...) where T"),
+        (AmbigKw{Int}(), "(::AmbigKw{$Int})(::$Int, ::$Int; a::String)",
+         ["(::$(curmod_prefix)AmbigKw)(x::S, y...; a) where S<:Integer",
+          "(f::$(curmod_prefix)AmbigKw)(x, y::$Int...; a)"],
+         "(::AmbigKw)(::S, ::Vararg{$Int}; kws...) where S<:Integer")]
+    errstr(result) = sprint(showerror, result.value; context=(:module => @__MODULE__))
+    str = errstr(@test_throws MethodError f(1, 2; a=""))
+    @test startswith(str, "MethodError: $call is ambiguous.\n")
+    for candidate in candidates
+        @test occursin("\n  $candidate\n    @ $curmod_str", str)
+    end
+    @test endswith(str, "\nPossible fix, define\n  $fix\n")
+    @test !occursin("kwcall", str)
+    # the same for `invoke`, which has only the argument types
+    str = errstr(@test_throws MethodError invoke(f, Tuple{Int, Int}, 1, 2; a=""))
+    @test startswith(str, "MethodError: $call is ambiguous.\n")
+    Core.eval(@__MODULE__, Meta.parse("$fix = :resolved"))
+    @test invokelatest(f, 1, 2; a="") === :resolved
+end
+
+# A `kwcall` method that is written by hand can be for certain keywords only. A definition of
+# `ambig_kwcall(::Int, ::Int; kws...)` is not more specific than that.
+function ambig_kwcall end
+Core.kwcall(kws::NamedTuple{(:a,)}, ::typeof(ambig_kwcall), x::Int, y) = 1
+Core.kwcall(kws::NamedTuple{(:a,)}, ::typeof(ambig_kwcall), x, y::Int) = 2
+let result = @test_throws MethodError ambig_kwcall(1, 2; a=1)
+    str = sprint(showerror, result.value; context=(:module => @__MODULE__))
+    @test startswith(str, "MethodError: ambig_kwcall(::$Int, ::$Int; a::$Int) is ambiguous.\n")
+    @test endswith(str, "kwcall(::NamedTuple{(:a,)}, ::typeof(ambig_kwcall), ::$Int, ::$Int)\n")
+end
 
 nothing

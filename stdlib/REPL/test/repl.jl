@@ -679,6 +679,7 @@ for prompt = ["TestΠ", () -> randstring(rand(1:10))]
         # test that history_first jumps to beginning of current session's history
         @test hp.start_idx == 11
         hp.start_idx -= 5 # temporarily alter history
+        append!(hp.session_idxs, 6:10)
         @test REPL.repl_filename(repl, hp) == "REPL[5]"
         LineEdit.history_first(s, hp)
         @test hp.cur_idx == 6
@@ -689,6 +690,7 @@ for prompt = ["TestΠ", () -> randstring(rand(1:10))]
         LineEdit.history_last(s, hp)
         @test hp.cur_idx-1 == length(hp.history)
         hp.start_idx += 5
+        empty!(hp.session_idxs)
         LineEdit.move_line_start(s)
         @test position(LineEdit.buffer(s)) == 0
 
@@ -1252,12 +1254,12 @@ end
 end
 
 # Keys that reach the modes and history of the REPL through the real input loop.
-function press_repl!(setup, keys)
+function press_repl!(setup, keys; auto_insert_closing_bracket=true)
     term = FakeTerminal(IOBuffer(keys * "\r"), IOBuffer(), IOBuffer(), false)
     repl = REPL.LineEditREPL(term, false)
     repl.history_file = false
-    repl.options = REPL.Options(confirm_exit=false, style_input=false, hint_tab_completes=false,
-                                auto_insert_closing_bracket=true)
+    repl.options = REPL.Options(; confirm_exit=false, style_input=false, hint_tab_completes=false,
+                                auto_insert_closing_bracket)
     repl.interface = REPL.setup_interface(repl)
     s = repl.mistate = LineEdit.init_state(term, repl.interface)
     setup(repl, s)
@@ -1316,6 +1318,22 @@ press_repl!(keys) = press_repl!((_...) -> nothing, keys)
     repl, s = press_repl!("[]+1")
     @test input(s) == "[]+1"
 
+    # The option for bracket insertion can change after the interface is set up (#64976)
+    for mode in ("", ";", "?"), (keys, with, without) in (
+            ("(", "()", "("),
+            ("a[1", "a[1]", "a[1"),
+            ("{}", "{}", "{}"),
+            ("\"a", "\"a\"", "\"a"),
+            ("()\e[D\x7f", "", ")"),
+        ), enable in (true, false)
+        repl, s = press_repl!(mode * keys; auto_insert_closing_bracket=!enable) do repl, s
+            repl.options.auto_insert_closing_bracket = enable
+        end
+        # Enter only starts a new line in most of these inputs
+        text = replace(input(s), '\n' => "")
+        @test ((mode * keys, enable) => text) == ((mode * keys, enable) => (enable ? with : without))
+    end
+
     # shift-tab also offers names that the module didn't define, for that one press
     @eval Main module ShiftTabTest; const sina = 1; end
     repl, s = press_repl!("ShiftTabTest.sin\t")
@@ -1327,15 +1345,21 @@ press_repl!(keys) = press_repl!((_...) -> nothing, keys)
 end
 
 @testset "history keys" begin
-    function press_history(keys)
+    # `newentries` is what another session adds to the history file while the line is entered
+    function press_history(keys; history=fakehistory, newentries="", lines=1)
         hist_path = tempname()
-        write(hist_path, fakehistory)
+        write(hist_path, history)
         repl, s = press_repl!(keys) do repl, s
             modes = repl.interface.modes
             hp = modes[1].hist
             hp.history = REPL.History.HistoryFile(hist_path)
             REPL.history_do_initialize(hp)
             REPL.history_reset_state(hp)
+            open(io -> write(io, newentries), hist_path, append=true)
+            for _ in 2:lines
+                LineEdit.prompt!(repl.t, repl.interface, s)
+                LineEdit.reset_state(s)
+            end
         end
         close(repl.interface.modes[1].hist.history)
         rm(hist_path)
@@ -1357,6 +1381,13 @@ end
             # at the ends of the history nothing changes
             ("\e<\ep", "é", 1),
             ("\en", "", 1),
+            # ^R at an older entry keeps the input in progress
+            ("wip$pageup\x12\x07$pagedown", "wip", 1), # ^G aborts the search
+            ("wip$pageup\x12\x03$pagedown", "wip", 1), # so does ^C
+            ("wip$pageup$pageup\x12\x07$pagedown$pagedown", "wip", 1), # in another mode
+            (";wip$pageup\x12\x07$pagedown", "wip", 2),
+            ("1$up\x12\x07$down", "1", 1),
+            ("wip$pageup$pageup\x12\r$pagedown$pagedown", "wip", 1), # select an entry
             # arrows search by the prefix before the cursor, in any mode
             ("$up", "2 + 2", 1),
             ("1$up", "1 + 1", 1),
@@ -1371,6 +1402,84 @@ end
         text, mode, modes = press_history(keys)
         @test (keys => text) == (keys => expected)
         @test mode === modes[modeidx]
+    end
+
+    # alt-> and ^R read new entries of other sessions, which go before the input in progress
+    newentries = "# time: 2014-06-30 21:44:29 EDT\n# mode: shell\n\tpwd\n"
+    cancelsearch = "\x12\x07"                    # ^R ^G
+    for history in (fakehistory, ""), (keys, expected, modeidx) in (
+            ("wip\e>", "wip", 1),
+            ("wip\e>\ep", "pwd", 2),
+            ("wip\e>\ep\en", "wip", 1),
+            ("wip$cancelsearch", "wip", 1),
+            ("wip$cancelsearch\ep", "pwd", 2),
+            ("wip$cancelsearch\ep\en", "wip", 1),
+            ("wip$cancelsearch\e>", "wip", 1),
+            ("wip$cancelsearch$(up)!", "wip!", 1), # no match, so the mode stays the same
+            ("\x12\r\e>", "pwd", 2),             # ^R selects the newest entry
+        )
+        text, mode, modes = press_history(keys; history, newentries)
+        @test (keys => text) == (keys => expected)
+        @test mode === modes[modeidx]
+    end
+    for keys in ("wip\ep\e>", "wip\ep\ep\e>")    # alt-> from an older entry
+        text, mode, modes = press_history(keys; newentries)
+        @test (keys => text) == (keys => "wip")
+        @test mode === modes[1]
+    end
+    # a submitted line goes after the new entries, so nothing follows it
+    @test press_history("wip\r$down"; newentries, lines=2)[1] == ""
+end
+
+# Editing a recalled entry never changes the history. The edit is kept while moving to other
+# entries, until the line is submitted or cancelled (#40186).
+@testset "editing recalled history entries" begin
+    function press_lines(keys)
+        hist_path = tempname()
+        repl, s = press_repl!("f(1)\rf(2)\rf(3)\r" * keys) do repl, s
+            repl.interface.modes[1].hist.history = REPL.History.HistoryFile(hist_path)
+            for _ in 1:(3 + count('\r', keys))
+                LineEdit.prompt!(repl.t, repl.interface, s)
+                LineEdit.reset_state(s)
+            end
+        end
+        hist = repl.interface.modes[1].hist.history
+        histfile = REPL.History.update!(REPL.History.HistoryFile(hist_path))
+        # what is in memory is also what is in the file
+        @test [(e.mode, e.content) for e in hist] == [(e.mode, e.content) for e in histfile]
+        close(hist)
+        close(histfile)
+        rm(hist_path)
+        mode = findfirst(==(LineEdit.mode(s)), repl.interface.modes)
+        return LineEdit.input_string(LineEdit.state(s)), mode, [e.content for e in hist]
+    end
+    up, down, pageup, pagedown = "\e[A", "\e[B", "\e[5~", "\e[6~"
+    edit = "$up$up\x15f"                         # recall `f(2)` and replace it with `f`
+    f123 = ["f(1)", "f(2)", "f(3)"]
+    for (keys, expected, modeidx, history) in (
+            # the edit is still there after a look at other entries
+            ("$edit$up", "f(1)", 1, [f123; "f(1)"]),
+            ("$edit$up$down", "f", 1, [f123; "f"]),
+            ("$edit$pageup$pagedown", "f", 1, [f123; "f"]),
+            ("$edit$down$up", "f", 1, [f123; "f"]),
+            # and gone after submitting or cancelling a line
+            ("$edit$up\rf$up$up", "f(3)", 1, [f123; "f(1)"; "f(3)"]),
+            ("$edit$up\rf$up$up$up", "f(2)", 1, [f123; "f(1)"; "f(2)"]),
+            ("$edit$up\r$down", "f(2)", 1, [f123; "f(1)"; "f(2)"]),
+            ("$edit$up\x03f$up$up", "f(2)", 1, [f123; "f(2)"]),
+            ("$edit$pageup\x03$pageup$pageup", "f(2)", 1, [f123; "f(2)"]),
+            ("$edit$pagedown$pagedown\x03$pageup$pageup", "f(2)", 1, [f123; "f(2)"]),
+            # an edit of the last entry is a new entry once it is submitted
+            ("$up\x15g(3)$pageup$pagedown", "g(3)", 1, [f123; "g(3)"]),
+            # the mode can be edited too
+            ("$up$up\x01?$up$down", "f(2)", 3, [f123; "f(2)"]),
+            ("$up$up\x01?$up$down\x05\x7f", "f(2", 3, [f123; "f(2"]),
+            ("$up$up\x01?$up\x03$up$up", "f(2)", 1, [f123; "f(2)"]),
+        )
+        text, mode, contents = press_lines(keys)
+        @test (keys => text) == (keys => expected)
+        @test mode == modeidx
+        @test contents == history
     end
 end
 
@@ -1648,6 +1757,19 @@ module JSON54872_public
 public tryparse
 end # JSON54872_public
 
+# Modules that are accessed through a module that uses them (#56812)
+module Uses56812
+module SameName
+export SameName
+struct SameName end
+end # SameName
+
+using ..JSON54872.Parser
+module Inner
+using ..SameName
+end # Inner
+end # Uses56812
+
 @testset "warn_on_non_owning_accesses AST transform" begin
     @test REPL.has_ancestor(JSON54872.Parser, JSON54872)
     @test !REPL.has_ancestor(JSON54872, JSON54872.Parser)
@@ -1690,6 +1812,16 @@ end # JSON54872_public
     record = only(test_logger.logs)
     @test record.level == Warn
     @test record.message == "tryparse is defined in Base and is not public in $JSON54872"
+
+    # If the name is itself a module, the warning does not say that the module is defined in itself
+    for (ex, msg) in (
+            :(Uses56812.Parser) => "Parser is defined in $JSON54872 and is not public in $Uses56812",
+            :(JSON54872.Base) => "Base is a separate module and is not public in $JSON54872",
+            # a type with the name of its module is defined in that module
+            :(Uses56812.Inner.SameName) =>
+                "SameName is defined in $Uses56812.SameName and is not public in $Uses56812.Inner")
+        @test_logs (:warn, msg) REPL.warn_on_non_owning_accesses(@__MODULE__, Base.expr_to_syntax(ex))
+    end
 
     # However JSON54872_public has `tryparse` declared public
     warnings = REPL.collect_qualified_access_warnings(@__MODULE__, quote
@@ -1833,6 +1965,26 @@ end
         mods = test_find_packages("begin using Foo; Core.eval(Main,\"using Foo\") end")
         @test mods == [:Foo]
 
+        # macros that evaluate their argument and report on it (#45082)
+        for name in ("@time", "@time_imports", "@elapsed", "@profile")
+            @test test_find_packages("$name using Foo, Bar") == [:Foo, :Bar]
+        end
+        mods = test_find_packages("@time \"loading\" begin import Foo; using Bar: baz end")
+        @test mods == [:Foo, :Bar]
+        mods = test_find_packages("InteractiveUtils.@time_imports @time using Foo")
+        @test mods == [:Foo]
+        mods = test_find_packages(:(Base.@time using Foo))
+        @test mods == [:Foo]
+        mods = test_find_packages("@time @eval Bar using Foo")
+        @test isempty(mods)
+        mods = test_find_packages("@time :(using Foo)")
+        @test isempty(mods)
+        mods = test_find_packages("@time_macro using Foo")
+        @test isempty(mods)
+        # their result includes precompilation, which must not happen before they start
+        mods = REPL.modules_to_be_loaded(parse_syntax("begin using Foo; @time using Bar end"); measured=false)
+        @test mods == [:Foo]
+
         mods = test_find_packages(:(import .Foo: a))
         @test isempty(mods)
         mods = test_find_packages(:(using .Foo: a))
@@ -1859,6 +2011,7 @@ fake_repl() do stdin_write, stdout_read, repl
     end
 
     write(stdin_write, "using FooNotFound\n")
+    write(stdin_write, "@time using FooNotFoundInTime\n")
     write(stdin_write, "macro usingfoo(); :(using FooNotFoundInMacro); end\n")
     write(stdin_write, "@usingfoo\n")
     write(stdin_write, "\x4")
@@ -1868,6 +2021,7 @@ fake_repl() do stdin_write, stdout_read, repl
     Base.wait(read_resp_task)
 end
 @test :FooNotFound in packages_requested
+@test :FooNotFoundInTime in packages_requested
 # `using`/`import` are found before macro expansion, so this is missed
 @test_broken :FooNotFoundInMacro in packages_requested
 empty!(REPL.install_packages_hooks); append!(REPL.install_packages_hooks, old_hooks)
@@ -1911,6 +2065,31 @@ fake_repl() do stdin_write, stdout_read, repl
     @test readline(stdout_read) == "UndefVarError: `foobar` not defined in `Main`"
     @test readline(stdout_read) == "Stacktrace:"
     readuntil(stdout_read, "\n\n", keep=true)
+    readuntil(stdout_read, "julia> ", keep=true)
+    # check that hiding the REPL's own frames does not depend on the frames of inlined functions,
+    # which are missing if the system image has no debug info (issue #42776)
+    write(stdin_write, "bt = filter(fr -> !fr.inlined, stacktrace(backtrace()));\n")
+    readline(stdout_read)
+    readuntil(stdout_read, "\e[0m\n")
+    readuntil(stdout_read, "julia> ", keep=true)
+    write(stdin_write, "length(Base.scrub_repl_backtrace(bt))\n")
+    readline(stdout_read)
+    @test readline(stdout_read) == "\e[0m1" skip = Sys.iswindows() && Sys.WORD_SIZE == 32
+    readuntil(stdout_read, "julia> ", keep=true)
+    # the same while the REPL shows a value or an error
+    write(stdin_write, "struct ShowBT42776 <: Exception end; " *
+        "Base.show(io::IO, ::ShowBT42776) = print(io, Base.scrub_repl_backtrace(" *
+        "filter(fr -> !fr.inlined, stacktrace(backtrace())))[end].func);\n")
+    readline(stdout_read)
+    readuntil(stdout_read, "\e[0m\n")
+    readuntil(stdout_read, "julia> ", keep=true)
+    write(stdin_write, "ShowBT42776()\n")
+    readline(stdout_read)
+    @test readline(stdout_read) == "\e[0mdisplay" skip = Sys.iswindows() && Sys.WORD_SIZE == 32
+    readuntil(stdout_read, "julia> ", keep=true)
+    write(stdin_write, "throw(ShowBT42776())\n")
+    readline(stdout_read)
+    @test readline(stdout_read) == "\e[0mERROR: display_error" skip = Sys.iswindows() && Sys.WORD_SIZE == 32
     readuntil(stdout_read, "julia> ", keep=true)
     write(stdin_write, '\x04')
     Base.wait(repltask)
@@ -2061,6 +2240,60 @@ fake_repl() do stdin_write, stdout_read, repl
 
     write(stdin_write, '\x04')
     Base.wait(repltask)
+end
+
+# Test that entries that other sessions add to the history file don't change the numbers
+# of the inputs of this session, nor where its history starts.
+fake_repl() do stdin_write, stdout_read, repl
+    errormonitor(@async write(devnull, stdout_read)) # drain the output pipe
+    repl.interface = REPL.setup_interface(repl)
+    repl_mode = repl.interface.modes[1]
+    hp = repl_mode.hist
+
+    hist_path = tempname()
+    function other_session(content)
+        open(hist_path, "a") do io
+            print(io, "# time: 2026-01-01 00:00:00Z\n# mode: julia\n\t", content, '\n')
+        end
+    end
+    other_session("old")
+    hp.history = REPL.History.HistoryFile(hist_path)
+    @test REPL.history_do_initialize(hp)
+    REPL.history_reset_state(hp)
+    REPL.numbered_prompt!(repl, REPL.REPLBackend())
+
+    s = LineEdit.init_state(repl.t, repl.interface)
+    repl.mistate = s
+    # The prompt before the input, and the file name that it is evaluated with
+    function submit(input)
+        prompt = LineEdit.prompt_string(repl_mode)
+        LineEdit.edit_insert(s, input)
+        LineEdit.commit_line(s)
+        LineEdit.reset_state(s)
+        return prompt, REPL.repl_filename(repl, hp)
+    end
+
+    other_session("other 1")
+    @test submit("a") == ("In [1]: ", "REPL[1]")
+    other_session("other 2")
+    other_session("other 3")
+    @test submit("b") == ("In [2]: ", "REPL[2]")
+    # A repeated input is not added to the history, and shares its number
+    @test submit("b") == ("In [3]: ", "REPL[2]")
+    @test submit("c") == ("In [3]: ", "REPL[3]")
+    # Unless it repeats an entry of another session
+    other_session("other 4")
+    REPL.History.update!(hp.history)
+    REPL.history_reset_state(hp)
+    @test submit("other 4") == ("In [4]: ", "REPL[4]")
+    @test submit("d") == ("In [5]: ", "REPL[5]")
+
+    @test [entry.content for entry in hp.history] ==
+        ["old", "other 1", "a", "other 2", "other 3", "b", "c", "other 4", "d"]
+    @test [hp.history[i].content for i in hp.session_idxs] == ["a", "b", "c", "other 4", "d"]
+    LineEdit.history_first(s, hp)
+    @test buffercontents(LineEdit.buffer(s)) == "a"
+    close(hp.history)
 end
 
 fake_repl() do stdin_write, stdout_read, repl
@@ -2284,6 +2517,13 @@ end
             (Terminals.cmove_line_up, (2,), "\e[2A\r"),
             (Terminals.cmove_line_down, (), "\e[1B\r"),
             (Terminals.cmove_line_down, (2,), "\e[2B\r"),
+            # terminals take a count of 0 as 1
+            (Terminals.cmove_up, (0,), ""),
+            (Terminals.cmove_down, (0,), ""),
+            (Terminals.cmove_right, (0,), ""),
+            (Terminals.cmove_left, (0,), ""),
+            (Terminals.cmove_line_up, (0,), "\r"),
+            (Terminals.cmove_line_down, (0,), "\r"),
             (Terminals.cmove_col, (1,), "\r"),
             (Terminals.cmove_col, (5,), "\r\e[4C"),
             (Terminals.enable_bracketed_paste, (), "\e[?2004h"),
@@ -2527,7 +2767,7 @@ end
             readuntil(stdout_read, "julia> ")
             write(stdin_write, "begin\n")
             readuntil(stdout_read, "begin")
-            write(stdin_write, "    local test_var_for_highlighting = 42 # SENTINEL3\n")
+            write(stdin_write, "    local test_var_for_highlighting = 42 # SENTINEL3")
             s = readuntil(stdout_read, "# SENTINEL3", keep=true)
             # Should contain highlighting - the "local" keyword should be styled
             @test occursin(r"\e\[[0-9;]*m.*local", s)

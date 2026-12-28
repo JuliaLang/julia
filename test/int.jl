@@ -54,6 +54,34 @@ using Random
         end
     end
 end
+
+# issue #24437: a `Signed` type needs no more than `-x` and `<` for flipsign, copysign and abs
+struct MyInt24437 <: Signed
+    x::Int
+    MyInt24437(x::Int) = new(x)
+end
+Base.:-(a::MyInt24437) = MyInt24437(-a.x)
+Base.:<(a::MyInt24437, b::MyInt24437) = a.x < b.x
+Base.promote_rule(::Type{MyInt24437}, ::Type{Int}) = MyInt24437
+@testset "flipsign/copysign/abs for a new Signed type" begin
+    for x in (3, -3)
+        a = MyInt24437(x)
+        @test abs(a) === MyInt24437(3)
+        for y in (4, -4, Int8(-4), 0x04, true, big(4), big(-4), 1//2, -1//2, -pi,
+                  Float16(-4), -4.0f0, 4.0, -0.0, big(-4.0))
+            @test flipsign(a, y) === MyInt24437(flipsign(x, y))
+            @test copysign(a, y) === MyInt24437(copysign(x, y))
+        end
+        for y in (4, -4)
+            b = MyInt24437(y)
+            @test flipsign(a, b) === MyInt24437(flipsign(x, y))
+            @test copysign(a, b) === MyInt24437(copysign(x, y))
+            @test flipsign(x, b) === flipsign(x, y)
+            @test copysign(x, b) === copysign(x, y)
+        end
+    end
+end
+
 @testset "signed and unsigned" begin
     @test signed(3) === 3
     @test signed(UInt(3)) === 3
@@ -280,6 +308,40 @@ end
     @test true << 2 === 1 << 2
     @test true >> 2 === 1 >> 2
     @test true >>> 2 === 1 >>> 2
+end
+
+# 2^n, which can be shifted by a huge count without using much memory, unlike a BigInt
+struct HugePowerOfTwo <: Integer
+    n::Int128
+end
+Base.:(<<)(x::HugePowerOfTwo, c::UInt) = HugePowerOfTwo(x.n + c)
+Base.:(>>)(x::HugePowerOfTwo, c::UInt) = HugePowerOfTwo(x.n - c)
+Base.:(>>>)(x::HugePowerOfTwo, c::UInt) = x >> c
+Base.:(>=)(x::HugePowerOfTwo, y::Int) = true
+Base.zero(::HugePowerOfTwo) = 0
+
+# Shift counts that fit in a `UInt`, but not in an `Int`, must not depend on their type
+@testset "shift counts above typemax(Int)" begin
+    for n in (UInt(typemax(Int)) + 1, UInt(typemax(Int)) + 6, typemax(UInt)),
+            T in (widen(Int), widen(UInt), BigInt)
+        c = T(n)
+        for x in (HugePowerOfTwo(Int128(2)^65), Int8(5), Int8(-5), 0x05, true, Int128(-5))
+            @test x << c === x << n
+            @test x >> c === x >> n
+            @test x >>> c === x >>> n
+            T <: Unsigned && continue
+            @test x << -c === x >> n
+            @test x >> -c === x << n
+            @test x >>> -c === x << n
+        end
+        @test big(-5) >> c == big(-5) >>> c == -1
+    end
+    # counts for which negation wraps around
+    for x in (Int8(5), Int8(-5))
+        @test x << typemin(widen(Int)) === (x < 0 ? Int8(-1) : Int8(0))
+        @test x >> typemin(widen(Int)) === Int8(0)
+        @test x >> (typemax(widen(UInt)) - 1) === (x < 0 ? Int8(-1) : Int8(0))
+    end
 end
 @testset "unsafe_trunc" begin
     @test @inferred(unsafe_trunc(Int8, 127)) === Int8(127)

@@ -230,6 +230,10 @@ roundtrip(str) = join(untokenize.(collect(tokenize(str)), str))
 
 @testset "lexing anon functions '->' " begin
     @test tok("a->b", 2).kind==K"->"
+    @test toks(":...->b")[5:6] == ["->"=>K"->", "b"=>K"Identifier"]
+    # There is no `.->`
+    @test toks("a.->b")[3:4] == ["-"=>K"-", ">"=>K">"]
+    @test toks(":....->b")[6:7] == ["-"=>K"-", ">"=>K">"]
 end
 
 @testset "comments" begin
@@ -306,6 +310,15 @@ end
     @test roundtrip("''''") == "''''"
     @test kind.(collect(tokenize("''''"))) == [K"'", K"Char", K"'", K"'", K"EndMarker"]
 
+    # ' after a closing string delimiter is an operator
+    for str in ["\"s\"", "\"\"\"s\"\"\"", "`s`", "```s```", "\"\"", "\"\$x\"", "m\"s\"", "var\"s\""]
+        @test last(toks("$str' x"), 3) == ["'"=>K"'", " "=>K"Whitespace", "x"=>K"Identifier"]
+        @test last(toks("$str'ᵀ"), 1) == ["'ᵀ"=>K"Operator"]
+    end
+    # but not after an opening one, or if there is whitespace
+    @test toks("\"' x\"") == ["\""=>K"\"", "' x"=>K"String", "\""=>K"\""]
+    @test last(toks("\"s\" ' '"), 4) == [" "=>K"Whitespace", "'"=>K"'", " "=>K"Char", "'"=>K"'"]
+
     @test tok("()'", 3).kind == K"'"
     @test tok("{}'", 3).kind == K"'"
     @test tok("[]'", 3).kind == K"'"
@@ -313,7 +326,22 @@ end
     @test tok("mutable'", 2).kind == K"'"
     @test tok("as'", 2).kind == K"'"
     @test tok("isa'", 2).kind == K"'"
+
+    # A character literal can only follow `..`, not `.` or `...`
+    @test toks("a..'\\n'")[4:6] == ["'"=>K"'", "\\n"=>K"Char", "'"=>K"'"]
+    @test toks("'a'..' '")[6:8] == ["'"=>K"'", " "=>K"Char", "'"=>K"'"]
+    @test toks("a.')")[3:4] == ["'"=>K"'", ")"=>K")"]
+    @test toks(":...')")[5:6] == ["'"=>K"'", ")"=>K")"]
     @test untokenize.(collect(tokenize("a'ᵀ")), "a'ᵀ") == ["a", "'ᵀ", ""]
+
+    # ' after a ' with a suffix is an operator
+    @test toks("a'ᵀ' b") == ["a"=>K"Identifier", "'ᵀ"=>K"Operator", "'"=>K"'",
+                             " "=>K"Whitespace", "b"=>K"Identifier"]
+    @test toks("a'ᵀ'₁'") == ["a"=>K"Identifier", "'ᵀ"=>K"Operator", "'₁"=>K"Operator", "'"=>K"'"]
+    # but not after whitespace, or after another operator with a suffix
+    @test toks("a'ᵀ 'b'") == ["a"=>K"Identifier", "'ᵀ"=>K"Operator", " "=>K"Whitespace",
+                              "'"=>K"'", "b"=>K"Char", "'"=>K"'"]
+    @test toks("a+ᵀ'b'") == ["a"=>K"Identifier", "+ᵀ"=>K"Operator", "'"=>K"'", "b"=>K"Char", "'"=>K"'"]
 end
 
 @testset "keywords" begin
@@ -671,6 +699,14 @@ end
     @test onlytok("0x1p3.") == K"ErrorInvalidNumericConstant"
     @test onlytok("0x1p3.2") == K"ErrorInvalidNumericConstant"
     @test onlytok("0x1.5p2.3") == K"ErrorInvalidNumericConstant"
+    # juxtaposition with identifiers is an error, with or without a `.` in the literal
+    # https://github.com/JuliaLang/julia/issues/11212
+    @test onlytok("0x1p1x") == K"ErrorInvalidNumericConstant"
+    @test onlytok("0x1.0p1x") == K"ErrorInvalidNumericConstant"
+    @test onlytok("0x1.0p1f0") == K"ErrorInvalidNumericConstant"
+    @test onlytok("0x.8P-1im") == K"ErrorInvalidNumericConstant"
+    @test onlytok("0x1.p1_") == K"ErrorInvalidNumericConstant"
+    @test toks("0x1.0p1*x") == ["0x1.0p1"=>K"Float", "*"=>K"*", "x"=>K"Identifier"]
 end
 
 @testset "binary literals" begin
@@ -680,6 +716,10 @@ end
     @test toks("0b ") == ["0b"=>K"ErrorInvalidNumericConstant", " "=>K"Whitespace"]
     @test onlytok("0b101__101") == K"ErrorInvalidNumericConstant"
     @test onlytok("0b123") == K"ErrorInvalidNumericConstant"
+    # there are no binary float literals
+    @test onlytok("0b1.") == K"ErrorInvalidNumericConstant"
+    @test onlytok("0b1.1") == K"ErrorInvalidNumericConstant"
+    @test onlytok("0b1.2") == K"ErrorInvalidNumericConstant"
 end
 
 @testset "octal literals" begin
@@ -688,6 +728,10 @@ end
 
     @test onlytok("0o") == K"ErrorInvalidNumericConstant"
     @test onlytok("0o78p") == K"ErrorInvalidNumericConstant"
+    # there are no octal float literals
+    @test onlytok("0o17.") == K"ErrorInvalidNumericConstant"
+    @test onlytok("0o17.4") == K"ErrorInvalidNumericConstant"
+    @test onlytok("0o17.8") == K"ErrorInvalidNumericConstant"
     @test toks("0o ") == ["0o"=>K"ErrorInvalidNumericConstant", " "=>K"Whitespace"]
 end
 
@@ -755,6 +799,8 @@ end
     @test toks("1...")   == ["1"=>K"Integer",  "."=>K".", "."=>K".", "."=>K"."]
     @test toks(".1..")   == [".1"=>K"Float",    "."=>K".", "."=>K"."]
     @test toks("0x01..") == ["0x01"=>K"HexInt", "."=>K".", "."=>K"."]
+    @test toks("0b01..") == ["0b01"=>K"BinInt", "."=>K".", "."=>K"."]
+    @test toks("0o01..") == ["0o01"=>K"OctInt", "."=>K".", "."=>K"."]
     @test toks("1e1..2") == ["1e1"=>K"Float", "."=>K".", "."=>K".", "2"=>K"Integer"]
     @test toks("1.1e1..2") == ["1.1e1"=>K"Float", "."=>K".", "."=>K".", "2"=>K"Integer"]
     @test toks("0x1p3..2") == ["0x1p3"=>K"Float", "."=>K".", "."=>K".", "2"=>K"Integer"]
@@ -775,6 +821,8 @@ end
     @test toks("1e1.−")  == ["1e1"=>K"Float", "."=>K".", "−"=>K"-"]
     @test toks("1.1.−")  == ["1.1"=>K"Float", "."=>K".", "−"=>K"-"]
     @test toks("0x1p3.−") == ["0x1p3"=>K"Float", "."=>K".", "−"=>K"-"]
+    @test toks("0b1.−") == ["0b1"=>K"BinInt", "."=>K".", "−"=>K"-"]
+    @test toks("0o1.−") == ["0o1"=>K"OctInt", "."=>K".", "−"=>K"-"]
     # ... including operators which have their own kind rather than being in
     # the generic operator table
     @test toks("1e1.∈")  == ["1e1"=>K"Float", "."=>K".", "∈"=>K"∈"]
@@ -783,6 +831,7 @@ end
     # Non-dottable operators are not ok
     @test toks("1e1.\$")  == ["1e1."=>K"ErrorInvalidNumericConstant", "\$"=>K"$"]
     @test toks("1.1.\$")  == ["1.1."=>K"ErrorInvalidNumericConstant", "\$"=>K"$"]
+    @test toks("0b1.\$")  == ["0b1."=>K"ErrorInvalidNumericConstant", "\$"=>K"$"]
 
     # Ambiguous dotted operators
     @test toks("1.+") == ["1."=>K"ErrorAmbiguousNumericConstant", "+"=>K"+"]

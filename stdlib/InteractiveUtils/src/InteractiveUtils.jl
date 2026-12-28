@@ -157,9 +157,18 @@ function versioninfo(io::IO=stdout; verbose::Bool=false)
         end
     end
 
-    if verbose
+    cpus = try
+        Sys.cpu_info()
+    catch e
+        # The system may not let us read this, e.g. `/proc/stat` on Android
+        e isa Base.IOError || rethrow()
+        Sys.CPUinfo[]
+    end
+    if isempty(cpus)
+        println(io, "  CPU: ", Sys.CPU_THREADS, " × ", Sys.CPU_NAME)
+    elseif verbose
         cpuio = IOBuffer() # print cpu_summary with correct alignment
-        Sys.cpu_summary(cpuio)
+        Sys.cpu_summary(cpuio, cpus)
         for (i, _line) in enumerate(split(chomp(takestring!(cpuio)), "\n"))
             prefix = i == 1 ? "  CPU: " : "       "
             line = if i == 1
@@ -170,8 +179,7 @@ function versioninfo(io::IO=stdout; verbose::Bool=false)
             println(io, prefix, line)
         end
     else
-        cpu = Sys.cpu_info()
-        println(io, "  CPU: ", length(cpu), " × ", cpu[1].model, " (", Sys.CPU_NAME, ")")
+        println(io, "  CPU: ", length(cpus), " × ", cpus[1].model, " (", Sys.CPU_NAME, ")")
     end
 
     if verbose
@@ -272,15 +280,23 @@ function methodswith(@nospecialize(t::Type); supertypes::Bool=false, world::UInt
 end
 
 # subtypes
-function _subtypes_in!(mods::Array, @nospecialize(x::Type), world::UInt)
+# Search `mods` and their submodules. With `submodules_only=false`, enter every module that a
+# global binding refers to: a module made with `Module()` can be bound in any module and under
+# any name, while its parent is always `Main`.
+function _subtypes_in!(mods::Array, @nospecialize(x::Type), world::UInt; submodules_only::Bool=true)
     xt = unwrap_unionall(x)
     if !isabstracttype(x) || !isa(xt, DataType)
         # Fast path
         return Type[]
     end
+    # `x` may come from a module that no binding refers to
+    submodules_only || push!(mods, parentmodule(xt))
     sts = Vector{Any}()
+    visited = IdSet{Module}()
     while !isempty(mods)
         m = pop!(mods)
+        m in visited && continue
+        push!(visited, m)
         xt = xt::DataType
         for s in unsorted_names(m; all = true, world)
             if !isdeprecated(m, s) && Base.invoke_in_world(world, isdefinedglobal, m, s)
@@ -291,8 +307,11 @@ function _subtypes_in!(mods::Array, @nospecialize(x::Type), world::UInt)
                         ti = typeintersect(t, x)
                         ti != Bottom && push!(sts, ti)
                     end
-                elseif isa(t, Module) && nameof(t) === s && parentmodule(t) === m && t !== m
-                    t === Base || push!(mods, t) # exclude Base, since it also parented by Main
+                elseif isa(t, Module)
+                    # exclude Base from the submodules, since it also parented by Main
+                    if !submodules_only || (nameof(t) === s && parentmodule(t) === m && t !== Base)
+                        push!(mods, t)
+                    end
                 end
             end
         end
@@ -319,7 +338,7 @@ julia> subtypes(Integer)
  Unsigned
 ```
 """
-subtypes(x::Type; world::UInt=Base.get_world_counter()) = _subtypes_in!(Base.loaded_modules_array(), x, world)
+subtypes(x::Type; world::UInt=Base.get_world_counter()) = _subtypes_in!(Base.loaded_modules_array(), x, world; submodules_only=false)
 
 """
     supertypes(T::Type)

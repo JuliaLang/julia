@@ -139,9 +139,21 @@ end
 ncodeunits(s::SubString) = s.ncodeunits
 codeunit(s::SubString) = codeunit(s.string)::CodeunitType
 length(s::SubString) = length(s.string, s.offset+1, s.offset+s.ncodeunits)
+length(s::SubString{<:StringView}) = _length(s)
 # nothrow: SubString invariants guarantee 0 ≤ offset and offset+ncodeunits ≤ ncodeunits(string),
-# so the bounds-check inside the 3-arg `length(::String, i, j)` cannot fail.
-@assume_effects :nothrow length(s::SubString{String}) = length(s.string, s.offset+1, s.offset+s.ncodeunits)
+# so the bounds-check inside `_length` cannot fail. The others are needed because of the @inbounds
+# after that check.
+@assume_effects :consistent :effect_free :noub :nothrow length(s::SubString{String}) = _length(s)
+
+# If `s` starts inside a character of its parent (see `raw_substring`), iteration gives the
+# continuation bytes there as characters of their own. The 3-arg `length` of the parent does
+# not count them, so count from the first code unit of `s` here.
+@inline function _length(s::SubString{<:Union{String, StringView}})
+    i, j = s.offset+1, s.offset+s.ncodeunits
+    # Always check: inference can evaluate this for an `s` that breaks the invariants above.
+    checkbounds(s.string, i:j)
+    return @inbounds length_continued(s.string, i, j, s.ncodeunits)
+end
 
 function codeunit(s::SubString, i::Integer)
     @boundscheck checkbounds(s, i)
@@ -156,6 +168,16 @@ function iterate(s::SubString, i::Integer=firstindex(s))
     c, i = y::Tuple{AbstractChar,Int}
     return c, i - s.offset
 end
+
+# The same characters as `iterate`, backwards. `getindex` and `prevind` look at the parent, so they
+# are no use for the continuation bytes at the start of a substring that starts inside a character.
+function iterate(r::Iterators.Reverse{<:SubString{<:Union{String, StringView}}}, i=lastindex(r.itr))
+    i < 1 && return nothing
+    c, _ = iterate(r.itr, i)::Tuple{Char,Int}
+    return c, thisind(r.itr, i-1)
+end
+iterate(r::Iterators.Reverse{<:EachStringIndex{<:SubString{<:Union{String, StringView}}}}, i=lastindex(r.itr.s)) =
+    i < 1 ? nothing : (i, thisind(r.itr.s, i-1))
 
 function getindex(s::SubString, i::Integer)
     @boundscheck checkbounds(s, i)
@@ -204,6 +226,7 @@ hash(data::SubString{String}, h::UInt) =
     GC.@preserve data hash_bytes(pointer(data), sizeof(data), UInt64(h), HASH_SECRET) % UInt
 
 _isannotated(::SubString{T}) where {T} = _isannotated(T)
+_isannotated(::Type{SubString{T}}) where {T} = _isannotated(T)
 
 string(a::String)            = String(a)
 string(a::SubString{String}) = String(a)

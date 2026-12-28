@@ -192,9 +192,32 @@ static int NOINLINE compare_fields(const jl_value_t *a, const jl_value_t *b, jl_
     return 1;
 }
 
-static int egal_types(const jl_value_t *a, const jl_value_t *b, jl_typeenv_t *env, int tvar_names) JL_NOTSAFEPOINT
+// `env` pairs the variables of the `UnionAll`s that `a` and `b` were found in, innermost first.
+// Both must be bound by the same pair, or be free and identical.
+static int egal_typevars(const jl_value_t *a, const jl_value_t *b, jl_typeenv_t *env) JL_NOTSAFEPOINT
 {
-    if (a == b && (env == NULL || !jl_has_free_typevars((jl_value_t*)a)))
+    for (; env != NULL; env = env->prev) {
+        int bound_a = (jl_value_t*)env->var == a;
+        int bound_b = env->val == b;
+        if (bound_a || bound_b)
+            return bound_a && bound_b;
+    }
+    return a == b;
+}
+
+static int NOINLINE egal_types_(const jl_value_t *a, const jl_value_t *b, jl_typeenv_t *env, int tvar_names) JL_NOTSAFEPOINT;
+
+STATIC_INLINE int egal_types(const jl_value_t *a, const jl_value_t *b, jl_typeenv_t *env, int tvar_names) JL_NOTSAFEPOINT
+{
+    // a variable that is free in a shared part may be bound at different places in the two types
+    if (a == b && (env == NULL || jl_is_known_closed((jl_value_t*)a)))
+        return 1;
+    return egal_types_(a, b, env, tvar_names);
+}
+
+static int NOINLINE egal_types_(const jl_value_t *a, const jl_value_t *b, jl_typeenv_t *env, int tvar_names) JL_NOTSAFEPOINT
+{
+    if (a == b && !jl_has_free_typevars((jl_value_t*)a))
         return 1;
     uintptr_t dtag = jl_typetagof(a);
     if (dtag != jl_typetagof(b))
@@ -213,15 +236,8 @@ static int egal_types(const jl_value_t *a, const jl_value_t *b, jl_typeenv_t *en
         }
         return 1;
     }
-    if (dtag == jl_tvar_tag << 4) {
-        jl_typeenv_t *pe = env;
-        while (pe != NULL) {
-            if (pe->var == (jl_tvar_t*)a || pe->val == b)
-                return pe->var == (jl_tvar_t*)a && pe->val == b;
-            pe = pe->prev;
-        }
-        return a == b;
-    }
+    if (dtag == jl_tvar_tag << 4)
+        return egal_typevars(a, b, env);
     if (dtag == jl_unionall_tag << 4) {
         jl_unionall_t *ua = (jl_unionall_t*)a;
         jl_unionall_t *ub = (jl_unionall_t*)b;
@@ -229,6 +245,7 @@ static int egal_types(const jl_value_t *a, const jl_value_t *b, jl_typeenv_t *en
             return 0;
         if (!(egal_types(ua->var->lb, ub->var->lb, env, tvar_names) && egal_types(ua->var->ub, ub->var->ub, env, tvar_names)))
             return 0;
+        // while both types bind the same variables, `env` is not needed: compare them by identity
         if (env == NULL && ua->var == ub->var)
             return egal_types(ua->body, ub->body, NULL, tvar_names);
         jl_typeenv_t e = { ua->var, (jl_value_t*)ub->var, env };
@@ -270,6 +287,12 @@ static int egal_types(const jl_value_t *a, const jl_value_t *b, jl_typeenv_t *en
 JL_DLLEXPORT int jl_types_struct_equiv(jl_value_t *a, jl_value_t *b)
 {
     return egal_types(a, b, NULL, 0);
+}
+
+// the same if each `var` of `env`, free in `a`, stands for its `val`, free in `b`
+int jl_types_struct_equiv_env(jl_value_t *a, jl_value_t *b, jl_typeenv_t *env)
+{
+    return egal_types(a, b, env, 0);
 }
 
 #ifndef JL_LIBRARY_STATIC
@@ -571,9 +594,28 @@ static uintptr_t NOINLINE jl_object_id__cold(uintptr_t tv, jl_value_t *v) JL_NOT
             jl_module_t *m = (jl_module_t*)v;
             return m->hash;
         }
+        if (dt == jl_method_instance_type) {
+            jl_method_instance_t *mi = (jl_method_instance_t*)v;
+            jl_value_t *def = mi->def.value;
+            jl_value_t *types = mi->specTypes;
+            // When a package image is loaded, a MethodInstance of a method from another image is
+            // replaced by the one that this session has for the same `def` and equal `specTypes`,
+            // so its id must depend on nothing else. (The fields are NULL before initialization.)
+            if (def != NULL && types != NULL && jl_is_method(def))
+                return bitmix(jl_object_id(def), jl_type_hash_nofail(types));
+        }
         uintptr_t bits = jl_astaggedvalue(v)->header;
         if (bits & GC_PERM)
             return ((uintptr_t*)v)[-2];
+        if (dt == jl_binding_type) {
+            // A package image doesn't contain the bindings of modules from other images. If the
+            // image of the module doesn't have the binding either, each session makes its own
+            // when it needs it, so the id must depend only on what the loader looks it up by:
+            // the module and the name.
+            jl_globalref_t *gr = ((jl_binding_t*)v)->globalref;
+            if (gr != NULL && jl_object_in_image((jl_value_t*)gr->mod))
+                return bitmix(jl_object_id((jl_value_t*)gr->mod), gr->name->hash);
+        }
         return inthash((uintptr_t)v);
     }
     return immut_id_(dt, v, dt->hash);
@@ -2153,10 +2195,8 @@ JL_CALLABLE(jl_f_apply_type)
         for(i=1; i < nargs; i++) {
             jl_value_t *pi = args[i];
             if (!jl_valid_type_param(pi)) {
-                jl_type_error_rt("Type", "parameter",
-                                 jl_isa(pi, (jl_value_t*)jl_number_type) ?
-                                 (jl_value_t*)jl_long_type : (jl_value_t*)jl_type_type,
-                                 pi);
+                // showerror(::IO, ::TypeError) recognizes this case and lists what is allowed
+                jl_type_error_rt("Type", "parameter", (jl_value_t*)jl_type_type, pi);
             }
         }
         return jl_apply_type(args[0], &args[1], nargs-1);
@@ -2692,15 +2732,7 @@ JL_CALLABLE(jl_f__primitivetype)
     JL_TYPECHK(_primitivetype, module, args[0]);
     JL_TYPECHK(_primitivetype, symbol, args[1]);
     JL_TYPECHK(_primitivetype, simplevector, args[2]);
-    jl_sym_t *name = (jl_sym_t*)args[1];
-    jl_value_t *vnb = args[3];
-    if (!jl_is_long(vnb))
-        jl_errorf("invalid declaration of primitive type %s",
-                  jl_symbol_name((jl_sym_t*)name));
-    ssize_t nb = jl_unbox_long(vnb);
-    if (nb < 1 || nb >= (1 << 23))
-        jl_errorf("invalid number of bits in primitive type %s",
-                  jl_symbol_name((jl_sym_t*)name));
+    size_t nb = jl_check_primitivetype_nbits(args[3], (jl_sym_t*)args[1]);
     jl_datatype_t *dt = jl_new_primitivetype(args[1], (jl_module_t*)args[0], NULL, (jl_svec_t*)args[2], nb);
     return dt->name->wrapper;
 }
@@ -2715,6 +2747,7 @@ static void jl_set_datatype_super(jl_datatype_t *tt, jl_value_t *super) JL_CANSA
         jl_errorf("invalid subtyping in definition of %s: type already has a supertype.", type_name);
     if (jl_is_datatype(super) && tt->name == ((jl_datatype_t*)super)->name)
         jl_errorf("invalid subtyping in definition of %s: a type cannot subtype itself.", type_name);
+    jl_check_typedef_typevars(tt->name->name, tt->parameters, super, NULL, NULL, NULL);
     jl_check_valid_supertype(super, type_name);
     jl_gc_write_atomic(tt, tt->super, jl_datatype_t, (jl_datatype_t*)super, relaxed);
 }
@@ -2837,7 +2870,7 @@ JL_CALLABLE(jl_f_task_result_type)
 // dependent types. Additionally, a field might have already observed this
 // object for layout purposes before we got around to deciding if inlining
 // would be possible, so we cannot change the layout now if so.
-// affects_layout is a (conservative) analysis of layout_uses_free_typevars
+// affects_layout: may computing the layout that contains `p` need the layout of `p`? (conservative)
 // freevars is a (conservative) analysis of what calling jl_has_bound_typevars from name->wrapper gives (TODO: just call this instead?)
 int references_name(jl_value_t *p, jl_typename_t *name, int affects_layout, int freevars) JL_NOTSAFEPOINT
 {
@@ -2865,8 +2898,12 @@ int references_name(jl_value_t *p, jl_typename_t *name, int affects_layout, int 
         jl_datatype_t *dp = (jl_datatype_t*)p;
         if (affects_layout && dp->name == name)
             return 1;
-        affects_layout = jl_is_genericmemory_type(dp) || ((jl_datatype_t*)jl_unwrap_unionall(dp->name->wrapper))->layout == NULL;
-        // and even if it has a layout, the fields themselves might trigger layouts if they use tparam i
+        // with `layoutunlessbottom`, the parameters change the layout only by turning a type into
+        // `Union{}`, which doesn't depend on the layout of tparam i
+        affects_layout = jl_is_genericmemory_type(dp) ||
+            (((jl_datatype_t*)jl_unwrap_unionall(dp->name->wrapper))->layout == NULL && !dp->name->layoutunlessbottom);
+        // and even if the parameters don't matter for the layout of `dp`, the fields themselves might
+        // trigger layouts if they use tparam i
         // rather than checking this for each field, we just assume it applies
         if (!affects_layout && freevars && jl_field_names(dp) != jl_emptysvec) {
             jl_svec_t *types = ((jl_datatype_t*)jl_unwrap_unionall(dp->name->wrapper))->types;
@@ -2927,8 +2964,10 @@ JL_CALLABLE(jl_f__typebody)
             jl_rethrow();
         }
     }
-    if (jl_is_structtype(dt))
+    if (jl_is_structtype(dt)) {
+        jl_decide_shared_layouts((jl_value_t**)&dt, 1);
         jl_compute_field_offsets(dt);
+    }
     jl_finish_inner_types(dt);
     return args[0];
 }
@@ -3018,10 +3057,12 @@ JL_DLLEXPORT jl_value_t *jl_eval_closure_type(jl_module_t *mod, jl_sym_t *name, 
 }
 
 // this is a heuristic for allowing "redefining" a type to something identical
-int equiv_type(jl_value_t *ta, jl_value_t *tb) JL_CANSAFEPOINT
+// without `supers`, the supertypes are left to the caller to compare
+int equiv_type(jl_value_t *ta, jl_value_t *tb, int supers) JL_CANSAFEPOINT
 {
     jl_datatype_t *dta = (jl_datatype_t*)jl_unwrap_unionall(ta);
-    if (!jl_is_datatype(dta))
+    // `ta` must be the type as it was defined, not an instance of it like `X{Int}`
+    if (!jl_is_datatype(dta) || ta != dta->name->wrapper)
         return 0;
     jl_datatype_t *dtb = (jl_datatype_t*)jl_unwrap_unionall(tb);
     if (!(jl_typetagof(dta) == jl_typetagof(dtb) &&
@@ -3045,13 +3086,15 @@ int equiv_type(jl_value_t *ta, jl_value_t *tb) JL_CANSAFEPOINT
     jl_value_t *a=NULL, *b=NULL;
     int ok = 1;
     JL_GC_PUSH2(&a, &b);
-    a = jl_rewrap_unionall((jl_value_t*)jl_atomic_load_relaxed(&dta->super), dta->name->wrapper);
-    b = jl_rewrap_unionall((jl_value_t*)jl_atomic_load_relaxed(&dtb->super), dtb->name->wrapper);
-    // if tb recursively refers to itself in its supertype, assume that it refers to ta
-    // before checking whether the supertypes are equal
-    b = jl_substitute_datatype(b, dtb, dta);
-    if (!jl_types_equal(a, b))
-        goto no;
+    if (supers) {
+        a = jl_rewrap_unionall((jl_value_t*)jl_atomic_load_relaxed(&dta->super), dta->name->wrapper);
+        b = jl_rewrap_unionall((jl_value_t*)jl_atomic_load_relaxed(&dtb->super), dtb->name->wrapper);
+        // if tb recursively refers to itself in its supertype, assume that it refers to ta
+        // before checking whether the supertypes are equal
+        b = jl_substitute_datatype(b, dtb, dta);
+        if (!jl_types_equal(a, b))
+            goto no;
+    }
     {
         JL_TRY {
             a = jl_apply_type(dtb->name->wrapper, jl_svec_data(dta->parameters), jl_nparams(dta));
@@ -3074,6 +3117,17 @@ int equiv_type(jl_value_t *ta, jl_value_t *tb) JL_CANSAFEPOINT
         a = jl_instantiate_unionall(ua, (jl_value_t*)ub->var);
         b = ub->body;
     }
+    // The check above compared UnionAlls, whose equality depends neither on the names nor on
+    // the order of their variables: `Super{A,B} where {A,B}` == `Super{B,A} where {A,B}`.
+    // Now that the parameters are known to match, put those of ta in place of those of tb
+    // and compare the supertypes again, with these variables free.
+    if (supers) {
+        b = jl_substitute_datatype((jl_value_t*)jl_atomic_load_relaxed(&dtb->super), dtb, dta);
+        for (size_t i = 0; i < jl_nparams(dta); i++)
+            b = jl_substitute_var(b, (jl_tvar_t*)jl_tparam(dtb, i), jl_tparam(dta, i));
+        if (!jl_types_equal((jl_value_t*)jl_atomic_load_relaxed(&dta->super), b))
+            goto no;
+    }
     JL_GC_POP();
     return 1;
  no:
@@ -3084,7 +3138,7 @@ int equiv_type(jl_value_t *ta, jl_value_t *tb) JL_CANSAFEPOINT
 JL_CALLABLE(jl_f__equiv_typedef)
 {
     JL_NARGS(_equiv_typedef, 2, 2);
-    return equiv_type(args[0], args[1]) ? jl_true : jl_false;
+    return equiv_type(args[0], args[1], 1) ? jl_true : jl_false;
 }
 
 // IntrinsicFunctions ---------------------------------------------------------

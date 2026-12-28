@@ -8,13 +8,17 @@
 #include <llvm/Analysis/LoopIterator.h>
 #include <llvm/Analysis/MemorySSA.h>
 #include <llvm/Analysis/MemorySSAUpdater.h>
+#include <llvm/Analysis/MustExecute.h>
 #include <llvm/Analysis/OptimizationRemarkEmitter.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Analysis/ScalarEvolution.h>
 #include <llvm/ADT/Statistic.h>
 #include <llvm/IR/Dominators.h>
+#include <llvm/IR/PatternMatch.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Transforms/Utils/LoopUtils.h>
+
+#include <optional>
 
 #include "llvm-pass-helpers.h"
 #include "julia.h"
@@ -24,10 +28,11 @@
 #define DEBUG_TYPE "julia-licm"
 
 using namespace llvm;
+using namespace llvm::PatternMatch;
 
 STATISTIC(HoistedPreserveBegin, "Number of gc_preserve_begin instructions hoisted out of a loop");
 STATISTIC(SunkPreserveEnd, "Number of gc_preserve_end instructions sunk out of a loop");
-STATISTIC(ErasedPreserveEnd, "Number of gc_preserve_end instructions removed from nonterminating loops");
+STATISTIC(ErasedPreserveEnd, "Number of gc_preserve_end instructions removed since no loop exit needs them");
 STATISTIC(HoistedWriteBarrier, "Number of write barriers hoisted out of a loop");
 STATISTIC(HoistedAllocation, "Number of allocations hoisted out of a loop");
 
@@ -123,19 +128,75 @@ static bool makeLoopInvariant(Loop *L, Value *V, bool &Changed, Instruction *Ins
   return true; // All non-instructions are loop-invariant.
 }
 
+// Check if an exception caught by the `setjmp` call `sj` may continue in the loop. It can't if
+// the handler always leaves the loop, e.g. to rethrow the exception after a `finally`.
+static bool continuesInLoop(Loop *L, CallInst *sj) {
+    Value *cond;
+    BasicBlock *true_bb, *false_bb;
+    if (match(sj->getParent()->getTerminator(), m_Br(m_Value(cond), true_bb, false_bb))) {
+        auto *cmp = dyn_cast<ICmpInst>(cond);
+        if (cmp && cmp->isEquality() && cmp->getOperand(0) == sj && match(cmp->getOperand(1), m_Zero()))
+            return L->contains(cmp->getPredicate() == ICmpInst::ICMP_EQ ? false_bb : true_bb);
+    }
+    return true;
+}
+
+#ifndef GC_BARRIER_SNAPSHOT
+// Whether `V` is an object at `SQ.CxtI`: neither null nor undefined.
+static bool isKnownObject(Value *V, const SimplifyQuery &SQ)
+{
+    // LLVM doesn't look through the `addrspacecast` of a constant object, nor can it use what
+    // is known at `CxtI` for the inputs of a phi node, which may be from another iteration.
+    bool nonnull = isKnownNonZero(V->stripPointerCasts(), SQ);
+    SimplifyQuery anywhere(SQ.DL, SQ.DT, SQ.AC);
+    SmallVector<Value*, 8> worklist{V};
+    SmallPtrSet<Value*, 8> visited;
+    while (!worklist.empty()) {
+        Value *val = worklist.pop_back_val()->stripPointerCasts();
+        if (!visited.insert(val).second)
+            continue;
+        if (auto phi = dyn_cast<PHINode>(val)) {
+            append_range(worklist, phi->incoming_values());
+            continue;
+        }
+        if (!nonnull && !isKnownNonZero(val, anywhere))
+            return false;
+        // An object that a call returns is defined, although it isn't marked `noundef`. LLVM
+        // doesn't move such a call to where the program doesn't run it.
+        if (auto call = dyn_cast<CallBase>(val)) {
+            if (!call->hasFnAttr(Attribute::Speculatable))
+                continue;
+        }
+        // LLVM may do that with a load, though, and it can then read anything. It drops the
+        // `noundef` of the load in that case. But the slot of a constant always holds an object.
+        if (auto load = dyn_cast<LoadInst>(val)) {
+            auto slot = load->getPointerOperand()->stripInBoundsConstantOffsets();
+            if (isa<GlobalVariable>(slot) && isConstGV(cast<GlobalVariable>(slot)))
+                continue;
+        }
+        if (!isGuaranteedNotToBeUndefOrPoison(val, SQ.AC))
+            return false;
+    }
+    return true;
+}
+#endif
+
 struct JuliaLICM : public JuliaPassContext {
     function_ref<DominatorTree &()> GetDT;
     function_ref<LoopInfo &()> GetLI;
     function_ref<MemorySSA *()> GetMSSA;
     function_ref<ScalarEvolution *()> GetSE;
+    function_ref<AssumptionCache *()> GetAC;
     JuliaLICM(function_ref<DominatorTree &()> GetDT,
               function_ref<LoopInfo &()> GetLI,
               function_ref<MemorySSA *()> GetMSSA,
-              function_ref<ScalarEvolution *()> GetSE) :
+              function_ref<ScalarEvolution *()> GetSE,
+              function_ref<AssumptionCache *()> GetAC) :
                 GetDT(GetDT),
                 GetLI(GetLI),
                 GetMSSA(GetMSSA),
-                GetSE(GetSE) {}
+                GetSE(GetSE),
+                GetAC(GetAC) {}
 
 #if !defined(GC_BARRIER_SNAPSHOT) && !defined(GC_BARRIER_FIELD_PRECISE)
     // Replace a field barrier with an object barrier in the preheader.
@@ -184,24 +245,95 @@ struct JuliaLICM : public JuliaPassContext {
         auto SE = GetSE();
         MemorySSAUpdater MSSAU(MSSA);
 
-        // Lazily collect exit blocks; insertion points depend on the begin's loop.
-        bool exit_bbs_init = false;
-        SmallVector<BasicBlock*, 8> exit_bbs;
-        auto get_exit_pts = [&] (Loop *begin_loop) {
-            if (!exit_bbs_init) {
-                exit_bbs_init = true;
-                L->getUniqueExitBlocks(exit_bbs);
+        // The block that each hoisted `gc_preserve_begin` was in, and the outermost loop it left
+        SmallDenseMap<Instruction*, std::pair<BasicBlock*, Loop*>, 4> hoisted_begins;
+
+        // Whether everything that can repeat in a loop is a loop with a known limit to its iterations.
+        // Then LLVM can't find out later that the loop is never left.
+        auto is_finite = [&] (Loop *outer) {
+            SmallPtrSet<BasicBlock*, 8> visited;
+            LoopBlocksRPO blocks(outer);
+            blocks.perform(LI);
+            for (BasicBlock *bb : blocks) {
+                visited.insert(bb);
+                for (BasicBlock *succ : successors(bb)) {
+                    if (!visited.count(succ))
+                        continue;
+                    // In this order, every cycle has an edge back to a visited block. If that isn't the
+                    // header of a loop around the edge, the cycle has several entries, and is not in `LI`.
+                    Loop *loop = LI->getLoopFor(succ);
+                    if (loop->getHeader() != succ || !loop->contains(bb) || !SE->getSmallConstantMaxTripCount(loop))
+                        return false;
+                }
+            }
+            return true;
+        };
+
+        // Lazily collect exit blocks; insertion points depend on the `end` and its `begin`.
+        struct LoopExits {
+            SmallVector<BasicBlock*, 8> blocks;
+            bool finite;
+        };
+        SmallDenseMap<Loop*, LoopExits, 2> loop_exits;
+        // Also return whether one of these points is always reached, unless a call in the loop throws.
+        auto get_exit_pts = [&] (CallInst *end) {
+            auto begin = cast<Instruction>(end->getArgOperand(0));
+            auto begin_loop = LI->getLoopFor(begin->getParent());
+            auto [begin_bb, left_loop] = hoisted_begins.lookup(begin);
+            if (!left_loop) {
+                begin_bb = begin->getParent();
+                left_loop = L;
+            }
+            auto [it, inserted] = loop_exits.try_emplace(left_loop);
+            LoopExits &exits = it->second;
+            if (inserted) {
+                left_loop->getUniqueExitBlocks(exits.blocks);
+                exits.finite = is_finite(left_loop);
             }
             SmallVector<Instruction*, 8> exit_pts;
-            for (BasicBlock *bb: exit_bbs) {
+            for (BasicBlock *bb: exits.blocks) {
                 // Keep the token inside its defining loop: LCSSA cannot insert
                 // token PHIs, so later loop cloning can otherwise break dominance.
                 // Omitting an end conservatively extends the preserve region.
                 if (begin_loop && !begin_loop->contains(bb))
                     continue;
+                // An exit that the `begin` dominated, but not the `end`, can leave the loop from
+                // inside of the region, e.g. to throw an error, and then still needs the objects.
+                // If LLVM has copied the `end`, an exit after the region may not be dominated by any
+                // of the copies. Then this only extends the region.
+                if (DT->dominates(begin_bb, bb) && !DT->dominates(end->getParent(), bb))
+                    continue;
                 exit_pts.push_back(&*bb->getFirstInsertionPt());
             }
-            return exit_pts;
+            bool always_reached = exits.finite && exit_pts.size() == exits.blocks.size();
+            return std::make_pair(exit_pts, always_reached);
+        };
+
+        // Lazily check if an exception that is thrown after leaving the loop may be caught in
+        // it and continue there. The CFG has no edge for that.
+        // A `julia.cancellation_point` returns twice too, but only while its reset region is
+        // open. CancellationLowering closes the region before every store and every call that
+        // may have effects, so the object can't have been changed or stored since it was opened.
+        std::optional<bool> catches;
+        auto may_reenter = [&] {
+            if (!catches) {
+                catches = llvm::any_of(L->blocks(), [&](BasicBlock *bb) {
+                    return llvm::any_of(*bb, [&](Instruction &I) {
+                        auto *CI = dyn_cast<CallInst>(&I);
+                        return CI && CI->canReturnTwice() &&
+                               CI->getCalledOperand() != cancel_point_func &&
+                               continuesInLoop(L, CI);
+                    });
+                });
+            }
+            return *catches;
+        };
+
+        // Computed when it is first needed, and told of each call that leaves the loop.
+        std::optional<ICFLoopSafetyInfo> safety_info;
+        auto leaves_loop = [&] (Instruction *I) {
+            if (safety_info)
+                safety_info->removeInstruction(I);
         };
 
         bool changed = false;
@@ -216,28 +348,35 @@ struct JuliaLICM : public JuliaPassContext {
                     continue;
                 Value *callee = call->getCalledOperand();
                 assert(callee != nullptr);
-                // It is always legal to extend the preserve period
-                // so we only need to make sure it is legal to move/clone
-                // the calls.
+                // It is always legal to extend the preserve period, but not to
+                // shorten it, so an `end` must not be moved to a loop exit that
+                // is part of the region. Apart from that, we only need to make
+                // sure it is legal to move/clone the calls.
                 // If all the input arguments dominates the whole loop we can
                 // hoist the `begin` and if a `begin` dominates the loop the
-                // corresponding `end` can be moved to the loop exit.
+                // corresponding `end` can be moved to the loop exits.
                 if (callee == gc_preserve_begin_func) {
-                    bool canhoist = true;
-                    for (Use &U : call->args()) {
+                    auto canhoist = [&] (Loop *loop) {
                         // Check if all arguments are generated outside the loop
-                        auto origin = dyn_cast<Instruction>(U.get());
-                        if (!origin)
-                            continue;
-                        if (!DT->properlyDominates(origin->getParent(), header)) {
-                            canhoist = false;
-                            break;
-                        }
-                    }
-                    if (!canhoist)
+                        return llvm::all_of(call->args(), [&] (Use &U) {
+                            auto origin = dyn_cast<Instruction>(U.get());
+                            return !origin || DT->properlyDominates(origin->getParent(), loop->getHeader());
+                        });
+                    };
+                    if (!canhoist(L))
                         continue;
+                    // Hoist out of all enclosing loops at once. When the pass gets to them,
+                    // the block that tells which of their exits are part of the region is lost.
+                    Loop *left_loop = L;
+                    while (Loop *parent = left_loop->getParentLoop()) {
+                        if (!parent->getLoopPreheader() || !canhoist(parent))
+                            break;
+                        left_loop = parent;
+                    }
                     ++HoistedPreserveBegin;
-                    moveInstructionBefore(*call, *preheader->getTerminator(), MSSAU, SE);
+                    hoisted_begins[call] = {call->getParent(), left_loop};
+                    leaves_loop(call);
+                    moveInstructionBefore(*call, *left_loop->getLoopPreheader()->getTerminator(), MSSAU, SE);
                     LLVM_DEBUG(dbgs() << "Hoisted gc_preserve_begin: " << *call << "\n");
                     REMARK([&](){
                         return OptimizationRemark(DEBUG_TYPE, "Hoisted", call)
@@ -250,7 +389,18 @@ struct JuliaLICM : public JuliaPassContext {
                     if (!DT->properlyDominates(begin->getParent(), header))
                         continue;
                     changed = true;
-                    auto exit_pts = get_exit_pts(LI->getLoopFor(begin->getParent()));
+                    leaves_loop(call);
+                    auto [exit_pts, always_reached] = get_exit_pts(call);
+                    // The loop exits may not need an `end`, or LLVM may find out later that those with
+                    // one are never taken. Once no other block uses its token, LLVM could copy the
+                    // `begin` into several blocks in front of the loop, e.g. by jump threading. These
+                    // can't all dominate the loop, but late GC lowering only preserves the objects of
+                    // those that do.
+                    // If an `end` is always reached unless a call throws, LLVM keeps it, and can only copy the
+                    // `begin` together with it. Then leave out the mark, since it keeps LLVM from unrolling or
+                    // unswitching a loop around this one.
+                    if (!always_reached)
+                        cast<CallInst>(begin)->setCannotDuplicate();
                     if (exit_pts.empty()) {
                         ++ErasedPreserveEnd;
                         eraseInstruction(*call, MSSAU);
@@ -291,6 +441,27 @@ struct JuliaLICM : public JuliaPassContext {
                         LLVM_DEBUG(dbgs() << "Failed to hoist write barrier: " << *call << "\n");
                         continue;
                     }
+                    // The barrier reads the tags of the parent and the new values. If the
+                    // store may never run, they can be null or undefined. But the barrier
+                    // skips a new value that is the constant null.
+                    SimplifyQuery SQ(DL, DT, GetAC(), preheader->getTerminator());
+                    auto is_object = [&](Value *value) { return isKnownObject(value, SQ); };
+                    auto is_sure_to_run = [&](Instruction *I) {
+                        if (!safety_info) {
+                            safety_info.emplace();
+                            safety_info->computeLoopSafetyInfo(L);
+                        }
+                        return safety_info->isGuaranteedToExecute(*I, DT, L);
+                    };
+                    auto is_object_or_skipped = [&](Value *value) {
+                        return isa<ConstantPointerNull>(value->stripPointerCasts()) || is_object(value);
+                    };
+                    if ((!is_object(call->getArgOperand(0)) ||
+                         !llvm::all_of(writeBarrierChildren(call), is_object_or_skipped)) &&
+                        !is_sure_to_run(call)) {
+                        LLVM_DEBUG(dbgs() << "Not hoisting write barrier that may not run: " << *call << "\n");
+                        continue;
+                    }
                     // Retaining a field barrier also requires its slot addresses.
                     bool slots_invariant = true;
                     if (isFieldWriteBarrier(callee)) {
@@ -298,6 +469,7 @@ struct JuliaLICM : public JuliaPassContext {
                             slots_invariant &= make_invariant(call->getArgOperand(i));
                     }
                     if (slots_invariant) {
+                        leaves_loop(call);
                         moveInstructionBefore(*call, *preheader->getTerminator(), MSSAU, SE);
                     }
                     else {
@@ -306,6 +478,7 @@ struct JuliaLICM : public JuliaPassContext {
                         // is too imprecise / costly to be worth hoisting.
                         continue;
 #else
+                        leaves_loop(call);
                         call = hoistAsObjectBarrier(call, preheader, MSSAU);
 #endif
                     }
@@ -368,11 +541,22 @@ struct JuliaLICM : public JuliaPassContext {
                         });
                         continue;
                     }
+                    if (use_info.usedoutside && may_reenter()) {
+                        // An exception thrown after the loop can start the next iteration,
+                        // which must not get the object that was used after the loop
+                        REMARK([&](){
+                            return OptimizationRemarkMissed(DEBUG_TYPE, "Escape", call)
+                                << "not hoisting gc allocation " << ore::NV("GC Allocation", call)
+                                << " because an exception may continue in the loop after its use outside";
+                        });
+                        continue;
+                    }
                     REMARK([&](){
                         return OptimizationRemark(DEBUG_TYPE, "Hoist", call)
                             << "hoisting gc allocation " << ore::NV("GC Allocation", call);
                     });
                     ++HoistedAllocation;
+                    leaves_loop(call);
                     moveInstructionBefore(*call, *preheader->getTerminator(), MSSAU, SE);
                     IRBuilder<> builder(preheader->getTerminator());
                     builder.SetCurrentDebugLocation(call->getDebugLoc());
@@ -415,7 +599,10 @@ PreservedAnalyses JuliaLICMPass::run(Loop &L, LoopAnalysisManager &AM,
     auto GetSE = [&AR]() {
         return &AR.SE;
     };
-    auto juliaLICM = JuliaLICM(GetDT, GetLI, GetMSSA, GetSE);
+    auto GetAC = [&AR]() {
+        return &AR.AC;
+    };
+    auto juliaLICM = JuliaLICM(GetDT, GetLI, GetMSSA, GetSE, GetAC);
     if (juliaLICM.runOnLoop(&L, ORE)) {
 #ifdef JL_DEBUG_BUILD
         if (AR.MSSA)

@@ -121,7 +121,7 @@ function _relayer_global_if_unhygienic(done::Vector{SyntaxTree}, st::SyntaxTree,
         n_done = length(done)
         lhs = _relayer_global_if_unhygienic(done, st[1], sc)
         n_done == length(done) ? st : (@ast _ st [k lhs st[2]])
-    elseif k === :tuple || k === :parameters
+    elseif k === :tuple || k === :parameters || k === :...
         mapchildren(e->_relayer_global_if_unhygienic(done, e, sc), st)
     else
         st
@@ -439,9 +439,10 @@ function expand_property_destruct(ctx, ex, is_const)
     stmts = SyntaxList()
     rhs1 = emit_assign_tmp(stmts, ctx, expand_forms_2(ctx, rhs))
     for prop in children(params)
-        propname = head(prop) == :identifier                           ? prop    :
-                   head(prop) == :(::) && head(prop[1]) == :identifier ? prop[1] :
-                   throw(LoweringError(prop, "invalid assignment location"))
+        propname = head(prop) == :(::) ? prop[1] : prop
+        if head(propname) != :identifier && head(propname) != :placeholder
+            throw(LoweringError(prop, "invalid assignment location"))
+        end
         asgn = @ast ctx rhs1 [:(=)
             prop
             [:call
@@ -713,6 +714,24 @@ function replace_beginend(ctx, ex, arr, n, splats, is_last)
     end
 end
 
+# Emit a temporary for `ex`, which the expansion of `begin` and `end` in the
+# indices `idxs` refers to.  Closures can't capture an SSA value, so use a local if
+# there may be a `begin` or `end` in one.  (Not every match below is in a closure,
+# e.g. the iterator of a generator is not, but that only costs a slot.)
+function emit_ref_tmp(sctx::StatementListCtx, ex, idxs)
+    is_captured = any(idxs) do idx
+        contains_unquoted(idx) do e
+            head(e) in (:function, :->, :generator) &&
+                contains_identifier(e, "begin", "end")
+        end
+    end
+    is_captured || return emit_assign_tmp(sctx, ex)
+    tmp = newsym(sctx, ex, "")
+    emit(sctx, @ast sctx ex [:local tmp])
+    emit(sctx, @ast sctx ex [:(=) tmp ex])
+    return tmp
+end
+
 # Go through indices and replace the `begin` or `end` symbol
 # `arr` - array being indexed
 # `idxs` - list of indices
@@ -724,10 +743,15 @@ function process_indices(sctx::StatementListCtx, arr, idxs)
     splats = SyntaxList()
     for (n, idx0) in enumerate(idxs)
         is_splat = head(idx0) == :...
-        val = replace_beginend(sctx, is_splat ? idx0[1] : idx0,
-                               arr, n, splats, n == length(idxs))
+        arg = is_splat ? idx0[1] : idx0
+        if is_splat && head(arg) == :...
+            # Collect the indices of `(x...)...`, so that a later `begin` or
+            # `end` can use their number
+            arg = @ast sctx idx0 [:call "tuple"::core idx0]
+        end
+        val = replace_beginend(sctx, arg, arr, n, splats, n == length(idxs))
         idx = head(val) === :kw || !has_splats || is_simple_atom(sctx, val) ?
-            val : emit_assign_tmp(sctx, val)
+            val : emit_ref_tmp(sctx, val, idxs[n+1:end])
         if is_splat
             push!(splats, idx)
         end
@@ -738,7 +762,7 @@ end
 
 # Expand things like `f()[i,end]`, add to `sctx.stmts` (temporaries for
 # computing indices) and return
-# * `arr` -  The array (may be a temporary ssa value)
+# * `arr` -  The array (may be a temporary ssa value or local)
 # * `idxs` - List of indices
 function expand_ref_components(sctx::StatementListCtx, ex)
     check_no_parameters(ex, "unexpected semicolon in array expression")
@@ -746,8 +770,13 @@ function expand_ref_components(sctx::StatementListCtx, ex)
     @jl_assert numchildren(ex) >= 1 ex
     arr = ex[1]
     idxs = ex[2:end]
-    if any(contains_identifier(e, "begin", "end") for e in idxs)
+    if !is_effect_free(arr) && any(head(e) == :... for e in idxs)
+        # `process_indices` moves the indices out of the call if there is a splat,
+        # and `arr` must be evaluated before them
         arr = emit_assign_tmp(sctx, arr)
+    end
+    if any(contains_identifier(e, "begin", "end") for e in idxs)
+        arr = emit_ref_tmp(sctx, arr, idxs)
     end
     new_idxs = process_indices(sctx, arr, idxs)
     return (arr, new_idxs)
@@ -761,12 +790,12 @@ function expand_setindex(ctx, ex)
     rhs = emit_assign_tmp(sctx, ex[2])
     @ast ctx ex [:block
         sctx.stmts...
-        expand_forms_2(ctx, [:call
+        [:call
             "setindex!"::top
             arr
             rhs
             idxs...
-        ])
+        ]
         [:removable rhs]
     ]
 end
@@ -1029,11 +1058,14 @@ function expand_comprehension_to_loops(ctx, ex)
         [:for [:iteration Iterators.reverse(new_iterspecs)...]
             [:block
                 val := body
-                # TODO: inbounds setindex
+                # `result` was allocated for the size of `full_iter`, so the store
+                # needs no check, which could keep the loop from being vectorized
+                [:inbounds true::value]
                 [:if size_unknown
                     [:call "push!"::top result val]
                     [:call "setindex!"::top result val idx]
                 ]
+                [:inbounds_pop]
                 [:(=) idx [:call "add_int"::top idx 1::value]]
             ]
         ]
@@ -1338,17 +1370,26 @@ end
 #-------------------------------------------------------------------------------
 # Expand assignments
 
+# The head to use for making `name` constant.  Unescaped names in the expansion of
+# an old macro are locals here, even at top level, so `const` has no effect on
+# them.  (flisp makes them name-mangled global constants instead.)
+function constdecl_head(name)
+    is_flisp_compat(name) && !is_base_layer(name.context) ?
+        :assign_or_constdecl_if_global : :constdecl
+end
+
 # Expand UnionAll definitions, eg `X{T} = Y{T,T}`
 function expand_unionall_def(ctx, srcref, lhs, rhs, is_const=true)
     if numchildren(lhs) <= 1
         throw(LoweringError(lhs, "empty type parameter list in type alias"))
     end
     name = lhs[1]
+    k = is_const ? constdecl_head(name) : :assign_or_constdecl_if_global
     expand_forms_2(
         ctx,
         @ast ctx srcref [:block
             rr := [:where rhs lhs[2:end]...]
-            [is_const ? :constdecl : :assign_or_constdecl_if_global name rr]
+            [k name rr]
             [:removable rr]
         ]
     )
@@ -1368,11 +1409,16 @@ function expand_assignment(ctx, ex, is_const=false)
     kl = head(lhs)
     if kl == :curly
         expand_unionall_def(ctx, ex, lhs, rhs, is_const)
-    elseif head(rhs) == :(=)
+    elseif head(rhs) == :(=) && kl != :bindingid
         # Expand chains of assignments
         # a = b = rhs  ==>  rr=rhs; b=rr; a=rr
+        # A type alias definition ends the chain, since its rhs must be evaluated
+        # in the scope of the type parameters:
+        # a = X{T} = rhs  ==>  rr=(X{T}=rhs); a=rr
+        # (`rr` is a `:bindingid`, so the first of these isn't a chain again)
+        in_chain(ex) = head(ex) === :(=) && head(ex[1]) !== :curly
         stmts = SyntaxList()
-        rhs_end = rhs; while head(rhs_end) === :(=)
+        rhs_end = rhs; while in_chain(rhs_end)
             rhs_end = rhs_end[2]
         end
         if !is_identifier_like(rhs_end)
@@ -1382,7 +1428,7 @@ function expand_assignment(ctx, ex, is_const=false)
             rr = rhs_end
             assign_rr = nothing
         end
-        ex_i = ex; while head(ex_i) === :(=)
+        ex_i = ex; while in_chain(ex_i)
             push!(stmts, @ast ctx ex_i [:(=) ex_i[1] rr])
             ex_i = ex_i[2]
         end
@@ -1396,9 +1442,10 @@ function expand_assignment(ctx, ex, is_const=false)
     elseif is_identifier_like(lhs)
         if is_const
             rr = ssavar(ctx, ex)
+            k = constdecl_head(lhs)
             @ast ctx ex [:block
                 sink_assignment(ctx, ex, rr, expand_forms_2(ctx, rhs))
-                [:constdecl lhs rr]
+                [k lhs rr]
                 [:removable rr]
             ]
         else
@@ -1674,6 +1721,21 @@ function _named_tuple_expr(ctx, srcref, names, values)
     end
 end
 
+# The name in `name => value` is only known at run time. Check it here, because
+# `NamedTuple{(name,)}` cannot tell in its error what the name was meant for.
+function _check_field_name(ctx, name, field_name)
+    head(name) == :symbol && return name
+    @ast ctx name [:block
+        key_tmp := name
+        [:if [:call "isa"::core key_tmp "Symbol"::core]
+            (::nothing)
+            [:call "throw"::core
+                [:new "TypeError"::core
+                    "$field_name name"::symbol
+                    ""::value "Symbol"::core key_tmp]]]
+        key_tmp]
+end
+
 function _merge_named_tuple(ctx, srcref, old, new)
     if isnothing(old)
         new
@@ -1717,7 +1779,8 @@ function expand_named_tuple(ctx, ex, kws; field_name="named tuple field",
         elseif k == :call && numchildren(kw) == 3 &&
                 is_same_identifier_like(kw[1], "=>")
             # a=>b   ==>  $a=b
-            appended_nt = _named_tuple_expr(ctx, kw, (kw[2],), (kw[3],))
+            key = _check_field_name(ctx, kw[2], field_name)
+            appended_nt = _named_tuple_expr(ctx, kw, (key,), (kw[3],))
             nothing, nothing
         elseif k == :...
             # args...  ==> splat pairs
@@ -2099,10 +2162,13 @@ function expand_for(ctx, ex)
         state = ssavar(ctx, iterspec, "state")
         collection = ssavar(ctx, iter_ex, "collection")
 
-        # Assign iteration vars and next state
+        # Assign next state and iteration vars.  The state comes first, because
+        # `continue` in `lhs` jumps to the next call to `iterate`.
         body = @ast ctx iterspec [:block
             lhs_local_defs...
-            lower_tuple_assignment(ctx, iterspec, (lhs, state), next)
+            next_val := next
+            [:(=) state [:call "getfield"::core next_val 2::value]]
+            [:(=) lhs [:call "getfield"::core next_val 1::value]]
             loop
         ]
 
@@ -2155,7 +2221,7 @@ function expand_for(ctx, ex)
         ]
     end
 
-    @ast ctx ex [:symbolicblock loop_exit_label(ex) loop]
+    @ast ctx ex [:symbolicblock loop_exit_label(ex) loop "loop"::symbol]
 end
 
 #-------------------------------------------------------------------------------
@@ -2297,7 +2363,8 @@ function make_lhs_decls(ctx, stmts, declkind, declmeta, ex, type_decls=true)
         [:parameters xs...] -> for x in xs
             make_lhs_decls(ctx, stmts, declkind, declmeta, x, type_decls)
         end
-        [:... x] -> nothing # from recursion above
+        [:... x] ->
+            make_lhs_decls(ctx, stmts, declkind, declmeta, x, type_decls)
         [:ref _ _...] -> nothing # decl is ignored; syntax TODO
         [:. _ _] -> nothing # decl is ignored; syntax TODO
     end
@@ -2338,8 +2405,18 @@ function expand_decls(ctx, ex)
             [:var".op=" x _ _] -> x
             [:function x _...] -> x
         end
-        # type decls are handled elsewhere unless simple
-        make_lhs_decls(ctx, stmts, declkind, ex.meta, lhs, simple)
+        if head(c) === :.= || head(c) === :var".op="
+            # The left side can be any expression here, e.g. `@view(x[1:2])`, and
+            # only declares the names that `foreach_lhs_name` finds.  `x'` is
+            # already a call at this point, but `'` is not to be declared.
+            foreach_lhs_name(lhs) do name
+                syntax_name(name) === "'" && return
+                push!(stmts, @ast ctx name [declkind(;meta=ex.meta) name])
+            end
+        else
+            # type decls are handled elsewhere unless simple
+            make_lhs_decls(ctx, stmts, declkind, ex.meta, lhs, simple)
+        end
         simple || push!(stmts, expand_forms_2(ctx, c))
     end
     # flisp quirk: if not a plain `global x` or `local x`, value is readable
@@ -2357,7 +2434,7 @@ function foreach_lhs_name(f::Function, ex)
         f(ex)
     elseif (k === :(::) && numchildren(ex) === 2) || k in (:call, :curly, :where)
         foreach_lhs_name(f, ex[1])
-    elseif k === :tuple || k === :parameters
+    elseif k === :tuple || k === :parameters || k === :...
         for c in children(ex)
             foreach_lhs_name(f, c)
         end
@@ -2486,7 +2563,7 @@ function pos_opt_args(argl::Vector{SyntaxTree})
     @jl_assert let pos = head(argl[end]) === :parameters ? argl[1:end-1] : argl
         # no optargs, or optargs until the end (maybe excluding vararg, kws)
         opt_end in (-1,lastindex(pos),lastindex(pos)-1)
-    end pos[end]
+    end argl[end]
     argl[opt_start:opt_end]
 end
 
@@ -2494,10 +2571,42 @@ function method_def_sparams(ctx, src, tvs)
     out = SyntaxList()
     for tv in tvs
         @jl_assert head(tv) === :_typevar tv
-        push!(out, @ast ctx tv [:typevar tv[1] bounds_to_typevar(ctx, tv)])
+        # Needs to be done per method, not per function (may create ssavalues)
+        rhs = expand_forms_2(ctx, bounds_to_typevar(ctx, tv))
+        push!(out, @ast ctx tv [:typevar tv[1] rhs])
     end
     @ast ctx src [:block out...]
 end
+
+# A `return` in the generator leaves it before the quoted code around the
+# `if @generated` is built, so the assignments of the destructured args (`ex`)
+# need to be added to each returned expression as well.  `body` is the quoted
+# macro AST in which every `syntaxunquote` is a part of the generator.
+prepend_generated_returns(ctx, body, ex) = @stm body begin
+    (_, when=is_leaf(body)||is_quoted(body)) -> body
+    [:syntaxunquote gen] ->
+        @ast ctx body [:syntaxunquote _prepend_returns(ctx, body, gen, ex)]
+    _ -> mapchildren(x->prepend_generated_returns(ctx, x, ex), body)
+end
+
+_prepend_returns(ctx, unquote, st, ex) = @stm st begin
+    (_, when=is_leaf(st)||is_quoted(st)) -> st
+    [:function _...] -> st
+    ([:(=) call _], when=is_eventually_call(call)) -> st
+    [:-> _...] -> st
+    [:return _...] -> let val = numchildren(st) == 0 ? @ast(ctx, st, (::nothing)) :
+            _prepend_returns(ctx, unquote, st[1], ex)
+        is_flisp_compat(unquote) ||
+            (val = @ast ctx st [:call generated_assert_syntax::value val])
+        @ast ctx st [:return expand_syntaxquote(
+            ctx, @ast ctx ex [:block ex [:syntaxunquote(unquote) val]])]
+    end
+    _ -> mapchildren(x->_prepend_returns(ctx, unquote, x, ex), st)
+end
+
+# Undo `est_to_dst_ident` for the `_` in destructured args
+placeholders_to_est(st) = head(st) === :placeholder ?
+    @mknode(st; head=:identifier) : mapchildren(placeholders_to_est, st)
 
 # Hack: Normally just (block ex body), but needs special handling due to
 # pre-quoted parts of generated function body, where we need to prepend
@@ -2511,8 +2620,11 @@ function prepend_function_body(ctx, body, ex)
                     @ast ctx ex [:meta "nkw"::identifier n]
                 # destructured arg assignments
                 [:block stmts... [:nothing]] ->
-                    @ast ctx ex [:block stmts...]
+                    @ast ctx ex [:block mapsyntax(placeholders_to_est, stmts)...]
                 _ -> @jl_assert false (ex, "unexpected prepend_function_body")
+            end
+            if head(ex) === :block # nkw is only read from the non-generated body
+                gen = prepend_generated_returns(ctx, gen, ex_est)
             end
             @ast ctx body [:_generated_body
                 [:syntaxquote [:block ex_est gen]] [:block ex nongen]]
@@ -2564,6 +2676,8 @@ end
 function _untyped_arg(a)
     @jl_assert head(a) === :(::) || head(a) === :_typevar a
     aname = setmeta(a[1], :nospecialize, true)
+    # In the generator, the marked argument is only the type of the function
+    setmeta!(aname, :thisfunction_original, false)
     @ast _ a [:(::) aname "Any"::core]
 end
 
@@ -2758,14 +2872,15 @@ function keywords_method_def_expr(ctx, src, mtable, sparams, argl, body, rett, o
     kws = argl[end]
     pargl = argl[1:end-1]
     @jl_assert head(kws) === :parameters src
-    pos_decls = mapsyntax(a->head(a)===:kw ? a[1] : a, pargl)
-    # Mark the wrapper, not the body method, as the "self" arg to @__FUNCTION__.
+    # Mark the function itself, not the body method or `Core.kwcall`, as the
+    # "self" arg to @__FUNCTION__.
     # TODO: We could probably unify this with is_kwcall_self with a generic
     # "closure not on first arg" flag if we're willing to pass the closure to
     # the body method through this arg instead of the first.
-    pos_decls[1] = let p = pos_decls[1]
+    pargl[1] = let p = pargl[1]
         @ast ctx p [:(::) setmeta(p[1], :thisfunction_original, true) p[2]]
     end
+    pos_decls = mapsyntax(a->head(a)===:kw ? a[1] : a, pargl)
 
     # Positional names and splatted vararg so we can `(call f forward_pargl...)`
     forward_pargl = let l = mapindex(pos_decls, 1)
@@ -2786,9 +2901,10 @@ function keywords_method_def_expr(ctx, src, mtable, sparams, argl, body, rett, o
         mangled = string("#", n, "#kw_body#", module_unique_name(ctx.layer.mod))
         # probably not desirable, but fixes eval-into-closed-module
         m1_sc = escape_layer(mtable.context, true)
-        @mknode(newsym(ctx, mtable, mangled);
-                context=SyntaxContext(
-                    m1_sc.layer, m1_sc.unexpanded, m1_sc.edition, true))
+        name = @mknode(newsym(ctx, mtable, mangled);
+                       context=SyntaxContext(
+                           m1_sc.layer, m1_sc.unexpanded, m1_sc.edition, true))
+        head(mtable) === :identifier ? setmeta!(name, :kw_body_of, mtable) : name
     end
     # (1) Body method.  This contains the actual function body, and requires
     # every possible default to be filled.  `rett` is only passed here since it
@@ -2913,16 +3029,28 @@ function keywords_method_def_expr(ctx, src, mtable, sparams, argl, body, rett, o
                 SyntaxList(arg1, arg2, pargl...), kwcall_body)
         end
     end
+    # Closure conversion doesn't lift the body method of a global function out of a loop.
+    # It has to do so for overlays if the method table is a local variable, because a
+    # loop over method tables would define the same body method for each of them.
+    is_global = head(mtable) === :identifier ? @ast(ctx, mtable, [:isglobal mtable]) :
+        @ast(ctx, src, true::value)
     if overlay || head(mtable) === :nothing
+        ret = @ast ctx src (::nothing)
+        if overlay
+            # An overlay definition returns the new method, not the function.  Of the
+            # methods defined here, choose the nokw method with all optargs.
+            ret = ssavar(ctx, mtable)
+            mdefs2 = @ast ctx src [:(=) ret mdefs2]
+        end
         @ast ctx src [:block
-            [:function_decl m1_name]
+            [:function_decl m1_name is_global]
             [:method_defs m1_name method_def_sparams(ctx, src, sparams) mdefs1]
             [:method_defs (::nothing) method_def_sparams(ctx, src, pos_sparams) mdefs2]
             [:method_defs (::nothing) method_def_sparams(ctx, src, pos_sparams) mdefs3]
-            (::nothing)]
+            ret]
     else
         @ast ctx src [:block
-            [:function_decl m1_name]
+            [:function_decl m1_name is_global]
             [:no_method_defs m1_name] # hack: define closure type for next decl
             [:function_decl mtable]
             [:method_defs m1_name method_def_sparams(ctx, src, sparams) mdefs1]
@@ -3014,6 +3142,23 @@ expand_function_arg(ctx, arg, used) = @stm arg begin
     _ -> @ast ctx arg [:(::) fix_argname(ctx, arg, used) "Any"::core]
 end
 
+# Static parameters are visible in the whole signature, including the function
+# name.  One with the same name takes the place of the function, and the method
+# would be added to `TypeVar` (issue #32531).  This is an error for global
+# functions, and for the first part of a dotted name.  Flisp lowering allows it
+# for local functions, so for a plain name, scope analysis has to decide.
+function check_name_not_sparam(ctx, name, sparams, is_dotted=false)
+    k = head(name)
+    k === :overlay && return check_name_not_sparam(ctx, name[2], sparams)
+    k === :. && return check_name_not_sparam(ctx, name[1], sparams, true)
+    i = findfirst(sp->is_same_identifier_like(sp[1], name), sparams)
+    (isnothing(i) || name.mod isa Module) && return nothing
+    sp = sparams[i][1]
+    is_dotted && throw(LoweringError(
+        sp, "function name conflicts with static parameter `$(syntax_name(sp))`"))
+    @ast ctx sp [:assert "not_global_function"::symbol sp]
+end
+
 # Normalize and expand all positional arguments to (:: identifier t), then call
 # a helper to create the method(s).
 function expand_function_def(ctx, src, raw_args, wheres, body, rett)
@@ -3037,7 +3182,8 @@ function expand_function_def(ctx, src, raw_args, wheres, body, rett)
         end
     end
     sparams = mapsyntax(typevar_bounds, wheres)
-    if has_kws
+    name_check = check_name_not_sparam(ctx, raw_args[1], sparams)
+    mdefs = if has_kws
         keywords_method_def_expr(
             ctx, src, mtable, sparams, argl, body, rett, overlay)
     elseif overlay
@@ -3056,6 +3202,7 @@ function expand_function_def(ctx, src, raw_args, wheres, body, rett)
                 [:block method_def_expr(ctx, src, mtable, sparams, argl, body, rett)]]
             [:removable mtable]]
     end
+    isnothing(name_check) ? mdefs : @ast ctx src [:block name_check mdefs]
 end
 
 expand_opaque_closure(ctx, ex) = @stm ex begin
@@ -3066,7 +3213,9 @@ expand_opaque_closure(ctx, ex) = @stm ex begin
         raw_args = append!(SyntaxList(), children(sig))
         arg_stmts = lower_destructuring_args!(ctx, raw_args)
 
-        arg_names = SyntaxList(newsym(ctx, lam[1], "#self#"))
+        # Scope analysis has to tell this from the self argument of a method
+        arg_names = SyntaxList(setmeta!(newsym(ctx, lam[1], "#self#"),
+                                        :is_opaque_closure_self, true))
         inner_arg_types = SyntaxList()
         for a in raw_args
             if head(argt) !== :nothing && head(a) === :(::)
@@ -3184,7 +3333,7 @@ end
 #-------------------------------------------------------------------------------
 # Expand type definitions
 
-# argument to where expression -> (_typevar name expanded_lb expanded_ub)
+# argument to where expression -> (_typevar name lb ub)
 # used, e.g. in all `sparams`, where flisp generally uses a list (name, lb, ub)
 function typevar_bounds(ex)
     any = @ast _ ex "Any"::core
@@ -3204,17 +3353,17 @@ function bounds_to_typevar(ctx, ex)
     _bounds_to_typevar(ctx, ex, ex[1], ex[2], ex[3])
 end
 
-# Generate call to `TypeVar(name[, lb, ub])`.  Note the resulting expression may
-# contain SSA assignments, so can't be copied.
+# Generate call to `TypeVar(name[, lb, ub])`.  The bounds are not desugared here;
+# callers must do it, and only once, as desugared code isn't always valid input.
 function _bounds_to_typevar(ctx, srcref, name, lb, ub)
     @ast ctx srcref [:call
         "TypeVar"::core
         name=>:symbol
         if !is_core_Any(lb)
-            expand_forms_2(ctx, lb)
+            lb
         end
         if !is_core_Any(lb) || !is_core_Any(ub)
-            expand_forms_2(ctx, ub)
+            ub
         end
     ]
 end
@@ -3272,6 +3421,49 @@ function expand_typevars(ctx, type_params)
     return (typevar_names, typevar_stmts)
 end
 
+# Statements that pass the type info in `info_var` to `resolve_typegroup`, assign the type
+# to `name`, until then the TypeVar placeholder for it, and define `globalref`.
+function resolve_type_stmts(ctx, ex, name, globalref, info_var)
+    mod = syntax_module(globalref)
+    stmts = SyntaxList()
+
+    # Look up old type for redefinition equivalence check
+    old_type_var = ssavar(ctx, ex, "old_type")
+    push!(stmts, @ast ctx ex [:(=)
+        old_type_var
+        [:if
+            [:call "isdefinedglobal"::core
+                mod::value
+                name=>:symbol
+                false::value]
+            globalref
+            nothing_(ctx, ex)
+        ]
+    ])
+
+    # Call resolve_typegroup and extract the single result with getfield
+    push!(stmts, @ast ctx ex [:(=)
+        name
+        [:call "getfield"::core
+            [:call "resolve_typegroup"::core
+                mod::value
+                [:call "svec"::core name]
+                [:call "svec"::core info_var]
+                [:call "svec"::core old_type_var]
+            ]
+            1::value
+        ]
+    ])
+
+    # Bind to global constant
+    push!(stmts, @ast ctx ex [:constdecl globalref name])
+
+    # latestworld + nothing
+    push!(stmts, @ast ctx ex (::latestworld))
+    push!(stmts, nothing_(ctx, ex))
+    return stmts
+end
+
 function expand_abstract_or_primitive_type(ctx, ex)
     is_abstract = head(ex) == :abstract
     if is_abstract
@@ -3280,50 +3472,41 @@ function expand_abstract_or_primitive_type(ctx, ex)
         @jl_assert head(ex) == :primitive ex
         @jl_assert numchildren(ex) == 2 ex
     end
-    nbits = is_abstract ? nothing : ex[2]
+    kind = is_abstract ? "abstract" : "primitive"
     name, type_params, supertype = analyze_type_sig(ctx, ex[1])
-    name, _ = relayer_global_if_unhygienic(ctx, name)
     typevar_names, typevar_stmts = expand_typevars(ctx, type_params)
-    newtype_var = ssavar(ctx, ex, "new_type")
-    @ast ctx ex [:block
+    global_name, _ = relayer_global_if_unhygienic(ctx, name)
+    globalref = @mknode(global_name; mod=syntax_module(global_name))
+    info_var = ssavar(ctx, ex, "type_info")
+    result = @ast ctx ex [:block
         [:global name]
-        [:scope_block [:hard_scope]
-            [:block
-                [:local name]
-                [:always_defined name]
+        [:assert "toplevel_only"::symbol [:syntaxinert ex]]
+        [:scope_block [:hard_scope] [:block
+            # As for structs, the supertype can only see a placeholder for the type
+            [:local name]
+            [:(=) name [:call "TypeVar"::core name=>:symbol]]
+            [:scope_block [:hard_scope] [:block
                 typevar_stmts...
-                [:(=)
-                    newtype_var
-                    [:call
-                        (is_abstract ? "_abstracttype" : "_primitivetype")::core
-                        syntax_module(name)::value
-                        name=>:symbol
-                        [:call "svec"::core typevar_names...]
-                        if !is_abstract
-                            nbits
-                        end
-                    ]
-                ]
-                [:(=) name newtype_var]
-                [:call "_setsuper!"::core newtype_var supertype]
-                [:call "_typebody!"::core name]
-            ]
-        ]
-        [:assert "toplevel_only"::symbol [:syntaxinert ex] ]
-        [:if
-            [:&&
-                [:call
-                   "isdefinedglobal"::core
-                   syntax_module(name)::value
-                   name=>:symbol
-                   false::value]
-                [:call "_equiv_typedef"::core name newtype_var]
-            ]
-            nothing_(ctx, ex)
-            [:constdecl name newtype_var]
-        ]
+                [:(=) info_var [:call "svec"::core
+                    [:call "svec"::core typevar_names...]
+                    [:call "svec"::core]
+                    [:call "svec"::core]
+                    false::value
+                    0::value
+                    supertype
+                    [:call "svec"::core]
+                    kind::symbol
+                    if !is_abstract
+                        # The size cannot depend on the type: `name` is not defined there
+                        [:scope_block [:hard_scope] [:block [:local name] ex[2]]]
+                    end
+                ]]
+            ]]
+            resolve_type_stmts(ctx, ex, name, globalref, info_var)...
+        ]]
         nothing_(ctx, ex)
     ]
+    return _replace_type_constructors(ctx, expand_forms_2(ctx, result))
 end
 
 function _match_struct_field(x0)
@@ -3403,9 +3586,9 @@ function _new_call_convert_arg(ctx, full_struct_type, field_type, field_index, v
     end
     # kt = head(field_type)
     # TODO: Allow kt == :identifier && kt in static_params to avoid fieldtype call?
-    tmp = newsym(ctx, field_type, "")
-    type_tmp = ssavar(ctx, field_type)
-    @ast ctx field_type [:block
+    tmp = newsym(ctx, val, "")
+    type_tmp = ssavar(ctx, val)
+    @ast ctx val [:block
         [:(=) type_tmp [:call
             "fieldtype"::core
             full_struct_type
@@ -3519,9 +3702,8 @@ end
 #     (t::Type{X{A,B}})() = new()
 function rewrite_ctor(ctx, ex, tname, global_tname, struct_typevars::Vector{SyntaxTree},
                       field_types::Vector{SyntaxTree})
-    is_leaf(ex) && return ex
+    (is_leaf(ex) || is_quoted(ex)) && return ex
     @stm ex begin
-        [:inert _] -> ex
         [:function call body] -> let (sig, wheres) = flatten_wheres(call)
             call2, ctor_self =
                 rewrite_ctor_sig(ctx, sig, tname, global_tname, struct_typevars, wheres)
@@ -3547,7 +3729,7 @@ end
 function _rewrite_ctor_new_calls(ctx, ex0, global_struct_name, ctor_sparams::Vector{SyntaxTree},
                                  struct_typevars::Vector{SyntaxTree}, ctor_self,
                                  field_types::Vector{SyntaxTree})
-    if is_leaf(ex0)
+    if is_leaf(ex0) || is_quoted(ex0)
         return ex0
     elseif !_is_new_call(ex0)
         return mapchildren(
@@ -3561,12 +3743,24 @@ function _rewrite_ctor_new_calls(ctx, ex0, global_struct_name, ctor_sparams::Vec
     kw_arg_i = findfirst(e->(k = head(e); k == :kw), e0args)
     ex = if !isnothing(kw_arg_i)
         throw(LoweringError(e0args[kw_arg_i], "`new` does not accept keyword arguments"))
-    elseif head(e0args[end]) === :parameters # flisp oversight
-        if is_flisp_compat(ex0)
-            @mknode(ex0; children=e0args[1:end-1])
-        else
-            throw(LoweringError(e0args[end], "`new` does not accept keyword arguments"))
+    elseif head(e0args[end]) === :parameters
+        kws = e0args[end]
+        # flisp oversight: `new(args...; kws...)` works if `kws` is empty at runtime
+        if !is_flisp_compat(ex0) || any(e->head(e) !== :..., children(kws))
+            throw(LoweringError(kws, "`new` does not accept keyword arguments"))
         end
+        ex1 = @mknode(ex0; children=e0args[1:end-1])
+        if numchildren(kws) > 0
+            checked = @ast ctx ex0 [:block
+                obj := ex1
+                # MethodError if there are any keywords
+                [:call "tuple"::core kws]
+                obj
+            ]
+            return _rewrite_ctor_new_calls(ctx, checked, global_struct_name, ctor_sparams,
+                                           struct_typevars, ctor_self, field_types)
+        end
+        ex1
     else
         ex0
     end
@@ -3668,10 +3862,10 @@ function _constructor_min_initialized(ex::SyntaxTree)
             # or in the case of splatnew this is enforced by the runtime.
             typemax(Int)
         else
-            numchildren(ex) - 1
+            count(e->head(e) !== :parameters, ex[2:end])
         end
         min(n, minimum(_constructor_min_initialized, ex[2:end], init=typemax(Int)))
-    elseif !is_leaf(ex)
+    elseif !(is_leaf(ex) || is_quoted(ex))
         minimum((_constructor_min_initialized(e) for e in children(ex)), init=typemax(Int))
     else
         typemax(Int)
@@ -4012,40 +4206,7 @@ function expand_struct_def(ctx, ex, docs)
         [:block inner_stmts...]
     ])
 
-    # Look up old type for redefinition equivalence check
-    old_type_var = ssavar(ctx, ex, "old_type")
-    push!(stmts, @ast ctx ex [:(=)
-        old_type_var
-        [:if
-            [:call "isdefinedglobal"::core
-                struct_mod::value
-                struct_name=>:symbol
-                false::value]
-            struct_globalref
-            nothing_(ctx, ex)
-        ]
-    ])
-
-    # Call resolve_typegroup and extract the single result with getfield
-    push!(stmts, @ast ctx ex [:(=)
-        struct_name
-        [:call "getfield"::core
-            [:call "resolve_typegroup"::core
-                struct_mod::value
-                [:call "svec"::core struct_name]
-                [:call "svec"::core info_var]
-                [:call "svec"::core old_type_var]
-            ]
-            1::value
-        ]
-    ])
-
-    # Bind to global constant
-    push!(stmts, @ast ctx ex [:constdecl struct_globalref struct_name])
-
-    # latestworld + nothing
-    push!(stmts, @ast ctx ex (::latestworld))
-    push!(stmts, nothing_(ctx, ex))
+    append!(stmts, resolve_type_stmts(ctx, ex, struct_name, struct_globalref, info_var))
 
     # Constructor definitions — placed outside the scope_block so that
     # type names in constructor bodies resolve to globals, not captured locals.
@@ -4408,9 +4569,8 @@ function expand_forms_2(ctx::DesugaringContext, ex::SyntaxTree, docs=nothing)
         if numchildren(ex) == 1
             return @ast ctx ex [:block
                 [:global_if_global ex[1]]
-                [:function_decl ex[1]]
-                [:no_method_defs ex[1]]
-                ex[1]]
+                setmeta!(@ast(ctx, ex, [:function_decl ex[1]]), :no_methods, true)
+                [:no_method_defs ex[1]]]
         end
         sig, wheres = flatten_wheres(ex[1])
         name, args, rett = @stm sig begin
@@ -4476,7 +4636,7 @@ function expand_forms_2(ctx::DesugaringContext, ex::SyntaxTree, docs=nothing)
     elseif k == :export || k == :public
         expand_public(ctx, ex)
     elseif k == :abstract || k == :primitive
-        expand_forms_2(ctx, expand_abstract_or_primitive_type(ctx, ex))
+        expand_abstract_or_primitive_type(ctx, ex)
     elseif k == :struct
         expand_struct_def(ctx, ex, docs)
     elseif k == :typegroup
@@ -4539,6 +4699,7 @@ function expand_forms_2(ctx::DesugaringContext, ex::SyntaxTree, docs=nothing)
                     ]
                 ]
             ]
+            "loop"::symbol
         ]
     elseif k == :inert || k == :syntaxinert || k == :foreignsymbol
         ex

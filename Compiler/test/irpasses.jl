@@ -336,6 +336,24 @@ let src = code_typed1((Any,Any,Any)) do x, y, z
     @test_broken !any(isnew, src.code)
 end
 
+# A field that `new` has no value for throws only if it contains a reference
+struct MissingField{T}
+    x
+    y::T
+    z::Type{Union{}} # stored inline, but neither a `Union` nor a `DataType`
+    MissingField{T}(x) where T = new{T}(x)
+end
+let throws(args...) = any(x -> isexpr(x, :throw_undef_if_not), get_code(args...))
+    y(::Type{T}, x) where T = MissingField{T}(x).y
+    z(x) = MissingField{Int}(x).z
+    @test throws(y, (Type{Any}, Any))
+    @test throws(y, (Type{Some{Any}}, Any))
+    @test !throws(y, (Type{Union{Nothing,Int}}, Any))
+    @test !throws(y, (Type{Some{Union{Nothing,Int}}}, Any))
+    @test !throws(y, (Type, Any)) # the type of the field is only known at run time
+    @test !throws(z, (Any,))
+end
+
 let # should work with constant globals
     # immutable case
     # --------------
@@ -577,6 +595,61 @@ let # lifting `isa` through Core.ifelse
     @test count(iscall((src, isa)), src.code) == 0
 end
 
+# lifting `isa` to the elements of `tuple` calls, which are not needed then (#42007)
+let IF = Union{Int,Float64}
+    src = code_typed1((Bool,IF,IF,Float64)) do c, x, y, z
+        a, b = c ? (x, z) : (z, y)
+        a + b
+    end
+    @test count(iscall((src, tuple)), src.code) == 0
+
+    # more than one element decides, and a leaf that is not a tuple
+    src = code_typed1((Bool,Bool,IF,IF)) do c, d, x, y
+        isa(c ? (x, y) : d ? (y, x) : nothing, Tuple{Int,Float64})
+    end
+    @test count(iscall((src, tuple)), src.code) == 0
+
+    src = code_typed1((Vector{Float64},Int,Int)) do xs, lo, hi
+        for x in xs
+            lo, hi = x < lo ? (x, hi) : x > hi ? (lo, x) : (lo, hi)
+        end
+        lo + hi
+    end
+    @test !any(src.code) do @nospecialize x
+        iscall((src, tuple), x) && argextype(x.args[2], src) isa Union
+    end
+
+    # a tuple at the end of a block that turns out to be dead
+    src = code_typed1((Bool,IF)) do c, x
+        r = Ref(true)
+        isa(c ? nothing : r[] ? (x, 1.0) : (Base.inferencebarrier(x)::IF, 1.0), Tuple{Int,Float64})
+    end
+    @test count(iscall((src, tuple)), src.code) == 0
+
+    # the tuples come after the `isa`
+    count_int_float = function (n::Int, x::IF, y::IF)
+        t, s = nothing, 0
+        for i in 1:n
+            s += isa(t, Tuple{Int,Float64})
+            t = isodd(i) ? (x, y) : (y, x)
+        end
+        return s
+    end
+    ir = first(only(Base.code_ircode(count_int_float, (Int,IF,IF))))
+    @test count(iscall((ir, tuple)), ir.stmts.stmt) == 0
+    ir.argtypes[1] = Tuple{}
+    let f = Core.OpaqueClosure(ir)
+        @test (f(4, 1, 2.0), f(4, 2.0, 1), f(4, 1, 2), f(4, 1.0, 2.0)) == (2, 1, 0, 0)
+    end
+
+    # the type of a tuple does not tell which type an element is
+    ir = first(only(Base.code_ircode((Bool,Any)) do c, x
+        isa(c ? (x,) : (x, x), Tuple{Type{Int}})
+    end))
+    ir.argtypes[1] = Tuple{}
+    @test Core.OpaqueClosure(ir)(true, Int) === isa(Base.inferencebarrier((Int,)), Tuple{Type{Int}})
+end
+
 # `isa` must not be lifted when its second argument may not be a type, since it throws then
 lift_isa_nontype(b::Bool, e::Bool) = isa(b ? 1 : 3.0, e ? Union{Int, String} : 1)
 let src = code_typed1(lift_isa_nontype, (Bool, Bool))
@@ -649,6 +722,24 @@ let # lifting `isdefined` through Core.ifelse
         isdefined(y, 1) # => Core.ifelse(c, true, false)
     end
     @test count(iscall((src, isdefined)), src.code) == 0
+end
+
+# in a loop, the comparison can compare its own last result
+for (init, compare) in (
+        (1, :(z isa Int)),
+        (nothing, :(z === nothing)),
+        (Some(1), :(isdefined(z, :value))),
+        (1, :(Core.ifelse(n > 3, 1, z isa Int))))
+    f = @eval function (n::Int)
+        z = $init
+        for _ in 1:n
+            z = $compare
+        end
+        return z
+    end
+    ir = first(only(Base.code_ircode(f, (Int,))))
+    ir.argtypes[1] = Tuple{}
+    @test map(Core.OpaqueClosure(ir), 0:3) == [init, true, false, false]
 end
 
 mutable struct Foo30594; x::Float64; end
@@ -801,6 +892,15 @@ let code = Any[
     ir = @test_nowarn Compiler.sroa_pass!(ir)
     @test Compiler.verify_ir(ir) === nothing
 end
+
+# irinterp removes the edge for `1` from a lifted `PhiNode` that the lifted `Core.ifelse` doesn't select
+function lift_ifelse_lost_edge(cond, n)
+    a = cond ? 1 : nothing
+    b = ifelse(n > 0, a, "abc")
+    b === nothing && return 0
+    return b isa Int ? 1 : 2
+end
+@test (n -> lift_ifelse_lost_edge(false, n))(0) == 2
 
 # Issue #31546 - missing widenconst in SROA
 function f_31546(x)
@@ -1087,7 +1187,8 @@ for code in (Any[
             # Block 6
             ReturnNode(2),
         ]), T in (Bool, Any, Union{Nothing,Bool}, Nothing)
-    ir = make_ircode(copy(code); slottypes=Any[Tuple{}, T, Bool])
+    # not verified here, since not all of the blocks are in dominance order
+    ir = make_ircode(copy(code); slottypes=Any[Tuple{}, T, Bool], verify=false)
     ir = Compiler.cfg_simplify!(ir)
     Compiler.verify_ir(ir)
     @test !any(stmt -> isa(stmt, GotoIfNot) && stmt.cond === Argument(2), ir.stmts.stmt)
@@ -1421,6 +1522,52 @@ let ci = code_typed1(optimize=false) do
     @test !any(@nospecialize(stmt)->isa(stmt, Core.GotoIfNot), ir.stmts.stmt)
 end
 
+# but if the constant is not a `Bool`, it must not become an expression in the branch, which has
+# to throw. The `Symbol` was evaluated as a global variable
+symbol_condition = true
+mutable struct SymbolCondition
+    flag::Any
+end
+symbol_condition_caller() = SymbolCondition(:symbol_condition).flag ? 1 : 2
+@test_throws TypeError symbol_condition_caller()
+let code = Any[
+        # Block 1
+        GotoIfNot(Argument(2), 3),
+        # Block 2
+        ReturnNode(1),
+        # Block 3
+        ReturnNode(2),
+    ]
+    for val in (:symbol_condition, GlobalRef(@__MODULE__, :symbol_condition), SSAValue(1), nothing)
+        ir = make_ircode(copy(code); slottypes=Any[Tuple{}, Core.Const(val)])
+        ir = Compiler.compact!(ir, true)
+        Compiler.verify_ir(ir)
+        @test ir.stmts.stmt[1] === GotoIfNot(Argument(2), 3)
+    end
+    # The statement that computes the condition is still used
+    let ir = make_ircode(Any[
+            # Block 1
+            Expr(:call, GlobalRef(Core, :typeassert), Argument(2), GlobalRef(Core, :String)),
+            GotoIfNot(SSAValue(1), 4),
+            # Block 2
+            ReturnNode(1),
+            # Block 3
+            ReturnNode(2),
+        ]; slottypes=Any[Tuple{}, Any], ssavaluetypes=Any[Core.Const("not a Bool"), Any, Any, Any])
+        ir.stmts[1][:flag] |= Compiler.IR_FLAGS_REMOVABLE
+        ir = Compiler.compact!(ir, true)
+        Compiler.verify_ir(ir)
+        @test iscall((ir, typeassert), ir.stmts.stmt[1])
+        @test ir.stmts.stmt[2] === GotoIfNot(SSAValue(1), 3)
+    end
+    for val in (true, false)
+        ir = make_ircode(copy(code); slottypes=Any[Tuple{}, Core.Const(val)])
+        ir = Compiler.compact!(ir, true)
+        Compiler.verify_ir(ir)
+        @test !any(@nospecialize(stmt) -> isa(stmt, GotoIfNot), ir.stmts.stmt)
+    end
+end
+
 # Test that adce_pass! can drop phi node uses that can be concluded unused
 # from PiNode analysis.
 let src = @eval Module() begin
@@ -1486,6 +1633,20 @@ let sroa_no_forward() = begin
     @test sroa_no_forward() == (1, 2.0)
 end
 
+# The value from the previous iteration can also be the `getfield` that SROA is about to replace
+self_field_leaf_init(n) = Ref{Any}(nothing)[] # inferred as `Any`
+function self_field_leaf(n)
+    p = self_field_leaf_init(n)
+    for i in 1:n
+        p = ((p::Tuple{Int})[1],)
+    end
+    return p
+end
+let ir = only(Base.code_ircode(self_field_leaf, (Int,)))[1]
+    Compiler.verify_ir(ir)
+    @test !any(iscall((ir, getfield)), ir.stmts.stmt)
+end
+
 @noinline function foo_defined_last_iter(n::Int)
     local x
     for i = 1:n
@@ -1522,6 +1683,38 @@ function a47180(b; stdout )
     c
 end
 @test isa(a47180(``; stdout), Base.AbstractCmd)
+
+# A type can have another parameter than the one it was applied to, if they are equal:
+# `Val{W}` is `Val{Int}` for `W == Int`
+struct SparamBound{A, B<:A} end
+const SparamAlias{S} = SparamBound{S, Vector}
+const SparamOnce{S} = Tuple{S}
+const SparamTwice{S} = Tuple{S, Vector{S}}
+const SparamUnion{S} = Tuple{S, Union{S, B}} where B
+get_sparam(::Val{T}) where {T} = T
+get_sparam(::SparamBound{T}) where {T} = T
+get_sparam(::Type{Array{T}}) where {T} = T
+get_sparam(::Type{SparamTwice{T}}) where {T} = T
+get_sparam(::Type{Tuple{T, Any}}) where {T} = T
+get_sparam(::Type{SparamOnce{T}}) where {T>:(Tuple{S} where S)} = T
+get_val_sparam(x) = get_sparam(Val{x}())
+get_array_sparam(x) = get_sparam(Array{x})
+let W = Base.inferencebarrier(Union{S1, S2} where {S1<:Int, S2<:Int})
+    @test get_val_sparam(W) === get_array_sparam(W) === Int
+    for f in (get_val_sparam, get_array_sparam)
+        src = code_typed1(f, (Any,))
+        @test !any(iscall((src, Core._compute_sparams)), src.code)
+    end
+    # `T` has the value of another equal object
+    @test (x -> get_sparam(SparamTwice{x}))(Base.inferencebarrier(Type)) ===
+        Base.inferencebarrier(get_sparam)(SparamTwice{Type})
+    @test (@nospecialize(x::Type{>:Tuple{Any}}) -> get_sparam(SparamOnce{x}))(Tuple{Any}) ===
+        Base.inferencebarrier(get_sparam)(SparamOnce{Tuple{Any}})
+    @test (@nospecialize(x::Type{>:Vector}) -> get_sparam(SparamAlias{x}()))(
+        Union{Vector{T}, T} where T>:Int) === Any
+    # this type has no missing parameter
+    @test (x -> get_sparam(SparamUnion{x}))(Base.inferencebarrier(Any)) === Any
+end
 
 # Test that _compute_sparams can be eliminated for NamedTuple
 named_tuple_elim(name::Symbol, result) = NamedTuple{(name,)}(result)
@@ -1584,6 +1777,60 @@ let src = code_typed1(mut50285, Tuple{Bool, Int, Float64})
     @test count(iscall((src, typeassert)), src.code) == 0
 end
 
+# The inserted phi nodes can use each other, and do so in a cycle if there is a loop
+function mut_loop50285(bs, x, y)
+    z = Ref{Any}(x)
+    for b in bs
+        if b
+            z[] = y
+        end
+    end
+    z[]::Union{Float64, Int}
+end
+
+function mut_seq50285(b1, b2, x, y)
+    z = Ref{Any}(x)
+    if b1
+        z[] = y
+    end
+    if b2
+        z[] = y
+    end
+    z[]::Union{Float64, Int}
+end
+
+@testset "#50285: types of inserted phi nodes that use each other" begin
+    let src = code_typed1(mut_loop50285, Tuple{Vector{Bool}, Int, Float64})
+        @test count(isnew, src.code) == 0
+        @test count(iscall((src, typeassert)), src.code) == 0
+    end
+    @test mut_loop50285([false, true, false], 1, 2.0) === 2.0
+    @test mut_loop50285([false, false], 1, 2.0) === 1
+
+    let src = code_typed1(mut_seq50285, Tuple{Bool, Bool, Int, Float64})
+        @test count(isnew, src.code) == 0
+        @test count(iscall((src, typeassert)), src.code) == 0
+    end
+    @test mut_seq50285(false, true, 1, 2.0) === 2.0
+    @test mut_seq50285(false, false, 1, 2.0) === 1
+end
+
+# The declared type of the field is a `TypeVar` here, which must not become the type of a phi node
+mutable struct MutTypeVar50285{T}
+    x::T
+end
+function mut_typevar50285(b1, b2, @nospecialize(x), @nospecialize(y))
+    z = MutTypeVar50285(x)
+    b1 && setfield!(z, :x, y)
+    b2 && setfield!(z, :x, y)
+    return z.x
+end
+let src = code_typed1(mut_typevar50285, Tuple{Bool, Bool, Any, Any})
+    @test all(@nospecialize(t) -> !isa(t, TypeVar), src.ssavaluetypes)
+end
+@test mut_typevar50285(true, false, 1, 2) === 2
+@test mut_typevar50285(false, false, 1, 2) === 1
+
 # Test that we can eliminate new{typeof(x)}(x)
 @eval struct TParamTypeofTest1{T}
     x::T
@@ -1618,6 +1865,31 @@ function wrap1_wrap1_wrapper(b, x, y)
 end
 @test wrap1_wrap1_wrapper(true, 1, 1.0) === 1.0
 @test wrap1_wrap1_wrapper(false, 1, 1.0) === 1
+
+# When SROA lifts a field through `ifelse`, it must not create a `Core.ifelse` with an argument that
+# can be undefined
+struct IfElseUndef
+    x
+    y
+    IfElseUndef(x) = new(x)
+    IfElseUndef(x, y) = new(x, y)
+end
+ifelse_undef_field(c, x) = ifelse(c, IfElseUndef(x), IfElseUndef(x, 5)).y
+@test_throws UndefRefError ifelse_undef_field(true, 1)
+# undefined on one edge of a φ-node
+ifelse_undef_edge(c, d, x, y) = ifelse(c, d ? IfElseUndef(x) : IfElseUndef(x, y), IfElseUndef(x, nothing)).y
+@test_throws UndefRefError ifelse_undef_edge(true, true, 1, "y")
+# The edge with `nothing` has no value for `inner`. That is always an `IfElseUndef`, but if SROA lifts it,
+# it then also lifts `y`
+struct IfElseWrap
+    inner::IfElseUndef
+end
+function ifelse_pruned_edge(c, d, x, y)
+    a = d ? nothing : IfElseWrap(IfElseUndef(x, y))
+    r = ifelse(c, a, IfElseWrap(IfElseUndef(x, nothing)))
+    return r === nothing ? 0 : r.inner.y
+end
+@test ifelse_pruned_edge(true, true, 1, "y") === 0
 
 # Regression test for #61740: `sroa_mutables!` previously asserted
 # `widenconst(:type)::DataType`, which broke after #61719 extended
@@ -2378,6 +2650,81 @@ let code = Any[
     @test phinode.values[2] == phinode.values[3] == SSAValue(5)
 end
 
+# A block that may fall through has to be followed by the next one, also if a jump reaches that one
+# first.
+let code = Any[
+        # block 1
+        GotoIfNot(Argument(2), 7),
+        # block 2
+        GotoNode(8),
+        # block 3 (dominates block 5, but only blocks 6 and 7 lead to it)
+        Expr(:call, :opaque),
+        GotoIfNot(Argument(2), 6),
+        # block 4
+        ReturnNode(nothing),
+        # block 5 (falls through to block 6, which is reached before block 3)
+        Expr(:call, :opaque, SSAValue(3)),
+        # block 6
+        GotoIfNot(Argument(2), 3),
+        # block 7
+        Expr(:call, :opaque),
+        GotoNode(3),
+    ]
+    ir = make_ircode(code; slottypes=Any[Tuple{}, Bool])
+    ir = Compiler.cfg_simplify!(ir)
+    @test Compiler.verify_ir(ir) === nothing
+end
+# The blocks are sorted again if one comes before a block that dominates it, which can happen when a
+# branch is folded
+let code = Any[
+        # block 1
+        GotoIfNot(Argument(2), 6),
+        # block 2
+        ReturnNode(0),
+        # block 3 (the handler for block 5, which dominates it)
+        PhiCNode(Any[SSAValue(6), SSAValue(9)]),
+        Expr(:pop_exception, SSAValue(7)),
+        ReturnNode(SSAValue(3)),
+        # block 4
+        UpsilonNode(1),
+        # block 5
+        EnterNode(3),
+        # block 6 (throws, and has no successor)
+        Expr(:call, throw, 1),
+        # block 7 (unreachable)
+        UpsilonNode(2),
+        GotoNode(9),
+    ]
+    ir = make_ircode(code; slottypes=Any[Tuple{}, Bool], verify=false)
+    ir[SSAValue(8)][:type] = Union{}
+    Compiler.kill_edge!(ir, 6, 7)
+    ir = Compiler.cfg_simplify!(ir)
+    Compiler.verify_ir(ir)
+    idoms = Compiler.construct_domtree(ir).idoms_bb
+    @test all(bb -> idoms[bb] < bb, eachindex(idoms))
+    @test Core.OpaqueClosure(ir)(false) === 1
+end
+# A statement of type `Union{}` doesn't end the control flow if its block still has a successor.
+# irinterp leaves such a block behind if it finds that a call after a loop throws.
+let code = Any[
+        # block 1
+        GotoIfNot(Argument(2), 3),
+        # block 2
+        GotoNode(5),
+        # block 3
+        Expr(:call, :opaque),
+        GotoNode(6),
+        # block 4 (merged into block 2, and has to be followed by block 5)
+        Expr(:call, throw, 1),
+        # block 5
+        ReturnNode(nothing),
+    ]
+    ir = make_ircode(code; slottypes=Any[Tuple{}, Bool])
+    ir[SSAValue(5)][:type] = Union{}
+    ir = Compiler.cfg_simplify!(ir)
+    @test Compiler.verify_ir(ir) === nothing
+end
+
 # https://github.com/JuliaLang/julia/issues/54596
 # finalized object's uses have no postdominator
 let f = (x)->nothing, mi = Base.method_instance(f, (Base.RefValue{Nothing},)), code = Any[
@@ -2416,7 +2763,7 @@ let code = Any[
         # block 8
         ReturnNode(nothing),
     ]
-    ir = make_ircode(code; ssavaluetypes=Any[Any, Any, Union{}, Any, Any, Any, Union{}, Union{}], verify=true)
+    ir = make_ircode(code; ssavaluetypes=Any[Any, Any, Union{}, Any, Any, Any, Union{}, Union{}], verify=false)
     @test length(ir.cfg.blocks) == 8
 
     # The IR should remain valid after domsorting
@@ -2424,6 +2771,41 @@ let code = Any[
     domtree = Compiler.construct_domtree(ir)
     ir = Compiler.domsort_ssa!(ir, domtree)
     Compiler.verify_ir(ir)
+end
+
+let code = Any[
+        # block 1
+        GotoNode(5), # skip
+        # block 2
+        Expr(:gc_preserve_end, SSAValue(7)), # not domsorted
+        Expr(:gc_preserve_end, SSAValue(100)), # compaction can leave an out-of-range value here
+        ReturnNode(1),
+        # block 3
+        GotoIfNot(Argument(1), 2),
+        # block 4
+        Expr(:call, throw, 1), # no successor, once the edge to the next block is gone
+        # block 5
+        Expr(:gc_preserve_begin, Argument(1)), # unreachable, but used in block 2
+        GotoNode(2),
+        # block 6
+        GotoNode(7),
+    ]
+    ir = make_ircode(code; ssavaluetypes=Any[Any, Nothing, Nothing, Any, Any, Union{}, Any, Any, Any], verify=false)
+    Compiler.kill_edge!(ir, 4, 5)
+    # new nodes go away with their (unreachable) block
+    dropped = Compiler.insert_node!(ir, 8, Compiler.NewInstruction(UpsilonNode(1), Int))
+    kept = Compiler.insert_node!(ir, 5, Compiler.NewInstruction(UpsilonNode(2), Int))
+    phic = Compiler.insert_node!(ir, 2, Compiler.NewInstruction(PhiCNode(Any[dropped, kept]), Int))
+    ir[SSAValue(4)][:stmt] = ReturnNode(phic)
+    ir = Compiler.domsort_ssa!(ir, Compiler.construct_domtree(ir))
+    Compiler.verify_ir(ir)
+    @test length(ir.cfg.blocks) == 4
+    @test isempty(ir.cfg.blocks[3].succs)
+    @test length(ir.new_nodes) == 2
+    ir = Compiler.compact!(ir)
+    Compiler.verify_ir(ir)
+    phic = only(stmt for stmt in ir.stmts.stmt if isa(stmt, PhiCNode))
+    @test ir[only(phic.values)][:stmt] === UpsilonNode(2)
 end
 
 # https://github.com/JuliaLang/julia/issues/57141
@@ -2434,6 +2816,25 @@ let src = code_typed1(()) do
         @assert isdefined(ref, :x)
         inner() = ref[] + 1
         (inner(), ref[])
+    end
+    @test count(iscall((src, setfield!)), src.code) == 1
+end
+
+# the same if an unused load is deleted with the `PiNode` that it goes through
+function unused_load_of_pi(v)
+    ref = Ref{Any}()
+    ref[] = v
+    _, isset = isassigned(ref) ? (ref[], true) : (nothing, false)
+    return isset ? ref : nothing
+end
+@test unused_load_of_pi(1)[] == 1
+
+# the same if another `setfield!` is deleted
+let src = code_typed1((Int,)) do v
+        ref = Ref(0)
+        ref[] = v
+        t = Base.@assume_effects :removable (setfield!(ref, :x, v), v)
+        return ref, t[2]
     end
     @test count(iscall((src, setfield!)), src.code) == 1
 end
@@ -2468,6 +2869,21 @@ let src = code_typed1(()) do
     end
     @test count(iscall((src, isdefined)), src.code) == 0
 end
+
+# only eliminate `isdefined` and `getfield` with an atomic ordering if that is valid
+let f(x) = isdefined(Ref(x), :x, true)
+    @test_throws TypeError f(1)
+end
+let f(x, order) = getfield(Ref(x), :x, order, :not_atomic) # the last argument is `boundscheck`
+    src = code_typed1(f, (Int,Int))
+    @test count(iscall((src, getfield)), src.code) == 1
+    @test_throws TypeError f(1, 1)
+end
+let f(x) = getfield(Some(x), :value, :acquire, :not_atomic)
+    @test_throws TypeError f(1)
+end
+@test fully_eliminated(x -> getfield(Ref(x), :x, :not_atomic, true), (Int,); retval=Core.Argument(2))
+@test fully_eliminated(x -> isdefined(Ref(x), :x, :not_atomic), (Int,); retval=true)
 
 # eliminating a `setfield!` must keep its return value
 sroa_setfield_return(y::Int) = setfield!(Ref(0), :x, y)
@@ -2565,6 +2981,24 @@ let rf = (acc, x) -> ifelse(x > acc[1], (x,), (acc[1],))
     @test ir isa Compiler.IRCode
 end
 
+# The value of a φ-node with a single predecessor can be a node that SROA has just inserted
+inserted_phi_fail(i) = (Ref(false)[] || error("failed"); nothing) # inferred to return `nothing`
+let f = function (n)
+        p = (x = 0,)
+        for i in 1:n
+            p = p.x < 100 ? (x = i,) : inserted_phi_fail(i)
+        end
+        return p.x
+    end
+    try
+        Compiler.__set_check_ssa_counts(true)
+        @test !any(isnew, code_typed1(f, (Int,)).code)
+    finally
+        Compiler.__set_check_ssa_counts(false)
+    end
+    @test f(3) == 3
+end
+
 # Test that SROA lifting cache deduplicates phi nodes when multiple
 # getfield calls access the same field of the same phi node.
 struct LiftCachePoint
@@ -2580,6 +3014,25 @@ let src = code_typed1((Bool,)) do cond
     # the lifting cache should deduplicate: only 1 phi for `p.x`, not 2
     @test count(x -> isa(x, Core.PhiNode), src.code) == 1
 end
+
+# For the inner tuple of `p`, SROA inserts a φ-node into the loop, which comes after the block at
+# `done`. The `x` of the current iteration does not dominate it.
+Base.@constprop :none @inline function previous_field(n, i)
+    if false
+        @label done
+        return p[i][i]
+    end
+    p = nothing
+    k = 0
+    while true
+        x = 10k
+        k >= n && p !== nothing && @goto done
+        p = ((x,),)
+        k += 1
+    end
+end
+previous_field(n) = previous_field(n, 1)
+@test previous_field(1) == 0
 
 function inserted_phi_goto(x)
     r = Ref{Any}(x)
@@ -2606,6 +3059,141 @@ end
     @test inserted_phi_goto(15) == 16
     @test code_typed1(inserted_phi_collatz, (Int, Val{true})) isa CodeInfo
     @test inserted_phi_collatz(6, Val(true)) == 8
+end
+
+# Folding a branch can show that a block is dead after compaction has passed that block, or
+# something that refers to it.
+# Here the catch block is the header of a loop, so its `φᶜ` comes before the `ϒ` on the back edge
+function compact_dead_back_edge(x::Int)
+    try
+        x > 10 && error()
+    catch
+        while Ref(false)[]
+            x += 1
+        end
+        return x
+    end
+end
+# The block after `@label again` is compacted while the branch back to it still seems possible
+function compact_dead_phi(x::Int, n::Int)
+    a = Ref(false)
+    a[] || @goto check
+    @label again
+    w = n > 1 ? x : nothing
+    w = n > 4 ? w : 2.0
+    w isa Int && (x += w) # the only use of the last `φ` for `w` is a `π`
+    @label check
+    a[] && @goto again
+    return x
+end
+# A dead loop that compaction has not reached yet, in which `again` leads back to itself
+function compact_dead_loop(x::Bool)
+    a = Ref(false)
+    a[] && @goto inside
+    a[] || @goto done
+    @label again
+    if x
+        @label done
+        return
+    end
+    @label inside
+    @goto again
+end
+# Here `v` is undefined on the edge that goes away
+function compact_dead_undef(x::Int, n::Int)
+    a = Ref(false)
+    if x > n
+        v = x
+        @label merge
+        return v
+    end
+    a[] && @goto merge
+    return 0
+end
+for (f, args) in ((compact_dead_back_edge, (Int,)), (compact_dead_phi, (Int, Int)),
+                  (compact_dead_loop, (Bool,)), (compact_dead_undef, (Int, Int)))
+    ir = try
+        Compiler.__set_check_ssa_counts(true)
+        only(Base.code_ircode(f, args))[1]
+    finally
+        Compiler.__set_check_ssa_counts(false)
+    end
+    Compiler.verify_ir(ir)
+end
+@test compact_dead_back_edge(20) == 20
+# The edge that goes away leads back to a block with a `π` before its `φ`
+let ir = make_ircode(Any[
+        # block 1
+        nothing,
+        # block 2
+        PiNode(Argument(2), Bool),
+        PhiNode(Int32[1, 4], Any[1, 2]),
+        GotoIfNot(true, 2),
+        # block 3
+        ReturnNode(SSAValue(3)),
+    ]; slottypes=Any[Any, Any], ssavaluetypes=Any[Nothing, Bool, Int, Any, Any])
+    ir = Compiler.compact!(ir, true)
+    Compiler.verify_ir(ir)
+    phi = only(filter(stmt -> isa(stmt, PhiNode), ir.stmts.stmt))
+    @test phi.values == Any[1]
+end
+# The dead block ends in a `ϒ`. When the `φᶜ` no longer uses it, the use count must say so, but
+# the `unreachable` that takes its place must stay.
+let ir = make_ircode(Any[
+        # block 1
+        EnterNode(8),
+        # block 2
+        GotoIfNot(false, 5),
+        # block 3
+        UpsilonNode(1),
+        UpsilonNode(2),
+        # block 4
+        UpsilonNode(3),
+        GotoIfNot(true, 3),
+        # block 5
+        ReturnNode(0),
+        # block 6
+        PhiCNode(Any[SSAValue(3), SSAValue(4), SSAValue(5)]),
+        ReturnNode(SSAValue(8)),
+    ]; ssavaluetypes=Any[Any, Any, Int, Int, Int, Any, Any, Int, Any], verify=false)
+    ir[SSAValue(4)][:flag] |= Compiler.IR_FLAGS_REMOVABLE
+    Compiler.verify_ir(ir)
+    try
+        Compiler.__set_check_ssa_counts(true)
+        ir = Compiler.compact!(ir, true)
+    finally
+        Compiler.__set_check_ssa_counts(false)
+    end
+    Compiler.verify_ir(ir)
+    phic = only(filter(stmt -> isa(stmt, PhiCNode), ir.stmts.stmt))
+    @test ir[only(phic.values)][:stmt] === UpsilonNode(3)
+    @test ir[SSAValue(last(ir.cfg.blocks[3].stmts))][:stmt] === ReturnNode()
+end
+# Here the `ϒ`s are inserted while compacting, the second one into a dead block
+let ir = make_ircode(Any[
+        # block 1
+        EnterNode(4),
+        # block 2
+        Expr(:leave, SSAValue(1)),
+        # block 3
+        ReturnNode(0),
+        # block 4
+        PhiCNode(Any[]),
+        GotoIfNot(false, 7),
+        # block 5
+        GotoNode(4),
+        # block 6
+        ReturnNode(SSAValue(4)),
+    ])
+    compact = Compiler.IncrementalCompact(ir, #=allow_cfg_transforms=#true)
+    for (pos, val) in (5 => 1, 6 => 2)
+        upsilon = Compiler.NewInstruction(UpsilonNode(val), Int)
+        push!(ir[SSAValue(4)][:stmt].values, Compiler.insert_node!(compact, SSAValue(pos), upsilon))
+    end
+    foreach(identity, compact)
+    ir = Compiler.finish(compact)
+    phic = only(filter(stmt -> isa(stmt, PhiCNode), ir.stmts.stmt))
+    @test [ir[value][:stmt] for value in phic.values] == [UpsilonNode(1)]
 end
 
 # JuliaLang/julia#65450: when SROA forwards the stored value to a field read, it must keep
@@ -2707,7 +3295,7 @@ end
     sig = Tuple{
         Compiler.IRCode, Int, Int, Compiler.SSADefUse, Compiler.InliningState,
         Compiler.LazyDomtree, Compiler.LazyPostDomtree,
-        Compiler.CallInfo,
+        Compiler.CallInfo, Bool,
     }
     src = code_typed1(Compiler.try_resolve_finalizer!, sig)
     # `finalizer_stmt` should be narrowed to `Expr` so `length(finalizer_stmt.args) >= 4`
@@ -2744,3 +3332,103 @@ end
 @test lift_single_value_phi(1) === 1
 @test lift_single_value_phi(2) === nothing
 @test lift_single_value_phi(3) === 3
+
+# SROA must not forward the initial value of a field to a handler, or past it, if the body of
+# the `try` stored to the field: no φ node can carry the stored value, for lack of a CFG edge.
+# The inner handler never ends normally, so the object is live only into the outer one.
+@inline function store_in_nested_try!(r, b::Bool)
+    try
+        try
+            r[] = 2
+            b && error()
+        catch
+            rethrow()
+        end
+    catch
+    end
+    nothing
+end
+@test (b -> (r = Ref(1); store_in_nested_try!(r, b); r[]))(true) == 2
+# an object that no handler needs is still taken apart
+@test !any(isnew, code_typed1((Int, Bool)) do x, b
+    y = 0
+    try
+        r = Ref(x)
+        r[] += 1
+        b && error()
+        y = r[]
+    catch
+    end
+    return y
+end.code)
+
+# If `new` leaves the field undefined, SROA walks back through the catch block, which has the
+# virtual predecessor 0. The body of the `try` does not store to the object.
+@inline parse_in_try(s) = (try; parse(Int, s); catch; end; nothing)
+@test !any(isnew, code_typed1((String, Bool)) do s, c
+    r = Ref{Any}()
+    c ? (r[] = 5) : (r[] = 6)
+    parse_in_try(s)
+    return r[]
+end.code)
+
+# Deleting a CFG edge can leave a block before its new immediate dominator. The blocks have to be
+# sorted again, or SROA forwards a value to a use that precedes it, which later passes misread.
+mutable struct Issue53013
+    x::Int
+end
+# the edge is deleted when ADCE folds the branch in the inlinee,
+@inline function issue53013_folded(data)
+    if false
+        @label a
+        return data.x
+    end
+    data.x += 1
+    @goto a
+end
+function issue53013_adce(x)
+    y = issue53013_folded(Issue53013(x))
+    s = 0
+    for _ in 1:3
+        s += y
+    end
+    return s
+end
+# when irinterp folds it,
+Base.@assume_effects :foldable function issue53013_foldable(c::Bool, x::Int, y)
+    if c
+        @label a
+        return y[1] + 1
+    end
+    y = (x + 1,)
+    @goto a
+end
+issue53013_irinterp(x, y) = issue53013_foldable(false, x, y)
+# or when the inliner finds out that `issue53013_throws` does not return. This also leaves uses in
+# unreachable blocks,
+issue53013_throws(x) = (Ref(true)[] && error(); x)
+function issue53013_unreachable(c::Bool, x)
+    data = Issue53013(x)
+    if c
+        issue53013_throws(x)
+        data.x += 1
+    end
+    return data.x
+end
+# or a φ-node with a single edge, whose value is a statement that SROA has just inserted
+issue53013_nothing(x) = (issue53013_throws(x); nothing)
+function issue53013_loop(n)
+    p = (x = 0,)
+    for i in 1:n
+        p = p.x < 100 ? (x = i,) : issue53013_nothing(i)
+    end
+    return p.x
+end
+for (f, args, result) in Any[
+        (issue53013_adce, (10,), 33),
+        (issue53013_irinterp, (1, (1,)), 3),
+        (issue53013_unreachable, (false, 1), 1),
+        (issue53013_loop, (3,), 3)]
+    Compiler.verify_ir(only(Base.code_ircode(f, Base.typesof(args...)))[1])
+    @test f(args...) == result
+end

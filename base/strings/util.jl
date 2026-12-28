@@ -90,17 +90,9 @@ end
 Check if an `IO` object starts with a prefix, which can be either a string, a
 character, or a tuple/vector/set of characters.  See also [`peek`](@ref).
 """
-function startswith(io::IO, prefix::Base.Chars)
-    mark(io)
-    c = read(io, Char)
-    reset(io)
-    return c in prefix
-end
+startswith(io::IO, prefix::Base.Chars) = peek(io, Char) in prefix
 function startswith(io::IO, prefix::UTF8String)
-    mark(io)
-    s = read(io, ncodeunits(prefix))
-    reset(io)
-    return s == codeunits(prefix)
+    return lookahead(io -> read(io, ncodeunits(prefix)) == codeunits(prefix), io)::Bool
 end
 startswith(io::IO, prefix::AbstractString) = startswith(io, String(prefix)::String)
 
@@ -734,6 +726,30 @@ function string_truncate_boundaries(
     return prevind(str, left), nextind(str, right)
 end
 
+# Annotations don't matter when searching for characters or a string, so search the wrapped
+# string: `getindex` of an `AnnotatedString` goes through all of its annotations each time.
+# Other predicates may look at the annotations.
+const CharPredicate = Union{
+    Fix2{<:Union{typeof(isequal),typeof(==)},<:AbstractChar},
+    Fix2{typeof(in),<:Union{Tuple{Vararg{AbstractChar}},AbstractVector{<:AbstractChar},Set{<:AbstractChar}}},
+    typeof(isspace)}
+const AnnotatedStringAndSub = Union{AnnotatedString,SubString{<:AnnotatedString}}
+
+findnext(pred::CharPredicate, s::AnnotatedStringAndSub, i::Integer) =
+    _call_unannotated(s -> findnext(pred, s, i), s)::Union{Nothing,Int}
+findprev(pred::CharPredicate, s::AnnotatedStringAndSub, i::Integer) =
+    _call_unannotated(s -> findprev(pred, s, i), s)::Union{Nothing,Int}
+findall(pred::CharPredicate, s::AnnotatedStringAndSub) =
+    _call_unannotated(s -> findall(pred, s), s)::Vector{Int}
+_searchindex(s::AnnotatedStringAndSub, t::AbstractString, i::Integer) =
+    _call_unannotated(s -> _searchindex(s, t, i), s)::Int
+_rsearchindex(s::AnnotatedStringAndSub, t::AbstractString, i::Integer) =
+    _call_unannotated(s -> _rsearchindex(s, t, i), s)::Int
+# If the type of the wrapped string is not known, don't infer this for all kinds of strings: it would
+# add ways to invalidate every function that searches in an `AbstractString`.
+_call_unannotated(f::F, s::AnnotatedStringAndSub) where {F} = f(unannotate(s))
+typeof(_call_unannotated).name.concrete_only = true
+
 """
     eachsplit(str::AbstractString, dlm; limit::Integer=0, keepempty::Bool=true)
     eachsplit(str::AbstractString; limit::Integer=0, keepempty::Bool=false)
@@ -1197,7 +1213,7 @@ replace(s::AbstractString, pat_f::Pair...; count=typemax(Int)) =
 """
     hex2bytes(itr)
 
-Given an iterable `itr` of ASCII codes for a sequence of hexadecimal digits, returns a
+Given an iterable `itr` of ASCII codes for a sequence of hexadecimal digits, return a
 `Vector{UInt8}` of bytes  corresponding to the binary representation: each successive pair
 of hexadecimal digits in `itr` gives the value of one byte in the return vector.
 

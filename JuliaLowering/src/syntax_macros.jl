@@ -153,16 +153,14 @@ function ccall_macro_parse(ctx::MacroContext, exs::Tuple{Vararg{SyntaxTree}})
             elseif syntax_name(opt[1]) == "cancel_handler"
                 @stm val begin
                     [:tuple x y] -> cancel = (x, y)
-                    _ -> throw(LoweringError(val, "bad cancel handler"))
+                    _ -> throw(LoweringError(
+                        val, "cancel_handler must be a `(handler, state)` tuple"))
                 end
             else
                 throw(LoweringError(opt[1], "unknown option name for ccall"))
             end
             _ -> throw(LoweringError(opt, "bad option to ccall"))
         end
-    end
-    if length(opts) >= 2
-        throw(LoweringError(opts[2], "too many options provided to @ccall"))
     end
 
     (func, argts, rettype) = @stm ex begin
@@ -236,11 +234,18 @@ function ccall_macro_lower(ctx::MacroContext, ex::SyntaxTree,
                            types::Vector{SyntaxTree}, args::Vector{SyntaxTree}, gc_safe::Bool,
                            cancel::Union{Nothing, Tuple{SyntaxTree, SyntaxTree}},
                            num_required_args::Int)
-    # TODO deal with cancel
     if convention isa Tuple
         cconv_tuple = (convention..., gc_safe)
     else
         cconv_tuple = (convention, UInt16(0), gc_safe)
+    end
+    if !isnothing(cancel)
+        # Codegen takes the handler and its state as the first two arguments,
+        # and does not pass them to the C function.
+        cconv_tuple = (cconv_tuple..., true)
+        pushfirst!(types, (@ast(ctx, x, Ptr{Cvoid}::value) for x in cancel)...)
+        pushfirst!(args, cancel...)
+        num_required_args > 0 && (num_required_args += 2)
     end
     return @ast ctx ex [:call
         "ccall"::identifier
@@ -291,19 +296,21 @@ function _at_eval_code(mc::MacroContext, mod_st::SyntaxTree, ex::SyntaxTree)
     val = remove_scope(@ast mc mc.macrocall ("eval_result"::identifier))
     q = _legacy_quote_to_syntax((@ast mc mc.macrocall [:quote ex]), 0, true)
     new_sc = SyntaxContext(base_layer(sc).mod, sc.edition)
-    @ast mc mc.macrocall [:block
-        [:local
-            [:(=)
-                val
-                [:call at_eval_hook::value
-                    mod_st
-                    [:call _eval_fill_context::value
-                        trim_provenance(q, true) new_sc::value]
-                ]
+    # n.b. `struct` flattens blocks and takes each identifier for a field, so this
+    # needs to be a `let`
+    @ast mc mc.macrocall [:let
+        [:(=)
+            val
+            [:call at_eval_hook::value
+                mod_st
+                [:call _eval_fill_context::value
+                    trim_provenance(q, true) new_sc::value]
             ]
         ]
-        [:var"latestworld-if-toplevel"]
-        val
+        [:block
+            [:var"latestworld-if-toplevel"]
+            val
+        ]
     ]
 end
 function Base.var"@eval"(__context__::MacroContext, ex::SyntaxTree)

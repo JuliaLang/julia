@@ -72,6 +72,7 @@ tests = [
         "a, b = c, d" =>  "(= (tuple a b) (tuple c d))"
         "x, = xs"     =>  "(= (tuple x) xs)"
         "[a ~b]"      =>  "(hcat a (call-pre ~ b))"
+        "[a .~b]"     =>  "(vect (dotcall-i a ~ b))"
         "a ~ b"       =>  "(call-i a ~ b)"
         "a .~ b"      =>  "(dotcall-i a ~ b)"
         "[a ~ b c]"   =>  "(hcat (call-i a ~ b) c)"
@@ -145,9 +146,12 @@ tests = [
         "x < y"       => "(call-i x < y)"
         "x .< y"      => "(dotcall-i x < y)"
         "x .<: y"     => "(dotcall-i x <: y)"
+        ":..isa T"    => "(call-i (quote-: (DotsIdentifier-2)) isa T)"
         # A dotted operator directly following a float literal
         "1.1.∈a"      => "(dotcall-i 1.1 ∈ a)"
         ":. == :."    => "(call-i (quote-: .) == (quote-: .))"
+        # Whitespace separates `..` from the dot of a dotted operator
+        ":.. .== x"   => "(dotcall-i (quote-: (DotsIdentifier-2)) == x)"
         # Comparison chains
         "x < y < z"   => "(comparison x < y < z)"
         "x == y < z"  => "(comparison x == y < z)"
@@ -173,11 +177,17 @@ tests = [
         "-1e10..2"   => "(call-i -1.0e10 (DotsIdentifier-2) 2)"
         "0x1p3..2"   => "(call-i 8.0 (DotsIdentifier-2) 2)"
         "a..+b"      => "(call-i a (DotsIdentifier-2) (error-t) (call-pre + b))"
+        # The word operators are ordinary names there
+        "a..isa(b, T)" => "(call-i a (DotsIdentifier-2) (call isa b T))"
+        "a..in"      => "(call-i a (DotsIdentifier-2) in)"
+        "a..where(b)" => "(call-i a (DotsIdentifier-2) (call where b))"
         # `..` may be directly followed by the operand-starting operators `: :: $ '`
         "a..:b"      => "(call-i a (DotsIdentifier-2) (quote-: b))"
         "'a'..'b'"   => "(call-i (char 'a') (DotsIdentifier-2) (char 'b'))"
+        "'a'..'\\n'"  => "(call-i (char 'a') (DotsIdentifier-2) (char '\\n'))"
         "a..\$b"     => "(call-i a (DotsIdentifier-2) (\$ b))"
         "a..::b"     => "(call-i a (DotsIdentifier-2) (::-pre b))"
+        "a.. .+b"    => "(call-i a (DotsIdentifier-2) (dotcall-pre + b))"
         "a … b"      => "(call-i a … b)"
         "a .… b"     => "(dotcall-i a … b)"
         "[1 :a]"     => "(hcat 1 (quote-: a))"
@@ -185,6 +195,9 @@ tests = [
         "x..."     => "(... x)"
         "x:y..."   => "(... (call-i x : y))"
         "x..y..."  => "(... (call-i x (DotsIdentifier-2) y))"
+        ":.. ..."  => "(... (quote-: (DotsIdentifier-2)))"
+        # No whitespace allowed inside `...`
+        "x.. ."    => "(call-i x (DotsIdentifier-2) (error .))"
     ],
     JuliaSyntax.parse_invalid_ops => [
         "a--b"  =>  "(call-i a (ErrorInvalidOperator) b)"
@@ -203,6 +216,16 @@ tests = [
         "[x +₁y]"    =>  "(vect (call-i x +₁ y))"
         "[x+y+z]"    =>  "(vect (call-i x + y z))"
         "[x+y + z]"  =>  "(vect (call-i x + y z))"
+        # Dotted operators are infix calls, whatever the whitespace
+        "[x .+y]"    =>  "(vect (dotcall-i x + y))"
+        "[x .-y z]"  =>  "(hcat (dotcall-i x - y) z)"
+        "[x; 1 .+f(y)]" =>  "(vcat x (dotcall-i 1 + (call f y)))"
+        "[x .+[y z] for i in j]" =>  "(comprehension (generator (dotcall-i x + (hcat y z)) (iteration (in i j))))"
+        "x[i .-1]"   =>  "(ref x (dotcall-i i - 1))"
+        "@m x .+y"   =>  "(macrocall (macro_name m) (dotcall-i x + y))"
+        # but prefix calls at the start of an element
+        "[x (.+y)]"  =>  "(hcat x (parens (dotcall-pre + y)))"
+        "[x\n.+y]"   =>  "(vcat x (dotcall-pre + y))"
         # Dotted and normal operators
         "a +₁ b +₁ c" =>  "(call-i (call-i a +₁ b) +₁ c)"
         "a .+ b .+ c" =>  "(dotcall-i (dotcall-i a + b) + c)"
@@ -269,10 +292,12 @@ tests = [
         ".&"   =>  "(. &)"
         # Standalone non-dotted operators
         "+)"   =>  "+"
+        "..)"  =>  "(DotsIdentifier-2)"
         # Call with type parameters or non-unary prefix call
         "+{T}(x::T)"  =>  "(call (curly + T) (::-i x T))"
         "*(x)"        =>  "(call * x)"
         ".*(x)"       =>  "(call (. *) x)"
+        "..(x)"       =>  "(call (DotsIdentifier-2) x)"
         # Prefix function calls for operators which are both binary and unary
         "+(a,b)"   =>  "(call + a b)"
         "+(a,)"    =>  "(call-, + a)"
@@ -321,6 +346,8 @@ tests = [
         "/x"     => "(call-pre (error /) x)"
         "+₁ x"   => "(call-pre (error +₁) x)"
         ".<: x"  => "(dotcall-pre (error (. <:)) x)"
+        "..x"    => "(call-pre (error (DotsIdentifier-2)) x)"
+        "..[x]"  => "(call-pre (error (DotsIdentifier-2)) (vect x))"
         "?\"str\"" => """(call-pre (error ?) (string "str"))"""
     ],
     JuliaSyntax.parse_factor => [
@@ -332,13 +359,26 @@ tests = [
         "a::b"     =>  "(::-i a b)"
         "a::b::c"  =>  "(::-i (::-i a b) c)"
         "a->b"     =>  "(-> (tuple a) b)"
+        ":...->b"  =>  "(-> (tuple (quote-: (DotsIdentifier-3))) b)"
         "(a,b)->c" =>  "(-> (tuple-p a b) c)"
         "(a;b=1)->c" =>  "(-> (tuple-p a (parameters (= b 1))) c)"
         "x::T->c"  =>  "(-> (tuple (::-i x T)) c)"
         "\$a->b"   =>  "(-> (tuple (\$ a)) b)"
         "\$(a)->b" =>  "(-> (tuple (\$ (parens a))) b)"
-        # FIXME "&(a)->b"  =>  "(-> (tuple-p (& (parens a))) b)"
-        # FIXME "::(a)->b" =>  "(-> (tuple-p (:: (parens a))) b)"
+        "&(a)->b"  =>  "(-> (tuple (& (parens a))) b)"
+        "::(a)->b" =>  "(-> (tuple (::-pre (parens a))) b)"
+        "\$&(a)->b" => "(-> (tuple (\$ (& (parens a)))) b)"
+        # Parens are only an argument list if they start the left hand side
+        "(a)->b"      =>  "(-> (tuple-p a) b)"
+        "x::(T)->c"   =>  "(-> (tuple (::-i x (parens T))) c)"
+        "x::(A.T)->c" =>  "(-> (tuple (::-i x (parens (. A T)))) c)"
+        "(x)::(T)->c" =>  "(-> (tuple (::-i (parens x) (parens T))) c)"
+        ":(a)->b"     =>  "(-> (tuple (quote-: (parens a))) b)"
+        ":(a;b)->c"   =>  "(-> (tuple (quote-: (block-p a b))) c)"
+        "x.:(a)->b"   =>  "(-> (tuple (. x (quote-: (parens a)))) b)"
+        "x.\$(a)->b"  =>  "(-> (tuple (. x (\$ (parens a)))) b)"
+        "x::(a,b)->c" =>  "(-> (tuple (::-i x (tuple-p a b))) c)"
+        "x^(a)->b"    =>  "(call-i x ^ (-> (tuple-p a) b))"
         # `where` combined with `->` still parses strangely. However:
         # * It's extra hard to add a tuple around the `x` in this syntax corner case.
         # * The user already needs to add additional, ugly, parens to get this
@@ -405,6 +445,24 @@ tests = [
         "A.@x y"       =>  "(macrocall (. A (macro_name x)) y)"
         "A.@var\"#\" a"=>  "(macrocall (. A (macro_name (var #))) a)"
         "@+x y"        =>  "(macrocall (macro_name +) x y)"
+        # A dotted operator after the macro name starts the first argument
+        "@foo.+x y"    =>  "(macrocall (macro_name foo) (dotcall-pre + x) y)"
+        "[@foo.+x y]"  =>  "(vect (macrocall (macro_name foo) (dotcall-pre + x) y))"
+        "A.@foo.+x"    =>  "(macrocall (. A (macro_name foo)) (dotcall-pre + x))"
+        "@A.foo.+x"    =>  "(macrocall (macro_name (. A foo)) (dotcall-pre + x))"
+        "@+.+x"        =>  "(macrocall (macro_name +) (dotcall-pre + x))"
+        "@foo.."       =>  "(macrocall (macro_name foo) (DotsIdentifier-2))"
+        "@foo.. x"     =>  "(macrocall (macro_name foo) (call-pre (error (DotsIdentifier-2)) x))"
+        "@foo..."      =>  "(macrocall (macro_name foo) (error (DotsIdentifier-3)))"
+        "f(@foo...)"   =>  "(call f (macrocall (macro_name foo) (error (DotsIdentifier-3))))"
+        "A.@foo..."    =>  "(macrocall (. A (macro_name foo)) (error (DotsIdentifier-3)))"
+        "@foo.=1"      =>  "(macrocall (macro_name foo) (error (. =)) 1)"
+        "@foo.==x"     =>  "(macrocall (macro_name foo) (dotcall-pre (error (. ==)) x))"
+        # ... but it's an ordinary operator after `@foo(x)` or `@foo[x]`
+        "[@foo(x).+y]" =>  "(vect (dotcall-i (macrocall-p (macro_name foo) x) + y))"
+        "[@foo[x]...]" =>  "(vect (... (macrocall (macro_name foo) (vect x))))"
+        # There's no dotted `:=`
+        "@A.:= x"      =>  "(macrocall (macro_name (. A :=)) x)"
         "A.@.x"        =>  "(macrocall (. A (macro_name .)) x)"
         # Newlines between macro arguments directly inside parentheses
         ((v=v"1.14",), "(@foo a\n b)")         =>  "(parens (macrocall (macro_name foo) a b))"
@@ -505,8 +563,28 @@ tests = [
         # Macro names
         "@! x"  => "(macrocall (macro_name !) x)"
         "@.. x" => "(macrocall (macro_name ..) x)"
+        "@(..) x" => "(macrocall (macro_name (parens (DotsIdentifier-2))) x)"
+        # `...` is not a macro name
+        "@..."    => "(macrocall (macro_name (error (DotsIdentifier-3))))"
+        "@... x"  => "(macrocall (macro_name (error (DotsIdentifier-3))) x)"
+        "@...(x)" => "(macrocall-p (macro_name (error (DotsIdentifier-3))) x)"
+        "@...+x"  => "(macrocall (macro_name (error (DotsIdentifier-3))) (call-pre + x))"
+        "@....x"  => "(macrocall (macro_name (. (error (DotsIdentifier-3)) x)))"
+        "A.@... x"  => "(macrocall (. A (macro_name (error (DotsIdentifier-3)))) x)"
+        "@(...) x"  => "(macrocall (macro_name (error (parens (DotsIdentifier-3)))) x)"
+        "@var\"...\" x" => "(macrocall (macro_name (var ...)) x)"
         "@\$ y"  => "(macrocall (macro_name \$) y)"
+        "@+= x"     => "(macrocall (macro_name +=) x)"
+        "@>>>=(x)"  => "(macrocall-p (macro_name >>>=) x)"
+        "[@\$= x]"  => "(vect (macrocall (macro_name \$=) x))"
+        "A.@⊻= x"   => "(macrocall (. A (macro_name ⊻=)) x)"
+        with_version(v"1.14", "@+%= x" => "(macrocall (macro_name +%=) x)")
+        with_version(v"1.13", "@+%= x" => "(macrocall (macro_name (error +%=)) x)")
         "@[x] y z" => "(macrocall (macro_name (error (vect x))) y z)"
+        # Literals are not macro names
+        "@true x"   => "(macrocall (macro_name (error true)) x)"
+        "A.@1.5 x"  => "(macrocall (. A (macro_name (error 1.5))) x)"
+        "@1(x)"     => "(macrocall-p (macro_name (error 1)) x)"
         # Special @doc parsing rules
         "@doc x\ny"    =>  "(macrocall (macro_name doc) x y)"
         "A.@doc x\ny"  =>  "(macrocall (. A (macro_name doc)) x y)"
@@ -584,12 +662,28 @@ tests = [
         "f.'"    =>  "(dotcall-post f (error '))"
         # Field/property syntax
         "f.x.y"  =>  "(. (. f x) y)"
+        "x.:="   =>  "(. x :=)"
         "x .y"   =>  "(. x (error-t) y)"
         "x.?"    =>  "(. x ?)"
         "x.in"   =>  "(. x in)"
+        # Whitespace between the dot and an operator name
+        "A. *"       =>  "(. A *)"
+        "A. *(x)"    =>  "(call (. A *) x)"
+        "A. ==(x)"   =>  "(call (. A ==) x)"
+        "A. .*(x)"   =>  "(call (. A (. *)) x)"
+        "A. .."      =>  "(. A (DotsIdentifier-2))"
+        "A.#=c=#*"   =>  "(. A *)"
+        "A.\n*(x)"   =>  "(call (. A *) x)"
+        "(A.\n*(x))" =>  "(parens (call (. A *) x))"
+        "[A. * x]"   =>  "(hcat (. A *) x)"
+        "@A. * x"    =>  "(macrocall (macro_name (. A *)) x)"
+        "A . *"      =>  "(. A (error-t) *)"
         # Adjoint
         "f'"  => "(call-post f ')"
         "f'ᵀ" => "(call-post f 'ᵀ)"
+        "f'ᵀ'.x" => "(. (call-post (call-post f 'ᵀ) ') x)"
+        "f'ᵀ'ᵀ(x)" => "(call (call-post (call-post f 'ᵀ) 'ᵀ) x)"
+        "f(g'ᵀ')" => "(call f (call-post (call-post g 'ᵀ) '))"
         # Curly calls
         "S {a}"   => "(curly S (error-t) a)"
         "A.@S{a}" => "(macrocall (. A (macro_name S)) (braces a))"
@@ -695,11 +789,13 @@ tests = [
         "export a"   =>  "(export a)"
         "export @a"  =>  "(export (macro_name a))"
         "export @var\"'\"" =>  "(export (macro_name (var ')))"
+        "export @..." =>  "(export (macro_name (error (DotsIdentifier-3))))"
         "export a, \n @b"  =>  "(export a (macro_name b))"
         "export +, =="     =>  "(export + ==)"
         "export \n a"      =>  "(export a)"
         "export \$a, \$(a*b)"  =>  "(export (\$ a) (\$ (parens (call-i a * b))))"
         "export (x::T)"  =>  "(export (error (parens (::-i x T))))"
+        "export (x+=1)"  =>  "(export (error (parens (op= x + 1))))"
         "export outer"  =>  "(export outer)"
         "export (\$f)"  =>  "(export (parens (\$ f)))"
     ],
@@ -748,6 +844,8 @@ tests = [
         "function (x)\n() end" =>  "(function (tuple-p x) (block (tuple-p)))"
         "function (x,y) end"   =>  "(function (tuple-p x y) (block))"
         "function (x,y,) end"  =>  "(function (tuple-p-, x y) (block))"
+        "function (x) ..(x) end" => "(function (tuple-p x) (block (call (DotsIdentifier-2) x)))"
+        "function (x,y) ..(x,y) end" => "(function (tuple-p x y) (block (call (DotsIdentifier-2) x y)))"
         "function (x=1) end"   =>  "(function (tuple-p (= x 1)) (block))"
         "function (;x=1) end"  =>  "(function (tuple-p (parameters (= x 1))) (block))"
         "function (f(x),) end" =>  "(function (tuple-p-, (call f x)) (block))"
@@ -783,7 +881,10 @@ tests = [
         "function f \n\n end" =>  "(function f)"
         "function \$f end"    =>  "(function (\$ f))"
         "function var\".\" end" => "(function (var .))"
+        "function .. end"     =>  "(function (DotsIdentifier-2))"
+        "function ... end"    =>  "(function (error (error (DotsIdentifier-3))) (block))"
         "macro f end"         =>  "(macro f)"
+        "macro .. end"        =>  "(macro (DotsIdentifier-2))"
         # Function argument list
         "function f(x,y) end"    =>  "(function (call f x y) (block))"
         "function f{T}() end"    =>  "(function (call (curly f T)) (block))"
@@ -825,6 +926,7 @@ tests = [
         "try x catch e y end"   =>  "(try (block x) (catch e (block y)))"
         "try x catch \$e y end" =>  "(try (block x) (catch (\$ e) (block y)))"
         "try x catch var\"#\" y end" => "(try (block x) (catch (var #) (block y)))"
+        "try x catch ..; y end" => "(try (block x) (catch (DotsIdentifier-2) (block y)))"
         "try x catch e+3 y end" =>  "(try (block x) (catch (error (call-i e + 3)) (block y)))"
         "try x finally y end"   =>  "(try (block x) (finally (block y)))"
         # v1.8 only
@@ -872,10 +974,29 @@ tests = [
         "import A.:+"   =>  "(import (importpath A (quote-: +)))"
         "import A.(:+)" =>  "(import (importpath A (parens (quote-: +))))"
         "import A.:(+)" =>  "(import (importpath A (quote-: (parens +))))"
+        "import A.:+="  =>  "(import (importpath A (quote-: (op= +))))"
+        "import A.:(+=)"   =>  "(import (importpath A (quote-: (parens (op= +)))))"
+        "import A.:(x+=1)" =>  "(import (importpath A (error (quote-: (parens (op= x + 1))))))"
+        "import A.@+="  =>  "(import (importpath A (macro_name +=)))"
         "import A.=="   =>  "(import (importpath A ==))"
         "import A.⋆.f"  =>  "(import (importpath A ⋆ f))"
         "import A..."   =>  "(import (importpath A (DotsIdentifier-2)))"
         "import A; B"   =>  "(import (importpath A))"
+        # Two dots without a name after them import the .. operator
+        ((v=v"1.15",), "import A: ..") =>  "(import (: (importpath A) (importpath (DotsIdentifier-2))))"
+        ((v=v"1.15",), "using A: .., x") =>  "(using (: (importpath A) (importpath (DotsIdentifier-2)) (importpath x)))"
+        ((v=v"1.15",), "import A: x, .. as y") =>  "(import (: (importpath A) (importpath x) (as (importpath (DotsIdentifier-2)) y)))"
+        ((v=v"1.15",), "import A: ..\nx") =>  "(import (: (importpath A) (importpath (DotsIdentifier-2))))"
+        ((v=v"1.15",), "import A: ..; x") =>  "(import (: (importpath A) (importpath (DotsIdentifier-2))))"
+        ((v=v"1.15",), "import A: .. end") =>  "(import (: (importpath A) (importpath (DotsIdentifier-2))))"
+        ((v=v"1.14",), "import A: ..") =>  "(import (: (importpath A) (importpath (error (DotsIdentifier-2)))))"
+        ((v=v"1.14",), "import A: (..)") =>  "(import (: (importpath A) (importpath (parens (DotsIdentifier-2)))))"
+        # But not one or three dots, or two in the module path
+        ((v=v"1.15",), "import A: ..x") =>  "(import (: (importpath A) (importpath . . x)))"
+        ((v=v"1.15",), "import A: .") =>  "(import (: (importpath A) (importpath . (error (error)))))"
+        ((v=v"1.15",), "import A: . .") =>  "(import (: (importpath A) (importpath . . (error (error)))))"
+        ((v=v"1.15",), "import A: ...") =>  "(import (: (importpath A) (importpath . . . (error (error)))))"
+        ((v=v"1.15",), "import ..") =>  "(import (importpath . . (error (error))))"
         # Colons not allowed first in import paths
         # but are allowed in trailing components (#473)
         "using :A"         =>  "(using (importpath (error (quote-: A))))"
@@ -893,6 +1014,10 @@ tests = [
         "outer <| x = rhs"  =>  "(iteration (in (call-i outer <| x) rhs))"
         "outer i = rhs"     =>  "(iteration (in (outer i) rhs))"
         "outer (x,y) = rhs" =>  "(iteration (in (outer (tuple-p x y)) rhs))"
+        # Recovery from missing parentheses
+        "x, y in iter"      =>  "(iteration (in (error (tuple x y)) iter))"
+        "x in xs, i, (a, b) in iter, y in ys"  =>  "(iteration (in x xs) (in (error (tuple i (tuple-p a b))) iter) (in y ys))"
+        "x, outer (a, b) in iter"  =>  "(iteration (in (error (tuple x (outer (tuple-p a b)))) iter))"
     ],
     JuliaSyntax.parse_paren => [
         # Tuple syntax with commas
@@ -900,6 +1025,9 @@ tests = [
         "(x,)"        =>  "(tuple-p-, x)"
         "(x,y)"       =>  "(tuple-p x y)"
         "(x=1, y=2)"  =>  "(tuple-p (= x 1) (= y 2))"
+        # `..` is an ordinary operator, not a syntactic one
+        "(.., x)"     =>  "(tuple-p (DotsIdentifier-2) x)"
+        "(..)"        =>  "(parens (DotsIdentifier-2))"
         # Named tuples with initial semicolon
         "(;)"         =>  "(tuple-p (parameters))"
         "(; a=1)"     =>  "(tuple-p (parameters (= a 1)))"
@@ -1252,6 +1380,15 @@ parsestmt_test_specs = [
     "x in'c'"   => "(call-i x in (char 'c'))"
     "1where'c'" => "(where 1 (char 'c'))"
     ":+'y'"     => "(juxtapose (call-post (quote-: +) ') (call-post y '))"
+    "\"s\"' * y"        => "(call-i (call-post (string \"s\") ') * y)"
+    "`s`' * y"          => "(call-i (call-post (cmdstring-r \"s\") ') * y)"
+    "x\"s\"' * y"       => "(call-i (call-post (macrocall @x_str (string-r \"s\")) ') * y)"
+    "x\"\"\"s\"\"\"'[1]" => "(ref (call-post (macrocall @x_str (string-s-r \"s\")) ') 1)"
+    "x```s```'.y"       => "(. (call-post (macrocall @x_cmd (cmdstring-s-r \"s\")) ') y)"
+    "var\"x\"' * y"     => "(call-i (call-post (var x) ') * y)"
+    "[x\"s\"' x\"t\"']" => "(hcat (call-post (macrocall @x_str (string-r \"s\")) ') (call-post (macrocall @x_str (string-r \"t\")) '))"
+    "\"\$(x\"s\"')\""   => "(string (parens (call-post (macrocall @x_str (string-r \"s\")) ')))"
+    "[\"s\" 'y']"       => "(hcat (string \"s\") (char 'y'))"
     # unary subtype ops and newlines
     "a +\n\n<:" => "(call-i a + <:)"
     "for\n\n<:" => "(for (iteration (in <: (error (error-t)))) (block (error)) (error-t))"
@@ -1341,6 +1478,7 @@ parsestmt_test_specs = [
     "(x for x = xs a)"      =>  "(parens (generator x (iteration (in x xs))) (error-t a))"
     "(x for x = xs a, b)"   =>  "(parens (generator x (iteration (in x xs))) (error-t a ✘ b))"
     "f(x for x = xs a)"     =>  "(call f (generator x (iteration (in x xs))) (error-t a))"
+    "f(x for x = xs, a, b)" =>  "(call f (generator x (iteration (in x xs) (in a (error b)))))"
 
     # typegroup as identifier on older versions
     ((v=v"1.12",), "typegroup = 3")  =>  "(= typegroup 3)"

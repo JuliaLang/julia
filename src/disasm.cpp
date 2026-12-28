@@ -60,6 +60,7 @@
 // for outputting disassembly
 #include <llvm/TargetParser/Triple.h>
 #include <llvm/AsmParser/Parser.h>
+#include <llvm/Analysis/RuntimeLibcallInfo.h>
 #include <llvm/Analysis/TargetTransformInfo.h>
 #include <llvm/BinaryFormat/COFF.h>
 #include <llvm/BinaryFormat/MachO.h>
@@ -147,6 +148,7 @@ public:
             verbosity = output_none;
         }
     }
+    bool isEnabled() const JL_NOTSAFEPOINT { return verbosity != output_none; }
 
     void emit_finish(raw_ostream &Out) JL_NOTSAFEPOINT;
     void emit_lineinfo(raw_ostream &Out, SmallVectorImpl<DILineInfo> &DI) JL_NOTSAFEPOINT;
@@ -368,7 +370,7 @@ public:
 void LineNumberAnnotatedWriter::emitFunctionAnnot(
       const Function *F, formatted_raw_ostream &Out)
 {
-    if (F->hasFnAttribute("julia.fsig")) {
+    if (LinePrinter.isEnabled() && F->hasFnAttribute("julia.fsig")) {
         auto sig = F->getFnAttribute("julia.fsig").getValueAsString();
         Out << "; Function Signature: " << sig << "\n";
     }
@@ -411,9 +413,9 @@ void LineNumberAnnotatedWriter::emitInstructionAnnot(
         do {
             DIvec.emplace_back();
             DILineInfo &DI = DIvec.back();
-            DIScope *scope = NewInstrLoc->getScope();
-            if (scope)
-                DI.FunctionName = scope->getName().str();
+            // lexical scopes have no name of their own
+            if (DILocalScope *scope = NewInstrLoc->getScope())
+                DI.FunctionName = scope->getSubprogram()->getName().str();
             DI.FileName = NewInstrLoc->getFilename().str();
             DI.Line = NewInstrLoc->getLine();
             NewInstrLoc = NewInstrLoc->getInlinedAt();
@@ -1166,6 +1168,7 @@ static void jl_dump_asm_internal(
 }
 
 /// addPassesToX helper drives creation and initialization of TargetPassConfig.
+/// Keep this in sync with the function of the same name in LLVM's CodeGenTargetMachineImpl.cpp.
 static MCContext *
 addPassesToGenerateCode(CodeGenTargetMachineImpl *TM, PassManagerBase &PM) {
     TargetPassConfig *PassConfig = TM->createPassConfig(PM);
@@ -1174,6 +1177,11 @@ addPassesToGenerateCode(CodeGenTargetMachineImpl *TM, PassManagerBase &PM) {
     MachineModuleInfoWrapperPass *MMIWP =
         new MachineModuleInfoWrapperPass(TM);
     PM.add(MMIWP);
+    // Without this, the passes below get an empty list of the library functions they can call.
+    const TargetOptions &Options = TM->Options;
+    PM.add(new RuntimeLibraryInfoWrapper(
+        TM->getTargetTriple(), Options.ExceptionModel, Options.FloatABIType,
+        Options.EABIVersion, Options.MCOptions.ABIName, Options.VecLib));
     if (PassConfig->addISelPasses())
         return NULL;
     PassConfig->addMachinePasses();
@@ -1258,6 +1266,12 @@ jl_value_t *jl_dump_function_asm_impl(jl_llvmf_dump_t* dump, char emit_mc, const
             // add a nounwind attribute to get rid of cfi instructions
             if (!raw)
                 f->addFnAttr(Attribute::NoUnwind);
+            // without debug records, the AsmPrinter has no DEBUG_VALUE comments to print
+            if (!emit_mc && StringRef("none") == debuginfo) {
+                for (BasicBlock &BB : *f)
+                    for (Instruction &I : BB)
+                        I.dropDbgRecords();
+            }
         });
         auto TMBase = jl_ExecutionEngine->cloneTargetMachine();
         CodeGenTargetMachineImpl *TM = static_cast<CodeGenTargetMachineImpl*>(TMBase.get());
@@ -1284,13 +1298,13 @@ jl_value_t *jl_dump_function_asm_impl(jl_llvmf_dump_t* dump, char emit_mc, const
             const MCAsmInfo &MAI = TM->getMCAsmInfo();
             const MCRegisterInfo &MRI = TM->getMCRegisterInfo();
             const MCInstrInfo &MII = *TM->getMCInstrInfo();
-            unsigned OutputAsmDialect = MAI.getAssemblerDialect();
+            // MAI refers to these options, and the AsmPrinter gets the dialect from there too
             if (!strcmp(asm_variant, "att"))
-                OutputAsmDialect = 0;
+                Options.OutputAsmVariant = 0;
             if (!strcmp(asm_variant, "intel"))
-                OutputAsmDialect = 1;
+                Options.OutputAsmVariant = 1;
             std::unique_ptr<MCInstPrinter> InstPrinter(TM->getTarget().createMCInstPrinter(
-                                                           jl_ExecutionEngine->getTargetTriple(), OutputAsmDialect, MAI, MII, MRI));
+                                                           jl_ExecutionEngine->getTargetTriple(), MAI.getOutputAssemblerDialect(), MAI, MII, MRI));
             std::unique_ptr<MCAsmBackend> MAB(TM->getTarget().createMCAsmBackend(
                 STI, MRI, Options));
             std::unique_ptr<MCCodeEmitter> MCE;

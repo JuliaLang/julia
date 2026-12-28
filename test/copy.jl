@@ -141,6 +141,24 @@ struct Nullable14027{T}
 end
 @test !deepcopy(Nullable14027{Array}()).hasvalue
 
+@testset "deepcopy of AtomicMemory" begin
+    v = [1]
+    mem = AtomicMemory{Any}(undef, 4)
+    @atomic mem[1] = v
+    @atomic mem[2] = v
+    @atomic mem[3] = mem
+    c = deepcopy(mem)
+    @test c[1] == v && c[1] !== v
+    @test c[2] === c[1]
+    @test c[3] === c
+    @test !isassigned(c, 4)
+    mem = AtomicMemory{NTuple{4,Int}}(undef, 1) # the element has a lock
+    @atomic mem[1] = (1, 2, 3, 4)
+    c = deepcopy(mem)
+    @test c == mem && c !== mem
+    @test_throws ErrorException("deepcopy of OncePerThread not supported") deepcopy(OncePerThread(() -> 1))
+end
+
 @testset "issue #15250" begin
     a1 = Core.svec(1, 2, 3, [])
     a2 = Core.svec(1, 2, 3)
@@ -283,11 +301,71 @@ end
     @inferred Base.deepcopy_internal(Mutable2(1), IdDict())
 end
 
+# records the indices of the elements that are read
+struct RecordingVector{T} <: AbstractVector{T}
+    data::Vector{T}
+    reads::Vector{Int}
+end
+RecordingVector(data::Vector) = RecordingVector(data, Int[])
+Base.size(a::RecordingVector) = size(a.data)
+Base.getindex(a::RecordingVector, i::Int) = (push!(a.reads, i); a.data[i])
+Base.setindex!(a::RecordingVector, x, i::Int) = (a.data[i] = x; a)
+Base.dataids(a::RecordingVector) = Base.dataids(a.data)
+Base.unaliascopy(a::RecordingVector) = RecordingVector(Vector(a))
+
 @testset "`copyto!`'s unaliasing" begin
     a = view([1:3;], :)
     @test copyto!(a, 2, a, 1, 2) == [1;1:2;]
     a = [1:3;]
     @test copyto!(a, 2:3, 1:1, a, 1:2, 1:1) == [1;1:2;]
+
+    # Only the region is read and copied (#50900)
+    @testset for (Rdest, Rsrc) in (((2,), (1, 5)),
+                                   ((CartesianIndices((2:6,)),), (CartesianIndices((1:5,)),)),
+                                   ((2:6, 1:1), (1:5, 1:1)))
+        copyregion!(a) = copyto!(a, Rdest..., a, Rsrc...)
+        allocated(a) = @allocated copyregion!(a)
+        for wrap in (identity, a -> view(a, :), RecordingVector)
+            a = wrap([1:100_000;])
+            @test copyregion!(a) === a
+            @test a[1:7] == [1; 1:5; 7]
+            allocated(a)
+            @test allocated(a) < 10_000
+        end
+        a = RecordingVector([1:10;])
+        copyregion!(a)
+        @test a.reads == 1:5
+        # elements outside of the region can be undefined
+        for wrap in (identity, a -> view(a, :))
+            a = Vector{Any}(undef, 10)
+            a[1:5] = 1:5
+            copyregion!(wrap(a))
+            @test a[1:6] == [1; 1:5]
+        end
+        # elements that refer to the memory of the array
+        a = reshape([1:10;], 1, 10)
+        copyregion!(eachcol(a))
+        @test vec(a) == [1; 1:5; 7:10]
+        # a union of bits types
+        a = Union{Int,Missing}[1, missing, 3:10...]
+        copyregion!(RecordingVector(a))
+        @test isequal(a, [1; 1; missing; 3:5; 7:10])
+    end
+    # matrices, with regions that overlap
+    @testset for wrap in (identity, a -> view(a, 1:4, [1:5;]),
+                          a -> PermutedDimsArray(permutedims(a), (2, 1)))
+        for T in (Int, String)
+            a = map(T === Int ? identity : string, reshape(1:20, 4, 5))
+            b = copy(a)
+            b[2:4, 2:3] = a[1:3, 1:2]
+            c = wrap(copy(a))
+            @test copyto!(c, 2:4, 2:3, c, 1:3, 1:2) == b
+            c = wrap(copy(a))
+            @test copyto!(c, CartesianIndices((2:4, 2:3)), c, CartesianIndices((1:3, 1:2))) == b
+            c = wrap(copy(a))
+            @test vec(copyto!(c, 3, c, 2, 9)) == [vec(a)[1:2]; vec(a)[2:10]; vec(a)[12:20]]
+        end
+    end
 end
 
 @testset "`deepcopy` a `GenericCondition`" begin

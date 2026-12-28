@@ -212,7 +212,9 @@ end
 
 function add_inference_proof!(edges::Vector{Any}, proof::LocalInferenceProof,
                               @nospecialize(paired_edge=nothing))
-    any(edge -> edge === proof, edges) || push!(edges, proof)
+    # Don't search `edges` for the proof, since that takes quadratic time in a function with
+    # many calls. `materialize_inference_edges` drops repeated proofs.
+    push!(edges, proof)
     return nothing
 end
 
@@ -689,22 +691,34 @@ getsplit_impl(info::InvokeCallInfo, idx::Int) = (@assert idx == 1; MethodLookupR
 getresult_impl(info::InvokeCallInfo, idx::Int) = (@assert idx == 1; info.result)
 getedge_impl(info::InvokeCallInfo, idx::Int) = (@assert idx == 1; info.edge)
 
+# What a call of an opaque closure has to check: the arguments and the return value against the
+# type of the closure. The body does not do that, and returns a value of type `body_rt`.
+struct OpaqueClosureTypecheck
+    octype::Any
+    body_rt::Any
+    OpaqueClosureTypecheck(@nospecialize(octype), @nospecialize(body_rt)) = new(octype, body_rt)
+end
+
 """
     info::OpaqueClosureCallInfo
 
 Represents a resolved call of opaque closure, carrying the `info.match::MethodMatch` of
 the method that has been processed.
 Optionally keeps a proof-carrying `info.result` with constant information.
+If `info.typecheck` is not `nothing`, the arguments or the return value may not have the types
+that the closure declares, so inlining has to insert these checks.
 """
 struct OpaqueClosureCallInfo <: CallInfo
     edge::Union{Nothing,CodeInstance}
     match::MethodMatch
     result::Union{Nothing,InferredCallResult}
     needs_mi_edge::Bool # targetless body-derived facts require an invalidation target
+    typecheck::Union{Nothing,OpaqueClosureTypecheck}
 end
 OpaqueClosureCallInfo(edge::Union{Nothing,CodeInstance}, match::MethodMatch,
-                      result::Union{Nothing,InferredCallResult}) =
-    OpaqueClosureCallInfo(edge, match, result, false)
+                      result::Union{Nothing,InferredCallResult}, needs_mi_edge::Bool=false) =
+    # Without the type of the closure, inlining leaves the call as it is.
+    OpaqueClosureCallInfo(edge, match, result, needs_mi_edge, OpaqueClosureTypecheck(Core.OpaqueClosure, Any))
 function add_edges_impl(edges::Vector{Any}, info::OpaqueClosureCallInfo)
     edge = info.edge
     if edge === nothing && (info.needs_mi_edge || info.result !== nothing)

@@ -29,6 +29,7 @@ FinalizerUse(idx::Int) = SSAUse(:finalizer, idx)
 This struct keeps track of all uses of some mutable struct allocated in the current function:
 - `du.uses::Vector{SSAUse}` are some "usages" (like `getfield`) of the struct
 - `du.defs::Vector{Int}` are all instances of `setfield!` on the struct
+
 The terminology refers to the uses/defs of the "slot bundle" that the mutable struct represents.
 
 `du.uses` tracks all instances of `getfield` and `isdefined` calls on the struct.
@@ -140,6 +141,11 @@ function has_safe_def(
     isempty(worklist) && return false
     while !isempty(worklist)
         pred = pop!(worklist)
+        # The virtual predecessor 0 of a catch block stands for the exceptions that lead there.
+        # The block of the `:enter` is a predecessor, too, and a field that is defined there is
+        # still defined after an exception. (The walk ends at the `new` before it gets to the
+        # predecessor 0 of the entry block.)
+        pred == 0 && continue
         # if this block has already been examined, bail out to avoid infinite cycles
         pred in seen && return false
         idx = last(ir.cfg.blocks[pred].stmts)
@@ -270,18 +276,22 @@ Starting at `val` walk use-def chains to get all the leaves feeding into this `v
 
 `predecessors(def, compact)` is a callback which should return the set of possible
 predecessors for a "phi-like" node (PhiNode or Core.ifelse) or `nothing` otherwise.
+
+Returns the leaves, the visited phi-like nodes, and whether an edge of a `PhiNode` was left out
+because its type does not intersect `typeconstraint`.
 """
 function walk_to_defs(compact::IncrementalCompact, @nospecialize(defssa), @nospecialize(typeconstraint), predecessors::Pre, 𝕃ₒ::AbstractLattice) where {Pre}
     visited_philikes = AnySSAValue[]
-    isa(defssa, AnySSAValue) || return Any[defssa], visited_philikes
+    isa(defssa, AnySSAValue) || return Any[defssa], visited_philikes, false
     def = compact[defssa][:stmt]
     if predecessors(def, compact) === nothing
-        return Any[defssa], visited_philikes
+        return Any[defssa], visited_philikes, false
     end
     visited_constraints = IdDict{AnySSAValue, Any}()
     worklist_defs = AnySSAValue[]
     worklist_constraints = Any[]
     leaves = Any[]
+    pruned_phi_edge = false
     push!(worklist_defs, defssa)
     push!(worklist_constraints, typeconstraint)
     while !isempty(worklist_defs)
@@ -303,7 +313,10 @@ function walk_to_defs(compact::IncrementalCompact, @nospecialize(defssa), @nospe
                     val = OldSSAValue(val.id)
                 end
                 edge_typ = argextype_widened(val, compact)
-                hasintersect(edge_typ, typeconstraint) || continue
+                if !hasintersect(edge_typ, typeconstraint)
+                    pruned_phi_edge |= isa(def, PhiNode)
+                    continue
+                end
                 push!(possible_predecessors, n)
             end
             for n in possible_predecessors
@@ -342,7 +355,7 @@ function walk_to_defs(compact::IncrementalCompact, @nospecialize(defssa), @nospe
             push!(leaves, defssa)
         end
     end
-    return leaves, visited_philikes
+    return leaves, visited_philikes, pruned_phi_edge
 end
 
 function record_immutable_preserve!(new_preserves::Vector{Any}, def::Expr, compact::IncrementalCompact)
@@ -367,8 +380,15 @@ function _already_inserted_ssa(compact::IncrementalCompact, processed_idx::Int,
     end
     id -= length(compact.ir.stmts)
     if id <= length(compact.ir.new_nodes)
-        return _already_inserted_ssa(compact, processed_idx, phi_arg,
-                                     OldSSAValue(compact.ir.new_nodes.info[id].pos))
+        perm, info = compact.perm, compact.ir.new_nodes.info
+        point = insertion_point(info[id])
+        # the nodes before `new_nodes_idx` in `perm` have been compacted or skipped
+        for i in compact.new_nodes_idx:length(perm)
+            next_point = insertion_point(info[perm[i]])
+            next_point == point || return next_point > point
+            perm[i] == id && return false
+        end
+        return true
     end
     id -= length(compact.ir.new_nodes)
     @assert id <= length(compact.pending_nodes)
@@ -402,6 +422,15 @@ end
 const LiftedLeaves = IdDict{Any, Union{Nothing,LiftedValue}}
 const LiftedDefs = IdDict{Any, Bool}
 
+# Whether it is known that a field of type `ftyp` is undefined if `new` has no value for it.
+# A field that is stored inline and contains no reference is always defined.
+function is_undef_if_uninitialized(@nospecialize ftyp)
+    has_free_typevars(ftyp) && return false
+    allocatedinline(ftyp) || return true
+    # `Union`s and `Type{Union{}}` can be inline too, but then contain no reference
+    return isa(ftyp, DataType) && !datatype_pointerfree(ftyp)
+end
+
 # try to compute lifted values that can replace `getfield(x, field)` call
 # where `x` is an immutable struct that are defined at any of `leaves`
 function lift_leaves(compact::IncrementalCompact, field::Int,
@@ -428,7 +457,7 @@ function lift_leaves(compact::IncrementalCompact, field::Int,
                         return nothing
                     end
                     ftyp = fieldtype(typ, field)
-                    if !isbitstype(ftyp)
+                    if is_undef_if_uninitialized(ftyp)
                         # On this branch, this will be a guaranteed UndefRefError.
                         # We use the regular undef mechanic to lift this to a boolean slot
                         maybe_undef = true
@@ -545,8 +574,9 @@ end
 """
     lift_comparison!(cmp, compact::IncrementalCompact, idx::Int, stmt::Expr, 𝕃ₒ::AbstractLattice)
 
-Replaces `cmp(φ(x, y)::Union{X,Y}, constant)` by `φ(cmp(x, constant), cmp(y, constant))`,
-where `cmp(x, constant)` and `cmp(y, constant)` can be replaced with constant `Bool`eans.
+Replace `cmp(φ(x, y)::Union{X,Y}, constant)` by `φ(cmp(x, constant), cmp(y, constant))`,
+where `cmp(x, constant)` and `cmp(y, constant)` can be replaced with constant `Bool`eans,
+or by `isa` tests of the elements if `cmp` is `isa` and `x` or `y` is a call of `tuple`.
 It helps codegen avoid generating expensive code for `cmp` with `Union` types.
 In particular, this is supposed to improve the performance of the iteration protocol:
 ```julia
@@ -624,6 +654,7 @@ function lift_comparison_leaves!(@specialize(tfunc),
 
     # check if we can evaluate the comparison for each one of the leaves
     lifted_leaves = nothing
+    tuple_leaves = nothing # leaves to compare by element: the leaf, the `tuple` call, the comparisons
     for i = 1:length(leaves)
         leaf = leaves[i]
         result = tfunc(𝕃ₒ, argextype(leaf, compact), cmp)
@@ -633,17 +664,85 @@ function lift_comparison_leaves!(@specialize(tfunc),
             end
             lifted_leaves[leaf] = LiftedValue(result.val)
         else
-            return # TODO In some cases it might be profitable to hoist the comparison here
+            # TODO In some cases it might be profitable to hoist other comparisons here
+            tfunc === isa_tfunc || return
+            # The replacement of a `Core.ifelse` is inserted after it, which goes wrong at the end of
+            # a dead block (#66046)
+            all(ssa::AnySSAValue->isa(compact[ssa][:stmt], PhiNode), visited_philikes) || return
+            split = split_tuple_isa(compact, leaf, cmp, 𝕃ₒ)
+            split === nothing && return
+            call, element_isas = split
+            if tuple_leaves === nothing
+                tuple_leaves = Tuple{Any,AnySSAValue,Vector{Expr}}[]
+            end
+            push!(tuple_leaves, (leaf, call, element_isas))
+        end
+    end
+    if tuple_leaves !== nothing
+        if lifted_leaves === nothing
+            lifted_leaves = LiftedLeaves()
+        end
+        for (leaf, call, element_isas) in tuple_leaves
+            haskey(lifted_leaves, leaf) && continue
+            result = nothing
+            for element_isa in element_isas
+                ssa = insert_node!(compact, call, NewInstruction(element_isa, Bool))
+                if result === nothing
+                    result = ssa
+                else
+                    and_expr = Expr(:call, GlobalRef(Core.Intrinsics, :and_int), result, ssa)
+                    result = insert_node!(compact, call, NewInstruction(and_expr, Bool))
+                end
+            end
+            lifted_leaves[leaf] = LiftedValue(result)
         end
     end
 
     (lifted_val, nest) = perform_lifting!(compact,
         visited_philikes, cmp, nothing, Bool, lifted_leaves::LiftedLeaves, val, nothing)
 
-    # In a loop, the comparison can be a value of the φ-node, so replace it last
-    finish_phi_nest!(compact, nest)
+    # By default, the lifted `PhiNode`s leave out the edges with a value that `typeconstraint` rules out.
+    # If irinterp then removes all other edges, the type becomes `Union{}`, and a `Core.ifelse` with such
+    # an argument is taken for unreachable, even if it selects the other one. So keep these edges if the
+    # nest has a `Core.ifelse`. Their value doesn't matter: the compared value has the type
+    # `typeconstraint` here, so it doesn't come from such an edge.
+    has_ifelse = any(ssa::AnySSAValue -> !isa(compact[ssa][:stmt], PhiNode), visited_philikes)
+    # The comparison itself can be one of the leaves, so keep it until all leaves are looked up
+    finish_phi_nest!(compact, nest, has_ifelse ? false : SKIP_TOKEN)
 
     compact[idx] = (lifted_val::LiftedValue).val
+end
+
+# If `leaf` is a call `tuple(x, y, ...)` and `cmp` the type `Tuple{X,Y,...}`, return the position
+# of the call and those of `isa(x, X)`, `isa(y, Y)`, ... that are not known to be `true`. They are
+# all `true` if and only if `isa(leaf, cmp)` is, but they do not need the tuple.
+function split_tuple_isa(compact::IncrementalCompact, @nospecialize(leaf), @nospecialize(cmp),
+                         𝕃ₒ::AbstractLattice)
+    isa(leaf, AnySSAValue) || return nothing
+    typ, isexact = instanceof_tfunc(cmp, true)
+    isexact && isa(typ, DataType) && typ.name === Tuple.name || return nothing
+    (isvatuple(typ) || has_free_typevars(typ)) && return nothing
+    def, leaf = walk_to_def(compact, leaf)
+    # `insert_node!` cannot insert before a statement that is itself new
+    isa(leaf, SSAValue) || (isa(leaf, OldSSAValue) && leaf.id <= length(compact.ir.stmts)) || return nothing
+    is_known_call(def, tuple, compact) || return nothing
+    args = (def::Expr).args
+    length(args) == 1 + length(typ.parameters) || return nothing
+    element_isas = Expr[]
+    for i = 1:length(typ.parameters)
+        elt, elt_typ = args[1 + i], typ.parameters[i]
+        # `(Int,)` is a `Tuple{DataType}` and not a `Tuple{Type{Int}}`, although `Int isa Type{Int}`
+        elt_typ === Any || isconcretetype(elt_typ) || !hasintersect(elt_typ, Type) || return nothing
+        if isa(leaf, OldSSAValue) && isa(elt, SSAValue)
+            elt = OldSSAValue(elt.id)
+        end
+        result = isa_tfunc(𝕃ₒ, argextype(elt, compact), Const(elt_typ))
+        result === Const(true) && continue
+        result === Bool || return nothing
+        push!(element_isas, Expr(:call, GlobalRef(Core, :isa), elt, elt_typ))
+    end
+    isempty(element_isas) && return nothing
+    return Pair{AnySSAValue,Vector{Expr}}(leaf, element_isas)
 end
 
 struct IfElseCall
@@ -705,7 +804,7 @@ struct PhiNest{C<:WalkerCallback}
     walker_callback::C
 end
 
-function finish_phi_nest!(compact::IncrementalCompact, nest::PhiNest)
+function finish_phi_nest!(compact::IncrementalCompact, nest::PhiNest, @nospecialize(skipped_value=SKIP_TOKEN))
     (;visited_philikes, lifted_philikes, lifted_leaves, reverse_mapping, walker_callback) = nest
     nphilikes = length(lifted_philikes)
     # Fix up arguments
@@ -722,6 +821,7 @@ function finish_phi_nest!(compact::IncrementalCompact, nest::PhiNest)
                 isassigned(old_node.values, i) || continue
                 val = lifted_value(compact, old_node_ssa, old_node.values[i],
                                    lifted_philikes, lifted_leaves, reverse_mapping, walker_callback)
+                val === SKIP_TOKEN && (val = skipped_value)
                 val !== SKIP_TOKEN && push!(new_node.edges, old_node.edges[i])
                 if val === UNDEF_TOKEN
                     resize!(new_node.values, length(new_node.values)+1)
@@ -944,7 +1044,7 @@ function lift_apply_args!(compact::IncrementalCompact, idx::Int, stmt::Expr)
             if svec_args === nothing
                 # Fallback path: generate getfield calls for tuple elements
                 tuple_length = length(arg_type.parameters)
-                if tuple_length > 0 && !isvarargtype(arg_type.parameters[tuple_length])
+                if tuple_length > 0 && !isvarargtype(arg_type.parameters[tuple_length]) && has_valid_elements(arg_type)
                     svec_args = Vector{Any}(undef, tuple_length + 1)
                     for j in 1:tuple_length
                         getfield_call = Expr(:call, GlobalRef(Core, :getfield), arg, j)
@@ -989,7 +1089,7 @@ function lift_svec_ref!(compact::IncrementalCompact, idx::Int, stmt::Expr)
             compact[idx] = def.args[valI+1]
         elseif is_known_call(def, Core._compute_sparams, compact)
             valI != 1 && return # TODO generalize this for more values of valI
-            res = _lift_svec_ref(def, compact)
+            res = _lift_svec_ref(def, compact, idx)
             res === nothing && return
             compact[idx] = res.val
         end
@@ -1121,7 +1221,7 @@ end
 # we want to do is clean this up when it got inserted by inlining,
 # which always targets simple `svec` call or `_compute_sparams`,
 # so this specialized lifting would be enough
-@inline function _lift_svec_ref(def::Expr, compact::IncrementalCompact)
+@inline function _lift_svec_ref(def::Expr, compact::IncrementalCompact, idx::Int)
     length(def.args) >= 3 || return nothing
     m = argextype(def.args[2], compact)
     isa(m, Const) || return nothing
@@ -1176,7 +1276,11 @@ end
     applyTvar = applyT.var
     applyTbody = applyT.body
 
-    arg = unwrap_unionall(arg)
+    in_bound = false # is `tvar` used in the bound of a parameter that is missing in `arg`?
+    while isa(arg, UnionAll)
+        in_bound |= has_typevar(arg.var.lb, tvar) || has_typevar(arg.var.ub, tvar)
+        arg = arg.body
+    end
     applyTbody = unwrap_unionall(applyTbody)
 
     (isa(arg, DataType) && isa(applyTbody, DataType)) || return nothing
@@ -1184,7 +1288,34 @@ end
     length(applyTbody.parameters) == length(arg.parameters) || return nothing
     for i = 1:length(applyTbody.parameters)
         if applyTbody.parameters[i] === applyTvar && arg.parameters[i] === tvar
-            return LiftedValue(argdef.args[3])
+            val = argdef.args[3]
+            # A value that is not a type is the same object in the new type.
+            hasintersect(widenconst(argextype(val, compact)), Type) || return LiftedValue(val)
+            # The parameter of the new type can be a type that is equal to `val`, but not the
+            # same object, so read it from the new type. `tvar` can have the value of yet
+            # another equal object if it has a lower bound, or is used in another parameter or
+            # in the bound of a missing one.
+            (tvar.lb === Union{} && !in_bound) || return nothing
+            ps = arg.parameters
+            any(j::Int -> j != i && has_typevar(ps[j], tvar), 1:length(ps)) && return nothing
+            # In the wrapper of a type, each missing parameter is itself a parameter of the body,
+            # so the result still has a `UnionAll` for it. Other types can lose one:
+            # `(Tuple{S, Union{S, B}} where B) where S` applied to `Any` is a `DataType`.
+            body = applyT.body
+            isa(body, DataType) || applyT === applyTbody.name.wrapper || return nothing
+            function read_field(x, @nospecialize(T), f::Symbol, @nospecialize(fT))
+                x = insert_node!(compact, SSAValue(idx),
+                    removable_if_unused(NewInstruction(PiNode(x, T), T)))
+                return insert_node!(compact, SSAValue(idx), removable_if_unused(NewInstruction(
+                    Expr(:call, GlobalRef(Core, :getfield), x, QuoteNode(f)), fT)))
+            end
+            newT = rarg
+            while isa(body, UnionAll)
+                newT = read_field(newT, UnionAll, :body, Any)
+                body = body.body
+            end
+            params = read_field(newT, DataType, :parameters, SimpleVector)
+            return LiftedValue(Expr(:call, GlobalRef(Core, :_svec_ref), params, i))
         end
     end
     return nothing
@@ -1394,8 +1525,9 @@ function sroa_pass!(ir::IRCode, inlining::Union{Nothing,InliningState}=nothing)
             end
         elseif f === getfield
             3 <= length(stmt.args) <= 5 || continue
-            if length(stmt.args) == 5
-                field_ordering = argextype(stmt.args[5], compact)
+            if length(stmt.args) == 5 # both an ordering and a `boundscheck`
+                field_ordering = argextype(stmt.args[4], compact)
+                widenconst(argextype(stmt.args[5], compact)) === Bool || continue
             elseif length(stmt.args) == 4
                 field_ordering = argextype(stmt.args[4], compact)
                 widenconst(field_ordering) === Bool && (field_ordering = :unspecified)
@@ -1405,7 +1537,6 @@ function sroa_pass!(ir::IRCode, inlining::Union{Nothing,InliningState}=nothing)
             is_isdefined = true
             if length(stmt.args) == 4
                 field_ordering = argextype(stmt.args[4], compact)
-                widenconst(field_ordering) === Bool && (field_ordering = :unspecified)
             end
         elseif f === Core.finalizer
             3 <= length(stmt.args) <= 5 || continue
@@ -1551,12 +1682,18 @@ function sroa_pass!(ir::IRCode, inlining::Union{Nothing,InliningState}=nothing)
         field = try_compute_fieldidx_stmt(compact, stmt, struct_typ)
         field === nothing && continue
 
-        leaves, visited_philikes = collect_leaves(compact, val, struct_typ, 𝕃ₒ, phi_or_ifelse_predecessors)
+        leaves, visited_philikes, pruned_phi_edge = collect_leaves(compact, val, struct_typ, 𝕃ₒ, phi_or_ifelse_predecessors)
         isempty(leaves) && continue
 
         lifted_result = lift_leaves(compact, field, leaves, 𝕃ₒ)
         lifted_result === nothing && continue
         lifted_leaves, any_undef = lifted_result
+        if (any_undef || pruned_phi_edge) &&
+           any(ssa::AnySSAValue -> !isa(compact[ssa][:stmt], PhiNode), visited_philikes)
+            # A `PhiNode` can lack a value for an edge, but an argument of `Core.ifelse` needs one:
+            # codegen may read the type tag of both arguments, whichever is selected
+            continue
+        end
 
         result_t = Union{}
         for v in values(lifted_leaves)
@@ -1629,28 +1766,19 @@ function sroa_pass!(ir::IRCode, inlining::Union{Nothing,InliningState}=nothing)
         should_delete_node && delete_inst_here!(compact)
     end
 
-    non_dce_finish!(compact)
+    ir = finish(compact)
     if defuses !== nothing
         # now go through analyzed mutable structs and see which ones we can eliminate
-        # NOTE copy the use count here, because `simple_dce!` may modify it and we need it
-        # consistent with the state of the IR here (after tracking `PhiNode` arguments,
-        # but before the DCE) for our predicate within `sroa_mutables!`, but we also
-        # try an extra effort using a callback so that reference counts are updated
-        used_ssas = copy(compact.used_ssas)
-        simple_dce!(compact) do x::SSAValue
-            used_ssas[x.id] -= 1
-        end
-        ir = complete(compact)
-        # remove any use that has been optimized away by the DCE
-        for (_, defuse) in values(defuses)
+        # NOTE `compact.used_ssas` doesn't include the uses that the DCE in `finish` has
+        # optimized away, so remove any such use, definition and intermediary here as well
+        for (intermediaries, defuse) in values(defuses)
             filter!(x -> ir[SSAValue(x.idx)][:stmt] !== nothing, defuse.uses)
+            filter!(x -> ir[SSAValue(x)][:stmt] !== nothing, defuse.defs)
+            filter!(x -> ir[SSAValue(x)][:stmt] !== nothing, intermediaries)
         end
-        sroa_mutables!(ir, defuses, used_ssas, lazydomtree, inlining)
-        return ir
-    else
-        simple_dce!(compact)
-        return complete(compact)
+        sroa_mutables!(ir, defuses, compact.used_ssas, lazydomtree, inlining)
     end
+    return ir
 end
 
 # NOTE we resolve the inlining source here as we don't want to serialize `Core.Compiler`
@@ -1677,15 +1805,17 @@ function try_inline_finalizer!(ir::IRCode, argexprs::Vector{Any}, idx::Int,
     src_inlining_policy(inlining.interp, mi, src, info, IR_FLAG_NULL) || return false
     src, spec_info, di = retrieve_ir_for_inlining(code, src)
 
-    # For now: Require finalizer to only have one basic block
+    # For now: Require finalizer to only have one basic block, which continues the current one
     length(src.cfg.blocks) == 1 || return false
+    needs_split_before(src) && return false
 
     # Ok, we're committed to inlining the finalizer
     add_inlining_edge!(et, code)
 
     # TODO: Should there be a special line number node for inlined finalizers?
     inline_at = ir[SSAValue(idx)][:line]
-    ssa_substitute = ir_prepare_inlining!(InsertBefore(ir, SSAValue(idx)), ir, src, spec_info, di, mi, inline_at, argexprs)
+    insert_node! = attach_after ? InsertAfter(ir, SSAValue(idx)) : InsertBefore(ir, SSAValue(idx))
+    ssa_substitute = ir_prepare_inlining!(insert_node!, ir, src, spec_info, di, mi, inline_at, argexprs)
 
     # TODO: Use the actual inliner here rather than open coding this special purpose inliner.
     ssa_rename = Vector{Any}(undef, length(src.stmts))
@@ -1696,10 +1826,9 @@ function try_inline_finalizer!(ir::IRCode, argexprs::Vector{Any}, idx::Int,
         stmt′ = ssamap(stmt′) do ssa::SSAValue
             ssa_rename[ssa.id]
         end
-        stmt′ = ssa_substitute_op!(InsertBefore(ir, SSAValue(idx)), inst, stmt′, ssa_substitute)
-        ssa_rename[idx′] = insert_node!(ir, idx,
-            NewInstruction(inst; stmt=stmt′, line=(ssa_substitute.inlined_at[1], ssa_substitute.inlined_at[2], Int32(idx′))),
-            attach_after)
+        stmt′ = ssa_substitute_op!(insert_node!, inst, stmt′, ssa_substitute)
+        ssa_rename[idx′] = insert_node!(
+            NewInstruction(inst; stmt=stmt′, line=(ssa_substitute.inlined_at[1], ssa_substitute.inlined_at[2], Int32(idx′))))
     end
 
     return true
@@ -1707,22 +1836,17 @@ end
 
 is_nothrow(ir::IRCode, ssa::SSAValue) = has_flag(ir[ssa], IR_FLAG_NOTHROW)
 
+# The blocks that can run after `from_bb` before `to_bb` is reached (again). This does not
+# include `to_bb`, and `from_bb` only if it can be reached again.
 function reachable_blocks(cfg::CFG, from_bb::Int, to_bb::Int)
     worklist = Int[from_bb]
-    visited = BitSet(from_bb)
-    if to_bb == from_bb
-        return visited
-    else
-        push!(visited, to_bb)
-    end
-    function visit!(bb::Int)
-        if bb ∉ visited
-            push!(visited, bb)
-            push!(worklist, bb)
-        end
-    end
+    visited = BitSet()
     while !isempty(worklist)
-        foreach(visit!, cfg.blocks[pop!(worklist)].succs)
+        for succ in cfg.blocks[pop!(worklist)].succs
+            (succ == to_bb || succ in visited) && continue
+            push!(visited, succ)
+            push!(worklist, succ)
+        end
     end
     return visited
 end
@@ -1732,28 +1856,104 @@ function _update_finalizer_insert!(ir::IRCode, lazypostdomtree::LazyPostDomtree,
                                    insert_idx::Union{Int,Nothing}, x::Union{Int,SSAUse})
     defuse_idx = x isa SSAUse ? x.idx : x
     defuse_idx == finalizer_idx && return insert_bb, insert_idx
+    if defuse_idx > length(ir.stmts)
+        # A statement that is still to be inserted, e.g. a use in another inlined finalizer, has
+        # a larger number than all others. So compare the position where it will be.
+        defuse_idx = ir.new_nodes.info[defuse_idx - length(ir.stmts)].pos
+    end
     defuse_bb = block_for_inst(ir, defuse_idx)
     new_insert_bb = nearest_common_dominator(get!(lazypostdomtree),
         insert_bb, defuse_bb)
-    if new_insert_bb == insert_bb && insert_idx !== nothing
-        insert_idx = max(insert_idx::Int, defuse_idx)
-    elseif new_insert_bb == defuse_bb
-        insert_idx = defuse_idx
-    else
-        insert_idx = nothing
+    if new_insert_bb != insert_bb
+        insert_idx = nothing # none of the previous uses is in the new block
+    end
+    if new_insert_bb == defuse_bb
+        insert_idx = insert_idx === nothing ? defuse_idx : max(insert_idx::Int, defuse_idx)
     end
     insert_bb = new_insert_bb
     return insert_bb, insert_idx
 end
 
+# An object is preserved from a `gc_preserve_begin` to its `gc_preserve_end`. But a path that leaves
+# `GC.@preserve` early, e.g. by `return` or `break`, has no `gc_preserve_end`, and nothing shows
+# where it leaves. So the object counts as used until that path gets to a block that the
+# `gc_preserve_begin` doesn't dominate (codegen doesn't preserve the object there either), or else
+# until the function exits. Add the end of the last block before that to `uses`. A block that can
+# also be reached from the `gc_preserve_end` isn't known to be outside, since a `@goto` can jump
+# back into the `GC.@preserve`.
+# Returns `false` if there is no way out of the `GC.@preserve`.
+function add_preserve_exits!(ir::IRCode, domtree::DomTree, uses::Vector{SSAUse}, begin_idx::Int)
+    begin_bb = block_for_inst(ir, begin_idx)
+    visited = BitSet() # including the blocks with a `gc_preserve_end`, where the search ends
+    for use in uses
+        stmt = ir[SSAValue(use.idx)][:stmt]
+        if isexpr(stmt, :gc_preserve_end) && stmt.args[1] === SSAValue(begin_idx)
+            push!(visited, block_for_inst(ir, use.idx))
+        end
+    end
+    begin_bb in visited && return true
+    has_exit = !isempty(visited)
+    worklist = Int[begin_bb]
+    while !isempty(worklist)
+        bb = ir.cfg.blocks[pop!(worklist)]
+        if isempty(bb.succs)
+            push!(uses, PreserveUse(last(bb.stmts)))
+            has_exit = true
+        end
+        for succ in bb.succs
+            if !dominates(domtree, begin_bb, succ)
+                push!(uses, PreserveUse(last(bb.stmts)))
+                has_exit = true
+            elseif !(succ in visited)
+                push!(visited, succ)
+                push!(worklist, succ)
+            end
+        end
+    end
+    return has_exit
+end
+
+# Whether something may hold the object allocated by `alloc_idx` that is not always allocated after
+# it. In a loop, this can still hold the object of an earlier iteration, and keep it alive with
+# `GC.@preserve`, when `alloc_idx` has already allocated the next one.
+function is_held_by_older(ir::IRCode, domtree::DomTree, estate::EscapeAnalysis.EscapeState, alloc_idx::Int)
+    alloc_bb = block_for_inst(ir, alloc_idx)
+    liveness = estate[SSAValue(alloc_idx)].Liveness
+    # An object is live wherever something is that holds it, so look at all operands there
+    for idx in liveness
+        stmt = ir[SSAValue(idx)][:stmt]
+        isexpr(stmt, :gc_preserve_end) && (stmt = ir[stmt.args[1]::SSAValue][:stmt])
+        for ur in userefs(stmt)
+            val = ur[]
+            isa(val, SSAValue) && val.id != alloc_idx || continue
+            def = ir[val]
+            # This can't hold an object, e.g. a `String`. Its `Liveness` is not recorded.
+            is_identity_free_argtype(def[:type]) && continue
+            estate[val].Liveness ⊆ liveness || continue
+            isnew = isexpr(def[:stmt], :new) || is_known_call(def[:stmt], tuple, ir)
+            isnew && alloc_idx < val.id <= length(ir.stmts) &&
+                dominates(domtree, alloc_bb, block_for_inst(ir, val.id)) && continue
+            return true
+        end
+    end
+    return false
+end
+
 function try_resolve_finalizer!(ir::IRCode, alloc_idx::Int, finalizer_idx::Int, defuse::SSADefUse,
         inlining::InliningState, lazydomtree::LazyDomtree,
-        lazypostdomtree::LazyPostDomtree, @nospecialize(info::CallInfo))
+        lazypostdomtree::LazyPostDomtree, @nospecialize(info::CallInfo), has_older_holder::Bool)
     # For now, require that:
     # 1. The allocation dominates the finalizer registration
     # 2. The insertion block for the finalizer is the post-dominator of all
     #    uses (including the finalizer registration).
-    # 3. The path from the finalizer registration to the finalizer inlining
+    # 3. The insertion block is reached at most once for each registration, also
+    #    if there are loops, and the object is not used after that. So the
+    #    registration dominates the insertion block, is not reached again before
+    #    it, and there is a new allocation before the insertion block or a use
+    #    is reached again. If something older may hold the object, there is no
+    #    new allocation after the insertion block. (If a loop before the
+    #    insertion block never ends, the finalizer doesn't run.)
+    # 4. The path from the finalizer registration to the finalizer inlining
     #    location is nothrow
     #
     # TODO: We could relax the check 2, by inlining the finalizer multiple times.
@@ -1765,6 +1965,11 @@ function try_resolve_finalizer!(ir::IRCode, alloc_idx::Int, finalizer_idx::Int, 
     dominates(domtree, alloc_bb, finalizer_bb) || return nothing
 
     # Check #2: The insertion block for the finalizer is the post-dominator of all uses
+    for i = 1:length(defuse.uses)
+        idx = defuse.uses[i].idx
+        isexpr(ir[SSAValue(idx)][:stmt], :gc_preserve_begin) || continue
+        add_preserve_exits!(ir, domtree, defuse.uses, idx) || return nothing
+    end
     insert_bb::Int = finalizer_bb
     insert_idx::Union{Int,Nothing} = finalizer_idx
     for x in defuse.uses
@@ -1775,12 +1980,44 @@ function try_resolve_finalizer!(ir::IRCode, alloc_idx::Int, finalizer_idx::Int, 
     end
     insert_bb != 0 || return nothing # verify post-dominator of all uses exists
 
-    if !OptimizationParams(inlining.interp).assume_fatal_throw
-        # Collect all reachable blocks between the finalizer registration and the
-        # insertion point
-        blocks = reachable_blocks(ir.cfg, finalizer_bb, insert_bb)
+    # Check #3: The finalizer runs at most once for each registration, after all uses
+    dominates(domtree, finalizer_bb, insert_bb) || return nothing
+    # Collect all reachable blocks between the finalizer registration and the
+    # insertion point
+    blocks = finalizer_bb == insert_bb ? BitSet() : reachable_blocks(ir.cfg, finalizer_bb, insert_bb)
+    finalizer_bb in blocks && return nothing
+    # Collect all blocks that are reachable after the insertion point, with the same object
+    after_blocks = reachable_blocks(ir.cfg, insert_bb, alloc_bb)
+    # An exception can also lead from the middle of a `try` block to its `catch` block. The CFG
+    # only has an edge from the `EnterNode`, so look at the `try` blocks around `insert_bb`.
+    handler_info = compute_trycatch(ir)
+    handler = gethandler(handler_info, first(ir.cfg.blocks[insert_bb].stmts))
+    while handler !== nothing
+        enter_idx = get_enter_idx(handler)
+        catch_dest = (ir[SSAValue(enter_idx)][:stmt]::EnterNode).catch_dest
+        if catch_dest ∉ (0, alloc_bb)
+            push!(after_blocks, catch_dest)
+            union!(after_blocks, reachable_blocks(ir.cfg, catch_dest, alloc_bb))
+        end
+        handler = gethandler(handler_info, enter_idx)
+    end
+    insert_bb in after_blocks && return nothing
+    for x in defuse.uses
+        block_for_inst(ir, x.idx) in after_blocks && return nothing
+    end
+    for x in defuse.defs
+        block_for_inst(ir, x) in after_blocks && return nothing
+    end
+    if has_older_holder
+        # The new allocation doesn't end the uses of an object that is still held
+        for pred in ir.cfg.blocks[alloc_bb].preds
+            (pred == insert_bb || pred in after_blocks) && return nothing
+        end
+    end
 
-        # Check #3
+    if !OptimizationParams(inlining.interp).assume_fatal_throw
+        # Check #4
+        push!(blocks, finalizer_bb, insert_bb)
         function check_range_nothrow(s::Int, e::Int)
             return all(s:e) do sidx::Int
                 sidx == finalizer_idx && return true
@@ -1804,8 +2041,19 @@ function try_resolve_finalizer!(ir::IRCode, alloc_idx::Int, finalizer_idx::Int, 
 
     # Ok, legality check complete. Figure out the exact statement where we're
     # going to inline the finalizer.
-    loc = insert_idx === nothing ? first(ir.cfg.blocks[insert_bb].stmts) : insert_idx::Int
-    attach_after = insert_idx !== nothing
+    attach_after = true
+    if insert_idx === nothing
+        # Insert at the start of the block, but after its φ-nodes
+        for idx in ir.cfg.blocks[insert_bb].stmts
+            insert_idx = idx
+            stmt = ir[SSAValue(idx)][:stmt]
+            attach_after = stmt === nothing || isa(stmt, Union{PhiNode, PhiCNode})
+            attach_after || break
+        end
+    end
+    loc = insert_idx::Int
+    # a terminator has to stay last in its block
+    isterminator(ir[SSAValue(loc)][:stmt]) && (attach_after = false)
 
     finalizer_stmt = ir[SSAValue(finalizer_idx)][:stmt]::Expr
     argexprs = Any[finalizer_stmt.args[2], finalizer_stmt.args[3]]
@@ -1832,9 +2080,27 @@ function try_resolve_finalizer!(ir::IRCode, alloc_idx::Int, finalizer_idx::Int, 
     return nothing
 end
 
+# Is a field stored to in the body of a `try` into whose handler it is live? Then an exception
+# carries the stored value to the handler, but no edge of the CFG does, so no φ node can.
+# (An `isdefined` does not make the field live here: it is only folded if the field is defined at
+# the `:enter`, see `has_safe_def`, and then the field stays defined.)
+function stored_for_handler(ir::IRCode, handler_info::Union{Nothing,HandlerInfo{SimpleHandler}}, fielduse::SSADefUse, live_in_bbs::Vector{Int})
+    for def in fielduse.defs
+        while true
+            handler = gethandler(handler_info, def)
+            handler === nothing && break
+            def = get_enter_idx(handler)
+            (ir[SSAValue(def)][:stmt]::EnterNode).catch_dest in live_in_bbs && return true
+        end
+    end
+    return false
+end
+
 function sroa_mutables!(ir::IRCode, defuses::IdDict{Int,Tuple{SPCSet,SSADefUse}}, used_ssas::Vector{Int}, lazydomtree::LazyDomtree, inlining::Union{Nothing,InliningState})
     𝕃ₒ = inlining === nothing ? SimpleInferenceLattice.instance : optimizer_lattice(inlining.interp)
     lazypostdomtree = LazyPostDomtree(ir)
+    finalizers = Tuple{Int,Int,SSADefUse,Bool}[]
+    handler_info = nothing # computed when a field that is stored to is live into a catch block
     function find_finalizer_useidx(defuse::SSADefUse)
         finalizer_useidx = nothing
         for (useidx, use) in enumerate(defuse.uses)
@@ -1869,39 +2135,17 @@ function sroa_mutables!(ir::IRCode, defuses::IdDict{Int,Tuple{SPCSet,SSADefUse}}
         end
         nuses_total = used_ssas[defidx] + nuses - length(intermediaries)
         all_eliminated = all_forwarded = true
-        if nleaves ≠ nuses_total
-            finalizer_useidx = find_finalizer_useidx(defuse)
-            if finalizer_useidx isa Int
-                nargs = length(ir.argtypes) # COMBAK this might need to be `Int(opt.src.nargs)`
-                estate = EscapeAnalysis.analyze_escapes(ir, nargs, 𝕃ₒ, get_escape_cache(inlining.interp))
-                # disable finalizer inlining when this allocation is aliased to somewhere,
-                # mostly likely to edges of `PhiNode`
-                hasaliases = EscapeAnalysis.getaliases(SSAValue(defidx), estate) !== nothing
-                einfo = estate[SSAValue(defidx)]
-                if !hasaliases && EscapeAnalysis.has_no_escape(einfo)
-                    already = BitSet(use.idx for use in defuse.uses)
-                    for idx = einfo.Liveness
-                        if idx ∉ already
-                            push!(defuse.uses, SSAUse(:EALiveness, idx))
-                        end
-                    end
-                    finalizer_idx = defuse.uses[finalizer_useidx].idx
-                    try_resolve_finalizer!(ir, defidx, finalizer_idx, defuse, inlining::InliningState,
-                        lazydomtree, lazypostdomtree, ir[SSAValue(finalizer_idx)][:info])
-                end
-            end
+        finalizer_useidx = find_finalizer_useidx(defuse)
+        if finalizer_useidx isa Int
+            finalizer_idx = defuse.uses[finalizer_useidx].idx
+            push!(finalizers, (defidx, finalizer_idx, defuse, nleaves ≠ nuses_total))
+        end
+        nleaves ≠ nuses_total && continue
+        if finalizer_useidx isa Int
+            deleteat!(defuse.uses, finalizer_useidx)
+            all_eliminated = all_forwarded = false # can't eliminate `setfield!` calls safely
+        elseif !finalizer_useidx
             continue
-        else
-            finalizer_useidx = find_finalizer_useidx(defuse)
-            if finalizer_useidx isa Int
-                finalizer_idx = defuse.uses[finalizer_useidx].idx
-                try_resolve_finalizer!(ir, defidx, finalizer_idx, defuse, inlining::InliningState,
-                    lazydomtree, lazypostdomtree, ir[SSAValue(finalizer_idx)][:info])
-                deleteat!(defuse.uses, finalizer_useidx)
-                all_eliminated = all_forwarded = false # can't eliminate `setfield!` calls safely
-            elseif !finalizer_useidx
-                continue
-            end
         end
         # Partition defuses by field
         fielddefuse = SSADefUse[SSADefUse() for _ = 1:fieldcount(typ)]
@@ -1943,6 +2187,11 @@ function sroa_mutables!(ir::IRCode, defuses::IdDict{Int,Tuple{SPCSet,SSADefUse}}
             isempty(du.uses) && continue
             push!(du.defs, defidx)
             ldu = compute_live_ins(ir.cfg, du)
+            # is the field stored to, and live into a catch block (virtual predecessor 0)?
+            if length(du.defs) > 1 && any(bb::Int -> 0 in ir.cfg.blocks[bb].preds, ldu.live_in_bbs)
+                handler_info === nothing && (handler_info = compute_trycatch(ir))
+                stored_for_handler(ir, handler_info, du, ldu.live_in_bbs) && @goto skip
+            end
             if isempty(ldu.live_in_bbs)
                 phiblocks = Int[]
             else
@@ -2020,15 +2269,12 @@ function sroa_mutables!(ir::IRCode, defuses::IdDict{Int,Tuple{SPCSet,SSADefUse}}
                 end
                 for b in phiblocks
                     n = ir[phinodes[b]][:stmt]::PhiNode
-                    result_t = Bottom
                     for p in ir.cfg.blocks[b].preds
                         push!(n.edges, p)
-                        v = compute_value_for_block(ir, domtree, allblocks, du, phinodes, fidx, p)
-                        push!(n.values, v)
-                        result_t = tmerge(𝕃ₒ, result_t, argextype(v, ir))
+                        push!(n.values, compute_value_for_block(ir, domtree, allblocks, du, phinodes, fidx, p))
                     end
-                    ir[phinodes[b]][:type] = result_t
                 end
+                type_inserted_phis!(ir, sort!(phiblocks), phinodes, 𝕃ₒ)
                 # keep the types inference narrowed the reads to, which we can check
                 # only now that the types of the inserted phis are known
                 for use in du.uses
@@ -2049,8 +2295,10 @@ function sroa_mutables!(ir::IRCode, defuses::IdDict{Int,Tuple{SPCSet,SSADefUse}}
                 # verify this statement won't throw, otherwise it can't be eliminated safely
                 setfield_ssa = SSAValue(didx)
                 if is_nothrow(ir, setfield_ssa)
-                    # `setfield!` returns the stored value, which may still be used
-                    ir[setfield_ssa][:stmt] = val_for_def_expr(ir, didx, fidx)
+                    # `setfield!` returns the stored value, which may still be used. If not, don't
+                    # leave a copy: if the value is an object with a finalizer, the copy would
+                    # count as an alias, and the finalizer would not be inlined below.
+                    ir[setfield_ssa][:stmt] = used_ssas[didx] == 0 ? nothing : val_for_def_expr(ir, didx, fidx)
                 else
                     # We can't eliminate this statement, because it might still
                     # throw an error, but we can mark it as effect-free since we
@@ -2076,6 +2324,52 @@ function sroa_mutables!(ir::IRCode, defuses::IdDict{Int,Tuple{SPCSet,SSADefUse}}
 
         @label skip
     end
+    # Insert the finalizers only now, because they have to come after the φ-nodes inserted above
+    for (defidx, finalizer_idx, defuse, has_other_uses) in finalizers
+        has_older_holder = false
+        if has_other_uses
+            nargs = length(ir.argtypes) # COMBAK this might need to be `Int(opt.src.nargs)`
+            estate = EscapeAnalysis.analyze_escapes(ir, nargs, 𝕃ₒ, get_escape_cache(inlining.interp))
+            # disable finalizer inlining when this allocation is aliased to somewhere,
+            # mostly likely to edges of `PhiNode`
+            hasaliases = EscapeAnalysis.getaliases(SSAValue(defidx), estate) !== nothing
+            einfo = estate[SSAValue(defidx)]
+            (!hasaliases && EscapeAnalysis.has_no_escape(einfo)) || continue
+            has_older_holder = is_held_by_older(ir, get!(lazydomtree), estate, defidx)
+            already = BitSet(use.idx for use in defuse.uses)
+            for idx = einfo.Liveness
+                if idx ∉ already
+                    push!(defuse.uses, SSAUse(:EALiveness, idx))
+                end
+            end
+        end
+        try_resolve_finalizer!(ir, defidx, finalizer_idx, defuse, inlining::InliningState,
+            lazydomtree, lazypostdomtree, ir[SSAValue(finalizer_idx)][:info], has_older_holder)
+    end
+end
+
+# Set the types of the φ-nodes that `sroa_mutables!` inserted for a field, once all of them have
+# their values. They can use each other, and do so in a cycle if there is a loop. So start at
+# `Union{}` and merge the types of the values until nothing changes. If `phiblocks` is sorted,
+# this takes few rounds, because a φ-node mostly uses those of earlier blocks.
+function type_inserted_phis!(ir::IRCode, phiblocks::Vector{Int}, phinodes::IdDict{Int,SSAValue}, 𝕃ₒ::AbstractLattice)
+    for b in phiblocks
+        ir[phinodes[b]][:type] = Bottom
+    end
+    changed = true
+    while changed
+        changed = false
+        for b in phiblocks
+            inst = ir[phinodes[b]]
+            for v in (inst[:stmt]::PhiNode).values
+                val_t = argextype(v, ir)
+                ⊑(𝕃ₒ, val_t, inst[:type]) && continue
+                inst[:type] = tmerge(𝕃ₒ, inst[:type], val_t)
+                changed = true
+            end
+        end
+    end
+    return nothing
 end
 
 function form_new_preserves(origex::Expr, intermediaries::Union{Vector{Int},SPCSet}, new_preserves::Vector{Any})
@@ -2101,7 +2395,7 @@ end
 """
     canonicalize_typeassert!(compact::IncrementalCompact, idx::Int, stmt::Expr)
 
-Canonicalizes `X = typeassert(Y, T)::S` into `typeassert(Y, T); X = π(Y, S)`
+Canonicalize `X = typeassert(Y, T)::S` into `typeassert(Y, T); X = π(Y, S)`
 so that subsequent analysis only has to deal with the latter form.
 
 N.B. Inference may have a more precise type for `S`, than just `T`, but from here on out,
@@ -2248,6 +2542,10 @@ function adce_pass!(ir::IRCode, inlining::Union{Nothing,InliningState}=nothing)
         end
     end
     non_dce_finish!(compact)
+    # Folding a branch can delete a block that was compacted already
+    is_phi(idx::Int) = isa(compact.result[idx][:stmt], PhiNode)
+    filter!(is_phi, all_phis)
+    filter!(unionphi::Pair{Int,Any} -> is_phi(unionphi[1]), unionphis)
     for phi in all_phis
         inst = compact.result[phi]
         for ur in userefs(inst[:stmt]::PhiNode)
@@ -2478,6 +2776,34 @@ end
 
 function cfg_simplify!(ir::IRCode)
     bbs = ir.cfg.blocks
+
+    # Find the reachable blocks, the others are dropped. The numbering below doesn't sort the
+    # blocks, so each one already has to come after the blocks that dominate it. Folding a branch
+    # can break that. The first block out of order then has no edge from an earlier reachable
+    # one: the later block that dominates it would dominate that one, too, and put it out of
+    # order already.
+    reachable = BitSet(1)
+    check_order = false
+    for bb in 1:length(bbs)
+        bb in reachable || continue
+        for succ in bbs[bb].succs
+            check_order |= succ < bb && succ ∉ reachable
+            push!(reachable, succ)
+        end
+    end
+    if check_order
+        domtree = construct_domtree(ir)
+        if any(bb::Int -> domtree.idoms_bb[bb] > bb, 1:length(bbs))
+            ir = domsort_ssa!(ir, domtree)
+            bbs = ir.cfg.blocks
+            reachable = BitSet(1:length(bbs))
+        else
+            for bb in 1:length(bbs)
+                bb_unreachable(domtree, bb) || push!(reachable, bb)
+            end
+        end
+    end
+
     merge_into = zeros(Int, length(bbs))
     merged_succ = zeros(Int, length(bbs))
     dropped_bbs = Vector{Int}() # sorted
@@ -2494,9 +2820,9 @@ function cfg_simplify!(ir::IRCode)
                 if !isa(terminator, GotoNode) && isterminator(terminator)
                     continue
                 end
-                # Prevent cycles by making sure we don't end up back at `idx`
-                # by following what is to be merged into `succ`
-                if follow_map(merged_succ, succ) != idx
+                # Prevent cycles by only going forward. A reachable `succ` does come after `idx`, its
+                # only predecessor, since blocks come after those that dominate them (see above).
+                if succ > idx
                     merge_into[succ] = idx
                     merged_succ[idx] = succ
                 end
@@ -2548,78 +2874,35 @@ function cfg_simplify!(ir::IRCode)
         end
     end
 
-    # Assign new BB numbers in DFS order, dropping unreachable blocks
+    # Assign new BB numbers. A block that may fall through has to be followed by the next one, so keep
+    # the order that the blocks already have. For some irreducible loops, no DFS order does that.
     max_bb_num = 1
     bb_rename_succ = zeros(Int, length(bbs))
-    worklist = BitSetBoundedMinPrioritySet(length(bbs))
-    push!(worklist, 1)
-    while !isempty(worklist)
-        i = popfirst!(worklist)
-        # Drop blocks that will be merged away
-        if merge_into[i] != 0
-            bb_rename_succ[i] = typemin(Int)
-        end
-        # Mark dropped blocks for fixup
+    for i in reachable
         if !isempty(searchsorted(dropped_bbs, i))
-            succ = bbs[i].succs[1]
-            push!(worklist, succ)
-            bb_rename_succ[i] = -succ
-        end
-
-        if bb_rename_succ[i] == 0
+            # Mark dropped blocks for fixup
+            bb_rename_succ[i] = -bbs[i].succs[1]
+        elseif merge_into[i] != 0
+            # Drop blocks that will be merged away
+            bb_rename_succ[i] = typemin(Int)
+        elseif bb_rename_succ[i] == 0
             curr = i
             while true
                 @assert bb_rename_succ[curr] == 0
                 bb_rename_succ[curr] = max_bb_num
                 max_bb_num += 1
-                # Now walk the chain of blocks we merged.
-                # If we end in something that may fall through,
-                # we have to schedule that block next
+                # Now walk the chain of blocks we merged. If it ends in something that may
+                # fall through, the next block has to follow.
                 while merged_succ[curr] != 0
-                    if bb_rename_succ[curr] == 0
-                        bb_rename_succ[curr] = typemin(Int)
-                    end
                     curr = merged_succ[curr]
                 end
-                terminator = ir[SSAValue(bbs[curr].stmts[end])][:stmt]
-
-                if isa(terminator, GotoIfNot)
-                    if bb_rename_succ[terminator.dest] == 0
-                        push!(worklist, terminator.dest)
-                    end
-                elseif isa(terminator, EnterNode)
-                    catchbb = terminator.catch_dest
-                    if catchbb ≠ 0
-                        if bb_rename_succ[catchbb] == 0
-                            push!(worklist, catchbb)
-                        end
-                    end
-                elseif isa(terminator, GotoNode) || isa(terminator, ReturnNode)
-                    # No implicit fall through. Schedule from work list.
+                terminator = ir[SSAValue(last(bbs[curr].stmts))][:stmt]
+                if isa(terminator, GotoNode) || isempty(bbs[curr].succs)
                     break
-                else
-                    is_bottom = ir[SSAValue(bbs[curr].stmts[end])][:type] === Union{}
-                    if is_bottom && !isa(terminator, PhiNode) && terminator !== nothing
-                        # If this is a regular statement (not PhiNode/GotoNode/GotoIfNot
-                        # or the `nothing` special case deletion marker),
-                        # and the type is Union{}, then this may be a terminator.
-                        # Ordinarily we normalize with ReturnNode(), but this is not
-                        # required. In any case, we do not fall through, so we
-                        # do not need to schedule the fall-through block.
-                        break
-                    end
                 end
-                ncurr = curr + 1
-                while !isempty(searchsorted(dropped_bbs, ncurr))
-                    bb_rename_succ[ncurr] = -bbs[ncurr].succs[1]
-                    ncurr += 1
-                end
-                curr = ncurr
-            end
-
-            for succ in bbs[curr].succs
-                if bb_rename_succ[succ] == 0
-                    push!(worklist, succ)
+                curr += 1
+                while !isempty(searchsorted(dropped_bbs, curr))
+                    curr += 1
                 end
             end
         end
@@ -2774,8 +3057,9 @@ function cfg_simplify!(ir::IRCode)
                     sizehint!(edges, length(phi.edges)); sizehint!(values, length(phi.values))
                     for old_index in 1:length(phi.edges)
                         old_edge = phi.edges[old_index]
-                        new_edge = bb_rename_pred[old_edge]
-                        if new_edge > 0
+                        # The edge from the function entry (0) stays, since the first block does
+                        new_edge = old_edge == 0 ? 0 : bb_rename_pred[old_edge]
+                        if new_edge > 0 || old_edge == 0
                             push!(edges, new_edge)
                             if isassigned(phi.values, old_index)
                                 val = process_phinode_value(phi.values, old_index, late_fixup, already_inserted, compact.result_idx, ssa_rename, used_ssas, new_new_used_ssas, true, nothing)

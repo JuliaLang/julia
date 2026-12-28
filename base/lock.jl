@@ -276,6 +276,7 @@ function wait_no_relock(c::GenericCondition, tok::MaybeToken)
     ws = src === nothing ? (c,) : (c, SourceWait(src, 0x00))
     local w::WaitEntry, parked::Bool
     try
+        check_switch_allowed() # see `wait(::GenericCondition, ::MaybeToken)`
         w = src === nothing ? _cached_wait_entry(ct) : _cancel_wait_entry(ct, src, 0x00)
         parked = park!(ws, w, false)
     catch
@@ -316,7 +317,7 @@ end
 """
     unlock(lock)
 
-Releases ownership of the `lock`.
+Release ownership of the `lock`.
 
 If this is a recursive lock which has been acquired before, decrement an
 internal counter and return immediately.
@@ -439,10 +440,10 @@ and thus can improve the performance.
 """
 macro lock(l, expr)
     quote
-        temp = $(esc(l))
+        temp = $(Expr(:block, __source__, esc(l)))
         lock(temp)
         try
-            $(esc(expr))
+            $(Expr(:block, __source__, esc(expr)))
         finally
             unlock(temp)
         end
@@ -458,9 +459,9 @@ See [`@lock`](@ref).
 """
 macro lock_nofail(l, expr)
     quote
-        temp = $(esc(l))
+        temp = $(Expr(:block, __source__, esc(l)))
         lock(temp)
-        val = $(esc(expr))
+        val = $(Expr(:block, __source__, esc(expr)))
         unlock(temp)
         val
     end
@@ -658,10 +659,10 @@ This is similar to using [`acquire`](@ref) with a `do` block, but avoids creatin
 """
 macro acquire(s, expr)
     quote
-        local temp = $(esc(s))
+        local temp = $(Expr(:block, __source__, esc(s)))
         Base.acquire(temp)
         try
-            $(esc(expr))
+            $(Expr(:block, __source__, esc(expr)))
         finally
             Base.release(temp)
         end
@@ -996,6 +997,8 @@ OncePerThread(initializer) = OncePerThread{Base.promote_op(initializer), typeof(
                 end
                 if state == PerStateInitial
                     # won the race, drop lock in exchange for state, and run user initializer
+                    # without finalizers, since one that needs this value would wait forever
+                    GC.disable_finalizers()
                     @atomic :monotonic ss[tid] = PerStateConcurrent
                     result = try
                         unlock(PerThreadLock)
@@ -1004,6 +1007,7 @@ OncePerThread(initializer) = OncePerThread{Base.promote_op(initializer), typeof(
                         lock(PerThreadLock)
                         ss = @atomic :monotonic once.ss
                         @atomic :release ss[tid] = PerStateErrored
+                        GC.enable_finalizers()
                         rethrow()
                     end
                     # store result and notify waiters
@@ -1012,6 +1016,7 @@ OncePerThread(initializer) = OncePerThread{Base.promote_op(initializer), typeof(
                     @atomic :release xs[tid] = result
                     ss = @atomic :monotonic once.ss
                     @atomic :release ss[tid] = PerStateHasrun
+                    GC.enable_finalizers() # they run once the lock is released
                 elseif state == PerStateErrored
                     error("OncePerThread initializer failed previously")
                 elseif state != PerStateHasrun

@@ -703,6 +703,15 @@ end
     end
 end
 
+# Whole days do not change a Time, also if the period does not fit in Int64 nanoseconds.
+@testset "Time arithmetic with wide periods" begin
+    days = Int128(2)^70 * 86400000000000
+    @test Time(23) + TestNanosecond{1}(days + 1) == Time(23, 0, 0, 0, 0, 1)
+    @test Time(23) - TestNanosecond{1}(days + 1) == Time(22, 59, 59, 999, 999, 999)
+    @test Time(23) + TestPicosecond(1000 * (days + 1)) == Time(23, 0, 0, 0, 0, 1)
+    @test_throws InexactError Time(23) + TestPicosecond(1000 * days + 1)
+end
+
 # Wide counts must not overflow before conversion, rounding, or range estimation.
 @testset "Int128 Timestamp intermediates" begin
     T = Timestamp{TestNanosecond{1}}

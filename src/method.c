@@ -819,6 +819,19 @@ JL_DLLEXPORT jl_code_instance_t *jl_cache_uninferred(jl_method_instance_t *mi JL
     return newci;
 }
 
+// Copy the code of a generator out of the CodeInstance that `jl_code_for_staged` cached it in.
+// If this was invalidated since, the code is not valid in newer worlds, which `max_world` of the
+// code itself doesn't show.
+static jl_code_info_t *jl_copy_cached_uninferred(jl_code_instance_t *ci) JL_CANSAFEPOINT
+{
+    jl_code_info_t *src = (jl_code_info_t*)jl_copy_ast(jl_atomic_load_relaxed(&ci->inferred));
+    assert(jl_is_code_info(src)); // make sure this did not get `nothing` put here
+    size_t max_world = jl_atomic_load_acquire(&ci->max_world);
+    if (src->max_world > max_world)
+        src->max_world = max_world;
+    return src;
+}
+
 // Return a newly allocated CodeInfo for the function signature
 // effectively described by the tuple (specTypes, env, Method) inside linfo
 JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROPAGATES_ROOT, size_t world, jl_code_instance_t **cache JL_OUT_ROOTED_BY_ARG(0))
@@ -830,13 +843,11 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
         // This is the cached output the generated function (or top-level thunk).
         // This cache has a non-standard owner (indicated by `->owner === :uninferred`),
         // so it doesn't get confused for inference results.
-        jl_code_info_t *src = (jl_code_info_t*)jl_atomic_load_relaxed(&uninferred_ci->inferred);
-        assert(jl_is_code_info(src)); // make sure this did not get `nothing` put here
         // A caller that checked the cache itself may get here because another thread
         // filled it since, and still expects `*cache` set.
         if (cache)
             *cache = uninferred_ci;
-        return (jl_code_info_t*)jl_copy_ast((jl_value_t*)src);
+        return jl_copy_cached_uninferred(uninferred_ci);
     }
 
     JL_TIMING(STAGED_FUNCTION, STAGED_FUNCTION);
@@ -864,6 +875,9 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
         if (ct->world_age > jl_atomic_load_acquire(&jl_world_counter))
             jl_error("The generator method cannot run until it is added to a method table.");
 
+        // The generator may not know about a method that another thread defines while it runs
+        size_t validation_world = jl_atomic_load_acquire(&jl_world_counter);
+
         // invoke code generator
         jl_tupletype_t *ttdt = (jl_tupletype_t*)jl_unwrap_unionall(tt);
         ex = jl_call_staged(def, generator, world, mi->sparam_vals, jl_svec_data(ttdt->parameters), jl_nparams(ttdt));
@@ -872,7 +886,9 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
         if (!jl_is_code_info(ex)) {
             jl_error("As of Julia 1.12, generated functions must return `CodeInfo`. See `Base.generated_body_to_codeinfo`.");
         }
-        func = (jl_code_info_t*)ex;
+        // Everything below and the caller modify the result, but it may not belong to us:
+        // a generator can return the same CodeInfo again, or the source of another method.
+        func = (jl_code_info_t*)jl_copy_ast(ex);
         jl_array_t *stmts = (jl_array_t*)func->code;
         resolve_definition_effects_in_ir(stmts, def->module, mi->sparam_vals, (jl_value_t*)mi);
         ex = NULL;
@@ -910,10 +926,14 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
             // since enabling `needs_cache_for_correctness` is unsound in the presence of cache files
             uninferred = (jl_code_info_t*)jl_copy_ast((jl_value_t*)func);
             ci = jl_new_codeinst_for_uninferred(mi, uninferred);
+            // Code with edges is only valid in later worlds once they are recorded below
+            int promote = uninferred->max_world == ~(size_t)0 &&
+                uninferred->edges != jl_nothing && uninferred->edges != (jl_value_t*)jl_emptysvec;
+            if (promote)
+                jl_atomic_store_relaxed(&ci->max_world, validation_world);
             jl_code_instance_t *cached_ci = jl_cache_uninferred(mi, cache_ci, world, ci);
             if (cached_ci != ci) {
-                func = (jl_code_info_t*)jl_copy_ast(jl_atomic_load_relaxed(&cached_ci->inferred));
-                assert(jl_is_code_info(func));
+                func = jl_copy_cached_uninferred(cached_ci);
             }
             else if (uninferred->edges != jl_nothing) {
                 // N.B.: This needs to match `store_backedges` on the julia side
@@ -945,6 +965,8 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
                             jl_method_instance_add_backedge((jl_method_instance_t*)ex, kind, ci);
                     }
                 }
+                if (promote)
+                    jl_promote_ci_to_current(ci, validation_world);
             }
             if (cache)
                 *cache = cached_ci;
@@ -1034,7 +1056,7 @@ JL_DLLEXPORT void jl_method_set_source(jl_method_t *m, jl_code_info_t *src) JL_C
                     int sn = (int)jl_slot_number(aj) - 2;
                     if (sn < 0) // @nospecialize on self is valid but currently ignored
                         continue;
-                    if (sn > (m->nargs - 2)) {
+                    if (sn + 2 > m->nargs) {
                         jl_error("@nospecialize annotation applied to a non-argument");
                     }
                     if (sn >= sizeof(m->nospecialize) * 8) {
@@ -1057,7 +1079,7 @@ JL_DLLEXPORT void jl_method_set_source(jl_method_t *m, jl_code_info_t *src) JL_C
                     int sn = (int)jl_slot_number(aj) - 2;
                     if (sn < 0) // @specialize on self is valid but currently ignored
                         continue;
-                    if (sn > (m->nargs - 2)) {
+                    if (sn + 2 > m->nargs) {
                         jl_error("@specialize annotation applied to a non-argument");
                     }
                     if (sn >= sizeof(m->nospecialize) * 8) {
@@ -1359,10 +1381,6 @@ JL_DLLEXPORT jl_method_t* jl_method_def(jl_svec_t *argdata,
     JL_GC_PUSH4(&ft, &f, &m, &argtype);
     size_t i, na = jl_svec_len(atypes);
 
-    argtype = jl_apply_tuple_type(atypes, 1);
-    if (!jl_is_datatype(argtype))
-        jl_error("invalid type in method definition (Union{})");
-
     if (!mt)
         mt = jl_method_table;
     jl_methtable_t *external_mt = mt == jl_method_table ? NULL : mt;
@@ -1415,6 +1433,12 @@ JL_DLLEXPORT jl_method_t* jl_method_def(jl_svec_t *argdata,
                               line);
         }
     }
+    // Needs the checks above: for an invalid type, this would throw an error about
+    // a `Tuple` that the user did not write, instead of one that names the argument.
+    argtype = jl_apply_tuple_type(atypes, 1);
+    if (!jl_is_datatype(argtype))
+        jl_error("invalid type in method definition (Union{})");
+
     for (i = jl_svec_len(tvars); i > 0; i--) {
         jl_value_t *tv = jl_svecref(tvars, i - 1);
         if (!jl_is_typevar(tv))

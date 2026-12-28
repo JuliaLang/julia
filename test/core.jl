@@ -366,6 +366,8 @@ Type{AbstractSet}  # cache this
 @test typejoin(Union{Int,AbstractString}, Int) == Union{Int,AbstractString}
 @test typejoin(Union{Int,AbstractString}, Int8) == Any
 @test typejoin(Tuple{}, Tuple{Int}) == Tuple{Vararg{Int}}
+# no tuple field can have the upper bound of these variables as its type
+@test typejoin(Tuple{Int, T} where T<:Union{}, Tuple{String, T} where T<:Union{}) == (Tuple{Any, T} where T<:Union{})
 
 # typejoin associativity
 abstract type Foo____{K} end
@@ -386,6 +388,33 @@ end
 @test typejoin(Tuple{Tuple{T, T, Any}} where T, Tuple{T, T, Vector{T}} where T) == Tuple{Any,Vararg{Any}}
 @test typejoin(Tuple{T, T, T} where T, Tuple{T, T, Vector{T}} where T) == Tuple{Any,Any,Any}
 
+# issue #24582: a variable of the result must not become diagonal if it has to cover the
+# values of a variable that is not
+let A = Tuple{T, Ref{T}, T} where T, B = Tuple{T, Ref, T} where T
+    @test typejoin(A, B) === typejoin(B, A) === Tuple{Any, Ref, Any}
+    x = (1, Ref{Any}(2), "a")
+    @test x isa A
+    @test only(vcat(A[x], B[])) === x
+end
+for (A, B, J) in Any[
+        (Tuple{Tuple{Vararg{T}}, Ref{T}} where T<:Number, Tuple{Tuple{}, Int},
+            Tuple{Tuple{Vararg{Number}}, Any}),
+        (Tuple{Union{Nothing, Tuple{T, T}}, Ref{T}} where T, Tuple{Nothing, Int},
+            Tuple{Union{Nothing, Tuple{Any, Any}}, Any}),
+        (Tuple{Tuple{T, Ref{T}, T}, Int} where T, Tuple{Tuple{T, Ref, T} where T, Float64},
+            Tuple{Tuple{Any, Ref, Any}, Real}),
+        (Tuple{Union{Nothing, Ref{S}}, Ref{T}} where {T, S<:Tuple{T, T}}, Tuple{Nothing, Int},
+            Tuple{Union{Nothing, Ref{S}}, Any} where S<:Tuple{Any, Any}),
+        # here the variable is diagonal in the argument too
+        (Tuple{Union{Nothing, Tuple{T, T}}, Int} where T, Tuple{Nothing, Float64},
+            Tuple{Union{Nothing, Tuple{T, T}}, Real} where T),
+        # the upper bound cannot be the type of a tuple field
+        (Tuple{Union{Nothing, Tuple{T}}, Int} where T<:Union{}, Tuple{Nothing, Float64},
+            Tuple{Union{Nothing, Tuple{T}}, Real} where T<:Union{})]
+    @test A <: J && B <: J
+    @test typejoin(A, B) == typejoin(B, A) == J
+end
+
 # issue #61876: a UnionAll operand over a bounded type parameter must still join
 # to the common wrapper rather than collapsing to Any (a free TypeVar parameter
 # no longer subtypes a bounded wrapper var, so typejoin detects shared families
@@ -394,6 +423,16 @@ abstract type AbstractCfg61876{O<:Integer} end
 struct Cfg61876{O<:Integer, T} <: AbstractCfg61876{O} end
 @test typejoin(Cfg61876{<:Integer, Tuple{Int,Int}}, Cfg61876{Int, Tuple{Int}}) === Cfg61876
 @test typejoin(Cfg61876{<:Integer, Int}, AbstractCfg61876{Int}) === AbstractCfg61876
+
+# the arguments may bind the same TypeVar, here because one of them contains the other
+let A = Tuple{Tuple{R, R} where R<:V, V} where V, B = Tuple{A, Int}, x = ((1, 2), 3)
+    @test typejoin(A, B) === typejoin(B, A) === Tuple{Tuple{Any, Any}, Any}
+    @test x isa A
+    @test vcat(A[x], B[(x, 4)]) == [x, (x, 4)]
+end
+let A = Tuple{V, Tuple{R, R} where R<:V} where V # overflowed the stack
+    @test typejoin(A, Tuple{Int, A}) === typejoin(Tuple{Int, A}, A) === Tuple{Any, Tuple{Any, Any}}
+end
 
 # issue #26321
 struct T26321{N,S<:NTuple{N}}
@@ -518,11 +557,64 @@ let a = Tuple{Any,Vararg}, b = Tuple{Any,Vararg{Any}}
     @test Tuple{Vararg} === Tuple
 end
 
+# simplifying a type parameter can remove a free type variable (`Union{S,T} where S` is `Any`),
+# then the type must be the same object as the one that is made without the variable
+struct ClosedParam{T} end
+struct ClosedParamField{T}
+    x::ClosedParam{Union{S,T} where S}
+end
+struct ClosedParamRecursive{T}
+    x::Vector{ClosedParamRecursive{Union{S,T} where S}}
+end
+struct ClosedParamBounds{A<:Integer,B} end
+struct ClosedParamEnv{T}
+    x::T
+end
+let f(x::Vector{Union{S,T} where S}, y::T) where {T} = push!(x, y)
+    @test f(Any[], 1) == Any[1]
+end
+let T = TypeVar(:T)
+    @test ClosedParam{Union{S,T} where S} === ClosedParam{Any}
+    @test fieldtype(ClosedParamField{Int}, :x) === ClosedParam{Any}
+    @test ClosedParamField{Int}(ClosedParam{Any}()).x === ClosedParam{Any}()
+    @test fieldtype(ClosedParamRecursive{Int}, :x) === Vector{ClosedParamRecursive{Any}}
+    # the bounds are checked
+    @test_throws TypeError ClosedParamBounds{Union{S,T} where S,Int}
+    @test_throws TypeError ClosedParamBounds{Union{S,T} where S,T}
+    @test UnionAll(T, ClosedParamBounds{Union{S,T} where S<:Integer,T}){Int} === ClosedParamBounds{Integer,Int}
+end
+let T = TypeVar(:T, Vector)
+    # types equal to a wrapper are replaced with it
+    @test ClosedParam{Union{S,T} where S<:(Array{A,N} where {N,A})} === ClosedParam{Array}
+end
+let T = TypeVar(:T, Vector{Real}), U = TypeVar(:U), S = TypeVar(:S, U, Real)
+    # the variable is also removed from the types of the fields
+    P = ClosedParamEnv{UnionAll(S, Union{Vector{S},T})}
+    @test Base.has_free_typevars(fieldtype(P, :x))
+    @test UnionAll(U, P){Real} === ClosedParamEnv{Vector{Real}}
+    @test fieldtype(ClosedParamEnv{Vector{Real}}, :x) === Vector{Real}
+end
+
 # a type literal in compiled code is only swapped for its wrapper if `===` to it
 const RefAlphaRenamed = Ref{S} where S
 is_RefAlphaRenamed(t) = t === RefAlphaRenamed
 @test RefAlphaRenamed !== Ref
 @test is_RefAlphaRenamed(RefAlphaRenamed)
+
+# compiled code uses the object that it refers to, not one that is `===` but has other `TypeVar`s
+const DictAlias = Dict{K,V} where {K,V}
+const RealRef1 = Ref{T} where T<:Real
+const RealRef2 = Ref{T} where T<:Real
+let samevar1() = Base.inferencebarrier(DictAlias).var === DictAlias.var,
+    samevar2() = (Base.inferencebarrier(RealRef1).var === RealRef1.var,
+                  Base.inferencebarrier(RealRef2).var === RealRef2.var)
+    @test samevar1()
+    @test samevar2() === (true, true)
+end
+let a = Ref{T} where T<:Integer, b = Ref{T} where T<:Integer
+    vars = @eval () -> (Base.inferencebarrier($a).var, Base.inferencebarrier($b).var)
+    @test vars() === (a.var, b.var)
+end
 
 # a `Type{Union{}}` dispatch slot is an exact equality key (the bottom object is
 # the unique instance of its `Type`), so it must remain a compileable spelling
@@ -556,6 +648,52 @@ let W = Union{S1,S2} where {S1<:Int,S2<:Int}
     @test pinnedspell_fold_62001(Ref(1), W) === true
     @test pinnedspell_caller_62001(Ref(1), Ref{Any}(W)) === true
 end
+
+# An argument like `x::T` or `Vector{<:T}` only bounds a static parameter, so its spelling
+# does not count if another argument determines the parameter. If several do that with the
+# same authority, the first one counts. An inferred caller that knows a type argument only
+# up to `==` must not claim more than that (#61325).
+bound_type_61325(x::T, ::Type{T}) where {T} = T
+type_bound_61325(::Type{T}, x::T) where {T} = T
+elbound_type_61325(x::Vector{<:T}, ::Type{T}) where {T} = T
+type_elbound_61325(::Type{T}, x::Vector{<:T}) where {T} = T
+type_type_61325(::Type{T}, ::Type{T}) where {T} = T
+bound_bound_subtype_61325(x::T, y::T, ::Type{<:T}) where {T} = T
+subtype_bound_bound_61325(::Type{<:T}, x::T, y::T) where {T} = T
+let W = Union{S1,S2} where {S1<:Int,S2<:Int},
+    R = Union{S1,S2} where {S1<:Real,S2<:Real}
+
+    @test W == Int && W !== Int
+    @test R == Real && R !== Real
+
+    @test bound_type_61325(1, W) === type_bound_61325(W, 1) === W
+    @test bound_type_61325(1, R) === type_bound_61325(R, 1) === R
+    @test elbound_type_61325([1], W) === type_elbound_61325(W, [1]) === W
+    @test type_type_61325(W, Int) === W
+    @test type_type_61325(Int, W) === Int
+
+    @test !(r -> bound_type_61325(1, r[]::Type{Int}) === Int)(Ref{Any}(W))
+    @test !(r -> type_bound_61325(r[]::Type{Int}, 1) === Int)(Ref{Any}(W))
+    @test !(r -> bound_type_61325(1, r[]::Type{Real}) === Real)(Ref{Any}(R))
+    @test !((r, x) -> bound_type_61325(x[]::Real, r[]::Type{Real}) === Real)(Ref{Any}(R), Ref{Any}(1))
+    @test !(r -> elbound_type_61325([1], r[]::Type{Int}) === Int)(Ref{Any}(W))
+    @test !((r, x) -> elbound_type_61325(x[], r[]::Type{Int}) === Int)(Ref{Any}(W), Ref{Any}([1]))
+    @test !(r -> type_type_61325(r[]::Type{Int}, Int) === Int)(Ref{Any}(W))
+    @test (r -> type_type_61325(Int, r[]::Type{Int}) === Int)(Ref{Any}(W))
+
+    # the spelling does not affect whether the method applies, also if inference does not
+    # know the types of all arguments
+    @test bound_bound_subtype_61325(1, 2, W) == bound_bound_subtype_61325(1, 2, Int) == Int
+    @test (r -> bound_bound_subtype_61325(r[]::Real, 2, W))(Ref{Any}(1)) == Int
+    @test subtype_bound_bound_61325(W, 1, 2) == Int
+    @test (r -> subtype_bound_bound_61325(W, r[]...))(Ref{Any}([1, 2])) == Int
+    for q in (Tuple{Real,Real,Core.TypeEgal{W}}, Tuple{Real,Int,Core.TypeEgal{W}}, Tuple{Real,Int,Type{W}})
+        @test Tuple{Int,Int,q.parameters[3]} <: typeintersect(q, Tuple{T,T,Type{<:T}} where T)
+    end
+    @test typeintersect(Tuple{Real,Real,Core.TypeEgal{Vector}}, Tuple{T,T,Type{<:T}} where T) === Union{}
+end
+# with a known type argument, `T` is known up to `===`, whatever is known about the other
+@test Base.infer_return_type(type_elbound_61325, (Core.TypeEgal{Int}, Any)) === Core.TypeEgal{Int}
 
 # promote_typejoin returns a Union only with Nothing/Missing combined with concrete types
 for T in (Nothing, Missing)
@@ -832,6 +970,47 @@ let ft = Base.datatype_fieldtypes
 end
 struct S22624{A,B,C} <: Ref{S22624{Int,A}}; end
 @test sizeof(S22624) == sizeof(S22624{Int,Int,Int}) == 0
+
+# a type applied, in its own definition, to one of its variables in another position:
+# the variables that are left free in the wrapper must not capture it
+struct SelfField{A,B,C}
+    v::Vector{SelfField{B}}
+    w::SelfField{B,A}
+end
+@test fieldtype(SelfField{Int,String,Bool}, :v) == Vector{SelfField{String}}
+@test fieldtype(SelfField{Int,String,Bool}, :w) == SelfField{String,Int}
+@test fieldtype(SelfField, :v) == Vector{SelfField{T}} where T
+abstract type SelfSuper{A,B} <: Ref{SelfSuper{B}} end
+@test supertype(SelfSuper{Int,String}) == Ref{SelfSuper{String}}
+@test supertype(SelfSuper) == Ref{SelfSuper{T}} where T
+abstract type SelfSuper3{A,B,C} <: Ref{SelfSuper3{B,C}} end
+@test supertype(SelfSuper3{Int,String,Bool}) == Ref{SelfSuper3{String,Bool}}
+@test supertype(SelfSuper3{Int,String}) == Ref{SelfSuper3{String,C}} where C
+@test supertype(SelfSuper3) == Ref{SelfSuper3{B,C}} where {B,C}
+abstract type SelfSuper4{A,B,C,D} <: Ref{Tuple{SelfSuper4{B,C},SelfSuper4{D,A}}} end
+@test supertype(SelfSuper4{Int,String,Bool,Char}) == Ref{Tuple{SelfSuper4{String,Bool},SelfSuper4{Char,Int}}}
+# the same if the bounds of a variable change, too
+abstract type SelfBound{A,B,C} <: Ref{SelfBound{D,C} where D<:Union{C,Int}} end
+@test supertype(SelfBound{Bool,String,Char}) == Ref{SelfBound{D,Char} where D<:Union{Char,Int}}
+abstract type SelfBound2{A,B,C} <: Ref{SelfBound2{A,B,C} where C<:Union{B,Int}} end
+@test supertype(SelfBound2{Bool,String,Char}) == Ref{SelfBound2{Bool,String,C} where C<:Union{String,Int}}
+abstract type SelfBound3{A,B<:Vector{A}} <: Ref{SelfBound3{B}} end
+@test supertype(SelfBound3{Int,Vector{Int}}) == Ref{SelfBound3{Vector{Int}}}
+# looking up the `Vector` compares it with the one in progress
+abstract type SelfSuper5{A,B,C} <: Ref{Vector{SelfSuper5{C}}} end
+@test supertype(SelfSuper5{Int,String,Bool}) == Ref{Vector{SelfSuper5{Bool}}}
+# `SelfNested{String,C}` needs its supertype while that of `SelfNested{String,B}` is computed
+abstract type SelfParam{T} end
+struct SelfNeeds{A,B<:SelfParam} end
+struct SelfNested{A,B} <: SelfParam{SelfNested{A,Int}}
+    x::Vector{SelfNeeds{A,SelfNested{A,C} where C}}
+end
+@test supertype(SelfNested{String}) == SelfParam{SelfNested{String,Int}}
+@test fieldtype(SelfNested{String,Int}, :x) == Vector{SelfNeeds{String,SelfNested{String}}}
+let X = TypeVar(:X), T = TypeVar(:T), U = UnionAll(X, UnionAll(T, Pair{X,T}))
+    @test UnionAll(T, U{T}) == Pair
+    @test UnionAll(T, U{Vector{T}}) == Pair{Vector{T}} where T
+end
 
 # issue #42297
 mutable struct Node42297{T, V}
@@ -2002,6 +2181,13 @@ let
     aaa = unsafe_wrap(Array, pointer(a), (1, 1))
     @test size(aaa) == (1, 1)
     @test aaa[1] == a[1]
+    # dims of different integer types (#52308)
+    for T in (Array, Array{Int}, Matrix{Int}), dims in ((Int32(1), Int64(3)), (Int64(1), 0x03), (true, big(3)))
+        aaa = unsafe_wrap(T, pointer(a), dims)
+        @test aaa isa Matrix{Int}
+        @test aaa == [1 2 3]
+    end
+    @test_throws MethodError unsafe_wrap(Vector{Int}, pointer(a), (Int32(1), Int64(3)))
     @test_throws InexactError unsafe_wrap(Array, pointer(a), -3)
     # Misaligned pointer
     res = @test_throws ArgumentError unsafe_wrap(Array, pointer(a) + 1, length(a))
@@ -3312,6 +3498,18 @@ let
     Base.sigatomic_end()
 end
 
+# flushing a stream must not leave the task in a sigatomic region, and the main task must
+# not start in one
+let p = Pipe()
+    Base.link_pipe!(p)
+    t = @async (flush(p.in); Base.sigatomic_end())
+    @test_throws "sigatomic_end called in non-sigatomic region" wait(t)
+    close(p)
+    code = "try; Base.sigatomic_end(); catch e; print(e.msg); end"
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $code`) ==
+        "sigatomic_end called in non-sigatomic region"
+end
+
 # pull request #9534
 @test_throws "syntax:" @eval begin; a, b, c = 1, 2; end
 let a = []
@@ -4282,6 +4480,12 @@ end
 @test_throws TypeError Union{Int, 1}
 
 @test_throws ErrorException Vararg{Any,-2}
+# issue #56791: the length of a `Vararg` cannot be a `Union`
+@test_throws TypeError(:Vararg, "count", Int, Union{Int,Char}) Vararg{Int,Union{Int,Char}}
+@test_throws TypeError(:Vararg, "count", Int, Union{Int,Char}) NTuple{Union{Int,Char},Int}
+@test_throws TypeError Vararg{Int,Union{T,S}} where {T,S}
+@test_throws TypeError Tuple{Vararg{Int,Union{T,S}}} where {T,S}
+@test_throws TypeError Vararg{Int,Union{Vector{T},Int} where T}
 # Disabled due to #39698, see src/jltypes.c
 #@test_throws ErrorException Vararg{Int, N} where N<:T where T
 #@test_throws ErrorException Vararg{Int, N} where N<:Integer
@@ -4290,7 +4494,7 @@ end
 mutable struct FooNTuple{N}
     z::Tuple{Integer, Vararg{Int, N}}
 end
-for i in (-1, typemin(Int), 0x01)
+for i in (-1, typemin(Int), 0x01, Union{Int,Char})
     T = FooNTuple{i}
     @test T.parameters[1] == i
     @test fieldtypes(T) == (Union{},)
@@ -4310,6 +4514,12 @@ end
 
 @test Tuple{} === NTuple{0, Any}
 @test Tuple{Int} === Tuple{Int, Vararg{Integer, 0}}
+
+# each parameter belongs to the `where` at its position, even if `N = 0` makes `T` disappear
+@test (Pair{NTuple{N,T},S} where {N,T,S}){0,Int,String} === Pair{Tuple{},String}
+@test_throws TypeError (NTuple{N,T} where {N,T<:NTuple{N}}){0,Int}
+# an inner `where` with the same TypeVar shadows the outer one
+@test Base.rewrap_unionall(Pair{NTuple.body.body,NTuple}, NTuple){2,Int} === Pair{NTuple{2,Int},NTuple}
 
 # issue #12003
 using Dates
@@ -6020,7 +6230,7 @@ function let_Box2()
             x = 23
         end
         let x = x
-            # In the future, this may change to no-Box if lowering improves
+            # No Box, since this assignment is never reached
             return () -> x
             x = 43
         end
@@ -6072,7 +6282,7 @@ function let_Box5()
     end
 end
 @test any(contains_Box, code_lowered(let_Box1,())[1].code)
-@test any(contains_Box, code_lowered(let_Box2,())[1].code)
+@test !any(contains_Box, code_lowered(let_Box2,())[1].code)
 @test any(contains_Box, code_lowered(let_Box3,())[1].code)
 @test any(contains_Box, code_lowered(let_Box4,())[1].code)
 @test any(contains_Box, code_lowered(let_Box5,())[1].code)
@@ -6329,6 +6539,25 @@ struct T20999
 end
 @test T20999 !== orig_T20999
 
+# a type definition replaces a constant that holds an instance of a type with the same definition
+@testset "redefine an instantiated type: $(def.head) $inst" for
+        def in (:(struct X{T,S}; x::T; end), :(abstract type X{T,S} end), :(primitive type X{T,S} 8 end)),
+        inst in (:(X{Int,Int}), :(X{Int,S} where S), :(X{T,T} where T), :(X{T,S} where {S,T}),
+                 :(X{T,S} where {T<:Integer,S}))
+    m1, m2 = Module(), Module()
+    Core.eval(m1, def)
+    Core.eval(m2, :(const X = $(Core.eval(m1, inst))))
+    Core.eval(m2, def)
+    @test parentmodule(Core.eval(m2, :X)) === m2
+end
+# `X{T} where T` is the same type as `X`, but doesn't have its field types
+let m1 = Module(), m2 = Module()
+    Core.eval(m1, :(struct X{T}; x::T; end))
+    Core.eval(m2, :(const X = $(Core.eval(m1, :(X{T} where T)))))
+    Core.eval(m2, :(struct X{T}; x::Vector{T}; end))
+    @test fieldtype(Core.eval(m2, :(X{Int})), 1) === Vector{Int}
+end
+
 # issue #54757, type redefinitions with recursive reference in supertype
 struct T54757{A>:Int,N} <: AbstractArray{Tuple{X,Tuple{Vararg},Union{T54757{Union{X,Integer}},T54757{A,N}},Vararg{Y,N}} where {X,Y<:T54757}, N}
     x::A
@@ -6367,6 +6596,40 @@ end
 # It is semantically allowable to re-use the old type, but we need to
 # make sure in either case that the field type matches the definition
 @test fieldtype(DictLike, 1) === DictLike
+
+# issue #47939, type redefinitions that use other parameters in the supertype
+module M47939
+using Test
+abstract type S{X,Y} end
+function redefine(def1, def2)
+    Core.eval(@__MODULE__, def1)
+    old = Core.eval(@__MODULE__, :T)
+    Core.eval(@__MODULE__, def2)
+    return old, Core.eval(@__MODULE__, :T)
+end
+@testset "$(def(:(S{A,B})).head) type" for def in (super -> :(abstract type T{A,B} <: $super end),
+                                                   super -> :(primitive type T{A,B} <: $super 8 end),
+                                                   super -> :(struct T{A,B} <: $super; x::A; end))
+    for (super1, super2) in ((:(S{A,B}), :(S{A,B})),
+                             (:(S{A,Int}), :(S{A,Int})),
+                             (:(S{T{A,B},Int}), :(S{T{A,B},Int})),
+                             (:(S{Union{A,Vector{B}},B}), :(S{Union{Vector{B},A},B})),
+                             (:(S{Vector{<:A},T}), :(S{Vector{<:A},T})))
+        old, new = redefine(def(super1), def(super2))
+        @test new === old
+    end
+    for (super1, super2, super) in ((:(S{A,B}), :(S{B,A}), S{String,Int}),
+                                    (:(S{A,Int}), :(S{B,Int}), S{String,Int}),
+                                    (:(S{Vector{<:A},B}), :(S{Vector{<:B},A}), S{Vector{<:String},Int}))
+        old, new = redefine(def(super1), def(super2))
+        @test new !== old
+        @test supertype(new{Int,String}) == super
+    end
+    old, new = redefine(def(:(S{T{A,B},Int})), def(:(S{T{B,A},Int})))
+    @test new !== old
+    @test supertype(new{Int,String}) === S{new{String,Int},Int}
+end
+end # module M47939
 
 # initialization of Vector{Core.TypeofBottom}
 let a = Vector{Core.TypeofBottom}(undef, 2)
@@ -6769,6 +7032,12 @@ end
 @test Base.uniontypes(Union{Val{:b}, Val{:a}}) == Any[Val{:a}, Val{:b}]
 @test Base.uniontypes(Union{Val{:a}, Val{1}}) == Any[Val{1}, Val{:a}]
 @test Union{Pair{Val{1}, Val{2}}, Pair{Val{2}, Val{1}}} === Union{Pair{Val{2}, Val{1}}, Pair{Val{1}, Val{2}}}
+# `Type{T}` is sorted by name like a datatype, and a typevar comes after it
+f_union_order(::Union{T, Type{<:T}}) where {T} = T
+@test f_union_order(Int) === Int
+g_union_order(::Union{UnionAll, Type{T}}) where {T} = T
+@test g_union_order(Vector) === Vector
+@test Base.uniontypes(Union{Ref{UnionAll}, Ref{Type{Int}}}) == Any[Ref{Type{Int}}, Ref{UnionAll}]
 
 # issue 18933
 module GlobalDef18933
@@ -7081,7 +7350,18 @@ let
         m = unsafe_wrap(Memory{Int}, pointer(a), (3,))
         @test m == a
         @test m isa Memory{Int}
+        m = unsafe_wrap(Memory{Int}, pointer(a), (Int32(3),))
+        @test m == a
+        @test m isa Memory{Int}
+        # `Memory` has one dimension
+        @test_throws MethodError unsafe_wrap(Memory{Int}, pointer(a), ())
+        @test_throws MethodError unsafe_wrap(Memory{Int}, pointer(a), (1, 3))
+        @test_throws MethodError unsafe_wrap(Memory{Int}, pointer(a), (Int32(1), Int64(3)))
     end
+    # The data pointer of an empty `Memory` can be null
+    m = unsafe_wrap(Memory{Int}, Ptr{Int}(C_NULL), 0)
+    @test (m -> pointer(m) == C_NULL)(m)
+    @test (m -> pointer(memoryref(m)) == C_NULL)(m)
 end
 
 # copyto!
@@ -7748,7 +8028,7 @@ end
 
 # issue #21004
 const PTuple_21004{N,T} = NTuple{N,VecElement{T}}
-@test_throws ArgumentError("too few elements for tuple type $PTuple_21004") PTuple_21004(1)
+@test PTuple_21004(1) === (VecElement(1),)
 @test_throws MethodError PTuple_21004_2{N,T} = NTuple{N, VecElement{T}}(1)
 
 #issue #22792
@@ -8497,6 +8777,139 @@ mutable struct UnsetBottomSuper{A,T}
 end
 @test fieldtype(UnsetBottomSuper{Int8,String}, 2) === Union{}
 @test_throws ErrorException sizeof(UnsetBottomSuper{Int8}.body)
+# all fields count for the layout that the instantiations share, also those that `new` always sets
+struct BottomShared{T,X}
+    x::Int
+    y::BottomTag{X}
+end
+@test sizeof(BottomShared{Int,String}) == sizeof(Int) + sizeof(Ptr{Cvoid})
+# an unused union member can have a field of type `Union{}`, although the same type in `x` can not
+struct BottomModes{T}
+    x::BottomShared{Int,T}
+    y::Union{Nothing,BottomShared{Int,T}}
+end
+@test_throws ErrorException sizeof(BottomModes{TypeVar(:T)})
+# a bound that depends on another parameter can fail, also if the struct has the same one, since the
+# order of the parameters matters
+struct BottomDep{A,B>:BottomTag{A}}
+    x::Int
+end
+struct BottomDepField{T}
+    x::BottomDep{T,Any}
+end
+@test_throws ErrorException sizeof(BottomDepField)
+struct BottomOrder{A,B,C<:Union{B,BottomTag{A}}} end
+struct BottomOrderField{B,A,C<:Union{B,BottomTag{A}}}
+    x::Int
+    y::BottomOrder{A,B,C}
+end
+@test fieldtype(BottomOrderField{Any,String,Int}, 2) === Union{}
+@test !isassigned(Vector{BottomOrderField{Any,String,Int}}(undef, 1), 1)
+# so can a check that is not a bound
+struct BottomKind{K}
+    x::Ptr{GenericMemory{K,Int,Core.CPU}}
+end
+@test_throws ErrorException sizeof(BottomKind)
+# but a union with a reference is always a reference
+mutable struct BottomRef{T<:Integer} end
+struct BottomRefUnion{T}
+    x::Union{Nothing,BottomRef{T}}
+end
+@test sizeof(BottomRefUnion) == sizeof(Ptr{Cvoid})
+primitive type BottomLarge{T} 8388600 end
+struct BottomLargeField{T}
+    x::Ptr{Some{T}}
+end
+struct BottomLargeStruct{T}
+    x::Ptr{Some{NTuple{2048,BottomLarge{T}}}}
+end
+struct BottomLargeTuple{T}
+    x::Ptr{NTuple{4096,BottomLarge{T}}}
+end
+for S in (BottomLargeField{NTuple{2048,BottomLarge{Int}}}, BottomLargeStruct{Int}, BottomLargeTuple{Int})
+    @test fieldtype(S, 1) === Union{} # the parameter of `Ptr` is too large
+    @test !isassigned(Vector{S}(undef, 1), 1)
+end
+struct BottomKiB2
+    x::NTuple{2048,Int8}
+end
+struct BottomMiB4
+    x::NTuple{2048,BottomKiB2}
+end
+struct BottomFull{T} # 4 GiB without the size of a pointer, so that one does not fit
+    v::NTuple{511,BottomMiB4}
+    w::NTuple{511,BottomMiB4}
+    x::BottomMiB4
+    y::NTuple{2047,BottomKiB2}
+    z::NTuple{2048 - sizeof(Ptr{Cvoid}),Int8}
+    tag::BottomTag{T}
+end
+struct BottomFullField{T}
+    x::Ptr{BottomFull{T}}
+end
+@test fieldtype(BottomFullField{Int}, 1) === Ptr{BottomFull{Int}}
+@test fieldtype(BottomFullField{String}, 1) === Union{}
+@test !isassigned(Vector{BottomFullField{String}}(undef, 1), 1)
+# whether the layout is shared, and since when, makes no difference for `isbitstype`
+struct BottomUnion{T}
+    x::Union{Nothing,Int}
+    y::BottomTag{T}
+end
+@test isbitstype(BottomUnion{Int}) && !isbitstype(BottomUnion{String})
+struct BottomSlice{P}
+    x::P
+    y::Int
+end
+struct BottomNode{T}
+    x::Union{Nothing,Int}
+    y::BottomSlice{Ptr{BottomNode{T}}} # its field types are not stored during the definition
+end
+# the layout is there before any other thread can ask for it
+@test Base.unwrap_unionall(BottomNode).layout != C_NULL
+struct BottomNodeParam{T}
+    x::BottomNode{BottomNodeParam{T}}
+end
+@test isbitstype(BottomNode{Int})
+@test sizeof(BottomNode) == sizeof(BottomNode{Int}) == sizeof(BottomNodeParam) == 4 * sizeof(Int)
+# nor for whether a type can be stored inline that is a parameter of the type of its own field
+struct BottomNodeSelf
+    x::BottomNode{BottomNodeSelf}
+end
+struct BottomNodeUnion
+    x::Union{Nothing,BottomNodeSelf}
+end
+@test isbitstype(BottomNodeSelf)
+let x = BottomNodeSelf(BottomNode{BottomNodeSelf}(1, BottomSlice(Ptr{BottomNode{BottomNodeSelf}}(2), 3)))
+    @test Base.elsize([x]) == sizeof(BottomNode) && [x][1] === x
+    @test sizeof(BottomNodeUnion) > sizeof(BottomNode) && BottomNodeUnion(x).x === x
+end
+struct BottomPtr{T,S}
+    x::Union{Nothing,Ptr{NTuple{2,T}}}
+    y::S
+end
+struct BottomPtrField{T}
+    x::BottomPtr{T,Int}
+end
+struct BottomPtrSelf
+    x::BottomPtrField{BottomPtrSelf}
+end
+@test isbitstype(BottomPtrSelf)
+# the time does not double with each level of nesting, to define a struct and to lay out a type
+# with free typevars
+struct BottomNested0{T}
+    x::BottomTag{T}
+end
+for i in 1:50
+    S, F = Symbol(:BottomNested, i), Symbol(:BottomNested, i - 1)
+    @eval struct $S{T}
+        x::$F{T}
+        y::$F{T}
+    end
+end
+struct BottomNestedField{T<:Integer}
+    x::BottomNested50{T}
+end
+@test sizeof(BottomNestedField{Int}) == sizeof(BottomNested50{TypeVar(:T, Integer)}) == 0
 
 # Issue #34206/34207
 function mre34206(a, n)
@@ -8975,6 +9388,37 @@ end
 # avoid impossible normalization (don't try to form Tuple{Complex{String}} here)
 @test Tuple{Complex{T} where String<:T<:String} == Tuple{Complex{T} where String<:T<:String}
 
+# the field types, and so the layout, depend only on the type's parameters, not on how it was made
+struct FieldOfParam1{T}
+    x::T
+end
+struct FieldOfParam2{T}
+    x::T
+end
+struct FieldUnionOfParams{A,B}
+    x::Union{A,B}
+end
+struct FourValueParams{A,B,C,D}
+    x::Int8
+end
+let T = FieldOfParam1{Tuple{S} where S<:Int} # the parameter becomes `Tuple{Int}`
+    @test T === FieldOfParam1{Tuple{Int}}
+    @test fieldtypes(T) === (Tuple{Int},)
+    @test isbitstype(T)
+end
+let A = FieldOfParam2{Complex{S} where U<:S<:Int} where U
+    @test !isconcretetype(fieldtype(A, :x)) # computes and keeps the field types of `A`
+    T = A{Int}
+    @test T === FieldOfParam2{Complex{Int}}
+    @test fieldtypes(T) === (Complex{Int},)
+    @test isbitstype(T)
+end
+let X = FourValueParams{1,1,1,1}, Y = FourValueParams{1,1,1,2}, A = FieldUnionOfParams{U,Y} where U
+    @test !isconcretetype(fieldtype(A, :x))
+    # the order of the components decides what the selector byte of the field means
+    @test fieldtypes(A{X}) === (Union{X,Y},)
+end
+
 # control over compilation/interpreter
 @testset "Experimental.@force_compile" begin
     function trim_after_eval(str::AbstractString)
@@ -9187,6 +9631,15 @@ caller_unbound_sparam(a, v) = op_unbound_sparam(a, v[1])
 @test caller_unbound_sparam(Float32, Union{Int,Float64}[1]) === Float32
 @test op_unbound_sparam(Int8, 1.0) === Float64
 
+# issue #63928: the bounds of `V` end up as two spellings of `Matrix`, and a call with
+# `Vector{Matrix}` must not run a MethodInstance inferred for that type with `T` undetermined
+g63928(::Vector{T}) where {T} = T
+f63928(::Type{T}, x::Vector{T}) where {T} = g63928(x)
+caller63928(r) = f63928(Matrix, r[]::(Vector{V} where V<:(Array{S,2} where S)))
+code_typed(caller63928, (Ref{Any},))
+@test g63928(Matrix[]) === Matrix
+@test caller63928(Ref{Any}(Matrix[])) === Matrix
+
 # issue #64751: both methods are partial matches with the same compilation signature;
 # recording the varargs one must leave dispatch to the tuple one alone
 f64751(::DataType, ::Tuple) = :tuple
@@ -9207,6 +9660,28 @@ for T in (Vector, Dict, Set, Pair, Complex)
 end
 @test length(Base.specializations(which(e64919, (UnionAll,)))) <= 2
 @test_throws MethodError e64919(Rational)
+
+# if too many other methods overlap for its compilation signature to be cached, a method
+# does not get a MethodInstance for each new argument type
+manyoverlaps(@nospecialize(x)) = 1
+manyoverlaps_va(x, @nospecialize(ys...)) = 1
+manyoverlaps_sparam(x::T, @nospecialize(y)) where {T} = T
+for i in 1:40
+    @eval manyoverlaps(::Val{$i}) = 2
+    @eval manyoverlaps_va(::Int, ::Val{$i}) = 2
+    @eval manyoverlaps_sparam(::Integer, ::Val{$i}) = 2
+end
+for i in 41:80
+    @test manyoverlaps(Val(i)) === 1
+    @test manyoverlaps(Val{i}) === 1
+    @test manyoverlaps(Val(i - 40)) === 2
+    @test manyoverlaps_va(1, Val(i)) === 1
+    @test manyoverlaps_sparam(1, Val(i)) === Int
+    @test manyoverlaps_sparam(0x1, Val(i)) === UInt8
+end
+@test length(Base.specializations(which(manyoverlaps, (Any,)))) < 10
+@test length(Base.specializations(which(manyoverlaps_va, (Int, Any)))) < 10
+@test length(Base.specializations(which(manyoverlaps_sparam, (Any, Any)))) < 10
 
 f48950(::Union{Int,d}, ::Union{c,Nothing}...) where {c,d} = 1
 @test f48950(1, 1, 1) == 1
@@ -9372,6 +9847,11 @@ end
 @overlay mt cos(x::Float64) = 2
 # parametric function def
 @overlay mt tan(x::T) where {T} = 3
+# function def with keyword arguments (#58700)
+let m = @overlay mt tan(x::Int, y=1; k=1) = 3
+    @test isa(m, Method)
+    @test m.sig == Tuple{typeof(tan), Int, Any}
+end
 # block form, including docstrings and other macros
 @overlay mt begin
     """
@@ -9519,7 +9999,83 @@ end
 @test Core.Compiler.return_type(Base.front, Tuple{Tuple{Int,Vararg{Int}}}) === Tuple{Vararg{Int}}
 @test Tuple{Vararg{Int}} === Union{Tuple{Int}, Tuple{}, Tuple{Int, Int, Vararg{Int}}}
 @test (Tuple{Vararg{T}} where T) === (Union{Tuple{T, T, Vararg{T}}, Tuple{}, Tuple{T}} where T)
-@test_broken (Tuple{Vararg{T}} where T) === Union{Tuple{T, T, Vararg{T}} where T, Tuple{}, Tuple{T} where T}
+@test (Tuple{Vararg{T}} where T) === Union{Tuple{T, T, Vararg{T}} where T, Tuple{}, Tuple{T} where T}
+# it doesn't matter if the `where` is around the union or around its components
+@test (Union{Tuple{}, Tuple{T,Vararg{T}}} where T) == Union{Tuple{}, Tuple{T,Vararg{T}} where T}
+@test (Union{Tuple{}, Tuple{T,Vararg{T}}} where T<:Real) == Union{Tuple{}, Tuple{T,Vararg{T}} where T<:Real} == (Tuple{Vararg{T}} where T<:Real)
+@test (Union{Tuple{T,T}, Tuple{T,T,T,Vararg{T}}} where T) == Union{Tuple{T,T} where T, Tuple{T,T,T,Vararg{T}} where T} == (Tuple{T,T,Vararg{T}} where T)
+@test (Union{Tuple{}, Tuple{Pair{T,S},Vararg{Pair{T,S}}} where S} where T) == Union{Tuple{}, Tuple{Pair{T,S},Vararg{Pair{T,S}}} where {T,S}}
+let S = TypeVar(:S) # still free
+    @test Union{Tuple{Pair{S,T}} where T, Tuple{Pair{S,U},Pair{S,U},Vararg{Pair{S,U}}} where U} ===
+        (Tuple{Pair{S,U},Vararg{Pair{S,U}}} where U)
+end
+@test Union{Tuple{Vararg{T,2}} where T, Tuple{T,T,T,Vararg{T}} where T} == (Tuple{T,T,Vararg{T}} where T)
+# only some of the components have a `where`
+@test Union{Tuple{}, Tuple{Vector}, Tuple{Vector{T},Vector{T},Vararg{Vector{T}}} where T} == (Tuple{Vararg{Vector{T}}} where T)
+@test Union{Tuple{}, Tuple{Vector{T}} where T, Tuple{Vector,Vector,Vararg{Vector}}} == Tuple{Vararg{Vector}}
+# unrelated components don't matter, wherever they are sorted
+struct VarargUnionOther x end
+for S in (Int, String, VarargUnionOther, Vector, Tuple{String})
+    @test (Union{Tuple{}, S, Tuple{T,Vararg{T}}} where T) == Union{Tuple{}, S, Tuple{T,Vararg{T}} where T} == Union{S, Tuple{Vararg{T}} where T}
+end
+# the tuples have to be the same except for their length
+@test !((Tuple{Vararg{T}} where T) <: Union{Tuple{}, Tuple{T,T,Vararg{T}} where T})
+@test !(Tuple{String} <: Union{Tuple{}, Tuple{T} where T<:Real, Tuple{T,T,Vararg{T}} where T})
+@test !(Tuple{Int,Float64} <: Union{Tuple{}, Tuple{T} where T, Tuple{T,T,Vararg{T}} where T})
+@test Union{Tuple{}, Tuple{T,Vararg{T,N}} where {T,N}} == Union{Tuple{}, Tuple{T,Vararg{T}} where T} # both of these
+# the length may be written as a variable (#56732)
+let A = Tuple{Int,Vararg{Int}}, A′ = Tuple{Int,Vararg{Int,N}} where N,
+    B = Tuple{Float64,Vararg{Float64}}, B′ = Tuple{Float64,Vararg{Float64,N}} where N
+    @test A == A′ && B == B′
+    @test Tuple{Vararg{Int}} === Union{Tuple{}, A′}
+    @test Tuple{Vararg{Int}} === Union{Tuple{Int}, Tuple{}, Tuple{Int,Int,Vararg{Int,N}} where N}
+    @test (Tuple{Vararg{T}} where T) === (Union{Tuple{}, Tuple{T,Vararg{T,N}} where N} where T)
+    # both of them take the `Tuple{}`
+    @test Union{Tuple{}, A, B} === Union{Tuple{}, A′, B} === Union{Tuple{}, A, B′} === Union{Tuple{}, A′, B′}
+    # unrelated components that are sorted between the tuples don't matter
+    @test Union{Tuple{}, Int, A} === Union{Tuple{}, Int, A′} === Union{Int, Tuple{Vararg{Int}}}
+    @test Union{Tuple{Int,Int}, Tuple{String}, Tuple{Int,Int,Int,Vararg{Int}}} ===
+        Union{Tuple{String}, Tuple{Int,Int,Vararg{Int}}}
+    # if nothing else is left, it is still possible to apply it to a length
+    @test Union{A′, Union{}}{2} === Union{A′, Tuple{Int,Int}}{2} === NTuple{3,Int}
+    # `N` is more than just the length
+    @test !(Tuple{Val{3},Val{3}} <: Union{Tuple{}, Tuple{Val{N},Vararg{Val{N},N}} where N})
+    @test Tuple{Val{1},Val{1}} <: Union{Tuple{}, Tuple{Val{N},Vararg{Val{N},N}} where N}
+end
+# the result doesn't depend on the order in which the components are added
+let A = Tuple{Int,Vararg{Int}}, B = Tuple{Float64,Vararg{Float64}}
+    for (components, U) in (
+            # a shorter tuple that fits more than one vararg tuple
+            ((Tuple{}, A, B), Union{Tuple{Vararg{Int}}, Tuple{Vararg{Float64}}}),
+            # a shorter tuple that is contained in another component
+            ((Tuple{}, A, Tuple{Vararg{String}}), Union{Tuple{Vararg{Int}}, Tuple{Vararg{String}}}),
+            ((Tuple{}, A, NTuple{N,String} where N), Union{Tuple{Vararg{Int}}, NTuple{N,String} where N}),
+            ((Tuple{Int}, Tuple{Real}, Tuple{Int,Int,Vararg{Int}}), Union{Tuple{Real}, A}),
+            ((Tuple{Int}, Tuple{Int,Vararg{Real}}, Tuple{Int,Int,Vararg{Int}}), Tuple{Int,Vararg{Real}}),
+            # a component that becomes redundant
+            ((Tuple{Real}, A, Tuple{Real,Real,Vararg{Real}}), Tuple{Real,Vararg{Real}}),
+            # unrelated components that are sorted between the tuples
+            ((Tuple{}, Int, A), Union{Int, Tuple{Vararg{Int}}}),
+            ((Tuple{Int,Int}, Tuple{String}, Tuple{Int,Int,Int,Vararg{Int}}), Union{Tuple{String}, Tuple{Int,Int,Vararg{Int}}}))
+        @test Union{components...} == U
+        for (i, j, k) in ((1, 2, 3), (2, 3, 1), (3, 1, 2))
+            a, b, c = components[i], components[j], components[k]
+            @test Union{Union{a, b}, c} == Union{c, Union{b, a}} == U
+        end
+    end
+    @test (Union{Union{Tuple{}, A}, Tuple{T,Vararg{T}}} where T) == (Union{Union{Tuple{}, Tuple{T,Vararg{T}}}, A} where T)
+    # except if a vararg tuple is removed before a shorter one is added, as subtyping doesn't
+    # compare vararg tuples length by length
+    @test_broken Union{Union{Tuple{Int}, Tuple{Int,Int,Vararg{Int}}}, Tuple{Real,Real,Vararg{Real}}} ==
+        Union{Tuple{Int}, Union{Tuple{Int,Int,Vararg{Int}}, Tuple{Real,Real,Vararg{Real}}}}
+    # nor does it depend on how a component is written
+    let T = Union{Int,Float64}
+        @test Union{Tuple{T}, Tuple{T,T,Vararg{T}}} == Union{Tuple{Int}, Tuple{Float64}, Tuple{T,T,Vararg{T}}} == Tuple{T,Vararg{T}}
+    end
+    # tuples are not merged if there is a gap between their lengths
+    @test Union{Tuple{}, Tuple{Int,Int,Vararg{Int}}} != Tuple{Vararg{Int}}
+    @test !(Tuple{Int} <: Union{Tuple{}, B, Tuple{Int,Int,Vararg{Int}}})
+end
 
 @test sizeof(Pair{Union{typeof(Union{}),Nothing}, Union{Type{Union{}},Nothing}}(Union{}, Union{})) == 2
 
@@ -9729,6 +10285,11 @@ module AmbiguousUsing60659
     @test_throws UndefVarError X
 end
 
+# `Int == Union{S,T}` with `S == Int` holds for every `T<:Int`, so `T` has no value
+sparam_upper_bound(::Vector{Type{Union{S,T}}}) where {S,T} = @isdefined(T)
+@test !sparam_upper_bound(Type{Int}[])
+@test !sparam_upper_bound(Type{Any}[])
+
 # Behavior of TypeVar with lower bound
 f_def_typevar_with_lowerbound(x::T) where {T>:Int} = @isdefined(T) ? T : false
 let r = f_def_typevar_with_lowerbound(1.0)
@@ -9736,6 +10297,18 @@ let r = f_def_typevar_with_lowerbound(1.0)
 end
 f_value_typevar_with_lowerbound(x::T) where {T>:Int} = T
 @test_throws UndefVarError(:T, :static_parameter) f_value_typevar_with_lowerbound(1.0)
+# A call that leaves no type but the declared bound defines `T`
+f_only_typevar_with_lowerbound(::Type{>:T}) where {T>:Int} = T
+@test f_only_typevar_with_lowerbound(Int) === Int
+# `T` could also be `Vector`
+f_more_typevar_with_lowerbound(::Type{>:Vector{<:T}}) where {T>:Vector{Int}} = T
+@test_throws UndefVarError(:T, :static_parameter) f_more_typevar_with_lowerbound(Vector{<:Vector})
+# `Type{<:Ref{Int}}` leaves only `Int`, but includes the call with `Union{}`, which doesn't
+f_ref_typevar_with_lowerbound(::Type{<:Ref{>:T}}) where {T>:Int} = @isdefined(T)
+@test !(r -> f_ref_typevar_with_lowerbound(r[]))(Ref{Type{<:Ref{Int}}}(Union{}))
+# `T` is the argument, not the equal declared bound
+f_inv_typevar_with_lowerbound(::Type{T}) where {T>:(Tuple{S} where S<:Int)} = T
+@test f_inv_typevar_with_lowerbound(Tuple{Int}) === Tuple{Int}
 
 # Static parameters constrained indirectly through other static-parameter bounds
 # are defined.
@@ -9761,6 +10334,22 @@ end
 @test gtuple_sparam_value_62099(Tuple{Type{Int}}) === Type{Int}
 @test gvararg_sparam_value_62099(Tuple{Type{Int}}) === Type{Int}
 
+# `Vector{Union{}}` matches `Vector{<:Vector{T}}` for every `T`
+f1_sparam_in_bound(::Vector{<:Vector{T}}) where {T} = @isdefined(T)
+f2_sparam_in_bound(::Type{<:Vector{<:Vector{T}}}) where {T} = @isdefined(T)
+f3_sparam_in_bound(::Type{<:Vector{<:S}}) where {T,S<:Vector{T}} = @isdefined(T)
+f4_sparam_in_bound(::Vector{<:Vector{T}}, ::T) where {T} = T
+let g(f, ::Type{D}, r) where {D} = f(r[]::D)
+    @test g(f1_sparam_in_bound, Vector{<:Vector{Int}}, Ref{Any}(Vector{Int}[]))
+    @test !g(f1_sparam_in_bound, Vector{<:Vector{Int}}, Ref{Any}(Union{}[]))
+    @test !g(f1_sparam_in_bound, Vector{<:Vector{Union{}}}, Ref{Any}(Union{}[]))
+    @test !g(f2_sparam_in_bound, Type{<:Vector{<:Vector{Int}}}, Ref{Any}(Vector{Union{}}))
+    @test !g(f3_sparam_in_bound, Type{<:Vector{<:Vector{Int}}}, Ref{Any}(Vector{Union{}}))
+    @test Type{Int} <: Base.infer_return_type(f4_sparam_in_bound, (Vector{<:Vector{Integer}}, Int)) # for `Union{}[]`
+end
+# A `Zip{Tuple{V}}` has a field of type `Tuple{V}`, so `V` is never `Union{}`
+@test Base.infer_return_type(x -> Base.IteratorSize(zip(x)), (AbstractVector{Int},)) == Base.HasShape{1}
+
 # An inferred / constant-folded type must not contain a `(tvar, constrains_bool)`
 # SimpleVector pair as a type parameter. The intersection-env svec format must
 # stay confined to env entries; downstream consumers of intersection results
@@ -9780,6 +10369,48 @@ end
 let T = TypeVar(:T)
     a = UnionAll(T, Union{Vector{T}, Int64})
     @test Union{T, a} == Union{a, T} == Union{T, Int64, Vector}
+end
+
+# This transform must not make a variable diagonal in one component that is not
+# diagonal in the whole, because it occurs in invariant position in another one.
+let Pt = Union{Tuple{T,T}, Vector{T}} where T<:Real
+    f(::Nothing) = 1
+    f(::Union{Nothing, Pt}) = 2
+    f(::Any) = 3
+    @test (1, 2.0) isa Pt
+    @test (1, 2.0) isa Union{Nothing, Pt}
+    @test f((1, 1)) == f((1, 2.0)) == f([1]) == 2
+    @test f((1, "")) == f(Any[1]) == 3
+    @test Pt <: Union{Nothing, Pt} == Union{Pt, Nothing}
+    @test Union{Union{Nothing, Pt}, Missing} == Union{Nothing, Union{Missing, Pt}}
+    @test Union{Pt, Vector{Int}, Tuple{Int, Float64}} === Pt
+    @test Union{Nothing, Union{Tuple{Real, Real}, Vector{T}} where T<:Real} == Union{Nothing, Pt}
+end
+let V = Vector{T} where T<:Real
+    for (X, x) in Any[
+            (Union{Tuple{Vararg{T}}, Vector{T}} where T, (1, 2.0)),
+            (Union{Tuple{Tuple{T}, Union{T, Nothing}}, Type{T}} where T, ((1,), 2.0)),
+            # diagonal in a bound
+            (Union{S, Vector{T}} where {T, S<:Tuple{T, T}}, (1, 2.0)),
+            (Union{Tuple{T, S}, Vector{T}} where {T, S<:T}, (1, 2.0)),
+            # the invariant occurrence is in a bound
+            (Union{Tuple{T, T}, Set{S}} where {T, S<:Vector{T}}, (1, 2.0)),
+            # inside another `Union` and `where`
+            (Union{Vector{T}, Union{Tuple{S, S, T, T}, Vector{S}} where S} where T, (1, 2.0, 1, 2.0)),
+            ]
+        @test x isa X
+        @test x isa Union{Nothing, X}
+        @test x isa Union{X, Nothing}
+        @test X <: Union{Nothing, X}
+        # also as a parameter of another type
+        @test Tuple{typeof(x)} <: Tuple{Union{Nothing, X}}
+    end
+    # it still applies where it makes no difference
+    @test Union{Nothing, Union{T, Vector{T}} where T<:Real} === Union{Nothing, Real, V}
+    @test Union{Nothing, Union{Tuple{T, T}, Tuple{T}} where T} ===
+        Union{Nothing, Tuple{T} where T, Tuple{T, T} where T}
+    @test Union{Nothing, Union{Tuple{T, T, Vector{T}}, Vector{T}} where T<:Real} ===
+        Union{Nothing, V, Tuple{T, T, Vector{T}} where T<:Real}
 end
 
 # Vector/Memory with Type{Union{}} elements: the element layout aliases the
@@ -9881,6 +10512,9 @@ pinned_gci_62001(::Type{<:PinnedSA62001{<:PinnedPL62001}}, ::Type{<:Type{Val{S}}
 # a generated function's generator receives the representative value
 @generated pinned_gg_62001(::Type{<:Type{Val{S}}}) where {S} = QuoteNode(S)
 @test pinned_gg_62001(Type{Val{pinned_schema_62001}}) === pinned_schema_62001
+# `Vector` has a type variable of its own, but it is still the value of `T`
+@generated unionall_sparam(::Type{Pair{T,<:T}}) where {T} = QuoteNode(T)
+@test unionall_sparam(Pair{Vector,<:Vector}) === Vector
 
 # The PhiC slot for a union of singletons can hold just the selector.
 # The catch block must reload it after the last assignment in the try block.
@@ -9910,8 +10544,9 @@ end
 @test phic_narrowed(false, Ref{AbstractFloat}(1.5)) === 1.5
 @test phic_narrowed(true, Ref{AbstractFloat}(1.5)) === nothing
 
-# The value of a variable that is undefined on entry to a `try` may be copied through the
-# PhiC slot and by phi nodes, but nothing may look at its type or its fields.
+# The value of a variable that is undefined on entry to a `try` may be copied through the PhiC
+# slot and by phi nodes. Its box may be null, so its type tag and fields must not be read without
+# a check. If it is a union without a box, it needs a valid index.
 @noinline throw_if(c::Bool) = c && error()
 function undef_phic_union(c::Bool, d::Bool)
     if c
@@ -10000,8 +10635,8 @@ function undef_phic_loop(d::Bool, @nospecialize(y))
 end
 @test undef_phic_loop(true, 1.5) == [1.5, 1.5]
 @test undef_phic_loop(false, 1.5) == [:undef, nothing]
-# The same for boxes that are picked by the bits of the value: these are what the register held,
-# so the calls to `use_ints` leave a large integer in as many registers as possible.
+# The same for a `Bool` or `UInt8`, whose bits pick the box. If these are not frozen, the box or
+# its index is whatever a register held, so `use_ints` is called to leave large integers there.
 @noinline use_ints(a::Int, b::Int, c::Int, d::Int, e::Int, f::Int) = Base.inferencebarrier(a)::Int
 @noinline opaque_uint8(x) = Base.inferencebarrier(x)::UInt8
 @noinline sink_any(@nospecialize(x)) = Base.inferencebarrier(x)
@@ -10134,6 +10769,7 @@ module Issue61347
 abstract type A{T} end
 abstract type C{Y, Z} end
 struct Swap{T, U} <: C{Swap{U, T}, U} end  # finite: the parameters only move
+struct Bounded{T, U} <: A{Bounded{V, T} where {W, V<:Bounded{Int, W}}} end  # finite, too
 end
 let M = Issue61347
     @test_throws "structurally increasing" @eval M struct S2{T} <: A{S2{A{T}}} end
@@ -10158,6 +10794,15 @@ struct Bar{T}; x::Foo{T, Nothing}; end
 end
 @test fieldtype(LazySuperBound.Bar{LazySuperBound.NewT}, :x) === LazySuperBound.Foo{LazySuperBound.NewT, Nothing}
 
+# making the union asks `N{Int} <: A{Int}`, which the declared supertype of `N` can tell
+module SuperInOwnUnion
+abstract type A{X} end
+struct N{T} <: A{Vector{Union{A{T}, N{T}}}} end
+end
+let A = SuperInOwnUnion.A, N = SuperInOwnUnion.N
+    @test supertype(N{Int}) === A{Vector{Union{A{Int}, N{Int}}}}
+end
+
 # the bound check of an instantiation's supertype needs that supertype: a circular
 # constraint, as for a definition, not an infinite recursion
 module SuperSeesItself
@@ -10166,6 +10811,49 @@ abstract type B{X<:A} end
 struct S{T} <: A{B{S{T}}} end
 end
 @test_throws "circular type parameter constraint" SuperSeesItself.S{Int}
+
+# but a field of a type it mentions can have that bound (#65229)
+module SuperInField
+abstract type A{X} end
+struct B{X<:A} end
+struct C{X,I}; b::B{X}; end
+struct S{T} <: A{C{S{T},1}} end
+struct Q <: A{C{Q,1}} end
+@eval struct Many{T} <: A{Tuple{$((:(C{Many{T},$i}) for i in 1:2000)...)}} end
+# `W{U,1}` below the `where` is not cached
+struct W{T,N} <: A{C{W{U,N} where U,1}} end
+# the bounds of `D` and `F` depend on each other
+abstract type D{X<:A} end
+struct E{X} <: D{X} end
+abstract type F{X<:D} <: A{X} end
+struct R{T} <: F{E{R{T}}} end
+end
+let M = SuperInField
+    @test fieldtype(M.C{M.S{Int},1}, :b) === M.B{M.S{Int}}
+    @test fieldtype(M.C{M.Q,1}, :b) === M.B{M.Q}
+    many = supertype(M.Many{Int}).parameters[1]
+    @test all(T -> fieldtype(T, :b) === M.B{M.Many{Int}}, fieldtypes(many))
+    W1 = M.W{<:Any,1}
+    @test fieldtype(supertype(M.W{Int,1}).parameters[1], :b) === M.B{W1}
+    @test_throws "circular type parameter constraint" M.R{Int}
+end
+
+# if a supertype can't be made, the types that waited for it are completed
+module SuperFails
+abstract type A{X} end
+struct B{X<:Integer} end
+struct C{X}; x::X; end
+struct K{X,T} <: A{C{T}} end
+struct S{T} <: A{Tuple{K{S{T},T}, B{C{T}}}} end
+struct U{T,X} <: A{Tuple{C{Tuple{T}}, B{T}}} end
+struct F{T}; u::U{T,X} where X; end
+end
+let M = SuperFails
+    err = try M.S{Int} catch e; e end
+    @test err.got === M.C{Int}
+    @test fieldtype(M.F{String}, :u) === Union{}
+    @test M.C{Tuple{String}}.layout != C_NULL
+end
 
 # A type cached while another one is being built, and which mentions it, is
 # cached only once that one is complete: a failed construction leaves nothing
@@ -10254,4 +10942,32 @@ for _ in 1:2
     @test Base.inferencebarrier(vtail_t)(Int, Vector, Union{}) == 1
     @test Base.inferencebarrier(vtail_t)(Int, Vector, Union{}, Int) == 1
     @test Base.inferencebarrier(vtail_t)(Int, Vector, 1) == 2
+end
+
+# types that are `===` can hold different `TypeVar`s: code that is specialized for one of
+# them must not use the variables of another one
+let varindex(T) = findfirst(p -> p === T.var, T.body.parameters)
+    own(U::Type{T}, v) where {T} = U.var === v
+    applied(U::Type{T}) where {T} = (U{Int}.var === U.body.var,
+        Tuple{U}.parameters[1].var === U.var, Union{U,Int}.b.var === U.var)
+    field(U::Type{T}, v) where {T} = fieldtype(U, 1).b.var === v
+    for _ in 1:2
+        U = Pair{A,Ref{B}} where {A,B}
+        @test varindex(Array{T,1} where T) == 1
+        @test own(U, U.var)
+        @test applied(U) === (true, true, true)
+        @test field(Union{Tuple{Int},Tuple{U}}, U.var)
+    end
+end
+# `T` is the same object in a method and in its closures
+let varindex(::Type{T}) where {T} = findfirst(p -> p === T.var, T.body.parameters)
+    @test varindex(Array{T,1} where T) == 1
+end
+
+# inferring a top-level expression must not change its source, which may run again
+let thk = Meta.lower(@__MODULE__, :(let s = 0; for i in 1:3; s += i; end; s; end))
+    src = thk.args[1]::Core.CodeInfo
+    @test Core.eval(@__MODULE__, thk) == 6
+    @test src.ssavaluetypes isa Int
+    @test Core.eval(@__MODULE__, thk) == 6
 end

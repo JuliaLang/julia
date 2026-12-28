@@ -50,8 +50,7 @@ end
 6   TestMod.#no_method_f#no_method_f##0
 7   (new %₆)
 8   (= slot₁/no_method_f %₇)
-9   slot₁/no_method_f
-10  (return %₉)
+9   (return %₇)
 
 ########################################
 # Closure which sets the value of a captured variable
@@ -129,7 +128,7 @@ end
 20  (call core.svec %₁₇ %₁₈ %₁₉)
 21  (call core.define_method TestMod TestMod.f %₂₀
     --- code_info
-    slots: [slot₁/#self#(!read) slot₂/x(single_assign) slot₃/g(single_assign,called) slot₄/x(!read) slot₅/x(!read)]
+    slots: [slot₁/#self#(!read) slot₂/x(single_assign) slot₃/g(single_assign,called) slot₄/x slot₅/x]
     1   (= slot₅/x slot₂/x)
     2   slot₅/x
     3   (= slot₅/x (call core.Box %₂))
@@ -187,7 +186,7 @@ end
 20  (call core.svec %₁₇ %₁₈ %₁₉)
 21  (call core.define_method TestMod TestMod.foo %₂₀
     --- code_info
-    slots: [slot₁/#self#(!read) slot₂/x(single_assign) slot₃/#->#(single_assign) slot₄/x(!read)]
+    slots: [slot₁/#self#(!read) slot₂/x(single_assign) slot₃/#->#(single_assign) slot₄/x]
     1   (= slot₄/x slot₂/x)
     2   TestMod.rand
     3   TestMod.Bool
@@ -309,6 +308,35 @@ end
 26  (return %₂₅)
 
 ########################################
+# Local function with the name of its static parameter
+let
+    T(x::T) where T = x
+end
+#---------------------
+1   (call core.svec)
+2   (call core.svec)
+3   (call core.svec)
+4   (call core.eval_closure_type TestMod :#T#T##0 %₁ %₂ %₃)
+5   latestworld
+6   TestMod.#T#T##0
+7   (new %₆)
+8   (call core.TypeVar :T)
+9   TestMod.#T#T##0
+10  (call core.svec %₉ %₈)
+11  (call core.svec %₈)
+12  SourceLocation:2
+13  (call core.svec %₁₀ %₁₁ %₁₂)
+14  (call core.define_method TestMod core.nothing %₁₃
+    --- code_info
+    slots: [slot₁/#self#(!read) slot₂/x]
+    1   slot₂/x
+    2   (return %₁)
+15  latestworld
+16  (= slot₁/T %₇)
+17  slot₁/T
+18  (return %₁₇)
+
+########################################
 # Closure captures with `isdefined`
 function f(x)
     function g()
@@ -417,7 +445,7 @@ end
 11  SourceLocation:3
 12  (call core.svec %₉ %₁₀ %₁₁)
 13  --- code_info
-    slots: [slot₁/#self#(!read) slot₂/x(!read)]
+    slots: [slot₁/#self#(!read) slot₂/x]
     1   TestMod.+
     2   (captured_local 1)
     3   (call core.isdefined %₂ :contents)
@@ -559,6 +587,34 @@ function f(::g) where {g}
 end
 
 ########################################
+# Error: Local function used as a type in the signature of an inner function
+function f()
+    Point(x::Int) = Point(Float64(x))
+    isindomain(p::Point) = !isinf(p.x)
+end
+#---------------------
+syntax: local variable `Point` cannot be used in the signature of an inner function
+@ :3
+function f()
+    Point(x::Int) = Point(Float64(x))
+    isindomain(p::Point) = !isinf(p.x)
+#                 └───┘
+end
+
+########################################
+# Error: Argument captured by a closure in the signature of an inner function
+function f(T)
+    g(x::Vector{(() -> T)()}) = x
+end
+#---------------------
+syntax: argument `T` cannot be used in the signature of an inner function
+@ :2
+function f(T)
+    g(x::Vector{(() -> T)()}) = x
+#                └─────┘
+end
+
+########################################
 # Opaque closure (y is single-assigned before capture, no Box needed)
 let y = 1
     Base.Experimental.@opaque (x, z::T)->2x + y - z
@@ -603,6 +659,24 @@ Base.Experimental.@opaque (x; y=1)->2x
 #                         └──────┘
 
 ########################################
+# Error: Opaque closure with default args in a `function` with `where`
+Base.Experimental.@opaque function (x::T=1) where {T}; 2x; end
+#---------------------
+syntax: opaque closure cannot have optional or keyword arguments
+@ :1
+Base.Experimental.@opaque function (x::T=1) where {T}; 2x; end
+#                                   └────┘
+
+########################################
+# Error: Opaque closure from a named function
+Base.Experimental.@opaque function f(x); 2x; end
+#---------------------
+syntax: expected `->` expression or anonymous `function`
+@ :1
+Base.Experimental.@opaque function f(x); 2x; end
+#                         └────────────────────┘
+
+########################################
 # Mutually recursive closures
 let
     function recursive_a()
@@ -629,7 +703,7 @@ end
 14  (call core.svec %₁₁ %₁₂ %₁₃)
 15  (call core.define_method TestMod core.nothing %₁₄
     --- code_info
-    slots: [slot₁/#self#(!read) slot₂/recursive_b(!read)]
+    slots: [slot₁/#self#(!read) slot₂/recursive_b]
     1   (call core.getfield slot₁/#self# :recursive_b)
     2   (call core.isdefined %₁ :contents)
     3   (gotoifnot %₂ label₅)
@@ -784,7 +858,7 @@ let T=Blah
     x
 end
 #---------------------
-slots: [slot₁/#self#(!read) slot₂/tmp(!read)]
+slots: [slot₁/#self#(!read) slot₂/tmp]
 1   2.0
 2   (call core.getfield slot₁/#self# :x)
 3   (call core.getfield slot₁/#self# :T)
@@ -883,7 +957,7 @@ end
 20  (call core.svec %₁₇ %₁₈ %₁₉)
 21  (call core.define_method TestMod TestMod.f_ternary %₂₀
     --- code_info
-    slots: [slot₁/#self#(!read) slot₂/x slot₃/#->#(single_assign) slot₄/y(single_assign) slot₅/(!read)]
+    slots: [slot₁/#self#(!read) slot₂/x slot₃/#->#(single_assign) slot₄/y(single_assign) slot₅/]
     1   TestMod.>
     2   (call %₁ slot₂/x 0)
     3   (gotoifnot %₂ label₇)
@@ -997,7 +1071,7 @@ end
 20  (call core.svec %₁₇ %₁₈ %₁₉)
 21  (call core.define_method TestMod TestMod.f_arg_reassign %₂₀
     --- code_info
-    slots: [slot₁/#self#(!read) slot₂/x(single_assign) slot₃/#->#(single_assign) slot₄/x(!read)]
+    slots: [slot₁/#self#(!read) slot₂/x(single_assign) slot₃/#->#(single_assign) slot₄/x]
     1   (= slot₄/x slot₂/x)
     2   (= slot₄/x 1)
     3   TestMod.#f_arg_reassign##0#f_arg_reassign##1
@@ -1042,7 +1116,7 @@ end
 18  (call core.svec %₁₅ %₁₆ %₁₇)
 19  (call core.define_method TestMod core.nothing %₁₈
     --- code_info
-    slots: [slot₁/#self#(!read) slot₂/y(!read)]
+    slots: [slot₁/#self#(!read) slot₂/y]
     1   (call core.getfield slot₁/#self# :y)
     2   (call core.isdefined %₁ :contents)
     3   (gotoifnot %₂ label₅)
@@ -1137,7 +1211,7 @@ end
 20  (call core.svec %₁₇ %₁₈ %₁₉)
 21  (call core.define_method TestMod TestMod.f_typed_local_no_box %₂₀
     --- code_info
-    slots: [slot₁/#self#(!read) slot₂/x(single_assign) slot₃/#->#(single_assign) slot₄/tmp(!read)]
+    slots: [slot₁/#self#(!read) slot₂/x(single_assign) slot₃/#->#(single_assign) slot₄/tmp]
     1   1
     2   TestMod.Int
     3   (= slot₄/tmp %₁)
@@ -1169,6 +1243,6 @@ end
     [:-> [:tuple] [:block]]
 ]
 #---------------------
-syntax: top level code was found outside any top level context. `@generated` functions may not contain closures, including `do` syntax and generators/comprehension
+syntax: `@generated` functions may not contain closures, including `do` syntax and generators/comprehension
 @ :1
 └───Expression: ::tombstone

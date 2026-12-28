@@ -135,6 +135,18 @@ static std::atomic<int> Damaged = 0;
 // can outlive static destructors.
 static std::string &DBPath = *new std::string;
 
+static std::string errorMessage(int Err) JL_NOTSAFEPOINT
+{
+#ifdef _OS_WINDOWS_
+    // mdb_strerror returns a pointer to its own stack frame for Win32 error codes, and
+    // GCC makes that a null pointer. ENOMEM and EINVAL are the errno values that LMDB
+    // itself returns on Windows too.
+    if (Err > 0 && Err != ENOMEM && Err != EINVAL)
+        return std::system_category().message(Err);
+#endif
+    return mdb_strerror(Err);
+}
+
 #define checkMDB(Err) (checkMDB_(Err, __LINE__))
 
 static int checkMDB_(int Err, int Line) JL_NOTSAFEPOINT
@@ -142,7 +154,7 @@ static int checkMDB_(int Err, int Line) JL_NOTSAFEPOINT
     if (Err == 0)
         return Err;
     if (!isFatalMDB(Err)) {
-        jl_safe_printf("objcache error (%d): %s\n", Line, mdb_strerror(Err));
+        jl_safe_printf("objcache error (%d): %s\n", Line, errorMessage(Err).c_str());
         return Err;
     }
     // Other processes may still have the database open, so leave removal to the user.
@@ -251,6 +263,8 @@ void ObjCache::initDB()
     checkMDB(mdb_env_set_mapsize(Env, OBJCACHE_CAPACITY * 2));
     OpenErr = mdb_env_open(Env, DBPath.c_str(), MDB_NOSYNC | MDB_NOTLS, 0640);
     if (int Err = OpenErr) {
+        // System errors are Win32 error codes on Windows, and errno values elsewhere.
+        int SysErr = uv_translate_sys_error(Err);
         // These are expected conditions, not errors: record them so the
         // REPL banner can explain why the cache is disabled.
         if (Err == MDB_REMOTE_FS)
@@ -265,12 +279,12 @@ void ObjCache::initDB()
         // other build has it open.
         else if (Err == MDB_VERSION_MISMATCH)
             DisabledNotice = "it was created by, or is in use by, an incompatible build of LMDB";
-        else if (Err == ENOSPC)
+        else if (SysErr == UV_ENOSPC)
             DisabledNotice = "no space is left for its lock files";
         // EPERM/EACCES: sandboxes (e.g. sandbox-exec on macOS CI) may deny
         // access to the lock files LMDB uses; the cache cannot work in
         // such environments, so disable it quietly.
-        else if (Err != ENOENT && Err != EPERM && Err != EACCES)
+        else if (SysErr != UV_ENOENT && SysErr != UV_EPERM && SysErr != UV_EACCES)
             checkMDB(Err);
         mdb_env_close(Env);
         goto cleanup;
@@ -321,14 +335,17 @@ void ObjCache::initDB()
     }
 
 #ifndef __clang_gcanalyzer__
-    uv_thread_create(
-        &WriterThread,
-        [](void *arg) {
-            auto *OC = static_cast<ObjCache *>(arg);
-            OC->writerThread();
-            OC->WriterExited.store(true, memory_order_release);
-        },
-        this);
+    if (uv_thread_create(
+            &WriterThread,
+            [](void *arg) {
+                auto *OC = static_cast<ObjCache *>(arg);
+                OC->writerThread();
+                OC->WriterExited.store(true, memory_order_release);
+            },
+            this)) {
+        DisabledNotice = "its writer thread could not be created";
+        goto cleanup_env;
+    }
 #endif
     Started = true;
     goto done;
@@ -727,7 +744,7 @@ std::string ObjCache::compact(const char *Dir)
     if (int Err = mdb_env_copy2(Env, Dir, MDB_CP_COMPACT)) {
         if (isFatalMDB(Err))
             checkMDB(Err);
-        return mdb_strerror(Err);
+        return errorMessage(Err);
     }
     return {};
 }
@@ -818,8 +835,9 @@ void ObjCache::writerThread()
             MDB_val Key = mdbVal(ObjKey);
             if (Obj) {
                 // Cache miss - write object
-                if (objectPageEstimate(Obj->getBufferSize(), PageSize) >
-                    OBJCACHE_EVICT_MAX_ENTRY_PAGES) {
+                if (Obj->getBufferSize() > OBJCACHE_CAPACITY ||
+                    objectPageEstimate(Obj->getBufferSize(), PageSize) >
+                        OBJCACHE_EVICT_MAX_ENTRY_PAGES) {
                     Obj.reset();
                     continue;
                 }
@@ -1042,9 +1060,12 @@ bool ObjCache::maybeEvictLRU(MDBTxn &Txn, size_t RoomFor)
             return false;
         }
         if (Evicted.empty()) {
-            if (BatchErr)
+            if (BatchErr) {
                 checkMDB(BatchErr);
-            return false;
+                return false;
+            }
+            // Nothing is left to evict
+            return Used() <= OBJCACHE_CAPACITY;
         }
 
         int Err = BatchErr ? BatchErr : Txn.commit();

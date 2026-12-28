@@ -3,7 +3,7 @@
 ### Multidimensional iterators
 module IteratorsMD
     import .Base: eltype, length, size, first, last, in, getindex, setindex!,
-                  min, max, zero, oneunit, isless, eachindex,
+                  min, max, minmax, zero, oneunit, isless, eachindex,
                   convert, show, iterate, promote_rule, to_indices, copy,
                   isassigned, lastindex, firstindex
 
@@ -134,6 +134,8 @@ module IteratorsMD
         CartesianIndex{N}(map(min, index1.I, index2.I))
     @inline max(index1::CartesianIndex{N}, index2::CartesianIndex{N}) where {N} =
         CartesianIndex{N}(map(max, index1.I, index2.I))
+    @inline minmax(index1::CartesianIndex{N}, index2::CartesianIndex{N}) where {N} =
+        (min(index1, index2), max(index1, index2))
 
     @inline (*)(a::Integer, index::CartesianIndex{N}) where {N} = CartesianIndex{N}(map(x->a*x, index.I))
     @inline (*)(index::CartesianIndex, a::Integer) = *(a,index)
@@ -881,6 +883,8 @@ end
     irest = ntuple(one, ndims(L.mask)-1)
     return iterate(L, (1, 1, irest, @inbounds Bc[1]))
 end
+@inline iterate(L::LogicalIndex{CartesianIndex{0},<:BitArray}) =
+    L.sum == 0 ? nothing : (CartesianIndex(), (1, 1, (), zero(UInt64)))
 @inline function iterate(L::LogicalIndex{<:Any,<:BitArray}, (i1, Bi, irest, c))
     Bc = L.mask.chunks
     while c == 0
@@ -934,6 +938,16 @@ ensure_indexable(I::Tuple{}) = ()
 @inline ensure_indexable(I::Tuple{Any, Vararg{Any}}) = (I[1], ensure_indexable(tail(I))...)
 @inline ensure_indexable(I::Tuple{LogicalIndex, Vararg{Any}}) = (collect(I[1]), ensure_indexable(tail(I))...)
 
+# A mask may have extra trailing dimensions of length 1. As a view collects the mask anyway, drop them
+# there, rather than add them to the parent: Base can't reshape an array to offset axes.
+@inline function rm_singleton_indices(ndims::NTuple{M,Any}, J1::LogicalIndex{CartesianIndex{N}}, Js...) where {M,N}
+    J1′ = N::Int > M::Int ? _leading_dims(J1, Val(M))::Vector{CartesianIndex{M}} : J1
+    return (J1′, rm_singleton_indices(IteratorsMD._splitrest(ndims, index_ndims(J1)), Js...)...)
+end
+_leading_dims(J, ::Val{M}) where {M} = CartesianIndex{M}[CartesianIndex(ntuple(d -> I[d], Val(M))) for I in J]
+# don't infer this if the number of dimensions is not known
+typeof(_leading_dims).name.concrete_only = true
+
 # In simple cases, we know that we don't need to use axes(A). Optimize those
 # until Julia gets smart enough to elide the call on its own:
 @inline to_indices(A, I::Tuple{Vararg{Union{Integer, CartesianIndex}}}) = to_indices(A, (), I)
@@ -944,10 +958,24 @@ _drop_zerodim(I::Tuple{CartesianIndex{0}, Vararg}) = (@inline; _drop_zerodim(tai
     _, indstail = IteratorsMD.split(inds, Val(N))
     (map(Fix1(to_index, A), I[1].I)..., to_indices(A, indstail, tail(I))...)
 end
-# For arrays of CartesianIndex, we just skip the appropriate number of inds
-@inline function to_indices(A, inds, I::Tuple{AbstractArray{CartesianIndex{N}}, Vararg}) where N
-    _, indstail = IteratorsMD.split(inds, Val(N))
-    (to_index(A, I[1]), to_indices(A, indstail, tail(I))...)
+# For arrays of CartesianIndex, we just skip the appropriate number of inds. The element type
+# may also be one that only includes them, as in `CartesianIndex[...]` or `Any[...]`
+@inline function to_indices(A, inds, I::Tuple{AbstractArray{T}, Vararg}) where {N, T>:CartesianIndex{N}}
+    I1 = _narrow_cartesian(I[1])
+    (to_index(A, I1), to_indices(A, _skip_inds(inds, I1), tail(I))...)
+end
+_skip_inds(inds, ::AbstractArray{CartesianIndex{N}}) where {N} = (@inline; IteratorsMD.split(inds, Val(N))[2])
+_skip_inds(inds, ::AbstractArray) = (@inline; safe_tail(inds))
+# Bounds checking and the indexing itself find N in the element type, so an array that does
+# hold CartesianIndex{N}s has to be converted to that element type
+_narrow_cartesian(I::AbstractArray{CartesianIndex{N}}) where {N} = I
+function _narrow_cartesian(I::AbstractArray)
+    any(i -> i isa CartesianIndex, I) || return I
+    i1 = first(I)
+    i1 isa CartesianIndex && all(i -> i isa typeof(i1), I) ||
+        throw(ArgumentError(LazyString("invalid index: ", limitrepr(I), " of type ", typeof(I),
+            "; an array with a `CartesianIndex` must hold only `CartesianIndex`es of the same dimensionality")))
+    return convert(AbstractArray{CartesianIndex{length(i1)}}, I)
 end
 # And boolean arrays behave similarly; they also skip their number of dimensions
 @inline function to_indices(A, inds, I::Tuple{AbstractArray{Bool, N}, Vararg}) where N
@@ -958,6 +986,10 @@ end
 @inline to_indices(A, I::Tuple{AbstractArray{Bool}}) = (_maybe_linear_logical_index(IndexStyle(A), A, I[1]),)
 _maybe_linear_logical_index(::IndexStyle, A, i) = to_index(A, i)
 _maybe_linear_logical_index(::IndexLinear, A, i) = LogicalIndex{Int}(i)
+# The linear indices of a vector start where its axis does, but those of a mask that is not a vector
+# start at 1. Unless both are the same, use the cartesian indices of the mask.
+@inline _maybe_linear_logical_index(::IndexLinear, A::AbstractVector, i) =
+    ndims(i) == 1 || axes1(A) isa AbstractOneTo ? LogicalIndex{Int}(i) : to_index(A, i)
 
 # Colons get converted to slices by `uncolon`
 @inline to_indices(A, inds, I::Tuple{Colon, Vararg}) =
@@ -1005,14 +1037,27 @@ getindex(t::Tuple,  i::CartesianIndex{1}) = getindex(t, i.I[1])
 
 @inline function _getindex(l::IndexStyle, A::AbstractArray, I::Union{Real, AbstractArray}...)
     @boundscheck checkbounds(A, I...)
-    return _unsafe_getindex(l, _maybe_reshape(l, A, I...), I...)
+    A′ = _maybe_first_dim(A, I...)
+    return _unsafe_getindex(l, _maybe_reshape(l, A′, I...), I...)
 end
-# But we can speed up IndexCartesian arrays by reshaping them to the appropriate dimensionality:
+# An array of `CartesianIndex{1}` is an index into the first dimension, and so is an index beside an
+# array of `CartesianIndex{0}`: that is how their bounds are checked. But the access to an element
+# takes it as a linear index, which is not the same if the first axis does not start at 1. In that
+# case, index into the vector along the first dimension. The omitted dimensions have length 1.
+@inline function _maybe_first_dim(A::AbstractArray, I...)
+    index_ndims(I...) isa Tuple{Any} || return A
+    length(I) == 1 && !(I[1] isa AbstractArray{CartesianIndex{1}}) && return A # linear index
+    ndims(A) > 1 && !(axes1(A) isa AbstractOneTo) || return A
+    return SubArray(A, (Slice(axes1(A)), map(first, tail(axes(A)))...))
+end
+# But we can speed up linear indexing into IndexCartesian arrays by reshaping them to a vector.
+# Several indices need no reshape: `A[i, j, ...]` itself handles omitted and extra trailing
+# dimensions, whereas a reshaped array has lost the offsets of the axes.
 _maybe_reshape(::IndexLinear, A::AbstractArray, I...) = A
 _maybe_reshape(::IndexCartesian, A::AbstractVector, I...) = A
 @inline _maybe_reshape(::IndexCartesian, A::AbstractArray, I...) = __maybe_reshape(A, index_ndims(I...))
-@inline __maybe_reshape(A::AbstractArray{T,N}, ::NTuple{N,Any}) where {T,N} = A
-@inline __maybe_reshape(A::AbstractArray, ::NTuple{N,Any}) where {N} = reshape(A, Val(N))
+@inline __maybe_reshape(A::AbstractArray, ::NTuple{1,Any}) = reshape(A, Val(1))
+@inline __maybe_reshape(A::AbstractArray, ::Tuple) = A
 
 function _unsafe_getindex(::IndexStyle, A::AbstractArray, I::Vararg{Union{Real, AbstractArray}, N}) where N
     # This is specifically not inlined to prevent excessive allocations in type unstable code
@@ -1057,7 +1102,8 @@ end
 function _setindex!(l::IndexStyle, A::AbstractArray, x, I::Union{Real, AbstractArray}...)
     @inline
     @boundscheck checkbounds(A, I...)
-    _unsafe_setindex!(l, _maybe_reshape(l, A, I...), x, I...)
+    A′ = _maybe_first_dim(A, I...)
+    _unsafe_setindex!(l, _maybe_reshape(l, A′, I...), x, I...)
     A
 end
 
@@ -1067,11 +1113,22 @@ function _generate_unsafe_setindex!_body(N::Int)
         @nexprs $N d->(I_d = unalias(A, I[d]))
         setindex_shape_check(x′, @ncall $N index_sizes I)
         X = eachindex(x′)
-        Xy = _prechecked_iterate(X)
-        @inbounds @nloops $N i d->I_d begin
-            (idx, state) = Xy::NTuple{2,Any}
-            @ncall $N setindex! A x′[idx] i
-            Xy = _prechecked_iterate(X, state)
+        if X isa CartesianIndices && !(@nany $N d->I_d isa LogicalIndex) &&
+                axes(x′) == @ncall $N index_shape I
+            # Same shape: one Cartesian iteration keeps the inner loop contiguous.
+            # It needs indices with `getindex`: `ensure_indexable` collects those of packages
+            # that only iterate, while a `LogicalIndex` uses the loop below, without allocating.
+            J = ensure_indexable(@ntuple $N I)
+            @inbounds for K in X
+                A[reindex(J, K.I)...] = x′[K]
+            end
+        else
+            Xy = _prechecked_iterate(X)
+            @inbounds @nloops $N i d->I_d begin
+                (idx, state) = Xy::NTuple{2,Any}
+                @ncall $N setindex! A x′[idx] i
+                Xy = _prechecked_iterate(X, state)
+            end
         end
         A
     end
@@ -1151,7 +1208,7 @@ function mightalias(A::SubArray, B::SubArray)
         # Each SubArray unaliases its own parent from its own indices upon construction, so if
         # the two parents are the same, then by construction one cannot alias the other's indices
         # and therefore this is the only test we need to perform:
-        return _indicesmightoverlap(A.indices, B.indices)
+        return _indicesmightoverlap(map(_int_range, A.indices), map(_int_range, B.indices))
     else
         A_parent_ids = dataids(A.parent)
         B_parent_ids = dataids(B.parent)
@@ -1165,13 +1222,27 @@ _parentsmatch(A::AbstractArray, B::AbstractArray) = A === B
 _parentsmatch(A::DenseArray, B::DenseArray) = elsize(A) == elsize(B) && pointer(A) == pointer(B) && size(A) == size(B)
 _parentsmatch(A::StridedArray, B::StridedArray) = elsize(A) == elsize(B) && pointer(A) == pointer(B) && strides(A) == strides(B)
 
+# Indices fit in an `Int`, but computing the intersection of two ranges may overflow in a smaller
+# or unsigned type
+_int_range(i) = i
+_int_range(r::Union{OneTo, UnitRange{<:Integer}}) = AbstractUnitRange{Int}(r)
+_int_range(r::StepRange{Int,Int}) = r
+function _int_range(r::StepRange{<:Integer})
+    start, stop = Int(first(r)), Int(last(r))
+    # With only one element, the step doesn't matter, and it may not fit in an `Int`
+    return StepRange(start, start == stop ? 1 : Int(step(r)), stop)
+end
+
 # Given two SubArrays with the same parent, check if the indices might overlap (returning true if unsure)
 _indicesmightoverlap(A::Tuple{}, B::Tuple{}) = true
 _indicesmightoverlap(A::Tuple{}, B::Tuple) = error("malformed subarray")
 _indicesmightoverlap(A::Tuple, B::Tuple{}) = error("malformed subarray")
 # For ranges, it's relatively cheap to construct the intersection
 @inline function _indicesmightoverlap(A::Tuple{AbstractRange{<:Real}, Vararg{Any}}, B::Tuple{AbstractRange{<:Real}, Vararg{Any}})
-    !isempty(intersect(A[1], B[1])) ? _indicesmightoverlap(tail(A), tail(B)) : false
+    # Put a unit range second: if it is first, the result is ascending, and `intersect` throws
+    # for a step of `typemin`, which cannot be negated.
+    overlap = A[1] isa AbstractUnitRange ? intersect(B[1], A[1]) : intersect(A[1], B[1])
+    !isempty(overlap) ? _indicesmightoverlap(tail(A), tail(B)) : false
 end
 # But in the common AbstractUnitRange case, there's an even faster shortcut
 @inline function _indicesmightoverlap(A::Tuple{AbstractUnitRange{<:Real}, Vararg{Any}}, B::Tuple{AbstractUnitRange{<:Real}, Vararg{Any}})
@@ -1210,8 +1281,9 @@ function copyto!(dest::AbstractArray{T1,N}, Rdest::CartesianIndices{N},
     @boundscheck checkbounds(dest, last(Rdest))
     @boundscheck checkbounds(src, first(Rsrc))
     @boundscheck checkbounds(src, last(Rsrc))
-    src′ = unalias(dest, src)
-    return _copyto_loops!(dest, Rdest, src′, Rsrc)
+    mightalias(dest, src) && return _copyto_aliased!(dest, (Rdest,), src, (Rsrc,),
+                                                     size(Rsrc), (CartesianIndices(size(Rsrc)),))
+    return _copyto_loops!(dest, Rdest, src, Rsrc)
 end
 
 function _copyto_loops!(dest::AbstractArray{T1,N}, Rdest::CartesianIndices{N},
@@ -2086,7 +2158,19 @@ end
 end
 @inline union_split(f, x, ::Tuple{}, args::Vararg{Any, N}) where {N} = f(x, args...)
 
+# Turn the result `h` of hashing one element into the seed for the next one.
+@inline function hash_accumulator(h, isstatic::Bool)
+    h isa UInt && return h
+    h = convert(UInt, h)
+    # A dynamic call of `hash` takes and returns a boxed `UInt`. Its result is inferred as `Any`, and
+    # so is `h` here. Don't assert its type: callers would then unbox the seed, and allocate a new
+    # box for the next such call. A static call takes its seed without a box, so it needs the assertion.
+    return isstatic ? h::UInt : h
+end
+
 function hash_shaped(A, h0::UInt, eltype_hint=())
+    # whether the calls of `hash` are static (with an `eltype_hint`, most of them)
+    isstatic = eltype_hint !== () || isconcretetype(eltype(A))
     h::UInt = h0
     # Axes are themselves AbstractArrays, so hashing them directly would stack overflow
     # Instead hash the tuple of firsts and lasts along each dimension
@@ -2096,26 +2180,27 @@ function hash_shaped(A, h0::UInt, eltype_hint=())
 
     if len < 8
         # for the shortest arrays we chain directly
+        p = h
         for elt in A
-            h = union_split(hash, elt, eltype_hint, h)
+            p = hash_accumulator(union_split(hash, elt, eltype_hint, p), isstatic)
         end
-        return h
+        return p::UInt
     elseif len < 32768
         # separate accumulator streams, unrolled
-        @nexprs 8 i -> p_i::UInt = h
+        @nexprs 8 i -> p_i = h
         off = firstindex(A) - 1
         n  = 1
         limit = len - 7
         while n <= limit
-            @nexprs 8 i -> p_i = union_split(hash, A[off + n + i - 1], eltype_hint, p_i)
+            @nexprs 8 i -> p_i = hash_accumulator(union_split(hash, A[off + n + i - 1], eltype_hint, p_i), isstatic)
             n += 8
         end
         while n <= len
-            p_1 = union_split(hash, A[off + n], eltype_hint, p_1)
+            p_1 = hash_accumulator(union_split(hash, A[off + n], eltype_hint, p_1), isstatic)
             n += 1
         end
         # fold all streams back together
-        @nexprs 8 i -> h = hash_mix_linear(p_i, h)
+        @nexprs 8 i -> h = hash_mix_linear(p_i::UInt, h)
         return hash_uint(h)
     else
         return _hash_fib(A, h)

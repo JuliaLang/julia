@@ -22,6 +22,7 @@ _register_if_missing(Base.transpose_adjoint_hint_handler, MethodError)
 _register_if_missing(Base.fielderror_listfields_hint_handler, FieldError)
 _register_if_missing(Base.fielderror_dict_hint_handler, FieldError)
 _register_if_missing(Base.apply_type_unionall_hint_handler, TypeError)
+_register_if_missing(Base.issubtype_typevar_hint_handler, TypeError)
 @testset "SystemError" begin
     err = try; systemerror("reason", Cint(0)); false; catch ex; ex; end::SystemError
     errs = sprint(Base.showerror, err)
@@ -149,6 +150,7 @@ module Issue41061
     f_nested(x::Vector{Vector{Float64}}) = 1
     f_nt(x::@NamedTuple{a::Int64, b::String}) = 1
     f_nt_mismatched(x::@NamedTuple{a::Int64}) = 1
+    f_nt_operator(x::@NamedTuple{var"+"::Int64}) = 1
     f_alias(x::AliasT{Int64}) = 1
     f_pair_str(x::Pair{Int64,Float64}, y::String) = 1
     struct ThreeParam{A,B,C} end
@@ -172,6 +174,8 @@ end
     # NamedTuple with matching field names diffs per-field
     Base.show_method_candidates(buf41061, MethodError(Issue41061.f_nt, ((a=1.0, b=:x),)))
     @test occursin("::@NamedTuple{a::!Matched{Int64}, b::!Matched{String}}", String(take!(buf41061)))
+    Base.show_method_candidates(buf41061, MethodError(Issue41061.f_nt_operator, ((var"+"=1.0,),)))
+    @test occursin("::@NamedTuple{var\"+\"::!Matched{Int64}}", String(take!(buf41061)))
     # NamedTuples with mismatched field names fall back to whole-arg highlight
     Base.show_method_candidates(buf41061, MethodError(Issue41061.f_nt_mismatched, ((b=Int64(1),),)))
     @test occursin("!Matched::@NamedTuple{a::Int64}", String(take!(buf41061)))
@@ -195,6 +199,27 @@ end
         s = String(take!(buf41061))
         @test occursin("\e[90m::Int64\e[39m\e[90m, \e[39m\e[91m::Int64\e[39m", s)
     end
+end
+
+module CandidatesTypeVars
+    f_eltype(x::Vector{T}, y::T, z::T) where {T} = 1
+    # the intersection of these signatures with copies of themselves takes exponential time
+    f_unions(x::Vector{NTuple{2,NTuple{2,Union{Nothing,T}}}}, y::T, z::Vector{T}) where {T} = 1
+    f_lengths(x::Vector{NTuple{N,NTuple{M,Union{Nothing,T}}}}, y::T, z::Vector{T}) where {N,M,T} = 1
+end
+@testset "arguments after a mismatch in a signature with type variables" begin
+    candidates(f, args...) = sprint(Base.show_method_candidates, MethodError(f, args))
+    f_eltype = CandidatesTypeVars.f_eltype
+    @test occursin("f_eltype(!Matched::Vector{T}, ::T, ::T) where T\n", candidates(f_eltype, 1, 2, "a"))
+    @test occursin("f_eltype(::Vector{T}, ::T, !Matched::T) where T\n", candidates(f_eltype, [1], 2, "a"))
+    @test occursin("f_eltype(::Vector{T}, !Matched::T, ::T) where T\n", candidates(f_eltype, [1], "a", 2))
+    f_unions = CandidatesTypeVars.f_unions
+    x = "f_unions(!Matched::Vector{Tuple{Tuple{Union{Nothing, T}, Union{Nothing, T}}, Tuple{Union{Nothing, T}, Union{Nothing, T}}}}, "
+    @test occursin(x * "::T, ::Vector{T}) where T\n", candidates(f_unions, 1, 2, [2]))
+    @test occursin(x * "::T, ::Vector{!Matched{T}}) where T\n", candidates(f_unions, 1, 2, ["a"]))
+    f_lengths = CandidatesTypeVars.f_lengths
+    x = "f_lengths(!Matched::Vector{NTuple{N, NTuple{M, Union{Nothing, T}}}}, "
+    @test occursin(x * "::T, ::Vector{T}) where {N, M, T}\n", candidates(f_lengths, 1, 2, [2]))
 end
 
 mutable struct Test_type end
@@ -412,6 +437,9 @@ let undefvar
 
     err_str = @except_str 0::Bool TypeError
     @test err_str == "TypeError: non-boolean ($Int) used in boolean context"
+    kwbool(; flag::Bool) = flag
+    err_str = @except_str kwbool(flag=0) TypeError
+    @test err_str == "TypeError: in keyword argument flag, expected Bool, got a value of type $Int"
     err_str = @except_str 0::AbstractFloat TypeError
     @test err_str == "TypeError: in typeassert, expected AbstractFloat, got a value of type $Int"
     err_str = @except_str 0::7 TypeError
@@ -420,8 +448,18 @@ let undefvar
     @test err_str == "TypeError: in <:, expected Type, got a value of type String"
     err_str = @except_str AbstractString <: "" TypeError
     @test err_str == "TypeError: in <:, expected Type, got a value of type String"
+    # issue #39786
+    invalid_param_str(T) = "TypeError: values of type $T are not valid as type parameters. " *
+        "Valid type parameters are types, isbits values, symbols, modules, " *
+        "and tuples of isbits values, symbols, or modules"
     err_str = @except_str Type{""} TypeError
-    @test err_str == "TypeError: in Type, in parameter, expected Type, got a value of type String"
+    @test err_str == invalid_param_str("String")
+    err_str = @except_str Ref{big(1)} TypeError
+    @test err_str == invalid_param_str("BigInt")
+    err_str = @except_str Val(big(1.0)) TypeError
+    @test err_str == invalid_param_str("BigFloat")
+    err_str = @except_str Val{(Int,)} TypeError
+    @test err_str == invalid_param_str("Tuple{DataType}")
     err_str = @except_str TypeWithIntParam{Any} TypeError
     @test err_str == "TypeError: in TypeWithIntParam, in T, expected T<:Integer, got Type{Any}"
     err_str = @except_str TypeWithIntParam{Int64,Vector{Float64}} TypeError
@@ -497,6 +535,60 @@ let err_str,
 end
 @test repr("text/plain", FunctionLike()) == "(::$(curmod_prefix)FunctionLike) (generic function with 0 methods)"
 @test occursin(r"^@doc \(macro with \d+ method[s]?\)$", repr("text/plain", getfield(Base, Symbol("@doc"))))
+
+# Issue 16490: a keyword argument with the wrong type that is not found before the method body is called
+module KwMismatch16490
+    default(a, b; c::Float64 = a * b) = c
+    later(x...; a = 1, b::Union{Nothing,Int} = "", kws...) = b
+    struct Constructed
+        Constructed(; x::AbstractString = nothing) = new()
+    end
+    struct Callable{T} end
+    (::Callable{T})(x = 1; a::T = "") where {T} = a
+    sparam_kw(; a::Vector{T}) where {T} = a
+    sparam_pos(x::T; a::T = 1) where {T} = a
+    sparam_both(; a::Vector{T} = [1], b::Vector{T} = [1.0]) where {T} = b
+    sparam_bound(; a::T = 1, b::Vector{T} = [1.0]) where {T} = b
+    typeval(; T::Type{<:Integer} = Float64) = T
+    body(; a::Int) = no_such_method(a)
+    no_such_method() = 1
+end
+@testset "keyword argument type mismatch in the method body's signature" begin
+    M = KwMismatch16490
+    msg(name, call, expected, got) =
+        "MethodError: in keyword argument $name of $call, expected $expected, got $got\n" *
+        "If the call did not pass `$name`, its default value has the wrong type."
+    of_type(T) = "a value of type $T"
+
+    err_str = @except_str M.default(5, 10) MethodError
+    @test err_str == msg("c", "default(::$Int, ::$Int)", Float64, of_type(Int))
+    # the caller's value is checked first
+    err_str = @except_str M.default(5, 10, c=3) TypeError
+    @test err_str == "TypeError: in keyword argument c, expected Float64, got a value of type $Int"
+    err_str = @except_str M.later(1, 'a'; z=1) MethodError
+    @test err_str == msg("b", "later(::$Int, ::Char)", Union{Nothing,Int}, of_type(String))
+    err_str = @except_str M.Constructed() MethodError
+    @test err_str == msg("x", "$M.Constructed()", AbstractString, of_type(Nothing))
+    err_str = @except_str M.Callable{Int}()() MethodError
+    @test err_str == msg("a", "(::$M.Callable{$Int})(::$Int)", Int, of_type(String))
+
+    # static parameters
+    err_str = @except_str M.sparam_kw(a=1) MethodError
+    @test err_str == msg("a", "sparam_kw()", Vector, of_type(Int))
+    err_str = @except_str M.sparam_pos(2.0) MethodError
+    @test err_str == msg("a", "sparam_pos(::Float64)", Float64, of_type(Int))
+    err_str = @except_str M.sparam_both() MethodError
+    @test err_str == msg("b", "sparam_both()", Vector{Int}, of_type(Vector{Float64}))
+    err_str = @except_str M.sparam_bound() MethodError
+    @test err_str == msg("b", "sparam_bound()", "Vector consistent with the other arguments", of_type(Vector{Float64}))
+
+    err_str = @except_str M.typeval() MethodError
+    @test err_str == msg("T", "typeval()", Type{<:Integer}, "Type{Float64}")
+
+    # other errors are not affected
+    err_str = @except_str M.body(a=1) MethodError
+    @test startswith(err_str, "MethodError: no method matching no_such_method(::$Int)\n")
+end
 
 # Issue 34636
 let err_str
@@ -589,6 +681,32 @@ let err_str,
     @test err_str == "(::$(curmod_prefix)FunctionLike)() at $sn:$(method_defs_lineno + 7)"
 end
 
+# In the signature of a default constructor, the `where` is around the type of the called object
+struct WithDefaultConstructors{T<:Real,S<:AbstractVector{T}}
+    x::S
+end
+struct WithUnionAllInSignature{T} end
+(::Type{WithUnionAllInSignature{T}} where T)(x::Vector{T}) where T = x
+let T = WithDefaultConstructors{Int,Vector{Int}},
+    name = "$(curmod_prefix)WithDefaultConstructors{T, S}",
+    wheres = " where {T<:Real, S<:AbstractVector{T}}"
+
+    m = which(T, (Any,))
+    @test m.sig isa DataType
+    @test startswith(sprint(show, m), "$name(x)$wheres @ ")
+    @test startswith(repr("text/html", m), "$name(x)<i> where {T")
+    @test sprint(Base.show_tuple_as_call, m.name, m.sig) == "$name(::Any)$wheres"
+    err_str = @except_str T() MethodError
+    @test occursin("Closest candidates are:\n  $name(!Matched::Any)$wheres\n", err_str)
+
+    # here the two `T` are different variables, so both `where`s are needed
+    U = WithUnionAllInSignature{Int}
+    name = "$(curmod_prefix)WithUnionAllInSignature{T}"
+    @test startswith(sprint(show, which(U, (Vector{Int},))), "(::Type{$name} where T)(x::Vector{T}) where T @ ")
+    err_str = @except_str U(1) MethodError
+    @test occursin("\n  (::Type{$name} where T)(!Matched::Vector{T}) where T\n", err_str)
+end
+
 # Issue #20108
 let err, buf = IOBuffer()
     try Array() catch err end
@@ -677,12 +795,50 @@ end
     tlf = Ref(false)
     str = sprint(Base.showerror, ex50803; context=(:displaysize=>(1000, 120), :stacktrace_types_limited=>tlf))
     @test tlf[]
-    @test occursin("::SubArray{…}", str)
+    @test occursin("::SubArray{UInt8, 3, Base.ReinterpretArray{…}, Tuple{…}, false}", str)
     tlf[] = false
     str = sprint(Base.showerror, ex50803; context=(:displaysize=>(1000, 10000), :stacktrace_types_limited=>tlf))
     @test !tlf[]
     str = sprint(Base.showerror, ex50803; context=(:displaysize=>(1000, 120)))
-    @test !occursin("::SubArray{…}", str)
+    @test !occursin("SubArray{UInt8, 3, Base.ReinterpretArray{…}", str)
+end
+
+struct Foo52113{A,B} end
+bar52113(::Foo52113{Tuple{Int}}) = 1
+const Real52113 = Union{Bool,Int8,Int16,Int32,Int64,UInt8,UInt16,UInt32,UInt64,Float16,Float32,Float64}
+baz52113(::Foo52113{<:Tuple{Vararg{Union{Char,Int}}}}, ::Any) = 1
+baz52113(::Foo52113, ::Tuple{Real52113,Vararg{Real52113}}) = 2
+
+@testset "MethodError with types longer than a line (#52113)" begin
+    function limited_error(columns, f, args...)
+        ex = try
+            f(args...)
+        catch e
+            e
+        end::MethodError
+        tlf = Ref(false)
+        str = sprint(Base.showerror, ex; context=(:displaysize=>(50, columns), :stacktrace_types_limited=>tlf))
+        return str, tlf[]
+    end
+    x = Foo52113{Tuple{repeat([Char, Int], 15)...},Float64}()
+    fixargs = "(::$Foo52113{<:$(Tuple{Vararg{Union{Char,Int}}})}, ::$(Tuple{Real52113,Vararg{Real52113}}))"
+    # more than 120, but less than 500 characters
+    for columns in (40, 80, 120)
+        str, limited = limited_error(columns, bar52113, x)
+        @test startswith(str, "MethodError: no method matching bar52113(::$(typeof(x)))\n")
+        @test !limited
+        str, limited = limited_error(columns, baz52113, x, (1, 2))
+        @test startswith(str, "MethodError: baz52113(::$(typeof(x)), ::$(Tuple{Int,Int})) is ambiguous.\n")
+        @test contains(split(str, "Possible fix, define\n")[2], fixargs)
+        @test !limited
+    end
+    # more than 500 characters, or 5 lines of 100, but less than 5 lines of 250
+    str, limited = limited_error(100, bar52113, x, x, x, x)
+    @test startswith(str, "MethodError: no method matching bar52113($(join(fill("::$Foo52113{Tuple{…}, Float64}", 4), ", ")))\n")
+    @test limited
+    str, limited = limited_error(250, bar52113, x, x, x, x)
+    @test startswith(str, "MethodError: no method matching bar52113($(join(fill("::$(typeof(x))", 4), ", ")))\n")
+    @test !limited
 end
 
 # Issue #20556
@@ -815,6 +971,49 @@ let err_str
         err_str,
     )
     @test occursin("ParametricOuterBareInner(::Any)", err_str)
+end
+
+# also when only some or none of the parameters are given (#33539)
+struct AllParametersInferred{T,S}
+    a::S
+    b::T
+end
+struct SomeParametersInferred{T,S} # `S` cannot be inferred, so only the inner constructor exists
+    a::T
+end
+abstract type AbstractWithoutConstructors{T,S} end
+struct SubtypeWithConstructors{T,S} <: AbstractWithoutConstructors{T,S}
+    a::T
+end
+let err_str
+    err_str = @except_str AllParametersInferred{Int}(1) MethodError
+    @test occursin(
+        "Hint: constructors are defined for `$(curmod_prefix)AllParametersInferred`, " *
+            "but not for `$(curmod_prefix)AllParametersInferred{$Int}`:",
+        err_str,
+    )
+    @test occursin("AllParametersInferred(::S, !Matched::T) where {T, S}", err_str)
+    @test occursin(r"AllParametersInferred\{T, S\}.*\(::Any, !Matched::Any\)", err_str)
+
+    # there are methods for the type itself, so show only those
+    err_str = @except_str AllParametersInferred(1) MethodError
+    @test occursin("Closest candidates are:\n  $(curmod_prefix)AllParametersInferred(::S, !Matched::T) where {T, S}", err_str)
+    @test !occursin("AllParametersInferred{T, S}", err_str)
+
+    err_str = @except_str SomeParametersInferred{Int}(1) MethodError
+    @test occursin(
+        "Hint: constructors are defined for `$(curmod_prefix)SomeParametersInferred`, " *
+            "but not for `$(curmod_prefix)SomeParametersInferred{$Int}`:",
+        err_str,
+    )
+    @test occursin(r"SomeParametersInferred\{T, S\}.*\(::Any\)", err_str)
+
+    err_str = @except_str SomeParametersInferred(1) MethodError
+    @test occursin(r"Closest candidates are:\n.*SomeParametersInferred\{T, S\}.*\(::Any\)", err_str)
+
+    # constructors of subtypes are not candidates
+    err_str = @except_str AbstractWithoutConstructors{Int}(1) MethodError
+    @test !occursin("SubtypeWithConstructors", err_str)
 end
 
 # Custom hints
@@ -1073,6 +1272,40 @@ end
     @test getline(outputc) == getline(output0) + 2
 end
 
+@testset "Location of stack frames of Base in another directory" begin
+    # Ctrl-Q in the REPL opens the files that are listed in `last_shown_line_infos` (#25757)
+    # The code of `@lock` calls `lock` itself, so that call is located in Base. An expression that
+    # is given to the macro is located in the file with the macro call.
+    code = """
+        struct FailingLock end
+        Base.lock(::FailingLock) = error()
+        @lock FailingLock() nothing
+        """
+    frames = try
+        include_string(Module(), code, "error.jl")
+    catch
+        stacktrace(catch_backtrace())[1:4]
+    end
+    @test [frame.func for frame in frames] == [:error, :lock, Symbol("macro expansion"), Symbol("top-level scope")]
+    mktempdir() do dir
+        cd(dir) do
+            foreach(touch, ("error.jl", "lock.jl"))
+            infos = Tuple{String,Int}[]
+            Base.show_backtrace(IOContext(IOBuffer(), :last_shown_line_infos => infos), frames)
+            files = first.(infos)
+            @test basename.(files) == ["error.jl", "error.jl", "lock.jl", "error.jl"]
+            @test all(file -> isabspath(file) && isfile(file), files[[1, 3]])
+            # these frames are not from Base, although Base has a file with that name
+            @test files[2] == files[4] == "error.jl"
+
+            output = withenv("JULIA_STACKTRACE_EXPAND_BASEPATHS" => "true") do
+                sprint(Base.show_backtrace, frames)
+            end
+            @test occursin(joinpath("base", "error.jl"), output)
+        end
+    end
+end
+
 
 # issue #30633
 @test_throws ArgumentError("invalid index: \"foo\" of type String") [1]["foo"]
@@ -1164,6 +1397,21 @@ module D_53000
     f() = 1.0
 end
 
+# `g` is a constant with more than one source here (#60102)
+module E_53000
+    module Def
+        export g
+        g() = 0.0
+    end
+    module Alias
+        import ..Def
+        export g
+        const g = Def.g
+    end
+    using .Def, .Alias
+    export g
+end
+
 C_inner_53000 = "I'm a decoy with the same name as C_inner_53000!"
 
 Base.Experimental.register_error_hint(Base.UndefVarError_hint, UndefVarError)
@@ -1179,6 +1427,7 @@ Base.Experimental.register_error_hint(Base.UndefVarError_hint, UndefVarError)
     @test occursin("Hint: a global variable of this name also exists in $mod.D_53000.", errormsg)
     @test occursin("- Also declared public in $mod.C_outer_53000", errormsg)
     @test occursin("- Also exported by $mod.C_outer_53000.C_inner_53000 (loaded but not imported in Main).", errormsg)
+    @test sprint(Base._UndefVarError_warnfor, [E_53000], :g) == "\nHint: a global variable of this name also exists in $mod.E_53000."
     copy!(Base.loaded_modules_order, old_modules_order)
 end
 @testset " test the functionality of `UndefVarError_hint` against import clashes" begin
@@ -1210,6 +1459,45 @@ redirect_stdio(stderr=devnull) do
     end
 end
 @test_throws "Suggestion: this global was imported from `Base.imported_undefined_binding_60227` but not assigned a value." Core.eval(ImportedUndef, :imported_undefined_binding_60227)
+
+# Names that are exported under a new name do not exist in the module that defines them
+module RenamedExportHint
+    module Impl
+        export slow
+        fast() = 1
+        slow() = 2
+        global variable = 3
+    end
+    module Tools
+        using ..Impl: fast as quick, fast as slow, variable as setting
+        export quick, slow, setting
+    end
+    module Umbrella
+        using ..Tools
+        export quick, setting
+    end
+    module OtherTools
+        using ..Impl: slow as quick
+        public quick
+    end
+end
+
+@testset "UndefVarError hint for names that are exported under a new name" begin
+    (; Impl, Tools, Umbrella, OtherTools) = RenamedExportHint
+    hints(modules, var) = Set(split(sprint(Base._UndefVarError_warnfor, modules, var), "\nHint: ")[2:end])
+    exists_in(modules...) = Set("a global variable of this name also exists in $m." for m in modules)
+    # `Impl.quick` and `Impl.setting` do not exist
+    for var in (:quick, :setting)
+        @test hints([Tools], var) == exists_in(Tools)
+        @test hints([Umbrella], var) == exists_in(Umbrella)
+        @test hints([Tools, Umbrella], var) == exists_in(Tools, Umbrella)
+    end
+    # `Impl.slow` exists, but is another function than `Tools.slow`
+    @test hints([Tools], :slow) == exists_in(Tools)
+    @test hints([Impl, Tools], :slow) == exists_in(Impl, Tools)
+    # `Tools.quick` and `OtherTools.quick` are different functions from the same module
+    @test hints([Tools, OtherTools], :quick) == exists_in(Tools, OtherTools)
+end
 
 # Module for UndefVarError world age testing
 module TestWorldAgeUndef end
@@ -1305,6 +1593,29 @@ module TestShadowRedefB
     g(::Y) = 1
     struct Y end
 end
+module TestShadowRedefC
+    module Sub
+        struct X end
+    end
+    const x = Sub.X()
+    module Sub
+        struct X end
+    end
+    f(::Sub.X) = 1
+end
+module TestShadowRedefD
+    struct Z end
+    const z1 = Z()
+    const world1 = Base.get_world_counter()
+    struct Z; a; end
+    g2(::Z) = 1
+    struct Z; a; b; end
+    g3(::Z) = 1
+end
+# a module that its name doesn't refer to, though nothing was redefined
+const TestShadowUnbound = Module(:TestShadowSandbox)
+Core.eval(TestShadowUnbound, :(struct Foo end))
+Core.eval(TestShadowUnbound, :(f(::Foo) = 1))
 @testset "shadowed-type hint #41084" begin
     ex = try TestShadowedTypeHintA.f(TestShadowedTypeHintB.Foo()) catch e; e end
     s = sprint(Base.showerror, ex)
@@ -1323,13 +1634,37 @@ end
 
     ex = try TestShadowRedefA.f(TestShadowRedefA.Sub.X()) catch e; e end
     s = sprint(Base.showerror, ex)
-    @test occursin("appears to have been redefined", s)
+    @test occursin("appears to have been redefined, and methods refer to the older definition.", s)
     @test !occursin("rather than", s)
 
     ex = try TestShadowRedefB.g(TestShadowRedefB.Y()) catch e; e end
     s = sprint(Base.showerror, ex)
-    @test occursin("appears to have been redefined", s)
+    @test occursin("appears to have been redefined, and methods refer to the older definition.", s)
     @test !occursin("rather than", s)
+
+    # the argument has the older type
+    ex = try TestShadowRedefC.f(TestShadowRedefC.x) catch e; e end
+    s = sprint(Base.showerror, ex)
+    @test occursin("Sub.X` appears to have been redefined, and an argument is an instance of the older definition.", s)
+    @test !occursin("methods refer to", s)
+
+    ex = try TestShadowRedefD.g3(TestShadowRedefD.z1) catch e; e end
+    s = sprint(Base.showerror, ex)
+    @test occursin("Z` appears to have been redefined, and an argument is an instance of the older definition.", s)
+    # also if the error is shown in a world where that type was current
+    s = Base.invoke_in_world(TestShadowRedefD.world1, sprint, Base.showerror, ex)
+    @test occursin("an argument is an instance of the older definition.", s)
+
+    # neither type is current
+    ex = try TestShadowRedefD.g2(TestShadowRedefD.z1) catch e; e end
+    s = sprint(Base.showerror, ex)
+    @test occursin("Z` appears to have been redefined, and methods and an argument refer to different definitions.", s)
+
+    # nothing was redefined
+    ex = try TestShadowUnbound.f(TestShadowedTypeHintB.Foo()) catch e; e end
+    s = sprint(Base.showerror, ex)
+    @test occursin("You may have intended `Main.TestShadowSandbox.Foo` rather than", s)
+    @test !occursin("redefined", s)
 end
 
 # Test that implementation detail of include() is hidden from the user by default
@@ -1763,18 +2098,76 @@ end
     # Depending on the debug info available, the sorter frame carries a `MethodInstance`, a
     # `CodeInstance`, or no code at all, so check every spelling rather than just the one
     # this platform happens to produce.
-    kwframe = st[findfirst(frame -> iskwsorterframe(frame, kwsorter_outer), st)]
+    ikwframe = findfirst(frame -> iskwsorterframe(frame, kwsorter_outer), st)
+    kwframe, bodyframe = st[ikwframe], st[ikwframe-1]
     mi = kwframe.linfo isa Core.CodeInstance ? kwframe.linfo.def : kwframe.linfo
     @test mi isa Core.MethodInstance
     userframe = Base.StackTraces.StackFrame(:f, Symbol("user.jl"), 1)
-    kept(frame) = [f.func for (f, _) in Base.process_backtrace(Base.StackFrame[frame, userframe])]
+    kept(frames...) = [f.func for (f, _) in Base.process_backtrace(Base.StackFrame[frames..., userframe])]
     @testset "linfo::$(nameof(typeof(linfo)))" for linfo in Any[mi, mi.cache]
         # recognized by its signature, whichever way the code is attached
-        @test kept(Base.StackTraces.StackFrame(kwframe.func, kwframe.file, kwframe.line,
-                                               linfo, false, false, 0)) == [:f]
+        frame = Base.StackTraces.StackFrame(kwframe.func, kwframe.file, kwframe.line,
+                                            linfo, false, false, 0)
+        @test kept(bodyframe, frame) == [bodyframe.func, :f]
     end
     # with no code attached at all, the frame is recognized by name instead
     @test kept(Base.StackTraces.StackFrame(:kwcall, Symbol("none"), 1)) == [:f]
+end
+
+# If the keyword sorter throws, or a default value that it evaluates, then its frame is the
+# only one for the called function. It is shown as a call of that function (#48670, #53963).
+kwsorter_default(; a = kwsorter_inner(1), b::Int = 2) = a
+kwsorter_undef(x::T; a, b = 1) where {T} = a
+kwsorter_optional(x,
+                  y = 1;
+                  a = kwsorter_inner(1),
+                  b = 2) = error()
+kwsorter_nested(; a = kwsorter_outer(s = 3), b = 2) = a
+Base.@kwdef struct KwsorterKwdef
+    a::Int = kwsorter_inner(1)
+    b::Int = 2
+end
+(::KwsorterKwdef)(; a = kwsorter_inner(1), b = 2) = a
+@testset "kwcall frames without a frame for the body" begin
+    function frames_of(f)
+        bt = try
+            f()
+            return nothing
+        catch
+            catch_backtrace()
+        end
+        str = sprint(Base.show_backtrace, bt)
+        @test !occursin("kwcall", str)
+        return [m[1] for m in eachmatch(r"\] (.*kwsorter.*)"i, str)]
+    end
+    inner = "kwsorter_inner(s::$Int)"
+    @test frames_of(() -> kwsorter_default(b = 1)) == [inner, "kwsorter_default(; b::$Int)"]
+    @test frames_of(() -> kwsorter_default(a = 1, b = "")) == # TypeError
+        ["kwsorter_default(; a::$Int, b::String)"]
+    @test frames_of(() -> kwsorter_undef('x'; b = 1)) == ["kwsorter_undef(x::Char; b::$Int)"]
+    # `invokelatest` has a `kwcall` method, but no frame of its own without keywords
+    @test frames_of(() -> invokelatest(kwsorter_default; b = 1)) ==
+        [inner, "kwsorter_default(; b::$Int)"]
+    # there is one sorter for each number of positional arguments
+    @test frames_of(() -> kwsorter_optional('x'; b = 1)) ==
+        [inner, "kwsorter_optional(x::Char, y::$Int; b::$Int)"]
+    @test frames_of(() -> kwsorter_optional('x'; a = 1)) ==
+        ["kwsorter_optional(x::Char, y::$Int; a::$Int, b::$Int)"]
+    # the body that ran is that of another function
+    @test frames_of(() -> kwsorter_nested(b = 1)) ==
+        [inner, "kwsorter_outer(; s::$Int)", "kwsorter_nested(; b::$Int)"]
+    # with "macro expansion" frames
+    @test frames_of(() -> KwsorterKwdef(b = 1)) == [inner, "$KwsorterKwdef(; b::$Int)"]
+    @test frames_of(() -> KwsorterKwdef(a = 1, b = "")) ==
+        ["$KwsorterKwdef(a::$Int, b::String)", "$KwsorterKwdef(; a::$Int, b::String)"]
+    @test frames_of(() -> KwsorterKwdef(1, 2)(b = 1)) == [inner, "(::$KwsorterKwdef)(; b::$Int)"]
+    # no method accepts the keywords, so none was called
+    @test !any(startswith("kwsorter"), frames_of(() -> kwsorter_default(a = 1, c = 1)))
+    # without the types of a call, the names of the keywords are not known
+    m = which(Core.kwcall, Tuple{@NamedTuple{b::Int}, typeof(kwsorter_undef), Char})
+    frame = Base.StackTraces.StackFrame(m.name, m.file, m.line, m, false, false, 0)
+    @test sprint(Base.StackTraces.show_spec_linfo, frame; context = :backtrace => true) ==
+        "kwsorter_undef(x::T; kws...) where T"
 end
 
 # Test Base.print_with_compare in convert MethodErrors
@@ -1784,6 +2177,33 @@ let e = @test_throws MethodError convert(TypeCompareError{Float64,1}, TypeCompar
     @test  occursin("TypeCompareError{Float64,2}", str)
     @test  occursin("TypeCompareError{Float64,1}", str)
     @test !occursin("TypeCompareError{Float64{},2}", str) # No {...} for types without params
+end
+# The two types are on lines of their own only if they are similar enough to compare
+let convert_error(T, x) = sprint(showerror, @test_throws(MethodError, convert(T, x)).value),
+    one_line = r"^MethodError: Cannot `convert` an object of type \S.* to an object of type \S",
+    own_lines = r"^MethodError: Cannot `convert` an object of type \n  \S.* to an object of type \n  \S"
+    @test occursin(one_line, convert_error(Int, "a"))
+    @test occursin(one_line, convert_error(Int, Int))
+    @test occursin(one_line, convert_error(Int, Vector))
+    @test occursin(one_line, convert_error(Int, Union{Int,String}))
+    @test occursin(one_line, convert_error(Vector{Int}, Vector{Int}))
+    @test occursin(one_line, convert_error(Type{Int}, 1))
+    @test occursin(own_lines, convert_error(Type{Int}, Float64))
+    @test occursin(own_lines, convert_error(TypeCompareError{Float64,1}, TypeCompareError{Float64,2}()))
+    @test occursin(own_lines, convert_error(Union{Int,String}, 1.0im))
+end
+
+# Types that differ only in the type of an integer parameter must not look the same (#57189)
+f57189(::Array{Int8,Int16(2)}, ::Val{(Int16(7),)}) = 1
+let e = @test_throws MethodError f57189(zeros(Int8, 1, 1), Val((7,)))
+    str = sprint(Base.showerror, e.value)
+    @test occursin("no method matching f57189(::Matrix{Int8}, ::Val{(7,)})", str)
+    @test occursin("f57189(!Matched::Array{Int8, Int16(2)}, ::Val{!Matched{(Int16(7),)}})", str)
+end
+let e = @test_throws MethodError convert(TypeCompareError{:a,Int16(1)}, TypeCompareError{:a,1}())
+    str = sprint(Base.showerror, e.value)
+    @test occursin("TypeCompareError{:a,1}", str)
+    @test occursin("TypeCompareError{:a,Int16(1)}", str)
 end
 
 @testset "InexactError for Inf16 should print '16' (#51087)" begin
@@ -1803,10 +2223,39 @@ end
 # error message hint from PR #22647
 @test_throws "Many shells" cd("~")
 @test occursin("Many shells", sprint(showerror, Base.IOError("~", Base.UV_ENOENT)))
+# the same for a `SystemError` (#54068)
+@test_throws "Many shells" open("~")
+@test_throws "Many shells" read(joinpath("~", "nofile"))
+@test !occursin("Many shells", sprint(showerror, SystemError("~", Libc.EACCES)))
+@test !occursin("Many shells", sprint(showerror, SystemError("nofile", Libc.ENOENT)))
+@test_throws "Many shells" cd(joinpath("~", "nofile"))
+@test_throws "Many shells" cd(abspath("~", "nofile"))
+@test_throws "Many shells" run(Cmd([joinpath("~", "nofile")]))
+# but not for a `~` elsewhere in a path, which `expanduser` leaves alone
+for name in ("RUNNER~1", "file.txt~", "a ~ b", joinpath("nodir", "~lock"))
+    err = @test_throws Base.IOError cd(name)
+    @test err.value.code == Base.UV_ENOENT
+    @test !occursin("Many shells", sprint(showerror, err.value))
+end
+let err = @test_throws Base.IOError run(`nosuchprogram 'HEAD~1'`)
+    @test !occursin("Many shells", sprint(showerror, err.value))
+end
 
 # issue #47559"
 @test_throws("MethodError: no method matching invoke Returns(::Any, ::Val{N}) where N",
              invoke(Returns, Tuple{Any,Val{N}} where N, 1, Val(1)))
+
+# `invoke` with a `Vararg` in the signature
+f36932(xs::Int...) = 1
+for (types, sig) in ((Tuple, "...)"),
+                     (Tuple{Vararg{Real}}, "::Vararg{Real})"),
+                     (Tuple{Int, Vararg{String}}, "::$Int, ::Vararg{String})"),
+                     (Tuple{Int, Vararg{T}} where T, "::$Int, ::Vararg{T}) where T"))
+    @test_throws "MethodError: no method matching invoke f36932($sig\n" invoke(f36932, types, 1)
+    # without an error from the code that shows the candidates
+    @test_logs (@test_throws "\nClosest candidates are:\n  f36932(" invoke(f36932, types, 1))
+end
+@test_logs (@test_throws "MethodError: no method matching invoke +(::Vararg{String})\n" invoke(+, Tuple{Vararg{String}}))
 
 f33793(x::Float32, y::Float32) = 1
 @test_throws "\nClosest candidates are:\n  f33793(!Matched::Float32, !Matched::Float32)\n" f33793(Float64(0.0), Float64(0.0))
@@ -1816,6 +2265,44 @@ let err_str
     f56325 = x->x+1
     err_str = @except_str f56325(1,2) MethodError
     @test occursin("The anonymous function", err_str)
+end
+
+# Macro calls and signatures are shown without the arguments that macro expansion adds (issue #26676)
+module Issue26676
+    using Base: MacroContext, Syntax
+    macro old(x) end
+    macro va(x::Symbol, ys::Symbol...) end
+    macro var"a b"() end
+    # methods of both kinds, and one that macro expansion cannot call
+    var"@new"(__context__::MacroContext, x::Syntax) = x
+    macro new() end
+    var"@new"(x::String) = x
+end
+let M = Issue26676, line = LineNumberNode(1),
+    syntax = Base.Syntax(:value, nothing, 1, line, Base.SyntaxContext(M, (1, 14)))
+    @test_throws(["MethodError: no method matching @old()\n", "\n  @old(!Matched::Any)\n"],
+                 macroexpand(M, :(@old)))
+    @test_throws(["MethodError: no method matching @old(::$Int, ::Symbol)\n", "\n  @old(::Any)\n"],
+                 macroexpand(M, :(@old 1 x)))
+    @test_throws(["MethodError: no method matching @va(::Symbol, ::Symbol, ::$Int)\n",
+                  "\n  @va(::Symbol, !Matched::Symbol...)\n"],
+                 macroexpand(M, :(@va x y 1)))
+    @test_throws(["MethodError: no method matching @var\"a b\"(::Symbol)\n", "\n  @var\"a b\"()\n"],
+                 macroexpand(M, :(@var"a b" x)))
+    @test_throws(["MethodError: no method matching @new(::Base.Syntax, ::Base.Syntax)\n",
+                  "\n  @new(::Base.Syntax)\n", "\n  @new()\n", "\n  var\"@new\"(!Matched::String)\n"],
+                 M.var"@new"(Base.MacroContext(syntax), syntax, syntax))
+    # macro expansion that passes the location and module does not look for the other kind
+    @test_throws(["MethodError: no method matching @new(::$Int)\n", "\n  @new()\n",
+                  "\n  var\"@new\"(!Matched::Base.MacroContext, !Matched::Base.Syntax)\n"],
+                 M.var"@new"(line, M, 1))
+    # other calls show all arguments
+    @test_throws(["MethodError: no method matching var\"@old\"(::$Int)\n",
+                  "\n  var\"@old\"(!Matched::LineNumberNode, !Matched::Module, !Matched::Any)\n"],
+                 M.var"@old"(1))
+    @test_throws(["MethodError: no method matching invoke var\"@old\"(::LineNumberNode, ::Module)\n",
+                  "\n  var\"@old\"(::LineNumberNode, ::Module, !Matched::Any)\n"],
+                 invoke(M.var"@old", Tuple{LineNumberNode, Module}, line, M))
 end
 
 # Test that error hints catch abstract exception supertypes (issue #58367)
@@ -1886,6 +2373,28 @@ end
     @test !occursin("Hint:", sprint(showerror, try typeassert(Int64, UnionAll) catch e; e end))
     @test_throws ErrorException("too many parameters for type `Array`: expected 2, got 4") Array{1,2,3,4}
     @test_throws ErrorException("too many parameters for type `BitArray`: expected 1, got 2") BitArray{1,2}
+end
+
+# issue #53060
+@testset "TypeError hint for `<:` with a type variable" begin
+    err_str(ex) = try Core.eval(Module(), ex); "" catch e; sprint(showerror, e) end
+    hint(T) = "Hint: `$T` is a type variable. To constrain it, write the bound where it is introduced"
+    for ex in (:(abstract type Foo{T} <: AbstractVector{T<:Integer} end),
+               :(struct Foo{T} <: AbstractVector{T<:Integer} end),
+               :(struct Foo{T}; x::Vector{T<:Integer}; end),
+               :(abstract type Foo{T} <: AbstractVector{Integer<:T<:Real} end),
+               :(abstract type Foo{T} <: AbstractVector{T>:Integer} end),
+               :(Vector{T<:Integer} where T),
+               :(f(::Vector{T<:Integer}) where {T} = 1))
+        @test startswith(err_str(ex), "TypeError: in <:, expected Type, got a value of type TypeVar\n" * hint(:T))
+    end
+    @test occursin(hint(:N), err_str(:(abstract type Foo{T,N} <: AbstractArray{T,N<:Integer} end)))
+    # the syntax that the hint suggests
+    @test isempty(err_str(:(abstract type Foo{T<:Integer} <: AbstractVector{T} end)))
+    @test isempty(err_str(:(Vector{T} where T<:Integer)))
+    # other uses of `<:` with something that is not a type, and other functions
+    @test !occursin("Hint:", err_str(:(1 <: Integer)))
+    @test !occursin("Hint:", err_str(:(typeassert($(TypeVar(:T)), Type))))
 end
 
 @testset "showerror_nostdio prints the message literally" begin

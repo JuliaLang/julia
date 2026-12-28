@@ -208,6 +208,50 @@ end
     @test BigInt(5) << -1 == 2
     @test BigInt(-5) >> -3 == -40
     @test BigInt(-5) << -1 == -3
+
+    # issue #57502: counts that do not fit in an `Int`
+    for n in (big(2)^70, Int128(2)^70, UInt128(2)^70)
+        for x in (big(5), big(-5))
+            @test_throws OverflowError x << n
+            @test x >> n == x >>> n == (x < 0 ? -1 : 0)
+        end
+        @test iszero(big(0) << n)
+        @test iszero(big(0) >> n)
+        @test iszero(big(0) >>> n)
+    end
+    for n in (-big(2)^70, -Int128(2)^70, typemin(Int128))
+        for x in (big(5), big(-5))
+            @test_throws OverflowError x >> n
+            @test_throws OverflowError x >>> n
+            @test x << n == (x < 0 ? -1 : 0)
+        end
+        @test iszero(big(0) << n)
+        @test iszero(big(0) >> n)
+        @test iszero(big(0) >>> n)
+    end
+    # counts that fit in a `UInt`, but not in the `Culong` that GMP takes on Windows
+    for n in (typemax(UInt), typemax(UInt) >> 1, UInt(typemax(UInt32)) + (Sys.WORD_SIZE == 64))
+        for x in (big(5), big(-5), big(2)^70, -big(2)^70)
+            @test x >> n == x >>> n == (x < 0 ? -1 : 0)
+        end
+        @test iszero(big(0) << n)
+        @test iszero(big(0) >> n)
+    end
+    if Sys.WORD_SIZE == 64
+        @test_throws OutOfMemoryError big(5) << typemax(UInt)
+        @test_throws OutOfMemoryError big(5) << (UInt(1) << 40)
+    end
+    # types of fixed width still shift out all bits
+    for x in (Int8(5), Int8(-5), 0x05, Int128(-5), true), n in (big(2)^70, typemax(UInt128))
+        S = typeof(x << 0)
+        @test x << n === x >>> n === zero(S)
+        @test x >> n === (x < 0 ? S(-1) : zero(S))
+    end
+    for x in (Int8(5), Int8(-5), 0x05, Int128(-5), true), n in (-big(2)^70, typemin(Int128))
+        S = typeof(x << 0)
+        @test x >> n === x >>> n === zero(S)
+        @test x << n === (x < 0 ? S(-1) : zero(S))
+    end
 end
 @testset "boolean ops" begin
     @test ~BigInt(123) == -124
@@ -917,6 +961,21 @@ end
     end
     @test tryparse(BigInt, "0x") === nothing
     @test_throws ArgumentError("premature end of integer: \"0x\"") parse(BigInt, "0x")
+    # issue #44570: GMP ignores whitespace between the digits and accepts another sign
+    for s in ("100 10", "1\t0", "1\n0", "0x1 0", "0x 10", "0x ", "--5", "- -5", "0x-5", "5-", "5\0")
+        @test tryparse(BigInt, s) === nothing
+        @test_throws ArgumentError("invalid BigInt: $(repr(s))") parse(BigInt, s)
+    end
+    for s in ("42", " 42 ", "+ 42\n", "0x2a\t", "\u200342\u2003")
+        @test parse(BigInt, s) == 42
+        @test parse(BigInt, SubString("1$(s)1", 2, 1 + lastindex(s))) == 42
+    end
+    # the same strings are valid as for `Int`
+    chars = ('0', '1', 'a', 'x', '-', '+', ' ', '\n', '\0', '\u2003')
+    strs = [join(cs) for n in 1:4 for cs in Iterators.product(ntuple(_ -> chars, n)...)]
+    @test all(Iterators.product(strs, (nothing, 2, 10, 16, 62))) do (s, base)
+        tryparse(BigInt, s; base) == tryparse(Int, s; base)
+    end
 end
 
 @testset "misc BigInt methods" begin

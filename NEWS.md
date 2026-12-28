@@ -4,6 +4,35 @@ Julia v1.15 Release Notes
 New language features
 ---------------------
 
+* `@sync`, `Threads.@threads` and `Experimental.@sync` blocks now scope a cancellation source
+  (see `Base.CancellationTokenSource`) over their children, so cancelling an enclosing scope
+  reaches everything spawned within. Except for `Experimental.@sync`, the blocks' teardown
+  awaits internal tasks per the requested cancellation severity ([#60281]).
+* Task cancellation is now supported, organized around cancellation tokens:
+  `Base.CancellationTokenSource` is a level-triggered, tree-structured cancellation scope
+  (cancelling a source cancels its whole subtree, at monotonically escalating severities), and
+  `Base.CancellationToken` is its observe/wait view. The token governing a computation is carried
+  as a scoped value (`Base.CANCEL_TOKEN`, established with the standard `ScopedValues` API) that
+  propagates to child tasks; blocking operations
+  (`wait`, `lock`, Channel operations, `sleep`, stream and command I/O, Sockets, FileWatching,
+  ...) accept a `cancel` keyword argument defaulting to the scoped token and throw a
+  `Base.CancellationRequest` while it is cancelled. Cancellation is uniformly level-triggered:
+  cleanup code that must block under a cancelled scope shields itself with `cancel = nothing`
+  (or by scoping `Base.CANCEL_TOKEN => nothing` over a whole block). Compute-bound code can opt into cancellation with the
+  `Base.@cancel_check` cancellation point.
+  A long-running foreign call can be made cancellable with
+  `@ccall cancel_handler=(fn, state) ...`: cancelling the governing token runs the
+  C-callable `fn(state, severity)` on the thread executing the call, signal-handler-style,
+  so it can tell the library to return early (the pending cancellation is then thrown at
+  the next cancellation point).
+  In interactive sessions, ^C now cancels the current evaluation's cancellation scope
+  (instead of throwing an `InterruptException` into whatever code happened to be running),
+  and a fresh ^C epoch is re-armed at each prompt; a script that catches a ^C
+  cancellation continues under the cancelled scope unless it re-arms one itself
+  (`ScopedValues.@with Base.CANCEL_TOKEN => Base.sigint_new_episode!() ...`) ([#60281]).
+* In edition 1.15, a function named `..` can be imported without parentheses, as in `import A: ..` or
+  `using A: .., x`. Older editions only accept `import A: (..)` ([#29131]).
+
 Language changes
 ----------------
 
@@ -24,6 +53,15 @@ Language changes
   `missing`, as it already did for tuples with more than 32 elements and for arrays. Tuples
   with fewer elements used to treat any such result as `true`, so that, for example, two tuples
   of SIMD vectors compared as equal when their elements differed ([#65678]).
+* A static parameter can no longer have the name of the global function whose method declares it,
+  as in `f(x::f) where f = x`. This used to add the method to `TypeVar` and not to `f` ([#32531]).
+* `...` is no longer accepted as the name of a macro, so `@...` is a syntax error, as `macro ...() end`
+  already was. A macro that was defined as `macro var"..."() end` can be called as `@var"..."` ([#58892]).
+* Closures created in a loop now always see later assignments to a captured variable that is
+  declared outside of that loop. They used to keep the value from their own iteration in some loops
+  with `break`, `continue`, `try` or `@goto`, and in Julia 1.14 also in simpler ones, such as
+  `local x; for i in 1:3; x = i; push!(fs, () -> x); end`. To keep that value, capture a new
+  variable instead, with `let x = x` around the closure ([#37690]).
 
 Compiler/Runtime improvements
 -----------------------------
@@ -43,16 +81,30 @@ Compiler/Runtime improvements
 * Julia now starts much faster when loading a system image, even when it is very large, and many
   pages of the image can be shared between processes, reducing memory consumption on machines
   running many instances of Julia ([#64840]).
+* Fewer captured variables are boxed: a variable that is always assigned before the closures
+  capturing it are created, and never afterwards, is now captured by value also when it is assigned
+  in several places, such as in both branches of an `if` ([#15276]). On the other hand, a variable
+  that is declared outside of a loop, but assigned and captured in it, is now boxed if a later
+  iteration can assign it again. This can make the loop much slower, which `let x = x` around the
+  closure avoids.
 
 Command-line option changes
 ---------------------------
 
+* `--math-mode=ieee` now also applies to the native code of precompiled packages. Sessions with
+  this option use package images of their own, so packages are precompiled again when they are
+  first loaded with it.
 * `--code-coverage=-<paths>` records no coverage for files under the given paths, and
   optimizes their code as if coverage were off, so that instrumenting a test suite does not change
   how its own functions are compiled.
 * `--code-coverage=@<paths>` and `--track-allocation=@<paths>` accept a list of paths ([#54698]).
 * The experimental `--trim` option has been removed. Existing trim support is still available
   via the new `Compiler.collect_and_infer_code` and `Compiler.write_image!` APIs and via JuliaC.jl
+* `--handle-signals=no` starts Julia with one thread by default, and is now an error if more are
+  requested. Garbage collection crashed if another thread was running ([#59148]).
+* `--math-mode=ieee` now also stops `@simd` loops from reordering and fusing floating-point operations,
+  which could make their results depend on the CPU. This makes `sum`, `prod` and `mapreduce` of
+  floating-point arrays slower in this mode.
 
 Multi-threading changes
 -----------------------
@@ -62,6 +114,8 @@ Multi-threading changes
 * With `JULIA_EXCLUSIVE=1`, default-pool threads are pinned to the CPUs of the inherited affinity
   mask, in order, instead of to CPUs `0` to `N-1`. Their number is limited by that mask rather
   than by `Sys.EFFECTIVE_CPU_THREADS` ([#64613]).
+* With `JULIA_EXCLUSIVE=1`, a subprocess may now use all the CPUs that Julia was started with, not
+  just the CPU of the thread that starts it. Use `setcpuaffinity` to pin a subprocess ([#42338]).
 * The floating-point control state (the rounding mode set by `setrounding`, together with the
   exception masks and flush-to-zero bits) is now saved and restored on every task switch, so it
   behaves as task-local state: a new task inherits the state of the task that created it, and a
@@ -118,6 +172,9 @@ New library features
   once and shares it between both streams, as in ``` `cmd >x 2>&1` ```. Before, the streams
   could overwrite each other's output, and a not-yet-open `PipeEndpoint` received only one of them.
 * `Base.enumerate(itr; from=1)` now accepts an optional starting point `from` for the enumeration.
+* `IOContext(io, pairs)` accepts a tuple of `:key => value` pairs, and so does the `context` keyword
+  argument of `repr(mime, x)`, `Base64.base64encode` and `Base64.stringmime`, as that of `sprint` and
+  `repr(x)` already did ([#58461]).
 
 * In a command literal, a redirection to `/dev/null` now means `devnull` on every system,
   including Windows, so that, for example, ``` `cmd 2>/dev/null` ``` is portable.
@@ -125,8 +182,25 @@ New library features
 Standard library changes
 ------------------------
 
+* Reading from an `IOStream`, such as a file opened with `open`, now throws a `SystemError` when the
+  operating system reports an error, instead of treating the error as the end of the file. For
+  example, `read(path)` for a directory used to return an empty array on Unix ([#36605]).
+* `issubset` (`⊆`), `isdisjoint` and `intersect` now always compare elements with `isequal`, like
+  `Set` and the other set functions. Before, they used `==` for some types and lengths of the
+  arguments. This changes results that depend on `NaN`, `missing` or the sign of a zero:
+  `[NaN] ⊆ [NaN]` is now `true`, and `[0.0] ⊆ [-0.0]` is `false` ([#61893]).
+* Reductions with both `dims` and `init`, such as `sum(A; dims=1, init=0)`, now take the element type
+  of the result from the reduced values, instead of converting them to the type of `init`. The example
+  used to throw an `InexactError` for most arrays of `Float64`. This also means that the sums of an
+  `Int32` array with `init=Int32(0)` are now of type `Int`, as they are without `dims`.
+* Reading from an `IOStream` that is closed or was not opened for reading now throws an
+  `ArgumentError`, like reading from such an `IOBuffer`, instead of returning no data or throwing
+  an `EOFError` ([#50584]).
 
 #### Dates
+
+* Adding a period to a range of `Time`s, or subtracting one, now returns a `Vector` instead of a
+  range, as broadcasting does. The result was empty if one end of the range passed midnight.
 
 #### InteractiveUtils
 
@@ -137,6 +211,10 @@ Standard library changes
 #### LinearAlgebra
 
 #### Markdown
+
+* In a list item or block quote, a line that continues a paragraph no longer has to be indented or
+  start with `>`, as in CommonMark. A line that follows a list or block quote therefore belongs to
+  its last paragraph; leave a blank line between them to begin a new one ([#30198]).
 
 #### Mmap
 
@@ -154,6 +232,10 @@ Standard library changes
   commands without pipes or redirections through `$SHELL -c` on systems other than Windows. It no
   longer reads the `JULIA_SHELL` environment variable. The new `export NAME=value` and `unset NAME`
   commands in shell mode set and remove environment variables for later commands ([#20401]).
+* Pressing `^C` twice at an empty `julia>` prompt now cancels all still-running
+  work started by earlier evaluations (e.g. a runaway `@async` task spewing
+  output): each REPL evaluation runs under its own cancellation source, linked
+  under one session-level source that the repeated press cancels ([#47839]).
 
 #### SharedArrays
 

@@ -358,6 +358,106 @@ let st = try
     end
 end
 
+# LLVM merges the two calls of `f_merged_check` in these functions into one.
+const f_merged_check_fails = Ref(true)
+@noinline f_merged_check(a) = f_merged_check_fails[] ? error("stop") : nothing
+@inline f_merged_middle(a) = (f_merged_check(a); nothing)
+f_merged_middle_line = (@__LINE__) - 1
+@inline function f_merged_inner1(b, x, d, a)
+    if b
+        d[x] = 1
+        f_merged_check(a)
+    elseif x < 5
+        d[x] = 2
+        f_merged_check(a)
+    end
+    return nothing
+end; f_merged_inner1_lines = (@__LINE__) .- (6, 3)
+@inline function f_merged_inner2(b, x, d, a)
+    if b
+        d[x] = 1
+        f_merged_middle(a)
+    elseif x < 5
+        d[x] = 2
+        f_merged_middle(a)
+    end
+    return nothing
+end; f_merged_inner2_lines = (@__LINE__) .- (6, 3)
+@inline f_merged_inner3(b, x, d, a) =
+    b ? (d[x] = 1; f_merged_middle(a)) : (d[x] = 2; f_merged_middle(a))
+f_merged_inner3_line = (@__LINE__) - 1
+function f_merged_outer1(b, x, d)
+    a = Any[x]
+    f_merged_inner1(b, x, d, a)
+    return a
+end; f_merged_outer1_line = (@__LINE__) - 2
+function f_merged_outer2(b, x, d)
+    a = Any[x]
+    f_merged_inner2(b, x, d, a)
+    return a
+end; f_merged_outer2_line = (@__LINE__) - 2
+function f_merged_outer3(b, x, d)
+    a = Any[x]
+    f_merged_inner3(b, x, d, a)
+    return a
+end; f_merged_outer3_line = (@__LINE__) - 2
+# The same function inlined twice, with different calls: LLVM merges those of each line.
+@noinline f_merged_pass(a) = f_merged_check_fails[] || error("stop")
+@inline function f_merged_inner4(b, x, d, a, pass)
+    if b
+        d[x] = 1
+        pass ? f_merged_pass(a) : f_merged_check(a)
+    elseif x < 5
+        d[x] = 2
+        pass ? f_merged_pass(a) : f_merged_check(a)
+    end
+    return nothing
+end; f_merged_inner4_lines = (@__LINE__) .- (6, 3)
+function f_merged_outer4(b, x, d)
+    a = Any[x]
+    f_merged_inner4(b, x, d, a, true)
+    f_merged_inner4(b, x, d, a, false)
+    return a
+end; f_merged_outer4_line = (@__LINE__) - 2
+@testset "inlined frames of merged calls" begin
+    # assert builds have inline scopes in their debug info, so turn them off to test what
+    # release builds do
+    T = Base.CodegenParams
+    inline_scopes = Ptr{Cint}(cglobal(:jl_default_cgparams, T)) +
+        fieldoffset(T, Base.fieldindex(T, :debug_info_inline_scopes))
+    old = unsafe_load(inline_scopes)
+    unsafe_store!(inline_scopes, 0)
+    try
+        # the line is 0 if the merged calls are on different lines
+        for (f, frames) in (
+                (f_merged_outer1, [:f_merged_inner1 => (0, f_merged_inner1_lines...),
+                                   :f_merged_outer1 => f_merged_outer1_line]),
+                (f_merged_outer2, [:f_merged_middle => f_merged_middle_line,
+                                   :f_merged_inner2 => (0, f_merged_inner2_lines...),
+                                   :f_merged_outer2 => f_merged_outer2_line]),
+                (f_merged_outer3, [:f_merged_middle => f_merged_middle_line,
+                                   :f_merged_inner3 => f_merged_inner3_line,
+                                   :f_merged_outer3 => f_merged_outer3_line]),
+                (f_merged_outer4, [:f_merged_inner4 => (0, f_merged_inner4_lines...),
+                                   :f_merged_outer4 => f_merged_outer4_line]))
+            st = try
+                Base.inferencebarrier(f)(true, 1, Dict{Any,Any}())
+            catch
+                stacktrace(catch_backtrace())
+            end
+            i = findfirst(sf -> sf.func === :f_merged_check, st)
+            st = st[i+1:i+length(frames)]
+            @test [sf.func for sf in st] == first.(frames)
+            for (sf, (_, lines)) in zip(st, frames)
+                @test sf.line in lines
+            end
+            @test all(sf -> sf.inlined, st[1:end-1]) && !st[end].inlined
+        end
+    finally
+        unsafe_store!(inline_scopes, old)
+    end
+end
+
 global f_parent2_line::Int, f_inner2_line::Int, f_innermost2_line::Int
 function f_parent2(a)
     x = identity(a)
@@ -387,6 +487,35 @@ let st = try
     end
 end
 
+# When `f_inner5` is inferred first, `f_parent5` is inferred as a part of its cycle, before
+# `f_inner5` can be inlined into it. To compile `f_parent5`, it is inferred again and
+# `f_inner5` is inlined, so that code has other statements than the cached CodeInstance.
+f_inner5(n) = n <= 0 ? (n == -9 && error("inlined"); 0) : f_parent5(n - 1)
+f_inner5_line = (@__LINE__) - 1
+@noinline function f_parent5(n)
+    x = f_inner5(n - 1) + f_inner5(n - 2) + f_inner5(n - 3)
+    n == 0 && error("stop")
+    n == -1 && error("stop")
+    n == -2 && error("stop")
+    n == -3 && error("stop")
+    return x
+end; f_parent5_line = (@__LINE__) - 6
+@test Base.infer_return_type(f_inner5, (Int,)) === Int
+@testset "code inferred again to compile it: f_parent5($n)" for (n, offset) in
+        (0 => 1, -1 => 2, -2 => 3, -3 => 4, -6 => 0)
+    st = try f_parent5(n) catch; stacktrace(catch_backtrace()) end
+    i = findfirst(sf -> sf.func === :f_parent5, st)::Int
+    @test st[i].line == f_parent5_line + offset
+    @test st[i].linfo.def === only(methods(f_parent5))
+    if n == -6
+        @test st[i-1].func === :f_inner5 && st[i-1].inlined
+        @test st[i-1].line == f_inner5_line
+        @test st[i-1].linfo.def === only(methods(f_inner5))
+    else
+        @test st[i-1].func === :error
+    end
+end
+
 @inline f_inner3(x) = x > 0 ? x : error("neg: $x")
 function f_parent3(a, b, c, d)
     s = 0
@@ -399,6 +528,67 @@ let st = try f_parent3(1, 2, 3, -10) catch; stacktrace(catch_backtrace()) end
     sf = only(filter(sf -> sf.func === :f_inner3 && sf.inlined, st))
     @test sf.linfo isa Core.MethodInstance
     @test sf.linfo.def === which(f_inner3, (Int,))
+end
+
+# Code that runs without inference, such as that of a macro, has the frame of its method (#36338)
+macro uninferred_macro(ex)
+    error("in the macro body")
+end
+module UninferredFrames
+Base.Experimental.@compiler_options infer=false
+f(x) = error("in f")
+f_kw(x; y=1) = error("in f_kw")
+f_expansion(x) = @timed error("in the expansion")
+end
+let caller_of_error = function (f, args...; kws...)
+        st = try Base.invokelatest(f, args...; kws...) catch; stacktrace(catch_backtrace()) end
+        return st[(findfirst(sf -> sf.func === :error, st) + 1):end]
+    end
+    @testset "$name" for (name, m, st) in [
+            ("macro", only(methods(var"@uninferred_macro")),
+             caller_of_error(macroexpand, @__MODULE__, :(@uninferred_macro 1))),
+            ("infer=false", only(methods(UninferredFrames.f)),
+             caller_of_error(UninferredFrames.f, 1))]
+        @test st[1].func === m.name
+        @test st[1].linfo isa Core.MethodInstance
+        @test st[1].linfo.def === m
+        @test parentmodule(st[1]) === m.module
+        @test !st[1].inlined
+    end
+    st = caller_of_error(UninferredFrames.f_kw, 1; y=2)
+    @test startswith(sprint(show, st[1]), "f_kw(x::Any; y::Any) at stacktraces.jl:")
+    @test st[2].func === :f_kw
+    # Code from the expansion of a macro has no method, and a frame of its own
+    st = caller_of_error(UninferredFrames.f_expansion, 1)
+    @test st[1].func === Symbol("macro expansion")
+    @test st[1].linfo === nothing
+    @test st[1].inlined
+    @test st[2].func === :f_expansion
+    @test !st[2].inlined
+end
+
+# LLVM merges the two calls of `f_check` into one that has no line. The frame must not show
+# the line of the code before it instead.
+const f_check_fails = Ref(true)
+@noinline f_check(a) = f_check_fails[] ? error("stop") : nothing
+function f_merged_calls(b, x, d)
+    a = Any[x]
+    if b
+        d[x] = 1
+        f_check(a)
+    elseif x < 5
+        d[x] = 2
+        f_check(a)
+    end
+    return a
+end; f_merged_calls_line = (@__LINE__) - 6
+let st = try
+        Base.inferencebarrier(f_merged_calls)(true, 1, Dict{Any,Any}())
+    catch
+        stacktrace(catch_backtrace())
+    end
+    sf = only(filter(sf -> sf.func === :f_merged_calls, st))
+    @test sf.line in (0, f_merged_calls_line)
 end
 
 # The generated inner method has no source location of its own.

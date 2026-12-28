@@ -85,6 +85,10 @@ end
         ax = to_indices(r, (L,))[1]
         @test ax === L
     end
+    @testset "limits of $S" for S in (Base.Slice(r), Base.IdentityUnitRange(OneToInf{BigInt}()))
+        @test first(S) === 1
+        @test last(S) === Infinity()
+    end
 end
 
 @testset "vector indices" begin
@@ -700,6 +704,15 @@ function test_get(::Type{TestAbstractArray})
     @test get(TSlow([1]), (), 0) == 1
     @test get(TSlow(fill(1)), (), 0) == 1
 
+    # the number of index ranges can differ from the number of dimensions
+    C = TSlow(reshape([1:12...], 4, 3, 1))
+    for X in (A, B, C), I in ((3:5, 2:4, 1:2), (3:5, 2:4, 1:2, 1:1), (3:5, 2:4, 1:2, 0:2),
+                              (3:5, 2:4), (1:2, 1:3), (1:2, 4:5), (10:26,))
+        R = [get(X, i, 0) for i in Iterators.product(I...)]
+        @test get(X, I, 0) == R
+        @test get(X, [I...], 0) == R
+    end
+
     global c = 0
     f() = (global c = c+1; 0)
     @test get(f, A, ()) == 0
@@ -1189,6 +1202,15 @@ end
     # out-of-range indices are filled with the default
     @test get([1, 2, 3], 0:4, -1) == [-1, 1, 2, 3, -1]
     @test get([1 2; 3 4], 0:5, -1) == [-1, 1, 3, 2, 4, -1]
+    # also between valid indices, and if no index is valid
+    for A in ([10, 20], [10 20]), I in ([1, 9, 2], [9, 2, 0, 0, 1, 9], [8, 9], Int[])
+        @test get!(fill(7, length(I)), A, I, -1) == [get(A, i, -1) for i in I]
+    end
+    # the output may be the source or the vector of indices
+    X = [1, 2, 3, 4]
+    @test get!(X, X, 2:5, -1) === X == [2, 3, 4, -1]
+    @test get!(X, X, [3, 9, 1, 2], -2) === X == [4, -2, 2, 3]
+    @test get!(X, [10, 20, 30], X, 0) === X == [0, 0, 20, 30]
 end
 
 @testset "IndexStyle for various types" begin
@@ -1452,6 +1474,21 @@ push_slightly_abstract_namedtuple(v::Vector{@NamedTuple{x::Int,y::Any}}, x::Int,
     pushfirst!(tpa, 6, 5, 4, 3, 2)
     @test tpa.data == reverse(collect(1:6))
 
+    # many items must not overflow the stack (#47896)
+    let xs = collect(1:10_000)
+        run_with_stack(f, xs, size) = fetch(schedule(Task(() -> f(xs), size)))
+        push_all(xs) = push!(Set{Int}(), xs...)
+        pushfirst_all(xs) = pushfirst!(TestPushArray{Int, 2}(Int[]), xs...)
+        for f in (push_all, pushfirst_all)
+            run_with_stack(f, xs[1:100], 0) # compile everything on a stack of the default size
+        end
+        @test run_with_stack(push_all, xs, 1024 * 1024) == Set(xs)
+        @test run_with_stack(pushfirst_all, xs, 1024 * 1024) == xs
+        for f in (push!, pushfirst!), ys in (1:11, 1:12) # an odd and an even number in the loops
+            @test f(TestPushArray{Int, 2}(Int[]), ys...) == ys
+        end
+    end
+
     let src = code_typed1(push_slightly_abstract_namedtuple, (Vector{@NamedTuple{x::Int,y::Any}},Int,Any))
         # After optimization, all `push!` and `convert` calls should have been inlined
         @test all((x)->!iscall((src, push!))(x) && !iscall((src, convert))(x), src.code)
@@ -1498,6 +1535,39 @@ end
         @test length(a) == length(orig) + length(args)
         @test a[axes(orig,1)] == orig
         @test all(a[end-length(args)+1:end] .== args)
+end
+
+# a type with methods for one item only
+struct OneItemPushArray{T} <: AbstractVector{T}
+    els::Vector{T}
+end
+Base.size(a::OneItemPushArray) = size(a.els)
+Base.getindex(a::OneItemPushArray, i::Int) = a.els[i]
+Base.push!(a::OneItemPushArray, x) = (push!(a.els, x); a)
+Base.pushfirst!(a::OneItemPushArray, x) = (pushfirst!(a.els, x); a)
+
+@testset "several items for a type with methods for one item" begin
+    for items in ((), (1, 2), (1, 2, 3), (1, 2.0, 0x03, 4))
+        a = OneItemPushArray([5, 6])
+        @test pushfirst!(a, items...) === a
+        @test a.els == [items..., 5, 6]
+        @test push!(a, items...) === a
+        @test a.els == [items..., 5, 6, items...]
+    end
+    for items in ((1, 2, 3), [1, 2, 3], 1:3, (i for i in 1:3), (i for i in 1:3 if true), [1 2; 3 4])
+        a = OneItemPushArray([5, 6])
+        @test prepend!(a, items) === a
+        @test a.els == [items..., 5, 6]
+    end
+    a = OneItemPushArray([5, 6])
+    @test prepend!(a, a) == [5, 6, 5, 6]
+    # looks like `pushfirst!(a, 1)` for a type without such a method
+    @test_broken prepend!(OneItemPushArray([5, 6]), (1,)) == [1, 5, 6]
+    # without such a method, this is an error for any number of items
+    a = SimpleArray([5, 6])
+    @test_throws MethodError(pushfirst!, (a, 1)) pushfirst!(a, 1)
+    @test_throws MethodError(pushfirst!, (a, 2)) pushfirst!(a, 1, 2)
+    @test_throws MethodError(pushfirst!, (a, 2)) prepend!(a, [1, 2])
 end
 
 @testset "Check sizehint!($a)" for
@@ -1600,6 +1670,22 @@ using Base: typed_hvncat
     # mixed scalars and arrays work, for numbers and strings
     for v = (1, "test")
         @test [v v;;; fill(v, 1, 2)] == fill(v, 1, 2, 2)
+    end
+
+    # arrays next to a scalar must have length 1 in all dimensions other than the concatenated one
+    for v in (1, "test")
+        for sz in ((1, 2, 0), (1, 2, 2), (1, 0, 2), (1, 2, 1, 0), (0, 2), (0, 2, 1))
+            @test_throws DimensionMismatch hvncat(2, v, fill(v, sz))
+            @test_throws DimensionMismatch hvncat(2, fill(v, sz), v)
+        end
+        @test_throws DimensionMismatch hvncat(1, v, fill(v, 2, 0))
+        @test_throws DimensionMismatch hvncat((2,), true, v, fill(v, 2, 0))
+        @test_throws DimensionMismatch hvncat(((2,),), true, v, fill(v, 1, 2, 0))
+        # the lengths of the arguments add up to the length of a 1×4×1 array
+        @test_throws DimensionMismatch [v;; fill(v, 1, 2, 0);; fill(v, 1, 1, 3)]
+        @test [v;; fill(v, 1, 2, 1, 1)] == fill(v, 1, 3, 1, 1)
+        @test [v;; fill(v, 1, 0, 1)] == fill(v, 1, 1, 1)
+        @test [v;;; fill(v, 1, 1)] == fill(v, 1, 1, 2)
     end
 
     # output dimensions are maximum of input dimensions and concatenation dimension
@@ -1836,6 +1922,20 @@ end
     @test stack(collect, ips; dims=3) == ips_cat3  # ... and for array accumulation
     @test stack(collect.(ips); dims=3) == ips_cat3
 
+    # Slices whose axes differ in type from the new axis, issue #64093
+    for sz in ((3,), (2, 3), (2, 3, 4))
+        xs = [rand(sz...) for _ in 1:5]
+        sized = [SizedArray{sz}(x) for x in xs]
+        offset = [OffsetArray(x, map(Returns(-1), sz)) for x in xs]
+        for dims in 1:length(sz)+1
+            X = stack(xs; dims)
+            @test @inferred(stack(sized; dims)) == X
+            Y = @inferred(stack(offset; dims))
+            @test parent(Y) == X
+            @test axes(Y) == ntuple(d -> d == dims ? (1:5) : axes(X, d) .- 1, ndims(X))
+        end
+    end
+
     # Trivial, because numbers are iterable:
     @test stack(abs2, 1:3) == [1, 4, 9] == collect(Iterators.flatten(abs2(x) for x in 1:3))
 
@@ -2057,6 +2157,42 @@ end
     i = CIdx((1, 1))
     @test (@inferred A[i,i,i]) === A[1]
     @test (@inferred to_indices([], (1, CIdx(1, 1), 1, CIdx(1, 1), 1, CIdx(1, 1), 1))) == ntuple(Returns(1), 10)
+end
+
+@testset "arrays of CartesianIndex with an abstract element type (issue #48655)" begin
+    CIdx = CartesianIndex
+    A = reshape(collect(1:24), 2, 3, 4)
+    is1 = [CIdx(2), CIdx(1)]
+    is2 = [CIdx(2, 3) CIdx(1, 2); CIdx(1, 1) CIdx(2, 3)]
+    is3 = [CIdx(2, 3, 4), CIdx(1, 2, 3)]
+    for (T, B) in ((CIdx, A), (Any, PermutedDimsArray(permutedims(A, (3, 2, 1)), (3, 2, 1))),
+                   (Union{Nothing,CIdx{0},CIdx{1},CIdx{2},CIdx{3}}, isodd.(A)))
+        for I in ((is3,), (is2, 4), (is2, :), (is1, is2), (2, is2), (is1, 2, is1), ([CIdx()], is2, 2:3))
+            J = map(i -> i isa Array ? Array{T}(i) : i, I)
+            @test B[J...] == B[I...]
+            @test view(B, J...) == view(B, I...)
+            X = reverse(B[I...])
+            @test setindex!(deepcopy(B), X, J...) == setindex!(deepcopy(B), X, I...)
+        end
+        @test_throws BoundsError B[T[CIdx(3, 1)], 1]
+        @test_throws BoundsError B[T[CIdx(1, 1)], 5]
+        @test isempty(B[T[]])
+        @test size(B[T[], 1:2, :]) == (0, 2, 4)
+    end
+    @test A[Union{Int,CIdx{2}}[CIdx(2, 3)], 4] == [24]
+    # the axes of the index array are kept
+    @test axes(A[OffsetArray(Any[is3...], -1)]) == axes(A[OffsetArray(is3, -1)])
+    # integers in such arrays index a single dimension
+    @test A[Any[24, 0x01]] == [24, 1]
+    @test A[Any[2, 1], Any[3], 4] == [24; 23;;]
+    @test (@inferred A[Any[2, 1], 1:2, :]) == A[2:-1:1, 1:2, :]
+    @test Base.infer_return_type(setindex!, (Matrix{Int}, Vector{Int}, Vector)) == Matrix{Int}
+    # but there is no way to combine indices that span different numbers of dimensions
+    for I in (Any[1, CIdx(1)], Any[CIdx(1), 1], CIdx[CIdx(1), CIdx(1, 1)], Union{Nothing,CIdx{1}}[CIdx(1), nothing])
+        @test_throws "only `CartesianIndex`es of the same dimensionality" A[I]
+        @test_throws "only `CartesianIndex`es of the same dimensionality" A[I, 1, 1] = [1, 2]
+        @test_throws "only `CartesianIndex`es of the same dimensionality" view(A, I, 1, 1)
+    end
 end
 
 @testset "type-based offset axes check" begin

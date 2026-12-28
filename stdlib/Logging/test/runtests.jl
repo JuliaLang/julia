@@ -12,6 +12,14 @@ import Logging: min_enabled_level, shouldlog, handle_message
 CustomLog = LogLevel(-500)
 macro customlog(exs...) Base.CoreLogging.logmsg_code((Base.CoreLogging.@_sourceinfo)..., esc(CustomLog), exs...) end
 
+# a custom log level type, which has its own label
+struct CustomLevel
+    label::String
+    level::Int
+end
+Base.convert(::Type{LogLevel}, level::CustomLevel) = LogLevel(level.level)
+Base.show(io::IO, level::CustomLevel) = print(io, level.label)
+
 @testset "Logging" begin
 
 @testset "Core" begin
@@ -98,6 +106,12 @@ end
             (:yellow,    "Warning:", "")
         @test Logging.default_metafmt(Logging.Warn,  Main, :g, :i, "b.jl", 2:5) ==
             (:yellow,    "Warning:", "@ Main b.jl:2-5")
+        # custom log level types
+        @test Logging.default_metafmt(CustomLevel("Trace", 500), Main, :g, :i, "a.jl", 1) ==
+            (:cyan,      "Trace:",   "")
+        @test Logging.default_metafmt(CustomLevel("Notice", 1000), Main, :g, :i, "b.jl", 2) ==
+            (:yellow,    "Notice:",  "@ Main b.jl:2")
+        @test Logging.default_logcolor(CustomLevel("Verbose", -2000)) === :blue
     end
 
     function dummy_metafmt(level, _module, group, id, file, line)
@@ -131,6 +145,15 @@ end
     ┌ Warning: line1
     │ line2
     └ @ Base other.jl:42
+    """
+    # Custom log level types
+    with_logger(ConsoleLogger(io)) do
+        @logmsg CustomLevel("Trace", 500) "msg"
+        @logmsg CustomLevel("Verbose", -2000) "filtered"
+    end
+    @test String(take!(buf)) ==
+    """
+    [ Trace: msg
     """
     # Full metadata formatting
     @test genmsg("msg", level=Logging.Debug,

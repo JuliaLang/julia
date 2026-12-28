@@ -126,6 +126,7 @@ const DenseVecOrMat{T} = Union{DenseVector{T}, DenseMatrix{T}}
 This internal macro converts:
 - `getindex(xs::Tuple, i::Int)` -> `__inbounds_getindex(xs, i)`
 - `setindex!(xs::Vector{T}, x, i::Int)` -> `__inbounds_setindex!(xs, x, i)`
+
 to tell the compiler that indexing operations within the applied expression are always
 inbounds and do not need to taint `:noub`. The assertion is made on each call, rather than
 on these methods, since it holds only where this macro is applied, not for any input.
@@ -713,11 +714,17 @@ function _collect(::Type{T}, itr, isz::SizeUnknown) where T
     end
     return a
 end
+_collect(::Type{T}, itr, isz::IsInfinite) where {T} = _similar_shape(itr, isz) # throws
 
 # make a collection similar to `c` and appropriate for collecting `itr`
 _similar_for(c, ::Type{T}, itr, isz, shp) where {T} = similar(c, T)
 
-_similar_shape(itr, ::SizeUnknown) = nothing
+# This is one method for both, since inference looks at no more than three methods. With a fourth
+# one, it would not know the type of a comprehension if the `IteratorSize` is not known.
+function _similar_shape(itr, isz::Union{SizeUnknown,IsInfinite})
+    isz isa IsInfinite && throw(ArgumentError("cannot collect an infinite iterator"))
+    return nothing
+end
 _similar_shape(itr, ::HasLength) = length(itr)::Integer
 _similar_shape(itr, ::HasShape) = axes(itr)
 
@@ -805,6 +812,8 @@ function _collect(cont, itr, ::HasEltype, isz::SizeUnknown)
     end
     return a
 end
+
+_collect(cont, itr, ::IteratorEltype, isz::IsInfinite) = _similar_shape(itr, isz) # throws
 
 function _collect_indices(::Tuple{}, A)
     dest = Array{eltype(A),0}(undef)
@@ -913,13 +922,28 @@ function setindex_widen_up_to(dest::AbstractArray{T}, el, i) where T
     return new
 end
 
+# Whether `itr` surely returns `length(itr)` elements, so that `collect_to!` need not check.
+# Only for integer ranges: the check keeps LLVM from vectorizing loops like `[i^2 for i in 1:n]`,
+# but not those that load their elements from an array.
+has_exact_length(itr) = false
+has_exact_length(::Union{OneTo{<:BitInteger}, UnitRange{<:BitInteger}}) = true
+has_exact_length(itr::Generator) = has_exact_length(itr.iter)
+
+# If the type of `dest` is not known, inference doesn't look at this: packages add methods to `>`.
+_is_past(i, ilast) = i > ilast
+typeof(_is_past).name.concrete_only = true
+
 function collect_to!(dest::AbstractArray{T}, itr, offs, st) where T
     # collect to dest array, checking the type of each result. if a result does not
     # match, widen the result type and re-dispatch.
     i = offs
+    ilast = last(LinearIndices(dest))
+    check = !has_exact_length(itr)
     while true
         y = iterate(itr, st)
         y === nothing && break
+        # `itr` may return more elements than its `length` or `axes` promised
+        check && _is_past(i, ilast)::Bool && throw_boundserror(dest, i)
         el, st = y
         if el isa T
             @inbounds dest[i] = el
@@ -1442,8 +1466,28 @@ and [`prepend!`](@ref) and [`pushfirst!`](@ref) for the opposite order.
 """
 function append! end
 
+# Whether `v` is another object that can share memory with `a`. Many packages add methods to
+# `mightalias`, and each would invalidate the callers of `append!` for which inference doesn't know
+# the type of `v`. So inference doesn't look at this call then.
+_is_other_alias(a::Vector, v) = v !== a && mightalias(a, v)
+typeof(_is_other_alias).name.concrete_only = true
+
 function append!(a::Vector{T}, items::Union{AbstractVector{<:T},Tuple}) where T
-    items isa Tuple && (items = map(x -> convert(T, x), items))
+    if items isa Tuple
+        items = map(x -> convert(T, x), items)
+    elseif _is_other_alias(a, items)::Bool
+        # growing at the end can move the data of `a` and unset the old slots, which
+        # another array may still refer to, so copy that array first
+        return @noinline _append_copy!(a, items)
+    end
+    return _append_items!(a, items)
+end
+
+# A function of its own, because the code for the copy would slow down every `append!`.
+# Not `unaliascopy`, which throws if the copy has another type.
+_append_copy!(a::Vector, items::AbstractVector) = _append_items!(a, copy(items))
+
+function _append_items!(a::Vector, items::Union{AbstractVector,Tuple})
     n = Int(length(items))::Int
     _growend!(a, n)
     copyto!(a, length(a)-n+1, items, firstindex(items), n)
@@ -1451,8 +1495,19 @@ function append!(a::Vector{T}, items::Union{AbstractVector{<:T},Tuple}) where T
 end
 
 function append!(a::Vector{T}, x::AbstractVector{<:T}, y::AbstractVector{<:T}, items::AbstractVector{<:T}...) where T
-    # take every length before growing `a`, since a collection may share memory with `a`
     items = (x, y, items...)
+    if any(v -> _is_other_alias(a, v)::Bool, items)
+        # as in the method for one collection
+        return @noinline _append_copies!(a, items)
+    end
+    return _append_all!(a, items)
+end
+
+_append_copies!(a::Vector, items::Tuple) =
+    _append_all!(a, map(v -> _is_other_alias(a, v)::Bool ? copy(v) : v, items))
+
+function _append_all!(a::Vector, items::Tuple)
+    # take every length before growing `a`, since it may be one of the collections
     ns = map(length, items)
     pos = length(a) + 1
     _growend!(a, sum(ns))
@@ -1463,15 +1518,39 @@ function append!(a::Vector{T}, x::AbstractVector{<:T}, y::AbstractVector{<:T}, i
     return a
 end
 
-append!(a::AbstractVector, iter) = _append!(a, IteratorSize(iter), iter)
+function append!(a::AbstractVector, iter)
+    if a isa Vector && _is_other_alias(a, iter)::Bool
+        # `push!` can move the data of `a` and unset the old slots, so copy the array first
+        iter = copy(iter)
+    end
+    return _append!(a, IteratorSize(iter), iter)
+end
 push!(a::AbstractVector, iter...) = append!(a, iter)
-append!(a::AbstractVector, iter...) = (foreach(v -> append!(a, v), iter); a)
+function append!(a::AbstractVector, iter...)
+    _any_shares_memory(a, iter) && return _add_copies!(append!, a, iter)
+    foreach(v -> append!(a, v), iter)
+    return a
+end
+
+# Adding a collection to `a` can change those that share memory with `a` and are added later.
+# Unlike in `mightalias`, this includes empty arrays, since they may get longer together with
+# `a`, for example if they are `a` itself.
+_shares_memory(a::AbstractVector, v) =
+    v isa AbstractArray && !isbits(v) && !_isdisjoint(dataids(a), dataids(v))
+_any_shares_memory(a::AbstractVector, iter::Tuple) = (@noinline; any(v -> _shares_memory(a, v), iter))
+function _add_copies!(add!::F, a::AbstractVector, iter::Tuple) where {F}
+    @noinline
+    foreach(v -> add!(a, v), map(v -> _shares_memory(a, v) ? copy(v) : v, iter))
+    return a
+end
 
 function _append!(a::AbstractVector, ::Union{HasLength,HasShape}, iter)
     n = Int(length(iter))::Int
     sizehint!(a, length(a) + n; shrink=false)
     for item in iter
         push!(a, item)
+        # an `iter` that reads from `a` may get longer as `a` grows, so don't ask for more
+        (n -= 1) == 0 && break
     end
     a
 end
@@ -1541,19 +1620,25 @@ function prepend!(a::Vector{T}, x::AbstractVector{<:T}, y::AbstractVector{<:T}, 
     return a
 end
 
-prepend!(a::AbstractVector, iter) = _prepend!(a, IteratorSize(iter), iter)
+# growing at the front moves the data of a `Vector`, so copy an array that shares it first
+prepend!(a::AbstractVector, iter) = _prepend!(a, IteratorSize(iter), a isa Vector ? unalias(a, iter) : iter)
 pushfirst!(a::AbstractVector, iter...) = prepend!(a, iter)
-prepend!(a::AbstractVector, iter...) = (for v = reverse(iter); prepend!(a, v); end; return a)
+function prepend!(a::AbstractVector, iter...)
+    _any_shares_memory(a, iter) && return _add_copies!(prepend!, a, reverse(iter))
+    for v = reverse(iter); prepend!(a, v); end
+    return a
+end
 
 function _prepend!(a::Vector, ::Union{HasLength,HasShape}, iter)
-    @_terminates_locally_meta
     require_one_based_indexing(a)
-    n = Int(length(iter))::Int
-    sizehint!(a, length(a) + n; first=true, shrink=false)
+    len = Int(length(iter))::Int
+    sizehint!(a, length(a) + len; first=true, shrink=false)
     n = 0
     for item in iter
         n += 1
         pushfirst!(a, item)
+        # an `iter` that reads from `a` may get longer as `a` grows, so don't ask for more
+        n == len && break
     end
     reverse!(a, 1, n)
     a
@@ -1565,6 +1650,17 @@ function _prepend!(a::Vector, ::IteratorSize, iter)
         pushfirst!(a, item)
     end
     reverse!(a, 1, n)
+    a
+end
+# for the types that have a method `pushfirst!(a, item)`
+function _prepend!(a::AbstractVector, ::IteratorSize, iter)
+    # `pushfirst!(a, item)` calls this if it has no method for the type of `a`. So this must
+    # throw, also for `prepend!(a, (item,))`, which cannot be told apart
+    iter isa Tuple{Any} && throw(MethodError(pushfirst!, (a, iter...)))
+    items = iter isa Tuple ? iter : collect(iter)
+    for i in length(items):-1:1
+        pushfirst!(a, items[i])
+    end
     a
 end
 
@@ -2980,14 +3076,22 @@ function indexin(a, b::AbstractArray)
     ]
 end
 
-function _findin(a::Union{AbstractArray, Tuple}, b::AbstractSet)
+function _findin(a::Union{AbstractArray, Tuple}, b)
+    # `b` needs no conversion to a `Set` if `in` is fast for it and compares like `isequal`.
+    # For a range of integers this holds if the elements of `a` are integers as well,
+    # but not for others: `-0.0 in 0:1` is `true`, and `missing in 0:1` is `missing`.
+    fastin = b isa AbstractSet || (b isa OrdinalRange{<:Integer,<:Integer} && eltype(a) <: Integer)
+    return _findin_fast(a, fastin ? b : Set(b))
+end
+
+# A function of its own, because the type of `Set(b)` is not always inferred
+function _findin_fast(a::Union{AbstractArray, Tuple}, b)
     ind  = Vector{eltype(keys(a))}()
     @inbounds for (i,ai) in pairs(a)
         ai in b && push!(ind, i)
     end
     ind
 end
-_findin(a::Union{AbstractArray, Tuple}, b) = _findin(a, Set(b))
 
 # If two collections are already sorted, _findin can be computed with
 # a single traversal of the two collections. This is much faster than
@@ -3046,27 +3150,23 @@ end
 findall(pred::Fix2{typeof(in)}, x::AbstractArray) = _findin(x, pred.x)
 findall(pred::Fix2{typeof(in)}, x::Tuple) = _findin(x, pred.x)
 
+# The values that are in bounds for the `i`th of `n` indices into `A`
+index_axis(A::AbstractArray, i::Int, n::Int) = n == 1 ? eachindex(IndexLinear(), A) : axes(A, i)
+
 # Copying subregions
-function indcopy(sz::Dims, I::Vector)
+function indcopy(A::AbstractArray, I::Union{Vector, GenericMemory})
     n = length(I)
-    s = sz[n]
-    for i = n+1:length(sz)
-        s *= sz[i]
-    end
-    dst = eltype(I)[_findin(I[i], i < n ? (1:sz[i]) : (1:s)) for i = 1:n]
-    src = eltype(I)[I[i][_findin(I[i], i < n ? (1:sz[i]) : (1:s))] for i = 1:n]
+    dst = eltype(I)[_findin(I[i], index_axis(A, i, n)) for i = 1:n]
+    src = eltype(I)[I[i][dst[i]] for i = 1:n]
     dst, src
 end
 
-function indcopy(sz::Dims, I::Tuple{Vararg{RangeIndex}})
+function indcopy(A::AbstractArray, I::Tuple{Vararg{Union{AbstractRange, AbstractVector{Int}}}})
     n = length(I)
-    _s = sz[n]
-    for i = n+1:length(sz)
-        _s *= sz[i]
-    end
-    s = _s
-    dst::typeof(I) = ntuple(i-> _findin(I[i], i < n ? (1:sz[i]) : (1:s)), n)::typeof(I)
-    src::typeof(I) = ntuple(i-> I[i][_findin(I[i], i < n ? (1:sz[i]) : (1:s))], n)::typeof(I)
+    inds = ntuple(i-> index_axis(A, i, n), Val(n))
+    # `dst` and `src` can have other types than `I`, e.g. a part of a `OneTo` is a `UnitRange`
+    dst = map(_findin, I, inds)
+    src = map(getindex, I, dst)
     dst, src
 end
 
@@ -3144,12 +3244,26 @@ julia> filter!(isodd, Vector(1:10))
 ```
 """
 function filter!(f, a::AbstractVector)
+    # skip the leading elements that stay where they are
     j = firstindex(a)
-    for ai in a
+    next = iterate(a)
+    while next !== nothing
+        ai, state = next
+        f(ai)::Bool || break
+        j = nextind(a, j)
+        next = iterate(a, state)
+    end
+    next === nothing && return a
+    # Elements are overwritten from here on, so if `a` cannot be shrunk, throw now, while
+    # it is still intact. Otherwise, deleting an empty range does nothing.
+    a isa Vector || deleteat!(a, j:j-1)
+    next = iterate(a, next[2])
+    while next !== nothing
+        ai, state = next
         @inbounds a[j] = ai
         j = ifelse(f(ai)::Bool, nextind(a, j), j)
+        next = iterate(a, state)
     end
-    j > lastindex(a) && return a
     if a isa Vector
         resize!(a, j-1)
         sizehint!(a, j-1)
@@ -3325,7 +3439,7 @@ end
 
 function intersect(v::AbstractVector, r::AbstractRange)
     T = promote_eltype(v, r)
-    common = Iterators.filter(in(r), v)
+    common = Iterators.filter(_in_set(r), v)
     seen = Set{T}(common)
     return vectorfilter(T, _shrink_filter!(seen), common)
 end
@@ -3338,6 +3452,12 @@ intersect(r::AbstractRange, v::AbstractVector) = intersect(v, r)
     else
         _getindex(v, i)
     end
+end
+# With trailing 1s. Unlike the generic method, this works if an `Int` cannot represent `i1`.
+@propagate_inbounds function getindex(v::AbstractRange, i1::Integer, i2::Integer, I::Integer...)
+    inds = _to_range_indices(v, (i1, i2, I...))
+    @boundscheck checkbounds(v, inds...)
+    return @inbounds v[inds[1]]
 end
 
 """

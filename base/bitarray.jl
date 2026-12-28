@@ -635,9 +635,17 @@ function gen_bitarray_from_itr(itr)
     return B
 end
 
+# Store the first `n` elements of the cache in `B`, starting at chunk `cind`. `B` was allocated for
+# the `length` or `size` of the iterator, which may still return more elements than that.
+# Not inlined, because the check would slow down the loop that fills the cache.
+@noinline function dumpbitcache_checked(B::BitArray, cind::Int, C::Vector{Bool}, n::Int)
+    n > length(B) - ((cind - 1) << 6) &&
+        throw(ArgumentError("iterator returned more elements than its length"))
+    dumpbitcache(B.chunks, cind, C)
+end
+
 function fill_bitarray_from_itr!(B::BitArray, itr)
     C = Vector{Bool}(undef, bitcache_size)
-    Bc = B.chunks
     ind = 1
     cind = 1
     y = iterate(itr)
@@ -646,7 +654,7 @@ function fill_bitarray_from_itr!(B::BitArray, itr)
         @inbounds C[ind] = x
         ind += 1
         if ind > bitcache_size
-            dumpbitcache(Bc, cind, C)
+            dumpbitcache_checked(B, cind, C, bitcache_size)
             cind += bitcache_chunks
             ind = 1
         end
@@ -654,7 +662,7 @@ function fill_bitarray_from_itr!(B::BitArray, itr)
     end
     if ind > 1
         @inbounds C[ind:bitcache_size] .= false
-        dumpbitcache(Bc, cind, C)
+        dumpbitcache_checked(B, cind, C, ind - 1)
     end
     return B
 end

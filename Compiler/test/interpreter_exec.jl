@@ -74,6 +74,30 @@ let m = Meta.@lower 1 + 1
     @test (:b, :a, :c, :b) === @eval $m
 end
 
+# a node may copy an undefined value if nothing uses the copy
+let m = Meta.@lower 1 + 1
+    src = m.args[1]::CodeInfo
+    src.code = Any[
+        GotoNode(3),
+        nothing,
+        PhiNode(Int32[2], Any[1]), # NULL
+        SSAValue(3),
+        PiNode(SSAValue(3), Int),
+        EnterNode(10),
+        UpsilonNode(SSAValue(3)),
+        Expr(:leave, SSAValue(6)),
+        ReturnNode(true),
+        PhiCNode(Any[SSAValue(7)]),
+        ReturnNode(false),
+    ]
+    nstmts = length(src.code)
+    src.ssavaluetypes = nstmts
+    src.ssaflags = fill(zero(UInt32), nstmts)
+    src.debuginfo = Core.DebugInfo(:none)
+    Compiler.verify_ir(Compiler.inflate_ir(src))
+    @test @eval $m
+end
+
 let m = Meta.@lower 1 + 1
     @assert Meta.isexpr(m, :thunk)
     src = m.args[1]::CodeInfo
@@ -111,6 +135,20 @@ let m = Meta.@lower 1 + 1
     global test29262 = false
     @test :b === @eval $m
     @test isempty(current_exceptions())
+end
+
+# The third argument of `:throw_undef_if_not` is the scope of the error
+let m = Meta.@lower 1 + 1
+    @assert Meta.isexpr(m, :thunk)
+    src = m.args[1]::CodeInfo
+    for (args, scope) in ((Any[:T, false], :local), (Any[:T, false, :static_parameter], :static_parameter))
+        src.code = Any[Expr(:throw_undef_if_not, args...), ReturnNode()]
+        nstmts = length(src.code)
+        src.ssavaluetypes = nstmts
+        src.ssaflags = fill(zero(UInt32), nstmts)
+        src.debuginfo = Core.DebugInfo(:none)
+        @test_throws UndefVarError(:T, scope) @eval $m
+    end
 end
 
 # The interpreter must enforce the same memory-order rules as codegen.

@@ -111,16 +111,19 @@ disarm!(ct::Task, w::WaitEntry) = (@atomicreplace ct.waiting_on w => nothing).su
     park!(ws, w::WaitEntry, first::Bool) -> Bool
 
 Phases 3-5 of the protocol over the flat waitable iterable `ws`: arm
-`w`, enqueue it with every waitable, and run the rechecks. Returns
+`w`, enqueue it with every waitable, and run the rechecks. Return
 `true` when the task is parked - a wake is (or will be) in flight, and
 the caller must suspend through [`wait_safe_interrupt`](@ref) to consume
-it. Returns `false` when a waitable fired and the self-claim won:
+it. Return `false` when a waitable fired and the self-claim won:
 nothing is in flight, and the caller owns the outcome (for a fired
 source, re-checking cancellation - `checkcancel` - throws the refusal
 exactly like the entry check) as well as every remaining registration
 (usually `withdraw!(ws, w, WAKE_FIRED)` under its still-held locks). A
 fired recheck whose self-claim *loses* returns `true`: the concurrent
 claimer's wake delivers the outcome.
+
+Throws before it arms `w` where task switches are not allowed (see
+`check_switch_allowed`).
 
 The driver takes and releases no locks: protection the caller holds is
 held throughout - which is what makes the enqueue/recheck window sound -
@@ -130,6 +133,7 @@ path (self-protecting; a done-but-still-linked predicate would re-fire
 on every `repark!` until its notify drains).
 """
 function park!(ws, w::WaitEntry, first::Bool)
+    check_switch_allowed()
     ct = current_task()
     _arm_wait(ct, w)                                     # 3
     fx = _enqueue_until_fired(ws, w, first)              # 4
@@ -189,6 +193,7 @@ does not satisfy this contract: notification removes the slot required by
 its recheck. Multi-task waits must enqueue pending tasks with [`park!`](@ref).
 """
 function repark!(ws, w::WaitEntry)
+    check_switch_allowed()
     ct = current_task()
     _arm_wait(ct, w)
     fx = _recheck_until_fired(ws, w)
@@ -197,6 +202,18 @@ function repark!(ws, w::WaitEntry)
         return false
     end
     return true
+end
+
+# Suspend until a waker has claimed the armed registration `w`, and return the payload.
+# Ignore any other wake, which is a leftover from before this wait: a task can still be in a
+# run queue, for example if `schedule(t, exc, error=true)` interrupted it while it was running.
+function wait_claimed(w::WaitEntry)
+    ct = current_task()
+    r = wait()
+    while (@atomic :monotonic ct.waiting_on) === w
+        r = wait()
+    end
+    return r
 end
 
 """
@@ -228,7 +245,7 @@ function wait_safe_interrupt(ws, w::WaitEntry)
     ct = current_task()
     local r
     try
-        r = wait()
+        r = wait_claimed(w)
     catch
         interrupted_park_cleanup!(ct, ws, w)
         rethrow()
@@ -266,10 +283,11 @@ end
 #     in-flight schedule ...
 #  4. ... which is what makes the pending-wake drop here deterministic:
 #     a wake claimed-and-enqueued by such a claimer must not leak into
-#     this task's next wait. (A claim-less raw wake delivered outside any
-#     lock - the documented-unsafe `schedule(t, exc, error=true)` of a
-#     running task - can still land after this drop; that hazard is the
-#     primitive's, not this path's.)
+#     this task's next wait. (Some still do: `ct.queue` does not tell
+#     whether the task is in the multiqueue, and a claim-less raw wake
+#     delivered outside any lock - the documented-unsafe
+#     `schedule(t, exc, error=true)` of a running task - can land after
+#     this drop. The next wait ignores them, see `wait_claimed`.)
 #  5. Restore `w` to its cache slot unless a nested park cached a
 #     replacement - then `w` is unreachable garbage (unarmed, off every
 #     waitq), so retire it; fresh entries are always retired.
@@ -325,7 +343,8 @@ function _source_wait_enqueue!(src::CancellationTokenSource, w::WaitEntry, aux::
             end
         end
         # approximate list length, feeding the scaled prune threshold
-        # (resynced by every walk; see _note_dead_registration!)
+        # (resynced by cancellation and prune walks; see
+        # _note_dead_registration!)
         @atomic :monotonic src.reg_count += UInt32(1)
     else
         # Sticky re-arm (already registered): upgrade this thread's

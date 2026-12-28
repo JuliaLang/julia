@@ -18,7 +18,7 @@ extern "C" {
 gc_heapstatus_t gc_heap_stats = {0};
 
 // Memory upper bound on 32-bit systems
-const uint64_t max_mem_32bit_systems = 1536 * 1024 * 1024; // 1.5 GiB
+#define MAX_MEM_32BIT_SYSTEMS (1536ULL * 1024 * 1024) // 1.5 GiB
 // Julia's GC heuristics will try to keep the heap size below the `max_total_memory` soft limit,
 // but they are allowed to exceed it, instead of aborting the process.
 // This parameter can be changed via `jl_gc_set_max_memory()`.
@@ -26,13 +26,13 @@ const uint64_t max_mem_32bit_systems = 1536 * 1024 * 1024; // 1.5 GiB
 #define PETA_BYTE (1024ULL * 1024 * 1024 * 1024 * 1024)
 static uint64_t max_total_memory = 2 * PETA_BYTE;
 #else
-static uint64_t max_total_memory = max_mem_32bit_systems;
+static uint64_t max_total_memory = MAX_MEM_32BIT_SYSTEMS;
 #endif
 
 #ifdef _P64
-static const size_t default_collect_interval = 5600 * 1024 * sizeof(void*); // ~45 MiB
+#define DEFAULT_COLLECT_INTERVAL (5600 * 1024 * sizeof(void*)) // ~45 MiB
 #else
-static const size_t default_collect_interval = 3200 * 1024 * sizeof(void*); // ~12 MiB
+#define DEFAULT_COLLECT_INTERVAL (3200 * 1024 * sizeof(void*)) // ~12 MiB
 #endif
 
 // ID of first GC thread
@@ -158,8 +158,8 @@ static int64_t last_gc_total_bytes = 0;
 static uint64_t old_pause_time = 1e7; // 10 ms
 static uint64_t old_mut_time = 1e9; // 1 second
 static uint64_t old_heap_size = 0;
-static uint64_t old_alloc_diff = default_collect_interval;
-static uint64_t old_freed_diff = default_collect_interval;
+static uint64_t old_alloc_diff = DEFAULT_COLLECT_INTERVAL;
+static uint64_t old_freed_diff = DEFAULT_COLLECT_INTERVAL;
 static uint64_t gc_end_time = 0;
 static int thrash_counter = 0;
 static int thrashing = 0;
@@ -844,7 +844,7 @@ static void combine_gc_num(jl_gc_num_t *dest, jl_thread_gc_num_common_t *num) JL
     dest->freed += jl_atomic_load_relaxed(&num->free_acc);
 }
 
-static void combine_thread_gc_counts(jl_gc_num_t *dest) JL_NOTSAFEPOINT
+void combine_thread_gc_counts(jl_gc_num_t *dest)
 {
     int gc_n_threads;
     jl_ptls_t* gc_all_tls_states;
@@ -891,11 +891,10 @@ static void consume_thread_gc_counts(void) JL_NOTSAFEPOINT
 void jl_gc_reset_alloc_count(void)
 {
     consume_thread_gc_counts();
-    int64_t alloc_increment = gc_num.deferred_alloc + gc_num.allocd;
+    int64_t alloc_increment = gc_num.allocd;
     jl_timing_counter_inc(JL_TIMING_COUNTER_HeapSize, alloc_increment);
     live_bytes += alloc_increment;
     gc_num.allocd = 0;
-    gc_num.deferred_alloc = 0;
 }
 
 static size_t jl_gc_free_memory(jl_genericmemory_t *m, int flags) JL_NOTSAFEPOINT
@@ -2007,9 +2006,9 @@ static void gc_sweep_pool(void) JL_NOTSAFEPOINT
 
     // Keep the pages the mutator will need before the next collection: one
     // allocation interval, as set by the last collection (but at least
-    // `default_collect_interval`). Releasing them would only make the mutator
+    // `DEFAULT_COLLECT_INTERVAL`). Releasing them would only make the mutator
     // fault them back in.
-    uint64_t interval = default_collect_interval;
+    uint64_t interval = DEFAULT_COLLECT_INTERVAL;
     uint64_t target = jl_atomic_load_relaxed(&gc_heap_stats.heap_target);
     if (target > old_heap_size && target - old_heap_size > interval)
         interval = target - old_heap_size;
@@ -2472,7 +2471,7 @@ STATIC_INLINE void gc_mark_objarray_(jl_ptls_t ptls, jl_value_t *obj_parent, jl_
             jl_value_t **slot = obj_begin;
             new_obj = *slot;
             if (new_obj != NULL) {
-                verify_parent2("obj array", obj_parent, obj_begin, "elem(%d)",
+                verify_parent2("obj array", obj_parent, obj_begin, "elem(%zd)",
                                gc_slot_to_arrayidx(obj_parent, obj_begin));
                 if (!gc_in_image(new_obj)) {
                     jl_taggedvalue_t *o = jl_astaggedvalue(new_obj);
@@ -2490,7 +2489,7 @@ STATIC_INLINE void gc_mark_objarray_(jl_ptls_t ptls, jl_value_t *obj_parent, jl_
         jl_value_t **slot = obj_begin;
         new_obj = *obj_begin;
         if (new_obj != NULL) {
-            verify_parent2("obj array", obj_parent, obj_begin, "elem(%d)",
+            verify_parent2("obj array", obj_parent, obj_begin, "elem(%zd)",
                         gc_slot_to_arrayidx(obj_parent, obj_begin));
             gc_assert_parent_validity(obj_parent, new_obj);
             gc_try_claim_and_push(mq, new_obj, &nptr);
@@ -2518,17 +2517,19 @@ STATIC_INLINE void gc_mark_memory8_(jl_ptls_t ptls, jl_value_t *ary8_parent, jl_
     int serial_old = (nptr & 0x2) && gc_mark_is_serial();
     if (!serial_old)
         ary8_end = gc_chunk_split(mq, GC_ary8_chunk, ary8_parent, ary8_begin, ary8_end, elem_begin, elem_end, elsize, nptr, &shared);
-    if ((nptr & 0x2) == 0x2) {
+    if ((nptr & 0x2) == 0x2 && !gc_heap_snapshot_enabled) {
         // pre-scan this object: most of this object should be old, so look for
         // the first young object before starting this chunk
         // (this also would be valid for young objects, but probably less beneficial)
+        // (not for a heap snapshot: the element where this stops is scanned again
+        // below, which would record some of its edges twice)
         for (; ary8_begin < ary8_end; ary8_begin += elsize) {
             int early_end = 0;
             for (uint8_t *pindex = elem_begin; pindex < elem_end; pindex++) {
                 jl_value_t **slot = &ary8_begin[*pindex];
                 new_obj = *slot;
                 if (new_obj != NULL) {
-                    verify_parent2("array", ary8_parent, &new_obj, "elem(%d)",
+                    verify_parent2("array", ary8_parent, &new_obj, "elem(%zd)",
                                 gc_slot_to_arrayidx(ary8_parent, ary8_begin));
                     if (!gc_in_image(new_obj)) {
                         jl_taggedvalue_t *o = jl_astaggedvalue(new_obj);
@@ -2539,7 +2540,6 @@ STATIC_INLINE void gc_mark_memory8_(jl_ptls_t ptls, jl_value_t *ary8_parent, jl_
                             break;
                         }
                     }
-                    gc_heap_snapshot_record_array_edge(ary8_parent, slot);
                 }
             }
             if (early_end)
@@ -2552,7 +2552,7 @@ STATIC_INLINE void gc_mark_memory8_(jl_ptls_t ptls, jl_value_t *ary8_parent, jl_
             jl_value_t **slot = &ary8_begin[*pindex];
             new_obj = *slot;
             if (new_obj != NULL) {
-                verify_parent2("array", ary8_parent, &new_obj, "elem(%d)",
+                verify_parent2("array", ary8_parent, &new_obj, "elem(%zd)",
                                gc_slot_to_arrayidx(ary8_parent, ary8_begin));
                 gc_assert_parent_validity(ary8_parent, new_obj);
                 gc_try_claim_and_push(mq, new_obj, &nptr);
@@ -2582,17 +2582,19 @@ STATIC_INLINE void gc_mark_memory16_(jl_ptls_t ptls, jl_value_t *ary16_parent, j
     int serial_old = (nptr & 0x2) && gc_mark_is_serial();
     if (!serial_old)
         ary16_end = gc_chunk_split(mq, GC_ary16_chunk, ary16_parent, ary16_begin, ary16_end, elem_begin, elem_end, elsize, nptr, &shared);
-    if ((nptr & 0x2) == 0x2) {
+    if ((nptr & 0x2) == 0x2 && !gc_heap_snapshot_enabled) {
         // pre-scan this object: most of this object should be old, so look for
         // the first young object before starting this chunk
         // (this also would be valid for young objects, but probably less beneficial)
+        // (not for a heap snapshot: the element where this stops is scanned again
+        // below, which would record some of its edges twice)
         for (; ary16_begin < ary16_end; ary16_begin += elsize) {
             int early_end = 0;
             for (uint16_t *pindex = elem_begin; pindex < elem_end; pindex++) {
                 jl_value_t **slot = &ary16_begin[*pindex];
                 new_obj = *slot;
                 if (new_obj != NULL) {
-                    verify_parent2("array", ary16_parent, &new_obj, "elem(%d)",
+                    verify_parent2("array", ary16_parent, &new_obj, "elem(%zd)",
                                 gc_slot_to_arrayidx(ary16_parent, ary16_begin));
                     if (!gc_in_image(new_obj)) {
                         jl_taggedvalue_t *o = jl_astaggedvalue(new_obj);
@@ -2603,7 +2605,6 @@ STATIC_INLINE void gc_mark_memory16_(jl_ptls_t ptls, jl_value_t *ary16_parent, j
                             break;
                         }
                     }
-                    gc_heap_snapshot_record_array_edge(ary16_parent, slot);
                 }
             }
             if (early_end)
@@ -2616,7 +2617,7 @@ STATIC_INLINE void gc_mark_memory16_(jl_ptls_t ptls, jl_value_t *ary16_parent, j
             jl_value_t **slot = &ary16_begin[*pindex];
             new_obj = *slot;
             if (new_obj != NULL) {
-                verify_parent2("array", ary16_parent, &new_obj, "elem(%d)",
+                verify_parent2("array", ary16_parent, &new_obj, "elem(%zd)",
                                gc_slot_to_arrayidx(ary16_parent, ary16_begin));
                 gc_assert_parent_validity(ary16_parent, new_obj);
                 gc_try_claim_and_push(mq, new_obj, &nptr);
@@ -3590,6 +3591,8 @@ static void gc_mark_roots(jl_gc_markqueue_t *mq) JL_NOTSAFEPOINT
     gc_heap_snapshot_record_gc_roots((jl_value_t*)jl_global_roots_list, "global_roots_list");
     gc_try_claim_and_push(mq, jl_global_roots_keyset, NULL);
     gc_heap_snapshot_record_gc_roots((jl_value_t*)jl_global_roots_keyset, "global_roots_keyset");
+    gc_try_claim_and_push(mq, jl_typename_roots, NULL);
+    gc_heap_snapshot_record_gc_roots((jl_value_t*)jl_typename_roots, "typename_roots");
     gc_try_claim_and_push(mq, precompile_field_replace, NULL);
     gc_heap_snapshot_record_gc_roots((jl_value_t*)precompile_field_replace, "precompile_field_replace");
     jl_gc_foreach_alloc_profile_root(gc_mark_alloc_profile_root, mq);
@@ -3656,7 +3659,7 @@ JL_DLLEXPORT void jl_gc_get_total_bytes(int64_t *bytes) JL_NOTSAFEPOINT
     jl_gc_num_t num = gc_num;
     combine_thread_gc_counts(&num);
     // Sync this logic with `base/util.jl:GC_Diff`
-    *bytes = (num.total_allocd + num.deferred_alloc + num.allocd);
+    *bytes = (num.total_allocd + num.allocd);
 }
 
 JL_DLLEXPORT jl_gc_num_t jl_gc_num(void)
@@ -3769,6 +3772,9 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
     conservative_requested = (jl_atomic_load(&support_conservative_marking) & GC_CONSERVATIVE_REQUESTED) != 0;
 
     consume_thread_gc_counts();
+    // Include what `jl_gc_collect` deferred while the GC was disabled. Do this here and not when
+    // the GC is enabled, since other threads could be deferring or reading the counts then.
+    gc_num.allocd += jl_atomic_exchange_relaxed((_Atomic(int64_t)*)&gc_num.deferred_alloc, 0);
 
     // We separate the update of the graph from the update of live_bytes here
     // so that the sweep shows a downward trend in memory usage.
@@ -3799,14 +3805,19 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
             if (ptls2 != NULL) {
                 // 1.1. mark every thread local root
                 gc_queue_thread_local(mq_dest, ptls2);
-                // 1.2. mark any managed objects in the backtrace buffer
-                // TODO: treat these as roots for gc_heap_snapshot_record
-                gc_queue_bt_buf(mq_dest, ptls2);
-                // 1.3. mark every object in the remset
+                // 1.2. mark every object in the remset
                 gc_queue_remset(mq_dest, ptls2);
             }
         }
         gc_check_all_remsets_are_empty();
+        // 1.3. mark any managed objects in the backtrace buffers, which can refer to
+        // objects in the remset of any thread
+        // TODO: treat these as roots for gc_heap_snapshot_record
+        for (int t_i = 0; t_i < gc_n_threads; t_i++) {
+            jl_ptls_t ptls2 = gc_all_tls_states[t_i];
+            if (ptls2 != NULL)
+                gc_queue_bt_buf(mq, ptls2);
+        }
         // 1.4. in a full sweep, enqueue image remset
         // (image objects are a third, "permanent" GC generation)
         if (prev_sweep_full)
@@ -4047,8 +4058,8 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
 
         // compute some guardrails values
         uint64_t min_target_allocs = heap_size / 20; // minimum 5% of current heap
-        if (min_target_allocs < default_collect_interval / 8) // unless the heap is small
-            min_target_allocs = default_collect_interval / 8;
+        if (min_target_allocs < DEFAULT_COLLECT_INTERVAL / 8) // unless the heap is small
+            min_target_allocs = DEFAULT_COLLECT_INTERVAL / 8;
         // the target may rise by at most `overallocation` above the heap size before this collection
         uint64_t max_target_allocs = freed_diff +
             overallocation(before_free_heap_size, before_free_heap_size, user_max);
@@ -4078,8 +4089,8 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
         }
         // and set the heap detection threshold
         target_heap = target_allocs + heap_size;
-        if (target_heap < default_collect_interval) {
-            target_heap = default_collect_interval;
+        if (target_heap < DEFAULT_COLLECT_INTERVAL) {
+            target_heap = DEFAULT_COLLECT_INTERVAL;
             reason = " min heap";
         }
         jl_atomic_store_relaxed(&gc_heap_stats.heap_target, target_heap);
@@ -4270,10 +4281,7 @@ JL_DLLEXPORT int jl_gc_enable(int on)
     ptls->disable_gc = (on == 0);
     if (on && !prev) {
         // disable -> enable
-        if (jl_atomic_fetch_add(&jl_gc_disable_counter, -1) == 1) {
-            gc_num.allocd += gc_num.deferred_alloc;
-            gc_num.deferred_alloc = 0;
-        }
+        jl_atomic_fetch_add(&jl_gc_disable_counter, -1);
     }
     else if (prev && !on) {
         // enable -> disable
@@ -4309,13 +4317,12 @@ JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection)
     jl_task_t *ct = jl_current_task;
     jl_ptls_t ptls = ct->ptls;
     if (jl_atomic_load_acquire(&jl_gc_disable_counter)) {
-        size_t localbytes = jl_atomic_exchange_relaxed(&ptls->gc_tls_common.gc_num.allocd, -(int64_t)gc_num.interval) + gc_num.interval;
-        static_assert(sizeof(_Atomic(uint64_t)) == sizeof(gc_num.deferred_alloc), "");
-        jl_atomic_fetch_add_relaxed((_Atomic(uint64_t)*)&gc_num.deferred_alloc, localbytes);
         // A collection that started before the GC was disabled can still be waiting for this thread.
         // `maybe_collect` relies on this function for a safepoint.
         if (jl_atomic_load_relaxed(&ptls->gc_state) == JL_GC_STATE_UNSAFE)
             jl_gc_safepoint_(ptls);
+        // The bytes allocated so far stay in the counter of this thread until the next
+        // collection. `jl_gc_num` on another thread could miss them if they moved now.
         return;
     }
     if (GC_DEBUG_ENV_ENABLED)
@@ -4495,12 +4502,15 @@ void jl_start_gc_threads(void)
         jl_threadarg_t *t = (jl_threadarg_t *)malloc_s(sizeof(jl_threadarg_t)); // ownership will be passed to the thread
         t->tid = i;
         t->barrier = &thread_init_done;
+        int err;
         if (i == nthreads - 1 && jl_n_sweepthreads == 1) {
-            uv_thread_create(&uvtid, jl_concurrent_gc_threadfun, t); // NOLINT[julia-first-decl-annotations]
+            err = uv_thread_create(&uvtid, jl_concurrent_gc_threadfun, t); // NOLINT[julia-first-decl-annotations]
         }
         else {
-            uv_thread_create(&uvtid, jl_parallel_gc_threadfun, t); // NOLINT[julia-first-decl-annotations]
+            err = uv_thread_create(&uvtid, jl_parallel_gc_threadfun, t); // NOLINT[julia-first-decl-annotations]
         }
+        if (err != 0)
+            jl_thread_create_error("garbage collection", err);
     }
 }
 
@@ -4620,11 +4630,11 @@ void jl_gc_init(void)
     uv_mutex_init(&gc_big_sweep_lock);
     arraylist_new(&remset_weak_refs, 0);
     jl_init_shared_free_stacks();
-    jl_atomic_store_relaxed(&gc_heap_stats.heap_target, default_collect_interval);
+    jl_atomic_store_relaxed(&gc_heap_stats.heap_target, DEFAULT_COLLECT_INTERVAL);
     if (jl_options.hard_heap_limit != 0) {
         jl_atomic_store_relaxed(&gc_heap_stats.heap_target, jl_options.hard_heap_limit);
     }
-    gc_num.interval = default_collect_interval;
+    gc_num.interval = DEFAULT_COLLECT_INTERVAL;
     gc_num.allocd = 0;
     jl_atomic_fetch_add_relaxed(&foreign_gc_num.allocd, -(int64_t)gc_num.interval);
     gc_num.max_pause = 0;
@@ -4658,7 +4668,7 @@ void jl_gc_init(void)
 JL_DLLEXPORT void jl_gc_set_max_memory(uint64_t max_mem)
 {
 #ifdef _P32
-    max_mem = max_mem < max_mem_32bit_systems ? max_mem : max_mem_32bit_systems;
+    max_mem = max_mem < MAX_MEM_32BIT_SYSTEMS ? max_mem : MAX_MEM_32BIT_SYSTEMS;
 #endif
     max_total_memory = max_mem;
 }

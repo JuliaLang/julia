@@ -176,6 +176,22 @@ end
     @test_throws MethodError @macrocall(@error)
 end
 
+@testset "Repeated keys" begin # issue #58447
+    repeated(key) = ArgumentError("key `$key` is repeated in logging macro call")
+    @test_throws repeated("a") @macrocall(@info "foo" a=1 a=2)
+    @test_throws repeated("a") @macrocall(@logmsg Info "foo" a=1 b=2 kws... a=3)
+    @test_throws repeated("x") @macrocall(@warn "foo" x x=2)
+    @test_throws repeated("f(1)") @macrocall(@debug "foo" f(1) f(1))
+    # The error is located at the macro call
+    @test_throws ["key `a` is repeated", "user.jl:2"] include_string(@__MODULE__,
+        "repeated_key() =\n    @info \"foo\" a=1 a=2", "user.jl")
+    # A splatted key may occur again
+    kws = (a=1, b=2)
+    record = only(collect_test_logs(() -> @info "foo" kws... a=3)[1])
+    @test record.kwargs[:a] === 3
+    @test record.kwargs[:b] === 2
+end
+
 @testset "Any type" begin
     @test_logs (:info, sum) @info sum
     # TODO: make this work (here we want `@test_logs` to fail)
@@ -200,6 +216,15 @@ end
         @test_logs (Warn, "c") min_level=Warn begin
             @info "b"
             @warn "c"
+        end
+    end
+
+    # Unless `disable_logging` was called, the logger alone decides about levels below `Debug`.
+    # Only `BelowMinLevel`, which `depwarn` uses for messages to drop, is never logged.
+    @testset "Log filtering, levels below Debug (#52234)" begin
+        @test_logs (LogLevel(-3000), "a") min_level=BelowMinLevel begin
+            @logmsg LogLevel(-3000) "a"
+            @logmsg BelowMinLevel "b"
         end
     end
 
@@ -345,6 +370,11 @@ end
 
     const critical = MyLevel(10000)
     const debug_verbose = MyLevel(-10000)
+
+    # A level with its own label
+    struct Trace end
+    Base.convert(::Type{LogLevel}, ::Trace) = LogLevel(500)
+    Base.show(io::IO, ::Trace) = print(io, "Trace")
 end
 
 @testset "Custom log levels" begin
@@ -353,6 +383,13 @@ end
         @logmsg LogLevelTest.debug_verbose "blah"
     end
     @test length(logs) == 0
+
+    buf = IOBuffer()
+    with_logger(SimpleLogger(buf)) do
+        @logmsg LogLevelTest.Trace() "blah" _module=Main _file="a.jl" _line=1
+        @logmsg LogLevelTest.debug_verbose "blah"
+    end
+    @test String(take!(buf)) == "┌ Trace: blah\n└ @ Main a.jl:1\n"
 end
 
 

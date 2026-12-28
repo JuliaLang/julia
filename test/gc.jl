@@ -49,6 +49,37 @@ function issue_54275_test()
     @test !live_bytes_has_grown_too_much
 end
 
+@noinline function live_bytes_after_gc(f)
+    x = f()
+    GC.gc(true)
+    return GC.@preserve x Base.gc_live_bytes()
+end
+
+function live_bytes_test()
+    # At least 30 MB each: malloc'd arrays, large objects and small objects. With MMTk, small
+    # objects may add nothing, since they can fill the gaps in blocks that are counted already.
+    for (f, adds_bytes) in ((() -> [zeros(UInt8, 10^7) for _ in 1:3], true),
+                            (() -> ["a"^10^7 for _ in 1:3], true),
+                            (() -> Any[(i, i, i) for i in Int64(1):10^6], Base.USING_STOCK_GC))
+        live_bytes_after_gc(f) # compile
+        baseline = live_bytes_after_gc(Returns(nothing))
+        live_bytes = live_bytes_after_gc(f) - baseline
+        adds_bytes && @test live_bytes > 25_000_000
+        @test live_bytes_after_gc(Returns(nothing)) - baseline < 5_000_000
+    end
+end
+
+noop_thread(::Ptr{Cvoid}) = nothing
+
+function adopted_thread_gc_bytes_test()
+    before = Base.gc_bytes()
+    tid = Ref{UInt}(0)
+    threadfun = @cfunction(noop_thread, Cvoid, (Ptr{Cvoid},))
+    @test 0 == @ccall uv_thread_create(tid::Ptr{UInt}, threadfun::Ptr{Cvoid}, C_NULL::Ptr{Cvoid})::Cint
+    @test 0 == @ccall gc_safe=true uv_thread_join(tid::Ptr{UInt})::Cint
+    @test Base.gc_bytes() - before < 10_000_000
+end
+
 function full_sweep_reasons_test()
     GC.gc()
     reasons = Base.full_sweep_reasons()
@@ -277,16 +308,24 @@ function weakref_generations_test()
     @test weakrefs_cleared(wrs)
 end
 
+@testset "issue-54275" begin
+    issue_54275_test()
+end
+
+@testset "Base.gc_live_bytes" begin
+    live_bytes_test()
+end
+
+@testset "a new thread has no allocations" begin
+    adopted_thread_gc_bytes_test()
+end
+
 #FIXME: Issue #57103 disabling tests for MMTk, since
 # they rely on information that is specific to the stock GC.
 @static if Base.USING_STOCK_GC
 @testset "GC page metrics" begin
     run_nonzero_page_utilization_test()
     run_pg_size_test()
-end
-
-@testset "issue-54275" begin
-    issue_54275_test()
 end
 
 @testset "Full GC reasons" begin
@@ -340,6 +379,22 @@ GC.enable(true); GC.gc(false) # incremental collection
 @test typeof(dims54422) == Vector{Any}
 @test isempty(dims54422)
 
+# The backtrace of a pending exception refers to `Main`, which the write barrier has queued.
+@testset "collection with a backtrace of top-level code" begin
+    prog = """
+        deep(n) = n == 0 ? throw(nothing) : (deep(n - 1); nothing)
+        function g()
+            GC.enable(false)
+            zeros(10^7)
+            try deep(10) catch end
+            GC.enable(true) # the next allocation collects
+            try deep(10^4) catch end
+        end
+        g()
+        """
+    @test success(`$(Base.julia_cmd()) --startup-file=no -e $prog`)
+end
+
 @testset "buffers from libc malloc" begin
     # `jl_readuntil` reads a line longer than its inline buffer into a libc-malloc'd buffer that
     # the GC takes over as a `Memory`
@@ -368,5 +423,52 @@ GC.enable(true); GC.gc(false) # incremental collection
         p = ccall(:jl_malloc, Ptr{Cvoid}, (Csize_t,), 16)
         @test p != C_NULL
         Libc.free(p)
+    end
+end
+
+# A module that nothing refers to is freed, even though the modules that it is `using` keep a
+# list of their users
+module DroppedModuleSource
+    export x
+    const x = 1
+end
+@noinline function make_module_using_source(freed::Ref{Int})
+    m = Module()
+    Core.eval(m, :(const Source = $DroppedModuleSource; using .Source; const data = [x]))
+    finalizer(_ -> (freed[] += 1), m)
+    return m
+end
+@noinline make_dropped_modules(n, freed) = (foreach(_ -> make_module_using_source(freed), 1:n); nothing)
+@testset "dropped modules" begin
+    freed = Ref(0)
+    kept = make_module_using_source(freed)
+    make_dropped_modules(100, freed)
+    GC.gc(); GC.gc()
+    @test freed[] >= 90 # stale stack slots may still refer to a few of them
+    # The entries of the freed modules are removed when the list is full. The others must still work.
+    make_dropped_modules(100, freed)
+    @test kept in ccall(:jl_get_module_usings_backedges, Any, (Any,), DroppedModuleSource)
+    @test !invokelatest(isdefined, kept, :y)
+    Core.eval(DroppedModuleSource, :(export y; const y = 2))
+    @test invokelatest(getglobal, kept, :y) == 2
+end
+
+# An object keeps its type alive, also if nothing refers to the module that defined the type
+@noinline function make_objects_in_dropped_module(newmodule)
+    m = newmodule()
+    # neither type is in the signature of a method or of a call that was dispatched
+    f = Core.eval(m, :(function f end))
+    P = Core.eval(m, :(primitive type P 64 end; P))
+    return Core.svec(f, Core.bitcast(P, UInt64(7)))
+end
+@testset "types of dropped modules" begin
+    for newmodule in (Module, () -> Module(:Bare, false, false))
+        objs = Any[make_objects_in_dropped_module(newmodule) for _ in 1:10]
+        GC.gc(); GC.gc()
+        for (f, p) in objs
+            @test nameof(typeof(f)) === Symbol("#f")
+            @test nameof(typeof(p)) === :P
+            @test Core.bitcast(UInt64, p) == 7
+        end
     end
 end

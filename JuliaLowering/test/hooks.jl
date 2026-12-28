@@ -22,6 +22,49 @@
     jeval(str) = with_lowering(true) do
         Core.eval(test_mod, parseall(Expr, str))
     end
+
+    # The runtime prints this location in the warning for a deprecated binding and in
+    # crash reports
+    @testset "current file and line during macro expansion" begin
+        m = Module()
+        Core.eval(m, quote
+            const JL = $JL
+            const locs = Any[]
+            function loc()
+                file = unsafe_load(cglobal(:jl_filename, Ptr{UInt8}))
+                line = unsafe_load(cglobal(:jl_lineno, Cint))
+                push!(locs, (unsafe_string(file), Int(line)))
+                nothing
+            end
+            macro loc() loc() end
+            macro fail() loc(); error() end
+        end)
+        Base.invokelatest() do
+            m.loc()
+            JL.include_string(m, """
+                @loc
+                f() = begin
+                    @loc
+                end
+                module A
+                    import ..loc, ..@loc
+                    @loc
+                    module B
+                        import ..@loc
+                        @loc
+                    end
+                    __init__() = loc()
+                    const x = 1
+                end
+                (try JL.include_string(@__MODULE__, "\\n@fail", "inner.jl"); catch; end; loc())
+                """, "loc.jl")
+            m.loc()
+            @test m.locs[2:end-1] == [("loc.jl", 1), ("loc.jl", 2), ("loc.jl", 7),
+                ("loc.jl", 10), ("loc.jl", 13), ("inner.jl", 2), ("loc.jl", 15)]
+            @test m.locs[end] == m.locs[1]
+        end
+    end
+
     @testset "integration: `JuliaLowering.activate!`" begin
         out = jeval("global asdf = 1")
         @test out === 1

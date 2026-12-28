@@ -100,8 +100,13 @@ const rewrite_op =
          :^= => :^)
 
 function make_fastmath(expr::Expr)
-    if expr.head === :quote
+    if expr.head === :quote || expr.head === :inert
         return expr
+    elseif expr.head === :isdefined || expr.head === :isglobal
+        # from `@isdefined` or `@invokelatest`: the argument has to stay a name
+        return expr
+    elseif expr.head === :var"hygienic-scope"
+        return make_fastmath_escaped(expr, 0)
     elseif expr.head === :call && expr.args[1] === :^
         ea = expr.args
         if length(ea) >= 3 && isa(ea[3], Int)
@@ -132,6 +137,39 @@ function make_fastmath(symb::Symbol)
 end
 make_fastmath(expr) = expr
 
+# `expr` is the result of a macro in the argument of `@fastmath`. Change only the parts that
+# come from the argument, which are escaped, and not the code that the macro added.
+# `scopes` is the number of macros around `expr` that it is not escaped from.
+function make_fastmath_escaped(@nospecialize(expr), scopes::Int)
+    isa(expr, Expr) || return expr
+    if expr.head === :quote || expr.head === :inert
+        return expr
+    elseif expr.head === :var"hygienic-scope"
+        scopes += 1
+    elseif expr.head === :escape
+        scopes -= 1
+        scopes == 0 && return Expr(:escape, make_fastmath(expr.args[1]))
+    end
+    let scopes = scopes # a closure that captures the reassigned argument needs a `Box`
+        Base.exprarray(expr.head, Base.mapany(arg -> make_fastmath_escaped(arg, scopes), expr.args))
+    end
+end
+
+# Apply `make_fastmath` to the argument of each `@.` in `expr`. This has to be done before the
+# `@.` is expanded, since `make_fastmath` doesn't replace the `.+` that it makes from a `+`.
+make_fastmath_dot(expr) = expr
+function make_fastmath_dot(expr::Expr)
+    if expr.head === :quote
+        return expr
+    elseif expr.head === :macrocall && is_dot_macro(expr.args[1])
+        return make_fastmath(expr)
+    end
+    Base.exprarray(expr.head, Base.mapany(make_fastmath_dot, expr.args))
+end
+is_dot_macro(name) = name === Symbol("@__dot__")
+is_dot_macro(name::GlobalRef) = is_dot_macro(name.name)
+is_dot_macro(name::Expr) = name.head === :. && name.args[end] == QuoteNode(Symbol("@__dot__"))
+
 """
     @fastmath expr
 
@@ -150,6 +188,10 @@ such as `+` or `sin` in `expr` are replaced with calls to their counterparts in
 refer to in the current scope. For arguments without a fast-math implementation,
 these fall back to the `Base` functions (e.g. `Base.sin`).
 
+Macro calls in `expr` are expanded before the transformation. In their results, only the
+code that comes from `expr` is transformed, not the code that the macros add. Quoted code
+is not transformed.
+
 # Examples
 ```jldoctest
 julia> @fastmath 1+2
@@ -163,7 +205,17 @@ julia> @macroexpand @fastmath sin(x) + y
 ```
 """
 macro fastmath(expr)
-    make_fastmath(esc(expr))
+    # Other macros have to get their arguments as they were written, so expand them first
+    try
+        expr = macroexpand(__module__, make_fastmath_dot(expr); legacyscope=false)
+    catch err
+        # `macroexpand` can't call every macro. If `@fastmath` is in the result of another macro,
+        # `expr` may call a macro that is only defined in the module of that macro, which isn't
+        # known here (UndefVarError). And macros of `EXPERIMENTAL_EDITION` don't take an `Expr`
+        # (MethodError). Leave the macros to the caller then, and transform their arguments.
+        err isa Union{UndefVarError, MethodError} || rethrow()
+    end
+    esc(make_fastmath(expr))
 end
 
 
@@ -196,7 +248,8 @@ ge_fast(x, y) = le_fast(y, x)
 isinf_fast(x) = false
 isfinite_fast(x) = true
 isnan_fast(x) = false
-issubnormal_fast(x) = false
+# unlike for NaN and Inf, there is no fast-math flag for subnormal numbers
+issubnormal_fast(x) = issubnormal(x)
 
 # complex numbers
 
@@ -252,6 +305,15 @@ end
 
 # fall-back implementations and type promotion
 
+# integers and numbers made of integers, which have no fast-math implementations
+const ExactNumber = Union{Integer, Rational, Complex{<:Union{Integer, Rational}}}
+
+# Call `op_fast` on numbers of different types after promoting them. Don't promote if all
+# of them are exact, since `op` may have a method for their types that gives a result where
+# promotion throws an error, for example for `-1 < UInt(1)` (#58188).
+call_promoted(op_fast, op, xs::Number...) = op_fast(promote(xs...)...)
+call_promoted(op_fast, op, xs::ExactNumber...) = op(xs...)
+
 for op in (:abs, :abs2, :conj, :inv, :sign)
     op_fast = fast_op[op]
     @eval begin
@@ -267,7 +329,7 @@ for op in (:-, :/, :(==), :!=, :<, :<=, :cmp, :rem, :minmax)
         $op_fast(xs...) = $op(xs...)
         # type promotion
         $op_fast(x::Number, y::Number, zs::Number...) =
-            $op_fast(promote(x,y,zs...)...)
+            call_promoted($op_fast, $op, x, y, zs...)
         # fall-back implementation that applies after promotion
         $op_fast(x::T,ys::T...) where {T<:Number} = $op(x,ys...)
     end
@@ -281,7 +343,7 @@ for op in (:+, :*, :min, :max)
         $op_fast(x, y) = $op(x, y)
         # type promotion
         $op_fast(x::Number, y::Number) =
-            $op_fast(promote(x,y)...)
+            call_promoted($op_fast, $op, x, y)
         # fall-back implementation that applies after promotion
         $op_fast(x::T,y::T) where {T<:Number} = $op(x,y)
         # note: these definitions must not cause a dispatch loop when +(a,b) is
@@ -293,7 +355,7 @@ for op in (:+, :*, :min, :max)
         # definitions down to avoid losing type information.
         # type promotion
         $op_fast(a::Number, b::Number, c::Number, xs::Number...) =
-            $op_fast(promote(a,b,c,xs...)...)
+            call_promoted($op_fast, $op, a, b, c, xs...)
         # fall-back implementation that applies after promotion
         $op_fast(a::T, b::T, c::T, xs::T...) where {T<:Number} = (@inline; afoldl($op_fast, ($op_fast)(($op_fast)(a,b),c), xs...))
     end
@@ -314,6 +376,11 @@ pow_fast(x::Float16, y::Int32) = ccall("llvm.powi", llvmcall, Float16, (Float16,
 pow_fast(x::Float32, y::Int32) = ccall("llvm.powi", llvmcall, Float32, (Float32, Int32), x, y)
 pow_fast(x::Float64, y::Int32) = ccall("llvm.powi", llvmcall, Float64, (Float64, Int32), x, y)
 pow_fast(x::FloatTypes, ::Val{p}) where {p} = pow_fast(x, p) # inlines already via llvm.powi
+# Expand x^2 and x^3 here: `llvm.powi` and `literal_pow` have no fast-math flags
+pow_fast(x::FloatTypes, ::Val{2}) = mul_fast(x, x)
+pow_fast(x::FloatTypes, ::Val{3}) = mul_fast(mul_fast(x, x), x)
+pow_fast(x::ComplexTypes, ::Val{2}) = mul_fast(x, x)
+pow_fast(x::ComplexTypes, ::Val{3}) = mul_fast(mul_fast(x, x), x)
 @inline pow_fast(x, v::Val) = Base.literal_pow(^, x, v)
 
 sqrt_fast(x::FloatTypes) = sqrt_llvm_fast(x)
@@ -329,6 +396,8 @@ sincos_fast(v) = (sin_fast(v), cos_fast(v))
 
 
 function rem_fast(x::T, y::T) where {T<:FloatTypes}
+    Base.@assume_effects :noub # `rem_internal` is only reached with `y != 0`
+    iszero(y) && return T(NaN)
     return @fastmath copysign(Base.rem_internal(abs(x), abs(y)), x)
 end
 
@@ -394,7 +463,7 @@ for f in (:^, :atan, :log)
         # fall-back implementation for non-numeric types
         $f_fast(x, y) = $f(x, y)
         # type promotion
-        $f_fast(x::Number, y::Number) = $f_fast(promote(x, y)...)
+        $f_fast(x::Number, y::Number) = call_promoted($f_fast, $f, x, y)
         # fall-back implementation that applies after promotion
         $f_fast(x::T, y::T) where {T<:Number} = $f(x, y)
     end

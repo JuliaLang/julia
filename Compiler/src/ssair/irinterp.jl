@@ -109,6 +109,19 @@ function kill_block!(ir::IRCode, bb::Int)
 end
 kill_block!(ir::IRCode) = (bb::Int)->kill_block!(ir, bb)
 
+# Drop the values of the `PhiCNode`s at `phics` whose `UpsilonNode` was deleted because it is in dead code
+function prune_phic_nodes!(ir::IRCode, phics::Vector{Int})
+    stmts = ir.stmts.stmt
+    for idx in phics
+        stmt = stmts[idx]
+        isa(stmt, PhiCNode) || continue # deleted, too
+        filter!(stmt.values) do @nospecialize val
+            upsilon = stmts[(val::SSAValue).id]
+            return !(upsilon === nothing || isa(upsilon, ReturnNode)) # see `kill_block!`
+        end
+    end
+end
+
 function update_phi!(irsv::IRInterpretationState, from::Int, to::Int)
     ir = irsv.ir
     if length(ir.cfg.blocks[to].preds) == 0
@@ -260,16 +273,18 @@ function reprocess_instruction!(interp::AbstractInterpreter, inst::Instruction, 
             end
             return false
         end
+        refined = !⊑(typeinf_lattice(interp), inst[:type], rt)
         if isa(rt, Const)
             inst[:type] = rt
             if is_inlineable_constant(rt.val) && has_flag(inst, IR_FLAGS_REMOVABLE)
-                inst[:stmt] = quoted(rt.val)
+                val = quoted(rt.val)
+                # the `PhiCNode` refers to the `UpsilonNode`, so that has to stay
+                inst[:stmt] = isa(stmt, UpsilonNode) ? UpsilonNode(val) : val
             end
-            return true
-        elseif !⊑(typeinf_lattice(interp), inst[:type], rt)
+        elseif refined
             inst[:type] = rt
-            return true
         end
+        return refined
     end
     return false
 end
@@ -374,9 +389,11 @@ function ir_abstract_constant_propagation(interp::AbstractInterpreter, irsv::IRI
     @assert isempty(ir.new_nodes) "IRCode should be compacted before irinterp"
 
     all_rets = Int[]
+    all_phics = Int[]
     scanner = BBScanner(ir)
 
     check_ret!(@nospecialize(stmt), idx::Int) = isa(stmt, ReturnNode) && isdefined(stmt, :val) && push!(all_rets, idx)
+    check_phic!(@nospecialize(stmt), idx::Int) = isa(stmt, PhiCNode) && push!(all_phics, idx)
 
     # Fast path: Scan both use counts and refinement in one single pass of
     #            of the instructions. In the absence of backedges, this will
@@ -409,8 +426,11 @@ function ir_abstract_constant_propagation(interp::AbstractInterpreter, irsv::IRI
             delete!(ssa_refined, idx)
         end
         check_ret!(stmt, idx)
-        is_terminator_or_phi = (isa(stmt, PhiNode) || stmt === nothing || isterminator(stmt))
-        if typ === Bottom && !(idx == lstmt && is_terminator_or_phi)
+        check_phic!(stmt, idx)
+        # A `PhiNode` or `UpsilonNode` of type `Union{}` does not throw: it is what is left of a
+        # variable that is undefined here.
+        cannot_throw = (isa(stmt, PhiNode) || isa(stmt, UpsilonNode) || stmt === nothing || isterminator(stmt))
+        if typ === Bottom && !(idx == lstmt && cannot_throw)
             return true
         end
         if (any_refined && reprocess_instruction!(interp, inst, idx, bb, irsv)) ||
@@ -418,13 +438,18 @@ function ir_abstract_constant_propagation(interp::AbstractInterpreter, irsv::IRI
             push!(ssa_refined, idx)
             typ = inst[:type]
         end
-        if typ === Bottom && !is_terminator_or_phi
+        if typ === Bottom && !cannot_throw
             kill_terminator_edges!(irsv, lstmt, bb)
             if idx != lstmt
                 for idx2 in (idx+1:lstmt-1)
                     ir[SSAValue(idx2)] = nothing
                 end
-                ir[SSAValue(lstmt)][:stmt] = ReturnNode()
+                linst = ir[SSAValue(lstmt)]
+                linst[:stmt] = ReturnNode()
+                linst[:type] = Bottom # with another type, DCE could delete it
+            else
+                # The block falls through, so there is no statement left to replace
+                insert_node!(ir, SSAValue(idx), NewInstruction(ReturnNode(), Bottom), #=attach_after=#true)
             end
             return false
         end
@@ -446,6 +471,7 @@ function ir_abstract_constant_propagation(interp::AbstractInterpreter, irsv::IRI
                 push!(stmt_ip, idx)
             end
             check_ret!(stmt, idx)
+            check_phic!(stmt, idx)
             for ur in userefs(stmt)
                 val = ur[]
                 if isa(val, Argument)
@@ -467,31 +493,53 @@ function ir_abstract_constant_propagation(interp::AbstractInterpreter, irsv::IRI
         # TODO: It would be possible to return to the fast path after converging
         #       each cycle, but that's somewhat complicated.
         for val in ssa_refined
+            if isa(ir[SSAValue(val)][:stmt], PhiNode)
+                push!(stmt_ip, val) # may have lost an edge
+            end
             for use in tpdum[val]
                 if !(use in ssa_refined)
                     push!(stmt_ip, use)
                 end
             end
         end
+        empty!(ssa_refined)
+        # A type can get more precise forever: if `x` is 1 before a loop with `x = (x,)`, its type
+        # goes from `Union{Int, Tuple{Any}}` to `Union{Int, Tuple{Union{Int, Tuple{Any}}}}`, and
+        # so on. So a `PhiNode` stops passing on refinements once one of its own has come back to
+        # it. The types are still valid then, since each one is computed from valid types. This
+        # terminates: every cycle of uses has a `PhiNode`, and each `PhiNode` passes on refinements
+        # only until one of its own comes back. (One that was replaced by its constant value is no
+        # `PhiNode` any more, but its type can't get more precise again.)
+        refined_phis = IdDict{Int,BitSet}() # statement => `PhiNode`s whose refinement reached it
         while !isempty(stmt_ip)
             idx = popfirst!(stmt_ip)
             irsv.curridx = idx
             inst = ir[SSAValue(idx)]
-            if reprocess_instruction!(interp, inst, idx, nothing, irsv)
-                append!(stmt_ip, tpdum[idx])
+            refined = reprocess_instruction!(interp, inst, idx, nothing, irsv)
+            append!(stmt_ip, ssa_refined) # `PhiNode`s that just lost an edge
+            empty!(ssa_refined)
+            if refined
+                phis = get!(BitSet, refined_phis, idx)
+                if isa(inst[:stmt], PhiNode)
+                    idx in phis && continue
+                    phis = push!(copy(phis), idx)
+                end
+                for use in tpdum[idx]
+                    union!(get!(BitSet, refined_phis, use), phis)
+                    push!(stmt_ip, use)
+                end
             end
         end
     end
 
+    prune_phic_nodes!(ir, all_phics)
+
     ultimate_rt = Bottom
     for idx in all_rets
-        bb = block_for_inst(ir.cfg, idx)
-        if bb != 1 && length(ir.cfg.blocks[bb].preds) == 0
-            # Could have discovered this block is dead after the initial scan
-            continue
-        end
-        inst = ir[SSAValue(idx)][:stmt]::ReturnNode
-        rt = argextype(inst.val, ir)
+        stmt = ir[SSAValue(idx)][:stmt]::ReturnNode
+        # Could have discovered that this block is dead after the initial scan, see `kill_block!`
+        isdefined(stmt, :val) || continue
+        rt = argextype(stmt.val, ir)
         ultimate_rt = tmerge(typeinf_lattice(interp), ultimate_rt, rt)
     end
 

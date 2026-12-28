@@ -382,7 +382,13 @@ static void annotate_module_clones(Module &M) {
                 if (!uses.done()) {
                     bool slot = false;
                     for (; !uses.done(); uses.next()) {
-                        if (isa<GlobalAlias>(uses.get_info().val)) {
+                        auto val = uses.get_info().val;
+                        // The passes that run before the functions are cloned can replace a load
+                        // from a constant (or from a local variable without stores) by the
+                        // function, which is then used by an instruction after all.
+                        bool foldable = isa<GlobalVariable>(val) &&
+                            (cast<GlobalVariable>(val)->isConstant() || val->hasLocalLinkage());
+                        if (isa<GlobalAlias>(val) || (subtarget_cloned[i] && foldable)) {
                             slot = true;
                             break;
                         }
@@ -639,7 +645,10 @@ void CloneCtx::prepare_slots()
             GlobalVariable *GV = new GlobalVariable(M, F->getType(), false, GlobalValue::ExternalLinkage, nullptr, F->getName() + ".reloc_slot");
             GV->setVisibility(GlobalValue::HiddenVisibility);
             GV->setDSOLocal(true);
-            if (F->isDeclaration()) {
+            // An `available_externally` copy of a function of another part of the image (see
+            // `materializePreserved`) can be inlined, but only the part that owns the function
+            // has its id and defines its slot.
+            if (F->isDeclarationForLinker()) {
                 extern_relocs[F] = GV;
             }
             else {
@@ -844,7 +853,9 @@ void CloneCtx::fix_gv_uses()
                 val = cast<GlobalVariable>(info.val);
             }
             assert(info.use->getOperandNo() == 0);
-            assert(!val->isConstant());
+            // The relocation is written when the image is loaded, so this can't stay in read-only
+            // memory, even if it holds a constant, like a function pointer that is copied from it.
+            val->setConstant(false);
             auto fid = get_func_id(orig_f);
             auto addr = ConstantExpr::getPtrToInt(val, T_size);
             if (info.offset)
@@ -873,7 +884,7 @@ void CloneCtx::finalize_orig_clone_attr()
 
 std::pair<uint32_t,GlobalVariable*> CloneCtx::get_reloc_slot(Function *F) const
 {
-    if (F->isDeclaration()) {
+    if (F->isDeclarationForLinker()) {
         auto extern_decl = extern_relocs.find(F);
         assert(extern_decl != extern_relocs.end() && "Missing extern relocation slot!");
         return {UINT32_MAX, extern_decl->second};

@@ -17,6 +17,15 @@ let track_dependencies = Base._track_dependencies[]
 end
 
 function repl_workload()
+    # Not every system lets us open a pseudo-terminal (e.g. some containers do not).
+    # The workload only reduces latency, so go on without it there.
+    rawpts, ptm = try
+        open_fake_pty()
+    catch ex
+        @warn "Skipping the REPL precompile workload, because no pseudo-terminal could be opened. The REPL may respond more slowly at first." exception=ex
+        return nothing
+    end
+
     # Capture debug output to show if something goes wrong
     debug_output = IOBuffer()
 
@@ -56,7 +65,7 @@ function repl_workload()
     # Event to signal that REPL.activate has been called
     activate_done = Base.Event()
 
-    atreplinit() do repl
+    function workload_replinit(repl)
         # Set the prompt_ready_event on the repl - run_frontend will copy it to mistate
         if repl isa REPL.LineEditREPL
             repl.prompt_ready_event = prompt_ready
@@ -69,6 +78,7 @@ function repl_workload()
         end
         Base.errormonitor(t)
     end
+    atreplinit(workload_replinit)
 
     repl_script = """
     2+2
@@ -84,12 +94,14 @@ function repl_workload()
     $CTRL_R$CTRL_C#
     ? reinterpret
     using Ra\t$CTRL_C
+    prin\t$CTRL_C
     \\alpha\t$CTRL_C
     \e[200~paste here ;)\e[201~"$CTRL_C
     $UP_ARROW$DOWN_ARROW$CTRL_C
     123\b\b\b$CTRL_C
     \b\b$CTRL_C
     f(x) = x03
+    begin\e\r3 end
     f(1,2)
     [][1]
     cd("complete_path\t\t$CTRL_C
@@ -117,7 +129,6 @@ function repl_workload()
             "TERM" => "",
             "JULIA_FALLBACK_REPL" => "0" # Make sure REPL.jl is turned on
             ) do
-        rawpts, ptm = open_fake_pty()
         pts = open(rawpts)::Base.TTY
         if Sys.iswindows()
             pts.ispty = false
@@ -188,6 +199,11 @@ function repl_workload()
             redirect_stdin(isopen(orig_stdin) ? orig_stdin : devnull)
             redirect_stdout(isopen(orig_stdout) ? orig_stdout : devnull)
             close(pts)
+            # If this process writes a system image, the state of Base is saved in it,
+            # so leave nothing of this session behind
+            filter!(!=(workload_replinit), Base.repl_hooks)
+            Base.MainInclude.ans = nothing
+            Base.MainInclude.err = nothing
         end
         wait(tee)
     end

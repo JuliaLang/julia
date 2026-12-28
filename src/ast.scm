@@ -297,7 +297,7 @@
 ;; predicates and accessors
 
 (define (quoted? e)
-  (memq (car e) '(quote top core globalref line break inert meta inbounds inline noinline loopinfo)))
+  (memq (car e) '(quote top core globalref line inert meta inbounds inline noinline loopinfo)))
 (define (quotify e) `',e)
 (define (unquote e)
   (if (and (pair? e) (memq (car e) '(quote inert)))
@@ -488,6 +488,10 @@
 (define vinfo:name car)
 (define vinfo:type cadr)
 (define (vinfo:set-type! v t) (set-car! (cdr v) t))
+;; optional 4th element: variable holding the type of the value passed for a boxed
+;; argument with a declared type, see `add-passed-types!`
+(define (vinfo:passed-type v) (and (length> v 3) (cadddr v)))
+(define (vinfo:set-passed-type! v t) (set-cdr! (cddr v) (list t)))
 
 (define (vinfo:capt v) (< 0 (logand (caddr v) 1)))
 (define (vinfo:asgn v) (< 0 (logand (caddr v) 2)))
@@ -507,9 +511,16 @@
 ;; whether var is assigned once
 (define (vinfo:set-sa! v a)    (set-car! (cddr v) (set-bit (caddr v) 16 a)))
 ;; occurs undef: mask 32
+;; whether closure conversion has seen the declaration of var
+(define (vinfo:declared v) (< 0 (logand (caddr v) 256)))
+(define (vinfo:set-declared! v d) (set-car! (cddr v) (set-bit (caddr v) 256 d)))
 ;; whether var is called (occurs in function call head position)
 (define (vinfo:set-called! v a)  (set-car! (cddr v) (set-bit (caddr v) 64 a)))
 (define (vinfo:set-nospecialize! v c)  (set-car! (cddr v) (set-bit (caddr v) 128 c)))
+
+;; whether `@goto` can enter the scope of var without passing its start
+(define (vinfo:decl-skippable v) (< 0 (logand (caddr v) 512)))
+(define (vinfo:set-decl-skippable! v s) (set-car! (cddr v) (set-bit (caddr v) 512 s)))
 
 (define var-info-for assq)
 

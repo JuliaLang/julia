@@ -310,7 +310,8 @@ void jl_set_gc_and_wait(jl_task_t *ct)
 // the lock while waiting so the collection can finish. Between `begin` and
 // `end` no collection can run - the regime the weak cancellation-source
 // child lists are designed for (the collector splices them only with the
-// world stopped). Keep such sections short and free of other locks.
+// world stopped). Keep such sections short, and take no lock in them that
+// anyone can hold while waiting for a collection or for `safepoint_lock`.
 void jl_safepoint_exclude_gc_begin(void) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER
 {
     uv_mutex_lock(&safepoint_lock);

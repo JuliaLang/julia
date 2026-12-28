@@ -320,7 +320,7 @@ isunordered(::Missing) = true
     !=(x, y)
     ≠(x,y)
 
-Not-equals comparison operator. Always gives the opposite answer as [`==`](@ref).
+Not-equals comparison operator. Always give the opposite answer as [`==`](@ref).
 
 # Implementation
 New types should generally not implement this, and rely on the fallback definition
@@ -371,7 +371,7 @@ import Core: !==
     !==(x, y)
     ≢(x,y)
 
-Always gives the opposite answer as [`===`](@ref).
+Always give the opposite answer as [`===`](@ref).
 
 # Examples
 ```jldoctest
@@ -592,7 +592,7 @@ minmax(x,y) = isless(y, x) ? (y, x) : (x, y)
 """
     identity(x)
 
-The identity function. Returns its argument.
+The identity function. Return `x`.
 
 See also [`one`](@ref), [`oneunit`](@ref), [`LinearAlgebra.I`](@ref).
 
@@ -711,6 +711,20 @@ julia> inv(A) * x
 # Core <<, >>, and >>> take either Int or UInt as second arg. Signed shift
 # counts can shift in either direction, and are translated here to unsigned
 # counts. Integer datatypes only need to implement the unsigned version.
+# Counts of other types are passed on as an Int, or as a UInt if only their
+# magnitude `n` fits in one (`n` is negative if `c` is the `typemin` of its type).
+
+# `x << c` for a count that is too large to be passed on as an `Int` or `UInt`.
+# A type with a `typemax` has a fixed width, so all bits are shifted out. Types without
+# one, like `BigInt`, would have to represent the result, which is only possible for zero.
+function shl_large(x::Integer, c::Integer)
+    hastypemax(typeof(x)) || iszero(x) || throw(OverflowError(
+        LazyString("shift count ", c, " is out of range and the computation will overflow")))
+    return zero(x) << 0  # for type stability
+end
+
+# `x >>> c` for such a count: 0, or -1 if `x` is negative and its type has no fixed width
+lshr_large(x::Integer) = x >= 0 ? zero(x) >>> 0 : -one(x) >>> typemax(Int)
 
 """
     <<(x, n)
@@ -735,7 +749,10 @@ See also [`>>`](@ref), [`>>>`](@ref), [`exp2`](@ref), [`ldexp`](@ref).
 function <<(x::Integer, c::Integer)
     @inline
     typemin(Int) <= c <= typemax(Int) && return x << (c % Int)
-    (x >= 0 || c >= 0) && return zero(x) << 0  # for type stability
+    n = abs(c)
+    0 <= n <= typemax(UInt) && return c >= 0 ? x << (n % UInt) : x >> (n % UInt)
+    c >= 0 && return shl_large(x, c)
+    x >= 0 && return zero(x) << 0  # for type stability
     oftype(x, -1)
 end
 function <<(x::Integer, c::Unsigned)
@@ -743,7 +760,7 @@ function <<(x::Integer, c::Unsigned)
     if c isa UInt
         throw(MethodError(<<, (x, c)))
     end
-    c <= typemax(UInt) ? x << (c % UInt) : zero(x) << UInt(0)
+    c <= typemax(UInt) ? x << (c % UInt) : shl_large(x, c)
 end
 <<(x::Integer, c::Int) = c >= 0 ? x << unsigned(c) : x >> unsigned(-c)
 
@@ -783,7 +800,10 @@ function >>(x::Integer, c::Integer)
         throw(MethodError(>>, (x, c)))
     end
     typemin(Int) <= c <= typemax(Int) && return x >> (c % Int)
-    (x >= 0 || c < 0) && return zero(x) >> 0
+    n = abs(c)
+    0 <= n <= typemax(UInt) && return c >= 0 ? x >> (n % UInt) : x << (n % UInt)
+    c < 0 && return shl_large(x, c)
+    x >= 0 && return zero(x) >> 0
     oftype(x, -1)
 end
 >>(x::Integer, c::Int) = c >= 0 ? x >> unsigned(c) : x << unsigned(-c)
@@ -817,14 +837,18 @@ See also [`>>`](@ref), [`<<`](@ref).
 """
 function >>>(x::Integer, c::Integer)
     @inline
-    typemin(Int) <= c <= typemax(Int) ? x >>> (c % Int) : zero(x) >>> 0
+    typemin(Int) <= c <= typemax(Int) && return x >>> (c % Int)
+    n = abs(c)
+    0 <= n <= typemax(UInt) && return c >= 0 ? x >>> (n % UInt) : x << (n % UInt)
+    c < 0 && return shl_large(x, c)
+    lshr_large(x)
 end
 function >>>(x::Integer, c::Unsigned)
     @inline
     if c isa UInt
         throw(MethodError(>>>, (x, c)))
     end
-    c <= typemax(UInt) ? x >>> (c % UInt) : zero(x) >>> 0
+    c <= typemax(UInt) ? x >>> (c % UInt) : lshr_large(x)
 end
 >>>(x::Integer, c::Int) = c >= 0 ? x >>> unsigned(c) : x << unsigned(-c)
 
@@ -888,7 +912,7 @@ const ÷ = div
 """
     mod1(x, y)
 
-Equivalent to `rem(x, y, RoundUp) + x*sign(y)`. Returns a value in the range
+Equivalent to `rem(x, y, RoundUp) + x*sign(y)`. Return a value in the range
 ``(0, y]`` for positive `y` and ``[-|y|,0)`` for negative `y`.
 
 With integer arguments and positive `y`, this is equal to `mod(x, 1:y)`, and hence natural for
@@ -1151,7 +1175,7 @@ end
 
 _showcomposed(io::IO, x) = show(io, x)
 #display operators like + and - inside parens
-_showcomposed(io::IO, f::Function) = isoperator(Symbol(f)) ? (print(io, '('); show(io, f); print(io, ')')) : show(io, f)
+_showcomposed(io::IO, f::Function) = isdelimited(io, f) ? show(io, f) : (print(io, '('); show(io, f); print(io, ')'))
 #nesting for chained composition
 _showcomposed(io::IO, f::ComposedFunction) = (print(io, '('); show(io, f); print(io, ')'))
 #no nesting when ! is the outer function in a composition chain
@@ -1504,8 +1528,9 @@ a function equivalent to `y -> item in y`.
     in(item, collection)::Bool
     ∈(item, collection)::Bool
 
-Determine whether an item is in the given collection, in the sense that it is
-[`==`](@ref) to one of the values generated by iterating over the collection.
+Determine whether an item is in the given collection, in the sense that it is equal to
+one of the values generated by iterating over the collection. Most collections, such as
+arrays and tuples, compare with [`==`](@ref).
 Can equivalently be used with infix syntax:
 
     item in collection
@@ -1520,6 +1545,10 @@ Some collections follow a slightly different definition. For example,
 For [`Dict`](@ref), [`ImmutableDict`](@ref), and [`WeakKeyDict`](@ref),
 `key=>value` membership compares keys using [`isequal`](@ref) and values using
 [`==`](@ref); [`IdDict`](@ref) instead compares keys using [`===`](@ref).
+
+Functions that treat their arguments as sets, such as [`issubset`](@ref), [`isdisjoint`](@ref)
+and [`intersect`](@ref), compare elements with [`isequal`](@ref), even if `in` uses `==` for
+the same collection.
 
 To test for the presence of a key in a dictionary, use [`haskey`](@ref)
 or `k in keys(dict)`. For the dictionaries mentioned above,

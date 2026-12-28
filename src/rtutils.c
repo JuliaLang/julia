@@ -121,6 +121,17 @@ JL_DLLEXPORT void JL_NORETURN JL_NO_SAFEPOINT_ANALYSIS jl_type_error_rt(const ch
     jl_throw(ex);
 }
 
+// `got` was returned by `f`, the target of a `@cfunction` with the return type `expected`
+JL_DLLEXPORT void JL_NORETURN JL_NO_SAFEPOINT_ANALYSIS jl_type_error_cfunction(jl_value_t *f JL_MAYBE_UNROOTED,
+                                               jl_value_t *expected JL_MAYBE_UNROOTED,
+                                               jl_value_t *got JL_MAYBE_UNROOTED)
+{
+    jl_value_t *ft = jl_is_type(f) ? jl_unwrap_unionall(f) : (jl_value_t*)jl_typeof(f);
+    // a `Union` doesn't have a name
+    const char *name = jl_is_datatype(ft) ? jl_symbol_name(((jl_datatype_t*)ft)->name->singletonname) : "";
+    jl_type_error_rt("cfunction", name, expected, got);
+}
+
 JL_DLLEXPORT void JL_NORETURN JL_NO_SAFEPOINT_ANALYSIS jl_type_error_global(const char *fname, jl_module_t *mod, jl_sym_t *sym,
                                                jl_value_t *expected JL_MAYBE_UNROOTED,
                                                jl_value_t *got JL_MAYBE_UNROOTED)
@@ -399,9 +410,10 @@ static void jl_copy_excstack(jl_excstack_t *dest, jl_excstack_t *src) JL_NOTSAFE
     dest->top = src->top;
 }
 
-static void jl_reserve_excstack(jl_task_t *ct, jl_excstack_t **stack JL_REQUIRE_ROOTED_SLOT,
-                                size_t reserved_size) JL_CANSAFEPOINT
+// Allocate a new exception stack if `*stack` has no room to push a backtrace with `bt_size` elements
+void jl_reserve_excstack(jl_task_t *ct, jl_excstack_t **stack JL_REQUIRE_ROOTED_SLOT, size_t bt_size)
 {
+    size_t reserved_size = (*stack ? (*stack)->top : 0) + bt_size + 2;
     jl_excstack_t *s = *stack;
     if (s && s->reserved_size >= reserved_size)
         return;
@@ -418,7 +430,7 @@ void jl_push_excstack(jl_task_t *ct, jl_excstack_t **stack JL_REQUIRE_ROOTED_SLO
                       jl_value_t *exception JL_ROOTED_BY_ARG(1),
                       jl_bt_element_t *bt_data, size_t bt_size)
 {
-    jl_reserve_excstack(ct, stack, (*stack ? (*stack)->top : 0) + bt_size + 2);
+    jl_reserve_excstack(ct, stack, bt_size);
     jl_excstack_t *s = *stack;
     jl_bt_element_t *rawstack = jl_excstack_raw(s);
 #ifdef GC_BARRIER_ON_TASKS
@@ -619,6 +631,7 @@ JL_DLLEXPORT jl_value_t *jl_stderr_obj(void)
 struct recur_list {
     struct recur_list *prev;
     jl_value_t *v;
+    const char *tvar_name; // if `v` is a UnionAll, the name to show for its variable
 };
 
 // redeclare jl_printf as NOTSAFEPOINT so that analysis ignores it
@@ -730,12 +743,6 @@ static jl_datatype_t *arg_datatype(jl_value_t *a JL_PROPAGATES_ROOT) JL_NOTSAFEP
         return arg_datatype(((jl_unionall_t*)a)->body);
     }
     return NULL;
-}
-
-// get DataType of first tuple element (if present), or NULL if cannot be determined
-jl_datatype_t *jl_nth_argument_datatype(jl_value_t *argtypes JL_PROPAGATES_ROOT, int n) JL_NOTSAFEPOINT
-{
-    return nth_arg_datatype(argtypes, n);
 }
 
 // get TypeName of first tuple element (if present), or NULL if cannot be determined
@@ -870,16 +877,106 @@ static size_t jl_static_show_string(JL_STREAM *out, const char *str, size_t len,
 // `var"..."`: which names are operators is for the frontend to say, which
 // cannot be asked from where this may be called (while the GC is running, on a
 // thread that the runtime does not know, while reporting an error).
-static size_t jl_static_show_symbol(JL_STREAM *out, jl_sym_t *name) JL_NOTSAFEPOINT
+static size_t jl_static_show_name(JL_STREAM *out, const char *sn) JL_NOTSAFEPOINT
 {
     size_t n = 0;
-    const char *sn = jl_symbol_name(name);
     if (jl_is_identifier(sn)) {
         n += jl_printf(out, "%s", sn);
     }
     else {
         n += jl_printf(out, "var");
         n += jl_static_show_string(out, sn, strlen(sn), 1, 1);
+    }
+    return n;
+}
+
+size_t jl_static_show_symbol(JL_STREAM *out, jl_sym_t *name) JL_NOTSAFEPOINT
+{
+    return jl_static_show_name(out, jl_symbol_name(name));
+}
+
+// Does `ua` refer to the variable of a UnionAll in `outer` that is shown as `name`?
+static int tvar_name_in_use(const char *name, jl_unionall_t *ua, struct recur_list *outer) JL_NOTSAFEPOINT
+{
+    for (; outer != NULL; outer = outer->prev) {
+        if (jl_is_unionall(outer->v) && strcmp(outer->tvar_name, name) == 0 &&
+                jl_has_typevar((jl_value_t*)ua, ((jl_unionall_t*)outer->v)->var))
+            return 1;
+    }
+    return 0;
+}
+
+// Enough space for the name of the variable of `ua` with a number appended
+#define TVAR_NAME_BUFSIZE(ua) TVAR_NAME_BUFSIZE_((ua)->var)
+#define TVAR_NAME_BUFSIZE_(var) (strlen(jl_symbol_name((var)->name)) + 12)
+
+// Julia code cannot use a name of only underscores as a value, so a type variable
+// with such a name is always shown with a number, as in `Base.show`.
+static int tvar_name_needs_number(const char *name) JL_NOTSAFEPOINT
+{
+    return name[0] == '_' && name[strspn(name, "_")] == '\0';
+}
+
+// Choose the name to show for the variable of the UnionAll `item->v`. As in
+// `Base.show`, a number is appended if the name would otherwise hide the variable
+// of a surrounding UnionAll that is used inside of this one.
+static void choose_tvar_name(struct recur_list *item, char *buf, size_t bufsize) JL_NOTSAFEPOINT
+{
+    jl_unionall_t *ua = (jl_unionall_t*)item->v;
+    const char *name = jl_symbol_name(ua->var->name);
+    item->tvar_name = name;
+    for (unsigned i = 1; (i == 1 && tvar_name_needs_number(name)) ||
+                         tvar_name_in_use(item->tvar_name, ua, item->prev); i++) {
+        snprintf(buf, bufsize, "%s%u", name, i);
+        item->tvar_name = buf;
+    }
+}
+
+// Choose the name to show for a variable that is not bound by a UnionAll in `outer`. If
+// it needs a number, take the first one that is not shown for the variable of any of those.
+static const char *choose_free_tvar_name(jl_tvar_t *var, struct recur_list *outer, char *buf, size_t bufsize) JL_NOTSAFEPOINT
+{
+    const char *name = jl_symbol_name(var->name);
+    if (!tvar_name_needs_number(name))
+        return name;
+    struct recur_list *p;
+    unsigned i = 1;
+    do {
+        snprintf(buf, bufsize, "%s%u", name, i++);
+        for (p = outer; p != NULL; p = p->prev) {
+            if (jl_is_unionall(p->v) && strcmp(p->tvar_name, buf) == 0)
+                break;
+        }
+    } while (p != NULL);
+    return buf;
+}
+
+// Show a type variable under the given name, with its bounds
+static size_t jl_static_show_tvar(JL_STREAM *out, jl_tvar_t *var, const char *name,
+                                  struct recur_list *depth, jl_static_show_config_t ctx) JL_NOTSAFEPOINT
+{
+    size_t n = 0;
+    jl_value_t *lb = var->lb, *ub = var->ub;
+    if (lb != jl_bottom_type) {
+        // show type-var lower bound if it is defined
+        int ua = jl_is_unionall(lb);
+        if (ua)
+            n += jl_printf(out, "(");
+        n += jl_static_show_x(out, lb, depth, ctx);
+        if (ua)
+            n += jl_printf(out, ")");
+        n += jl_printf(out, "<:");
+    }
+    n += jl_static_show_name(out, name);
+    if (ub != (jl_value_t*)jl_any_type || lb != jl_bottom_type) {
+        // show type-var upper bound if it is defined, or if we showed the lower bound
+        int ua = jl_is_unionall(ub);
+        n += jl_printf(out, "<:");
+        if (ua)
+            n += jl_printf(out, "(");
+        n += jl_static_show_x(out, ub, depth, ctx);
+        if (ua)
+            n += jl_printf(out, ")");
     }
     return n;
 }
@@ -1243,9 +1340,11 @@ static size_t jl_static_show_x_(JL_STREAM *out, jl_value_t *v, jl_datatype_t *vt
     }
     else if (vt == jl_unionall_type) {
         jl_unionall_t *ua = (jl_unionall_t*)v;
+        size_t bufsize = TVAR_NAME_BUFSIZE(ua);
+        choose_tvar_name(depth, (char*)alloca(bufsize), bufsize);
         n += jl_static_show_x(out, ua->body, depth, ctx);
         n += jl_printf(out, " where ");
-        n += jl_static_show_x(out, (jl_value_t*)ua->var, depth->prev, ctx);
+        n += jl_static_show_tvar(out, ua->var, depth->tvar_name, depth, ctx);
     }
     else if (vt == jl_typeeq_type) {
         n += jl_printf(out, "Type{");
@@ -1264,37 +1363,18 @@ static size_t jl_static_show_x_(JL_STREAM *out, jl_value_t *v, jl_datatype_t *vt
         n += jl_printf(out, ")");
     }
     else if (vt == jl_tvar_type) {
-        // show type-var bounds only if they aren't going to be printed by UnionAll later
         jl_tvar_t *var = (jl_tvar_t*)v;
-        struct recur_list *p;
-        int showbounds = 1;
-        for (p = depth; p != NULL; p = p->prev) {
-            if (jl_is_unionall(p->v) && ((jl_unionall_t*)p->v)->var == var) {
-                showbounds = 0;
-                break;
-            }
+        struct recur_list *p = depth;
+        while (p != NULL && !(jl_is_unionall(p->v) && ((jl_unionall_t*)p->v)->var == var))
+            p = p->prev;
+        // show type-var bounds only if they aren't going to be printed by UnionAll later
+        if (p != NULL) {
+            n += jl_static_show_name(out, p->tvar_name);
         }
-        jl_value_t *lb = var->lb, *ub = var->ub;
-        if (showbounds && lb != jl_bottom_type) {
-            // show type-var lower bound if it is defined
-            int ua = jl_is_unionall(lb);
-            if (ua)
-                n += jl_printf(out, "(");
-            n += jl_static_show_x(out, lb, depth, ctx);
-            if (ua)
-                n += jl_printf(out, ")");
-            n += jl_printf(out, "<:");
-        }
-        n += jl_static_show_symbol(out, var->name);
-        if (showbounds && (ub != (jl_value_t*)jl_any_type || lb != jl_bottom_type)) {
-            // show type-var upper bound if it is defined, or if we showed the lower bound
-            int ua = jl_is_unionall(ub);
-            n += jl_printf(out, "<:");
-            if (ua)
-                n += jl_printf(out, "(");
-            n += jl_static_show_x(out, ub, depth, ctx);
-            if (ua)
-                n += jl_printf(out, ")");
+        else {
+            size_t bufsize = TVAR_NAME_BUFSIZE_(var);
+            const char *name = choose_free_tvar_name(var, depth, (char*)alloca(bufsize), bufsize);
+            n += jl_static_show_tvar(out, var, name, depth, ctx);
         }
     }
     else if (vt == jl_module_type) {
@@ -1579,7 +1659,7 @@ static size_t jl_static_show_next_(JL_STREAM *out, jl_value_t *v, jl_value_t *pr
         return jl_printf(out, "#<%d>", (int)(uintptr_t)v);
     }
     unsigned int dist = 1;
-    struct recur_list this_item = {depth, v},
+    struct recur_list this_item = {depth, v, NULL},
                       *newdepth = &this_item,
                       *p = depth;
     while (p) {
@@ -1639,9 +1719,10 @@ size_t jl_static_show_func_sig_(JL_STREAM *s, jl_value_t *type, jl_static_show_c
 {
     size_t n = 0;
     size_t i;
-    jl_value_t *ftype = (jl_value_t*)jl_nth_argument_datatype(type, 1);
-    if (ftype == NULL)
+    jl_value_t *sig = jl_unwrap_unionall(type);
+    if (!jl_is_tuple_type(sig) || jl_nparams(sig) == 0 || jl_is_vararg(jl_tparam0(sig)))
         return jl_static_show(s, type);
+    jl_value_t *ftype = jl_tparam0(sig);
     jl_unionall_t *tvars = (jl_unionall_t*)type;
     int nvars = jl_subtype_env_size(type);
     struct recur_list *depth = NULL;
@@ -1650,16 +1731,16 @@ size_t jl_static_show_func_sig_(JL_STREAM *s, jl_value_t *type, jl_static_show_c
         for (i = 0; i < nvars; i++) {
             depth[i].prev = i == 0 ? NULL : &depth[i - 1];
             depth[i].v = type;
+            size_t bufsize = TVAR_NAME_BUFSIZE((jl_unionall_t*)type);
+            choose_tvar_name(&depth[i], (char*)alloca(bufsize), bufsize);
             type = ((jl_unionall_t*)type)->body;
         }
         depth += nvars - 1;
     }
-    if (!jl_is_datatype(type)) {
-        n += jl_static_show(s, type);
-        return n;
-    }
-    if ((jl_nparams(ftype) == 0 || ftype == ((jl_datatype_t*)ftype)->name->wrapper) &&
-            !jl_is_some_Type(ftype) && !jl_is_some_Type((jl_value_t*)jl_atomic_load_relaxed(&((jl_datatype_t*)ftype)->super))) { // aka !iskind
+    // Print only the name if that is a global constant that holds the function, as `show` does (see
+    // `Base.show_signature_function`), and `(::T)` for closures, callable objects and constructors.
+    if (jl_is_datatype(ftype) && jl_nparams(ftype) == 0 && jl_static_is_function_((jl_datatype_t*)ftype) &&
+            is_globname_binding(ftype, (jl_datatype_t*)ftype)) {
         n += jl_static_show_symbol(s, ((jl_datatype_t*)ftype)->name->singletonname);
     }
     else {
@@ -1691,17 +1772,16 @@ size_t jl_static_show_func_sig_(JL_STREAM *s, jl_value_t *type, jl_static_show_c
         }
     }
     n += jl_printf(s, ")");
-    if (jl_is_unionall(tvars)) {
+    if (depth != NULL) {
         depth -= nvars - 1;
         int first = 1;
         n += jl_printf(s, " where {");
         while (jl_is_unionall(tvars)) {
             if (!first)
                 n += jl_printf(s, ", ");
-            n += jl_static_show_x(s, (jl_value_t*)tvars->var, first ? NULL : depth,  ctx);
+            n += jl_static_show_tvar(s, tvars->var, depth->tvar_name, depth, ctx);
             tvars = (jl_unionall_t*)tvars->body;
-            if (!first)
-                depth += 1;
+            depth += 1;
             first = 0;
         }
         n += jl_printf(s, "}");

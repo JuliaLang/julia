@@ -354,6 +354,9 @@ function wait(c::GenericCondition, tok::MaybeToken; first::Bool=false,
     end
     local w::WaitEntry, parked::Bool
     try
+        # `park!` checks this too, but only when the cleanup below already owns `w`, which can
+        # be the armed entry of the `wait` under a finalizer: `notify` pops it, then claims it.
+        check_switch_allowed()
         w = if src === nothing
             _cached_wait_entry(ct)
         elseif cancel_value
@@ -427,7 +430,11 @@ function notify(c::GenericCondition, @nospecialize(arg), all, error)
         t = @atomic :monotonic w.task
         t isa Task || continue
         claim_wait(t, w) || continue
-        schedule(t, arg, error=error)
+        if error
+            deliver_claimed_wake!(t, w, arg)
+        else
+            schedule(t, arg)
+        end
         cnt += 1
         all || break
     end

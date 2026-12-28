@@ -337,6 +337,7 @@ Base.@assume_effects
 ## Managing deprecations
 ```@docs
 Base.@deprecate
+Base.@deprecate_binding
 Base.depwarn
 ```
 
@@ -410,6 +411,8 @@ Base.@elapsed
 Base.@allocated
 Base.@allocations
 Base.@lock_conflicts
+Base.donotdelete
+Base.blackbox
 Base.TRACE_EVAL
 Base.EnvDict
 Base.ENV

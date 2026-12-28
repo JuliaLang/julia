@@ -1142,8 +1142,9 @@ function copyto!(dest::AbstractArray, dstart::Integer,
     dstart = Int(dstart)
     sstart = Int(sstart)
     n = Int(n)
-    src′ = unalias(dest, src)
-    return _copyto_loops!(dest, dstart:dstart+n-1, src′, sstart:sstart+n-1)
+    Rdest, Rsrc = dstart:dstart+n-1, sstart:sstart+n-1
+    mightalias(dest, src) && return _copyto_aliased!(dest, (Rdest,), src, (Rsrc,), (n,))
+    return _copyto_loops!(dest, Rdest, src, Rsrc)
 end
 
 function _copyto_loops!(dest::AbstractArray, Rdest::UnitRange{Int}, src::AbstractArray, Rsrc::UnitRange{Int})
@@ -1152,6 +1153,21 @@ function _copyto_loops!(dest::AbstractArray, Rdest::UnitRange{Int}, src::Abstrac
         @inbounds dest[i] = src[i + Δi]
     end
     return dest
+end
+
+# Like `_copyto_loops!(dest, Rdest..., src, Rsrc...)`, for arrays that may share memory.
+# `unaliascopy(src)` copies all of `src`, however small the region is. Copy only the region
+# to a buffer of size `sz` (with the indices `Rbuf`), unless its elements could still refer
+# to the memory that is written to, as the views in `eachcol(A)` do.
+@noinline function _copyto_aliased!(dest::AbstractArray, Rdest::Tuple, src::AbstractArray, Rsrc::Tuple,
+                                    sz::Dims, Rbuf::Tuple = map(n -> 1:n, sz))
+    T = eltype(src)
+    if isbitstype(T) || isbitsunion(T) || src isa Union{Array, SubArray{<:Any,<:Any,<:Array}}
+        buf = Array{T}(undef, sz)
+        _copyto_loops!(buf, Rbuf..., src, Rsrc...)
+        return _copyto_loops!(dest, Rdest..., buf, Rbuf...)
+    end
+    return _copyto_loops!(dest, Rdest..., unaliascopy(src), Rsrc...)
 end
 
 function copy(a::AbstractArray)
@@ -1172,8 +1188,9 @@ function copyto!(B::AbstractVecOrMat{R}, ir_dest::AbstractRange{Int}, jr_dest::A
     end
     @boundscheck checkbounds(B, ir_dest, jr_dest)
     @boundscheck checkbounds(A, ir_src, jr_src)
-    A′ = unalias(B, A)
-    return _copyto_loops!(B, ir_dest, jr_dest, A′, ir_src, jr_src)
+    mightalias(B, A) && return _copyto_aliased!(B, (ir_dest, jr_dest), A, (ir_src, jr_src),
+                                                (Int(length(ir_src)), Int(length(jr_src))))
+    return _copyto_loops!(B, ir_dest, jr_dest, A, ir_src, jr_src)
 end
 
 function _copyto_loops!(B::AbstractVecOrMat, ir_dest::AbstractRange{Int}, jr_dest::AbstractRange{Int},
@@ -1650,21 +1667,11 @@ get(f::Callable, A::AbstractArray, i::Integer) = checkbounds(Bool, A, i) ? A[i] 
 get(f::Callable, A::AbstractArray, I::Tuple{}) = checkbounds(Bool, A) ? A[] : f()
 get(f::Callable, A::AbstractArray, I::Dims) = checkbounds(Bool, A, I...) ? A[I...] : f()
 
-function get!(X::AbstractVector{T}, A::AbstractVector, I::Union{AbstractRange,AbstractVector{Int}}, default::T) where T
-    # 1d is not linear indexing
-    ind = findall(in(axes1(A)), I)
-    X[ind] = A[I[ind]]
-    Xind = axes1(X)
-    fill!(view(X, first(Xind):first(ind)-1), default)
-    fill!(view(X, last(ind)+1:last(Xind)), default)
-    X
-end
 function get!(X::AbstractArray{T}, A::AbstractArray, I::Union{AbstractRange,AbstractVector{Int}}, default::T) where T
-    # Linear indexing
-    ind = findall(in(1:length(A)), I)
-    X[ind] = A[I[ind]]
-    fill!(view(X, 1:first(ind)-1), default)
-    fill!(view(X, last(ind)+1:length(X)), default)
+    ind = findall(in(eachindex(IndexLinear(), A)), I)
+    vals = A[I[ind]] # before `fill!`, because `X` may share memory with `A` or `I`
+    fill!(X, default)
+    X[ind] = vals
     X
 end
 
@@ -1672,8 +1679,13 @@ get(A::AbstractArray, I::AbstractRange, default) = get!(similar(A, typeof(defaul
 
 function get!(X::AbstractArray{T}, A::AbstractArray, I::RangeVecIntList, default::T) where T
     fill!(X, default)
-    dst, src = indcopy(size(A), I)
-    X[dst...] = A[src...]
+    n = length(I)
+    # Except for a linear index, the dimensions without an index must have length 1.
+    # Otherwise everything is out of bounds, and `A[src...]` throws even if `src` is empty.
+    if n == 1 || all(i -> size(A, i) == 1, n+1:ndims(A))
+        dst, src = indcopy(A, I)
+        X[dst...] = A[src...]
+    end
     X
 end
 
@@ -2452,10 +2464,12 @@ function _typed_hvncat(::Type{T}, ::Val{N}, as...) where {T, N}
     nd = N
     Ndim = 0
     for i ∈ eachindex(as)
-        Ndim += cat_size(as[i], N)
-        nd = max(nd, cat_ndims(as[i]))
-        for d ∈ 1:N-1
-            cat_size(as[i], d) == 1 ||
+        a = as[i]
+        nda = cat_ndims(a)
+        Ndim += cat_size(a, N)
+        nd = max(nd, nda)
+        for d ∈ 1:nda
+            d == N || cat_size(a, d) == 1 ||
                 throw(DimensionMismatch("all dimensions of element $i other than $N must be of length 1"))
         end
     end
@@ -3001,11 +3015,24 @@ function _dim_stack(dims::Integer, ::Type{T}, ::Type{S}, A) where {T,S}
     N1 = length(ax1)+1
     dims in 1:N1 || throw(ArgumentError(LazyString("cannot stack slices ndims(x) = ", N1-1, " along dims = ", dims)))
 
-    newaxis = _vec_axis(A)
-    outax = ntuple(d -> d==dims ? newaxis : ax1[d - (d>dims)], N1)
-    B = similar(_ensure_array(x1), T, outax...)
+    B = _similar_dim_stack(_ensure_array(x1), T, Int(dims), _vec_axis(A), ax1, ax1)
     _dim_stack!(Int(dims), B, x1, xrest)
     B
+end
+
+# Allocate the output of `_dim_stack`, whose axes are the axes `ax` of a slice with `newaxis`
+# inserted at position `dims`. `after` is the part of `ax` that follows `newaxis` at the position
+# being tried: all of it at first, for `dims == 1`, then one axis less in each recursive call.
+# The axes may differ in type, and their order can decide the type of the output. Calling
+# `similar` separately for each position lets inference see the exact types of the axes
+# without having to know `dims`.
+function _similar_dim_stack(x, ::Type{T}, dims::Int, newaxis, ax::Tuple, after::Tuple) where {T}
+    nbefore = length(ax) - length(after)
+    if dims == nbefore + 1
+        before = ntuple(d -> ax[d], Val(nbefore))
+        return similar(x, T, before..., newaxis, after...)
+    end
+    return _similar_dim_stack(x, T, dims, newaxis, ax, tail(after))
 end
 
 # Fill the preallocated output `B` with the slices `x1, xrest...`, the k'th slice going
@@ -3667,10 +3694,33 @@ end
 
 # multi-item push!, pushfirst! (built on top of type-specific 1-item version)
 # (note: must not cause a dispatch loop when 1-item case is not defined)
+# Recursion gives better inference for a few items of different types, but many items would
+# overflow the stack, so these make the same calls in a loop.
 push!(A, a, b) = push!(push!(A, a), b)
-push!(A, a, b, c...) = push!(push!(A, a, b), c...)
+function push!(A, a, b, c...)
+    @_terminates_locally_meta
+    n = length(c)
+    n <= 8 && return push!(push!(A, a, b), c...)
+    A = push!(A, a, b)
+    for i in 1:2:n-1
+        A = push!(A, c[i], c[i+1])
+    end
+    return isodd(n) ? push!(A, c[n]) : A
+end
 pushfirst!(A, a, b) = pushfirst!(pushfirst!(A, b), a)
-pushfirst!(A, a, b, c...) = pushfirst!(pushfirst!(A, c...), a, b)
+function pushfirst!(A, a, b, c...)
+    @_terminates_locally_meta
+    n = length(c)
+    n <= 8 && return pushfirst!(pushfirst!(A, c...), a, b)
+    if isodd(n)
+        A = pushfirst!(A, c[n])
+        n -= 1
+    end
+    for i in n-1:-2:1
+        A = pushfirst!(A, c[i], c[i+1])
+    end
+    return pushfirst!(A, a, b)
+end
 
 # sizehint! does nothing by default
 sizehint!(a::AbstractVector, _) = a

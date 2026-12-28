@@ -461,6 +461,38 @@ using Test
         end
     end
 
+    @testset "types dropped with one that can't be made" begin
+        abstract type TG_DropAbs{X} end
+        abstract type TG_DropBounded{X<:TG_DropAbs{<:Vector}} end
+        struct TG_DropFails{X} <: TG_DropBounded{X} end
+        struct TG_DropField{X}; a::TG_DropFails{X}; end
+        # `TG_DropB{Int}`, made for the supertype of `TG_DropA{Int}`
+        typegroup
+            struct TG_DropA{T} <: TG_DropAbs{Tuple{TG_DropA{Int}, TG_DropB{T}}} end
+            struct TG_DropC <: TG_DropAbs{TG_DropField{TG_DropA{Int}}} end
+            struct TG_DropB{T} end
+        end
+        @test supertype(TG_DropA{Int}).parameters[1].parameters[2] === TG_DropB{Int}
+    end
+
+    @testset "a type begun for a supertype has a field that isn't complete" begin
+        abstract type TG_LateAbs{X} end
+        struct TG_LateBox{X} end
+        # `TG_LateC{Int}` is begun for `TG_LateB{Int}`, and its layout needs that of `TG_LateA{Int}`
+        typegroup
+            struct TG_LateA{T}
+                x::T
+                b::Ptr{TG_LateB{T}}
+            end
+            struct TG_LateB{T} <: TG_LateAbs{TG_LateBox{TG_LateC{T}}} end
+            struct TG_LateC{T}
+                a::TG_LateA{T}
+            end
+        end
+        @test isbitstype(TG_LateA{Int})
+        @test isbitstype(TG_LateC{Int})
+    end
+
     @testset "self-referential supertype parameter" begin
         # Node{T} <: AbstractVector{Node{T}} -- type references itself in supertype params
         typegroup
@@ -601,6 +633,35 @@ using Test
         @test sizeof(TG_LayoutTupleU) == 3 * sizeof(Int)
     end
 
+    @testset "deferred applications are like `Core.apply_type`" begin
+        struct TG_Tree{T}
+            children::Tuple{Vararg{TG_Tree{T}}}
+        end
+        @test fieldtype(TG_Tree{Int}, 1) === Tuple{Vararg{TG_Tree{Int}}}
+        # the parameters are checked
+        @test_throws TypeError @eval struct TG_BadParam{T}; x::Tuple{TG_BadParam{T}, "a"}; end
+    end
+
+    @testset "references inside of `Type`" begin
+        struct TG_TypeSelf
+            a::Type{TG_TypeSelf}
+            b::Core.TypeEgal{Vector{TG_TypeSelf}}
+        end
+        @test fieldtypes(TG_TypeSelf) ===
+            (Type{TG_TypeSelf}, Core.TypeEgal{Vector{TG_TypeSelf}})
+        @test_throws "bound of T references TG_TypeBound" @eval struct TG_TypeBound{T<:Type{TG_TypeBound}} end
+        struct TG_TypeParam{T}
+            a::Type{TG_TypeParam{T}}
+        end
+        @test TG_TypeParam{Int}(TG_TypeParam{Int}).a === TG_TypeParam{Int}
+        # passes without the fix: the layout has to depend on `T`, since `Type{Union{}}` needs no space
+        struct TG_TypeBottom{T}
+            a::Type{T}
+            b::Int8
+        end
+        @test sizeof(TG_TypeBottom{Union{}}) == 1
+    end
+
     @testset "TypeApp reflection" begin
         ta = Core.TypeApp(Vector, Int)
         @test ta isa Core.TypeApp
@@ -697,16 +758,87 @@ using Test
         end))
 
         # sizeof on outer incomplete type from nested struct — errors because
-        # the inner struct constructor has free type variables (the outer TypeVar)
+        # the inner struct has a field with a free type variable (the outer TypeVar)
         @test_throws ArgumentError eval(:(struct TG_60919_C
             x::(struct TG_60919_C_Inner; y::TG_60919_C; end; Core.sizeof(TG_60919_C); TG_60919_C_Inner)
         end))
 
         # nested struct referencing incomplete outer type — errors because
-        # the inner struct constructor has free type variables
+        # the inner struct has a field with a free type variable
         @test_throws ArgumentError eval(:(struct TG_60919_D
             x::(struct TG_60919_D_Inner; y::TG_60919_D; end; TG_60919_D_Inner)
         end))
+    end
+
+    # A type defined inside of a struct's definition would keep the TypeVars that stand for
+    # the outer struct and its parameters, also if it has no default constructor
+    @testset "nested definition that refers to the outer struct" begin
+        for (inner, part, ref) in (
+                (:(struct TG_NestInner; x::TG_NestOuter; TG_NestInner() = new(); end), "type of x", "TG_NestOuter"),
+                (:(struct TG_NestInner; x::Vector{TG_NestOuter}; TG_NestInner() = new(); end), "type of x", "TG_NestOuter"),
+                (:(struct TG_NestInner; x::TG_NestOuter{Int}; TG_NestInner() = new(); end), "type of x", "TG_NestOuter"),
+                (:(struct TG_NestInner; x::Int; y::P; TG_NestInner() = new(); end), "type of y", "P"),
+                (:(struct TG_NestInner <: Ref{TG_NestOuter}; TG_NestInner() = new(); end), "supertype", "TG_NestOuter"),
+                (:(struct TG_NestInner{T<:TG_NestOuter}; TG_NestInner{T}() where {T} = new(); end), "bound of T", "TG_NestOuter"),
+                (:(abstract type TG_NestInner <: Ref{TG_NestOuter} end), "supertype", "TG_NestOuter"),
+                (:(abstract type TG_NestInner{T>:P} end), "bound of T", "P"),
+                (:(primitive type TG_NestInner <: Ref{TG_NestOuter} 8 end), "supertype", "TG_NestOuter"))
+            @test_throws "$part references $ref, which is neither" @eval struct TG_NestOuter{P}
+                x::($inner; TG_NestInner)
+            end
+            @test !isdefined(@__MODULE__, :TG_NestInner)
+            @test !isdefined(@__MODULE__, :TG_NestOuter)
+        end
+        # its own parameters and other bound variables are allowed
+        @eval struct TG_NestOkOuter{P}
+            x::(struct TG_NestOkInner{P,Q<:Ref{P}} <: Ref{P}
+                    x::P
+                    y::Vector{<:Vector{S} where S<:Q}
+                    TG_NestOkInner{P,Q}(x) where {P,Q} = new(x, Vector{Q}[])
+                end; TG_NestOkInner{P,Ref{P}})
+        end
+        @test TG_NestOkOuter{Int}(TG_NestOkInner{Int,Ref{Int}}(1)).x.x === 1
+    end
+
+    # Abstract and primitive types have the same placeholder while their supertype is evaluated
+    @testset "abstract and primitive types" begin
+        @test_throws TypeError @eval abstract type TG_AbsArray <: (Vector{TG_AbsArray}(undef, 1); Any) end
+        @test_throws TypeError @eval primitive type TG_PrimArray <: (Vector{TG_PrimArray}(undef, 1); Any) 8 end
+        @test_throws ArgumentError @eval abstract type TG_AbsMethod <: (global _tg_abs_f; _tg_abs_f(::TG_AbsMethod) = 1; Any) end
+        leak = Ref{Any}()
+        grab(T) = (leak[] = T; error("stop"))
+        @test_throws "stop" @eval abstract type TG_AbsLeak <: $grab(TG_AbsLeak) end
+        @test leak[] isa TypeVar
+        @test_throws "stop" @eval primitive type TG_PrimLeak <: $grab(TG_PrimLeak) 8 end
+        @test leak[] isa TypeVar
+
+        # The supertype may use the type as a parameter
+        @eval abstract type TG_AbsSelf{T} <: AbstractDict{TG_AbsSelf{T},Vector{<:TG_AbsSelf{Int}}} end
+        @test supertype(TG_AbsSelf{String}) === AbstractDict{TG_AbsSelf{String},Vector{<:TG_AbsSelf{Int}}}
+        @test isabstracttype(TG_AbsSelf{String})
+        @eval primitive type TG_PrimSelf{T} <: Ref{Tuple{TG_PrimSelf{T},TG_PrimSelf{Int}}} 24 end
+        @test supertype(TG_PrimSelf{Int8}) === Ref{Tuple{TG_PrimSelf{Int8},TG_PrimSelf{Int}}}
+        @test isprimitivetype(TG_PrimSelf{Int8}) && isbitstype(TG_PrimSelf{Int8})
+        @test sizeof(TG_PrimSelf{Int8}) == 4 && sizeof(eltype(TG_PrimSelf{Int8})) == 8
+        @test Base.allocatedinline(eltype(TG_PrimSelf{Int8}))
+        @eval abstract type TG_AbsInner{T} <: Ref{Tuple{Type{TG_AbsInner},Vararg{TG_AbsInner{T}}}} end
+        @test supertype(TG_AbsInner{Int}) === Ref{Tuple{Type{TG_AbsInner},Vararg{TG_AbsInner{Int}}}}
+        @test_throws TypeError @eval abstract type TG_AbsBadParam{T} <: Ref{Dict{TG_AbsBadParam{T},"a"}} end
+
+        # An equivalent definition keeps the type
+        old = (TG_AbsSelf, TG_PrimSelf)
+        @eval abstract type TG_AbsSelf{T} <: AbstractDict{TG_AbsSelf{T},Vector{<:TG_AbsSelf{Int}}} end
+        @eval primitive type TG_PrimSelf{T} <: Ref{Tuple{TG_PrimSelf{T},TG_PrimSelf{Int}}} 24 end
+        @test (TG_AbsSelf, TG_PrimSelf) === old
+        @eval primitive type TG_PrimSelf{T} <: Ref{Tuple{TG_PrimSelf{T},TG_PrimSelf{Int}}} 32 end
+        @test TG_PrimSelf !== old[2]
+
+        @test_throws "a type cannot subtype itself" @eval abstract type TG_AbsSub <: TG_AbsSub end
+        @test_throws "can only subtype abstract types" @eval abstract type TG_AbsVec <: Vector{TG_AbsVec} end
+        @test_throws "bound of T references TG_AbsBound" @eval abstract type TG_AbsBound{T<:TG_AbsBound} end
+        @test_throws UndefVarError(:TG_PrimSize, :local) @eval primitive type TG_PrimSize 8 * sizeof(TG_PrimSize) end
+        @test_throws "invalid number of bits" @eval primitive type TG_PrimBits 0 end
+        @test_throws "invalid declaration" @eval primitive type TG_PrimBits nothing end
     end
 
     # Constructing a typegroup type while types are still being defined should error, not crash
@@ -798,6 +930,15 @@ using Test
                 x::Int
             end
         end))
+    end
+
+    @testset "tuple of members with a free length" begin
+        typegroup
+            struct TG_NTupleSelf{N}; x::NTuple{N, TG_NTupleSelf{N}}; end
+            struct TG_NTuplePtr{N}; x::NTuple{N, Ptr{TG_NTuplePtr{N}}}; end
+        end
+        @test !Base.allocatedinline(TG_NTupleSelf{1})
+        @test isbitstype(TG_NTuplePtr{1})
     end
 
     @testset "inner constructors" begin
@@ -1048,6 +1189,35 @@ using Test
         @test !isdefined(@__MODULE__, :TG_BoundAppTVarField)
     end
 
+    @testset "redefinition" begin
+        m = Module()
+        function define(x, super)
+            Core.eval(m, :(typegroup
+                struct C <: $super{B}; end
+                struct B{T}; a::Union{Vector{T}, A}; b::Union{}; B() = 0; end
+                struct A <: Ref{B}; x::$x; end
+            end))
+            return invokelatest(() -> (m.A, m.B, m.C))
+        end
+        old = define(Int, Ref)
+        @test define(Int, Ref) === old
+        # only C changes, and refers to the B that is kept
+        A, B, C = define(Int, AbstractSet)
+        @test (A, B) === old[1:2] && supertype(C) === AbstractSet{B}
+        # B changes with A, and C with B
+        A2, B2, C2 = define(Int8, AbstractSet)
+        @test B2 !== B && supertype(C2) === AbstractSet{B2}
+        # the new type of a field can violate a bound with the old D
+        Core.eval(m, :(struct H{X<:Real} end))
+        for (super, x) in (Any => Int, Real => :(H{D}))
+            Core.eval(m, :(typegroup
+                struct D <: $super; end
+                struct E{T}; x::$x; end
+            end))
+        end
+        @test invokelatest(() -> fieldtype(m.E{Int}, 1) === m.H{m.D})
+    end
+
     @testset "type cache hygiene" begin
         # Count global Tuple-cache entries whose parameters reference a type
         # with the given name that is NOT the currently bound one (i.e.
@@ -1145,6 +1315,41 @@ using Test
         @test isbitstype(TG_OrderP) && sizeof(TG_OrderP) == 3 * sizeof(Int)
         @test isbitstype(TG_OrderS{Int8}) && isbitstype(TG_OrderU)
         @test sizeof(TG_OrderU) == 5 && fieldoffset(TG_OrderU, 2) == 3
+        # nor does the order of the fields matter for the flags that come with the layouts
+        @eval typegroup
+            struct TG_FlagP; s::String; a::Union{Nothing,TG_FlagQ{Int}}; end
+            struct TG_FlagQ{T}; x::T; end
+        end
+        @test Base.ismutationfree(TG_FlagP) && Base.isidentityfree(TG_FlagP)
+        # what the layouts depend on is decided for all members before the first layout
+        @eval typegroup
+            struct TG_LayoutP; a::TG_LayoutQ{Int}; end
+            struct TG_LayoutQ{T}; u::Union{Nothing,Int}; end
+            # each has a fixed size only if the other one does
+            struct TG_LayoutR{T}; s::Ptr{TG_LayoutS{T}}; end
+            struct TG_LayoutS{T}; r::Ptr{TG_LayoutR{T}}; end
+            # here the second one has none, which is only found after the first one was looked at
+            struct TG_LayoutU{T}; v::Ptr{TG_LayoutV{T}}; end
+            struct TG_LayoutV{T}; w::TG_LayoutW{T}; end
+            struct TG_LayoutW{T<:Integer} end
+        end
+        @test isbitstype(TG_LayoutQ{Int}) && isbitstype(TG_LayoutP)
+        @test sizeof(TG_LayoutR) == sizeof(TG_LayoutS) == sizeof(Ptr{Cvoid})
+        @test_throws ErrorException sizeof(TG_LayoutU)
+        # field types that mention the new version of an unchanged member aren't kept
+        @eval struct TG_DropKey{T}; x::Int; end
+        @eval struct TG_DropUser{S, T}; x::T; key::TG_DropKey{Tuple{R, R} where R>:S}; end
+        @eval typegroup struct TG_DropA{T}; x::Int; end; struct TG_DropB{T}; end; end
+        @eval typegroup
+            struct TG_DropA{T}; x::Int; end
+            struct TG_DropB{T}
+                x::Ptr{TG_DropKey{Tuple{R, R} where R>:TG_DropA}}
+                y::TG_DropUser{Any, Ptr{TG_DropB{T}}}
+            end
+        end
+        @test fieldtype(TG_DropUser{Any, Ptr{TG_DropB{Int}}}, :key) === TG_DropKey{Tuple{Any, Any}}
+        # (An instantiation that fails while it is laid out can't be tested like this: a definition with a
+        # free `TypeVar` in a field type is refused.)
         # a key without a stable hash is found among many deferred types
         @eval typegroup
             struct TG_ManyDeferred

@@ -37,22 +37,24 @@ function Base.getindex(blame::GitBlame, i::Integer)
     ensure_initialized()
     GC.@preserve blame begin
         hunk_ptr = ccall((:git_blame_get_hunk_byindex, libgit2),
-                          Ptr{BlameHunk},
+                          Ptr{BlameHunk{Nothing}},
                           (Ptr{Cvoid}, UInt32), blame.ptr, i-1)
-        elem = unsafe_load(hunk_ptr)
+        elem = with_owner(unsafe_load(hunk_ptr), blame)
     end
     return elem
 end
 
 function Base.show(io::IO, blame_hunk::BlameHunk)
-    println(io, "GitBlameHunk:")
-    println(io, "Original path: ", unsafe_string(blame_hunk.orig_path))
-    println(io, "Lines in hunk: ", blame_hunk.lines_in_hunk)
-    println(io, "Final commit oid: ", blame_hunk.final_commit_id)
-    print(io, "Final signature: ")
-    show(io, Signature(blame_hunk.final_signature))
-    println(io)
-    println(io, "Original commit oid: ", blame_hunk.orig_commit_id)
-    print(io, "Original signature: ")
-    show(io, Signature(blame_hunk.orig_signature))
+    GC.@preserve blame_hunk begin
+        println(io, "GitBlameHunk:")
+        println(io, "Original path: ", unsafe_string(blame_hunk.orig_path))
+        println(io, "Lines in hunk: ", blame_hunk.lines_in_hunk)
+        println(io, "Final commit oid: ", blame_hunk.final_commit_id)
+        print(io, "Final signature: ")
+        show(io, Signature(blame_hunk.final_signature))
+        println(io)
+        println(io, "Original commit oid: ", blame_hunk.orig_commit_id)
+        print(io, "Original signature: ")
+        show(io, Signature(blame_hunk.orig_signature))
+    end
 end

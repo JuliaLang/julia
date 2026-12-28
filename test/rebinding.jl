@@ -93,6 +93,75 @@ module Rebinding
     @test_throws UndefVarError f_return_delete_me_implicit()
 end
 
+# Functions that are no longer bound to their name are shown with `@world`, as types are (#58669)
+module RebindingFunctionShow
+    using Test
+
+    f(x::Int) = x
+    function redefined end
+    function deleted end
+    macro m end
+    module Operator; function == end; end
+    make_captured(x) = (captured() = x; captured)
+    const captured = make_captured(1)
+
+    const old_f = f
+    const old_equal = Operator.:(==)
+    const old_functions = Any[f, redefined, deleted, var"@m", old_equal]
+    const old_captured = captured
+
+    show_here(x) = sprint(show, x; context=:module=>@__MODULE__)
+    show_here(m::MIME, x) = sprint(show, m, x; context=:module=>@__MODULE__)
+    for x in old_functions
+        @test !contains(show_here(x), "@world")
+        @test !contains(show_here(typeof(x)), "@world")
+    end
+
+    const f = 1
+    Base.delete_binding(@__MODULE__, :redefined)
+    function redefined end
+    Base.delete_binding(@__MODULE__, :deleted)
+    const var"@m" = 2
+    const captured = 3
+    Core.eval(Operator, :(const == = 4))
+
+    for x in old_functions
+        @test Core.eval(@__MODULE__, Meta.parse(show_here(x))) === x
+        @test Core.eval(@__MODULE__, Meta.parse(show_here(typeof(x)))) === typeof(x)
+    end
+    @test occursin(r"^@world\(f, \d+:\d+\)$", show_here(old_f))
+    @test occursin(r"^typeof\(@world\(f, \d+:\d+\)\)$", show_here(typeof(old_f)))
+    @test sprint(show, old_f; context=:compact=>true) == string(old_f) == "f"
+    @test occursin(r"^@world\(.*\.Operator\.:\(==\), \d+:\d+\)$", show_here(old_equal))
+
+    text = MIME"text/plain"()
+    @test occursin(r"^@world\(f, \d+:\d+\) \(generic function with 1 method\)$", show_here(text, old_f))
+    @test occursin(r"^@world\(var\"@m\", \d+:\d+\) \(macro with 0 methods\)$", show_here(text, old_functions[4]))
+    @test occursin(r"\] @world\(\S*f, \d+:\d+\)\(x::Int", show_here(text, methods(old_f)))
+    @test occursin(r"^MethodError: no method matching @world\(f, \d+:\d+\)\(::String\)\n",
+                   sprint(showerror, MethodError(old_f, ("",)); context=:module=>@__MODULE__))
+
+    # The new function has the name now
+    @test show_here(redefined) == "redefined"
+    @test show_here(typeof(redefined)) == "typeof(redefined)"
+
+    # Other closures of the same type were never bound to the name
+    for x in (old_captured, make_captured(2))
+        @test !contains(show_here(x), "@world")
+        @test !contains(show_here(text, x), "@world")
+    end
+
+    # The instance has the name now, and it is not shown with the worlds of the type
+    struct Instance end
+    const Instance = Instance()
+    @test show_here(typeof(Instance)) == "typeof(Instance)"
+
+    # An old function can get its name back
+    const f = old_f
+    @test show_here(f) == "f"
+    @test show_here(typeof(f)) == "typeof(f)"
+end
+
 # After deleting its own definition, a module gets the name from the modules it is `using` again
 module RebindingDeleteImplicit
     using Test
@@ -427,7 +496,7 @@ end
 # only for dependent images.
 let test_code =
     """
-    using Test
+    using Test, Serialization
     include("precompile_utils.jl")
 
     precompile_test_harness("deferred binding backedges") do load_path
@@ -468,6 +537,47 @@ let test_code =
             @eval using DeferredBackedgesD
             @test nbackedges(DeferredBackedgesA, :read_me) == 2
             @test (@eval DeferredBackedgesD.g()) == 1
+        end
+    end
+
+    # A binding of `Main` can change before the package that names it is loaded, which does
+    # not count as a replacement of an image binding (#66075)
+    precompile_test_harness("binding of Main defined before loading") do load_path
+        write(joinpath(load_path, "NamesMain.jl"),
+              "module NamesMain
+                 @eval f() = \\\$(GlobalRef(Main, :names_main_value))
+                 precompile(f, ())
+               end")
+        Base.compilecache(Base.PkgId("NamesMain"))
+        Core.eval(Main, :(const names_main_value = 1))
+        @eval using NamesMain
+        invokelatest() do
+            RU = Base.Compiler.ReinferUtils
+            @test RU.image_deps_unreplaced(RU.external_blob_index(NamesMain))
+            @test NamesMain.f() === 1
+            Core.eval(Main, :(const names_main_value = 2))
+            @test invokelatest(NamesMain.f) === 2
+        end
+    end
+
+    # The methods of a deserialized function belong to `Main` and not to a module of the image
+    precompile_test_harness("binding of Main used by a deserialized function") do load_path
+        file = joinpath(load_path, "function.jls")
+        @invokelatest serialize(file, Core.eval(Main, :(() -> cospi(0.0))))
+        write(joinpath(load_path, "DeserializedNamesMain.jl"),
+              "module DeserializedNamesMain
+                 using Serialization
+                 const f = deserialize(\$(repr(file)))
+                 callf() = f()
+                 precompile(callf, ())
+               end")
+        Base.compilecache(Base.PkgId("DeserializedNamesMain"))
+        @eval using DeserializedNamesMain
+        invokelatest() do
+            @test DeserializedNamesMain.f() === DeserializedNamesMain.callf() === 1.0
+            Core.eval(Main, :(cospi(x) = :from_main))
+            @test invokelatest(DeserializedNamesMain.f) === :from_main
+            @test invokelatest(DeserializedNamesMain.callf) === :from_main
         end
     end
 
@@ -554,8 +664,9 @@ end
 # Code cached in one image for the methods of another must be invalidated, before its
 # first call, when a dependency binding or a directly referenced `Main` binding changes.
 # The scans belong to the image that defines the methods: its load defers the one of
-# `read_source` and performs the one of `read_main`. Change `Main` first so that a
-# dependency replacement cannot install a missing `Main` edge for us.
+# `read_source` and performs the one of `read_main`. `read_own` only names a binding of
+# its own image, so its scan is left to the image that has code for it (#65828). Change
+# `Main` first so that a dependency replacement cannot install a missing `Main` edge for us.
 let test_code =
     """
     using Test
@@ -565,6 +676,7 @@ let test_code =
         write(joinpath(load_path, "DeferredBackedgesSource.jl"),
               "module DeferredBackedgesSource
                  const value = 1
+                 read_own() = value
                end")
         Base.compilecache(Base.PkgId("DeferredBackedgesSource"))
         write(joinpath(load_path, "DeferredBackedgesEarlier.jl"),
@@ -576,7 +688,8 @@ let test_code =
         Base.compilecache(Base.PkgId("DeferredBackedgesEarlier"))
         write(joinpath(load_path, "DeferredBackedgesLater.jl"),
               "module DeferredBackedgesLater
-                 import DeferredBackedgesEarlier
+                 import DeferredBackedgesSource, DeferredBackedgesEarlier
+                 precompile(DeferredBackedgesSource.read_own, ())
                  precompile(DeferredBackedgesEarlier.read_source, ())
                  precompile(DeferredBackedgesEarlier.read_main, ())
                end")
@@ -585,22 +698,27 @@ let test_code =
         invokelatest() do
             RU = Base.Compiler.ReinferUtils
             @test RU.image_deps_unreplaced(RU.external_blob_index(DeferredBackedgesLater))
+            own_ci = check_presence(Base.method_instance(DeferredBackedgesSource.read_own, ()), nothing)
             source_ci = check_presence(Base.method_instance(DeferredBackedgesEarlier.read_source, ()), nothing)
             main_ci = check_presence(Base.method_instance(DeferredBackedgesEarlier.read_main, ()), nothing)
-            @test source_ci isa Core.CodeInstance
-            @test main_ci isa Core.CodeInstance
-            for ci in (source_ci, main_ci)
+            for (ci, definer) in ((own_ci, DeferredBackedgesSource),
+                                  (source_ci, DeferredBackedgesEarlier),
+                                  (main_ci, DeferredBackedgesEarlier))
+                @test ci isa Core.CodeInstance
                 @test RU.external_blob_index(ci) == RU.external_blob_index(DeferredBackedgesLater)
-                @test RU.external_blob_index(Base.get_ci_mi(ci).def) == RU.external_blob_index(DeferredBackedgesEarlier)
+                @test RU.external_blob_index(Base.get_ci_mi(ci).def) == RU.external_blob_index(definer)
             end
+            @test !Base.has_image_globalref(Base.get_ci_mi(own_ci).def)
             @test !isdefined(Main, :deferred_backedges_main_value)
             main_world = Base.get_world_counter()
             Core.eval(Main, :(const deferred_backedges_main_value = 7))
             @test main_ci.max_world <= main_world
-            @test source_ci.max_world == typemax(UInt)
+            @test own_ci.max_world == source_ci.max_world == typemax(UInt)
             source_world = Base.get_world_counter()
             Core.eval(DeferredBackedgesSource, :(const value = 2))
+            @test own_ci.max_world <= source_world
             @test source_ci.max_world <= source_world
+            @test invokelatest(DeferredBackedgesSource.read_own) === 2
             @test invokelatest(DeferredBackedgesEarlier.read_source) === 2
             @test invokelatest(DeferredBackedgesEarlier.read_main) === 7
         end

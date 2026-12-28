@@ -220,10 +220,12 @@ mutable struct CachedTOMLDict
     mtime::Float64
     size::Int64
     hash::UInt32
+    time::Float64 # when the file was read
     d::Dict{String, Any}
 end
 
 function CachedTOMLDict(p::TOML.Parser, path::String)
+    t = time()
     s = stat(path)
     content = read(path)
     crc32 = _crc32c(content)
@@ -235,26 +237,28 @@ function CachedTOMLDict(p::TOML.Parser, path::String)
         s.mtime,
         s.size,
         crc32,
+        t,
         d,
    )
 end
 
 function get_updated_dict(p::TOML.Parser, f::CachedTOMLDict)
+    t = time()
     s = stat(f.path)
-    # note, this might miss very rapid in-place updates, such that mtime is
-    # identical but that is solvable by not doing in-place updates, and not
-    # rapidly changing these files
-    if s.inode != f.inode || s.mtime != f.mtime || f.size != s.size
+    # Some file systems store the time in units of up to 2 seconds. So if the file had just been
+    # changed when it was read, it can have been changed again and still have the same `mtime`.
+    if s.inode != f.inode || s.mtime != f.mtime || f.size != s.size || f.time - f.mtime < 2
         content = read(f.path)
         new_hash = _crc32c(content)
         if new_hash != f.hash
-            f.inode = s.inode
-            f.mtime = s.mtime
-            f.size = s.size
-            f.hash = new_hash
             TOML.reinit!(p, String(content); filepath=f.path)
-            return f.d = TOML.parse(p)
+            f.d = TOML.parse(p) # if this throws, the next call has to try again
+            f.hash = new_hash
         end
+        f.inode = s.inode
+        f.mtime = s.mtime
+        f.size = s.size
+        f.time = t
     end
     return f.d
 end
@@ -277,6 +281,7 @@ end
 
 struct LoadingCache
     load_path::Vector{String}
+    active_project::Union{Nothing, String}
     dummy_uuid::Dict{String, UUID}
     env_project_file::Dict{String, Union{Bool, String}}
     project_file_manifest_path::Dict{String, Union{Nothing, String}}
@@ -284,24 +289,35 @@ struct LoadingCache
     identified_where::Dict{Tuple{PkgId, String}, Union{Nothing, Tuple{PkgId, String}}}
     identified::Dict{String, Union{Nothing, Tuple{PkgId, String}}}
     located::Dict{Tuple{PkgId, Union{String, Nothing}}, Union{Tuple{PkgLoadSpec, String}, Nothing}}
+    task::Task # that made it
 end
-const LOADING_CACHE = Ref{Union{LoadingCache, Nothing}}(nothing) # n.b.: all access to and through this are protected by require_lock
-LoadingCache() = LoadingCache(
-    load_path(),
+# The cache that a task installs while it loads a package. Another task can load one from another
+# environment at the same time, because `require` releases `require_lock` while it waits.
+# n.b.: `require_lock` protects what the caches contain, except for `load_path` and `active_project`,
+# which don't change
+struct LoadingCacheRef end
+const LOADING_CACHE = LoadingCacheRef()
+getindex(::LoadingCacheRef) = get(task_local_storage(), :loading_cache, nothing)::Union{LoadingCache, Nothing}
+setindex!(::LoadingCacheRef, cache::Union{LoadingCache, Nothing}) = task_local_storage(:loading_cache, cache)
+# for the environment of `parent`, or for the active one if that is `nothing`
+LoadingCache(parent=loading_cache()) = LoadingCache(
+    load_path(parent),
+    parent === nothing ? active_project() : parent.active_project,
     Dict{String, UUID}(),
     Dict{String, Union{Bool, String}}(),
     Dict{String, Union{Nothing, String}}(),
     Set{String}(),
     Dict{Tuple{PkgId, String}, Union{Nothing, Tuple{PkgId, String}}}(),
     Dict{String, Union{Nothing, Tuple{PkgId, String}}}(),
-    Dict{Tuple{PkgId, Union{String, Nothing}}, Union{Tuple{PkgLoadSpec, String}, Nothing}}()
+    Dict{Tuple{PkgId, Union{String, Nothing}}, Union{Tuple{PkgLoadSpec, String}, Nothing}}(),
+    current_task()
 )
-# a precompile session's cache, seen by its own tasks only; also protected by require_lock
+# the cache of a request to a precompile session, seen only by tasks of that session
 const SESSION_LOADING_CACHE = ScopedValues.ScopedValue{Union{LoadingCache, Nothing}}(nothing)
 function loading_cache()
-    cache = LOADING_CACHE[]
+    cache = SESSION_LOADING_CACHE[]
     cache === nothing || return cache
-    return SESSION_LOADING_CACHE[]
+    return LOADING_CACHE[]
 end
 
 
@@ -515,9 +531,10 @@ identify_package(where::Module, name::String) = @lock require_lock _nothing_or_f
 identify_package(where::PkgId, name::String)  = @lock require_lock _nothing_or_first(identify_package_env(where, name))
 identify_package(name::String)                = @lock require_lock _nothing_or_first(identify_package_env(name))
 
-function locate_package_env(pkg::PkgId, stopenv::Union{String, Nothing}=nothing)::Union{Nothing,Tuple{PkgLoadSpec, String}}
+# With `require_file = false`, the result may name an entry-point file that does not exist.
+function locate_package_env(pkg::PkgId, stopenv::Union{String, Nothing}=nothing, require_file::Bool=true)::Union{Nothing,Tuple{PkgLoadSpec, String}}
     assert_havelock(require_lock)
-    cache = loading_cache()
+    cache = require_file ? loading_cache() : nothing
     if cache !== nothing
         specenv = get(cache.located, (pkg, stopenv), missing)
         specenv === missing || return specenv
@@ -564,7 +581,7 @@ function locate_package_env(pkg::PkgId, stopenv::Union{String, Nothing}=nothing)
         end
         (nothing, nothing)
     end
-    if spec !== nothing && !isfile_casesensitive(spec.path)
+    if require_file && spec !== nothing && !isfile_casesensitive(spec.path)
         spec = nothing
     end
     if cache !== nothing
@@ -607,6 +624,20 @@ function locate_package_load_spec(pkg::PkgId, stopenv::Union{String, Nothing}=no
         specenv === nothing && return nothing
         specenv[1]
     end
+end
+
+# If `locate_package_env(pkg, stopenv)` found nothing, name the environment where the search ended,
+# for use after "Run `Pkg.instantiate()`": the first one that records `pkg` without having its
+# files, or else `stopenv`. Return an empty string if there is none with a project file.
+function uninstantiated_env_hint(pkg::PkgId, stopenv::Union{String, Nothing})
+    pkg.uuid === nothing && return "" # never in a manifest
+    for env in load_path()
+        if env == stopenv || manifest_uuid_load_spec(env, pkg) !== nothing
+            project_file = env_project_file(env)
+            return project_file isa String ? " in the environment $(repr(dirname(project_file)))" : ""
+        end
+    end
+    return ""
 end
 
 """
@@ -782,9 +813,11 @@ function locate_project_file(env::String)
 end
 
 # classify the LOAD_PATH entry to be one of:
-#  - `false`: nonexistent / nothing to see here
+#  - `false`: nonexistent or inaccessible / nothing to see here
 #  - `true`: `env` is an implicit environment
 #  - `path`: the path of an explicit project file
+# Also called for directories that the user did not name, such as the parents of a project
+# when looking for its workspace. Loading must not fail if access to them is denied.
 function env_project_file(env::String)::Union{Bool,String}
     @lock require_lock begin
     cache = loading_cache()
@@ -792,7 +825,7 @@ function env_project_file(env::String)::Union{Bool,String}
         project_file = get(cache.env_project_file, env, nothing)
         project_file === nothing || return project_file
     end
-    if isdir(env)
+    if isaccessibledir(env)
         project_file = locate_project_file(env)
     elseif basename(env) in project_names && isfile_casesensitive(env)
         project_file = env
@@ -835,7 +868,7 @@ function base_project(project_file)
                     workspace_root = dirname(base_project_file)
                     for project in projects
                         project_path = joinpath(workspace_root, project)
-                        if isdir(project_path)
+                        if isaccessibledir(project_path)
                             if samefile(project_path, project_dir)
                                 return base_project_file
                             end
@@ -1441,7 +1474,29 @@ end
 
 function find_source_file(path::AbstractString)
     (isabspath(path) || isfile(path)) && return path
-    base_path = joinpath(Sys.BINDIR, DATAROOTDIR, "julia", "base", path)
+    return find_base_source_file(path)
+end
+
+# Locate the source file of a method or stack frame, given the `path` recorded for it and its
+# module `m`. The paths of Base and Core are relative to the `base` directory, and must not be
+# mistaken for files of the same name in the current directory.
+function find_source_file(path::AbstractString, m::Union{Module, Nothing})
+    if m !== nothing && !isabspath(path) && (inbase(m) || moduleroot(m) === Core)
+        file = find_base_source_file(path)
+        file === nothing || return file
+    end
+    return find_source_file(path)
+end
+
+function find_base_source_file(path::AbstractString)
+    share = joinpath(Sys.BINDIR, DATAROOTDIR, "julia")
+    base_path = joinpath(share, "base", path)
+    # The Compiler, JuliaSyntax and JuliaLowering are included from the data directory of the
+    # build tree, which is next to `base` only there.
+    build_share = normpath(DATAROOT, "julia", "")
+    if startswith(normpath(path), build_share)
+        base_path = joinpath(share, chopprefix(normpath(path), build_share))
+    end
     return isfile(base_path) ? normpath(base_path) : nothing
 end
 
@@ -1607,7 +1662,8 @@ function _include_from_serialized(pkg::PkgId, path::String, ocachepath::Union{No
                     path, depmods, #=completeinfo=#false, pkg.name)
             end
         finally
-            lock(require_lock)
+            # our callers release the lock, so we need it even if this task is cancelled
+            lock(require_lock; cancel=nothing)
         end
         if isa(sv, Exception)
             lockfile isa Filesystem.File && release_cachefile_lock(lockfile)
@@ -1741,7 +1797,7 @@ function register_restored_modules(sv::SimpleVector, pkg::PkgId, path::String; i
                 run_module_init(mod, i, init_reports)
             end
         finally
-            lock(require_lock)
+            lock(require_lock; cancel=nothing)
         end
     end
     return restored
@@ -1776,16 +1832,22 @@ function run_package_callbacks(modkey::PkgId)
     run_extension_callbacks(modkey)
     assert_havelock(require_lock)
     unlock(require_lock)
+    # These callbacks are not run again for this package, so a cancellation from before must not
+    # stop them
+    tok = CANCEL_TOKEN[]
+    tok !== nothing && iscancelled(tok) && (tok = nothing)
     try
-        for callback in package_callbacks
+        ScopedValues.@with CANCEL_TOKEN => tok for callback in package_callbacks
             invokelatest(callback, modkey)
         end
     catch
         # Try to continue loading if a callback errors
         errs = current_exceptions()
-        @error "Error during package callback" exception=errs
+        # Printing can throw if the task is cancelled, and the caller may still have to register
+        # other packages
+        ScopedValues.@with CANCEL_TOKEN => nothing @error "Error during package callback" exception=errs
     finally
-        lock(require_lock)
+        lock(require_lock; cancel=nothing)
     end
     nothing
 end
@@ -1978,6 +2040,27 @@ function prime_extension(parent::PkgId, ext::String, triggers::Vector{PkgId})
     return
 end
 
+# The extensions that `ext` may load while it is precompiled, or `nothing` if it is not an extension.
+# `Precompilation.build_dep_graph` has the same rule, but takes what a trigger loads from the
+# manifest. Here, the triggers are loaded, and their cache files tell.
+function loadable_extensions_for(ext::PkgId)
+    triggers = get(EXT_PRIMED, ext, nothing)
+    triggers === nothing && return nothing
+    loadable = PkgId[ext′ for (ext′, triggers′) in EXT_PRIMED if triggers′ ⊊ triggers]
+    for trigger in triggers
+        origin = get(pkgorigins, trigger, nothing)
+        cachepath = origin === nothing ? nothing : origin.cachepath
+        (cachepath === nothing || !isfile(cachepath)) && continue
+        loaded = Set{PkgId}(first(dep) for dep in parse_cache_header(cachepath)[3])
+        push!(loaded, trigger)
+        issubset(triggers, loaded) && continue
+        for (ext′, triggers′) in EXT_PRIMED
+            trigger in triggers′ && issubset(triggers′, loaded) && push!(loadable, ext′)
+        end
+    end
+    return unique!(loadable)
+end
+
 loading_extension::Bool = false
 loadable_extensions::Union{Nothing,Vector{PkgId}} = nothing
 precompiling_extension::Bool = false
@@ -1996,8 +2079,10 @@ function run_extension_callbacks(extid::ExtensionId)
             rethrow()
         else
             errs = current_exceptions()
-            @error "Error during loading of extension $(extid.id.name) of $(extid.parentid.name), \
-                use `Base.retry_load_extensions()` to retry." exception=errs
+            # Printing can throw if the task is cancelled, and the caller would then not record the
+            # failure
+            ScopedValues.@with CANCEL_TOKEN => nothing @error "Error during loading of extension \
+                $(extid.id.name) of $(extid.parentid.name), use `Base.retry_load_extensions()` to retry." exception=errs
         end
         false
     finally
@@ -2033,7 +2118,7 @@ end
 """
     retry_load_extensions()
 
-Loads all the (not yet loaded) extensions that have their extension-dependencies loaded.
+Load all the (not yet loaded) extensions that have their extension-dependencies loaded.
 This is used in cases where the automatic loading of an extension failed
 due to some problem with the extension. Instead of restarting the Julia session,
 the extension can be fixed, and this function run.
@@ -2068,12 +2153,13 @@ end
 
 
 struct CacheFlags
-    # OOICCDDP - see jl_cache_flags
+    # MOOICCDDP - see jl_cache_flags
     use_pkgimages::Bool
     debug_level::Int
     check_bounds::Int
     inline::Bool
     opt_level::Int
+    ieee_math::Bool # --math-mode=ieee
     # coverage instrumentation of the image (jl_image_coverage_config):
     # 0 none, 1 hit counters, 2 execution counters
     coverage::Int
@@ -2081,26 +2167,31 @@ struct CacheFlags
     # coverage, for which plain images without code from that path are usable.
     # This lets a driver judge caches for a process collecting a different scope.
     coverage_path::Union{Nothing,String}
+    # the value of `JULIA_LLVM_ARGS` for the process that compiles the image, "" if unset
+    llvm_args::String
 end
-CacheFlags(use_pkgimages, debug_level, check_bounds, inline, opt_level, coverage) =
-    CacheFlags(use_pkgimages, debug_level, check_bounds, inline, opt_level, coverage, nothing)
-function CacheFlags(f::UInt8, coverage::Integer=0)
+CacheFlags(use_pkgimages, debug_level, check_bounds, inline, opt_level, ieee_math, coverage) =
+    CacheFlags(use_pkgimages, debug_level, check_bounds, inline, opt_level, ieee_math, coverage, nothing, "")
+function CacheFlags(f::UInt16, coverage::Integer=0)
     use_pkgimages = Bool(f & 1)
     debug_level = Int((f >> 1) & 3)
     check_bounds = Int((f >> 3) & 3)
     inline = Bool((f >> 5) & 1)
     opt_level = Int((f >> 6) & 3) # define OPT_LEVEL in staticdata_utils
-    CacheFlags(use_pkgimages, debug_level, check_bounds, inline, opt_level, Int(coverage))
+    ieee_math = Bool((f >> 8) & 1)
+    CacheFlags(use_pkgimages, debug_level, check_bounds, inline, opt_level, ieee_math, Int(coverage))
 end
-CacheFlags(f::Int) = CacheFlags(UInt8(f))
-function CacheFlags(cf::CacheFlags=CacheFlags(ccall(:jl_cache_flags, UInt8, ()), ccall(:jl_image_coverage_config, UInt8, ()), current_coverage_path());
+CacheFlags(f::Int) = CacheFlags(UInt16(f))
+function CacheFlags(cf::CacheFlags=CacheFlags(ccall(:jl_cache_flags, UInt16, ()), ccall(:jl_image_coverage_config, UInt8, ()), current_coverage_path(), get(ENV, "JULIA_LLVM_ARGS", ""));
             use_pkgimages::Union{Nothing,Bool}=nothing,
             debug_level::Union{Nothing,Int}=nothing,
             check_bounds::Union{Nothing,Int}=nothing,
             inline::Union{Nothing,Bool}=nothing,
             opt_level::Union{Nothing,Int}=nothing,
+            ieee_math::Union{Nothing,Bool}=nothing,
             coverage::Union{Nothing,Int}=nothing,
-            coverage_path::Union{Nothing,String}=cf.coverage_path
+            coverage_path::Union{Nothing,String}=cf.coverage_path,
+            llvm_args::String=cf.llvm_args
         )
     coverage = coverage === nothing ? cf.coverage : coverage
     return CacheFlags(
@@ -2109,12 +2200,14 @@ function CacheFlags(cf::CacheFlags=CacheFlags(ccall(:jl_cache_flags, UInt8, ()),
         check_bounds === nothing ? cf.check_bounds : check_bounds,
         inline === nothing ? cf.inline : inline,
         opt_level === nothing ? cf.opt_level : opt_level,
+        ieee_math === nothing ? cf.ieee_math : ieee_math,
         coverage,
-        coverage == 0 ? nothing : coverage_path
+        coverage == 0 ? nothing : coverage_path,
+        llvm_args
     )
 end
-CacheFlags(f::UInt8, coverage::Integer, coverage_path::Union{Nothing,String}) =
-    CacheFlags(CacheFlags(f, coverage); coverage_path)
+CacheFlags(f::UInt16, coverage::Integer, coverage_path::Union{Nothing,String}, llvm_args::String) =
+    CacheFlags(CacheFlags(f, coverage); coverage_path, llvm_args)
 
 # The tracked paths if this process collects `@path` coverage with instrumented images.
 function current_coverage_path()
@@ -2123,16 +2216,23 @@ function current_coverage_path()
     return unsafe_string(opts.tracked_path)
 end
 # reflecting jloptions.c defaults
-const DefaultCacheFlags = CacheFlags(use_pkgimages=true, debug_level=isdebugbuild() ? 2 : 1, check_bounds=0, inline=true, opt_level=2, coverage=0)
+const DefaultCacheFlags = CacheFlags(use_pkgimages=true, debug_level=isdebugbuild() ? 2 : 1, check_bounds=0, inline=true, opt_level=2, ieee_math=false, coverage=0, llvm_args="")
 
-function _cacheflag_to_uint8(cf::CacheFlags)::UInt8
-    f = UInt8(0)
+function _cacheflag_to_uint16(cf::CacheFlags)::UInt16
+    f = UInt16(0)
     f |= cf.use_pkgimages << 0
     f |= cf.debug_level << 1
     f |= cf.check_bounds << 3
     f |= cf.inline << 5
     f |= cf.opt_level << 6
+    f |= cf.ieee_math << 8
     return f
+end
+
+# Read the flags that `jl_write_header_for_incremental` puts at the start of the header.
+function read_cache_flags(f::IO)
+    cf = CacheFlags(read(f, UInt16), read(f, UInt8))
+    return CacheFlags(cf; llvm_args=String(read(f, read(f, Int32))))
 end
 
 function translate_cache_flags(cacheflags::CacheFlags, defaultflags::CacheFlags)
@@ -2142,6 +2242,7 @@ function translate_cache_flags(cacheflags::CacheFlags, defaultflags::CacheFlags)
     cacheflags.check_bounds     != defaultflags.check_bounds    && push!(opts, ("--check-bounds=auto", "--check-bounds=yes", "--check-bounds=no")[cacheflags.check_bounds + 1])
     cacheflags.inline           != defaultflags.inline          && push!(opts, cacheflags.inline ? "--inline=yes" : "--inline=no")
     cacheflags.opt_level        != defaultflags.opt_level       && push!(opts, "-O$(cacheflags.opt_level)")
+    cacheflags.ieee_math        != defaultflags.ieee_math       && push!(opts, cacheflags.ieee_math ? "--math-mode=ieee" : "--math-mode=user")
     (cacheflags.coverage != defaultflags.coverage ||
      cacheflags.coverage_path != defaultflags.coverage_path) && append!(opts, coverage_cache_options(cacheflags))
     return opts
@@ -2160,6 +2261,13 @@ end
 function match_cache_coverage(requested::CacheFlags, actual::CacheFlags)
     return @ccall(jl_match_cache_coverage(UInt8(requested.coverage)::UInt8, UInt8(actual.coverage)::UInt8)::Cint) != 0
 end
+
+# An image compiled with options from `JULIA_LLVM_ARGS` only serves processes with the same
+# options, as they can change the code. An image compiled without options serves all processes:
+# the variable is mostly set for debugging, and that should not compile every package again,
+# including the standard libraries.
+match_cache_llvm_args(requested::CacheFlags, actual::CacheFlags) =
+    isempty(actual.llvm_args) || actual.llvm_args == requested.llvm_args
 
 # Path coverage can use a plain cache whose own sources, dependencies (pinned by build
 # id and checked the same way), and system image sources are all untracked. Source
@@ -2230,12 +2338,18 @@ function show(io::IO, cf::CacheFlags)
     print(io, cf.inline)
     print(io, ", opt_level=")
     print(io, cf.opt_level)
+    print(io, ", ieee_math=")
+    print(io, cf.ieee_math)
     print(io, ", coverage=")
     print(io, cf.coverage)
     # explicit, as evaluating the output would otherwise take the current process's path
     if cf.coverage != 0
         print(io, ", coverage_path=")
         show(io, cf.coverage_path)
+    end
+    if !isempty(cf.llvm_args)
+        print(io, ", llvm_args=")
+        show(io, cf.llvm_args)
     end
     print(io, ")")
 end
@@ -2254,12 +2368,16 @@ function Base.parse(::Type{CacheFlags}, s::AbstractString)
     check_bounds = get(params, :check_bounds, nothing)
     inline = get(params, :inline, nothing)
     opt_level = get(params, :opt_level, nothing)
+    ieee_math = get(params, :ieee_math, nothing)
     coverage = get(params, :coverage, nothing)
     # unlike the other flags, a missing path is not taken from the current process
     coverage_path = get(params, :coverage_path, nothing)
     coverage_path === :nothing && (coverage_path = nothing)
     coverage_path isa Union{Nothing,String} || throw(ArgumentError("Malformed CacheFlags string"))
-    return CacheFlags(; use_pkgimages, debug_level, check_bounds, inline, opt_level, coverage, coverage_path)
+    # nor are missing LLVM options
+    llvm_args = get(params, :llvm_args, "")
+    llvm_args isa String || throw(ArgumentError("Malformed CacheFlags string"))
+    return CacheFlags(; use_pkgimages, debug_level, check_bounds, inline, opt_level, ieee_math, coverage, coverage_path, llvm_args)
 end
 
 struct ImageTarget
@@ -2491,8 +2609,7 @@ function parse_cache_buildid(cachepath::String)
     try
         checksum = isvalid_cache_header(f)
         checksum === nothing && throw(ArgumentError("Incompatible header in cache file $cachepath."))
-        read(f, UInt8) # flags
-        read(f, UInt8) # coverage
+        read_cache_flags(f)
         read(f, UInt8) # syntax_version
         n = read(f, Int32)
         n == 0 && error("no module defined in $cachepath")
@@ -2505,10 +2622,22 @@ function parse_cache_buildid(cachepath::String)
     end
 end
 
+# loading a cache file failed, because it was made for another build of `pkg` than the loaded one
+struct OtherBuildLoaded <: Exception
+    pkg::PkgId
+end
+showerror(io::IO, e::OtherBuildLoaded) = print(io, "Another build of $(repr(MIME"text/plain"(), e.pkg)) is loaded.")
+
 # search for a precompile cache file to load, after some various checks
 function _tryrequire_from_serialized(modkey::PkgId, build_id::UInt128)
     assert_havelock(require_lock)
     loaded = start_loading(modkey, build_id, false)
+    # another task may have loaded another build, also while this one waited for it or for another dependency
+    root = maybe_root_module(modkey)
+    if root isa Module && module_build_id(root) !== build_id
+        loaded === nothing && end_loading(modkey, nothing)
+        return OtherBuildLoaded(modkey)
+    end
     if loaded === nothing
         try
             modspec = locate_package_load_spec(modkey)
@@ -2580,7 +2709,8 @@ end
 
 # returns `nothing` if require found a precompile cache for this sourcepath, but couldn't load it or it was stale
 # returns the set of modules restored if the cache load succeeded
-@constprop :none function _require_search_from_serialized(pkg::PkgId, sourcespec::PkgLoadSpec, build_id::UInt128, stalecheck::Bool; @nospecialize(reasons::Union{Dict{Symbol,Int},Nothing}=nothing), DEPOT_PATH::typeof(DEPOT_PATH)=DEPOT_PATH)
+# if `env` is given, dependencies are looked up only there, and not in the load path
+@constprop :none function _require_search_from_serialized(pkg::PkgId, sourcespec::PkgLoadSpec, build_id::UInt128, stalecheck::Bool; @nospecialize(reasons::Union{Dict{Symbol,Int},Nothing}=nothing), DEPOT_PATH::typeof(DEPOT_PATH)=DEPOT_PATH, env::Union{Nothing,String}=nothing)
     assert_havelock(require_lock)
     newdeps = PkgId[]
     try_build_ids = UInt128[build_id]
@@ -2607,7 +2737,7 @@ end
             tried += 1
             trusted = path_to_try === pre
             # Checksums read the whole file, so check them after the deps.
-            staledeps = stale_cachefile(pkg, build_id, sourcespec, path_to_try; reasons,
+            staledeps = stale_cachefile(pkg, build_id, sourcespec, path_to_try; reasons, env,
                                         stalecheck = stalecheck && !trusted, verify_checksums = false, check_prefs = !trusted)
             if staledeps === true
                 continue
@@ -2659,7 +2789,7 @@ end
                     privatedep = maybe_loaded_precompile(modkey, modbuild_id)
                     for modpath_to_try in modpaths
                         modtrusted = modpath_to_try === mpre
-                        modstaledeps = stale_cachefile(modkey, modbuild_id, modspec, modpath_to_try;
+                        modstaledeps = stale_cachefile(modkey, modbuild_id, modspec, modpath_to_try; env,
                                                        stalecheck = stalecheck && !modtrusted, verify_checksums = !modtrusted && privatedep === nothing, split_checksums = false,
                                                        check_prefs = !modtrusted)
                         if modstaledeps === true
@@ -2691,7 +2821,10 @@ end
                     dep = staledeps[i]
                     dep isa Module && continue
                     modspec, modkey, modbuild_id, modcachepath, modstaledeps, modocachepath = dep::Tuple{PkgLoadSpec, PkgId, UInt128, String, Vector{Any}, Union{Nothing, String}}
-                    set_pkgorigin_version_path(modkey, modspec.path)
+                    # if another copy is loaded publicly, `pathof` must keep describing that one
+                    if env === nothing || maybe_root_module(modkey) === nothing
+                        set_pkgorigin_version_path(modkey, modspec.path, env)
+                    end
                     dep = _include_from_serialized(modkey, modcachepath, modocachepath, modstaledeps; register = stalecheck)
                     if !isa(dep, Module)
                         @debug "Rejecting cache file $path_to_try because required dependency $modkey failed to load from cache file for $modcachepath." exception=dep
@@ -2722,8 +2855,10 @@ end
                     end_loading(modkey, nothing)
                 end
                 for modkey in newdeps
+                    # a private copy gets its extension triggers once it is loaded publicly
+                    stalecheck || continue
                     insert_extension_triggers(modkey)
-                    stalecheck && run_package_callbacks(modkey)
+                    run_package_callbacks(modkey)
                 end
                 empty!(newdeps)
             end
@@ -2837,6 +2972,7 @@ end
 const package_callbacks = Any[]
 # to notify downstream consumers that a file has been included into a particular module
 # Callbacks take the form (mod::Module, filename::String) -> nothing
+# For a file that is evaluated in a module from `new_toplevel_module`, `mod` is `__toplevel__` instead.
 # WARNING: This is an experimental feature and might change later, without deprecation.
 const include_callbacks = Any[]
 
@@ -2848,6 +2984,7 @@ struct PreresolvedPkg
     cachefile::Union{Nothing,String} # validated by the driver
     build_id::UInt128 # nonzero if the parent has `pkg` loaded, and then no other build may be loaded
     exts::Union{Nothing,Vector{Pair{String,Vector{PkgId}}}} # extension => triggers; `nothing` if unknown
+    unprecompilable::Bool # the parent found that `pkg` cannot be precompiled, as with `__precompile__(false)`
 end
 
 # Lookups try this table first, and anything it lacks takes the normal path.
@@ -2860,7 +2997,9 @@ struct PreresolvedTable
     specs::Dict{PkgId,PkgLoadSpec}
     cachefiles::Dict{PkgId,String}
     exts::Dict{PkgId,Vector{Pair{String,Vector{PkgId}}}}
-    pinned::Vector{Pair{PkgId,UInt128}} # holds whatever the load path is
+    # these two hold whatever the load path is
+    pinned::Vector{Pair{PkgId,UInt128}}
+    unprecompilable::Set{PkgId}
 end
 
 function PreresolvedTable(entries::Vector{PreresolvedPkg})
@@ -2869,6 +3008,7 @@ function PreresolvedTable(entries::Vector{PreresolvedPkg})
     cachefiles = Dict{PkgId,String}()
     exts = Dict{PkgId,Vector{Pair{String,Vector{PkgId}}}}()
     pinned = Pair{PkgId,UInt128}[]
+    unprecompilable = Set{PkgId}()
     for e in entries
         for dep in e.deps
             names[(e.pkg, dep.name)] = dep
@@ -2877,8 +3017,9 @@ function PreresolvedTable(entries::Vector{PreresolvedPkg})
         e.cachefile === nothing || (cachefiles[e.pkg] = e.cachefile)
         e.exts === nothing || (exts[e.pkg] = e.exts)
         e.build_id == 0 || push!(pinned, e.pkg => e.build_id)
+        e.unprecompilable && push!(unprecompilable, e.pkg)
     end
-    return PreresolvedTable(entries, copy(LOAD_PATH), copy(DEPOT_PATH), names, specs, cachefiles, exts, pinned)
+    return PreresolvedTable(entries, copy(LOAD_PATH), copy(DEPOT_PATH), names, specs, cachefiles, exts, pinned, unprecompilable)
 end
 
 const PRERESOLVED = Ref{Union{Nothing,PreresolvedTable}}(nothing) # protected by require_lock
@@ -2899,13 +3040,18 @@ function pinned_builds()
     return table === nothing ? NO_PINNED_BUILDS : table.pinned
 end
 
+function known_unprecompilable(pkg::PkgId)
+    table = PRERESOLVED[]
+    return table !== nothing && pkg in table.unprecompilable
+end
+
 # What a precompile process started from here inherits.
 function preresolved_entries()
     @lock require_lock begin
         table = PRERESOLVED[]
         table === nothing && return PreresolvedPkg[]
         preresolved_table() === nothing || return table.entries
-        return PreresolvedPkg[PreresolvedPkg(pkg, PkgId[], nothing, nothing, build_id, nothing) for (pkg, build_id) in table.pinned]
+        return PreresolvedPkg[PreresolvedPkg(pkg, PkgId[], nothing, nothing, build_id, nothing, false) for (pkg, build_id) in table.pinned]
     end
 end
 
@@ -2917,10 +3063,10 @@ function pin_loaded_modules(entries::Vector{PreresolvedPkg}, keep_loaded_modules
         pins[pkg] = module_build_id(mod)
     end
     entries = PreresolvedPkg[
-        PreresolvedPkg(e.pkg, e.deps, e.spec, e.cachefile, pop!(pins, e.pkg, keep_loaded_modules ? e.build_id : UInt128(0)), e.exts)
+        PreresolvedPkg(e.pkg, e.deps, e.spec, e.cachefile, pop!(pins, e.pkg, keep_loaded_modules ? e.build_id : UInt128(0)), e.exts, e.unprecompilable)
         for e in entries]
     for (pkg, build_id) in pins
-        push!(entries, PreresolvedPkg(pkg, PkgId[], nothing, nothing, build_id, nothing))
+        push!(entries, PreresolvedPkg(pkg, PkgId[], nothing, nothing, build_id, nothing, false))
     end
     return entries
 end
@@ -2944,10 +3090,24 @@ function _include_dependency!(dep_list::Vector{Any}, track_dependencies::Bool,
         path = normpath(joinpath(dirname(prev), _path))
     end
     if !track_dependencies[]
-        if !path_may_be_dir && !isfile(path)
-            throw(SystemError("opening file $(repr(path))", Libc.ENOENT))
-        elseif path_may_be_dir && !Filesystem.isreadable(path)
-            throw(SystemError("opening file or folder $(repr(path))", Libc.ENOENT))
+        if !path_may_be_dir
+            # Do not require a regular file: code can also come from a pipe or a device.
+            st = stat(path)
+            if !ispath(st)
+                throw(SystemError("opening file $(repr(path))", Libc.ENOENT))
+            elseif isdir(st)
+                throw(SystemError("opening file $(repr(path))", Libc.EISDIR))
+            end
+        else
+            # the check of `Filesystem.isreadable`, which does not tell why it fails
+            R_OK = 0x04
+            err = ccall(:jl_fs_access, Cint, (Cstring, Cint), path, R_OK)
+            if err != 0
+                # libuv's error codes are `-errno`, except on Windows
+                errnum = !Sys.iswindows() ? -err :
+                         err in (UV_EACCES, UV_EPERM) ? Libc.EACCES : Libc.ENOENT
+                throw(SystemError("opening file or folder $(repr(path))", errnum))
+            end
         end
     else
         @lock require_lock begin
@@ -3120,7 +3280,7 @@ function check_for_hint(into, mod)
 end
 
 function __require(into::Module, mod::Symbol)
-    if into === __toplevel__ && generating_output(#=incremental=#true)
+    if is_toplevel_module(into) && generating_output(#=incremental=#true)
         error("`using/import $mod` outside of a Module detected. Importing a package outside of a module \
          is not allowed during package precompilation.")
     end
@@ -3138,23 +3298,36 @@ function __require(into::Module, mod::Symbol)
         end
         return _require_prelocked(uuidkey)
     end
+    outer = LOADING_CACHE[] # a package that is loaded from source runs its `using` in the task that loads it
     LOADING_CACHE[] = LoadingCache()
     try
         uuidkey_env = identify_package_env(into, String(mod))
         # Core.println("require($(PkgId(into)), $mod) -> $uuidkey_env")
         if uuidkey_env === nothing
             where = PkgId(into)
+            pkg = package_of_toplevel_module(where)
+            if pkg != where
+                if identify_package_env(pkg, String(mod)) !== nothing
+                    throw(ArgumentError("""
+                    Cannot load (`using/import`) module $mod into module $into
+                    because package `$(pkg.name)` is expected to load its dependencies in the module `$(pkg.name)`:
+                    check for typos in package module name"""))
+                end
+                where = pkg
+            end
             if where.uuid === nothing
                 hint, dots = invokelatest(check_for_hint, into, mod)
                 hint_message = hint ? ", maybe you meant `import/using $(dots)$(mod)`" : ""
+                misnamed = misnamed_entry_point_message(PkgId(String(mod)))
+                misnamed_message = misnamed === nothing ? "" : "\n- $misnamed"
                 install_message = if mod != :Pkg
-                    start_sentence = hint ? "Otherwise, run" : "Run"
+                    start_sentence = hint || misnamed !== nothing ? "Otherwise, run" : "Run"
                     "\n- $start_sentence `import Pkg; Pkg.add($(repr(String(mod))))` to install the $mod package."
                 else  # for some reason Pkg itself isn't availability so do not tell them to use Pkg to install it.
                     ""
                 end
 
-                throw(ArgumentError("Package $mod not found in current path$hint_message.$install_message"))
+                throw(ArgumentError("Package $mod not found in current path$hint_message.$misnamed_message$install_message"))
             else
                 manifest_warnings = collect_manifest_warnings()
                 throw(ArgumentError("""
@@ -3175,9 +3348,21 @@ function __require(into::Module, mod::Symbol)
         end
         return _require_prelocked(uuidkey, env)
     finally
-        LOADING_CACHE[] = nothing
+        LOADING_CACHE[] = outer
     end
     end
+end
+
+# While a package is loaded, all modules that its code defines at top level get the UUID of the
+# package, whatever their names are. Return the package that is being loaded if `where` identifies
+# such a module, and otherwise `where`.
+function package_of_toplevel_module(where::PkgId)
+    assert_havelock(require_lock)
+    (where.uuid === nothing || haskey(package_locks, where)) && return where
+    for pkg in keys(package_locks)
+        pkg.uuid === where.uuid && return pkg
+    end
+    return where
 end
 
 function find_unsuitable_manifests_versions()
@@ -3242,7 +3427,11 @@ function require(uuidkey::PkgId)
 end
 function __require(uuidkey::PkgId)
     @lock require_lock begin
-    set_cache = loading_cache() === nothing
+    # Keep the cache of an outer `require` of this task, which uses it after this one. But replace the
+    # cache of another task, which can end while `__require_prelocked` waits. After the wait, the cache
+    # is put back, and no task would remove it.
+    cache = LOADING_CACHE[]
+    set_cache = SESSION_LOADING_CACHE[] === nothing && (cache === nothing || cache.task !== current_task())
     set_cache && (LOADING_CACHE[] = LoadingCache())
     try
         return _require_prelocked(uuidkey)
@@ -3321,7 +3510,7 @@ function module_build_id(m::Module)
 end
 
 @constprop :none function register_root_module(m::Module)
-    # n.b. This is called from C after creating a new module in `Base.__toplevel__`,
+    # n.b. This is called from C after creating a new module in a `__toplevel__` module,
     # instead of adding them to the binding table there.
     @lock require_lock begin
     key = PkgId(m, String(nameof(m)))
@@ -3353,7 +3542,7 @@ register_root_module(Core)
 register_root_module(Base)
 register_root_module(Main)
 
-# This is used as the current module when loading top-level modules.
+# This is used as the current module when precompiling a package.
 # It has the special behavior that modules evaluated in it get added
 # to the loaded_modules table instead of getting bindings.
 baremodule __toplevel__
@@ -3362,6 +3551,22 @@ using Base
 # Used for version checking of precompiled cache files only
 global _internal_syntax_version::UInt8 = 0
 end
+
+# Create the module that is used instead of `__toplevel__` when loading `pkg` from source, with the
+# same special behavior. A root module gets its UUID and edition from the module in which it is
+# evaluated, so loads that overlap need one each. The runtime recognizes these modules by their
+# name and parent, see `jl_is__toplevel__mod`.
+function new_toplevel_module(pkg::PkgId, edition::Tuple{Int, Int})
+    m = ccall(:jl_new_module, Ref{Module}, (Any, Any), :__toplevel__, Base)
+    Core._using(m, Base)
+    uuid = pkg.uuid
+    if uuid !== nothing
+        ccall(:jl_set_module_uuid, Cvoid, (Any, NTuple{2, UInt64}), m, convert(NTuple{2, UInt64}, uuid))
+    end
+    Core.set_edition(m, edition)
+    return m
+end
+is_toplevel_module(m::Module) = nameof(m) === :__toplevel__ && parentmodule(m) === Base
 
 # get a top-level Module from the given key
 # this is similar to `require`, but worse in almost every possible way
@@ -3389,7 +3594,8 @@ function unreference_module(key::PkgId)
 end
 
 # whoever takes the package_locks[pkg] must call this function immediately
-function set_pkgorigin_version_path(pkg::PkgId, path::String)
+# give `env` if `path` was found there, and not through the load path
+function set_pkgorigin_version_path(pkg::PkgId, path::String, env::Union{Nothing,String}=nothing)
     assert_havelock(require_lock)
     pkgorigin = get!(PkgOrigin, pkgorigins, pkg)
     # Pkg needs access to the version of packages in the sysimage.
@@ -3397,11 +3603,98 @@ function set_pkgorigin_version_path(pkg::PkgId, path::String)
         pkgorigin.version = get_pkgversion_from_path(joinpath(dirname(path), ".."))
     end
     pkgorigin.path = path
-    pkgorigin.revision = get_pkgrevision_from_env(pkg, path)
+    pkgorigin.revision = env === nothing ? get_pkgrevision_from_env(pkg, path) : nothing
     nothing
 end
 
 disable_parallel_precompile::Bool = false
+
+# If there is no file `path`, find one next to it whose name differs only in case
+function find_file_with_other_case(path::String)::Union{Nothing,String}
+    dir, name = splitdir(path)
+    files = try
+        readdir(dir)
+    catch err
+        err isa IOError || rethrow()
+        return nothing
+    end
+    name in files && return nothing
+    for file in files
+        # `lowercase` throws if the name is not valid
+        isvalid(file) && isvalid(name) && lowercase(file) == lowercase(name) || continue
+        file = joinpath(dir, file)
+        isaccessiblefile(file) && return file
+    end
+    return nothing
+end
+
+# Look for a misnamed file where `entry_point_and_project_file` looks for the entry point of `pkg`
+function find_misnamed_implicit_entry_point(dir::String, pkg::PkgId)::Union{Nothing,String}
+    name = "$(pkg.name).jl"
+    for pkgdir in (joinpath(dir, pkg.name), joinpath(dir, name))
+        file = find_file_with_other_case(joinpath(pkgdir, "src", name))
+        file === nothing && continue
+        project_file = locate_project_file(pkgdir)
+        proj = project_file isa String ? project_file_name_uuid(project_file, pkg.name) : PkgId(pkg.name)
+        # a `pkg` without UUID stands for any package of that name
+        proj.name == pkg.name && (pkg.uuid === nothing || proj.uuid == pkg.uuid) && return file
+    end
+    # a file without a project has no UUID
+    return pkg.uuid === nothing ? find_file_with_other_case(joinpath(dir, name)) : nothing
+end
+
+# If `pkg` cannot be located because the name of its entry-point file has the wrong case, such as
+# `src/foo.jl` for the package `Foo`, return a message that says so. `stopenv` is as in `locate_package_env`.
+function misnamed_entry_point_message(pkg::PkgId, stopenv::Union{String, Nothing}=nothing)::Union{Nothing,String}
+    for env in load_path()
+        spec = pkg.uuid === nothing ? nothing : manifest_uuid_load_spec(env, pkg)
+        spec === missing && break
+        name = "$(pkg.name).jl"
+        file = nothing
+        if spec !== nothing
+            name = basename(spec.path)
+            file = find_file_with_other_case(spec.path)
+        elseif env_project_file(env) === true
+            file = find_misnamed_implicit_entry_point(env, pkg)
+        end
+        if file !== nothing
+            return "The file $(repr(file)) was ignored, because its name differs in case from $(repr(name))."
+        end
+        (spec !== nothing || env == stopenv) && break
+    end
+    return nothing
+end
+
+# The error message for when `locate_package_load_spec(pkg, stopenv)` finds nothing.
+# `parent` is the package that `pkg` is an extension of, if it is one.
+function package_not_found_message(pkg::PkgId, stopenv::Union{String, Nothing}, parent::Union{PkgId, Nothing})
+    pkgstr = repr(MIME"text/plain"(), pkg)
+    what = parent === nothing ? "Package $pkgstr" : "Extension $pkgstr of $(parent.name)"
+    misnamed = @lock require_lock misnamed_entry_point_message(pkg, stopenv)
+    misnamed === nothing || return """
+        $what is required but its entry-point file was not found:
+         - $misnamed
+        """
+    specenv = @lock require_lock locate_package_env(pkg, stopenv, false)
+    if specenv === nothing
+        env_hint = @lock require_lock uninstantiated_env_hint(pkg, stopenv)
+        return """
+            Package $pkgstr is required but does not seem to be installed:
+             - Run `Pkg.instantiate()`$env_hint to install all recorded dependencies.
+            """
+    end
+    # An environment says where the file should be, and `Pkg.instantiate()` would not add it.
+    path = specenv[1].path
+    paths = String[path]
+    if parent !== nothing
+        # `find_ext_path` looks in two places. If `path` exists, its name differs in case, and is all that matters.
+        isaccessiblefile(path) || push!(paths, joinpath(dirname(path), pkg.name, pkg.name * ".jl"))
+    end
+    return """
+        $what is required but its source file was not found. Searched for (upper and lower case matter):
+         - $(join(paths, "\n - "))
+        """
+end
 
 # Returns `nothing` or the new(ish) module
 function __require_prelocked(pkg::PkgId, env)
@@ -3410,10 +3703,11 @@ function __require_prelocked(pkg::PkgId, env)
     # perform the search operation to select the module file require intends to load
     spec = locate_package_load_spec(pkg, env)
     if spec === nothing
-        throw(ArgumentError("""
-            Package $(repr(MIME"text/plain"(), pkg)) is required but does not seem to be installed:
-             - Run `Pkg.instantiate()` to install all recorded dependencies.
-            """))
+        # `let`, because a closure below has a variable `triggers` of its own
+        parent = let triggers = get(EXT_PRIMED, pkg, nothing)
+            triggers === nothing ? nothing : triggers[1]
+        end
+        throw(ArgumentError(package_not_found_message(pkg, env, parent)))
     end
     path = spec.path
     set_pkgorigin_version_path(pkg, path)
@@ -3448,6 +3742,9 @@ function __require_prelocked(pkg::PkgId, env)
     end
 
     if JLOptions().use_compiled_modules == 3
+        # What loads a package that cannot be precompiled cannot be precompiled either. That is
+        # not a failure: the session that wants it loads it from source.
+        known_unprecompilable(pkg) && throw(PrecompilableError())
         error("Precompiled image $pkg not available with flags $(CacheFlags())$(list_reasons(reasons; full=true))")
     end
 
@@ -3455,7 +3752,20 @@ function __require_prelocked(pkg::PkgId, env)
         if !generating_output(#=incremental=#false)
             # If a background precompile task is working on this package,
             # temporarily monitor it until done, then retry from cache.
-            if Precompilation.wait_for_pending_package(pkg)
+            if Precompilation.is_package_pending(pkg)
+                # Temporarily _unlock_, as the background task needs the lock to finish. It may have
+                # been started in another environment, so don't leave it the cache for this one.
+                cache = LOADING_CACHE[]
+                LOADING_CACHE[] = nothing
+                unlock(require_lock)
+                try
+                    # the monitor needs a clean line and the terminal in its normal mode
+                    undo_early_prompt()
+                    Precompilation.wait_for_pending_package(pkg)
+                finally
+                    lock(require_lock; cancel=nothing)
+                    LOADING_CACHE[] = cache
+                end
                 @goto load_from_cache
             end
             # spawn off a new incremental pre-compile task for recursive `require` calls
@@ -3478,49 +3788,55 @@ function __require_prelocked(pkg::PkgId, env)
                             maybe_fetch_cache(pkg, spec.path) && return nothing
                         end
                         if !generating_output() && !parallel_precompile_attempted[] && !disable_parallel_precompile && @isdefined(Precompilation)
-                            parallel_precompile_attempted[] = true
-                            # the precompile driver explains the actionable reasons to the user;
-                            # this is the full record for `JULIA_DEBUG=loading`
-                            @debug "Precompiling $(pkg_log_name(pkg))$(list_reasons(reasons; full=true))"
-                            # Note that we use @invokelatest here to avoid world
-                            # age issues when printing, see:
-                            # https://github.com/JuliaLang/julia/issues/60223
-                            precompiled = @invokelatest Precompilation.precompilepkgs([pkg]; _from_loading=true, ignore_loaded=false,
-                                                                                         _reasons=reasons)
-                            # precompiled returns either nothing, indicating it needs serial precompile,
-                            # or the entry(ies) that it found would be best to load (possibly because it just created it)
-                            # or an empty set of entries (indicating the precompile should be skipped)
-                            if precompiled !== nothing
-                                isempty(precompiled) && return PrecompilableError() # oops, Precompilation forgot to report what this might actually be
-                                local cachefile = precompiled[1]::String
-                                local ocachefile = nothing
-                                if JLOptions().use_pkgimages == 1
-                                    ocachefile = ocachefile_from_cachefile(cachefile)
-                                end
-                                return cachefile, ocachefile
-                            end
+                            return missing # call the driver below, when the lock file is released
                         end
-                        triggers = get(EXT_PRIMED, pkg, nothing)
-                        loadable_exts = nothing
-                        if triggers !== nothing # extension
-                            loadable_exts = PkgId[]
-                            for (ext′, triggers′) in EXT_PRIMED
-                                if triggers′ ⊊ triggers
-                                    push!(loadable_exts, ext′)
-                                end
-                            end
-                        end
+                        loadable_exts = loadable_extensions_for(pkg)
                         # no precompile session will report this build, so announce it here
                         local verbosity = isinteractive() ? CoreLogging.Info : CoreLogging.Debug
                         @logmsg verbosity "Precompiling $(pkg_log_name(pkg))$(list_reasons(reasons))"
                         return compilecache(pkg, spec; loadable_exts)
                     finally
-                        lock(require_lock)
+                        lock(require_lock; cancel=nothing)
                     end
                 end
             end
+            if ismissing(loaded)
+                parallel_precompile_attempted[] = true
+                # the precompile driver explains the actionable reasons to the user;
+                # this is the full record for `JULIA_DEBUG=loading`
+                @debug "Precompiling $(pkg_log_name(pkg))$(list_reasons(reasons; full=true))"
+                # This waits for the driver, so it must not hold the lock file of `pkg`: the driver takes
+                # it to compile `pkg`. The driver may also have a job for another task, which waits for a
+                # process that needs this lock file.
+                unlock(require_lock)
+                loaded = try
+                    # Note that we use @invokelatest here to avoid world
+                    # age issues when printing, see:
+                    # https://github.com/JuliaLang/julia/issues/60223
+                    precompiled = @invokelatest Precompilation.precompilepkgs([pkg]; _from_loading=true, ignore_loaded=false,
+                                                                                 _reasons=reasons)
+                    # precompiled returns either nothing, indicating that the cache should be searched
+                    # again, and that it needs serial precompile if that doesn't find a usable file,
+                    # or the entry(ies) that it found would be best to load (possibly because it just created it)
+                    # or an empty set of entries (indicating the precompile should be skipped)
+                    if precompiled === nothing
+                        nothing
+                    elseif isempty(precompiled)
+                        PrecompilableError() # oops, Precompilation forgot to report what this might actually be
+                    else
+                        local cachefile = precompiled[1]::String
+                        local ocachefile = nothing
+                        if JLOptions().use_pkgimages == 1
+                            ocachefile = ocachefile_from_cachefile(cachefile)
+                        end
+                        (cachefile, ocachefile)
+                    end
+                finally
+                    lock(require_lock; cancel=nothing)
+                end
+            end
             loaded isa Module && return loaded
-            if isnothing(loaded) # maybe_cachefile_lock returns nothing if it had to wait for another process
+            if isnothing(loaded) # there may be a usable cache file now
                 @goto load_from_cache # the new cachefile will have the newest mtime so will come first in the search
             elseif isa(loaded, Exception)
                 if precompilableerror(loaded)
@@ -3532,8 +3848,9 @@ function __require_prelocked(pkg::PkgId, env)
             else
                 cachefile, ocachefile = loaded::Tuple{String, Union{Nothing, String}}
                 loaded = _tryrequire_from_serialized(pkg, cachefile, ocachefile)
-                # another process building the same slot may have replaced this build with its own
-                !isa(loaded, Module) && !isfile(cachefile) && @goto load_from_cache
+                # Another process building the same slot may have replaced this build with its own, or another
+                # task may have loaded another build of a dependency. The search looks for a file that fits.
+                !isa(loaded, Module) && (!isfile(cachefile) || loaded isa OtherBuildLoaded) && @goto load_from_cache
                 if !isa(loaded, Module)
                     @warn "The call to compilecache failed to create a usable precompiled cache file for $(repr(MIME"text/plain"(), pkg))" exception=loaded
                 else
@@ -3549,24 +3866,23 @@ function __require_prelocked(pkg::PkgId, env)
 
     # just load the file normally via include
     # for unknown dependencies
-    uuid = pkg.uuid
-    uuid = (uuid === nothing ? (UInt64(0), UInt64(0)) : convert(NTuple{2, UInt64}, uuid))
-    old_uuid = ccall(:jl_module_uuid, NTuple{2, UInt64}, (Any,), __toplevel__)
-    if uuid !== old_uuid
-        ccall(:jl_set_module_uuid, Cvoid, (Any, NTuple{2, UInt64}), __toplevel__, uuid)
-    end
-    old_toplevel_edition = Core.get_edition(__toplevel__)
-    Core.set_edition(__toplevel__, spec.julia_edition)
+    toplevel = new_toplevel_module(pkg, spec.julia_edition)
+    # While this task evaluates the file, `include_string` replaces `__toplevel__` by `toplevel`. So the
+    # file can use `Base.include(Base.__toplevel__, path)` as it can when the package is precompiled.
+    tls = task_local_storage()
+    old_toplevel = get(tls, :TOPLEVEL_MODULE, nothing) # set by an outer load, if any
+    tls[:TOPLEVEL_MODULE] = toplevel
     unlock(require_lock)
     try
         include(__toplevel__, path)
         loaded = maybe_root_module(pkg)
     finally
-        Core.set_edition(__toplevel__, old_toplevel_edition)
-        lock(require_lock)
-        if uuid !== old_uuid
-            ccall(:jl_set_module_uuid, Cvoid, (Any, NTuple{2, UInt64}), __toplevel__, old_uuid)
+        if old_toplevel === nothing
+            delete!(tls, :TOPLEVEL_MODULE)
+        else
+            tls[:TOPLEVEL_MODULE] = old_toplevel
         end
+        lock(require_lock; cancel=nothing)
     end
     return loaded
 end
@@ -3677,8 +3993,8 @@ function __require_stdlib(package_uuidkey::PkgId, ext::Union{Nothing, String}, f
             else
                 sourcepath = find_ext_path(normpath(joinpath(env, package_uuidkey.name)), ext)
             end
-            set_pkgorigin_version_path(this_uuidkey, sourcepath)
-            newm = _require_search_from_serialized(this_uuidkey, PkgLoadSpec(sourcepath, LATEST_EDITION), UInt128(0), false; DEPOT_PATH=depot_path)
+            set_pkgorigin_version_path(this_uuidkey, sourcepath, env)
+            newm = _require_search_from_serialized(this_uuidkey, PkgLoadSpec(sourcepath, LATEST_EDITION), UInt128(0), false; DEPOT_PATH=depot_path, env)
         end
     finally
         end_loading(this_uuidkey, newm)
@@ -3721,6 +4037,9 @@ actually evaluates `mapexpr(expr)`.  If it is omitted, `mapexpr` defaults to [`i
 """
 function include_string(mapexpr::Function, mod::Module, code::AbstractString,
                         filename::AbstractString="string")
+    if mod === __toplevel__
+        mod = get(task_local_storage(), :TOPLEVEL_MODULE, mod)::Module # see `__require_prelocked`
+    end
     loc = LineNumberNode(1, filename)
     try
         s = Meta.parseall(code; filename, mod, type=Syntax)
@@ -3772,7 +4091,7 @@ end
 Evaluate the contents of the input source file in the global scope of module `m`.
 Every module (except those defined with [`baremodule`](@ref)) has its own
 definition of `include` omitting the `m` argument, which evaluates the file in that module.
-Returns the result of the last evaluated expression of the input file. During including,
+Return the result of the last evaluated expression of the input file. During including,
 a task-local include path is set to the directory containing the file. Nested calls to
 `include` will search relative to that path. This function is typically used to load source
 interactively, or to combine files in packages that are broken into multiple source files.
@@ -3789,11 +4108,13 @@ Base.include # defined in Base.jl
 # Full include() implementation which is used after bootstrap
 function _include(mapexpr::Function, mod::Module, _path::AbstractString)
     @noinline # Workaround for module availability in _simplify_include_frames
-    path, prev = _include_dependency(mod, _path)
+    # tools such as Revise compare with `__toplevel__` to recognize the file of a root module
+    reported_mod = is_toplevel_module(mod) ? __toplevel__ : mod
+    path, prev = _include_dependency(reported_mod, _path)
     # Record a non-identity transform so it survives precompilation and can be re-applied on revision.
-    _record_include_mapexpr!(mod, path, mapexpr)
+    _record_include_mapexpr!(reported_mod, path, mapexpr)
     for callback in include_callbacks # to preserve order, must come before eval in include_string
-        invokelatest(callback, mod, path)
+        invokelatest(callback, reported_mod, path)
     end
     code = read(path, String)
     tls = task_local_storage()
@@ -3966,7 +4287,7 @@ function _preresolved_str(entries::Vector{PreresolvedPkg})
             end
             print(io, "]")
         end
-        print(io, "),\n")
+        print(io, ",", e.unprecompilable, "),\n")
     end
     return "let P = " * _pkg_str(ids) * "\nBase.PreresolvedPkg[\n" * String(take!(io)) * "]\nend"
 end
@@ -4009,7 +4330,9 @@ function create_expr_cache(pkg::PkgId, input::PkgLoadSpec, output::String, outpu
         # remove options that make no difference given the other cache options
         cacheflags = CacheFlags(cacheflags, opt_level=0)
     end
-    opts = translate_cache_flags(cacheflags, CacheFlags()) # julia_cmd is generated for the running system, and must be fixed if running for precompile instead
+    # julia_cmd is generated for the running system, and must be fixed if running for precompile instead
+    # (it does not forward --math-mode)
+    opts = translate_cache_flags(cacheflags, CacheFlags(; ieee_math=false))
     # julia_cmd forwards --code-coverage only for pid-dependent output paths,
     # so request the image's instrumentation explicitly (later options win)
     append!(opts, coverage_cache_options(cacheflags))
@@ -4035,6 +4358,7 @@ function create_expr_cache(pkg::PkgId, input::PkgLoadSpec, output::String, outpu
            $(have_color === nothing ? "--color=auto" : have_color ? "--color=yes" : "--color=no")
            -`
     cmd = addenv(cmd, "OPENBLAS_NUM_THREADS" => 1, "JULIA_NUM_THREADS" => 1,
+                 "JULIA_LLVM_ARGS" => isempty(cacheflags.llvm_args) ? nothing : cacheflags.llvm_args,
                  # don't let the worker outlive us if we get killed
                  "JULIA_EXIT_WITH_PARENT_PID" => Int(getpid()))
     # Only request per-package timing reports when explicitly asked for (e.g. by
@@ -4042,16 +4366,23 @@ function create_expr_cache(pkg::PkgId, input::PkgLoadSpec, output::String, outpu
     report_timing && (cmd = addenv(cmd, "JULIA_PRECOMP_REPORT_TIMING" => 1))
     io = open(pipeline(cmd, stderr = internal_stderr, stdout = internal_stdout),
               "w", stdout)
-    # write data over stdin to avoid the (unlikely) case of exceeding max command line size
-    write(io.in, """
-        empty!(Base.EXT_DORMITORY) # If we have a custom sysimage with `EXT_DORMITORY` prepopulated
-        Base.track_nested_precomp($(_pkg_str(push!(copy(precompilation_stack), pkg))))
-        Base.loadable_extensions = $(_pkg_str(loadable_exts))
-        Base.precompiling_extension = $(loading_extension)
-        Base.include_package_for_output($(_pkg_str(pkg)), $(repr(abspath(input.path))), $(repr(input.julia_edition)), $(repr(depot_path)), $(repr(dl_load_path)),
-            $(repr(load_path)), $(repr(source_path(nothing))), $(_preresolved_str(preresolved)))
-        """)
-    close(io.in)
+    try
+        # write data over stdin to avoid the (unlikely) case of exceeding max command line size
+        write(io.in, """
+            empty!(Base.EXT_DORMITORY) # If we have a custom sysimage with `EXT_DORMITORY` prepopulated
+            Base.track_nested_precomp($(_pkg_str(push!(copy(precompilation_stack), pkg))))
+            Base.loadable_extensions = $(_pkg_str(loadable_exts))
+            Base.precompiling_extension = $(loading_extension)
+            Base.include_package_for_output($(_pkg_str(pkg)), $(repr(abspath(input.path))), $(repr(input.julia_edition)), $(repr(depot_path)), $(repr(dl_load_path)),
+                $(repr(load_path)), $(repr(source_path(nothing))), $(_preresolved_str(preresolved)))
+            """)
+        close(io.in)
+    catch
+        # the caller doesn't get the process, so end it here
+        kill(io, SIGKILL)
+        wait(io, false; cancel=nothing)
+        rethrow()
+    end
     return io
 end
 
@@ -4096,8 +4427,9 @@ function compilecache_path(pkg::PkgId, prefs_blob::String; flags::CacheFlags=Cac
         isempty(environment_id) || (crc = _crc32c(environment_id, crc))
         crc = _crc32c(unsafe_string(JLOptions().image_file), crc)
         crc = _crc32c(unsafe_string(JLOptions().julia_bin), crc)
-        crc = _crc32c(_cacheflag_to_uint8(flags), crc)
+        crc = _crc32c(_cacheflag_to_uint16(flags), crc)
         crc = _crc32c(UInt8(flags.coverage), crc)
+        crc = _crc32c(flags.llvm_args, crc)
 
         cpu_target = get(ENV, "JULIA_CPU_TARGET", nothing)
         if cpu_target === nothing
@@ -4131,11 +4463,19 @@ function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectab
                       keep_loaded_modules::Bool = true; flags::Cmd=``, cacheflags::CacheFlags=CacheFlags(),
                       loadable_exts::Union{Vector{PkgId},Nothing}=nothing, signal_channel::Union{Channel{Int32},Nothing}=nothing,
                       pid_channel::Union{Channel{Int32},Nothing}=nothing, report_timing::Bool=false,
-                      preresolved::Vector{PreresolvedPkg} = preresolved_entries())
+                      preresolved::Vector{PreresolvedPkg} = preresolved_entries(),
+                      # set if other jobs need the older cache files in the slot, possibly during the compilation
+                      keep_old_builds::Threads.Atomic{Bool}=Threads.Atomic{Bool}(false))
 
     @nospecialize internal_stderr internal_stdout
     # decide where to put the resulting cache file
     cachepath = compilecache_dir(pkg)
+    # The name of that file contains a hash of the project. Another one can be activated while the package
+    # is compiled, and `prune_cachefiles` would then delete the files of that one.
+    project = @lock require_lock begin
+        cache = loading_cache()
+        something(cache === nothing ? active_project() : cache.active_project, "")
+    end
 
     # the modules that we want the precompile process to preserve
     preresolved = pin_loaded_modules(preresolved, keep_loaded_modules)
@@ -4169,8 +4509,15 @@ function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectab
 
         # Forward signals from the channel to the subprocess
         if signal_channel !== nothing
+            cancelled = @lock Precompilation.BG begin
+                push!(Precompilation.worker_processes, p)
+                Precompilation.BG.cancel_requested
+            end
+            # the atexit hook may have run before the worker was in the list
+            cancelled && kill(p, SIGKILL)
             let p = p
-                Base.errormonitor(Threads.@spawn :samepool begin
+                # not cancellable, as it ends when the channel is closed below
+                ScopedValues.@with CANCEL_TOKEN => nothing Base.errormonitor(Threads.@spawn :samepool begin
                     for sig in signal_channel
                         process_running(p) || break
                         try
@@ -4187,8 +4534,15 @@ function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectab
         local result
         try
             result = success(p)
+        catch
+            # Nobody needs the result any more, but the worker would go on compiling. Wait until it is
+            # gone, as it could still write to the files that are deleted below.
+            kill(p, SIGKILL)
+            wait(p, false; cancel=nothing)
+            rethrow()
         finally
             if signal_channel !== nothing
+                @lock Precompilation.BG filter!(!=(p), Precompilation.worker_processes)
                 close(signal_channel)
             end
         end
@@ -4198,13 +4552,14 @@ function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectab
             # actually know what the list of compile-time preferences are without compiling)
             header_flags = Ref{UInt32}()
             modules, _, required_modules, _, prefs_blob = parse_cache_header(tmppath, header_flags)
-            slot_cachefile = compilecache_path(pkg, prefs_blob; flags=cacheflags)
+            slot_cachefile = compilecache_path(pkg, prefs_blob; flags=cacheflags, project)
 
             # an image with no native code is not split, and gets no object to link
             has_native = header_flags[] & JI_FLAG_SPLIT != 0
             if has_native
                 # Run linker over tmppath_o
-                Compiler.@zone "PRECOMPILE_LINK" Linking.link_image(tmppath_o, tmppath_so)
+                # (not cancellable, as the linker would go on and write to the deleted file)
+                Compiler.@zone "PRECOMPILE_LINK" ScopedValues.@with CANCEL_TOKEN => nothing Linking.link_image(tmppath_o, tmppath_so)
             end
 
             # append checksum for so to the end of the .ji file:
@@ -4232,11 +4587,12 @@ function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectab
             cachefile = slot_cachefile
             session_only = false
             if pkg.uuid !== nothing
-                # never replace an older build, as another session may use it; the prune below
-                # removes it once no session holds it
+                # never replace an older build, as another session or job may use it; the prune below,
+                # or a later one, removes it
                 cachefile = cachefile_with_build_id(slot_cachefile, last(first(modules)) % UInt64)
                 session_only = built_against_other_sources(required_modules)
-                session_only && keep_session_build_lock(pkg, slot_cachefile, cachefile, lock_cachefile_shared(tmppath))
+                session_only && keep_session_build_lock(pkg, slot_cachefile, cachefile, lock_cachefile_shared(tmppath);
+                                                        keep_old=keep_old_builds[])
             end
             ocachefile = has_native ? ocachefile_from_cachefile(cachefile) : nothing
 
@@ -4257,22 +4613,25 @@ function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectab
                 # so fall back to a new name as for a loaded native image.
                 cachefile = rename_unique_ocachefile(tmppath, cachefile)
             else
-                # this is atomic according to POSIX (not Win32):
-                # but force=true means it will fall back to non atomic
-                # move if the initial rename fails.
-                mv(tmppath, cachefile; force=true)
+                move_cachefile(tmppath, cachefile)
             end
-            pkg.uuid === nothing || prune_cachefiles(pkg, slot_cachefile, cachefile; session_only)
+            pkg.uuid === nothing || prune_cachefiles(pkg, slot_cachefile, cachefile; keep_slot = session_only || keep_old_builds[])
             return cachefile, ocachefile
         end
     finally
         if signal_channel !== nothing
             close(signal_channel)
         end
-        rm(tmppath, force=true)
-        if cache_objects
-            rm(tmppath_o::String, force=true)
-            rm(tmppath_so, force=true)
+        # Windows can refuse to remove a file that another program, such as a virus scanner, has open.
+        # This must not change the result of the build. `mktemp` has registered these files, so what
+        # is left of them is removed at exit.
+        for path in (cache_objects ? (tmppath, tmppath_o::String, tmppath_so) : (tmppath,))
+            try
+                rm(path; force=true)
+            catch e
+                e isa IOError || rethrow()
+                @debug "Could not remove a temporary cache file" path exception=e
+            end
         end
     end
     if p.exitcode == 125
@@ -4282,9 +4641,23 @@ function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectab
     end
 end
 
+# Move a new cache file to its final name. Unlike `mv`, this does not fail if it had to copy the file
+# and cannot remove `tmppath`, as on Windows while another program, such as a virus scanner, has it
+# open: the copy is complete, and the caller removes `tmppath`.
+function move_cachefile(tmppath::String, cachefile::String)
+    try
+        rename(tmppath, cachefile) # atomic on POSIX, but not on Windows
+    catch e
+        e isa IOError || rethrow()
+        e.code == UV_ENOENT && rethrow()
+        cp(tmppath, cachefile; force=true)
+    end
+    return cachefile
+end
+
 function rename_unique_ocachefile(tmppath_so::String, ocachefile_orig::String, ocachefile::String = ocachefile_orig, num = 0)
     try
-        mv(tmppath_so, ocachefile; force=true)
+        move_cachefile(tmppath_so, ocachefile)
     catch e
         e isa IOError || rethrow()
         # If `rm` was called on a dir containing a loaded DLL, we moved it to temp for cleanup
@@ -4375,12 +4748,14 @@ end
 
 # Cache files whose checksums passed in this process; a replaced file gets a new key.
 # Only the precompile driver's freshness scan uses it; loading checks only .ji-only caches.
-const checksums_valid = Set{NTuple{2, NTuple{5, Float64}}}() # protected by require_lock
+const checksums_valid = Set{NTuple{2, NTuple{5, UInt64}}}() # protected by require_lock
 
-file_identity(st::StatStruct) = (Float64(st.device), Float64(st.inode), Float64(st.size), st.mtime, st.ctime)
+# All bits of each number, since a `Float64` can't tell large inode numbers apart
+file_identity(st::StatStruct) = (UInt64(st.device), UInt64(st.inode), UInt64(st.size),
+                                 reinterpret(UInt64, st.mtime), reinterpret(UInt64, st.ctime))
 
 function checksum_key(io::IOStream, ocachefile::Union{Nothing, String})
-    oid = ocachefile === nothing ? ntuple(_ -> 0.0, 5) : file_identity(stat(ocachefile))
+    oid = ocachefile === nothing ? ntuple(_ -> UInt64(0), 5) : file_identity(stat(ocachefile))
     return (file_identity(stat(io)), oid)
 end
 
@@ -4529,7 +4904,7 @@ function read_module_list(f::IO, has_buildid_hi::Bool)
 end
 
 function _parse_cache_header(f::IO, cachefile::AbstractString)
-    flags = CacheFlags(read(f, UInt8), read(f, UInt8))
+    flags = read_cache_flags(f)
     syntax_version = read(f, UInt8)
     modules = read_module_list(f, false)
     totbytes = Int64(read(f, UInt64)) - 8 # total bytes for file dependencies + preferences
@@ -4594,7 +4969,8 @@ function _parse_cache_header(f::IO, cachefile::AbstractString)
     return modules, (includes, srcfiles, requires), required_modules, srctextpos, prefs_blob, clone_targets, flags, syntax_version
 end
 
-function parse_cache_header(f::IO, cachefile::AbstractString)
+# `entry_path` is the package's entry file, if the caller has located it.
+function parse_cache_header(f::IO, cachefile::AbstractString; entry_path::Union{Nothing,String}=nothing)
     modules, (includes, srcfiles, requires), required_modules,
         srctextpos, prefs_blob, clone_targets, flags, syntax_version = _parse_cache_header(f, cachefile)
 
@@ -4620,7 +4996,10 @@ function parse_cache_header(f::IO, cachefile::AbstractString)
     #    regardless of their relative order. Probing a depot stops at its first missing file,
     #    so files of a cache belonging to a later depot (e.g. bundled stdlib caches) do not
     #    pay one miss per file on each depot preceding theirs.
-    # 3. If no depot contains all relocatable paths, we scan the files individually, only to
+    # 3. Several depots may contain all of them, e.g. if a package is developed in two depots.
+    #    If the caller has located the entry file, the depot of that file goes first, since
+    #    stale_cachefile() rejects a cache that resolves to another copy.
+    # 4. If no depot contains all relocatable paths, we scan the files individually, only to
     #    provide logs distinguishing files missing from every depot from files spread over
     #    several. The paths keep their @depot tag and stale_cachefile() will trigger
     #    recompilation.
@@ -4639,7 +5018,18 @@ function parse_cache_header(f::IO, cachefile::AbstractString)
     srcdepot = nothing
     srcstats = Dict{String, StatStruct}() # keyed by @depot path
     if !isempty(relocatable_srcfiles)
-        for depot in DEPOT_PATH
+        depots = DEPOT_PATH
+        if entry_path !== nothing
+            src = includes[1].filename
+            # the paths are usually spelled the same, and `abspath` is slow
+            i = findfirst(depot -> restore_depot_path(src, depot) == entry_path, depots)
+            if i === nothing
+                entry_abspath = abspath(entry_path)
+                i = findfirst(depot -> abspath(restore_depot_path(src, depot)) == entry_abspath, depots)
+            end
+            i === nothing || i == 1 || (depots = pushfirst!(copy(depots), depots[i]))
+        end
+        for depot in depots
             empty!(srcstats)
             found = all(relocatable_srcfiles) do src
                 st = stat(restore_depot_path(src, depot))
@@ -4698,11 +5088,11 @@ function parse_cache_header(f::IO, cachefile::AbstractString)
     return modules, (includes, includes_srcfiles, requires), required_modules, srctextpos, prefs_blob, clone_targets, flags, syntax_version
 end
 
-function parse_cache_header(cachefile::String, flags::Ref{UInt32}=Ref{UInt32}())
+function parse_cache_header(cachefile::String, flags::Ref{UInt32}=Ref{UInt32}(); entry_path::Union{Nothing,String}=nothing)
     io = open(cachefile, "r")
     try
         isvalid_cache_header(io, flags) === nothing && throw(ArgumentError("Incompatible header in cache file $cachefile."))
-        ret = parse_cache_header(io, cachefile)
+        ret = parse_cache_header(io, cachefile; entry_path)
         return ret
     finally
         close(io)
@@ -5018,9 +5408,26 @@ function maybe_cachefile_lock(f, pkg::PkgId, srcpath::String; stale_age=compilec
             else
                 @logmsg verbosity "Waiting for another machine (hostname: $hostname, pid: $pid) to finish precompiling $(repr(MIME"text/plain"(), pkg)). Pidfile: $pidfile"
             end
-            # wait until the lock is available, but don't actually acquire it
-            # returning nothing indicates a process waited for another
-            return @invokelatest mkpidlock_hook(Returns(nothing), pidfile; stale_age)
+            # `require` holds `require_lock` here, SparseArrays doesn't. Release it, since the other
+            # process may in turn wait for a package that this process is precompiling in the
+            # background, which needs the lock. That may be for another environment than the one
+            # that `LOADING_CACHE` describes, so remove the cache meanwhile.
+            havelock = require_lock.locked_by === current_task()
+            if havelock
+                cache = LOADING_CACHE[]
+                LOADING_CACHE[] = nothing
+                unlock(require_lock)
+            end
+            try
+                # wait until the lock is available, but don't actually acquire it
+                # returning nothing indicates a process waited for another
+                return @invokelatest mkpidlock_hook(Returns(nothing), pidfile; stale_age)
+            finally
+                if havelock
+                    lock(require_lock; cancel=nothing)
+                    LOADING_CACHE[] = cache
+                end
+            end
         end
         return cachefile
     else
@@ -5270,7 +5677,8 @@ end
 @constprop :none function stale_cachefile(modkey::PkgId, build_id::UInt128, modspec::PkgLoadSpec, cachefile::String;
                                           ignore_loaded::Bool=false, requested_flags::CacheFlags=CacheFlags(),
                                           reasons::Union{Dict{Symbol,Int},Nothing}=nothing, stalecheck::Bool=true,
-                                          verify_checksums::Bool=true, split_checksums::Bool=true, check_prefs::Bool=true)
+                                          verify_checksums::Bool=true, split_checksums::Bool=true, check_prefs::Bool=true,
+                                          env::Union{Nothing,String}=nothing)
     # n.b.: this function does nearly all of the file validation, not just those checks related to stale, so the name is potentially unclear
     io = try
         open(cachefile, "r")
@@ -5293,23 +5701,24 @@ end
         # is tried first depends on file modification times, so rejecting the wrong
         # one should be cheap.
         header_start = position(io)
-        actual_flags = CacheFlags(read(io, UInt8), read(io, UInt8))
+        actual_flags = read_cache_flags(io)
         coverage_mismatch = !match_cache_coverage(requested_flags, actual_flags)
         current_request = coverage_mismatch && is_current_coverage_request(requested_flags)
-        if @ccall(jl_match_cache_flags(_cacheflag_to_uint8(requested_flags)::UInt8, _cacheflag_to_uint8(actual_flags)::UInt8)::UInt8) == 0 ||
+        if @ccall(jl_match_cache_flags(_cacheflag_to_uint16(requested_flags)::UInt16, _cacheflag_to_uint16(actual_flags)::UInt16)::UInt8) == 0 ||
+           !match_cache_llvm_args(requested_flags, actual_flags) ||
            (coverage_mismatch && !can_use_plain_coverage_cache(requested_flags, actual_flags))
             @debug """
             Rejecting cache file $cachefile for $modkey since the flags are mismatched
-              requested flags: $(requested_flags) [$(_cacheflag_to_uint8(requested_flags))]
-              cache file:      $(actual_flags) [$(_cacheflag_to_uint8(actual_flags))]
+              requested flags: $(requested_flags) [$(_cacheflag_to_uint16(requested_flags))]
+              cache file:      $(actual_flags) [$(_cacheflag_to_uint16(actual_flags))]
             """
             record_reason(reasons, :flags_mismatch)
             return true
         end
         seek(io, header_start)
         # only the source checks below need the include paths resolved against the depots
-        parse_header = stalecheck || coverage_mismatch ? parse_cache_header : _parse_cache_header
-        modules, (includes, _, requires), required_modules, srctextpos, prefs_blob, clone_targets, _, syntax_version = parse_header(io, cachefile)
+        modules, (includes, _, requires), required_modules, srctextpos, prefs_blob, clone_targets, _, syntax_version =
+            stalecheck || coverage_mismatch ? parse_cache_header(io, cachefile; entry_path=modspec.path) : _parse_cache_header(io, cachefile)
         if isempty(modules)
             return true # ignore empty file
         end
@@ -5408,8 +5817,8 @@ end
                     return true # Won't be able to fulfill dependency
                 end
             end
-            spec = locate_package_load_spec(req_key) # TODO: add env and/or skip this when stalecheck is false
-            if spec === nothing
+            spec = env === nothing ? locate_package_load_spec(req_key) : manifest_uuid_load_spec(env, req_key)
+            if !(spec isa PkgLoadSpec)
                 @debug "Rejecting cache file $cachefile because dependency $req_key not found."
                 record_reason(reasons, :dep_missing)
                 return true # Won't be able to fulfill dependency

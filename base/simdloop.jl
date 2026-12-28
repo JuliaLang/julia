@@ -54,7 +54,7 @@ simd_outer_range(r) = 0:0
 @inline simd_index(r, j, i) = (@inbounds ret = r[i+firstindex(r)]; ret)
 
 # Compile Expr x in context of @simd.
-function compile(x, ivdep)
+function compile(x, ivdep, source)
     (isa(x, Expr) && x.head === :for) || throw(SimdError("for loop expected"))
     length(x.args) == 2 || throw(SimdError("1D for loop expected"))
     check_body!(x)
@@ -66,7 +66,7 @@ function compile(x, ivdep)
     # i: Trip index for inner loop
     return quote
         # Evaluate range value once, to enhance type and data flow analysis by optimizers.
-        let r = $(esc(range))
+        let r = $(Expr(:block, source, esc(range)))
             for j in Base.simd_outer_range(r)
                 let n = Base.simd_inner_length(r,j)
                     if zero(n) < n
@@ -101,6 +101,7 @@ By using `@simd`, you are asserting several properties of the loop:
 
 * It is safe to execute iterations in arbitrary or overlapping order, with special consideration for reduction variables.
 * Floating-point operations on reduction variables can be reordered or contracted, possibly causing different results than without `@simd`.
+  This does not happen if Julia is started with `--math-mode=ieee`.
 
 In many cases, Julia is able to automatically vectorize inner for loops without the use of `@simd`.
 Using `@simd` gives the compiler a little extra leeway to make it possible in more situations. In
@@ -125,12 +126,12 @@ either case, your inner loop should have the following properties to allow vecto
 * No iteration ever waits on a previous iteration to make forward progress.
 """
 macro simd(forloop)
-    compile(forloop, nothing)
+    compile(forloop, nothing, __source__)
 end
 
 macro simd(ivdep, forloop)
     if ivdep === :ivdep
-        compile(forloop, Symbol("julia.ivdep"))
+        compile(forloop, Symbol("julia.ivdep"), __source__)
     else
         throw(SimdError("Only ivdep is valid as the first argument to @simd"))
     end

@@ -553,6 +553,22 @@ end
     end
 end
 
+function _typecheck_victim(started::Threads.Atomic{Bool}, x::Base.RefValue{Any})
+    Threads.atomic_xchg!(started, true)
+    Base.@cancel_check
+    return _pure_spin(x[] isa Int ? 0 : 1)
+end
+
+@testset "a type check does not tear down the region" begin
+    if Threads.nthreads(:default) >= 2
+        started = Threads.Atomic{Bool}(false)
+        t, src = cancellable_spawn(() -> _typecheck_victim(started, Ref{Any}(1)))
+        @test timedwait(() -> started[], 30.0) == :ok
+        cancel!(src)
+        @test timedwait(() -> istaskdone(t), 30.0) == :ok
+    end
+end
+
 # An effect-free (hence reset-safe) non-inlined spin that allocates every
 # iteration. Each allocation unpublishes the enclosing region around the
 # allocator (a reset-safe GC entry point) and republishes it afterwards; the
@@ -635,6 +651,22 @@ end
         wait(t; throw=false)
         @test istaskfailed(t)
         @test t.result isa CancellationRequest
+    end
+end
+
+@testset "SIGTERM while a reset point is published" begin
+    # The exit runs finalizers, which asserts that no reset point is published.
+    if !Sys.iswindows()
+        prog = """
+            @noinline function spin(x); while x >= 0; x = (x + 1) & typemax(Int); end; x; end
+            f() = (println("ready"); Base.@cancel_check; spin(0))
+            f()
+            """
+        p = open(pipeline(`$(Base.julia_cmd()) --startup-file=no -t1 -e $prog`; stderr=devnull))
+        @test readline(p) == "ready"
+        kill(p, Base.SIGTERM)
+        wait(p)
+        @test p.termsignal == Base.SIGTERM
     end
 end
 
@@ -906,6 +938,28 @@ end
     wait(t)
 end
 
+@testset "waiter registry: token migration does not wait for a walk" begin
+    # `wait` may be called with a spin lock or the iolock held, so it must not
+    # switch tasks before it parks, even if a walk on the previous source is running
+    src1 = CancellationTokenSource()
+    src2 = CancellationTokenSource()
+    c = Channel{Int}(0)
+    t = @async begin
+        take!(c; cancel=CancellationToken(src1))
+        take!(c; cancel=CancellationToken(src2))
+    end
+    @test timedwait(() -> parked_on(t, src1), 10.0) == :ok
+    Base._lock_walk(src1)
+    put!(c, 1)
+    @test timedwait(() -> parked_on(t, src2), 10.0) == :ok
+    Base._unlock_walk(src1)
+    # a prune collects the registration that was left behind
+    Base._try_prune!(src1)
+    @test isempty(registry_entries(src1))
+    put!(c, 2)
+    wait(t)
+end
+
 @testset "waiter registry: pruning" begin
     # entries of completed tasks are pruned once enough dead registrations
     # accumulate (the dead-count threshold), without any cancellation
@@ -935,6 +989,14 @@ end
         end
     end
     @test length(registry_entries(src2)) < 40
+
+    # the entries of tasks that changed their token several times are pruned, too
+    src3 = CancellationTokenSource()
+    toks = repeat([CancellationToken(CancellationTokenSource()), CancellationToken(src3)], 5)
+    for _ in 1:80
+        wait(@async foreach(tok -> wait(@async(nothing); cancel=tok), toks))
+    end
+    @test length(registry_entries(src3)) < 40
 end
 
 @testset "waiter registry: registration racing cancellation" begin
@@ -1599,7 +1661,8 @@ end
 
 @testset "cancellation of closewrite (shutdown) waits" begin
     p = linked_pipe()
-    try
+    # closewrite refuses a duplex pipe (e.g. on FreeBSD) without waiting
+    isreadable(p.in) ? close(p) : try
         # A blocked write keeps the shutdown request (which queues behind it)
         # from completing; the closewrite wait must still be interruptible.
         big = zeros(UInt8, BIG_WRITE)
@@ -1616,6 +1679,31 @@ end
         cancel!(srcw)
         @test_throws TaskFailedException wait(tw)
     finally
+        close(p)
+    end
+end
+
+@testset "cancellation of closewrite while it flushes" begin
+    p = linked_pipe()
+    try
+        Base.buffer_writes(p.in, 64)
+        # the flush queues behind a blocked write
+        tw, srcw = cancellable(() -> write(p.in, zeros(UInt8, BIG_WRITE)))
+        @test timedwait(() -> parked_on(tw, p.in), 10.0) == :ok
+        write(p.in, "abcd") # lands in the send buffer
+        srcc = CancellationTokenSource()
+        tc = @async closewrite(p.in; cancel=CancellationToken(srcc))
+        @test timedwait(() -> parked_on(tc, p.in), 10.0) == :ok
+        cancel!(srcc)
+        expect_cancelled(tc)
+        # nothing was shut down or lost
+        @test iswritable(p.in)
+        @test bytesavailable(p.in.sendbuf) == 4
+        cancel!(srcw)
+        @test_throws TaskFailedException wait(tw)
+    finally
+        # `close(p.in)` writes the rest of the data first, and nothing reads it
+        close(p.out)
         close(p)
     end
 end
@@ -1967,10 +2055,16 @@ end
     end
     Base.release(sem)
 
-    write(p.in, "hello\nrest")
+    write(p.in, "hello\nagain\nrest")
+    close(p.in)
     with(CANCEL_TOKEN => dead) do
         # readline's inner copyuntil calls run under the shield
         @test readline(p.out; cancel=nothing) == "hello"
+        # a cancelled `copyuntil` leaves the line in the stream
+        out = IOBuffer()
+        @test_throws CancellationRequest copyuntil(IOContext(out), p.out, 0x0a)
+        copyuntil(IOContext(out), p.out, 0x0a; cancel=nothing)
+        @test String(take!(out)) == "again"
         @test read(p.out, 4; cancel=nothing) == b"rest"
     end
     close(p)
@@ -2019,8 +2113,50 @@ end
         cancel!(srcw)
         @test_throws TaskFailedException wait(tw)
     finally
+        close(p.out) # otherwise, closing p.in waits for a reader of these bytes
         close(p)
     end
+end
+
+@testset "cancellation of close while it flushes" begin
+    p = linked_pipe()
+    try
+        Base.buffer_writes(p.in, 2 * BIG_WRITE)
+        write(p.in, zeros(UInt8, BIG_WRITE)) # lands in the send buffer
+        t, src = cancellable(() -> (close(p.in); isopen(p.in)))
+        @test timedwait(() -> parked_on(t, p.in), 10.0) == :ok
+        @test isopen(p.in)
+        # close gives up on the data, but still closes the stream
+        cancel!(src)
+        @test timedwait(() -> istaskdone(t), 10.0) == :ok
+        @test fetch(t) === false
+        @test length(read(p.out)) < BIG_WRITE
+    finally
+        close(p.out)
+        close(p)
+    end
+end
+
+@testset "a cancelled read does not wait for the iolock with `cond` locked" begin
+    # The other order deadlocks with `uv_readcb`, which locks `cond` while the event loop
+    # holds the iolock. The task has to run on another thread than this check.
+    code = """
+    for f in (read, (io; cancel) -> readuntil(io, 'x'; cancel))
+        p = Pipe()
+        Base.link_pipe!(p; reader_supports_async=true, writer_supports_async=true)
+        src = Base.CancellationTokenSource()
+        t = Threads.@spawn f(p; cancel=Base.CancellationToken(src))
+        while isempty(p.out.cond); yield(); end
+        Base.iolock_begin()
+        Base.cancel!(src)
+        Libc.systemsleep(0.5) # give the task time to get to the iolock
+        locked = islocked(p.out.cond)
+        Base.iolock_end()
+        println(locked)
+        wait(t; throw=false)
+    end
+    """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no --threads=2 -e $code`) == "false\nfalse"
 end
 
 @testset "cancelled recvfrom stops reception (no dropped datagram)" begin
@@ -2046,8 +2182,42 @@ end
     t2 = @async Sockets.recvfrom(udp)
     @test timedwait(() -> istaskdone(t2), 10.0) == :ok
     @test fetch(t2)[2] == b"ping"
+    # A datagram that arrives before the cancelled task has run finds
+    # reception still active, but no waiter. It is kept for the next recvfrom.
+    src = CancellationTokenSource()
+    t = @async Sockets.recvfrom(udp; cancel=CancellationToken(src))
+    @test timedwait(() -> is_parked(t), 10.0) == :ok
+    cancel!(src)
+    Sockets.send(sender, Sockets.localhost, port, "first")
+    expect_cancelled(t)
+    Sockets.send(sender, Sockets.localhost, port, "second")
+    t2 = @async [String(Sockets.recv(udp)) for _ in 1:2]
+    @test timedwait(() -> istaskdone(t2), 10.0) == :ok
     close(sender)
-    close(udp)
+    close(udp) # ends t2 if a datagram is missing
+    @test fetch(t2) == ["first", "second"]
+end
+
+@testset "Libc.systemsleep" begin
+    @test (@elapsed Libc.systemsleep(0.25)) >= 0.25
+
+    src = CancellationTokenSource()
+    cancel!(src)
+    @test_throws CancellationRequest with(() -> Libc.systemsleep(0), CANCEL_TOKEN => CancellationToken(src))
+
+    # It blocks the thread, so the cancellation has to come from another one.
+    if Threads.nthreads(:default) >= 2
+        started = Threads.Atomic{Bool}(false)
+        t, src = cancellable_spawn() do
+            started[] = true
+            Libc.systemsleep(60)
+        end
+        @test timedwait(() -> started[], 30.0) == :ok
+        sleep(0.2)
+        cancel!(src)
+        @test timedwait(() -> istaskdone(t), 30.0) == :ok
+        @test t.result isa CancellationRequest
+    end
 end
 
 const libccalltest = "libccalltest"
@@ -2419,6 +2589,11 @@ eval(collatz_code)
     end
 end
 
+@testset "setting an unknown property of a wait slot" begin
+    slot = Base.WaitSlotRef(Base.WaitEntry1(current_task()), 1)
+    @test_throws FieldError slot.nofield = 1
+end
+
 @testset "^C episode severity classification" begin
     src = CancellationTokenSource()
     @test Base.sigint_active_severity(src) === nothing
@@ -2494,6 +2669,20 @@ Sys.isunix() && @testset "^C" begin
     @test occursin("CancellationRequest: Safe Cancellation (CANCEL_REQUEST_SAFE)", output)
     @test p.exitcode == 1
 
+    # ^C ends `Libc.systemsleep`, although that blocks the thread
+    output, p = run_with_sigint("Libc.systemsleep(20)", [1.0])
+    @test occursin("CancellationRequest", output)
+    @test p.exitcode == 1
+
+    # The same while another thread waits for this one to start a garbage
+    # collection, which ^C in turn has to wait for
+    output, p = run_with_sigint("""
+        Threads.@spawn :default (Libc.systemsleep(0.3); GC.gc())
+        Libc.systemsleep(20)
+        """, [1.0]; threads=2)
+    @test occursin("CancellationRequest", output)
+    @test p.exitcode == 1
+
     # ^C propagates through @sync, cancelling compute-bound and sleeping tasks
     output, p = run_with_sigint("""
         $(string(collatz_code))
@@ -2554,6 +2743,18 @@ Sys.isunix() && @testset "^C" begin
     @test !occursin("fatal", output)
     @test p.exitcode == 1
 
+    # ^C while a walk is running on the source: the dispatch waits for the walk lock
+    _, p = run_with_sigint("""
+        Base.Experimental.task_metrics(true) # asserts that the dispatch task was recorded as enqueued
+        src = Base.CANCEL_TOKEN[].source
+        @async (Base._lock_walk(src); sleep(1; cancel=nothing); Base._unlock_walk(src))
+        yield()
+        println("CHILD-READY")
+        elapsed = @elapsed try sleep(20) catch end
+        exit(elapsed < 10 ? 0 : 1)
+        """, [0.5]; threads=1)
+    @test success(p)
+
     # ^C stops a swarm of print-flooding tasks and the script continues
     # (issue #47839)
     output, p = run_with_sigint("""
@@ -2571,6 +2772,29 @@ Sys.isunix() && @testset "^C" begin
     """, [1.5])
     @test occursin("ALL-STOPPED", output)
     @test !occursin("fatal", output)
+    @test p.exitcode == 0
+
+    # ^C also wakes the tasks that wait under the pressed episode if that
+    # episode ends before a dispatch pass has run. The signal thread marks the
+    # source; no pass can run then, as the only thread doesn't yield.
+    output, p = run_with_sigint("""
+        for next_episode in (Base.sigint_new_episode!, Base.sigint_close_episode!)
+            src = Base.CancellationTokenSource()
+            tok = Base.sigint_new_episode!(src)
+            t = Base.ScopedValues.with(() -> (@async sleep(100)), Base.CANCEL_TOKEN => tok)
+            yield()
+            ccall(:kill, Cint, (Cint, Cint), getpid(), Base.SIGINT)
+            while Base.cancel_severity(src) === nothing
+                GC.safepoint()
+            end
+            next_episode()
+            Base.ScopedValues.with(Base.CANCEL_TOKEN => nothing) do
+                println(nameof(next_episode), ": ", timedwait(() -> istaskfailed(t), 20))
+            end
+        end
+    """, []; threads=1)
+    @test occursin("sigint_new_episode!: ok", output)
+    @test occursin("sigint_close_episode!: ok", output)
     @test p.exitcode == 0
 
     # ^C on a Threads.@threads loop raises a catchable CompositeException
@@ -2615,6 +2839,62 @@ Sys.isunix() && @testset "^C" begin
     @test occursin("HANDLER-RAN Base.CancellationRequest", output)
     @test occursin("DONE", output)
     @test p.exitcode == 0
+end
+
+# ^C in a program or a startup file cancels the scope that it runs in. The
+# error must be displayed outside of that scope, and an interactive session
+# goes on after it. The files do here what ^C does, without a signal.
+@testset "cancelled program or startup file" begin
+    mktempdir() do dir
+        cancelled = joinpath(dir, "cancelled.jl")
+        write(cancelled, """
+            Base.cancel!(Base.CANCEL_TOKEN[].source)
+            sleep(0.1)
+            println("FAIL: not cancelled")
+            """)
+        mkdir(joinpath(dir, "config"))
+        cp(cancelled, joinpath(dir, "config", "startup.jl"))
+        program = joinpath(dir, "program.jl")
+        write(program, """
+            sleep(0.1)
+            # ^C must cancel the scope of the program, also after a startup file
+            Base._sigint_episode[][1] === Base.CANCEL_TOKEN[].source || error("wrong scope for ^C")
+            println("program done")
+            """)
+
+        exe = joinpath(Sys.BINDIR, Base.julia_exename())
+        function run_julia(args; stdin=devnull)
+            cmd = addenv(`$exe --color=no --banner=no $args`,
+                         "JULIA_DEPOT_PATH" => dir, "JULIA_FALLBACK_REPL" => "true")
+            out = Pipe()
+            p = run(pipeline(cmd; stdin, stdout=out, stderr=out), wait=false)
+            close(out.in)
+            output = read(out, String)
+            wait(p)
+            # the error is displayed, and only once
+            @test count("CancellationRequest: Safe Cancellation", output) == 1
+            @test count("Stacktrace:", output) == 1
+            @test !occursin("caused by", output)
+            @test !occursin("FAIL", output)
+            return output, p.exitcode
+        end
+
+        # not interactive: the error ends the process
+        output, exitcode = run_julia(`--startup-file=no $cancelled`)
+        @test exitcode == 1
+        output, exitcode = run_julia(`--startup-file=yes $program`)
+        @test !occursin("program done", output)
+        @test exitcode == 1
+
+        # interactive: the session goes on and reads its input
+        output, exitcode = run_julia(`--startup-file=no -i $cancelled`, stdin=IOBuffer("6 * 7\n"))
+        @test endswith(output, "\n42\n")
+        @test exitcode == 0
+        output, exitcode = run_julia(`--startup-file=yes -i $program`, stdin=IOBuffer("6 * 7\n"))
+        @test occursin("program done", output)
+        @test endswith(output, "\n42\n")
+        @test exitcode == 0
+    end
 end
 
 

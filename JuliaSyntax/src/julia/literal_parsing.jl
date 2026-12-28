@@ -74,7 +74,7 @@ end
 """
 Like `Base.parse(Union{Float64,Float32}, str)`, but permits float underflow
 
-Parse a floating point value of type T. str[firstind:lastind] must be a valid floating point literal string. Returns a tuple (value, status) where status is :ok, :overflow, or :underflow.
+Parse a floating point value of type T. str[firstind:lastind] must be a valid floating point literal string. Return a tuple (value, status) where status is :ok, :overflow, or :underflow.
 """
 function parse_float_literal(::Type{T}, str::Union{String,SubString,Vector{UInt8}},
         firstind::Integer, endind::Integer) where {T} # force specialize with where {T}
@@ -214,11 +214,8 @@ function unescape_raw_string(io::IO, txtbuf::Vector{UInt8},
         for _ = 1:nbackslash
             write(io, u8"\\")
         end
+        # The next character is not a backslash: the loop copies it, or converts a \r
         i = j
-        if i < endind
-            write(io, txtbuf[i])
-            i += 1
-        end
     end
 end
 
@@ -416,9 +413,10 @@ function parse_julia_literal(txtbuf::Vector{UInt8}, head::SyntaxHead, srcrange)
         parse_uint_literal(val_str, k)
     elseif is_identifier(k)
         if has_flags(head, RAW_STRING_FLAG)
+            # `var"name"` is exactly `Symbol("name")`, so don't normalize it
             io = IOBuffer()
             unescape_raw_string(io, txtbuf, first(srcrange), last(srcrange)+1, false)
-            Symbol(normalize_identifier(String(take!(io))))
+            Symbol(String(take!(io)))
         else
             Symbol(normalize_identifier(val_str))
         end

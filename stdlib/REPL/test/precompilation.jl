@@ -5,6 +5,22 @@ using Test
 Base.include(@__MODULE__, joinpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "test", "testhelpers", "FakePTYs.jl"))
 import .FakePTYs: open_fake_pty
 
+@testset "Precompile workload is skipped without a pseudo-terminal (#60089)" begin
+    # Replace `open_fake_pty` by a method that fails as it does where no pseudo-terminal can be opened
+    script = """
+        import REPL
+        Core.eval(REPL.Precompile.FakePTYs, :(open_fake_pty() = error("Failed to open ptm")))
+        REPL.Precompile.repl_workload()
+        """
+    err = IOBuffer()
+    p = run(pipeline(ignorestatus(`$(Base.julia_cmd()) --startup-file=no -e $script`); stderr=err))
+    errstr = String(take!(err))
+    success(p) || @info "stderr of the failed process:\n$errstr"
+    @test success(p)
+    @test occursin("Skipping the REPL precompile workload", errstr)
+    @test occursin("Failed to open ptm", errstr)
+end
+
 if !Sys.iswindows()
     # TODO: reenable this on Windows. Without it we're not checking that Windows startup has no compilation.
     # On Windows CI runners using `open_fake_pty` is causing:
@@ -78,5 +94,15 @@ if !Sys.iswindows()
             process_running(p) && kill(p, Base.SIGKILL)
             wait(p)
         end
+    end
+
+    @testset "The precompile workload leaves no session state behind" begin
+        # If REPL is built into a system image, the state after the workload is saved in it
+        script = """
+            using REPL
+            REPL.Precompile.repl_workload()
+            print((length(Base.repl_hooks), Base.MainInclude.ans, typeof(Base.MainInclude.err)))
+            """
+        @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $script`) == "(0, nothing, Nothing)"
     end
 end

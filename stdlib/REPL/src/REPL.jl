@@ -137,6 +137,7 @@ import .LineEdit:
     history_prev_prefix,
     history_first,
     history_last,
+    history_update,
     setmodifiers!,
     terminal,
     MIState,
@@ -232,7 +233,14 @@ end
 const softscope! = softscope
 
 function print_qualified_access_warning(mod::Module, owner::Module, name::Symbol)
-    @warn string(name, " is defined in ", owner, " and is not public in ", mod) maxlog = 1 _id = string("repl-warning-", mod, "-", owner, "-", name) _line = nothing _file = nothing _module = nothing
+    origin = string("defined in ", owner)
+    if nameof(owner) === name && isdefinedglobal(owner, name) && getglobal(owner, name) === owner
+        # `name` is the binding that the module `owner` has for itself, but "X is defined in X"
+        # tells the user nothing, so refer to the parent of `owner` if it has one.
+        origin = Base.moduleroot(owner) === owner ? "a separate module" :
+            string("defined in ", parentmodule(owner))
+    end
+    @warn string(name, " is ", origin, " and is not public in ", mod) maxlog = 1 _id = string("repl-warning-", mod, "-", owner, "-", name) _line = nothing _file = nothing _module = nothing
 end
 
 function has_ancestor(query::Module, target::Module)
@@ -362,7 +370,7 @@ const install_packages_hooks = Any[]
 
 # N.B.: Any functions starting with __repl_entry cut off backtraces when
 # printing in the REPL.
-__repl_entry_eval(mod, s) = invokelatest(Core.eval, mod, s)
+@noinline __repl_entry_eval(mod, s) = invokelatest(Core.eval, mod, s)
 
 function toplevel_eval_with_hooks(mod::Module, s::Syntax)
     if !(head(s) === :toplevel)
@@ -432,11 +440,31 @@ function check_for_missing_packages_and_run_hooks(mod::Module, ast::Syntax)
         end
     end
     # precompile everything the statement is about to load in one parallel session,
-    # rather than one session per package as the individual `require` calls would
+    # rather than one session per package as the individual `require` calls would.
+    # `@time using A, B` has to include that work, so leave it to `require` there.
+    mods = modules_to_be_loaded(ast; measured=false)
     Base.invokelatest(Base.Precompilation.precompile_for_loading, mod, mods)
 end
 
-function _modules_to_be_loaded!(s::Syntax, mods::Vector{Symbol})
+# Macros that evaluate their argument as it is, once and in the current module, and report on
+# it. Missing packages can be installed before they start, as for a `using` on its own. In
+# other macro calls, a `using` may not run or may mean something else: `@eval M using Foo`
+# looks for `Foo` in the dependencies of `M`, which don't have to be available in `Main`.
+const measuring_macros = (
+    "@time", "@timev", "@timed", "@showtime", "@elapsed", "@allocated", "@allocations",
+    "@lock_conflicts", "@time_imports", "@trace_compile", "@trace_dispatch", "@profile",
+    "@profile_walltime")
+
+function is_measuring_macrocall(s::Syntax)
+    head(s) === :macrocall && !isempty(children(s)) || return false
+    name = s[1]
+    while !isempty(children(name)) # `Base.@time` is (. Base (inert @time))
+        name = name[end]
+    end
+    return head(name) === :identifier && syntax_name(name) in measuring_macros
+end
+
+function _modules_to_be_loaded!(s::Syntax, mods::Vector{Symbol}, measured::Bool)
     function add!(ctx::Syntax)
         if head(ctx) == :as
             ctx = ctx[1]
@@ -448,8 +476,8 @@ function _modules_to_be_loaded!(s::Syntax, mods::Vector{Symbol})
         end
     end
     h = head(s)
-    if h in (:module, :error, :incomplete, :thunk, :quote, :syntaxquote, :macrocall,
-             :function)
+    if h in (:module, :error, :incomplete, :thunk, :quote, :syntaxquote, :function) ||
+            (h === :macrocall && !(measured && is_measuring_macrocall(s)))
         return mods
     elseif h in (:import, :using)
         for c in children(s)
@@ -461,13 +489,14 @@ function _modules_to_be_loaded!(s::Syntax, mods::Vector{Symbol})
         end
     else
         for c in children(s)
-            _modules_to_be_loaded!(c, mods)
+            _modules_to_be_loaded!(c, mods, measured)
         end
     end
 end
 
-function modules_to_be_loaded(ast::Syntax, mods::Vector{Symbol} = Symbol[])
-    _modules_to_be_loaded!(ast, mods)
+# `measured`: include modules loaded in the argument of `@time` and the like
+function modules_to_be_loaded(ast::Syntax, mods::Vector{Symbol} = Symbol[]; measured::Bool = true)
+    _modules_to_be_loaded!(ast, mods, measured)
     filter!(mod::Symbol -> !in(mod, (:Base, :Main, :Core)), mods) # Exclude special non-package modules
     return unique(mods)
 end
@@ -475,8 +504,8 @@ end
 """
     start_repl_backend(repl_channel::Channel, response_channel::Channel)
 
-    Starts loop for REPL backend
-    Returns a REPLBackend with backend_task assigned
+    Start loop for REPL backend
+    Return a REPLBackend with backend_task assigned
 
     Deprecated since sync / async behavior cannot be selected
 """
@@ -682,10 +711,10 @@ function print_response(repl::AbstractREPL, @nospecialize(response), show_value:
 end
 
 # N.B.: Any functions starting with __repl_entry cut off backtraces when printing in the REPL.
-__repl_entry_display(@nospecialize val) = Base.invokelatest(display, val)
-__repl_entry_display(specialdisplay::Union{AbstractDisplay,Nothing}, @nospecialize val) = Base.invokelatest(display, specialdisplay, val)
+@noinline __repl_entry_display(@nospecialize val) = Base.invokelatest(display, val)
+@noinline __repl_entry_display(specialdisplay::Union{AbstractDisplay,Nothing}, @nospecialize val) = Base.invokelatest(display, specialdisplay, val)
 
-function __repl_entry_display_error(errio::IO, @nospecialize errval)
+@noinline function __repl_entry_display_error(errio::IO, @nospecialize errval)
     # this will be set to true if types in the stacktrace are truncated
     limitflag = Ref(false)
     errio = IOContext(errio, :stacktrace_types_limited => limitflag)
@@ -965,9 +994,12 @@ to_region(s, r) = first(r)-1 => (length(r) > 0 ? nextind(s, last(r))-1 : first(r
 
 function complete_line(c::REPLCompletionProvider, s::PromptState, mod::Module; hint::Bool=false)
     full = LineEdit.input_string(s)
-    ret, range, should_complete = completions(full, thisind(full, position(s)), mod, c.modifiers.shift, hint)
+    # the modifiers belong to the key that asked for completion, and a hint is generated
+    # on another task, so it must neither use nor reset them
+    shift = !hint && c.modifiers.shift
+    ret, range, should_complete = completions(full, thisind(full, position(s)), mod, shift, hint)
     range = to_region(full, range)
-    c.modifiers = LineEdit.Modifiers()
+    hint || (c.modifiers = LineEdit.Modifiers())
     return unique!(LineEdit.NamedCompletion[named_completion(x) for x in ret]), range, should_complete
 end
 
@@ -1004,19 +1036,39 @@ mutable struct REPLHistoryProvider <: HistoryProvider
     last_buffer::IOBuffer
     last_mode::Union{Nothing,Prompt}
     mode_mapping::Dict{Symbol,Prompt}
+    # Edited versions of entries in `history`, by index. They are kept
+    # only until the current input is submitted or cancelled.
+    edits::Dict{Int,HistEntry}
+    # Indices in `history` of the inputs of this session. They need not be consecutive, since
+    # `history` also gets what other sessions add to the history file. The source of `REPL[n]`
+    # is `history[session_idxs[n]].content`.
+    session_idxs::Vector{Int}
 end
 REPLHistoryProvider(mode_mapping::Dict{Symbol}) =
     REPLHistoryProvider(HistoryFile(), 1, 1, -1, IOBuffer(),
-                        nothing, mode_mapping)
+                        nothing, mode_mapping, Dict{Int,HistEntry}(), Int[])
+
+# The entry at `idx`, with the edits made to it since the prompt was shown
+edited_entry(hist::REPLHistoryProvider, idx::Int) =
+    get(() -> hist.history[idx], hist.edits, idx)
 
 function add_history(hist::REPLHistoryProvider, s::PromptState)
     str = rstrip(takestring!(copy(s.input_buffer)))
     isempty(strip(str)) && return
     mode = mode_idx(hist, LineEdit.mode(s))
-    !isempty(hist.history) && isequal(mode, hist.history[end].mode) &&
-        str == hist.history[end].content && return
-    entry = HistEntry(mode, now(UTC), str, 0)
-    push!(hist.history, entry)
+    if isempty(hist.history) || !isequal(mode, hist.history[end].mode) ||
+            str != hist.history[end].content
+        # Read the new entries of other sessions first, so ours is always the last one
+        history_update(hist)
+        push!(hist.history, HistEntry(mode, now(UTC), str, 0))
+    end
+    idx = length(hist.history)
+    if isempty(hist.session_idxs)
+        hist.start_idx = idx
+    elseif idx == hist.session_idxs[end]
+        return # the same input again
+    end
+    push!(hist.session_idxs, idx)
     nothing
 end
 
@@ -1031,11 +1083,8 @@ function history_move(s::Union{LineEdit.MIState,LineEdit.PrefixSearchState}, his
         hist.last_mode = LineEdit.mode(s)
         hist.last_buffer = copy(LineEdit.buffer(s))
     else
-        # NOTE: Modifying the history is a bit funky, so
-        # we reach into the internals of `HistoryFile`
-        # to do so rather than implementing `setindex!`.
-        oldrec = hist.history.records[save_idx]
-        hist.history.records[save_idx] = HistEntry(
+        oldrec = hist.history[save_idx]
+        hist.edits[save_idx] = HistEntry(
             mode_idx(hist, LineEdit.mode(s)),
             oldrec.date,
             LineEdit.input_string(s),
@@ -1051,9 +1100,10 @@ function history_move(s::Union{LineEdit.MIState,LineEdit.PrefixSearchState}, his
         hist.last_mode = nothing
         hist.last_buffer = IOBuffer()
     else
-        if haskey(hist.mode_mapping, hist.history[idx].mode)
-            LineEdit.transition(s, hist.mode_mapping[hist.history[idx].mode]) do
-                LineEdit.replace_line(s, hist.history[idx].content)
+        entry = edited_entry(hist, idx)
+        if haskey(hist.mode_mapping, entry.mode)
+            LineEdit.transition(s, hist.mode_mapping[entry.mode]) do
+                LineEdit.replace_line(s, entry.content)
             end
         else
             return :skip
@@ -1067,7 +1117,7 @@ end
 # REPL History can also transitions modes
 function LineEdit.accept_result_newmode(hist::REPLHistoryProvider)
     if 1 <= hist.cur_idx <= length(hist.history)
-        return hist.mode_mapping[hist.history[hist.cur_idx].mode]
+        return hist.mode_mapping[edited_entry(hist, hist.cur_idx).mode]
     end
     return nothing
 end
@@ -1079,6 +1129,19 @@ function history_do_initialize(hist::REPLHistoryProvider)
     hist.cur_idx = hist.start_idx
     hist.last_idx = -1
     true
+end
+
+# Read the entries that other sessions have added to the history file. While a new line is
+# being entered, `cur_idx` is one past the last entry, and must stay there when the history
+# grows. `push!` and `runsearch` read new entries as well, so call this before them.
+function history_update(hist::REPLHistoryProvider)
+    history_do_initialize(hist) && return nothing
+    at_new_line = hist.cur_idx == length(hist.history) + 1
+    update!(hist.history)
+    if at_new_line
+        hist.cur_idx = length(hist.history) + 1
+    end
+    nothing
 end
 
 function history_prev(s::LineEdit.MIState, hist::REPLHistoryProvider,
@@ -1129,8 +1192,10 @@ history_first(s::LineEdit.MIState, hist::REPLHistoryProvider) =
     history_prev(s, hist, hist.cur_idx - 1 -
                  (hist.cur_idx > hist.start_idx ? hist.start_idx-1 : 0))
 
-history_last(s::LineEdit.MIState, hist::REPLHistoryProvider) =
-    history_next(s, hist, length(update!(hist.history)) - hist.cur_idx + 1)
+function history_last(s::LineEdit.MIState, hist::REPLHistoryProvider)
+    history_update(hist)
+    history_next(s, hist, length(hist.history) - hist.cur_idx + 1)
+end
 
 function history_move_prefix(s::LineEdit.PrefixSearchState,
                              hist::REPLHistoryProvider,
@@ -1148,8 +1213,10 @@ function history_move_prefix(s::LineEdit.PrefixSearchState,
     hist.last_idx = -1
     max_idx = length(hist.history)+1
     idxs = backwards ? ((cur_idx-1):-1:1) : ((cur_idx+1):1:max_idx)
+    matches(entry) = startswith(entry.content, prefix) &&
+        (entry.content != cur_response || get(hist.mode_mapping, entry.mode, nothing) !== LineEdit.mode(s))
     for idx in idxs
-        if (idx == max_idx) || (startswith(hist.history[idx].content, prefix) && (hist.history[idx].content != cur_response || get(hist.mode_mapping, hist.history[idx].mode, nothing) !== LineEdit.mode(s)))
+        if idx == max_idx || matches(edited_entry(hist, idx))
             m = history_move(s, hist, idx)
             if m === :ok
                 if idx == max_idx
@@ -1177,6 +1244,7 @@ history_prev_prefix(s::LineEdit.PrefixSearchState, hist::REPLHistoryProvider, pr
     history_move_prefix(s, hist, prefix, true)
 
 function history_reset_state(hist::REPLHistoryProvider)
+    empty!(hist.edits)
     if hist.cur_idx != length(hist.history) + 1
         hist.last_idx = hist.cur_idx
         hist.cur_idx = length(hist.history) + 1
@@ -1338,7 +1406,7 @@ function mode_keymap(julia_prompt::Prompt)
     end,
     "^C" => function (s::MIState,o...)
         LineEdit.move_input_end(s)
-        LineEdit.refresh_line(s)
+        LineEdit.refresh_multi_line(s; show_cursor=false)
         print(LineEdit.terminal(s), "^C\n\n")
         transition(s, julia_prompt)
         transition(s, :reset)
@@ -1346,7 +1414,7 @@ function mode_keymap(julia_prompt::Prompt)
     end)
 end
 
-repl_filename(repl, hp::REPLHistoryProvider) = "REPL[$(max(length(hp.history)-hp.start_idx+1, 1))]"
+repl_filename(repl, hp::REPLHistoryProvider) = "REPL[$(max(length(hp.session_idxs), 1))]"
 repl_filename(repl, hp) = "REPL"
 
 const JL_PROMPT_PASTE = Ref(true)
@@ -1765,28 +1833,16 @@ function setup_interface(
 
     prefix_prompt, prefix_keymap = LineEdit.setup_prefix_keymap(hp, julia_prompt)
 
-    # Build keymap list - add bracket insertion if enabled
-    base_keymaps = Dict{Any,Any}[repl_keymap, prefix_keymap, LineEdit.history_keymap]
-    if repl.options.auto_insert_closing_bracket
-        push!(base_keymaps, LineEdit.bracket_insert_keymap)
-    end
-    push!(base_keymaps, LineEdit.default_keymap, LineEdit.escape_defaults)
-
-    a = base_keymaps
+    a = Dict{Any,Any}[repl_keymap, prefix_keymap, LineEdit.history_keymap, LineEdit.optional_bracket_insert_keymap,
+                      LineEdit.default_keymap, LineEdit.escape_defaults]
     prepend!(a, extra_repl_keymap)
 
     julia_prompt.keymap_dict = LineEdit.keymap(a)
 
     mk = mode_keymap(julia_prompt)
 
-    # Build keymap list for other modes
-    mode_base_keymaps = Dict{Any,Any}[mk, prefix_keymap, LineEdit.history_keymap]
-    if repl.options.auto_insert_closing_bracket
-        push!(mode_base_keymaps, LineEdit.bracket_insert_keymap)
-    end
-    push!(mode_base_keymaps, LineEdit.default_keymap, LineEdit.escape_defaults)
-
-    b = mode_base_keymaps
+    b = Dict{Any,Any}[mk, prefix_keymap, LineEdit.history_keymap, LineEdit.optional_bracket_insert_keymap,
+                      LineEdit.default_keymap, LineEdit.escape_defaults]
     prepend!(b, extra_repl_keymap)
 
     shell_mode.keymap_dict = help_mode.keymap_dict = dummy_pkg_mode.keymap_dict = LineEdit.keymap(b)
@@ -1904,7 +1960,7 @@ using ..REPL
 __current_ast_transforms() = Base.active_repl_backend !== nothing ? Base.active_repl_backend.ast_transforms : REPL.repl_ast_transforms
 
 function repl_eval_counter(hp)
-    return length(hp.history) - hp.start_idx + 1
+    return length(hp.session_idxs)
 end
 
 function out_transform(@nospecialize(x), n::Ref{Int})

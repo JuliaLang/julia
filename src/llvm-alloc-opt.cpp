@@ -60,7 +60,9 @@ static void removeGCPreserve(CallInst *call, Instruction *val)
     ++RemovedGCPreserve;
     auto replace = Constant::getNullValue(val->getType());
     call->replaceUsesOfWith(val, replace);
-    call->setAttributes(AttributeList());
+    // The parameter is null now, so it must not stay `nonnull`. But keep `noduplicate`, which the
+    // other values still need, see `emit_gc_preserve_uses`
+    call->setAttributes(AttributeList::get(call->getContext(), call->getAttributes().getFnAttrs(), {}, {}));
     for (auto &arg: call->args()) {
         if (!isa<Constant>(arg.get())) {
             return;
@@ -275,7 +277,10 @@ void Optimizer::optimizeAll()
         // writes it even when nothing here accesses it.
         bool has_unboxed = use_info.has_unknown_unboxed || is_memory;
         bool has_ref = use_info.has_unknown_objref;
-        bool has_refaggr = use_info.has_unknown_objrefaggr;
+        // A reference that was stored as plain bits is rooted by the heap object only. Leave it
+        // there if anything can still get at the reference.
+        bool has_refaggr = use_info.has_unknown_objrefaggr ||
+            (use_info.refbitsstore && (use_info.refbitsload || use_info.haspreserve));
         for (auto memop: use_info.memops) {
             auto &field = memop.second;
             has_unboxed |= field.hasunboxed;
@@ -290,6 +295,8 @@ void Optimizer::optimizeAll()
                 }
             }
         }
+        if (has_ref && use_info.hasnonzeromemset)
+            has_refaggr = true;
         if (has_refaggr) {
             REMARK([&]() {
                 std::string str;
@@ -362,6 +369,7 @@ bool Optimizer::isSafepoint(Instruction *inst)
         // Known functions emitted in codegen that are not safepoints
         if (callee == pass.pointer_from_objref_func
             || callee == pass.pointer_to_objref_func
+            || pass.isObjrefSlotFunc(callee)
             || callee == pass.gc_loaded_func
             || callee->getName() == "memcmp") {
             return false;
@@ -513,8 +521,6 @@ void Optimizer::insertLifetime(Value *ptr, Instruction *orig)
                 break;
             }
             auto bb = N->getBlock();
-            if (extra_use.count(bb))
-                continue;
             bool ended = false;
             for (auto end: preserve->users()) {
                 auto end_bb = cast<Instruction>(end)->getParent();
@@ -623,7 +629,11 @@ void Optimizer::insertLifetime(Value *ptr, Instruction *orig)
             }
         }
         for (auto succ: successors(bb)) {
-            first_dead.push_back(&*succ->begin());
+            // No use that we know of follows on this path. But a block in `extra_use` can also be
+            // reached inside of a region, where the object can be in use. `def_bb` is only in there
+            // if a region starts in it, and at its start, the object is dead.
+            if (succ == def_bb || !extra_use.count(succ))
+                first_dead.push_back(&*succ->begin());
         }
     }
 }
@@ -754,6 +764,9 @@ bool Optimizer::forwardMemoryData(CallInst *orig_inst, Value *data)
             else if (auto call = dyn_cast<CallInst>(user)) {
                 auto callee = call->getCalledOperand();
                 if (callee == pass.pointer_from_objref_func || callee == pass.pointer_to_objref_func) {
+                    worklist.push_back({call, offset});
+                }
+                else if (pass.isObjrefSlotFunc(callee)) {
                     worklist.push_back({call, offset});
                 }
                 else if (callee == pass.gc_loaded_func) {
@@ -925,6 +938,10 @@ void Optimizer::moveToStack(CallInst *orig_inst, size_t sz, bool has_ref, AllocF
                 call->eraseFromParent();
                 return;
             }
+            if (pass.isObjrefSlotFunc(callee)) {
+                push_frame(call, new_i);
+                return;
+            }
             if (pass.gc_loaded_func == callee) {
                 // TODO: handle data pointer forwarding, length forwarding, and fence removal
                 user->replaceUsesOfWith(orig_i, Constant::getNullValue(orig_i->getType()));
@@ -1037,6 +1054,10 @@ void Optimizer::removeAlloc(CallInst *orig_inst)
         }
         else if (auto call = dyn_cast<CallInst>(user)) {
             auto callee = call->getCalledOperand();
+            if (pass.isObjrefSlotFunc(callee)) {
+                push_frame(call);
+                return;
+            }
             if (pass.gc_preserve_begin_func == callee) {
                 removeGCPreserve(call, orig_i);
                 return;
@@ -1325,7 +1346,6 @@ void Optimizer::splitOnStack(CallInst *orig_inst)
                         IRBuilder<> builder(call);
                         auto val_arg = cast<ConstantInt>(call->getArgOperand(1));
                         auto size_arg = cast<ConstantInt>(call->getArgOperand(2));
-                        uint8_t val = val_arg->getLimitedValue();
                         uint32_t size = size_arg->getLimitedValue();
                         for (unsigned idx = find_slot(offset); idx < nslots; idx++) {
                             auto &slot = slots[idx];
@@ -1335,20 +1355,8 @@ void Optimizer::splitOnStack(CallInst *orig_inst)
                             if (slot.offset >= offset + size)
                                 break;
                             if (slot.isref) {
-                                assert(slot.offset >= offset &&
-                                       slot.offset + slot.size <= offset + size);
-                                Constant *ptr;
-                                if (val == 0) {
-                                    ptr = Constant::getNullValue(pass.T_prjlvalue);
-                                }
-                                else {
-                                    uint64_t intval;
-                                    memset(&intval, val, 8);
-                                    Constant *val = ConstantInt::get(pass.DL->getIntPtrType(builder.getContext(), pass.T_prjlvalue->getAddressSpace()), intval, /*IsSigned=*/false, /*ImplicitTrunc=*/true);
-                                    val = ConstantExpr::getIntToPtr(val, JuliaType::get_pjlvalue_ty(builder.getContext()));
-                                    ptr = ConstantExpr::getAddrSpaceCast(val, pass.T_prjlvalue);
-                                }
-                                StoreInst *store = builder.CreateAlignedStore(ptr, slot.slot, Align(sizeof(void*)));
+                                assert(val_arg->isZero());
+                                StoreInst *store = builder.CreateAlignedStore(Constant::getNullValue(pass.T_prjlvalue), slot.slot, Align(sizeof(void*)));
                                 store->setOrdering(AtomicOrdering::NotAtomic);
                                 continue;
                             }
@@ -1367,6 +1375,10 @@ void Optimizer::splitOnStack(CallInst *orig_inst)
                     call->eraseFromParent();
                     return;
                 }
+            }
+            if (pass.isObjrefSlotFunc(callee)) {
+                push_frame(call, offset);
+                return;
             }
             if (pass.typeof_func == callee) {
                 ++RemovedTypeofs;
@@ -1395,6 +1407,10 @@ void Optimizer::splitOnStack(CallInst *orig_inst)
                     operands.push_back(ref);
                 }
                 auto new_call = builder.CreateCall(pass.gc_preserve_begin_func, operands);
+                // The mark keeps LLVM from copying a `begin` whose `end` can get removed, see
+                // `emit_gc_preserve_uses`
+                if (call->cannotDuplicate())
+                    new_call->setCannotDuplicate();
                 new_call->takeName(call);
                 call->replaceAllUsesWith(new_call);
                 call->eraseFromParent();

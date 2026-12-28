@@ -10,13 +10,14 @@ end
 
 @trigger '*' ->
 function asterisk_italic(stream::IO, md::MD)
-    result = parse_inline_wrapper(stream, "*")
+    result = parse_inline_wrapper(stream, "*"; interpolation = interpolates(md))
     return result === nothing ? nothing : Italic(parseinline(result, md))
 end
 
 @trigger '_' ->
 function underscore_italic(stream::IO, md::MD)
-    result = parse_inline_wrapper(stream, "_"; intraword = false)
+    result = parse_inline_wrapper(stream, "_"; intraword = false,
+                                  interpolation = interpolates(md))
     return result === nothing ? nothing : Italic(parseinline(result, md))
 end
 
@@ -26,13 +27,14 @@ end
 
 @trigger '*' ->
 function asterisk_bold(stream::IO, md::MD)
-    result = parse_inline_wrapper(stream, "**")
+    result = parse_inline_wrapper(stream, "**"; interpolation = interpolates(md))
     return result === nothing ? nothing : Bold(parseinline(result, md))
 end
 
 @trigger '_' ->
 function underscore_bold(stream::IO, md::MD)
-    result = parse_inline_wrapper(stream, "__"; intraword = false)
+    result = parse_inline_wrapper(stream, "__"; intraword = false,
+                                  interpolation = interpolates(md))
     return result === nothing ? nothing : Bold(parseinline(result, md))
 end
 
@@ -42,13 +44,13 @@ end
 
 @trigger '~' ->
 function tilde_strikethrough(stream::IO, md::MD)
-    result = parse_inline_wrapper(stream, "~")
+    result = parse_inline_wrapper(stream, "~"; interpolation = interpolates(md))
     return result === nothing ? nothing : Strikethrough(parseinline(result, md))
 end
 
 @trigger '~' ->
 function double_tilde_strikethrough(stream::IO, md::MD)
-    result = parse_inline_wrapper(stream, "~~")
+    result = parse_inline_wrapper(stream, "~~"; interpolation = interpolates(md))
     return result === nothing ? nothing : Strikethrough(parseinline(result, md))
 end
 
@@ -58,7 +60,7 @@ end
 
 """
 Read a code span: a run of backticks and everything up to the next occurrence of
-that run. Returns the run and the text in between, or `nothing` (leaving `stream`
+that run. Return the run and the text in between, or `nothing` (leaving `stream`
 where it was) if the run is never closed.
 """
 function read_code_span(stream::IO)

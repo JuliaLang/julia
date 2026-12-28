@@ -42,7 +42,7 @@ const _foreground_task = Lockable(Ref{Union{Task, Nothing}}(nothing))
     Base.foreground_task() -> Union{Task, Nothing}
 
 Return the task currently designated as the "foreground" task — typically the task
-that owns interactive stdin (e.g. a REPL command-execution task). Returns `nothing`
+that owns interactive stdin (e.g. a REPL command-execution task). Return `nothing`
 if no task has been registered as foreground.
 """
 foreground_task() = lock(getindex, _foreground_task)
@@ -478,8 +478,7 @@ packages.
     `load_path` may return a reference to a cached value so it is not safe to modify the
     returned vector.
 """
-function load_path()
-    cache = loading_cache()
+function load_path(cache=loading_cache())
     cache !== nothing && return cache.load_path
     paths = String[]
     for env in LOAD_PATH
@@ -494,6 +493,8 @@ end
 const atexit_hooks = Callable[]
 const _atexit_hooks_lock = ReentrantLock()
 global _atexit_hooks_finished::Bool = false
+# the task that is ending the process, also protected by `_atexit_hooks_lock`
+global _exiting_task::Union{Task, Nothing} = nothing
 
 """
     atexit(f)
@@ -550,7 +551,24 @@ function _atexit(exitcode::Cint)
     @atomicswap ct.waiting_on = nothing
     # We are exiting: any pending cancellation of this task's scope is moot
     # and would only disrupt the atexit hooks - run them in a shielded scope.
-    return ScopedValues.@with(CANCEL_TOKEN => nothing, _run_atexit_hooks(exitcode))
+    ScopedValues.@with CANCEL_TOKEN => nothing begin
+        @lock _atexit_hooks_lock global _exiting_task = ct
+        _run_atexit_hooks(exitcode)
+    end
+end
+
+# To be called before the process ends because the main task is done, or has failed. If another
+# task has called `exit`, going on would cut off the exit hooks that it is running, and lose its
+# exit code. That task ends the process, so wait here until it has.
+function wait_for_exiting_task()
+    lock(_atexit_hooks_lock; cancel=nothing) # ^C may have cancelled the scope of the program
+    t = _exiting_task
+    unlock(_atexit_hooks_lock)
+    (t === nothing || t === current_task()) && return nothing
+    while !istaskdone(t)
+        wait()
+    end
+    nothing
 end
 
 function _run_atexit_hooks(exitcode::Cint)

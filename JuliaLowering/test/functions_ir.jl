@@ -317,7 +317,7 @@ end
 8   (call core.svec %₅ %₆ %₇)
 9   (call core.define_method TestMod TestMod.f %₈
     --- code_info
-    slots: [slot₁/#self#(!read) slot₂/x slot₃/tmp(!read)]
+    slots: [slot₁/#self#(!read) slot₂/x slot₃/tmp]
     1   TestMod.Int
     2   (gotoifnot slot₂/x label₃)
     3   (= slot₃/tmp 0xff)
@@ -354,7 +354,7 @@ end
 8   (call core.svec %₅ %₆ %₇)
 9   (call core.define_method TestMod TestMod.f %₈
     --- code_info
-    slots: [slot₁/#self#(!read) slot₂/c(!read) slot₃/b1 slot₄/b2 slot₅/tmp(!read) slot₆/tmp(!read) slot₇/tmp(!read)]
+    slots: [slot₁/#self#(!read) slot₂/c(!read) slot₃/b1 slot₄/b2 slot₅/tmp slot₆/tmp slot₇/tmp]
     1   TestMod.Union
     2   TestMod.Integer
     3   (call core.TypeVar :#T1 %₂)
@@ -551,6 +551,26 @@ syntax: invalid function name
 function f[](x,y)
 #        └─┘
 end
+
+########################################
+# Error: Function name without argument list (from macro, #58840)
+function @main()
+    print("hello")
+end
+#---------------------
+syntax: expected an argument list after the function name (if a macro gives the name, write `(@m)()`, not `@m()`)
+@ :1
+└───Expression: main
+
+########################################
+# Error: Function name without argument list, with return type
+function @main()::Int
+    0
+end
+#---------------------
+syntax: expected an argument list after the function name (if a macro gives the name, write `(@m)()`, not `@m()`)
+@ :1
+└───Expression: main
 
 ########################################
 # Simple positional args with defaults
@@ -1223,7 +1243,7 @@ end
 16  (call core.svec %₁₃ %₁₄ %₁₅)
 17  (call core.define_method TestMod TestMod.f %₁₆
     --- code_info
-    slots: [slot₁/#self#(!read) slot₂/x(!read) slot₃/tmp(!read)]
+    slots: [slot₁/#self#(!read) slot₂/x(!read) slot₃/tmp]
     1   TestMod.T
     2   (= slot₃/tmp core.nothing)
     3   (call core.isa slot₃/tmp %₁)
@@ -1422,6 +1442,7 @@ end
     slots: [slot₁/#self#(!read) slot₂/x(!read,single_assign)]
     1   (return 1)
     2   (= slot₂/x core.nothing)
+    3   (return core.nothing)
 10  latestworld
 11  TestMod.f
 12  (return %₁₁)

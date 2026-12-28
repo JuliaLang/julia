@@ -5,7 +5,7 @@ using Test: guardseed, _should_escape_call, _escape_call, _to_pair_iterator
 using Serialization
 using Distributed: RemoteException
 
-import Logging: Debug, Info, Warn, AboveMaxLevel, with_logger, @logmsg
+import Logging: Logging, Debug, Info, Warn, AboveMaxLevel, current_logger, with_logger, @logmsg
 
 @test isempty(Test.detect_closure_boxes(Test))
 
@@ -257,6 +257,36 @@ end
     @test_throws ErrorException error("test") skip=false
 end
 
+# Values that are not exceptions can be equal although their fields differ
+struct TestThrowsNotException
+    x
+end
+@testset "@test_throws with thrown arrays, dictionaries and numbers" begin
+    @test_throws [1] throw([1])
+    @test_throws [NaN 1] throw([NaN 1])
+    @test_throws trues(2) throw(trues(2))
+    @test_throws big(1) throw(big(1))
+    @test_throws big(1.5) throw(big(1.5))
+    @test_throws Dict(1 => 2) throw(delete!(Dict(1 => 2, 3 => 4), 3))
+    @test_throws Dict("a" => 1) throw(Dict("a" => 1))
+    @test_throws Set(["a"]) throw(Set(["a"]))
+    # Without a method of `==`, the fields decide
+    @test_throws TestThrowsNotException([1]) throw(TestThrowsNotException([1]))
+    let results = @testset NoThrowTestSet begin
+            @test_throws [1] throw([2])
+            @test_throws [1] throw([1.0])
+            @test_throws trues(2) throw(falses(2))
+            @test_throws big(1) throw(big(2))
+            @test_throws Dict(1 => 2) throw(Dict(1 => 3))
+            @test_throws Dict("a" => 1) throw(Dict("a" => 2))
+            @test_throws Set(["a"]) throw(Set(["b"]))
+            @test_throws TestThrowsNotException([1]) throw(TestThrowsNotException([2]))
+        end
+        @test length(results) == 8
+        @test all(r -> r isa Test.Fail && r.test_type === :test_throws_wrong, results)
+    end
+end
+
 @testset "@test_throws context keyword" begin
     # context should be included in failure output
     let fails = @testset NoThrowTestSet begin
@@ -265,6 +295,32 @@ end
         @test length(fails) == 1
         @test fails[1] isa Test.Fail
         @test fails[1].context == "\"extra info\""
+    end
+end
+
+# Values without fields, such as numbers and strings, are compared by their contents
+@enum TestThrowsEnum enum_a enum_b
+mutable struct TestThrowsNoFields end
+@testset "@test_throws with thrown values without fields" begin
+    @test_throws 1 throw(1)
+    @test_throws NaN throw(NaN)
+    @test_throws :a throw(:a)
+    @test_throws enum_a throw(enum_a)
+    @test_throws TestThrowsNoFields() throw(TestThrowsNoFields())
+    # A string only has to occur in the thrown one
+    @test_throws "disk full" throw("disk full")
+    @test_throws "disk full" throw("disk full: /dev/sda")
+    let results = @testset NoThrowTestSet begin
+            @test_throws 1 throw(2)
+            @test_throws 1.0 throw(2.0)
+            @test_throws 'a' throw('b')
+            @test_throws :a throw(:b)
+            @test_throws enum_a throw(enum_b)
+            @test_throws "disk full" throw("not a directory")
+            @test_throws "disk full: /dev/sda" throw("disk full")
+        end
+        @test length(results) == 7
+        @test all(r -> r isa Test.Fail && r.test_type === :test_throws_wrong, results)
     end
 end
 
@@ -462,6 +518,13 @@ let fails = @testset NoThrowTestSet begin
         @test_throws r"sqrt\([Cc]omplx" sqrt(-1)
         @test_throws str->occursin("a T", str) error("a test")
         @test_throws ["BoundsError", "acquire", "1-element", "at index [2]"] [1][2]
+        # 38 - 42 - Fail - isa
+        looks_like_vector = view([1, 2], :)
+        @test looks_like_vector isa Vector
+        @test isa(:sym, String)
+        @test Base.isa(1 + 2im, Real)
+        @test !(0x01 isa Unsigned)
+        @test 1 < length("ab") isa String
     end
     for fail in fails
         @test fail isa Test.Fail
@@ -651,6 +714,27 @@ let fails = @testset NoThrowTestSet begin
         @test occursin(r"Message: \"BoundsError.* 1-element.*at index \[2\]", str)
     end
 
+    # Test that the type of `x` is printed if `x isa T` fails
+    let str = sprint(show, fails[38])
+        @test occursin("Expression: looks_like_vector isa Vector", str)
+        @test occursin("Evaluated: [1, 2]::$(typeof(view([1, 2], :))) isa Vector", str)
+    end
+
+    let str = sprint(show, fails[39])
+        @test occursin("Evaluated: :sym::Symbol isa String", str)
+    end
+
+    let str = sprint(show, fails[40])
+        @test occursin("Evaluated: Base.isa((1 + 2im)::Complex{$Int}, Real)", str)
+    end
+
+    let str = sprint(show, fails[41])
+        @test occursin("Evaluated: !(0x01::UInt8 isa Unsigned)", str)
+    end
+
+    let str = sprint(show, fails[42])
+        @test occursin("Evaluated: 1 < 2::$Int isa String", str)
+    end
 end
 
 struct BadError <: Exception end
@@ -968,6 +1052,28 @@ end
 @test typeof(tss[1]) == Test.DefaultTestSet
 @test tss[1].n_passed == 1
 
+# the generated description shows the values that are assigned to all-underscore variables (#45571)
+@testset "all-underscore loop variables" begin
+    descriptions(tss) = [ts.description for ts in tss]
+    tss = @testset for _ in 3:4
+        @test true
+    end
+    @test descriptions(tss) == ["_ = 3", "_ = 4"]
+    tss = @testset for _ in 1:2, j in 3:3, __ in 4:4
+        @test j == 3
+    end
+    @test descriptions(tss) == ["_ = 1, j = 3, __ = 4", "_ = 2, j = 3, __ = 4"]
+    tss = @testset for (_, (b, _), _...) in [(1, (2, 3), 4, 5)]
+        @test b == 2
+    end
+    @test descriptions(tss) == ["(_, (b, _), _...) = (1, (2, 3), 4, 5)"]
+    # the type in `_::T` has no effect
+    tss = @testset for (_::Int, b::Int) in [('a', 0x02)]
+        @test b === 2
+    end
+    @test descriptions(tss) == ["(_::Int, b::Int) = ('a', 2)"]
+end
+
 # Issue #17908 (return)
 testset_depth17908 = Test.get_testset_depth()
 @testset for i in 1:3
@@ -1160,6 +1266,21 @@ Base.getindex(a::SillyArray, i) = rand() > 0.5 ? 0 : false
     @test (@inferred (1:3)[2]) == 2
     test_result = @test_throws ErrorException (@inferred SillyArray()[2])
     @test occursin("Bool", test_result.value.msg)
+
+    a = [10, 20, 30]
+    @test (@inferred a[begin]) == 10
+    @test (@inferred a[end - 1]) == 20
+    @test (@inferred Nothing Union{Int, Nothing}[1, nothing][end]) === nothing
+    @test_throws ErrorException @inferred Any[1, 2][end]
+    # `end` belongs to the innermost indexing expression around it
+    b = [1, 2]
+    @test a[@inferred b[end]] == 20
+    @test a[@inferred fill(end, 2)[1]] == 30
+    # several indices
+    A = reshape(1:24, 2, 3, 4)
+    I = (2, 3)
+    @test (@inferred A[end, begin, end]) == A[2, 1, 4]
+    @test (@inferred A[I..., end]) == A[2, 3, 4]
 end
 # Issue #14928
 # Make sure abstract error type works.
@@ -1173,6 +1294,46 @@ uninferable_kwtest(x; y=1) = 2x+y
 @test (@inferred inferable_kwtest(1; y=1)) == 2
 @test (@inferred uninferable_kwtest(1)) == 3
 @test (@inferred uninferable_kwtest(1; y=2)) == 4
+
+# Issue #31334
+@testset "@inferred and @test_logs keep the line numbers in the caller's code" begin
+    keep(ex; kwargs...) = ex
+    linenumbers(ex) = [x.line for x in ex.args if x isa LineNumberNode]
+    line = @__LINE__
+    quoted = [
+        @inferred(keep(quote
+            a # line + 3
+        end)),
+        @inferred(keep(quote
+            a # line + 6
+        end; k=1)),
+        @inferred(Expr, keep(quote
+            a # line + 9
+        end)),
+        @test_logs(keep(quote
+            a # line + 12
+        end)),
+    ]
+    @test map(linenumbers, quoted) == [[line + 3], [line + 6], [line + 9], [line + 12]]
+
+    # Code that runs in the macro has the right location too
+    here() = [fr.line for fr in stacktrace() if fr.file === Symbol(@__FILE__)]
+    line = @__LINE__
+    running = [
+        @inferred(identity(begin
+            x = here() # line + 3
+            x
+        end)),
+        @test_logs(begin
+            x = here() # line + 7
+            x
+        end),
+        @test_logs(here()), # line + 10
+    ]
+    @test line + 3 in running[1]
+    @test line + 7 in running[2]
+    @test line + 10 in running[3]
+end
 
 @test_throws ErrorException @testset "$(error())" for i in 1:10
 end
@@ -1330,6 +1491,40 @@ end
     @test count(contains(runtests), lines) == 0 # @testset (stop at the innermost testset)
 end
 
+@testset "backtraces for errors without an exception (issue #21392)" begin
+    # unexpected passes and non-Boolean results, each in a function that the testset calls
+    tests = ["@test true broken=true",
+             "@test_broken true",
+             "@test_throws ErrorException error() broken=true",
+             "@test_warn \"w\" print(stderr, \"w\") broken=true",
+             "@test_nowarn nothing broken=true",
+             "@test_logs (:info, \"i\") broken=true @info(\"i\")",
+             "@test 1",
+             "@test_broken 1"]
+    n = length(tests)
+    f = tempname()
+    open(f, "w") do io
+        println(io, "using Test")
+        foreach(i -> println(io, "f$i() = ", tests[i]), 1:n)
+        println(io, "@testset \"T\" begin")
+        foreach(i -> println(io, "f$i()"), 1:n)
+        println(io, "end")
+    end
+    # Disable homedir contraction in stack traces so paths match tempname() output
+    msg = withenv("JULIA_STACKTRACE_CONTRACT_HOMEDIR" => "0") do
+        read(pipeline(ignorestatus(`$(Base.julia_cmd()) --startup-file=no --color=no $f`), stderr=devnull), String)
+    end
+    rm(f; force=true)
+    reports = split(msg, "T: Error During Test at ")[2:end]
+    @test length(reports) == n
+    @testset "$(tests[i])" for i in eachindex(tests, reports)
+        @test startswith(reports[i], "$f:$(1 + i)\n")
+        trace = last(split(reports[i], "Stacktrace:"))
+        @test contains(trace, Regex("\\Q$f:$(n + 2 + i)\\E(?!\\d)")) # the call in the testset
+        @test !contains(trace, r"\b(record|do_\w+)\(") # internal functions of Test
+    end
+end
+
 let io = IOBuffer()
     exc = Test.TestSetException(1,2,3,4,Vector{Union{Test.Error, Test.Fail}}())
     Base.showerror(io, exc, backtrace())
@@ -1447,6 +1642,15 @@ end
 
 erronce() = @error "an error" maxlog=1
 
+# Passes on all messages, whatever the level of the wrapped logger
+struct PassAllLogger <: Logging.AbstractLogger
+    logger
+end
+Logging.min_enabled_level(::PassAllLogger) = Logging.BelowMinLevel
+Logging.shouldlog(l::PassAllLogger, args...) = Logging.shouldlog(l.logger, args...)
+Logging.handle_message(l::PassAllLogger, args...; kwargs...) =
+    Logging.handle_message(l.logger, args...; kwargs...)
+
 @testset "@test_logs" begin
     function foo(n)
         @info "Doing foo with n=$n"
@@ -1474,6 +1678,23 @@ erronce() = @error "an error" maxlog=1
     @test_logs (Info,"Doing foo with n=2") (Debug,"Iteration 1") (Debug,"Iteration 2") min_level=Debug foo(2)
 
     @test_logs (Debug,"Iteration 5") min_level=Debug match_mode=:any foo(10)
+
+    # `JULIA_DEBUG` does not override `min_level` (#50431)
+    withenv("JULIA_DEBUG" => "all") do
+        @test_logs (Info,"Doing foo with n=2") foo(2)
+        @test_logs min_level=Warn foo(2)
+        @test_logs (Debug,"Iteration 1") min_level=Debug @debug "Iteration 1"
+        # but it can still enable messages for `match_mode=:any`, and for a `TestLogger`
+        @test_logs (Debug,"Iteration 2") match_mode=:any foo(2)
+        @test length(Test.collect_test_logs(() -> foo(2))[1]) == 3
+    end
+    @test_logs (Info,"Doing foo with n=2") withenv(() -> foo(2), "JULIA_DEBUG" => "all")
+    # Another logger may override it
+    for debug in (nothing, "all")
+        withenv("JULIA_DEBUG" => debug) do
+            @test_logs (Debug,"foo") with_logger(() -> @debug("foo"), PassAllLogger(current_logger()))
+        end
+    end
 
     # Respect `maxlog` (#41625). We check we only find one logging message.
     @test_logs (:error, "an error") (erronce(); erronce())
@@ -1772,9 +1993,13 @@ end
 
 @testset "InterruptExceptions #21043" begin
     @test_throws InterruptException (@test 1 == throw(InterruptException()))
+    @test_throws InterruptException (@test_logs throw(InterruptException()))
 
     @testset begin
         @test_throws InterruptException throw(InterruptException())
+        @test_throws InterruptException() throw(InterruptException())
+        # It is rethrown if a value of another type is expected
+        @test_throws InterruptException (@test_throws ErrorException("") throw(InterruptException()))
     end
 
     mktemp() do f, _
@@ -1810,6 +2035,100 @@ end
         cmd = `$(Base.julia_cmd()) --startup-file=no --color=no $f`
         msg = success(pipeline(ignorestatus(cmd), stderr=devnull))
     end
+end
+
+@testset "Tests in a cancelled scope" begin
+    # Run `f(src)` in a scope that `src` can cancel, as `^C` does with the scope of the REPL or
+    # of a script
+    function in_scope(f)
+        src = Base.CancellationTokenSource()
+        return Base.ScopedValues.with(() -> f(src), Base.CANCEL_TOKEN => Base.CancellationToken(src))
+    end
+    interrupted(src) = (Base.cancel!(src); sleep(60); true)
+
+    # No test runs after the one that is interrupted
+    include_interrupted(src) = include_string(_ -> :($interrupted($src)), @__MODULE__, "nothing")
+    for (f, T) in Any[
+            (src -> @test(interrupted(src)), Base.CancellationRequest),
+            (src -> @test_broken(interrupted(src)), Base.CancellationRequest),
+            (src -> @test_throws(ErrorException, interrupted(src)), Base.CancellationRequest),
+            (src -> @test_logs(interrupted(src)), Base.CancellationRequest),
+            (src -> interrupted(src), Base.CancellationRequest),
+            (src -> @test(include_interrupted(src)), LoadError),
+            (src -> include_interrupted(src), LoadError),
+            (src -> @sync(@async(interrupted(src))), CompositeException),
+        ]
+        continued = false
+        @test_throws T in_scope() do src
+            @testset "outer" begin
+                @testset "inner $i" for i in 1:2
+                    f(src)
+                    continued = true
+                end
+                continued = true
+            end
+        end
+        @test !continued
+    end
+
+    # If the tests have no cancellation point, the outermost test set throws at its end
+    computes() = @testset Test.DefaultTestSet "outermost" begin
+        @test true
+    end
+    computes_twice() = @testset Test.DefaultTestSet "outermost $i" for i in 1:2
+        @test i == 1
+    end
+    for f in (computes, computes_twice)
+        @test_throws Base.CancellationRequest in_scope() do src
+            Base.cancel!(src)
+            Base.ScopedValues.with(f, Test.TESTSET_DEPTH => 0, Test.TESTSET_PRINT_ENABLE => false)
+        end
+    end
+
+    # The test can expect the cancellation of its own scope
+    in_scope() do src
+        @test_throws Base.CancellationRequest interrupted(src)
+        @test_throws Base.CANCEL_REQUEST_SAFE interrupted(src)
+        @test_throws Base.CancellationRequest "Safe Cancellation" interrupted(src)
+    end
+
+    # If a test cancels only a scope of its own, this is a result like any other
+    results = @testset NoThrowTestSet begin
+        @test in_scope(interrupted)
+        @test_broken in_scope(interrupted)
+        @test_throws ErrorException in_scope(interrupted)
+        @test_logs in_scope(interrupted)
+        in_scope(interrupted)
+    end
+    @test map(typeof, results) == [Test.Error, Test.Broken, Test.Fail, Test.Error, Test.Error]
+    @test [r.test_type for r in results] == [:test_error, :test, :test_throws_wrong, :test_error, :nontest_error]
+
+    # The summary, and what `JULIA_TEST_VERBOSE` adds, are printed nevertheless
+    out, err = Pipe(), Pipe()
+    cmd = `$(Base.julia_cmd()) --startup-file=no --color=no -e '
+        using Test
+        @testset "outer" begin
+            @testset "inner" begin
+                @test true
+                Base.cancel!(Base.CANCEL_TOKEN[].source)
+                @test (sleep(60); true)
+                @test true
+            end
+        end'`
+    cmd = addenv(cmd, "JULIA_TEST_VERBOSE" => "true")
+    p = run(pipeline(ignorestatus(cmd), stdout=out, stderr=err), wait=false)
+    close(out.in)
+    close(err.in)
+    err_reader = @async read(err, String)
+    @test occursin(r"""
+          Finished testset: inner .*
+        Finished testset: outer .*
+        Test Summary: \| Pass  Total +Time
+        outer         \|    1      1 .*
+          inner       \|    1      1 .*
+        $""", read(out, String))
+    @test startswith(fetch(err_reader), "ERROR: CancellationRequest")
+    @test !success(p)
 end
 
 @testset "non AbstractTestSet as testset" begin
@@ -2440,6 +2759,33 @@ module M54082 end
     end
 end
 
+# Issue #52683: `@test_throws` with an exception value that has undefined fields
+struct Err52683 <: Exception
+    a
+    b
+    Err52683() = new()
+    Err52683(a) = new(a)
+    Err52683(a, b) = new(a, b)
+end
+@testset "@test_throws with undefined fields" begin
+    @test_throws BoundsError() throw(BoundsError())
+    @test_throws BoundsError([1]) throw(BoundsError([1]))
+    @test_throws Err52683() throw(Err52683())
+    @test_throws Err52683(1) throw(Err52683(1))
+    # An undefined field matches only an undefined field, and the defined ones have to be equal.
+    let results = @testset NoThrowTestSet begin
+            @test_throws BoundsError() [1][2]
+            @test_throws BoundsError([1], 2) throw(BoundsError())
+            @test_throws Err52683(1) throw(Err52683(2))
+            @test_throws Err52683(1) throw(Err52683(1, 2))
+            @test_throws Err52683(1, 2) throw(Err52683(1))
+            @test_throws UndefVarError(:var, Main) throw(UndefVarError(:var))
+        end
+        @test length(results) == 6
+        @test all(r -> r isa Test.Fail, results)
+    end
+end
+
 @testset "Set RNG of testset" begin
     rng1 = Xoshiro(0x2e026445595ed28e, 0x07bb81ac4c54926d, 0x83d7d70843e8bad6, 0xdbef927d150af80b, 0xdbf91ddf2534f850)
     rng2 = Xoshiro(0xc380f460355639ee, 0xb39bc754b7d63bbf, 0x1551dbcfb5ed5668, 0x71ab5a18fec21a25, 0x649d0c1be1ca5436)
@@ -2564,6 +2910,18 @@ end
         @test occursin("(x, y) = (42, \"hello\")", recorded_error2.context)
     end
 
+    # All-underscore variables can be used too (#45571)
+    @testset "context shown for all-underscore variables" begin
+        fails = @testset NoThrowTestSet begin
+            @testset let _ = 42, (a, _) = (1, "hello")
+                @test a == 2
+            end
+        end
+        context = only(fails).context
+        @test occursin("_ = 42", context)
+        @test occursin("(a, _) = (1, \"hello\")", context)
+    end
+
     # Unexpected pass (broken=true) should show context before "Got correct result" message
     @testset "context shown for unexpected pass in context testset" begin
         mock_parent4 = MockParentTestSet()
@@ -2587,6 +2945,103 @@ end
         got_pos = findfirst("Got correct result", str)
         @test first(ctx_pos) < first(got_pos)
     end
+end
+
+# Issue #57167
+@testset "testsets inside of `@testset let`" begin
+    context(t) = something(t.context, "")
+
+    # The type is that of the testset around the `let`, and failures show all contexts
+    ts = @testset CustomTestSet "outer" begin
+        @testset let a = 1
+            @testset "begin" begin
+                @test a == 2
+                @testset let b = 2, c = 3
+                    @testset "for $i" for i in 1:2
+                        @test a == b
+                        error("not in a `@test`")
+                    end
+                end
+                @testset "no `let` of its own" begin
+                    @test a == 3
+                end
+            end
+            @test a == 4
+        end
+        @testset "after" begin
+            @test 1 == 2
+        end
+    end
+    @test length(ts.results) == 3
+    @test ts.results[1] isa CustomTestSet
+    @test context(ts.results[2]) == "a = 1"
+    @test context(ts.results[3].results[1]) == ""
+    results = ts.results[1].results
+    @test length(results) == 4
+    @test context(results[1]) == "a = 1"
+    for i in 1:2
+        @test results[1+i] isa CustomTestSet
+        @test results[1+i].description == "for $i"
+        @test map(typeof, results[1+i].results) == [Fail, Error]
+        for t in results[1+i].results
+            @test split(context(t), r"\n *") == ["b = 2", "c = 3", "a = 1"]
+        end
+    end
+    @test context(only(results[4].results)) == "a = 1"
+
+    # The `let` is not a level of nesting
+    depth = get_testset_depth()
+    @testset let a = 1
+        @test get_testset_depth() == depth
+        @testset "inner" begin
+            @test get_testset_depth() == depth + 1
+        end
+    end
+
+    # A testset in an outermost `let` is an outermost testset. `failfast` passes through a `let`
+    script = """
+        using Test
+        f(x) = @testset "in a function" begin
+            @test x == 1
+        end
+        @testset let x = 1
+            f(x)
+            @testset Test.DefaultTestSet "\$i" for i in 1:2
+                @test x == 1
+            end
+        end
+        try
+            @testset let x = 2
+                f(x)
+                println("not reached 1")
+            end
+        catch e
+            println(e)
+        end
+        @testset "failfast" failfast=true begin
+            @testset let x = 3
+                f(x)
+                println("not reached 2")
+            end
+        end
+        """
+    cmd = `$(Base.julia_cmd()) --startup-file=no --color=no -e $script`
+    output = read(pipeline(ignorestatus(cmd), stderr=devnull), String)
+    for description in ("in a function", "1            ", "2            ")
+        @test occursin(Regex("""
+            ^Test Summary: \\| Pass  Total +Time
+            $description \\|    1      1 .*
+            """, "m"), output)
+    end
+    @test occursin("     Context: x = 2\n", output)
+    @test occursin("Some tests did not pass: 0 passed, 1 failed, 0 errored, 0 broken.\n", output)
+    @test occursin("     Context: x = 3\n", output)
+    @test occursin(r"""
+        Test Summary:   \| Fail  Total +Time
+        failfast        \|    1      1 .*
+          in a function \|    1      1 .*
+        """, output)
+    @test !occursin("not reached", output)
 end
 
 @testset "io argument for Test output functions" begin

@@ -13,7 +13,7 @@ The currently supported profilers are:
 #### From C/C++ code
 
 To add new zones, use the `JL_TIMING` macro. You can find numerous examples throughout the codebase by searching for `JL_TIMING`. To add a new type of zone
-you add it to `JL_TIMING_OWNERS` (and possibly `JL_TIMING_EVENTS`).
+you add it to `JL_TIMING_SUBSYSTEMS` in `src/timing.h`.
 
 #### From Julia code
 
@@ -59,7 +59,7 @@ run(TracyProfiler_jll.tracy())
 To run a "headless" instance that saves the trace to disk, use
 
 ```julia
-run(`$(TracyProfiler_jll.capture()) -o mytracefile.tracy`)
+run(`$(TracyProfiler_jll.tracy_capture()) -o mytracefile.tracy`)
 ```
 
 instead.

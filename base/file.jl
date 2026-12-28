@@ -375,24 +375,30 @@ function checkfor_mv_cp_cptree(src::AbstractString, dst::AbstractString, txt::Ab
                                force::Bool=false, follow_symlinks::Bool=false)
     src_path = _resolved_path(src, !follow_symlinks)
     dst_path = _resolved_path(dst, true)
+    src_stat = follow_symlinks ? stat(src) : lstat(src)
+    if src_stat.ioerrno != 0 && ispath(dst)
+        # Without a source, `dst` must not be removed, nor `force=true` be recommended.
+        uv_error("stat($(repr(src)))", src_stat.ioerrno)
+    end
     if isdir(src) && (follow_symlinks || !islink(src)) && dst_path != src_path && _is_within(dst_path, src_path)
         throw(ArgumentError("'$dst' is inside '$src'; a directory cannot be moved or copied into itself."))
     end
     if ispath(dst)
+        # `force=true` does not help in these two cases, so they come before the advice to use it.
+        # Check for issue when: (src == dst) or when one is a link to the other
+        # https://github.com/JuliaLang/julia/pull/11172#issuecomment-100391076
+        if Base.samefile(src, dst)
+            abs_src = _resolved_path(src, false)
+            abs_dst = _resolved_path(dst, false)
+            throw(ArgumentError(string("'src' and 'dst' refer to the same file/dir. ",
+                                       "This is not supported.\n  ",
+                                       "`src` refers to: $(abs_src)\n  ",
+                                       "`dst` refers to: $(abs_dst)\n")))
+        end
+        if _is_within(src_path, dst_path)
+            throw(ArgumentError("'$dst' contains '$src', so it cannot be removed before $(txt)."))
+        end
         if force
-            # Check for issue when: (src == dst) or when one is a link to the other
-            # https://github.com/JuliaLang/julia/pull/11172#issuecomment-100391076
-            if Base.samefile(src, dst)
-                abs_src = islink(src) ? abspath(readlink(src)) : abspath(src)
-                abs_dst = islink(dst) ? abspath(readlink(dst)) : abspath(dst)
-                throw(ArgumentError(string("'src' and 'dst' refer to the same file/dir. ",
-                                           "This is not supported.\n  ",
-                                           "`src` refers to: $(abs_src)\n  ",
-                                           "`dst` refers to: $(abs_dst)\n")))
-            end
-            if _is_within(src_path, dst_path)
-                throw(ArgumentError("'$dst' contains '$src', so it cannot be removed before $(txt)."))
-            end
             rm(dst; recursive=true, force=true)
         else
             throw(ArgumentError(string("'$dst' exists. `force=true` ",
@@ -451,8 +457,8 @@ from those of the source file(s), similar to the Unix `cp -p` command.
     Using `force=true` when `dst` is a directory will result in loss of all the contents present
     in the `dst` directory, and `dst` will become a file that has the contents of `src` instead.
 
-!!! compat "Julia 1.13"
-    Prior to Julia 1.13, the file permissions and other metadata were not necessarily
+!!! compat "Julia 1.14"
+    Prior to Julia 1.14, the file permissions and other metadata were not necessarily
     preserved (e.g. the permissions were modified by the current `umask` on Unix systems).
 """
 function cp(src::AbstractString, dst::AbstractString; force::Bool=false,
@@ -524,8 +530,8 @@ end
 function _mv_replace(src::AbstractString, dst::AbstractString)
     # This check is copied from checkfor_mv_cp_cptree
     if ispath(dst) && Base.samefile(src, dst)
-        abs_src = islink(src) ? abspath(readlink(src)) : abspath(src)
-        abs_dst = islink(dst) ? abspath(readlink(dst)) : abspath(dst)
+        abs_src = _resolved_path(src, false)
+        abs_dst = _resolved_path(dst, false)
         throw(ArgumentError(string("'src' and 'dst' refer to the same file/dir. ",
                                    "This is not supported.\n  ",
                                    "`src` refers to: $(abs_src)\n  ",
@@ -645,7 +651,7 @@ end
 """
     prepare_for_deletion(path::AbstractString)
 
-Prepares the given `path` for deletion by ensuring that all directories within that
+Prepare the given `path` for deletion by ensuring that all directories within that
 `path` have write permissions, so that files can be removed from them.  This is
 automatically invoked by methods such as `mktempdir()` to ensure that no matter what
 weird permissions a user may have created directories with within the temporary prefix,
@@ -1527,7 +1533,7 @@ function sendfile(src::AbstractString, dst::AbstractString; force::Bool=true)
     flags = force ? UV_FS_COPYFILE_FICLONE : UV_FS_COPYFILE_FICLONE | UV_FS_COPYFILE_EXCL
     result = ccall(:jl_fs_copyfile, Cint, (Cstring, Cstring, Cint),
                     src, dst, flags % Cint)
-    uv_error("copyfile", result)
+    result < 0 && uv_error("copyfile($(repr(src)), $(repr(dst)))", result)
     return nothing
 end
 

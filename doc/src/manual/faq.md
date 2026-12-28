@@ -1035,9 +1035,10 @@ Modifying OpenBLAS settings or compiling Julia with a different BLAS library, eg
 
 When using Julia in high-performance computing (HPC) facilities with shared filesystems, it is recommended to use a shared
 depot (via the [`JULIA_DEPOT_PATH`](@ref JULIA_DEPOT_PATH) environment variable). Since Julia v1.10, multiple Julia processes on functionally similar
-workers and using the same depot will coordinate via pidfile locks to only spend effort precompiling on one process while the
-others wait. The precompilation process will indicate when the process is precompiling or waiting for another that is
-precompiling. If non-interactive the messages are via `@debug`.
+workers and using the same depot will coordinate via pidfile locks, so that a package is precompiled by one process while the
+others wait for it or precompile other packages. [`JULIA_NUM_PRECOMPILE_TASKS`](@ref JULIA_NUM_PRECOMPILE_TASKS) limits how many
+packages each process precompiles at once. An interactive session shows which process it is waiting for. In a script, set
+`JULIA_DEBUG=loading` to see it.
 
 However, due to caching of binary code, the cache rejection since v1.9 is more strict and users may need to set the
 [`JULIA_CPU_TARGET`](@ref JULIA_CPU_TARGET) environment variable appropriately to get a single cache that is usable throughout the HPC

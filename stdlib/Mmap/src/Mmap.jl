@@ -265,7 +265,8 @@ function Base.open(::Type{SharedMemory}, name::AbstractString, size::Integer;
         end
     else
         try
-            map_access = readonly ? FILE_MAP_READ : FILE_MAP_WRITE
+            # `FILE_MAP_WRITE` alone would not allow `mmap` to use `FILE_MAP_COPY`
+            map_access = readonly ? FILE_MAP_READ : FILE_MAP_READ | FILE_MAP_WRITE
             handle = ccall(:OpenFileMappingW, stdcall, OS_HANDLE, (DWORD, Cint, Cwstring),
                 map_access, # Requested access mode
                 false,      # Cannot be inherited
@@ -472,7 +473,10 @@ function mmap(io::IO,
                 handle = io.handle
             end
 
-            map_access = readonly ? FILE_MAP_READ : FILE_MAP_WRITE
+            # Anonymous memory is private anyway, and `FILE_MAP_COPY` would commit memory for the
+            # whole view a second time.
+            private = !shared && !(io isa SharedMemory && isanonymous(io))
+            map_access = readonly ? FILE_MAP_READ : private ? FILE_MAP_COPY : FILE_MAP_WRITE
             ptr = ccall(:MapViewOfFile, stdcall, Ptr{Cvoid}, (OS_HANDLE, DWORD, DWORD, DWORD, Csize_t),
                 handle,                                                    # Handle to mapping object
                 map_access,                                                # Requested access mode
@@ -623,7 +627,7 @@ end
 """
     Mmap.sync!(array)
 
-Forces synchronization between the in-memory version of a memory-mapped `Array` or
+Force synchronization between the in-memory version of a memory-mapped `Array` or
 [`BitArray`](@ref) and the on-disk version.
 """
 function sync!(m::Array, flags::Integer=MS_SYNC)
@@ -684,7 +688,7 @@ end
 @doc """
     Mmap.madvise!(array, flag::Integer = Mmap.MADV_NORMAL)
 
-Advises the kernel on the intended usage of the memory-mapped `array`, with the intent
+Advise the kernel on the intended usage of the memory-mapped `array`, with the intent
 `flag` being one of the available `MADV_*` constants.
 """
 function madvise!(m::Array, flag::Integer=MADV_NORMAL)

@@ -167,12 +167,12 @@ function validate_tokens(stream::ParseStream)
     fbyte = stream.output[1].byte_span+1  # Start after sentinel
     for i = 2:length(stream.output)
         node = stream.output[i]
-        if !is_terminal(node) || kind(node) == K"TOMBSTONE"
+        if !is_terminal(node)
             continue
         end
 
         k = kind(node)
-        nbyte = fbyte + node.byte_span
+        nbyte = fbyte + node.byte_span # A K"TOMBSTONE" can have bytes too
         tokrange = fbyte:nbyte-1
         error_kind = K"None"
 
@@ -213,8 +213,13 @@ function validate_tokens(stream::ParseStream)
                 read(charbuf, Char)
                 if !eof(charbuf)
                     error_kind = K"ErrorOverLongCharacter"
-                    emit_diagnostic(stream, tokrange,
-                                    error="character literal contains multiple characters")
+                    # If the closing quote is missing, the token usually contains
+                    # all of the text up to the end of the file. The parser has
+                    # already reported an error and put an error node here.
+                    if kind(stream.output[i+1]) != K"error"
+                        emit_diagnostic(stream, tokrange,
+                                        error="character literal contains multiple characters; use double quotes for a string")
+                    end
                 end
             end
         elseif k == K"String" && !has_flags(node, RAW_STRING_FLAG)
@@ -234,6 +239,17 @@ function validate_tokens(stream::ParseStream)
                 _token_error_descriptions[k]
             end
             emit_diagnostic(stream, tokrange, error=msg)
+        elseif k == K"error" && i < length(stream.output) &&
+                kind(stream.output[i+1]) in KSet"string cmdstring"
+            # The closing delimiter of this string is missing, see parse_string().
+            # The error node is where the string ends, usually at the end of the
+            # file. Refer to the whole string, to show where it starts. But if
+            # there's an error inside of the string, that one is more specific
+            # and should come first.
+            str = stream.output[i+1]
+            has_inner_error = any(is_error, view(stream.output, i+1-str.node_span:i-1))
+            str_fbyte = has_inner_error ? fbyte : nbyte - str.byte_span
+            emit_diagnostic(stream, str_fbyte:nbyte-1, error="unterminated string literal")
         end
 
         if error_kind != K"None"
@@ -244,7 +260,17 @@ function validate_tokens(stream::ParseStream)
 
         fbyte = nbyte
     end
-    sort!(stream.diagnostics, by=first_byte)
+    sort_diagnostics!(stream.diagnostics)
+end
+
+# Whether the next three tokens form `...`. The lexer emits every dot as a token
+# of its own, so whitespace is what tells `...` from the `..` and `.+` in `.. .+`.
+function peek_ellipsis(ps)
+    peek(ps) == K"." || return false
+    t2 = peek_token(ps, 2)
+    t3 = peek_token(ps, 3)
+    return kind(t2) == K"." && !preceding_whitespace(t2) &&
+           kind(t3) == K"." && !preceding_whitespace(t3)
 end
 
 function peek_dotted_op_token(ps)
@@ -257,7 +283,7 @@ function peek_dotted_op_token(ps)
             isdotted = false
         elseif !is_operator(t2)
             isdotted = false
-        elseif kind(t2) == K"." && peek(ps, 3) == K"."
+        elseif peek_ellipsis(ps)
             # Treat `..` as dotted K".", unless there's another dot after
             isdotted = false
         else
@@ -288,8 +314,10 @@ function bump_dotted(ps, isdot, t, flags=EMPTY_FLAGS; emit_dot_node=false, remap
             # ambiguous and requires a space (the lexer used to glue these into
             # an invalid operator token). The quote/interpolation/char operators
             # `: :: $ '` begin an operand rather than continuing the operator,
-            # so `a..:b`, `a..$b` and `'a'..'b'` are allowed.
-            if is_operator(nt) && !preceding_whitespace(nt) && !(kind(nt) in KSet": :: $ '")
+            # so `a..:b`, `a..$b` and `'a'..'b'` are allowed. The same goes for
+            # word operators, which are ordinary names here: `a..isa(b, T)`.
+            if is_operator(nt) && !is_word_operator(nt) && !preceding_whitespace(nt) &&
+                    !(kind(nt) in KSet": :: $ '")
                 # a..+b  => (call-i a .. (error-t) (call + b))
                 bump_invisible(ps, K"error", TRIVIA_FLAG,
                     error="`..` here is interpreted as a binary operator. A space is required if followed by another operator.")

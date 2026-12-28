@@ -164,9 +164,9 @@ returned for MIME types with textual representations (such as `"text/html"` or
 `Vector{UInt8}`. (The function `istextmime(mime)` returns whether or not Julia
 treats a given `mime` type as text.)
 
-The optional keyword argument `context` can be set to `:key=>value` pair
-or an `IO` or [`IOContext`](@ref) object whose attributes are used for the I/O
-stream passed to `show`.
+The optional keyword argument `context` can be set to a `:key=>value` pair, a
+tuple of `:key=>value` pairs, or an `IO` or [`IOContext`](@ref) object whose
+attributes are used for the I/O stream passed to `show`.
 
 As a special case, if `x` is an `AbstractString` (for textual MIME types) or a
 `Vector{UInt8}` (for binary MIME types), the `repr` function assumes that
@@ -178,6 +178,9 @@ In particular, `repr("text/plain", x)` is typically a "pretty-printed" version
 of `x` designed for human consumption.  See also [`repr(x)`](@ref) to instead
 return a string corresponding to [`show(x)`](@ref) that may be closer to how
 the value of `x` would be entered in Julia.
+
+!!! compat "Julia 1.15"
+    Passing a tuple to keyword `context` requires Julia 1.15 or later.
 
 # Examples
 ```jldoctest
@@ -305,7 +308,7 @@ const displays = AbstractDisplay[]
 """
     pushdisplay(d::AbstractDisplay)
 
-Pushes a new display `d` on top of the global display-backend stack. Calling `display(x)` or
+Push a new display `d` on top of the global display-backend stack. Calling `display(x)` or
 `display(mime, x)` will display `x` on the topmost compatible backend in the stack (i.e.,
 the topmost backend that does not throw a [`MethodError`](@ref)).
 """
@@ -336,6 +339,23 @@ function reinit_displays()
 end
 
 xdisplayable(D::AbstractDisplay, @nospecialize args...) = applicable(display, D, args...)
+
+# After `displays[i]` threw the MethodError `e` of `display`, `redisplay` or `show` for `x`: should
+# the displays below it get a turn? Only if there is one, and if `e` means that `displays[i]` can't
+# display `x`. A MethodError of `show` means this if `x` has no `show` method for the MIME type, or
+# has one that passed the MIME type on to a value that has none. Any other one is a mistake in some
+# `show` method, which may have written a part of its output already.
+function trynextdisplay(e::MethodError, i::Int, @nospecialize x)
+    if e.f === show
+        args = e.args
+        isa(args, Tuple{Any,MIME,Any}) || return false
+        args[3] === x || applicable(show, args[1], args[2], x) || return false
+    end
+    for j = i-1:-1:1
+        xdisplayable(displays[j], x) && return true
+    end
+    return false
+end
 
 """
     display(x)
@@ -370,12 +390,12 @@ function display(@nospecialize x)
             try
                 return display(displays[i], x)
             catch e
-                isa(e, MethodError) && (e.f === display || e.f === show) ||
-                    rethrow()
+                isa(e, MethodError) && (e.f === display || e.f === show) &&
+                    trynextdisplay(e, i, x) || rethrow()
             end
         end
     end
-    throw(MethodError(display, (x,)))
+    throw(undisplayable_error(display, x))
 end
 
 function display(m::MIME, @nospecialize x)
@@ -389,7 +409,22 @@ function display(m::MIME, @nospecialize x)
             end
         end
     end
-    throw(MethodError(display, (m, x)))
+    throw(undisplayable_error(display, m, x))
+end
+
+# The error to throw if no display in the stack took `args`; `f` is `display` or `redisplay`.
+# `xdisplayable` is false for an ambiguous call, too. If that is why a display was skipped, this
+# is the error of that call, because it lists the methods. If there are several such displays,
+# it is the bottom one, which would have been the last resort.
+function undisplayable_error(f, @nospecialize args...)
+    for d in displays
+        xdisplayable(d, args...) && continue
+        dargs = (d, args...)
+        if !isempty(Base.methods_including_ambiguous(display, Base.typesof(dargs...)))
+            return MethodError(display, dargs, Base.tls_world_age())
+        end
+    end
+    return MethodError(f, args)
 end
 
 displayable(d::D, ::MIME{mime}) where {D<:AbstractDisplay,mime} =
@@ -429,12 +464,12 @@ function redisplay(@nospecialize x)
             try
                 return redisplay(displays[i], x)
             catch e
-                isa(e, MethodError) && e.f in (redisplay, display, show) ||
-                    rethrow()
+                isa(e, MethodError) && e.f in (redisplay, display, show) &&
+                    trynextdisplay(e, i, x) || rethrow()
             end
         end
     end
-    throw(MethodError(redisplay, (x,)))
+    throw(undisplayable_error(redisplay, x))
 end
 
 function redisplay(m::Union{MIME,AbstractString}, @nospecialize x)
@@ -448,7 +483,7 @@ function redisplay(m::Union{MIME,AbstractString}, @nospecialize x)
             end
         end
     end
-    throw(MethodError(redisplay, (m, x)))
+    throw(undisplayable_error(redisplay, MIME(m), x))
 end
 
 # default redisplay is simply to call display

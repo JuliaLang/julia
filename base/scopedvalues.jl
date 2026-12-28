@@ -165,7 +165,7 @@ true
 """
 function get(val::AbstractScopedValue{T}) where {T}
     scope = Core.current_scope()::Union{Scope, Nothing}
-    if scope === nothing
+    if scope === nothing || (scope.only_cancel_token && !(val isa Base.CancelTokenKey))
         !hasdefault(val) && return nothing
         return Some{T}(getdefault(val))
     end

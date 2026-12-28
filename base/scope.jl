@@ -23,16 +23,21 @@ const ScopeStorage = PersistentDict{AbstractScopedValue, Any}
 
 struct Scope
     values::ScopeStorage
+    # Whether `values` holds nothing but `CANCEL_TOKEN`. That is the scope which scripts
+    # and the REPL run in, so reads of all other scoped values skip the lookup there.
+    only_cancel_token::Bool
+    Scope(values::ScopeStorage, only_cancel_token::Bool) = new(values, only_cancel_token)
 end
 
 Scope(scope::Scope) = scope
 
 function Scope(parent::Union{Nothing, Scope}, key::AbstractScopedValue{T}, value) where T
     val = convert(T, value)
+    is_cancel_token = key isa CancelTokenKey
     if parent === nothing
-        return Scope(ScopeStorage(key=>val))
+        return Scope(ScopeStorage(key=>val), is_cancel_token)
     end
-    return Scope(ScopeStorage(parent.values, key=>val))
+    return Scope(ScopeStorage(parent.values, key=>val), is_cancel_token && parent.only_cancel_token)
 end
 
 function Scope(scope, pair::Pair{<:AbstractScopedValue})

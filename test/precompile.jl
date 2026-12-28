@@ -1,6 +1,6 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-using Test, Distributed, Random, Logging, Libdl, Sockets
+using Test, Distributed, Random, Logging, Libdl, Sockets, Serialization
 using REPL # testing the doc lookup function should be outside of the scope of this file, but is currently tested here
 
 include("precompile_utils.jl")
@@ -241,6 +241,15 @@ precompile_test_harness(false) do dir
               const gr54932 = GlobalRef(Base, gensym(:hash54932))
               const dict54932 = Dict(gr54932 => :found)
 
+              # bindings that the image of their module doesn't have, and some that are in an image
+              const binding_grs = [GlobalRef(m, name)
+                  for m in (Base, Main, Base.Iterators, @__MODULE__, Bar)
+                  for name in (:sum, :not_defined_1, :not_defined_2, :not_defined_3)]
+              const binding_keys = Any[binding_grs; map(gr -> gr.binding, binding_grs)]
+              const binding_oids = map(objectid, binding_keys)
+              const binding_iddict = IdDict{Any,Int}(k => i for (i, k) in pairs(binding_keys))
+              const binding_dict = Dict{Any,Int}(k => i for (i, k) in pairs(binding_keys))
+
               # issue #28998
               const x28998 = [missing, 2, missing, 6, missing,
                               missing, missing, missing,
@@ -252,6 +261,19 @@ precompile_test_harness(false) do dir
                   global const some_linfo = Core.Compiler.specialize_method(some_method,
                       Tuple{typeof(Base.include), Module, String}, Core.svec())
               end
+
+              # issue #52915
+              const linfos52915 = [
+                  # the last one is of a method of this module, the others are not
+                  Base.specialize_method(which(sig), sig, Core.svec()) for sig in Any[
+                      Tuple{typeof(Base.include), Module, String},
+                      Tuple{typeof(Base.include), Module, SubString{String}},
+                      Tuple{typeof(Base.include), Module, Union{String, SubString{String}}},
+                      Tuple{typeof(Base.include), Module, SubString{T}} where T<:AbstractString,
+                      Tuple{typeof(Base.include), Module, SubString{T}} where T<:Union{String, SubString{String}},
+                      Tuple{typeof(foo), Int}]]
+              const oids52915 = map(objectid, linfos52915)
+              const dict52915 = IdDict{Core.MethodInstance,Int}(mi => i for (i, mi) in pairs(linfos52915))
 
               g() = override(1.0)
               Test.@test g() === 2.0 # compile this
@@ -339,6 +361,11 @@ precompile_test_harness(false) do dir
     @eval $Foo2.overridenc(::Int) = rand() + 97.0
     @eval $Foo2.overridenc(::Float32) = rand() + 100.0
 
+    # Issue #52915: `Foo` has the same specializations, but with another name for the type variable
+    linfos52915 = [Base.specialize_method(which(sig), sig, Core.svec()) for sig in Any[
+        Tuple{typeof(Base.include), Module, SubString{S}} where S<:AbstractString,
+        Tuple{typeof(Base.include), Module, SubString{S}} where S<:Union{String, SubString{String}}]]
+
     Foo = Base.require(Main, Foo_module)
     Base.invokelatest() do # use invokelatest to see the results of loading the compile
         @test Foo.foo(17) == 18
@@ -368,12 +395,27 @@ precompile_test_harness(false) do dir
         @test Foo.d29936a === Dict
         @test Foo.d29936b === Dict{K,V} where {V,K}
 
+        # the ids of bindings and `GlobalRef`s don't change when the image is loaded
+        @test allunique(Foo.binding_oids)
+        @test map(objectid, Foo.binding_keys) == Foo.binding_oids
+        @test [get(Foo.binding_iddict, k, 0) for k in Foo.binding_keys] == eachindex(Foo.binding_keys)
+        @test [get(Foo.binding_dict, k, 0) for k in Foo.binding_keys] == eachindex(Foo.binding_keys)
+        # a binding of a module that isn't in an image has an id of its own
+        m1, m2 = Module(:SameName), Module(:SameName)
+        @test objectid(GlobalRef(m1, :x).binding) != objectid(GlobalRef(m2, :x).binding)
+
         gr = Foo.gr54932
         fresh = GlobalRef(gr.mod, gr.name)
         @test isequal(gr, fresh)
         @test hash(gr) == hash(fresh)
         @test Foo.dict54932[gr] === :found
         @test Foo.dict54932[fresh] === :found
+
+        # Issue #52915
+        @test Foo.linfos52915[4] === linfos52915[1]
+        @test Foo.linfos52915[5] === linfos52915[2]
+        @test map(objectid, Foo.linfos52915) == Foo.oids52915
+        @test [get(Foo.dict52915, mi, 0) for mi in Foo.linfos52915] == 1:6
 
         @test Foo.x28998[end] == 6
 
@@ -1873,6 +1915,56 @@ precompile_test_harness("Issue #38312") do load_path
           pointer_from_objref((@eval (using Bar38312; Bar38312)).TheType)
 end
 
+# With several CPU targets, the address of a function is known only when the image is loaded,
+# also where it is in a constant, such as those that codegen makes for the fields of a closure
+if Base.JLOptions().use_pkgimages == 1
+    precompile_test_harness("Constants with functions for several CPU targets") do load_path
+        write(joinpath(load_path, "FunctionConstants.jl"),
+            """
+            module FunctionConstants
+            using Base.Experimental: @opaque
+            callee(x) = 2x
+            create() = @opaque (x::Int)->callee(x)
+            precompile(create, ())
+            # `@sumto` has a loop, so it is also cloned for the target without `clone_all`
+            sumto(n::Int64) = Base.llvmcall((\"""
+                @table = private unnamed_addr constant { i64, ptr } { i64 1, ptr @sumto }
+                define internal i64 @sumto(i64 %n) noinline {
+                top:
+                    br label %loop
+                loop:
+                    %i = phi i64 [ 0, %top ], [ %inext, %loop ]
+                    %s = phi i64 [ 0, %top ], [ %snext, %loop ]
+                    %snext = add i64 %s, %i
+                    %inext = add i64 %i, 1
+                    %more = icmp ule i64 %inext, %n
+                    br i1 %more, label %loop, label %done
+                done:
+                    ret i64 %snext
+                }
+                define i64 @entry(i64 %n) {
+                    %p = getelementptr { i64, ptr }, ptr @table, i64 0, i32 1
+                    %f = load ptr, ptr %p
+                    %r = call i64 %f(i64 %n)
+                    ret i64 %r
+                }
+                \""", "entry"), Int64, Tuple{Int64}, n)
+            precompile(sumto, (Int64,))
+            end
+            """)
+        withenv("JULIA_CPU_TARGET" => "native;native,clone_all;native,base(1)") do
+            Base.compilecache(Base.PkgId("FunctionConstants"))
+        end
+        M = @eval (using FunctionConstants; FunctionConstants)
+        invokelatest() do
+            oc = M.create()
+            @test oc(4) === 8
+            @test Any[oc][1](4) === 8 # the entry point for boxed arguments
+            @test M.sumto(Int64(4)) === Int64(10)
+        end
+    end
+end
+
 precompile_test_harness("Opaque Closure") do load_path
     write(joinpath(load_path, "OCPrecompile.jl"),
         """
@@ -1884,6 +1976,73 @@ precompile_test_harness("Opaque Closure") do load_path
     Base.compilecache(Base.PkgId("OCPrecompile"))
     f = (@eval (using OCPrecompile; OCPrecompile)).f
     @test Base.invokelatest(f, 1)(2) == 3
+end
+
+# A method that creates an opaque closure (issue #55073), and possibly calls it (issue #61968),
+# is used from the package image, and is still invalidated together with the closure.
+precompile_test_harness("Opaque Closure creation") do load_path
+    write(joinpath(load_path, "OCCreation.jl"),
+        """
+        module OCCreation
+        using Base.Experimental: @opaque
+        callee(x) = 2x
+        const str = "constant"
+        create() = @opaque (x::Int)->callee(x)
+        # the type of the environment is not concrete, so this calls the runtime
+        create_dynamic(y) = (z = Base.inferencebarrier(true) ? y : []; @opaque (x::Int)->callee(x + z))
+        # calls that are not inlined are linked to the code of the closure
+        function create_call(y)
+            oc = @opaque Tuple{Int,Int}->Int (a, b)->(@noinline; callee(100a + 10b + y))
+            return oc, oc(1, 2)
+        end
+        function create_call_const()
+            oc = @opaque Tuple{Int}->String (a)->(@noinline; str)
+            return oc, oc(1)
+        end
+        # there is no specialized entry point with varargs
+        function create_call_va(y)
+            oc = @opaque Tuple{Int,Vararg{Int}}->Int (a, b...)->(@noinline; a + y + length(b))
+            return oc, oc(1, 2, 3)
+        end
+        precompile(create, ())
+        precompile(create_dynamic, (Int,))
+        precompile(create_call, (Int,))
+        precompile(create_call_const, ())
+        precompile(create_call_va, (Int,))
+        end
+        """)
+    Base.compilecache(Base.PkgId("OCCreation"))
+    M = @eval (using OCCreation; OCCreation)
+    invokelatest() do
+        for (f, argtypes) in ((M.create, ()), (M.create_dynamic, (Int,)),
+                              (M.create_call, (Int,)), (M.create_call_const, ()),
+                              (M.create_call_va, (Int,)))
+            mi = only(Base.method_instances(f, argtypes, Base.get_world_counter()))
+            @test mi.cache.max_world === typemax(UInt)
+            @test mi.cache.invoke != C_NULL
+        end
+        # use both the boxed and the specialized entry point of each closure
+        call(oc::Core.OpaqueClosure, args...) = oc(args...)
+        oc = M.create()
+        @test oc(4) === call(oc, 4) === 8
+        oc = M.create_dynamic(3)
+        @test oc(4) === call(oc, 4) === 14
+        oc, val = M.create_call(3)
+        @test val === 246
+        @test oc(4, 5) === call(oc, 4, 5) === 906
+        oc, val = M.create_call_const()
+        @test val === M.str
+        @test oc(4) === call(oc, 4) === M.str
+        oc, val = M.create_call_va(3)
+        @test val === 6
+        @test oc(4, 5, 6) === call(oc, 4, 5, 6) === 9
+    end
+    # the return type of the closure is inferred, so this affects the methods that create it
+    @eval M callee(x::Int) = "new"
+    invokelatest() do
+        @test M.create()(4) === "new"
+        @test M.create_dynamic(3)(4) === "new"
+    end
 end
 
 # issue #39405
@@ -2102,6 +2261,45 @@ precompile_test_harness("Module immediate serialization") do load_path
     end
 end
 
+precompile_test_harness("Deserialized functions") do load_path
+    # functions from `Main` are written with their methods, so `deserialize` makes new ones
+    file = joinpath(load_path, "functions.jls")
+    @invokelatest serialize(file, Core.eval(Main, quote
+        (x -> x + 1, x -> (y -> x + y), let; kwf(x; a=2) = x * a; kwf; end)
+    end))
+    write(joinpath(load_path, "DeserializedFunctions.jl"),
+          """
+          module DeserializedFunctions
+          using Serialization
+          const f, g, kwf = deserialize($(repr(file)))
+          # `g` is not precompiled, so that it has to find the type of the inner function
+          callf(x) = f(x)
+          precompile(callf, (Int,))
+          end
+          """)
+    # another package image can refer to these functions
+    write(joinpath(load_path, "UsesDeserializedFunctions.jl"),
+          """
+          module UsesDeserializedFunctions
+          using DeserializedFunctions: f
+          callf2(x) = f(f(x))
+          precompile(callf2, (Int,))
+          end
+          """)
+    Base.compilecache(Base.PkgId("DeserializedFunctions"))
+    Base.compilecache(Base.PkgId("UsesDeserializedFunctions"))
+    @eval using DeserializedFunctions, UsesDeserializedFunctions
+    invokelatest() do
+        M = DeserializedFunctions
+        @test length(methods(M.f)) == 1
+        @test M.f(1) == M.callf(1) == 2
+        @test M.g(1)(2) == 3
+        @test M.kwf(3) == 6
+        @test M.kwf(3; a=3) == 9
+        @test UsesDeserializedFunctions.callf2(1) == 3
+    end
+end
+
 # Issue #65562: a submodule that is no longer bound under its name (here, its binding was
 # deleted and the name defined again) is still in the worklist, so it is saved, but the
 # pre-save walk over the module tree does not visit it, so its bindings may never have been
@@ -2299,6 +2497,51 @@ precompile_test_harness("BadInvalidations") do load_path
     end
 end
 
+# On Windows, a file cannot be renamed or removed while another program has it open, but it can be copied
+precompile_test_harness("new cache files that are open in another program") do load_path
+    for code in (true, false)
+        name = code ? "HeldCacheFile" : "HeldCacheFileNoCode"
+        write(joinpath(load_path, "$name.jl"),
+            """
+            module $name
+            f() = "something"
+            $(code ? "precompile(f, ())" : "")
+            end # module
+            """)
+        script = """
+            const world = Base.get_world_counter()
+            const held = Ref(true)
+            const nrenames = Ref(0)
+            function check_held(path)
+                held[] && startswith(basename(path), "jl_") || return
+                throw(Base.IOError("the file is open in another program", Base.UV_EBUSY))
+            end
+            @eval Base.Filesystem function rename(src::AbstractString, dst::AbstractString)
+                (\$nrenames[] += 1) > 10 && error("too many attempts to move a cache file")
+                \$check_held(src)
+                return Base.invoke_in_world(\$world, rename, src, dst)
+            end
+            @eval Base.Filesystem function unlink(path::AbstractString)
+                \$check_held(path)
+                return Base.invoke_in_world(\$world, unlink, path)
+            end
+            Base.compilecache(Base.PkgId($(repr(name))))
+            nrenames[] > 0 || error("the cache files were not moved with `rename`")
+            held[] = false # so that the temporary files are removed at exit
+            """
+        pathsep = Sys.iswindows() ? ";" : ":"
+        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no -e $script`,
+                     "JULIA_LOAD_PATH" => join(LOAD_PATH, pathsep), "JULIA_DEPOT_PATH" => join(DEPOT_PATH, pathsep))
+        @test success(pipeline(cmd; stdout, stderr))
+        pkg = Base.PkgId(name)
+        @test Base.isprecompiled(pkg)
+        # no other copies, and the temporary files are gone
+        files = readdir(Base.compilecache_dir(pkg))
+        @test filter(startswith("$(name)_"), files) == []
+        @test filter(startswith("jl_"), files) == []
+    end
+end
+
 # https://github.com/JuliaLang/julia/issues/48074
 # A package without code has no .so, so its loaded .ji is the file that cannot be replaced.
 precompile_test_harness("WindowsCacheOverwrite") do load_path
@@ -2325,6 +2568,36 @@ precompile_test_harness("WindowsCacheOverwrite") do load_path
 
         ji_2, ofile_2 = Base.compilecache(Base.PkgId(name))
         @test ofile_2 == (code ? Base.ocachefile_from_cachefile(ji_2) : nothing)
+    end
+end
+
+# A temporary file that cannot be removed does not change the result of the build (#61188)
+precompile_test_harness("temporary file that cannot be removed") do load_path
+    Base.CacheFlags().use_pkgimages || return # no object file to replace
+    for (name, code) in (("KeptTempFile", ""), ("KeptTempFileOptOut", "__precompile__(false)"))
+        # On Windows, this happens while another program has the file open. Here the package replaces
+        # its object file, which is not written without native code, by a directory that is not empty.
+        write(joinpath(load_path, "$name.jl"),
+            """
+            module $name
+            let path = unsafe_string(Base.JLOptions().outputo)
+                rm(path)
+                mkpath(joinpath(path, "dir"))
+            end
+            $code
+            end # module
+            """)
+        pkg = Base.PkgId(name)
+        result = Base.compilecache(pkg)
+        if isempty(code)
+            cachefile, ocachefile = result
+            @test isfile(cachefile)
+            @test ocachefile === nothing
+        else
+            @test result == Base.PrecompilableError()
+        end
+        tmpdir = only(filter(isdir, readdir(Base.compilecache_dir(pkg); join=true)))
+        rm(tmpdir; recursive=true)
     end
 end
 
@@ -2714,6 +2987,30 @@ if Base.get_bool_env("CI", false) && (Sys.ARCH === :x86_64 || Sys.ARCH === :aarc
     end
 end
 
+# The process that writes a package image also runs code for the first target, so that target
+# is limited to the features of the host, but the other targets are not (issue #65613)
+if Sys.ARCH === :x86_64 && Base.JLOptions().use_pkgimages == 1
+    precompile_test_harness("First CPU target beyond the host") do load_path
+        write(joinpath(load_path, "FirstTarget.jl"),
+              """
+              module FirstTarget
+              @noinline f(x) = x & (x + 1) # one instruction with TBM
+              const y = f(11)
+              end
+              """)
+        # Only some old AMD CPUs have TBM
+        ji, _ = withenv("JULIA_CPU_TARGET" => "native,tbm;native,tbm,clone_all") do
+            Base.compilecache(Base.PkgId("FirstTarget"))
+        end
+        targets = Base.parse_image_targets(Base.parse_cache_header(ji)[6])
+        host_has_tbm = occursin("+tbm", ccall(:jl_get_cpu_features, String, ()))
+        @test occursin("+tbm", targets[1].features_en) == host_has_tbm
+        @test occursin("+tbm", targets[2].features_en)
+        @eval using FirstTarget
+        @test invokelatest(() -> FirstTarget.y) == 8
+    end
+end
+
 precompile_test_harness("No backedge precompile") do load_path
     # Test that the system doesn't accidentally forget to revalidate a method without backedges
     write(joinpath(load_path, "NoBackEdges.jl"),
@@ -2809,6 +3106,44 @@ precompile_test_harness("Generated Opaque") do load_path
     end
 end
 
+# issue #62180: an opaque closure refers to native code and a world of the process that created it
+precompile_test_harness("Opaque Closure instances") do load_path
+    for (i, ex) in enumerate(("oc", "Ref(oc)", "[(1, oc)]"))
+        write(joinpath(load_path, "OCInstance$i.jl"),
+            """
+            module OCInstance$i
+            oc = Base.Experimental.@opaque (x::Int) -> 2x
+            const value = $ex
+            oc = nothing
+            end
+            """)
+        err = IOBuffer()
+        @test_throws "Failed to precompile OCInstance$i" Base.compilecache(Base.PkgId("OCInstance$i"), err, err)
+        @test occursin("OpaqueClosure cannot be serialized", String(take!(err)))
+    end
+    # places for one that are empty are no problem
+    write(joinpath(load_path, "OCUnset.jl"),
+        """
+        module OCUnset
+        mutable struct Lazy{T}
+            oc::T
+            Lazy{T}() where {T} = new{T}()
+        end
+        new_oc() = Base.Experimental.@opaque (x::Int) -> 2x
+        const lazy = Lazy{typeof(new_oc())}()
+        const cache = Dict(1 => new_oc())
+        empty!(cache)
+        end
+        """)
+    Base.compilecache(Base.PkgId("OCUnset"))
+    M = @eval (using OCUnset; OCUnset)
+    invokelatest() do
+        @test !isdefined(M.lazy, :oc)
+        M.lazy.oc = M.cache[1] = M.new_oc()
+        @test M.lazy.oc(2) == M.cache[1](2) == 4
+    end
+end
+
 precompile_test_harness("Issue #52063") do load_path
     fname = joinpath(load_path, "i_do_not_exist.jl")
     @test try
@@ -2816,16 +3151,27 @@ precompile_test_harness("Issue #52063") do load_path
     catch e
         @test e isa SystemError
         @test e.prefix == "opening file or folder $(repr(fname))"
+        @test e.errnum == Libc.ENOENT
         true
     end
     touch(fname)
     @test include_dependency(fname) === nothing
+    not_in_dir = joinpath(fname, "file")
+    @test try
+        include_dependency(not_in_dir); false
+    catch e
+        @test e isa SystemError
+        @test e.prefix == "opening file or folder $(repr(not_in_dir))"
+        @test e.errnum == (Sys.iswindows() ? Libc.ENOENT : Libc.ENOTDIR)
+        true
+    end
     chmod(fname, 0x000)
     @test try
         include_dependency(fname); false
     catch e
         @test e isa SystemError
         @test e.prefix == "opening file or folder $(repr(fname))"
+        @test e.errnum == Libc.EACCES
         true
     end skip = (Sys.isunix() && Libc.geteuid() == 0)
     dir = mktempdir() do dir
@@ -2836,6 +3182,7 @@ precompile_test_harness("Issue #52063") do load_path
         catch e
             @test e isa SystemError
             @test e.prefix == "opening file or folder $(repr(dir))"
+            @test e.errnum == Libc.EACCES
             true
         end skip = (Sys.isunix() && Libc.geteuid() == 0)
         dir
@@ -3062,6 +3409,74 @@ precompile_test_harness("No package module") do load_path
     """)
     @test_throws r"Failed to precompile RequireStdlibInPackage" Base.compilecache(Base.identify_package("RequireStdlibInPackage"), io, io)
     @test occursin("package code should instead use it directly from that stdlib", String(take!(io)))
+
+    # a module with the wrong name can't load the dependencies of the package (issue #50952)
+    mkpath(joinpath(load_path, "WrongNameWithImport", "src"))
+    write(joinpath(load_path, "WrongNameWithImport", "Project.toml"), """
+    name = "WrongNameWithImport"
+    uuid = "c5e8c0f2-5d0a-4e0c-9b57-3c1d0c7d1f7e"
+    [deps]
+    Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+    """)
+    entryfile = joinpath(load_path, "WrongNameWithImport", "src", "WrongNameWithImport.jl")
+    message = "package `WrongNameWithImport` is expected to load its dependencies in the module `WrongNameWithImport`"
+    write(entryfile, """
+    module DifferentName
+    import Printf
+    end
+    """)
+    pkg = Base.identify_package("WrongNameWithImport")
+    @test_throws r"Failed to precompile WrongNameWithImport" Base.compilecache(pkg, io, io)
+    err = String(take!(io))
+    @test occursin("Cannot load (`using/import`) module Printf into module DifferentName\n", err)
+    @test occursin(message, err)
+    @test !occursin("in its dependencies", err)
+    # without precompilation, and in a submodule
+    write(entryfile, """
+    __precompile__(false)
+    module DifferentName
+    module Submodule
+    import Printf
+    end
+    end
+    """)
+    @test_throws message Base.require(pkg)
+    # outside of a module
+    write(entryfile, """
+    __precompile__(false)
+    import Printf
+    """)
+    @test_throws message Base.require(pkg)
+    # here the dependency is missing whatever the name of the module is
+    write(entryfile, """
+    module DifferentName
+    import NotADependency
+    end
+    """)
+    @test_throws r"Failed to precompile WrongNameWithImport" Base.compilecache(pkg, io, io)
+    @test occursin("because package WrongNameWithImport does not have NotADependency in its dependencies", String(take!(io)))
+end
+
+# If LLVM reports an error, the code it generated must not get into a package image.
+if Base.JLOptions().use_pkgimages == 1
+    precompile_test_harness("Errors from LLVM code generation") do load_path
+        io = IOBuffer()
+        write(joinpath(load_path, "LLVMErrorInImage.jl"),
+            """
+            module LLVMErrorInImage
+            f() = Base.llvmcall((\"""
+                define i32 @entry() alwaysinline {
+                    %r = call i32 asm "", "={nosuchreg}"()
+                    ret i32 %r
+                }\""", "entry"), Int32, Tuple{})
+            precompile(f, ())
+            end
+            """)
+        @test_throws r"Failed to precompile LLVMErrorInImage" Base.compilecache(Base.identify_package("LLVMErrorInImage"), io, io)
+        err = String(take!(io))
+        @test occursin(r"error: .*nosuchreg", err)
+        @test occursin("LLVM reported errors", err)
+    end
 end
 
 precompile_test_harness("Constprop CodeInstance invalidation") do load_path
@@ -3182,6 +3597,52 @@ precompile_test_harness("inferred code without pkgimages") do load_path
     end
 end
 
+# Each part of an image has a copy of the operators of `@atomic`, so that it can inline them, but
+# only one part can define the slot with the address of the version for the CPU
+if Base.JLOptions().use_pkgimages == 1
+    precompile_test_harness("Atomic operators in images in several parts for several CPU targets") do load_path
+        write(joinpath(load_path, "AtomicOpParts.jl"),
+            raw"""
+            module AtomicOpParts
+            using Base.Cartesian: @nexprs
+            mutable struct A
+                @atomic x::Int64
+            end
+            function op(x, y) # has a loop, so it is also cloned for the target without `clone_all`
+                for _ in 1:3
+                    x = 3x + y
+                end
+                return x
+            end
+            f(a, y) = @atomic a.x op y
+            g(a, y) = @atomic a.x op y
+            precompile(f, (A, Int64))
+            precompile(g, (A, Int64))
+            for i in 1:80 # enough code for two parts
+                h = Symbol(:h, i)
+                @eval function $h(s)
+                    for _ in 1:3
+                        @nexprs 50 j -> s = (s * $i) ⊻ j
+                    end
+                    return s
+                end
+                @eval precompile($h, (Int64,))
+            end
+            end
+            """)
+        withenv("JULIA_CPU_TARGET" => "native;native,clone_all;native,base(1)",
+                "JULIA_IMAGE_THREADS" => "2") do
+            Base.compilecache(Base.PkgId("AtomicOpParts"))
+        end
+        M = @eval (using AtomicOpParts; AtomicOpParts)
+        invokelatest() do
+            a = M.A(1)
+            @test M.f(a, Int64(2)) === (Int64(1) => Int64(53))
+            @test M.g(a, Int64(2)) === (Int64(53) => Int64(1457))
+        end
+    end
+end
+
 precompile_test_harness("llvmcall validation") do load_path
     write(joinpath(load_path, "LLVMCall.jl"),
         """
@@ -3286,6 +3747,36 @@ precompile_test_harness("inlined frames of code compiled after loading") do load
         any(fr -> fr.func === :middle && fr.inlined && basename(String(fr.file)) == "InlinedFrames.jl", st)
     """
     @test readchomp(`$(Base.julia_cmd()) --startup-file=no --pkgimages=no -E $(testcode)`) == "true"
+end
+
+precompile_test_harness("line numbers of code inferred again for the image") do load_path
+    write(joinpath(load_path, "InferredAgain.jl"),
+        """
+        module InferredAgain
+        g(n) = n <= 0 ? 0 : f(n - 1)
+        @noinline function f(n)
+            x = g(n - 1) + g(n - 2) + g(n - 3)
+            n == 0 && error("stop") # line 5
+            return x
+        end
+        # Infer `f` as part of a cycle, where `g` is not inlined into it, and compile that
+        Base.infer_return_type(g, (Int,))
+        f(1)
+        # Drop its source, as loading it from an image does. The code of this image is then
+        # from another inference, which inlines `g`
+        let ci = Base.method_instance(f, (Int,)).cache
+            @atomic :release ci.inferred = nothing
+        end
+        end
+        """)
+    testcode = """
+        insert!(LOAD_PATH, 1, $(repr(load_path)))
+        insert!(DEPOT_PATH, 1, $(repr(load_path)))
+        using InferredAgain
+        st = try InferredAgain.f(0) catch; stacktrace(catch_backtrace()) end
+        only(fr.line for fr in st if fr.func === :f)
+    """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no --pkgimages=yes -E $(testcode)`) == "5"
 end
 
 precompile_test_harness("BindingReplaceDisallow") do load_path
@@ -3811,6 +4302,90 @@ end
     end
 end
 
+# The project lists dependencies that the manifest lacks, as after adding them without `Pkg.resolve()` (#60053)
+@testset "dependencies missing from the manifest" begin
+    mkdepottempdir() do depot
+        root, other, notinstalled = "e2000000-0000-0000-0000-00000000000" .* ("1", "2", "3")
+        dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
+        otherpath = mkpath(joinpath(depot, "dev", "Other"))
+        mkpath(joinpath(otherpath, "src"))
+        mkpath(joinpath(otherpath, "ext"))
+        write(joinpath(otherpath, "Project.toml"), """
+            name = "Other"
+            uuid = "$other"
+
+            [weakdeps]
+            NotInstalled = "$notinstalled"
+
+            [extensions]
+            OtherExt = "NotInstalled"
+            """)
+        write(joinpath(otherpath, "src", "Other.jl"), "module Other end")
+        write(joinpath(otherpath, "ext", "OtherExt.jl"), "module OtherExt\nusing Other, NotInstalled\nend")
+        deps = """
+            [deps]
+            Dates = "$dates"
+            NotInstalled = "$notinstalled"
+            Other = "$other"
+            """
+        # `extra` is what the entry of `Other` has besides
+        function write_env(name, project, extra="")
+            dir = mkpath(joinpath(depot, name))
+            write(joinpath(dir, "Project.toml"), project)
+            write(joinpath(dir, "Manifest.toml"), """
+                manifest_format = "2.0"
+
+                [[deps.Other]]
+                path = $(repr(otherpath))
+                uuid = "$other"
+                $extra
+                    [deps.Other.weakdeps]
+                    NotInstalled = "$notinstalled"
+
+                    [deps.Other.extensions]
+                    OtherExt = "NotInstalled"
+                """)
+            return dir
+        end
+        # The depot path lacks the caches of the standard libraries, so Dates has to be precompiled before Root.
+        function run_env(dir, code)
+            out, err = IOBuffer(), IOBuffer()
+            cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --color=no --project=$dir -e $code`,
+                         "JULIA_DEPOT_PATH" => depot, "JULIA_LOAD_PATH" => "@")
+            ok = success(pipeline(cmd; stdout=out, stderr=err))
+            return ok, takestring!(out), takestring!(err)
+        end
+
+        rootdir = write_env("Root", "name = \"Root\"\nuuid = \"$root\"\n" * deps)
+        rootfile = joinpath(mkpath(joinpath(rootdir, "src")), "Root.jl")
+        write(rootfile, "module Root\nusing Dates, Other\nend")
+        env = Base.Precompilation.ExplicitEnv(joinpath(rootdir, "Project.toml"))
+        @test issetequal(env.deps[Base.UUID(root)], Base.UUID.((dates, other)))
+        @test env.lookup_strategy[Base.UUID(dates)] === nothing
+        @test env.lookup_strategy[Base.UUID(notinstalled)] === missing
+
+        ok, out, err = run_env(rootdir, "using Root; print(Root.Dates.Day(1))")
+        @test ok && out == "1 day"
+        ok, out, err = run_env(rootdir, "print(length(Base.Precompilation.precompilepkgs()))")
+        @test ok && out == "3" # Root, Dates and Other
+        # a package that does load what is missing gets the error of loading
+        write(rootfile, "module Root\nusing NotInstalled\nend")
+        ok, out, err = run_env(rootdir, "using Root")
+        @test !ok && occursin("Package NotInstalled [$notinstalled] is required but does not seem to be installed", err)
+
+        # In a project that isn't a package, the missing dependency is only the trigger of an extension
+        ok, out, err = run_env(write_env("plain", deps), "using Other; print(length(Base.Precompilation.precompilepkgs()))")
+        @test ok && out == "2" # Dates and Other
+        @test !occursin("OtherExt", err)
+
+        # The manifest itself can list a dependency that has no entry
+        for (name, extra) in ("names" => "deps = [\"Foo\"]", "uuids" => "deps = {Foo = \"$root\"}")
+            ok, out, err = run_env(write_env(name, deps, extra), "using Other; print(length(Base.Precompilation.precompilepkgs()))")
+            @test ok && out == "2"
+        end
+    end
+end
+
 @testset "ExplicitEnv takes the project and stdlib extensions from where loading does" begin
     mktempdir() do dir
         root, dep1, dep2 = Base.UUID.("e1000000-0000-0000-0000-00000000000" .* ("1", "2", "3"))
@@ -3871,6 +4446,69 @@ end
     end
 end
 
+@testset "extensions that an extension depends on" begin
+    mktempdir() do dir
+        a, b, c, d, e = Base.UUID.("e5000000-0000-0000-0000-00000000000" .* string.(1:5))
+        project_file = joinpath(dir, "Project.toml")
+        write(project_file, """
+            [deps]
+            A = "$a"
+            B = "$b"
+            D = "$d"
+            """)
+        write(joinpath(dir, "Manifest.toml"), """
+            manifest_format = "2.0"
+
+            [[deps.A]]
+            path = "A"
+            uuid = "$a"
+            weakdeps = ["B", "C"]
+
+                [deps.A.extensions]
+                ABExt = "B"
+                ABCExt = ["B", "C"]
+
+            [[deps.B]]
+            deps = ["C", "E"]
+            path = "B"
+            uuid = "$b"
+
+            [[deps.C]]
+            path = "C"
+            uuid = "$c"
+            weakdeps = ["B"]
+
+                [deps.C.extensions]
+                CBExt = "B"
+
+            [[deps.D]]
+            path = "D"
+            uuid = "$d"
+            weakdeps = ["A"]
+
+                [deps.D.extensions]
+                DAExt = "A"
+
+            [[deps.E]]
+            path = "E"
+            uuid = "$e"
+            weakdeps = ["B"]
+
+                [deps.E.extensions]
+                EBExt = "B"
+            """)
+        env = Base.Precompilation.ExplicitEnv(project_file)
+        graph = Base.Precompilation.build_dep_graph(env, false, false, Base.PkgId[])
+        ext_deps(name) = sort!([dep.name for (ext, deps) in graph.direct_deps if ext.name == name for dep in deps if haskey(graph.ext_to_parent, dep)])
+        # B depends on C and E, so it loads these extensions alone, and neither depends on the other
+        @test ext_deps("CBExt") == ext_deps("EBExt") == []
+        @test ext_deps("ABExt") == ["CBExt", "EBExt"]
+        # a strict superset of the triggers of ABExt and CBExt
+        @test ext_deps("ABCExt") == ["ABExt", "CBExt", "EBExt"]
+        @test ext_deps("DAExt") == []
+    end
+end
+
 # Write dev packages, given as (name, uuid, deps), into the depot, and a project that depends on all of them
 function write_precompile_env(depot, pkgs)
     project = "[deps]\n"
@@ -3916,6 +4554,30 @@ end
 
 has_cachefile(depot, name) =
     (dir = joinpath(depot, "compiled", "v$(VERSION.major).$(VERSION.minor)", name); isdir(dir) && any(endswith(".ji"), readdir(dir)))
+
+# If the pipe for a worker can't be opened, the next package still gets the slot.
+# Runs in a subprocess so a regression can be timed out and killed.
+Sys.isunix() && @testset "precompilepkgs without a file descriptor for a worker" begin
+    mkdepottempdir() do depot
+        project_path = write_precompile_env(depot, [
+            ("FirstPkg", "c2300000-0000-0000-0000-000000000004", String[]),
+            ("SecondPkg", "c2300000-0000-0000-0000-000000000005", String[])])
+        script = """
+            files = IOStream[]
+            try; while true; push!(files, open("/dev/null")); end; catch; end
+            close(pop!(files)) # a pipe needs two
+            Base.Precompilation.precompilepkgs(; io=devnull)
+            """
+        cmd = `sh -c 'ulimit -n 100 && exec "$@"' sh $(Base.julia_cmd()) --startup-file=no --project=$project_path -e $script`
+        cmd = addenv(cmd, "JULIA_DEPOT_PATH" => depot, "JULIA_NUM_PRECOMPILE_TASKS" => "1")
+        errors = IOBuffer()
+        p = run(pipeline(ignorestatus(cmd); stderr=errors); wait=false)
+        timer = Timer(_ -> kill(p, Base.SIGKILL), 120)
+        wait(p)
+        close(timer)
+        @test count("EMFILE", takestring!(errors)) == 2
+    end
+end
 
 # Packages in a dependency cycle, and their dependents, are reported and skipped
 @testset "precompilepkgs with circular dependencies" begin
@@ -4008,12 +4670,55 @@ end
     end
 
     a, b = Base.PkgId(Base.UUID(1), "A"), Base.PkgId(Base.UUID(2), "B")
-    entries = [Base.PreresolvedPkg(a, [b, a], Base.PkgLoadSpec("/src/\$A.jl", (1, 14)), "/A.ji", UInt128(0), ["AExt" => [b]]),
-               Base.PreresolvedPkg(b, Base.PkgId[], nothing, nothing, UInt128(7) << 64 | 9, nothing)]
+    entries = [Base.PreresolvedPkg(a, [b, a], Base.PkgLoadSpec("/src/\$A.jl", (1, 14)), "/A.ji", UInt128(0), ["AExt" => [b]], false),
+               Base.PreresolvedPkg(b, Base.PkgId[], nothing, nothing, UInt128(7) << 64 | 9, nothing, true)]
     roundtrip = Core.eval(Main, Meta.parse(Base._preresolved_str(entries)))
     @test roundtrip isa Vector{Base.PreresolvedPkg}
     @test all(e -> all(f -> getfield(e[1], f) == getfield(e[2], f), fieldnames(Base.PreresolvedPkg)), zip(entries, roundtrip))
     @test isempty(Core.eval(Main, Meta.parse(Base._preresolved_str(Base.PreresolvedPkg[]))))
+end
+
+# A package that loads one with `__precompile__(false)`, directly or not, cannot be precompiled
+# either. That is not a failure, so loading falls back to its source.
+@testset "dependents of a package with `__precompile__(false)`" begin
+    mkdepottempdir() do depot
+        project_path = write_precompile_env(depot, [
+            ("OptOutTrigger", "b2000000-0000-0000-0000-000000000001", String[]),
+            ("OptOut", "b2000000-0000-0000-0000-000000000002", ["OptOutTrigger"]),
+            ("OptOutDirect", "b2000000-0000-0000-0000-000000000003", ["OptOut"]),
+            ("OptOutIndirect", "b2000000-0000-0000-0000-000000000004", ["OptOutDirect"]),
+            ("OptOutUnused", "b2000000-0000-0000-0000-000000000005", ["OptOut"]),
+        ])
+        opt_out_path = joinpath(depot, "dev", "OptOut")
+        write(joinpath(opt_out_path, "src", "OptOut.jl"), "__precompile__(false)\nmodule OptOut\nimport OptOutTrigger\nend\n")
+        # requested along with OptOut when that is loaded
+        mkpath(joinpath(opt_out_path, "ext"))
+        write(joinpath(opt_out_path, "ext", "OptOutExt.jl"), "module OptOutExt\nimport OptOut\nend\n")
+        manifest_path = joinpath(project_path, "Manifest.toml")
+        write(manifest_path, replace(read(manifest_path, String),
+            "path = \"../dev/OptOut\"" => "extensions = {OptOutExt = \"OptOutTrigger\"}\npath = \"../dev/OptOut\""))
+        # depends on OptOut without loading it, so it can be precompiled
+        write(joinpath(depot, "dev", "OptOutUnused", "src", "OptOutUnused.jl"), "module OptOutUnused\nend\n")
+        with_precompile_env(depot, project_path) do
+            io = IOBuffer()
+            paths = Base.Precompilation.precompilepkgs(; io=IOContext(io, :color => false), fancyprint=false)
+            output = takestring!(io)
+            @test length(paths) == 2
+            @test all(name -> occursin(Regex("✓ $name\$", "m"), output), ("OptOutTrigger", "OptOutUnused"))
+            @test all(name -> occursin(Regex("\\? $name\$", "m"), output),
+                      ("OptOut", "OptOut → OptOutExt", "OptOutDirect", "OptOutIndirect"))
+            @test !occursin("not available with flags", output)
+        end
+
+        julia = addenv(`$(Base.julia_cmd()) --startup-file=no --project=$project_path`,
+                       "JULIA_DEPOT_PATH" => depot, "JULIA_LOAD_PATH" => "@")
+        for preload in ("", "using OptOut; ")
+            script = preload * "using OptOutIndirect; print(OptOutIndirect.OptOutDirect.OptOut)"
+            err = IOBuffer()
+            @test read(pipeline(ignorestatus(`$julia -e $script`); stderr=err), String) == "OptOut"
+            @test !occursin("not available with flags", takestring!(err))
+        end
+    end
 end
 
 # Verbose mode prints a per-package breakdown of where the precompile time went
@@ -4059,11 +4764,12 @@ end
     pid = Int32(getpid())
     stats = PC.process_stats(pid)
     @test PC.process_stats(Int32(-1)) == (cpu_ns=UInt64(0), rss_bytes=UInt64(0))
-    job = PC.PrecompileJob()
+    packages = PC.RequestedPackages("", PC.build_dep_graph(PC.ExplicitEnv(nothing), false, false, Base.PkgId[]))
+    job = PC.PrecompileJob(packages)
     PC.set_pid!(job, pid)
     jobs = Dict{PC.PkgConfig, PC.PrecompileJob}(
         (Base.PkgId("WithPid"), `` => Base.CacheFlags()) => job,
-        (Base.PkgId("NoPid"), `` => Base.CacheFlags()) => PC.PrecompileJob())
+        (Base.PkgId("NoPid"), `` => Base.CacheFlags()) => PC.PrecompileJob(packages))
     cpu_pcts = Dict{Int32, Float64}()
     rss = Dict{Int32, UInt64}()
     prev_cpu_times = Dict{Int32, UInt64}()
@@ -4092,7 +4798,7 @@ function write_blocking_pkg(depot, name, deps, started, signal)
     write(joinpath(depot, "dev", name, "src", "$name.jl"), """
         module $name
         $(join(("import $dep\n" for dep in deps)))
-        touch($(repr(started)))
+        write($(repr(started)), string(getpid()))
         while !isfile($(repr(signal)))
             sleep(0.05)
         end
@@ -4101,6 +4807,96 @@ function write_blocking_pkg(depot, name, deps, started, signal)
 end
 
 wait_until(f) = while !f(); sleep(0.05); end
+
+# Each request gets the cache files and the errors of its own packages and flags, whether it started
+# the run or was merged into it
+@testset "results of merged precompilepkgs requests" begin
+    mkdepottempdir() do depot
+        flagfile(name) = joinpath(depot, name)
+        project_path = write_precompile_env(depot, [
+            ("BlockingPkg", "c1400000-0000-0000-0000-000000000001", String[]),
+            ("UserPkg", "c1400000-0000-0000-0000-000000000002", ["BlockingPkg"]),
+            ("FailingPkg", "c1400000-0000-0000-0000-000000000003", String[]),
+            ("DependentPkg", "c1400000-0000-0000-0000-000000000004", ["FailingPkg"]),
+            ("PickyPkg", "c1400000-0000-0000-0000-000000000005", String[]),
+        ])
+        write_blocking_pkg(depot, "BlockingPkg", String[], flagfile("started"), flagfile("signal"))
+        write_blocking_pkg(depot, "FailingPkg", String[], flagfile("failing"), flagfile("fail"))
+        check_bounds = Base.CacheFlags().check_bounds == 1 ? 2 : 1
+        other_flags = `--check-bounds=$(check_bounds == 1 ? "yes" : "no")` => Base.CacheFlags(; check_bounds)
+        for (name, fails) in ("FailingPkg" => "true", "PickyPkg" => "Base.JLOptions().check_bounds == $check_bounds")
+            open(io -> print(io, "$fails && error(\"expected failure\")"), joinpath(depot, "dev", name, "src", "$name.jl"), "a")
+        end
+        with_precompile_env(depot, project_path) do
+            BG = Base.Precompilation.BG
+            request(names...; kws...) = @async sort!(basename.(dirname.(Base.Precompilation.precompilepkgs(
+                collect(Base.identify_package.(names)); ignore_loaded=false, io=IOBuffer(), fancyprint=false, kws...))))
+            starter = request("BlockingPkg", "PickyPkg"; _from_loading=true)
+            local same, internal, unknown, gone, user, failing
+            try
+                wait_until(() -> isfile(flagfile("started")) && has_cachefile(depot, "PickyPkg") || istaskdone(starter))
+                same = request("BlockingPkg", "PickyPkg")
+                internal = request("PickyPkg"; configs=other_flags, internal_call=true)
+                unknown = @async Base.Precompilation.precompilepkgs(["UnknownPkg"]; io=devnull)
+                gone = request("FailingPkg"; _from_loading=true)
+                wait_until(() -> isfile(flagfile("failing")) || istaskdone(starter))
+                schedule(gone, ErrorException("gone"); error=true)
+                user = request("UserPkg"; configs=other_flags) # BlockingPkg is pending for the usual flags
+                failing = [request("FailingPkg"), request("DependentPkg"; _from_loading=true)]
+                touch(flagfile("fail"))
+                @test timedwait(() -> istaskdone(failing[2]), 300) === :ok # doesn't wait for BlockingPkg
+                @test !istaskdone(starter)
+            finally
+                foreach(name -> touch(flagfile(name)), ("fail", "signal"))
+            end
+            @test fetch(starter) == fetch(same) == ["BlockingPkg", "PickyPkg"]
+            @test fetch(user) == ["UserPkg"]
+            for t in failing
+                @test_throws r"The following 1 package failed to precompile:\s+FailingPkg" wait(t)
+            end
+            @test_throws "Unknown package: UnknownPkg" wait(unknown)
+            # the monitor shows the failures of the calls that can't throw, here PickyPkg for `internal`
+            # and FailingPkg for `gone`
+            @test isempty(fetch(internal))
+            result = BG.result
+            @test occursin("The following 2 packages failed to precompile:", result)
+            @test !occursin("package was skipped", result)
+            @test occursin("4 dependencies successfully precompiled", result) # two for each set of flags
+            # another run starts as soon as that of `starter` is over
+            starter = request("BlockingPkg")
+            while BG.task === nothing && !istaskdone(starter); yield(); end
+            while BG.task !== nothing; yield(); end
+            Base.Precompilation.precompilepkgs(["PickyPkg"]; ignore_loaded=false, io=devnull)
+            @test fetch(starter) == ["BlockingPkg"]
+        end
+    end
+end
+
+# After Ctrl-C, loading stops for the packages that the run did not get to finish
+@testset "loading a package in a merged request that is interrupted" begin
+    mkdepottempdir() do depot
+        flagfile(name) = joinpath(depot, name)
+        names = ("BlockingPkg", "MergedPkg")
+        project_path = write_precompile_env(depot, [
+            (name, "c1800000-0000-0000-0000-00000000000$i", String[]) for (i, name) in enumerate(names)])
+        for name in names
+            write_blocking_pkg(depot, name, String[], flagfile("started_$name"), flagfile("signal"))
+        end
+        with_precompile_env(depot, project_path) do
+            starter, merged = map(names) do name
+                t = @async Base.Precompilation.precompilepkgs([Base.identify_package(name)];
+                    _from_loading=true, ignore_loaded=false, io=IOBuffer(), fancyprint=false)
+                wait_until(() -> isfile(flagfile("started_$name")) || istaskdone(t))
+                t
+            end
+            # as the monitor does for Ctrl-C if the workers don't end by themselves
+            Base.Precompilation.stop_background_precompile(; graceful=true)
+            Base.Precompilation.broadcast_signal(Base.SIGKILL)
+            @test_throws "Precompilation was canceled, so the package was not loaded" wait(merged)
+            wait(starter; throw=false)
+        end
+    end
+end
 
 # A request made while a run is going is merged into it
 @testset "precompilepkgs request merged into a running session" begin
@@ -4116,7 +4912,7 @@ wait_until(f) = while !f(); sleep(0.05); end
             io1 = IOBuffer()
             io2 = IOBuffer()
             t1 = @async Base.Precompilation.precompilepkgs(["BlockingPkg"]; io=IOContext(io1, :color => false), fancyprint=false)
-            local t2
+            local t2, t3
             try
                 wait_until(() -> isfile(started))
                 @test Base.Precompilation.is_precompiling_in_background()
@@ -4126,18 +4922,90 @@ wait_until(f) = while !f(); sleep(0.05); end
                 pop!(LOAD_PATH)
                 t2 = @async Base.Precompilation.precompilepkgs(["MergedPkg"]; io=IOContext(io2, :color => false), fancyprint=false)
                 wait_until(() -> has_cachefile(depot, "MergedPkg"))
+                # a package that only the environment of the merged request has
+                Base.set_active_project(write_precompile_env(joinpath(depot, "other"), [
+                    ("OtherPkg", "c1000000-0000-0000-0000-000000000003", String[])]))
+                t3 = @async Base.Precompilation.precompilepkgs(["OtherPkg"]; io=IOBuffer())
+                @test timedwait(() -> has_cachefile(depot, "OtherPkg"), 300) === :ok
                 @test !istaskdone(t1)
             finally
                 touch(signal)
             end
             paths1 = fetch(t1)
             paths2 = fetch(t2)
+            @test occursin("OtherPkg", only(fetch(t3)))
             @test any(path -> occursin("BlockingPkg", path), paths1)
             @test length(paths2) == 1 && occursin("MergedPkg", only(paths2))
             @test occursin("Merging precompilation request into existing run...", takestring!(io2))
             output = takestring!(io1)
             @test occursin("✓ MergedPkg", output) && occursin("✓ BlockingPkg", output)
-            @test occursin("2 dependencies successfully precompiled in", output)
+            @test occursin("3 dependencies successfully precompiled in", output)
+        end
+    end
+end
+
+# Loading a package that is being precompiled in the background waits until that is done. The run goes
+# on meanwhile, and still precompiles for its own environment if another one is active now.
+# Runs in a subprocess so a regression can be timed out and killed.
+@testset "loading a package that is being precompiled in the background" begin
+    mkdepottempdir() do depot
+        started, signal, waited_started, waited_signal = joinpath.(depot, ("started", "signal", "waited_started", "waited_signal"))
+        waited = ("WaitedPkg", "c2100000-0000-0000-0000-000000000001", String[])
+        other_project_path = mv(write_precompile_env(depot, [waited]), joinpath(depot, "other_project"))
+        project_path = write_precompile_env(depot, [
+            waited,
+            ("BlockingPkg", "c2100000-0000-0000-0000-000000000002", String[]),
+            ("DependentPkg", "c2100000-0000-0000-0000-000000000003", ["BlockingPkg"]),
+        ])
+        write_blocking_pkg(depot, "WaitedPkg", String[], waited_started, waited_signal)
+        write_blocking_pkg(depot, "BlockingPkg", String[], started, signal)
+        script = """
+            wait_until(f) = while !f(); sleep(0.05); end
+            waited, dependent = Base.identify_package.(["WaitedPkg", "DependentPkg"])
+            run = @async Base.Precompilation.precompilepkgs(; io=IOBuffer(), fancyprint=false)
+            wait_until(() -> isfile($(repr(started))) && isfile($(repr(waited_started))))
+            Base.set_active_project($(repr(other_project_path)))
+            t = @async begin
+                # stands for the cache of a `using` in this task; `require` must put it back after the wait
+                cache = Base.LOADING_CACHE[] = Base.LoadingCache()
+                m = Base.require(waited)
+                @assert Base.LOADING_CACHE[] === cache
+                m
+            end
+            # `require` has the lock until it waits for the run
+            wait_until(() -> @lock Base.require_lock haskey(Base.package_locks, waited))
+            touch($(repr(signal)))
+            wait_until(() -> !Base.Precompilation.is_package_pending(dependent))
+            @assert !istaskdone(t)
+            touch($(repr(waited_signal)))
+            @assert Base.PkgId(fetch(t)) == waited
+            @assert length(fetch(run)) == 3
+            """
+        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --project=$project_path -e $script`, "JULIA_DEPOT_PATH" => depot)
+        p = run(pipeline(cmd; stdout, stderr); wait=false)
+        timer = Timer(_ -> kill(p, Base.SIGKILL), 300)
+        passed = success(p)
+        close(timer)
+        @test passed
+    end
+end
+
+# Code that runs while a package is loaded can call `require`. The outer one still uses its environment.
+@testset "nested require keeps the environment of the outer one" begin
+    mkdepottempdir() do depot
+        project_path = write_precompile_env(depot, [
+            ("OuterPkg", "c2100000-0000-0000-0000-000000000004", String[]),
+            ("OtherPkg", "c2100000-0000-0000-0000-000000000005", String[])])
+        write(joinpath(depot, "dev", "OuterPkg", "src", "OuterPkg.jl"), """
+            __precompile__(false)
+            module OuterPkg
+            Base.require(Base.PkgId(Base))
+            Base.set_active_project(nothing) # as another task can do at any time
+            const other = Base.identify_package(Main, "OtherPkg")
+            end
+            """)
+        with_precompile_env(depot, project_path) do
+            @test invokelatest(getglobal, Base.require(Main, :OuterPkg), :other) !== nothing
         end
     end
 end
@@ -4180,6 +5048,40 @@ end
     end
 end
 
+# A cancelled `require` waits for `require_lock` to clean up. Otherwise the package stays marked as
+# being loaded, and can't be loaded any more.
+@testset "loading is cancelled while another task has `require_lock`" begin
+    mkdepottempdir() do depot
+        started = joinpath(depot, "started")
+        block = "touch($(repr(started))); sleep(60)"
+        sources = [
+            "PrecompiledPkg" => "module PrecompiledPkg; $block; end",
+            "SourcePkg" => "__precompile__(false); module SourcePkg; $block; end",
+            "InitPkg" => "module InitPkg; __init__() = ($block); end",
+        ]
+        project_path = write_precompile_env(depot, [
+            (name, "c3300000-0000-0000-0000-00000000000$i", String[]) for (i, (name, _)) in pairs(sources)])
+        with_precompile_env(depot, project_path) do
+            for (name, source) in sources
+                write(joinpath(depot, "dev", name, "src", "$name.jl"), source)
+                pkg = Base.identify_package(name)
+                token_source = Base.CancellationTokenSource()
+                t = Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(token_source)) do
+                    @async Base.require(pkg)
+                end
+                wait_until(() -> isfile(started) || istaskdone(t))
+                @lock Base.require_lock begin
+                    Base.cancel!(token_source)
+                    timedwait(() -> istaskdone(t), 0.5) # a task that doesn't wait for the lock ends now
+                end
+                @test_throws TaskFailedException wait(t)
+                @test !haskey(Base.package_locks, pkg)
+                rm(started)
+            end
+        end
+    end
+end
+
 # A run stopped before any package finished still reports, and keeps the report for later
 @testset "stop_background_precompile with nothing finished" begin
     mkdepottempdir() do depot
@@ -4202,6 +5104,158 @@ end
             io = IOBuffer()
             Base.Precompilation.monitor_background_precompile(IOContext(io, :color => false))
             @test occursin(r"\n    0 dependencies precompiled, 1 canceled after \d+ seconds\n", takestring!(io))
+        end
+    end
+end
+
+# A run that is cancelled with its launcher still cleans up if another task has a lock of the state, and
+# ends its workers
+@testset "precompilepkgs cancelled while $name is locked" for name in (:lock, :pkg_done)
+    BG = Base.Precompilation.BG
+    mkdepottempdir() do depot
+        started = joinpath(depot, "started")
+        signal = joinpath(depot, "signal")
+        project_path = write_precompile_env(depot, [("BlockingPkg", "c2200000-0000-0000-0000-000000000001", String[])])
+        write_blocking_pkg(depot, "BlockingPkg", String[], started, signal)
+        with_precompile_env(depot, project_path) do
+            source = Base.CancellationTokenSource()
+            output = Pipe()
+            Base.link_pipe!(output; reader_supports_async=true, writer_supports_async=true)
+            t = @async Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(source)) do
+                Base.Precompilation.precompilepkgs(; io=IOContext(output.in, :force_fancyprint => true))
+            end
+            try
+                wait_until(() -> filesize(started) > 0)
+                readuntil(output, "\e[?25l") # the progress display hides the cursor
+                shown = @async readuntil(output, "\e[?25h")
+                run = BG.task
+                @lock getfield(BG, name) begin
+                    Base.cancel!(source)
+                    timedwait(() -> istaskdone(run), 1) # it fails or waits for the lock
+                end
+                @test timedwait(() -> istaskdone(run), 60) === :ok
+                @test !istaskfailed(run)
+                @test_throws TaskFailedException wait(t)
+                @test timedwait(() -> istaskdone(shown), 10) === :ok
+                worker_exists() = ccall(:uv_kill, Cint, (Cint, Cint), parse(Cint, read(started, String)), 0) == 0
+                @test timedwait(() -> !worker_exists(), 60) === :ok
+            finally
+                close(output)
+                touch(signal)
+            end
+        end
+    end
+end
+
+# A task of a cancelled run that ends late doesn't change what the next run is precompiling
+@testset "precompilepkgs while a cancelled run still ends" begin
+    BG = Base.Precompilation.BG
+    mkdepottempdir() do depot
+        started = joinpath(depot, "started")
+        signal = joinpath(depot, "signal")
+        project_path = write_precompile_env(depot, [("BlockingPkg", "c2200000-0000-0000-0000-000000000002", String[])])
+        write_blocking_pkg(depot, "BlockingPkg", String[], started, signal)
+        with_precompile_env(depot, project_path) do
+            pkg = Base.identify_package("BlockingPkg")
+            source = Base.CancellationTokenSource()
+            reached, gate = Base.Event(), Base.Event()
+            Base.CACHE_FETCH_HOOK[] = function (_, _) # finishes what it does, although it is cancelled
+                notify(reached)
+                Base.ScopedValues.@with Base.CANCEL_TOKEN => nothing wait(gate)
+            end
+            try
+                cancelled = @async Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(source)) do
+                    Base.Precompilation.precompilepkgs(; io=devnull)
+                end
+                wait(reached)
+                Base.CACHE_FETCH_HOOK[] = nothing
+                Base.cancel!(source)
+                wait(cancelled; throw=false)
+                wait_until(() -> BG.task === nothing)
+                next = @async Base.Precompilation.precompilepkgs(; io=devnull)
+                wait_until(() -> isfile(started) || istaskdone(next))
+                notify(gate)
+                @test timedwait(() -> !Base.Precompilation.is_package_pending(pkg), 2) === :timed_out
+                touch(signal)
+                @test length(fetch(next)) == 1
+            finally
+                Base.CACHE_FETCH_HOOK[] = nothing
+                notify(gate)
+                touch(signal)
+            end
+        end
+    end
+end
+
+# A package with `__precompile__(false)` can be loaded during a run that the user started. This is
+# logged as without a run, so not with `-q`.
+@testset "loading a package that disables precompilation during a run" for flags in (``, `-q`)
+    mkdepottempdir() do depot
+        started = joinpath(depot, "started")
+        signal = joinpath(depot, "signal")
+        project_path = write_precompile_env(depot, [
+            ("BlockingPkg", "c2200000-0000-0000-0000-000000000001", String[]),
+            ("NoPrecompilePkg", "c2200000-0000-0000-0000-000000000002", String[]),
+        ])
+        write_blocking_pkg(depot, "BlockingPkg", String[], started, signal)
+        write(joinpath(depot, "dev", "NoPrecompilePkg", "src", "NoPrecompilePkg.jl"), "__precompile__(false)\nmodule NoPrecompilePkg end")
+        script = """
+            run = @async Base.Precompilation.precompilepkgs(["BlockingPkg"]; io=IOBuffer(), fancyprint=false)
+            while !isfile($(repr(started))); sleep(0.05); end
+            Timer(_ -> touch($(repr(signal))), 60) # ends the run if loading waits for it
+            using NoPrecompilePkg
+            @assert !istaskdone(run)
+            touch($(repr(signal)))
+            wait(run)
+            """
+        julia = `$(filter(!=("-q"), collect(Base.julia_cmd())))`
+        cmd = addenv(`$julia $flags --startup-file=no --color=no --project=$project_path -e $script`, "JULIA_DEPOT_PATH" => depot)
+        io = IOBuffer()
+        passed = success(pipeline(cmd; stderr=io))
+        output = String(take!(io))
+        passed &= occursin("Info: Disabled precompiling NoPrecompilePkg", output) == isempty(flags)
+        @test passed
+        passed || println(output)
+    end
+end
+
+# An error outside of a worker is reported as a failure of the package, and ends a request for it.
+# Here it comes from logging that precompilation is disabled, or from looking for cache files.
+struct ThrowingLogger <: Logging.AbstractLogger end
+Logging.min_enabled_level(::ThrowingLogger) = Logging.Debug # the level of this message with `-q`
+Logging.shouldlog(::ThrowingLogger, args...) = true
+Logging.catch_exceptions(::ThrowingLogger) = false
+Logging.handle_message(::ThrowingLogger, level, message, args...; kws...) =
+    startswith(message, "Disabled precompiling") && error("logging failed")
+@testset "merged requests for packages that fail outside of a worker" begin
+    mkdepottempdir() do depot
+        started = joinpath(depot, "started")
+        signal = joinpath(depot, "signal")
+        project_path = write_precompile_env(depot, [
+            ("BlockingPkg", "c2300000-0000-0000-0000-000000000001", String[]),
+            ("NoPrecompilePkg", "c2300000-0000-0000-0000-000000000002", String[]),
+            ("LoopPkg", "c2300000-0000-0000-0000-000000000003", String[]),
+        ])
+        write_blocking_pkg(depot, "BlockingPkg", String[], started, signal)
+        write(joinpath(depot, "dev", "NoPrecompilePkg", "src", "NoPrecompilePkg.jl"), "__precompile__(false)\nmodule NoPrecompilePkg end")
+        errors = Dict("NoPrecompilePkg" => r"NoPrecompilePkg \n *logging failed", "LoopPkg" => r"LoopPkg \n *IOError: stat")
+        Sys.iswindows() && delete!(errors, "LoopPkg") # its symlink needs privileges there
+        with_precompile_env(depot, project_path) do
+            t = @async Logging.with_logger(ThrowingLogger()) do
+                Base.Precompilation.precompilepkgs(["BlockingPkg"]; io=IOBuffer(), fancyprint=false)
+            end
+            wait_until(() -> isfile(started))
+            # `stat` throws for a link to itself
+            Sys.iswindows() || symlink("LoopPkg", joinpath(depot, "compiled", "v$(VERSION.major).$(VERSION.minor)", "LoopPkg"))
+            try
+                for name in keys(errors)
+                    request = @async Base.Precompilation.precompilepkgs([name]; _from_loading=true, io=IOBuffer(), fancyprint=false)
+                    @test timedwait(() -> istaskdone(request), 60) === :ok
+                end
+            finally
+                touch(signal)
+            end
+            @test_throws collect(values(errors)) fetch(t)
         end
     end
 end
@@ -4235,6 +5289,37 @@ end
             @test length(paths) == 1
             @test "    LockedPkg Being precompiled by an async task in this process (pidfile: $pidfile)" in lines
             @test any(startswith("  1 dependency successfully precompiled in"), lines)
+        end
+    end
+end
+
+# While `require` waits for another process to compile the package, other tasks can load and precompile
+# packages, also from another environment
+@testset "loading a package whose cache file lock is held elsewhere" begin
+    mkdepottempdir() do depot
+        project_path = write_precompile_env(depot, [("LockedPkg", "c3100000-0000-0000-0000-000000000001", String[])])
+        other_project_path = write_precompile_env(joinpath(depot, "other"), [
+            ("OtherPkg", "c3100000-0000-0000-0000-000000000002", String[])])
+        with_precompile_env(depot, project_path) do
+            locked = Base.identify_package("LockedPkg")
+            pidfile = Base.compilecache_pidfile_path(locked)
+            mkpath(dirname(pidfile))
+            pidlock = Base.mkpidlock_hook(pidfile; stale_age=Base.compilecache_pidlock_stale_age)
+            t = @async Base.require(locked)
+            wait_until(() -> haskey(Base.package_locks, locked))
+            Base.set_active_project(other_project_path)
+            other = @async Base.require(Base.identify_package("OtherPkg"))
+            # SparseArrays calls this without having `require_lock`
+            unlocked = @async Base.maybe_cachefile_lock(Returns(:not_held), locked, "")
+            try
+                @test timedwait(() -> istaskdone(other), 60) === :ok
+                @test !istaskdone(t)
+            finally
+                close(pidlock)
+            end
+            @test Base.PkgId(fetch(other)).name == "OtherPkg"
+            @test Base.PkgId(fetch(t)) == locked
+            @test fetch(unlocked) === nothing
         end
     end
 end
@@ -4322,6 +5407,67 @@ end
         @test success(p)
         @test passed
         finished && success(p) && passed || println(output)
+    end
+end
+
+# `require` doesn't hold the lock file of a package while it waits for a run that needs it
+# Runs in a subprocess so a regression can be timed out and killed.
+@testset "loading a package that a running session has not queued yet" begin
+    mkdepottempdir() do depot
+        project_path = write_precompile_env(depot, [("RequestedPkg", "c3200000-0000-0000-0000-000000000001", String[])])
+        script = """
+            pkg = Base.identify_package("RequestedPkg")
+            run = @async Base.Precompilation.precompilepkgs(; io=devnull)
+            while !Base.Precompilation.is_precompiling_in_background()
+                yield()
+            end
+            pending = Base.Precompilation.is_package_pending(pkg)
+            Base.require(pkg)
+            println("pending=", pending, " cached=", Base.pkgorigins[pkg].cachepath in fetch(run))
+            """
+        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --threads=1,0 --project=$project_path -e $script`,
+                     "JULIA_DEPOT_PATH" => depot)
+        output = IOBuffer()
+        p = run(pipeline(cmd; stdout=output, stderr); wait=false)
+        timedwait(() -> process_exited(p), 300) === :ok || kill(p, Base.SIGKILL)
+        wait(p)
+        @test takestring!(output) == "pending=false cached=true\n"
+    end
+end
+
+# A job for a loading request also waits for a held lock file, but stopping the run ends the wait.
+# Outside of the REPL only `JULIA_DEBUG=loading` shows who holds it.
+@testset "loading waits for a held cache file lock" begin
+    mkdepottempdir() do depot
+        uuid = "c3300000-0000-0000-0000-000000000001"
+        project_path = write_precompile_env(depot, [("LockedPkg", uuid, String[])])
+        with_precompile_env(depot, project_path) do
+            pkg = Base.PkgId(Base.UUID(uuid), "LockedPkg")
+            pidfile = Base.compilecache_pidfile_path(pkg)
+            mkpath(dirname(pidfile))
+            pidlock = Base.mkpidlock_hook(pidfile; stale_age=Base.compilecache_pidlock_stale_age)
+            load(io) = Base.Precompilation.precompilepkgs([pkg]; _from_loading=true, ignore_loaded=false, io=IOContext(io, :color => false))
+            io, merged_io = IOBuffer(), IOBuffer()
+            logger = Test.TestLogger(min_level=Logging.Debug)
+            waiting() = @lock logger.lock any(logger.logs) do l
+                l.group === :loading && occursin("LockedPkg is being precompiled by", l.message)
+            end
+            t = @async with_logger(() -> load(io), logger)
+            local merged
+            try
+                @test timedwait(waiting, 300) === :ok
+                merged = @async load(merged_io)
+                wait_until(() -> position(merged_io) > 0 || istaskdone(merged)) # prints that it is merged
+                Base.Precompilation.stop_background_precompile(; graceful=false)
+                @test timedwait(() -> istaskdone(t), 300) === :ok
+            finally
+                close(pidlock)
+            end
+            @test_throws "Precompilation was canceled, so the package was not loaded" wait(merged)
+            output = takestring!(io)
+            @test !occursin("Being precompiled by", output)
+            @test !occursin("failed", output)
+        end
     end
 end
 
@@ -4543,6 +5689,141 @@ precompile_test_harness("Preferences hash collision (issue #59344), part 2") do 
     end
 end
 
+# A request that was merged into a run doesn't wait for the next run, which can start while the request
+# still prints its message
+struct GatedIO <: IO
+    reached::Base.Event
+    gate::Base.Event
+end
+Base.unsafe_write(io::GatedIO, ::Ptr{UInt8}, n::UInt) = (notify(io.reached); wait(io.gate); Int(n))
+@testset "precompilation run that starts before a merged request monitors its own" begin
+    mkdepottempdir() do depot
+        flagfile(name) = joinpath(depot, name)
+        names = ("FirstPkg", "MergedPkg", "NextPkg")
+        project_path = write_precompile_env(depot, [(name, "c1900000-0000-0000-0000-00000000001$i", String[]) for (i, name) in enumerate(names)])
+        for name in ("FirstPkg", "NextPkg")
+            write_blocking_pkg(depot, name, String[], flagfile("started_$name"), flagfile("signal_$name"))
+        end
+        with_precompile_env(depot, project_path) do
+            request(name, io=devnull) = @async Base.Precompilation.precompilepkgs([Base.identify_package(name)]; _from_loading=true, io)
+            io = GatedIO(Base.Event(), Base.Event())
+            try
+                first = request("FirstPkg")
+                wait_until(() -> isfile(flagfile("started_FirstPkg")) || istaskdone(first))
+                merged = request("MergedPkg", io)
+                wait(io.reached)
+                touch(flagfile("signal_FirstPkg"))
+                wait(first)
+                next = request("NextPkg")
+                wait_until(() -> isfile(flagfile("started_NextPkg")) || istaskdone(next))
+                notify(io.gate)
+                @test timedwait(() -> istaskdone(merged), 20) === :ok
+                @test !istaskdone(next)
+                touch(flagfile("signal_NextPkg"))
+                @test occursin("MergedPkg", only(fetch(merged)))
+                wait(next)
+            finally
+                foreach(name -> touch(flagfile("signal_$name")), names)
+                notify(io.gate)
+            end
+        end
+    end
+end
+
+# When the packages that a run was started for are done, it goes on with those of merged requests, but
+# takes no more requests. The next request then waits for the run and doesn't interrupt it.
+@testset "precompilepkgs request during the merged part of a run" begin
+    mkdepottempdir() do depot
+        flagfile(name) = joinpath(depot, name)
+        names = ("FirstPkg", "MergedPkg", "LatePkg")
+        project_path = write_precompile_env(depot, [(name, "c1300000-0000-0000-0000-00000000000$i", String[]) for (i, name) in enumerate(names)])
+        for name in ("FirstPkg", "MergedPkg")
+            write_blocking_pkg(depot, name, String[], flagfile("started_$name"), flagfile("signal_$name"))
+        end
+        with_precompile_env(depot, project_path) do
+            (; BG, launch_lock) = Base.Precompilation
+            request(name) = @async Base.Precompilation.precompilepkgs([Base.identify_package(name)];
+                _from_loading=true, ignore_loaded=false, io=IOBuffer(), fancyprint=false)
+            requests = Task[]
+            try
+                for name in ("FirstPkg", "MergedPkg")
+                    push!(requests, request(name))
+                    wait_until(() -> isfile(flagfile("started_$name")) || istaskdone(requests[1]))
+                end
+                touch(flagfile("signal_FirstPkg"))
+                wait_until(() -> !isopen(BG.work_channel))
+                push!(requests, request("LatePkg"))
+                wait_until(() -> islocked(launch_lock) || istaskdone(requests[3]))
+            finally
+                foreach(name -> touch(flagfile("signal_$name")), names)
+            end
+            for (name, t) in zip(names, requests)
+                @test occursin(name, only(fetch(t)))
+            end
+        end
+    end
+end
+
+# The requests that are still in the queue when a run stops taking more are handled as well
+@testset "requests that are queued when a run stops taking more" begin
+    mkdepottempdir() do depot
+        project_path = write_precompile_env(depot, [("FirstPkg", "c2000000-0000-0000-0000-000000000001", String[])])
+        with_precompile_env(depot, project_path) do
+            (; BG, precompilepkgs) = Base.Precompilation
+            request() = @async precompilepkgs(["FirstPkg"]; io=devnull)
+            wait(request()) # so that the next run is short
+            channel = BG.work_channel
+            requests = [request()]
+            while BG.work_channel === channel || isopen(BG.work_channel)
+                append!(requests, [request() for _ in 1:3])
+                yield()
+            end
+            @test all(t -> only(fetch(t)) isa String, requests)
+        end
+    end
+end
+
+# A run can start as soon as the one before it ends. The call that started the earlier one, here
+# reading the keys of a terminal, still notices the end.
+if !Sys.iswindows() # child-on-fake-pty tests are skipped on Windows (see misc.jl)
+    @testset "precompilation run that starts when another one ends" begin
+        isdefined(Main, :FakePTYs) || @eval Main include("testhelpers/FakePTYs.jl")
+        mkdepottempdir() do depot
+            project_path = write_precompile_env(depot, [
+                ("FirstPkg", "c1900000-0000-0000-0000-000000000001", String[]),
+                ("LatePkg", "c1900000-0000-0000-0000-000000000002", String[])])
+            script = """
+                (; BG, precompilepkgs) = Base.Precompilation
+                load(name) = precompilepkgs([Base.identify_package(name)]; _from_loading=true, ignore_loaded=false)
+                channel = BG.work_channel
+                late = @async begin
+                    while BG.work_channel === channel || isopen(BG.work_channel)
+                        yield()
+                    end
+                    load("LatePkg")
+                end
+                try load("FirstPkg") catch end
+                wait(late; throw=false)
+                exit()
+                """
+            cmd = addenv(`$(Base.julia_cmd()) --startup-file=no -i --project=$project_path -e $script`,
+                         "JULIA_DEPOT_PATH" => depot, "TERM" => "dumb")
+            pts, ptm = Main.FakePTYs.open_fake_pty()
+            p = run(cmd, pts, pts, pts; wait=false)
+            Base.close_stdio(pts)
+            timeout = Timer(_ -> kill(p, Base.SIGKILL), 300)
+            try
+                read(ptm)
+            catch # EIO once the child has closed its end of the pty
+            end
+            wait(p)
+            close(timeout)
+            close(ptm)
+            @test success(p)
+        end
+    end
+end
+
 # Workspace sub-environment precompilation should not precompile packages from other sub-environments
 @testset "workspace sub-environment precompilation scoping" begin
     mkdepottempdir() do depot
@@ -4596,6 +5877,187 @@ end
                 Base.set_active_project(old_proj)
                 append!(empty!(DEPOT_PATH), original_depot_path)
             end
+        end
+    end
+end
+
+# A run compiles the packages of each request for the environment that was active when the request was made,
+# also if the environments have different versions of a package, or different preferences for it
+@testset "precompilepkgs requests from other environments merged into a running session" begin
+    mkdepottempdir() do depot
+        started = joinpath(depot, "started")
+        signal = joinpath(depot, "signal")
+        pkg = Base.PkgId(Base.UUID("c1100000-0000-0000-0000-000000000002"), "DependentPkg")
+        project_path = write_precompile_env(depot, [
+            ("BlockingPkg", "c1100000-0000-0000-0000-000000000001", String[]),
+            (pkg.name, string(pkg.uuid), ["BlockingPkg"]),
+            ("UserPkg", "c1100000-0000-0000-0000-000000000003", [pkg.name])])
+        write_blocking_pkg(depot, "BlockingPkg", String[], started, signal)
+        other_project_path = write_precompile_env(joinpath(depot, "other"), [(pkg.name, string(pkg.uuid), String[])])
+        # an environment that only has another preference for the package
+        open(joinpath(depot, "dev", pkg.name, "src", "$(pkg.name).jl"), "a") do io
+            print(io, "Base.record_compiletime_preference($(repr(pkg.uuid)), \"key\")")
+        end
+        preference_path = cp(project_path, joinpath(depot, "preference"))
+        for (path, key) in (project_path => true, preference_path => 1) # not the same, although `true == 1`
+            write(joinpath(path, "LocalPreferences.toml"), "[$(pkg.name)]\nkey = $key\n")
+        end
+        precompile(io=devnull) = Base.Precompilation.precompilepkgs(; io)
+        with_precompile_env(depot, project_path) do
+            t = @async precompile()
+            try
+                wait_until(() -> isfile(started) || istaskdone(t))
+                Base.set_active_project(preference_path)
+                io = IOBuffer()
+                same_version = @async precompile(io)
+                wait_until(() -> position(io) > 0) # merged
+                Base.set_active_project(other_project_path)
+                other = @async precompile()
+                @test timedwait(() -> Base.isprecompiled(pkg), 300) === :ok
+                touch(signal)
+                foreach(wait, (t, other, same_version))
+                @test occursin("6 dependencies successfully precompiled", Base.Precompilation.BG.result)
+                for path in (project_path, preference_path)
+                    Base.set_active_project(path)
+                    @test Base.isprecompiled(Base.identify_package("UserPkg"))
+                end
+            finally
+                touch(signal)
+            end
+        end
+    end
+end
+
+# `using` looks up its packages in the environment that was active at its start, also if another task
+# activates another environment and loads a package from it
+@testset "loading packages from two environments at the same time" begin
+    mkdepottempdir() do depot
+        started = joinpath(depot, "started")
+        signal = joinpath(depot, "signal")
+        project_path = write_precompile_env(depot, [
+            ("BlockingPkg", "c2500000-0000-0000-0000-000000000001", String[]),
+            ("SecondPkg", "c2500000-0000-0000-0000-000000000002", String[]),
+            ("DependentPkg", "c2500000-0000-0000-0000-000000000003", ["BlockingPkg", "SecondPkg"])])
+        write_blocking_pkg(depot, "BlockingPkg", String[], started, signal)
+        # its code runs in the task of the `using`, and so do the `using` in it
+        write(joinpath(depot, "dev", "DependentPkg", "src", "DependentPkg.jl"), """
+            __precompile__(false)
+            module DependentPkg
+            using BlockingPkg
+            using SecondPkg
+            end
+            """)
+        other_project_path = write_precompile_env(joinpath(depot, "other"), [
+            ("OtherPkg", "c2500000-0000-0000-0000-000000000004", String[])])
+        with_precompile_env(depot, project_path) do
+            t = @async Base.require(Main, :DependentPkg)
+            try
+                wait_until(() -> isfile(started) || istaskdone(t))
+                Base.set_active_project(other_project_path)
+                @test nameof(Base.require(Main, :OtherPkg)) === :OtherPkg
+            finally
+                touch(signal)
+            end
+            @test nameof(fetch(t)) === :DependentPkg
+        end
+    end
+end
+
+# A package is not loaded with its own version of a dependency if another task has loaded another version
+# while the package was compiled, but is compiled again for that one
+@testset "loading another version of a dependency at the same time" begin
+    mkdepottempdir() do depot
+        started = joinpath(depot, "started")
+        signal = joinpath(depot, "signal")
+        dep = ("SharedPkg", "c2700000-0000-0000-0000-000000000001", String[])
+        project_path = write_precompile_env(depot, [dep, ("BlockingPkg", "c2700000-0000-0000-0000-000000000002", ["SharedPkg"])])
+        write_blocking_pkg(depot, "BlockingPkg", ["SharedPkg"], started, signal)
+        other_project_path = write_precompile_env(joinpath(depot, "other"), [dep])
+        with_precompile_env(depot, project_path) do
+            t = @async Base.require(Main, :BlockingPkg)
+            local shared
+            try
+                wait_until(() -> isfile(started) || istaskdone(t))
+                Base.set_active_project(other_project_path)
+                shared = Base.require(Main, :SharedPkg)
+            finally
+                touch(signal)
+            end
+            pkg = fetch(t)
+            @test @invokelatest(getglobal(pkg, :SharedPkg)) === shared
+            @test Base.pkgorigins[Base.PkgId(pkg)].cachepath !== nothing # not loaded from source
+        end
+    end
+end
+
+# A run keeps the cache files of another environment that is active when a package has been compiled
+@testset "precompilepkgs while another environment is active" begin
+    mkdepottempdir() do depot
+        started = joinpath(depot, "started")
+        signal = joinpath(depot, "signal")
+        pkgs = [("BlockingPkg", "c1200000-0000-0000-0000-000000000001", String[]),
+                ("DependentPkg", "c1200000-0000-0000-0000-000000000002", ["BlockingPkg"])]
+        project_path = write_precompile_env(depot, pkgs)
+        write_blocking_pkg(depot, "BlockingPkg", String[], started, signal)
+        other_project_path = write_precompile_env(joinpath(depot, "other"), pkgs)
+        with_precompile_env(depot, other_project_path) do
+            dependent = only(Base.Precompilation.precompilepkgs(["DependentPkg"]; io=devnull))
+            Base.set_active_project(project_path)
+            t = @async Base.Precompilation.precompilepkgs(; io=devnull)
+            try
+                wait_until(() -> isfile(started) || istaskdone(t))
+                Base.set_active_project(other_project_path)
+            finally
+                touch(signal)
+            end
+            wait(t)
+            @test isfile(dependent)
+        end
+    end
+end
+
+# If a package is updated or edited during a run, the earlier and the later request can need different
+# cache files for it, which have the same slot
+@testset "precompilepkgs request after a change of the packages" begin
+    mkdepottempdir() do depot
+        started = joinpath(depot, "started")
+        signal = joinpath(depot, "signal")
+        uuid(i) = "c2600000-0000-0000-0000-00000000000$i"
+        project_path = write_precompile_env(depot, [
+            ("BlockingPkg", uuid(1), String[]),
+            ("EarlyPkg", uuid(2), String[]), # both versions are compiled before BlockingPkg is done
+            ("LatePkg", uuid(3), ["BlockingPkg"]), # only the new version is
+            ("DependentPkg", uuid(4), ["BlockingPkg", "EarlyPkg", "LatePkg"]),
+            ("EditedPkg", uuid(5), String[]), # edited without a new version
+            ("NextPkg", uuid(6), ["EditedPkg"]), # compiled when the job for EditedPkg is done
+            ("LastPkg", uuid(7), ["NextPkg"]), # compiled when the job for NextPkg is done
+            ("SharedJobPkg", uuid(8), ["BlockingPkg", "EditedPkg"])])
+        write_blocking_pkg(depot, "BlockingPkg", String[], started, signal)
+        write_precompile_env(joinpath(depot, "new"), [("EarlyPkg", uuid(2), String[]), ("LatePkg", uuid(3), String[])])
+        manifest = joinpath(project_path, "Manifest.toml")
+        new_manifest = replace(read(manifest, String), "deps = [\"BlockingPkg\"]\n" => "",
+            r"\.\./dev/(EarlyPkg|LatePkg)" => s"../new/dev/\1")
+        with_precompile_env(depot, project_path) do
+            precompile() = @async Base.Precompilation.precompilepkgs(; io=devnull)
+            isprecompiled(name) = Base.isprecompiled(Base.identify_package(name); ignore_loaded=true)
+            Base.require(Main, :EditedPkg) # so that its first cache file is not deleted
+            requests = [precompile()]
+            try
+                wait_until(() -> isfile(started) && has_cachefile(depot, "EarlyPkg") && has_cachefile(depot, "LastPkg") ||
+                    istaskdone(requests[1]))
+                write(manifest, new_manifest)
+                write(joinpath(depot, "dev", "EditedPkg", "src", "EditedPkg.jl"), "module EditedPkg\nedited = true\nend\n")
+                push!(requests, precompile())
+                @test timedwait(() -> all(isprecompiled, ("EarlyPkg", "LatePkg", "NextPkg")), 300) === :ok
+            finally
+                touch(signal)
+            end
+            for t in requests
+                @test all(isfile, fetch(t))
+            end
+            @test all(isprecompiled, ("DependentPkg", "SharedJobPkg"))
+            # only the files of another version are kept
+            @test length(Base.find_all_in_cache_path(Base.identify_package("NextPkg"))) == 1
         end
     end
 end
@@ -5461,6 +6923,97 @@ precompile_test_harness("dispatch cache entries shadowed by one image") do dir
     end
 end
 
+# `--math-mode=ieee` changes the generated code, so sessions with and without it need
+# package images of their own.
+precompile_test_harness("package images and --math-mode") do dir
+    Base.CacheFlags().use_pkgimages || return
+    for (name, uuid, deps, body) in (
+            ("MathModeDep", "3a5b7c3e-41b5-4a53-8f7c-6a4c3ce0f7a1", "",
+             "hasnan(x) = @fastmath x != x"),
+            ("MathModePkg", "9d2b6a52-0c0e-4c6b-b0f5-0f7e5e0f3f52",
+             "[deps]\nMathModeDep = \"3a5b7c3e-41b5-4a53-8f7c-6a4c3ce0f7a1\"",
+             "using MathModeDep; hasnan(x) = @fastmath x != x"))
+        mkpath(joinpath(dir, name, "src"))
+        write(joinpath(dir, name, "Project.toml"),
+              """
+              name = "$name"
+              uuid = "$uuid"
+              version = "0.1.0"
+              $deps
+              """)
+        write(joinpath(dir, name, "src", "$name.jl"),
+              """
+              module $name
+              $body
+              precompile(hasnan, (Float64,))
+              end
+              """)
+    end
+    code = """
+        using MathModePkg
+        for m in (MathModePkg.MathModeDep, MathModePkg)
+            println(m.hasnan(NaN))
+            println(Base.pkgorigins[Base.PkgId(m)].cachepath)
+        end
+        """
+    sep = Sys.iswindows() ? ';' : ':'
+    function run_mode(mode)
+        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --math-mode=$mode -e $code`,
+                     "JULIA_LOAD_PATH" => dir,
+                     "JULIA_DEPOT_PATH" => joinpath(dir, "depot") * sep)
+        dep, depcache, pkg, pkgcache = readlines(cmd)
+        return (dep, pkg), (depcache, pkgcache)
+    end
+
+    result, user = run_mode("user")
+    @test result == ("false", "false")
+    result, ieee = run_mode("ieee")
+    @test result == ("true", "true")
+    # both images are kept, and used again
+    @test run_mode("user") == (("false", "false"), user)
+    @test run_mode("ieee") == (("true", "true"), ieee)
+    for (a, b) in zip(user, ieee)
+        @test sort(filter(endswith(".ji"), readdir(dirname(a); join=true))) == sort([a, b])
+    end
+end
+
+# Options in `JULIA_LLVM_ARGS` can change the code, so a session without them must not use a
+# package image that was compiled with them.
+precompile_test_harness("package images and JULIA_LLVM_ARGS") do dir
+    Base.CacheFlags().use_pkgimages || return
+    mkpath(joinpath(dir, "LLVMArgsPkg", "src"))
+    write(joinpath(dir, "LLVMArgsPkg", "Project.toml"),
+          """
+          name = "LLVMArgsPkg"
+          uuid = "3c0e6d0b-58a5-4c0b-9b43-1f0c3b7f2d11"
+          version = "0.1.0"
+          """)
+    write(joinpath(dir, "LLVMArgsPkg", "src", "LLVMArgsPkg.jl"),
+          """
+          module LLVMArgsPkg
+          f(x) = x + 1
+          precompile(f, (Int,))
+          end
+          """)
+    code = "using LLVMArgsPkg; print(Base.pkgorigins[Base.PkgId(LLVMArgsPkg)].cachepath)"
+    sep = Sys.iswindows() ? ';' : ':'
+    image_used(llvm_args) = read(addenv(`$(Base.julia_cmd()) --startup-file=no -e $code`,
+                                        "JULIA_LOAD_PATH" => dir,
+                                        "JULIA_DEPOT_PATH" => joinpath(dir, "depot") * sep,
+                                        "JULIA_LLVM_ARGS" => llvm_args), String)
+
+    special = image_used("-vectorize-loops=false")
+    @test image_used("-vectorize-loops=false") == special
+    plain = image_used(nothing)
+    @test plain != special
+    @test image_used("") == plain
+    # an image without options serves all sessions
+    @test image_used("-vectorize-slp=false") == plain
+    # both are kept
+    @test isfile(special)
+    @test sort(filter(endswith(".ji"), readdir(dirname(plain); join=true))) == sort([plain, special])
+end
+
 # Cache rejection reasons and how they are reported when loading triggers precompilation:
 # caches left behind by another version of Julia collapse into one generic message, while
 # actionable reasons (e.g. changed source) are reported by name without version noise.
@@ -5495,7 +7048,8 @@ precompile_test_harness("cache rejection reasons") do dir
         flagscache = joinpath(dirname(cachefile), "RejectReasons_flagsonly.ji")
         header = open(cachefile) do io
             Base.isvalid_cache_header(io)
-            nbytes = position(io) + 2
+            Base.read_cache_flags(io)
+            nbytes = position(io)
             read(seekstart(io), nbytes)
         end
         write(flagscache, header)
@@ -5800,6 +7354,7 @@ precompile_test_harness("pkgimage type cache dedup with unset supertype") do dir
               abstract type A{T} end
               struct S{T} <: A{Vector{T}} end
               const V{T} = S{Vector{T}}
+              struct Bounded{T,U<:S{T}} end
               const P0 = S{Tuple{Int}}
               const P1 = S{Tuple{Char}}
           end
@@ -5817,6 +7372,10 @@ precompile_test_harness("pkgimage type cache dedup with unset supertype") do dir
     @eval using UnsetSuperDep
     T = invokelatest(() -> UnsetSuperDep.P0)
     @test !isdefined(T, :super)
+    # inference looks at the supertype of the bound, which is unset, too
+    B = invokelatest(() -> UnsetSuperDep.Bounded)
+    @test !isdefined(Base.unwrap_unionall(B).parameters[2].ub, :super)
+    @test invokelatest(() -> Base.infer_return_type((T, U) -> UnsetSuperDep.Bounded{T,U}, (Type, Type))) <: Type
     # a raw read of the unset slot is not folded to a throw
     @test invokelatest(() -> Base.infer_return_type(() -> getfield(UnsetSuperDep.P0, :super))) !== Union{}
     # nor is it moved out of a loop, in front of the call that fills the slot
@@ -5838,6 +7397,30 @@ precompile_test_harness("pkgimage type cache dedup with unset supertype") do dir
         @eval $(Symbol(:unset_super_f, i))(::UnsetSuperDep.V{X}, ::X) where {X} = $i
     end
     @test npartial() == n
+end
+
+precompile_test_harness("system image without native code of a type with an unset supertype") do dir
+    # `Vector{S}` is loaded with its supertype unset. Whether the image stores the source
+    # of `f` depends on a subtype query, which computes it after the type was queued.
+    write(joinpath(dir, "HeapImageDep.jl"),
+          """
+          module HeapImageDep
+              struct S end
+              # foldable but not inlineable, so the package image stores its source
+              Base.@assume_effects :foldable @noinline f(v::AbstractVector, n::Int) =
+                  n < 2 ? length(v) : f(v, n - 1) + f(v, n - 2)
+              precompile(f, (Vector{S}, Int))
+          end
+          """)
+    Base.compilecache(Base.PkgId("HeapImageDep"))
+    ji_file = joinpath(dir, "sys.ji")
+    cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --output-ji $ji_file -e "using HeapImageDep"`,
+                 "JULIA_LOAD_PATH" => join(LOAD_PATH, Sys.iswindows() ? ';' : ':'),
+                 "JULIA_DEPOT_PATH" => join(DEPOT_PATH, Sys.iswindows() ? ';' : ':'))
+    err = IOBuffer()
+    @test success(pipeline(cmd; stderr=err))
+    @test String(take!(err)) == "" # shows the objects that were not queued
+    @test isfile(ji_file)
 end
 
 precompile_test_harness("pkgimage value parameters of new types") do dir
@@ -5866,6 +7449,27 @@ precompile_test_harness("pkgimage value parameters of new types") do dir
         @test V[1] === Val{P{Int}(1, 2)}
         @test V[2] === Val{(:a, P{Float64}(1, 2.0))}
         @test V[3] === Val{P{P{Int}}(1, P{Int}(3, 4))}
+    end
+end
+
+precompile_test_harness("pkgimage objects with TypeVars") do dir
+    # types that are `===` can have different `TypeVar`s, which must not change in an image
+    write(joinpath(dir, "BoundTypeVars.jl"),
+          """
+          module BoundTypeVars
+              const DictAlias = Dict{K,V} where {K,V}
+              samevar() = Base.inferencebarrier(DictAlias).var === DictAlias.var
+              precompile(samevar, ())
+              const nt1 = (; type = Ref{T} where T<:Real)
+              const nt2 = (; type = Ref{T} where T<:Real)
+              const var2 = nt2.type.var
+          end
+          """)
+    Base.compilecache(Base.PkgId("BoundTypeVars"))
+    @eval using BoundTypeVars
+    invokelatest() do
+        @test BoundTypeVars.samevar()
+        @test BoundTypeVars.nt2.type.var === BoundTypeVars.var2
     end
 end
 
@@ -5904,7 +7508,9 @@ end
 precompile_test_harness("pkgimage lazy supertype asked for by its own declaration") do dir
     # `S{Int}` loads with its supertype unset. Instantiating its declaration looks
     # up `W{Union{S{Int}, Nothing}}`, and comparing that with `W{Union{Z, Nothing}}`
-    # asks `S{Int} <: Z`, which needs the supertype being computed.
+    # asks `S{Int} <: Z`, which needs the supertype being computed. In the same way,
+    # `W{Union{Int, A}}` is compared with `W{Union{Int, S1{Int}}}` from the image, and
+    # `W{Union{Nothing, A{Int}}}` with `W{Union{Nothing, A{Int}, S2{Int}}}`.
     write(joinpath(dir, "SelfSuperDep.jl"),
           """
           module SelfSuperDep
@@ -5918,7 +7524,9 @@ precompile_test_harness("pkgimage lazy supertype asked for by its own declaratio
           module SelfSuperUser
               using SelfSuperDep: A, W
               struct S{T} <: A{W{Union{S{T}, Nothing}}} end
-              const X = S{Int}
+              struct S1{T} <: A{W{Union{T, A}}}; x::W{Union{T, S1{T}}}; end
+              struct S2{T} <: A{W{Union{Nothing, A{T}}}}; x::W{Union{Nothing, A{T}, S2{T}}}; end
+              const X, X1, X2 = S{Int}, S1{Int}, S2{Int}
           end
           """)
     Base.compilecache(Base.PkgId("SelfSuperDep"))
@@ -5928,7 +7536,10 @@ precompile_test_harness("pkgimage lazy supertype asked for by its own declaratio
     @eval using SelfSuperUser
     invokelatest() do
         X = Base.inferencebarrier(SelfSuperUser.X)
-        @test supertype(X) === SelfSuperDep.A{SelfSuperDep.W{Union{X, Nothing}}}
+        A, W = SelfSuperDep.A, SelfSuperDep.W
+        @test supertype(X) === A{W{Union{X, Nothing}}}
+        @test supertype(SelfSuperUser.X1) === A{W{Union{Int, A}}}
+        @test supertype(SelfSuperUser.X2) === A{W{Union{Nothing, A{Int}}}}
     end
 end
 
@@ -6316,6 +7927,33 @@ precompile_test_harness("JIT names of image methods") do dir
     end
 end
 
+precompile_test_harness("SIMD vectors passed between code for different CPUs") do dir
+    # The image is made for the least CPU that the system image supports (on x86-64, usually
+    # one without AVX), and the functions that call into it are compiled for this CPU
+    write(joinpath(dir, "NarrowVectors.jl"),
+          """
+          module NarrowVectors
+              @noinline digits(v) = foldl((s, x) -> 10s + Int(x.value), v; init=0)
+              @noinline shift(v, x) = map(e -> VecElement(typeof(e.value)(e.value + x)), v)
+              for (N, T) in ((2, Float64), (4, Float64), (8, Float64), (8, Float32), (8, Int64))
+                  precompile(digits, (NTuple{N, VecElement{T}},))
+                  precompile(shift, (NTuple{N, VecElement{T}}, Int))
+              end
+          end
+          """)
+    withenv("JULIA_CPU_TARGET" => first(eachsplit(Sys.sysimage_target(), ';'))) do
+        Base.compilecache(Base.PkgId("NarrowVectors"))
+    end
+    @eval using NarrowVectors
+    for (N, T, d) in ((2, Float64, 12), (4, Float64, 1234), (8, Float64, 12345678),
+                      (8, Float32, 12345678), (8, Int64, 12345678))
+        v = ntuple(i -> VecElement(T(i)), N)
+        @test invokelatest(@eval(v -> NarrowVectors.digits(v)), v) == d
+        @test invokelatest(@eval(v -> NarrowVectors.shift(v, 1)), v) ===
+              ntuple(i -> VecElement(T(i + 1)), N)
+    end
+end
+
 # A worker whose parent gets killed should not keep precompiling as an orphan
 @testset "precompilation worker exits with its parent" begin
     julia = `$(Base.julia_cmd()) --startup-file=no`
@@ -6323,10 +7961,10 @@ end
     @test readchomp(addenv(`$julia -e 'print(get(ENV, "JULIA_EXIT_WITH_PARENT_PID", "unset"))'`,
                            "JULIA_EXIT_WITH_PARENT_PID" => getpid())) == "unset"
     @test success(addenv(`$julia -e 'exit()'`, "JULIA_EXIT_WITH_PARENT_PID" => "invalid"))
-    if Sys.islinux() || Sys.isfreebsd() || Sys.isapple()
-        # the worker exits immediately if its parent isn't the expected one (anymore)
-        @test !success(addenv(`$julia -e 'exit()'`, "JULIA_EXIT_WITH_PARENT_PID" => typemax(Cint)))
-
+    supported = Sys.islinux() || Sys.isfreebsd() || Sys.isapple()
+    # the worker exits immediately if its parent isn't the expected one (anymore)
+    supported && @test !success(addenv(`$julia -e 'exit()'`, "JULIA_EXIT_WITH_PARENT_PID" => typemax(Cint)))
+    @testset "$how" for how in (supported ? (Base.SIGKILL, Base.SIGTERM, "exit(3)") : ())
         dir = mkdepottempdir()
         pidfile = joinpath(dir, "worker.pid")
         # the worker connects to us, and that connection only closes once it
@@ -6335,16 +7973,20 @@ end
         write(joinpath(dir, "Orphaned.jl"), """
             module Orphaned
             using Sockets
+            # a parent that isn't killed has to kill the worker, whose own exit never ends
+            $(how == Base.SIGKILL ? "" : "atexit(() -> sleep(300))")
             let conn = connect($(repr(joinpath(dir, "worker.sock"))))
                 write($(repr(pidfile)) * ".tmp", string(getpid()))
                 mv($(repr(pidfile)) * ".tmp", $(repr(pidfile)))
                 # precompilation that doesn't yield, and would outlast the test
-                t = time(); while time() - t < 300; end
+                # SIGTERM runs the parent's exit in its current task: with this output, the one that reads it
+                t = time(); while time() - t < 300; Core.println(); Libc.systemsleep(0.05); end
                 close(conn)
             end
             end
             """)
-        cmd = addenv(`$julia -e 'using Orphaned'`,
+        exiter = "Threads.@spawn :default (while !isfile($(repr(pidfile))); sleep(0.1); end; exit(3))"
+        cmd = addenv(`$julia -e "$(how == "exit(3)" ? exiter : ""); using Orphaned"`,
                      "JULIA_LOAD_PATH" => "$dir:@stdlib", "JULIA_DEPOT_PATH" => "$dir:")
         accepted = @async accept(server)
         parent = run(pipeline(cmd; stdout=devnull, stderr=devnull); wait=false)
@@ -6354,8 +7996,9 @@ end
             @test ready
             if ready
                 closed = @async read(fetch(accepted))
-                kill(parent, Base.SIGKILL)
-                wait(parent)
+                how isa Integer && kill(parent, how)
+                @test timedwait(() -> process_exited(parent), 60) === :ok
+                @test how isa Integer ? parent.termsignal == how : parent.exitcode == 3
                 @test timedwait(() -> istaskdone(closed), 60) === :ok
             end
         finally
@@ -7000,6 +8643,68 @@ Sys.iswindows() && @testset "precompile jobserver skips a stale pool" begin
         print(ccall(:jl_precompile_jobserver_acquire, Cint, ()))
         """
     @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $script`) == "1"
+end
+
+# If no thread can be created (at a limit on threads or memory), package images should be
+# compiled on the main thread instead of being written empty, and the object cache, whose
+# writer is a thread, should be off. Emulate this with a stack size limit of 1 PiB: new threads
+# get stacks of that size, which do not fit into the address space.
+Sys.islinux() && Sys.WORD_SIZE == 64 && success(`sh -c "ulimit -S -s 1099511627776"`) &&
+precompile_test_harness("no threads for imaging and the object cache") do load_path
+    write(joinpath(load_path, "NoThreads.jl"),
+          raw"""
+          module NoThreads
+          function raise_stack_limit()
+              RLIMIT_STACK = 3
+              lim = Ref((Culong(0), Culong(0)))
+              ccall(:getrlimit, Cint, (Cint, Ref{NTuple{2, Culong}}), RLIMIT_STACK, lim) == 0 || return false
+              lim[] = (Culong(1) << 50, lim[][2])
+              return ccall(:setrlimit, Cint, (Cint, Ref{NTuple{2, Culong}}), RLIMIT_STACK, lim) == 0
+          end
+          precompile(raise_stack_limit, ())
+          # enough code for several shards
+          for i in 1:60
+              f = Symbol(:f, i)
+              @eval $f(x::Vector{Float64}) = string(sum(sin.(x .+ $i)), length(x), x)
+              @eval precompile($f, (Vector{Float64},))
+          end
+          raise_stack_limit() || error("could not raise the stack size limit")
+          end
+          """)
+    ntokens = 4
+    jobserver = Base.Precompilation.setup_precompile_jobserver!(ntokens)
+    cachefile, ocachefile = try
+        cachefiles = withenv("JULIA_IMAGE_THREADS" => "4") do
+            Base.compilecache(Base.PkgId("NoThreads"))
+        end
+        # the tokens for threads that could not be created are returned
+        @test jobserver !== :created ||
+            count(_ -> ccall(:jl_precompile_jobserver_acquire, Cint, ()) == 1, 1:ntokens) == ntokens
+        cachefiles
+    finally
+        jobserver === :created && Base.Precompilation.teardown_precompile_jobserver!()
+    end
+    @test isfile(cachefile)
+    @test ocachefile === nothing || isfile(ocachefile)
+
+    # Nothing may be compiled before the limit is raised, since that starts the writer
+    script = """
+        using NoThreads
+        ARGS[1] == "raise" && !NoThreads.raise_stack_limit() && exit(1)
+        notice = ccall(:jl_objcache_disabled_notice, Ptr{UInt8}, ())
+        print(ccall(:jl_objcache_kv_enabled, Cint, ()) != 0, " ",
+              notice == C_NULL ? "" : unsafe_string(notice))
+        """
+    objcache(arg) = read(addenv(`$(Base.julia_cmd()) --startup-file=no -e $script $arg`,
+                                "JULIA_LOAD_PATH" => load_path,
+                                "JULIA_DEPOT_PATH" => join(DEPOT_PATH, ':'),
+                                "JULIA_OBJCACHE" => "1",
+                                "JULIA_OBJCACHE_PATH" => joinpath(load_path, "objcache")), String)
+    if ocachefile === nothing || objcache("keep") != "true "
+        @test_skip false # raise_stack_limit is not in an image, or no cache here
+    else
+        @test objcache("raise") == "false its writer thread could not be created"
+    end
 end
 
 precompile_test_harness("@ccallable name conflicts") do load_path

@@ -298,6 +298,24 @@ drs2 = map(x->Dates.Date(first(x)):step(x):Dates.Date(last(x)), drs)
 @test all(x->findall(in(x), x)==[1:length(x);], drs[1:4])
 @test isempty(dr2)
 @test all(x->reverse(x) == range(last(x), step=-step(x), length=length(x)), drs)
+@testset "comparing a StepRange and a StepRangeLen" begin
+    r = typemin(DateTime):Day(1):typemax(DateTime) # too many elements to compare each
+    s = range(first(r); step=step(r), length=length(r))
+    @test s isa StepRangeLen
+    @test r == s == r
+    @test r != range(first(r); step=step(r), length=length(r)-1) != r
+    @test r != range(first(r); step=Hour(24), length=2) != r
+    # these differ only between their ends, where a month is added to another day
+    r = Date(2020, 2, 29):Month(1):Date(2021, 2, 28)
+    s = StepRangeLen(Date(2020, 3, 31), Month(1), 13, 2)
+    @test (first(r), step(r), last(r), length(r)) == (first(s), step(s), last(s), length(s))
+    @test r[2] != s[2]
+    @test r != s != r
+    @test r == StepRangeLen(Date(2020, 2, 29), Month(1), 13) == r
+    # the same elements from another reference
+    r = Date(2020, 1, 1):Day(1):Date(2020, 12, 31)
+    @test r == StepRangeLen(Date(2020, 3, 1), Day(1), 366, 61) == r
+end
 @test all(x->minimum(x) == (step(x) < zero(step(x)) ? last(x) : first(x)), drs[4:end])
 @test all(x->maximum(x) == (step(x) < zero(step(x)) ? first(x) : last(x)), drs[4:end])
 @test all(drs[1:3]) do dd
@@ -534,6 +552,22 @@ let d = Dates.Day(1)
     @test (Dates.Date(2000):d:Dates.Date(2001)) - d == (Dates.Date(2000) - d:d:Dates.Date(2001) - d)
 end
 
+@testset "Time range plus or minus a period" begin
+    r = Time(20):Hour(1):Time(23)
+    @test r + Hour(2) == [Time(22), Time(23), Time(0), Time(1)]
+    @test r - Hour(21) == [Time(23), Time(0), Time(1), Time(2)]
+    # an empty range stays empty, also if only one of its ends passes midnight
+    @test isempty((Time(5):Hour(1):Time(3)) - Hour(4))
+
+    for r in (r, Time(3):Minute(-45):Time(0), Time(0):Minute(1):Time(23, 59), Time(5):Hour(1):Time(3),
+              range(Time(22), step=Hour(1), length=4)),
+        p in (Minute(30), Hour(2), Hour(23), Hour(-4), Hour(24))
+        v = collect(r)
+        @test @inferred(r + p) == @inferred(p + r) == r .+ p == v + p
+        @test @inferred(r - p) == r .- p == v - p
+    end
+end
+
 # Time ranges
 dr  = Dates.Time(23, 1, 1):Dates.Second(1):Dates.Time(23, 2, 1)
 dr1 = Dates.Time(23, 1, 1):Dates.Second(1):Dates.Time(23, 1, 1)
@@ -594,6 +628,14 @@ a = Dates.Time(23, 1, 1)
 
     @test length(utm_typemax:Millisecond(1):utm_typemax) == 1
     @test length(utm_typemin:-Millisecond(1):utm_typemin) == 1
+
+    # Steps of a Time range whose length in nanoseconds overflows Int64
+    for step in (Hour(5124096), Hour(Int64(2)^51), Minute(typemax(Int64)), Nanosecond(typemax(Int64)))
+        @test collect(Time(0):step:Time(1)) == [Time(0)]
+        @test collect(Time(1):-step:Time(0)) == [Time(1)]
+        @test isempty(Time(1):step:Time(0))
+        @test !(Time(0, 25, 26, 290, 448, 384) in Time(0):step:Time(1))
+    end
 end
 
 # Issue #45816
@@ -607,6 +649,21 @@ end
     r = Date(2000, 1, 1):Date(2000, 12, 31)
     @test step(r) === Day(1)
     @test length(r) == 366
+end
+
+@testset "negative steps with an unsigned length" begin
+    @test range(Date(2020); step=Day(-1), length=UInt(3)) == Date(2020):Day(-1):Date(2019, 12, 30)
+    @test range(DateTime(2020); step=Hour(-1), length=UInt(3)) == DateTime(2020):Hour(-1):DateTime(2019, 12, 31, 22)
+    @test range(; stop=Date(2020), step=Month(-1), length=UInt(3)) == Date(2020, 3):Month(-1):Date(2020)
+    @test last(range(Date(2020); step=Day(-1), length=0xff)) == Date(2020) - Day(254)
+end
+
+@testset "iterating over more than typemax(Int32) elements" begin
+    r = DateTime(2020):Millisecond(1):DateTime(2021)
+    # A loop up to there takes seconds, so advance the index in the state instead.
+    # It must not wrap around where `Int` has 32 bits.
+    _, (len, i) = iterate(r)
+    @test iterate(r, (len, i + typemax(Int32)))[1] == r[Int64(typemax(Int32)) + 2]
 end
 
 # Issue #48209

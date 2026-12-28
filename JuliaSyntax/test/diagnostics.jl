@@ -82,9 +82,24 @@ end
         Diagnostic(3, 2, :error, "Expected `]` or `,`")
         Diagnostic(3, 3, :error, "extra tokens after end of expression")
     ]
+    # Array separators: the comma can be the mistake as well as the space (#45520)
+    @test diagnostic("[0, -im; im 0]") ==
+        Diagnostic(12, 11, :error, "cannot mix comma and space separators in an array expression")
+    @test diagnostic("T[a, b c; d e f]") ==
+        Diagnostic(7, 6, :error, "cannot mix comma and space separators in an array expression")
+    @test diagnostic("[a, b\n c d]") == Diagnostic(6, 5, :error, "Expected `]` or `,`")
+    @test diagnostic("[a, b ") == Diagnostic(6, 5, :error, "Expected `]` or `,`")
+    @test diagnostic("f(x, y z)") == Diagnostic(7, 6, :error, "Expected `)` or `,`")
     @test diagnostic("f(x, y #=hi=#\ng(z)") == Diagnostic(7, 6, :error, "Expected `)` or `,`")
     @test diagnostic("(x, y \nz") == Diagnostic(6, 5, :error, "Expected `)` or `,`")
     @test diagnostic("function f(x, y \nz end") == Diagnostic(16, 15, :error, "Expected `)` or `,`")
+    # No `,` is suggested if the unexpected token is one (JuliaLang/julia#62479)
+    @test diagnostic("f(,)") == Diagnostic(3, 2, :error, "Expected `)`")
+    @test diagnostic("(,)") == Diagnostic(2, 1, :error, "Expected `)`")
+    @test diagnostic("f(;,)") == Diagnostic(4, 3, :error, "Expected `)`")
+    @test diagnostic("f(x,\n, y)") == Diagnostic(5, 4, :error, "Expected `)`")
+    @test diagnostic("[x,,y]") == Diagnostic(4, 3, :error, "Expected `]`")
+    @test diagnostic("T{,}") == Diagnostic(3, 2, :error, "Expected `}`")
 
     @test diagnostic("sin. (1)") ==
         Diagnostic(5, 5, :error, "whitespace is not allowed here")
@@ -108,12 +123,25 @@ end
     @test diagnostic("global const x") ==
         Diagnostic(1, 14, :error, "expected assignment after `const`")
 
-    @test diagnostic("(for i=1; println())") ==
+    @test diagnostic("(for i=1; println())", allow_multiple=true) == [
         Diagnostic(20, 19, :error, "Expected `end`")
+        Diagnostic(2, 4, :note, "to close this block")
+    ]
     @test diagnostic("(try i=1; println())", allow_multiple=true) == [
         Diagnostic(2, 19, :error, "try without catch or finally")
         Diagnostic(20, 19, :error, "Expected `end`")
+        Diagnostic(2, 4, :note, "to close this block")
     ]
+
+    let msg = "invalid iteration spec: destructuring requires parentheses, as in `(x, y) in iter`"
+        @test diagnostic("[x for x, y in z]") == Diagnostic(7, 11, :error, msg)
+        @test diagnostic("for x, y, z = w; end") == Diagnostic(4, 11, :error, msg)
+        @test diagnostic("for i, (a, b) in z end") == Diagnostic(4, 13, :error, msg)
+    end
+    let msg = "invalid iteration spec: expected one of `=` `in` or `∈`"
+        @test diagnostic("[x for x in y, 1]") == Diagnostic(17, 16, :error, msg)
+        @test diagnostic("[x for x in y, 1, 2]") == Diagnostic(17, 19, :error, msg)
+    end
 
     @test diagnostic("\"\$(x,y)\"") ==
         Diagnostic(3, 7, :error, "invalid interpolation syntax")
@@ -131,6 +159,84 @@ end
         Diagnostic(4, 3, :error, "`..` here is interpreted as a binary operator. A space is required if followed by another operator.")
 end
 
+# `begin` is an index inside `T[...]`, so it doesn't start a block (#46364, #37058)
+@testset "`begin ... end` block inside `T[...]`" begin
+    hint = " (inside `T[...]`, `begin` is an index; use `let; ... end` for a block)"
+    @test diagnostic("T[begin 1 end]", only_first=true) ==
+        Diagnostic(10, 9, :error, "Expected `]`" * hint)
+    @test diagnostic("T[begin\n x = 1; x\nend for i in y]", only_first=true) ==
+        Diagnostic(19, 18, :error, "Expected `]`" * hint)
+    @test diagnostic("T[x->begin; -x end]", only_first=true) ==
+        Diagnostic(15, 14, :error, "Expected `]`" * hint)
+    @test diagnostic("T[1, begin\n 2\nend]") ==
+        Diagnostic(11, 10, :error, "Expected `]` or `,`" * hint)
+    @test diagnostic("T[1, begin -2\nend]") ==
+        Diagnostic(14, 13, :error, "Expected `]` or `,`" * hint)
+    @test diagnostic("T[(1, x->x^2), (2, x->begin x^2 end)]") ==
+        Diagnostic(28, 27, :error, "Expected `)` or `,`" * hint)
+    @test diagnostic("T[1, begin (2) end]", only_first=true) ==
+        Diagnostic(11, 11, :error, "whitespace is not allowed here" * hint)
+    @test diagnostic("T[x ? begin 1 end : 2]", only_first=true) ==
+        Diagnostic(12, 11, :error, "`:` expected in `?` expression" * hint)
+    # What the hint suggests
+    @test diagnostic("T[let; 1 end, (2, let; 3 end), x ? let; (4) end : 5]",
+                     allow_multiple=true) == []
+
+    # No hint if `begin` is not the problem
+    @test diagnostic("a[begin:end-1 end]", only_first=true) ==
+        Diagnostic(14, 13, :error, "Expected `]`")
+    @test diagnostic("a[begin, 1\nend]") == Diagnostic(11, 10, :error, "Expected `]` or `,`")
+    @test diagnostic("a[1, x.begin\nx.end]") == Diagnostic(13, 12, :error, "Expected `]` or `,`")
+    @test diagnostic("a[f(begin ), 1\nend]") == Diagnostic(15, 14, :error, "Expected `]` or `,`")
+    @test diagnostic("a[1, begin ") == Diagnostic(11, 10, :error, "Expected `]` or `,`")
+end
+
+@testset "missing `end`" begin
+    # The note points to the keyword which starts the innermost unclosed block
+    @testset "$keyword" for (before, keyword, after) in [
+            ("x = ",   "begin",      "\n a"),
+            ("",       "quote",      "\n a"),
+            ("",       "while",      " x\n a"),
+            ("",       "for",        " x in y\n a"),
+            ("",       "let",        " x = 1\n a"),
+            ("",       "if",         " x\n a"),
+            ("",       "if",         " x\n a\nelseif y\n b\nelse\n c"),
+            ("",       "function",   " f()\n a"),
+            ("",       "macro",      " m()\n a"),
+            ("",       "abstract",   " type A"),
+            ("",       "primitive",  " type A 8"),
+            ("",       "struct",     " A\n a"),
+            ("",       "mutable",    " struct A\n a"),
+            ("",       "typegroup",  "\n struct A end"),
+            ("",       "module",     " A\n a"),
+            ("",       "baremodule", " A\n a"),
+            ("",       "try",        "\n a\ncatch\n b"),
+            ("f(x)  ", "do",         " y\n a"),
+        ]
+        block = before * keyword * after * "\n"
+        for outer in ("", "function g()\n")
+            str = outer * block
+            i = ncodeunits(outer * before) + 1
+            n = ncodeunits(str)
+            @test diagnostic(str, allow_multiple=true, version=v"1.14")[1:2] == [
+                Diagnostic(n+1, n, :error, "Expected `end`")
+                Diagnostic(i, i + ncodeunits(keyword) - 1, :note, "to close this block")
+            ]
+        end
+        @test diagnostic(block * "end", allow_multiple=true, version=v"1.14") == []
+    end
+    # An unexpected token is not a missing `end`
+    @test diagnostic("begin\n a b\nend") == Diagnostic(9, 8, :error, "Expected `end`")
+    @test diagnostic("if x\n a b\nelse\nend", only_first=true) ==
+        Diagnostic(9, 8, :error, "Expected `end`")
+    # Notes stay with their error when sorting by position
+    @test diagnostic("begin\n a.[x]\n", allow_multiple=true) == [
+        Diagnostic(8, 12, :error, "brackets are not allowed after `.`")
+        Diagnostic(14, 13, :error, "Expected `end`")
+        Diagnostic(1, 5, :note, "to close this block")
+    ]
+end
+
 @testset "parser warnings" begin
     @test diagnostic("@(A)", only_first=true) ==
         Diagnostic(2, 4, :warning, "parenthesizing macro names is unnecessary")
@@ -145,6 +251,9 @@ end
     # No warnings for imports of `:` and parenthesized `(..)`
     @test diagnostic("import A.:, :", allow_multiple=true) == []
     @test diagnostic("import A: (..)", allow_multiple=true) == []
+    @test diagnostic("import A: ..", allow_multiple=true, version=v"1.15") == []
+    @test diagnostic("import A: ..", version=v"1.14") ==
+        Diagnostic(11, 12, :error, "importing `..` without parentheses not supported in Julia version 1.14 < 1.15")
     @test diagnostic("import A.(:+)") ==
         Diagnostic(10, 13, :warning, "parentheses are not required here")
     @test diagnostic("export (x)") ==
@@ -202,7 +311,7 @@ end
     @test diagnostic("x = ''") ==
         Diagnostic(6, 5, :error, "empty character literal")
     @test diagnostic("x = 'abc'") ==
-        Diagnostic(6, 8, :error, "character literal contains multiple characters")
+        Diagnostic(6, 8, :error, "character literal contains multiple characters; use double quotes for a string")
     @test diagnostic("x = '\\xq'") ==
         Diagnostic(6, 7, :error, "invalid hex escape sequence")
     @test diagnostic("x = '\\uq'") ==
@@ -214,28 +323,42 @@ end
     @test diagnostic("x = '\\k'") ==
         Diagnostic(6, 7, :error, "invalid escape sequence")
     @test diagnostic("'\\", allow_multiple=true) == [
-        Diagnostic(2, 2, :error, "invalid escape sequence"),
-        Diagnostic(3, 2, :error, "unterminated character literal")
+        Diagnostic(1, 2, :error, "unterminated character literal"),
+        Diagnostic(2, 2, :error, "invalid escape sequence")
     ]
+    # Missing closing quote (issue #53563)
+    @test diagnostic("x = '") ==
+        Diagnostic(6, 5, :error, "unterminated character literal")
+    @test diagnostic("x = 'a") ==
+        Diagnostic(5, 6, :error, "unterminated character literal")
+    @test diagnostic("x = 'abc") ==
+        Diagnostic(5, 8, :error, "unterminated character literal")
+    @test diagnostic("'\n\n") ==
+        Diagnostic(1, 3, :error, "unterminated character literal")
+    @test diagnostic("x = 'a\ny = 2\n") ==
+        Diagnostic(5, 13, :error, "unterminated character literal")
+    # Whitespace before the closing quote, due to a tokenization error
+    @test diagnostic("x in'cd '") ==
+        Diagnostic(6, 7, :error, "character literal contains multiple characters; use double quotes for a string")
     # Various cases from Base
     @test diagnostic("'\\xff\\xff\\xff\\xff'") ==
-        Diagnostic(2, 17, :error, "character literal contains multiple characters")
+        Diagnostic(2, 17, :error, "character literal contains multiple characters; use double quotes for a string")
     @test diagnostic("'\\100\\42'") ==
-        Diagnostic(2, 8, :error, "character literal contains multiple characters")
+        Diagnostic(2, 8, :error, "character literal contains multiple characters; use double quotes for a string")
     @test diagnostic("'\\xff\\xff\\xff\\xff\\xff'") ==
-        Diagnostic(2, 21, :error, "character literal contains multiple characters")
+        Diagnostic(2, 21, :error, "character literal contains multiple characters; use double quotes for a string")
     @test diagnostic("'abcd'") ==
-        Diagnostic(2, 5, :error, "character literal contains multiple characters")
+        Diagnostic(2, 5, :error, "character literal contains multiple characters; use double quotes for a string")
     @test diagnostic("'\\uff\\xff'") ==
-        Diagnostic(2, 9, :error, "character literal contains multiple characters")
+        Diagnostic(2, 9, :error, "character literal contains multiple characters; use double quotes for a string")
     @test diagnostic("'\\xffa'") ==
-        Diagnostic(2, 6, :error, "character literal contains multiple characters")
+        Diagnostic(2, 6, :error, "character literal contains multiple characters; use double quotes for a string")
     @test diagnostic("'\\uffffa'") ==
-        Diagnostic(2, 8, :error, "character literal contains multiple characters")
+        Diagnostic(2, 8, :error, "character literal contains multiple characters; use double quotes for a string")
     @test diagnostic("'\\U00002014a'") ==
-        Diagnostic(2, 12, :error, "character literal contains multiple characters")
+        Diagnostic(2, 12, :error, "character literal contains multiple characters; use double quotes for a string")
     @test diagnostic("'\\1000'") ==
-        Diagnostic(2, 6, :error, "character literal contains multiple characters")
+        Diagnostic(2, 6, :error, "character literal contains multiple characters; use double quotes for a string")
 
     # String
     @test diagnostic("x = \"abc\\xq\"") ==
@@ -254,6 +377,43 @@ end
     ]
     @test diagnostic("\"\$x෴  \"") ==
         Diagnostic(4, 6, :error, "interpolated variable ends with invalid character; use `\$(...)` instead")
+
+    # Missing closing delimiter: start at the opening one
+    for (str, fbyte) in [
+            "x = \"abc\ny\n"        => 5,
+            "x = \"\"\"abc\ny\n"    => 5,
+            "x = `abc\ny\n"         => 5,
+            "x = r\"abc\ny\n"       => 6,
+            "x = \"\$y\n\$(z)\n"    => 5,
+            "x = \"\"\"\n  a\n  b"  => 5,
+            "x = \""                => 5,
+            "\"a\" \"b"             => 5,
+        ]
+        @test diagnostic(str) ==
+            Diagnostic(fbyte, ncodeunits(str), :error, "unterminated string literal")
+    end
+    @test diagnostic("x = var\"abc\ny\n") ==
+        Diagnostic(5, 14, :error, "unterminated `var\"\"` identifier")
+    # An error inside of the string comes first
+    @test diagnostic("\"\\k \$x\n", allow_multiple=true) == [
+        Diagnostic(2, 3, :error, "invalid escape sequence"),
+        Diagnostic(8, 7, :error, "unterminated string literal")
+    ]
+    @test diagnostic("\"\$(f(x)\n", allow_multiple=true) == [
+        Diagnostic(8, 7, :error, "Expected `)` or `,`"),
+        Diagnostic(8, 7, :error, "unterminated string literal")
+    ]
+    # Positions after a misplaced `@`, which the parser deletes
+    @test diagnostic("@A.@b.c \"abc", allow_multiple=true)[end] ==
+        Diagnostic(9, 12, :error, "unterminated string literal")
+    @test diagnostic("@A.@b.c \"\\k\"", allow_multiple=true)[end] ==
+        Diagnostic(10, 11, :error, "invalid escape sequence")
+    # The inner string is unterminated, and the outer one as a consequence
+    @test diagnostic("\"\$(\"x\n", allow_multiple=true) == [
+        Diagnostic(4, 6, :error, "unterminated string literal"),
+        Diagnostic(7, 6, :error, "Expected `)` or `,`"),
+        Diagnostic(7, 6, :error, "unterminated string literal")
+    ]
 end
 
 @testset "diagnostic printing" begin

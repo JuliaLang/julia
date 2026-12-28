@@ -14,10 +14,12 @@ FUNCTION_PASS("DemoteFloat16", DemoteFloat16Pass())
 FUNCTION_PASS("LateLowerGCFrame", LateLowerGCPass())
 FUNCTION_PASS("AllocOpt", AllocOptPass())
 FUNCTION_PASS("PropagateJuliaAddrspaces", PropagateJuliaAddrspacesPass())
+FUNCTION_PASS("UnifyLoopAddrspaces", UnifyLoopAddrspacesPass())
 FUNCTION_PASS("GCInvariantVerifier", GCInvariantVerifierPass())
 FUNCTION_PASS("FinalLowerGC", FinalLowerGCPass())
 FUNCTION_PASS("CancellationLowering", CancellationLoweringPass())
 FUNCTION_PASS("ExpandAtomicModify", ExpandAtomicModifyPass())
+FUNCTION_PASS("HideLoopsFromIRCE", HideLoopsFromIRCEPass())
 #endif
 
 //Loop passes

@@ -33,6 +33,7 @@ volatile jl_bt_element_t *profile_bt_data_prof = NULL;
 volatile size_t profile_bt_size_max = 0;
 volatile size_t profile_bt_size_cur = 0;
 static volatile uint64_t nsecprof = 0;
+static _Atomic(uint64_t) profile_delay_rng_seed = 0;
 volatile int profile_running = 0;
 volatile int profile_all_tasks = 0;
 static const uint64_t GIGA = 1000000000ULL;
@@ -56,6 +57,7 @@ JL_DLLEXPORT int jl_profile_init(size_t maxsize, uint64_t delay_nsec)
     }
     profile_bt_size_max = maxsize;
     nsecprof = delay_nsec;
+    jl_atomic_store_relaxed(&profile_delay_rng_seed, jl_rand());
     if (profile_bt_data_prof != NULL)
         free((void*)profile_bt_data_prof);
     profile_bt_data_prof = (jl_bt_element_t*) calloc(maxsize, sizeof(jl_bt_element_t));
@@ -86,6 +88,19 @@ JL_DLLEXPORT size_t jl_profile_maxlen_data(void)
 JL_DLLEXPORT uint64_t jl_profile_delay_nsec(void)
 {
     return nsecprof;
+}
+
+// Draw the time until the next sample, uniformly from [0.5, 1.5) * delay.
+// If it were constant, a program that repeats itself could run in lockstep with the profiler,
+// so that all samples would hit the same part of it.
+static uint64_t profile_random_delay(uint64_t delay) JL_NOTSAFEPOINT
+{
+    // Don't draw from `jl_rand`, which picks the task to sample: the lowest bit of the numbers
+    // in `cong` alternates, so with two draws per sample, some tasks would rarely be picked.
+    uint64_t seed = jl_atomic_load_relaxed(&profile_delay_rng_seed);
+    uint64_t next = delay - delay / 2 + cong(delay, &seed);
+    jl_atomic_store_relaxed(&profile_delay_rng_seed, seed);
+    return next;
 }
 
 JL_DLLEXPORT void jl_profile_clear_data(void)
@@ -504,15 +519,19 @@ JL_DLLEXPORT void jl_set_sigint_cond(uv_async_t *cond) JL_NOTSAFEPOINT
     uv_mutex_unlock(&sigint_state_lock);
 }
 
-// Set while a ^C notification has been posted to the event loop but not yet
-// picked up by the julia-side sigint listener. While set, idle threads take
-// over running the event loop if its owning thread cannot (e.g. it is blocked
-// in a long-running foreign call) - see jl_task_get_next.
+// Set while a ^C notification has been posted but not yet claimed by a
+// dispatch pass. While set, an idle thread starts the pass from its scheduler
+// loop (unless one is running already), so that ^C does not depend on the
+// event loop, whose thread can be blocked in a long-running foreign call - see
+// jl_task_get_next.
 _Atomic(int) jl_sigint_dispatch_pending = 0;
 
 // The fatal signal that jl_exit_thread0_wake (Unix) left for thread 0 to handle
-// from jl_task_get_next, or 0.
+// from jl_task_get_next or unlock_coverage, or 0.
 _Atomic(int) jl_exit_thread0_pending = 0;
+
+// Whether a fatal signal makes thread 0 exit (Unix).
+_Atomic(int) jl_exit_thread0_requested = 0;
 
 // Atomically claim a pending ^C notification: the sigint listener (one per
 // threadpool) that wins the claim processes the episode; others re-park.
@@ -530,8 +549,8 @@ static void deliver_sigint_notification(void) JL_NOTSAFEPOINT
     if (cond != NULL) {
         jl_atomic_store_release(&jl_sigint_dispatch_pending, 1);
         uv_async_send(cond);
-        // Wake every thread: a parked thread's scheduler loop performs the
-        // dispatch pass inline on waking (see jl_dispatch_sigint_inline),
+        // Wake every thread: a parked thread's scheduler loop starts the
+        // dispatch pass on waking (see jl_sigint_dispatch_task),
         // so delivery does not depend on any particular thread - in
         // particular not on the loop-owning thread, which may be stuck in
         // a long-running foreign call. (No preemption of running tasks:
@@ -549,49 +568,45 @@ static void deliver_sigint_notification(void) JL_NOTSAFEPOINT
 // evaluation (the "^C episode source"). The REPL backend / script driver
 // installs a fresh source per episode via jl_set_sigint_source (Base keeps
 // its own rooted reference for the episode's lifetime); the signal listener
-// thread reads this mirror lock-free and uses the object only under a GC
-// exclusion (see jl_sigint_request_cancellation).
-static _Atomic(jl_value_t *) jl_sigint_source = NULL;
+// thread uses the object only under a GC exclusion (see
+// jl_sigint_request_cancellation). Protected by `sigint_state_lock`.
+static jl_value_t *jl_sigint_source = NULL;
 
-// Episode generation, seqlock-style (odd while a swap is in progress): a
-// press records the generation it targeted, so a press for episode A can
-// never be delivered to a later-installed episode B (the source pointer
-// alone would be ABA-prone); consumption compares generations, never
-// dereferences. Writers are serialized by `sigint_state_lock`.
-static _Atomic(uint64_t) sigint_episode_gen = 2;
-// The generation a not-yet-dispatched press targeted; 0 = none pending.
+// Episode generation: a press records the generation it targeted, so a press
+// for episode A can never be delivered to a later-installed episode B (the
+// source pointer alone would be ABA-prone); consumption compares generations,
+// never dereferences. Protected by `sigint_state_lock`.
+static uint64_t sigint_episode_gen = 1;
+// The generation a not-yet-dispatched press targeted; 0 = none pending. Set
+// with `sigint_state_lock` held.
 static _Atomic(uint64_t) sigint_pending_gen = 0;
-
-JL_DLLEXPORT uint64_t jl_set_sigint_source(jl_value_t *src) JL_NOTSAFEPOINT
-{
-    // The signal thread may load the outgoing source concurrently: its use
-    // is covered by GC exclusion, not rooting, and marking a just-retired
-    // episode's subtree is the very cancellation that episode's press
-    // requested (idempotent, monotonic). The generation brackets the swap
-    // (odd = in progress) so the signal thread can snapshot a consistent
-    // (source, generation) pair.
-    uv_mutex_lock(&sigint_state_lock);
-    uint64_t g = jl_atomic_load_relaxed(&sigint_episode_gen) + 1; // odd
-    jl_atomic_store_release(&sigint_episode_gen, g);
-    jl_atomic_store(&jl_sigint_source,
-                    (src == NULL || src == jl_nothing) ? NULL : src);
-    jl_atomic_store_release(&sigint_episode_gen, g + 1); // even: complete
-    uv_mutex_unlock(&sigint_state_lock);
-    // Callers record the returned generation next to their rooted source
-    // reference; a stale press (recorded under an older generation) then
-    // self-invalidates at consumption.
-    return g + 1;
-}
 
 // Consume the pending press if (and only if) it targeted the caller's
 // episode generation; a press recorded for another generation stays
-// pending for the pass that owns that episode's view.
+// pending for the pass that owns that episode's view, or for the swap that
+// ends that episode.
 JL_DLLEXPORT int jl_consume_sigint_pending(uint64_t gen) JL_NOTSAFEPOINT
 {
     uint64_t p = jl_atomic_load_acquire(&sigint_pending_gen);
     if (p == 0 || p != gen)
         return 0;
     return jl_atomic_cmpswap(&sigint_pending_gen, &p, (uint64_t)0);
+}
+
+// Install the source of a new episode (`nothing` for none) and return its
+// generation, for the caller to record next to its rooted source reference.
+// `*pressed` tells whether a press of the outgoing episode was still pending:
+// no dispatch pass will look at that episode again, so the caller has to
+// deliver it. The lock excludes a press that is only half recorded (see
+// jl_sigint_request_cancellation), so none can fall between the two.
+JL_DLLEXPORT uint64_t jl_set_sigint_source(jl_value_t *src, int *pressed) JL_NOTSAFEPOINT
+{
+    uv_mutex_lock(&sigint_state_lock);
+    *pressed = jl_consume_sigint_pending(sigint_episode_gen);
+    uint64_t gen = ++sigint_episode_gen;
+    jl_sigint_source = src == jl_nothing ? NULL : src;
+    uv_mutex_unlock(&sigint_state_lock);
+    return gen;
 }
 
 JL_DLLEXPORT int jl_peek_sigint_dispatch(void) JL_NOTSAFEPOINT
@@ -685,20 +700,10 @@ static int jl_sigint_request_cancellation(void) JL_NOTSAFEPOINT
     // exclude the collector for the walk instead. The mirror load happens
     // inside the exclusion so the loaded object cannot have been swept.
     jl_safepoint_exclude_gc_begin();
-    // Snapshot a consistent (source, generation) pair: seqlock read
-    // against jl_set_sigint_source's bracketed swap.
-    uint64_t gen;
-    jl_cancel_source_t *src;
-    while (1) {
-        gen = jl_atomic_load_acquire(&sigint_episode_gen);
-        if (gen & 1) {
-            jl_cpu_pause();
-            continue;
-        }
-        src = (jl_cancel_source_t*)jl_atomic_load(&jl_sigint_source);
-        if (jl_atomic_load_acquire(&sigint_episode_gen) == gen)
-            break;
-    }
+    // Mark the source and record the press in one step: the episode can end
+    // at any time, and then jl_set_sigint_source must see both or neither.
+    uv_mutex_lock(&sigint_state_lock);
+    jl_cancel_source_t *src = (jl_cancel_source_t*)jl_sigint_source;
     if (src != NULL) {
         // Mark the whole descendant subtree, so the per-thread sends below
         // can identify a governed running task - even one bound to a scoped
@@ -712,16 +717,14 @@ static int jl_sigint_request_cancellation(void) JL_NOTSAFEPOINT
         // task's next cancellation point observes the state writes above.
         jl_membarrier();
     }
+    jl_atomic_store_release(&sigint_pending_gen, sigint_episode_gen);
+    uv_mutex_unlock(&sigint_state_lock);
     jl_safepoint_exclude_gc_end();
     // Everything below reads only per-thread state and tasks' strongly-held
     // fields - no weakly-reachable source pointers.
     if (src != NULL) {
-        // Mark the dispatch pending BEFORE the per-thread sends (idle
-        // threads keep the event loop moving until the listener claims it).
-        // Skipped when no listener is registered (e.g. a trimmed binary that
-        // stubs it out): nothing would ever claim the flag, and the
-        // scheduler's stay-awake gate would keep idle threads polling
-        // forever.
+        // Mark the dispatch pending. Skipped when no listener is registered
+        // (e.g. a trimmed binary that stubs it out).
         if (have_listener)
             jl_atomic_store_release(&jl_sigint_dispatch_pending, 1);
         // Interrupt asynchronously-interruptible regions right away, on
@@ -732,7 +735,6 @@ static int jl_sigint_request_cancellation(void) JL_NOTSAFEPOINT
         for (int16_t tid = 0; tid < (int16_t)nthreads; tid++)
             jl_send_cancellation_signal(tid);
     }
-    jl_atomic_store_release(&sigint_pending_gen, gen);
     deliver_sigint_notification();
     return 1;
 }
@@ -1124,6 +1126,9 @@ void jl_task_frame_noreturn(jl_task_t *ct)
 {
     jl_set_safe_restore(NULL);
     if (ct) {
+        // A cancellation or preemption must not jump back, either.
+        jl_atomic_store_release(&ct->reset_ctx, NULL);
+        jl_atomic_store_release(&ct->cancel_handler_ctx, NULL);
         ct->gcstack = NULL;
         ct->eh = NULL;
         ct->world_age = 1;
@@ -1136,7 +1141,7 @@ void jl_task_frame_noreturn(jl_task_t *ct)
 #endif
         locks->len = 0;
         ptls->in_pure_callback = 0;
-        ptls->in_finalizer = 0;
+        jl_atomic_store_relaxed(&ptls->in_finalizer, 0);
         ptls->defer_signal = 0;
         // forcibly exit GC (if we were in it) or safe into unsafe, without the mandatory safepoint
         jl_atomic_store_release(&ptls->gc_state, JL_GC_STATE_UNSAFE);

@@ -1392,11 +1392,11 @@ let current_dir, forbidden
                 e isa Base.IOError && occursin("ELOOP", e.msg)
             end
             c, r = test_complete("\"$(escape_string(path))/selfsym")
-            @test c == [escape_string(joinpath(path, "selfsymlink")) * "\""]
+            @test c == ["$(escape_string(path))/selfsymlink\""]
             # Directly before an existing closing quote, which gets replaced too
             s = "f(\"$(escape_string(path))/selfsym|\")"
             c, r = test_complete_pos(s)
-            @test c == [escape_string(joinpath(path, "selfsymlink")) * "\""]
+            @test c == ["$(escape_string(path))/selfsymlink\""]
             @test r == 4:lastindex(s) - 2
         end
     end
@@ -1633,7 +1633,7 @@ if Sys.iswindows()
         s = "cd(\"../"
         c,r = test_complete(s)
         @test r == 5:7
-        @test "..\\\\$temp_name\\\\" in c
+        @test "../$temp_name/" in c
 
         s = "cd(\"$(file[1:2])"
         c,r = test_complete(s)
@@ -1641,6 +1641,27 @@ if Sys.iswindows()
         @test (length(c) > 1 && file in c) || (["$file\""] == c)
     end
     rm(tmp)
+
+    # No second separator after the root of a drive (issue #60342)
+    @test "C:/Users/" in test_complete("\"C:/Us")[1]
+    @test "C:\\\\Users\\\\" in test_complete("\"C:\\\\Us")[1]
+    @test "'C:\\Users/'" in test_scomplete("cd C:\\\\Us")[1]
+end
+
+# On Windows, where `dirsep` is '\\', paths in strings are completed with the separator that was
+# typed last, so that the completion starts with what was typed (issue #60342)
+mktempdir() do path
+    complete(s) = completion_text.(REPLCompletions.complete_path_string(s; string_escape=true, dirsep='\\')[1])
+    dir = replace(realpath(path), '\\' => '/')
+    mkpath(joinpath(path, "source", "repos"))
+    root, top = splitpath(dir)
+    @test "$root$top/" in complete("$root$top")
+    @test complete("$dir/sou") == ["$dir/source/"]
+    @test complete("$dir/source/") == ["$dir/source/repos/"]
+    @test test_complete("\"$dir/source/r")[1] == ["$dir/source/repos/"]
+    cd(path) do
+        @test complete("sou") == ["source\\\\"]
+    end
 end
 
 # Completing in the middle of a path also replaces the rest of it if the completion ends with it
@@ -2412,6 +2433,41 @@ for s in ("WeirdNames().var\"oh ", "WeirdNames().var\"")
     @test c == Any["var\"oh no!\"", "var\"oh yes!\""]
 end
 
+# Inside var"", complete names, and not macro calls, string macros or keywords (#53023)
+@testset "names in var\"\"" begin
+    # The input after each completion at the `|`
+    function completed(s)
+        c, r, res = test_complete_context_pos(s, Main.CompletionFoo)
+        @test res
+        str = replace(s, '|' => "")
+        return [string(str[1:prevind(str, first(r))], x, str[nextind(str, last(r)):end]) for x in c]
+    end
+    for q in ("", "\"") # without and with a closing quote
+        @test completed("var\"@ignorem|$q") == ["var\"@ignoremacro\""]
+        @test completed("f(var\"@ignorem|$q") == ["f(var\"@ignoremacro\""]
+        @test completed("Base.var\"@inbo|$q") == ["Base.var\"@inbounds\""]
+        @test completed("using Base: var\"@inbo|$q") == ["using Base: var\"@inbounds\""]
+        @test completed("var\"@teststr|$q") == ["var\"@teststr_str\""]
+        @test completed("var\"complicated |$q") == ["var\"complicated symbol with spaces\""]
+        @test completed("WeirdNames().var\"oh n|$q") == ["WeirdNames().var\"oh no!\""]
+        @test isempty(completed("var\"teststr|$q")) # not teststr"
+        # not the keyword `function` and the value `true`
+        @test "function" ∉ test_complete_context_pos("var\"functio|$q")[1]
+        @test "true" ∉ test_complete_context_pos("var\"tru|$q")[1]
+    end
+    @test completed("var\"@ignorem\"|") == ["var\"@ignoremacro\""]
+    @test completed("(var\"@ignorem|\", 1)") == ["(var\"@ignoremacro\", 1)"]
+
+    # If there are several completions, only their common prefix is inserted. The closing quote
+    # is still needed if this is `var"@tim`, but not if it is `eval`.
+    c, r = test_complete_pos("Base.var\"@tim|\"")
+    @test "var\"@time\"" in c && "var\"@timed\"" in c
+    @test r == 6:13
+    c, r = test_complete_pos("Base.var\"eva|\"")
+    @test "eval" in c && "evalfile" in c
+    @test r == 6:13
+end
+
 # Test completion of non-Expr literals
 let s = "\"abc\"."
     c, r = test_complete(s)
@@ -3051,6 +3107,34 @@ let t = REPLCompletions.repl_eval_ex(
     @test t === Core.Const(Some(1))
 end
 @test REPLCompletions.repl_eval_ex(:(unlock(global_completion_lock)), @__MODULE__) !== nothing
+
+# Completion follows assignments to globals within the expression (#65998)
+module Issue65998
+    old = Some("old")
+    typed::Float64 = 1.0
+end
+let eval_ex(s) = REPLCompletions.repl_eval_ex(Meta.parse(s), Issue65998)
+    for (s, expected) in (
+            "(new = Some(1); new)." => ["value"],
+            "(new = Some(1))." => ["value"],
+            "(global new = Some(1); new)." => ["value"],
+            "((new, new2) = (1, Some(2)); new2)." => ["value"],
+            "(old = (a=1,); old)." => ["a"],
+            "(old = (a=old,); old.a)." => ["value"],
+            "(new = old; old = (a=1,); new)." => ["value"],
+            "(if rand(Bool); old = (a=1,); end; old)." => ["a", "value"])
+        c, r = test_complete_context(s, Issue65998)
+        @test sort(c) == expected
+    end
+    @test eval_ex("(new = 1; new)") === Core.Const(1)
+    @test eval_ex("(new::Float64 = 1; new)") === Core.Const(1.0)
+    @test eval_ex("(typed = 2; typed)") === Core.Const(2.0)
+    @test eval_ex("(typed += 2; typed)") === Core.Const(3.0)
+    @test eval_ex("(new += 1; new)") === nothing
+    # nothing was assigned
+    @test !isdefined(Issue65998, :new)
+    @test Issue65998.old === Some("old") && Issue65998.typed === 1.0
+end
 
 # Test that `jl_resolve_definition_effects_in_ir` is called correctly and inference doesn't pass unexpected toplevel code
 let s = "(@ccall strlen(\"foo\"::Cstring)::Csize_t).|"

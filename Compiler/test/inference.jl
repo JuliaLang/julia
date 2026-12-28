@@ -391,10 +391,12 @@ end
 
         leaf = Compiler.LocalInferenceProof(Compiler.WorldRange(world), Core.svec(ci2))
         root = Compiler.LocalInferenceProof(Compiler.WorldRange(world), Core.svec(leaf, leaf))
+        # adding a proof doesn't search the edges, as that would take quadratic time;
+        # repeated proofs are only dropped once the edges are materialized
         internal_edges = Any[]
         Compiler.add_inference_proof!(internal_edges, root)
         Compiler.add_inference_proof!(internal_edges, root)
-        @test internal_edges == Any[root]
+        @test internal_edges == Any[root, root]
         @test Compiler.materialize_inference_edges(internal_edges) == Core.svec(ci2)
 
         duplicate_leaf = Compiler.LocalInferenceProof(
@@ -712,6 +714,9 @@ let t = Tuple{Ref{T},T,T} where T, c = Tuple{Ref, T, T} where T # #36407
     @test t <: Compiler.limit_type_size(t, c, Union{}, 1, 100)
 end
 
+# no tuple field can have the upper bound of this variable as its type
+@test Compiler.limit_type_size(Tuple{T} where T<:Union{}, Tuple{Int}, Union{}, 1, 100) === Tuple{Any}
+
 # obtain Vararg with 2 undefined fields
 let va = Base.typeintersect_env(Tuple{Tuple}, Tuple{Tuple{Vararg{Any, N}}} where N)[2][1]
     @test Compiler.__limit_type_size(Tuple, va, Core.svec(va, Union{}), 2, 2) === Tuple
@@ -764,6 +769,29 @@ end
 # issue #49287
 @test !Compiler.type_more_complex(Tuple{Vararg{Tuple{}}}, Tuple{Vararg{Tuple}}, Core.svec(), 0, 0, 0)
 @test  Compiler.type_more_complex(Tuple{Vararg{Tuple}}, Tuple{Vararg{Tuple{}}}, Core.svec(), 0, 0, 0)
+
+# issue #59918: the parameters of a `Tuple` type can be values
+let c = Tuple{Ref{Int}, 2}
+    for (t, r) in (Tuple{Ref{Ref{Int}}, 2} => Tuple{Ref, 2},
+                   Tuple{Ref{Ref{Int}}, 1} => Tuple{Ref, 1}, # smaller integers are not more complex
+                   Tuple{Ref{Ref{Int}}, 3} => Tuple{Ref, Any},
+                   Tuple{Ref{Ref{Int}}, :a} => Tuple{Ref, Any},
+                   Tuple{Ref{Ref{Int}}, Complex{Int}} => Tuple{Ref, Complex},
+                   Tuple{Ref{Ref{Int}}, Vararg{3}} => Tuple{Ref, Vararg{Any}},
+                   Tuple{Ref{Ref{Int}}, 2, 2} => Tuple{Ref, Vararg{Any}})
+        @test t <: r
+        @test Compiler.limit_type_size(t, c, Union{}, 100, 0) == r
+        @test Compiler.limit_type_size(Type{t}, Type{c}, Union{}, 100, 0) == Type{<:r}
+    end
+    @test Compiler.limit_type_size(Tuple{Ref{Ref{Int}}, 2}, Tuple{Ref{Int}, n} where n, Union{}, 100, 0) == Tuple{Ref, Any}
+end
+f59918(::Type{Tuple{T, n}}, k) where {T, n} = k == 0 ? T : f59918(Tuple{Vector{T}, n}, k - 1)
+@test Type{Vector{Vector{Int}}} <: Base.infer_return_type(k -> f59918(Tuple{Int, 0}, k), (Int,)) <: Type
+g59918(::Type{Tuple{T, n}}, k) where {T, n} = k == 0 ? n : g59918(Tuple{Vector{T}, n + 1}, k - 1)
+@test Base.infer_return_type(k -> g59918(Tuple{Int, 1}, k), (Int,)) == Any
+h59918(::Type{T}, k) where {T} = k == 0 ? T :
+    h59918(Tuple{T, Tuple{Int, 1}, Tuple{Int, 2}, Tuple{Int, 3}, Tuple{Vector{Int}, 4}}, k - 1)
+@test Base.infer_return_type(k -> h59918(Tuple{Int}, k), (Int,)) <: Type
 
 # issue #51694
 @test Compiler.type_more_complex(
@@ -878,6 +906,8 @@ tuplemerge_test(Tuple{ComplexF64, ComplexF64, ComplexF32}, Tuple{Vararg{Union{Co
     Tuple{Vararg{Complex}}, false)
 tuplemerge_test(Tuple{}, Tuple{Complex, Vararg{Union{ComplexF32, ComplexF64}}},
     Tuple{Vararg{Complex}})
+tuplemerge_test(Tuple{Int, 1}, Tuple{String, 2}, Tuple{Union{Int, String}, Any}) # issue #59918
+tuplemerge_test(Tuple{Int, 1}, Tuple{Int}, Tuple)
 @test Compiler.tmerge(Tuple{}, Union{Nothing, Tuple{ComplexF32, ComplexF32}}) ==
     Union{Nothing, Tuple{}, Tuple{ComplexF32, ComplexF32}}
 @test Compiler.tmerge(Tuple{}, Union{Nothing, Tuple{ComplexF32}, Tuple{ComplexF32, ComplexF32}}) ==
@@ -911,6 +941,28 @@ tuplemerge_test(Tuple{}, Tuple{Complex, Vararg{Union{ComplexF32, ComplexF64}}},
 @test Compiler.tmerge(Union{AbstractVector, Int}, AbstractMatrix) == Union{Int, AbstractVector, AbstractMatrix}
 @test Compiler.tmerge(Union{AbstractVector, Integer}, AbstractMatrix) == Union{Integer, AbstractArray}
 @test Compiler.tmerge(Union{AbstractVector, Nothing, Int}, AbstractMatrix) == Union{Nothing, Int, AbstractArray}
+
+# issue #44425: more types than fit in a `Union` are merged to their kinds, not to `Any`
+let tmerges(ts...) = foldl(Compiler.tmerge, ts),
+    Const = Compiler.Const
+    @test tmerges(Const(Int), Const(Signed), Const(Integer), Const(Real)) == DataType
+    @test tmerges(Const(Int), Const(Signed), Const(Integer), Nothing) == Union{Nothing, DataType}
+    @test tmerges(Const(Int), Const(Vector), Const(Matrix), Const(Array)) == Union{DataType, UnionAll}
+    @test tmerges(Const(Int), Const(Vector), Const(Type{Int}), Nothing) == Union{Nothing, DataType, UnionAll, TypeEq}
+    @test tmerges(Type{Int}, Type{Signed}, Type{Integer}, Type{Real}) == Type
+    @test tmerges(Type{<:Integer}, Type{<:AbstractString}, Const(Vector), Const(Matrix)) == Type
+    # a single type is kept if other elements can be merged
+    @test tmerges(Const(Int), Vector{Int}, Vector{Float64}, Vector{String}) == Union{Core.TypeEgal{Int}, Vector}
+end
+function nonnumber_supertype_name44425()
+    x = Int
+    while x <: Number
+        x = supertype(x)::DataType
+    end
+    return x.name
+end
+@test Base.infer_return_type(nonnumber_supertype_name44425, ()) == Core.TypeName
+@test nonnumber_supertype_name44425() === Any.name
 
 # test that recursively more complicated types don't widen all the way to Any when there is a useful valid type upper bound
 # Specifically test with base types of a trivial type, a simple union, a complicated union, and a tuple.
@@ -1252,6 +1304,16 @@ let apply_type_tfunc = Compiler.apply_type_tfunc
     @test apply_type_tfunc(𝕃, Const(Type), Type{Int}) == Type{Type{Int}}
 end
 
+# a value of type `TypeEgal{Array}` isn't inferred as a constant, because of its `TypeVar`s, but
+# what doesn't depend on them is still known
+@test Base.infer_return_type(T -> Vector{Type{T}}(), (Core.TypeEgal{Array},)) === Vector{Type{Array}}
+@test Base.infer_return_type(T -> T{Int}(undef, 1), (Core.TypeEgal{Array},)) === Vector{Int}
+@test Base.infer_return_type(fill, (Core.TypeEgal{Array}, Int)) === Vector{UnionAll}
+# the same parameter in many places is only looked at once: this would take 8^40 steps
+let T = foldl((T, _) -> NTuple{8,T}, 1:40; init=Any)
+    @test Compiler.isconstType(Core.TypeEgal{T})
+end
+
 # Generated-function static parameters from TypeEgal signatures need exact
 # datatype-parameter bindings.
 struct P62001{T,N} end
@@ -1559,6 +1621,50 @@ let fieldtype_tfunc(@nospecialize args...) =
     # `Const` even when the argument type is only `==`-certain (#61323)
     @test fieldtype_tfunc(Type{Tuple{1:2, 3:4}}, Const(1)) == Const(1:2)
     @test fieldtype_tfunc(Type{Tuple{1:2, 3:4}}, Int) == UnitRange{Int}
+    # `fieldtype` throws if it would have to make a `Union` with a value
+    @test !fieldtype_nothrow(Const(Union{Tuple{5}, Tuple{5,Int}}), Const(1))
+    @test !fieldtype_nothrow(Const(Union{Tuple{5}, Tuple{}}), Const(1))
+    @test fieldtype_nothrow(Const(Union{Tuple{5}, Tuple{5,Int}}), Const(2))
+    @test !fieldtype_nothrow(Const(Union{T, Tuple{Int}} where T), Const(1))
+end
+
+# `fieldtype` of a `Union` is not the `Union` of the results for its members
+struct FieldtypeDiagonal{T}
+    x::T
+    y::Tuple{T,T}
+end
+const FieldtypeUnionDiagonal = Union{FieldtypeDiagonal{T}, FieldtypeDiagonal{Set{T}}} where T
+const FieldtypeUnionValue = Union{Tuple{5}, Tuple{5,Int}}
+const FieldtypeUnionSimplified = Union{Tuple{}, Tuple{Float64, Union{Nothing,Q}} where Q<:Real}
+let fieldtype_tfunc(@nospecialize(s0), @nospecialize(name)) =
+        Compiler.widenconst(Compiler.fieldtype_tfunc(Compiler.fallback_lattice, s0, name))
+    # `T` is diagonal in the type of field 2 of the first member, but not in that of the `Union`
+    U = FieldtypeUnionDiagonal
+    @test (1, 2.0) isa fieldtype(U, 2)
+    @test U isa Type{FieldtypeDiagonal}
+    for name in Any[Const(2), Const(:y), Int, Symbol]
+        for s0 in Any[Const(U), Core.TypeEgal{U}, Type{U}, Type{<:U}, Type{FieldtypeDiagonal}]
+            @test fieldtype(U, 2) isa fieldtype_tfunc(s0, name)
+        end
+        @test fieldtype(FieldtypeDiagonal{Any}, 2) isa fieldtype_tfunc(Type{<:FieldtypeDiagonal}, name)
+    end
+    @test fieldtype_tfunc(Const(FieldtypeDiagonal), Const(2)) == Core.TypeEgal{Tuple{T,T} where T}
+    @test fieldtype_tfunc(Type{FieldtypeDiagonal{Int}}, Const(2)) == Type{Tuple{Int,Int}}
+    # the runtime simplifies the `Union` of the field types
+    U = FieldtypeUnionSimplified
+    @test fieldtype(U, 2) === Union{Nothing,Real}
+    for name in Any[Const(2), Int]
+        @test fieldtype(U, 2) isa fieldtype_tfunc(Const(U), name)
+    end
+end
+let f(b, v) = v isa fieldtype(b ? FieldtypeUnionDiagonal : Tuple{Int}, 2)
+    @test f(true, (1, 2.0))
+end
+let f(b) = (fieldtype(b ? FieldtypeUnionValue : Tuple{Int}, 1); nothing)
+    @test_throws TypeError f(true)
+end
+let f(b) = fieldtype(b ? FieldtypeUnionSimplified : Tuple{Int}, 2) isa Union
+    @test f(true)
 end
 
 # #62001: const-propagating a value-parameter tuple type through `fieldtypes`
@@ -1743,6 +1849,35 @@ f19957(::Int...) = Int16(1)
 f19957(::Any...) = "no"
 g19957(x) = f19957(x...)
 @test Base.return_types(g19957, (Int,)) == Any[Int8]
+
+# a splat of a value that may be something that can't be iterated
+splat_maybe_nothing(c) = (v = c ? nothing : 5; (v...,))
+splat_maybe_nothing_unused(c) = (v = c ? nothing : 5; (v...,); nothing)
+splat_maybe_nothing_sum(c) = (v = c ? nothing : 5; +(1, v..., v...))
+@test splat_maybe_nothing(false) === (5,)
+@test splat_maybe_nothing_sum(false) === 11
+@test_throws MethodError splat_maybe_nothing(true)
+@test_throws MethodError splat_maybe_nothing_unused(true)
+@test_throws MethodError splat_maybe_nothing_sum(true)
+
+# a splat depends on the methods of `iterate`, also if they don't exist yet, or if there is no call to infer or inline
+struct IterateLater1; end
+struct IterateLater2; end
+struct IterateLater3; end
+splat_later(x) = (x...,)
+splat_later_union(c) = (v = c ? IterateLater2() : 5; (v...,))
+splat_later_vararg(a, b) = (a..., b...)[2]
+Base.iterate(::IterateLater3) = (7, nothing)
+Base.iterate(::IterateLater3, ::Nothing) = nothing
+@test_throws MethodError splat_later_union(true)
+@test splat_later_vararg([1], IterateLater3()) === 7
+Base.iterate(::IterateLater2, s=1) = s > 2 ? nothing : (s, s + 1)
+Base.iterate(::IterateLater3) = ("s", nothing)
+@test splat_later_union(true) === (1, 2)
+@test splat_later_vararg([1], IterateLater3()) === "s"
+@test_throws MethodError splat_later(IterateLater1())
+Base.iterate(::IterateLater1, s=1) = s > 2 ? nothing : (s, s + 1)
+@test splat_later(IterateLater1()) === (1, 2) # used to crash
 
 # Inference for some type-level computation
 fUnionAll(::Type{T}) where {T} = Type{S} where S <: T
@@ -1988,6 +2123,9 @@ let isdefined_tfunc(@nospecialize xs...) =
     @test isdefined_tfunc(ComplexF32, Const(0)) === Const(false)
     @test isdefined_tfunc(SometimesDefined, Const(:x)) == Bool
     @test isdefined_tfunc(SometimesDefined, Const(:y)) === Const(false)
+    # a field of bits type is always defined, also if more is known about the object
+    @test isdefined_tfunc(Const(Ref(1)), Const(:x)) === Const(true)
+    @test isdefined_tfunc(PartialStruct(Compiler.fallback_lattice, Base.RefValue{Int}, Any[Int]), Const(:x)) === Const(true)
     @test isdefined_tfunc(Core.SimpleVector, Const(1)) === Const(false)
     @test Const(false) ⊑ isdefined_tfunc(Const(:x), Symbol)
     @test Const(false) ⊑ isdefined_tfunc(Const(:x), Const(:y))
@@ -2858,6 +2996,10 @@ let setfield!_nothrow(@nospecialize xs...) =
     @test !setfield!_nothrow(Union{Base.RefValue,Some{Any}}, Symbol, Int)
     @test !setfield!_nothrow(Union{Base.RefValue{Any},Some{Any}}, Int, Int)
     @test !setfield!_nothrow(Union{Base.RefValue,Some{Any}}, Int, Int)
+    # only an upper bound of the type of the field is known
+    @test !setfield!_nothrow(Base.RefValue, Const(:x), Int)
+    # the type of this field is known, although another type parameter isn't
+    @test setfield!_nothrow(XY{<:Any,Any}, Const(:y), Int)
     @test !setfield!_nothrow(Any, Symbol, Int)
     @test !setfield!_nothrow(Any, Int, Int)
     @test !setfield!_nothrow(Any, Any, Int)
@@ -3211,6 +3353,59 @@ let A = SMatrix62001{2,2,Float64,4}((1.0, 2.0, 3.0, 4.0))
     @test only(Base.return_types(static_matrix_getindex62001,
         Tuple{typeof(StaticKernel62001{2,Float64}(A)),Int,Int})) === Float64
 end
+
+# A type parameter written as `Vector` can be the equal, but not identical type
+# `Vector{S} where S`, if a type with that parameter was made first.
+struct ParamSpelling{B,T} end
+abstract type AbstractParamSpelling{B,T} end
+struct SubParamSpelling{B,T} <: AbstractParamSpelling{B,T} end
+const EqualVector = Vector{S} where S
+@test EqualVector == Vector && EqualVector !== Vector
+ParamSpelling{Int,EqualVector}
+SubParamSpelling{Int,EqualVector}
+param_spelling_type(::Type{ParamSpelling{B,T}}) where {B,T} = T
+param_spelling_value(::ParamSpelling{B,T}) where {B,T} = T
+param_spelling_bound(::S) where {B,T,S<:ParamSpelling{B,T}} = T
+param_spelling_super(::AbstractParamSpelling{<:Any,T}) where {T} = T
+param_spelling_both(::Type{T}, ::ParamSpelling{B,T}) where {B,T} = T
+param_spelling_element(::Type{T}, ::T) where {T} = T
+param_spelling_vararg(::ParamSpelling{<:Any,T}...) where {T} = T
+param_spelling_union(::Union{Type{T},ParamSpelling{<:Any,T}}) where {T} = T
+param_spelling_union(::Union{Type{T},ParamSpelling{<:Any,T}}, ::Type{T}) where {T} = T
+param_spelling_types(::Type{T}, ::Type{T}, ::Type{T}) where {T} = T
+let x = ParamSpelling{Int,Vector}(), y = SubParamSpelling{Int,Vector}()
+    @test typeof(x).parameters[2] === EqualVector
+    f1(r) = param_spelling_type(ParamSpelling{typeof(r[]),Vector}) === Vector
+    @test f1(Ref{Any}(1)) === (param_spelling_type(ParamSpelling{Int,Vector}) === Vector) === false
+    f2(r) = param_spelling_value(r[]::ParamSpelling{<:Any,Vector}) === Vector
+    @test !f2(Ref{Any}(x))
+    f3(r) = param_spelling_bound(r[]::ParamSpelling{<:Any,Vector}) === Vector
+    @test !f3(Ref{Any}(x))
+    f4(r) = param_spelling_super(r[]::SubParamSpelling{<:Any,Vector}) === Vector
+    @test !f4(Ref{Any}(y))
+    f5(r) = param_spelling_both(Vector, r[]::ParamSpelling{<:Any,Vector}) === Vector
+    @test !f5(Ref{Any}(x))
+    f6(r) = param_spelling_element(r[]::Type{Vector}, [1]) === Vector
+    @test !f6(Ref{Any}(EqualVector))
+    f7(r) = param_spelling_vararg(r[]::ParamSpelling{<:Any,Vector}, r[]::ParamSpelling{<:Any,Vector}) === Vector
+    @test !f7(Ref{Any}(x))
+    f8(r) = param_spelling_union(r[]::Type{typeof(Union{})}) === typeof(Union{})
+    @test !f8(Ref{Any}(Type{Union{}}))
+    # an argument can be any spelling of a type, even one that is not kept as a parameter
+    A1, A2 = (Array{S,N} where {S,N}), (Array{R,N} where {R,N})
+    @test Array == A1 == A2 && Array !== A1 !== A2 !== Array
+    f9(r) = param_spelling_union(r[]::Type{Array}, Array) === Array
+    @test !f9(Ref{Any}(A1))
+    f10(r, s) = param_spelling_types(Array, r[]::Type{Array}, s[]::Type{Array}) === Array
+    @test f10(Ref{Any}(A1), Ref{Any}(A2)) === (param_spelling_types(Array, A1, A2) === Array)
+end
+# a parameter that has one usual spelling, and those of a closed type, stay constants
+for T in (Int, Any, Array, Vector{Int}, Tuple{Int,String}, Union{Int,Missing})
+    @test Base.infer_return_type(param_spelling_value, (ParamSpelling{B,T} where B,)) === Core.TypeEgal{T}
+    @test Base.infer_return_type(param_spelling_type, (Type{ParamSpelling{B,T}} where B,)) === Core.TypeEgal{T}
+end
+@test Base.infer_return_type(param_spelling_value, (ParamSpelling{Int,Vector},)) === Core.TypeEgal{EqualVector}
+@test Base.infer_return_type(param_spelling_value, (ParamSpelling{B,Vector} where B,)) === Type{Vector}
 
 # Test that Conditional doesn't get widened to Bool too quickly
 f25261() = (1, 1)
@@ -3882,6 +4077,29 @@ from_interconditional_check41(y) = y.s === :a
     return nothing
 end === Union{Val{:a},Nothing}
 
+# constant propagation gets an argument that aliases a field of another argument as `MustAlias`:
+# the callee can still return a refinement of that argument
+Base.@constprop :aggressive aliased_arg_check1(strict, _, y) = strict ? isa(y, Int) : isa(y, Integer)
+Base.@constprop :aggressive function aliased_arg_check2(strict, _, y)
+    if strict ? isa(y, Int) : isa(y, Integer)
+        return true
+    end
+    return false
+end
+Base.@constprop :aggressive function aliased_arg_check3(strict, x, y)
+    x.f2 && return false
+    return strict ? isa(y, Int) : isa(y, Integer)
+end
+for check in (aliased_arg_check1, aliased_arg_check2, aliased_arg_check3)
+    @test Base.infer_return_type((AliasableFields{Any,Bool},)) do x
+        y = x.f1
+        if check(true, x, y)
+            return y
+        end
+        return 0
+    end === Int
+end
+
 # prioritize constraints on slot objects
 # https://github.com/aviatesk/JET.jl/issues/509
 struct JET509
@@ -4482,6 +4700,19 @@ Base.iterate(::Iterator27434, ::Any) = nothing
 @test @inferred(splat27434(Iterator27434(1, 2, 3))) == (1, 2, 3)
 @test @inferred((1, 2, 3) == (1, 2, 3))
 @test only(Base.return_types(splat27434, Tuple{typeof(Iterators.repeated(1))})) == Union{}
+
+# A splat in a cycle with `iterate`: the call has to be inferred again when more is known about
+# what `iterate` returns, even though the type of the call is already `Any`
+struct RecursiveSplat; n::Int; end
+@noinline count_splatted(xs...) = Base.inferencebarrier(length(xs))
+splat_recursively(itr) = count_splatted(itr...)
+function Base.iterate(itr::RecursiveSplat, state::Int=0)
+    itr.n == 0 && return nothing
+    x = splat_recursively(RecursiveSplat(itr.n - 1))
+    return state == 0 ? (x, 1) : nothing
+end
+@test splat_recursively(RecursiveSplat(0)) == 0
+@test splat_recursively(RecursiveSplat(1)) == 1
 
 # issue #32465
 let rt = Base.return_types(splat27434, (NamedTuple{(:x,), Tuple{T}} where T,))
@@ -5284,6 +5515,37 @@ Base.iterate(::Itr41839_3 ) = rand(Bool) ? nothing : (nothing, 1)
 Base.iterate(::Itr41839_3 , i) = i < 16 ? (i, i + 1) : nothing
 @test only(Base.return_types(f_splat, (Itr41839_3,))) <: Tuple{Vararg{Union{Nothing, Int}}}
 
+# a splat takes the first two fields of whatever `iterate` returns
+struct IteratePair; n::Int; end
+Base.iterate(x::IteratePair, i=1) = i > x.n ? nothing : (i => i + 1)
+struct IterateTriple; n::Int; end
+Base.iterate(x::IterateTriple, i=1) = i > x.n ? nothing : (i, i + 1, 0)
+struct IterateTripleOnce; end
+Base.iterate(::IterateTripleOnce, i=1) = i === 1 ? (i, i + 1, 0) : nothing
+struct IterateNoPair; done::Bool; end
+Base.iterate(x::IterateNoPair, i=1) = x.done ? nothing : (i,)
+struct IterateNoPairLater; n::Int; end
+Base.iterate(x::IterateNoPairLater, i=1) = i > x.n ? 0.5 : i > 10 ? nothing : (i, i + 1)
+@test f_splat(IteratePair(3)) === f_splat(IterateTriple(3)) === (1, 2, 3)
+@test f_splat(IterateTripleOnce()) === (1,)
+@test f_splat(IterateNoPair(true)) === ()
+@test_throws BoundsError f_splat(IterateNoPair(false))
+@test_throws BoundsError f_splat(IterateNoPairLater(1))
+for T in (IteratePair, IterateTriple, IterateTripleOnce, IterateNoPair, IterateNoPairLater)
+    @test !Compiler.is_nothrow(Base.infer_effects(f_splat, (T,)))
+    @test Tuple{Int} <: only(Base.return_types(f_splat, (T,)))
+end
+
+# the effects of `iterate` count for every state, also if the elements are already known to be `Any`
+struct IterateAnyThrow; done::Bool; x::Any; end
+Base.iterate(itr::IterateAnyThrow) = itr.done ? nothing : (itr.x, 1)
+Base.iterate(itr::IterateAnyThrow, ::Int) = (itr.x, "state")
+Base.iterate(itr::IterateAnyThrow, ::String) = throw(DomainError(itr))
+@noinline ignore_splatted(xs...) = nothing
+ignore_splat(itr) = (ignore_splatted(itr...); nothing)
+@test !Compiler.is_nothrow(Base.infer_effects(ignore_splat, (IterateAnyThrow,)))
+@test_throws DomainError ignore_splat(IterateAnyThrow(false, 1))
+
 # issue #32699
 f32699(a) = (id = a[1],).id
 @test only(Base.return_types(f32699, (Vector{Union{Int,Missing}},))) == Union{Int,Missing}
@@ -5349,6 +5611,35 @@ for badf in [getfield_const_typename_bad1, getfield_const_typename_bad2]
     @test_throws TypeError badf()
 end
 
+# `typename` throws for what is not a type, and for unions of types with different names
+call_typename(x) = Base.typename(x)
+typename_or_nothing(x) = try Base.typename(x) catch; nothing end
+has_typename(x) = (Base.typename(x); true)
+@test typename_or_nothing(Int) === Int.name
+@test typename_or_nothing(Union{Vector{Int},Matrix}) === Base.unwrap_unionall(Array).name
+@test typename_or_nothing(Union{Int,String}) === nothing
+@test typename_or_nothing(1) === nothing
+@test has_typename(Int)
+@test_throws Core.TypeNameError has_typename(Union{Int,String})
+@test_throws Core.TypeNameError has_typename(1)
+for (T, exct) in ((DataType, Union{}), (Type{Array}, Union{}), (Type{<:Array}, Core.TypeNameError),
+                  (Type, Core.TypeNameError), (Int, Core.TypeNameError))
+    @test Base.infer_exception_type(call_typename, (T,)) === exct
+    @test Compiler.is_nothrow(Base.infer_effects(call_typename, (T,))) == (exct === Union{})
+    @test Compiler.is_foldable(Base.infer_effects(call_typename, (T,)))
+end
+@test Base.infer_return_type(call_typename, (Type,)) === Core.TypeName
+@test Base.infer_return_type(call_typename, (Type{Union{Int,String}},)) === Union{}
+typename_of_egal() = Base.typename(Core.Typeof(Int)) # n.b. deprecated, but does not throw
+@test Base.infer_return_type(typename_of_egal, ()) === Core.TypeName
+typename_of_condition(x) = Base.typename(x isa Int)
+@test Base.infer_return_type(typename_of_condition, (Int,)) === Union{}
+@test Base.infer_exception_type(typename_of_condition, (Int,)) === Core.TypeNameError
+@test_throws Core.TypeNameError typename_of_condition(1)
+struct HasTypeName; x::Int; end
+Core.typename(x::HasTypeName) = x.x
+@test call_typename(HasTypeName(1)) === 1
+
 # tfuncs precision with vararg argument
 apply_fargs(f, args...) = f(args...)
 @test only(Base.return_types(apply_fargs, Tuple{typeof(sizeof), Vararg{DataType}})) == Int
@@ -5397,6 +5688,27 @@ f_apply_cglobal(args...) = Core.Intrinsics.cglobal(args...)
 f37532(T, x) = (Core.bitcast(Ptr{T}, x); x)
 @test Base.return_types(f37532, Tuple{Any, Int}) == Any[Int]
 
+# issue #63896: `bitcast` throws for an integer and a pointer in a GC address space
+let P = Core.LLVMPtr{Int8}
+    for AS in (10, 11, 12, 13, Int32(11), Int64(11))
+        @test !Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{P{AS}}, UInt])
+        @test !Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{UInt}, P{AS}])
+        @test !Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{Ptr{Int8}}, P{AS}])
+        @test Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{P{AS}}, Ptr{Int8}])
+        @test Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{P{AS}}, P{Int32(0)}])
+        @test Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{Core.LLVMPtr{Int,AS}}, P{AS}])
+        @test Compiler.bitcast_tfunc(Compiler.fallback_lattice, Type{P{AS}}, UInt) === Union{}
+        @test Compiler.bitcast_tfunc(Compiler.fallback_lattice, Type{P{AS}}, Ptr{Int8}) === P{AS}
+        @test Compiler.bitcast_tfunc(Compiler.fallback_lattice, Type{P{AS}}, Any) === P{AS}
+    end
+    @test Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{P{11}}, P{10}])
+    @test !Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{P{10}}, P{11}])
+    @test Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{P{1}}, UInt])
+    @test Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{UInt}, P{1}])
+    @test !Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{P{AS}} where AS, UInt])
+    @test Compiler.bitcast_tfunc(Compiler.fallback_lattice, Type{P{AS}} where AS, UInt) === P
+end
+
 # issue #37638
 @test only(Base.return_types(() -> (nothing, Any[]...)[2])) isa Type
 
@@ -5406,6 +5718,28 @@ g37943(i::Int) = fieldtype(Pair{false, T} where T, i)
 @test only(Base.return_types(f37943, Tuple{Any, Int})) === Union{}
 # the runtime-constructed `where`-type argument is only `==`-certain (#61323)
 @test only(Base.return_types(g37943, Tuple{Int})) == Union{Type{Union{}}, Type{Any}}
+
+# a parameter of a tuple type can be a value, which is not the type of an element
+splat_tuple_value_param(x) = (x...,)
+nested_splat_tuple_value_param(xs...) = ((xs...)...,)
+for T in Any[Tuple{Int,1}, Tuple{1}, Tuple{:a,Vararg{Int}}, Tuple{Tuple{1}},
+             (Tuple{T,1} where T), (Tuple{T,T,1} where T<:Integer),
+             NamedTuple{(:a,),Tuple{1}}, Union{Tuple{Int,1},Tuple{1}}]
+    @test Base.infer_return_type(splat_tuple_value_param, (T,)) === Union{}
+    @test Base.infer_return_type(x -> +(x...), (T,)) === Union{}
+    # there can still be no `xs`
+    @test Base.infer_return_type(nested_splat_tuple_value_param, (Vararg{T},)) === Tuple{}
+end
+@test Base.infer_return_type(splat_tuple_value_param, (Union{Tuple{Int,1},Tuple{Int,Int}},)) === Tuple{Int,Int}
+@test Base.infer_return_type(nested_splat_tuple_value_param, (Vararg{Union{Tuple{Tuple{1}},Tuple{Int}}},)) === Tuple{Vararg{Int}}
+# if it is in the `Vararg`, there are just no more elements
+for T in Any[Tuple{Int,Vararg{1}}, (Tuple{Int,Vararg{1,N}} where N)]
+    @test (1,) isa T
+    @test Base.infer_return_type(splat_tuple_value_param, (T,)) === Tuple{Int}
+    @test Base.infer_return_type(x -> x[1], (T,)) === Int
+    @test Base.infer_return_type(x -> x[2], (T,)) === Union{}
+end
+@test Base.infer_return_type(splat_tuple_value_param, (Tuple{Vector{T},T,Vararg{1}} where T,)) === Tuple{Vector,Any}
 
 # Don't let PartialStruct prevent const prop
 f_partial_struct_constprop(a, b) = (a[1]+b[1], nothing)
@@ -6181,6 +6515,46 @@ end
     ]
         @test @inferred(f40177(T)) == fieldtype(T, 1)
     end
+
+    # the result must cover every field if the field is not known
+    fieldtype_tfunc(@nospecialize(s0), @nospecialize(name)) =
+        Compiler.widenconst(Compiler.fieldtype_tfunc(Compiler.fallback_lattice, s0, name))
+    for T in Any[
+        Union{Tuple{Int,Int}, Tuple{Float64}}, # not all members have the field
+        Union{Tuple{Int,Float64}, Tuple{Float64,Int}},
+        Union{Tuple{Int,Int}, Tuple{Int,Float64}},
+        Union{Tuple{Int}, Tuple{Float64,Float64}, Tuple{String,String,String}},
+        Union{Tuple{Vararg{Int}}, Tuple{Float64,Float64}},
+        Union{Tuple{Vector{T}}, Tuple{Set{T}}} where T,
+        Union{Tuple{Vector{T}}, Tuple{Vector,Int}} where T,
+        Union{Complex{Int}, Pair{Int,Float64}, Nothing},
+        Union{UnitRange{Int}, Tuple{Symbol,Vararg{Any}}},
+    ]
+        for name in (1, 2, 3, :re, :first, :start)
+            ft = try
+                fieldtype(T, name)
+            catch
+                continue
+            end
+            for s0 in Any[Const(T), Core.TypeEgal{T}, Type{T}, Type{<:T}]
+                @test ft isa fieldtype_tfunc(s0, Const(name))
+                @test ft isa fieldtype_tfunc(s0, typeof(name))
+                @test ft isa fieldtype_tfunc(s0, Any)
+            end
+        end
+    end
+    @test fieldtype_tfunc(Const(Union{Tuple{Int,Int}, Tuple{Int}, Nothing}), Int) == Type{Int}
+    f_unknown_field(x, i) = x isa fieldtype(Union{Tuple{Int,Int}, Tuple{Float64}}, i)
+    @test [f_unknown_field(2.0, i) for i in 1:2] == [true, false]
+    g_unknown_field(i) = fieldtype(Union{Tuple{Int,Float64}, Tuple{Float64,Int}}, i) === Union{Int,Float64}
+    @test [g_unknown_field(i) for i in 1:2] == [true, true]
+
+    # types that are only `==` to the argument may have field types that are only `==`
+    let T = Union{Tuple{Vector}, Tuple{Set}}, S = Union{Tuple{Vector{T}}, Tuple{Set{T}}} where T
+        @test S isa Type{T}
+        @test fieldtype(S, 1) !== fieldtype(T, 1)
+        @test fieldtype(S, 1) isa fieldtype_tfunc(Type{T}, Const(1))
+    end
 end
 
 # issue #41908
@@ -6229,23 +6603,23 @@ for code in Vector{Any}[
     @test_throws "unbalanced try/catch" Compiler.compute_trycatch(code)
 end
 
-# A block can end with a call that throws, without any successors. Block 2 doesn't lead to the
+# A block can end with a call that throws, without any successors. Block 4 doesn't lead to the
 # `:leave` that follows it.
 let ir = make_ircode(Any[
-        #= 1=# Core.GotoIfNot(Core.Argument(2), 5),
-        #= 2=# Expr(:call, GlobalRef(Core, :throw), 1),
-        #= 3=# Expr(:leave, Core.SSAValue(5)),
-        #= 4=# Core.ReturnNode(1),
-        #= 5=# EnterNode(7),
-        #= 6=# Core.GotoNode(3),
-        #= 7=# Expr(:pop_exception, Core.SSAValue(5)),
+        #= 1=# Core.GotoIfNot(Core.Argument(2), 4),
+        #= 2=# EnterNode(7),
+        #= 3=# Core.GotoNode(5),
+        #= 4=# Expr(:call, GlobalRef(Core, :throw), 1),
+        #= 5=# Expr(:leave, Core.SSAValue(2)),
+        #= 6=# Core.ReturnNode(1),
+        #= 7=# Expr(:pop_exception, Core.SSAValue(2)),
         #= 8=# Core.ReturnNode(2)
     ]; verify=false)
-    ir.stmts[2][:type] = Union{}
-    Compiler.kill_edge!(ir.cfg.blocks, 2, 3)
+    ir.stmts[4][:type] = Union{}
+    Compiler.kill_edge!(ir.cfg.blocks, 4, 5)
     Compiler.verify_ir(ir)
     (;handler_at) = Compiler.compute_trycatch(ir)
-    @test handler_at == [(0, 0), (0, 0), (1, 0), (0, 0), (0, 0), (1, 0), (0, 1), (0, 0)]
+    @test handler_at == [(0, 0), (0, 0), (1, 0), (0, 0), (1, 0), (0, 0), (0, 1), (0, 0)]
 end
 
 # With `@goto`, the code of a `try` can precede the code that leads to its `:enter`. The outer
@@ -6803,6 +7177,12 @@ function make_strict_undef_lazy(f)
 end
 @test make_strict_undef_lazy(() -> big(42)) == 42
 
+# the type of a field can be `Union{}`, if inference only knows an upper bound of it
+@test !Compiler.getfield_nothrow(Compiler.fallback_lattice, StrictUndefBoxed{<:Int}, Const(:y), true)
+getfield_undef_upper(ts, x) = (StrictUndefBoxed{ts[1]}(x).y; nothing) # the read isn't used, but can throw
+@test_throws UndefRefError getfield_undef_upper(Type{<:Int}[Union{}], 42)
+@test getfield_undef_upper(Type{<:Int}[Int], 42) === nothing
+
 mutable struct StrictUndefXY2{X,Y}
     const x::X
     y::Y
@@ -6885,6 +7265,19 @@ f_concrete_only(x) = 1
 g_concrete_only(x) = f_concrete_only(x)
 @test only(Base.return_types(g_concrete_only, Tuple{Int})) === Int
 @test only(Base.return_types(g_concrete_only, Tuple{Integer})) === Any
+# also if the signatures of all matching methods are concrete, or no method matches
+function f_concrete_only_sigs end
+typeof(f_concrete_only_sigs).name.concrete_only = true
+f_concrete_only_sigs(::Int) = 1
+f_concrete_only_sigs(::String) = "a"
+g_concrete_only_sigs(xs...) = f_concrete_only_sigs(xs...)
+@test only(Base.return_types(g_concrete_only_sigs, Tuple{Int})) === Int
+@test only(Base.return_types(g_concrete_only_sigs, Tuple{Union{Int,String}})) === Union{Int,String}
+@test only(Base.return_types(g_concrete_only_sigs, Tuple{Any})) === Any
+@test only(Base.return_types(g_concrete_only_sigs, Tuple{Union{Int,AbstractString}})) === Any
+@test only(Base.return_types(g_concrete_only_sigs, Tuple{Vararg{Int}})) === Any
+@test only(Base.return_types(g_concrete_only_sigs, Tuple{Float64})) === Union{}
+@test only(Base.return_types(g_concrete_only_sigs, Tuple{AbstractFloat})) === Any
 
 # Test that a module-wise `@max_methods` works as expected
 module Test43370
@@ -7197,6 +7590,31 @@ let inferred = Core.MethodInstance[]
     @test allunique(inferred)
 end
 
+# issue #48376: inference shouldn't hang on a loop where results with different causes of
+# their limited accuracy meet. The calls of `a`, `c` and `d` in the last part of `f` are
+# limited by different frames.
+module LimitedMerge48376
+    struct T{N} end
+    bool() = Base.inferencebarrier(true)::Bool
+    int() = Base.inferencebarrier(1)::Integer
+    @noinline g(x, y) = int()
+    function f(x)
+        bool() && return int()
+        x isa T{0} && return a(x)
+        x isa T{1} && return c(x)
+        x isa T{2} && return d(x)
+        y = Some(Some(Some(x)))
+        z = c(y)
+        @label loop
+        z = g(a(y), d(y))
+        @goto loop
+    end
+    a(x) = x isa T{0} ? f(T{1}()) : int()
+    c(x) = x isa T{1} ? f(T{2}()) : int()
+    d(x) = x isa T{2} ? f(T{3}()) : int()
+end
+@test Base.infer_return_type(LimitedMerge48376.f, (LimitedMerge48376.T{0},)) == Integer
+
 # Test that inference doesn't give up if it can potentially refine effects,
 # even if the return type is Any.
 f_no_bail_effects_any(x::Any) = x
@@ -7299,6 +7717,57 @@ let m = only(methods(pinnedstaged62001))
     @test any(v -> v === X, retvals)
 end
 
+# The bound of a static parameter `P<:Tuple{T,T}` does not tell that `T` is concrete if the
+# method has a `v::Vector{T}` too
+struct DiagonalSparams; x; v; end
+diagonal_sparam_same(::Tuple{T,T}) where {T} = true
+diagonal_sparam_same(::Tuple) = false
+diagonal_sparam(x::P, v::Vector{T}) where {T,P<:Tuple{T,T}} = P
+diagonal_sparam_egal(x::P, v::Vector{T}) where {T,P<:Tuple{T,T}} = P === Tuple{Int,Float64}
+diagonal_sparam_assert(x::P, v::Vector{T}) where {T,P<:Tuple{T,T}} = P::Type{Tuple{Int,Float64}}
+diagonal_sparam_type(::Type{P}, v::Vector{T}) where {T,P<:Tuple{T,T}} = P === Tuple{Any,Any}
+diagonal_sparam_nested(x::Q, v::Vector{T}) where {T,P<:Tuple{T,T},Q<:Vector{P}} = Q === Vector{Tuple{Int,Float64}}
+diagonal_sparam_lower(x::P, y::T) where {T>:Int,P<:Tuple{T,Vararg{T}}} = P === Tuple{Int}
+diagonal_sparam_ccall(x, v::Vector{T}) where {T} =
+    diagonal_sparam_same(ccall(:jl_call1, Ref{Tuple{T,T}}, (Any, Any), identity, x))
+diagonal_sparam_ccall_bound(x::P, v::Vector{T}) where {T,P<:Tuple{T,T}} =
+    diagonal_sparam_same(ccall(:jl_call1, Ref{P}, (Any, Any), identity, x))
+diagonal_sparam_float_int_vector(::Tuple{Float64,Int,Vector{Int}}) = true
+diagonal_sparam_ccall_chain(x, v::Vector{T}, w::Vector{W}) where {T,V<:T,W>:V} =
+    diagonal_sparam_float_int_vector(ccall(:jl_call1, Ref{Tuple{Float64,T,Vector{W}}}, (Any, Any), identity, x))
+let x = DiagonalSparams((1, 2.0), Any[])
+    f1(x) = diagonal_sparam_egal(x.x, x.v)
+    @test f1(x)
+    f2(x) = diagonal_sparam_assert(x.x, x.v)
+    @test f2(x) === Tuple{Int,Float64} # was compiled as unreachable
+    f3(x) = diagonal_sparam_type(x.x, x.v)
+    @test f3(DiagonalSparams(Tuple{Any,Any}, Any[]))
+    f4(x) = diagonal_sparam_nested(x.x, x.v)
+    @test f4(DiagonalSparams([(1, 2.0)], Any[]))
+    f5(x) = diagonal_sparam_ccall(x.x, x.v)
+    @test !f5(x)
+    f6(x) = diagonal_sparam_ccall_bound(x.x, x.v)
+    @test !f6(x)
+    # type intersection returns the bounds `Int<:T<:Tuple` for this call
+    f7(x) = diagonal_sparam_lower(x.x::Tuple, x.v::Tuple)
+    @test f7(DiagonalSparams((1,), (1, 2)))
+    # `T` is not in the lower bound of `W` itself
+    f8(x) = diagonal_sparam_ccall_chain(x.x, x.v, x.v)
+    @test f8(DiagonalSparams((1.0, 1, [1]), Int[]))
+end
+@test Base.infer_return_type(diagonal_sparam, (Any, Any)) == Type{P} where P<:Tuple{Any,Any}
+# `T` can also be a variable of the argument types
+diagonal_sparam_any(x::P, v) where {P} = P
+@test Base.infer_return_type(diagonal_sparam_any, Tuple{Tuple{T,T},Vector{T}} where T) == Type{P} where P<:Tuple{Any,Any}
+diagonal_sparam_bound(x::P, v::Vector{T}) where {T<:Integer,P<:Tuple{T,Vararg{T}}} = P
+@test Base.infer_return_type(diagonal_sparam_bound, (Any, Any)) == Type{P} where P<:Tuple{Integer,Vararg{Integer}}
+# `T` has to be concrete here
+diagonal_sparam_really(::Type{P}, i::Int) where {T,P<:Tuple{T,T}} = P
+@test Base.infer_return_type(diagonal_sparam_really, (Any, Int)) == Type{P} where {T,P<:Tuple{T,T}}
+# `T` is not repeated in the signature, but in the type of the `ccall`
+diagonal_sparam_ccall_once(::Tuple{T,S}, x) where {T,S<:T} = ccall(:jl_call1, Ref{Tuple{T,T}}, (Any, Any), identity, x)
+@test Base.infer_return_type(diagonal_sparam_ccall_once, (Any, Any)) === Tuple{Any,Any}
+
 # Closed type-valued arguments should make `Core.Typeof` infer the `TypeEgal` branch.
 @test @inferred(Core.has_free_typevars(Pair)) === false
 @test @inferred(Core.Typeof(Pair)) === Core.TypeEgal{Pair}
@@ -7333,6 +7802,16 @@ fapplicable(::Integer, ::Int32) = 3
 @test only(Base.return_types((Tuple{Vararg{Int}},)) do x; Val(applicable(tuple, x...)); end) === Val{true}
 @test only(Base.return_types((Tuple{Vararg{Int}},)) do x; Val(applicable(sin, 1, x...)); end) == Val
 @test only(Base.return_types((Tuple{Vararg{Int}},)) do x; Val(applicable(sin, 1, 2, x...)); end) === Val{false}
+# If the answer isn't known, there is no edge, so it must not be evaluated at compile time
+struct HiddenCall; f; args::Tuple; end
+hidden_fapplicable() = 0
+hidden_gapplicable(c) = applicable(c.f, 1), applicable(c.args...)
+hidden_happlicable() = hidden_gapplicable(HiddenCall(hidden_fapplicable, (hidden_fapplicable, 1)))
+@test hidden_happlicable() === (false, false)
+hidden_fapplicable(x::Int) = x
+@test hidden_happlicable() === (true, true)
+Base.delete_method(which(hidden_fapplicable, (Int,)))
+@test hidden_happlicable() === (false, false)
 
 function fhasmethod end
 ghasmethod() = Val(hasmethod(fhasmethod, Tuple{}))
@@ -7421,6 +7900,114 @@ Base.@assume_effects :foldable _recur_irinterp2(x, y) = @noinline recur_irinterp
     recur_irinterp2(0, y)
 end |> only === Tuple{Int,Symbol}
 @test last(recur_irinterp2(0, :y)) === :y
+# no semi-concrete interpretation if the recursion limit widened the signature
+Base.@assume_effects :foldable function recur_irinterp3(t::Tuple, acc, x)
+    isempty(t) && return acc
+    return recur_irinterp3(Base.tail(t), (t[1], acc), 1)
+end
+@test Base.infer_return_type(t -> recur_irinterp3(t, (), 1), (Tuple{Int,Int},)) <: Tuple{Int,Any}
+@test recur_irinterp3((1, 2), (), 1) === (2, (1, ()))
+
+# irinterp must terminate if a type in a loop can always be refined one level deeper (`x`), or if
+# constants depend on each other (`n`), but it must not stop before other refinements got
+# everywhere: `r` is refined for each of `c`, `b` and `a`
+Base.@assume_effects :foldable function irinterp_cycle(k, y)
+    x = nothing
+    n = 1
+    a = b = c = 0
+    r = ((a, b, c),)
+    for i in 1:y
+        x = (x, k)
+        n = (1, (n,))[k]
+        r = ((a, b, c),)
+        a = Core.ifelse(i > 1, b, 0)
+        b = Core.ifelse(i > 1, c, 0)
+        c = (i, :a)[k]
+    end
+    return x, n, r
+end
+@test Base.infer_return_type(y -> irinterp_cycle(1, y)[3], (Int,)) === Tuple{NTuple{3,Int}}
+
+# irinterp must refine `PhiNode`s that lose an edge, also after a loop. If that makes `k` a constant,
+# there are constants that depend on each other (`n`) again.
+Base.@assume_effects :foldable function irinterp_phi_after_loop(flag, y)
+    while y > 10
+        y -= 1
+    end
+    k = flag ? 1 : 2
+    x = flag ? 1 : "a"
+    n = 1
+    for i in 1:y
+        n = (1, (n,))[k]
+    end
+    z = x isa Int ? 1.0 : :b
+    return x, n, z
+end
+@test Base.infer_return_type(y -> irinterp_phi_after_loop(true, y), (Int,)) === Tuple{Int,Int,Float64}
+@test (y -> irinterp_phi_after_loop(true, y))(4) === (1, 1, 1.0)
+# So it finds more branches that are never taken, and has to remove their edges to other `PhiNode`s (`y`)
+Base.@assume_effects :foldable function irinterp_branch_after_loop1(flag, n, c, d)
+    m = n
+    while m > 10
+        m -= 1
+    end
+    a = flag ? 1 : 2
+    y = d
+    s = 0
+    for i in 1:n
+        a == 2 && continue
+        s += y
+        y = c
+    end
+    return s
+end
+@test ((n, c, d) -> irinterp_branch_after_loop1(true, n, c, d))(3, 5, 7) == 17
+Base.@assume_effects :foldable function irinterp_branch_after_loop2(flag, n, c, d)
+    m = n
+    while m > 10
+        m -= 1
+    end
+    k = k0 = flag ? 1 : 2
+    s = 0
+    for i in 1:n
+        x = k0
+        y = c
+        if k == 1
+            x = 1
+            y = d
+        end
+        s += y
+        k = x
+    end
+    return s
+end
+Base.@constprop :aggressive @inline function irinterp_branch_after_loop2(n, verbose)
+    verbose && println(n)
+    return irinterp_branch_after_loop2(true, n, 10, 100)
+end
+@test map(n -> 2irinterp_branch_after_loop2(n, false), [3]) == [600]
+# The same with `try` blocks that are never entered, or that store a value which becomes a constant
+Base.@assume_effects :terminates_locally @inline function irinterp_try_after_loop(flag, y)
+    while y > 2
+        y -= 1
+    end
+    a = flag ? 41 : 2
+    if a == 2
+        try
+            return div(y, y)
+        catch
+            return -1
+        end
+    end
+    v = 0
+    try
+        v = a
+        div(1, y)
+    catch
+    end
+    return v
+end
+@test map(y -> irinterp_try_after_loop(true, y), [0, 1]) == [41, 41]
 
 # test Conditional Union splitting of info derived from fieldtype (e.g. in abstract setproperty! handling)
 @test only(Base.return_types((Int, Pair{Int,Nothing}, Symbol)) do a, x, s
@@ -7495,7 +8082,31 @@ let src = code_typed1((Bool,Base.RefValue{String}, Base.RefValue{Any},Int,)) do 
     @test count(@nospecialize(x)->isa(x, Core.PhiNode), src.code) == 0
 end
 
+# Test that irinterp ignores a `return` that turns out to be dead after a loop, also if it is
+# in a `catch` block
+Base.@assume_effects :terminates_locally @inline function irinterp_dead_return(y::Int, check::Bool)
+    while y > 100
+        y -= 100
+    end
+    if check
+        try
+            return y > 10 ? throw(DomainError(y)) : y
+        catch
+            return nothing
+        end
+    end
+    return "unchecked"
+end
+let checked = y -> irinterp_dead_return(y, true),
+    unchecked = y -> irinterp_dead_return(y, false)
+    @test Base.infer_return_type(checked, (Int,)) === Union{Int,Nothing}
+    @test Base.infer_return_type(unchecked, (Int,)) === String
+    @test map(checked, [101, 111]) == [1, nothing]
+    @test map(unchecked, [101, 111]) == ["unchecked", "unchecked"]
+end
+
 struct Issue49785{S, T<:S} end
+struct ApplyTypeLowerBound{S, T>:S} end
 let 𝕃 = Compiler.SimpleInferenceLattice.instance
     argtypes = Any[Compiler.Const(Issue49785),
         Union{Type{String},Type{Int}},
@@ -7507,6 +8118,70 @@ let 𝕃 = Compiler.SimpleInferenceLattice.instance
         S = Union{Type{String},Type{Int}}[Int][1]
         map(T -> Issue49785{S,T}, (a = S,))
     end isa Vector
+    @test !Base.infer_effects((S, T) -> ApplyTypeLowerBound{S,T}, (Type, Type{Int})).nothrow
+end
+
+# `apply_type` checks a parameter not only against the bounds of the type variable, but also
+# wherever the variable occurs, so `apply_type_nothrow` must not claim nothrow for these
+struct ApplyTypeNothrowInt{T<:Integer} end
+abstract type ApplyTypeNothrowAbsInt{T<:Integer} end
+struct ApplyTypeNothrowSup{T} <: ApplyTypeNothrowAbsInt{T} end
+struct ApplyTypeNothrowDep{S, T<:S} end
+const ApplyTypeNothrowAlias{X} = ApplyTypeNothrowInt{X}
+const ApplyTypeNothrowMaybe{T} = Union{T, Nothing}
+const ApplyTypeNothrowNT{N, Y} = Tuple{NamedTuple{N, Tuple{Int}}, Y}
+const ApplyTypeNothrowVa{X, N} = Tuple{X, Vararg{Union{}, N}}
+const ApplyTypeNothrowEqual{A, B} = Ref{Vector{Tuple{S}} where Union{A,B}<:S<:Union{A,B}}
+const ApplyTypeNothrowBound{X, Z<:X} = Rational{Z}
+const ApplyTypeNothrowNames{X} = NamedTuple{Vector{X}, Tuple{Int}}
+const ApplyTypeNothrowUpper{N, A} = Tuple{Tuple{S, Vararg{Vector{S}, N}} where S<:A}
+const ApplyTypeNothrowNested = foldl((t, _) -> Vector{t}, 1:20; init=T) where T
+abstract type ApplyTypeNothrowAbsTree{T} end
+struct ApplyTypeNothrowTree{T} <: ApplyTypeNothrowAbsTree{ApplyTypeNothrowTree{T}} end
+applytypenothrow_try(T) = try ApplyTypeNothrowAlias{T} catch; :caught end
+applytypenothrow_kw(; a) = a
+applytypenothrow_kwcall(x) = applytypenothrow_kw(; a=x)
+applytypenothrow_typeofslot(x) = (T = typeof((x,)); NamedTuple{(:a,), T}; x)
+@testset "apply_type_nothrow beyond the bounds of the type variable" begin
+    for (f, argtype) in Any[
+            (n -> NTuple{n}, Int),
+            (T -> NTuple{2,T}, Type{<:Integer}),
+            (x -> ApplyTypeNothrowMaybe{x}, Int),
+            (x -> Union{x}, Any),
+            (T -> ApplyTypeNothrowAlias{T}, DataType),
+            (T -> ApplyTypeNothrowSup{T}, DataType),
+            (x -> ApplyTypeNothrowDep{x}, Int),
+            (k -> GenericMemory{k,Int,Core.CPU}, Int),
+            (a -> GenericMemory{:not_atomic,Int,a}, Int),
+            (T -> NamedTuple{(:a,:b),T}, Type{<:Tuple{Union{Int,String},Int}}),
+            (Y -> ApplyTypeNothrowNT{(:a,:b),Y}, DataType),
+            (X -> ApplyTypeNothrowNames{X}, Type),
+            (X -> ApplyTypeNothrowVa{X,1}, DataType),
+            (T -> ApplyTypeNothrowEqual{T,T}, Type),
+            (A -> ApplyTypeNothrowUpper{0,A}, Type),
+            # a `Const` result of union splitting, where another split throws
+            (c -> ApplyTypeNothrowInt{c ? Int : String}, Bool),
+            (c -> NamedTuple{(:a,), c ? Tuple{Int} : Tuple{Int,Int}}, Bool),
+            (T -> Tuple{Vararg{Int, Union{T, Nothing}}}, DataType)]
+        @test !Compiler.is_nothrow(Base.infer_effects(f, (argtype,)))
+    end
+    @test !Compiler.is_nothrow(Base.infer_effects((X, Z) -> ApplyTypeNothrowBound{X,Z}, (Type, Type)))
+    @test_throws TypeError (c -> ApplyTypeNothrowInt{c ? Int : String})(Base.inferencebarrier(false))
+    @test Compiler.is_nothrow(Base.infer_effects(c -> ApplyTypeNothrowInt{c ? Int : Int8}, (Bool,)))
+    # an `apply_type` call that always throws must keep its exception handler
+    @test Base.inferencebarrier(applytypenothrow_try)(String) === :caught
+    @test Base.infer_return_type(() -> try UnitRange{Any} catch; :caught end) === Symbol
+    let ir = first(only(Base.code_ircode(() -> UnitRange{Any})))
+        i = findfirst(iscall((ir, Core.apply_type)), ir.stmts.stmt)
+        @test !Compiler.has_flag(ir.stmts.flag[i], Compiler.IR_FLAG_NOTHROW)
+    end
+    # but the result of `typeof`, as in the `NamedTuple` constructor, is a concrete type
+    @test fully_eliminated(applytypenothrow_kwcall, (Any,); retval=Core.Argument(2))
+    @test fully_eliminated(applytypenothrow_typeofslot, (Any,); retval=Core.Argument(2))
+    @test Compiler.is_nothrow(Base.infer_effects(x -> GenericMemory{:not_atomic,eltype(x),Core.CPU}, (Vector{<:Real},)))
+    @test Compiler.is_nothrow(Base.infer_effects(T -> NTuple{3,T}, (DataType,)))
+    @test Compiler.is_nothrow(Base.infer_effects(T -> ApplyTypeNothrowTree{T}, (DataType,)))
+    @test Compiler.is_nothrow(Base.infer_effects(T -> ApplyTypeNothrowNested{T}, (DataType,)))
 end
 
 # `getindex(::SimpleVector, ::Int)` should be concrete-evaluated
@@ -7931,6 +8606,39 @@ end
     end
 end |> only === Float64
 
+# If a recursive call is found to throw only after something else has made the exception type of
+# the handler `Any`, the handler still has to see what the variables hold at the call
+function recursive_throw_in_try(n::Int)
+    b = "x"
+    try
+        b = n > 0 ? recursive_throw_in_try(n - 1) : 1
+        Base.inferencebarrier(identity)(n)
+    catch
+        throw(b)
+    end
+    error("end")
+end
+@test try; recursive_throw_in_try(1); catch err; err; end == "x"
+# The same if the call is found to throw while it still waits for its other target `(::Int, ::String, ...)`
+struct ThrowInTryArg; x::Union{Int,String}; first::Bool; end
+@noinline throw_in_try_callee(n::Int, ::Int, s) = (n > 0 && pending_throw_in_try(n - 1, s); 1)
+@noinline throw_in_try_callee(n::Int, ::String, s) = 1
+function pending_throw_in_try(n::Int, s::ThrowInTryArg)
+    getfield(s, :first) && throw_in_try_callee(n, 1, s)
+    n === 0 && throw("zero")
+    b = 2
+    try
+        Core.compilerbarrier(:type, identity)(n)
+        b = "x"
+        throw_in_try_callee(n, getfield(s, :x), s)
+        b = 3
+    catch
+        return b
+    end
+    return 0
+end
+@test pending_throw_in_try(1, ThrowInTryArg(1, false)) == "x"
+
 # exception type from GotoIfNot
 @test Base.infer_exception_type(c::Bool -> c ? 1 : 2) == Union{}
 @test Base.infer_exception_type(c::Missing -> c ? 1 : 2) == TypeError
@@ -7974,6 +8682,41 @@ end
 @test Base.infer_exception_type(new_too_few_args_inexact, (Type{<:NewArgCount},)) ==
     Union{ErrorException,TypeError}
 
+# `:new` throws a `TypeError` for a type with free type variables
+struct NewTypeVarParameter{T}
+    x::T
+    NewTypeVarParameter(x) = (T = TypeVar(:T); new{T}(x))
+end
+@test !Compiler.is_nothrow(Base.infer_effects(NewTypeVarParameter, (Int,)))
+@test_throws TypeError NewTypeVarParameter(1)
+struct NewFreeTypeVars{S,T}
+    x::S
+    y::T
+end
+@eval new_free_typevars() = $(Expr(:new, NewFreeTypeVars.body.body, 1, 2))
+@eval new_free_typevars_unionall() = $(Expr(:new, NewFreeTypeVars.body, 1, 2))
+@eval new_free_typevars_getfield() = $(Expr(:new, NewFreeTypeVars.body.body, 1, 2)).x
+@eval new_free_typevars_hiddenfields() = $(Expr(:new, Memory.body))
+for f in (new_free_typevars, new_free_typevars_unionall, new_free_typevars_getfield,
+          new_free_typevars_hiddenfields)
+    @test Base.infer_return_type(f, ()) === Union{}
+    @test Base.infer_exception_type(f, ()) == TypeError
+    @test !Compiler.is_nothrow(Base.infer_effects(f, ()))
+    @test_throws TypeError f()
+end
+# a value that is only known to be `==` to such a type may be a type that `:new` accepts
+let T = NewFreeTypeVars.body.body
+    @eval new_free_typevars_inexact(T) = $(Expr(:new, :(T::$(Type{T})), 1, 2))
+    @test Base.infer_return_type(new_free_typevars_inexact, (Any,)) !== Union{}
+    @test_throws TypeError new_free_typevars_inexact(T)
+end
+let T = NewFreeTypeVars{Int,Type{Union{Vector{TypeVar(:T)},Vector}}}
+    @eval new_free_typevars_equal(T) = $(Expr(:new, :(T::$(Type{T})), 1, Vector))
+    @test NewFreeTypeVars{Int,Type{Vector}} == T
+    @test new_free_typevars_equal(NewFreeTypeVars{Int,Type{Vector}}) ===
+        NewFreeTypeVars{Int,Type{Vector}}(1, Vector)
+end
+
 # exception types of atomic intrinsics (#63357)
 function atomic_load_invalid_order(p::Ptr{Int})
     try
@@ -7999,7 +8742,8 @@ end
 
     # the inferred exception type must cover what is thrown at run time, and only widen
     # to `Any` when the call involves arbitrary code
-    U = Union{ConcurrencyViolationError, TypeError, ErrorException}
+    # (`ReadOnlyMemoryError` is tested below)
+    U = Union{ConcurrencyViolationError, TypeError, ErrorException, ReadOnlyMemoryError}
     for (f, E, maxexct) in Any[
             (p -> unsafe_load(p, :release), ConcurrencyViolationError, U),
             (p -> unsafe_load(p, Base.inferencebarrier(:release)::Symbol), ConcurrencyViolationError, Any),
@@ -8028,6 +8772,103 @@ end
         Core.Intrinsics.atomic_pointermodify, Any[Ptr{Int}, typeof(+), Int, Symbol], Pair{Int,Int}) === Any
 end
 
+# A store to memory that is mapped read-only throws a `ReadOnlyMemoryError`. This does not taint
+# `:nothrow`, but it is part of the exception type, so that a `catch` block can handle it.
+readonly_store(p::Ptr{Int}, x::Int) = (unsafe_store!(p, x); nothing)
+function catch_readonly_store(p::Ptr{Int}, x::Int, domain_error::Bool)
+    v = nothing
+    try
+        domain_error && throw(DomainError(x))
+        v = x
+        readonly_store(p, x)
+    catch e
+        return (e, v)
+    end
+end
+function catch_readonly_store_cycle(p::Ptr{Int}, n::Int)
+    try
+        n > 0 && catch_readonly_store_cycle(p, n - 1)
+        n < 0 && throw(DomainError(n))
+    catch e
+        return e
+    end
+    n == 5 || return nothing
+    readonly_store(p, n)
+    return nothing
+end
+@testset "exception types of stores to read-only memory" begin
+    @test Base.infer_exception_type(setindex!, (Vector{Int}, Int, Int)) == Union{BoundsError, ReadOnlyMemoryError}
+    @test Base.infer_exception_type(setindex!, (Memory{Any}, Int, Int)) >: ReadOnlyMemoryError
+    @test Base.infer_exception_type(getindex, (Vector{Int}, Int)) == BoundsError
+    @test Base.infer_exception_type(readonly_store, (Ptr{Int}, Int)) == ReadOnlyMemoryError
+    @test Compiler.is_nothrow(Base.infer_effects(readonly_store, (Ptr{Int}, Int)))
+    for f in Any[
+            p -> unsafe_store!(p, 1, :monotonic),
+            p -> unsafe_swap!(p, 1, :monotonic),
+            p -> unsafe_replace!(p, 0, 1, :monotonic),
+            p -> unsafe_modify!(p, +, 1, :monotonic),
+            p -> unsafe_load(p, :monotonic)] # `cmpxchg16b` for 16 bytes on some CPUs
+        @test Base.infer_exception_type(f, (Ptr{Int},)) >: ReadOnlyMemoryError
+    end
+
+    # the type of the exception, and the variables that the `catch` block sees
+    @test Base.infer_return_type(catch_readonly_store, (Ptr{Int}, Int, Bool)) >:
+        Union{Tuple{DomainError, Nothing}, Tuple{ReadOnlyMemoryError, Int}}
+    @test Base.infer_return_type(catch_readonly_store_cycle, (Ptr{Int}, Int)) ==
+        Union{Nothing, DomainError, ReadOnlyMemoryError}
+    # the `catch` block is kept if nothing else can throw
+    @test Base.infer_return_type((Ptr{Int},)) do p
+        try
+            readonly_store(p, 1)
+        catch e
+            e
+        end
+    end == Union{Nothing, ReadOnlyMemoryError}
+
+    # `invoke` of a `CodeInstance` keeps `:nothrow` as well
+    precompile(readonly_store, (Ptr{Int}, Int))
+    readonly_store_ci = Base.method_instance(readonly_store, (Ptr{Int}, Int)).cache
+    invoke_readonly_store = @eval (p, x) -> invoke(readonly_store, $readonly_store_ci, p, x)
+    @test Base.infer_exception_type(invoke_readonly_store, (Ptr{Int}, Int)) == ReadOnlyMemoryError
+    @test Compiler.is_nothrow(Base.infer_effects(invoke_readonly_store, (Ptr{Int}, Int)))
+
+    # `throw` is not `:nothrow`, no matter which exception it is
+    throw_readonly(x) = x ? throw(ReadOnlyMemoryError()) : nothing
+    @test Base.infer_exception_type(throw_readonly, (Bool,)) == ReadOnlyMemoryError
+    @test !Compiler.is_nothrow(Base.infer_effects(throw_readonly, (Bool,)))
+
+    # newly allocated memory and mutable objects are always writable
+    @test Base.infer_exception_type((a, b) -> [a, b], (Int, Int)) == Union{}
+    @test Base.infer_exception_type(setindex!, (Base.RefValue{Int}, Int)) == Union{}
+end
+
+# checked division of values with different types throws an `ErrorException`
+for f in (Core.Intrinsics.checked_sdiv_int, Core.Intrinsics.checked_udiv_int,
+          Core.Intrinsics.checked_srem_int, Core.Intrinsics.checked_urem_int)
+    is_error = @eval (x, y) -> try
+        $f(x, y)
+    catch e
+        e isa ErrorException
+    end
+    @test Base.invokelatest(is_error, 1, 0x01) === true
+    @test Base.invokelatest(is_error, "a", "a") === true
+    @test Base.invokelatest(is_error, 1, 0) === false
+    @test Base.infer_exception_type((@eval (x, y) -> $f(x, y)), (Int, Int)) === DivideError
+end
+
+# `Core._svec_ref` throws a `BoundsError` only if the arguments have the right types
+svec_ref(v, i) = Core._svec_ref(v, i)
+@test Base.infer_exception_type(svec_ref, (Core.SimpleVector, Int)) === BoundsError
+@test TypeError <: Base.infer_exception_type(svec_ref, (Any, Int))
+@test TypeError <: Base.infer_exception_type(svec_ref, (Core.SimpleVector, Any))
+@test ArgumentError <: Base.infer_exception_type((Core.SimpleVector, Vector{Int})) do v, is
+    Core._svec_ref(v, is...)
+end
+svec_ref_error(v, i) = try; svec_ref(v, i); catch err; err isa BoundsError; end
+@test svec_ref_error(Core.svec(1), 2) === true
+@test svec_ref_error(1, 1) === false
+@test svec_ref_error(Core.svec(1), 0x01) === false
+
 # semi-concrete interpretation accuracy
 # https://github.com/JuliaLang/julia/issues/50037
 @inline countvars50037(bitflags::Int, var::Int) = bitflags >> 0
@@ -8035,9 +8876,184 @@ end
     Val(countvars50037(1, var))
 end == Val{1}
 
+# `T` is not diagonal in `Type{Tuple{T,T}}`, so it says nothing about the types of the elements of `x::t`
+struct AssertDiagonal; x; t::Type; end
+same_eltypes_asserted(::Tuple{T,T}) where T = true
+same_eltypes_asserted(::Tuple) = false
+int_and_float(::Tuple{Int,Float64}) = true
+two_ints_and_vector(::Tuple{Int,Int,Vector{Int}}) = true
+float_int_vector(::Tuple{Float64,Int,Vector{Int}}) = true
+assert_diagonal(f, x, t::Type{Tuple{T,T}}) where T = f(x::t)
+assert_bounded(f, x, t::Type{Tuple{S,T}}) where {T,S<:T} = f(x::t)
+assert_lower_bounded(f, x, t::Type{Tuple{T,T,Vector{S}}}) where {T,S>:T} = f(x::t)
+assert_chain(f, x, t::Type{Tuple{Float64,T,Vector{W}}}) where {T,V<:T,W>:V} = f(x::t)
+is_int_type(::Type{Int}) = true
+assert_union(f, x, t::Union{Type{Tuple{T}},Type{Type{V}}}) where {T<:Real,V>:T} = f(x::t)
+const OptionalDiagonal = Type{Tuple{Tuple{T,T},Union{Nothing,Vector{S}}}} where {T,S<:Vector{T}}
+assert_optional(@nospecialize(x), @nospecialize(t::OptionalDiagonal)) =
+    (y = x::t; y isa Tuple{Any,Nothing} && y isa Tuple{Tuple{Int,Float64},Nothing})
+isa_vararg_tuple(x, t::Type{Tuple{Vararg{T}}}) where T = x isa t
+let x = AssertDiagonal((1, 2.0), Tuple{Any,Any})
+    f1(x) = assert_diagonal(same_eltypes_asserted, x.x, x.t)
+    @test !f1(x)
+    f2(x) = assert_diagonal(int_and_float, x.x, x.t)
+    @test f2(x) # was compiled as unreachable
+    f3(x) = assert_bounded(same_eltypes_asserted, x.x, x.t)
+    @test !f3(x)
+    f4(x) = assert_lower_bounded(two_ints_and_vector, x.x, x.t)
+    @test f4(AssertDiagonal((1, 1, [1]), Tuple{Int,Int,Vector{Int}}))
+    f5(x) = isa_vararg_tuple(x.x::Tuple{Int,Float64}, x.t)
+    @test f5(AssertDiagonal(x.x, Tuple))
+    @test !f5(AssertDiagonal(x.x, Tuple{Vararg{Int}})) # not every `t` contains `x`
+    f6(x) = assert_chain(float_int_vector, x.x, x.t)
+    @test f6(AssertDiagonal((1.0, 1, [1]), Tuple{Float64,Int,Vector{Int}}))
+    f7(x) = assert_union(is_int_type, x.x, x.t)
+    @test f7(AssertDiagonal(Int, Type{Int}))
+    f8(x) = assert_optional(x.x, x.t::OptionalDiagonal)
+    @test f8(AssertDiagonal(((1, 2.0), nothing), Tuple{Tuple{Any,Any},Union{Nothing,Vector{Vector{Any}}}}))
+end
+let instanceof_tfunc = Compiler.instanceof_tfunc
+    @test instanceof_tfunc(Type{Tuple{T,T}} where T) === (Tuple{Any,Any}, false, false, true)
+    @test instanceof_tfunc(Type{Tuple{T,T}} where T<:Int) === (Tuple{Int,Int}, false, false, true)
+    @test instanceof_tfunc(Type{Tuple{Vararg{T}}} where T) === (Tuple, false, false, true)
+    @test instanceof_tfunc(Type{Tuple{Int,Vararg{T,2}}} where T<:Real)[1] === Tuple{Int,Real,Real}
+    # variables that also occur in an invariant parameter stay
+    @test instanceof_tfunc(Type{Tuple{T,T,Vector{T}}} where T)[1] == Tuple{T,T,Vector{T}} where T
+    @test instanceof_tfunc(Type{Tuple{T,T,S,Vector{S}}} where {T,S})[1] == Tuple{Any,Any,S,Vector{S}} where S
+    @test instanceof_tfunc(Union{Type{Tuple{T,T}},Type{Vector{T}}} where T)[1] == Union{Tuple{Any,Any},Vector}
+    # a `Union` in the parameter becomes a part of another one
+    @test Tuple{Int,Int,Float64} <:
+        instanceof_tfunc(Union{Type{Int},Type{Union{Tuple{S,T,T},Vector{T}}}} where {T,S<:T})[1]
+    # those of the parameter itself too
+    @test instanceof_tfunc(Type{Tuple{T,T,Tuple{S,S} where S}} where T)[1] == Tuple{Any,Any,Tuple{S,S} where S}
+    # variables that depend on each other
+    @test instanceof_tfunc(Type{Tuple{S,T}} where {T,S<:T})[1] === Tuple{Any,Any}
+    @test instanceof_tfunc(Union{Type{Tuple{S,T}},Type{Tuple{S,T,T}}} where {T,S<:T})[1] ===
+        Union{Tuple{Any,Any},Tuple{Any,Any,Any}}
+    @test instanceof_tfunc(Type{R} where {T,S<:T,R<:Tuple{S,T}})[1] === Tuple{Any,Any}
+    @test instanceof_tfunc(Type{Tuple{Union{T,Vector{S}},T,S,S}} where {T,S})[1] === NTuple{4,Any}
+    @test Tuple{Int,Int,Type{Int},Type{Int}} <:
+        instanceof_tfunc(Type{Tuple{T,T,S,S}} where {T,S<:Type{T}})[1]
+    # the result must still be right as a parameter of another type
+    @test Tuple{Tuple{Int,Float64,Vector{Real}}} <:
+        Tuple{instanceof_tfunc(Type{Tuple{T,T,Vector{S}}} where {T,S>:T})[1]}
+    @test Tuple{Tuple{Float64,Int,Vector{Int}}} <:
+        Tuple{instanceof_tfunc(Type{Tuple{Float64,T,Vector{W}}} where {T,V<:T,W>:V})[1]}
+    @test Tuple{Type{Int}} <:
+        Tuple{instanceof_tfunc(Union{Type{Tuple{T}},Type{Type{V}}} where {T<:Real,V>:T})[1]}
+    # a variable that has no value
+    @test instanceof_tfunc(Type{Tuple{T,T}} where T<:Union{})[1] <: Tuple{Any,Any}
+end
+
 # Issue #52168
 f52168(x, t::Type) = x::NTuple{2, Base.inferencebarrier(t)::Type}
 @test f52168((1, 2.), Any) === (1, 2.)
+
+# A field or element of type `Tuple{T,T}` does not tell that `T` is concrete
+struct DiagonalField{T}
+    x
+    y::Tuple{T,T}
+    z
+    DiagonalField{T}(x, y) where T = new{T}(x, y)
+end
+mutable struct MutableDiagonalField{T}
+    const x
+    y::Tuple{T,T}
+    MutableDiagonalField{T}(x) where T = new{T}(x)
+    MutableDiagonalField{T}(x, y) where T = new{T}(x, y)
+end
+struct DiagonalFieldBound{T,S<:Tuple{T,T}}; y::Vector{S}; end
+struct DiagonalFieldLowerBound{T,S>:T}; y::Tuple{T,T,Vector{S}}; end
+struct DiagonalUnionField{T}; y::Union{Tuple{T,T},Vector{T}}; end
+struct DiagonalNestedUnionField{T,S<:T}; y::Tuple{Tuple{S,T},Union{Nothing,Vector{T}}}; end
+struct DiagonalTupleBoundField{T,S<:Tuple{T}}; y::Tuple{S,T,Union{Nothing,Vector{T}}}; end
+struct DiagonalVectorBoundField{T,S<:Vector{T}}; y::Tuple{Tuple{T,T},Union{Nothing,Vector{S}}}; end
+struct DiagonalChainedBoundField{T,S<:Tuple{T,T},V<:Union{S,Vector{T}}}; y::Tuple{V,Int}; end
+struct DiagonalFieldInt{T<:Int}; x; y::Tuple{T,T}; DiagonalFieldInt{T}(x) where T = new{T}(x); end
+is_diagonal(::Tuple{T,T}) where T = true
+is_diagonal(::Tuple) = false
+@eval new_diagonal_field(T, x, y) = $(Expr(:new, :(DiagonalField{T}), :x, :y))
+@eval new_undef_diagonal_field(T, x) = $(Expr(:new, :(MutableDiagonalField{T}), :x))
+@eval isdefined_diagonal_field(T, x) = isdefined($(Expr(:new, :(DiagonalFieldInt{T}), :x)), :y)
+let AnyTuple = Tuple{Any,Any}, OC = Core.OpaqueClosure{Tuple{},Tuple{T,T}} where T
+    # fields
+    @test Base.infer_return_type(x -> x.y, (DiagonalField,)) === AnyTuple
+    @test Base.infer_return_type(x -> x.y, (DiagonalField{<:Real},)) === Tuple{Real,Real}
+    @test AnyTuple <: Base.infer_return_type(getfield, (Pair{Tuple{T,T},Int} where T, Int))
+    @test Vector{Tuple{Int,Float64}} <: Base.infer_return_type(x -> x.y, (DiagonalFieldBound,))
+    @test Base.infer_return_type(first, (Tuple{Tuple{T,T},Vector{T}} where T,)) === AnyTuple
+    @test Base.infer_return_type(x -> x.a, (@NamedTuple{a::Tuple{T,T}} where T,)) === AnyTuple
+    @test Compiler.getfield_tfunc(Compiler.fallback_lattice, Pair{Tuple{Vararg{Tuple{T}}},Int} where T<:Union{},
+        Const(1)) <: Tuple # a variable bounded by `Union{}`
+    @test Compiler.getfield_tfunc(Compiler.fallback_lattice, Pair{Tuple{Vararg{Tuple{S}}},T} where {T<:Union{},S<:T},
+        Const(1)) <: Tuple
+    @test Tuple{Int,Int,Tuple{Int,Float64}} <: Compiler.getfield_tfunc(Compiler.fallback_lattice,
+        Pair{Tuple{T,T,Tuple{A,B}},A} where {T,B,A<:B}, Const(1)) # a variable bounded by another one
+    @test Tuple{Int,Int,Int,Float64} <: Compiler.getfield_tfunc(Compiler.fallback_lattice,
+        Pair{Tuple{Union{T,Vector{S}},T,S,S},S} where {T,S}, Const(1)) # `S` is diagonal once `T` is `Any`
+    # each part of a `Union` must be right on its own
+    @test Tuple{Int,Float64} <: Base.infer_return_type(x -> x.y::Tuple, (DiagonalUnionField,))
+    # the type must still be right as a parameter of another type
+    @test Tuple{Tuple{Int,Int,Vector{Int}}} <: Tuple{Base.infer_return_type(x -> x.y, (DiagonalFieldLowerBound,))}
+    @test Tuple{Vector{Int}} <: Tuple{Compiler.getfield_tfunc(Compiler.fallback_lattice,
+        Pair{Union{Tuple{T},Vector{S}},T} where {T,S>:T}, Const(1))}
+    # type intersection can return bounds that exclude each other
+    @test Tuple{Int} <: Compiler.getfield_tfunc(Compiler.fallback_lattice,
+        Tuple{Tuple{T,Vararg{T}},T} where Int<:T<:Tuple, Const(1))
+    # variables that are not diagonal and those that the type of the field binds itself stay
+    @test Compiler.getfield_tfunc(Compiler.fallback_lattice, Pair{Tuple{T,T,Vector{T}},T} where T, Const(1)) ==
+        Tuple{T,T,Vector{T}} where T
+    @test Compiler.getfield_tfunc(Compiler.fallback_lattice, Pair{Tuple{S,S,Vector{T}} where S,T} where T, Const(1)) ==
+        Tuple{S,S,Vector{T}} where {S,T}
+    # elements of a `Memory`
+    @test Base.infer_return_type(x -> x[1], (Memory{Union{Nothing,Tuple{T,T}}} where T,)) === Union{Nothing,AnyTuple}
+    @test Base.infer_return_type(x -> x[1], (Vector{NTuple{N,T}} where {N,T},)) == Tuple
+    # fields of a `PartialStruct`
+    @test Base.infer_return_type((T, x, y) -> new_diagonal_field(T, x, y).y, (Type, Any, Any)) === AnyTuple
+    @test Base.infer_return_type((T, x, y) -> new_diagonal_field(T, x, y).y, (Type, Any, Tuple{Int,Float64})) ===
+        Tuple{Int,Float64}
+    @test Base.infer_return_type((Type, Bool)) do T, c
+        x = c ? new_diagonal_field(T, 1, (1, 2.0)) : new_diagonal_field(T, 1, (2.0, 1))
+        return x.y
+    end === AnyTuple
+    @test Base.infer_return_type((T, x) -> new_undef_diagonal_field(T, x).y, (Type, Int)) === AnyTuple
+    @test Base.infer_return_type(x -> isdefined(x, :z) ? x.y : (1, 2), (DiagonalField,)) === AnyTuple
+    @test Base.infer_return_type(x -> x.x isa Int ? x.y : (1, 2), (DiagonalField,)) === AnyTuple
+    # splatting
+    @test Base.infer_return_type(x -> tuple(x...)[1], (Tuple{Tuple{T,T},Vector{T}} where T,)) === AnyTuple
+    @test AnyTuple <: Base.infer_return_type(x -> tuple(x...)[1],
+        (Union{Tuple{Tuple{T,T},Int},Tuple{Vector{T},Int}} where T,))
+    # opaque closures
+    @test Base.infer_return_type(f -> f(), (OC,)) === AnyTuple
+    @test Type{AnyTuple} <: Base.infer_return_type(f -> Compiler.return_type(f, Tuple{}), (OC,))
+    @test Base.infer_return_type(f -> Compiler.return_type(f, Tuple{Int,Float64}),
+        (Core.OpaqueClosure{Tuple{T,T},Bool} where T,)) !== Core.TypeofBottom
+end
+let v = Any[DiagonalField{Any}(1, (1, 2.0)), MutableDiagonalField{Any}(1, (1, 1))]
+    f(v) = (y = (v[1]::DiagonalField).y; (y isa Tuple{Int,Float64}, is_diagonal(y)))
+    @test f(v) === (true, false)
+    g(v) = (x = v[2]::MutableDiagonalField; setfield!(x, :y, (1, 2.0)); x.y)
+    @test g(v) === (1, 2.0) # was compiled as unreachable
+    @test !isdefined_diagonal_field(Union{}, 1) # the type of the field is `Union{}`, not `Tuple{Int,Int}`
+end
+let v = Any[DiagonalFieldLowerBound{Int,Int}((1, 1, [1])), DiagonalUnionField{Any}((1, 2.0))]
+    two_ints(::Tuple{Int,Int,Vector{Int}}) = true
+    f(v) = two_ints((v[1]::DiagonalFieldLowerBound).y)
+    @test f(v)
+    g(v) = (y = (v[2]::DiagonalUnionField).y::Tuple; (y isa Tuple{Int,Float64}, is_diagonal(y)))
+    @test g(v) === (true, false)
+    # no bound adds another `T`, which would be wrong once a type check excludes the `Vector{T}`
+    k(v) = (y = (v[1]::DiagonalNestedUnionField).y; y isa Tuple{Any,Nothing} && y isa Tuple{Tuple{Int,Float64},Nothing})
+    @test k(Any[DiagonalNestedUnionField{Any,Int}(((1, 2.0), nothing))])
+    l(v) = (y = (v[1]::DiagonalTupleBoundField).y; y isa Tuple{Any,Any,Nothing} && y isa Tuple{Tuple{Int},Float64,Nothing})
+    @test l(Any[DiagonalTupleBoundField{Any,Tuple{Any}}(((1,), 2.0, nothing))])
+    # the `Vector{T}` in the bound of `S` does not keep `T` from being diagonal once the `Vector{S}` is excluded
+    m(v) = (y = (v[1]::DiagonalVectorBoundField).y; y isa Tuple{Any,Nothing} && y isa Tuple{Tuple{Int,Float64},Nothing})
+    @test m(Any[DiagonalVectorBoundField{Any,Vector{Any}}(((1, 2.0), nothing))])
+    # the bound of `S`, which the one of `V` contains, adds no `T` either
+    n(v) = (y = (v[1]::DiagonalChainedBoundField).y; y isa Tuple{Tuple,Int} && y isa Tuple{Tuple{Int,Float64},Int})
+    @test n(Any[DiagonalChainedBoundField{Any,Tuple{Int,Float64},Tuple{Int,Float64}}(((1, 2.0), 3))])
+end
 
 # Issue #27031
 let x = 1, _Any = Any
@@ -8046,6 +9062,81 @@ let x = 1, _Any = Any
     @noinline notsame27031(tt::Tuple{T, S}) where {T, S} = "OK"
     foo27031() = bar27031((x, 1.0), Val{_Any})
     @test foo27031() == "OK"
+end
+
+# An argument `p::Tuple{T,T}` does not tell that `T` is concrete if the method has a `v::Vector{T}` too
+struct DiagonalArgs; p::Tuple{Any,Any}; v::Vector; end
+same_eltypes(::Tuple{T,T}) where T = true
+same_eltypes(::Tuple) = false
+diagonal_arg(p::Tuple{T,T}, v::Vector{T}) where T = p
+diagonal_arg_really(p::Tuple{T,T}, i::Int) where T = p
+diagonal_arg_isa(p::Tuple{T,T}, v::Vector{T}) where T = (p isa Tuple{Int,Float64}, same_eltypes(p))
+diagonal_arg_assert(p::Tuple{T,T}, v::Vector{T}) where T = p::Tuple{Int,Float64}
+@noinline diagonal_arg_cond(p::Tuple{T,T}, v::Vector{T}) where T = p isa Tuple{Int,Any}
+diagonal_arg_union(p::Union{Tuple{T,T},Vector{T}}, v::Vector{T}) where T = same_eltypes(p::Tuple)
+float_int_and_vector(::Tuple{Float64,Int,Vector{Int}}) = true
+diagonal_arg_chain(p::Tuple{Float64,T,Vector{W}}, v::Vector{T}) where {T,V<:T,W>:V} = float_int_and_vector(p)
+diagonal_arg_bounded(p::Tuple{S,T}, i::Int) where {T,S<:T} = same_eltypes(p)
+diagonal_arg_optional(p::Tuple{T,V,Union{Nothing,Pair{S,S}}}, i::Int) where {T,S<:T,V} =
+    p isa Tuple{Int,Any,Any} && p isa Tuple{Int,String,Pair{Integer,Integer}}
+let x = DiagonalArgs((1, 2.0), Any[])
+    f1(x) = diagonal_arg_isa(x.p, x.v)
+    @test f1(x) === (true, false)
+    f2(x) = diagonal_arg_assert(x.p, x.v)
+    @test f2(x) === (1, 2.0) # was compiled as unreachable
+    # what the caller knows about the argument after the call
+    f3(x) = (p = x.p; diagonal_arg_cond(p, x.v); same_eltypes(p))
+    @test !f3(x)
+    f4(x) = (p = x.p; diagonal_arg_cond(p, x.v) ? same_eltypes(p) : nothing)
+    @test f4(x) === false
+    f5(x) = (diagonal_arg_cond(x.p, x.v); same_eltypes(x.p))
+    @test !f5(x)
+    f6(x) = diagonal_arg_union(x[1], x[2])
+    @test !f6(Any[(1, 2.0), Any[]])
+    f7(x) = diagonal_arg_chain(x[1], x[2])
+    @test f7(Any[(1.0, 1, [1]), Int[]])
+    f8(x) = diagonal_arg_bounded(x[1], x[2])
+    @test !f8(Any[(1, 2.0), 1])
+    f9(x) = diagonal_arg_optional(x[1], x[2])
+    @test f9(Any[(1, "a", Pair{Integer,Integer}(1, 2)), 1])
+end
+@test Base.infer_return_type(diagonal_arg, (Any, Any)) === Tuple{Any,Any}
+@test Base.infer_return_type(diagonal_arg_really, (Any, Any)) == Tuple{T,T} where T
+let argtype = Compiler.signature_argtype
+    @test argtype(Tuple{Tuple{T,T},Vector{T}} where T<:Real, 1) === Tuple{Real,Real}
+    @test argtype(Tuple{Vector{T},Vararg{Tuple{T,T}}} where T, 3) === Tuple{Any,Any}
+    # only `T` is not diagonal
+    @test argtype(Tuple{Tuple{T,T,S,S},Vector{T}} where {T,S}, 1) == Tuple{Any,Any,S,S} where S
+    # `S` is not diagonal in the argument alone
+    @test argtype(Tuple{Tuple{S,T,T},S} where {T,S<:Real}, 1) == Tuple{Real,T,T} where T
+    @test argtype(Tuple{Tuple{S,T},Int} where {T,S}, 1) === Tuple{Any,Any}
+    @test argtype(Tuple{Tuple{Vararg{T}},Int} where T, 1) == Tuple{Vararg{T}} where T
+    # occurrences in bounds
+    @test argtype(Tuple{Tuple{T,T},S} where {T,S<:Vector{T}}, 1) === Tuple{Any,Any}
+    @test argtype(Tuple{S,Vector{T}} where {T,S<:Tuple{T,T}}, 1) === Tuple{Any,Any}
+    @test argtype(Tuple{Tuple{S,T},Vector{S}} where {T,S<:T}, 1) === Tuple{Any,Any}
+    @test argtype(Tuple{Tuple{S,S,T},Vector{S}} where {T,S<:T}, 1) === Tuple{Any,Any,Any}
+    # `T` is not diagonal here, but would be in the simplified `Tuple{T,T}`
+    @test argtype(Tuple{Tuple{S,T},Int} where {T,S<:T}, 1) === Tuple{Any,Any}
+    @test argtype(Tuple{Tuple{S,V},Int} where {T,S<:T,V<:T}, 1) === Tuple{Any,Any}
+    @test argtype(Tuple{Tuple{S,T},Int} where {T,S<:Tuple{T}}, 1) === Tuple{Tuple{Any},Any}
+    # and here it is
+    @test argtype(Tuple{P,Int} where {T,P<:Tuple{T,T}}, 1) == Tuple{T,T} where T
+    @test Tuple{Int,Float64,Vector{Real}} <:
+        argtype(Tuple{Tuple{T,T,Vector{S}},Vector{T}} where {T,S>:T}, 1)
+    # `T` is not in the lower bound of `W` itself, and the result must still be right as a parameter
+    @test Tuple{Tuple{Float64,Int,Vector{Int}}} <:
+        Tuple{argtype(Tuple{Tuple{Float64,T,Vector{W}},Vector{T}} where {T,V<:T,W>:V}, 1)}
+    # each part of a `Union` must be right on its own
+    @test argtype(Tuple{Union{Tuple{T,T},Vector{T}},Vector{T}} where T, 1) === Union{Tuple{Any,Any},Vector}
+    @test argtype(Tuple{Union{Tuple{T,T},Nothing},Int} where T, 1) == Union{Tuple{T,T},Nothing} where T
+    # `T` is not diagonal in the signature, but would be if `S` were replaced by its bound alone
+    @test Tuple{Float64,String} <: argtype(Tuple{Tuple{S,T},Vector{S}} where {T,S<:Union{T,Int}}, 1)
+    # `S` is diagonal once `T` is `Any`
+    @test argtype(Tuple{Tuple{Union{T,Vector{S}},T,S,S},Vector{T}} where {T,S}, 1) === Tuple{Any,Any,Any,Any}
+    # variables that have no value
+    @test argtype(Tuple{Tuple{T,T},Vector{T}} where T<:Union{}, 1) <: Tuple{Any,Any}
+    @test argtype(Tuple{Tuple{T,T},Vector{T}} where Int<:T<:String, 1) === Any
 end
 
 # Issue #51927
@@ -8347,6 +9438,22 @@ oc_exct_2() = Base.Experimental.@opaque Tuple{Number}->Number (x) -> '1'
 @test Base.infer_exception_type((Int,)) do x
     oc_exct_2()(x)
 end == TypeError
+# a splat may also have the wrong number of arguments, which is a `MethodError`
+oc_exct_3() = Base.Experimental.@opaque (x::Int) -> x
+@test Base.infer_exception_type((Tuple{Vararg{Int}},)) do xs
+    oc_exct_3()(xs...)
+end == Union{MethodError,TypeError}
+function oc_exct_3_catch(xs)
+    try
+        return oc_exct_3()(xs...)
+    catch e
+        return e isa MethodError ? :MethodError : e isa TypeError ? :TypeError : :other
+    end
+end
+@test oc_exct_3_catch([1]) === 1
+@test oc_exct_3_catch(Int[]) === :MethodError
+@test oc_exct_3_catch([1, 2]) === :MethodError
+@test oc_exct_3_catch(Any["a"]) === :TypeError
 
 # nothrow modeling for `invoke` calls
 f_invoke_nothrow(::Number) = :number
@@ -8419,6 +9526,15 @@ end === Union{}
 @test Base.infer_return_type((Symbol,Any,Any,Any)) do name, lb, ub, x
     TypeVar(name, lb, ub, x)
 end === Union{}
+@test Base.infer_exception_type((Symbol,Any,Any,Any)) do name, lb, ub, x
+    TypeVar(name, lb, ub, x)
+end === MethodError
+# unless somebody added a method that takes them
+struct TypeVarFourArgs end
+Core.TypeVar(::TypeVarFourArgs, a, b, c) = (a, b, c)
+@test Base.infer_return_type((TypeVarFourArgs,Int,Int,Int)) do x, a, b, c
+    TypeVar(x, a, b, c)
+end === Tuple{Int,Int,Int}
 
 @test Base.infer_return_type((Nothing,)) do x
     @atomic x.count += 1
@@ -8493,6 +9609,37 @@ end >: ConcurrencyViolationError
 @test !(Base.infer_exception_type((Int,)) do x
     swapglobal!(@__MODULE__, :swapglobal!_xxx, x, :acquire_release)
 end >: ConcurrencyViolationError)
+
+# the order for failure must not be stronger than the one for success
+module CmpswapGlobalOrder
+    global x::Int = 1
+    replace(::Val{success}, ::Val{failure}) where {success, failure} =
+        replaceglobal!(@__MODULE__, :x, 1, 1, success, failure)
+    once(::Val{success}, ::Val{failure}) where {success, failure} =
+        setglobalonce!(@__MODULE__, :x, 1, success, failure)
+    caught(f, args...) = try
+        f(args...)
+        nothing
+    catch err
+        typeof(err)
+    end
+end
+let orders = (:not_atomic, :unordered, :monotonic, :acquire, :release, :acquire_release, :sequentially_consistent)
+    for success in orders, failure in orders
+        exct = try
+            Base.inferencebarrier(replaceglobal!)(CmpswapGlobalOrder, :x, 1, 1, success, failure)
+            nothing
+        catch err
+            typeof(err)
+        end
+        @test exct in (nothing, ConcurrencyViolationError)
+        args = (Val(success), Val(failure))
+        for f in (CmpswapGlobalOrder.replace, CmpswapGlobalOrder.once)
+            @test (ConcurrencyViolationError <: Base.infer_exception_type(f, typeof(args))) === (exct !== nothing)
+            @test CmpswapGlobalOrder.caught(f, args...) === exct
+        end
+    end
+end
 
 # `replaceglobal!` reads the binding it writes, so it can throw `UndefVarError`
 @test Base.infer_exception_type((Module,)) do m
@@ -8629,6 +9776,11 @@ end === Union{ErrorException, TypeError, UndefVarError}
 @test Base.infer_exception_type((Module, Symbol, Any)) do m, s, b
     isdefinedglobal(m, s, b)
 end === Union{TypeError, UndefVarError}
+
+# arguments that are a field of another argument, or the elements of a vector
+@test Base.infer_exception_type(o -> getglobal(Core, :Int, o.value), (Some{Symbol},)) === ConcurrencyViolationError
+@test Base.infer_return_type(v -> isdefined(Core, :Int, v...), (Vector{Symbol},)) === Bool
+@test Base.infer_return_type(n -> Core.memorynew(Memory{Int}, n.value), (Some{Int},)) === Memory{Int}
 
 # Issue #58257 - Hang in inference during BindingPartition resolution
 module A58257
@@ -8995,6 +10147,15 @@ let code = Compiler.typeinf_ext_toplevel(Any[Core.svec(Any,Tuple{typeof(tt57873)
     #   @ Main REPL[1]:4
 end
 
+# `--compile=all` compiles the generic fallback of each method, also if it has static parameters
+generic_fallback(x) = x
+generic_fallback_sparams(x::Vector{T}) where {T} = T
+for f in (generic_fallback, generic_fallback_sparams)
+    mi = ccall(:jl_get_unspecialized, Any, (Any,), only(methods(f)))::Core.MethodInstance
+    code = Compiler.typeinf_ext_toplevel(Any[mi], [Base.get_world_counter()], false, false)[1]
+    @test any(ci -> ci isa Core.CodeInstance && Compiler.get_ci_mi(ci) === mi, code)
+end
+
 function ss57873(a::Vector{String}, pref)
     ret = String[]
     for j in a
@@ -9351,6 +10512,10 @@ let rt = Base.infer_return_type(NestedTVarSPtype.mk, (Vector, Any))
     @test rt <: (NestedTVarSPtype.ParamStruct{1, 1, Tuple{Colon}, B, Tuple{UnitRange{Int}}} where B<:Tuple{Vector})
 end
 
+# a static parameter can be a value that is not a type, like `:a`, if its bound allows another one that can
+sparam_bounded_by_sparam(::Val{X}, ::Val{S}) where {S, X<:(Union{S, Vector{T}} where T)} = X
+@test Base.infer_return_type(sparam_bounded_by_sparam, (Val, Val)) === Any
+
 # `Compiler.return_type` on an `OpaqueClosure` should model the declared
 # return type stored in the OC type without inspecting the OC source.
 @test Base.infer_return_type() do
@@ -9438,6 +10603,17 @@ issue63351(c, xs) = c ? (1, :a, xs...) : (2, :a, xs...)
     @test issue63351(true, Any[3]) === (1, :a, 3)
 end
 
+# JuliaLang/julia#62057: the trailing `Vararg` of a `PartialStruct` is not a lattice element
+struct Issue62057A; x::Tuple{Vararg{Vector{T} where T<:Real}}; end
+struct Issue62057B; x::Tuple{Vararg{Vector{S} where S<:Real}}; end
+issue62057_merge(c, a, b, n) = first(c ? ((1, a.x...), 2) : ((1, b.x...), n))
+issue62057_return(xs) = (TypeVar(:T), xs...)
+@testset "trailing `Vararg` of a `PartialStruct`" begin
+    @test Base.infer_return_type(issue62057_merge, (Bool, Issue62057A, Issue62057B, Int)) ==
+        Tuple{Int, Vararg{Vector{T} where T<:Real}}
+    @test Base.infer_return_type(issue62057_return, (Vector{Int},)) == Tuple{TypeVar, Vararg{Int}}
+end
+
 # irinterp must visit every reachable block even when block numbers are not in
 # topological order: once constant folding kills the fall-through path into a join
 # block, that block may be reachable only through a jump from a higher-numbered block (#63136)
@@ -9477,6 +10653,37 @@ Base.@assume_effects :terminates_locally @inline function irinterp_two_entry_loo
     return n
 end
 @test Base.infer_return_type(n -> irinterp_two_entry_loop(false, n), (Int,)) === Int
+
+# irinterp must handle the `UpsilonNode`s that store `v` for the `catch` block: with `flag = false`
+# and a constant `x`, `v` is undefined before the `try`, `v = 1` is dead code, and `v = x` stores a
+# constant
+@inline function irinterp_try(flag::Bool, x::Int, y::Int)
+    flag && (v = 0)
+    try
+        div(1, y)
+        flag && (v = 1)
+        v = x
+        div(1, y - 1)
+    catch
+        return @isdefined(v) ? v : -2
+    end
+    return -1
+end
+irinterp_try_caller(y) = irinterp_try(false, 41, y)
+# the same after a loop, for which irinterp needs more than one scan
+Base.@assume_effects :terminates_locally @inline function irinterp_try_loop(flag::Bool, x::Int, y::Int)
+    while y > 2
+        y -= 1
+    end
+    return irinterp_try(flag, x, y)
+end
+irinterp_try_loop_caller(y) = irinterp_try_loop(false, 41, y)
+for f in (irinterp_try_caller, irinterp_try_loop_caller)
+    ir = only(Base.code_ircode(f, (Int,)))[1]
+    @test any(stmt -> isa(stmt, PhiCNode), ir.stmts.stmt) # inlined
+    Compiler.verify_ir(ir)
+    @test map(f, (0, 1, 2)) == (-2, 41, -1)
+end
 
 # irinterp must keep splats precise after the optimizer turns them into `Core.svec` calls
 const SPLAT_SVEC_NAMES = ntuple(i -> Symbol(:a, i), 33)
@@ -9625,5 +10832,74 @@ end
 end
 reassigned_argument_caller(x) = reassigned_argument(x) ? x + 10 : 0
 @test reassigned_argument_caller(3) === 13
+
+# In a recursive cycle, the type of a call can become `Union{}` only after inference went on to the
+# code after it. This code has to be marked as unreachable then, in the same block and in later ones.
+@newinterp UnreachableInterp
+function Compiler.optimize(interp::UnreachableInterp, opt::Compiler.OptimizationState, caller::Compiler.InferenceResult)
+    (; cfg, src, unreachable) = opt
+    reached, worklist = BitSet(), Int[1]
+    while !isempty(worklist)
+        i = pop!(worklist)
+        (i in reached || i in unreachable) && continue
+        push!(reached, i)
+        src.ssavaluetypes[i] === Union{} && !isa(src.code[i], Core.PhiNode) && continue
+        (; stmts, succs) = cfg.blocks[Compiler.block_for_inst(cfg, i)]
+        i < last(stmts) ? push!(worklist, i + 1) : append!(worklist, first(cfg.blocks[bb].stmts) for bb in succs)
+    end
+    @test length(reached) + length(unreachable) == length(src.code)
+    # assignments that can't be reached don't count for the type of a slot
+    opt.linfo.def.name === :cycle_try3 && @test opt.slottypes[4] === Union{} # `y`
+    @invoke Compiler.optimize(interp::Compiler.AbstractInterpreter, opt::Compiler.OptimizationState, caller::Compiler.InferenceResult)
+end
+cycle_noreturn(x, y) = x == y ? (y,) : cycle_noreturn(cycle_noreturn(1, x), x)
+@test last(only(code_typed(cycle_noreturn, (Tuple{Int}, Int); interp=UnreachableInterp()))) === Union{}
+cycle_check(x) = x isa Tuple ? error() : x
+cycle_try1(x, n) = n == 0 ? cycle_check(x) : cycle_try3(x, n)
+cycle_try2(x, n) = cycle_try1(x, n)
+function cycle_try3(x, n)
+    cycle_try1(1, n - 1)
+    y = cycle_try1((x,), n - 1)
+    while true # the end of the loop leads back to its start, but nothing gets there
+        try
+            y += 1
+        catch
+            n == 5 && cycle_try2((x,), n - 1)
+        end
+    end
+end
+@test last(only(code_typed(cycle_try1, (Tuple{Int}, Int); interp=UnreachableInterp()))) === Union{}
+
+# issue #56121: `Tuple(x)` has methods like any other function, and they need not return a `Tuple`
+struct TupleIsNotATuple end
+Base.Tuple(x::TupleIsNotATuple) = x
+call_tuple_constructor(x) = Tuple(x)
+@test Base.infer_return_type(call_tuple_constructor, (Union{TupleIsNotATuple,Int},)) == Union{TupleIsNotATuple,Tuple{Int}}
+@test Base.infer_return_type(call_tuple_constructor, (Any,)) >: TupleIsNotATuple
+@test Base.infer_return_type((Vector{Union{TupleIsNotATuple,Int}},)) do xs
+    Tuple(xs...)
+end >: TupleIsNotATuple
+@test !((() -> Tuple(Core.compilerbarrier(:type, TupleIsNotATuple())::Union{TupleIsNotATuple,Int}) isa Tuple)())
+# the methods in Base are still known to return a `Tuple`
+@test Base.infer_return_type(call_tuple_constructor, (Vector,)) == Tuple
+@test Base.infer_return_type(call_tuple_constructor, (Array{Int},)) == Tuple{Vararg{Int}}
+@test Base.infer_return_type(call_tuple_constructor, (Union{Int,Float64},)) == Union{Tuple{Int},Tuple{Float64}}
+
+# the known type parameters of a constructor call are not lost if another one is unknown
+struct Issue50965{T,B,S}
+    b::B
+    s::S
+    Issue50965{T,B}(b::B, s::S) where {T,B,S} = new{T,B,S}(b, s)
+end
+make50965(r) = (b = r[]; Issue50965{Float64,typeof(b)}(b, 1))
+@test Base.infer_return_type(make50965, (Ref{Any},)) == Issue50965{Float64,B,Int} where {B}
+@test make50965(Ref{Any}("a")) === Issue50965{Float64,String}("a", 1)
+@eval struct Issue48325{N,B,P}
+    x::B
+    y::P
+    Issue48325{N,B,P}(x::B, y::P) where {N,B,P} = $(Expr(:new, :(Issue48325{N,B,P}), :x, :y))
+end
+@test only(Base.code_typed_by_type(Tuple{Type{Issue48325{1,Float64,Tuple{T}}} where T<:Union{Float64,Tuple{Float64}},
+                                         Float64, Tuple{Float64}}))[2] <: Issue48325{1,Float64}
 
 end # module inference

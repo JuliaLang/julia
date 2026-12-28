@@ -473,7 +473,7 @@ public:
     }
     jl_value_t *get(jl_value_t *val)
     {
-        return jl_idset_get(list, keyset, val);
+        return jl_idset_get_interchangeable(list, keyset, val);
     }
 };
 }
@@ -514,7 +514,7 @@ static void aot_optimize_roots(jl_codegen_output_t &out, egal_set &method_roots,
                 if (mval)
                     return mval;
             }
-            return jl_as_global_root(val, 1);
+            return jl_literal_as_global_root(val);
         };
         jl_value_t *mval = get_global_root();
         if (mval != val) {
@@ -875,7 +875,8 @@ static void aot_link_output(jl_codegen_output_t &out) JL_CANSAFEPOINT
             !(jl_atomic_load_relaxed(&ci->flags) & JL_CI_FLAGS_FROM_IMAGE))
             ci = jl_get_ci_equiv_range(ci);
         jl_codeinst_funcs_t<Value *> funcs;
-        if (it != out.ci_funcs.end()) {
+        // A constant has no code, so an opaque closure that returns one calls `jl_invoke_oc`.
+        if (it != out.ci_funcs.end() && it->second.invoke_api != JL_INVOKE_CONST) {
             funcs = {it->second.invoke_api, it->second.invoke, it->second.specptr};
         }
         else if (out.external_linkage && api == JL_INVOKE_SPECSIG &&
@@ -890,10 +891,18 @@ static void aot_link_output(jl_codegen_output_t &out) JL_CANSAFEPOINT
         }
 
         if (funcs.invoke_api != api) {
-            assert(api == JL_INVOKE_SPECSIG); // Only possibility right now
-            Function *f = emit_specsig_to_fptr1(out, ci, funcs.specptr);
-            funcs.invoke_api = JL_INVOKE_SPECSIG;
-            funcs.specptr = f;
+            if (api == JL_INVOKE_ARGS) {
+                // An opaque closure is created with both entry points of its code.
+                assert(funcs.invoke_api == JL_INVOKE_SPECSIG && funcs.invoke);
+                funcs.invoke_api = JL_INVOKE_ARGS;
+                funcs.specptr = funcs.invoke;
+            }
+            else {
+                assert(api == JL_INVOKE_SPECSIG);
+                Function *f = emit_specsig_to_fptr1(out, ci, funcs.specptr);
+                funcs.invoke_api = JL_INVOKE_SPECSIG;
+                funcs.specptr = f;
+            }
         }
 
         target.decl->replaceAllUsesWith(funcs.specptr);
@@ -1633,6 +1642,7 @@ struct ShardTimers {
 namespace {
 struct AOTOutputs {
     SmallVector<char, 0> unopt, opt, obj, asm_;
+    bool has_errors = false; // LLVM reported errors, so the output is wrong
 };
 }  // anonymous namespace
 
@@ -1794,6 +1804,7 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimer
         timers.asm_.stopTimer();
     }
 
+    out.has_errors = hasLLVMErrors(M.getContext());
     return out;
 }
 
@@ -1962,16 +1973,20 @@ static void construct_vars(Module &M, Partition &partition, StringRef suffix) {
     gidxs_var->setDSOLocal(true);
 }
 
+// Returns false, without calling `cb`, if the thread could not be created.
 template<typename CB>
-static inline void schedule_uv_thread(uv_thread_t *worker, CB &&cb)
+static inline bool schedule_uv_thread(uv_thread_t *worker, CB &&cb)
 {
     auto func = new CB(std::move(cb));
     // Use libuv thread to avoid issues with stack sizes
-    uv_thread_create(worker, [] (void *arg) {
+    int err = uv_thread_create(worker, [] (void *arg) {
         auto func = static_cast<CB*>(arg);
         (*func)();
         delete func;
     }, func);
+    if (err)
+        delete func;
+    return err == 0;
 }
 
 // Entrypoint to optionally-multithreaded image compilation. This handles global coordination of the threading,
@@ -2085,9 +2100,61 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
         unsigned live_threads = 0;
         std::vector<uv_thread_t> worker_threads(threads);
         unsigned spawned = 0;
+        bool create_failed = false;
+        auto compile_partitions = [&]() {
+            while (true) {
+                unsigned i = next_partition.fetch_add(1, std::memory_order_relaxed);
+                if (i >= threads)
+                    break;
+                LLVMContext ctx;
+                ctx.setDiscardValueNames(true);
+                // Lazily deserialize the entire module
+                timers[i].deserialize.startTimer();
+                auto EM = getLazyBitcodeModule(MemoryBufferRef(StringRef(serialized.data(), serialized.size()), "Optimized"), ctx);
+                // Make sure this also fails with only julia, but not LLVM assertions enabled,
+                // otherwise, the first error we hit is the LLVM module verification failure,
+                // which will look very confusing, because the module was partially deserialized.
+                bool deser_succeeded = (bool)EM;
+                auto M = cantFail(std::move(EM), "Error loading module");
+                assert(deser_succeeded); (void)deser_succeeded;
+                timers[i].deserialize.stopTimer();
+
+                timers[i].materialize.startTimer();
+                materializePreserved(*M, partitions[i]);
+                timers[i].materialize.stopTimer();
+
+                timers[i].construct.startTimer();
+                std::string suffix = "_" + std::to_string(i);
+                construct_vars(*M, partitions[i], suffix);
+                M->setModuleFlag(Module::Error, "julia.mv.suffix", MDString::get(M->getContext(), suffix));
+                // The DICompileUnit file is not used for anything, but ld64 requires it be a unique string per object file
+                // or it may skip emitting debug info for that file. Here set it to ./julia#N
+                DIFile *topfile = DIFile::get(M->getContext(), "julia#" + std::to_string(i), ".");
+                if (M->getNamedMetadata("llvm.dbg.cu"))
+                    for (auto CU: M->getNamedMetadata("llvm.dbg.cu")->operands())
+                        CU->replaceOperandWith(0, topfile);
+                timers[i].construct.stopTimer();
+
+                outputs[i] = add_output_impl(*M, TM, timers[i], unopt_out, opt_out, obj_out, asm_out);
+            }
+        };
+        // For a worker that is out of work or could not be created.
+        auto retire_worker = [&]() {
+            if (jobserver) {
+                // Return the surplus token so siblings can scale into it. The
+                // baseline token covers one thread, so keep held_tokens at
+                // live_threads - 1.
+                std::lock_guard<std::mutex> lock(pool_mutex);
+                live_threads--;
+                if (held_tokens > 0 && held_tokens >= live_threads) {
+                    held_tokens--;
+                    jobserver->release(1);
+                }
+            }
+        };
         auto spawn_worker = [&]() {
-            unsigned t = spawned++;
-            schedule_uv_thread(&worker_threads[t], [&, t]() {
+            unsigned t = spawned;
+            bool created = schedule_uv_thread(&worker_threads[t], [&, t]() {
                 // Initialize time trace profiler for this thread if enabled
                 if (jl_is_timing_trace)
                     timeTraceProfilerInitialize(jl_timing_trace_granularity, ("aot_thread_" + std::to_string(t)).c_str());
@@ -2095,56 +2162,19 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
                 std::string tracy_thread_name = "AOT thread " + std::to_string(t);
                 TracyCSetThreadName(tracy_thread_name.c_str());
 #endif
-                while (true) {
-                    unsigned i = next_partition.fetch_add(1, std::memory_order_relaxed);
-                    if (i >= threads)
-                        break;
-                    LLVMContext ctx;
-                    ctx.setDiscardValueNames(true);
-                    // Lazily deserialize the entire module
-                    timers[i].deserialize.startTimer();
-                    auto EM = getLazyBitcodeModule(MemoryBufferRef(StringRef(serialized.data(), serialized.size()), "Optimized"), ctx);
-                    // Make sure this also fails with only julia, but not LLVM assertions enabled,
-                    // otherwise, the first error we hit is the LLVM module verification failure,
-                    // which will look very confusing, because the module was partially deserialized.
-                    bool deser_succeeded = (bool)EM;
-                    auto M = cantFail(std::move(EM), "Error loading module");
-                    assert(deser_succeeded); (void)deser_succeeded;
-                    timers[i].deserialize.stopTimer();
-
-                    timers[i].materialize.startTimer();
-                    materializePreserved(*M, partitions[i]);
-                    timers[i].materialize.stopTimer();
-
-                    timers[i].construct.startTimer();
-                    std::string suffix = "_" + std::to_string(i);
-                    construct_vars(*M, partitions[i], suffix);
-                    M->setModuleFlag(Module::Error, "julia.mv.suffix", MDString::get(M->getContext(), suffix));
-                    // The DICompileUnit file is not used for anything, but ld64 requires it be a unique string per object file
-                    // or it may skip emitting debug info for that file. Here set it to ./julia#N
-                    DIFile *topfile = DIFile::get(M->getContext(), "julia#" + std::to_string(i), ".");
-                    if (M->getNamedMetadata("llvm.dbg.cu"))
-                        for (auto CU: M->getNamedMetadata("llvm.dbg.cu")->operands())
-                            CU->replaceOperandWith(0, topfile);
-                    timers[i].construct.stopTimer();
-
-                    outputs[i] = add_output_impl(*M, TM, timers[i], unopt_out, opt_out, obj_out, asm_out);
-                }
+                compile_partitions();
                 // Merge this thread's time trace into the main thread
                 if (jl_is_timing_trace)
                     timeTraceProfilerFinishThread();
-                if (jobserver) {
-                    // Out of work: return the surplus token so siblings can scale
-                    // into it. The baseline token covers one thread, so keep
-                    // held_tokens at live_threads - 1.
-                    std::lock_guard<std::mutex> lock(pool_mutex);
-                    live_threads--;
-                    if (held_tokens > 0 && held_tokens >= live_threads) {
-                        held_tokens--;
-                        jobserver->release(1);
-                    }
-                }
+                retire_worker();
             });
+            if (created) {
+                spawned++;
+            }
+            else {
+                create_failed = true;
+                retire_worker();
+            }
         };
 
         unsigned initial_pool = workers;
@@ -2155,12 +2185,12 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
             initial_pool = 1 + held_tokens;
         }
         live_threads = initial_pool;
-        while (spawned < initial_pool)
+        for (unsigned k = 0; k < initial_pool; k++)
             spawn_worker();
 
         // Elastic scale-up: while unclaimed partitions remain, grow the pool
         // as sibling precompile workers return tokens to the budget.
-        while (jobserver && spawned < workers) {
+        while (jobserver && !create_failed && spawned < workers) {
             unsigned claimed = next_partition.load(std::memory_order_relaxed);
             if (claimed >= threads)
                 break;
@@ -2179,6 +2209,11 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
                 uv_sleep(100);
             }
         }
+
+        // One worker is enough to compile all partitions. If none could be created
+        // (e.g. at a limit on threads or memory), do it on this thread.
+        if (spawned == 0)
+            compile_partitions();
 
         // Wait for all of the worker threads to finish
         for (unsigned t = 0; t < spawned; t++)
@@ -2267,7 +2302,8 @@ static unsigned compute_image_shard_count(const ModuleInfo &info, unsigned worke
 
 jl_emission_params_t default_emission_params = { 1 };
 
-static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fname,
+// Returns false, and writes no files, if LLVM reported errors.
+static bool jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fname,
                            const char *unopt_bc_fname, const char *obj_fname,
                            const char *asm_fname, ios_t *z, uint32_t checksum,
                            const char *unpack_func, jl_emission_params_t *params,
@@ -2276,6 +2312,8 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
     // `data` is deleted when the text outputs finish compiling, well before
     // the metadata module is built, so take what the coverage table needs now.
     auto coverage_entries = std::move(data->jl_coverage_entries);
+    // Its context also records errors from before this, such as from linking `llvmcall` modules.
+    bool has_errors = hasLLVMErrors(dataM.getContext());
 
     // We don't want to use MCJIT's target machine because
     // it uses the large code model and we may potentially
@@ -2624,6 +2662,12 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
         metadata_outputs = compile(metadataM, "data", 1, 1, nullptr, [](Module &) {});
     }
 
+    for (auto *outputs : {&sysimg_outputs, &data_outputs, &metadata_outputs})
+        for (auto &out : *outputs)
+            has_errors |= out.has_errors;
+    if (has_errors)
+        return false;
+
     {
         JL_TIMING(NATIVE_AOT, NATIVE_Write);
 
@@ -2653,6 +2697,7 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
         WRITE_ARCHIVE(asm_fname, asm_, "", ".s");
 #undef WRITE_ARCHIVE
     }
+    return true;
 }
 
 // takes the running content that has collected in the shadow module and dump it to disk
@@ -2677,16 +2722,19 @@ jl_dump_native_impl(void *native_code, const char *bc_fname, const char *unopt_b
 
     // We can destroy the LLVM context earlier if we own ThreadSafeModule and
     // ThreadSafeContext.
+    bool success;
     if (data->TSM_ref == &data->TSM) {
-        jl_dump_native_locked(data, bc_fname, unopt_bc_fname, obj_fname, asm_fname, z,
-                              checksum, unpack_func, params, *data->TSM.getModuleUnlocked());
+        success = jl_dump_native_locked(data, bc_fname, unopt_bc_fname, obj_fname, asm_fname, z,
+                                        checksum, unpack_func, params, *data->TSM.getModuleUnlocked());
     }
     else {
-        data->TSM_ref->withModuleDo([&](Module &dataM) {
-            jl_dump_native_locked(data, bc_fname, unopt_bc_fname, obj_fname, asm_fname, z,
-                                  checksum, unpack_func, params, dataM);
+        success = data->TSM_ref->withModuleDo([&](Module &dataM) {
+            return jl_dump_native_locked(data, bc_fname, unopt_bc_fname, obj_fname, asm_fname, z,
+                                         checksum, unpack_func, params, dataM);
         });
     }
+    if (!success)
+        jl_error("LLVM reported errors while generating native code");
 }
 
 
@@ -2755,10 +2803,6 @@ void jl_get_llvmf_defn_impl(jl_llvmf_dump_t *dump, jl_method_instance_t *mi, jl_
         jl_codegen_output_t output{*mod};
         Function *F = nullptr;
         {
-            uint64_t compiler_start_time = 0;
-            uint8_t measure_compile_time_enabled = jl_atomic_load_relaxed(&jl_measure_compile_time_enabled);
-            if (measure_compile_time_enabled)
-                compiler_start_time = jl_hrtime();
             output.params = &params;
             output.imaging_mode = jl_options.image_codegen;
             output.temporary_roots = jl_alloc_array_1d(jl_array_any_type, 0);
@@ -2830,10 +2874,6 @@ void jl_get_llvmf_defn_impl(jl_llvmf_dump_t *dump, jl_method_instance_t *mi, jl_
                     fname = &decl_names.invoke;
                 F = output.get_module().getFunction(*fname);
                 assert(F);
-            }
-            if (measure_compile_time_enabled) {
-                auto end = jl_hrtime();
-                jl_atomic_fetch_add_relaxed(&jl_cumulative_compile_time, end - compiler_start_time);
             }
         }
         if (F) {

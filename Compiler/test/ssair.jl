@@ -92,6 +92,14 @@ Base.Experimental.@compiler_options compile=min
 include("interpreter_exec.jl")
 end
 
+# Test that a long row of dead blocks does not overflow the stack
+let code = Any[GotoIfNot(true, 3), (ReturnNode(i) for i in 1:100_000)...]
+    ir = make_ircode(code; verify=false)
+    ir = Compiler.compact!(ir, true)
+    @test Compiler.verify_ir(ir) === nothing
+    @test length(ir.cfg.blocks) == 3
+end
+
 # PR #32145
 # Make sure IncrementalCompact can handle blocks with predecessors of index 0
 # while removing blocks with no predecessors.
@@ -124,6 +132,40 @@ let code = Any[
     @test Compiler.verify_ir(ir) === nothing
 end
 
+# Test that killing a long chain of blocks doesn't overflow the stack
+let
+    # Only block n+1 leads to the chain from block 2 to block n
+    dead_chain(n) = make_ircode(Any[
+        GotoNode(n + 1), (GotoNode(i + 1) for i in 2:n)..., GotoIfNot(true, 2), ReturnNode(0)]; verify=false)
+    is_killed(ir, n) = ir.cfg.blocks[n + 1].preds == [1] &&
+        all(bb -> isempty(bb.preds) && isempty(bb.succs), ir.cfg.blocks[2:n])
+    ir = dead_chain(100_000)
+    Compiler.kill_edge!(ir, 100_001, 2)
+    @test is_killed(ir, 100_000)
+    ir = Compiler.compact!(dead_chain(50_000), true)
+    @test Compiler.verify_ir(ir) === nothing
+    @test is_killed(ir, 50_000)
+end
+
+# Test that a dead loop is removed if it leads to a block that isn't dead
+let code = Any[
+        # Block 1
+        GotoIfNot(true, 3),
+        # Block 2
+        GotoNode(4),
+        # Block 3
+        GotoIfNot(Argument(1), 6),
+        # Block 4
+        PhiNode(Int32[2, 3], Any[1, 2]),
+        ReturnNode(SSAValue(4)),
+        # Block 5
+        GotoNode(3),
+    ]
+    ir = Compiler.compact!(make_ircode(code; slottypes=Any[Any]), true)
+    @test Compiler.verify_ir(ir) === nothing
+    @test Any[phi.edges => phi.values for phi in ir.stmts.stmt if phi isa PhiNode] == Any[Int32[2] => Any[1]]
+end
+
 # Issue #32579 - Optimizer bug involving type constraints
 function f32579(x::Int, b::Bool)
     if b
@@ -143,6 +185,43 @@ function f32579(x::Int, b::Bool)
 end
 @test f32579(0, true) === true
 @test f32579(0, false) === false
+
+# Test that DCE keeps the `unreachable` that marks the end of a dead block, whatever the statement was
+# that it replaced
+ends_in_terminator(ir::Compiler.IRCode) = all(ir.cfg.blocks) do bb
+    !isempty(bb.succs) || isa(ir[SSAValue(last(bb.stmts))][:stmt], ReturnNode)
+end
+let code = Any[
+        # Block 1
+        GotoNode(3),
+        # Block 2 (falls through, and is compacted before the branch to it is folded)
+        Expr(:call, tuple),
+        # Block 3
+        GotoIfNot(true, 2),
+        # Block 4
+        ReturnNode(1),
+    ]
+    # Block 3 dominates block 2, so the input is not in dominance order
+    ir = make_ircode(code; verify=false)
+    ir[SSAValue(2)][:flag] = Compiler.IR_FLAGS_REMOVABLE
+    ir = Compiler.compact!(ir, true)
+    @test ends_in_terminator(ir)
+end
+# Here constant propagation finds that the division throws. The control flow graph of a cached
+# function is computed from its statements again. Without the `unreachable`, the branch that throws
+# would lead to the multiplication, where `3x` is not defined
+throws_in_branch(c, k, x) = 2 * (c > 0 ? 3x : div(1, k) + x)
+calls_throws_in_branch(c, x) = throws_in_branch(c, 0, x)
+let ir = only(Base.code_ircode((c, x) -> calls_throws_in_branch(c, x) + 1, (Int, Int)))[1]
+    @test Compiler.verify_ir(ir) === nothing
+end
+
+# The same if the statement that throws is the last one of a block that falls through
+throws_at_block_end(c, k, x) = 2 * (c > 0 ? 3x : div(1, k))
+calls_throws_at_block_end(c, x) = throws_at_block_end(c, 0, x)
+let ir = only(Base.code_ircode(calls_throws_at_block_end, (Int, Int)))[1]
+    @test ends_in_terminator(ir)
+end
 
 # Test for bug caused by renaming blocks improperly, related to PR #32145
 let code = Any[
@@ -254,6 +333,8 @@ let cases = Pair{String,Compiler.IRCode}[
             modified(ir -> (ir.cfg.index[1] = 3)),
         "First statement of BB 2 (3) does not match end of previous (1)" =>
             modified(ir -> (set_bb_stmts!(ir, 2, 3, 3); ir.cfg.index[2] = 4)),
+        "Block 2 comes before its immediate dominator 3" =>
+            make_ircode(Any[GotoNode(3), ReturnNode(1), GotoNode(2)]; verify=false),
         "Block 2 ends in return or unreachable, but has successors" =>
             modified(ir -> (push!(ir.cfg.blocks[2].succs, 3); push!(ir.cfg.blocks[3].preds, 2))),
         "does not match GotoNode terminator (3)" =>
@@ -463,6 +544,58 @@ let code = Any[
     @test Compiler.verify_ir(ir) === nothing
 end
 
+# The first block can be the header of a loop. Then its φ-nodes have an edge from the function
+# entry (0), which has to stay.
+let src = make_codeinfo(Any[
+        PhiNode(Int32[0, 2], Any[1, 2]),
+        GotoIfNot(Argument(2), 1),
+        ReturnNode(SSAValue(1)),
+    ]; ssavaluetypes=Any[Int, Any, Any], slottypes=Any[Tuple{}, Bool])
+    @test occursin("φ (#0 => 1, #1 => 2)", sprint(Compiler.IRShow.show_ir, src))
+    for pass in (ir -> Compiler.compact!(ir, true), Compiler.cfg_simplify!)
+        ir = pass(Compiler.inflate_ir(src, src.slottypes))
+        Compiler.verify_ir(ir)
+        @test Core.OpaqueClosure(ir)(true) === 1
+    end
+end
+# If the loop never repeats, only that edge is left. The inliner must not put such a φ-node into
+# the middle of a block, also if a constant comes before it, as after semi-concrete evaluation.
+let ir = make_ircode(Any[7, PhiNode(Int32[0], Any[false]), ReturnNode(SSAValue(2))])
+    @test Compiler.needs_split_before(ir)
+end
+function gen_entry_phi(world::UInt, source, _, _)
+    x = SlotNumber(3)
+    ci = make_codeinfo(Any[
+        Expr(:isdefined, x),
+        Expr(:call, GlobalRef(@__MODULE__, :entry_phi_use), SSAValue(1)),
+        Expr(:(=), x, 1),
+        # only SROA finds out that this doesn't go back to the start
+        Expr(:new, Base.RefValue{Bool}, true),
+        Expr(:call, getfield, SSAValue(4), 1),
+        GotoIfNot(SSAValue(5), 1),
+        ReturnNode(nothing),
+    ]; slottypes=Any[Any, Any, Any])
+    ci.slotnames = Symbol[:var"#self#", :arg, :x]
+    ci.nargs = 2
+    ci.isva = false
+    return ci
+end
+@eval function entry_phi(arg)
+    $(Expr(:meta, :generated, gen_entry_phi))
+    $(Expr(:meta, :generated_only))
+    #= no body =#
+end
+Base.@assume_effects :nothrow :notaskstate @noinline entry_phi_use(x) = (Base.donotdelete(x); nothing)
+entry_phi_call(c::Bool) = (entry_phi_use(c ? 1 : 2); entry_phi(3))
+entry_phi_finalizer(c::Bool) = (entry_phi_use(c ? 1 : 2); finalizer(entry_phi, Ref(3)); nothing)
+let ir = only(Base.code_ircode(entry_phi_call, (Bool,)))[1]
+    @test !any(isinvoke(:entry_phi), ir.stmts.stmt)
+    @test Compiler.verify_ir(ir) === nothing
+end
+let ir = only(Base.code_ircode(entry_phi_finalizer, (Bool,)))[1]
+    @test Compiler.verify_ir(ir) === nothing
+end
+
 # issue #37919
 let ci = only(code_lowered(()->@isdefined(_not_def_37919_), ()))
     ir = Compiler.inflate_ir(ci)
@@ -540,6 +673,17 @@ let code = Any[
     oc = Core.OpaqueClosure(ir)
     @test oc(false, 1, 1) == 2
     @test_throws "potential throw" oc(true, 1, 1)
+
+    let buf = IOBuffer()
+        oc = Core.OpaqueClosure(ir; slotnames=Symbol[:ocfunc, :x, :y, :z])
+        try
+            oc(true, 1, 1)
+        catch
+            Base.show_backtrace(buf, catch_backtrace())
+        end
+        s = String(take!(buf))
+        @test occursin("(x::Bool, y::$Int, z::$Int)", s)
+    end
 end
 
 # Test dynamic update of domtree with edge insertions and deletions in the
@@ -852,6 +996,52 @@ let ir = Base.code_ircode((Int,Int); optimize_until="CC: INLINING") do a, b
     @test call2.args[2] === SSAValue(invoke_idx+1)
 end
 
+# The order of inserted nodes, also after a call that throws, if the block after it is dead or there is none
+let call(x) = Expr(:call, throw, x)
+    code = Any[
+        # block 1
+        #= %1: =# GotoIfNot(Argument(2), 4)
+        # block 2
+        #= %2: =# call(:stmt2)
+        # block 3 (dead)
+        #= %3: =# GotoNode(3)
+        # block 4
+        #= %4: =# call(:stmt4)
+        #= %5: =# call(:stmt5)
+    ]
+    ir = make_ircode(code; ssavaluetypes=Any[Any, Union{}, Any, Any, Union{}], slottypes=Any[Any,Bool], verify=false)
+    Compiler.kill_edge!(ir, 2, 3)
+    insert(target, x, pos, attach_after) = insert_node!(target, SSAValue(pos), NewInstruction(call(x), Union{}), attach_after)
+    insert(ir, 1, 5, false)
+    compact = Compiler.IncrementalCompact(ir, #=allow_cfg_transforms=#true)
+    foreach(x -> insert(compact, x, 2, true), 2:5)
+    insert(compact, 6, 2, false)
+    insert(compact, 7, 4, true)
+    insert(compact, 8, 5, true)
+    insert(compact, 9, 5, false)
+    block2 = map(call, [6, :stmt2, 2, 3, 4, 5])
+    block4 = map(call, [:stmt4, 7, 1, 9, :stmt5, 8])
+    peeked = Any[]
+    foreach(stmt -> push!(peeked, stmt), Compiler.CompactPeekIterator(compact, 2, 5))
+    @test peeked == Any[block2; GotoNode(3); block4[1:5]]
+    foreach(identity, compact)
+    ir = Compiler.finish(compact)
+    @test [ir.stmts.stmt[bb.stmts] for bb in ir.cfg.blocks[2:end]] == [block2, block4]
+end
+
+# Insert a node after a pending node that is already placed, dropped with a dead block, or renamed to a constant
+for (cond, at, typ, printed) in ((true, 3, Nothing, [2, 3, 1]), (false, 3, Nothing, []), (true, 4, Core.Const(nothing), [2, 3, 1]))
+    call(x) = Expr(:call, print, x)
+    ir = make_ircode(Any[GotoIfNot(cond, 3), call(1), ReturnNode(nothing)])
+    compact = Compiler.IncrementalCompact(ir, #=allow_cfg_transforms=#true)
+    pending = insert_node!(compact, SSAValue(2), NewInstruction(call(2), typ)) # %4
+    for ((old, _), _) in compact
+        old == at && insert_node!(compact, pending, NewInstruction(call(3), Nothing), #=attach_after=#true)
+    end
+    ir = Compiler.compact!(Compiler.finish(compact))
+    @test filter(iscall((ir, print)), ir.stmts.stmt) == map(call, printed)
+end
+
 # Issue #50379 - insert_node!(::IncrementalCompact, ...) at end of basic block
 let code = Any[
         # block 1
@@ -910,6 +1100,20 @@ let code = Any[
     @test fully_eliminated(ir)
 end
 
+# A φ-node that uses a node attached after it
+let ir = make_ircode(Any[
+        nothing,
+        PhiNode(Int32[1, 2], Any[0, 0]),
+        GotoIfNot(Argument(1), 2),
+        ReturnNode(SSAValue(2)),
+    ])
+    call = Expr(:call, +, SSAValue(2), 1)
+    ir[SSAValue(2)][:stmt].values[2] =
+        insert_node!(ir, SSAValue(2), NewInstruction(call, Int), #=attach_after=#true)
+    ir = Compiler.compact!(ir)
+    @test ir.stmts.stmt[2:3] == [PhiNode(Int32[1, 2], Any[0, SSAValue(3)]), call]
+end
+
 # insert_node! with new instruction with flag computed
 let ir = Base.code_ircode((Int,Int); optimize_until="CC: INLINING") do a, b
         a^b
@@ -956,6 +1160,65 @@ let ir = Base.code_ircode((Int,Int); optimize_until="CC: INLINING") do a, b
     end
 end
 
+# Compaction drops the values of a `PhiCNode` that come from dead blocks, here from block 2. An inserted
+# `UpsilonNode` is in the block that it was inserted into.
+let ir = make_ircode(Any[
+        # block 1
+        GotoNode(4),
+        # block 2
+        nothing,
+        ReturnNode(1),
+        # block 3
+        EnterNode(7),
+        # block 4
+        UpsilonNode(1),
+        Expr(:leave, SSAValue(4)),
+        # block 5
+        PhiCNode(Any[SSAValue(5)]),
+        ReturnNode(SSAValue(7)),
+    ])
+    values = ir[SSAValue(7)][:stmt].values
+    upsilon(i) = NewInstruction(UpsilonNode(i), Any)
+    push!(values, insert_node!(ir, SSAValue(6), upsilon(2)))
+    compact = Compiler.IncrementalCompact(ir, #=allow_cfg_transforms=#true)
+    push!(values, insert_node!(compact, SSAValue(3), upsilon(3)))
+    stored = []
+    for ((_, idx), stmt) in compact
+        if stmt === UpsilonNode(1)
+            # `idx` is 3, the old number of a statement in block 2
+            insert_node!(compact, SSAValue(7), NewInstruction(PhiCNode(Any[SSAValue(idx)]), Any))
+        elseif isa(stmt, PhiCNode)
+            push!(stored, [compact[value][:stmt].val for value in stmt.values])
+        end
+    end
+    @test stored == [[1], [1, 2]]
+end
+
+# The order of the statements in a block, while it is compacted
+let call(i) = Expr(:call, identity, i), inst(i) = NewInstruction(call(i), Any)
+    ir = make_ircode(Any[call(1), call(7), ReturnNode(nothing)])
+    node3, _, node5 = [insert_node!(ir, SSAValue(2), inst(i)) for i in 3:5]
+    compact = Compiler.IncrementalCompact(ir)
+    for (_, stmt) in compact
+        stmt == call(4) && break # now 1, 3 and 4 are %1, %2 and %3
+    end
+    old(i) = Compiler.OldSSAValue(i)
+    order = Any[
+        SSAValue(1),
+        insert_node!(compact, SSAValue(1), inst(2), #=attach_after=#true),
+        old(node3.id),
+        SSAValue(3),
+        old(node5.id),
+        insert_node!(compact, old(2), inst(6)),
+        old(2),
+        insert_node!(compact, old(2), inst(8), #=attach_after=#true),
+        old(3),
+    ]
+    domtree = Compiler.construct_domtree(ir)
+    @test [Compiler.dominates_ssa(compact, domtree, x, y) for x in order, y in order] ==
+        [i < j for i in 1:9, j in 1:9]
+end
+
 @testset "GotoIfNot folding" begin
     # After IRCode conversion, following the targets of a GotoIfNot should never lead to
     # statically unreachable code.
@@ -985,6 +1248,33 @@ end
                 @test !(isa(ircode.stmts[expr.dest][:stmt], Core.Const) && (unopt.ssavaluetypes[expr.dest] === Union{}))
             end
         end
+    end
+end
+
+# Constants of the types that the optimizer uses as markers in the IR
+struct MarkerBox
+    x::Any
+end
+const marker_boxes = map(MarkerBox, (Compiler.OldSSAValue(1), NewSSAValue(1), NewSSAValue(-1),
+    Compiler.Refined(1), Compiler.OOB_TOKEN, Compiler.UNDEF_TOKEN, Compiler.SKIP_TOKEN))
+folded_marker(::Val{i}, x) where i = (s = string(x); (s, Ref{Any}(marker_boxes[i].x)))
+@inline marker_or_arg(::Val{i}, b, s) where i = (t = b ? marker_boxes[i] : MarkerBox(s); t.x)
+lifted_marker(v::Val, b, x) = marker_or_arg(v, b, string(x))
+function optimized_closure(@nospecialize(f), @nospecialize(tt))
+    ir = only(Base.code_ircode(f, tt))[1]
+    ir.argtypes[1] = Tuple{}
+    return Core.OpaqueClosure(ir)
+end
+@testset "constant $(marker_boxes[i].x)" for i in eachindex(marker_boxes)
+    marker = marker_boxes[i].x
+    let oc = optimized_closure(folded_marker, (Val{i}, Int))
+        s, ref = oc(Val(i), 10)
+        @test s == "10"
+        @test ref[] === marker
+    end
+    let oc = optimized_closure(lifted_marker, (Val{i}, Bool, Int))
+        @test oc(Val(i), true, 10) === marker
+        @test oc(Val(i), false, 10) == "10"
     end
 end
 
@@ -1085,6 +1375,56 @@ end
 @test_throws UndefVarError undef_phicnode55388(true, true, true)
 @test undef_phicnode55388(false, false, false) === nothing
 
+# Compaction also deletes unused φ, φᶜ and ϒ nodes if they have no defined value (#53640)
+let code = Any[
+        # block 1
+        Expr(:call, :opaque),
+        GotoIfNot(SSAValue(1), 4),
+        # block 2
+        nothing,
+        # block 3
+        PhiNode(Int32[2, 3], Vector{Any}(undef, 2)),
+        ReturnNode(nothing),
+    ]
+    ir = make_ircode(code; ssavaluetypes=Any[Any, Any, Nothing, Union{}, Any])
+    ir[SSAValue(4)][:flag] |= Compiler.IR_FLAGS_REMOVABLE
+    ir = Compiler.compact!(ir)
+    Compiler.verify_ir(ir)
+    @test !any(@nospecialize(x) -> isa(x, PhiNode), ir.stmts.stmt)
+end
+function undef_unused_phi53640(stop, x)
+    while true
+        local y
+        try
+            maythrow55388(x)
+        catch
+            maythrow55388(x)
+        end
+        stop && return y
+    end
+end
+function undef_unused_upsilon53640(x)
+    local y
+    try
+        maythrow55388(x)
+        y = 1
+        maythrow55388(x)
+    catch
+        return @isdefined(y) && y === nothing
+    end
+    return true
+end
+for (f, argt) in ((undef_unused_phi53640, (Bool, Union{Nothing,Int})),
+                  (undef_unused_upsilon53640, (Union{Nothing,Int},)))
+    ir = first(only(Base.code_ircode(f, argt)))
+    @test any(@nospecialize(x) -> isa(x, UpsilonNode), ir.stmts.stmt)
+    @test !any(ir.stmts) do inst
+        isa(inst[:stmt], Union{PhiNode,PhiCNode,UpsilonNode}) && inst[:type] === Union{}
+    end
+end
+@test_throws UndefVarError undef_unused_phi53640(true, 1)
+@test !undef_unused_upsilon53640(nothing)
+
 # a loop at the start of a catch block, so the catch block is also the loop header
 function catch_loop_header(r)
     x = 0
@@ -1120,6 +1460,36 @@ end
 @test catch_loop_header_undef(2) == 2
 @test_throws UndefVarError catch_loop_header_undef(0)
 
+# A `@with` whose body can't throw has an `enter` without a catch block (`catch_dest == 0`),
+# so there is nothing to pass values to
+const nothrow_scope = Base.ScopedValues.ScopedValue(0)
+function nothrow_scope_after_loop(x, r)
+    while r[]
+        try
+            r[] && return x
+        finally
+            r[]
+        end
+        break
+    end
+    Base.ScopedValues.@with nothrow_scope => 1 begin end
+    return nothing
+end
+let ir = first(only(Base.code_ircode(nothrow_scope_after_loop, (Float64, Base.RefValue{Bool}))))
+    @test any(stmt -> isa(stmt, Core.EnterNode) && stmt.catch_dest == 0, ir.stmts.stmt)
+    @test Compiler.verify_ir(ir) === nothing
+end
+# an enclosing `try` still gets the values assigned in such a `@with`
+function nothrow_scope_in_try(x)
+    try
+        Base.ScopedValues.@with nothrow_scope => 1 (x = 2)
+        error()
+    catch
+    end
+    return x
+end
+@test nothrow_scope_in_try(1) === 2
+
 global global_error_switch::Bool = true
 function gen_must_throw_phinode_edge(world::UInt, source, _)
     ci = make_codeinfo(Any[
@@ -1149,6 +1519,45 @@ end
 global global_error_switch = false
 @test f_must_throw_phinode_edge() == 1
 
+# A `NewvarNode` in a `try` also resets the variable for the `catch` block
+function gen_newvar_in_try(world::UInt, source, _)
+    x = SlotNumber(2)
+    ci = make_codeinfo(Any[
+        # block 1
+        Expr(:(=), x, 1),
+        # block 2
+        EnterNode(6),
+        # block 3
+        NewvarNode(x),
+        Expr(:call, error, "This error is expected"),
+        ReturnNode(),
+        # block 4
+        Expr(:isdefined, x),
+        ReturnNode(SSAValue(6))
+    ]; slottypes=Any[Any, Any])
+    ci.slotnames = Symbol[:var"#self#", :x]
+    ci.nargs = 1
+    ci.isva = false
+    return ci
+end
+@eval function f_newvar_in_try()
+    $(Expr(:meta, :generated, gen_newvar_in_try))
+    $(Expr(:meta, :generated_only))
+    #= no body =#
+end
+@test !f_newvar_in_try()
+
+# In code that isn't inferred, codegen resets the variable, which a `catch` has to see too
+@eval module UninferredNewvar
+    Base.Experimental.@compiler_options infer=false
+    function f_newvar_in_try()
+        $(Expr(:meta, :generated, gen_newvar_in_try))
+        $(Expr(:meta, :generated_only))
+        #= no body =#
+    end
+end
+@test !UninferredNewvar.f_newvar_in_try()
+
 # Test that IRShow debuginfo printing works with IRCode owned by the active Compiler module.
 function irshow_debuginfo_smoke(x)
     y = x + 1
@@ -1163,6 +1572,30 @@ end
 let mi = Base.method_instance(sin, (Float64,))
     mi_info = Compiler.Timings.InferenceFrameInfo(mi, Compiler.VarState[], Any[Core.Const(sin), Float64], 2)
     @test sprint(show, mi_info) == "InferenceFrameInfo for sin(::Float64)"
+end
+
+# For a top-level thunk, this shows the location of its code
+let src = Meta.lower(@__MODULE__, :(for i in 1:2; end)).args[1]::Core.CodeInfo
+    file, line = Compiler.IRShow.debuginfo_firstline(src.debuginfo)
+    shown(mi) = sprint(show, Compiler.Timings.InferenceFrameInfo(mi, Compiler.VarState[], Any[], 0))
+    prefix = "Toplevel InferenceFrameInfo thunk from $(@__MODULE__) starting at "
+
+    # the first cache entry holds the lowered code, and has no `debuginfo`
+    mi = @ccall jl_method_instance_for_thunk(src::Any, (@__MODULE__)::Any)::Ref{Core.MethodInstance}
+    @test mi.cache.owner === :uninferred && !isdefined(mi.cache, :debuginfo)
+    @test shown(mi) == "$prefix$file:$line"
+
+    # no cache
+    mi = @ccall jl_new_method_instance_uninit()::Ref{Core.MethodInstance}
+    mi.specTypes = Tuple{}
+    mi.def = @__MODULE__
+    @test !isdefined(mi, :cache)
+    @test shown(mi) == "$prefix<unknown>"
+
+    # the first cache entry has `debuginfo`, but no code
+    @atomic mi.cache = Core.CodeInstance(mi, #=owner=#nothing, Any, Any, nothing, #=inferred=#nothing,
+        Int32(0), UInt(1), typemax(UInt), UInt32(0), nothing, src.debuginfo, Core.svec())
+    @test shown(mi) == "$prefix$file:$line"
 end
 
 function roundtrip_di(codelocs, firstline, nstmts)
@@ -1264,7 +1697,7 @@ end
 @test f62818(nothing) === nothing
 
 # A block that is only entered by falling through starts after the edge of its φ-node, which can
-# be before the φ-node: there may be deleted statements in between
+# be before the φ-node: there may be constants in between, or deleted statements (see below)
 let code = Any[
         # block 1
         GotoIfNot(Argument(2), 3)
@@ -1273,11 +1706,11 @@ let code = Any[
         # block 3
         nothing
         # block 4
-        nothing
+        42
         PhiNode(Int32[3], Any[1])
         ReturnNode(SSAValue(5))
     ]
-    ssavaluetypes = Any[Any, Any, Nothing, Nothing, Int, Any]
+    ssavaluetypes = Any[Any, Any, Nothing, Int, Int, Any]
     ir = make_ircode(code; ssavaluetypes, slottypes=Any[Any,Bool])
     @test [first(bb.stmts) for bb in ir.cfg.blocks] == [1, 2, 3, 4]
     oc = Core.OpaqueClosure(ir)
@@ -1316,3 +1749,39 @@ end
 Base.@constprop :none lost_phi_edges2(x, reset, other, r) = lost_phi_edges(x, reset, other, r)
 call_lost_phi_edges(x, other, r) = lost_phi_edges2(x, true, other, r)
 @test call_lost_phi_edges(5, false, Ref{Union{Int,String}}("a")) == 5
+
+# The CFG has to cover a `nothing` at the end of the code too, which can be a jump target (#65625)
+let code = Any[
+        # block 1
+        ReturnNode(Argument(2))
+        # block 2
+        GotoNode(3)
+        # block 3
+        nothing
+        nothing
+    ]
+    ir = make_ircode(code; slottypes=Any[Any,Int])
+    @test [(first(bb.stmts), last(bb.stmts)) for bb in ir.cfg.blocks] == [(1, 1), (2, 2), (3, 4)]
+    oc = Core.OpaqueClosure(ir)
+    @test oc(42) == 42
+end
+# inference and the optimizer get such code from generated functions
+const dead_code_at_end = (Any[nothing], Any[GotoNode(3), nothing], Any[Expr(:meta, :inline)])
+function gen_dead_code_at_end(world::UInt, source, _, _, v)
+    code = Any[ReturnNode(Core.SlotNumber(2)); dead_code_at_end[v.parameters[1]]]
+    ci = make_codeinfo(code; slottypes=Any[Any, Any, Any])
+    ci.slotnames = Symbol[:var"#self#", :x, :v]
+    ci.nargs = 3
+    ci.isva = false
+    return ci
+end
+@eval function f_dead_code_at_end(x, v)
+    $(Expr(:meta, :generated, gen_dead_code_at_end))
+    $(Expr(:meta, :generated_only))
+    #= no body =#
+end
+for i in eachindex(dead_code_at_end)
+    ir = first(only(Base.code_ircode(f_dead_code_at_end, (Int, Val{i}))))
+    @test only(ir.stmts.stmt) === ReturnNode(Argument(2))
+    @test f_dead_code_at_end(42, Val(i)) == 42
+end

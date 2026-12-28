@@ -285,6 +285,9 @@ julia> fetch(t)
 ```
 
 In addition to tasks, opaque closures also capture their world age at creation. See [`Base.Experimental.@opaque`](@ref).
+This world age has no meaning in another process, so an opaque closure can neither be stored in the
+[precompiled image](@ref Module-initialization-and-precompilation) of a package nor be written with
+[`serialize`](@ref Serialization.serialize).
 
 ```@docs
 Base.@world

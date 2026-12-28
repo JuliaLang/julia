@@ -8,7 +8,8 @@ Module containing the broadcasting implementation.
 module Broadcast
 
 using .Base.Cartesian
-using .Base: OneTo, tail, isoperator, promote_typejoin, promote_typejoin_union, unalias, negate
+using .Base: AbstractOneTo, OneTo, tail, isoperator, promote_typejoin, promote_typejoin_union, unalias, negate, check_negated_step,
+    wide_step, wide_ref, unwrapped_step, negated_step, int_step, resplit_step, IEEEFloat, Fix1
 import .Base: copy, copyto!, axes
 export broadcast, broadcast!, BroadcastStyle, broadcast_axes, broadcastable, dotview, @__dot__, BroadcastFunction
 
@@ -172,7 +173,8 @@ struct Broadcasted{Style<:Union{Nothing,BroadcastStyle}, Axes, F, Args<:Tuple} <
     args::Args
     axes::Axes          # the axes of the resulting object (may be bigger than implied by `args` if this is nested inside a larger `Broadcasted`)
 
-    Broadcasted(style::Union{Nothing,BroadcastStyle}, f::Tuple, args::Tuple) = error() # disambiguation: tuple is not callable
+    # disambiguation from `Broadcasted(f, args, axes)`; the `MethodError` for a tuple comes from calling it
+    Broadcasted(style::Union{Nothing,BroadcastStyle}, f::Tuple, args::Tuple) = Broadcasted(style, f, args, nothing)
     function Broadcasted(style::Union{Nothing,BroadcastStyle}, f::F, args::Tuple, axes=nothing) where {F}
         # using Core.Typeof rather than F preserves inferrability when f is a type
         return new{typeof(style), typeof(axes), Core.Typeof(f), typeof(args)}(style, f, args, axes)
@@ -415,8 +417,8 @@ prepare_args(::Tuple{}, ::Tuple) = ()
 """
     combine_styles(cs...)::BroadcastStyle
 
-Decides which `BroadcastStyle` to use for any number of value arguments.
-Uses [`BroadcastStyle`](@ref) to get the style for each argument, and uses
+Decide which `BroadcastStyle` to use for any number of value arguments.
+This uses [`BroadcastStyle`](@ref) to get the style for each argument, and
 [`result_style`](@ref) to combine styles.
 
 # Examples
@@ -440,7 +442,7 @@ combine_styles(c1, c2) = result_style(combine_styles(c1), combine_styles(c2))
 """
     result_style(s1::BroadcastStyle[, s2::BroadcastStyle])::BroadcastStyle
 
-Takes one or two `BroadcastStyle`s and combines them using [`BroadcastStyle`](@ref) to
+Take one or two `BroadcastStyle`s and combine them using [`BroadcastStyle`](@ref) to
 determine a common `BroadcastStyle`.
 
 # Examples
@@ -521,17 +523,21 @@ function broadcast_shape end
 broadcast_shape(shape::Tuple) = shape
 broadcast_shape(shape::Tuple, shape1::Tuple, shapes::Tuple...) = broadcast_shape(_bcs(shape, shape1), shapes...)
 # _bcs consolidates two shapes into a single output shape
-_bcs(::Tuple{}, ::Tuple{}) = ()
-_bcs(::Tuple{}, newshape::Tuple) = (newshape[1], _bcs((), tail(newshape))...)
-_bcs(shape::Tuple, ::Tuple{}) = (shape[1], _bcs(tail(shape), ())...)
-function _bcs(shape::Tuple, newshape::Tuple)
-    return (_bcs1(shape[1], newshape[1]), _bcs(tail(shape), tail(newshape))...)
+# (the recursion peels off dimensions, and carries the complete shapes `a` and `b` for the error message)
+_bcs(shape::Tuple, newshape::Tuple) = _bcs(shape, newshape, shape, newshape)
+_bcs(::Tuple{}, ::Tuple{}, ::Tuple, ::Tuple) = ()
+_bcs(::Tuple{}, newshape::Tuple, a::Tuple, b::Tuple) = (newshape[1], _bcs((), tail(newshape), a, b)...)
+_bcs(shape::Tuple, ::Tuple{}, a::Tuple, b::Tuple) = (shape[1], _bcs(tail(shape), (), a, b)...)
+function _bcs(shape::Tuple, newshape::Tuple, a::Tuple, b::Tuple)
+    ax = _bcs1(shape[1], newshape[1])
+    ax === nothing && throw_shape_mismatch(a, b, length(a) - length(shape) + 1)
+    return (ax, _bcs(tail(shape), tail(newshape), a, b)...)
 end
-# _bcs1 handles the logic for a single dimension
-_bcs1(a::Integer, b::Integer) = a == 1 ? b : (b == 1 ? a : (a == b ? a : throw(DimensionMismatch(LazyString("arrays could not be broadcast to a common size; got a dimension with lengths ", a, " and ", b)))))
-_bcs1(a::Integer, b) = a == 1 ? b : (first(b) == 1 && last(b) == a ? b : throw(DimensionMismatch(LazyString("arrays could not be broadcast to a common size; got a dimension with lengths ", a, " and ", length(b)))))
+# _bcs1 handles the logic for a single dimension, and returns `nothing` if the lengths don't match
+_bcs1(a::Integer, b::Integer) = a == 1 ? b : (b == 1 ? a : (a == b ? a : nothing))
+_bcs1(a::Integer, b) = a == 1 ? b : (first(b) == 1 && last(b) == a ? b : nothing)
 _bcs1(a, b::Integer) = _bcs1(b, a)
-_bcs1(a, b) = _bcsm(b, a) ? axistype(b, a) : _bcsm(a, b) ? axistype(a, b) : throw(DimensionMismatch(LazyString("arrays could not be broadcast to a common size: a has axes ", a, " and b has axes ", b)))
+_bcs1(a, b) = _bcsm(b, a) ? axistype(b, a) : _bcsm(a, b) ? axistype(a, b) : nothing
 # _bcsm tests whether the second index is consistent with the first
 _bcsm(a, b) = a == b || length(b) == 1
 _bcsm(a, b::Number) = b == 1
@@ -543,21 +549,45 @@ axistype(a::T, b::T) where T = a
 axistype(a::OneTo, b::OneTo) = OneTo{Int}(a)
 axistype(a, b) = UnitRange{Int}(a)
 
+# Describe two shapes for an error message: as sizes, or as index ranges if some axis may not start
+# at one. This and the functions that throw are free of dynamic dispatch and don't print anything,
+# because they can be part of a GPU kernel.
+const OneToShape = Tuple{Vararg{Union{Integer,AbstractOneTo}}}
+_describe_shapes(a::OneToShape, b::OneToShape) =
+    LazyString("size ", map(last, a)), LazyString("size ", map(last, b))
+function _describe_shapes(a::Tuple, b::Tuple)
+    indexrange(ax) = ax isa AbstractUnitRange ? (first(ax):last(ax)) : ax
+    return LazyString("axes ", map(indexrange, a)), LazyString("axes ", map(indexrange, b))
+end
+
+@noinline function throw_shape_mismatch(a::Tuple, b::Tuple, dim::Int)
+    shape1, shape2 = _describe_shapes(a, b)
+    throw(DimensionMismatch(LazyString("arrays could not be broadcast to a common size: got ",
+        shape1, " and ", shape2, ", mismatch at dim ", dim)))
+end
+
+@noinline function throw_destination_mismatch(shp::Tuple, Ashp::Tuple)
+    dim = findfirst(!, map(_bcsm, shp, Ashp))
+    dest, src = _describe_shapes(shp, Ashp)
+    if dim === nothing
+        throw(DimensionMismatch(LazyString("cannot broadcast array to have fewer non-singleton dimensions: array has ",
+            src, ", destination has ", dest)))
+    end
+    throw(DimensionMismatch(LazyString("array could not be broadcast to match destination: array has ",
+        src, ", destination has ", dest, ", mismatch at dim ", dim)))
+end
+
 ## Check that all arguments are broadcast compatible with shape
 # comparing one input against a shape
 check_broadcast_shape(shp) = nothing
-check_broadcast_shape(shp, ::Tuple{}) = nothing
-check_broadcast_shape(::Tuple{}, ::Tuple{}) = nothing
-function check_broadcast_shape(::Tuple{}, Ashp::Tuple)
-    if any(ax -> length(ax) != 1, Ashp)
-        throw(DimensionMismatch("cannot broadcast array to have fewer non-singleton dimensions"))
-    end
+function check_broadcast_shape(shp, Ashp::Tuple)
+    _fits_shape(shp, Ashp) || throw_destination_mismatch(shp, Ashp)
     nothing
 end
-function check_broadcast_shape(shp, Ashp::Tuple)
-    _bcsm(shp[1], Ashp[1]) || throw(DimensionMismatch("array could not be broadcast to match destination"))
-    check_broadcast_shape(tail(shp), tail(Ashp))
-end
+_fits_shape(shp, ::Tuple{}) = true
+_fits_shape(::Tuple{}, ::Tuple{}) = true
+_fits_shape(::Tuple{}, Ashp::Tuple) = all(ax -> length(ax) == 1, Ashp)
+_fits_shape(shp, Ashp::Tuple) = _bcsm(shp[1], Ashp[1]) && _fits_shape(tail(shp), tail(Ashp))
 @inline check_broadcast_axes(shp, A) = check_broadcast_shape(shp, axes(A))
 # comparing many inputs
 @inline function check_broadcast_axes(shp, A, As...)
@@ -579,6 +609,7 @@ an `Int`.
 * `newindex(I, keep, default)` constrains `I` using the pre-computed tuples `keep` and `default`.
     * `keep` is a tuple of `Bool`s, where `keep[d] == true` means that dimension `d` in `I` should be preserved as is
     * `default` is a tuple of Integers, specifying what index to use in dimension `d` when `keep[d] == false`.
+
     Any remaining indices in `I` beyond the length of the `keep` tuple are truncated. The `keep` and `default`
     tuples may be created by `newindexer(argument)`.
 """
@@ -984,7 +1015,10 @@ end
     # Typically, we must independently execute bc for every storage location in `dest`, but:
     # IF we're in the common no-op identity case with no nested args (like `dest .= val`),
     if bc.f === identity && bc.args isa Tuple{Any} && isflat(bc)
-        # THEN we can just extract the argument and `fill!` the destination with it
+        # THEN we can just extract the argument and `fill!` the destination with it,
+        # unless there is nothing to assign: `fill!` always converts the value, which may throw.
+        # (`length(dest)` can overflow to 0 for huge sparse arrays, so check the axes instead)
+        any(isempty, axes(dest)) && return dest
         return fill!(dest, bc.args[1][])
     else
         # Otherwise, fall back to the default implementation like above
@@ -1176,9 +1210,14 @@ end
 broadcasted(::DefaultArrayStyle{1}, ::typeof(+), r::AbstractRange) = r
 
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::AbstractRange) = range(-first(r), step=negate(step(r)), length=length(r))
-broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::OrdinalRange) = range(-first(r), -last(r), step=negate(step(r)))
-broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::StepRangeLen) = StepRangeLen(-r.ref, negate(r.step), length(r), r.offset)
+broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::OrdinalRange) =
+    check_negated_step(range(-first(r), -last(r), step=negate(step(r))), r, -)
+broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::StepRangeLen) =
+    StepRangeLen(-wide_ref(r), negated_step(r), length(r), r.offset)
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::LinRange) = LinRange(-r.start, -r.stop, length(r))
+# the step can be a wider float than the elements
+broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::StepRangeLen{T}) where {T<:AbstractFloat} =
+    StepRangeLen{T}(-wide_ref(r), negated_step(r), length(r), r.offset)
 
 # For #18336 we need to prevent promotion of the step type:
 broadcasted(::DefaultArrayStyle{1}, ::typeof(+), r::AbstractRange, x::Number) = range(first(r) + x, step=step(r), length=length(r))
@@ -1190,59 +1229,97 @@ broadcasted(::DefaultArrayStyle{1}, ::typeof(+), x::Integer, r::AbstractUnitRang
 broadcasted(::DefaultArrayStyle{1}, ::typeof(+), r::AbstractUnitRange, x::Real) = range(first(r) + x, length=length(r))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(+), x::Real, r::AbstractUnitRange) = range(x + first(r), length=length(r))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(+), r::StepRangeLen{T}, x::Number) where T =
-    StepRangeLen{typeof(T(r.ref)+x)}(r.ref + x, r.step, length(r), r.offset)
+    StepRangeLen{typeof(T(r.ref)+x)}(wide_ref(r) + x, unwrapped_step(typeof(T(r.ref)+x), r), length(r), r.offset)
 broadcasted(::DefaultArrayStyle{1}, ::typeof(+), x::Number, r::StepRangeLen{T}) where T =
-    StepRangeLen{typeof(x+T(r.ref))}(x + r.ref, r.step, length(r), r.offset)
+    StepRangeLen{typeof(x+T(r.ref))}(x + wide_ref(r), unwrapped_step(typeof(x+T(r.ref)), r), length(r), r.offset)
 broadcasted(::DefaultArrayStyle{1}, ::typeof(+), r::LinRange, x::Number) = LinRange(r.start + x, r.stop + x, length(r))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(+), x::Number, r::LinRange) = LinRange(x + r.start, x + r.stop, length(r))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(+), r1::AbstractRange, r2::AbstractRange) = r1 + r2
 
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::AbstractRange, x::Number) = range(first(r) - x, step=step(r), length=length(r))
-broadcasted(::DefaultArrayStyle{1}, ::typeof(-), x::Number, r::AbstractRange) = range(x - first(r), step=negate(step(r)), length=length(r))
+function broadcasted(::DefaultArrayStyle{1}, ::typeof(-), x::Number, r::AbstractRange)
+    start = x - first(r)
+    if start isa IEEEFloat && step(r) isa Integer
+        # `range` promotes the step to a float, so negate it after that, which cannot overflow
+        _, fstep = promote(start, step(r))
+        return range(start, step=-fstep, length=length(r))
+    end
+    s = range(start, step=negate(step(r)), length=length(r))
+    return r isa OrdinalRange ? check_negated_step(s, r, Fix1(-, x)) : s
+end
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::OrdinalRange, x::Integer) = range(first(r) - x, last(r) - x, step=step(r))
-broadcasted(::DefaultArrayStyle{1}, ::typeof(-), x::Integer, r::OrdinalRange) = range(x - first(r), x - last(r), step=negate(step(r)))
+broadcasted(::DefaultArrayStyle{1}, ::typeof(-), x::Integer, r::OrdinalRange) =
+    check_negated_step(range(x - first(r), x - last(r), step=negate(step(r))), r, Fix1(-, x))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::AbstractUnitRange, x::Integer) = range(first(r) - x, last(r) - x)
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::AbstractUnitRange, x::Real) = range(first(r) - x, length=length(r))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::StepRangeLen{T}, x::Number) where T =
-    StepRangeLen{typeof(T(r.ref)-x)}(r.ref - x, r.step, length(r), r.offset)
-broadcasted(::DefaultArrayStyle{1}, ::typeof(-), x::Number, r::StepRangeLen{T}) where T =
-    StepRangeLen{typeof(x-T(r.ref))}(x - r.ref, negate(r.step), length(r), r.offset)
+    StepRangeLen{typeof(T(r.ref)-x)}(wide_ref(r) - x, unwrapped_step(typeof(T(r.ref)-x), r), length(r), r.offset)
+function broadcasted(::DefaultArrayStyle{1}, ::typeof(-), x::Number, r::StepRangeLen{T}) where T
+    S = typeof(x-T(r.ref))
+    StepRangeLen{S}(x - wide_ref(r), negated_step(r, int_step(unwrapped_step(S, r))), length(r), r.offset)
+end
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::LinRange, x::Number) = LinRange(r.start - x, r.stop - x, length(r))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), x::Number, r::LinRange) = LinRange(x - r.start, x - r.stop, length(r))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r1::AbstractRange, r2::AbstractRange) = r1 - r2
 
 # at present Base.range_start_step_length(1,0,5) is an error, so for 0 .* (-2:2) we explicitly construct StepRangeLen:
-broadcasted(::DefaultArrayStyle{1}, ::typeof(*), x::Number, r::AbstractRange) = StepRangeLen(x*first(r), x*step(r), length(r))
-broadcasted(::DefaultArrayStyle{1}, ::typeof(*), x::Number, r::StepRangeLen{T}) where {T} =
-    StepRangeLen{typeof(x*T(r.ref))}(x*r.ref, x*r.step, length(r), r.offset)
+broadcasted(::DefaultArrayStyle{1}, ::typeof(*), x::Number, r::AbstractRange) = StepRangeLen(x*first(r), x*wide_step(r), length(r))
+function broadcasted(::DefaultArrayStyle{1}, ::typeof(*), x::Number, r::StepRangeLen{T}) where {T}
+    S = typeof(x*T(r.ref))
+    StepRangeLen{S}(x*wide_ref(r), resplit_step(x*wide_step(S, r), r), length(r), r.offset)
+end
 broadcasted(::DefaultArrayStyle{1}, ::typeof(*), x::Number, r::LinRange) = LinRange(x * r.start, x * r.stop, r.len)
 broadcasted(::DefaultArrayStyle{1}, ::typeof(*), x::AbstractFloat, r::OrdinalRange) =
-    Base.range_start_step_length(x*first(r), x*step(r), length(r))  # 0.2 .* (-2:2) needs TwicePrecision
+    Base.range_start_step_length(x*first(r), x*wide_step(r), length(r))  # 0.2 .* (-2:2) needs TwicePrecision
 # separate in case of noncommutative multiplication:
-broadcasted(::DefaultArrayStyle{1}, ::typeof(*), r::AbstractRange, x::Number) = StepRangeLen(first(r)*x, step(r)*x, length(r))
-broadcasted(::DefaultArrayStyle{1}, ::typeof(*), r::StepRangeLen{T}, x::Number) where {T} =
-    StepRangeLen{typeof(T(r.ref)*x)}(r.ref*x, r.step*x, length(r), r.offset)
+broadcasted(::DefaultArrayStyle{1}, ::typeof(*), r::AbstractRange, x::Number) = StepRangeLen(first(r)*x, wide_step(r)*x, length(r))
+function broadcasted(::DefaultArrayStyle{1}, ::typeof(*), r::StepRangeLen{T}, x::Number) where {T}
+    S = typeof(T(r.ref)*x)
+    StepRangeLen{S}(wide_ref(r)*x, resplit_step(wide_step(S, r)*x, r), length(r), r.offset)
+end
 broadcasted(::DefaultArrayStyle{1}, ::typeof(*), r::LinRange, x::Number) = LinRange(r.start * x, r.stop * x, r.len)
 broadcasted(::DefaultArrayStyle{1}, ::typeof(*), r::OrdinalRange, x::AbstractFloat) =
-    Base.range_start_step_length(first(r)*x, step(r)*x, length(r))
+    Base.range_start_step_length(first(r)*x, wide_step(r)*x, length(r))
+
+# The step of a range of rationals and the reference value of a `StepRangeLen` can be integers.
+# Convert them before a division, because the quotient of two integers is a float.
+dividend(r::AbstractRange, y) = y
+dividend(r::AbstractRange{T}, y::Union{Integer,Complex{<:Integer}}) where {T<:Union{Rational,Complex{<:Rational}}} =
+    convert(promote_type(real(T), typeof(y)), y)
 
 #broadcasted(::DefaultArrayStyle{1}, ::typeof(/), r::AbstractRange, x::Number) = range(first(r)/x, last(r)/x, length=length(r))
-broadcasted(::DefaultArrayStyle{1}, ::typeof(/), r::AbstractRange, x::Number) = range(first(r)/x, step=step(r)/x, length=length(r))
-broadcasted(::DefaultArrayStyle{1}, ::typeof(/), r::StepRangeLen{T}, x::Number) where {T} =
-    StepRangeLen{typeof(T(r.ref)/x)}(r.ref/x, r.step/x, length(r), r.offset)
+broadcasted(::DefaultArrayStyle{1}, ::typeof(/), r::AbstractRange, x::Number) =
+    range(first(r)/x, step=dividend(r, wide_step(r))/x, length=length(r))
+function broadcasted(::DefaultArrayStyle{1}, ::typeof(/), r::StepRangeLen{T}, x::Number) where {T}
+    S = typeof(T(r.ref)/x)
+    StepRangeLen{S}(dividend(r, wide_ref(r))/x, resplit_step(dividend(r, wide_step(S, r))/x, r), length(r), r.offset)
+end
 broadcasted(::DefaultArrayStyle{1}, ::typeof(/), r::LinRange, x::Number) = LinRange(r.start / x, r.stop / x, r.len)
 
-broadcasted(::DefaultArrayStyle{1}, ::typeof(\), x::Number, r::AbstractRange) = range(x\first(r), step=x\step(r), length=length(r))
-broadcasted(::DefaultArrayStyle{1}, ::typeof(\), x::Number, r::StepRangeLen) = StepRangeLen(x\r.ref, x\r.step, length(r), r.offset)
+broadcasted(::DefaultArrayStyle{1}, ::typeof(\), x::Number, r::AbstractRange) =
+    range(x\first(r), step=x\dividend(r, wide_step(r)), length=length(r))
+function broadcasted(::DefaultArrayStyle{1}, ::typeof(\), x::Number, r::StepRangeLen{T}) where {T}
+    S = typeof(x\T(r.ref))
+    StepRangeLen{S}(x\dividend(r, wide_ref(r)), resplit_step(x\dividend(r, wide_step(S, r)), r), length(r), r.offset)
+end
 broadcasted(::DefaultArrayStyle{1}, ::typeof(\), x::Number, r::LinRange) = LinRange(x \ r.start, x \ r.stop, r.len)
 
 broadcasted(::DefaultArrayStyle{1}, ::typeof(big), r::UnitRange) = big(r.start):big(last(r))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(big), r::StepRange) = big(r.start):big(r.step):big(last(r))
-broadcasted(::DefaultArrayStyle{1}, ::typeof(big), r::StepRangeLen) = StepRangeLen(big(r.ref), big(r.step), length(r), r.offset)
+broadcasted(::DefaultArrayStyle{1}, ::typeof(big), r::StepRangeLen) =
+    StepRangeLen(big(r.ref), big(unwrapped_step(typeof(big(r.ref)), r)), length(r), r.offset)
 broadcasted(::DefaultArrayStyle{1}, ::typeof(big), r::LinRange) = LinRange(big(r.start), big(r.stop), length(r))
 
 # Defined here because `range.jl` is loaded before broadcasting exists.
-Base.lerpi(j::Integer, d::Integer, a::T, b::T) where {T} = T(Base._lerp.(j/d, a, b))
+function Base._lerpi(j, d, a::T, b::T) where {T<:AbstractArray}
+    promote_shape(a, b)
+    if ndims(T) > 0 # broadcasting 0-dimensional arrays returns the element
+        x = Base._lerpi.(j, d, a, b)
+        Base.typename(typeof(x)) === Base.typename(T) && return x
+    end
+    # Broadcasting changes the type of some arrays, such as ranges, that have their own `+` and `*`
+    return Base._lerp(j/d, a, b)
+end
 
 ## CartesianIndices
 broadcasted(::typeof(+), I::CartesianIndices{N}, j::CartesianIndex{N}) where N =
@@ -1308,6 +1385,9 @@ dottable(x) = false # avoid dotting spliced objects (e.g. view calls inserted by
 # don't add dots to dot operators
 dottable(x::Symbol) = (!isoperator(x) || first(string(x)) != '.' || x === :..) && x !== :(:)
 dottable(x::Expr) = x.head !== :$
+# in the signature of a type definition, `S{T<:A} <: B`, nothing gets a dot; only remove `$`
+unsplice(x) = x
+unsplice(x::Expr) = x.head === :$ ? x.args[1] : Expr(x.head, Base.mapany(unsplice, x.args)...)
 undot(x) = x
 function undot(x::Expr)
     if x.head === :.=
@@ -1318,26 +1398,58 @@ function undot(x::Expr)
         x
     end
 end
+# whether `x` is the signature of a named function: `f(x)`, `f(x)::T`, `f(x) where T`, ...
+# (`$f(x)::T = ...` is not a definition, but an assignment to the elements of `f(x)`)
+issignature(x) = false
+function issignature(x::Expr)
+    if x.head === :(::) || x.head === :where
+        issignature(x.args[1])
+    else
+        x.head === :call && !Meta.isexpr(x.args[1], :$)
+    end
+end
+# `<:` and `>:` give the bounds of the type variables of a `where`, they are not operators there
+dotbounds(x) = x
+function dotbounds(x::Expr)
+    if x.head === :(<:) || x.head === :(>:) || x.head === :comparison
+        Expr(x.head, Base.mapany(__dot__, x.args)...)
+    else
+        __dot__(x)
+    end
+end
 __dot__(x) = x
 function __dot__(x::Expr)
     dotargs = Base.mapany(__dot__, x.args)
     if x.head === :call && dottable(x.args[1])
         Expr(:., dotargs[1], Expr(:tuple, dotargs[2:end]...))
     elseif x.head === :comparison
-        Expr(:comparison, (iseven(i) && dottable(arg) && arg isa Symbol && isoperator(arg) ?
-                               Symbol('.', arg) : arg for (i, arg) in pairs(dotargs))...)
+        Expr(:comparison, (iseven(i) && dottable(x.args[i]) ? dotoperator(arg) : arg
+                           for (i, arg) in pairs(dotargs))...)
     elseif x.head === :$
         x.args[1]
+    elseif x.head === :tuple # don't add dots to `(x=..., y=...)` named tuples or arguments
+        Expr(:tuple, (Meta.isexpr(arg, :(=)) ? undot(dotarg) : dotarg
+                      for (arg, dotarg) in zip(x.args, dotargs))...)
+    elseif x.head === :-> # don't add dots to `(x=...) -> ...` or `(x; y=...) -> ...` arguments
+        Expr(:->, undot(dotargs[1]), dotargs[2])
     elseif x.head === :let # don't add dots to `let x=...` assignments
         Expr(:let, undot(dotargs[1]), dotargs[2])
     elseif x.head === :for # don't add dots to for x=... assignments
         Expr(:for, undot(dotargs[1]), dotargs[2])
+    elseif x.head === :struct
+        Expr(:struct, dotargs[1], unsplice(x.args[2]), dotargs[3])
+    elseif x.head === :abstract
+        Expr(:abstract, unsplice(x.args[1]))
+    elseif x.head === :primitive
+        Expr(:primitive, unsplice(x.args[1]), dotargs[2])
     elseif x.head === :generator || x.head === :filter
         Expr(x.head, dotargs[1], map(undot, dotargs[2:end])...)
     elseif (x.head === :(=) || x.head === :function || x.head === :macro) &&
-           Meta.isexpr(x.args[1], :call) # function or macro definition
+           issignature(x.args[1]) # function or macro definition
         Expr(x.head, x.args[1], dotargs[2])
-    elseif x.head === :(<:) || x.head === :(>:)
+    elseif x.head === :where
+        Expr(:where, dotargs[1], Base.mapany(dotbounds, x.args[2:end])...)
+    elseif (x.head === :(<:) || x.head === :(>:)) && length(x.args) > 1 # not `Vector{<:T}`
         tmp = x.head === :(<:) ? :.<: : :.>:
         Expr(:call, tmp, dotargs...)
     else
@@ -1349,6 +1461,11 @@ function __dot__(x::Expr)
         end
     end
 end
+# add a dot to an operator in a chained comparison. If it is not an operator symbol, but `isa`
+# or an expression from another macro (such as `Base.FastMath.lt_fast`), its dotted form is
+# `Expr(:., op)`, like that of a standalone operator
+dotoperator(op) = op isa Symbol && isoperator(op) ? Symbol('.', op) :
+                  Meta.isexpr(op, :., 1) ? op : Expr(:., op)
 """
     @. expr
 

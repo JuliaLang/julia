@@ -242,6 +242,15 @@ end
             ]
         ]
         @test let lnn = st_shortfunc_2[1][1].source; lnn isa LineNumberNode && lnn.line === 22; end
+
+        # LineNumberNodes in quoted code don't apply to the code after it
+        for quoted in (Expr(:quote, Expr(:block, LineNumberNode(22), :x)),
+                       QuoteNode(Expr(:block, LineNumberNode(22), :x)),
+                       QuoteNode(Expr(:call, :x)))
+            st_quoted = JuliaLowering.expr_to_est(
+                Expr(:block, LineNumberNode(11), Expr(:call, :f, quoted, :y)))
+            @test st_quoted[1][3].source === LineNumberNode(11)
+        end
     end
 
     @testset "linenodes equal (modules and functions have extra)" begin
@@ -392,6 +401,7 @@ test_programs = [
     "@S[a b]",
     "@S[a; b]",
     "@S[a ;; b]",
+    "@+= x",
     "[x,y ; z]",
     "[a ;;; b ;;;; c]",
     "[a b ; c d]",
@@ -535,8 +545,8 @@ test_toplevel_programs = [
     end
 
     # empty let block linenumbernode is accepted by lowering
-    fl_eval(test_mod, Expr(:let, Expr(:block, LineNumberNode(1)), Expr(:block, 1))) == 1
-    jl_eval(test_mod, Expr(:let, Expr(:block, LineNumberNode(1)), Expr(:block, 1)); edition=JL_NEW_EDITION) == 1
+    @test fl_eval(test_mod, Expr(:let, Expr(:block, LineNumberNode(1)), Expr(:block, 1))) == 1
+    @test jl_eval(test_mod, Expr(:let, Expr(:block, LineNumberNode(1)), Expr(:block, 1)); edition=JL_NEW_EDITION) == 1
 end
 
 @testset "non-ASCII operator handling" begin
@@ -640,6 +650,10 @@ end
                     Expr(:block, Expr(:return, :T))), :T)
     @test fl_eval(test_mod, lam) isa Core.CodeInfo
     @test jl_eval(test_mod, lam; edition=JL_NEW_EDITION) isa Core.CodeInfo
+
+    # A generator can lower such a lambda with `Base.generated_body_to_codeinfo`
+    lam.args[1].args[2] = :(return y -> T)
+    @test_throws "`@generated` functions may not contain closures" jl_eval(test_mod, lam)
 end
 
 # `x^n` is rewritten to `literal_pow(^, x, Val(n))` if n is an Int
@@ -698,6 +712,36 @@ end
     let ex = parsestmt(SyntaxTree, "let q = Any[p]; q .^= 2; q end")
         @test fl_eval(pow_mod, ex) == [(:literal, 2)]
         @test jl_eval(pow_mod, ex; edition=JL_OLD_EDITION) == [(:literal, 2)]
+    end
+end
+
+# issue #65711: the operator of a dotted `GlobalRef` is looked up in the module
+# of the `GlobalRef`, whatever the operator means where it is used
+@testset "dotted operator as a GlobalRef" begin
+    bare_mod = Core.eval(test_mod, :(baremodule DottedGlobalRefBare end))
+    own_mod = @newmod(:DottedGlobalRefOwn)
+    Core.eval(own_mod, quote
+        +(xs...) = "own +"
+        <(xs...) = "own <"
+        <=(xs...) = "own <="
+        ^(xs...) = "own ^"
+    end)
+    gr(op) = GlobalRef(Base, op)
+    with_local(op, ex) = Expr(:let, Expr(:(=), op, "local"), ex)
+
+    cases = [
+        (:+, Expr(:call, gr(:.+), [1, 2], 3)) => [4, 5]
+        (:+, Expr(:call, gr(:.+), Expr(:call, gr(:.+), [1, 2], 3), 4)) => [8, 9]
+        (:^, Expr(:call, gr(:.^), [1, 2], 3)) => [1, 8]
+        (:<, Expr(:comparison, [1, 2], gr(:.<), 2)) => [true, false]
+        (:<, Expr(:comparison, [1, 2], gr(:.<), 2, gr(:.<=), 3)) => [true, false]
+        (:<, Expr(:comparison, 1, gr(:<), 2, gr(:.<=), [1, 2])) => [false, true]
+    ]
+    for ((op, ex), expected) in cases, edition in (JL_OLD_EDITION, JL_NEW_EDITION)
+        @test fl_eval(own_mod, ex) == expected
+        @test jl_eval(own_mod, ex; edition) == expected
+        @test jl_eval(bare_mod, ex; edition) == expected
+        @test jl_eval(test_mod, with_local(op, ex); edition) == expected
     end
 end
 

@@ -46,7 +46,7 @@ block_for_inst(cfg::CFG, inst::Int) = block_for_inst(cfg.index, inst)
 @inline function basic_blocks_starts(stmts::Vector{Any})
     jump_dests = BitSet()
     push!(jump_dests, 1) # function entry point
-    phis_start = 1 # with only φ-nodes and deleted statements (`nothing`) from here to `idx`
+    phis_start = 1 # with only φ-nodes and statements that may precede them from here to `idx`
     # First go through and compute jump destinations
     for idx in 1:length(stmts)
         stmt = stmts[idx]
@@ -80,17 +80,13 @@ block_for_inst(cfg::CFG, inst::Int) = block_for_inst(cfg.index, inst)
             for edge in stmt.edges
                 phis_start <= edge+1 <= idx && push!(jump_dests, Int(edge)+1)
             end
-        elseif stmt !== nothing
+        elseif isterminator(stmt) || !is_valid_phiblock_stmt(stmt)
             phis_start = idx+1
         end
     end
-    # and add one more basic block start after the last statement
-    for i = length(stmts):-1:1
-        if stmts[i] !== nothing
-            push!(jump_dests, i+1)
-            break
-        end
-    end
+    # and add one more basic block start after the last statement. Don't leave out a `nothing` at the
+    # end: the CFG has to cover all statements, and there can be a jump to it.
+    push!(jump_dests, length(stmts)+1)
     return jump_dests
 end
 
@@ -412,10 +408,14 @@ end
 # by position, with `attach_after` nodes after the statement at that position,
 # and by insertion index `idx` among nodes with the same position. But a `PhiNode` goes
 # before the other nodes with its position, even if it was inserted later, because it has
-# to be at the start of its block. (This is not done for the `pending_nodes` of an
-# `IncrementalCompact`.)
+# to be at the start of its block.
 new_node_order(info::NewNodeInfo, @nospecialize(stmt), idx::Int) =
-    (2info.pos + info.attach_after, !isa(stmt, PhiNode), idx)
+    (insertion_point(info), !isa(stmt, PhiNode), idx)
+# The same for the `pending_nodes` of an `IncrementalCompact`, but without the rule for `PhiNode`s
+new_node_order(info::NewNodeInfo, idx::Int) = (insertion_point(info), idx)
+# A number for each place between two statements: `2pos` is before the statement at `pos`, but after
+# the nodes attached after the previous one (`2pos-1`)
+insertion_point(info::NewNodeInfo) = 2info.pos + info.attach_after
 struct NewNodeStream
     stmts::InstructionStream
     info::Vector{NewNodeInfo}
@@ -806,9 +806,9 @@ struct CFGTransformState
     result_bbs::Vector{BasicBlock}
     bb_rename_pred::Vector{Int}
     bb_rename_succ::Vector{Int}
-    domtree::Union{Nothing, DomTree}
-    # Scratch buffers reused for the in-place domtree updates performed while
-    # killing edges. Non-`nothing` exactly when `domtree` is.
+    domtree::Union{Nothing, DomTree} # empty until `kill_edge_terminator!` deletes an edge
+    # Scratch buffers reused for computing the domtree and for the in-place updates
+    # performed while killing edges. Non-`nothing` exactly when `domtree` is.
     domtree_cache::Union{Nothing, DomTreeCache}
 end
 
@@ -850,11 +850,10 @@ function CFGTransformState!(blocks::Vector{BasicBlock}, allow_cfg_transforms::Bo
                 result_bbs = BasicBlock[blocks[i] for i = 1:length(blocks) if bb_rename[i] != -1]
             end
         end
-        # Reuse the same cache for the initial construction and any later
-        # in-place updates while killing edges during compaction.
+        # Most compactions don't delete any CFG edge, and don't need the dominator tree.
+        # `kill_edge_terminator!` computes it when it deletes the first one.
+        domtree = DomTree()
         domtree_cache = DomTreeCache()
-        # TODO: This could be done by just renaming the domtree
-        domtree = construct_domtree(result_bbs; cache=domtree_cache)
     else
         bb_rename = Vector{Int}()
         result_bbs = blocks
@@ -873,13 +872,14 @@ mutable struct IncrementalCompact
 
     used_ssas::Vector{Int}
     late_fixup::Vector{Int}
+    phics::Vector{Int} # Compacted `PhiCNode`s, whose values may turn out to come from dead blocks
     perm::Vector{Int}
     new_nodes_idx::Int
     # This supports insertion while compacting
     new_new_nodes::NewNodeStream  # New nodes that were before the compaction point at insertion time
     new_new_used_ssas::Vector{Int}
     pending_nodes::NewNodeStream  # New nodes that were after the compaction point at insertion time
-    pending_perm::Vector{Int} # pending_nodes.info[pending_perm] is in min-heap order by pos
+    pending_perm::Vector{Int} # min-heap of indices into `pending_nodes`, ordered by `pending_order`
 
     # State
     idx::Int
@@ -898,10 +898,11 @@ mutable struct IncrementalCompact
         new_new_used_ssas = Vector{Int}()
         ssa_rename = Any[SSAValue(i) for i = 1:new_len]
         late_fixup = Vector{Int}()
+        phics = Vector{Int}()
         new_new_nodes = NewNodeStream()
         pending_nodes = NewNodeStream()
         pending_perm = Int[]
-        return new(code, result, cfg_transform, ssa_rename, used_ssas, late_fixup, perm, 1,
+        return new(code, result, cfg_transform, ssa_rename, used_ssas, late_fixup, phics, perm, 1,
             new_new_nodes, new_new_used_ssas, pending_nodes, pending_perm,
             1, 1, 1, 1, false)
     end
@@ -909,7 +910,7 @@ mutable struct IncrementalCompact
     # For inlining
     function IncrementalCompact(parent::IncrementalCompact, code::IRCode, result_offset)
         info = code.new_nodes.info
-        perm = sort!(collect(eachindex(info)); by=i::Int->(info[i].pos, i))
+        perm = sort!(collect(eachindex(info)); by=i::Int->new_node_order(info[i], i))
         new_len = length(code.stmts) + length(info)
         ssa_rename = Any[SSAValue(i) for i = 1:new_len]
         bb_rename = Vector{Int}()
@@ -917,7 +918,7 @@ mutable struct IncrementalCompact
         pending_perm = Int[]
         return new(code, parent.result, CFGTransformState(false, false, parent.cfg_transform.result_bbs, bb_rename, bb_rename, nothing, nothing),
             ssa_rename, parent.used_ssas,
-            parent.late_fixup, perm, 1,
+            parent.late_fixup, parent.phics, perm, 1,
             parent.new_new_nodes, parent.new_new_used_ssas, pending_nodes, pending_perm,
             1, result_offset, 1, parent.active_result_bb, false)
     end
@@ -941,8 +942,7 @@ function getindex(compact::IncrementalCompact, ssa::OldSSAValue)
     id = ssa.id
     (id ≥ 1) || throw(InvalidIRError())
     if id < compact.idx
-        new_idx = compact.ssa_rename[id]::Int
-        return compact.result[new_idx]
+        return compact[compact.ssa_rename[id]::AnySSAValue]
     elseif id <= length(compact.ir.stmts)
         return compact.ir.stmts[id]
     end
@@ -965,23 +965,31 @@ function getindex(compact::IncrementalCompact, ssa::NewSSAValue)
     end
 end
 
+# The block of `compact.ir` that the instruction with this old number is in. The numbers of pending
+# nodes come after all others and are not in the CFG, so this takes the position of the node.
+function block_for_old_inst(compact::IncrementalCompact, id::Int)
+    (; ir, pending_nodes) = compact
+    nold = length(ir.stmts) + length(ir.new_nodes)
+    id > nold && (id = pending_nodes.info[id - nold].pos)
+    return block_for_inst(ir, id)
+end
+
 function block_for_inst(compact::IncrementalCompact, idx::SSAValue)
     id = idx.id
     if id < compact.result_idx # if ssa within result
         return searchsortedfirst(compact.cfg_transform.result_bbs, BasicBlock(StmtRange(id, id)),
             1, compact.active_result_bb, bb_ordering())-1
     else
-        return block_for_inst(compact.ir.cfg, id)
+        return block_for_old_inst(compact, id)
     end
 end
 
 function block_for_inst(compact::IncrementalCompact, idx::OldSSAValue)
     id = idx.id
     if id < compact.idx # if ssa within result
-        id = compact.ssa_rename[id]::Int
-        return block_for_inst(compact, SSAValue(id))
+        return block_for_inst(compact, compact.ssa_rename[id]::AnySSAValue)
     else
-        return block_for_inst(compact.ir.cfg, id)
+        return block_for_old_inst(compact, id)
     end
 end
 
@@ -992,6 +1000,35 @@ function block_for_inst(compact::IncrementalCompact, idx::NewSSAValue)
     else
         return block_for_inst(compact, SSAValue(compact.new_new_nodes.info[-idx.id].pos))
     end
+end
+
+# Sort key for the order of the statements in a block. An `SSAValue` has to be in `compact.result`. A
+# block is compacted from start to end, so what is in `compact.result`, and the nodes attached to it,
+# come first (`false`), and what is still to be compacted later (`true`). In both groups a statement is
+# compared by its number, in `compact.result` or `compact.ir`, and a node that is still to be inserted by
+# its `insertion_point`: `2pos` if it goes before the statement at `pos`, `2pos + 1` if after. In the same
+# place, the nodes of `compact.ir` or `compact.new_new_nodes` come first, in `new_node_order` (`0` for a
+# `PhiNode`, otherwise `1`), then pending nodes (`2`), and then the statement (`3`).
+function order_in_block(compact::IncrementalCompact, x::AnySSAValue)
+    if isa(x, OldSSAValue) && already_inserted(compact, x)
+        x = compact.ssa_rename[x.id]::AnySSAValue
+    end
+    if isa(x, OldSSAValue)
+        idx = x.id - length(compact.ir.stmts)
+        idx > 0 || return (true, 2x.id, 3, 0)
+        new_nodes = compact.ir.new_nodes
+        if idx > length(new_nodes)
+            idx -= length(new_nodes)
+            return (true, insertion_point(compact.pending_nodes.info[idx]), 2, idx)
+        end
+        point, not_phi, idx = new_node_order(new_nodes.info[idx], new_nodes.stmts[idx][:stmt], idx)
+        return (true, point, Int(not_phi), idx)
+    elseif isa(x, NewSSAValue) && x.id < 0
+        new_nodes = compact.new_new_nodes
+        point, not_phi, idx = new_node_order(new_nodes.info[-x.id], new_nodes.stmts[-x.id][:stmt], -x.id)
+        return (false, point, Int(not_phi), idx)
+    end
+    return (false, 2x.id, 3, 0)
 end
 
 function dominates_ssa(compact::IncrementalCompact, domtree::DomTree, x::AnySSAValue, y::AnySSAValue)
@@ -1008,44 +1045,7 @@ function dominates_ssa(compact::IncrementalCompact, domtree::DomTree, x::AnySSAV
                 return false
             end
         end
-        xinfo = yinfo = nothing
-        if isa(x, OldSSAValue)
-            x′ = compact.ssa_rename[x.id]::SSAValue
-        elseif isa(x, NewSSAValue)
-            if x.id > 0
-                x′ = SSAValue(x.id)
-            else
-                xinfo = compact.new_new_nodes.info[-x.id]
-                x′ = SSAValue(xinfo.pos)
-            end
-        else
-            x′ = x
-        end
-        if isa(y, OldSSAValue)
-            y′ = compact.ssa_rename[y.id]::SSAValue
-        elseif isa(y, NewSSAValue)
-            if y.id > 0
-                y′ = SSAValue(y.id)
-            else
-                yinfo = compact.new_new_nodes.info[-y.id]
-                y′ = SSAValue(yinfo.pos)
-            end
-        else
-            y′ = y
-        end
-        if x′.id == y′.id
-            if xinfo !== nothing && yinfo !== nothing
-                # Both are `compact.new_new_nodes` entries (`NewSSAValue(-idx)`),
-                # which are placed in `new_node_order` by the next compaction.
-                return new_node_order(xinfo, compact[x][:stmt], -x.id) <
-                    new_node_order(yinfo, compact[y][:stmt], -y.id)
-            elseif xinfo !== nothing
-                return !xinfo.attach_after
-            elseif yinfo !== nothing
-                return yinfo.attach_after
-            end
-        end
-        return x′.id < y′.id
+        return order_in_block(compact, x) < order_in_block(compact, y)
     end
     return dominates(domtree, xb, yb)
 end
@@ -1070,9 +1070,14 @@ function count_added_node!(compact::IncrementalCompact, @nospecialize(v))
     return needs_late_fixup
 end
 
+pending_order(compact::IncrementalCompact) = By(x::Int->new_node_order(compact.pending_nodes.info[x], x))
+
 function add_pending!(compact::IncrementalCompact, pos::Int, attach_after::Bool)
     node = add_inst!(compact.pending_nodes, pos, attach_after)
-    heappush!(compact.pending_perm, length(compact.pending_nodes), By(x::Int->compact.pending_nodes.info[x].pos))
+    # Drop the node if compaction has already skipped its block, because it is dead
+    if block_for_inst(compact.ir.cfg, pos) >= compact.active_bb
+        heappush!(compact.pending_perm, length(compact.pending_nodes), pending_order(compact))
+    end
     return node
 end
 
@@ -1090,6 +1095,13 @@ function recompute_newinst_flag(newinst::NewInstruction, src::Union{IRCode,Incre
     flag = newinst.flag
     flag !== nothing && return flag
     return recompute_effects_flags(fallback_lattice, newinst.stmt, newinst.type, src)
+end
+
+# Whether compaction has left the place where a pending node was to be inserted. Until the statement at
+# `compact.idx` is placed, nodes can still go to `2idx-1` and `2idx`, unless a block ended in between.
+function is_place_passed(compact::IncrementalCompact, old::OldSSAValue)
+    info = compact.pending_nodes.info[old.id - length(compact.ir.stmts) - length(compact.ir.new_nodes)]
+    return insertion_point(info) < 2compact.idx - 1 || block_for_inst(compact.ir.cfg, info.pos) < compact.active_bb
 end
 
 function insert_node!(compact::IncrementalCompact, @nospecialize(before), newinst::NewInstruction, attach_after::Bool=false)
@@ -1113,7 +1125,11 @@ function insert_node!(compact::IncrementalCompact, @nospecialize(before), newins
         end
     elseif isa(before, OldSSAValue)
         pos = before.id
-        if pos < compact.idx
+        # If compaction has left the place of a pending node, insert next to the placed statement. The entry
+        # of a pending node in `ssa_rename` is the node itself until it is placed, and stays so if its dead
+        # block is skipped.
+        if pos < compact.idx || (is_pending(compact, before) && compact.ssa_rename[pos] !== before &&
+                                 is_place_passed(compact, before))
             renamed = compact.ssa_rename[pos]::AnySSAValue
             count_added_node!(compact, newinst.stmt)
             newline = something(newinst.line, compact.result[renamed.id][:line])
@@ -1171,6 +1187,12 @@ function insert_node_here!(compact::IncrementalCompact, newinst::NewInstruction,
     newline = newinst.line::NTuple{3,Int32}
     result_idx = compact.result_idx
     refinish = reverse_affinity && maybe_reopen_bb!(compact)
+    result_bbs = compact.cfg_transform.result_bbs
+    if compact.active_result_bb > length(result_bbs)
+        # All basic blocks are finished, so start a new one at the end. As for any other change to
+        # the control flow, it is up to the caller to add its edges.
+        push!(result_bbs, BasicBlock(StmtRange(result_idx, result_idx)))
+    end
     if result_idx > length(compact.result)
         @assert result_idx == length(compact.result) + 1
         resize!(compact, result_idx)
@@ -1247,12 +1269,7 @@ end
 function setindex!(compact::IncrementalCompact, @nospecialize(v), idx::OldSSAValue)
     id = idx.id
     if id < compact.idx
-        new_idx = compact.ssa_rename[id]::Int
-        (compact.result[new_idx][:stmt] === v) && return compact
-        kill_current_uses!(compact, compact.result[new_idx][:stmt])
-        compact.result[new_idx][:stmt] = v
-        count_added_node!(compact, v) && push!(compact.late_fixup, new_idx)
-        return compact
+        return setindex!(compact, v, compact.ssa_rename[id]::AnySSAValue)
     elseif id <= length(compact.ir.stmts)  # ir.stmts, new_nodes, and pending_nodes uses aren't counted yet, so no need to adjust
         compact.ir.stmts[id][:stmt] = v
         return compact
@@ -1483,16 +1500,21 @@ end
 
 # Used in inlining before we start compacting - Only works at the CFG level
 function kill_edge!(bbs::Vector{BasicBlock}, from::Int, to::Int, callback=nothing)
-    preds, succs = bbs[to].preds, bbs[from].succs
-    deleteat!(preds, findfirst(x::Int->x==from, preds)::Int)
-    deleteat!(succs, findfirst(x::Int->x==to, succs)::Int)
-    if length(preds) == 0
-        for succ in copy(bbs[to].succs)
-            kill_edge!(bbs, to, succ, callback)
+    # There can be any number of dead blocks in a row, so this uses a list of edges instead of recursing
+    worklist = Pair{Int,Int}[Pair{Int,Int}(from, to)]
+    while !isempty(worklist)
+        (pred, bb) = pop!(worklist)
+        preds, succs = bbs[bb].preds, bbs[pred].succs
+        deleteat!(preds, findfirst(x::Int->x==pred, preds)::Int)
+        deleteat!(succs, findfirst(x::Int->x==bb, succs)::Int)
+        if length(preds) == 0
+            for succ in bbs[bb].succs
+                push!(worklist, Pair{Int,Int}(bb, succ))
+            end
         end
-    end
-    if callback !== nothing
-        callback(from, to)
+        if callback !== nothing
+            callback(pred, bb)
+        end
     end
 end
 
@@ -1513,33 +1535,56 @@ block statements in `to` have already been processed, so the active BB may only
 scan the compacted prefix when `to == active_bb`. `from` and `to` are non-renamed indices.
 """
 function kill_edge_terminator!(compact::IncrementalCompact, active_bb::Int, from::Int, to::Int)
-    # Note: We recursively kill as many edges as are obviously dead.
-    (; bb_rename_pred, bb_rename_succ, result_bbs, domtree, domtree_cache) = compact.cfg_transform
+    (; bb_rename_pred, bb_rename_succ, result_bbs) = compact.cfg_transform
+    new_from, new_to = bb_rename_pred[from], bb_rename_succ[to]
+    succs = result_bbs[new_from].succs
+    deleteat!(succs, findfirst(x::Int->x==new_to, succs)::Int)
+    # Note: We kill as many edges as are obviously dead. There can be any number of dead blocks in
+    #       a row, so this keeps a list of them (with their old and new index) instead of recursing.
+    dead_bbs = Pair{Int,Int}[]
+    kill_incoming_edge!(compact, dead_bbs, active_bb, from, new_from, to)
+    while !isempty(dead_bbs)
+        (dead_bb, new_dead_bb) = pop!(dead_bbs)
+        dead_succs = result_bbs[new_dead_bb].succs
+        for new_succ in dead_succs
+            succ = findfirst(x::Int->x==new_succ, bb_rename_pred)
+            succ === nothing && continue # already dead
+            kill_incoming_edge!(compact, dead_bbs, active_bb, dead_bb, new_dead_bb, succ)
+        end
+        empty!(dead_succs)
+    end
+    nothing
+end
+
+# Remove an edge from `to`, but not from the successors of `from`. If this makes `to` unreachable, kill
+# the block and add it to `dead_bbs`, for the caller to kill the edges to its successors.
+function kill_incoming_edge!(compact::IncrementalCompact, dead_bbs::Vector{Pair{Int,Int}}, active_bb::Int,
+                             from::Int, new_from::Int, to::Int)
+    (; bb_rename_succ, result_bbs, domtree, domtree_cache) = compact.cfg_transform
     preds = result_bbs[bb_rename_succ[to]].preds
-    succs = result_bbs[bb_rename_pred[from]].succs
-    deleteat!(preds, findfirst(x::Int->x==bb_rename_pred[from], preds)::Int)
-    deleteat!(succs, findfirst(x::Int->x==bb_rename_succ[to], succs)::Int)
+    pred_idx = findfirst(x::Int->x==new_from, preds)
+    pred_idx === nothing && return nothing # `to` is already dead
+    deleteat!(preds, pred_idx)
     if domtree !== nothing
-        domtree_delete_edge!(domtree, result_bbs, bb_rename_pred[from], bb_rename_succ[to];
-                             cache=domtree_cache::DomTreeCache)
+        if isempty(domtree.nodes) # the first deleted edge
+            update_domtree!(result_bbs, domtree, true, 0; cache=domtree_cache::DomTreeCache)
+        else
+            domtree_delete_edge!(domtree, result_bbs, new_from, bb_rename_succ[to];
+                                 cache=domtree_cache::DomTreeCache)
+        end
     end
     # Check if the block is now dead
     if length(preds) == 0 || (domtree !== nothing && bb_unreachable(domtree, bb_rename_succ[to]))
-        to_succs = result_bbs[bb_rename_succ[to]].succs
-        for succ in copy(to_succs)
-            new_succ = findfirst(x::Int->x==succ, bb_rename_pred)
-            new_succ === nothing && continue
-            kill_edge_terminator!(compact, active_bb, to, new_succ)
-        end
+        push!(dead_bbs, Pair{Int,Int}(to, bb_rename_succ[to]))
         empty!(preds)
-        empty!(to_succs)
         if to < active_bb
             # Kill all statements in the block
             stmts = result_bbs[bb_rename_succ[to]].stmts
             for stmt in stmts
-                compact.result[stmt][:stmt] = nothing
+                compact[SSAValue(stmt)] = nothing
             end
             compact.result[last(stmts)][:stmt] = ReturnNode()
+            compact.result[last(stmts)][:type] = Union{} # with another type, DCE could delete it
         else
             # Tell compaction to not schedule this block. A value of -2 here
             # indicates that the block is not to be scheduled, but there should
@@ -1553,21 +1598,16 @@ function kill_edge_terminator!(compact::IncrementalCompact, active_bb::Int, from
         #       so we must be careful to stop at its last statement
         if to <= active_bb
             bb = result_bbs[bb_rename_succ[to]]
-            stmts = compacted_stmt_range(compact, bb, active_bb, to)
-            idx = first(stmts)
-            while idx <= last(stmts)
+            for idx in compacted_stmt_range(compact, bb, active_bb, to)
                 stmt = compact.result[idx][:stmt]
-                if stmt === nothing
-                    idx += 1
-                    continue
-                end
-                isa(stmt, PhiNode) || break
-                i = findfirst(x::Int32->x==bb_rename_pred[from], stmt.edges)
+                is_valid_phiblock_stmt(stmt) || break
+                isa(stmt, PhiNode) || continue
+                i = findfirst(x::Int32->x==new_from, stmt.edges)
                 if i !== nothing
+                    isassigned(stmt.values, i) && kill_current_use!(compact, stmt.values[i])
                     deleteat!(stmt.edges, i)
                     deleteat!(stmt.values, i)
                 end
-                idx += 1
             end
         else
             stmts = compact.ir.cfg.blocks[to].stmts
@@ -1590,6 +1630,20 @@ struct Refined
     Refined(@nospecialize(val)) = new(val)
 end
 
+"""
+    quoted(x)
+
+Return `x` made safe for inserting as a constant into IR. Besides the AST and IR nodes
+that `Base.quoted` wraps, this wraps the markers that the optimizer itself puts in the
+place of a value while it transforms IR. Otherwise a constant of one of these types in
+the user's code would be taken for such a marker.
+"""
+function quoted(@nospecialize(x))
+    if isa(x, Union{OldSSAValue, NewSSAValue, Refined, OOBToken, UndefToken, SkipToken})
+        return QuoteNode(x)
+    end
+    return Base.quoted(x)
+end
 
 # Whether `gr` names a primordial constant: a constant binding of `Core` or `Core.Intrinsics`
 # (a builtin, intrinsic, or core type) covering world age 1. The runtime keeps these immutable,
@@ -1653,9 +1707,12 @@ function process_node!(compact::IncrementalCompact, result_idx::Int, inst::Instr
             if !isa(cond, Bool)
                 condT = widenconditional(argextype(cond, compact))
                 isa(condT, Const) || @goto bail
+                condval = condT.val
+                # Leave the condition as it is if the branch throws: `condval` can be a `Symbol`
+                # or another value that would be evaluated here
+                isa(condval, Bool) || @goto bail
                 kill_current_use!(compact, cond)
-                cond = condT.val
-                isa(cond, Bool) || @goto bail
+                cond = condval
             end
             if cond
                 ssa_rename[idx] = nothing
@@ -1781,7 +1838,8 @@ function process_node!(compact::IncrementalCompact, result_idx::Int, inst::Instr
             values = Vector{Any}(undef, length(stmt.values))
             new_index = 1
             for old_index in 1:length(stmt.edges)
-                if stmt.edges[old_index] > 0
+                # 0 is the edge from the function entry, dead blocks have negative numbers
+                if stmt.edges[old_index] >= 0
                     edges[new_index] = stmt.edges[old_index]
                     if isassigned(stmt.values, old_index)
                         values[new_index] = stmt.values[old_index]
@@ -1821,8 +1879,10 @@ function process_node!(compact::IncrementalCompact, result_idx::Int, inst::Instr
             # Filter arguments that come from dead blocks
             values = Any[]
             for value in stmt.values
-                if isa(value, SSAValue)
-                    blk = block_for_inst(compact.ir.cfg, value.id)
+                # Only old numbers can be looked up. `do_rename_ssa` is false for a pending node. An
+                # `SSAValue` in it is a number in `compact.result`, so its block was not skipped.
+                if isa(value, OldSSAValue) || (do_rename_ssa && isa(value, SSAValue))
+                    blk = block_for_old_inst(compact, value.id)
                     if bb_rename_pred[blk] < 0
                         continue
                     end
@@ -1830,6 +1890,7 @@ function process_node!(compact::IncrementalCompact, result_idx::Int, inst::Instr
                 push!(values, value)
             end
         end
+        fold_constant_branches && push!(compact.phics, result_idx)
         result[result_idx][:stmt] = PhiCNode(process_phinode_values(values, late_fixup, already_inserted_phi_arg, result_idx, ssa_rename, used_ssas, new_new_used_ssas, do_rename_ssa, mark_refined!))
         result_idx += 1
     else
@@ -1929,7 +1990,8 @@ function finish_current_bb!(compact::IncrementalCompact, active_bb::Int,
     else
         skipped = true
     end
-    if compact.active_result_bb <= length(result_bbs)
+    # If `active_bb` was skipped, statements may already have been inserted into the active result bb
+    if !skipped && compact.active_result_bb <= length(result_bbs)
         new_bb = result_bbs[compact.active_result_bb]
         result_bbs[compact.active_result_bb] = BasicBlock(new_bb,
             StmtRange(compact.result_idx, last(new_bb.stmts)))
@@ -1940,17 +2002,22 @@ end
 """
     stmts_awaiting_insertion(compact::IncrementalCompact, idx::Int)
 
-Returns true if there are new/pending instructions enqueued for insertion into
-`compact` on any instruction in the range `1:idx`. Otherwise, returns false.
+Return true if there are new/pending instructions enqueued for insertion into
+`compact` on any instruction in the range `1:idx`. Otherwise, return false.
 """
 function stmts_awaiting_insertion(compact::IncrementalCompact, idx::Int)
+    return min(next_new_point(compact), next_pending_point(compact)) <= 2idx + 1
+end
 
-    new_node_waiting = compact.new_nodes_idx <= length(compact.perm) &&
-        compact.ir.new_nodes.info[compact.perm[compact.new_nodes_idx]].pos <= idx
-    pending_node_waiting = !isempty(compact.pending_perm) &&
-        compact.pending_nodes.info[compact.pending_perm[1]].pos <= idx
-
-    return new_node_waiting || pending_node_waiting
+# The `insertion_point` of the next node from `compact.ir.new_nodes`, and of the next pending one. If
+# they are the same, the former goes first, since the pending node was inserted later.
+function next_new_point(compact::IncrementalCompact, i::Int=compact.new_nodes_idx)
+    i > length(compact.perm) && return typemax(Int)
+    return insertion_point(compact.ir.new_nodes.info[compact.perm[i]])
+end
+function next_pending_point(compact::IncrementalCompact)
+    isempty(compact.pending_perm) && return typemax(Int)
+    return insertion_point(compact.pending_nodes.info[compact.pending_perm[1]])
 end
 
 function process_newnode!(compact::IncrementalCompact, new_idx::Int, new_node_entry::Instruction, new_node_info::NewNodeInfo, idx::Int, active_bb::Int, do_rename_ssa::Bool)
@@ -1963,8 +2030,8 @@ function process_newnode!(compact::IncrementalCompact, new_idx::Int, new_node_en
     # If this instruction has reverse affinity and we were at the end of a basic block,
     # finish it now.
     if new_node_info.attach_after && idx == last(bb.stmts)+1 && !stmts_awaiting_insertion(compact, idx-1)
-        active_bb += 1
         finish_current_bb!(compact, active_bb, old_result_idx)
+        active_bb += 1
     end
     return (old_result_idx, result_idx, active_bb)
 end
@@ -1974,6 +2041,16 @@ struct CompactPeekIterator
     start_idx::Int
     end_idx::Int
     include_stmts_before_start::Bool
+    pending::Vector{Int} # the entries of `compact.pending_perm` in this range, sorted by `pending_order`
+    function CompactPeekIterator(compact::IncrementalCompact, start_idx::Int, end_idx::Int,
+                                 include_stmts_before_start::Bool)
+        start_point = 2start_idx - include_stmts_before_start
+        end_point = end_idx > 0 ? 2end_idx : typemax(Int)
+        info = compact.pending_nodes.info
+        pending = filter(i::Int->start_point <= insertion_point(info[i]) <= end_point, compact.pending_perm)
+        sort!(pending; by=pending_order(compact).by)
+        return new(compact, start_idx, end_idx, include_stmts_before_start, pending)
+    end
 end
 CompactPeekIterator(compact::IncrementalCompact, start_idx::Int, end_idx::Int) =
     CompactPeekIterator(compact, start_idx, end_idx, false)
@@ -1983,41 +2060,25 @@ function CompactPeekIterator(compact::IncrementalCompact, start_idx::Int)
     return CompactPeekIterator(compact, start_idx, 0)
 end
 
-function entry_at_idx(entry::NewNodeInfo, idx::Int, start_idx::Int, include_stmts_before_start::Bool)
-    if entry.attach_after
-        if !include_stmts_before_start
-            entry.pos >= start_idx || return false
-        end
-        return entry.pos == idx - 1
-    else
-        return entry.pos == idx
-    end
-end
-
 function iterate(it::CompactPeekIterator, (idx, aidx, bidx)::NTuple{3, Int}=(it.start_idx, it.compact.new_nodes_idx, 1))
     if it.end_idx > 0 && idx > it.end_idx
         return nothing
     end
 
-    # TODO: Take advantage of the fact that these arrays are sorted
     # TODO: this return value design is horrible
     compact = it.compact
-    if compact.new_nodes_idx <= length(compact.perm)
-        new_nodes = compact.ir.new_nodes
-        for eidx in aidx:length(compact.perm)
-            if entry_at_idx(new_nodes.info[compact.perm[eidx]], idx, it.start_idx, it.include_stmts_before_start)
-                entry = new_nodes.stmts[compact.perm[eidx]]
-                return (entry[:stmt], (idx, eidx+1, bidx))
-            end
-        end
+    start_point = 2it.start_idx - it.include_stmts_before_start
+    while (new_point = next_new_point(compact, aidx)) < start_point
+        aidx += 1
     end
-    if !isempty(compact.pending_perm)
-        for eidx in bidx:length(compact.pending_perm)
-            if entry_at_idx(compact.pending_nodes.info[compact.pending_perm[eidx]], idx, it.start_idx, it.include_stmts_before_start)
-                entry = compact.pending_nodes.stmts[compact.pending_perm[eidx]]
-                return (entry[:stmt], (idx, aidx, eidx+1))
-            end
-        end
+    pending_point = bidx > length(it.pending) ? typemax(Int) :
+        insertion_point(compact.pending_nodes.info[it.pending[bidx]])
+    if new_point <= min(pending_point, 2idx)
+        entry = compact.ir.new_nodes.stmts[compact.perm[aidx]]
+        return (entry[:stmt], (idx, aidx+1, bidx))
+    elseif pending_point <= 2idx
+        entry = compact.pending_nodes.stmts[it.pending[bidx]]
+        return (entry[:stmt], (idx, aidx, bidx+1))
     end
     idx > length(compact.ir.stmts) && return nothing
     return (compact.ir.stmts[idx][:stmt], (idx + 1, aidx, bidx))
@@ -2040,7 +2101,7 @@ function iterate_compact(compact::IncrementalCompact)
     active_bb = compact.active_bb
 
     old_result_idx = compact.result_idx
-    if idx > length(compact.ir.stmts) && (compact.new_nodes_idx > length(compact.perm))
+    if idx > length(compact.ir.stmts) && !stmts_awaiting_insertion(compact, idx)
         return nothing
     end
     if length(compact.result) < old_result_idx
@@ -2060,20 +2121,19 @@ function iterate_compact(compact::IncrementalCompact)
         while !isempty(compact.pending_perm)
             info = compact.pending_nodes.info[compact.pending_perm[1]];
             info.pos <= compact.idx || break
-            heappop!(compact.pending_perm, By(x::Int -> compact.pending_nodes.info[x].pos))
+            heappop!(compact.pending_perm, pending_order(compact))
         end
         # Move to next block
         compact.idx += 1
         compact.active_bb += 1
         if finish_current_bb!(compact, active_bb, old_result_idx, true)
-            return iterate_compact(compact)
+            @goto restart
         else
             return Pair{Int,Int}(compact.idx-1, old_result_idx)
         end
     end
-    if compact.new_nodes_idx <= length(compact.perm) &&
-        (info = compact.ir.new_nodes.info[compact.perm[compact.new_nodes_idx]];
-         info.attach_after ? info.pos == idx - 1 : info.pos == idx)
+    new_point = next_new_point(compact)
+    if new_point <= 2idx && new_point <= next_pending_point(compact)
         new_idx = compact.perm[compact.new_nodes_idx]
         compact.new_nodes_idx += 1
         new_node_entry = compact.ir.new_nodes.stmts[new_idx]
@@ -2084,10 +2144,8 @@ function iterate_compact(compact::IncrementalCompact)
         compact.active_bb = active_bb
         old_result_idx == result_idx && @goto restart
         return Pair{Int,Int}(new_idx, old_result_idx)
-    elseif !isempty(compact.pending_perm) &&
-        (info = compact.pending_nodes.info[compact.pending_perm[1]];
-         info.attach_after ? info.pos == idx - 1 : info.pos == idx)
-        new_idx = heappop!(compact.pending_perm, By(x::Int -> compact.pending_nodes.info[x].pos))
+    elseif next_pending_point(compact) <= 2idx
+        new_idx = heappop!(compact.pending_perm, pending_order(compact))
         new_node_entry = compact.pending_nodes.stmts[new_idx]
         new_node_info = compact.pending_nodes.info[new_idx]
         new_idx += length(compact.ir.stmts) + length(compact.ir.new_nodes)
@@ -2123,7 +2181,13 @@ function maybe_erase_unused!(callback::Function, compact::IncrementalCompact, id
     inst = idx ≤ nresult ? compact.result[idx] : compact.new_new_nodes.stmts[idx-nresult]
     stmt = inst[:stmt]
     stmt === nothing && return false
-    inst[:type] === Bottom && return false
+    if inst[:type] === Bottom
+        # Keep a statement that does not return. But a φ, φᶜ or ϒ node with this type just has
+        # no defined value. Still keep a ϒ node with an operand: irinterp takes it for a
+        # statement that does not return, and can end a block without successors with it.
+        isa(stmt, PhiNode) || isa(stmt, PhiCNode) ||
+            (isa(stmt, UpsilonNode) && !isdefined(stmt, :val)) || return false
+    end
     if !has_flag(inst, IR_FLAGS_REMOVABLE)
         add_flag!(inst, IR_FLAG_UNUSED)
         return false
@@ -2147,24 +2211,27 @@ struct FixedNode
     FixedNode(@nospecialize(node), needs_fixup::Bool) = new(node, needs_fixup)
 end
 
-function fixup_phinode_values!(compact::IncrementalCompact, old_values::Vector{Any}, reify_new_nodes::Bool)
+function fixup_phinode_values!(compact::IncrementalCompact, old_values::Vector{Any}, reify_new_nodes::Bool,
+                               arg_replacements::Union{Nothing,Vector{Any}})
     values = Vector{Any}(undef, length(old_values))
     fixup = false
     for i = 1:length(old_values)
         isassigned(old_values, i) || continue
-        (; node, needs_fixup) = fixup_node(compact, old_values[i], reify_new_nodes)
+        (; node, needs_fixup) = fixup_node(compact, old_values[i], reify_new_nodes, arg_replacements)
         fixup |= needs_fixup
         values[i] = node
     end
     return (values, fixup)
 end
 
-function fixup_node(compact::IncrementalCompact, @nospecialize(stmt), reify_new_nodes::Bool)
+# `arg_replacements` are the values of the arguments of `compact.ir` if it is being inlined
+function fixup_node(compact::IncrementalCompact, @nospecialize(stmt), reify_new_nodes::Bool,
+                    arg_replacements::Union{Nothing,Vector{Any}})
     if isa(stmt, PhiNode)
-        (node, needs_fixup) = fixup_phinode_values!(compact, stmt.values, reify_new_nodes)
+        (node, needs_fixup) = fixup_phinode_values!(compact, stmt.values, reify_new_nodes, arg_replacements)
         return FixedNode(PhiNode(stmt.edges, node), needs_fixup)
     elseif isa(stmt, PhiCNode)
-        (node, needs_fixup) = fixup_phinode_values!(compact, stmt.values, reify_new_nodes)
+        (node, needs_fixup) = fixup_phinode_values!(compact, stmt.values, reify_new_nodes, arg_replacements)
         return FixedNode(PhiCNode(node), needs_fixup)
     elseif isa(stmt, NewSSAValue)
         @assert stmt.id < 0
@@ -2179,16 +2246,21 @@ function fixup_node(compact::IncrementalCompact, @nospecialize(stmt), reify_new_
         if isa(node, Refined)
             node = node.val
         end
+        if isa(node, Argument) && arg_replacements !== nothing
+            # When the inliner substituted the arguments in the user of `stmt`,
+            # it was not known yet that compaction replaces `stmt` by one.
+            node = arg_replacements[node.n]
+        end
         needs_fixup = false
         if isa(node, NewSSAValue)
-            (;node, needs_fixup) = fixup_node(compact, node, reify_new_nodes)
+            (;node, needs_fixup) = fixup_node(compact, node, reify_new_nodes, arg_replacements)
         end
         if isa(node, SSAValue)
             compact.used_ssas[node.id] += 1
         elseif isa(node, NewSSAValue)
             compact.new_new_used_ssas[-node.id] += 1
         elseif isa(node, OldSSAValue)
-            return fixup_node(compact, node, reify_new_nodes)
+            return fixup_node(compact, node, reify_new_nodes, arg_replacements)
         end
         return FixedNode(node, needs_fixup)
     else
@@ -2197,7 +2269,7 @@ function fixup_node(compact::IncrementalCompact, @nospecialize(stmt), reify_new_
         for ur in urs
             val = ur[]
             if isa(val, Union{NewSSAValue, OldSSAValue})
-                (;node, needs_fixup) = fixup_node(compact, val, reify_new_nodes)
+                (;node, needs_fixup) = fixup_node(compact, val, reify_new_nodes, arg_replacements)
                 fixup |= needs_fixup
                 ur[] = node
             end
@@ -2206,7 +2278,8 @@ function fixup_node(compact::IncrementalCompact, @nospecialize(stmt), reify_new_
     end
 end
 
-function just_fixup!(compact::IncrementalCompact, new_new_nodes_offset::Union{Int, Nothing} = nothing, late_fixup_offset::Union{Int, Nothing} = nothing)
+function just_fixup!(compact::IncrementalCompact, new_new_nodes_offset::Union{Int, Nothing} = nothing, late_fixup_offset::Union{Int, Nothing} = nothing,
+                     arg_replacements::Union{Nothing,Vector{Any}} = nothing)
     if new_new_nodes_offset === late_fixup_offset === nothing # only do this appending in non_dce_finish!
         resize!(compact.used_ssas, length(compact.result))
         append!(compact.used_ssas, compact.new_new_used_ssas)
@@ -2217,7 +2290,7 @@ function just_fixup!(compact::IncrementalCompact, new_new_nodes_offset::Union{In
     for i in off:length(compact.late_fixup)
         idx = compact.late_fixup[i]
         stmt = compact.result[idx][:stmt]
-        (;node, needs_fixup) = fixup_node(compact, stmt, late_fixup_offset === nothing)
+        (;node, needs_fixup) = fixup_node(compact, stmt, late_fixup_offset === nothing, arg_replacements)
         (stmt === node) || (compact.result[idx][:stmt] = node)
         if needs_fixup
             compact.late_fixup[set_off] = idx
@@ -2231,7 +2304,7 @@ function just_fixup!(compact::IncrementalCompact, new_new_nodes_offset::Union{In
     for idx in off:length(compact.new_new_nodes)
         new_node = compact.new_new_nodes.stmts[idx]
         stmt = new_node[:stmt]
-        (;node) = fixup_node(compact, stmt, late_fixup_offset === nothing)
+        (;node) = fixup_node(compact, stmt, late_fixup_offset === nothing, arg_replacements)
         if node !== stmt
             new_node[:stmt] = node
         end
@@ -2254,9 +2327,37 @@ end
 
 null_dce_callback(x::SSAValue) = return
 
+# Folding a branch can show that a block is dead after a `PhiCNode` that takes a value from it was
+# compacted. The `UpsilonNode` of such a value is gone: either `kill_edge_terminator!` deleted it, or
+# it never was compacted, and then `ssa_rename` still has its old number.
+function prune_phic_nodes!(compact::IncrementalCompact)
+    (; ir, result, ssa_rename, phics) = compact
+    (; bb_rename_pred) = compact.cfg_transform
+    for idx in phics
+        stmt = result[idx][:stmt]
+        isa(stmt, PhiCNode) || continue # deleted, too
+        filter!(stmt.values) do @nospecialize val
+            is_counted = isa(val, SSAValue) # the use of an `OldSSAValue` is counted by `just_fixup!`
+            if isa(val, OldSSAValue)
+                # A pending node is not in the CFG of `ir`, but keeps its old number if it is never compacted
+                is_dead = is_pending(compact, val) ? ssa_rename[val.id] === val :
+                    bb_rename_pred[block_for_inst(ir, val.id)] < 0
+                is_dead && return false
+                val = ssa_rename[val.id]
+            end
+            isa(val, SSAValue) || return true # only drop what is known to be dead
+            upsilon = result[val.id][:stmt]
+            (upsilon === nothing || isa(upsilon, ReturnNode)) || return true
+            is_counted && kill_current_use!(compact, val)
+            return false
+        end
+    end
+end
+
 function non_dce_finish!(compact::IncrementalCompact)
     result_idx = compact.result_idx
     resize!(compact.result, result_idx - 1)
+    prune_phic_nodes!(compact)
     just_fixup!(compact)
     if !did_just_finish_bb(compact)
         # Finish the bb now
@@ -2292,7 +2393,10 @@ function complete(compact::IncrementalCompact)
         resize!(compact.result, length(compact.result) - nundef)
     end
 
-    return IRCode(compact.ir, compact.result, cfg, compact.new_new_nodes)
+    ir = IRCode(compact.ir, compact.result, cfg, compact.new_new_nodes)
+    domtree = compact.cfg_transform.domtree
+    (domtree === nothing || isempty(domtree.nodes)) && return ir # no CFG edge was deleted
+    return ensure_domsorted(ir, domtree)
 end
 
 function compact!(code::IRCode, allow_cfg_transforms::Bool=false)
@@ -2332,3 +2436,9 @@ struct InsertBefore{T<:Union{IRCode, IncrementalCompact}} <: Inserter
     pos::SSAValue
 end
 (i::InsertBefore)(newinst::NewInstruction) = insert_node!(i.src, i.pos, newinst)
+
+struct InsertAfter{T<:Union{IRCode, IncrementalCompact}} <: Inserter
+    src::T
+    pos::SSAValue
+end
+(i::InsertAfter)(newinst::NewInstruction) = insert_node!(i.src, i.pos, newinst, #=attach_after=#true)

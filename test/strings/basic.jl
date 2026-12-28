@@ -1221,6 +1221,22 @@ end
     @test sprint(showerror, err) == "StringIndexError: invalid index [1]"
 end
 
+@testset "length of a SubString that starts inside a character" begin
+    # as many characters as iteration gives, like a `String` with the same code units
+    for s in ("é", "aé∀𝄞!", "∀\x80\xf0\x9f", "\xf8\x80\x80a"), i in 2:ncodeunits(s)
+        n = ncodeunits(s) - i + 1
+        t = String(codeunits(s)[i:end])
+        for ss in (Base.raw_substring(s, i, n), Base.raw_substring(Base.StringView(codeunits(s)), i, n))
+            @test ss == t
+            @test length(ss) == length(t)
+            @test collect(ss) == [c for c in ss] == collect(t)
+            @test collect(eachindex(ss)) == collect(eachindex(t))
+            @test collect(Iterators.reverse(ss)) == reverse(collect(t))
+            @test collect(Iterators.reverse(eachindex(ss))) == reverse(collect(eachindex(t)))
+        end
+    end
+end
+
 @testset "summary" begin
     @test sprint(summary, "foα") == "4-codeunit String"
     @test sprint(summary, SubString("foα", 2)) == "3-codeunit SubString{String}"

@@ -23,6 +23,8 @@ struct ScopeInfo
     # See `LambdaBindings`. Nothing if not a lambda scope.  This is the final
     # collecting place for locals going in to closure conversion.
     locals_capt::Union{Nothing, Dict{IdTag,Bool}}
+    # The children of the `:block` that this scope is converted to
+    stmts::Vector{SyntaxTree}
 end
 
 function ScopeInfo(ctx, parent_id, ex::SyntaxTree)
@@ -47,10 +49,14 @@ function ScopeInfo(ctx, parent_id, ex::SyntaxTree)
     end
     s = ScopeInfo(
         id, parent_id, lambda_id, ex, is_permeable, is_lifted,
-        Dict{NameKey, SyntaxTree}(), Dict{NameKey,IdTag}(), lambda_bindings)
+        Dict{NameKey, SyntaxTree}(), Dict{NameKey,IdTag}(), lambda_bindings,
+        SyntaxList())
     push!(ctx.scopes, s)
     return s
 end
+
+# The children of a `:_while` or `:_do_while`
+const LoopStmts = Vector{SyntaxTree}
 
 mutable struct ScopeResolutionContext <: AbstractLoweringContext
     const layer::ScopeLayer
@@ -68,14 +74,30 @@ mutable struct ScopeResolutionContext <: AbstractLoweringContext
     # Every static parameter corresponds to some typevar (top-level local)
     # required to create this method
     const sp_typevars::Dict{IdTag, IdTag}
-    # Typevars referenced in each typevar's bounds.  Closures capturing a static
-    # parameter must also capture the sparams of its typevar's dependencies
+    # Typevars and static parameters referenced in each typevar's bounds.  A
+    # closure that captures a static parameter must also capture the static
+    # parameters that the bounds of its typevar refer to
     const tv_deps::Dict{IdTag, Vector{IdTag}}
     const enable_soft_scopes::Bool
     const world::UInt
-    # hack: if `thisfunction` appears in a lambda's body, generate a local `f`,
-    # store it here, and assign `f = slot1` in lambda body resolution
+    # hack: if `thisfunction` appears in a lambda's body or return type, generate a
+    # local and store it here.  In front of both, it is assigned the argument marked
+    # `thisfunction_original`, or the first argument if none is marked.
     const thisfunction_var::Dict{ScopeId, IdTag}
+    # The scope of each `@label`, by name and lambda, and that of each `@goto`,
+    # with the loops around it, and whether the label of the `@goto` comes first
+    const label_scopes::Dict{Tuple{NameKey, ScopeId}, Tuple{SyntaxTree, ScopeId, Vector{LoopStmts}}}
+    const goto_scopes::Vector{Tuple{SyntaxTree, ScopeId, Vector{LoopStmts}, Bool}}
+    # The loops around the expression that is being resolved
+    const loops::Vector{LoopStmts}
+    # The scope of the first `function_decl` of each function in each lambda, apart
+    # from those for `function f end`.  If the function is local, closure conversion
+    # creates its closure there.
+    const closure_scopes::Dict{Tuple{IdTag, ScopeId}, ScopeId}
+    # For lambdas with a `@nospecialize` or `@specialize` without arguments in
+    # the body: whether the last one was `@nospecialize`.  Entry 0 is for the
+    # module, which is what these annotations apply to at top level.
+    const nospecialize::Dict{ScopeId, Bool}
 end
 
 function contains_softscope_marker(ex)
@@ -94,6 +116,12 @@ is_top_scope(scope::ScopeInfo) = scope.parent_id === 0
 enclosing_lambda(ctx, scope::ScopeInfo) = ctx.scopes[scope.lambda_id]
 parent(ctx, scope::ScopeInfo) = is_top_scope(scope) ? nothing :
     ctx.scopes[scope.parent_id]
+function encloses(ctx, outer::ScopeId, inner::ScopeId)
+    while inner > outer # scopes are numbered from the outside in
+        inner = ctx.scopes[inner].parent_id
+    end
+    inner == outer
+end
 
 _var_str(v) = v === :local ? "local variable" :
     v === :global ? "global variable" :
@@ -162,7 +190,8 @@ function declare_in_scope!(ctx, scope::ScopeInfo, ex, bk::Symbol;
         @jl_assert ex.mod === nothing ex
         bid = _new_binding(ctx.bindings, ex, nk.name, bk;
                          is_internal, is_nospecialize, is_specialize,
-                         is_ambiguous_local).id
+                         is_ambiguous_local,
+                         is_signature_local=head(scope.node_id) === :method_defs).id
     end
     if !(ex.mod isa Module)
         scope.vars[nk] = bid
@@ -202,9 +231,27 @@ function ensure_captured!(
         @jl_assert !isnothing(s2) (
             binding_ex(ctx, b),
             "tried to capture local before declaration in any parent")
-        ensure_captured!(ctx, b, s2)
+        is_from_lifted_scope(ctx, b, lam) || ensure_captured!(ctx, b, s2)
     end
     nothing
+end
+
+# Whether the closure with the lambda `lam` gets the local `b` from lifted code
+# around it, e.g. from the signature of another method.  That code runs in the
+# top-level thunk, so the function which the method is in has nothing to capture.
+function is_from_lifted_scope(ctx, b, lam::ScopeInfo)
+    scope = parent(ctx, lam)
+    # The closure is created outside of the `method_defs` that `lam` is a method
+    # of.  The lambda of an opaque closure isn't a method.
+    if head(scope.node_id) === :method_defs &&
+            !getmeta(lam.node_id[1][1], :is_opaque_closure_self, false)
+        scope = parent(ctx, scope)
+    end
+    while scope.is_lifted
+        b.id in values(scope.vars) && return true
+        scope = parent(ctx, scope)
+    end
+    return false
 end
 
 function needs_resolution(ex)
@@ -213,7 +260,8 @@ function needs_resolution(ex)
 end
 
 # Resolve a (sym, layer) in the current scope.  GlobalRefs may skip this step.
-function resolve_name(ctx, ex; exclude_toplevel_globals=false)
+function resolve_name(ctx, ex; exclude_toplevel_globals=false,
+                      exclude_typevars=false)
     # TODO: probably want to cache these lookups
     nk = NameKey(ex)
     ex.mod isa Module || for sid in Iterators.reverse(ctx.scope_stack)
@@ -221,6 +269,7 @@ function resolve_name(ctx, ex; exclude_toplevel_globals=false)
         isnothing(bid) && continue
         b = get_binding(ctx, bid)
         if b.kind === :typevar
+            exclude_typevars && continue
             # only visible to lifted scopes in the same lambda (we should only
             # hit this when we filter sparams with `used_typevars`)
             s0 = ctx.scopes[ctx.scope_stack[end]]
@@ -234,12 +283,13 @@ function resolve_name(ctx, ex; exclude_toplevel_globals=false)
     return nothing
 end
 
-# Collect typevar bindings referenced in `ex` (a resolved typevar bound)
+# Collect the bindings of typevars and static parameters referenced in `ex` (a
+# resolved typevar bound)
 function _typevar_refs!(out, ctx, ex)
     k = head(ex)
     if k == :bindingid
         b = get_binding(ctx, ex)
-        b.kind === :typevar && !(b.id in out) && push!(out, b.id)
+        b.kind in (:typevar, :static_parameter) && !(b.id in out) && push!(out, b.id)
     elseif !is_leaf(ex) && needs_resolution(ex)
         foreach(e->_typevar_refs!(out, ctx, e), children(ex))
     end
@@ -289,6 +339,23 @@ function _find_scope_decls!(ctx, scope, ex)
         end
     end
     nothing
+end
+
+# The scope in which to declare the local `ex`, which is assigned in `scope`.
+# This is `scope`, unless `ex` is the internal function with the body of a keyword
+# method of a local function `f` that already has a method in this lambda.  The
+# closure `f` is created at its first method and captures `ex`, so `ex` has to
+# exist there: use the innermost scope that contains both.  The scope of `f` can be
+# too wide: closures from different iterations of a loop need an `ex` each.
+function kw_body_scope(ctx, scope::ScopeInfo, ex)
+    f = getmeta(ex, :kw_body_of, nothing)
+    b = isnothing(f) ? nothing : resolve_name(ctx, f)
+    (isnothing(b) || b.kind !== :local) && return scope
+    sid = get(ctx.closure_scopes, (b.id, scope.lambda_id), scope.id)
+    while !(sid in ctx.scope_stack)
+        sid = ctx.scopes[sid].parent_id
+    end
+    return ctx.scopes[sid]
 end
 
 # Produce a complete ScopeInfo and add it to the stack of active scopes.  This
@@ -351,7 +418,7 @@ function enter_scope!(ctx, ex)
                     declare_in_scope!(ctx, scope, ex, :local; is_ambiguous_local=true)
                 end
             else
-                declare_in_scope!(ctx, scope, ex, :local)
+                declare_in_scope!(ctx, kw_body_scope(ctx, scope, ex), ex, :local)
             end
         elseif b.kind === :global
             # Assign to existing global if one of (1) we're at top level, (2)
@@ -378,7 +445,8 @@ end
 
 function add_local_decls!(ctx, stmts, srcref, scope)
     # Add local decls to start of block so that closure conversion can
-    # initialize if necessary.
+    # initialize if necessary.  Call this after resolving the block, because an
+    # inner scope can add variables, see `kw_body_scope`.
     for id in sort!(collect(values(scope.vars)))
         binfo = get_binding(ctx, id)
         if binfo.kind == :local
@@ -387,8 +455,22 @@ function add_local_decls!(ctx, stmts, srcref, scope)
     end
 end
 
+# This doesn't copy `scope.stmts`, because `handle_jumps_into_scopes!` may add to them
+scope_stmts_block(ex, scope) =
+    @mknode(;source=ex, context=ex.context, head=:block, children=scope.stmts)
+
 function _resolve_scopes(ctx::ScopeResolutionContext, ex::SyntaxTree,
                          @nospecialize(scope::Union{Nothing, ScopeInfo}))
+    # Calls can be nested deeply, as in a long sum. Don't use the large stack frame of
+    # `_resolve_scopes_form` for each level.
+    if head(ex) === :call && scope isa ScopeInfo && needs_resolution(ex)
+        return mapchildren(e->_resolve_scopes(ctx, e, scope), ex)
+    end
+    return _resolve_scopes_form(ctx, ex, scope)
+end
+
+@noinline function _resolve_scopes_form(ctx::ScopeResolutionContext, ex::SyntaxTree,
+                                        @nospecialize(scope::Union{Nothing, ScopeInfo}))
     k = head(ex)
     @jl_assert scope isa ScopeInfo || k === :lambda ||
         k === :toplevel_lambda || k === :generated_lambda ex
@@ -409,8 +491,34 @@ function _resolve_scopes(ctx::ScopeResolutionContext, ex::SyntaxTree,
         newleaf(ex, :bindingid, b.id)
     elseif k === :bindingid
         ex
+    elseif k === :symboliclabel
+        label = @mknode(ex)
+        ctx.label_scopes[(NameKey(ex), scope.lambda_id)] = (label, scope.id, copy(ctx.loops))
+        label
+    elseif k === :symbolicgoto
+        goto = @mknode(ex)
+        label = get(ctx.label_scopes, (NameKey(ex), scope.lambda_id), nothing)
+        # This jumps back, maybe from code that runs after a jump into a scope
+        isnothing(label) || mark_skipping_label!(label[1])
+        push!(ctx.goto_scopes, (goto, scope.id, copy(ctx.loops), !isnothing(label)))
+        goto
+    elseif k === :_while || k === :_do_while
+        # This doesn't copy `loop`, because `handle_jumps_into_scopes!` may change it
+        loop = SyntaxList()
+        push!(ctx.loops, loop)
+        for e in children(ex)
+            push!(loop, _resolve_scopes(ctx, e, scope))
+        end
+        pop!(ctx.loops)
+        @mknode(ex; children=loop)
     elseif k == :softscope
         newleaf(ex, :tombstone)
+    elseif is_argwide_nospecialize_meta(ex)
+        let lam = enclosing_lambda(ctx, scope)
+            key = head(lam.node_id) === :toplevel_lambda ? 0 : lam.id
+            ctx.nospecialize[key] = syntax_name(ex[1]) == "nospecialize"
+        end
+        ex
     elseif !needs_resolution(ex)
         ex
     elseif k == :local
@@ -457,41 +565,53 @@ function _resolve_scopes(ctx::ScopeResolutionContext, ex::SyntaxTree,
             syntax_id(arg_bindings[1])
         end
         body = _resolve_scopes(ctx, ex[3], newscope)
-        body_stmts = SyntaxList()
+        rett = numchildren(ex) == 4 ?
+            _resolve_scopes(ctx, ex[4], newscope) : nothing
+        body_stmts = newscope.stmts
         add_local_decls!(ctx, body_stmts, ex, newscope)
         thisfunction = get(ctx.thisfunction_var, newscope.id, nothing)
         if thisfunction !== nothing
-            tfself = arg_bindings[1] # different from self_id in kw cases
+            tfself = arg_bindings[1]
+            # In the body method of a function with keywords, the marked argument is not
+            # `self_id`
             for i in eachindex(children(ex[1]))
                 getmeta(ex[1][i], :thisfunction_original, false) &&
                     (tfself = arg_bindings[i])
             end
             push!(body_stmts, @ast ctx ex [:(=) thisfunction::bindingid tfself])
         end
-        if head(body) == :block
+        if !isnothing(rett)
+            # The return type can use and assign arguments and the body's outermost local
+            # variables.  Evaluate it after the `:local` statements above, which can make
+            # these variables undefined or give them a new box.  `closure_convert_lambda`
+            # puts the boxes of arguments in front of all these statements.
+            push!(body_stmts, @ast ctx rett [:return_type rett])
+        end
+        if head(ex[3]) == :block && numchildren(body) > 0
             append!(body_stmts, children(body))
         else
+            # `handle_jumps_into_scopes!` may add to this block, if `ex[3]` is a scope.
+            # An empty block has to stay: as the last statement, it returns `nothing`
             push!(body_stmts, body)
         end
-        ret_var = numchildren(ex) == 4 ?
-            _resolve_scopes(ctx, ex[4], newscope) : nothing
         pop!(ctx.scope_stack)
         @ast ctx ex [k
-            LambdaBindings(self_id, newscope.id, newscope.locals_capt)::lambdabindings
+            LambdaBindings(self_id, newscope.id, newscope.locals_capt,
+                           get(ctx.nospecialize, newscope.id, ctx.nospecialize[0])
+                           )::lambdabindings
             arg_bindings
             [:block sparam_bindings...]
-            [:block body_stmts...]
-            ret_var
+            scope_stmts_block(ex, newscope)
         ]
     elseif k == :scope_block
         newscope = enter_scope!(ctx, ex)
-        stmts = SyntaxList()
+        # Add the declarations last, see `add_local_decls!`
+        body = _resolve_scopes(ctx, children(ex)[2:end], newscope)
+        stmts = newscope.stmts
         add_local_decls!(ctx, stmts, ex, newscope)
-        for e in children(ex)[2:end]
-            push!(stmts, _resolve_scopes(ctx, e, newscope))
-        end
+        append!(stmts, body)
         pop!(ctx.scope_stack)
-        @ast ctx ex [:block stmts...]
+        scope_stmts_block(ex, newscope)
     elseif k == :method_defs
         newscope = enter_scope!(ctx, ex)
         mname = _resolve_scopes(ctx, ex[1], scope)
@@ -509,11 +629,13 @@ function _resolve_scopes(ctx::ScopeResolutionContext, ex::SyntaxTree,
                 push!(tvs, @ast ctx tv [:(=) binding_ex(ctx, bid) rhs])
             end
         end
-        stmts = SyntaxList()
+        body = _resolve_scopes(ctx, ex[3], newscope)
+        # The declarations come first because the typevar bounds may use them
+        stmts = newscope.stmts
         add_local_decls!(ctx, stmts, ex, newscope)
-        push!(stmts, _resolve_scopes(ctx, ex[3], newscope))
+        append!(stmts, tvs)
         pop!(ctx.scope_stack)
-        @ast ctx ex [:method_defs mname [:block tvs...] [:block stmts...]]
+        @ast ctx ex [:method_defs mname scope_stmts_block(ex, newscope) [:block body]]
     elseif k == :islocal
         e1 = ex[1]
         islocal = head(e1) == :identifier &&
@@ -580,10 +702,17 @@ function _resolve_scopes(ctx::ScopeResolutionContext, ex::SyntaxTree,
         etype = extension_type(ex)
         if etype == "require_existing_locals"
             for v in ex[2:end]
-                b = resolve_name(ctx, v)
-                if isnothing(b) || !(b.kind in (:local, :argument))
+                # A variable declared `global` is fine too, except at top level:
+                # outside of soft scope, the loop would assign a new local then
+                b = resolve_name(ctx, v; exclude_toplevel_globals=true)
+                if isnothing(b) || !(b.kind in (:local, :argument, :global))
                     throw(LoweringError(v, "`outer` annotations must match with a local variable in an outer scope but no such variable was found"))
                 end
+            end
+        elseif etype == "not_global_function"
+            b = resolve_name(ctx, ex[2])
+            if isnothing(b) || b.kind === :global
+                throw(LoweringError(ex[2], "function name conflicts with static parameter `$(syntax_name(ex[2]))`"))
             end
         elseif etype == "global_toplevel_only"
             if !is_top_scope(scope)
@@ -594,6 +723,15 @@ function _resolve_scopes(ctx::ScopeResolutionContext, ex::SyntaxTree,
             if !is_top_scope(enclosing_lambda(ctx, scope))
                 e = ex[2][1]
                 throw(LoweringError(e, "this syntax is only allowed in top level code"))
+            end
+        elseif etype == "nospecialize" || etype == "specialize"
+            v = ex[2]
+            b = resolve_name(ctx, v)
+            is_own = !isnothing(b) && b.lambda_id == enclosing_lambda(ctx, scope).id
+            # flisp only rejects locals, and ignores other non-arguments
+            if is_own && b.kind === :local ||
+                !(is_own && b.kind === :argument) && !is_flisp_compat(v)
+                throw(LoweringError(v, "`@$etype` applied to `$(syntax_name(v))`, which is not an argument of this function"))
             end
         else
             @jl_assert false (ex, "unknown syntax assertion")
@@ -619,8 +757,20 @@ function _resolve_scopes(ctx::ScopeResolutionContext, ex::SyntaxTree,
                     global method definition needs to be placed at the top \
                     level, or use `eval()`"""))
             end
+            getmeta(ex, :no_methods, false) ||
+                get!(ctx.closure_scopes, (syntax_id(name), scope.lambda_id), scope.id)
         end
         resolved
+    elseif k == :function_type || k == :method
+        # The first child is usually the name of the function.  A static
+        # parameter can have the same name, as in `T(x::T) where T`, but doesn't
+        # hide a local function here.  It does hide a global one (see issue
+        # #32531).
+        f = head(ex[1]) === :identifier ?
+            resolve_name(ctx, ex[1]; exclude_typevars=true) : nothing
+        fname = !isnothing(f) && f.kind === :local ?
+            newleaf(ex[1], :bindingid, f.id) : _resolve_scopes(ctx, ex[1], scope)
+        @ast ctx ex [k fname _resolve_scopes(ctx, children(ex)[2:end], scope)...]
     elseif k == :constdecl
         if !is_top_scope(enclosing_lambda(ctx, scope))
             throw(LoweringError(ex, "unsupported `const` inside function"))
@@ -655,6 +805,67 @@ function _resolve_scopes(ctx::ScopeResolutionContext, exs::AbstractVector, scope
         push!(out, _resolve_scopes(ctx, e, scope))
     end
     out
+end
+
+# Code after such a label may run although the start of the scope around it was skipped
+mark_skipping_label!(label) = setmeta!(label, :skips_scope_start, true)
+
+# `@goto` can enter a scope from outside.  That skips the start of the scope, so what
+# happens there to its locals can't be relied on.  Also declare them at the start of the
+# scopes around it, up to the first one that `@goto` doesn't enter like that.  So they are
+# new if one of these scopes starts again, as in the next iteration of a loop, but not if
+# `@goto` leaves their scope and comes back.
+#
+# `@goto` can also enter a loop from outside.  Then the next iteration can start without
+# the assignments between the `@goto` and the loop, as if there was a `@label` at the start
+# of the loop.  The first such `@goto` gets the name of that label, unless one comes after
+# the loop, so that binding_analysis.jl can keep the variables that are assigned before all
+# of them.
+function handle_jumps_into_scopes!(ctx)
+    entered = Set{ScopeId}()
+    # with the first `@goto` that enters it, or `nothing` if one comes after the loop
+    entered_loops = Tuple{LoopStmts, Union{Nothing, SyntaxTree}}[]
+    for (goto, goto_scope, goto_loops, back) in ctx.goto_scopes
+        key = (NameKey(goto), ctx.scopes[goto_scope].lambda_id)
+        haskey(ctx.label_scopes, key) || continue # `linearize_ir` will throw an error
+        label, id, loops = ctx.label_scopes[key]
+        while !encloses(ctx, id, goto_scope)
+            mark_skipping_label!(label)
+            push!(entered, id)
+            id = ctx.scopes[id].parent_id
+        end
+        for loop in loops
+            any(l -> l === loop, goto_loops) && continue
+            i = findfirst(l -> l[1] === loop, entered_loops)
+            if isnothing(i)
+                push!(entered_loops, (loop, back ? nothing : goto))
+            elseif back
+                entered_loops[i] = (loop, nothing)
+            end
+        end
+    end
+    for id in sort!(collect(entered))
+        scope = ctx.scopes[id]
+        decls = SyntaxList()
+        for var in sort!(collect(values(scope.vars)))
+            b = get_binding(ctx, var)
+            b.kind === :local || continue
+            b.is_decl_skippable = true
+            push!(decls, @ast ctx scope.node_id [:local binding_ex(ctx, var) true::value])
+        end
+        while id in entered
+            id = ctx.scopes[id].parent_id
+            prepend!(ctx.scopes[id].stmts, decls)
+        end
+    end
+    for (i, (loop, goto)) in enumerate(entered_loops)
+        first = loop[1]
+        name = "#start of loop $i#"
+        label = newleaf(first, :symboliclabel, name)
+        mark_skipping_label!(label)
+        loop[1] = @ast ctx first [:block label first]
+        isnothing(goto) || setmeta!(goto, :starts, [getmeta(goto, :starts, String[])::Vector{String}; name])
+    end
 end
 
 #-------------------------------------------------------------------------------
@@ -710,31 +921,6 @@ function init_closure_bindings!(ctx, fname)
     end
 end
 
-# sparams, globals, and top-level locals interpolated into global methods are OK
-# (the last may or may not work intentionally)
-function static_eval_disallowed_binding(ctx, ex)
-    k = head(ex)
-    if k == :bindingid
-        b = get_binding(ctx, syntax_id(ex))
-        if b.kind != :global && b.kind != :static_parameter
-            lam = ctx.scopes[ctx.lambda_bindings.scope_id]
-            if is_top_scope(lam) ||
-                !(b.lambda_id == top_scope(ctx).id &&
-                enclosing_lambda(ctx, parent(ctx, lam)).id == top_scope(ctx).id)
-                return ex
-            end
-        end
-    elseif !is_leaf(ex) && !is_quoted(ex)
-        for e in children(ex)
-            r = static_eval_disallowed_binding(ctx, e)
-            if !isnothing(r)
-                return r
-            end
-        end
-    end
-    return nothing
-end
-
 function add_assign!(b::BindingInfo)
     b.is_assigned_once = !b.is_assigned
     b.is_assigned = true
@@ -751,19 +937,20 @@ function expand_captured_sp_deps!(ctx, cb::ClosureBindings)
     while !isempty(todo)
         sp = pop!(todo)
         owner = ctx.scopes[get_binding(ctx, sp).lambda_id]
-        for dep_tv in get(ctx.tv_deps, ctx.sp_typevars[sp], ())
-            # The sparam for dep_tv in the same lambda that owns `sp`
-            dep_sp = nothing
-            for id in keys(owner.locals_capt)
+        for dep in get(ctx.tv_deps, ctx.sp_typevars[sp], ())
+            # In the body of its method, `dep` is an sparam already.  In the
+            # signature it is a typevar: find its sparam in the lambda that owns `sp`
+            dep_sp = get_binding(ctx, dep).kind === :static_parameter ? dep : nothing
+            isnothing(dep_sp) && for id in keys(owner.locals_capt)
                 b = get_binding(ctx, id)
                 if b.kind === :static_parameter &&
-                        get(ctx.sp_typevars, b.id, IdTag(0)) == dep_tv
+                        get(ctx.sp_typevars, b.id, IdTag(0)) == dep
                     dep_sp = id
                     break
                 end
             end
             isnothing(dep_sp) && throw(LoweringError(
-                binding_ex(ctx, dep_tv), "unimplemented capture in sparam bounds"))
+                binding_ex(ctx, dep), "unimplemented capture in sparam bounds"))
             dep_sp in sps && continue
             push!(sps, dep_sp)
             push!(cb.capt_sp, dep_sp)
@@ -777,6 +964,15 @@ function closure_key(ctx, ex)
     @jl_assert head(ex) === :bindingid ex
     ClosureKey(syntax_id(ex), ctx.lambda_bindings.scope_id)
 end
+
+# `function f end` doesn't create the closure `f` if the same lambda also defines
+# methods of `f`.  The first of these in the source creates it: the closure stores
+# the captured variables, and those of an inner scope don't exist yet at
+# `function f end`.
+function is_redundant_function_decl(ctx, ck, ex)
+    getmeta(ex, :no_methods, false) && !isempty(ctx.closure_bindings[ck].lambdas)
+end
+
 function current_closure_bindings(ctx)
     isempty(ctx.closure_key_stack) && return nothing
     get(ctx.closure_bindings, ctx.closure_key_stack[end], nothing)
@@ -808,29 +1004,35 @@ function analyze_variables!(ctx, ex)
         @jl_assert false ex
     elseif !needs_resolution(ex)
         return
-    elseif k == :static_eval || k == :foreignsymbol
-        badvar = static_eval_disallowed_binding(ctx, ex[1])
-        if !isnothing(badvar)
-            default = k == :foreignsymbol ?
-                "function name and library expression" : "syntax"
-            name_hint = getmeta(ex, :name_hint, default)::String
-            throw(LoweringError(badvar, "$(name_hint) cannot reference local variable"))
+    elseif k == :local
+        # Already known to the lambda that contains `ex`.  But closure conversion
+        # copies the declared type of a variable to every access, and in another
+        # lambda, the locals of the copy (like `T` in `Vector{T} where T`) belong
+        # to that lambda instead of being captured.
+        b = get_binding(ctx, ex[1])
+        if !(ctx.lifted && b.lambda_id == top_scope(ctx).id)
+            get!(ctx.lambda_bindings.locals_capt, b.id, false)
         end
-        analyze_variables!(ctx, ex[1])
         return
-    elseif k == :local || k == :global
-        # Presence of BindingId within local/global is ignored.
+    elseif k == :global
+        # Presence of BindingId within global is ignored.
         return
+    elseif k == :decl && head(ex[1]) == :bindingid &&
+            get_binding(ctx, ex[1]).kind in (:local, :argument)
+        # The declaration `x::T` reads `T`, but not `x`.
+        analyze_variables!(ctx, ex[2])
     elseif k == :(=)
         lhs = ex[1]
         if head(lhs) != :placeholder
             b = get_binding(ctx, lhs)
             add_assign!(b)
             ensure_captured!(ctx, b)
-            if !isnothing(b.type)
+            if !isnothing(b.type) && !(b.id in ctx.types_in_analysis)
                 # Assignments introduce a variable's type later during closure
                 # conversion, but we must model that explicitly here.
+                push!(ctx.types_in_analysis, b.id)
                 analyze_variables!(ctx, binding_type_ex(ctx, b))
+                delete!(ctx.types_in_analysis, b.id)
             end
         end
         analyze_variables!(ctx, ex[2])
@@ -838,6 +1040,10 @@ function analyze_variables!(ctx, ex)
         name = ex[1]
         b = get_binding(ctx, name)
         if b.kind === :local
+            # Generated code has no top level to define the closure type at, and no
+            # typevars for its static params.  Check this before anything needs them
+            head(top_scope(ctx).node_id) !== :toplevel_lambda && throw(LoweringError(
+                ex, "`@generated` functions may not contain closures, including `do` syntax and generators/comprehension"))
             init_closure_bindings!(ctx, name)
         end
         add_assign!(b)
@@ -905,7 +1111,7 @@ function analyze_variables!(ctx, ex)
             lbs, false, ctx.method_def_stack,
             ctx.closure_key_stack, ctx.closure_bindings,
             ctx.sp_typevars, ctx.tv_deps, ctx.types_in_analysis)
-            foreach(e->analyze_variables!(ctx2, e), ex[4:end])
+            analyze_variables!(ctx2, ex[4])
         end
     else
         for e in children(ex)
@@ -956,8 +1162,14 @@ enclosing lambda form and information about variables captured by closures.
                                   Dict(), Dict{IdTag, IdTag}(),
                                   Dict{IdTag, Vector{IdTag}}(),
                                   enable_soft_scopes,
-                                  world, Dict{ScopeId, IdTag}())
+                                  world, Dict{ScopeId, IdTag}(),
+                                  Dict{Tuple{NameKey, ScopeId}, Tuple{SyntaxTree, ScopeId, Vector{LoopStmts}}}(),
+                                  Vector{Tuple{SyntaxTree, ScopeId, Vector{LoopStmts}, Bool}}(),
+                                  LoopStmts[],
+                                  Dict{Tuple{IdTag, ScopeId}, ScopeId}(),
+                                  Dict{ScopeId, Bool}(0 => module_nospecialize(ctx.layer.mod)))
     ex2 = resolve_scopes(ctx2, ex)
+    handle_jumps_into_scopes!(ctx2)
     warn && !enable_soft_scopes && (Base.JLOptions().warn_scope == 1) &&
         for b in ctx2.bindings.info
             b.is_ambiguous_local && warn_ambiguous_local(ctx2, b)

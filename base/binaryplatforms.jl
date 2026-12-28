@@ -439,7 +439,7 @@ end
 """
     libc(p::AbstractPlatform)
 
-Get the libc for the given `Platform` object as a `String`.  Returns `nothing` on
+Get the libc for the given `Platform` object as a `String`.  Return `nothing` on
 platforms with no explicit `libc` choices (which is most platforms).
 
 # Examples
@@ -459,7 +459,7 @@ libc(p::AbstractPlatform) = get(tags(p), "libc", nothing)
 """
     call_abi(p::AbstractPlatform)
 
-Get the call ABI for the given `Platform` object as a `String`.  Returns `nothing` on
+Get the call ABI for the given `Platform` object as a `String`.  Return `nothing` on
 platforms with no explicit `call_abi` choices (which is most platforms).
 
 # Examples
@@ -791,7 +791,7 @@ end
 """
     parse(::Type{Platform}, triplet::AbstractString)
 
-Parses a string platform triplet back into a `Platform` object.
+Parse a string platform triplet back into a `Platform` object.
 """
 function Base.parse(::Type{Platform}, triplet::String; validate_strict::Bool = false)
     m = match(triplet_regex, triplet)
@@ -1018,15 +1018,33 @@ function _get_libstdcxx_handle()
     return nothing
 end
 
+# `libstdc++` has a symbol for each of its versions, such as `GLIBCXX_3.4.30`.  Their value is 0,
+# and `dlsym` ignores such symbols before glibc 2.28 (https://sourceware.org/PR23307).
+function _has_version_symbol(libstdcxx::Ptr{Cvoid}, name::String)
+    has_symbol(name) = Libdl.dlsym(libstdcxx, name; throw_error=false) !== nothing
+    has_symbol(name) && return true
+    # Every version has `GLIBCXX_3.4`.  If that is missing too, look at the file instead.
+    return !has_symbol("GLIBCXX_3.4") && _file_has_symbol(Libdl.dlpath(libstdcxx), name)
+end
+
+function _file_has_symbol(path::String, name::String)
+    @static if Sys.islinux()
+        return ccall(:jl_loader_locate_symbol, Cint, (Cstring, Cstring), path, name) != 0
+    else
+        return false
+    end
+end
+
 """
     detect_libgfortran_version()
 
-Inspects the current Julia process to determine the libgfortran version this Julia is
-linked against (if any).  Returns `nothing` if no libgfortran version dependence is
+Inspect the current Julia process to determine the libgfortran version this Julia is
+linked against (if any).  Return `nothing` if no libgfortran version dependence is
 detected.
 """
 function detect_libgfortran_version()
     libgfortran_path = _get_libgfortran_path()
+    libgfortran_path === nothing && return nothing
     _, version = parse_dl_name_version(libgfortran_path, os())
     if version === nothing
         # Even though we complain about this, we allow it to continue in the hopes that
@@ -1042,33 +1060,58 @@ function detect_libgfortran_version()
     return version
 end
 
-"""
-    detect_libstdcxx_version(max_minor_version::Int=30)
+# GCC calls the file `libstdc++.so.6.0.N` if `GLIBCXX_3.4.N` is its latest symbol version:
+# https://gcc.gnu.org/onlinedocs/libstdc++/manual/abi.html
+function _libstdcxx_version_from_filename(path::String, max_minor_version::Int)
+    # This is usually a symlink that has only the major version, such as `libstdc++.so.6`
+    filename = basename(ispath(path) ? realpath(path) : path)
+    m = match(r"^libstdc\+\+\.so\.6\.0\.(\d+)$", filename)
+    m === nothing && return nothing
+    minor_version = min(parse(Int, m[1]::SubString{String}), max_minor_version)
+    # Like the search for symbols below, support versions down to GCC v4.8
+    return minor_version < 18 ? nothing : VersionNumber(3, 4, minor_version)
+end
 
-Inspects the currently running Julia process to find out what version of libstdc++
+"""
+    detect_libstdcxx_version(max_minor_version::Int=typemax(Int))
+
+Inspect the currently running Julia process to find out what version of libstdc++
 it is linked against (if any).  `max_minor_version` is the latest version in the
 3.4 series of GLIBCXX where the search is performed.
+
+With musl, libstdc++ has no symbol versions, so the version is taken from the name of
+the library file.  Returns `nothing` if that name does not include the full version.
 """
-function detect_libstdcxx_version(max_minor_version::Int=30)
+function detect_libstdcxx_version(max_minor_version::Int=typemax(Int))
     # Brute-force our way through GLIBCXX_* symbols to discover which version we're linked against
+    # With musl, libstdc++ doesn't have those, so go by the name of the file instead
+    if occursin("-musl", Base.BUILD_TRIPLET)
+        libstdcxx_paths = filter!(x -> startswith(basename(x), "libstdc++.so"), Libdl.dllist())
+        isempty(libstdcxx_paths) && return nothing
+        return _libstdcxx_version_from_filename(first(libstdcxx_paths), max_minor_version)
+    end
     libstdcxx = _get_libstdcxx_handle()
 
+    version = nothing
     if libstdcxx !== nothing
-        # Try all GLIBCXX versions down to GCC v4.8:
+        # Try all GLIBCXX versions up from GCC v4.8:
         # https://gcc.gnu.org/onlinedocs/libstdc++/manual/abi.html
-        for minor_version in max_minor_version:-1:18
-            if Libdl.dlsym(libstdcxx, "GLIBCXX_3.4.$(minor_version)"; throw_error=false) !== nothing
-                return VersionNumber("3.4.$(minor_version)")
+        # A library has the symbols of all versions before its own, so stop at the first
+        # one that is missing. This way, we don't need to know the latest version.
+        for minor_version in 18:max_minor_version
+            if !_has_version_symbol(libstdcxx, "GLIBCXX_3.4.$(minor_version)")
+                break
             end
+            version = VersionNumber(3, 4, minor_version)
         end
     end
-    return nothing
+    return version
 end
 
 """
     detect_cxxstring_abi()
 
-Inspects the currently running Julia process to see what version of the C++11 string ABI
+Inspect the currently running Julia process to see what version of the C++11 string ABI
 it was compiled with (this is only relevant if compiled with `g++`; `clang` has no
 incompatibilities yet, bless its heart).  In reality, this actually checks for symbols
 within LLVM, but that is close enough for our purposes, as you can't mix configurations

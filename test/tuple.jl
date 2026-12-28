@@ -109,6 +109,31 @@ end
     @test Tuple(fill(1.,5)) === (1.0,1.0,1.0,1.0,1.0)
     @test_throws MethodError convert(Tuple, fill(1.,5))
 
+    @testset "type variables that relate elements #53182" begin
+        for (T, t) in Any[
+                (Tuple{Val{T},T,T} where T, (Val(Any), 2, 2.0)),
+                (Tuple{Val{T},T,T} where T<:Integer, (Val(Integer), 2, 0x2)),
+                (Tuple{Vector{T},Vararg{T}} where T, (Any[1], 2, 2.0)),
+                (Tuple{Vector{T},Vararg{T}} where T, (Any[1],)),
+                (Tuple{Tuple{T,T},Val{T}} where T, ((1, 2.0), Val(Any))),
+                (Tuple{Val{T},S,Tuple{T,T}} where {S<:Integer,T<:S}, (Val(Integer), 1, (1, 0x2))),
+                (Union{Tuple{Val{T},T,T}, Tuple{Vector{T},T,T}} where T, (Val(Any), 2, 2.0)),
+                (Tuple{Vararg{Val{N},N}} where N, (Val(2), Val(2))),
+                (Tuple{Int,Vararg{T}} where T, (1, 2, 3)),
+                (NTuple, (1, 2)),
+                (NTuple, ())]
+            @test t isa T
+            @test T(Any[t...]) === t
+        end
+        let T = Tuple{Val{T},T,T} where T<:Integer
+            @test T(Any[Val(Integer), 2.0, 0x2]) === (Val(Integer), 2, 0x2)
+            @test_throws TypeError T(Any[Val(Int), 2, 0x2])
+            @test_throws ArgumentError T(Any[Val(Integer), 2])
+        end
+        @test_throws TypeError NTuple(Any[1, 2.0])
+        @test Base.infer_return_type(NTuple{3}, Tuple{Vector{Int}}) == NTuple{3,Int}
+    end
+
     @testset "ambiguity between tuple constructors #20990" begin
         Tuple16Int = Tuple{Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int}
         tuple16int = (1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
@@ -412,9 +437,9 @@ Base.:!(::NonBoolEq) = NonBoolEq()
     @test !isless((1,2), (1,2))
     @test !isless((2,1), (1,2))
 
-    @test hash(()) === Base.tuplehash_seed ⊻ Base.HASH_SEED
-    @test hash((1,)) === hash(1, Base.tuplehash_seed ⊻ Base.HASH_SEED)
-    @test hash((1,2)) === hash(1, hash(2, Base.tuplehash_seed ⊻ Base.HASH_SEED))
+    @test hash(()) === Base.HASH_SEED + Base.tuplehash_seed
+    @test hash((1,)) === hash(1, Base.HASH_SEED + Base.tuplehash_seed)
+    @test hash((1,2)) === hash(1, hash(2, Base.HASH_SEED + Base.tuplehash_seed))
 
     # `missing` elements
     @test ((1, missing) == (1, 2)) === missing
@@ -432,6 +457,15 @@ Base.:!(::NonBoolEq) = NonBoolEq()
     @test_throws TypeError (ntuple(identity, 40)..., x) == (ntuple(identity, 40)..., x)
     @test_throws TypeError [x] == [x]
     @test ((1, x) == (2, x)) === false
+
+    # Inference must not consider a method that always throws when the length of
+    # one tuple is unknown and the other one is shorter (issue #60470)
+    let V = Tuple{Vararg{Int}}
+        for f in (Base._eq, Base._eq_missing), T in (Tuple{V, Tuple{}}, Tuple{Tuple{}, V})
+            @test Union{} ∉ Base.return_types(f, T)
+        end
+        @test Base.infer_return_type(==, Tuple{V, V}) === Bool
+    end
 
     # Test Any32 methods
     t = ntuple(identity, 32)

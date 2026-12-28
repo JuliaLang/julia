@@ -19,7 +19,11 @@
 
 #include "dl-cache.h"
 
-void *jl_loader_open_via_mmap(const char *filepath, size_t *size)
+/**
+ * Open `filepath` for reading and store the size of the file in `size`.
+ * Return a file descriptor, or -1 if the file could not be opened.
+ **/
+int jl_loader_open(const char *filepath, size_t *size)
 {
     int fd;
     while (1) {
@@ -27,7 +31,7 @@ void *jl_loader_open_via_mmap(const char *filepath, size_t *size)
         if (fd >= 0) {
             break;
         } else if (errno != EINTR) {
-            return NULL;
+            return -1;
         }
     }
 
@@ -38,19 +42,28 @@ void *jl_loader_open_via_mmap(const char *filepath, size_t *size)
             break;
         } else if (errno != EINTR) {
             close(fd);
-            return NULL;
+            return -1;
         }
     }
 
+    *size = info.st_size;
+    return fd;
+}
+
+static void *open_via_mmap(const char *filepath, size_t *size)
+{
+    int fd = jl_loader_open(filepath, size);
+    if (fd < 0)
+        return NULL;
+
     void *buffer = mmap(
-        NULL, info.st_size, PROT_READ, MAP_PRIVATE | MAP_NORESERVE, fd, /* offset */ 0
+        NULL, *size, PROT_READ, MAP_PRIVATE | MAP_NORESERVE, fd, /* offset */ 0
     );
     close(fd);
 
     if (MAP_FAILED == buffer)
         return NULL;
 
-    *size = info.st_size;
     return buffer;
 }
 
@@ -181,7 +194,7 @@ const char *jl_loader_probe_system_library(const char *libname, const char *symb
     for (size_t i = 0; i < npaths; i++) {
         size_t sz;
         struct cache_file *cache =
-            (struct cache_file *)jl_loader_open_via_mmap(ldcache_dirs[i], &sz);
+            (struct cache_file *)open_via_mmap(ldcache_dirs[i], &sz);
 
         if (cache == NULL)
             continue; // ld.so.cache was not found (could be NixOS)

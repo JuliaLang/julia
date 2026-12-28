@@ -144,9 +144,10 @@ function lcm(a::T, b::T) where T<:Integer
 end
 
 function _promote_mixed_signs(a::Signed, b::Unsigned)
-    # handle the case a == typemin(typeof(a)) if R != typeof(a)
+    # handle the case a == typemin(typeof(a)): with an unsigned `R`, `abs` may return a negative
+    # number, which has the bits of the right one
     R = promote_typeof(a, b)
-    promote(abs(a % signed(R)), b)
+    promote(abs(a % signed(R)) % R, b)
 end
 
 gcd(a::Integer) = checked_abs(a)
@@ -154,7 +155,7 @@ gcd(a::Rational) = checked_abs(a.num) // a.den
 lcm(a::Union{Integer,Rational}) = gcd(a)
 gcd(a::Unsigned, b::Signed) = gcd(b, a)
 gcd(a::Signed, b::Unsigned) = gcd(_promote_mixed_signs(a, b)...)
-lcm(a::Unsigned, b::Signed) = lcm(promote(a, abs(b))...)
+lcm(a::Unsigned, b::Signed) = lcm(b, a)
 lcm(a::Signed, b::Unsigned) = lcm(_promote_mixed_signs(a, b)...)
 gcd(a::Real, b::Real) = gcd(promote(a,b)...)
 lcm(a::Real, b::Real) = lcm(promote(a,b)...)
@@ -276,7 +277,7 @@ end
 
 function gcdx(a::Signed, b::Unsigned)
     R = promote_typeof(a, b)
-    d, u, v = gcdx(promote(abs(a % signed(R)), b)...)
+    d, u, v = gcdx(_promote_mixed_signs(a, b)...)
     flip_typemin = isnegative(a) & (R <: Signed)
     d, flipsign(u, a -% oftype(a, flip_typemin)), v
 end
@@ -399,22 +400,28 @@ end
 # The * keyword supports `*=checked_mul` for `checked_pow`
 @assume_effects :terminates_locally function power_by_squaring(x_, p::Integer; mul=*)
     x_squared_ = x_ * x_
-    x_squared_type = typeof(x_squared_)
-    T = if x_ isa Number
-        promote_type(typeof(x_), x_squared_type)
+    T = typeof(x_squared_)
+    # Convert `x_` to the type of its square, so that the type of the result does not depend
+    # on `p`, unless that type can't represent `x_`, for example because `x_` has a unit.
+    if x_ isa Number
+        T = promote_type(typeof(x_), T)
+        convert_x = true
+    elseif x_ isa AbstractArray
+        # there is no promotion rule for many pairs of array types, so compare the elements
+        convert_x = promote_type(eltype(x_), eltype(T)) === eltype(T)
     else
-        x_squared_type
+        convert_x = promote_type(typeof(x_), T) === T
     end
-    x = convert(T, x_)
     square_is_useful = mul === *
+    if p == 2 && square_is_useful  # avoid performing the same multiplication a second time when possible
+        return convert(T, x_squared_)
+    end
+    x = convert_x ? convert(T, x_) : x_
     if p == 1
         return copy(x)
     elseif p == 0
         return one(x)
     elseif p == 2
-        if square_is_useful  # avoid performing the same multiplication a second time when possible
-            return convert(T, x_squared_)
-        end
         return mul(x, x)
     elseif p < 0
         isone(x) && return copy(x)
@@ -652,7 +659,11 @@ function nextpow(a::Real, x::Real)
     # Special case fast path for x::Integer, a == 2.
     # This is a very common case. Constant prop will make sure that a call site
     # specified as `nextpow(2, x)` will get this special case inlined.
-    a == 2 && isa(x, Integer) && return _nextpow2(x)
+    if a == 2 && isa(x, Integer)
+        p = _nextpow2(x)
+        p >= x || throw(OverflowError("result is beyond the range of the type of the argument"))
+        return p
+    end
     a <= 1 && throw(DomainError(a, "`a` must be greater than 1."))
     x <= 1 && return one(a)
     n = ceil(Integer,log(a, x))
@@ -662,12 +673,16 @@ function nextpow(a::Real, x::Real)
         throw(DomainError(x,"argument is beyond the range of type of the base"))
     p >= x && return p
     wp = a^n
-    wp > p || throw(OverflowError("result is beyond the range of type of the base"))
+    _is_next_pow(a, p, wp) || throw(OverflowError("result is beyond the range of type of the base"))
     wp >= x && return wp
     wwp = a^(n+1)
-    wwp > wp || throw(OverflowError("result is beyond the range of type of the base"))
+    _is_next_pow(a, wp, wwp) || throw(OverflowError("result is beyond the range of type of the base"))
     return wwp
 end
+
+# Whether `wp`, computed as `a * p`, is that number. An integer may have wrapped around, and
+# still be greater than `p`.
+_is_next_pow(a::Real, p::Real, wp::Real) = wp > p && (!isa(a, Integer) || div(wp, a) == p)
 
 """
     prevpow(a, x)
@@ -1225,7 +1240,7 @@ hastypemax(::Type{Union{}}, slurp...) = throw(MethodError(hastypemax, (Union{}, 
 """
     digits!(array, n::Integer; base::Integer = 10)
 
-Fills an array of the digits of `n` in the given base. More significant digits are at higher
+Fill an array of the digits of `n` in the given base. More significant digits are at higher
 indices. If the array length is insufficient, the least significant digits are filled up to
 the array length. If the array length is excessive, the excess portion is filled with zeros.
 
@@ -1402,13 +1417,35 @@ Base.@assume_effects :terminates_locally function binomial(n::T, k::T) where T<:
     nn += one(T)
     rr = T(2)
     while rr <= k
-        xt = div(widemul(x, nn), rr)
-        x = xt % T
-        x == xt || throw(OverflowError(LazyString("binomial(", n0, ", ", k0, ") overflows")))
+        x, overflow = binomial_step(T, x, nn, rr)
+        overflow && throw(OverflowError(LazyString("binomial(", n0, ", ", k0, ") overflows")))
         rr += one(T)
         nn += one(T)
     end
     copysign(x, sgn)
+end
+
+# For `x == binomial(n - 1, k - 1)` with `2 <= k <= n ÷ 2`, compute
+# `binomial(n, k) == x * n ÷ k` as a `T`, and whether it overflows.
+function binomial_step(::Type{T}, x, n, k) where T<:Integer
+    xt = div(widemul(x, n), k)
+    return xt % T, xt % T != xt
+end
+# `widemul` would give a `BigInt` for these types
+function binomial_step(::Type{T}, x::T, n::T, k::T) where T<:Union{Int128,UInt128}
+    # Nothing is negative here, so use unsigned division, which does without `BigInt` on
+    # 32-bit systems too
+    ux, un, uk = unsigned(x), unsigned(n), unsigned(k)
+    if leading_zeros(ux) + leading_zeros(un) > 128 # x * n < 2^127
+        return div(ux * un, uk) % T, false
+    end
+    # Split x into q * k + r, so that x * n ÷ k == q * n + r * n ÷ k. Only q * n and the sum
+    # can overflow: r * n == n at most for k == 2, and for k >= 3, n < 2^65 and k <= 128
+    # follow from binomial(n - 1, 2) <= x < 2^128 and 2^(k - 1) <= x < 2^128.
+    q, r = divrem(ux, uk)
+    qn, overflow1 = mul_with_overflow(q, un)
+    y, overflow2 = add_with_overflow(qn, div(r * un, uk))
+    return y % T, overflow1 | overflow2 | (y > typemax(T) % UInt128)
 end
 
 """

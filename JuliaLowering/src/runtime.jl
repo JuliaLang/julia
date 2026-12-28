@@ -19,7 +19,7 @@ end
 # World set with `activate!`, or 0
 const _lowering_world = Ref{UInt}(0)
 
-@inline function __script_exit_invoke_in_lowering_world(f::F, @nospecialize(args...)) where {F}
+@noinline function __script_exit_invoke_in_lowering_world(f::F, @nospecialize(args...)) where {F}
     w = _lowering_world[]
     @static if VERSION >= v"1.14.0-DEV.2635"
         w == 0 || return _invoke_in_world(w, f, args...)
@@ -58,6 +58,14 @@ end
 @noinline function interpolate_syntax(st::SyntaxTree, vals::Core.SimpleVector)
     return __script_exit_invoke_in_lowering_world(
         _interpolate_syntax, st, vals)::SyntaxTree
+end
+
+# Convert the value of a generator before it is interpolated into the code around
+# it (see `split_generated`).  `interpolate_syntax` would locate all of an `Expr`
+# at the interpolation and drop its line numbers.
+@noinline function generated_expr_to_syntax(@nospecialize(x), loc::LineNumberNode)
+    x isa Syntax && return x
+    return __script_exit_invoke_in_lowering_world(expr_to_est, x, loc)::Syntax
 end
 
 generated_assert_syntax(@nospecialize(x)) = x isa Syntax ? x :
@@ -180,6 +188,18 @@ function _gen_args_from_syms(ctx, src, args, sc)
     out
 end
 
+function has_linenode_source(st)
+    sourceref(st) isa LineNumberNode || !is_leaf(st) &&
+        head(st) !== :syntaxinert && any(has_linenode_source, children(st))
+end
+
+# Replace the byte-precise locations in `st` with line numbers
+function sources_to_linenodes(st)
+    cs = is_leaf(st) || head(st) === :syntaxinert ? st.children :
+        mapsyntax(sources_to_linenodes, children(st))
+    @mknode(st; source=first_linenode(st), jl_source=st.jl_source, children=cs)
+end
+
 # Call the `@generated` code generator function and wrap the results of the
 # expression into a CodeInfo.
 #
@@ -210,13 +230,20 @@ function _lower_generated_code(g::Base.SyntaxGeneratedFunctionStub, source::Meth
         est = expr_to_est(ex0, LineNumberNode(Int(source.line), source.file))
         is_flisp_compat(sc) || throw(LoweringError(est, """expected `Syntax` from generated function defined with edition >1.14. Either change this generator to return `Syntax`, or ensure its definition uses an older edition."""))
         ex0 = est
+    elseif is_flisp_compat(sc) && has_linenode_source(ex0)
+        # `ex0` is an `Expr` interpolated into code with byte-precise locations.
+        # `DebugInfo` can only have one kind of location for a function.
+        ex0 = sources_to_linenodes(ex0)
     end
 
     @jl_assert base_layer(sc).mod == __module__ ex0
     ex0 = fill_context(ex0, sc)
     ctx1 = MacroExpansionContext(ex0, world, true)
+    args = _gen_args_from_syms(ctx1, ex0, g.argnames, sc)
+    # See `keywords_method_def_expr`: the function itself follows the keywords
+    source.nkw > 0 && setmeta!(args[source.nkw+2], :thisfunction_original, true)
     ex0 = @ast _ ex0 [:generated_lambda
-        [:block _gen_args_from_syms(ctx1, ex0, g.argnames, sc)...]
+        [:block args...]
         [:block _gen_args_from_syms(ctx1, ex0, g.spnames, sc)...]
         ex0
     ]
@@ -305,6 +332,15 @@ end
 function module_unique_name(mod::Module, funcname::AbstractString)
     occursin('#', funcname) ? module_unique_name(mod) :
         reserve_module_binding_i(mod, funcname)
+end
+
+# Is `@nospecialize` in effect for the methods that are defined in `mod` from now on?
+function module_nospecialize(mod::Module)
+    @static if VERSION < v"1.15.0-DEV"
+        false # (JETLS) no accessor for this before 1.15
+    else
+        @ccall(jl_get_module_nospecialize(mod::Module)::Cint) != 0
+    end
 end
 
 # Return true if a `name` is defined in and *by* the module `mod`.

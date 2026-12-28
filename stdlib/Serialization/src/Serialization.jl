@@ -12,7 +12,8 @@ module Serialization
 import Base: Bottom, unsafe_convert
 import Base.ScopedValues: ScopedValue, with
 import Core: svec, SimpleVector
-using Base: @assume_effects, unaliascopy, unwrap_unionall, require_one_based_indexing, ntupleany
+using Base: @assume_effects, unaliascopy, unwrap_unionall, require_one_based_indexing, ntupleany,
+    has_free_typevars, isType, isvarargtype, type_parameter
 using Core.IR
 
 export serialize, deserialize, AbstractSerializer, Serializer
@@ -333,6 +334,36 @@ function serialize(s::AbstractSerializer, x::Symbol)
     nothing
 end
 
+# Append the byte offsets of the raw pointers in a value of the isbits type `T`, stored at `start`
+function pointer_offsets!(offsets::Vector{Int}, @nospecialize(T), start::Int)
+    if T <: Union{Ptr,Cstring,Cwstring}
+        push!(offsets, start)
+    else
+        for i in 1:fieldcount(T)
+            pointer_offsets!(offsets, fieldtype(T, i), start + Int(fieldoffset(T, i)))
+        end
+    end
+    return offsets
+end
+
+# Foldable, so that arrays without pointers don't have to pay for the check
+Base.@assume_effects :foldable function has_pointers(@nospecialize(T))
+    return !isempty(pointer_offsets!(Int[], T, 0))
+end
+
+# Replace the raw pointers in the elements of an array of an isbits type with `NULL`
+function null_pointers!(a)
+    offsets = pointer_offsets!(Int[], eltype(a), 0)
+    stride = Base.elsize(a)
+    GC.@preserve a begin
+        p = Ptr{UInt8}(pointer(a))
+        for i in 0:length(a)-1, offset in offsets
+            unsafe_store!(Ptr{Ptr{Cvoid}}(p + i * stride + offset), C_NULL)
+        end
+    end
+    return a
+end
+
 function serialize_array_data(s::IO, a)
     require_one_based_indexing(a)
     isempty(a) && return 0
@@ -349,6 +380,8 @@ function serialize_array_data(s::IO, a)
             end
         end
         write(s, UInt8((UInt8(last) << 7) | count))
+    elseif has_pointers(eltype(a))
+        write(s, null_pointers!(copy(a)))
     else
         write(s, a)
     end
@@ -502,15 +535,19 @@ end
 # TODO: make this bidirectional, so objects can be sent back via the same key
 const object_numbers = WeakKeyDict()
 const obj_number_salt = Ref{UInt64}(0)
+# all serializers share these numbers, and several threads can serialize at the same time
+const object_numbers_lock = ReentrantLock()
 function object_number(::AbstractSerializer, @nospecialize(l))
     global obj_number_salt, object_numbers
-    if haskey(object_numbers, l)
-        return object_numbers[l]
+    @lock object_numbers_lock begin
+        if haskey(object_numbers, l)
+            return object_numbers[l]
+        end
+        ln = obj_number_salt[]
+        object_numbers[l] = ln
+        obj_number_salt[] += 1
+        return ln::UInt64
     end
-    ln = obj_number_salt[]
-    object_numbers[l] = ln
-    obj_number_salt[] += 1
-    return ln::UInt64
 end
 
 lookup_object_number(::AbstractSerializer, ::UInt64) = nothing
@@ -543,7 +580,7 @@ function serialize(s::AbstractSerializer, meth::Method)
     serialize(s, meth.constprop)
     serialize(s, meth.purity)
     if isdefined(meth, :source)
-        serialize(s, Base._uncompressed_ast(meth))
+        serialize(s, embed_anonymous_kwbody(Base._uncompressed_ast(meth)))
     else
         serialize(s, nothing)
     end
@@ -572,6 +609,11 @@ end
 
 function serialize(::AbstractSerializer, ::Core.MethodCache)
     error("cannot serialize MethodCache objects")
+end
+
+# refers to native code and to a world of this process
+function serialize(::AbstractSerializer, ::Core.OpaqueClosure)
+    error("cannot serialize OpaqueClosure objects")
 end
 
 # Only the (strong) parent links and the state bytes are serialized; the
@@ -734,6 +776,42 @@ function serialize_typename(s::AbstractSerializer, t::Core.TypeName)
     nothing
 end
 
+# The body of a function with keyword arguments is a function of its own. Its arguments are the
+# keyword arguments, the original function and the positional arguments. If the original function
+# was defined at top level, its methods refer to this function by name, as a global.
+# If the global `name` of `Main` is such a function, for an original function that is sent whole,
+# return it, else `nothing`. It has to be sent whole, too: the receiver may not have it, and if it
+# does, the method does not accept the new type that the original function gets there (#56815).
+function anonymous_kwbody(name::Symbol)
+    unsafe_load(unsafe_convert(Ptr{UInt8}, name)) == UInt8('#') || return nothing # hidden name
+    invokelatest(isdefinedglobal, Main, name) || return nothing
+    f = invokelatest(getglobal, Main, name)
+    isa(f, Function) && typeof(f).name.singletonname === name || return nothing
+    for m in methods(f)
+        params = (unwrap_unionall(m.sig)::DataType).parameters
+        0 < m.nkw <= length(params) - 2 || continue
+        original = params[m.nkw + 2]
+        isa(original, DataType) && should_send_whole_type(original) && return f
+    end
+    return nothing
+end
+
+# Put the functions that `anonymous_kwbody` finds into the code, in place of their names.
+function embed_anonymous_kwbody(src::CodeInfo)
+    copied = false
+    for (i, x) in pairs(src.code)
+        isa(x, GlobalRef) && x.mod === Main || continue
+        f = anonymous_kwbody(x.name)
+        f === nothing && continue
+        if !copied
+            src = copy(src)
+            copied = true
+        end
+        src.code[i] = f
+    end
+    return src
+end
+
 # decide whether to send all data for a type (instead of just its name)
 function should_send_whole_type(t::DataType)
     tn = t.name
@@ -742,11 +820,14 @@ function should_send_whole_type(t::DataType)
     name = tn.singletonname
     mod = tn.module
     mod === __deserialized_types__ && return true
+    mod === Main && isa(anonymous_kwbody(name), t) && return true
     isanonfunction = mod === Main && # only Main
         t.super === Function && # only Functions
         unsafe_load(unsafe_convert(Ptr{UInt8}, tn.name)) == UInt8('#') && # hidden type
-        (!isdefined(mod, name) || t != typeof(getglobal(mod, name))) # XXX: 95% accurate test for this being an inner function
-        # TODO: more accurate test? (tn.name !== "#" name)
+        # The type of a global function `f` is named `#f`, that of an inner function `#f#...`, also
+        # if the global `f` holds it (#61063). With a `gensym` name, an inner function can look like
+        # a global one, but no global holds it. Send a global function whole too if `f` was redefined.
+        (!isdefined(mod, name) || t != typeof(getglobal(mod, name)) || tn.name !== Symbol('#', name))
     return isanonfunction
 end
 
@@ -758,7 +839,15 @@ function serialize_type_data(s, @nospecialize(t::DataType))
         serialize(s, t.name)
         return
     end
-    serialize_cycle(s, t) && return
+    # other serializers, such as that of Distributed, have their own method for back-references
+    _getcycle(s, t) != -1 && serialize_cycle(s, t) && return
+    # `deserialize_datatype` reserves a slot for `t` here, but fills it only after it has read
+    # the parameters. If one of these is an anonymous function type, its methods are sent with
+    # it, and `t` can be in their signatures: for `f = () -> 1`, that is `Tuple{typeof(f)}`.
+    # So `t` can only be referred to once it is written, and is written in full again until
+    # then. This recursion ends, since a `TypeName` is registered before its contents.
+    slot = s.counter
+    s.counter += 1
     if whole
         writetag(s.io, FULL_DATATYPE_TAG)
         serialize(s, t.name)
@@ -777,6 +866,7 @@ function serialize_type_data(s, @nospecialize(t::DataType))
             end
         end
     end
+    _setcycle!(s, t, slot)
     nothing
 end
 
@@ -832,6 +922,27 @@ end
 
 serialize(s::AbstractSerializer, ::Type{Bottom}) = write_as_tag(s.io, BOTTOM_TAG)
 
+# whether `t` contains the body of a type wrapper that has `var` as one of its parameters
+function has_wrapper_typevar(@nospecialize(t), var::TypeVar)
+    if isa(t, DataType)
+        has_free_typevars(t) || return false
+        iswrapper = t === unwrap_unionall(t.name.wrapper)
+        for p in t.parameters
+            (iswrapper ? p === var : has_wrapper_typevar(p, var)) && return true
+        end
+    elseif isType(t)
+        return has_wrapper_typevar(type_parameter(t), var)
+    elseif isa(t, Union)
+        return has_wrapper_typevar(t.a, var) || has_wrapper_typevar(t.b, var)
+    elseif isa(t, UnionAll)
+        return has_wrapper_typevar(t.var.lb, var) || has_wrapper_typevar(t.var.ub, var) ||
+            (t.var !== var && has_wrapper_typevar(t.body, var)) # `t` can bind `var` again
+    elseif isvarargtype(t)
+        return isdefined(t, :T) && has_wrapper_typevar(t.T, var)
+    end
+    return false
+end
+
 function serialize(s::AbstractSerializer, u::UnionAll)
     writetag(s.io, UNIONALL_TAG)
     n = 0; t = u
@@ -840,13 +951,34 @@ function serialize(s::AbstractSerializer, u::UnionAll)
         n += 1
     end
     if isa(t, DataType) && t === unwrap_unionall(t.name.wrapper)
+        w = t.name.wrapper
+        while isa(w, UnionAll) && w !== u
+            w = w.body
+        end
+        if w !== u
+            # `u` binds variables of the wrapper, but not as the wrapper does, for example in
+            # another order. Rename them, so that `t` is written with its parameters. The body
+            # of a wrapper is written without, and is read back with the wrapper's variables.
+            u = Base.rename_unionall(u)::UnionAll
+            t = unwrap_unionall(u)
+        end
+    end
+    if isa(t, DataType) && t === unwrap_unionall(t.name.wrapper)
         write(s.io, UInt8(1))
         write(s.io, Int16(n))
         serialize(s, t)
     else
         write(s.io, UInt8(0))
-        serialize(s, u.var)
-        serialize(s, u.body)
+        var, body = u.var, u.body
+        if has_wrapper_typevar(body, var)
+            # The body of a wrapper is written without its parameters and is read back with the
+            # wrapper's own variables, so the variable that is read back for `var` would not
+            # bind them. Rename `var`, so that these parameters are written out.
+            var = TypeVar(var.name, var.lb, var.ub)
+            body = u{var}
+        end
+        serialize(s, var)
+        serialize(s, body)
     end
 end
 
@@ -1106,9 +1238,9 @@ function handle_deserialize(s::AbstractSerializer, b::Int32)
     elseif b == GLOBALREF_TAG
         return GlobalRef(deserialize(s)::Module, deserialize(s)::Symbol)
     elseif b == FULL_GLOBALREF_TAG
-        ty = deserialize(s)
-        tn = unwrap_unionall(ty).name
-        return GlobalRef(tn.module, tn.name)
+        # Refer to the type itself, not to its name in `__deserialized_types__`. A package image
+        # that contains this code does not contain a binding that was added to that module.
+        return deserialize(s)::Type
     elseif b == LONGTUPLE_TAG
         return deserialize_tuple(s, Int(_read(s.io, Int32)))
     elseif b == LONGEXPR_TAG
@@ -1210,6 +1342,10 @@ function deserialize_module(s::AbstractSerializer)
     return m
 end
 
+# Several tasks can read the same type or method from different streams. This lock is held to
+# check if it is defined already and to define it, but never while reading, which can block.
+const definition_lock = ReentrantLock()
+
 function deserialize(s::AbstractSerializer, ::Type{Method})
     lnumber = _read(s.io, UInt64)
     meth = lookup_object_number(s, lnumber)
@@ -1304,8 +1440,10 @@ function deserialize(s::AbstractSerializer, ::Type{Method})
         end
         if !is_for_opaque_closure
             mt = Core.methodtable
-            if nothing === ccall(:jl_methtable_lookup, Any, (Any, UInt), sig, Base.get_world_counter()) # XXX: quite sketchy?
-                ccall(:jl_method_table_insert, Cvoid, (Any, Any), mt, meth)
+            @lock definition_lock begin
+                if nothing === ccall(:jl_methtable_lookup, Any, (Any, UInt), sig, Base.get_world_counter()) # XXX: quite sketchy?
+                    ccall(:jl_method_table_insert, Cvoid, (Any, Any), mt, meth)
+                end
             end
         end
         remember_object(s, meth, lnumber)
@@ -1490,6 +1628,9 @@ function deserialize(s::AbstractSerializer, ::Type{CodeInfo})
     end
     if format_version(s) >= 30
         ci.has_image_globalref = deserialize(s)::Bool
+    else
+        # Not known, so a method that is saved in a package image must be scanned when it is loaded
+        ci.has_image_globalref = true
     end
     if format_version(s) >= 24
         ci.nospecializeinfer = deserialize(s)::Bool
@@ -1705,6 +1846,25 @@ end
 
 module __deserialized_types__ end
 
+# The names of the types in `__deserialized_types__`, including types that are not defined
+# there yet because their description is still being read.
+const deserialized_type_names = Lockable(Set{Symbol}())
+
+# Take a name that no other type in `__deserialized_types__` has. This is `name`, if possible,
+# for nicer debugging.
+function take_deserialized_type_name(name::Symbol)
+    @lock deserialized_type_names begin
+        taken = deserialized_type_names[]
+        # A type can come from a stream with a name that `gensym` made in another session, so
+        # a name that `gensym` makes in this session can be taken as well.
+        while name in taken
+            name = gensym()
+        end
+        push!(taken, name)
+    end
+    return name
+end
+
 function deserialize(s::AbstractSerializer, ::Type{Core.TypeName})
     number = _read(s.io, UInt64)
     return deserialize_typename(s, number)
@@ -1716,15 +1876,13 @@ function deserialize_typename(s::AbstractSerializer, number)
     if tn !== nothing
         makenew = false
     else
-        # reuse the same name for the type, if possible, for nicer debugging
-        tn_name = isdefined(__deserialized_types__, name) ? gensym() : name
         tn = ccall(:jl_new_typename_in, Any, (Any, Any, Cint, Cint),
-                   tn_name, __deserialized_types__, false, false)
+                   take_deserialized_type_name(name), __deserialized_types__, false, false)
         makenew = true
     end
     tn = tn::Core.TypeName
-    remember_object(s, tn, number)
-    deserialize_cycle(s, tn)
+    slot = pop!(s.pending_refs)
+    _setbackref!(s, slot, tn)
 
     names = deserialize(s)::SimpleVector
     super = deserialize(s)::Type
@@ -1745,7 +1903,6 @@ function deserialize_typename(s::AbstractSerializer, number)
                     tn, tn.module, super, parameters, names, types, attrs,
                     abstr, mutabl, ninitialized)
         @assert tn == ndt.name
-        ccall(:jl_set_const, Cvoid, (Any, Any, Any), tn.module, tn.name, tn.wrapper)
         ty = tn.wrapper
         tn.max_methods = maxm
         if has_instance
@@ -1756,6 +1913,20 @@ function deserialize_typename(s::AbstractSerializer, number)
                 ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), ty, Base.fieldindex(DataType, :instance)-1, singleton)
             end
         end
+        # Only a complete type may be remembered: serializers of several streams can share the
+        # objects that they know, as in Distributed, so other tasks can find it at once. If one
+        # of them has already read this type from another stream, use the type that it made.
+        @lock definition_lock begin
+            known = lookup_object_number(s, number)
+            if known === nothing
+                ccall(:jl_set_const, Cvoid, (Any, Any, Any), tn.module, tn.name, ty)
+                remember_object(s, tn, number)
+            else
+                tn = known::Core.TypeName
+                _setbackref!(s, slot, tn)
+                makenew = false
+            end
+        end
     end
 
     tag = Int32(_read(s.io, UInt8))
@@ -1763,8 +1934,9 @@ function deserialize_typename(s::AbstractSerializer, number)
         mtname = handle_deserialize(s, tag)
         _defs = deserialize(s)
         maxa = deserialize(s)::Union{Int,Int32}
+        # also set the name of a known type: the task that made it may not have come this far
+        tn.singletonname = mtname
         if makenew
-            tn.singletonname = mtname
             setfield!(tn, :max_args, Int32(maxa), :monotonic)
         end
         tag = Int32(_read(s.io, UInt8))

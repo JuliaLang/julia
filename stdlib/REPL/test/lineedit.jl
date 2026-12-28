@@ -21,9 +21,9 @@ function new_state()
 end
 
 # Run `keys` through the real input loop of a prompt. The final `\r` ends the prompt.
-function press(keys; prompt=LineEdit.Prompt("test> "))
+function press(keys; prompt=LineEdit.Prompt("test> "), modes=LineEdit.TextInterface[prompt])
     term = FakeTerminal(IOBuffer(keys * "\r"), IOBuffer(), IOBuffer(), false)
-    s = LineEdit.init_state(term, LineEdit.ModalInterface(LineEdit.TextInterface[prompt]))
+    s = LineEdit.init_state(term, LineEdit.ModalInterface(modes))
     LineEdit.prompt!(term, s.interface, s)
     return s
 end
@@ -60,9 +60,11 @@ import REPL.LineEdit
 import ..FakeTerminals: FakeTerminal
 
 struct MockHistoryFile end
+Base.length(::MockHistoryFile) = 0
 
 mutable struct MockHistoryProvider <: LineEdit.HistoryProvider
     history::MockHistoryFile
+    cur_idx::Int
     last_buffer::IOBuffer
     last_mode::Union{Nothing,LineEdit.Prompt}
     mode_mapping::Dict{Symbol,LineEdit.Prompt}
@@ -75,7 +77,7 @@ LineEdit.add_history(::MockHistoryProvider, s) = nothing
     term = FakeTerminal(IOBuffer(), IOBuffer(), IOBuffer())
     main_mode = LineEdit.Prompt("julia> ")
     dummy_pkg_mode = LineEdit.Prompt("pkg> ")
-    history = MockHistoryProvider(MockHistoryFile(), IOBuffer(), nothing,
+    history = MockHistoryProvider(MockHistoryFile(), 1, IOBuffer(), nothing,
                                   Dict(:julia => main_mode, :pkg => dummy_pkg_mode))
     main_mode.hist = dummy_pkg_mode.hist = history
     interface = LineEdit.ModalInterface(LineEdit.TextInterface[main_mode, dummy_pkg_mode])
@@ -97,7 +99,7 @@ LineEdit.add_history(::MockHistoryProvider, s) = nothing
     for key in ("\x12", "\x13")
         main_mode = LineEdit.Prompt("julia> "; keymap_dict=prompt_keymap)
         pkg_mode = LineEdit.Prompt("pkg> "; keymap_dict=prompt_keymap)
-        main_mode.hist = pkg_mode.hist = MockHistoryProvider(MockHistoryFile(), IOBuffer(), nothing,
+        main_mode.hist = pkg_mode.hist = MockHistoryProvider(MockHistoryFile(), 1, IOBuffer(), nothing,
             Dict(:julia => main_mode, :pkg => pkg_mode))
         term = FakeTerminal(IOBuffer(key * "\r"), IOBuffer(), IOBuffer(), false)
         mistate = LineEdit.init_state(term, LineEdit.ModalInterface(LineEdit.TextInterface[main_mode, pkg_mode]))
@@ -486,6 +488,25 @@ let buf = IOBuffer()
     @test position(buf) == 0
 end
 
+# These commands can move the cursor even if they find nothing to change
+@testset "redraw if only the cursor moves: $f" for (f, text, from, to) in (
+        (LineEdit.edit_transpose_chars, "a", 1, 0),
+        (LineEdit.edit_upper_case, "f(x))", 3, 5),
+        (LineEdit.edit_lower_case, "f(x))", 3, 5),
+        (LineEdit.edit_title_case, "f(x))", 3, 5))
+    s = new_state()
+    out = LineEdit.terminal(s).out_stream
+    edit_insert(s, text)
+    seek(buffer(s), from)
+    take!(out)
+    f(s)
+    @test content(s) == text
+    @test position(s) == to
+    @test endswith(String(take!(out)), "\r\e[$(textwidth("test> ") + to)C")
+    LineEdit.edit_undo!(s) # undoes the insertion, as nothing was changed since
+    @test content(s) == ""
+end
+
 @testset "edit_word_transpose" begin
     local buf, mode
     buf = IOBuffer()
@@ -601,6 +622,112 @@ end
         "\r\e[0K\e[1A\r\e[0K\e[1A\r\e[0K\e[1m> \e[0m\r\e[2Cbegin\n" *
         "\r\e[2C    julia = :fun\n" *
         "\r\e[2Cend\r\e[5C"
+end
+
+# Enough of a terminal to tell which rows are on the screen and which ones have scrolled off
+mutable struct TestScreen
+    const cols::Int
+    const rows::Vector{String}
+    const scrollback::Vector{String}
+    row::Int
+    col::Int
+end
+TestScreen(rows, cols) = TestScreen(cols, fill("", rows), String[], 1, 1)
+
+function draw!(s::TestScreen, output::String)
+    function newline()
+        if s.row < length(s.rows)
+            s.row += 1
+        else
+            push!(s.scrollback, popfirst!(s.rows))
+            push!(s.rows, "")
+        end
+    end
+    for m in eachmatch(r"\e\[([?>=]?)(\d*)(?:;\d+)*([@-~])|\e[=>]|([^\e])"s, output)
+        n = max(1, something(tryparse(Int, something(m[2], "")), 1))
+        if m[3] !== nothing && isempty(m[1])
+            if m[3] == "A"
+                s.row = max(s.row - n, 1)
+            elseif m[3] == "B"
+                s.row = min(s.row + n, length(s.rows))
+            elseif m[3] == "C"
+                s.col = min(s.col + n, s.cols)
+            elseif m[3] == "K"
+                s.rows[s.row] = first(s.rows[s.row], s.col - 1)
+            end
+        elseif m[4] == "\r"
+            s.col = 1
+        elseif m[4] == "\n"
+            newline()
+        elseif m[4] !== nothing
+            s.col > s.cols && (newline(); s.col = 1)
+            line = rpad(s.rows[s.row], s.col - 1)
+            s.rows[s.row] = first(line, s.col - 1) * m[4] * chop(line, head=s.col, tail=0)
+            s.col += 1
+        end
+    end
+    return s
+end
+
+# issue #57231
+@testset "input that is taller than the terminal" begin
+    screen = TestScreen(5, 20)
+    output = IOContext(IOBuffer(), :displaysize => (5, 20))
+    # everything that is left of the input, once it is submitted or aborted
+    lines = string.("line ", 1:8)
+    transcript = [i == 1 ? "test> line 1" : "      line $i" for i in 1:8]
+    for (last_key, last_row) in ("\r" => "      line 8", "\x03" => "      line 8^C")
+        keys = join(lines, "\e\r") * "\e[A"^9 * "\e[B"^9 * last_key
+        term = FakeTerminal(IOBuffer(keys * "\r"), output, IOBuffer(), false)
+        s = LineEdit.init_state(term, LineEdit.ModalInterface([LineEdit.Prompt("test> ")]))
+        LineEdit.prompt!(term, s.interface, s)
+        draw!(screen, String(take!(output.io)))
+        rows = [screen.scrollback; screen.rows]
+        @test count(startswith("test> l"), rows) == 1
+        @test rows[1:8] == [transcript[1:7]; last_row]
+        @test all(row -> row in ("", "test>", "test> "), rows[9:end])
+        screen = TestScreen(5, 20)
+    end
+
+    # while it is edited, only the rows around the cursor are drawn
+    term = FakeTerminal(IOBuffer(), output, IOBuffer(), false)
+    s = LineEdit.init_state(term, LineEdit.ModalInterface([LineEdit.Prompt("test> ")]))
+    function refreshed(pos)
+        seek(buffer(s), pos)
+        LineEdit.refresh_line(s)
+        draw!(screen, String(take!(output.io)))
+        @test isempty(screen.scrollback)
+        return screen.rows, (screen.row, screen.col)
+    end
+    edit_insert(s, join(lines, '\n'))
+    @test refreshed(8 * 7 - 1) == (transcript[4:8], (5, 13))
+    @test refreshed(4 * 7) == (transcript[3:7], (3, 7))
+    @test refreshed(0) == (transcript[1:5], (1, 7))
+
+    # the lines around the cursor wrap
+    s = LineEdit.init_state(term, LineEdit.ModalInterface([LineEdit.Prompt("test> ")]))
+    screen = TestScreen(5, 20)
+    a, b = join('a':'t')^4, join('A':'T')^4
+    edit_insert(s, a * "\n" * b)
+    wrapped = [["test> " * a[1:14]]; [a[15:20] * a[1:14] for _ in 1:3]; [a[15:20]];
+               [" "^6 * b[1:14]]; [b[15:20] * b[1:14] for _ in 1:3]; [b[15:20]]]
+    @test refreshed(0) == (wrapped[1:5], (1, 7))
+    @test refreshed(80) == (wrapped[3:7], (3, 7))
+    @test refreshed(100) == (wrapped[5:9], (3, 6))
+    @test refreshed(161) == (wrapped[6:10], (5, 7))
+    # the cursor is behind the last column, so it is shown in an empty row
+    edit_insert(s, "x"^14)
+    @test refreshed(175) == ([wrapped[7:9]; b[15:20] * "x"^14; ""], (5, 1))
+
+    # the color that the prompt sets for the input is there even if the prompt isn't visible
+    prompt = LineEdit.Prompt("test> "; prompt_suffix="\e[31m")
+    s = LineEdit.init_state(term, LineEdit.ModalInterface([prompt]))
+    edit_insert(s, join(lines, '\n'))
+    take!(output.io)
+    LineEdit.refresh_line(s)
+    drawn = String(take!(output.io))
+    @test !occursin("test>", drawn)
+    @test occursin(r"\e\[31m.*line 4"s, drawn)
 end
 
 @testset "shift selection" begin
@@ -1038,26 +1165,58 @@ end
     # LineEdit.MULTICOLUMN_THRESHOLD, they should be in a single column.
     strings = ["abcdef", "123456", "ijklmn"]
     @assert length(strings) < LineEdit.MULTICOLUMN_THRESHOLD
-    @test getcompletion(strings) == "\033[0B\n\rabcdef\n\r123456\n\rijklmn\n"
+    @test getcompletion(strings) == "\n\rabcdef\n\r123456\n\rijklmn\n"
 
     # But with more than the threshold there should be multiple columns
     strings2 = repeat(["foo"], LineEdit.MULTICOLUMN_THRESHOLD + 1)
-    @test getcompletion(strings2) == "\033[0B\n\rfoo\r\e[5Cfoo\n\rfoo\r\e[5Cfoo\n\rfoo\r\e[5Cfoo\n"
+    @test getcompletion(strings2) == "\n\rfoo\r\e[5Cfoo\n\rfoo\r\e[5Cfoo\n\rfoo\r\e[5Cfoo\n"
 
     # Check that newlines in completions are handled correctly (issue #45836)
     strings3 = ["abcdef", "123456\nijklmn"]
-    @test getcompletion(strings3) == "\033[0B\nabcdef\n123456\nijklmn\n"
+    @test getcompletion(strings3) == "\nabcdef\n123456\nijklmn\n"
 
     # Internal names come after the public ones, under a header and in their own columns.
     # Lists without internal names get no header, as checked above.
     named = [LineEdit.NamedCompletion("b", "b", true), LineEdit.NamedCompletion("a"),
              LineEdit.NamedCompletion("long_internal", "long_internal", true)]
-    @test getcompletion(named) == "\033[0B\n\ra\n\rInternal:\n\rb\n\rlong_internal\n"
+    @test getcompletion(named) == "\n\ra\n\rInternal:\n\rb\n\rlong_internal\n"
     named2 = vcat(map(LineEdit.NamedCompletion, strings2),
                   [LineEdit.NamedCompletion("internal", "internal", true) for _ in strings2])
     @test getcompletion(named2) ==
-        "\033[0B\n" * "\rfoo\r\e[5Cfoo\n" ^ 3 * "\rInternal:\n" * "\rinternal\r\e[10Cinternal\n" ^ 3
-    @test getcompletion([LineEdit.NamedCompletion("x", "x", true)]) == "\033[0B\n\rInternal:\n\rx\n"
+        "\n" * "\rfoo\r\e[5Cfoo\n" ^ 3 * "\rInternal:\n" * "\rinternal\r\e[10Cinternal\n" ^ 3
+    @test getcompletion([LineEdit.NamedCompletion("x", "x", true)]) == "\n\rInternal:\n\rx\n"
+end
+
+# Some terminals send Enter with modifiers as "\e[27;<modifiers>;13~" (#48955).
+@testset "Enter with modifiers" begin
+    function press_with_search(keys; on_enter=_->true, bindings=Dict{Any,Any}())
+        hist = LineEdit.EmptyHistoryProvider()
+        prompt = LineEdit.Prompt("test> "; hist, on_enter)
+        search, search_keymap = LineEdit.setup_prefix_keymap(hist, prompt)
+        prompt.keymap_dict = LineEdit.keymap([bindings, search_keymap, LineEdit.default_keymap, LineEdit.escape_defaults])
+        return press(keys; prompt, modes=LineEdit.TextInterface[prompt, search])
+    end
+    on_enter(s) = endswith(content(s), 'b') # whether the input is complete
+    # Up starts a prefix search, which has a keymap of its own.
+    for up in ("", "\e[A")
+        for m in (2, 5, 6) # Shift, Ctrl, Ctrl-Shift: the same as Enter
+            keys = "a$up\e[27;$m;13~b"
+            s = press_with_search(keys)
+            @test (keys => content(s)) == (keys => "a")
+            @test !s.aborted
+            @test (keys => content(press_with_search(keys; on_enter))) == (keys => "a\nb")
+        end
+        for m in (3, 4, 7, 8) # with Meta: the same as Meta-Enter
+            keys = "a$up\e[27;$m;13~b"
+            @test (keys => content(press_with_search(keys))) == (keys => "a\nb")
+        end
+        # A binding for Meta-Enter applies to them too, unless they have their own.
+        bindings = Dict{Any,Any}("\e\r" => (s, o...) -> LineEdit.edit_insert(s, "!"),
+                                 "\e[27;2;13~" => (s, o...) -> LineEdit.edit_insert(s, "?"))
+        @test content(press_with_search("a$up\e[27;4;13~b$up\e[27;2;13~c"; bindings)) == "a!b?c"
+    end
+    # The third Enter in a row ends the input even if it is incomplete.
+    @test content(press_with_search("a\r\e[27;2;13~\e[27;5;13~b"; on_enter)) == "a\n\n"
 end
 
 # Each binding of the default keymap, with `|` typed at the end to show where the cursor is.
@@ -1092,6 +1251,7 @@ end
             "ab cd\e\x7f" => "ab ",
             "ab\e[H\x04" => "b", # ^D on a non-empty buffer
             "ab\e[H\e[3~" => "b",
+            "ab\e[H\e[P" => "b", # Delete in st (#27392)
             "ab cd\x17" => "ab ", # ^W
             "ab cd\x01\ed" => " cd",
             "ab cd\x02\x02\x0b" => "ab ", # ^K
@@ -1176,6 +1336,42 @@ end
     @test content(press("\x1f")) == ""
 end
 
+# Keys without a binding do nothing, however long their escape sequence is (#28799).
+@testset "unbound keys" begin
+    bound_keys = ("\e[[B", "\eO6P") # F2 on the Linux console, Ctrl-Shift-F1
+    # Up starts a prefix search, which passes most keys on to the keymap of the prompt.
+    function press_with_search(keys)
+        hist = LineEdit.EmptyHistoryProvider()
+        prompt = LineEdit.Prompt("test> "; hist)
+        search, search_keymap = LineEdit.setup_prefix_keymap(hist, prompt)
+        bindings = Dict{Any,Any}(key => (s, o...) -> LineEdit.edit_insert(s, "!") for key in bound_keys)
+        prompt.keymap_dict = LineEdit.keymap([bindings, search_keymap, LineEdit.default_keymap, LineEdit.escape_defaults])
+        term = FakeTerminal(IOBuffer(keys * "\r"), IOBuffer(), IOBuffer(), false)
+        s = LineEdit.init_state(term, LineEdit.ModalInterface(LineEdit.TextInterface[prompt, search]))
+        LineEdit.prompt!(term, s.interface, s)
+        return s
+    end
+    up = "\e[A"
+    for key in (
+            "\eOP", "\e[11~", "\e[[A", "\e[[E", # F1 in xterm and rxvt, F1 and F5 on the Linux console
+            "\e[15~", "\e[21~", "\e[24~", # F5, F10, F12
+            "\e[1;2P", "\e[1;6P", "\eO2P", "\e[15;2~", "\e[24;5~", "\e[24;10~", # with modifiers
+            "\e[23\$", "\e[3\$", "\e[11^", "\e[23@", # with modifiers in rxvt
+            "\e[2;5~", "\e[3;5~", "\e[5;2~", "\e[1;6A", "\e[1;10D", # other keys with modifiers
+            "\e[98;5u", "\e[27;5;98~", "\e[<0;10;20M", "\e[201~",
+        )
+        @test (key => content(press("a$(key)b"))) == (key => "ab")
+        @test (key => content(press_with_search("a$(key)b"))) == (key => "ab")
+        @test (key => content(press_with_search("a$up$(key)b"))) == (key => "ab")
+    end
+    # A binding for such a key works, also in a prefix search.
+    for key in bound_keys, keys in ("a$(key)b", "a$up$(key)b")
+        s = press_with_search(keys)
+        @test (keys => content(s)) == (keys => "a!b")
+        @test !s.aborted
+    end
+end
+
 @testset "show" begin
     prompt = LineEdit.Prompt(() -> "test> ")
     @test occursin("test> ", repr(prompt))
@@ -1222,6 +1418,18 @@ end
     @test complete("f\t", ["", "foo"])[1] == "f"
     @test complete("f\t", ["abc", "xyz"])[1] == "f"
 
+    # The list starts in the row after the input, wherever the cursor is, and the input is
+    # drawn again right below the list, without clearing any row (issue #50787).
+    for (keys, moves) in (
+            ("foo", "\r\e[9C"),
+            ("x\e\rfoo", "\r\e[9C"),                       # the last of two lines
+            ("foo\e\rx\e\ry\e[A\e[A\x05", "\r\e[9C\e[2B"), # the first of three lines
+            ("x"^80 * " foo", "\r\e[10C"),                 # the last row of a wrapped line
+            ("foo " * "x"^80 * "\x01\ef", "\r\e[9C\e[1B")) # the first row of a wrapped line
+        text, out = complete(keys * "\t\t", named)
+        @test occursin(moves * "\n\rfoo1\n\rfoo2\n\r\e[0Ktest> ", out)
+    end
+
     # should_complete only lists, even for one choice
     text, out = complete("f\t", ["foo"]; should_complete=false)
     @test text == "f"
@@ -1237,6 +1445,42 @@ end
     @test complete("f\e[C", ["foo"])[1] == "f"
     @test complete("fo\e[C", ["foo"]; should_complete=false)[1] == "fo"
     @test complete("fo\x01\e[C|", ["foo"])[1] == "f|o"
+end
+
+# Reports the input that it gets, but not before the test lets it.
+struct DelayedCompletions <: LineEdit.CompletionProvider
+    started::Channel{Nothing}
+    resume::Channel{Nothing}
+    seen::Channel{Tuple{String,Int}}
+end
+function LineEdit.complete_line(c::DelayedCompletions, s; hint::Bool=false)
+    put!(c.started, nothing)
+    take!(c.resume)
+    put!(c.seen, (LineEdit.input_string(s), position(s)))
+    return LineEdit.NamedCompletion[], "", false
+end
+
+# A hint is generated on another task, which must not share state with the one that edits
+# the input (#58974).
+@testset "hints and later key presses" begin
+    c = DelayedCompletions(Channel{Nothing}(1), Channel{Nothing}(1), Channel{Tuple{String,Int}}(1))
+    term = FakeTerminal(IOBuffer(), IOBuffer(), IOBuffer())
+    s = LineEdit.init_state(term, LineEdit.ModalInterface([LineEdit.Prompt("test> "; complete=c)]))
+    edit_insert(s, "ab")
+    LineEdit.check_show_hint(s)
+    take!(c.started)
+    edit_insert(s, "c")
+    put!(c.resume, nothing)
+    @test take!(c.seen) == ("ab", 2)
+    @test content(s) == "abc"
+
+    # shift is for the completion that the user asked for, not for a hint in the meantime
+    c = REPL.REPLCompletionProvider()
+    REPL.setmodifiers!(c, LineEdit.Modifiers(true))
+    LineEdit.complete_line(c, LineEdit.state(s), Main; hint=true)
+    @test c.modifiers.shift
+    LineEdit.complete_line(c, LineEdit.state(s), Main)
+    @test !c.modifiers.shift
 end
 
 @testset "beep" begin
@@ -1289,6 +1533,63 @@ end
         @test occursin(Base.text_colors[:light_black], rendered) == (visible && color)
         @test content(s) == input
         @test position(buffer(s)) == cursor
+    end
+end
+
+# Records each input that gets highlighted.
+struct RecordingPass <: REPL.StylingPasses.StylingPass
+    inputs::Vector{String}
+end
+function (pass::RecordingPass)(input::String, ast, ::REPL.StylingPasses.StylingContext)
+    push!(pass.inputs, input)
+    return Base.AnnotatedString(input)
+end
+
+# Text that arrives at once is neither highlighted for each character nor indented (#58153).
+@testset "input that arrives at once" begin
+    function type(keys; kwargs...)
+        pass = RecordingPass(String[])
+        term = FakeTerminal(IOBuffer(keys), IOBuffer(), IOBuffer())
+        repl = REPL.LineEditREPL(term, true)
+        repl.options = REPL.Options(; kwargs...)
+        prompt = LineEdit.Prompt("test> "; repl, styling_passes=[pass], on_enter=s->endswith(content(s), "end"))
+        s = LineEdit.init_state(term, LineEdit.ModalInterface(LineEdit.TextInterface[prompt]))
+        LineEdit.prompt!(term, s.interface, s)
+        return LineEdit.state(s), pass.inputs
+    end
+    # ends the input with Enter, with the end of the input, or with a key that does nothing
+    code = "if x\n        y = \"$("z"^100)\"\n    foo(y)\n    end"
+    for last_key in ("\r", "", "\e[15~"), first_key in ("", "\x01", "ab\e[D\x7f\x04")
+        s, highlighted = type(first_key * replace(code, '\n' => '\r') * last_key;
+                              auto_indent_time_threshold=1e-9)
+        @test content(s) == code
+        @test last(highlighted) == code
+        @test length(highlighted) <= 1 + length(first_key)
+    end
+    # zero turns the detection of pasted text off
+    s, _ = type("  if x\ry\rend\r"; auto_indent_time_threshold=0.0)
+    @test content(s) == "  if x\n  y\n  end"
+
+    # characters that arrive one by one are highlighted at once
+    pass = RecordingPass(String[])
+    term = FakeTerminal(IOBuffer(), IOBuffer(), IOBuffer())
+    prompt = LineEdit.Prompt("test> "; repl=REPL.LineEditREPL(term, true), styling_passes=[pass])
+    s = LineEdit.init_state(term, prompt)
+    foreach(c -> edit_insert(s, c), "if x")
+    LineEdit.edit_insert_newline(s)
+    @test pass.inputs == ["i", "if", "if ", "if x", "if x\n"]
+end
+
+# A combining character joins the character before the cursor, and nothing else moves.
+@testset "Hints of width zero" begin
+    for trailing in ("", ")")
+        term = FakeTerminal(IOBuffer(), IOBuffer(), IOBuffer(), false)
+        s = LineEdit.init_state(term, LineEdit.Prompt("julia> "))
+        LineEdit.replace_line(s, "an" * trailing)
+        seek(buffer(s), 2)
+        s.hint = "\u0302"
+        LineEdit.refresh_line(s)
+        @test endswith(String(take!(term.out_stream)), "an$trailing\r\e[9C\u0302")
     end
 end
 

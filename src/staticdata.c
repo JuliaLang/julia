@@ -109,9 +109,27 @@ static void image_tree_retire(void *snapshot) JL_NOTSAFEPOINT
     jl_gc_add_quiescent(jl_current_task->ptls, (void**)snapshot, free);
 }
 
+// The options in `JULIA_LLVM_ARGS`, or NULL if there are none. LLVM parses them when it is
+// initialized, so package code that changes the variable later has no influence.
+static char *initial_llvm_args = NULL;
+
+static void init_llvm_args(void) JL_NOTSAFEPOINT
+{
+    const char *name = "JULIA_LLVM_ARGS";
+    char empty;
+    size_t size = sizeof(empty);
+    if (uv_os_getenv(name, &empty, &size) != UV_ENOBUFS)
+        return;
+    initial_llvm_args = (char*)malloc_s(size);
+    int err = uv_os_getenv(name, initial_llvm_args, &size);
+    assert(err == 0);
+    (void)err;
+}
+
 void jl_init_staticdata(void)
 {
     eyt_tree_init(&image_tree, image_tree_retire);
+    init_llvm_args();
 }
 
 // HT_NOTFOUND is a valid integer ID, so we store the integer ids mangled.
@@ -388,14 +406,16 @@ static int queueing_done;
 #endif
 // internal arrays whose memory is written only up to the array length (memory => array)
 static htable_t memory_trims;
+// debuginfo of the source each CodeInstance was compiled from for the image
+static htable_t compiled_debuginfo;
 
-// queued objects whose identity does not matter, keyed by content (idset uses egal),
-// so only one object per distinct content is serialized
+// queued objects whose identity does not matter, keyed by content, so only one of several
+// objects that are `jl_interchangeable` is serialized
 static jl_genericmemory_t *content_dedup_list;
 static jl_genericmemory_t *content_dedup_keyset;
 static size_t content_dedup_max;
 
-// Strings and plain immutables are interchangeable with any egal copy. Types and
+// Strings and plain immutables can be replaced, if `jl_interchangeable` allows it. Types and
 // singletons are excluded, since the runtime relies on their identity.
 static int dedup_by_content(jl_value_t *v, jl_datatype_t *t) JL_NOTSAFEPOINT
 {
@@ -759,7 +779,9 @@ static void jl_queue_module_for_serialization(jl_serializer_state *s, jl_module_
         record_field_change((jl_value_t*)m, (jl_value_t**)&m->scanned_methods, jl_nothing);
     }
     else {
-        jl_queue_for_serialization(s, m->usings_backedges);
+        // nothing in an image is freed, so its list has no WeakRefs
+        record_field_change((jl_value_t*)m, (jl_value_t**)&m->usings_backedges, jl_get_module_usings_backedges(m));
+        jl_queue_for_serialization(s, get_replaceable_field(&m->usings_backedges, 1));
         jl_queue_for_serialization(s, m->scanned_methods);
     }
 }
@@ -847,6 +869,25 @@ JL_DLLEXPORT int jl_image_drops_source(jl_method_t *def, uint32_t ipo_effects)
     return !effects_foldable(ipo_effects);
 }
 
+// An OpaqueClosure refers to native code and to a world of this process, so it cannot be used in
+// another one. It can be stored inline in other objects, where it is unset if `source` is NULL.
+static void check_no_opaque_closure(jl_datatype_t *t, const char *data) JL_CANSAFEPOINT
+{
+    if (t->name == jl_opaque_closure_typename) {
+        if (((jl_opaque_closure_t*)data)->source != NULL)
+            jl_error("OpaqueClosure cannot be serialized");
+        return;
+    }
+    size_t i, nf = jl_datatype_nfields(t);
+    for (i = 0; i < nf; i++) {
+        if (jl_field_isptr(t, i))
+            continue;
+        jl_datatype_t *ft = (jl_datatype_t*)jl_field_type_concrete(t, i);
+        if (jl_is_datatype(ft) && ft->layout->npointers > 0) // not an isbits Union
+            check_no_opaque_closure(ft, data + jl_field_offset(t, i));
+    }
+}
+
 // Anything that requires uniquing or fixing during deserialization needs to be "toplevel"
 // in serialization (i.e., have its own entry in `serialization_order`). Consequently,
 // objects that act as containers for other potentially-"problematic" objects must add such "children"
@@ -857,17 +898,25 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
     jl_queue_for_serialization_(s, (jl_value_t*)t, 1);
     const jl_datatype_layout_t *layout = t->layout;
 
-    if ((s->incremental || image_options.trim) && jl_is_datatype(v)) {
+    if (jl_is_datatype(v)) {
         jl_datatype_t *dt = (jl_datatype_t*)v;
         jl_datatype_t *super = jl_atomic_load_relaxed(&dt->super);
+        if (super == NULL) {
+            // leave it unset in the image, even if the subtyping in should_store_source
+            // computes it before the image is written: that supertype may not be queued.
+            // (record_field_change would ignore the value that the field has already)
+            ptrhash_put(&field_replace, (void*)&dt->super, NULL);
+        }
         // leave an instantiation's super unset (unless it already points outside
         // the image): the loading process may hold its own copy with it unset (from
         // another image), and the loader cannot uniquify it in place, so
         // `jl_datatype_compute_super` computes it on first demand. A trimmed image
         // drops it too, so that the supertypes nothing else reaches are trimmed
-        if (super != NULL && (!s->incremental || !jl_object_in_image((jl_value_t*)super)) &&
-                (jl_value_t*)dt != jl_unwrap_unionall(dt->name->wrapper))
+        else if ((s->incremental || image_options.trim) &&
+                 (!s->incremental || !jl_object_in_image((jl_value_t*)super)) &&
+                 (jl_value_t*)dt != jl_unwrap_unionall(dt->name->wrapper)) {
             record_field_change((jl_value_t*)dt, (jl_value_t**)&dt->super, NULL);
+        }
     }
 
     if (!recursive)
@@ -997,10 +1046,8 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
         jl_typename_t *tn = (jl_typename_t*)v;
         defer_field_change((jl_value_t*)tn, (jl_value_t**)&tn->cache);
         defer_field_change((jl_value_t*)tn, (jl_value_t**)&tn->linearcache);
-        if (s->incremental) {
-            assert(!jl_object_in_image((jl_value_t*)tn->module));
-            assert(!jl_object_in_image((jl_value_t*)tn->wrapper));
-        }
+        // n.b. `tn->module` can be in another image (see is_method_of_new_function)
+        assert(!s->incremental || !jl_object_in_image((jl_value_t*)tn->wrapper));
     }
     if (jl_is_mtable(v)) {
         jl_methtable_t *mt = (jl_methtable_t*)v;
@@ -1127,8 +1174,16 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
             jl_value_t *src = get_replaceable_field((jl_value_t**)&ci->inferred, 1);
             if (!(src && (jl_is_string(src) || jl_is_code_info(src)))) {
                 ci_fptrs_t fptrs = ci_native_code(ci);
-                if (fptrs.invoke.kind != FUNCTION_NATIVE && fptrs.specptr.kind != FUNCTION_NATIVE)
+                if (fptrs.invoke.kind != FUNCTION_NATIVE && fptrs.specptr.kind != FUNCTION_NATIVE) {
                     record_field_change((jl_value_t*)ci, (jl_value_t**)&ci->debuginfo, (jl_value_t*)jl_nulldebuginfo);
+                }
+                else if (!image_options.strip_metadata) {
+                    // Backtraces look up the statements of the native code in this debuginfo, but
+                    // that code may be from a later inference than `ci`, optimized differently
+                    void *di = ptrhash_get(&compiled_debuginfo, ci);
+                    if (di != HT_NOTFOUND)
+                        record_field_change((jl_value_t*)ci, (jl_value_t**)&ci->debuginfo, (jl_value_t*)di);
+                }
             }
         }
     }
@@ -1165,7 +1220,9 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
             uint16_t elsz = layout->size;
             size_t i, l = m->length;
             size_t j, np = layout->npointers;
+            size_t lock_size = layout->flags.arrayelem_islocked ? LLT_ALIGN(sizeof(jl_mutex_t), JL_SMALL_BYTE_ALIGNMENT) : 0;
             for (i = 0; i < l; i++) {
+                check_no_opaque_closure((jl_datatype_t*)jl_tparam1(t), data + lock_size);
                 for (j = 0; j < np; j++) {
                     uint32_t ptr = jl_ptr_offset(t, j);
                     jl_value_t *fld = get_replaceable_field(&((jl_value_t**)data)[ptr], 1);
@@ -1224,6 +1281,7 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
             //}
         }
         char *data = (char*)jl_data_ptr(v);
+        check_no_opaque_closure(t, data);
         size_t i, np = layout->npointers;
         size_t fldidx = 1;
         for (i = 0; i < np; i++) {
@@ -1273,7 +1331,7 @@ static void jl_queue_for_serialization_(jl_serializer_state *s, jl_value_t *v, i
         jl_error("Cannot serialize instances of foreign datatypes");
     }
     if (dedup_by_content(v, t)) {
-        jl_value_t *dup = jl_idset_get(content_dedup_list, content_dedup_keyset, v);
+        jl_value_t *dup = jl_idset_get_interchangeable(content_dedup_list, content_dedup_keyset, v);
         if (dup == NULL) {
             ssize_t idx;
             content_dedup_list = jl_idset_put_key(content_dedup_list, v, &content_dedup_max, &idx);
@@ -1456,7 +1514,7 @@ static jl_value_t *written_object(jl_value_t *v) JL_NOTSAFEPOINT
     if (replacement != HT_NOTFOUND)
         return written_object(replacement);
     if (dedup_by_content(v, (jl_datatype_t*)jl_typeof(v))) {
-        jl_value_t *dup = jl_idset_get(content_dedup_list, content_dedup_keyset, v);
+        jl_value_t *dup = jl_idset_get_interchangeable(content_dedup_list, content_dedup_keyset, v);
         if (dup != NULL)
             return dup;
     }
@@ -2158,6 +2216,12 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
                 jl_method_t *m = (jl_method_t*)v;
                 jl_method_t *newm = (jl_method_t*)&f->buf[reloc_offset];
                 if (s->incremental) {
+                    if (jl_object_in_image((jl_value_t*)m->module)) {
+                        // The image does not contain the `scanned_methods` of this module (see
+                        // is_method_of_new_function), so add the method there again after loading
+                        uint8_t did_scan_source = jl_atomic_load_relaxed(&newm->did_scan_source);
+                        jl_atomic_store_relaxed(&newm->did_scan_source, did_scan_source & ~0x02);
+                    }
                     if (jl_atomic_load_relaxed(&newm->primary_world) > 1) {
                         jl_atomic_store_relaxed(&newm->primary_world, ~(size_t)0); // min-world
                         // Keep METHOD_SIG_NO_LOSERS across serialization, but re-derive other bits on activation
@@ -2591,7 +2655,7 @@ static void jl_update_all_gvars(jl_image_t *image, uintptr_t *gvars, size_t l, s
     for (size_t i = 0; i < l; i++) {
         jl_value_t *v = (jl_value_t*)gvars[i];
         if (incremental && i < nobjects && !jl_is_binding(v))
-            v = jl_as_global_root(v, 1);
+            v = jl_literal_as_global_root(v);
         *sysimg_gvars(image->gvars_base, image->gvars_offsets, i) = (uintptr_t)v;
     }
 }
@@ -2934,7 +2998,7 @@ static void jl_strip_all_codeinfos(jl_array_t *mod_array) JL_CANSAFEPOINT
     jl_foreach_reachable_mtable(strip_all_codeinfos_mt, mod_array, NULL);
 }
 
-static int strip_module(jl_module_t *m, jl_sym_t *docmeta_sym) JL_CANSAFEPOINT
+static int strip_module(jl_module_t *m, jl_sym_t *docmeta_sym, jl_datatype_t *docmeta_type) JL_CANSAFEPOINT JL_GC_DISABLED
 {
     size_t world = jl_atomic_load_relaxed(&jl_world_counter);
     jl_svec_t *table = jl_atomic_load_relaxed(&m->bindings);
@@ -2949,24 +3013,15 @@ static int strip_module(jl_module_t *m, jl_sym_t *docmeta_sym) JL_CANSAFEPOINT
                 jl_module_t *child = (jl_module_t*)v;
                 if (child != m && child->parent == m && child->name == name) {
                     // this is the original/primary binding for the submodule
-                    if (!strip_module(child, docmeta_sym))
+                    if (!strip_module(child, docmeta_sym, docmeta_type))
                         return 0;
                 }
             }
-        }
-        if (name == docmeta_sym) {
-            if (jl_atomic_load_relaxed(&b->value))
-                record_field_change((jl_value_t*)b, (jl_value_t**)&b->value, jl_nothing);
-            // TODO: this is a pretty stupidly unsound way to do this, but it is way to late here to do this correctly (by calling delete_binding and getting an updated world age then dropping all partitions from older worlds)
-            jl_binding_partition_t *bp = jl_atomic_load_relaxed(&b->partitions);
-            // The last partition's `next` holds a backreference to `b`, so stop
-            // when we reach something that is no longer a partition.
-            while (bp && jl_is_binding_partition((jl_value_t*)bp)) {
-                if (jl_bkind_is_defined_constant(jl_binding_kind(bp))) {
-                    // XXX: bp->kind = PARTITION_KIND_UNDEF_CONST;
-                    record_field_change((jl_value_t*)bp, (jl_value_t**)&bp->restriction, NULL);
-                }
-                bp = jl_atomic_load_relaxed(&bp->next);
+            else if (name == docmeta_sym && jl_typeis(v, docmeta_type)) {
+                // Write an empty `IdDict` in place of the docstrings, so that the binding is
+                // still a valid constant, and docstrings can be added after loading the image.
+                jl_value_t *fields[] = {jl_an_empty_memory_any, jl_box_long(0), jl_box_long(0)}; // ht, count, ndel
+                record_object_change(v, jl_new_structv(docmeta_type, fields, 3));
             }
         }
     }
@@ -2974,22 +3029,24 @@ static int strip_module(jl_module_t *m, jl_sym_t *docmeta_sym) JL_CANSAFEPOINT
 }
 
 
-static void jl_strip_all_docmeta(jl_array_t *mod_array) JL_CANSAFEPOINT
+static void jl_strip_all_docmeta(jl_array_t *mod_array) JL_CANSAFEPOINT JL_GC_DISABLED
 {
     jl_sym_t *docmeta_sym = NULL;
+    jl_datatype_t *docmeta_type = NULL;
     if (jl_base_module) {
         jl_value_t *docs = jl_get_global(jl_base_module, jl_symbol("Docs"));
         if (docs && jl_is_module(docs)) {
             docmeta_sym = (jl_sym_t*)jl_get_global((jl_module_t*)docs, jl_symbol("META"));
+            docmeta_type = (jl_datatype_t*)jl_get_global((jl_module_t*)docs, jl_symbol("METAType"));
         }
     }
-    if (!docmeta_sym)
+    if (!docmeta_sym || !docmeta_type)
         return;
     for (size_t i = 0; i < jl_array_nrows(mod_array); i++) {
         jl_module_t *m = (jl_module_t*)jl_array_ptr_ref(mod_array, i);
         assert(jl_is_module(m));
         if (m->parent == m) // some toplevel modules (really just Base) aren't actually
-            strip_module(m, docmeta_sym);
+            strip_module(m, docmeta_sym, docmeta_type);
     }
 }
 
@@ -2997,6 +3054,7 @@ static void jl_strip_all_docmeta(jl_array_t *mod_array) JL_CANSAFEPOINT
 
 jl_genericmemory_t *jl_global_roots_list;
 jl_genericmemory_t *jl_global_roots_keyset;
+jl_array_t *jl_typename_roots; // the TypeNames made in this process
 static size_t jl_global_roots_max; // slot just past the last key of jl_global_roots_list
 jl_mutex_t global_roots_lock;
 
@@ -3075,12 +3133,72 @@ JL_DLLEXPORT int jl_is_globally_rooted(jl_value_t *val JL_MAYBE_UNROOTED) JL_NOT
     return 0;
 }
 
+// Whether `a` and `b`, which are `===`, hold the same `UnionAll` objects
+static int same_unionalls(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
+{
+    if (a == b)
+        return 1;
+    if (jl_is_unionall(a))
+        return 0;
+    if (jl_is_datatype(a)) {
+        a = (jl_value_t*)((jl_datatype_t*)a)->parameters;
+        b = (jl_value_t*)((jl_datatype_t*)b)->parameters;
+    }
+    if (jl_is_svec(a)) {
+        for (size_t i = 0; i < jl_svec_len(a); i++) {
+            if (!same_unionalls(jl_svecref(a, i), jl_svecref(b, i)))
+                return 0;
+        }
+        return 1;
+    }
+    jl_datatype_t *dt = (jl_datatype_t*)jl_typeof(a);
+    if (dt->name->mutabl) // a string
+        return 1;
+    for (size_t i = 0; i < dt->layout->npointers; i++) {
+        size_t ptr = jl_ptr_offset(dt, i);
+        if (!same_unionalls(((jl_value_t**)a)[ptr], ((jl_value_t**)b)[ptr]))
+            return 0;
+    }
+    return 1;
+}
+
+// Whether `a` can take the place of the object `b` in code or in an image. `===` isn't enough:
+// it ignores which `TypeVar`s a `UnionAll` binds (#53593), but a program can tell them apart.
+JL_DLLEXPORT int jl_interchangeable(jl_value_t *a, jl_value_t *b)
+{
+    return a == b || (jl_egal(a, b) && same_unionalls(a, b));
+}
+
 static jl_value_t *extract_wrapper(jl_value_t *t JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT JL_GLOBALLY_ROOTED
 {
     t = jl_unwrap_unionall(t);
     if (jl_is_datatype(t))
         return ((jl_datatype_t*)t)->name->wrapper;
     return NULL;
+}
+
+static jl_value_t *lookup_global_root(jl_value_t *val, int insert,
+    jl_value_t *(*get)(jl_genericmemory_t*, jl_genericmemory_t*, jl_value_t*) JL_NOTSAFEPOINT) JL_CANSAFEPOINT JL_GLOBALLY_ROOTED
+{
+    // check table before acquiring lock to reduce writer contention
+    jl_value_t *rval = get(jl_global_roots_list, jl_global_roots_keyset, val);
+    if (rval)
+        return rval;
+    JL_LOCK(&global_roots_lock);
+    rval = get(jl_global_roots_list, jl_global_roots_keyset, val);
+    if (rval) {
+        val = rval;
+    }
+    else if (insert) {
+        ssize_t idx;
+        jl_global_roots_list = jl_idset_put_key(jl_global_roots_list, val, &jl_global_roots_max, &idx);
+        jl_global_roots_keyset = jl_idset_put_idx(jl_global_roots_list, jl_global_roots_keyset, idx);
+    }
+    else {
+        val = NULL;
+    }
+    JL_UNLOCK(&global_roots_lock);
+    return val;
 }
 
 JL_DLLEXPORT jl_value_t *jl_as_global_root(jl_value_t *val, int insert)
@@ -3102,25 +3220,36 @@ JL_DLLEXPORT jl_value_t *jl_as_global_root(jl_value_t *val, int insert)
         if ((uint64_t)(n+512) < 1024)
             return jl_box_int64(n);
     }
-    // check table before acquiring lock to reduce writer contention
-    jl_value_t *rval = jl_idset_get(jl_global_roots_list, jl_global_roots_keyset, val);
-    if (rval)
-        return rval;
+    return lookup_global_root(val, insert, jl_idset_get);
+}
+
+// Return a globally rooted object that code can use for the literal `val`.
+JL_DLLEXPORT jl_value_t *jl_literal_as_global_root(jl_value_t *val)
+{
+    jl_value_t *root = jl_as_global_root(val, 1);
+    if (jl_interchangeable(root, val))
+        return root;
+    // Root `val` too, but in an svec, so that `jl_as_global_root` still finds `root` for both.
+    jl_value_t *holder = (jl_value_t*)jl_svec1(val);
+    JL_GC_PUSH1(&holder);
+    holder = lookup_global_root(holder, 1, jl_idset_get_interchangeable);
+    JL_GC_POP();
+    return jl_svecref(holder, 0);
+}
+
+// Keep a new TypeName, and with it its types and their singleton instances, alive forever.
+// `jl_is_globally_rooted` relies on this, and so does the GC: it doesn't mark the type of an
+// object, so an object could outlive its type if that was only reachable from its module.
+void jl_root_new_typename(jl_typename_t *tn)
+{
+    if (jl_global_roots_list == NULL)
+        return; // the builtin types are made before the global roots exist, and always reachable
     JL_LOCK(&global_roots_lock);
-    rval = jl_idset_get(jl_global_roots_list, jl_global_roots_keyset, val);
-    if (rval) {
-        val = rval;
-    }
-    else if (insert) {
-        ssize_t idx;
-        jl_global_roots_list = jl_idset_put_key(jl_global_roots_list, val, &jl_global_roots_max, &idx);
-        jl_global_roots_keyset = jl_idset_put_idx(jl_global_roots_list, jl_global_roots_keyset, idx);
-    }
-    else {
-        val = NULL;
-    }
+    // Not in `jl_global_roots_list`, whose keys are looked up by hash and saved in the system image
+    if (jl_typename_roots == NULL)
+        jl_typename_roots = jl_alloc_vec_any(0);
+    jl_array_ptr_1d_push(jl_typename_roots, (jl_value_t*)tn);
     JL_UNLOCK(&global_roots_lock);
-    return val;
 }
 
 // Companion to jl_collect_methtable_from_mod: method tables owned by the worklist
@@ -3200,6 +3329,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
     queueing_done = 0;
 #endif
     htable_new(&memory_trims, 0);
+    htable_new(&compiled_debuginfo, 0);
     // the replacements recorded below are only reachable from these tables
     int en = jl_gc_enable(0);
     if (worklist)
@@ -3272,9 +3402,18 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
         arraylist_grow(&external_fns, num_external_fns);
         jl_get_llvm_external_fns(native_functions, &num_external_fns,
                                  (jl_code_instance_t *)external_fns.items);
+        jl_array_t *codeinfos = (jl_array_t*)jl_svecref(image_code, 0);
+        for (size_t i = 0; i < jl_array_nrows(codeinfos); i++) {
+            jl_value_t *item = jl_array_ptr_ref(codeinfos, i);
+            if (!jl_is_code_instance(item))
+                continue;
+            jl_code_info_t *src = (jl_code_info_t*)jl_array_ptr_ref(codeinfos, ++i);
+            void **bp = ptrhash_bp(&compiled_debuginfo, item);
+            if (*bp == HT_NOTFOUND) // only the first source is compiled
+                *bp = src->debuginfo;
+        }
         if (image_options.trim) {
             // Record MethodInstances for user-provided code
-            jl_array_t *codeinfos = (jl_array_t*)jl_svecref(image_code, 0);
             for (size_t i = 0; i < jl_array_nrows(codeinfos); i++) {
                 jl_value_t *item = jl_array_ptr_ref(codeinfos, i);
                 if (jl_is_code_instance(item))
@@ -3604,6 +3743,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
     htable_free(&deferred_fields);
 #endif
     htable_free(&memory_trims);
+    htable_free(&compiled_debuginfo);
     htable_free(&serialization_order);
     content_dedup_list = NULL;
     content_dedup_keyset = NULL;
@@ -3631,9 +3771,13 @@ static uint8_t jl_get_toplevel_syntax_version(void) JL_CANSAFEPOINT
 
 static void jl_write_header_for_incremental(ios_t *f, jl_array_t *worklist, jl_array_t *mod_array, jl_array_t **udeps, bool_t emit_split) JL_CANSAFEPOINT
 {
-    write_uint8(f, (jl_cache_flags() & ~1) | (emit_split ? 1 : 0));
+    write_uint16(f, (jl_cache_flags() & ~1) | (emit_split ? 1 : 0));
     // coverage instrumentation of the image, part of the cache identity
     write_uint8(f, jl_image_coverage_config());
+    // options for LLVM that the native code was compiled with, also part of the cache identity
+    size_t nargs = emit_split && initial_llvm_args ? strlen(initial_llvm_args) : 0;
+    write_int32(f, nargs);
+    ios_write(f, initial_llvm_args, nargs);
     // write the syntax version marker. Note that unlike a VersionNumber, this is
     // private to the serialization format and only needs to be reloaded by the
     // same version of Julia that wrote it. As a result, we don't store the full
@@ -4286,20 +4430,21 @@ invalidated:
         jl_sym_t *name = b->globalref->name;
         JL_LOCK(&mod->lock);
         jl_atomic_store_release(&mod->export_set_changed_since_require_world, 1);
-        if (mod->usings_backedges != jl_nothing) {
-            for (size_t i = 0; i < jl_array_len(mod->usings_backedges); i++) {
-                jl_module_t *edge = (jl_module_t*)jl_array_ptr_ref(mod->usings_backedges, i);
+        JL_UNLOCK(&mod->lock);
+        jl_value_t *users = jl_get_module_usings_backedges(mod);
+        if (users != jl_nothing) {
+            JL_GC_PUSH1(&users);
+            for (size_t i = 0; i < jl_array_nrows(users); i++) {
+                jl_module_t *edge = (jl_module_t*)jl_array_ptr_ref(users, i);
                 jl_binding_t *importee = jl_get_module_binding(edge, name, 0);
                 if (!importee)
                     continue;
                 if (!jl_atomic_load_relaxed(&importee->partitions))
                     continue;
-                JL_UNLOCK(&mod->lock);
                 jl_validate_binding_partition(importee, jl_atomic_load_relaxed(&importee->partitions), mod_idx, 0, 0);
-                JL_LOCK(&mod->lock);
             }
+            JL_GC_POP();
         }
-        JL_UNLOCK(&mod->lock);
         return 0;
     }
     return 1;
@@ -4436,7 +4581,7 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
     size_t nfixup_types = h->fixup_types.size / sizeof(uintptr_t), nfixup_objs = h->fixup_objs.size / sizeof(uintptr_t);
 
     // Finalize the provisional types/singletons.
-    JL_LOCK(&typecache_lock); // Prevent other threads from changing any type caches while we inspect them all
+    jl_typecache_lock(); // Prevent other threads from changing any type caches while we inspect them all
     jl_deferred_typecache_t region;
     jl_typecache_region_begin(&region);
     JL_TRY {
@@ -4455,14 +4600,17 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
             assert(newdt->hash == dt->hash);
             jl_finalize_import(&s, i, (uintptr_t)newdt);
         }
+        jl_typecache_region_fieldtypes(&region);
         jl_typecache_region_layouts(&region);
     }
     JL_CATCH {
         jl_typecache_region_end(&region, 0);
         jl_rethrow();
     }
+    // This unlocks `typecache_lock` once, so it goes before the `JL_TRY`: leaving
+    // that restores the sigatomic level from its entry
+    jl_typecache_region_end(&region, 1);
     { JL_TRY {
-        jl_typecache_region_end(&region, 1);
         // these have a parameter new to the process, so none is cached yet.
         // Cache them all before any is compared: a comparison may compute the
         // lazy supertype of one, which instantiates another
@@ -4660,9 +4808,10 @@ static void jl_validate_cache_file(const jl_image_buf_t *buf, jl_array_t *depmod
     ios_static_buffer(&f, (char*)buf->header, buf->header->payload_start);
     ios_seek(&f, sizeof(jl_ji_header_t));
 
-    if (!jl_match_cache_flags_current(read_uint8(&f)))
+    if (!jl_match_cache_flags_current(read_uint16(&f)))
         jl_image_fatal("The cache file for %s was compiled with different flags.", what);
     int coverage_ok = jl_match_cache_coverage(jl_image_coverage_config(), read_uint8(&f));
+    ios_skip(&f, read_int32(&f)); // LLVM options, which only matter for the choice of a cache file
 
     (void)read_uint8(&f); // syntax_version
 

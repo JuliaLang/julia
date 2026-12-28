@@ -103,9 +103,7 @@ julia> sprint(showerror, BoundsError([1], 100))
 """
 function sprint(f::Function, args...; context=nothing, sizehint::Integer=0)
     s = IOBuffer(sizehint=sizehint)
-    if context isa Tuple
-        f(IOContext(s, context...), args...)
-    elseif context !== nothing
+    if context !== nothing
         f(IOContext(s, context), args...)
     else
         f(s, args...)
@@ -114,10 +112,8 @@ function sprint(f::Function, args...; context=nothing, sizehint::Integer=0)
 end
 
 function _str_sizehint(x)
-    if x isa Float64
-        return 20
-    elseif x isa Float32
-        return 12
+    if x isa IEEEFloat
+        return Ryu.neededfloatdigits(typeof(x)) # what `show` reserves in an `IOBuffer`
     elseif x isa String || x isa SubString{String}
         return sizeof(x)
     elseif x isa Char
@@ -415,6 +411,7 @@ escaped string, the second prints the result to `io`.
 Backslashes (`\\`) are escaped with a double-backslash (`"\\\\"`). Non-printable
 characters are escaped either with their standard C escape codes, `"\\0"` for NUL (if
 unambiguous), unicode code point (`"\\u"` prefix) or hex (`"\\x"` prefix).
+A zero-width joiner (U+200D) is escaped as well, unless it combines two emoji into one.
 
 The optional `esc` argument specifies any additional characters that should also be
 escaped by a prepending backslash. In the first form, `esc` defaults to `('\"',)`, so
@@ -467,10 +464,19 @@ julia> escape_string(string('\\u2135','\\0','0')) # \\0 would be ambiguous
 """
 function escape_string(io::IO, s::AbstractString, esc=""; keep = (), ascii::Bool=false, fullhex::Bool=false)
     a = Iterators.Stateful(s)
+    # zero-width joiners are not printable, except between two emoji, which they combine into one
+    has_joiner = !ascii && _has_joiner(s)::Bool
+    after_emoji = false
     for c::AbstractChar in a
+        joins_emoji = false
+        if after_emoji && c == '\u200d'
+            next = peek(a)::Union{AbstractChar,Nothing}
+            joins_emoji = next !== nothing && Unicode.is_emoji_or_extend(next, false)
+        end
+        after_emoji = has_joiner && Unicode.is_emoji_or_extend(c, after_emoji)
         if c in esc
             print(io, '\\', c)
-        elseif c in keep
+        elseif c in keep || joins_emoji
             print(io, c)
         elseif isascii(c)
             c == '\0'          ? print(io, escape_nul(peek(a)::Union{AbstractChar,Nothing})) :
@@ -485,7 +491,7 @@ function escape_string(io::IO, s::AbstractString, esc=""; keep = (), ascii::Bool
             c <= '\uffff'        ? print(io, "\\u", string(UInt32(c), base = 16, pad = fullhex || need_full_hex(peek(a)::Union{AbstractChar,Nothing}) ? 4 : 2)) :
                                    print(io, "\\U", string(UInt32(c), base = 16, pad = fullhex || need_full_hex(peek(a)::Union{AbstractChar,Nothing}) ? 8 : 4))
         else # malformed or overlong
-            u = bswap(reinterpret(UInt32, c)::UInt32)
+            u = bswap(reinterpret(UInt32, c isa AnnotatedChar ? Char(c) : c)::UInt32)
             while true
                 print(io, "\\x", string(u % UInt8, base = 16, pad = 2))
                 (u >>= 8) == 0 && break
@@ -493,6 +499,11 @@ function escape_string(io::IO, s::AbstractString, esc=""; keep = (), ascii::Bool
         end
     end
 end
+
+# Whether `s` has a zero-width joiner. For a string of unknown type, inference doesn't look at the
+# search, because packages could invalidate it, and with it all functions that show a string.
+_has_joiner(s::AbstractString) = '\u200d' in s
+typeof(_has_joiner).name.concrete_only = true
 
 escape_string(s::AbstractString, esc=('\"',); keep = (), ascii::Bool=false, fullhex::Bool=false) =
     sprint((io)->escape_string(io, s, esc; keep, ascii, fullhex), sizehint=lastindex(s))

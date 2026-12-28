@@ -273,14 +273,14 @@ end
     unsafe_abandon!(t::Task, next_task::Task) -> Bool
 
 Forcibly abandon task `t` and switch its thread to `next_task`, discarding
-`t`'s execution. Returns `true` if the abandonment committed: `t`'s state is
+`t`'s execution. Return `true` if the abandonment committed: `t`'s state is
 `:abandoned` and it will never run another instruction.
 
-Returns `false` - with `t` untouched and still running - when the abandonment
+Return `false` - with `t` untouched and still running - when the abandonment
 could not be performed safely: `t` was not (or no longer) running on a
 thread, was found holding runtime state that must not be discarded (runtime
 locks, an in-flight finalizer or GC transition, a signal-deferral region),
-or another abandonment was already in flight for that thread. Blocks (in a
+or another abandonment was already in flight for that thread. Block (in a
 scheduler-friendly wait) until the delivery settles the request one way or
 the other; a victim thread that never services signals blocks the call
 indefinitely.
@@ -342,7 +342,7 @@ function unsafe_abandon!(t::Task, next_task::Task, @nospecialize(result))
         # A forcibly abandoned task never goes through the regular task
         # completion path, so wake up anyone waiting on it. (The waiters
         # observe the already-stored abandoned state; they do not touch the
-        # task's stack. The root task's donenotify may be `nothing`.)
+        # task's stack.)
         donenotify = t.donenotify
         if donenotify isa ThreadSynchronizer
             lock(donenotify)
@@ -891,6 +891,45 @@ const sync_varname = gensym(:sync)
     throw(c_ex)
 end
 
+# The largest number of scopes that a macro call in `ex` is escaped out of. This is not 0 if a
+# macro passes code of its caller on to another macro. Escaped code without macro calls does not
+# count: only a macro can refer to `sync_varname`, and the scope may not exist, if the code is an
+# argument of a macro that does not escape it. In code that is already expanded, count the
+# variable itself.
+function sync_escape_depth(@nospecialize(ex), depth::Int=0)
+    ex === sync_varname && return depth
+    ex isa Expr || return 0
+    maxdepth = ex.head === :macrocall ? depth : 0
+    if ex.head === :escape
+        depth += 1
+    elseif ex.head === :var"hygienic-scope"
+        depth -= 1
+    end
+    for arg in ex.args
+        maxdepth = max(maxdepth, sync_escape_depth(arg, depth))
+    end
+    return maxdepth
+end
+
+# Code for a `@sync` macro that sets its variable to `value`. An `@async` in `block` refers to
+# `esc(sync_varname)`, which is a variable in the scope of the code that contains the `@async`.
+# If `@sync` is used in a macro, this can be code of the caller of that macro (or of its caller,
+# and so on), which is escaped in `block`, so set the variable in each of these scopes.
+function init_sync_var(@nospecialize(block), @nospecialize(value))
+    init = Expr(:block)
+    var = sync_varname
+    # Not bound by `let`, since flisp lowering would not find an escaped variable there
+    decl = Expr(:local, var)
+    for _ in 0:sync_escape_depth(block)
+        var = esc(var)
+        decl = esc(decl)
+        push!(init.args, decl)
+        value = :($var = $value)
+    end
+    push!(init.args, value)
+    return init
+end
+
 """
     @sync
 
@@ -921,12 +960,14 @@ macro sync(block)
     # `@with CANCEL_TOKEN => token ...` manually: the ScopedValues macro API
     # is not loaded yet when Base code containing `@sync` is compiled during
     # bootstrap.
-    scoped_block = Expr(:tryfinally, esc(block), nothing,
+    # `__source__` locates a block without line numbers of its own, as in
+    # `@sync f()`, which would otherwise get the line of `v = ...` below.
+    scoped_block = Expr(:tryfinally, Expr(:block, __source__, esc(block)), nothing,
         :(Scope(Core.current_scope()::Union{Nothing, Scope},
                 CANCEL_TOKEN => CancellationToken(var"#sync_src#"))))
     quote
-        let var"#sync_src#" = CancellationTokenSource(default_cancel_token()),
-            $var = Channel(Inf)
+        let var"#sync_src#" = CancellationTokenSource(default_cancel_token())
+            $(init_sync_var(block, :(Channel(Inf))))
             v = $scoped_block
             sync_end($var, var"#sync_src#")
             v
@@ -1172,7 +1213,9 @@ function task_done_hook(t::Task)
     end
 end
 
-function init_task_lock(t::Task) # Function only called from jl_adopt_thread so foreign tasks have a lock.
+# The runtime creates root tasks without calling `Task(f)`, so they start without a lock.
+# Called from `__init__` for the main thread and from `jl_adopt_thread` for foreign threads.
+function init_task_lock(t::Task)
     if t.donenotify === nothing
         t.donenotify = ThreadSynchronizer()
     end
@@ -1330,6 +1373,18 @@ function enq_work(t::Task)
     return t
 end
 
+# Undo `enq_work(ct)` for the current task, if nothing took it out of the queue since.
+function unenq_work(ct::Task)
+    q = ct.queue
+    if q === nothing
+        # tasks in the multiqueue have no `queue`
+        Partr.multiq_delete!(ct)
+    else
+        list_deletefirst!(q::StickyWorkqueue, ct)
+    end
+    return nothing
+end
+
 function schedule(t::Task)
     # [task] created -scheduled-> wait_time
     maybe_record_enqueued!(t)
@@ -1396,6 +1451,12 @@ function schedule(t::Task, @nospecialize(arg); error=false)
     if error
         # Interrupt path: Unconditionally remove the wait (if any)
         # TODO: This should use the proper cancellation system instead
+        if t.queue === nothing && (@atomic :monotonic t.waiting_on) === nothing
+            # `t` may have been woken already, and tasks in the multiqueue have no `queue`.
+            # Search it before the claim below: if `t` is running, it can start to wait
+            # during the search, and `enq_work` would refuse it.
+            Partr.multiq_delete!(t)
+        end
         w = @atomicswap t.waiting_on = nothing
         w isa WaitEntry && try_unlink_claimed!(w)
         q = t.queue
@@ -1454,6 +1515,19 @@ function deliver_claimed_value_wake!(t::Task, w::WaitEntry, @nospecialize(val))
     return nothing
 end
 
+# Throw the error of `jl_switch` if this is a context in which it refuses every task switch.
+# Everything that blocks the current task has to check this before it changes any state of the
+# task, because it could not clean up after the refusal: a finalizer can run on top of a task
+# that is parked in `wait`, so the wait registration, or the wakeup that is already queued, can
+# belong to that `wait`.
+function check_switch_allowed()
+    GC.in_finalizer() &&
+        error("task switch not allowed from inside gc finalizer")
+    ccall(:jl_is_in_pure_context, Int8, ()) == 0 ||
+        error("task switch not allowed from inside staged nor pure functions")
+    return nothing
+end
+
 """
     yield()
 
@@ -1462,12 +1536,13 @@ function is still runnable, and will be restarted immediately if there are no ot
 tasks.
 """
 function yield()
+    check_switch_allowed()
     ct = current_task()
     enq_work(ct)
     try
         wait()
     catch
-        q = ct.queue; q === nothing || list_deletefirst!(q::StickyWorkqueue, ct)
+        unenq_work(ct)
         rethrow()
     end
 end
@@ -1483,6 +1558,7 @@ immediately yields to `t` before calling the scheduler.
 Throws a `ConcurrencyViolationError` if `t` is the currently running task.
 """
 function yield(t::Task, @nospecialize(x=nothing))
+    check_switch_allowed()
     ct = current_task()
     t === ct && throw(ConcurrencyViolationError("Cannot yield to currently running task!"))
     (t._state === task_state_runnable && t.queue === nothing &&
@@ -1493,8 +1569,13 @@ function yield(t::Task, @nospecialize(x=nothing))
     maybe_record_enqueued!(t)
     setfield!(t, :result, x)
     enq_work(ct)
-    set_next_task(t)
-    return try_yieldto(ensure_rescheduled)
+    try
+        set_next_task(t)
+        return try_yieldto(ensure_rescheduled)
+    catch
+        unenq_work(ct)
+        rethrow()
+    end
 end
 
 """
@@ -1614,14 +1695,15 @@ function wait_forever_handle_error(@nospecialize e)
     return nothing
 end
 
-function _new_sched_task()
+# Create a task for the scheduler, without a change to the random numbers of the current task.
+function _new_sched_task(f=wait_forever)
     ct = current_task()
     rngState0 = ct.rngState0
     rngState1 = ct.rngState1
     rngState2 = ct.rngState2
     rngState3 = ct.rngState3
     rngState4 = ct.rngState4
-    t = Task(wait_forever)
+    t = Task(f)
     ct.rngState0 = rngState0
     ct.rngState1 = rngState1
     ct.rngState2 = rngState2
@@ -1689,6 +1771,7 @@ end
 checktaskempty = Partr.multiq_check_empty
 
 function wait()
+    check_switch_allowed()
     ct = current_task()
     # [task] user_time -yield-or-done-> wait_time
     record_running_time!(ct)

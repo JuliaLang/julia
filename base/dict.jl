@@ -868,7 +868,7 @@ empty(::ImmutableDict, ::Type{K}, ::Type{V}) where {K, V} = ImmutableDict{K,V}()
 """
     setindex(d::ImmutableDict, value, key)
 
-Creates a new `ImmutableDict` similar to `d` with the most recent value of the
+Create a new `ImmutableDict` similar to `d` with the most recent value of the
 key `key` set to `value`.
 
 Any existing values with the same key remain in `d`, but they are shadowed by

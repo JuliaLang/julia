@@ -34,6 +34,7 @@ function Base.open_pipe!(p::PipeServer, handle::OS_HANDLE)
     if p.status != StatusInit
         error("pipe is already in use or has been closed")
     end
+    check_handle(p)
     err = ccall(:uv_pipe_open, Int32, (Ptr{Cvoid}, OS_HANDLE), p.handle, handle)
     uv_error("pipe_open", err)
     p.status = StatusOpen
@@ -50,6 +51,8 @@ function accept_nonblock(server::PipeServer, client::PipeEndpoint)
     if client.status != StatusInit
         error("client is already in use or has been closed")
     end
+    check_handle(server)
+    check_handle(client)
     err = ccall(:uv_accept, Int32, (Ptr{Cvoid}, Ptr{Cvoid}), server.handle, client.handle)
     if err == 0
         client.status = StatusOpen
@@ -67,6 +70,7 @@ end
 function bind(server::PipeServer, name::AbstractString)
     iolock_begin()
     @assert server.status == StatusInit
+    check_handle(server)
     err = ccall(:uv_pipe_bind, Int32, (Ptr{Cvoid}, Cstring),
                 server, name)
     if err != 0
@@ -100,6 +104,7 @@ end
 function connect!(sock::PipeEndpoint, path::AbstractString)
     iolock_begin()
     @assert sock.status == StatusInit
+    check_handle(sock)
     req = Libc.malloc(Base._sizeof_uv_connect)
     uv_req_set_data(req, C_NULL)
     ccall(:uv_pipe_connect, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}, Cstring, Ptr{Cvoid}), req, sock.handle, path,

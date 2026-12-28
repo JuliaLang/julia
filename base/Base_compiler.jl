@@ -241,7 +241,7 @@ end
 """
     invokelatest(f, args...; kwargs...)
 
-Calls `f(args...; kwargs...)`, but guarantees that the most recent method of `f`
+Call `f(args...; kwargs...)`, but guarantee that the most recent method of `f`
 will be executed.   This is useful in specialized circumstances,
 e.g. long-running event loops or callback functions that may
 call obsolete versions of a function `f`.
@@ -330,6 +330,7 @@ include("cmem.jl")
 
 function nextfloat end
 function prevfloat end
+function eps end
 include("rounding.jl")
 include("float.jl")
 

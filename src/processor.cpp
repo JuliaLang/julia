@@ -318,6 +318,34 @@ static void disable_features(tp::LLVMTargetSpec &spec, const tp::FeatureBits &to
     spec.cpu_features = tp::build_llvm_feature_string(spec.en_features, spec.dis_features);
 }
 
+// This process runs the code it generates for the first target of a target string, so
+// remove the features that the host lacks from that target. The targets after it can be
+// for other machines and must stay as they are.
+static void limit_to_host_features(tp::LLVMTargetSpec &spec) JL_NOTSAFEPOINT
+{
+#if defined(_CPU_X86_)
+    // Here host detection reports only the baseline, and so do CPU names, so a target
+    // has other features only if the user listed them.
+    (void)spec;
+#else
+    const tp::FeatureBits host = tp::get_host_features();
+#if defined(_CPU_RISCV64_)
+    // Every CPU has `i`, so without it the system could not report the host's features.
+    if (!tp::has_feature(host, "i"))
+        return;
+#endif
+    tp::FeatureBits missing;
+    tp::feature_andnot(&missing, &spec.en_features, &host);
+    // Architecture levels (e.g. v8.4a) go only with a feature that they imply.
+    tp::feature_andnot(&missing, &missing, &tp::uarch_feature_mask);
+    if (!tp::feature_any(&missing))
+        return;
+    CF_DEBUG("[cpufeatures]   the host lacks these features of '%s': %s\n",
+             spec.cpu_name.c_str(), tp::build_feature_string(missing).c_str());
+    disable_features(spec, missing);
+#endif
+}
+
 // If cpu_target starts with "sysimage", replace it with the target string
 // stored in the loaded sysimage. Otherwise return as-is.
 static std::string expand_sysimage_keyword(const char *cpu_target) JL_NOTSAFEPOINT
@@ -435,9 +463,12 @@ static void finalize_codegen_target(tp::LLVMTargetSpec &spec) JL_NOTSAFEPOINT
     enable_float_abi_features(spec.cpu_features);
 }
 
+// Resolve the targets that this process generates code for, for the JIT or an image.
 static std::vector<tp::LLVMTargetSpec> resolve_codegen_targets(const std::string &targets) JL_NOTSAFEPOINT
 {
     auto specs = tp::resolve_targets_for_llvm(targets);
+    if (!specs.empty())
+        limit_to_host_features(specs[0]);
     for (auto &spec : specs)
         finalize_codegen_target(spec);
     return specs;
@@ -557,6 +588,7 @@ static uint32_t match_sysimg_target(void *ctx, const void *id, jl_value_t **reje
 
     auto &target = host_specs[0];
     CF_DEBUG("[cpufeatures]   JIT target: name='%s'\n", target.cpu_name.c_str());
+    limit_to_host_features(target);
 
 #if defined(_CPU_X86_64_)
     // CX16 check: only error if sysimage requires it and host doesn't have it
@@ -585,7 +617,9 @@ static uint32_t match_sysimg_target(void *ctx, const void *id, jl_value_t **reje
     // Clamp JIT vector features to match the sysimage target's vector width.
     // On x86, AVX/AVX-512 change how VecElement tuples are passed in registers
     // (FixedVectorType maps to xmm/ymm/zmm), so the JIT must not use wider
-    // vectors than the sysimage clone it calls into.
+    // vectors than the sysimage clone it calls into. (Specialized signatures
+    // avoid this by passing vectors wider than xmm registers by reference, see
+    // `deserves_byref` in codegen.cpp.)
     // TODO: aarch64 SVE uses scalable vectors which Julia doesn't generate
     // (only FixedVectorType/NEON), so SVE clamping is not needed for ABI
     // correctness. RISC-V V is similar. Revisit if Julia adds scalable vector
@@ -765,6 +799,42 @@ static void check_target_bases(const std::vector<tp::LLVMTargetSpec> &specs) JL_
     }
 }
 
+// Print the CPUs and features of this architecture, and the syntax of a target string.
+static void print_cpu_target_help()
+{
+    tp::print_cpu_targets();
+    printf("\nAvailable CPU features:\n");
+    for (uint32_t i = 0; i < tp::num_features; i++) {
+        const auto &feature = tp::feature_table[i];
+        // The others, e.g. tuning flags and kernel-only instructions, are not passed to LLVM.
+        if (tp::feature_test(&tp::llvm_feature_mask, feature.bit) || feature.is_featureset)
+            printf("  %-26s - %s\n", feature.name, feature.desc);
+    }
+    printf("\n"
+           "A target for `-C` (`--cpu-target`) or `JULIA_CPU_TARGET` is the name of a CPU,\n"
+           "optionally followed by features to enable (`+`) or disable (`-`):\n"
+           "\n"
+           "  <cpu>[,+<feature>][,-<feature>]...\n"
+           "\n"
+           "`native` is the host CPU. `sysimage` stands for all targets of the current\n"
+           "system image. It has to be the first target, without features or options.\n"
+           "\n"
+           "A system or package image can be compiled for several targets, separated by `;`.\n"
+           "The best one for the CPU is selected when the image is loaded. Such targets can\n"
+           "also have these options, separated by `,` like the features:\n"
+           "\n"
+           "  clone_all   compile all functions for this target, instead of only those that\n"
+           "              are likely to benefit from its features\n"
+           "  base(<n>)   use the code of target <n> for the other functions; <n> has to be\n"
+           "              0 (the first one, default) or an earlier target with `clone_all`\n"
+           "  opt_size    optimize for size where that hardly affects performance\n"
+           "  min_size    optimize for size even if that reduces performance\n"
+           "\n"
+           "For example, `JULIA_CPU_TARGET=\"sysimage;native,clone_all\"` compiles package\n"
+           "images for the targets of the system image and for the host CPU. See also\n"
+           "https://docs.julialang.org/en/v1/devdocs/sysimg/#sysimg-multi-versioning\n");
+}
+
 // Validate cpu_target string before any processing.
 // Called from init.c early in startup.
 extern "C" void jl_check_cpu_target(const char *cpu_target, int imaging)
@@ -779,7 +849,7 @@ extern "C" void jl_check_cpu_target(const char *cpu_target, int imaging)
 
     // Handle "help": print available CPU targets and exit
     if (target_str == "help" || target_str.find(",help") != std::string::npos) {
-        tp::print_cpu_targets();
+        print_cpu_target_help();
         exit(0);
     }
 
@@ -1005,9 +1075,10 @@ extern "C" JL_DLLEXPORT jl_value_t *jl_cpu_target_features(const char *cpu_name)
 {
     if (!tp::find_cpu(cpu_name))
         return jl_nothing;
-    auto specs = resolve_codegen_targets(cpu_name);
+    auto specs = tp::resolve_targets_for_llvm(cpu_name);
     if (specs.empty() || (specs[0].flags & tp::TF_UNKNOWN_NAME))
         return jl_nothing;
+    finalize_codegen_target(specs[0]);
     // Report what a clone for this CPU is compiled with, not its feature bits,
     // leaving out entries that are not queryable (e.g. aarch64's v8.1a)
     const std::string &features = specs[0].cpu_features;

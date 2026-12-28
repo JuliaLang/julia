@@ -129,10 +129,15 @@ sleep still leaves it to the iolock holder, or to a thread waiting for the ioloc
 That only works if the holder is a pool thread, which comes back to the scheduler.
 Threads outside the thread pools can take the iolock too: a GC on a libuv worker
 running a `@threadcall` runs finalizers there, and `uvfinalize` takes the iolock.
-So when such a thread releases the iolock inside a threaded region, `jl_iolock_end`
+A C thread that waits inside a `@cfunction` even runs the loop, and then returns to C.
+So when such a thread releases the iolock inside a threaded region, `JL_UV_UNLOCK`
 wakes `io_loop_tid`. Outside a threaded region no wake is needed, since `io_loop_tid`
 waits for the iolock instead of leaving the loop to its holder, and the thread that
 ends a threaded region wakes `io_loop_tid`.
+
+This wake comes after the unlock, so `io_loop_tid` may be blocked in `uv_run` by then.
+It will look awake to later wakes, which then skip it, so this one must also get it out
+of `uv_run`, as `jl_wakeup_thread` does.
 
 When a pool thread skips `uv_run` for an iolock waiter, its unlock can run a
 finalizer that also takes the iolock. A second pool thread preparing to sleep

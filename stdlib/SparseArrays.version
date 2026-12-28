@@ -1,4 +1,4 @@
-SPARSEARRAYS_BRANCH = main
-SPARSEARRAYS_SHA1 = 43e5265d50029f7cb2e31b4c9a60b4bbe7e09941
-SPARSEARRAYS_GIT_URL := https://github.com/JuliaSparse/SparseArrays.jl.git
-SPARSEARRAYS_TAR_URL = https://api.github.com/repos/JuliaSparse/SparseArrays.jl/tarball/$1
+SPARSEARRAYS_BRANCH = next
+SPARSEARRAYS_SHA1 = 2dd9e4f4138267082343236114bc28f04510e159
+SPARSEARRAYS_GIT_URL := https://github.com/KenoAIStaging/SparseArrays.jl.git
+SPARSEARRAYS_TAR_URL = https://api.github.com/repos/KenoAIStaging/SparseArrays.jl/tarball/$1

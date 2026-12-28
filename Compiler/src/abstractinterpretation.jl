@@ -70,6 +70,8 @@ any_ambig(info::MethodMatchInfo) = any_ambig(info.results)
 any_ambig(m::MethodMatches) = any_ambig(m.info)
 fully_covering(info::MethodMatchInfo) = info.fullmatch
 fully_covering(m::MethodMatches) = fully_covering(m.info)
+is_concrete_call(info::MethodMatchInfo) = isdispatchtuple(info.atype)
+is_concrete_call(m::MethodMatches) = is_concrete_call(m.info)
 multiple_methods(m::MethodMatches) = length(m.applicable) > 1
 
 mutable struct UnionSplitMethodMatches
@@ -82,6 +84,8 @@ any_ambig(info::UnionSplitInfo) = any(any_ambig, info.split)
 any_ambig(m::UnionSplitMethodMatches) = any_ambig(m.info)
 fully_covering(info::UnionSplitInfo) = all(fully_covering, info.split)
 fully_covering(m::UnionSplitMethodMatches) = fully_covering(m.info)
+is_concrete_call(info::UnionSplitInfo) = all(is_concrete_call, info.split)
+is_concrete_call(m::UnionSplitMethodMatches) = is_concrete_call(m.info)
 function multiple_methods(m::UnionSplitMethodMatches)
     first_method = nothing
     for target in m.applicable
@@ -138,16 +142,12 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
 
     (; valid_worlds, applicable) = matches
     update_valid_age!(sv, get_inference_world(interp), valid_worlds) # need to record the negative world now, since even if we don't generate any useful information, inlining might want to add an invoke edge and it won't have this information anymore
-    # Concrete-only functions refuse to commit (and record no backedge) when any
-    # applicable match has a non-concrete signature, regardless of scope. This is the
-    # generalization of the top-level `!isdispatchtuple` bail below to a per-function opt-in.
-    if is_concrete_only(func)
-        for i = 1:length(applicable)
-            if !isdispatchtuple(applicable[i].match.spec_types)
-                add_remark!(interp, sv, "Refusing to infer non-concrete call site for concrete-only function")
-                return Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
-            end
-        end
+    # Concrete-only functions refuse to commit (and record no backedge) when the call is not
+    # concrete after union splitting, regardless of scope. This has to look at the call and not
+    # at the matches: with methods such as `f(::Int)`, those are concrete for any call.
+    if is_concrete_only(func) && !is_concrete_call(matches)
+        add_remark!(interp, sv, "Refusing to infer non-concrete call site for concrete-only function")
+        return Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
     end
     if bail_out_toplevel_call(interp, sv)
         local napplicable = length(applicable)
@@ -440,10 +440,10 @@ end
     from_interprocedural!(interp::AbstractInterpreter, rt, sv::AbsIntState,
                           arginfo::ArgInfo, maybecondinfo) -> newrt
 
-Converts inter-procedural return type `rt` into a local lattice element `newrt`,
+Convert inter-procedural return type `rt` into a local lattice element `newrt`,
 that is appropriate in the context of current local analysis frame `sv`, especially:
-- unwraps `rt::LimitedAccuracy` and collects its limitations into the current frame `sv`
-- converts boolean `rt` to new boolean `newrt` in a way `newrt` can propagate extra conditional
+- unwrap `rt::LimitedAccuracy` and collect its limitations into the current frame `sv`
+- convert boolean `rt` to new boolean `newrt` in a way `newrt` can propagate extra conditional
   refinement information, e.g. translating `rt::InterConditional` into `newrt::Conditional`
   that holds a type constraint information about a variable in `sv`
 
@@ -454,6 +454,7 @@ When `maybecondinfo !== nothing`, this function also tries extra conditional arg
 In such cases `maybecondinfo` should be either of:
 - `maybecondinfo::Tuple{Vector{Any},Vector{Any}}`: precomputed argument type refinement information
 - method call signature tuple type
+
 When we deal with multiple `MethodMatch`es, it's better to precompute `maybecondinfo` by
 `tmerge`ing argument signature types of each method call.
 """
@@ -596,7 +597,7 @@ function conditional_argtype(𝕃ᵢ::AbstractLattice, @nospecialize(rt), @nospe
         @assert fieldcount(sig) == i
         argt = unwrapva(argt)
     end
-    argt = tmeet(𝕃ᵢ, argt, fieldtype(sig, i))
+    argt = tmeet(𝕃ᵢ, argt, signature_argtype(sig, i))
     if isa(rt, InterConditional) && rt.slot == i
         return InterConditional(i, tmeet(𝕃ᵢ, rt.thentype, widenconst(argt)), tmeet(𝕃ᵢ, rt.elsetype, widenconst(argt)))
     end
@@ -623,7 +624,7 @@ function collect_slot_refinements(𝕃ᵢ::AbstractLattice, applicable::Vector{M
             for j = 1:length(applicable)
                 (;match) = applicable[j]
                 valid_as_lattice(match.spec_types, true) || continue
-                sigt = sigt ⊔ fieldtype(match.spec_types, i)
+                sigt = sigt ⊔ signature_argtype(match.spec_types, i)
             end
             if sigt ⊏ argt # i.e. signature type is strictly more specific than the type of the argument slot
                 if slotrefinements === nothing
@@ -641,7 +642,7 @@ function collect_slot_refinements(𝕃ᵢ::AbstractLattice, applicable::Vector{M
             for j = 1:length(applicable)
                 (;match) = applicable[j]
                 valid_as_lattice(match.spec_types, true) || continue
-                sigt = sigt ⊔ fieldtype(match.spec_types, i)
+                sigt = sigt ⊔ signature_argtype(match.spec_types, i)
             end
             if sigt ⊏ argt # i.e. signature type is strictly more specific than the field type
                 newtyp = form_mustalias_refinement(alias, sigt)
@@ -1397,6 +1398,8 @@ function semi_concrete_eval_call(interp::AbstractInterpreter,
     inf_result = call_result.result
     edge = result.edge
     edge isa CodeInstance || return nothing
+    # if the recursion limit widened the signature, this source is not the one of `mi`
+    get_ci_mi(edge) === mi || return nothing
     proof = inference_proof(call_result)
     inferred = inf_result.src
     src_inlining_policy(interp, mi, inferred, NoCallInfo(), IR_FLAG_NULL) || return nothing # hack to work-around test failures caused by #58183 until both it and #48913 are fixed
@@ -1428,6 +1431,14 @@ function semi_concrete_eval_call(interp::AbstractInterpreter,
         append!(proof_edges, irsv.edges)
         semi_concrete_proof = LocalInferenceProof(irsv.valid_worlds,
             Core.svec(proof_edges...))
+        if isdefined(irsv.lazyreachability, :reachability)
+            # irinterp deleted a CFG edge
+            ir = ensure_domsorted(ir)
+        end
+        if !isempty(ir.new_nodes)
+            # irinterp inserted an `unreachable`. (Compaction needs the order restored above.)
+            ir = compact!(ir)
+        end
         semi_concrete_result = SemiConcreteResult(edge, ir, effects, spec_info(irsv);
                                                   proof = semi_concrete_proof)
         return ConstCallResult(rt, exct, semi_concrete_result, effects)
@@ -1694,6 +1705,20 @@ end
 # No slots in irinterp
 ssa_def_slot(@nospecialize(arg), ::Union{VarTable,Nothing}, ::IRInterpretationState) = nothing
 
+# Whether `arg` is the result of a `typeof` call, which is always a concrete `DataType`.
+function is_typeof_def(@nospecialize(arg), sv::InferenceState)
+    isa(arg, SSAValue) || return false
+    stmt = sv.src.code[arg.id]
+    isexpr(stmt, :call) && length(stmt.args) == 2 || return false
+    f = stmt.args[1]
+    if isa(f, SSAValue)
+        ft = sv.ssavaluetypes[f.id]
+        return isa(ft, Const) && ft.val === typeof
+    end
+    return isa(f, GlobalRef) && f.mod === Core && f.name === :typeof
+end
+is_typeof_def(@nospecialize(arg), sv::IRInterpretationState) = is_typeof_def(arg, sv.ir)
+
 struct AbstractIterationResult
     cti::Vector{Any}
     info::MaybeAbstractIterationInfo
@@ -1756,34 +1781,35 @@ function precise_container_type(interp::AbstractInterpreter, @nospecialize(itft)
             end
             result = Any[ Union{} for _ in 1:ltp ]
             for t in utis
+                has_valid_elements(t::DataType) || continue
                 tps = (t::DataType).parameters
                 for j in 1:ltp
-                    @assert valid_as_lattice(tps[j], true)
-                    result[j] = tmerge(result[j], rewrap_unionall(tps[j], tti0))
+                    result[j] = tmerge(result[j], rewrap_fieldtype(tps[j], tti0))
                 end
             end
             return Future(AbstractIterationResult(result, nothing))
         end
     end
     if tti0 <: Tuple
-        if isa(tti0, DataType)
-            return Future(AbstractIterationResult(Any[ p for p in tti0.parameters ], nothing))
-        elseif !isa(tti, DataType)
+        if !isa(tti, DataType)
             return Future(AbstractIterationResult(Any[Vararg{Any}], nothing))
-        else
-            len = length(tti.parameters)
-            last = tti.parameters[len]
-            va = isvarargtype(last)
-            elts = Any[ fieldtype(tti0, i) for i = 1:len ]
-            if va
-                if elts[len] === Union{}
-                    pop!(elts)
-                else
-                    elts[len] = Vararg{elts[len]}
-                end
-            end
-            return Future(AbstractIterationResult(elts, nothing))
+        elseif !has_valid_elements(tti)
+            # this statement is actually unreachable
+            return Future(AbstractIterationResult(Any[Bottom], nothing, EFFECTS_THROWS))
         end
+        len = length(tti.parameters)
+        va = isvatuple(tti)
+        if va && !valid_as_lattice(unwrapva(tti.parameters[len]), true)
+            len -= 1 # the `Vararg` is empty
+            va = false
+        end
+        if isa(tti0, DataType)
+            elts = Any[ tti0.parameters[i] for i = 1:len ]
+        else
+            elts = Any[ widened_fieldtype(tti0, i) for i = 1:len ]
+            va && (elts[len] = Vararg{elts[len]})
+        end
+        return Future(AbstractIterationResult(elts, nothing))
     elseif tti0 === SimpleVector
         return Future(AbstractIterationResult(Any[Vararg{Any}], nothing))
     elseif tti0 === Any
@@ -1948,14 +1974,26 @@ function (inferiterate_2arg::InferIterate2Arg)(interp, sv)
     # (widened) stateordonet, which has not yet been fully analyzed in the loop above
     state.valtype = state.statetype = Bottom
     state.may_have_terminated = Nothing <: state.stateordonet_widened
-    while state.valtype !== Any
-        nounion = typeintersect(state.stateordonet_widened, Tuple{Any,Any})
-        if nounion !== Union{} && !isa(nounion, DataType)
-            # nounion is of a type we cannot handle
-            state.valtype = Any
-            break
+    while true
+        if !(state.stateordonet_widened <: Union{Nothing,Tuple{Any,Any}})
+            # The splat takes the first two fields of whatever `iterate` returns, and throws
+            # if there are fewer. We model that only for tuples of length 2.
+            push!(ret, Vararg{Any})
+            iterateresult[] = AbstractIterationResult(ret, AbstractIterationInfo(calls, false), Effects())
+            return true
         end
-        if nounion === Union{} || (nounion.parameters[1] <: state.valtype && nounion.parameters[2] <: state.statetype)
+        nounion = typeintersect(state.stateordonet_widened, Tuple{Any,Any})
+        if nounion === Union{}
+            valtype = nstatetype = Union{}
+        elseif isa(nounion, DataType)
+            valtype, nstatetype = nounion.parameters
+        else
+            # We give up on the type of the values here, but not on the states:
+            # we need the effects of `iterate` for each of them.
+            valtype = Any
+            nstatetype = widenconst(getfield_tfunc(𝕃ᵢ, nounion, Const(2)))
+        end
+        if valtype <: state.valtype && nstatetype <: state.statetype
             # reached a fixpoint or iterator failed/gave invalid answer
             if !hasintersect(state.stateordonet_widened, Nothing)
                 # ... but cannot terminate
@@ -1970,8 +2008,8 @@ function (inferiterate_2arg::InferIterate2Arg)(interp, sv)
             end
             break
         end
-        state.valtype = tmerge(state.valtype, nounion.parameters[1])
-        state.statetype = tmerge(state.statetype, nounion.parameters[2])
+        state.valtype = tmerge(state.valtype, valtype)
+        state.statetype = tmerge(state.statetype, nstatetype)
         state.call2future = abstract_call_known(
             interp, iteratef, ArgInfo(nothing, Any[Const(iteratef), itertype, state.statetype]),
             StmtInfo(true, false), vtypes, sv)::Future{CallMeta}
@@ -2104,14 +2142,23 @@ function abstract_apply(interp::AbstractInterpreter, argtypes::Vector{Any}, si::
                     end
                 end
                 if any(@nospecialize(t) -> t === Bottom, cti)
+                    # `iterate` throws or never ends, so there is no call to infer. Keep the info
+                    # for its edges, and to tell the optimizer that the remaining types of this
+                    # argument are not all that it can have.
+                    if info !== nothing
+                        info = AbstractIterationInfo(info.each, #=complete=#false)
+                        for arginfos in state.infos
+                            push!(retinfos, ApplyCallInfo(NoCallInfo(), push!(copy(arginfos), info)))
+                        end
+                    end
                     continue
                 end
                 for k = 1:length(state.ctypes)
                     ct = state.ctypes[k]
                     if isvarargtype(ct[end])
                         # This is vararg, we're not gonna be able to do any inlining,
-                        # drop the info
-                        info = nothing
+                        # so keep the info only for its edges
+                        info === nothing || (info = AbstractIterationInfo(info.each, #=complete=#false))
                         tail = tuple_tail_elem(typeinf_lattice(interp), unwrapva(ct[end]), cti)
                         push!(state.ctypes´, push!(ct[1:(end - 1)], tail))
                     else
@@ -2468,7 +2515,7 @@ function form_partially_defined_struct(𝕃ᵢ::AbstractLattice, @nospecialize(o
     nminfld = datatype_min_ninitialized(objt)
     fldidx ≤ nminfld && return nothing
     fldcnt = fieldcount_noerror(objt)::Int
-    fields = Any[fieldtype(objt0, i) for i = 1:fldcnt]
+    fields = Any[widened_fieldtype(objt0, i) for i = 1:fldcnt]
     if fields[fldidx] === Union{}
         return nothing # `Union{}` field never transitions to be defined
     end
@@ -2579,7 +2626,10 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
                 exct_ci = Union{exct_ci, ErrorException}
             end
             update_valid_age!(sv, our_world, callee_valid_range)
-            return Future(CallMeta(method_or_ci.rettype, exct_ci, Effects(decode_effects(method_or_ci.ipo_purity_bits), nothrow=(exct_ci===Bottom)),
+            # not called `effects`, because the closure below assigns that
+            ci_effects = decode_effects(method_or_ci.ipo_purity_bits)
+            nothrow = exct_ci === Bottom || (ci_effects.nothrow && exct_ci === ReadOnlyMemoryError)
+            return Future(CallMeta(method_or_ci.rettype, exct_ci, Effects(ci_effects; nothrow),
                 InvokeCICallInfo(method_or_ci)))
         else
             method = method_or_ci::Method
@@ -2922,13 +2972,10 @@ function abstract_eval_setglobalonce!(interp::AbstractInterpreter, sv::AbsIntSta
     if !isvarargtype(argtypes[end])
         if length(argtypes) in (4, 5, 6)
             cm = abstract_eval_setglobal!(interp, sv, saw_latestworld, argtypes[2], argtypes[3], argtypes[4])
-            if length(argtypes) >= 5
-                goe = global_order_exct(argtypes[5], #=loading=#true, #=storing=#true)
-                cm = merge_exct(cm, goe)
-            end
-            if length(argtypes) == 6
-                goe = global_order_exct(argtypes[6], #=loading=#true, #=storing=#false)
-                cm = merge_exct(cm, goe)
+            if length(argtypes) == 5
+                cm = merge_exct(cm, global_order_exct(argtypes[5], #=loading=#true, #=storing=#true))
+            elseif length(argtypes) == 6
+                cm = merge_exct(cm, global_order_exct(argtypes[5], argtypes[6]))
             end
             return CallMeta(Bool, cm.exct, cm.effects, cm.info)
         else
@@ -2948,13 +2995,10 @@ function abstract_eval_replaceglobal!(interp::AbstractInterpreter, sv::AbsIntSta
             # `expected` is merely compared
             cm = abstract_eval_rmwglobal!(interp, sv, saw_latestworld, argtypes[2], argtypes[3], argtypes[5])
             sg = cm.first
-            if length(argtypes) >= 6
-                goe = global_order_exct(argtypes[6], #=loading=#true, #=storing=#true)
-                sg = merge_exct(sg, goe)
-            end
-            if length(argtypes) == 7
-                goe = global_order_exct(argtypes[7], #=loading=#true, #=storing=#false)
-                sg = merge_exct(sg, goe)
+            if length(argtypes) == 6
+                sg = merge_exct(sg, global_order_exct(argtypes[6], #=loading=#true, #=storing=#true))
+            elseif length(argtypes) == 7
+                sg = merge_exct(sg, global_order_exct(argtypes[6], argtypes[7]))
             end
             sg.rt === Bottom && return sg
             T = cm.second
@@ -3038,7 +3082,7 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
             return Future(abstract_eval_replaceglobal!(interp, sv, si.saw_latestworld, argtypes))
         elseif f === Core.getfield && argtypes_are_actually_getglobal(argtypes)
             return Future(abstract_eval_getglobal(interp, sv, si.saw_latestworld, argtypes))
-        elseif f === Core.isdefined && argtypes_are_actually_getglobal(argtypes)
+        elseif f === Core.isdefined && !isvarargtype(argtypes[end]) && argtypes_are_actually_getglobal(argtypes)
             return Future(abstract_eval_isdefinedglobal(interp, argtypes[2], argtypes[3], Const(true),
                 length(argtypes) == 4 ? argtypes[4] : Const(:unordered),
                 si.saw_latestworld, sv))
@@ -3052,10 +3096,19 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
         rt = abstract_call_builtin(interp, f, arginfo, vtypes, sv)
         ft = popfirst!(argtypes)
         effects = builtin_effects(𝕃ᵢ, f, argtypes, rt)
+        if f === Core.apply_type && !effects.nothrow && isa(fargs, Vector{Any}) &&
+           apply_type_nothrow(𝕃ᵢ, argtypes, rt, (i::Int)->is_typeof_def(fargs[i+1], sv))
+            # e.g. `NamedTuple{names, typeof(args)}`
+            effects = Effects(effects; nothrow=true)
+        end
         if effects.nothrow
             exct = Union{}
         else
             exct = builtin_exct(𝕃ᵢ, f, argtypes, rt)
+        end
+        if may_write_readonly_memory(f)
+            # also if the call is `:nothrow`, see `refine_exception_type`
+            exct = Union{exct, ReadOnlyMemoryError}
         end
         pushfirst!(argtypes, ft)
         refinements = nothing
@@ -3091,12 +3144,6 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
             return Future{CallMeta}(call, interp, sv) do call, interp, sv
                 return abstract_call_unionall(interp, argtypes, call)
             end
-        end
-    elseif f === Tuple && la == 2
-        aty = argtypes[2]
-        ty = isvarargtype(aty) ? unwrapva(aty) : widenconst(aty)
-        if !isconcretetype(ty)
-            return Future(CallMeta(Tuple, Any, EFFECTS_UNKNOWN, NoCallInfo()))
         end
     elseif is_return_type(f)
         return return_type_tfunc(interp, argtypes, si, sv)
@@ -3135,12 +3182,9 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
     # Improve some results with custom tfuncs,
     # now that we've inferred the target function to generate source code,
     # which might be needed for inlining / invoke / dispatch.
-    if f === TypeVar && !isvarargtype(argtypes[end])
+    if f === TypeVar && 2 ≤ la ≤ 4 && !isvarargtype(argtypes[end])
         # Manually look through the definition of TypeVar to
         # make sure to be able to get `PartialTypeVar`s out.
-        2 ≤ la ≤ 4 || return Future{CallMeta}(call, interp, sv) do _, _, _
-            return CallMeta(Bottom, Any, EFFECTS_THROWS, NoCallInfo())
-        end
         return Future{CallMeta}(call, interp, sv) do call, interp, sv
             local effects, exct
             n = argtypes[2]
@@ -3162,11 +3206,19 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
             end
             return CallMeta(pT, exct, effects, call.info)
         end
-    elseif la == 2 && f === Core.typename
+    elseif la == 2 && f === Core.typename && !isvarargtype(argtypes[2])
         return Future{CallMeta}(call, interp, sv) do call, interp, sv
+            argtype = widenconst(argtypes[2])
+            argtype <: Type || return call
+            local rt = typename_static(argtypes[2]) # not the `rt` above, which would be boxed
+            # `typename` throws for a `Union` of types with different names
+            if !(isa(rt, Const) || argtype <: DataType)
+                local effects = Effects(EFFECTS_TOTAL; nothrow=false)
+                return CallMeta(rt, Core.TypeNameError, effects, call.info)
+            end
             # wrap `call.info` so that a call that does not fold to a constant can still be
             # inlined, rather than left as a dynamic dispatch
-            return CallMeta(typename_static(argtypes[2]), Bottom, EFFECTS_TOTAL, MethodResultPure(call.info))
+            return CallMeta(rt, Bottom, EFFECTS_TOTAL, MethodResultPure(call.info))
         end
     elseif f === Core._hasmethod
         return Future{CallMeta}(call, interp, sv) do call, interp, sv
@@ -3219,17 +3271,21 @@ function abstract_call_opaque_closure(interp::AbstractInterpreter, closure::Part
                 end
             end
         end
-        if check # analyze implicit type asserts on argument and return type
-            ftt = closure.typ
-            rty = (unwrap_unionall(ftt)::DataType).parameters[2]
-            rty = rewrap_unionall(rty isa TypeVar ? rty.ub : rty, ftt)
-            if !(rt ⊑ rty && match.spec_types ⊑ ocsig_box.contents)
-                effects = Effects(effects; nothrow=false)
-                exct = exct ⊔ TypeError
-            end
-        end
+        ftt = closure.typ
+        rty = (unwrap_unionall(ftt)::DataType).parameters[2]
+        rty isa TypeVar && (rty = rty.ub)
+        # analyze implicit type asserts on argument and return type
+        needs_typecheck = check && !(rt ⊑ rewrap_unionall(rty, ftt) && match.spec_types ⊑ ocsig_box.contents)
         rt = from_interprocedural!(interp, rt, sv, arginfo, match.spec_types, vtypes)
-        info = OpaqueClosureCallInfo(edge, match, call_result, result.needs_mi_edge)
+        typecheck = nothing
+        if needs_typecheck
+            typecheck = OpaqueClosureTypecheck(ftt, widenconst(ignorelimited(rt)))
+            rt = tmeet(typeinf_lattice(interp), rt, rewrap_fieldtype(rty, ftt))
+            effects = Effects(effects; nothrow=false)
+            # The number of arguments may be wrong too, unless the signature is covered.
+            exct = exct ⊔ (match.fully_covers ? TypeError : Union{MethodError,TypeError})
+        end
+        info = OpaqueClosureCallInfo(edge, match, call_result, result.needs_mi_edge, typecheck)
         return CallMeta(rt, exct, effects, info)
     end
 end
@@ -3259,7 +3315,7 @@ function abstract_call_unknown(interp::AbstractInterpreter, @nospecialize(ft),
     elseif hasintersect(wft, Core.OpaqueClosure)
         uft = unwrap_unionall(wft)
         if isa(uft, DataType)
-            return Future(CallMeta(rewrap_unionall(uft.parameters[2], wft), Any, Effects(), NoCallInfo()))
+            return Future(CallMeta(rewrap_fieldtype(uft.parameters[2], wft), Any, Effects(), NoCallInfo()))
         end
         return Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
     elseif wft !== Union{} && wft <: Core.LazyLibraryCallback && !isconcretetype(wft)
@@ -3307,12 +3363,11 @@ function sp_type_rewrap(@nospecialize(T), mi::MethodInstance, isreturn::Bool)
             if !isempty(mi.sparam_vals)
                 sparam_vals = Any[isvarargtype(v) ? TypeVar(:N, Union{}, Any) :
                                   v for v in  mi.sparam_vals]
-                free_sps_before = find_free_typevars(mi.specTypes)
                 T = ccall(:jl_instantiate_type_in_env, Any, (Any, Any, Ptr{Any}), T, spsig, sparam_vals)
                 isref && isreturn && T === Any && return Bottom # catch invalid return Ref{T} where T = Any
-                T = rewrap_free_typevars(T, free_sps_before)
+                T = rewrap_sparam_type(T, mi.specTypes)
             else
-                T = rewrap_unionall(T, spsig)
+                T = rewrap_sparam_type(T, spsig)
             end
         end
     end
@@ -3465,14 +3520,26 @@ function abstract_eval_call(interp::AbstractInterpreter, e::Expr, sstate::Statem
     end
 end
 
+# Whether the field may be stored inline without containing any reference. If `new` has no
+# value for such a field, reading it doesn't throw, but returns arbitrary data.
 function is_field_pointerfree(dt::DataType, fidx::Int)
-    dt.layout::Ptr{Cvoid} == C_NULL && return false
-    DataTypeFieldDesc(dt)[fidx].isptr && return false
-    ft = fieldtype(dt, fidx)
-    ft isa DataType || return false
-    # Without a field layout, conservatively treat the allocation as inconsistent.
-    ft.layout::Ptr{Cvoid} == C_NULL && return true
-    return datatype_pointerfree(ft)
+    if dt.layout::Ptr{Cvoid} != C_NULL && DataTypeFieldDesc(dt)[fidx].isptr
+        return false
+    end
+    return is_fieldtype_pointerfree(fieldtype(dt, fidx))
+end
+
+function is_fieldtype_pointerfree(@nospecialize ft)
+    if isa(ft, Union)
+        # a `Union` is only stored inline if this holds for all of its elements
+        return is_fieldtype_pointerfree(ft.a) && is_fieldtype_pointerfree(ft.b)
+    elseif isa(ft, DataType)
+        (isabstracttype(ft) || ismutabletype(ft)) && return false
+        allocatedinline(ft) && return datatype_pointerfree(ft)
+    end
+    # Be conservative if the layout may depend on a type that is not known here. Besides,
+    # `Type{Union{}}` is stored inline, although it is not a `DataType`.
+    return has_free_typevars(ft) || allocatedinline(ft)
 end
 
 # The helpers below loop instead of calling `any` or `all` with a closure, since a closure
@@ -3505,12 +3572,16 @@ function abstract_eval_new(interp::AbstractInterpreter, e::Expr, sstate::Stateme
                            sv::AbsIntState)
     𝕃ᵢ = typeinf_lattice(interp)
     argtype = abstract_eval_value(interp, e.args[1], sstate, sv)
-    rt, _... = instanceof_tfunc(argtype, true)
+    rt, isexact = instanceof_tfunc(argtype, true)
+    hasfree = has_free_typevars(rt)
+    # `:new` throws on a type with free type variables. An exact type is the value itself, while
+    # an inexact one may be `==` to a type without free type variables, which `:new` accepts.
+    hasfree && isexact && return RTEffects(Bottom, TypeError, EFFECTS_THROWS)
     ut = unwrap_unionall(rt)
     # only the runtime may allocate such a type (see `check_new_struct_type`)
     isa(ut, DataType) && datatype_hashiddenfields(ut) && return RTEffects(Bottom, ErrorException, EFFECTS_THROWS)
     exct = Union{ErrorException,TypeError}
-    if isa(ut, DataType) && !isabstracttype(ut)
+    if isa(ut, DataType) && !isabstracttype(ut) && !hasfree
         ismutable = ismutabletype(ut)
         fcount = datatype_fieldcount(ut)
         nargs = length(e.args) - 1
@@ -3545,7 +3616,7 @@ function abstract_eval_new(interp::AbstractInterpreter, e::Expr, sstate::Stateme
             local allconst = isconcretedispatch(rt)
             for i = 1:nargs
                 at = widenslotwrapper(abstract_eval_value(interp, e.args[i+1], sstate, sv))
-                ft = fieldtype(rt, i)
+                ft = widened_fieldtype(rt, i)
                 nothrow && (nothrow = ⊑(𝕃ᵢ, at, ft))
                 at = tmeet(𝕃ᵢ, at, ft)
                 at === Bottom && return RTEffects(Bottom, TypeError, EFFECTS_THROWS)
@@ -3575,10 +3646,11 @@ function abstract_eval_new(interp::AbstractInterpreter, e::Expr, sstate::Stateme
                 if nargs < fcount # fill in uninitialized fields
                     for i = (nargs+1):fcount
                         ft = fieldtype(rt, i)
-                        push!(ats, ft)
+                        push!(ats, widened_fieldtype(rt, i))
+                        uft = fieldtype(ut, i) # `ft` can be the upper bound of a type variable that is `Union{}` at runtime
                         if ft === Union{} # `Union{}`-typed field is never initialized
                             push!(undefs, true)
-                        elseif isconcretetype(ft) && allocatedinline(ft) && datatype_pointerfree(ft) # this check is probably incomplete
+                        elseif isconcretetype(uft) && allocatedinline(uft) && datatype_pointerfree(uft) # this check is probably incomplete
                             push!(undefs, false)
                         # TODO If we can implement the query such that it accurately
                         #      identifies fields that never be `#undef'd, we can make the
@@ -3723,9 +3795,14 @@ function abstract_eval_new_opaque_closure(interp::AbstractInterpreter, e::Expr, 
                 argtypes[5], argtypes[6:end], mi)
             if rt === Bottom
                 effects = EFFECTS_THROWS
-            elseif ea[4] !== true && isa(rt, PartialOpaque)
+            elseif isa(rt, PartialOpaque) && (ea[4] !== true || sstate.saw_latestworld)
+                # Propagation of PartialOpaque is disabled, or the closure will run in a later
+                # world than the one we infer for, where it may call other methods
                 rt = widenconst(rt)
-                # Propagation of PartialOpaque disabled
+            end
+            if isa(sv, InferenceState)
+                # Drop the info of an earlier visit, which may not have seen `:latestworld` yet
+                sv.stmt_info[sv.currpc] = NoCallInfo()
             end
             if isa(rt, PartialOpaque) && isa(sv, InferenceState) && !call_result_unused(sv, sv.currpc)
                 # Infer this now so that the specialization is available to
@@ -4067,7 +4144,7 @@ function merge_override_effects!(interp::AbstractInterpreter, effects::Effects, 
     # but these will be recomputed during SSA construction later.
     override = decode_statement_effects_override(sv)
     effects = override_effects(effects, override)
-    set_curr_ssaflag!(sv, flags_for_effects(effects), IR_FLAGS_EFFECTS)
+    set_curr_ssaflag!(sv, flags_for_effects(effects), IR_FLAGS_FOR_EFFECTS)
     merge_effects!(interp, sv, effects)
     return effects
 end
@@ -4089,7 +4166,9 @@ end
 function override_effects(effects::Effects, override::EffectsOverride)
     return Effects(effects;
         consistent = override.consistent ? ALWAYS_TRUE : effects.consistent,
-        effect_free = override.effect_free ? ALWAYS_TRUE : effects.effect_free,
+        # `EFFECT_FREE_GLOBALLY` is as good for the caller, but such a statement must not be removed
+        effect_free = override.effect_free && effects.effect_free !== EFFECT_FREE_GLOBALLY ?
+            ALWAYS_TRUE : effects.effect_free,
         nothrow = override.nothrow ? true : effects.nothrow,
         terminates = override.terminates_globally ? true : effects.terminates,
         notaskstate = override.notaskstate ? true : effects.notaskstate,
@@ -4535,7 +4614,7 @@ end
         if isa(rt, Conditional)
             id = rt.slot
             if 1 ≤ id ≤ info.nargs
-                old_id_type = widenconditional(info.slottypes[id]) # same as `(states[1]::VarTable)[id].typ`
+                old_id_type = widenslotwrapper(info.slottypes[id]) # same as `(states[1]::VarTable)[id].typ`
                 if (!(rt.thentype ⊑ᵢ old_id_type) || old_id_type ⊑ᵢ rt.thentype) &&
                    (!(rt.elsetype ⊑ᵢ old_id_type) || old_id_type ⊑ᵢ rt.elsetype)
                    # discard this `Conditional` since it imposes
@@ -4584,7 +4663,7 @@ end
     ⊑ᵢ = ⊑(typeinf_lattice(info.interp))
     change = info.changes[slot_id]
     change.ssadef == 0 || return rt # the slot no longer holds the argument
-    old = info.slottypes[slot_id]
+    old = widenmustalias(info.slottypes[slot_id]) # the argument may alias a field of another one
     new = widenslotwrapper(change.typ) # avoid nested conditional
     if isvarargtype(old) || isvarargtype(new)
         return rt
@@ -4618,10 +4697,11 @@ end
         ⊏ = strictpartialorder(𝕃)
         for i in 1:length(fields)
             a = fields[i]
-            a = isvarargtype(a) ? a : widenreturn_noslotwrapper(𝕃, a, info)
+            isvarargtype(a) && continue # matches the information in `rt.typ`
+            a = widenreturn_noslotwrapper(𝕃, a, info)
             if !anyrefine
                 # TODO: consider adding && const_prop_profitable(a) here?
-                anyrefine = has_extended_info(a) || a ⊏ fieldtype(rt.typ, i)
+                anyrefine = has_extended_info(a) || a ⊏ widened_fieldtype(rt.typ, i)
             end
             fields[i] = a
         end
@@ -4716,7 +4796,7 @@ function update_bestguess!(interp::AbstractInterpreter, frame::InferenceState,
     # narrow representation of bestguess slightly to prepare for tmerge with rt
     if rt isa InterConditional && bestguess isa Const && bestguess.val isa Bool
         slot_id = rt.slot
-        old_id_type = widenconditional(slottypes[slot_id])
+        old_id_type = widenslotwrapper(slottypes[slot_id])
         if bestguess.val === true && rt.elsetype !== Bottom
             bestguess = InterConditional(slot_id, old_id_type, Bottom)
         elseif bestguess.val === false && rt.thentype !== Bottom
@@ -4725,7 +4805,7 @@ function update_bestguess!(interp::AbstractInterpreter, frame::InferenceState,
     # or narrow representation of rt slightly to prepare for tmerge with bestguess
     elseif bestguess isa InterConditional && rt isa Const && rt.val isa Bool
         slot_id = bestguess.slot
-        old_id_type = widenconditional(slottypes[slot_id])
+        old_id_type = widenslotwrapper(slottypes[slot_id])
         if rt.val === true && bestguess.elsetype !== Bottom
             rt = InterConditional(slot_id, old_id_type, Bottom)
         elseif rt.val === false && bestguess.thentype !== Bottom
@@ -4759,9 +4839,10 @@ function update_exc_bestguess!(interp::AbstractInterpreter, @nospecialize(exct),
             frame.exc_bestguess = tmerge(𝕃ₚ, frame.exc_bestguess, exct)
             update_cycle_worklists!(frame) do caller::InferenceState, caller_pc::Int
                 caller_handler = gethandler(caller, caller_pc)
-                caller_exct = caller_handler === nothing ?
-                    caller.exc_bestguess : caller_handler.exct
-                return caller_exct !== Any
+                # As long as the call seemed not to throw, `propagate_to_error_handler!`
+                # was not called for it, so a handler still has to learn the state there,
+                # even if its exception type is already `Any`.
+                return caller_handler !== nothing || caller.exc_bestguess !== Any
             end
         end
     else
@@ -4883,9 +4964,10 @@ function typeinf_local(interp::AbstractInterpreter, frame::InferenceState, nextr
                     end
                     condval = maybe_extract_const_bool(condt)
                     nothrow = (condval !== nothing) || ⊑(𝕃ᵢ, orig_condt, Bool)
-                    if nothrow
-                        add_curr_ssaflag!(frame, IR_FLAG_NOTHROW)
-                    else
+                    # The condition may have been a `Bool` in an earlier round, so set the flag either way.
+                    nothrow_flag = nothrow || decode_statement_effects_override(frame).nothrow
+                    set_curr_ssaflag!(frame, nothrow_flag ? IR_FLAG_NOTHROW : IR_FLAG_NULL, IR_FLAG_NOTHROW)
+                    if !nothrow
                         update_exc_bestguess!(interp, TypeError, frame)
                         propagate_to_error_handler!(𝕃ᵢ, currstate, slot_aliases, currsaw_latestworld, frame)
                         merge_effects!(interp, frame, EFFECTS_THROWS)
@@ -4962,7 +5044,10 @@ function typeinf_local(interp::AbstractInterpreter, frame::InferenceState, nextr
                     if update_bestguess!(interp, frame, currstate, rt)
                         update_cycle_worklists!(frame) do caller::InferenceState, caller_pc::Int
                             # no reason to revisit if that call-site doesn't affect the final result
-                            return caller.ssavaluetypes[caller_pc] !== Any
+                            caller.ssavaluetypes[caller_pc] !== Any && return true
+                            # What `iterate` returns decides which arguments a splat passes, and so
+                            # what it calls and whether it throws, even if its own type is already `Any`.
+                            return caller.stmt_info[caller_pc] isa UnionSplitApplyCallInfo
                         end
                     end
                     ssavaluetypes[currpc] = Any
@@ -5000,13 +5085,16 @@ function typeinf_local(interp::AbstractInterpreter, frame::InferenceState, nextr
                 @label injected_result
                 (; rt, exct, effects, changes, refinements, currsaw_latestworld) = result
             end
-            effects === nothing || merge_override_effects!(interp, effects, frame)
-            if !has_curr_ssaflag(frame, IR_FLAG_NOTHROW)
-                if exct !== Union{}
-                    update_exc_bestguess!(interp, exct, frame)
-                    # TODO: assert that these conditions match. For now, we assume the `nothrow` flag
-                    # to be correct, but allow the exct to be an over-approximation.
-                end
+            if effects !== nothing
+                effects = merge_override_effects!(interp, effects, frame)
+                # TODO: assert that these conditions match. For now, we assume the `nothrow` flag
+                # to be correct, but allow the exct to be an over-approximation.
+                exct = refine_exception_type(exct, effects)
+            end
+            if exct !== Union{}
+                update_exc_bestguess!(interp, exct, frame)
+            end
+            if exct !== Union{} || !has_curr_ssaflag(frame, IR_FLAG_NOTHROW)
                 propagate_to_error_handler!(𝕃ᵢ, currstate, slot_aliases, currsaw_latestworld, frame)
             end
             if rt === Bottom

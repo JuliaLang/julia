@@ -409,7 +409,9 @@ mutable struct InferenceState{I<:AbstractInterpreter}
             bb_vartable1[i] = VarState(argtyp, #= ssadef =# 0, i > nargtypes)
         end
         src.ssavaluetypes = ssavaluetypes = Any[ NOT_FOUND for _ = 1:nssavalues ]
-        ssaflags = copy(src.ssaflags)
+        # An `@assume_effects` on a block of code sets the flags of all its statements. For calls, they are
+        # set anew when these are analyzed, but not for jumps, which must never look removable.
+        ssaflags = UInt32[flag & ~(IR_FLAG_EFFECT_FREE | IR_FLAG_TERMINATES) for flag in src.ssaflags]
 
         unreachable = BitSet()
         pclimitations = IdSet{InferenceState}()
@@ -431,7 +433,7 @@ mutable struct InferenceState{I<:AbstractInterpreter}
 
         if def isa Method
             nonoverlayed = is_nonoverlayed(def) ? ALWAYS_TRUE :
-                is_effect_overridden(def, :consistent_overlay) ? CONSISTENT_OVERLAY :
+                is_effect_overridden(body_effects_override(mi, src), :consistent_overlay) ? CONSISTENT_OVERLAY :
                 ALWAYS_FALSE
             ipo_effects = Effects(ipo_effects; nonoverlayed)
         end
@@ -713,26 +715,27 @@ function should_instrument(mod::Module, debuginfo::DebugInfo, only_if_affects_op
     if JLOptions().code_coverage == 3
         is_user_module(mod) && _should_instrument(debuginfo, true) && return true
     end
-    # allocations are only tracked in the outer method's file, so macro expansions do not count
     return JLOptions().malloc_log == 3 && _should_instrument(debuginfo, false)
 end
 
-_should_instrument(loc::Symbol) = is_file_tracked(loc)
-_should_instrument(loc::Method) = _should_instrument(loc.file)
-_should_instrument(loc::MethodInstance) = _should_instrument(loc.def)
-_should_instrument(::Module) = false
-_should_instrument(::Nothing) = false
-function _should_instrument(info::DebugInfo, macros::Bool)
+# Each option has its own paths: check those of `--code-coverage` or of `--track-allocation`.
+_should_instrument(loc::Symbol, coverage::Bool) = coverage ? is_file_tracked(loc) : is_file_malloc_tracked(loc)
+_should_instrument(loc::Method, coverage::Bool) = _should_instrument(loc.file, coverage)
+_should_instrument(loc::MethodInstance, coverage::Bool) = _should_instrument(loc.def, coverage)
+_should_instrument(::Module, ::Bool) = false
+_should_instrument(::Nothing, ::Bool) = false
+function _should_instrument(info::DebugInfo, coverage::Bool)
     linetable = info.linetable
     # a byte-precise linetable is a compressed `String` that carries no file
     # information of its own; only recurse into nested `DebugInfo`
-    linetable isa DebugInfo && _should_instrument(linetable, macros) && return true
-    _should_instrument(info.def) && return true
-    macros || return false
+    linetable isa DebugInfo && _should_instrument(linetable, coverage) && return true
+    _should_instrument(info.def, coverage) && return true
+    # allocations are only tracked in the outer method's file, so macro expansions do not count
+    coverage || return false
     # Macro expansions belong to this frame; inlined methods decide instrumentation separately.
     for edge in info.edges
         edge = edge::DebugInfo
-        edge.def isa Symbol && _should_instrument(edge, macros) && return true
+        edge.def isa Symbol && _should_instrument(edge, coverage) && return true
     end
     return false
 end
@@ -741,10 +744,14 @@ function InferenceState(result::InferenceResult, cache_mode::UInt8, interp::Abst
     # prepare an InferenceState object for inferring lambda
     world = get_inference_world(interp)
     mi = result.linfo
+    validation_world = get_world_counter()
     src = retrieve_code_info(mi, world)
     src === nothing && return nothing
     maybe_validate_code(mi, src, "lowered")
-    return InferenceState(result, src, cache_mode, interp)
+    frame = InferenceState(result, src, cache_mode, interp)
+    # a generator may not know about a method that was defined while it ran
+    update_valid_age!(frame, world, WorldRange(1, validation_world))
+    return frame
 end
 InferenceState(result::InferenceResult, src::CodeInfo, cache_mode::UInt8, interp::I) where {I<:AbstractInterpreter} =
     InferenceState{I}(result, src, cache_mode, interp)
@@ -989,17 +996,13 @@ end
 
 const EMPTY_SPTYPES = VarState[]
 
-function type_sptype_to_egal(@nospecialize(ty))
-    isType(ty) || return ty
-    p = type_parameter(ty)
-    p isa Type && !has_free_typevars(p) || return ty
-    return Core.TypeEgal{p}
-end
-
-function type_value_to_egal(@nospecialize(v), @nospecialize(fallback))
-    v isa Type || return fallback
-    has_free_typevars(v) && return fallback
-    return Core.TypeEgal{v}
+# Whether a TypeVar `X` with the bounds `Union{} <: X <: ub` can match a value that is not a type.
+# Subtyping lets `X<:S` match the same value as `S`, or any value if `S` is `Any`. It is enough
+# if one member of a `Union` allows this. No other lower bound than `Union{}` does.
+function admits_nontype(@nospecialize(ub))
+    ub = unwrap_unionall(unwraptv_ub(ub))
+    isa(ub, Union) && return admits_nontype(ub.a) || admits_nontype(ub.b)
+    return ub === Any
 end
 
 # Compute the abstract value `ty` for a sparam whose inferred env entry carries
@@ -1008,12 +1011,15 @@ end
 # `arg::Type{vᵢ}` / `Vararg{_,vᵢ}` patterns in `sigtypes`; otherwise fall back
 # to `Type{output_tvar}` rewrapped against free typevars of `specTypes`.
 function sptype_for_tvar(vᵢ::TypeVar, output_tvar::TypeVar, sigtypes::Core.SimpleVector,
-                         @nospecialize(specTypes), v_egal::Bool=false)
+                         @nospecialize(specTypes))
+    pinned = output_tvar.lb === output_tvar.ub && !has_free_typevars(output_tvar.lb)
     for j = 1:length(sigtypes)
         sⱼ = sigtypes[j]
         if isType(sⱼ) && type_parameter(sⱼ) === vᵢ
-            # `arg::Type{T}` pins the sparam to the arg's type
-            return fieldtype(specTypes, j)
+            # `arg::Type{T}` pins the sparam to the arg's type. If subtyping found the
+            # value, use that: it can come from another arg, and is then only `==`
+            pinned && break
+            return signature_argtype(specTypes, j)
         elseif (va = va_from_vatuple(sⱼ)) !== nothing
             # `::Tuple{.., Vararg{_,vᵢ}}` means `vᵢ` is the Int length
             if isdefined(va, :N) && va.N === vᵢ
@@ -1021,8 +1027,8 @@ function sptype_for_tvar(vᵢ::TypeVar, output_tvar::TypeVar, sigtypes::Core.Sim
             end
         end
     end
-    if Any === output_tvar.ub && Bottom === output_tvar.lb
-        # `Bottom <: T <: Any` additionally allows non-Type tvars
+    if Bottom === output_tvar.lb && admits_nontype(output_tvar.ub)
+        # the static parameter can be a value that is not a type, such as `:a`
         return Any
     end
     if output_tvar.lb === output_tvar.ub
@@ -1043,10 +1049,9 @@ function sptype_for_tvar(vᵢ::TypeVar, output_tvar::TypeVar, sigtypes::Core.Sim
         # `X <: T <: X` pins the var to `X` up to type equality: an `S == X` rep
         # argument also matches this MethodInstance and would bind the var to `S`
         # (#61323)
-        ty = rewrap_free_typevars(TypeEq{lb}, find_free_typevars(specTypes))
-        return v_egal ? type_value_to_egal(lb, ty) : ty
+        return rewrap_sparam_type(TypeEq{lb}, specTypes)
     end
-    return rewrap_free_typevars(TypeEq{output_tvar}, find_free_typevars(specTypes))
+    return rewrap_sparam_type(TypeEq{output_tvar}, specTypes)
 end
 
 function type_arg_parameter(@nospecialize(t))
@@ -1057,6 +1062,7 @@ end
 
 function has_invariant_sparam_occurrence(@nospecialize(t), v::TypeVar)
     t = unwrap_unionall(t)
+    t isa TypeVar && t !== v && return has_invariant_sparam_occurrence(t.ub, v)
     t isa DataType || return false
     t.name === Tuple.name && return false
     for p in t.parameters
@@ -1065,41 +1071,61 @@ function has_invariant_sparam_occurrence(@nospecialize(t), v::TypeVar)
     return false
 end
 
+# Is `t` the type `Type{v}`, or a `Union` with it?
+function has_type_of_var(@nospecialize(t), v::TypeVar)
+    t = unwrap_unionall(t)
+    t isa Union && return has_type_of_var(t.a, v) || has_type_of_var(t.b, v)
+    return type_arg_parameter(t) === v
+end
+
+# Whether a type parameter that is written as `t` is often another object, `==` to `t`.
+param_has_spellings(@nospecialize(t)) = ccall(:jl_param_has_spellings, Cint, (Any,), t) != 0
+
+# Whether `t` is the only object with its type parameters, and is usually not written in
+# another way either, as `typeof(Union{})` is.
+is_unique_type_object(@nospecialize(t)) =
+    t isa DataType && t.name !== Tuple.name && !has_free_typevars(t) && !param_has_spellings(t)
+
+# Subtyping knows the value `val` of the sparam `v` only up to `==`. Do all calls with
+# arguments of the types `specTypes` still have this object? If `val` has only one usual
+# spelling, that is so if `v` occurs inside of a type's parameters. Calls with a type like
+# `Ref{S} where Int<:S<:(Union{A,B} where {A<:Int,B<:Int})` are an exception, but without
+# this assumption the size of an `SMatrix{2,2,Float64}` would be unknown.
+#
 # TODO: This analysis should move into subtyping, which already has this
 # information when it computes the env: it knows for each binding whether the
 # matched position determines the value by identity. Propagate that outwards
 # (alongside the `svec(tvar, constrained)` markers) instead of re-deriving it
 # syntactically here.
-function sparam_definitely_egal_from_spec(v::TypeVar, sigtypes::Core.SimpleVector,
+function sparam_definitely_egal_from_spec(v::TypeVar, @nospecialize(val), sigtypes::Core.SimpleVector,
                                           @nospecialize(specTypes))
     spec = unwrap_unionall(specTypes)
     spec isa DataType || return false
-    for i = 1:min(length(sigtypes), length(spec.parameters))
-        sigarg = sigtypes[i]
+    has_spellings = param_has_spellings(val)
+    egal = nothing # is the object known that an argument that is a type gives to `v`?
+    for i = 1:length(spec.parameters)
+        sigarg = unwrapva(sigtypes[min(i, length(sigtypes))])
         specarg = spec.parameters[i]
-        sigarg_unwrapped = unwrap_unionall(sigarg)
-        if sigarg_unwrapped === v
-            isdispatchelem(specarg) && return true
-            continue
-        end
-        if sigarg_unwrapped isa TypeVar && has_invariant_sparam_occurrence(sigarg_unwrapped.ub, v)
-            return true
-        end
-        if has_invariant_sparam_occurrence(sigarg, v)
-            return true
-        end
         sig_type_arg = type_arg_parameter(sigarg)
-        sig_type_arg === nothing && continue
-        if sig_type_arg === v
-            specarg isa Core.TypeEgal && return true
-            continue
-        end
-        if sig_type_arg isa TypeVar && has_invariant_sparam_occurrence(sig_type_arg.ub, v)
+        if has_spellings
+            # all arguments that could determine `v` must be known objects, or have such a type
+            has_free_typevars(sigarg) || continue
+            isTypeEgal(specarg) || (!has_type_of_var(sigarg, v) &&
+                (is_unique_type_object(specarg) || is_unique_type_object(type_arg_parameter(specarg)))) ||
+                return false
+            egal = true
+        elseif has_invariant_sparam_occurrence(sigarg, v)
+            # the type of an argument has precedence over an argument that is a type
             return true
+        elseif egal === nothing # and the first of those over the others
+            if has_type_of_var(sigarg, v)
+                egal = isTypeEgal(specarg)
+            elseif has_invariant_sparam_occurrence(sig_type_arg, v)
+                egal = true
+            end
         end
-        has_invariant_sparam_occurrence(sig_type_arg, v) && return true
     end
-    return false
+    return egal === true
 end
 
 function is_free_typevar_in_spec(v::TypeVar, @nospecialize(specTypes))
@@ -1107,6 +1133,16 @@ function is_free_typevar_in_spec(v::TypeVar, @nospecialize(specTypes))
         tv === v && return true
     end
     return false
+end
+
+# Wrap `t`, a type that contains static parameters, in the type variables that are not free in
+# `specTypes`. A variable that occurs only in tuples in `t` need not be diagonal in the signature:
+# with `x::P, v::Vector{T}`, `T` can be any type, but in `Type{P} where {T, P<:Tuple{T,T}}` it
+# has to be concrete. So use the upper bounds of such variables instead (see `rewrap_fieldtype`).
+function rewrap_sparam_type(@nospecialize(t), @nospecialize(specTypes))
+    wrapped = rewrap_free_typevars(t, find_free_typevars(specTypes))
+    wrapped === t && return t
+    return rewrap_fieldtype(unwrap_unionall(wrapped), wrapped)
 end
 
 function sptypes_from_meth_instance(mi::MethodInstance)
@@ -1149,15 +1185,20 @@ function sptypes_from_meth_instance(mi::MethodInstance)
             # — not `Type{v}` — is its precise abstraction.
             ty = Const(v)
             undef = false
-            v_egal = false
         elseif v_tvar !== nothing || has_free_typevars(v)
             vᵢ = (temp::UnionAll).var
             if v_tvar !== nothing
-                v_egal = sparam_definitely_egal_from_spec(vᵢ, sigtypes, mi.specTypes)
-                ty = sptype_for_tvar(vᵢ, v_tvar, sigtypes, mi.specTypes, v_egal)
+                ty = sptype_for_tvar(vᵢ, v_tvar, sigtypes, mi.specTypes)
+                if isType(ty)
+                    # `ty` can have another spelling of a pinned value
+                    val = v_tvar.lb === v_tvar.ub ? v_tvar.lb : type_parameter(ty)
+                    if val isa Type && !has_free_typevars(val)
+                        egal = sparam_definitely_egal_from_spec(vᵢ, val, sigtypes, mi.specTypes)
+                        ty = egal ? Core.TypeEgal{val} : TypeEq{val}
+                    end
+                end
             else
-                ty = rewrap_free_typevars(TypeEq{v}, find_free_typevars(mi.specTypes))
-                v_egal = false
+                ty = rewrap_sparam_type(TypeEq{v}, mi.specTypes)
             end
             undef = !v_constrained && !constrains_var(vᵢ, temp.body, MATCH_TYPEOF)
         elseif isvarargtype(v)
@@ -1165,14 +1206,9 @@ function sptypes_from_meth_instance(mi::MethodInstance)
             # so the type is known to be `Int`
             ty = Int
             undef = false
-            v_egal = false
         else
             ty = Const(v)
             undef = false
-            v_egal = false
-        end
-        if !undef && v_egal
-            ty = type_sptype_to_egal(ty)
         end
         sptypes[i] = VarState(ty, typemin(Int), undef)
         temp = (temp::UnionAll).body
@@ -1359,19 +1395,43 @@ spec_info(sv::IRInterpretationState) = sv.spec_info
 propagate_inbounds(sv::AbsIntState) = spec_info(sv).propagate_inbounds
 method_for_inference_limit_heuristics(sv::AbsIntState) = spec_info(sv).method_for_inference_limit_heuristics
 
+# The `Base.@assume_effects` settings for the entire body `src` of `mi`. The settings that a
+# `@generated` function returns as part of its code are only in `src`, not in the method.
+# Ignore them if the generator returned a `CodeInfo` instead of an expression: it may have
+# derived that from the code of another method. The settings of that method are then still
+# in `src`, but need not hold for the derived code.
+function body_effects_override(mi::MethodInstance, src::CodeInfo)
+    def = mi.def
+    isa(def, Method) || return decode_effects_override(0x0000)
+    purity = def.purity
+    if has_expr_generator(def)
+        purity |= src.purity
+    end
+    return decode_effects_override(purity)
+end
+body_effects_override(sv::InferenceState) = body_effects_override(sv.linfo, sv.src)
+function body_effects_override(sv::IRInterpretationState)
+    # Settings that are only in the source are not known here, as for those of statements
+    def = sv.mi.def
+    return decode_effects_override(isa(def, Method) ? def.purity : 0x0000)
+end
+
+function has_expr_generator(method::Method)
+    hasgenerator(method) || return false
+    generator = method.generator
+    return isa(generator, Core.GeneratedFunctionStub) ||
+        (isdefinedglobal(Base, :SyntaxGeneratedFunctionStub) &&
+         isa(generator, Base.SyntaxGeneratedFunctionStub))
+end
+
 function is_effect_overridden(sv::AbsIntState, effect::Symbol)
-    if is_effect_overridden(frame_instance(sv), effect)
+    if is_effect_overridden(body_effects_override(sv), effect)
         return true
     elseif is_effect_overridden(decode_statement_effects_override(sv), effect)
         return true
     end
     return false
 end
-function is_effect_overridden(mi::MethodInstance, effect::Symbol)
-    def = mi.def
-    return isa(def, Method) && is_effect_overridden(def, effect)
-end
-is_effect_overridden(method::Method, effect::Symbol) = is_effect_overridden(decode_effects_override(method.purity), effect)
 is_effect_overridden(override::EffectsOverride, effect::Symbol) = getfield(override, effect)
 
 has_conditional(𝕃::AbstractLattice, ::InferenceState) = has_conditional(𝕃)
@@ -1476,8 +1536,10 @@ end
 bail_out_toplevel_call(::AbstractInterpreter, sv::InferenceState) = sv.restrict_abstract_call_sites
 bail_out_toplevel_call(::AbstractInterpreter, ::IRInterpretationState) = false
 
-bail_out_call(::AbstractInterpreter, state::InferenceLoopState, ::InferenceState) =
-    state.rt === Any && !is_foldable(state.effects)
+bail_out_call(::AbstractInterpreter, state::InferenceLoopState, sv::InferenceState) =
+    state.rt === Any && !is_foldable(state.effects) &&
+    # to inline a call annotated with `@inline`, the inliner needs the inferred source of all matches
+    !is_stmt_inline(get_curr_ssaflag(sv))
 bail_out_call(::AbstractInterpreter, state::InferenceLoopState, ::IRInterpretationState) =
     state.rt === Any && !is_foldable(state.effects)
 

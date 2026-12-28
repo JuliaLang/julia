@@ -204,7 +204,7 @@ that might be passed in. Fortunately this case is easy to distinguish by simply 
 a function *calls* one of its arguments (i.e. the argument appears in "head position" somewhere).
 Performance-critical higher-order functions like `map` certainly call their argument function
 and so will still be specialized as expected. This optimization is implemented by recording which
-arguments are called during the `analyze-variables` pass in the front end. When `cache_method`
+arguments are called during the `analyze-variables` pass in the front end. When `jl_compilation_sig`
 sees an argument in the `Function` type hierarchy passed to a slot declared as `Any` or `Function`,
 it behaves as if the `@nospecialize` annotation were applied. This heuristic seems to be extremely
 effective in practice.

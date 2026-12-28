@@ -509,6 +509,10 @@ endif
 	-rm -f $(DESTDIR)$(datarootdir)/julia/stdlib/$(VERSDIR)/*/build-compiled
 	-rm -f $(DESTDIR)$(datarootdir)/julia/stdlib/$(VERSDIR)/*/build-checked
 	-rm -rf $(DESTDIR)$(datarootdir)/julia/cache
+	# Remove what only concerns the source repositories (.github, .ci, .gitignore and so on), but
+	# not `.pkg`, which Pkg reads, nor hidden files further down, which can be test data
+	-rm -f $(foreach dir,base test Compiler JuliaLowering JuliaSyntax,$(DESTDIR)$(datarootdir)/julia/$(dir)/.gitignore)
+	-find $(DESTDIR)$(datarootdir)/julia/stdlib/$(VERSDIR) -mindepth 2 -maxdepth 2 -name '.*' ! -name .pkg -exec rm -rf '{}' +
 	find $(DESTDIR)$(datarootdir)/julia/stdlib -type f ! -perm -0111 -exec chmod a-w '{}' +
 	# Copy in beautiful new man page
 	$(INSTALL_F) $(build_man1dir)/julia.1 $(DESTDIR)$(man1dir)/
@@ -717,10 +721,13 @@ source-dist:
 	@echo \'source-dist\' target is deprecated: use \'full-source-dist\' instead.
 
 # Make tarball with Julia code plus all dependencies
+# `USE_BINARYBUILDER=0` is only the default for `USE_BINARYBUILDER_<DEP>`, which Make.user or the
+# environment can set, so pass those as well to get the sources of all dependencies.
 .PHONY: full-source-dist
 full-source-dist: light-source-dist.tmp
 	# Get all the dependencies downloaded
-	@$(MAKE) -C deps getall DEPS_GIT=0 USE_BINARYBUILDER=0
+	@$(MAKE) -C deps getall DEPS_GIT=0 USE_BINARYBUILDER=0 \
+		$(foreach proj,$(BB_PROJECTS) CSL,USE_BINARYBUILDER_$(proj)=0)
 
 	# Create file full-source-dist.tmp to hold all the filenames that go into the tarball
 	cp light-source-dist.tmp full-source-dist.tmp

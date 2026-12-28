@@ -5,37 +5,37 @@ using Base: @deprecate
 # 1.0 deprecations
 function (+)(x::AbstractArray{<:TimeType}, y::GeneralPeriod)
     # depwarn("non-broadcasted arithmetic is deprecated for Dates.TimeType; use broadcasting instead", nothing)
-    x .+ y
+    Broadcast.broadcast_preserving_zero_d(+, x, y)
 end
 function (+)(x::StridedArray{<:GeneralPeriod}, y::TimeType)
     # depwarn("non-broadcasted arithmetic is deprecated for Dates.TimeType; use broadcasting instead", nothing)
-    x .+ y
+    Broadcast.broadcast_preserving_zero_d(+, x, y)
 end
 function (+)(y::GeneralPeriod, x::AbstractArray{<:TimeType})
     # depwarn("non-broadcasted arithmetic is deprecated for Dates.TimeType; use broadcasting instead", nothing)
-    x .+ y
+    Broadcast.broadcast_preserving_zero_d(+, x, y)
 end
 function (+)(y::TimeType, x::StridedArray{<:GeneralPeriod})
     # depwarn("non-broadcasted arithmetic is deprecated for Dates.TimeType; use broadcasting instead", nothing)
-    x .+ y
+    Broadcast.broadcast_preserving_zero_d(+, x, y)
 end
 function (-)(x::AbstractArray{<:TimeType}, y::GeneralPeriod)
     # depwarn("non-broadcasted arithmetic is deprecated for Dates.TimeType; use broadcasting instead", nothing)
-    x .- y
+    Broadcast.broadcast_preserving_zero_d(-, x, y)
 end
 function (-)(x::StridedArray{<:GeneralPeriod}, y::TimeType)
     # depwarn("non-broadcasted arithmetic is deprecated for Dates.TimeType; use broadcasting instead", nothing)
-    x .- y
+    Broadcast.broadcast_preserving_zero_d(-, x, y)
 end
 
 # TimeType, AbstractArray{TimeType}
 function (-)(x::AbstractArray{T}, y::T) where {T<:TimeType}
     # depwarn("non-broadcasted arithmetic is deprecated for Dates.TimeType; use broadcasting instead", nothing)
-    x .- y
+    Broadcast.broadcast_preserving_zero_d(-, x, y)
 end
 function (-)(y::T, x::AbstractArray{T}) where {T<:TimeType}
     # depwarn("non-broadcasted arithmetic is deprecated for Dates.TimeType; use broadcasting instead", nothing)
-    y .- x
+    Broadcast.broadcast_preserving_zero_d(-, y, x)
 end
 
 for (op, Ty, Tz) in ((:*, Real, :P),

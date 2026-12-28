@@ -799,6 +799,18 @@ end
     @test A == [1 2; 3 10]
 end
 
+@testset "get with a default for a range with offset axes" begin
+    v = OffsetArray([10, 20, 30], 0:2)
+    @test get(v, axes(v, 1), -1) == v
+    A = [1 3; 2 4]
+    for X in (v, parent(v), A), r in (0:2, -1:1, 2:7, -5:9, 20:22, -9:-7, 4:3), i1 in (-2, 1, 3)
+        I = OffsetArrays.IdOffsetRange(values=r, indices=i1:i1+length(r)-1)
+        R = get(X, I, -1)
+        @test axes(R) == axes(I)
+        @test all(i -> R[i] == get(X, I[i], -1), eachindex(I))
+    end
+end
+
 @testset "IdentityUnitRange indexing" begin
     a = OffsetVector(3:4, 2:3)
     ax = IdentityUnitRange(2:3)
@@ -821,6 +833,18 @@ end
     @test axes(a[ax]) == axes(ax)
     for i in axes(ax,1)
         @test a[ax[i]] == a[ax][i]
+    end
+end
+
+@testset "get with a default for several index ranges" begin
+    v = OffsetArray([1:5;], -2:2)
+    A = OffsetArray(reshape([1:12;], 3, 4), 0:2, -3:0)
+    for (X, I) in ((v, (-3:1,)), (v, (0:4, 0:2)), (A, (0:2, -3:0)), (A, (-1:1, -1:3)),
+                   (A, (1:3, -5:-2, 1:2)), (A, (3:4, 1:2)), (A, (0:13,)))
+        R = [get(X, i, 0) for i in Iterators.product(I...)]
+        @test get(X, I, 0) == R
+        @test get(X, [I...], 0) == R
+        @test get(X, [[r;] for r in I], 0) == R
     end
 end
 
@@ -939,6 +963,36 @@ end
     @test v[Base.IdentityUnitRange(2:3)] == OffsetArray(2:3, 2:3)
 end
 
+@testset "arrays of CartesianIndex{1} and CartesianIndex{0} without trailing dimensions" begin
+    A = reshape(collect(1:12), 4, 3)
+    B = copy(A)
+    L = OffsetArray(view(B, :, 2:2), -1:2, 5:5)
+    @test IndexStyle(L) == IndexLinear()
+    @testset for V in (L,
+                       PermutedDimsArray(PermutedDimsArray(L, (2, 1)), (2, 1)),
+                       view(B, Base.IdentityUnitRange(2:4), 2:2),
+                       view(L, :, 5:5))
+        i, k = extrema(axes(V, 1))
+        a, b = V[i, end], V[k, end]
+        O = [CartesianIndex()]
+        for (inds, X) in ((([CartesianIndex(k), CartesianIndex(i)],), [b, a]),
+                          (([CartesianIndex(k) CartesianIndex(i)],), [b a]),
+                          (([CartesianIndex(k)], O), [b;;]),
+                          ((O, k), [b]),
+                          ((k, O), [b]),
+                          (([i, k], O), [a; b;;]),
+                          ((O, :), permutedims(V[:, end:end])))
+            @test V[inds...] == view(V, inds...) == X
+            V[inds...] = -X
+            @test B == [x in X ? -x : x for x in A]
+            V[inds...] .= X
+            @test B == A
+        end
+        @test_throws BoundsError V[[CartesianIndex(k + 1)]]
+        @test_throws BoundsError view(V, [CartesianIndex(i - 1)])
+    end
+end
+
 @testset "mapreduce with OffsetRanges" begin
     r = 5:100
     a = OffsetArray(r, 2)
@@ -955,6 +1009,17 @@ end
     @test isa(B, OffsetMatrix{Int})
     @test parent(B) == A0
     @test axes(B) == Base.IdentityUnitRange.((-10:-9, 9:10))
+end
+
+@testset "omitted trailing dimensions" begin
+    A = OffsetArray(reshape(collect(1:6), 3, 2, 1), 0:2, 0:1, 5:5)
+    B = PermutedDimsArray(PermutedDimsArray(A, (2, 1, 3)), (2, 1, 3)) # IndexCartesian
+    @test B[0:2, 0:1] == [1 4; 2 5; 3 6]
+    @test B[:, 1] == OffsetArray([4, 5, 6], 0:2)
+    @test B[1, :] == OffsetArray([2, 5], 0:1)
+    @test B[2:4] == [2, 3, 4]
+    B[0:1, 1] = [-4, -5]
+    @test vec(parent(A)) == [1, 2, 3, -4, -5, 6]
 end
 
 @testset "nextprod with offset factors" begin

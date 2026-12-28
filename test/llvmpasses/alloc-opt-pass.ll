@@ -94,6 +94,61 @@ declare void @escape_alloc(ptr addrspace(10))
 
 declare ptr addrspace(10) @julia.typeof(ptr addrspace(10))
 
+; `julia.objref_slot` doesn't keep an object on the heap, nor does a memset with 0.
+; CHECK-LABEL: @objref_slot(
+; CHECK-NOT: @julia.gc_alloc_obj
+; CHECK: ret ptr addrspace(10) %ref
+define ptr addrspace(10) @objref_slot(ptr %ptls, ptr addrspace(10) %ref) {
+  %obj = call noalias ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 16, ptr addrspace(10) @tag)
+  %data = addrspacecast ptr addrspace(10) %obj to ptr addrspace(11)
+  call void @llvm.memset.p11.i64(ptr addrspace(11) align 8 %data, i8 0, i64 16, i1 false)
+  %field = getelementptr inbounds i8, ptr addrspace(11) %data, i64 8
+  store ptr addrspace(10) %ref, ptr addrspace(11) %field, align 8
+  %slot = call ptr addrspace(11) @julia.objref_slot.p11(ptr addrspace(11) %field)
+  %x = load ptr addrspace(10), ptr addrspace(11) %slot, align 8
+  ret ptr addrspace(10) %x
+}
+
+; These objects have numbers where another type has a reference. On the stack, or without the call,
+; LLVM would know that it can load the reference in front of the check.
+; CHECK-LABEL: @objref_slot_store(
+; CHECK: @julia.gc_alloc_obj
+; CHECK: %slot = call ptr addrspace(11) @julia.objref_slot.p11(ptr addrspace(11) %data)
+; CHECK: load ptr addrspace(10), ptr addrspace(11) %slot
+define ptr addrspace(10) @objref_slot_store(ptr %ptls, i64 %n, i1 %check) {
+  %obj = call noalias ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 8, ptr addrspace(10) @tag)
+  %data = addrspacecast ptr addrspace(10) %obj to ptr addrspace(11)
+  store i64 %n, ptr addrspace(11) %data, align 8
+  br i1 %check, label %other, label %exit
+other:
+  %slot = call ptr addrspace(11) @julia.objref_slot.p11(ptr addrspace(11) %data)
+  %x = load ptr addrspace(10), ptr addrspace(11) %slot, align 8
+  br label %exit
+exit:
+  %y = phi ptr addrspace(10) [ %x, %other ], [ null, %0 ]
+  ret ptr addrspace(10) %y
+}
+
+; CHECK-LABEL: @objref_slot_memset(
+; CHECK: @julia.gc_alloc_obj
+; CHECK: %slot = call ptr addrspace(11) @julia.objref_slot.p11(ptr addrspace(11) %data)
+; CHECK: load ptr addrspace(10), ptr addrspace(11) %slot
+define ptr addrspace(10) @objref_slot_memset(ptr %ptls, i8 %n, i1 %check) {
+  %obj = call noalias ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 32, ptr addrspace(10) @tag)
+  %data = addrspacecast ptr addrspace(10) %obj to ptr addrspace(11)
+  call void @llvm.memset.p11.i64(ptr addrspace(11) align 8 %data, i8 %n, i64 32, i1 false)
+  br i1 %check, label %other, label %exit
+other:
+  %slot = call ptr addrspace(11) @julia.objref_slot.p11(ptr addrspace(11) %data)
+  %x = load ptr addrspace(10), ptr addrspace(11) %slot, align 8
+  br label %exit
+exit:
+  %y = phi ptr addrspace(10) [ %x, %other ], [ null, %0 ]
+  ret ptr addrspace(10) %y
+}
+
+declare ptr addrspace(11) @julia.objref_slot.p11(ptr addrspace(11))
+
 
 ; CHECK-LABEL: @legal_int_types
 ; Test that allocations use i64 chunks (capped at 64 bits for backend compatibility)
@@ -167,6 +222,55 @@ define void @lifetime_no_preserve_end(ptr noalias nocapture noundef nonnull sret
 }
 ; CHECK-LABEL: }{{$}}
 
+
+; The object stays alive in the outer region when the inner one has ended.
+; CHECK-LABEL: @lifetime_nested_preserve
+; CHECK: call void @llvm.lifetime.start
+; CHECK-NOT: call void @llvm.lifetime.end
+define void @lifetime_nested_preserve(ptr %ptls) {
+  %v = call noalias ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 8, ptr addrspace(10) @tag)
+  %v11 = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  %p = call ptr @julia.pointer_from_objref(ptr addrspace(11) %v11)
+  %outer = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
+  %inner = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
+  br label %next
+
+next:
+  call void @llvm.julia.gc_preserve_end(token %inner)
+  call void @external_function()
+  ret void
+}
+; CHECK-LABEL: }{{$}}
+
+; %join is still in the region if it is reached from %loop, so the lifetime can't end there. It
+; ends where the next iteration starts.
+; CHECK-LABEL: @lifetime_preserve_end_on_one_path
+; CHECK: loop:
+; CHECK-NEXT: call void @llvm.lifetime.end
+; CHECK-NEXT: call void @llvm.lifetime.start
+; CHECK-NOT: call void @llvm.lifetime.end
+define void @lifetime_preserve_end_on_one_path(ptr %ptls, i1 %b) {
+  br label %loop
+
+loop:
+  %v = call noalias ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 8, ptr addrspace(10) @tag)
+  %v11 = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  %p = call ptr @julia.pointer_from_objref(ptr addrspace(11) %v11)
+  %token = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
+  br i1 %b, label %end, label %join
+
+end:
+  call void @llvm.julia.gc_preserve_end(token %token)
+  br i1 %b, label %loop, label %after
+
+after:
+  br label %join
+
+join:
+  call void @external_function()
+  br label %join
+}
+; CHECK-LABEL: }{{$}}
 
 ; CHECK-LABEL: @initializers
 ; Small allocations (1, 2, 3 bytes) all round up to 8 bytes, giving i64
@@ -315,6 +419,24 @@ define ptr addrspace(10) @objref_no_multiloc(ptr addrspace(10) %val) {
   %loaded = load ptr addrspace(10), ptr addrspace(11) %v_derived, align 8, !tbaa !20
   call void @llvm.julia.gc_preserve_end(token %tok)
   ret ptr addrspace(10) %loaded
+}
+; CHECK-LABEL: }{{$}}
+
+; Test that a `gc_preserve_begin` that must not be duplicated stays so with other operands
+; CHECK-LABEL: @preserve_noduplicate
+; CHECK-NOT: @julia.gc_alloc_obj
+; CHECK: call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %val) [[NODUP:#[0-9]+]]
+; CHECK: ret void
+define void @preserve_noduplicate(ptr addrspace(10) %val) {
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %ptls = call ptr @julia.ptls_states()
+  %v = call noalias nonnull align 8 dereferenceable(8) ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 8, ptr addrspace(10) @tag) #7
+  %v_derived = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  store ptr addrspace(10) %val, ptr addrspace(11) %v_derived, align 8, !tbaa !20
+  %w = call noalias ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 8, ptr addrspace(10) @tag) #7
+  %tok = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) nonnull %w, ptr addrspace(10) %v) noduplicate
+  call void @external_function()
+  ret void
 }
 ; CHECK-LABEL: }{{$}}
 
@@ -499,6 +621,97 @@ define void @refs_unknown_offset_uninitialized(i64 %i, ptr addrspace(10) %a, ptr
   ret void
 }
 
+; A reference can be stored in an object without being visible as one: with a `memcpy`, or as an
+; integer if the store is atomic. Only the object itself roots such a reference, so it stays on
+; the heap if that can be needed later. The operand bundle tells where the references are.
+; CHECK-LABEL: @refbits_memcpy_preserve
+; CHECK: %v = call {{.*}}@julia.gc_alloc_obj
+; CHECK: call void @llvm.memcpy
+; CHECK: @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
+; CHECK-LABEL: }{{$}}
+define void @refbits_memcpy_preserve(ptr %src) {
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %ptls = call ptr @julia.ptls_states()
+  %v = call noalias nonnull align 8 dereferenceable(16) ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 16, ptr addrspace(10) @tag) #7 [ "julia.gc_alloc_ptr_offsets"(i64 8) ]
+  %v_derived = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  call void @llvm.memcpy.p11.p0.i64(ptr addrspace(11) align 8 %v_derived, ptr align 8 %src, i64 16, i1 false)
+  %tok = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
+  call void @external_function()
+  call void @llvm.julia.gc_preserve_end(token %tok)
+  ret void
+}
+
+; CHECK-LABEL: @refbits_store_preserve
+; CHECK: %v = call {{.*}}@julia.gc_alloc_obj
+; CHECK: store atomic i64 %bits
+; CHECK: @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
+; CHECK-LABEL: }{{$}}
+define void @refbits_store_preserve(i64 %bits) {
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %ptls = call ptr @julia.ptls_states()
+  %v = call noalias nonnull align 8 dereferenceable(8) ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 8, ptr addrspace(10) @tag) #4 [ "julia.gc_alloc_ptr_offsets"(i64 0) ]
+  %v_derived = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  store atomic i64 %bits, ptr addrspace(11) %v_derived seq_cst, align 8
+  %tok = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
+  call void @external_function()
+  call void @llvm.julia.gc_preserve_end(token %tok)
+  ret void
+}
+
+; CHECK-LABEL: @refbits_store_load
+; CHECK: %v = call {{.*}}@julia.gc_alloc_obj
+; CHECK: store atomic i64 %bits
+; CHECK: load atomic i64
+; CHECK-LABEL: }{{$}}
+define i64 @refbits_store_load(i64 %bits) {
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %ptls = call ptr @julia.ptls_states()
+  %v = call noalias nonnull align 8 dereferenceable(8) ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 8, ptr addrspace(10) @tag) #4 [ "julia.gc_alloc_ptr_offsets"(i64 0) ]
+  %v_derived = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  store atomic i64 %bits, ptr addrspace(11) %v_derived seq_cst, align 8
+  call void @external_function()
+  %load = load atomic i64, ptr addrspace(11) %v_derived seq_cst, align 8
+  ret i64 %load
+}
+
+; The reference is stored, but never needed.
+; CHECK-LABEL: @refbits_unused
+; CHECK-NOT: @julia.gc_alloc_obj
+; CHECK: call void @llvm.memcpy
+; CHECK-NOT: @julia.gc_alloc_obj
+; CHECK-LABEL: }{{$}}
+define i64 @refbits_unused(ptr %src) {
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %ptls = call ptr @julia.ptls_states()
+  %v = call noalias nonnull align 8 dereferenceable(16) ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 16, ptr addrspace(10) @tag) #7 [ "julia.gc_alloc_ptr_offsets"(i64 8) ]
+  %v_derived = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  call void @llvm.memcpy.p11.p0.i64(ptr addrspace(11) align 8 %v_derived, ptr align 8 %src, i64 16, i1 false)
+  call void @external_function()
+  %load = load i64, ptr addrspace(11) %v_derived, align 8
+  ret i64 %load
+}
+
+; This integer is not at the offset of a reference.
+; CHECK-LABEL: @bits_store_preserve
+; CHECK: [[SLOT:%.*]] = alloca i64
+; CHECK-NOT: @julia.gc_alloc_obj
+; CHECK: store i64 %bits, ptr [[SLOT]]
+; CHECK: call token (...) @llvm.julia.gc_preserve_begin()
+; CHECK: load i64, ptr [[SLOT]]
+; CHECK-LABEL: }{{$}}
+define i64 @bits_store_preserve(i64 %bits) {
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %ptls = call ptr @julia.ptls_states()
+  %v = call noalias nonnull align 8 dereferenceable(16) ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 16, ptr addrspace(10) @tag) #4 [ "julia.gc_alloc_ptr_offsets"(i64 8) ]
+  %v_derived = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  store i64 %bits, ptr addrspace(11) %v_derived, align 8
+  %tok = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
+  call void @external_function()
+  call void @llvm.julia.gc_preserve_end(token %tok)
+  %load = load i64, ptr addrspace(11) %v_derived, align 8
+  ret i64 %load
+}
+
 declare ptr @julia.ptls_states()
 
 declare ptr @julia.pointer_from_objref(ptr addrspace(11))
@@ -615,3 +828,5 @@ define void @field_barrier_elided_parent(ptr %ptls, ptr addrspace(10) %child) {
   store ptr addrspace(10) %child, ptr addrspace(11) %slot
   ret void
 }
+
+; CHECK: attributes [[NODUP]] = { noduplicate }

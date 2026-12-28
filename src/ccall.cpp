@@ -391,6 +391,9 @@ public:
 
 // Determine if object of bitstype ty maps to a native x86 SIMD type (__m128, __m256, or __m512) in C
 static bool is_native_simd_type(jl_datatype_t *dt) JL_CANSAFEPOINT {
+    if (!jl_is_tuple_type(dt))
+        // Other structs of `VecElement`s are not vectors.
+        return false;
     size_t size = jl_datatype_size(dt);
     if (size != 16 && size != 32 && size != 64)
         // Wrong size for xmm, ymm, or zmm register.
@@ -652,11 +655,12 @@ static Value *julia_to_native(
         return emit_unbox(ctx, to, jvinfo);
 
     // pass the address of an alloca'd thing, not a box
-    // since those are immutable.
-    Align align(julia_alignment(jlto));
+    // since those are immutable. The callee can rely on the alignment of
+    // the type, which may be larger than `JL_HEAP_ALIGNMENT`.
+    Align align(jl_datatype_align(jlto));
     Value *slot = emit_static_alloca(ctx, to, align);
     setName(ctx.emission_context, slot, "native_convert_buffer");
-    emit_unbox_store(ctx, jvinfo, slot, ctx.alias().stack, align, align);
+    emit_unbox_store(ctx, jvinfo, slot, ctx.alias().stack, Align(julia_alignment(jlto)), align);
     return slot;
 }
 
@@ -1305,6 +1309,11 @@ static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nar
     decl->setAttributes(def->getAttributes());
     CallInst *inst = ctx.builder.CreateCall(decl, argvals);
 
+    for (const GlobalObject &GO : Mod->global_objects()) {
+        if (GO.isDeclaration() && !GO.getName().starts_with("llvm."))
+            ctx.emission_context.llvmcall_externs.insert(GO.getName().str());
+    }
+
     // save the module to be linked later.
     // we cannot do this right now, because linking mutates the destination module,
     // which might invalidate LLVM values cached in cgval_t's (specifically constant arrays)
@@ -1324,12 +1333,61 @@ static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nar
     return mark_julia_type(ctx, inst, retboxed, rtt);
 }
 
+// The JIT cannot recover from linking a module that uses a symbol that does not exist. So for
+// the symbols that JuliaOJIT::markMissingSymbols did not find, emit a lookup before each use, as
+// for a ccall, which throws when it runs if the symbol is still missing. This comes after
+// optimization, which can remove uses, for example by replacing calls to known library functions
+// with instructions.
+void emit_missing_symbol_lookups(Module &M)
+{
+    NamedMDNode *missing = M.getNamedMetadata("julia.missing_symbols");
+    if (!missing)
+        return;
+    for (MDNode *MD : missing->operands()) {
+        StringRef name = cast<MDString>(MD->getOperand(0))->getString();
+        GlobalValue *GV = M.getNamedValue(name);
+        if (!GV || !GV->isDeclaration())
+            continue;
+        // Uses that are left below still fail to link, rather than use a null pointer.
+        GV->setLinkage(GlobalValue::ExternalLinkage);
+        auto emit_lookup = [&](Instruction *before) JL_NOTSAFEPOINT -> Value * {
+            IRBuilder<> irbuilder(before);
+            Value *ptr = irbuilder.CreateCall(prepare_call_in(&M, jldlsym_func),
+                    { ConstantPointerNull::get(getPointerTy(M.getContext())), // f_lib
+                      irbuilder.CreateGlobalString(name),
+                      jl_emit_RTLD_DEFAULT_var(&M) });
+            return irbuilder.CreateAddrSpaceCast(ptr, GV->getType());
+        };
+        convertUsersOfConstantsToInstructions(GV);
+        // This leaves uses in the initializers of other globals, which cannot throw.
+        SmallSetVector<Instruction *, 4> users;
+        for (User *U : GV->users()) {
+            if (auto *I = dyn_cast<Instruction>(U))
+                users.insert(I);
+        }
+        for (Instruction *I : users) {
+            if (auto *phi = dyn_cast<PHINode>(I)) {
+                for (BasicBlock *BB : phi->blocks()) {
+                    if (phi->getIncomingValueForBlock(BB) == GV)
+                        phi->setIncomingValueForBlock(BB, emit_lookup(BB->getTerminator()));
+                }
+                continue;
+            }
+            // The operand of inline assembly may have to be a constant.
+            if (auto *call = dyn_cast<CallBase>(I); call && call->isInlineAsm())
+                continue;
+            I->replaceUsesOfWith(GV, emit_lookup(I));
+        }
+    }
+}
+
 // --- code generator for ccall itself ---
 
 // Returns ctx.types().T_prjlvalue
 static Value *box_ccall_result(jl_codectx_t &ctx, Value *result, Value *runtime_dt, jl_value_t *rt)
 {
-    // XXX: need to handle parameterized zero-byte types (singleton)
+    if (type_is_ghost(result->getType())) // a type without data, for which `jl_new_bits` reads nothing
+        return emit_new_bits(ctx, runtime_dt, Constant::getNullValue(getPointerTy(ctx.builder.getContext())));
     const DataLayout &DL = ctx.builder.GetInsertBlock()->getModule()->getDataLayout();
     result = zext_struct_helper(ctx, result, julia_memory_access_type(result->getType(), rt));
     unsigned nb = DL.getTypeAllocSize(result->getType());
@@ -1341,15 +1399,31 @@ static Value *box_ccall_result(jl_codectx_t &ctx, Value *result, Value *runtime_
     return strct;
 }
 
-static jl_cgval_t mark_or_box_ccall_result(jl_codectx_t &ctx, Value *result, bool isboxed, jl_value_t *rt, jl_unionall_t *unionall, bool static_rt) JL_CANSAFEPOINT
+// `isslot` is whether `result` is the address of a stack slot with the value
+static jl_cgval_t mark_or_box_ccall_result(jl_codectx_t &ctx, Value *result, bool isboxed, jl_value_t *rt, jl_unionall_t *unionall, bool static_rt, bool isslot=false) JL_CANSAFEPOINT
 {
     if (!static_rt) {
         assert(!isboxed && jl_is_datatype(rt) && ctx.spvals_ptr && unionall);
         Value *runtime_dt = runtime_apply_type_env(ctx, rt);
         // TODO: skip this check if rt is not a Tuple
         emit_concretecheck(ctx, runtime_dt, "ccall: return type must be a concrete DataType");
-        Value *strct = box_ccall_result(ctx, result, runtime_dt, rt);
+        if (((jl_datatype_t*)jl_unwrap_unionall(((jl_datatype_t*)rt)->name->wrapper))->layout == NULL) {
+            // a field type that turned into `Union{}` is stored as a reference, although there is none in `rt`
+            Value *npointers = emit_datatype_npointers(ctx, runtime_dt);
+            error_unless(ctx, ctx.builder.CreateICmpEQ(npointers, ConstantInt::get(npointers->getType(), 0)),
+                         "ccall: return type struct fields cannot contain a reference");
+        }
+        Value *strct = isslot ? emit_new_bits(ctx, runtime_dt, result) : box_ccall_result(ctx, result, runtime_dt, rt);
         return mark_julia_type(ctx, strct, true, rt); // TODO: jl_rewrap_unionall(rt, unionall)
+    }
+    if (isslot) {
+        jl_cgval_t slot = mark_julia_slot(result, rt, NULL, ctx.alias().stack);
+        if (!jl_is_mutable(rt))
+            return slot;
+        result = emit_allocobj(ctx, (jl_datatype_t*)rt, true);
+        setName(ctx.emission_context, result, "ccall_result_box");
+        init_bits_cgval(ctx, result, slot);
+        isboxed = true;
     }
     return mark_julia_type(ctx, result, isboxed, rt);
 }
@@ -1431,6 +1505,8 @@ public:
             SmallVectorImpl<Value*> &gc_uses,
             bool static_rt,
             const jl_cgval_t *cancel_guard) const JL_CANSAFEPOINT; // NULL, or (fn, state)
+
+    jl_value_t *argtype_in_env(jl_codectx_t &ctx, size_t ai) const JL_CANSAFEPOINT;
 
 private:
 std::string generate_func_sig() JL_CANSAFEPOINT
@@ -1686,10 +1762,29 @@ static const std::string verify_ccall_sig(jl_value_t *&rt, jl_value_t *at,
             rt = jl_instantiate_type_in_env(rt, unionall_env, jl_svec_data(sparam_vals));
             // `rt` is gc-rooted by the caller
             static_rt = true;
+            // a field type that turned into `Union{}` is stored as a reference, although there is none in `lrt`
+            if (jl_is_concrete_type(rt) && ((jl_datatype_t*)rt)->layout->npointers != 0)
+                return "return type struct fields cannot contain a reference";
         }
     }
 
     return "";
+}
+
+// Keep the roots of a ccall alive across an LLVM intrinsic that is emitted for the call. The
+// `jl_roots` operand bundle of an actual call isn't enough for that: LLVM can replace an intrinsic
+// with other instructions, such as a small memcpy with a load and a store, which drops the bundle.
+static CallInst *emit_ccall_preserve_begin(jl_codectx_t &ctx, ArrayRef<Value*> gc_uses)
+{
+    if (gc_uses.empty())
+        return nullptr;
+    return ctx.builder.CreateCall(prepare_call(gc_preserve_begin_func), gc_uses);
+}
+
+static void emit_ccall_preserve_end(jl_codectx_t &ctx, CallInst *token)
+{
+    if (token)
+        ctx.builder.CreateCall(prepare_call(gc_preserve_end_func), {token});
 }
 
 const int fc_args_start = 6;
@@ -1871,7 +1966,26 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
     // some special functions
     bool isVa = nreqargs > 0;
     (void)isVa; // prevent compiler warning
-    if (is_libjulia_func(jl_value_ptr)) {
+    // Whether the arguments are declared with these LLVM types, or with ones that emit_unbox converts to
+    // them: a pointer or integer of the same size, or a wider integer. The special cases are only right
+    // for such arguments. Others are left to the actual call, such as `Any` instead of a pointer, which
+    // passes the address of the object.
+    auto args_match = [&] (std::initializer_list<Type*> ctypes) {
+        if (!sig.err_msg.empty() || nccallargs != ctypes.size())
+            return false;
+        const DataLayout &DL = ctx.emission_context.DL;
+        auto is_scalar = [&] (Type *t) { return t->isIntegerTy() || t == ctx.types().T_ptr; };
+        return std::equal(ctypes.begin(), ctypes.end(), sig.fargt.begin(), [&] (Type *ctype, Type *t) {
+            return t == ctype || CastInst::castIsValid(Instruction::Trunc, t, ctype) ||
+                (is_scalar(t) && is_scalar(ctype) && DL.getTypeSizeInBits(t) == DL.getTypeSizeInBits(ctype));
+        });
+    };
+    // Argument `i`, after the same type check as for an actual call
+    auto checked_arg = [&] (size_t i) JL_CANSAFEPOINT {
+        return typeassert_input(ctx, argv[i], sig.argtype_in_env(ctx, i), unionall, i);
+    };
+    if (is_libjulia_func(jl_value_ptr) &&
+            (args_match({ctx.types().T_prjlvalue}) || args_match({ctx.types().T_ptr}))) {
         ++CCALL_STAT(jl_value_ptr);
         assert(retboxed ? lrt == ctx.types().T_prjlvalue : lrt == ctx.types().T_ptr);
         assert(!isVa && !llvmcall && nccallargs == 1);
@@ -1893,16 +2007,15 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
                 retval = emit_pointer_from_objref(ctx, retval /*T_prjlvalue*/);
         }
         else {
-            if (tti == (jl_value_t*)jl_voidpointer_type)
-                retval = emit_unbox(ctx, largty, voidpointer_update(ctx, argv[0], make_errmsg("ccall", 1, "")));
-            else
-                retval = emit_unbox(ctx, largty, update_julia_type(ctx, argv[0], tti));
+            retval = emit_unbox(ctx, largty, checked_arg(0));
             // retval is now an untracked jl_value_t*
             if (retboxed) {
                 if (retval->getType()->isIntegerTy()) // the argument was declared as an integer
                     retval = emit_inttoptr(ctx, retval, ctx.types().T_ptr);
                 // the object has to be alive here, and is rooted through the result from here on
+                CallInst *preserve = emit_ccall_preserve_begin(ctx, gc_uses);
                 retval = emit_pointer_to_objref(ctx, retval);
+                emit_ccall_preserve_end(ctx, preserve);
             }
         }
         JL_GC_POP();
@@ -2018,16 +2131,17 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
         ai.decorateInst(rng_value);
         return mark_or_box_ccall_result(ctx, rng_value, retboxed, rt, unionall, static_rt);
     }
-    else if (is_libjulia_func(jl_set_ptls_rng)) {
+    else if (is_libjulia_func(jl_set_ptls_rng) && args_match({getInt64Ty(ctx.builder.getContext())})) {
         ++CCALL_STAT(jl_set_ptls_rng);
         assert(lrt == getVoidTy(ctx.builder.getContext()));
         assert(!isVa && !llvmcall && nccallargs == 1);
+        const jl_cgval_t seed = checked_arg(0);
         JL_GC_POP();
         Value *ptls_p = get_current_ptls(ctx);
         const int rng_offset = offsetof(jl_tls_states_t, rngseed);
         Value *rng_ptr = ctx.builder.CreateInBoundsGEP(getInt8Ty(ctx.builder.getContext()), ptls_p, ConstantInt::get(ctx.types().T_size, rng_offset / sizeof(int8_t)));
         setName(ctx.emission_context, rng_ptr, "rngseed_ptr");
-        Value *val64 = emit_unbox(ctx, getInt64Ty(ctx.builder.getContext()), drop_inline_roots(argv[0]));
+        Value *val64 = emit_unbox(ctx, getInt64Ty(ctx.builder.getContext()), drop_inline_roots(seed));
         auto store = ctx.builder.CreateAlignedStore(val64, rng_ptr, Align(sizeof(void*)));
         jl_aliasinfo_t ai = ctx.alias().gcframe;
         ai.decorateInst(store);
@@ -2093,7 +2207,7 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
         auto ct = track_pjlvalue(ctx, get_current_task(ctx));
         return mark_or_box_ccall_result(ctx, ct, retboxed, rt, unionall, static_rt);
     }
-    else if (is_libjulia_func(jl_set_next_task)) {
+    else if (is_libjulia_func(jl_set_next_task) && args_match({ctx.types().T_prjlvalue})) {
         ++CCALL_STAT(jl_set_next_task);
         assert(lrt == getVoidTy(ctx.builder.getContext()));
         assert(!isVa && !llvmcall && nccallargs == 1);
@@ -2160,7 +2274,7 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
         ctx.builder.SetInsertPoint(contBB);
         return ghostValue(ctx, jl_nothing_type);
     }
-    else if (is_libjulia_func(jl_string_ptr)) {
+    else if (is_libjulia_func(jl_string_ptr) && args_match({ctx.types().T_prjlvalue})) {
         ++CCALL_STAT(jl_string_ptr);
         assert(lrt == ctx.types().T_ptr);
         assert(!isVa && !llvmcall && nccallargs == 1);
@@ -2171,7 +2285,7 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
         JL_GC_POP();
         return mark_or_box_ccall_result(ctx, strp, retboxed, rt, unionall, static_rt);
     }
-    else if (is_libjulia_func(jl_symbol_name)) {
+    else if (is_libjulia_func(jl_symbol_name) && args_match({ctx.types().T_prjlvalue})) {
         ++CCALL_STAT(jl_symbol_name);
         assert(lrt == ctx.types().T_ptr);
         assert(!isVa && !llvmcall && nccallargs == 1);
@@ -2182,7 +2296,8 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
         JL_GC_POP();
         return mark_or_box_ccall_result(ctx, strp, retboxed, rt, unionall, static_rt);
     }
-    else if (is_libjulia_func(jl_genericmemory_owner) || is_libjulia_func(ijl_genericmemory_owner)) {
+    else if ((is_libjulia_func(jl_genericmemory_owner) || is_libjulia_func(ijl_genericmemory_owner)) &&
+            args_match({ctx.types().T_prjlvalue})) {
         ++CCALL_STAT(jl_genericmemory_owner);
         assert(lrt == ctx.types().T_prjlvalue);
         assert(!isVa && !llvmcall && nccallargs == 1);
@@ -2190,12 +2305,14 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
         JL_GC_POP();
         return mark_julia_type(ctx, obj, true, jl_any_type);
     }
-    else if (is_libjulia_func(memcpy) && (rt == (jl_value_t*)jl_nothing_type || jl_is_cpointer_type(rt))) {
+    else if (is_libjulia_func(memcpy) && (rt == (jl_value_t*)jl_nothing_type || jl_is_cpointer_type(rt)) &&
+            args_match({ctx.types().T_ptr, ctx.types().T_ptr, ctx.types().T_size})) {
         ++CCALL_STAT(memcpy);
-        const jl_cgval_t &dst = argv[0];
-        const jl_cgval_t &src = argv[1];
-        const jl_cgval_t &n = argv[2];
+        const jl_cgval_t dst = checked_arg(0);
+        const jl_cgval_t src = checked_arg(1);
+        const jl_cgval_t n = checked_arg(2);
         Value *destp = emit_unbox(ctx, ctx.types().T_ptr, drop_inline_roots(dst));
+        CallInst *preserve = emit_ccall_preserve_begin(ctx, gc_uses);
         ctx.builder.CreateMemCpy(
                 destp,
                 MaybeAlign(1),
@@ -2203,35 +2320,40 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
                 MaybeAlign(1),
                 emit_unbox(ctx, ctx.types().T_size, drop_inline_roots(n)),
                 false);
+        emit_ccall_preserve_end(ctx, preserve);
         JL_GC_POP();
         return rt == (jl_value_t*)jl_nothing_type ? ghostValue(ctx, jl_nothing_type) :
             mark_or_box_ccall_result(ctx, destp, retboxed, rt, unionall, static_rt);
     }
-    else if (is_libjulia_func(memset) && (rt == (jl_value_t*)jl_nothing_type || jl_is_cpointer_type(rt))) {
+    else if (is_libjulia_func(memset) && (rt == (jl_value_t*)jl_nothing_type || jl_is_cpointer_type(rt)) &&
+            args_match({ctx.types().T_ptr, getInt32Ty(ctx.builder.getContext()), ctx.types().T_size})) {
         ++CCALL_STAT(memset);
-        const jl_cgval_t &dst = argv[0];
-        const jl_cgval_t &val = argv[1];
-        const jl_cgval_t &n = argv[2];
+        const jl_cgval_t dst = checked_arg(0);
+        const jl_cgval_t val = checked_arg(1);
+        const jl_cgval_t n = checked_arg(2);
         Value *destp = emit_unbox(ctx, ctx.types().T_ptr, drop_inline_roots(dst));
         Value *val32 = emit_unbox(ctx, getInt32Ty(ctx.builder.getContext()), drop_inline_roots(val));
         Value *val8 = ctx.builder.CreateTrunc(val32, getInt8Ty(ctx.builder.getContext()), "memset_val");
+        CallInst *preserve = emit_ccall_preserve_begin(ctx, gc_uses);
         ctx.builder.CreateMemSet(
             destp,
             val8,
             emit_unbox(ctx, ctx.types().T_size, drop_inline_roots(n)),
             MaybeAlign(1)
         );
+        emit_ccall_preserve_end(ctx, preserve);
         JL_GC_POP();
         return rt == (jl_value_t*)jl_nothing_type ? ghostValue(ctx, jl_nothing_type) :
             mark_or_box_ccall_result(ctx, destp, retboxed, rt, unionall, static_rt);
     }
-    else if (is_libjulia_func(memmove) && (rt == (jl_value_t*)jl_nothing_type || jl_is_cpointer_type(rt))) {
+    else if (is_libjulia_func(memmove) && (rt == (jl_value_t*)jl_nothing_type || jl_is_cpointer_type(rt)) &&
+            args_match({ctx.types().T_ptr, ctx.types().T_ptr, ctx.types().T_size})) {
         ++CCALL_STAT(memmove);
-        const jl_cgval_t &dst = argv[0];
-        const jl_cgval_t &src = argv[1];
-        const jl_cgval_t &n = argv[2];
+        const jl_cgval_t dst = checked_arg(0);
+        const jl_cgval_t src = checked_arg(1);
+        const jl_cgval_t n = checked_arg(2);
         Value *destp = emit_unbox(ctx, ctx.types().T_ptr, drop_inline_roots(dst));
-
+        CallInst *preserve = emit_ccall_preserve_begin(ctx, gc_uses);
         ctx.builder.CreateMemMove(
                 destp,
                 MaybeAlign(0),
@@ -2239,11 +2361,12 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
                 MaybeAlign(0),
                 emit_unbox(ctx, ctx.types().T_size, drop_inline_roots(n)),
                 false);
+        emit_ccall_preserve_end(ctx, preserve);
         JL_GC_POP();
         return rt == (jl_value_t*)jl_nothing_type ? ghostValue(ctx, jl_nothing_type) :
             mark_or_box_ccall_result(ctx, destp, retboxed, rt, unionall, static_rt);
     }
-    else if (is_libjulia_func(jl_object_id) && nccallargs == 1 &&
+    else if (is_libjulia_func(jl_object_id) && args_match({ctx.types().T_prjlvalue}) &&
             rt == (jl_value_t*)jl_ulong_type) {
         ++CCALL_STAT(jl_object_id);
         jl_cgval_t val = argv[0];
@@ -2290,6 +2413,27 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
 
 static inline Constant *literal_static_pointer_val(const void *p, Type *T);
 
+// The type that the value of argument `ai` must have. If we know the function sparams, try to
+// fill those in now, so that the type checks are more likely to be doable (e.g. concrete types)
+// at compile-time.
+jl_value_t *function_sig_t::argtype_in_env(jl_codectx_t &ctx, size_t ai) const
+{
+    jl_value_t *jargty = jl_svecref(at, ai);
+    if (jl_is_abstract_ref_type(jargty))
+        return (jl_value_t*)jl_voidpointer_type;
+    if (ctx.spvals_ptr == NULL && !fargt_isboxed[ai] && unionall_env && jl_has_typevar_from_unionall(jargty, unionall_env) &&
+            jl_svec_len(ctx.linfo->sparam_vals) > 0) {
+        jl_value_t *jargty_in_env = jl_instantiate_type_in_env(jargty, unionall_env, jl_svec_data(ctx.linfo->sparam_vals));
+        if (jargty_in_env != jargty) {
+            JL_GC_PUSH1(&jargty_in_env);
+            jl_temporary_root(ctx, jargty_in_env);
+            JL_GC_POP();
+        }
+        return jargty_in_env;
+    }
+    return jargty;
+}
+
 jl_cgval_t function_sig_t::emit_a_ccall(
         jl_codectx_t &ctx,
         const native_sym_arg_t &symarg,
@@ -2316,26 +2460,10 @@ jl_cgval_t function_sig_t::emit_a_ccall(
         Type *pargty = fargt_sig[ai + sret]; // LLVM coercion type
         bool byRef = byRefList[ai]; // Argument attributes
 
-        // if we know the function sparams, try to fill those in now
-        // so that the julia_to_native type checks are more likely to be doable (e.g. concrete types) at compile-time
-        jl_value_t *jargty_in_env = jargty;
-        if (ctx.spvals_ptr == NULL && !toboxed && unionall_env && jl_has_typevar_from_unionall(jargty, unionall_env) &&
-                jl_svec_len(ctx.linfo->sparam_vals) > 0) {
-            jargty_in_env = jl_instantiate_type_in_env(jargty_in_env, unionall_env, jl_svec_data(ctx.linfo->sparam_vals));
-            if (jargty_in_env != jargty) {
-                JL_GC_PUSH1(&jargty_in_env);
-                jl_temporary_root(ctx, jargty_in_env);
-                JL_GC_POP();
-            }
-        }
-
-        Value *v;
-        if (jl_is_abstract_ref_type(jargty)) {
+        if (jl_is_abstract_ref_type(jargty))
             arg = voidpointer_update(ctx, arg, "ccall: argument to Ref{T} is not a pointer");
-            jargty_in_env = (jl_value_t*)jl_voidpointer_type;
-        }
 
-        v = julia_to_native(ctx, largty, toboxed, jargty_in_env, unionall_env, arg, byRef, ai);
+        Value *v = julia_to_native(ctx, largty, toboxed, argtype_in_env(ctx, ai), unionall_env, arg, byRef, ai);
         bool issigned = jl_signed_type && jl_subtype(jargty, (jl_value_t*)jl_signed_type);
         if (byRef) {
             v = decay_derived(ctx, v);
@@ -2354,30 +2482,15 @@ jl_cgval_t function_sig_t::emit_a_ccall(
     }
 
     Value *result = NULL;
-    //This is only needed if !retboxed && srt && !jlretboxed
-    Type *sretty = nullptr;
     // First, if the ABI requires us to provide the space for the return
-    // argument, allocate the box and store that as the first argument type
-    bool sretboxed = false;
+    // argument, allocate it on the stack and pass it as the first argument.
+    // An object is not an option, since C code can rely on the alignment of
+    // the type, which may be larger than `JL_HEAP_ALIGNMENT`.
     if (sret) {
         assert(!retboxed && jl_is_datatype(rt) && "sret return type invalid");
-        if (jl_is_pointerfree(rt)) {
-            result = emit_static_alloca(ctx, lrt, Align(julia_alignment(rt)));
-            setName(ctx.emission_context, result, "ccall_sret");
-            sretty = lrt;
-            argvals[0] = result;
-        }
-        else {
-            // XXX: result needs to be zero'd and given a GC root here
-            // and has incorrect write barriers.
-            // instead this code path should behave like `unsafe_load`
-            result = emit_allocobj(ctx, (jl_datatype_t*)rt, true);
-            setName(ctx.emission_context, result, "ccall_sret_box");
-            sretty = ctx.types().T_jlvalue;
-            sretboxed = true;
-            gc_uses.push_back(result);
-            argvals[0] = emit_pointer_from_objref(ctx, result);
-        }
+        result = emit_static_alloca(ctx, lrt, Align(jl_datatype_align(rt)));
+        setName(ctx.emission_context, result, "ccall_sret");
+        argvals[0] = result;
     }
 
     // make LLVM function object for the target
@@ -2410,6 +2523,8 @@ jl_cgval_t function_sig_t::emit_a_ccall(
                     llvmf = jl_Module->getOrInsertFunction(f_name, functype).getCallee();
                     if (!isa<Function>(llvmf) || cast<Function>(llvmf)->isIntrinsic() || cast<Function>(llvmf)->getFunctionType() != functype)
                         llvmf = NULL;
+                    else
+                        ctx.emission_context.llvmcall_externs.insert(f_name.str());
                 }
             }
             else if (f_name.starts_with("llvm.")) {
@@ -2530,7 +2645,10 @@ jl_cgval_t function_sig_t::emit_a_ccall(
 
     // Potentially we could add gc_uses to `gc-transition`, instead of emitting them separately as jl_roots
     SmallVector<OperandBundleDef, 2> bundles;
-    if (!gc_uses.empty())
+    CallInst *preserve = nullptr;
+    if (llvmcall && cast<Function>(llvmf)->isIntrinsic())
+        preserve = emit_ccall_preserve_begin(ctx, gc_uses);
+    else if (!gc_uses.empty())
         bundles.push_back(OperandBundleDef("jl_roots", gc_uses));
     if (gc_safe)
         bundles.push_back(OperandBundleDef("gc-transition", get_current_ptls(ctx)));
@@ -2542,6 +2660,7 @@ jl_cgval_t function_sig_t::emit_a_ccall(
     // opaque to LLVM, like a call through a looked-up pointer
     if (native)
         ret->addFnAttr(Attribute::NoBuiltin);
+    emit_ccall_preserve_end(ctx, preserve);
 
     if (cancel_guard) {
         // Unpublish the handler slot. (The cancellation LLVM pass does not
@@ -2554,7 +2673,7 @@ jl_cgval_t function_sig_t::emit_a_ccall(
     if (cc != CallingConv::C)
         ((CallInst*)ret)->setCallingConv(cc);
     if (!sret)
-        result = ret; // no need to update sretty here because we know !sret
+        result = ret;
     if (0) { // Enable this to turn on SSPREQ (-fstack-protector) on the function containing this ccall
         ctx.f->addFnAttr(Attribute::StackProtectReq);
     }
@@ -2565,9 +2684,6 @@ jl_cgval_t function_sig_t::emit_a_ccall(
     }
 
     // Finally we need to box the result into julia type
-    // However, if we have already created a box for the return
-    // type because the ABI required us to pass a pointer (sret),
-    // then we do not need to do this.
     bool jlretboxed;
     if (retboxed) {
         assert(!sret);
@@ -2575,18 +2691,16 @@ jl_cgval_t function_sig_t::emit_a_ccall(
         ++RetBoxedCCalls;
     }
     else if (sret) {
-        jlretboxed = sretboxed;
-        if (!jlretboxed) {
-            // something alloca'd above is SSA. A primitive is reloaded instead,
-            // keeping only its value bits: a C function returning `_BitInt(N)`
-            // leaves the bits above N unspecified.
-            if (static_rt && !jl_is_primitivetype(rt))
-                return mark_julia_slot(result, rt, NULL, ctx.alias().stack);
-            ++SRetCCalls;
-            result = ctx.builder.CreateLoad(zext_struct_type(sretty), result);
-            setName(ctx.emission_context, result, "returned");
-            result = trunc_struct_helper(ctx, result, sretty);
-        }
+        jlretboxed = false;
+        // something alloca'd above is SSA. A primitive is reloaded instead,
+        // keeping only its value bits: a C function returning `_BitInt(N)`
+        // leaves the bits above N unspecified.
+        if (!jl_is_primitivetype(rt))
+            return mark_or_box_ccall_result(ctx, result, jlretboxed, rt, unionall_env, static_rt, /*isslot*/true);
+        ++SRetCCalls;
+        result = ctx.builder.CreateLoad(zext_struct_type(lrt), result);
+        setName(ctx.emission_context, result, "returned");
+        result = trunc_struct_helper(ctx, result, lrt);
     }
     else {
         Type *jlrt = julia_type_to_llvm(ctx, rt, &jlretboxed); // compute the real "julian" return type and compute whether it is boxed

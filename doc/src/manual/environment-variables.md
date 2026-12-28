@@ -140,6 +140,7 @@ Unlike the shell `PATH` variable but similar to [`JULIA_LOAD_PATH`](@ref JULIA_L
 empty entries in [`JULIA_DEPOT_PATH`](@ref JULIA_DEPOT_PATH) have special behavior:
 - At the end, it is expanded to the default value of `DEPOT_PATH`, *excluding* the user depot.
 - At the start, it is expanded to the default value of `DEPOT_PATH`, *including* the user depot.
+
 This allows easy overriding of the user depot, while still retaining access to resources that
 are bundled with Julia, like cache files, artifacts, etc. For example, to switch the user depot
 to `/foo/bar` use a trailing `:`
@@ -441,7 +442,8 @@ pinned to its own CPU, in order, from the CPUs the process is allowed to run on
 (on platforms that support thread affinity, i.e. not macOS). Requesting more
 default-pool threads than there are such CPUs is an error.
 [Interactive threads](@ref man-threadpools) remain under the control of the
-operating system scheduler.
+operating system scheduler. Subprocesses may use all the CPUs that Julia was
+allowed to run on when it started, unless [`setcpuaffinity`](@ref) says otherwise.
 
 Otherwise, Julia lets the operating system handle thread policy.
 
@@ -546,6 +548,11 @@ A `generic` or empty CPU name means the basic required feature set of the target
 which is at least the architecture the C/C++ runtime is compiled with. Each string
 is interpreted by LLVM.
 
+The process that builds an image also runs code for the first target, so that target is
+limited to the CPU features of the machine that builds the image. To build an image for a
+machine with more features, put a target that the building machine can run first, as in
+`generic;skylake-avx512,clone_all`.
+
 !!! note
     Package images can only target the same or more specific CPU features than
     their base system image.
@@ -569,8 +576,8 @@ A few special features are supported:
 
      This specifies the (0-based) base target index. The base target is the target
      that the current target is based on, i.e. the functions that are not being cloned
-     will use the version in the base target. This option causes the base target to be
-     fully cloned (as if `clone_all` is specified for it) if it is not the default target (0).
+     will use the version in the base target. The base target has to be either the default
+     target (0) or a target with `clone_all`.
      The index can only be smaller than the current index.
 
 4. `opt_size`
@@ -661,7 +668,15 @@ On debug builds of Julia this is always enabled. Recommended to use with `-g 2`.
 
 ### [`JULIA_LLVM_ARGS`](@id JULIA_LLVM_ARGS)
 
-Arguments to be passed to the LLVM backend.
+Arguments to be passed to the LLVM backend. If this is set, the JIT does not use the native
+code cache (see [`JULIA_OBJCACHE`](@ref JULIA_OBJCACHE)), so that the options apply to all code
+that it compiles.
+
+The arguments have no effect on code that is already compiled, in the system image or in the
+[package images](@ref pkgimages) of precompiled packages. To compile the code of all packages
+with them, also use the command line option `--pkgimages=no` and
+[`JULIA_OBJCACHE=0`](@ref JULIA_OBJCACHE). A package image that is created while this variable
+is set is only used by sessions with the same value.
 
 ### `JULIA_FALLBACK_REPL`
 

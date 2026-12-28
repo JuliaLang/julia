@@ -500,15 +500,28 @@ struct extext_collection {
     jl_array_t *records;
 };
 
+// Is the function that `m` extends new in this image? `m->module` does not tell for an
+// anonymous function that `deserialize` made: its methods keep the module that they were
+// written in, usually `Main`, and its type is in `Serialization.__deserialized_types__`.
+static int is_method_of_new_function(jl_method_t *m) JL_NOTSAFEPOINT
+{
+    if (jl_object_in_image((jl_value_t*)m))
+        return 0;
+    jl_typename_t *tn = jl_nth_argument_datatypename(m->sig, 1);
+    if (tn != NULL && tn == jl_kwcall_type->name)
+        tn = jl_nth_argument_datatypename(m->sig, 3);
+    return tn != NULL && !jl_object_in_image((jl_value_t*)tn);
+}
+
 // For every method:
-// - if the method is owned by a worklist module, add it to the list of things to be
-//   verified on reloading
+// - if the method is owned by a worklist module, or extends a function that is new in this
+//   image, add it to the list of things to be verified on reloading
 // - if the method is extext, record that it needs to be reinserted later in the method table
 static int jl_collect_methcache_from_mod(jl_typemap_entry_t *ml, void *closure) JL_CANSAFEPOINT
 {
     struct extext_collection *s = (struct extext_collection*)closure;
     jl_method_t *m = ml->func.method;
-    if (!jl_object_in_image((jl_value_t*)m->module)) {
+    if (!jl_object_in_image((jl_value_t*)m->module) || is_method_of_new_function(m)) {
         jl_array_ptr_1d_push(s->methods, (jl_value_t*)m); // extext
         jl_array_ptr_1d_push(s->records, jl_get_ext_backinterferences(m));
     }
@@ -575,20 +588,21 @@ static void write_mod_list(ios_t *s, jl_array_t *a)
 #define OPT_LEVEL 6
 #define DEBUG_LEVEL 1
 
-JL_DLLEXPORT uint8_t jl_cache_flags(void)
+JL_DLLEXPORT uint16_t jl_cache_flags(void)
 {
-    // OOICCDDP
-    uint8_t flags = 0;
+    // MOOICCDDP
+    uint16_t flags = 0;
     flags |= (jl_options.use_pkgimages & 1); // 0-bit
     flags |= (jl_options.debug_level & 3) << DEBUG_LEVEL; // 1-2 bit
     flags |= (jl_options.check_bounds & 3) << 3; // 3-4 bit
     flags |= (jl_options.can_inline & 1) << 5; // 5-bit
     flags |= (jl_options.opt_level & 3) << OPT_LEVEL; // 6-7 bit
+    flags |= (jl_options.fast_math == JL_OPTIONS_FAST_MATH_OFF) << 8; // 8-bit
     return flags;
 }
 
 
-JL_DLLEXPORT uint8_t jl_match_cache_flags(uint8_t requested_flags, uint8_t actual_flags)
+JL_DLLEXPORT uint8_t jl_match_cache_flags(uint16_t requested_flags, uint16_t actual_flags)
 {
     uint8_t supports_pkgimage = (requested_flags & 1);
     uint8_t is_pkgimage = (actual_flags & 1);
@@ -604,7 +618,7 @@ JL_DLLEXPORT uint8_t jl_match_cache_flags(uint8_t requested_flags, uint8_t actua
     }
 
     // 2. Check all flags, except opt level and debug level must be exact
-    uint8_t mask = (~(3u << OPT_LEVEL) & ~(3u << DEBUG_LEVEL)) & 0x7f;
+    uint16_t mask = (~(3u << OPT_LEVEL) & ~(3u << DEBUG_LEVEL)) & 0x1ff;
     if ((actual_flags & mask) != (requested_flags & mask))
         return 0;
     // 3. allow for higher optimization and debug level flags in cache to minimize required compile option combinations
@@ -612,7 +626,7 @@ JL_DLLEXPORT uint8_t jl_match_cache_flags(uint8_t requested_flags, uint8_t actua
            ((actual_flags >> DEBUG_LEVEL) & 3) >= ((requested_flags >> DEBUG_LEVEL) & 3);
 }
 
-JL_DLLEXPORT uint8_t jl_match_cache_flags_current(uint8_t flags)
+JL_DLLEXPORT uint8_t jl_match_cache_flags_current(uint16_t flags)
 {
     return jl_match_cache_flags(jl_cache_flags(), flags);
 }
@@ -628,7 +642,7 @@ static void jl_init_git_commit(void) JL_CANSAFEPOINT
 
 
 // "magic" string and version header of .ji file
-static const int JI_FORMAT_VERSION = 19;
+static const int JI_FORMAT_VERSION = 21;
 static const char JI_MAGIC[] = "\373jli\r\n\032\n"; // based on PNG signature
 static const uint16_t BOM = 0xFEFF; // byte-order marker
 

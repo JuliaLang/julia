@@ -26,6 +26,7 @@ for example, be used to examine the changes in staged files before a commit.
 function diff_tree(repo::GitRepo, tree::GitTree, pathspecs::AbstractString=""; cached::Bool=false)
     ensure_initialized()
     diff_ptr_ptr = Ref{Ptr{Cvoid}}(C_NULL)
+    check_repository(tree)
     if cached
         @check ccall((:git_diff_tree_to_index, libgit2), Cint,
                      (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{DiffOptionsStruct}),
@@ -35,7 +36,7 @@ function diff_tree(repo::GitRepo, tree::GitTree, pathspecs::AbstractString=""; c
                      (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{DiffOptionsStruct}),
                      diff_ptr_ptr, repo, tree, isempty(pathspecs) ? C_NULL : pathspecs)
     end
-    return GitDiff(diff_ptr_ptr[])
+    return GitDiff(repo, diff_ptr_ptr[])
 end
 
 """
@@ -51,10 +52,12 @@ to compare a commit on another branch with the current latest commit on `master`
 function diff_tree(repo::GitRepo, oldtree::GitTree, newtree::GitTree)
     ensure_initialized()
     diff_ptr_ptr = Ref{Ptr{Cvoid}}(C_NULL)
+    check_repository(oldtree)
+    check_repository(newtree)
     @check ccall((:git_diff_tree_to_tree, libgit2), Cint,
                   (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{DiffOptionsStruct}),
                    diff_ptr_ptr, repo, oldtree, newtree, C_NULL)
-    return GitDiff(diff_ptr_ptr[])
+    return GitDiff(repo, diff_ptr_ptr[])
 end
 
 """
@@ -124,9 +127,9 @@ function Base.getindex(diff::GitDiff, i::Integer)
     ensure_initialized()
     GC.@preserve diff begin # preserve `diff` object until return of `unsafe_load`
         delta_ptr = ccall((:git_diff_get_delta, libgit2),
-                          Ptr{DiffDelta},
+                          Ptr{DiffDelta{Nothing}},
                           (Ptr{Cvoid}, Csize_t), diff, i-1)
-        return unsafe_load(delta_ptr)
+        return with_owner(unsafe_load(delta_ptr), diff)
     end
 end
 
@@ -147,7 +150,7 @@ end
     GitDiff(content::AbstractString)
 
 Parse a diff from a buffer. The `content` should be in unified diff format.
-Returns a [`GitDiff`](@ref) object.
+Return a [`GitDiff`](@ref) object.
 
 This is equivalent to [`git_diff_from_buffer`](https://libgit2.org/libgit2/#HEAD/group/diff/git_diff_from_buffer).
 

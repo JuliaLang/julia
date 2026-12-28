@@ -195,14 +195,19 @@ static kern_return_t profiler_segv_handler(
 // Defined in arch/<arch>/macos_call_frame_unwind.S
 extern void jl_fake_signal_return(void);
 
-// Optimized version of `jl_call_in_state` that avoids saving most CPU registers.
-static void jl_noreturn_call_in_state(host_thread_state_t *state, void (*fptr)(void), uintptr_t arg0, uintptr_t arg1) JL_NOTSAFEPOINT
+static uintptr_t jl_get_sp_from_state(const host_thread_state_t *state) JL_NOTSAFEPOINT
 {
 #ifdef _CPU_X86_64_
-    uintptr_t sp = state->__rsp;
+    return state->__rsp;
 #elif defined(_CPU_AARCH64_)
-    uintptr_t sp = state->__sp;
+    return state->__sp;
 #endif
+}
+
+// Optimized version of `jl_call_in_state` that avoids saving most CPU registers.
+// `fptr` runs on the stack below `sp`.
+static void jl_noreturn_call_in_state(host_thread_state_t *state, uintptr_t sp, void (*fptr)(void), uintptr_t arg0, uintptr_t arg1) JL_NOTSAFEPOINT
+{
     sp = (sp - 256) & ~(uintptr_t)15; // redzone and re-alignment
     assert(sp % 16 == 0);
 #ifdef _CPU_X86_64_
@@ -243,7 +248,7 @@ static int jl_longjmp_in_state(host_thread_state_t *state, host_float_state_t *f
     if (!jl_simulate_longjmp(jmpbuf, (bt_context_t*)state, val)) {
         // for sanitizer builds, fallback to calling longjmp on the original stack
         // (this will fail for stack overflow, but that is hardly sanitizer-legal anyways)
-        jl_noreturn_call_in_state(state, (void (*)(void))longjmp, (uintptr_t)jmpbuf, val);
+        jl_noreturn_call_in_state(state, jl_get_sp_from_state(state), (void (*)(void))longjmp, (uintptr_t)jmpbuf, val);
         return 0;
     }
 #if defined(_CPU_AARCH64_)
@@ -303,15 +308,16 @@ int is_write_fault(host_exception_state_t exc_state) {
 
 static void jl_throw_in_state(jl_ptls_t ptls2, thread_port_t thread, host_thread_state_t *state, jl_value_t *exception)
 {
-    if (ptls2->safe_restore) {
-        jl_longjmp_in_thread(thread, state, *ptls2->safe_restore, 1);
+    jl_jmp_buf *saferestore = ptls2->safe_restore;
+    if (saferestore) {
+        ptls2->safe_restore = NULL; // see `segv_handler` in signals-unix.c
+        jl_longjmp_in_thread(thread, state, *saferestore, 1);
     }
     else {
         assert(exception);
         ptls2->bt_size =
             rec_backtrace_ctx(ptls2->bt_data, JL_MAX_BT_SIZE, (bt_context_t *)state,
                             NULL /*current_task?*/);
-        ptls2->sig_exception = exception;
         ptls2->io_wait = 0;
         jl_task_t *ct = jl_atomic_load_relaxed(&ptls2->current_task);
         // This redirect abandons every frame between the interrupted context
@@ -322,9 +328,23 @@ static void jl_throw_in_state(jl_ptls_t ptls2, thread_port_t thread, host_thread
         // published in an abandoned frame.
         jl_atomic_store_release(&ct->reset_ctx, NULL);
         jl_atomic_store_release(&ct->cancel_handler_ctx, NULL);
-        jl_handler_t *eh = ct->eh;
+        jl_handler_t *eh = jl_set_sig_exception(ptls2, ct, exception);
         if (eh != NULL) {
             asan_unpoison_task_stack(ct, &eh->eh_ctx);
+            if (!is_addr_on_sigstack(ptls2, (void*)jl_get_sp_from_state(state))) {
+                // Don't unwind into the interrupted code from there, see `jl_throw_in_ctx`
+#ifdef _CPU_X86_64_
+                state->__rip = 0;
+#elif defined(_CPU_AARCH64_)
+                state->__pc = 0;
+#endif
+                // Start in the middle of the signal stack. XNU doesn't look at the stack pointer to see if a
+                // thread is on this stack, but at a flag that it sets when it delivers a signal there. So it
+                // would put the frame of a signal with `SA_ONSTACK` at the top, even while this function runs.
+                size_t ssize = ptls2->signal_stack_size ? ptls2->signal_stack_size : sig_stack_size;
+                jl_noreturn_call_in_state(state, (uintptr_t)ptls2->signal_stack + ssize / 2, jl_throw_in_ctx_cb, 0, 0);
+                return;
+            }
             jl_longjmp_in_thread(thread, state, eh->eh_ctx, 1);
         }
         else {
@@ -400,6 +420,7 @@ static void segv_handler(int sig, siginfo_t *info, void *context) JL_CANSAFEPOIN
     assert(sig == SIGSEGV || sig == SIGBUS);
     jl_jmp_buf *saferestore = jl_get_safe_restore();
     if (saferestore) { // restarting jl_ or jl_unwind_stepn
+        jl_set_safe_restore(NULL); // see `segv_handler` in signals-unix.c
         jl_longjmp_in_state((host_thread_state_t*)jl_to_bt_context(context), jl_to_float_state(context), *saferestore, 1);
         return;
     }
@@ -763,7 +784,7 @@ static void jl_send_reset_signal(int16_t tid, int reset_code) JL_NOTSAFEPOINT
                 // once the redirect is committed, so that any failure
                 // resumes the thread exactly as it was, with the
                 // (unconsumed) region republished.
-                jl_noreturn_call_in_state(&state, (void (*)(void))longjmp,
+                jl_noreturn_call_in_state(&state, jl_get_sp_from_state(&state), (void (*)(void))longjmp,
                                           (uintptr_t)reset_ctx->mctx, reset_code);
                 if (thread_set_state(thread, MACH_THREAD_STATE,
                                      (thread_state_t)&state,
@@ -825,7 +846,7 @@ void jl_send_abandon_signal(int16_t tid) JL_NOTSAFEPOINT
         // cannot redirect; leave the request pending for a retry/withdraw
     }
     else if (jl_abandon_try_commit(ptls2)) {
-        jl_noreturn_call_in_state(&state, (void (*)(void))&jl_abandon_task_cb, 0, 0);
+        jl_noreturn_call_in_state(&state, jl_get_sp_from_state(&state), (void (*)(void))&jl_abandon_task_cb, 0, 0);
         if (thread_set_state(thread, MACH_THREAD_STATE, (thread_state_t)&state, count) != KERN_SUCCESS) {
             // Roll the commit back: nothing observable was published yet
             // (the task state is written by the callback).
@@ -839,13 +860,20 @@ void jl_send_abandon_signal(int16_t tid) JL_NOTSAFEPOINT
 
 static void jl_exit_thread0_cb(int signo) JL_CANSAFEPOINT
 {
-    jl_gc_enable_from_nonmutator(1);
+    int cleanup_done = jl_atomic_load_relaxed(&jl_exit_cleanup_done);
+    // C `exit` may have been interrupted, and may hold locks that the report needs
+    if (cleanup_done == 2)
+        jl_raise(signo);
+    if (!cleanup_done)
+        jl_gc_enable_from_nonmutator(1);
     jl_fprint_critical_error(ios_safe_stderr, signo, 0, NULL, jl_current_task);
-    jl_atexit_hook(128);
+    // `jl_raise` runs no destructors, so the other threads don't have to be stopped
+    if (!cleanup_done)
+        jl_exit_cleanup(128);
     jl_raise(signo);
 }
 
-void jl_exit_thread0_pending_cb(void) JL_CANSAFEPOINT
+void jl_exit_thread0_pending_cb(void) JL_NO_SAFEPOINT_ANALYSIS
 {
     // clear the request before the exit hooks can reenter the scheduler
     int signo = jl_atomic_exchange(&jl_exit_thread0_pending, 0);
@@ -859,16 +887,27 @@ static void jl_exit_thread0(int signo, jl_bt_element_t *bt_data, size_t bt_size)
     mach_port_t thread = pthread_mach_thread_np(ptls2->system_id);
 
     host_thread_state_t state;
-    if (!jl_thread_suspend_and_get_state2(0, &state)) {
-        // thread 0 is gone? just do the signal ourself
-        jl_raise(signo);
+    // another thread may be about to change the state for a reset or an abandonment
+    pthread_mutex_lock(&ctx_rewrite_lock);
+    while (1) {
+        if (!jl_thread_suspend_and_get_state2(0, &state)) {
+            // thread 0 is gone? just do the signal ourself
+            jl_raise(signo);
+        }
+        if (!jl_thread0_waits_for_gc(ptls2))
+            break;
+        jl_thread_resume(0);
+        uv_sleep(1);
     }
 
+    jl_exit_thread0_commit(ptls2);
     ptls2->bt_size = bt_size; // <= JL_MAX_BT_SIZE
     memcpy(ptls2->bt_data, bt_data, ptls2->bt_size * sizeof(bt_data[0]));
 
-    if (jl_atomic_load_relaxed(&ptls2->sleep_parked)) {
+    if (jl_atomic_load_relaxed(&ptls2->sleep_parked) ||
+        jl_atomic_load_relaxed(&ptls2->coverage_locked)) {
         jl_exit_thread0_wake(ptls2, signo);
+        pthread_mutex_unlock(&ctx_rewrite_lock);
         return;
     }
 
@@ -876,16 +915,16 @@ static void jl_exit_thread0(int signo, jl_bt_element_t *bt_data, size_t bt_size)
     kern_return_t ret = thread_abort(thread);
     HANDLE_MACH_ERROR("thread_abort", ret);
 
-    jl_noreturn_call_in_state(&state, (void (*)(void))&jl_exit_thread0_cb, signo, 0);
+    jl_noreturn_call_in_state(&state, jl_get_sp_from_state(&state), (void (*)(void))&jl_exit_thread0_cb, signo, 0);
     unsigned int count = MACH_THREAD_STATE_COUNT;
     ret = thread_set_state(thread, MACH_THREAD_STATE, (thread_state_t)&state, count);
     HANDLE_MACH_ERROR("thread_set_state", ret);
 
     jl_thread_resume(0);
+    pthread_mutex_unlock(&ctx_rewrite_lock);
 }
 
 static int profile_started = 0;
-mach_timespec_t timerprof;
 static pthread_t profiler_thread;
 clock_serv_t clk;
 static mach_port_t profile_port = 0;
@@ -1071,6 +1110,17 @@ void jl_profile_thread_mach(int tid)
     jl_thread_resume(tid);
 }
 
+// Set the alarm for one sample
+static void profile_arm_timer(void) JL_NOTSAFEPOINT
+{
+    uint64_t delay = profile_random_delay(nsecprof);
+    mach_timespec_t timerprof;
+    timerprof.tv_sec = delay / GIGA;
+    timerprof.tv_nsec = delay % GIGA;
+    kern_return_t ret = clock_alarm(clk, TIME_RELATIVE, timerprof, profile_port);
+    HANDLE_MACH_ERROR("clock_alarm", ret);
+}
+
 void *mach_profile_listener(void *arg)
 {
     (void)arg;
@@ -1103,8 +1153,7 @@ void *mach_profile_listener(void *arg)
         if (profile_running) {
             jl_check_profile_autostop();
             // Reset the alarm
-            kern_return_t ret = clock_alarm(clk, TIME_RELATIVE, timerprof, profile_port);
-            HANDLE_MACH_ERROR("clock_alarm", ret)
+            profile_arm_timer();
         }
     }
 }
@@ -1136,17 +1185,13 @@ JL_DLLEXPORT int jl_profile_start_timer(uint8_t all_tasks)
         profile_started = 1;
     }
 
-    timerprof.tv_sec = nsecprof/GIGA;
-    timerprof.tv_nsec = nsecprof%GIGA;
-
     // hold the lock so that `jl_profile_init` cannot free the buffer while we transition to running
     uv_mutex_lock(&bt_data_prof_lock);
     profile_running = 1;
     profile_all_tasks = all_tasks;
     uv_mutex_unlock(&bt_data_prof_lock);
     // ensure the alarm is running
-    ret = clock_alarm(clk, TIME_RELATIVE, timerprof, profile_port);
-    HANDLE_MACH_ERROR("clock_alarm", ret);
+    profile_arm_timer();
 
     return 0;
 }

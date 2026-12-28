@@ -123,23 +123,30 @@ private:
         ~LazyObjectInfo() JL_NOTSAFEPOINT = default;
     };
 
+    template<typename KeyT, typename ValT>
+    using rev_map = std::map<KeyT, ValT, std::greater<KeyT>>;
+
     struct SectionInfo {
         LazyObjectInfo *object;
         size_t SectionSize;
         uint64_t slide;
         uint64_t SectionIndex;
+        // names of the functions by address in the object, filled in on the first use
+        rev_map<uint64_t, llvm::StringRef> symbols;
         SectionInfo() = delete;
         ~SectionInfo() JL_NOTSAFEPOINT = default;
     };
-
-    template<typename KeyT, typename ValT>
-    using rev_map = std::map<KeyT, ValT, std::greater<KeyT>>;
 
     typedef rev_map<size_t, SectionInfo> objectmap_t;
     typedef rev_map<uint64_t, jl_object_file_entry_t> objfilemap_t;
 
     objectmap_t objectmap{};
-    rev_map<size_t, std::pair<size_t, jl_code_instance_t *>> cimap{};
+    struct CodeInstanceInfo {
+        size_t size;
+        jl_code_instance_t *ci;
+        jl_debuginfo_t *debuginfo; // of the code, if it is not that of `ci`
+    };
+    rev_map<size_t, CodeInstanceInfo> cimap{};
 
     Locked<llvm::DenseMap<uint64_t, image_info_t>> image_info{};
 
@@ -152,7 +159,7 @@ public:
 
     libc_frames_t libc_frames{};
 
-    jl_code_instance_t *lookupCodeInstance(size_t pointer) JL_NOTSAFEPOINT;
+    jl_code_instance_t *lookupCodeInstance(size_t pointer, jl_debuginfo_t **debuginfo = nullptr) JL_NOTSAFEPOINT;
     void registerJITObject(const llvm::object::ObjectFile &Object,
                            std::function<uint64_t(const llvm::StringRef &)> getLoadAddress,
                            const jl_linker_info_t &Info) JL_NOTSAFEPOINT;

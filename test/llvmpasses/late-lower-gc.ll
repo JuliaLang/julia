@@ -578,6 +578,33 @@ top:
   ret ptr addrspace(10) %aboxed
 }
 
+; `julia.objref_slot` is replaced by its argument before the roots are placed. So the object is
+; known to be in use as long as something is loaded from the result.
+define void @objref_slot(i64 %a) {
+top:
+; CHECK-LABEL: @objref_slot
+; CHECK: call ptr @julia.new_gc_frame(i32 1)
+; CHECK: load ptr addrspace(10), ptr addrspace(11) %data
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %aboxed = call ptr addrspace(10) @jl_box_int64(i64 signext %a)
+  %data = addrspacecast ptr addrspace(10) %aboxed to ptr addrspace(11)
+  %slot = call ptr addrspace(11) @julia.objref_slot.p11(ptr addrspace(11) %data)
+  call void @jl_safepoint()
+  %x = load ptr addrspace(10), ptr addrspace(11) %slot, align 8
+  call void @boxed_simple(ptr addrspace(10) %x, ptr addrspace(10) %x)
+  ret void
+}
+
+define ptr addrspace(10) @objref_slot_no_pgcstack(ptr addrspace(11) %data) {
+; CHECK-LABEL: @objref_slot_no_pgcstack
+; CHECK-NEXT: load ptr addrspace(10), ptr addrspace(11) %data
+  %slot = call ptr addrspace(11) @julia.objref_slot.p11(ptr addrspace(11) %data)
+  %x = load ptr addrspace(10), ptr addrspace(11) %slot, align 8
+  ret ptr addrspace(10) %x
+}
+
+declare ptr addrspace(11) @julia.objref_slot.p11(ptr addrspace(11))
+
 ; An object used only by an identity comparison must stay rooted across the
 ; safepoint, or its address can be reused by the next allocation (#65412).
 define i1 @root_icmp_use(i64 %a) {
@@ -593,6 +620,45 @@ top:
 ; CHECK: %cmp = icmp eq ptr addrspace(10) %x, %y
   %cmp = icmp eq ptr addrspace(10) %x, %y
   ret i1 %cmp
+}
+
+; The same for the expected object of a compare-and-swap. The new objects of a
+; compare-and-swap and of a swap have to stay alive to be stored.
+define i1 @root_cmpxchg_use(ptr addrspace(11) %field, i64 %a) {
+top:
+; CHECK-LABEL: @root_cmpxchg_use
+; CHECK: %gcframe = call ptr @julia.new_gc_frame(i32 2)
+  %pgcstack = call ptr @julia.get_pgcstack()
+; CHECK: %expected = call ptr addrspace(10) @jl_box_int64
+  %expected = call ptr addrspace(10) @jl_box_int64(i64 signext %a)
+; CHECK-NEXT: [[SLOT:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 {{[01]}})
+; CHECK-NEXT: store ptr addrspace(10) %expected, ptr [[SLOT]]
+; CHECK-NEXT: %new = call ptr addrspace(10) @jl_box_int64
+  %new = call ptr addrspace(10) @jl_box_int64(i64 signext %a)
+; CHECK-NEXT: [[SLOT:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 {{[01]}})
+; CHECK-NEXT: store ptr addrspace(10) %new, ptr [[SLOT]]
+; CHECK-NEXT: call void @jl_safepoint()
+  call void @jl_safepoint()
+; CHECK-NEXT: cmpxchg ptr addrspace(11) %field, ptr addrspace(10) %expected, ptr addrspace(10) %new
+  %pair = cmpxchg ptr addrspace(11) %field, ptr addrspace(10) %expected, ptr addrspace(10) %new seq_cst seq_cst
+  %success = extractvalue { ptr addrspace(10), i1 } %pair, 1
+  ret i1 %success
+}
+
+define void @root_atomicrmw_use(ptr addrspace(11) %field, i64 %a) {
+top:
+; CHECK-LABEL: @root_atomicrmw_use
+; CHECK: %gcframe = call ptr @julia.new_gc_frame(i32 1)
+  %pgcstack = call ptr @julia.get_pgcstack()
+; CHECK: %new = call ptr addrspace(10) @jl_box_int64
+  %new = call ptr addrspace(10) @jl_box_int64(i64 signext %a)
+; CHECK-NEXT: [[SLOT:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 0)
+; CHECK-NEXT: store ptr addrspace(10) %new, ptr [[SLOT]]
+; CHECK-NEXT: call void @jl_safepoint()
+  call void @jl_safepoint()
+; CHECK-NEXT: atomicrmw xchg ptr addrspace(11) %field, ptr addrspace(10) %new
+  %old = atomicrmw xchg ptr addrspace(11) %field, ptr addrspace(10) %new seq_cst
+  ret void
 }
 
 @const.a = private unnamed_addr constant i64 1
@@ -641,6 +707,44 @@ join:
   call void @jl_safepoint()
 ; CHECK: call void @derived_user(ptr addrspace(11) %sink)
   call void @derived_user(ptr addrspace(11) %sink)
+  ret void
+}
+
+; `%header` and `%latch` have no safepoint, and form a loop with two entries. `%a` is in the GC
+; frame on every path through them and isn't stored again. `%b` is only stored in `%left`, so
+; `%exit` has to store it for the path from `%top` through `%latch`.
+define void @blocks_without_safepoint(i1 %c1, i1 %c2) {
+top:
+; CHECK-LABEL: @blocks_without_safepoint
+; CHECK: %gcframe = call ptr @julia.new_gc_frame(i32 2)
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %a = call ptr addrspace(10) @jl_box_int64(i64 signext 1)
+; CHECK: [[GEPA:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 [[SLOTA:[0-9]+]])
+; CHECK-NEXT: store ptr addrspace(10) %a, ptr [[GEPA]]
+; CHECK-NEXT: %b = call ptr addrspace(10) @jl_box_int64
+  %b = call ptr addrspace(10) @jl_box_int64(i64 signext 2)
+  br i1 %c1, label %left, label %latch
+
+left:
+; CHECK: left:
+; CHECK-NEXT: [[GEPB1:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 [[SLOTB:[0-9]+]])
+; CHECK-NEXT: store ptr addrspace(10) %b, ptr [[GEPB1]]
+; CHECK-NEXT: call void @jl_safepoint()
+  call void @jl_safepoint()
+  br label %header
+
+header:
+  br i1 %c2, label %latch, label %exit
+
+latch:
+  br label %header
+
+exit:
+; CHECK: exit:
+; CHECK-NEXT: [[GEPB2:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 [[SLOTB]])
+; CHECK-NEXT: store ptr addrspace(10) %b, ptr [[GEPB2]]
+; CHECK-NEXT: call void @boxed_simple(ptr addrspace(10) %a, ptr addrspace(10) %b)
+  call void @boxed_simple(ptr addrspace(10) %a, ptr addrspace(10) %b)
   ret void
 }
 

@@ -133,6 +133,104 @@ end
 @test isempty(methods(OverlayDocs.devfun))
 @test docstrings_equal(@doc(ModuleMacroDoc.@m), doc"I am a macro")
 
+# issue #17784: the docstring of `(x::T)(args...)` belongs to `S` if `T` is `Type{S}`,
+# and to `f` if `T` is `typeof(f)`
+module CalleeTypeDocs
+using Base.Experimental: @MethodTable, @overlay
+abstract type A end
+struct S{T} <: A end
+struct R <: A end
+function f end
+module Inner
+    struct Q end
+    function g end
+end
+
+"S(::Int8)"
+(::Type{S})(x::Int8) = S{Int8}()
+"S(::Int16)"
+function (::Type{S{T}})(x::T)::S{T} where {T<:Int16} end
+"S(::Int32)"
+(::Core.Type{<:S})(x::Int32) = S{Int32}()
+"R(::Int8)"
+(::Type{R})(x::Int8) = R()
+"Q(::Int8)"
+(::Type{Inner.Q})(x::Int8) = Inner.Q()
+
+# type variables stand for their upper bound
+"A(::Int8)"
+(::Type{T})(x::Int8) where {T<:A} = T()
+"A(::Int16)"
+function (::Type{T})(x::Int16)::T where {B<:A, T<:B} end
+"A(::Int32)"
+(::Type{T})(x::Int32) where T<:B where B<:A = T()
+"A(::Int64)"
+(::Type{T})(x::Int64) where {R<:T<:A} = T()
+"A(::Int128)"
+(::(Type{T} where T<:A))(x::Int128) = R()
+
+"f(::S)"
+(::typeof(f))(x::S) = 1
+"g(::S)"
+(::typeof(Inner.g))(x::S) = 1
+"callable S"
+(s::S{T})(x::T) where {T} = 1
+
+macro constructor(T)
+    :(Base.@__doc__ (::Type{T})(x::UInt8) where {T<:$(esc(T))} = 1)
+end
+"S(::UInt8)"
+@constructor S
+
+@MethodTable mt
+"R(::Int16)"
+@overlay mt (::Type{R})(x::Int16) = R()
+"callable R"
+@overlay mt (r::R)(x::UInt8) = 1
+
+# signatures without a method definition
+"R(::Int32)"
+(::Type{R})(::Int32)
+"R(::Int64)"
+(::Type{T})(::Int64) where {T<:R}
+
+# These stay with `Type` and `typeof`, because there is no single name to use instead. The first two
+# must not define methods: these would be ambiguous with the constructors of other types if the type of
+# the argument is unknown, so in this process such calls would not be inlined, which other tests rely on.
+"all types"
+(::Type{T})(x::S{Int8}) where {T}
+"supertypes"
+(::Type{T})(x::S{Int16}) where {T>:R}
+"union"
+(::Type{T})(x::S{Int32}) where {T<:Union{R, S}} = 1
+"computed type"
+(::Type{typejoin(R, S)})(x::S{Int128}) = R()
+"computed function"
+(::typeof(f ∘ f))(x::S) = 1
+@eval begin
+    "interpolated type"
+    (::Type{$R})(x::S{Int64}) = R()
+    "interpolated function"
+    (::typeof($f))(x::R) = 1
+end
+end
+let M = CalleeTypeDocs, d = meta(M)
+    texts(m, name) = (md = d[Docs.Binding(m, name)]; [only(md.docs[sig].text) for sig in md.order])
+    @test texts(M, :S) == ["S(::Int8)", "S(::Int16)", "S(::Int32)", "callable S", "S(::UInt8)"]
+    @test texts(M, :R) == ["R(::Int8)", "R(::Int16)", "callable R", "R(::Int32)", "R(::Int64)"]
+    @test texts(M, :A) == ["A(::Int8)", "A(::Int16)", "A(::Int32)", "A(::Int64)", "A(::Int128)"]
+    @test texts(M, :f) == ["f(::S)"]
+    @test texts(M.Inner, :Q) == ["Q(::Int8)"]
+    @test texts(M.Inner, :g) == ["g(::S)"]
+    @test texts(Core, :Type) == ["all types", "supertypes", "union", "computed type", "interpolated type"]
+    @test texts(Core, :typeof) == ["computed function", "interpolated function"]
+    @test length(d) == 8
+end
+@test docstrings_equal(@doc(CalleeTypeDocs.R(::Int8)), doc"R(::Int8)")
+@test docstrings_equal(@doc((::Type{CalleeTypeDocs.R})(::Int8)), doc"R(::Int8)")
+@test docstrings_equal(Docs.doc(CalleeTypeDocs.R, Tuple{Int8}), doc"R(::Int8)")
+@test docstrings_equal(@doc(CalleeTypeDocs.A(::Int8)), doc"A(::Int8)")
+
 # issue #38819
 
 module NoDocStrings end
@@ -283,6 +381,13 @@ fnospecialize(@nospecialize(x::Number)) = 1
 "`fnospecialize` for arrays"
 fnospecialize(@nospecialize(x::AbstractArray)) = 2
 
+# arguments that destructure into nothing (issue #52956)
+"`fdestructure` for one argument"
+fdestructure(()) = 1
+
+"`fdestructure` for two arguments"
+fdestructure(x::Int, (;)) = 2
+
 end
 
 let md = meta(DocsTest)[@var(DocsTest)]
@@ -362,6 +467,12 @@ let fns = @var(DocsTest.fnospecialize)
     @test docstrings_equal(d, doc"`fnospecialize` for Numbers")
     d = md.docs[Tuple{AbstractArray}]
     @test docstrings_equal(d, doc"`fnospecialize` for arrays")
+end
+
+let md = meta(DocsTest)[@var(DocsTest.fdestructure)]
+    @test md.order == [Tuple{Any}, Tuple{Int,Any}]
+    @test docstrings_equal(md.docs[Tuple{Any}], doc"`fdestructure` for one argument")
+    @test docstrings_equal(md.docs[Tuple{Int,Any}], doc"`fdestructure` for two arguments")
 end
 
 @test docstrings_equal(@doc(DocsTest.TA), doc"TA")
@@ -513,6 +624,24 @@ end
 
 @test_throws ErrorException @doc("...", "error")
 @test_throws ErrorException @doc("...", @time 0)
+
+# Only names in a module can be documented (#25529)
+mutable struct NotAModule25529
+    x::Int
+end
+let msg(T) = "Could not find something to document: `x` is a property of an object of type `$T`, not a name in a module."
+    obj = NotAModule25529(0)
+    @test_throws msg(NotAModule25529) @doc("...", obj.x = 1)
+    @test_throws msg(DataType) @doc("...", NotAModule25529.x)
+end
+# or something for which a package defines `Docs.Binding`, like LazyModules.jl
+module ModuleBehindProxy
+    f() = 1
+end
+struct ModuleProxy end
+Docs.Binding(::ModuleProxy, name::Symbol) = Docs.Binding(ModuleBehindProxy, name)
+@doc "documented through a proxy" ModuleProxy().f
+@test docstrings_equal(@doc(ModuleBehindProxy.f), doc"documented through a proxy")
 
 # test that when no docs exist, they fallback to
 # the docs for the typeof(value)
@@ -694,6 +823,26 @@ let __source__ = LineNumberNode(0),
         result = Docs.docm(__source__, __module__, "...", each)
         @test Meta.isexpr(result, :call)
         @test result.args[1] === error
+    end
+end
+
+# The error for a macro call that cannot be documented shows the call and not its expansion,
+# and has a hint
+macro undocumentable(i)
+    expansions = (:(f(x) = 1; nothing), :(begin if true; f(x) = 1 end end), :(f(1)))
+    return esc(expansions[i])
+end
+for i in 1:3
+    ex = :(@undocumentable $i)
+    msg = """
+        cannot document the following expression:
+
+        $ex
+
+        '@undocumentable' not documentable. See 'Base.@__doc__' docs for details.
+        """
+    for documented in (ex, Expr(:block, ex), Expr(:escape, ex))
+        @test_throws ErrorException(msg) @eval @doc "..." $documented
     end
 end
 
@@ -1505,6 +1654,56 @@ end
 @test docstrings_equal(@doc(DocsTypevar.g(::Int)), doc"g int")
 @test docstrings_equal(@doc(DocsTypevar.g(::Vector{Int})), doc"g vec")
 
+# issue #51906: type parameters that are not a name
+module I51906
+struct S{K} end
+"symbol b" S{:b}(x) = 1
+"symbol c" S{:c}(x) = 1
+"Int" S{1}(x) = 1
+"UInt8" S{0x01}(x) = 1
+"tuple" S{(1,)}(x) = 1
+"type" S{Vector{Int}}(x) = 1
+"bound" S{<:Integer}(x) = 1
+@eval @doc "interpolated" S{$Float64}(x) = 1
+"two arguments" S{:b}(x, y) = 1
+# a type variable, escaped by a macro
+macro doc_only()
+    T = esc(:T)
+    return :(@doc "escaped" $(esc(:S)){$T}(x::Vector{$T}, y, z))
+end
+@doc_only
+end
+@test docstrings_equal(
+    @doc(I51906.S),
+    doc"""
+    symbol b
+
+    symbol c
+
+    Int
+
+    UInt8
+
+    tuple
+
+    type
+
+    bound
+
+    interpolated
+
+    two arguments
+
+    escaped
+    """
+)
+@test docstrings_equal(@doc(I51906.S{:b}(::Int, ::Int)), doc"two arguments")
+@test docstrings_equal(@doc(I51906.S{(1,)}(::Int, ::Int)), doc"two arguments")
+@test docstrings_equal(@doc(I51906.S{Int}(::Vector{Int}, ::Int, ::Int)), doc"escaped")
+@test docstrings_equal(@doc(Array{Float64, 1}(undef, 3)), @doc(Array))
+@test Docs.signature(:(S{T<:Real, 1}(x::T))) ==
+    :((Union{Tuple{T}, Tuple{var"1"}} where var"1"<:Any) where T<:Real)
+
 # issue #22105
 module I22105
     lineno = @__LINE__
@@ -1651,6 +1850,55 @@ Base.@ccallable c51586_long()::Int = 3
     @test isempty(undoc)
 end
 
+# The docstring of a definition that a macro returns without `esc` belongs to the module of the
+# macro if the name does
+module UnescapedDefinitionDocs
+    module A
+        macro define()
+            quote
+                "doc for @m"
+                macro m(x) x end
+                "doc for @n"
+                macro n end
+                "doc for f"
+                global f() = 1
+            end
+        end
+        # the pattern in the docstring of `@__doc__`
+        macro define_and_use()
+            Expr(:toplevel,
+                macroexpand(__module__, :(Base.@__doc__ macro k() 2 end); recursive=false),
+                :(@k))
+        end
+        macro define_escaped()
+            esc(quote
+                "doc for escaped @m"
+                macro m(x) x end
+            end)
+        end
+        macro alias end
+    end
+    A.@define
+    "doc for @k"
+    A.@define_and_use
+    A.@define_escaped
+    # not a new macro, but the docstring is for this name of it
+    const var"@alias2" = A.var"@alias"
+    "doc for @alias2"
+    macro alias2() end
+end
+let M = UnescapedDefinitionDocs, A = M.A
+    documented = Dict((b.mod, b.var) => join(only(values(md.docs)).text) for (b, md) in meta(M))
+    @test documented == Dict(
+        (A, Symbol("@m")) => "doc for @m",
+        (A, Symbol("@n")) => "doc for @n",
+        (A, :f) => "doc for f",
+        (A, Symbol("@k")) => "doc for @k",
+        (M, Symbol("@m")) => "doc for escaped @m",
+        (M, Symbol("@alias2")) => "doc for @alias2")
+    @test docstrings_equal(@doc(UnescapedDefinitionDocs.A.@m), doc"doc for @m")
+end
+
 # Docing the macroception macro
 macro docmacroception()
     Expr(:toplevel, macroexpand(__module__, :(@Base.__doc__ macro docmacrofoo() 1 end); recursive=false), :(@docmacrofoo))
@@ -1662,6 +1910,30 @@ This docmacroception has a docstring
 @docmacroception()
 
 @test Docs.hasdoc(@__MODULE__, :var"@docmacrofoo")
+
+# Docstrings on macro definitions with a qualified name, written with dots or as the
+# `GlobalRef` that hygienic macro expansion makes of the name
+module QualifiedMacroDoc
+    module A
+        macro m end
+        module B
+            macro n end
+        end
+    end
+    "doc for A.@m"
+    macro A.m(x) end
+    "doc for A.B.@n"
+    macro A.B.n(x) end
+
+    macro define_g()
+        :(Base.@__doc__ macro g(x) end)
+    end
+    "doc for @g"
+    @define_g
+end
+@test docstrings_equal(@doc(QualifiedMacroDoc.A.@m(x)), doc"doc for A.@m")
+@test docstrings_equal(@doc(QualifiedMacroDoc.A.B.@n(x)), doc"doc for A.B.@n")
+@test docstrings_equal(@doc(QualifiedMacroDoc.@g(x)), doc"doc for @g")
 
 # Test that @doc returns the value of the documented expression
 module DocReturnValue
@@ -1735,7 +2007,54 @@ module DocReturnValue
         h()
     end
     @test result11 isa Base.Docs.Binding
+    # Test that assignment to several names returns the RHS
+    result12 = begin
+        "docstring for m1 and m2"
+        const m1, m2 = 6, 7
+    end
+    @test result12 === (m1, m2) === (6, 7)
 end
+
+# A docstring on an assignment to several names documents all of them
+module MultipleAssignmentDocs
+macro consts(a, b)
+    :(const $(esc(a)), $(esc(b)) = 1, 2)
+end
+
+"const, $(c1 + c2)"
+const c1, c2 = 1, 2
+"plain"
+p1, p2 = 1, 2
+@doc "global" global g1, g2 = 1, 2
+"properties"
+const (; q1, q2::Int) = (q1 = 1, q2 = 2)
+"nested"
+n1, (n2::Int, _), n3... = 1, (2, 0), 3
+"single"
+s1, _ = 1, 0
+"macro"
+@consts m1 m2
+"declaration"
+global d1, d2
+end
+
+let docs = meta(MultipleAssignmentDocs)
+    documented = Dict(b.var => join(md.docs[Union{}].text) for (b, md) in docs)
+    @test documented == Dict(
+        :c1 => "const, 3", :c2 => "const, 3",
+        :p1 => "plain", :p2 => "plain",
+        :g1 => "global", :g2 => "global",
+        :q1 => "properties", :q2 => "properties",
+        :n1 => "nested", :n2 => "nested", :n3 => "nested",
+        :s1 => "single",
+        :m1 => "macro", :m2 => "macro",
+        :d1 => "declaration", :d2 => "declaration")
+    @test all(b -> b.mod === MultipleAssignmentDocs, keys(docs))
+end
+@test MultipleAssignmentDocs.c2 === MultipleAssignmentDocs.n2 === 2
+@test MultipleAssignmentDocs.n3 === (3,)
+@test_throws "Could not find something to document in `(_, _)`" @macroexpand @doc "..." _, _ = 1, 2
+@test_throws "Could not find something to document in `v[1]`" @macroexpand @doc "..." a, v[1] = 1, 2
 
 # https://github.com/JuliaLang/julia/issues/59949
 struct Foo59949{T} end

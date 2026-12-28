@@ -88,19 +88,28 @@ struct ErrorStruct
     class::Cint
 end
 
+# libgit2 can return codes and classes that are not in the enums above, such as the result of a
+# callback or an error of a library that it uses. These stay integers.
 struct GitError <: Exception
-    class::Class
-    code::Code
+    class::Union{Class, Cint}
+    code::Union{Code, Cint}
     msg::String
 end
 Base.show(io::IO, err::GitError) = print(io, "GitError(Code:$(err.code), Class:$(err.class), $(err.msg))")
+
+function enum_or_int(::Type{T}, x::Cint) where {T<:Enum}
+    for v in instances(T)
+        Cint(v) == x && return v
+    end
+    return x
+end
 
 function last_error()
     ensure_initialized()
     err = ccall((:git_error_last, libgit2), Ptr{ErrorStruct}, ())
     if err != C_NULL
         err_obj   = unsafe_load(err)
-        err_class = Class(err_obj.class)
+        err_class = enum_or_int(Class, err_obj.class)
         err_msg   = unsafe_string(err_obj.message)
     else
         err_class = Class(0)
@@ -109,10 +118,10 @@ function last_error()
     return (err_class, err_msg)
 end
 
-GitError(err_code::Integer) = GitError(Code(err_code))
-function GitError(err_code::Code)
+function GitError(err_code::Union{Code, Integer})
     err_class, err_msg = last_error()
-    return GitError(err_class, err_code, err_msg)
+    code = err_code isa Code ? err_code : enum_or_int(Code, Cint(err_code))
+    return GitError(err_class, code, err_msg)
 end
 
 end # Error module

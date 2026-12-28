@@ -3,6 +3,7 @@
 module SortingTests
 
 using Base.Order
+using LinearAlgebra: Diagonal
 using Random
 using Test
 
@@ -1106,6 +1107,45 @@ Base.similar(A::MyArray49392, ::Type{T}, dims::Dims{N}) where {T, N} = MyArray49
     @test all(sort!(y, dims=2) .== sort!(x,dims=2))
 end
 
+struct MyLinearArray49394{T, N} <: AbstractArray{T, N}
+    data::Array{T, N}
+end
+Base.size(A::MyLinearArray49394) = size(A.data)
+Base.IndexStyle(::Type{<:MyLinearArray49394}) = IndexLinear()
+Base.getindex(A::MyLinearArray49394, i::Int) = A.data[i]
+Base.setindex!(A::MyLinearArray49394, v, i::Int) = setindex!(A.data, v, i)
+Base.similar(A::MyLinearArray49394, ::Type{T}, dims::Dims{N}) where {T, N} = MyLinearArray49394(similar(A.data, T, dims))
+
+@testset "The type of sort(A; dims) does not depend on dims (#49394)" begin
+    sort_along(A, dims; kws...) = sort(A; dims, kws...)
+    for data in (rand(4, 40), rand(1:9, 3, 4, 35)),
+            wrap in (MyArray49392, MyLinearArray49394, x -> OffsetArray(MyArray49392(x), ntuple(-, ndims(x))))
+        A = wrap(copy(data))
+        for dims in 1:ndims(A)
+            B = @inferred sort_along(A, dims)
+            @test typeof(B) == typeof(A)
+            @test axes(B) == axes(A)
+            @test collect(B) == sort(data; dims)
+            @test collect(sort(A; dims, rev=true, scratch=eltype(A)[])) == sort(data; dims, rev=true)
+            @test collect(A) == data
+        end
+    end
+    @test sort(MyArray49392(fill(1)); dims=1) == fill(1)
+    for dims in 1:2
+        @test size(sort(MyArray49392(zeros(0, 40)); dims)) == (0, 40)
+    end
+    @test_throws ArgumentError sort(MyArray49392(zeros(0, 40)); dims=3)
+
+    # `permutedims` returns its argument for a `Diagonal`
+    D = Diagonal([1, 2, 3])
+    for dims in 1:2, rev in (false, true)
+        B = @inferred sort_along(D, dims; rev)
+        @test B isa Matrix{Int}
+        @test B == sort(Matrix(D); dims, rev)
+        @test D == Diagonal([1, 2, 3])
+    end
+end
+
 @testset "MissingOptimization fastpath for Perm ordering when lo:hi ≠ eachindex(v)" begin
     v = [rand() < .5 ? missing : rand() for _ in 1:100]
     ix = collect(1:100)
@@ -1378,6 +1418,39 @@ end
             v = collect(r)
             @test searchsortedfirst(r, x, Reverse) === searchsortedfirst(v, x, Reverse)
             @test searchsortedlast(r, x, Reverse) === searchsortedlast(v, x, Reverse)
+        end
+    end
+
+    @testset "integer ranges with a step of another type" begin
+        steprangelen(T, ref, step, len) = StepRangeLen{T,typeof(ref),typeof(step)}(ref, step, len)
+        for r in Any[
+                LinRange{Int}(1, 9, 5), LinRange{Int}(9, 1, 5), LinRange{Int}(3, 3, 4),
+                LinRange{UInt8}(0, 240, 5), LinRange{Bool}(false, true, 2), LinRange{BigInt}(-8, 8, 5),
+                steprangelen(Int, 1.0, 2.0, 5), steprangelen(Int, 1, -2f0, 5),
+                steprangelen(Int, 1//1, 2//1, 5), steprangelen(Int8, -100.0, 50.0, 5),
+            ]
+            v = collect(r)
+            rev = first(r) > last(r)
+            for x in Any[-7:10; Int8(50); Int8(60); UInt8(200); 4.5; -0.5; 0.5; 1000]
+                @test searchsortedfirst(r, x; rev) === searchsortedfirst(v, x; rev)
+                @test searchsortedlast(r, x; rev) === searchsortedlast(v, x; rev)
+                @test searchsorted(r, x; rev) === searchsorted(v, x; rev)
+                @test insorted(x, r; rev) === insorted(x, v; rev)
+            end
+        end
+        # exact even if the values or the step are not representable as a Float64
+        let r = LinRange{Int64}(0, Int64(2)^55, 9), x = Int64(2)^54 # x == r[5]
+            @test searchsorted(r, x - 1) === 5:4
+            @test searchsorted(r, x) === 5:5
+            @test searchsorted(r, x + 1) === 6:5
+        end
+        let q = 943392438581553, r = LinRange{Int64}(0, 480q, 481)
+            @test !isinteger(step(r))
+            @test searchsorted(r, 479q) === 480:480
+        end
+        let r = LinRange{UInt64}(0, typemax(UInt64), 2)
+            @test step(r) > typemax(UInt64)
+            @test searchsorted(r, 4) === 2:1
         end
     end
 end

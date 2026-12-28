@@ -16,6 +16,7 @@
 #include <malloc.h>
 #include <io.h>
 #include <fcntl.h>
+#include <winternl.h>
 #define fileno _fileno
 //#define lseek _lseek
 #else
@@ -320,14 +321,10 @@ static size_t _ios_read(ios_t *s, char *dest, size_t n, int all)
         s->fpos = -1;
         if (n > MOST_OF(s->maxsize)) {
             // doesn't fit comfortably in buffer; go direct
-            if (all) {
-                //result = _os_read_all(s->fd, dest, n, &got);
-                _os_read_all(s->fd, dest, n, &got);
-            }
-            else {
-                //result = _os_read(s->fd, dest, n, &got);
-                _os_read(s->fd, dest, n, &got);
-            }
+            if (all)
+                s->errcode = _os_read_all(s->fd, dest, n, &got);
+            else
+                s->errcode = _os_read(s->fd, dest, n, &got);
             tot += got;
             if (got == 0)
                 s->_eof = 1;
@@ -335,10 +332,7 @@ static size_t _ios_read(ios_t *s, char *dest, size_t n, int all)
         }
         else {
             // refill buffer
-            if (_os_read(s->fd, s->buf, (size_t)s->maxsize, &got)) {
-                s->_eof = 1;
-                return tot;
-            }
+            s->errcode = _os_read(s->fd, s->buf, (size_t)s->maxsize, &got);
             if (got == 0) {
                 s->_eof = 1;
                 return tot;
@@ -386,8 +380,8 @@ size_t ios_readprep(ios_t *s, size_t n)
     }
     size_t got;
     s->fpos = -1;
-    int result = _os_read(s->fd, s->buf+s->size, (size_t)(s->maxsize - s->size), &got);
-    if (result)
+    s->errcode = _os_read(s->fd, s->buf+s->size, (size_t)(s->maxsize - s->size), &got);
+    if (s->errcode)
         return space;
     s->size += got;
     return (size_t)(s->size - s->bpos);
@@ -428,8 +422,16 @@ size_t ios_write(ios_t *s, const char *data, size_t n)
     size_t space;
     size_t wrote = 0;
 
-    if (s->state == bst_rd) {
-        ios_seek(s, ios_pos(s));
+    if (s->state == bst_rd && ios_seek(s, ios_pos(s)) != 0) {
+        // This stream cannot seek (e.g. a serial port, terminal or socket), so
+        // what is left in the buffer could not be read again. Keep it for the
+        // next read, and do not use the buffer for writing until then.
+        if (s->bpos < s->size) {
+            s->fpos = -1;
+            _os_write_all(s->fd, data, n, &wrote);
+            return wrote;
+        }
+        s->bpos = s->size = 0;
     }
     s->state = bst_wr;
     space = (size_t)(s->maxsize - s->bpos);
@@ -604,19 +606,19 @@ int ios_trunc(ios_t *s, size_t size)
     }
     else {
         ios_flush(s);
-        if (s->state == bst_rd) {
-            int64_t p = ios_pos(s);
-            if (size < p + (s->size - s->bpos))
-                s->size -= (p + (s->size - s->bpos) - size);
-        }
 #if !defined(_OS_WINDOWS_)
-        if (ftruncate(s->fd, size) == 0)
+        if (ftruncate(s->fd, size) != 0)
 #else
-        if (_chsize_s(s->fd, size) == 0)
+        if (_chsize_s(s->fd, size) != 0)
 #endif
-            return 0;
+            return 1;
+        // The data that was read ahead and the EOF flag may not match the file anymore, so
+        // drop them. If the stream can't seek, keep the data, since it can't be read again.
+        int64_t pos = ios_pos(s);
+        if (pos != -1)
+            ios_seek(s, pos);
     }
-    return 1;
+    return 0;
 }
 
 int ios_eof(ios_t *s)
@@ -652,10 +654,22 @@ int ios_eof_blocking(ios_t *s)
         return (s->_eof ? 1 : 0);
     if (s->fd == -1)
         return 1;
+    if (s->errcode) // not reported yet; do not lose it by reading again
+        return 1;
 
     if (ios_readprep(s, 1) < 1)
         return 1;
     return 0;
+}
+
+int ios_readerror(ios_t *s)
+{
+    int err = s->errcode;
+    if (err) {
+        s->errcode = 0;
+        s->_eof = 0; // this was not the end of the file, so let the next read try again
+    }
+    return err;
 }
 
 int ios_flush(ios_t *s)
@@ -696,11 +710,31 @@ int ios_flush(ios_t *s)
 
     s->ndirty = 0;
 
-    if (err)
+    if (err) {
+        errno = err; // the `lseek` above overwrites it if the descriptor cannot seek
         return err;
+    }
     if (nw < ntowrite)
         return -1;
     return 0;
+}
+
+// Prepare for another user of the same descriptor, such as a child process that inherits it:
+// write out our data, move the file offset back over the data that we read ahead, and forget
+// the offset and whether it is at the end, since the other user can move it. If the descriptor
+// is not seekable, the data that was read ahead stays in the buffer.
+// Returns the same as ios_flush.
+int ios_sync_offset(ios_t *s)
+{
+    int err = ios_flush(s);
+    if (s->bm == bm_mem)
+        return err;
+    if (s->state == bst_rd && s->size > 0 &&
+        lseek(s->fd, (off_t)(s->bpos - s->size), SEEK_CUR) != (off_t)-1)
+        s->bpos = s->size = 0;
+    s->fpos = -1;
+    s->_eof = 0;
+    return err;
 }
 
 int ios_close(ios_t *s)
@@ -968,6 +1002,8 @@ static int open_cloexec(const char *path, int flags, mode_t mode)
 }
 #endif
 
+static ios_t *_ios_fd(ios_t *s, long fd, int isfile, int own);
+
 ios_t *ios_file(ios_t *s, const char *fname, int rd, int wr, int create, int trunc)
 {
     int flags;
@@ -1005,7 +1041,7 @@ ios_t *ios_file(ios_t *s, const char *fname, int rd, int wr, int create, int tru
     if (fd == -1)
         goto open_file_err;
 
-    s = ios_fd(s, fd, 1, 1);
+    s = _ios_fd(s, fd, 1, 1);
     s->fpos = 0;
     if (!rd)
         s->readable = 0;
@@ -1054,7 +1090,8 @@ ios_t *ios_static_buffer(ios_t *s, char *buf, size_t sz)
     return s;
 }
 
-ios_t *ios_fd(ios_t *s, long fd, int isfile, int own)
+// The stream is marked as readable and writable, whatever the descriptor allows.
+static ios_t *_ios_fd(ios_t *s, long fd, int isfile, int own)
 {
     _ios_init(s);
     s->fd = fd;
@@ -1066,6 +1103,31 @@ ios_t *ios_fd(ios_t *s, long fd, int isfile, int own)
         s->bm = bm_none;
     if (fd == STDOUT_FILENO)
         s->bm = bm_line;
+    return s;
+}
+
+// The stream is readable and writable if the descriptor is. If the system does not tell, for
+// example because the descriptor is not open, it is marked as both.
+ios_t *ios_fd(ios_t *s, long fd, int isfile, int own)
+{
+    if (_ios_fd(s, fd, isfile, own) == NULL)
+        return NULL;
+#if defined(_OS_WINDOWS_)
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    PUBLIC_OBJECT_BASIC_INFORMATION info;
+    if (h != INVALID_HANDLE_VALUE &&
+        NT_SUCCESS(NtQueryObject(h, ObjectBasicInformation, &info, sizeof(info), NULL))) {
+        s->readable = (info.GrantedAccess & FILE_READ_DATA) != 0;
+        s->writable = (info.GrantedAccess & (FILE_WRITE_DATA | FILE_APPEND_DATA)) != 0;
+    }
+#else
+    int flags = fcntl(fd, F_GETFL);
+    if (flags != -1) {
+        int mode = flags & O_ACCMODE;
+        s->readable = mode == O_RDONLY || mode == O_RDWR;
+        s->writable = mode == O_WRONLY || mode == O_RDWR;
+    }
+#endif
     return s;
 }
 
@@ -1086,21 +1148,23 @@ void ios_init_stdstreams(void)
     _setmode(STDERR_FILENO, _O_BINARY);
 #endif
 
+    // The access mode that these descriptors have now does not matter: another file can take
+    // their place later, for example by `redirect_stderr`.
     ios_stdin = (ios_t*)malloc_s(sizeof(ios_t));
-    ios_fd(ios_stdin, STDIN_FILENO, 0, 0);
+    _ios_fd(ios_stdin, STDIN_FILENO, 0, 0);
 
     ios_stdout = (ios_t*)malloc_s(sizeof(ios_t));
-    ios_fd(ios_stdout, STDOUT_FILENO, 0, 0);
+    _ios_fd(ios_stdout, STDOUT_FILENO, 0, 0);
     ios_stdout->bm = bm_line;
 
     ios_stderr = (ios_t*)malloc_s(sizeof(ios_t));
-    ios_fd(ios_stderr, STDERR_FILENO, 0, 0);
+    _ios_fd(ios_stderr, STDERR_FILENO, 0, 0);
     ios_stderr->bm = bm_none;
 
     // this 'safe' variant must use `bm_none` to avoid memory allocation
     // in an async-signal context
     ios_safe_stderr = (ios_t*)malloc_s(sizeof(ios_t));
-    ios_fd(ios_safe_stderr, STDERR_FILENO, 0, 0);
+    _ios_fd(ios_safe_stderr, STDERR_FILENO, 0, 0);
     ios_safe_stderr->bm = bm_none;
 }
 

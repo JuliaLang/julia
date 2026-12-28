@@ -233,6 +233,7 @@ void jl_init_thread_heap(struct _jl_tls_states_t *ptls) JL_NOTSAFEPOINT {
     // Call post_bind to maintain a list of active mutators and to reclaim the old mutator (which is no longer needed)
     mmtk_post_bind_mutator(&ptls->gc_tls.mmtk_mutator, mmtk_mutator);
     memset(&ptls->gc_tls_common.gc_num, 0, sizeof(ptls->gc_tls_common.gc_num));
+    jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.allocd, -(int64_t)gc_num.interval);
 }
 
 void jl_free_thread_gc_state(struct _jl_tls_states_t *ptls) {
@@ -313,11 +314,7 @@ JL_DLLEXPORT int jl_gc_enable(int on)
     ptls->disable_gc = (on == 0);
     if (on && !prev) {
         // disable -> enable
-        int now_enabled = mmtk_enable_collection();
-        if (now_enabled) {
-            gc_num.allocd += gc_num.deferred_alloc;
-            gc_num.deferred_alloc = 0;
-        }
+        mmtk_enable_collection();
     }
     else if (prev && !on) {
         // enable -> disable
@@ -384,13 +381,8 @@ static inline void malloc_maybe_collect(jl_ptls_t ptls, size_t sz)
 JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection) {
     jl_task_t *ct = jl_current_task;
     jl_ptls_t ptls = ct->ptls;
-    if (!mmtk_is_collection_enabled()) {
-        size_t localbytes = jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.allocd) + gc_num.interval;
-        jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.allocd, -(int64_t)gc_num.interval);
-        static_assert(sizeof(_Atomic(uint64_t)) == sizeof(gc_num.deferred_alloc), "");
-        jl_atomic_fetch_add_relaxed((_Atomic(uint64_t)*)&gc_num.deferred_alloc, localbytes);
+    if (!mmtk_is_collection_enabled())
         return;
-    }
     mmtk_handle_user_collection_request(ptls, collection & ~JL_GC_FORCE_FULL_SWEEP);
 }
 
@@ -442,21 +434,6 @@ JL_DLLEXPORT void jl_gc_mmtk_resume_the_world(void)
     gc_all_tls_states = NULL;
     jl_safepoint_end_gc();
     JL_PROBE_GC_END();
-}
-
-// By the time a mutator gets here, collection may have been disabled. If so, defer the
-// allocation instead of waiting on a GC that won't run -- same as `jl_gc_collect` does.
-// Returns whether the caller should skip waiting.
-JL_DLLEXPORT int jl_gc_mmtk_defer_alloc_if_disabled(void)
-{
-    if (mmtk_is_collection_enabled())
-        return 0;
-    jl_ptls_t ptls = jl_current_task->ptls;
-    size_t localbytes = jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.allocd) + gc_num.interval;
-    jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.allocd, -(int64_t)gc_num.interval);
-    static_assert(sizeof(_Atomic(uint64_t)) == sizeof(gc_num.deferred_alloc), "");
-    jl_atomic_fetch_add_relaxed((_Atomic(uint64_t)*)&gc_num.deferred_alloc, localbytes);
-    return 1;
 }
 
 // Called by `Collection::block_for_gc` right before it waits for the pause:
@@ -520,8 +497,10 @@ JL_DLLEXPORT int jl_gc_auto_full_collection_is_enabled(void)
 
 
 int64_t last_gc_total_bytes = 0;
-int64_t last_live_bytes = 0; // live_bytes at last collection
-int64_t live_bytes = 0;
+int64_t live_bytes = 0; // memory in use after the last collection
+// Size of the malloc'd buffers that the GC has to free, which MMTk does not see. Buffers that
+// were allocated since the last collection are only in the `alloc_acc` of their thread.
+static int64_t malloced_buffer_bytes = 0;
 
 // FIXME: The functions combine_thread_gc_counts and reset_thread_gc_counts
 // are currently nearly identical for mmtk and for stock. However, the stats
@@ -544,6 +523,7 @@ static void combine_thread_gc_counts(jl_gc_num_t *dest, int update_heap) JL_NOTS
             dest->bigalloc += jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.bigalloc);
             dest->freed += jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.free_acc);
             if (update_heap) {
+                malloced_buffer_bytes += jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.alloc_acc);
                 jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.alloc_acc, 0);
                 jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.free_acc, 0);
             }
@@ -560,13 +540,12 @@ void reset_thread_gc_counts(void) JL_NOTSAFEPOINT
     for (int i = 0; i < gc_n_threads; i++) {
         jl_ptls_t ptls = gc_all_tls_states[i];
         if (ptls != NULL) {
-            // don't reset `pool_live_bytes` here
+            // don't reset `pool_live_bytes` here, nor `alloc_acc`, which `combine_thread_gc_counts` takes
             jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.allocd, -(int64_t)gc_num.interval);
             jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.malloc, 0);
             jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.realloc, 0);
             jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.poolalloc, 0);
             jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.bigalloc, 0);
-            jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.alloc_acc, 0);
             jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.free_acc, 0);
         }
     }
@@ -600,11 +579,20 @@ JL_DLLEXPORT int64_t jl_gc_pool_live_bytes(void) {
     return 0;
 }
 
+// Count a malloc'd buffer that `jl_gc_free_memory` will free, by its usable size
+static void count_malloced_buffer(jl_ptls_t ptls, size_t sz) JL_NOTSAFEPOINT
+{
+    jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.alloc_acc,
+        jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.alloc_acc) + sz);
+}
+
+// The GC takes over a malloc'd buffer of this usable size
 void jl_gc_count_allocd(size_t sz) JL_NOTSAFEPOINT
 {
     jl_ptls_t ptls = jl_current_task->ptls;
     jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.allocd,
         jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.allocd) + sz);
+    count_malloced_buffer(ptls, sz);
 }
 
 void jl_gc_count_freed(size_t sz) JL_NOTSAFEPOINT
@@ -620,14 +608,13 @@ int64_t inc_live_bytes(int64_t inc) JL_NOTSAFEPOINT
 void jl_gc_reset_alloc_count(void) JL_NOTSAFEPOINT
 {
     combine_thread_gc_counts(&gc_num, 0);
-    inc_live_bytes(gc_num.deferred_alloc + gc_num.allocd);
+    inc_live_bytes(gc_num.allocd);
     gc_num.allocd = 0;
-    gc_num.deferred_alloc = 0;
     reset_thread_gc_counts();
 }
 
 JL_DLLEXPORT int64_t jl_gc_live_bytes(void) {
-    return last_live_bytes;
+    return live_bytes;
 }
 
 JL_DLLEXPORT void jl_gc_get_total_bytes(int64_t *bytes) JL_NOTSAFEPOINT
@@ -635,7 +622,7 @@ JL_DLLEXPORT void jl_gc_get_total_bytes(int64_t *bytes) JL_NOTSAFEPOINT
     jl_gc_num_t num = gc_num;
     combine_thread_gc_counts(&num, 0);
     // Sync this logic with `base/util.jl:GC_Diff`
-    *bytes = (num.total_allocd + num.deferred_alloc + num.allocd);
+    *bytes = (num.total_allocd + num.allocd);
 }
 
 // These are needed to collect MMTk statistics from a Julia program using ccall
@@ -732,6 +719,8 @@ JL_DLLEXPORT void jl_gc_scan_vm_specific_roots(RootsWorkClosure* closure)
     size_t tpinned_len = 0;
     add_node_to_tpinned_roots_buffer(closure, &tpinned_buf, &tpinned_len, jl_global_roots_list);
     add_node_to_tpinned_roots_buffer(closure, &tpinned_buf, &tpinned_len, jl_global_roots_keyset);
+    // so must types, whose addresses are in the headers of their instances
+    add_node_to_tpinned_roots_buffer(closure, &tpinned_buf, &tpinned_len, jl_typename_roots);
 
     // FIXME: transitively pinning for now, should be removed after we add moving Immix
     add_node_to_tpinned_roots_buffer(closure, &tpinned_buf, &tpinned_len, precompile_field_replace);
@@ -805,6 +794,7 @@ static void jl_gc_free_memory(jl_genericmemory_t *m, int isaligned) JL_NOTSAFEPO
     else
         free(d);
     gc_num.freed += freed_bytes;
+    malloced_buffer_bytes -= freed_bytes;
     gc_num.freecall++;
 }
 
@@ -1045,13 +1035,18 @@ JL_DLLEXPORT void* jl_gc_get_stackbase(int16_t tid) {
     return ptls2->stackbase;
 }
 
+// Called at the end of each pause, while the world is still stopped
 JL_DLLEXPORT void jl_gc_update_stats(uint64_t inc, size_t mmtk_live_bytes, bool is_nursery_gc) {
+    combine_thread_gc_counts(&gc_num, 1);
+    reset_thread_gc_counts();
     gc_num.total_time += inc;
     gc_num.pause += 1;
     gc_num.full_sweep += !(is_nursery_gc);
+    // Include what was deferred while the GC was disabled. The world is still stopped here.
+    gc_num.allocd += jl_atomic_exchange_relaxed((_Atomic(int64_t)*)&gc_num.deferred_alloc, 0);
     gc_num.total_allocd += gc_num.allocd;
     gc_num.allocd = 0;
-    live_bytes = mmtk_live_bytes;
+    live_bytes = mmtk_live_bytes + malloced_buffer_bytes;
 }
 
 #define jl_genericmemory_data_owner_field_addr(a) ((jl_value_t**)((jl_genericmemory_t*)(a) + 1))
@@ -1412,6 +1407,7 @@ JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz)
     jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.malloc,
         jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.malloc) + 1);
     jl_atomic_fetch_add_relaxed(&JULIA_MALLOC_BYTES, allocsz);
+    count_malloced_buffer(ptls, memory_block_usable_size(b, 1));
 #ifdef _OS_WINDOWS_
     SetLastError(last_error);
 #endif
@@ -1539,12 +1535,15 @@ int gc_is_collector_thread(int tid) JL_NOTSAFEPOINT
 
 void jl_gc_debug_fprint_status(ios_t *s) JL_NOTSAFEPOINT
 {
+    // Add the counts since the last collection, which are still per thread.
     // May not be accurate but should be helpful enough
-    uint64_t pool_count = gc_num.poolalloc;
-    uint64_t big_count = gc_num.bigalloc;
+    jl_gc_num_t num = gc_num;
+    combine_thread_gc_counts(&num, 0);
+    uint64_t pool_count = num.poolalloc;
+    uint64_t big_count = num.bigalloc;
     jl_safe_fprintf(s, "Allocations: %" PRIu64 " "
                     "(Pool: %" PRIu64 "; Big: %" PRIu64 "); GC: %d\n",
-                    pool_count + big_count, pool_count, big_count, gc_num.pause);
+                    pool_count + big_count, pool_count, big_count, num.pause);
 }
 
 void jl_print_gc_stats(JL_STREAM *s)

@@ -86,7 +86,8 @@ environment variable is unset, load `~/.julia/config/startup.jl`
 
 .TP
 --handle-signals={yes*|no}
-Enable or disable Julia's default signal handlers
+Enable or disable Julia's default signal handlers. Without them, Julia can
+use only one thread, so `no` also makes `--threads=1` the default
 
 .TP
 --sysimage-native-code={yes*|no}

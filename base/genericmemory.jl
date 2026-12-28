@@ -182,7 +182,8 @@ function unsetindex_atomic!(A::AtomicMemory, order::Symbol, i::Integer)
     return unsetindex_atomic!(A, order, to_index(i))
 end
 
-elsize(@nospecialize _::Type{A}) where {T,A<:GenericMemory{<:Any,T}} = aligned_sizeof(T) # XXX: probably supposed to be the stride?
+elsize(@nospecialize _::Type{A}) where {T,A<:GenericMemory{<:Any,T}} = aligned_sizeof(T)
+elsize(@nospecialize _::Type{A}) where {T,A<:AtomicMemory{T}} = datatype_layoutsize(A) # can include a lock and padding
 sizeof(a::GenericMemory) = Core.sizeof(a)
 
 # multi arg case will be overwritten later. This is needed for bootstrapping
@@ -398,18 +399,6 @@ function findall(pred::Fix2{typeof(in),<:Union{Memory{<:Real},Real}}, x::Memory{
     else
         return _findin(x, pred.x)
     end
-end
-
-# Copying subregions
-function indcopy(sz::Dims, I::GenericMemory)
-    n = length(I)
-    s = sz[n]
-    for i = n+1:length(sz)
-        s *= sz[i]
-    end
-    dst = eltype(I)[_findin(I[i], i < n ? (1:sz[i]) : (1:s)) for i = 1:n]
-    src = eltype(I)[I[i][_findin(I[i], i < n ? (1:sz[i]) : (1:s))] for i = 1:n]
-    dst, src
 end
 
 # get, set(once), modify, swap and replace at index, atomically

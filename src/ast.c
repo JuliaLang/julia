@@ -88,6 +88,13 @@ static value_t fl_defined_julia_global(fl_context_t *fl_ctx, value_t *args, uint
     return (bpart != NULL && jl_binding_kind(bpart) == PARTITION_KIND_GLOBAL) ? fl_ctx->T : fl_ctx->F;
 }
 
+static value_t fl_module_nospecialize(fl_context_t *fl_ctx, value_t *args, uint32_t nargs)
+{
+    // tells whether `@nospecialize` is in effect for methods defined in the current module
+    argcount(fl_ctx, "module-nospecialize?", nargs, 0);
+    return jl_ast_ctx(fl_ctx)->module->nospecialize ? fl_ctx->T : fl_ctx->F;
+}
+
 // Used to generate a unique suffix for a given symbol (e.g. variable or type name)
 // first argument contains a stack of method definitions seen so far by `closure-convert` in flisp.
 // if the top of the stack is non-NIL, we use it to augment the suffix so that it becomes
@@ -135,6 +142,7 @@ static jl_value_t *scm_to_julia_(fl_context_t *fl_ctx, value_t e, jl_module_t *m
 static const builtinspec_t julia_flisp_ast_ext[] = { // TODO: can we kill these safepoint?
     { "defined-julia-global", fl_defined_julia_global }, // NOLINT(julia-first-decl-annotations)
     { "current-julia-module-counter", fl_module_unique_name }, // NOLINT(julia-first-decl-annotations)
+    { "module-nospecialize?", fl_module_nospecialize },
     { NULL, NULL }
 };
 
@@ -283,6 +291,7 @@ void jl_init_common_symbols(void)
     jl_infer_sym = jl_symbol("infer");
     jl_max_methods_sym = jl_symbol("max_methods");
     jl_macrocall_sym = jl_symbol("macrocall");
+    jl_macroexpanded_sym = jl_symbol("macroexpanded");
     jl_escape_sym = jl_symbol("escape");
     jl_hygienicscope_sym = jl_symbol("hygienic-scope");
     jl_gc_preserve_begin_sym = jl_symbol("gc_preserve_begin");
@@ -975,7 +984,8 @@ static int need_esc_node(jl_value_t *e) JL_NOTSAFEPOINT
     return jl_isa_ast_node(e);
 }
 
-static jl_value_t *jl_invoke_julia_macro(jl_array_t *args, jl_module_t *inmodule, jl_module_t **ctx, jl_value_t **lineinfo, size_t world, int throw_load_error) JL_CANSAFEPOINT
+// `macroctx` is the scope of the call. `*ctx` is its module, and is changed to the module of the macro.
+static jl_value_t *jl_invoke_julia_macro(jl_array_t *args, jl_module_t *inmodule, struct macroctx_stack *macroctx, jl_module_t **ctx, jl_value_t **lineinfo, size_t world, int throw_load_error) JL_CANSAFEPOINT
 {
     jl_task_t *ct = jl_current_task;
     JL_TIMING(MACRO_INVOCATION, MACRO_INVOCATION);
@@ -1001,6 +1011,12 @@ static jl_value_t *jl_invoke_julia_macro(jl_array_t *args, jl_module_t *inmodule
         ct->world_age = world;
     jl_value_t *result;
     JL_TRY {
+        for (i = 3; i < nargs; i++) {
+            // for `(macroexpanded ex)`, the macro gets the expansion of `ex` in the scope of this call
+            jl_expr_t *arg = (jl_expr_t*)margs[i];
+            if (jl_is_expr(arg) && arg->head == jl_macroexpanded_sym && jl_expr_nargs(arg) == 1)
+                margs[i] = jl_expand_macros(jl_exprarg(arg, 0), inmodule, macroctx, 0, world, 0);
+        }
         margs[0] = jl_toplevel_eval(*ctx, margs[0]);
         jl_method_instance_t *mfunc = jl_apply_lookup(margs, nargs, ct->world_age);
         JL_GC_PROMISE_ROOTED(mfunc);
@@ -1072,7 +1088,7 @@ static jl_value_t *jl_expand_macros(jl_value_t *expr, jl_module_t *inmodule, str
         newctx.m = macroctx ? macroctx->m : inmodule;
         newctx.parent = macroctx;
         jl_value_t *lineinfo = NULL;
-        jl_value_t *result = jl_invoke_julia_macro(e->args, inmodule, &newctx.m, &lineinfo, world, throw_load_error);
+        jl_value_t *result = jl_invoke_julia_macro(e->args, inmodule, macroctx, &newctx.m, &lineinfo, world, throw_load_error);
         if (!need_esc_node(result))
             return result;
         jl_expr_t *wrap = NULL;

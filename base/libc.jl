@@ -79,8 +79,18 @@ if Sys.iswindows()
         windowserror("dup failed", status == 0)
         return new_handle[]
     end
+    function dup_rawfd(src::WindowsRawSocket)
+        handle = dup(src)
+        fd = ccall(:_open_osfhandle, RawFD, (WindowsRawSocket, Int32), handle, 0)
+        if fd == RawFD(-1)
+            err = errno()
+            ccall(:CloseHandle, stdcall, Cint, (WindowsRawSocket,), handle)
+            systemerror("_open_osfhandle", err)
+        end
+        return fd # owns `handle`
+    end
     function dup(src::WindowsRawSocket, target::RawFD)
-        fd = ccall(:_open_osfhandle, RawFD, (WindowsRawSocket, Int32), dup(src), 0)
+        fd = dup_rawfd(src)
         dup(fd, target)
         ccall(:_close, Int32, (RawFD,), fd)
         nothing
@@ -89,6 +99,10 @@ if Sys.iswindows()
 else
     _get_osfhandle(fd::RawFD) = fd
 end
+
+# Duplicate the result of `fd(io)` as a file descriptor for the C library. On Windows,
+# `fd` returns a `HANDLE` for some types.
+dup_rawfd(fd) = dup(RawFD(fd))
 
 ## FILE (not auto-finalized) ##
 
@@ -134,9 +148,19 @@ function FILE(fd::RawFD, mode)
 end
 
 function FILE(s::IO)
-    f = FILE(dup(RawFD(fd(s))),modestr(s))
-    seek(f, position(s))
-    f
+    newfd = dup_rawfd(fd(s))
+    f = nothing
+    try
+        f = FILE(newfd, modestr(s))
+        return seek(f, position(s))
+    catch
+        if f === nothing
+            ccall((@static Sys.iswindows() ? :_close : :close), Cint, (RawFD,), newfd)
+        else
+            ccall(:fclose, Cint, (Ptr{Cvoid},), f.ptr) # also closes `newfd`
+        end
+        rethrow()
+    end
 end
 
 Base.unsafe_convert(T::Union{Type{Ptr{Cvoid}},Type{Ptr{FILE}}}, f::FILE) = convert(T, f.ptr)
@@ -155,33 +179,48 @@ Base.position(h::FILE) = ccall(:ftell, Clong, (Ptr{Cvoid},), h.ptr)
 """
     flush_cstdio()
 
-Flushes the C `stdout` and `stderr` streams (which may have been written to by external C code).
+Flush the C `stdout` and `stderr` streams (which may have been written to by external C code).
 """
 flush_cstdio() = ccall(:jl_flush_cstdio, Cvoid, ())
 
 ## time-related functions ##
 
-# TODO: check for usleep errors?
+# Block the thread for `ns` nanoseconds. A signal can end this early.
 if Sys.isunix()
-    systemsleep(s::Real) = ccall(:usleep, Int32, (UInt32,), round(UInt32, s*1e6))
+    _systemsleep(ns::UInt64) = ccall(:usleep, Int32, (UInt32,), cld(ns, 1_000))
 elseif Sys.iswindows()
-    function systemsleep(s::Real)
-        ccall(:Sleep, stdcall, Cvoid, (UInt32,), round(UInt32, s * 1e3))
-        return Int32(0)
-    end
+    _systemsleep(ns::UInt64) = ccall(:Sleep, stdcall, Cvoid, (UInt32,), cld(ns, 1_000_000))
 else
     error("systemsleep undefined for this OS")
 end
+
 """
     systemsleep(s::Real)
 
-Suspends execution for `s` seconds.
+Suspend execution for `s` seconds.
 This function does not yield to Julia's scheduler and therefore blocks
 the Julia thread that it is running on for the duration of the sleep time.
 
+A cancellation of the scoped token (see [`Base.CANCEL_TOKEN`](@ref)), for example by `^C`,
+ends the sleep within about 0.1 seconds by throwing a [`Base.CancellationRequest`](@ref).
+
 See also [`sleep`](@ref).
 """
-systemsleep
+function systemsleep(s::Real)
+    ns = round(UInt64, s * 1e9)
+    start = time_ns()
+    elapsed = UInt64(0)
+    while true
+        # A cancellation does not end a foreign call, so look for one every 0.1 seconds.
+        # `^C` also needs the safepoint: it is delivered only after a garbage collection that
+        # has started, which waits for this thread.
+        GC.safepoint()
+        Base.checkcancel(Base.default_cancel_source())
+        _systemsleep(min(ns - elapsed, UInt64(100_000_000)))
+        elapsed = time_ns() - start
+        elapsed < ns || return Int32(0)
+    end
+end
 
 struct TimeVal
    sec::Int64

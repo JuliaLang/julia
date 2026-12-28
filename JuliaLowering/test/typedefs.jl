@@ -579,6 +579,32 @@ struct S_new_kwargs1
 end
 S_new_kwargs1(1,2).x
 """; edition=JL_OLD_EDITION) == 1
+# ...as long as there are none
+@test_throws MethodError test_mod.S_new_kwargs1(1, 2; z=3)
+@test jl_eval(test_mod, """
+mutable struct S_new_kwargs2
+    x::Int
+    y
+    S_new_kwargs2(x;) = new(x;)
+    S_new_kwargs2(x, y; kwargs...) = new(x, y; kwargs...)
+    S_new_kwargs2(::Nothing; kwargs...) = new(0; kwargs...)
+end
+S_new_kwargs2(1.0, 2).x
+"""; edition=JL_OLD_EDITION) === 1
+@test_throws MethodError test_mod.S_new_kwargs2(1, 2; z=3)
+@test_throws MethodError test_mod.S_new_kwargs2(nothing; z=3)
+@test !isdefined(test_mod.S_new_kwargs2(1), :y)
+@test !isdefined(test_mod.S_new_kwargs2(nothing), :y)
+@testset "$call" for call in ("new(; x=1)", "new(; x)", "new(x; y)", "new{}(x; y=1)",
+                              "new(x, y; kwargs..., z=1)", "new(args...; z=1)")
+    @test_throws "`new` does not accept keyword arguments" jl_eval(test_mod, """
+    mutable struct S_new_kwargs3
+        x
+        y
+        S_new_kwargs3(x, y, args...; kwargs...) = $call
+    end
+    """; edition=JL_OLD_EDITION)
+end
 
 # new() with splats and untyped fields
 @test JuliaLowering.include_string(test_mod, """
@@ -607,6 +633,34 @@ end
 inner_fld_isdefined() = isdefined(S14477().fld, :fld)
 (isdefined(S14477(), :fld), inner_fld_isdefined())
 """) == (true, false)
+
+# Quoted code that looks like a call to `new` is left alone
+@testset "quoted `new`" for edition in (JL_OLD_EDITION, JL_NEW_EDITION)
+    m = @newmod()
+    jl_eval(m, """
+    mutable struct S_quoted_new{T}
+        x::T
+        y
+        S_quoted_new{T}(x) where {T} = new(x, :(new(1)))
+        global quoted_new() = [:(new()), :(new{Int,Int}(1)), :(new(1, 2, 3)), :(new(x=1))]
+    end
+    """; edition)
+    @test m.S_quoted_new{Int}(0).y == :(new(1))
+    @test m.quoted_new() == [:(new()), :(new{Int,Int}(1)), :(new(1, 2, 3)), :(new(x=1))]
+    # `new()` in the quoted code does not leave fields uninitialized
+    @test Base.unwrap_unionall(m.S_quoted_new).name.n_uninitialized == 0
+
+    # The same for quoted constructor definitions, here as a `SyntaxTree`
+    ex = jl_eval(@newmod(), """
+    struct S
+        x
+        S(x) = new(x)
+        global quoted_ctor = JuliaLowering.@syntaxinert(function S(x) new(x) end)
+    end
+    quoted_ctor
+    """; edition)
+    @test JuliaLowering.est_to_expr(ex[1]) == :(S(x))
+end
 
 # Test cases from
 # https://github.com/JuliaLang/julia/issues/36104
@@ -1075,6 +1129,32 @@ end
         f(N(UInt(1)))
     end
     """; edition) == -1
+end
+
+@testset "the supertype only sees a placeholder for the type" for eval_ in (jl_eval, fl_eval)
+    m = @newmod()
+    eval_(m, "const seen = []; see(T) = (push!(seen, T); Any)")
+    eval_(m, "abstract type A <: see(A) end")
+    eval_(m, "primitive type P <: see(P) 8 end")
+    eval_(m, "struct S <: see(S) end")
+    @test length(m.seen) == 3
+    @test all(T -> T isa TypeVar, m.seen)
+
+    # also if a closure captures it
+    eval_(m, "abstract type AC <: (() -> Ref{AC})() end")
+    @test supertype(m.AC) === Ref{m.AC}
+    eval_(m, "primitive type PC <: (() -> Ref{PC})() 8 end")
+    @test supertype(m.PC) === Ref{m.PC}
+    eval_(m, "struct SC <: (() -> Ref{SC})() end")
+    @test supertype(m.SC) === Ref{m.SC}
+
+    # or in a definition that a macro returns without `esc`
+    Core.eval(m, :(macro self(); :(abstract type AM <: Ref{AM} end); end))
+    eval_(m, :(@self))
+    @test supertype(m.AM) === Ref{m.AM}
+
+    # nor can the size of a primitive type depend on the type
+    @test_throws UndefVarError(:PS, :local) eval_(m, "primitive type PS 8 * sizeof(PS) end")
 end
 
 @testset "(AI) type def in local scope: name conflicts" for edition in (JL_OLD_EDITION, JL_NEW_EDITION)

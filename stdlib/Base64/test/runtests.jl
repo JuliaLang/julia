@@ -170,6 +170,8 @@ end
         @test String(take!(io)) == base64encode(reduce(vcat, chunks))
     end
     @test base64encode(show, 0.1f0; context=:compact => true) == base64encode("0.1")
+    @test base64encode(show, (0.1f0, 0x0f); context=(:compact => true, :hexunsigned => false)) ==
+        base64encode("(0.1, UInt8(15))")
 end
 
 struct PNG end
@@ -181,6 +183,8 @@ Base.show(io::IO, ::MIME"image/png", ::PNG) = print(io, "PNG")
     @test stringmime("text/plain", "string") == "\"string\""
     @test stringmime("image/png", UInt8[2,3,4,7]) == "AgMEBw=="
     @test stringmime("text/plain", 3.141592653589793, context = :compact => true) == "3.14159"
+    @test stringmime("text/plain", (3.141592653589793, 0x0f), context = (:compact => true, :hexunsigned => false)) ==
+        "(3.14159, UInt8(15))"
     @test stringmime("image/png", PNG()) == stringmime(MIME("image/png"), PNG()) == "UE5H"
 end
 

@@ -262,11 +262,11 @@ end
 ## symbol & expression hashing ##
 if UInt === UInt64
     # conservatively hash using == equality of all of the data, even though == often uses === internally
-    hash(x::QuoteNode, h::UInt) = hash(x.value, h ⊻ 0x2c97bf8b3de87020)
+    hash(x::QuoteNode, h::UInt) = hash(x.value, h +% 0x2c97bf8b3de87020)
     hash(x::PhiNode, h::UInt) = hash(x.edges, hash(x.values, h ⊻ 0x2c97bf8b3de87020))
     hash(x::PhiCNode, h::UInt) = hash(x.values, h ⊻ 0x2c97bf8b3de87020)
 else
-    hash(x::QuoteNode, h::UInt) = hash(x.value, h ⊻ 0x469d72af)
+    hash(x::QuoteNode, h::UInt) = hash(x.value, h +% 0x469d72af)
     hash(x::PhiNode, h::UInt) = hash(x.edges, hash(x.values, h ⊻ 0x469d72af))
     hash(x::PhiCNode, h::UInt) = hash(x.values, h ⊻ 0x469d72af)
 end
@@ -293,7 +293,11 @@ function hash(x::DebugInfo, h::UInt)
     return h
 end
 
+# A `Symbol` stores its hash, so the one-argument method returns that without mixing it with
+# `HASH_SEED`. The two-argument method must agree with it when `h` is `HASH_SEED`, because a type
+# that wraps a `Symbol` and is `isequal` to it, like `WeakRef`, only calls the two-argument method.
 hash(x::Symbol) = objectid(x)
+hash(x::Symbol, h::UInt) = h === HASH_SEED ? hash(x) : hash(objectid(x), h)
 
 const hashgr_seed = 0xe19bede84d316c06 % UInt
 const hashps_seed = 0xee5c84c1439961a8 % UInt

@@ -54,11 +54,8 @@ function dst_separate_dotop(ctx, st::SyntaxTree)
         dotop_s = syntax_name(st)
         !is_dotted_operator(dotop_s) && return est_to_dst(ctx, st)
         op_s = dotop_s[nextind(dotop_s,1):end]
-        op_leaf = newleaf(st, :identifier, op_s)
+        op_leaf = @mknode(st; value=op_s) # keeps `mod`, for GlobalRef
         return @ast _ st [:. op_leaf]
-    elseif k === :value && st.value isa GlobalRef &&
-        is_dotted_operator(string(st.value.name))
-        @jl_assert false (st, "TODO: handle dotted globalref")
     else
         return est_to_dst(ctx, st)
     end
@@ -70,6 +67,9 @@ function dst_eq_to_in(ctx, st::SyntaxTree)
             @ast _ st [:filter est_to_dst(ctx, cond)
                        [:iteration map_dst_eq_to_in(ctx, is)...]]
         [:(=) l r] ->
+            @ast _ st [:in est_to_dst(ctx, l) est_to_dst(ctx, r)]
+        # `l in r` or `l ∈ r`; see `vst1_iter`
+        [:call _ l r] ->
             @ast _ st [:in est_to_dst(ctx, l) est_to_dst(ctx, r)]
     end
 end
@@ -182,8 +182,11 @@ end
 split_generated(st::SyntaxTree, gen_part) = @stm st begin
     (_, when=is_leaf(st)||is_quoted(st)) -> st
     [:if [:generated] gen nongen] -> if gen_part
-        @ast(_, st, [:syntaxunquote
-            is_flisp_compat(st) ? gen : [:call generated_assert_syntax::value gen]])
+        gen2 = is_flisp_compat(st) ?
+            @ast(_, st, [:call generated_expr_to_syntax::value
+                gen first_linenode(st)::value]) :
+            @ast(_, st, [:call generated_assert_syntax::value gen])
+        @ast _ st [:syntaxunquote gen2]
     else
         nongen
     end
@@ -315,24 +318,47 @@ function apply_32026_hack(st, orig)
     _apply_32026_hack(st, orig.context)
 end
 
+# Find the `@[no]specialize x` forms that apply to the arguments of a function
+# with the body `st`, at any depth, but not in functions inside of it.  Returns a
+# map from argument name to `:specialize` or `:nospecialize`, or nothing.
+collect_arg_meta(st, argmeta=nothing) = @stm st begin
+    (_, when=is_leaf(st)) -> argmeta
+    ([:meta s ids...],
+     when=est_syntax_name(s, "") in ("specialize", "nospecialize")) -> let
+        # `@[no]specialize` without arguments overrides any earlier one
+        isempty(ids) && return nothing
+        isnothing(argmeta) && (argmeta = Dict{String, Symbol}())
+        for id in ids
+            head(id) === :identifier &&
+                (argmeta[syntax_name(id)] = Symbol(syntax_name(s)))
+        end
+        argmeta
+    end
+    (_, when=is_quoted(st)) -> argmeta
+    (_, when=head(st) in (:function, :->, :generator, :lambda)) -> argmeta
+    ([:(=) call _], when=is_eventually_call(call)) -> argmeta
+    [:if [:generated] _ nongen] -> collect_arg_meta(nongen, argmeta)
+    _ -> let
+        for c in children(st)
+            argmeta = collect_arg_meta(c, argmeta)
+        end
+        argmeta
+    end
+end
+
+# Method metas are only collected from the top level of the body, so that they
+# can be copied to the methods for optional and keyword arguments.  Others apply
+# to the method they are in.
 function collect_body_meta(st)
-    argmeta = nothing
     mmetas = nothing
     for c in children(st)
         head(c) === :meta || continue
         spec = numchildren(c) >= 1 && head(c[1]) === :identifier ?
             syntax_name(c[1]) : ""
         if spec in ("specialize", "nospecialize")
-            meta = Symbol(spec)
             if numchildren(c) == 1
                 isnothing(mmetas) && (mmetas = SyntaxList())
                 push!(mmetas, @mknode(c[1]; head=:symbol))
-                argmeta = nothing # overrides any earlier `@[no]specialize x`
-            else
-                isnothing(argmeta) && (argmeta = Dict{String, Symbol}())
-                for id in c[2:end]
-                    head(id) === :identifier && (argmeta[syntax_name(id)] = meta)
-                end
             end
         else
             for m in children(c)
@@ -348,7 +374,7 @@ function collect_body_meta(st)
             end
         end
     end
-    argmeta, mmetas
+    collect_arg_meta(st), mmetas
 end
 
 # Absorb `meta` nodes from arguments and the function body into syntax `.meta`
@@ -426,15 +452,16 @@ function est_to_dst(ctx::SyntaxCompatContext, st::SyntaxTree)
         [:inert _] -> st
         [:module _...] -> st
         [:toplevel _...] -> st
-        [:for [:(=) _ _] body] ->
-            @ast _ st [:for [:iteration(st[1]) dst_eq_to_in(ctx, st[1])] rec(ctx, body)]
         [:for [:block iters...] body] ->
             @ast _ st [:for
                 [:iteration(st[1]) map_dst_eq_to_in(ctx, iters)...]
                 rec(ctx, body)
             ]
+        [:for iter body] ->
+            @ast _ st [:for [:iteration(iter) dst_eq_to_in(ctx, iter)] rec(ctx, body)]
         (_, when=(k = head(st); k === :tuple || k === :vect || k === :braces)) ->
-            @ast _ st [k dst_sink_parameters(ctx, children(st))...]
+            # keep the `meta` that `apply_arg_meta` puts on a destructured argument
+            @mknode(st; children=dst_sink_parameters(ctx, children(st)))
         (_, when=(k = head(st); k === :curly || k === :ref)) ->
             @ast _ st [k dst_separate_dotop(ctx, st[1])
                        dst_sink_parameters(ctx, children(st)[2:end])...]
@@ -578,11 +605,6 @@ function est_to_dst(ctx::SyntaxCompatContext, st::SyntaxTree)
             end
             @mknode(st; children=out_cs)
         end
-        # flisp macro expansion treated const as local, so names got mangled
-        # throughout the thunk.  JL uses locals for this, so strip const.
-        ([:const [:(=) l r]], when=ctx.toplevel && is_flisp_compat(l) &&
-            !is_base_layer(l.context)) ->
-            @ast _ st [:(=) rec(l) rec(r)]
         (_, when=(s = opeq_op(st); s !== nothing)) -> let
              (op_s, out_k) = s[1] === '.' ?
                  (s[nextind(s,1):end], :var".op=") :
@@ -597,8 +619,13 @@ function est_to_dst(ctx::SyntaxCompatContext, st::SyntaxTree)
          when=(meta=est_syntax_name(s, "");
                !ctx.toplevel && numchildren(st) > 1 &&
                meta in ("nospecialize", "specialize"))) ->
-             # Should be handled in the function case
-             newleaf(st, :nothing)
+             # Arguments should be marked in the function case.  Scope analysis
+             # checks that the names here are arguments.
+             @ast _ st [:block
+                 (@ast(_, v, [:assert meta::symbol v])
+                  for v in vs if head(v) === :identifier)...
+                 (::nothing)
+             ]
         ([:meta s gen], when=est_syntax_name(s, "") === "generated") ->
             @ast _ st [:meta @mknode(s; head=:symbol) rec(ctx, gen)]
         [:meta syms...] ->

@@ -114,6 +114,12 @@ let
 end
 """) == (a=1, b=2, c=3)
 
+# computed names must be Symbols
+@test_throws(TypeError(Symbol("keyword argument name"), "", Symbol, "a"),
+             jl_eval(test_mod, "kwtest(; \"a\" => 1)"))
+@test_throws(TypeError(Symbol("named tuple field name"), "", Symbol, "a"),
+             jl_eval(test_mod, "(; \"a\" => 1)"))
+
 # positional and kwargs should always be evaluated left-to-right
 @test jl_eval(test_mod, """
 let
@@ -239,6 +245,52 @@ let f = function foo(y::X1{<:T})::X1{<:T} where T
     f(X1{Int}())
 end
 """) == test_mod.X1{Int}()
+
+@testset "`where` in an argument type with the name of a static parameter" begin
+    for ev in (fl_eval, jl_eval)
+        @test ev(Module(), """
+        f(x::(Vector{T} where T), y::T) where {T} = (T, () -> T)
+        (f([1], 2.0)[1], f([1], 2.0)[2]())
+        """) === (Float64, Float64)
+        # In `T<:T`, the second one is the static parameter
+        @test ev(Module(), """
+        f(x::(Vector{T} where T<:T), y::Type{T}) where {T} = T
+        f(x::(Pair{T,S} where {S<:T,T<:S}), y::Type{T}) where {T} = T
+        f(x::(Tuple{Pair{T,S}} where S<:T where T), y::Type{T}) where {T} = T
+        f(x, y) = :other
+        (f([1], Real), f(['a'], Real),
+         f(Pair{Int,Real}(1, 2), Real), f(1=>'a', Real), f(Pair{Any,Any}(1, 2), Real),
+         f((Pair{Integer,Int}(1, 2),), Char), f(('a'=>1,), Char))
+        """) === (Real, :other, Real, :other, :other, Char, :other)
+        # In the bound of another static parameter
+        @test ev(Module(), """
+        f(x::S, y::T) where {T, S<:(Vector{T} where T<:Real)} = (S, T)
+        f(x, y) = :other
+        (f([1], 'a'), f(['a'], 'a'))
+        """) === ((Vector{Int}, Char), :other)
+        # A local variable of a function in the type
+        @test ev(Module(), """
+        f(x::(() -> (T = Int; T))(), y::T) where {T} = T
+        f(1, 2.0)
+        """) === Float64
+        # Optional and keyword arguments
+        @test ev(Module(), """
+        f(y::T, x::(Vector{T} where T)=['a']; k::(Vector{T} where T)=[y]) where {T} = (T, x[1], k[1])
+        (f(1), f(1, [2.0]; k=[:c]))
+        """) === ((Int, 'a', 1), (Int, 2.0, :c))
+        # Local functions
+        @test ev(Module(), """
+        function f(::Type{T}) where {T}
+            g() = T
+            g(x::(Vector{T} where T<:T), y::Type{T}) where {T} = (T, () -> T)
+            h(x::(Vector{T} where T<:T), y::T) = T
+            h(x, y) = :other
+            (g(), g([1], Real)[1], g([1], Real)[2](), h([1], 2), h(['a'], 2))
+        end
+        f(Int)
+        """) === (Int, Real, Real, Int, :other)
+    end
+end
 
 Base.include_string(test_mod,
 """
@@ -506,6 +558,58 @@ end
     """)
     @test first(methods(test_mod.f45162)).called != 0
     @test first(methods(test_mod.f45162_2)).called != 0
+
+    # Slots are marked as used (0x08) if they are read, including those of
+    # temporary values (#48596)
+    add_reads!(reads, @nospecialize(x)) =
+        if x isa Core.SlotNumber
+            push!(reads, x.id)
+        elseif x isa Core.ReturnNode
+            isdefined(x, :val) && add_reads!(reads, x.val)
+        elseif x isa Core.GotoIfNot
+            add_reads!(reads, x.cond)
+        elseif x isa Expr
+            foreach(a -> add_reads!(reads, a),
+                    x.head === :(=) ? x.args[2:end] : x.args)
+        end
+    @testset "$prog" for prog in [
+                "f48596(c) = (local x; y = c; nothing)",
+                "f48596(c) = (x = if c; 1; end; x)",
+                "f48596(c) = (x = try; c; catch; 2; end; x)",
+                "f48596(c) = (x = while c; c && break; end; x)",
+                "f48596(c)::Int = c",
+                "f48596(c) = (T = Int; x::T = c; x)",
+                "f48596(c) = (x::Int = c; nothing)",
+                "f48596(c) = (c = c + 1; c)",
+                "f48596(c) = (c = 1; nothing)", # the copy of `c` is not read
+                "f48596(c) = (g() = (c = 1); g(); c)",
+                "f48596(c) = (try; c && return c(); finally; c(); end; 1)",
+                "f48596(c) = (try; c(); finally; c(); end; 1)", # nor is the tag here
+            ], eval_str in (JuliaLowering.include_string, fl_eval)
+        m = Module()
+        eval_str(m, prog)
+        ci = Base.uncompressed_ir(only(methods(Base.invokelatest(getglobal, m, :f48596))))
+        reads = Set{Int}()
+        foreach(stmt -> add_reads!(reads, stmt), ci.code)
+        local_slots = ci.nargs+1:length(ci.slotflags)
+        @test !isempty(local_slots)
+        @test filter(i -> ci.slotflags[i] & 0x08 != 0, local_slots) ==
+            filter(in(reads), local_slots)
+    end
+
+    # If the flag is missing for an argument of a generator, inference runs the
+    # generator with types that are not concrete
+    for eval_str in (JuliaLowering.include_string, fl_eval)
+        m = Module()
+        eval_str(m, """
+        @generated function g48596(T)
+            x::T = 1
+            return typeof(x)
+        end
+        h48596(r) = g48596(r[])
+        """)
+        @test @invokelatest(m.h48596(Ref{Real}(1.5))) === Float64
+    end
 end
 
 @testset "nospecialize" begin
@@ -619,6 +723,62 @@ end
         @test only(methods(f)).nospecialize & 0b11 == flags
     end
 
+    # Annotations apply anywhere in the body, but not in inner functions
+    @testset for (stmt, flags) in [
+            :(let; @nospecialize a; end) => 0b01
+            :(begin; begin; @nospecialize a; end; end) => 0b01
+            :(if b; @nospecialize a b; end) => 0b11
+            :(try; @nospecialize a; catch; @nospecialize b; end) => 0b11
+            :(for i in b; @nospecialize a; end) => 0b01
+            :(b = begin; @nospecialize b; a; end) => 0b10
+            :(let; @nospecialize; @specialize a; end) => 0b10
+            :(@nospecialize; let; @specialize a; end) => 0b10
+            :(@specialize a; let; @nospecialize; end) => 0b11
+            :(let; @nospecialize a; end; @specialize) => 0b00
+            :(let; @nospecialize a b; end; @specialize a) => 0b10
+            :(a -> (@nospecialize a; a)) => 0b00
+            :(b -> (@nospecialize a; b)) => 0b00
+            :(g(a) = (@nospecialize a; a)) => 0b00
+            :(function g(a); @nospecialize a; end) => 0b00
+            :(map(b) do a; @nospecialize a; end) => 0b00
+            :([(@nospecialize a; i) for i in b]) => 0b00
+            :(:(@nospecialize a)) => 0b00
+            :(if $(Expr(:generated)); @nospecialize a; else; @nospecialize b; end) => 0b10
+        ], eval_ in ((m, x)->jl_eval(m, x; edition=JL_OLD_EDITION), fl_eval)
+        f = eval_(test_mod, :(function (a, b); $stmt; a; end))
+        Core.@latestworld
+        @test only(methods(f)).nospecialize & 0b11 == flags
+    end
+
+    # Annotation in a nested block with optional and keyword arguments
+    @test JuliaLowering.include_string(test_mod, """
+    begin
+        function f_nospecialize_nested_default(x, y=1)
+            let
+                @nospecialize x
+            end
+            (x, y)
+        end
+        (f_nospecialize_nested_default(10, 20), f_nospecialize_nested_default(30))
+    end
+    """) == ((10, 20), (30, 1))
+    test_arg_unspecialized(test_mod.f_nospecialize_nested_default, 1)
+    test_arg_specialized(test_mod.f_nospecialize_nested_default, 2)
+    @test JuliaLowering.include_string(test_mod, """
+    begin
+        function f_nospecialize_nested_kw(x; y=1)
+            let
+                @nospecialize x
+            end
+            (x, y)
+        end
+        (f_nospecialize_nested_kw(10; y=20), f_nospecialize_nested_kw(30))
+    end
+    """) == ((10, 20), (30, 1))
+    test_arg_unspecialized(test_mod.f_nospecialize_nested_kw, 1)
+    @test only(methods(Core.kwcall, (NamedTuple, typeof(test_mod.f_nospecialize_nested_kw), Any))
+               ).nospecialize == 1 << 2
+
     # @nospecialize with default value in signature
     @test JuliaLowering.include_string(test_mod, """
     begin
@@ -722,7 +882,8 @@ end
     """) == (1,)
 
     # all positional arg forms
-    @testset for arg0 in [:x, :(x::Type), :(::Type), :(_), :(_::Type)],
+    @testset for arg0 in [:x, :(x::Type), :(::Type), :(_), :(_::Type),
+                          :((x, y)), :((x, y)::Type), :((; x)), :((; x)::Type)],
         arg1 in [arg0, Expr(:..., arg0)],
         arg2 in [arg1, Expr(:kw, arg1, :Int)],
         expander in [fl_macroexpand,
@@ -757,6 +918,49 @@ end
         :(let bad(@nospecialize(x::Int) = 1) = x
               (bad(0), bad())
           end); edition=JL_NEW_EDITION) == (0, 1)
+
+    # Issue #49512: A local variable is an error in any edition, and other names
+    # that are not arguments only in the new one.
+    @testset "non-argument in the body" for (ex, is_local) in [
+            :(function (a); @nospecialize x; x = 1; end) => true
+            :(function (a); @specialize x; local x = 1; end) => true
+            :(function (); @nospecialize x; x = 1; end) => true
+            :(function (); @specialize x; x = 1; end) => true
+            :(function ((a, b), c); @nospecialize a; end) => true
+            :(function (a); let b = a; @nospecialize b; end; end) => true
+            :(function (a; k=1); @nospecialize a x; x = k; end) => true
+            :(a->(@nospecialize x; x = a)) => true
+            :(function (a); @nospecialize x; a; end) => false
+            :(function (); @nospecialize x; end) => false
+            :(function (a; k=1); @nospecialize a k x; end) => false
+            :(function (a::T) where {T}; @nospecialize T; T; end) => false
+            :(let x = 1; a->(@nospecialize x; x + a); end) => false
+            :((x->(a->(@nospecialize x; x + a)))(1)) => false
+        ]
+        msg = "which is not an argument of this function"
+        @test_throws msg jl_eval(test_mod, ex; edition=JL_NEW_EDITION)
+        if is_local
+            @test_throws msg jl_eval(test_mod, ex; edition=JL_OLD_EDITION)
+            @test_throws "applied to a non-argument" fl_eval(test_mod, ex)
+        else
+            @test jl_eval(test_mod, ex; edition=JL_OLD_EDITION) isa Function
+            @test fl_eval(test_mod, ex) isa Function
+        end
+    end
+
+    @testset "argument in the body" for ex in [
+            :(function (a, b::Int, c=1, d...); @nospecialize a b c d; end)
+            :(function (a, b::Int, c=1, d...); @specialize a b c d; end)
+            :(function (a; k, l::Int=1, m...); @nospecialize a k l m; end)
+            :(function (a, (b, c), d); @nospecialize a d; b; end)
+            :(function (a::T) where {T}; @nospecialize a; a = a; end)
+            :(function (a); let; @nospecialize a; end; end)
+            :(function (a); () -> a; @nospecialize a; a = 1; end)
+            :(a->(@nospecialize a; a))
+        ]
+        @test jl_eval(test_mod, ex; edition=JL_NEW_EDITION) isa Function
+        @test jl_eval(test_mod, ex; edition=JL_OLD_EDITION) isa Function
+    end
 
     @testset "kwargs" for expander in [fl_macroexpand, (_,x)->x]
         local f
@@ -815,6 +1019,12 @@ end
     begin
         f_nospecialize_capture(@nospecialize(x)) = () -> x
         fieldtypes(typeof(f_nospecialize_capture(1)))
+    end
+    """) == (Any,)
+    @test JuliaLowering.include_string(test_mod, """
+    begin
+        f_nospecialize_nested_capture(x) = (let; @nospecialize x; end; () -> x)
+        fieldtypes(typeof(f_nospecialize_nested_capture(1)))
     end
     """) == (Any,)
 
@@ -1569,6 +1779,11 @@ end
         f(), f(2), try; f(9,9); catch e; "fail"; end
     end
     """) === (1, 2, "fail")
+    # also if a vararg follows, but not if that has a default
+    @test JuliaLowering.include_string(
+        test_mod, "((x=(1,2)..., xs...) -> (x, xs))()") === (1, (2,))
+    @test_throws "splat only allowed on final" JuliaLowering.include_string(
+        test_mod, "(x=(1,2)..., xs...=3) -> x")
 end
 
 @testset "first-arg destructuring" begin
@@ -1870,6 +2085,20 @@ end
     end
 end
 
+@testset "return type: $def" for (def, call, result) in [
+        # The return type, the body and closures in them share the variables
+        ("f(x)::typeof(x) = (foreach(i -> x += i, 1:3); x)", "f(1)", 7),
+        ("f(x)::(x = 2; Any) = x", "f(1)", 2),
+        ("f(x)::(T = Any; (() -> T = Tuple)(); T) = (T, x)", "f(1)", (Tuple, 1)),
+        # An empty body returns `nothing`, also after an assignment in the return type
+        ("f(x)::(T = Nothing; T) = begin end", "f(1)", nothing),
+        # A `return` in the return type (`finally` generates one, too) isn't converted to it
+        ("f(x)::(try; x === 1 && return \"early\"; Int; finally; sin(1); end) = x",
+         "(f(1), f(2.0))", ("early", 2)),
+    ]
+    @test jl_eval(@newmod(), "$def; $call") === result
+end
+
 @testset "Generated functions" begin; for edition in (JL_NEW_EDITION, JL_OLD_EDITION)
     local genfunc_s, genfunc_f
     @eval test_mod import JuliaLowering.@legacy_quote_to_syntax
@@ -2042,6 +2271,11 @@ end
             @generated function fds_nested(x, (a, (b, c))); @legacy_quote_to_syntax quote a + b + c end; end
             fds_nested(1, (2, (3, 4)))
         """; edition) == 9
+        # Nested destructuring of a slurp.
+        @test jl_eval(test_mod, raw"""
+            @generated function fds_slurp(x, (a, (b, c)...)); @legacy_quote_to_syntax quote a + b + c end; end
+            fds_slurp(1, (2, 3, 4))
+        """; edition) == 9
         # Destructured first argument.
         @test jl_eval(test_mod, raw"""
             @generated function fds_first((a, b)); @legacy_quote_to_syntax quote a + b end; end
@@ -2062,6 +2296,67 @@ end
             @generated function fds_multi((a, b), (c, d)); @legacy_quote_to_syntax quote a + b + c + d end; end
             fds_multi((1, 2), (3, 4))
         """; edition) == 10
+    end
+
+    @testset "destructured args: `return` in the generator" begin
+        for (code, expected) in [
+                (raw"""
+                @generated function fdr_long((a, b)); return @legacy_quote_to_syntax :(a + b); end
+                fdr_long((1, 2))
+                """, 3),
+                (raw"""
+                @generated fdr_short((; x, y); k=0) = (return @legacy_quote_to_syntax :(x - y + k))
+                fdr_short((y=1, x=2)), fdr_short((y=1, x=2); k=3)
+                """, (1, 4)),
+                (raw"""
+                function fdr_partial((a, b), c=10)
+                    if @generated
+                        return @legacy_quote_to_syntax :(a + b + c)
+                    else
+                        return "nongen"
+                    end
+                end
+                fdr_partial((1, 2)), fdr_partial((1, 2), 3)
+                """, (13, 6)),
+                # Only some paths return, and only from the generator itself
+                (raw"""
+                @generated function fdr_paths((a, b)::T) where {T}
+                    inner(x) = return x
+                    for i in 1:fieldcount(T)
+                        try
+                            fieldtype(T, i) == Int && return @legacy_quote_to_syntax :((a, $(inner(i))))
+                        finally
+                            map(x -> (return x), 1:2)
+                        end
+                    end
+                    @legacy_quote_to_syntax quote
+                        a > 0 && return b
+                        a
+                    end
+                end
+                fdr_paths((1, 2)), fdr_paths((1.0, 2)), fdr_paths((1.0, 2.0)), fdr_paths((-1.0, 2.0))
+                """, ((1, 1), (1.0, 2), 2.0, -1.0)),
+                (raw"""
+                @generated function fdr_nested((a, b)::Tuple{T, T}) where {T}
+                    return (T == Int && return @legacy_quote_to_syntax :(a - b);
+                            @legacy_quote_to_syntax :(a + b))
+                end
+                fdr_nested((1, 2)), fdr_nested((1.0, 2.0))
+                """, (-1, 3.0)),
+                (raw"""
+                @generated fdr_underscore((a, _), (_, _), c) = @legacy_quote_to_syntax :(a + c)
+                @generated fdr_underscore((a, _), (_, _)) = (return @legacy_quote_to_syntax :(a))
+                fdr_underscore((1, 2), (3, 4), 5), fdr_underscore((1, 2), (3, 4))
+                """, (6, 1))]
+            @test jl_eval(test_mod, code; edition) == expected
+            edition == JL_OLD_EDITION && @test fl_eval(test_mod, code) == expected
+        end
+        # The returned value is checked as without destructured args
+        edition == JL_OLD_EDITION || @test_throws(
+            "expected `Syntax` from generated function", jl_eval(test_mod, raw"""
+            @generated function fdr_expr((a, b)); return :(a + b); end
+            fdr_expr((1, 2))
+            """; edition))
     end
 
     @testset "keyword args" begin
@@ -2131,6 +2426,14 @@ end
         f_gen_unnamed_args(Int, UInt8(3), Float64)
     end
     """; edition) == (Int, UInt8, Float64)
+
+    # A closure needs the typevar of `T`, which generated code is lowered without
+    @test_throws "`@generated` functions may not contain closures" jl_eval(test_mod, """
+    begin
+        @generated f_gen_closure(x::T) where {T} = @legacy_quote_to_syntax :(y -> T)
+        f_gen_closure(1)
+    end
+    """; edition)
 
     @test jl_eval(test_mod, raw"""
     begin
@@ -2489,6 +2792,29 @@ end
         Base.Experimental.@overlay mt tan(x::T) where {T} = 3
     """) isa Method
 
+    # with keyword arguments, `@overlay` returns the method that takes none of them, but
+    # all optional positional arguments (#58700)
+    @testset "$run" for run in [fl_eval, jl_eval]
+        for (def, argtypes) in [
+                :(exp(x::Int8; k) = 1) => Tuple{Int8},
+                :(exp(x::Int16, y=1, z=y; k=1, kws...) = 1) => Tuple{Int16, Any, Any},
+                :(exp(x::T, y::S...; k::U=1) where {T<:Int32, S, U} = 1) =>
+                    Tuple{T, Vararg{S}} where {T<:Int32, S},
+                :(@generated exp(x::Int64; k=1) = 1) => Tuple{Int64}]
+            m = run(OverlayModule, :(Base.Experimental.@overlay mt $def))
+            @test m isa Method
+            @test m.sig == Base.signature_type(exp, argtypes)
+            @test m in Base.MethodList(OverlayModule.mt)
+        end
+    end
+    let m = JL.include_string(OverlayModule, """
+        let v = 1
+            Base.Experimental.@overlay mt exp(x::UInt8; k=v) = v
+        end
+        """)
+        @test m isa Method && m.sig == Tuple{typeof(exp), UInt8}
+    end
+
     let ms = Base._methods_by_ftype(
         Tuple{typeof(sin), Float64}, nothing, 1, Base.get_world_counter())
         @test only(ms).method.module === Base.Math
@@ -2510,4 +2836,60 @@ end
         Tuple{typeof(identity), Int}, nothing, 1, Base.get_world_counter())
         @test only(ms).method.module === Base
     end
+
+    # keyword methods in a loop over types and in a loop over method tables
+    @eval OverlayModule Base.Experimental.@MethodTable mt2
+    JL.include_string(OverlayModule, """
+    for T in (Int, String)
+        Base.Experimental.@overlay mt abs(x::T; k=1) = (T, k)
+    end
+    for t in (mt, mt2)
+        Base.Experimental.@overlay t abs2(x::Int; k=1) = (x, k)
+    end
+    """)
+    find_method(sig, mt) =
+        only(Base._methods_by_ftype(sig, mt, 1, Base.get_world_counter())).method
+    @test invoke(abs, find_method(Tuple{typeof(abs), Int}, OverlayModule.mt), 2) == (Int, 1)
+    @test invoke(abs, find_method(Tuple{typeof(abs), String}, OverlayModule.mt), "") == (String, 1)
+    let ms = [find_method(Tuple{typeof(abs2), Int}, t) for t in (OverlayModule.mt, OverlayModule.mt2)],
+        body = only(filter(startswith("#t#kw_body#") ∘ string, names(OverlayModule; all=true))),
+        body_sig = Tuple{getglobal(OverlayModule, body), Any, typeof(abs2), Int}
+        @test [invoke(abs2, m, 2) for m in ms] == [(2, 1), (2, 1)]
+        # Both use the same body method, so it must not be defined again for `mt2`
+        # (that would be an error during precompilation)
+        @test find_method(body_sig, nothing).primary_world < ms[1].primary_world
+    end
+end
+
+# Static parameters are visible in the whole signature, so a method for one of
+# these names would be added to `TypeVar`, or to the type of one of its fields
+@testset "function name that is also a static parameter (#32531)" for edition in (
+        JL_OLD_EDITION, JL_NEW_EDITION)
+    mod = @newmod()
+    Core.eval(mod, :(Base.Experimental.@MethodTable mt))
+    n_typevar_methods = length(methods(TypeVar(:T)))
+    for ex in Any[
+            :(f(::Type{Vector{f}}) where {f} = f),
+            :(f() where f = 2),
+            :(function f(x::T, y=1)::T where {T, f>:T}; x; end),
+            :(f(x; k::f=1) where f = x),
+            :(@generated f(x::f) where f = :x),
+            :(Base.Experimental.@overlay mt f(x::f) where f = x),
+            :(let; global f(x::f) where f = x; end),
+            :(T.name(x) where T = x),
+            :(T.name.sub(x::T; k=1) where T = x)]
+        @test_throws "function name conflicts with static parameter" jl_eval(mod, ex; edition)
+    end
+    @test length(methods(TypeVar(:T))) == n_typevar_methods
+
+    # Not an error for a local function
+    @test jl_lower(mod, :(let; f(x::f) where f = x; end); edition) isa SyntaxTree
+
+    # The names look the same, but the static parameter doesn't hide the function
+    jl_eval(mod, Expr(:(=), Expr(:where, Expr(
+        :call, GlobalRef(mod, :g), :(x::g)), :g), :((x, g))); edition)
+    @test @invokelatest(mod.g(1)) === (1, Int)
+    fl_eval(mod, :(macro def(f); :($(esc(f))(x::h) where h = (x, h)); end))
+    jl_eval(mod, :(@def h); edition)
+    @test @invokelatest(mod.h(1)) === (1, Int)
 end

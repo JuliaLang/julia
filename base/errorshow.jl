@@ -77,10 +77,15 @@ end
 
 function showerror(io::IO, ex::TypeError)
     print(io, "TypeError: ")
-    if ex.expected === Bool
+    if ex.expected === Bool && ex.context == ""
         print(io, "non-boolean (", typeof(ex.got), ") used in boolean context")
     elseif ex.func === :var"dict key"
         print(io, "$(limitrepr(ex.got)) is not a valid key for type $(ex.expected)")
+    elseif ex.func === :Type && ex.context == "parameter" && ex.expected === Type && !isvarargtype(ex.got)
+        # `T{x}` with an `x` that `jl_valid_type_param` rejects
+        print(io, "values of type ", typeof(ex.got), " are not valid as type parameters. ",
+              "Valid type parameters are types, isbits values, symbols, modules, ",
+              "and tuples of isbits values, symbols, or modules")
     else
         if isvarargtype(ex.got)
             targs = (ex.got,)
@@ -155,6 +160,8 @@ function showerror(io::IO, ex::SystemError)
     else
         print(io, "SystemError (with $extrainfo): $(ex.prefix): ", errstring)
     end
+    ex.errnum == Libc.ENOENT && show_tilde_hint(io, ex.prefix)
+    nothing
 end
 
 showerror(io::IO, ::DivideError) = print(io, "DivideError: integer division error")
@@ -220,7 +227,7 @@ function print_with_compare(io::IO, @nospecialize(a::DataType), @nospecialize(b:
         print(io, '{')
         for i = 1:n
             if i > length(b.parameters)
-                printstyled(io, a.parameters[i], color=color)
+                with_output_color(show_typeparam, color, io, a.parameters[i])
             else
                 print_with_compare(io::IO, a.parameters[i], b.parameters[i], color)
             end
@@ -234,9 +241,9 @@ end
 
 function print_with_compare(io::IO, @nospecialize(a), @nospecialize(b), color::Symbol)
     if a === b
-        print(io, a)
+        show_typeparam(io, a)
     else
-        printstyled(io, a; color=color)
+        with_output_color(show_typeparam, color, io, a)
     end
 end
 
@@ -247,7 +254,11 @@ function show_convert_error(io::IO, ex::MethodError, arg_types_param)
         print(io, "First argument to `convert` must be a Type, got ", ex.args[1])
     else
         p2 = arg_types_param[2]
-        print_one_line = isa(T, DataType) && isa(p2, DataType) && T.name != p2.name
+        # Put similar types below each other, to make them easy to compare. The type of a type
+        # (`Type{S}` or `Core.TypeEgal{S}`) is not a `DataType`, and is not similar to any.
+        print_one_line = isa(T, DataType) ?
+            isType(p2) || (isa(p2, DataType) && T.name != p2.name) :
+            isType(T) && isa(p2, DataType)
         printstyled(io, "Cannot `convert` an object of type ")
         print_one_line || printstyled(io, "\n  ")
         print_with_compare(io, p2, T, :light_green)
@@ -257,12 +268,59 @@ function show_convert_error(io::IO, ex::MethodError, arg_types_param)
     end
 end
 
+# The body of a method with keyword arguments is a method of an internal function that takes the
+# keyword arguments first. Only values from the caller are checked against the declared types
+# before that function is called, and only if the type does not depend on a static parameter that
+# the positional arguments leave open. Any other mismatch, normally of a default value, is a
+# `MethodError` for the internal function. If `ex` is such an error, describe it in terms of the
+# keyword argument and return true.
+function show_keyword_mismatch(io::IO, ex::MethodError, arg_types_param::SimpleVector)
+    args = ex.args::Tuple
+    for m in methods(ex.f)
+        nkw = Int(m.nkw)
+        0 < nkw < length(args) || continue
+        # start from the positional arguments alone and add the keyword arguments one by one
+        params = Any[Core.Typeof(ex.f), fill(Any, nkw)..., arg_types_param[nkw+1:end]...]
+        matched = typeintersect(m.sig, Tuple{params...})
+        for i in 1:nkw
+            matched === Union{} && break
+            expected = fieldtype(matched, i + 1)
+            params[i+1] = arg_types_param[i]
+            matched = typeintersect(m.sig, Tuple{params...})
+            matched === Union{} || continue
+            name = method_argnames(m)[i+1]
+            buf = IOBuffer()
+            iob = IOContext(buf, io)
+            show_signature_function(iob, params[nkw+2])
+            show_tuple_as_call(iob, :function, Tuple{params[nkw+3:end]...}; hasfirst=false)
+            call = type_limited_string_from_context(io, takestring!(buf))
+            print(io, "in keyword argument ", name, " of ", call, ", expected ", expected)
+            if params[i+1] <: expected
+                # it conflicts with another argument whose type has the same static parameter
+                print(io, " consistent with the other arguments")
+            end
+            got = args[i]
+            if got isa Type
+                print(io, ", got Type{", got, "}")
+            else
+                print(io, ", got a value of type ", typeof(got))
+            end
+            print(io, "\nIf the call did not pass `", name, "`, its default value has the wrong type.")
+            return true
+        end
+    end
+    return false
+end
+
 function showerror(io::IO, ex::MethodError)
     @nospecialize io
     # Render into a buffer so that the printer is compiled for one concrete IO type and is
     # not invalidated by packages adding `write` methods for their own IO types
     buf = IOBuffer()
-    ctx = IOContext(IOContext(buf, io), :displaysize => displaysize(io))::IOContext{IOBuffer}
+    # The types are what explains this error, so abbreviate a signature only if it is longer
+    # than 5 lines or 500 characters
+    ctx = IOContext(IOContext(buf, io), :displaysize => displaysize(io),
+                    :type_limit_size => (5, 500))::IOContext{IOBuffer}
     try
         showerror_methoderror(ctx, ex)
     finally
@@ -271,13 +329,24 @@ function showerror(io::IO, ex::MethodError)
     nothing
 end
 
+# Macro expansion passes arguments to a macro that are not written in the macro call:
+# `__source__` and `__module__`, or only `__context__` for a macro that works on `Syntax`.
+# If `f` is a macro, return how many of those `types` starts with, else 0.
+function num_implicit_macro_args(@nospecialize(f), types)
+    f isa Function && startswith(string(nameof(f)::Symbol), '@') || return 0
+    n = length(types)
+    n >= 1 && types[1] === MacroContext && return 1
+    n >= 2 && types[1] === LineNumberNode && types[2] === Module && return 2
+    return 0
+end
+
 function showerror_methoderror(io::IOContext{IOBuffer}, ex::MethodError)
     # ex.args is a tuple type if it was thrown from `invoke` and is
     # a tuple of the arguments otherwise.
     is_arg_types = !isa(ex.args, Tuple)
     arg_types = is_arg_types ? ex.args : typesof(ex.args...)
     arg_types_param::SimpleVector = (unwrap_unionall(arg_types)::DataType).parameters
-    san_arg_types_param = Any[rewrap_unionall(arg_types_param[i], arg_types) for i in 1:length(arg_types_param)]
+    san_arg_types_param = Any[unwrapva(rewrap_unionall(arg_types_param[i], arg_types)) for i in 1:length(arg_types_param)]
     f = ex.f
     meth = methods_including_ambiguous(f, arg_types)
     if isa(meth, MethodList) && length(meth) > 1
@@ -303,6 +372,11 @@ function showerror_methoderror(io::IOContext{IOBuffer}, ex::MethodError)
         kwargs = Any[(keys[i], fieldtype(kwt, i)) for i in eachindex(keys)]
         arg_types = rewrap_unionall(Tuple{arg_types_param...}, arg_types)
     end
+    if !is_arg_types && show_keyword_mismatch(io, ex, arg_types_param)
+        Experimental.show_error_hints(io, ex, san_arg_types_param, kwargs)
+        return nothing
+    end
+    n_implicit = is_arg_types ? 0 : num_implicit_macro_args(f, arg_types_param)
     if f === Base.convert && length(arg_types_param) == 2 && !is_arg_types
         f_is_function = true
         show_convert_error(io, ex, arg_types_param)
@@ -312,6 +386,12 @@ function showerror_methoderror(io::IOContext{IOBuffer}, ex::MethodError)
         println(io, "objects of type ", ft, " are not callable.")
         print(io, "In case you did not try calling it explicitly, check if a ", ft,
             " has been passed as an argument to a method that expects a callable instead.")
+    elseif n_implicit > 0
+        f_is_function = true
+        print(io, "no method matching ")
+        show_sym(io, nameof(f); allow_macroname=true)
+        show_tuple_as_call(io, :var"", Tuple{arg_types_param[n_implicit+1:end]...};
+                           hasfirst=false, kwargs = isempty(kwargs) ? nothing : kwargs)
     else
         if ft <: Function && isempty(ft.parameters) && _isself(ft)
             f_is_function = true
@@ -324,7 +404,7 @@ function showerror_methoderror(io::IOContext{IOBuffer}, ex::MethodError)
         buf = IOBuffer()
         iob = IOContext(buf, io)     # for type abbreviation as in #49795; some, like `convert(T, x)`, should not abbreviate
         show_signature_function(iob, Core.Typeof(f))
-        show_tuple_as_call(iob, :function, arg_types; hasfirst=false, kwargs = isempty(kwargs) ? nothing : kwargs)
+        show_tuple_as_call(iob, :var"", arg_types; hasfirst=false, kwargs = isempty(kwargs) ? nothing : kwargs)
         str = takestring!(buf)
         str = type_limited_string_from_context(io, str)
         print(io, str)
@@ -430,16 +510,61 @@ end
 striptype(::Type{T}) where {T} = T
 striptype(::Any) = nothing
 
+# Print the signature `sig` as a method definition to be copied: types are not abbreviated, and a
+# function or type of another module is qualified even if its name is visible, because without an
+# explicit `import` only the qualified name adds a method to it.
+function show_method_to_define(io::IO, @nospecialize(sig::Type); kwargs=nothing)
+    io = IOContext(io, :stacktrace_types_limited => nothing)
+    params = (unwrap_unionall(sig)::DataType).parameters
+    ft = params[1]
+    callee = nothing
+    if ft isa DataType && ft <: Function && isempty(ft.parameters) && _isself(ft)
+        callee = GlobalRef(ft.name.module, ft.name.singletonname)
+    elseif isType(ft) && (T = type_parameter(ft); T isa Type && print_without_params(T))
+        tn = (unwrap_unionall(T)::DataType).name
+        tn.name === tn.singletonname && (callee = GlobalRef(tn.module, tn.name))
+    end
+    if callee === nothing || callee.mod === get(io, :module, Main)
+        show_tuple_as_call(io, :function, sig; kwargs)
+    else
+        show_globalref(io, callee)
+        show_tuple_as_call(io, :function, rewrap_unionall(Tuple{params[2:end]...}, sig); hasfirst=false, kwargs)
+    end
+    nothing
+end
+
+# Split the signature of `Core.kwcall(kws, f, args...)`, for which `is_kwcall_signature` is true,
+# into the signature of `f(args...)` and the `kwargs` that `show_tuple_as_call` takes for `kws`
+function split_kwcall_signature(@nospecialize(sig::Type))
+    params = (unwrap_unionall(sig)::DataType).parameters
+    callsig = rewrap_unionall(Tuple{params[3:end]...}, sig)
+    kwt = fieldtype(sig, 2)
+    uw_kwt = unwrap_unionall(kwt)
+    names = uw_kwt isa DataType ? uw_kwt.parameters[1] : nothing
+    if !(names isa Tuple)
+        return callsig, Any[(:kws, pairs(NamedTuple))] # any keywords, shown as `kws...`
+    elseif isempty(names)
+        return callsig, nothing
+    end
+    return callsig, Any[(names[i], fieldtype(kwt, i)) for i in eachindex(names)]
+end
+
 function showerror_ambiguous(io::IO, meths, f, args::Type)
     @nospecialize f args
     print(io, "MethodError: ")
-    show_signature_function(io, isa(f, Type) ? Type{f} : typeof(f))
-    show_tuple_as_call(io, :var"", args, hasfirst=false)
+    callsig = signature_type(f, args)
+    if is_kwcall_signature(callsig)
+        callsig, kwargs = split_kwcall_signature(callsig)
+        show_tuple_as_call(io, :function, callsig; kwargs)
+    else
+        show_signature_function(io, isa(f, Type) ? Type{f} : typeof(f))
+        show_tuple_as_call(io, :var"", args, hasfirst=false)
+    end
     println(io, " is ambiguous.\n\nCandidates:")
     sigfix = Any
     for m in meths
         print(io, "  ")
-        show_method(io, m; digit_align_width=0)
+        show_method(io, m; digit_align_width=0, unwrap_kwcall=true)
         println(io)
         sigfix = typeintersect(m.sig, sigfix)
     end
@@ -447,7 +572,12 @@ function showerror_ambiguous(io::IO, meths, f, args::Type)
         let sigfix=Core.Box(sigfix)
             if all(m->morespecific(sigfix.contents, m.sig), meths)
                 print(io, "\nPossible fix, define\n  ")
-                show_tuple_as_call(io, :function,  sigfix.contents)
+                fix, kwargs = sigfix.contents, nothing
+                if is_kwcall_signature(fix) && NamedTuple <: fieldtype(fix, 2)
+                    # a method of the function resolves this, if it accepts any keywords
+                    fix, kwargs = split_kwcall_signature(fix)
+                end
+                show_method_to_define(io, fix; kwargs)
             else
                 print(io, "To resolve the ambiguity, try making one of the methods more specific, or ")
                 print(io, "adding a new method more specific than any of the existing applicable methods.")
@@ -472,6 +602,27 @@ stacktrace_expand_basepaths()::Bool = Base.get_bool_env("JULIA_STACKTRACE_EXPAND
 stacktrace_contract_userdir()::Bool = Base.get_bool_env("JULIA_STACKTRACE_CONTRACT_HOMEDIR", true) === true
 stacktrace_linebreaks()::Bool = Base.get_bool_env("JULIA_STACKTRACE_LINEBREAKS", false) === true
 stacktrace_full_loading()::Bool = Base.get_bool_env("JULIA_STACKTRACE_FULL_LOADING", false) === true
+
+# Whether there is a `Union` with a free type variable in `t`
+function has_typevar_union(@nospecialize(t))
+    if !has_free_typevars(t)
+        return false
+    elseif isa(t, Union)
+        return true
+    elseif isa(t, UnionAll)
+        return has_typevar_union(t.body)
+    elseif isa(t, TypeVar)
+        return has_typevar_union(t.lb) || has_typevar_union(t.ub)
+    elseif isType(t)
+        return has_typevar_union(type_parameter(t))
+    elseif isvarargtype(t)
+        return has_typevar_union(unwrapva(t))
+    end
+    for p in (t::DataType).parameters
+        has_typevar_union(p) && return true
+    end
+    return false
+end
 
 # Print `::<sig>` with structural framing (type names, braces) in the default
 # color, matching parameters and their separating commas in gray, and the
@@ -516,10 +667,10 @@ end
 function show_type_match(io::IO, @nospecialize(ty), use_color::Bool)
     if use_color
         print(io, text_colors[:light_black])
-        show(io, ty)
+        show_typeparam(io, ty)
         print(io, text_colors[:default])
     else
-        show(io, ty)
+        show_typeparam(io, ty)
     end
 end
 
@@ -539,7 +690,7 @@ function show_namedtuple_diff(io::IO, @nospecialize(sig), @nospecialize(called),
     print(io, "@NamedTuple{")
     for i in 1:n
         i > 1 && show_separator(io, use_color)
-        show_sym(io, s_syms[i])
+        show_namedtuple_key(io, s_syms[i])
         sp = s_types.parameters[i]
         cp = c_types.parameters[i]
         if sp === cp
@@ -590,14 +741,14 @@ function show_type_mismatch(io::IO, @nospecialize(ty), use_color::Bool, top_leve
     if use_color
         print(io, text_colors[error_color()])
         top_level && print(io, "::")
-        show(io, ty)
+        show_typeparam(io, ty)
         print(io, text_colors[:default])
     elseif top_level
         print(io, "!Matched::")
-        show(io, ty)
+        show_typeparam(io, ty)
     else
         print(io, "!Matched{")
-        show(io, ty)
+        show_typeparam(io, ty)
         print(io, "}")
     end
 end
@@ -651,10 +802,21 @@ function show_shadowed_type_hint(io::IO, @nospecialize(f), san_arg_types_param::
             # don't print too many hints
             a_tn in reported && continue
             push!(reported, a_tn)
-            if !_resolves_to_self(e_tn) || !_resolves_to_self(a_tn)
+            if fullname(e_tn.module) == fullname(a_tn.module)
+                # The name can only refer to one of the two types. Look it up in the
+                # latest world, like `methods` does.
+                e_current = invokelatest(_resolves_to_self, e_tn)::Bool
+                a_current = invokelatest(_resolves_to_self, a_tn)::Bool
                 print(io, "\nHint: `")
                 show_unquoted(io, a_tn.module); print(io, ".", a_tn.name)
-                print(io, "` appears to have been redefined, and methods refer to the older definition.")
+                print(io, "` appears to have been redefined, and ")
+                if a_current && !e_current
+                    print(io, "methods refer to the older definition.")
+                elseif e_current && !a_current
+                    print(io, "an argument is an instance of the older definition.")
+                else
+                    print(io, "methods and an argument refer to different definitions.")
+                end
             else
                 print(io, "\nHint: You may have intended `")
                 show_unquoted(io, e_tn.module); print(io, ".", e_tn.name)
@@ -666,11 +828,29 @@ function show_shadowed_type_hint(io::IO, @nospecialize(f), san_arg_types_param::
     end
 end
 
+# All methods that construct a `T`, no matter which parameters of `T` they take
+function constructor_methods(@nospecialize(T::Type))
+    constructors = Method[]
+    body = unwrap_unionall(T)
+    body isa DataType || return constructors
+    tn = body.name
+    tt = Tuple{Type{<:tn.wrapper}, Vararg{Any}}
+    for match in _methods_by_ftype(tt, -1, get_world_counter())::Vector{Any}
+        method = (match::Core.MethodMatch).method
+        ft = unwrap_unionall((unwrap_unionall(method.sig)::DataType).parameters[1])
+        # The query also finds the constructors of `Union{}` and of subtypes of an abstract `T`
+        if any(t -> argument_datatypename(t) === tn, uniontypes(ft))
+            push!(constructors, method)
+        end
+    end
+    return constructors
+end
+
 function show_method_candidates(io::IO, ex::MethodError, kwargs=[])
     is_arg_types = !isa(ex.args, Tuple)
     arg_types = is_arg_types ? ex.args : typesof(ex.args...)
     arg_types_param = Any[(unwrap_unionall(arg_types)::DataType).parameters...]
-    arg_types_param = Any[rewrap_unionall(a, arg_types) for a in arg_types_param]
+    arg_types_param = Any[unwrapva(rewrap_unionall(a, arg_types)) for a in arg_types_param]
     # Displays the closest candidates of the given function by looping over the
     # functions methods and counting the number of matching arguments.
     f = ex.f
@@ -679,6 +859,7 @@ function show_method_candidates(io::IO, ex::MethodError, kwargs=[])
     # These functions are special cased to only show if first argument is matched.
     special = f === convert || f === getindex || f === setindex!
     f isa Core.Builtin && return # `methods` isn't very useful for a builtin
+    n_implicit = is_arg_types ? 0 : num_implicit_macro_args(f, arg_types_param)
     funcs = Tuple{Any,Vector{Any}}[(f, arg_types_param)]
 
     # An incorrect call method produces a MethodError for convert.
@@ -694,22 +875,21 @@ function show_method_candidates(io::IO, ex::MethodError, kwargs=[])
         end
     end
 
-    # helpful when a parameterized struct has an unparameterized inner constructor
-    show_constructor_hint = isa(f, DataType) && (f !== f.name.wrapper) && isempty(methods(f))
-    if show_constructor_hint
-        push!(funcs, (f.name.wrapper, arg_types_param))
-    end
+    # If there are no methods for the type `f` as written, show the constructors that take
+    # other type parameters instead, e.g. those of `Foo` and `Foo{T,S}` for `Foo{Int}(x)`
+    use_other_constructors = isa(f, Type) && isempty(methods(f))
 
     for (func, arg_types_param) in funcs
-        for method in methods(func)
+        for method in (use_other_constructors ? constructor_methods(f::Type) : methods(func).ms)
             buf = IOBuffer()
             iob0 = iob = IOContext(buf, io)
             tv = Any[]
             if func isa Core.OpaqueClosure
                 sig0 = signature_type(func, typeof(func).parameters[1])
             else
-                sig0 = method.sig
+                sig0 = move_constructor_wheres(method.sig)
             end
+            sig1 = sig0
             while isa(sig0, UnionAll)
                 push!(tv, sig0.var)
                 iob = IOContext(iob, :unionall_env => sig0.var)
@@ -717,17 +897,27 @@ function show_method_candidates(io::IO, ex::MethodError, kwargs=[])
             end
             sig0 = sig0::DataType
             s1 = sig0.parameters[1]
-            if !isa(func, rewrap_unionall(s1, method.sig))
+            if !use_other_constructors && !isa(func, rewrap_unionall(s1, sig1))
                 # function itself doesn't match
                 continue
+            end
+            print(iob, "  ")
+            call_types = arg_types_param
+            right_matches = 0
+            sig = sig0.parameters[2:end]
+            n_sig_implicit = n_implicit == 0 ? 0 : num_implicit_macro_args(func, sig)
+            # Expansion that passes `__context__` has also tried `__source__` and `__module__`,
+            # but not the other way around
+            if n_sig_implicit > 0 && (n_sig_implicit == n_implicit || n_implicit == 1)
+                show_sym(iob, nameof(func); allow_macroname=true)
+                call_types = call_types[n_implicit+1:end]
+                right_matches = n_implicit
+                sig = sig[n_sig_implicit+1:end]
             else
-                print(iob, "  ")
                 show_signature_function(iob, s1)
             end
             print(iob, "(")
-            t_i = copy(arg_types_param)
-            right_matches = 0
-            sig = sig0.parameters[2:end]
+            t_i = copy(call_types)
             use_color = get(io, :color, false)::Bool
             for i = 1 : min(length(t_i), length(sig))
                 i > 1 && show_separator(iob, use_color)
@@ -762,8 +952,10 @@ function show_method_candidates(io::IO, ex::MethodError, kwargs=[])
                     end
                     # If there is no typeintersect then the type signature from the method is
                     # inserted in t_i this ensures if the type at the next i matches the type
-                    # signature then there will be a type intersect
-                    t_i[i] = sig[i]
+                    # signature then there will be a type intersect. `Any` does so too. It is
+                    # used only for unions with type variables, whose intersection with themselves
+                    # can take exponential time, because `typeintersect` is less exact with it.
+                    t_i[i] = has_typevar_union(sig[i]) ? Any : sig[i]
                 else
                     right_matches += j==i ? 1 : 0
                     if use_color
@@ -778,7 +970,7 @@ function show_method_candidates(io::IO, ex::MethodError, kwargs=[])
             if length(t_i) > length(sig) && !isempty(sig) && Base.isvarargtype(sig[end])
                 # It ensures that methods like f(a::AbstractString...) gets the correct
                 # number of right_matches
-                for t in arg_types_param[length(sig):end]
+                for t in call_types[length(sig):end]
                     if t <: rewrap_unionall(unwrapva(unwrap_unionall(sig[end])), method.sig)
                         right_matches += 1
                     end
@@ -857,9 +1049,9 @@ function show_method_candidates(io::IO, ex::MethodError, kwargs=[])
 
     if !isempty(lines) # Display up to three closest candidates
         # build the header here so the closure below does not capture (and specialize on) `f`
-        header = if show_constructor_hint
-            sprint(print, "\n\nHint: constructors are defined for `", (f::DataType).name.wrapper,
-                "`, but not for `", f::DataType, "`:"; context=io)
+        header = if use_other_constructors && f::Type != typename(f).wrapper
+            sprint(print, "\n\nHint: constructors are defined for `", typename(f).wrapper,
+                "`, but not for `", f::Type, "`:"; context=io)
         else
             "\n\nClosest candidates are:"
         end
@@ -1074,14 +1266,17 @@ function print_stackframe(io, i, frame::StackFrame, ndigits_max::Int, max_nested
     file = string(frame.file)
     fl = StackTraces.frame_location(frame)
 
+    inlined = getfield(frame, :inlined)
+    modul = parentmodule(frame)
+
     # Used by the REPL to make it possible to open
     # the location of a stackframe/method in the editor.
     if haskey(io, :last_shown_line_infos)
-        push!(io[:last_shown_line_infos], (string(frame.file), fl.line))
+        # The module of a macro expansion is unknown, but if its path is relative, then
+        # the macro is normally one of Base.
+        m = modul === nothing && inlined ? Base : modul
+        push!(io[:last_shown_line_infos], (something(find_source_file(file, m), file), fl.line))
     end
-
-    inlined = getfield(frame, :inlined)
-    modul = parentmodule(frame)
 
     digit_align_width = ndigits_max + 2 + max_nested_cycles - nactive_cycles
 
@@ -1125,7 +1320,7 @@ function print_module_path_file(io, modul, file, line, col = 0;
 
     # filepath
     file = fixup_stdlib_path(file)
-    stacktrace_expand_basepaths() && (file = something(find_source_file(file), file))
+    stacktrace_expand_basepaths() && (file = something(find_source_file(file, modul), file))
     stacktrace_contract_userdir() && (file = contractuser(file))
     print(io, " ")
     dir = dirname(file)
@@ -1146,7 +1341,7 @@ Stacktrace processing pipeline:
    - CapturedException only keeps a limit of 100 frames by processing before display
 4. `process_backtrace` filters a trace for internal implementation or redundant frames and summarizes repeated single frames:
     - frames from a `__script_exit*` to the next `__script_entry*` removed
-    - `kwcall` frames removed
+    - `kwcall` frames removed, unless they are the only frame for the called function
     - `include`-related stack frames removed
     - code loading (`using`/`import`) stack frames collapsed to the frame that entered loading
     - Some frames that have the same location info are merged
@@ -1224,23 +1419,41 @@ function _backtrace_collapse_and_count_repeated_frames(frames::Vector{StackFrame
     return tracecount
 end
 
+# Remove the frame of a `Core.kwcall` method, usually an internal keyword sorter, if the
+# trace has a better frame for the same call. Otherwise, for example if a default value threw,
+# it is the only frame for the called function (`show_spec_sig` prints it as a call of that).
 function _backtrace_remove_kwcall_frames!(trace)
-    todelete = findall(trace) do (frame, _)
-        code = StackTraces.frame_mi(frame)
-        if code isa MethodInstance
-            def = code.def
-            if def isa Method && def.name !== :kwcall && def.sig <: Tuple{typeof(Core.kwcall),NamedTuple,Any,Vararg}
-                # hide kwcall() methods, which are probably internal keyword sorter methods
-                # (we print the internal method instead, after demangling
-                # the argument list, since it has the right line number info)
-                return true
+    kept_frames = trues(length(trace))
+    callee = nothing # the method that the current frame called
+    for i in eachindex(trace)
+        frame::StackFrame, _ = trace[i]
+        m = StackTraces.frame_method_or_module(frame)
+        if m isa Method
+            if StackTraces.is_kwcall_method(m) && _is_redundant_kwcall(m, callee)
+                kept_frames[i] = false
             end
-        else # this branch may not be needed, from before current keyword argument handling
-            frame.func === :kwcall && return true
+            callee = m
+        elseif frame.func === :kwcall
+            # this branch may not be needed, from before current keyword argument handling
+            kept_frames[i] = false
+        elseif frame.func !== Symbol("macro expansion") # this is part of the next frame
+            callee = nothing
         end
-        return false
     end
-    deleteat!(trace, todelete)
+    keepat!(trace, kept_frames)
+end
+
+function _is_redundant_kwcall(m::Method, callee::Union{Method,Nothing})
+    # `invokelatest(f; kws...)` and the like: without keywords, there is no frame for a builtin
+    m.sig <: Tuple{typeof(Core.kwcall),NamedTuple,Core.Builtin,Vararg} && return true
+    callee === nothing && return false
+    # the method with the body (printed after demangling the argument list)
+    callee.nkw > 0 && return true
+    # a keyword sorter that got the default values of optional positional arguments from `m`
+    StackTraces.is_kwcall_method(callee) && callee.nargs > m.nargs && callee.name === m.name &&
+        callee.file === m.file && callee.line == m.line && return true
+    # the error is that there is no method for these keywords, as if `m` was not called
+    return callee.name === :kwerr && callee.module === Base
 end
 
 # For improved user experience, filter out frames for include() implementation
@@ -1610,6 +1823,19 @@ end
 
 Experimental.register_error_hint(apply_type_unionall_hint_handler, TypeError)
 
+# Display a hint in case the user tries to constrain a type parameter where it is used,
+# e.g. `Foo{T} <: AbstractVector{T<:Integer}`
+function issubtype_typevar_hint_handler(io, ex)
+    @nospecialize
+    if ex.func === :<: && ex.got isa TypeVar
+        T = ex.got.name
+        print(io, "\nHint: `", T, "` is a type variable. To constrain it, write the bound where it is introduced, ",
+              "for example `Foo{", T, "<:Integer} <: AbstractVector{", T, "}` or `Vector{", T, "} where ", T, "<:Integer`.")
+    end
+end
+
+Experimental.register_error_hint(issubtype_typevar_hint_handler, TypeError)
+
 function UndefVarError_hint(io::IO, ex::UndefVarError)
     var = ex.var
     if isdefined(ex, :scope)
@@ -1698,7 +1924,10 @@ function _UndefVarError_warnfor(io::IO, modules, var::Symbol)
             continue
         end
 
-        binding_m = Base.binding_module(m, var)
+        # If an import renamed the variable on the way to `m`, the module that defines it
+        # has no variable of this name, or a different one, so name `m` itself
+        origin = ultimate_binding(tls_world_age(), GlobalRef(m, var)).globalref
+        binding_m = origin.name === var ? origin.mod : m
         if !haskey(to_warn_about, binding_m)
             to_warn_about[binding_m] = [m]
         else

@@ -248,6 +248,12 @@ test_mod_2 = Module()
     @test Base.binding_kind(test_mod_2, :v6) == Base.PARTITION_KIND_CONST
 end
 
+@testset "latestworld-if-toplevel as a value" for run in (jl_eval, fl_eval)
+    ex = Expr(Symbol("latestworld-if-toplevel"))
+    @test run(test_mod, ex) === nothing
+    @test run(test_mod, :((if true; $ex; end,))) === (nothing,)
+end
+
 @testset "decls on functions" begin
     # local
     @gensym func func2
@@ -465,6 +471,23 @@ end
             @test getproperty(test_mod, sym) == [5,7,9]
         else
             @test !isdefined(test_mod, sym)
+        end
+    end
+
+    # decl expr .= val, decl expr .+= val: decl is ignored, but assignment works
+    for (lhs, set, add) in Any[
+            (:(@view a[1:2]),        [7,7,3], [8,9,3]),
+            (:(@view(a[1:2])::Any),  [7,7,3], [8,9,3]),
+            (:(true ? a : b),        [7,7,7], [8,9,10]),
+            (:((b; a)),              [7,7,7], [8,9,10]),
+            (:(a'),                  [7,7,7], [8,9,10]),
+            (:(a .+ b),              [1,2,3], [1,2,3])],
+        (op, result) in ((:(.=), set), (:(.+=), add))
+
+        @testset let ex =
+            Expr(:let, Expr(:block, :(a = [1,2,3]), :(b = [4,5,6])),
+                 Expr(:block, Expr(declkind, Expr(op, lhs, 7)), :a))
+            @test jl_eval(test_mod, ex; edition=JL_NEW_EDITION) == result
         end
     end
 end

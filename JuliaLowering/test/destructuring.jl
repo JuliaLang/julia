@@ -87,6 +87,51 @@ let
 end
 """) == (1, [2,3], 4)
 
+# The target of a slurp can be a pattern
+@test JuliaLowering.include_string(test_mod, """
+let
+    as = [1,2,3,4]
+    (a, (b, cs...)...) = as
+    (a, b, cs)
+end
+""") == (1, 2, [3,4])
+
+@test JuliaLowering.include_string(test_mod, """
+let
+    as = [1,2,3,4]
+    (a, (b, c)..., d) = as
+    (a, b, c, d)
+end
+""") == (1, 2, 3, 4)
+
+@test JuliaLowering.include_string(test_mod, """
+let
+    nt = (a=1, b=2, c=3)
+    (a, (; c, b)...) = nt
+    (a, b, c)
+end
+""") == (1, 2, 3)
+
+@test JuliaLowering.include_string(test_mod, """
+const (ns_const_a, (ns_const_b, ns_const_c)...) = [1,2,3]
+""") == [1,2,3]
+@test test_mod.ns_const_a == 1 && isconst(test_mod, :ns_const_a)
+@test test_mod.ns_const_b == 2 && isconst(test_mod, :ns_const_b)
+@test test_mod.ns_const_c == 3 && isconst(test_mod, :ns_const_c)
+
+@test JuliaLowering.include_string(test_mod, """
+let r = []
+    for (a, (b, c)...) in [(1,2,3), (4,5,6)]
+        push!(r, (a, b, c))
+    end
+    r
+end
+""") == [(1,2,3), (4,5,6)]
+
+@test JuliaLowering.include_string(test_mod, """
+[(a, b, c) for (a, (b, c)...) in [(1,2,3), (4,5,6)]]
+""") == [(1,2,3), (4,5,6)]
+
 end
 
 
@@ -153,6 +198,20 @@ let a = 1
     (x, ys)
 end
 """) == (1, ())
+
+@test JuliaLowering.include_string(test_mod, """
+let a = 1, b = 2, c = 3
+    (x, (y, z)...) = (a, b, c)
+    (x, y, z)
+end
+""") == (1, 2, 3)
+
+@test JuliaLowering.include_string(test_mod, """
+let a = 1, b = 2, c = 3
+    ((x, y)..., z) = (a, b, c)
+    (x, y, z)
+end
+""") == (1, 2, 3)
 
 # dotted rhs in last place
 @test JuliaLowering.include_string(test_mod, """
@@ -233,5 +292,31 @@ const (; pd_const_a, pd_const_b) = (pd_const_a = 1, pd_const_b = 2)
 """) == (pd_const_a = 1, pd_const_b = 2)
 @test test_mod.pd_const_a == 1 && isconst(test_mod, :pd_const_a)
 @test test_mod.pd_const_b == 2 && isconst(test_mod, :pd_const_b)
+
+# Names of only underscores are read as properties, but not assigned
+@test JuliaLowering.include_string(test_mod, """
+let
+    (; a, _, __::Int) = (a=1, _=2, __=3)
+    a
+end
+""") == 1
+@test_throws FieldError JuliaLowering.include_string(test_mod, """
+let
+    (; a, _) = (a=1, b=2)
+end
+""")
+@test JuliaLowering.include_string(test_mod, """
+let f((; a, _), b) = (a, b)
+    f((a=1, _=2), 3)
+end
+""") == (1, 3)
+@test JuliaLowering.include_string(test_mod, """
+[a for (; _, a) in [(a=1, _=2), (a=3, _=4)]]
+""") == [1, 3]
+@test JuliaLowering.include_string(test_mod, """
+const (; pd_const_c, _) = (pd_const_c = 3, _ = 4)
+""") == (pd_const_c = 3, _ = 4)
+@test test_mod.pd_const_c == 3 && isconst(test_mod, :pd_const_c)
+@test !isdefined(test_mod, :_)
 
 end

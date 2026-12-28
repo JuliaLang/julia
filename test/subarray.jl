@@ -649,6 +649,68 @@ end
 @test Array(view(view(reshape(1:13^3, 13, 13, 13), 3:7, 6:6, :), 1:2:5, :, 1:2:5)) ==
     cat([68,70,72],[406,408,410],[744,746,748]; dims=3)
 
+# macros that use `@view` or `@views` on expressions of their caller
+module ViewMacros
+macro view_last(A, i)
+    return :(@view $(esc(A))[$(esc(i)), end])
+end
+macro view_ref(ex)
+    A, inds... = map(esc, ex.args)
+    return :(@view $A[$(inds...)])
+end
+macro views_expr(ex)
+    return :(@views $(esc(ex)))
+end
+macro views_assign(ex, x)
+    return :(@views $(esc(ex)) = $(esc(x)))
+end
+macro views_add(ex, x)
+    A, inds... = map(esc, ex.args)
+    return :(@views $A[$(inds...)] += $(esc(x)))
+end
+macro last_index()
+    return :end
+end
+module Nested
+using ..ViewMacros: @view_ref
+const w = [1, 2]
+macro view_ref2(ex)
+    return :(@view_ref $(Expr(:ref, map(esc, ex.args)...)))
+end
+macro last_w()
+    return :(w[end])
+end
+macro view_at_w(A)
+    return :(@view $(esc(A))[$(@__MODULE__).@last_w])
+end
+macro view_w(i)
+    return :(@view w[$(esc(i))])
+end
+macro plus_one(ex)
+    return :(1 + $(esc(ex)))
+end
+# the variables for `end` are in the value of a `let` that is the whole result
+macro let_view()
+    return :(let z = @view(w[end])[]; z; end)
+end
+macro let_views()
+    return :(@views let z = w[2:end]; z; end)
+end
+macro let_view_plus_one()
+    return :(let z = $(@__MODULE__).@plus_one(@view(w[min(end, 3)])[]); z; end)
+end
+macro let_view_ref()
+    return :(let z = @view_ref(w[min(end, 3)]); z; end)
+end
+macro let_view_at_w()
+    return :(let z = @view(w[$(@__MODULE__).@last_w]); z; end)
+end
+macro let_view_w()
+    return :(let z = $(@__MODULE__).@view_w($(:end)); z; end)
+end
+end
+end
+
 @testset "@view (and replace_ref_begin_end!)" begin
     @test_throws ArgumentError(
         "Invalid use of @view macro: argument must be a reference expression A[...]."
@@ -670,6 +732,9 @@ end
     u = (1,2:3)
     @test X[u...,begin+1:end] == @view X[u...,begin+1:end]
     @test X[(1,)...,(2,)...,2:end] == @view X[(1,)...,(2,)...,2:end]
+    v = ((1,), (2:3,))
+    @test X[1,2:3,2:4] == @view X[(v...)...,begin+1:end]
+    @test X[1,2:3,4] == @view X[(v...)...,end]
 
     # test macro hygiene
     let size=(x,y)-> error("should not happen"), Base=nothing
@@ -736,7 +801,8 @@ end
         @test x == [5,6,35,4]
         x[Y[2:3]] .= 7:8
         @test x == [5,8,7,4]
-        x[(3,)..., ()...] += 3
+        x[(3,)..., ()...] += 1
+        x[(((3,), ())...)...] += 2
         @test x == [5,8,10,4]
         i = Int[]
         # test that lhs expressions in update operations are evaluated only once:
@@ -762,6 +828,7 @@ end
     @test X[begin:end,2,Y[begin+1:end]] == @views X[begin:end,2,Y[begin+1:end]]
     @test X[u...,begin+1:end] == @views X[u...,begin+1:end]
     @test X[(1,)...,(2,)...,2:end] == @views X[(1,)...,(2,)...,2:end]
+    @test X[1,2:3,2:4] == @views X[(v...)...,begin+1:end]
 
     # @views for zero dimensional arrays
     A = Array{Int, 0}(undef)
@@ -771,6 +838,109 @@ end
     # test macro hygiene
     let size=(x,y)-> error("should not happen"), Base=nothing
         @test X[1:end,2,2] == @views X[1:end,2,2]
+    end
+    let length=nothing, (+)=nothing
+        @test X[u...,end] == @view X[u...,end]
+    end
+
+    # test escaped expressions in the result of another macro
+    v = [2,3]
+    @test (ViewMacros.@view_last X v...) == fill(X[2,3,end])
+    @test (ViewMacros.@view_ref X[v...,end]) == fill(X[2,3,4])
+    @test (ViewMacros.@view_ref X[end,v[end],begin+1:end]) == X[2,3,2:4]
+    @test (ViewMacros.@view_ref X[ViewMacros.@view_ref(Y[end-1:end]),1,end]) == X[[2,1],1,4]
+    @test (ViewMacros.Nested.@view_ref2 X[v...,end]) == fill(X[2,3,4])
+    @test (ViewMacros.Nested.@view_at_w Y) == fill(3)
+    @test Y[ViewMacros.Nested.@view_w(end)[]] == Y[2]
+    let nothing
+        @test Y[ViewMacros.Nested.@view_w(end)[]] == Y[2]
+    end
+    @test (ViewMacros.Nested.@let_view) == 2
+    @test (ViewMacros.Nested.@let_views)::SubArray == [2]
+    @test (ViewMacros.Nested.@let_view_plus_one) == 3
+    @test (ViewMacros.Nested.@let_view_ref) == fill(2)
+    @test (ViewMacros.Nested.@let_view_at_w) == fill(2)
+    @test (ViewMacros.Nested.@let_view_w) == fill(2)
+    @test (ViewMacros.@views_expr X[1:end,v[end],end])::SubArray == X[1:2,3,4]
+    @test (ViewMacros.@views_expr sum(Y[begin+1:end])) == 6
+    @test (ViewMacros.@views_expr Y[2:ViewMacros.@last_index]) == Y[2:4]
+    @test (ViewMacros.@view_ref X[v...,ViewMacros.@last_index]) == fill(X[2,3,4])
+    let x = [1,2,3,4]
+        ViewMacros.@views_expr x[2:end] .= x[1:end-1]
+        @test x == [1,1,2,3]
+        ViewMacros.@views_assign x[[begin,end]] [5,6]
+        @test x == [5,1,2,6]
+        ViewMacros.@views_add x[(end,)...] 1
+        @test x == [5,1,2,7]
+    end
+
+    # `begin` and `end` belong to the innermost indexing expression around them
+    @test Y[ViewMacros.@view_ref(v[end])[]] == Y[3]
+    @test Y[ViewMacros.@views_expr v[end]] == Y[3]
+    @test Y[ViewMacros.@views_expr identity(end)] == Y[4]
+    @test Y[@views identity(end)] == Y[4]
+    @test Y[@view(fill(end,2)[1:1])] == Y[[4]]
+end
+
+# macros that use `@view` or `@views` with another macro of their own module
+module PrivateMacroInView
+macro twice(i)
+    return :(2 * $(esc(i)))
+end
+macro view_twice(A, i)
+    return :(@view $(esc(A))[@twice($(esc(i)))])
+end
+macro view_from_twice(A)
+    return quote
+        i = 1
+        @view $(esc(A))[@twice(i):@twice(end - 2)]
+    end
+end
+macro views_twice(ex)
+    return :(@views @twice(sum($(esc(ex)))))
+end
+macro nested(A, i)
+    return :(@views sum(@view $(esc(A))[1:@twice($(esc(i)))]))
+end
+macro increment(A)
+    return :(@views $(esc(A))[@twice(1):end] .+= @twice(5))
+end
+# These return a call of a macro of the module `Escaping`, which escapes its argument once more.
+module Escaping
+macro twice(i)
+    return :(error("this is the wrong macro"))
+end
+macro view_ref(ex)
+    return :(@view $(Expr(:ref, map(esc, ex.args)...)))
+end
+macro views_sum(ex)
+    return :(@views sum($(esc(ex))))
+end
+end
+macro escaped_view_twice(A, i)
+    return :(Escaping.@view_ref $(esc(A))[@twice($(esc(i)))])
+end
+macro escaped_views_twice(A)
+    return :(Escaping.@views_sum $(esc(A))[@twice(1):@twice(2)])
+end
+end
+
+@testset "private macros in `@view` and `@views` in the result of a macro" begin
+    # They have to be found whether or not the module of the caller has a macro with the same name.
+    for def in (nothing, :(macro twice(i); return esc(i); end))
+        m = Module()
+        Core.eval(m, :(const P = $PrivateMacroInView; A = [1, 2, 3, 4]; $def))
+        @test Core.eval(m, :(P.@view_twice A 1)) == fill(2)
+        @test Core.eval(m, :(P.@view_from_twice A)) == 2:4
+        @test Core.eval(m, :(P.@views_twice A[1:2])) == 6
+        @test Core.eval(m, :(P.@nested A 1)) == 3
+        @test Core.eval(m, :(P.@nested A @view(A[P.@view_twice(A, 1)[]])[])) == 10
+        @test Core.eval(m, :(P.@escaped_view_twice A 1)) == fill(2)
+        @test Core.eval(m, :(P.@escaped_view_twice A P.@escaped_view_twice(A, 1)[])) == fill(4)
+        @test Core.eval(m, :(P.@escaped_views_twice A)) == 9
+        Core.eval(m, :(@generated generated_nested(A) = :(P.@nested A 1)))
+        @test Core.eval(m, :(generated_nested(A))) == 3
+        @test Core.eval(m, :(P.@increment A; A)) == [1, 12, 13, 14]
     end
 end
 
@@ -897,6 +1067,30 @@ end
         V = view(a, MyStepRange(2:2:1))
         @test @inferred(Base.unaliascopy(V))::typeof(V) == V
     end
+
+    @testset "ranges that are not trimmed next to indices of other dimensions" begin
+        A = reshape(collect(1:240), 4, 5, 4, 3)
+        r = Base.IdentityUnitRange(2:3)
+        cart = [CartesianIndex(1, 2), CartesianIndex(4, 3)]
+        for I in Any[(1, :, r, :), (r, 2, r, :), (:, 1, 2, r), (r, 2, 1, 1), (2, 3, r, 1),
+                     (1, :, Base.StepRangeLen(1, 1, 3), 1), (1, Base.IdentityUnitRange(3:2), :, 1),
+                     (fill(2), r, :, 1), (r, fill(2), 1, 1), ([1 2; 3 4], r, r, 1), (r, [1 2; 3 4], r, 1),
+                     (cart, r, :), (r, cart, r), (r, 1, cart), (permutedims(cart), r, 1),
+                     (A[:, :, 1, 1] .> 9, r, r), ([CartesianIndex()], 1, :, 1:2:3, Base.StepRangeLen(1, 1, 3))]
+            V = view(A, I...)
+            @test @inferred(Base.unaliascopy(V))::typeof(V) == V
+        end
+
+        # the source of an assignment is copied when it overlaps with the destination
+        A = reshape(collect(1:18), 2, 3, 3, 1)
+        view(A, 1, :, view([3, 1, 2], r), :) .= view(A, 1, :, r, :)
+        @test A[1, :, :, 1] == [7 13 13; 9 15 15; 11 17 17]
+        @test A[2, :, :, 1] == [2 8 14; 4 10 16; 6 12 18]
+        A = reshape(collect(1:5), 5, 1)
+        r = Base.IdentityUnitRange(2:5)
+        view(A, view([5, 1, 2, 3, 4], r), 1) .= view(A, r, 1)
+        @test A == [2; 3; 4; 5; 5;;]
+    end
 end
 
 @testset "issue #27632" begin
@@ -1012,6 +1206,29 @@ end
     @test_throws BoundsError view(A, :, 3, 2, CartesianIndices(()), 1)
 end
 
+@testset "omitted and extra trailing dimensions with offset axes" begin
+    A = reshape(collect(1:24), 4, 3, 2)
+    r = Base.IdentityUnitRange(2:3)
+    for (V, I, J) in ((view(A, [1, 2], r, 1:1), 1:2, 2:3),
+                      (view(A, r, [1, 2], 2:2), 2:3, 1:2),
+                      (view(A, [3, 1], r, Base.IdentityUnitRange(2:2)), 1:2, 2:3))
+        k = first(axes(V, 3))
+        X = [V[i, j, k] for i in I, j in J]
+        IJ = [CartesianIndex(i, j) for i in I, j in J]
+        @test V[I, J] == V[IJ] == X
+        @test V[I, 2] == V[I, 2, k, 1] == [V[i, 2, k] for i in I]
+        @test V[2, J] == V[2, J, k, 1] == [V[2, j, k] for j in J]
+        @test V[I, J, k, 1:1] == reshape(X, 2, 2, 1)
+        @test V[2:4] == X[2:4] # linear indexing
+
+        for inds in ((I, J), (IJ,), (I, J, k, 1))
+            B = copy(A)
+            view(B, parentindices(V)...)[inds...] = -X
+            @test B == [a in X ? -a : a for a in A]
+        end
+    end
+end
+
 @testset "replace_in_print_matrix" begin
     struct MyIdentity <: AbstractMatrix{Bool}
         n :: Int
@@ -1050,6 +1267,38 @@ end
     a = Vector(1:10)
     b = view(a, Base.IdentityUnitRange(4:7))
     @test first(b) == a[Base.first_index(b)]
+end
+
+@testset "logical indexing of an offset vector with a mask of other dimensionality" begin
+    A = collect(1:9)
+    r = Base.IdentityUnitRange(6:9)
+    V = view(A, r)
+    @testset for W in (V, PermutedDimsArray(V, (1,))) # IndexLinear and IndexCartesian
+        for mask in (Bool[isodd(i) for i in 1:9, j in 1:1, k in 1:1],
+                     BitArray(isodd(i) for i in 1:9, j in 1:1, k in 1:1))
+            for M in (view(mask, r, 1:1), view(mask, r, 1:1, 1:1))
+                @test @inferred(W[M]) == @inferred(view(W, M)) == [7, 9]
+                W[M] = [-7, -9]
+                @test A == [1, 2, 3, 4, 5, 6, -7, 8, -9]
+                W[M] .= [7, 9]
+                @test A == 1:9
+            end
+        end
+        for M in (trues(4, 1), view(trues(9, 2), r, 1:2), view(trues(9, 1), r, 1:0), fill(true))
+            @test_throws BoundsError W[M]
+            @test_throws BoundsError view(W, M)
+        end
+    end
+
+    V = view(A, Base.IdentityUnitRange(6:6))
+    @testset for W in (V, PermutedDimsArray(V, (1,))), T in (Array, BitArray)
+        @test @inferred(W[T(fill(true))]) == @inferred(view(W, T(fill(true)))) == [6]
+        @test isempty(W[T(fill(false))]) && isempty(view(W, T(fill(false))))
+        W[T(fill(true))] = [-6]
+        @test A == [1, 2, 3, 4, 5, -6, 7, 8, 9]
+        W[T(fill(true))] .= 6
+        @test A == 1:9
+    end
 end
 
 @testset "StepRangeLen of CartesianIndex-es" begin
@@ -1143,6 +1392,35 @@ end
     end
     @views M[1, :] .= M[inds]
     @test M == [9 5 1; 4 5 6; 7 8 9]
+end
+
+# `Const` is a `DenseArray`, so the aliasing check of two views asks for its element size and pointer
+@testset "views of an `Experimental.Const`; Issue #55075" begin
+    Const = Base.Experimental.Const
+    @testset for a in ([1, 2, 3], ["a", "b", "c"], Union{Int,Nothing}[1, nothing, 3])
+        b = fill!(similar(a), a[1])
+        view(b, 2:3) .= view(Const(a), 2:3)
+        @test b == a
+        fill!(b, a[1])
+        copyto!(view(b, 2:3), view(Const(a), 2:3))
+        @test b == a
+        @test pointer(Const(a), 2) == pointer(a, 2)
+    end
+
+    a = [1, 2, 3, 4]
+    @test Base.mightalias(a, Const(a))
+    @test Base.mightalias(view(a, 1:2), view(Const(a), 2:3))
+    @test !Base.mightalias(view(a, 1:2), view(Const(a), 3:4))
+    @test !Base.mightalias(a, Const(copy(a)))
+    C = @inferred(Base.unaliascopy(Const(a)))::Const{Int,1}
+    @test C == a && !Base.mightalias(a, C)
+    view(a, 2:4) .= view(Const(a), 1:3)
+    @test a == [1, 1, 2, 3]
+    a .= view(Const(a), 4:-1:1)
+    @test a == [3, 2, 1, 1]
+    a = [2, 3, 1]
+    a[Const(a)] = 1:3
+    @test a == [3, 1, 2]
 end
 
 @testset "aliasing check with reshaped subarrays" begin

@@ -98,6 +98,8 @@ static jl_opaque_closure_t *new_opaque_closure(jl_tupletype_t *argt, jl_value_t 
             specptr = NULL; // this will force codegen of the unspecialized version
             callptr = (jl_fptr_args_t)jl_interpret_opaque_closure;
             selected_rt = jl_type_intersection(rt_ub, selected_rt);
+            if (!jl_subtype(selected_rt, rt_ub))
+                selected_rt = rt_ub; // the intersection can be too large
         }
 
         if (callptr == (jl_fptr_args_t)jl_fptr_interpret_call) {

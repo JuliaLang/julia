@@ -7,11 +7,13 @@
 ; CHECK: @jl_fvar_idxs = hidden constant [1 x i32] zeroinitializer
 ; CHECK: @jl_gvar_idxs = hidden constant [0 x i32] zeroinitializer
 ; OPAQUE: @subtarget_cloned_gv = hidden global ptr null
+; OPAQUE: @subtarget_cloned_const = private unnamed_addr global ptr null
 ; OPAQUE: @subtarget_cloned.reloc_slot = hidden global ptr @subtarget_cloned.autoinit_trampoline
+; OPAQUE: @subtarget_cloned_elsewhere.reloc_slot = external hidden global ptr
 ; CHECK: @jl_fvar_count = hidden constant i64 1
 ; OPAQUE: @jl_fvar_ptrs = hidden global [1 x ptr] [ptr @subtarget_cloned]
-; CHECK: @jl_clone_slots = hidden constant [5 x i32]
-; CHECK-SAME: i32 2, i32 0, {{.*}} sub {{.*}}@subtarget_cloned.reloc_slot{{.*}}@jl_clone_slots
+; CHECK: @jl_clone_slots = hidden constant [7 x i32]
+; CHECK-SAME: i32 3, i32 0, {{.*}} sub {{.*}}@subtarget_cloned_const{{.*}} sub {{.*}}@subtarget_cloned.reloc_slot{{.*}}@jl_clone_slots
 ; CHECK: @jl_clone_idxs = hidden constant [13 x i32]
 ; COM: TODO actually check the clone idxs maybe?
 ; OPAQUE: @jl_clone_ptrs = hidden constant [4 x ptr] [ptr @subtarget_cloned.1, ptr @subtarget_cloned.2, ptr @subtarget_cloned, ptr @subtarget_cloned]
@@ -22,6 +24,8 @@
 @jl_fvar_idxs = hidden constant [1 x i32] [i32 0], align 8
 @jl_gvar_idxs = hidden constant [0 x i32] zeroinitializer, align 8
 @subtarget_cloned_gv = hidden global i64* bitcast (i32 (i32)* @subtarget_cloned to i64*), align 8
+; COM: this is written when the image is loaded, so it can't stay constant
+@subtarget_cloned_const = private unnamed_addr constant ptr @subtarget_cloned, align 8
 
 @subtarget_cloned_aliased = alias i32 (i32), i32 (i32)* @subtarget_cloned
 
@@ -73,6 +77,23 @@ define noundef i32 @call_subtarget_cloned_but_not_cloned(i32 noundef %0) #0 {
     ret i32 %2
 }
 
+; COM: a copy of a function of another part of the image, which can only be inlined:
+; COM: the other part defines its slot and its clones
+; CHECK: define available_externally{{.*}}@subtarget_cloned_elsewhere({{.*}}#[[SUBTARGET_CLONED_DEFAULT_ATTRS]]
+; CHECK-NEXT: ret i32 1
+define available_externally hidden noundef i32 @subtarget_cloned_elsewhere(i32 noundef %0) #2 {
+    ret i32 1
+}
+
+; CHECK: define{{.*}}@call_subtarget_cloned_elsewhere({{.*}}#[[CALL_SUBTARGET_CLONED_DEFAULT_ATTRS]]
+; CHECK-NEXT: [[FUNC_PTR:%[0-9]+]] = load{{.*}}@subtarget_cloned_elsewhere.reloc_slot{{.*}}!tbaa ![[TBAA_CONST_METADATA]], !invariant.load
+; CHECK-NEXT: call{{.*}}[[FUNC_PTR]]({{.*}})
+; CHECK: ret i32
+define noundef i32 @call_subtarget_cloned_elsewhere(i32 noundef %0) #3 {
+    %2 = call noundef i32 @subtarget_cloned_elsewhere(i32 noundef %0)
+    ret i32 %2
+}
+
 ; COM: check that the autoinit trampoline is generated correctly
 ; CHECK: define{{.*}}@subtarget_cloned.autoinit_trampoline({{.*}}
 ; CHECK-NEXT: top:
@@ -114,6 +135,18 @@ declare ptr @ijl_autoinit_and_adopt_thread()
 
 ; COM: should not have cloned for fastmath
 ; CHECK-NOT: @subtarget_cloned_but_not_cloned.2
+
+; CHECK: define available_externally{{.*}}@subtarget_cloned_elsewhere.1({{.*}}#[[SUBTARGET_CLONED_CLONEALL_ATTRS]]
+; CHECK-NEXT: ret i32 1
+
+; CHECK: define available_externally{{.*}}@subtarget_cloned_elsewhere.2({{.*}}#[[SUBTARGET_CLONED_FASTMATH_ATTRS]]
+; CHECK-NEXT: ret i32 1
+
+; CHECK: define{{.*}}@call_subtarget_cloned_elsewhere.1({{.*}}#[[CALL_SUBTARGET_CLONED_CLONEALL_ATTRS]]
+; CHECK-NEXT: %2 = call noundef i32 @subtarget_cloned_elsewhere.1(i32 noundef %0)
+
+; CHECK: define{{.*}}@call_subtarget_cloned_elsewhere.2({{.*}}#[[CALL_SUBTARGET_CLONED_FASTMATH_ATTRS]]
+; CHECK-NEXT: %2 = call noundef i32 @subtarget_cloned_elsewhere.2(i32 noundef %0)
 
 ; COM: check for alias being rewritten to a function trampoline
 ; CHECK: define{{.*}}@subtarget_cloned_aliased{{[^.]*}}#[[SUBTARGET_ALIASED_ATTRS:[0-9]+]]

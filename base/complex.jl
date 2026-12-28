@@ -51,10 +51,45 @@ promote_rule(::Type{Complex{T}}, ::Type{S}) where {T<:Real,S<:Real} =
 promote_rule(::Type{Complex{T}}, ::Type{Complex{S}}) where {T<:Real,S<:Real} =
     Complex{promote_type(T,S)}
 
+# for the methods for ranges in range.jl
+const _FloatOrComplex = Union{AbstractFloat, Complex{<:AbstractFloat}}
+const _IntegerOrComplex = Union{Integer, Complex{<:Integer}}
+const _UnsignedOrComplex = Union{Unsigned, Complex{<:Unsigned}}
+const _WrappingOrComplex = Union{_RangeWrappingInteger, Complex{<:_RangeWrappingInteger}}
+
+_wide_step(::Type{Complex{T}}, st::Integer) where {T<:Real} = _wide_step(T, st)
+_wide_step(::Type{Complex{T}}, st::Complex{<:Integer}) where {T<:Real} =
+    Complex(_wide_step(T, real(st)), _wide_step(T, imag(st)))
+# not a `Float64` for a narrower `T`, which would widen the elements of a sum of two ranges
+_wide_step(::Type{Complex{T}}, st::Integer) where {T<:AbstractFloat} = convert(T, st)
+_wide_step(::Type{Complex{T}}, st::Complex{<:Integer}) where {T<:AbstractFloat} = convert(Complex{T}, st)
+int_step(st::Complex{<:Union{UInt8, UInt16, UInt32}}) = Complex(int_step(real(st)), int_step(imag(st)))
+negate(st::Complex{<:Union{UInt8, UInt16, UInt32}}) =
+    sizeof(real(st)) < sizeof(Int) ? Complex(negate(real(st)), negate(imag(st))) : -st
+_wide_ref(::Type{Complex{T}}, ref::Integer) where {T<:_RangeWrappingInteger} = _wide_ref(T, ref)
+_wide_ref(::Type{Complex{T}}, ref::Complex{<:Integer}) where {T<:_RangeWrappingInteger} =
+    Complex(_wide_ref(T, real(ref)), _wide_ref(T, imag(ref)))
+
 widen(::Type{Complex{T}}) where {T} = Complex{widen(T)}
 
 float(::Type{Complex{T}}) where {T<:AbstractFloat} = Complex{T}
 float(::Type{Complex{T}}) where {T} = Complex{float(T)}
+
+# see range.jl
+_range_offset(::Type, i::L, j::L, step::Complex{<:AbstractFloat}) where {L<:Integer} =
+    _range_offset(i, j, step)
+_range_offset(::Type{Complex{T}}, i::L, j::L, step::Integer) where {T<:Real, L<:Integer} =
+    _range_offset(T, i, j, step)
+_range_offset(::Type{Complex{T}}, i::L, j::L, step::Complex{<:Integer}) where {T<:Real, L<:Integer} =
+    Complex(_range_offset(T, i, j, real(step)), _range_offset(T, i, j, imag(step)))
+_range_offset(::Type{Complex{T}}, i::L, j::L, step::Complex{<:Integer}) where {T<:AbstractFloat, L<:Integer} =
+    _range_offset(i, j, convert(Complex{promote_type(T, Float64)}, step))
+unwrapped_step(::Type{T}, r::StepRangeLen{<:Any,<:Any,<:Complex{<:Union{UInt32,UInt64,UInt128}}}) where {T} =
+    Complex(_unwrapped_step(T, r, real, T), _unwrapped_step(T, r, imag, T))
+function wide_step(::Type{T}, r::StepRangeLen{<:Any,<:Any,<:Complex{<:Union{UInt32,UInt64,UInt128}}}) where {T}
+    F = T <: Complex ? real(T) : T
+    return wide_step(r, Complex(_unwrapped_step(T, r, real, F), _unwrapped_step(T, r, imag, F)))
+end
 
 """
     real(z)
@@ -252,6 +287,8 @@ isequal(z::Complex, w::Real) = isequal(real(z),w)::Bool & isequal(imag(z),zero(w
 isequal(z::Real, w::Complex) = isequal(z,real(w))::Bool & isequal(zero(z),imag(w))::Bool
 
 in(x::Complex, r::AbstractRange{<:Real}) = isreal(x) && real(x) in r
+_in_set(x::Complex, r::AbstractRange{<:Real}) =
+    isequal(imag(x), zero(eltype(r))) && _in_set(real(x), r)
 
 const h_imag = 0x32a7a07f3e7cd1f9 % UInt
 const hash_0_imag = hash(0, h_imag)
@@ -358,6 +395,17 @@ muladd(z::Complex, w::Complex, x::Real) =
 
 /(a::R, z::S) where {R<:Real,S<:Complex} = (T = promote_type(R,S); a*inv(T(z)))
 /(z::Complex, x::Real) = Complex(real(z)/x, imag(z)/x)
+
+# The generic `\` conjugates both numbers, which would negate an unsigned imaginary part
+\(x::Union{Real,Complex}, y::Complex{<:Unsigned}) = _unsigned_ldiv(x, y)
+\(x::Complex{<:Unsigned}, y::Union{Real,Complex}) = _unsigned_ldiv(x, y)
+\(x::Complex{<:Unsigned}, y::Complex{<:Unsigned}) = _unsigned_ldiv(x, y)
+_unsigned_ldiv(x, y) = y / x
+function _unsigned_ldiv(x::_IntegerOrComplex, y::_IntegerOrComplex)
+    # `/` can convert both to unsigned numbers, but one of them can be negative
+    u = float(one(promote_type(real(typeof(x)), real(typeof(y)))))
+    return (y*u) / (x*u)
+end
 
 function /(a::Complex{T}, b::Complex{T}) where T<:Real
     are = real(a); aim = imag(a); bre = real(b); bim = imag(b)
@@ -592,6 +640,7 @@ function cis(theta::Real)
 end
 
 function cis(z::Complex)
+    z = float(z)
     v = exp(-imag(z))
     s, c = sincos(real(z))
     Complex(v * c, v * s)
@@ -630,7 +679,7 @@ end
 
 Compute the phase angle in radians of a complex number `z`.
 
-Returns a number `-pi ≤ angle(z) ≤ pi`, and is thus discontinuous
+The result is a number `-pi ≤ angle(z) ≤ pi`, and is thus discontinuous
 along the negative real axis.
 
 See also [`atan`](@ref), [`cis`](@ref), [`rad2deg`](@ref).
@@ -794,7 +843,7 @@ end
 function _cpow(z::Union{T,Complex{T}}, p::Union{T,Complex{T}}) where T
     z = float(z)
     p = float(p)
-    Tf = float(T)
+    Tf = promote_type(typeof(real(z)), typeof(real(p))) # `float(T)` may be `AbstractFloat`
     if isreal(p)
         pᵣ = real(p)
         if isinteger(pᵣ) && abs(pᵣ) < typemax(Int32)
@@ -943,12 +992,14 @@ end
 
 
 function tan(z::Complex)
+    z = float(z)
     zr, zi = reim(z)
     w = tanh(Complex(-zi, zr))
     Complex(imag(w), -real(w))
 end
 
 function asin(z::Complex)
+    z = float(z)
     zr, zi = reim(z)
     if isinf(zr) && isinf(zi)
         return Complex(copysign(oftype(zr,pi)/4, zr),zi)
@@ -986,6 +1037,7 @@ function acos(z::Complex)
 end
 
 function atan(z::Complex)
+    z = float(z)
     w = atanh(Complex(-imag(z),real(z)))
     Complex(imag(w),-real(w))
 end
@@ -997,13 +1049,14 @@ function sinh(z::Complex)
 end
 
 function cosh(z::Complex)
+    z = float(z)
     zr, zi = reim(z)
     cos(Complex(zi,-zr))
 end
 
-function tanh(z::Complex{T}) where T
+function tanh(z::Complex)
     z = float(z)
-    Tf = float(T)
+    Tf = typeof(real(z)) # `float(T)` may be `AbstractFloat`
     Ω = prevfloat(typemax(Tf))
     ξ, η = reim(z)
     if isnan(ξ) && η==0 return Complex(ξ, η) end
@@ -1024,11 +1077,13 @@ function tanh(z::Complex{T}) where T
 end
 
 function asinh(z::Complex)
+    z = float(z)
     w = asin(Complex(-imag(z),real(z)))
     Complex(imag(w),-real(w))
 end
 
 function acosh(z::Complex)
+    z = float(z)
     zr, zi = reim(z)
     if isnan(zr) || isnan(zi)
         if isinf(zr) || isinf(zi)
@@ -1047,9 +1102,9 @@ function acosh(z::Complex)
     Complex(ξ, η)
 end
 
-function atanh(z::Complex{T}) where T
+function atanh(z::Complex)
     z = float(z)
-    Tf = float(T)
+    Tf = typeof(real(z)) # `float(T)` may be `AbstractFloat`
     x, y = reim(z)
     ax = abs(x)
     ay = abs(y)
@@ -1132,6 +1187,8 @@ end
 
 
 float(z::Complex{<:AbstractFloat}) = z
+# the components may have two different types, or a type that is known only at run time
+float(z::Complex{AbstractFloat}) = Complex(real(z), imag(z))
 float(z::Complex) = Complex(float(real(z)), float(imag(z)))
 
 big(::Type{Complex{T}}) where {T<:Real} = Complex{big(T)}
@@ -1161,7 +1218,7 @@ function complex(A::AbstractArray{T}) where T
     if !isconcretetype(T)
         error("`complex` not defined on abstractly-typed arrays; please convert to a more specific type")
     end
-    convert(AbstractArray{typeof(complex(zero(T)))}, A)
+    _convert_elements(complex, A)
 end
 
 ## Machine epsilon for complex ##
@@ -1169,3 +1226,8 @@ end
 eps(z::Complex{<:AbstractFloat}) = hypot(eps(real(z)), eps(imag(z)))
 
 eps(::Type{Complex{T}}) where {T<:AbstractFloat} = sqrt(2*one(T))*eps(T)
+
+## Elements of `LinRange` ##
+
+_lerpi(j, d, a::Complex, b::Complex) =
+    Complex(_lerpi(j, d, real(a), real(b)), _lerpi(j, d, imag(a), imag(b)))

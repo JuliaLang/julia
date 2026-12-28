@@ -145,20 +145,30 @@ end
 #
 # Crude recovery heuristic: bump any tokens which aren't block or bracket
 # closing tokens.
-function bump_closing_token(ps, closing_kind, alternative_closer_hint=nothing)
+#
+# If `error` is set, it replaces the default "Expected ..." message.
+#
+# If `opener`, the token which starts the block, is given, a note points to it when
+# the closing token is missing: this is often noticed only at the end of the file.
+function bump_closing_token(ps, closing_kind, alternative_closer_hint=nothing;
+                            error=nothing, opener=nothing)
     # todo: Refactor with recover() ?
     if peek(ps) == closing_kind
         bump_trivia(ps)
         bump(ps, TRIVIA_FLAG)
         return
     end
-    errmsg = "Expected `$(untokenize(closing_kind))`"
-    if !isnothing(alternative_closer_hint)
-        errmsg *= alternative_closer_hint
+    if isnothing(error)
+        errmsg = "Expected `$(untokenize(closing_kind))`"
+        if !isnothing(alternative_closer_hint)
+            errmsg *= alternative_closer_hint
+        end
+    else
+        errmsg = error
     end
     # We didn't find the closing token. Read ahead in the stream
     mark = position(ps)
-    emit_diagnostic(ps, mark, mark, error=errmsg)
+    emit_diagnostic(ps, mark, mark, error=errmsg * index_begin_hint(ps, closing_kind))
     while true
         k = peek(ps)
         if is_closing_token(ps, k) && !(k in KSet", ;")
@@ -166,11 +176,55 @@ function bump_closing_token(ps, closing_kind, alternative_closer_hint=nothing)
         end
         bump(ps)
     end
+    if !isnothing(opener) && position(ps) == mark
+        # No note if tokens were skipped: the first of them is the likely mistake.
+        emit_diagnostic(ps, byte_range(opener), note="to close this block")
+    end
     # mark as trivia => ignore in AST.
     emit(ps, mark, K"error", TRIVIA_FLAG)
     if peek(ps) == closing_kind
         bump(ps, TRIVIA_FLAG)
     end
+end
+
+# If the syntax error at the next token is likely due to a `begin ... end` block
+# inside `a[...]`, where `begin` is an index, return a hint to append to the error
+# message, and otherwise an empty string.
+#
+# The `begin` has been parsed as an identifier by now, so look for it in the
+# output, back to the innermost open bracket. It was meant to start a block if
+# the error comes directly after it, or if the error is an unexpected `end` and the
+# `begin` stands alone like that of a block:
+#
+# T[x, begin y end]   Error at `y`
+# T[begin x; y end]   Error at `end`
+# a[begin:2, x end]   Error at `end`, but not due to `begin`
+function index_begin_hint(ps::ParseState, closing_kind=K"None")
+    # Before `]`, `end_symbol` doesn't tell, because parse_array resets it
+    ps.end_symbol || closing_kind == K"]" || return ""
+    k = peek(ps, skip_newlines=true)
+    k == K"end" || !is_closing_token(ps, k) || return ""
+    output = ps.stream.output
+    depth = 0
+    next_kind = K"Whitespace"
+    for i in length(output):-1:2
+        is_terminal(output[i]) || continue
+        ki = kind(output[i])
+        if ki in KSet") ] }"
+            depth += 1
+        elseif ki in KSet"( [ {"
+            depth == 0 && break
+            depth -= 1
+        elseif depth == 0 && ki == K"Identifier" && output[i].orig_kind == K"begin" &&
+                (is_whitespace(next_kind) || next_kind == K";") &&
+                !(kind(output[i-1]) in KSet". : @ $") # x.begin, :begin, @begin, $begin
+            return " (inside `T[...]`, `begin` is an index; use `let; ... end` for a block)"
+        end
+        # Except at an `end`, only a `begin` directly before the error matters
+        k == K"end" || is_whitespace(ki) || break
+        next_kind = ki
+    end
+    return ""
 end
 
 # Read tokens until we find an expected closing token.
@@ -213,7 +267,7 @@ end
 function bump_disallowed_space(ps)
     if preceding_whitespace(peek_token(ps))
         bump_trivia(ps, TRIVIA_FLAG, skip_newlines=false,
-                    error="whitespace is not allowed here")
+                    error="whitespace is not allowed here" * index_begin_hint(ps))
     end
 end
 
@@ -312,9 +366,8 @@ function is_unary_op(t, isdot)
 end
 
 # Operators that are both unary and binary
-function is_both_unary_and_binary(t, isdot)
-    k = kind(t)
-    k in KSet"+ +% - -% ⋆ ± ∓" || (k in KSet"$ & ~" && !isdot)
+function is_both_unary_and_binary(t)
+    kind(t) in KSet"+ +% - -% ⋆ ± ∓ $ & ~"
 end
 
 function is_string_macro_suffix(k)
@@ -606,9 +659,12 @@ function parse_assignment_with_initial_ex(ps::ParseState, mark, down::T) where {
     end
 
     if k == K"~"
-        if ps.space_sensitive && preceding_whitespace(t) && !preceding_whitespace(peek_token(ps, 2))
+        if ps.space_sensitive && !isdot && preceding_whitespace(t) &&
+                !preceding_whitespace(peek_token(ps, 2))
             # Unary ~ in space sensitive context is not assignment precedence
-            # [a ~b]  ==>  (hcat a (call-pre ~ b))
+            # [a ~b]   ==>  (hcat a (call-pre ~ b))
+            # but the dotted operator is always infix here
+            # [a .~b]  ==>  (vect (dotcall-i a ~ b))
             return
         end
         # ~ is currently the only assignment-precedence operator which is parsed as a call.
@@ -717,7 +773,8 @@ function parse_cond(ps::ParseState)
         bump(ps, TRIVIA_FLAG)
     else
         # a ? b c  ==>  (? a b (error-t) c)
-        bump_invisible(ps, K"error", TRIVIA_FLAG, error="`:` expected in `?` expression")
+        bump_invisible(ps, K"error", TRIVIA_FLAG,
+                       error="`:` expected in `?` expression" * index_begin_hint(ps))
     end
     t = peek_token(ps; skip_newlines = true)
     if !preceding_whitespace(t)
@@ -981,7 +1038,7 @@ function parse_range(ps::ParseState)
     # x...     ==>  (... x)
     # x:y...   ==>  (... (call-i x : y))
     # x..y...  ==>  (... (call-i x .. y))   # flisp parser fails here
-    if peek(ps) == K"." && peek(ps, 2) == K"." && peek(ps, 3) == K"."
+    if peek_ellipsis(ps)
         bump(ps, TRIVIA_FLAG)
         bump(ps, TRIVIA_FLAG) # second dot
         bump(ps, TRIVIA_FLAG) # third dot
@@ -1029,8 +1086,8 @@ function parse_with_chains(ps::ParseState, down, is_op, chain_ops)
     mark = position(ps)
     down(ps)
     while ((isdot, isassign, t) = peek_dotted_op_token(ps); is_op(t) && !isassign)
-        if ps.space_sensitive && preceding_whitespace(t) &&
-                is_both_unary_and_binary(t, isdot) &&
+        if ps.space_sensitive && !isdot && preceding_whitespace(t) &&
+                is_both_unary_and_binary(t) &&
                 !preceding_whitespace(peek_token(ps, 2))
             # The following is two elements of a hcat
             # [x +y]     ==>  (hcat x (call-pre + y))
@@ -1039,6 +1096,8 @@ function parse_with_chains(ps::ParseState, down, is_op, chain_ops)
             # [x +₁y]    ==>  (vect (call-i x +₁ y))
             # [x+y+z]    ==>  (vect (call-i x + y z))
             # [x+y + z]  ==>  (vect (call-i x + y z))
+            # Dotted operators are always infix here
+            # [x .+y]    ==>  (vect (dotcall-i x + y))
             break
         end
         bump_dotted(ps, isdot, t, remap_kind=K"Identifier")
@@ -1064,7 +1123,7 @@ function parse_chain(ps::ParseState, down, op_kind)
             break
         end
         if ps.space_sensitive && preceding_whitespace(t) &&
-            is_both_unary_and_binary(t, false) &&
+            is_both_unary_and_binary(t) &&
             !preceding_whitespace(peek_token(ps, 2))
             # [x +y]  ==>  (hcat x (call-pre + y))
             break
@@ -1229,12 +1288,14 @@ function parse_unary(ps::ParseState)
     bump_trivia(ps)
     (op_dotted, op_isassign, op_t) = peek_dotted_op_token(ps)
     op_k = kind(op_t)
+    # `..` is peeked as a dotted K".", but it's neither syntactic nor broadcast
+    is_dotdot = op_dotted && op_k == K"."
     if (
             !is_operator(op_k)           ||
             is_word_operator(op_k)       ||
             (op_k in KSet": ' .'")       ||
             (is_syntactic_unary_op(op_k) && !op_dotted) ||
-            is_syntactic_operator(op_k)
+            (is_syntactic_operator(op_k) && !is_dotdot)
         )
         # `op_t` is not an initial operator
         # :T      ==>  (quote-: T)
@@ -1393,6 +1454,7 @@ function parse_unary(ps::ParseState)
             # /x     ==>  (call-pre (error /) x)
             # +₁ x   ==>  (call-pre (error +₁) x)
             # .<: x  ==>  (dotcall-pre (error (. <:)) x)
+            # ..x    ==>  (call-pre (error (DotsIdentifier-2)) x)
             bump_dotted(ps, op_dotted, op_t, emit_dot_node=true, remap_kind=K"Identifier")
             op_pos = emit(ps, mark, K"error", error="not a unary operator")
         end
@@ -1401,7 +1463,7 @@ function parse_unary(ps::ParseState)
             reset_node!(ps, op_pos, flags=TRIVIA_FLAG)
             emit(ps, mark, op_k, PREFIX_OP_FLAG)
         else
-            emit(ps, mark, op_dotted ? K"dotcall" : K"call", PREFIX_OP_FLAG)
+            emit(ps, mark, op_dotted && !is_dotdot ? K"dotcall" : K"call", PREFIX_OP_FLAG)
         end
     end
 end
@@ -1416,7 +1478,7 @@ end
 # flisp: parse-factor
 function parse_factor(ps::ParseState)
     mark = position(ps)
-    parse_call(ps)
+    parse_call(ps, true)
     parse_factor_with_initial_ex(ps, mark)
 end
 
@@ -1473,15 +1535,20 @@ end
 # parse function call, indexing, dot, and transpose expressions
 # also handles looking for syntactic reserved words
 #
+# `maybe_arrow_args` is true if this may be the start of the left hand side of
+# `->`. Only there are parentheses which come right before `->` an argument list:
+# (x)->y     ==>  (-> (tuple-p x) y)
+# a::(T)->y  ==>  (-> (tuple (::-i a (parens T))) y)
+#
 # flisp: parse-call
-function parse_call(ps::ParseState)
+function parse_call(ps::ParseState, maybe_arrow_args=false)
     if peek_initial_reserved_words(ps)
         parse_resword(ps)
     else
         mark = position(ps)
         # f(x)   ==>  (call f x)
         # $f(x)  ==>  (call ($ f) x)
-        parse_unary_prefix(ps)
+        parse_unary_prefix(ps, maybe_arrow_args)
         parse_call_chain(ps, mark)
     end
 end
@@ -1493,7 +1560,7 @@ end
 # $a   ==>  ($ a)
 #
 # flisp: parse-unary-prefix
-function parse_unary_prefix(ps::ParseState, has_unary_prefix=false)
+function parse_unary_prefix(ps::ParseState, maybe_arrow_args=false)
     mark = position(ps)
     (isdot, isassign, t) = peek_dotted_op_token(ps)
     k = kind(t)
@@ -1512,7 +1579,7 @@ function parse_unary_prefix(ps::ParseState, has_unary_prefix=false)
                 # $a   ==>  ($ a)
                 # $$a  ==>  ($ ($ a))
                 # $&a  ==>  ($ (& a))
-                parse_unary_prefix(ps, true)
+                parse_unary_prefix(ps)
             end
             # Only need PREFIX_OP_FLAG for ::
             f = k == K"::" ? PREFIX_OP_FLAG : EMPTY_FLAGS
@@ -1520,7 +1587,7 @@ function parse_unary_prefix(ps::ParseState, has_unary_prefix=false)
         end
     else
         # .&(x,y)  ==>  (call .& x y)
-        parse_atom(ps, true, has_unary_prefix)
+        parse_atom(ps, true, maybe_arrow_args)
     end
 end
 
@@ -1561,12 +1628,21 @@ function parse_call_chain(ps::ParseState, mark, is_macrocall=false)
         maybe_strmac_1 = false
         t = peek_token(ps)
         k = kind(t)
+        # Check if this is a dotted operator like .=, .+, .. or ..., not field
+        # access. In a dotted operator there's no whitespace after the dot. If
+        # so, let the appropriate parser handle it.
+        is_dotop = k == K"." && let t2 = peek_token(ps, 2), k2 = kind(t2)
+            !preceding_whitespace(t2) && is_operator(k2) && !is_word_operator(k2) &&
+                !(k2 in KSet": $ ' ?") &&
+                # `:=` has no dotted form: `A.:=` is a field access, `a .:= b` an error
+                (k2 != K":=" || preceding_whitespace(t))
+        end
         if !is_macrocall && ps.space_sensitive && preceding_whitespace(t) &&
                 k in KSet"( [ { \" \"\"\" ` ```"
             # [f (x)]  ==>  (hcat f (parens x))
             # [f x]    ==>  (hcat f x)
             break
-        elseif is_macrocall && (preceding_whitespace(t) || !(k in KSet"( [ { ' ."))
+        elseif is_macrocall && (preceding_whitespace(t) || is_dotop || !(k in KSet"( [ { ' ."))
             # Macro calls with space-separated arguments
             # @foo a b    ==> (macrocall (macro_name foo) a b)
             # @foo (x)    ==> (macrocall (macro_name foo) (parens x))
@@ -1577,6 +1653,8 @@ function parse_call_chain(ps::ParseState, mark, is_macrocall=false)
             # A.@x y      ==> (macrocall (. A (macro_name x)) y)
             # A.@var"#" a ==> (macrocall (. A (macro_name (var #))) a)
             # @+x y       ==> (macrocall (macro_name +) x y)
+            # @foo.+x y   ==> (macrocall (macro_name foo) (dotcall-pre + x) y)
+            # @foo...     ==> (macrocall (macro_name foo) (error (DotsIdentifier-3)))
             # A.@.x       ==> (macrocall (. A (macro_name .)) x)
             maybe_parsed_macro_name(ps, processing_macro_name, mark)
             let ps = with_space_sensitive(ps)
@@ -1679,14 +1757,7 @@ function parse_call_chain(ps::ParseState, mark, is_macrocall=false)
                 emit(ps, mark, outk, cflags | set_numeric_flags(dim))
                 check_ncat_compat(ps, mark, ckind)
             end
-        elseif k == K"."
-            # Check if this is a dotted operator, not field access
-            k2 = peek(ps, 2)
-            if is_operator(k2) && !is_word_operator(k2) && k2 != K":" && k2 != K"$" && k2 != K"'" && k2 != K"?"
-                # This is a dotted operator like .=, .+, etc., not field access
-                # Let the appropriate parser handle it
-                break
-            end
+        elseif k == K"." && !is_dotop
             # x .y  ==>  (. x (error-t) y)
             bump_disallowed_space(ps)
             emark = position(ps)
@@ -1793,6 +1864,8 @@ function parse_call_chain(ps::ParseState, mark, is_macrocall=false)
                 end
                 # Field/property syntax
                 # f.x.y ==> (. (. f x) y)
+                # A. *  ==> (. A *)
+                # A.:=  ==> (. A :=)
                 parse_atom(ps, false)
                 if saw_misplaced_atsym
                     emit(ps, macro_name_mark, K"macro_name")
@@ -1907,7 +1980,8 @@ end
 # flisp: parse-resword
 function parse_resword(ps::ParseState)
     bump_trivia(ps, skip_newlines=true)
-    word = peek(ps)
+    opener = peek_full_token(ps)
+    word = kind(opener)
     v_1_14_break_cont_ret = ps.stream.version >= (1,14)
     if v_1_14_break_cont_ret && (word == K"break" || word == K"continue" || word == K"return")
         # "Non-delimited" reserved words don't have an `end` delimiter and
@@ -1928,7 +2002,7 @@ function parse_resword(ps::ParseState)
         # begin\na\nb\nend  ==>  (block a b)
         bump(ps, TRIVIA_FLAG)
         parse_block_inner(ps, parse_docstring)
-        bump_closing_token(ps, K"end")
+        bump_closing_token(ps, K"end"; opener)
         emit(ps, mark, K"block")
         if word == K"quote"
             # quote end       ==>  (quote (block))
@@ -1941,7 +2015,7 @@ function parse_resword(ps::ParseState)
         bump(ps, TRIVIA_FLAG)
         parse_cond(ps)
         parse_block(ps)
-        bump_closing_token(ps, K"end")
+        bump_closing_token(ps, K"end"; opener)
         emit(ps, mark, K"while")
     elseif word == K"for"
         # for x in xs end  ==>  (for (iteration (in x xs)) (block))
@@ -1949,7 +2023,7 @@ function parse_resword(ps::ParseState)
         bump(ps, TRIVIA_FLAG)
         parse_iteration_specs(ps)
         parse_block(ps)
-        bump_closing_token(ps, K"end")
+        bump_closing_token(ps, K"end"; opener)
         emit(ps, mark, K"for")
     elseif word == K"let"
         bump(ps, TRIVIA_FLAG)
@@ -1979,7 +2053,7 @@ function parse_resword(ps::ParseState)
         end
         # let\na\nb\nend    ==>  (let (block) (block a b))
         parse_block(ps)
-        bump_closing_token(ps, K"end")
+        bump_closing_token(ps, K"end"; opener)
         emit(ps, mark, K"let")
     elseif word == K"if"
         parse_if_elseif(ps)
@@ -2032,7 +2106,7 @@ function parse_resword(ps::ParseState)
             # function f() \n a \n b end  ==> (function (call f) (block a b))
             # function f() end            ==> (function (call f) (block))
             parse_block(ps)
-            bump_closing_token(ps, K"end")
+            bump_closing_token(ps, K"end"; opener)
             emit(ps, mark, word)
         else
             # Function/macro definition with no methods
@@ -2058,7 +2132,7 @@ function parse_resword(ps::ParseState)
         bump(ps, TRIVIA_FLAG)
         parse_subtype_spec(ps)
         bump_semicolon_trivia(ps)
-        bump_closing_token(ps, K"end")
+        bump_closing_token(ps, K"end"; opener)
         emit(ps, mark, K"abstract")
     elseif word in KSet"struct mutable"
         # struct A <: B \n a::X \n end  ==>  (struct (<: A B) (block (::-i a X)))
@@ -2076,7 +2150,7 @@ function parse_resword(ps::ParseState)
         bump(ps, TRIVIA_FLAG)
         parse_subtype_spec(ps)
         parse_block(ps, ps1->parse_docstring(ps1, parse_struct_field))
-        bump_closing_token(ps, K"end")
+        bump_closing_token(ps, K"end"; opener)
         emit(ps, mark, K"struct", is_mut ? MUTABLE_FLAG : EMPTY_FLAGS)
     elseif word == K"primitive"
         # primitive type A 32 end             ==> (primitive A 32)
@@ -2091,14 +2165,14 @@ function parse_resword(ps::ParseState)
             parse_cond(ps)
         end
         bump_semicolon_trivia(ps)
-        bump_closing_token(ps, K"end")
+        bump_closing_token(ps, K"end"; opener)
         emit(ps, mark, K"primitive")
     elseif word == K"typegroup"
         # Grouped type definitions (mutually recursive)
         # typegroup struct A ... end end  ==> (typegroup (block ...))
         bump(ps, TRIVIA_FLAG)
         parse_block(ps, parse_docstring)
-        bump_closing_token(ps, K"end")
+        bump_closing_token(ps, K"end"; opener)
         emit(ps, mark, K"typegroup")
         min_supported_version(v"1.14", ps, mark, "typegroup")
     elseif word == K"try"
@@ -2186,7 +2260,7 @@ function parse_resword(ps::ParseState)
         # module A \n a \n b \n end  ==>  (module A (block a b))
         # module A \n "x"\na \n end  ==>  (module A (block (doc (string "x") a)))
         parse_block(ps, parse_public)
-        bump_closing_token(ps, K"end")
+        bump_closing_token(ps, K"end"; opener)
         emit(ps, mark, K"module",
              word == K"baremodule" ? BARE_MODULE_FLAG : EMPTY_FLAGS)
     elseif word in KSet"export public"
@@ -2213,7 +2287,8 @@ end
 # if a xx elseif b yy else zz end   ==>  (if a (block xx) (elseif b (block yy) (block zz)))
 function parse_if_elseif(ps, is_elseif=false, is_elseif_whitespace_err=false)
     mark = position(ps)
-    word = peek(ps)
+    opener = peek_full_token(ps)
+    word = kind(opener)
     if is_elseif_whitespace_err
         # Only get here on recovery from error case - pretend we're parsing elseif.
         word = K"elseif"
@@ -2252,7 +2327,7 @@ function parse_if_elseif(ps, is_elseif=false, is_elseif_whitespace_err=false)
         end
     end
     if !is_elseif
-        bump_closing_token(ps, K"end")
+        bump_closing_token(ps, K"end"; opener)
     end
     emit(ps, mark, word)
 end
@@ -2336,8 +2411,11 @@ function parse_function_signature(ps::ParseState, is_function::Bool)
                 # If token_after_paren is a newline, this is an anonymous function
                 has_newline_after_paren = _maybe_grouping_parens && token_after_paren == K"NewlineWs"
                 # Get the next significant token to determine if we need to parse a call
-                next_kind = peek(ps, 2, skip_newlines=_maybe_grouping_parens && !has_newline_after_paren)
-                _needs_parse_call = next_kind ∈ KSet"( ."
+                skip_newlines = _maybe_grouping_parens && !has_newline_after_paren
+                next_kind = peek(ps, 2, skip_newlines=skip_newlines)
+                # In `function (x) ..(x, 1) end`, `..` starts the body
+                _needs_parse_call = next_kind == K"(" ||
+                    (next_kind == K"." && peek(ps, 3, skip_newlines=skip_newlines) != K".")
                 _is_anon_func = (!_needs_parse_call && !_parsed_call) || had_commas
                 return (needs_parameters      = _is_anon_func,
                         is_anon_func          = _is_anon_func,
@@ -2354,6 +2432,7 @@ function parse_function_signature(ps::ParseState, is_function::Bool)
                 # function (x,y) end    ==>  (function (tuple-p x y) (block))
                 # function (x=1) end    ==>  (function (tuple-p (= x 1)) (block))
                 # function (;x=1) end   ==>  (function (tuple-p (parameters (= x 1))) (block))
+                # function (x) ..(x) end ==> (function (tuple-p x) (block (call (DotsIdentifier-2) x)))
                 # function (f(x),) end  ==>  (function (tuple-p (call f x)) (block))
                 ambiguous_parens = opts.maybe_grouping_parens &&
                                    peek_behind(ps).kind in KSet"macrocall $"
@@ -2397,8 +2476,9 @@ function parse_function_signature(ps::ParseState, is_function::Bool)
         # function A.f()   end    ==>  (function (call (. A f)) (block))
         parse_call_chain(ps, mark)
         sig_kind = peek_behind(ps).kind
-        if sig_kind in KSet"Identifier var $" && peek(ps, skip_newlines=true) == K"end"
+        if sig_kind in KSet"Identifier DotsIdentifier var $" && peek(ps, skip_newlines=true) == K"end"
             # function f end ==> (function f)
+            # function .. end ==> (function (DotsIdentifier-2))
             # function $f end ==> (function $f)
             return false
         elseif sig_kind == K"macrocall"
@@ -2448,6 +2528,7 @@ end
 # flisp: embedded in parse_resword
 function parse_try(ps)
     mark = position(ps)
+    opener = peek_full_token(ps)
     bump(ps, TRIVIA_FLAG)
     parse_block(ps)
     has_catch = false
@@ -2497,7 +2578,7 @@ function parse_try(ps)
         # try x end  ==>  (try (block x) (error-t))
         bump_invisible(ps, K"error", TRIVIA_FLAG)
     end
-    bump_closing_token(ps, K"end")
+    bump_closing_token(ps, K"end"; opener)
     emit(ps, mark, K"try")
     if missing_recovery
         emit_diagnostic(ps, mark, error="try without catch or finally")
@@ -2516,9 +2597,10 @@ function parse_catch(ps::ParseState)
     else
         # try x catch e y end   ==>  (try (block x) (catch e (block y)))
         # try x catch $e y end  ==>  (try (block x) (catch ($ e) (block y)))
+        # try x catch ..; y end ==>  (try (block x) (catch (DotsIdentifier-2) (block y)))
         m = position(ps)
         parse_eq_star(ps)
-        if !(peek_behind(ps).kind in KSet"Identifier var $")
+        if !(peek_behind(ps).kind in KSet"Identifier DotsIdentifier var $")
             # try x catch e+3 y end  ==>  (try (block x) (catch (error (call-i e + 3)) (block y)))
             emit(ps, m, K"error", error="a variable name is expected after `catch`")
         end
@@ -2530,6 +2612,7 @@ end
 # flisp: parse-do
 function parse_do(ps::ParseState)
     mark = position(ps)
+    opener = peek_full_token(ps)
     bump(ps, TRIVIA_FLAG) # do
     ps = normal_context(ps)
     m = position(ps)
@@ -2545,29 +2628,46 @@ function parse_do(ps::ParseState)
     end
     emit(ps, m, K"tuple")
     parse_block(ps)
-    bump_closing_token(ps, K"end")
+    bump_closing_token(ps, K"end"; opener)
     emit(ps, mark, K"do")
 end
 
 function _is_valid_macro_name(peektok)
-    return !is_error(peektok.kind) && (peektok.is_leaf || peektok.kind == K"var")
+    k = peektok.kind
+    return !is_error(k) && !is_literal(k) && (peektok.is_leaf || k == K"var")
 end
 
 # flisp: parse-macro-name
 function parse_macro_name(ps::ParseState)
     # @! x   ==>  (macrocall @! x)
     # @.. x  ==>  (macrocall (macro_name ..) x)
+    # @... x ==>  (macrocall (macro_name (error (DotsIdentifier-3))) x)
     # @$ x   ==>  (macrocall (macro_name $) x)
     # @var"#" x   ==>  (macrocall (macro_name (var #)) x)
     bump_disallowed_space(ps)
     mark = position(ps)
+    t = peek_token(ps, skip_newlines=false)
+    if is_prec_compound_assign(t)
+        # `+=` is lexed as two tokens, but it's a single name here
+        # @+= x  ==>  (macrocall (macro_name +=) x)
+        bump_glue(ps, K"Identifier", EMPTY_FLAGS)
+        #v1.13: @+%= x  ==>  (macrocall (macro_name (error +%=)) x)
+        min_supported_wrapping_arithmetic_op(ps, mark, t)
+        return
+    end
     parse_atom(ps, false)
     b = peek_behind(ps, skip_parens=false)
     if b.kind == K"parens"
         emit_diagnostic(ps, mark,
             warning="parenthesizing macro names is unnecessary")
+        b = peek_behind(ps)
+        if b.kind == K"DotsIdentifier" && numeric_flags(b.flags) == 3
+            # @(...) x  ==>  (macrocall (macro_name (error (parens (DotsIdentifier-3)))) x)
+            emit(ps, mark, K"error", error="invalid macro name")
+        end
     elseif !_is_valid_macro_name(b)
         # @[x] y z  ==>  (macrocall (macro_name (error (vect x))) y z)
+        # @true x   ==>  (macrocall (macro_name (error true)) x)
         emit(ps, mark, K"error", error="invalid macro name")
     end
 end
@@ -2621,6 +2721,12 @@ function parse_import_atsym(ps::ParseState, allow_quotes=true)
         end
         ok = (b.is_leaf  && (b.kind == K"Identifier" || is_operator(b.kind))) ||
              (!b.is_leaf && (b.kind in KSet"$ var" || b.kind == K"DotsIdentifier"))
+        if b.kind == K"op="
+            # Only the operator itself is a name
+            # import A.:+=   ==>  (import (importpath A (quote-: (op= +))))
+            # export (x+=1)  ==>  (export (error (parens (op= x + 1))))
+            ok = first_child_position(ps, pos) == last_child_position(ps, pos)
+        end
         if !ok
             emit(ps, mark, K"error", error="expected identifier")
         end
@@ -2682,7 +2788,7 @@ end
 # flisp: parse-import
 function parse_import(ps::ParseState, word, has_import_prefix)
     mark = position(ps)
-    parse_import_path(ps)
+    parse_import_path(ps, has_import_prefix)
     # import A: x, y   ==>  (import (: (importpath A) (importpath x) (importpath y)))
     if peek(ps) == K"as"
         # import A as B     ==>  (import (as (importpath A) B))
@@ -2706,9 +2812,23 @@ function parse_import(ps::ParseState, word, has_import_prefix)
 end
 
 # flisp: parse-import-path
-function parse_import_path(ps::ParseState)
+function parse_import_path(ps::ParseState, has_import_prefix)
     mark = position(ps)
     bump_trivia(ps)
+    if has_import_prefix && peek(ps) == K"." && peek(ps, 2) == K"." &&
+            !preceding_whitespace(peek_token(ps, 2)) &&
+            (k = peek(ps, 3); is_closer_or_newline(ps, k) || k == K"as")
+        # Without a name after them, two dots are the .. operator
+        # import A: ..       ==>  (import (: (importpath A) (importpath (DotsIdentifier-2))))
+        # import A: .., x    ==>  (import (: (importpath A) (importpath (DotsIdentifier-2)) (importpath x)))
+        # import A: .. as x  ==>  (import (: (importpath A) (as (importpath (DotsIdentifier-2)) x)))
+        #v1.14: import A: ..  ==>  (import (: (importpath A) (importpath (error (DotsIdentifier-2)))))
+        dotmark = position(ps)
+        bump_dotted(ps, true, peek_token(ps, 2))
+        min_supported_version(v"1.15", ps, dotmark, "importing `..` without parentheses")
+        emit(ps, mark, K"importpath")
+        return
+    end
     # The tokenizer produces conjoined dotted tokens .. and ...
     # When parsing import we must split these into single dots
     # import .A     ==> (import (importpath . A))
@@ -2808,17 +2928,8 @@ function peek_skip_newline_in_gen(ps::ParseState, n=1)
     return k
 end
 
-# parse comma-separated "assignment" but allowing `in` and `∈` as assignment operators
-#
-# i = rhs   ==>  (= i rhs)
-# i in rhs  ==>  (= i rhs)
-# i ∈ rhs   ==>  (= i rhs)
-#
-# i = 1:10       ==>  (= i (call : 1 10))
-# (i,j) in iter  ==>  (= (tuple-p i j) iter)
-#
-# flisp: parse-iteration-spec
-function parse_iteration_spec(ps::ParseState)
+# Parse the left hand side of an iteration spec
+function parse_iteration_lhs(ps::ParseState)
     mark = position(ps)
     # Handle `outer` contextual keyword
     parse_pipe_lt(with_space_sensitive(ps))
@@ -2835,12 +2946,42 @@ function parse_iteration_spec(ps::ParseState)
             emit(ps, mark, K"outer")
         end
     end
+end
+
+# parse comma-separated "assignment" but allowing `in` and `∈` as assignment operators
+#
+# i = rhs   ==>  (= i rhs)
+# i in rhs  ==>  (= i rhs)
+# i ∈ rhs   ==>  (= i rhs)
+#
+# i = 1:10       ==>  (= i (call : 1 10))
+# (i,j) in iter  ==>  (= (tuple-p i j) iter)
+#
+# flisp: parse-iteration-spec
+function parse_iteration_spec(ps::ParseState)
+    mark = position(ps)
+    parse_iteration_lhs(ps)
+    lhs_end = position(ps)
+    has_comma = peek(ps) == K","
+    while peek(ps) == K","
+        # Not valid, but what is missing depends on what comes after the list:
+        # parentheses if it is `in`, else the iterator of the first element.
+        bump(ps, TRIVIA_FLAG)
+        parse_iteration_lhs(ps)
+    end
     if peek_skip_newline_in_gen(ps) in KSet"= in ∈"
+        if has_comma
+            # x, y in iter  ==>  (iteration (in (error (tuple x y)) iter))
+            emit(ps, mark, K"tuple")
+            emit(ps, mark, K"error",
+                 error="invalid iteration spec: destructuring requires parentheses, as in `(x, y) in iter`")
+        end
         bump(ps, TRIVIA_FLAG)
         parse_pipe_lt(ps)
     else
         # Recovery heuristic
-        recover(ps, error="invalid iteration spec: expected one of `=` `in` or `∈`") do ps, k
+        # x in xs, a, b  ==>  (iteration (in x xs) (in a (error b)))
+        recover(ps, mark=lhs_end, error="invalid iteration spec: expected one of `=` `in` or `∈`") do ps, k
             k in KSet", NewlineWs" || is_closing_token(ps, k)
         end
         # Or try parse_pipe_lt ???
@@ -3222,7 +3363,7 @@ end
 # *very* overloaded!
 #
 # flisp: parse-paren / parse-paren-
-function parse_paren(ps::ParseState, check_identifiers=true, has_unary_prefix=false)
+function parse_paren(ps::ParseState, check_identifiers=true, maybe_arrow_args=false)
     ps = ParseState(ps, range_colon_enabled=true,
                     space_sensitive=false,
                     where_enabled=true,
@@ -3230,15 +3371,17 @@ function parse_paren(ps::ParseState, check_identifiers=true, has_unary_prefix=fa
     mark = position(ps)
     @check peek(ps) == K"("
     bump(ps, TRIVIA_FLAG) # K"("
-    (_isdot, isassign, tok) = peek_dotted_op_token(ps)
+    (isdot, isassign, tok) = peek_dotted_op_token(ps)
     k = kind(tok)
     if k == K")"
         # ()  ==>  (tuple-p)
         bump(ps, TRIVIA_FLAG)
         emit(ps, mark, K"tuple", PARENS_FLAG)
-    elseif is_syntactic_operator(k) || isassign
+    elseif (is_syntactic_operator(k) && !(isdot && k == K".")) || isassign
         # allow :(=) etc in unchecked contexts, eg quotes
         # :(=)  ==>  (quote-: (parens =))
+        # `..` is peeked as a dotted K"." but isn't syntactic, so it goes below
+        # (.., x)  ==>  (tuple-p (DotsIdentifier-2) x)
         parse_atom(ps, check_identifiers)
         bump_closing_token(ps, K")")
         emit(ps, mark, K"parens")
@@ -3256,7 +3399,7 @@ function parse_paren(ps::ParseState, check_identifiers=true, has_unary_prefix=fa
         opts = parse_brackets(ps, K")", bare_parens=true) do had_commas, had_splat, num_semis, num_subexprs
             is_tuple = had_commas || (had_splat && num_semis >= 1) ||
                        (initial_semi && (num_semis == 1 || num_subexprs > 0)) ||
-                       (peek(ps, 2) == K"->" && (peek_behind(ps).kind != K"where" && !has_unary_prefix))
+                       (maybe_arrow_args && peek(ps, 2) == K"->" && peek_behind(ps).kind != K"where")
             return (needs_parameters=is_tuple,
                     is_tuple=is_tuple,
                     is_block=num_semis > 0)
@@ -3387,7 +3530,21 @@ function parse_brackets(after_parse::F,
         end
     end
     release_positions(ps.stream, params_positions)
-    bump_closing_token(ps, closing_kind, " or `,`")
+    errmsg = nothing
+    if closing_kind == K"]"
+        # A space separates array elements after a comma did. Either of them can
+        # be the mistake, so don't just ask for another `,`. At a newline, a
+        # missing `,` or `]` is more likely.
+        # [x, y z]     ==>  (vect x y (error-t z))
+        # [x, y; z w]  ==>  (vect x y (parameters z) (error-t w))
+        t = peek_token(ps, skip_newlines=false)
+        if preceding_whitespace(t) && kind(t) != K"NewlineWs" && !is_closing_token(ps, t)
+            errmsg = "cannot mix comma and space separators in an array expression"
+        end
+    end
+    # Do not suggest a `,` if the unexpected token is one, as in `f(,)`
+    bump_closing_token(ps, closing_kind, peek(ps) == K"," ? nothing : " or `,`",
+                       error=errmsg)
     return (; opts..., delim_flags=trailing_comma ? TRAILING_COMMA_FLAG : EMPTY_FLAGS)
 end
 
@@ -3584,7 +3741,9 @@ function parse_string(ps::ParseState, raw::Bool)
     else
         # Missing delimiter recovery
         # "str   ==> (string "str" (error-t))
-        bump_invisible(ps, K"error", TRIVIA_FLAG, error="unterminated string literal")
+        # The message is emitted in validate_tokens() when all errors inside of
+        # the string are known.
+        bump_invisible(ps, K"error", TRIVIA_FLAG)
     end
     # String interpolations
     # "$x$y$z"  ==> (string x y z)
@@ -3629,7 +3788,7 @@ end
 # the syntactic operators or closing tokens.
 #
 # flisp: parse-atom
-function parse_atom(ps::ParseState, check_identifiers=true, has_unary_prefix=false)
+function parse_atom(ps::ParseState, check_identifiers=true, maybe_arrow_args=false)
     bump_trivia(ps)
     mark = position(ps)
     (leading_dot, leading_isassign, leading_tok) = peek_dotted_op_token(ps)
@@ -3642,7 +3801,7 @@ function parse_atom(ps::ParseState, check_identifiers=true, has_unary_prefix=fal
             # .   ==> (error .)
             emit(ps, mark, K"error", error="invalid identifier")
         end
-    elseif kind(leading_tok) == K"." && peek(ps, 2) == K"." && peek(ps, 3) == K"."
+    elseif leading_kind == K"." && peek_ellipsis(ps)
         # ...
         bump(ps, TRIVIA_FLAG)
         bump(ps, TRIVIA_FLAG)
@@ -3689,8 +3848,10 @@ function parse_atom(ps::ParseState, check_identifiers=true, has_unary_prefix=fal
                 bump(ps, TRIVIA_FLAG)
             else
                 # 'a  ==>  (char 'a' (error-t))
-                bump_invisible(ps, K"error", TRIVIA_FLAG,
-                               error="unterminated character literal")
+                bump_invisible(ps, K"error", TRIVIA_FLAG)
+                # Start at the opening quote, because the literal may extend
+                # over many lines, up to the end of the file.
+                emit_diagnostic(ps, mark, error="unterminated character literal")
             end
         end
         emit(ps, mark, K"char")
@@ -3784,8 +3945,8 @@ function parse_atom(ps::ParseState, check_identifiers=true, has_unary_prefix=fal
             if peek(ps) == K"\""
                 bump(ps, TRIVIA_FLAG)
             else
-                bump_invisible(ps, K"error", TRIVIA_FLAG,
-                               error="unterminated `var\"\"` identifier")
+                bump_invisible(ps, K"error", TRIVIA_FLAG)
+                emit_diagnostic(ps, mark, error="unterminated `var\"\"` identifier")
             end
             t = peek_token(ps)
             k = kind(t)
@@ -3816,7 +3977,7 @@ function parse_atom(ps::ParseState, check_identifiers=true, has_unary_prefix=fal
             bump(ps, remap_kind=K"Identifier")
         end
     elseif leading_kind == K"(" # parens or tuple
-        parse_paren(ps, check_identifiers, has_unary_prefix)
+        parse_paren(ps, check_identifiers, maybe_arrow_args)
     elseif leading_kind == K"[" # cat expression
         bump(ps, TRIVIA_FLAG)
         ckind, cflags, dim = parse_cat(ps, K"]", ps.end_symbol)

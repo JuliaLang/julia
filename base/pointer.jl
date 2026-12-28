@@ -70,7 +70,11 @@ unsafe_convert(::Type{Ptr{T}}, a::AbstractArray{T}) where {T} = error("conversio
 
 cconvert(::Type{<:Ptr}, a::GenericMemory) = a
 unsafe_convert(::Type{Ptr{Cvoid}}, a::GenericMemory{T}) where {T} = getfield(a, :ptr)
-unsafe_convert(::Type{Ptr{T}}, a::GenericMemory) where {T} = convert(Ptr{T}, getfield(a, :ptr))
+function unsafe_convert(::Type{Ptr{Cvoid}}, a::AtomicMemory)
+    ptr = getfield(a, :ptr)
+    return getfield(a, :length) == 0 ? ptr : ptr + datatype_locksize(typeof(a)) # `ptr` can be null if `a` is empty
+end
+unsafe_convert(::Type{Ptr{T}}, a::GenericMemory) where {T} = convert(Ptr{T}, unsafe_convert(Ptr{Cvoid}, a))
 
 function unsafe_convert(::Type{Ptr{Cvoid}}, a::GenericMemoryRef{<:Any,T,Core.CPU}) where {T}
     mem = getfield(a, :mem)
@@ -82,6 +86,8 @@ function unsafe_convert(::Type{Ptr{Cvoid}}, a::GenericMemoryRef{<:Any,T,Core.CPU
     if arrayelem == isunion || elsz == 0
         offset = UInt(offset) * elsz
         offset += unsafe_convert(Ptr{Cvoid}, mem)
+    elseif datatype_locksize(MemT) != 0 && getfield(mem, :length) != 0
+        offset += datatype_locksize(MemT)
     end
     return offset
 end
@@ -114,7 +120,7 @@ function unsafe_wrap(::Union{Type{Array},Type{Array{T}},Type{Array{T,1}}},
           (Any, Ptr{Cvoid}, Csize_t, Cint), Array{T,1}, p, d, own)
 end
 function unsafe_wrap(::Union{Type{GenericMemory{kind,<:Any,Core.CPU}},Type{GenericMemory{kind,T,Core.CPU}}},
-                     p::Ptr{T}, dims::Tuple{Int}; own::Bool = false) where {kind,T}
+                     p::Ptr{T}, dims::Tuple{Integer}; own::Bool = false) where {kind,T}
     ccall(:jl_ptr_to_genericmemory, Ref{GenericMemory{kind,T,Core.CPU}},
           (Any, Ptr{Cvoid}, Csize_t, Cint), GenericMemory{kind,T,Core.CPU}, p, dims[1], own)
 end
@@ -123,8 +129,8 @@ function unsafe_wrap(::Union{Type{GenericMemory{kind,<:Any,Core.CPU}},Type{Gener
     ccall(:jl_ptr_to_genericmemory, Ref{GenericMemory{kind,T,Core.CPU}},
           (Any, Ptr{Cvoid}, Csize_t, Cint), GenericMemory{kind,T,Core.CPU}, p, d, own)
 end
-unsafe_wrap(Atype::Union{Type{Array},Type{Array{T}},Type{Array{T,N}},Type{GenericMemory{kind,<:Any,Core.CPU}},Type{GenericMemory{kind,T,Core.CPU}}} where {kind},
-            p::Ptr{T}, dims::NTuple{N,<:Integer}; own::Bool = false) where {T,N} =
+unsafe_wrap(Atype::Union{Type{Array},Type{Array{T}},Type{Array{T,N}}},
+            p::Ptr{T}, dims::Tuple{Vararg{Integer,N}}; own::Bool = false) where {T,N} =
     unsafe_wrap(Atype, p, convert(Tuple{Vararg{Int}}, dims), own = own)
 
 

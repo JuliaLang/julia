@@ -1,6 +1,7 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
 using Core: CodeInstance, MethodInstance
+using Libdl
 using Test
 
 struct TestOwner end
@@ -205,22 +206,37 @@ end
                     @eval \$f(1)
                 end
             end
-            compile(1:600)
-            enabled = ccall(:jl_objcache_kv_enabled, Cint, ()) != 0
-            if enabled
-                # The writer works through its queue in order, so once this entry is stored
-                # the evictions above are done, however far the writer had fallen behind.
-                ccall(:jl_objcache_kv_put, Cint, (Cstring, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t),
-                      "eviction-test", "key", 3, "value", 5)
+            put(key, n) = ccall(:jl_objcache_kv_put, Cint, (Cstring, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t),
+                                "eviction-test", key, sizeof(key), zeros(UInt8, n), n)
+            isstored(key) = ccall(:jl_objcache_kv_get, Any, (Cstring, Ptr{UInt8}, Csize_t),
+                                  "eviction-test", key, sizeof(key)) !== nothing
+            # The writer works through its queue in order, so once this entry is stored
+            # it is done with the ones before, however far it had fallen behind.
+            function wait_for_writer(key)
+                put(key, 1)
                 for _ in 1:1200
-                    ccall(:jl_objcache_kv_get, Any, (Cstring, Ptr{UInt8}, Csize_t),
-                          "eviction-test", "key", 3) === nothing || break
+                    isstored(key) && break
                     sleep(0.1)
                 end
             end
+            enabled = ccall(:jl_objcache_kv_enabled, Cint, ()) != 0
+            missing_entries = String[]
+            if enabled
+                # An entry that can never fit evicts nothing
+                put("small", 160 << 10)
+                put("too large", 520 << 10)
+                wait_for_writer("key1")
+                isstored("small") || push!(missing_entries, "small")
+                # This one only fits once everything else is evicted
+                put("large", 400 << 10)
+                wait_for_writer("key2")
+                isstored("large") || push!(missing_entries, "large")
+            end
+            compile(1:600)
+            enabled && wait_for_writer("key3")
             # exit with these writes still pending
             compile(601:700)
-            print(enabled ? "enabled" : "disabled")
+            print(enabled ? "enabled" : "disabled", isempty(missing_entries) ? "" : " without \$missing_entries")
         """
         cmd = addenv(
             `$(Base.julia_cmd()) --startup-file=no --color=no -e $script`,
@@ -228,6 +244,7 @@ end
             "JULIA_OBJCACHE_PATH" => joinpath(dir, "cache"),
             "JULIA_OBJCACHE_CAPACITY" => string(512 << 10),
             "JULIA_OBJCACHE_LOG" => logfile,
+            "JULIA_LLVM_ARGS" => nothing, # with options, the JIT does not use the cache
         )
         outpath = joinpath(dir, "stdout")
         errpath = joinpath(dir, "stderr")
@@ -262,6 +279,33 @@ end
     end
 end
 
+# LMDB's locks only work between processes on one machine, so the cache must not be used on a
+# network file system. The preloaded libccalltest makes `statfs` report the given type.
+Sys.islinux() && @testset "object-cache on network file systems" begin
+    mktempdir() do dir
+        script = """
+            enabled = ccall(:jl_objcache_kv_enabled, Cint, ()) != 0
+            notice = ccall(:jl_objcache_disabled_notice, Ptr{UInt8}, ())
+            print(notice == C_NULL ? enabled : unsafe_string(notice))
+        """
+        status(type) = read(addenv(
+            `$(Base.julia_cmd()) --startup-file=no -e $script`,
+            "JULIA_OBJCACHE" => "1",
+            "JULIA_OBJCACHE_PATH" => joinpath(dir, string(type)),
+            "LD_PRELOAD" => Libdl.dlpath("libccalltest"),
+            "CCALLTEST_FS_TYPE" => string(type),
+        ), String)
+        if status(0xef53) != "true" # ext4
+            @test_skip false # the cache is disabled here
+        else
+            @testset "$name" for (name, type) in ("NFS" => 0x6969, "GPFS" => 0x47504653)
+                @test startswith(status(type), "the cache directory is on a network")
+                @test !ispath(joinpath(dir, string(type), "data.mdb"))
+            end
+        end
+    end
+end
+
 # The default database belongs to one target; an explicit path is used verbatim.
 @testset "object-cache per-target directory" begin
     mktempdir() do depot
@@ -289,6 +333,29 @@ end
             @test read(addenv(cmd, "JULIA_OBJCACHE_PATH" => explicit), String) == "true"
             @test isfile(joinpath(explicit, "data.mdb"))
             @test isfile(joinpath(explicit, "lock.mdb"))
+        end
+    end
+end
+
+# Options in `JULIA_LLVM_ARGS` can change the code, or make LLVM print something while it
+# runs, so the JIT must then neither load code from the cache nor store any.
+@testset "object-cache with JULIA_LLVM_ARGS" begin
+    mktempdir() do dir
+        function lookups(llvm_args)
+            logfile = tempname(dir)
+            cmd = addenv(`$(Base.julia_cmd()) --startup-file=no -e "f(x) = x + 1; f(1)"`,
+                         "JULIA_OBJCACHE" => "1",
+                         "JULIA_OBJCACHE_PATH" => joinpath(dir, "cache"),
+                         "JULIA_OBJCACHE_LOG" => logfile,
+                         "JULIA_LLVM_ARGS" => llvm_args)
+            run(pipeline(cmd; stderr=devnull)) # with a log, statistics are printed at exit
+            return count(startswith("lookup,"), eachline(logfile))
+        end
+        if lookups(nothing) == 0
+            @test_skip false # the cache is disabled here
+        else
+            @test lookups("-vectorize-loops=false") == 0
+            @test lookups("") > 0
         end
     end
 end
@@ -325,7 +392,8 @@ end
         """
         function run_julia(cache, script)
             cmd = addenv(`$(Base.julia_cmd()) --startup-file=no -e $script`,
-                         "JULIA_OBJCACHE" => "1", "JULIA_OBJCACHE_PATH" => cache)
+                         "JULIA_OBJCACHE" => "1", "JULIA_OBJCACHE_PATH" => cache,
+                         "JULIA_LLVM_ARGS" => nothing)
             out, err = Pipe(), Pipe()
             proc = run(pipeline(cmd; stdout=out, stderr=err), wait=false)
             close(out.in); close(err.in)
@@ -482,6 +550,32 @@ end
     end
 end
 
+# Not being allowed to write to the cache is no reason for a message. Other errors are
+# described, also if they are Win32 errors.
+@testset "object-cache that cannot be opened" begin
+    mktempdir() do dir
+        function objcache_messages()
+            cmd = `$(Base.julia_cmd()) --startup-file=no -e "ccall(:jl_objcache_kv_enabled, Cint, ())"`
+            err = IOBuffer()
+            run(pipeline(addenv(cmd, "JULIA_OBJCACHE" => "1", "JULIA_OBJCACHE_PATH" => dir); stderr=err))
+            return filter(contains("objcache"), split(String(take!(err)), '\n'))
+        end
+        lockfile = joinpath(dir, "lock.mdb")
+        touch(lockfile)
+        chmod(lockfile, 0o444)
+        @test isempty(objcache_messages())
+        chmod(lockfile, 0o644)
+        if Sys.iswindows()
+            # open the file without sharing it, so that Julia gets ERROR_SHARING_VIOLATION
+            UV_FS_O_EXLOCK = 0x10000000
+            f = Base.Filesystem.open(lockfile, Base.JL_O_RDWR | UV_FS_O_EXLOCK)
+            msgs = objcache_messages()
+            close(f)
+            @test occursin(r"^objcache error \(\d+\): (?!\(null\))\S", only(msgs))
+        end
+    end
+end
+
 # `Base.Experimental.prune_objcache` removes the entries not used recently and writes a
 # smaller copy of the cache.
 @testset "object-cache pruning" begin
@@ -539,6 +633,33 @@ end
 
     @test read(addenv(`$(Base.julia_cmd()) --startup-file=no -e "print(Base.Experimental.prune_objcache(mktempdir()))"`,
                       "JULIA_OBJCACHE" => "0"), String) == "nothing"
+end
+
+# If LLVM reports an error, the code it generated must neither run nor get into the cache,
+# from which a second process would load it without an error.
+@testset "errors from LLVM code generation" begin
+    mktempdir() do dir
+        script = """
+            f() = Base.llvmcall((\"""
+                define i32 @entry() alwaysinline {
+                    %r = call i32 asm "", "={nosuchreg}"()
+                    ret i32 %r
+                }\""", "entry"), Int32, Tuple{})
+            f()
+            print("f() returned")
+        """
+        cmd = `$(Base.julia_cmd()) --startup-file=no --color=no -e $script`
+        # this is expected to abort, which should not leave a core dump
+        Sys.isunix() && (cmd = `sh -c 'ulimit -c 0; exec "$@"' sh $cmd`)
+        cmd = addenv(cmd, "JULIA_OBJCACHE" => "1", "JULIA_OBJCACHE_PATH" => dir)
+        for _ in 1:2
+            out, err = IOBuffer(), IOBuffer()
+            p = run(pipeline(ignorestatus(cmd); stdout=out, stderr=err))
+            @test !success(p)
+            @test isempty(String(take!(out)))
+            @test occursin(r"error: .*nosuchreg", String(take!(err)))
+        end
+    end
 end
 
 # Processes that open a cache at the same time all get to use it, and exit together.

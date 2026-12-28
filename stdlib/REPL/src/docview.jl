@@ -172,17 +172,17 @@ struct Logged{F}
     mod::Module
     collection::Set{Pair{Module,Symbol}}
 end
-function (la::Logged)(m::Module, s::Symbol)
+function (la::Logged)(m::Module, s::Symbol, args...)
     m !== la.mod && Base.isdefined(m, s) && !Base.ispublic(m, s) && push!(la.collection, m => s)
-    la.f(m, s)
+    la.f(m, s, args...)
 end
 (la::Logged)(args...) = la.f(args...)
 
 function log_nonpublic_access(expr::Expr, mod::Module, internal_access::Set{Pair{Module,Symbol}})
     if expr.head === :. && length(expr.args) == 2 && !is_tuple(expr.args[2])
         Expr(:call, Logged(getproperty, mod, internal_access), log_nonpublic_access.(expr.args, (mod,), (internal_access,))...)
-    elseif expr.head === :call && expr.args[1] === Base.Docs.Binding
-        Expr(:call, Logged(Base.Docs.Binding, mod, internal_access), log_nonpublic_access.(expr.args[2:end], (mod,), (internal_access,))...)
+    elseif expr.head === :call && (expr.args[1] === Binding || expr.args[1] === propertydoc)
+        Expr(:call, Logged(expr.args[1], mod, internal_access), log_nonpublic_access.(expr.args[2:end], (mod,), (internal_access,))...)
     else
         Expr(expr.head, log_nonpublic_access.(expr.args, (mod,), (internal_access,))...)
     end
@@ -251,9 +251,12 @@ function doc(binding::Binding, sig::Type = Union{})
 end
 
 # Some additional convenience `doc` methods that take objects rather than `Binding`s.
-doc(obj::UnionAll) = doc(Base.unwrap_unionall(obj))
-doc(object, sig::Type = Union{}) = doc(aliasof(object, typeof(object)), sig)
-doc(object, sig...)              = doc(object, Tuple{sig...})
+doc(obj::UnionAll, sig::Type = Union{}) = doc(Base.unwrap_unionall(obj), sig)
+function doc(object, sig::Type = Union{})
+    docs = getdoc(object, sig)
+    return docs === nothing ? doc(aliasof(object, typeof(object)), sig) : docs
+end
+doc(object, sig...) = doc(object, Tuple{sig...})
 
 function lookup_doc(@nospecialize(ex))
     if isa(ex, Expr) && ex.head !== :(.) && Base.isoperator(ex.head)
@@ -289,13 +292,34 @@ function lookup_doc(@nospecialize(ex))
     if isa(name, Expr) && !isexpr(name, :(.))
         return :($(doc)($(typeof)($(esc(ex)))))
     end
-    binding = esc(bindingexpr(name))
-    if isexpr(ex, :call) || isexpr(ex, :macrocall) || isexpr(ex, :where)
-        sig = esc(signature(ex))
-        :($(doc)($binding, $sig))
+    if isfield(name)
+        # What to show for `a.b` depends on the value of `a`, so it is decided after evaluation
+        object, property = (name::Expr).args
+        lookup = :($(propertydoc)($(esc(object)), $(esc(property))))
     else
-        :($(doc)($binding))
+        lookup = :($(doc)($(esc(bindingexpr(name)))))
     end
+    if isexpr(ex, :call) || isexpr(ex, :macrocall) || isexpr(ex, :where)
+        push!(lookup.args, esc(signature(ex)))
+    end
+    return lookup
+end
+
+# Documentation for `object.name`, or for a call of it if there is a signature `sig`.
+function propertydoc(@nospecialize(object), @nospecialize(name), @nospecialize(sig...))
+    # `object` is a module, or a package has added a method to `Binding` for it.
+    applicable(Binding, object, name) && return doc(Binding(object, name), sig...)
+    object isa Type && return fielddoc(object, name)
+    # Prefer what is written about the field to general documentation for its value.
+    T = typeof(object)
+    docs = documented_field(aliasof(T, T), name)
+    docs === nothing || return docs
+    value = try
+        getproperty(object, name)
+    catch
+        return list_fields(T) # there is no such property, or it has no value yet
+    end
+    return doc(value, sig...)
 end
 
 # Object Summaries.
@@ -317,9 +341,13 @@ function summarize(binding::Binding, sig)
     else
         println(io, "No documentation found.\n")
         quot = any(isspace, sprint(print, binding)) ? "'" : ""
-        bpart = Base.lookup_binding_partition(Base.tls_world_age(), convert(Core.Binding, GlobalRef(binding.mod, binding.var)))
-        if Base.binding_kind(bpart) === Base.PARTITION_KIND_GUARD
+        kind = Base.binding_kind(binding.mod, binding.var)
+        if kind === Base.PARTITION_KIND_GUARD
             println(io, "Binding ", quot, "`", binding, "`", quot, " does not exist.")
+        elseif kind === Base.PARTITION_KIND_FAILED
+            println(io, "Binding ", quot, "`", binding, "`", quot, " is ambiguous: two or more modules ",
+                    "export different bindings with this name. Try explicitly importing it from a ",
+                    "particular module, or qualifying the name with the module it should come from.")
         else
             println(io, "Binding ", quot, "`", binding, "`", quot, " exists, but has not been assigned a value.")
         end
@@ -444,10 +472,11 @@ end
 # This type is returned from `accessible` and denotes a binding that is accessible within
 # some context. It differs from `Base.Docs.Binding`, which is also used by the REPL, in
 # that it doesn't track the defining module for a symbol unless the symbol is public but
-# not exported, i.e. it's accessible but requires qualification. Using this type rather
-# than `Base.Docs.Binding` simplifies things considerably, partially because REPL searching
-# is based on `String`s, which this type stores, but `Base.Docs.Binding` stores a module
-# and symbol and does not have any notion of the context from which the binding is accessed.
+# not exported, or ambiguous because several modules export it, i.e. it's accessible but
+# requires qualification. Using this type rather than `Base.Docs.Binding` simplifies things
+# considerably, partially because REPL searching is based on `String`s, which this type
+# stores, but `Base.Docs.Binding` stores a module and symbol and does not have any notion of
+# the context from which the binding is accessed.
 struct AccessibleBinding
     source::Union{String,Nothing}
     name::String
@@ -573,7 +602,7 @@ function repl(io::IO, s::Symbol; brief::Bool=true, mod::Module=Main, internal_ac
     quote
         repl_latex($io, $str)
         repl_search($io, $str, $mod)
-        $(if !isdefined(mod, s) && !haskey(keywords, s) && !Base.isoperator(s)
+        $(if !binding_exists(mod, s) && !haskey(keywords, s) && !Base.isoperator(s)
                :(repl_corrections($io, $str, $mod))
           end)
         $(_repl(s, brief, mod, internal_accesses))
@@ -643,27 +672,12 @@ function _repl(x, brief::Bool=true, mod::Module=Main, internal_accesses::Union{N
     end
     #docs = lookup_doc(x) # TODO
     docs = esc(:(@doc $x))
-    docs = if isfield(x)
-        quote
-            if $(esc(x.args[1])) isa Type
-                fielddoc($(esc(x.args[1])), $(esc(x.args[2])))
-            else
-                $docs
-            end
-        end
-    else
-        docs
-    end
     docs = log_nonpublic_access(macroexpand(mod, docs), mod, internal_accesses)
     :(REPL.trimdocs($docs, $brief))
 end
 
-"""
-    fielddoc(binding, field)
-
-Return documentation for a particular `field` of a type if it exists.
-"""
-function fielddoc(binding::Binding, field::Symbol)
+# The docstring of a `field` of the type `binding`, or `nothing` if it has none.
+function documented_field(binding::Binding, @nospecialize(field))
     for mod in modules
         dict = meta(mod; autoinit=false)
         isnothing(dict) && continue
@@ -682,15 +696,35 @@ function fielddoc(binding::Binding, field::Symbol)
             end
         end
     end
-    fs = fieldnames(resolve(binding))
+    return nothing
+end
+
+function list_fields(@nospecialize T)
+    fs = fieldnames(T)
     fields = isempty(fs) ? "no fields" : (length(fs) == 1 ? "field " : "fields ") *
                                           join(("`$f`" for f in fs), ", ", ", and ")
-    Markdown.parse("`$(resolve(binding))` has $fields.")
+    Markdown.parse("`$T` has $fields.")
+end
+
+"""
+    fielddoc(binding, field)
+
+Return documentation for a particular `field` of a type if it exists.
+"""
+function fielddoc(binding::Binding, field::Symbol)
+    docs = documented_field(binding, field)
+    return docs === nothing ? list_fields(resolve(binding)) : docs
 end
 
 # As with the additional `doc` methods, this converts an object to a `Binding` first.
-fielddoc(obj::UnionAll, field::Symbol) = fielddoc(Base.unwrap_unionall(obj), field)
 fielddoc(object, field::Symbol) = fielddoc(aliasof(object, typeof(object)), field)
+function fielddoc(T::Union{DataType,UnionAll}, field::Symbol)
+    D = Base.unwrap_unionall(T)
+    D isa DataType || return fielddoc(D, field)
+    docs = documented_field(aliasof(D, D), field)
+    # The binding can stand for another type: that of `@NamedTuple{a::Int}` is `NamedTuple`.
+    return docs === nothing ? list_fields(T) : docs
+end
 
 
 # Search & Rescue
@@ -820,11 +854,9 @@ function levsort(search::String, candidates::Vector{AccessibleBinding})
         (Float64(levenshtein(search, cand.name)), -fuzzyscore(search, cand))
     end
     candidates = candidates[sortperm(scores)]
-    i = 0
-    for outer i = 1:length(candidates)
-        levenshtein(search, candidates[i].name) > 3 && break
-    end
-    return candidates[1:i]
+    # Names that need more than 3 edits are not similar enough to be suggested
+    n = count(score -> first(score) <= 3, scores)
+    return candidates[1:n]
 end
 
 # Result printing
@@ -858,7 +890,8 @@ function printmatches(io::IO, word, matches; cols::Int = _displaysize(io)[2])
     total = 0
     for match in matches
         ml = matchlength(match)
-        total + ml + 1 > cols && break
+        # Print the best match even if it does not fit
+        total > 0 && total + ml + 1 > cols && break
         fuzzyscore(word, match) < 0.5 && break
         print(io, " ")
         printmatch(io, word, match)
@@ -873,7 +906,8 @@ function print_joined_cols(io::IO, ss::Vector{AccessibleBinding}, delim = "", la
     total = 0
     for outer i = 1:length(ss)
         total += matchlength(ss[i])
-        total + max(i-2,0)*length(delim) + (i>1 ? 1 : 0)*length(last) > cols && (i-=1; break)
+        # Print the first item even if it does not fit
+        i > 1 && total + (i-2)*length(delim) + length(last) > cols && (i-=1; break)
     end
     join(io, ss[1:i], delim, last)
 end
@@ -882,6 +916,7 @@ print_joined_cols(args...; cols::Int = _displaysize(stdout)[2]) = print_joined_c
 
 function print_correction(io::IO, word::String, mod::Module)
     cors = map(quote_spaces, levsort(word, accessible(mod)))
+    isempty(cors) && return
     pre = "Perhaps you meant "
     print(io, pre)
     print_joined_cols(io, cors, ", ", " or "; cols = _displaysize(io)[2] - length(pre))
@@ -896,13 +931,30 @@ print_correction(word, mod::Module) = print_correction(stdout, word, mod)
 
 moduleusings(mod) = ccall(:jl_module_usings, Any, (Any,), mod)
 
+# Whether the name `s` resolves to a binding in `mod`, which may not have a value yet. This is
+# not the case for a name that was exported or imported but never defined, nor for an
+# ambiguous one.
+function binding_exists(mod::Module, s::Symbol)
+    bpart = Base.lookup_binding_partition(Base.tls_world_age(), GlobalRef(mod, s))
+    kind = Base.binding_kind(bpart)
+    if Base.is_some_explicit_imported(kind)
+        imported = (Base.partition_restriction(bpart)::Core.Binding).globalref
+        return binding_exists(imported.mod, imported.name)
+    end
+    return kind !== Base.PARTITION_KIND_GUARD && kind !== Base.PARTITION_KIND_FAILED
+end
+
 function accessible(mod::Module)
     bindings = Set(AccessibleBinding(s) for s in names(mod; all=true, imported=true)
-                   if !isdeprecated(mod, s))
+                   if !isdeprecated(mod, s) && binding_exists(mod, s))
     for used in moduleusings(mod)
         m = used::Module
-        union!(bindings, (AccessibleBinding(m, s) for s in names(m)
-                          if !isdeprecated(m, s)))
+        for s in names(m)
+            (isdeprecated(m, s) || !binding_exists(m, s)) && continue
+            ambiguous = Base.binding_kind(mod, s) === Base.PARTITION_KIND_FAILED
+            push!(bindings, ambiguous ? AccessibleBinding(String(nameof(m)), String(s)) :
+                                        AccessibleBinding(m, s))
+        end
     end
     union!(bindings, (AccessibleBinding(k) for k in keys(Base.Docs.keywords)))
     filter!(b -> !occursin('#', b.name), bindings)

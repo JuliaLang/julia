@@ -10,7 +10,8 @@
 // ptls->signal_ctx_pc, signal_ctx_sp, signal_ctx_fptr and signal_ctx_arg,
 // points x0 at &ptls->signal_ctx_pc, and resumes the thread here. The loads
 // below depend on those four fields being consecutive, in this order, in
-// jl_tls_states_t (src/julia_threads.h).
+// jl_tls_states_t (src/julia_threads.h). jl_throw_in_ctx sets the saved pc to 0,
+// so that unwinding ends here instead.
 // signals-unix.c falls back to a C definition where this file defines none.
 
 #include "../common.h"

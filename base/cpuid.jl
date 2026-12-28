@@ -47,7 +47,7 @@ end
 
 Look up hardware features for a CPU on any architecture using the
 cross-arch tables. Works regardless of host architecture.
-Returns an empty ISA if the CPU or architecture is not found.
+Return an empty ISA if the CPU or architecture is not found.
 """
 function _cross_lookup_cpu(arch::String, name::String)
     nbytes = ccall(:jl_cpufeatures_cross_nbytes, Csize_t, (Cstring,), arch)

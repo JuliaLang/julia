@@ -227,6 +227,11 @@ end
         @test one_eps256 * one_eps256 - 1 != BigFloat(one_eps * one_eps - 1)
         @test fma(one_eps256, one_eps256, -1) == BigFloat(one_eps * one_eps - 1)
     end
+
+    # irrationals are converted to `Float64`, also when all have the same type
+    for x in (π, ℯ, γ, catalan, φ), y in (π, ℯ, γ, catalan, φ), z in (π, ℯ, γ, catalan, φ)
+        @test fma(x, y, z) === fma(Float64(x), Float64(y), Float64(z))
+    end
 end
 @testset "muladd" begin
     let eps = 1//BigInt(2)^30, one_eps = 1+eps,
@@ -2851,6 +2856,31 @@ end
     end
 end
 
+# arguments of different types are promoted, so that the result is exact
+@testset "rem with RoundNearest for mixed types" begin
+    for (x, y, r) in ((12, 4.3, rem(12.0, 4.3, RoundNearest)), (1e16, 7, -3.0), (1f20, 3.0, -1.0),
+                      (1e20, 3, 1.0), (1e20, 3//1, 1.0), (3, Inf, 3.0), (3//1, -Inf, 3.0),
+                      (Int64(10)^17, π, rem(1e17, Float64(π), RoundNearest)))
+        @test rem(x, y, RoundNearest) === r
+        @test divrem(x, y, RoundNearest) === (div(x, y, RoundNearest), r)
+    end
+    @test isequal(rem(-0.0, 3, RoundNearest), -0.0)
+    @test isnan(rem(3, 0.0, RoundNearest))
+    @test rem(big(1e20), 3, RoundNearest)::BigFloat == 1
+    for x in -20:20, k in (-7, -3, 2, 43)
+        y = k/10
+        exact = rem(big(x)//1, Rational{BigInt}(y), RoundNearest)
+        @test rem(x, y, RoundNearest) == rem(Int8(x), y, RoundNearest) == exact
+        @test rem(x//1, y, RoundNearest) == exact
+    end
+    # rationals and integers
+    @test rem(5//1, 2, RoundNearest) === rem(5, 2//1, RoundNearest) === 1//1
+    @test rem(0x05//0x01, -2, RoundNearest) === 1//1
+    @test rem(0x05//0x01, 3, RoundNearest) === -1//1
+    @test rem(0x05//0x01, 0x0002, RoundNearest) === 0x0001//0x0001
+    @test_throws OverflowError rem(0xff//0x01, 0x02, RoundNearest) # the remainder is -1
+end
+
 @testset "divrem rounded" begin
     #rounded Floats
     for T in (Float16, Float32, Float64, BigFloat)
@@ -3401,6 +3431,21 @@ end
     end
 end
 
+@testset "division and remainder of two irrationals (#56004)" begin
+    # two irrationals are converted to `Float64`, also when they have the same type
+    @test mod(π, π) === rem(π, π) === 0.0
+    @test div(π, π) === fld(π, π) === cld(π, π) === 1.0
+    for x in (π, ℯ, γ, catalan, φ), y in (π, ℯ, γ, catalan, φ)
+        for f in (rem, mod, div, fld, cld, divrem, fldmod)
+            @test f(x, y) === f(Float64(x), Float64(y))
+        end
+        for r in (RoundNearest, RoundNearestTiesAway, RoundNearestTiesUp,
+                  RoundToZero, RoundFromZero, RoundUp, RoundDown)
+            @test div(x, y, r) === div(Float64(x), Float64(y), r)
+        end
+    end
+end
+
 @testset "rem rounded to nearest w/wo ties (#60916)" begin
     Random.seed!(123)
     setprecision(BigFloat, 64) do
@@ -3432,6 +3477,71 @@ end
                 end
             end
         end
+    end
+end
+
+@testset "rem and divrem to nearest with ties for Rational and mixed arguments (#60916)" begin
+    @test rem(5//1, 2//1, RoundNearestTiesUp) === rem(5//1, 2//1, RoundNearestTiesAway) === -1//1
+    @test rem(-5//1, 2//1, RoundNearestTiesUp) === -1//1
+    @test rem(-5//1, 2//1, RoundNearestTiesAway) === 1//1
+    @test rem(3//4, 1//2, RoundNearestTiesUp) === -1//4
+    for rnd in (RoundNearestTiesUp, RoundNearestTiesAway)
+        for T in (Int8, Int, BigInt), i in -5:5, j in (-4, -3, 3, 4)
+            x, y = T(i), T(j)
+            q, r = divrem(x, y, rnd)
+            for (a, b) in ((x//T(1), y//T(1)), (x//T(1), y), (x, y//T(1)))
+                @test isequal(rem(a, b, rnd), r//T(1))
+                @test divrem(a, b, rnd) == (q, r)
+            end
+            @test isequal(rem(x//T(5), y//T(5), rnd), r//T(5))
+            for (a, b) in ((float(x), y), (x, float(y)), (float(x), y//T(1)), (x//T(1), float(y)))
+                @test rem(a, b, rnd)::AbstractFloat == r
+                @test divrem(a, b, rnd) == (q, r)
+            end
+        end
+        # the remainder is -1
+        for (a, b) in ((0xff//0x01, 0x02//0x01), (0xff//0x01, 0x02), (0xff, 0x02//0x01))
+            @test_throws OverflowError rem(a, b, rnd)
+        end
+        # the quotient is not representable
+        @test rem(1e20, 3, rnd) === rem(1e20, 3//1, rnd) === 1.0
+        @test rem(Int64(10)^17, 3.0f0, rnd) === rem(1f17, 3.0f0, rnd)
+        @test rem(Int64(10)^17, π, rnd) === rem(1e17, Float64(π), rnd)
+        @test rem(3, Inf, rnd) === 3.0
+        @test rem(π, 2, rnd) === rem(Float64(π), 2.0, rnd)
+        # arguments of different signedness
+        @test rem(0x05//0x01, -2, rnd) == rem(5, -2, rnd)
+    end
+end
+
+@testset "rem by an integer with RoundUp and RoundFromZero" begin
+    @test rem(0x04, 0x03, RoundUp) === 0xfe
+    @test rem(0x04, 0x03, RoundFromZero) === 0xfe
+    @test rem(4, UInt(3), RoundUp) === -2 % UInt
+    @test rem(4, 0x03, RoundUp) === rem(4, 0x03, RoundFromZero) === -2
+    @test @inferred(rem(-4, 0x03, RoundFromZero)) === 2
+    @test rem(0x04, 3, RoundUp) === -2
+    @test rem(5, typemin(Int), RoundUp) === 5
+    @test rem(-5, typemin(Int), RoundUp) === typemax(Int) - 4
+    @test rem(typemin(Int), -1, RoundUp) === 0
+    @test rem(true, true, RoundUp) === 0
+    @test rem(4.0, 0x03, RoundUp) === -2.0
+    @test rem(4.0f0, 0x03, RoundFromZero) === -2.0f0
+    @test rem(4.0, typemin(Int), RoundUp) === 4.0
+    @test rem(big(4.0), 0x03, RoundUp) == -2
+    @test rem(4//3, 0x03, RoundUp) === -5//3
+    @test rem(pi, 0x03, RoundUp) === mod(Float64(pi), -3.0)
+    @test divrem(4.0, 0x03, RoundUp) === (2.0, -2.0)
+    @test_throws OverflowError rem(0x04//0x03, 0x03, RoundUp) # -5//3
+    @test rem(0x04//0x03, Int8(-3), RoundUp) === 0x04//0x03
+    @test rem(0x05//0x01, Int8(-3), RoundUp) === 0x02//0x01
+    for T in (Int8, UInt8), r in (RoundUp, RoundFromZero)
+        @test all(rem(x, y, r) === (Int(x) - Int(y) * div(Int(x), Int(y), r)) % T
+                  for x in typemin(T):typemax(T), y in typemin(T):T(17):typemax(T) if !iszero(y))
+    end
+    for r in (RoundUp, RoundFromZero)
+        @test all(rem(x, y, r) === divrem(x, y, r)[2]
+                  for x in typemin(Int16):Int16(99):typemax(Int16), y in 0x01:0xff)
     end
 end
 

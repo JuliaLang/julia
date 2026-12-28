@@ -35,6 +35,7 @@ JL_ATTRIBUTE_ALIGN_PTRSIZE(typedef struct {
     // in general, you can do any operation in any state.
     char *buf;        // start of buffer
 
+    // errcode: why the last read from fd failed (see `ios_readerror`), or 0
     IF_P64(int64_t userdata;, int errcode;)
     bufmode_t bm;     // bm must be at same offset as type field of uv_stream_s
     bufstate_t state;
@@ -96,7 +97,12 @@ JL_DLLEXPORT int64_t ios_filesize(ios_t *s);
 JL_DLLEXPORT int ios_trunc(ios_t *s, size_t size) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int ios_eof(ios_t *s);
 JL_DLLEXPORT int ios_eof_blocking(ios_t *s);
+// The functions that read treat an error like the end of the file. This returns the errno
+// if the last read from the file descriptor failed, else 0, and clears the error.
+JL_DLLEXPORT int ios_readerror(ios_t *s) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int ios_flush(ios_t *s) JL_NOTSAFEPOINT;
+// flush, and make the file offset of the descriptor agree with the position of the stream
+JL_DLLEXPORT int ios_sync_offset(ios_t *s) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int ios_close(ios_t *s) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int ios_isopen(ios_t *s);
 JL_DLLEXPORT char *ios_take_buffer(ios_t *s, size_t *psize) JL_NOTSAFEPOINT;  // nul terminate and release buffer to caller

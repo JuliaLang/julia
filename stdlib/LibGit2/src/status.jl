@@ -29,11 +29,11 @@ function Base.getindex(status::GitStatus, i::Integer)
     ensure_initialized()
     GC.@preserve status begin
         entry_ptr = ccall((:git_status_byindex, libgit2),
-                          Ptr{StatusEntry},
+                          Ptr{StatusEntry{Nothing}},
                           (Ptr{Cvoid}, Csize_t),
                           status.ptr, i-1)
         entry_ptr == C_NULL && throw(Error.GitError(Error.ERROR))
-        entry = unsafe_load(entry_ptr)
+        entry = with_owner(unsafe_load(entry_ptr), status)
     end
     return entry
 end

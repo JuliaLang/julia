@@ -364,6 +364,34 @@ end
     end
 end
 
+# issue #61063: an inner function is sent whole, also if a global of the same name holds it
+@eval Main begin
+    gen_inner61063(x) = (inner61063(; y=1) = (x, y); inner61063)
+    inner61063 = gen_inner61063(2)
+    global61063() = 3
+    redefined61063() = 4
+    old61063 = redefined61063
+    const redefined61063 = 5
+end
+create_serialization_stream() do s
+    serialize(s, Main.inner61063)
+    serialize(s, typeof(Main.inner61063))
+    serialize(s, Main.global61063)
+    serialize(s, Main.old61063)
+
+    seekstart(s)
+    f = deserialize(s)
+    @test parentmodule(typeof(f)) === Serialization.__deserialized_types__
+    @test invokelatest(f) === (2, 1)
+    @test invokelatest(f; y=3) === (2, 3)
+    @test parentmodule(deserialize(s)) === Serialization.__deserialized_types__
+    # a global function is sent by name, as long as the name refers to it
+    @test deserialize(s) === Main.global61063
+    f = deserialize(s)
+    @test f !== Main.old61063
+    @test invokelatest(f) === 4
+end
+
 # Task
 # Runnable tasks drop CodeInstance hints but preserve explicit invoke targets.
 serialization_task_result() = 42
@@ -637,6 +665,8 @@ let f_data
     end
     f = deserialize(IOBuffer(base64decode(f_data)))
     @test invokelatest(f, 10,3) == 23
+    # that it refers to `Main` is not in the old format, but has to be known if a package image contains it
+    @test Base.has_image_globalref(only(methods(f)))
 end
 
 # issue #33466, IdDict
@@ -656,6 +686,41 @@ let s = join(rand('a':'z', 1024)), io = IOBuffer()
     @test Base.summarysize(s2) < 2*sizeof(s)
 end
 
+# issue #56815: the body of an anonymous function with keyword arguments is a global function,
+# if the anonymous function is created at top level. `@eval` does that here.
+@testset "anonymous functions with keyword arguments" begin
+    roundtrip(x) = deserialize(IOBuffer(sprint(serialize, x)))
+    f = @eval Main ((x, y::T=1; p=x, kw...) where {T}) -> (x, y, p, T, values(kw))
+    outer = @eval Main (; p=2) -> ((; q=p) -> (p, q))
+    body = Base.bodyfunction(which(outer, ()))
+    @test parentmodule(body) === Main
+    fs = roundtrip((f, outer, body))
+    for (f2, outer2, body2) in (fs, roundtrip(fs))
+        @test f2 !== f && outer2 !== outer && body2 !== body
+        @test invokelatest(f2, 3) === (3, 1, 3, Int, (;))
+        @test invokelatest(f2, 3, 'a'; q=4, p=5) === (3, 'a', 5, Char, (; q=4))
+        @test invokelatest(invokelatest(outer2)) === (2, 2)
+        @test invokelatest(invokelatest(outer2; p=3); q=4) === (3, 4)
+        @test invokelatest(invokelatest(body2, 5, outer2)) === (5, 5)
+    end
+    # A new process does not have a function with the name of the body
+    code = "using Serialization; f, outer = deserialize(stdin); print((f(3; p=5, q=4), outer()(q=4)))"
+    cmd = `$(Base.julia_cmd()) --startup-file=no -e $code`
+    @test read(pipeline(IOBuffer(sprint(serialize, (f, outer))), cmd), String) ==
+        string(((3, 1, 5, Int, (; q=4)), (2, 4)))
+
+    # The body of a global function is sent by name, as the function itself, until its name is redefined
+    named = @eval Main named56815(; p=2) = p
+    body = Base.bodyfunction(which(named, ()))
+    @test roundtrip((named, body)) === (named, body)
+    @test Base.uncompressed_ast(roundtrip(which(named, ()))).code == Base.uncompressed_ast(which(named, ())).code
+    @eval Main const named56815 = nothing
+    named2 = roundtrip(named)
+    @test named2 !== named
+    @test invokelatest(named2) === 2
+    @test invokelatest(named2; p=3) === 3
+end
+
 # issue #39895
 @eval Main begin
     using Serialization
@@ -669,6 +734,47 @@ end
         # this should not crash
         $Test.@test_broken f(1) == 2
     end
+end
+
+# issue #53536: types with the same name in several streams
+@testset "names of deserialized types" begin
+    # The name of a type in the first stream is one that `gensym` returns later in this session
+    gensym_count() = parse(Int, chopprefix(String(gensym()), "##"))
+    n = gensym_count() + 1000
+    T = Symbol("##", n)
+    # like `x -> (y -> (x, y, "stream 1"))`, but with this name for the type of the inner function
+    f = Core.eval(Main, quote
+        struct $T <: Function
+            x
+        end
+        (g::$T)(y) = (g.x, y, "stream 1")
+        x -> $(Expr(:new, T, :x))
+    end)
+    stream1 = sprint(serialize, f)
+    stream2 = replace(stream1, "stream 1" => "stream 2") # as if written in another session
+    f1 = deserialize(IOBuffer(stream1))
+    while gensym_count() < n - 2 end
+    f2s = [deserialize(IOBuffer(stream2)) for _ in 1:3]
+    @test invokelatest(invokelatest(f1, 1), 2) == (1, 2, "stream 1")
+    for f2 in f2s
+        @test invokelatest(invokelatest(f2, 1), 2) == (1, 2, "stream 2")
+    end
+
+    # Two streams that are read at the same time
+    f = Core.eval(Main, :(x -> (y -> (x, y, "stream 1"))))
+    stream1 = sprint(serialize, f)
+    stream2 = replace(stream1, "stream 1" => "stream 2")
+    io1, io2 = Base.BufferStream(), Base.BufferStream()
+    t1 = @async deserialize(io1)
+    t2 = @async deserialize(io2)
+    for (b1, b2) in zip(codeunits(stream1), codeunits(stream2))
+        write(io1, b1)
+        write(io2, b2)
+        yield()
+    end
+    f1, f2 = fetch(t1), fetch(t2)
+    @test invokelatest(invokelatest(f1, 1), 2) == (1, 2, "stream 1")
+    @test invokelatest(invokelatest(f2, 1), 2) == (1, 2, "stream 2")
 end
 
 let c1 = Threads.Condition()
@@ -927,6 +1033,37 @@ end
     @test isempty(serialize_roundtrip(Memory{Bool}(undef, 0)))
 end
 
+struct PtrBits
+    tag::UInt8
+    ptr::Ptr{Cvoid}
+    rest::Tuple{Int16, @NamedTuple{str::Cstring, n::Int}}
+end
+
+@testset "raw pointers in arrays of isbits types" begin
+    p = Ptr{Cvoid}(16) # never dereferenced
+    for (x, y) in Any[
+            p => C_NULL,
+            Ptr{Int}(p) => Ptr{Int}(C_NULL),
+            Cstring(p) => Cstring(C_NULL),
+            Cwstring(p) => Cwstring(C_NULL),
+            (p, 1, p) => (C_NULL, 1, C_NULL),
+            PtrBits(1, p, (2, (str=Cstring(p), n=3))) => PtrBits(1, C_NULL, (2, (str=Cstring(C_NULL), n=3)))]
+        T = typeof(x)
+        for a in Any[[x, y, x], [x y; y x; x x], fill(x), Memory{T}([x, y, x])]
+            b = serialize_roundtrip(a)
+            @test typeof(b) === typeof(a) && size(b) == size(a)
+            @test all(z -> z === y, b)
+            @test a[1] === x # the original is not changed
+        end
+        @test serialize_roundtrip(view([x, x, x], 2:3))[:] == [y, y]
+        @test serialize_roundtrip(T[]) == T[]
+    end
+
+    # other arrays are written without a copy
+    @test Serialization.has_pointers(PtrBits)
+    @test !Serialization.has_pointers(Tuple{UInt, Complex{Float64}, Char, Nothing})
+end
+
 @testset "Tuple types" begin
     @test serialize_roundtrip(Tuple) === Tuple
     for T in (Tuple{Int8,Int16,Int32,Rational{Int}}, Tuple{Int8,Int16,Int32,Int64,Rational{Int}},
@@ -935,10 +1072,66 @@ end
     end
 end
 
+@testset "UnionAll that binds the type variables of a wrapper in another order" begin
+    A, B = Pair.var, Pair.body.var
+    inner = UnionAll(A, Pair{A,B}) # `B` is free
+    swapped = UnionAll(B, inner)   # `B` is the first parameter
+    @test swapped{Int} == Pair{<:Any,Int}
+    for T in (swapped, UnionAll(B, Vector{inner}))
+        @test serialize_roundtrip(T) === T
+    end
+    # a free variable is read back as a new one, but the same one in the whole stream
+    for (B2, inner2) in (serialize_roundtrip((B, inner)), reverse(serialize_roundtrip((inner, B))))
+        @test UnionAll(B2, inner2) === swapped
+    end
+end
+
 @testset "UnionAll with free type variables" begin
     # the body of a type wrapper, with its outer variable left free
     @test serialize_roundtrip(Dict.body) === Dict.body
     @test serialize_roundtrip(Dict) === Dict
+end
+
+# issue #65362
+struct Wrapper65362{T}
+    x::T
+end
+struct Recursive65362{T}
+    x::T
+    next::Union{Nothing, Recursive65362{T}}
+end
+struct Bounded65362{S, T<:AbstractVector{S}}
+    x::T
+end
+
+@testset "UnionAll that binds the type variables of a wrapper" begin
+    body = Base.unwrap_unionall(Wrapper65362)
+    rewrap(T) = UnionAll(Wrapper65362.var, T)
+    sig = only(methods(Wrapper65362{Int})).sig # the default constructor
+    types = Any[
+        Wrapper65362, # the others must not refer back to the body of this one
+        sig,
+        only(methods(Recursive65362)).sig,
+        rewrap(Vector{body}),
+        rewrap(Tuple{Wrapper65362.var, Vararg{body}}),
+        rewrap(Union{Vector{Int}, Vector{body}}),
+        rewrap(Tuple{S, S} where S<:body),
+        Base.rewrap_unionall(Ref{Base.unwrap_unionall(Bounded65362)}, Bounded65362),
+        UnionAll(Bounded65362.var, Ref{Bounded65362.body}),
+        rewrap(Tuple{Wrapper65362, body}), # binds the variable twice
+    ]
+    for back in (map(serialize_roundtrip, types), serialize_roundtrip(types))
+        @test !any(Base.has_free_typevars, back)
+        @test all(splat(==), zip(back, types))
+        @test Tuple{Type{Wrapper65362{Int}}, Int} <: back[2]
+    end
+    # The signature of the outer constructor binds the same variable, but contains only the wrapper,
+    # not its body. So it is written as it is, and a repeated one can refer back to it.
+    outer = only(methods(Wrapper65362)).sig
+    @test outer.var === Wrapper65362.var
+    s = Serializer(IOBuffer())
+    serialize(s, outer)
+    @test Serialization._getcycle(s, outer.body) != -1
 end
 
 @testset "serialization errors" begin
@@ -949,6 +1142,10 @@ end
     b[2] = UInt8('X')
     @test_throws ErrorException("Unsupported serialization format (got header magic bytes 88 76)") deserialize(IOBuffer(b))
     @test_throws "cannot serialize MethodCache objects" serialize(IOBuffer(), Core.methodtable.cache)
+    oc = Base.Experimental.@opaque (x::Int) -> 2x # issue #62180
+    @test_throws "cannot serialize OpaqueClosure objects" serialize(IOBuffer(), oc)
+    @test_throws "cannot serialize OpaqueClosure objects" serialize(IOBuffer(), [(1, oc)])
+    @test serialize_roundtrip(typeof(oc)) === typeof(oc)
     @test_throws "GenericMemory{:atomic} currently cannot be serialized" serialize(IOBuffer(), AtomicMemory{Int}(undef, 1))
 end
 
@@ -971,6 +1168,23 @@ end
     v = Union{Missing,Int}[1, missing, 3]
     @test isequal(serialize_roundtrip(v), v)
     @test serialize_roundtrip(Some(missing)) === Some(missing)
+end
+
+@testset "numbers given to objects on several threads" begin
+    # each thread has a serializer of its own, but all of them take numbers from the same table
+    script = """
+        using Serialization
+        objects = [Ref(0) for _ in 1:10_000, _ in 1:Threads.nthreads()]
+        numbers = zeros(UInt64, size(objects))
+        Threads.@threads :static for i in axes(objects, 2)
+            s = Serializer(IOBuffer())
+            for j in axes(objects, 1)
+                numbers[j, i] = Serialization.object_number(s, objects[j, i])
+            end
+        end
+        print(length(numbers) - length(unique(numbers)))
+        """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no --threads=4 -e $script`) == "0"
 end
 
 module SerializeMethodFields
@@ -1012,6 +1226,38 @@ end
     @test phi2.edges == phi.edges && phi2.values == phi.values
 end
 
+@testset "types that occur in the methods of their parameters" begin
+    # Anonymous functions from `Main` are sent with their methods. The signature of the method
+    # of `f` is `Tuple{typeof(f)}`, and that of the method of `g` is `Tuple{typeof(g),Int}`.
+    f = @eval Main () -> 42
+    g = @eval Main (x::Int) -> x + 1
+    f2 = serialize_roundtrip([(f,)])[1][1]
+    @test f2 !== f
+    @test invokelatest(f2) === 42
+    @test invokelatest(serialize_roundtrip((x = f,)).x) === 42
+    g2, y = serialize_roundtrip([(g, 1)])[1]
+    @test invokelatest(g2, y) === 2
+    T = serialize_roundtrip(Tuple{typeof(f)})
+    @test only(methods(T.parameters[1].instance)).sig === T
+    a, b = serialize_roundtrip(([(f,)], [(f,)]))
+    @test a[1] === b[1]
+
+    m = only(methods(f))
+    mi = serialize_roundtrip(Base.specialize_method(m, m.sig, Core.svec()))
+    @test mi.specTypes === mi.def.sig
+
+    # each function has a method that takes the other one
+    p = @eval Main () -> 1
+    q = @eval Main () -> 2
+    @eval Main (::$(typeof(p)))(::$(typeof(q))) = 3
+    @eval Main (::$(typeof(q)))(::$(typeof(p))) = 4
+    p2, q2 = serialize_roundtrip([(p, q)])[1]
+    @test invokelatest(p2) === 1
+    @test invokelatest(q2) === 2
+    @test invokelatest(p2, q2) === 3
+    @test invokelatest(q2, p2) === 4
+end
+
 @testset "finished Tasks" begin
     t = Task(() -> error("task failed"))
     schedule(t)
@@ -1028,4 +1274,46 @@ end
     @test Serialization.reset_state(s) === s
     @test s.counter == 0
     @test isempty(s.backref_table)
+end
+
+# Knows the objects of several streams, like the serializers of Distributed
+mutable struct SharingSerializer{I<:IO} <: AbstractSerializer
+    io::I
+    counter::Int
+    table::IdDict{Any,Any}
+    pending_refs::Vector{Int}
+    known_object_data::Dict{UInt64,Any}
+end
+SharingSerializer(io::IO, known) = SharingSerializer(io, 0, IdDict{Any,Any}(), Int[], known)
+Serialization.lookup_object_number(s::SharingSerializer, n::UInt64) = get(s.known_object_data, n, nothing)
+function Serialization.remember_object(s::SharingSerializer, @nospecialize(o), n::UInt64)
+    s.known_object_data[n] = o
+    nothing
+end
+
+@testset "a function that arrives in several streams" begin
+    f = @eval Main x -> (y -> x + y)
+    io = IOBuffer()
+    serialize(SharingSerializer(io, Dict{UInt64,Any}()), f)
+    data = take!(io)
+    for n in 0:5:length(data)-1
+        # the rest of the first stream arrives only after the second one was read
+        known = Dict{UInt64,Any}()
+        io = Base.BufferStream()
+        write(io, data[1:n])
+        t = @async deserialize(SharingSerializer(io, known))
+        yield()
+        f2 = deserialize(SharingSerializer(IOBuffer(data), known))
+        @test nameof(f2) === nameof(f)
+        @test invokelatest(invokelatest(f2, 1), 2) === 3
+        write(io, data[n+1:end])
+        @test fetch(t) === f2
+
+        # the first stream ends early
+        known = Dict{UInt64,Any}()
+        @test_throws EOFError deserialize(SharingSerializer(IOBuffer(data[1:n]), known))
+        f2 = deserialize(SharingSerializer(IOBuffer(data), known))
+        @test nameof(f2) === nameof(f)
+        @test invokelatest(invokelatest(f2, 1), 2) === 3
+    end
 end

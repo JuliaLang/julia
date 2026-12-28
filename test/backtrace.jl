@@ -190,6 +190,54 @@ let bt, found = false
     @test found
 end
 
+# A bare call in the arguments of a macro has no line number of its own. It is located at
+# the macro call, not in the body of the macro.
+module MacroArgumentLocation
+using Test
+const callers = StackTraces.StackFrame[]
+@noinline function located(x)
+    push!(callers, Base.firstcaller(backtrace(), :located)[2])
+    return x
+end
+const l = ReentrantLock()
+const sem = Base.Semaphore(1)
+const firstline = @__LINE__() + 2
+const uses = Function[
+    () -> @time(located(1)),
+    () -> @time(located("message"), 1),
+    () -> @showtime(located(1)),
+    () -> @timev(located(1)),
+    () -> @timev(located("message"), 1),
+    () -> @timed(located(1)),
+    () -> @elapsed(located(1)),
+    () -> @allocated(identity(located(1))),
+    () -> @allocated(x = located(1)),
+    () -> @allocations(identity(located(1))),
+    () -> @allocations(x = located(1)),
+    () -> @lock_conflicts(located(1)),
+    () -> Base.@time_imports(located(1)),
+    () -> Base.@trace_compile(located(1)),
+    () -> Base.@trace_dispatch(located(1)),
+    () -> @show(located(1)),
+    () -> @lock(l, located(1)),
+    () -> @lock(located(l), 1),
+    () -> Base.@lock_nofail(l, located(1)),
+    () -> Base.@lock_nofail(located(l), 1),
+    () -> Base.@acquire(sem, located(1)),
+    () -> Base.@acquire(located(sem), 1),
+    () -> @something(nothing, located(1)),
+    () -> @coalesce(missing, located(1)),
+    () -> @simd(for _ in located(1:1) end),
+]
+@testset "location of a call given to a macro, line $(firstline + i - 1)" for i in eachindex(uses)
+    empty!(callers)
+    redirect_stdout(() -> redirect_stderr(uses[i], devnull), devnull)
+    caller = only(callers)
+    @test caller.file === Symbol(@__FILE__)
+    @test caller.line == firstline + i - 1
+end
+end
+
 # issue 28618
 let bt, found = false
     @debug ""
@@ -200,6 +248,17 @@ let bt, found = false
         end
     end
     @test found
+end
+
+# issue #28205: a call given to `@sync` directly is located in the caller's file
+let linenum = @__LINE__() + 1
+    f28205() = @sync backtrace()
+    g28205() = Base.Experimental.@sync backtrace()
+    for (i, f) in enumerate((f28205, g28205))
+        frame = first(stacktrace(f()))
+        @test frame.file === Symbol(@__FILE__)
+        @test frame.line == linenum + i - 1
+    end
 end
 
 # Syntax error locations appear in backtraces
@@ -434,6 +493,23 @@ end
     end
 end
 
+# Code that the JIT compiled without debug info is shown with the name of its symbol. This is
+# the case for all code with -g0, and always for the `jfptr` wrapper through which
+# `invokelatest` calls `f` (#47934).
+@testset "names of code without debug info ($g)" for g in ("-g0", "-g1")
+    script = """
+        @noinline f(x) = (global bt = filter!(ip -> ip isa Ptr, backtrace()); x)
+        Base.invokelatest(f, 1)
+        foreach(ip -> ccall(:jl_gdblookup, Cvoid, (Ptr{Cvoid},), ip), bt)
+        print(stacktrace(bt)[1].func)
+        """
+    err = PipeBuffer()
+    cmd = `$(Base.julia_cmd()) $g --startup-file=no -e $script`
+    @test read(pipeline(cmd; stderr=err), String) == "f"
+    @test contains(read(err, String),
+                   r"^f at .*\njfptr_f_\d+ at \(unknown file\) \(unknown line\)\r?$"m)
+end
+
 # Recording backtraces while the JIT registers code used to deadlock on 32-bit
 # Windows, the only platform where this can deadlock; the timeout also catches severe
 # starvation of the JIT by the throwing threads. Runs in a child process, so that a hang
@@ -460,4 +536,11 @@ end
     finished || kill(p, Base.SIGKILL)
     wait(p)
     @test finished && success(p)
+end
+
+@testset "first backtrace of a process" begin
+    # starts with the same frame as the later ones, and not with one for `backtrace` itself
+    script = "@noinline f() = stacktrace(backtrace())[1].func; first = f(); print(first => f())"
+    a, b = split(read(`$(Base.julia_cmd()) --startup-file=no -e $script`, String), " => ")
+    @test a == b
 end

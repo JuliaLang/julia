@@ -168,6 +168,7 @@ See also [`parentcount`](@ref), [`parent_id`](@ref).
 """
 function parent(c::GitCommit, n)
     ptr_ref = Ref{Ptr{Cvoid}}()
+    check_repository(c)
     @check ccall((:git_commit_parent, libgit2), Cint,
                  (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}, Cuint), ptr_ref, c, n - 1)
     return GitCommit(c.owner, ptr_ref[])
@@ -181,12 +182,14 @@ Get the oid of the `n`-th (1-based) parent for a commit.
 See also [`parentcount`](@ref), [`parent`](@ref).
 """
 function parent_id(c::GitCommit, n)
-    oid_ptr = ccall((:git_commit_parent_id, libgit2), Ptr{GitHash},
-                    (Ptr{Cvoid}, Cuint), c, n - 1)
-    if oid_ptr == C_NULL
-        # 0-based indexing mimicking the error message from libgit2
-        throw(GitError(Error.Invalid, Error.ENOTFOUND,
-                       "parent $(n - 1) does not exist"))
+    GC.@preserve c begin
+        oid_ptr = ccall((:git_commit_parent_id, libgit2), Ptr{GitHash},
+                        (Ptr{Cvoid}, Cuint), c, n - 1)
+        if oid_ptr == C_NULL
+            # 0-based indexing mimicking the error message from libgit2
+            throw(GitError(Error.Invalid, Error.ENOTFOUND,
+                           "parent $(n - 1) does not exist"))
+        end
+        return unsafe_load(oid_ptr)
     end
-    return unsafe_load(oid_ptr)
 end

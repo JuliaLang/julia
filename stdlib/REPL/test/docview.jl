@@ -32,6 +32,14 @@ end
     @test first(string.(REPL.doc_completions(:sin))) == "sin"
 end
 
+@testset "help for calls with an empty argument" begin # issue #52956
+    @test get_help_standard("@NamedTuple{}") == get_help_standard("@NamedTuple")
+    for arg in ("{}", "[]", "()", "(;)")
+        @test get_help_standard("@time $arg") == get_help_standard("@time")
+        @test string(eval(Meta.parse("@doc isempty($arg)"))) == string(@doc isempty(::Any))
+    end
+end
+
 @testset "docsearch" begin
     @test REPL.docsearch(:abc, "b")
     @test !REPL.docsearch(nothing, "b")
@@ -47,6 +55,21 @@ end
     str = get_help_io("mutable s")
     @test occursin("'mutable struct'", str)
     @test occursin("Couldn't find 'mutable s'", str)
+end
+
+# The best match is printed even if it does not fit in the terminal (#47158)
+@testset "suggestions that do not fit in the terminal" begin
+    for columns in (1, 20)
+        buf = IOBuffer()
+        io = IOContext(buf, :displaysize => (24, columns))
+        eval(REPL.helpmode(io, "mutable s"))
+        lines = split(String(take!(buf)), '\n'; keepempty=false)
+        @test lines[1] == "search: 'mutable struct'"
+        @test lines[2] == "Couldn't find 'mutable s'"
+        eval(REPL.helpmode(io, "prinln"))
+        lines = split(String(take!(buf)), '\n'; keepempty=false)
+        @test occursin(r"^Perhaps you meant \S+$", lines[end])
+    end
 end
 
 @testset "non-loaded packages in doc search" begin
@@ -165,6 +188,117 @@ end
     @test endswith(get_help_standard("ParametricStruct.not_a_field"), "ParametricStruct` has field `field_y`.\n")
 end
 
+module FieldAccessHelp
+    using Markdown
+    "Documented docstring"
+    struct Documented{T}
+        "field a docstring"
+        a::T
+        b
+    end
+    "callback(::Int) docstring"
+    callback(::Int) = 1
+    "callback(::String) docstring"
+    callback(::String) = 2
+    struct CustomDocs
+        n
+    end
+    Base.Docs.getdoc(c::CustomDocs) = Markdown.parse("CustomDocs number $(c.n)")
+    struct OwnDocMethod end # like the objects of PyCall
+    Base.Docs.doc(::OwnDocMethod) = Markdown.parse("OwnDocMethod docs")
+    Base.Docs.getdoc(::OwnDocMethod) = error("no docs")
+    mutable struct Undefined
+        x
+        Undefined() = new()
+    end
+    struct Properties end
+    Base.getproperty(::Properties, name::Symbol) =
+        name === :callback ? callback : error("no property $name")
+    calls = 0
+    documented() = (global calls += 1; Documented{Int}(1, CustomDocs(7)))
+
+    # Packages define methods of `Docs.Binding` for their own objects.
+    # GAP.jl: an object with its own help
+    struct ManualEntry
+        name::Symbol
+    end
+    Base.Docs.doc(entry::ManualEntry, sig::Type = Union{}) = Text("manual entry for $(entry.name), $sig")
+    "Manual docstring"
+    struct Manual
+        "Size field docstring"
+        Size
+    end
+    Base.Docs.Binding(::Manual, name::Symbol) = ManualEntry(name)
+    Base.Docs.getdoc(::Manual) = nothing
+    # LazyModules.jl: the name in the module that is behind the object
+    module Loaded
+        "constant docstring"
+        const constant = 1
+        "f(::Int) docstring"
+        f(::Int) = 1
+        "f(::String) docstring"
+        f(::String) = 2
+    end
+    struct Lazy end
+    Base.Docs.Binding(::Lazy, name::Symbol) = Base.Docs.Binding(Loaded, name)
+    Base.getproperty(::Lazy, name::Symbol) = getglobal(Loaded, name)
+    # A type, a property name of any type, and help without a method for signatures
+    struct ShortEntry end
+    Base.Docs.doc(::ShortEntry) = Text("short entry")
+    struct TypeWithBinding{T}
+        x::T
+    end
+    Base.Docs.Binding(::Type{<:TypeWithBinding}, name) = ShortEntry()
+end
+@testset "help for fields of any type or object (#51180, #29478)" begin
+    help(input) = string(Core.eval(FieldAccessHelp, REPL.helpmode(IOBuffer(), input, FieldAccessHelp)))
+    helpdoc(input) = string(Core.eval(FieldAccessHelp, :(@doc $(Meta.parse(input)))))
+    D = "$FieldAccessHelp.Documented"
+
+    # The type doesn't have to be a plain name
+    for T in ("Documented{Int}", "(Documented{T} where T)", "typeof(documented())")
+        @test help("$T.a") == "field a docstring\n"
+    end
+    @test helpdoc("Documented{Int}.a") == "field a docstring\n"
+    @test help("Documented{Int}.c") == "`$D{$Int}` has fields `a`, and `b`.\n"
+    @test help("@NamedTuple{a::Int}.b") == "`@NamedTuple{a::$Int}` has field `a`.\n"
+
+    # A field of an object: its docstring, or else help for the value
+    @test help("Documented(1, 2).a") == "field a docstring\n"
+    @test helpdoc("Documented(1, 2).a") == "field a docstring\n"
+    @test help("Documented(1, 2).b") == get_help_standard("$Int")
+    @test help("Documented(1, callback).b(\"\")") == "callback(::String) docstring\n"
+    @test help("Documented(1, Documented).b(1, 2)") == "Documented docstring\n"
+    @test help("Documented(1, CustomDocs(3)).b") == "CustomDocs number 3\n"
+    @test help("Documented(1, CustomDocs(3)).b(1)") == "CustomDocs number 3\n"
+    @test help("Documented(1, OwnDocMethod()).b") == "OwnDocMethod docs\n"
+    @test help("Properties().callback(1)") == "callback(::Int) docstring\n"
+    @test help("(; x = Documented(1, 2)).x.a") == "field a docstring\n"
+
+    # No such field or property, or no value
+    @test help("Documented(1, 2).c") == "`$D{$Int}` has fields `a`, and `b`.\n"
+    @test help("Undefined().x") == "`$FieldAccessHelp.Undefined` has field `x`.\n"
+    @test help("Properties().x") == "`$FieldAccessHelp.Properties` has no fields.\n"
+    @test help("(; x = 1).y") == "`@NamedTuple{x::$Int}` has field `x`.\n"
+    @test help("(; x = 1).\"x\"") == "`@NamedTuple{x::$Int}` has field `x`.\n"
+
+    # A method of `Docs.Binding` for the object or type has priority
+    @test help("Manual(1).Size") == "manual entry for Size, Union{}"
+    @test help("Manual(1).Size(1)") == "manual entry for Size, Tuple{$Int}"
+    @test help("Manual(1).Order") == helpdoc("Manual(1).Order") == "manual entry for Order, Union{}"
+    @test help("(; x = Manual(1)).x.Size") == "manual entry for Size, Union{}"
+    @test help("Lazy().constant") == helpdoc("Lazy().constant") == "constant docstring\n"
+    @test help("Lazy().f(\"\")") == "f(::String) docstring\n"
+    @test contains(help("Lazy().g"), "Binding `$FieldAccessHelp.Loaded.g` does not exist.")
+    @test help("TypeWithBinding{Int}.x") == help("TypeWithBinding.\"x\"") == "short entry"
+    @test help("TypeWithBinding(1).x") == get_help_standard("$Int")
+
+    # The object is evaluated only once
+    FieldAccessHelp.calls = 0
+    @test help("documented().b") == "CustomDocs number 7\n"
+    @test FieldAccessHelp.calls == 1
+end
+
 module InternalWarningsTests
 
     module A
@@ -206,6 +340,7 @@ module InternalWarningsTests
         @test startswith(docstring("A.B2.C.d"), prefix(["A.B2", "A.B2.C", "A.B2.C.d"]))
         @test startswith(docstring("A.B2.C.e"), prefix(["A.B2", "A.B2.C"]))
         @test docstring("A.B3") == "No docstring or readme file found for public module `$(@__MODULE__).A.B3`.\n\nModule does not have any public names.\n"
+        @test startswith(docstring("A.B.c()"), prefix(["A.B.c"]))
     end
 end
 
@@ -219,6 +354,60 @@ end
     docstr = string(eval(REPL.helpmode(IOBuffer(), "sun", AliasUsingTests)))
     @test contains(docstr, "sum")
     @test !contains(docstr, "No documentation found.")
+end
+
+# As above, but the renamed name is exported, and visible because of a plain `using`.
+module RenamedExportOrigin
+    "func docstring"
+    func() = 1
+    "decoy docstring"
+    decoy() = 2
+    "constant docstring"
+    const constant = 3
+    "variable docstring"
+    global variable = 4
+    "undefined docstring"
+    global undefined
+    "Param docstring"
+    struct Param{T} end
+    "mac docstring"
+    macro mac() end
+end
+module RenamedExport
+    using ..RenamedExportOrigin: func as decoy, func as func2, constant as constant2,
+        variable as variable2, undefined as undefined2, Param as Param2, @mac as @mac2
+    export decoy, func2, constant2, variable2, undefined2, Param2, @mac2
+end
+module RenamedExportUser
+    using ..RenamedExport
+end
+module RenamedExportAgain
+    using ..RenamedExport
+    export func2
+end
+module RenamedExportTwice
+    using ..RenamedExportAgain: func2 as func3
+    export func3
+end
+module RenamedExportTwiceUser
+    using ..RenamedExportTwice
+end
+@testset "renamed exports resolve docstring" begin
+    @testset "$mod.$name" for (mod, name, origin) in (
+            (RenamedExportUser, "decoy", "func"),
+            (RenamedExportUser, "func2", "func"),
+            (RenamedExportUser, "constant2", "constant"),
+            (RenamedExportUser, "variable2", "variable"),
+            (RenamedExportUser, "undefined2", "undefined"),
+            (RenamedExport, "undefined2", "undefined"),
+            (RenamedExportUser, "Param2", "Param"),
+            (RenamedExportUser, "@mac2", "@mac"),
+            (RenamedExportTwiceUser, "func3", "func"))
+        @test Base.Docs.Binding(mod, Symbol(name)) === Base.Docs.Binding(RenamedExportOrigin, Symbol(origin))
+        @test Base.Docs.hasdoc(mod, Symbol(name))
+        docstr = string(eval(REPL.helpmode(IOBuffer(), name, mod)))
+        @test docstr == "$(lstrip(origin, '@')) docstring\n"
+    end
 end
 
 # Regression: by-name re-exports without `as`-rename must keep normalising
@@ -281,6 +470,39 @@ end
     end
 end
 
+# issue #60102: names that are the same constant in several `using`ed modules
+module MultiSource60102
+    export Inner, func, @mac, Typ, Param
+    "Inner docstring 60102"
+    module Inner end
+    "func docstring 60102"
+    func() = 1
+    "mac docstring 60102"
+    macro mac() end
+    "Typ docstring 60102"
+    struct Typ end
+    "Param docstring 60102"
+    struct Param{T} end
+end
+module MultiSourceAlias60102
+    import ..MultiSource60102 as M
+    export func, @mac, Typ, Param
+    const func = M.func
+    const var"@mac" = M.var"@mac"
+    const Typ = M.Typ
+    const Param = M.Param
+end
+module MultiSourceUser60102
+    using ..MultiSource60102, ..MultiSource60102.Inner, ..MultiSourceAlias60102
+end
+@testset "help for constants with several sources (#60102)" begin
+    @testset "$name" for name in ("Inner", "func", "@mac", "Typ", "Param")
+        docstr = string(eval(REPL.helpmode(IOBuffer(), name, MultiSourceUser60102)))
+        @test contains(docstr, "$(lstrip(name, '@')) docstring 60102")
+        @test Base.Docs.hasdoc(MultiSourceUser60102, Symbol(name))
+    end
+end
+
 module TestSuggestPublic
     export dingo
     public dango
@@ -302,6 +524,56 @@ dango() = "🍡"
     # Prioritize exported/local names if they exactly match
     lines = helplines("dango")
     @test startswith(lines[1], "search: dango TestSuggestPublic.dango dingo")
+end
+@testset "only similar names are suggested" begin
+    candidates = map(REPL.AccessibleBinding, [:pointer, :print, :println, :findmax])
+    @test string.(REPL.levsort("prinnln", candidates)) == ["println", "print"]
+    @test string.(REPL.levsort("prinnln", candidates[2:3])) == ["println", "print"]
+    @test isempty(REPL.levsort("zzqqzzqqxxjj", candidates))
+    @test helplines("zzqqzzqqxxjj") == ["search:", "Couldn't find zzqqzzqqxxjj"]
+end
+
+module TestSuggestUnresolved
+    module A
+        export ambiguous_name
+        ambiguous_name(x::Int) = x + 1
+    end
+    module B
+        export ambiguous_name, undefined_export
+        public undefined_public
+        ambiguous_name(x::String) = x
+    end
+    using .A, .B
+    global unassigned_name
+end
+@testset "names that do not resolve are not suggested as they are (#22155, #36633)" begin
+    help_text(s) = string(eval(REPL.helpmode(IOBuffer(), s, TestSuggestUnresolved)))
+    help_lines(s) = map(strip, split(get_help_io(s, TestSuggestUnresolved), '\n'; keepempty=false))
+    suggestions(line, pre) = split(chopprefix(line, pre), r", | or | "; keepempty=false)
+
+    # An ambiguous name is accessible only when it is qualified
+    lines = help_lines("ambiguous_name")
+    qualified = ["A.ambiguous_name", "B.ambiguous_name"]
+    @test issetequal(first(suggestions(lines[1], "search:"), 2), qualified)
+    @test lines[2] == "Couldn't find ambiguous_name"
+    @test issetequal(first(suggestions(lines[3], "Perhaps you meant"), 2), qualified)
+    @test "ambiguous_name" ∉ [suggestions(lines[1], "search:"); suggestions(lines[3], "Perhaps you meant")]
+    @test occursin("ambiguous_name` is ambiguous: two or more modules export", help_text("ambiguous_name"))
+
+    # A name that is exported, public or explicitly imported, but not defined, does not exist
+    @test_warn "undeclared at import time" @eval TestSuggestUnresolved import .B: undefined_public
+    for name in ("undefined_export", "undefined_public")
+        lines = help_lines(name)
+        @test lines[2] == "Couldn't find $name"
+        @test !any(contains(name), [lines[1]; lines[3:end]])
+        @test occursin("$name` does not exist.", help_text(name))
+    end
+
+    # A global that was declared, but not assigned, does exist
+    lines = help_lines("unassigned_name")
+    @test startswith(lines[1], "search: unassigned_name")
+    @test !any(contains("Couldn't find"), lines)
+    @test occursin("unassigned_name` exists, but has not been assigned a value.", help_text("unassigned_name"))
 end
 
 @testset "readme of a module loaded from a bare file" begin

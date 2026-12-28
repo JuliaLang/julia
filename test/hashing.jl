@@ -232,6 +232,15 @@ end
 # issue #20744
 @test hash(:c, hash(:b, hash(:a))) != hash(:a, hash(:b, hash(:c)))
 
+@testset "one-argument hash agrees with the two-argument method: $(repr(x))" for x in (:a, Symbol(""), "a", 1, [1], Int)
+    @test hash(x) === hash(x, Base.HASH_SEED)
+    # `WeakRef` only forwards the two-argument method to its value
+    @test isequal(WeakRef(x), x)
+    @test hash(WeakRef(x)) === hash(x)
+    @test haskey(Dict(x => 1), WeakRef(x))
+    @test haskey(Dict(WeakRef(x) => 1), x)
+end
+
 # issue #5849, objectid of types
 @test Vector === (Array{T,1} where T)
 @test (Pair{A,B} where A where B) !== (Pair{A,B} where B where A)
@@ -250,6 +259,31 @@ end
 let a = TypeVar(:T), b = TypeVar(:T)
     @test UnionAll(a, UnionAll(b, Pair{a,b})) !== UnionAll(b, UnionAll(a, Pair{a,b}))
     @test UnionAll(a, Pair{a,b}) !== UnionAll(b, Pair{b,b})
+end
+
+# `===` depends on where the variables are bound, and not on which `TypeVar`s the types share
+let T = TypeVar(:T), U = TypeVar(:T), V = TypeVar(:T)
+    f(::Type{S}) where {S} = S{Int, String}
+    @test f(UnionAll(T, UnionAll(U, Pair{T, U}))) === Pair{Int, String}
+    @test f(UnionAll(U, UnionAll(T, Pair{T, U}))) === Pair{String, Int}
+    # the variable that is free in one type is bound in the other one
+    @test UnionAll(T, Pair{T, U}) !== UnionAll(U, Pair{T, U})
+    @test UnionAll(T, Pair{T, U}) === UnionAll(V, Pair{V, U}) !== UnionAll(V, Pair{V, T})
+
+    shared(T, U) = Any[Pair{T, U}, Union{Ref{T}, Pair{T, U}}, Type{Tuple{Int, Vararg{T, U}}},
+                       Vector{S} where S<:Pair{T, U}]
+    nested(T, U) = Any[
+        Any[UnionAll(T, UnionAll(U, S)) for S in shared(T, U)];
+        Any[UnionAll(U, UnionAll(T, S)) for S in shared(T, U)];
+        UnionAll(T, Tuple{T, UnionAll(U, Pair{T, U})});
+        UnionAll(T, Tuple{T, UnionAll(T, Pair{T, T})})] # the inner `T` shadows the outer one
+    vals_a = nested(T, U)
+    for vals_b in (vals_a, nested(U, T), nested(V, TypeVar(:T)), nested(T, V))
+        for (i, a) in enumerate(vals_a), (j, b) in enumerate(vals_b)
+            @test (a === b) == (b === a) == (i == j)
+            @test (a === b) == (objectid(a) == objectid(b))
+        end
+    end
 end
 
 # issue #26038
@@ -320,6 +354,9 @@ struct AUnionParam{T<:Union{Nothing,Float32,Float64}} end
 @test Type{AUnionParam{<:Union{Nothing,Float32,Float64}}} === Type{AUnionParam}
 @test Base._jl_type_hash(Type{AUnionParam.body}) == 0
 @test Base._jl_type_hash(Type{Base.Broadcast.Broadcasted}) != 0
+# equal types with a lower bound
+@test hash(Tuple{Type{>:S}} where S) == hash(Tuple{Type})
+@test hash(Type{Type{>:Any}}) == hash(Type{Type{Any}})
 
 
 @testset "issue 50628" begin
@@ -342,6 +379,14 @@ end
     let (x, y, z) = (1, 3, 7)
         h = UInt(9)
         @test hash(x => (y => z), h) != hash((x => y) => z, h)
+        @test hash(x => ((y => z) => 9), h) != hash(((x => y) => z) => 9, h)
+    end
+end
+
+@testset "seeds of nested containers don't cancel" begin
+    nest(f, x, n) = n == 0 ? x : f(nest(f, x, n - 1))
+    for f in (tuple, x -> (a = x,), QuoteNode, fill), x in (1.5, (1, 2)), h in (UInt(0), Base.HASH_SEED)
+        @test allunique([hash(nest(f, x, n), h) for n in 0:4])
     end
 end
 
@@ -468,6 +513,22 @@ Base.decompose(x::DecomposedReal) = (x.num, x.pow, x.den)
     @test hash(BigFloat(-3) * BigFloat(2)^-2000) == hash(-3 // big(2)^2000)
     @test hash(BigFloat(3) * BigFloat(2)^2003) == hash(big(3) << 2003)
     @test hash(BigFloat(typemin(Int64))) == hash(typemin(Int64))
+end
+
+@testset "allocations for arrays with abstract element types" begin
+    f(v) = hash(v, UInt(0))
+    # each dynamic call of `hash` allocates its result, but should not allocate its second argument
+    for v in (Any[string(i) for i in 1:1000],
+              Real[isodd(i) ? i : Float64(i) for i in 1:1000],
+              Any[i for i in 1:40, j in 1:25],
+              Any[1, "a", 2.0, 'b', 3, "c", 4.0])
+        f(v)
+        @test (@allocations f(v)) < 1.5 * length(v)
+    end
+    # these calls are static, but their results are not inferred: don't allocate the second argument
+    v = [Some{Any}(i) for i in 1:8]
+    f(v)
+    @test (@allocations f(v)) < 2.5 * length(v)
 end
 
 @testset "type hashes of package images do not depend on the build" begin

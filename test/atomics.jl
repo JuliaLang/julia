@@ -83,7 +83,8 @@ let (x, y) = (Complex{Int128}(10, 30), Complex{Int128}(20, 40))
     mr = AtomicMemory{Pair{typeof(x),typeof(y)}}(undef, 20)
     @test 64 == sizeof(r) < sizeof(ar)
     @test sizeof(ar) == sizeof(r) + Int(fieldoffset(typeof(ar), 1))
-    @test_broken Base.elsize(mr) == sizeof(ar)
+    @test Base.elsize(mr) == sizeof(ar)
+    @test Base.elsize(AtomicMemory{Union{Nothing,typeof(x)}}) == sizeof(Ptr{Cvoid}) # boxed
     @test sizeof(mr) == length(mr) * (sizeof(r) + 16)
 end
 
@@ -337,6 +338,44 @@ test_field_orderings(Pair{NTuple{3,Float64},NTuple{3,Real}}((10.5,11.5,12.5), (3
 test_field_orderings(10.0, 20.0)
 test_field_orderings(NaN, Inf)
 
+# If the field is not known when compiling, neither is whether the order is allowed
+@noinline get_monotonic(x, i) = getfield(x, i, :monotonic)
+@noinline get_not_atomic(x, i) = getfield(x, i, :not_atomic)
+@noinline get_monotonic_any(x::Ref{Any}, i::Int) = getfield(x[], i, :monotonic)
+@noinline get_not_atomic_any(x::Ref{Any}, i::Int) = getfield(x[], i, :not_atomic)
+@noinline get_monotonic_vararg(i, xs...) = getfield(xs, i, :monotonic)
+@noinline get_monotonic_length(x::Ref{Tuple{Vararg{Int}}}, i::Int) = getfield(x[], i, :monotonic)
+struct IntAndAny
+    x::Int
+    y::Any
+end
+@testset "getfield order for a field only known at runtime" begin
+    nonatomic = ConcurrencyViolationError("getfield: non-atomic field cannot be accessed atomically")
+    atomic = ConcurrencyViolationError("getfield: atomic field cannot be accessed non-atomically")
+    for r in (ARefxy{Int}(1, 2), ARefxy{Any}(1, 2)), (x, y) in ((1, 2), (:x, :y))
+        @test get_monotonic(r, x) === 1
+        @test_throws nonatomic get_monotonic(r, y)
+        @test_throws atomic get_not_atomic(r, x)
+        @test get_not_atomic(r, y) === 2
+    end
+    let r = Ref{Any}(ARefxy{Int}(1, 2))
+        @test get_monotonic_any(r, 1) === 1
+        @test_throws nonatomic get_monotonic_any(r, 2)
+        @test_throws atomic get_not_atomic_any(r, 1)
+        @test get_not_atomic_any(r, 2) === 2
+    end
+    for x in ((1, 2), (1, 2.0), (1, "a"), ("a", "b"), (nothing, nothing), (1, nothing), IntAndAny(1, 2), Refxy(1, 2))
+        @test_throws nonatomic get_monotonic(x, 1)
+        @test_throws nonatomic get_monotonic_any(Ref{Any}(x), 1)
+        @test get_not_atomic(x, 1) === getfield(x, 1)
+        @test_throws BoundsError get_monotonic(x, 3)
+    end
+    @test_throws nonatomic get_monotonic_vararg(1, 1, 2)
+    @test_throws nonatomic get_monotonic_vararg(1, 1, "a")
+    @test_throws nonatomic get_monotonic_vararg(1, "a", "b")
+    @test_throws BoundsError get_monotonic_length(Ref{Tuple{Vararg{Int}}}((1, 2)), 3)
+end
+
 @noinline function _test_field_undef(r)
     r = r[]
     TT = fieldtype(typeof(r), :x)
@@ -361,6 +400,29 @@ test_field_undef(ARefxy{Any})
 test_field_undef(ARefxy{Union{Nothing,Integer}})
 test_field_undef(ARefxy{UndefComplex{Any}})
 test_field_undef(ARefxy{UndefComplex{UndefComplex{Any}}})
+
+# Replacing a value that is not there yet must not store the new one, also if the expected
+# value is not boxed
+mutable struct AtomicAny
+    @atomic x::Any
+    AtomicAny() = new()
+end
+global undef_replaceglobal::Integer
+@noinline replace_unboxed!(r::AtomicAny, x::Int, y) = replacefield!(r, :x, x, y, :sequentially_consistent)
+@noinline replace_unboxed!(m::AtomicMemory{Any}, x::Int, y) = @atomicreplace m[1] x => y
+@noinline replace_unboxed!(::Module, x::Int, y::Int) =
+    replaceglobal!(@__MODULE__, :undef_replaceglobal, x, y, :sequentially_consistent)
+let r = AtomicAny(), m = AtomicMemory{Any}(undef, 1)
+    @test_throws UndefRefError replace_unboxed!(r, 1, 2)
+    @test !isdefined(r, :x)
+    @atomic r.x = 1
+    @test replace_unboxed!(r, 1, 2) === replaceresult(Any, 1, true)
+    @test replace_unboxed!(r, 1, 3) === replaceresult(Any, 2, false)
+    @test_throws UndefRefError replace_unboxed!(m, 1, 2)
+    @test !isassigned(m, 1)
+    @test_throws UndefVarError replace_unboxed!(@__MODULE__, 1, 2)
+    @test !isdefined(@__MODULE__, :undef_replaceglobal)
+end
 
 @noinline function _test_once_undef(r)
     r = r[]
@@ -571,12 +633,83 @@ end
     _test_atomic_get_set_swap_modify(Union{Nothing,Int}, 123_1, nothing, 10)
     _test_atomic_get_set_swap_modify(Union{Nothing,Int}, 123_1, 234_5, 10)
     _test_atomic_get_set_swap_modify(Vector{BigInt}, BigInt[1, 2, 3], BigInt[1, 2], [2, 4])
+    # The alignment of this vector is larger than the size of the lock before each element
+    simd(k) = ntuple(i -> VecElement(Float32(i + k)), 8)
+    _test_atomic_get_set_swap_modify(typeof(simd(0)), simd(0), simd(1), simd(2))
 
     _test_atomic_setonce_replace(Float64, rand(), 42)
     _test_atomic_setonce_replace(PadIntA, 123_1, 123_2)
     _test_atomic_setonce_replace(Union{Nothing,Int}, 123_1, nothing)
     _test_atomic_setonce_replace(Vector{BigInt}, BigInt[1, 2], [3, 4])
     _test_atomic_setonce_replace(String, "abc", "cab")
+end
+
+# `mem[i, j]` is the element `2(j - 1) + i` of `mem.mem`
+struct AtomicMatrix60340 <: AbstractMatrix{Int}
+    mem::AtomicMemory{Int}
+end
+Base.size(A::AtomicMatrix60340) = (2, length(A.mem) ÷ 2)
+Base.getindex_atomic(A::AtomicMatrix60340, order::Symbol, i::Int, j::Int) =
+    Base.getindex_atomic(A.mem, order, 2(j - 1) + i)
+
+module AtomicMacros60340
+macro plus1(i)
+    return :($(esc(i)) + 1)
+end
+macro next(mem, i)
+    return :(@atomic $(esc(mem))[@plus1($(esc(i)))])
+end
+macro last(mem)
+    return :(@atomic $(esc(mem))[end])
+end
+end
+
+@testset "`begin` and `end` in the indices of `@atomic` (#60340)" begin
+    mem = AtomicMemory{Int}(undef, 3)
+    for i in 1:3
+        @atomic mem[i] = 10i
+    end
+    @test (@atomic mem[begin]) == 10
+    @test (@atomic mem[end]) == 30
+    @test (@atomic :monotonic mem[end - 1]) == 20
+    @test (@atomic mem[identity(@something(nothing, end))]) == 30
+    @test (@atomic mem[begin] = 11) == 11
+    @test (@atomic mem[end] += 1) == 31
+    @test (@atomic mem[end] + 1) == (31 => 32)
+    @test (@atomic :acquire_release max(mem[end], 33)) == (32 => 33)
+    @test (@atomicswap mem[end] = 34) == 33
+    @test (@atomicreplace mem[end] 34 => 35) == (old = 34, success = true)
+    @test (@atomicreplace mem[end] Pair(34, 36)) == (old = 35, success = false)
+    @test !(@atomiconce mem[begin] = 12)
+    @test mem == [11, 20, 35]
+
+    # the memory is evaluated once, and before the new value
+    log = []
+    @test (@atomic (push!(log, :mem); mem)[end] = (push!(log, :val); 3)) == 3
+    @test log == [:mem, :val]
+
+    # In nested indexing expressions, `end` belongs to the innermost one
+    outer = [1, 2, 3, 4]
+    @test outer[@atomic mem[end]] == 3
+    @test outer[(@atomic mem[end] = end)] == 4
+    @test (@atomic mem[outer[end] - 1]) == 4
+    @test (@atomic mem[(@atomic mem[end]) - end]) == 11
+    mems = Dict(4 => mem)
+    @test outer[@atomic get(mems, end, nothing)[end]] == 4
+    @test (@view outer[(@atomic mem[end]):end]) == [4]
+
+    # several indices, and splatting
+    A = AtomicMatrix60340(AtomicMemory{Int}(undef, 6))
+    for i in 1:6
+        @atomic A.mem[i] = i
+    end
+    @test (@atomic A[begin, end]) == 5
+    @test (@atomic A[end, begin]) == 2
+    @test (@atomic A[(2,)..., end]) == 6
+
+    # `@atomic` in the result of a macro, whose module has a macro that this one does not have
+    @test (AtomicMacros60340.@next mem 1) == 20
+    @test outer[AtomicMacros60340.@last mem] == 4
 end
 
 let a = ARefxy{Union{Nothing,Integer}}()
@@ -1366,12 +1499,8 @@ end
 struct TwoInlinePtr;   a::Any; b::Any;         end
 struct ThreeInlinePtr; a::Any; b::Any; c::Any; end
 function raw_element_ptrs(mem::GenericMemory)
-    elsz = sizeof(eltype(mem))
-    nptrs = elsz ÷ sizeof(Ptr{Cvoid})
-    # Locked AtomicMemory slots are larger than sizeof(eltype): each slot is prefixed
-    # by a mutex word padded to JL_SMALL_BYTE_ALIGNMENT. Skip that prefix.
-    slot_overhead = length(mem) > 0 ? (sizeof(mem) ÷ length(mem) - elsz) : 0
-    base = Ptr{UInt}(pointer(mem)) + slot_overhead
+    nptrs = sizeof(eltype(mem)) ÷ sizeof(Ptr{Cvoid})
+    base = Ptr{UInt}(pointer(mem))
     return ntuple(i -> unsafe_load(base, i), nptrs)
 end
 # Ordering is passed via Val so the codegen path still sees a constant symbol
@@ -1406,6 +1535,30 @@ test_memory_unset_multiptr(ThreeInlinePtr, Memory{ThreeInlinePtr},       Val(:no
 test_memory_unset_multiptr(TwoInlinePtr,   AtomicMemory{TwoInlinePtr},   Val(:unordered))
 # atomic memory with element size > MAX_POINTERATOMIC_SIZE: clears via lock + memset
 test_memory_unset_multiptr(ThreeInlinePtr, AtomicMemory{ThreeInlinePtr}, Val(:unordered))
+
+@testset "write, read! and pointer of AtomicMemory{$(typeof(x))}" for x in ((1, 2, 3, 4), (0x01, 0x02, 0x03))
+    mem = AtomicMemory{typeof(x)}(undef, 2)
+    @atomic mem[1] = x
+    @atomic mem[2] = reverse(x)
+    data = sprint(write, [x, reverse(x)])
+    for A in (mem, view(mem, 1:2), reinterpret(eltype(x), mem))
+        @test sprint(write, A) == data
+    end
+    @test unsafe_load(pointer(mem, 2)) === reverse(x)
+    @test unsafe_load(Ptr{typeof(x)}(pointer(memoryref(mem, 2)))) === reverse(x)
+    mem0 = unsafe_wrap(typeof(mem), Ptr{typeof(x)}(C_NULL), 0)
+    @test pointer(mem0) == pointer(memoryref(mem0)) == C_NULL
+    @test_throws CanonicalIndexError read!(IOBuffer(data), mem)
+end
+
+@testset "Ref to a Union in AtomicMemory" begin
+    U = Union{Nothing,Int}
+    mem = AtomicMemory{U}(undef, 2)
+    @atomic mem[2] = 20
+    for r in (Ref(mem, 2), Ref(view(mem, 2:2), 1))
+        @test GC.@preserve r unsafe_load(Ptr{Int}(Base.unsafe_convert(Ptr{U}, r))) == 20
+    end
+end
 
 # Test the public atomic unsetindex! overloads for memory references and memory.
 @testset "unsetindex_atomic!" begin
@@ -1580,6 +1733,54 @@ let obj = AtomicRootObj(42)
 end
 @test atomic_root_check(atomic_root_box)
 
+# LLVM sees the operands of an atomic operation on an immutable with GC pointers as integers.
+# The objects have to stay rooted until the operation, also if LLVM loads the integer earlier
+struct AtomicRootPair
+    x::Int
+    obj::AtomicRootObj
+end
+mutable struct AtomicRootField{T}
+    @atomic x::T
+end
+const atomic_root_weakref = Ref{WeakRef}()
+# the result has the only reference to the object
+@noinline function atomic_root_operand(::Type{T}, args...) where {T}
+    obj = AtomicRootObj(1)
+    atomic_root_weakref[] = WeakRef(obj)
+    return Ref{Any}(Some(T(args..., obj)))
+end
+@noinline atomic_root_take!(r::Ref{Any}) = (x = r[]; r[] = nothing; x)
+@noinline function atomic_root_freed(a::AtomicRootField{T}, other::T) where {T}
+    @atomic a.x = other
+    GC.gc()
+    return atomic_root_weakref[].value === nothing
+end
+atomic_root_boxed(x) = (Base.inferencebarrier(Ref{Any}(x))::Base.RefValue{Any})[]
+@noinline function freed_before_replace(a::AtomicRootField{T}, r, other::T) where {T}
+    x = atomic_root_boxed((atomic_root_take!(r)::Some{T}).value)
+    x isa T || return missing
+    freed = atomic_root_freed(a, other)
+    @atomicreplace a.x x => other
+    return freed
+end
+@noinline function freed_before_store(a::AtomicRootField{T}, r, other::T) where {T}
+    x = atomic_root_boxed((atomic_root_take!(r)::Some{T}).value)
+    x isa T || return missing
+    freed = false
+    for i in 1:2
+        @atomic :unordered a.x = x
+        freed |= atomic_root_freed(a, other) & (i == 1)
+    end
+    return freed
+end
+@testset "operands of atomic operations stay rooted" begin
+    for (T, args) in ((AtomicRootWrap, ()), (AtomicRootPair, (1,)))
+        other = T(args..., AtomicRootObj(0))
+        @test !freed_before_replace(AtomicRootField{T}(other), atomic_root_operand(T, args...), other)
+        @test !freed_before_store(AtomicRootField{T}(other), atomic_root_operand(T, args...), other)
+    end
+end
+
 # Test atomic Float16 operations at all optimization levels (GlobalISel miscompile on AArch64)
 # See https://github.com/JuliaLang/julia/pull/54140#issuecomment-2855794363
 for opt in 0:3
@@ -1650,9 +1851,16 @@ end
     @test (@atomic r.x) === 7
     @test modifyfield!(r, :x, AddScaled63924(4), 2, :sequentially_consistent) === (7 => 15)
     @test (@atomic r.x) === 15
+    # an argument of the operation that is passed as a reference to a heap object
+    modify_boxed(r, s) = modifyfield!(r, :x, (x, y) -> x + sizeof(y), s, :monotonic)
+    @test modify_boxed(r, "abc") === (15 => 18)
     p = Ptr{Int}(Libc.malloc(sizeof(Int)))
     unsafe_store!(p, 1)
     @test Base.unsafe_modify!(p, AddScaled63924(5), 2, :sequentially_consistent) === (1 => 11)
     @test unsafe_load(p) === 11
     Libc.free(p)
 end
+
+# the operation always throws, so there is no value to store in the field
+modify_throws(r) = modifyfield!(r, :x, (x, y) -> error("no value"), 1)
+@test_throws ErrorException("no value") modify_throws(Refxy(1, 2))

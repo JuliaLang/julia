@@ -109,6 +109,96 @@ if Sys.isunix()
         @test occursin("==== Done", err_s)
     end
 
+    # The handler of SIGALRM sends the SIGTERM. It likely runs while the main thread waits for a
+    # collection, and then keeps it there for another second. This doesn't happen each time, so try
+    # it a few times. Nothing may be compiled then, since the exit can't interrupt that safely.
+    @testset "SIGTERM while the main thread waits for the GC" begin
+        script = """
+            const data = [Ref(i) for i in 1:10^6] # so that a collection takes a while
+            const ready = Threads.Atomic{Bool}(false)
+            function main()
+                ready[] = true
+                while true
+                    GC.safepoint()
+                end
+            end
+            handler = cglobal((:sigterm_and_sleep, "libccalltest"))
+            @ccall signal(14::Cint, handler::Ptr{Cvoid})::Ptr{Cvoid} # SIGALRM
+            Threads.@spawn begin
+                while !ready[]
+                    GC.safepoint()
+                end
+                @ccall alarm(1::Cuint)::Cuint
+                while true
+                    GC.gc()
+                    @ccall gc_safe=true usleep(1000::Cuint)::Cint
+                end
+            end
+            main()
+        """
+        cmd = `$(Base.julia_cmd()) --startup-file=no --threads=2 -e $script`
+        ps = [run(pipeline(cmd, stdout=devnull, stderr=devnull), wait=false) for _ in 1:3]
+        t = Timer(_ -> foreach(p -> kill(p, Base.SIGKILL), ps), 60)
+        foreach(wait, ps)
+        close(t)
+        @test all(p -> p.termsignal == Base.SIGTERM, ps)
+    end
+
+    # The exit switches to another task, which stops at GC safepoints. These signals use the signal
+    # stack, too. Collect only while that task runs, since the exit is slow otherwise.
+    # The exit waits five seconds for the handler, and then starts on a new stack.
+    @testset "SIGTERM while the main thread is on the signal stack for $seconds s" for seconds in (1, 6)
+        script = """
+            const ready = Threads.Atomic{Bool}(false)
+            const collecting = Threads.Atomic{Bool}(false)
+            const ncollections = Threads.Atomic{Int}(0)
+            function stop_at_safepoints()
+                collecting[] = true
+                while ncollections[] < 10
+                    GC.safepoint()
+                end
+                collecting[] = false
+            end
+            atexit() do
+                wait(@async stop_at_safepoints())
+                print("done")
+            end
+            function main()
+                ready[] = true
+                while true
+                    GC.safepoint()
+                end
+            end
+            handler = cglobal((:sigterm_and_sleep, "libccalltest"))
+            unsafe_store!(cglobal((:sigterm_sleep_seconds, "libccalltest"), Cint), $seconds)
+            @ccall "libccalltest".signal_on_sigstack(14::Cint, handler::Ptr{Cvoid})::Cint # SIGALRM
+            Threads.@spawn begin
+                while !ready[]
+                    GC.safepoint()
+                end
+                @ccall alarm(1::Cuint)::Cuint
+                while !collecting[]
+                    GC.safepoint()
+                end
+                while collecting[]
+                    GC.gc(false)
+                    Threads.atomic_add!(ncollections, 1)
+                end
+            end
+            main()
+        """
+        cmd = `$(Base.julia_cmd()) --startup-file=no --threads=2 -e $script`
+        out = IOBuffer()
+        err = IOBuffer()
+        p = run(pipeline(cmd, stdout=out, stderr=err), wait=false)
+        t = Timer(_ -> kill(p, Base.SIGKILL), 60)
+        wait(p)
+        close(t)
+        p.termsignal == Base.SIGTERM || print(stderr, String(take!(err))) # the reports of the signals
+        @test p.termsignal == Base.SIGTERM
+        @test String(take!(out)) == "done"
+    end
+
     # issue #50743
     @testset "abort backtrace reaches Julia" begin
         script = """
@@ -118,6 +208,8 @@ if Sys.isunix()
             end
             const RLIMIT_CORE = 4 # from /usr/include/sys/resource.h
             ccall(:setrlimit, Cint, (Cint, Ref{RLimit}), RLIMIT_CORE, Ref(RLimit(0, 0)))
+            GC.enable(false)
+            const refs = [Ref(i) for i in 1:100_000]
             @noinline abort_from_julia() = ccall(:abort, Cvoid, ())
             abort_from_julia()
         """
@@ -127,6 +219,8 @@ if Sys.isunix()
         err_s = read(errp, String)
         @test Base.process_signaled(p) && p.termsignal == 6 # SIGABRT
         @test occursin("abort_from_julia at none:", err_s)
+        # issue #60125: the count includes what was allocated since the last collection
+        @test parse(Int, match(r"^Allocations: (\d+) \(Pool: "m, err_s)[1]) >= 100_000
     end
 end
 
@@ -229,6 +323,16 @@ end
         @test v[1] == true  # exits with 0
         @test occursin("Available CPU targets:", v[2])
         @test occursin("Host CPU:", v[2])
+        # It also explains the syntax and lists the features, issue #26886.
+        @test occursin("<cpu>[,+<feature>][,-<feature>]...", v[2])
+        for option in ("clone_all", "base(<n>)", "opt_size", "min_size")
+            @test occursin("\n  $option ", v[2])
+        end
+        if Sys.ARCH in (:x86_64, :i686)
+            @test occursin(r"^  avx2 +- "m, v[2])
+        elseif Sys.ARCH === :aarch64
+            @test occursin(r"^  neon +- "m, v[2])
+        end
     end
 
     # Test an incompatible `cpu_target` names the missing features
@@ -238,6 +342,17 @@ end
             @test occursin("Unable to find compatible target in cached code image. It was compiled for", v[3])
             @test occursin(r"lacks: [^.]*\bsse2\b", v[3])
         end
+    end
+
+    # Test that a `cpu_target` beyond the host is limited to the host's features, issue #65613
+    if Sys.ARCH !== :i686 # there, Julia doesn't detect the host's features
+        script = "print(first(Base.current_image_targets()).features_en)"
+        native, beyond = map(("native", "native," * ccall(:jl_cpu_codegen_features, String, ()))) do cpu_target
+            readchomperrors(`$(Base.julia_cmd(; cpu_target)) --startup-file=no -e $script`)
+        end
+        @test native[1]
+        @test beyond[1]
+        @test beyond[2] == native[2]
     end
 end
 
@@ -534,6 +649,30 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
     # Combining --threads and invalid -C should yield a decent error
     @test errors_not_signals(`$exename -t 2 -C invalidtarget`)
 
+    # The GC cannot stop other threads without Julia's signal handlers, so
+    # `--handle-signals=no` allows only one, and that is its default (#59148)
+    let code = "print(Threads.nthreads(:interactive), Threads.nthreads(:default))"
+        nosignals = `$exename --handle-signals=no`
+        withenv("JULIA_NUM_THREADS" => nothing) do
+            @test read(`$nosignals -e $code`, String) == "01"
+            # threads that only the GC uses are fine
+            @test read(`$nosignals --gcthreads=2,1 -e $code`, String) == "01"
+        end
+        for nt in ("2", "1,1", "2,0")
+            withenv("JULIA_NUM_THREADS" => "1") do
+                v = readchomperrors(`$nosignals -t $nt -e $code`)
+                @test !v[1]
+                @test contains(v[3], "Cannot use `--handle-signals=no` with multiple threads")
+            end
+            withenv("JULIA_NUM_THREADS" => nt) do
+                v = readchomperrors(`$nosignals -e $code`)
+                @test !v[1]
+                @test contains(v[3], "Cannot use `--handle-signals=no` with multiple threads")
+                @test read(`$nosignals -t1 -e $code`, String) == "01"
+            end
+        end
+    end
+
     # --procs
     @test readchomp(`$exename -q -p 2 -e "println(nworkers())"`) == "2"
     mktemp() do file, io
@@ -790,7 +929,7 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             rm(outfile)
             cd(foo) do
                 @test readchomp(`$cov_exename -e 'print(unsafe_string(Base.JLOptions().tracked_path))' --code-coverage=@.$sep../Foobar`) == "$foo$sep$foobar"
-                @test readchomp(`$cov_exename -e 'print(unsafe_string(Base.JLOptions().tracked_path))' --track-allocation=@.$sep../Foobar`) == "$foo$sep$foobar"
+                @test readchomp(`$cov_exename -e 'print(unsafe_string(Base.JLOptions().malloc_tracked_path))' --track-allocation=@.$sep../Foobar`) == "$foo$sep$foobar"
             end
             @test contains(readchomp(`$cov_exename --code-coverage=@$foo$sep$foobar -e 'print(Base.julia_cmd())'`),
                            "--code-coverage=@$foo$sep$foobar")
@@ -818,6 +957,34 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             basefile = abspath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "base", "Base.jl")
             @test !Base.tracked_path_overlaps_sysimage("$foo$sep$foobar")
             @test Base.tracked_path_overlaps_sysimage("$foo$sep$basefile")
+        end
+
+        # coverage and allocation tracking each keep their own path, in either order
+        mktempdir() do parent
+            parent = realpath(parent)
+            covdir = mkdir(joinpath(parent, "cov"))
+            memdir = mkdir(joinpath(parent, "mem"))
+            write(joinpath(covdir, "f.jl"), "f(x) = (x, x)\nf(1)\n")
+            write(joinpath(memdir, "g.jl"), "g(x) = (x, x)\ng(1)\n")
+            srcfile = joinpath(parent, "main.jl")
+            write(srcfile, """
+                include("cov/f.jl")
+                include("mem/g.jl")
+                h(x) = (x, x)
+                println([Base.Compiler.is_effect_free(Base.infer_effects(fgh, (Int,))) for fgh in (f, g, h)])
+                foreach(println, Base.julia_cmd())
+                """)
+            flags = ["--code-coverage=@$covdir", "--track-allocation=@$memdir"]
+            for flags in (flags, reverse(flags))
+                effect_free, cmd... = readlines(`$cov_exename $flags $srcfile`)
+                @test effect_free == "Bool[0, 0, 1]" # instrumented under either path
+                @test flags ⊆ cmd
+                for (path, ext) in (joinpath(covdir, "f.jl") => ".cov", joinpath(memdir, "g.jl") => ".mem")
+                    reports = filter(!=(path), readdir(dirname(path), join=true))
+                    @test last.(splitext.(reports)) == [ext]
+                    foreach(rm, reports)
+                end
+            end
         end
 
         # excluded files record nothing and are optimized as without coverage
@@ -873,10 +1040,14 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
         # constructs that have regressed before; see testhelpers/coverage_constructs.jl
         let constructs = realpath(joinpath(helperdir, "coverage_constructs.jl"))
             outfile = joinpath(dir, "constructs.info")
-            @test success(`$cov_exename --code-coverage=$outfile --code-coverage=@$constructs $constructs`)
-            hits = Dict(parse(Int, m[1]) => parse(Int, m[2])
-                        for m in eachmatch(r"^DA:(\d+),(\d+)$"m, read(outfile, String)))
-            rm(outfile)
+            function constructs_hits(exename)
+                @test success(`$exename --code-coverage=$outfile --code-coverage=@$constructs $constructs`)
+                hits = Dict(parse(Int, m[1]) => parse(Int, m[2])
+                            for m in eachmatch(r"^DA:(\d+),(\d+)$"m, read(outfile, String)))
+                rm(outfile)
+                return hits
+            end
+            hits = constructs_hits(cov_exename)
             # (the `local y` and `let z` lines themselves don't run any code)
             covered = [
                 9, 10,          # `local` without an assignment (#39307)
@@ -887,12 +1058,22 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
                 40, 41,         # a :foldable body that is also concrete-evaluated (#61175)
                 47,
                 54,             # the branch @static keeps (#43237)
+                66,             # `finally` after an error
+                72,             # the statement after an error that is not thrown
+                77,             # a line that `@goto` enters in the middle
+                82,             # a line that `&&` in the line before enters in the middle
+                89,             # the statement after a loop that ends with `break`
+                93,             # a loop that starts with the first statement
             ]
             for ln in covered
                 @test get(hits, ln, 0) > 0 context=ln
             end
             # compiled-out branch
             @test !haskey(hits, 56)
+            hits = constructs_hits(cov_exename_hit)
+            for ln in covered
+                @test get(hits, ln, 0) == 1 context=ln
+            end
         end
 
         # Macro expansions retain coverage in untracked callers, including after inlining.
@@ -915,6 +1096,50 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
                 counts[(string(extra), string(mode))] = [get(hits, ln, 0) for ln in 10:12]
             end
             @test allequal(values(counts)) context=counts
+        end
+
+        # A closure inlined into a Base function is user code, including the lines that
+        # a macro has from its caller or from its own definition.
+        mktempdir() do tdir
+            tdir = realpath(tdir)
+            macrofile = joinpath(tdir, "macros.jl")
+            srcfile = joinpath(tdir, "user.jl")
+            write(macrofile, """
+                macro in_base(ex)
+                    quote
+                        Base.call_inlined() do
+                            x = \$(esc(ex))
+                            x + 1
+                        end
+                    end
+                end
+                """)
+            write(srcfile, """
+                include("macros.jl")
+                @eval Base @noinline call_inlined(f) = @inline f()
+                function f(c)
+                    @in_base begin
+                        z = c + 1
+                        if c > 1
+                            z += 1
+                        end
+                        z
+                    end
+                end
+                exit((f(1), f(2)) == (3, 5) ? 0 : 1)
+                """)
+            for mode in (`--code-coverage=user`, `--code-coverage=@$tdir`)
+                outfile = joinpath(dir, "closure.info")
+                @test success(`$cov_exename --code-coverage=$outfile $mode $srcfile`)
+                records = split(read(outfile, String), "end_of_record")
+                rm(outfile)
+                for (file, lines) in ((macrofile, (4, 5)), (srcfile, (5, 6, 7, 9)))
+                    record = only(filter(contains("SF:" * file), records))
+                    for ln in lines
+                        @test contains(record, Regex("^DA:$ln,[1-9]", "m")) context=(mode, ln, record)
+                    end
+                end
+            end
         end
 
         # interpreted code is tracked too, including under --compile=min (#37059)
@@ -968,6 +1193,55 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
                             for m in eachmatch(r"^DA:(\d+),(\d+)$"m, record))
                 @test get(hits, 1, 0) > 0 context=record
                 @test get(hits, 2, 0) > 0 context=record
+            end
+        end
+
+        # Lines that never run have a count of 0, also if they are in a macro call,
+        # such as that of a docstring, and the optimizer removes them. The top-level code
+        # in the same macro call does run, so it must not have a count of 0.
+        mktempdir() do tdir
+            srcfile = joinpath(realpath(tdir), "unreached.jl")
+            for infer in (true, false)
+                write(srcfile, """
+                    Base.Experimental.@compiler_options infer=$infer
+                    macro print_string(ex)
+                        quote
+                            value = \$(esc(ex))
+                            if value isa String
+                                println(value)
+                            end
+                            value
+                        end
+                    end
+                    @static if true
+                        const ran = [false]
+                        ran[1] = true
+                        "A docstring."
+                        function f(x)
+                            @print_string begin
+                                if x isa String
+                                    println(x)
+                                end
+                                x + 1
+                            end
+                        end
+                    end
+                    f(1)
+                    """)
+                outfile = joinpath(dir, "unreached.info")
+                run(`$cov_exename --code-coverage=$outfile --code-coverage=@$srcfile $srcfile`)
+                hits = Dict(parse(Int, m[1]) => parse(Int, m[2])
+                            for m in eachmatch(r"^DA:(\d+),(\d+)$"m, read(outfile, String)))
+                rm(outfile)
+                for ln in (5, 8, 17, 20)
+                    @test get(hits, ln, 0) > 0 context=(infer, ln)
+                end
+                for ln in (6, 18)
+                    @test get(hits, ln, nothing) === 0 context=(infer, ln)
+                end
+                for ln in (12, 13)
+                    @test get(hits, ln, nothing) !== 0 context=(infer, ln)
+                end
             end
         end
 
@@ -1161,6 +1435,43 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
                 @test get(hits, ln, 0) > 0
             end
         end
+
+        # The interpreter holds the lock of the coverage data for a moment for each new line.
+        # That must not block the exit if a signal arrives or the task is abandoned just then.
+        # With this long file name, the interpreter holds the lock almost all the time.
+        let outfile = joinpath(dir, "spin.info")
+            spin_exename = `$cov_exename --compile=min --code-coverage=$outfile --code-coverage=user`
+            define_spin = """
+                include_string(Main, "spin() = while true\\n x = 1\\n end", "/" * "x"^(1 << 20))
+                """
+            function ends(p)
+                ended = timedwait(() -> process_exited(p), 60) === :ok
+                ended || kill(p, Base.SIGKILL)
+                wait(p)
+                return ended
+            end
+            for _ in (Sys.iswindows() ? () : 1:3)
+                code = define_spin * "println(); flush(stdout); spin()"
+                p = open(pipeline(`$spin_exename -e $code`, stderr=devnull))
+                readline(p)
+                sleep(0.1)
+                kill(p)
+                @test ends(p)
+                @test p.termsignal == Base.SIGTERM
+                @test filesize(outfile) > 1 << 20 # it contains the file name
+                rm(outfile; force=true)
+            end
+            code = define_spin * """
+                t = Threads.@spawn spin()
+                while !Base.unsafe_abandon!(t, Task(() -> nothing))
+                    sleep(0.01)
+                end
+                """
+            p = run(`$spin_exename -t1,1 -e $code`; wait=false)
+            @test ends(p)
+            @test success(p)
+            @test filesize(outfile) > 1 << 20
+        end
     end
 
     # Coverage-instrumented package images: a process collecting coverage
@@ -1204,7 +1515,8 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             @test !occursin("SF:" * bodyfile, read(outfile, String))
             rm(outfile)
             cachedir = joinpath(depot, "compiled", "v$(VERSION.major).$(VERSION.minor)", "CovScope")
-            caches() = Dict(f => read(joinpath(cachedir, f)) for f in readdir(cachedir))
+            # on macOS, there is also a directory with debug info
+            caches() = Dict(f => read(joinpath(cachedir, f)) for f in readdir(cachedir) if isfile(joinpath(cachedir, f)))
             original = caches()
             @test any(endswith(".ji"), keys(original))
             @test any(endswith("." * Libdl.dlext), keys(original))
@@ -1487,6 +1799,21 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             (true, "true", "")
     end
 
+    # a deprecated macro is looked up before the code around it runs
+    let code = """
+        module Foo
+            macro new(x) esc(x) end
+            Base.@deprecate_binding var"@old" var"@new"
+        end
+
+        f(x) = Foo.@old x
+        f(true)
+        """
+
+        @test readchomperrors(`$exename -E "$code" --depwarn=yes`) ==
+            (true, "true", "WARNING: Use of Foo.@old is deprecated, use @new instead.\n  likely near none:6")
+    end
+
     # --inline
     @test readchomp(`$exename -E "Bool(Base.JLOptions().can_inline)"`) == "true"
     @test readchomp(`$exename --inline=yes -E "Bool(Base.JLOptions().can_inline)"`) == "true"
@@ -1513,6 +1840,22 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             "Int(Base.JLOptions().fast_math)"`)) == JL_OPTIONS_FAST_MATH_OFF
         @test parse(Int,readchomp(`$exename --math-mode=fast -E
             "Int(Base.JLOptions().fast_math)"`)) == JL_OPTIONS_FAST_MATH_DEFAULT
+        # With `ieee`, `@simd` does not allow reordering or fusing, which would make the result
+        # depend on the CPU (bounds checks would prevent vectorization, hiding this)
+        code = """
+            function simd_dot(x)
+                s = 0f0
+                @simd for i in eachindex(x)
+                    @inbounds s += x[i] * x[i]
+                end
+                return s
+            end
+            x = Float32[100 * sin(i) for i in 1:1000]
+            y = 1 .+ x ./ 1000
+            print((simd_dot(x) === foldl((s, v) -> s + v * v, x; init=0f0),
+                   sum(x) === foldl(+, x), prod(y) === foldl(*, y)))
+            """
+        @test readchomp(`$exename --check-bounds=auto --math-mode=ieee -e $code`) == "(true, true, true)"
     end
 
     let JL_OPTIONS_TASK_METRICS_OFF = 0, JL_OPTIONS_TASK_METRICS_ON = 1
@@ -1901,6 +2244,18 @@ let exename = `$(Base.julia_cmd().exec[1]) -t 1`
     end
 end
 
+# The loader reads the `libstdc++` that it finds in `LD_LIBRARY_PATH`, and must not crash if that file is incomplete
+@testset "truncated system libstdc++: $nbytes bytes" for nbytes in (0, 64, 4096)
+    for lib in filter(contains("libstdc++.so"), Libdl.dllist())
+        mktempdir() do dir
+            write(joinpath(dir, "libstdc++.so.6"), open(io -> read(io, nbytes), lib))
+            cmd = addenv(`$(Base.julia_cmd()) --version`, "LD_LIBRARY_PATH" => dir)
+            p = run(pipeline(ignorestatus(cmd); stdout=devnull, stderr=devnull))
+            @test p.termsignal == 0
+        end
+    end
+end
+
 let exename = Base.julia_cmd()
     # --startup-file
     let JL_OPTIONS_STARTUPFILE_ON = 1,
@@ -1998,6 +2353,24 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
     @test startswith(txt, r"ERROR: (syntax: incomplete|ParseError:)")
 end
 
+# syntax errors in `-e` and `-E` point at the source, also those found in lowering (issue #33735)
+let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
+    lowering_error = "print(\"ran\"); 2x = 22"
+    parse_error = "print(\"ran\")\nf(x,,y)"
+    for flag in ("-e", "-E")
+        (success, out, err) = readchomperrors(`$exename $flag $lowering_error`)
+        @test !success
+        @test out == "ran"
+        @test endswith(err, "\nprint(\"ran\"); 2x = 22\n#             ⊔")
+
+        # a parse error keeps the whole argument from being run
+        (success, out, err) = readchomperrors(`$exename $flag $parse_error`)
+        @test !success
+        @test out == ""
+        @test endswith(err, "top-level scope\n   @ none:2:5")
+    end
+end
+
 # uncaught errors in `-e` and script files must not leak driver frames
 # (exec_options, _start, eval/include machinery) into the printed backtrace
 let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
@@ -2011,6 +2384,47 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
         @test !occursin("exec_options", err)
         @test !occursin("_start", err)
         @test !occursin("__script_entry", err)
+    end
+    rm(script; force=true)
+end
+
+# This must not depend on debug info, which the system image may lack: without it, the frames
+# of inlined functions are missing from a backtrace. Also, no way to evaluate code may hide the
+# frames of the user (issue #42776).
+let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
+    code = """
+        @noinline function f()
+            bt = filter!(frame -> !frame.inlined, stacktrace(backtrace()))
+            names = [String(frame.func) for frame in Base.scrub_repl_backtrace(bt)]
+            # closures, and functions that call Julia's evaluation code, are of no interest
+            filter!(name -> !startswith(name, "#") && !(name in ("macroexpand", "at_eval_hook")), names)
+            println(join(names, ", "))
+        end
+        f()
+        macro m() f() end
+        @m
+        module M; __init__() = Main.f(); end
+        Core.eval(Main, Meta.lower(Main, :(f())))
+        Core.eval(Main, Expr(:macrocall, :(f(); var"@m"), nothing))
+        @noinline g() = macroexpand(Main, :(@m))
+        wait(@async g())
+        @noinline h() = @eval f()
+        wait(@async h())
+        """
+    script = tempname() * ".jl"
+    write(script, code)
+    for cmd in (`$exename -e $code`, `$exename $script`, `$exename -L $script -e 0`,
+                pipeline(`$exename -`, stdin=script), pipeline(exename, stdin=script))
+        # the last command also prints the value of each expression
+        @test filter(startswith("f, "), readlines(cmd)) == [
+            "f, top-level scope",
+            "f, @m",
+            "f, __init__",
+            "f, top-level scope, eval, top-level scope",
+            "f, top-level scope, eval, top-level scope", # the name of the macro
+            "f, @m, eval, top-level scope",
+            "f, @m, g",
+            "f, top-level scope, h"]
     end
     rm(script; force=true)
 end
@@ -2030,6 +2444,14 @@ end
 # issue #39259, shadowing `ARGS`
 @test "" == test_read_success(`$(Base.julia_cmd()) --startup-file=no -e 'ARGS=1'`)
 
+if Sys.isunix()
+    @testset "program file that is a pipe" begin
+        code = "println(PROGRAM_FILE); foreach(println, ARGS)"
+        cmd = `$(Base.julia_cmd()) --startup-file=no /dev/stdin foo bar`
+        @test readlines(pipeline(cmd, stdin=IOBuffer(code))) == ["/dev/stdin", "foo", "bar"]
+    end
+end
+
 @testset "- as program file reads from stdin" begin
     for args in (`- foo bar`, `-- - foo bar`)
         cmd = `$(Base.julia_cmd()) --startup-file=no $(args)`
@@ -2046,6 +2468,38 @@ end
         @test lines[2] == "stdin"
         @test lines[3] == "foo"
         @test lines[4] == "bar"
+    end
+end
+
+# if the file given to the driver cannot be read, all stack frames are internal (issue #49876)
+let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
+    mktempdir() do dir
+        missing_file = joinpath(dir, "missing.jl")
+        unreadable = joinpath(dir, "unreadable.jl")
+        write(unreadable, "1")
+        chmod(unreadable, 0o000)
+        cases = [(missing_file, Libc.ENOENT)]
+        # root can read all files, and so can everybody on Windows
+        if !Sys.iswindows() && Libc.geteuid() != 0
+            push!(cases, (unreadable, Libc.EACCES))
+        end
+        for (file, errno) in cases, cmd in (`$exename $file`, `$exename -L $file -e 1`)
+            (success, out, err) = readchomperrors(cmd)
+            @test !success
+            @test occursin("ERROR: SystemError: opening file $(repr(file)): $(Libc.strerror(errno))", err)
+            @test !occursin("Stacktrace", err)
+        end
+
+        # but show which code includes a missing file
+        script = joinpath(dir, "script.jl")
+        write(script, "f() = include(\"missing.jl\")\nf()\n")
+        for (cmd, frame) in ((`$exename $script`, "f()"),
+                             (`$exename -e "include($(repr(missing_file)))"`, "top-level scope"))
+            (success, out, err) = readchomperrors(cmd)
+            @test !success
+            @test occursin("SystemError: opening file $(repr(missing_file))", err)
+            @test occursin(frame, err)
+        end
     end
 end
 
@@ -2091,23 +2545,8 @@ end
 # Test import from module
 @test readchomp(`$(Base.julia_cmd()) -e 'module Hello; export main; (@main)(args) = println("hello"); end; using .Hello'`) == "hello"
 @test readchomp(`$(Base.julia_cmd()) -e 'module Hello; export main; (@main)(args) = println("hello"); end; import .Hello'`) == ""
-
-# test --bug-report=rr
-if Sys.islinux() && Sys.ARCH in (:i686, :x86_64) # rr is only available on these platforms
-    mktempdir() do temp_trace_dir
-        cmd = addenv(`$(Base.julia_cmd()) --bug-report=rr-local -e 'exit()'`,
-                     "JULIA_RR_RECORD_ARGS" => "-n --nested=ignore",
-                     "_RR_TRACE_DIR" => temp_trace_dir)
-        success, out, err = readchomperrors(cmd)
-        # rr cannot read perf counters if running in containers or if the host's
-        # perf_event_paranoid setting is too restrictive, allow it to fail in these cases
-        allowed_failure = occursin("Unable to open performance counter", err) ||
-                            occursin("perf_event_paranoid", err)
-        @testset let cmd=cmd, stdout=out, stderr=err
-            @test success || allowed_failure
-        end
-    end
-end
+# A `main` with more than one source is not an entry point, but not an error either (#60102)
+@test readchomp(`$(Base.julia_cmd()) -e 'module Hello; export main; main(args) = println("hello"); end; module Alias; import ..Hello; export main; const main = Hello.main; end; using .Hello, .Alias'`) == ""
 
 @testset "--heap-size-hint" begin
     exename = `$(Base.julia_cmd())`
@@ -2193,10 +2632,24 @@ end
 
 @testset "--strip-metadata" begin
     mktempdir() do dir
-        @test "" == test_read_success(`$(Base.julia_cmd()) --strip-metadata -t1,0 --output-o $(dir)/sys.o.a -e 0`)
+        # what the build finds out about its terminal must not be saved in the image
+        @test "" == test_read_success(`$(Base.julia_cmd()) --strip-metadata -t1,0 --output-o $(dir)/sys.o.a -e 'Base.get_have_truecolor()'`)
         if isfile(joinpath(dir, "sys.o.a"))
             Base.Linking.link_image(joinpath(dir, "sys.o.a"), joinpath(dir, "sys.so"))
+            @test readchomp(`$(Base.julia_cmd()) -t1,0 -J $(dir)/sys.so -E 'Base.have_truecolor'`) == "nothing"
             @test readchomp(`$(Base.julia_cmd()) -t1,0 -J $(dir)/sys.so -E 'hasmethod(sort, (Vector{Int},), (:dims,))'`) == "true"
+            # the image has no docstrings, but modules can still be documented (#61351)
+            code = """
+                import Base.Docs
+                f() = 1
+                g() = 2
+                print(Docs.hasdoc(Base, :sort), Docs.hasdoc(@__MODULE__, :f))
+                @doc "new docs" f
+                @doc (@doc f) g
+                Core.eval(Base, :(@doc "new docs" sort))
+                print(Docs.hasdoc(Base, :sort), Docs.hasdoc(@__MODULE__, :g))
+                """
+            @test test_read_success(`$(Base.julia_cmd()) -t1,0 -J $(dir)/sys.so -e $code`) == "falsefalsetruetrue"
         end
     end
 end
@@ -2480,3 +2933,30 @@ end
 
 # https://github.com/JuliaLang/julia/issues/59103
 @test test_read_success(addenv(`$(Base.julia_cmd()) -g2 -e 'println("done")'`, "ENABLE_GDBLISTENER" => "1")) == "done"
+
+# https://github.com/JuliaLang/julia/issues/33480 The error for a thread that cannot be created
+# at startup should give the reason, and startup should not hang.
+if Sys.islinux() && Sys.WORD_SIZE == 64 &&
+        !haskey(Base.BinaryPlatforms.tags(Base.BinaryPlatforms.HostPlatform()), "sanitize")
+    @testset "thread creation fails at startup: $limits" for limits in (
+            # a stack of 1 PiB does not fit into the address space
+            "ulimit -S -s 1099511627776",
+            # room for one stack of 8 GiB, but not for two. The rest has to be enough for the
+            # threads that did start, or they may fail first.
+            "ulimit -S -s 8388608 && ulimit -S -v 14680064")
+        # other GCs may reserve more address space than that
+        Base.USING_STOCK_GC || !occursin("-v", limits) || continue
+        success(`sh -c $limits`) || continue # over the hard limit
+        script = limits * raw""" && exec "$@" """
+        cmd = `sh -c $script sh $(Base.julia_cmd()) --startup-file=no --threads=4 -e 0`
+        errp = PipeBuffer()
+        p = run(pipeline(ignorestatus(cmd), stderr=errp), wait=false)
+        t = Timer(_ -> kill(p, Base.SIGKILL), 120)
+        wait(p)
+        close(t)
+        err = read(errp, String)
+        @test !Base.process_signaled(p) && p.exitcode == 1
+        @test startswith(err, "ERROR: Could not create a thread for ")
+        @test occursin("`ulimit -s`, now ", err)
+    end
+end

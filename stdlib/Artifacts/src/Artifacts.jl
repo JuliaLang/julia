@@ -27,7 +27,7 @@ end
 """
     parse_toml(path::String)
 
-Uses Base.TOML to parse a TOML file. Do not mutate the returned dictionary.
+Use Base.TOML to parse a TOML file. Do not mutate the returned dictionary.
 """
 function parse_toml(path::String)
     # Uses the caching mechanics for toml files in Base
@@ -256,7 +256,7 @@ end
     unpack_platform(entry::Dict, name::String, artifacts_toml::String)
 
 Given an `entry` for the artifact named `name`, located within the file `artifacts_toml`,
-returns the `Platform` object that this entry specifies.  Returns `nothing` on error.
+return the `Platform` object that this entry specifies.  Return `nothing` on error.
 """
 function unpack_platform(entry::Dict{String,Any}, name::String,
                          artifacts_toml::String)::Union{Nothing,Platform}
@@ -297,7 +297,7 @@ end
     load_artifacts_toml(artifacts_toml::String;
                         pkg_uuid::Union{UUID,Nothing}=nothing)
 
-Loads an `(Julia)Artifacts.toml` file from disk.  If `pkg_uuid` is set to the `UUID` of the
+Load an `(Julia)Artifacts.toml` file from disk.  If `pkg_uuid` is set to the `UUID` of the
 owning package, UUID/name overrides stored in a depot `Overrides.toml` will be resolved.
 """
 function load_artifacts_toml(artifacts_toml::String;
@@ -418,7 +418,7 @@ end
                   platform::AbstractPlatform = HostPlatform())
 
 Thin wrapper around `artifact_meta()` to return the hash of the specified, platform-
-collapsed artifact.  Returns `nothing` if no mapping can be found.
+collapsed artifact.  Return `nothing` if no mapping can be found.
 
 !!! compat "Julia 1.3"
     This function requires at least Julia 1.3.
@@ -587,7 +587,7 @@ end
 @doc raw"""
     split_artifact_slash(name::String)
 
-Splits an artifact indexing string by path delimiters, isolates the first path element,
+Split an artifact indexing string by path delimiters, isolate the first path element,
 returning that and the `joinpath()` of the remaining arguments.  This normalizes all path
 separators to the native path separator for the current platform.  Examples:
 

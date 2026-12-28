@@ -13,12 +13,8 @@ end
 6   TestMod.body2
 7   (goto label₁)
 8   (= slot₁/ core.nothing)
-9   (isdefined slot₁/)
-10  (gotoifnot %₉ label₁₂)
-11  (goto label₁₃)
-12  (= slot₁/ core.nothing)
-13  slot₁/
-14  (return %₁₃)
+9   slot₁/
+10  (return %₉)
 
 ########################################
 # While loop with short circuit condition
@@ -33,12 +29,8 @@ end
 5   TestMod.body
 6   (goto label₁)
 7   (= slot₁/ core.nothing)
-8   (isdefined slot₁/)
-9   (gotoifnot %₈ label₁₁)
-10  (goto label₁₂)
-11  (= slot₁/ core.nothing)
-12  slot₁/
-13  (return %₁₂)
+8   slot₁/
+9   (return %₈)
 
 ########################################
 # While loop with break and continue
@@ -51,20 +43,17 @@ while cond
 end
 #---------------------
 1   TestMod.cond
-2   (gotoifnot %₁ label₉)
+2   (gotoifnot %₁ label₁₀)
 3   TestMod.body1
-4   (goto label₁₀)
-5   TestMod.body2
-6   (goto label₈)
-7   TestMod.body3
-8   (goto label₁)
-9   (= slot₁/ core.nothing)
-10  (isdefined slot₁/)
-11  (gotoifnot %₁₀ label₁₃)
-12  (goto label₁₄)
-13  (= slot₁/ core.nothing)
-14  slot₁/
-15  (return %₁₄)
+4   (= slot₁/ core.nothing)
+5   (goto label₁₁)
+6   TestMod.body2
+7   (goto label₉)
+8   TestMod.body3
+9   (goto label₁)
+10  (= slot₁/ core.nothing)
+11  slot₁/
+12  (return %₁₁)
 
 ########################################
 # Basic for loop
@@ -79,10 +68,10 @@ end
 5   (call top.not_int %₄)
 6   (gotoifnot %₅ label₁₉)
 7   slot₁/
-8   (= slot₂/x (call core.getfield %₇ 1))
-9   (call core.getfield %₇ 2)
+8   (call core.getfield %₇ 2)
+9   (= slot₂/x (call core.getfield %₇ 1))
 10  TestMod.body
-11  (= slot₁/ (call top.iterate %₁ %₉))
+11  (= slot₁/ (call top.iterate %₁ %₈))
 12  slot₁/
 13  (call core.=== %₁₂ core.nothing)
 14  (call top.not_int %₁₃)
@@ -93,12 +82,8 @@ end
 19  (= slot₄/ core.nothing)
 20  slot₄/
 21  (= slot₃/ %₂₀)
-22  (isdefined slot₃/)
-23  (gotoifnot %₂₂ label₂₅)
-24  (goto label₂₆)
-25  (= slot₃/ core.nothing)
-26  slot₃/
-27  (return %₂₆)
+22  slot₃/
+23  (return %₂₂)
 
 ########################################
 # Syntax sugar for nested for loop
@@ -113,8 +98,8 @@ end
 5   (call top.not_int %₄)
 6   (gotoifnot %₅ label₃₆)
 7   slot₁/
-8   (= slot₂/x (call core.getfield %₇ 1))
-9   (call core.getfield %₇ 2)
+8   (call core.getfield %₇ 2)
+9   (= slot₂/x (call core.getfield %₇ 1))
 10  TestMod.ys
 11  (= slot₃/ (call top.iterate %₁₀))
 12  slot₃/
@@ -124,16 +109,16 @@ end
 16  slot₂/x
 17  (= slot₄/x %₁₆)
 18  slot₃/
-19  (= slot₅/y (call core.getfield %₁₈ 1))
-20  (call core.getfield %₁₈ 2)
+19  (call core.getfield %₁₈ 2)
+20  (= slot₅/y (call core.getfield %₁₈ 1))
 21  (= slot₄/x 10)
-22  (= slot₃/ (call top.iterate %₁₀ %₂₀))
+22  (= slot₃/ (call top.iterate %₁₀ %₁₉))
 23  slot₃/
 24  (call core.=== %₂₃ core.nothing)
 25  (call top.not_int %₂₄)
 26  (gotoifnot %₂₅ label₂₈)
 27  (goto label₁₆)
-28  (= slot₁/ (call top.iterate %₁ %₉))
+28  (= slot₁/ (call top.iterate %₁ %₈))
 29  slot₁/
 30  (call core.=== %₂₉ core.nothing)
 31  (call top.not_int %₃₀)
@@ -144,12 +129,8 @@ end
 36  (= slot₇/ core.nothing)
 37  slot₇/
 38  (= slot₆/ %₃₇)
-39  (isdefined slot₆/)
-40  (gotoifnot %₃₉ label₄₂)
-41  (goto label₄₃)
-42  (= slot₆/ core.nothing)
-43  slot₆/
-44  (return %₄₃)
+39  slot₆/
+40  (return %₃₉)
 
 ########################################
 # Error: break outside for/while
@@ -181,6 +162,24 @@ end
 syntax: `outer` annotations must match with a local variable in an outer scope but no such variable was found
 @ :2
 let
+    for outer i = 1:2
+#             ⊔
+        nothing
+    end
+
+########################################
+# Error: `outer` with a global declared outside of any local scope
+begin
+    global i
+    for outer i = 1:2
+        nothing
+    end
+end
+#---------------------
+syntax: `outer` annotations must match with a local variable in an outer scope but no such variable was found
+@ :3
+begin
+    global i
     for outer i = 1:2
 #             ⊔
         nothing

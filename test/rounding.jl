@@ -416,9 +416,10 @@ end
     end
 end
 
-@testset "rounding for F32/F64" begin
-    for T in [Float32, Float64]
+@testset "rounding for F16/F32/F64 (#55926)" begin
+    for T in [Float16, Float32, Float64]
         old = rounding(T)
+        @test old == RoundNearest
         Base.Rounding.setrounding_raw(T, Base.Rounding.JL_FE_TOWARDZERO)
         @test rounding(T) == RoundToZero
         @test round(T(2.7)) == T(2.0)
@@ -592,6 +593,24 @@ end
     end
 end
 
+# its definition rounds twice, and the errors go in opposite directions
+struct NegInvPi <: AbstractIrrational end
+Base.BigFloat(::NegInvPi) = -inv(big(π))
+
+@testset "irrational to `BigFloat` with a `RoundingMode` (#34103)" begin
+    @testset "$c" for c in (π, ℯ, γ, φ, catalan, NegInvPi())
+        exact = setprecision(() -> big(c), BigFloat, 2000)
+        for r in (RoundNearest, RoundToZero, RoundFromZero, RoundUp, RoundDown), p in (1:70..., 256, 1000)
+            x = BigFloat(c, r; precision = p)
+            @test precision(x) == p
+            @test x == BigFloat(exact, r; precision = p)
+        end
+        @test BigFloat(c, RoundDown) < c < BigFloat(c, RoundUp)
+        @test setprecision(() -> precision(BigFloat(c, RoundUp)), BigFloat, 100) == 100
+        @test_throws DomainError BigFloat(c, RoundUp; precision = 0)
+    end
+end
+
 @testset "Rounding to floating point types with RoundFromZero #55820" begin
     @testset "Testing float types: $f" for f ∈ (Float16, Float32, Float64, BigFloat)
         @testset "Testing value types: $t" for t ∈ (Bool, Rational{Int8})
@@ -603,4 +622,82 @@ end
     @test Float16(-100000, RoundToZero) === -floatmax(Float16)
     @test Float16(-100000, RoundFromZero) === -Inf16
     @test Float32(nextfloat(0.0), RoundFromZero) === nextfloat(0.0f0)
+end
+
+@testset "Converting to floating point types with RoundNearestTiesUp and RoundNearestTiesAway #29939" begin
+    @testset "$T" for T in (Float16, Float32, Float64)
+        for lo in (zero(T), nextfloat(zero(T)), prevfloat(floatmin(T)), floatmin(T), one(T), nextfloat(one(T)),
+                   prevfloat(T(2)), T(1 / 3), maxintfloat(T), prevfloat(floatmax(T)), floatmax(T))
+            hi = nextfloat(lo)
+            tie = Rational{BigInt}(lo) + Rational{BigInt}(eps(lo)) / 2
+            below, above = tie * (1 - big(1) // big(2)^100), tie * (1 + big(1) // big(2)^100)
+            for r in (RoundNearestTiesUp, RoundNearestTiesAway)
+                @test T(lo, r) === lo
+                @test T(-lo, r) === -lo
+                @test T(below, r) === lo
+                @test T(-below, r) == -lo
+                @test T(tie, r) === hi
+                @test T(-tie, r) == (r == RoundNearestTiesUp ? -lo : -hi)
+                @test T(above, r) === hi
+                @test T(-above, r) === -hi
+            end
+        end
+        for r in (RoundNearestTiesUp, RoundNearestTiesAway)
+            @test T(-0.0, r) === -zero(T)
+            @test T(-nextfloat(0.0), r) === T(-nextfloat(0.0))
+            @test T(Inf, r) === T(Inf)
+            @test T(-Inf, r) === T(-Inf)
+            @test T(1 // 0, r) === T(Inf)
+            @test isnan(T(NaN, r))
+            for x in (pi, MathConstants.e)
+                @test T(x, r) === T(x)
+            end
+        end
+    end
+
+    # from hardware types
+    @testset "$T from $S" for (T, S) in ((Float16, Float32), (Float16, Float64), (Float32, Float64))
+        for lo in T[0, floatmin(T) / 2, 1, 1.5, floatmax(T)], s in (1, -1)
+            tie = S(lo) + S(eps(lo)) / 2
+            for x in (prevfloat(tie), tie, nextfloat(tie)), r in (RoundNearestTiesUp, RoundNearestTiesAway)
+                @test T(s * x, r) === T(big(s * x), r)
+            end
+        end
+    end
+    @testset "$T from $S" for T in (Float16, Float32, Float64), S in (Int32, Int64, Int128, UInt64, UInt128)
+        tie = big(2)^precision(T) + 1
+        for x in (tie, 4tie - 1, 4tie, 4tie + 1, big(typemax(S)), -4tie - 1, -4tie, -4tie + 1, big(typemin(S)))
+            typemin(S) <= x <= typemax(S) || continue
+            for r in (RoundNearestTiesUp, RoundNearestTiesAway)
+                @test T(S(x), r) === T(x, r)
+            end
+        end
+    end
+
+    @testset "BigFloat" begin
+        for (x, up, away) in ((9, 10, 10), (-9, -8, -10), (11, 12, 12), (-11, -10, -12), (8, 8, 8), (-8, -8, -8),
+                              (15, 16, 16), (-15, -14, -16), (35 // 4, 8, 8), (-35 // 4, -8, -8), (37 // 4, 10, 10),
+                              (-37 // 4, -10, -10), (9.0, 10, 10), (-9.0, -8, -10), (big(9), 10, 10), (big(-9.0), -8, -10),
+                              ("9", 10, 10), ("-9", -8, -10), ("8.999", 8, 8), ("-9.001", -10, -10), (pi, 3, 3))
+            @test BigFloat(x, RoundNearestTiesUp; precision=3) == up
+            @test BigFloat(x, RoundNearestTiesAway; precision=3) == away
+            @test precision(BigFloat(x, RoundNearestTiesUp; precision=3)) == 3
+            @test precision(BigFloat(x, RoundNearestTiesAway; precision=3)) == 3
+        end
+        # AbstractFloat makes a BigFloat of a BigInt
+        tie = big(2)^precision(BigFloat) + 1
+        @test AbstractFloat(tie, RoundNearestTiesUp) == tie + 1
+        @test AbstractFloat(-tie, RoundNearestTiesUp) == -tie + 1
+        @test AbstractFloat(-tie, RoundNearestTiesAway) == -tie - 1
+    end
+    let x = Int64(2)^53 + 1
+        @test AbstractFloat(x, RoundNearestTiesUp) === 2.0^53 + 2
+        @test AbstractFloat(-x, RoundNearestTiesUp) === -2.0^53
+        @test AbstractFloat(-x, RoundNearestTiesAway) === -2.0^53 - 2
+        # the current precision of BigFloat does not matter
+        setprecision(BigFloat, 5) do
+            @test Float64(x, RoundNearestTiesUp) === 2.0^53 + 2
+            @test Float64(-x, RoundNearestTiesUp) === -2.0^53
+        end
+    end
 end

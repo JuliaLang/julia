@@ -350,6 +350,20 @@ let tup = g_vararg_generated()
     @test only(code_lowered(only(methods(f_vararg_generated)).generator.gen)).slotflags[5] == 0x00
 end
 
+# issue #59094: a generator that uses the length of a `Vararg` must not run while that is unknown
+@generated length_known_59094(t::Tuple{Vararg{Any,N}}) where {N} = :($(N isa Int))
+@generated length_known_va_59094(xs::Vararg{Any,N}) where {N} = :($(N isa Int))
+@generated length_compare_59094(t::NTuple{N,T}) where {N,T} = :(1 <= $N)
+@generated length_unused_59094(t::Tuple{Vararg{Any,N}}) where {N} = :(N + 1)
+let r = Ref{Any}((1, 2))
+    @test (r -> length_known_59094(r[]::Tuple))(r)
+    @test (r -> length_known_va_59094((r[]::Tuple)...))(r)
+    @test Base.infer_return_type(length_compare_59094, (Tuple{Vararg{Int}},)) === Any
+    # it may still run if it does not use the length
+    @test (r -> length_unused_59094(r[]::Tuple))(r) === 3
+    @test Base.infer_return_type(length_unused_59094, (Tuple,)) === Int
+end
+
 # respect a given linetable in code generation
 # https://github.com/JuliaLang/julia/pull/47750
 let world = Base.get_world_counter()
@@ -475,6 +489,32 @@ end
 @test first(only(code_typed((Int,)) do x; @inline overdub54341(x, 1); end)) isa Core.CodeInfo
 @test_throws "Wrong number of arguments" overdub54341(1, 2, 3)
 
+# A generator may return the same `CodeInfo` for several signatures, so it must not be
+# modified: static parameters are filled in for the types of a `ccall`, and inference stores
+# its results in the `CodeInfo` that it gets.
+const shared_codeinfo = Ref{Core.CodeInfo}()
+shared_codeinfo_generator(world::UInt, source::Method, T, self, x) = shared_codeinfo[]
+@eval function shared_codeinfo_caller(x::T) where {T}
+    $(Expr(:meta, :generated, shared_codeinfo_generator))
+    $(Expr(:meta, :generated_only))
+end
+shared_codeinfo[] = generate_lambda_ex(Base.get_world_counter(), only(methods(shared_codeinfo_caller)),
+    (:shared_codeinfo_caller, :x), (:T,), quote
+        s = ccall(:jl_copy_ast, Ref{T}, (Any,), x)
+        for i = 1:2
+            s += x
+        end
+        return s
+    end)
+let src = shared_codeinfo[], code = repr(src.code)
+    @test only(code_lowered(shared_codeinfo_caller, (Int,))) !== src
+    @test shared_codeinfo_caller(1) === 3
+    @test shared_codeinfo_caller(1.5) === 4.5
+    @test (() -> shared_codeinfo_caller(2))() === 6
+    @test src.ssavaluetypes isa Int
+    @test repr(src.code) == code
+end
+
 # Generated functions may attach method-table edges as `(invokesig, mt)` pairs, the form
 # inference emits. Registering them when the source is cached for the interpreter used to
 # treat the `MethodTable` as a `MethodInstance` and hang trying to take its lock.
@@ -510,6 +550,36 @@ end
 @test typed_edge_caller(1) == 2
 typed_edge_target(x::Int) = x + 2
 @test typed_edge_caller(1) == 3
+
+# The code of a generator is cached for the interpreter. After it was invalidated, it can still be
+# used in an older world, but the callers that are inferred there are not valid in newer worlds.
+module InvalidatedGeneratorCode
+    Base.Experimental.@compiler_options compile=min
+    import ..generate_lambda_ex
+    target(::Int) = 1
+    function generator(world::UInt, source::Method, _)
+        sig = Tuple{typeof(target), Any}
+        min_world, max_world = Ref{UInt}(1), Ref{UInt}(typemax(UInt))
+        n = length(Base._methods_by_ftype(sig, nothing, -1, world, false, min_world, max_world, Ref{Int32}(0)))
+        ci = generate_lambda_ex(world, source, (:nmethods,), (), :(return $n))
+        ci.edges = Any[sig, Core.methodtable]
+        ci.min_world = min_world[]
+        ci.max_world = max_world[]
+        return ci
+    end
+    @eval function nmethods()
+        $(Expr(:meta, :generated, generator))
+        $(Expr(:meta, :generated_only))
+    end
+end
+invalidated_generator_caller() = InvalidatedGeneratorCode.nmethods()
+let world = Base.get_world_counter()
+    @test invokelatest(InvalidatedGeneratorCode.nmethods) == 1
+    @eval InvalidatedGeneratorCode target(::String) = 2
+    @test Base.invoke_in_world(world, invalidated_generator_caller) == 1
+    @test invokelatest(invalidated_generator_caller) == 2
+    @test invokelatest(InvalidatedGeneratorCode.nmethods) == 2
+end
 
 # Test the module resolution scope of generated methods that are type constructors
 module GeneratedScope57417
@@ -575,3 +645,23 @@ let m = methods(f_generated_lno2)[1]
         @test mgen.file |> string == @__FILE__()
     end
 end
+
+# destructured arguments are assigned if the generator uses `return`
+@generated function f_generated_destructured_return((a, b)::Tuple{T, T}; c=0) where {T}
+    if T <: Integer
+        return :(a + b + c)
+    end
+    :(a * b + c)
+end
+@test f_generated_destructured_return((1, 2)) === 3
+@test f_generated_destructured_return((1, 2); c=3) === 6
+@test f_generated_destructured_return((3.0, 2.0)) === 6.0
+
+function f_partially_generated_destructured_return((; x, y))
+    if @generated
+        return :(x - y)
+    else
+        return x - y
+    end
+end
+@test f_partially_generated_destructured_return((y=1, x=3)) === 2

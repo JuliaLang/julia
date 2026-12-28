@@ -48,6 +48,9 @@ This function is "unsafe". Be careful to ensure that a Julia reference to
 macro should be used to protect the `array` argument from garbage collection
 within a given block of code.
 
+Large elements of an [`AtomicMemory`](@ref) have a lock. Using the pointer doesn't take it,
+so no other task may access the element at the same time.
+
 Calling [`Ref(array[, index])`](@ref Ref) is generally preferable to this function as it guarantees validity.
 """
 function pointer end

@@ -3,7 +3,7 @@
 const whitespace = " \t\r"
 
 """
-Skip any leading whitespace. Returns io.
+Skip any leading whitespace. Return io.
 If `newlines=true` then also skip line ends.
 """
 function skipwhitespace(io::IO; newlines::Bool = true)
@@ -16,17 +16,22 @@ function skipwhitespace(io::IO; newlines::Bool = true)
 end
 
 """
-Skip any leading blank lines. Returns the number skipped.
+Skip any leading blank lines. Return the number skipped.
 """
 function skipblank(io::IO)
     start = position(io)
     i = 0
+    rest = false # whether there is something after the last line end
     for c in readeach(io, Char)
-        c == '\n' && (start = position(io); i+=1; continue)
-        c == '\r' && (start = position(io); i+=1; continue)
-        c in whitespace || break
+        c == '\n' && (start = position(io); i+=1; rest = false; continue)
+        c == '\r' && (start = position(io); i+=1; rest = false; continue)
+        c in whitespace && (rest = true; continue)
+        # this line isn't blank, so go back to its start
+        seek(io, start)
+        return i
     end
-    seek(io, start)
+    # the last line is blank too if it has only whitespace and no line end
+    rest && (i += 1)
     return i
 end
 
@@ -56,6 +61,22 @@ blankline(io::IO; eat::Bool = true) =
                  allow_whitespace = true,
                  allowempty = true,
                  eat = eat)
+
+"""
+Return true if the text from position `start` to the current position is on a
+single line, and more than whitespace follows it on that line. The position of
+`io` is unchanged.
+"""
+function textfollows(io::IO, start::Integer)
+    stop = position(io)
+    seek(io, start)
+    readline(io)
+    oneline = position(io) > stop
+    seek(io, stop)
+    text = !all(in(whitespace), readline(io))
+    seek(io, stop)
+    return oneline && text
+end
 
 """
 Test if the stream starts with the given string.
@@ -107,8 +128,8 @@ function startswith(stream::IO, r::Regex; kws...)
 end
 
 """
-Executes the block of code, and if the return value is `nothing` or `false`,
-returns the stream to its initial position.
+Execute the block of code, and if the return value is `nothing` or `false`,
+return the stream to its initial position.
 """
 function withstream(f, stream)
     pos = position(stream)
@@ -118,7 +139,7 @@ function withstream(f, stream)
 end
 
 """
-Consume the standard allowed markdown indent of `n` spaces (default three). Returns false if there are more than `n` present.
+Consume the standard allowed markdown indent of `n` spaces (default three). Return false if there are more than `n` present.
 """
 function eatindent(io::IO, n::Int = 3)
     withstream(io) do
@@ -129,9 +150,36 @@ function eatindent(io::IO, n::Int = 3)
 end
 
 """
+Read a line that is indented by at least `n` columns, and return it without them. Returns
+`nothing`, without advancing the stream, if the line is indented by less.
+
+`column` is the column at which the stream is. A tab extends to the next multiple of four
+columns. If the `n` columns end inside a tab, the rest of it and any whitespace after it are
+returned as spaces, since a tab has another width once the text has moved. Otherwise the text
+is returned as it is, because a tab in it may be part of a code block.
+"""
+function readindented(io::IO, n::Int; column::Int = 0)
+    start = position(io)
+    stop = column + n
+    while column != stop
+        if startswith(io, ' ')
+            column += 1
+        elseif startswith(io, '\t')
+            column += 4 - column % 4
+        elseif column < stop
+            seek(io, start)
+            return nothing
+        else
+            break
+        end
+    end
+    return " "^(column - stop) * readline(io, keep=true)
+end
+
+"""
 Read the stream until startswith(stream, delim)
 The delimiter is consumed but not included.
-Returns nothing and resets the stream if delim is
+Return nothing and reset the stream if delim is
 not found.
 """
 function readuntil(stream::IO, delimiter; newlines::Bool = false, match = nothing)
@@ -192,11 +240,10 @@ Return true if `c` is neither a Unicode whitespace character nor a Unicode
 punctuation character, as those terms are defined by CommonMark.
 """
 function isword(c::Char)
-    # the spec replaces NUL with U+FFFD (So), so it counts as punctuation
-    (c == '\0' || ismarkdownspace(c)) && return false
+    ismarkdownspace(c) && return false
     cat = Base.Unicode.category_code(c)
     # PC..SO are the P and S categories; above CO are malformed or out-of-range characters,
-    # treated like NUL
+    # treated like U+FFFD (So)
     return !(Base.Unicode.UTF8PROC_CATEGORY_PC <= cat <= Base.Unicode.UTF8PROC_CATEGORY_SO ||
              cat > Base.Unicode.UTF8PROC_CATEGORY_CO)
 end
@@ -212,10 +259,12 @@ across its inner underscores.
 Escaped delimiters are not yet supported.
 
 Code spans are passed over whole, so a delimiter inside one doesn't close
-the run.
+the run. With `interpolation` enabled, so are interpolated expressions in
+brackets, such as `\$(x * y)`.
 """
 function parse_inline_wrapper(stream::IO, delimiter::AbstractString;
-                              rep::Bool = false, intraword::Bool = true)
+                              rep::Bool = false, intraword::Bool = true,
+                              interpolation::Bool = false)
     delimiter, nmin = string(delimiter[1]), length(delimiter)
     withstream(stream) do
         prev = peekprev(stream)
@@ -231,17 +280,21 @@ function parse_inline_wrapper(stream::IO, delimiter::AbstractString;
         !rep && n > nmin && return nothing
         !eof(stream) && ismarkdownspace(peek(stream, Char)) && return nothing
 
+        escapable = interpolation ? "\\`\$" : "\\`"
         buffer = IOBuffer()
         for char in readeach(stream, Char)
-            if char == '\\' && !eof(stream) && peek(stream, Char) in "\\`"
-                # an escaped backtick can't open a code span
+            if char == '\\' && !eof(stream) && peek(stream, Char) in escapable
+                # an escaped backtick can't open a code span, nor an escaped
+                # dollar sign an interpolation
                 write(buffer, char, read(stream, Char))
-            elseif char == '`'
-                # code spans bind more tightly than emphasis, so copy a whole
-                # span through: a delimiter inside it can't close this one
+            elseif char == '`' || (interpolation && char == '$')
+                # code spans and interpolations bind more tightly than emphasis, so
+                # copy a whole one through: a delimiter inside it can't close this one
                 skip(stream, -1)
                 start = position(stream)
-                read_code_span(stream) === nothing && skip(stream, 1)
+                skipped = char == '`' ? read_code_span(stream) !== nothing :
+                                        skip_bracketed_interp(stream)
+                skipped || skip(stream, 1)
                 stop = position(stream)
                 seek(stream, start)
                 write(buffer, read(stream, stop - start))

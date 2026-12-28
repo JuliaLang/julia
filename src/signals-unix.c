@@ -47,6 +47,7 @@
 // 8M signal stack, same as default stack size (though we barely use this)
 static const size_t sig_stack_size = 8 * 1024 * 1024;
 
+#include "julia_gcext.h"
 #include "julia_assert.h"
 
 // helper function for returning the unw_context_t inside a ucontext_t
@@ -68,6 +69,14 @@ static bt_context_t *jl_to_bt_context(void *sigctx) JL_NOTSAFEPOINT
 static int thread0_exit_count = 0;
 static void jl_exit_thread0(int signo, jl_bt_element_t *bt_data, size_t bt_size);
 static void jl_longjmp_in_ctx(int sig, void *_ctx, jl_jmp_buf jmpbuf, int val);
+
+static int is_addr_on_sigstack(jl_ptls_t ptls, void *ptr) JL_NOTSAFEPOINT
+{
+    // One guard page for signal_stack.
+    return ptls->signal_stack == NULL ||
+           ((char*)ptr >= (char*)ptls->signal_stack - jl_page_size &&
+            (char*)ptr <= (char*)ptls->signal_stack + (ptls->signal_stack_size ? ptls->signal_stack_size : sig_stack_size));
+}
 
 #if !defined(_OS_DARWIN_)
 extern void jl_fake_signal_return(void);
@@ -117,17 +126,9 @@ static inline uintptr_t jl_get_rsp_from_ctx(const void *_ctx)
 #endif
 }
 
-static int is_addr_on_sigstack(jl_ptls_t ptls, void *ptr) JL_NOTSAFEPOINT
-{
-    // One guard page for signal_stack.
-    return ptls->signal_stack == NULL ||
-           ((char*)ptr >= (char*)ptls->signal_stack - jl_page_size &&
-            (char*)ptr <= (char*)ptls->signal_stack + (ptls->signal_stack_size ? ptls->signal_stack_size : sig_stack_size));
-}
-
-// Modify signal context `_ctx` so that `fptr` will execute when the signal returns
+// Modify signal context `_ctx` so that `fptr` will execute when the signal returns, on the stack below `rsp`
 // The function `fptr` itself must not return.
-JL_NO_ASAN static void jl_call_in_ctx(jl_ptls_t ptls, void (*fptr)(void) JL_CANSAFEPOINT, int sig, void *_ctx)
+JL_NO_ASAN static void jl_call_in_ctx(jl_ptls_t ptls, void (*fptr)(void) JL_CANSAFEPOINT, int sig, void *_ctx, uintptr_t rsp)
 {
     // Modifying the ucontext should work but there is concern that
     // sigreturn oriented programming mitigation can work against us
@@ -136,7 +137,6 @@ JL_NO_ASAN static void jl_call_in_ctx(jl_ptls_t ptls, void (*fptr)(void) JL_CANS
     // checks that the syscall is made in the signal handler and that
     // the ucontext address is valid. Hopefully the value of the ucontext
     // will not be part of the validation...
-    uintptr_t rsp = jl_get_rsp_from_ctx(_ctx);
     rsp = (rsp - 256) & ~(uintptr_t)15; // redzone and re-alignment
     assert(rsp % 16 == 0);
 #if defined(_OS_LINUX_) && defined(_CPU_X86_64_)
@@ -247,6 +247,57 @@ JL_NO_ASAN static void jl_call_in_ctx(jl_ptls_t ptls, void (*fptr)(void) JL_CANS
 }
 #endif
 
+// Throw the pending exception to `ct->eh`. The handler starts with `jl_eh_restore_state`, which copies
+// the backtrace to `ct->excstack`. After a stack overflow, it can have too little stack left to allocate
+// memory for that, so allocate it here, on the signal stack.
+static void JL_NORETURN jl_throw_in_ctx_cb(void) JL_CANSAFEPOINT_ENTER_LEAVE
+{
+    jl_task_t *ct = jl_get_current_task();
+    jl_ptls_t ptls = ct->ptls;
+    // A finalizer that overflows the signal stack would end the process, so don't run any here. Until
+    // this is reset, `jl_abandon_try_commit` also refuses to abandon the task.
+    ptls->finalizers_inhibited++;
+    jl_handler_t *eh = ct->eh;
+    ct->gcstack = eh->gcstack;
+    int8_t old_state = jl_gc_unsafe_enter(ptls);
+    // GC extensions that scan stacks expect the GC to run on the stack of the current task. If there can
+    // be one, disable the GC here. A collection that is due then starts in the handler.
+    int gc_disabled = jl_gc_conservative_gc_support_enabled() && jl_gc_enable(0);
+    // `JL_CATCH` would take the pending exception
+    jl_value_t *e = ptls->sig_exception;
+    ptls->sig_exception = NULL;
+    JL_TRY {
+        jl_reserve_excstack(ct, &ct->excstack, ptls->bt_size);
+        // Run a collection that is due here instead of in the handler. It can have been due before, or be
+        // due because of the allocation above.
+        jl_gc_alloc(ptls, sizeof(void*), jl_nothing_type);
+    }
+    JL_CATCH {
+        // Out of memory. `ptls->bt_size` is 0 now, so the pending exception has no backtrace.
+    }
+    if (gc_disabled)
+        jl_gc_enable(1);
+    ptls->sig_exception = e;
+    jl_gc_unsafe_leave(ptls, old_state);
+    ptls->finalizers_inhibited--;
+    jl_longjmp(eh->eh_ctx, 1);
+    jl_unreachable();
+}
+
+// Make `e` the pending exception of the thread `ptls`, and return the handler of its task `ct` to
+// throw it to. This pops the current handler if it can't be used.
+static jl_handler_t *jl_set_sig_exception(jl_ptls_t ptls, jl_task_t *ct, jl_value_t *e) JL_NOTSAFEPOINT
+{
+    // A handler starts with `jl_eh_restore_state`, which first pops it, and later takes the pending
+    // exception. So if the handler that the pending exception was thrown to is still `ct->eh`, the
+    // stack overflowed before it was popped. It would do so again, so continue with the next one.
+    if (ptls->sig_exception != NULL && ct->eh != NULL && ct->eh == ptls->sig_eh)
+        ct->eh = ct->eh->prev;
+    ptls->sig_eh = ct->eh;
+    ptls->sig_exception = e;
+    return ct->eh;
+}
+
 static void jl_throw_in_ctx(jl_task_t *ct, jl_value_t *e, int sig, void *sigctx)
 {
     jl_ptls_t ptls = ct->ptls;
@@ -264,11 +315,21 @@ static void jl_throw_in_ctx(jl_task_t *ct, jl_value_t *e, int sig, void *sigctx)
     ptls->bt_size =
         rec_backtrace_ctx(ptls->bt_data, JL_MAX_BT_SIZE, jl_to_bt_context(sigctx),
                             ct->gcstack);
-    ptls->sig_exception = e;
     ptls->io_wait = 0;
-    jl_handler_t *eh = ct->eh;
+    jl_handler_t *eh = jl_set_sig_exception(ptls, ct, e);
     if (eh != NULL) {
         asan_unpoison_task_stack(ct, &eh->eh_ctx);
+#if !defined(_OS_DARWIN_)
+        if (!is_addr_on_sigstack(ptls, (void*)jl_get_rsp_from_ctx(sigctx))) {
+            size_t ssize = ptls->signal_stack_size ? ptls->signal_stack_size : sig_stack_size;
+            jl_call_in_ctx(ptls, jl_throw_in_ctx_cb, sig, sigctx, (uintptr_t)ptls->signal_stack + ssize);
+            // Don't unwind into the interrupted code from there. If there is no memory for its backtrace,
+            // the `OutOfMemoryError` would get one that is about as long, so throwing it would fail for the
+            // same reason, again and again.
+            ptls->signal_ctx_pc = 0;
+            return;
+        }
+#endif
         jl_longjmp_in_ctx(sig, sigctx, eh->eh_ctx, 1);
     }
     else {
@@ -367,17 +428,54 @@ int exc_reg_is_write_fault(uintptr_t esr) {
 
 static int jl_thread_suspend_and_get_state(int tid, int timeout, bt_context_t *ctx) JL_NOTSAFEPOINT_ENTER_CONDITIONAL(1);
 
+// Thread 0 is suspended and will exit. Nothing may replace the exit: no jump back to the interrupted
+// code for a cancellation or preemption, and no switch to another task because the current one is
+// abandoned (see `jl_abandon_try_commit`).
+static void jl_exit_thread0_commit(jl_ptls_t ptls2) JL_NOTSAFEPOINT
+{
+    jl_task_t *ct2 = jl_atomic_load_relaxed(&ptls2->current_task);
+    jl_atomic_store_release(&ct2->reset_ctx, NULL);
+    jl_atomic_store_release(&ct2->cancel_handler_ctx, NULL);
+    jl_atomic_store_release(&jl_exit_thread0_requested, 1);
+}
+
 // Thread 0 is suspended while parked in the scheduler. Redirecting it out of
 // its condition variable wait corrupts pthread state (FreeBSD's libthr aborts
 // the next wait), so resume and wake it; jl_task_get_next then runs the exit.
+// The same is used while thread 0 takes or holds coverage_lock, which the exit
+// needs: unlock_coverage then runs the exit, and the wakeup does nothing.
 static void jl_exit_thread0_wake(jl_ptls_t ptls2, int signo) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_LEAVE
 {
+    if (jl_atomic_load_relaxed(&jl_exit_cleanup_done)) {
+        // another thread runs the exit, and doesn't let thread 0 continue
+        jl_safe_printf("\n[%d] signal %d: %s\n", (int)getpid(), signo, jl_strsignal(signo));
+        for (size_t i = 0; i < ptls2->bt_size; i += jl_bt_entry_size(ptls2->bt_data + i))
+            jl_fprint_bt_entry_codeloc(ios_safe_stderr, ptls2->bt_data + i);
+        jl_raise(signo);
+    }
     jl_atomic_store_release(&jl_exit_thread0_pending, signo);
     jl_thread_resume(0);
     // resume before locking: thread 0 may own sleep_lock
     uv_mutex_lock(&ptls2->sleep_lock);
     uv_cond_signal(&ptls2->wake_signal);
     uv_mutex_unlock(&ptls2->sleep_lock);
+}
+
+// Thread 0 is suspended, to redirect it to the exit. Return whether it first has to finish waiting for a
+// collection. Otherwise `safepoint_cond_end` still counts it as a waiter, and the next broadcast, at the
+// end of another collection, can wait for it forever. It may also hold `safepoint_lock` or its `sleep_lock`.
+static int jl_thread0_waits_for_gc(jl_ptls_t ptls2) JL_NOTSAFEPOINT
+{
+    // This doesn't take long, since `signal_listener` has disabled the GC and waited for a running
+    // collection. But if another thread has suspended thread 0, it may never continue.
+    if (jl_atomic_load_relaxed(&ptls2->gc_state) == JL_GC_STATE_WAITING &&
+        jl_atomic_load_relaxed(&ptls2->suspend_count) == 0)
+        return 1;
+    // The wait ends in `jl_safepoint_wait_thread_resume`, which changes the state before it unlocks this
+    if (uv_mutex_trylock(&ptls2->sleep_lock) != 0)
+        return 1;
+    uv_mutex_unlock(&ptls2->sleep_lock);
+    return 0;
 }
 
 #if defined(HAVE_MACH)
@@ -520,6 +618,8 @@ JL_NO_ASAN static void segv_handler(int sig, siginfo_t *info, void *context) JL_
     assert(sig == SIGSEGV || sig == SIGBUS);
     jl_jmp_buf *saferestore = jl_get_safe_restore();
     if (saferestore) { // restarting jl_ or profile
+        // The code there sets the previous value. If there is another fault before that, don't jump there again.
+        jl_set_safe_restore(NULL);
         jl_longjmp_in_ctx(sig, context, *saferestore, 1);
         return;
     }
@@ -569,6 +669,7 @@ JL_NO_ASAN static void segv_handler(int sig, siginfo_t *info, void *context) JL_
 
 pthread_mutex_t in_signal_lock; // shared with jl_delete_thread
 static bt_context_t *usr2_signal_context; // protected by in_signal_lock
+static int usr2_on_sigstack; // whether that context is on the signal stack; protected by in_signal_lock
 static int exit_signal_cond = -1;
 static int signal_caught_cond = -1;
 static int signals_inflight = 0;
@@ -724,39 +825,87 @@ void jl_send_abandon_signal(int16_t tid) JL_NOTSAFEPOINT
 static int thread0_exit_signo = 0;
 static void jl_exit_thread0_cb(void) JL_CANSAFEPOINT
 {
-    jl_gc_enable_from_nonmutator(1);
+    int cleanup_done = jl_atomic_load_relaxed(&jl_exit_cleanup_done);
+    // C `exit` may have been interrupted, and may hold locks that the report needs
+    if (cleanup_done == 2)
+        jl_raise(thread0_exit_signo);
+    if (!cleanup_done)
+        jl_gc_enable_from_nonmutator(1);
     jl_fprint_critical_error(ios_safe_stderr, thread0_exit_signo, 0, NULL, jl_current_task);
-    jl_atexit_hook(128);
+    // `jl_raise` runs no destructors, so the other threads don't have to be stopped
+    if (!cleanup_done)
+        jl_exit_cleanup(128);
     jl_raise(thread0_exit_signo);
 }
 
-void jl_exit_thread0_pending_cb(void) JL_CANSAFEPOINT
+void jl_exit_thread0_pending_cb(void) JL_NO_SAFEPOINT_ANALYSIS
 {
     // clear the request before the exit hooks can reenter the scheduler
     if (jl_atomic_exchange(&jl_exit_thread0_pending, 0))
         jl_exit_thread0_cb();
 }
 
+// Thread 0 is suspended, to redirect it to the exit. Return whether it is in a signal handler that it first
+// has to leave. An exit on the signal stack can switch to another task, and the next signal, for example at a
+// GC safepoint, then overwrites the frames of the exit.
+static int jl_thread0_on_sigstack(jl_ptls_t ptls2) JL_NOTSAFEPOINT
+{
+    // If another thread has suspended thread 0, it waits in `segv_handler`, and may never leave
+    return usr2_on_sigstack && jl_atomic_load_relaxed(&ptls2->suspend_count) == 0;
+}
+
+// If thread 0 can't leave the signal stack, the exit gets a new stack of `sig_stack_size` bytes: this one,
+// or NULL if there is no memory. There can be only one exit, see `thread0_exit_count`.
+static char *thread0_exit_stack = NULL;
+extern const size_t jl_guard_size; // in gc-stacks.c
+
+// Not `jl_malloc_stack`: the listener has no task, and the suspended thread can hold the lock of the pool
+static char *alloc_exit_stack(void) JL_NOTSAFEPOINT
+{
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef _OS_OPENBSD_
+    flags |= MAP_STACK;
+#endif
+    void *stk = mmap(NULL, sig_stack_size, PROT_READ | PROT_WRITE, flags, -1, 0);
+    if (stk == MAP_FAILED)
+        return NULL;
+#ifndef _OS_OPENBSD_ // it has guard pages already
+    mprotect(stk, jl_guard_size, PROT_NONE); // as for other stacks, since C code can skip a single page
+#endif
+    return (char*)stk;
+}
+
 static void jl_exit_thread0(int signo, jl_bt_element_t *bt_data, size_t bt_size)
 {
     jl_ptls_t ptls2 = jl_atomic_load_relaxed(&jl_all_tls_states)[0];
     bt_context_t signal_context;
-    // This also makes sure `sleep` is aborted.
-    if (jl_thread_suspend_and_get_state(0, 30, &signal_context)) {
-        thread0_exit_signo = signo;
-        ptls2->bt_size = bt_size; // <= JL_MAX_BT_SIZE
-        memcpy(ptls2->bt_data, bt_data, ptls2->bt_size * sizeof(bt_data[0]));
-        if (jl_atomic_load_relaxed(&ptls2->sleep_parked)) {
-            jl_exit_thread0_wake(ptls2, signo);
+    // The handler can be stuck, for example in the report of a crash. Then exit anyway, on a new stack.
+    uint64_t sigstack_deadline = uv_hrtime() + 5 * (uint64_t)1000000000;
+    while (1) {
+        // This also makes sure `sleep` is aborted.
+        if (!jl_thread_suspend_and_get_state(0, 30, &signal_context)) {
+            // thread 0 is gone? just do the exit ourself
+            jl_raise(signo);
         }
-        else {
-            jl_atomic_store_release(&ptls2->signal_request, 3);
-            jl_thread_resume(0); // resume with message 3 (call jl_exit_thread0_cb)
-        }
+        if (!jl_thread0_waits_for_gc(ptls2) &&
+            !(jl_thread0_on_sigstack(ptls2) && uv_hrtime() < sigstack_deadline))
+            break;
+        jl_thread_resume(0);
+        uv_sleep(1);
+    }
+    jl_exit_thread0_commit(ptls2);
+    thread0_exit_signo = signo;
+    ptls2->bt_size = bt_size; // <= JL_MAX_BT_SIZE
+    memcpy(ptls2->bt_data, bt_data, ptls2->bt_size * sizeof(bt_data[0]));
+    if (jl_atomic_load_relaxed(&ptls2->sleep_parked) ||
+        jl_atomic_load_relaxed(&ptls2->coverage_locked)) {
+        jl_exit_thread0_wake(ptls2, signo);
     }
     else {
-        // thread 0 is gone? just do the exit ourself
-        jl_raise(signo);
+        if (usr2_on_sigstack)
+            thread0_exit_stack = alloc_exit_stack();
+        jl_atomic_store_release(&ptls2->signal_request, 3);
+        jl_thread_resume(0); // resume with message 3 (call jl_exit_thread0_cb)
     }
 }
 
@@ -887,7 +1036,12 @@ void usr2_handler(int sig, siginfo_t *info, void *ctx) JL_CANSAFEPOINT
         // switch to ptls->abandon_to. On refusal the requester observes the
         // verdict and withdraws; the current task continues untouched.
         if (jl_abandon_try_commit(ptls)) {
-            jl_call_in_ctx(ptls, jl_abandon_task_cb, sig, ctx);
+            // The stack of the task may be almost full, so use the signal stack, unless the interrupted code is
+            // on it already or this thread has none of ours (`is_addr_on_sigstack` is true for both).
+            uintptr_t rsp = jl_get_rsp_from_ctx(ctx);
+            if (!is_addr_on_sigstack(ptls, (void*)rsp))
+                rsp = (uintptr_t)ptls->signal_stack + (ptls->signal_stack_size ? ptls->signal_stack_size : sig_stack_size);
+            jl_call_in_ctx(ptls, jl_abandon_task_cb, sig, ctx, rsp);
         }
     }
     if (reqflags & (JL_SIGNAL_REQ_CANCEL | JL_SIGNAL_REQ_PREEMPT)) {
@@ -904,6 +1058,7 @@ void usr2_handler(int sig, siginfo_t *info, void *ctx) JL_CANSAFEPOINT
     }
     if (request == 1) {
         usr2_signal_context = jl_to_bt_context(ctx);
+        usr2_on_sigstack = jl_is_on_sigstack(ptls, (void*)jl_get_rsp_from_ctx(ctx), ctx);
         // acknowledge that we saw the signal_request and set usr2_signal_context
         int err;
         eventfd_t got = 1;
@@ -933,7 +1088,18 @@ void usr2_handler(int sig, siginfo_t *info, void *ctx) JL_CANSAFEPOINT
     sig_atomic_t processing = -1;
     jl_atomic_cmpswap(&ptls->signal_request, &processing, 0);
     if (request == 3) {
-        jl_call_in_ctx(ct->ptls, jl_exit_thread0_cb, sig, ctx);
+        // The callback clears `ct->eh` itself, but it can overflow the stack before that. The interrupted
+        // code must not get this exception, since it could catch it and go on.
+        ct->eh = NULL;
+        uintptr_t rsp = jl_get_rsp_from_ctx(ctx);
+        if (thread0_exit_stack != NULL) {
+            // The exit goes on as the current task, and can switch to others, so this is its stack now
+            ct->ctx.stkbuf = thread0_exit_stack;
+            ct->ctx.bufsz = sig_stack_size;
+            ct->ctx.copy_stack = 0;
+            rsp = (uintptr_t)thread0_exit_stack + sig_stack_size;
+        }
+        jl_call_in_ctx(ct->ptls, jl_exit_thread0_cb, sig, ctx, rsp);
     }
     errno = errno_save;
 }
@@ -954,7 +1120,18 @@ int timer_graceperiod_elapsed(void)
 #include <string.h>  // for memset
 
 static timer_t timerprof;
-static struct itimerspec itsprof;
+
+// Start the timer for one sample
+static int profile_arm_timer(void) JL_NOTSAFEPOINT
+{
+    uint64_t delay = profile_random_delay(nsecprof);
+    struct itimerspec itsprof;
+    itsprof.it_interval.tv_sec = 0;
+    itsprof.it_interval.tv_nsec = 0;
+    itsprof.it_value.tv_sec = delay / GIGA;
+    itsprof.it_value.tv_nsec = delay % GIGA;
+    return timer_settime(timerprof, 0, &itsprof, NULL);
+}
 
 JL_DLLEXPORT int jl_profile_start_timer(uint8_t all_tasks)
 {
@@ -980,12 +1157,7 @@ JL_DLLEXPORT int jl_profile_start_timer(uint8_t all_tasks)
         return -2;
     }
 
-    // Start the timer
-    itsprof.it_interval.tv_sec = 0;
-    itsprof.it_interval.tv_nsec = 0;
-    itsprof.it_value.tv_sec = nsecprof / GIGA;
-    itsprof.it_value.tv_nsec = nsecprof % GIGA;
-    if (timer_settime(timerprof, 0, &itsprof, NULL) == -1) {
+    if (profile_arm_timer() == -1) {
         profile_running = 0;
         profile_all_tasks = 0;
         uv_mutex_unlock(&bt_data_prof_lock);
@@ -1343,10 +1515,19 @@ static void run_saved_handler(int sig)
     sigaction(sig, &ours, NULL);
 }
 
+// While an exit waits for the other threads, no watcher runs anymore, and a cancellation only helps
+// if the thread that it waits for can be cancelled. So let a request to end the process end it then.
+// Other intercepted signals are still dropped, so that a clock or a notification doesn't end it.
+static int signal_ends_waiting_exit(int sig) JL_NOTSAFEPOINT
+{
+    return (sig == SIGHUP || sig == SIGINT || sig == SIGQUIT || sig == SIGTERM) &&
+           jl_atomic_load_relaxed(&jl_exit_cleanup_done) == 1;
+}
+
 static void signal_watch_handler(int sig)
 {
     int last_errno = errno;
-    if (!jl_notify_signal_watchers(sig))
+    if (signal_ends_waiting_exit(sig) || !jl_notify_signal_watchers(sig))
         run_saved_handler(sig);
     errno = last_errno;
 }
@@ -1400,6 +1581,14 @@ static void *signal_listener(void *arg) JL_NOTSAFEPOINT
     jl_sigsetset(&sset);
 #if defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 199309L
     siginfo_t info;
+#endif
+#if !defined(HAVE_MACH) && !defined(JL_DISABLE_LIBUNWIND) && !defined(LLVMLIBUNWIND) && !defined(JL_USE_FRAMEHOP)
+    // The first step allocates libunwind's thread-local storage for this thread. glibc can take
+    // locks of the dynamic loader and of malloc for that. Do it now, before this thread suspends
+    // another one that may hold them (in dlopen, dladdr or malloc).
+    bt_context_t context;
+    memset(&context, 0, sizeof(context));
+    rec_backtrace_ctx(signal_bt_data, JL_BT_MAX_ENTRY_SIZE + 1, &context, NULL);
 #endif
 #ifdef HAVE_KEVENT
     struct kevent ev;
@@ -1485,12 +1674,13 @@ static void *signal_listener(void *arg) JL_NOTSAFEPOINT
 #endif
         if (sig == SIGINT && jl_ignore_sigint())
             continue;
+        int exit_waits = signal_ends_waiting_exit(sig);
         // Watchers do not see a parent's exit, which must always end this process.
-        if (!profile && !parent_exited && jl_notify_signal_watchers(sig))
+        if (!profile && !parent_exited && !exit_waits && jl_notify_signal_watchers(sig))
             continue;
 
         if (sig == SIGINT) {
-            if (jl_sigint_get_policy() == JL_SIGINT_EXIT ||
+            if (exit_waits || jl_sigint_get_policy() == JL_SIGINT_EXIT ||
                     !jl_sigint_request_cancellation()) {
                 critical = 1;
             }
@@ -1572,7 +1762,7 @@ static void *signal_listener(void *arg) JL_NOTSAFEPOINT
         if (profile_running) {
             jl_check_profile_autostop();
 #if defined(HAVE_TIMER)
-            timer_settime(timerprof, 0, &itsprof, NULL);
+            profile_arm_timer();
 #endif
         }
 #endif
@@ -1588,7 +1778,10 @@ static void *signal_listener(void *arg) JL_NOTSAFEPOINT
 //#endif
             // Keep GC from running while thread 0 is redirected, and wait out a
             // running one. Undone by jl_exit_thread0_cb (here and signals-mach.c).
-            jl_gc_enable_from_nonmutator(0);
+            // At the end of the exit, don't wait: a running one may wait for the same thread as
+            // the exit, and jl_exit_thread0_cb then runs no Julia code.
+            if (!jl_atomic_load_relaxed(&jl_exit_cleanup_done))
+                jl_gc_enable_from_nonmutator(0);
             jl_exit_thread0(sig, signal_bt_data, signal_bt_size);
         }
         else if (critical) {
@@ -1635,9 +1828,9 @@ void restore_signals(void)
     }
 #endif
 
-    if (pthread_create(&signals_thread, NULL, signal_listener, NULL) != 0) {
-        jl_error("pthread_create(signal_listener) failed");
-    }
+    int err = pthread_create(&signals_thread, NULL, signal_listener, NULL);
+    if (err != 0)
+        jl_thread_create_error("signal handling", uv_translate_sys_error(err));
 }
 
 static void fpe_handler(int sig, siginfo_t *info, void *context) JL_CANSAFEPOINT
@@ -1735,6 +1928,10 @@ void jl_install_default_signal_handlers(void)
     sigemptyset(&act.sa_mask);
     act.sa_sigaction = usr2_handler; // NOLINT(julia-first-decl-annotations)
     act.sa_flags = SA_SIGINFO | SA_RESTART;
+    // With rr, the frame of a second handler with SA_ONSTACK can overwrite that of the first, if the first
+    // is in a system call (rr-debugger/rr#3903).
+    if (!jl_running_under_rr(0))
+        act.sa_flags |= SA_ONSTACK;
     if (sigaction(SIGUSR2, &act, NULL) < 0) {
         jl_errorf("fatal error: sigaction: %s", strerror(errno));
     }

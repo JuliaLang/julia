@@ -131,12 +131,15 @@ JL_USED_FUNC void AllocUseInfo::dump(llvm::raw_ostream &OS)
     OS << "addrescaped: " << addrescaped << '\n';
     OS << "returned: " << returned << '\n';
     OS << "haserror: " << haserror << '\n';
+    OS << "usedoutside: " << usedoutside << '\n';
     OS << "hasload: " << hasload << '\n';
     OS << "haspreserve: " << haspreserve << '\n';
     OS << "hasunknownmem: " << hasunknownmem << '\n';
     OS << "hastypeof: " << hastypeof << '\n';
     OS << "refload: " << refload << '\n';
     OS << "refstore: " << refstore << '\n';
+    OS << "refbitsload: " << refbitsload << '\n';
+    OS << "refbitsstore: " << refbitsstore << '\n';
     OS << "allockind:";
     if ((allockind & AllocFnKind::Uninitialized) != AllocFnKind::Unknown)
       OS << " uninitialized";
@@ -205,10 +208,36 @@ void jl_alloc::runEscapeAnalysis(llvm::CallInst *I, EscapeAnalysisRequiredArgs r
         cur.use_end = inst->use_end();
     };
 
+    // Record that `inst` accesses `size` bytes at the current offset in a way that doesn't tell if
+    // they are an object reference. The layout that codegen attached to the allocation does.
+    auto add_bits_access = [&] (Instruction *inst, uint64_t size, bool isload, bool isstore) {
+        if (I->getCalledOperand() == required.pass.alloc_memory_func) {
+            // The elements can only have references if they are zeroed. Codegen stores those as
+            // references, unless the store has to be atomic.
+            auto zeroinit = dyn_cast<ConstantInt>(I->getArgOperand(4));
+            if ((zeroinit && zeroinit->isZero()) || (isstore && !inst->isAtomic()))
+                return;
+        }
+        else {
+            auto offsets = I->getOperandBundle("julia.gc_alloc_ptr_offsets");
+            if (!offsets || none_of(offsets->Inputs, [&] (Value *V) {
+                    uint64_t offset = cast<ConstantInt>(V)->getZExtValue();
+                    return cur.offset == UINT32_MAX ||
+                           (offset < cur.offset + size && cur.offset < offset + sizeof(void*));
+                }))
+                return;
+        }
+        required.use_info.refbitsload |= isload;
+        required.use_info.refbitsstore |= isstore;
+        required.use_info.refstore |= isstore;
+    };
+
     auto check_inst = [&] (Instruction *inst, Use *use) {
         LLVM_DEBUG(dbgs() << "Checking: " << *inst << "\n");
         if (isa<LoadInst>(inst)) {
             required.use_info.hasload = true;
+            if (!hasObjref(inst->getType()))
+                add_bits_access(inst, required.DL.getTypeStoreSize(inst->getType()), true, false);
             if (cur.offset == UINT32_MAX) {
                 LLVM_DEBUG(dbgs() << "Load inst has unknown offset\n");
                 auto elty = inst->getType();
@@ -231,6 +260,9 @@ void jl_alloc::runEscapeAnalysis(llvm::CallInst *I, EscapeAnalysisRequiredArgs r
                 if (auto id = II->getIntrinsicID()) {
                     if (id == Intrinsic::memset) {
                         assert(call->arg_size() == 4);
+                        auto val = dyn_cast<ConstantInt>(call->getArgOperand(1));
+                        if (!val || !val->isZero())
+                            required.use_info.hasnonzeromemset = true;
                         if (cur.offset == UINT32_MAX ||
                             !isa<ConstantInt>(call->getArgOperand(2)) ||
                             !isa<ConstantInt>(call->getArgOperand(1)) ||
@@ -248,6 +280,11 @@ void jl_alloc::runEscapeAnalysis(llvm::CallInst *I, EscapeAnalysisRequiredArgs r
                     if (id == Intrinsic::lifetime_start || id == Intrinsic::lifetime_end ||
                         isa<DbgInfoIntrinsic>(II))
                         return true;
+                    if (auto MTI = dyn_cast<AnyMemTransferInst>(II)) {
+                        auto len = dyn_cast<ConstantInt>(MTI->getLength());
+                        bool isdest = use == &MTI->getRawDestUse();
+                        add_bits_access(inst, len ? len->getLimitedValue(UINT32_MAX) : UINT32_MAX, !isdest, isdest);
+                    }
                     LLVM_DEBUG(dbgs() << "Unknown intrinsic, marking addrescape\n");
                     required.use_info.addrescaped = true;
                     return true;
@@ -266,6 +303,13 @@ void jl_alloc::runEscapeAnalysis(llvm::CallInst *I, EscapeAnalysisRequiredArgs r
             }
             if (required.pass.gc_loaded_func == callee) {
                 // TODO add manual load->store forwarding
+                push_inst(inst);
+                return true;
+            }
+            if (required.pass.isObjrefSlotFunc(callee)) {
+                // A load through the result can expect a reference in a slot with other data, in code that
+                // doesn't run for this object. It must stay on the heap then: the field is `multiloc` if the
+                // data comes from a store, and `hasnonzeromemset` is set if it comes from a memset.
                 push_inst(inst);
                 return true;
             }
@@ -317,6 +361,8 @@ void jl_alloc::runEscapeAnalysis(llvm::CallInst *I, EscapeAnalysisRequiredArgs r
                 return false;
             }
             auto storev = store->getValueOperand();
+            if (!hasObjref(storev->getType()))
+                add_bits_access(inst, required.DL.getTypeStoreSize(storev->getType()), false, true);
             if (cur.offset == UINT32_MAX) {
                 LLVM_DEBUG(dbgs() << "Store inst has unknown offset\n");
                 auto elty = storev->getType();
@@ -348,6 +394,8 @@ void jl_alloc::runEscapeAnalysis(llvm::CallInst *I, EscapeAnalysisRequiredArgs r
             required.use_info.hasload = true;
             auto storev = isa<AtomicCmpXchgInst>(inst) ? cast<AtomicCmpXchgInst>(inst)->getNewValOperand() : cast<AtomicRMWInst>(inst)->getValOperand();
             Type *elty = storev->getType();
+            if (!hasObjref(elty))
+                add_bits_access(inst, required.DL.getTypeStoreSize(elty), true, true);
             // read-modify-write: this both loads and stores the field
             if (cur.offset == UINT32_MAX || !required.use_info.addMemOp(inst, use->getOperandNo(),
                                                                cur.offset, elty,
@@ -416,6 +464,9 @@ void jl_alloc::runEscapeAnalysis(llvm::CallInst *I, EscapeAnalysisRequiredArgs r
             if (!check_inst(inst, use))
                 return;
             required.use_info.uses.insert(inst);
+        }
+        else {
+            required.use_info.usedoutside = true;
         }
         if (cur.use_it == cur.use_end) {
             if (required.check_stack.empty())

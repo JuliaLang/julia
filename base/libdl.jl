@@ -192,14 +192,21 @@ end
 """
     find_library(names [, locations])
 
-Searches for the first library in `names` in the paths in the `locations` list,
+Search for the first library in `names` in the paths in the `locations` list,
 `DL_LOAD_PATH`, or system library paths (in that order) which can successfully be dlopen'd.
+A single name or location can be given without a list around it.
 On success, the return value will be one of the names (potentially prefixed by one of the
 paths in locations). This string can be assigned to a `global const` and used as the library
 name in future `ccall`'s. On failure, it returns the empty string.
+
+!!! compat "Julia 1.15"
+    Giving a single location without a list requires at least Julia 1.15.
 """
 function find_library(libnames, extrapaths=String[])
+    # iterating over a single location would give its characters
+    extrapaths isa AbstractString && return find_library(libnames, [extrapaths])
     for lib in libnames
+        lib isa Symbol && (lib = string(lib))
         for path in extrapaths
             l = joinpath(path, lib)
             p = dlopen(l, RTLD_LAZY; throw_error=false)
@@ -235,7 +242,8 @@ end
 """
     dlpath(libname::Union{AbstractString, Symbol})
 
-Get the full path of the library `libname`.
+Get the full path of the library `libname`. If the library is not loaded yet, it is loaded
+with [`dlopen`](@ref) and stays loaded.
 
 # Examples
 ```julia-repl
@@ -243,9 +251,15 @@ julia> dlpath("libjulia")
 ```
 """
 function dlpath(libname::Union{AbstractString, Symbol})
-    handle = dlopen(libname)
+    handle = dlopen(libname, default_rtld_flags | RTLD_NOLOAD; throw_error=false)
+    if handle === nothing
+        # Leave a library open that we had to load. It may have started threads (OpenBLAS
+        # does), which crash if their code is unmapped.
+        return dlpath(dlopen(libname))
+    end
     path = dlpath(handle)
-    dlclose(handle)
+    # On Windows, `RTLD_NOLOAD` does not take a reference that we would have to drop
+    Sys.iswindows() || dlclose(handle)
     return path
 end
 

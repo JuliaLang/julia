@@ -160,7 +160,7 @@ function Base.showerror(io::IO, exc::MacroExpansionError)
     end
 end
 
-__script_entry_macro(@nospecialize(f), @nospecialize(args...)) = f(args...)
+@noinline __script_entry_macro(@nospecialize(f), @nospecialize(args...)) = f(args...)
 
 function _eval_dot(world::UInt, ex::SyntaxTree)
     if head(ex) === :. && numchildren(ex) == 2
@@ -200,7 +200,7 @@ function eval_macro_name(ctx, mctx::MacroContext, st0::SyntaxTree)
             ctx4, st4 = convert_closures(ctx3, st3)
             _ctx5, st5 = linearize_ir(ctx4, st4)
             expr_form  = to_lowered_expr(st5)
-            ccall(:jl_toplevel_eval, Any, (Any, Any), mod, expr_form)
+            __script_entry_eval_lowered(mod, expr_form)
         end
     catch err
         rethrow(MacroExpansionError(mctx, st, "Macro not found", err))
@@ -229,6 +229,32 @@ end
     # - Call `encode_expr_hygiene` to represent hygiene with `escape` and `hygienic-scope` forms
 end
 
+# Convert the argument of a macro that takes `Expr`. The form `(macroexpanded ex)` stands for `ex` after
+# macro expansion in the scope of the call. Parts of `ex` may be escaped to any of the scopes around the
+# call, so give `macroexpand!` all of them to find the macros in the right modules.
+function macro_arg_to_expr(ctx::MacroExpansionContext, mctx::MacroContext, st::SyntaxTree)
+    head(st) === :macroexpanded && numchildren(st) == 1 || return syntax_to_expr(st, nothing)
+    ex = syntax_to_expr(st[1], nothing)
+    layer = mctx.macrocall.context.layer
+    depth = 0
+    while layer.escaped !== nothing
+        ex = Expr(Symbol("hygienic-scope"), ex, layer.mod)
+        layer = layer.escaped
+        depth += 1
+    end
+    ex = try
+        _invoke_in_world(ctx.world, __script_entry_macro, Base.macroexpand!, layer.mod, ex)
+    catch exc
+        rethrow(MacroExpansionError(mctx, mctx.macrocall, "Error expanding macro", exc))
+    end
+    for _ in 1:depth
+        # the scope is gone if nothing in it needs one
+        Meta.isexpr(ex, Symbol("hygienic-scope")) || break
+        ex = ex.args[1]
+    end
+    return ex
+end
+
 function expand_macro(ctx::MacroExpansionContext, st::SyntaxTree)
     @jl_assert head(st) === :macrocall st
     numchildren(st) >= 1 ||
@@ -242,7 +268,7 @@ function expand_macro(ctx::MacroExpansionContext, st::SyntaxTree)
     if new_m === nothing
         old_args = Any[first_linenode(st), base_layer(ctx.syntax_context).mod]
         for a in raw_args
-            push!(old_args, syntax_to_expr(a, nothing))
+            push!(old_args, macro_arg_to_expr(ctx, mctx, a))
         end
         method = old_m = macro_method(
             f, Tuple{Core.Typeof.(old_args)...}, ctx.world, st)
@@ -353,7 +379,7 @@ function apply_expansion_layer(ctx, st::SyntaxTree, sc_in::SyntaxContext, done,
 end
 
 """
-Expands macros and quote/interpolation forms.
+Expand macros and quote/interpolation forms.
 """
 function expand_forms_1(ctx::MacroExpansionContext, st::SyntaxTree)
     k = head(st)

@@ -11,6 +11,7 @@
 
 #include <llvm/ADT/BitVector.h>
 #include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/CFG.h>
 #include <llvm/IR/Value.h>
 #include <llvm/IR/Constants.h>
@@ -57,9 +58,11 @@ public:
     void visitGetElementPtrInst(GetElementPtrInst &GEP);
     void visitIntToPtrInst(IntToPtrInst &IPI);
     void visitPtrToIntInst(PtrToIntInst &PII);
+    void visitPtrToAddrInst(PtrToAddrInst &PAI);
     void visitCallInst(CallInst &CI);
 
     void checkStoreInst(Type *VTy, unsigned AS, Value &SI);
+    void checkObjrefSlot(CallInst &CI);
 };
 }  // anonymous namespace
 
@@ -160,8 +163,21 @@ void GCInvariantVerifier::visitGetElementPtrInst(GetElementPtrInst &GEP) {
     }
 }
 
+// Codegen may only use the result of `julia.objref_slot` as the address of loads of references.
+void GCInvariantVerifier::checkObjrefSlot(CallInst &CI) {
+    for (User *U : CI.users()) {
+        auto *Load = dyn_cast<LoadInst>(U);
+        auto *Ty = Load ? dyn_cast<PointerType>(Load->getType()) : nullptr;
+        Check(Ty && Ty->getAddressSpace() == AddressSpace::Tracked,
+              "The result of julia.objref_slot may only be the address of a load of a reference", &CI);
+    }
+}
+
 void GCInvariantVerifier::visitCallInst(CallInst &CI) {
     Function *Callee = CI.getCalledFunction();
+    // the optimizer may merge or vectorize the loads
+    if (Strong && Callee && Callee->getName().starts_with("julia.objref_slot."))
+        checkObjrefSlot(CI);
 #ifdef GC_BARRIER_FIELD_PRECISE
     // There are currently no codegen exceptions permitting whole-object barriers.
     Check(!Callee || Callee->getName() != "julia.object_write_barrier",
@@ -207,8 +223,8 @@ void GCInvariantVerifier::visitCallInst(CallInst &CI) {
     }
 }
 
-/* These next two are caught by the regular verifier on LLVM 5.0+, but we
-   may want to run this on earlier LLVM versions. */
+/* LLVM must not introduce these next three for non-integral pointers, but its
+   regular verifier accepts them. */
 void GCInvariantVerifier::visitIntToPtrInst(IntToPtrInst &IPI) {
     Check(!isSpecialAS(IPI.getAddressSpace()),
           "Illegal inttoptr", &IPI);
@@ -217,6 +233,11 @@ void GCInvariantVerifier::visitIntToPtrInst(IntToPtrInst &IPI) {
 void GCInvariantVerifier::visitPtrToIntInst(PtrToIntInst &PII) {
     Check(!isSpecialAS(PII.getPointerAddressSpace()),
           "Illegal ptrtoint", &PII);
+}
+
+void GCInvariantVerifier::visitPtrToAddrInst(PtrToAddrInst &PAI) {
+    Check(!isSpecialAS(PAI.getPointerAddressSpace()),
+          "Illegal ptrtoaddr", &PAI);
 }
 
 PreservedAnalyses GCInvariantVerifierPass::run(Function &F, FunctionAnalysisManager &AM) {

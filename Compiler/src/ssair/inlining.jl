@@ -117,18 +117,28 @@ function inline_into_block!(state::CFGInliningState, block::Int)
     return
 end
 
+# The first block of an inlinee continues the block of the call, unless there are other edges to it.
+# If it lost those, because the loop that it started was folded away, there can still be φ-nodes in it,
+# which have to stay at the start of a block.
+function needs_split_before(inlinee::IRCode)
+    bb = inlinee.cfg.blocks[1]
+    length(bb.preds) > 1 && return true
+    for idx in bb.stmts
+        stmt = inlinee[SSAValue(idx)][:stmt]
+        isa(stmt, PhiNode) && return true
+        is_valid_phiblock_stmt(stmt) || return false
+    end
+    return false
+end
+
 function cfg_inline_item!(ir::IRCode, idx::Int, todo::InliningTodo, state::CFGInliningState, from_unionsplit::Bool=false)
     inlinee_cfg = todo.ir.cfg
     # Figure out if we need to split the BB
-    need_split_before = false
+    need_split_before = needs_split_before(todo.ir)
     block = block_for_inst(ir, idx)
     inline_into_block!(state, block)
 
-    if length(inlinee_cfg.blocks[1].preds) > 1
-        need_split_before = true
-    else
-        @assert inlinee_cfg.blocks[1].preds[1] == 0
-    end
+    @assert need_split_before || inlinee_cfg.blocks[1].preds[1] == 0
     post_bb_id = length(state.new_cfg_blocks) + length(inlinee_cfg.blocks) + (need_split_before ? 1 : 0)
 
     push!(state.todo_bbs, (length(state.new_cfg_blocks) - 1 + (need_split_before ? 1 : 0), post_bb_id))
@@ -140,7 +150,9 @@ function cfg_inline_item!(ir::IRCode, idx::Int, todo::InliningTodo, state::CFGIn
         l = length(state.new_cfg_blocks)
         bb_rename_range = (1+l:length(inlinee_cfg.blocks)+l)
         push!(state.new_cfg_blocks[end].succs, length(state.new_cfg_blocks)+1)
-        append!(state.new_cfg_blocks, inlinee_cfg.blocks)
+        # Copy the blocks, because `ir_inline_item!` checks the predecessors of the first one again,
+        # and the new CFG can lose edges before that. The case below doesn't add that block.
+        append!(state.new_cfg_blocks, (copy(bb) for bb in inlinee_cfg.blocks))
     else
         # Merge the last block that was already there with the first block we're adding
         l = length(state.new_cfg_blocks)
@@ -386,12 +398,12 @@ function ir_inline_item!(compact::IncrementalCompact, idx::Int, argexprs::Vector
             end
             inline_compact[idx′] = stmt′
         end
-        just_fixup!(inline_compact, new_new_offset, late_fixup_offset)
+        just_fixup!(inline_compact, new_new_offset, late_fixup_offset, ssa_substitute.arg_replacements)
         compact.result_idx = inline_compact.result_idx
     else
         bb_offset, post_bb_id = popfirst!(todo_bbs)
         # This implements the need_split_before flag above
-        need_split_before = length(item.ir.cfg.blocks[1].preds) > 1
+        need_split_before = needs_split_before(item.ir)
         if need_split_before
             finish_current_bb!(compact, 0)
         end
@@ -425,7 +437,7 @@ function ir_inline_item!(compact::IncrementalCompact, idx::Int, argexprs::Vector
             end
             inline_compact[idx′] = stmt′
         end
-        just_fixup!(inline_compact, new_new_offset, late_fixup_offset)
+        just_fixup!(inline_compact, new_new_offset, late_fixup_offset, ssa_substitute.arg_replacements)
         compact.result_idx = inline_compact.result_idx
         compact.active_result_bb = inline_compact.active_result_bb
         if length(pn.edges) == 1
@@ -673,6 +685,11 @@ function batch_inline!(ir::IRCode, todo::Vector{Pair{Int,Any}}, propagate_inboun
         end
 
         ir = finish(compact)
+    end
+    if !isempty(state.dead_blocks)
+        # An inlined callee never returns. Drop the blocks that this made unreachable, and restore
+        # the order of the others
+        ir = domsort_ssa!(ir, construct_domtree(ir))
     end
     return ir
 end
@@ -1041,7 +1058,7 @@ function is_valid_type_for_apply_rewrite(@nospecialize(typ), params::Optimizatio
     end
     isa(typ, DataType) || return false
     if typ.name === Tuple.name
-        return !isvatuple(typ) && length(typ.parameters) <= params.max_tuple_splat
+        return !isvatuple(typ) && length(typ.parameters) <= params.max_tuple_splat && has_valid_elements(typ)
     else
         return false
     end
@@ -1232,6 +1249,7 @@ function narrow_opaque_closure!(ir::IRCode, stmt::Expr, @nospecialize(info::Call
         # Narrow opaque closure type
         𝕃ₒ = optimizer_lattice(state.interp)
         newT = widenconst(tmeet(𝕃ₒ, tmerge(𝕃ₒ, lb, info.unspec.rt), ub))
+        newT <: ub || return # the intersection can be too large
         if newT != ub
             # N.B.: Narrowing the ub requires a backedge on the mi whose type
             # information we're using, since a change in that function may
@@ -1240,6 +1258,38 @@ function narrow_opaque_closure!(ir::IRCode, stmt::Expr, @nospecialize(info::Call
         end
     end
     return nothing
+end
+
+# Codegen looks for compiled code of the closure in the cache and stores pointers to it in the
+# new object. It may do so only if this function has an edge to that code. Otherwise this function
+# would remain valid when the closure's code is invalidated, and create closures that run the old
+# code. So `allow_partial` must be `false` in the optimized IR if there is no such edge.
+function check_opaque_closure_edge!(ir::IRCode, stmt::Expr, @nospecialize(info::CallInfo))
+    length(stmt.args) ≥ 5 || return nothing
+    stmt.args[4] === true || return nothing
+    source = argextype(stmt.args[5], ir)
+    if isa(source, Const) && isa(source.val, Method) && !isdefined(source.val, :source)
+        return nothing # made from optimized IR, which has no edges and is never invalidated
+    end
+    if !has_opaque_closure_edge(ir, stmt, info)
+        stmt.args[4] = false
+    end
+    return nothing
+end
+
+function has_opaque_closure_edge(ir::IRCode, stmt::Expr, @nospecialize(info::CallInfo))
+    isa(info, OpaqueClosureCreateInfo) || return false
+    callinfo = info.unspec.info
+    isa(callinfo, OpaqueClosureCallInfo) || return false
+    edge = callinfo.edge
+    edge === nothing && return false
+    # the edge may be to a wider signature than that of the closure, because of recursion
+    sig = callinfo.match.spec_types
+    get_ci_mi(edge).specTypes === sig || return false
+    # If the types are not known exactly here, they may be after this function is inlined, and
+    # then codegen would look for the code of a more specific signature
+    _, argt_exact = instanceof_tfunc(argextype(stmt.args[1], ir))
+    return argt_exact && isconcretetype((sig::DataType).parameters[1])
 end
 
 function handle_task_call!(ir::IRCode, idx::Int, stmt::Expr, info::TaskCallInfo, state::InliningState)
@@ -1300,6 +1350,7 @@ function process_simple!(todo::Vector{Pair{Int,Any}}, ir::IRCode, idx::Int, flag
             inline_splatnew!(ir, idx, stmt, rt, state)
         elseif head === :new_opaque_closure
             narrow_opaque_closure!(ir, stmt, inst[:info], state)
+            check_opaque_closure_edge!(ir, stmt, inst[:info])
         elseif head === :invoke
             sig = call_sig(ir, stmt)
             sig === nothing && return nothing
@@ -1582,8 +1633,50 @@ function handle_opaque_closure_call!(todo::Vector{Pair{Int,Any}},
         item = analyze_method!(result, info.edge, info.match, sig.argtypes, info, flag, state;
             allow_typevars=false)
     end
+    if info.typecheck !== nothing && item !== nothing
+        idx = insert_opaque_closure_typechecks!(ir, idx, stmt, info.typecheck, state)
+        idx === nothing && return nothing
+    end
     handle_single_case!(todo, ir, idx, stmt, item)
     return nothing
+end
+
+# Insert the checks of an opaque closure call before and after the call, since neither the body of
+# the closure nor an `:invoke` of it does them. Return the new index of the call, or `nothing` if the
+# call has to stay as it is: if the type to check against is only known at run time, or if a check
+# always fails.
+function insert_opaque_closure_typechecks!(ir::IRCode, idx::Int, stmt::Expr,
+    typecheck::OpaqueClosureTypecheck, state::InliningState)
+    𝕃ₒ = optimizer_lattice(state.interp)
+    (; octype, body_rt) = typecheck
+    argt, declared = (unwrap_unionall(octype)::DataType).parameters
+    (isa(argt, DataType) && !has_free_typevars(argt)) || return nothing
+    argchecks = Pair{Int,Any}[]
+    for i = 2:length(stmt.args)
+        argtype, checktype = argextype(stmt.args[i], ir), fieldtype(argt, i-1)
+        ⊑(𝕃ₒ, argtype, checktype) && continue
+        tmeet(𝕃ₒ, argtype, checktype) === Bottom && return nothing
+        push!(argchecks, i => checktype)
+    end
+    inst = ir[SSAValue(idx)]
+    check_result = !(body_rt <: (isa(declared, TypeVar) ? declared.ub : declared))
+    if check_result
+        # `new_opaque_closure` chooses the value of a variable, depending on the inferred result
+        (isa(declared, TypeVar) || has_free_typevars(declared)) && return nothing
+        inst[:type] === Bottom && return nothing
+    end
+    for (i, checktype) in argchecks
+        checked = tmeet(𝕃ₒ, argextype(stmt.args[i], ir), checktype)
+        stmt.args[i] = insert_node!(ir, idx,
+            NewInstruction(Expr(:call, GlobalRef(Core, :typeassert), stmt.args[i], checktype), checked))
+    end
+    check_result || return idx
+    call = insert_node!(ir, idx, NewInstruction(inst; type=body_rt))
+    inst[:stmt] = Expr(:call, GlobalRef(Core, :typeassert), call, declared)
+    inst[:info] = NoCallInfo()
+    inst[:flag] = IR_FLAG_NULL
+    add_inst_flag!(inst, ir, state)
+    return call.id
 end
 
 function handle_modifyop!_call!(ir::IRCode, idx::Int, stmt::Expr, info::ModifyOpInfo, state::InliningState)
@@ -1611,8 +1704,8 @@ function handle_finalizer_call!(ir::IRCode, idx::Int, stmt::Expr, info::Finalize
         return nothing
     end
 
-    # Only inline finalizers that are known nothrow and notls.
-    # This avoids having to set up state for finalizer isolation
+    # Only inline finalizers that are known nothrow and notls, which avoids having to set up state
+    # for finalizer isolation, and that are known to terminate (see `is_finalizer_inlineable`).
     is_finalizer_inlineable(info.effects) || return nothing
 
     ft = argextype(stmt.args[2], ir)
@@ -1735,7 +1828,7 @@ function linear_inline_eligible(ir::IRCode)
     terminator = ir[SSAValue(last(ir.cfg.blocks[1].stmts))][:stmt]
     isa(terminator, ReturnNode) || return false
     isdefined(terminator, :val) || return false
-    return true
+    return !needs_split_before(ir)
 end
 
 function early_inline_special_case(ir::IRCode, stmt::Expr, flag::UInt32,
@@ -1898,7 +1991,7 @@ function ssa_substitute_op!(insert_node!::Inserter, subst_inst::Instruction, @no
                 (ret, tcheck_not) = insert_spval!(insert_node!, ssa_substitute.spvals_ssa::SSAValue, spidx, maybe_undef, typ)
                 if maybe_undef
                     insert_node!(
-                        NewInstruction(Expr(:throw_undef_if_not, sp_at_idx(ssa_substitute.mi.def.sig, spidx).name, tcheck_not), Nothing))
+                        NewInstruction(Expr(:throw_undef_if_not, sp_at_idx(ssa_substitute.mi.def.sig, spidx).name, tcheck_not, :static_parameter), Nothing))
                 end
                 return ret
             end

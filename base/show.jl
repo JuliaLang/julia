@@ -1,7 +1,7 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-using .Meta: _isoperator, is_id_start_char, is_unary_and_binary_operator,
-    is_valid_identifier
+using .Meta: _isoperator, is_id_start_char, is_normalized_name,
+    is_unary_and_binary_operator, is_valid_identifier
 
 function show(io::IO, ::MIME"text/plain", u::UndefInitializer)
     show(io, u)
@@ -66,9 +66,15 @@ function show(io::IO, ::MIME"text/plain", f::Function)
         n = length(methods(f))
         m = n==1 ? "method" : "methods"
         sname = string(name)
-        ns = (_isself(ft) || '#' in sname) ? sname : string("(::", ft, ")")
-        what = startswith(ns, '@') ? "macro" : "generic function"
-        print(io, ns, " (", what, " with $n $m)")
+        if _isself(ft) || '#' in sname
+            print(io, sname)
+        elseif was_global_function(ft.name)
+            show_global_name(io, ft.name, true)
+        else
+            print(io, string("(::", ft, ")"))
+        end
+        what = startswith(sname, '@') ? "macro" : "generic function"
+        print(io, " (", what, " with $n $m)")
     end
 end
 
@@ -195,7 +201,9 @@ function show(io::IO, ::MIME"text/plain", t::AbstractDict{K,V}) where {K,V}
         recur_io = IOContext(recur_io, :compact => true)
     end
     recur_io_k = IOContext(recur_io, :typeinfo=>keytype(t))
-    recur_io_v = IOContext(recur_io, :typeinfo=>valtype(t))
+    # the summary `pairs(::NamedTuple)` does not tell the types of the values
+    valinfo = t isa Pairs{Symbol, <:Any, Nothing, <:NamedTuple} ? Any : valtype(t)
+    recur_io_v = IOContext(recur_io, :typeinfo=>valinfo)
 
     summary(io, t)
     isempty(t) && return
@@ -403,6 +411,7 @@ IOContext(io::IO, context::IO) = IOContext(io, ioproperties(context))
 
 """
     IOContext(io::IO, KV::Pair...)
+    IOContext(io::IO, KVs::Tuple{Vararg{Pair}})
 
 Create an `IOContext` that wraps a given stream, adding the specified `key=>value` pairs to
 the properties of that stream (note that `io` can itself be an `IOContext`).
@@ -435,6 +444,9 @@ The following properties are in common use:
 
 !!! compat "Julia 1.14"
     The `:hexunsigned` option requires Julia 1.14 or later.
+
+!!! compat "Julia 1.15"
+    Passing the pairs as a tuple requires Julia 1.15 or later.
 
 # Examples
 
@@ -476,6 +488,7 @@ short
 ```
 """
 IOContext(io::IO, KV::Pair, KVs::Pair...) = IOContext(IOContext(io, KV), KVs...)
+IOContext(io::IO, KVs::Tuple{Vararg{Pair}}) = IOContext(io, KVs...)
 
 show(io::IO, ctx::IOContext) = (print(io, "IOContext("); show(io, ctx.io); print(io, ")"))
 
@@ -615,8 +628,12 @@ function show_function(io::IO, f::Function, compact::Bool, fallback::Function)
         mod = get(io, :module, UsesBaseOnly)
         if !(isvisible(fname.singletonname, fname.module, mod) || fname.module === mod)
             print(io, fname.module, ".")
+            show_field_sym(io, fname.singletonname)
+        else
+            show_sym(io, fname.singletonname)
         end
-        show_sym(io, fname.singletonname)
+    elseif was_global_function(fname)
+        show_global_name(io, fname, true, get(io, :module, UsesBaseOnly)::Union{Module,Nothing})
     else
         fallback(io, f)
     end
@@ -641,15 +658,37 @@ function print_without_params(@nospecialize(x))
     return isa(b, DataType) && b.name.wrapper === x
 end
 
-function io_has_tvar_name(io::IOContext, name::Symbol, @nospecialize(x))
-    for (key, val) in io.dict
-        if key === :unionall_env && val isa TypeVar && val.name === name && has_typevar(x, val)
-            return true
-        end
+function has_free_typevar_name(@nospecialize(x), name::Symbol)
+    for v in find_free_typevars(x)
+        v isa TypeVar && v.name === name && return true
     end
     return false
 end
-io_has_tvar_name(io::IO, name::Symbol, @nospecialize(x)) = false
+
+# Take the outer `where`s off `x`, and return their variables and the body. A variable is
+# renamed if it would capture another one with the same name that is free in `x`, whether
+# that one belongs to a `where` around `x` or to none. The name `_` is always replaced,
+# since it can't be used as a value.
+function unwrap_wheres(@nospecialize(x))
+    wheres = TypeVar[]
+    while x isa UnionAll
+        var = x.var
+        name = var.name
+        counter = 0
+        while name === :_ || has_free_typevar_name(x, name)
+            counter += 1
+            name = Symbol(var.name, counter)
+        end
+        if counter == 0
+            x = x.body
+        else
+            var = TypeVar(name, var.lb, var.ub)
+            x = x{var}
+        end
+        push!(wheres, var)
+    end
+    return wheres, x
+end
 
 modulesof!(s::Set{Module}, x::TypeVar) = modulesof!(s, x.ub)
 modulesof!(s::Set{Module}, ::Core.TypeApp) = s
@@ -685,6 +724,15 @@ function has_other_free_typevars(@nospecialize(x), free_before)
             end
         end
         seen || return true
+    end
+    return false
+end
+
+# Whether `env` has a TypeVar that isn't in `applied`, the alias applied to `env`, so that there is
+# no value to show for this parameter. For example, `NTuple{0,T}` is `Tuple{}` for any `T`.
+function has_unused_typevar(env::SimpleVector, @nospecialize(applied))
+    for p in env
+        p isa TypeVar && !has_typevar(applied, p) && return true
     end
     return false
 end
@@ -729,6 +777,11 @@ function make_typealias(@nospecialize(x::Type), io::Union{IO,Nothing}=nothing)
     mods = modulesof!(Set{Module}(), x)
     replace!(mods, Core=>Base)
     properx = reapply_unionall_env(io, x)
+    # Match the aliases against the body of `x`, so that both sides of the comparison below
+    # have the same typevars. If they were bound by a `where`, subtyping would have to match
+    # them, which can take exponential time.
+    body = unwrap_unionall(x)
+    free_before = find_free_typevars(body)
     aliases = Tuple{GlobalRef,SimpleVector}[]
     for mod in mods
         for name in unsorted_names(mod)
@@ -736,8 +789,7 @@ function make_typealias(@nospecialize(x::Type), io::Union{IO,Nothing}=nothing)
                 alias = getglobal(mod, name)
                 if alias isa Type && !has_free_typevars(alias) && !print_without_params(alias) && properx <: alias
                     if alias isa UnionAll
-                        free_before = find_free_typevars(x)
-                        (_ti, env) = typeintersect_env(x, unbounded_typealias(alias))
+                        (_ti, env) = typeintersect_env(body, unbounded_typealias(alias))
                         # ti === Union{} && continue # impossible, since we already checked that x <: alias
                         env = env::SimpleVector
                         # unwrap `svec(tvar, constrained)` env markers down to the TypeVar
@@ -753,15 +805,18 @@ function make_typealias(@nospecialize(x::Type), io::Union{IO,Nothing}=nothing)
                                 # union, and the non-matching branch of the
                                 # union has additional restrictions on the
                                 # bounds of the environment that are not met by
-                                # the instantiation found above
+                                # the instantiation found above, or if a part of
+                                # the alias that `x` doesn't have is invalid, as
+                                # `NTuple{0,Tuple{Union{}}}`
                                 alias{env...}
                             catch ex
-                                ex isa TypeError || rethrow()
+                                ex isa Union{TypeError,ErrorException} || rethrow()
                                 continue
                             end
+                        has_unused_typevar(env, applied) && continue
                         applied = rewrap_free_typevars(applied, free_before)
                         has_other_free_typevars(applied, free_before) && continue
-                        applied == x || continue # it couldn't figure out the parameter matching
+                        applied == body || continue # it couldn't figure out the parameter matching
                     elseif alias === x
                         env = Core.svec()
                     else
@@ -806,6 +861,30 @@ function show_can_elide(p::TypeVar, wheres::Vector, elide::Int, env::SimpleVecto
     return true
 end
 
+# Show the type or value `p` as a type parameter. `show` prints `Int32(7)` like the `Int` 7, but
+# `Val{Int32(7)}` and `Val{7}` are different types, so the type of the integer is needed here.
+function show_typeparam(io::IO, @nospecialize(p))
+    if p isa BitSigned && !(p isa Int)
+        show(io, typeof(p))
+        print(io, "(", p, ")")
+    elseif (p isa Tuple || p isa NamedTuple) && nfields(p) > 0
+        n = nfields(p)
+        print(io, "(")
+        for i = 1:n
+            i > 1 && print(io, ", ")
+            if p isa NamedTuple
+                show_sym(io, fieldname(typeof(p), i))
+                print(io, " = ")
+            end
+            show_typeparam(io, getfield(p, i))
+        end
+        print(io, n == 1 ? ",)" : ")")
+    else
+        show(io, p)
+    end
+    nothing
+end
+
 function show_typeparams(io::IO, env::SimpleVector, orig::SimpleVector, wheres::Vector)
     n = length(env)
     elide = length(wheres)
@@ -842,7 +921,7 @@ function show_typeparams(io::IO, env::SimpleVector, orig::SimpleVector, wheres::
                     show(io, p)
                 end
             else
-                show(io, p)
+                show_typeparam(io, p)
             end
             i < n && print(io, ", ")
         end
@@ -884,6 +963,9 @@ function show_typealias(io::IO, name::GlobalRef, env::SimpleVector, wheres::Vect
     nothing
 end
 
+# When `x` is printed as an alias with the parameters `env`, some variables need a `where`
+# after it. Return these variables, and the parameters. Variables with clashing names are
+# renamed in both.
 function make_wheres(io::IO, env::SimpleVector, @nospecialize(x::Type))
     seen = IdSet()
     wheres = TypeVar[]
@@ -911,7 +993,16 @@ function make_wheres(io::IO, env::SimpleVector, @nospecialize(x::Type))
             pushfirst!(wheres, p)
         end
     end
-    return wheres
+    isempty(wheres) && return wheres, env
+    # put the parameters into a type, so that renaming a variable also reaches the bounds of
+    # the others
+    params = Tuple{Any[Val{p} for p in env]...}
+    for i = length(wheres):-1:1
+        params = UnionAll(wheres[i], params)
+    end
+    wheres, params = unwrap_wheres(params)
+    env = Any[(p::DataType).parameters[1] for p in (params::DataType).parameters]
+    return wheres, Core.svec(env...)
 end
 
 function show_wheres(io::IO, wheres::Vector{TypeVar})
@@ -931,9 +1022,49 @@ end
 function show_typealias(io::IO, @nospecialize(x::Type))
     alias = make_typealias(x, io)
     alias === nothing && return false
-    wheres = make_wheres(io, alias[2], x)
-    show_typealias(io, alias[1], alias[2], wheres)
+    wheres, env = make_wheres(io, alias[2], x)
+    show_typealias(io, alias[1], env, wheres)
     show_wheres(io, wheres)
+    return true
+end
+
+# Return the members of the union `x`, each with a `where` for just the typevars that it uses.
+function closed_uniontypes(@nospecialize(x::Type))
+    members = Any[]
+    for p in uniontypes(unwrap_unionall(x))
+        t = rewrap_unionall(p, x)
+        push!(members, rewrap_free_typevars(unwrap_unionall(t), find_free_typevars(t)))
+    end
+    return members
+end
+
+# Whether one of `types` is the same as `t`, up to the names of typevars.
+function has_equivalent_type(types::Vector{Any}, @nospecialize(t))
+    for p in types
+        ccall(:jl_types_struct_equiv, Cint, (Any, Any), t, p) != 0 && return true
+    end
+    return false
+end
+
+# Test `a <: b` for two unions, but without trying to match typevars that are bound by a `where`
+# in `a` with those in `b`, for which subtyping may need exponential time. So each member of `a`
+# has to be the same as one of `b`, up to the names of typevars, or a subtype of `b` after taking
+# the `where`s off, which makes sense only for typevars that have a `where` in both.
+function is_union_subtype(@nospecialize(a::Type), @nospecialize(b::Type))
+    b_members = closed_uniontypes(b)
+    b_body = Union{Any[unwrap_unionall(p) for p in b_members]...}
+    b_vars = find_free_typevars(b_body)
+    b_free = find_free_typevars(b)
+    for t in closed_uniontypes(a)
+        has_equivalent_type(b_members, t) && continue
+        body = t
+        while body isa UnionAll
+            (body.var in b_vars && !(body.var in b_free)) || return false
+            body = body.body
+        end
+        (body isa TypeVar || b_body isa TypeVar) && return false
+        body <: b_body || return false
+    end
     return true
 end
 
@@ -971,24 +1102,27 @@ function make_typealiases(@nospecialize(x::Type))
                                 # union, and the non-matching branch of the
                                 # union has additional restrictions on the
                                 # bounds of the environment that are not met by
-                                # the instantiation found above
+                                # the instantiation found above, or if a part of
+                                # the alias that `x` doesn't have is invalid, as
+                                # `NTuple{0,Tuple{Union{}}}`
                                 alias{env...}
                             catch ex
-                                ex isa TypeError || rethrow()
+                                ex isa Union{TypeError,ErrorException} || rethrow()
                                 continue
                             end
                     end
+                    has_unused_typevar(env, applied) && continue
                     ul = unionlen(applied)
                     for p in xenv
                         applied = rewrap_unionall(applied, p)
                     end
                     applied = rewrap_free_typevars(applied, free_before)
                     has_other_free_typevars(applied, free_before) && continue
-                    applied <: x || continue # parameter matching didn't make a subtype
+                    is_union_subtype(applied, x) || continue # parameter matching didn't make a subtype
                     print_without_params(x) && (env = Core.svec())
                     for typ in each # check that the alias also fully subsumes at least component of the input
                         typ isa TypeVar && continue
-                        if typ <: applied
+                        if is_union_subtype(typ, applied)
                             push!(aliases, Core.svec(GlobalRef(mod, name), env, applied, (ul, -length(env))))
                             break
                         end
@@ -1008,11 +1142,11 @@ function make_typealiases(@nospecialize(x::Type))
         for alias in aliases
             alias4 = alias[4]::Tuple{Int,Int}
             if alias4[1] < 2
-                if !(alias[3] <: applied)
+                if !is_union_subtype(alias[3], applied)
                     applied1 = Union{applied1, alias[3]}
                     push!(keep, alias)
                 end
-            elseif alias4 == prev || !(alias[3] <: applied)
+            elseif alias4 == prev || !is_union_subtype(alias[3], applied)
                 applied = applied1 = Union{applied1, alias[3]}
                 push!(keep, alias)
                 prev = alias4
@@ -1031,7 +1165,7 @@ function show_unionaliases(io::IO, x::Union)
         if isa(typ, TypeVar)
             tvar = true # sort bare TypeVars to the end
             continue
-        elseif typ <: applied
+        elseif is_union_subtype(typ, applied)
             continue
         end
         print(io, first ? "Union{" : ", ")
@@ -1040,16 +1174,14 @@ function show_unionaliases(io::IO, x::Union)
     end
     if first && !tvar && length(aliases) == 1
         alias = aliases[1]
-        env = alias[2]::SimpleVector
-        wheres = make_wheres(io, env, alias[3])
+        wheres, env = make_wheres(io, alias[2]::SimpleVector, alias[3])
         show_typealias(io, alias[1], env, wheres)
         show_wheres(io, wheres)
     else
         for alias in aliases
             print(io, first ? "Union{" : ", ")
             first = false
-            env = alias[2]::SimpleVector
-            wheres = make_wheres(io, env, alias[3])
+            wheres, env = make_wheres(io, alias[2]::SimpleVector, alias[3])
             show_typealias(io, alias[1], env, wheres)
             show_wheres(io, wheres)
         end
@@ -1068,7 +1200,8 @@ end
 
 function show(io::IO, ::MIME"text/plain", @nospecialize(x::Type))
     if !print_without_params(x)
-        if make_typealias(x, io) !== nothing || (unwrap_unionall(x) isa Union && x <: make_typealiases(x)[2])
+        body = unwrap_unionall(x)
+        if make_typealias(x, io) !== nothing || (body isa Union && is_union_subtype(body, make_typealiases(body)[2]))
             show(IOContext(io, :compact => true), x)
             if !(get(io, :compact, false)::Bool)
                 printstyled(io, " (alias for "; color = :light_black)
@@ -1111,10 +1244,11 @@ end
 # (compact) printing. In non-compact contexts (e.g. the REPL's `text/plain`
 # display) the canonical kind name `TypeEq{T}` is shown instead, so that a
 # concrete `Type{T}` renders as `Type{T} (alias for TypeEq{T})`.
-function show_typeeq(io::IO, @nospecialize(x::TypeEq))
-    print(io, get(io, :compact, true)::Bool ? "Type{" : "TypeEq{")
-    show(io, type_parameter(x))
-    print(io, "}")
+function show_typeeq(io::IO, @nospecialize(x::TypeEq), wheres::Vector{TypeVar}=TypeVar[])
+    print(io, get(io, :compact, true)::Bool ? "Type" : "TypeEq")
+    # `nothing` instead of the variable of `Type`, so that `{T}` is never left
+    # out: the kind `TypeEq` is not the same as `TypeEq{T} where T`.
+    show_typeparams(io, Core.svec(type_parameter(x)), Core.svec(nothing), wheres)
 end
 function _show_type(io::IO, @nospecialize(x::Type))
     if x isa Core.TypeEgal
@@ -1143,30 +1277,15 @@ function _show_type(io::IO, @nospecialize(x::Type))
         return
     end
 
-    x = x::UnionAll
-    wheres = TypeVar[]
+    wheres, x = unwrap_wheres(x::UnionAll)
     let io = IOContext(io)
-        while x isa UnionAll
-            var = x.var
-            if var.name === :_ || io_has_tvar_name(io, var.name, x)
-                counter = 1
-                while true
-                    newname = Symbol(var.name, counter)
-                    if !io_has_tvar_name(io, newname, x)
-                        var = TypeVar(newname, var.lb, var.ub)
-                        x = x{var}
-                        break
-                    end
-                    counter += 1
-                end
-            else
-                x = x.body
-            end
-            push!(wheres, var)
+        for var in wheres
             io = IOContext(io, :unionall_env => var)
         end
         if x isa DataType
             show_datatype(io, x, wheres)
+        elseif x isa TypeEq
+            show_typeeq(io, x, wheres)
         else
             show(io, x)
         end
@@ -1202,23 +1321,35 @@ end
 function is_global_function(tn::Core.TypeName, globname::Union{Symbol,Nothing})
     if globname !== nothing && isconcretetype(tn.wrapper) && tn !== DataType.name # ignore that typeof(DataType)===DataType, since it is valid but not useful
         globname_str = string(globname::Symbol)
-        if '#' ∉ globname_str && '@' ∉ globname_str && isdefined(tn, :module) &&
-                isdefinedglobal(tn.module, globname) && isconst(tn.module, globname) &&
-                isa(getglobal(tn.module, globname), tn.wrapper)
-            return true
+        if '#' ∉ globname_str && '@' ∉ globname_str && isdefined(tn, :module)
+            if isdefinedglobal(tn.module, globname) && isconst(tn.module, globname) &&
+                    isa(getglobal(tn.module, globname), tn.wrapper)
+                return true
+            end
+            return was_global_function(tn)
         end
     end
     return false
 end
 
-function check_world_bounded(tn::Core.TypeName)
-    bnd = ccall(:jl_get_module_binding, Ref{Core.Binding}, (Any, Any, Cint), tn.module, tn.name, true)
+# Whether `tn` is the type of a function that was bound to its global name in earlier worlds only.
+# Such a function can be shown with `show_global_name(io, tn, true)`.
+function was_global_function(tn::Core.TypeName)
+    return tn.name !== tn.singletonname && issingletontype(tn.wrapper) && isdefined(tn, :module) &&
+        check_world_bounded(tn, true) !== nothing
+end
+
+# Find the last worlds in which the type `tn`, or its instance if `globfunc`, was bound to its global
+# name. Return `nothing` if it still is in the latest world, or if it never was.
+function check_world_bounded(tn::Core.TypeName, globfunc::Bool=false)
+    name = globfunc ? tn.singletonname : tn.name
+    bnd = ccall(:jl_get_module_binding, Ref{Core.Binding}, (Any, Any, Cint), tn.module, name, true)
     isdefined(bnd, :partitions) || return nothing
     partition = @atomic bnd.partitions
     while true
         if is_defined_const_binding(binding_kind(partition))
             cval = partition_restriction(partition)
-            if isa(cval, Type) && cval <: tn.wrapper
+            if globfunc ? isa(cval, tn.wrapper) : (isa(cval, Type) && cval <: tn.wrapper)
                 max_world = @atomic partition.max_world
                 max_world == typemax(UInt) && return nothing
                 return Int(partition.min_world):Int(max_world)
@@ -1237,24 +1368,33 @@ function show_type_name(io::IO, tn::Core.TypeName)
         # intercept this case and print `UnionAll` instead.
         return print(io, "UnionAll")
     end
-    globname = tn.singletonname
-    globfunc = is_global_function(tn, globname)
-    sym = (globfunc ? globname : tn.name)::Symbol
+    globfunc = is_global_function(tn, tn.singletonname)
     globfunc && print(io, "typeof(")
+    show_global_name(io, tn, globfunc)
+    globfunc && print(io, ")")
+    nothing
+end
+
+# Print the global name of the type `tn`, or that of its instance if `globfunc`. If the name has
+# another value now, print it with `@world`, so that it can still be evaluated.
+# `@constprop :none` since the name of a type is almost always a constant for inference, which would
+# then analyze all of this once more for each new type that something shows.
+@constprop :none function show_global_name(io::IO, tn::Core.TypeName, globfunc::Bool,
+                          from::Union{Module,Nothing}=get(io, :module, Main)::Union{Module,Nothing})
+    sym = (globfunc ? tn.singletonname : tn.name)::Symbol
     quo = false
-    world = check_world_bounded(tn)
+    world = check_world_bounded(tn, globfunc)
     world !== nothing && print(io, "@world(")
     if !(get(io, :compact, false)::Bool)
         # Print module prefix unless type is visible from module passed to
         # IOContext If :module is not set, default to Main.
         # nothing can be used to force printing prefix
-        from = get(io, :module, Main)
-        if isdefined(tn, :module) && (from === nothing || !isvisible(sym, tn.module, from::Module))
+        if isdefined(tn, :module) && (from === nothing || !isvisible(sym, tn.module, from))
             show(io, tn.module)
             print(io, ".")
-            if globfunc && !is_id_start_char(first(string(sym)))
+            if isoperator(sym)
                 print(io, ':')
-                if sym in quoted_syms
+                if needs_quote_parens(sym)
                     print(io, '(')
                     quo = true
                 end
@@ -1262,9 +1402,8 @@ function show_type_name(io::IO, tn::Core.TypeName)
         end
     end
     show_sym(io, sym)
+    quo && print(io, ")")
     world !== nothing && print(io, ", ", world, ")")
-    quo      && print(io, ")")
-    globfunc && print(io, ")")
     nothing
 end
 
@@ -1353,7 +1492,7 @@ function show_datatype(io::IO, x::DataType, wheres::Vector{TypeVar}=TypeVar[])
                 if vakind === :unbound && i == n && pn === Any
                     print(io, "Vararg") # `Tuple{..., Vararg}` is stored as `Vararg{Any}`
                 else
-                    show(io, vakind === :fixed && i >= n ? pn : parameters[i])
+                    show_typeparam(io, vakind === :fixed && i >= n ? pn : parameters[i])
                 end
             end
             if headlen < fulln
@@ -1386,22 +1525,27 @@ function show_datatype(io::IO, x::DataType, wheres::Vector{TypeVar}=TypeVar[])
     show_typeparams(io, parameters, (unwrap_unionall(x.name.wrapper)::DataType).parameters, wheres)
 end
 
+# Print `sym` as the name of a `NamedTuple` field, before `=` or `::`.
+# Like `show_sym`, but escape operators too: `(& = 1,)` and `@NamedTuple{+::Int}` are not valid
+function show_namedtuple_key(io::IO, sym::Symbol)
+    if isidentifier(sym)
+        show_sym(io, sym)
+    else
+        print(io, "var\"", escape_raw_string(string(sym)), '"')
+    end
+end
+
 function show_at_namedtuple(io::IO, syms::Tuple, types::DataType)
     first = true
     for i in eachindex(syms)
         if !first
             print(io, ", ")
         end
-        sym = syms[i]::Symbol
-        if isidentifier(sym)
-            show_sym(io, sym)
-        else
-            print(io, "var\"", escape_raw_string(string(sym)), '"')
-        end
+        show_namedtuple_key(io, syms[i]::Symbol)
         typ = types.parameters[i]
         if typ !== Any
             print(io, "::")
-            show(io, typ)
+            show_typeparam(io, typ)
         end
         first = false
     end
@@ -1420,7 +1564,7 @@ show_supertypes(typ::DataType) = show_supertypes(stdout, typ)
 """
     @show exs...
 
-Prints one or more expressions, and their results, to `stdout`, and returns the last result.
+Print one or more expressions, and their results, to `stdout`, and return the last result.
 
 See also [`show`](@ref), [`@info`](@ref man-logging), [`println`](@ref).
 
@@ -1439,7 +1583,7 @@ macro show(exs...)
     blk = Expr(:block)
     for ex in exs
         push!(blk.args, :(println($(sprint(show_unquoted,ex)*" = "),
-                                  repr(begin local value = $(esc(ex)) end))))
+                                  repr(begin local value = $(Expr(:block, __source__, esc(ex))) end))))
     end
     isempty(exs) || push!(blk.args, :value)
     return blk
@@ -1513,11 +1657,14 @@ has_tight_type(p::Pair) =
     typeof(p.second) == typeof(p).parameters[2]
 
 isdelimited(io::IO, x) = true
-isdelimited(io::IO, x::Function) = !isoperator(Symbol(x))
+isdelimited(io::IO, x::Function) = !isoperator(nameof(x)) # don't print `x`, it may contain itself
 
 # !isdelimited means that the Pair is printed with "=>" (like in "1 => 2"),
 # without its explicit type (like in "Pair{Integer,Integer}(1, 2)")
 isdelimited(io::IO, p::Pair) = !(has_tight_type(p) || get(io, :typeinfo, Any) == typeof(p))
+
+# these are infix operators for the parser, although `isoperator` is false for their names
+isdelimited(io::IO, ::Union{typeof(in), typeof(isa)}) = false
 
 function gettypeinfos(io::IO, p::Pair)
     typeinfo = get(io, :typeinfo, Any)
@@ -1736,7 +1883,7 @@ const ExprNode = Union{Expr, QuoteNode, SlotNumber, LineNumberNode, SSAValue,
 # head is :$ and which is not inside a quote to fallback to the "unhandled" case:
 # this is behavior is triggered by IOContext(io, :unquote_fallback => true)
 print(        io::IO, ex::ExprNode)    = (show_unquoted(IOContext(io, :unquote_fallback => false), ex, 0, -1); nothing)
-show(         io::IO, ex::ExprNode)    = show_unquoted_quote_expr(IOContext(io, :unquote_fallback => true), ex, 0, -1)
+show(         io::IO, ex::ExprNode)    = show_unquoted_quote_expr(IOContext(io, :unquote_fallback => true), ex, 0, 0)
 show_unquoted(io::IO, ex)              = show_unquoted(io, ex, 0, 0)
 show_unquoted(io::IO, ex, indent::Int) = show_unquoted(io, ex, indent, 0)
 show_unquoted(io::IO, ex, ::Int,::Int) = show(io, ex)
@@ -1745,10 +1892,16 @@ show_unquoted(io::IO, ex, indent::Int, prec::Int, ::Int) = show_unquoted(io, ex,
 ## AST printing constants ##
 
 const indent_width = 4
-const quoted_syms = Set{Symbol}([:(:),:(::),:(:=),:(=),:(==),:(===),:(=>)])
+# Operators that need parentheses after a `:`, as in `:(==)`. Otherwise, the `:` and a `:` or `=` at
+# their start read as `::` or `:=`, and `..` and a dot after it, as in `a.:(..).(x)`, read as `...`.
+const quoted_syms = Set{Symbol}([:(:),:(::),:(:=),:(=),:(==),:(===),:(=>),:(..)])
+# Whether `sym` is one of them, or one with a suffix, as in `:(==₁)`
+needs_quote_parens(sym::Symbol) = sym in quoted_syms || (startswith(string(sym), '=') && isoperator(sym))
 const uni_syms = Set{Symbol}([:(::), :(<:), :(>:)])
-const uni_ops = Set{Symbol}([:(+), :(-), :(!), :(¬), :(~), :(<:), :(>:), :(√), :(∛), :(∜), :(∓), :(±),
+const uni_ops = Set{Symbol}([:(+), :(-), :(!), :(¬), :(~), :(√), :(∛), :(∜), :(∓), :(±),
                              :.+, :.-, :.~, :.∓, :.±])
+# operators that are not called when written in front of `(`: `<:(a...)` is `Expr(:<:, :(a...))`
+const prefix_syntax_ops = Set{Symbol}([:(<:), :(>:), :(&), :($)])
 const expr_infix_wide = Set{Symbol}([
     :(=), :(+=), :(-=), :(*=), :(/=), :(\=), :(^=), :(&=), :(|=), :(÷=), :(%=), :(>>>=), :(>>=), :(<<=),
     :(.=), :(.+=), :(.-=), :(.*=), :(./=), :(.\=), :(.^=), :(.&=), :(.|=), :(.÷=), :(.%=), :(.>>>=), :(.>>=), :(.<<=),
@@ -1830,6 +1983,25 @@ is_quoted(ex::Expr)      = is_expr(ex, :quote, 1) || is_expr(ex, :inert, 1)
 unquoted(ex::QuoteNode)  = ex.value
 unquoted(ex::Expr)       = ex.args[1]
 
+# Whether the last thing shown for `ex` is a quoted operator, as in `:<`, `a.:<`, `1 + :<` and `x:::<`.
+# What directly follows it may lex as part of the operator: `:<::T` is `:<: :T`, not `(:<)::T`.
+function ends_in_quoted_operator(@nospecialize(ex))
+    if isa(ex, GlobalRef)
+        sym = ex.name
+    elseif is_quoted(ex)
+        sym = unquoted(ex)
+    elseif is_expr(ex, :(.), 2) && is_quoted((ex::Expr).args[2])
+        sym = unquoted((ex::Expr).args[2])
+    elseif isa(ex, Expr) && !isempty(ex.args)
+        # an operator expression ends with its last operand
+        op = ex.head === :call ? ex.args[1] : ex.head
+        return isa(op, Symbol) && isoperator(op) && ends_in_quoted_operator(ex.args[end])
+    else
+        return false
+    end
+    return isa(sym, Symbol) && isoperator(sym) && !isidentifier(sym) && !needs_quote_parens(sym)
+end
+
 ## AST printing helpers ##
 
 function printstyled end
@@ -1846,17 +2018,22 @@ show_linenumber(io::IO, line, file::Nothing) = show_linenumber(io, line)
 # show a block, e g if/for/etc
 function show_block(io::IO, head, args::Vector, body, indent::Int, quote_level::Int)
     print(io, head)
-    if !isempty(args)
+    # as a condition, an assignment or a pair needs parentheses
+    prec = head in (:if, :elseif, :while) ? prec_pair : 0
+    # commas go between the bindings of `let` and `for`, but not after a line number
+    last_binding = something(findlast(x -> !isa(x, LineNumberNode), args), 0)
+    for (i, arg) in enumerate(args)
         print(io, ' ')
-        if head === :elseif
-            show_list(io, args, " ", indent, 0, quote_level)
+        if head === :for
+            show_iteration_spec(io, arg, indent + indent_width, quote_level)
         else
-            show_list(io, args, ", ", indent, 0, quote_level)
+            show_unquoted(io, arg, indent + indent_width, prec, quote_level)
         end
+        i < last_binding && !isa(arg, LineNumberNode) && print(io, ',')
     end
 
     ind = head === :module || head === :baremodule ? indent : indent + indent_width
-    exs = (is_expr(body, :block) || is_expr(body, :quote)) ? body.args : Any[body]
+    exs = is_expr(body, :block) ? body.args : Any[body]
     for ex in exs
         print(io, '\n', " "^ind)
         show_unquoted(io, ex, ind, -1, quote_level)
@@ -1865,7 +2042,11 @@ function show_block(io::IO, head, args::Vector, body, indent::Int, quote_level::
 end
 show_block(io::IO,head,    block,i::Int, quote_level::Int) = show_block(io,head, [], block,i, quote_level)
 function show_block(io::IO, head, arg, block, i::Int, quote_level::Int)
-    if is_expr(arg, :block) || is_expr(arg, :quote)
+    # A block is a list in `for i = a, j = b` and `let a = 1, b = 2`. The parser also wraps the
+    # condition of `elseif` in a block, to record its line. Any other block is code.
+    islist = is_expr(arg, :block) && (head === :for || head === :let ||
+        head === :elseif && count(x -> !isa(x, LineNumberNode), arg.args) == 1)
+    if islist
         show_block(io, head, arg.args, block, i, quote_level)
     else
         show_block(io, head, Any[arg], block, i, quote_level)
@@ -1900,6 +2081,26 @@ function show_list(io::IO, items, sep, indent::Int, prec::Int=0, quote_level::In
         first = false
     end
 end
+# show items that are separated by spaces, i.e. the row of a matrix or the arguments of a macro
+function show_spaced_list(io::IO, items, indent::Int, quote_level::Int)
+    for (i, item) in enumerate(items)
+        str = sprint(show_list, Any[item], "", indent, 0, quote_level, true; context=io)
+        parens = i > 1 && starts_with_infix(str)
+        i > 1 && print(io, ' ')
+        print(io, parens ? "($str)" : str)
+    end
+end
+# Whether `str` continues the item before it, if there is a space between them. An operator
+# that can be infix does that in `a ::T`, `a .-b` and `a in(b)`, but not in `a -b` or `a :b`.
+function starts_with_infix(str::String)
+    isempty(str) && return false
+    join(Iterators.takewhile(is_id_char, str)) in ("in", "isa", "where") && return true
+    # these start with a character that is a prefix operator by itself
+    any(op -> startswith(str, op), ("::", "!=", "++", "-->")) && return true
+    c = first(str)
+    op = Symbol(c)
+    return !(c in (':', '&', '$')) && operator_precedence(op) > 0 && !isunaryoperator(op)
+end
 # show an indented list inside the parens (op, cl)
 function show_enclosed_list(io::IO, op, items, sep, cl, indent, prec=0, quote_level=0, encl_ops=false, kw::Bool=false)
     print(io, op)
@@ -1910,7 +2111,8 @@ end
 
 function show_callee(io::IO, head, func, indent, quote_level, func_args=())
     if (isa(func, Symbol) && func !== :(:) &&
-            !(isoperator(func) && (head === :. || (func in uni_ops || func === :&) && any(a -> is_expr(a, :parameters) || is_expr(a, :kw), func_args)))) ||
+            !(isoperator(func) && (head === :. || func in prefix_syntax_ops ||
+                                   func in uni_ops && any(a -> is_expr(a, :parameters) || is_expr(a, :kw), func_args)))) ||
             (isa(func, Symbol) && !is_valid_identifier(func)) ||
             (isa(func, Expr) && (func.head === :. || func.head === :curly || func.head === :macroname)) ||
             isa(func, GlobalRef) ||
@@ -1956,6 +2158,17 @@ function show_sym(io::IO, sym::Symbol; allow_macroname=false)
     end
 end
 
+# Print `sym` as it would appear after `M.`, where operators are quoted, as in `M.:+` and `M.:(==)`
+function show_field_sym(io::IO, sym::Symbol)
+    quoted = isoperator(sym)
+    parens = quoted && needs_quote_parens(sym)
+    quoted && print(io, ':')
+    parens && print(io, '(')
+    show_sym(io, sym)
+    parens && print(io, ')')
+    nothing
+end
+
 ## AST printing ##
 
 function show_unquoted(io::IO, val::SSAValue, ::Int, ::Int)
@@ -1973,7 +2186,13 @@ function show_unquoted(io::IO, val::SSAValue, ::Int, ::Int)
         end
     end
 end
-show_unquoted(io::IO, sym::Symbol, ::Int, ::Int)        = show_sym(io, sym, allow_macroname=false)
+function show_unquoted(io::IO, sym::Symbol, ::Int, prec::Int)
+    # `:` as a statement (prec == -1) needs parentheses, because no whitespace may follow it
+    parens = sym === :(:) && prec < 0
+    parens && print(io, '(')
+    show_sym(io, sym, allow_macroname=false)
+    parens && print(io, ')')
+end
 show_unquoted(io::IO, ex::LineNumberNode, ::Int, ::Int) = show_linenumber(io, ex.line, ex.file)
 show_unquoted(io::IO, ex::GotoNode, ::Int, ::Int)       = print(io, "goto %", ex.label)
 show_unquoted(io::IO, ex::GlobalRef, ::Int, ::Int)      = show_globalref(io, ex)
@@ -1984,7 +2203,7 @@ function show_globalref(io::IO, ex::GlobalRef; allow_macroname=false)
     print(io, ex.mod)
     print(io, '.')
     quoted = !isidentifier(ex.name) && !startswith(string(ex.name), "@")
-    parens = quoted && (!isoperator(ex.name) || (ex.name in quoted_syms))
+    parens = quoted && (!isoperator(ex.name) || needs_quote_parens(ex.name))
     quoted && print(io, ':')
     parens && print(io, '(')
     show_sym(io, ex.name, allow_macroname=allow_macroname)
@@ -2010,16 +2229,40 @@ function show_unquoted(io::IO, ex::QuoteNode, indent::Int, _prec::Int)
         # QuoteNode does not allows for interpolation, so if ex.value is an
         # Expr it should be shown with quote_level equal to zero.
         # Calling show(io, ex.value) like this implicitly enforce that.
-        show(io, ex.value)
+        show_quoted_value(io, ex.value)
         print(io, "))")
     end
 end
 
+# Show an argument of the calls in `$(QuoteNode(x))` and `$(Expr(head, x...))`, which has to
+# evaluate to `x`. `show` prints a LineNumberNode as a comment, so call its constructor.
+show_interpolated_arg(io::IO, @nospecialize(x)) = show(io, x)
+# (`inferencebarrier`, since packages with `show` methods for their types would otherwise invalidate
+# the code that prints an `Expr`)
+show_interpolated_arg(io::IO, x::LineNumberNode) = inferencebarrier(show_default)(io, x)
+
+# Show the argument of the call in `$(QuoteNode(x))`, `$(Expr(:quote, x))` or `$(Expr(:inert, x))`.
+# `show` prints these IR nodes as the code that they stand for, for example `:(Base.sin)`, which
+# evaluates to something else. A quoted node is a value, so call its constructor.
+show_quoted_value(io::IO, @nospecialize(x)) = show_interpolated_arg(io, x)
+function show_quoted_value(io::IO, @nospecialize(x::Union{GlobalRef, SlotNumber, SSAValue,
+                                                         GotoNode, GotoIfNot, ReturnNode, UpsilonNode}))
+    inferencebarrier(show)(io, typeof(x)) # as above
+    print(io, '(')
+    for i in 1:(x isa GlobalRef ? 2 : nfields(x)) # without the binding of the GlobalRef
+        isdefined(x, i) || break # e.g. `ReturnNode()`
+        i > 1 && print(io, ", ")
+        show_quoted_value(io, getfield(x, i))
+    end
+    print(io, ')')
+end
+
 function show_quoted_sym(io::IO, sym::Symbol)
-    if sym in quoted_syms
+    if needs_quote_parens(sym) && is_normalized_name(string(sym))
         print(io, ":(", sym, ")")
     else
-        if isidentifier(sym) || (_isoperator(sym) && sym !== Symbol("'"))
+        if isidentifier(sym) ||
+                (_isoperator(sym) && sym !== Symbol("'") && is_normalized_name(string(sym)))
             print(io, ":", sym)
         else
             print(io, "Symbol(", repr(String(sym)), ")")
@@ -2043,6 +2286,10 @@ function show_unquoted_quote_expr(io::IO, @nospecialize(value), indent::Int, quo
     end
 end
 
+# An operator as the body gets parentheses, because `[: for i = x]` does not parse.
+show_generator_body(io, ex, indent, quote_level) =
+    show_list(io, Any[ex], "", indent - indent_width, 0, quote_level, true)
+
 function show_generator(io, ex::Expr, indent, quote_level)
     if ex.head === :flatten
         fg::Expr = ex
@@ -2052,15 +2299,37 @@ function show_generator(io, ex::Expr, indent, quote_level)
             fg = (fg.args[1]::Expr).args[1]::Expr
         end
         push!(ranges, fg.args[2:end])
-        show_unquoted(io, fg.args[1], indent, 0, quote_level)
+        show_generator_body(io, fg.args[1], indent, quote_level)
         for r in ranges
             print(io, " for ")
-            show_list(io, r, ", ", indent, 0, quote_level)
+            show_iteration_specs(io, r, indent, quote_level)
         end
     else
-        show_unquoted(io, ex.args[1], indent, 0, quote_level)
+        show_generator_body(io, ex.args[1], indent, quote_level)
         print(io, " for ")
-        show_list(io, ex.args[2:end], ", ", indent, 0, quote_level)
+        show_iteration_specs(io, ex.args[2:end], indent, quote_level)
+    end
+end
+
+# Show the `i = itr, outer j = itr` of a `for` loop or generator. `outer` is syntax only there. Unlike
+# in an assignment, only operators that bind tighter than a comparison can be used in `itr` without
+# parentheses.
+function show_iteration_specs(io::IO, specs::Vector, indent::Int, quote_level::Int)
+    for (i, spec) in enumerate(specs)
+        i > 1 && print(io, ", ")
+        show_iteration_spec(io, spec, indent + indent_width, quote_level)
+    end
+end
+function show_iteration_spec(io::IO, @nospecialize(spec), indent::Int, quote_level::Int)
+    if is_expr(spec, :(=), 2) && is_expr((spec::Expr).args[1], :outer, 1)
+        var, itr = (spec::Expr).args
+        print(io, "outer ")
+        spec = Expr(:(=), (var::Expr).args[1], itr)
+    end
+    if is_expr(spec, :(=), 2)
+        show_list(io, (spec::Expr).args, " = ", indent, prec_comparison, quote_level, true)
+    else
+        show_unquoted(io, spec, indent, 0, quote_level)
     end
 end
 
@@ -2129,9 +2398,19 @@ function show_unquoted_expr_fallback(io::IO, ex::Expr)
     show(io, ex.head)
     for arg in ex.args
         print(io, ", ")
-        show(io, arg)
+        is_quoted(ex) ? show_quoted_value(io, arg) : show_interpolated_arg(io, arg)
     end
     print(io, "))")
+end
+
+# Whether the quote `ex`, if shown as `:(...)` inside of the quote that `show` prints, would
+# contain a fallback `$(Expr(...))`, which the inner quote keeps instead of evaluating it.
+function nested_quote_has_fallback(io::IO, @nospecialize(ex))
+    is_expr(ex, :quote) && get(io, :unquote_fallback, true)::Bool || return false
+    value = unquoted(ex)
+    # the `$` of `:($x)` ends the inner quote, so a fallback in `x` is evaluated
+    isa(value, Union{Expr, QuoteNode}) && !is_expr(value, :$, 1) || return false
+    return occursin('$', sprint(show_unquoted, value, 0, 0, 1; context=io))
 end
 
 # TODO: implement interpolated strings
@@ -2143,27 +2422,45 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
         # standalone .op
         if nargs == 1 && args[1] isa Symbol && isoperator(args[1]::Symbol)
             print(io, "(.", args[1], ")")
-        elseif nargs == 2 && is_quoted(args[2])
+        elseif nargs == 2 && is_quoted(args[2]) && !nested_quote_has_fallback(io, args[2])
             item = args[1]
             # field
             field = unquoted(args[2])
-            parens = !is_quoted(item) && !(item isa Symbol && isidentifier(item)) && !is_expr(item, :(.))
+            parens = (!is_quoted(item) && !(item isa Symbol && isidentifier(item)) && !is_expr(item, :(.))) ||
+                ends_in_quoted_operator(item)
             parens && print(io, '(')
             show_unquoted(io, item, indent, 0, quote_level)
             parens && print(io, ')')
             # .
             print(io, '.')
             # item
-            if isa(field, Symbol)
-                parens = field in quoted_syms
-                quoted = parens || isoperator(field)
+            fallback = get(io, :unquote_fallback, true)::Bool
+            if !is_expr(args[2], :quote) &&
+                    (fallback ? isa(field, Union{Expr, QuoteNode}) : is_expr(field, :$, 1))
+                # `a.:(x)` has a :quote, but `a.$x` has a QuoteNode: of `$x` as parsed, and
+                # of the value of `x` once the quote around it is evaluated
+                x = fallback ? field : (field::Expr).args[1]
+                parens = fallback || !(isa(x, Symbol) && isidentifier(x))
+                print(io, '$')
+                parens && print(io, '(')
+                if fallback
+                    show_unquoted_quote_expr(io, x, indent, 0)
+                else
+                    show_unquoted(io, x, indent, 0, quote_level)
+                end
+                parens && print(io, ')')
             else
-                parens = quoted = true
+                if isa(field, Symbol)
+                    parens = needs_quote_parens(field)
+                    quoted = parens || isoperator(field)
+                else
+                    parens = quoted = true
+                end
+                quoted && print(io, ':')
+                parens && print(io, '(')
+                show_unquoted(io, field, indent, 0, quote_level+1)
+                parens && print(io, ')')
             end
-            quoted && print(io, ':')
-            parens && print(io, '(')
-            show_unquoted(io, field, indent, 0, quote_level)
-            parens && print(io, ')')
         else
             unhandled = true
         end
@@ -2171,15 +2468,21 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
     # infix (i.e. "x <: y" or "x = y")
     elseif (head in expr_infix_any && nargs==2)
         func_prec = operator_precedence(head)
-        head_ = head in expr_infix_wide ? " $head " : head
+        head_ = head in expr_infix_wide || ends_in_quoted_operator(args[1]) ? " $head " : head
         if head == :-> && is_expr(args[1], :...)
             args = Any[Expr(:tuple, args[1]), args[2]]
         end
-        if func_prec <= prec
-            show_enclosed_list(io, '(', args, head_, ')', indent, func_prec, quote_level, true)
+        parens = func_prec <= prec
+        parens && print(io, '(')
+        if head === :->
+            # `->` binds tightly on the left and loosely on the right
+            show_list(io, args[1:1], "", indent, prec_decl - 1, quote_level, true)
+            print(io, head_)
+            show_list(io, args[2:2], "", indent, func_prec, quote_level, true)
         else
             show_list(io, args, head_, indent, func_prec, quote_level, true)
         end
+        parens && print(io, ')')
 
     elseif head === :tuple
         print(io, "(")
@@ -2198,22 +2501,15 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
         end
         print(io, ")")
 
-    # list-like forms, e.g. "[1, 2, 3]"
-    elseif haskey(expr_parens, head) ||                          # :vcat etc.
-        head === :typed_vcat || head === :typed_hcat || head === :typed_ncat
+    # list-like forms with a type, e.g. "T[1 2; 3 4]"
+    elseif head === :typed_vcat || head === :typed_hcat || head === :typed_ncat
         # print the type and defer to the untyped case
-        if head === :typed_vcat || head === :typed_hcat || head === :typed_ncat
-            show_callee(io, head, args[1], indent, quote_level)
-            if head === :typed_vcat
-                head = :vcat
-            elseif head === :typed_hcat
-                head = :hcat
-            else
-                head = :ncat
-            end
-            args = args[2:end]
-            nargs = nargs - 1
-        end
+        show_callee(io, head, args[1], indent, quote_level)
+        untyped = head === :typed_vcat ? :vcat : head === :typed_hcat ? :hcat : :ncat
+        show_unquoted(IOContext(io, beginsym=>true), Expr(untyped, args[2:end]...), indent, prec, quote_level)
+
+    # list-like forms, e.g. "[1, 2, 3]"
+    elseif haskey(expr_parens, head)                             # :vcat etc.
         op, cl = expr_parens[head]
         if head === :vcat || head === :bracescat
             sep = "; "
@@ -2227,7 +2523,11 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
             sep = ", "
         end
         head !== :row && head !== :nrow && print(io, op)
-        show_list(io, args, sep, indent, 0, quote_level)
+        if head === :hcat || head === :row
+            show_spaced_list(io, args, indent, quote_level)
+        else
+            show_list(io, args, sep, indent, 0, quote_level)
+        end
         if nargs <= 1 && (head === :vcat || head === :ncat)
             print(io, sep[1:end-1])
         end
@@ -2240,7 +2540,8 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
         ispostfixoperator(args[1]::Symbol) && args[1]::Symbol !== Symbol("'")
     )
         op, arg1 = head === Symbol("'") ? (head, args[1]) : (args[1], args[2])
-        if isa(arg1, Expr) || (isa(arg1, Symbol) && isoperator(arg1::Symbol)) || (isa(arg1, Real) && signbit(arg1))
+        if isa(arg1, Expr) || (isa(arg1, Symbol) && isoperator(arg1::Symbol)) || (isa(arg1, Real) && signbit(arg1)) ||
+                ends_in_quoted_operator(arg1)
             show_enclosed_list(io, '(', Any[arg1], ", ", ')', indent, 0)
         else
             show_unquoted(io, arg1, indent, 0, quote_level)
@@ -2292,12 +2593,17 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
             if (na == 2 || (na > 2 && func in (:+, :++, :*)) || (na == 3 && func === :(:))) &&
                     all(a -> !isa(a, Expr) || a.head !== :..., func_args)
                 if func === :(:)
-                    # `:` and an operand printed with a leading `:` would lex as `::`
+                    # `:` and an operand printed with a leading `:` would lex as `::`,
+                    # and an operator printed before the `:` could lex as one with it (`<:`)
                     parts = String[]
                     for a in func_args
                         push!(parts, sprint(show_list, Any[a], "", indent, func_prec, quote_level, true; context=io))
                     end
-                    sep = any(startswith(':'), @view parts[2:end]) ? " : " : ":"
+                    # (Without `@view`: `any` for a `SubArray` of unknown type makes it slower to load
+                    # packages that add methods to `any`.)
+                    spaced = any(i -> startswith(parts[i], ':'), 2:na) ||
+                        any(i -> ends_in_quoted_operator(func_args[i]), 1:na-1)
+                    sep = spaced ? " : " : ":"
                     func_prec <= prec && print(io, '(')
                     join(io, parts, sep)
                     func_prec <= prec && print(io, ')')
@@ -2335,7 +2641,7 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
     elseif head === :typed_comprehension && nargs == 2
         show_callee(io, head, args[1], indent, quote_level)
         print(io, '[')
-        show_generator(io, args[2], indent, quote_level)
+        show_generator(IOContext(io, beginsym=>true), args[2], indent, quote_level)
         print(io, ']')
 
     elseif head === :comprehension && nargs == 1
@@ -2348,10 +2654,13 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
         show_generator(io, ex, indent, quote_level)
         print(io, ')')
 
-    elseif head === :filter && nargs == 2
-        show_unquoted(io, args[2], indent, 0, quote_level)
+    elseif head === :filter && nargs >= 2
+        for i = 2:nargs
+            i > 2 && print(io, ", ")
+            show_iteration_spec(io, args[i], indent, quote_level)
+        end
         print(io, " if ")
-        show_unquoted(io, args[1], indent, 0, quote_level)
+        show_unquoted(io, args[1], indent, prec_pair, quote_level)
 
     # comparison (i.e. "x < y < z")
     elseif head === :comparison && nargs >= 3 && (nargs&1==1)
@@ -2440,8 +2749,12 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
 
     # type annotation (i.e. "::Int")
     elseif head in uni_syms && nargs == 1
+        # `::T where S` is `::(T where S)`, and `<:T->x` is `<:(T->x)`
+        parens = (head === :(::) ? prec_decl : prec_power) <= prec
+        parens && print(io, '(')
         print(io, head)
         show_list(io, args, "", indent, prec_decl, quote_level)
+        parens && print(io, ')')
 
     # var-arg declaration or expansion
     # (i.e. "function f(L...) end" or "f(B...)")
@@ -2449,7 +2762,11 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
         dotsprec = operator_precedence(:(:)) - 1
         parens = dotsprec <= prec
         parens && print(io, "(")
-        show_unquoted(io, args[1], indent, dotsprec, quote_level)
+        if ends_in_quoted_operator(args[1])
+            show_enclosed_list(io, '(', args, "", ')', indent, 0, quote_level)
+        else
+            show_unquoted(io, args[1], indent, dotsprec, quote_level)
+        end
         print(io, "...")
         parens && print(io, ")")
 
@@ -2459,7 +2776,8 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
     elseif (nargs == 1 && head in (:return, :const)) ||
                           head in (:local,  :global)
         print(io, head, ' ')
-        show_list(io, args, ", ", indent, 0, quote_level)
+        # like a statement, the `:` in `return (:)` needs parentheses
+        show_list(io, args, ", ", indent, 0, quote_level, head === :return)
 
     elseif head in (:export, :public)
         print(io, head, ' ')
@@ -2501,10 +2819,9 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
             if prec >= 0
                 show_call(io, :call, mname, args[3:end], indent, quote_level, false)
             else
-                show_args = Vector{Any}(undef, nargs - 1)
-                show_args[1] = mname
-                show_args[2:end] = args[3:end]
-                show_list(io, show_args, ' ', indent, 0, quote_level)
+                show_unquoted(io, mname, indent, 0, quote_level)
+                nargs > 2 && print(io, ' ')
+                show_spaced_list(io, args[3:end], indent, quote_level)
             end
         end
 
@@ -2582,15 +2899,14 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
         show_unquoted_quote_expr(IOContext(io, beginsym=>false), args[1]::Symbol, indent, quote_level+1)
     elseif head === :quote && !(get(io, :unquote_fallback, true)::Bool)
         if nargs == 1 && is_expr(args[1], :block)
-            show_block(IOContext(io, beginsym=>false), "quote", Expr(:quote, (args[1]::Expr).args...), indent,
-                       quote_level+1)
+            show_block(IOContext(io, beginsym=>false), "quote", args[1], indent, quote_level+1)
             print(io, "end")
         elseif nargs == 1
             print(io, ":(")
             show_unquoted(IOContext(io, beginsym=>false), args[1], indent+2, 0, quote_level+1)
             print(io, ")")
         else
-            show_block(IOContext(io, beginsym=>false), "quote", ex, indent, quote_level+1)
+            show_block(IOContext(io, beginsym=>false), "quote", Expr(:block, args...), indent, quote_level+1)
             print(io, "end")
         end
 
@@ -2627,7 +2943,7 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
         if head === :$
             quote_level -= 1
         end
-        if head === :$ && get(io, :unquote_fallback, true)
+        if head === :$ && quote_level < 0 && get(io, :unquote_fallback, true)
             unhandled = true
         else
             print(io, head)
@@ -2646,7 +2962,8 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
         show_unquoted(io, args[1], indent, operator_precedence(:(::)), quote_level)
         print(io, " where ")
         if nargs == 2
-            show_unquoted(io, args[2], indent, 1, quote_level)
+            # without braces, this is parsed as a comparison
+            show_unquoted(io, args[2], indent, prec_control_flow, quote_level)
         else
             print(io, "{")
             show_list(io, args[2:end], ", ", indent, 0, quote_level)
@@ -2705,6 +3022,22 @@ function demangle_function_name(name::AbstractString)
     return name
 end
 
+# Move the `where`s of a called type to the end of its signature: return
+# `Tuple{Type{Foo{T}}, Any} where T` for the equal `Tuple{Type{Foo{T}} where T, Any}`, which is
+# the signature of a default constructor, so that it is shown as `Foo{T}(::Any) where T`.
+# Any other signature is returned as is. That includes one with `where`s of its own, whose
+# names could be the same.
+function move_constructor_wheres(@nospecialize(sig))
+    if isa(sig, DataType) && !isempty(sig.parameters)
+        ft = sig.parameters[1]
+        uwft = unwrap_unionall(ft)
+        if isa(ft, UnionAll) && isType(uwft) && !isa(type_parameter(uwft), TypeVar)
+            return rewrap_unionall(Tuple{uwft, sig.parameters[2:end]...}, ft)
+        end
+    end
+    return sig
+end
+
 # show the called object in a signature, given its type `ft`
 # `io` should contain the UnionAll env of the signature
 function show_signature_function(io::IO, @nospecialize(ft), demangle=false, fargname="", html=false, qualified=false)
@@ -2715,16 +3048,19 @@ function show_signature_function(io::IO, @nospecialize(ft), demangle=false, farg
             print_within_stacktrace(io, uwmod, '.', bold=true)
         end
         s = sprint(show_sym, (demangle ? demangle_function_name : identity)(uw.name.singletonname), context=io)
-        print_within_stacktrace(io, s, bold=true)
+        print_within_stacktrace(io, html ? htmlescape(s) : s, bold=true)
+    elseif ft <: Function && isa(uw, DataType) && was_global_function(uw.name)
+        s = sprint(show_global_name, uw.name, true, context=io)
+        print_within_stacktrace(io, html ? htmlescape(s) : s, bold=true)
     elseif isType(ft) && (f = type_parameter(ft); !isa(f, TypeVar))
         uwf = unwrap_unionall(f)
         parens = isa(f, UnionAll) && !(isa(uwf, DataType) && f === uwf.name.wrapper)
         parens && print(io, "(")
-        print_within_stacktrace(io, f, bold=true)
+        print_within_stacktrace(io, html ? htmlescape(sprint(print, f, context=io)) : f, bold=true)
         parens && print(io, ")")
     else
         if html
-            print(io, "($fargname::<b>", ft, "</b>)")
+            print(io, "(", htmlescape(fargname), "::<b>", htmlescape(sprint(print, ft, context=io)), "</b>)")
         else
             print_within_stacktrace(io, "($fargname::", ft, ")", bold=true)
         end
@@ -2744,18 +3080,17 @@ function show_tuple_as_call(out::IO, name::Symbol, sig::Type;
                             demangle=false, kwargs=nothing, argnames=nothing,
                             qualified=false, hasfirst=true)
     # print a method signature tuple for a lambda definition
+    hasfirst && (sig = move_constructor_wheres(sig))
     if sig === Tuple
         print(out, demangle ? demangle_function_name(name) : name, "(...)")
         return
     end
-    tv = Any[]
+    tv, sig = unwrap_wheres(sig)
     buf = IOBuffer()
     io = IOContext(buf, out)
     env_io = io
-    while isa(sig, UnionAll)
-        push!(tv, sig.var)
-        env_io = IOContext(env_io, :unionall_env => sig.var)
-        sig = sig.body
+    for var in tv
+        env_io = IOContext(env_io, :unionall_env => var)
     end
     n = 1
     sig = (sig::DataType).parameters
@@ -2799,11 +3134,14 @@ function show_tuple_as_call(out::IO, name::Symbol, sig::Type;
     nothing
 end
 
+# If `:stacktrace_types_limited` is set in `out`, abbreviate the types in the signature `str` when
+# it is longer than `:type_limit_size`, which is `(lines, characters)`, whichever is more
 function type_limited_string_from_context(out::IO, str::String)
     typelimitflag = get(out, :stacktrace_types_limited, nothing)
     if typelimitflag isa RefValue{Bool}
         sz = get(out, :displaysize, Base.displaysize_(out))::Tuple{Int, Int}
-        str_lim = type_depth_limit(str, max(sz[2], 120))
+        lines, chars = get(out, :type_limit_size, (1, 120))::Tuple{Int, Int}
+        str_lim = type_depth_limit(str, max(lines * sz[2], chars))
         if sizeof(str_lim) < sizeof(str)
             typelimitflag[] = true
         end
@@ -2979,7 +3317,7 @@ function show(io::IO, vm::Core.TypeofVararg)
     print(io, "Vararg")
     if isdefined(vm, :T)
         print(io, "{")
-        show(io, vm.T)
+        show_typeparam(io, vm.T)
         if isdefined(vm, :N)
             print(io, ", ")
             show(io, vm.N)
@@ -2998,10 +3336,12 @@ function show(io::IO, src::CodeInfo; debuginfo::Symbol=:source)
         lambda_io = IOContext(lambda_io, :SOURCE_SLOTNAMES => sourceinfo_slotnames(src))
     end
     println(io)
+    # nearly every call in un-optimized code is dynamic, so labeling them would only be noise
+    label_dynamic_calls = IRShow.is_optimized(src)
     # TODO: static parameter values?
     # only accepts :source or :none, we can't have a fallback for default since
     # that would break code_typed(, debuginfo=:source) iff IRShow.default_debuginfo[] = :none
-    IRShow.show_ir(lambda_io, src, IRShow.IRShowConfig(IRShow.__debuginfo[debuginfo](src)))
+    IRShow.show_ir(lambda_io, src, IRShow.IRShowConfig(IRShow.__debuginfo[debuginfo](src); label_dynamic_calls))
     print(io, ")")
 end
 
@@ -3244,10 +3584,17 @@ function dump(arg; maxdepth=DUMP_DEFAULT_MAXDEPTH)
 end
 
 nocolor(io::IO) = IOContext(io, :color => false)
-alignment_from_show(io::IO, x::Any) =
-    textwidth(sprint(show, x, context=nocolor(io), sizehint=0))
-alignment_from_show(io::IO, x::AbstractString) =
-    textwidth(sprint(show, MIME"text/plain"(), x, context=nocolor(io), sizehint=0))
+alignment_from_show(io::IO, x::Any) = textwidth(alignment_text(io, x))
+
+# The text to measure for the alignment of `x`: the output of 2-arg show, or in the display of a
+# matrix (with the `io` of `_print_matrix`) what is printed for an element `x`.
+function alignment_text(io::IO, @nospecialize(x))
+    element = get(io, :matrix_element, nothing)::Union{Nothing,Pair{Any,String}}
+    element !== nothing && element.first === x && return element.second
+    io = nocolor(io)
+    haskey(io, :multiline_elements) && return matrix_element_text(io, x)
+    return sprint(show, x, context=io, sizehint=0)
+end
 
 """
 `alignment(io, X)` returns a tuple (left,right) showing how many characters are
@@ -3269,19 +3616,19 @@ alignment(io::IO, x::Any) = (0, alignment_from_show(io, x))
 alignment(io::IO, x::Number) = (alignment_from_show(io, x), 0)
 alignment(io::IO, x::Integer) = (alignment_from_show(io, x), 0)
 function alignment(io::IO, x::Real)
-    s = sprint(show, x, context=nocolor(io), sizehint=0)
+    s = alignment_text(io, x)
     m = match(r"^(.*?)((?:(?:[\.eE]|(?<=\d)[fF]).*)?)$", s)
     m === nothing ? (textwidth(s), 0) :
                     (textwidth(m.captures[1]), textwidth(m.captures[2]))
 end
 function alignment(io::IO, x::Complex)
-    s = sprint(show, x, context=nocolor(io), sizehint=0)
+    s = alignment_text(io, x)
     m = match(r"^(.*[^ef][\+\-])(.*)$", s)
     m === nothing ? (textwidth(s), 0) :
                     (textwidth(m.captures[1]), textwidth(m.captures[2]))
 end
 function alignment(io::IO, x::Rational)
-    s = sprint(show, x, context=nocolor(io), sizehint=0)
+    s = alignment_text(io, x)
     m = match(r"^(.*?/)(/.*)$", s)
     m === nothing ? (textwidth(s), 0) :
                     (textwidth(m.captures[1]), textwidth(m.captures[2]))
@@ -3291,13 +3638,16 @@ function alignment(io::IO, x::Pair)
     fullwidth = alignment_from_show(io, x)
     if !isdelimited(io, x) # i.e. use "=>" for display
         ctx = IOContext(io, :typeinfo => gettypeinfos(io, x)[1])
-        left = alignment_from_show(ctx, x.first)
-        left += 2 * !isdelimited(ctx, x.first) # for parens around p.first
-        left += !(get(io, :compact, false)::Bool) # spaces are added around "=>"
-        (left+1, fullwidth-left-1) # +1 for the "=" part of "=>"
-    else
-        (0, fullwidth) # as for x::Any
+        s = sprint(show, x.first, context=nocolor(ctx), sizehint=0) # as in show(io, x)
+        # The padding goes before the first line, so it can't align a "=>" on a later line
+        if !occursin('\n', s)
+            left = textwidth(s)
+            left += 2 * !isdelimited(ctx, x.first) # for parens around p.first
+            left += !(get(io, :compact, false)::Bool) # spaces are added around "=>"
+            return (left+1, fullwidth-left-1) # +1 for the "=" part of "=>"
+        end
     end
+    return (0, fullwidth) # as for x::Any
 end
 
 const undef_ref_str = "#undef"

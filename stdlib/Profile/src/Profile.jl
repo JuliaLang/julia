@@ -124,6 +124,9 @@ stored per thread. Each instruction pointer corresponds to a single line of code
 list of instruction pointers. Note that 6 spaces for instruction pointers per backtrace are used to store metadata and two
 NULL end markers. Current settings can be obtained by calling this function with no arguments, and each can be set independently
 using keywords or in the order `(n, delay)`.
+
+The time between two backtraces is chosen at random between `0.5delay` and `1.5delay`, so that `delay` is its average.
+This way, code that does the same thing at regular intervals is not always caught at the same point.
 """
 function init(; n::Union{Nothing,Integer} = nothing, delay::Union{Nothing,Real} = nothing, limitwarn::Bool = true)
     n_cur = ccall(:jl_profile_maxlen_data, Csize_t, ())
@@ -226,7 +229,7 @@ const META_OFFSET_THREADID = 5
     print([io::IO = stdout,] [data::Vector = fetch()], [lidict::Union{LineInfoDict, LineInfoFlatDict} = getdict(data)]; kwargs...)
     print(path::String, [cols::Int = 1000], [data::Vector = fetch()], [lidict::Union{LineInfoDict, LineInfoFlatDict} = getdict(data)]; kwargs...)
 
-Prints profiling results to `io` (by default, `stdout`). If you do not
+Print profiling results to `io` (by default, `stdout`). If you do not
 supply a `data` vector, the internal buffer of accumulated backtraces
 will be used. Paths are clickable links in supported terminals and
 specialized for [`JULIA_EDITOR`](@ref) with line numbers, or just file
@@ -391,7 +394,7 @@ end
 """
     print([io::IO = stdout,] data::Vector, lidict::LineInfoDict; kwargs...)
 
-Prints profiling results to `io`. This variant is used to examine results exported by a
+Print profiling results to `io`. This variant is used to examine results exported by a
 previous call to [`retrieve`](@ref). Supply the vector `data` of backtraces and
 a dictionary `lidict` of line information.
 
@@ -519,7 +522,7 @@ end
 """
     retrieve(; kwargs...) -> data, lidict
 
-"Exports" profiling results in a portable format, returning the set of all backtraces
+"Export" profiling results in a portable format, returning the set of all backtraces
 (`data`) and a dictionary that maps the (session-specific) instruction pointers in `data` to
 `LineInfo` values that store the file name, function name, and line number. This function
 allows you to save profiling results for future analysis.
@@ -568,7 +571,7 @@ end
 """
     flatten(btdata::Vector, lidict::LineInfoDict) -> (newdata::Vector{UInt64}, newdict::LineInfoFlatDict)
 
-Produces "flattened" backtrace data. Individual instruction pointers
+Produce "flattened" backtrace data. Individual instruction pointers
 sometimes correspond to a multi-frame backtrace due to inlining; in
 such cases, this function inserts fake instruction pointers for the
 inlined calls, and returns a dictionary that is a 1-to-1 mapping
@@ -612,6 +615,8 @@ const SRC_DIR = normpath(Base.SOURCEDIR, "src")
 
 # Take a file-system path and try to form a concise representation of it
 # based on the package ecosystem
+# This only looks for a nicer way to print the path, so a file that cannot be accessed is
+# treated like one that does not exist, instead of throwing an error
 # filenamecache is a dict of spath -> (fullpath or "" if !isfile, modulename, shortpath)
 function short_path(spath::Symbol, filenamecache::Dict{Symbol, Tuple{String,String,String}})
     return get!(filenamecache, spath) do
@@ -619,19 +624,14 @@ function short_path(spath::Symbol, filenamecache::Dict{Symbol, Tuple{String,Stri
         path_norm = normpath(path)
         possible_base_path = normpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "base", path)
         lib_dir = abspath(Sys.BINDIR, Base.LIBDIR)
-        compiler_dir = normpath(Base.DATAROOT, "julia", "Compiler/")
         if startswith(path_norm, SRC_DIR)
             remainder = only(split(path_norm, SRC_DIR, keepempty=false))
-            return (isfile(path_norm) ? path_norm : ""), "@juliasrc", remainder
+            return (Base.isaccessiblefile(path_norm) ? path_norm : ""), "@juliasrc", remainder
         elseif startswith(path_norm, lib_dir)
             remainder = only(split(path_norm, lib_dir, keepempty=false))
-            return (isfile(path_norm) ? path_norm : ""), "@julialib", remainder
-        elseif startswith(path_norm, compiler_dir)
-            remainder = split(path_norm, compiler_dir, keepempty=false)[end]
-            possible_compiler_path = normpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "Compiler", remainder)
-            return (isfile(possible_compiler_path) ? possible_compiler_path : ""), "@Compiler", remainder
+            return (Base.isaccessiblefile(path_norm) ? path_norm : ""), "@julialib", remainder
         elseif isabspath(path)
-            if ispath(path)
+            if Base.isaccessiblepath(path)
                 # try to replace the file-system prefix with a short "@Module" one,
                 # assuming that profile came from the current machine
                 # (or at least has the same file-system layout)
@@ -643,17 +643,24 @@ function short_path(spath::Symbol, filenamecache::Dict{Symbol, Tuple{String,Stri
                     for proj in Base.project_names
                         project_file = joinpath(root, proj)
                         if Base.isfile_casesensitive(project_file)
-                            pkgid = Base.project_file_name_uuid(project_file, "")
-                            isempty(pkgid.name) && return path, "", path # bad Project file
+                            pkgname = try
+                                Base.project_file_name_uuid(project_file, "").name
+                            catch err
+                                # a syntax error, a malformed uuid, or an entry of the wrong type,
+                                # or the file can't be read
+                                err isa Union{Base.TOML.ParserError, ArgumentError, TypeError, Base.IOError, SystemError} || rethrow()
+                                ""
+                            end
+                            isempty(pkgname) && return path, "", path # bad or unreadable Project file
                             # return the joined the module name prefix and path suffix
                             _short_path = path[nextind(path, sizeof(root)):end]
-                            return path, string("@", pkgid.name), _short_path
+                            return path, string("@", pkgname), _short_path
                         end
                     end
                 end
             end
             return path, "", path
-        elseif isfile(possible_base_path)
+        elseif Base.isaccessiblefile(possible_base_path)
             # do the same mechanic for Base (or Core/Compiler) files as above,
             # but they start from a relative path
             return possible_base_path, "@Base", path_norm
@@ -711,7 +718,7 @@ callers(func::Function; kwargs...) = callers(string(func), retrieve()...; kwargs
 """
     clear_malloc_data()
 
-Clears any stored memory allocation data when running julia with `--track-allocation`.
+Clear any stored memory allocation data when running julia with `--track-allocation`.
 Execute the command(s) you want to test (to force JIT-compilation), then call
 [`clear_malloc_data`](@ref). Then execute your command(s) again, quit
 Julia, and examine the resulting `*.mem` files.

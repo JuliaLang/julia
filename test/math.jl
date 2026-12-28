@@ -819,6 +819,27 @@ end
     end
 end
 
+# issue #14914
+@testset "sinc/cosc with a large imaginary part" begin
+    xs = (0, 0.25, 0.5, 0.8, 1, 1.5, 2, 1000, 12345.5)
+    @testset "$f(::Complex{$T})" for f in (sinc, cosc), T in (Float32, Float64)
+        # sinpi and cospi overflow for most of these, but sinc and cosc don't
+        for y in (T === Float32 ? (27.5, 28.25, 28.75, 29.25) : (223.5, 225.75, 226.25, 226.75)),
+            x in xs, sx in (1, -1), sy in (1, -1)
+
+            z = Complex{T}(sx*x, sy*y)
+            @test isfinite(f(z))
+            @test f(z) ≈ Complex{T}(f(big(z))) rtol=1000*eps(T)
+        end
+    end
+    @testset "$f(::Complex{$T}) is infinite" for f in (sinc, cosc), T in (Float16, Float32, Float64, BigFloat)
+        for y in (1000, Inf), x in xs, sx in (1, -1), sy in (1, -1)
+            z = Complex{T}(sx*x, sy*y)
+            @test ComplexF64(f(z)) == ComplexF64(f(complex(big(real(z)), big(sy*1000))))
+        end
+    end
+end
+
 @testset "accuracy of `sinpi`, `cospi` around the origin" begin
     for f in (sinpi, cospi)
         for t in (Float32, Float64)
@@ -934,6 +955,7 @@ end
         @test modf(T(-0.0)) === (T(-0.0), T(-0.0))
         @test modf(T(-1.0)) === (T(-0.0), T(-1.0))
     end
+    @test modf(missing) === (missing, missing)
 end
 
 @testset "frexp" begin
@@ -1161,6 +1183,32 @@ end
     end
 end
 
+@testset "Float64 trig functions don't need fma" begin
+    # On CPUs without a hardware fma, `fma` calls the slow `Base.fma_emulated`
+    emulates_fma(f, types...) = occursin("fma_emulated", sprint(show, code_typed(f, types)))
+    @test emulates_fma(fma, Float64, Float64, Float64)
+    for (rem16, fs) in (Base.Math.rem_pio16 => (sin, cos, sincos, tan),
+                        Base.Math.rem_pi16 => (sinpi, cospi, sincospi, tanpi),
+                        Base.Math.rem_deg16 => (sind, cosd, sincosd, tand)), f in fs
+        @test !emulates_fma(f, Float64)
+        @test !emulates_fma(Base.Math.trig16_slow, typeof(f), typeof(rem16), Float64)
+    end
+    @test !emulates_fma(Base.Math.rem_pio16_large, Float64)
+    @test !emulates_fma(rem2pi, Float64, RoundingMode{:Nearest})
+end
+
+@testset "accuracy of Float64 trig functions near multiples of π/16" begin
+    # These need the exact rounding errors of the products in the reductions and the kernel
+    ulps(r, ref) = Float64(abs(r - ref) / eps(Float64(ref)))
+    ks = [1:64; 2.0 .^ (7:32); 2.0 .^ (7:32) .+ 1]
+    for f in (sin, cos, tan)
+        @test maximum(ulps(f(x), f(big(x))) for k in ks for x in nextfloat.(k*(π/16), -2:2)) < 0.53
+    end
+    for f in (sinpi, cospi, tanpi)
+        @test maximum(ulps(f(x), f(big(x))) for k in 1:2:63 for d in 2.0 .^ (-45:-5) for x in (k/16 - d, k/16 + d)) < 0.53
+    end
+end
+
 @testset "atan #23383" begin
     for T in (Float32, Float64)
         @test atan(T(NaN)) === T(NaN)
@@ -1365,6 +1413,16 @@ end
     x, y = -4.99999046f-1, -4.99999017f-1
     @test tanh(x) <= tanh(y)
     @test tanh(-y) <= tanh(-x)
+end
+
+@testset "tanh Float64 monotonicity" begin
+    x = 0.49360127159251305
+    @test tanh(x) <= tanh(nextfloat(x))
+    @test tanh(-nextfloat(x)) <= tanh(-x)
+    # adjacent inputs, the last ones on both sides of the switch to the `exp` branch
+    for x in (0.249, 0.4936, 0.5)
+        @test issorted(tanh(nextfloat(x, n)) for n in -10^4:10^4)
+    end
 end
 
 @testset "asinh" begin
@@ -1800,6 +1858,41 @@ end
         @test EvenInteger(16) === @inferred EvenInteger(2)^4
         @test EvenInteger(16) === @inferred EvenInteger(2)^Int(4)  # avoid `literal_pow`
         @test EvenInteger(16) === @inferred EvenInteger(2)^EvenInteger(4)
+    end
+
+    @testset "x that can't be converted to typeof(x*x), issue #24151" begin
+        isdefined(Main, :Furlongs) || @eval Main include("testhelpers/Furlongs.jl")
+        using .Main.Furlongs
+        A = [Furlong(1) Furlong(2); Furlong(3) Furlong(4)]
+        for B in (A, A', view(A, :, :))
+            @test B^0 == I
+            @test B^1 == B
+            @test B^2 == B*B
+            @test B^3 == B*B*B
+            @test B^4 == B*B*B*B
+            @test B^6 == B*B*B*B*B*B
+        end
+        @test A^1 !== A
+        @test eltype(A^3) == Furlong{3,Int}
+
+        # neither a `Number` nor an array
+        struct Issue24151
+            y::Float64
+        end
+        Base.copy(a::Issue24151) = a
+        Base.:(*)(a::Issue24151, b::Issue24151) = -(a.y*b.y)
+        Base.:(*)(a::Issue24151, b::Float64) = Issue24151(a.y*b)
+        x = Issue24151(2)
+        @test Base.power_by_squaring(x, 1) === x
+        @test Base.power_by_squaring(x, 2) === -4.0
+        @test Base.power_by_squaring(x, 3) === Issue24151(-8)
+        @test Base.power_by_squaring(x, 4) === 16.0
+
+        # an array that can be converted: the type does not depend on the exponent
+        C = [true false; true true]
+        for B in (C, C', view(C, :, :), BitMatrix(C)), p in 0:4
+            @test (@inferred B^p)::Matrix{Int} == Matrix{Int}(B)^p
+        end
     end
 
     # issue #57464

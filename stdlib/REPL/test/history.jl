@@ -115,6 +115,33 @@ const HISTORY_SAMPLE_INCOMPLETE = """
             @test length(hist) == 0
             close(hist)
         end
+        @testset "Line number in warnings" begin
+            # The warnings give the position in the file, also after an incremental read (#60751)
+            write(hpath, HISTORY_SAMPLE_FORMAT_2)
+            hist = HistoryFile(hpath)
+            @test_logs update!(hist)
+            open(io -> write(io, "\0\0\n", HISTORY_SAMPLE_FORMAT_2), hpath, append=true)
+            nbytes = ncodeunits(HISTORY_SAMPLE_FORMAT_2)
+            warning = Regex("^Malformed history entry: .* at line 10 \\(byte $nbytes\\) in ")
+            # `hist` has read the first 9 lines already
+            hist_new = HistoryFile(hpath)
+            for h in (hist, hist_new)
+                @test_logs (:warn, warning) update!(h)
+                @test length(h) == 6
+                @test_logs update!(h)
+                @test length(h) == 6
+                close(h)
+            end
+            for content in ("    foo", "foo")
+                write(hpath, "# time: 2025-10-18 18:20:59Z\n# mode: julia\n", content, "\n")
+                hist = HistoryFile(hpath)
+                @test_logs(
+                    (:warn, r"^Malformed history content: .* at line 3 \(byte 43\) in "),
+                    (:warn, r"^Malformed history entry: .* at line 3 \(byte 43\) in "),
+                    update!(hist))
+                close(hist)
+            end
+        end
         @testset "Spaces instead of tabs" begin
             write(hpath, HISTORY_SAMPLE_BAD_SPACES)
             hist = HistoryFile(hpath)
@@ -129,6 +156,27 @@ const HISTORY_SAMPLE_INCOMPLETE = """
             @test length(hist) == 1
             @test hist[1] == HistEntry(:julia, DateTime("2025-05-10T12:34:56"), "foo()", 1)
             close(hist)
+        end
+        @testset "Entry added in two parts" begin
+            entry1 = "# time: 2025-05-10 12:34:56Z\n# mode: julia\n\tfoo()\n"
+            entry2 = "# time: 2025-05-10 12:40:00Z\n# mode: shell\n\tls α\n\tls β\n"
+            for n in 1:ncodeunits(entry2)-1
+                # The first part looks like a complete entry if it ends with a whole line of the content
+                n == ncodeunits(entry2) - ncodeunits("\tls β\n") && continue
+                part1, part2 = codeunits(entry2)[1:n], codeunits(entry2)[n+1:end]
+                write(hpath, entry1, part1)
+                hist = HistoryFile(hpath)
+                for _ in 1:2
+                    @test_logs update!(hist)
+                    @test length(hist) == 1
+                end
+                open(io -> write(io, part2), hpath, append=true)
+                @test_logs update!(hist)
+                @test hist == [
+                    HistEntry(:julia, DateTime("2025-05-10T12:34:56"), "foo()", 1),
+                    HistEntry(:shell, DateTime("2025-05-10T12:40:00"), "ls α\nls β", 2)]
+                close(hist)
+            end
         end
     end
 
@@ -824,6 +872,13 @@ searchhistory(entries::Vector{HistEntry}, keys::String; kwargs...) =
         result, shown = searchhistory(long, "\e[A\e[A\t\t\r")
         @test result.text == long[1].content * '\n' * long[2].content
         @test occursin("lines hidden", shown)
+    end
+    @testset "Entries without a time" begin
+        # their age in seconds doesn't fit in an `Int32`
+        undated = [HistEntry(:julia, zero(DateTime), "foo", 1), HistEntry(:julia, now(UTC), "bar", 2)]
+        result, shown = searchhistory(undated, "\e[A\r")
+        @test result == (mode = :julia, text = "foo")
+        @test occursin(r"foo.* \d{4}y", shown)
     end
     @testset "Incremental filtering" begin
         # An old selected entry is only found after the first batch of results is shown

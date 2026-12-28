@@ -328,12 +328,15 @@ mutable struct PromptState <: ModeState
     # this would better be Threads.Atomic{Float64}, but not supported on some platforms
     beeping::Float64
     # this option is to detect when code is pasted in non-"bracketed paste mode" :
-    last_newline::Float64 # register when last newline was entered
+    # register when last newline was entered, Inf if the next character has arrived already
+    last_newline::Float64
     # this option is to speed up output
     refresh_wait::Union{Timer,Nothing}
     # closing brackets and quotes that were inserted automatically and that the input
     # after the cursor still starts with, see `auto_closed_after_cursor`
     auto_closed::String
+    # the input was drawn without highlighting, see `highlight_now`
+    highlight_pending::Bool
 end
 
 struct Modifiers
@@ -349,6 +352,17 @@ options(s::PromptState) =
     else
         REPL.GlobalOptions::Options
     end
+
+# whether the next key press has arrived already, e.g. because text was pasted
+input_waiting(s::PromptState) = bytesavailable(terminal(s))::Union{Int,Cint} > 0
+
+# Highlighting redraws the whole input, which is too slow to do for every character of text
+# that arrives at once without "bracketed paste mode". So insertions leave it out while more
+# input is waiting, and `prompt!` catches up on it if the last key press doesn't redraw.
+highlight_now(s::PromptState) = options(s).style_input && !input_waiting(s)
+
+highlight_if_pending(s::PromptState) = s.highlight_pending && !input_waiting(s) && refresh_line(s)
+highlight_if_pending(::ModeState) = nothing
 
 semantic_prompt_markers(p::Prompt) =
     isdefined(p, :repl) && p.repl !== nothing ? REPL.semantic_prompt_markers(p.repl) : nothing
@@ -392,14 +406,6 @@ region_active(s::ModeState) = :off
 
 
 input_string(s::PromptState) = takestring!(copy(s.input_buffer))::String
-
-input_string_newlines(s::PromptState) = count(c->(c == '\n'), input_string(s))
-function input_string_newlines_aftercursor(s::PromptState)
-    str = input_string(s)
-    isempty(str) && return 0
-    rest = str[nextind(str, position(s)):end]
-    return count(c->(c == '\n'), rest)
-end
 
 struct EmptyCompletionProvider <: CompletionProvider end
 struct EmptyHistoryProvider <: HistoryProvider end
@@ -578,8 +584,8 @@ end
 
 # Show available completions
 function show_completions(s::PromptState, completions::Vector{String}, internal::Vector{String}=String[])
-    # skip any lines of input after the cursor
-    cmove_down(terminal(s), input_string_newlines_aftercursor(s))
+    # skip any rows of input after the cursor
+    cmove_down(terminal(s), s.ias.num_rows - s.ias.curs_row)
     println(terminal(s))
     multiline = any(Base.Fix1(occursin, '\n'), completions) || any(Base.Fix1(occursin, '\n'), internal)
     for group in (completions, internal)
@@ -597,10 +603,9 @@ function show_completions(s::PromptState, completions::Vector{String}, internal:
         end
     end
 
-    # make space for the prompt
-    for i = 1:input_string_newlines(s)
-        println(terminal(s))
-    end
+    # the next refresh draws the input below the list, where there is nothing to clear
+    s.ias = InputAreaState(0, 0)
+    nothing
 end
 
 function show_completion_columns(s::PromptState, completions::Vector{String})
@@ -674,6 +679,12 @@ function check_show_hint(s::MIState)
         lock_clear_hint()
         return
     end
+
+    # the user may edit the input while the hint is generated, so generate it from a copy
+    input = init_state(st.terminal, st.p)
+    input.input_buffer = copy(st.input_buffer)
+    active_module = s.active_module
+
     t_completion = Threads.@spawn :default begin
         named_completions, reg, should_complete = nothing, nothing, nothing
 
@@ -683,7 +694,7 @@ function check_show_hint(s::MIState)
         @lock s.hint_generation_lock begin
             next_key_pressed() && return
             named_completions, reg, should_complete = try
-                complete_line_named(st.p.complete, st, s.active_module; hint = true)
+                complete_line_named(input.p.complete, input, active_module; hint = true)
             catch
                 lock_clear_hint()
                 return
@@ -698,7 +709,7 @@ function check_show_hint(s::MIState)
         end
         # Don't complete for single chars, given e.g. `x` completes to `xor`. The hint is
         # shown at the cursor, so not for completions that also replace text after it.
-        if reg.second - reg.first > 1 && reg.second == position(st) && should_complete
+        if reg.second - reg.first > 1 && reg.second == position(input) && should_complete
             singlecompletion = length(completions) == 1
             p = singlecompletion ? completions[1] : common_prefix(completions)
             if singlecompletion || p in completions # i.e. complete `@time` even though `@time_imports` etc. exists
@@ -707,14 +718,13 @@ function check_show_hint(s::MIState)
                 # So, in general, make sure that the hint starts at the correct position by
                 # incrementing its starting position by as many characters as the input.
                 maxind = lastindex(p)
-                startind = sizeof(content(s, reg))
+                startind = sizeof(content(input, reg))
                 if startind ≤ maxind # completion on a complete name returns itself so check that there's something to hint
                     # index of p from which to start providing the hint
                     startind = nextind(p, startind)
                     hint = p[startind:end]
-                    next_key_pressed() && return
                     @lock s.line_modify_lock begin
-                        if !s.aborted
+                        if !next_key_pressed() && !s.aborted
                             state(s).hint = hint
                             refresh_line(s)
                         end
@@ -811,8 +821,8 @@ function maybe_show_hint(term::AbstractTerminal, s::PromptState, available_width
             s.hint = nothing
             return nothing
         end
-        # Make room for the hint if there is input after the cursor
-        eof(buffer(s)) || print(term, "\e[", hint_width, "@")
+        # Make room for the hint if there is input after the cursor (a count of 0 would mean 1)
+        eof(buffer(s)) || hint_width == 0 || print(term, "\e[", hint_width, "@")
         Base.printstyled(IOContext(term, :color => hascolor(terminal(s))), s.hint, color=:light_black)
         cmove_left(term, hint_width)
         s.hint = "" # being "" signals to do one clear line remainder to clear the hint next time the screen is refreshed
@@ -840,7 +850,8 @@ refresh_multi_line(termbuf::TerminalBuffer, term, s::ModeState; kw...) = (@asser
 
 function refresh_multi_line(termbuf::TerminalBuffer, terminal::UnixTerminal, buf::IOBuffer,
                             state::InputAreaState, prompt = "";
-                            indent::Int = 0, region_active::Bool = false, show_cursor::Bool = true)
+                            indent::Int = 0, region_active::Bool = false, show_cursor::Bool = true,
+                            highlight::Bool = true)
     _clear_input_area(termbuf, state)
 
     cols = width(terminal)
@@ -851,15 +862,15 @@ function refresh_multi_line(termbuf::TerminalBuffer, terminal::UnixTerminal, buf
     buf_pos = position(buf)
     line_pos = buf_pos
     regstart, regstop = region(buf)
-    written = 0
     @static if Sys.iswindows()
         writer = Terminals.pipe_writer(terminal)
         if writer isa Base.TTY && !Base.ispty(writer)::Bool
             _reset_console_mode(writer.handle)
         end
     end
-    # Write out the prompt string
-    lindent = write_prompt(termbuf, prompt, hascolor(terminal))::Int
+    # Render the prompt, which is written further below if its row is visible
+    promptbuf = IOBuffer()
+    lindent = write_prompt(TerminalBuffer(promptbuf), prompt, hascolor(terminal))::Int
     # Count the '\n' at the end of the line if the terminal emulator does (specific to DOS cmd prompt)
     miscountnl = @static if Sys.iswindows()
         reader = Terminals.pipe_reader(terminal)
@@ -888,7 +899,7 @@ function refresh_multi_line(termbuf::TerminalBuffer, terminal::UnixTerminal, buf
                 (isdefined(prompt_obj, :repl) && prompt_obj.repl !== nothing ?
                     prompt_obj.repl.options.style_input : false)
 
-            if enable_style_input && prompt_obj !== nothing
+            if highlight && enable_style_input && prompt_obj !== nothing
                 append!(passes, prompt_obj.styling_passes)
             end
 
@@ -902,91 +913,94 @@ function refresh_multi_line(termbuf::TerminalBuffer, terminal::UnixTerminal, buf
         end
     end
 
-    # Now go through the buffer line by line
+    # Now go through the buffer line by line, to find out which rows the input takes up
     seek(buf, 0)
+    lines = @NamedTuple{line::String, start::Int, col::Int, first_row::Int, last_row::Int}[]
+    curs_wraps = false # whether the cursor needs an empty row of its own after the last line
     moreinput = true # add a blank line if there is a trailing newline on the last line
-    lastline = false # indicates when to stop printing lines, even when there are potentially
-                     # more (for the case where rows is too small to print everything)
-                     # Note: when there are too many lines for rows, we still print the first lines
-                     # even if they are going to not be visible in the end: for simplicity, but
-                     # also because it does the 'right thing' when the window is resized
     while moreinput
         line = readline(buf, keep=true)
         moreinput = endswith(line, "\n")
-        if rows == 1 && line_pos <= sizeof(line) - moreinput
-            # we special case rows == 1, as otherwise by the time the cursor is seen to
-            # be in the current line, it's too late to chop the '\n' away
-            lastline = true
-            curs_row = 1
-            curs_pos = lindent + line_pos
-        end
-        if moreinput && lastline # we want to print only one "visual" line, so
-            line = chomp(line)   # don't include the trailing "\n"
-        end
         # We need to deal with on-screen characters, so use textwidth to compute occupied columns
         llength = textwidth(line)
         slength = sizeof(line)
-        cur_row += 1
-
-        # Extract the portion of styled_buffer corresponding to this line.
-        if !isempty(styled_buffer)
-            # Calculate byte positions for this line in the buffer
-            line_start_byte = written + 1
-            line_end_byte = written + slength
-
-            # Convert to valid character indices (handles UTF-8 boundaries)
-            start_idx = thisind(styled_buffer, line_start_byte)
-            end_idx = thisind(styled_buffer, line_end_byte)
-
-            lwrite = @view styled_buffer[start_idx:end_idx]
-        else
-            lwrite = line
-        end
-
-        written += slength
-        cmove_col(termbuf, lindent + 1)
-
-        write(IOContext(termbuf, :color => hascolor(terminal)), lwrite)
-        # We expect to be line after the last valid output line (due to
-        # the '\n' at the end of the previous line)
+        line_start = position(buf) - slength
+        first_row = cur_row + 1
         if curs_row == -1
             line_pos -= slength # '\n' gets an extra pos
-            # in this case, we haven't yet written the cursor position
+            # in this case, we haven't yet found the cursor position
             if line_pos < 0 || !moreinput
                 num_chars = line_pos >= 0 ?
                                 llength :
                                 textwidth(line[1:prevind(line, line_pos + slength + 1)])
                 curs_row, curs_pos = divrem(lindent + num_chars - 1, cols)
-                curs_row += cur_row
+                curs_row += first_row
                 curs_pos += 1
                 # There's an issue if the cursor is after the very right end of the screen. In that case we need to
                 # move the cursor to the next line, and emit a newline if needed
                 if curs_pos == cols
-                    # only emit the newline if the cursor is at the end of the line we're writing
-                    if line_pos == 0
-                        write(termbuf, "\n")
-                        cur_row += 1
-                    end
+                    # only emit the newline if the cursor is at the end of the input
+                    curs_wraps = line_pos == 0
                     curs_row += 1
                     curs_pos = 0
-                    cmove_col(termbuf, 1)
                 end
             end
         end
-        cur_row += div(max(lindent + llength + miscountnl - 1, 0), cols)
+        cur_row = first_row + div(max(lindent + llength + miscountnl - 1, 0), cols)
+        push!(lines, (line, line_start, lindent, first_row, cur_row))
         lindent = indent < 0 ? lindent : indent
-
-        lastline && break
-        if curs_row >= 0 && cur_row + 1 >= rows &&             # when too many lines,
-                            cur_row - curs_row + 1 >= rows ÷ 2 # center the cursor
-            lastline = true
-        end
     end
+    cur_row += curs_wraps
     seek(buf, buf_pos)
+
+    # If there are more rows than the terminal has, draw only as many as fit, with the cursor
+    # in the center: the other ones would end up in the scrollback, where the next refresh
+    # can't clear them. But when the input has been submitted or aborted (`!show_cursor`), it
+    # is drawn for the last time, and all of it should remain.
+    top, bottom = 1, cur_row
+    if show_cursor
+        bottom = min(cur_row, max(rows, curs_row + rows ÷ 2))
+        top = max(1, bottom - rows + 1)
+    end
+
+    promptstr = takestring!(promptbuf)
+    if top > 1
+        # The row of the prompt isn't visible, but the prompt also sets the color of the input
+        promptstr = join(m.match for m in eachmatch(r"\e\[[\d;:]*m", promptstr))
+    end
+    write(termbuf, promptstr)
+    for (; line, start, col, first_row, last_row) in lines
+        last_row < top && continue
+        first_row > bottom && break
+        # Leave out the parts of the line that are above or below the visible rows
+        start_idx, end_idx = 1, lastindex(line)
+        if first_row < top
+            start_idx = index_after_width(line, (top - first_row) * cols - col, miscountnl)
+        else
+            cmove_col(termbuf, col + 1)
+        end
+        if last_row > bottom
+            # If the terminal counts the '\n', writing into the last column may scroll already
+            maxwidth = (bottom - first_row + 1) * cols - col - miscountnl
+            end_idx = prevind(line, index_after_width(line, maxwidth, miscountnl))
+        elseif last_row == bottom
+            end_idx = lastindex(chomp(line))
+        end
+        lwrite = if isempty(styled_buffer)
+            @view line[start_idx:end_idx]
+        else
+            @view styled_buffer[(start + start_idx):(start + end_idx)]
+        end
+        write(IOContext(termbuf, :color => hascolor(terminal)), lwrite)
+    end
+    if curs_wraps && top < bottom
+        write(termbuf, "\n")
+        cmove_col(termbuf, 1)
+    end
 
     # Let's move the cursor to the right position
     # The line first
-    n = cur_row - curs_row
+    n = bottom - curs_row
     if n > 0
         cmove_up(termbuf, n)
     end
@@ -994,8 +1008,17 @@ function refresh_multi_line(termbuf::TerminalBuffer, terminal::UnixTerminal, buf
     #columns are 1 based
     cmove_col(termbuf, curs_pos + 1)
     prompt isa PromptState && maybe_show_hint(termbuf, prompt, cols - curs_pos)
-    # Updated cur_row,curs_row
-    return InputAreaState(cur_row, curs_row)
+    # Updated number of rows and curs_row, both only of what is drawn
+    return InputAreaState(bottom - top + 1, curs_row - top + 1)
+end
+
+# The index of the first character of `str` that doesn't fit into `width` columns
+function index_after_width(str::AbstractString, width::Int, count_newline::Bool)
+    for (i, c) in pairs(str)
+        width -= c == '\n' ? Int(count_newline) : textwidth(c)
+        width < 0 && return i
+    end
+    return ncodeunits(str) + 1
 end
 
 function refresh_multi_line(terminal::UnixTerminal, args...; kwargs...)
@@ -1265,11 +1288,11 @@ function edit_insert(s::PromptState, c::StringLike)
             if buf.data[pos] == _space
                 #tabulators are already expanded to space
                 #this expansion may take longer than auto_indent_time_threshold which breaks the timing
-                s.last_newline = time()
+                register_input_time(s)
             else
                 #if characters after new line are coming in very fast
                 #its probably copy&paste => switch auto-indent off for the next coming new line
-                if ! options(s).auto_indent_tmp_off && time() - s.last_newline < options(s).auto_indent_time_threshold
+                if ! options(s).auto_indent_tmp_off && max(0.0, time() - s.last_newline) < options(s).auto_indent_time_threshold
                     options(s).auto_indent_tmp_off = true
                 end
             end
@@ -1283,8 +1306,9 @@ function edit_insert(s::PromptState, c::StringLike)
     end
     str = string(c)
     edit_insert(buf, str)
+    highlight = highlight_now(s)
     if '\n' in str
-        refresh_line(s)
+        refresh_multi_line(s; highlight)
     else
         after = options(s).auto_refresh_time_delay
         termbuf = terminal(s)
@@ -1294,15 +1318,16 @@ function edit_insert(s::PromptState, c::StringLike)
         offset += position(buf) - beginofline(buf) # size of current line
         spinner = '\0'
         delayup = !eof(buf) || old_wait
-        # Disable fast path when syntax highlighting is enabled
-        use_fast_path = offset + textwidth(str) <= w && !(after == 0 && delayup) && !options(s).style_input
+        # The fast path doesn't highlight
+        use_fast_path = offset + textwidth(str) <= w && !(after == 0 && delayup) && !highlight
         if use_fast_path
             # Avoid full update when appending characters to the end
             # and an update of curs_row isn't necessary (conservatively estimated)
             write(termbuf, str)
+            s.highlight_pending = options(s).style_input
             spinner = ' ' # temporarily clear under the cursor
         elseif after == 0
-            refresh_line(s)
+            refresh_multi_line(s; highlight)
             delayup = false
         else # render a spinner for each key press
             if old_wait || length(str) != 1
@@ -1324,6 +1349,10 @@ function edit_insert(s::PromptState, c::StringLike)
             end
         end
     end
+    # the time that this took is no pause in the text that is being pasted
+    if ! options(s).auto_indent_bracketed_paste && options(s).auto_indent_tmp_off
+        register_input_time(s)
+    end
     nothing
 end
 const spin_seq = ("⋯", "⋱", "⋮", "⋰")
@@ -1337,6 +1366,11 @@ function edit_insert(buf::IOBuffer, c::StringLike)
         return sizeof(s)
     end
 end
+
+# Updating s.last_newline should happen after a refresh, which can take an unpredictable
+# amount of time and makes "paste detection" unreliable. If the next character has arrived
+# already, it came in fast, no matter when it is handled.
+register_input_time(s::PromptState) = (s.last_newline = input_waiting(s) ? Inf : time(); nothing)
 
 # align: number of ' ' to insert after '\n'
 # if align < 0: align like line above
@@ -1354,11 +1388,9 @@ function edit_insert_newline(s::PromptState, align::Int = 0 - options(s).auto_in
     end
     align < 0 && (align = 0)
     edit_insert(buf, '\n' * ' '^align)
-    refresh_line(s)
-    # updating s.last_newline should happen after refresh_line(s) which can take
-    # an unpredictable amount of time and makes "paste detection" unreliable
+    refresh_multi_line(s; highlight = highlight_now(s))
     if ! options(s).auto_indent_bracketed_paste
-        s.last_newline = time()
+        register_input_time(s)
     end
     nothing
 end
@@ -1581,7 +1613,8 @@ end
 function edit_transpose_chars(s::MIState)
     set_action!(s, :edit_transpose_chars)
     push_undo(s)
-    return edit_transpose_chars(buffer(s)) ? refresh_line(s) : pop_undo(s)
+    edit_transpose_chars(buffer(s)) || pop_undo(s)
+    return refresh_line(s) # the cursor may have moved even if nothing was transposed
 end
 
 function edit_transpose_chars(buf::IOBuffer)
@@ -1690,7 +1723,8 @@ end
 
 function edit_replace_word_right(s::Union{MIState,ModeState}, replace::Function)
     push_undo(s)
-    return edit_replace_word_right(buffer(s), replace) ? refresh_line(s) : pop_undo(s)
+    edit_replace_word_right(buffer(s), replace) || pop_undo(s)
+    return refresh_line(s) # the cursor may have moved even if there was no word to replace
 end
 
 function edit_replace_word_right(buf::IOBuffer, replace::Function)
@@ -1925,6 +1959,7 @@ history_first(::EmptyHistoryProvider) = ("", false)
 history_last(::EmptyHistoryProvider) = ("", false)
 add_history(::EmptyHistoryProvider, s) = nothing
 add_history(s::PromptState) = add_history(mode(s).hist, s)
+history_update(::HistoryProvider) = nothing
 history_next_prefix(s, hist, prefix) = false
 history_prev_prefix(s, hist, prefix) = false
 
@@ -2124,7 +2159,10 @@ function match_input(f::Function, s::Union{Nothing,MIState}, term, cs::Vector{Ch
     end
 end
 
-match_input(k::Nothing, s, term, cs, keymap) = (s,p) -> return :ok
+function match_input(k::Nothing, s, term, cs, keymap)
+    skip_escape_sequence(term, cs)
+    return (s,p) -> return :ok
+end
 match_input(k::KeyAlias, s::Union{Nothing,MIState}, term, cs, keymap::Dict{Char}) =
     match_input(keymap, s, IOBuffer(k.seq), Char[], keymap)
 
@@ -2140,6 +2178,27 @@ function match_input(k::Dict{Char}, s::Union{Nothing,MIState}, term::Union{Abstr
     key = haskey(k, c) ? c : wildcard
     # if we don't match on the key, look for a default action then fallback on 'nothing' to ignore
     return match_input(get(k, key, nothing), s, term, cs, keymap)
+end
+
+# Like `match_input`, for a key of which `start` was already read from `term`.
+function match_started_input(keymap::Dict{Char}, s::MIState, term::AbstractTerminal, start::AbstractString)
+    k = keymap
+    for c in start
+        k isa Dict{Char} || break
+        k = get(k, haskey(k, c) ? c : wildcard, nothing)
+    end
+    return match_input(k, s, term, collect(Char, start), keymap)
+end
+
+# Read the rest of the escape sequence that starts with `cs`. A keymap can only ignore sequences of
+# a given length, but keys can have parameters of any length, such as "\e[15;5~" for Ctrl-F5.
+function skip_escape_sequence(term, cs::Vector{Char})
+    length(cs) > 2 && cs[1] == '\e' && cs[2] in ('[', 'O') || return
+    # The Linux console sends "\e[[A" to "\e[[E" for F1 to F5
+    incomplete = cs[end] in '0':'?' || cs == ['\e', '[', '[']
+    while incomplete && !eof(term)
+        incomplete = read(term, Char) in '0':'?'
+    end
 end
 
 update_key_repeats(s, keystroke) = nothing
@@ -2335,14 +2394,6 @@ const escape_defaults = merge!(
         "\e[?" => (s::MIState, o...) -> receive_private_csi!(s.terminal_properties, terminal(s)),
         # Intercept OSC responses
         "\e]" => (s::MIState, o...) -> receive_osc!(s.terminal_properties, terminal(s)),
-        # Also ignore extended escape sequences
-        # TODO: Support ranges of characters
-        "\e[1**" => nothing,
-        "\e[2**" => nothing,
-        "\e[3**" => nothing,
-        "\e[4**" => nothing,
-        "\e[5**" => nothing,
-        "\e[6**" => nothing,
         # less commonly used VT220 editing keys
         "\e[2~" => nothing, # insert
         "\e[3~" => nothing, # delete
@@ -2354,6 +2405,7 @@ const escape_defaults = merge!(
         "\e[4~" => KeyAlias("\e[F"), # end
         "\e[7~" => KeyAlias("\e[H"), # home
         "\e[8~" => KeyAlias("\e[F"), # end
+        "\e[P"  => KeyAlias("\e[3~"), # delete in st, if the keypad is not in application mode
         "\eOA"  => KeyAlias("\e[A"),
         "\eOB"  => KeyAlias("\e[B"),
         "\eOC"  => KeyAlias("\e[C"),
@@ -2361,6 +2413,9 @@ const escape_defaults = merge!(
         "\eOH"  => KeyAlias("\e[H"),
         "\eOF"  => KeyAlias("\e[F"),
     ),
+    # Enter with modifiers in foot and Ghostty, and in xterm with `modifyOtherKeys`
+    AnyDict("\e[27;$(m);13~" => KeyAlias("\r") for m in (2, 5, 6)), # Shift, Ctrl, Ctrl-Shift
+    AnyDict("\e[27;$(m);13~" => KeyAlias("\e\r") for m in (3, 4, 7, 8)), # the same with Meta
     # set mode commands
     AnyDict("\e[$(c)h" => nothing for c in 1:20),
     # reset mode commands
@@ -2631,6 +2686,24 @@ let
     end
 end
 
+# `bracket_insert_keymap` if the option `auto_insert_closing_bracket` is set, else `default_keymap`.
+# Decided at each key press because the option can change after the keymaps are built, e.g. in an
+# `atreplinit` hook that runs after another one has set up the interface. Brackets and quotes go
+# through "*" so that they aren't taken away from other keymaps with a "*" while the option is off.
+const optional_bracket_insert_keymap = AnyDict(
+    '\b' => (s::MIState, o...) -> begin
+        bindings = options(s).auto_insert_closing_bracket ? bracket_insert_keymap : default_keymap
+        return bindings['\b'](s, o...)
+    end,
+    "*" => (s::MIState, data, c::StringLike) -> begin
+        action = default_keymap["*"]
+        if options(s).auto_insert_closing_bracket && length(c) == 1
+            action = get(bracket_insert_keymap, only(c), action)
+        end
+        return action(s, data, c)
+    end,
+)
+
 # a meta-prompt that presents itself as parent_prompt, but which has an independent keymap
 # for prefix searching
 mutable struct PrefixHistoryPrompt <: TextInterface
@@ -2694,13 +2767,15 @@ function show(io::IO, s::PrefixSearchState)
 end
 
 function refresh_multi_line(termbuf::TerminalBuffer, terminal::UnixTerminal,
-                            s::Union{PromptState,PrefixSearchState}; beeping::Bool=false, show_cursor::Bool=true)
+                            s::Union{PromptState,PrefixSearchState}; beeping::Bool=false, show_cursor::Bool=true,
+                            highlight::Bool=true)
     beeping || cancel_beep(s)
     ias = refresh_multi_line(termbuf, terminal, buffer(s), s.ias, s;
                              indent = s.indent,
                              region_active = is_region_active(s),
-                             show_cursor)
+                             show_cursor, highlight)
     s.ias = ias
+    s isa PromptState && (s.highlight_pending = !highlight && options(s).style_input)
     return ias
 end
 
@@ -3056,7 +3131,7 @@ AnyDict(
             end
         else
             move_input_end(s)
-            refresh_line(s)
+            refresh_multi_line(s; show_cursor=false)
             print(terminal(s), "^C\n\n")
         end
         transition(s, :reset)
@@ -3116,8 +3191,12 @@ function history_search(mistate::MIState)
     termbuf = TerminalBuffer(IOBuffer())
     term = terminal(mistate)
     mimode = mode(mistate)
-    mimode.hist.last_mode = mimode
-    mimode.hist.last_buffer = copy(buffer(mistate))
+    hist = mimode.hist
+    # If an older entry is shown, these already hold the unfinished input
+    if hist.cur_idx == length(hist.history) + 1
+        hist.last_mode = mimode
+        hist.last_buffer = copy(buffer(mistate))
+    end
     mistate.mode_state[mimode] =
         deactivate(mimode, state(mistate), termbuf, term)
     prefix = if mimode.prompt_prefix isa Function
@@ -3130,6 +3209,7 @@ function history_search(mistate::MIState)
     if mistate.terminal_properties.da1 === nothing
         write(term, "\e[c")
     end
+    history_update(mimode.hist)
     result = histsearch(mimode.hist.history, term, prefix, mistate.terminal_properties)
     mimode = if isnothing(result.mode)
         mistate.current_mode
@@ -3169,7 +3249,7 @@ const prefix_history_keymap = merge!(
             accept_result(s, data.histprompt);
             ps = state(s, mode(s))
             map = keymap(ps, mode(s))
-            match_input(map, s, IOBuffer(c))(s, keymap_data(ps, mode(s)))
+            match_started_input(map, s, terminal(s), c)(s, keymap_data(ps, mode(s)))
         end,
         # match escape sequences for pass through
         "^x*" => "*",
@@ -3186,6 +3266,8 @@ const prefix_history_keymap = merge!(
     ),
     # VT220 editing commands
     AnyDict("\e[$(n)~" => "*" for n in 1:8),
+    # Enter with modifiers
+    AnyDict("\e[27;$(m);13~" => "*" for m in 2:8),
     # set mode commands
     AnyDict("\e[$(c)h" => "*" for c in 1:20),
     # reset mode commands
@@ -3296,7 +3378,7 @@ run_interface(::Prompt) = nothing
 
 init_state(terminal, prompt::Prompt) =
     PromptState(terminal, prompt, IOBuffer(), :off, nothing, IOBuffer[], 1, InputAreaState(1, 1),
-                #=indent(spaces)=# -1, Threads.SpinLock(), 0.0, -Inf, nothing, "")
+                #=indent(spaces)=# -1, Threads.SpinLock(), 0.0, -Inf, nothing, "", false)
 
 function init_state(terminal, m::ModalInterface)
     s = MIState(m, Main, m.modes[1], false, IdDict{Any,Any}())
@@ -3321,7 +3403,7 @@ function run_interface(terminal::TextTerminal, m::ModalInterface, s::MIState=ini
             try
                 cancel_beep(s)
                 move_input_end(s)
-                refresh_line(s)
+                refresh_multi_line(s; show_cursor=false)
                 print(terminal(s), "^C\n\n")
                 current_mode = mode(s)
                 markers = current_mode isa Prompt ? semantic_prompt_markers(current_mode) : nothing
@@ -3441,6 +3523,7 @@ function prompt!(term::TextTerminal, prompt::ModalInterface, s::MIState = init_s
                 # try/catch block
                 try
                     status = fcn(s, kdata)
+                    highlight_if_pending(state(s))
                 catch e
                     @error "Error in the keymap" exception=e,catch_backtrace()
                     # try to cleanup and get `s` back to its original state before returning

@@ -177,6 +177,7 @@ JL_DLLEXPORT void jl_init_options(void) JL_NOTSAFEPOINT
                         0, // target_sanitize_thread
                         0, // target_sanitize_address
                         NULL, // coverage_exclude
+                        NULL, // malloc_tracked_path
     };
     jl_options_initialized = 1;
 }
@@ -204,7 +205,9 @@ static const char opts[]  =
     " --startup-file={yes*|no}                      Load `JULIA_DEPOT_PATH/config/startup.jl`; \n"
     "                                               if `JULIA_DEPOT_PATH` environment variable is unset,\n"
     "                                               load `~/.julia/config/startup.jl`\n"
-    " --handle-signals={yes*|no}                    Enable or disable Julia's default signal handlers\n"
+    " --handle-signals={yes*|no}                    Enable or disable Julia's default signal handlers.\n"
+    "                                               Without them, Julia can use only one thread, so\n"
+    "                                               `no` also makes `--threads=1` the default\n"
     " --sysimage-native-code={yes*|no}              Use native code from system image if available\n"
     " --compiled-modules={yes*|no|existing|strict}  Enable or disable incremental precompilation of\n"
     "                                               modules. The `existing` option allows use of existing\n"
@@ -287,7 +290,7 @@ static const char opts[]  =
     " --check-bounds={yes|no|auto*}                 Emit bounds checks always, never, or respect\n"
     "                                               @inbounds declarations ($)\n"
     " --math-mode={ieee|user*}                      Always follow `ieee` floating point semantics or\n"
-    "                                               respect `@fastmath` declarations\n\n"
+    "                                               respect `@fastmath` declarations ($)\n\n"
 #ifdef USE_POLLY
     " --polly={yes*|no}                             Enable or disable the polyhedral optimizer Polly\n"
     "                                               (overrides @polly declaration)\n"
@@ -872,7 +875,7 @@ restart_switch:
                     malloclog = JL_LOG_NONE;
                 else if (!strncmp(optarg, "@", 1)) {
                     malloclog = JL_LOG_PATH;
-                    jl_options.tracked_path = optarg + 1; // skip `@`
+                    jl_options.malloc_tracked_path = optarg + 1; // skip `@`
                 }
                 else
                     jl_errorf("julia: invalid argument to --track-allocation (%s)", optarg);

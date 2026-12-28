@@ -26,7 +26,7 @@ end
 # set up a watchdog alarm for 20 minutes
 # so that we can attempt to get a "friendly" backtrace if something gets stuck
 # (expected test duration is about 18-180 seconds)
-Timer(t -> killjob("KILLING BY THREAD TEST WATCHDOG\n"), 1200)
+threads_watchdog_timer = Timer(t -> killjob("KILLING BY THREAD TEST WATCHDOG\n"), 1200)
 
 module ConcurrencyUtilities
     function new_task_nonsticky(f)
@@ -319,6 +319,38 @@ end
 threaded_gc_locked(SpinLock)
 threaded_gc_locked(ReentrantLock)
 
+# The total of allocated bytes must never go down, also while another thread allocates with the GC
+# disabled
+@noinline alloc_ref() = Ref(1)
+function gc_bytes_decreases(n)
+    started = Atomic{Bool}(false)
+    t = spawn_pinned(other_default_tid()) do
+        GC.enable(false)
+        started[] = true
+        for _ in 1:n
+            Base.donotdelete(alloc_ref())
+            GC.gc(false) # an allocation does the same once the heap has reached its target size
+        end
+        GC.enable(true)
+    end
+    while !started[]
+        yield()
+    end
+    decreases = 0
+    last, now = Ref{Int64}(0), Ref{Int64}(0)
+    while !istaskdone(t)
+        Base.gc_bytes(now)
+        decreases += now[] < last[]
+        last[] = now[]
+        GC.safepoint()
+    end
+    wait(t)
+    return decreases
+end
+if threadpoolsize(:default) > 1
+    @test gc_bytes_decreases(5_000_000) == 0
+end
+
 # Issue 33159
 # Make sure that a Threads.Condition can't be used without being locked, on any thread.
 @testset "Threads.Conditions must be locked" begin
@@ -338,7 +370,7 @@ end
 # Make sure that eval'ing in a different module doesn't mess up other threads
 orig_curmodule14726 = @__MODULE__
 main_var14726 = 1
-@eval Main module M14726
+module M14726
 module_var14726 = 1
 end
 
@@ -358,7 +390,7 @@ end
     @test @__MODULE__() == orig_curmodule14726
 end
 
-@eval Main module M14726_2
+module M14726_2
 using Test
 using Base.Threads
 @threads for i in 1:100
@@ -937,6 +969,42 @@ function _atthreads_dynamic_with_error(a)
 end
 @test_throws "user error in the loop body" _atthreads_dynamic_with_error(zeros(threadpoolsize(:default)))
 
+# collections without indexing: the error comes from the loop itself, not from its tasks (#45517)
+function _atthreads_count(itr)
+    inc = Threads.Atomic{Int}(0)
+    Threads.@threads for _ in itr
+        Threads.atomic_add!(inc, 1)
+    end
+    return inc[]
+end
+function _atthreads_static_count(itr)
+    inc = Threads.Atomic{Int}(0)
+    Threads.@threads :static for _ in itr
+        Threads.atomic_add!(inc, 1)
+    end
+    return inc[]
+end
+@testset "`@threads` over $(typeof(itr))" for itr in Any[
+        Set(1:3), Dict(1 => 2), zip(1:3, 4:6), (x for x in 1:3), (x for x in 1:3 if isodd(x)),
+        eachline(IOBuffer("a\nb")), Iterators.countfrom(1)]
+    for f in (_atthreads_count, _atthreads_static_count)
+        @test_throws ArgumentError f(itr)
+        @test_throws ["`$(typeof(itr))`", "`Threads.@threads :greedy`", "`collect`"] f(itr)
+    end
+end
+# types that are not arrays, but can be indexed
+struct IndexableNonArray45517 end
+Base.length(::IndexableNonArray45517) = 3
+Base.firstindex(::IndexableNonArray45517) = 5
+Base.getindex(::IndexableNonArray45517, i::Int) = 5 <= i <= 7 ? i : error("out of bounds")
+@testset "`@threads` over $(typeof(itr))" for itr in Any[
+        (1, 2, 3), (a=1, b=2, c=3), "abc", Core.svec(1, 2, 3), IndexableNonArray45517()]
+    @test _atthreads_count(itr) == _atthreads_static_count(itr) == 3
+end
+# nothing is indexed if there are no iterations
+@test _atthreads_count(Set{Int}()) == _atthreads_static_count(Set{Int}()) == 0
+@test _atthreads_count(zip(1:0, 1:0)) == _atthreads_static_count(zip(1:0, 1:0)) == 0
+
 ####
 # :greedy
 ###
@@ -1262,6 +1330,96 @@ end
     @test check_sync_end_race() === nothing
 end
 
+# If a task is interrupted just after it was woken, or while it runs, this must not end its next
+# wait too, which has nothing to do with it.
+if threadpoolsize(:default) > 1
+    @testset "interrupting a task from a pool with several threads" begin
+        heaps = Base.Partr.heaps[Threads._sym_to_tpid(:default) + 1]
+        queued(t) = sum(heaps) do heap
+            @lock heap.lock count(i -> heap.tasks[i] === t, 1:heap.ntasks)
+        end
+        # Let only this thread run `t`. If the current task is sticky, `t` then stays in the
+        # multiqueue until the current task waits.
+        pin(t) = @test ccall(:jl_set_task_tid, Cint, (Any, Cint), t, Threads.threadid() - 1) == 1
+        function pinned_task(f)
+            t = Task(f)
+            t.sticky = false
+            pin(t)
+            return t
+        end
+        err = ErrorException("interrupt")
+        interrupt(t) = schedule(t, err; error=true)
+        # Return the exception from `f()`, and whether the next wait lasted until somebody had
+        # notified `c`. Don't test the value that `wait` returns: it can get lost if a leftover
+        # wakeup resumes the task while `notify` wakes it.
+        function interrupted_then_wait(f, c, notified)
+            e = try; f(); catch e; e; end
+            return (e, @lock c (wait(c); notified[]))
+        end
+        function wake_and_fetch(t, c, notified)
+            @test timedwait(() -> queued(t) == 0, 60) == :ok
+            @test timedwait(() -> istaskdone(t) || @lock(c, notified[] = notify(c) == 1), 60) == :ok
+            return fetch(t)
+        end
+
+        wait(Threads.@spawn :default begin
+            current_task().sticky = true
+
+            @testset "just woken, $name" for (name, f) in (
+                    "schedule" => interrupt,
+                    "throwto" => t -> yield(@task Base.throwto(t, err)))
+                c, notified = Threads.Condition(), Ref(false)
+                t = pinned_task(() -> interrupted_then_wait(() -> @lock(c, wait(c)), c, notified))
+                yield(t) # returns when `t` waits, which also unpins it
+                pin(t)
+                @test @lock(c, notify(c)) == 1
+                @test queued(t) == 1
+                f(t)
+                @test queued(t) <= 1
+                @test wake_and_fetch(t, c, notified) == (err, true)
+            end
+
+            @testset "running" begin
+                c, notified = Threads.Condition(), Ref(false)
+                started, interrupted = Threads.Atomic{Bool}(false), Threads.Atomic{Bool}(false)
+                t = Threads.@spawn begin
+                    started[] = true
+                    while !interrupted[]
+                        GC.safepoint()
+                    end
+                    interrupted_then_wait(yield, c, notified)
+                end
+                while !started[]
+                    yield()
+                end
+                interrupt(t)
+                interrupted[] = true
+                @test wake_and_fetch(t, c, notified) == (err, true)
+            end
+
+            # This also tests that the heaps stay in order when a task is removed from the middle.
+            @testset "not started" begin
+                tasks = [pinned_task(() -> i) for i in 1:500]
+                for (i, t) in enumerate(tasks)
+                    t.priority = (37i % 101) % UInt16
+                    schedule(t)
+                end
+                foreach(interrupt, tasks[1:2:end])
+                @test unique(map(queued, tasks)) == [1]
+                for heap in heaps
+                    @lock heap.lock begin
+                        prio = [heap.tasks[i].priority for i in 1:heap.ntasks]
+                        @test all(i -> prio[(i - 2) ÷ 8 + 1] <= prio[i], 2:length(prio))
+                        @test heap.priority == minimum(prio; init=typemax(UInt16))
+                    end
+                end
+                foreach(t -> wait(t; throw=false), tasks)
+                @test all(i -> tasks[i].result === (isodd(i) ? err : i), 1:500)
+            end
+        end)
+    end
+end
+
 @testset "no lost wakeups under bursty spawn (#61820, #50425)" begin
     # A multiqueue insert wakes one thread in the pool; bursts of tasks spawned
     # across an idle pool must all still run to completion (regression smoke test
@@ -1286,6 +1444,75 @@ end
             end
         end
         @test timedwait(() -> done[] == 2n, 60.0) === :ok
+    end
+end
+
+# A `yield` that fails must not leave the task in the multiqueue. Else the task is resumed
+# later, in the middle of a wait that has nothing to do with it (#64406).
+if threadpoolsize(:default) > 1
+    @testset "failed yield" begin
+        # Return the error of `f()`, called in a new task, and whether this leaves the task queued.
+        error_and_queued(f) = fetch(Threads.@spawn :default begin
+            ct = current_task()
+            err = f()
+            queued = any(Base.Partr.heaps[Threads._sym_to_tpid(:default) + 1]) do heap
+                @lock heap.lock any(i -> heap.tasks[i] === ct, 1:heap.ntasks)
+            end
+            (err, queued)
+        end)
+        error_of(f) = try; f(); nothing; catch e; e; end
+        function error_in_finalizer(f)
+            ct = current_task()
+            err = Ref{Any}()
+            # try again if the finalizer runs on another thread
+            run(x) = (current_task() === ct ? (err[] = error_of(f)) : finalizer(run, x); nothing)
+            @noinline register() = (finalizer(run, Ref(0)); nothing)
+            register()
+            while !isassigned(err)
+                GC.gc()
+            end
+            return err[]
+        end
+
+        in_finalizer = ErrorException("task switch not allowed from inside gc finalizer")
+        let l = ReentrantLock()
+            @lock l @test error_and_queued() do
+                # `yield()` switches to this task rather than to the current one
+                spawn_pinned(() -> nothing, Threads.threadid())
+                error_in_finalizer(() -> lock(l)) # contended, so it calls `yield()`
+            end == (in_finalizer, false)
+        end
+        let t = Task(() -> nothing)
+            @test error_and_queued(() -> error_in_finalizer(() -> yield(t))) == (in_finalizer, false)
+            @test !istaskstarted(t)
+        end
+        @test error_and_queued() do
+            t = Task(() -> nothing)
+            ccall(:jl_set_task_tid, Cint, (Any, Cint), t, other_default_tid() - 1)
+            error_of(() -> yield(t))
+        end == (ErrorException("cannot switch to task running on another thread"), false)
+    end
+end
+
+@testset "deleting from a multiqueue heap" begin
+    heap = Base.Partr.taskheap()
+    tasks = [Task(() -> nothing) for _ in 1:100]
+    for (i, t) in enumerate(tasks)
+        t.priority = (37i % 101) % UInt16
+        heap.tasks[i] = t
+        @atomic heap.ntasks = i % Int32
+        Base.Partr.multiq_sift_up(heap, i % Int32)
+    end
+    for t in tasks
+        n = heap.ntasks
+        idx = findfirst(i -> heap.tasks[i] === t, 1:n)
+        Base.Partr.multiq_deleteat!(heap, idx % Int32)
+        rest = heap.tasks[1:n-1]
+        @test heap.ntasks == n - 1
+        @test !isassigned(heap.tasks, n)
+        @test t ∉ rest
+        @test all(i -> rest[(i - 2) ÷ 8 + 1].priority <= rest[i].priority, 2:n-1)
+        @test heap.priority == (n == 1 ? typemax(UInt16) : minimum(t -> t.priority, rest))
     end
 end
 
@@ -1976,6 +2203,40 @@ if threadpoolsize() >= 2
     end
 end
 
+# A reset must not mix the values of two rounds: the task would find the token of the next one.
+@inline function round_work(x) # returns `x`
+    y = x % UInt | 1
+    for _ in 1:10^5
+        y ⊻= y << 13; y ⊻= y >> 7; y ⊻= y << 17
+    end
+    return x + (y == 0)
+end
+function cancelled_rounds(tokens, stop)
+    v = (0, 0, 0, 0, 0) # with these, `token` is in a spill slot
+    for token in tokens
+        while true
+            v = round_work.(v)
+            (v[1] < 3 || stop[]) && break
+        end
+        Base.@cancel_check token
+        allequal(v) || return v
+        v = v .+ 1
+    end
+    return :finished
+end
+if threadpoolsize() >= 2
+    let sources = [Base.CancellationTokenSource() for _ in 1:5], stop = Threads.Atomic{Bool}(false)
+        t = Threads.@spawn cancelled_rounds(Base.CancellationToken.(sources), stop)
+        while !istaskdone(t) && t.bound_cancel_token !== sources[3]
+            GC.safepoint()
+        end
+        Base.cancel!(sources[3]) # the fourth round goes on until `stop[]`
+        sleep(0.1)
+        stop[] = true
+        @test_throws Base.CancellationRequest try fetch(t) catch e; throw(e.task.result) end
+    end
+end
+
 # Issue #65027: test for inference waiting on a reservation whose owner is compiling.
 if threadpoolsize() >= 2
     let m = Module()
@@ -2076,6 +2337,24 @@ if threadpoolsize(:default) > 1
     @test relink_race_misses(Module(), 5000) == 0
 end
 
+# A reset must not abandon the runtime while it compiles a function that is called behind a point.
+# The process would hang, since the runtime does not release its locks.
+@noinline compiled_when_called(x::Int, ::Val{N}) where {N} = (for i in 1:N; x = 3x ⊻ i; end; x)
+function call_behind_point(v, call)
+    Base.@cancel_check
+    return call ? compiled_when_called(1, v) : 0
+end
+if threadpoolsize() >= 2
+    let t = Threads.@spawn foreach(n -> call_behind_point(Val(n), true), 1:10)
+        while !istaskdone(t)
+            GC.safepoint()
+            tid = @ccall jl_get_task_tid(t::Any)::Int16
+            tid >= 0 && @ccall jl_send_preempt_signal(tid::Int16)::Cvoid
+        end
+        wait(t)
+    end
+end
+
 # Threads that create opaque closures with the same signature share a wrapper, and must wait for the
 # thread that compiles it
 @testset "concurrent opaque closure construction" begin
@@ -2146,3 +2425,134 @@ if threadpoolsize(:default) >= 3 && Base.USING_STOCK_GC
     tries = (gc_disabled_during_collection(ms * 1_000_000) for ms in 1:100)
     @test first(Iterators.filter(!isnothing, tries))
 end
+
+# Allocations on one thread must not be missing from the total while another one enables and
+# disables the GC (#64042)
+@noinline alloc100() = Memory{UInt8}(undef, 100)
+function gc_count_misses(seconds)
+    stop = Atomic{Bool}(false)
+    started = Atomic{Bool}(false)
+    toggler = @spawn begin
+        total = Ref{Int64}(0)
+        started[] = true
+        while !stop[]
+            GC.enable(false)
+            Base.gc_bytes(total) # shares the counters' cache lines, which makes a race likelier
+            GC.enable(true)
+        end
+    end
+    while !started[]
+        yield()
+    end
+    misses = 0
+    before, after = Ref{Int64}(0), Ref{Int64}(0)
+    deadline = time_ns() + seconds * 1e9
+    while time_ns() < deadline
+        for _ in 1:1000
+            Base.gc_bytes(before)
+            Base.donotdelete(alloc100())
+            # only defers the count while the GC is disabled
+            iszero(@ccall jl_gc_is_globally_enabled()::Cint) && GC.gc(false)
+            Base.gc_bytes(after)
+            misses += after[] - before[] < 100
+        end
+    end
+    stop[] = true
+    wait(toggler)
+    return misses
+end
+if threadpoolsize(:default) > 1
+    @test gc_count_misses(1) == 0
+end
+
+# Defining a method invalidates the callers of its callers, while other threads finish the
+# inference of more of them. The code of `caller` has many edges after the one to `middle`, so
+# that recording its backedges takes a while.
+threadpoolsize(:default) > 1 && @testset "defining methods while other threads infer their callers" begin
+    m = Module()
+    @eval m begin
+        base(x) = x
+        @noinline middle(x) = base(x)
+        callee(::Val) = nothing
+        const more_edges = [Base.method_instance(callee, (Val{i},)) for i in 1:1000]
+        function generator(world::UInt, source::Method, _...)
+            stub = Core.GeneratedFunctionStub(identity, Core.svec(:caller, :x, :i), Core.svec())
+            src = stub(world, source, :(return middle(x)))
+            src.edges = Any[Base.method_instance(middle, (Int,); world); more_edges]
+            return src
+        end
+        caller(x, i::Val) = $(Expr(:block, Expr(:meta, :generated, :generator), Expr(:meta, :generated_only)))
+    end
+    caller = invokelatest(getglobal, m, :caller)
+    ncalls = Atomic{Int}(0)
+    done = Atomic{Bool}(false)
+    @sync begin
+        for t in 2:threadpoolsize(:default)
+            Threads.@spawn begin
+                i = t
+                while !done[]
+                    invokelatest(caller, 0, Val(mod1(i += 7, 100)))
+                    atomic_add!(ncalls, 1)
+                    yield()
+                end
+            end
+        end
+        for n in 1:200
+            @eval m base(x::Int) = x + $n
+            # let the other threads infer `caller` for some of the `i` again
+            seen = ncalls[]
+            while ncalls[] < seen + 10
+                yield()
+            end
+        end
+        done[] = true
+    end
+    @test all(i -> invokelatest(caller, 0, Val(i)) == 200, 1:100)
+end
+
+# A method that is defined while a generator runs may be missing in its result, so the generated
+# code must not be used in a world that has this method
+threadpoolsize(:default) > 1 && @testset "defining a method while a generator runs, $options" for options in
+        ("infer=true", "infer=false", "compile=min")
+    m = Module()
+    include_string(m, "Base.Experimental.@compiler_options $options")
+    looked = Atomic{Bool}(false)
+    defined = Atomic{Bool}(false)
+    @eval m begin
+        target(::Int) = 1
+        function generator(world::UInt, source::Method, _...)
+            sig = Tuple{typeof(target), Any}
+            min_world, max_world = Ref{UInt}(1), Ref{UInt}(typemax(UInt))
+            n = length(Base._methods_by_ftype(sig, nothing, -1, world, false, min_world, max_world, Ref{Int32}(0)))
+            $looked[] = true
+            while !$defined[]
+                GC.safepoint()
+            end
+            src = Core.GeneratedFunctionStub(identity, Core.svec(:self), Core.svec())(world, source, :(return $n))
+            src.edges = Core.svec(sig, Core.methodtable)
+            src.min_world = min_world[]
+            src.max_world = max_world[]
+            return src
+        end
+        nmethods() = $(Expr(:block, Expr(:meta, :generated, :generator), Expr(:meta, :generated_only)))
+    end
+    nmethods = invokelatest(getglobal, m, :nmethods)
+    caller = @eval Module() caller() = $nmethods()
+    world = Base.get_world_counter()
+    definition = spawn_pinned(other_default_tid()) do
+        while !looked[]
+            GC.safepoint()
+        end
+        @eval m target(::String) = 2
+        defined[] = true
+    end
+    @test Base.invoke_in_world(world, nmethods) == 1
+    wait(definition)
+    @test Base.invoke_in_world(world, caller) == 1
+    @test invokelatest(nmethods) == invokelatest(caller) == 2
+    @eval m target(::Symbol) = 3
+    @test invokelatest(nmethods) == invokelatest(caller) == 3
+end
+
+# disarm the watchdog, so that it does not kill whatever this process runs next (keep this last)
+close(threads_watchdog_timer)

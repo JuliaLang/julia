@@ -16,6 +16,8 @@ function guess(a::T, b::T, c) where {T<:Timestamp}
 end
 guess(a::Date, b::Date, c) = Int64(div(value(b - a), days(c)))
 len(a::Time, b::Time, c) = Int64(div(value(b - a), tons(c)))
+# tons(c) can overflow, so divide by the unit of `c` and by its count in turn
+len(a::Time, b::Time, c::FixedTimePeriod) = div(div(value(b - a), tons(oneunit(c))), value(c))
 function len(a, b, c)
     lo, hi, st = min(a, b), max(a, b), abs(c)
     i = guess(a, b, c)
@@ -67,12 +69,15 @@ function in(x::T, r::StepRange{T}) where T<:TimeType
     n >= 1 && n <= length(r) && r[n] == x
 end
 
-Base.iterate(r::StepRange{<:TimeType}) = length(r) <= 0 ? nothing : (r.start, (length(r), 1))
+Base.iterate(r::StepRange{<:TimeType}) = length(r) <= 0 ? nothing : (r.start, (length(r), Int64(1)))
 Base.iterate(r::StepRange{<:TimeType}, (l, i)) = l <= i ? nothing : (r.start + r.step * i, (l, i + 1))
 
 +(x::Period, r::AbstractRange{<:TimeType}) = (x + first(r)):step(r):(x + last(r))
 +(r::AbstractRange{<:TimeType}, x::Period) = x + r
 -(r::AbstractRange{<:TimeType}, x::Period) = (first(r)-x):step(r):(last(r)-x)
+# A `Time` wraps around at midnight, which a range can't represent, so return a `Vector`
++(x::Period, r::AbstractRange{Time}) = x .+ r
+-(r::AbstractRange{Time}, x::Period) = r .- x
 *(x::Period, r::AbstractRange{<:Real}) = (x * first(r)):(x * step(r)):(x * last(r))
 *(r::AbstractRange{<:Real}, x::Period) = x * r
 /(r::AbstractRange{<:P}, x::P) where {P<:Period} = (first(r)/x):(step(r)/x):(last(r)/x)

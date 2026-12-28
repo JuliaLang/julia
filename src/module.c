@@ -102,7 +102,8 @@ struct implicit_search_resolution {
     int saw_cycle;
     int should_be_reexported;  // Set if resolved through a using with JL_MODULE_USING_REEXPORT
     //// Not semantic, but used for reflection.
-    // If non-null, the unique module from which this binding was imported
+    // If non-null, the module from which this binding was imported. If several modules provide the
+    // same binding or constant, this is the one of the earliest `using`.
     jl_module_t *debug_only_import_from;
     // If non-null, the unique binding imported. For PARTITION_KIND_IMPLICIT_GLOBAL, always matches binding_or_const.
     // Must have trust_cache = 0.
@@ -118,7 +119,7 @@ struct implicit_search_resolution {
     size_t deprecation_flags;
 };
 
-static const size_t DEPWARN_FLAGS = PARTITION_FLAG_DEPRECATED | PARTITION_FLAG_DEPWARN | PARTITION_FLAG_IMPLICITLY_DEPRECATED;
+#define DEPWARN_FLAGS (PARTITION_FLAG_DEPRECATED | PARTITION_FLAG_DEPWARN | PARTITION_FLAG_IMPLICITLY_DEPRECATED)
 
 // Flags to carry over when replacing a partition. Deprecation set by implicit resolution
 // belongs to the imported binding, so it does not survive replacement; explicitly set
@@ -174,9 +175,8 @@ static void update_implicit_resolution(struct implicit_search_resolution *to_upd
         // import was (`impstate`/`depimpstate` keep deprecated and non-deprecated resolutions
         // apart, so this only OR-s together same-strength imports).
         to_update->deprecation_flags |= resolution.deprecation_flags;
-        if (resolution.debug_only_import_from != to_update->debug_only_import_from) {
-            to_update->debug_only_import_from = NULL;
-        }
+        // The `using`s are visited from the last to the first, so this keeps the earliest
+        to_update->debug_only_import_from = resolution.debug_only_import_from;
         if (resolution.debug_only_ultimate_binding != to_update->debug_only_ultimate_binding) {
             to_update->debug_only_ultimate_binding = NULL;
         }
@@ -817,6 +817,11 @@ JL_DLLEXPORT void jl_set_module_nospecialize(jl_module_t *self, int on)
     self->nospecialize = (on ? -1 : 0);
 }
 
+JL_DLLEXPORT int jl_get_module_nospecialize(jl_module_t *m)
+{
+    return m->nospecialize != 0;
+}
+
 JL_DLLEXPORT void jl_set_module_optlevel(jl_module_t *self, int lvl)
 {
     self->optlevel = lvl;
@@ -950,7 +955,7 @@ void check_safe_newbinding(jl_module_t *m, jl_sym_t *var)
     }
 }
 
-static jl_module_t *jl_binding_dbgmodule(jl_binding_t *b) JL_CANSAFEPOINT JL_GLOBALLY_ROOTED;
+static jl_module_t *jl_binding_dbgmodule(jl_binding_t *b, jl_sym_t **name) JL_CANSAFEPOINT JL_GLOBALLY_ROOTED;
 
 // Raise the error for a write to a binding that is not a writable global.
 static void JL_NORETURN jl_binding_not_writable_error(jl_binding_t *b, jl_module_t *m, jl_sym_t *s, enum jl_partition_kind kind) JL_CANSAFEPOINT
@@ -968,13 +973,14 @@ static void JL_NORETURN jl_binding_not_writable_error(jl_binding_t *b, jl_module
                     jl_symbol_name(m->name), jl_symbol_name(s));
     }
     else {
-        jl_module_t *from = jl_binding_dbgmodule(b);
+        jl_sym_t *from_name;
+        jl_module_t *from = jl_binding_dbgmodule(b, &from_name);
         if (from == m || !from)
             jl_errorf("cannot assign a value to imported variable %s.%s",
                       jl_symbol_name(m->name), jl_symbol_name(s));
         else
             jl_errorf("cannot assign a value to imported variable %s.%s from module %s",
-                      jl_symbol_name(from->name), jl_symbol_name(s), jl_symbol_name(m->name));
+                      jl_symbol_name(from->name), jl_symbol_name(from_name), jl_symbol_name(m->name));
     }
 }
 
@@ -1000,20 +1006,40 @@ JL_DLLEXPORT jl_binding_t *jl_get_binding_wr(jl_module_t *m JL_PROPAGATES_ROOT, 
     return b;
 }
 
-// return module of binding
-JL_DLLEXPORT jl_module_t *jl_get_module_of_binding(jl_module_t *m, jl_sym_t *var) JL_CANSAFEPOINT
+// Implementation of the two functions below. If there is no unique binding at the end, because a
+// constant was implicitly imported from several bindings, set `*unique` to 0 and return the binding
+// that has these implicit imports.
+static jl_binding_t *get_ultimate_binding(jl_binding_t *b, size_t world, int *unique) JL_CANSAFEPOINT
 {
-    size_t world = jl_current_task->world_age;
-    jl_binding_t *b = jl_get_module_binding(m, var, 1);
+    *unique = 1;
     jl_binding_partition_t *bpart = jl_get_binding_partition(b, world);
     jl_walk_binding_inplace(&b, &bpart, world);
     if (jl_binding_kind(bpart) == PARTITION_KIND_IMPLICIT_CONST) {
         struct implicit_search_resolution resolution = jl_resolve_implicit_import(b, NULL, world, 0);
-        if (!resolution.debug_only_ultimate_binding)
-            jl_error("Constant binding was imported from multiple modules");
-        b = resolution.debug_only_ultimate_binding;
+        if (resolution.debug_only_ultimate_binding)
+            b = resolution.debug_only_ultimate_binding;
+        else
+            *unique = 0;
     }
-    return b ? b->globalref->mod : m;
+    return b;
+}
+
+// Follow the imports of `b` in `world`, including implicit imports of constants, and return the
+// binding at the end. Its name can differ from that of `b` (`using A: x as y`). A constant that
+// comes from several bindings is only followed to the binding that imports it from all of them.
+JL_DLLEXPORT jl_binding_t *jl_get_ultimate_binding(jl_binding_t *b, size_t world) JL_CANSAFEPOINT
+{
+    int unique;
+    return get_ultimate_binding(b, world, &unique);
+}
+
+// Return the module of the binding that `var` resolves to in `m`, or NULL if `var` is a constant
+// that was implicitly imported from several bindings, so that no single module owns it.
+JL_DLLEXPORT jl_module_t *jl_get_module_of_binding(jl_module_t *m, jl_sym_t *var) JL_CANSAFEPOINT
+{
+    int unique;
+    jl_binding_t *b = get_ultimate_binding(jl_get_module_binding(m, var, 1), jl_current_task->world_age, &unique);
+    return unique ? b->globalref->mod : NULL;
 }
 
 static NOINLINE void print_backdate_admonition(jl_binding_t *b) JL_NOTSAFEPOINT
@@ -1229,18 +1255,97 @@ JL_DLLEXPORT jl_value_t *jl_bpart_get_restriction_value(jl_binding_partition_t *
 
 // for error message printing: look up the module that exported a binding to m as var
 // this might not be the same as the owner of the binding, since the binding itself may itself have been imported from elsewhere
-static jl_module_t *jl_binding_dbgmodule(jl_binding_t *b)
+// `*name` is set to the name in that module, which is different from var after `using A: x as var`
+static jl_module_t *jl_binding_dbgmodule(jl_binding_t *b, jl_sym_t **name)
 {
+    *name = b->globalref->name;
     jl_binding_partition_t *bpart = jl_get_binding_partition(b, jl_current_task->world_age);
     enum jl_partition_kind kind = jl_binding_kind(bpart);
     if (jl_bkind_is_some_binding_import(kind) || jl_bkind_is_some_cyclic_import(kind)) {
-        return ((jl_binding_t*)bpart->restriction)->globalref->mod;
+        jl_globalref_t *gr = ((jl_binding_t*)bpart->restriction)->globalref;
+        *name = gr->name;
+        return gr->mod;
     }
     if (kind == PARTITION_KIND_IMPLICIT_CONST) {
         struct implicit_search_resolution resolution = jl_resolve_implicit_import(b, NULL, jl_current_task->world_age, 1);
         return resolution.debug_only_import_from;
     }
     return b->globalref->mod;
+}
+
+// Raise the error for a method definition by the name `b`, which refers to the non-constant global
+// `ownerb` (`b` itself, or what it was explicitly imported from).
+static void JL_NORETURN jl_nonconst_function_name_error(jl_binding_t *b, jl_binding_t *ownerb) JL_CANSAFEPOINT
+{
+    const char *name = jl_symbol_name(b->globalref->name);
+    const char *owner = jl_module_debug_name(ownerb->globalref->mod);
+    const char *owner_name = jl_symbol_name(ownerb->globalref->name);
+    jl_value_t *v = jl_atomic_load_relaxed(&ownerb->value);
+    JL_GC_PUSH1(&v);
+    // For any other value, the qualified definition would add a call method to all instances of its type
+    if (v && (jl_is_type(v) || jl_isa(v, (jl_value_t*)jl_function_type)))
+        jl_errorf("cannot define function %s; it already refers to the non-constant global variable %s.%s.\n"
+                  "Hint: To add a method to the current value of `%s`, qualify the name as `%s.%s` in the method signature.",
+                  name, owner, owner_name, name, jl_symbol_name(b->globalref->mod->name), name);
+    jl_errorf("cannot define function %s; it already refers to the non-constant global variable %s.%s.",
+              name, owner, owner_name);
+}
+
+// Print the name of `m` and of the modules that contain it, as in an `import` of it. Unlike
+// `jl_static_show`, this does not leave out `Main`.
+static void print_module_path(JL_STREAM *s, jl_module_t *m) JL_CANSAFEPOINT
+{
+    if (m->parent != m && m != jl_base_module && m != jl_core_module) {
+        print_module_path(s, m->parent);
+        jl_printf(s, ".");
+    }
+    jl_static_show_symbol(s, m->name);
+}
+
+// `from` and `from_name` are what `jl_binding_dbgmodule` returned for `b`
+static NOINLINE void print_constructor_admonition(jl_binding_t *b, jl_module_t *from, jl_sym_t *from_name, int is_implicit) JL_CANSAFEPOINT
+{
+    // People copy the code in the hints, so it must be valid also for an operator or a nested module
+    ios_t name, source_name, path, qualifier;
+    ios_mem(&name, 0);
+    ios_mem(&source_name, 0);
+    ios_mem(&path, 0);
+    ios_mem(&qualifier, 0);
+    jl_static_show_symbol((JL_STREAM*)&name, b->globalref->name);
+    jl_static_show_symbol((JL_STREAM*)&source_name, from_name);
+    if (from) {
+        print_module_path((JL_STREAM*)&path, from);
+        // `using A.B` makes `B` available, but not `A`. `using A.B: T` makes neither available.
+        if (is_implicit)
+            jl_static_show_symbol((JL_STREAM*)&qualifier, from->name);
+        else
+            print_module_path((JL_STREAM*)&qualifier, from);
+    }
+    else {
+        ios_puts(jl_module_debug_name(from), &path);
+        ios_puts(jl_module_debug_name(from), &qualifier);
+    }
+    ios_putc('\0', &name);
+    ios_putc('\0', &source_name);
+    ios_putc('\0', &path);
+    ios_putc('\0', &qualifier);
+    jl_printf(JL_STDERR, "WARNING: Constructor for type \"%s\" was extended in `%s` without explicit qualification or import.\n",
+        jl_symbol_name(b->globalref->name), jl_module_debug_name(b->globalref->mod));
+    int line = jl_atomic_load_relaxed(&jl_lineno);
+    if (line > 0)
+        jl_printf(JL_STDERR, "  likely near %s:%d\n", jl_atomic_load_relaxed(&jl_filename), line);
+    int renamed = from_name != b->globalref->name;
+    jl_printf(JL_STDERR, "  NOTE: Assumed \"%s\" refers to `%s.%s`. This behavior is deprecated and may differ in future versions.\n"
+                         "  NOTE: This behavior may have differed in Julia versions prior to 1.12.\n"
+                         "  Hint: If you intended to create a new generic function of the same name, use `function %s end`.\n"
+                         "  Hint: To silence the warning, qualify `%s` as `%s.%s` in the method signature or explicitly `import %s: %s%s%s`.\n",
+        jl_symbol_name(b->globalref->name), path.buf, source_name.buf,
+        name.buf, name.buf, qualifier.buf, source_name.buf,
+        path.buf, source_name.buf, renamed ? " as " : "", renamed ? name.buf : "");
+    ios_close(&name);
+    ios_close(&source_name);
+    ios_close(&path);
+    ios_close(&qualifier);
 }
 
 // Look at the given binding and decide whether to add a new method to an existing generic function
@@ -1257,9 +1362,6 @@ JL_DLLEXPORT jl_value_t *jl_get_existing_strong_gf(jl_binding_t *b, size_t new_w
         check_safe_newbinding(b->globalref->mod, b->globalref->name);
         return NULL;
     }
-    if (!jl_bkind_is_some_import(kind)) {
-        jl_errorf("cannot define function %s; it already has a value", jl_symbol_name(b->globalref->name));
-    }
     jl_binding_t *ownerb = b;
     jl_walk_binding_inplace(&ownerb, &bpart, new_world);
     jl_value_t *f = NULL;
@@ -1270,10 +1372,13 @@ JL_DLLEXPORT jl_value_t *jl_get_existing_strong_gf(jl_binding_t *b, size_t new_w
             check_safe_newbinding(b->globalref->mod, b->globalref->name);
             return NULL;
         }
-        jl_module_t *from = jl_binding_dbgmodule(b);
+        if (jl_binding_kind(bpart) == PARTITION_KIND_GLOBAL)
+            jl_nonconst_function_name_error(b, ownerb);
+        jl_sym_t *from_name;
+        jl_module_t *from = jl_binding_dbgmodule(b, &from_name);
         assert(from); // Can only be NULL if implicit, which we excluded above
         jl_errorf("invalid method definition in %s: imported function %s.%s does not exist",
-                    jl_module_debug_name(b->globalref->mod), jl_module_debug_name(from), jl_symbol_name(b->globalref->name));
+                    jl_module_debug_name(b->globalref->mod), jl_module_debug_name(from), jl_symbol_name(from_name));
     }
     int istype = f && jl_is_type(f);
     if (!istype) {
@@ -1284,30 +1389,24 @@ JL_DLLEXPORT jl_value_t *jl_get_existing_strong_gf(jl_binding_t *b, size_t new_w
         else if (kind != PARTITION_KIND_IMPORTED) {
             // TODO: we might want to require explicitly importing types to add constructors
             //       or we might want to drop this error entirely
-            jl_module_t *from = jl_binding_dbgmodule(b);
+            jl_sym_t *from_name;
+            jl_module_t *from = jl_binding_dbgmodule(b, &from_name);
             assert(from); // Can only be NULL if implicit, which we excluded above
             jl_errorf("invalid method definition in %s: function %s.%s must be explicitly imported to be extended",
-                        jl_module_debug_name(b->globalref->mod), jl_module_debug_name(from), jl_symbol_name(b->globalref->name));
+                        jl_module_debug_name(b->globalref->mod), jl_module_debug_name(from), jl_symbol_name(from_name));
         }
     }
     else if (kind != PARTITION_KIND_IMPORTED) {
         int should_error = strcmp(jl_symbol_name(b->globalref->name), "=>") == 0;
-        jl_module_t *from = jl_binding_dbgmodule(b);
+        jl_sym_t *from_name;
+        jl_module_t *from = jl_binding_dbgmodule(b, &from_name);
         if (should_error) {
             jl_errorf("invalid method definition in %s: function %s.%s must be explicitly imported to be extended",
-                        jl_module_debug_name(b->globalref->mod), from ? jl_module_debug_name(from) : "<multiple modules>", jl_symbol_name(b->globalref->name));
+                        jl_module_debug_name(b->globalref->mod), jl_module_debug_name(from), jl_symbol_name(from_name));
         }
         else if (!(jl_atomic_fetch_or_relaxed(&b->flags, BINDING_FLAG_DID_PRINT_IMPLICIT_IMPORT_ADMONITION) &
                                               BINDING_FLAG_DID_PRINT_IMPLICIT_IMPORT_ADMONITION)) {
-            jl_printf(JL_STDERR, "WARNING: Constructor for type \"%s\" was extended in `%s` without explicit qualification or import.\n"
-                                 "  NOTE: Assumed \"%s\" refers to `%s.%s`. This behavior is deprecated and may differ in future versions.\n"
-                                 "  NOTE: This behavior may have differed in Julia versions prior to 1.12.\n"
-                                 "  Hint: If you intended to create a new generic function of the same name, use `function %s end`.\n"
-                                 "  Hint: To silence the warning, qualify `%s` as `%s.%s` in the method signature or explicitly `import %s: %s`.\n",
-                jl_symbol_name(b->globalref->name), jl_module_debug_name(b->globalref->mod),
-                jl_symbol_name(b->globalref->name), jl_module_debug_name(from), jl_symbol_name(b->globalref->name),
-                jl_symbol_name(b->globalref->name), jl_symbol_name(b->globalref->name), jl_module_debug_name(from), jl_symbol_name(b->globalref->name),
-                jl_module_debug_name(from), jl_symbol_name(b->globalref->name));
+            print_constructor_admonition(b, from, from_name, jl_bkind_is_some_implicit(kind));
         }
     }
     return f;
@@ -1356,9 +1455,6 @@ JL_DLLEXPORT int jl_is_imported(jl_module_t *m, jl_sym_t *var)
     jl_binding_partition_t *bpart = jl_get_binding_partition(b, jl_current_task->world_age);
     return b && jl_binding_kind(bpart) == PARTITION_KIND_IMPORTED;
 }
-
-extern _Atomic(const char *) jl_filename;
-extern _Atomic(int) jl_lineno;
 
 static char const dep_message_prefix[] = "_dep_message_";
 
@@ -1648,14 +1744,44 @@ JL_DLLEXPORT void jl_import_module(jl_task_t *ct, jl_module_t *JL_NONNULL m, jl_
     jl_declare_constant_val2(b, m, name, (jl_value_t*)import, PARTITION_KIND_CONST_IMPORT);
 }
 
+// Drop the entries of `users`, a list like `usings_backedges`, whose module was freed. If
+// `unwrap` is set, replace the remaining WeakRefs by their modules.
+static void filter_usings_backedges(jl_array_t *users, int unwrap) JL_CANSAFEPOINT
+{
+    size_t i, ins = 0, n = jl_array_nrows(users);
+    for (i = 0; i < n; i++) {
+        jl_value_t *edge = jl_array_ptr_ref(users, i);
+        jl_value_t *user = edge;
+        if (jl_typetagis(edge, jl_weakref_type))
+            user = jl_atomic_load_relaxed(&((jl_weakref_t*)edge)->value);
+        if (user == jl_nothing)
+            continue;
+        jl_array_ptr_set(users, ins, unwrap ? user : edge);
+        ins++;
+    }
+    jl_array_del_end(users, n - ins);
+}
+
+// Record that `to` is `using` `from`. This must not keep `to` alive, so it is held by a
+// WeakRef, except if it is in an image and never freed (or if WeakRef does not exist yet).
 void jl_add_usings_backedge(jl_module_t *from, jl_module_t *to)
 {
+    jl_value_t *edge = (jl_value_t*)to;
+    JL_GC_PUSH1(&edge);
+    // not `jl_object_in_image`, which doesn't know an image that is still being loaded
+    if (jl_weakref_type != NULL && !jl_astaggedvalue(to)->bits.perm)
+        edge = (jl_value_t*)jl_gc_new_weakref(edge);
     JL_LOCK(&from->lock);
     if (from->usings_backedges == jl_nothing) {
         jl_gc_write(from, from->usings_backedges, jl_value_t, (jl_value_t*)jl_alloc_vec_any(0));
     }
-    jl_array_ptr_1d_push((jl_array_t*)from->usings_backedges, (jl_value_t*)to);
+    jl_array_t *users = (jl_array_t*)from->usings_backedges;
+    // make room before the list has to grow
+    if (jl_array_nrows(users) == jl_array_maxsize(users))
+        filter_usings_backedges(users, 0);
+    jl_array_ptr_1d_push(users, edge);
     JL_UNLOCK(&from->lock);
+    JL_GC_POP();
 }
 
 void jl_module_initial_using(jl_module_t *to, jl_module_t *from)
@@ -1756,11 +1882,19 @@ JL_DLLEXPORT void jl_module_using(jl_module_t *to, jl_module_t *from, size_t fla
     JL_UNLOCK(&world_counter_lock);
 }
 
+// Return a new list of the modules that are `using` `m`, or `nothing` if there never were any
 JL_DLLEXPORT jl_value_t *jl_get_module_usings_backedges(jl_module_t *m)
 {
-    // We assume the caller holds the world_counter_lock, which is the only place we set this
-    // TODO: We may want to make this more precise with the module lock
-    return m->usings_backedges;
+    jl_value_t *users = jl_nothing;
+    JL_GC_PUSH1(&users);
+    JL_LOCK(&m->lock);
+    if (m->usings_backedges != jl_nothing) {
+        users = (jl_value_t*)jl_array_copy((jl_array_t*)m->usings_backedges);
+        filter_usings_backedges((jl_array_t*)users, 1);
+    }
+    JL_UNLOCK(&m->lock);
+    JL_GC_POP();
+    return users;
 }
 
 JL_DLLEXPORT size_t jl_module_scanned_methods_length(jl_module_t *m) JL_CANSAFEPOINT
@@ -2306,9 +2440,10 @@ void jl_binding_deprecation_warning(jl_binding_t *b)
     jl_binding_dep_message(b, jl_current_task->world_age);
 
     if (jl_options.depwarn != JL_OPTIONS_DEPWARN_ERROR) {
-        if (jl_atomic_load_relaxed(&jl_lineno) != 0) {
-            jl_printf(JL_STDERR, "  likely near %s:%d\n", jl_atomic_load_relaxed(&jl_filename), jl_atomic_load_relaxed(&jl_lineno));
-        }
+        const char *file;
+        int line;
+        if (jl_user_codeloc(&file, &line))
+            jl_printf(JL_STDERR, "  likely near %s:%d\n", file, line);
     }
 
     if (jl_options.depwarn == JL_OPTIONS_DEPWARN_ERROR) {

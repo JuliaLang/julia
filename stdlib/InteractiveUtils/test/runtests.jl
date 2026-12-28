@@ -29,6 +29,34 @@ struct B20086{T,N} <: A20086{T,N} end
 @test subtypes(A20086{T,3} where T) == [B20086{T,3} where T]
 @test subtypes(A20086{Int,3}) == [B20086{Int,3}]
 
+# Issue #50354: `subtypes` finds the types in modules made with `Module()`
+abstract type A50354 end
+module M50354
+    const constructed = Module(:OtherName) # its parent is `Main`, not `M50354`
+    # the search must enter each module only once
+    const alias = constructed
+    const enclosing = parentmodule(M50354)
+end
+@testset "subtypes in constructed modules" begin
+    m = M50354.constructed
+    @eval m abstract type Foo end
+    @eval m struct Bar <: Foo end
+    @eval m struct Baz <: $A50354 end
+    @eval m module Inner
+        struct Qux <: $A50354 end
+    end
+    @test subtypes(m.Foo) == [m.Bar]
+    @test subtypes(A50354) == [m.Baz, m.Inner.Qux]
+    # a search in one module stays in that module and its submodules
+    @test isempty(subtypes(M50354, A50354))
+
+    # no binding refers to this module
+    unbound = Module()
+    @eval unbound abstract type Foo end
+    @eval unbound struct Bar <: Foo end
+    @test subtypes(unbound.Foo) == [unbound.Bar]
+end
+
 # supertypes
 @test supertypes(B20086) == (B20086, A20086, Any)
 @test supertypes(B20086{Int}) == (B20086{Int}, A20086{Int}, Any)
@@ -155,6 +183,38 @@ tag = "ANY"
     @test warntype_hastag(g, Tuple{Float64}, "::Float64")
 end
 
+# issue #30448
+struct ConstArrayField
+    a::Vector{Int}
+end
+const const_array = collect(1:1000)
+const const_array_field = ConstArrayField(collect(1:1000))
+@testset "code_warntype abbreviates constant arrays" begin
+    array_plus(x) = const_array .+ x
+    field_plus(x) = const_array_field.a .+ x
+    for f in (array_plus, field_plus)
+        # an explicit `io` decides with its `:limit` property
+        full = sprint(code_warntype, f, Tuple{Int})
+        @test occursin("498, 499, 500, 501, 502", full)
+        @test sprint(code_warntype, f, Tuple{Int}; context=:limit=>false) == full
+        limited = sprint(code_warntype, f, Tuple{Int}; context=:limit=>true)
+        @test occursin("::Core.Const(", limited)
+        @test occursin("9, 10  …  991, 992", limited)
+        @test !occursin("499, 500, 501", limited)
+        # the default output is always abbreviated
+        for show_warntype in (() -> code_warntype(f, Tuple{Int}),
+                              () -> code_warntype(Tuple{typeof(f), Int}),
+                              () -> @code_warntype f(1))
+            output = mktemp() do _, io
+                redirect_stdout(show_warntype, io)
+                seekstart(io)
+                read(io, String)
+            end
+            @test output == limited
+        end
+    end
+end
+
 end # module WarnType
 
 # Adds test for PR #17636
@@ -277,6 +337,19 @@ end
             @test occursin(r"99999 virtual cores; \d+ effective\)", read(setenv(
                 `$exename -e 'using InteractiveUtils; versioninfo()'`,
                 [home, "JULIA_CPU_THREADS=99999"]), String))
+
+            # the system may not provide any information about the CPUs (#41768)
+            code = """
+                using InteractiveUtils
+                @eval Sys cpu_info() = Base.uv_error("uv_cpu_info", Base.UV_EACCES)
+                versioninfo()
+                versioninfo(verbose=true)
+                @eval Sys cpu_info() = CPUinfo[]
+                versioninfo()
+                """
+            ver = read(`$exename -e $code`, String)
+            @test count(r"^  CPU: \d+ × \S+$"m, ver) == 3
+            @test count(r"^Threads: "m, ver) == 3
         end
     end
 end
@@ -288,6 +361,20 @@ const curmod_str = curmod === Main ? "Main" : join(curmod_name, ".")
 @test_throws ErrorException("\"this_is_not_defined\" is not defined in module $curmod_str") @which this_is_not_defined
 # issue #13264
 @test (@which vcat(1...)).name === :vcat
+
+@testset "no matching method (#36932)" begin
+    f36932(x::Int, y) = 1
+    f36932(x, y::Int) = 2
+    msg = "MethodError: no method matching invoke sin(::Symbol)\n"
+    candidates = "\nClosest candidates are:\n  sin("
+    for err in (msg, candidates)
+        @test_throws err @which sin(:a)
+        @test_throws err @which sin(::Symbol)
+        @test_throws err @functionloc sin(:a)
+        @test_throws err @code_llvm sin(:a)
+    end
+    @test_throws "(::$Int, ::$Int) is ambiguous.\n\nCandidates:\n" @which f36932(1, 2)
+end
 
 @testset "@methods" begin
     ms = @methods sort(::AbstractVector)
@@ -729,6 +816,15 @@ end # module ReflectionTest
 @test !isempty(sprint(code_native, f18883, Tuple{}))
 @test !isempty(sprint(code_native, (typeof(f18883),)))
 
+# Issue #54577, the function signature and the locations of variables are debug info
+f54577(x) = x
+@testset "$freflect with debuginfo=:none" for freflect in (code_llvm, code_native)
+    output(debuginfo) = sprint(io -> freflect(io, f54577, (Int,); debuginfo))
+    @test occursin("; Function Signature: ", output(:source))
+    @test !occursin("Function Signature", output(:none))
+    @test !occursin("DEBUG_VALUE", output(:none))
+end
+
 ix86 = r"i[356]86"
 
 if Sys.ARCH === :x86_64 || occursin(ix86, string(Sys.ARCH))
@@ -742,15 +838,19 @@ if Sys.ARCH === :x86_64 || occursin(ix86, string(Sys.ARCH))
     code_native(buf, linear_foo, (), syntax = :att, debuginfo = :none)
     output = replace(String(take!(buf)), r"#[^\r\n]+" => "")
     @test occursin(rgx, output)
+    # the directive has to name the syntax that the instructions are in
+    @test occursin(".att_syntax", output)
 
     #test that the code output is intel syntax by checking it has no occurrences of '%'
     code_native(buf, linear_foo, (), syntax = :intel, debuginfo = :none)
     output = replace(String(take!(buf)), r"#[^\r\n]+" => "")
     @test !occursin(rgx, output)
+    @test occursin(".intel_syntax noprefix", output)
 
     code_native(buf, linear_foo, (), debuginfo = :none)
     output = replace(String(take!(buf)), r"#[^\r\n]+" => "")
     @test !occursin(rgx, output)
+    @test occursin(".intel_syntax noprefix", output)
     @test_throws "'debuginfo' must be either :source or :none" code_native(buf, linear_foo, (), debuginfo = :bad)
     @test_throws "'syntax' must be either :intel or :att" code_native(buf, linear_foo, (), syntax = :bad)
 
@@ -780,6 +880,12 @@ let output = sprint(io -> code_native(io, native_type_arg, (Type{Int},); dump_mo
     @test !occursin("jl_fptr_wait_for_compiled", output)
 end
 
+# `code_native` compiles the function again to print it, make sure that this can call library functions
+native_libcall(x) = ccall("llvm.sin.f64", llvmcall, Float64, (Float64,), x)
+let output = sprint(io -> code_native(io, native_libcall, (Float64,); debuginfo=:none))
+    @test occursin(r"\b_?sin\b", output)
+end
+
 @testset "error message" begin
     err = ErrorException("expression is not a function call or symbol")
     @test_throws err @code_lowered ""
@@ -788,6 +894,10 @@ end
 
     @test_throws "dot expressions are not lowered to a single function call" @which a .= 1 + 2
     @test_throws "syntax:" @eval @which round(1; digits(3))
+
+    # issue #40073: no argument at all
+    @test_throws "@code_warntype expects one non-keyword argument" @eval @code_warntype
+    @test_throws "@code_typed expects one non-keyword argument" @eval @code_typed
 end
 
 using InteractiveUtils: editor, editor_matches, define_editor, find_source, EDITOR_CALLBACKS
@@ -898,6 +1008,33 @@ end
             @test_throws ErrorException("no editor found") edit("a.txt")
         end
     end
+
+    # If the default editor cannot be run, the error says how to choose one (#55839).
+    function edit_error(path, editor)
+        withenv("JULIA_EDITOR" => editor, "VISUAL" => nothing, "EDITOR" => nothing) do
+            try
+                edit(path)
+            catch e
+                e
+            end
+        end
+    end
+    with_editor_callbacks() do
+        define_editor((cmd, path, line, column) -> `$(joinpath(@__DIR__, "missing-editor")) $path`, r".*")
+        for (editor, hint) in ((nothing, true), ("myed", false))
+            err = edit_error("a.txt", editor)
+            @test err isa Base.IOError && err.code == Base.UV_ENOENT
+            msg = sprint(showerror, err)
+            @test startswith(msg, "IOError: could not spawn `")
+            @test occursin("JULIA_EDITOR", msg) == hint
+        end
+    end
+    if Sys.iswindows()
+        # The default is the program associated with the file. A missing file cannot be opened.
+        err = edit_error(tempname(), nothing)
+        @test err isa SystemError && err.extrainfo.errnum != 0
+        @test occursin("JULIA_EDITOR", sprint(showerror, err))
+    end
 end
 
 @testset "find_source" begin
@@ -910,6 +1047,11 @@ end
             base_file = find_source("int.jl")
             @test isabspath(base_file) && isfile(base_file) && basename(base_file) == "int.jl"
             @test find_source(base_file) == base_file
+            # a file in the current directory comes first, but not for the location of a definition
+            foreach(touch, ("int.jl", "version.jl"))
+            @test find_source("int.jl") == "int.jl"
+            version_file, _ = InteractiveUtils.varloc(Base, :VERSION)
+            @test isabspath(version_file) && isfile(version_file) && basename(version_file) == "version.jl"
         end
     end
 end
@@ -1248,6 +1390,21 @@ let # specifying calls as argtypes (incl. arg0) should be supported
     end), Int)); true)
 end
 
+@testset "builtin functions have no Julia code (#49197)" begin
+    for f in (typeof, isa, Core.Intrinsics.add_int)
+        argtypes = (typeof(f), Int, Int)
+        str = sprint(code_warntype, argtypes)
+        @test endswith(str, "\n  builtin function, which has no Julia code to infer\n")
+        @test sprint(code_warntype, f, (Int, Int)) == str
+        for code_f in (code_llvm, code_native)
+            @test_throws ArgumentError("argument is not a generic function") code_f(devnull, argtypes)
+            @test_throws ArgumentError("argument is not a generic function") code_f(devnull, f, (Int, Int))
+        end
+    end
+    @test_throws ArgumentError("argument is not a generic function") @code_llvm typeof(1)
+    @test_throws ArgumentError("argument is not a generic function") @code_native typeof(1)
+end
+
 @testset "code_llvm on opaque_closure" begin
     let ci = code_typed(+, (Int, Int))[1][1]
         ir = Core.Compiler.inflate_ir(ci)
@@ -1272,6 +1429,80 @@ end
             @test (@code_native a[begin:end]) === nothing
         end
     end
+end
+
+# macros that use reflection macros with an indexing expression and other macros of their own module
+module PrivateMacroInIndex
+using InteractiveUtils
+macro one()
+    return 1
+end
+macro id(i)
+    return esc(i)
+end
+macro last_index()
+    return esc(:end)
+end
+macro which_one(A)
+    return :(@which $(esc(A))[@one()])
+end
+macro which_one_end(A)
+    return :(@which $(esc(A))[@one(), @id(end)])
+end
+macro which_set_one(A)
+    return :(@which $(esc(A))[@one()] = @one())
+end
+macro which_in_array()
+    return :(@which @id([1, 2])[1])
+end
+macro which_index(A, i)
+    return :(@which $(esc(A))[$(esc(i))])
+end
+macro typed_one(A)
+    return :(@code_typed $(esc(A))[@one()])
+end
+module Other
+using ..PrivateMacroInIndex: @which_index
+macro two()
+    return 2
+end
+macro which_two(A)
+    return :(@which_index $(esc(A)) @two())
+end
+end
+end
+
+@testset "macros in the index in gen_call_with_extracted_types users" begin
+    # The macros have to be found whether or not the module of the caller has some with the same names.
+    callers = :(macro one() "" end; macro two() "" end; macro id(i) "" end)
+    for def in (nothing, callers)
+        m = Module()
+        Core.eval(m, :(const P = $PrivateMacroInIndex; const A = [1 2; 3 4]; $def))
+        @test Core.eval(m, :(P.@which_one A)) == which(getindex, (Matrix{Int}, Int))
+        @test Core.eval(m, :(P.@which_one_end A)) == which(getindex, (Matrix{Int}, Int, Int))
+        @test Core.eval(m, :(P.@which_set_one A)) == which(setindex!, (Matrix{Int}, Int, Int))
+        @test Core.eval(m, :(P.@which_in_array)) == which(getindex, (Vector{Int}, Int))
+        @test Core.eval(m, :(P.@which_index A P.@one())) == which(getindex, (Matrix{Int}, Int))
+        @test Core.eval(m, :(P.Other.@which_two A)) == which(getindex, (Matrix{Int}, Int))
+        @test Core.eval(m, :(P.@typed_one A)).second == Int
+    end
+
+    # `end` belongs to the innermost indexing expression around it, also if a macro returns it
+    A = [1 2; 3 4]
+    @test (@which A[PrivateMacroInIndex.@last_index]) == which(getindex, (Matrix{Int}, Int))
+    @test (@which A[1, A[PrivateMacroInIndex.@last_index]:end]) == which(getindex, (Matrix{Int}, Int, UnitRange{Int}))
+    @test A[(@which A[1]) isa Method ? end : 1] == 4
+
+    # `begin` and `end` after a splatted index
+    @test (@which A[(1,)..., begin]) == which(getindex, (Matrix{Int}, Int, Int))
+    @test (@which A[(1,)..., end]) == which(getindex, (Matrix{Int}, Int, Int))
+
+    # the array is evaluated only once, and can use the type parameters
+    n = 0
+    f() = (n += 1; A)
+    @test (@which f()[begin, end]) == which(getindex, (Matrix{Int}, Int, Int))
+    @test n == 1
+    @test (@which fill(T, 2)[end] where {T}) == which(getindex, (Vector{TypeVar}, Int))
 end
 
 @test Base.infer_effects(sin, (Int,)) == InteractiveUtils.@infer_effects sin(42)
@@ -1434,6 +1665,16 @@ const _interactiveutils_some_var_ = 0
             !occursin(r"^precompile\(Tuple\{(typeof\()?Base\.Compiler\.IRShow\.", l)
     end
     @test isempty(recompiled)
+end
+
+@testset "code_llvm and code_native do not count as compile time (#41921)" begin
+    f41921(x) = sum(abs2, x) + length(string(x))
+    for code in (code_llvm, code_native)
+        show_code() = code(devnull, f41921, (Vector{Float64},))
+        show_code() # compile everything that `code` itself needs
+        # other tasks could compile something in the meantime, so try more than once
+        @test minimum(_ -> (@timed show_code()).compile_time, 1:3) == 0
+    end
 end
 
 @testset "world argument for varinfo and subtypes" begin

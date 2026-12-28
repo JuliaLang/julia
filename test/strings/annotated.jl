@@ -36,6 +36,12 @@
     @test SubString("me") != str[3:4]
     @test Base.AnnotatedString(str[3:4]) == SubString(str, 3, 4)
     @test repeat(SubString(str, 3, 4), 2) == repeat(Base.AnnotatedString(str[3:4]), 2)
+    @test Base.AnnotatedString(str[3:4], [(1:1, :new, 0x04)]) ==
+        Base.AnnotatedString("me", [(1:2, :thing, 0x01), (1:2, :all, 0x03), (1:1, :new, 0x04)])
+    for sub in (convert(Base.AnnotatedString, str[3:6]), [str, str[3:6]][2], [str[3:6], "x", str][1])
+        @test sub isa Base.AnnotatedString{String}
+        @test sub == str[3:6]
+    end
     @test reverse(SubString(str, 3, 4)) == reverse(Base.AnnotatedString(str[3:4]))
     @test Base.AnnotatedString(str[3:4]) ==
         Base.AnnotatedString("me", [(1:2, :thing, 0x01), (1:2, :all, 0x03)])
@@ -111,6 +117,31 @@ end
         Base.AnnotatedString("xé", [(2:3, :a, 1)])
 end
 
+@testset "Malformed and overlong characters" begin
+    for c in ('\xff', '\xe9', '\xf0\x9f\x9a', '\xc0', '\xc0\x80', '\xc0\xa0')
+        chr = Base.AnnotatedChar(c, [(:a, 1)])
+        @test Char(chr) === c
+        @test chr == c
+        for f in (isvalid, Base.ismalformed, Base.isoverlong, isascii, isspace, isdigit, isletter,
+                  isprint, hash, textwidth, repr, x -> repr("text/plain", x),
+                  ==('\0'), ==(' '), <('a'), <('\xff'))
+            @test f(chr) === f(c)
+        end
+
+        str = " true$c, b$c "
+        astr = Base.AnnotatedString(str)
+        for f in (strip, split, x -> split(x, ','), x -> filter(isascii, x), x -> map(identity, x))
+            @test f(astr) == f(str)
+        end
+        for f in (isascii, textwidth, x -> findfirst(c, x), x -> findlast(isspace, x),
+                  x -> occursin("b", x), x -> count(isspace, x))
+            @test f(astr) === f(str)
+        end
+        @test tryparse(Bool, astr) === nothing
+        @test_throws ArgumentError parse(Bool, astr)
+    end
+end
+
 @testset "Unstyled display fallback" begin
     # In a fresh process, so that StyledStrings' `ansi_write` methods can't mask the fallback
     script = """
@@ -132,6 +163,29 @@ end
             @test getfield(m0, f) == getfield(m1, f)
         end
     end
+    # Matches in a substring, or in an annotated string that wraps one
+    let wrapped = Base.AnnotatedString(SubString("∀ some string", 5), Base.annotations(str))
+        for s in (SubString(str, 3), wrapped, SubString(wrapped, 3)), re in (r"(.)(x)?(s)", r"e", r"", r"x")
+            plain = String(s)
+            ms = [match(re, s), match(re, s, 4), eachmatch(re, s)...]
+            plain_ms = [match(re, plain), match(re, plain, 4), eachmatch(re, plain)...]
+            @test length(ms) == length(plain_ms)
+            part(sub) = SubString(s, sub.offset + 1, prevind(s, sub.offset + sub.ncodeunits + 1))
+            part(::Nothing) = nothing
+            for (m, plain_m) in zip(ms, plain_ms)
+                @test isnothing(m) == isnothing(plain_m)
+                isnothing(plain_m) && continue
+                @test m.match == part(plain_m.match)
+                @test m.captures == part.(plain_m.captures)
+                @test m.offset == plain_m.offset
+                @test m.offsets == plain_m.offsets
+            end
+        end
+    end
+    @test Base.annotations(match(r"m(.*)n", SubString(str, 2)).captures[1]) ==
+        [(region=1:1, label=:thing, value=0x01), (region=1:6, label=:all, value=0x03), (region=3:6, label=:other, value=0x02)]
+    @test chopprefix(SubString(str, 3), r"m") == str[4:11]
+    @test chopsuffix(SubString(str, 3, 8), r"t.") == str[3:6]
     @test lpad(str, 12) ==
         Base.AnnotatedString(" some string", [(2:5, :thing, 0x01),
                                       (2:12, :all, 0x03),
@@ -154,12 +208,47 @@ end
     @test join((String(str1), str1), ' ') ==
         Base.AnnotatedString("test test", [(6:9, :label, 5)])
     @test join(("test", Base.AnnotatedString("case")), ' ') isa Base.AnnotatedString{String}
+    @test join(split(str, ' '), '-') == join(Tuple(split(str, ' ')), '-') ==
+        Base.AnnotatedString("some-string", [(1:4, :thing, 0x01), (1:4, :all, 0x03),
+                                     (6:11, :all, 0x03), (6:11, :other, 0x02)])
     @test repeat(str1, 2) == Base.AnnotatedString("testtest", [(1:8, :label, 5)])
     @test repeat(str2, 2) == Base.AnnotatedString("casecase", [(2:3, :label, "oomph"),
                                                        (6:7, :label, "oomph")])
     @test repeat(str1[1], 3) == Base.AnnotatedString("ttt", [(1:3, :label, 5)])
     @test reverse(str1) == Base.AnnotatedString("tset", [(1:4, :label, 5)])
     @test reverse(str2) == Base.AnnotatedString("esac", [(2:3, :label, "oomph")])
+end
+
+@testset "Searching and splitting" begin
+    # Characters and strings are found in the same places as without annotations
+    str = "a é, b\n é,é "
+    astr = Base.AnnotatedString(str, [(1:4, :x, 1), (3:9, :y, 2), (1:ncodeunits(str), :z, 3)])
+    for (s, a) in ((str, astr), (SubString(str, 3, 12), SubString(astr, 3, 12)), ("", SubString(astr, 1, 0))),
+        pat in (',', 'é', Base.AnnotatedChar('é', [(:x, 1)]), isspace, in((',', '\n')), in(['é']), in(Set(" é")),
+                "é", " é", Base.AnnotatedString("b\n", [(1:1, :x, 1)]), "")
+        @test findall(pat, a) == findall(pat, s)
+        for i in (eachindex(s)..., ncodeunits(s) + 1)
+            @test findnext(pat, a, i) == findnext(pat, s, i)
+            @test findprev(pat, a, i) == findprev(pat, s, i)
+        end
+        @test Base.unannotate.(split(a, pat)) == split(s, pat)
+        @test Base.unannotate.(rsplit(a, pat)) == rsplit(s, pat)
+    end
+    @test Base.annotations.(split(astr, ','; limit=2)) ==
+        Base.annotations.([SubString(astr, 1, 3), SubString(astr, 6, lastindex(astr))])
+    # Other predicates can look at the annotations
+    @test findall(c -> !isempty(Base.annotations(c)), Base.AnnotatedString("abcd", [(2:3, :x, 1)])) == [2, 3]
+    # The annotations are not read for each character, or copied for each part. Count allocations and
+    # not bytes, which for a large `Memory` depend on how much `malloc` gives
+    let str(n) = Base.AnnotatedString("ab\n"^1000, [(3i+1:3i+2, :x, i) for i in 0:n-1]),
+        none = str(0), many = str(999)
+        allocs(f, s) = @allocations f(s)
+        for f in (split, s -> split(s, '\n'), s -> split(s, "b\n"), s -> rsplit(s, ('\n', ' ')), s -> rsplit(s, "b\n"),
+                  s -> findall('\n', s), s -> Base.AnnotatedString(SubString(s, 2998, 2999)))
+            allocs(f, none)
+            @test allocs(f, many) == allocs(f, none)
+        end
+    end
 end
 
 @testset "Unicode" begin
@@ -333,6 +422,15 @@ end
     @test annregions("𝟏x", [(1:4, :face, :red)]) ==
         [("𝟏", [(:face, :red)]),
          ("x", [])]
+    # The annotations of the rest of the string are not copied for a substring
+    let str(n) = Base.AnnotatedString("ab "^n, [(3i+1:3i+2, :face, Symbol(:f, i)) for i in 0:n-1]),
+        few = SubString(str(3), 4, 6), many = SubString(str(1000), 4, 6)
+        allocs(s) = @allocated Base.eachregion(s)
+        @test collect(Base.eachregion(many)) == collect(Base.eachregion(few)) ==
+            [("ab", [(label=:face, value=:f1)]), (" ", [])]
+        allocs(few)
+        @test allocs(many) == allocs(few)
+    end
 end
 
 @testset "Replacement" begin
@@ -480,6 +578,19 @@ end
             source3 = astr("annotation", (1:10, :emphasis))
             @test replace(astr("replace me", (1:10, :red)), "me" => SubString(source3, 1:2)) ==
                 astr("replace an", (1:8, :red), (9:10, :emphasis))
+            # The string to replace in
+            sub = SubString(astr("∀ foo bar", (1:7, :red), (9:11, :green)), 5) # "foo bar"
+            @test replace(sub, "foo" => "x") == astr("x bar", (3:5, :green))
+            @test replace(sub, r"o+" => astr("0", (1:1, :blue)), 'r' => "z") ==
+                astr("f0 baz", (1:1, :red), (4:5, :green), (2:2, :blue))
+            for unchanged in (replace(sub), replace(sub, "x" => "y"), replace(sub, "foo" => "x", count=0))
+                @test unchanged isa Base.AnnotatedString{String}
+                @test unchanged == sub
+            end
+            out = Base.AnnotatedIOBuffer()
+            @test replace(out, sub, "foo" => "x", count=1) === out
+            @test read(seekstart(out), Base.AnnotatedString) == astr("x bar", (3:5, :green))
+            @test sprint(replace, sub, "foo" => "x") == "x bar"
         end
     end
 

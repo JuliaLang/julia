@@ -128,7 +128,7 @@ let s = "hello"
     @test rest(s, st) == rest(rest(s,4),st)
 end
 
-@test_throws MethodError collect(rest(countfrom(1), 5))
+@test_throws ArgumentError collect(rest(countfrom(1), 5))
 
 # countfrom
 # ---------
@@ -218,6 +218,11 @@ for xs in Any["abc", [1, 2, 3]]
     @test @inferred isempty(drop(drop(xs, 2), 2))
     @test drop(take(drop(xs, 1), 2), 1) === take(drop(xs, 2), 1)
     @test take(drop(take(xs, 3), 1), 1) === take(drop(xs, 1), 1)
+    @test_throws ArgumentError drop(drop(xs, 2), -1)
+    @test_throws ArgumentError drop(take(drop(xs, 2), 1), -1)
+    @test drop(drop(xs, 1), typemax(Int)) === drop(xs, typemax(Int))
+    @test drop(drop(xs, typemax(Int)), 1) === drop(xs, typemax(Int))
+    @test drop(take(drop(xs, 1), 2), typemax(Int)) === take(drop(xs, typemax(Int)), 0)
 end
 
 # takewhile
@@ -691,6 +696,27 @@ end
     @test @inferred isempty(partition(1:0, 1))
     @test @inferred isempty(partition(CartesianIndices((0,1)), 1))
 end
+@testset "partition without integer overflow (#65807)" begin
+    M = typemax(Int)
+    # The indices of the partitions. Not `collect`, which would trust `length`.
+    function parts(c, n)
+        ps = UnitRange{Int}[]
+        for p in partition(c, n)
+            push!(ps, p isa SubArray ? only(parentindices(p)) : p)
+            length(ps) > 5 && break
+        end
+        @test length(partition(c, n)) == length(ps)
+        return ps
+    end
+    for n in (4, M - 1, M), i in (-1, 1, 3, M - 3)
+        @test parts(IdentityUnitRange(i:i+3), n) == [i:i+3]
+        @test parts(OffsetArray([1, 2, 3, 4], i - 1), n) == [i:i+3]
+    end
+    @test parts(1:M, M) == [1:M]
+    @test parts(1:M, M - 1) == [1:M-1, M:M]
+    @test parts(IdentityUnitRange(M-4:M), 2) == [M-4:M-3, M-2:M-1, M:M]
+    @test parts(OffsetArray([1, 2, 3, 4], M - 4), 3) == [M-3:M-1, M:M]
+end
 @testset "exact partition eltypes" for a in (Base.OneTo(24), 1:24, 1:1:24, LinRange(1,10,24), .1:.1:2.4, Vector(1:24),
                                              CartesianIndices((4, 6)), Dict((1:24) .=> (1:24)))
     P = partition(a, 2)
@@ -736,6 +762,21 @@ end
 
 @testset "collect finite iterators issue #12009" begin
     @test (@inferred eltype(collect(enumerate(Iterators.Filter(x -> x>0, randn(10)))))) == Tuple{Int, Float64}
+end
+
+@testset "collect infinite iterators, issue #46173" begin
+    err = ArgumentError("cannot collect an infinite iterator")
+    @test_throws err collect(zip())
+    @test_throws err collect(Int, countfrom(1))
+    # unknown eltype
+    @test_throws err collect(enumerate(x for x in countfrom(1)))
+    # comprehensions
+    @test_throws err [x^2 for x in countfrom(1)]
+    @test_throws err [x + y for x in 1:2, y in countfrom(1)]
+    @test_throws err Int[x^2 for x in countfrom(1)]
+    # inference still knows the type of a comprehension if the size of the iterator is unknown
+    @test Base.infer_return_type(itr -> Int[x for x in itr], (Base.Generator{<:Base.Generator{Set{Int}}},)) == Vector{Int}
+    @test Base.infer_return_type(itr -> [string(x) for x in itr], (Base.Generator{<:Base.Generator{Set{Int}}},)) <: Vector
 end
 
 @testset "product iterator infinite loop" begin

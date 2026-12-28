@@ -202,7 +202,7 @@ typedef struct _jl_tls_states_t {
     // callbacks (such as generated functions)
     // as it may make compilation undecidable
     int16_t in_pure_callback;
-    int16_t in_finalizer;
+    _Atomic(int16_t) in_finalizer; // read from foreign threads
     int16_t disable_gc;
     // Counter to disable finalizer **on the current thread**
     int finalizers_inhibited;
@@ -252,6 +252,9 @@ typedef struct _jl_tls_states_t {
     size_t stacksize;
     // Temp storage for exception thrown in signal handler. Not rooted.
     struct _jl_value_t *sig_exception;
+    // The handler that `sig_exception` was last thrown to (not set on Windows). Its frame may be
+    // gone, so only compare it.
+    struct _jl_handler_t *sig_eh;
     // Temporary backtrace buffer. Scanned for gc roots when bt_size > 0.
     struct _jl_bt_element_t *bt_data; // JL_MAX_BT_SIZE + 1 elements long
     size_t bt_size;    // Size for backtrace in transit in bt_data
@@ -310,6 +313,8 @@ typedef struct _jl_tls_states_t {
     uv_cond_t wake_signal;
     // nonzero while jl_task_get_next takes, waits on or holds sleep_lock
     _Atomic(int8_t) sleep_parked;
+    // nonzero while the thread takes or holds coverage_lock (see src/coverage.c)
+    _Atomic(int8_t) coverage_locked;
 #endif
 } jl_tls_states_t;
 
@@ -384,7 +389,7 @@ struct JL_GC_TRACKED_TYPE _jl_cancel_source_t {
     // registration protocol in base/cancellation.jl.
     _Atomic(jl_value_t*) waiters_head;   // Union{Nothing, Base.WaitEntry}
     // Serializes walks (cancellation delivery, pruning, owner-side
-    // unregistration) against each other; never taken on park/wake paths.
+    // unregistration) against each other; park/wake paths only try to take it.
     // A sleeping lock (Union{Nothing, Base.ReentrantLock}, strong),
     // installed lazily by the first walker.
     _Atomic(jl_value_t*) walk_lock;
@@ -400,7 +405,8 @@ struct JL_GC_TRACKED_TYPE _jl_cancel_source_t {
     // it.
     _Atomic(uint32_t) dead_count;
     // Approximate length of the waiter list: incremented per registration
-    // push, resynced to the surviving count by each walk. The pruning
+    // push, decremented when an entry is unregistered, resynced to the
+    // surviving count by each cancellation or prune walk. The pruning
     // threshold scales with it (a fixed threshold makes a mass fan-out's
     // prune walks quadratic in the number of parked waiters).
     _Atomic(uint32_t) reg_count;

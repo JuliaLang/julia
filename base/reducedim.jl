@@ -65,6 +65,12 @@ _realtype(T::Type) = T
 _realtype(::Union{typeof(abs),typeof(abs2)}, T) = _realtype(T)
 _realtype(::Any, T) = T
 
+# `T` is derived from the element type of `A`. Are the values of `f` known to fit in there? If not,
+# `typemax(T)` can be less than some of them, and an array of `T` may not be able to store them.
+# The answer depends on inference, so use it only to select a faster way to initialize. It is a
+# constant if this is specialized for `f`, so don't inline it into callers that are not.
+@noinline _maps_into(f::F, A, ::Type{T}) where {F,T} = promote_union(promote_op(f, eltype(A))) <: T
+
 function reducedim_init(f, op::Union{typeof(+),typeof(add_sum)}, A::AbstractArray, region)
     _reducedim_init(f, op, zero, sum, A, region)
 end
@@ -82,6 +88,25 @@ function _reducedim_init(f, op, fv, fop, A, region)
         Tr = typeof(z)
     end
     return reducedim_initarray(A, region, z, Tr)
+end
+
+# If `f` gives unordered values in the first slice `A1`, there may be no single initial value
+# that suits all elements of the result of `min`, `max` or `extrema`. In that case, start each
+# element with its own first value, like `mapfirst!`. The reduction visits `A1` again, but this
+# does not matter because these operations are idempotent.
+function reducedim_initfirst(f, A, region, A1, ::Type{T}) where {T}
+    return _reducedim_initfirst(A, region, map(f, A1), T)
+end
+function reducedim_initfirst(f::ExtremaMap, A, region, A1, ::Type{T}) where {T}
+    R = _reducedim_initfirst(A, region, map(x -> first(f(x)), A1), T)
+    return map!(x -> (x, x), similar(R, Tuple{eltype(R),eltype(R)}), R)
+end
+function _reducedim_initfirst(A, region, fA1::AbstractArray{S}, ::Type{T}) where {S,T}
+    # prefer the element type `T` derived from `A`, but make room for `missing`
+    Tr = nonmissingtype(S) <: T ? Union{S,T} : S
+    R = reducedim_initarray(A, region, first(fA1), Tr)
+    copyto!(R, fA1)
+    return R
 end
 
 # initialization when computing minima and maxima requires a little care
@@ -114,10 +139,10 @@ for (f1, f2, initval, typeextreme) in ((:min, :max, :Inf, :typemax), (:max, :min
             elseif isunordered(v0)
                 # v0 is missing or a third-party unordered value
                 Tnm = nonmissingtype(Tr)
-                if Tnm !== Union{} && Tnm <: Union{BitInteger, IEEEFloat, BigFloat}
+                if Tnm !== Union{} && Tnm <: Union{BitInteger, IEEEFloat, BigFloat} && _maps_into(f, A, T)
                     v0 = $typeextreme(Tnm)
-                elseif !all(isunordered, A1)
-                    v0 = mapreduce(f, $f2, Iterators.filter(!isunordered, A1))
+                else
+                    return reducedim_initfirst(f, A, region, A1, T)
                 end
             end
             # v0 may have changed type.
@@ -157,10 +182,10 @@ function reducedim_init(f::ExtremaMap, op::typeof(_extrema_rf), A::AbstractArray
         Tmaxnm = nonmissingtype(Tmax)
         if Tminnm !== Union{} && Tmaxnm !== Union{} &&
             Tminnm <: Union{BitInteger, IEEEFloat, BigFloat} &&
-            Tmaxnm <: Union{BitInteger, IEEEFloat, BigFloat}
+            Tmaxnm <: Union{BitInteger, IEEEFloat, BigFloat} && _maps_into(f.f, A, T)
             v0 = (typemax(Tminnm), typemin(Tmaxnm))
-        elseif !all(isunordered, A1)
-            v0 = reverse(mapreduce(f, op, Iterators.filter(!isunordered, A1)))
+        else
+            return reducedim_initfirst(f, A, region, A1, T)
         end
     end
     # v0 may have changed type.
@@ -254,15 +279,54 @@ _firstslice(i::OneTo) = OneTo(1)
 _firstslice(i::Slice) = Slice(_firstslice(i.indices))
 _firstslice(i) = i[firstindex(i):firstindex(i)]
 
+# Reducing a slice of `A` on its own, before the initial value in `R` takes part, can overflow or
+# round where a reduction that starts with the initial value does not, for example if `A` has
+# `Int8`s and `R` has `Int`s. Return whether both are known to accumulate in the same type.
+function _same_accumulator_type(f::F, op::OP, R, A) where {F,OP}
+    # the type does not matter for these, because they only select values
+    op isa Union{typeof(min),typeof(max),typeof(_extrema_rf)} && return true
+    T = promote_op(f, A isa AbstractArray ? eltype(A) : promote_op(first, typeof(A)))
+    S = promote_op(op, T, T)
+    return S === promote_op(op, eltype(R), T) && isconcretetype(nonmissingtype(S))
+end
+
+# Continue a reduction with the elements of `A` after `ifirst`, up to `ilast`. The accumulator `r`
+# includes `A[ifirst]` already. This is pairwise like `mapreduce_impl`, but reduces the second half
+# on its own only if its first value has the type of the accumulator at that point. So values are
+# never accumulated in a narrower type than in a reduction from left to right.
+@noinline function _mapreduce_from(f::F, op::OP, r, A, ifirst::Integer, ilast::Integer) where {F,OP}
+    if ilast - ifirst < pairwise_blocksize(f, op)
+        @simd for i in ifirst+1:ilast
+            r = op(r, f(@inbounds(A[i])))
+        end
+        return r
+    end
+    imid = ifirst + (ilast - ifirst) >> 1
+    r = _mapreduce_from(f, op, r, A, ifirst, imid)
+    v = f(@inbounds(A[imid+1]))
+    if typeof(v) === typeof(r)
+        return op(r, _mapreduce_from(f, op, v, A, imid+1, ilast))
+    else
+        return _mapreduce_from(f, op, op(r, v), A, imid+1, ilast)
+    end
+end
+
 function _mapreducedim!(f, op, R::AbstractArray, A::AbstractArrayOrBroadcasted)
     lsiz = check_reducedims(R,A)
     isempty(A) && return R
 
     if has_fast_linear_indexing(A) && lsiz > 16
-        # use mapreduce_impl, which is probably better tuned to achieve higher performance
         ibase = first(LinearIndices(A))-1
+        same_acc = _same_accumulator_type(f, op, R, A)
         for i in eachindex(R)
-            r = op(@inbounds(R[i]), mapreduce_impl(f, op, A, ibase+1, ibase+lsiz))
+            r = @inbounds R[i]
+            if same_acc
+                # use mapreduce_impl, which is probably better tuned to achieve higher performance
+                r = op(r, mapreduce_impl(f, op, A, ibase+1, ibase+lsiz))
+            else
+                r = op(r, f(@inbounds(A[ibase+1])))
+                r = _mapreduce_from(f, op, r, A, ibase+1, ibase+lsiz)
+            end
             @inbounds R[i] = r
             ibase += lsiz
         end
@@ -302,7 +366,7 @@ reducedim!(op, R::AbstractArray{RT}, A::AbstractArrayOrBroadcasted) where {RT} =
 """
     mapreduce(f, op, A::AbstractArray...; dims=:, [init])
 
-Evaluates to the same as `reduce(op, map(f, A...); dims=dims, init=init)`, but is generally
+Compute the same as `reduce(op, map(f, A...); dims=dims, init=init)`, but generally
 faster because the intermediate array is avoided.
 
 !!! compat "Julia 1.2"
@@ -346,17 +410,100 @@ end
 _mapreduce_dim(f, op, ::_InitialValue, A::AbstractArrayOrBroadcasted, ::Colon) =
     _mapreduce(f, op, IndexStyle(A), A)
 
-_mapreduce_dim(f, op, nt, A::AbstractArrayOrBroadcasted, dims::D) where {D} =
-    mapreducedim!(f, op, reducedim_initarray(A, dims, nt), A)
+function _mapreduce_dim(f::F, op::OP, nt, A::AbstractArrayOrBroadcasted, dims::D) where {F,OP,D}
+    T = typeof(nt)
+    Tf = promote_op(f, A isa AbstractArray ? eltype(A) : promote_op(first, typeof(A)))
+    Tr = promote_op(op, T, Tf)
+    if Tr <: T || isempty(A)
+        return mapreducedim!(f, op, reducedim_initarray(A, dims, nt), A)
+    end
+    # The reduced values may have another type than `nt`. Reduce into an array that can hold
+    # both, then take the element type from the values. No slice is empty, so they all come from
+    # `op`, and have the type `Tr` if that is concrete and `op` is known to stay in it.
+    Tp = promote_op(op, Tf, Tf) # the slices may be reduced in parts
+    closed = promote_op(op, T, Tp) <: Tr && promote_op(op, Tr, Tf) <: Tr && promote_op(op, Tr, Tp) <: Tr
+    R = mapreducedim!(f, op, reducedim_initarray(A, dims, nt, closed ? Union{T,Tr} : Any), A)
+    return closed && isconcretetype(Tr) ? AbstractArray{Tr}(R) : map(identity, R)
+end
 
-_mapreduce_dim(f, op, ::_InitialValue, A::AbstractArrayOrBroadcasted, dims::D) where {D} =
-    mapreducedim!(f, op, reducedim_init(f, op, A, dims), A)
+_mapreduce_dim(f::F, op::OP, ::_InitialValue, A::AbstractArrayOrBroadcasted, dims::D) where {F,OP,D} =
+    _mapreducedim_seeded!(f, op, reducedim_init(f, op, A, dims), A, dims)
 
 _mapreduce_dim(f, op, nt, R::ReshapedArray, ::Colon) =
     _mapreduce_dim(f, op, nt, parent(R), :)
 
 _mapreduce_dim(f, op, i::_InitialValue, R::ReshapedArray, ::Colon) =
     _mapreduce_dim(f, op, i, parent(R), :)
+
+# `reducedim_init` derives the initial value in `R`, and its type `T`, from one or a few values of
+# `f`. If the reduced values may have other types, choose the element type of the result from them.
+function _mapreducedim_seeded!(f::F, op::OP, R::AbstractArray{T}, A, dims::D) where {F,OP,T,D}
+    isempty(A) && return R
+    v0 = first(R)
+    hasmissing = v0 isa Tuple ? any(ismissing, v0) : ismissing(v0)
+    Tf = promote_op(f, eltype(A))
+    isstable = promote_op(op, T, Tf) <: T
+    isstable && !hasmissing && return mapreducedim!(f, op, R, A)
+    if hasmissing || op isa Union{typeof(min),typeof(max),typeof(_extrema_rf),typeof(&)}
+        # `missing` is not neutral, and `typemax(T)` or `true` need not be for values of other types,
+        # so use no initial value.
+        rf = BottomRF(op)
+        V = _mapreducedim_widen(f, rf, _InitialValue(), A, dims)
+        isstable = isstable && promote_op(rf, _InitialValue, Tf) <: T
+    else
+        V = _mapreducedim_widen(f, op, v0, A, dims)
+    end
+    if isstable || all(x -> x isa T, V)
+        copyto!(R, V)
+        return R
+    end
+    P, J = _reduced_eltypes(op, T, V)
+    try
+        RP = _similar_copy(R, P, V)
+        isequal(RP, V) && return RP
+    catch e
+        e isa InexactError || rethrow()
+    end
+    # Promotion rounds large integers, and throws for negative numbers if `P` is unsigned. In that
+    # case, let the values keep their types.
+    return _similar_copy(R, J, V)
+end
+
+# Reduce into an array that can hold all intermediate values as they are.
+function _mapreducedim_widen(f::F, op::OP, init::T, A, dims::D) where {F,OP,T,D}
+    Tf = promote_op(f, eltype(A))
+    Tr = promote_op(op, T, Tf)
+    S = Union{T,Tr}
+    Tp = promote_op(op, Tf, Tf) # a slice may be reduced in parts
+    isclosed = promote_op(op, T, Tp) <: S && promote_op(op, Tr, Tf) <: S && promote_op(op, Tr, Tp) <: S
+    V = reducedim_initarray(A, dims, init, isclosed ? S : Any)
+    mapreducedim!(f, op, V, A)
+    return V
+end
+
+function _similar_copy(R, T, V)
+    C = similar(R, T)
+    copyto!(C, V)
+    return C
+end
+
+# Two element types for the reduced values `V`: The first is `T`, with room for `missing`, if they
+# promote to it, and otherwise the type that they promote to. The second can hold them as they are.
+_reduced_eltypes(op, T, V) = _reduced_eltypes(T, V)
+function _reduced_eltypes(::typeof(_extrema_rf), T, V)
+    Pmin, Jmin = _reduced_eltypes(fieldtype(T, 1), Iterators.map(first, V))
+    Pmax, Jmax = _reduced_eltypes(fieldtype(T, 2), Iterators.map(last, V))
+    return Tuple{Pmin,Pmax}, Tuple{Jmin,Jmax}
+end
+function _reduced_eltypes(T, V)
+    S = Union{}
+    for x in V
+        x isa S || (S = Union{S,typeof(x)})
+    end
+    Tm = Missing <: S ? Union{Missing,T} : T
+    P = promote_union(S)
+    return (promote_type(Tm, P) <: Tm ? Tm : P)::Type, promote_typejoin_union(S)
+end
 
 """
     reduce(f, A::AbstractArray; dims=:, [init])
@@ -1028,9 +1175,9 @@ for (fname, op) in [(:sum, :add_sum), (:prod, :mul_prod),
 end
 
 ##### findmin & findmax #####
-# The initial values of Rval are not used if the corresponding indices in Rind are 0.
-#
-function findminmax!(f, op, Rval, Rind, A::AbstractArray{T,N}) where {T,N}
+# If `init` is true, an index of 0 in Rind means that there is no value in Rval yet.
+# Otherwise, the initial values of Rval are always used, whatever their indices are.
+function findminmax!(f, op, Rval, Rind, A::AbstractArray{T,N}, init::Bool=true) where {T,N}
     (isempty(Rval) || isempty(A)) && return Rval, Rind
     check_reducedims(Rval, A)
     for i = 1:N
@@ -1052,7 +1199,7 @@ function findminmax!(f, op, Rval, Rind, A::AbstractArray{T,N}) where {T,N}
             for i in axes(A,1)
                 k, kss = y::Tuple
                 tmpAv = f(@inbounds(A[i,IA]))
-                if tmpRi == zi || op(tmpRv, tmpAv)
+                if (init && tmpRi == zi) || op(tmpRv, tmpAv)
                     tmpRv = tmpAv
                     tmpRi = k
                 end
@@ -1069,7 +1216,7 @@ function findminmax!(f, op, Rval, Rind, A::AbstractArray{T,N}) where {T,N}
                 tmpAv = f(@inbounds(A[i,IA]))
                 @inbounds tmpRv = Rval[i,IR]
                 @inbounds tmpRi = Rind[i,IR]
-                if tmpRi == zi || op(tmpRv, tmpAv)
+                if (init && tmpRi == zi) || op(tmpRv, tmpAv)
                     @inbounds Rval[i,IR] = tmpAv
                     @inbounds Rind[i,IR] = k
                 end
@@ -1083,21 +1230,40 @@ end
 """
     findmin!(rval, rind, A) -> (minval, index)
 
-Find the minimum of `A` and the corresponding linear index along singleton
+Find the minimum of `A` and the corresponding index along singleton
 dimensions of `rval` and `rind`, and store the results in `rval` and `rind`.
 `NaN` is treated as less than all other values except `missing`.
 
+Indices are of the same type as those returned by [`keys(A)`](@ref): linear indices
+if `A` is a vector, and [`CartesianIndex`](@ref) otherwise. The array `rind` must be
+able to hold them.
+
 $(_DOCS_ALIASING_WARNING)
+
+# Examples
+```jldoctest
+julia> A = [1 2; 3 4]
+2×2 Matrix{Int64}:
+ 1  2
+ 3  4
+
+julia> findmin!(zeros(Int, 1, 2), fill(CartesianIndex(0, 0), 1, 2), A)
+([1 2], CartesianIndex{2}[CartesianIndex(1, 1) CartesianIndex(1, 2)])
+```
 """
 function findmin!(rval::AbstractArray, rind::AbstractArray, A::AbstractArray;
                   init::Bool=true)
-    findminmax!(identity, isgreater, init && !isempty(A) ? fill!(rval, first(A)) : rval, fill!(rind,zero(eltype(keys(A)))), A)
+    if init
+        isempty(A) || fill!(rval, first(A))
+        fill!(rind, zero(eltype(keys(A))))
+    end
+    findminmax!(identity, isgreater, rval, rind, A, init)
 end
 
 """
     findmin(A; dims) -> (minval, index)
 
-For an array input, returns the value and index of the minimum over the given dimensions.
+For an array input, return the value and index of the minimum over the given dimensions.
 `NaN` is treated as less than all other values except `missing`.
 
 # Examples
@@ -1120,7 +1286,7 @@ _findmin(A, dims::D) where {D} = _findmin(identity, A, dims)
 """
     findmin(f, A; dims) -> (f(x), index)
 
-For an array input, returns the value in the codomain and index of the corresponding value
+For an array input, return the value in the codomain and index of the corresponding value
 which minimize `f` over the given dimensions.
 
 # Examples
@@ -1139,7 +1305,7 @@ julia> findmin(abs2, A, dims=2)
 """
 findmin(f, A::AbstractArray; dims::D=:) where {D} = _findmin(f, A, dims)
 
-function _findmin(f, A, region::D) where {D}
+function _findmin(f::F, A, region::D) where {F,D}
     ri = reduced_indices0(A, region)
     if isempty(A)
         if prod(map(length, reduced_indices(A, region))) != 0
@@ -1147,30 +1313,47 @@ function _findmin(f, A, region::D) where {D}
         end
         similar(A, promote_op(f, eltype(A)), ri), zeros(eltype(keys(A)), ri)
     else
-        fA = f(first(A))
-        findminmax!(f, isgreater, fill!(similar(A, _findminmax_inittype(f, A), ri), fA),
-                    zeros(eltype(keys(A)), ri), A)
+        _findminmax(f, isgreater, A, ri)
     end
 end
 
 """
     findmax!(rval, rind, A) -> (maxval, index)
 
-Find the maximum of `A` and the corresponding linear index along singleton
+Find the maximum of `A` and the corresponding index along singleton
 dimensions of `rval` and `rind`, and store the results in `rval` and `rind`.
 `NaN` is treated as greater than all other values except `missing`.
 
+Indices are of the same type as those returned by [`keys(A)`](@ref): linear indices
+if `A` is a vector, and [`CartesianIndex`](@ref) otherwise. The array `rind` must be
+able to hold them.
+
 $(_DOCS_ALIASING_WARNING)
+
+# Examples
+```jldoctest
+julia> A = [1 2; 3 4]
+2×2 Matrix{Int64}:
+ 1  2
+ 3  4
+
+julia> findmax!(zeros(Int, 1, 2), fill(CartesianIndex(0, 0), 1, 2), A)
+([3 4], CartesianIndex{2}[CartesianIndex(2, 1) CartesianIndex(2, 2)])
+```
 """
 function findmax!(rval::AbstractArray, rind::AbstractArray, A::AbstractArray;
                   init::Bool=true)
-    findminmax!(identity, isless, init && !isempty(A) ? fill!(rval, first(A)) : rval, fill!(rind,zero(eltype(keys(A)))), A)
+    if init
+        isempty(A) || fill!(rval, first(A))
+        fill!(rind, zero(eltype(keys(A))))
+    end
+    findminmax!(identity, isless, rval, rind, A, init)
 end
 
 """
     findmax(A; dims) -> (maxval, index)
 
-For an array input, returns the value and index of the maximum over the given dimensions.
+For an array input, return the value and index of the maximum over the given dimensions.
 `NaN` is treated as greater than all other values except `missing`.
 
 # Examples
@@ -1193,7 +1376,7 @@ _findmax(A, dims::D) where {D} = _findmax(identity, A, dims)
 """
     findmax(f, A; dims) -> (f(x), index)
 
-For an array input, returns the value in the codomain and index of the corresponding value
+For an array input, return the value in the codomain and index of the corresponding value
 which maximize `f` over the given dimensions.
 
 # Examples
@@ -1212,7 +1395,7 @@ julia> findmax(abs2, A, dims=2)
 """
 findmax(f, A::AbstractArray; dims::D=:) where {D} = _findmax(f, A, dims)
 
-function _findmax(f, A, region::D) where {D}
+function _findmax(f::F, A, region::D) where {F,D}
     ri = reduced_indices0(A, region)
     if isempty(A)
         if prod(map(length, reduced_indices(A, region))) != 0
@@ -1220,10 +1403,28 @@ function _findmax(f, A, region::D) where {D}
         end
         similar(A, promote_op(f, eltype(A)), ri), zeros(eltype(keys(A)), ri)
     else
-        fA = f(first(A))
-        findminmax!(f, isless, fill!(similar(A, _findminmax_inittype(f, A), ri), fA),
-                    zeros(eltype(keys(A)), ri), A)
+        _findminmax(f, isless, A, ri)
     end
+end
+
+function _findminmax(f::F, op::OP, A, ri) where {F,OP}
+    T = _findminmax_inittype(f, A)
+    Tf = promote_op(f, eltype(A))
+    Rind = zeros(eltype(keys(A)), ri)
+    if Tf <: T
+        return findminmax!(f, op, fill!(similar(A, T, ri), f(first(A))), Rind, A)
+    end
+    return _findminmax_widen(f, op, T, Tf, Rind, A, ri)
+end
+
+# `f` may return values that are not of the expected type `T`. Compare them as they are, in an
+# array that can hold all of them, and choose the element type of the result at the end.
+function _findminmax_widen(f::F, op::OP, ::Type{T}, ::Type{Tf}, Rind, A, ri) where {F,OP,T,Tf}
+    Rval = fill!(similar(Array{Union{T,Tf}}, ri), f(first(A)))
+    findminmax!(f, op, Rval, Rind, A)
+    # Keep the usual case type stable, which `_findminmax_eltype` is not.
+    all(x -> x isa T, Rval) && return copyto!(similar(A, T, ri), Rval), Rind
+    return copyto!(similar(A, _findminmax_eltype(T, Rval), ri), Rval), Rind
 end
 
 function _findminmax_inittype(f, A::AbstractArray)
@@ -1234,6 +1435,22 @@ function _findminmax_inittype(f, A::AbstractArray)
     # certainly, some predicate functions return Bool, but not all.
     # Else, return the type of the transformation.
     return v0 isa T ? T : Missing <: eltype(A) ? Union{Missing, typeof(v0)} : typeof(v0)
+end
+
+# The element type for the values `R` found by `findminmax!`, if some are not of the expected
+# type `T`. This does not depend on what inference knows about `f`.
+function _findminmax_eltype(::Type{T}, R::AbstractArray) where {T}
+    S = mapreduce(typeof, promote_type, R)
+    P = promote_type(T, S) <: T ? T : S
+    # Promotion can throw for negative numbers and round large integers. In that case, let the
+    # values keep their types.
+    isunsigned = nonmissingtype(P) <: Union{Unsigned,Rational{<:Unsigned}}
+    function isexact(x)
+        x isa P && return true
+        isunsigned && x isa Real && x < 0 && return false
+        return isequal(convert(P, x), x)
+    end
+    return all(isexact, R) ? P : mapreduce(typeof, promote_typejoin, R)
 end
 
 reducedim1(R) = length(axes1(R)) == 1

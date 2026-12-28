@@ -49,9 +49,18 @@ let p = ccall(:jl_get_libjulia_internal_path, Cstring, ())
 end
 @test realpath(Base.Libc.Libdl.private_shlibdir()) == realpath(private_libdir)
 
+# a name in a list can be a Symbol, but the result is always a string
+let path = joinpath(private_libdir, "libccalltest")
+    @test Libdl.find_library([:libccalltest], [private_libdir]) == path
+    @test Libdl.find_library([Symbol(path)]) == path
+end
 @test !isempty(Libdl.find_library(["libccalltest"], [private_libdir]))
 @test !isempty(Libdl.find_library("libccalltest", [private_libdir]))
 @test !isempty(Libdl.find_library(:libccalltest, [private_libdir]))
+# a single location does not have to be in a list (#17936)
+for names in (["libccalltest"], "libccalltest", :libccalltest)
+    @test Libdl.find_library(names, private_libdir) == joinpath(private_libdir, "libccalltest")
+end
 
 # dlopen should be able to handle absolute and relative paths, with and without dlext
 let dl = C_NULL
@@ -170,6 +179,25 @@ let dl = C_NULL
         Libdl.dlclose(dl)
     end
 end
+
+# test that `dlpath(name)` does not unload a library that it had to load (issue #39715), and
+# does not keep a library loaded that was loaded already
+let libname = "libccalllazyfoo.$(Libdl.dlext)",
+    path = joinpath(private_libdir, libname),
+    isloaded() = any(p -> basename(p) == libname, dllist())
+
+    @test !isloaded()
+    @test Base.samefile(dlpath(path), path)
+    @test isloaded()
+    dl = dlopen(path)
+    @test dlpath(path) == dlpath(dl)
+    # Drop our reference, and the one from the first `dlpath`
+    dlclose(dl)
+    @test isloaded()
+    dlclose(dl)
+    @test !isloaded()
+end
+@test_throws ErrorException dlpath("./foo")
 
 # opening a library that does not exist throws an ErrorException
 @test_throws ErrorException Libdl.dlopen("./foo")

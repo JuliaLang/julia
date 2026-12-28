@@ -1518,10 +1518,24 @@ if !Sys.iswindows() || Sys.windows_version() >= Sys.WINDOWS_VISTA_VER
         @test_throws(ArgumentError("'$nonexisting_src' is not a directory. Use `cp(src, dst)`"),
                      Base.cptree(nonexisting_src, dst; force=true, follow_symlinks=true))
         # cp
-        @test_throws Base._UVError("copyfile", Base.UV_ENOENT) cp(nonexisting_src, dst; force=true, follow_symlinks=false)
-        @test_throws Base._UVError("copyfile", Base.UV_ENOENT) cp(nonexisting_src, dst; force=true, follow_symlinks=true)
+        @test_throws Base._UVError("copyfile($(repr(nonexisting_src)), $(repr(dst)))", Base.UV_ENOENT) cp(nonexisting_src, dst; force=true, follow_symlinks=false)
+        @test_throws Base._UVError("copyfile($(repr(nonexisting_src)), $(repr(dst)))", Base.UV_ENOENT) cp(nonexisting_src, dst; force=true, follow_symlinks=true)
         # mv
         @test_throws Base._UVError("rename($(repr(nonexisting_src)), $(repr(dst)))", Base.UV_ENOENT) mv(nonexisting_src, dst; force=true)
+        # a destination that cannot be created
+        file = joinpath(tmpdir, "file")
+        write(file, "x")
+        nodir_dst = joinpath(tmpdir, "nonexisting_dir", "dst")
+        @test_throws Base._UVError("copyfile($(repr(file)), $(repr(nodir_dst)))", Base.UV_ENOENT) cp(file, nodir_dst)
+        if !Sys.iswindows()
+            # the error names the file in the directory that cannot be copied
+            srcdir = joinpath(tmpdir, "srcdir")
+            dangling = joinpath(srcdir, "sub", "dangling")
+            mkpath(dirname(dangling))
+            symlink("nowhere", dangling)
+            @test_throws(Base._UVError("copyfile($(repr(dangling)), $(repr(joinpath(dst, "sub", "dangling"))))", Base.UV_ENOENT),
+                         cp(srcdir, dst; follow_symlinks=true))
+        end
     end
 end
 
@@ -1765,6 +1779,40 @@ let f = open(file, "w")
         f = RawFD(ccall(:open, Cint, (Cstring, Cint, UInt32...), file, Base.Filesystem.JL_O_RDONLY))
     end
     test_LibcFILE(Libc.FILE(f, Libc.modestr(true, false)))
+    f = Base.Filesystem.open(file, Base.Filesystem.JL_O_RDWR)
+    test_LibcFILE(Libc.FILE(f))
+    close(f)
+end
+
+# An open file for which `Libc.FILE` fails
+struct NoLibcFILE <: IO
+    io::IOStream
+    readable::Bool
+    position::Int
+end
+Base.fd(s::NoLibcFILE) = fd(s.io)
+Base.isreadable(s::NoLibcFILE) = s.readable
+Base.iswritable(s::NoLibcFILE) = false
+Base.position(s::NoLibcFILE) = s.position
+
+@testset "`Libc.FILE` does not leak a file descriptor when it fails" begin
+    # `dup` returns the lowest free descriptor
+    function next_fd(io)
+        newfd = Libc.dup(RawFD(fd(io)))
+        close(Libc.FILE(newfd, "r"))
+        return Base.cconvert(Cint, newfd)
+    end
+    open(file) do io
+        for (s, err) in ((NoLibcFILE(io, false, 0), ArgumentError), # no mode for `fdopen`
+                         (NoLibcFILE(io, true, -1), SystemError))   # `fseek` fails
+            before = next_fd(io)
+            for _ in 1:50
+                @test_throws err Libc.FILE(s)
+            end
+            # leave room for descriptors that something else opens at the same time
+            @test next_fd(io) < before + 25
+        end
+    end
 end
 
 @test_throws SystemError Libc.dup(RawFD(-1))
@@ -2008,6 +2056,35 @@ mktempdir() do dir
     @test mkpath(namepath_dirpath) == namepath_dirpath
 end
 
+# `force=true` is only recommended where it helps
+@testset "mv and cp onto the source or a directory containing it (#55833)" begin
+    mktempdir() do dir
+        file = joinpath(dir, "file")
+        other = joinpath(dir, "other")
+        write(file, "file")
+        write(other, "other")
+        for f in (mv, cp)
+            for force in (false, true)
+                @test_throws "refer to the same file/dir" f(file, file; force)
+                @test_throws "refer to the same file/dir" f(dir, dir; force)
+                @test_throws "so it cannot be removed" f(file, dir; force)
+            end
+            @test_throws "`force=true` is required to remove" f(file, other)
+        end
+        @test read(file, String) == "file"
+        @test read(other, String) == "other"
+        if !Sys.iswindows()
+            link = joinpath(dir, "link")
+            symlink(file, link)
+            for f in (mv, cp), (src, dst) in ((file, link), (link, file), (link, link))
+                @test_throws "refer to the same file/dir" f(src, dst)
+            end
+            @test islink(link)
+            @test read(file, String) == "file"
+        end
+    end
+end
+
 @testset "mv and cp do not destroy the source" begin
     mktempdir() do dir
         # a destination that contains the source is not removed
@@ -2080,8 +2157,68 @@ end
         end
     end
 end
+
+@testset "mv and cp without a source leave the destination alone" begin
+    mktempdir() do dir
+        file = joinpath(dir, "file")
+        full = joinpath(dir, "full")
+        write(file, "keep")
+        mkdir(full)
+        write(joinpath(full, "f"), "keep")
+        # the last one fails with `ENOTDIR` rather than `ENOENT`, where the OS tells them apart
+        srcs = [joinpath(dir, "none"), joinpath(full, "none"), joinpath(file, "none")]
+        for src in srcs, dst in (file, full), force in (false, true)
+            # not an `ArgumentError` about `dst`, which is not the problem
+            @test_throws Base.IOError mv(src, dst; force)
+            @test_throws Base.IOError cp(src, dst; force)
+            @test_throws Base.IOError cp(src, dst; force, follow_symlinks=true)
+        end
+        @test_throws Base._UVError("stat($(repr(srcs[1])))", Base.UV_ENOENT) cp(srcs[1], full; force=true)
+        @test isfile(file) && read(file, String) == "keep"
+        @test isdir(full) && read(joinpath(full, "f"), String) == "keep"
+
+        if !Sys.iswindows()
+            # a dangling symlink can be copied, but not what it refers to
+            dangling = joinpath(dir, "dangling")
+            symlink("nowhere", dangling)
+            for force in (false, true)
+                @test_throws Base.IOError cp(dangling, file; force, follow_symlinks=true)
+            end
+            @test isfile(file) && read(file, String) == "keep"
+            @test_throws "`force=true` is required to remove" cp(dangling, file)
+            @test cp(dangling, file; force=true) == file
+            @test readlink(file) == "nowhere"
+        end
+    end
+end
 @test mkpath("") == ""
 @test mkpath("/") == "/"
+
+if !Sys.iswindows()
+    @testset "mv and cp show what a symlink refers to if it is the same file" begin
+        mktempdir() do dir
+            cd(dir) do
+                mkdir("d")
+                write(joinpath("d", "file"), "file")
+                # relative to the directory of the link, not to the current one
+                symlink("file", joinpath("d", "link"))
+                symlink("link", joinpath("d", "link2"))
+                symlink("d", "dlink")
+                symlink(joinpath("..", "d", "file"), joinpath("d", "uplink"))
+                path = realpath(joinpath("d", "file"))
+                msg = ["`src` refers to: $path\n", "`dst` refers to: $path\n"]
+                paths = [joinpath("d", "file"), joinpath("d", "link"), joinpath("d", "link2"),
+                         joinpath("d", "uplink"), joinpath("dlink", "link")]
+                for src in paths, dst in paths
+                    @test_throws msg mv(src, dst; force=true)
+                    @test_throws msg cp(src, dst; force=true)
+                    @test_throws msg cp(src, dst; force=true, follow_symlinks=true)
+                end
+                @test read(path, String) == "file"
+            end
+        end
+    end
+end
 
 # issue #30588
 @test realpath(".") == realpath(pwd())
@@ -2371,6 +2508,39 @@ end
     @test s === lstat((f,))
     @test s === stat(".", f)
     @test s === lstat(".", f)
+end
+
+@testset "64-bit device and inode numbers (#36749)" begin
+    # Few file systems have large numbers, so put them into the `uv_stat_t` of a normal file. That
+    # begins with the `UInt64`s st_dev, st_mode, st_nlink, st_uid, st_gid, st_rdev and st_ino.
+    f, io = mktemp()
+    close(io)
+    buf = zeros(UInt8, ccall(:jl_sizeof_stat, Int32, ()))
+    @test ccall(:jl_stat, Int32, (Cstring, Ptr{UInt8}), f, buf) == 0
+    fields = reinterpret(UInt64, buf)
+    @test (fields[1], fields[6], fields[7]) .% UInt32 ==
+        (stat(f).device, stat(f).rdev, stat(f).inode) .% UInt32
+    function stat_with(; dev=fields[1], rdev=fields[6], ino=fields[7])
+        newbuf = copy(buf)
+        reinterpret(UInt64, newbuf)[[1, 6, 7]] = [dev, rdev, ino]
+        return Base.Filesystem.StatStruct(f, newbuf, Int32(0))
+    end
+
+    # the second and third differ only in the high half, the last two only in the lowest bit
+    large = [0x0000000100000001, 0xa000010000000000, 0xa000020000000000, 0xa000020000000001]
+    for n in large
+        @test stat_with(dev=n).device === n % UInt
+        @test stat_with(rdev=n).rdev === n % UInt
+        @test stat_with(ino=n).inode === n % UInt
+    end
+    if UInt === UInt64
+        for n in large, m in large
+            @test Base.samefile(stat_with(ino=n), stat_with(ino=m)) == (n == m)
+            @test Base.samefile(stat_with(dev=n), stat_with(dev=m)) == (n == m)
+            # loading uses this to recognize cache files
+            @test (Base.file_identity(stat_with(ino=n)) == Base.file_identity(stat_with(ino=m))) == (n == m)
+        end
+    end
 end
 
 mutable struct URI50890; f::String; end

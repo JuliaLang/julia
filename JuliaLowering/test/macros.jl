@@ -205,6 +205,11 @@ end
     @test run(raw"let x = :(identity(1)); @eval $x; end") == 1
     @test run(raw"let x = @legacy_quote_to_syntax(:identity); @eval $x; end") == Base.identity
     @test run(raw"let x = @legacy_quote_to_syntax(:(identity(1))); @eval $x; end") == 1
+    @test Base.invokelatest(run(raw"""let x = :(@generated eval_interp_gen(x) =
+            @legacy_quote_to_syntax(:(x)))
+        @eval $x
+    end"""), 3) == 3
+    @test run(raw"let x = :(GC.@preserve test_mod_global identity(1)); @eval $x; end") == 1
 
     # interpolate into quote
     @test run(raw"let test_mod_global = 0xbad
@@ -265,7 +270,7 @@ end
     @test !isdefined(test_mod.EvalMod, :mmglobal1)
 
     # interpolation into top-level: symbol declared in the new module
-    run(raw"let x = @legacy_quote_to_syntax(:sym)
+    @test run(raw"let x = @legacy_quote_to_syntax(:sym)
         @eval EvalMod module tmp; module inner_eval_mod; global $x = 123; end; end
     end") isa Module
     Core.@latestworld
@@ -273,7 +278,26 @@ end
     @test test_mod.EvalMod.tmp.inner_eval_mod.sym == 123
 
     # hygiene
-    run("let eval_result = 0; @eval 1+1; eval_result; end") == 0
+    @test run("let eval_result = 0; @eval 1+1; eval_result; end") == 0
+
+    # a struct body containing `@eval` gets no extra fields (issue #65559)
+    run(raw"""
+    struct EvalInStruct{T}
+        val::T
+        is_default::Bool
+        EvalInStruct{T}(val::T, is_default::Bool) where {T} = new{T}(val, is_default)
+        @eval mk_eval_in_struct(t::T) where {T} =
+            $(Expr(:new, :(EvalInStruct{T}), :t, true))
+        @eval EvalMod in_struct_evalmod() = 1
+    end
+    """)
+    Core.@latestworld
+    @test fieldnames(test_mod.EvalInStruct) === (:val, :is_default)
+    @test test_mod.mk_eval_in_struct(3) === test_mod.EvalInStruct{Int}(3, true)
+    @test test_mod.EvalMod.in_struct_evalmod() == 1
+    run("struct OnlyEvalInStruct; @eval nothing; end")
+    Core.@latestworld
+    @test fieldnames(test_mod.OnlyEvalInStruct) === ()
 
     @testset "(AI) single-arg @eval does not over-preserve hygiene" for edition in (JL_OLD_EDITION, JL_NEW_EDITION)
         root = @newmod(root)
@@ -796,9 +820,7 @@ let (err, st) = try
     @test !isnothing(err.err)
     # Check that `catch_backtrace` can capture the stacktrace of the macro functions
     @test any(sf->sf.func===:f_throw, st)
-    # TODO: store this in DebugInfo
-    @test_broken any(sf->sf.func===Symbol("@m_throw"), st)
-    @test any(sf->sf.func===Symbol("macro expansion"), st)
+    @test any(sf->sf.func===Symbol("@m_throw"), st)
 end
 
 let err = try
@@ -891,6 +913,41 @@ end
         err = try fl(ex); nothing; catch e; e; end
         err isa LoadError && (err = err.error)
         @test err isa ErrorException && occursin("used outside of macro expansion", err.msg)
+    end
+end
+
+@testset "(AI) (macroexpanded ex) as the argument of a macro call" begin
+    lib = @newmod(macroexpanded_lib, test_mod)
+    inner = @newmod(macroexpanded_inner, test_mod)
+    outer = @newmod(macroexpanded_outer, test_mod)
+    use = @newmod(macroexpanded_use, test_mod)
+    for (m, s) in ((lib, :lib), (inner, :inner), (outer, :outer), (use, :use))
+        fl_eval(m, :(macro where(); $(QuoteNode(QuoteNode(s))); end))
+    end
+    # Return the expanded argument as a value
+    fl_eval(lib, quote
+        quoted(::LineNumberNode, ::Module, ex) = QuoteNode(ex)
+        macro expanded(ex)
+            esc(Expr(:macrocall, quoted, __source__, Expr(:macroexpanded, ex)))
+        end
+    end)
+    fl_eval(inner, :(macro m(ex); :($$lib.@expanded (@where, $(esc(ex)))); end))
+    fl_eval(outer, :(macro m(ex); :($$inner.@m (@where, $(esc(ex)))); end))
+    Core.@latestworld
+
+    q(s) = QuoteNode(s)
+    for ev in (fl_eval, (m, ex)->jl_eval(m, ex; edition=JL_OLD_EDITION), jl_eval)
+        @test ev(use, :($lib.@expanded @where)) === q(:use)
+        @test ev(use, :($lib.@expanded (@where, 1))) == Expr(:tuple, q(:use), 1)
+        # Every macro name is looked up in the module where it was written
+        @test ev(use, :($inner.@m @where)) == Expr(:tuple, q(:inner), esc(q(:use)))
+        @test ev(use, :($outer.@m @where)) ==
+            Expr(:tuple, q(:inner), esc(Expr(:tuple, q(:outer), esc(q(:use)))))
+        err = try ev(use, :($outer.@m @only_in_outer)); nothing; catch e; e; end
+        while err isa Union{LoadError, MacroExpansionError}
+            err = err isa LoadError ? err.error : err.err
+        end
+        @test err isa UndefVarError && err.scope === use
     end
 end
 
@@ -1047,7 +1104,7 @@ end
     MacroExpansionError while expanding @sig_mismatch in module Main.macro_test:
     @sig_mismatch(1, 2, 3, 4)
     └───────────────────────┘ ── Error expanding macro
-    Caused by: MethodError: no method matching var"@sig_mismatch"(""")
+    Caused by: MethodError: no method matching @sig_mismatch(""")
 end
 
 @testset "old macros producing exotic expr heads (or are otherwise complex)" for edition in [JL_OLD_EDITION, JL_NEW_EDITION]
@@ -1164,6 +1221,7 @@ end
           end); edition) == (0, [4,5,6], [4,5,6])
 
     @test JuliaLowering.include_string(test_mod, """@fastmath 1 <= 2 <= 3""")
+    @test JuliaLowering.include_string(test_mod, """@fastmath @new_m(1 + 2) * 3""") == 9
 
     # top-level nospecialize
     @test JuliaLowering.include_string(test_mod, """
@@ -1385,6 +1443,12 @@ end
             """)
             @test any(f -> (f & INBOUNDS) != 0, flags)  # inside @inbounds
             @test any(f -> (f & INBOUNDS) == 0, flags)  # outside
+        end
+        # A typed comprehension marks its store, but not the user's expressions
+        let ci = find_method_ci(jlower_e("function f(A, I); Int[A[i] for i in I]; end"))
+            marked = [st.args[1].name for (st, flag) in zip(ci.code, ci.ssaflags)
+                      if (flag & INBOUNDS) != 0 && Meta.isexpr(st, :call)]
+            @test marked == [:push!, :setindex!]
         end
     end
 
@@ -1986,6 +2050,10 @@ end
             foo2() === foo2
         end
         """; edition=JL_OLD_EDITION)
+        # With keywords, the first argument is an internal function
+        kw_code = "@generated g(; k=1) = (f = @__FUNCTION__; :(\$f isa Function && @__FUNCTION__)); g() === g"
+        @test jl_eval(@newmod(), kw_code; edition=JL_OLD_EDITION)
+        @test fl_eval(@newmod(), kw_code)
 
         # Struct constructors
         let
@@ -2010,6 +2078,24 @@ end
         """; edition=JL_OLD_EDITION)
         @test test_mod.f_thisfunction_argmap() ===
             test_mod.f_thisfunction_argmap
+    end
+
+    @testset "Return type" begin
+        code = "f(; k=1)::typeof(@__FUNCTION__) = f; f() === f"
+        @test jl_eval(@newmod(), code)
+        @test fl_eval(@newmod(), code)
+        # The argument types are evaluated outside of the function
+        @test_throws LoweringError jl_eval(@newmod(), "f(x::typeof(@__FUNCTION__))::Int = 1")
+    end
+
+    @testset "Default values" begin
+        for run in (jl_eval, fl_eval)
+            @test run(@newmod(), "f(x, y...=@__FUNCTION__; k=1) = only(y); f(0; k=2) === f")
+            @test run(@newmod(), "f(; j=1, k=@__FUNCTION__) = k; f(; j=2) === f")
+        end
+        # JuliaLowering validates the default values in these forms separately
+        @test jl_eval(@newmod(), "f(x, y=(@__FUNCTION__,)...) = y; f(0) === f")
+        @test jl_eval(@newmod(), "f = (x; k=@__FUNCTION__) -> k; f(0) === f")
     end
 
     @test jl_eval(test_mod, """

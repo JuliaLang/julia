@@ -66,7 +66,7 @@ function.
 include("bindings.jl")
 
 import .Base.Meta: quot, isexpr, unblock, unescape
-using .Base: RefValue, mapany
+using .Base: RefValue, _is_all_underscore, mapany
 import ..CoreDocs: lazy_iterpolate
 
 export doc, hasdoc, undocumented_names
@@ -110,7 +110,7 @@ function signature!(tv::Vector{Any}, expr::Expr)
             push!((sig.args[end]::Expr).args, argtype(arg))
         end
         if isexpr(expr.args[1], :curly) && isempty(tv)
-            append!(tv, mapany(tvar, (expr.args[1]::Expr).args[2:end]))
+            append!(tv, mapany(curlytvar, (expr.args[1]::Expr).args[2:end]))
         end
         allargs = sig.args[end]
         for i = length(tv):-1:1
@@ -142,12 +142,25 @@ function argtype(expr::Expr)
             return argtype(expr.args[2])
         end
     end
+    isempty(expr.args) && return :Any # e.g. `()` or `{}`
     return argtype(expr.args[1])
 end
 argtype(@nospecialize other) = :Any
 
 tvar(x::Expr)   = x
 tvar(s::Symbol) = :($s <: Any)
+
+# Without `where`, the `T` in `S{T}(x)` or `S{T<:Real}(x)` counts as a type variable. Any other
+# parameter, such as the `1` in `S{1}(x)`, gets a type variable that is named after it, so that
+# the docstrings of `S{1}(x)` and `S{2}(x)` have different signatures.
+function curlytvar(@nospecialize x)
+    param = unescape(x)
+    if isa(param, Symbol) || isexpr(param, (:<:, :>:), 2) || isexpr(param, :comparison)
+        return tvar(x)
+    end
+    return tvar(Symbol(sprint(Base.show_unquoted, param)))
+end
+
 occurs(s, @nospecialize ex) = ex === s || (ex isa Expr && any(a -> occurs(s, a), ex.args))
 
 # Docsystem types.
@@ -235,7 +248,7 @@ end
 """
     Docs.doc!(__module__, binding, str, sig)
 
-Adds a new docstring `str` to the docsystem of `__module__` for `binding` and signature `sig`.
+Add a new docstring `str` to the docsystem of `__module__` for `binding` and signature `sig`.
 """
 function doc!(__module__::Module, b::Binding, str::DocStr, @nospecialize sig = Union{})
     # Module docstrings are in the module itself
@@ -304,10 +317,10 @@ function astname(x::Expr, ismacro::Bool)
     head = x.head
     if head === :.
         ismacro ? macroname(x) : x
-elseif head === :call && length(x.args) >= 1 && isexpr(x.args[1], :(::))
+    elseif (name = calleename(x)) !== nothing
         # for documenting (x::y)(args...), extract the name from y
         # otherwise, for documenting `x::y`, it will be extracted from x
-        astname((x.args[1]::Expr).args[end], ismacro)
+        astname(name, ismacro)
     elseif head === :overlay
         # for documenting `Base.Experimental.@overlay mt f(args...)`, the callee is
         # `Expr(:overlay, mt, f)`: extract the name from f
@@ -330,13 +343,79 @@ elseif head === :call && length(x.args) >= 1 && isexpr(x.args[1], :(::))
 end
 astname(q::QuoteNode, ismacro::Bool) = astname(q.value, ismacro)
 astname(s::Symbol, ismacro::Bool)    = ismacro ? macroname(s) : s
+astname(r::GlobalRef, ismacro::Bool) = ismacro ? macroname(r) : r
 astname(@nospecialize(other), ismacro::Bool) = other
 
+# For documenting `(x::T)(args...)`, possibly with a return type and `where` clauses: the name for
+# `T`, or `nothing` if `x` is anything else. The name for `Type{S}` is `S`, and that for `typeof(f)`
+# is `f`, as for the equivalent `S(args...)` and `f(args...)`.
+function calleename(@nospecialize x)
+    tvars = Any[]
+    while isexpr(x, (:where, :(::))) && !isempty(x.args)
+        isexpr(x, :where) && append!(tvars, x.args[2:end])
+        x = x.args[1]
+    end
+    isexpr(x, :call) && !isempty(x.args) || return nothing
+    callee = x.args[1]
+    isexpr(callee, :overlay) && (callee = callee.args[end])
+    isexpr(callee, :(::)) || return nothing
+    T = unescape(callee.args[end])
+    while isexpr(T, :where)
+        append!(tvars, T.args[2:end])
+        T = unescape(T.args[1])
+    end
+    name = astname(T, false)
+    if isexpr(T, :curly, 2) && unqualified(name) === :Type
+        inner = typeexprname(T.args[2], tvars)
+    elseif isexpr(T, :call, 2) && unqualified(name) === :typeof
+        inner = unescape(T.args[2])
+    else
+        return name
+    end
+    # keep `Type` or `typeof` if the argument is not a name, but e.g. a call or an interpolated object
+    return isa(inner, Union{Symbol, GlobalRef}) || isexpr(inner, :., 2) ? inner : name
+end
+
+# The name in the type expression `x`, or `nothing` if it is `Any` or a `Union`. A type variable,
+# introduced by an element of `tvars`, stands for its upper bound.
+function typeexprname(@nospecialize(x), tvars::Vector{Any})
+    x = unescape(x)
+    while isexpr(x, (:curly, :where)) || isexpr(x, :(<:), 1)
+        x = unescape(x.args[1])
+    end
+    for i = length(tvars):-1:1
+        T, bound = tvarbound(tvars[i])
+        # the bound can only use the variables before this one
+        T === x && return typeexprname(bound, tvars[1:i-1])
+    end
+    n = unqualified(x)
+    return n === :Any || n === :Union ? nothing : x
+end
+
+# the type variable that `tv`, an argument of `where`, introduces, and its upper bound
+function tvarbound(@nospecialize tv)
+    tv = unescape(tv)
+    if isexpr(tv, (:(<:), :(>:)), 2)
+        T, bound = tv.args[1], isexpr(tv, :(<:)) ? tv.args[2] : :Any
+    elseif isexpr(tv, :comparison, 5) # L <: T <: U or U >: T >: L
+        T, bound = tv.args[3], tv.args[tv.args[2] === :(<:) ? 5 : 1]
+    else
+        T, bound = tv, :Any
+    end
+    return unescape(T), bound
+end
+
+# the name `x` without its module
+function unqualified(@nospecialize x)
+    isexpr(x, :., 2) && (x = x.args[2])
+    return isa(x, QuoteNode) ? x.value : isa(x, GlobalRef) ? x.name : x
+end
+
 macroname(s::Symbol) = Symbol('@', s)
-macroname(x::Expr)   = Expr(x.head, x.args[1], macroname(x.args[end].value))
+macroname(r::GlobalRef) = GlobalRef(r.mod, macroname(r.name))
+macroname(x::Expr)   = Expr(x.head, x.args[1], QuoteNode(macroname(x.args[end].value)))
 
 isfield(@nospecialize x) = isexpr(x, :.) &&
-    (isa(x.args[1], Symbol) || isfield(x.args[1])) &&
     (isa(x.args[2], QuoteNode) || isexpr(x.args[2], :quote))
 
 # @doc expression builders.
@@ -404,12 +483,26 @@ function keyworddoc(__source__, __module__, str, def::Base.BaseDocs.Keyword)
     return :($setindex!($(keywords), $docstr, $(esc(quot(def.name)))); nothing)
 end
 
+# The binding to document when the definition of `b` has returned `f`. This is not `b` if macro
+# hygiene has resolved the name in another module.
+definedbinding(b::Binding, @nospecialize f) = defined(b) && resolve(b) === f ? b : aliasof(f, b)
+
 function objectdoc(__source__, __module__, str, def, expr, sig = :(Union{}))
     @nospecialize str def expr sig
     binding = esc(bindingexpr(namify(expr)))
+    if isexpr(def, :macro) || (isexpr(def, :global, 1) && Base.is_function_def(def.args[1]))
+        # A macro that returns one of these without `esc` defines it in its own module, not in
+        # `__module__`, so get the binding from the result of the definition (`val` below)
+        binding = :($definedbinding($binding, val))
+    end
     docstr  = esc(docexpr(__source__, __module__, lazy_iterpolate(str), metadata(__source__, __module__, expr, false)))
-    # Store the result of the definition and return it after documenting
     docex = :($(doc!)($__module__, $binding, $docstr, $(esc(sig))))
+    return define_and_document(def, docex)
+end
+
+# Store the result of the definition `def`, if any, and return it after documenting with `docex`.
+function define_and_document(def, docex::Expr)
+    @nospecialize def
     if def === nothing
         return Expr(:block, docex)
     else
@@ -418,10 +511,6 @@ function objectdoc(__source__, __module__, str, def, expr, sig = :(Union{}))
             # Special case: `global x` should return nothing to avoid syntax errors with assigning to a value
             val = nothing
         else
-            if isexpr(def, :(=), 2) && isexpr(def.args[1], :curly)
-                # workaround for lowering bug #60001
-                exdef = Expr(:block, exdef)
-            end
             val = :val
             # if-true hack: val should not be recognized as a struct field,
             # including by @kwdef
@@ -432,13 +521,13 @@ function objectdoc(__source__, __module__, str, def, expr, sig = :(Union{}))
     end
 end
 
-function calldoc(__source__, __module__, str, def::Expr)
-    @nospecialize str
+function calldoc(__source__, __module__, str, def::Expr, ex)
+    @nospecialize str ex
     args = callargs(def)
     if isempty(args) || all(validcall, args)
         objectdoc(__source__, __module__, str, nothing, def, signature(def))
     else
-        docerror(def)
+        docerror(ex)
     end
 end
 callargs(ex::Expr) = isexpr(ex, :where) ? callargs(ex.args[1]) :
@@ -486,6 +575,37 @@ function multidoc(__source__, __module__, meta, ex::Expr, define::Bool)
         push!(out.args, docm(__source__, __module__, docstr, arg, define))
     end
     return out
+end
+
+# Documents the names that the assignment or declaration `ex` defines. If there are several,
+# as in `const a, b = rhs` or `global a, b`, they share the docstring.
+function bindingdoc(__source__, __module__, meta, def, ex::Expr)
+    @nospecialize meta def
+    names = definednames!(Expr(:tuple), ex)
+    if length(names.args) > 1
+        # throw before `def` is evaluated if one of them is not a name, as in `a, v[1] = rhs`
+        foreach(bindingexpr, names.args)
+        # `def` is evaluated as a whole, so only document the names here
+        return define_and_document(def, multidoc(__source__, __module__, meta, names, false))
+    end
+    # an assignment that defines no name, such as `_, _ = rhs`, is an error in `objectdoc`
+    return objectdoc(__source__, __module__, meta, def, isempty(names.args) ? ex : names.args[1])
+end
+
+# Appends to `names.args` what the assignment or declaration `ex` defines: `a`, `b`, `c` and `d`
+# for `const a, (b, c::Int), d... = rhs`. Leaves out `_`, which only discards a value.
+function definednames!(names::Expr, @nospecialize ex)
+    ex = unescape(ex)
+    if isexpr(ex, (:const, :(=), :...))
+        definednames!(names, ex.args[1])
+    elseif isexpr(ex, (:global, :tuple, :parameters))
+        for arg in ex.args
+            definednames!(names, arg)
+        end
+    elseif !(isa(ex, Symbol) && _is_all_underscore(ex))
+        push!(names.args, namify(ex))
+    end
+    return names
 end
 
 """
@@ -699,15 +819,17 @@ function docm(source::LineNumberNode, mod::Module, meta, ex, define::Bool = true
     # Some documented expressions may be decorated with macro calls which obscure the actual
     # expression. Expand the macro calls.
     x = macroexpand(mod, ex)
-    return _docm(source, mod, meta, x, define)
+    return _docm(source, mod, meta, x, ex, define)
 end
 
-function _docm(source::LineNumberNode, mod::Module, meta, x, define::Bool = true)
+# Documents `x`, which is the expansion of `ex` or a part of it. Error messages show `ex`.
+function _docm(source::LineNumberNode, mod::Module, meta, x, ex, define::Bool = true)
+    @nospecialize ex
     if isexpr(x, :var"hygienic-scope")
-        x.args[1] = _docm(source, mod, meta, x.args[1])
+        x.args[1] = _docm(source, mod, meta, x.args[1], ex)
         return x
     elseif isexpr(x, :escape)
-        x.args[1] = _docm(source, mod, meta, x.args[1])
+        x.args[1] = _docm(source, mod, meta, x.args[1], ex)
         return x
     elseif isexpr(x, :block)
         docarg = 0
@@ -723,7 +845,7 @@ function _docm(source::LineNumberNode, mod::Module, meta, x, define::Bool = true
             break
         end
         if docarg != 0
-            x.args[docarg] = _docm(source, mod, meta, x.args[docarg], define)
+            x.args[docarg] = _docm(source, mod, meta, x.args[docarg], ex, define)
             return x
         end
     end
@@ -758,7 +880,7 @@ function _docm(source::LineNumberNode, mod::Module, meta, x, define::Bool = true
     #
     isexpr(x, FUNC_HEADS) && is_signature((x::Expr).args[1]) ? objectdoc(source, mod, meta, def, x::Expr, signature(x::Expr)) :
     (isexpr(x, :function) || isexpr(x, :macro)) && !isexpr((x::Expr).args[1], :call) ? objectdoc(source, mod, meta, def, x::Expr) :
-    iscallexpr(x) ? calldoc(source, mod, meta, x::Expr) :
+    iscallexpr(x) ? calldoc(source, mod, meta, x::Expr, ex) :
 
     # Type definitions.
     #
@@ -773,8 +895,9 @@ function _docm(source::LineNumberNode, mod::Module, meta, x, define::Bool = true
     #   const T = S
     #   T = S
     #   global T = S
+    #   const T, U = S, V
     #
-    isexpr(x, BINDING_HEADS) && !isexpr((x::Expr).args[1], :call) ? objectdoc(source, mod, meta, def, x::Expr) :
+    isexpr(x, BINDING_HEADS) && !isexpr((x::Expr).args[1], :call) ? bindingdoc(source, mod, meta, def, x::Expr) :
 
     # Quoted macrocall syntax. `:@time` / `:(Base.@time)`.
     isquotedmacrocall(x) ? objectdoc(source, mod, meta, nothing, x) :
@@ -792,12 +915,13 @@ function _docm(source::LineNumberNode, mod::Module, meta, x, define::Bool = true
     # All other expressions are undocumentable and should be handled on a case-by-case basis
     # with `@__doc__`. Unbound string literals are also undocumentable since they cannot be
     # retrieved from the module's metadata `IdDict` without a reference to the string.
-    docerror(x)
+    docerror(ex)
 
     return doc
 end
 
 function docerror(@nospecialize ex)
+    ex = unescape(ex)
     txt = """
     cannot document the following expression:
 

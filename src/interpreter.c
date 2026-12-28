@@ -20,7 +20,8 @@ typedef struct JL_GC_TRACKED_TYPE {
     jl_code_instance_t *ci; // CodeInstance we're executing (for generated functions)
     jl_module_t *module; // context for globals
     jl_value_t **locals; // slots for holding local slots and ssavalues
-    jl_svec_t *sparam_vals; // method static parameters, if eval-ing a method body
+    jl_svec_t *sparam_vals; // static parameters of the method; empty for a top-level thunk, NULL
+                            // for an opaque closure or a bare top-level expression
     size_t ip; // Leak the currently-evaluating statement index to backtrace capture
     int preevaluation; // use special rules for pre-evaluating expressions (deprecated--only for ccall handling)
     int continue_at; // statement index to jump to after leaving exception handler (0 if none)
@@ -89,8 +90,11 @@ STATIC_INLINE jl_value_t *eval_value(jl_value_t *e, interpreter_state *s) JL_CAN
 {
     if (jl_is_ssavalue(e)) {
         size_t id = ((jl_ssavalue_t*)e)->id - 1;
-        if (id < s->nssa && s->locals != NULL)
-            return s->locals[s->nslots + id];
+        if (id < s->nssa && s->locals != NULL) {
+            jl_value_t *v = s->locals[s->nslots + id];
+            if (v != NULL)
+                return v;
+        }
     }
     else if (jl_is_slotnumber(e) || jl_is_argument(e)) {
         size_t n = jl_slot_number(e) - 1;
@@ -105,6 +109,19 @@ STATIC_INLINE jl_value_t *eval_value(jl_value_t *e, interpreter_state *s) JL_CAN
     }
     return eval_value_full(e, s);
 }
+
+// Evaluate the operand of a node that only copies it. If this is an undefined SSA value (NULL),
+// the copy is undefined as well, which is valid if nothing uses it.
+STATIC_INLINE jl_value_t *eval_copied_value(jl_value_t *e, interpreter_state *s) JL_CANSAFEPOINT
+{
+    if (jl_is_ssavalue(e)) {
+        size_t id = ((jl_ssavalue_t*)e)->id - 1;
+        if (id < s->nssa && s->locals != NULL)
+            return s->locals[s->nslots + id];
+    }
+    return eval_value(e, s);
+}
+
 static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip, int toplevel) JL_CANSAFEPOINT;
 
 // method definition form
@@ -260,7 +277,7 @@ static void frame_set_src(interpreter_state *s, jl_code_info_t *src) JL_NOTSAFEP
 
 static void eval_stmt_value(jl_value_t *stmt, interpreter_state *s) JL_CANSAFEPOINT
 {
-    jl_value_t *res = eval_value(stmt, s);
+    jl_value_t *res = eval_copied_value(stmt, s); // `stmt` can be just an SSA value
     s->locals[s->nslots + s->ip] = res;
 }
 
@@ -287,8 +304,11 @@ static NOINLINE jl_value_t *eval_value_full(jl_value_t *e, interpreter_state *s)
         ssize_t id = ((jl_ssavalue_t*)e)->id - 1;
         if (src == NULL || id >= s->nssa || id < 0 || s->locals == NULL)
             jl_error("access to invalid SSAValue");
-        else
-            return s->locals[s->nslots + id];
+        jl_value_t *v = s->locals[s->nslots + id];
+        // a top-level thunk: a method has `sites`, and an opaque closure has no `sparam_vals`
+        if (v == NULL && s->sites == NULL && s->sparam_vals != NULL)
+            jl_errorf("(INTERNAL ERROR - IR Validity): SSAValue(%zd) used before it is defined", id + 1);
+        return v;
     }
     if (jl_is_slotnumber(e) || jl_is_argument(e)) {
         ssize_t n = jl_slot_number(e);
@@ -311,10 +331,11 @@ static NOINLINE jl_value_t *eval_value_full(jl_value_t *e, interpreter_state *s)
         return jl_eval_global_var(s->module, (jl_sym_t*)e, jl_current_task->world_age);
     }
     if (jl_is_pinode(e)) {
-        jl_value_t *val = eval_value(jl_fieldref_noalloc(e, 0), s);
+        jl_value_t *val = eval_copied_value(jl_fieldref_noalloc(e, 0), s);
 #ifndef JL_NDEBUG
         JL_GC_PUSH1(&val);
-        jl_typeassert(val, jl_fieldref_noalloc(e, 1));
+        if (val)
+            jl_typeassert(val, jl_fieldref_noalloc(e, 1));
         JL_GC_POP();
 #endif
         return val;
@@ -382,7 +403,7 @@ static NOINLINE jl_value_t *eval_value_full(jl_value_t *e, interpreter_state *s)
             if (var == jl_getfield_undefref_sym)
                 jl_throw(jl_undefref_exception);
             else
-                jl_undefined_var_error(var, (jl_value_t*)jl_local_sym);
+                jl_undefined_var_error(var, nargs == 3 ? args[2] : (jl_value_t*)jl_local_sym);
         }
         return jl_nothing;
     }
@@ -513,8 +534,8 @@ static NOINLINE jl_value_t *eval_value_full(jl_value_t *e, interpreter_state *s)
 STATIC_INLINE int ends_phi_block(jl_value_t *e) JL_NOTSAFEPOINT
 {
     return jl_is_expr(e) || jl_is_returnnode(e) || jl_is_gotoifnot(e) ||
-           jl_is_gotonode(e) || jl_is_phicnode(e) || jl_is_upsilonnode(e) ||
-           jl_is_ssavalue(e);
+           jl_is_gotonode(e) || jl_is_enternode(e) || jl_is_phicnode(e) ||
+           jl_is_upsilonnode(e) || jl_is_ssavalue(e);
 }
 
 // phi nodes don't behave like proper instructions, so we require a special interpreter to handle them
@@ -548,10 +569,9 @@ static NOINLINE size_t eval_phi_slow(jl_array_t *stmts, interpreter_state *s, si
         for (unsigned i = 0; i < nphiblockstmts; i++) {
             jl_value_t *e = jl_array_ptr_ref(stmts, to + i);
             if (!jl_is_phinode(e)) {
-                // IR verification guarantees that the only thing that gets
-                // evaluated here are constants, so it doesn't matter if we
-                // update the locals or the phis, but let's be consistent
-                // for simplicity.
+                // In front of a phi node, there can be constants, pi nodes and reads of
+                // globals. Such a read can throw, so if they follow an `enter`, its handler
+                // must be installed before this call.
                 phis[i] = eval_value(e, s);
                 continue;
             }
@@ -605,7 +625,7 @@ static NOINLINE size_t eval_phi_slow(jl_array_t *stmts, interpreter_state *s, si
                 jl_array_t *values = (jl_array_t*)jl_fieldref_noalloc(e, 1);
                 val = jl_array_ptr_ref(values, edge);
                 if (val)
-                    val = eval_value(val, s);
+                    val = eval_copied_value(val, s);
             }
             phis[i] = val;
         }
@@ -699,6 +719,68 @@ static int coverage_visit_stmt(jl_code_info_t *src, jl_module_t *module,
     return 1;
 }
 
+// The PhiC node an Upsilon stores to, as an SSAValue, or `nothing` if no PhiC
+// lists it. Only the PhiC names its Upsilons, and they may run before the
+// `:enter` of the catch block holding it, so search the whole body for it,
+// starting from the Upsilon since that block usually comes after it.
+static jl_value_t *upsilon_phic(jl_array_t *stmts, size_t ns, size_t upsilon_ip) JL_CANSAFEPOINT
+{
+    for (size_t k = 1; k < ns; k++) {
+        size_t ip = (upsilon_ip + k) % ns;
+        jl_value_t *phicnode = jl_array_ptr_ref(stmts, ip);
+        if (!jl_is_phicnode(phicnode))
+            continue;
+        jl_array_t *values = (jl_array_t*)jl_fieldref_noalloc(phicnode, 0);
+        for (size_t i = 0; i < jl_array_nrows(values); ++i) {
+            jl_value_t *val = jl_array_ptr_ref(values, i);
+            assert(jl_is_ssavalue(val));
+            if (((jl_ssavalue_t*)val)->id == upsilon_ip + 1)
+                return jl_box_ssavalue(ip + 1);
+        }
+    }
+    return jl_nothing;
+}
+
+// Run the upsilon node at the current statement and those after it with at most deleted nodes
+// (`nothing`) in between, and return the index of the next statement. If they are in front of a
+// branch back to the catch block, their operands can be the phic nodes that they assign. A store
+// replaces the value of the phic node, so evaluate all operands first. (Nothing after them uses
+// the old values, since lowering only emits unconditional branches to a catch block.)
+static NOINLINE size_t eval_upsilons(jl_array_t *stmts, interpreter_state *s, size_t ns) JL_CANSAFEPOINT
+{
+    size_t ip = s->ip;
+    size_t n = 1;
+    for (size_t i = 1; ip + i < ns; i++) {
+        jl_value_t *stmt = jl_array_ptr_ref(stmts, ip + i);
+        if (jl_is_upsilonnode(stmt))
+            n = i + 1;
+        else if (stmt != jl_nothing)
+            break;
+    }
+    jl_value_t **vals;
+    JL_GC_PUSHARGS(vals, n);
+    for (size_t i = 0; i < n; i++) {
+        jl_value_t *stmt = jl_array_ptr_ref(stmts, ip + i);
+        jl_value_t *val = stmt == jl_nothing ? NULL : jl_fieldref_noalloc(stmt, 0);
+        vals[i] = val ? eval_copied_value(val, s) : NULL;
+    }
+    for (size_t i = 0; i < n; i++) {
+        // The Upsilon's own SSA slot caches the PhiC it stores to.
+        jl_value_t *phic = s->locals[s->nslots + ip + i];
+        if (phic == NULL) {
+            phic = upsilon_phic(stmts, ns, ip + i);
+            s->locals[s->nslots + ip + i] = phic;
+        }
+        if (phic != jl_nothing) {
+            ssize_t id = ((jl_ssavalue_t*)phic)->id - 1;
+            s->locals[s->nslots + id] = vals[i];
+        }
+    }
+    JL_GC_POP();
+    s->ip = ip + n - 1;
+    return ip + n;
+}
+
 static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip, int toplevel)
 {
     jl_handler_t __eh;
@@ -724,10 +806,12 @@ static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip,
         if (ip >= ns)
             jl_error("`body` expression must terminate in `return`. Use `block` instead.");
         jl_value_t *stmt = jl_array_ptr_ref(stmts, ip);
-        assert(!jl_is_phinode(stmt));
         size_t next_ip = ip + 1;
-        assert(!jl_is_phinode(stmt) && !jl_is_phicnode(stmt) && "malformed IR");
-        if (jl_is_gotonode(stmt)) {
+        assert(!jl_is_phinode(stmt) && "malformed IR");
+        if (jl_is_phicnode(stmt)) {
+            // the upsilon nodes have already assigned the value
+        }
+        else if (jl_is_gotonode(stmt)) {
             next_ip = jl_gotonode_label(stmt) - 1;
         }
         else if (jl_is_gotoifnot(stmt)) {
@@ -743,46 +827,11 @@ static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip,
             return eval_value(jl_returnnode_value(stmt), s);
         }
         else if (jl_is_upsilonnode(stmt)) {
-            jl_value_t *val = jl_fieldref_noalloc(stmt, 0);
-            if (val)
-                val = eval_value(val, s);
-            jl_value_t *phic = s->locals[s->nslots + ip];
-            assert(jl_is_ssavalue(phic));
-            ssize_t id = ((jl_ssavalue_t*)phic)->id - 1;
-            s->locals[s->nslots + id] = val;
+            next_ip = eval_upsilons(stmts, s, ns);
         }
         else if (jl_is_enternode(stmt)) {
             jl_enter_handler(ct, &__eh);
-            // This is a bit tricky, but supports the implementation of PhiC nodes.
-            // They are conceptually slots, but the slot to store to doesn't get explicitly
-            // mentioned in the store (aka the "UpsilonNode") (this makes them integrate more
-            // nicely with the rest of the SSA representation). In a compiler, we would figure
-            // out which slot to store to at compile time when we encounter the statement. We
-            // can't quite do that here, but we do something similar: We scan the catch entry
-            // block (the only place where PhiC nodes may occur) to find all the Upsilons we
-            // can possibly encounter. Then, we remember which slot they store to (we abuse the
-            // SSA value result array for this purpose). TODO: We could do this only the first
-            // time we encounter a given enter.
-            size_t catch_ip = jl_enternode_catch_dest(stmt);
-            if (catch_ip) {
-                catch_ip -= 1;
-                while (catch_ip < ns) {
-                    jl_value_t *phicnode = jl_array_ptr_ref(stmts, catch_ip);
-                    if (!jl_is_phicnode(phicnode))
-                        break;
-                    jl_array_t *values = (jl_array_t*)jl_fieldref_noalloc(phicnode, 0);
-                    for (size_t i = 0; i < jl_array_nrows(values); ++i) {
-                        jl_value_t *val = jl_array_ptr_ref(values, i);
-                        assert(jl_is_ssavalue(val));
-                        size_t upsilon = ((jl_ssavalue_t*)val)->id - 1;
-                        assert(jl_is_upsilonnode(jl_array_ptr_ref(stmts, upsilon)));
-                        s->locals[s->nslots + upsilon] = jl_box_ssavalue(catch_ip + 1);
-                    }
-                    s->locals[s->nslots + catch_ip] = NULL;
-                    catch_ip += 1;
-                }
-                // store current top of exception stack for restore in pop_exception.
-            }
+            // store current top of exception stack for restore in pop_exception.
             s->locals[s->nslots + ip] = jl_box_ulong(jl_excstack_state(ct));
             if (jl_enternode_scope(stmt)) {
                 jl_value_t *old_scope = ct->scope; // Identical to __eh.scope
@@ -798,7 +847,7 @@ static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip,
                 ct->bound_cancel_default = 0;
                 if (!jl_setjmp(__eh.eh_ctx, 0)) {
                     ct->eh = &__eh;
-                    eval_body(stmts, s, next_ip, toplevel);
+                    eval_body(stmts, s, eval_phi(stmts, s, ns, next_ip), toplevel);
                     jl_unreachable();
                 }
                 JL_GC_POP();
@@ -806,22 +855,21 @@ static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip,
             else {
                 if (!jl_setjmp(__eh.eh_ctx, 0)) {
                     ct->eh = &__eh;
-                    eval_body(stmts, s, next_ip, toplevel);
+                    eval_body(stmts, s, eval_phi(stmts, s, ns, next_ip), toplevel);
                     jl_unreachable();
                 }
             }
 
             if (s->continue_at) { // means we reached a :leave expression
                 jl_eh_restore_state_noexcept(ct, &__eh);
-                ip = s->continue_at;
+                next_ip = s->continue_at;
                 s->continue_at = 0;
-                continue;
             }
             else { // a real exception
                 jl_eh_restore_state(ct, &__eh);
-                ip = catch_ip;
-                assert(jl_enternode_catch_dest(stmt) != 0);
-                continue;
+                if (jl_enternode_catch_dest(stmt) == 0)
+                    jl_rethrow(); // this `enter` only set the scope, which is restored now
+                next_ip = jl_enternode_catch_dest(stmt) - 1;
             }
         }
         else if (jl_is_expr(stmt)) {
@@ -991,13 +1039,16 @@ jl_value_t *jl_code_or_ci_for_interpreter(jl_method_instance_t *mi JL_PROPAGATES
         }
         else {
             jl_code_instance_t *cache = jl_atomic_load_relaxed(&mi->cache);
-            jl_code_instance_t *uninferred = jl_cached_uninferred(cache, world);
-            if (!uninferred) {
-                assert(mi->def.method->generator);
-                src = jl_code_for_staged(mi, world, &uninferred);
+            jl_code_instance_t *ci = cache;
+            // Without a generator, this is an opaque closure constructed from optimized IR, and `cache` has the code.
+            if (mi->def.method->generator) {
+                ci = jl_cached_uninferred(cache, world);
+                if (!ci)
+                    src = jl_code_for_staged(mi, world, &ci);
             }
-            ret = (jl_value_t*)uninferred;
-            src = (jl_code_info_t*)jl_atomic_load_relaxed(&uninferred->inferred);
+            ret = (jl_value_t*)ci;
+            if (ci)
+                src = (jl_code_info_t*)jl_atomic_load_relaxed(&ci->inferred);
         }
     }
     else {
@@ -1087,7 +1138,8 @@ jl_value_t *NOINLINE jl_fptr_interpret_call(jl_value_t *f, jl_value_t **args, ui
         size_t defargs = src->nargs;
         int isva = src->isva;
         size_t i;
-        s->locals[0] = f;
+        // the code of an opaque closure gets its captures as the first argument
+        s->locals[0] = mi->def.method->is_for_opaque_closure ? ((jl_opaque_closure_t*)f)->captures : f;
         assert(isva ? nargs + 2 >= defargs : nargs + 1 == defargs);
         for (i = 1; i < defargs - isva; i++)
             s->locals[i] = args[i - 1];

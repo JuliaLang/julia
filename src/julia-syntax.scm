@@ -40,40 +40,51 @@
                     (car ex_rest)
                     (make-and expr (car ex_rest))))))))
 
-(define (add-init arg arg2 expr)
-  (if (eq? arg arg2) expr
-      `(block (= ,arg2 ,arg) ,expr)))
+;; look ahead from a scalar comparison to the rest of its chain, `e` = (op b op c .op d ...).
+;; the last operand of the scalar comparisons (c) is also an argument to an eager (dot) op,
+;; so make sure we don't skip the initialization of its variable by short-circuiting.
+;; returns (inits . e), with the operand replaced by its variable
+(define (init-dotop-arg e)
+  (cond ((or (dotted-comparison-op? (car e)) (not (length> e 2)))
+         (cons '() e))
+        ((not (dotted-comparison-op? (caddr e)))
+         (let ((next (init-dotop-arg (cddr e))))
+           (cons (car next) (list* (car e) (cadr e) (cdr next)))))
+        ((or (not (pair? (cadr e))) (ssavalue? (cadr e)))
+         (cons '() e))
+        (else
+         (let ((s (make-ssavalue)))
+           (cons `((= ,s ,(cadr e)))
+                 (list* (car e) s (cddr e)))))))
+
+;; whether a comparison operator is dotted: either .op or (|.| op), where
+;; op can be any expression. (call (|.| op) a b) is a fusing dot call.
+(define (dotted-comparison-op? op)
+  (or (dotop-named? op)
+      (and (length= op 2) (eq? (car op) '|.|))))
 
 ;; generate first comparison call, converting e.g. (a < b < c)
 ;; to ((call < a b) b < c)
 (define (compare-one e)
   (let* ((arg   (caddr e))
-         (arg2  (if (and (pair? arg)
-                         (pair? (cdddr e)))
-                    (make-ssavalue) arg)))
-    (if (and (not (dotop-named? (cadr e)))
-             (length> e 5)
-             (pair? (cadddr (cdr e)))
-             (dotop-named? (cadddr (cddr e))))
-        ;; look ahead: if the 2nd argument of the next comparison is also
-        ;; an argument to an eager (dot) op, make sure we don't skip the
-        ;; initialization of its variable by short-circuiting
-        (let ((s (make-ssavalue)))
-          (cons `(block
-                  ,@(if (eq? arg arg2) '() `((= ,arg2 ,arg)))
-                  (= ,s ,(cadddr (cdr e)))
-                  (call ,(cadr e) ,(car e) ,arg2))
-                (list* arg2 (cadddr e) s (cddddr (cdr e)))))
-        (cons
-         (add-init arg arg2
-                   `(call ,(cadr e) ,(car e) ,arg2))
-         (cons arg2 (cdddr e))))))
+         (rest  (cdddr e))
+         (arg2  (if (and (pair? arg) (not (ssavalue? arg)) (pair? rest))
+                    (make-ssavalue) arg))
+         (next  (if (or (null? rest) (dotted-comparison-op? (cadr e)))
+                    (cons '() rest)
+                    (init-dotop-arg rest)))
+         (inits (if (eq? arg arg2)
+                    (car next)
+                    (cons `(= ,arg2 ,arg) (car next))))
+         (expr  `(call ,(cadr e) ,(car e) ,arg2)))
+    (cons (if (null? inits) expr `(block ,@inits ,expr))
+          (cons arg2 (cdr next)))))
 
 ;; convert a series of scalar comparisons into && expressions
 (define (expand-scalar-compare e)
   (comp-accum e
               (lambda (a b) `(&& ,a ,b))
-              (lambda (x) (or (not (length> x 2)) (dotop-named? (cadr x))))
+              (lambda (x) (or (not (length> x 2)) (dotted-comparison-op? (cadr x))))
               compare-one))
 
 ;; convert a series of scalar and vector comparisons into & calls,
@@ -84,7 +95,7 @@
               (lambda (a b) `(call .& ,a ,b))
               (lambda (x) (not (length> x 2)))
               (lambda (e)
-                (if (dotop-named? (cadr e))
+                (if (dotted-comparison-op? (cadr e))
                     (compare-one e)
                     (expand-scalar-compare e)))))
 
@@ -134,6 +145,15 @@
                (map (lambda (x) (replace-beginend x a n tuples last))
                     (cdr ex))))))
 
+;; does the array `a` of `a[idxs...]` need a temporary, to be evaluated before the
+;; indices? `process-indices` repeats it for `begin` and `end`, and moves the indices
+;; out of the call if there is a splat.
+(define (ref-needs-temp? a idxs)
+  (and (not (effect-free? a))
+       (or (any vararg? idxs)
+           (contains (lambda (x) (or (eq? x 'begin) (eq? x 'end)))
+                     idxs))))
+
 ;; go through indices and replace the `begin` or `end` symbol
 ;; a = array being indexed, i = list of indices
 ;; returns (values index-list stmts) where stmts are statements that need
@@ -148,7 +168,11 @@
       (if (null? lst)
           (values (reverse ret) (reverse stmts))
           (let* ((idx0 (car lst))
-                 (idx  (if (vararg? idx0) (cadr idx0) idx0))
+                 (idx  (cond ((not (vararg? idx0)) idx0)
+                             ;; collect the indices of `(x...)...`, so that a later
+                             ;; `begin` or `end` can use their number
+                             ((vararg? (cadr idx0)) `(call (core tuple) ,idx0))
+                             (else (cadr idx0))))
                  (last (null? (cdr lst)))
                  (replaced (replace-beginend idx a n tuples last))
                  (val      (if (kwarg? replaced) (caddr replaced) replaced))
@@ -300,7 +324,15 @@
 (define (replace-vars e renames)
   (cond ((symbol? e)      (lookup e renames e))
         ((or (not (pair? e)) (quoted? e))  e)
+        ((and (eq? (car e) 'where) (length> e 2))
+         ;; this variable is visible in the body and in the bounds of the variables after it
+         (let* ((v     (analyze-typevar (caddr e)))
+                (inner (filter (lambda (r) (not (eq? (car r) (car v)))) renames)))
+           `(where ,(replace-vars `(where ,(cadr e) ,@(cdddr e)) inner)
+                   (var-bounds ,(car v) ,@(map (lambda (b) (replace-vars b renames)) (cdr v))))))
         ((memq (car e) '(-> function scope-block)) e)
+        ((and (memq (car e) '(symbolicblock break continue)) (pair? (cdr e))) ;; skip the label
+         `(,(car e) ,(cadr e) ,@(map (lambda (x) (replace-vars x renames)) (cddr e))))
         (else
          (cons (car e)
                (map (lambda (x) (replace-vars x renames))
@@ -332,6 +364,21 @@
 
 (define (non-generated-version body)
   (generated-part- body #f))
+
+;; A `return` in the `then` part of `if @generated` leaves the generator before the
+;; quoted code around it is built, so add `stmts` to each returned expression as well.
+(define (prepend-to-generated-returns body stmts)
+  (define (fix-returns x)
+    (cond ((or (atom? x) (quoted? x) (function-def? x)) x)
+          ((eq? (car x) 'return)
+           `(return ,(julia-bq-macro
+                      `(block ,@stmts ($ (block ,@(map fix-returns (cdr x))))))))
+          (else (cons (car x) (map fix-returns (cdr x))))))
+  (cond ((or (atom? body) (quoted? body) (function-def? body)) body)
+        ((if-generated? body)
+         `(if ,(cadr body) ,(fix-returns (caddr body)) ,(cadddr body)))
+        (else (cons (car body)
+                    (map (lambda (e) (prepend-to-generated-returns e stmts)) (cdr body))))))
 
 ;; Remove and return the line number for the start of the function definition
 (define (maybe-remove-functionloc! body)
@@ -544,10 +591,16 @@
                                         ""
                                         "#")
                                     (or und '_) "#"
-                                    (string (current-julia-module-counter '())))))))
+                                    (string (current-julia-module-counter '()))))))
+         ;; an overlay definition returns the new method, not the function. of the methods
+         ;; defined here, choose the one for calls with no keyword args.
+         (overlay-method (and (overlay? name) (make-ssavalue)))
+         (save-overlay-method (lambda (def)
+                                (if overlay-method `(= ,overlay-method ,def) def))))
       ;; this is a hack: nest these statements inside a call so they get closure
       ;; converted together, allowing all needed types to be defined before any methods.
       `(call (core ifelse) (false) (false) (block
+        ,@(if (symbol? name) `((kw-body-of ,mangled ,name)) '())
         ;; forward-declare function so its type can occur in the signature of the inner method below
         ,@(if (or (symbol? name) (globalref? name)) `((method ,name)) '())
         (latestworld-if-toplevel)
@@ -559,13 +612,13 @@
           (insert-after-meta `(block
                                ,@stmts)
                              (cons `(meta nkw ,(+ (length vars) (length restkw)))
-                                   (if (has-thisfunction? `(block ,@stmts))
+                                   (if (has-thisfunction? `(block ,@stmts ,rett))
                                        (cons `(meta thisfunction-original ,(arg-name (car not-optional))) annotations)
                                        annotations)))
           rett)
 
         ;; call with no keyword args
-        ,(method-def-expr-
+        ,(save-overlay-method (method-def-expr-
           name positional-sparams pargl-all
           `(block
             ,@(keep-first linenum? (without-generated prologue))
@@ -577,7 +630,7 @@
                                        ,@splatted-vararg))))
                (if ordered-defaults
                    (scopenest keynames vals ret)
-                   ret))))
+                   ret)))))
 
         ;; call with unsorted keyword args. this sorts and re-dispatches.
         ,(method-def-expr-
@@ -590,6 +643,10 @@
             ;; propagate method metadata to keyword sorter
             ,@(map propagate-method-meta (filter meta? prologue))
             ,@(filter argwide-nospecialize-meta? prologue)
+            ;; in default values, `@__FUNCTION__` is the function, not `kwcall`
+            ,@(if (has-thisfunction? `(block ,@argl))
+                  `((meta thisfunction-original ,(arg-name (car pargl))))
+                  '())
             ,@(let ((lnns (filter linenum? prologue)))
                 (if (pair? lnns)
                     (list (car lnns))
@@ -654,9 +711,10 @@
                               ,@(if (null? restkw) '() (list rkw))
                               ,@(map arg-name pargl)
                               ,@splatted-vararg))))))
-        ;; return primary function
-        ,(if (not (symbol? name))
-             '(null) name)))))
+        ;; return primary function, or method if this is an overlay
+        ,(cond (overlay-method overlay-method)
+               ((symbol? name) name)
+               (else '(null)))))))
 
 ;; prologue includes line number node and eventual meta nodes
 (define (extract-method-prologue body)
@@ -1004,47 +1062,32 @@
              (hardscope)
              ,@(map (lambda (c) (rewrite-ctor c name params field-names field-types)) defs))))))))
 
-(define (abstract-type-def-expr name params super)
+;; Abstract and primitive types use the typegroup mechanism, too, so that `super` can only
+;; see a placeholder for `name`, and not a type whose supertype is not known yet.
+;; `kind` is `abstract`, or `primitive`, which is followed by the number of bits.
+(define (abstract-or-primitive-type-def-expr kind name params super . nbits)
   (receive
    (params bounds) (sparam-name-bounds params)
-   `(block
-     (global ,name)
-     (scope-block
-      (block
-       (local-def ,name)
-       ,@(map (lambda (v) `(local ,v)) params)
-       ,@(map (lambda (n v) (make-assignment n (bounds-to-TypeVar v #t))) params bounds)
-       (toplevel-only abstract_type)
-       (= ,name (call (core _abstracttype) (thismodule) (inert ,name) (call (core svec) ,@params)))
-       (call (core _setsuper!) ,name ,super)
-       (call (core _typebody!) ,name)
-       (if (&& (call (core isdefinedglobal) (thismodule) (inert ,name) (false))
-               (call (core _equiv_typedef) (globalref (thismodule) ,name) ,name))
-           (null)
-           (const (globalref (thismodule) ,name) ,name))
-       (latestworld)
-       (null))))))
-
-(define (primitive-type-def-expr n name params super)
-  (receive
-   (params bounds) (sparam-name-bounds params)
-   `(block
-     (global ,name)
-     (scope-block
-      (block
-       (local-def ,name)
-       ,@(map (lambda (v) `(local ,v)) params)
-       ,@(map (lambda (n v) (make-assignment n (bounds-to-TypeVar v #t))) params bounds)
-       (toplevel-only primitive_type)
-       (= ,name (call (core _primitivetype) (thismodule) (inert ,name) (call (core svec) ,@params) ,n))
-       (call (core _setsuper!) ,name ,super)
-       (call (core _typebody!) ,name)
-       (if (&& (call (core isdefinedglobal) (thismodule) (inert ,name) (false))
-               (call (core _equiv_typedef) (globalref (thismodule) ,name) ,name))
-           (null)
-           (const (globalref (thismodule) ,name) ,name))
-       (latestworld)
-       (null))))))
+   (let* ((info-var (make-ssavalue))
+          (sdef `(scope-block
+                  (block
+                   (hardscope)
+                   ,@(map (lambda (v) `(local ,v)) params)
+                   ,@(map (lambda (n v) (make-assignment n (bounds-to-TypeVar v #t))) params bounds)
+                   (toplevel-only ,(symbol (string kind "_type")))
+                   (= ,info-var (call (core svec)
+                     (call (core svec) ,@params)
+                     (call (core svec))
+                     (call (core svec))
+                     (false) 0 ,super (call (core svec)) (inert ,kind)
+                     ;; the size cannot depend on the type: `name` is not defined there
+                     ,@(map (lambda (n) `(scope-block (block (hardscope) (local ,name) ,n)))
+                            nbits)))))))
+     (replace-type-constructors
+      (expand-forms
+       `(block
+         (global ,name)
+         ,(typegroup-scope-block (list name) (list sdef) (list info-var))))))))
 
 ;; take apart a type signature, e.g. T{X} <: S{Y}
 (define (analyze-type-sig ex)
@@ -1140,6 +1183,11 @@
            (let ((x (transform-arg (cadr a))))
              (cons `(... ,(car x)) (cdr x))))
           (else (cons a #f))))
+  (define (transform-annotated-arg a)
+    (if (nospecialize-meta? a)
+        (let ((x (transform-arg (caddr a))))
+          (cons `(meta ,(cadr a) ,(car x)) (cdr x)))
+        (transform-arg a)))
   (let loop ((argl  argl)
              (newa  '())
              (stmts '()))
@@ -1148,7 +1196,7 @@
                                  stmts
                                  ;; return `nothing` from the assignments (issue #26518)
                                  (reverse (cons '(null) stmts))))
-        (let ((a (transform-arg (car argl))))
+        (let ((a (transform-annotated-arg (car argl))))
           (loop (cdr argl) (cons (car a) newa)
                 (if (cdr a) (cons (cdr a) stmts) stmts))))))
 
@@ -1174,7 +1222,10 @@
           ((eq? (car name) 'call)
            (let* ((raw-typevars (or where '()))
                   (sparams (map analyze-typevar raw-typevars))
-                  (argl    (cdr name))
+                  ;; handle destructuring first, so that annotations reference
+                  ;; the names that replace destructured arguments
+                  (argl-stmts (lower-destructuring-args (cdr name)))
+                  (argl    (car argl-stmts))
                   ;; fill in missing argnames for nospecialize-wrapped args first,
                   ;; so that annotations reference the correct generated names
                   (argl    (map (lambda (a)
@@ -1189,9 +1240,6 @@
                   (argl (map (lambda (a)
                                (if (nospecialize-meta? a) (caddr a) a))
                              argl))
-                  ;; handle destructuring
-                  (argl-stmts (lower-destructuring-args argl))
-                  (argl       (car argl-stmts))
                   (name       (check-dotop (car argl)))
                   (argname    (if (overlay? name) (caddr name) name))
                   ;; fill in first (closure) argument
@@ -1201,7 +1249,11 @@
                   (farg    (if (decl? argname)
                                (adj-decl argname)
                                `(|::| |#self#| (call (core TypeEqOf) ,argname))))
-                  (body       (insert-after-meta body (cdr argl-stmts)))
+                  (body       (if (null? (cdr argl-stmts))
+                                  body
+                                  (insert-after-meta
+                                   (prepend-to-generated-returns body (cdr argl-stmts))
+                                   (cdr argl-stmts))))
                   (argl    (cdr argl))
                   (argl    (fix-arglist
                             (arglist-unshift argl farg)
@@ -1348,9 +1400,10 @@
 
 ;; Generate the scope-block that creates TypeVar placeholders, evaluates
 ;; struct info, resolves the typegroup, and binds the results as globals.
-;; Shared by both expand-struct-def and expand-typegroup-def.
+;; Shared by abstract-or-primitive-type-def-expr, expand-struct-def and expand-typegroup-def.
 (define (typegroup-scope-block names sdefs info-vars)
   (let ((old-type-vars (map (lambda (_) (make-ssavalue)) names))
+        (type-vars (map (lambda (_) (make-ssavalue)) names))
         (result-var (make-ssavalue)))
     `(scope-block
       (block
@@ -1369,11 +1422,13 @@
                  (call (core svec) ,@old-type-vars)))
         ;; Extract results using getfield (not tuple destructuring, which
         ;; requires indexed_iterate and is unavailable during bootstrap)
-        ,@(let loop ((ns names) (i 1) (acc '()))
-            (if (null? ns) (reverse acc)
-                (loop (cdr ns) (+ i 1)
-                      (cons `(= ,(car ns) (call (core getfield) ,result-var ,i)) acc))))
-        ,@(map (lambda (n) `(const (globalref (thismodule) ,n) ,n)) names)
+        ,@(let loop ((vs type-vars) (i 1) (acc '()))
+            (if (null? vs) (reverse acc)
+                (loop (cdr vs) (+ i 1)
+                      (cons `(= ,(car vs) (call (core getfield) ,result-var ,i)) acc))))
+        ,@(map (lambda (n v) `(= ,n ,v)) names type-vars)
+        ;; not from the locals, which are in a Box if a closure has captured them
+        ,@(map (lambda (n v) `(const (globalref (thismodule) ,n) ,v)) names type-vars)
         (latestworld)
         (null)))))
 
@@ -1604,8 +1659,11 @@
 (define (expand-atomic-decl e)
   (error "unimplemented or unsupported atomic declaration"))
 
+(define (declarable-name? what x)
+  (or (symbol? x) (and (eq? what 'global) (globalref? x))))
+
 (define (expand-local-or-global-decl e)
-  (if (and (or (symbol? (cadr e)) (globalref? (cadr e))) (length= e 2))
+  (if (and (declarable-name? (car e) (cadr e)) (length= e 2))
       e
       (expand-forms (expand-decls (car e) (cdr e)))))
 
@@ -1640,7 +1698,7 @@
                  (loop (cdr b)
                        (cons `(decl ,@(cdr x)) (cons `(,what ,(decl-var x)) decls))
                        assigns))
-                ((or (symbol? x) (globalref? x))
+                ((declarable-name? what x)
                   ;; TODO: consider removing support for Expr(:global,
                   ;; GlobalRef(...))  and other Exprs that cannot be produced by
                   ;; the parser (tested by test/precompile.jl #50538).
@@ -1662,11 +1720,16 @@
    ((and (pair? lhs)
          (eq? (car lhs) 'curly))
     (expand-unionall-def (cadr e) (caddr e) const?))
-   ((assignment? (caddr e))
+   ((and (assignment? (caddr e)) (not (ssavalue? lhs)))
     ;; chain of assignments - convert a=b=c to `b=c; a=c`
+    ;; Definitions of functions and type aliases end the chain, since their rhs
+    ;; can't be evaluated on its own: convert a=X{T}=c to `rr=(X{T}=c); a=rr`
+    ;; (`rr` is an ssavalue, so the first of these isn't a chain again)
     (let loop ((lhss (list lhs))
                (rhs  (caddr e)))
-      (if (and (assignment? rhs) (not (eventually-call? (cadr rhs))))
+      (if (and (assignment? rhs)
+               (not (eventually-call? (cadr rhs)))
+               (not (and (pair? (cadr rhs)) (eq? (caadr rhs) 'curly))))
           (loop (cons (cadr rhs) lhss) (caddr rhs))
           (let* ((rr (if (symbol-like? rhs) rhs (make-ssavalue)))
                  (lhss (reverse lhss))
@@ -1674,9 +1737,7 @@
                  (lhss (cdr lhss))
                  (lhss (reverse lhss)))
             (expand-forms
-             `(block ,.(if (eq? rr rhs) '() `((= ,rr ,(if (assignment? rhs)
-                                                          (assignment-to-function (cadr rhs) rhs)
-                                                          rhs))))
+             `(block ,.(if (eq? rr rhs) '() `((= ,rr ,rhs)))
                      ,@(map (lambda (l) `(= ,l ,rr)) lhss)
                      ;; In const x = y = z, only x becomes const
                      ,(maybe-wrap-const `(= ,lhs0 ,rr))
@@ -1737,9 +1798,7 @@
        (let ((a    (cadr lhs))
              (idxs (cddr lhs))
              (rhs  (caddr e)))
-         (let* ((reuse (and (pair? a)
-                            (contains (lambda (x) (eq? x 'end))
-                                      idxs)))
+         (let* ((reuse (ref-needs-temp? a idxs))
                 (arr   (if reuse (make-ssavalue) a))
                 (stmts (if reuse `((= ,arr ,(expand-forms a))) '()))
                 (rrhs (and (pair? rhs) (not (ssavalue? rhs)) (not (quoted? rhs))))
@@ -1885,6 +1944,19 @@
                          (cons (wrap (make-assignment L temp)) after)
                          (cons temp elts)))))))))
 
+;; lhs = getfield(t, i), where t is an ssavalue
+(define (lower-getfield-assignment lhs t i (wrap (lambda (x i) x)))
+  (if (eventually-call? lhs)
+      ;; if this is a function assignment, avoid putting our ssavalue
+      ;; inside the function and instead create a capture-able variable.
+      ;; issue #22032
+      (let ((temp (gensy)))
+        `(block
+          (local-def ,temp)
+          (= ,temp (call (core getfield) ,t ,i))
+          ,(wrap `(= ,lhs ,temp) i)))
+      (wrap `(= ,lhs (call (core getfield) ,t ,i)) i)))
+
 ;; convert (lhss...) = x to tuple indexing
 (define (lower-tuple-assignment lhss x (wrap (lambda (x i) x)))
   (let ((t (make-ssavalue)))
@@ -1893,18 +1965,7 @@
       ,@(let loop ((lhs lhss)
                    (i   1))
           (if (null? lhs) '()
-              (cons (if (eventually-call? (car lhs))
-                        ;; if this is a function assignment, avoid putting our ssavalue
-                        ;; inside the function and instead create a capture-able variable.
-                        ;; issue #22032
-                        (let ((temp (gensy)))
-                          `(block
-                            (local-def ,temp)
-                            (= ,temp (call (core getfield) ,t ,i))
-                            ,(wrap `(= ,(car lhs) ,temp) i)))
-                        (wrap
-                          `(= ,(car lhs)
-                            (call (core getfield) ,t ,i)) i))
+              (cons (lower-getfield-assignment (car lhs) t i wrap)
                     (loop (cdr lhs)
                           (+ i 1)))))
       ,t)))
@@ -1997,9 +2058,7 @@
 (define (partially-expand-ref e)
   (let ((a    (cadr e))
         (idxs (cddr e)))
-    (let* ((reuse (and (pair? a)
-                       (contains (lambda (x) (or (eq? x 'begin) (eq? x 'end)))
-                                 idxs)))
+    (let* ((reuse (ref-needs-temp? a idxs))
            (arr   (if reuse (make-ssavalue) a))
            (stmts (if reuse `((= ,arr ,a)) '())))
       (receive
@@ -2055,6 +2114,7 @@
              body
              (let* ((coll  (make-ssavalue))
                     (next  (gensy))
+                    (nextval (make-ssavalue))
                     (state (make-ssavalue))
                     (outer (outer? (car lhss)))
                     (lhs   (if outer (cadar lhss) (car lhss)))
@@ -2063,7 +2123,11 @@
                        ,@(if (not outer)
                              (map (lambda (v) `(local ,v)) (lhs-vars lhs))
                              '())
-                       ,(lower-tuple-assignment (list lhs state) next)
+                       ;; assign the state first, because `continue` in `lhs`
+                       ;; jumps to the next call to `iterate`
+                       (= ,nextval ,next)
+                       (= ,state (call (core getfield) ,nextval 2))
+                       ,(lower-getfield-assignment lhs nextval 1)
                        ,(nest (cdr lhss) (cdr itrs))))
                     (body
                      (if (null? (cdr lhss))
@@ -2082,7 +2146,8 @@
                            (_do_while
                             (block ,body
                                    (= ,next (call (top iterate) ,coll ,state)))
-                            (call (top not_int) (call (core ===) ,next (null))))))))))))
+                            (call (top not_int) (call (core ===) ,next (null)))))))))
+      #t))) ;; mark as a loop
 
 ;; wrap `expr` in a function appropriate for consuming values from given ranges
 (define (func-for-generator-ranges expr range-exprs flat outervars)
@@ -2282,6 +2347,22 @@
     (if (vararg? x)
         (error (string "\"...\" expression cannot be used as " name-str " value"))
         x))
+  ;; The name in `name => value` is only known at run time. Check it here, because
+  ;; `NamedTuple{(name,)}` cannot tell in its error what the name was meant for.
+  (define (check-name x)
+    (if (or (quoted-sym? x) (vararg? x))
+        x
+        (let ((temp (make-ssavalue)))
+          `(block (= ,temp ,x)
+                  (if (call (core isa) ,temp (core Symbol))
+                      (null)
+                      (call (core throw)
+                            (new (core TypeError)
+                                 (inert ,(symbol (string name-str " name")))
+                                 ""
+                                 (core Symbol)
+                                 ,temp)))
+                  ,temp))))
   (define (to-nt n v)
     (if (null? n)
         #f
@@ -2325,7 +2406,7 @@
                        '()
                        '()
                        (merge (merge expr (to-nt current-names current-vals))
-                              (named-tuple-expr (list (caddr el)) (list (not-vararg (cadddr el)))))))
+                              (named-tuple-expr (list (check-name (caddr el))) (list (not-vararg (cadddr el)))))))
                 ((vararg? el)
                  (loop (cdr L)
                        '()
@@ -2343,7 +2424,8 @@
   `(symbolicblock loop-exit
                   (_while ,(expand-forms (cadr e))
                           (symbolicblock loop-cont
-                                        (scope-block ,(blockify (expand-forms (caddr e))))))))
+                                        (scope-block ,(blockify (expand-forms (caddr e))))))
+                  #t)) ;; mark as a loop
 
 (define (expand-vcat e
                      (vcat '((top vcat)))
@@ -2713,7 +2795,7 @@
    (lambda (e)
      (if (length= e 2)
          ;; e = (|.| op)
-         `(call (top BroadcastFunction) ,(cadr e))
+         `(call (top BroadcastFunction) ,(expand-forms (cadr e)))
          ;; e = (|.| f x)
          (expand-fuse-broadcast '() e)))
 
@@ -2747,17 +2829,15 @@
    'abstract
    (lambda (e)
      (let ((sig (cadr e)))
-       (expand-forms
-        (receive (name params super) (analyze-type-sig sig)
-                 (abstract-type-def-expr name params super)))))
+       (receive (name params super) (analyze-type-sig sig)
+                (abstract-or-primitive-type-def-expr 'abstract name params super))))
 
    'primitive
    (lambda (e)
      (let ((sig (cadr e))
            (n   (caddr e)))
-       (expand-forms
-        (receive (name params super) (analyze-type-sig sig)
-                 (primitive-type-def-expr n name params super)))))
+       (receive (name params super) (analyze-type-sig sig)
+                (abstract-or-primitive-type-def-expr 'primitive name params super n))))
 
    'comparison
    (lambda (e) (expand-forms (expand-compare-chain (cdr e))))
@@ -2963,9 +3043,9 @@
 
    'symbolicblock
    (lambda (e)
-     ;; (symbolicblock name body) -> expand body
+     ;; (symbolicblock name body [loop?]) -> expand body
      ;; The @label macro inserts the continue block for loops, so we just expand the body
-     `(symbolicblock ,(cadr e) ,(expand-forms (caddr e))))
+     `(symbolicblock ,(cadr e) ,(expand-forms (caddr e)) ,@(cdddr e)))
 
    'for
    (lambda (e)
@@ -3162,7 +3242,7 @@
 (define (lower-comprehension ty expr itrs)
   (check-no-return expr)
   (check-no-thisfunction expr)
-  (if (has-break-or-continue? expr)
+  (if (any has-break-or-continue? (cons expr (map cadr itrs)))
       (error "break or continue outside loop"))
   (let ((result    (make-ssavalue))
         (idx       (gensy))
@@ -3202,9 +3282,7 @@
 
 (define (lhs-decls e)
   (cond ((symdecl? e)   (list e))
-        ((and (pair? e)
-              (or (eq? (car e) 'tuple)
-                  (eq? (car e) 'parameters)))
+        ((and (pair? e) (memq (car e) '(tuple parameters |...|)))
          (apply append (map lhs-decls (cdr e))))
         (else '())))
 
@@ -3218,14 +3296,14 @@
         ((atom? e) (list e))
         ((and (pair? e) (memq (car e) '(call curly where |::|)))
          (lhs-bound-names (cadr e)))
-        ((and (pair? e) (memq (car e) '(tuple parameters)))
+        ((and (pair? e) (memq (car e) '(tuple parameters |...|)))
          (apply append (map lhs-bound-names (cdr e))))))
 
 (define (all-decl-vars e)  ;; map decl-var over every level of an assignment LHS
   (cond ((eventually-call? e) e)
         ((decl? e)   (decl-var e))
-        ((and (pair? e) (eq? (car e) 'tuple))
-         (cons 'tuple (map all-decl-vars (cdr e))))
+        ((and (pair? e) (memq (car e) '(tuple |...|)))
+         (cons (car e) (map all-decl-vars (cdr e))))
         (else e)))
 
 ;; pass 2: identify and rename local vars
@@ -3294,17 +3372,21 @@
 (define (pop-var! tab var) (put! tab var (cdr (get tab var))))
 
 (define (make-scope (lam #f) (args '()) (locals '()) (globals '()) (sp '()) (renames '()) (prev #f)
-                    (soft? #f) (hard? #f) (implicit-globals '()) (warn-vars #f))
+                    (soft? #f) (hard? #f) (implicit-globals '()) (warn-vars #f) (jumps #f))
   (let ((tab (if prev (scope:table prev) (table))))
     (for-each (lambda (v) (push-var! tab v v)) sp)
     (for-each (lambda (v) (push-var! tab v v)) locals)
     (for-each (lambda (pair) (push-var! tab (car pair) (cdr pair))) renames)
     (for-each (lambda (v) (push-var! tab v `(globalref (thismodule) ,v))) globals)
     (for-each (lambda (v) (push-var! tab v v)) args)
-    (vector lam args locals globals sp renames prev soft? hard? implicit-globals warn-vars tab)))
+    (vector lam args locals globals sp renames prev soft? hard? implicit-globals warn-vars tab
+            jumps '() #f '())))
 
 (define (pop-scope! scope)
-  (let ((tab (scope:table scope)))
+  (let ((tab  (scope:table scope))
+        (prev (scope:prev scope)))
+    (if (and prev (eq? (scope:lam prev) (scope:lam scope)))
+        (scope:add-functions! prev (diff (scope:functions scope) (scope:locals scope))))
     (for-each (lambda (v) (pop-var! tab v)) (scope:sp scope))
     (for-each (lambda (v) (pop-var! tab v)) (scope:locals scope))
     (for-each (lambda (pair) (pop-var! tab (car pair))) (scope:renames scope))
@@ -3323,6 +3405,31 @@
 (define (scope:implicit-globals s) (aref s 9))
 (define (scope:warn-vars s) (aref s 10))
 (define (scope:table s)   (aref s 11))
+;; see `make-jumps`
+(define (scope:jumps s)   (aref s 12))
+;; the declarations of the scope, and the `block` that it is converted to
+(define (scope:decls s)   (aref s 13))
+(define (scope:block s)   (aref s 14))
+(define (scope:set-jumps! s jumps) (aset! s 12 jumps))
+(define (scope:set-block! s decls blk)
+  (aset! s 13 decls)
+  (aset! s 14 blk)
+  blk)
+;; local functions whose first method in this lambda is in this scope, or in an inner
+;; scope that was left, except those that are local to that inner scope
+(define (scope:functions s) (aref s 15))
+(define (scope:add-functions! s fs) (aset! s 15 (append fs (scope:functions s))))
+(define (scope:set-locals! s l) (aset! s 2 l))
+
+;; the innermost scope that contains both `scope` and the first method of the local
+;; function `name` in this lambda, or #f if there is no method yet
+(define (scope-of-first-method name scope)
+  (cond ((memq name (scope:functions scope)) scope)
+        ((or (memq name (scope:locals scope))
+             (not (scope:prev scope))
+             (not (eq? (scope:lam (scope:prev scope)) (scope:lam scope))))
+         #f)
+        (else (scope-of-first-method name (scope:prev scope)))))
 
 (define (var-kind var scope (exclude-top-level-globals #f))
   (if scope
@@ -3357,6 +3464,84 @@
         '()))
   (apply append (all-lists scope)))
 
+;; The `@label`s and `@goto`s of a lambda: a table from the name of each label to
+;; (expr scope . loops), and a list of (expr back? scope . loops) for each `@goto`, last one
+;; first, where `loops` are the loops around it and `back?` is whether the label comes first.
+;; The last element is `loops` for the current expression.
+(define (make-jumps) (vector (table) '() '()))
+(define (jumps:label j name) (get (aref j 0) name #f))
+(define (jumps:gotos j) (aref j 1))
+(define (jumps:loops j) (aref j 2))
+(define (jumps:set-loops! j loops) (aset! j 2 loops))
+(define (jumps:add-label! j e scope)
+  (put! (aref j 0) (cadr e) (list* e scope (jumps:loops j))))
+(define (jumps:add-goto! j e scope)
+  (let ((label (jumps:label j (cadr e))))
+    ;; this jumps back, maybe from code that runs after a jump into a scope
+    (if label (mark-skipping-label! (car label)))
+    (aset! j 1 (cons (list* e (pair? label) scope (jumps:loops j)) (jumps:gotos j)))))
+
+;; code after such a label may run although the start of the scope around it was skipped
+(define (mark-skipping-label! e) (set-cdr! (cdr e) '(#t)))
+
+;; `@goto` can enter a scope from outside. That skips the start of the scope, so what
+;; happens there to its locals can't be relied on. Also declare them at the start of the
+;; scopes around it, up to the first one that `@goto` doesn't enter like that. So they are
+;; new if one of these scopes starts again, as in the next iteration of a loop, but not if
+;; `@goto` leaves their scope and comes back.
+;;
+;; `@goto` can also enter a loop from outside. Then the next iteration can start without
+;; the assignments between the `@goto` and the loop, as if there was a `@label` at the start
+;; of the loop. The first such `@goto` gets the name of that label, unless one comes after
+;; the loop, so that `lambda-optimize-vars!` can keep the variables that are assigned before
+;; all of them.
+(define (handle-jumps-into-scopes! jumps)
+  (define scopes '())
+  ;; pairs of a loop and the first `@goto` that enters it, or #f if one comes after the loop
+  (define loops '())
+  (define (encloses? outer inner)
+    (and inner (or (eq? outer inner) (encloses? outer (scope:prev inner)))))
+  (define (enter! label g)
+    (let loop ((s (cadr label)))
+      (if (not (encloses? s (caddr g)))
+          (begin (mark-skipping-label! (car label))
+                 (if (not (memq s scopes))
+                     (set! scopes (cons s scopes)))
+                 (loop (scope:prev s)))))
+    (for-each (lambda (l)
+                (if (not (memq l (cdddr g)))
+                    (let ((entered (assq l loops)))
+                      (cond ((not entered)
+                             (set! loops (cons (cons l (and (not (cadr g)) (car g))) loops)))
+                            ((cdr entered)
+                             (set-cdr! entered (car g)))))))
+              (cddr label)))
+  (for-each (lambda (g)
+              (let ((label (jumps:label jumps (cadar g))))
+                ;; without an entry, either the label doesn't exist and `linearize` will
+                ;; throw an error, or the `@goto` enters or leaves a method signature,
+                ;; which is left as it is
+                (if label (enter! label g))))
+            (jumps:gotos jumps))
+  (for-each (lambda (s)
+              (let ((decls (map (lambda (d) `(local ,(cadr d) #t)) (scope:decls s))))
+                (for-each (lambda (d)
+                            (if (eq? (car d) 'local-def)
+                                (set-cdr! (cdr d) '(#t))))
+                          (scope:decls s))
+                (let loop ((s s))
+                  (if (memq s scopes)
+                      (let ((blk (scope:block (scope:prev s))))
+                        (set-cdr! blk (cdr (insert-after-meta blk decls)))
+                        (loop (scope:prev s)))))))
+            scopes)
+  (for-each (lambda (l)
+              (let ((start (gensy)) (loop (car l)) (goto (cdr l)))
+                (set-car! (cdr loop) `(block (symboliclabel ,start #t) ,(cadr loop)))
+                (if goto
+                    (set-cdr! (cdr goto) (cons start (cddr goto))))))
+            loops))
+
 ;; returns lambdas in the form (lambda (args...) (locals...) body)
 (define (resolve-scopes- e scope (sp '()) (loc #f))
   (cond ((and (pair? e) (eq? (car e) 'break))
@@ -3369,8 +3554,22 @@
            (cond (val (car val))
                  ((underscore-symbol? e) e)
                  (else `(globalref (thismodule) ,e)))))
-        ((or (not (pair? e)) (quoted? e) (memq (car e) '(toplevel symbolicgoto symboliclabel toplevel-only)))
+        ((or (not (pair? e)) (quoted? e) (memq (car e) '(toplevel toplevel-only)))
          e)
+        ((eq? (car e) 'symboliclabel)
+         (jumps:add-label! (scope:jumps scope) e scope)
+         e)
+        ((eq? (car e) 'symbolicgoto)
+         (jumps:add-goto! (scope:jumps scope) e scope)
+         e)
+        ((memq (car e) '(_while _do_while))
+         (let* ((jumps (scope:jumps scope))
+                (outer (jumps:loops jumps))
+                (loop  (list (car e))))
+           (jumps:set-loops! jumps (cons loop outer))
+           (set-cdr! loop (map (lambda (x) (resolve-scopes- x scope '() loc)) (cdr e)))
+           (jumps:set-loops! jumps outer)
+           loop))
         ((eq? (car e) 'isglobal)
          (let ((val (and scope (get (scope:table scope) (cadr e) #f))))
            (cond (val `(false))
@@ -3426,9 +3625,12 @@
              '(true)))
         ((eq? (car e) 'lambda)
          (let* ((args (lam:argnames e))
-                (new-scope (make-scope e args '() '() sp '() scope))
-                (body (resolve-scopes- (lam:body e) new-scope)))
+                (jumps (make-jumps))
+                (new-scope (make-scope e args '() '() sp '() scope #f #f '() #f jumps))
+                (body (blockify (resolve-scopes- (lam:body e) new-scope))))
            (pop-scope! new-scope)
+           (scope:set-block! new-scope '() body)
+           (handle-jumps-into-scopes! jumps)
            `(lambda ,(cadr e) ,(caddr e) ,body)))
         ((eq? (car e) 'scope-block)
          (let* ((blok            (cadr e)) ;; body of scope-block expression
@@ -3463,7 +3665,7 @@
                          nonloc-assigned))
                 (locals-nondef   (delete-duplicates (append local-decls implicit-locals)))
                 (need-rename?    (lambda (vars)
-                                   (filter (lambda (v) (or (memq v current-locals) (in-scope? v scope)))
+                                   (filter (lambda (v) (or (memq v current-locals) (get (scope:table scope) v #f)))
                                            vars)))
                 (need-rename     (need-rename? locals-nondef))
                 (need-rename-def (need-rename? locals-def))
@@ -3504,42 +3706,71 @@
            (if lam
                (set-car! (cddr lam)
                          (append (caddr lam) newnames newnames-def)))
-           (insert-after-meta ;; return the new, expanded scope-block
-            (blockify
-             (let ((new-scope (make-scope lam
-                                          '()
-                                          (append locals-nondef locals-def)
-                                          globals
-                                          '()
-                                          (append (map cons need-rename renamed)
-                                                  (map cons need-rename-def renamed-def))
-                                          scope
-                                          (and soft? (null? argnames))
-                                          hard?
-                                          (if toplevel?
-                                              implicit-globals
-                                              (scope:implicit-globals scope))
-                                          warn-vars)))
-               (begin0
-                (resolve-scopes- blok new-scope '() loc)
-                (pop-scope! new-scope))))
-            (append! (map (lambda (v) `(local ,v)) newnames)
-                     (map (lambda (v) `(local-def ,v)) newnames-def)))
+           (let* ((locals    (append locals-nondef locals-def))
+                  (new-scope (make-scope lam
+                                         '()
+                                         locals
+                                         globals
+                                         '()
+                                         (append (map cons need-rename renamed)
+                                                 (map cons need-rename-def renamed-def))
+                                         scope
+                                         (and soft? (null? argnames))
+                                         hard?
+                                         (if toplevel?
+                                             implicit-globals
+                                             (scope:implicit-globals scope))
+                                         warn-vars
+                                         (scope:jumps scope)))
+                  (body      (resolve-scopes- blok new-scope '() loc))
+                  (locals2   (scope:locals new-scope)))
+             (pop-scope! new-scope)
+             (if (not (eq? locals locals2)) ;; changed by `kw-body-of`
+                 (set! newnames (append (diff locals2 locals)
+                                        (diff newnames (diff locals locals2)))))
+             (let ((decls (append (map (lambda (v) `(local ,v)) newnames)
+                                  (map (lambda (v) `(local-def ,v)) newnames-def))))
+               (scope:set-block! ;; return the new, expanded scope-block
+                new-scope
+                decls
+                (insert-after-meta (blockify body) decls))))
            ))
         ((eq? (car e) 'module)
          (error "\"module\" expression not at top level"))
         ((eq? (car e) 'symbolicblock)
          `(symbolicblock ,(cadr e) ;; label name of symbolic block
-                         ,(resolve-scopes- (caddr e) scope '() loc))) ;; body of symbolic block
+                         ,(resolve-scopes- (caddr e) scope '() loc) ;; body of symbolic block
+                         ,@(cdddr e)))
         ((eq? (car e) 'with-static-parameters)
          `(with-static-parameters
            ,(resolve-scopes- (cadr e) scope (cddr e) loc)
            ,@(cddr e)))
         ((and (eq? (car e) 'method) (length> e 2))
+         (if (and (eq? (var-kind (cadr e) scope) 'local)
+                  (not (scope-of-first-method (cadr e) scope)))
+             (scope:add-functions! scope (list (cadr e))))
          `(method
            ,(resolve-scopes- (cadr   e) scope)
-           ,(resolve-scopes- (caddr  e) scope)
+           ;; closure conversion can move the signature out of `lam`, so the locals of
+           ;; scopes in it can't be declared elsewhere in `lam`
+           ,(let ((jumps (scope:jumps scope)))
+              (scope:set-jumps! scope (make-jumps))
+              (begin0
+               (resolve-method-sig (caddr e) (method-expr-static-parameters e) scope)
+               (scope:set-jumps! scope jumps)))
            ,(resolve-scopes- (cadddr e) scope (method-expr-static-parameters e))))
+        ((eq? (car e) 'kw-body-of)
+         ;; The closure for a local function is created with its first method in this
+         ;; lambda, and captures the internal functions that its keyword methods call, so
+         ;; they have to exist there.  If there is a method already, declare the internal
+         ;; function in the innermost scope that contains both methods.
+         (let ((s (and (eq? (var-kind (caddr e) scope) 'local)
+                       (scope-of-first-method (caddr e) scope))))
+           (if (and s (not (eq? s scope)))
+               (begin
+                 (scope:set-locals! scope (diff (scope:locals scope) (list (cadr e))))
+                 (scope:set-locals! s (cons (cadr e) (scope:locals s))))))
+         '(null))
         (else
          (if (and (memq (car e) '(= const)) (symbol? (cadr e))
                   scope (null? (lam:args (scope:lam scope)))
@@ -3561,28 +3792,55 @@
                       (resolve-scopes- x scope '() loc))
                     (cdr e))))))
 
+;; in a signature, ssavalues have replaced the method's static parameters `sp`, so these names
+;; refer to something else. if that's a variable of the signature, it has to be renamed, since
+;; closure conversion couldn't tell it from the static parameter in the body of the method.
+;; an entry in `renames` does that (see `need-rename?`), and leaves the meaning of the names as it is.
+(define (resolve-method-sig sig sp scope)
+  (let* ((renames   (map (lambda (v) (cons v (resolve-scopes- v scope))) sp))
+         (sig-scope (make-scope (scope:lam scope) '() '() '() '() renames scope
+                                (scope:soft? scope) (scope:hard? scope)
+                                (scope:implicit-globals scope) #f (scope:jumps scope))))
+    (begin0
+     (resolve-scopes- sig sig-scope)
+     (pop-scope! sig-scope))))
+
 (define (resolve-scopes e) (resolve-scopes- e #f))
 
 ;; pass 3: analyze variables
 
 ;; names of arguments and local vars
 (define (lambda-all-vars e)
-  (append (lam:argnames e) (caddr e)))
+  (let ((locl (lam:vinfo e)))
+    (append (lam:argnames e)
+            (if (or (null? locl) (symbol? (car locl)))
+                locl
+                (map vinfo:name (car locl)))))) ; already visited by `analyze-vars`
 
 ;; compute set of non-global variables referenced in a lambda but not bound by it
 (define (free-vars- e tab)
+  (define (free-vars-in-lambda lam sp)
+    (let ((bound (table)))
+      (for-each (lambda (b) (put! bound b #t)) sp)
+      (for-each (lambda (b) (put! bound b #t)) (lambda-all-vars lam))
+      (for-each (lambda (v) (if (not (has? bound v)) (put! tab v #t)))
+                (free-vars (lam:body lam))))
+    tab)
   (cond ((or (eq? e UNUSED) (underscore-symbol? e)) tab)
         ((symbol? e) (put! tab e #t))
         ((and (pair? e) (memq (car e) '(global globalref))) tab)
-        ((and (pair? e) (eq? (car e) 'symbolicblock)) (free-vars- (caddr e) tab))
-        ((and (pair? e) (eq? (car e) 'with-static-parameters)) (free-vars- (cadr e) tab))
+        ((and (pair? e) (memq (car e) '(symbolicblock break))) ;; skip the label
+         (if (length> e 2) (free-vars- (caddr e) tab) tab))
         ((or (atom? e) (quoted? e)) tab)
+        ((memq (car e) '(symboliclabel symbolicgoto)) tab)
         ((eq? (car e) 'lambda)
-         (let ((bound (table)))
-           (for-each (lambda (b) (put! bound b #t)) (lambda-all-vars e))
-           (for-each (lambda (v) (if (not (has? bound v)) (put! tab v #t)))
-                     (free-vars (lam:body e))))
-         tab)
+         (free-vars-in-lambda e '()))
+        ((eq? (car e) 'with-static-parameters)
+         (free-vars-in-lambda (cadr e) (cddr e)))
+        ((and (eq? (car e) 'method) (length> e 2))
+         (free-vars- (cadr e) tab)
+         (free-vars- (caddr e) tab)
+         (free-vars-in-lambda (cadddr e) (method-expr-static-parameters e)))
         (else
          (for-each (lambda (x) (free-vars- x tab))
                    (cdr e))
@@ -3597,6 +3855,92 @@
               vi)
     tab))
 
+;; find all subexprs of `e` with one of the given heads, except in closures
+(define (find-in-lambda heads e)
+  (expr-find-all (lambda (x) (and (pair? x) (memq (car x) heads)))
+                 e identity
+                 (lambda (x) (not (and (pair? x) (memq (car x) '(lambda module toplevel)))))))
+
+;; closure conversion copies the declared type of a variable to every assignment, and to every
+;; read if the variable is boxed. a copy can be in a closure that captures the variable, so
+;; every lambda with a copy needs variables of its own for those that are local to the type.
+;; this includes the names of closures in the type, but `resolve-scopes` has moved their
+;; declarations to the surrounding scope, so declare them in the type again.
+(define (declare-closures-inside typ)
+  (let ((names (filter (lambda (n) (and (symbol? n) (eqv? (string.char (string n) 0) #\#)))
+                       (map method-expr-name (find-in-lambda '(method) typ)))))
+    (if (null? names)
+        typ
+        `(block ,@(map (lambda (n) `(local ,n)) (delete-duplicates names)) ,typ))))
+
+;; store the types of `var::T` declarations in `e`, the body of a lambda, in the var-info records
+(define (set-declared-types! e captvars tab)
+  (for-each
+   (lambda (d)
+     (let ((vi (get tab (cadr d) #f)))
+       (if vi
+           (begin (if (not (equal? (vinfo:type vi) '(core Any)))
+                      (error (string "multiple type declarations for \""
+                                     (cadr d) "\"")))
+                  (if (assq (cadr d) captvars)
+                      (error (string "type of \"" (cadr d)
+                                     "\" declared in inner scope")))
+                  (vinfo:set-type! vi (declare-closures-inside (caddr d)))))))
+   (find-in-lambda '(decl) e)))
+
+;; the declared types of `vars`, and of the variables that these types refer to
+(define (declared-types vars tab (seen (table)))
+  (apply append
+         (map (lambda (v)
+                (let ((vi (get tab v #f)))
+                  (if (or (not vi) (has? seen v))
+                      '()
+                      (begin (put! seen v #t)
+                             (cons (vinfo:type vi)
+                                   (declared-types (free-vars (vinfo:type vi)) tab seen))))))
+              vars)))
+
+;; apply the `@nospecialize` and `@specialize` annotations in the lambda body `e`, in order,
+;; to `vi`, the vinfos of its arguments. without names, they apply to all of `vi`.
+(define (apply-nospecialize-metas! e vi)
+  (cond ((atom? e) #f)
+        ((or (argwide-nospecialize-meta? e) (nospecialize-meta? e))
+         (for-each (lambda (v)
+                     (if (or (null? (cddr e)) (memq (vinfo:name v) (cddr e)))
+                         (vinfo:set-nospecialize! v (eq? (cadr e) 'nospecialize))))
+                   vi))
+        ((not (or (quoted? e) (memq (car e) '(lambda module toplevel))))
+         (for-each (lambda (x) (apply-nospecialize-metas! x vi)) (cdr e)))))
+
+;; rename free variables of `e`, which `resolve-scopes` has processed, but not `analyze-vars`
+(define (rename-free-vars e renames)
+  (define (rename x) (rename-free-vars x renames))
+  (define (rename-in-lambda lam sp)
+    (let ((bound (append sp (lambda-all-vars lam))))
+      `(lambda ,(lam:args lam) ,(lam:vinfo lam)
+               ,(rename-free-vars (lam:body lam)
+                                  (filter (lambda (r) (not (memq (car r) bound))) renames)))))
+  (cond ((null? renames) e)
+        ((symbol? e)     (lookup e renames e))
+        ((atom? e)       e)
+        ((nospecialize-meta? e)
+         `(meta ,(cadr e) ,@(map rename (cddr e))))
+        ((memq (car e) '(break symbolicblock)) ;; (cadr e) is a label
+         `(,(car e) ,(cadr e) ,@(map rename (cddr e))))
+        ((or (quoted? e)
+             (memq (car e) '(global module toplevel toplevel-only symbolicgoto symboliclabel)))
+         e)
+        ((eq? (car e) 'lambda)
+         (rename-in-lambda e '()))
+        ((eq? (car e) 'with-static-parameters)
+         `(with-static-parameters ,(rename-in-lambda (cadr e) (cddr e)) ,@(cddr e)))
+        ((and (eq? (car e) 'method) (length> e 2))
+         `(method ,(rename (cadr e))
+                  ,(rename (caddr e))
+                  ,(rename-in-lambda (cadddr e) (method-expr-static-parameters e))))
+        (else
+         (cons (car e) (map rename (cdr e))))))
+
 ;; env:      list of vinfo (should not include globals)
 ;; captvars: list of vinfo
 ;; sp:       list of symbol
@@ -3607,41 +3951,63 @@
   (let* ((args (lam:args e))
          (locl (lam:vinfo e))
          (allv (nconc (map arg-name args) locl))
-         (fv   (let* ((fv (diff (free-vars (lam:body e)) allv))
-                      ;; add variables referenced in declared types for free vars
-                      (dv (apply nconc (map (lambda (v)
-                                              (let ((vi (get tab v #f)))
-                                                (if vi (free-vars (vinfo:type vi)) '())))
-                                            fv))))
-                 (append (diff dv fv) fv)))
+         (fv   (diff (free-vars (lam:body e)) (append allv new-sp)))
+         (types (declared-types fv tab))
+         ;; add variables referenced in declared types for free vars
+         (dv   (delete-duplicates (apply append (map free-vars types))))
+         ;; closure conversion copies these types into this lambda, where they must not
+         ;; refer to its own variables of the same name, so rename those
+         (renames (map (lambda (v) (cons v (named-gensy v)))
+                       (intersect (append allv new-sp) dv)))
+         (rename  (lambda (x) (rename-free-vars x renames)))
+         (args    (map rename args))
+         (locl    (map rename locl))
+         (allv    (map rename allv))
+         (new-sp  (map rename new-sp))
+         (body    (rename (lam:body e)))
+         ;; variables that are local to declared types for free vars
+         (tlocl (diff (delete-duplicates
+                       (map cadr (find-in-lambda '(local local-def) `(block ,@types))))
+                      (append allv fv)))
+         (fv   (append (diff dv (append tlocl fv)) fv))
          (sig-fv (if methsig (free-vars methsig) '()))
          ;; make var-info records for vars introduced by this lambda
          (vi   (nconc
                 (map (lambda (decl) (make-var-info (decl-var decl)))
                      args)
-                (map make-var-info locl)))
-         (capt-sp (filter (lambda (v) (or (and (memq v fv) (not (memq v new-sp)))
-                                          (memq v sig-fv)))
+                (map make-var-info locl)
+                (map (lambda (v) (get tab v #f)) tlocl)))
+         (capt-sp (filter (lambda (v) (or (memq v fv) (memq v sig-fv)))
                           sp))
          ;; captured vars: vars from the environment that occur
          ;; in our set of free variables (fv).
-         (cv    (append (filter (lambda (v) (and (memq (vinfo:name v) fv)
-                                                 (not (memq (vinfo:name v) new-sp))))
+         (cv    (append (filter (lambda (v) (memq (vinfo:name v) fv))
                                 env)
                         (map make-var-info capt-sp)))
          (new-env (append vi
                           ;; new environment: add our vars
-                          (filter (lambda (v) (not (memq (vinfo:name v) allv)))
-                                  env))))
-    (analyze-vars (lam:body e)
+                          (filter (lambda (v) (not (or (memq (vinfo:name v) allv)
+                                                       (memq (vinfo:name v) new-sp))))
+                                  env)))
+         (new-tab (vinfo-to-table new-env)))
+    (set-declared-types! body cv new-tab)
+    (if (pair? args)
+        ;; the function itself is always specialized on
+        (let ((argvi (cdr (list-head vi (length args)))))
+          (if (module-nospecialize?)
+              (for-each (lambda (v) (vinfo:set-nospecialize! v #t)) argvi))
+          (apply-nospecialize-metas! body argvi)))
+    (analyze-vars body
                   new-env
-                  cv (delete-duplicates (append new-sp sp))
-                  (vinfo-to-table new-env))
+                  cv (delete-duplicates (append new-sp (diff sp allv)))
+                  new-tab)
     ;; mark all the vars we capture as captured
     (for-each (lambda (v) (vinfo:set-capt! v #t))
               cv)
-    (set-car! (cddr e)
-              `(,vi ,cv 0 ,(delete-duplicates (append new-sp capt-sp))))
+    (set-cdr! e `(,args
+                  ;; `closure-method-sparams` needs new-sp first, and in order
+                  (,vi ,cv 0 ,(append new-sp (diff capt-sp new-sp)))
+                  ,body))
     e))
 
 ;; this pass records information about variables used by closure conversion.
@@ -3658,16 +4024,15 @@
          ((symbol? e)
           (let ((vi (get tab e #f)))
             (if vi
-                (vinfo:set-read! vi #t))))
-         ((nospecialize-meta? e)
-          (let ((vi (get tab (caddr e) #f)))
-            (if vi
-                (vinfo:set-nospecialize! vi #t)))))
+                (vinfo:set-read! vi #t)))))
         e)
       (case (car e)
-        ((local-def) ;; a local that we know has an assignment that dominates all usages
-         (let ((vi (get tab (cadr e) #f)))
-              (vinfo:set-never-undef! vi #t)))
+        ((local) ;; a declaration is not a read
+         (if (length> e 2) ;; added by `handle-jumps-into-scopes!`
+             (vinfo:set-decl-skippable! (get tab (cadr e) #f) #t)))
+        ((local-def) ;; a local with an assignment that dominates all usages, if `@goto` can't skip it
+         (if (length= e 2) ;; if `@goto` might skip it, `lambda-optimize-vars!` checks the usages
+             (vinfo:set-never-undef! (get tab (cadr e) #f) #t)))
         ((= const)
          (let ((vi (and (symbol? (cadr e)) (get tab (cadr e) #f))))
            (if vi ; if local or captured
@@ -3694,17 +4059,14 @@
            (for-each (lambda (x) (analyze-vars x env captvars sp tab))
                      (cdr e))))
         ((decl)
-         ;; handle var::T declaration by storing the type in the var-info
-         ;; record. for non-symbols or globals, emit a type assertion.
-         (let ((vi (get tab (cadr e) #f)))
-           (if vi
-               (begin (if (not (equal? (vinfo:type vi) '(core Any)))
-                          (error (string "multiple type declarations for \""
-                                         (cadr e) "\"")))
-                      (if (assq (cadr e) captvars)
-                          (error (string "type of \"" (cadr e)
-                                         "\" declared in inner scope")))
-                      (vinfo:set-type! vi (caddr e))))))
+         ;; for non-symbols or globals, emit a type assertion. for locals,
+         ;; `set-declared-types!` stored the type in the var-info record.
+         (analyze-vars (caddr e) env captvars sp tab)
+         ;; there can be several copies of the type, so its variables are not single-assigned
+         (for-each (lambda (x)
+                     (let ((vi (get tab (cadr x) #f)))
+                       (if vi (vinfo:set-sa! vi #f))))
+                   (find-in-lambda '(= method) (caddr e))))
         ((lambda)
          (analyze-vars-lambda e env captvars sp '() #f tab))
         ((with-static-parameters)
@@ -3726,7 +4088,10 @@
                     (analyze-vars-lambda (cadddr e) env captvars sp
                                          (method-expr-static-parameters e)
                                          (caddr e) tab))))
+        ((symboliclabel symbolicgoto) e)
         ((module toplevel) e)
+        ((symbolicblock break) ;; skip the label
+         (if (length> e 2) (analyze-vars (caddr e) env captvars sp tab)))
         (else (for-each (lambda (x) (analyze-vars x env captvars sp tab))
                         (cdr e))))))
 
@@ -3786,39 +4151,57 @@ f(x) = yt(x)
 ;                 (false) ,(length fields))))
 
 
+;; also removes the declared type, which can contain closures that have not been converted
 (define (vinfo:not-capt vi)
-  (list (car vi) (cadr vi) (logand (caddr vi) (lognot 1))))
+  ;; also clear the `declared` flag (256), which only closure conversion needs
+  (list (car vi) '(core Any) (logand (caddr vi) (lognot 257))))
 
 (define (clear-capture-bits vinfos)
   (map vinfo:not-capt vinfos))
 
-(define (convert-lambda lam fname interp capt-sp opaq toplevel-pure parsed-method-stack)
+(define (convert-lambda lam fname interp sp opaq toplevel-pure parsed-method-stack)
   (let ((body (add-box-inits-to-body
                lam (cl-convert (cadddr lam) fname lam (table) (table) #f interp opaq toplevel-pure parsed-method-stack (table) (vinfo-to-table (car (lam:vinfo lam)))))))
     `(lambda ,(lam:args lam)
        (,(clear-capture-bits (car (lam:vinfo lam)))
         ()
         ,(caddr (lam:vinfo lam))
-        ,(delete-duplicates (append (lam:sp lam) capt-sp)))
+        ,sp)
        ,body)))
 
-;; renumber ssavalues assigned in an expr, allowing it to be repeated
+;; renumber ssavalues assigned in an expr and rename labels defined in it,
+;; allowing it to be repeated
 (define (renumber-assigned-ssavalues e)
-  (let ((vals (expr-find-all (lambda (x) (and (assignment? x) (ssavalue? (cadr x))))
-                             e
-                             cadadr)))
-    (if (null? vals)
+  (let ((ssavals (table))
+        (labels  (table)))
+    (let find ((x e) (in-lambda #f))
+      (if (not (or (atom? x) (quoted? x)))
+          (let ((in-lambda (or in-lambda (eq? (car x) 'lambda))))
+            (cond ((and (assignment? x) (ssavalue? (cadr x)))
+                   (put! ssavals (cadadr x) (make-ssavalue)))
+                  ;; A lambda has its own labels.  All loops use the same two labels, also
+                  ;; nested ones.  These are not renamed, because a `break` or `continue`
+                  ;; in e can be for a loop around e.
+                  ((and (not in-lambda)
+                        (or (eq? (car x) 'symboliclabel)
+                            (and (eq? (car x) 'symbolicblock)
+                                 (not (default-scope-label? (cadr x))))))
+                   (put! labels (cadr x) (named-gensy (cadr x)))))
+            (for-each (lambda (y) (find y in-lambda)) (cdr x)))))
+    (if (and (null? (table.keys ssavals)) (null? (table.keys labels)))
         e
-        (let ((repl (table)))
-          (for-each (lambda (id) (put! repl id (make-ssavalue)))
-                    vals)
-          (let do-replace ((x e))
-            (if (or (atom? x) (quoted? x))
-                x
-                (if (eq? (car x) 'ssavalue)
-                    (or (get repl (cadr x) #f) x)
-                    (cons (car x)
-                          (map do-replace (cdr x))))))))))
+        (let do-replace ((x e) (in-lambda #f))
+          (cond ((atom? x) x)
+                ((and (memq (car x) '(symboliclabel symbolicgoto symbolicblock break))
+                      (not in-lambda))
+                 `(,(car x) ,(get labels (cadr x) (cadr x))
+                   ,@(map (lambda (y) (do-replace y #f)) (cddr x))))
+                ((quoted? x) x)
+                ((eq? (car x) 'ssavalue) (get ssavals (cadr x) x))
+                (else
+                 (let ((in-lambda (or in-lambda (eq? (car x) 'lambda))))
+                   (cons (car x)
+                         (map (lambda (y) (do-replace y in-lambda)) (cdr x))))))))))
 
 (define (convert-for-type-decl rhs t assert lam)
   (if (equal? t '(core Any))
@@ -3870,6 +4253,19 @@ f(x) = yt(x)
             `((call (core declare_global) ,(cadr ref) (inert ,(caddr ref)) (true))
               (latestworld))))))
 
+;; convert a copy of the declared type of the variable described by `vi`. each copy defines its
+;; own closures, so use empty tables, and look for the methods of these closures only in the type.
+;; the type may mention the variable itself, as in `x::typeof(x) = x`, or a variable
+;; whose declared type does. within its own type, the variable is treated as undeclared,
+;; since reading or assigning it would otherwise convert the same type again, forever.
+(define (cl-convert-declared-type vi fname lam interp opaq toplevel-pure parsed-method-stack globals locals)
+  (let ((typ (vinfo:type vi)))
+    (vinfo:set-type! vi '(core Any))
+    (let ((convt (cl-convert typ fname `(lambda ,(lam:args lam) ,(lam:vinfo lam) ,typ)
+                             (table) (table) #f interp opaq toplevel-pure parsed-method-stack globals locals)))
+      (vinfo:set-type! vi typ)
+      convt)))
+
 ;; convert assignment to a closed variable to a setfield! call.
 ;; while we're at it, generate `convert` calls for variables with
 ;; declared types.
@@ -3886,14 +4282,14 @@ f(x) = yt(x)
             (closed (and cv (vinfo:asgn cv) (vinfo:capt cv)))
             (capt   (and vi (vinfo:asgn vi) (vinfo:capt vi))))
        (if (and (not closed) (not capt) (equal? vt '(core Any)))
-           (if (or (local-in? var lam) (underscore-symbol? var))
+           (if (or (local-in? var lam locals) (underscore-symbol? var))
                `(= ,var ,rhs0)
                (convert-global-assignment var rhs0 globals lam toplevel-pure))
            (let* ((rhs1 (if (or (simple-atom? rhs0)
                                 (equal? rhs0 '(the_exception)))
                             rhs0
                             (make-ssavalue)))
-                  (rhs  (convert-for-type-decl rhs1 (cl-convert vt fname lam #f #f #f interp opaq toplevel-pure parsed-method-stack (table) locals) #t lam))
+                  (rhs  (convert-for-type-decl rhs1 (cl-convert-declared-type (or vi cv) fname lam interp opaq toplevel-pure parsed-method-stack (table) locals) #t lam))
                   (ex (cond (closed `(call (core setfield!)
                                            ,(if interp
                                                 `($ ,var)
@@ -3941,8 +4337,18 @@ f(x) = yt(x)
          (loc (caddddr te)))
     `(call (core svec)
            (call (core svec) ,@newtypes)
-           (call (core svec) ,@(append (cddr (cadddr te)) type-sp))
+           ;; those of the closure type first, since the bounds of the others can refer to them
+           (call (core svec) ,@(append type-sp (cddr (cadddr te))))
            ,loc)))
+
+;; names of a closure method's static parameters, in the order of the signature that
+;; `fix-function-arg-type` makes: all of the closure type, then the method's own ones.
+;; the former are for all methods of the closure, so one of them can have the same name as
+;; an own one. it can't be used in this method then, but it still has a number.
+(define (closure-method-sparams lam sig type-sp)
+  (let ((own-sp (list-head (lam:sp lam) (length (cddr (cadddr sig))))))
+    (append (map (lambda (s) (if (memq s own-sp) UNUSED s)) type-sp)
+            own-sp)))
 
 ;; collect all toplevel-butfirst expressions inside `e`, and return
 ;; (ex . stmts), where `ex` is the expression to evaluated and
@@ -4006,7 +4412,10 @@ f(x) = yt(x)
             (map (lambda (arg)
                    (let ((vi (assq arg vis)))
                      (if (and vi (vinfo:asgn vi) (vinfo:capt vi))
-                         `((= ,arg (call (core Box) ,arg)))
+                         `(,@(if (vinfo:passed-type vi)
+                                 `((= ,(vinfo:passed-type vi) (call (core typeof) ,arg)))
+                                 '())
+                           (= ,arg (call (core Box) ,arg)))
                          '())))
                  args)))))
 
@@ -4022,7 +4431,7 @@ f(x) = yt(x)
 
 (define lambda-opt-ignored-exprs
   (Set '(quote top core lineinfo line inert local-def unnecessary copyast
-         meta inbounds boundscheck loopinfo decl aliasscope popaliasscope
+         meta inbounds boundscheck loopinfo aliasscope popaliasscope
          thunk with-static-parameters toplevel-only
          global globalref global-if-global assign-const-if-global isglobal thismodule thisfunction
          const atomic null true false ssavalue toplevel module lambda
@@ -4050,16 +4459,29 @@ f(x) = yt(x)
   ;; are never used undef.
   (let ((vi     (car (lam:vinfo lam)))
         (args   (lam:argnames lam))
+        (types  (table))  ;; declared types of variables
         (decl   (table))
         (outer-decl (table))
         (unused (table))  ;; variables not (yet) used (read from) in the current block
         (live   (table))  ;; variables that have been set in the current block
-        (seen   (table))) ;; all variables we've seen assignments to
+        ;; `local-def` variables of the scopes that `@goto` enters from outside, from the start
+        ;; of the scope up to the next label with `mark-skipping-label!`. Until then, the
+        ;; assignment still comes before all uses, so a use or capture doesn't remove the
+        ;; variable from `unused`.
+        (skippable (table))
+        ;; for the label at the start of a loop that `@goto` enters, but only from before the
+        ;; loop, `seen` at the first such `@goto`
+        (seen-at-goto (table))
+        (seen   (table))  ;; all variables we've seen assignments to, except those which might
+                          ;; be assigned again after a closure captured them
+        (labels (table))) ;; for each label we've seen, `decl` and `seen` at that point
     ;; Collect candidate variables: those that are only assigned once.
     ;; This populates the initial `unused` table.
     (for-each (lambda (v)
                 (if (vinfo:sa v)
-                    (put! unused (car v) #t)))
+                    (put! unused (car v) #t))
+                (if (not (equal? (vinfo:type v) '(core Any)))
+                    (put! types (car v) (vinfo:type v))))
               vi)
     ;; Initialize decl with arguments since they're implicitly declared outside any loop
     (for-each (lambda (arg)
@@ -4083,17 +4505,20 @@ f(x) = yt(x)
       ;; remove variable from the unused table
       ;; Note arguments are only "used" for purposes of this analysis when
       ;; they are captured, since they are never undefined.
-      (if (and (has? unused var) (not (memq var args)))
+      (if (and (has? unused var) (not (memq var args)) (not (has? skippable var)))
           (del! unused var)))
     (define (mark-captured var)
-      (if (has? unused var)
+      (if (and (has? unused var) (not (has? skippable var)))
           (del! unused var)))
     (define (assign! var)
       (if (has? unused var)
           ;; When a variable is assigned, move it to the live set to protect
           ;; it from being removed from `unused`.
           (begin (put! live var #t)
-                 (put! seen var #t)
+                 ;; The next iteration of a loop assigns variables declared outside of it
+                 ;; again, so closures need to share them (issue #37690).
+                 (if (not (and (has? outer-decl var) (vinfo:capt (assq var vi))))
+                     (put! seen var #t))
                  (del! unused var))))
     (define (declare! var)
       (if (has? unused var)
@@ -4106,6 +4531,16 @@ f(x) = yt(x)
     (define (leave-loop! old-outer-decl)
       (set! decl outer-decl)
       (set! outer-decl old-outer-decl))
+    (define (visit-goto! name)
+      ;; If this jumps back, the code since the label is a loop as well.
+      (let ((label (get labels name #f)))
+        (if label
+            (for-each (lambda (v)
+                        (let ((var (car v)))
+                          (if (and (vinfo:capt v) (has? seen var)
+                                   (has? (car label) var) (not (has? (cdr label) var)))
+                              (del! seen var))))
+                      vi))))
     (define (visit-test e)
       (cond ((and (pair? e) (eq? (car e) '&&))
              (eager-any visit (cdr (flatten-ex '&& e))))
@@ -4113,9 +4548,25 @@ f(x) = yt(x)
              (let ((any (eager-any visit (butlast (cdr e)))))
                (or (visit-test (last e)) any)))
             (else (visit e))))
+    ;; closure conversion evaluates the declared type of a variable at each assignment, and
+    ;; at each read of a boxed variable. such a read only matters for arguments, since other
+    ;; variables were assigned before.
+    (define (visit-declared-type var)
+      (let ((typ (get types var #f)))
+        (if typ
+            (begin (del! types var) ;; the type can refer to the variable
+                   (begin0 (visit typ)
+                           (put! types var typ)))
+            #f)))
     (define (visit e)
       ;; returns whether e contained a symboliclabel
-      (cond ((atom? e) (if (symbol? e) (mark-used e))
+      (cond ((atom? e)
+             (if (symbol? e)
+                 (begin (mark-used e)
+                        (if (memq e args) (visit-declared-type e))))
+             #f)
+            ((and (eq? (car e) 'local-def) (length> e 2))
+             (put! skippable (cadr e) #t)
              #f)
             ((lambda-opt-ignored-exprs (car e))
              #f)
@@ -4124,15 +4575,39 @@ f(x) = yt(x)
             ((memq (car e) '(block call new splatnew new_opaque_closure))
              (eager-any visit (cdr e)))
             ((eq? (car e) 'symbolicblock)
-             (visit (caddr e)))
+             ;; a `break` can skip assignments in the block
+             (let* ((prev   (table.clone live))
+                    (label? (visit (caddr e))))
+               (kill)
+               (if (not label?) (restore prev))
+               label?))
             ((eq? (car e) 'return)
              (begin0 (visit (cadr e))
                      (kill)))
-            ((memq (car e) '(break label symbolicgoto))
+            ((eq? (car e) 'break)
+             (begin0 (and (length> e 2) (visit (caddr e)))
+                     (kill)))
+            ((eq? (car e) 'label)
+             (kill)
+             #f)
+            ((eq? (car e) 'symbolicgoto)
+             (for-each (lambda (start) (put! seen-at-goto start (table.clone seen)))
+                       (cddr e))
+             (visit-goto! (cadr e))
              (kill)
              #f)
             ((eq? (car e) 'symboliclabel)
-             (kill)
+             (if (length> e 2) ;; see `mark-skipping-label!`
+                 (set! skippable (table)))
+             (put! labels (cadr e) (cons (table.clone decl) (table.clone seen)))
+             ;; `seen-at-goto` has an entry if this is the start of a loop that `@goto` only enters
+             ;; from before it. If a live variable was seen at the first of these `@goto`s, its
+             ;; single assignment comes before all of them, without a `@label` between it and the
+             ;; loop. So it runs before the loop is entered, also by `@goto`, and stays live.
+             (let ((old live) (seen (get seen-at-goto (cadr e) (table))))
+               (set! live (table))
+               (table.foreach (lambda (k v) (put! (if (has? seen k) live unused) k v))
+                              old))
              #t)
             ((memq (car e) '(&& |\|\||))
              (let* ((first? #t)
@@ -4171,15 +4646,23 @@ f(x) = yt(x)
                                          (cdr e))))
                  (leave-loop! old-decls)
                  (if result
-                    #t
-                    (begin (restore prev) #f)))))
+                     (begin (kill) #t)
+                     (begin (restore prev) #f)))))
             ((eq? (car e) '=)
-             (begin0 (visit (caddr e))
-                     (assign! (cadr e))))
+             (let* ((label?  (visit (caddr e)))
+                    (label2? (visit-declared-type (cadr e))))
+               (assign! (cadr e))
+               (or label? label2?)))
+            ((eq? (car e) 'decl)
+             ;; the type of a local variable is not evaluated here
+             (if (symbol? (cadr e)) #f (eager-any visit (cdr e))))
             ((eq? (car e) 'local)
-             (declare! (cadr e))
+             ;; ignore declarations added to outer scopes by `handle-jumps-into-scopes!`
+             (if (length= e 2)
+                 (declare! (cadr e)))
              #f)
             ((eq? (car e) 'method)
+             (visit-declared-type (cadr e))
              (if (length> e 2)
                  (let* ((mn          (method-expr-name e))
                         ;; a method expression captures a variable if any methods for
@@ -4236,12 +4719,40 @@ f(x) = yt(x)
            exprs)
       (map (lambda (x) (cl-convert x fname lam namemap defined #f interp opaq toplevel-pure parsed-method-stack globals locals)) exprs)))
 
+;; an argument keeps the value which was passed until it is first assigned, also if
+;; the function body declares its type, as in `x::T = x`. so reading its box gives a
+;; value of either the type of the passed value or the declared type. the latter may
+;; not be known yet before the assignment, so `get-box-contents` checks for the former
+;; first. it is in a variable that is captured by every lambda which captures the
+;; argument, and which does not specialize closures on it for a `@nospecialize`d
+;; argument.
+(define (add-passed-types! lam)
+  (for-each
+   (lambda (vi)
+     (if (and (vinfo:asgn vi) (vinfo:capt vi) (not (equal? (vinfo:type vi) '(core Any))))
+         (let ((tv (list (named-gensy (vinfo:name vi)) '(core Any) 284))) ; never-undef, read, sa, declared
+           (vinfo:set-nospecialize! tv (vinfo:nospecialize vi))
+           (vinfo:set-passed-type! vi (car tv))
+           (set-car! (lam:vinfo lam) (append (car (lam:vinfo lam)) (list tv)))
+           (let capture! ((e (lam:body lam)))
+             (cond ((or (atom? e) (quoted? e)
+                        (memq (car e) '(module toplevel))) ; skipped by `analyze-vars`
+                    #f)
+                   ((eq? (car e) 'lambda)
+                    (let ((vinf (lam:vinfo e)))
+                      (if (memq vi (cadr vinf))
+                          (begin (set-car! (cdr vinf) (append (cadr vinf) (list tv)))
+                                 (capture! (lam:body e))))))
+                   (else (for-each capture! (cdr e))))))))
+   (list-head (car (lam:vinfo lam)) (length (lam:args lam)))))
+
 (define (prepare-lambda! lam)
   ;; mark all non-arguments as assigned, since locals that are never assigned
   ;; need to be handled the same as those that are (i.e., boxed).
   (for-each (lambda (vi) (vinfo:set-asgn! vi #t))
             (list-tail (car (lam:vinfo lam)) (length (lam:args lam))))
-  (lambda-optimize-vars! lam))
+  (lambda-optimize-vars! lam)
+  (add-passed-types! lam))
 
 ;; must start with a hash and second character must be numeric
 (define (anon-function-name? str)
@@ -4258,9 +4769,9 @@ f(x) = yt(x)
        ((symbol? e)
         (define (new-undef-var name)
           (let ((g (named-gensy name)))
-            (set-car! (lam:vinfo lam) (append (car (lam:vinfo lam)) `((,g Any 0))))
+            (set-car! (lam:vinfo lam) (append (car (lam:vinfo lam)) `((,g Any 8))))
             g))
-        (define (get-box-contents box typ)
+        (define (get-box-contents box vi)
           ; lower in an UndefVar check to a similarly named variable (ref #20016)
           ; so that closure lowering Box introduction doesn't impact the error message
           ; and the compiler is expected to fold away the extraneous null check
@@ -4269,13 +4780,25 @@ f(x) = yt(x)
                  (undefvar (new-undef-var e))
                  (undefcheck `(if ,undeftest (null) (block (newvar ,undefvar) ,undefvar)))
                  (val `(call (core getfield) ,access (inert contents)))
-                 (val (if (equal? typ '(core Any))
-                          val
-                          `(call (core typeassert) ,val
-                                 ,(let ((convt (cl-convert typ fname lam namemap defined toplevel interp opaq toplevel-pure parsed-method-stack globals locals)))
-                                    (if (or (symbol-like? convt) (quoted? convt))
-                                        convt
-                                        (renumber-assigned-ssavalues convt)))))))
+                 (passed-type (vinfo:passed-type vi))
+                 (typeassert
+                  (lambda (val)
+                    `(call (core typeassert) ,val
+                           ,(let ((convt (cl-convert-declared-type vi fname lam interp opaq toplevel-pure parsed-method-stack globals locals)))
+                              (if (or (symbol-like? convt) (quoted? convt))
+                                  convt
+                                  (renumber-assigned-ssavalues convt))))))
+                 (val (cond ((equal? (vinfo:type vi) '(core Any)) val)
+                            ((not passed-type) (typeassert val))
+                            (else
+                             ; use a slot so that inference learns the type from the `isa`
+                             (let ((tmp (gensy))
+                                   (passed (cl-convert passed-type fname lam namemap defined toplevel interp opaq toplevel-pure parsed-method-stack globals locals)))
+                               (set-car! (lam:vinfo lam) (append (car (lam:vinfo lam)) `((,tmp Any 10))))
+                               `(block (= ,tmp ,val)
+                                       (if (call (core isa) ,tmp ,passed)
+                                           ,tmp
+                                           ,(typeassert tmp))))))))
             `(block
                ,@(if (eq? box access) '() `((= ,access ,box)))
                ,undefcheck
@@ -4289,21 +4812,21 @@ f(x) = yt(x)
                                    `($ (call (core QuoteNode) ,e))
                                    (capt-var-access e fname opaq))))
                    (if (and (vinfo:asgn cv) (vinfo:capt cv))
-                       (get-box-contents access (vinfo:type cv))
+                       (get-box-contents access cv)
                        access)))
                 (vi
                  (if (and (vinfo:asgn vi) (vinfo:capt vi))
-                     (get-box-contents e (vinfo:type vi))
+                     (get-box-contents e vi)
                      e))
                 (else e))))
        ((atom? e) e)
        (else
         (case (car e)
           ((quote top core globalref thismodule thisfunction lineinfo line inert module toplevel null true false meta) e)
-          ((break)
-           ;; break may have a value that needs closure conversion
+          ((symbolicblock break) ;; skip the label
            (if (length> e 2)
-               `(break ,(cadr e) ,(cl-convert (caddr e) fname lam namemap defined toplevel interp opaq toplevel-pure parsed-method-stack globals locals))
+               `(,(car e) ,(cadr e) ,(cl-convert (caddr e) fname lam namemap defined #f interp opaq toplevel-pure parsed-method-stack globals locals)
+                 ,@(cdddr e))
                e))
           ((toplevel_pure)
            ;; Used to wrap the Expr returned from generation functions: do not
@@ -4314,17 +4837,20 @@ f(x) = yt(x)
            (if (eq? (cadr e) 'struct)
                (put! defined (caddr e) #t))
            e)
+          ((symboliclabel symbolicgoto) e)
           ((=)
            (let ((var (cadr e))
                  (rhs (cl-convert (caddr e) fname lam namemap defined toplevel interp opaq toplevel-pure parsed-method-stack globals locals)))
              (convert-assignment var rhs fname lam interp opaq toplevel-pure parsed-method-stack globals locals)))
           ((local-def) ;; make new Box for local declaration of defined variable
            (let ((vi (get locals (cadr e) #f)))
+             (if vi (vinfo:set-declared! vi #t))
              (if (and vi (vinfo:asgn vi) (vinfo:capt vi))
                  `(= ,(cadr e) (call (core Box)))
                  '(null))))
           ((local) ;; convert local declarations to newvar statements
            (let ((vi (get locals (cadr e) #f)))
+             (if vi (vinfo:set-declared! vi #t))
              (if (and vi (vinfo:asgn vi) (vinfo:capt vi))
                  `(= ,(cadr e) (call (core Box)))
                  (if (vinfo:never-undef vi)
@@ -4438,7 +4964,7 @@ f(x) = yt(x)
                           (latestworld)
                           ,r))
                        (else
-                        (let* ((exprs     (lift-toplevel (convert-lambda lam2 '|#anon| #t '() #f toplevel-pure parsed-method-stack)))
+                        (let* ((exprs     (lift-toplevel (convert-lambda lam2 '|#anon| #t (lam:sp lam2) #f toplevel-pure parsed-method-stack)))
                                (top-stmts (cdr exprs))
                                (newlam    (compact-and-renumber (linearize (car exprs)) 'none 0)))
                           `(toplevel-butfirst
@@ -4462,7 +4988,7 @@ f(x) = yt(x)
                         (alldefs (expr-find-all
                                   (lambda (ex) (and (length> ex 2) (eq? (car ex) 'method)
                                                     (not (eq? ex e))
-                                                    (eq? (method-expr-name ex) name)))
+                                                    (eq? (cadr ex) name)))
                                   (lam:body lam)
                                   identity
                                   (lambda (x) (and (pair? x) (not (eq? (car x) 'lambda)))))))
@@ -4473,13 +4999,19 @@ f(x) = yt(x)
                                                  (map (lambda (methdef)
                                                         (map car (cadr (lam:vinfo (cadddr methdef)))))
                                                       alldefs))))
-                        (all-sparams   (delete-duplicates  ;; static params from all definitions
-                                        (apply append
-                                               (if lam2 (lam:sp lam2) '())
-                                               (map (lambda (methdef) (lam:sp (cadddr methdef)))
-                                                    alldefs))))
-                        (capt-sp (simple-sort (intersect all-capt-vars all-sparams))) ; the intersection is the list of sparams that need to be captured
+                        ;; do this for each definition, since one can capture a variable with
+                        ;; the name of another one's own sparam
+                        (captured-sparams (lambda (l)
+                                            (intersect (map car (cadr (lam:vinfo l))) (lam:sp l))))
+                        (capt-sp (simple-sort
+                                  (delete-duplicates  ;; sparams that need to be captured
+                                   (apply append
+                                          (if lam2 (captured-sparams lam2) '())
+                                          (map (lambda (methdef) (captured-sparams (cadddr methdef)))
+                                               alldefs)))))
                         (capt-vars (diff all-capt-vars capt-sp)) ; remove capt-sp from capt-vars
+                        (not-label (lambda (ex) (not (and (pair? ex)
+                                                          (memq (car ex) '(symboliclabel symbolicgoto))))))
                         (moved-vars  ;; signature-local vars that should be moved to the top-level
                          (if lam2
                              (delete-duplicates
@@ -4494,7 +5026,7 @@ f(x) = yt(x)
                                                                              (lam:body lam)
                                                                              (lambda (ex) (not (or (eq? ex (caddr e))
                                                                                                    (and (pair? ex)
-                                                                                                        (eq? (car ex) 'local))))))
+                                                                                                        (memq (car ex) '(local symboliclabel symbolicgoto)))))))
                                                             ;; var must be assigned within the signature block.
                                                             ;; otherwise it might not be assigned at all.
                                                             (not
@@ -4510,7 +5042,8 @@ f(x) = yt(x)
                                                         #t)
                                                     #f)))
                                (caddr e)
-                               identity))
+                               identity
+                               not-label))
                              '()))
                         (find-locals-in-method-sig (lambda (methdef)
                                                      (expr-find-all
@@ -4519,7 +5052,8 @@ f(x) = yt(x)
                                                                        (not (memq s capt-sp))
                                                                        (memq s (lam:sp lam))))
                                                       (caddr methdef)
-                                                      identity)))
+                                                      identity
+                                                      not-label)))
                         (sig-locals (simple-sort
                                      (delete-duplicates  ;; locals used in sig from all definitions
                                       (apply append      ;; will convert these into sparams for dispatch
@@ -4530,7 +5064,10 @@ f(x) = yt(x)
                         (typedef  ;; expression to define the type
                          (let* ((fieldtypes (map (lambda (v)
                                                    (cond ((is-var-boxed? v lam) '(core Box))
-                                                         ((is-var-nospecialize? v lam) (vinfo:type (assq v (car (lam:vinfo lam)))))
+                                                         ((is-var-nospecialize? v lam)
+                                                          (let ((typ (vinfo:type (assq v (car (lam:vinfo lam))))))
+                                                            ;; there are no local variables at the top level
+                                                            (if (null? (free-vars typ)) typ '(core Any))))
                                                          (else (make-ssavalue))))
                                                  capt-vars))
                                 (para (append closure-param-syms
@@ -4548,12 +5085,15 @@ f(x) = yt(x)
                                (append (map (lambda (gs tvar)
                                               (make-assignment gs `(call (core TypeVar) ',tvar (core Any))))
                                             closure-param-syms closure-param-names)
+                                       ;; bounds can refer to static parameters of the outer function
+                                       (map (lambda (e) (replace-vars e renamemap)) sp-inits)
                                        `((method #f ,(cl-convert arg-defs fname lam namemap defined toplevel interp opaq toplevel-pure parsed-method-stack globals locals)
                                                  ,(convert-lambda lam2
                                                                   (if iskw
                                                                       (caddr (lam:args lam2))
                                                                       (car (lam:args lam2)))
-                                                                  #f closure-param-names #f toplevel-pure parsed-method-stack)))))))
+                                                                  #f (closure-method-sparams lam2 sig closure-param-names)
+                                                                  #f toplevel-pure parsed-method-stack)))))))
                         (mk-closure  ;; expression to make the closure
                          (let* ((var-exprs (map (lambda (v)
                                                   (let ((cv (assq v (cadr (lam:vinfo lam)))))
@@ -4583,17 +5123,25 @@ f(x) = yt(x)
                        `(toplevel-butfirst
                          (null)
                          ,@(map (lambda (v) `(moved-local ,v)) moved-vars)
-                         ,@sp-inits
                          ,@mk-method
                          (latestworld))
                        (begin
                          (put! defined name #t)
+                         ;; If we haven't seen the declaration of a captured local yet, its
+                         ;; scope comes later, e.g. one with another method that captures it.
+                         ;; So it is not always defined, even if it is within that scope.
+                         ;; Arguments have no declaration either, but from here on, the flag
+                         ;; doesn't matter for them.
+                         (for-each (lambda (v)
+                                     (let ((vi (get locals v #f)))
+                                       (if (and vi (not (vinfo:declared vi)))
+                                           (vinfo:set-never-undef! vi #f))))
+                                   capt-vars)
                          `(toplevel-butfirst
                            ,(convert-assignment name mk-closure fname lam interp opaq toplevel-pure parsed-method-stack globals locals)
                            ,@typedef
                            (latestworld)
                            ,@(map (lambda (v) `(moved-local ,v)) moved-vars)
-                           ,@sp-inits
                            ,@mk-method
                            (latestworld)))))))))
           ((lambda)  ;; happens inside (thunk ...) and generated function bodies
@@ -4703,6 +5251,7 @@ f(x) = yt(x)
         (arg-map #f)          ;; map arguments to new names if they are assigned
         (label-counter 0)     ;; counter for generating label addresses
         (label-map (table))   ;; maps label names to generated addresses
+        (user-labels 0)       ;; the number of `@label`s so far
         (label-nesting (table)) ;; exception handler and catch block nesting of each label
         (finally-handler #f)  ;; Current finally block info: `(var label map level tokens)`
                               ;; `map` is a list of `(tag . action)` which will
@@ -4754,7 +5303,7 @@ f(x) = yt(x)
           #f
           (let ((restore-token (let loop ((s src-tokens))
                                  (if (not (pair? s))
-                                     (error "Attempt to jump into catch block"))
+                                     (error "attempt to jump into catch or finally block"))
                                  (if (eq? (cdr s) dest-tokens)
                                      (car s)
                                      (loop (cdr s))))))
@@ -4799,7 +5348,7 @@ f(x) = yt(x)
               (let ((tmp (cond ((and (simple-atom? x) (or (not (ssavalue? x)) (not finally-handler))) #f)
                                (finally-handler  (new-mutable-var))
                                (else             (make-ssavalue)))))
-                (if tmp (emit `(= ,tmp ,x)))
+                (if tmp (emit-assignment tmp x))
                 (if finally-handler
                     (enter-finally-block `(return ,(or tmp x)))
                     (begin (emit `(leave ,@handler-token-stack))
@@ -4816,9 +5365,10 @@ f(x) = yt(x)
               (let ((plist (pop-handler-list handler-token-stack dest-handler-tokens '())))
                 (if plist (emit `(leave ,@plist))))
               (emit `(goto ,(cadr labl)))))))
-    (define (new-mutable-var . name)
-      (let ((g (if (null? name) (gensy) (named-gensy (car name)))))
-        (set-car! (lam:vinfo lam) (append (car (lam:vinfo lam)) `((,g Any 2))))
+    ;; analyze-vars does not see these, so it has to be given whether they are read
+    (define (new-mutable-var (name #f) (read? #t))
+      (let ((g (if name (named-gensy name) (gensy))))
+        (set-car! (lam:vinfo lam) (append (car (lam:vinfo lam)) `((,g Any ,(if read? 10 2)))))
         g))
     ;; give an error for misplaced top-level-only expressions
     (define (check-top-level e)
@@ -4860,11 +5410,22 @@ f(x) = yt(x)
         (let ((simple? (every (lambda (x) (or (simple-atom? x) (symbol? x)
                                               (and (pair? x)
                                                    (memq (car x) '(quote inert top core globalref)))))
-                              lst)))
+                              lst))
+              (labels  user-labels))
           (let loop ((lst  lst)
                      (vals '()))
             (if (null? lst)
-                (reverse! vals)
+                (reverse!
+                 (if (eq? labels user-labels) vals
+                     ;; `@goto` to a label in a later argument can skip the assignment of a
+                     ;; variable that is always defined where it's evaluated, so check that again
+                     (map (lambda (v)
+                            (if (and (symbol? v) (not (memq v (lam:args lam))))
+                                (let ((tmp (make-ssavalue)))
+                                  (emit `(= ,tmp ,v))
+                                  tmp)
+                                v))
+                          vals)))
                 (let* ((arg (car lst))
                        (aval (or (compile arg break-labels #t #f)
                                  ;; TODO: argument exprs that don't yield a value?
@@ -4931,6 +5492,149 @@ f(x) = yt(x)
                 (emit-assignment-or-setglobal lhs rr op)))
           (emit-assignment-or-setglobal lhs `(null) op)) ; in unreachable code (such as after return), still emit the assignment so that the structure of those uses is preserved
       #f)
+    ;; A `@goto` into a loop or call skips the assignments of ssavalues that are used after the
+    ;; label. If such a use can be reached without the assignment, keep the ssavalue in a slot.
+    ;; Using it then throws an error if the slot was never assigned or has been cleared since. If
+    ;; it is just the value of a variable or global, the `@goto` reads that instead. The token of
+    ;; `GC.@preserve` can't be in a slot, so there the `@goto` itself throws.
+    (define (use-slots-for-skipped-ssavalues)
+      ;; A tail `l` of `code` stands for the statement `(car l)`, and `(cdr l)` has the ones before it
+      (let ((defs     (table)) ;; the statement that assigns each ssavalue
+            (uses     (table)) ;; tails for the statements that use it
+            (jumps    (table)) ;; tails for the statements that jump to each label
+            (live     '())     ;; ssavalues assigned before and used after the current statement
+            (live-at  (table)) ;; `live` at each label
+            (fixups   handler-goto-fixups) ;; for the `@goto`s before the current statement
+            (gotos    '())     ;; `(tail . live)` for each `@goto`
+            (errors   '())     ;; `@goto` statements to replace by an error
+            (slots    (table)) ;; slot of each ssavalue that needs one
+            (assigned '())     ;; these ssavalues, if assigned before the current statement
+            (assigned-at (table))) ;; `assigned` at each label before the current statement
+        (define (ssavalues e)
+          (expr-find-all ssavalue? e cadr (lambda (x) (not (and (pair? x) (eq? (car x) 'lambda))))))
+        (define (assigned-ssavalue e)
+          (and (pair? e) (eq? (car e) '=) (ssavalue? (cadr e)) (cadr (cadr e))))
+        (define (jump-target e)
+          (case (and (pair? e) (car e))
+            ((goto)      (cadr e))
+            ((gotoifnot) (and (not (equal? (cadr e) '(true))) (caddr e))) ;; not for `while true`
+            ((=)         (and (pair? (caddr e)) (eq? (car (caddr e)) 'enter) (cadr (caddr e))))
+            (else        #f)))
+        (define (delete v lst) ;; `v` is usually the first element
+          (cond ((null? lst) lst)
+                ((eq? v (car lst)) (cdr lst))
+                (else (cons (car lst) (delete v (cdr lst))))))
+        (define (find-live l) ;; from the last statement to the first
+          (let* ((e (car l)) (v (assigned-ssavalue e)) (target (jump-target e)))
+            (if target
+                (put! jumps target (cons l (get jumps target '()))))
+            (cond (v (put! defs v e)
+                     (set! live (delete v live)))
+                  ((and (pair? fixups) (eq? l (caar fixups)))
+                   (set! gotos (cons (cons l live) gotos))
+                   (set! fixups (cdr fixups)))
+                  ((and (pair? e) (eq? (car e) 'label))
+                   (put! live-at (cadr e) live)))
+            (for-each (lambda (v)
+                        (if (not (has? uses v))
+                            (set! live (cons v live)))
+                        (put! uses v (cons l (get uses v '()))))
+                      (ssavalues (if v (caddr e) e)))
+            (if (pair? (cdr l)) (find-live (cdr l)))))
+        (define (skipped goto)
+          (filter (lambda (v) (not (memv v (cdr goto))))
+                  (get live-at (cadr (caar goto)))))
+        ;; Can `(car l)` be reached from the start of the function without passing one of `stops`?
+        (define (reachable? l stops)
+          (let ((seen (table)))
+            (let loop ((l (cdr l)) (todo '()))
+              (cond ((null? l) #t)
+                    ((or (memq (car l) stops)
+                         (and (pair? (car l)) (memq (caar l) '(goto return))))
+                     (and (pair? todo) (loop (car todo) (cdr todo))))
+                    ((and (pair? (car l)) (eq? (caar l) 'label) (not (has? seen (cadar l))))
+                     (put! seen (cadar l) #t)
+                     (loop (cdr l)
+                           (append (map cdr (filter (lambda (l) (not (memq (car l) stops)))
+                                                    (get jumps (cadar l) '())))
+                                   todo)))
+                    (else (loop (cdr l) todo))))))
+        (define (variable? val)
+          (and (symbol? val) (not (memq val *gensyms*))))
+        (define (check v)
+          (let* ((def (get defs v)) (val (caddr def)))
+            (if (and (pair? val) (eq? (car val) 'gc_preserve_begin))
+                ;; The objects are only preserved where every path has passed this statement, so
+                ;; a `@goto` must not enter the block without it
+                (let* ((skips (filter (lambda (goto) (memv v (skipped goto))) gotos))
+                       (stops (cons def (map caar skips))))
+                  (for-each (lambda (goto)
+                              (if (reachable? (car goto) stops)
+                                  (set! errors (cons (caar goto) errors))))
+                            skips))
+                (if (any (lambda (l) (reachable? l (list def))) (get uses v))
+                    (put! slots v (new-mutable-var (if (variable? val) val "#value skipped by @goto#")))))))
+        (define (emit-tmp e) (cadr (emit `(= ,(make-ssavalue) ,e))))
+        ;; Emitted before a `@goto` that skips `v`. If `v` is just the value of a variable or global,
+        ;; read it now, unless the slot already has a value. That is right if the jump goes back into
+        ;; the loop or call, but in a loop made of `@goto` it may be a value from an earlier iteration.
+        (define (emit-skip v)
+          (let ((val  (caddr (get defs v)))
+                (slot (get slots v #f))
+                (skip (make-label))
+                (done (make-label)))
+            (if (and slot (or (globalref? val) (variable? val)))
+                (begin
+                  (emit `(gotoifnot ,(emit-tmp `(isdefined ,slot)) ,skip))
+                  (emit `(goto ,done))
+                  (mark-label skip)
+                  (emit `(gotoifnot ,(emit-tmp (if (symbol? val)
+                                                   `(isdefined ,val)
+                                                   `(call (core isdefinedglobal) ,(cadr val) (inert ,(caddr val)))))
+                                    ,done))
+                  (emit `(= ,slot ,(emit-tmp val)))
+                  (mark-label done)))))
+        (define (compile-stmt e)
+          (let* ((op   (and (pair? e) (car e)))
+                 (goto (and (pair? gotos) (eq? (caaar gotos) e) (car gotos)))
+                 (v    (assigned-ssavalue e))
+                 (slot (and v (get slots v #f))))
+            (cond (goto
+                   (for-each emit-skip (skipped goto))
+                   (set! gotos (cdr gotos)))
+                  ;; The end of a `while` or `for` loop: clear the slots that are assigned in the
+                  ;; code of the loop. A `@goto` backwards doesn't clear any, since it may be on the
+                  ;; way back into a loop or call.
+                  ((and (eq? op 'goto) (has? assigned-at (cadr e)))
+                   (let loop ((l assigned))
+                     (if (not (eq? l (get assigned-at (cadr e))))
+                         (begin (emit `(newvar ,(get slots (car l))))
+                                (loop (cdr l)))))))
+            (if (memq e errors)
+                (let ((l (make-label)))
+                  (emit '(call (top error) "attempt to jump into `GC.@preserve` block"))
+                  (mark-label l)
+                  (emit `(goto ,l))) ;; never reached
+                (let ((rhs (expr-replace (lambda (x) (and (ssavalue? x) (has? slots (cadr x))))
+                                         (if v (caddr e) e)
+                                         (lambda (x) (emit-tmp (get slots (cadr x)))))))
+                  (emit (if v `(= ,(cadr e) ,rhs) rhs))))
+            (if slot
+                (begin (emit `(= ,slot ,(cadr e)))
+                       (set! assigned (cons v assigned))))
+            (if (eq? op 'label)
+                (put! assigned-at (cadr e) assigned))))
+        (find-live code)
+        (let ((vs (delete-duplicates (apply append (map skipped gotos)))))
+          (for-each check vs)
+          (if (or (pair? errors) (any (lambda (v) (has? slots v)) vs))
+              ;; Keep the line of the function first, for stack traces
+              (let* ((stmts (reverse code))
+                     (head  (take-while (lambda (e) (and (pair? e) (memq (car e) '(line meta)))) stmts)))
+                (set! code '())
+                (for-each emit head)
+                (for-each (lambda (v) (if (has? slots v) (emit `(newvar ,(get slots v))))) vs)
+                (for-each compile-stmt (list-tail stmts (length head))))))))
     ;; the interpreter loop. `break-labels` keeps track of the labels to jump to
     ;; for all currently closing symbolicblocks.
     ;; `value` means we are in a context where a value is required; a meaningful
@@ -5131,9 +5835,10 @@ f(x) = yt(x)
              ;; Labeled block/loop that can be exited with `break name value`
              (let* ((name (cadr e))
                     (body (caddr e))
+                    (loop? (length> e 3)) ;; else a `@label` block
                     (endl (make-label))
                     (need-value (or value tail))
-                    (result-var (if need-value (new-mutable-var name) #f)))
+                    (result-var (if need-value (new-mutable-var) #f)))
                ;; Register the symbolic block to prevent mixing with @goto
                ;; Skip duplicate check for default-scope labels (loop-exit, loop-cont) which allow nesting
                (if (not (default-scope-label? name))
@@ -5143,25 +5848,13 @@ f(x) = yt(x)
                      (put! label-nesting name 'symbolicblock)))
                ;; Compile body with this block in break-labels
                (let ((body-val (compile body
-                                        (cons (list name endl handler-token-stack catch-token-stack result-var)
+                                        (cons (list name endl handler-token-stack catch-token-stack result-var loop?)
                                               break-labels)
                                         need-value #f)))
                  ;; If body produces a value and we haven't broken, assign it to result-var
                  (if (and result-var body-val)
-                     (emit `(= ,result-var ,body-val))))
+                     (emit-assignment result-var body-val)))
                (mark-label endl)
-               ;; Use isdefined to handle the case where initialization was
-               ;; skipped (e.g., by @goto jumping into the block body).
-               (if result-var
-                   (let ((val (make-ssavalue))
-                         (defined-label (make-label))
-                         (done-label (make-label)))
-                     (emit `(= ,val (isdefined ,result-var)))
-                     (emit `(gotoifnot ,val ,defined-label))
-                     (emit `(goto ,done-label))
-                     (mark-label defined-label)
-                     (emit `(= ,result-var (null)))
-                     (mark-label done-label)))
                ;; Return result-var if value is needed
                (cond (tail  (emit-return tail result-var))
                      (value result-var)
@@ -5190,30 +5883,37 @@ f(x) = yt(x)
                                                     "` block is disallowed; "
                                                     "use `break " name "` to exit the block")))
                                  (check (cdr labels))))))
-                     ;; If targeting loop-cont, check that there is no loop-exit
-                     ;; (anonymous @label block) between here and the target.
+                     ;; If targeting loop-cont, check that there is no anonymous
+                     ;; @label block between here and the target.
                      ;; `continue` inside `@label` block is disallowed.
+                     ;; The loop-exit of a loop is fine: we are in its iterator or
+                     ;; condition, where `continue` belongs to the outer loop.
                      (if (eq? (cadr e) 'loop-cont)
                          (let check ((labels break-labels))
                            (if (not (eq? (car labels) labl))
                                (begin
-                                 (if (eq? (caar labels) 'loop-exit)
+                                 (if (and (eq? (caar labels) 'loop-exit)
+                                          (not (list-ref (car labels) 5)))
                                      (error "`continue` inside an anonymous `@label` block is not allowed"))
                                  (check (cdr labels))))))
+                     ;; A break without a value gives nothing
+                     (if (and (length= e 2) (list-ref labl 4))
+                         (emit `(= ,(list-ref labl 4) (null))))
                      ;; Check if this is a valued break (break name val)
                      (if (length> e 2)
                          (let ((result-var (list-ref labl 4)))
                            (if (not result-var)
                                (error (string "break with value not allowed for label \"" (cadr e) "\""))
                                (let ((val (compile (caddr e) break-labels #t #f)))
-                                 (emit `(= ,result-var ,val))))))
+                                 (emit-assignment result-var val)))))
                      (emit-break labl)
                      #f))))
             ((label symboliclabel)
              (if (eq? (car e) 'symboliclabel)
                  (if (has? label-nesting (cadr e))
                      (error (string "label \"" (cadr e) "\" defined multiple times"))
-                     (put! label-nesting (cadr e) (list handler-token-stack catch-token-stack))))
+                     (begin (set! user-labels (+ 1 user-labels))
+                            (put! label-nesting (cadr e) (list handler-token-stack catch-token-stack)))))
              (let ((m (get label-map (cadr e) #f)))
                (if m
                    (emit `(label ,m))
@@ -5250,7 +5950,9 @@ f(x) = yt(x)
                    (last-finally-handler finally-handler)
                    ;; Special case optimization: If the finally block is trivially empty, don't perform finally
                    ;; lowering, just lower this as a try/catch block with rethrow and scope hnadling.
-                   (finally           (if (and (eq? (car e) 'tryfinally) (not (code-trivially-effect-free? (caddr e)))) (new-mutable-var) #f))
+                   (finally           (if (and (eq? (car e) 'tryfinally) (not (code-trivially-effect-free? (caddr e))))
+                                          (new-mutable-var #f #f) ; read only if there are exit actions to choose from
+                                          #f))
                    (scope             (if (eq? (car e) 'tryfinally) (cdddr e) '()))
                    (my-finally-handler #f))
                ;; handler block entry
@@ -5301,6 +6003,7 @@ f(x) = yt(x)
                                                   (make-label))))
                                     (if skip
                                         (let ((tmp (make-ssavalue)))
+                                          (vinfo:set-read! (assq finally (car (lam:vinfo lam))) #t)
                                           (emit `(= ,tmp (call (core ===) ,finally ,(caar actions))))
                                           (emit `(gotoifnot ,tmp ,skip))))
                                     (let ((ac (cdar actions)))
@@ -5309,7 +6012,9 @@ f(x) = yt(x)
                                             (else ;; assumed to be a rethrow
                                              (emit ac))))
                                     (if skip (mark-label skip))
-                                    (loop (cdr actions))))))
+                                    (loop (cdr actions)))))
+                            (if (and tail (null? (caddr my-finally-handler)))
+                                (emit-return tail '(null)))) ; unreachable, nothing leaves the `try` block
                      (begin (set! catch-token-stack (cons handler-token catch-token-stack))
                             (let ((v2 (compile catchcode break-labels value tail)))
                               (if val (emit-assignment val v2))
@@ -5329,7 +6034,8 @@ f(x) = yt(x)
             ((local-def) #f)
             ((local) #f)
             ((moved-local)
-             (set-car! (lam:vinfo lam) (append (car (lam:vinfo lam)) `((,(cadr e) Any 2))))
+             (if (not (assq (cadr e) (car (lam:vinfo lam))))
+                 (set-car! (lam:vinfo lam) (append (car (lam:vinfo lam)) `((,(cadr e) Any 2)))))
              #f)
             ((atomic) (error "misplaced atomic declaration"))
             ((isdefined throw_undef_if_not) (if tail (emit-return tail e) e))
@@ -5412,6 +6118,7 @@ f(x) = yt(x)
             ((latestworld-if-toplevel)
              (if (null? (cadr lam))
                (emit `(latestworld)))
+             (if tail (emit-return tail '(null)))
              '(null))
 
             ;; other top level expressions
@@ -5473,7 +6180,7 @@ f(x) = yt(x)
              (let ((first-arg (and (pair? (lam:args lam)) (car (lam:args lam)))))
                (if first-arg
                    (let* ((arg-name (arg-name first-arg))
-                          ;; Check for thisfunction-original metadata in keyword wrapper functions
+                          ;; Check for thisfunction-original metadata in functions with keywords
                           (original-name (let ((body (lam:body lam)))
                                           (and (pair? body) (pair? (cdr body))
                                                (let loop ((stmts (cdr body)))
@@ -5499,7 +6206,7 @@ f(x) = yt(x)
                     (begin
                       (if (not arg-map)
                           (set! arg-map (table)))
-                      (put! arg-map (car v) (new-mutable-var (car v))))))
+                      (put! arg-map (car v) (new-mutable-var (car v) (vinfo:read v))))))
               (list-head vi (length (lam:args lam))))
     (compile e '() #t #t)
     (for-each (lambda (x)
@@ -5519,7 +6226,11 @@ f(x) = yt(x)
                         (if plist (set-car! (cdr point) `(leave ,@plist))))
                       (let ((pexc (pop-exc-expr src-catch-tokens target-catch-tokens)))
                         (if pexc (set-cdr! point (cons pexc (cdr point)))))))))
-              handler-goto-fixups)
+              ;; In order, to report an error in a `finally` block for the first copy of
+              ;; its code.  Only the second copy gets new labels
+              (reverse handler-goto-fixups))
+    (if (pair? handler-goto-fixups)
+        (use-slots-for-skipped-ssavalues))
     (let* ((stmts (reverse! code))
            (di    (definitely-initialized-vars stmts vi))
            (body  (cons 'block (filter (lambda (e)
@@ -5542,7 +6253,8 @@ f(x) = yt(x)
                    (cdr e)))))
 
 ;; Find newvar nodes that are unnecessary because (1) the variable is not
-;; captured, and (2) the variable is assigned before any branches.
+;; captured, and `@goto` can't enter its scope, and (2) the variable is assigned
+;; before any branches.
 ;; This is used to remove newvar nodes that are not needed for re-initializing
 ;; variables to undefined (see issue #11065).
 ;; It doesn't look for variable *uses*, because any variables used-before-def
@@ -5550,6 +6262,8 @@ f(x) = yt(x)
 ;; to be *re*-initialized.
 ;; The one exception to that is `@isdefined`, which can observe an undefined
 ;; variable without throwing an error.
+;; If `@goto` enters the scope from outside, it can skip such a use or the
+;; assignment, and a use in a later iteration of a loop would then see the old value.
 (define (definitely-initialized-vars stmts vi)
   (let ((vars (table))
         (di   (table)))
@@ -5562,7 +6276,7 @@ f(x) = yt(x)
                                   e)
               (cond ((and (pair? e) (eq? (car e) 'newvar))
                      (let ((vinf (var-info-for (cadr e) vi)))
-                       (if (and vinf (not (vinfo:capt vinf)))
+                       (if (and vinf (not (vinfo:capt vinf)) (not (vinfo:decl-skippable vinf)))
                            (put! vars (cadr e) #t))))
                     ((and (pair? e) (or (memq (car e) '(goto gotoifnot))
                                         (and (eq? (car e) '=) (pair? (caddr e))

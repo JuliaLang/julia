@@ -33,10 +33,19 @@ Return `true` if the `private_key` file requires a passphrase, `false` otherwise
 function is_passphrase_required(private_key::AbstractString)
     !isfile(private_key) && return false
 
-    # In encrypted private keys, the second line is "Proc-Type: 4,ENCRYPTED"
     return open(private_key) do f
-        readline(f)
-        readline(f) == "Proc-Type: 4,ENCRYPTED"
+        header = readline(f)
+        if header == "-----BEGIN OPENSSH PRIVATE KEY-----"
+            # The key is encrypted unless its cipher is "none". The strings are the Base64
+            # encodings of "openssh-key-v1\0" and of "openssh-key-v1\0\0\0\0\4none\0".
+            data = readline(f)
+            return startswith(data, "b3BlbnNzaC1rZXktdjEA") &&
+                !startswith(data, "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUA")
+        elseif header == "-----BEGIN ENCRYPTED PRIVATE KEY-----" # PKCS #8
+            return true
+        else # In other encrypted private keys, the second line is "Proc-Type: 4,ENCRYPTED"
+            return readline(f) == "Proc-Type: 4,ENCRYPTED"
+        end
     end
 end
 
@@ -47,6 +56,36 @@ function user_abort()
           (Cint, Cstring), Cint(Error.Callback),
           "Aborting, user cancelled credential request.")
     return Cint(Error.EUSER)
+end
+
+# For a prompt that got no answer. At a terminal, this means that the user cancelled the
+# request. Without one there is likely no user, so say how to provide credentials instead.
+function unanswered_prompt(p::CredentialPayload)
+    stdin isa Base.TTY && return user_abort()
+    ensure_initialized()
+    # Leave out the username, as it can be an access token
+    url = git_url(scheme=p.scheme, host=p.host)
+    hint = if p.credential isa SSHCredential
+        "To provide an SSH key, add it to a running ssh-agent, or set the environment " *
+        "variables SSH_KEY_PATH (private key file), SSH_PUB_KEY_PATH (public key file, by " *
+        "default the private key file with \".pub\" appended) and SSH_KEY_PASS (passphrase, " *
+        "if the key has one)."
+    else
+        "To provide a username and password, set up a git credential helper (see " *
+        "`git help credentials`)."
+    end
+    ccall((:git_error_set_str, libgit2), Cint,
+          (Cint, Cstring), Cint(Error.Callback),
+          "Access to '$url' was denied: no valid credentials were found, and Julia could " *
+          "not ask for them because the environment is non-interactive (standard input is " *
+          "not a terminal). $hint")
+    return Cint(Error.EUSER)
+end
+
+# Base only has a `getpass` method for terminals, but packages can add methods for other streams
+function prompt_password(message::AbstractString)
+    applicable(Base.getpass, stdin, stdout, message) || return nothing
+    return Base.getpass(message)
 end
 
 function prompt_limit()
@@ -122,7 +161,7 @@ function authenticate_ssh(libgit2credptr::Ptr{Ptr{Cvoid}}, p::CredentialPayload,
         if isempty(cred.user) || username_ptr == Cstring(C_NULL)
             url = git_url(scheme=p.scheme, host=p.host)
             response = Base.prompt("Username for '$url'", default=cred.user)
-            response === nothing && return user_abort()
+            response === nothing && return unanswered_prompt(p)
             cred.user = response
         end
 
@@ -132,7 +171,7 @@ function authenticate_ssh(libgit2credptr::Ptr{Ptr{Cvoid}}, p::CredentialPayload,
         last_private_key = cred.prvkey
         if !isfile(cred.prvkey) || !revised || !haskey(ENV, "SSH_KEY_PATH")
             response = Base.prompt("Private key location for '$url'", default=cred.prvkey)
-            response === nothing && return user_abort()
+            response === nothing && return unanswered_prompt(p)
             cred.prvkey = expanduser(response)
 
             # Only update the public key if the private key changed
@@ -146,7 +185,7 @@ function authenticate_ssh(libgit2credptr::Ptr{Ptr{Cvoid}}, p::CredentialPayload,
         stale = !p.first_pass && cred.prvkey == last_private_key && cred.pubkey != cred.prvkey * ".pub"
         if isfile(cred.prvkey) && (stale || !isfile(cred.pubkey))
             response = Base.prompt("Public key location for '$url'", default=cred.pubkey)
-            response === nothing && return user_abort()
+            response === nothing && return unanswered_prompt(p)
             cred.pubkey = expanduser(response)
         end
 
@@ -159,8 +198,8 @@ function authenticate_ssh(libgit2credptr::Ptr{Ptr{Cvoid}}, p::CredentialPayload,
                 response === nothing && return user_abort()
                 cred.pass = response[2]
             else
-                response = Base.getpass("Passphrase for $(cred.prvkey)")
-                response === nothing && return user_abort()
+                response = prompt_password("Passphrase for $(cred.prvkey)")
+                response === nothing && return unanswered_prompt(p)
                 cred.pass = response
                 isempty(cred.pass) && return user_abort()  # Ambiguous if EOF or newline
             end
@@ -216,12 +255,12 @@ function authenticate_userpass(libgit2credptr::Ptr{Ptr{Cvoid}}, p::CredentialPay
             cred.user, cred.pass = response
         else
             response = Base.prompt("Username for '$url'", default=username)
-            response === nothing && return user_abort()
+            response === nothing && return unanswered_prompt(p)
             cred.user = response
 
             url = git_url(scheme=p.scheme, host=p.host, username=cred.user)
-            response = Base.getpass("Password for '$url'")
-            response === nothing && return user_abort()
+            response = prompt_password("Password for '$url'")
+            response === nothing && return unanswered_prompt(p)
             cred.pass = response
             isempty(cred.pass) && return user_abort()  # Ambiguous if EOF or newline
         end
@@ -364,6 +403,24 @@ function fetchhead_foreach_callback(ref_name::Cstring, remote_url::Cstring,
     return Cint(0)
 end
 
+const DEFAULT_SSH_PORT = "22"
+
+# Known hosts files list an SSH server that does not use the default port along with its port,
+# but libgit2 only gives `certificate_callback` the host name. This callback gets the remote
+# just before libgit2 connects to it, and saves the port in the payload that both share.
+function remote_ready_callback(remote_ptr::Ptr{Cvoid}, direction::Cint,
+                               payloads::Dict{Symbol, Any})
+    remote = GitRemote(remote_ptr, false)
+    remote_url = direction == Cint(Consts.DIRECTION_PUSH) ? push_url(remote) : ""
+    if isempty(remote_url)
+        remote_url = url(remote)
+    end
+    m = match(URL_REGEX, remote_url)
+    port = m === nothing ? nothing : m[:port]
+    payloads[:remote_port] = port === nothing ? DEFAULT_SSH_PORT : String(port)
+    return Cint(0)
+end
+
 struct CertHostKey
     parent  :: Cint
     mask    :: Cint
@@ -383,7 +440,7 @@ function certificate_callback(
     cert_p  :: Ptr{CertHostKey},
     valid   :: Cint,
     host_p  :: Ptr{Cchar},
-    _data_p :: Ptr{Cvoid},
+    payload :: Any,
 )::Cint
     valid != 0 && return Consts.CERT_ACCEPT
     host = unsafe_string(host_p)
@@ -403,19 +460,24 @@ function certificate_callback(
         # SSH verification has to be done here
         files = NetworkOptions.ssh_known_hosts_files()
         cert = unsafe_load(cert_p)
-        check = ssh_knownhost_check(files, host, cert)
+        port = DEFAULT_SSH_PORT
+        if payload isa Dict{Symbol, Any} # set by `remote_ready_callback`
+            port = Base.get(payload, :remote_port, port)::String
+        end
+        check = ssh_knownhost_check(files, "$host:$port", cert)
+        server, ssh_args = port == DEFAULT_SSH_PORT ? (host, host) : ("$host:$port", "-p $port $host")
         valid = false
         if check == Consts.LIBSSH2_KNOWNHOST_CHECK_MATCH
             valid = true
         elseif check == Consts.LIBSSH2_KNOWNHOST_CHECK_NOTFOUND
             if Sys.which("ssh-keyscan") !== nothing
-                msg = "Please run `ssh-keyscan $host >> $(files[1])` in order to add the server to your known hosts file and then try again."
+                msg = "Please run `ssh-keyscan $ssh_args >> $(files[1])` in order to add the server to your known hosts file and then try again."
             else
-                msg = "Please connect once using `ssh $host` in order to add the server to your known hosts file and then try again. You may not be allowed to log in (wrong user and/or no login allowed), but ssh will prompt you to add a host key for the server which will allow libgit2 to verify the server."
+                msg = "Please connect once using `ssh $ssh_args` in order to add the server to your known hosts file and then try again. You may not be allowed to log in (wrong user and/or no login allowed), but ssh will prompt you to add a host key for the server which will allow libgit2 to verify the server."
             end
-            verify_host_error("SSH host verification: the server `$host` is not a known host. $msg")
+            verify_host_error("SSH host verification: the server `$server` is not a known host. $msg")
         elseif check == Consts.LIBSSH2_KNOWNHOST_CHECK_MISMATCH
-            verify_host_error("SSH host verification: the identity of the server `$host` does not match its known hosts record. Someone could be trying to man-in-the-middle your connection. It is also possible that the server has changed its key, in which case you should check with the server administrator and if they confirm that the key has been changed, update your known hosts file.")
+            verify_host_error("SSH host verification: the identity of the server `$server` does not match its known hosts record. Someone could be trying to man-in-the-middle your connection. It is also possible that the server has changed its key, in which case you should check with the server administrator and if they confirm that the key has been changed, update your known hosts file.")
         else
             @error("unexpected SSH known host check result", check)
         end
@@ -516,6 +578,8 @@ credentials_cb() = @cfunction(credentials_callback, Cint, (Ptr{Ptr{Cvoid}}, Cstr
 "C function pointer for `fetchhead_foreach_callback`"
 fetchhead_foreach_cb() = @cfunction(fetchhead_foreach_callback, Cint, (Cstring, Cstring, Ptr{GitHash}, Cuint, Any))
 "C function pointer for `certificate_callback`"
-certificate_cb() = @cfunction(certificate_callback, Cint, (Ptr{CertHostKey}, Cint, Ptr{Cchar}, Ptr{Cvoid}))
+certificate_cb() = @cfunction(certificate_callback, Cint, (Ptr{CertHostKey}, Cint, Ptr{Cchar}, Any))
+"C function pointer for `remote_ready_callback`"
+remote_ready_cb() = @cfunction(remote_ready_callback, Cint, (Ptr{Cvoid}, Cint, Any))
 "C function pointer for `trace_callback`"
 trace_cb() = @cfunction(trace_callback, Cint, (Cint, Cstring))

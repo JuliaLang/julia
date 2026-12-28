@@ -86,6 +86,15 @@ end
     @test findfirst(isequal(LibGit2.Consts.FEATURE_HTTPS), f) !== nothing
 end
 
+@testset "Error codes and classes that are not in the enums" begin
+    LibGit2.ensure_initialized()
+    ccall((:git_error_set_str, libgit2), Cint, (Cint, Cstring), 1000, "some message")
+    err = LibGit2.GitError(Cint(-30848))
+    ccall((:git_error_clear, libgit2), Cvoid, ())
+    @test err === LibGit2.GitError(Cint(1000), Cint(-30848), "some message")
+    @test sprint(showerror, err) == "GitError(Code:-30848, Class:1000, some message)"
+end
+
 @testset "OID" begin
     z = LibGit2.GitHash()
     @test LibGit2.iszero(z)
@@ -152,6 +161,29 @@ end
     @test sig3.email == sig.email
 end
 
+# `close` is the finalizer of the LibGit2 objects, and a finalizer must not wait for a lock
+@testset "`close` does not wait for `ensure_initialized`" begin
+    mktempdir() do dir
+        repo = LibGit2.init(dir)
+        sig = convert(LibGit2.GitSignature, LibGit2.Signature("AAA", "AAA@BBB.COM"))
+        lock(LibGit2.ENSURE_INITIALIZED_LOCK) do
+            for obj in (sig, repo)
+                t = @async close(obj)
+                @test timedwait(() -> istaskdone(t), 10; pollint=0.01) === :ok
+                @test isempty(obj)
+            end
+        end
+    end
+    # the finalizer of an object that is left at exit
+    code = """
+        import LibGit2
+        const sig = convert(LibGit2.GitSignature, LibGit2.Signature("AAA", "AAA@BBB.COM"))
+        """
+    err = IOBuffer()
+    @test success(pipeline(`$(Base.julia_cmd()) --startup-file=no -e $code`; stderr=err))
+    @test !occursin("error in running finalizer", String(take!(err)))
+end
+
 @testset "Default config" begin
     with_libgit2_temp_home() do _tmphome
         cfg = LibGit2.GitConfig()
@@ -165,6 +197,19 @@ end
 @testset "Trace" begin
     code = "import LibGit2; LibGit2.trace_set(LibGit2.Consts.TRACE_DEBUG); exit(LibGit2.trace_set(0))"
     run(`$(Base.julia_cmd()) --startup-file=no -e $code`)
+    # An error must not crash either if this is the first call into libgit2
+    code = """
+        using Test; import LibGit2
+        @test_throws LibGit2.GitError LibGit2.trace_set(LibGit2.Consts.TRACE_DEBUG, C_NULL)
+        """
+    run(`$(Base.julia_cmd()) --startup-file=no -e $code`)
+end
+
+# This must work as the first call into libgit2, hence the separate processes (#17789)
+@testset "SSL certificate locations: $cert_loc" for cert_loc in ("bad_ca_roots.pem", ".")
+    code = "import LibGit2; LibGit2.set_ssl_cert_locations(only(ARGS))"
+    cmd = `$(Base.julia_cmd()) --startup-file=no -e $code $(joinpath(@__DIR__, cert_loc))`
+    @test success(pipeline(cmd; stdout, stderr))
 end
 
 # See #21872 and #21636
@@ -376,6 +421,26 @@ end
 
     @testset "private key, no passphrase" begin
         @test !LibGit2.is_passphrase_required(joinpath(KEY_DIR, "valid"))
+    end
+
+    # Only the first two lines of a key matter. These are from keys made by `ssh-keygen`.
+    @testset "$name" for (name, required, header, data) in [
+            ("OpenSSH format, no passphrase", false, "OPENSSH PRIVATE KEY",
+             "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW"),
+            ("OpenSSH format, with passphrase", true, "OPENSSH PRIVATE KEY",
+             "b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABAzn5CcSV"),
+            ("OpenSSH format, with passphrase, other cipher", true, "OPENSSH PRIVATE KEY",
+             "b3BlbnNzaC1rZXktdjEAAAAAHWNoYWNoYTIwLXBvbHkxMzA1QG9wZW5zc2guY29tAAAABm"),
+            ("OpenSSH format, invalid data", false, "OPENSSH PRIVATE KEY", ""),
+            ("PKCS #8, no passphrase", false, "PRIVATE KEY",
+             "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgHFYaAJF0kb1rrT8N"),
+            ("PKCS #8, with passphrase", true, "ENCRYPTED PRIVATE KEY",
+             "MIGjMF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBBL0thp218mfbENLGob")]
+        mktemp() do path, io
+            println(io, "-----BEGIN $header-----\n$data")
+            close(io)
+            @test LibGit2.is_passphrase_required(path) == required
+        end
     end
 end
 
@@ -672,6 +737,28 @@ mktempdir() do dir
                 @test value == (count == 1 ? "store" : "cache")
             end
             @test count == 2
+        end
+
+        # The entries of the first file stay valid when the iterator gets to the second one
+        path1, path2 = joinpath(dir, "testconfig1"), joinpath(dir, "testconfig2")
+        write(path1, "[one]\n\tkey = first value\n\tnovalue\n")
+        write(path2, "[two]\n\tkey = second value\n")
+        LibGit2.with(LibGit2.GitConfig(path1, LibGit2.Consts.CONFIG_LEVEL_GLOBAL)) do cfg
+            LibGit2.addfile(cfg, path2, LibGit2.Consts.CONFIG_LEVEL_LOCAL)
+            for iter in (LibGit2.GitConfigIter(cfg), LibGit2.GitConfigIter(cfg, r"^(one|two)\."))
+                GC.@preserve iter begin
+                    entries = collect(iter)
+                    GC.gc()
+                    @test [unsafe_string(e.name) for e in entries] == ["one.key", "one.novalue", "two.key"]
+                    @test unsafe_string(entries[1].value) == "first value"
+                    @test entries[2].value == C_NULL
+                    @test unsafe_string(entries[3].value) == "second value"
+                    if hasfield(LibGit2.ConfigEntry, :origin_path)
+                        @test basename.(unsafe_string.(getfield.(entries, :origin_path))) ==
+                            ["testconfig1", "testconfig1", "testconfig2"]
+                    end
+                end
+            end
         end
     end
 
@@ -1097,6 +1184,46 @@ mktempdir() do dir
             end
         end
 
+        # An object that points into the memory of another one has to keep it from being finalized
+        @testset "memory ownership" begin
+            @noinline function new_with_weak_owner(f, new_owner)
+                owner = new_owner()
+                return f(owner), WeakRef(owner)
+            end
+            function keeps_owner(f, new_owner)
+                x, ref = new_with_weak_owner(f, new_owner)
+                GC.gc()
+                GC.@preserve x begin
+                    owner = ref.value
+                    return owner !== nothing && !isempty(owner) # the finalizer sets the pointer to null
+                end
+            end
+
+            LibGit2.with(LibGit2.GitRepo(cache_repo)) do repo
+                blame() = LibGit2.GitBlame(repo, test_file)
+                @test keeps_owner(blame -> blame[1], blame)
+
+                old_tree = LibGit2.GitTree(repo, "$commit_oid1^{tree}")
+                new_tree = LibGit2.GitTree(repo, "$commit_oid3^{tree}")
+                diff() = LibGit2.diff_tree(repo, old_tree, new_tree)
+                @test keeps_owner(diff -> diff[1], diff)
+                @test keeps_owner(diff -> diff[1].old_file, diff)
+                @test keeps_owner(diff -> diff[1].new_file, diff)
+
+                @test keeps_owner(idx -> idx[1], () -> LibGit2.GitIndex(repo))
+                @test keeps_owner(status -> status[1], () -> LibGit2.GitStatus(repo))
+                @test keeps_owner(first, () -> LibGit2.GitConfigIter(LibGit2.GitConfig(repo)))
+                @test keeps_owner(LibGit2.GitConfigIter, () -> LibGit2.GitConfig(repo))
+            end
+
+            new_repo() = LibGit2.GitRepo(cache_repo)
+            @test keeps_owner(repo -> LibGit2.diff_tree(repo, LibGit2.GitTree(repo, "HEAD^{tree}")), new_repo)
+            @test keeps_owner(new_repo) do repo
+                LibGit2.diff_tree(repo, LibGit2.GitTree(repo, "$commit_oid1^{tree}"),
+                                  LibGit2.GitTree(repo, "$commit_oid3^{tree}"))
+            end
+        end
+
         @testset "blobs" begin
             LibGit2.with(LibGit2.GitRepo(cache_repo)) do repo
                 # this is slightly dubious, as it assumes the object has not been packed
@@ -1134,6 +1261,38 @@ mktempdir() do dir
                 short_blob = LibGit2.GitBlob(repo, LibGit2.addblob!(repo, short_file))
                 @test sprint(show, short_blob) ==
                       "GitBlob:\nBlob id: $(LibGit2.GitHash(short_blob))\nContents:\nl1\n\n"
+
+                # the blob must not be finalized while its content is copied
+                large_file = joinpath(dir, "large_blob")
+                large_content = rand(UInt8, 2_000_000)
+                write(large_file, large_content)
+                large_id = LibGit2.addblob!(repo, large_file)
+                read_blob(repo, id) = @inline LibGit2.rawcontent(LibGit2.GitBlob(repo, id))
+                @test all(_ -> read_blob(repo, large_id) == large_content, 1:20)
+            end
+        end
+        @testset "tree entries" begin
+            tree_repo = joinpath(dir, "Example.TreeEntries")
+            LibGit2.with(LibGit2.init(tree_repo)) do repo
+                names = sort!(["file$i" for i in 1:300])
+                for name in names
+                    write(joinpath(tree_repo, name), name)
+                end
+                LibGit2.add!(repo, ".")
+                tree = LibGit2.GitTree(repo, LibGit2.with(LibGit2.write_tree!, LibGit2.GitIndex(repo)))
+                @test LibGit2.count(tree) == length(names)
+
+                # closing an entry does not change the tree
+                for _ in 1:2
+                    @test [LibGit2.with(LibGit2.filename, tree[i]) for i in eachindex(names)] == names
+                end
+
+                # The entries stay valid when the tree is closed. libgit2 frees the tree then,
+                # unless it is small enough for its cache.
+                entries = [tree[i] for i in eachindex(names)]
+                close(tree)
+                @test map(LibGit2.filename, entries) == names
+                @test LibGit2.content(LibGit2.GitBlob(entries[end])) == names[end]
             end
         end
         @testset "trees" begin
@@ -1231,6 +1390,31 @@ mktempdir() do dir
                     return -1
                 end
                 @test walked == [("", test_dir)]
+            end
+
+            # The entries that `treewalk` passes stay valid after the walk. libgit2 frees a
+            # subtree when it leaves it, unless the subtree is small enough for its cache.
+            tree_repo = joinpath(dir, "Example.TreeWalk")
+            LibGit2.with(LibGit2.init(tree_repo)) do repo
+                mkdir(joinpath(tree_repo, "subdir"))
+                for i in 1:300
+                    write(joinpath(tree_repo, "subdir", "file$i"), "$i")
+                end
+                LibGit2.add!(repo, ".")
+                tree = LibGit2.GitTree(repo, LibGit2.with(LibGit2.write_tree!, LibGit2.GitIndex(repo)))
+                describe(entry) = (LibGit2.filename(entry), LibGit2.filemode(entry),
+                                   LibGit2.entrytype(entry), LibGit2.entryid(entry))
+                for post in (false, true)
+                    entries = LibGit2.GitTreeEntry[]
+                    expected = []
+                    LibGit2.treewalk(tree, post) do root, entry
+                        push!(entries, entry)
+                        push!(expected, describe(entry))
+                        return 0
+                    end
+                    @test length(entries) == 301
+                    @test map(describe, entries) == expected
+                end
             end
         end
 
@@ -1517,6 +1701,76 @@ mktempdir() do dir
         end
     end
 
+    @testset "Use objects of closed repo" begin
+        repo = LibGit2.GitRepo(cache_repo)
+        head_name = LibGit2.with(LibGit2.name, LibGit2.head(repo))
+        ref = LibGit2.GitReference(repo, head_name)
+        cmt = LibGit2.GitCommit(repo, "HEAD")
+        tree = LibGit2.GitTree(repo, "HEAD^{tree}")
+        idx = LibGit2.GitIndex(repo)
+        diff = LibGit2.diff_tree(repo, tree, tree)
+        ann = LibGit2.GitAnnotated(repo, "HEAD")
+        description = LibGit2.GitDescribeResult(repo)
+        walker = LibGit2.push_head!(LibGit2.GitRevWalker(repo))
+        remote = LibGit2.GitRemoteAnon(repo, cache_repo)
+        rebase = LibGit2.GitRebase(repo, ann, LibGit2.GitAnnotated(repo, "HEAD~1"),
+                                   opts=LibGit2.RebaseOptions(inmemory=Cint(1)))
+        sig = convert(LibGit2.GitSignature, test_sig)
+        callbacks = LibGit2.RemoteCallbacks()
+        head_oid = LibGit2.GitHash(cmt)
+        close(repo)
+        open_repo = LibGit2.GitRepo(cache_repo)
+        open_tree = LibGit2.GitTree(open_repo, "HEAD^{tree}")
+
+        # libgit2 would use the freed repository in these
+        for (T, fs) in [
+                "GitReference" => [() -> LibGit2.ishead(ref), () -> LibGit2.upstream(ref),
+                                   () -> LibGit2.peel(ref), () -> LibGit2.target!(ref, head_oid),
+                                   () -> LibGit2.delete_branch(ref), () -> LibGit2.GitAnnotated(open_repo, ref)],
+                "GitCommit" => [() -> LibGit2.parent(cmt, 1), () -> LibGit2.GitTree(cmt),
+                                () -> LibGit2.peel(cmt), () -> LibGit2.GitShortHash(cmt),
+                                () -> LibGit2.GitDescribeResult(cmt), () -> LibGit2.cherrypick(open_repo, cmt)],
+                "GitTree" => [() -> tree["$test_dir/file"], () -> haskey(tree, test_dir),
+                              () -> LibGit2.treewalk((root, entry) -> Cint(0), tree),
+                              () -> LibGit2.read_tree!(idx, tree),
+                              () -> LibGit2.diff_tree(open_repo, tree), () -> LibGit2.diff_tree(open_repo, tree, cached=true),
+                              () -> LibGit2.diff_tree(open_repo, tree, open_tree), () -> LibGit2.diff_tree(open_repo, open_tree, tree),
+                              () -> LibGit2.apply_to_tree(open_repo, tree, diff)],
+                "GitAnnotated" => [() -> LibGit2.merge!(open_repo, [ann])],
+                "GitDescribeResult" => [() -> LibGit2.format(description)],
+                "GitRevWalker" => [() -> iterate(walker), () -> LibGit2.push_head!(walker),
+                                   () -> LibGit2.push!(walker, head_oid), () -> LibGit2.push!(walker, "HEAD~1..HEAD")],
+                "GitRemote" => [() -> LibGit2.fetch(remote, String[]), () -> LibGit2.push(remote, String[]),
+                                () -> LibGit2.connect(remote, LibGit2.Consts.DIRECTION_FETCH, callbacks)],
+                "GitRebase" => [() -> iterate(rebase), () -> LibGit2.commit(rebase, sig),
+                                () -> LibGit2.finish(rebase, sig), () -> LibGit2.abort(rebase)]]
+            for f in fs
+                @test_throws AssertionError("the repository of this $T is closed") f()
+            end
+        end
+
+        # These only need the object
+        @test sprint(show, ref) == "GitReference:\nBranch with name $head_name\nRepository is closed.\n"
+        @test LibGit2.GitHash(ref) == head_oid
+        @test LibGit2.parentcount(cmt) == 1
+        @test LibGit2.filename(tree[1]) == test_dir
+        @test LibGit2.name(remote) == ""
+
+        # A detached remote never had a repository
+        LibGit2.with(LibGit2.GitRemoteDetached(cache_repo)) do remote
+            LibGit2.connect(remote, LibGit2.Consts.DIRECTION_FETCH, callbacks)
+            @test LibGit2.connected(remote)
+        end
+
+        # They can still be closed
+        for obj in (ref, cmt, tree, idx, diff, ann, description, walker, remote, rebase)
+            close(obj)
+            @test isempty(obj)
+        end
+        close(open_tree)
+        close(open_repo)
+    end
+
     @testset "Show closed repo" begin
         # Make sure this doesn't crash
         buf = IOBuffer()
@@ -1524,8 +1778,27 @@ mktempdir() do dir
         @test String(take!(buf)) == "LibGit2.GitRepo(<closed>)"
     end
 
+    @testset "Look up objects in closed repo" begin
+        # This must throw, not crash
+        repo = LibGit2.with(identity, LibGit2.GitRepo(test_repo))
+        for T in (LibGit2.GitObject, LibGit2.GitUnknownObject, LibGit2.GitCommit,
+                  LibGit2.GitBlob, LibGit2.GitTree, LibGit2.GitTag)
+            @test_throws AssertionError T(repo, commit_oid1)
+            @test_throws AssertionError T(repo, LibGit2.GitShortHash(commit_oid1, 10))
+            @test_throws AssertionError T(repo, "HEAD")
+        end
+    end
+
     @testset "Fetch from cache repository" begin
         LibGit2.with(LibGit2.GitRepo(test_repo)) do repo
+            # libgit2 returns the code of a callback that stops the fetch, whatever it is
+            stop_cb = @cfunction((progress, payload) -> Cint(-1234), Cint, (Ptr{Cvoid}, Any))
+            callbacks = LibGit2.Callbacks(:transfer_progress => (stop_cb, nothing))
+            err = @test_throws LibGit2.GitError LibGit2.fetch(repo, callbacks=callbacks)
+            @test err.value.code === Cint(-1234)
+            @test err.value.class == LibGit2.Error.Callback
+            @test occursin("callback returned -1234", err.value.msg)
+
             # fetch changes
             @test LibGit2.fetch(repo) == 0
             @test !isfile(joinpath(test_repo, test_file))
@@ -2797,6 +3070,61 @@ mktempdir() do dir
                 end
             end
 
+            @testset "non-standard port" begin
+                (; CERT_ACCEPT, CERT_REJECT, CERT_TYPE_SSH, DIRECTION_FETCH, DIRECTION_PUSH) = LibGit2.Consts
+
+                # Verify a server at 127.0.0.1 as libgit2 does it when it connects to `remote`.
+                # As nothing listens there, libgit2 itself calls only the `remote_ready` callback.
+                function check_certificate(remote, direction, key)
+                    callbacks = LibGit2.RemoteCallbacks(LibGit2.Callbacks())
+                    @test_throws LibGit2.GitError LibGit2.connect(remote, direction, callbacks)
+                    GC.@preserve key begin
+                        cert = LibGit2.CertHostKey(CERT_TYPE_SSH, 0, Tuple(zeros(UInt8, 16)), Tuple(zeros(UInt8, 20)),
+                                                   Tuple(zeros(UInt8, 32)), 0, pointer(key), length(key))
+                        ccall(callbacks.certificate_check, Cint, (Ref{LibGit2.CertHostKey}, Cint, Cstring, Any),
+                              cert, 0, "127.0.0.1", callbacks.payload)
+                    end
+                end
+
+                mktempdir() do dir
+                    # github_key belongs to port 1, gitlab_key to port 2, and another key to port 22
+                    port_hosts = joinpath(dir, "known_hosts")
+                    open(port_hosts, write=true) do io
+                        for line in eachline(known_hosts)
+                            name, type, key = split(line)
+                            name = name == "github.com" ? "[127.0.0.1]:1" :
+                                   type == "ssh-ed25519" ? "[127.0.0.1]:2" : "127.0.0.1"
+                            println(io, join((name, type, key), " "))
+                        end
+                    end
+
+                    repo = LibGit2.init(joinpath(dir, "repo"))
+                    LibGit2.set_remote_fetch_url(repo, "origin", "ssh://git@127.0.0.1:1/repo")
+                    LibGit2.set_remote_push_url(repo, "origin", "ssh://git@127.0.0.1:2/repo")
+                    remote = LibGit2.lookup_remote(repo, "origin")
+
+                    output = joinpath(dir, "output")
+                    open(output, write=true) do io
+                        redirect_stderr(io) do
+                            withenv("SSH_KNOWN_HOSTS_FILES" => port_hosts) do
+                                @test check_certificate(remote, DIRECTION_FETCH, github_key) == CERT_ACCEPT
+                                @test check_certificate(remote, DIRECTION_FETCH, gitlab_key) == CERT_REJECT
+                                @test check_certificate(remote, DIRECTION_PUSH, github_key) == CERT_REJECT
+                                @test check_certificate(remote, DIRECTION_PUSH, gitlab_key) == CERT_ACCEPT
+                            end
+                            withenv("SSH_KNOWN_HOSTS_FILES" => empty_file) do
+                                @test check_certificate(remote, DIRECTION_FETCH, github_key) == CERT_REJECT
+                            end
+                        end
+                    end
+                    # the command that is suggested for an unknown host
+                    @test occursin(r"`ssh(-keyscan)? -p 1 127\.0\.0\.1\b", read(output, String))
+
+                    close(remote)
+                    close(repo)
+                end
+            end
+
             rm(empty_file)
         end
 
@@ -2863,6 +3191,47 @@ mktempdir() do dir
             @test auth_attempts == 3
 
             Base.shred!(valid_cred)
+        end
+
+        @testset "Credential prompt without a terminal (#59341)" begin
+            # The error after a server that refuses all credentials has asked for some
+            function unattended_error(url, username, allowed_types)
+                payload = LibGit2.CredentialPayload(allow_ssh_agent=false, allow_git_helpers=false)
+                redirect_stdio(stdin=devnull, stdout=devnull) do
+                    err = Cint(0)
+                    while err == 0
+                        err = ccall(LibGit2.credentials_cb(), Cint,
+                                    (Ptr{Ptr{Cvoid}}, Cstring, Cstring, Cuint, Any),
+                                    Ref{Ptr{Cvoid}}(C_NULL), url, username, allowed_types, payload)
+                    end
+                    LibGit2.GitError(err)
+                end
+            end
+
+            withenv("SSH_KEY_PATH" => nothing,
+                    "SSH_PUB_KEY_PATH" => nothing,
+                    "SSH_KEY_PASS" => nothing,
+                    HOME => dir) do
+                @testset "SSH_KEY_PATH=$key" for key in (nothing, "valid", "valid-passphrase")
+                    withenv("SSH_KEY_PATH" => key === nothing ? nothing : joinpath(KEY_DIR, key)) do
+                        err = unattended_error("git@github.com:test/package.jl", "git",
+                                               LibGit2.Consts.CREDTYPE_SSH_KEY)
+                        @test err.class == LibGit2.Error.Callback
+                        @test err.code == LibGit2.Error.EUSER
+                        @test startswith(err.msg, "Access to 'github.com' was denied")
+                        @test contains(err.msg, "non-interactive")
+                        @test contains(err.msg, "SSH_KEY_PATH")
+                    end
+                end
+            end
+
+            err = unattended_error("https://token@github.com/test/package.jl", "token",
+                                   LibGit2.Consts.CREDTYPE_USERPASS_PLAINTEXT)
+            @test err.class == LibGit2.Error.Callback
+            @test err.code == LibGit2.Error.EUSER
+            @test startswith(err.msg, "Access to 'https://github.com' was denied")
+            @test contains(err.msg, "non-interactive")
+            @test contains(err.msg, "git credential helper")
         end
 
         @testset "SSH agent username" begin

@@ -82,8 +82,10 @@ object) when the process receives the signal `signum`, for example `Base.SIGHUP`
 By default the condition only observes the signal, which still has its usual effect:
 `SIGTERM`, for instance, still exits Julia. Pass `intercept=true` to replace the usual
 effect. While any intercepting condition for `signum` is open, the signal only notifies the
-conditions, and closing the last one with [`close`](@ref) restores the usual effect. Some
-effects happen regardless: a stopped process still resumes on `SIGCONT`.
+conditions, and closing the last one with [`close`](@ref) restores the usual effect. Once an
+exit has run the `atexit` hooks, `SIGHUP`, `SIGQUIT` and `SIGTERM` can end the process even if
+they are intercepted. Some effects happen regardless: a stopped process still resumes on
+`SIGCONT`.
 
 To clean up when `SIGTERM` stops Julia, prefer [`atexit`](@ref) to intercepting the signal,
 since that exit runs the `atexit` hooks. Intercept it only when the program must decide for
@@ -230,6 +232,13 @@ end
 
 ## timer-based notifications
 
+# Convert a time in seconds to milliseconds, rounding up. More than 1e16 seconds (about 300
+# million years, also `Inf`) count as 1e16, which fits in a `UInt64` with room for the +1 in `Timer`.
+function timer_milliseconds(sec::Real)
+    sec < 1e16 || return UInt64(10)^19
+    return ceil(UInt64, sec * UInt64(1000)) # `sec * 1000` could overflow an `Int`
+end
+
 """
     Timer(delay; interval = 0)
 
@@ -289,8 +298,8 @@ mutable struct Timer
         timeout ≥ 0 || throw(ArgumentError("timer cannot have negative timeout of $timeout seconds"))
         interval ≥ 0 || throw(ArgumentError("timer cannot have negative repeat interval of $interval seconds"))
         # libuv has a tendency to timeout 1 ms early, so we need +1 on the timeout (in milliseconds), unless it is zero
-        timeoutms = ceil(UInt64, timeout * 1000) + !iszero(timeout)
-        intervalms = ceil(UInt64, interval * 1000)
+        timeoutms = timer_milliseconds(timeout) + !iszero(timeout)
+        intervalms = timer_milliseconds(interval)
         loop = eventloop()
 
         this = new(Libc.malloc(_sizeof_uv_timer), ThreadSynchronizer(), true, false, timeoutms, intervalms)

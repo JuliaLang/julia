@@ -17,8 +17,11 @@
 #include <llvm/Analysis/TypeBasedAliasAnalysis.h>
 #include <llvm/Analysis/MemorySSA.h>
 #include <llvm/Analysis/ScopedNoAliasAA.h>
+#include <llvm/Analysis/ScalarEvolution.h>
+#include <llvm/Analysis/ScalarEvolutionExpressions.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/LazyCallGraph.h>
+#include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/PassManager.h>
 #include <llvm/IR/Verifier.h>
@@ -434,6 +437,89 @@ static void buildEarlyOptimizerPipeline(ModulePassManager &MPM, PassBuilder *PB,
     MPM.addPass(AfterEarlyOptimizationMarkerPass());
 }
 
+// Whether IRCE could get the values of the index of `L` wrong, for a step other than 1 and -1:
+// - `L` goes on while `i + step < n` (or the like), and `i + step` can wrap around where that
+//   should end the loop. It can go past `n` and past the end of its type, and satisfies the
+//   condition again.
+// - `L` leaves if `i + step > n`, and the first `i` can already be past `n`.
+static bool mayMisjudgeIndex(Loop &L, ScalarEvolution &SE) JL_NOTSAFEPOINT
+{
+    auto *LatchBr = dyn_cast<CondBrInst>(L.getLoopLatch()->getTerminator());
+    auto *Cond = LatchBr ? dyn_cast<ICmpInst>(LatchBr->getCondition()) : nullptr;
+    // IRCE can't use `<=` and `>=`, and `==` and `!=` only with a step of 1 or -1
+    if (!Cond || !Cond->isStrictPredicate())
+        return false;
+    auto Pred = Cond->getPredicate();
+    const SCEV *Next = SE.getSCEV(Cond->getOperand(0));
+    const SCEV *Bound = SE.getSCEV(Cond->getOperand(1));
+    if (!isa<SCEVAddRecExpr>(Next)) {
+        std::swap(Next, Bound);
+        Pred = ICmpInst::getSwappedPredicate(Pred);
+    }
+    auto *NextRec = dyn_cast<SCEVAddRecExpr>(Next);
+    // It needs a bound that is known before the loop, too
+    if (!NextRec || NextRec->getLoop() != &L || !NextRec->isAffine() ||
+        !SE.isAvailableAtLoopEntry(Bound, &L))
+        return false;
+    auto *StepC = dyn_cast<SCEVConstant>(NextRec->getStepRecurrence(SE));
+    if (!StepC)
+        return false;
+    const APInt &Step = StepC->getAPInt();
+    if (LatchBr->getSuccessor(0) != L.getHeader()) {
+        // IRCE checks that `n` is far enough from the end of the type. But for a step up, it only
+        // checks that the first value is less than `n + step`, and then takes `n` for the last
+        // value. For a step down, it checks that the first value isn't past `n`.
+        if (Step.isNegative() || Step.isOne())
+            return false;
+        const SCEV *Start = SE.getMinusSCEV(NextRec->getStart(), StepC);
+        return !SE.isLoopEntryGuardedByCond(&L, ICmpInst::isSigned(Pred) ? ICmpInst::ICMP_SLE :
+                                                                           ICmpInst::ICMP_ULE,
+                                            Start, Bound);
+    }
+    // `Range` has the values with which the loop goes on, and to which it adds the step once
+    // more. The first value is one of them, or IRCE leaves the loop alone. No-wrap flags of
+    // `NextRec` don't help: they don't cover the step from the first value to the second.
+    Bound = SE.applyLoopGuards(Bound, &L);
+    ConstantRange::OverflowResult Overflow;
+    if (ICmpInst::isSigned(Pred)) {
+        auto Range = ConstantRange::makeAllowedICmpRegion(Pred, SE.getSignedRange(Bound));
+        Overflow = Range.signedAddMayOverflow(Step);
+    }
+    else {
+        auto Range = ConstantRange::makeAllowedICmpRegion(Pred, SE.getUnsignedRange(Bound));
+        Overflow = Step.isNegative() ? Range.unsignedSubMayOverflow(-Step) :
+                                       Range.unsignedAddMayOverflow(Step);
+    }
+    return Overflow != ConstantRange::OverflowResult::NeverOverflows;
+}
+
+// IRCE splits off a loop for the iterations in which a range check is known to succeed, and
+// drops the check from it. It takes it for granted that the latch condition ends that loop, and
+// that all values of the index are within the bound of that condition. If they are not (see
+// `mayMisjudgeIndex`), the loop goes on, or starts, without the check.
+// Before LLVM 17, IRCE left loops alone if SCEV had no exit count for the latch, which covered
+// nearly all of those that go on; now it is content with the count of any other exit
+// (llvm/llvm-project@2124505fe4c9). Give such loops the mark that IRCE puts on the loops it is
+// done with. Loops with several latches get it, too: IRCE can only use them if it splits them
+// into nested loops first, and then we would not know about those.
+PreservedAnalyses HideLoopsFromIRCEPass::run(Function &F, FunctionAnalysisManager &AM)
+{
+    auto &LI = AM.getResult<LoopAnalysis>(F);
+    if (LI.empty())
+        return PreservedAnalyses::all();
+    auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
+    for (Loop *L : LI.getLoopsInPreorder()) {
+        if (L->getLoopLatch() && !mayMisjudgeIndex(*L, SE))
+            continue;
+        SmallVector<BasicBlock *, 4> Latches;
+        L->getLoopLatches(Latches);
+        for (BasicBlock *Latch : Latches)
+            Latch->getTerminator()->setMetadata("loop_constrainer.loop.clone",
+                                                MDNode::get(F.getContext(), {}));
+    }
+    return PreservedAnalyses::all();
+}
+
 namespace {
 // IRCE, followed by the SimplifyCFG + InstCombine cleanup its output needs, but only if it
 // changed the function. IRCE runs after that same cleanup of the rotated and unswitched
@@ -459,6 +545,21 @@ struct IRCEWithCleanupPass : OptionalPassInfoMixin<IRCEWithCleanupPass> {
         return PA;
     }
 };
+
+// MemCpyOpt, except in a function that calls `setjmp`. It merges two stack slots if the control
+// flow never needs both, and lets a call store its result right where it is copied to
+// afterwards. Either way, a value that is still needed in the handler of a `try` can be
+// overwritten in the body, because the CFG has no edge from a call that throws to the handler.
+// StackSlotColoring leaves such functions alone for the same reason. StackColoring does not, but it
+// only goes by lifetime markers, and we don't end the lifetime of a slot that a handler needs:
+// AllocOpt can't put an object on the stack that escapes in `escape_live_into_handlers`.
+struct MemCpyOptUnlessSetjmpPass : OptionalPassInfoMixin<MemCpyOptUnlessSetjmpPass> {
+    PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) JL_NOTSAFEPOINT {
+        if (F.callsFunctionThatReturnsTwice())
+            return PreservedAnalyses::all();
+        return MemCpyOptPass().run(F, AM);
+    }
+};
 } // namespace
 
 static void buildLoopOptimizerPipeline(FunctionPassManager &FPM, PassBuilder *PB, OptimizationLevel O, const OptimizationOptions &options) JL_NOTSAFEPOINT {
@@ -481,14 +582,21 @@ static void buildLoopOptimizerPipeline(FunctionPassManager &FPM, PassBuilder *PB
                 LPM.addPass(AfterLICMMarkerPass());
                 LPM.addPass(SimpleLoopUnswitchPass(/*NonTrivial*/true, true));
             }
-            invokeLateLoopOptimizationCallbacks(LPM, PB, O);
-            //We don't know if the loop callbacks support MSSA
             FPM.addPass(createFunctionToLoopPassAdaptor(std::move(LPM), /*UseMemorySSA = */true));
         }
-        if (getSpeedupLevel(O) >= 2) {
+        {
+            LoopPassManager LPM;
+            invokeLateLoopOptimizationCallbacks(LPM, PB, O);
             // Fully unroll small constant-trip loops before IRCE splits them into
             // pre/main/post loops with unknown trip counts (#62798)
-            FPM.addPass(createFunctionToLoopPassAdaptor(LoopFullUnrollPass()));
+            if (getSpeedupLevel(O) >= 2)
+                LPM.addPass(LoopFullUnrollPass());
+            // The callbacks may not preserve MSSA: LoopIdiomVectorize, which LLVM adds on
+            // AArch64 and RISC-V, does not
+            if (!LPM.isEmpty())
+                FPM.addPass(createFunctionToLoopPassAdaptor(std::move(LPM), /*UseMemorySSA = */false));
+        }
+        if (getSpeedupLevel(O) >= 2) {
             // Forward stores into the loads LICM just hoisted (the sizes of an array
             // allocated before the loop), so IndVarSimplify sees the loop bound and a
             // bounds check as the same value; GVN only runs after it. MemorySSA is built
@@ -524,8 +632,10 @@ static void buildLoopOptimizerPipeline(FunctionPassManager &FPM, PassBuilder *PB
             }
             // Must come before IndVarSimplify, whose LFTR can turn the latch into an
             // equality test IRCE does not handle.
-            if (getSpeedupLevel(O) >= 2)
+            if (getSpeedupLevel(O) >= 2) {
+                FPM.addPass(HideLoopsFromIRCEPass());
                 FPM.addPass(IRCEWithCleanupPass());
+            }
             //We don't know if the loop end callbacks support MSSA
             FPM.addPass(createFunctionToLoopPassAdaptor(std::move(LPM), /*UseMemorySSA = */false));
         }
@@ -547,15 +657,16 @@ static void buildScalarOptimizerPipeline(FunctionPassManager &FPM, PassBuilder *
             FPM.addPass(InstCombinePass());
             FPM.addPass(CorrelatedValuePropagationPass());
             FPM.addPass(ADCEPass());
-            FPM.addPass(MemCpyOptPass());
+            FPM.addPass(MemCpyOptUnlessSetjmpPass());
             FPM.addPass(DSEPass());
+            FPM.addPass(HideLoopsFromIRCEPass());
             FPM.addPass(IRCEPass());
             FPM.addPass(JumpThreadingPass());
             FPM.addPass(ConstraintEliminationPass());
         } else if (getSpeedupLevel(O) >= 1) {
             JULIA_PASS(FPM.addPass(AllocOptPass()));
             FPM.addPass(SROAPass(SROAOptions::ModifyCFG));
-            FPM.addPass(MemCpyOptPass());
+            FPM.addPass(MemCpyOptUnlessSetjmpPass());
             FPM.addPass(SCCPPass());
             FPM.addPass(BDCEPass());
             FPM.addPass(InstCombinePass());
@@ -597,6 +708,7 @@ static void buildVectorPipeline(FunctionPassManager &FPM, PassBuilder *PB, Optim
         FPM.addPass(createFunctionToLoopPassAdaptor(std::move(LPM), /*UseMemorySSA=*/false));
         FPM.addPass(LoopDistributePass());
         FPM.addPass(InjectTLIMappings());
+        JULIA_PASS(FPM.addPass(UnifyLoopAddrspacesPass()));
         FPM.addPass(LoopVectorizePass());
         FPM.addPass(InferAlignmentPass());
         FPM.addPass(LoopLoadEliminationPass());

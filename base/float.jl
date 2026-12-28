@@ -521,6 +521,7 @@ function _to_float(number::U, ep) where {U<:Unsigned}
     return reinterpret(F, bits)
 end
 
+# caller has excluded `y == 0`, for which `urem_int` has undefined behavior
 function rem_internal(x::T, y::T) where {T<:IEEEFloat}
     @_terminates_locally_meta
     xuint = reinterpret(Unsigned, x)
@@ -588,6 +589,7 @@ function rem_internal(x::T, y::T) where {T<:IEEEFloat}
 end
 
 function rem(x::T, y::T) where {T<:IEEEFloat}
+    @_noub_meta # `rem_internal` is only reached with `y != 0`
     if isfinite(x) && !iszero(x) && isfinite(y) && !iszero(y)
         return copysign(rem_internal(abs(x), abs(y)), x)
     elseif isinf(x) || isnan(y) || iszero(y)  # y can still be Inf
@@ -1170,13 +1172,27 @@ function float(A::AbstractArray{T}) where T
     if !isconcretetype(T)
         error("`float` not defined on abstractly-typed arrays; please convert to a more specific type")
     end
-    convert(AbstractArray{typeof(float(zero(T)))}, A)
+    _convert_elements(float, A)
+end
+
+# `f.(A)` for `f` in `(float, complex)`, if `eltype(A)` is concrete. In contrast to a broadcast,
+# `convert` keeps the kind of array (e.g. `Hermitian`), and returns `A` if it has nothing to do.
+_convert_elements(f, A::AbstractArray{T}) where {T} = convert(AbstractArray{typeof(f(zero(T)))}, A)
+function _convert_elements(f, A::AbstractArray{T}) where {T<:AbstractArray}
+    # Most array types have no `zero(T)`, because they do not determine the size.
+    S = promote_op(f, T)
+    # If inference does not know the type of `f(::T)`, let the elements determine it.
+    isconcretetype(S) || return broadcast_preserving_zero_d(f, A)::AbstractArray
+    return convert(AbstractArray{S}, A)
 end
 
 float(r::StepRange) = float(r.start):float(r.step):float(last(r))
 float(r::UnitRange) = float(r.start):float(last(r))
-float(r::StepRangeLen{T}) where {T} =
-    StepRangeLen{typeof(float(T(r.ref)))}(float(r.ref), float(r.step), length(r), r.offset)
+function float(r::StepRangeLen{T}) where {T}
+    F = typeof(float(T(r.ref)))
+    step = oftype(float(r.step), unwrapped_step(F, r))
+    StepRangeLen{F}(float(wide_ref(r)), step, length(r), r.offset)
+end
 function float(r::LinRange)
     LinRange(float(r.start), float(r.stop), length(r))
 end

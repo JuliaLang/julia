@@ -1268,10 +1268,31 @@ on the element types of pointers.
 
 ## Thread-safety
 
-Some C libraries execute their callbacks from a different thread, and since Julia isn't thread-safe
-you'll need to take some extra precautions. In particular, you'll need to set up a two-layered
-system: the C callback should only *schedule* (via Julia's event loop) the execution of your "real"
-callback. To do this, create an [`AsyncCondition`](@ref Base.AsyncCondition) object and [`wait`](@ref) on it:
+Some C libraries execute their callbacks from a different thread. Function pointers created with
+[`@cfunction`](@ref) may be called from any thread, including those that were not started by Julia
+(where [`Threads.threadpool()`](@ref Threads.threadpool) returns `:foreign`). The callback can then
+run at the same time as other Julia code, even if Julia was started with a single thread, so you
+need to avoid [data races](@ref man-communication-and-data-races) between them.
+
+You'll also need to take some extra precautions if Julia calls a C function that waits for a
+callback on another thread, since the program can deadlock otherwise:
+
+* Call the C function with the `gc_safe=true` option of [`@ccall`](@ref). Otherwise, a callback that
+  triggers a garbage collection waits for that call to return.
+* Don't do I/O in the callback, such as `println`, if the C function is called from the main thread.
+  The main thread normally runs the event loop that I/O depends on, and can't do so while it is
+  blocked in C.
+
+!!! compat "Julia 1.9"
+    Calling a `@cfunction` from threads that were not started by Julia requires at least Julia 1.9.
+
+!!! compat "Julia 1.12"
+    The `gc_safe` option requires at least Julia 1.12.
+
+If the callback can't follow these rules, or should run in a task on one of Julia's own threads,
+you can set up a two-layered system: the C callback should only *schedule* (via Julia's event loop)
+the execution of your "real" callback. To do this, create an
+[`AsyncCondition`](@ref Base.AsyncCondition) object and [`wait`](@ref) on it:
 
 ```julia
 cond = Base.AsyncCondition()

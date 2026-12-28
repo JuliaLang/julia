@@ -170,6 +170,8 @@ A `while` loop parses as `(while condition body)`.
 
 A `for` loop parses as `(for (= var iter) body)`. If there is more than one iteration specification,
 they are parsed as a block: `(for (block (= v1 iter1) (= v2 iter2)) body)`.
+Lowering also accepts `(call in var iter)`, which is how `var in iter` parses on its own, in place of
+`(= var iter)`, both here and in a `generator`.
 
 `break` and `continue` are parsed as 0-argument expressions `(break)` and `(continue)`.
 
@@ -239,6 +241,13 @@ Macro hygiene is represented through the expression head pair `escape` and `hygi
 The result of a macro expansion is automatically wrapped in `(hygienic-scope block module [lno])`,
 to represent the result of the new scope. The user can insert `(escape block)` inside
 to interpolate code from the caller. The lno is the `__source__` argument of the macro, if included.
+
+If an argument of a `macrocall` is `(macroexpanded ex)`, then the macros in `ex` are expanded first, and
+the macro gets the result as this argument. Every macro name in `ex` is looked up in the module where it
+was written, even if the `macrocall` is itself the result of a macro. In contrast,
+`macroexpand(__module__, ex)` looks up all of them in the module of the outermost caller. This form is
+internal, and only macros that take `Expr` support it. `@view` and `@views` use it if there is a macro
+in their argument.
 
 
 ## Lowered form
@@ -497,8 +506,10 @@ These symbols appear in the `head` field of [`Expr`](@ref)s in lowered form.
 
   * `loopinfo`
 
-    Marks the end of the a loop. Contains metadata that is passed to `LowerSimdLoop` to either mark
-    the inner loop of `@simd` expression, or to propagate information to LLVM loop passes.
+    Annotates the innermost loop that contains it. The optimizer moves it to the backward jump of
+    that loop, and drops it together with that jump. Contains metadata that is passed to
+    `LowerSIMDLoopPass` to either mark the inner loop of `@simd` expression, or to propagate
+    information to LLVM loop passes.
 
   * `gc_preserve_begin`
 
@@ -602,6 +613,8 @@ These symbols appear in the `head` field of [`Expr`](@ref)s in lowered form.
         cause additional inference which may be undesirable and prevents the
         code from running during precompile.
         If `args[4]` is a method, the argument is considered skipped.
+        In optimized code, `true` also means that codegen can refer to the compiled code of
+        the closure, because there is an edge to it.
 
       * `args[5]` : method
 
@@ -713,7 +726,7 @@ for important details on how to modify these fields safely.
 
   * `rettype`/`rettype_const`
 
-    The inferred return type for the `specFunctionObject` field, which (in most cases) is
+    The inferred return type for the `specptr` field, which (in most cases) is
     also the computed return type for the function in general.
 
   * `inferred`
@@ -721,19 +734,23 @@ for important details on how to modify these fields safely.
     May contain a cache of the inferred source for this function,
     or it could be set to `nothing` to just indicate `rettype` is inferred.
 
-  * `fptr`
+  * `invoke`
 
-    The generic jlcall entry point.
+    The generic entry point, a pointer to a function with the signature
+    `jl_value_t *(*)(jl_value_t *f, jl_value_t *args[nargs], uint32_t nargs, jl_code_instance_t *codeinst)`.
+    Some significant values include:
 
-  * `jlcall_api`
+      * `NULL` - Not compiled yet
+      * `jl_fptr_args` - Calls `specptr`, which is a `JL_CALLABLE` `jl_value_t *(*)(jl_value_t *f, jl_value_t *args[nargs], uint32_t nargs)`
+      * `jl_fptr_const_return` - Constant (value stored in `rettype_const`)
+      * `jl_fptr_sparam` - Calls `specptr` with static parameters forwarded `jl_value_t *(*)(jl_value_t *f, jl_value_t *args[nargs], uint32_t nargs, jl_svec_t *sparams)`
+      * `jl_fptr_interpret_call` - Run in interpreter
 
-    The ABI to use when calling `fptr`. Some significant ones include:
+    Any other value is usually a wrapper generated for this `CodeInstance`, which unboxes the arguments and calls `specptr`.
 
-      * 0 - Not compiled yet
-      * 1 - `JL_CALLABLE` `jl_value_t *(*)(jl_value_t *f, jl_value_t *args[nargs], uint32_t nargs)`
-      * 2 - Constant (value stored in `rettype_const`)
-      * 3 - With Static-parameters forwarded `jl_value_t *(*)(jl_svec_t *sparams, jl_value_t *f, jl_value_t *args[nargs], uint32_t nargs)`
-      * 4 - Run in interpreter `jl_value_t *(*)(jl_method_instance_t *meth, jl_value_t *f, jl_value_t *args[nargs], uint32_t nargs)`
+  * `specptr`
+
+    The compiled code that `invoke` calls, if any. Its signature depends on `invoke`.
 
   * `min_world` / `max_world`
 
@@ -779,7 +796,7 @@ A (usually temporary) container for holding lowered (and possibly inferred) sour
     A `UInt8` array of slot properties, represented as bit flags:
 
       * 0x02 - assigned (only false if there are *no* assignment statements with this var on the left)
-      * 0x08 - used (if there is any read or write of the slot)
+      * 0x08 - used (if there is any read of the slot)
       * 0x10 - statically assigned once
 
   * `ssavaluetypes`

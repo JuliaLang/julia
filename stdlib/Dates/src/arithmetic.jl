@@ -82,8 +82,13 @@ end
 (-)(x::Date, y::Day)  = return Date(UTD(value(x) - value(y)))
 (+)(x::DateTime, y::Period) = return DateTime(UTM(value(x) + toms(y)))
 (-)(x::DateTime, y::Period) = return DateTime(UTM(value(x) - toms(y)))
-(+)(x::Time, y::TimePeriod) = return Time(Nanosecond(value(x) + tons(y)))
-(-)(x::Time, y::TimePeriod) = return Time(Nanosecond(value(x) - tons(y)))
+(+)(x::Time, y::TimePeriod) = return Time(Nanosecond(value(x) + tonsofday(y)))
+(-)(x::Time, y::TimePeriod) = return Time(Nanosecond(value(x) - tonsofday(y)))
+# The nanoseconds of `y` modulo one day, as whole days do not change a Time. The days are
+# removed before the conversion because tons(y) overflows for periods longer than ~292 years.
+tonsofday(y::FixedTimePeriod) = tons(mod(y, Day(1)))
+# A day need not be a whole number of a package's period
+tonsofday(y::TimePeriod) = mod(tons(y), NS_PER_DAY)
 # The period `y` as a count of P. Throws an InexactError if `y` has more precision than P.
 function timestamp_period_ticks(::Type{P}, y::Union{FixedPeriod,TimePeriod}) where {P}
     ticks, remainder = divrem(widen(value(y)) * timestamp_period_scale(typeof(y)), timestamp_scale(P))

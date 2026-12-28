@@ -44,6 +44,7 @@ function open_fake_pty()
 
         fds = ccall(:open, Cint, (Ptr{UInt8}, Cint, UInt32...),
             ccall(:ptsname, Ptr{UInt8}, (Cint,), fdm), O_RDWR | O_NOCTTY)
+        fds == -1 && error("Failed to open pts")
         pts = RawFD(fds)
 
         # pts = fdio(fds, true)

@@ -95,12 +95,15 @@ let
     @test warning_str == """
         WARNING: Method definition f() in module A at none:2 overwritten in module Main on the same line (check for duplicate calls to `include`).
         WARNING: Method definition f() in module Main at none:2 overwritten at none:3.
-        WARNING: Method definition g() in module Main at none:4 overwritten on the same line.
+        WARNING: Method definition (::Main.var"#g#outer##0")() in module Main at none:4 overwritten on the same line.
         """
     warning_str = read(`$exename --startup-file=no -e $script`, String)
     @test warning_str == """
-        WARNING: Method definition g() in module Main at none:4 overwritten on the same line.
+        WARNING: Method definition (::Main.var"#g#outer##0")() in module Main at none:4 overwritten on the same line.
         """
+    # the body function of a method with keyword arguments isn't an anonymous function
+    script = "$redir_err; for i in 1:2; global h(; k=i) = k; end"
+    @test read(`$exename --warn-overwrite=no --startup-file=no -e $script`, String) == ""
 end
 
 # Debugging tool: return the current state of the enable_finalizers counter.
@@ -329,6 +332,64 @@ let t = nothing
     @test x27164[] == 2
 end
 
+# `@sync` in a macro waits for tasks of the macro and of its caller (#28775)
+module SyncInMacro28775
+macro wait_all(ex)
+    quote
+        n = Ref(0)
+        @sync begin
+            @async n[] += 1
+            $(esc(ex))
+        end
+        n[]
+    end
+end
+macro wait_all_nested(ex)
+    :(@wait_all $(esc(ex)))
+end
+macro wait_all_experimental(ex)
+    :(Base.Experimental.@sync $(esc(ex)))
+end
+macro unescaped(ex)
+    :(identity($ex))
+end
+end
+
+@testset "`@sync` in a macro, $lowering lowering" for lowering in (:default, :flisp)
+    function eval28775(ex)
+        if lowering === :flisp
+            line = LineNumberNode(@__LINE__, Symbol(@__FILE__))
+            ex = Base.fl_lower(SyncInMacro28775, ex, Base.get_world_counter(), false, line)[1]
+        end
+        Core.eval(SyncInMacro28775, ex)
+    end
+    @test eval28775(:(@wait_all nothing)) == 1
+    @test eval28775(:(let y = Ref(0)
+        (@wait_all(@async (yield(); y[] += 1)), y[])
+    end)) == (1, 1)
+    @test eval28775(:(let y = Ref(0)
+        (@wait_all_nested(@async (yield(); y[] += 1)), y[])
+    end)) == (1, 1)
+    @test eval28775(:(let y = Ref(0)
+        @wait_all_experimental @async y[] += 1
+        y[]
+    end)) == 1
+    # each task belongs to the innermost `@sync`
+    @test eval28775(:(let y = Ref(0), inner = 0
+        @wait_all begin
+            @async y[] += 1
+            @wait_all_nested @async (yield(); y[] += 10)
+            inner = y[]
+            @async y[] += 100
+        end
+        (inner, y[])
+    end)) in ((10, 111), (11, 111))
+    # the `esc` cancels the scope of `@unescaped`, so there is no scope further out
+    @test eval28775(:(let y = 1
+        @sync @unescaped $(esc(:(y + 1)))
+    end)) == 2
+end
+
 # timing macros
 
 # test that they don't introduce global vars
@@ -503,6 +564,14 @@ begin
     @test compiles[2] <= compiles[1]
 end
 
+# issue #54845: looking up a return type that is already inferred is not compile time
+let types = Any[Int, Float64]
+    lookup() = for _ in 1:1000; Base.promote_op(+, types...); end
+    lookup()
+    # try again in case another task compiled something in the meantime
+    @test any(_ -> iszero((@timed lookup()).compile_time), 1:10)
+end
+
 macro capture_stdout(ex)
     quote
         mktemp() do fname, f
@@ -638,6 +707,11 @@ end
 @test summarysize(Vector{Union{Nothing,Missing}}(undef, 16)) < summarysize(Vector{Union{Nothing,Missing}}(undef, 32))
 @test summarysize(Vector{Nothing}(undef, 16)) == summarysize(Vector{Nothing}(undef, 32))
 @test summarysize(S32881()) == sizeof(Int)
+# issue #54023 - the length and the trailing NUL byte of a String are part of its size
+for s in ("", "hey", "1234567", "\0", "∀x")
+    @test summarysize(s) == sizeof(Int) + ncodeunits(s) + 1
+    @test summarysize(s; count=true) == 1
+end
 # issue #64767
 @test summarysize(Type{Int8}) == sizeof(Int)
 
@@ -668,8 +742,8 @@ struct Z53061
 end
 let z = Z53061[Z53061(S53061(rand(), (rand(),rand())), 0) for _ in 1:10^4]
     @test allequal(summarysize(z) for i in 1:10)
-    # broken on i868 linux. issue #54895
-    @test abs(summarysize(z) - 640000)/640000 <= 0.01 broken = Sys.WORD_SIZE == 32 && Sys.islinux()
+    # the sizes of these types depend on the platform (issue #54895)
+    @test summarysize(z) ≈ length(z) * (sizeof(Z53061) + sizeof(S53061)) rtol=0.01
 end
 
 # issue #57506
@@ -1117,6 +1191,18 @@ let foo() = begin
     @test foo() == 1
 end
 
+module IndexingMacros
+macro plus1(i)
+    return :($(esc(i)) + 1)
+end
+macro next_latest(a, i)
+    return :(@invokelatest $(esc(a))[@plus1($(esc(i)))])
+end
+macro last_latest(a)
+    return :(@invokelatest $(esc(a))[end])
+end
+end
+
 module atinvokelatest
 f(x) = 1
 g(x, y; z=0) = x * y + z
@@ -1194,6 +1280,45 @@ let call_test() = begin
         @invokelatest r[] = 42
         @test r[] == 42
     end
+
+    @testset "`begin` and `end` in `@invokelatest` indexing" begin
+        a = [10, 20, 30]
+        @test @invokelatest(a[begin]) == 10
+        @test @invokelatest(a[end - 1]) == 20
+        @test @invokelatest(a[identity(@something(nothing, end))]) == 30
+        @test @invokelatest((a::Vector{Int})[end::Int]) == 30
+        @invokelatest a[end] = 31
+        @test a == [10, 20, 31]
+
+        # they belong to the innermost indexing expression around them
+        outer = [1, 2, 3, 4]
+        b = [1, 3]
+        @test outer[@invokelatest b[end]] == 3
+        @test outer[@invokelatest identity(end)] == 4
+        @test outer[@invokelatest fill(end, 2)[1]] == 4
+        @test outer[@invokelatest fill(end, 2)[end]] == 4
+        @test @invokelatest(a[b[end]]) == 31
+        outer[(@invokelatest b[end] = end; 1)] = 5
+        @test b == [1, 4]
+        @test outer == [5, 2, 3, 4]
+
+        # several indices
+        A = reshape(1:24, 2, 3, 4)
+        I = (2, 3)
+        @test @invokelatest(A[end, begin, end]) == A[2, 1, 4]
+        @test @invokelatest(A[I..., end]) == A[2, 3, 4]
+
+        # the indexed object is evaluated once, before the value and the indices
+        log = Symbol[]
+        logged(name, x) = (push!(log, name); x)
+        @invokelatest logged(:a, a)[logged(:i, end)] = logged(:v, 32)
+        @test log == [:a, :v, :i]
+        @test a == [10, 20, 32]
+
+        # in the result of a macro that uses a macro of its own module
+        @test (IndexingMacros.@next_latest a 1) == 20
+        @test outer[IndexingMacros.@last_latest b] == 4
+    end
 end
 
 abstract type InvokeX end
@@ -1211,6 +1336,13 @@ struct InvokeXs2 <: InvokeXs
 end
 Base.getindex(xs::InvokeXs2, idx::Int) = xs.xs[idx]
 Base.setindex!(xs::InvokeXs2, @nospecialize(v::Any), idx::Int) = xs.xs[idx] = v
+Base.firstindex(::InvokeXs) = 1
+Base.lastindex(xs::InvokeXs2) = length(xs.xs)
+
+struct InvokeMatrix <: AbstractMatrix{Any} end
+Base.size(::InvokeMatrix) = (2, 3)
+Base.getindex(::InvokeMatrix, i::Integer, j::Integer) = (:Integer, i, j)
+Base.getindex(::InvokeMatrix, i::Int, j::Int) = (:Int, i, j)
 
 @testset "@invoke macro" begin
     # test against `invoke` doc example
@@ -1288,6 +1420,47 @@ Base.setindex!(xs::InvokeXs2, @nospecialize(v::Any), idx::Int) = xs.xs[idx] = v
         @invoke r[] = 42
         @test r[] == 42
     end
+
+    # `begin` and `end` in indexing expressions
+    let xs = InvokeXs2(Any[1, 2, 3]), outer = [10, 20, 30, 40]
+        @test @invoke((xs::InvokeXs2)[begin::Int]) == 1
+        @test @invoke(xs[end]) == 3
+        @test_throws "overload InvokeXs" @invoke (xs::InvokeXs)[end::Int]
+        @test_throws "overload InvokeXs" @invoke (xs::InvokeXs)[end::Int] = 4
+        @invoke (xs::InvokeXs2)[end::Int] = 4::Any
+        @test xs.xs == [1, 2, 4]
+        @test outer[@invoke xs[end]] == 40
+        @test outer[@invoke fill(end, 2)[1]] == 40
+    end
+    let A = InvokeMatrix(), I = (2,)
+        @test @invoke((A::InvokeMatrix)[end::Int, end::Int]) == (:Int, 2, 3)
+        @test @invoke((A::InvokeMatrix)[end::Integer, end::Integer]) == (:Integer, 2, 3)
+        # the types also have to stay in the signature if the indices are stored in variables
+        @test @invoke((A::InvokeMatrix)[1::Integer, end::Integer, ()...]) == (:Integer, 1, 3)
+        @test @invoke((A::InvokeMatrix)[I..., end]) == (:Int, 2, 3)
+    end
+end
+
+struct InvokeKwIndex
+    setindex_calls::Vector{Any}
+end
+Base.getindex(::InvokeKwIndex, i...; kws...) = (:Any, i, NamedTuple(kws))
+Base.getindex(::InvokeKwIndex, i::Int...; kws...) = (:Int, i, NamedTuple(kws))
+Base.setindex!(x::InvokeKwIndex, v, i...; kws...) = push!(x.setindex_calls, (:Any, v, i, NamedTuple(kws)))
+Base.setindex!(x::InvokeKwIndex, v::Int, i::Int...; kws...) = push!(x.setindex_calls, (:Int, v, i, NamedTuple(kws)))
+
+@testset "keyword arguments in `@invoke x[i, k=v]` and `@invokelatest x[i, k=v]`" begin
+    x = InvokeKwIndex(Any[])
+    @test @invoke(x[1, k=2]) === (:Int, (1,), (k=2,))
+    @test @invoke((x::InvokeKwIndex)[1::Any, k=2]) === (:Any, (1,), (k=2,))
+    @test @invoke(x[k=2]) === (:Int, (), (k=2,))
+    @test @invoke(x[(1, 2)..., k=3, l=4]) === (:Int, (1, 2), (k=3, l=4))
+    @test @invokelatest(x[1, k=2]) === (:Int, (1,), (k=2,))
+
+    @invoke x[1, k=2] = 3
+    @invoke (x::InvokeKwIndex)[1::Any, k=2] = 3::Any
+    @invokelatest x[1, k=2] = 3
+    @test x.setindex_calls == [(:Int, 3, (1,), (k=2,)), (:Any, 3, (1,), (k=2,)), (:Int, 3, (1,), (k=2,))]
 end
 
 # Endian tests
@@ -1556,6 +1729,21 @@ end
     @test 0.5 < high < 1
 end
 
+Sys.isunix() && @testset "Libc.systemsleep for more than 2^32 microseconds" begin
+    # The sleep must still be in progress when the alarm kills the process.
+    script = """
+        Libc.systemsleep(0) # compile it
+        try
+            ccall(:alarm, Cuint, (Cuint,), 1)
+            Libc.systemsleep(5000)
+        finally
+            ccall(:alarm, Cuint, (Cuint,), 0)
+        end
+        """
+    p = run(ignorestatus(`$(Base.julia_cmd()) --startup-file=no -e $script`))
+    @test p.termsignal == Base.SIGALRM
+end
+
 # Pointer 0-arg constructor
 @test Ptr{Cvoid}() == C_NULL
 
@@ -1634,6 +1822,13 @@ let script = """
     end
 end
 
+# `jl_prepend_cwd` must fit the cwd, a '/', the string and a NUL in its 1024-byte buffer (issue #65794)
+let prepend_cwd(str) = ccall(:jl_prepend_cwd, Any, (Any,), str)
+    longest = "a"^(1024 - ncodeunits(pwd()) - 2)
+    @test prepend_cwd(longest) == string(pwd(), '/', longest)
+    @test_throws ErrorException prepend_cwd(longest * "a")
+end
+
 # issue #41656
 run(`$(Base.julia_cmd()) -e 'isempty(x) = true'`)
 
@@ -1681,6 +1876,17 @@ end
 
     # test that `@allocations` counts the expected number of allocations (even on fastpaths)
     @test (@allocations allocs_inlined_fastpath(1000)) >= 1000
+
+    # issue #53694: the macros do not count allocations of their own in code that is compiled
+    # without inference, such as a top-level expression that also defines a method
+    @eval let
+        f() = 1
+        stats = @timed 1
+        @test stats.bytes == 0
+        @test Base.gc_alloc_count(stats.gcstats) == 0
+        @test (@allocations 1) == 0
+        @test (@allocated 1) == 0
+    end
 
     # test that all wrapped allocations are counted and constprop is not done
     @test (@allocated @noinline maybealloc59278(10, [])) > (@allocated maybealloc59278(10, 0)) > 0
@@ -1781,6 +1987,18 @@ let errs = IOBuffer()
     @test occursin("disable_new_worlds", String(take!(errs)))
 end
 
+# images are linked against the system's dynamic linker, whose name depends on the platform
+@testset "Base.Linking.DYNAMIC_LINKER" begin
+    for path in ("/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux.so.2", "/lib/ld-linux-aarch64.so.1",
+                 "/lib/ld-linux-armhf.so.3", "/lib/ld-linux-riscv64-lp64d.so.1", "/lib64/ld64.so.2",
+                 "/lib/ld-musl-x86_64.so.1", "/libexec/ld-elf.so.1")
+        @test occursin(Base.Linking.DYNAMIC_LINKER, path)
+    end
+    for path in ("/lib64/libc.so.6", "/usr/lib/libld64.so.2", "/opt/ld64.so.2/libfoo.so.1")
+        @test !occursin(Base.Linking.DYNAMIC_LINKER, path)
+    end
+end
+
 # every library the runtime loads from this installation must be declared
 @testset "Base.Linking.runtime_libraries" begin
     libs = Base.Linking.runtime_libraries()
@@ -1831,6 +2049,39 @@ end
     @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $script`) == ""
 end
 
+# issue #63545: the dynamic linker can be loaded through a symlink with another name
+if !Sys.iswindows() && !Sys.isapple()
+    @testset "Base.Linking._find_loaded with a symlink" begin
+        Libdl = Base.Libc.Libdl
+        mktempdir() do dir
+            file = joinpath(dir, "libreal-63545.so.1")
+            link = joinpath(dir, "alias.so")
+            cp(Libdl.dlpath("libccalltest"), file; follow_symlinks=true)
+            symlink(file, link)
+            Libdl.dlopen(link) do _
+                @test Base.Linking._find_loaded(r"/libreal-63545\.so\.\d+$") == link
+                @test Base.Linking._find_loaded_or_nothing(r"/libfake-63545\.so\.\d+$") === nothing
+            end
+        end
+    end
+end
+
+@testset "`@assume_effects` with a setting given as `Expr(:quote, :name)`" begin
+    total, nothrow = Meta.quot(:total), Meta.quot(:nothrow)
+    expand(ex) = macroexpand(@__MODULE__, ex)
+    # in a function body
+    @test expand(:(Base.@assume_effects $total)) == expand(:(Base.@assume_effects :total))
+    @test expand(:(Base.@assume_effects $total !$nothrow)) ==
+          expand(:(Base.@assume_effects :total !:nothrow))
+    # with a definition or a call
+    def = :(f() = 1)
+    @test expand(:(Base.@assume_effects $total !$nothrow $(copy(def)))) ==
+          expand(:(Base.@assume_effects :total !:nothrow $(copy(def))))
+    @test eval(:(Base.@assume_effects $total !$nothrow identity(1))) == 1
+    # any other quoted expression is not a setting
+    @test eval(:(Base.@assume_effects :total $(Meta.quot(:(!nothrow))))) == :(!nothrow)
+end
+
 @testset "`@constprop`, `@assume_effects` handling of an unknown setting" begin
     for x ∈ ("constprop", "assume_effects")
         try
@@ -1840,6 +2091,21 @@ end
             e::LoadError
             @test e.error isa ArgumentError
         end
+    end
+    # without an expression to annotate (issue #64893)
+    for (ex, setting) in (:(Base.@assume_effects :unknown) => ":unknown",
+                          :(Base.@assume_effects !:unknown) => "!:unknown",
+                          :(Base.@assume_effects :nothrow :unknown) => ":unknown")
+        @test_throws "`@assume_effects $setting` not supported" macroexpand(@__MODULE__, ex)
+    end
+end
+
+@testset "`@assume_effects` has a setting for each effect (issue #64893)" begin
+    for effect in fieldnames(Base.EffectsOverride)
+        effect === :consistent_overlay && continue # only for `@consistent_overlay`
+        override = Base.EffectsOverride(; effect => true)
+        ex = :(Base.@assume_effects $(QuoteNode(effect)))
+        @test macroexpand(@__MODULE__, ex) == Expr(:meta, Base.form_purity_expr(override))
     end
 end
 
@@ -2003,6 +2269,25 @@ if !Sys.iswindows() && !running_under_rr()
         finally
             process_running(p) && kill(p, Base.SIGKILL)
             wait(p)
+        end
+    end
+
+    # The signal thread must not need a lock of the dynamic loader that the main thread holds
+    Sys.islinux() && @testset "SIGTERM during dlopen" begin
+        script = raw"""
+            # `dlopen` of a named pipe holds the locks until `cat` ends
+            fifo = Libc.mkfifo(joinpath(ARGS[1], "fifo"))
+            p = open(`sh -c "exec >$fifo; kill $(getpid()); cat"`, "w")
+            ccall(:dlopen, Ptr{Cvoid}, (Cstring, Cint), fifo, 1)
+            """
+        mktempdir() do dir
+            # -t1,0, since the exit may wait for another thread that needs the same locks
+            cmd = `$(interrupt_test_exe()) --startup-file=no -t1,0 -e $script $dir`
+            p = run(cmd, devnull, devnull, devnull; wait=false)
+            timedwait(() -> process_exited(p), 60)
+            kill(p, Base.SIGKILL)
+            wait(p)
+            @test p.termsignal == Base.SIGTERM
         end
     end
 end

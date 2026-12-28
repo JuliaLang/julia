@@ -176,12 +176,12 @@ static void jl_promote_method_roots(jl_codegen_output_t &out, jl_method_instance
                 size_t j, len = jl_array_dim0(m->roots);
                 for (j = 0; j < len; j++) {
                     jl_value_t *mval = jl_array_ptr_ref(m->roots, j);
-                    if (jl_egal(mval, val)) {
+                    if (jl_interchangeable(mval, val)) {
                         return mval;
                     }
                 }
             }
-            return jl_as_global_root(val, 1);
+            return jl_literal_as_global_root(val);
         };
         jl_value_t *mval = get_global_root();
         if (mval != val) {
@@ -291,6 +291,7 @@ jl_emitted_output_t jl_codegen_output_t::finish(std::unique_ptr<LLVMContext> ctx
                               funcs.invoke ? intern(funcs.invoke->getName()) : nullptr,
                               funcs.specptr ? intern(funcs.specptr->getName()) : nullptr};
     }
+    info->ci_debuginfo = std::move(ci_debuginfo);
     for (auto &[call, target] : call_targets)
         info->call_targets[call] = intern(target.decl->getName());
     for (auto [val, gv] : global_targets) {
@@ -485,9 +486,6 @@ static void emit_deferred_trampolines(jl_codegen_output_t &out) JL_CANSAFEPOINT
             continue;
         if (ci->owner != jl_nothing || jl_atomic_load_relaxed(&ci->invoke) != NULL)
             continue;
-        jl_method_instance_t *mi = jl_get_ci_mi(ci);
-        if (jl_is_method(mi->def.value) && mi->def.method->is_for_opaque_closure)
-            continue;
         calls.push_back({ci, static_cast<jl_invoke_api_t>(api)});
     }
     // In the order codegen named the calls, not that of call_targets, which depends on where
@@ -548,6 +546,16 @@ jl_emit_codeinsts_to_jit_impl(jl_code_instance_t **codeinsts, jl_code_info_t **s
             return;
         }
 
+        // If the source of `codeinst` was discarded, `src` is from inferring it again (see
+        // add_codeinsts_to_jit!) and may be optimized differently, for example with other
+        // calls inlined. The debuginfo of `codeinst` still describes the discarded source, so
+        // keep that of `src`, for backtraces to look up the statements of this code in.
+        if (src && src->debuginfo) {
+            jl_debuginfo_t *debuginfo = jl_atomic_load_relaxed(&codeinst->debuginfo);
+            if (!debuginfo || !jl_egal((jl_value_t*)debuginfo, (jl_value_t*)src->debuginfo))
+                out.ci_debuginfo[codeinst] = (jl_debuginfo_t*)jl_as_global_root((jl_value_t*)src->debuginfo, 1);
+        }
+
         // contains safepoints
         jl_promote_method_roots(out, mi);
         emit_always_inline(out, jl_get_method_ir); // contains safepoints
@@ -569,6 +577,7 @@ jl_emit_codeinsts_to_jit_impl(jl_code_instance_t **codeinsts, jl_code_info_t **s
         return;
 
     emit_llvmcall_modules(out);
+    jl_ExecutionEngine->markMissingSymbols(*mod, out.llvmcall_externs); // may safepoint
 
     auto &ES = jl_ExecutionEngine->getExecutionSession();
     jl_emitted_output_t emitted =
@@ -1148,7 +1157,11 @@ public:
             // statistics from inside the optimizer, so a warm cache hit would
             // keep it from ever firing. Bypass the object cache while the
             // hook is installed.
-            if (*JIT.get_dump_llvm_opt_stream())
+            // Do the same if there are options in JULIA_LLVM_ARGS, which are
+            // not part of the cache key. Adding them would not be enough: many
+            // print something while LLVM runs, and with -opt-bisect-limit the
+            // code also depends on what was compiled before it.
+            if (*JIT.get_dump_llvm_opt_stream() || jl_has_llvm_args)
                 Obj = Compile();
             else
                 Obj = JIT.OCache.get(*Out.module, Compile);
@@ -1256,6 +1269,7 @@ static Function *emitDeferredStub(jl_codegen_output_t &out, Function *F, jl_code
     LLVMContext &Ctx = M.getContext();
     Function *Stub = Function::Create(F->getFunctionType(), GlobalValue::ExternalLinkage, "", M);
     Stub->copyAttributesFrom(F);
+    Stub->removeFnAttr("julia.ipo_reset_safe"); // F drops the region itself, CI's code can run in it
     markSlowPath(F);
     F->setLinkage(GlobalValue::InternalLinkage);
     F->setName(Twine("deferred"));
@@ -1721,6 +1735,11 @@ namespace {
             PM->run(M);
             Out = std::move(ObjBuffer);
             ObjBuffer.clear();
+            // This includes errors from optimizing the module.
+            if (hasLLVMErrors(M.getContext()))
+                return make_error<StringError>("LLVM reported errors for module '" +
+                                                   M.getModuleIdentifier() + "'",
+                                               inconvertibleErrorCode());
             return Error::success();
         }
     };
@@ -2106,16 +2125,24 @@ JuliaOJIT::JuliaOJIT()
     libhandles.insert(jl_crtdll_handle);
     libhandles.insert(jl_winsock_handle);
 #endif
+    // LLVM has one list of permanent libraries per process. Another user of our libLLVM, such as
+    // the runtime of a library built with `juliac --privatize`, may have added the program or a
+    // system library already. addPermanentLibrary reports that as an error, but the library it
+    // returns is valid. Only libjulia-internal must be new, since initializing codegen twice in
+    // one runtime is not supported.
+    auto addLibrary = [](void *h) {
+        std::string ErrorStr;
+        sys::DynamicLibrary dylib = sys::DynamicLibrary::addPermanentLibrary(h, &ErrorStr);
+        if (!ErrorStr.empty() && h == jl_libjulia_internal_handle)
+            report_fatal_error(llvm::Twine("FATAL: unable to dlopen libjulia-internal\n") + ErrorStr);
+        return dylib;
+    };
     for (void *h : libhandles) {
         if (h == nullptr)
             continue;
-        std::string ErrorStr;
-        sys::DynamicLibrary dylib = sys::DynamicLibrary::addPermanentLibrary(h, &ErrorStr);
-        if (!ErrorStr.empty())
-            report_fatal_error(llvm::Twine("FATAL: unable to dlopen libjulia dependency\n") + ErrorStr);
         GlobalJD.addGenerator(
             std::make_unique<orc::DynamicLibrarySearchGenerator>(
-            dylib,
+            addLibrary(h),
             DL.getGlobalPrefix()));
     }
 
@@ -2128,13 +2155,9 @@ JuliaOJIT::JuliaOJIT()
     if (libatomic) {
         static void *atomic_hdl = jl_load_dynamic_library(libatomic, JL_RTLD_LOCAL, 0);
         if (atomic_hdl != NULL) {
-            std::string ErrorStr;
-            sys::DynamicLibrary dylib = sys::DynamicLibrary::addPermanentLibrary(atomic_hdl, &ErrorStr);
-            if (!ErrorStr.empty())
-                report_fatal_error(llvm::Twine("FATAL: unable to dlopen libjulia dependency\n") + ErrorStr);
             GlobalJD.addGenerator(
               std::make_unique<orc::DynamicLibrarySearchGenerator>(
-                  dylib,
+                  addLibrary(atomic_hdl),
                   DL.getGlobalPrefix(),
                   [&](const orc::SymbolStringPtr &S) {
                         const char *const atomic_prefix = "__atomic_";
@@ -2310,6 +2333,38 @@ void JuliaOJIT::addOutput(jl_emitted_output_t O)
         JLMaterializationUnit::Create(*this, ObjectLayer, std::move(O)));
     ExitOnError check{"Failed to add objectfile to JIT!"};
     check(JD.define(MU, JD.getDefaultResourceTracker()));
+}
+
+void JuliaOJIT::markMissingSymbols(Module &M, const std::set<std::string> &Names)
+{
+    SmallVector<std::pair<StringRef, orc::SymbolStringPtr>, 0> Externs;
+    orc::SymbolLookupSet Symbols;
+    for (auto &Name : Names) {
+        auto *GV = M.getNamedValue(Name);
+        // An extern_weak symbol is null if it does not exist, and the JIT cannot link external
+        // thread-local symbols at all.
+        if (!GV || !GV->isDeclaration() || GV->hasExternalWeakLinkage() || GV->isThreadLocal())
+            continue;
+        auto Sym = mangle(Name);
+        Symbols.add(Sym, orc::SymbolLookupFlags::WeaklyReferencedSymbol);
+        Externs.push_back({Name, std::move(Sym)});
+    }
+    if (Externs.empty())
+        return;
+    // Search what modules in JD are linked with
+    auto SearchOrder = JD.withLinkOrderDo(
+        [](const orc::JITDylibSearchOrder &O) JL_NOTSAFEPOINT { return O; });
+    auto Found = cantFail(::safelookupFlags(ES, SearchOrder, std::move(Symbols)));
+    for (auto &[Name, Sym] : Externs) {
+        if (Found.count(Sym))
+            continue;
+        M.getOrInsertNamedMetadata("julia.missing_symbols")
+            ->addOperand(MDNode::get(M.getContext(), MDString::get(M.getContext(), Name)));
+        // Else LLVM would assume that a variable can be loaded from, and could move loads of it,
+        // and so the lookups, out of branches that are not taken.
+        if (auto *GV = M.getNamedGlobal(Name))
+            GV->setLinkage(GlobalValue::ExternalWeakLinkage);
+    }
 }
 
 orc::JITDylib& JuliaOJIT::createJITDylib(StringRef NamePrefix)
@@ -2504,8 +2559,11 @@ void JuliaOJIT::linkDeferredStubs(jl_code_instance_t *CI)
             continue;
         auto &Stubs = It->second;
         for (size_t i = 0; i < Stubs.size();) {
-            if (Stubs[i].second == API) {
-                Stubs[i].first->store(SpecPtr, std::memory_order_release);
+            // `Invoke` takes boxed arguments also if the code is specialized. An opaque closure
+            // is created with a pointer for each API.
+            if (Stubs[i].second == API || Stubs[i].second == JL_INVOKE_ARGS) {
+                Stubs[i].first->store(Stubs[i].second == API ? SpecPtr : (void *)Invoke,
+                                      std::memory_order_release);
                 Stubs[i] = Stubs.back();
                 Stubs.pop_back();
             }
@@ -2853,9 +2911,9 @@ orc::SymbolStringPtr JuliaOJIT::linkCallTarget(orc::MaterializationResponsibilit
     // We also generate a tojlinvoke to handle args1 -> specsig.
     CISymbolPtr Trampoline;
     if (!Sym || Sym->invoke_api != API) {
-        jl_method_instance_t *MI = jl_get_ci_mi(CI);
+        // An opaque closure that returns a constant never gets any code to point at.
         bool Deferred = !Sym && CI->owner == jl_nothing &&
-            !(jl_is_method(MI->def.value) && MI->def.method->is_for_opaque_closure);
+            jl_atomic_load_relaxed(&CI->invoke) != jl_fptr_const_return_addr;
         auto TSym = ES.intern(Names("tojlinvoke#", name_from_method_instance(jl_get_ci_mi(CI)), "#"));
         Trampoline.specptr = mangle(*TSym);
         Trampoline.invoke_api = API;
@@ -2939,6 +2997,7 @@ void JuliaOJIT::optimizeModule(Module &M)
     if (!OCache.isEnabled())
         optimizeDLSyms(M);
     (*Optimizers)(M);
+    emit_missing_symbol_lookups(M);
     if (!OCache.isEnabled())
         (*JITPointers)(M);
     // Windows needs some inline asm to help

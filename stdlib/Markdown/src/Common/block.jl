@@ -21,7 +21,9 @@ function paragraph(stream::IO, md::MD)
             char == '\r' && !eof(stream) && peek(stream, Char) == '\n' && read(stream, Char)
             if prev_char == '\\'
                 write(buffer, '\n')
-            elseif blankline(stream) || _parse(stream, md, breaking = true)
+                eof(stream) && addlazyline!(stream, md)
+            elseif eof(stream) ? !addlazyline!(stream, md) :
+                    blankline(stream) || _parse(stream, md, breaking = true)
                 break
             else
                 write(buffer, '\n')
@@ -67,7 +69,7 @@ function hashheader(stream::IO, md::MD)
 
         if c != '\n' # Non-empty header
             h = strip(readline(stream))
-            h = (match(r"(.*?)( +#+)?$", h)::AbstractMatch).captures[1]
+            h = replace(h, r" +#+$" => "") # remove the closing sequence
             buffer = IOBuffer()
             print(buffer, h)
             push!(md.content, Header(parseinline(seek(buffer, 0), md), level))
@@ -130,7 +132,10 @@ end
 @breaking true ->
 function fencedcode(stream::IO, block::MD)
     withstream(stream) do
-        startswith(stream, "~~~", padding = true) || startswith(stream, "```", padding = true) || return false
+        start = position(stream)
+        eatindent(stream) || return false
+        indent = position(stream) - start
+        startswith(stream, "~~~") || startswith(stream, "```") || return false
         skip(stream, -1)
         ch = read(stream, Char)
         trailing = strip(readline(stream))
@@ -153,23 +158,37 @@ function fencedcode(stream::IO, block::MD)
 
         buffer = IOBuffer()
         while !eof(stream)
-            line_start = position(stream)
-            if startswith(stream, string(ch) ^ n)
-                if !startswith(stream, string(ch))
-                    if flavor == "math"
-                        push!(block, LaTeX(takestring!(buffer) |> chomp))
-                    else
-                        push!(block, Code(flavor, takestring!(buffer) |> chomp))
-                    end
-                    return true
+            if closingfence(stream, ch, n)
+                if flavor == "math"
+                    push!(block, LaTeX(takestring!(buffer) |> chomp))
                 else
-                    seek(stream, line_start)
+                    push!(block, Code(flavor, takestring!(buffer) |> chomp))
                 end
+                return true
+            end
+            # the indentation of the opening fence is not part of the code
+            for _ in 1:indent
+                startswith(stream, ' ') || break
             end
             write(buffer, readline(stream))
             write(buffer, '\n')
         end
         return false
+    end
+end
+
+"""
+Consume the closing fence of a code block that was opened with `n` characters `ch`. It may be
+indented like any other block, but then has to be alone on its line, since an indented fence
+with a language is more likely to be a part of the code.
+"""
+function closingfence(stream::IO, ch::Char, n::Int)
+    withstream(stream) do
+        start = position(stream)
+        eatindent(stream) || return false
+        indented = position(stream) > start
+        startswith(stream, ch^n) && !startswith(stream, ch) || return false
+        return !indented || blankline(stream)
     end
 end
 
@@ -182,6 +201,7 @@ mutable struct Footnote <: MarkdownElement
     text
 end
 
+@breaking true ->
 function footnote(stream::IO, block::MD)
     withstream(stream) do
         regex = r"^\[\^(\w+)\]:"
@@ -201,7 +221,7 @@ function footnote(stream::IO, block::MD)
                     break
                 end
             end
-            content = parse(seekstart(buffer)).content
+            content = parse(seekstart(buffer), flavor = config(block)).content
             push!(block, Footnote(ref, content))
             return true
         end
@@ -218,22 +238,35 @@ end
 
 BlockQuote() = BlockQuote([])
 
-# TODO: Laziness
+mutable struct QuoteContainer{T<:IO} <: Container
+    const stream::T
+    const block::MD
+    blank::Bool
+end
+
 @breaking true ->
 function blockquote(stream::IO, block::MD)
-    withstream(stream) do
-        buffer = IOBuffer()
-        empty = true
-        while eatindent(stream) && startswith(stream, '>')
-            startswith(stream, " ")
-            write(buffer, readline(stream, keep=true))
-            empty = false
-        end
-        empty && return false
+    eatquotemarker(stream) || return false
+    quoted = BlockQuote()
+    push!(block, quoted)
+    quoted.content = parsecontent(QuoteContainer(stream, block, false), config(block))
+    return true
+end
 
-        md = takestring!(buffer)
-        push!(block, BlockQuote(parse(md, flavor = config(block)).content))
+function eatquotemarker(stream::IO)
+    withstream(stream) do
+        eatindent(stream) && startswith(stream, '>') || return false
+        startswith(stream, ' ')
         return true
+    end
+end
+
+function addlines!(content::IO, container::QuoteContainer)
+    container.blank = false
+    while eatquotemarker(container.stream)
+        line = readline(container.stream, keep=true)
+        container.blank = all(in(whitespace), chomp(line))
+        write(content, line)
     end
 end
 
@@ -312,15 +345,39 @@ List(xs...) = List(vcat(xs...))
 
 isordered(list::List) = list.ordered >= 0
 
-const BULLETS = r"^ {0,3}(\*|\+|-)( |$)"
-const NUM_OR_BULLETS = r"^ {0,3}(\*|\+|-|([0-9]{1,9})(\.|\)))( |$)"
+const BULLETS = r"^ {0,3}(\*|\+|-)([ \t]|$)"
+const NUM_OR_BULLETS = r"^ {0,3}(\*|\+|-|([0-9]{1,9})(\.|\)))([ \t]|$)"
+
+mutable struct ItemContainer{T<:IO} <: Container
+    const stream::T
+    const block::MD
+    const list::List
+    indent::Int
+    blank::Bool
+end
+
+function addlines!(content::IO, item::ItemContainer)
+    stream, list = item.stream, item.list
+    item.blank = false
+    while !eof(stream)
+        if blankline(stream)
+            println(content)
+            item.blank = true
+        elseif (line = readindented(stream, item.indent)) !== nothing
+            list.loose |= item.blank
+            item.blank = false
+            write(content, line)
+        else
+            break
+        end
+    end
+end
 
 @breaking true ->
 function list(stream::IO, block::MD)
     withstream(stream) do
         m = matchstart(stream, NUM_OR_BULLETS; eat = false)
         isnothing(m) && return false
-        indent = length(m.match)
         # Calculate the starting number and regex to use for bullet matching.
         initial, regex =
             if m.captures[3] === nothing
@@ -328,10 +385,10 @@ function list(stream::IO, block::MD)
                 -1, BULLETS
             elseif m.captures[3] == "."
                 # An ordered list with `1. ` style numbering.
-                Base.parse(Int, something(m.captures[2])), r"^ {0,3}([0-9]{1,9})\.( |$)"
+                Base.parse(Int, something(m.captures[2])), r"^ {0,3}([0-9]{1,9})\.([ \t]|$)"
             elseif m.captures[3] == ")"
                 # An ordered list with `1) ` style numbering.
-                Base.parse(Int, something(m.captures[2])), r"^ {0,3}([0-9]{1,9})\)( |$)"
+                Base.parse(Int, something(m.captures[2])), r"^ {0,3}([0-9]{1,9})\)([ \t]|$)"
             else
                 # Failed to match any list marker. This branch shouldn't actually be needed
                 # since the `NUM_OR_BULLETS` regex should cover this, but we include it
@@ -341,42 +398,28 @@ function list(stream::IO, block::MD)
 
         # Initialise the empty list object: either ordered or unordered.
         list = List(initial)
-
-        buffer = IOBuffer() # For capturing nested text for recursive parsing.
-        blank = false
-        count = 0           # Count of list items. Used to check if we need to push remaining
-                            # content in `buffer` after leaving the `while` loop.
-        while !eof(stream)
-            if blankline(stream)
-                println(buffer)
-                blank = true
-            elseif startswith(stream, " "^indent)
-                list.loose |= blank
-                # Indented text that is part of the current list item.
-                print(buffer, readline(stream, keep=true))
-            else
-                matched = matchstart(stream, regex; eat = false)
-                if matched === nothing || (initial < 0 && matched.captures[1] != m.captures[1])
-                    # Unindented text, or a different bullet character, meaning we have
-                    # left the current list.
-                    pushitem!(list, buffer)
-                    break
-                end
-                skip(stream, ncodeunits(matched.match)) # list markers are ASCII-only
-                list.loose |= blank
-
-                # Start of a new list item.
-                count += 1
-                count > 1 && pushitem!(list, buffer)
-                print(buffer, readline(stream, keep=true))
-            end
-        end
-        count == length(list.items) || pushitem!(list, buffer)
         push!(block, list)
+
+        item = ItemContainer(stream, block, list, 0, false)
+        while block[end] === list # Else a block that ends the list has been parsed as well.
+            matched = matchstart(stream, regex; eat = false)
+            if matched === nothing || (initial < 0 && matched.captures[1] != m.captures[1])
+                # Unindented text, or a different bullet character, meaning we have
+                # left the current list.
+                break
+            end
+            marker = rstrip(matched.match)
+            skip(stream, ncodeunits(marker)) # list markers are ASCII-only
+            list.loose |= item.blank
+            # The text starts one space after the marker, also if it starts in the next line.
+            item.indent = ncodeunits(marker) + 1
+            line = readindented(stream, 1; column = ncodeunits(marker))
+            # There may be nothing after the marker of an empty item.
+            push!(list.items, parsecontent(item, config(block), line === nothing ? readline(stream, keep=true) : line))
+        end
         return true
     end
 end
-pushitem!(list, buffer) = push!(list.items, parse(takestring!(buffer)).content)
 
 # ––––––––––––––
 # HorizontalRule

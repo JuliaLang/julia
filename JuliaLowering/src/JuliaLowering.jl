@@ -14,11 +14,12 @@ else
 end
 
 using Base: ScopeLayer, SyntaxContext, SourceCode, SourceRef, Syntax, MacroContext,
-    SourceAttrType, head, flattened_provenance, sourceref, unexpanded_sourceref,
+    SourceAttrType, head, flattened_provenance, sourceref,
     mapchildren, provenance, DEBUG_LOWERING,
     is_base_layer, base_layer, escape_layer, remove_scope, fill_context,
     trim_provenance, prov_end,
     syntax_module, edition, adopt_scope, assert_syntax, @mknode, macro_prov,
+    macro_prov_end,
     isa_lowering_ast_node, filename, source_line, first_linenode,
     syntax_to_expr, expr_to_syntax
 

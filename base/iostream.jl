@@ -46,6 +46,31 @@ macro _lock_ios(s, expr)
     end
 end
 
+# The error that stopped the last read, or 0. Getting it also clears it, so that the next read
+# tries again.
+_readerror_nolock(s::IOStream) = ccall(:ios_readerror, Cint, (Ptr{Cvoid},), s.ios)
+@noinline function throw_readerror(s::IOStream, err::Cint)
+    isreadable(s) || _throw_not_readable(s)
+    systemerror("reading from $(s.name)", err)
+end
+
+# `@_lock_ios` for C functions that read. They treat an error like the end of the file, so if
+# the result can mean the end (`atend(val)`), look for an error, and throw it once the lock
+# is released.
+macro _lock_ios_read(s, expr, atend=:(Returns(true)))
+    s = esc(s)
+    quote
+        err = Cint(0)
+        val = @_lock_ios $s begin
+            val = $(esc(expr))
+            $(esc(atend))(val) && (err = _readerror_nolock($s))
+            val
+        end
+        err == 0 || throw_readerror($s, err)
+        val
+    end
+end
+
 """
     fd(x)::RawFD
 
@@ -80,8 +105,8 @@ stat(s::IOStream) = stat(fd(s))
 
 Check if the stream is not yet closed.
 
-A closed `IOStream` may still have data to read in its buffer,
-use [`eof`](@ref) to check for the ability to read data.
+Closing an `IOStream` discards the data in its buffer, so a closed one can't be read.
+Use [`eof`](@ref) to check for the ability to read data.
 
 Use the `FileWatching` package to be notified when a file might be writable or readable.
 """
@@ -104,6 +129,16 @@ end
 iswritable(s::IOStream) = isopen(s) && ccall(:ios_get_writable, Cint, (Ptr{Cvoid},), s.ios)!=0
 
 isreadable(s::IOStream) = isopen(s) && ccall(:ios_get_readable, Cint, (Ptr{Cvoid},), s.ios)!=0
+
+@noinline _throw_not_readable(::IOStream) =
+    throw(ArgumentError("read failed, IOStream is not readable"))
+
+# For reads that throw if they don't get all the bytes they need. Checking `isreadable` only
+# then keeps it out of loops that read single bytes.
+@noinline function _throw_short_read(s::IOStream)
+    isreadable(s) || _throw_not_readable(s)
+    throw(EOFError())
+end
 
 """
     truncate(file, n)
@@ -264,7 +299,7 @@ function eof(s::IOStream; cancel::CancelTokenArg=DEFAULT_CANCEL)
     # entry check only: IOStream reads block in C and are not
     # interruptible (likewise for every `check_cancel_arg` below)
     check_cancel_arg(cancel)
-    @_lock_ios s _eof_nolock(s)
+    @_lock_ios_read(s, _eof_nolock(s), identity)
 end
 
 ## constructing and opening streams ##
@@ -300,7 +335,7 @@ Open a file in a mode specified by five boolean keyword arguments:
 | `append`   | seek to end            | `false`                                 |
 
 The default when no keywords are passed is to open files for reading only.
-Returns a stream for accessing the opened file.
+Return a stream for accessing the opened file.
 
 The stream is closed automatically when it is garbage collected, but since it is not known
 when that happens, call [`close`](@ref) explicitly (or use the `open(f::Function, filename)` form,
@@ -331,9 +366,12 @@ function open(fname::String; lock = true,
     if !lock
         s._dolock = false
     end
-    if ccall(:ios_file, Ptr{Cvoid},
-             (Ptr{UInt8}, Cstring, Cint, Cint, Cint, Cint),
-             s.ios, fname, flags.read, flags.write, flags.create, flags.truncate) == C_NULL
+    # GC-safe, since this may block for long: on a slow filesystem, or on a FIFO until its other
+    # end is opened too. It must not hold up garbage collection, and with it every other thread.
+    ret = @ccall gc_safe=true ios_file(s::Ptr{Cvoid}, fname::Cstring, flags.read::Cint,
+                                       flags.write::Cint, flags.create::Cint,
+                                       flags.truncate::Cint)::Ptr{Cvoid}
+    if ret == C_NULL
         systemerror("opening file $(repr(fname))")
     end
     if flags.append
@@ -430,11 +468,18 @@ bytesavailable(s::IOStream) = @_lock_ios s ccall(:jl_nb_available, Int32, (Ptr{C
 
 function readavailable(s::IOStream; cancel::CancelTokenArg=DEFAULT_CANCEL)
     check_cancel_arg(cancel)
+    isreadable(s) || _throw_not_readable(s)
     lock(s.lock)
     nb = ccall(:jl_nb_available, Int32, (Ptr{Cvoid},), s.ios)
     if nb == 0
-        ccall(:ios_fillbuf, Cssize_t, (Ptr{Cvoid},), s.ios)
+        # not `ios_fillbuf`, which reads nothing if the buffer is full but used up
+        ccall(:ios_readprep, Csize_t, (Ptr{Cvoid}, Csize_t), s.ios, 1)
         nb = ccall(:jl_nb_available, Int32, (Ptr{Cvoid},), s.ios)
+        err = _readerror_nolock(s)
+        if err != 0
+            unlock(s.lock)
+            throw_readerror(s, err)
+        end
     end
     a = Vector{UInt8}(undef, nb)
     nr = ccall(:ios_readall, Csize_t, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), s, a, nb)
@@ -447,10 +492,8 @@ function readavailable(s::IOStream; cancel::CancelTokenArg=DEFAULT_CANCEL)
 end
 
 function read(s::IOStream, ::Type{UInt8})
-    b = @_lock_ios s ccall(:ios_getc, Cint, (Ptr{Cvoid},), s.ios)
-    if b == -1
-        throw(EOFError())
-    end
+    b = @_lock_ios_read(s, ccall(:ios_getc, Cint, (Ptr{Cvoid},), s.ios), ==(-1))
+    b == -1 && _throw_short_read(s)
     return b % UInt8
 end
 
@@ -461,8 +504,10 @@ function read(s::IOStream, T::Union{Type{Int16},Type{UInt16},Type{Int32},Type{UI
     _lock = s.lock
     l && lock(_lock)
     if ccall(:jl_ios_buffer_n, Cint, (Ptr{Cvoid}, Csize_t), s.ios, n) != 0
+        err = _readerror_nolock(s)
         l && unlock(_lock)
-        throw(EOFError())
+        err == 0 || throw_readerror(s, err)
+        _throw_short_read(s)
     end
     x = ccall(:jl_ios_get_nbyte_int, UInt64, (Ptr{Cvoid}, Csize_t), s.ios, n) % T
     l && unlock(_lock)
@@ -475,10 +520,8 @@ read(s::IOStream, ::Type{Float64}) = reinterpret(Float64, read(s, Int64))
 end
 
 function unsafe_read(s::IOStream, p::Ptr{UInt8}, nb::UInt)
-    nr = @_lock_ios s ccall(:ios_readall, Csize_t, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), s, p, nb)
-    if nr != nb
-        throw(EOFError())
-    end
+    nr = @_lock_ios_read(s, ccall(:ios_readall, Csize_t, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), s, p, nb), !=(nb))
+    nr == nb || _throw_short_read(s)
     nothing
 end
 
@@ -489,32 +532,36 @@ take!(s::IOStream) =
 
 function readuntil(s::IOStream, delim::UInt8; keep::Bool=false, cancel::CancelTokenArg=DEFAULT_CANCEL)
     check_cancel_arg(cancel)
-    @_lock_ios s ccall(:jl_readuntil, Vector{UInt8}, (Ptr{Cvoid}, UInt8, UInt8, UInt8), s.ios, delim, 0, !keep)
+    isreadable(s) || _throw_not_readable(s)
+    @_lock_ios_read s ccall(:jl_readuntil, Vector{UInt8}, (Ptr{Cvoid}, UInt8, UInt8, UInt8), s.ios, delim, 0, !keep)
 end
 
 # like readuntil, above, but returns a String without requiring a copy
 function readuntil_string(s::IOStream, delim::UInt8, keep::Bool)
-    @_lock_ios s ccall(:jl_readuntil, Ref{String}, (Ptr{Cvoid}, UInt8, UInt8, UInt8), s.ios, delim, 1, !keep)
+    @_lock_ios_read s ccall(:jl_readuntil, Ref{String}, (Ptr{Cvoid}, UInt8, UInt8, UInt8), s.ios, delim, 1, !keep)
 end
 function readuntil(s::IOStream, delim::AbstractChar; keep::Bool=false, cancel::CancelTokenArg=DEFAULT_CANCEL)
     tok = check_cancel_arg(cancel)
+    isreadable(s) || _throw_not_readable(s)
     return isascii(delim) ? readuntil_string(s, delim % UInt8, keep) :
         takestring!(copyuntil(IOBuffer(sizehint=70), s, delim; keep, cancel=tok))
 end
 
 function readline(s::IOStream; keep::Bool=false, cancel::CancelTokenArg=DEFAULT_CANCEL)
     check_cancel_arg(cancel)
-    @_lock_ios s ccall(:jl_readuntil, Ref{String}, (Ptr{Cvoid}, UInt8, UInt8, UInt8), s.ios, '\n', 1, keep ? 0 : 2)
+    isreadable(s) || _throw_not_readable(s)
+    @_lock_ios_read s ccall(:jl_readuntil, Ref{String}, (Ptr{Cvoid}, UInt8, UInt8, UInt8), s.ios, '\n', 1, keep ? 0 : 2)
 end
 
 function copyuntil(out::IOBuffer, s::IOStream, delim::UInt8; keep::Bool=false, cancel::CancelTokenArg=DEFAULT_CANCEL)
     check_cancel_arg(cancel)
+    isreadable(s) || _throw_not_readable(s)
     ensureroom(out, 1) # make sure we can read at least 1 byte, for iszero(n) check below
     while true
         d = out.data
         len = length(d)
         ptr = (out.append ? out.size+1 : out.ptr)
-        GC.@preserve d @_lock_ios s n=
+        GC.@preserve d @_lock_ios_read s n=
             Int(ccall(:jl_readuntil_buf, Csize_t, (Ptr{Cvoid}, UInt8, Ptr{UInt8}, Csize_t),
                 s.ios, delim, pointer(d, ptr), (len - ptr + 1) % Csize_t))
         iszero(n) && break
@@ -534,7 +581,8 @@ end
 
 function copyuntil(out::IOStream, s::IOStream, delim::UInt8; keep::Bool=false, cancel::CancelTokenArg=DEFAULT_CANCEL)
     check_cancel_arg(cancel)
-    @_lock_ios out @_lock_ios s ccall(:ios_copyuntil, Csize_t,
+    isreadable(s) || _throw_not_readable(s)
+    @_lock_ios_read s @_lock_ios out ccall(:ios_copyuntil, Csize_t,
         (Ptr{Cvoid}, Ptr{Cvoid}, UInt8, Cint), out.ios, s.ios, delim, keep)
     return out
 end
@@ -542,6 +590,7 @@ end
 function readbytes_all!(s::IOStream, b::MutableDenseArrayType{UInt8}, nb::Integer)
     olb = lb = length(b)
     nr = 0
+    err = Cint(0)
     let l = s._dolock, slock = s.lock
         l && lock(slock)
         GC.@preserve b while nr < nb
@@ -554,16 +603,21 @@ function readbytes_all!(s::IOStream, b::MutableDenseArrayType{UInt8}, nb::Intege
                     rethrow()
                 end
             end
+            n = min(lb-nr, nb-nr)
             thisr = Int(ccall(:ios_readall, Csize_t, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t),
-                            s.ios, pointer(b, nr+1), min(lb-nr, nb-nr)))
+                            s.ios, pointer(b, nr+1), n))
             nr += thisr
-            (nr == nb || thisr == 0 || _eof_nolock(s)) && break
+            # `ios_readall` gives less than `n` only at the end. Do not look for the end again
+            # then: a terminal would wait for more input.
+            (nr == nb || thisr < n || _eof_nolock(s)) && break
         end
+        nr < nb && (err = _readerror_nolock(s))
         l && unlock(slock)
     end
     if lb > olb && lb > nr
         resize!(b, max(olb, nr)) # shrink to just contain input data if was resized
     end
+    err == 0 || throw_readerror(s, err)
     return nr
 end
 
@@ -572,15 +626,18 @@ function readbytes_some!(s::IOStream, b::MutableDenseArrayType{UInt8}, nb::Integ
     if nb > olb
         resize!(b, nb)
     end
-    local nr
+    local nr, err
     @_lock_ios s begin
     nr = GC.@preserve b Int(ccall(:ios_read, Csize_t, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t),
                                   s.ios, pointer(b), nb))
+    err = _readerror_nolock(s)
     end
     lb = length(b)
     if lb > olb && lb > nr
         resize!(b, max(olb, nr)) # shrink to just contain input data if was resized
     end
+    # If the buffer still had some data, return that; the next read runs into the error again.
+    err == 0 || nr > 0 || throw_readerror(s, err)
     return nr
 end
 
@@ -599,38 +656,47 @@ all stream types support the `all` option.
 function readbytes!(s::IOStream, b::MutableDenseArrayType{UInt8}, nb=length(b); all::Bool=true,
                     cancel::CancelTokenArg=DEFAULT_CANCEL)
     check_cancel_arg(cancel)
+    isreadable(s) || _throw_not_readable(s)
     return all ? readbytes_all!(s, b, nb) : readbytes_some!(s, b, nb)
 end
 
 function read(s::IOStream)
+    isreadable(s) || _throw_not_readable(s)
     # First we try to fill the buffer. If that gives us the whole file,
     # copy it out and return. Otherwise look at the file size and use it
     # to prealloate space. Determining the size requires extra syscalls,
     # which we want to avoid for small files.
-    @_lock_ios s begin
+    l, slock = s._dolock, s.lock
+    l && lock(slock)
+    try
         nb = ccall(:ios_fillbuf, Cssize_t, (Ptr{Cvoid},), s.ios)
-        if nb != -1
+        err = _readerror_nolock(s)
+        err == 0 || throw_readerror(s, err)
+        if nb == 0
+            b = StringVector(0)
+        elseif nb != -1
+            # This was all of a regular file. But a pipe, a terminal or a file in `/proc` can
+            # give less than requested before its end, so go on until there is no more data.
             b = StringVector(nb)
-            readbytes_all!(s, b, nb)
+            nr = readbytes_all!(s, b, typemax(Int))
+            resize!(b, nr)
         else
-            sz = try # filesize is just a hint, so ignore if it fails
-                filesize(s)
-            catch ex
-                ex isa IOError || rethrow()
-                Int64(-1)
-            end
+            # The size is just a hint. It is -1 for a pipe, and 0 for some other special files.
+            sz = ccall(:ios_filesize, Int64, (Ptr{Cvoid},), s.ios)
             if sz > 0
                 pos = position(s)
                 if pos > 0
                     sz -= pos
                 end
             end
-            b = StringVector(sz < 0 ? 1024 : sz)
-            nr = readbytes_all!(s, b, sz < 0 ? typemax(Int) : sz)
+            b = StringVector(sz <= 0 ? 1024 : sz)
+            nr = readbytes_all!(s, b, sz <= 0 ? typemax(Int) : sz)
             resize!(b, nr)
         end
+        return b
+    finally
+        l && unlock(slock)
     end
-    return b
 end
 
 """
@@ -656,9 +722,7 @@ end
 ## peek ##
 
 function peek(s::IOStream, ::Type{UInt8})
-    b = @_lock_ios s ccall(:ios_peekc, Cint, (Ptr{Cvoid},), s.ios)
-    if b == -1
-        throw(EOFError())
-    end
+    b = @_lock_ios_read(s, ccall(:ios_peekc, Cint, (Ptr{Cvoid},), s.ios), ==(-1))
+    b == -1 && _throw_short_read(s)
     return b % UInt8
 end

@@ -186,7 +186,7 @@ function most_general_argtypes(method::Union{Method,Nothing}, @nospecialize(spec
         elseif isconstType(atyp)
             atyp = Const(type_parameter(atyp))
         else
-            atyp = elim_free_typevars(rewrap_unionall(atyp, specTypes))
+            atyp = elim_free_typevars(rewrap_argtype(atyp, specTypes))
         end
         mi_argtypes[i] = atyp
         if wasva

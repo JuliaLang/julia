@@ -35,6 +35,7 @@
 #include "objcache.h"
 #include <stack>
 #include <queue>
+#include <set>
 #include <tuple>
 
 // As of LLVM 13, there are two runtime JIT linker implementations, the older
@@ -72,6 +73,8 @@ inline int jl_is_timing_passes = 0;
 inline int jl_is_timing_trace = 0;
 inline unsigned jl_timing_trace_granularity = 500;
 inline std::string jl_timing_trace_file;
+// Whether JULIA_LLVM_ARGS contained options when LLVM was initialized.
+inline int jl_has_llvm_args = 0;
 
 inline LLVMOrcThreadSafeContextRef wrap(const orc::ThreadSafeContext *P) JL_NOTSAFEPOINT;
 inline LLVMOrcThreadSafeModuleRef wrap(const orc::ThreadSafeModule *P) JL_NOTSAFEPOINT;
@@ -81,6 +84,14 @@ DEFINE_SIMPLE_CONVERSION_FUNCTIONS(orc::ThreadSafeModule, LLVMOrcThreadSafeModul
 void addTargetPasses(legacy::PassManagerBase *PM, const Triple &triple, TargetIRAnalysis analysis) JL_NOTSAFEPOINT;
 GlobalVariable *jl_emit_RTLD_DEFAULT_var(Module *M) JL_NOTSAFEPOINT;
 DataLayout jl_create_datalayout(TargetMachine &TM) JL_NOTSAFEPOINT;
+
+// Whether LLVM reported an error for any module in this context (see LLVMContext::diagnose).
+// LLVM prints the error and then continues, so whoever runs its passes has to check for this:
+// the code they emit is wrong, and must not be run or saved.
+static inline bool hasLLVMErrors(const LLVMContext &Ctx) JL_NOTSAFEPOINT
+{
+    return Ctx.getDiagHandlerPtr()->HasErrors;
+}
 
 // RAII scope for running in the architectural default fp environment.
 struct jl_fpctrl_default_scope {
@@ -363,6 +374,7 @@ private:
 
 struct jl_linker_info_t {
     DenseMap<jl_code_instance_t *, jl_codeinst_funcs_t<orc::SymbolStringPtr>> ci_funcs;
+    DenseMap<jl_code_instance_t *, jl_debuginfo_t *> ci_debuginfo;
     // Key on the enum's underlying integer type: LLVM's DenseMapInfo requires
     // sentinel keys outside the key's value range, which an unfixed C enum
     // (jl_invoke_api_t) cannot represent (see LLVM 22 DenseMapInfo<Enum>).
@@ -420,6 +432,9 @@ public:
     DenseMap<std::pair<jl_code_instance_t *, std::underlying_type_t<jl_invoke_api_t>>, jl_codegen_call_target_t>
         call_targets;
     DenseMap<jl_code_instance_t *, jl_llvm_functions_t> ci_funcs;
+    // The debuginfo of the source of the code in ci_funcs, where it is not the debuginfo of
+    // the CodeInstance. Must be globally rooted, for the JIT to keep it for backtraces.
+    DenseMap<jl_code_instance_t *, jl_debuginfo_t *> ci_debuginfo;
     SmallVector<std::pair<jl_code_instance_t *, GlobalVariable *>, 0> external_fns;
 
     SmallVector<cfunc_decl_t,0> cfuncs;
@@ -462,6 +477,8 @@ public:
         SmallVector<WeakTrackingVH, 0> globals;
     };
     SmallVector<jl_llvmcall_module_t, 0> llvmcall_modules;
+    // The external symbols that llvmcall code names, which may not exist.
+    std::set<std::string> llvmcall_externs;
 
     // inputs
     const DataLayout &DL;
@@ -513,6 +530,7 @@ jl_code_info_t *jl_get_method_ir(jl_code_instance_t *ci) JL_CANSAFEPOINT;
 void emit_always_inline(jl_codegen_output_t &out,
                         unique_function<jl_code_info_t *(jl_code_instance_t *)> get_src) JL_CANSAFEPOINT;
 void emit_llvmcall_modules(jl_codegen_output_t &out) JL_NOTSAFEPOINT;
+void emit_missing_symbol_lookups(Module &M) JL_NOTSAFEPOINT;
 
 enum CompilationPolicy {
     Default = 0,
@@ -804,6 +822,9 @@ public:
     void addGlobalMapping(StringRef Name, uint64_t Addr) JL_NOTSAFEPOINT;
     void addSharedGlobalMapping(StringRef Name, uint64_t Addr) JL_NOTSAFEPOINT;
     void addOutput(jl_emitted_output_t O) JL_NOTSAFEPOINT;
+    // Record in M's metadata which of the external symbols Names it cannot be linked with, for
+    // emit_missing_symbol_lookups. As part of M, this is also in the key of the object cache.
+    void markMissingSymbols(Module &M, const std::set<std::string> &Names) JL_CANSAFEPOINT;
 
     // Methods mainly for the C API
     Error addExternalModule(orc::JITDylib &JD, orc::ThreadSafeModule TSM, bool ShouldOptimize = false) JL_NOTSAFEPOINT;

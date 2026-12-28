@@ -317,6 +317,7 @@ function fetch(rmt::GitRemote, refspecs::Vector{<:AbstractString};
                msg::AbstractString="")
     ensure_initialized()
     msg = "libgit2.fetch: $msg"
+    check_repository(rmt)
     @check ccall((:git_remote_fetch, libgit2), Cint,
                  (Ptr{Cvoid}, Ptr{StrArrayStruct}, Ptr{FetchOptions}, Cstring),
                  rmt, isempty(refspecs) ? C_NULL : refspecs, Ref(options), msg)
@@ -348,6 +349,7 @@ function push(rmt::GitRemote, refspecs::Vector{<:AbstractString};
         refspecs = [startswith(refspec, '+') ? refspec : "+" * refspec
                     for refspec in (isempty(refspecs) ? push_refspecs(rmt) : refspecs)]
     end
+    check_repository(rmt)
     @check ccall((:git_remote_push, libgit2), Cint,
                  (Ptr{Cvoid}, Ptr{StrArrayStruct}, Ptr{PushOptions}),
                  rmt, isempty(refspecs) ? C_NULL : refspecs, Ref(options))
@@ -444,6 +446,7 @@ end
 
 function connect(rmt::GitRemote, direction::Consts.GIT_DIRECTION,
                  callbacks::RemoteCallbacks)
+    check_repository(rmt)
     @check ccall((:git_remote_connect, libgit2),
                  Cint, (Ptr{Cvoid}, Cint, Ref{RemoteCallbacks}, Ptr{Cvoid}, Ptr{Cvoid}),
                  rmt, direction, callbacks, C_NULL, C_NULL)
@@ -496,10 +499,12 @@ This function must only be called after connecting (See [`connect`](@ref)).
 function ls(rmt::GitRemote)
     nheads = Ref{Csize_t}()
     head_refs = Ref{Ptr{Ptr{_GitRemoteHead}}}()
-    @check ccall((:git_remote_ls, libgit2), Cint,
-                 (Ptr{Ptr{Ptr{_GitRemoteHead}}}, Ptr{Csize_t}, Ptr{Cvoid}),
-                 head_refs, nheads, rmt)
-    head_ptr = head_refs[]
-    return [GitRemoteHead(unsafe_load(unsafe_load(head_ptr, i)))
-            for i in 1:nheads[]]
+    GC.@preserve rmt begin # preserve `rmt` object until all of its heads are copied
+        @check ccall((:git_remote_ls, libgit2), Cint,
+                     (Ptr{Ptr{Ptr{_GitRemoteHead}}}, Ptr{Csize_t}, Ptr{Cvoid}),
+                     head_refs, nheads, rmt)
+        head_ptr = head_refs[]
+        return [GitRemoteHead(unsafe_load(unsafe_load(head_ptr, i)))
+                for i in 1:nheads[]]
+    end
 end

@@ -1,6 +1,6 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-using Random, Sockets
+using Random, Serialization, Sockets
 
 mktempdir() do dir
 
@@ -229,6 +229,31 @@ for (name, f) in l
     n = length(text) + 1
     @test_throws EOFError read!(io(), Vector{UInt8}(undef, n))
     @test_throws EOFError read!(io(), Vector{UInt8}(undef, n))
+
+    if name != "File" # does not support `mark`
+        verbose && println("$name peek and startswith with a mark...") # issue #40500
+        s1 = io()
+        @test peek(s1, Char) == read(s1, Char) == 'C'
+        @test !ismarked(s1)
+        mark(s1)
+        @test read(s1, Char) == '1'
+        for T in (UInt8, UInt16, Char)
+            @test peek(s1, T) == read(IOBuffer(",C2"), T)
+            @test ismarked(s1)
+        end
+        for (prefix, result) in ((',', true), ('1', false), (",C2", true), ("1", false))
+            @test startswith(s1, prefix) == result
+            @test ismarked(s1)
+        end
+        @test_throws EOFError peek(s1, UInt128)
+        @test ismarked(s1)
+        @test read(s1, Char) == ','
+        reset(s1)
+        @test !ismarked(s1)
+        @test read(s1, String) == text[2:end]
+        @test_throws EOFError startswith(s1, 'C')
+        @test !ismarked(s1)
+    end
 
     old_text = text
     cleanup()
@@ -608,6 +633,65 @@ rm(f)
 
 end # mktempdir() do dir
 
+# issue #52122
+@testset "read a `Filesystem.File` that is not a regular file" begin
+    data = rand(UInt8, 3000)
+    function pipe()
+        rd, wr = Base.link_pipe(false, false)
+        rd, wr = Base.Filesystem.File(rd), Base.Filesystem.File(wr)
+        @test write(wr, data) == 3000
+        return rd, wr
+    end
+
+    rd, wr = pipe()
+    @test read(rd, 10) == data[1:10]
+    first_part = readavailable(rd) # this doesn't wait until `wr` is closed
+    @test !isempty(first_part)
+    close(wr)
+    @test [first_part; read(rd)] == data[11:end]
+    @test read(rd) == read(rd, 10) == readavailable(rd) == UInt8[]
+    close(rd)
+
+    rd, wr = pipe()
+    close(wr)
+    b = zeros(UInt8, 10)
+    @test readbytes!(rd, b) === 10
+    @test b == data[1:10]
+    @test readbytes!(rd, b, 1500) === 1500
+    @test b == data[11:1510]
+    @test readbytes!(rd, b, 5000) === 1490
+    @test b == [data[1511:end]; data[1501:1510]] # not made smaller
+    @test readbytes!(rd, b) === 0
+    @test length(b) == 1500
+    close(rd)
+
+    if Sys.isunix()
+        mktempdir() do dir
+            path = Libc.mkfifo(joinpath(dir, "fifo"))
+            rd = Base.Filesystem.open(path, Base.JL_O_RDONLY | Base.JL_O_NONBLOCK)
+            wr = Base.Filesystem.open(path, Base.JL_O_WRONLY)
+            @test_throws "EAGAIN" read(rd, 5)
+            write(wr, "abc")
+            @test read(rd, 5) == b"abc" # and not an error because there is no more yet
+            write(wr, "def")
+            @test read(rd) == b"def"
+            close(wr)
+            @test read(rd, 5) == b""
+            close(rd)
+        end
+
+        io = Base.Filesystem.open("/dev/zero", Base.JL_O_RDONLY)
+        @test read(io, 5000) == zeros(UInt8, 5000)
+        close(io)
+    end
+
+    if Sys.islinux() && isfile("/proc/version") # its size is 0
+        io = Base.Filesystem.open("/proc/version", Base.JL_O_RDONLY)
+        @test read(io, String) == read("/proc/version", String) != ""
+        close(io)
+    end
+end
+
 @testset "countlines" begin
     @test countlines(IOBuffer("")) == 0
     @test countlines(IOBuffer("\n")) == 1
@@ -688,6 +772,128 @@ let p = Pipe()
     @test !isopen(p.out)
 end
 
+# While a large read waits, a temporary buffer around the array of its caller is in the stream.
+# Other tasks that read from the stream or mark it must not notice.
+@testset "use of a stream during a large read" begin
+    nb = Base.SZ_UNBUFFERED_IO + 100
+    data = rand(UInt8, 4nb)
+    # start a task that calls `f(s)`, and return it when it waits for data
+    function start(f, s)
+        n = length(Base.waitqueue(s.cond))
+        t = @async f(s)
+        while length(Base.waitqueue(s.cond)) == n && !istaskdone(t)
+            yield()
+        end
+        return t
+    end
+    function with_pipe(f)
+        p = Pipe()
+        Base.link_pipe!(p, reader_supports_async=true, writer_supports_async=true)
+        try
+            f(p.out, p.in)
+        finally
+            close(p.out) # first, or `close(p.in)` can wait forever for a write if a test fails
+            close(p.in)
+        end
+    end
+    # these use `unsafe_read` and `readbytes!`
+    read_new!(s) = read!(s, Vector{UInt8}(undef, nb))
+    read_nb(s) = read(s, nb)
+
+    @testset "mark" for large in (read_new!, read_nb), buffered in (0, 10)
+        with_pipe() do s, w
+            write(w, data[1:buffered])
+            t = start(large, s)
+            while bytesavailable(s) < buffered
+                yield()
+            end
+            @test !ismarked(s)
+            mark(s)
+            @test ismarked(s)
+            write(w, data[buffered+1:nb])
+            @test fetch(t) == data[1:nb]
+            @test ismarked(s)
+            reset(s)
+            @test !ismarked(s)
+            @test read(s, nb) == data[1:nb]
+        end
+    end
+
+    # what does not wait, or is shielded, also works in a cancelled scope
+    @testset "cancelled task" for large in (read_new!, read_nb)
+        source = Base.CancellationTokenSource()
+        Base.cancel!(source)
+        with_pipe() do s, w
+            t = start(large, s)
+            write(w, data[1:10])
+            while bytesavailable(s) < 10
+                yield()
+            end
+            Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(source)) do
+                mark(s)
+                @test read(s, 5; cancel=nothing) == data[1:5]
+                reset(s)
+            end
+            write(w, data[11:nb])
+            @test fetch(t) == data[1:nb]
+        end
+        with_pipe() do s, w
+            t = start(large, s)
+            write(w, data[1:10])
+            while bytesavailable(s) < 10
+                yield()
+            end
+            Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(source)) do
+                @test read(s, 5; cancel=nothing) == data[1:5]
+            end
+            write(w, data[11:nb+5])
+            @test fetch(t) == data[6:nb+5]
+        end
+    end
+
+    @testset "read of the data that have arrived" for large in (read_new!, read_nb),
+            small in (s -> read(s, 10), s -> [read(s, UInt8)], readavailable,
+                      s -> readuntil(s, data[10]; keep=true))
+        with_pipe() do s, w
+            t = start(large, s)
+            write(w, data[1:10])
+            while bytesavailable(s) < 10
+                yield()
+            end
+            bytes = small(s)
+            n = length(bytes)
+            @test bytes == data[1:n]
+            write(w, data[11:nb+n])
+            @test fetch(t) == data[n+1:nb+n]
+            @test bytes == data[1:n]
+        end
+    end
+
+    @testset "two waiting readers" for large in (read_new!, read_nb),
+            other in (s -> read(s, 2nb), s -> read(s, 10), s -> [read(s, UInt8)],
+                      s -> readuntil(s, data[10]; keep=true)), large_first in (true, false)
+        with_pipe() do s, w
+            t1, t2 = map(f -> start(f, s), large_first ? (large, other) : (other, large))
+            writer = @async (write(w, data); close(w))
+            bytes1, bytes2, rest = fetch(t1), fetch(t2), read(s)
+            # it is not specified who gets the first part
+            @test [bytes1; bytes2; rest] == data || [bytes2; bytes1; rest] == data
+            wait(writer)
+        end
+    end
+
+    @testset "read until the end" for large in (read_new!, read_nb), large_first in (true, false)
+        with_pipe() do s, w
+            t1, t2 = map(f -> start(f, s), large_first ? (large, read) : (read, large))
+            write(w, data[1:nb])
+            @test fetch(large_first ? t1 : t2) == data[1:nb]
+            write(w, data[nb+1:2nb])
+            close(w)
+            @test fetch(large_first ? t2 : t1) == data[nb+1:2nb]
+        end
+    end
+end
+
 @testset "Pipe writes" begin
     p = Pipe()
     Base.link_pipe!(p, reader_supports_async=true, writer_supports_async=true)
@@ -719,6 +925,85 @@ end
     @test_throws "pipe is already in use" Base.open_pipe!(p.out, Base.INVALID_OS_HANDLE)
     @test Base.start_reading(p.out) == -1
     Sys.iswindows() || @test_throws "invalid stdio type" open(Base.INVALID_OS_HANDLE)
+
+    # serialization makes the handles null, but keeps the status (#43525)
+    io = IOBuffer()
+    serialize(io, Pipe())
+    p = deserialize(seekstart(io))
+    @test p.in.handle == C_NULL
+    @test p.in.status == Base.StatusInit
+    @test_throws "stream not initialized" Base.link_pipe!(p)
+    @test_throws "stream not initialized" close(p)
+end
+
+# A read above `SZ_UNBUFFERED_IO` puts the data directly into the array of its caller.
+@testset "a failed read leaves the data in the stream" for nb in Base.SZ_UNBUFFERED_IO .+ (0, 1),
+        marked in (false, true)
+    read_nb(s) = read(s, nb)
+    read_nb!(s) = read!(s, Vector{UInt8}(undef, nb))
+    # Start `f(p)` when some data have arrived, and return its task when there are more.
+    function start(f, p)
+        Base.link_pipe!(p, reader_supports_async=true, writer_supports_async=true)
+        write(p, "ab")
+        @test read(p, UInt8) == UInt8('a')
+        marked && mark(p)
+        t = @async f(p)
+        while isempty(p.out.cond) && !istaskdone(t)
+            yield()
+        end
+        write(p, "cd")
+        while bytesavailable(p) < 3 && !istaskdone(t)
+            yield()
+        end
+        return t
+    end
+    function check_data(p)
+        write(p, "ef")
+        closewrite(p)
+        if marked
+            @test read(p, 2) == b"bc"
+            reset(p)
+        end
+        @test read(p) == b"bcdef"
+        close(p)
+    end
+
+    @testset "cancellation" for f in (read_nb, read_nb!)
+        p = Pipe()
+        src = Base.CancellationTokenSource()
+        token = Base.CancellationToken(src)
+        t = start(p -> Base.ScopedValues.with(() -> f(p), Base.CANCEL_TOKEN => token), p)
+        Base.cancel!(src)
+        @test_throws TaskFailedException wait(t)
+        @test t.result isa Base.CancellationRequest
+        check_data(p)
+    end
+
+    @testset "exception from another task" for f in (read_nb, read_nb!)
+        p = Pipe()
+        t = start(f, p)
+        for again in (true, false)
+            schedule(t, InterruptException(); error=true)
+            @test_throws TaskFailedException wait(t)
+            @test t.result isa InterruptException
+            again || break
+            t = @async f(p)
+            while isempty(p.out.cond) && !istaskdone(t)
+                yield()
+            end
+        end
+        check_data(p)
+    end
+
+    @testset "end of the data" begin
+        p = Pipe()
+        t = start(read_nb!, p)
+        closewrite(p)
+        @test_throws TaskFailedException wait(t)
+        @test t.result isa EOFError
+        @test read(p) == b"bcd"
+        close(p)
+    end
 end
 
 @testset "stream status strings" begin

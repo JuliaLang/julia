@@ -4,8 +4,8 @@ include $(SRCDIR)/llvm-ver.make
 include $(SRCDIR)/llvm-options.mk
 
 ifneq ($(USE_BINARYBUILDER_LLVM), 1)
-LLVM_GIT_URL:=https://github.com/JuliaLang/llvm-project.git
-LLVM_TAR_URL=https://api.github.com/repos/JuliaLang/llvm-project/tarball/$1
+LLVM_GIT_URL:=https://github.com/KenoAIStaging/llvm-project.git
+LLVM_TAR_URL=https://api.github.com/repos/KenoAIStaging/llvm-project/tarball/$1
 $(eval $(call git-external,llvm,LLVM,CMakeLists.txt,,$(SRCCACHE)))
 # LLVM's tarball contains symlinks to non-existent targets. This breaks the
 # the default msys strategy `deepcopy` symlink strategy. To workaround this,
@@ -460,15 +460,22 @@ $(eval $(call bb-install,llvm-tools,LLVM_TOOLS,false,true))
 $(build_prefix)/manifest/llvm-tools uninstall-llvm-tools: \
 	TAR:=$(TAR) --exclude=llvm-config.exe
 
+# Only installed on Darwin, but `contrib/refresh_checksums.mk` needs `checksum-compilerrt` on every OS
+$(eval $(call bb-install,compilerrt,COMPILERRT,false,false))
+
 ifeq ($(OS),Darwin)
 # compiler-rt is required for linking sysimages on Darwin
-$(eval $(call bb-install,compilerrt,COMPILERRT,false,false))
 $(build_libdir)/libclang_rt.osx.a: $(build_prefix)/manifest/compilerrt
 	mv $(build_libdir)/darwin/libclang_rt.osx.a $@
 	touch $@
 	rm -rf $(build_libdir)/darwin
 install-compilerrt: $(build_libdir)/libclang_rt.osx.a
 install-llvm: install-compilerrt
+# it was moved, so the uninstaller does not find it by its name in the tarball
+uninstall-compilerrt: pre-uninstall-compilerrt
+pre-uninstall-compilerrt:
+	-rm -f $(build_libdir)/libclang_rt.osx.a
+.PHONY: pre-uninstall-compilerrt
 endif
 
 endif # USE_BINARYBUILDER_LLVM

@@ -122,8 +122,9 @@ function unaliascopy(V::SubArray{T,N,A,I,LD}) where {T,N,A<:Array,I<:Tuple{Varar
     all(_istrimmable, V.indices) || return _untrimmedcopy(V)
     dest = Array{T}(undef, _trimmedshape(V.indices...))
     trimmedpind = _trimmedpind(V.indices...)
-    vdest = trimmedpind isa Tuple{Vararg{Union{Slice,Colon}}} ? dest : view(dest, trimmedpind...)
-    src = view(V, _trimmedvind(V.indices...)...)
+    vdest = trimmedpind isa Tuple{Vararg{Union{ScalarIndex,Slice,Colon}}} ? dest : view(dest, trimmedpind...)
+    trimmedvind = _trimmedvind(V.indices...)
+    src = trimmedvind isa Tuple{Vararg{Colon}} ? V : view(V, trimmedvind...)
     copyto_unaliased!(IndexStyle(vdest), vdest, IndexStyle(src), src)
     indices = map(_trimmedindex, V.indices)
     if LD
@@ -145,7 +146,9 @@ _trimmedshape(i::AbstractArray{<:AbstractCartesianIndex{0}}, rest...) = _trimmed
 _trimmedshape(i::AbstractArray{<:AbstractCartesianIndex{N}}, rest...) where {N} = (length(i), ntuple(Returns(1), Val(N - 1))..., _trimmedshape(rest...)...)
 _trimmedshape() = ()
 # We can avoid the repetition from `AbstractArray{CartesianIndex{0}}`
-_trimmedpind(i, rest...) = (map(Returns(:), axes(i))..., _trimmedpind(rest...)...)
+# `_trimmedpind` indexes the trimmed parent, so it needs one index per dimension of `_trimmedshape`
+_trimmedpind(i, rest...) = (map(Returns(:), _trimmedshape(i))..., _trimmedpind(rest...)...)
+_trimmedpind(::ScalarIndex, rest...) = (1, _trimmedpind(rest...)...)
 _trimmedpind(i::AbstractRange, rest...) = (i, _trimmedpind(rest...)...)
 _trimmedpind(i::Union{UnitRange,StepRange,OneTo}, rest...) = ((:), _trimmedpind(rest...)...)
 _trimmedpind(i::AbstractArray{<:AbstractCartesianIndex{0}}, rest...) = _trimmedpind(rest...)
@@ -230,7 +233,8 @@ function view(A::AbstractArray, I::Vararg{Any,M}) where {M}
     J = map(i->unalias(A,i), to_indices(A, I))
     @boundscheck checkbounds(A, J...)
     J′ = rm_singleton_indices(ntuple(Returns(true), Val(ndims(A))), J...)
-    unsafe_view(_maybe_reshape_parent(A, index_ndims(J′...)), J′...)
+    A′ = _maybe_first_dim(A, J′...)
+    unsafe_view(_maybe_reshape_parent(A′, index_ndims(J′...)), J′...)
 end
 
 # Ranges implement getindex to return recomputed ranges; use that for views, too (when possible)
@@ -446,7 +450,7 @@ strides(V::SubArray) = substrides(strides(V.parent), V.indices)
 substrides(strds::Tuple{}, ::Tuple{}) = ()
 substrides(strds::NTuple{N,Int}, I::Tuple{ScalarIndex, Vararg{Any}}) where N = (substrides(tail(strds), tail(I))...,)
 substrides(strds::NTuple{N,Int}, I::Tuple{Slice, Vararg{Any}}) where N = (first(strds), substrides(tail(strds), tail(I))...)
-substrides(strds::NTuple{N,Int}, I::Tuple{AbstractRange, Vararg{Any}}) where N = (first(strds)*Int(step(I[1])), substrides(tail(strds), tail(I))...)
+substrides(strds::NTuple{N,Int}, I::Tuple{AbstractRange, Vararg{Any}}) where N = (first(strds)*index_step(I[1]), substrides(tail(strds), tail(I))...)
 substrides(strds, I::Tuple{Any, Vararg{Any}}) = throw(ArgumentError(
     LazyString("strides is invalid for SubArrays with indices of type ", typeof(I[1]))))
 
@@ -456,7 +460,7 @@ compute_stride1(s, inds, I::Tuple{}) = s
 compute_stride1(s, inds, I::Tuple{Vararg{ScalarIndex}}) = s
 compute_stride1(s, inds, I::Tuple{ScalarIndex, Vararg{Any}}) =
     (@inline; compute_stride1(s*Int(length(inds[1])), tail(inds), tail(I)))
-compute_stride1(s, inds, I::Tuple{AbstractRange, Vararg{Any}}) = s * Int(step(I[1]))
+compute_stride1(s, inds, I::Tuple{AbstractRange, Vararg{Any}}) = s * index_step(I[1])
 compute_stride1(s, inds, I::Tuple{Slice, Vararg{Any}}) = s
 compute_stride1(s, inds, I::Tuple{Any, Vararg{Any}}) = throw(ArgumentError(LazyString("invalid strided index type ", typeof(I[1]))))
 

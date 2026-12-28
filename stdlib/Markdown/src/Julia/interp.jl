@@ -29,10 +29,36 @@ function interp(stream::IO, md::MD)
     end
 end
 
+"""
+Return true if the flavor of `md` supports interpolation.
+"""
+interpolates(md::MD) = any(f -> f === interp, get(Vector{Function}, config(md).inner, '$'))
+
+"""
+Skip an interpolated expression in brackets, such as `\$(x * y)`. Returns false
+(leaving `stream` where it was) if there is none.
+
+A name is not skipped, since the delimiter that ends the text around it can be
+parsed as a part of it: `_\$x_` is an emphasised `x`, not `_` and the value of `x_`.
+"""
+function skip_bracketed_interp(stream::IO)
+    withstream(stream) do
+        startswith(stream, "\$(", eat = false) || startswith(stream, "\$[", eat = false) ||
+            return false
+        ex = interpinner(stream)
+        return ex !== nothing && !isexpr(ex, :incomplete)
+    end
+end
+
 function blockinterp(stream::IO, md::MD)
     withstream(stream) do
+        # `$...$` math that `blocktex` left to the paragraph isn't an interpolation
+        tex(stream, md) ≡ nothing || return false
+        start = position(stream)
         ex = interpinner(stream)
-        if ex ≡ nothing
+        # An expression with text after it belongs to a paragraph. One that spans several
+        # lines is a block nonetheless, since a paragraph could end in the middle of it.
+        if ex ≡ nothing || textfollows(stream, start)
             return false
         else
             push!(md, ex)

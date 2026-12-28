@@ -347,7 +347,7 @@ which are the created channels. Channel types and sizes may be specified via
 keyword arguments `ctypes` and `csizes` respectively. If unspecified, all channels are
 of type `Channel{Any}(0)`.
 
-Returns a tuple, `(Array{Channel}, Array{Task})`, of the created channels and tasks.
+Return a tuple, `(Array{Channel}, Array{Task})`, of the created channels and tasks.
 """
 function channeled_tasks(n::Int, funcs...; ctypes=fill(Any,n), csizes=fill(0,n))
     @assert length(csizes) == n "length(csizes) != n"
@@ -389,9 +389,9 @@ showerror(io::IO, ex::InvalidStateException) = print(io, "InvalidStateException:
 """
     put!(c::Channel, v)
 
-Append an item `v` to the channel `c`. Blocks if the channel is full.
+Append an item `v` to the channel `c`. Block if the channel is full.
 
-For unbuffered channels, blocks until a [`take!`](@ref) is performed by a different
+For unbuffered channels, block until a [`take!`](@ref) is performed by a different
 task.
 
 !!! compat "Julia 1.1"
@@ -489,7 +489,7 @@ end
 """
     fetch(c::Channel)
 
-Waits for and returns (without removing) the first available item from the `Channel`.
+Wait for and return (without removing) the first available item from the `Channel`.
 Note: `fetch` is unsupported on an unbuffered (0-size) `Channel`.
 
 # Examples
@@ -537,8 +537,8 @@ fetch_unbuffered(c::Channel) = throw(ErrorException("`fetch` is not supported on
 """
     take!(c::Channel)
 
-Removes and returns a value from a [`Channel`](@ref) in order. Blocks until data is available.
-For unbuffered channels, blocks until a [`put!`](@ref) is performed by a different task.
+Remove and return a value from a [`Channel`](@ref) in order. Block until data is available.
+For unbuffered channels, block until a [`put!`](@ref) is performed by a different task.
 
 # Examples
 
@@ -610,7 +610,7 @@ end
     isready(c::Channel)
 
 Determine whether a [`Channel`](@ref) has a value stored in it.
-Returns immediately, does not block.
+Return immediately without blocking.
 
 For unbuffered channels, return `true` if there are tasks waiting on a [`put!`](@ref).
 
@@ -656,7 +656,7 @@ end
 
 Determine if a [`Channel`](@ref) is full, in the sense
 that calling `put!(c, some_value)` would have blocked.
-Returns immediately, does not block.
+Return immediately without blocking.
 
 Note that it may frequently be the case that `put!` will
 not block after this returns `true`. Users must take

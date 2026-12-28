@@ -237,6 +237,10 @@ struct Struct19ZeroSize
     y::FourVecElements
     w::FourVecElements
 end
+let x = ccall((:test_12, libccalltest), FourVecElements, (FourVecElements, Float32),
+              FourVecElements(1, 2, 3, 4), 0.25f0)
+    @test x === FourVecElements(1.25, 1.5, 3.75, 3)
+end
 let fourvec(v...) = FourVecElements(map(VecElement, Float32.(v))...),
     a = Struct19ZeroSize(Union{}, fourvec(1, 2, 3, 4), fourvec(5, 6, 7, 8), fourvec(9, 10, 11, 12)),
     floats(s) = Float32[getfield(getfield(s, f), i).value for f in (:x, :y, :w) for i in 1:4]
@@ -747,6 +751,45 @@ end
 test_struct_big(Struct_Big)
 test_struct_big(Struct_BigI)
 
+# the type of the result is only computed at run time
+struct Struct_BigT{T}
+    x::Int
+    y::Int
+    z::Int8
+end
+@noinline test_big_unknown(a, ::Type{T}) where {T} =
+    ccall((:test_big, libccalltest), Struct_BigT{T}, (Struct_BigI,), a)
+@test test_big_unknown(Struct_BigI(424, -5, Int8('Z')), Type{Type{Int}}) ===
+    Struct_BigT{Type{Type{Int}}}(425, -7, 'Z' - 'A')
+
+# the same for a vector that needs more alignment than an object has; `pad` moves the stack slot
+struct Struct_SimdT{T}
+    v::NTuple{8,VecElement{Float32}}
+    n::Int
+end
+struct_simd() = Struct_SimdT{Int}(ntuple(i -> VecElement(Float32(i)), 8), 9)
+@noinline struct_simd_unknown(fptr, ::Type{T}, pad...) where {T} = ccall(fptr, Struct_SimdT{T}, ())
+let fptr = @cfunction(struct_simd, Struct_SimdT{Int}, ()), T = Type{Type{Int}}
+    @test all(0:3) do n
+        struct_simd_unknown(fptr, T, ntuple(identity, n)...) === Struct_SimdT{T}(struct_simd().v, 9)
+    end
+end
+
+# C code can rely on the alignment of the type for the memory of the result, which can be more than
+# the one of an object. On x86-64, the address of this memory is the first argument.
+mutable struct Struct_SimdM
+    v::NTuple{8,VecElement{Float32}}
+    n::Int
+end
+simd_misalign(p::Ptr{Int}) = (unsafe_store!(p, UInt(p) % 32, 5); nothing) # sets the field `n`
+if Sys.ARCH === :x86_64
+    for T in (Struct_SimdT{Int}, Struct_SimdM)
+        f = @eval @noinline (fptr, pad...) -> ccall(fptr, $T, ()).n
+        fptr = @cfunction(simd_misalign, Cvoid, (Ptr{Int},))
+        @test all(n -> Base.invokelatest(f, fptr, ntuple(identity, n)...) == 0, 0:3)
+    end
+end
+
 let a, a2, x
     a = Struct_Big(424,-5,Int8('Z'))
     a2 = copy(a)
@@ -931,6 +974,9 @@ end
 @test cfunction_sparam_env(nothing, 1, "s") === "s"
 cfunction_undef_sparam_env(::Union{Nothing,Ref{S}}) where {S} = @cfunction(identity, Ptr{Cvoid}, (Ptr{S},))
 @test_throws UndefVarError(:S, :static_parameter) cfunction_undef_sparam_env(nothing)
+cfunction_sparam_env_ret(::Union{Nothing,Ref{S}}, ::Type{T}) where {S,T} = @cfunction(identity, Vector{T}, (Any,))
+@test ccall(cfunction_sparam_env_ret(nothing, Int), Any, (Any,), [1]) == [1]
+@test_throws TypeError ccall(cfunction_sparam_env_ret(nothing, Int), Any, (Any,), 1)
 
 # closure cfunction which never returns and has no parameter attributes of its own
 let cfun_noreturn_int(@nospecialize f) = @cfunction($f, Union{}, (Int,)),
@@ -1060,8 +1106,8 @@ for (t, v) in ((Complex{Int32}, :ci32), (Complex{Int64}, :ci64),
         if a isa Complex
             local mkcb(::Type{T}) where {T} = @cfunction($fname, Ref{Complex{T}}, (Ref{Any},))
             @test ccall(mkcb(typeof(a.re)), Any, (Ref{Any},), $v) === $v
+            @test_throws TypeError ccall(mkcb(UInt32), Any, (Ref{Any},), $v)
         end
-        #FIXME: @test_throws TypeError ccall(mkcb(UInt32), Any, (Ref{Any},), $v)
     end
 end
 
@@ -1085,6 +1131,20 @@ end
     @test test_40164() == [Struct40164(0, 1, 2)]
 end
 
+# like other cfunctions, closures run in the latest world, not in that of the caller
+# (which a thread that Julia did not start does not have)
+@testset "world age of cfunction closures" begin
+    f = @eval cfun_world_age(x) = 1
+    function call_after_def(f)
+        cf = @cfunction($f, Int, (Int,))
+        @eval cfun_world_age(x::Int) = 2
+        world = Base.tls_world_age()
+        r = GC.@preserve cf ccall(cf.ptr, Int, (Int,), 0)
+        return r, Base.tls_world_age() == world
+    end
+    @test call_after_def(f) == (2, true)
+end
+
 else
 
 @test_broken "cfunction: no support for closures on this platform" === nothing
@@ -1106,10 +1166,61 @@ unstable26078(x) = x > 0 ? x : "foo"
 handle26078 = @cfunction(unstable26078, Int32, (Int32,))
 @test ccall(handle26078, Int32, (Int32,), 1) == 1
 
+# issue #58942: when the return value is checked, the function is no longer on the stack,
+# so the error has to name it
+badret58942(@nospecialize(x)) = Core.compilerbarrier(:type, 1.5)
+unionret58942(x) = x === 1 ? "one" : 1.5
+struct BadRet58942
+    BadRet58942(x) = badret58942(x)
+end
+struct CallableBadRet58942 end
+(::CallableBadRet58942)(x) = badret58942(x)
+@test_throws(TypeError(:cfunction, "unstable26078", Int32, "foo"),
+             ccall(handle26078, Int32, (Int32,), 0))
+@test_throws(TypeError(:cfunction, "unionret58942", String, 1.5),
+             ccall(@cfunction(unionret58942, Ref{String}, (Any,)), Any, (Any,), 0))
+@test_throws(TypeError(:cfunction, "badret58942", Int32, 1.5),
+             ccall(@cfunction(badret58942, Int32, (Int32,)), Int32, (Int32,), 0))
+@test_throws(TypeError(:cfunction, "badret58942", String, 1.5),
+             ccall(@cfunction(badret58942, Ref{String}, (Any,)), Any, (Any,), 0))
+@test_throws(TypeError(:cfunction, "BadRet58942", Int32, 1.5),
+             ccall(@cfunction(BadRet58942, Int32, (Int32,)), Int32, (Int32,), 0))
+@test_throws(TypeError(:cfunction, "CallableBadRet58942", Int32, 1.5),
+             ccall(@cfunction(CallableBadRet58942(), Int32, (Int32,)), Int32, (Int32,), 0))
+@test_throws("in cfunction, in badret58942, expected Bool, got a value of type Float64",
+             ccall(@cfunction(badret58942, Bool, (Int32,)), Bool, (Int32,), 0))
+if cfunction_closure
+    let mk(@nospecialize(f)) = @cfunction($f, Int32, (Int32,)), cf = mk(badret58942)
+        GC.@preserve cf begin
+            @test_throws(TypeError(:cfunction, "badret58942", Int32, 1.5),
+                         ccall(Base.unsafe_convert(Ptr{Cvoid}, cf), Int32, (Int32,), 0))
+        end
+    end
+end
+
 # issue #39804
 let f = @cfunction(Base.last, String, (Tuple{Int,String},))
     # String inside a struct is a pointer even though String.size == 0
     @test ccall(f, Ref{String}, (Tuple{Int,String},), (1, "a string?")) === "a string?"
+end
+
+# return type that depends on a static parameter
+cfun_getindex(x) = x[]
+@noinline cfun_ret_ref(::Type{T}) where {T} = @cfunction(cfun_getindex, Ref{T}, (Any,))
+@noinline cfun_ret_array(::Type{T}) where {T} = @cfunction(cfun_getindex, Vector{T}, (Any,))
+@noinline cfun_ret_ptr(::Type{T}) where {T} = @cfunction(cfun_getindex, Ptr{T}, (Any,))
+@testset "cfunction return type with a static parameter" begin
+    call_any(p, x) = ccall(p, Any, (Any,), Ref{Any}(x))
+    call_ptr(p, x) = ccall(p, Ptr{Cvoid}, (Any,), Ref{Any}(x))
+    @test call_any(cfun_ret_ref(Float64), 1.5) === 1.5
+    @test_throws TypeError call_any(cfun_ret_ref(Int), 1.5)
+    @test_throws TypeError call_any(cfun_ret_ref(String), 1.5)
+    @test call_any(cfun_ret_ref(Union{Int,String}), "a") === "a"
+    @test_throws TypeError call_any(cfun_ret_ref(Union{Int,String}), 1.5)
+    @test call_any(cfun_ret_array(Int), [1]) == [1]
+    @test_throws TypeError call_any(cfun_ret_array(Int), [1.5])
+    @test call_ptr(cfun_ret_ptr(Int), Ptr{Int}(8)) === Ptr{Cvoid}(8)
+    @test_throws TypeError call_ptr(cfun_ret_ptr(Int), Ptr{Cvoid}(8))
 end
 
 # issue 17219
@@ -1258,6 +1369,19 @@ end
 mutable struct Struct_huge5_ppc64_hva
     v1::V4xI32
     v2::V2xF64
+end
+
+# On x86-64, this argument is passed in memory that is aligned to 64 bytes
+struct Struct_Simd2
+    a::VecReg{16,Float32}
+    b::VecReg{16,Float32}
+end
+if Sys.ARCH === :x86_64
+    let v = ntuple(i -> VecElement(Float32(i)), 16)
+        f(fptr, x) = ccall(fptr, Float32, (Struct_Simd2,), x)
+        fptr = @cfunction(x -> x.b[16].value, Float32, (Struct_Simd2,))
+        @test f(fptr, Struct_Simd2(v, v)) === 16f0
+    end
 end
 
 # SIMD tuples use vector registers in both directions, including the i686
@@ -1419,6 +1543,21 @@ elseif Sys.ARCH !== :i686 && Sys.ARCH !== :arm # TODO
 
 end
 
+# The x86-64 psABI passes a struct with nothing but a vector like the vector.
+struct StructVec{V}; v::V; end
+reverse_vec(x) = StructVec(reverse(x.v))
+if Sys.ARCH === :x86_64 && !Sys.iswindows()
+    let x = ntuple(i -> VecElement(Float32(i)), 8)
+        f = @cfunction(reverse_vec, StructVec{VecReg{8,Float32}}, (StructVec{VecReg{8,Float32}},))
+        @test ccall(f, VecReg{8,Float32}, (VecReg{8,Float32},), x) === reverse(x)
+    end
+    # On Linux, C passes larger vectors of 128-bit integers in memory, like other large structs.
+    for T in (VecReg{2,Int128}, StructVec{VecReg{2,Int128}})
+        f = @eval x -> ccall(:abc, Cvoid, ($T,), x)
+        @test contains(sprint(code_llvm, f, (T,)), "byval") == Sys.islinux()
+    end
+end
+
 # The wider C prototype exposes RISC-V's XLEN extension. Keep these calls out of
 # line so constant materialization cannot hide incorrect lowering.
 @noinline reg_probe32(x::UInt32) = ccall((:test_reg_32, libccalltest), Int64, (UInt32,), x)
@@ -1457,6 +1596,7 @@ struct ABI_S_fp; a::Float32; b::Ptr{Cvoid}; end
 struct ABI_S_dV1; d::Float64; v::VecReg{1,Float64}; end
 struct ABI_S_dV2i; d::Float64; v::V2xI32; end
 struct ABI_S_V1f; v::VecReg{1,Float32}; end
+struct ABI_S_V2d; v::V2xF64; end
 struct ABI_A16; x::Int128; end
 struct ABI_S_h; x::Float16; end
 struct ABI_S_hh; a::Float16; b::Float16; end
@@ -1523,6 +1663,9 @@ if Sys.ARCH === :riscv64 || (Sys.ARCH === :x86_64 && Sys.islinux()) || Sys.ARCH 
         (ABI_S_dV1, :S_dV1, ((0, 0),), nothing, ()),
         # Sub-8-byte vectors are not AArch64 short vectors.
         (ABI_S_V1f, :S_V1f, ((0, 0),), nothing, ()),
+        # A struct with only one vector is passed like the vector.
+        (ABI_S_V2d, :S_V2d, ((0, 0),), nothing, ()),
+        (VecReg{1,Int128}, :V1q, ((0, 0),), nothing, ()),
         # Exercise register exhaustion and aligned variadic pairs.
         (Int128, :Int128, ((0, 0), (5, 0), (7, 0), (8, 0)), Int128, (0, 4, 5, 7)),
         (ABI_A16, :A16, ((0, 0), (5, 0), (7, 0), (8, 0)), ABI_A16, (0, 4, 5, 7)),
@@ -1553,6 +1696,8 @@ if Sys.ARCH === :riscv64 || (Sys.ARCH === :x86_64 && Sys.islinux()) || Sys.ARCH 
     elseif Sys.ARCH === :aarch64
         # Bare sub-8-byte vectors differ; test the shared wrapper ABI instead.
         push!(abi_skip, VecReg{1,Float32})
+        # Clang returns this vector in integer registers.
+        abi_clang && push!(abi_skip, VecReg{1,Int128})
     end
     for (T, cname, positions, vaT, va_leads) in abi_types, (g, f) in positions
         leadtypes = (fill(Int64, g)..., fill(Float64, f)...)
@@ -1673,6 +1818,35 @@ let r = Ref{Any}("123456789")
         @test unsafe_load(pa) === r[]
         @test unsafe_load(Ptr{Ptr{Cvoid}}(pa)) === pv
         @test unsafe_load(Ptr{Int}(pv)) === length(r[])
+    end
+end
+
+# the data of an NTuple{N,Any} is an array of references only if no element is stored inline
+let cf = @cfunction(identity, Any, (Ref{Any},)),
+    call(args, n) = ccall(:jl_call, Any, (Any, Ptr{Any}, UInt32), tuple, args, n),
+    refs = ("a", :b, big(1))
+
+    for r in (Ref{NTuple{3,Any}}(refs), Ref(NTuple{3,Any}[refs], 1))
+        @test call(r, 3) === refs
+        @test ccall(cf, Any, (Ref{Any},), r) === "a"
+    end
+    for t in (("a", 2), ("a", nothing), ("a", Some("b")), (1, 2)),
+        r in (Ref{NTuple{2,Any}}(t), Ref(NTuple{2,Any}[t], 1))
+        @test_throws ArgumentError ccall(cf, Any, (Ref{Any},), r)
+        @test_throws ArgumentError call(r, 2)
+    end
+    @test_throws UndefRefError call(Ref{NTuple{2,Any}}(), 2)
+    # an Array, MemoryRef or Ptr of such tuples points to references to the tuples
+    for a in (NTuple{2,Any}[(1, 2)], memoryref(Memory{NTuple{2,Any}}(undef, 1)))
+        a[] = (1, 2)
+        @test call(a, 1) === ((1, 2),)
+        GC.@preserve a @test call(Base.unsafe_convert(Ptr{NTuple{2,Any}}, Base.cconvert(Ptr{Any}, a)), 1) === ((1, 2),)
+    end
+
+    # an empty array of references as Ptr{Any}, but a single value as Ref{Any}
+    for r in (Ref(()), Ref([()], 1), memoryref(Memory{Tuple{}}(undef, 1)))
+        @test call(r, 0) === ()
+        @test ccall(cf, Any, (Ref{Any},), r) === r
     end
 end
 
@@ -1800,6 +1974,20 @@ end
              @eval ccall(:fn, Int, (Nothing,), nothing))
 @test_throws(ErrorException("ccall return type struct fields cannot contain a reference"),
              @eval ccall(:fn, typeof(Ref("")), ()))
+# also if a field is only a reference (to nothing) for some parameters, since its type is `Union{}`
+struct RetBounded{T<:Integer}
+    x::Int
+end
+struct RetField{T}
+    x::RetBounded{T}
+end
+struct RetNested{T}
+    x::RetField{T}
+end
+ret_nested(::Type{T}) where {T} = ccall(:uv_os_getpid, RetNested{T}, ())
+@test_throws ErrorException("ccall return type struct fields cannot contain a reference") ret_nested(String)
+# the code for this call doesn't know `T`, so it checks after the call
+@test_throws ErrorException("ccall: return type struct fields cannot contain a reference") ret_nested(Type{Type{Int}})
 
 fn45187() = nothing
 
@@ -2054,6 +2242,15 @@ let
     @test dest[] == (7,8,9)
 end
 
+# a tuple passed as Ref{Any} is a single value, not an array of its elements
+let cf = @cfunction(identity, Any, (Ref{Any},))
+    @test ccall(cf, Any, (Ref{Any},), ("a", 2)) === ("a", 2)
+    @test ccall(cf, Any, (Ref{Any},), (1, 2)) === (1, 2)
+    for t in Any[("a", "b"), (:a, (1, 2)), (1,), ()]
+        @test ccall(cf, Any, (Ref{Any},), t) === t
+    end
+end
+
 # issue #61320: the size argument of memcpy/memset/memmove may be declared with a
 # signed integer type; this should be reinterpreted as Csize_t rather than
 # treated as an ABI violation (which previously compiled to a trap)
@@ -2071,6 +2268,62 @@ let
     @test all(==(0xab), C)
 end
 
+# a ccall that is compiled to an LLVM intrinsic keeps its arguments alive like any other
+module IntrinsicCCallRoots
+using Test
+
+function copy_new()
+    a = [1.0, 2.0]
+    b = zeros(2)
+    ccall(:memcpy, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), b, a, 16)
+    return b
+end
+function move_new()
+    a = [1.0, 2.0]
+    b = zeros(2)
+    ccall(:memmove, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), b, a, 16)
+    return b
+end
+function llvmcall_copy_new()
+    a = [1.0, 2.0]
+    b = zeros(2)
+    ccall("llvm.memcpy.p0.p0.i64", llvmcall, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}, Int64, Bool), b, a, 8, false)
+    return b
+end
+
+# `NewObject()` is converted to an object that only the ccall refers to, and there is a
+# collection between its conversion to a pointer and the call
+const latest = Ref(0)
+const freed = Ref(false)
+const freed_before_call = Ref(false)
+struct NewObject end
+mutable struct Converted
+    const id::Int
+    Converted() = finalizer(x -> x.id == latest[] && (freed[] = true), new(latest[] += 1))
+end
+Base.cconvert(::Type{Ptr{Cvoid}}, ::NewObject) = Converted()
+@inline function Base.unsafe_convert(::Type{Ptr{Cvoid}}, x::Converted)
+    p = pointer_from_objref(x)
+    freed[] = false
+    GC.gc()
+    freed_before_call[] = freed[]
+    return p
+end
+copy_object(b) = ccall(:memcpy, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), b, NewObject(), 0)
+move_object(b) = ccall(:memmove, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), b, NewObject(), 0)
+set_object(b) = ccall(:memset, Cvoid, (Ptr{Cvoid}, Cint, Csize_t), NewObject(), 0, 0)
+object_from_pointer(b) = (ccall(:jl_value_ptr, Any, (Ptr{Cvoid},), NewObject()); nothing)
+
+@testset "arguments of a ccall that becomes an intrinsic" begin
+    @test copy_new() == [1.0, 2.0]
+    @test move_new() == [1.0, 2.0]
+    @test llvmcall_copy_new() == [1.0, 0.0]
+    @testset "$f" for f in (copy_object, move_object, set_object, object_from_pointer)
+        f([0])
+        @test !freed_before_call[]
+    end
+end
+end
 
 # @ccall macro
 using Base: ccall_macro_parse, ccall_macro_lower
@@ -2459,11 +2712,111 @@ union_convert_ptr(w) = ccall(:jl_value_ptr, Ptr{Cvoid}, (Ptr{Cvoid},), w)
 @test union_convert_ptr(UnionConvertPtr(2)) == Ptr{Cvoid}(1)
 @test_throws TypeError union_convert_ptr(UnionConvertPtr(3))
 
+# functions that codegen has special code for get their arguments as they are declared
+module InlinedCCallArguments
+using Test
+
+mutable struct TwoFields
+    a::Ptr{Int}
+    b::Int
+end
+copy_object(d, s) = ccall(:memcpy, Ptr{Cvoid}, (Any, Any, Csize_t), d, s, sizeof(TwoFields))
+move_object(d, s) = ccall(:memmove, Ptr{Cvoid}, (Any, Any, Csize_t), d, s, sizeof(TwoFields))
+clear_object(d) = ccall(:memset, Ptr{Cvoid}, (Any, Cint, Csize_t), d, 0, sizeof(TwoFields))
+
+@testset "`Any` passes the object" begin
+    x = [1, 2]
+    y = [3, 4]
+    GC.@preserve x y begin
+        for f in (copy_object, move_object)
+            d = TwoFields(pointer(x), 5)
+            @test f(d, TwoFields(pointer(y), 6)) == pointer_from_objref(d)
+            @test (d.a, d.b) == (pointer(y), 6)
+        end
+        d = TwoFields(pointer(x), 5)
+        @test clear_object(d) == pointer_from_objref(d)
+        @test (d.a, d.b) == (C_NULL, 0)
+    end
+    @test x == [1, 2]
+end
+
+# `unsafe_convert` returns something else than the declared type
+struct Unconverted
+    x::Any
+end
+const DeclaredTypes = Union{Ptr{UInt8}, Cint, Csize_t}
+Base.cconvert(::Type{<:DeclaredTypes}, u::Unconverted) = u
+Base.unsafe_convert(::Type{<:DeclaredTypes}, u::Unconverted) = u.x
+copy_bytes(d, s, n) = ccall(:memcpy, Ptr{Cvoid}, (Ptr{UInt8}, Ptr{UInt8}, Csize_t), d, s, n)
+move_bytes(d, s, n) = ccall(:memmove, Ptr{Cvoid}, (Ptr{UInt8}, Ptr{UInt8}, Csize_t), d, s, n)
+set_bytes(d, c, n) = ccall(:memset, Ptr{Cvoid}, (Ptr{UInt8}, Cint, Csize_t), d, c, n)
+value_ptr(p) = ccall(:jl_value_ptr, Ptr{Cvoid}, (Ptr{UInt8},), p)
+
+@testset "values are checked against the declared type" begin
+    x = UInt8[1, 2]
+    y = UInt8[3, 4]
+    GC.@preserve x y begin
+        px, py = Ptr{Int8}(pointer(x)), Ptr{Int8}(pointer(y))
+        for f in (copy_bytes, move_bytes)
+            @test_throws TypeError f(Unconverted(px), y, 2)
+            @test_throws TypeError f(x, Unconverted(py), 2)
+            @test_throws TypeError f(x, y, Unconverted(2))
+            @test x == [1, 2]
+            @test f(Unconverted(pointer(x)), Unconverted(pointer(y)), Unconverted(Csize_t(1))) == px
+            @test x == [3, 2]
+            x[1] = 1
+        end
+        @test_throws TypeError set_bytes(Unconverted(px), 0, 2)
+        @test_throws TypeError set_bytes(x, Unconverted(0x00000000), 2)
+        @test_throws TypeError set_bytes(x, 0, Unconverted(2))
+        @test x == [1, 2]
+        @test set_bytes(Unconverted(pointer(x)), Unconverted(Cint(7)), Unconverted(Csize_t(1))) == px
+        @test x == [7, 2]
+        @test_throws TypeError value_ptr(Unconverted(px))
+        @test value_ptr(Unconverted(pointer(x))) == px
+    end
+end
+
+string_ptr(p) = ccall(:jl_string_ptr, Ptr{UInt8}, (Ptr{Cvoid},), p)
+symbol_name(p) = ccall(:jl_symbol_name, Ptr{UInt8}, (Ptr{Cvoid},), p)
+object_id(p) = ccall(:jl_object_id, UInt, (Ptr{Cvoid},), p)
+
+@testset "a pointer passes the object that it points to" begin
+    s = "string"
+    r = Ref(1)
+    GC.@preserve s r begin
+        @test string_ptr(pointer_from_objref(s)) == pointer(s)
+        @test object_id(pointer_from_objref(r)) == objectid(r)
+    end
+    p = ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), :symbol)
+    @test symbol_name(p) == Base.unsafe_convert(Ptr{UInt8}, :symbol)
+end
+
+set_bytes_uint8(d, c, n) = ccall(:memset, Ptr{Cvoid}, (Ptr{UInt8}, UInt8, Csize_t), d, c, n)
+
+@testset "an integer of another size" begin
+    x = [0x01, 0x02]
+    @test set_bytes_uint8(x, 0xff, 1) == pointer(x)
+    @test x == [0xff, 0x02]
+end
+end
+
 # #64383: returning a field-less mutable struct allocates a new instance
 mutable struct EmptyMutableReturn end
 empty_mutable_return() = ccall(:jl_flush_cstdio, EmptyMutableReturn, ())
 @test empty_mutable_return() isa EmptyMutableReturn
 @test empty_mutable_return() !== empty_mutable_return()
+
+# returning field-less structs whose type parameter is only known at run time
+struct EmptyReturnT{T} end
+mutable struct EmptyMutableReturnT{T} end
+@noinline empty_returns(::Type{T}) where {T} =
+    (ccall(:jl_flush_cstdio, EmptyReturnT{T}, ()), ccall(:jl_flush_cstdio, EmptyMutableReturnT{T}, ()))
+let T = Type{Type{Int}}, (x, y) = empty_returns(T)
+    @test x === EmptyReturnT{T}()
+    @test y isa EmptyMutableReturnT{T}
+    @test y !== empty_returns(T)[2]
+end
 
 @generated function generated_world_counter()
     return :($(Base.get_world_counter()))

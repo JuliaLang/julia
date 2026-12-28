@@ -215,19 +215,22 @@ endif
 DEP_LIBS_STAGED := $(DEP_LIBS)
 
 # list all targets
-DEP_LIBS_STAGED_ALL := llvm llvm-tools clang llvmunwind unwind libuv pcre \
+DEP_LIBS_STAGED_ALL := llvm llvm-tools clang compilerrt BOLT llvmunwind unwind libuv pcre \
 	dsfmt blastrampoline openblas lapack gmp mpfr patchelf utf8proc \
 	objconv openssl libssh2 nghttp2 curl libgit2 libwhich zlib zstd lmdb p7zip libpicosat csl \
 	sanitizers libsuitesparse lld libtracyclient ittapi nvtx \
 	terminfo cpufeatures mimalloc framehopunwind
-DEP_LIBS_ALL := $(DEP_LIBS_STAGED_ALL)
+# BOLT is only used by contrib/optimized, and its source is another copy of LLVM
+DEP_LIBS_ALL := $(filter-out BOLT,$(DEP_LIBS_STAGED_ALL))
 
 ifneq ($(USE_BINARYBUILDER_OPENBLAS),0)
 DEP_LIBS_ALL := $(filter-out lapack,$(DEP_LIBS_ALL))
 endif
 
 ifeq ($(USE_BINARYBUILDER_LLVM),0)
-DEP_LIBS_ALL := $(filter-out clang llvm-tools,$(DEP_LIBS_ALL))
+DEP_LIBS_ALL := $(filter-out clang llvm-tools compilerrt,$(DEP_LIBS_ALL))
+else ifneq ($(OS),Darwin)
+DEP_LIBS_ALL := $(filter-out compilerrt,$(DEP_LIBS_ALL))
 endif
 
 ifeq ($(USE_BINARYBUILDER_LIBSUITESPARSE),0)

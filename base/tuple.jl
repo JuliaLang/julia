@@ -216,7 +216,7 @@ rest(itr, state...) = Iterators.rest(itr, state...)
     Base.split_rest(collection, n::Int[, itr_state]) -> (rest_but_n, last_n)
 
 Generic function for splitting the tail of `collection`, starting from a specific iteration
-state `itr_state`. Returns a tuple of two new collections. The first one contains all
+state `itr_state`. Return a tuple of two new collections. The first one contains all
 elements of the tail but the `n` last ones, which make up the second collection.
 
 The type of the first collection generally follows that of [`Base.rest`](@ref), except that
@@ -486,15 +486,53 @@ function _totuple_err(@nospecialize T)
     throw(ArgumentError(LazyString("too few elements for tuple type ", T)))
 end
 
+# Widen the tuple type `T` so that its elements can be converted one at a time, because no type
+# variable relates them: `Tuple{Val{T},T,T} where T` becomes `Tuple{Val,Any,Any}`. Using `fieldtype`
+# or `tuple_type_tail` on `T` itself can turn a type variable into a diagonal one, and so exclude
+# elements that `T` allows (#53182).
+function _unrelate_tuple_params(@nospecialize(T::Type))
+    @_foldable_meta
+    if isa(T, Union)
+        return Union{_unrelate_tuple_params(T.a), _unrelate_tuple_params(T.b)}
+    elseif !isa(T, UnionAll)
+        return T
+    end
+    t = unwrap_unionall(T)
+    if isa(t, Union)
+        return Union{_unrelate_tuple_params(rewrap_unionall(t.a, T)),
+                     _unrelate_tuple_params(rewrap_unionall(t.b, T))}
+    end
+    params = Any[]
+    for p in (t::DataType).parameters
+        # In a `Vararg`, `widen_diagonal` replaces diagonal variables with their upper bounds,
+        # which can be variables that are diagonal now.
+        va = Vararg{unwrapva(p)}
+        while (wva = widen_diagonal(va, T)) !== va
+            va = wva
+        end
+        E = rewrap_unionall(unwrapva(va), T)
+        if isvarargtype(p)
+            E = isdefined(p, :N) && isa(p.N, Int) ? Vararg{E, p.N} : Vararg{E}
+        end
+        push!(params, E)
+    end
+    return Tuple{params...}
+end
+
 function _totuple(::Type{T}, itr, s::Vararg{Any,N}) where {T,N}
     @inline
     y = iterate(itr, s...)
-    y === nothing && _totuple_err(T)
-    T1 = fieldtype(T, 1)
+    if y === nothing
+        () isa T || _totuple_err(T)
+        return ()
+    end
+    # the relations between elements are checked by the type assertion at the end
+    uT = _unrelate_tuple_params(T)
+    T1 = fieldtype(uT, 1)
     y1 = y[1]
     t1 = y1 isa T1 ? y1 : convert(T1, y1)::T1
     # inference may give up in recursive calls, so annotate here to force accurate return type to be propagated
-    rT = tuple_type_tail(T)
+    rT = tuple_type_tail(uT)
     ts = _totuple(rT, itr, y[2])::rT
     return (t1, ts...)::T
 end
@@ -572,7 +610,7 @@ end
 ==(t1::Tuple, t2::Tuple) = (length(t1) == length(t2)) && _eq(t1, t2)
 _eq(t1::Tuple{}, t2::Tuple{}) = true
 _eq_missing(t1::Tuple{}, t2::Tuple{}) = missing
-function _eq(t1::Tuple, t2::Tuple)
+function _eq(t1::Tuple{Any,Vararg{Any}}, t2::Tuple{Any,Vararg{Any}})
     eq = t1[1] == t2[1]
     if eq === false
         return false
@@ -583,7 +621,7 @@ function _eq(t1::Tuple, t2::Tuple)
         return _eq(tail(t1), tail(t2))
     end
 end
-function _eq_missing(t1::Tuple, t2::Tuple)
+function _eq_missing(t1::Tuple{Any,Vararg{Any}}, t2::Tuple{Any,Vararg{Any}})
     eq = t1[1] == t2[1]
     if eq === false
         return false
@@ -605,11 +643,12 @@ function _eq(t1::Any32, t2::Any32)
     return anymissing ? missing : true
 end
 
+# Add the seed instead of using `⊻`, which would undo itself for a tuple in a tuple
 const tuplehash_seed = UInt === UInt64 ? 0x77cfa1eef01bca90 : 0xf01bca90
-hash(::Tuple{}, h::UInt) = h ⊻ tuplehash_seed
+hash(::Tuple{}, h::UInt) = h +% tuplehash_seed
 hash(t::Tuple, h::UInt) = hash(t[1], hash(tail(t), h))
 function hash(t::Any32, h::UInt)
-    out = h ⊻ tuplehash_seed
+    out = h +% tuplehash_seed
     for i = length(t):-1:1
         out = hash(t[i], out)
     end

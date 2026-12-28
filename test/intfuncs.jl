@@ -158,6 +158,25 @@ is_effect_free(args...) = Core.Compiler.is_effect_free(Base.infer_effects(args..
     @test gcd(typemax(UInt), -16) == 1
     @test gcd(typemax(UInt), BigInt(1236189723689716298376189726398761298361892)) == 1
 
+    # one signed and one unsigned argument, which is not narrower: |typemin| fits into the result
+    for (S, U) in ((Int8, UInt8), (Int8, UInt16), (Int32, UInt32), (Int64, UInt64), (Int64, UInt128), (Int128, UInt128))
+        m, n = typemin(S), U(typemax(S)) + U(1)
+        for (x, y) in ((m, U(12)), (U(12), m))
+            @test gcd(x, y) === U(4)
+        end
+        for (x, y) in ((m, U(4)), (U(4), m), (m, n), (n, m))
+            @test lcm(x, y) === n
+        end
+        @test gcd(m, U(0)) === gcd(U(0), m) === n
+        @test lcm(m, U(0)) === lcm(U(0), m) === U(0)
+        for y in (U(0), U(3), U(12), n, typemax(U))
+            d, u, v = gcdx(m, y)
+            @test d === gcd(m, y)
+            @test u * (m % U) + v * y == d # modulo 2^k
+            @test gcdx(y, m) === (d, v, u)
+        end
+    end
+
     @testset "effects" begin
         @test is_effect_free(gcd, Tuple{Int,Int})
         @test is_effect_free(lcm, Tuple{Int,Int})
@@ -429,6 +448,26 @@ end
 
     # "result is beyond the range of type of the base"
     @test_throws OverflowError nextpow(Int8(3), 82)
+    @test_throws OverflowError nextpow(Int32(10), Int32(1000000001))
+    @test_throws OverflowError nextpow(Int64(7), Int64(7)^22 + 1)
+    for T in (Int8, UInt8, Int64, UInt64), a in T(3):T(20)
+        p = a # the greatest power of `a` in `T`
+        while p <= div(typemax(T), a)
+            p *= a
+        end
+        @test nextpow(a, p) === p
+        @test_throws OverflowError nextpow(a, p + one(T))
+        @test_throws OverflowError nextpow(a, typemax(T))
+    end
+
+    # "result is beyond the range of the type of the argument"
+    @test nextpow(2, Int8(64)) === Int8(64)
+    @test nextpow(2, 0x80) === 0x80
+    @test nextpow(2, big(2)^64 + 1) == big(2)^65
+    @test_throws OverflowError nextpow(2, Int8(65))
+    @test_throws OverflowError nextpow(2, 0x81)
+    @test_throws OverflowError nextpow(2, 2^(Sys.WORD_SIZE - 2) + 1)
+    @test_throws OverflowError nextpow(2, typemax(UInt))
 end
 
 @testset "ndigits/ndigits0z" begin
@@ -827,6 +866,31 @@ end
             @test_throws OverflowError binomial(n, k)
         end
     end
+    # 128-bit types, up to the largest n for which binomial(n, k) fits (issue #31093)
+    binomial_allocated(n, k) = @allocated binomial(n, k)
+    for T in (Int128, UInt128), k in 2:65
+        n, toolarge = big(2k), big(2)^65
+        while toolarge - n > 1
+            m = (n + toolarge) ÷ 2
+            if binomial(m, k) <= typemax(T)
+                n = m
+            else
+                toolarge = m
+            end
+        end
+        exact = T(binomial(n, k))
+        @test binomial(T(n), T(k)) === exact
+        @test binomial(T(n), T(n - k)) === exact
+        @test binomial(T(2k), T(k)) === T(binomial(big(2k), k))
+        @test_throws OverflowError binomial(T(n + 1), T(k))
+        if T <: Signed
+            @test binomial(T(k - 1 - n), T(k)) === (iseven(k) ? exact : -exact)
+            @test_throws OverflowError binomial(T(k - 2 - n), T(k))
+        end
+        # no BigInt
+        @test binomial_allocated(T(n), T(k)) == 0
+        @test binomial_allocated(T(2k), T(k)) == 0
+    end
     for x in ((false,false), (false,true), (true,false), (true,true))
         @test binomial(x...) == (x != (false,true))
     end
@@ -846,8 +910,10 @@ end
 @test Base.infer_effects(invmod, (Int,Int)) |> Core.Compiler.is_foldable
 @test Base.infer_effects(binomial, (Int,Int)) |> Core.Compiler.is_foldable
 @testset "concrete-foldability: `hastypemax`" begin
-    @test Base.infer_effects(Base.hastypemax, (Type,)) |> Core.Compiler.is_foldable
-    @test Base.infer_effects(Base.hastypemax, (DataType,)) |> Core.Compiler.is_foldable
+    # Without a known type, there is no edge for the methods that the answer depends on. So it must not
+    # be folded: it would stay `false` after a type gets a `typemax`.
+    @test !(Base.infer_effects(Base.hastypemax, (Type,)) |> Core.Compiler.is_foldable)
+    @test !(Base.infer_effects(Base.hastypemax, (DataType,)) |> Core.Compiler.is_foldable)
     for t in (Bool, Int, BigInt, Union{})
         @test Base.infer_effects(Base.hastypemax, (Type{t},)) |> Core.Compiler.is_foldable
     end

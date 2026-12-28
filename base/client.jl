@@ -118,11 +118,22 @@ _repl_cmd(@nospecialize(cmd), out) =
 _succeeded(p::Process) = success(p)
 _succeeded(p::ProcessChain) = success(p.processes[end])
 
+# Whether the scope that the command runs in has been cancelled, usually by ^C.
+function _repl_cmd_cancelled()
+    tok = default_cancel_token()
+    return tok !== nothing && iscancelled(tok)
+end
+
 # Display the current exception without its backtrace, which is not useful to the user.
 function _display_repl_cmd_error()
     lasterr = current_exceptions()
     lasterr = ExceptionStack(NamedTuple[(exception = e[1], backtrace = [] ) for e in lasterr])
-    invokelatest(display_error, lasterr)
+    if _repl_cmd_cancelled()
+        # shield the display, which the cancelled scope would cancel as well
+        ScopedValues.@with(CANCEL_TOKEN => nothing, invokelatest(display_error, lasterr))
+    else
+        invokelatest(display_error, lasterr)
+    end
     return nothing
 end
 
@@ -130,8 +141,10 @@ repl_cmd(cmd, out) = (_repl_cmd(cmd, out); nothing)
 
 # Build the command that `f` returns and run it as `_repl_cmd` does, for a command in a
 # sequence typed in REPL shell mode. Returns whether it succeeded; any error, including one
-# building the command, is displayed and counts as a failure.
+# building the command, is displayed and counts as a failure. After a ^C, the rest of the
+# sequence does not run.
 function _repl_cmd_step(f, out)
+    _repl_cmd_cancelled() && return false
     try
         return _repl_cmd(f(), out)
     catch
@@ -172,10 +185,16 @@ function ip_matches_func(ip, func::Symbol)
     return false
 end
 
-__script_entry_include(mod::Module, path::String) = _include(identity, mod, path)
-__script_entry_include_string(mod::Module, code::String, filename::String) =
+# In a backtrace, functions starting with `__repl_entry` or `__script_entry` mark where Julia's
+# own code runs user code, and those starting with `__script_exit` where user code calls Julia's
+# evaluation code. The frames in between are hidden, and if one of the pair is missing, frames
+# of the user are hidden as well. So evaluation code has to run user code through an entry, and
+# the markers must not be inlined: without debug info, which the system image may lack,
+# backtraces do not have the frames of inlined functions.
+@noinline __script_entry_include(mod::Module, path::String) = _include(identity, mod, path)
+@noinline __script_entry_include_string(mod::Module, code::String, filename::String) =
     include_string(mod, code, filename)
-__script_entry_eval(mod::Module, @nospecialize(ex)) = Core.eval(mod, ex)
+@noinline __script_entry_eval(mod::Module, @nospecialize(ex)) = Core.eval(mod, ex)
 
 is_driver_entry(frame) = !frame.from_c &&
     (startswith(String(frame.func), "__repl_entry") ||
@@ -204,6 +223,14 @@ function is_driver_machinery(frame)
     return frame.func in (:eval, :include_string, :_include, :include, :fl_toplevel_eval)
 end
 
+# What `_include` calls to find and read a file, before any code from it can run
+function is_include_file_access(frame)
+    frame.from_c && return false
+    mod = parentmodule(frame)
+    (mod === Base || mod === nothing) || return false
+    return frame.func in (:_include_dependency, :_include_dependency!, :read)
+end
+
 function scrub_repl_backtrace(bt)
     if bt !== nothing && !(bt isa Vector{Any}) # ignore our sentinel value types
         bt = bt isa Vector{StackFrame} ? copy(bt) : stacktrace(bt)
@@ -218,7 +245,10 @@ function scrub_repl_backtrace(bt)
             end
             deleteat!(bt, eval_ind:length(bt))
             while !isempty(bt) && is_driver_machinery(bt[end])
-                pop!(bt)
+                frame = pop!(bt)
+                if frame.func === :_include && !isempty(bt) && is_include_file_access(bt[end])
+                    empty!(bt) # the file could not be read, so no user code has run
+                end
             end
         end
     end
@@ -247,7 +277,19 @@ end
 display_error(er, bt=nothing) = display_error(stderr, er, bt)
 
 # N.B.: Any functions starting with __repl_entry cut off backtraces when printing in the REPL.
-__repl_entry_client_eval(mod::Module, @nospecialize(ast)) = Core.eval(mod, ast)
+@noinline __repl_entry_client_eval(mod::Module, @nospecialize(ast)) = Core.eval(mod, ast)
+
+# Call `f(args...)`, which runs user code, in a fresh ^C epoch (an evaluation source, so
+# leftovers stay session-sweepable). A ^C then cancels the call, but not the scope of the
+# caller, which goes on after it. Leaves no epoch installed.
+function call_in_evaluation_epoch(@nospecialize(f), @nospecialize(args...))
+    try
+        return ScopedValues.@with(CANCEL_TOKEN => sigint_new_episode!(new_evaluation_cancel_source!()),
+                                  invokelatest(f, args...))
+    finally
+        sigint_close_episode!()
+    end
+end
 
 function eval_user_input(errio, @nospecialize(ast), show_value::Bool)
     errcount = 0
@@ -261,24 +303,16 @@ function eval_user_input(errio, @nospecialize(ast), show_value::Bool)
             if lasterr !== nothing
                 lasterr = scrub_repl_backtrace(lasterr)
                 istrivialerror(lasterr) || setglobal!(Base.MainInclude, :err, lasterr)
-                # error display (user-extensible show methods) runs in a
-                # fresh ^C epoch: the failed evaluation's cancelled epoch
-                # must not poison it, and a stuck printout is cancellable
-                try
-                    ScopedValues.@with(CANCEL_TOKEN => sigint_new_episode!(new_evaluation_cancel_source!()),
-                                       invokelatest(display_error, errio, lasterr))
-                finally
-                    sigint_close_episode!()
-                end
+                call_in_evaluation_epoch(display_error, errio, lasterr)
             else
-                value = __repl_entry_client_eval(Main, ast)
+                value = call_in_evaluation_epoch(__repl_entry_client_eval, Main, ast)
                 setglobal!(Base.MainInclude, :ans, value)
                 if !(value === nothing) && show_value
                     if have_color
                         print(answer_color())
                     end
                     try
-                        invokelatest(display, value)
+                        call_in_evaluation_epoch(display, value)
                     catch
                         @error "Evaluation succeeded, but an error occurred while displaying the value" typeof(value)
                         rethrow()
@@ -333,6 +367,20 @@ function parse_input_line(s::String; filename::String="none", depwarn=true, mod:
     return ex
 end
 parse_input_line(s::AbstractString; kwargs...) = parse_input_line(String(s); kwargs...)
+
+# Display the current exception, from a startup file or the program, in a fresh ^C epoch: the
+# one that the failed code ran in may be cancelled, which would cancel the display as well.
+# Leaves no epoch installed.
+function display_toplevel_error()
+    errs = scrub_repl_backtrace(current_exceptions())
+    try
+        ScopedValues.@with(CANCEL_TOKEN => sigint_new_episode!(),
+                           invokelatest(display_error, errs))
+    finally
+        sigint_close_episode!()
+    end
+    nothing
+end
 
 function exec_options(opts)
     startup               = (opts.startupfile != 2)
@@ -393,20 +441,27 @@ function exec_options(opts)
 
     # load ~/.julia/config/startup.jl file
     if startup
+        # The startup files are a ^C epoch of their own. An interactive session goes on after
+        # an error in them, so a ^C here must not cancel the scope that the rest runs in.
+        tok = CANCEL_TOKEN[]
         try
-            load_julia_startup()
+            ScopedValues.@with(CANCEL_TOKEN => sigint_new_episode!(), load_julia_startup())
         catch
-            invokelatest(display_error, scrub_repl_backtrace(current_exceptions()))
-            !(repl || is_interactive::Bool) && exit(1)
+            display_toplevel_error()
+            if !(repl || is_interactive::Bool)
+                wait_for_exiting_task()
+                exit(1)
+            end
         end
+        tok === nothing || sigint_new_episode!(tok.source)
     end
 
     # process cmds list
     for (cmd, arg) in cmds
         if cmd == 'e'
-            __script_entry_eval(Main, parse_input_line(arg; mod=Main))
+            __script_entry_eval(Main, parse_input_line(arg; mod=Main, type=Syntax))
         elseif cmd == 'E'
-            invokelatest(show, __script_entry_eval(Main, parse_input_line(arg; mod=Main)))
+            invokelatest(show, __script_entry_eval(Main, parse_input_line(arg; mod=Main, type=Syntax)))
             println()
         elseif cmd == 'm'
             entrypoint = push!(split(arg, "."), "main")
@@ -441,8 +496,9 @@ function exec_options(opts)
                 __script_entry_include(Main, PROGRAM_FILE)
             end
         catch
-            invokelatest(display_error, scrub_repl_backtrace(current_exceptions()))
+            display_toplevel_error()
             if !is_interactive::Bool
+                wait_for_exiting_task()
                 exit(1)
             end
         end
@@ -454,6 +510,7 @@ end
 function uninit_exec_options()
     global PROGRAM_FILE = ""
     global have_color = nothing
+    global have_truecolor = nothing
     global is_interactive = false
     nothing
 end
@@ -504,13 +561,19 @@ atreplinit(f::Function) = (pushfirst!(repl_hooks, f); nothing)
 
 function __atreplinit(repl)
     for f in repl_hooks
+        # Each hook is a ^C epoch of its own, so that a ^C does not cancel the scope that the
+        # REPL starts in. The source is a standalone root, as for other work outside of
+        # evaluations: a session sweep must not cancel the tasks of a hook. The error is
+        # displayed outside of the epoch, where further presses of ^C do not reach it.
         try
-            f(repl)
+            ScopedValues.@with(CANCEL_TOKEN => sigint_new_episode!(), f(repl))
         catch err
             showerror(stderr, err)
             println(stderr)
         end
     end
+    # nothing to cancel until the first evaluation
+    sigint_close_episode!()
 end
 _atreplinit(repl) = invokelatest(__atreplinit, repl)
 
@@ -543,6 +606,13 @@ end
 global active_repl::Any
 global active_repl_backend = nothing
 
+# Whether the top-level statement `stmt` ends in `;`, which asks not to show its value. The
+# parser puts such a statement in a `toplevel` node, and the source of that has the `;`.
+function ends_with_semicolon(stmt::Syntax)
+    source = prov_end(stmt)
+    return head(source) === :toplevel && numchildren(source) > 0 && head(source[end]) === :var";"
+end
+
 function run_fallback_repl(interactive::Bool)
     let input = stdin
         if isa(input, File) || isa(input, IOStream)
@@ -552,7 +622,7 @@ function run_fallback_repl(interactive::Bool)
                 # if we get back a list of statements, eval them sequentially
                 # as if we had parsed them sequentially
                 for stmt in children(ex)
-                    eval_user_input(stderr, stmt, true)
+                    eval_user_input(stderr, stmt, !ends_with_semicolon(stmt))
                 end
             else
                 eval_user_input(stderr, ex, true)
@@ -574,14 +644,9 @@ function run_fallback_repl(interactive::Bool)
                             break
                         end
                     end
-                    # each interactive input is a fresh ^C epoch (an
-                    # evaluation source, so leftovers stay session-sweepable)
-                    try
-                        ScopedValues.@with(CANCEL_TOKEN => sigint_new_episode!(new_evaluation_cancel_source!()),
-                                           eval_user_input(stderr, ex, true))
-                    finally
-                        sigint_close_episode!()
-                    end
+                    show_value = !(isa(ex, Syntax) && numchildren(ex) > 0 &&
+                                   ends_with_semicolon(ex[end]))
+                    eval_user_input(stderr, ex, show_value)
                 catch err
                     isa(err, InterruptException) ? print("\n\n") : rethrow()
                 end
@@ -790,6 +855,7 @@ end
 function should_use_main_entrypoint()
     isdefined(Main, :main) || return false
     M_binding_owner = Base.binding_module(Main, :main)
+    M_binding_owner === nothing && return false
     (isdefined(M_binding_owner, Symbol("#__main_is_entrypoint__#")) && M_binding_owner.var"#__main_is_entrypoint__#") || return false
     return true
 end
@@ -834,7 +900,7 @@ new_evaluation_cancel_source!() =
 
 Cancel every still-running piece of work started under the current
 interactive session's evaluations (see the session-source tree above) and
-start a fresh session epoch. Returns whether there was a session to sweep.
+start a fresh session epoch. Return whether there was a session to sweep.
 The REPL binds this to a repeated `^C` at an empty prompt.
 """
 function cancel_session_work!()
@@ -897,8 +963,9 @@ function _start()
             end
         elseif (repl_was_requested || is_interactive)
             # Run the Base `main`, which will either load the REPL stdlib
-            # or run the fallback REPL
-            ret = repl_main(ARGS)
+            # or run the fallback REPL. A ^C may have cancelled the program
+            # that ran before it, so this needs a ^C epoch of its own.
+            ret = ScopedValues.@with(CANCEL_TOKEN => sigint_new_episode!(), repl_main(ARGS))
         end
         ret === nothing && (ret = 0)
         ret = try
@@ -934,6 +1001,7 @@ function _start()
             e isa IOError || rethrow()
         end
     end
+    wait_for_exiting_task()
     return ret
 end
 

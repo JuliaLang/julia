@@ -10,7 +10,7 @@ SnoopCompile "snoops" on Julia's compiler to extract information for analysis
 about invalidations and type-inference. There are a few internals it uses for
 different purposes:
 
-- recording invalidations: `Base.StaticData.debug_method_invalidation` and
+- recording invalidations: `Base.ReinferUtils.debug_method_invalidation` and
   `ccall(:jl_debug_method_invalidation, ...)`: these record different modes of
   invalidation. Users of SnoopCompile will transiently turn these on when, e.g.,
   loading packages. Each produces a standard log format; messing with the log

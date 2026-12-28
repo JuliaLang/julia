@@ -124,6 +124,9 @@ AnnotatedChar(c::AbstractChar, annots) =
 AnnotatedString(s::AnnotatedString, annots::Vector{RegionAnnotation}) =
     AnnotatedString(s.string, vcat(s.annotations, annots))
 
+AnnotatedString(s::SubString{<:AnnotatedString}, annots::Vector{RegionAnnotation}) =
+    AnnotatedString(AnnotatedString(s), annots)
+
 AnnotatedChar(c::AnnotatedChar, annots::Vector{Annotation}) =
     AnnotatedChar(c.char, vcat(c.annotations, Vector{Annotation}(annots)))
 
@@ -133,6 +136,7 @@ String(s::AnnotatedString{String}) = s.string
 ## Conversion/promotion ##
 
 convert(::Type{AnnotatedString}, s::AnnotatedString) = s
+convert(::Type{AnnotatedString}, s::SubString{<:AnnotatedString}) = AnnotatedString(s)
 convert(::Type{AnnotatedString{S}}, s::S) where {S <: AbstractString} =
     AnnotatedString(s, Vector{RegionAnnotation}())
 convert(::Type{AnnotatedString}, s::S) where {S <: AbstractString} =
@@ -226,6 +230,15 @@ show(io::IO, ::MIME"text/plain", s::AnnotatedString) =
 ncodeunits(c::AnnotatedChar) = ncodeunits(c.char)
 codepoint(c::AnnotatedChar) = codepoint(c.char)
 
+# The wrapped character can be malformed or overlong. The `AbstractChar` fallbacks
+# for these assume that it is not, or convert it with `codepoint`, which throws for
+# the former and drops the encoding of the latter.
+Char(c::AnnotatedChar) = Char(c.char)::Char
+ismalformed(c::AnnotatedChar) = ismalformed(c.char)::Bool
+isoverlong(c::AnnotatedChar) = isoverlong(c.char)::Bool
+isascii(c::AnnotatedChar) = isascii(c.char)::Bool
+show_invalid(io::IO, c::AnnotatedChar) = show_invalid(io, c.char)
+
 # Avoid the iteration fallback with comparison
 cmp(a::AnnotatedString, b::AbstractString) = cmp(a.string, b)
 cmp(a::AbstractString, b::AnnotatedString) = cmp(a, b.string)
@@ -298,11 +311,13 @@ function annotatedstring(@nospecialize(xs...))
             end
             print(s, x.string)
         elseif x isa SubString{<:AnnotatedString}
+            # Read the fields once: `x` has no concrete type here, so each access is slow
+            offset, substop = x.offset, x.offset + x.ncodeunits
             for annot in x.string.annotations
                 start, stop = first(annot.region), last(annot.region)
-                if start <= x.offset + x.ncodeunits && stop > x.offset
-                    rstart = size + max(0, start - x.offset - 1) + 1
-                    rstop = size + min(stop, x.offset + x.ncodeunits) - x.offset
+                if start <= substop && stop > offset
+                    rstart = size + max(0, start - offset - 1) + 1
+                    rstop = size + min(stop, substop) - offset
                     push!(annotations, @inline(setindex(annot, rstart:rstop, :region)))
                 end
             end
@@ -494,7 +509,7 @@ This works by comparing the number of code units of each character before and
 after transforming with `f`, recording and aggregating any differences, then
 applying them to the annotation regions.
 
-Returns an `AnnotatedString{String}` (regardless of the original underlying
+Return an `AnnotatedString{String}` (regardless of the original underlying
 string type of `str`).
 """
 function annotated_chartransform(f::Function, str::AnnotatedString, state=nothing)
@@ -566,8 +581,7 @@ function eachregion(s::AnnotatedString, subregion::UnitRange{Int}=firstindex(s):
         return RegionIterator(s.string, UnitRange{Int}[], Vector{Annotation}[])
     events = annotation_events(s, subregion)
     isempty(events) && return RegionIterator(s.string, [subregion], [Annotation[]])
-    annotvals = Annotation[
-        (; label, value) for (; label, value) in annotations(s)]
+    strannots = annotations(s) # For the whole string, so copy only those that a region needs
     regions = Vector{UnitRange{Int}}()
     annots = Vector{Vector{Annotation}}()
     pos = first(events).pos
@@ -579,7 +593,7 @@ function eachregion(s::AnnotatedString, subregion::UnitRange{Int}=firstindex(s):
     for event in events
         if event.pos != pos
             push!(regions, pos:prevind(s, event.pos))
-            push!(annots, annotvals[activelist])
+            push!(annots, Annotation[Annotation(strannots[i]) for i in activelist])
             pos = event.pos
         end
         if event.active

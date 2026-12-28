@@ -4,10 +4,11 @@
 # Cross Platform tests for spawn. #
 ###################################
 
-using Random, Sockets, SHA
+using Random, Serialization, Sockets, SHA
 using Downloads: Downloads, download
 isdefined(Main, :samepath) || @eval Main include("testhelpers/samepath.jl")
 using Main: samepath
+isdefined(Main, :FakePTYs) || @eval Main include("testhelpers/FakePTYs.jl")
 
 valgrind_off = ccall(:jl_running_on_valgrind, Cint, ()) == 0
 
@@ -257,6 +258,25 @@ let r, t, sock
     @test fetch(t)
 end
 
+@testset "reads of a LibuvStream keep the mark" begin # issue #24465
+    nb = Base.SZ_UNBUFFERED_IO + 100
+    data = rand(UInt8, 3nb)
+    for readsome in (s -> read(s, 10), s -> read(s, nb), s -> read(s, 4nb),
+                     s -> read!(s, Vector{UInt8}(undef, nb)), readavailable, read)
+        p = Pipe()
+        Base.link_pipe!(p; reader_supports_async=true, writer_supports_async=true)
+        writer = @async (write(p, data); closewrite(p))
+        mark(p)
+        bytes = readsome(p)
+        @test !isempty(bytes) && bytes == first(data, length(bytes))
+        @test ismarked(p)
+        @test reset(p) == 0
+        @test read(p) == data
+        wait(writer)
+        close(p)
+    end
+end
+
 # issue #4535
 exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
 if valgrind_off
@@ -281,6 +301,59 @@ let out = Pipe(),
     @test_throws Base.IOError getpid(proc)
 end
 
+@testset "close flushes the send buffer" begin
+    function linked_pipe()
+        p = Pipe()
+        Base.link_pipe!(p; reader_supports_async=true, writer_supports_async=true)
+        return p.out, p.in
+    end
+    function connected_sockets()
+        server = listen(ip"127.0.0.1", 0)
+        client = connect(ip"127.0.0.1", getsockname(server)[2])
+        conn = accept(server)
+        close(server)
+        return conn, client
+    end
+    for connected in (linked_pipe, connected_sockets)
+        out, in = connected()
+        Base.buffer_writes(in, 64)
+        write(in, "hello")
+        @test bytesavailable(in.sendbuf) == 5
+        close(in)
+        @test read(out, String) == "hello"
+        close(out)
+
+        # more than the operating system takes at once
+        out, in = connected()
+        data = rand(UInt8, 8_000_000)
+        Base.buffer_writes(in, 2 * length(data))
+        write(in, data)
+        @test bytesavailable(in.sendbuf) == length(data)
+        t = @async close(in)
+        @test read(out) == data
+        wait(t)
+        close(out)
+    end
+
+    # the data cannot be written: close the stream without an error
+    out, in = linked_pipe()
+    Base.buffer_writes(in, 64)
+    write(in, "hello")
+    close(out)
+    @test close(in) === nothing
+    @test !isopen(in)
+    s = Base.buffer_writes(Base.PipeEndpoint(), 64) # not connected to anything
+    write(s, "hello")
+    @test close(s) === nothing
+
+    p = open(catcmd, "r+")
+    Base.buffer_writes(p.in, 64)
+    write(p, "hello")
+    close(p.in)
+    @test read(p, String) == "hello"
+    @test success(p)
+end
+
 @testset "closing the write end of a pipe" begin
     p = Pipe()
     Base.link_pipe!(p; reader_supports_async=true, writer_supports_async=true)
@@ -300,6 +373,69 @@ end
     @test read(p.out, String) == "b"
     @test eof(p.out)
     close(p)
+end
+
+@testset "closewrite flushes the send buffer" begin
+    server = listen(ip"127.0.0.1", 0)
+    client = connect(ip"127.0.0.1", getsockname(server)[2])
+    conn = accept(server)
+    Base.buffer_writes(client, 64)
+    write(client, "hello")
+    @test bytesavailable(client.sendbuf) == 5
+    closewrite(client)
+    @test read(conn, String) == "hello"
+    write(conn, "bye")
+    close(conn)
+    @test read(client, String) == "bye"
+    close(client)
+    close(server)
+
+    p = Pipe()
+    Base.link_pipe!(p; reader_supports_async=true, writer_supports_async=true)
+    if !isreadable(p.in) # see the next testset for duplex pipes
+        Base.buffer_writes(p.in, 64)
+        write(p.in, "hello")
+        closewrite(p.in)
+        @test read(p.out, String) == "hello"
+    end
+    close(p)
+end
+
+# Unix cannot half-close a stream that is not a socket. When closewrite fails for that
+# reason, both directions must stay open.
+Sys.iswindows() || @testset "closewrite of duplex streams that are not sockets (#65923)" begin
+    function test_closewrite_refused(s)
+        @test isreadable(s) && iswritable(s)
+        @test_throws Base._UVError("shutdown", Base.UV_ENOTSOCK) closewrite(s)
+        @test isopen(s) && isreadable(s) && iswritable(s)
+    end
+
+    pts, ptm = Main.FakePTYs.open_fake_pty()
+    tty = Base.TTY(pts)
+    test_closewrite_refused(tty)
+    close(tty)
+    Base.close_stdio(pts)
+    close(ptm)
+
+    p = Pipe()
+    Base.link_pipe!(p; reader_supports_async=true, writer_supports_async=true)
+    isreadable(p.in) && test_closewrite_refused(p.in) # e.g. on FreeBSD
+    close(p)
+
+    Sys.islinux() && mktempdir() do dir
+        path = Libc.mkfifo(joinpath(dir, "fifo"))
+        file = Base.Filesystem.open(path, Base.Filesystem.JL_O_RDWR | Base.Filesystem.JL_O_NONBLOCK)
+        s = Base.PipeEndpoint(Libc.dup(file.handle))
+        close(file)
+        test_closewrite_refused(s)
+        write(s, "unbuffered\n")
+        @test readline(s) == "unbuffered"
+        Base.buffer_writes(s, 64)
+        write(s, "buffered\n")
+        test_closewrite_refused(s)
+        @test readline(s) == "buffered"
+        close(s)
+    end
 end
 
 # issue #5904
@@ -323,6 +459,36 @@ end
         @test get(stdout, :color, col) == !col
         redirect_stdout(OLD_STDOUT)
     end
+end
+
+# C code does not expect that its standard streams are non-blocking
+Sys.islinux() && @testset "C stdio on inherited pipes" begin
+    script = """
+        # more than a pipe can hold
+        c_print(s) = for _ in 1:2000; @ccall puts((s^99)::Cstring)::Cint; end
+        println(stderr, "ready")
+        c = @ccall getchar()::Cint # waits for the input
+        c_print("a")
+        redirect_stdout(() -> nothing, devnull)
+        c_print("b") # also after a redirection
+        Libc.flush_cstdio()
+        println(c)
+        """
+    in, out, err = Pipe(), Pipe(), Pipe()
+    p = run(pipeline(`$(Base.julia_cmd()) --startup-file=no -e $script`,
+                     stdin=in, stdout=out, stderr=err), wait=false)
+    foreach(close, (in.out, out.in, err.in))
+    @test readline(err) == "ready"
+    sleep(1)
+    write(in, "x")
+    close(in)
+    sleep(1)
+    lines = readlines(out)
+    @test count(==("a"^99), lines) == 2000
+    @test count(==("b"^99), lines) == 2000
+    @test last(lines) == string(Int('x'))
+    @test read(err, String) == ""
+    @test success(p)
 end
 
 @testset "redirect_stdio" begin
@@ -393,6 +559,47 @@ end
     @test ret == "hello from stdin"
 end
 
+# issue #8765
+@testset "redirecting the output of C" begin
+    # What C has buffered goes to where stdout pointed when it was printed
+    cprint(s) = foreach(c -> @ccall(putchar(c::Cint)::Cint), codeunits(s))
+    mktempdir() do dir
+        outer = joinpath(dir, "outer.txt")
+        inner = joinpath(dir, "inner.txt")
+        redirect_stdio(stdout=outer) do
+            cprint("before, ")
+            redirect_stdio(() -> cprint("inside"), stdout=inner)
+            cprint("after")
+        end
+        @test read(outer, String) == "before, after"
+        @test read(inner, String) == "inside"
+    end
+
+    # C still line-buffers a terminal if its first output was redirected.
+    # `_exit` does not flush, so a line that is still buffered would be lost.
+    if !Sys.iswindows()
+        isdefined(Main, :FakePTYs) || @eval Main include("testhelpers/FakePTYs.jl")
+        script = """
+            redirect_stdout(() -> @ccall(puts("inside"::Cstring)::Cint), devnull)
+            @ccall puts("after"::Cstring)::Cint
+            @ccall _exit(0::Cint)::Cvoid
+            """
+        Main.FakePTYs.with_fake_pty() do pts, ptm
+            p = run(`$(Base.julia_cmd()) --startup-file=no -e $script`, devnull, pts, stderr; wait=false)
+            Base.close_stdio(pts)
+            output = UInt8[]
+            try
+                while !eof(ptm)
+                    append!(output, readavailable(ptm))
+                end
+            catch # EIO once the child has closed its end of the pty
+            end
+            @test success(p)
+            @test chomp(String(output)) == "after"
+        end
+    end
+end
+
 # issue #36136
 @testset "redirect to devnull" begin
     @test redirect_stdout(devnull) do; println("Hello") end === nothing
@@ -404,6 +611,22 @@ end
                 end
             end)
     @test ret == ""
+end
+
+if Sys.isunix()
+    @testset "standard streams that are closed at startup" begin
+        # `closed` is shell syntax, since a `Cmd` cannot close a descriptor of the child
+        function starts(closed, code)
+            script = "exec \"\$@\" $closed"
+            return success(pipeline(`$shcmd -c $script sh $(Base.julia_cmd()) --startup-file=no -e $code`;
+                                    stdout, stderr))
+        end
+        # The descriptors of the event loop must not get the numbers 0 to 2
+        @test starts("<&-", "redirect_stdin(devnull)")
+        @test starts(">&-", "redirect_stdout(devnull)")
+        @test starts("2>&-", "redirect_stderr(devnull)")
+        @test starts("<&- >&- 2>&-", "print(stdout, 1); print(stderr, 2)")
+    end
 end
 
 @testset "/dev/null as a redirect target in a command literal" begin
@@ -522,12 +745,85 @@ let fname = tempname(), p
     end
 end
 
+@testset "position of an IOStream that is passed to a child (#36069)" begin
+    mktemp() do path, _
+        # the output of the child goes between what is written before and after
+        open(path, "w") do io
+            write(io, "1\n")
+            run(pipeline(`$echocmd 2`, stdout=io))
+            write(io, "3\n")
+            run(pipeline(`$echocmd 4`, stdout=io))
+        end
+        @test read(path, String) == "1\n2\n3\n4\n"
+
+        # the stream notices that the child moved the file offset
+        open(path, "a") do io
+            @test position(io) == 8
+            run(pipeline(`$echocmd 5`, stdout=io))
+            @test filesize(io) == 10
+            @test position(io) == 10
+            write(io, "6\n")
+        end
+        @test read(path, String) == "1\n2\n3\n4\n5\n6\n"
+
+        # the child reads from where the stream is, and not from where its read-ahead ended
+        open(path) do io
+            @test readline(io) == "1"
+            @test success(pipeline(truecmd, stdin=io))
+            @test readline(io) == "2"
+            @test read(pipeline(catcmd, stdin=io), String) == "3\n4\n5\n6\n"
+            @test eof(io)
+        end
+
+        # it also writes there, and what was read before it wrote is not used again
+        open(path, "r+") do io
+            @test readline(io) == "1"
+            run(pipeline(`$echocmd X`, stdout=io))
+            @test read(io, String) == "3\n4\n5\n6\n"
+            run(pipeline(`$echocmd 7`, stdout=io))
+            skip(io, -4)
+            @test read(io, String) == "6\n7\n"
+        end
+        @test read(path, String) == "1\nX\n3\n4\n5\n6\n7\n"
+    end
+
+    if Sys.isunix()
+        # what was read ahead from a pipe can't be given back, but it is not lost
+        rd, wr = map(fd -> fdio(Base.cconvert(Cint, fd), true), Base.link_pipe(false, false))
+        write(wr, "1\n2\n")
+        run(pipeline(`$echocmd 3`, stdout=wr))
+        close(wr)
+        @test readline(rd) == "1"
+        @test success(pipeline(truecmd, stdin=rd))
+        @test read(rd, String) == "2\n3\n"
+        close(rd)
+    end
+end
+
 # issue #10994: libuv can't handle strings containing NUL
 let bad = "bad\0name"
     @test_throws ArgumentError run(`$bad`)
     @test_throws ArgumentError run(`$echocmd $bad`)
     @test_throws ArgumentError run(setenv(`$echocmd hello`, bad=>"good"))
     @test_throws ArgumentError run(setenv(`$echocmd hello`, "good"=>bad))
+end
+
+@testset "redirect to a stream with a null handle" begin
+    # Precompilation and serialization make the handle null, which must not be taken for `devnull`
+    roundtrip(x) = (io = IOBuffer(); serialize(io, x); deserialize(seekstart(io)))
+    err = ArgumentError("stream not initialized")
+    p = Pipe()
+    Base.link_pipe!(p)
+    server = listen(ip"127.0.0.1", 0)
+    @testset for orig in (p, p.in, server)
+        stream = roundtrip(orig)
+        @test_throws err run(pipeline(`$echocmd hello`, stdout=stream))
+        @test_throws err run(pipeline(`$echocmd hello`, stderr=stream))
+        @test_throws err run(pipeline(catcmd, stdin=stream))
+        @test_throws err run(`$echocmd hello`, devnull, devnull, devnull, stream)
+    end
+    close(server)
+    close(p)
 end
 
 # issue #12829
@@ -930,6 +1226,9 @@ mktempdir() do dir
     end
     @test read(outfile, String) == "tofile\n"
     @test (`$echocmd hi > $devnull`).handle === devnull
+    # `>>` to a stream is the same as `>`
+    run(`$echocmd tobuf >> $buf`)
+    @test String(take!(buf)) == "tobuf\n"
 
     # Interpolated arg in pipe
     word = "interp_arg"
@@ -1101,6 +1400,29 @@ end
     end
 end
 
+@testset "cancelling a command in shell mode" begin
+    echostr = Base.shell_escape(echocmd)
+    # a command that cancels the scope of the line, as ^C does, before it runs
+    cancelled = "$echostr \$(Base.cancel!(Base.CANCEL_TOKEN[].source))"
+    mktempdir() do dir
+        after = joinpath(dir, "after")
+        rest = "$echostr x > $(Base.shell_escape(after))"
+        for line in (cancelled, "$cancelled; $rest", "$cancelled || $rest")
+            err = Pipe()
+            redirect_stderr(err) do
+                tok = Base.CancellationToken(Base.CancellationTokenSource())
+                Base.ScopedValues.@with Base.CANCEL_TOKEN => tok shell_mode_run(line)
+            end
+            close(err.in)
+            # the error is displayed once, without a backtrace, and ends the line
+            out = read(err, String)
+            @test occursin("CancellationRequest", out)
+            @test count("\n", out) == 1
+            @test !isfile(after)
+        end
+    end
+end
+
 # equality of pipelines and redirections
 let a = pipeline(`a`, `b`), b = pipeline(`a`, `b`)
     @test a == b && hash(a) == hash(b)
@@ -1111,6 +1433,34 @@ let a = pipeline(`a`, `b`), b = pipeline(`a`, `b`)
     @test pipeline(`a`, stdout="f") != pipeline(`a`, stdout=Base.FileRedirect("f", true))
     @test pipeline(`a`, stdout=`b`) != pipeline(`a`, stderr=`b`)
     @test (`a` & `b`) == (`a` & `b`) != (`a` & `c`)
+end
+
+# `append` applies to files and is ignored for streams and commands (issue #45096)
+@testset "pipeline with append=true and a target that is not a file" begin
+    for target in (stdout, devnull, IOBuffer(), RawFD(1), `b`)
+        @test pipeline(`a`, stdout=target, append=true) == pipeline(`a`, stdout=target)
+        @test pipeline(`a`, stderr=target, append=true) == pipeline(`a`, stderr=target)
+    end
+    for append in (false, true)
+        target = Base.FileRedirect("f", append)
+        @test pipeline(`a`, stdout=target, append=true) == pipeline(`a`, stdout="f", append=true)
+        @test pipeline(`a`, stderr=target, append=true) == pipeline(`a`, stderr="f", append=true)
+    end
+    @test_throws ArgumentError pipeline(`a`, append=true)
+    oe = `$shcmd -c 'echo out; echo err >&2'`
+    mktempdir() do dir
+        log = joinpath(dir, "log")
+        write(log, "old\n")
+        buf = IOBuffer()
+        run(pipeline(oe, stdout=log, stderr=buf, append=true))
+        @test read(log, String) == "old\nout\n"
+        @test String(take!(buf)) == "err\n"
+        run(pipeline(oe, stdout=buf, stderr=log, append=true))
+        @test read(log, String) == "old\nout\nerr\n"
+        @test String(take!(buf)) == "out\n"
+        run(pipeline(oe, stdout=buf, stderr=buf, append=true))
+        @test String(take!(buf)) == "out\nerr\n"
+    end
 end
 
 # Parsing of pipelines and redirections
@@ -1907,4 +2257,21 @@ end
             @test String(take!(buf)) == "Hello Socket!\n"
         end
     end
+end
+
+@testset "copy lines from a stream to another stream" begin
+    # `write(stdout, ...)` waits and switches to the other task, so `copyline` must not hold the iolock then
+    code = """
+    @sync for i in 1:2
+        p = Base.link_pipe!(Pipe(); reader_supports_async=true, writer_supports_async=true)
+        write(p, "a\\n")
+        @async copyline(stdout, p; keep=true)
+    end
+    """
+    buf = IOBuffer()
+    p = run(pipeline(`$(Base.julia_cmd()) --startup-file=no -e $code`; stdout=buf, stderr); wait=false)
+    timedwait(() -> process_exited(p), 120.0)
+    kill(p, Base.SIGKILL) # if it hangs
+    @test success(p)
+    @test String(take!(buf)) == "a\na\n"
 end

@@ -639,6 +639,25 @@ let src = code_typed1((Integer,)) do x
     @test count(iscall((src, fresh_edge_noinlined)), src.code) == 0 # should be idempotent
 end
 
+# a callsite `@inline` applies to every match, also after one of them returned `Any`
+# https://github.com/JuliaLang/julia/issues/51270
+@noinline callsite_inline_any(x) = Base.inferencebarrier(x)
+let src = code_typed1((Union{Int8,Int16,Int32},)) do x
+        @inline callsite_inline_any(x)
+    end
+    @test count(isinvoke(:callsite_inline_any), src.code) == 0
+    @test count(iscall((src, callsite_inline_any)), src.code) == 0
+end
+@noinline callsite_inline_methods(x::Int) = Base.inferencebarrier(x)
+@noinline callsite_inline_methods(x::Symbol) = Base.inferencebarrier(x)
+@noinline callsite_inline_methods(x::AbstractString) = Base.inferencebarrier(x)
+let src = code_typed1((Any,)) do x
+        @inline callsite_inline_methods(x)
+    end
+    @test count(isinvoke(:callsite_inline_methods), src.code) == 0
+    @test count(iscall((src, callsite_inline_methods)), src.code) == 0
+end
+
 # force constant-prop' for `setproperty!`
 # https://github.com/JuliaLang/julia/pull/41882
 let code = @eval Module() begin
@@ -1359,6 +1378,54 @@ end
 
 @test f_finalizer_throws()
 
+# The registration of a finalizer must not be removed because of the effects that the finalizer
+# seemed to have while it was still being inferred
+mutable struct RecursiveFinalizer; n::Int; end
+mutable struct RecursiveSplatFinalizer; n::Int; end
+const recursive_finalizer_count = Ref(0)
+Base.@assume_effects :terminates_globally @noinline function recursive_finalizer(x)
+    x.n < 0 && return nothing
+    x.n > 0 && register_recursive_finalizer(typeof(x), x.n - 1)
+    recursive_finalizer_count[] += 1
+    return nothing
+end
+@noinline function register_recursive_finalizer(::Type{RecursiveFinalizer}, n::Int)
+    Core.finalizer(recursive_finalizer, RecursiveFinalizer(n))
+    return nothing
+end
+@noinline function register_recursive_finalizer(::Type{RecursiveSplatFinalizer}, n::Int)
+    args = (recursive_finalizer, RecursiveSplatFinalizer(n))
+    Core.finalizer(args...)
+    return nothing
+end
+for T in (RecursiveFinalizer, RecursiveSplatFinalizer)
+    recursive_finalizer_count[] = 0
+    recursive_finalizer(T(1))
+    GC.gc()
+    @test recursive_finalizer_count[] == 2
+end
+# the same for a finalizer that registers itself, without another function in the cycle
+mutable struct SelfFinalizer; n::Int; end
+mutable struct SelfSplatFinalizer; n::Int; end
+Base.@assume_effects :terminates_globally @noinline function self_finalizer(x::SelfFinalizer)
+    x.n < 0 && return nothing
+    x.n > 0 && Core.finalizer(self_finalizer, SelfFinalizer(x.n - 1))
+    recursive_finalizer_count[] += 1
+    return nothing
+end
+Base.@assume_effects :terminates_globally @noinline function self_finalizer(x::SelfSplatFinalizer)
+    x.n < 0 && return nothing
+    x.n > 0 && Core.finalizer((self_finalizer, SelfSplatFinalizer(x.n - 1))...)
+    recursive_finalizer_count[] += 1
+    return nothing
+end
+for T in (SelfFinalizer, SelfSplatFinalizer)
+    recursive_finalizer_count[] = 0
+    self_finalizer(T(1))
+    GC.gc()
+    @test recursive_finalizer_count[] == 2
+end
+
 # Test finalizers with static parameters
 mutable struct DoAllocNoEscapeSparam{T}
     x
@@ -1476,6 +1543,111 @@ let
     init_finalization_count!()
     const_finalization(IOBuffer())
     @test get_finalization_count() == 1000
+end
+
+# Test that a finalizer is not inlined if its object is stored in an object that is known
+# elsewhere, and that a callee returns
+mutable struct FinalizedInKnown; alive::Bool; end
+mutable struct KnownContainer; x::Any; end
+const known_container = KnownContainer(nothing)
+@noinline finalize_in_known!(obj::FinalizedInKnown) = (obj.alive = false; nothing)
+@noinline return_container(container::KnownContainer) = container
+function store_in_returned()
+    obj = FinalizedInKnown(true)
+    finalizer(finalize_in_known!, obj)
+    return_container(known_container).x = obj
+    nothing
+end
+# with `store_in_returned` inlined, the argument of `return_container` is the global itself
+call_store_in_returned() = (store_in_returned(); nothing)
+@eval function store_in_returned_literal()
+    obj = FinalizedInKnown(true)
+    finalizer(finalize_in_known!, obj)
+    return_container($known_container).x = obj
+    nothing
+end
+let
+    call_store_in_returned()
+    @test known_container.x.alive
+    store_in_returned_literal()
+    @test known_container.x.alive
+end
+
+# The same if the object that it is stored in is a literal in the code, which nobody returns
+@noinline store_in_container!(container::KnownContainer, @nospecialize(x)) = (container.x = x; nothing)
+@eval function store_in_literal()
+    obj = FinalizedInKnown(true)
+    finalizer(finalize_in_known!, obj)
+    store_in_container!($known_container, obj)
+end
+@eval function store_in_selected_literal(c::Bool)
+    obj = FinalizedInKnown(true)
+    finalizer(finalize_in_known!, obj)
+    container = c ? $known_container : KnownContainer(nothing)
+    container.x = obj
+    nothing
+end
+let
+    store_in_literal()
+    @test known_container.x.alive
+    store_in_selected_literal(true)
+    @test known_container.x.alive
+end
+
+# The same if the container is taken out of another object, by this function or by a callee
+mutable struct MutableOuter; container::KnownContainer; end
+struct ImmutableOuter; container::KnownContainer; end
+@noinline get_container(outer::ImmutableOuter) = outer.container
+@noinline get_container(outer::Tuple{KnownContainer,Int}) = outer[1]
+@noinline get_container(outer::Core.SimpleVector) = outer[1]::KnownContainer
+@noinline get_known_svec(c::Bool) = c ? Core.svec(known_container) : Core.svec(KnownContainer(nothing))
+@eval function store_in_loaded_literal()
+    outer = MutableOuter($known_container)
+    obj = FinalizedInKnown(true)
+    finalizer(finalize_in_known!, obj)
+    outer.container.x = obj
+    nothing
+end
+function store_in_unwrapped()
+    obj = FinalizedInKnown(true)
+    finalizer(finalize_in_known!, obj)
+    get_container(ImmutableOuter(known_container)).x = obj
+    nothing
+end
+function store_in_tuple_element(i::Int)
+    obj = FinalizedInKnown(true)
+    finalizer(finalize_in_known!, obj)
+    get_container((known_container, i)).x = obj
+    nothing
+end
+function store_in_svec_element(c::Bool)
+    obj = FinalizedInKnown(true)
+    finalizer(finalize_in_known!, obj)
+    get_container(get_known_svec(c)).x = obj
+    nothing
+end
+# the callee has no effects, and a `SimpleVector` is identity-free
+const known_container_svec = Core.svec(known_container)
+@noinline maybe_get_container(outer::Core.SimpleVector, c::Bool) = c ? outer[1] : nothing
+@noinline function store_in_known_svec!(@nospecialize(x), c::Bool)
+    container = maybe_get_container(known_container_svec, c)
+    container isa KnownContainer && (container.x = x)
+    nothing
+end
+function store_in_known_svec_element(c::Bool)
+    obj = FinalizedInKnown(true)
+    finalizer(finalize_in_known!, obj)
+    store_in_known_svec!(obj, c)
+    nothing
+end
+let
+    for store in (store_in_loaded_literal, store_in_unwrapped,
+                  () -> store_in_tuple_element(1), () -> store_in_svec_element(true),
+                  () -> store_in_known_svec_element(true))
+        known_container.x = nothing
+        store()
+        @test known_container.x.alive
+    end
 end
 
 # Test that finalizers that don't do anything are just erased from the IR
@@ -1641,7 +1813,7 @@ end
 let src = code_typed1((Int,)) do x
         xs = finalizer(Ref(x)) do obj
             @noinline
-            Base.@assume_effects :nothrow :notaskstate
+            Base.@assume_effects :nothrow :notaskstate :terminates_globally
             Core.println("finalizing: ", obj[])
         end
         Base.@assume_effects :nothrow @noinline println("xs[] = ", @inline xs[])
@@ -1652,7 +1824,7 @@ end
 let src = code_typed1((Int,)) do x
         xs = finalizer(Ref(x)) do obj
             @noinline
-            Base.@assume_effects :nothrow :notaskstate
+            Base.@assume_effects :nothrow :notaskstate :terminates_globally
             Core.println("finalizing: ", obj[])
         end
         Base.@assume_effects :nothrow @noinline println("xs[] = ", @inline xs[])
@@ -1662,6 +1834,257 @@ let src = code_typed1((Int,)) do x
     @test count(iscall((src, getfield)), src.code) == 0
     @test count(iscall((src, setfield!)), src.code) == 1
 end
+
+# An inlined finalizer must run once for each time it is registered, after the last use of the
+# object. This doesn't count calls by the GC.
+function count_inlined_finalizers(@nospecialize(f), args...)
+    Base.code_ircode(f, map(typeof, args)) # throws if the IR is invalid, instead of aborting
+    prev = GC.enable(false)
+    init_finalization_count!()
+    f(args...)
+    n = get_finalization_count()
+    GC.enable(prev)
+    return n
+end
+# so that an object can be the finalizer of another one
+(o::DoAllocWithFieldInter)(::DoAllocWithFieldInter) = add_to_field!(o, 1)
+@noinline add_to_field!(o, n) = (o.x += n; nothing)
+@testset "insertion point of inlined finalizers" begin
+    # the block after the last use is in a loop
+    function f1(n)
+        o = DoAllocWithField(1)
+        n[] > 5 && (o.x = 2)
+        while n[] > 0
+            n[] -= 1
+        end
+    end
+    @test count_inlined_finalizers(f1, Ref(3)) == 0
+    # registered in a loop
+    function f2(n)
+        o = DoAllocWithFieldInter(1)
+        @label again
+        register_finalizer!(o)
+        (n -= 1) > 0 && @goto again
+        return o.x
+    end
+    @test count_inlined_finalizers(f2, 3) == 0
+    # not always registered
+    function f3(c)
+        o = DoAllocWithFieldInter(1)
+        c && register_finalizer!(o)
+        return o.x
+    end
+    @test count_inlined_finalizers(f3, false) == 0
+    # read or written after a block that is on all paths
+    function f4(use, n)
+        s = 0
+        while true
+            o = DoAllocWithField(1)
+            n == 0 && return s
+            s += use(o)
+            n -= 1
+        end
+    end
+    @test count_inlined_finalizers(f4, o -> o.x, 3) == 0
+    @test count_inlined_finalizers(f4, o -> (o.x = 2), 3) == 0
+    # registered and used in one block, with a call that may throw in between
+    function f5()
+        o = DoAllocWithField(1)
+        yield()
+        return o.x
+    end
+    @test count_inlined_finalizers(f5) == 0
+    # The outer `try` is repeated after an exception. If this loop was written in `f6`, `o` would
+    # get φ-nodes, and its finalizer would not be inlined anyway.
+    @inline retry(f) = while true; try; return f(); catch; end; end
+    function f6()
+        o = DoAllocWithFieldInter(1)
+        retry() do
+            @inline
+            try
+                register_finalizer!(o)
+                o.x = 2
+                yield()
+            catch
+            end
+            yield()
+        end
+    end
+    @test count_inlined_finalizers(f6) == 0
+    # one loop was left before, and the other one allocates a new object
+    function f7()
+        while true
+            try
+                o = DoAllocWithFieldInter(1)
+                retry(yield)
+                register_finalizer!(o)
+                o.x = 2
+                yield()
+                return
+            catch
+            end
+        end
+    end
+    @test count_inlined_finalizers(f7) == 2
+    # a use in another block than the one that is on all paths (#65809)
+    function f8(c1, c2)
+        o = DoAllocWithField(1)
+        c1 && @goto first
+        c2 && @goto first
+        @label last
+        return o.x
+        @label first
+        o.x += 1
+        @goto last
+    end
+    @test count_inlined_finalizers(f8, false, false) == 1
+    # SROA inserts a φ-node for `y[]`
+    function f9(c)
+        y = Ref(0)
+        o = DoAllocWithField(0)
+        c ? (y[] = o.x = 1) : (y[] = o.x = 2)
+        return y[]
+    end
+    @test count_inlined_finalizers(f9, true) == 1
+    # The block has only φ-nodes. SROA replaces the one for `t`, and the finalizer needs a tuple.
+    function f10(c, n)
+        o = DoAllocWithFieldInter(0)
+        finalizer((os...) -> add_finalization_count!((@inbounds os[1]).x), o)
+        c ? (o.x = y = 1; t = (1, 2.0)) : (o.x = y = n; t = (n, 3.0))
+        i = 0
+        while i < n
+            i += t[1] + y
+        end
+        return i
+    end
+    @test count_inlined_finalizers(f10, true, 2) == 1
+    # an `r[]` that is never read is not an alias of `o`
+    function f11()
+        o = DoAllocWithField(1)
+        r = Ref{Any}()
+        r[] = o
+        return
+    end
+    @test count_inlined_finalizers(f11) == 1
+    # `o` is used in the finalizer of `o2`, which is inlined first, and after that. The two
+    # finalizers can run in any order.
+    function f12()
+        o2 = DoAllocWithFieldInter(0)
+        o = register_finalizer!(DoAllocWithFieldInter(0))
+        finalizer(o, o2)
+        add_to_field!(o, 10)
+        return
+    end
+    @test count_inlined_finalizers(f12) in (10, 11)
+    # the finalizer of `o2` is inlined in front of a `GotoIfNot`
+    function f13(c)
+        o2 = DoAllocWithFieldInter(0)
+        o = register_finalizer!(DoAllocWithFieldInter(1))
+        finalizer(o, o2)
+        y = c ? (o2.x = 1; false) : (o2.x = 2; true)
+        return y ? 1 : 2
+    end
+    @test count_inlined_finalizers(f13, true) in (1, 2)
+    # `GC.@preserve` that is left early (#65628), unlike the one before it. The function resets the
+    # count, so only a call after that counts.
+    function f14()
+        o = DoAllocWithField(1)
+        GC.@preserve o o.x = 1
+        GC.@preserve o return init_finalization_count!()
+    end
+    @test count_inlined_finalizers(f14) == 1
+    # left early in the last iteration only
+    function f15(n)
+        o = DoAllocWithField(1)
+        while true
+            GC.@preserve o if n == 0
+                o.x = 2
+                return init_finalization_count!()
+            end
+            n -= 1
+        end
+    end
+    @test count_inlined_finalizers(f15, 3) == 2
+    # entered again from the code behind it
+    function f16(n)
+        o = DoAllocWithField(1)
+        GC.@preserve o if n == 0
+            @label inside
+            return init_finalization_count!()
+        end
+        @goto inside
+    end
+    @test count_inlined_finalizers(f16, 1) == 1
+    # `1 ÷ n` is also reached without the `GC.@preserve`
+    function f17(n)
+        if n > 0
+            o = DoAllocWithField(1)
+            GC.@preserve o (init_finalization_count!(); @goto out)
+        end
+        @label out
+        return 1 ÷ n
+    end
+    @test count_inlined_finalizers(f17, 1) == 1
+    # never left, so this can't be called
+    function f18()
+        o = DoAllocWithField(1)
+        GC.@preserve o while true end
+    end
+    let src = code_typed1(f18, ())
+        @test count(iscall((src, Core.finalizer)), src.code) == 1
+    end
+    # `h` still holds the object of the last iteration, before and after the next one is allocated
+    function f19(n)
+        h = Ref{Any}()
+        while true
+            GC.@preserve h (n -= 1)
+            o = DoAllocWithField(1)
+            h[] = o
+            n > 0 || return
+        end
+    end
+    @test count_inlined_finalizers(f19, 3) == 0
+    function f20(n)
+        h = Ref{Any}()
+        while true
+            o = DoAllocWithField(1)
+            v = (h, n)
+            GC.@preserve v (n -= 1)
+            h[] = o
+            n > 0 || return
+        end
+    end
+    @test count_inlined_finalizers(f20, 3) == 0
+    # this one is new in each iteration
+    function f21(n)
+        while true
+            o = DoAllocWithField(1)
+            h = Ref{Any}(o)
+            GC.@preserve h (n -= 1)
+            n > 0 || return
+        end
+    end
+    @test count_inlined_finalizers(f21, 3) == 3
+    # a `String` can't hold an object
+    @noinline use_string(o::DoAllocWithField, s::String) = (o.x = 1; nothing)
+    @noinline make_string(n) = Base.inferencebarrier("a")::String
+    function f22(n)
+        s = make_string(n)
+        while true
+            o = DoAllocWithField(1)
+            use_string(o, s)
+            (n -= 1) > 0 || return
+        end
+    end
+    @test count_inlined_finalizers(f22, 3) == 3
+end
+# A finalizer that may not terminate could wait for what the function does after the last use.
+function finalizer_with_loop(n)
+    o = DoAllocWithFieldInter(n)
+    finalizer(o -> while o.x > 0; o.x -= 1; add_finalization_count!(1); end, o)
+    return
+end
+@test count_inlined_finalizers(finalizer_with_loop, 3) == 0
 
 # optimize `[push!|pushfirst!](::Vector{Any}, x...)`
 @testset "optimize `$f(::Vector{Any}, x...)`" for f = Any[push!, pushfirst!]
@@ -2487,7 +2910,7 @@ function foreign_alloc(::Type{T}, length) where T
     ptr = Base.unsafe_convert(Ptr{T}, ptr)
     obj = ForeignBuffer{T}(ptr)
     return finalizer(obj) do obj
-        Base.@assume_effects :notaskstate :nothrow
+        Base.@assume_effects :notaskstate :nothrow :terminates_globally
         @atomic foreign_buffer_checker.finalized = true
         Libc.free(obj.ptr)
     end
@@ -2508,6 +2931,13 @@ end
 let;Base.Experimental.@force_compile
     f_EA_finalizer(42000)
     @test foreign_buffer_checker.finalized
+end
+
+# A number that a callee without effects returns isn't an alias of its argument
+@noinline kind_of_buffer(x, c::Bool) = x isa ForeignBuffer ? (c ? 1 : 2) : 3
+f_EA_finalizer_number(N::Int, c::Bool) = kind_of_buffer(foreign_alloc(Float64, N), c)
+let src = code_typed1(f_EA_finalizer_number, (Int,Bool))
+    @test count(iscall((src, Core.finalizer)), src.code) == 0
 end
 
 # JuliaLang/julia#56422:
@@ -2626,6 +3056,18 @@ let m = Module()
     @test assign_cost == Compiler.T_FFUNC_COST[Compiler.find_tfunc(Core.setglobal!)]
 end
 
+# `muladd` and `fma` must not cost more than the multiplication and addition they replace, or
+# `evalpoly` is inlined for fewer coefficients than Horner's rule written out with `*` and `+`
+let cost(f) = Compiler.T_IFUNC_COST[Int(reinterpret(Int32, f)) + 1]
+    mul_add_cost = cost(Core.Intrinsics.mul_float) + cost(Core.Intrinsics.add_float)
+    @test cost(Core.Intrinsics.muladd_float) <= mul_add_cost
+    @test cost(Core.Intrinsics.fma_float) <= mul_add_cost
+end
+let src = code_typed1((x, p) -> evalpoly(x, p), (Float64, NTuple{20,Float64}))
+    @test count(isinvoke(:evalpoly), src.code) == 0
+    @test count(iscall((src, Core.Intrinsics.muladd_float)), src.code) == 19
+end
+
 # `typename` of a non-constant `DataType` is inlined rather than left as a dynamic call,
 # and still folds for a constant argument
 let src = code_typed1((DataType,)) do x
@@ -2679,6 +3121,39 @@ let src = code_typed1((Int,); interp=MaxInlineThreshold()) do x
     @test count(isinvoke(:tuple_return_inline), src.code) == 0
 end
 
+# Inline a callee that starts with a loop into code that only the optimizer finds to be dead,
+# because the callee before it never returns
+@noinline more() = rand(Bool) || error()
+@inline function loop_forever()
+    r = Ref(true)
+    while r[]
+        more()
+    end
+end
+@inline start_with_loop() = while more() end
+function start_with_loop_dead(c::Bool)
+    if c
+        loop_forever()
+        start_with_loop()
+    end
+    return c
+end
+let ir = only(Base.code_ircode(start_with_loop_dead, (Bool,)))[1]
+    @test Compiler.verify_ir(ir) === nothing
+end
+
+# inlining does not turn an undefined type parameter into an undefined local variable
+undef_sparam_callee(x::Union{Vector{T},Int}) where {T} = T
+undef_sparam_caller(r) = undef_sparam_callee(r[])
+let r = Ref{Union{Vector{Int},Int}}(1)
+    src = code_typed1(undef_sparam_caller, (typeof(r),))
+    @test count(isinvoke(:undef_sparam_callee), src.code) == 0
+    @test any(x -> isexpr(x, :throw_undef_if_not, 3), src.code)
+    @test_throws UndefVarError(:T, :static_parameter) undef_sparam_caller(r)
+    r[] = [1]
+    @test undef_sparam_caller(r) === Int
+end
+
 # a one-argument `typeassert` call, which always throws
 one_arg_typeassert(x, c) = c ? Core.typeassert(x) : 1
 @test only(code_typed(one_arg_typeassert, (Int, Bool)))[2] === Int
@@ -2689,6 +3164,22 @@ let ir = first(only(Base.code_ircode(llvmcall_add_one, (Int32,))))
     i = findfirst(iscall((ir, Core.Intrinsics.llvmcall)), ir.stmts.stmt)::Int
     cost = Compiler.statement_cost(ir.stmts.stmt[i], i, ir, ir.sptypes, Compiler.OptimizationParams())
     @test cost == Compiler.T_IFUNC_COST[Int(reinterpret(Int32, Core.Intrinsics.llvmcall)) + 1]
+end
+
+# A φ-node can refer over the back edge to a statement that turns out to be just an argument
+Base.@assume_effects :foldable @inline function late_argument(n, k, c)
+    acc = w = 0
+    for i in 1:n
+        acc += w
+        w = c ? k : -acc # semi-concrete evaluation removes the branch
+    end
+    return acc
+end
+late_argument_caller(k, n) = late_argument(n, k, true)
+let ir = first(only(Base.code_ircode(late_argument_caller, (Int, Int))))
+    @test !any(isinvoke(:late_argument), ir.stmts.stmt)
+    ir.argtypes[1] = Tuple{}
+    @test Core.OpaqueClosure(ir)(100, 3) == 200
 end
 
 end # module inline_tests

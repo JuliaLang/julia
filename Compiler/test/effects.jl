@@ -51,6 +51,34 @@ for (T, order) in ((MemoryRef{Int}, :not_atomic), (MemoryRef{Union{Int,Nothing}}
 end
 @test UndefRefError <: Base.infer_exception_type(m -> m[1], (AtomicMemory{Union{Int,Nothing}},))
 
+# these builtins check the memory order also if the bounds check is disabled
+for T in (Memory{Int}, AtomicMemory{Int}),
+    order in (:not_atomic, :unordered, :monotonic, :acquire, :release, :acquire_release, :sequentially_consistent, :other),
+    (f, args) in ((Core.memoryrefget, ()), (Core.const_memoryrefget, ()), (Core.memoryref_isassigned, ()),
+                  (Core.memoryrefunset!, ()), (Core.memoryrefset!, (1,)))
+    ref = memoryref(T(undef, 1))
+    nothrow = try
+        Base.inferencebarrier(f)(ref, args..., order, false)
+        true
+    catch err
+        err isa ConcurrencyViolationError || rethrow()
+        false
+    end
+    argtypes = Any[typeof(ref), map(Core.Const, args)..., Core.Const(order), Core.Const(false)]
+    @test Compiler.builtin_nothrow(Compiler.fallback_lattice, f, argtypes, Any) === nothrow
+end
+@test !Compiler.builtin_nothrow(Compiler.fallback_lattice, Core.memoryrefget,
+    Any[MemoryRef{Int}, Symbol, Core.Const(false)], Any)
+@test !Compiler.builtin_nothrow(Compiler.fallback_lattice, Core.memoryrefget,
+    Any[GenericMemoryRef{<:Any,Int}, Core.Const(:not_atomic), Core.Const(false)], Any)
+memoryset_wrong_order(ref) = try
+    Core.memoryrefset!(ref, 1, :monotonic, false)
+    nothing
+catch err
+    typeof(err)
+end
+@test memoryset_wrong_order(memoryref(Memory{Int}(undef, 1))) === ConcurrencyViolationError
+
 # Test that effect modeling for return_type doesn't incorrectly pick
 # up the effects of the function being analyzed
 f_throws() = error()
@@ -318,6 +346,23 @@ for f in (recur_reach1, recur_reach2, recur_reach3)
     @test !Compiler.is_noub(effects) && !Compiler.is_effect_free(effects)
 end
 
+# `:nortcall` override (https://github.com/JuliaLang/julia/issues/64893)
+rtcall64893(@nospecialize(T)) = Core.Compiler.return_type(identity, Tuple{T})
+Base.@assume_effects :nortcall nortcall64893(@nospecialize(T)) = rtcall64893(T)
+@test !Compiler.is_nortcall(Base.infer_effects(rtcall64893, (Type,)))
+@test Compiler.is_nortcall(Base.infer_effects(nortcall64893, (Type,)))
+@test Base.infer_effects((Type,)) do T
+    Base.@assume_effects :nortcall
+    rtcall64893(T)
+end |> Compiler.is_nortcall
+@test Base.infer_effects((Type,)) do T
+    Base.@assume_effects :nortcall rtcall64893(T)
+end |> Compiler.is_nortcall
+@test Base.infer_effects((Type,)) do T
+    Base.@assume_effects :foldable !:nortcall
+    rtcall64893(T)
+end |> !Compiler.is_nortcall
+
 # anonymous function support for `@assume_effects`
 @test fully_eliminated() do
     map((2,3,4)) do x
@@ -332,6 +377,60 @@ end
         return res
     end
 end
+
+# `@assume_effects` in the code that a `@generated` function returns (issue #60711)
+@generated generated_override(x) = x <: Integer ?
+    :(Base.@assume_effects :total; rand()) : :(rand())
+@test Compiler.is_foldable_nothrow(Base.infer_effects(generated_override, (Int,)))
+@test !Compiler.is_consistent(Base.infer_effects(generated_override, (Float64,)))
+@test fully_eliminated(() -> (generated_override(1); nothing))
+@test !fully_eliminated(() -> (generated_override(1.0); nothing))
+Base.@assume_effects :nothrow @generated generated_override_both() =
+    :(Base.@assume_effects :effect_free; rand())
+let effects = Base.infer_effects(generated_override_both)
+    @test Compiler.is_nothrow(effects) && Compiler.is_effect_free(effects)
+    @test !Compiler.is_consistent(effects)
+end
+# it applies to calls that lead back to the function, also from other functions
+@generated generated_recur1(x) = quote
+    Base.@assume_effects :terminates_globally
+    x == 0 && return 1
+    0 ≤ x < 20 || error("bad fact")
+    return generated_recur2(x)
+end
+generated_recur2(x) = x * generated_recur1(x-1)
+@test Compiler.is_foldable(Base.infer_effects(x -> generated_recur1(x), (Int,)))
+@test Compiler.is_foldable(Base.infer_effects(x -> generated_recur2(x), (Int,)))
+@test fully_eliminated(() -> generated_recur1(12) + generated_recur2(12))
+# and in semi-concrete evaluation
+@generated generated_recur3(x, n) = quote
+    Base.@assume_effects :terminates_globally
+    n == 0 ? x : x + generated_recur3(1.0, n - 1)
+end
+@test !any(isinvoke(:generated_recur3), get_code(x -> generated_recur3(x, 3), (Float64,)))
+# but if a generator derives a `CodeInfo` from the code of some method, the settings
+# of that method say nothing about the result
+global generated_derived_count::Int = 0
+generated_derived_callee() = 1
+generated_derived_counting_callee() = (global generated_derived_count += 1)
+Base.@assume_effects :total generated_derived_from() = generated_derived_callee()
+const generated_derived_method = only(methods(generated_derived_from))
+function generated_derived_gen(::UInt, ::Method, @nospecialize self)
+    src = Base.uncompressed_ir(generated_derived_method)
+    replace_callee(@nospecialize x) =
+        x === GlobalRef(@__MODULE__, :generated_derived_callee) ?
+            GlobalRef(@__MODULE__, :generated_derived_counting_callee) :
+        x isa Expr ? Expr(x.head, Any[replace_callee(a) for a in x.args]...) : x
+    src.code = Any[replace_callee(x) for x in src.code]
+    return src
+end
+@eval function generated_derived()
+    $(Expr(:meta, :generated, generated_derived_gen))
+    $(Expr(:meta, :generated_only))
+end
+@test !Compiler.is_effect_free(Base.infer_effects(generated_derived))
+(() -> (generated_derived(); nothing))()
+@test generated_derived_count == 1
 
 # control flow backedge should taint `terminates`
 @test Base.infer_effects((Int,)) do n
@@ -396,6 +495,40 @@ end |> !Compiler.is_consistent
     end
     return nothing
 end |> Compiler.is_foldable
+# an allocation that is returned as an element of a `SimpleVector`
+@noinline new_in_svec(n::Int) = Core.svec(Ref(n))
+@noinline new_in_svec_field(n::Int) = Some(Core.svec(Ref(n)))
+@test !Compiler.is_consistent(Base.infer_effects(new_in_svec, (Int,)))
+@test !Compiler.is_consistent(Base.infer_effects(new_in_svec_field, (Int,)))
+@test !(() -> new_in_svec(1) === new_in_svec(1))()
+@test !(() -> new_in_svec_field(1) === new_in_svec_field(1))()
+@test Base.infer_effects((Int,)) do x
+    return Core.svec(Ref(x)[], :a) # the `Ref` is not returned
+end |> Compiler.is_consistent
+
+# a `NamedTuple` of unknown type can hold a mutable object
+struct NamedTupleField
+    nt::NamedTuple
+end
+const global_namedtuple_field = NamedTupleField((a = Ref(1),))
+read_namedtuple_field(x) = (x.nt.a::Base.RefValue{Int})[]
+read_global_namedtuple_field() = read_namedtuple_field(global_namedtuple_field)
+@test !Compiler.is_consistent(Base.infer_effects(read_namedtuple_field, (NamedTupleField,)))
+@test read_global_namedtuple_field() == 1
+global_namedtuple_field.nt.a[] = 2
+@test read_global_namedtuple_field() == 2
+@noinline function write_namedtuple!(@nospecialize(nt::NamedTuple{(:a,)}))
+    a = nt.a
+    a isa Base.RefValue{Int} && (a[] = 3)
+    return nothing
+end
+call_write_namedtuple!(@nospecialize(x)) = (x isa NamedTuple{(:a,)} && write_namedtuple!(x); nothing)
+@test !Compiler.is_effect_free(Base.infer_effects(write_namedtuple!, (NamedTuple{(:a,)},)))
+call_write_namedtuple!(global_namedtuple_field.nt)
+@test global_namedtuple_field.nt.a[] == 3
+@noinline new_in_namedtuple(n::Int) = NamedTupleField((a = Ref(n),))
+@test !Compiler.is_consistent(Base.infer_effects(new_in_namedtuple, (Int,)))
+@test !(() -> new_in_namedtuple(1) === new_in_namedtuple(1))()
 
 # :the_exception expression should taint :consistent-cy
 global inconsistent_var::Int = 42
@@ -473,6 +606,45 @@ end |> Compiler.is_consistent
 @test Base.infer_effects() do
     Maybe{Some{Base.RefValue{Int}}}()
 end |> Compiler.is_consistent
+# a `Union` field may be stored inline, too
+@test Base.infer_effects() do
+    Maybe{Union{Int,Float64}}()
+end |> !Compiler.is_consistent
+@test Base.infer_effects() do
+    Maybe{Union{Int,String}}()
+end |> Compiler.is_consistent
+mutable struct UninitField{T}
+    a::Int
+    x::T
+    UninitField{T}() where T = new{T}(1)
+end
+@noinline getfield_a(x::UninitField) = x.a
+@noinline read_uninit(::Type{T}) where T = (x = UninitField{T}(); getfield_a(x) == 1 ? x.x : nothing)
+read_uninit_union() = read_uninit(Union{Int,Float64})
+@test Base.infer_effects(read_uninit_union) |> !Compiler.is_consistent
+@test !fully_eliminated() do
+    read_uninit_union() # this call shouldn't be concrete evaluated
+end
+# whether the field is stored inline may depend on a type that isn't known
+@test Base.infer_effects((Type{<:Real},)) do T
+    Maybe{T}()
+end |> !Compiler.is_consistent
+read_uninit_unknown() = (T = Ref{Any}(Int); read_uninit(T[])::Int)
+@test Base.infer_effects(read_uninit_unknown) |> !Compiler.is_consistent
+@test !fully_eliminated() do
+    read_uninit_unknown() # this call shouldn't be concrete evaluated
+end
+struct UninitUnknown{T,S}
+    x::T
+    y::S
+    z::Union{Nothing,Vector{T}}
+    UninitUnknown{T,S}(x) where {T,S} = new{T,S}(x)
+end
+@eval new_uninit_unknown(::Type{T}, ::Type{S}, x) where {T,S} =
+    $(Expr(:new, :(UninitUnknown{T,S}), :x))
+for (S, consistent) in (Int => false, Union{Int,Float64} => false, Union{Int,String} => true, String => true)
+    @test Compiler.is_consistent(Base.infer_effects(new_uninit_unknown, (Type{<:Real},Type{S},Any))) == consistent
+end
 # the field type of an uninitialized inline field may have no layout
 mutable struct UninitSubArray{T<:Real}
     a::Int
@@ -1250,6 +1422,29 @@ gotoifnot_throw_check_48583(x) = x ? x : 0
 @test !Compiler.is_nothrow(Base.infer_effects(gotoifnot_throw_check_48583, (Missing,)))
 @test !Compiler.is_nothrow(Base.infer_effects(gotoifnot_throw_check_48583, (Any,)))
 @test Compiler.is_nothrow(Base.infer_effects(gotoifnot_throw_check_48583, (Bool,)))
+# also when the condition of a loop is known to be a `Bool` only in the first round
+function loop_condition_becomes_nonbool(a::Union{Bool,Nothing})
+    a isa Bool || return 0
+    i = 0
+    while i < 4 && a
+        i += 1
+        a = nothing
+    end
+    return 1
+end
+function branch_condition_becomes_nonbool(n::Int, y::Int)
+    c = true
+    for _ = 1:n
+        c ? nothing : nothing
+        c = y
+    end
+    return 1
+end
+@test !Compiler.is_nothrow(Base.infer_effects(loop_condition_becomes_nonbool, (Union{Bool,Nothing},)))
+@test !Compiler.is_nothrow(Base.infer_effects(branch_condition_becomes_nonbool, (Int, Int)))
+let caught(f, args...) = try; @noinline f(args...); nothing; catch err; err; end
+    @test caught(loop_condition_becomes_nonbool, true) isa TypeError
+end
 
 # unknown :static_parameter should taint :nothrow
 # https://github.com/JuliaLang/julia/issues/46771
@@ -1519,6 +1714,42 @@ end
 @test_broken Compiler.is_effect_free(Base.infer_effects(set_arr_with_unused_arg_2, (Vector{Int},)))
 @test_broken Compiler.is_effect_free_if_inaccessiblememonly(Base.infer_effects(set_arg_arr!, (Vector{Int},)))
 
+# EA must not take an object that a callee returned for a new one: it may be known elsewhere
+mutable struct ReturnedObject; x::Int; end
+struct ReturnedHolder; obj::ReturnedObject; end
+const known_object1, known_object2 = ReturnedObject(0), ReturnedObject(0)
+const known_svec = Core.svec(known_object1)
+@noinline set_returned!(obj::ReturnedObject, x::Int) = (obj.x = x; nothing)
+@noinline set_returned!(holder::ReturnedHolder, x::Int) = (holder.obj.x = x; nothing)
+Base.@assume_effects :nothrow @noinline set_returned!(sv::Core.SimpleVector, x::Int) =
+    ((sv[1]::ReturnedObject).x = x; nothing)
+# each of these writes to an object of its own, so that EA runs on it
+@noinline return_new(x::Int) = (obj = ReturnedObject(x); set_returned!(obj, 1); obj)
+@noinline return_argument(obj::ReturnedObject) = (set_returned!(ReturnedObject(0), 1); obj)
+@noinline return_field(holder::ReturnedHolder) = (set_returned!(ReturnedObject(0), 1); holder.obj)
+@noinline return_known(x::Int) =
+    (set_returned!(ReturnedObject(0), 1); x > 0 ? known_object1 : known_object2)
+@noinline return_new_with_known(x::Int) =
+    (set_returned!(ReturnedObject(0), 1); ReturnedHolder(x > 0 ? known_object1 : known_object2))
+@noinline return_svec(x::Int) = x > 0 ? known_svec : Core.svec(known_object2)
+@noinline set_returned_new!(x::Int) = set_returned!(return_new(x), x)
+@noinline set_returned_new_argument!(x::Int) = set_returned!(return_argument(return_new(x)), x)
+@noinline set_returned_new_field!(x::Int) = set_returned!(return_field(ReturnedHolder(return_new(x))), x)
+@noinline set_returned_known!(x::Int) = set_returned!(return_known(x), x)
+@noinline set_returned_known_argument!(x::Int) = set_returned!(return_argument(return_known(x)), x)
+@noinline set_returned_known_field!(x::Int) = set_returned!(return_field(return_new_with_known(x)), x)
+@noinline set_returned_new_with_known!(x::Int) = set_returned!(return_new_with_known(x), x)
+@noinline set_returned_svec!(x::Int) = set_returned!(return_svec(x), x)
+for func in (set_returned_new!, set_returned_new_argument!, set_returned_new_field!)
+    @test Compiler.is_effect_free(Base.infer_effects(func, (Int,)))
+end
+for func in (set_returned_known!, set_returned_known_argument!, set_returned_known_field!,
+             set_returned_new_with_known!, set_returned_svec!)
+    @test !Compiler.is_effect_free(Base.infer_effects(func, (Int,)))
+    known_object1.x = 0
+    @test @eval ((x) -> ($func(x); known_object1.x))(41) == 41
+end
+
 # EA-based refinement of :effect_free
 function f_EA_refine(ax, b)
     bx = Ref{Any}()
@@ -1526,6 +1757,31 @@ function f_EA_refine(ax, b)
     return ax[] + b
 end
 @test Compiler.is_effect_free(Base.infer_effects(f_EA_refine, (Base.RefValue{Int},Int)))
+
+# A call that writes only to its argument in the first round of a loop, and also to a global
+# in the later ones, must not be refined to :effect_free
+mutable struct EALoopType; T::DataType; end
+const ea_loop_type = EALoopType(Float64)
+const ea_loop_count = Ref(0)
+@noinline function ea_loop_set!(x::Base.RefValue{Int}, @nospecialize(T::DataType))
+    x[] = 1
+    T === Int || (ea_loop_count[] += 1)
+    return nothing
+end
+Base.@assume_effects :terminates_locally function ea_loop(n::Int)
+    T = Int
+    i = 0
+    while i < n
+        ea_loop_set!(Ref(0), T)
+        T = ea_loop_type.T
+        i += 1
+    end
+    return nothing
+end
+@test !Compiler.is_effect_free(Base.infer_effects(ea_loop, (Int,)))
+ea_loop_caller() = (@noinline(ea_loop(3)); nothing)
+ea_loop_caller()
+@test ea_loop_count[] == 2
 
 function issue51837(; openquotechar::Char, newlinechar::Char)
     ncodeunits(openquotechar) == 1 || throw(ArgumentError("`openquotechar` must be a single-byte character"))
@@ -1705,6 +1961,50 @@ end
     return res
 end |> Compiler.is_terminates
 
+# in such a block, a jump has no value that is used, but it must not be removed
+assumed_branch(x::Int, y::Int) = Base.@assume_effects :total x > 0 ? y : -y
+function assumed_loop(n::Int)
+    return Base.@assume_effects :total begin
+        s = 0
+        while n > 0
+            n -= 1
+            s += n
+        end
+        s
+    end
+end
+function assumed_try(x::String)
+    return Base.@assume_effects :foldable begin
+        try
+            parse(Int, x)
+        catch
+            0
+        end
+    end
+end
+for (f, tt) in ((assumed_branch, (Int, Int)), (assumed_loop, (Int,)))
+    @test count(@nospecialize(x) -> x isa Core.GotoIfNot, code_typed1(f, tt).code) == 1
+end
+let code = code_typed1(assumed_try, (String,)).code
+    @test count(@nospecialize(x) -> x isa Core.EnterNode, code) == 1
+    @test any(@nospecialize(x) -> isexpr(x, :leave), code)
+end
+@test assumed_branch(1, 5) == 5
+@test assumed_branch(-1, 5) == -5
+@test assumed_loop(10) == 45
+@test assumed_try("5") == 5
+@test assumed_try("a") == 0
+
+# nor what must stay together with another statement of the block
+let code = code_typed1((Vector{Int},)) do x
+        Base.@assume_effects :total GC.@preserve x unsafe_load(pointer(x))
+    end.code
+    @test any(@nospecialize(x) -> isexpr(x, :gc_preserve_begin), code)
+    @test any(@nospecialize(x) -> isexpr(x, :gc_preserve_end), code)
+end
+@test any(@nospecialize(x) -> isexpr(x, :pop_exception), code_typed1(assumed_try, (String,)).code)
+@test fetch(@async (assumed_try(Base.inferencebarrier("a")::String), length(current_exceptions()))) == (0, 0)
+
 # https://github.com/JuliaLang/julia/issues/52531
 const a52531 = Core.Ref(1)
 @eval getref52531() = $(QuoteNode(a52531)).x
@@ -1746,6 +2046,30 @@ let; Base.Experimental.@force_compile; func52843(); end
 # pointerref nothrow for invalid pointer
 @test !Compiler.intrinsic_nothrow(Core.Intrinsics.pointerref, Any[Type{Ptr{Vector{Int64}}}, Int, Int])
 @test !Compiler.intrinsic_nothrow(Core.Intrinsics.pointerref, Any[Type{Ptr{T}} where T, Int, Int])
+for T in (Integer, Vector{Int}, Union{Int,Nothing}, Union{})
+    @test !Compiler.intrinsic_nothrow(Core.Intrinsics.pointerref, Any[Ptr{T}, Int, Int])
+    @test !Compiler.intrinsic_nothrow(Core.Intrinsics.pointerset, Any[Ptr{T}, Int, Int, Int])
+end
+@test !Compiler.intrinsic_nothrow(Core.Intrinsics.pointerref, Any[Ptr, Int, Int])
+@test !Compiler.intrinsic_nothrow(Core.Intrinsics.pointerset, Any[Int, Int, Int, Int])
+for T in (Any, Int, Nothing, Base.RefValue{Any})
+    @test Compiler.intrinsic_nothrow(Core.Intrinsics.pointerref, Any[Ptr{T}, Int, Int])
+    @test Compiler.intrinsic_nothrow(Core.Intrinsics.pointerset, Any[Ptr{T}, T, Int, Int])
+end
+let catch_load(p) = try
+        unsafe_load(p)
+        false
+    catch
+        true
+    end
+    r = Ref(1)
+    GC.@preserve r begin
+        p = Base.unsafe_convert(Ptr{Int}, r)
+        @test !catch_load(p)
+        @test catch_load(Ptr{Integer}(p))
+        @test catch_load(Ptr{Vector{Int}}(p))
+    end
+end
 
 # post-opt :consistent-cy analysis correctness
 # https://github.com/JuliaLang/julia/issues/53508
@@ -1831,6 +2155,41 @@ end |> !Compiler.is_nothrow
 @test Base.infer_effects((UInt64,)) do x
     return Core.Intrinsics.uitofp(Int64, x)
 end |> !Compiler.is_nothrow
+
+# The unchecked divisions have undefined behavior for a zero divisor, and the signed ones also
+# for `typemin(T) ÷ -1` (https://github.com/JuliaLang/julia/issues/56057)
+unchecked_sdiv(x, y) = Core.Intrinsics.sdiv_int(x, y)
+unchecked_udiv(x, y) = Core.Intrinsics.udiv_int(x, y)
+unchecked_srem(x, y) = Core.Intrinsics.srem_int(x, y)
+unchecked_urem(x, y) = Core.Intrinsics.urem_int(x, y)
+for f in (unchecked_sdiv, unchecked_udiv, unchecked_srem, unchecked_urem)
+    @test !Compiler.is_noub(Base.infer_effects(f, (Int, Int)))
+    @test !Compiler.is_noub(Base.infer_effects(x -> f(x, 0), (Int,)))
+    @test Compiler.is_foldable_nothrow(Base.infer_effects(x -> f(x, 3), (Int,)))
+    # inference must not run the undefined division, nor take it for one that throws
+    @test Base.infer_return_type(() -> f(1, 0), ()) === Int
+    @test fully_eliminated(() -> f(7, 3), (); retval=f(7, 3))
+end
+for f in (unchecked_sdiv, unchecked_srem)
+    @test !Compiler.is_noub(Base.infer_effects(x -> f(x, -1), (Int,)))
+    @test !Compiler.is_noub(Base.infer_effects(() -> f(typemin(Int), -1), ()))
+    @test Base.infer_return_type(() -> f(typemin(Int), -1), ()) === Int
+    @test fully_eliminated(() -> f(7, -1), (); retval=f(7, -1))
+end
+for f in (unchecked_udiv, unchecked_urem)
+    @test Compiler.is_noub(Base.infer_effects(x -> f(x, -1), (Int,)))
+end
+let argtypes = Any[Int, Core.Const(-1)]
+    @test !Compiler.intrinsic_nothrow(Core.Intrinsics.checked_sdiv_int, argtypes)
+    @test Compiler.intrinsic_nothrow(Core.Intrinsics.checked_srem_int, argtypes)
+end
+# these check the divisor before they use an unchecked division
+for f in (fld, cld), T in (Int8, Int32, Int64)
+    @test Compiler.is_foldable(Base.infer_effects(f, (T, T)))
+end
+for f in (rem, mod, Base.FastMath.rem_fast), T in (Float16, Float32, Float64)
+    @test Compiler.is_foldable(Base.infer_effects(f, (T, T)))
+end
 
 # effects modeling for pointer-related intrinsics
 let effects = Base.infer_effects(Core.Intrinsics.pointerref, Tuple{Vararg{Any}})
@@ -2092,6 +2451,35 @@ end
 @test Compiler.is_inaccessiblememonly(Base.infer_effects(x -> getfield(x, 1), (Tuple{Vector{Int}},)))
 @test !Compiler.is_inaccessiblememonly(Base.infer_effects(x -> getfield(x, :ptr), (Memory{Int},)))
 
+# The fields of a `Core.TypeName` that are not `const` are global state: every value leads to them,
+# also a function or a type, which is mutation free otherwise
+set_max_methods!(tn::Core.TypeName) = (tn.max_methods = 0x03; nothing)
+set_max_methods!(@nospecialize T::DataType) = set_max_methods!(T.name)
+set_max_methods!(@nospecialize f::Function) = set_max_methods!(typeof(f))
+get_max_methods(@nospecialize f::Function) = typeof(f).name.max_methods
+for T in (Core.TypeName, DataType, Function, typeof(sin))
+    @test !Compiler.is_effect_free(Base.infer_effects(set_max_methods!, (T,)))
+    @test !fully_eliminated(x -> (set_max_methods!(x); nothing), (T,))
+end
+@test !Compiler.is_effect_free(Base.infer_effects((x, v) -> (setfield!(x, :singletonname, v); nothing), (Core.TypeName, Symbol)))
+@test !Compiler.is_effect_free(Base.infer_effects((x, n, v) -> (setfield!(x, n, v); nothing), (Core.TypeName, Symbol, UInt8)))
+for T in (Function, typeof(sin))
+    @test !Compiler.is_consistent(Base.infer_effects(get_max_methods, (T,)))
+end
+@test !fully_eliminated(() -> get_max_methods(sin), ())
+@test !Compiler.is_consistent(Base.infer_effects(x -> isdefined(x, :partial), (Core.TypeName,)))
+# but not the fields that don't change
+@test Compiler.is_foldable(Base.infer_effects(x -> x.flags, (Core.TypeName,)))
+@test Compiler.is_foldable(Base.infer_effects(nameof, (typeof(sin),)))
+@test fully_eliminated(() -> nameof(sin), (); retval=:sin)
+let f = function (x) end, g = function (x) end
+    @noinline getm() = (Int(get_max_methods(f)), Int(get_max_methods(g)))
+    setall!(fs) = for f in fs; set_max_methods!(f); end
+    @test getm() == (0, 0)
+    setall!((f, g))
+    @test getm() == (3, 3)
+end
+
 # relocated pointer fields are not folded from constant objects
 const relocatable_mem = Memory{Int}(undef, 2)
 const relocatable_refs = (memoryref(relocatable_mem, 1), memoryref(relocatable_mem, 2))
@@ -2197,3 +2585,25 @@ end
     @test !Compiler.is_better_effects(Compiler.Effects(total; nothrow=false),
                                       Compiler.Effects(total; terminates=false))
 end
+
+# a value that is not `:consistent` can decide a branch in the next iteration of a loop, and with it
+# which `return` is reached, or if the loop ends
+const inconsistent_loop_ref = Ref(1)
+Base.@assume_effects :terminates_locally function inconsistent_loop_branch(n::Int)
+    x = 0
+    while n > 0
+        n -= 1
+        x == 2 && return 1
+        x = inconsistent_loop_ref[]
+    end
+    return 0
+end
+@test !Compiler.is_consistent(Base.infer_effects(inconsistent_loop_branch, (Int,)))
+function inconsistent_loop_terminate()
+    x = 0
+    while x != 2
+        x = inconsistent_loop_ref[]
+    end
+    return 0
+end
+@test !Compiler.is_consistent(Base.infer_effects(inconsistent_loop_terminate))

@@ -28,6 +28,9 @@ struct PropagateJuliaAddrspacesPass : RequiredPassInfoMixin<PropagateJuliaAddrsp
     PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) JL_NOTSAFEPOINT;
 };
 
+struct UnifyLoopAddrspacesPass : OptionalPassInfoMixin<UnifyLoopAddrspacesPass> {
+    PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) JL_NOTSAFEPOINT;
+};
 
 struct GCInvariantVerifierPass : RequiredPassInfoMixin<GCInvariantVerifierPass> {
     bool Strong;
@@ -45,6 +48,10 @@ struct CancellationLoweringPass : RequiredPassInfoMixin<CancellationLoweringPass
 };
 
 struct ExpandAtomicModifyPass : OptionalPassInfoMixin<ExpandAtomicModifyPass> {
+    PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) JL_NOTSAFEPOINT;
+};
+
+struct HideLoopsFromIRCEPass : RequiredPassInfoMixin<HideLoopsFromIRCEPass> {
     PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) JL_NOTSAFEPOINT;
 };
 

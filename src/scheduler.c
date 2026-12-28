@@ -335,8 +335,9 @@ void jl_wake_io_loop_thread(void) JL_NOTSAFEPOINT
     int16_t tid = jl_atomic_load_relaxed(&io_loop_tid);
     if (tid == jl_atomic_load_relaxed(&ct->tid))
         return; // it runs uv_run itself before it sleeps
-    jl_fence(); // [^store_buffering_1]
-    wake_thread(tid);
+    // If we released the iolock before this, it may be in uv_run by now. It will look awake to
+    // later wakes, which then skip it, so this one must also get it out of there.
+    wakeup_thread(ct, tid);
 }
 
 // Round-robin start hint for jl_wakeup_threadpool, sharded across cache-line-padded
@@ -473,27 +474,28 @@ static int may_sleep(jl_ptls_t ptls) JL_NOTSAFEPOINT
 }
 
 
-// Run a pending ^C dispatch pass inline on this (idle, ordinary-task-
-// context) thread: the pass only wakes waiters and walks Julia state, so
-// any scheduling thread can perform it, and the event loop stays out of
-// the delivery path - a worker must not run the shared loop outside
+// Get a task that runs the pending ^C dispatch pass, for this idle thread to
+// run next (or NULL, if a pass is running, or on a foreign thread, where this
+// call runs the pass itself): the pass only wakes waiters and walks Julia
+// state, so any scheduling thread can perform it, and the event loop stays out
+// of the delivery path - a worker must not run the shared loop outside
 // threaded regions, and the loop-owning thread may be stuck in a foreign
 // call, which is exactly when ^C must still deliver. Base arbitrates
-// concurrent passes (see `Base.maybe_dispatch_sigint`); errors are caught
-// on the Julia side.
-static void jl_dispatch_sigint_inline(void) JL_CANSAFEPOINT
+// concurrent passes (see `Base.maybe_dispatch_sigint`).
+static jl_task_t *jl_sigint_dispatch_task(void) JL_CANSAFEPOINT
 {
     static _Atomic(jl_value_t *) dispatch_f = NULL;
     jl_value_t *f = jl_atomic_load_relaxed(&dispatch_f);
     if (f == NULL) {
         if (jl_base_module == NULL)
-            return;
-        f = jl_get_global(jl_base_module, jl_symbol("maybe_dispatch_sigint"));
+            return NULL;
+        f = jl_get_global(jl_base_module, jl_symbol("sigint_dispatch_task"));
         if (f == NULL)
-            return;
+            return NULL;
         jl_atomic_store_relaxed(&dispatch_f, f);
     }
-    jl_apply(&f, 1);
+    jl_value_t *task = jl_apply(&f, 1);
+    return jl_is_task(task) ? (jl_task_t*)task : NULL;
 }
 
 JL_DLLEXPORT jl_task_t *jl_task_get_next(jl_value_t *trypoptask, jl_value_t *q, jl_value_t *checkempty) JL_CANSAFEPOINT
@@ -502,9 +504,11 @@ JL_DLLEXPORT jl_task_t *jl_task_get_next(jl_value_t *trypoptask, jl_value_t *q, 
     uint64_t start_cycles = 0;
 
     while (1) {
+        jl_task_t *task = NULL;
         if (jl_atomic_load_relaxed(&jl_sigint_dispatch_pending))
-            jl_dispatch_sigint_inline();
-        jl_task_t *task = get_next_task(trypoptask, q);
+            task = jl_sigint_dispatch_task();
+        if (task == NULL)
+            task = get_next_task(trypoptask, q);
         if (task)
             return task;
 
@@ -614,6 +618,8 @@ JL_DLLEXPORT jl_task_t *jl_task_get_next(jl_value_t *trypoptask, jl_value_t *q, 
                             // whoever leaves work in the loop from now on wakes the event loop thread
                             jl_uv_loop_unwatched = !active;
                             jl_mutex_unlock_nogc(&jl_uv_mutex);
+                            if (active && jl_threadpoolid(ptls->tid) == -1)
+                                jl_wake_io_loop_thread(); // like JL_UV_UNLOCK
                         }
                     }
                     // optimization: check again first if we may have work to do.
@@ -697,8 +703,10 @@ JL_DLLEXPORT jl_task_t *jl_task_get_next(jl_value_t *trypoptask, jl_value_t *q, 
                 jl_gc_safe_leave(ptls, gc_state); // contains jl_gc_safepoint
 #ifndef _OS_WINDOWS_
                 // a fatal signal found this thread parked (see jl_exit_thread0_wake)
-                if (ptls->tid == 0 && jl_atomic_load_relaxed(&jl_exit_thread0_pending))
+                if (ptls->tid == 0 && jl_atomic_load_relaxed(&jl_exit_thread0_pending)) {
+                    ct->eh = NULL; // as in `usr2_handler`
                     jl_exit_thread0_pending_cb();
+                }
 #endif
                 if (task) {
                     assert(task == wait_empty);

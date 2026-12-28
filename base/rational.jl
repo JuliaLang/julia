@@ -229,7 +229,17 @@ big(z::Complex{<:Rational{<:Integer}}) = Complex{Rational{BigInt}}(z)
 
 promote_rule(::Type{Rational{T}}, ::Type{S}) where {T<:Integer,S<:Integer} = Rational{promote_type(T,S)}
 promote_rule(::Type{Rational{T}}, ::Type{Rational{S}}) where {T<:Integer,S<:Integer} = Rational{promote_type(T,S)}
-promote_rule(::Type{Rational{T}}, ::Type{S}) where {T<:Integer,S<:AbstractFloat} = promote_type(T,S)
+function promote_rule(::Type{Rational{T}}, ::Type{S}) where {T<:Integer,S<:AbstractFloat}
+    P = promote_type(T,S)
+    # If `T` or `S` is abstract, `P` may be `Real`. Both arguments are `Real` already, so
+    # `promote` could not change them, but every `Rational` converts to an `AbstractFloat`.
+    return AbstractFloat <: P ? AbstractFloat : P
+end
+
+# for the methods for ranges in range.jl
+const _RationalOrComplex = Union{Rational, Complex{<:Rational}}
+
+_wide_step(::Type{Rational{T}}, st::Integer) where {T<:Integer} = _wide_step(T, st)
 
 widen(::Type{Rational{T}}) where {T} = Rational{widen(T)}
 
@@ -280,7 +290,8 @@ function rationalize(::Type{T}, x::AbstractFloat, tol::Real) where T<:Integer
             q, qq = nq, q
         catch e
             isa(e,InexactError) || isa(e,OverflowError) || rethrow()
-            (a ≤ 2 || ((-p == p) && (p < 0))) && return p // q
+            # without a `typemax` (e.g. for `BigInt`, if `a` is infinite) there is no bound to fit
+            (!hastypemax(T) || a ≤ 2 || ((-p == p) && (p < 0))) && return p // q
             # find best semiconvergent that fits in T
             ia_p = iszero(p) ? typemax(T) : fld(typemax(T) - abs(pp), abs(p))
             ia_q = iszero(q) ? typemax(T) : fld(typemax(T) - qq, q)
@@ -310,7 +321,7 @@ function rationalize(::Type{T}, x::AbstractFloat, tol::Real) where T<:Integer
         return np // nq
     catch e
         isa(e,InexactError) || isa(e,OverflowError) || rethrow()
-        (a ≤ 2 || ((-p == p) && (p < 0))) && return p // q
+        (!hastypemax(T) || a ≤ 2 || ((-p == p) && (p < 0))) && return p // q
         ia_p = iszero(p) ? typemax(T) : fld(typemax(T) - abs(pp), abs(p))
         ia_q = iszero(q) ? typemax(T) : fld(typemax(T) - qq, q)
         ia = min(ia_p, ia_q)
@@ -448,16 +459,50 @@ function -%(x::Rational, y::Rational)
     Rational(-%(*%(x.num, yd), *%(y.num, xd)), *%(x.den, yd))
 end
 
-for (op,chop) in ((:rem,:rem), (:mod,:mod))
+# `rem`, `mod` and `div` bring `x` and `y` to a common denominator. This can overflow even if the
+# result is representable, in which case they use the functions below. These compute with wider
+# integers and convert the result to `T`, the integer type that it has without overflow.
+widened_numerators(x, y) =
+    (widemul(numerator(x), denominator(y)), widemul(numerator(y), denominator(x)))
+
+# `op` applied to the numerators: the quotient, or the numerator of the remainder
+@noinline function widened_op(op::F, ::Type{T}, x, y, r::RoundingMode...) where {F, T<:Integer}
+    n = op(widened_numerators(x, y)..., r...)
+    typemin(T) <= n <= typemax(T) || Checked.throw_overflowerr_binaryop(nameof(op), x, y)
+    return n % T
+end
+# the remainder of two rationals, whose denominator may only be representable once reduced
+@noinline function widened_rem(op::F, ::Type{T}, x::Rational, y::Rational) where {F, T<:Integer}
+    n, d = divgcd(op(widened_numerators(x, y)...), widemul(x.den, y.den))
+    typemin(T) <= n <= typemax(T) && d <= typemax(T) ||
+        Checked.throw_overflowerr_binaryop(nameof(op), x, y)
+    return unsafe_rational(T, n % T, d % T)
+end
+
+for op in (:rem, :mod)
     @eval begin
         function ($op)(x::Rational, y::Rational)
             xd, yd = divgcd(promote(x.den, y.den)...)
-            Rational(($chop)(checked_mul(x.num,yd), checked_mul(y.num,xd)), checked_mul(x.den,yd))
+            xn, xo = mul_with_overflow(promote(x.num, yd)...)
+            yn, yo = mul_with_overflow(promote(y.num, xd)...)
+            d, o = mul_with_overflow(promote(x.den, yd)...)
+            (xo | yo | o) && return widened_rem($op, typeof(d), x, y)
+            Rational(($op)(xn, yn), d)
+        end
+        function ($op)(x::Rational, y::Integer)
+            yn, o = mul_with_overflow(promote(x.den, y)...)
+            n = o ? widened_op($op, typeof(($op)(one(x.num), one(yn))), x, y) : ($op)(x.num, yn)
+            unsafe_rational(n, x.den)
+        end
+        function ($op)(x::Integer, y::Rational)
+            xn, o = mul_with_overflow(promote(x, y.den)...)
+            n = o ? widened_op($op, typeof(($op)(one(xn), one(y.num))), x, y) : ($op)(xn, y.num)
+            Rational(n, y.den)
         end
     end
 end
 
-for (op,chop) in ((:+,:checked_add), (:-,:checked_sub), (:rem,:rem), (:mod,:mod))
+for (op,chop) in ((:+,:checked_add), (:-,:checked_sub))
     @eval begin
         function ($op)(x::Rational, y::Integer)
             unsafe_rational(($chop)(x.num, checked_mul(x.den, y)), x.den)
@@ -468,13 +513,6 @@ for (op,chop) in ((:+,:checked_add), (:-,:checked_sub))
     @eval begin
         function ($op)(y::Integer, x::Rational)
             unsafe_rational(($chop)(checked_mul(x.den, y), x.num), x.den)
-        end
-    end
-end
-for (op,chop) in ((:rem,:rem), (:mod,:mod))
-    @eval begin
-        function ($op)(y::Integer, x::Rational)
-            Rational(($chop)(checked_mul(x.den, y), x.num), x.den)
         end
     end
 end
@@ -584,17 +622,24 @@ end
 ==(x::Rational, z::Complex ) = isreal(z) & (real(z) == x)
 
 function div(x::Rational, y::Integer, r::RoundingMode)
-    xn,yn = divgcd(x.num,y)
-    div(xn, checked_mul(x.den,yn), r)
+    xn, yn = divgcd(x.num, y)
+    d, o = mul_with_overflow(promote(x.den, yn)...)
+    o && return widened_op(div, typeof(div(one(xn), one(d), r)), x, y, r)
+    div(xn, d, r)
 end
 function div(x::Integer, y::Rational, r::RoundingMode)
-    xn,yn = divgcd(x,y.num)
-    div(checked_mul(xn,y.den), yn, r)
+    xn, yn = divgcd(x, y.num)
+    n, o = mul_with_overflow(promote(xn, y.den)...)
+    o && return widened_op(div, typeof(div(one(n), one(yn), r)), x, y, r)
+    div(n, yn, r)
 end
 function div(x::Rational, y::Rational, r::RoundingMode)
-    xn,yn = divgcd(x.num,y.num)
-    xd,yd = divgcd(x.den,y.den)
-    div(checked_mul(xn,yd), checked_mul(xd,yn), r)
+    xn, yn = divgcd(x.num, y.num)
+    xd, yd = divgcd(x.den, y.den)
+    n, no = mul_with_overflow(promote(xn, yd)...)
+    d, o = mul_with_overflow(promote(xd, yn)...)
+    (no | o) && return widened_op(div, typeof(div(one(n), one(d), r)), x, y, r)
+    div(n, d, r)
 end
 
 # For compatibility - to be removed in 2.0 when the generic fallbacks
@@ -641,9 +686,9 @@ end
 iszero(x::Rational) = iszero(numerator(x))
 isone(x::Rational) = isone(numerator(x)) & isone(denominator(x))
 
-function lerpi(j::Integer, d::Integer, a::Rational, b::Rational)
-    ((d-j)*a)/d + (j*b)/d
-end
+lerpi(j::Integer, d::Integer, a::Rational, b::Rational) = _lerpi(j, d, a, b)
+
+_lerpi(j, d, a::Rational, b::Rational) = ((d-j)*a)/d + (j*b)/d
 
 float(::Type{Rational{T}}) where {T<:Integer} = float(T)
 

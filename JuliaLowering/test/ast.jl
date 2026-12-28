@@ -5,6 +5,19 @@ using JuliaLowering: @stm
     @test assert_syntax(st) === nothing
     @test_throws "needs value" @mknode(;source=st, context=st.context, head=:identifier)
     @test_throws "unrecognized leaf" @mknode(st; head=:code_info, children=nothing)
+
+    # Lowered code that makes a node without an old one can be printed
+    new_node(source, context) = @mknode(;source, context, head=:nothing)
+    @test occursin("::tombstone", sprint(show, only(code_lowered(new_node))))
+end
+
+# Every location is different, so inferring it as a constant would needlessly infer everything
+# that a node is passed to again. The other attributes are still propagated.
+@testset "node locations are hidden from inference" begin
+    node_line(st) = Val((@ast _ st [:call st]).jl_source.line)
+    node_head(st) = Val((@ast _ st [:call st]).head)
+    @test Base.infer_return_type(node_line, (SyntaxTree,)) == Val
+    @test Base.infer_return_type(node_head, (SyntaxTree,)) == Val{:call}
 end
 
 @testset "flatten_blocks" begin
@@ -281,5 +294,21 @@ end
                 (x_pat, when=((x_when = x_pat); true)) -> x_pat == x_when
             end
         end
+    end
+end
+
+# Also if flisp lowers the call, as it does for JuliaLowering itself in the system image
+@testset "@mknode stores the location of the call" begin
+    loc = LineNumberNode(123, :myfile)
+    ex = Expr(:macrocall, var"@mknode", loc, @ast_ 1::value)
+    @test fl_eval(Module(), ex).jl_source == loc
+    @test jl_eval(Module(), ex).jl_source == loc
+    # A backtrace has the line of the call, too. This one fails, as 1 is no node.
+    ex = Expr(:tuple, 1, Expr(:macrocall, var"@mknode", loc, 1))
+    ex = Expr(:function, :(f()), Expr(:block, LineNumberNode(1, :myfile), ex))
+    for ev in (fl_eval, jl_eval)
+        f = ev(Module(), ex)
+        bt = try Base.invokelatest(f) catch; stacktrace(catch_backtrace()) end
+        @test any(fr -> fr.file === :myfile && fr.line == 123, bt)
     end
 end

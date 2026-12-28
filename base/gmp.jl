@@ -329,11 +329,18 @@ function tryparse_internal(::Type{BigInt}, s::AbstractString, startpos::Int, end
         raise && throw(ArgumentError("premature end of integer: $(repr(bstr))"))
         return nothing
     end
+    # GMP checks the digits, but skips whitespace between them, accepts another sign and stops
+    # at a NUL. So make sure that none of these is left, except for whitespace at the end.
+    j = Base.skipspace_back(bstr, i, ncodeunits(bstr))
+    valid = i <= j
+    for k in i:j # without an early exit, so that it vectorizes
+        valid &= UInt8('0') <= @inbounds(codeunit(bstr, k)) <= UInt8('z')
+    end
     z = BigInt()
-    if Base.containsnul(bstr)
-        err = -1 # embedded NUL char (not handled correctly by GMP)
-    else
-        err = GC.@preserve bstr MPZ.set_str!(z, pointer(bstr)+(i-firstindex(bstr)), base)
+    err = -1
+    if valid
+        str = j == ncodeunits(bstr) ? bstr : bstr[1:j]
+        err = GC.@preserve str MPZ.set_str!(z, pointer(str, i), base)
     end
     if err != 0
         raise && throw(ArgumentError("invalid BigInt: $(repr(bstr))"))
@@ -582,9 +589,35 @@ end
 (-%)(x::BigInt) = MPZ.neg(x)
 (~)(x::BigInt) = MPZ.com(x)
 
-<<(x::BigInt, c::UInt) = c == 0 ? x : MPZ.mul_2exp(x, c)
->>(x::BigInt, c::UInt) = c == 0 ? x : MPZ.fdiv_q_2exp(x, c)
+<<(x::BigInt, c::UInt) =
+    c == 0 ? x : c > typemax(MPZ.bitcnt_t) ? shl_steps(x, c) : MPZ.mul_2exp(x, c)
+>>(x::BigInt, c::UInt) =
+    c == 0 ? x : c > typemax(MPZ.bitcnt_t) ? shr_steps(x, c) : MPZ.fdiv_q_2exp(x, c)
 >>>(x::BigInt, c::UInt) = x >> c
+
+# GMP counts bits in a `Culong`, which on Windows has fewer bits than a `UInt`, so a shift by a
+# larger count takes several steps there.
+function shl_steps(x::BigInt, c::UInt)
+    iszero(x) && return x
+    # the number of limbs is a `Cint`; GMP throws this error, too
+    c ÷ BITS_PER_LIMB < typemax(Cint) || throw(OutOfMemoryError())
+    step = typemax(MPZ.bitcnt_t)
+    y = MPZ.mul_2exp(x, step)
+    while (c -= step) > step
+        MPZ.mul_2exp!(y, step)
+    end
+    return MPZ.mul_2exp!(y, c)
+end
+function shr_steps(x::BigInt, c::UInt)
+    c = min(c, abs(x.size) % UInt * BITS_PER_LIMB) # this already shifts out all bits
+    step = typemax(MPZ.bitcnt_t)
+    y = MPZ.fdiv_q_2exp(x, min(c, step))
+    while c > step
+        c -= step
+        MPZ.fdiv_q_2exp!(y, min(c, step))
+    end
+    return y
+end
 
 function trailing_zeros(x::BigInt)
     c = MPZ.scan1(x, 0)
@@ -768,8 +801,6 @@ ispositive(x::BigInt) = x.size > 0
 signbit(x::BigInt) = isnegative(x)
 flipsign!(x::BigInt, y::Integer) = (signbit(y) && (x.size = -x.size); x)
 flipsign( x::BigInt, y::Integer) = signbit(y) ? -x : x
-flipsign( x::BigInt, y::BigInt)  = signbit(y) ? -x : x
-# above method to resolving ambiguities with flipsign(::T, ::T) where T<:Signed
 function sign(x::BigInt)
     isnegative(x) && return -one(x)
     ispositive(x) && return one(x)

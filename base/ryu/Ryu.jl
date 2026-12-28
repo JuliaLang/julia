@@ -127,10 +127,22 @@ end
 
 function Base.show(io::IO, x::T, forceuntyped::Bool=false, fromprint::Bool=false) where {T <: Base.IEEEFloat}
     compact = get(io, :compact, false)::Bool
-    buf = Memory{UInt8}(undef, neededfloatdigits(T))
     typed = !forceuntyped && !compact && Base.nonnothing_nonmissing_typeinfo(io) !== typeof(x)
+    expchar = (x isa Float32 && !fromprint) ? UInt8('f') : UInt8('e')
+    iobuf = io isa IOContext{IOBuffer} ? io.io : io
+    if iobuf isa IOBuffer
+        # write into the `IOBuffer` in place, without a temporary buffer
+        pos = Base.reserve_end!(iobuf, neededfloatdigits(T); grow=false)
+        if pos != 0
+            pos = writeshortest(iobuf.data, pos, x, false, false, true, -1,
+                expchar, false, UInt8('.'), typed, compact)
+            Base.commit_reserved!(iobuf, pos)
+            return
+        end
+    end
+    buf = Memory{UInt8}(undef, neededfloatdigits(T))
     pos = writeshortest(buf, 1, x, false, false, true, -1,
-        (x isa Float32 && !fromprint) ? UInt8('f') : UInt8('e'), false, UInt8('.'), typed, compact)
+        expchar, false, UInt8('.'), typed, compact)
     write(io, view(buf, 1:pos - 1))
     return
 end

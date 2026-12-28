@@ -186,6 +186,27 @@ static int jl_is_builtinfunc(jl_method_t *m)
 }
 
 
+// If the global roots have a type that is `===` to a static parameter, use that one, as
+// `inst_datatype_inner` does for the parameters of a new type. Otherwise, `T` would be another
+// object in a method than in its closures, which have `T` as a parameter of their type. This
+// matters because types that are `===` can have different `TypeVar`s (#53593).
+static jl_svec_t *normalize_sparams(jl_svec_t *sparams) JL_CANSAFEPOINT
+{
+    jl_svec_t *newparams = sparams;
+    JL_GC_PUSH1(&newparams);
+    for (size_t i = 0; i < jl_svec_len(sparams); i++) {
+        jl_value_t *sp = jl_svecref(sparams, i);
+        jl_value_t *root = jl_as_global_root(sp, 0);
+        if (root != NULL && root != sp) {
+            if (newparams == sparams)
+                newparams = jl_svec_copy(sparams);
+            jl_svecset(newparams, i, root);
+        }
+    }
+    JL_GC_POP();
+    return newparams;
+}
+
 // get or create the MethodInstance for a specialization
 static jl_method_instance_t *jl_specializations_get_linfo_(jl_method_t *m JL_PROPAGATES_ROOT, jl_value_t *type, jl_svec_t *sparams, jl_method_instance_t *mi_insert) JL_CANSAFEPOINT
 {
@@ -261,7 +282,13 @@ static jl_method_instance_t *jl_specializations_get_linfo_(jl_method_t *m JL_PRO
             JL_GC_POP();
         }
     }
-    jl_method_instance_t *mi = mi_insert ? mi_insert : jl_get_specialized(m, type, sparams);
+    jl_method_instance_t *mi = mi_insert;
+    if (mi == NULL) {
+        sparams = normalize_sparams(sparams);
+        JL_GC_PUSH1(&sparams);
+        mi = jl_get_specialized(m, type, sparams);
+        JL_GC_POP();
+    }
     if (specializations == (jl_value_t*)jl_emptysvec) {
         jl_gc_write_atomic(m, m->specializations, jl_value_t, (jl_value_t*)mi, release);
     }
@@ -1757,6 +1784,29 @@ STATIC_INLINE jl_method_instance_t *typemap_entry_linfo(jl_typemap_entry_t *entr
     return jl_atomic_load_relaxed((_Atomic(jl_method_instance_t*)*)&entry->func.linfo);
 }
 
+JL_DLLEXPORT jl_value_t *jl_normalize_to_compilable_sig(jl_tupletype_t *ti, jl_svec_t *env, jl_method_t *m,
+                                                        int return_if_compileable) JL_CANSAFEPOINT;
+
+// If `recache_method` found that the compilation signature for `tt` cannot be cached,
+// return the MethodInstance of that signature, which `recache_method` then caches for each
+// call signature instead. Otherwise, or if that is not known yet, return NULL.
+static jl_method_instance_t *uncacheable_compilation_mi(
+        jl_method_t *definition JL_PROPAGATES_ROOT, jl_tupletype_t *tt, jl_svec_t *sparams) JL_CANSAFEPOINT
+{
+    if (!tt->isdispatchtuple)
+        return NULL;
+    jl_value_t *compilationsig = jl_normalize_to_compilable_sig(tt, sparams, definition, 1);
+    if (jl_egal(compilationsig, (jl_value_t*)tt))
+        return NULL;
+    JL_GC_PUSH1(&compilationsig);
+    jl_method_instance_t *mi = jl_specializations_get_linfo(definition, compilationsig, /*only lookup*/NULL);
+    JL_GC_POP();
+    // code for other static parameters cannot serve this call
+    if (mi && mi->cache_with_orig && jl_egal((jl_value_t*)sparams, (jl_value_t*)mi->sparam_vals))
+        return mi;
+    return NULL;
+}
+
 static jl_method_instance_t *cache_result(
         jl_methtable_t *mt, jl_methcache_t *mc, _Atomic(jl_typemap_t*) *cache, jl_value_t *parent JL_PROPAGATES_ROOT,
         jl_tupletype_t *tt, // the original tupletype of the signature
@@ -1795,7 +1845,12 @@ static jl_method_instance_t *cache_result(
         return newmeth;
     }
 
-    newmeth = jl_specializations_get_linfo(definition, (jl_value_t*)tt, sparams);
+    // `tt` gets a MethodInstance of its own, for inference to decide what to compile for
+    // it. But if the resulting compilation signature is known not to be cacheable, every
+    // new `tt` ends up here, so don't add a MethodInstance for each of them.
+    newmeth = uncacheable_compilation_mi(definition, tt, sparams);
+    if (newmeth == NULL)
+        newmeth = jl_specializations_get_linfo(definition, (jl_value_t*)tt, sparams);
     JL_GC_PUSH1(&newmeth);
     cache_insert(mc, cache, parent, definition, min_valid, max_valid, current_world, tt,
         jl_emptysvec, newmeth, offs);
@@ -2149,17 +2204,25 @@ static int get_intersect_visitor(jl_typemap_entry_t *oldentry, struct typemap_in
     assert(jl_atomic_load_relaxed(&oldentry->min_world) <= jl_atomic_load_relaxed(&closure->newentry->min_world) && "old method cannot be newer than new method");
     //assert(jl_atomic_load_relaxed(&oldentry->max_world) != jl_atomic_load_relaxed(&closure->newentry->min_world) && "method cannot be added at the same time as method deleted");
     assert((jl_atomic_load_relaxed(&oldentry->max_world) == ~(size_t)0));
-    // don't need to consider other similar methods if this oldentry will always fully intersect with them and dominates all of them
     if (closure->match.issubty // e.g. jl_subtype(closure->newentry.sig, oldentry->sig)
         && jl_subtype(oldmethod->sig, (jl_value_t*)closure->newentry->sig)) { // e.g. jl_type_equal(closure->newentry->sig, oldentry->sig)
+        // Of the methods with an equal signature, record only the newest one (`intersect_matches`
+        // adds it to `shadowed`). It replaced the others, which are still valid, but which a lookup
+        // drops (see `is_replaced_in_matches`). Recording those too would make every redefinition
+        // of a method cost more than the one before.
         if (closure->replaced == NULL || jl_atomic_load_relaxed(&closure->replaced->min_world) < jl_atomic_load_relaxed(&oldentry->min_world))
             closure->replaced = oldentry; // must pick the newest insertion (both are still valid)
+        // The new method takes the place of this oldentry, so it has to be compared with the methods
+        // that this one dominates too: don't let `typemap_bottom_search` skip them.
     }
-    if (closure->shadowed == NULL)
-        closure->shadowed = (jl_value_t*)jl_alloc_vec_any(0);
-    // Record every intersecting method so the interference relation is complete.
-    jl_array_ptr_1d_push((jl_array_t*)closure->shadowed, (jl_value_t*)oldmethod);
-    typemap_bottom_search(oldentry, &closure->match);
+    else {
+        // Record every other intersecting method so the interference relation is complete.
+        if (closure->shadowed == NULL)
+            closure->shadowed = (jl_value_t*)jl_alloc_vec_any(0);
+        jl_array_ptr_1d_push((jl_array_t*)closure->shadowed, (jl_value_t*)oldmethod);
+        // don't need to consider other similar methods if this oldentry will always fully intersect with them and dominates all of them
+        typemap_bottom_search(oldentry, &closure->match);
+    }
     return 1;
 }
 
@@ -2199,6 +2262,11 @@ static jl_value_t *intersect_matches(jl_typemap_t *defs, jl_typemap_intersection
     env.match.ti = NULL;
     if (replaced)
         *replaced = env.replaced;
+    if (env.replaced) {
+        if (env.shadowed == NULL)
+            env.shadowed = (jl_value_t*)jl_alloc_vec_any(0);
+        jl_array_ptr_1d_push((jl_array_t*)env.shadowed, (jl_value_t*)env.replaced->func.method);
+    }
     JL_GC_POP();
     return env.shadowed;
 }
@@ -2230,7 +2298,9 @@ static void method_overwrite(jl_typemap_entry_t *newentry, jl_method_t *oldvalue
     jl_typename_t *tn = jl_nth_argument_datatypename(oldvalue->sig, 1);
     if (jl_kwcall_type && tn == jl_kwcall_type->name)
         tn = jl_nth_argument_datatypename(oldvalue->sig, 3);
-    int anon = tn && is_anonfn_typename(jl_symbol_name(tn->name));
+    // The body function of a method with keyword arguments has such a name, too, but it
+    // is only overwritten together with that method.
+    int anon = tn && is_anonfn_typename(jl_symbol_name(tn->name)) && method->nkw == 0;
     if ((jl_options.warn_overwrite == JL_OPTIONS_WARN_OVERWRITE_ON) ||
         (jl_options.incremental && jl_generating_output()) || anon) {
         JL_STREAM *s = JL_STDERR;
@@ -2448,7 +2518,9 @@ static int is_replacing(char ambig, jl_value_t *type, jl_method_t *m, jl_method_
         // since m2 was also a previous match over isect,
         // see if m was previously dominant over all m2
         // or if this was already ambiguous before
-        if (ambig && !jl_type_morespecific(m->sig, m2->sig)) {
+        // (m2 can also be a method of the same signature that m replaced: it is still in the
+        // table, and m is more specific only because it is newer)
+        if (ambig && !jl_method_morespecific(m, m2)) {
             // m and m2 were previously ambiguous over the full intersection of mi with type, and will still be ambiguous with addition of type
             return 0;
         }
@@ -3156,7 +3228,8 @@ static int has_key(jl_genericmemory_t *keys, jl_value_t *key)
 
 // Check if m2 is in m1's interferences set, which means !morespecific(m1, m2)
 // for two methods that were at any point live in the same table at the same time
-// over some type-intersection
+// over some type-intersection (except if they have an equal signature and m2 is not
+// the method that replaced m1, but a later one)
 static int method_in_interferences(jl_method_t *m2, jl_method_t *m1)
 {
     return has_key(jl_atomic_load_relaxed(&m1->interferences), (jl_value_t*)m2);
@@ -3859,6 +3932,19 @@ void jl_method_table_activate_with_record(jl_method_t *method, jl_array_t *recor
                 jl_gc_write_atomic(m2, m2->interferences, jl_genericmemory_t, m2_interferences, release);
             }
         }
+        // `d` lacks the methods that the new one overlaps only where a `Type{Union{}}` method hides
+        // them (see `typemap_bottom_search`). If they are ambiguous, the new one took over its side of
+        // that above, so add the other side, or they would seem more specific once that method is deleted.
+        for (size_t i = 0; i < interferences->length; i++) {
+            jl_method_t *m2 = (jl_method_t*)jl_genericmemory_ptr_ref(interferences, i);
+            if (m2 && method_in_interferences(m, m2) && !method_in_interferences(method, m2)) {
+                jl_genericmemory_t *m2_interferences = jl_atomic_load_relaxed(&m2->interferences);
+                ssize_t idx;
+                size_t m2_max = jl_idset_max(m2_interferences);
+                m2_interferences = jl_idset_put_key(m2_interferences, (jl_value_t*)method, &m2_max, &idx);
+                jl_gc_write_atomic(m2, m2->interferences, jl_genericmemory_t, m2_interferences, release);
+            }
+        }
         _Atomic(jl_method_instance_t*) *data;
         size_t l = method_specializations(m, &loctag, &data); // loctag roots the specializations
         for (size_t i = 0; i < l; i++) {
@@ -3992,6 +4078,12 @@ JL_DLLEXPORT jl_value_t *jl_method_lookup_by_tt(jl_tupletype_t *tt, size_t world
     }
     if (tt == jl_emptytuple_type)
         return jl_nothing;
+    // The lookup adds a cache entry for `tt`. Calls search the cache with the types of their
+    // arguments, so they would also find an entry for abstract types, even if a more specific
+    // method covers the call.
+    if (!jl_is_datatype(tt) || !tt->isdispatchtuple)
+        jl_exceptionf(jl_argumenterror_type, "signature is not a dispatch tuple, so calls with it "
+                      "may run different method instances; use `which` or `Base.method_instances`");
     jl_methcache_t *mc = mt->cache;
     jl_method_instance_t *mi = jl_mt_assoc_by_type(mt, mc, tt, world);
     if (!mi)
@@ -4494,13 +4586,20 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
         int interpretable = !jl_code_requires_compiler(src, 0);
         JL_GC_POP();
         if (interpretable) {
-            jl_debuginfo_t *di = NULL;
-            jl_svec_t *edges = jl_emptysvec;
-            jl_code_instance_t *codeinst = jl_new_codeinst(mi, jl_nothing,
-                (jl_value_t*)jl_any_type, (jl_value_t*)jl_any_type, NULL, NULL,
-                0, 1, ~(size_t)0, 0, jl_nothing, di, edges);
-            jl_atomic_store_release(&codeinst->invoke, jl_fptr_interpret_call);
-            jl_mi_cache_insert(mi, codeinst);
+            if (jl_is_method(def) && def->source == NULL && def->generator == NULL) {
+                // An opaque closure constructed from optimized IR. Its only CodeInstance has the code.
+                codeinst = jl_atomic_load_relaxed(&mi->cache);
+                jl_atomic_store_release(&codeinst->invoke, jl_fptr_interpret_call);
+            }
+            else {
+                jl_debuginfo_t *di = NULL;
+                jl_svec_t *edges = jl_emptysvec;
+                codeinst = jl_new_codeinst(mi, jl_nothing,
+                    (jl_value_t*)jl_any_type, (jl_value_t*)jl_any_type, NULL, NULL,
+                    0, 1, ~(size_t)0, 0, jl_nothing, di, edges);
+                jl_atomic_store_release(&codeinst->invoke, jl_fptr_interpret_call);
+                jl_mi_cache_insert(mi, codeinst);
+            }
             promote_cache_method(F, args, nargs, world, mi, mi == mi2 ? mi->specTypes : normalize_to_cacheable_sig(mi), cause);
             return codeinst;
         }
@@ -4514,10 +4613,11 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
     uint64_t inference_start = jl_typeinf_timing_begin(); // Special-handling for reentrancy
 
     // Is a recompile if there is cached code, and it was compiled (not only inferred) before
+    // Code of another cache owner (see `cache_owner`) can't be called here, so it doesn't count
     int is_recompile = 0;
     jl_code_instance_t *codeinst_old = jl_atomic_load_relaxed(&mi->cache);
     while (codeinst_old != NULL) {
-        if (jl_atomic_load_relaxed(&codeinst_old->invoke) != NULL) {
+        if (codeinst_old->owner == jl_nothing && jl_atomic_load_relaxed(&codeinst_old->invoke) != NULL) {
             is_recompile = 1;
             break;
         }
@@ -5015,14 +5115,24 @@ JL_DLLEXPORT jl_value_t *jl_invoke(jl_value_t *F, jl_value_t **args, uint32_t na
 // so that from then on they go straight there.
 JL_DLLEXPORT jl_value_t *jl_invoke_deferred(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_code_instance_t *codeinst)
 {
-    size_t world = jl_current_task->world_age;
+    jl_task_t *ct = jl_current_task;
+    size_t last_age = ct->world_age;
     jl_method_instance_t *mfunc = jl_get_ci_mi(codeinst);
+    if (jl_is_method(mfunc->def.value) && mfunc->def.method->is_for_opaque_closure)
+        ct->world_age = ((jl_opaque_closure_t*)F)->world; // as jl_invoke_oc does
+    size_t world = ct->world_age;
     jl_code_instance_t *compiled = NULL;
     jl_callptr_t invoke = jl_method_compiled_callptr(mfunc, world, &compiled);
-    if (!invoke)
-        return _jl_invoke_compile(F, args, nargs, mfunc, world, TRIGGER_FOREIGN, codeinst);
-    jl_jit_link_deferred_stubs(codeinst);
-    return verify_type(invoke(F, args, nargs, compiled));
+    jl_value_t *ret;
+    if (invoke) {
+        jl_jit_link_deferred_stubs(codeinst);
+        ret = verify_type(invoke(F, args, nargs, compiled));
+    }
+    else {
+        ret = _jl_invoke_compile(F, args, nargs, mfunc, world, TRIGGER_FOREIGN, codeinst);
+    }
+    ct->world_age = last_age;
+    return ret;
 }
 
 jl_value_t *jl_invoke_target(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_value_t *target)
@@ -5894,6 +6004,25 @@ static int sort_mlmatches(jl_array_t *t, size_t idx, arraylist_t *visited, array
 }
 
 
+// Whether the method matched at `idx` was replaced by a newer method in the method list `t`
+// that has an equal signature. Then it can never be selected, whatever it is recorded to
+// interfere with, which may not include that newer method (see `get_intersect_visitor`).
+static int is_replaced_in_matches(jl_array_t *t, size_t idx) JL_CANSAFEPOINT
+{
+    jl_method_t *m = ((jl_method_match_t*)jl_array_ptr_ref(t, idx))->method;
+    if (jl_atomic_load_relaxed(&m->dispatch_status) & METHOD_SIG_LATEST_WHICH)
+        return 0; // never replaced
+    size_t world = jl_atomic_load_relaxed(&m->primary_world);
+    size_t len = jl_array_nrows(t);
+    for (size_t i = 1; i < len; i++) {
+        // search backwards from `idx`, as the method table usually has the replacement right before `m`
+        jl_method_t *m2 = ((jl_method_match_t*)jl_array_ptr_ref(t, idx >= i ? idx - i : idx + len - i))->method;
+        if (jl_atomic_load_relaxed(&m2->primary_world) > world && jl_types_equal(m2->sig, m->sig))
+            return 1;
+    }
+    return 0;
+}
+
 // Sort the intersecting matches in `t` (a Vector{Any} of MethodMatch, as
 // collected for a single query type) into dispatch order, removing every match
 // that can never be the dispatch target over its intersection with the query
@@ -5918,6 +6047,19 @@ static ssize_t sort_method_matches(jl_array_t *t, int lim, int include_ambiguous
     int has_ambiguity = 0;
     size_t i, j, len = jl_array_nrows(t);
     size_t len_in = len;
+
+    if (len > 1) {
+        // Remove the replaced methods, since the interference records don't fully relate them to
+        // each other (the newest one with a given signature always stays, so it is found below
+        // even though earlier slots are being overwritten).
+        for (i = 0, j = 0; i < len; i++) {
+            if (!is_replaced_in_matches(t, i))
+                jl_array_ptr_set(t, j++, jl_array_ptr_ref(t, i));
+        }
+        if (j != len)
+            jl_array_del_end(t, len - j);
+        len = j;
+    }
 
     // the 'minmax' method is a method that (1) fully-covers the queried type, and (2) is
     // more-specific than any other fully-covering method (but if !all_subtypes, there are

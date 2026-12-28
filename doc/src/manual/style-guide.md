@@ -230,8 +230,8 @@ as applicable:
    e.g. `Matrix{T}(undef, 1, 2)`.
 
 10. **Keyword arguments**.
-   In Julia keyword arguments have to come last anyway in function definitions; they're
-   listed here for the sake of completeness.
+    In Julia keyword arguments have to come last anyway in function definitions; they're
+    listed here for the sake of completeness.
 
 The vast majority of functions will not take every kind of argument listed above; the
 numbers merely denote the precedence that should be used for any applicable arguments

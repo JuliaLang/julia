@@ -395,6 +395,56 @@ module DeprecatedMultiPathTest
     @test (@test_warn "w is deprecated" Base.invokelatest(User2.readw)) === 2
 end
 
+# The warning for a deprecated binding gives the line that uses it, not the top-level
+# expression that is running (#19686).
+module DeprecatedLocationTest
+    using Test
+    module Src
+        const new = [1]
+        Base.@deprecate_binding old new false
+        newg = 1
+        Base.@deprecate_binding oldg newg false ", use newg instead." false
+    end
+    near(line) = "\n  likely near $(@__FILE__):$line\n"
+    const line = @__LINE__
+    function direct(i)
+        x = 1
+        x + Src.old[i]                    # line + 3
+    end
+    @inline inlined() = Src.old           # line + 5
+    caller() = inlined()
+    dynamic(m, s) = getproperty(m, s)     # line + 7
+    store(x) = (Src.oldg = x)             # line + 8
+    closure() = map([1]) do i
+        i + Src.oldg                      # line + 10
+    end
+    base_macro() = @elapsed Src.old       # line + 12
+    function own_lines_in_macro()
+        @elapsed begin
+            1 + 1
+            Src.old                       # line + 16
+        end
+    end
+    evaluated(m) = Core.eval(m, :(old[1])) # line + 19
+
+    @test (@test_warn near(line + 3) direct(1)) == 2
+    @test (@test_warn near(line + 5) caller()) == [1]
+    @test (@test_warn near(line + 7) dynamic(Src, :old)) == [1]
+    @test (@test_warn near(line + 8) store(2)) == 2
+    @test (@test_warn near(line + 10) closure()) == [3]
+    @test_warn near(line + 12) base_macro()
+    @test_warn near(line + 16) own_lines_in_macro()
+    @test (@test_warn near(line + 19) evaluated(Src)) == 1
+    @test_warn near(@__LINE__) Src.old
+    # top-level code with a loop is compiled
+    @test_warn "loop.jl:3\n" include_string(@__MODULE__, """
+        for i in 1:1
+            1 + 1
+            Src.oldg
+        end
+        """, "loop.jl")
+end
+
 # Defining a new binding over a deprecated implicit import must not warn: binding
 # resolution in a method definition (or a new `const`/`global`) exists precisely to create
 # a fresh binding when the name was not explicitly imported, and the fresh binding is not

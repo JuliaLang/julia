@@ -72,17 +72,59 @@ function method_instances(@nospecialize(f), @nospecialize(t), world::UInt)
     return method_instances(tt, world)
 end
 
+"""
+    Base.method_instance(f, types; world=Base.get_world_counter(), method_table=nothing)
+    Base.method_instance(signature; world=Base.get_world_counter(), method_table=nothing)
+
+Return the `MethodInstance` that dispatch uses for a call of `f` with arguments of the given
+`types`, or `nothing` if no method applies or the call is ambiguous.
+
+`types` is a tuple of types or a tuple type, and `signature` also has the type of the
+function in front, as in `Tuple{typeof(f), Int}`. The types must be ones that the arguments
+of a call can have (see [`isdispatchtuple`](@ref)). For an argument that is itself a type
+`T`, use `Type{T}`, not `typeof(T)`. For any others, such as abstract types or `DataType`,
+this throws an `ArgumentError`, because calls with them may run different instances. Use
+[`which`](@ref) to find the method that applies to all of those calls, or
+`Base.method_instances(f, types, world)` to get an instance for each method that they may
+run.
+
+The result can change when the call is made. Before that, it is usually the specialization
+for exactly `types`. The compiler may then choose wider types, because of `@nospecialize` or
+its heuristics for functions, types and varargs, and dispatch uses that instance from then
+on. The lookup does not infer or compile anything, so the instance may have no code yet.
+
+The method is looked up in the world age `world`, and in the method table `method_table`
+instead of the global one if it is given. In the generator of a generated function, pass
+the world that the generator was called with: the default does not work there, and the
+result can be `nothing` for a call that has a method.
+
+# Examples
+```jldoctest
+julia> f(@nospecialize(x)) = 1;
+
+julia> Base.method_instance(f, (Int8,))
+MethodInstance for f(::Int8)
+
+julia> f(Int8(1));
+
+julia> Base.method_instance(f, (Int8,))
+MethodInstance for f(::Any)
+```
+"""
 function method_instance(@nospecialize(argtypes::Union{Tuple,Type{<:Tuple}});
                          world=Base.get_world_counter(), method_table=nothing)
     tt = to_tuple_type(argtypes)
+    # dispatch looks up an argument `T` as `TypeEgal{T}`, not `Type{T}`
+    isdispatchtuple(tt) || (tt = hint_call_signature(tt))
     mi = ccall(:jl_method_lookup_by_tt, Any,
                 (Any, Csize_t, Any),
                 tt, world, method_table)
     return mi::Union{Nothing, MethodInstance}
 end
 
-function method_instance(@nospecialize(f), @nospecialize(t);
-                         world=Base.get_world_counter(), method_table=nothing)
+# inlined so that the signature is a constant if `f` and `t` are: 30 ns instead of 1 μs
+@inline function method_instance(@nospecialize(f), @nospecialize(t);
+                                 world=Base.get_world_counter(), method_table=nothing)
     tt = signature_type(f, t)
     return method_instance(tt; world, method_table)
 end
@@ -978,10 +1020,38 @@ function _which(@nospecialize(tt::Type);
     world == typemax(UInt) && error("code reflection cannot be used from generated functions")
     match, = invoke_mt_compiler(method_table, :findsup_mt, tt, world, method_table)
     if match === nothing
-        raise && error("no unique matching method found for the specified argument types")
-        return nothing
+        raise || return nothing
+        # The `MethodError` would describe the global method table
+        method_table === nothing || error("no unique matching method found for the specified argument types")
+        raise_which_failure(tt, world)
     end
     return match::Core.MethodMatch
+end
+
+# Throw an error that says why `which` found no method. The message is hidden from inference, since
+# packages would otherwise invalidate the callers of `which` by adding methods for printing.
+function raise_which_failure(@nospecialize(f), @nospecialize(argtypes), world::UInt)
+    @noinline
+    me = MethodError(f, argtypes, world)
+    throw(ErrorException(inferencebarrier(sprint)() do io
+        println(io, "Calling invoke(f, t, args...) would throw:")
+        showerror(io, me)
+    end))
+end
+
+function raise_which_failure(@nospecialize(tt), world::UInt)
+    @noinline
+    sig = unwrap_unionall(tt)
+    if isa(sig, DataType) && sig.name === Tuple.name && !isempty(sig.parameters)
+        ft = sig.parameters[1]
+        if isType(ft) && !has_free_typevars(ft)
+            raise_which_failure(type_parameter(ft), tuple_type_tail(tt), world)
+        elseif issingletontype(ft)
+            raise_which_failure(ft.instance, tuple_type_tail(tt), world)
+        end
+    end
+    # A `MethodError` needs the callee, which the type does not determine
+    throw(ErrorException(inferencebarrier(string)("no unique matching method found for the signature ", tt)))
 end
 
 """
@@ -997,14 +1067,7 @@ function which(@nospecialize(f), @nospecialize(t))
     tt = signature_type(f, t)
     world = get_world_counter()
     match, _ = invoke_default_compiler(:_findsup, tt, nothing, world)
-    if match === nothing
-        me = MethodError(f, t, world)
-        ee = ErrorException(inferencebarrier(sprint)(io -> begin
-            println(io, "Calling invoke(f, t, args...) would throw:");
-            Base.showerror(io, me);
-        end))
-        throw(ee)
-    end
+    match === nothing && raise_which_failure(f, to_tuple_type(t), world)
     return match.method
 end
 
@@ -1027,7 +1090,9 @@ function which(mdl::Module, symbol::Symbol)
     if !isdefinedglobal(mdl, symbol)
         error("\"$symbol\" is not defined in module $mdl")
     end
-    return binding_module(mdl, symbol)
+    owner = binding_module(mdl, symbol)
+    owner === nothing && error("Constant binding was imported from multiple modules")
+    return owner
 end
 
 # function reflection
@@ -1305,7 +1370,7 @@ end
 """
     @invoke f(arg::T, ...; kwargs...)
 
-Provides a convenient way to call [`invoke`](@ref) by expanding
+Provide a convenient way to call [`invoke`](@ref) by expanding
 `@invoke f(arg1::T1, arg2::T2; kwargs...)` to `invoke(f, Tuple{T1,T2}, arg1, arg2; kwargs...)`.
 When an argument's type annotation is omitted, it's replaced with `Core.Typeof` that argument.
 To invoke a method where an argument is untyped or explicitly typed as `Any`, annotate the
@@ -1350,6 +1415,7 @@ julia> @macroexpand @invoke (xs::Xs)[i::I] = v::V
 """
 macro invoke(ex)
     topmod = _topmod(__module__)
+    ex, assignments = extract_ref_begin_end(__module__, ex)
     f, args, kwargs = destructure_callex(topmod, ex)
     types = Expr(:curly, :Tuple)
     out = Expr(:call, GlobalRef(Core, :invoke))
@@ -1369,6 +1435,7 @@ macro invoke(ex)
             push!(types.args, Expr(:call, GlobalRef(Core, :Typeof), esc(arg)))
         end
     end
+    isempty(assignments) || return Expr(:block, mapany(esc, assignments)..., out)
     return out
 end
 
@@ -1388,7 +1455,7 @@ end
 """
     @invokelatest f(args...; kwargs...)
 
-Provides a convenient way to call [`invokelatest`](@ref).
+Provide a convenient way to call [`invokelatest`](@ref).
 `@invokelatest f(args...; kwargs...)` will simply be expanded into
 `Base.invokelatest(f, args...; kwargs...)`.
 
@@ -1415,6 +1482,7 @@ It also supports the following syntax:
 """
 macro invokelatest(ex)
     topmod = _topmod(__module__)
+    ex, assignments = extract_ref_begin_end(__module__, ex)
     f, args, kwargs = destructure_callex(topmod, ex)
 
     if !isa(f, GlobalRef)
@@ -1450,6 +1518,7 @@ macro invokelatest(ex)
     append!(out_gr.args, Any[esc(arg) for arg in args])
 
     if isa(f, GlobalRef)
+        isempty(assignments) || return Expr(:block, mapany(esc, assignments)..., out_gr)
         return out_gr
     end
 
@@ -1457,20 +1526,44 @@ macro invokelatest(ex)
     return :($check ? $out_gr : $out_f)
 end
 
+# For macros that turn `x[inds...]` or `x[inds...] = v` into a call: lowering doesn't see then that
+# `inds` are indices, so replace `begin` and `end` in them here. Returns the new expression, and
+# assignments to temporary variables that have to be evaluated before it.
+function extract_ref_begin_end(mod::Module, @nospecialize(ex))
+    if isexpr(ex, :(=), 2)
+        lhs, assignments = extract_ref_begin_end(mod, ex.args[1])
+        return Expr(:(=), lhs, ex.args[2]), assignments
+    end
+    # `replace_ref_begin_end!` expands the macros in `inds` as if they were written in `mod`, which
+    # is wrong if another macro made this expression, so use it only if there is something to replace
+    if !isexpr(ex, :ref) || !any(has_ref_begin_or_end, ex.args[2:end])
+        return ex, Any[]
+    end
+    # `begin` and `end` in `x` belong to an enclosing `:ref`, so keep `x` out of the replacement.
+    # The type in `x::T` or `i::T` has to stay in place, since `@invoke` uses it for the signature.
+    isannotated(@nospecialize a) = isexpr(a, :(::), 2)
+    x, inds... = mapany(a -> isannotated(a) ? a.args[1] : a, ex.args)
+    S = gensym(:S)
+    block = replace_ref_begin_end!(mod, Expr(:ref, S, inds...))
+    isexpr(block, :block) || (block = Expr(:block, block))
+    ref = pop!(block.args)::Expr
+    for (i, a) in enumerate(ex.args)
+        isannotated(a) && (ref.args[i] = Expr(:(::), ref.args[i], a.args[2]))
+    end
+    assignments = filter!(a -> !isa(a, LineNumberNode), block.args)
+    return ref, pushfirst!(assignments, :(local $S = $x))
+end
+
+# Whether the index `ex` has a `begin` or `end` that does not belong to a `:ref` inside of it
+function has_ref_begin_or_end(@nospecialize ex)
+    isa(ex, Expr) || return ex === :begin || ex === :end
+    return any(has_ref_begin_or_end, isexpr(ex, :ref) ? ex.args[1:1] : ex.args)
+end
+
 function destructure_callex(topmod::Module, @nospecialize(ex))
-    kwargs = Any[]
     if isexpr(ex, :call) # `f(args...)`
         f = first(ex.args)
-        args = Any[]
-        for x in ex.args[2:end]
-            if isexpr(x, :parameters)
-                append!(kwargs, x.args)
-            elseif isexpr(x, :kw)
-                push!(kwargs, x)
-            else
-                push!(args, x)
-            end
-        end
+        args = ex.args[2:end]
     elseif isexpr(ex, :.)   # `x.f`
         f = GlobalRef(topmod, :getproperty)
         args = ex.args
@@ -1491,7 +1584,18 @@ function destructure_callex(topmod::Module, @nospecialize(ex))
     else
         throw(ArgumentError("expected a `:call` expression `f(args...; kwargs...)`"))
     end
-    return f, args, kwargs
+    # not only calls have keyword arguments, but also `x[i, k=v]`
+    posargs, kwargs = Any[], Any[]
+    for arg in args
+        if isexpr(arg, :parameters)
+            append!(kwargs, arg.args)
+        elseif isexpr(arg, :kw)
+            push!(kwargs, arg)
+        else
+            push!(posargs, arg)
+        end
+    end
+    return f, posargs, kwargs
 end
 
 """

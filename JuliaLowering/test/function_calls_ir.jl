@@ -77,6 +77,24 @@ syntax: malformed `call`
 └───Expression: ::tombstone
 
 ########################################
+# Error: Invalid syntax in the function of a call
+(() -> (const x = 1; x))()
+#---------------------
+syntax: unsupported `const` inside function
+@ :1
+(() -> (const x = 1; x))()
+#       └─────────┘
+
+########################################
+# Error: Invalid syntax in the function of a call with keyword arguments
+(() -> break)(x; a=1)
+#---------------------
+syntax: unlabeled `break` outside of a `while` or `for` loop
+@ :1
+(() -> break)(x; a=1)
+#      └───┘
+
+########################################
 # Simple broadcast
 x .* y .+ f.(z)
 #---------------------
@@ -331,6 +349,24 @@ x[i,end] .= y
 8   (return %₄)
 
 ########################################
+# Error: Invalid syntax in a call on the left hand side of in-place broadcast
+f(() -> break) .= y
+#---------------------
+syntax: unlabeled `break` outside of a `while` or `for` loop
+@ :1
+f(() -> break) .= y
+#       └───┘
+
+########################################
+# Error: Invalid syntax in a call on the left hand side of broadcasted update
+f(() -> break) .+= y
+#---------------------
+syntax: unlabeled `break` outside of a `while` or `for` loop
+@ :1
+f(() -> break) .+= y
+#       └───┘
+
+########################################
 # <: as a function call
 x <: y
 #---------------------
@@ -422,6 +458,29 @@ ccall(:printf, Cint, (Cstring, Cstring...), "%s = %s\n", "2 + 2", "5")
 9   (call top.unsafe_convert %₃ %₆)
 10  (foreigncall :printf (static_eval TestMod.Cint) (static_eval (call core.svec TestMod.Cstring TestMod.Cstring TestMod.Cstring)) 1 :ccall %₇ %₈ %₉ %₄ %₅ %₆)
 11  (return %₁₀)
+
+########################################
+# `@ccall` options: the cancellation handler and its state become the first two required arguments
+@ccall gc_safe=true cancel_handler=(h, s) foo(x::Cint; y::Cint)::Cvoid
+#---------------------
+1   Ptr{Nothing}
+2   Ptr{Nothing}
+3   TestMod.Cint
+4   TestMod.Cint
+5   TestMod.h
+6   (call top.cconvert %₁ %₅)
+7   TestMod.s
+8   (call top.cconvert %₂ %₇)
+9   TestMod.x
+10  (call top.cconvert %₃ %₉)
+11  TestMod.y
+12  (call top.cconvert %₄ %₁₁)
+13  (call top.unsafe_convert %₁ %₆)
+14  (call top.unsafe_convert %₂ %₈)
+15  (call top.unsafe_convert %₃ %₁₀)
+16  (call top.unsafe_convert %₄ %₁₂)
+17  (foreigncall (foreignsymbol (tuple (inert foo))) (static_eval TestMod.Cvoid) (static_eval (call core.svec Ptr{Nothing} Ptr{Nothing} TestMod.Cint TestMod.Cint)) 3 (inert (:ccall, 0x0000, true, true)) %₁₃ %₁₄ %₁₅ %₁₆ %₆ %₈ %₁₀ %₁₂)
+18  (return %₁₇)
 
 ########################################
 # Error: ccall with too few arguments

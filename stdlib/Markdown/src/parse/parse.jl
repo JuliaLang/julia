@@ -102,9 +102,76 @@ _parse(stream::IO, block::MD; breaking = false) =
 
 Parse the content of `stream` as Julia-flavored Markdown text and return the corresponding `MD` object.
 """
-function parse(stream::IO; flavor = julia)
+parse(stream::IO; flavor = julia) = parse(read(stream, String), flavor = flavor)
+
+function parse(text::String; flavor = julia)
     isa(flavor, Symbol) && (flavor = flavors[flavor])
+    # CommonMark requires that NUL is replaced (section "Insecure characters")
+    stream = IOBuffer(replace(text, '\0' => '\ufffd'))
     markdown = MD(flavor)
     while _parse(stream, markdown, flavor) end
     return markdown
+end
+
+# Containers
+#
+# List items and block quotes have an indentation or a marker on each of their lines. These
+# prefixes are removed, and what remains is parsed on its own.
+#
+# CommonMark allows a line that continues a paragraph to be "lazy" and lack the prefix:
+#
+#     - this is one
+#     paragraph
+#
+# Only the parser of the content knows whether there is a paragraph to continue. The content
+# therefore has just the lines with a prefix at first, and a paragraph that reaches the end of
+# it asks for more with `addlazyline!`.
+
+# Subtypes have the fields `stream` and `block`, for the text around the container and the
+# document it is added to, and a method `addlines!(content::IO, container)`, which moves the
+# next lines to `content` as long as they have the prefix and sets the field `blank` to whether
+# the last of them was blank.
+abstract type Container end
+
+function parsecontent(container::Container, flavor::Config, line = readline(container.stream, keep = true))
+    md = MD(flavor)
+    md.meta[:container] = container
+    content = IOBuffer()
+    write(content, line) # its marker has been read
+    addlines!(content, container)
+    seekstart(content)
+    while _parse(content, md, flavor) end
+    return md.content
+end
+
+"""
+Add a lazy continuation line to `content`, which ends in a paragraph, and the lines of the
+container that follow it. The position of `content` is unchanged. Returns false if the next line
+does not continue the paragraph; if another block starts there, it may have been parsed already.
+"""
+function addlazyline!(content::IO, md::MD)
+    container = get(md.meta, :container, nothing)::Union{Nothing, Container}
+    return container !== nothing && addlazyline!(content, container)
+end
+
+# Leaving these to `_parse` would work, but nest the calls for a long sequence of such blocks.
+const CONTAINER_MARKER = r"^ {0,3}(>|([*+-]|[0-9]{1,9}[.)])([ \t]|$))"
+
+function addlazyline!(content::IO, container::Container)
+    # A blank line after a backslash does not end a paragraph, but no lazy line can follow it.
+    container.blank && return false
+    stream, block = container.stream, container.block
+    if eof(stream)
+        # an enclosing container may end here as well, and have a lazy line for this one
+        addlazyline!(stream, block) || return false
+    elseif blankline(stream) || startswith(stream, CONTAINER_MARKER, eat = false) ||
+            _parse(stream, block, breaking = true)
+        return false
+    end
+    pos = position(content)
+    seekend(content)
+    write(content, readline(stream, keep = true))
+    addlines!(content, container)
+    seek(content, pos)
+    return true
 end

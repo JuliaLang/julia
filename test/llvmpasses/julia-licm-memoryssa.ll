@@ -171,7 +171,7 @@ return:
 ; Demoting a varying-slot barrier must place its MemoryDef after existing preheader accesses.
 ; CHECK-LABEL: MemorySSA for function: demote_write_barrier_varying_slot
 ; CHECK-LABEL: @demote_write_barrier_varying_slot
-define void @demote_write_barrier_varying_slot({} addrspace(10)* %parent, {} addrspace(10)* %child, i64 %n, i1 %c) {
+define void @demote_write_barrier_varying_slot({} addrspace(10)* noundef nonnull %parent, {} addrspace(10)* noundef nonnull %child, i64 %n, i1 %c) {
 ; CHECK: top:
 top:
 ; CHECK-NEXT: [[PGCSTACK:[0-9]+]] = MemoryDef(liveOnEntry)

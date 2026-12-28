@@ -60,7 +60,12 @@ function isidentifier(s::AbstractString)
 end
 function isidentifier(s::Symbol)
     str = string(s)
-    isidentifier(str) || return false
+    return isidentifier(str) && is_normalized_name(str)
+end
+
+# Whether the parser keeps the spelling of `str`, the (valid UTF-8) name of an
+# identifier or operator, rather than normalizing it to that of another `Symbol`.
+function is_normalized_name(str::String)
     isascii(str) && return true
     # Map Julia-specific characters before NFC, without a utf8proc callback during bootstrap.
     mapped = map(str) do c
@@ -286,7 +291,7 @@ end
 """
     lower(m, x)
 
-Takes the expression `x` and returns an equivalent expression in lowered form
+Take the expression `x` and return an equivalent expression in lowered form
 for executing in module `m`.
 See also [`code_lowered`](@ref).
 """
@@ -338,8 +343,14 @@ function _parse_string(text::AbstractString, filename::AbstractString,
         throw(BoundsError(text, index))
     end
     ex, offset::Int = _parse(text, filename, lineno, index-1, options)
-    if isdefined(Base, :Syntax) && type == Expr && ex isa Base.Syntax
-        ex = Base.syntax_to_expr(ex)
+    if isdefined(Base, :Syntax)
+        if type == Expr && ex isa Base.Syntax
+            ex = Base.syntax_to_expr(ex)
+        elseif type == Base.Syntax && !(ex isa Base.Syntax) && ex !== nothing
+            # Not every parser knows `Syntax`: flisp and registered versions of
+            # JuliaSyntax return `Expr`. (`nothing` means end of input for all.)
+            ex = Base.expr_to_syntax(ex, LineNumberNode(lineno, filename))
+        end
     end
     ex, offset+1
 end

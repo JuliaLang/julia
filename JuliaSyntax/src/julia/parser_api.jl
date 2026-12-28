@@ -24,6 +24,10 @@ function Base.showerror(io::IO, err::ParseError)
         level_info = " some warnings detected:"
     else
         level_info = ""
+        # Include the notes which belong to this error
+        while i < lastindex(err.diagnostics) && is_note(err.diagnostics[i+1])
+            i += 1
+        end
     end
     println(io, "ParseError:", level_info)
     show_diagnostics(io, err.diagnostics[1:i], err.source)
@@ -183,7 +187,7 @@ head(t::Token) = t.head
 """
     tokenize(text; operators_as_identifiers=true)
 
-Returns the tokenized UTF-8 encoded `text` as a vector of `Token`s. The
+Return the tokenized UTF-8 encoded `text` as a vector of `Token`s. The
 text for the token can be retrieved by using `untokenize()`. The full text can be
 reconstructed with, for example, `join(untokenize.(tokenize(text), text))`.
 

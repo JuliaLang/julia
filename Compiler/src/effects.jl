@@ -78,9 +78,10 @@ following meanings:
 - `nothrow::Bool`: this method is guaranteed to not throw an exception.
   If the execution of this method may raise `MethodError`s and similar exceptions, then
   the method is not considered as `:nothrow`.
-  However, note that environment-dependent errors like `StackOverflowError` or `InterruptException`
-  are not modeled by this effect and thus a method that may result in `StackOverflowError`
-  does not necessarily need to taint `:nothrow` (although it should usually taint `:terminates` too).
+  However, note that environment-dependent errors like `StackOverflowError`, `InterruptException`
+  or `ReadOnlyMemoryError` are not modeled by this effect and thus a method that may result in
+  `StackOverflowError` does not necessarily need to taint `:nothrow` (although it should usually
+  taint `:terminates` too).
 - `terminates::Bool`: this method is guaranteed to terminate.
 - `notaskstate::Bool`: this method does not access any state bound to the current
   task and may thus be moved to a different task without changing observable
@@ -103,6 +104,7 @@ following meanings:
   * `NOUB_IF_NOINBOUNDS`: this method is guaranteed to not execute any undefined behavior
     under the assumption that its `@boundscheck` code is not elided (which happens when the
     caller does not set nor propagate the `@inbounds` context)
+
   Note that undefined behavior may technically cause the method to violate any other effect
   assertions (such as `:consistent` or `:effect_free`) as well, but we do not model this,
   and they assume the absence of undefined behavior.
@@ -351,8 +353,13 @@ is_removable_if_unused(effects::Effects) =
     is_terminates(effects) &&
     is_nothrow(effects)
 
+# Whether a finalizer may be called by the function that registers it, after the last use of the
+# object. So it may neither throw into that function nor use the state of its task. It must also
+# terminate: the function only continues after that, so a finalizer that waits for something which
+# the function does later, e.g. for the release of a lock, would wait forever.
 is_finalizer_inlineable(effects::Effects) =
     is_nothrow(effects) &&
+    is_terminates(effects) &&
     is_notaskstate(effects)
 
 is_consistent_if_notreturned(effects::Effects)         = !iszero(effects.consistent & CONSISTENT_IF_NOTRETURNED)

@@ -182,6 +182,9 @@ lattice element, `LimitedAccuracy(T)` is considered ε smaller than the
 corresponding lattice element `T`, but in particular, all lattice elements that
 are `⊑ T` (but not equal `T`) are also `⊑ LimitedAccuracy(T)`.
 
+If two `LimitedAccuracy` elements wrap equal types, the wider one is the one that lacks the
+outermost cause that they do not have in common. It is widened to `T` no later than the other.
+
 The `causes` list is used to determine whether a particular cause of limitation is
 inevitable and if so, widening `LimitedAccuracy(T)` back to `T`. For example,
 in the call stacks above, if any call to `A` always leads back to `A`, then
@@ -348,7 +351,7 @@ end
         vartyp_widened = widenconst(vartyp)
         fields = Any[]
         for i in 1:fieldcount(vartyp_widened)
-            push!(fields, i == fldidx ? newtyp : fieldtype(vartyp_widened, i))
+            push!(fields, i == fldidx ? newtyp : widened_fieldtype(vartyp_widened, i))
         end
         undefs = partialstruct_init_undefs(vartyp_widened, fields)
         undefs === nothing && return nothing
@@ -395,6 +398,19 @@ end
 ignorelimited(@nospecialize typ) = typ
 ignorelimited(typ::LimitedAccuracy) = typ.typ
 
+# Compare the causes of two `LimitedAccuracy` elements that wrap equal types.
+# `merge_causes` returns one of the two sets, so this has to be a total order.
+function issubcauses(causesa::IdSet{InferenceState}, causesb::IdSet{InferenceState})
+    outermost = typemax(Int) # of the causes that are only in `causesa`
+    for cause in causesa
+        cause in causesb || (outermost = min(outermost, cause.frameid))
+    end
+    for cause in causesb
+        cause in causesa || cause.frameid >= outermost || return false
+    end
+    return true
+end
+
 # lattice order
 # =============
 
@@ -414,7 +430,7 @@ ignorelimited(typ::LimitedAccuracy) = typ.typ
 
     # a and b's unlimited types are equal.
     isa(a, LimitedAccuracy) || return false # b is limited, so ε smaller
-    return b.causes ⊆ a.causes
+    return issubcauses(a.causes, b.causes)
 end
 
 @nospecializeinfer function ⊑(lattice::AnyConditionalsLattice, @nospecialize(a), @nospecialize(b))
@@ -587,8 +603,17 @@ end
         _getundefs(a) == _getundefs(b) || return false
         widenconst(a) == widenconst(b) || return false
         a.fields === b.fields && return true # fast path
-        for i in 1:length(a.fields)
-            is_lattice_equal(lattice, a.fields[i], b.fields[i]) || return false
+        nflds = length(a.fields)
+        for i in 1:nflds
+            af = a.fields[i]
+            bf = b.fields[i]
+            if i == nflds && isvarargtype(af)
+                # A trailing `Vararg` matches the information in the type,
+                # so there's nothing to check here beyond the == above.
+                @assert isvarargtype(bf)
+                continue
+            end
+            is_lattice_equal(lattice, af, bf) || return false
         end
         return true
     end
@@ -723,7 +748,7 @@ end
 """
     widenconst(x) -> t::Type
 
-Widens extended lattice element `x` to native `Type` representation.
+Widen extended lattice element `x` to native `Type` representation.
 """
 widenconst(::AnyConditional) = Bool
 widenconst(a::AnyMustAlias) = widenconst_split(widenmustalias(a))

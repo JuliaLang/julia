@@ -35,6 +35,8 @@ strip_debug_calls(ir) = replace(ir, r"call void @llvm\.dbg\.declare.*\n" => "", 
 # when Julia's internal codegen parameters disable them for image generation.
 @inline inner_scope(x) = x + 1
 outer_scope(x) = inner_scope(x)
+@inline inner_error_scope(x) = x == 0 ? error("stop") : x
+outer_error_scope(x) = inner_error_scope(x)
 @testset "Inline debug scopes" begin
     @test Base.CodegenParams().debug_info_inline_scopes == 1
     for scopes in (false, true)
@@ -42,6 +44,9 @@ outer_scope(x) = inner_scope(x)
         ir = sprint(io -> code_llvm(io, outer_scope, (Int,); raw=true,
                                    dump_module=true, optimize=false, params))
         @test occursin("inlinedAt:", ir) == scopes
+        ir = sprint(io -> code_llvm(io, outer_error_scope, (Int,); debuginfo=:source, params))
+        @test occursin("within `outer_error_scope`", ir)
+        @test !occursin("within ``", ir)
     end
 
     # the JIT's own code keeps them only in assert builds or for a debugger
@@ -100,9 +105,88 @@ end
     end
 end
 
+# LLVM replaces this loop by a scalable vector loop, with a pass that AArch64 adds to the
+# pipeline and that does not preserve MemorySSA. The host may lack SVE, and the JIT and the
+# first target of an image are limited to its features, so compile a package for a second target.
+@testset "vectorized byte comparison with SVE" begin
+    if Sys.islinux() && Sys.ARCH === :aarch64 && !coverage && Base.JLOptions().use_pkgimages == 1
+        mktempdir() do dir
+            write(joinpath(dir, "SVEMismatch.jl"), """
+                module SVEMismatch
+                function mismatch(a::Ptr{UInt8}, b::Ptr{UInt8}, i::UInt32, n::UInt32)
+                    while true
+                        i += UInt32(1)
+                        i == n && break
+                        unsafe_load(a + i) == unsafe_load(b + i) || break
+                    end
+                    return i
+                end
+                precompile(mismatch, (Ptr{UInt8}, Ptr{UInt8}, UInt32, UInt32))
+                end
+                """)
+            script = """Base.compilecache(Base.PkgId("SVEMismatch"))"""
+            cmd = addenv(`$(Base.julia_cmd()) -O2 --startup-file=no -e $script`,
+                         "JULIA_LOAD_PATH" => dir, "JULIA_DEPOT_PATH" => joinpath(dir, "depot"),
+                         "JULIA_CPU_TARGET" => "native;native,+sve,clone_all",
+                         "JULIA_LLVM_ARGS" => "--print-after=loop-idiom-vectorize --print-module-scope",
+                         "JULIA_OBJCACHE" => "0")
+            err = IOBuffer()
+            @test success(pipeline(cmd; stderr=err))
+            @test occursin("<vscale x 16 x i8>", String(take!(err)))
+        end
+    end
+end
+
+# A struct that is passed by reference to a function that throws should only be stored on the
+# path that calls it.
+@testset "by-reference arguments of throwing calls" begin
+    @noinline throw_by_ref(x) = throw(ArgumentError("bad: $x"))
+    function check_bits(a::Int, b::Int)
+        x = (a, b)
+        a < b || throw_by_ref(x)
+        return x[2] - x[1]
+    end
+    function check_with_ptr(a::Int, b::Int, s::String)
+        x = (s, a, b)
+        a < b || throw_by_ref(x)
+        return x[3] - x[2]
+    end
+    first_of_view(v, i) = first(reinterpret(Int64, @view v[i:i+7]))
+    @test check_bits(1, 3) == check_with_ptr(1, 3, "s") == 2
+    @test_throws ArgumentError("bad: (3, 1)") check_bits(3, 1)
+    @test_throws ArgumentError("bad: (\"s\", 3, 1)") check_with_ptr(3, 1, "s")
+    if !is_debug_build && opt_level > 0 && Base.JLOptions().can_inline != 0
+        for (f, t) in ((check_bits, Tuple{Int, Int}),
+                       (check_with_ptr, Tuple{Int, Int, String}),
+                       (first_of_view, Tuple{Vector{UInt8}, Int}))
+            blocks = split(get_llvm(f, t), "\n\n")
+            hot = filter(!contains("unreachable"), blocks)
+            @test 0 < length(hot) < length(blocks)
+            @test !any(contains("store $Iptr %\""), hot)
+            @test !any(contains("llvm.memcpy"), hot)
+        end
+    end
+end
+
 if !is_debug_build && opt_level > 0
     # Make sure getptls call is removed at IR level with optimization on
     @test !occursin(" call ", strip_debug_calls(get_llvm(identity, Tuple{String})))
+end
+
+# LLVM passes wide vectors in different registers depending on the features of the CPU, so on
+# x86, where only those of up to 16 bytes are always passed in the same way, use references
+if Sys.ARCH in (:x86_64, :i686)
+    for (N, T, llvmT) in ((2, Float64, "double"), (4, Float32, "float"), (16, Int8, "i8"),
+                          (3, Float64, "double"), (8, Float32, "float"), (32, Int8, "i8"))
+        def = only(eachmatch(r"^define .*"m, get_llvm(identity, Tuple{NTuple{N, VecElement{T}}}))).match
+        vec = "<$N x $llvmT>"
+        if N * sizeof(T) <= 16
+            @test occursin(Regex("define .*$vec @julia_identity_\\d+\\($vec "), def)
+        else
+            @test occursin("sret($vec)", def)
+            @test count(vec, def) == 1
+        end
+    end
 end
 
 jl_string_ptr(s::String) = ccall(:jl_string_ptr, Ptr{UInt8}, (Any,), s)
@@ -371,6 +455,71 @@ end
 @test egal_svecs()
 @test Core.svec(:a, :b) === Core.svec(:a, :b)
 
+# Broadcasting uses a φ-node for an array that is copied if it can be an alias of the destination. If all values of
+# a φ-node have a type that is known without a check, loads from it don't need `julia.objref_slot`. With that, LLVM
+# would not see that both arrays are the same in `a .+= 1`, and the loop would not be vectorized.
+add_one!(a) = (a .+= 1; nothing)
+add_one_reinterpret!(a) = (r = reinterpret(Int32, a); r .+= Int32(1); nothing)
+fill_either!(c, a, b) = (v = c ? (a, 1) : (b, 2); for i in eachindex(v[1]); v[1][i] = v[2]; end)
+function swap_loop!(a, b, k)
+    for i in 1:k
+        a[i] = b[i]
+        a, b = b, a
+    end
+end
+for (f, T) in ((add_one!, Tuple{Vector{Float64}}), (add_one!, Tuple{Matrix{Int}}), (add_one_reinterpret!, Tuple{Vector{UInt8}}),
+               (fill_either!, Tuple{Bool,Vector{Int},Vector{Int}}), (swap_loop!, Tuple{Vector{Int},Vector{Int},Int}))
+    @test !occursin("julia.objref_slot", get_llvm(f, T, true, false, false))
+end
+# The same for a reference in a new struct
+either_element!(a, b, c) = (t = (a, b); v = t[c ? 1 : 2]; for i in eachindex(v); v[i] += 1; end)
+@test !occursin("julia.objref_slot", get_llvm(either_element!, Tuple{Vector{Int},Vector{Int},Bool}, true, false, false))
+# But they need it if the type of one value comes from a check, also if the value comes from an earlier iteration of a
+# loop, or is in a struct
+function last_checked(r, x)
+    for i in 1:3
+        y = r[]
+        y isa typeof(x) && (x = y)
+    end
+    return x.x
+end
+@test occursin("julia.objref_slot", get_llvm(last_checked, Tuple{Base.RefValue{Any},Base.RefValue{String}}, true, false, false))
+checked_element(r, x, c) = (y = r[]; t = (y isa typeof(x) ? y : x, x); t[c ? 1 : 2].x)
+@test occursin("julia.objref_slot", get_llvm(checked_element, Tuple{Base.RefValue{Any},Base.RefValue{String},Bool}, true, false, false))
+# Otherwise, LLVM can load a reference before the check, where the object has a number.
+# In a subprocess, because the GC would crash.
+let str = """
+    mutable struct Num; n::Int; end
+    mutable struct Obj; o::Num; end
+    function load(f::F, r, x, z, b) where F
+        r[] = x # LLVM knows the size of this object
+        y = f(r, z)
+        GC.gc()
+        return b ? y : 1
+    end
+    r, z = Ref{Any}(), Obj(Num(1))
+    phi_pinode(r, z) = (y = r[]; w = y isa Obj ? y : z; w.o)
+    @assert load(phi_pinode, r, Num(4096), z, true) === z.o
+    phi_struct(r, z) = (y = r[]; t = y isa Obj ? (y, 1) : (z, 2); t[1].o)
+    @assert load(phi_struct, r, Num(4096), z, true) === z.o
+    phi_nested(r, z) = (y = r[]; t = y isa Obj ? ((y, 1), 1) : ((z, 2), 2); t[2] > 2 && (t = ((z, 3), 3)); t[1][1].o)
+    @assert load(phi_nested, r, Num(4096), z, true) === z.o
+    new_struct(r, z) = (y = r[]; t = (y isa Obj ? y : z, z); t[z.o.n > 1 ? 1 : 2].o)
+    @assert load(new_struct, r, Num(4096), z, true) === z.o
+    new_nested(r, z) = (y = r[]; y isa Obj || (y = z); t = ((y, 1), (z, 2)); t[z.o.n > 1 ? 1 : 2][1].o)
+    @assert load(new_nested, r, Num(4096), z, true) === z.o
+    """
+    @test success(`$(Base.julia_cmd()) -O2 --startup-file=no -e $str`)
+end
+
+# A φ-node can have a value from a block that is never reached, and that value need not exist
+let ci = copy(code_typed(identity, (Vector{Int},))[1][1]), T = Vector{Int}
+    ci.code = Any[Core.GotoNode(3), Core.GotoNode(3), Core.PhiNode(Int32[1, 2], Any[Core.Argument(2), Core.SSAValue(10)]), Core.ReturnNode(Core.SSAValue(3))]
+    ci.ssavaluetypes, ci.ssaflags, ci.slottypes = Any[Any, Any, T, Any], zeros(UInt32, 4), Any[Tuple{}, T]
+    ci.debuginfo, ci.parent = Core.DebugInfo(:none), nothing
+    @test Core.OpaqueClosure(ci; rettype=T, sig=Tuple{T}, nargs=1)([1]) == [1]
+end
+
 # issue #22582
 function issue22582!(a::AbstractArray, b)
     len = length(a)
@@ -637,12 +786,152 @@ function ifelse_excluded_string(x) # `y` never is a `String`, but its type inclu
 end
 @test ifelse_excluded_string(1) === "default"
 
+# ifelse with a value that isn't selected and has another type: a split union without data, and a box
+function ifelse_no_data(c, r, s)
+    x = Core.ifelse(c, r[], s[])
+    return Core.ifelse(x isa Int, x, 2)
+end
+@test ifelse_no_data(true, Ref{Union{Nothing,typeof(sin)}}(nothing), Ref{Union{Int,Function}}(1)) === 2
+function ifelse_other_box(r, z)
+    x = r[]
+    w = ifelse(x isa Tuple{String,Int}, x, z)
+    GC.gc()
+    return w
+end
+@test ifelse_other_box(Ref{Any}(4096), ("b", 2)) === ("b", 2)
+
 # issue 29864
 const c29864 = VecElement{Union{Int,Nothing}}(2)
 @noinline f29864() = c29864
 @noinline g29864() = VecElement{Union{Int,Nothing}}(3)
 @test f29864().value === 2
 @test g29864().value === 3
+
+# LLVM must not load a reference before the check that shows that the object has one there. Each program is
+# for another way to get this wrong, see `objref_slot_p11_func` in src/codegen.cpp.
+# In a subprocess, because the GC crashed.
+let str = """
+    mutable struct Num; n::Int; end
+    mutable struct Obj; o::Num; end
+    mutable struct Two; n::Int; o::Num; end
+    mutable struct HasNum; x::Num; end
+    mutable struct HasTwo; x::Two; end
+    mutable struct HasObj; x::Obj; end
+    mutable struct HasVecElement; x::VecElement{Num}; end
+    mutable struct Cell; @atomic x::Obj; end
+    struct NumObj; n::Int; o::Num; end
+    struct ObjNum; o::Num; n::Int; end
+    mutable struct Inline{T}; const x::T; end
+    function load(f::F, r, x, z, b) where F
+        r[] = x # LLVM knows the size of this object
+        y = f(r, z)
+        GC.gc()
+        return b ? y : 1
+    end
+    r, z, o = Ref{Any}(), Obj(Num(1)), Num(2)
+    # two types for one object
+    two_types(r, z) = (n = (r[]::Two).n; y = r[]; (y isa Obj ? y.o : z.o, n))
+    @assert load(two_types, r, Two(4096, o), z, true) === (z.o, 4096)
+    # two types that both have a reference, but in different places
+    two_references(r, z) = (x = r[]::Two; t = (x.n, x.o); y = r[]; (y isa Obj ? y.o : z.o, t))
+    @assert load(two_references, r, Two(4096, o), z, true) === (z.o, (4096, o))
+    # the same for what is loaded from the object
+    two_references_inside(r, z) = (x = (r[]::HasTwo).x; t = (x.n, x.o); y = r[]; (y isa HasObj ? y.x.o : z.o, t))
+    @assert load(two_references_inside, r, HasTwo(Two(4096, o)), z, true) === (z.o, (4096, o))
+    # the same for an array, which starts with a pointer to the data
+    two_references_array(r, z) = (t = (r[]::Vector{Num})[1]; y = r[]; (y isa Obj ? y.o : z.o, t))
+    @assert load(two_references_array, r, [o], z, true) === (z.o, o)
+    # two types for one object in a struct that is stored inline
+    inline_struct(r, z) = (n = (r[]::Inline{NumObj}).x.n; y = r[]; (y isa Inline{ObjNum} ? y.x.o : z.x.o, n))
+    @assert load(inline_struct, r, Inline(NumObj(4096, o)), Inline(ObjNum(o, 1)), true) === (o, 4096)
+    # the reference in `x` is loaded for both types
+    second_level(r, z) = (n = (r[]::HasNum).x.n; y = r[]; (y isa HasObj ? y.x.o : z.o, n))
+    @assert load(second_level, r, HasNum(Num(4096)), z, true) === (z.o, 4096)
+    # LLVM replaces the load of `c.x` by the value that was stored
+    function stored_value(r, z)
+        n = (r[]::Num).n
+        y = r[]
+        c = Cell(z)
+        y isa Obj && @atomic :monotonic c.x = y
+        return (@atomic :monotonic c.x).o, n
+    end
+    @assert load(stored_value, r, Num(4096), z, true) === (z.o, 4096)
+    # a type that only holds after the check, here without a layout
+    no_layout(r, z) = (y = r[]; y isa Tuple{Vararg{Num}} ? (@inbounds y[1]) : nothing)
+    @assert load(no_layout, r, 4096, z, true) === nothing
+    # a `VecElement`, which is only the reference in LLVM
+    vec_element(r, z) = (y = r[]; y isa HasVecElement ? y.x : nothing)
+    @assert load(vec_element, r, 4096, z, true) === nothing
+    # a φ-node
+    phi_node(r, z) = (y = r[]; y isa Obj || (y = z); y.o)
+    @assert load(phi_node, r, Num(4096), z, true) === z.o
+    # `ifelse` with an object of another type that isn't selected
+    not_selected(r, z) = (y = r[]; ifelse(y isa Tuple{Num}, y, z))
+    @assert load(not_selected, r, 4096, (o,), true) === (o,)
+    # the owner of a `Memory` that has none
+    function memory_owner(r, z)
+        r[] = m = Memory{Int}(undef, 1)
+        m[1] = 4096
+        GC.gc()
+        o = @ccall jl_genericmemory_owner(m::Any)::Any
+        GC.gc()
+        return z[1] ? (o, 1) : 1
+    end
+    @assert load(memory_owner, r, 0, (true,), true) === (r[], 1)
+    # the conversion of a box to a split union
+    to_split_union(r, z) = (u = r[]::Float64; y = r[]; w = y isa Union{Float64,Tuple{Num}} ? y : z; w isa Tuple{Num} ? w[1] : u)
+    @assert load(to_split_union, r, 2.0e-320, (o,), true) === 2.0e-320
+    """
+    # `--check-bounds=yes` would ignore the `@inbounds`, and then LLVM leaves the load where it is
+    @test success(`$(Base.julia_cmd()) -O2 --check-bounds=auto --startup-file=no -e $str`)
+end
+
+# an element that is loaded in an alias scope
+const_element(r) = (v = r[]; v isa Vector{Tuple{String}} ? (Base.Experimental.@aliasscope Base.Experimental.Const(v)[1]) : nothing)
+@test occursin("julia.objref_slot.p13", get_llvm(const_element, Tuple{Base.RefValue{Any}}, true, false, false))
+
+# a value with a reference that is in a register, and not in memory
+mutable struct AtomicPair; @atomic t::Tuple{String,Int}; end
+swap_pair!(a, b) = @atomicswap a.t = @atomic b.t
+@test swap_pair!(AtomicPair(("a", 1)), AtomicPair(("b", 2))) === ("a", 1)
+
+# An object whose type is known without a check doesn't need `julia.objref_slot`. With it, LLVM would load
+# `c.s` again after each store to `c.n`, and the loop would remain.
+mutable struct UnitCounter; s::String; n::Int; end
+count_units(c, k) = (for _ in 1:k; c.n += ncodeunits(c.s); end)
+if !is_debug_build && opt_level >= 2 && !coverage
+    @test !occursin("phi", get_llvm(count_units, Tuple{UnitCounter,Int}, false))
+end
+
+# LLVM knows that a store to a field leaves the other fields of the object alone. Otherwise, the loop would remain.
+mutable struct UnitCounter2; s::String; n::Int; last::Tuple{String,Int}; end
+count_units2(cs, s, k) = (c = cs[1]; for i in 1:k; c.n += ncodeunits(c.s); c.last = (s, i); end)
+if !is_debug_build && opt_level >= 2 && !coverage && Base.USING_STOCK_GC # the write barrier of MMTk keeps the loop
+    @test !occursin("phi", get_llvm(count_units2, Tuple{Vector{UnitCounter2},String,Int}, false))
+end
+
+# Values that go from a field of one object to a field of another one, over a copy on the stack
+mutable struct FieldsA; x::NTuple{4,Int}; y::Tuple{String,Int}; z::Tuple{Int,String,Int,Int}; end
+mutable struct FieldsB; k::Int; x::NTuple{4,Int}; y::Tuple{String,Int}; z::Tuple{Int,String,Int,Int}; end
+function swap_fields!(a, b)
+    x, y, z = b.x, b.y, b.z
+    b.x, b.y, b.z = a.x, a.y, a.z
+    a.x, a.y, a.z = x, y, z
+    return a.x, a.y, a.z, b.x, b.y, b.z
+end
+let v = ((1, 2, 3, 4), ("a", 5), (6, "b", 7, 8)), w = ((9, 10, 11, 12), ("c", 13), (14, "d", 15, 16))
+    @test swap_fields!(FieldsA(v...), FieldsB(0, w...)) === (w..., v...)
+end
+
+# LLVM sees this union as integers that are smaller than its alignment
+struct ConstUnionVec
+    a::Int8
+    b::Union{Int8,NTuple{8,VecElement{Float32}}}
+end
+const const_union_vec = ConstUnionVec(1, ntuple(i -> VecElement(Float32(i)), 8))
+is_const_union_vec(x) = const_union_vec === x
+@test is_const_union_vec(const_union_vec)
+@test !is_const_union_vec(ConstUnionVec(1, Int8(2)))
 
 # test sret pointing into a struct containing a tracked pointer
 # reduced from TerminalLoggers/ProgressLogging
@@ -665,6 +954,28 @@ end
 @testset "#36422" begin
     str_36422 = "using InteractiveUtils; code_llvm(Base.ht_keyindex, (Dict{NTuple{65,Int64},Nothing}, NTuple{65,Int64}))"
     @test success(`$(Base.julia_cmd()) --startup-file=no -e $str_36422`)
+end
+
+# the type of a union that has members that are always boxed, but whose value never is,
+# in a subprocess because the compiler crashed
+let str = """
+    mutable struct Fields
+        a::Union{Nothing,Missing,String}
+        b::Union{Nothing,Missing,Int}
+    end
+    either(c, x) = Core.ifelse(c, Ref{Union{Nothing,AbstractString}}(nothing)[], x)
+    either_typeof(c, x) = typeof(Core.ifelse(c, Ref{Union{Nothing,String}}(nothing)[], x))
+    either_fields(c, x) = (s = Fields(nothing, x); typeof(ifelse(c, s.a, s.b)))
+    either_isa(c, x) = Core.ifelse(c, Ref{Union{Nothing,AbstractString}}(nothing)[], x) isa AbstractString
+    either_egal(c, x) = either(c, x) === either(!c, x)
+    either_nfields(c, x) = nfields(either(c, x))
+    @assert either_typeof(true, 1) === Nothing && either_typeof(false, 1) === Int
+    @assert either_fields(true, 1) === Nothing && either_fields(false, 1) === Int
+    @assert !either_isa(true, 1) && !either_isa(false, 1)
+    @assert !either_egal(true, 1) && either_egal(true, nothing)
+    @assert either_nfields(true, 1 => 2) === 0 && either_nfields(false, 1 => 2) === 2
+    """
+    @test success(`$(Base.julia_cmd()) --startup-file=no -e $str`)
 end
 
 @noinline g37262(x) = (x ? error("intentional") : (0x1, "v", "1", ".", "2"))
@@ -839,6 +1150,173 @@ end
     return freed
 end
 @test !preserve_union_phi(Base.inferencebarrier(1)::Int, "s")
+
+# On a path that leaves a region without completing its body, LLVM can merge the calls of two
+# regions, or duplicate the start of the region without the calls
+@noinline function preserved_freed(p::Ptr{Cvoid})
+    GC.gc()
+    return preserved_weakref[].value === nothing
+end
+@noinline preserved_throw(p) = throw(preserved_freed(p))
+@noinline preserved_throw(p, x) = throw(preserved_freed(p))
+@noinline preserved_maybe_throw(p) = (Base.inferencebarrier(true) && preserved_throw(p); nothing)
+@noinline preserved_other(x) = Base.donotdelete(x)
+@noinline preserved_new(i) = PreservedObj(i)
+@testset "leaving a GC.@preserve region early" begin
+    # two regions that end with the same call
+    @noinline function merged(c)
+        if c
+            x = preserved_obj(1)
+            GC.@preserve x return preserved_freed(pointer_from_objref(x))
+        else
+            y = preserved_obj(2)
+            GC.@preserve y return preserved_freed(pointer_from_objref(y))
+        end
+    end
+    # inlined, they end with a jump instead of a `return`
+    @noinline merged_inlined(c) = !(@inline merged(c))
+    @test !merged(true)
+    @test merged_inlined(true)
+
+    # loop unrolling duplicates the start of the region
+    @noinline function unrolled(leave::F, k) where {F}
+        for i in 1:3
+            x = preserved_obj(i)
+            GC.@preserve x begin
+                i == k || continue
+                leave(pointer_from_objref(x))
+            end
+        end
+    end
+    # LLVM doesn't know that this call doesn't return
+    @inline throw_dynamic(p) = preserved_throw(p, Base.inferencebarrier(1))
+    # this one already has a value to keep alive
+    @inline throw_ccall(p) = ccall(@cfunction(preserved_throw, Union{}, (Ptr{Cvoid},)),
+                                   Union{}, (Ptr{Cvoid},), Ref(preserved_obj(4)))
+    for leave in (preserved_throw, throw_dynamic, throw_ccall)
+        @test !(try; unrolled(leave, 2); catch freed; freed; end)
+    end
+
+    # SimplifyCFG duplicates the block in front of an endless loop, after the loop passes changed it
+    @noinline function endless(c, k)
+        obj = preserved_obj(1)
+        p = pointer_from_objref(obj)
+        x = Ref(obj)
+        q = c ? (preserved_other(1); true) : k == 3
+        GC.@preserve x while true
+            q && preserved_other(preserved_new(2))
+            preserved_maybe_throw(p)
+        end
+    end
+    @test !(try; endless(true, 3); catch freed; freed; end)
+
+    # after the `break`, only the region of `y` still needs a use
+    function nested(x, y)
+        GC.@preserve x while true
+            GC.@preserve y break
+        end
+    end
+    @test count(r"gc_preserve_begin\(ptr addrspace\(10\) %[^,()]+\)",
+                get_llvm(nested, Tuple{PreservedObj, PreservedObj}, true, false, false)) == 3
+end
+
+@testset "GC.@preserve region that ends only on some paths" begin
+    @noinline function count_until(x)
+        n = 0
+        while n < 2
+            buf = read(IOBuffer("abc"))
+            GC.@preserve buf begin
+                unsafe_load(pointer(buf)) == x && break
+            end
+            n += 1
+            GC.gc()
+        end
+        GC.gc() # the `break` leads here, but the last `buf` may be freed already
+        return n
+    end
+    @test count_until(0x00) == 2
+
+    # LLVM copies the end of the region into both branches
+    @noinline function every_exit_ends(c)
+        x = preserved_obj(1)
+        p = pointer_from_objref(x)
+        GC.@preserve x (c && preserved_other(p))
+        c && GC.gc()
+        return preserved_freed(p)
+    end
+    @test every_exit_ends(false)
+
+    # LLVM leaves the loop from inside of the region
+    @noinline function exit_in_region(codes)
+        x = preserved_obj(1)
+        p = pointer_from_objref(x)
+        freed = false
+        for code in codes
+            ok = GC.@preserve x begin
+                code == 0 || (freed = preserved_freed(p))
+                code == 0
+            end
+            ok || break
+        end
+        return freed
+    end
+    @test !exit_in_region([0, 0, 5])
+
+    # JuliaLICM removes the end of a region in an endless loop. Then LLVM must not copy its start
+    @noinline function no_exit_after_region(c, k)
+        x = preserved_obj(1)
+        p = pointer_from_objref(x)
+        q = c ? (preserved_other(1); true) : k == 3
+        while true
+            q && preserved_other(preserved_new(2))
+            GC.@preserve x preserved_maybe_throw(p)
+        end
+    end
+    @test !(try; no_exit_after_region(true, 3); catch freed; freed; end)
+
+    # The same if LLVM finds out that a loop in the region never exits, and removes the end
+    @noinline function endless_loop_in_region(c, n::UInt)
+        x = preserved_obj(1)
+        p = pointer_from_objref(x)
+        c = c || preserved_freed(p)
+        GC.@preserve x begin
+            c && @goto second # so that the loop has two entries
+            @label first
+            preserved_other(1)
+            @label second
+            preserved_maybe_throw(p)
+            n >= 0 && @goto first
+        end
+    end
+    @test !(try; endless_loop_in_region(true, UInt(1)); catch freed; freed; end)
+end
+
+# A reference copied out of a boxed immutable must be rooted from the box, also if LLVM can
+# take it from an earlier copy that was made before a safepoint
+struct SmallFields # as large as an Int64 on 32-bit
+    o::PreservedObj
+    k::Int32
+end
+struct Wrapped{T}
+    x::T
+end
+@noinline wrapped_obj(::Type{PreservedObj}) = Ref{Any}(Wrapped(Wrapped(Wrapped(preserved_obj(1)))))
+@noinline wrapped_obj(::Type{SmallFields}) = Ref{Any}(Wrapped(Wrapped(Wrapped(SmallFields(preserved_obj(1), 2)))))
+@noinline take_wrapped!(r::Ref{Any}) = (x = r[]; r[] = nothing; x)
+@noinline wrapped_freed() = (GC.gc(); preserved_weakref[].value === nothing)
+@noinline function copy_boxed_reference(::Type{T}) where {T}
+    r = wrapped_obj(T)
+    outer = take_wrapped!(r)::Wrapped{Wrapped{Wrapped{T}}}
+    middle = (Base.inferencebarrier(Ref{Any}(outer.x))::Base.RefValue{Any})[]::Wrapped{Wrapped{T}}
+    freed = wrapped_freed()
+    Base.donotdelete(Base.inferencebarrier(Ref{Any}(middle.x)))
+    return freed
+end
+@test !copy_boxed_reference(PreservedObj)
+@test !copy_boxed_reference(SmallFields)
+# The reference is only there if the type check succeeds, so its load has to stay behind the check
+box_checked_field(r) = (x = r[]; x isa Wrapped{Wrapped{PreservedObj}} ? Base.inferencebarrier(x.x) : nothing)
+@test occursin("julia.objref_slot", get_llvm(box_checked_field, Tuple{Base.RefValue{Any}}, true, false, false))
 
 # issue #32843
 function f32843(vals0, v)
@@ -1038,6 +1516,11 @@ f_isa_type(@nospecialize(x)) = isa(x, Type)
 f_isa_anytype(@nospecialize(x)) = isa(x, Core.AnyType)
 @test !occursin("jl_subtype", get_llvm(f_isa_anytype, Tuple{Any}, true, false, false))
 
+# the intersection with `Tuple{DataType,Int}` is this type itself, although it isn't a subtype
+const PairOfType = Tuple{Type{T},T} where T
+f_typeassert_pair(x) = x::PairOfType
+@test_throws TypeError f_typeassert_pair((String, 1))
+
 # Issue #47247
 f47247(a::Ref{Int}, b::Nothing) = setfield!(a, :x, b)
 @test_throws TypeError f47247(Ref(5), nothing)
@@ -1126,6 +1609,30 @@ let res = @timed a50317[:b]
     @test res.bytes == 0
     return res
 end
+
+# the scope of a `try` block is a use of `s`: another use must not take over its memory
+@noinline current_scope_noinline() = Core.current_scope()
+@eval function scope_used_twice(x)
+    s = (x, 2, 3)
+    t = (s, x)
+    return t, $(Expr(:tryfinally, :(current_scope_noinline()), nothing, :s))
+end
+@test scope_used_twice(1) === (((1, 2, 3), 1), (1, 2, 3))
+module UninferredScope # and a variable that is only used there needs a value
+import ..current_scope_noinline
+Base.Experimental.@compiler_options infer=false
+@eval f(x) = (s = Ref(x); $(Expr(:tryfinally, :(current_scope_noinline()), nothing, :s)))
+@eval assigned_in_try(x) = let s = Ref(0) # the `catch` block must see the last value
+    try
+        s = Ref(x)
+        error()
+    catch
+        $(Expr(:tryfinally, :(current_scope_noinline()), nothing, :s))
+    end
+end
+end
+@test UninferredScope.f(3)[] === 3
+@test UninferredScope.assigned_in_try(3)[] === 3
 
 # https://github.com/JuliaLang/julia/issues/50964
 @noinline bar50964(x::Core.Const) = Base.inferencebarrier(1)
@@ -1293,6 +1800,22 @@ let
    nothing
 end
 
+# The right side of an assignment to a variable can read its value from before an exception
+module UninferredSlotReads
+    Base.Experimental.@compiler_options infer=false
+    function isdefined_in_catch()
+        local x
+        try
+            x = 1
+            error()
+        catch
+            x = @isdefined(x)
+            return x
+        end
+    end
+end
+@test UninferredSlotReads.isdefined_in_catch()
+
 # Test that turning an implicit import into an explicit one doesn't pessimize codegen
 module TurnedIntoExplicit
     using Test
@@ -1414,6 +1937,26 @@ let io = IOBuffer()
     @test occursin("julia.field_write_barrier", str)
 end
 
+# A thread that reads a new reference must also see the object, so the store is at least `release`
+mutable struct AtomicRefField{T}; @atomic x::T; end
+@testset "order of stores of references" begin
+    atomic_ops = ((r, x) -> (@atomic :unordered r.x = x; nothing),
+                  (r, x) -> (@atomic :monotonic r.x = x; nothing),
+                  (r, x) -> @atomicswap(:monotonic, r.x = x),
+                  (r, x) -> @atomicswap(:acquire, r.x = x),
+                  (r, x) -> @atomicreplace(:monotonic, r.x, x => x),
+                  (r, x) -> @atomicreplace(:acquire, r.x, x => x))
+    plain_ops = ((r, x) -> replacefield!(r, :x, x, x),)
+    for (R, ops) in ((AtomicRefField{Any}, atomic_ops), (AtomicRefField{Some{Any}}, atomic_ops),
+                     (Base.RefValue{Any}, plain_ops)), op in ops
+        ir = get_llvm(op, Tuple{R,fieldtype(R, :x)}, true, false, false)
+        stores = filter(contains(r"(store|atomicrmw|cmpxchg) .*ptr addrspace\(11\)"), split(ir, '\n'))
+        @test length(stores) == 1
+        # for `cmpxchg`, the order without success follows
+        @test all(contains(r" (release|acq_rel)( \w+)?, align"), stores)
+    end
+end
+
 # No write barrier on an object allocated since the last safepoint
 mutable struct FreshBarrierBox
     x::Any
@@ -1426,6 +1969,20 @@ if opt_level > 0
     @static if Base.USING_STOCK_GC
         @test occursin("queue_root", get_llvm(aged_barrier, Tuple{Any}))
     end
+end
+
+# No write barrier for a permanently allocated child, also if it is one of several (#22426)
+old_barrier(b, y) = (b.x = y; nothing)
+old_barrier_boxed(b, c) = (b.x = c.x::Bool; nothing)
+old_barrier_constants(b, c) = (b.x = ifelse(c, "a", "b"); nothing)
+old_barrier_maybe_constant(b, c, y) = (b.x = ifelse(c, "a", y); nothing)
+# The concurrent GC of MMTk needs the barrier for the reference that is overwritten, whatever the child is
+if opt_level > 0 && Base.USING_STOCK_GC
+    @test !occursin("queue_root", get_llvm(old_barrier, Tuple{FreshBarrierBox, Bool}))
+    @test !occursin("queue_root", get_llvm(old_barrier, Tuple{FreshBarrierBox, Union{Bool, Nothing}}))
+    @test !occursin("queue_root", get_llvm(old_barrier_boxed, Tuple{FreshBarrierBox, FreshBarrierBox}))
+    @test !occursin("queue_root", get_llvm(old_barrier_constants, Tuple{FreshBarrierBox, Bool}))
+    @test occursin("queue_root", get_llvm(old_barrier_maybe_constant, Tuple{FreshBarrierBox, Bool, String}))
 end
 
 # Aggregate barriers identify the stored payload's references, including locked elements.
@@ -1497,6 +2054,27 @@ cancellation_binding_barrier(src) = Core.cancellation_point!(src)
         destination = haskey(casts, slot) ? "ptr $(casts[slot])" : "ptr addrspace(11) $slot"
         @test occursin("store atomic ptr addrspace(10) $child, $destination", lines[i + 1])
     end
+end
+
+# Atomic operations that write a struct of just one reference use a tracked pointer and not an
+# integer, so that late-gc-lowering sees what has to stay rooted.
+struct AtomicOneRef
+    x::Base.RefValue{Int}
+end
+mutable struct AtomicOneRefField
+    @atomic x::AtomicOneRef
+    AtomicOneRefField() = new()
+end
+one_ref_replace(a, x, y) = @atomicreplace a.x x => y
+one_ref_swap(a, x) = @atomicswap a.x = x
+one_ref_once(a, x) = @atomiconce a.x = x
+one_ref_store(a, x) = (@atomic a.x = x; nothing)
+@testset "atomic operations on a struct of one reference" begin
+    A, T, ptr = AtomicOneRefField, AtomicOneRef, "ptr addrspace(10)"
+    @test occursin(Regex("cmpxchg ptr addrspace\\(11\\) %[^ ]+, \\Q$ptr\\E %[^ ]+, \\Q$ptr\\E %"), get_llvm(one_ref_replace, Tuple{A,T,T}, true, false, false))
+    @test occursin(Regex("atomicrmw xchg ptr addrspace\\(11\\) %[^ ]+, \\Q$ptr\\E %"), get_llvm(one_ref_swap, Tuple{A,T}, true, false, false))
+    @test occursin(Regex("cmpxchg ptr addrspace\\(11\\) %[^ ]+, \\Q$ptr\\E null, \\Q$ptr\\E %"), get_llvm(one_ref_once, Tuple{A,T}, true, false, false))
+    @test occursin(Regex("store atomic \\Q$ptr\\E %[^ ]+, ptr addrspace\\(11\\) %[^ ]+ seq_cst"), get_llvm(one_ref_store, Tuple{A,T}, true, false, false))
 end
 
 # Test phi node codegen for union types with inline roots
@@ -1705,6 +2283,12 @@ loop_preserve_any_ea(10)
     @test Base.return_types() do; Base.blackbox(42); end |> only === Int
 end
 
+# invalid arguments of builtins that codegen inlines
+compilerbarrier_setting(setting) = Base.compilerbarrier(setting, 1)
+svec_len(x) = Core._svec_len(x)
+@test_throws ErrorException compilerbarrier_setting(:bogus)
+@test_throws TypeError svec_len("abc")
+
 # sret parameters must have an alignment attribute (required by LLVM LangRef).
 @testset "sret alignment attribute" begin
     struct SretAlignTest
@@ -1789,6 +2373,80 @@ scale_forwarding!(b::ForwardingMatrix, a::ForwardingMatrix) = (b .= 2.0 .* a)
     end
 end
 
+# The data of an array and memory behind a `Ptr` are in different address spaces, which must not
+# keep LLVM from checking at run time that they do not overlap
+function double_from_ptr!(a, p)
+    @inbounds for i in eachindex(a)
+        a[i] = 2 * unsafe_load(p, i)
+    end
+    return a
+end
+@testset "loops over arrays and pointers vectorize (#63599)" begin
+    x = ones(Float32, 100)
+    GC.@preserve x begin
+        @test double_from_ptr!(zeros(Float32, 100), pointer(x)) == fill(2f0, 100)
+        double_from_ptr!(view(x, 2:100), pointer(x))
+        @test x == 2f0 .^ (0:99)
+    end
+    if !is_debug_build && opt_level >= 2 && !coverage && Sys.ARCH in (:x86_64, :aarch64)
+        @test occursin(r"load <\d+ x float>", get_llvm(double_from_ptr!, Tuple{Vector{Float32}, Ptr{Float32}}))
+    end
+end
+
+# IRCE must not drop a range check from a loop that goes on where it should end, because the
+# index wraps around there
+@noinline Base.@constprop :none function count_down_by_three(n::UInt, i::UInt)
+    k = 0
+    while true
+        i <= 1 && return k
+        k == 100 && return -1
+        i - 1 < n || return -2
+        i -= 3
+        k += 1
+    end
+end
+@noinline function count_or_throw(i, count)
+    count[] == 100 && error("the loop should have ended")
+    count[] += 1
+    return
+end
+function count_up_by_two(n::Int8)
+    count = Ref(0)
+    i = Int8(0)
+    i < n || return 0
+    while true
+        count_or_throw(i, count)
+        i += Int8(2)
+        i - n < 2 || return count[]
+        count_or_throw(i, Ref(0))
+        i < n || return -1
+    end
+end
+@testset "range checks in a loop with an index that wraps around" begin
+    @test count_down_by_three(UInt(20), UInt(19)) == 6   # 19, 16, ..., 4
+    @test count_down_by_three(UInt(20), UInt(20)) == -2  # 20, 17, ..., 2, typemax(UInt)
+    @test count_up_by_two(Int8(126)) == -1               # 0, 2, ..., 124
+    @test count_up_by_two(Int8(127)) == 65               # 0, 2, ..., 126, -128
+end
+
+# IRCE must not drop a range check from a loop that starts past the bound at which it leaves
+@noinline Base.@constprop :none function start_past_bound(i, n)
+    s = 0
+    n &= 15
+    0 <= i < n + 7 || return -1
+    while true
+        i < 21 || return -2
+        s += i
+        i += 7
+        i > n && return s
+    end
+end
+@testset "range checks in a loop that starts past its bound" begin
+    @test start_past_bound(1, 15) == 1 + 8 + 15
+    @test start_past_bound(20, 15) == 20
+    @test start_past_bound(21, 15) == -2
+end
+
 # A union phi whose incoming value is a singleton constant that the union stores unboxed
 # must not carry a box pointer (regression from #55045)
 struct UnionPhiStart end
@@ -1821,6 +2479,19 @@ end
     # `Union{}` (typed `Type{Union{}}`) is an unboxed ghost of `TypeofBottom`
     @test isequal(Base.mapany(identity, (Union{}, 'a')), Any[Union{}, 'a'])
     @test isequal(Any[x for x in (Union{}, 1.0)], Any[Union{}, 1.0])
+end
+
+# A constant type with free type variables in a union that inference gives
+open_type_return(b) = b ? Vector.body : 1
+open_type_variable(b) = (x = b ? Vector.body : 1; (x, 2))
+open_type_ifelse(b) = ifelse(b, Vector.body, 1)
+@testset "union with a constant type that has free type variables" begin
+    for f in (open_type_return, open_type_ifelse)
+        @test f(true) === Vector.body
+        @test f(false) === 1
+    end
+    @test open_type_variable(true) === (Vector.body, 2)
+    @test open_type_variable(false) === (1, 2)
 end
 
 # a value split out of a union keeps its box when it is boxed again, and gets a
@@ -1968,6 +2639,115 @@ function hoisted_gc_loaded(c, m, use)
 end
 @test hoisted_gc_loaded(false, Memory{Int}(undef, 1), fill(false, 3)) == -1
 
+# `Expr(:loopinfo)` annotates the innermost loop around it. If the optimizer removes that loop,
+# the annotation must not end up on another one.
+let simd = Expr(:loopinfo, Symbol("julia.simdloop"), nothing),
+    unroll(n) = Expr(:loopinfo, (Symbol("llvm.loop.unroll.count"), n))
+    @eval begin
+        @noinline throw_loopinfo(i) = throw(ArgumentError(string(i)))
+        function loopinfo_inner_for(x, y)
+            s = 0.0
+            for j in 1:length(x)
+                @inbounds s += x[j]
+                for i in 1:1
+                    @inbounds y[i] = 1.0
+                    $simd
+                end
+            end
+            return s
+        end
+        function loopinfo_inner_break(x, y)
+            s = 0.0
+            for j in 1:length(x)
+                @inbounds s += x[j]
+                while true
+                    @inbounds y[1] = 1.0
+                    $simd
+                    break
+                end
+            end
+            return s
+        end
+        function loopinfo_inner_goto(x, y) # both loops start at the same statement
+            s = 0.0
+            j = 0
+            @label outer
+            @label inner
+            @inbounds y[1] = 1.0
+            $simd
+            false && @goto inner
+            (j += 1) > length(x) && return s
+            @inbounds s += x[j]
+            @goto outer
+        end
+        function loopinfo_inner_throw(x, y)
+            s = 0.0
+            flag = isempty(y)
+            for j in 1:length(x)
+                if flag
+                    @simd for i in 1:j
+                        throw_loopinfo(i)
+                    end
+                end
+                @inbounds s += x[j]
+            end
+            return s
+        end
+        function loopinfo_loop_before(x, y)
+            for i in 1:1
+                @inbounds y[i] = 1.0
+                $simd
+            end
+            s = 0.0
+            for j in 1:length(x)
+                @inbounds s += x[j]
+            end
+            return s
+        end
+        @inline function loopinfo_callee(y, n)
+            for i in 1:n
+                @inbounds y[i] = 1.0
+                $simd
+            end
+        end
+        function loopinfo_inlined(x, y)
+            s = 0.0
+            for j in 1:length(x)
+                @inbounds s += x[j]
+                loopinfo_callee(y, 1)
+            end
+            return s
+        end
+        function loopinfo_both(x, y)
+            s = 0.0
+            for j in 1:length(x)
+                $(unroll(3))
+                @inbounds s += x[j]
+                for i in 1:1
+                    @inbounds y[i] = 1.0
+                    $(unroll(5))
+                end
+            end
+            return s
+        end
+    end
+end
+@testset "loopinfo of a removed loop" begin
+    x = repeat([1e16, 1.0, -1e16, 1.0], 100)
+    function matches(r, f)
+        ir = get_llvm(f, Tuple{Vector{Float64}, Vector{Float64}}, true, true, false)
+        return [m.match for m in eachmatch(r, ir)]
+    end
+    for f in (loopinfo_inner_for, loopinfo_inner_break, loopinfo_inner_goto, loopinfo_inner_throw,
+              loopinfo_loop_before, loopinfo_inlined)
+        @test f(x, [0.0]) == 1.0
+        @test isempty(matches(r"br .*!llvm\.loop.*", f))
+    end
+    @test loopinfo_both(x, [0.0]) == 1.0
+    @test length(matches(r"br .*!llvm\.loop.*", loopinfo_both)) == 1
+    @test matches(r"llvm\.loop\.unroll\.count\", i64 \d", loopinfo_both) == ["llvm.loop.unroll.count\", i64 3"]
+end
+
 # MemorySanitizer: Clang checks `noundef` arguments and return values before passing them
 # along, and then doesn't pass their shadow, so our C ABI signatures must mark the same
 # values `noundef` as Clang does.
@@ -2009,5 +2789,397 @@ msan_abi_cfunction() = @cfunction(msan_abi_callback, Cdouble, (Cint, MSanABIPair
         @test !occursin("call void @__msan_warning_with_origin_noreturn", ir)
         ir = msan_ir(branch, (Ptr{Int},); sanitize_memory_origins=true, optimize=true)
         @test occursin("call void @__msan_warning_with_origin_noreturn", ir)
+    end
+end
+
+# An exception thrown after LLVM's loop was left continues in the loop, whose next iteration
+# must not get the same object again
+function loop_try_refs(ns)
+    out = Ref{Int}[]
+    for n in ns
+        try
+            r = Ref(n)
+            if n < 0
+                push!(out, r)
+                error()
+            end
+        catch
+        end
+    end
+    return out
+end
+@test getindex.(loop_try_refs([-1, -2])) == [-1, -2]
+
+# issue #64790: a reference that is stored in an object as plain bits, by a memcpy or by an atomic
+# store of an integer, has to be rooted through the object like any other
+mutable struct RefBitsBox
+    o::Any
+end
+struct RefBitsElt
+    o::Any
+end
+struct RefBitsPair
+    elt::RefBitsElt
+    k::Int8
+end
+mutable struct RefBitsAtomic
+    @atomic elt::RefBitsElt
+    RefBitsAtomic() = new()
+end
+@noinline refbits_obj() = Ref{Any}(preserved_obj(1))
+@noinline refbits_pair() = Ref{Any}(RefBitsPair(RefBitsElt(preserved_obj(1)), 1))
+@noinline refbits_take!(r::Ref{Any}) = (x = r[]; r[] = nothing; x)
+@noinline refbits_box() = RefBitsBox(preserved_obj(1))
+@noinline refbits_clear!(b::RefBitsBox) = (b.o = nothing; nothing)
+@noinline refbits_freed() = (GC.gc(true); preserved_weakref[].value === nothing)
+@noinline function refbits_unsafe_load()
+    box = refbits_box()
+    copy = GC.@preserve box unsafe_load(Ptr{RefBitsBox}(pointer_from_objref(box)))
+    refbits_clear!(box)
+    return GC.@preserve copy refbits_freed()
+end
+@noinline function refbits_ref()
+    ref = Ref(refbits_take!(refbits_pair())::RefBitsPair)
+    return GC.@preserve ref refbits_freed()
+end
+@noinline function refbits_boxed_field()
+    pair = refbits_take!(refbits_pair())::RefBitsPair
+    box = RefBitsBox(pair.elt)
+    return GC.@preserve box refbits_freed()
+end
+@noinline function refbits_atomic_field()
+    a = RefBitsAtomic()
+    @atomic a.elt = RefBitsElt(refbits_take!(refbits_obj()))
+    return GC.@preserve a refbits_freed()
+end
+@noinline function refbits_atomic_memory()
+    obj = refbits_obj()
+    m = AtomicMemory{RefBitsElt}(undef, 1)
+    @atomic m[1] = RefBitsElt(obj[])
+    refbits_take!(obj)
+    return GC.@preserve m refbits_freed()
+end
+@testset "references stored as plain bits" begin
+    @test !refbits_unsafe_load()
+    @test !refbits_ref()
+    @test !refbits_boxed_field()
+    @test !refbits_atomic_field()
+    @test !refbits_atomic_memory()
+end
+
+# The GC must not follow the undefined pointer of an undefined variable. That would be whatever
+# is in the same register, here an argument of `undefined_root_caller`.
+@noinline function undefined_root(c, n)
+    if n > 1
+        q = c ? (string(n), 1) : (string(n), 0x02)
+    end
+    try
+        GC.gc(false)
+        n > 1 && print(q[1])
+    catch
+    end
+end
+function undefined_root_caller(a, b, c, d, e, f)
+    undefined_root(true, 1)
+    return a + b + c + d + e + f
+end
+@test undefined_root_caller((1000000 * i for i in 1:6)...) == 21000000
+
+# LLVM must keep what the body of a `try` writes to an object that is used after the handler
+@inline handler_try(f) = try f() catch end
+function handler_object(x::Int)
+    r = Ref(1)
+    handler_try() do
+        GC.@preserve r unsafe_store!(Ptr{Int}(pointer_from_objref(r)), x)
+        x > 1 && error()
+    end
+    return r[]
+end
+@test handler_object(2) == 2
+# here only a pointer and the token of `GC.@preserve` are live into the handler
+function handler_preserved(x::Int)
+    r = Ref(1)
+    GC.@preserve r begin
+        p = Ptr{Int}(pointer_from_objref(r))
+        handler_try(() -> (unsafe_store!(p, x); x > 1 && error()))
+        return unsafe_load(p)
+    end
+end
+@test handler_preserved(2) == 2
+# and here only a stack slot with the references in the tuple (LLVM finds out that the index is 1)
+function handler_slot(x::Int)
+    t = ((Ref(1), 1), (Ref(1), 2))[x - x + 1]
+    handler_try(() -> (t[1][] = x; x > 1 && error()))
+    return t[1][]
+end
+@test handler_slot(2) == 2
+# and here only the address of a field: codegen computes it where it loads the object
+mutable struct HandlerCell; v::Any; end
+mutable struct HandlerCells; c::HandlerCell; end
+function handler_field_address(r, x)
+    c = r.c
+    handler_try(() -> (c.v = x; x === nothing && error()))
+    return c.v
+end
+@test handler_field_address(HandlerCells(HandlerCell(1)), nothing) === nothing
+@test handler_field_address(HandlerCells(HandlerCell(1)), 2) === 2
+# the slot of a tuple that is made only after the handler doesn't escape there
+@noinline handler_call(x::Int) = x > 1000 ? error() : x
+function handler_unrelated(n::Int)
+    try handler_call(n) catch end
+    s = 0
+    for i in 1:n
+        t = (Ref(i), Ref(i))
+        handler_call(i)
+        s += t[i - i + 1][]
+    end
+    return s
+end
+handler_unrelated(1)
+@test @allocated(handler_unrelated(10)) == 0
+
+# A write barrier must not move in front of a loop if the store may never run and the new
+# value or the object that is written to can be undefined.
+mutable struct LoopBarrier; x::Any; LoopBarrier() = new(); end
+const loop_barrier_obj = LoopBarrier()
+const loop_barrier_mem = Memory{Any}(undef, 4)
+@noinline loop_barrier_str(n) = string(n)::String
+@noinline loop_barrier_getobj() = loop_barrier_obj
+@noinline loop_barrier_getmem() = loop_barrier_mem
+@noinline function loop_barrier_child(n, m)
+    local q
+    b = loop_barrier_getobj()
+    if n > 1
+        q = loop_barrier_str(n)
+    end
+    for i in 1:m
+        if n > 1 && i > 1
+            b.x = q
+        end
+    end
+    return n
+end
+@noinline function loop_barrier_parent(n, m)
+    local b
+    q = loop_barrier_str(n)
+    if n > 1
+        b = loop_barrier_getobj()
+    end
+    for i in 1:m
+        if n > 1 && i > 1
+            b.x = q
+        end
+    end
+    return n
+end
+@noinline function loop_barrier_slot(n, m)
+    local r
+    q = loop_barrier_str(n)
+    if n > 1
+        r = memoryref(loop_barrier_getmem(), n)
+    end
+    for i in 1:m
+        if n > 1 && i > 1
+            r[] = q
+        end
+    end
+    return n
+end
+# Here LLVM sees that `x` is `s`, but not that its type is wrong, so it moves the load of the
+# field in front of the loop, too.
+struct LoopBarrierName; name::String; other::Any; end
+struct LoopBarrierMem; mem::Memory{Any}; other::Any; end
+mutable struct LoopBarrierInts; a::Int; b::Int; end
+@noinline function loop_barrier_loaded_child(b, s::LoopBarrierInts, @nospecialize(t), m)
+    x = ifelse(m < typemax(Int) || m > 0, s, t)
+    for i in 1:m
+        if x isa LoopBarrierName && i > 1
+            b.x = x.name
+        end
+    end
+    return m
+end
+@noinline function loop_barrier_loaded_parent(q, s::LoopBarrierInts, @nospecialize(t), m)
+    x = ifelse(m < typemax(Int) || m > 0, s, t)
+    for i in 1:m
+        if x isa LoopBarrierMem && i > 1
+            @inbounds x.mem[i] = q
+        end
+    end
+    return m
+end
+@testset "write barrier of a store in a loop that never runs" begin
+    GC.gc(); GC.gc() # the barrier only looks at the new value if the object is old
+    @test loop_barrier_child(1, 3) == 1
+    @test loop_barrier_parent(1, 3) == 1
+    @test loop_barrier_slot(1, 3) == 1
+    @test loop_barrier_loaded_child(loop_barrier_obj, LoopBarrierInts(5, 5), 1, 3) == 3
+    @test loop_barrier_loaded_parent("q", LoopBarrierInts(5, 5), 1, 3) == 3
+    @test loop_barrier_child(2, 3) == 2 && loop_barrier_obj.x == "2"
+    @test loop_barrier_parent(3, 3) == 3 && loop_barrier_obj.x == "3"
+    @test loop_barrier_slot(4, 3) == 4 && loop_barrier_mem[4] == "4"
+end
+
+# A loop around a `try` computes its values again in each round. If LLVM rotated the loop, that
+# would be between a second `setjmp` and the call that throws, so the handler could find the new
+# value. Here they are used directly behind the handler, because the `try` was inlined.
+@noinline handler_throw(b::Bool) = b ? error() : nothing
+@noinline handler_maythrow(x, b::Bool) = b ? error() : x
+@inline function handler_try(f::F, i::Int, b::Bool) where {F}
+    try
+        handler_maythrow(f(i), b)
+    catch
+        nothing
+    end
+end
+function handler_rounds(f::F, x::T, n::Int) where {F, T}
+    q = r = x
+    for i in 1:n
+        s = handler_try(f, i, i == n)
+        s === nothing && return (q, r)
+        q = r
+        r = s
+    end
+end
+# the values are made in the body, so that LLVM can take them apart
+@inline function handler_try_inline(f::F, i::Int, b::Bool) where {F}
+    try
+        r = f(handler_maythrow(i, false))
+        handler_throw(b)
+        r
+    catch
+        nothing
+    end
+end
+function handler_rounds_inline(f::F, x::T, n::Int) where {F, T}
+    p = q = r = x
+    for i in 1:n
+        s = handler_try_inline(f, i, i == n)
+        s === nothing && return (p, q, r)
+        p = q
+        q = r
+        r = s
+    end
+end
+# the `try` is written out, and its handler uses the value
+function handler_rounds_written(x::T, n::Int) where {T}
+    q = r = x
+    for i in 1:n
+        s = try
+            handler_maythrow(x + 10i, i == n)
+        catch
+            return q
+        end
+        q = r
+        r = s
+    end
+end
+# `c` is the same in each round, but LLVM may use `q` for it, which is not
+@inline handler_assume(b::Bool) = Base.llvmcall(("""
+    declare void @llvm.assume(i1)
+    define void @entry(i8 %0) alwaysinline {
+        %2 = trunc i8 %0 to i1
+        call void @llvm.assume(i1 %2)
+        ret void
+    }""", "entry"), Cvoid, Tuple{Bool}, b)
+@noinline handler_effect(r::Ref{Int}, i::Int) = (r[] += i; nothing)
+function handler_rounds_assume(q::Int, r::Int, a::Int, b::Int, n::Int, effect::Ref{Int})
+    i = 0
+    while true
+        i += 1
+        handler_effect(effect, i)
+        c = Core.Intrinsics.udiv_int(a, b)
+        handler_assume(q === c)
+        s = handler_try(identity, i, i == n)
+        s === nothing && return c
+        q = r
+        r = s
+    end
+end
+# an object that only `GC.@preserve` keeps alive for the handler; no path ends the preserved region
+mutable struct HandlerObject
+    t::NTuple{9,Int}
+end
+handler_ptr(m::HandlerObject) = Ptr{Int}(pointer_from_objref(m))
+@noinline handler_object(i::Int) = HandlerObject(ntuple(j -> 100i + j, 9))
+@noinline handler_ptr_noinline(r::HandlerObject) = handler_ptr(r)
+@noinline handler_note(refs::Vector{WeakRef}, r::HandlerObject) = (push!(refs, WeakRef(r)); nothing)
+@noinline handler_last_alive(refs::Vector{WeakRef}) = (GC.gc(); refs[end].value !== nothing)
+function handler_rounds_preserved(n::Int, refs::Vector{WeakRef})
+    r = handler_object(0)
+    handler_note(refs, r)
+    i = 0
+    while true
+        i += 1
+        GC.@preserve r begin
+            p = handler_ptr_noinline(r)
+            s = try
+                x = handler_object(i)
+                handler_throw(i == n)
+                handler_note(refs, x)
+                x
+            catch
+                return handler_last_alive(refs) && unsafe_load(p, 3)
+            end
+            r = s
+            continue
+        end
+    end
+end
+# an inner `try` that throws again, in a loop that goes on
+function handler_rounds_nested(n::Int)
+    log = Tuple{Float64,Float64}[]
+    q = r = 0.5
+    for i in 1:n
+        s = try
+            try
+                handler_maythrow(i + 0.5, i % 2 == 0)
+            catch
+                push!(log, (q, r))
+                handler_maythrow(-r, i % 4 == 0)
+            end
+        catch
+            push!(log, (q, r))
+            2r
+        end
+        q = r
+        r = s
+    end
+    return log
+end
+struct HandlerPair{T}
+    a::Float64
+    b::T
+end
+@testset "values of a loop in a `try`" begin
+    @testset "$(typeof(f(1))), $(typeof(f(2)))" for f in Any[
+            i -> i,
+            i -> i + 0.5,
+            i -> Int128(i) << 70,
+            i -> ntuple(j -> VecElement(i + 10.0j), 4),
+            i -> string(i),
+            i -> (i + 0.5, i + 1.5),
+            i -> ntuple(j -> i + 10j, 9),
+            i -> HandlerPair{Any}(i, Ref(i)),
+            i -> i % 2 == 0 ? i : i + 0.5,
+            i -> i % 2 == 0 ? i : [i],
+            i -> i % 2 == 0 ? i : HandlerPair(1.0i, string(i))]
+        for n in 1:8
+            v(k) = f(max(n - k, 0)) # what was assigned `k` rounds ago
+            @test string(Base.invokelatest(handler_rounds, f, f(0), n)) == string((v(2), v(1)))
+            @test string(Base.invokelatest(handler_rounds_inline, f, f(0), n)) == string((v(3), v(2), v(1)))
+        end
+    end
+    @test [Base.invokelatest(handler_rounds_preserved, n, WeakRef[]) for n in 1:5] == [3, 103, 203, 303, 403]
+    @test Base.invokelatest(handler_rounds_nested, 8) ==
+        [(0.5, 1.5), (-1.5, 3.5), (-1.5, 3.5), (7.0, 5.5), (-5.5, 7.5), (-5.5, 7.5)]
+    @test [Base.invokelatest(handler_rounds_written, 1, n) for n in 1:5] == [1, 1, 11, 21, 31]
+    @test [Base.invokelatest(handler_rounds_written, 1.5, n) for n in 1:5] == [1.5, 1.5, 11.5, 21.5, 31.5]
+    @test [Base.invokelatest(handler_rounds_assume, 9, 9, 18, 2, n, Ref(0)) for n in 1:2] == [9, 9]
+    # LLVM must not duplicate the `setjmp`
+    for (f, t) in Any[(handler_rounds, (typeof(identity), Int, Int)),
+                      (handler_rounds_written, (Float64, Int)),
+                      (handler_rounds_assume, (Int, Int, Int, Int, Int, typeof(Ref(0))))]
+        @test count(r"call i32 @\w*setjmp", get_llvm(f, t)) == 1
     end
 end

@@ -1506,7 +1506,7 @@ kw"ccall"
 
 Obtain a pointer to a global variable in a C-exported shared library, specified
 exactly as in [`ccall`](@ref).
-Returns a `Ptr{Type}`, defaulting to `Ptr{Cvoid}` if no `Type` argument is supplied.
+Return a `Ptr{Type}`, defaulting to `Ptr{Cvoid}` if no `Type` argument is supplied.
 The values can be read or written by [`unsafe_load`](@ref) or [`unsafe_store!`](@ref),
 respectively.
 """
@@ -1731,8 +1731,8 @@ Pair{T, S} where {T<:Number, S<:Array{T}}
 This form is often found on method signatures.
 
 Note that in this form, the variables are listed outermost-first. This matches the
-order in which variables are substituted when a type is "applied" to parameter values
-using the syntax `T{p1, p2, ...}`.
+order of the parameters when a type is "applied" to parameter values using the syntax
+`T{p1, p2, ...}`.
 """
 kw"where"
 
@@ -1952,6 +1952,25 @@ Stacktrace:
 ```
 """
 UndefRefError
+
+"""
+    Float16(x [, mode::RoundingMode])
+
+Create a `Float16` from `x`. If `x` is not exactly representable then `mode` determines how
+`x` is rounded.
+
+# Examples
+```jldoctest
+julia> Float16(1/3, RoundDown)
+Float16(0.3333)
+
+julia> Float16(1/3, RoundUp)
+Float16(0.3335)
+```
+
+See [`RoundingMode`](@ref) for available rounding modes.
+"""
+Float16(x)
 
 """
     Float32(x [, mode::RoundingMode])
@@ -2216,8 +2235,8 @@ applicable
 
 """
     invoke(f, argtypes::Type{<:Tuple}, args...; kwargs...)
-    invoke(f, argtypes::Method, args...; kwargs...)
-    invoke(f, argtypes::CodeInstance, args...; kwargs...)
+    invoke(f, argtypes::Method, args...)
+    invoke(f, argtypes::CodeInstance, args...)
 
 Invoke a method for the given generic function `f` matching the specified types `argtypes` on the
 specified arguments `args` and passing the keyword arguments `kwargs`. The argument types are
@@ -2242,7 +2261,10 @@ bypassed entirely and the given method is invoked directly. Needing this feature
 Note in particular that the specified `Method` may be entirely unreachable from ordinary dispatch
 (or ordinary invoke), e.g. because it was replaced or fully covered by more specific methods.
 If the method is part of the ordinary method table, this call behaves similar
-to `invoke(f, method.sig, args...)`.
+to passing the argument types of the method as a tuple type, i.e. `method.sig`
+without its first parameter (the type of the function).
+
+Keyword arguments are not supported in this form.
 
 !!! compat "Julia 1.12"
     Passing a `Method` requires Julia 1.12.
@@ -2256,6 +2278,8 @@ It is undefined behavior to invoke a `CodeInstance` whose behavior does not matc
 specified in its fields. For some code instances with `owner !== nothing` (i.e. those generated
 by external compilers), it may be an error to invoke them after passing through precompilation.
 This is an advanced interface intended for use with external compiler plugins.
+
+Keyword arguments are not supported in this form.
 
 !!! compat "Julia 1.12"
     Passing a `CodeInstance` requires Julia 1.12.
@@ -3037,7 +3061,7 @@ typeof
     isdefined(object, s::Symbol, [order::Symbol])
     isdefined(object, index::Int, [order::Symbol])
 
-Tests whether a global variable or object field is defined. The arguments can
+Test whether a global variable or object field is defined. The arguments can
 be a module and a symbol or a composite object and field name (as a symbol) or
 index. Optionally, an ordering can be defined for the operation. If the field
 was declared `@atomic`, the specification is strongly recommended to be
@@ -3080,7 +3104,7 @@ isdefined
 """
     isdefinedglobal(m::Module, s::Symbol, [allow_import::Bool=true, [order::Symbol=:unordered]])
 
-Tests whether a global variable `s` is defined in module `m` (in the current world age).
+Test whether a global variable `s` is defined in module `m` (in the current world age).
 A variable is considered defined if and only if a value may be read from this global variable
 and an access will not throw. This includes both constants and global variables that have
 a value set.
@@ -3419,7 +3443,7 @@ true
 Addition operator with semantic wrapping. In the default Julia environment, this
 is equivalent to the regular addition operator `+`. However, some users may choose to overwrite
 `+` in their local environment to perform checked arithmetic instead (e.g. using
-[`Experimental.@make_all_arithmetic_checked`](@ref)). The `+%` operator may be used to indicate
+[`Base.Experimental.@make_all_arithmetic_checked`](@ref)). The `+%` operator may be used to indicate
 that wrapping behavior is semantically expected and correct and should thus be exempted from
 any opt-in overflow checking.
 
@@ -3489,7 +3513,7 @@ julia> -(2, 4.5)
 Subtraction operator with semantic wrapping. In the default Julia environment, this
 is equivalent to the regular subtraction operator `-`. However, some users may choose to overwrite
 `-` in their local environment to perform checked arithmetic instead (e.g. using
-[`Experimental.@make_all_arithmetic_checked`](@ref)). The `-%` operator may be used to indicate
+[`Base.Experimental.@make_all_arithmetic_checked`](@ref)). The `-%` operator may be used to indicate
 that wrapping behavior is semantically expected and correct and should thus be exempted from
 any opt-in overflow checking.
 
@@ -3548,7 +3572,7 @@ julia> x = [1, 2]; x'x  # adjoint vector * vector
 Multiplication operator with semantic wrapping. In the default Julia environment, this
 is equivalent to the regular multiplication operator `*`. However, some users may choose to overwrite
 `*` in their local environment to perform checked arithmetic instead (e.g. using
-[`Experimental.@make_all_arithmetic_checked`](@ref)). The `*%` operator may be used to indicate
+[`Base.Experimental.@make_all_arithmetic_checked`](@ref)). The `*%` operator may be used to indicate
 that wrapping behavior is semantically expected and correct and should thus be exempted from
 any opt-in overflow checking.
 
@@ -4207,7 +4231,7 @@ This is equivalent to `compilerbarrier(:blackbox, x)`.
 This is useful in benchmarking to prevent loop-invariant computations from being
 hoisted out of benchmark loops. The output of `blackbox(x)` is opaque, so
 any function call that depends on it must be re-executed each iteration.
-For preventing deletion of results, see [`donotdelete`](@ref).
+For preventing deletion of results, see [`Base.donotdelete`](@ref).
 
 !!! compat "Julia 1.14"
     This method was added in Julia 1.14.

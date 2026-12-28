@@ -1175,6 +1175,14 @@ JL_DLLEXPORT int jl_repl_entrypoint(int argc, char *argv[]) JL_CANSAFEPOINT_ENTE
     // On Windows the caller must already have converted argv to UTF-8.
     argv = uv_setup_args(argc, argv);
 
+#ifndef _OS_WINDOWS_
+    // C decides how to buffer stdout when it is first used, and keeps to that.
+    // By then, stdout may be redirected (see `redirect_stdout`), so make sure
+    // that a terminal gets its line buffering.
+    if (isatty(STDOUT_FILENO))
+        setvbuf(stdout, NULL, _IOLBF, 0);
+#endif
+
     // No-op on non-windows
     lock_low32();
 
@@ -1354,6 +1362,12 @@ static char *abspathlist(const char *in, int resolve_symlinks) JL_NOTSAFEPOINT
     return out;
 }
 
+// Make the paths of an `@<paths>` option absolute. `@` with no path tracks the current directory.
+static char *abstrackedpath(const char *in) JL_NOTSAFEPOINT
+{
+    return in[0] ? abspathlist(in, 1) : absrealpath(in, 0);
+}
+
 static void jl_resolve_sysimg_location(JL_IMAGE_SEARCH rel, const char* julia_bindir)
 {
     libsupport_init();
@@ -1430,9 +1444,10 @@ static void jl_resolve_sysimg_location(JL_IMAGE_SEARCH rel, const char* julia_bi
         jl_options.machine_file = absrealpath(jl_options.machine_file, 0);
     if (jl_options.output_code_coverage)
         jl_options.output_code_coverage = absformat(jl_options.output_code_coverage);
-    if (jl_options.tracked_path) // `@` with no path tracks the current directory
-        jl_options.tracked_path = jl_options.tracked_path[0] ? abspathlist(jl_options.tracked_path, 1) :
-                                                               absrealpath(jl_options.tracked_path, 0);
+    if (jl_options.tracked_path)
+        jl_options.tracked_path = abstrackedpath(jl_options.tracked_path);
+    if (jl_options.malloc_tracked_path)
+        jl_options.malloc_tracked_path = abstrackedpath(jl_options.malloc_tracked_path);
     // symlinks are kept, since these match the paths of source files as they were loaded
     if (jl_options.coverage_exclude)
         jl_options.coverage_exclude = abspathlist(jl_options.coverage_exclude, 0);

@@ -4,12 +4,19 @@
 # lattice utilities #
 #####################
 
-# true if a value of this type is known to be exactly (`===`) the type `T`, so it
-# is inlineable as the constant `T`. A general `Type{T}` is not: it also matches
+# true if a value of this type is known to be exactly (`===`) the type `T`.
+# A general `Type{T}` is not: it also matches
 # `S == T` with `S !== T` reps, e.g. `Union{U,V} where {U<:T,V<:T}` (#61323).
 # Use `Core.TypeEgal{T}` when that exactness is required; `Type{Union{}}` is the
 # exception, since the bottom object is unique.
-isconstType(@nospecialize t) = isTypeEgal(t) || (isTypeEq(t) && type_parameter(t) === Union{})
+isegalType(@nospecialize t) = isTypeEgal(t) || (isTypeEq(t) && type_parameter(t) === Union{})
+
+# whether a type that is `===` to `t` may hold other `TypeVar`s than `t` (#53593)
+has_unionall(@nospecialize t) = ccall(:jl_has_unionall, Cint, (Any,), t) != 0
+
+# true if a value of this type is also known to hold the same `TypeVar`s as `T`, so it is
+# inlineable as the constant `T`
+isconstType(@nospecialize t) = isegalType(t) && !has_unionall(type_parameter(t))
 
 has_extended_info(@nospecialize x) = (!isa(x, Type) && !isvarargtype(x)) || isType(x)
 
@@ -79,6 +86,12 @@ function valid_as_lattice(@nospecialize(x), astag::Bool=false)
     return false
 end
 
+# A parameter of a `Tuple` type is not always the type of an element: it can be a value, as in
+# `Tuple{Int, 1}`, or a type without instances. Then no tuple has the type `t`, unless it is the
+# parameter of the last `Vararg`, which can be empty.
+has_valid_elements(t::DataType) =
+    all(@nospecialize(p) -> isvarargtype(p) || valid_as_lattice(p, true), t.parameters)
+
 function valid_typeof_tparam(@nospecialize(t))
     if t === Symbol || t === Module || isbitstype(t)
         return true
@@ -94,6 +107,207 @@ function valid_typeof_tparam(@nospecialize(t))
         return true
     end
     return false
+end
+
+# The kinds of positions of a type variable in a type (see `typevar_positions`)
+const IN_TUPLE = 0x01       # in an element of a tuple
+const IN_INVARIANT = 0x02   # in an invariant parameter: the diagonal rule does not apply to the variable
+const IN_LOWER_BOUND = 0x04 # in the lower bound of another variable
+const REPEATED = 0x08       # more than once in elements of tuples: the diagonal rule can apply
+
+# all kinds of positions in which `var` occurs in `t`, which itself is in a position of kind `pos`
+function typevar_positions(var::TypeVar, @nospecialize(t), pos::UInt8=0x00)
+    if t === var
+        return pos
+    elseif isa(t, Union)
+        return typevar_positions(var, t.a, pos) | typevar_positions(var, t.b, pos)
+    elseif isa(t, UnionAll)
+        positions = typevar_positions(var, t.var.ub, pos)
+        has_typevar(t.var.lb, var) && (positions |= IN_LOWER_BOUND)
+        t.var === var || (positions |= typevar_positions(var, t.body, pos))
+        return positions
+    elseif isvarargtype(t)
+        positions = isdefined(t, :T) ? typevar_positions(var, t.T, pos) : 0x00
+        positions & IN_TUPLE == 0 || (positions |= REPEATED)
+        isdefined(t, :N) && has_typevar(t.N, var) && (positions |= IN_INVARIANT)
+        return positions
+    elseif isa(t, DataType) && t.name === Tuple.name
+        positions = 0x00
+        for p in t.parameters
+            in_p = typevar_positions(var, p, pos | IN_TUPLE)
+            positions & in_p & IN_TUPLE == 0 || (positions |= REPEATED)
+            positions |= in_p
+        end
+        return positions
+    end
+    return !isa(t, TypeVar) && has_typevar(t, var) ? IN_INVARIANT : 0x00
+end
+
+# whether one of the outermost type variables of `t` occurs in a position of kind `pos` in `t`
+function has_typevar_in(@nospecialize(t), pos::UInt8)
+    while isa(t, UnionAll)
+        typevar_positions(t.var, t.body) & pos == 0 || return true
+        t = t.body
+    end
+    return false
+end
+
+# `fieldtype(t, i)`, but widened such that all values of the field are instances of the result even
+# if `t` is a `UnionAll` (see `rewrap_fieldtype`)
+function widened_fieldtype(@nospecialize(t), i::Int)
+    isa(t, UnionAll) || return fieldtype(t, i)
+    return rewrap_fieldtype(fieldtype(unwrap_unionall(t), i), t)
+end
+
+# Wrap `t`, the type of a field or element of objects of type `u`, in the type variables of `u`,
+# so that all values that it can have are instances of the result.
+#
+# For `t = Tuple{T,T}`, `rewrap_unionall` does not do that. The `T` of the object can be any type,
+# so the field of an `S{Any}` can be `(1, 2.0)`, but `T` is diagonal in `Tuple{T,T} where T`, and so
+# has to be concrete. This function replaces such variables by their upper bounds.
+function rewrap_fieldtype(@nospecialize(t), @nospecialize(u))
+    (isa(u, UnionAll) && has_free_typevars(t)) || return t
+    wrapped = rewrap_unionall(t, u)
+    has_typevar_in(wrapped, IN_TUPLE) || return wrapped # most types
+    return rewrap_widened(t, u, TypeVar[])
+end
+
+# Wrap `t`, the type of an argument in the signature `sig`, in the type variables of `sig`,
+# so that all arguments that the signature allows are instances of the result.
+#
+# The `T` of `Tuple{Tuple{T,T},Vector{T}} where T` can be any type, because it occurs in the
+# invariant `Vector{T}`. So this replaces it by its upper bound in the first argument, as
+# `rewrap_fieldtype` does. But unlike that function, it keeps the variables that are diagonal in
+# `sig` too, such as the `T` of `Tuple{Tuple{T,T},Int} where T`.
+function rewrap_argtype(@nospecialize(t), @nospecialize(sig))
+    (isa(sig, UnionAll) && has_free_typevars(t)) || return t
+    wrapped = rewrap_unionall(t, sig)
+    has_typevar_in(wrapped, IN_TUPLE) || return wrapped # most types
+    t = unwraptv(t)
+    keep = TypeVar[] # the variables that are diagonal in `sig` if they are in `t`
+    u = sig
+    while isa(u, UnionAll)
+        var = u.var
+        if typevar_positions(var, u.body) & (IN_INVARIANT | IN_LOWER_BOUND) == 0 && !occurs_apart(var, u.body)
+            # If `var` is in `t` only once, its upper bound means the same. Type intersection can mix
+            # up two variables that are left, as in `Tuple{Any,V,Union{Int,Pair{S,S}}} where {S,V}`.
+            once = typevar_positions(var, t) == IN_TUPLE && !has_free_typevars(var.lb) && !has_free_typevars(var.ub)
+            once || push!(keep, var)
+        end
+        u = u.body
+    end
+    return rewrap_widened(t, sig, keep)
+end
+
+# Whether `var` occurs in more than one of the body of `t` and the upper bounds of its variables.
+# These occurrences do not make `var` diagonal: `Tuple{Int,Float64} <: Tuple{S,T} where {T,S<:T}`.
+# But as a parameter of another type, that is simplified to `Tuple{T,T} where T`.
+function occurs_apart(var::TypeVar, @nospecialize(t))
+    n = 0
+    while isa(t, UnionAll)
+        n += has_typevar(t.var.ub, var)
+        t = t.body
+    end
+    return n + has_typevar(t, var) > 1
+end
+
+# the type of argument `i` in the signature `sig` (see `rewrap_argtype`)
+function signature_argtype(@nospecialize(sig), i::Int)
+    isa(sig, UnionAll) || return fieldtype(sig, i)
+    return rewrap_argtype(fieldtype(unwrap_unionall(sig), i), sig)
+end
+
+# Wrap `t` in the type variables of `u`, but replace those that occur only in tuples by their upper
+# bounds, except for those in `keep`
+function rewrap_widened(@nospecialize(t), @nospecialize(u), keep::Vector{TypeVar})
+    t = unwraptv(t)
+    has_free_typevars(t) || return t
+    wrapped = rewrap_unionall(t, u)
+    body = unwrap_unionall(t)
+    if isa(body, Union)
+        # Do each part on its own. `T` is not diagonal in `Union{Tuple{T,T},Vector{T}} where T`, but it
+        # is in the part `Tuple{T,T} where T`, which is left if this is intersected with `Tuple`.
+        a, b = rewrap_widened(body.a, wrapped, keep), rewrap_widened(body.b, wrapped, keep)
+        if a === rewrap_unionall(body.a, wrapped) && b === rewrap_unionall(body.b, wrapped)
+            return wrapped
+        end
+        widened = Union{a,b}
+    else
+        widened = widen_tuple_typevars(t, u, copy(keep))
+        widened === wrapped && return wrapped
+    end
+    # If a variable is now left only in a lower bound, as in `Vector{S} where {T,S>:T}`, `widened`
+    # would become narrower as a parameter of another type.
+    has_typevar_in(wrapped, IN_LOWER_BOUND) && return Any
+    while isa(wrapped, UnionAll)
+        var = wrapped.var
+        if !(has_free_typevars(var.lb) || has_free_typevars(var.ub) || var.lb <: var.ub)
+            # Type intersection can return bounds that exclude each other, such as `Int<:T<:Tuple`.
+            # Then the upper bound does not include all values of the variable.
+            return Any
+        end
+        wrapped = wrapped.body
+    end
+    return widened
+end
+
+# The main part of `rewrap_widened`. The result is wrong if a variable that it replaces is in the
+# lower bound of another one, so `rewrap_widened` does not use it then. This changes `keep`.
+function widen_tuple_typevars(@nospecialize(t), @nospecialize(u), keep::Vector{TypeVar})
+    # First only in `t` itself. There, replace a variable even if it is in an invariant parameter in
+    # the bound of another one: `Tuple{T,T,Vector{S}}` with `S<:Vector{T}` becomes `Tuple{Any,Any,Vector{S}}`.
+    v = u
+    while isa(v, UnionAll)
+        if typevar_positions(v.var, t) & (IN_TUPLE | IN_INVARIANT) == IN_TUPLE
+            widened = replace_typevar(t, v.var, keep)
+            # Start again, since this can remove the invariant occurrence of another variable: with
+            # `T` replaced by `Any`, `Tuple{Union{T,Vector{S}},T,S,S}` is `Tuple{Any,Any,S,S}`
+            widened === t || return widen_tuple_typevars(widened, u, keep)
+        end
+        v = v.body
+    end
+    return rewrap_widened_bounds(t, u, keep)
+end
+
+# Wrap `t` in the type variables of `u`, but replace those that are now only in the bounds of others
+function rewrap_widened_bounds(@nospecialize(t), @nospecialize(u), keep::Vector{TypeVar})
+    isa(u, UnionAll) || return t
+    t = rewrap_widened_bounds(t, u.body, keep)
+    if has_typevar(t, u.var) && typevar_positions(u.var, t) & IN_INVARIANT == 0
+        widened = replace_typevar(t, u.var, keep)
+        widened === t || return widen_tuple_typevars(unwrap_unionall(widened), widened, keep)
+    end
+    return UnionAll(u.var, t)
+end
+
+# Replace `var` in `t` by its upper bound, unless it is in `keep`
+function replace_typevar(@nospecialize(t), var::TypeVar, keep::Vector{TypeVar})
+    var in keep && return t
+    ub = widened_upper_bound(var)
+    ub === Union{} && return t # has no other value, and `Tuple{Union{}}` is an error
+    # The variables in the bound of `var` have to allow all of its values too, and so on
+    has_free_typevars(var.ub) && empty!(keep)
+    # This is `UnionAll(var, t){ub}`, but without an error if `var.lb` is not within `ub`
+    return ccall(:jl_instantiate_unionall, Any, (Any, Any), UnionAll(var, t), ub)
+end
+
+# The upper bound of `var`, widened such that no other variable is left in it, except for those that
+# are only in invariant parameters. With `S<:Tuple{T}`, the bound `Tuple{T}` itself would make
+# `Tuple{Tuple{T},T,Vector{T}}` of `Tuple{S,T,Vector{T}}`. If a type check then excludes the
+# `Vector{T}`, `T` would be diagonal.
+function widened_upper_bound(var::TypeVar)
+    ub = unwraptv(var.ub)
+    while has_free_typevars(ub)
+        invariant = let ub = ub # avoid a `Box`
+            filter!(v -> typevar_positions(v::TypeVar, ub, IN_TUPLE) & IN_TUPLE == 0, find_free_typevars(ub))
+        end
+        widened = rewrap_fieldtype(ub, rewrap_free_typevars(ub, invariant))
+        widened === ub && break
+        # Look again, since a variable can come out of the bound of a replaced one:
+        # with `S<:Tuple{T,T}`, `Union{S,Vector{T}}` is now `Union{Tuple{T,T},Vector{T}}`
+        ub = widened
+    end
+    return ub
 end
 
 # test if non-Type, non-TypeVar `x` can be used to parameterize a type
@@ -175,7 +389,7 @@ function _typename(a::Union)
 end
 _typename(union::UnionAll) = _typename(union.body)
 _typename(a::DataType) = Const(a.name)
-_typename(a::TypeEq) = Core.TypeName
+_typename(a::Union{TypeEq,Core.TypeEgal}) = Core.TypeName # Base adds methods for these
 
 function tuple_tail_elem(𝕃::AbstractLattice, @nospecialize(init), ct::Vector{Any})
     t = init

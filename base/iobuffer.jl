@@ -295,7 +295,14 @@ function _truncated_pipebuffer(data::AbstractVector{UInt8}=Memory{UInt8}(); maxs
     buf
 end
 
-_similar_data(b::GenericIOBuffer, len::Int) = similar(b.data, len)
+# Allocate new storage for `b`. This is not possible for every kind of data: `similar` of a
+# `SubArray` returns an `Array`, for example, which cannot take the place of the `SubArray`.
+function _similar_data(b::GenericIOBuffer{T}, len::Int) where T
+    data = similar(b.data, len)
+    data isa T || applicable(convert, T, data) ||
+        throw(ArgumentError("cannot resize or reallocate the data of this IOBuffer, which has type $T"))
+    return convert(T, data)::T
+end
 _similar_data(b::IOBuffer, len::Int) = StringMemory(len)
 
 # Note: Copying may change the value of the position (and mark) for un-seekable streams.
@@ -520,6 +527,13 @@ function seek(io::GenericIOBuffer, n::Int)
     return io
 end
 
+# A buffer that is not seekable can only go back to the mark, and then forward from there
+function seek_marked(io::GenericIOBuffer, pos::Int)
+    m = reset(io)
+    mark(io)
+    return skip(io, pos - m)
+end
+
 function seekend(io::GenericIOBuffer)
     io.ptr = io.size+1
     return io
@@ -582,7 +596,9 @@ function truncate(io::GenericIOBuffer, n::Integer)
         if n + offset > io.maxsize
             compact!(io)
         end
-        _resize!(io, n + get_offset(io), false)
+        if n + get_offset(io) > length(io.data)
+            _resize!(io, n + get_offset(io), false)
+        end
         fill!(view(io.data, io.size + 1:min(length(io.data), n + get_offset(io))), 0x00)
         io.size = min(length(io.data), n + get_offset(io))
     end
@@ -622,20 +638,22 @@ end
 
 # Here, we already know there is not enough room at the end of the io's data.
 @noinline function ensureroom_slowpath(io::GenericIOBuffer, nshort::UInt, available_bytes::Int)
-    reclaimable_bytes = first(get_used_span(io)) - 1
+    used_span = get_used_span(io)
+    reclaimable_bytes = first(used_span) - 1
+    desired_size = length(io.data) + Int(nshort) - available_bytes
     # Avoid resizing and instead compact the buffer, only if we gain enough bytes from
-    # doing so (at least 32 bytes and 1/8th of the data length). Also, if we would have
+    # doing so (at least 32 bytes and 1/8th of the data length), if there is nothing to
+    # copy, or if `maxsize` does not allow the size that we want. Also, if we would have
     # to resize anyway, there would be no point in compacting, so also check that.
     if (
-            reclaimable_bytes ≥ 32 &&
-            reclaimable_bytes ≥ length(io.data) >>> 3 &&
+            (reclaimable_bytes ≥ max(32, length(io.data) >>> 3) ||
+                isempty(used_span) || desired_size > io.maxsize) &&
             (reclaimable_bytes + available_bytes) % UInt ≥ nshort
         )
         compact!(io)
         return io
     end
 
-    desired_size = length(io.data) + Int(nshort) - available_bytes
     if desired_size > io.maxsize
         # If we can't fit all the requested data in the new buffer, we need to
         # fit as much as possible, so we must compact
@@ -656,7 +674,7 @@ end
 end
 
 # Get the indices in data which cannot be deleted
-function get_used_span(io::IOBuffer)
+function get_used_span(io::GenericIOBuffer)
     # A seekable buffer can recover data before ptr
     return if io.seekable
         get_offset(io) + 1 : io.size
@@ -693,7 +711,9 @@ function closewrite(io::GenericIOBuffer)
 end
 
 @noinline function close(io::GenericIOBuffer{T}) where T
-    if io.writable && !io.reinit
+    # Release the storage. Data that is not a `Memory` stays if it does not support `resize!`,
+    # because it is not always possible to replace it (see `_similar_data`).
+    if io.writable && !io.reinit && (io isa IOBuffer || applicable(resize!, io.data, 0))
         _resize!(io, 0, true)
     end
     io.readable = false
@@ -921,9 +941,10 @@ end
 
 # Make room for `n` bytes at the end of `io`, to be filled in place and then passed to
 # `commit_reserved!`. Returns the index into `io.data` of the first of them, or 0 if `io`
-# is not positioned at its end or `maxsize` denies the room.
-function reserve_end!(io::IOBuffer, n::Int)
-    ensureroom(io, n % UInt)
+# is not positioned at its end or `maxsize` denies the room. When `n` is only an upper bound,
+# use `grow=false` to get 0 instead of moving the data, which may not be necessary.
+function reserve_end!(io::IOBuffer, n::Int; grow::Bool=true)
+    (grow || io.reinit || !io.writable) && ensureroom(io, n % UInt)
     ptr = io.append ? io.size + 1 : io.ptr
     start_offset = ptr - 1
     room = min(length(io.data) - start_offset, io.maxsize - (start_offset - get_offset(io)))
@@ -938,9 +959,8 @@ function commit_reserved!(io::IOBuffer, pos::Int)
 end
 
 @inline function _unsafe_write(data::AbstractVector{UInt8}, p::Ptr{UInt8}, from::Int, nb::UInt)
-    for i in 0:nb-1
-        data[from + i] = unsafe_load(p)
-        p += 1
+    for i in UInt(1):nb
+        data[from + (i % Int) - 1] = unsafe_load(p, i)
     end
 end
 

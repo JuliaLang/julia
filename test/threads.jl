@@ -275,6 +275,86 @@ end
     # JET.@test_call notify(::Condition)
 end
 
+# A finalizer can run on top of a task that is parked in `wait`. If it tries to block, this is
+# refused, and must neither unregister that task nor drop its wakeup (#64522).
+@testset "blocking in a finalizer on top of a parked task" begin
+    # Call `f` in a finalizer that runs on top of a task in `wait`, which is `:parked`, `:woken`,
+    # or `:popped`: another thread is in the middle of `notify` and has taken the task out of the
+    # wait queue, but not claimed it yet. Return the error of `f` and the value that `wait` returned.
+    function block_on_top_of_wait(f, state::Symbol)
+        c = Base.ThreadSynchronizer()
+        err = Ref{Any}(nothing)
+        entry = Ref{Base.WaitEntry}()
+        wake(val) = @lock c notify(c, val)
+        @noinline register(f) = (finalizer(f, Ref(0)); nothing)
+        function fin(_)
+            ontop = current_task() === t
+            if ontop
+                err[] = try; f(); :blocked; catch e; e; end
+            end
+            if state === :parked
+                wake(ontop)
+            elseif state === :popped
+                Base.claim_wait(t, entry[]) && schedule(t, ontop) # the rest of `notify`
+            end
+            nothing
+        end
+        # called by the event loop, which runs on top of the task that parked last on its thread
+        function callback()
+            current_task() === t || return wake(false) # try again
+            if state === :woken
+                wake(true)
+            elseif state === :popped
+                entry[] = @lock c popfirst!(Base.waitqueue(c))
+            end
+            register(fin)
+            GC.gc() # the event loop runs the finalizer when it returns
+        end
+        callback_ref = Ref{Any}(callback)
+        t = Task() do
+            local val
+            while err[] === nothing
+                @lock c begin
+                    # let a libuv worker do nothing, then call `callback`
+                    ccall(:jl_queue_work, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Any, Any),
+                          cglobal(:jl_free), C_NULL,
+                          @cfunction((r, _) -> (r[](); nothing), Cvoid, (Ref{Base.RefValue{Any}}, Any)),
+                          callback_ref, nothing)
+                    val = wait(c)
+                end
+            end
+            val
+        end
+        ccall(:jl_set_task_tid, Cint, (Any, Cint), t, 0) # the event loop runs on thread 1
+        GC.@preserve callback_ref begin
+            schedule(t)
+            timedwait(() -> istaskdone(t), 60)
+        end
+        return err[], istaskdone(t) ? fetch(t) : :lost_wakeup
+    end
+
+    refused = (ErrorException("task switch not allowed from inside gc finalizer"), true)
+    pipe() = Base.link_pipe!(Pipe(); reader_supports_async=true, writer_supports_async=true)
+    written, idle = pipe(), pipe()
+    locked = ReentrantLock()
+    unlock_it = Event()
+    holder = @async @lock locked wait(unlock_it)
+    @test timedwait(() -> islocked(locked), 10) == :ok
+    @testset "$name, $state" for state in (:parked, :popped, :woken), (name, f) in (
+            "write" => () -> write(written, "x"),
+            "read" => () -> read(idle, UInt8),
+            "wait(::Condition)" => () -> wait(Condition()),
+            "wait()" => () -> wait(),
+            "lock" => () -> lock(locked),
+            "@threadcall" => () -> @threadcall(:jl_free, Cvoid, (Ptr{Cvoid},), C_NULL))
+        @test block_on_top_of_wait(f, state) == refused
+    end
+    notify(unlock_it)
+    wait(holder)
+    close(written)
+    close(idle)
+end
+
 # the cached WaitEntry makes the steady-state park/wake cycle allocation-free:
 # the same entry object is recycled across parks, and nothing on the park or
 # notify path allocates (in particular, the queue-identity witness must be a
@@ -556,6 +636,34 @@ end
     end
 end
 
+@testset "JULIA_EXCLUSIVE does not pin subprocesses to the CPU of a thread (#42338)" begin
+    if AFFINITY_SUPPORTED
+        allowed_cpus = findall(uv_thread_getaffinity())
+        if length(allowed_cpus) ≥ 3
+            script = joinpath(@__DIR__, "print_process_affinity.jl")
+            code = """
+                script = $(repr(script))
+                include(script)
+                # the main task of this command runs on an interactive thread, which is not pinned
+                cmd = `\$(Base.julia_cmd()) --startup-file=no --threads=1,1 \$script`
+                cpus = Vector{String}(undef, 4)
+                Threads.@threads :static for i in 1:2
+                    cpus[i] = readchomp(cmd)
+                    cpus[i + 2] = join(findall(uv_thread_getaffinity()), ",")
+                end
+                join(stdout, cpus, " ")
+                """
+            cpus = allowed_cpus[2:3]
+            all_cpus = join(cpus, ",")
+            for threads in ("2,0", "2,1")
+                cmd = `$(Base.julia_cmd()) --startup-file=no --threads=$threads -e $code`
+                cmd = setcpuaffinity(addenv(cmd, "JULIA_EXCLUSIVE" => "1"), cpus)
+                @test read(cmd, String) == "$all_cpus $all_cpus $(cpus[1]) $(cpus[2])"
+            end
+        end
+    end
+end
+
 # issue #34769
 function idle_callback(handle)
     idle = Base.@handle_as handle UvTestIdle
@@ -788,6 +896,19 @@ end
     end
 end
 
+# The root task is created by the runtime, not by `Task(f)`.
+@testset "wait for the root task (#53670)" begin
+    root = Base.roottask
+    src = Base.CancellationTokenSource()
+    t = @async wait(root; cancel=Base.CancellationToken(src))
+    @test timedwait(() -> parked_on(t, root) || istaskdone(t), 10.0) == :ok
+    @test parked_on(t, root)
+    Base.cancel!(src)
+    @test_throws TaskFailedException wait(t)
+    @test t.exception isa Base.CancellationRequest
+    @test !parked_on(t, root)
+end
+
 @testset "jl_*affinity" begin
     cpumasksize = @ccall uv_cpumask_size()::Cint
     if cpumasksize > 0 # otherwise affinities are not supported on the platform (UV_ENOTSUP)
@@ -876,6 +997,60 @@ end
     close(t)
 end
 
+@testset "event loop thread wakeup after a foreign thread ran the event loop (#47201)" begin
+    # if this fails, the child hangs: no thread runs the event loop, so its timer never fires
+    program = raw"""
+        # spin without yielding, since a thread in the scheduler may run the event loop
+        function spin_until(f)
+            while !f()
+                GC.safepoint()
+                ccall(:jl_cpu_pause, Cvoid, ())
+            end
+        end
+        spin(seconds) = (t = time_ns() + seconds * 1e9; spin_until(() -> time_ns() > t))
+
+        const event = Threads.Event()
+        const waiting = Threads.Atomic{Bool}(false)
+
+        # leave the scheduler, but don't exit, which would wake the event loop thread
+        stay_in_c() = @ccall gc_safe=true uv_sleep(typemax(Cuint)::Cuint)::Cvoid
+        function waiter(::Ptr{Cvoid})
+            waiting[] = true
+            wait(event) # runs the event loop, since the pool threads are busy
+            stay_in_c()
+        end
+        function notifier(::Ptr{Cvoid})
+            spin_until(() -> waiting[])
+            spin(0.5) # until the pool threads are asleep
+            notify(event)
+            stay_in_c()
+        end
+        precompile(waiter, (Ptr{Cvoid},))
+        precompile(notifier, (Ptr{Cvoid},))
+        start_thread(f::Ptr{Cvoid}) = Base.uv_error("uv_thread_create",
+            @ccall uv_thread_create(Ref{UInt}(0)::Ptr{UInt}, f::Ptr{Cvoid}, C_NULL::Ptr{Cvoid})::Cint)
+
+        Threads.@threads :static for i in 1:2
+            if i == 1
+                global sleeper = @async sleep(1)
+                yield() # start the timer
+                start_thread(@cfunction(waiter, Cvoid, (Ptr{Cvoid},)))
+                start_thread(@cfunction(notifier, Cvoid, (Ptr{Cvoid},)))
+            end
+            spin_until(() -> waiting[])
+            spin(0.2)
+            i == 1 && wait(sleeper)
+        end
+    """
+    cmd = `$(Base.julia_cmd()) --depwarn=error --rr-detach --startup-file=no --threads=2,0 -e $program`
+    proc = run(pipeline(cmd; stdout, stderr); wait=false)
+    t = Timer(60) do _
+        kill(proc, Base.SIGKILL)
+    end
+    @test success(proc)
+    close(t)
+end
+
 @testset "GC with a foreign thread reusing an exited thread's pthread id" begin
     # if this fails, the child hangs waiting for the foreign thread to reach a safepoint
     script = joinpath(@__DIR__, "foreign_thread_reuse.jl")
@@ -948,14 +1123,60 @@ end
     @test longest_wait < compile_time / 4
 end
 
+Sys.isunix() && @testset "GC does not wait for a thread that opens a FIFO" begin
+    # Opening a FIFO waits until the other end is opened too, here only after the collections.
+    # If this fails, the child hangs in the first of them, so kill it.
+    program = raw"""
+        const FS = Base.Filesystem
+        function test(open_end, open_other_end, path)
+            started = Threads.Atomic{Bool}(false)
+            t = Threads.@spawn begin
+                started[] = true
+                open_end(path)
+            end
+            while !started[]
+                Libc.systemsleep(0.001) # doesn't yield, so `t` runs on another thread
+            end
+            for _ in 1:20
+                Libc.systemsleep(0.01)
+                GC.gc(false)
+            end
+            istaskdone(t) && error("did not wait for the other end")
+            other = open_other_end(path)
+            close(fetch(t))
+            close(other)
+        end
+        reader(path) = open(path, "r")
+        writer(path) = open(path, "w")
+        fs_reader(path) = FS.open(path, FS.JL_O_RDONLY)
+        mktempdir() do dir
+            # compile the functions before a thread waits in them
+            file = joinpath(dir, "file")
+            foreach(f -> close(f(file)), (writer, reader, fs_reader))
+            fifo = Libc.mkfifo(joinpath(dir, "fifo"))
+            test(reader, writer, fifo)
+            test(writer, reader, fifo)
+            test(fs_reader, writer, fifo)
+        end
+    """
+    cmd = `$(Base.julia_cmd()) --depwarn=error --rr-detach --startup-file=no --threads=2,0 -e $program`
+    proc = run(pipeline(cmd; stdout, stderr); wait=false)
+    t = Timer(60) do _
+        kill(proc, Base.SIGKILL)
+    end
+    @test success(proc)
+    close(t)
+end
+
 @testset "event loop thread wakeup with busy workers" begin
     # A timer or `@threadcall` started on a pool whose threads never sleep must still
     # get serviced by the event loop thread (#63882).
     script = """
     # The ^C listener keeps the event loop alive, so the event loop thread never
     # sleeps. Close it so the loop can go idle.
-    hooks = filter(f -> hasproperty(f, :listeners) && hasproperty(f, :cond) &&
-                        getproperty(f, :cond) isa Base.AsyncCondition, Base.atexit_hooks)
+    # Its exit hook is the one that captures only the condition.
+    hooks = filter(f -> fieldnames(typeof(f)) === (:cond,) && f.cond isa Base.AsyncCondition,
+                   Base.atexit_hooks)
     isdefined(Base, :start_sigint_listener) && length(hooks) != 1 && error("^C listener not found")
     for f in hooks
         ccall(:jl_set_sigint_cond, Cvoid, (Ptr{Cvoid},), C_NULL)
@@ -1160,6 +1381,29 @@ end
 let once = OncePerThread{Int}(() -> 1.5)
     @test_throws InexactError once()
     @test (@atomic once.ss)[threadid()] == Base.PerStateErrored
+    @test ccall(:jl_gc_get_finalizers_inhibited, Int32, (Ptr{Cvoid},), C_NULL) == 0
+end
+@testset "finalizer that needs the value of a `OncePerThread` while it is created" begin
+    # if this fails, the child hangs, so kill it
+    program = """
+        const once = OncePerThread{Vector{Int}}() do
+            GC.gc()
+            return Int[]
+        end
+        @noinline garbage() = (finalizer(_ -> push!(once(), 1), Ref(0)); nothing)
+        garbage()
+        once()
+        GC.gc()
+        exit(once() == [1] ? 0 : 1)
+        """
+    # a single thread, since the finalizer could run on any other one
+    cmd = `$(Base.julia_cmd()) --startup-file=no --threads=1,0 -e $program`
+    proc = run(pipeline(cmd; stdout, stderr); wait=false)
+    t = Timer(60) do _
+        kill(proc, Base.SIGKILL)
+    end
+    @test success(proc)
+    close(t)
 end
 
 let once = OncePerTask(() -> return [nothing])

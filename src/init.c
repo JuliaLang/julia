@@ -44,6 +44,11 @@ extern void jl_fin_stackwalk(void);
 #include <unistd.h>
 #endif
 
+#ifdef _OS_LINUX_
+#include <sys/vfs.h>
+#include <linux/magic.h>
+#endif
+
 // list of modules being deserialized with __init__ methods
 jl_array_t *jl_module_init_order;
 
@@ -76,10 +81,13 @@ void jl_init_stack_limits(int ismaster, void **stack_lo, void **stack_hi)
         pthread_getattr_np(pthread_self(), &attr);
 #endif
         void *stackaddr;
-        size_t stacksize;
+        size_t stacksize, guardsize;
         pthread_attr_getstack(&attr, &stackaddr, &stacksize);
+        pthread_attr_getguardsize(&attr, &guardsize);
         pthread_attr_destroy(&attr);
-        *stack_lo = stackaddr;
+        // The guard pages are below `stackaddr` (since glibc 2.27). Include them, as
+        // for the stacks of tasks: an access to them is a stack overflow.
+        *stack_lo = (char*)stackaddr - guardsize;
         *stack_hi = (char*)stackaddr + stacksize;
         return;
 #  elif defined(_OS_DARWIN_)
@@ -210,6 +218,9 @@ JL_DLLEXPORT void jl_exit(int exitcode)
         jl_printf(JL_STDERR, "ERROR: exited before writing the image requested by --output\n");
         exitcode = 1;
     }
+    jl_task_t *ct = jl_get_current_task();
+    if (ct != NULL)
+        jl_gc_reregister_finalizers(ct);
     jl_atexit_hook(exitcode);
     exit(exitcode);
 }
@@ -245,7 +256,14 @@ JL_DLLEXPORT void jl_raise(int signo)
 
 static int jl_image_restored = 0;
 
-JL_DLLEXPORT void jl_atexit_hook(int exitcode) JL_NO_SAFEPOINT_ANALYSIS
+// 1 once `jl_exit_cleanup` is done, 2 once `jl_atexit_hook` is done, when C `exit` or an embedding
+// program continues. In both, a fatal signal ends the process without running the exit again, which
+// may never finish: on the same thread, it may wait for a lock that the first one holds, and on
+// another thread, the first one stops it.
+_Atomic(int) jl_exit_cleanup_done = 0;
+
+// Run the exit hooks and finalizers, write the requested output files, and close the event loop.
+void jl_exit_cleanup(int exitcode) JL_NO_SAFEPOINT_ANALYSIS
 {
     uv_tty_reset_mode();
 
@@ -305,8 +323,13 @@ JL_DLLEXPORT void jl_atexit_hook(int exitcode) JL_NO_SAFEPOINT_ANALYSIS
     JL_STDOUT = (uv_stream_t*) STDOUT_FILENO;
     JL_STDERR = (uv_stream_t*) STDERR_FILENO;
 
-    if (ct && jl_image_restored)
+    if (ct && jl_image_restored) {
+        // these may use objects that the next call finalizes, so wait for them first
+        jl_gc_wait_for_running_finalizers(ct);
         jl_gc_run_all_finalizers(ct);
+        // another thread may have started more before the last call took the rest
+        jl_gc_wait_for_running_finalizers(ct);
+    }
 
     uv_loop_t *loop = jl_global_event_loop();
     if (loop != NULL) {
@@ -358,6 +381,18 @@ JL_DLLEXPORT void jl_atexit_hook(int exitcode) JL_NO_SAFEPOINT_ANALYSIS
 #endif
         // no JL_UV_UNLOCK(), since it is now torn down
     }
+    jl_atomic_store_relaxed(&jl_exit_cleanup_done, 1);
+}
+
+JL_DLLEXPORT void jl_atexit_hook(int exitcode) JL_NO_SAFEPOINT_ANALYSIS
+{
+    jl_exit_cleanup(exitcode);
+
+    if (jl_atomic_load_relaxed(&jl_all_tls_states) == NULL)
+        return;
+
+    jl_task_t *ct = jl_get_current_task();
+    // This waits forever if a thread never reaches a safepoint.
     if (ct)
         jl_safepoint_suspend_all_threads(ct); // Destroy other threads, so that they don't segfault
     if (ct)
@@ -371,6 +406,7 @@ JL_DLLEXPORT void jl_atexit_hook(int exitcode) JL_NO_SAFEPOINT_ANALYSIS
 #ifdef _OS_WINDOWS_
     jl_fin_stackwalk();
 #endif
+    jl_atomic_store_relaxed(&jl_exit_cleanup_done, 2);
 }
 
 JL_DLLEXPORT void jl_postoutput_hook(void)
@@ -457,6 +493,31 @@ static int uv_dup(uv_os_fd_t fd, uv_os_fd_t* dupfd) {
 }
 #endif
 
+#ifdef _OS_LINUX_
+// Libuv makes its pipes non-blocking. This is a property of the open file, which `fd` shares
+// with descriptor 0, 1 or 2 and with other processes, and C's stdio drops output if a write
+// fails with EAGAIN. So let `fd` refer to an open file of its own, as uv_tty_init does for a
+// terminal. If that is not possible (e.g. for a socket), `fd` stays as it is.
+static void reopen_pipe(int fd) JL_NOTSAFEPOINT
+{
+    int flags = fcntl(fd, F_GETFL);
+    if (flags == -1)
+        return;
+    // If the writers of a named pipe are gone already, poll does not tell a new reader about it,
+    // which would wait forever.
+    struct statfs st;
+    if ((flags & O_ACCMODE) == O_RDONLY && (fstatfs(fd, &st) || st.f_type != PIPEFS_MAGIC))
+        return;
+    char path[32];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    int newfd = open(path, flags | O_NONBLOCK | O_CLOEXEC);
+    if (newfd == -1)
+        return;
+    dup3(newfd, fd, O_CLOEXEC);
+    close(newfd);
+}
+#endif
+
 static void *init_stdio_handle(const char *stdio, uv_os_fd_t fd, int readable) JL_NOTSAFEPOINT
 {
     void *handle;
@@ -509,6 +570,9 @@ static void *init_stdio_handle(const char *stdio, uv_os_fd_t fd, int readable) J
         }
         break;
     case UV_NAMED_PIPE:
+#ifdef _OS_LINUX_
+        reopen_pipe(fd);
+#endif
         handle = malloc_s(sizeof(uv_pipe_t));
         if ((err = uv_pipe_init(jl_io_loop, (uv_pipe_t*)handle, 0))) {
             jl_errorf("error initializing %s in uv_pipe_init: %s (%s %d)", stdio, uv_strerror(err), uv_err_name(err), err);
@@ -532,11 +596,33 @@ static void *init_stdio_handle(const char *stdio, uv_os_fd_t fd, int readable) J
     return handle;
 }
 
+#ifndef _OS_WINDOWS_
+// Open `/dev/null` for each standard descriptor that was closed when the process started. A new
+// descriptor gets the lowest free number, so the next ones that we create (such as those of the
+// event loop) would otherwise be mistaken for stdio, and overwritten when stdio is redirected.
+static void open_closed_stdio(void) JL_NOTSAFEPOINT
+{
+    for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; fd++) {
+        if (fcntl(fd, F_GETFD) == -1 && errno == EBADF) {
+            int nullfd = open("/dev/null", O_RDWR);
+            // this is `fd`, unless another thread of an embedding program took that number first
+            if (nullfd > STDERR_FILENO)
+                close(nullfd);
+        }
+    }
+}
+#endif
+
 static void init_stdio(void) JL_NOTSAFEPOINT
 {
     JL_STDIN  = (uv_stream_t*)init_stdio_handle("stdin", UV_STDIN_FD, 1);
     JL_STDOUT = (uv_stream_t*)init_stdio_handle("stdout", UV_STDOUT_FD, 0);
     JL_STDERR = (uv_stream_t*)init_stdio_handle("stderr", UV_STDERR_FD, 0);
+#ifndef _OS_WINDOWS_
+    jl_uv_keep_inherited_fd(STDIN_FILENO, (uv_handle_t*)JL_STDIN);
+    jl_uv_keep_inherited_fd(STDOUT_FILENO, (uv_handle_t*)JL_STDOUT);
+    jl_uv_keep_inherited_fd(STDERR_FILENO, (uv_handle_t*)JL_STDERR);
+#endif
     jl_flush_cstdio();
 }
 
@@ -562,6 +648,11 @@ JL_DLLEXPORT int jl_is_file_tracked(jl_sym_t *path)
     return jl_path_is_tracked(jl_symbol_name(path));
 }
 
+JL_DLLEXPORT int jl_is_file_malloc_tracked(jl_sym_t *path)
+{
+    return jl_path_is_malloc_tracked(jl_symbol_name(path));
+}
+
 JL_DLLEXPORT int jl_is_file_coverage_excluded(jl_sym_t *path)
 {
     return jl_path_is_coverage_excluded(jl_symbol_name(path));
@@ -583,12 +674,6 @@ static void restore_fp_env(void) JL_NOTSAFEPOINT
 {
     if (jl_set_zero_subnormals(0) || jl_set_default_nans(0)) {
         jl_error("Failed to configure floating point environment");
-    }
-    if (jl_options.handle_signals == JL_OPTIONS_HANDLE_SIGNALS_OFF && jl_atomic_load_relaxed(&jl_n_threads) > 1) {
-        jl_error("Cannot use `--handle-signals=no` with multiple threads (JULIA_NUM_THREADS > 1).\n"
-        "This will cause segmentation faults due to GC safepoint failures.\n"
-        "Remove `--handle-signals=no` or set JULIA_NUM_THREADS=1.\n"
-        "See: https://github.com/JuliaLang/julia/issues/50278");
     }
 }
 static NOINLINE void _finish_jl_init_(jl_image_buf_t sysimage, jl_ptls_t ptls, jl_task_t *ct) JL_CANSAFEPOINT
@@ -725,6 +810,11 @@ JL_DLLEXPORT void jl_init_(jl_image_buf_t sysimage)
 
     // Make sure we finalize the tls callback before starting any threads.
     (void)jl_get_pgcstack();
+
+#ifndef _OS_WINDOWS_
+    // This must come before anything that creates a file descriptor.
+    open_closed_stdio();
+#endif
 
     // initialize symbol-table lock
     uv_mutex_init(&symtab_lock);

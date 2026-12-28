@@ -11,7 +11,7 @@ Within `gdb`, any `jl_value_t*` object `obj` can be displayed using
 The object will be displayed in the `julia` session, not in the gdb session. This is a useful
 way to discover the types and values of objects being manipulated by Julia's C code.
 
-Similarly, if you're debugging some of Julia's internals (e.g., `compiler.jl`), you can print
+Similarly, if you're debugging some of Julia's internals (e.g., the compiler), you can print
 `obj` using
 
 ```julia
@@ -23,14 +23,26 @@ are initialized.
 
 Julia's flisp interpreter uses `value_t` objects; these can be displayed with `call fl_print(fl_ctx, ios_stdout, obj)`.
 
+## Names of Julia's C functions in gdb
+
+Most C functions that Julia exports are compiled with an additional `i` in front of their name (they are listed in
+[`jl_exported_funcs.inc`](https://github.com/JuliaLang/julia/blob/master/src/jl_exported_funcs.inc)). For example,
+the function `jl_throw` of the source code is called `ijl_throw` in gdb. The function that gdb knows as `jl_throw` is only
+a stub in `libjulia` for other programs. Julia itself does not call it, so use the name with the `i` for breakpoints.
+The stubs have no type information either, so the name with the `i` is also needed to use the value that such a
+function returns.
+
+gdb shows the names of functions compiled by the JIT only if the environment variable `ENABLE_GDBLISTENER` is set to `1`,
+or if a debug build of Julia is used.
+
 ## Useful Julia variables for Inspecting
 
 While the addresses of many variables, like singletons, can be useful to print for many failures,
 there are a number of additional variables (see `julia.h` for a complete list) that are even more
 useful.
 
-  * (when in `jl_apply_generic`) `mfunc` and `jl_uncompress_ast(mfunc->def, mfunc->code)` :: for
-    figuring out a bit about the call-stack
+  * (when in `ijl_apply_generic`) `mfunc` and
+    `ijl_uncompress_ir(mfunc->def.method, 0, mfunc->def.method->source)` :: for figuring out a bit about the call-stack
   * `jl_lineno` and `jl_filename` :: for figuring out what line in a test to go start debugging from
     (or figure out how far into a file has been parsed)
   * `$1` :: not really a variable, but still a useful shorthand for referring to the result of the
@@ -44,16 +56,18 @@ useful.
   * `jl_print_task_backtraces(0)` :: Similar to gdb's `thread apply all bt` or lldb's `thread backtrace
     all`. Runs all threads while printing backtraces for all existing tasks.
   * `jl_gdblookup($pc)` :: For looking up the current function and line.
-  * `jl_gdblookupinfo($pc)` :: For looking up the current method instance object.
+  * `jl_gdblookupci($pc)` :: For looking up the current code instance object. This only works for code that was
+    compiled by the JIT, and returns `NULL` for code from a system image. In a frame that is not the innermost one,
+    use `$pc - 1`, since `$pc` is the address after the call.
   * `jl_gdbdumpcode(mi)` :: For dumping all of `code_typed/code_llvm/code_asm` when the REPL is not working right.
   * `jlbacktrace()` :: For dumping the current Julia backtrace stack to stderr. Only usable after
     `record_backtrace()` has been called.
   * `jl_dump_llvm_value(Value*)` :: For invoking `Value->dump()` in gdb, where it doesn't work natively.
-    For example, `f->linfo->functionObject`, `f->linfo->specFunctionObject`, and `to_function(f->linfo)`.
+    For example, `ctx.f` in `emit_call` is the LLVM function that is being generated.
   * `jl_dump_llvm_module(Module*)` :: For invoking `Module->dump()` in gdb, where it doesn't work natively.
   * `Type->dump()` :: only works in lldb. Note: add something like `;1` to prevent lldb from printing
     its prompt over the output
-  * `jl_eval_string("expr")` :: for invoking side-effects to modify the current state or to lookup
+  * `ijl_eval_string("expr")` :: for invoking side-effects to modify the current state or to lookup
     symbols
   * `jl_typeof(jl_value_t*)` :: for extracting the type tag of a Julia value (in gdb, call `macro define jl_typeof jl_typeof`
     first, or pick something short like `ty` for the first arg to define a shorthand)
@@ -81,34 +95,42 @@ to a function using, e.g.,
 (gdb) call jl_(args[0])
 ```
 
-Another useful frame is `to_function(jl_method_instance_t *li, bool cstyle)`. The `jl_method_instance_t*`
-argument is a struct with a reference to the final AST sent into the compiler. However, the AST
-at this point will usually be compressed; to view the AST, call `jl_uncompress_ast` and then pass
-the result to `jl_`:
+Another useful frame is `emit_function`, which generates the LLVM IR for a method instance. Its argument `lam` is the
+`jl_method_instance_t*`, and `src` is the final `CodeInfo` sent into code generation:
 
 ```
-#2  0x00007ffff7928bf7 in to_function (li=0x2812060, cstyle=false) at codegen.cpp:584
-584          abort();
-(gdb) p jl_(jl_uncompress_ast(li, li->ast))
+(gdb) p jl_(lam)
+(gdb) p jl_(src)
 ```
 
 ## Inserting breakpoints upon certain conditions
 
 ### Loading a particular file
 
-Let's say the file is `sysimg.jl`:
+The files of `Base` are loaded by the C function `jl_load_` during the [bootstrap](@ref debugging-bootstrap). Let's say
+the file is `int.jl`. The condition skips the length that is stored in front of the characters of a `String`:
 
 ```
-(gdb) break jl_load if strcmp(fname, "sysimg.jl")==0
+(gdb) break ijl_load_ if $_streq((char*)filename + sizeof(size_t), "int.jl")
 ```
+
+Outside of the bootstrap, `include` is implemented in Julia and does not call this function.
 
 ### Calling a particular method
 
+Once the program is stopped at a place where the function is defined, look up the function object and compare it
+with the called one:
+
 ```
-(gdb) break jl_apply_generic if strcmp((char*)(jl_symbol_name)(jl_gf_mtable(F)->name), "method_to_break")==0
+(gdb) set $f = ijl_eval_string("function_to_break")
+(gdb) break ijl_apply_generic if F == $f
 ```
 
-Since this function is used for every call, you will make everything 1000x slower if you do this.
+In an optimized build, gdb may not know `F` at this breakpoint. On x86-64 Linux, it is in a register at the first
+instruction of the function, so `break *ijl_apply_generic if $rdi == $f` can be used instead. Calls from interpreted code
+go through `jl_apply_generic_site`, and calls whose target was found at compile time use neither function.
+
+Since this function is used for every dynamic call, you will make everything 1000x slower if you do this.
 
 ## Dealing with signals
 
@@ -132,89 +154,107 @@ If you are debugging a segfault with threaded code, you can set a breakpoint on 
 (`sigdie_handler` should also work on Linux and BSD) in order to only catch the actual segfault
 rather than the GC synchronization points.
 
-## Debugging during Julia's build process (bootstrap)
+## [Debugging during Julia's build process (bootstrap)](@id debugging-bootstrap)
 
-Errors that occur during `make` need special handling. Julia is built in two stages, constructing
-`sys0` and `sys.ji`. To see what commands are running at the time of failure, use `make VERBOSE=1`.
+Errors that occur during `make` need special handling. Julia is built in several stages. Each of them constructs a system
+image in `usr/lib/julia` that the next one starts from: `basecompiler` (the compiler and what it needs of `Base`), `sysbase`
+(all of `Base`), and `sys` (with precompiled code). To see what commands are running at the time of failure, use
+`make VERBOSE=1`.
 
-At the time of this writing, you can debug build errors during the `sys0` phase from the `base`
+At the time of this writing, you can debug build errors during the `basecompiler` phase from the `base`
 directory using:
 
 ```
-julia/base$ gdb --args ../usr/bin/julia-debug -C native --build ../usr/lib/julia/sys0 sysimg.jl
+julia/base$ gdb --args ../usr/bin/julia-debug -C native -g0 -O1 --output-ji /tmp/basecompiler.ji Base_compiler.jl --dataroot ../usr/share/
 ```
 
-You might need to delete all the files in `usr/lib/julia/` to get this to work.
-
-You can debug the `sys.ji` phase using:
+You can debug the `sysbase` phase using:
 
 ```
-julia/base$ gdb --args ../usr/bin/julia-debug -C native --build ../usr/lib/julia/sys -J ../usr/lib/julia/sys0.ji sysimg.jl
+julia/base$ gdb --args ../usr/bin/julia-debug -C native -J ../usr/lib/julia/basecompiler-debug.so --output-ji /tmp/sysbase.ji sysimg.jl --buildroot ./ --dataroot ../usr/share/
 ```
 
 By default, any errors will cause Julia to exit, even under gdb. To catch an error "in the act",
-set a breakpoint in `jl_error` (there are several other useful spots, for specific kinds of failures,
-including: `jl_too_few_args`, `jl_too_many_args`, and `jl_throw`).
+set a breakpoint in `ijl_throw` (there are several other useful spots, for specific kinds of failures,
+including: `ijl_error`, `ijl_too_few_args`, and `ijl_too_many_args`).
 
-Once an error is caught, a useful technique is to walk up the stack and examine the function by
-inspecting the related call to `jl_apply`. To take a real-world example:
+## Examining the function that throws an error
+
+Once an error is caught, a useful technique is to walk up the stack and examine the functions. As an example, take this file
+`t1.jl`:
+
+```julia
+@noinline half(x::Int) = iseven(x) ? x >> 1 : throw(DomainError(x, "not even"))
+@noinline quarter(x) = half(half(x))
+quarter(6)
+```
+
+and run it with `ENABLE_GDBLISTENER=1 gdb --args julia t1.jl`:
 
 ```
-Breakpoint 1, jl_throw (e=0x7ffdf42de400) at task.c:802
-802 {
+(gdb) break ijl_throw
+(gdb) run
+Thread 1 "julia" hit Breakpoint 1, ijl_throw (e=0x7fffebf66b70) at src/task.c:830
 (gdb) p jl_(e)
-ErrorException("auto_unbox: unable to determine argument type")
-$2 = void
-(gdb) bt 10
-#0  jl_throw (e=0x7ffdf42de400) at task.c:802
-#1  0x00007ffff65412fe in jl_error (str=0x7ffde56be000 <_j_str267> "auto_unbox:
-   unable to determine argument type")
-   at builtins.c:39
-#2  0x00007ffde56bd01a in julia_convert_16886 ()
-#3  0x00007ffff6541154 in jl_apply (f=0x7ffdf367f630, args=0x7fffffffc2b0, nargs=2) at julia.h:1281
+DomainError(val=3, msg="not even")
+$1 = void
+(gdb) bt 5
+#0  ijl_throw (e=0x7fffebf66b70) at src/task.c:830
+#1  0x00007fffecb0033e in julia_half_0 () at t1.jl:1
+#2  0x00007fffecb001c2 in julia_quarter_0 () at t1.jl:2
+#3  0x00007fffecb00220 in jfptr_quarter_0 ()
+#4  0x00007ffff727f5a3 in _jl_invoke_compile (F=0x7fffe6c22b50, args=0x7fffffffa6d8, nargs=1, mfunc=0x7fffebfe6010, ...) at src/gf.c:4989
 ...
 ```
 
-The most recent `jl_apply` is at frame #3, so we can go back there and look at the AST for the
-function `julia_convert_16886`. This is the uniqued name for some method of `convert`. `f` in
-this frame is a `jl_value_t*`, so we can look at the type signature, if any, from the `specTypes`
-field:
+The error was thrown in frame #1, by `julia_half_0`. This is the uniqued name for some method of `half`. To find out
+which one, go to this frame and look up the code instance:
 
 ```
-(gdb) f 3
-#3  0x00007ffff6541154 in jl_apply (f=0x7ffdf367f630, args=0x7fffffffc2b0, nargs=2) at julia.h:1281
-1281            return f->fptr((jl_value_t*)f, args, nargs);
-(gdb) p f->linfo->specTypes
-$4 = (jl_tupletype_t *) 0x7ffdf39b1030
-(gdb) p jl_( f->linfo->specTypes )
-Tuple{Type{Float32}, Float64}           # <-- type signature for julia_convert_16886
+(gdb) frame 1
+#1  0x00007fffecb0033e in julia_half_0 () at t1.jl:1
+(gdb) p jl_(jl_gdblookupci($pc - 1))
+CodeInstance(min_world=0x3087, max_world=0xffffffffffffffff) for MethodInstance half(Int64) from half(Int64)
+$2 = void
 ```
 
-Then, we can look at the AST for this function:
+The `def` field of the code instance is usually the method instance, and its `specTypes` field is the type signature:
 
 ```
-(gdb) p jl_( jl_uncompress_ast(f->linfo, f->linfo->ast) )
-Expr(:lambda, Array{Any, 1}[:#s29, :x], Array{Any, 1}[Array{Any, 1}[], Array{Any, 1}[Array{Any, 1}[:#s29, :Any, 0], Array{Any, 1}[:x, :Any, 0]], Array{Any, 1}[], 0], Expr(:body,
-Expr(:line, 90, :float.jl)::Any,
-Expr(:return, Expr(:call, :box, :Float32, Expr(:call, :fptrunc, :Float32, :x)::Any)::Any)::Any)::Any)::Any
+(gdb) set $mi = (jl_method_instance_t*)jl_gdblookupci($pc - 1)->def
+(gdb) p jl_($mi->specTypes)
+Tuple{typeof(Main.half), Int64}           # <-- type signature for julia_half_0
+$3 = void
 ```
 
-Finally, and perhaps most usefully, we can force the function to be recompiled in order to step
-through the codegen process. To do this, clear the cached `functionObject` from the `jl_lambda_info_t*`:
+Then, we can look at the lowered code of this function:
 
 ```
-(gdb) p f->linfo->functionObject
-$8 = (void *) 0x1289d070
-(gdb) set f->linfo->functionObject = NULL
+(gdb) p jl_(ijl_uncompress_ir($mi->def.method, 0, $mi->def.method->source))
+Core.CodeInfo(code=Array{Any, 1}(dims=(11,), mem=Memory{Any}(11, 0x7fffebfc1280)[
+  Main.iseven,
+  Expr(:call, SSAValue(1), Core.SlotNumber(id=2)),
+  Core.GotoIfNot(cond=SSAValue(2), dest=7),
+...
 ```
 
-Then, set a breakpoint somewhere useful (e.g. `emit_function`, `emit_expr`, `emit_call`, etc.),
-and run codegen:
+and at the code after type inference and optimization:
 
 ```
-(gdb) p jl_compile(f)
+(gdb) p jl_(jl_gdbcodetyped1($mi, ijl_get_world_counter()))
+```
+
+Finally, and perhaps most usefully, we can force the function to be compiled again in order to step
+through the codegen process. To do this, set a breakpoint somewhere useful (e.g. `emit_function`, `emit_expr`, `emit_call`,
+etc.) and call `jl_gdbdumpcode`:
+
+```
+(gdb) break emit_function if lam == $mi
+(gdb) call jl_gdbdumpcode($mi)
 ... # your breakpoint here
 ```
+
+Without the condition, the breakpoint may first be hit for functions of the compiler that are compiled on the way.
 
 ## Debugging precompilation errors
 

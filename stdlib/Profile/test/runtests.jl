@@ -257,6 +257,40 @@ end
     @test isempty(Profile.callers("f2", data, lidict; filename = "/a/file2.jl", linerange = 5:9))
 end
 
+@testset "source files that cannot be accessed" begin # issue #45658
+    function printed(file; format)
+        lidict = Dict{UInt64,Vector{StackFrame}}(
+            UInt64(1) => [StackFrame(:cfun, Symbol(file), 1, nothing, true, false, UInt64(0))])
+        data = Profile.add_fake_meta(UInt64[1, 0])
+        io = IOBuffer()
+        Profile.print(IOContext(io, :displaysize => (50, 2000)), data, lidict; format, C = true)
+        return String(take!(io))
+    end
+    mktempdir() do dir
+        # looking up a name that is too long is an error for every user, root included
+        toolong = "x"^300 * ".c"
+        # a directory that may not be searched, as /root in the debug info of a C library
+        denied = joinpath(mkdir(joinpath(dir, "denied")), "file.c")
+        chmod(dirname(denied), 0o000)
+        # a file that can be accessed, next to a Project file that may not be read
+        project = joinpath(mkdir(joinpath(dir, "unreadable")), "Project.toml")
+        write(project, "name = \"Unreadable\"")
+        chmod(project, 0o000)
+        neighbor = joinpath(dirname(project), "file.c")
+        touch(neighbor)
+        libname = Base.Filesystem.path_separator * toolong
+        @testset for format in [:flat, :tree]
+            @test occursin(toolong, printed(toolong; format))
+            @test occursin(joinpath(dir, toolong), printed(joinpath(dir, toolong); format))
+            @test occursin("@julialib" * libname, printed(abspath(Sys.BINDIR, Base.LIBDIR) * libname; format))
+            @test occursin(denied, printed(denied; format))
+            # chmod does not stop root from reading the Project file, nor anyone on Windows
+            @test occursin(isreadable(project) ? joinpath("@Unreadable", "file.c") : neighbor,
+                           printed(neighbor; format))
+        end
+    end
+end
+
 @testset "editor links" begin
     for (editor, link) in ("code" => "vscode://file//a/b%20c.jl:3",
                            "subl" => "subl://open?url=file:///a/b%20c.jl&line=3",
@@ -348,6 +382,11 @@ end
     Profile.Allocs.clear()
 end
 
+@testset "Libc.systemsleep is not cut short by profiling signals" begin
+    @test (@elapsed @profile Libc.systemsleep(0.5)) > 0.45
+    Profile.clear()
+end
+
 @testset "setting sample count and delay in init" begin
     n_, delay_ = Profile.init()
     n_original = n_
@@ -377,6 +416,27 @@ end
     Profile.init(n=17)
     @test_logs (:warn, r"The profile data buffer is full") Profile.fetch()
     Profile.init(n=n_, delay=delay_)
+end
+
+@testset "random time between samples (#9224)" begin
+    n_, delay_ = Profile.init()
+    # On FreeBSD in CI, most of the times are the same with a delay of 10 ms, probably because
+    # its timer is too coarse
+    delay = Sys.isfreebsd() ? 0.1 : 0.01
+    Profile.init(; delay)
+    Profile.clear()
+    t = @elapsed @profile busywait(Sys.isfreebsd() ? 5 : 2, 20)
+    data = Profile.fetch()
+    task = UInt(pointer_from_objref(current_task()))
+    clocks = [data[i - Profile.META_OFFSET_CPUCYCLECLOCK] for i in eachindex(data) if
+              Profile.is_block_end(data, i) && data[i - Profile.META_OFFSET_TASKID] == task]
+    # `diff` is right even if a 32-bit clock wraps around
+    gaps = sort!(Float64.(diff(clocks)))
+    gaps .*= t / sum(gaps) # from clock cycles to (approximately) seconds
+    # a delay can last longer than requested, but not shorter
+    @test gaps[1] < gaps[end ÷ 2 + 1] - delay / 4
+    Profile.clear()
+    Profile.init(n = n_, delay = delay_)
 end
 
 @testset "Line number correction" begin
@@ -421,6 +481,39 @@ end
     @test occursin("@LinearAlgebra" * slash, str)
     @test occursin("@juliasrc" * slash, str)
     @test occursin("@julialib" * slash, str)
+
+    # sources that are included in Base from the data directory (#52656)
+    for (f, name) in ((Base.Compiler.construct_ssa!, "@Compiler"),
+                      (Base.JuliaSyntax.show_diagnostics, "@JuliaSyntax"),
+                      (Base.JuliaLowering.eval_import, "@JuliaLowering"))
+        file = first(methods(f)).file
+        path, pkgname, short = Profile.short_path(file, Profile.FileNameMap())
+        @test isfile(path)
+        @test pkgname == name
+        @test startswith(short, joinpath(slash, "src", ""))
+    end
+end
+
+@testset "source file below a Project file: $(repr(project))" for (project, valid) in [
+        "name = \"Foo\"" => true,
+        "version = \"1.0.0\"" => false,             # no name
+        "name = \"Foo\"\n<<<<<<< HEAD" => false,    # not TOML
+        "name = \"Foo\"\nuuid = \"123\"" => false,  # malformed uuid
+        "name = 3" => false]                        # not a string
+    mktempdir() do dir
+        write(joinpath(dir, "Project.toml"), project)
+        file = joinpath(dir, "file.jl")
+        touch(file)
+        data = Profile.add_fake_meta(UInt64[1, 0])
+        lidict = Dict{UInt64,Vector{StackFrame}}(
+            UInt64(1) => [StackFrame(:f, Symbol(file), 1, nothing, false, false, UInt64(0))])
+        @testset for format in [:flat, :tree]
+            io = IOBuffer()
+            Profile.print(IOContext(io, :displaysize => (50, 2000)), data, lidict; format)
+            # the full path, unless there is a name to shorten it
+            @test occursin(valid ? joinpath(" @Foo", "file.jl") : " " * file, String(take!(io)))
+        end
+    end
 end
 
 function run_with_watchdog(cmd, timeout=600)
@@ -704,11 +797,80 @@ end
     end
 end
 
+# a reference from an array gives one edge, which has the index of the element, or a name with the
+# index and the field if the elements are stored inline (#61396, #63443)
+@testset "HeapSnapshot edges of arrays" begin
+    script = """
+        using Profile
+        mutable struct Leaf end
+        struct One; n::Int; x::Leaf; end
+        struct Two; x::Leaf; y::Leaf; end
+        struct Nested; a::Leaf; t::Tuple{Int,Leaf}; two::Two; end
+        struct Wide; n::NTuple{256,Int}; x::Leaf; y::Leaf; end # needs 16-bit pointer offsets
+        two() = Two(Leaf(), Leaf())
+        nested() = Nested(Leaf(), (1, Leaf()), two())
+        wide() = Wide(ntuple(identity, 256), Leaf(), Leaf())
+        const boxed = Memory{Leaf}([Leaf(), Leaf()])
+        const ones = Memory{One}([One(1, Leaf()), One(2, Leaf()), One(3, Leaf())])
+        const twos = Memory{Two}([two(), two()])
+        const nesteds = Memory{Nested}([nested(), nested()])
+        const wides = Memory{Wide}([wide(), wide()])
+        const locked = AtomicMemory{Nested}(undef, 2)
+        for i in 1:2
+            @atomic locked[i] = nested()
+        end
+        const waiter = Core.WaitEntryN(current_task(), 2)
+        const source = Base.CancellationTokenSource(Base.CancellationToken(Base.CancellationTokenSource()))
+        # The scan of an old array first looks for an object that is not marked yet. That it stops
+        # inside of an element must not give a second edge for the fields before.
+        const marked_first = Any[twos[1].x, twos[2].x, wides[1].x, wides[2].x]
+        for _ in 1:3
+            GC.gc()
+        end
+        Profile.take_heap_snapshot(ARGS[1])
+        """
+    sshot = mktempdir() do tmpdir
+        fname = joinpath(tmpdir, "arrays.heapsnapshot")
+        run(`$(Base.julia_cmd()) --startup-file=no -e $script $fname`)
+        read(fname, String)
+    end
+    nodes = reshape(snapshot_array(sshot, "nodes"), 7, :)
+    edges = reshape(snapshot_array(sshot, "edges"), 3, :)
+    # there is one string per line
+    strs = strip.(split(chopsuffix(last(split(sshot, "\"strings\":[\n")), "]}"), ",\n"), '"')
+    type_index(key, type) = findfirst(==("\"$type\""), split(match(Regex("\"$key\":\\[\\[([^]]*)\\]"), sshot)[1], ',')) - 1
+    element = type_index("edge_types", "element")
+    datatype = type_index("node_types", "jl_datatype_t")
+    @test maximum(edges[2, edges[1, :] .== element]) < typemax(Int32)
+
+    # the indices or names of the edges from the instances of the type called `name`
+    edges_end = cumsum(nodes[5, :])
+    function edge_labels(name)
+        idx = findall((nodes[1, :] .!= datatype) .& (strs[nodes[2, :] .+ 1] .== name))
+        node_edges = reduce(hcat, [edges[:, edges_end[i]-nodes[5, i]+1:edges_end[i]] for i in idx])
+        return [type == element ? string(label) : strs[label+1] for (type, label, _) in eachcol(node_edges)]
+    end
+    nested_fields = ("a", "t.[1]", "two.x", "two.y")
+    for (name, labels) in [
+            "Memory{Main.Leaf}" => ["0", "1"],
+            "Memory{Main.One}" => ["[0].x", "[1].x", "[2].x"],
+            "Memory{Main.Two}" => ["[0].x", "[0].y", "[1].x", "[1].y"],
+            "Memory{Main.Nested}" => ["[$i].$f" for i in 0:1 for f in nested_fields],
+            "Memory{Main.Wide}" => ["[0].x", "[0].y", "[1].x", "[1].y"],
+            "GenericMemory{:atomic, Main.Nested, Core.AddrSpace{Core}(0x00)}" => ["[$i].$f" for i in 0:1 for f in nested_fields],
+            "WaitEntryN" => ["task", "[0].owner", "[1].owner", "[0].next", "[1].next"]]
+        @test edge_labels(name) == labels
+    end
+    @test issubset(["waiters_head", "walk_lock", "0"], edge_labels("CancellationTokenSource"))
+end
+
 @testset "take_heap_snapshot to an IO stream" begin
     mktempdir() do tmpdir
         out_file = joinpath(tmpdir, "io_method.heapsnapshot")
         run(`$(Base.julia_cmd()) --startup-file=no -e "using Profile; open(io -> Profile.take_heap_snapshot(io, true), ARGS[1], \"w\")" $out_file`)
-        @test filesize(out_file) > 0
+        # the second argument, `all_one`, makes the size of every node one
+        self_sizes = snapshot_array(read(out_file, String), "nodes")[4:7:end]
+        @test unique(self_sizes) == [1]
     end
 end
 end

@@ -228,6 +228,9 @@ Here's a quote:
 Note that a single space must appear after the `>` character on each line. Quoted blocks may themselves
 contain other toplevel or inline elements.
 
+The `>` can be left out on lines that continue a paragraph of the quote, so a blank line is needed
+between a quote and a paragraph that follows it.
+
 ### Images
 
 The syntax for images is similar to the link syntax mentioned above. Prepending a `!` character
@@ -275,6 +278,10 @@ Another list:
 !!! note
     The contents of each item in the list must line up with the first line of the item. In the above
     example the fenced code block must be indented by four spaces to align with the `i` in `item two`.
+    A tab counts as the number of spaces up to the next multiple of four columns.
+
+    Only text that continues a paragraph may be indented less, or start at the beginning of the line.
+    To begin a new paragraph after a list, leave a blank line between them.
 
 Ordered lists are written by replacing the "bullet" character, either `*`, `+`, or `-`, with a
 positive integer followed by either `.` or `)`.

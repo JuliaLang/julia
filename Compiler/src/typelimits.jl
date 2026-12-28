@@ -115,6 +115,10 @@ function is_derived_type_from_any(@nospecialize(t), sources::SimpleVector, minde
     return false
 end
 
+# A parameter of a `Tuple` type can also be a value, as in `Tuple{Int, 1}`.
+# It is not a lattice element, and the only type that can take its place is `Any`.
+widen_value_param(@nospecialize(p)) = isa(unwrapva(p), Union{AnyType, TypeVar}) ? p : Any
+
 # The goal of this function is to return a type of greater "size" and less "complexity" than
 # both `t` or `c` over the lattice defined by `sources`, `depth`, and `allowed_tuplelen`.
 function _limit_type_size(@nospecialize(t), @nospecialize(c), sources::SimpleVector, depth::Int, allowed_tuplelen::Int)
@@ -189,7 +193,7 @@ function _limit_type_size(@nospecialize(t), @nospecialize(c), sources::SimpleVec
                     Q = Any[ tP[i] for i in 1:np ]
                     if ltP > np
                         # combine tp[np:end] into tP[np] using Vararg
-                        Q[np] = tuple_tail_elem(fallback_lattice, Bottom, Any[ tP[i] for i in np:ltP ])
+                        Q[np] = tuple_tail_elem(fallback_lattice, Bottom, Any[ widen_value_param(tP[i]) for i in np:ltP ])
                     end
                     for i = 1:np
                         # now apply limit element-wise to Q
@@ -202,6 +206,8 @@ function _limit_type_size(@nospecialize(t), @nospecialize(c), sources::SimpleVec
                             cPi = Any
                         end
                         Q[i] = __limit_type_size(Q[i], cPi, sources, depth + 1, 0)
+                        # a TypeVar is replaced by its upper bound, but no field can have the type `Union{}`
+                        Q[i] === Union{} && (Q[i] = Any)
                     end
                     return Tuple{Q...}
                 end
@@ -223,7 +229,8 @@ function _limit_type_size(@nospecialize(t), @nospecialize(c), sources::SimpleVec
     return Any
 end
 
-# helper function of `_limit_type_size`, which has the right to take and return `TypeVar` / `Vararg`
+# helper function of `_limit_type_size`, which has the right to take and return `TypeVar` / `Vararg`,
+# as well as the values that a `Tuple` type can have as parameters
 function __limit_type_size(@nospecialize(t), @nospecialize(c), sources::SimpleVector, depth::Int, allowed_tuplelen::Int)
     isa(t, SimpleVector) && (t = t[1])
     isa(c, SimpleVector) && (c = c[1])
@@ -252,7 +259,11 @@ function __limit_type_size(@nospecialize(t), @nospecialize(c), sources::SimpleVe
             end
         end
         return Vararg{VaT}
+    elseif !isa(t, AnyType)
+        # `t` is a value: keep it if it isn't something new
+        return type_more_complex(t, c, sources, depth, 0, 0) ? Any : t
     else
+        isa(c, AnyType) || (c = Any) # a value contributes no information about the size of a type
         return _limit_type_size(t, c, sources, depth, allowed_tuplelen)
     end
 end
@@ -397,7 +408,7 @@ end
         end
         for i = 1:length(typea.fields)
             ai = unwrapva(typea.fields[i])
-            bi = fieldtype(aty, i)
+            bi = widened_fieldtype(aty, i)
             is_lattice_equal(𝕃, ai, bi) && continue
             tni = _typename(widenconst(ai))
             if tni isa Const
@@ -477,16 +488,9 @@ function union_causes(causesa::IdSet{InferenceState}, causesb::IdSet{InferenceSt
 end
 
 function merge_causes(causesa::IdSet{InferenceState}, causesb::IdSet{InferenceState})
-    # TODO: When lattice elements are equal, we're allowed to discard one or the
-    # other set, but we'll need to come up with a consistent rule. For now, we
-    # just check the length, but other heuristics may be applicable.
-    if length(causesa) < length(causesb)
-        return causesa
-    elseif length(causesb) < length(causesa)
-        return causesb
-    else
-        return union!(copy(causesa), causesb)
-    end
+    # When lattice elements are equal, we're allowed to discard one or the other set.
+    # Keep the wider one, so that the result is an upper bound of both elements.
+    return issubcauses(causesa, causesb) ? causesb : causesa
 end
 
 @nospecializeinfer @noinline function tmerge_limited(lattice::InferenceLattice, @nospecialize(typea), @nospecialize(typeb))
@@ -686,7 +690,7 @@ end
             end
             ai = getfield_tfunc(𝕃, typea, Const(i))
             bi = getfield_tfunc(𝕃, typeb, Const(i))
-            ft = fieldtype(aty, i)
+            ft = widened_fieldtype(aty, i)
             if is_lattice_equal(𝕃, ai, bi) || is_lattice_equal(𝕃, ai, ft)
                 # Since ai===bi, the given type has no restrictions on complexity.
                 # and can be used to refine ft
@@ -851,7 +855,7 @@ end
     _uniontypes(typea, types)
     _uniontypes(typeb, types)
     typenames = Vector{Core.TypeName}(undef, length(types))
-    all_datatypes = true
+    ntypekinds = 0
     for i in 1:length(types)
         # check that we will be able to analyze (and simplify) everything
         # bail if everything isn't a well-formed nominal kind
@@ -861,8 +865,8 @@ end
             ti <: uw.name.wrapper || return Any
             typenames[i] = uw.name
         elseif isType(uw)
-            typenames[i] = TypeEq.name
-            all_datatypes = false
+            typenames[i] = Any.name # has no name of its own, so it is skipped below
+            ntypekinds += 1
         else
             return Any
         end
@@ -871,7 +875,21 @@ end
     if issimpleenoughtype(u)
         return u
     end
-    all_datatypes || return Any
+    if ntypekinds > 1
+        # merge the elements `TypeEgal{T}` and `Type{T}` by forgetting `T`:
+        # the only instance of `TypeEgal{T}` is `T` itself, so its kind is known
+        for i in 1:length(types)
+            ti = types[i]
+            isType(unwrap_unionall(ti)) || continue
+            if isegalType(ti)
+                kind = typeof(type_parameter(ti))
+                types[i] = kind
+                typenames[i] = kind.name
+            else
+                types[i] = Type
+            end
+        end
+    end
     # see if any of the union elements have the same TypeName
     # in which case, simplify this tmerge by replacing it with
     # the widest possible version of itself (the wrapper)
@@ -986,7 +1004,7 @@ function tuplemerge(a::DataType, b::DataType)
     # combine the common elements
     p = Vector{Any}(undef, lt + vt)
     for i = 1:lt
-        ui = Union{ap[i], bp[i]}
+        ui = Union{widen_value_param(ap[i]), widen_value_param(bp[i])}
         p[i] = issimpleenoughtupleelem(ui) ? ui : Any
     end
     # merge the remaining tail into a single, simple Tuple{Vararg{T}} (#22120)
@@ -994,7 +1012,7 @@ function tuplemerge(a::DataType, b::DataType)
         tail = Union{}
         for loop_b = (false, true)
             for i = (lt + 1):(loop_b ? lbr : lar)
-                ti = unwrapva(loop_b ? bp[i] : ap[i])
+                ti = unwrapva(widen_value_param(loop_b ? bp[i] : ap[i]))
                 while ti isa TypeVar
                     ti = ti.ub
                 end

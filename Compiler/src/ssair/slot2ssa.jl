@@ -325,12 +325,26 @@ function rename_phinode_edges(node::PhiNode, bb::Int, result_order::Vector{Int},
     return PhiNode(new_edges, new_values)
 end
 
+# Remove the uses in reachable blocks of values that were defined in a dropped one
+function drop_unreachable_uses(@nospecialize(stmt), inst_rename::Vector{SSAValue})
+    # N.B.: compaction can leave a `gc_preserve_end` with an out-of-range SSA value
+    is_dropped(@nospecialize(val)) =
+        isa(val, SSAValue) && val.id <= length(inst_rename) && inst_rename[val.id].id == -1
+    if isa(stmt, PhiCNode)
+        # Values stored in a dropped block can no longer reach the handler
+        return PhiCNode(Any[val for val in stmt.values if !is_dropped(val)])
+    elseif isexpr(stmt, :gc_preserve_end) && is_dropped(stmt.args[1])
+        # The `GC.@preserve` block is only entered by a `@goto` that skips its start
+        return nothing
+    end
+    return stmt
+end
+
 """
-Sort the basic blocks in `ir` into domtree order (i.e. if `bb1` is higher in
-the domtree than `bb2`, it will come first in the linear order). The resulting
-`ir` has the property that a linear traversal of basic blocks will also be a
-RPO traversal and in particular, any use of an SSA value must come after
-(by linear order) its definition.
+Sort the basic blocks in `ir` into domtree order (i.e. each block comes after the
+blocks that dominate it). In particular, any use of an SSA value, other than in a
+`PhiNode` or `PhiCNode`, comes after (by linear order) its definition. Unreachable
+blocks are dropped.
 """
 function domsort_ssa!(ir::IRCode, domtree::DomTree)
     # Mapping from new → old BB index
@@ -351,7 +365,8 @@ function domsort_ssa!(ir::IRCode, domtree::DomTree)
         push!(result_order, node_to_schedule)
         bb_rename[node_to_schedule] = length(result_order)
         cs = domtree.nodes[node_to_schedule].children
-        terminator = ir[SSAValue(last(ir.cfg.blocks[node_to_schedule].stmts))][:stmt]
+        old_bb = ir.cfg.blocks[node_to_schedule]
+        terminator = ir[SSAValue(last(old_bb.stmts))][:stmt]
         fallthrough = node_to_schedule + 1
         node_to_schedule = -1
 
@@ -372,7 +387,9 @@ function domsort_ssa!(ir::IRCode, domtree::DomTree)
         end
         # If a fallthrough successor is no longer the fallthrough after sorting, we need to
         # add a GotoNode (and either extend or split the basic block as necessary)
-        if node_to_schedule != fallthrough && !isa(terminator, Union{GotoNode, ReturnNode})
+        # (a block without successors needs no goto: it ends in a `ReturnNode`, or in a statement of
+        # type `Union{}`)
+        if node_to_schedule != fallthrough && !isa(terminator, Union{GotoNode, ReturnNode}) && !isempty(old_bb.succs)
             if isa(terminator, GotoIfNot)
                 # Need to break the critical edge
                 push!(result_order, 0)
@@ -395,13 +412,7 @@ function domsort_ssa!(ir::IRCode, domtree::DomTree)
         end
     end
     result = InstructionStream(nstmts + nfixupstmts)
-    inst_rename = Vector{SSAValue}(undef, length(ir.stmts) + length(ir.new_nodes))
-    @inbounds for i = 1:length(ir.stmts)
-        inst_rename[i] = SSAValue(-1)
-    end
-    @inbounds for i = 1:length(ir.new_nodes)
-        inst_rename[i + length(ir.stmts)] = SSAValue(i + length(result))
-    end
+    inst_rename = fill(SSAValue(-1), length(ir.stmts) + length(ir.new_nodes))
     bb_start_off = 0
     for (new_bb, bb) in pairs(result_order)
         if bb == 0
@@ -450,7 +461,7 @@ function domsort_ssa!(ir::IRCode, domtree::DomTree)
             else
                 @assert isexpr(terminator, :leave)
             end
-        elseif !isa(terminator, ReturnNode)
+        elseif !isa(terminator, ReturnNode) && !isempty(ir.cfg.blocks[bb].succs)
             if bb_rename[bb + 1] != new_bb + 1
                 # Add an explicit goto node
                 nidx = inst_range[end] + 1
@@ -467,27 +478,47 @@ function domsort_ssa!(ir::IRCode, domtree::DomTree)
         end
         new_bbs[new_bb] = BasicBlock(inst_range, new_preds, new_succs)
     end
+    # New nodes in unreachable blocks are dropped as well
+    new_nodes_kept = Int[i for i in 1:length(ir.new_nodes) if inst_rename[ir.new_nodes.info[i].pos].id != -1]
+    for (new_i, i) in pairs(new_nodes_kept)
+        inst_rename[i + length(ir.stmts)] = SSAValue(new_i + length(result))
+    end
     for i in 1:length(result)
-        result[i][:stmt] = renumber_ssa!(result[i][:stmt], inst_rename, true)
+        stmt = drop_unreachable_uses(result[i][:stmt], inst_rename)
+        result[i][:stmt] = renumber_ssa!(stmt, inst_rename, true)
     end
     cfg = CFG(new_bbs, Int[first(bb.stmts) for bb in new_bbs[2:end]])
-    new_new_nodes = NewNodeStream(length(ir.new_nodes))
-    for i = 1:length(ir.new_nodes)
+    new_new_nodes = NewNodeStream(length(new_nodes_kept))
+    for (new_i, i) in pairs(new_nodes_kept)
         new_info = ir.new_nodes.info[i]
         new_new_info = NewNodeInfo(inst_rename[new_info.pos].id, new_info.attach_after)
-        new_new_nodes.info[i] = new_new_info
-        new_node = new_new_nodes.stmts[i]
+        new_new_nodes.info[new_i] = new_new_info
+        new_node = new_new_nodes.stmts[new_i]
         new_node[] = ir.new_nodes.stmts[i]
         new_node_inst = new_node[:stmt]
         if isa(new_node_inst, PhiNode)
             new_node_inst = rename_phinode_edges(new_node_inst, block_for_inst(ir.cfg, new_info.pos), result_order, bb_rename)
         end
+        new_node_inst = drop_unreachable_uses(new_node_inst, inst_rename)
         new_node[:stmt] = renumber_ssa!(new_node_inst, inst_rename, true)
     end
     ir.debuginfo.codelocs = result.line
     new_ir = IRCode(ir, result, cfg, new_new_nodes)
     return new_ir
 end
+
+# Whether every (reachable) block comes after its immediate dominator, and so after all of its dominators
+is_domsorted(domtree::DomTree) = all(bb::Int -> domtree.idoms_bb[bb] < bb, 1:length(domtree.idoms_bb))
+
+"""
+    ensure_domsorted(ir::IRCode, domtree::DomTree = construct_domtree(ir)) -> ir::IRCode
+
+Passes rely on the order `domsort_ssa!` establishes, but deleting a CFG edge can break it: a block
+may become the immediate dominator of a block that precedes it. Anything that deletes edges needs
+to call this before it hands `ir` to another pass.
+"""
+ensure_domsorted(ir::IRCode, domtree::DomTree = construct_domtree(ir)) =
+    is_domsorted(domtree) ? ir : domsort_ssa!(ir, domtree)
 
 compute_live_ins(cfg::CFG, slot::SlotInfo) = compute_live_ins(cfg, slot.defs, slot.uses)
 
@@ -555,7 +586,8 @@ function construct_ssa!(ci::CodeInfo, ir::IRCode, sv::OptimizationState,
     catch_entry_blocks = TryCatchRegion[]
     for idx in 1:length(code)
         stmt = code[idx]
-        if isa(stmt, EnterNode)
+        # an `enter` with `catch_dest == 0` has no catch block to pass values to
+        if isa(stmt, EnterNode) && stmt.catch_dest != 0
             push!(catch_entry_blocks, TryCatchRegion(
                 block_for_inst(cfg, idx),
                 block_for_inst(cfg, stmt.catch_dest)))
@@ -778,52 +810,52 @@ function construct_ssa!(ci::CodeInfo, ir::IRCode, sv::OptimizationState,
             stmt = code[idx]
             (isa(stmt, PhiNode) || (isexpr(stmt, :(=)) && isa(stmt.args[2], PhiNode))) && continue
             if isa(stmt, NewvarNode)
-                incoming_vals[slot_id(stmt.slot)] = Pair{Any, Any}(UNDEF_TOKEN, false)
-                has_pinode[slot_id(stmt.slot)] = false
-                code[idx] = nothing
+                # resetting a slot is a store of an undefined value
+                stmt = Expr(:(=), stmt.slot, UNDEF_TOKEN)
             else
                 stmt = rename_uses!(ir, ci, idx, stmt, incoming_vals)
                 if stmt === nothing && isa(code[idx], Union{ReturnNode, GotoIfNot}) && idx == last(cfg.blocks[item].stmts)
                     # preserve the CFG
                     stmt = ReturnNode()
                 end
-                code[idx] = stmt
-                # Record a store
-                if isexpr(stmt, :(=))
-                    arg1 = stmt.args[1]
-                    if isa(arg1, SlotNumber)
-                        id = slot_id(arg1)
-                        val = stmt.args[2]
-                        # Having UNDEF_TOKEN appear on the RHS is possible if we're on a dead branch.
-                        # Do something reasonable here, by marking the LHS as undef as well.
-                        if val !== UNDEF_TOKEN
-                            thisdef = true
-                            typ = typ_for_val(val, ci, ir, idx, sv.slottypes)
-                            thisval = make_ssa!(ci, code, idx, typ)
-                        else
-                            code[idx] = nothing
-                            typ = Union{}
-                            thisval = UNDEF_TOKEN
-                            thisdef = false
-                        end
-                        incoming_vals[id] = Pair{Any, Any}(thisval, thisdef)
-                        has_pinode[id] = false
-                        enter_idx = idx
-                        while (handler = gethandler(handler_info, enter_idx)) !== nothing
-                            enter_idx = get_enter_idx(handler)
-                            enter_node = code[enter_idx]::EnterNode
-                            leave_block = block_for_inst(cfg, enter_node.catch_dest)
-                            cidx = findfirst((; slot)::NewPhiCNode2->slot_id(slot)==id,
-                                new_phic_nodes[leave_block])
-                            if cidx !== nothing
-                                node = thisdef ? UpsilonNode(thisval) : UpsilonNode()
-                                insert = new_phic_nodes[leave_block][cidx].insert
-                                push!(insert.node.values,
-                                      NewSSAValue(insert_node!(ir, idx, NewInstruction(node, typ), true).id - length(ir.stmts)))
-                                if insert.undef_node !== nothing
-                                    push!(insert.undef_node.values,
-                                          NewSSAValue(insert_node!(ir, idx, NewInstruction(UpsilonNode(thisdef), Bool), true).id - length(ir.stmts)))
-                                end
+            end
+            code[idx] = stmt
+            # Record a store
+            if isexpr(stmt, :(=))
+                arg1 = stmt.args[1]
+                if isa(arg1, SlotNumber)
+                    id = slot_id(arg1)
+                    val = stmt.args[2]
+                    # The RHS is UNDEF_TOKEN for a NewvarNode, and can be if we're on a dead branch.
+                    # Mark the LHS as undef as well.
+                    if val !== UNDEF_TOKEN
+                        thisdef = true
+                        typ = typ_for_val(val, ci, ir, idx, sv.slottypes)
+                        thisval = make_ssa!(ci, code, idx, typ)
+                    else
+                        code[idx] = nothing
+                        typ = Union{}
+                        thisval = UNDEF_TOKEN
+                        thisdef = false
+                    end
+                    incoming_vals[id] = Pair{Any, Any}(thisval, thisdef)
+                    has_pinode[id] = false
+                    enter_idx = idx
+                    while (handler = gethandler(handler_info, enter_idx)) !== nothing
+                        enter_idx = get_enter_idx(handler)
+                        enter_node = code[enter_idx]::EnterNode
+                        enter_node.catch_dest == 0 && continue
+                        leave_block = block_for_inst(cfg, enter_node.catch_dest)
+                        cidx = findfirst((; slot)::NewPhiCNode2->slot_id(slot)==id,
+                            new_phic_nodes[leave_block])
+                        if cidx !== nothing
+                            node = thisdef ? UpsilonNode(thisval) : UpsilonNode()
+                            insert = new_phic_nodes[leave_block][cidx].insert
+                            push!(insert.node.values,
+                                  NewSSAValue(insert_node!(ir, idx, NewInstruction(node, typ), true).id - length(ir.stmts)))
+                            if insert.undef_node !== nothing
+                                push!(insert.undef_node.values,
+                                      NewSSAValue(insert_node!(ir, idx, NewInstruction(UpsilonNode(thisdef), Bool), true).id - length(ir.stmts)))
                             end
                         end
                     end

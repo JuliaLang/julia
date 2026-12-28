@@ -436,7 +436,9 @@ typedef struct JL_GC_TRACKED_TYPE _jl_method_t {
     jl_sym_t *file;
     int32_t line;
     _Atomic(uint8_t) dispatch_status; // bits defined in julia_internal.h or staticdata.jl
-    _Atomic(jl_genericmemory_t*) interferences; // set of intersecting methods not more specific
+    // set of intersecting methods that this one is not more specific than (of the newer ones
+    // with an equal signature, only those that replaced this one directly)
+    _Atomic(jl_genericmemory_t*) interferences;
     _Atomic(size_t) primary_world;
 
     // method's type signature. redundant with TypeMapEntry->specTypes
@@ -683,7 +685,12 @@ typedef struct JL_GC_TRACKED_TYPE {
     // fields after them, an opaque layout, or trailing variable-sized data), so only
     // the runtime's own constructor may allocate them
     uint8_t hiddenfields:1;
-    uint8_t _unused:4;
+    // the parameters affect the layout only by turning a type in it into `Union{}`, if at all
+    // (conservative: may be unset although that is so; set when the type is defined, if ever)
+    uint8_t layoutunlessbottom:1;
+    // the primary type will get a layout, which all instantiations share (only during its definition)
+    uint8_t layoutpending:1;
+    uint8_t _unused:2;
     uint8_t max_methods; // override for inference's max_methods setting (0 = no additional limit or relaxation)
     uint8_t constprop_heustic; // override for inference's constprop heuristic
     uint8_t concrete_only; // Bool: inference refuses to commit (records no backedge) at non-concrete call sites
@@ -990,11 +997,9 @@ typedef struct {
 } jl_uuid_t;
 
 // Reading or writing requires `lock`:
-//   scanned_methods, usings
+//   scanned_methods, usings, usings_backedges
 // Reading or writing requires `Base.require_lock`:
 //   uuid
-// Reading or writing requires `world_counter_lock`:
-//   usings_backedges (TODO)
 // No lock is required to read these fields, set once on construction:
 //   name, parent, file, line, build_id, uuid, nospecialize, optlevel, compile,
 //   infer, iistopmod, max_methods
@@ -1006,7 +1011,7 @@ struct JL_GC_TRACKED_TYPE _jl_module_t {
     _Atomic(jl_genericmemory_t*) bindingkeyset; // index lookup by name into bindings
     jl_sym_t *file;
     int32_t line;
-    jl_value_t *usings_backedges;
+    jl_value_t *usings_backedges; // modules that are `using` this one, or WeakRefs to them
     jl_value_t *scanned_methods;
     // hidden fields:
     arraylist_t usings; /* arraylist of struct jl_module_using */  // modules with all bindings potentially imported
@@ -2359,6 +2364,7 @@ JL_DLLEXPORT jl_module_t *jl_new_module(jl_sym_t *name, jl_module_t *parent) JL_
 JL_DLLEXPORT void jl_set_module_edition(jl_module_t *m, uint32_t value);
 JL_DLLEXPORT uint32_t jl_get_module_edition(jl_module_t *m);
 JL_DLLEXPORT void jl_set_module_nospecialize(jl_module_t *self, int on);
+JL_DLLEXPORT int jl_get_module_nospecialize(jl_module_t *m);
 JL_DLLEXPORT void jl_set_module_optlevel(jl_module_t *self, int lvl);
 JL_DLLEXPORT int jl_get_module_optlevel(jl_module_t *m);
 JL_DLLEXPORT void jl_set_module_compile(jl_module_t *self, int value);
@@ -2367,7 +2373,7 @@ JL_DLLEXPORT void jl_set_module_infer(jl_module_t *self, int value);
 JL_DLLEXPORT int jl_get_module_infer(jl_module_t *m);
 JL_DLLEXPORT void jl_set_module_max_methods(jl_module_t *self, int value);
 JL_DLLEXPORT int jl_get_module_max_methods(jl_module_t *m);
-JL_DLLEXPORT jl_value_t *jl_get_module_usings_backedges(jl_module_t *m);
+JL_DLLEXPORT jl_value_t *jl_get_module_usings_backedges(jl_module_t *m) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_get_module_binding_or_nothing(jl_module_t *m, jl_sym_t *s) JL_CANSAFEPOINT;
 
 // get binding for reading
@@ -2449,6 +2455,9 @@ JL_DLLEXPORT void JL_NORETURN jl_type_error(const char *fname,
                                             jl_value_t *got JL_MAYBE_UNROOTED);
 JL_DLLEXPORT void JL_NORETURN jl_type_error_rt(const char *fname,
                                                const char *context,
+                                               jl_value_t *ty JL_MAYBE_UNROOTED,
+                                               jl_value_t *got JL_MAYBE_UNROOTED);
+JL_DLLEXPORT void JL_NORETURN jl_type_error_cfunction(jl_value_t *f JL_MAYBE_UNROOTED,
                                                jl_value_t *ty JL_MAYBE_UNROOTED,
                                                jl_value_t *got JL_MAYBE_UNROOTED);
 JL_DLLEXPORT void JL_NORETURN jl_type_error_global(const char *fname,

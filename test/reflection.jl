@@ -581,6 +581,12 @@ tlayout = TLayout(5,7,11)
 import Base: datatype_alignment, return_types
 @test datatype_alignment(UInt16) == 2
 @test datatype_alignment(TLayout) == 4
+# The layout of a type with free type variables is computed if nothing did that before
+struct LazyLayout{T,N}
+    x::NTuple{N,Int32}
+    y::Vector{T}
+end
+@test datatype_alignment(Base.unwrap_unionall(LazyLayout{T,2} where T)) == sizeof(Int)
 let rts = return_types(TLayout)
     @test length(rts) == 2 # general constructor and specific constructor
     @test all(rts .== TLayout)
@@ -1248,8 +1254,55 @@ f20872(::Val, ::Val) = false
 
 # issue #64245
 @test_throws ErrorException which(Tuple{})
+
+struct Callable36932
+    x::Int
+end
+(::Callable36932)(::Int) = 1
+@testset "`which` without a matching method (#36932)" begin
+    nomethod(call) = "Calling invoke(f, t, args...) would throw:\nMethodError: no method matching invoke $call\n"
+    for types in ((Symbol,), Tuple{Symbol})
+        @test_throws nomethod("sin(::Symbol)") which(sin, types)
+    end
+    # The callee is known if its type has just one instance
+    @test_throws nomethod("sin(::Symbol)") which(Tuple{typeof(sin), Symbol})
+    @test_throws "\nClosest candidates are:\n  sin(" which(Tuple{typeof(sin), Symbol})
+    @test_throws nomethod("sin(::Vector{T}, ::T) where T") which(Tuple{typeof(sin), Vector{T}, T} where T)
+    @test_throws nomethod("Int8(::Symbol, ::Symbol)") which(Tuple{Type{Int8}, Symbol, Symbol})
+    @test_throws nomethod("Int8(::Symbol, ::Symbol)") which(Tuple{Core.Typeof(Int8), Symbol, Symbol})
+    @test_throws "MethodError: objects of type Nothing are not callable." which(Tuple{Nothing, Int})
+    # and otherwise there is just the signature
+    for tt in (Tuple{Callable36932, Symbol}, Tuple{Function, Int}, Tuple{Type{T}, T} where T,
+               Tuple{}, Tuple{Vararg{Int}})
+        @test_throws ErrorException("no unique matching method found for the signature $tt") which(tt)
+        @test Base._which(tt; raise=false) === nothing
+    end
+end
 @test !Core._hasmethod(Tuple{})
 @test Base.method_instance(Tuple{}) === nothing
+
+# `method_instance` rejects types that the arguments of a call can't have: it would add an entry
+# for them to the dispatch cache, which a call that a more specific method covers would find
+method_instance_types(::Integer) = 1
+method_instance_types(::Int) = 2
+method_instance_types(::Vector) = 3
+method_instance_types(::Vector{Int}) = 4
+method_instance_types(::Any...) = 5
+method_instance_types(::Symbol...) = 6
+method_instance_types(::Type) = 7
+let f = method_instance_types
+    for tt in Any[Tuple{Integer}, Tuple{Union{Int,Bool}}, Tuple{Vector}, Tuple{Vector{T}} where T<:Integer,
+                  Tuple{Vararg{Symbol}}, Tuple{Vararg{TypeVar(:T)}}, Tuple{Type}, Tuple{DataType}]
+        @test_throws ArgumentError Base.method_instance(f, tt)
+    end
+    @test_throws ArgumentError Base.method_instance((typeof(f), Integer))
+    @test map(args -> f(args...), ((1,), ([1],), (:a, :b), (Int,))) == (2, 4, 6, 7)
+    # `Type{T}` stands for the argument `T`
+    mi = Base.method_instance(f, (Type{Int},))
+    @test mi isa Core.MethodInstance
+    @test mi === Base.method_instance(Base.typesof(f, Int))
+    @test Base.method_instance(Tuple{Type{Int}, Float64}) === Base.method_instance(Int, (Float64,))
+end
 
 # @locals
 using Base: @locals
@@ -1511,6 +1564,19 @@ end
 @test Base.ismutationfree(typeof(Type{Int}))
 
 @test !Base.ismutationfree(Core.SimpleVector)
+@test !Base.isidentityfree(Core.SimpleVector)
+@test !Base.isidentityfree(Some{Core.SimpleVector})
+
+# the fields of a `NamedTuple` depend on the parameters
+struct NamedTupleField
+    nt::NamedTuple
+end
+for T in (NamedTuple, NamedTuple{(:a,)}, NamedTuple{(:a,),<:Tuple{Any}}, NamedTuple{(:a,),Tuple{Any}}, NamedTupleField)
+    @test !Base.ismutationfree(T)
+    @test !Base.isidentityfree(T)
+end
+@test Base.ismutationfree(@NamedTuple{a::Int})
+@test Base.isidentityfree(@NamedTuple{a::Int})
 
 module TestNames
 
@@ -1639,5 +1705,6 @@ end
 using .X1ConstConflict, .X2ConstConflict
 
 @test_throws ErrorException which(@__MODULE__, :xconstconflict)
+@test Base.binding_module(@__MODULE__, :xconstconflict) === nothing
 
 @test Base.infer_return_type(which, (Type,)) == Method

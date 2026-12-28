@@ -63,6 +63,9 @@ const IR_FLAGS_REMOVABLE = IR_FLAG_EFFECT_FREE | IR_FLAG_NOTHROW | IR_FLAG_TERMI
 # qualification, not membership in this conjunction.
 const IR_FLAGS_NEEDS_EA = IR_FLAG_EFIIMO | IR_FLAG_INACCESSIBLEMEM_OR_ARGMEM
 
+# All the flags that `flags_for_effects` may set
+const IR_FLAGS_FOR_EFFECTS = IR_FLAGS_EFFECTS | IR_FLAGS_NEEDS_EA | IR_FLAG_RSIIMO
+
 has_flag(curr::UInt32, flag::UInt32) = (curr & flag) == flag
 
 function iscallstmt(@nospecialize stmt)
@@ -386,6 +389,10 @@ function apply_type_unionall_def(@nospecialize(Targ), src::Union{IRCode,Incremen
     return stmt::Expr, body, tvars
 end
 
+# Whether `arg` is the result of a `typeof` call, which is always a concrete `DataType`.
+is_typeof_def(@nospecialize(arg), src::Union{IRCode,IncrementalCompact}) =
+    isa(arg, SSAValue) && is_known_call(src[arg][:stmt], typeof, src)
+
 function new_expr_effect_flags(𝕃ₒ::AbstractLattice, args::Vector{Any}, src::Union{IRCode,IncrementalCompact}, pattern_match=nothing)
     Targ = args[1]
     atyp = argextype(Targ, src)
@@ -483,6 +490,11 @@ function stmt_effect_flags(𝕃ₒ::AbstractLattice, @nospecialize(stmt), @nospe
             f === Core._apply_iterate && return (false, false, false)
             argtypes = Any[argextype(args[arg], src) for arg in 2:length(args)]
             effects = builtin_effects(𝕃ₒ, f, argtypes, rt)
+            if f === Core.apply_type && !is_nothrow(effects) &&
+               apply_type_nothrow(𝕃ₒ, argtypes, rt, (i::Int)->is_typeof_def(args[i+1], src))
+                # e.g. `NamedTuple{names, typeof(args)}`
+                effects = Effects(effects; nothrow=true)
+            end
             consistent = is_consistent(effects)
             effect_free = is_effect_free(effects)
             nothrow = is_nothrow(effects)
@@ -975,6 +987,39 @@ function scan_inconsistency!(inst::Instruction, sv::PostOptAnalysisState)
     return stmt_inconsistent
 end
 
+# Whether `inst` taints `:consistent` for the whole function. `inst` is not consistent itself, uses a
+# value that is not, or is a φ-node behind a branch on such a value. For a branch, `callback` is
+# called with the indices of the φ-nodes whose values may depend on it, possibly not with all of them
+# if the result is `true`.
+function visit_inconsistent!(callback, sv::PostOptAnalysisState, inst::Instruction)
+    # `inst` may throw in one call of the function and not in another one with the same arguments,
+    # but `:consistent` requires consistent termination.
+    # TODO: Separate :consistent_return and :consistent_termination from :consistent.
+    has_flag(inst[:flag], IR_FLAG_NOTHROW) || return true
+    stmt = inst[:stmt]
+    if isa(stmt, ReturnNode)
+        return isdefined(stmt, :val)
+    elseif isa(stmt, GotoIfNot)
+        # If we do not know this function terminates, the branch may decide if it does.
+        # TODO: Just look at the inconsistent region.
+        sv.result.ipo_effects.terminates || return true
+        ir = sv.ir
+        bb = block_for_inst(ir, inst.idx)
+        any_conditional_throw = visit_conditional_successors(sv.lazypostdomtree, ir, bb) do succ::Int
+            return any_stmt_may_throw(ir, succ)
+        end
+        any_conditional_throw && return true
+        (; cfg, domtree) = get!(sv.lazyagdomtree)
+        for succ in iterated_dominance_frontier(cfg, BlockLiveness(ir.cfg.blocks[bb].succs, nothing), domtree)
+            # Phi node in the virtual exit -> We have a conditional
+            # return. TODO: Check if all the retvals are egal.
+            succ == length(cfg.blocks) && return true
+            visit_bb_phis!(callback, ir, succ)
+        end
+    end
+    return false
+end
+
 struct ScanStmt
     sv::PostOptAnalysisState
 end
@@ -992,42 +1037,9 @@ function ((; sv)::ScanStmt)(inst::Instruction, lstmt::Int, bb::Int)
 
     stmt_inconsistent = scan_inconsistency!(inst, sv)
 
-    if stmt_inconsistent
-        if !has_flag(inst[:flag], IR_FLAG_NOTHROW)
-            # Taint :consistent if this statement may raise since :consistent requires
-            # consistent termination. TODO: Separate :consistent_return and :consistent_termination from :consistent.
-            sv.all_retpaths_consistent = false
-        end
-        if inst.idx == lstmt
-            if isa(stmt, ReturnNode) && isdefined(stmt, :val)
-                sv.all_retpaths_consistent = false
-            elseif isa(stmt, GotoIfNot)
-                # Conditional Branch with inconsistent condition.
-                # If we do not know this function terminates, taint consistency, now,
-                # :consistent requires consistent termination. TODO: Just look at the
-                # inconsistent region.
-                if !sv.result.ipo_effects.terminates
-                    sv.all_retpaths_consistent = false
-                elseif visit_conditional_successors(sv.lazypostdomtree, sv.ir, bb) do succ::Int
-                        return any_stmt_may_throw(sv.ir, succ)
-                    end
-                    # check if this `GotoIfNot` leads to conditional throws, which taints consistency
-                    sv.all_retpaths_consistent = false
-                else
-                    (; cfg, domtree) = get!(sv.lazyagdomtree)
-                    for succ in iterated_dominance_frontier(cfg, BlockLiveness(sv.ir.cfg.blocks[bb].succs, nothing), domtree)
-                        if succ == length(cfg.blocks)
-                            # Phi node in the virtual exit -> We have a conditional
-                            # return. TODO: Check if all the retvals are egal.
-                            sv.all_retpaths_consistent = false
-                        else
-                            visit_bb_phis!(sv.ir, succ) do phiidx::Int
-                                push!(sv.inconsistent, phiidx)
-                            end
-                        end
-                    end
-                end
-            end
+    if stmt_inconsistent && sv.all_retpaths_consistent
+        sv.all_retpaths_consistent = !visit_inconsistent!(sv, inst) do phiidx::Int
+            push!(sv.inconsistent, phiidx)
         end
     end
 
@@ -1052,8 +1064,7 @@ function check_inconsistentcy!(sv::PostOptAnalysisState, scanner::BBScanner)
     stmt_ip = BitSetBoundedMinPrioritySet(length(ir.stmts))
     for def in inconsistent
         append!(stmt_ip, tpdum[def])
-   end
-    lazydomtree = LazyDomtree(ir)
+    end
     while !isempty(stmt_ip)
         idx = popfirst!(stmt_ip)
         idx in inconsistent && continue # already processed
@@ -1070,18 +1081,13 @@ function check_inconsistentcy!(sv::PostOptAnalysisState, scanner::BBScanner)
                 end
             end
             any_non_boundscheck_inconsistent || continue
-        elseif isa(stmt, ReturnNode)
+        end
+        tainted = visit_inconsistent!(sv, inst) do phiidx::Int
+            phiidx in inconsistent || push!(stmt_ip, phiidx)
+        end
+        if tainted
             sv.all_retpaths_consistent = false
             return
-        elseif isa(stmt, GotoIfNot)
-            bb = block_for_inst(ir, idx)
-            cfg = ir.cfg
-            blockliveness = BlockLiveness(cfg.blocks[bb].succs, nothing)
-            for succ in iterated_dominance_frontier(cfg, blockliveness, get!(lazydomtree))
-                visit_bb_phis!(ir, succ) do phiidx::Int
-                    phiidx in inconsistent || push!(stmt_ip, phiidx)
-                end
-            end
         end
         push!(inconsistent, idx)
         append!(stmt_ip, tpdum[idx])
@@ -1566,22 +1572,10 @@ function reformulate_globals_pass!(ir::IRCode, opt::OptimizationState)
     return ir
 end
 
-function strip_trailing_junk!(code::Vector{Any}, ssavaluetypes::Vector{Any}, ssaflags::Vector, debuginfo::DebugInfoStream, cfg::CFG, info::Vector{CallInfo})
-    # Remove `nothing`s at the end, we don't handle them well
-    # (we expect the last instruction to be a terminator)
-    codelocs = debuginfo.codelocs
-    for i = length(code):-1:1
-        if code[i] !== nothing
-            resize!(code, i)
-            resize!(ssavaluetypes, i)
-            resize!(codelocs, 3i)
-            resize!(info, i)
-            resize!(ssaflags, i)
-            break
-        end
-    end
+function terminate_last_block!(code::Vector{Any}, ssavaluetypes::Vector{Any}, ssaflags::Vector, debuginfo::DebugInfoStream, cfg::CFG, info::Vector{CallInfo})
     # If the last instruction is not a terminator, add one. This can
     # happen for implicit return on dead branches.
+    codelocs = debuginfo.codelocs
     term = code[end]
     if !isa(term, GotoIfNot) && !isa(term, GotoNode) && !isa(term, ReturnNode)
         push!(code, ReturnNode())
@@ -1627,6 +1621,23 @@ function changed_lineinfo(di::DebugInfo, codeloc::Int, prevloc::Int)
     end
 end
 
+# Find the jump that repeats the innermost loop around statement `idx`, or return 0 if there is
+# none, or if it is unreachable. This needs the control flow of the lowered code, in which each
+# loop is contiguous and still has its backward jump, even if that is dead.
+function find_loop_backedge(code::Vector{Any}, cfg::CFG, idx::Int)
+    block = block_for_inst(cfg, idx)
+    for header = block:-1:1
+        # `preds` is in ascending order, so if several loops start here, the innermost comes first
+        for pred in cfg.blocks[header].preds
+            pred >= block || continue
+            backedge = last(cfg.blocks[pred].stmts)
+            # inference has wrapped unreachable jumps in `Const`
+            return isa(code[backedge], GotoNode) ? backedge : 0
+        end
+    end
+    return 0
+end
+
 function convert_to_ircode!(ci::CodeInfo, sv::OptimizationState)
     # Update control-flow to reflect any unreachable branches.
     ssavaluetypes = ci.ssavaluetypes::Vector{Any}
@@ -1635,6 +1646,7 @@ function convert_to_ircode!(ci::CodeInfo, sv::OptimizationState)
     di = DebugInfoStream(sv.linfo, ci.debuginfo, length(code))
     codelocs = di.codelocs
     ssaflags = ci.ssaflags
+    loopinfos = Tuple{Int,Int,Expr}[] # (jump to insert it before, original position, statement)
     for i = 1:length(code)
         expr = code[i]
         if !(i in sv.unreachable)
@@ -1688,9 +1700,17 @@ function convert_to_ircode!(ci::CodeInfo, sv::OptimizationState)
                     end
                 end
                 code[i] = PhiNode(new_edges, new_vals)
+            elseif isexpr(expr, :loopinfo)
+                # Move this to the backward jump of the loop that it annotates, so that it is
+                # deleted together with that jump. If it stayed in the loop body, it would
+                # annotate the next outer loop once its own loop is gone.
+                backedge = find_loop_backedge(code, sv.cfg, i)
+                backedge == 0 || push!(loopinfos, (backedge, i, expr))
+                code[i] = nothing
             end
         end
     end
+    sort!(loopinfos; by = x::Tuple{Int,Int,Expr}->(x[1], x[2]))
 
     # Go through and add an unreachable node after every
     # Union{} call. Then reindex labels.
@@ -1701,10 +1721,20 @@ function convert_to_ircode!(ci::CodeInfo, sv::OptimizationState)
     nstmts = length(code)
     ssachangemap = labelchangemap = blockchangemap = nothing
     prevloc = 0
+    next_loopinfo = 1
+    inserts_before = sv.insert_coverage || !isempty(loopinfos)
     while idx <= length(code)
+        new_stmt = nothing
         if sv.insert_coverage && changed_lineinfo(ci.debuginfo, oldidx, prevloc)
+            new_stmt = Expr(:code_coverage_effect)
+            prevloc = oldidx
+        elseif next_loopinfo <= length(loopinfos) && loopinfos[next_loopinfo][1] == oldidx
+            new_stmt = loopinfos[next_loopinfo][3]
+            next_loopinfo += 1
+        end
+        if new_stmt !== nothing
             # insert a side-effect instruction before the current instruction in the same basic block
-            insert!(code, idx, Expr(:code_coverage_effect))
+            insert!(code, idx, new_stmt)
             splice!(codelocs, 3idx-2:3idx-3, (codelocs[3idx-2], codelocs[3idx-1], codelocs[3idx-0]))
             insert!(ssavaluetypes, idx, Nothing)
             insert!(stmtinfo, idx, NoCallInfo())
@@ -1724,7 +1754,7 @@ function convert_to_ircode!(ci::CodeInfo, sv::OptimizationState)
             end
             blockchangemap[block_for_inst(sv.cfg, oldidx)] += 1
             idx += 1
-            prevloc = oldidx
+            continue
         end
         if ssavaluetypes[idx] === Union{} && !(oldidx in sv.unreachable) && !isa(code[idx], PhiNode)
             # We should have converted any must-throw terminators to an equivalent w/o control-flow edges
@@ -1768,11 +1798,11 @@ function convert_to_ircode!(ci::CodeInfo, sv::OptimizationState)
                         ssachangemap = fill(0, nstmts)
                     end
                     if labelchangemap === nothing
-                        labelchangemap = sv.insert_coverage ? fill(0, nstmts) : ssachangemap
+                        labelchangemap = inserts_before ? fill(0, nstmts) : ssachangemap
                     end
                     if oldidx < length(ssachangemap)
                         ssachangemap[oldidx + 1] += 1
-                        sv.insert_coverage && (labelchangemap[oldidx + 1] += 1)
+                        inserts_before && (labelchangemap[oldidx + 1] += 1)
                     end
                     if blockchangemap === nothing
                         blockchangemap = fill(0, length(sv.cfg.blocks))
@@ -1798,7 +1828,7 @@ function convert_to_ircode!(ci::CodeInfo, sv::OptimizationState)
     for i = 1:length(code)
         code[i] = process_meta!(meta, code[i])
     end
-    strip_trailing_junk!(code, ssavaluetypes, ssaflags, di, sv.cfg, stmtinfo)
+    terminate_last_block!(code, ssavaluetypes, ssaflags, di, sv.cfg, stmtinfo)
     types = Any[]
     stmts = InstructionStream(code, types, stmtinfo, codelocs, ssaflags)
     # NOTE this `argtypes` contains types of slots yet: it will be modified to contain the

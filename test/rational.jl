@@ -436,12 +436,8 @@ end
     @test_throws ArgumentError parse(Rational{Int}, "-100   -10")
     @test_throws ArgumentError parse(Rational{Int}, "100 -10" )
     @test_throws ArgumentError parse(Rational{Int}, "100   -10")
-    try  # issue 44570
-       parse(Rational{BigInt}, "100 10")
-       @test_broken false
-    catch
-       @test_broken true
-    end
+    @test_throws ArgumentError parse(Rational{BigInt}, "100 10") # issue #44570
+    @test_throws ArgumentError parse(Rational{BigInt}, "1 0//3")
 
     # A few tests for other Integer types
     @test parse(Rational{Bool}, "true") == true // true
@@ -815,6 +811,45 @@ end
     @test 1 // (typemax(Int128) + BigInt(1)) - 2 == (1 + BigInt(2)*typemin(Int128)) // (BigInt(1) + typemax(Int128))
 end
 
+@testset "rem, mod and div if the common denominator overflows (#36423)" begin
+    m = typemax(Int)
+    @test rem(1//m, 2) === rem(1//m, 2//1) === mod(1//m, 2) === 1//m
+    @test rem(5//m, 1//2) === mod(5//m, 1//2) === 5//m
+    @test rem(m, 2//3) === mod(m, 2//3) === 1//3
+    @test div(1//m, 2) === div(1//m, 2//1) === fld(1//m, 2) === cld(-1//m, 2) === 0
+    @test cld(1//m, 2) === -fld(-1//m, 2) === 1
+    @test divrem(1//m, 2) === (0, 1//m)
+    @test_throws OverflowError mod(-1//m, 2)
+    @test_throws OverflowError div(m, 1//2)
+
+    # with different types, the type of the result does not depend on overflow
+    @test (@inferred rem(-1//m, typemax(UInt))) === -1//m
+    @test (@inferred mod(1//m, typemax(UInt))) === UInt(1)//UInt(m)
+    @test (@inferred rem(1//m, Int8(2)//Int8(1))) === 1//m
+    @test (@inferred div(Int8(1)//Int8(3), m)) === 0
+    @test (@inferred div(m, Int8(3)//Int8(2), RoundNearest)) === round(Int, 2big(m)//3)
+
+    # the result is exact if it is representable, and an error otherwise
+    fits(T, x::Integer) = typemin(T) <= x <= typemax(T)
+    fits(T, x::Rational) = fits(T, numerator(x)) && fits(T, denominator(x))
+    for T in (Int8, UInt8, Int, Int128)
+        ints = T[typemin(T), 2, 5, typemax(T)]
+        T <: Signed && push!(ints, -5)
+        rationals = [n//d for n in ints for d in T[1, 3, typemax(T) - 1]]
+        for (xs, ys) in ((rationals, ints), (ints, rationals), (rationals, rationals)),
+            x in xs, y in ys, f in (rem, mod, div, fld, cld)
+
+            iszero(y) && continue
+            exact = f(big(x), big(y))
+            if fits(T, exact)
+                @test f(x, y) === (exact isa Rational ? Rational{T} : T)(exact)
+            else
+                @test_throws OverflowError f(x, y)
+            end
+        end
+    end
+end
+
 @testset "Promotions on binary operations with Rationals (#36277)" begin
     inttypes = (Base.BitInteger_types..., BigInt)
     for T in inttypes, S in inttypes
@@ -923,6 +958,12 @@ end
     @test rationalize(Int8, 0.995) == 126//127
     @test rationalize(Int8, -1.1531944694388938) == -128//111
     @test rationalize(Int16, 3e-5) == 1//32767
+
+    # types without `typemax`: `inv(x)` is infinite, or (for `1e-10pi`) `Int` overflows
+    @testset for T in (BigInt, Integer), x in (1e-310, 1f-39, Float16(1.305e-5), 1e-10pi)
+        @test 0 ≤ rationalize(T, x) ≤ 2x
+        @test -2x ≤ rationalize(T, -x; tol=0) ≤ 0
+    end
 end
 
 @testset "Irrational vs Rational{BigInt} comparison (#60769)" begin
@@ -962,4 +1003,41 @@ end
         @test_throws MethodError(rationalize, (Union{}, x)) rationalize(Union{}, x; tol = 0.1)
         @test which(rationalize, (Type{Union{}}, typeof(x))).sig == Tuple{typeof(rationalize), Type{Union{}}, Vararg}
     end
+end
+
+@testset "abstract component type with floating-point numbers (#58923)" begin
+    for T in (Integer, Signed, Union{Int,BigInt})
+        q = Rational{T}(4//3)
+        @test q isa Rational{T}
+        @test q * 5.2 === 5.2 * q === 4/3 * 5.2
+        @test q + 5.2 === 5.2 + q === 4/3 + 5.2
+        @test q - 5.2 === -(5.2 - q) === 4/3 - 5.2
+        @test q / 5.2 === 4/3 / 5.2
+        @test 5.2 / q === 5.2 / (4/3)
+        @test q ^ 2.0 === (4/3)^2.0
+        @test q * pi === 4/3 * pi
+        @test q ≈ 4/3
+        @test max(q, 5.2) === 5.2
+        @test muladd(q, 5.2, 1.0) === muladd(4/3, 5.2, 1.0)
+        @test [q, q] .* 5.2 == [4/3 * 5.2, 4/3 * 5.2]
+        @test sum([q, 5.2]) === 4/3 + 5.2
+        @test Complex(q, q) * (1.0 + 2.0im) === Complex(4/3, 4/3) * (1.0 + 2.0im)
+        @test Complex(q, q) ^ (1.5 + 1.0im) === Complex(4/3, 4/3) ^ (1.5 + 1.0im)
+        @test Complex(q, q) ^ 2.0 === Complex(4/3, 4/3) ^ 2.0
+        for S in (Float16, Float32, Float64, AbstractFloat)
+            @test promote_type(Rational{T}, S) === AbstractFloat
+            @test q * S(5) ≈ 20/3
+        end
+        # the precision of the components counts, as for concrete component types
+        @test promote_type(Rational{T}, BigFloat) === BigFloat
+        @test q * big(5.2) == (4//3) * big(5.2)
+    end
+    q = Rational{Integer}(big(4)//3)
+    @test (q * 5.2)::BigFloat == (big(4)//3) * 5.2
+    @test log(q, 1.0 + 2.0im)::Complex{BigFloat} ≈ log(4/3, 1.0 + 2.0im)
+    @test promote_type(Rational{Int}, AbstractFloat) === AbstractFloat
+    # concrete types are unaffected
+    @test promote_type(Rational{Int}, Float32) === Float32
+    @test promote_type(Rational{BigInt}, Float32) === BigFloat
+    @test @inferred(promote(4//3, 5.2)) === (4/3, 5.2)
 end

@@ -282,7 +282,13 @@ lock(s::LibuvStream) = lock(s.lock)
 unlock(s::LibuvStream) = unlock(s.lock)
 
 setup_stdio(stream::Union{LibuvStream, LibuvServer}, ::Bool) = (stream, false)
-rawhandle(stream::Union{LibuvStream, LibuvServer}) = stream.handle
+function rawhandle(stream::Union{LibuvStream, LibuvServer})
+    handle = stream.handle
+    # `_spawn_primitive` treats a null handle as `devnull`. Precompilation and serialization make
+    # the handle of a stream null, which must not discard the data silently.
+    handle === C_NULL && throw(ArgumentError("stream not initialized"))
+    return handle
+end
 unsafe_convert(::Type{Ptr{Cvoid}}, s::Union{LibuvStream, LibuvServer}) = s.handle
 
 function init_stdio(handle::Ptr{Cvoid})
@@ -401,6 +407,13 @@ function check_open(x::Union{LibuvStream, LibuvServer})
     end
 end
 
+# Serialization and precompilation turn `handle` into a null pointer, but keep `status`.
+# Code that tests only `status` has to call this before it passes the handle to libuv.
+function check_handle(x::Union{LibuvStream, LibuvServer})
+    x.handle === C_NULL && throw(ArgumentError("stream not initialized"))
+    nothing
+end
+
 function wait_readnb(x::LibuvStream, nb::Int, tok::MaybeToken=default_cancel_token())
     # fast path before iolock acquire
     bytesavailable(x.buffer) >= nb && return
@@ -436,9 +449,10 @@ function wait_readnb(x::LibuvStream, nb::Int, tok::MaybeToken=default_cancel_tok
             locked = true
         end
     finally
-        # the teardown reads the waiter queue and the throttle under the
-        # cond lock: reacquire when a wait-throw released this frame's
-        # level (a spin lock; stop_reading takes the iolock itself)
+        # `uv_readcb` locks `cond` while the event loop holds the iolock, so take the iolock
+        # first here, too (`stop_reading` needs it). If `wait` threw, this task holds neither
+        # lock here; otherwise it holds both, and the iolock is recursive.
+        iolock_begin()
         locked || lock(x.cond)
         if isempty(x.cond)
             stop_reading(x) # stop reading iff there are currently no other read clients of the stream
@@ -450,6 +464,7 @@ function wait_readnb(x::LibuvStream, nb::Int, tok::MaybeToken=default_cancel_tok
         end
         unpreserve_handle(x)
         unlock(x.cond)
+        iolock_end()
     end
     iolock_end()
     nothing
@@ -559,6 +574,28 @@ function _iolocked_checkcancel(src::Union{Nothing, CancellationTokenSource})
     return nothing
 end
 
+# Where task switches are not allowed (see `check_switch_allowed`), throw instead of waiting for
+# the issued uv request `req`, and leave it to its callback like after an interrupted wait.
+# `others` are the earlier requests of a split write. Must run before the wait is armed. Releases
+# the caller's iolock if it throws.
+function _check_uvreq_wait_allowed(req::Ptr{Cvoid}, others::Union{Nothing, Vector{Ptr{Cvoid}}},
+                                   trycancel::Bool, @nospecialize(owner))
+    try
+        check_switch_allowed()
+    catch
+        while true
+            trycancel && ccall(:uv_cancel, Cint, (Ptr{Cvoid},), req) # ignore any errors
+            uv_req_set_data(req, UV_REQ_DETACHED)
+            _root_detached_uvreq!(req, owner)
+            (others === nothing || isempty(others)) && break
+            req = pop!(others) # tail-first, see _end_split_uvreq_wait!
+        end
+        iolock_end()
+        rethrow()
+    end
+    return nothing
+end
+
 # Arm the wait for the issued uv request `req`: pick the wait entry (with a
 # cancellation-source slot when governed by `src`), arm it, record `witness`
 # (the waitee identity - the handle, or the request itself when there is
@@ -663,6 +700,7 @@ end
 # released.
 function _wait_uvreq(src::Union{Nothing, CancellationTokenSource}, @nospecialize(witness),
                      req::Ptr{Cvoid}, trycancel::Bool, @nospecialize(owner))
+    _check_uvreq_wait_allowed(req, nothing, trycancel, owner)
     ct = current_task()
     uvw = UvReqWait(req, witness, owner, trycancel)
     if src === nothing
@@ -732,6 +770,14 @@ end
 
 function closewrite(s::LibuvStream; cancel::CancelTokenArg=DEFAULT_CANCEL)
     iolock_begin()
+    while iswritable(s)
+        buf = s.sendbuf
+        (buf === nothing || bytesavailable(buf) == 0) && break
+        # flush waits for the write, so it must be called without the iolock
+        iolock_end()
+        flush(s; cancel)
+        iolock_begin()
+    end
     if !iswritable(s)
         iolock_end()
         return
@@ -740,6 +786,21 @@ function closewrite(s::LibuvStream; cancel::CancelTokenArg=DEFAULT_CANCEL)
     src = cancel_source(tok)
     # entry check: throw before issuing the shutdown request
     _iolocked_checkcancel(src)
+    if !Sys.iswindows() && ccall(:uv_is_readable, Cint, (Ptr{Cvoid},), s.handle) != 0
+        # Only a socket can be half-closed, but a FIFO, a terminal, or any pipe on some
+        # systems (e.g. FreeBSD) can be duplex too. Reject those before calling libuv,
+        # which marks the stream as not writable before it finds out.
+        st = try
+            stat(_fd(s))
+        catch
+            iolock_end()
+            rethrow()
+        end
+        if !issocket(st)
+            iolock_end()
+            uv_error("shutdown", UV_ENOTSOCK)
+        end
+    end
     req = Libc.malloc(_sizeof_uv_shutdown)
     uv_req_set_data(req, C_NULL) # in case we get interrupted before arriving at the wait call
     err = ccall(:uv_shutdown, Int32, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}),
@@ -797,8 +858,37 @@ function wait_close(x::Union{LibuvStream, LibuvServer}, tok::MaybeToken=nothing)
 end
 
 function close(stream::Union{LibuvStream, LibuvServer})
+    try
+        hasfield(typeof(stream), :sendbuf) && flush_sendbuf_for_close(stream)
+    finally
+        close_handle(stream)
+    end
+    nothing
+end
+
+# `jl_close_uv` lets the writes in libuv's queue finish, but it does not know about the send
+# buffer (see `buffer_writes`), so `close` flushes that first. `close` is used for cleanup:
+# if the data cannot be written, it closes the stream anyway and does not throw. The peer may
+# never read the data, so a cancellation of the current scope ends the wait. The request is
+# then delivered at the caller's next cancellation point.
+function flush_sendbuf_for_close(s::LibuvStream)
+    iolock_begin()
+    buf = s.sendbuf
+    pending = buf !== nothing && bytesavailable(buf) > 0 && s.status != StatusInit
+    iolock_end()
+    pending || return nothing
+    try
+        flush(s)
+    catch ex
+        ex isa Union{IOError, CancellationRequest} || rethrow()
+    end
+    return nothing
+end
+
+function close_handle(stream::Union{LibuvStream, LibuvServer})
     iolock_begin()
     if stream.status == StatusInit
+        check_handle(stream)
         ccall(:jl_forceclose_uv, Cvoid, (Ptr{Cvoid},), stream.handle)
         stream.status = StatusClosing
     elseif isopen(stream)
@@ -1057,6 +1147,7 @@ end
     Pipe()
 
 Construct an uninitialized Pipe object, especially for IO communication between multiple processes.
+What one process or task writes to a pipe can be read by another one, in the same order.
 
 The appropriate end of the pipe will be automatically initialized if the object is used in
 process spawning. This can be useful to easily obtain references in process pipelines, e.g.:
@@ -1114,6 +1205,7 @@ function open_pipe!(p::PipeEndpoint, handle::OS_HANDLE)
     if p.status != StatusInit
         error("pipe is already in use or has been closed")
     end
+    check_handle(p)
     err = ccall(:uv_pipe_open, Int32, (Ptr{Cvoid}, OS_HANDLE), p.handle, handle)
     uv_error("pipe_open", err)
     p.status = StatusOpen
@@ -1217,18 +1309,47 @@ else
     end
 end
 
+# A large read lets libuv write into the array of its caller: while it waits, `s.buffer` is a
+# temporary buffer around that array. Other tasks must not mark that buffer or take data out of
+# it. They get the buffer of `s` from this function, with the iolock held, and again after each
+# time that they have released the lock. If the buffer is temporary, this moves the data to an
+# ordinary one, and the large read then goes on with that, in the same way as a small read.
+function shared_buffer!(s::LibuvStream)
+    if s.buffer.seekable # only a temporary buffer is
+        buf = PipeBuffer()
+        # shielded, since e.g. `mark` must also work if the token of this task has been cancelled
+        write(buf, view(s.buffer.data, s.buffer.ptr:s.buffer.size); cancel=nothing)
+        s.buffer = buf
+    end
+    return s.buffer
+end
+
+# At the end of a large read, put `sbuf` back in place of the temporary buffer `newbuf`. Return
+# `false` if `shared_buffer!` has replaced `newbuf` before: then `s.buffer` has the data.
+function restore_buffer!(s::LibuvStream, newbuf::IOBuffer, sbuf::IOBuffer)
+    iolock_begin() # the caller has lost the lock if its wait threw an error
+    direct = s.buffer === newbuf
+    direct && (s.buffer = sbuf)
+    iolock_end()
+    return direct
+end
+
 # bulk read / write
+
+# Take all bytes that are available in the `buffer` of a stream. This gives away the memory of
+# the buffer to avoid a copy, unless there is a mark, since `reset` needs the bytes again.
+take_available!(buffer::IOBuffer) = ismarked(buffer) ? read(buffer) : take!(buffer)
 
 readbytes!(s::LibuvStream, a::Vector{UInt8}, nb = length(a)) = readbytes!(s, a, Int(nb))
 function readbytes!(s::LibuvStream, a::Vector{UInt8}, nb::Int; cancel::CancelTokenArg=DEFAULT_CANCEL)
     tok = resolve_cancel_token(precheck_cancel_arg(cancel))
     iolock_begin()
-    sbuf = s.buffer
+    sbuf = shared_buffer!(s)
     @assert sbuf.seekable == false "buffer should not be seekable"
     @assert sbuf.maxsize >= nb "insufficient buffer size"
 
-    function wait_locked(s, buf, nb, tok)
-        while bytesavailable(buf) < nb
+    function wait_locked(s, nb, tok)
+        while bytesavailable(s.buffer) < nb
             s.readerror === nothing || throw(s.readerror)
             isopen(s) || break
             s.status != StatusEOF || break
@@ -1238,33 +1359,59 @@ function readbytes!(s::LibuvStream, a::Vector{UInt8}, nb::Int; cancel::CancelTok
         end
     end
 
-    if nb <= SZ_UNBUFFERED_IO # Under this limit we are OK with copying the array from the stream's buffer
-        wait_locked(s, sbuf, nb, tok)
+    # Under this limit we are OK with copying the array from the stream's buffer.
+    # With a mark we have to, since `reset` needs the bytes to be in there.
+    if nb <= SZ_UNBUFFERED_IO || ismarked(sbuf)
+        wait_locked(s, nb, tok)
+        sbuf = shared_buffer!(s)
     end
     if bytesavailable(sbuf) >= nb
         nread = readbytes!(sbuf, a, nb)
     else
         initsize = length(a)
         newbuf = _truncated_pipebuffer(a; maxsize=nb)
-        nread = try
-            s.buffer = newbuf
-            write(newbuf, sbuf)
-            wait_locked(s, newbuf, nb, tok)
-            bytesavailable(newbuf)
-        finally
-            s.buffer = sbuf
+        newbuf.seekable = true # tells `shared_buffer!` that it is temporary
+        ptr = sbuf.ptr
+        write(newbuf, sbuf)
+        s.buffer = newbuf
+        try
+            wait_locked(s, nb, tok)
+        catch
+            unread_buffer!(s, newbuf, sbuf, ptr)
+            rethrow()
         end
-        _take!(a, _unsafe_take!(newbuf))
-        length(a) >= initsize || resize!(a, initsize)
+        if restore_buffer!(s, newbuf, sbuf)
+            nread = bytesavailable(newbuf)
+            _take!(a, _unsafe_take!(newbuf))
+            length(a) >= initsize || resize!(a, initsize)
+        else
+            nread = readbytes!(shared_buffer!(s), a, nb)
+        end
     end
     iolock_end()
     return nread
 end
 
+# A large read of `s` failed while it had the temporary buffer `newbuf` in the place of `sbuf`.
+# Leave all data in the stream, as a small read does: undo the move of the first bytes, which
+# began at `ptr` in `sbuf`, and add everything that is in `newbuf`. If `shared_buffer!` has
+# replaced `newbuf`, the data are in the stream already.
+function unread_buffer!(s::LibuvStream, newbuf::IOBuffer, sbuf::IOBuffer, ptr::Int)
+    iolock_begin() # the caller has lost the lock if its wait threw an error
+    if restore_buffer!(s, newbuf, sbuf)
+        sbuf.ptr = ptr
+        sbuf.size = ptr - 1
+        # shielded, since the reason can be that the token of this task has been cancelled
+        write(sbuf, view(newbuf.data, newbuf.ptr:newbuf.size); cancel=nothing)
+    end
+    iolock_end()
+    nothing
+end
+
 function read(stream::LibuvStream; cancel::CancelTokenArg=DEFAULT_CANCEL)
     wait_readnb(stream, typemax(Int), resolve_cancel_token(precheck_cancel_arg(cancel)))
     iolock_begin()
-    bytes = take!(stream.buffer)
+    bytes = take_available!(shared_buffer!(stream))
     iolock_end()
     return bytes
 end
@@ -1272,12 +1419,12 @@ end
 function unsafe_read(s::LibuvStream, p::Ptr{UInt8}, nb::UInt; cancel::CancelTokenArg=DEFAULT_CANCEL)
     tok = resolve_cancel_token(precheck_cancel_arg(cancel))
     iolock_begin()
-    sbuf = s.buffer
+    sbuf = shared_buffer!(s)
     @assert sbuf.seekable == false "buffer should not be seekable"
     @assert sbuf.maxsize >= nb "insufficient buffer size"
 
-    function wait_locked(s, buf, nb, tok)
-        while bytesavailable(buf) < nb
+    function wait_locked(s, nb, tok)
+        while bytesavailable(s.buffer) < nb
             s.readerror === nothing || throw(s.readerror)
             isopen(s) || throw(EOFError())
             s.status != StatusEOF || throw(EOFError())
@@ -1287,20 +1434,27 @@ function unsafe_read(s::LibuvStream, p::Ptr{UInt8}, nb::UInt; cancel::CancelToke
         end
     end
 
-    if nb <= SZ_UNBUFFERED_IO # Under this limit we are OK with copying the array from the stream's buffer
-        wait_locked(s, sbuf, Int(nb), tok)
+    # Under this limit we are OK with copying the array from the stream's buffer.
+    # With a mark we have to, since `reset` needs the bytes to be in there.
+    if nb <= SZ_UNBUFFERED_IO || ismarked(sbuf)
+        wait_locked(s, Int(nb), tok)
+        sbuf = shared_buffer!(s)
     end
     if bytesavailable(sbuf) >= nb
         unsafe_read(sbuf, p, nb)
     else
         newbuf = _truncated_pipebuffer(unsafe_wrap(Array, p, nb); maxsize=Int(nb))
+        newbuf.seekable = true # tells `shared_buffer!` that it is temporary
+        ptr = sbuf.ptr
+        write(newbuf, sbuf)
+        s.buffer = newbuf
         try
-            s.buffer = newbuf
-            write(newbuf, sbuf)
-            wait_locked(s, newbuf, Int(nb), tok)
-        finally
-            s.buffer = sbuf
+            wait_locked(s, Int(nb), tok)
+        catch
+            unread_buffer!(s, newbuf, sbuf, ptr)
+            rethrow()
         end
+        restore_buffer!(s, newbuf, sbuf) || unsafe_read(shared_buffer!(s), p, nb)
     end
     iolock_end()
     nothing
@@ -1309,12 +1463,13 @@ end
 function read(this::LibuvStream, ::Type{UInt8}; cancel::CancelTokenArg=DEFAULT_CANCEL)
     cancel = precheck_cancel_arg(cancel)
     iolock_begin()
-    sbuf = this.buffer
+    sbuf = shared_buffer!(this)
     @assert sbuf.seekable == false "buffer should not be seekable"
     while bytesavailable(sbuf) < 1
         iolock_end()
         eof(this; cancel) && throw(EOFError())
         iolock_begin()
+        sbuf = shared_buffer!(this)
     end
     c = read(sbuf, UInt8)
     iolock_end()
@@ -1324,9 +1479,9 @@ end
 function readavailable(this::LibuvStream; cancel::CancelTokenArg=DEFAULT_CANCEL)
     wait_readnb(this, 1, resolve_cancel_token(precheck_cancel_arg(cancel))) # unlike the other `read` family of functions, this one doesn't guarantee error reporting
     iolock_begin()
-    buf = this.buffer
+    buf = shared_buffer!(this)
     @assert buf.seekable == false "buffer should not be seekable"
-    bytes = take!(buf)
+    bytes = take_available!(buf)
     iolock_end()
     return bytes
 end
@@ -1334,7 +1489,7 @@ end
 function copyuntil(out::IO, x::LibuvStream, c::UInt8; keep::Bool=false, cancel::CancelTokenArg=DEFAULT_CANCEL)
     tok = resolve_cancel_token(precheck_cancel_arg(cancel))
     iolock_begin()
-    buf = x.buffer
+    buf = shared_buffer!(x)
     @assert buf.seekable == false "buffer should not be seekable"
     if !occursin(c, buf) # fast path checks first
         x.readerror === nothing || throw(x.readerror)
@@ -1358,21 +1513,36 @@ function copyuntil(out::IO, x::LibuvStream, c::UInt8; keep::Bool=false, cancel::
                     lock(x.cond)
                     locked = true
                 end
+                buf = shared_buffer!(x)
             finally
-                # see wait_readnb's teardown note
+                # in the same order as in `wait_readnb`
+                iolock_begin()
                 locked || lock(x.cond)
                 if isempty(x.cond)
                     stop_reading(x) # stop reading iff there are currently no other read clients of the stream
                 end
                 unlock(x.cond)
+                iolock_end()
                 unpreserve_handle(x)
             end
         end
     end
-    # thread the resolved token (or explicit shield): the in-memory copy's
-    # write to `out` is itself token-gated
-    copyuntil(out, buf, c; keep, cancel=tok)
-    iolock_end()
+    if out isa GenericIOBuffer
+        # a write to memory doesn't wait, so it can run with the iolock held.
+        # thread the resolved token (or explicit shield): the in-memory copy's
+        # write to `out` is itself token-gated
+        copyuntil(out, buf, c; keep, cancel=tok)
+        iolock_end()
+    else
+        # `write` can wait for the event loop, which no thread can run while a
+        # suspended task holds the iolock: take the line out, unlock, then write
+        checkcancel(tok) # before the line is taken out, so that it stays in the stream
+        data = view(buf.data, buf.ptr:buf.size)
+        line = read!(buf, StringVector(something(findfirst(==(c), data), length(data))); cancel=nothing)
+        iolock_end()
+        keep || isempty(line) || last(line) != c || pop!(line)
+        write(out, line; cancel=tok)
+    end
     return out
 end
 
@@ -1404,6 +1574,7 @@ function _uv_write_wait(s::LibuvStream, p::Ptr{UInt8}, n::UInt,
         iolock_end()
         rethrow()
     end
+    _check_uvreq_wait_allowed(uvw, others, true, owner)
     w = _begin_uvreq_wait!(src, s, uvw)
     if others !== nothing
         # A split write: point every chunk request at the wait entry and
@@ -1452,7 +1623,7 @@ function _uv_write_wait(s::LibuvStream, p::Ptr{UInt8}, n::UInt,
         # callback for a single-request write, the pending count reaching
         # zero for a split one (whose wake also carries the first real
         # error of any chunk)
-        nwritten = wait()::Csize_t
+        nwritten = wait_claimed(w)::Csize_t
         sigatomic_begin()
     catch err
         # (catch restored the sigatomic level from the try entry)
@@ -1551,7 +1722,7 @@ function _uv_write_cancelled_finish(s::LibuvStream, w::WaitEntry, uvw::Ptr{Cvoid
             if !(wait_recheck(sw, w) && disarm!(ct, w))
                 iolock_end()
                 try
-                    nwritten = wait()::Csize_t
+                    nwritten = wait_claimed(w)::Csize_t
                     awaited = true
                 catch
                     # escalated (or interrupted) during the teardown wait:
@@ -1843,11 +2014,15 @@ function flush(s::LibuvStream; cancel::CancelTokenArg=DEFAULT_CANCEL)
             return
         end
     end
+    iolock_end()
     # zero write from a random pointer to flush current queue, ignoring any
     # errors from it: previously queued writes have already reported their
     # errors to their writers, and the peer closing the stream after a
     # completed exchange must not make flush throw
     try
+        # The write releases the iolock, so take it inside of the `try`:
+        # leaving the `try` restores the sigatomic level from its entry
+        iolock_begin()
         _uv_write_owned(s, Ptr{UInt8}(Base.eventloop()), UInt(0), cancel, nothing, false)
     catch ex
         ex isa IOError || rethrow()
@@ -1968,11 +2143,20 @@ for (f, writable, unix_fd) in
     @eval const ($f) = RedirectStdStream($unix_fd, $writable)
 end
 function _redirect_io_libc(stream, unix_fd::Int)
+    # C may still hold output that was printed for the old destination
+    unix_fd == 0 || Libc.flush_cstdio()
     posix_fd = _fd(stream)
     @static if Sys.iswindows()
         if 0 <= unix_fd <= 2
             ccall(:SetStdHandle, stdcall, Int32, (Int32, OS_HANDLE),
                 -10 - unix_fd, Libc._get_osfhandle(posix_fd))
+        end
+    else
+        if stream isa LibuvStream && posix_fd != INVALID_OS_HANDLE
+            # C cannot use the non-blocking descriptor of the stream. If the stream is one that
+            # we started with, go back to the descriptor that we got.
+            inherited_fd = ccall(:jl_uv_inherited_fd, Cint, (Ptr{Cvoid},), stream.handle)
+            inherited_fd == -1 || (posix_fd = RawFD(inherited_fd))
         end
     end
     GC.@preserve stream dup(posix_fd, RawFD(unix_fd))
@@ -2029,43 +2213,86 @@ iterate(p::Pipe, i::Int) = i == 1 ? (p.in, 2) : nothing
 getindex(p::Pipe, key::Int) = key == 1 ? p.out : key == 2 ? p.in : throw(KeyError(key))
 
 """
-    redirect_stdout([stream]) -> stream
+    redirect_stdout(stream) -> stream
+    redirect_stdout() -> Pipe
 
-Create a pipe to which all C and Julia level [`stdout`](@ref) output
-will be redirected. Return a stream representing the pipe ends.
-Data written to [`stdout`](@ref) may now be read from the `rd` end of
-the pipe.
+Redirect the standard output of the whole process: what is written to [`stdout`](@ref),
+including by C libraries and by programs started with [`run`](@ref) afterwards, goes to
+`stream`. This lasts until `redirect_stdout` is called again, for example with the original
+`stdout`.
 
-!!! note
-    `stream` must be a compatible objects, such as an `IOStream`, `TTY`,
-    [`Pipe`](@ref), socket, or `devnull`.
+To redirect only while a function runs, use `redirect_stdout(f, stream)` or
+[`redirect_stdio`](@ref), which also accepts the name of a file.
 
-See also [`redirect_stdio`](@ref).
+The `stream` can be a file that was opened for writing with [`open`](@ref),
+[`devnull`](@ref) to discard the output, a terminal (`Base.TTY`, the usual type of `stdout`
+in an interactive session), a [`Pipe`](@ref), or a network socket. It cannot be an
+[`IOBuffer`](@ref), which exists only inside Julia and is unknown to the operating system.
+
+Without an argument, create a [`Pipe`](@ref), redirect to it, and return it. What is written
+to `stdout` can then be read from this pipe. A pipe holds only a limited amount of data, and
+[`print`](@ref) waits while it is full, so read from the pipe in another task.
+
+See also [Redirecting the standard streams](@ref man-redirect-standard-streams) in the manual.
+
+# Examples
+Write to a file:
+```julia-repl
+julia> original = stdout;
+
+julia> file = open("output.txt", "w");
+
+julia> redirect_stdout(file);
+
+julia> println("Hello, file!")
+
+julia> redirect_stdout(original);
+
+julia> close(file)
+
+julia> read("output.txt", String)
+"Hello, file!\\n"
+```
+
+Get the output as a string:
+```julia-repl
+julia> original = stdout;
+
+julia> pipe = redirect_stdout();
+
+julia> reader = Threads.@spawn read(pipe, String);
+
+julia> println("Hello, pipe!")
+
+julia> redirect_stdout(original);
+
+julia> closewrite(pipe) # no more output, so that `read` returns
+
+julia> fetch(reader)
+"Hello, pipe!\\n"
+```
 """
 redirect_stdout
 
 """
-    redirect_stderr([stream]) -> stream
+    redirect_stderr(stream) -> stream
+    redirect_stderr() -> Pipe
 
-Like [`redirect_stdout`](@ref), but for [`stderr`](@ref).
-
-!!! note
-    `stream` must be a compatible objects, such as an `IOStream`, `TTY`,
-    [`Pipe`](@ref), socket, or `devnull`.
+Like [`redirect_stdout`](@ref), but for [`stderr`](@ref), the stream for error messages,
+warnings and log messages.
 
 See also [`redirect_stdio`](@ref).
 """
 redirect_stderr
 
 """
-    redirect_stdin([stream]) -> stream
+    redirect_stdin(stream) -> stream
+    redirect_stdin() -> Pipe
 
-Like [`redirect_stdout`](@ref), but for [`stdin`](@ref).
-Note that the direction of the stream is reversed.
-
-!!! note
-    `stream` must be a compatible objects, such as an `IOStream`, `TTY`,
-    [`Pipe`](@ref), socket, or `devnull`.
+Like [`redirect_stdout`](@ref), but for [`stdin`](@ref), and in the other direction: what
+is read from `stdin` afterwards comes from `stream`, which must be open for reading. With
+[`devnull`](@ref), `stdin` is empty. Without an argument, what is written to the returned
+[`Pipe`](@ref) can be read from `stdin`.
 
 See also [`redirect_stdio`](@ref).
 """
@@ -2202,39 +2429,59 @@ end
 """
     redirect_stdout(f::Function, stream)
 
-Run the function `f` while redirecting [`stdout`](@ref) to `stream`.
-Upon completion, [`stdout`](@ref) is restored to its prior setting.
+Run the function `f` while redirecting [`stdout`](@ref) to `stream`, and return its result.
+Upon completion, [`stdout`](@ref) is restored to its prior setting. The `stream` stays open.
+
+# Examples
+```jldoctest
+julia> open("output.txt", "w") do file
+           redirect_stdout(file) do
+               println("Hello, file!")
+           end
+       end
+
+julia> read("output.txt", String)
+"Hello, file!\\n"
+
+julia> rm("output.txt")
+
+julia> redirect_stdout(devnull) do
+           println("Nobody will see this.")
+           1 + 1
+       end
+2
+```
 """
 redirect_stdout(f::Function, stream)
 
 """
     redirect_stderr(f::Function, stream)
 
-Run the function `f` while redirecting [`stderr`](@ref) to `stream`.
-Upon completion, [`stderr`](@ref) is restored to its prior setting.
+Run the function `f` while redirecting [`stderr`](@ref) to `stream`, and return its result.
+Upon completion, [`stderr`](@ref) is restored to its prior setting. The `stream` stays open.
 """
 redirect_stderr(f::Function, stream)
 
 """
     redirect_stdin(f::Function, stream)
 
-Run the function `f` while redirecting [`stdin`](@ref) to `stream`.
-Upon completion, [`stdin`](@ref) is restored to its prior setting.
+Run the function `f` while redirecting [`stdin`](@ref) to `stream`, and return its result.
+Upon completion, [`stdin`](@ref) is restored to its prior setting. The `stream` stays open.
 """
 redirect_stdin(f::Function, stream)
 
-mark(x::LibuvStream)     = mark(x.buffer)
+function mark(x::LibuvStream)
+    iolock_begin()
+    pos = mark(shared_buffer!(x))
+    iolock_end()
+    return pos
+end
 unmark(x::LibuvStream)   = unmark(x.buffer)
 reset(x::LibuvStream)    = reset(x.buffer)
 ismarked(x::LibuvStream) = ismarked(x.buffer)
 
-function peek(s::LibuvStream, ::Type{T}) where T
-    mark(s)
-    try read(s, T)
-    finally
-        reset(s)
-    end
-end
+marked_position(x::LibuvStream)  = marked_position(x.buffer)
+seek_marked(x::LibuvStream, pos) = seek_marked(x.buffer, pos)
 
 # BufferStream's are non-OS streams, backed by a regular IOBuffer
 mutable struct BufferStream <: LibuvStream
@@ -2312,7 +2559,7 @@ function readavailable(this::BufferStream; cancel::CancelTokenArg=DEFAULT_CANCEL
         wait_readnb(this, 1, tok)
         buf = this.buffer
         @assert buf.seekable == false "buffer should not be seekable"
-        take!(buf)
+        take_available!(buf)
     end
     return bytes
 end
@@ -2321,7 +2568,7 @@ function read(stream::BufferStream; cancel::CancelTokenArg=DEFAULT_CANCEL)
     tok = resolve_cancel_token(precheck_cancel_arg(cancel))
     bytes = lock(stream.cond) do
         wait_close(stream, tok)
-        take!(stream.buffer)
+        take_available!(stream.buffer)
     end
     return bytes
 end

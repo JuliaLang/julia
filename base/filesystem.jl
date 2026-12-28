@@ -185,9 +185,9 @@ function open(path::AbstractString, flags::Integer, mode::Integer=0)
     req = Libc.malloc(_sizeof_uv_fs)
     local handle
     try
-        ret = ccall(:uv_fs_open, Int32,
-                    (Ptr{Cvoid}, Ptr{Cvoid}, Cstring, Int32, Int32, Ptr{Cvoid}),
-                    C_NULL, req, path, flags, mode, C_NULL)
+        # GC-safe, since this may block for long (see `Base.open`)
+        ret = @ccall gc_safe=true uv_fs_open(C_NULL::Ptr{Cvoid}, req::Ptr{Cvoid}, path::Cstring,
+                                             flags::Int32, mode::Int32, C_NULL::Ptr{Cvoid})::Int32
         handle = ccall(:uv_fs_get_result, Cssize_t, (Ptr{Cvoid},), req)
         uv_fs_req_cleanup(req)
         ret < 0 && uv_error("open($(repr(path)), $flags, $mode)", ret)
@@ -198,6 +198,36 @@ function open(path::AbstractString, flags::Integer, mode::Integer=0)
 end
 
 isopen(f::File) = f.open
+
+# Return whether `f` can be read, and whether it can be written. This asks the operating system,
+# since a `File` can also wrap a handle that was not opened by `Filesystem.open`.
+# An invalid handle allows neither.
+function access_mode(f::File)
+    isopen(f) || return (false, false)
+    @static if Sys.iswindows()
+        ObjectBasicInformation = 0
+        FILE_READ_DATA = 0x1
+        FILE_WRITE_DATA = 0x2
+        FILE_APPEND_DATA = 0x4 # replaces FILE_WRITE_DATA for JL_O_APPEND
+        info = zeros(UInt32, 14) # PUBLIC_OBJECT_BASIC_INFORMATION, stays 0 on error
+        ccall((:NtQueryObject, "ntdll"), stdcall, Int32,
+              (OS_HANDLE, Int32, Ptr{UInt32}, UInt32, Ptr{UInt32}),
+              f.handle, ObjectBasicInformation, info, sizeof(info), C_NULL)
+        access = info[2] # GrantedAccess
+        return (access & FILE_READ_DATA != 0,
+                access & (FILE_WRITE_DATA | FILE_APPEND_DATA) != 0)
+    else
+        F_GETFL = 3
+        O_ACCMODE = 3
+        # an error, -1, gives 3 here, which is none of the modes below
+        mode = ccall(:fcntl, Cint, (OS_HANDLE, Cint, Cint...), f.handle, F_GETFL) & O_ACCMODE
+        return (mode == JL_O_RDONLY || mode == JL_O_RDWR,
+                mode == JL_O_WRONLY || mode == JL_O_RDWR)
+    end
+end
+
+isreadable(f::File) = access_mode(f)[1]
+iswritable(f::File) = access_mode(f)[2]
 
 function check_open(f::File)
     if !isopen(f)
@@ -310,23 +340,34 @@ function sendfile(dst::File, src::File, src_offset::Int64, bytes::Int)
     check_open(dst)
     check_open(src)
     while true
-        nsent = min(typemax(Cssize_t), bytes) # biggest allowed chunk
-        result = ccall(:jl_fs_sendfile, Int32, (OS_HANDLE, OS_HANDLE, Int64, Csize_t),
-                       src.handle, dst.handle, src_offset, nsent)
-        uv_error("sendfile", result)
+        # libuv refuses to send more than this at once (`UV__IO_MAX_BYTES`)
+        nbytes = min(bytes, Int(0x7ffff000))
+        nsent = ccall(:jl_fs_sendfile, Int32, (OS_HANDLE, OS_HANDLE, Int64, Csize_t),
+                      src.handle, dst.handle, src_offset, nbytes)
+        uv_error("sendfile", nsent)
         bytes -= nsent
         src_offset += nsent
-        bytes <= 0 && break
+        # it can send fewer bytes than requested, but sends none only at the end of `src`
+        (bytes <= 0 || nsent == 0) && break
     end
     nothing
 end
 
 function unsafe_write(f::File, buf::Ptr{UInt8}, len::UInt, offset::Int64=Int64(-1))
     check_open(f)
-    err = ccall(:jl_fs_write, Int32, (OS_HANDLE, Ptr{UInt8}, Csize_t, Int64),
-                f.handle, buf, len, offset)
-    uv_error("write", err)
-    return len
+    written = UInt(0)
+    while true
+        # libuv refuses to write more than this at once (`UV__IO_MAX_BYTES`)
+        nbytes = min(len - written, UInt(0x7ffff000))
+        ret = ccall(:jl_fs_write, Int32, (OS_HANDLE, Ptr{UInt8}, Csize_t, Int64),
+                    f.handle, buf + written, nbytes, offset)
+        uv_error("write", ret)
+        written += ret % UInt
+        # A short write does not say what stopped it, such as a full disk, but an attempt to
+        # write the rest does. Give up if that makes no progress.
+        (written == len || ret == 0) && return written
+        offset >= 0 && (offset += ret)
+    end
 end
 
 write(f::File, c::UInt8) = write(f, Ref{UInt8}(c))
@@ -388,12 +429,23 @@ end
 
 read(f::File, ::Type{T}) where {T<:AbstractChar} = T(read(f, Char)) # fallback
 
-function unsafe_read(f::File, p::Ptr{UInt8}, nel::UInt)
+# Read `nb` bytes, or fewer if the file ends before that, and return how many were read.
+# A single call can return less without being at the end: a pipe returns the bytes that are
+# there, and libuv reads at most `UV__IO_MAX_BYTES` (just below 2 GiB) at once.
+function unsafe_readall(f::File, p::Ptr{UInt8}, nb::UInt)
     check_open(f)
-    ret = ccall(:jl_fs_read, Int32, (OS_HANDLE, Ptr{Cvoid}, Csize_t),
-                f.handle, p, nel)
-    uv_error("read", ret)
-    ret == nel || throw(EOFError())
+    nread = UInt(0)
+    while true
+        ret = ccall(:jl_fs_read, Int32, (OS_HANDLE, Ptr{Cvoid}, Csize_t),
+                    f.handle, p + nread, nb - nread)
+        uv_error("read", ret)
+        nread += ret % UInt
+        (nread == nb || ret == 0) && return nread
+    end
+end
+
+function unsafe_read(f::File, p::Ptr{UInt8}, nel::UInt)
+    unsafe_readall(f, p, nel) == nel || throw(EOFError())
     nothing
 end
 
@@ -401,19 +453,57 @@ bytesavailable(f::File) = max(0, filesize(f) - position(f)) # position can be > 
 
 eof(f::File) = bytesavailable(f) == 0
 
-function readbytes!(f::File, b::MutableDenseArrayType{UInt8}, nb=length(b))
-    nr = min(nb, bytesavailable(f))
+# The number of bytes left to read, or `nothing` if only reading can tell. The size of a pipe or
+# device doesn't say it, nor does a size of 0, which most files in `/proc` have.
+function bytesleft(f::File)
+    st = stat(f)
+    return isfile(st) && filesize(st) > 0 ? max(0, filesize(st) - position(f)) : nothing
+end
+
+function readbytes!(f::File, b::MutableDenseArrayType{UInt8}, nb=length(b))::Int
+    left = bytesleft(f)
+    left === nothing && return readbytes_nosize!(f, b, nb)
+    nr = min(nb, left)
     if length(b) < nr
         resize!(b, nr)
     end
-    ret = ccall(:jl_fs_read, Int32, (OS_HANDLE, Ptr{Cvoid}, Csize_t),
-                f.handle, b, nr)
-    uv_error("read", ret)
-    return ret
+    return GC.@preserve b Int(unsafe_readall(f, pointer(b), UInt(nr)))
 end
-read(io::File) = read!(io, Base.StringVector(bytesavailable(io)))
-readavailable(io::File) = read(io)
-read(io::File, nb::Integer) = read!(io, Base.StringVector(min(nb, bytesavailable(io))))
+
+# `readbytes!` for a file whose size doesn't tell how much there is. If `all` is false, stop after
+# one system call, which returns what is there, and only waits if there is nothing.
+function readbytes_nosize!(f::File, b::MutableDenseArrayType{UInt8}, nb::Integer, all::Bool=true)
+    olb = lb = length(b)
+    nr = 0
+    GC.@preserve b while true
+        if nr == lb < nb
+            lb += Int(min(nb - lb, max(lb, 1024)))
+            resize!(b, lb)
+        end
+        ret = ccall(:jl_fs_read, Int32, (OS_HANDLE, Ptr{Cvoid}, Csize_t),
+                    f.handle, pointer(b, nr + 1), min(lb, nb) - nr)
+        # there is no more for now, in non-blocking mode; don't lose what was read before
+        ret == Base.UV_EAGAIN && nr > 0 && break
+        uv_error("read", ret)
+        nr += Int(ret)
+        (ret == 0 || nr == nb || !all) && break
+    end
+    lb > olb && resize!(b, max(olb, nr))
+    return nr
+end
+
+read(io::File) = read(io, typemax(Int))
+function read(io::File, nb::Integer)
+    left = bytesleft(io)
+    left === nothing || return read!(io, Base.StringVector(min(nb, left)))
+    b = Base.StringVector(min(nb, 1024))
+    return resize!(b, readbytes_nosize!(io, b, nb))
+end
+function readavailable(io::File)
+    bytesleft(io) === nothing || return read(io)
+    b = Base.StringVector(1024)
+    return resize!(b, readbytes_nosize!(io, b, length(b), false))
+end
 
 const SEEK_SET = Int32(0)
 const SEEK_CUR = Int32(1)

@@ -9,6 +9,10 @@
 #include "julia_assert.h"
 #include "processor.h"
 
+#ifndef _OS_WINDOWS_
+#include <sys/resource.h>
+#endif
+
 #ifdef _COMPILER_TSAN_ENABLED_
 #include <sanitizer/tsan_interface.h>
 #endif
@@ -78,20 +82,19 @@ static __attribute__((constructor)) void _jl_init_safe_restore(void)
 
 JL_DLLEXPORT jl_jmp_buf *jl_get_safe_restore(void)
 {
+    jl_task_t *ct = jl_get_current_task();
+    if (ct != NULL && ct->ptls)
+        return ct->ptls->safe_restore; // on macOS, another thread clears this after a fault (`jl_throw_in_state`)
     return (jl_jmp_buf*)pthread_getspecific(jl_safe_restore_key);
 }
 
 JL_DLLEXPORT void jl_set_safe_restore(jl_jmp_buf *sr)
 {
     jl_task_t *ct = jl_get_current_task();
-    if (ct != NULL && ct->ptls) {
-        if (sr == NULL)
-            pthread_setspecific(jl_safe_restore_key, (void*)sr);
+    if (ct != NULL && ct->ptls)
         ct->ptls->safe_restore = sr;
-        if (sr == NULL)
-            return;
-    }
-    pthread_setspecific(jl_safe_restore_key, (void*)sr);
+    else
+        pthread_setspecific(jl_safe_restore_key, (void*)sr);
 }
 #endif
 
@@ -840,11 +843,19 @@ void jl_init_threading(void)
     // and `jl_n_threads_per_pool`.
     jl_n_threadpools = 2;
     int16_t nthreads = JULIA_NUM_THREADS;
+    // The GC stops other threads with a fault that our signal handler catches, so without
+    // the handler there can be only one thread.
+    int single_threaded = jl_options.handle_signals == JL_OPTIONS_HANDLE_SIGNALS_OFF;
     // if generating output default to 0 interactive threads, otherwise default to 1
-    int16_t nthreadsi = jl_generating_output() ? 0 : 1;
+    int16_t nthreadsi = (jl_generating_output() || single_threaded) ? 0 : 1;
     char *endptr, *endptri;
 
     if (jl_options.nthreads != 0) { // --threads specified
+        if (jl_options.nthreads_per_pool == NULL) {
+            // An embedder may set only `nthreads`. All of these threads go to the default pool.
+            jl_options.nthreadpools = 1;
+            jl_options.nthreads_per_pool = &jl_options.nthreads;
+        }
         nthreads = jl_options.nthreads_per_pool[0];
         if (nthreads < 0)
             nthreads = jl_effective_threads();
@@ -878,6 +889,14 @@ void jl_init_threading(void)
                 cp = endptri;
             }
         }
+    }
+
+    // GC threads are never stopped, so they do not count here
+    if (single_threaded && nthreads + nthreadsi > 1) {
+        jl_error("Cannot use `--handle-signals=no` with multiple threads.\n"
+                 "This will cause segmentation faults due to GC safepoint failures.\n"
+                 "Remove `--handle-signals=no`, or use only one thread (`--threads=1` or JULIA_NUM_THREADS=1).\n"
+                 "See: https://github.com/JuliaLang/julia/issues/50278");
     }
 
     int cpu = jl_effective_threads();
@@ -940,6 +959,10 @@ void jl_init_threading(void)
 
 uv_barrier_t thread_init_done;
 
+// The affinity mask to start subprocesses with (`uv_cpumask_size()` entries), or NULL to let them
+// inherit the mask of the thread that starts them.
+char *jl_startup_cpumask = NULL;
+
 // The first CPU after `cpu` in the affinity mask `allowed`, or simply the next one if
 // the mask is unknown.
 static int next_allowed_cpu(const char *allowed, int masksize, int cpu)
@@ -949,6 +972,24 @@ static int next_allowed_cpu(const char *allowed, int masksize, int cpu)
     } while (allowed && cpu < masksize && !allowed[cpu]);
     assert(cpu < masksize);
     return cpu;
+}
+
+// The runtime cannot start without this thread: say why it could not be created, and exit.
+// `err` is a libuv error code.
+void JL_NORETURN jl_thread_create_error(const char *purpose, int err)
+{
+    jl_safe_printf("ERROR: Could not create a thread for %s: %s (%s)\n",
+                   purpose, uv_strerror(err), uv_err_name(err));
+#ifndef _OS_WINDOWS_
+    // Unless it is unlimited, the stack size limit is normally the stack size of a new thread too
+    struct rlimit rl;
+    if (err == UV_EAGAIN && getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+        jl_safe_printf("The process may be out of memory or threads, or its stack size limit "
+                       "(`ulimit -s`, now %" PRIu64 " KiB) may be too large.\n",
+                       (uint64_t)rl.rlim_cur / 1024);
+    }
+#endif
+    exit(1);
 }
 
 void jl_start_threads(void)
@@ -980,8 +1021,7 @@ void jl_start_threads(void)
     if (exclusive) {
         // Each thread needs a CPU of its own, so check against the affinity mask, not
         // against the parallelism budget (CPU quota, JULIA_CPU_THREADS) that `auto` uses.
-        allowed = (char*)alloca(cpumasksize);
-        memset(allowed, 0, cpumasksize); // libuv only fills uv_cpumask_size() entries
+        allowed = (char*)calloc_s(cpumasksize); // libuv only fills uv_cpumask_size() entries
         uvtid = uv_thread_self();
         int ncpus = 0;
         if (uv_thread_getaffinity(&uvtid, allowed, cpumasksize) == 0) {
@@ -989,6 +1029,7 @@ void jl_start_threads(void)
                 ncpus += allowed[i] != 0;
         }
         else { // affinity mask unavailable (macOS): fall back to CPUs 0 to N-1
+            free(allowed);
             allowed = NULL;
             ncpus = jl_cpu_threads();
         }
@@ -996,6 +1037,9 @@ void jl_start_threads(void)
             jl_printf(JL_STDERR, "ERROR: Too many threads requested for %s option.\n", MACHINE_EXCLUSIVE_NAME);
             exit(1);
         }
+#ifndef _OS_WINDOWS_ // there, subprocesses inherit the mask of the process, not of a thread
+        jl_startup_cpumask = allowed;
+#endif
         memset(mask, 0, cpumasksize);
 
         // If there are no interactive threads, the master thread is in the
@@ -1016,7 +1060,9 @@ void jl_start_threads(void)
         jl_threadarg_t *t = (jl_threadarg_t *)malloc_s(sizeof(jl_threadarg_t)); // ownership will be passed to the thread
         t->tid = i;
         t->barrier = &thread_init_done;
-        uv_thread_create(&uvtid, jl_threadfun, t); // NOLINT[julia-first-decl-annotations]
+        int err = uv_thread_create(&uvtid, jl_threadfun, t); // NOLINT[julia-first-decl-annotations]
+        if (err != 0)
+            jl_thread_create_error("running tasks", err);
 
         // Interactive pool threads get the low IDs, so check if this is a
         // default pool thread.

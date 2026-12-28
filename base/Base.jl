@@ -434,12 +434,12 @@ end
 # interactive foreground evaluation. A fresh source is installed per
 # evaluation (severities are monotonic, so a cancelled source is never
 # reused); this Ref roots it while the C side mirrors a raw pointer for the
-# signal thread's lock-free reads.
+# signal thread.
 # The current ^C episode: the governing source (rooted here; `nothing`
 # between episodes) paired with the C-side episode generation the mirror
 # swap returned - the dispatch pass consumes a pending press only when it
 # targeted this very generation, so a press for a previous episode can
-# never cancel a newly installed one.
+# never cancel a newly installed one. Set by `_sigint_set_episode!`.
 const _sigint_episode = Ref{Tuple{Union{Nothing, CancellationTokenSource}, UInt64}}((nothing, 0))
 # The task driving the current foreground evaluation (the caller of
 # sigint_new_episode!). Nothing in Base reads it yet: the ^C escalation
@@ -450,6 +450,22 @@ const _sigint_foreground_task = Ref{Union{Nothing, Task}}(nothing)
 # The token a `disable_sigint` region shields, for `reenable_sigint` to
 # restore; unset outside any region.
 const _sigint_shielded_token = ScopedValues.ScopedValue{Union{Nothing, CancellationToken}}()
+
+# Replace the ^C episode source, here and in the C-side mirror.
+function _sigint_set_episode!(src::Union{Nothing, CancellationTokenSource})
+    old, _ = _sigint_episode[]
+    pressed = Ref{Cint}(0)
+    # The episode Ref roots the new source; the signal thread's use of the
+    # mirror is GC-excluded rather than rooted, so nothing needs to keep the
+    # outgoing source alive (see jl_sigint_request_cancellation).
+    gen = ccall(:jl_set_sigint_source, UInt64, (Any, Ptr{Cint}), src, pressed)
+    _sigint_episode[] = (src, gen)
+    # The signal thread has marked the outgoing source for a press, but no
+    # dispatch pass has run since, and later ones only look at the new episode.
+    # So wake the tasks that are parked under the outgoing source here.
+    pressed[] != 0 && old !== nothing && redeliver!(old)
+    nothing
+end
 
 @doc """
     Base.sigint_new_episode!([src::CancellationTokenSource]) -> CancellationToken
@@ -465,18 +481,14 @@ The caller chooses the source's place in the cancellation graph. The REPL
 passes a fresh *evaluation* source - a child of the session source (see the
 session tree in base/client.jl) - so work an evaluation leaves behind stays
 sweepable via [`cancel_session_work!`](@ref) after its episode closes. The
-session-covering episode installed by `_start` is deliberately a standalone
-root: everything outside per-evaluation scopes (including the REPL's own
-machinery) runs under it, and a session sweep must never cancel that.
+episodes installed by `_start`, for the startup files, the program and the
+interactive session, are deliberately standalone roots: everything outside
+per-evaluation scopes (including the REPL's own machinery) runs under them,
+and a session sweep must never cancel that.
 """
 function sigint_new_episode!(src::CancellationTokenSource=CancellationTokenSource())
     _sigint_foreground_task[] = current_task()
-    # Publish the C-side mirror. The episode Ref roots the new source; the
-    # signal thread's use of the mirror is GC-excluded rather than rooted,
-    # so nothing needs to keep the outgoing source alive (see
-    # jl_sigint_request_cancellation).
-    gen = ccall(:jl_set_sigint_source, UInt64, (Any,), src)
-    _sigint_episode[] = (src, gen)
+    _sigint_set_episode!(src)
     return CancellationToken(src)
 end
 
@@ -484,8 +496,7 @@ end
 # item completes; the session installs a fresh source before its next
 # evaluation).
 function sigint_close_episode!()
-    gen = ccall(:jl_set_sigint_source, UInt64, (Any,), nothing)
-    _sigint_episode[] = (nothing, gen)
+    _sigint_set_episode!(nothing)
     _sigint_foreground_task[] = nothing
     nothing
 end
@@ -507,8 +518,8 @@ const sigint_pass_lock = ReentrantLock()
 function _sigint_dispatch_pass()
     src, gen = _sigint_episode[]
     # A press is consumed only if it targeted this episode's generation; a
-    # press for a previous episode self-invalidates (its source was already
-    # marked by the C fast path), so a late pass can never cancel a newly
+    # press for a previous episode was delivered when that episode ended (see
+    # `_sigint_set_episode!`), so a late pass can never cancel a newly
     # installed episode (issues #58689, #42072).
     pending = ccall(:jl_consume_sigint_pending, Cint, (UInt64,), gen) != 0
     if src === nothing
@@ -544,8 +555,8 @@ function _sigint_dispatch_pass()
 end
 
 # Arbitrate and run pending ^C dispatch. Called from the sigint listener
-# tasks on their async notification, and inline from any idle thread's
-# scheduler loop (see jl_dispatch_sigint_inline in src/scheduler.c) - the
+# tasks on their async notification, and by any idle thread's scheduler loop
+# (see `sigint_dispatch_task`) - the
 # pass only needs an ordinary task context, which keeps the event loop out
 # of the delivery path even when its owning thread is stuck in a foreign
 # call. `trylock` (never a parking `lock`): if another pass is running, it
@@ -572,6 +583,27 @@ function maybe_dispatch_sigint()
     nothing
 end
 
+# The task that an idle thread runs next when a ^C dispatch is pending (called
+# from its scheduler loop, see jl_sigint_dispatch_task in src/scheduler.c). The
+# pass should not run on the thread's current task: that one can be registered on
+# a wait queue already, and then it can't also wait for the walk lock of a source
+# in `cancel!`.
+function sigint_dispatch_task()
+    # A pass is running: it takes the claim, or the next idle iteration does. A new
+    # task couldn't get the lock, and the loop would create one after the other for
+    # as long as that pass waits.
+    islocked(sigint_pass_lock) && return nothing
+    if Threads.threadpool() === :foreign
+        # This thread can return to C at any time, and a task that waits for the walk
+        # lock might then never resume, with `sigint_pass_lock` taken. So run the pass
+        # on the current task. If that is registered on a wait queue, the pass fails
+        # instead of waiting, and only this ^C is lost.
+        maybe_dispatch_sigint()
+        return nothing
+    end
+    return maybe_record_enqueued!(_new_sched_task(maybe_dispatch_sigint))
+end
+
 function sigint_listener(cond::AsyncCondition)
     while _trywait(cond)
         maybe_dispatch_sigint()
@@ -582,6 +614,7 @@ end
 # The dispatch path must not hit the JIT on the first ^C: it runs from the
 # scheduler's idle loop, and a press on a cold or loaded session would
 # stall interactive response behind the compile - bake it into the image.
+precompile(Tuple{typeof(sigint_dispatch_task)})
 precompile(Tuple{typeof(maybe_dispatch_sigint)})
 precompile(Tuple{typeof(_sigint_dispatch_pass)})
 precompile(Tuple{typeof(cancel!), CancellationTokenSource, CancellationRequest})
@@ -596,6 +629,11 @@ precompile(Tuple{typeof(show_hook_error), Any, Vector{Union{Ptr{Nothing}, Interp
 # system do: nothing else compiles it into the image.
 precompile(Tuple{typeof(readlines), Pipe})
 precompile(Tuple{typeof(read), Pipe, Type{String}})
+# `@timed` and `@allocations` call these while they measure, and would count the allocations for
+# compiling them, or for looking them up, if the caller is compiled without inference.
+precompile(Tuple{typeof(timed_start), RefValue{TimedCounters}})
+precompile(Tuple{typeof(timed_stop)})
+precompile(Tuple{typeof(gc_num), RefValue{GC_Num}})
 
 function start_sigint_listener()
     cond = AsyncCondition()
@@ -604,19 +642,16 @@ function start_sigint_listener()
     # handles left (as in a headless script), which would make the ^C
     # notification undeliverable exactly when it matters. The atexit hook
     # below closes the handle before the event loop is drained for exit.
-    listeners = Task[]
     Threads.threadpoolsize(:interactive) > 0 &&
-        push!(listeners, errormonitor(Threads.@spawn :interactive sigint_listener(cond)))
-    push!(listeners, errormonitor(Threads.@spawn :default sigint_listener(cond)))
+        errormonitor(Threads.@spawn :interactive sigint_listener(cond))
+    errormonitor(Threads.@spawn :default sigint_listener(cond))
     atexit() do
         # destroy this callback when exiting
         ccall(:jl_set_sigint_cond, Cvoid, (Ptr{Cvoid},), C_NULL)
-        # this will prompt any ongoing or pending event to flush also
+        # This also ends the listeners. Don't wait for them: a listener cannot run while its
+        # pool is busy (e.g. with a REPL hint task inferring a slow call), so exit() would hang.
+        # If they have not handled a ^C yet, it no longer matters.
         close(cond)
-        # error-propagation is not needed, since the errormonitor will handle printing that better
-        for t in listeners
-            t === current_task() || _wait(t)
-        end
     end
     finalizer(cond) do c
         # if something goes south, still make sure we aren't keeping a reference in C to this
@@ -627,6 +662,7 @@ end
 
 function __init__()
     # Base library init
+    init_task_lock(roottask)
     global _atexit_hooks_finished = false
     Filesystem.__postinit__()
     reinit_stdio()

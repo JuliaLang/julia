@@ -247,14 +247,13 @@ static Constant *julia_const_to_llvm(jl_codectx_t &ctx, const void *ptr, jl_data
                 UndefValue::get(GetElementPtrInst::getTypeAtIndex(lt, fields.size())));
         const uint8_t *ov = (const uint8_t*)ptr + offs;
         if (jl_is_uniontype(ft)) {
-            // compute the same type layout as julia_struct_to_llvm
-            size_t fsz = 0, al = 0;
-            (void)jl_islayout_inline(ft, &fsz, &al); // compute al
-            fsz = jl_field_size(bt, i); // get LLT_ALIGN(fsz+1,al)
+            // use the words that julia_struct_to_llvm has chosen
+            Type *AlignmentType = lt->getStructElementType(llvm_idx);
+            size_t al = AlignmentType->getPrimitiveSizeInBits() / 8;
+            size_t fsz = jl_field_size(bt, i); // the size of the union, plus the selector
             uint8_t sel = ((const uint8_t*)ptr)[offs + fsz - 1];
             jl_value_t *active_ty = normalize_typeofbottom_layout_alias(jl_nth_union_component(ft, sel));
             size_t active_sz = jl_datatype_size(active_ty);
-            Type *AlignmentType = IntegerType::get(ctx.builder.getContext(), 8 * al);
             unsigned NumATy = (fsz - 1) / al;
             unsigned remainder = (fsz - 1) % al;
             while (NumATy--) {
@@ -511,6 +510,8 @@ static Value *emit_unbox(jl_codectx_t &ctx, Type *to, const jl_cgval_t &x, Maybe
         jl_is_concrete_type(x.typ) ? Align(julia_alignment(x.typ)) :
         jl_Module->getDataLayout().getABITypeAlign(to);
     jl_aliasinfo_t ai = x.aliasinfo;
+    if (x.inline_roots.empty() && CountTrackedPointers(to).count && needs_objref_slot(x))
+        return emit_unbox(ctx, to, load_references(ctx, x), align);
     if (!x.inline_roots.empty()) {
         AllocaInst *combined = emit_static_alloca(ctx, to, alignment);
         setName(ctx.emission_context, combined, [&]() {
@@ -541,6 +542,12 @@ static void emit_unbox_store(jl_codectx_t &ctx, const jl_cgval_t &x, Value *dest
         return;
     }
 
+    if (isa<AllocaInst>(dest) && x.inline_roots.empty() && jl_type_hasptr(x.typ) && needs_objref_slot(x)) {
+        // LLVM can replace loads from a copy on the stack by loads from `x`
+        recombine_value(ctx, load_references(ctx, x), dest, dest_ai, align_dst, isVolatile);
+        return;
+    }
+
     if (!x.inline_roots.empty()) {
         recombine_value(ctx, x, dest, dest_ai, align_dst, isVolatile);
         return;
@@ -566,9 +573,10 @@ static jl_datatype_t *staticeval_bitstype(const jl_cgval_t &targ)
     // knowledge qualifies; `==`-only (`Type`) knowledge admits a distinct
     // (possibly not even concrete) runtime spelling and falls back to the
     // runtime call, which tags with (and checks) the argument itself.
+    // So does a type with free type variables, which cannot be a type tag.
     if (is_uniquerep_Type(targ.typ)) {
         jl_value_t *bt = jl_some_Type_T(targ.typ);
-        if (jl_is_primitivetype(bt))
+        if (jl_is_primitivetype(bt) && jl_is_concrete_type(bt))
             return (jl_datatype_t*)bt;
     }
     return NULL;
@@ -622,6 +630,10 @@ static jl_cgval_t generic_bitcast(jl_codectx_t &ctx, ArrayRef<jl_cgval_t> argv) 
     }
     if (!jl_bitcast_size_matches((jl_datatype_t*)v.typ, bt)) {
         emit_error(ctx, "bitcast: argument bitsize does not match bitsize of target type");
+        return jl_cgval_t();
+    }
+    if (!bitcast_addrspaces_valid((jl_value_t*)bt, v.typ)) {
+        emit_error(ctx, "bitcast: invalid conversion to or from a pointer in a GC address space");
         return jl_cgval_t();
     }
 
@@ -1289,6 +1301,7 @@ static jl_cgval_t emit_ifelse(jl_codectx_t &ctx, jl_cgval_t c, jl_cgval_t x, jl_
     setName(ctx.emission_context, isfalse, "ifelse_cond");
     jl_value_t *t1 = x.typ;
     jl_value_t *t2 = y.typ;
+    const jl_cgval_t oldx = x, oldy = y;
     if (jl_egal(t1, t2)) {
         t2 = t1; // equal unions can be different objects, but the code below compares addresses
     }
@@ -1335,9 +1348,22 @@ static jl_cgval_t emit_ifelse(jl_codectx_t &ctx, jl_cgval_t c, jl_cgval_t x, jl_
     if (!isboxed) {
         if (type_is_ghost(llt1))
             return x;
-        ifelse_result = ctx.builder.CreateSelect(isfalse,
-                emit_unbox(ctx, llt1, y),
-                emit_unbox(ctx, llt1, x));
+        auto unbox = [&] (const jl_cgval_t &v, const jl_cgval_t &oldv) JL_CANSAFEPOINT {
+            // v may only be known to be a t1 if v is selected. Otherwise its pointer may lead to an object
+            // of another type, or be NULL if v comes from a split union and has no box or no data. Only
+            // load from it if v is selected: NULL can't be read, a smaller object may end at an unmapped
+            // page, and what would be read from a box as a reference may be anything. The GC would mark it
+            // if LLVM moves the select below behind a safepoint.
+            Value *selected = nullptr;
+            if (!v.constant && oldv.typ != t1)
+                selected = &v == &x ? ctx.builder.CreateNot(isfalse) : isfalse;
+            return emit_guarded_test(ctx, selected, Constant::getNullValue(llt1), [&] () JL_CANSAFEPOINT {
+                return emit_unbox(ctx, llt1, v);
+            });
+        };
+        Value *y_unbox = unbox(y, oldy);
+        Value *x_unbox = unbox(x, oldx);
+        ifelse_result = ctx.builder.CreateSelect(isfalse, y_unbox, x_unbox);
     }
     else {
         Value *x_tindex = x.TIndex;

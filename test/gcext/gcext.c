@@ -810,12 +810,14 @@ int main()
 
     // single threaded mode
     // Note: with -t1,1 a signal 10 occurs in task_scanner
-    jl_options.nthreadpools = 1;
     jl_options.nthreads = 1;
-    int16_t ntpp[] = {jl_options.nthreads};
-    jl_options.nthreads_per_pool = ntpp;
 
     jl_init();
+    if (jl_n_threads_per_pool[JL_THREADPOOL_ID_DEFAULT] != 1 ||
+        jl_n_threads_per_pool[JL_THREADPOOL_ID_INTERACTIVE] != 0) {
+        fprintf(stderr, "setting jl_options.nthreads didn't work\n");
+        exit(1);
+    }
     ptls = jl_get_ptls_states();
     test_enable_conservative_support();
     jl_gc_set_cb_root_scanner(root_scanner, 1);

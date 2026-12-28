@@ -16,19 +16,20 @@ using Base: Base
 import Base: ==, !=, copy, getindex, hash, setindex!
 # usings
 using Core
-using Core: Builtin, IntrinsicFunction, SimpleVector, ifelse, sizeof
+using Core: Builtin, IntrinsicFunction, Intrinsics, SimpleVector, ifelse, sizeof
 using Core.IR
 using Base:       # Base definitions
     @__MODULE__, @assert, @eval, @goto, @inbounds, @inline, @label, @noinline,
     @nospecialize, @specialize, BitSet, IdDict, IdSet, UnitRange, Vector,
     delete!, empty!, enumerate, first, get, get!, hasintersect, haskey, isassigned,
-    isempty, length, max, min, missing, println, push!, pushfirst!,
+    isbitstype, isempty, length, max, min, missing, println, push!, pushfirst!,
     !, !==, %, &, *, +, -, :, <, <<, >, |, ⊻, ∈, ∉, ∩, ∪, ≠, ≤, ≥, ⊆
 using ..Compiler: # Compiler specific definitions
-    AbstractLattice, Compiler, IRCode, IR_FLAG_NOTHROW,
-    argextype, argextype_widened, fieldcount_noerror, has_flag, intrinsic_nothrow,
-    is_meta_expr_head, is_identity_free_argtype, isexpr, setfield!_nothrow, singleton_type,
-    try_compute_field, try_compute_fieldidx
+    AbstractLattice, Compiler, Effects, IRCode, IR_FLAG_NOTHROW,
+    argextype, argextype_widened, decode_effects, fieldcount_noerror, has_flag,
+    intrinsic_nothrow, is_effect_free, is_inaccessiblemem_or_argmemonly, is_inaccessiblememonly,
+    is_meta_expr_head, is_identity_free_argtype, is_mutation_free_argtype, isexpr,
+    setfield!_nothrow, singleton_type, try_compute_field, try_compute_fieldidx
 
 function include(x::String)
     if !isdefined(Base, :end_base_include)
@@ -52,6 +53,7 @@ A lattice for escape information, which holds the following properties:
   * `isempty(x.ThrownEscape)`: `x` will never be thrown in this call frame (the bottom)
   * `pc ∈ x.ThrownEscape`: `x` may be thrown at the SSA statement at `pc`
   * `-1 ∈ x.ThrownEscape`: `x` may be thrown at arbitrary points of this call frame (the top)
+
   This information will be used by `escape_exception!` to propagate potential escapes via exception.
 - `x.AliasInfo::Union{Bool,IndexableFields,Unindexable}`: maintains all possible values
   that can be aliased to fields or array elements of `x`:
@@ -314,7 +316,7 @@ x::EscapeInfo ⋤ₑ y::EscapeInfo = !(y ⊑ₑ x)
 """
     x::EscapeInfo ⊔ₑ y::EscapeInfo -> EscapeInfo
 
-Computes the join of `x` and `y` in the partial order defined by [`EscapeInfo`](@ref).
+Compute the join of `x` and `y` in the partial order defined by [`EscapeInfo`](@ref).
 """
 x::EscapeInfo ⊔ₑ y::EscapeInfo = begin
     # fast path: better to avoid top join
@@ -443,7 +445,7 @@ end
 
 Try to convert analyzable IR element `x::Union{Argument,SSAValue}` to
 its unique identifier number `xidx` that is valid in the analysis context of `estate`.
-Returns `nothing` if `x` isn't maintained by `estate` and thus unanalyzable (e.g. `x::GlobalRef`).
+Return `nothing` if `x` isn't maintained by `estate` and thus unanalyzable (e.g. `x::GlobalRef`).
 
 `irval` is the inverse function of `iridx` (not formally), i.e.
 `irval(iridx(x::Union{Argument,SSAValue}, state), state) === x`.
@@ -463,7 +465,7 @@ end
 """
     irval(xidx::Int, estate::EscapeState) -> x::Union{Argument,SSAValue}
 
-Converts its unique identifier number `xidx` to the original IR element `x::Union{Argument,SSAValue}`
+Convert its unique identifier number `xidx` to the original IR element `x::Union{Argument,SSAValue}`
 that is analyzable in the context of `estate`.
 
 `iridx` is the inverse function of `irval` (not formally), i.e.
@@ -573,7 +575,7 @@ end
 """
     analyze_escapes(ir::IRCode, nargs::Int, get_escape_cache) -> estate::EscapeState
 
-Analyzes escape information in `ir`:
+Analyze escape information in `ir`:
 - `nargs`: the number of actual arguments of the analyzed call
 - `get_escape_cache(::MethodInstance) -> Union{Bool,ArgEscapeCache}`:
   retrieves cached argument escape information
@@ -601,8 +603,10 @@ function analyze_escapes(ir::IRCode, nargs::Int, 𝕃ₒ::AbstractLattice, get_e
                     escape_call!(astate, pc, stmt.args)
                 elseif head === :invoke
                     escape_invoke!(astate, pc, stmt.args)
-                elseif head === :new || head === :splatnew
+                elseif head === :new
                     escape_new!(astate, pc, stmt.args)
+                elseif head === :splatnew
+                    escape_splatnew!(astate, pc, stmt.args)
                 elseif head === :foreigncall
                     escape_foreigncall!(astate, pc, stmt.args)
                 elseif head === :foreignglobal
@@ -612,13 +616,18 @@ function analyze_escapes(ir::IRCode, nargs::Int, 𝕃ₒ::AbstractLattice, get_e
                 elseif is_meta_expr_head(head)
                     # meta expressions doesn't account for any usages
                     continue
-                elseif head === :leave || head === :the_exception || head === :pop_exception
-                    # ignore these expressions since escapes via exceptions are handled by `escape_exception!`
-                    # `escape_exception!` conservatively propagates `AllEscape` anyway,
-                    # and so escape information imposed on `:the_exception` isn't computed
+                elseif head === :the_exception
+                    # Escapes via exceptions are handled by `escape_exception!`, which conservatively
+                    # propagates `AllEscape`. The exception itself may be known elsewhere, too, so
+                    # whatever is stored into it escapes.
+                    add_escape_change!(astate, SSAValue(pc), ⊤)
+                elseif head === :leave || head === :pop_exception
                     continue
                 elseif head === :gc_preserve_begin
-                    # GC preserve is handled by `escape_gc_preserve!`
+                    # The objects are live until the `gc_preserve_end` (see `escape_gc_preserve!`).
+                    # A path that leaves early has none, and `Liveness` doesn't tell how long they
+                    # are live there. `add_preserve_exits!` finds that out from this statement.
+                    add_liveness_changes!(astate, pc, stmt.args)
                 elseif head === :gc_preserve_end
                     escape_gc_preserve!(astate, pc, stmt.args)
                 elseif head === :static_parameter ||  # this exists statically, not interested in its escape
@@ -629,8 +638,9 @@ function analyze_escapes(ir::IRCode, nargs::Int, 𝕃ₒ::AbstractLattice, get_e
                     add_conservative_changes!(astate, pc, stmt.args)
                 end
             elseif isa(stmt, EnterNode)
-                # Handled via escape_exception!
-                continue
+                # Exceptions are handled via `escape_exception!`. The scope is visible to everything
+                # that is called in the `try` block.
+                isdefined(stmt, :scope) && add_escape_change!(astate, stmt.scope, ⊤)
             elseif isa(stmt, ReturnNode)
                 if isdefined(stmt, :val)
                     add_escape_change!(astate, stmt.val, ReturnEscape(pc))
@@ -649,8 +659,16 @@ function analyze_escapes(ir::IRCode, nargs::Int, 𝕃ₒ::AbstractLattice, get_e
                 escape_val!(astate, pc, stmt)
             elseif isa(stmt, Argument)
                 escape_val!(astate, pc, stmt)
-            else # otherwise `stmt` can be GotoNode, GotoIfNot, and inlined values etc.
+            elseif isa(stmt, GotoIfNot)
+                # if the condition isn't a `Bool`, the `TypeError` holds it
+                if argextype_widened(stmt.cond, ir) !== Bool
+                    add_escape_change!(astate, stmt.cond, ThrownEscape(pc))
+                    add_liveness_change!(astate, stmt.cond, pc)
+                end
+            elseif isa(stmt, GotoNode) || stmt === nothing
                 continue
+            else # an inlined value
+                escape_val!(astate, pc, stmt)
             end
 
             isempty(changes) && continue
@@ -773,12 +791,16 @@ end
     return false
 end
 
+# No mutable object can be reached from a value of this type, so its escape doesn't matter.
+# A `SimpleVector` is identity-free, too, but its elements can be mutable objects.
+holds_no_object(@nospecialize(argt)) = is_identity_free_argtype(argt) && is_mutation_free_argtype(argt)
+
 function add_escape_change!(astate::AnalysisState, @nospecialize(x), xinfo::EscapeInfo,
     force::Bool = false)
     xinfo === ⊥ && return nothing # performance optimization
     xidx = iridx(x, astate.estate)
     if xidx !== nothing
-        if force || !is_identity_free_argtype(argextype(x, astate.ir))
+        if force || !holds_no_object(argextype(x, astate.ir))
             push!(astate.changes, EscapeChange(xidx, xinfo))
         end
     end
@@ -788,7 +810,7 @@ end
 function add_liveness_change!(astate::AnalysisState, @nospecialize(x), livepc::Int)
     xidx = iridx(x, astate.estate)
     if xidx !== nothing
-        if !is_identity_free_argtype(argextype(x, astate.ir))
+        if !holds_no_object(argextype(x, astate.ir))
             push!(astate.changes, LivenessChange(xidx, livepc))
         end
     end
@@ -796,17 +818,26 @@ function add_liveness_change!(astate::AnalysisState, @nospecialize(x), livepc::I
 end
 
 function add_alias_change!(astate::AnalysisState, @nospecialize(x), @nospecialize(y))
-    if isa(x, GlobalRef) || isa(x, Core.BindingPartition)
-        return add_escape_change!(astate, y, ⊤)
-    elseif isa(y, GlobalRef) || isa(y, Core.BindingPartition)
-        return add_escape_change!(astate, x, ⊤)
-    end
     estate = astate.estate
     xidx = iridx(x, estate)
     yidx = iridx(y, estate)
-    if xidx !== nothing && yidx !== nothing && !isaliased(xidx, yidx, estate)
+    if xidx === nothing
+        add_known_object_change!(astate, y, x)
+    elseif yidx === nothing
+        add_known_object_change!(astate, x, y)
+    elseif !isaliased(xidx, yidx, estate)
         # `propagate_alias_change!` also merges the escape information of the alias sets
         pushfirst!(astate.changes, AliasChange(xidx, yidx))
+    end
+    return nothing
+end
+
+# `x` may be aliased to `val`, which is a global variable or a constant in the code. Others can
+# get to that object, too, so what is stored into `x` escapes. This doesn't matter if nothing can
+# be stored into `val` or into what can be reached from it.
+function add_known_object_change!(astate::AnalysisState, @nospecialize(x), @nospecialize(val))
+    if !is_mutation_free_argtype(argextype(val, astate.ir))
+        add_escape_change!(astate, x, ⊤)
     end
     return nothing
 end
@@ -893,7 +924,7 @@ is_nothrow(ir::IRCode, pc::Int) = has_flag(ir[SSAValue(pc)], IR_FLAG_NOTHROW)
 """
     escape_exception!(astate::AnalysisState, tryregions::Vector{UnitRange{Int}})
 
-Propagates escapes via exceptions that can happen in `tryregions`.
+Propagate escapes via exceptions that can happen in `tryregions`.
 
 Naively it seems enough to propagate escape information imposed on `:the_exception` object,
 but actually there are several other ways to access the exception object such as
@@ -972,15 +1003,22 @@ function escape_invoke!(astate::AnalysisState, pc::Int, args::Vector{Any})
             # This method call is very simple and has good effects, so there's no need to
             # escape its arguments. However, since the arguments might be returned, we need
             # to consider the possibility of aliasing between them and the return value.
+            # They can also be part of an exception that it throws.
+            if !is_nothrow(astate.ir, pc)
+                add_thrown_escapes!(astate, pc, args, first_idx, last_idx)
+            end
+            rt = argextype(ret, astate.ir)
+            if rt === Union{} || holds_no_object(rt) # e.g. a number
+                return nothing
+            end
             for argidx = first_idx:last_idx
                 arg = args[argidx]
-                if arg isa GlobalRef || arg isa Core.BindingPartition
-                    continue # :effect_free guarantees that nothing escapes to the global scope
-                end
-                if !is_identity_free_argtype(argextype(arg, astate.ir))
+                if !holds_no_object(argextype(arg, astate.ir))
                     add_alias_change!(astate, ret, arg)
                 end
             end
+            # we don't know in which way the return value holds the arguments
+            add_escape_change!(astate, ret, EscapeInfo(NoEscape(), true))
             return nothing
         else
             return add_conservative_changes!(astate, pc, args, 2)
@@ -994,30 +1032,72 @@ function escape_invoke!(astate::AnalysisState, pc::Int, args::Vector{Any})
         arg = args[argidx]
         if i > nargs
             # handle isva signature
-            # COMBAK will this be invalid once we take alias information into account?
             i = nargs
         end
         argescape = cache.argescapes[i]
         info = from_interprocedural(argescape, pc)
         # propagate the escape information imposed on this call argument by the callee
         add_escape_change!(astate, arg, info)
-        if has_return_escape(argescape)
+        if has_return_escape(argescape) || has_all_escape(argescape)
             # if this argument can be "returned", we should also account for possible
             # aliasing between this argument and the returned value
             add_alias_change!(astate, ret, arg)
         end
     end
+    # the last argument of an isva signature stands for all remaining operands, if there are any
+    operands(idx::Int) = (idx+first_idx-1):(method.isva && idx == nargs ? last_idx : idx+first_idx-1)
     for (; aidx, bidx) in cache.argaliases
-        add_alias_change!(astate, args[aidx+(first_idx-1)], args[bidx+(first_idx-1)])
+        for i in operands(aidx), j in operands(bidx)
+            add_alias_change!(astate, args[i], args[j])
+        end
     end
-    # we should disable the alias analysis on this newly introduced object
-    add_escape_change!(astate, ret, EscapeInfo(retinfo, true))
+    if method.isva && !is_effect_free(callee_effects(codeinst))
+        # the callee may also store one of them into another, which `argaliases` doesn't tell
+        add_vararg_alias_changes!(astate, args, operands(nargs))
+    end
+    if may_return_known_object(codeinst)
+        add_escape_change!(astate, ret, ⊤)
+    else
+        # we should disable the alias analysis on this newly introduced object
+        add_escape_change!(astate, ret, EscapeInfo(retinfo, true))
+    end
+end
+
+# If a callee doesn't get to any mutable memory but that of its arguments, what it returns is a new
+# object or comes from the arguments. Otherwise others may know the returned object as well, so
+# whatever the caller stores there escapes.
+function may_return_known_object(codeinst::Union{CodeInstance,MethodInstance})
+    effects = callee_effects(codeinst)
+    return !(is_inaccessiblememonly(effects) || is_inaccessiblemem_or_argmemonly(effects))
+end
+
+callee_effects(codeinst::CodeInstance) = decode_effects(codeinst.ipo_purity_bits)
+callee_effects(::MethodInstance) = Effects() # nothing is known
+
+# add aliases between all objects in `args[range]`
+function add_vararg_alias_changes!(astate::AnalysisState, args::Vector{Any}, range::UnitRange{Int})
+    local anchor = nothing # the others are aliased to this one
+    for i in range
+        arg = args[i]
+        if iridx(arg, astate.estate) !== nothing && !holds_no_object(argextype(arg, astate.ir))
+            anchor = arg
+            break
+        end
+    end
+    anchor === nothing && return nothing
+    for i in range
+        arg = args[i]
+        if arg !== anchor && !holds_no_object(argextype(arg, astate.ir))
+            add_alias_change!(astate, anchor, arg)
+        end
+    end
+    return nothing
 end
 
 """
     from_interprocedural(argescape::ArgEscapeInfo, pc::Int) -> x::EscapeInfo
 
-Reinterprets the escape information imposed on the call argument which is cached as `argescape`
+Reinterpret the escape information imposed on the call argument which is cached as `argescape`
 in the context of the caller frame, where `pc` is the SSA statement number of the return value.
 """
 function from_interprocedural(argescape::ArgEscapeInfo, pc::Int)
@@ -1070,9 +1150,9 @@ function escape_foreigncall!(astate::AnalysisState, pc::Int, args::Vector{Any})
         add_liveness_change!(astate, name, pc)
     end
     for i = 1:nargs
-        # we should escape this argument if it is directly called,
+        # we should escape this argument if the callee gets a reference to an object,
         # otherwise just impose ThrownEscape if not nothrow
-        if argtypes[i] === Any
+        if !isbitstype(argtypes[i])
             arg_info = ⊤
         else
             arg_info = nothrow ? ⊥ : ThrownEscape(pc)
@@ -1085,6 +1165,7 @@ function escape_foreigncall!(astate::AnalysisState, pc::Int, args::Vector{Any})
         add_escape_change!(astate, arg, ⊥)
         add_liveness_change!(astate, arg, pc)
     end
+    add_escape_change!(astate, SSAValue(pc), ⊤) # others may know the returned object
 end
 
 function escape_gc_preserve!(astate::AnalysisState, pc::Int, args::Vector{Any})
@@ -1102,12 +1183,17 @@ function escape_call!(astate::AnalysisState, pc::Int, args::Vector{Any})
     ft = argextype(first(args), astate.ir)
     f = singleton_type(ft)
     if f isa IntrinsicFunction
-        if is_nothrow(astate.ir, pc)
+        if (f === Intrinsics.pointerset || f === Intrinsics.atomic_pointerset ||
+            f === Intrinsics.atomic_pointerswap || f === Intrinsics.atomic_pointermodify ||
+            f === Intrinsics.atomic_pointerreplace || f === Intrinsics.llvmcall)
+            # nothing is known about the memory that a pointer refers to
+            return add_conservative_changes!(astate, pc, args, 2)
+        elseif is_nothrow(astate.ir, pc)
             add_liveness_changes!(astate, pc, args, 2)
         else
             add_fallback_changes!(astate, pc, args, 2)
         end
-        # TODO needs to account for pointer operations?
+        add_escape_change!(astate, SSAValue(pc), ⊤) # e.g. an object loaded by `pointerref`
     elseif f isa Builtin
         result = escape_builtin!(f, astate, pc, args)
         if result === missing
@@ -1187,10 +1273,11 @@ function escape_new!(astate::AnalysisState, pc::Int, args::Vector{Any})
         @label escape_indexable_def
         # fields are known precisely: propagate escape information imposed on recorded possibilities to the exact field values
         infos = AliasInfo.infos
-        nf = length(infos)
+        while length(infos) < nargs-1
+            push!(infos, AInfo()) # may happen when e.g. ϕ-node merges values with different types
+        end
         objinfo′ = ignore_aliasinfo(objinfo)
         for i in 2:nargs
-            i-1 > nf && break # may happen when e.g. ϕ-node merges values with different types
             arg = args[i]
             add_alias_escapes!(astate, arg, infos[i-1])
             push!(infos[i-1], LocalDef(pc))
@@ -1225,10 +1312,38 @@ function escape_new!(astate::AnalysisState, pc::Int, args::Vector{Any})
             arg = args[i]
             add_escape_change!(astate, arg, objinfo)
             add_liveness_change!(astate, arg, pc)
+            add_field_alias_change!(astate, obj, arg, objinfo)
         end
     end
     if !is_nothrow(astate.ir, pc)
         add_thrown_escapes!(astate, pc, args)
+    end
+end
+
+# `val` is stored into the new object `obj`, whose fields can't be analyzed. It isn't enough to
+# propagate the escape information of `obj` to `val`: what is loaded from `obj` is aliased to
+# `obj`, and may be `val`. So what is stored there escapes if `val` escapes. The caller also needs
+# to know if `obj` is aliased to an argument, which then holds `val` (see `ArgAliasing`).
+function add_field_alias_change!(astate::AnalysisState, obj::SSAValue, @nospecialize(val), objinfo::EscapeInfo)
+    has_all_escape(objinfo) && return nothing # then `val` escapes just as well
+    if !holds_no_object(argextype(val, astate.ir))
+        add_alias_change!(astate, obj, val)
+    end
+    return nothing
+end
+
+# `args[2]` is a tuple with all the fields, whose elements aren't followed
+function escape_splatnew!(astate::AnalysisState, pc::Int, args::Vector{Any})
+    obj = SSAValue(pc)
+    objinfo = escape_unanalyzable_obj!(astate, obj, astate.estate[obj])
+    if length(args) ≥ 2
+        add_escape_change!(astate, args[2], objinfo)
+        add_field_alias_change!(astate, obj, args[2], objinfo)
+    end
+    if is_nothrow(astate.ir, pc)
+        add_liveness_changes!(astate, pc, args)
+    else
+        add_fallback_changes!(astate, pc, args)
     end
 end
 
@@ -1340,7 +1455,7 @@ function escape_builtin!(::typeof(setfield!), astate::AnalysisState, pc::Int, ar
         # identity-free value (e.g. a `String` stored into a global): the value genuinely
         # escapes to global scope, matching the aliasing path taken when `obj` is an SSA value.
         add_escape_change!(astate, val, ⊤, #=force=#true)
-        @goto add_thrown_escapes
+        @goto propagate_return_value
     end
     AliasInfo = objinfo.AliasInfo
     if isa(AliasInfo, Bool)
@@ -1382,11 +1497,12 @@ function escape_builtin!(::typeof(setfield!), astate::AnalysisState, pc::Int, ar
         # as the most conservative propagation (as required for ArgAliasing)
         add_alias_change!(astate, val, obj)
     end
-    # also propagate escape information imposed on the return value of this `setfield!`
-    ssainfo = estate[SSAValue(pc)]
-    add_escape_change!(astate, val, ssainfo)
+    @label propagate_return_value
+    # this `setfield!` returns `val`, but don't add an alias if the return value isn't used
+    if estate[SSAValue(pc)] !== ⊥
+        add_alias_change!(astate, SSAValue(pc), val)
+    end
     # compute the throwness of this setfield! call here since builtin_nothrow doesn't account for that
-    @label add_thrown_escapes
     if length(args) == 4 && setfield!_nothrow(astate.𝕃ₒ,
         argextype(args[2], ir), argextype(args[3], ir), argextype(args[4], ir))
         return true
@@ -1401,6 +1517,8 @@ end
 
 function escape_builtin!(::typeof(Core.finalizer), astate::AnalysisState, pc::Int, args::Vector{Any})
     if length(args) ≥ 3
+        # the finalizer can be called at any time later on, and it can use what it captures
+        add_escape_change!(astate, args[2], ⊤)
         obj = args[3]
         add_liveness_change!(astate, obj, pc) # TODO setup a proper FinalizerEscape?
     end

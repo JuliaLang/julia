@@ -7,7 +7,7 @@
 """
     @nospecs def
 
-Adds `@nospecialize` annotation to non-annotated arguments of `def`.
+Add `@nospecialize` annotation to non-annotated arguments of `def`.
 ```julia
 (Core.Compiler) julia> @macroexpand @nospecs function tfunc(𝕃::AbstractLattice, x, y::Bool, zs...)
                            x, ys
@@ -119,10 +119,15 @@ function instanceof_tfunc(@nospecialize(t), astag::Bool=false, @nospecialize(tro
     elseif isTypeEq(t)
         tp = type_parameter(t)
         valid_as_lattice(tp, astag) || return Bottom, true, false, false # runtime unreachable / throws on non-Type
-        if troot isa UnionAll
-            # Free `TypeVar`s inside `Type` has violated the "diagonal" rule.
-            # Widen them before `UnionAll` rewraping to relax concrete constraint.
-            tp = widen_diagonal(tp, troot)
+        if troot isa UnionAll && has_free_typevars(tp)
+            # The diagonal rule does not apply to the `TypeVar`s inside of `Type`: `t::Type{Tuple{T,T}}`
+            # can be `Tuple{Any,Any}`. Replace them by their upper bounds, unless they also occur in
+            # an invariant parameter of `tp`. The actual type can be any subtype of the result.
+            tp′ = rewrap_argtype(tp, troot)
+            if tp′ !== rewrap_unionall(tp, troot)
+                # In a `Union` of `Type`s, a replaced variable can be in a lower bound in another part
+                return has_typevar_in(troot, IN_LOWER_BOUND) ? Any : tp′, false, false, true
+            end
         end
         return tp, !has_free_typevars(tp), isconcretetype(tp), true
     elseif isa(t, UnionAll)
@@ -170,8 +175,38 @@ end
 # conversion
 # ----------
 
+# The LLVM address space of the pointer type `t`, or -1 if `t` is not a pointer type, or
+# `nothing` if the address space is not known
+function bitcast_addrspace(@nospecialize(t))
+    t <: Ptr && return Int64(0)
+    t <: Core.LLVMPtr || return Int64(-1)
+    as = (unwrap_unionall(t)::DataType).parameters[2]
+    isa(as, TypeVar) && return nothing
+    return isa(as, Union{Int32,Int64}) ? Int64(as) : Int64(-1)
+end
+
+# Whether the address spaces of the primitive types `to` and `from` allow a `bitcast`, or
+# `nothing` if this is not known. A pointer in one of the address spaces of the GC (10 to 13)
+# is not an integer in LLVM, and only a few address space casts are valid for it.
+# Keep this in sync with `bitcast_addrspaces_valid` in src/julia_internal.h.
+function bitcast_addrspaces_valid(@nospecialize(to), @nospecialize(from))
+    (to <: Core.LLVMPtr || from <: Core.LLVMPtr) || return true # fast path
+    to_as, from_as = bitcast_addrspace(to), bitcast_addrspace(from)
+    (to_as === nothing || from_as === nothing) && return nothing
+    to_gc, from_gc = 10 <= to_as <= 13, 10 <= from_as <= 13
+    (to_as == from_as || !(to_gc || from_gc)) && return true
+    return from_as == 0 || (from_as == 10 && (to_as == 11 || to_as == 12))
+end
+
 @nospecs bitcast_tfunc(𝕃::AbstractLattice, t, x) = bitcast_tfunc(widenlattice(𝕃), t, x)
-@nospecs bitcast_tfunc(::JLTypeLattice, t, x) = instanceof_tfunc(t, true)[1]
+@nospecs function bitcast_tfunc(::JLTypeLattice, t, x)
+    ty = instanceof_tfunc(t, true)[1]
+    xty = widenconst(x)
+    if isprimitivetype(ty) && isprimitivetype(xty) && bitcast_addrspaces_valid(ty, xty) === false
+        return Bottom
+    end
+    return ty
+end
 @nospecs conversion_tfunc(𝕃::AbstractLattice, t, x) = conversion_tfunc(widenlattice(𝕃), t, x)
 @nospecs conversion_tfunc(::JLTypeLattice, t, x) = instanceof_tfunc(t, true)[1]
 
@@ -211,8 +246,8 @@ add_tfunc(mul_float, 2, 2, math_tfunc, 4)
 add_tfunc(div_float, 2, 2, math_tfunc, 10)
 add_tfunc(min_float, 2, 2, math_tfunc, 1)
 add_tfunc(max_float, 2, 2, math_tfunc, 1)
-add_tfunc(fma_float, 3, 3, math_tfunc, 8)
-add_tfunc(muladd_float, 3, 3, math_tfunc, 8)
+add_tfunc(fma_float, 3, 3, math_tfunc, 4)
+add_tfunc(muladd_float, 3, 3, math_tfunc, 4)
 
 # fast arithmetic
 add_tfunc(neg_float_fast, 1, 1, math_tfunc, 1)
@@ -457,6 +492,8 @@ end
                 end
             elseif idx ≤ 0 || (!isvatuple(a1) && idx > fieldcount(a1))
                 return Const(false)
+            elseif !isvatuple(a1) && isbitstype(fieldtype(a1, idx))
+                return Const(true) # a field of bits type is always defined
             elseif isa(arg1, Const)
                 if !ismutabletype(a1) || isconst(a1, idx)
                     return Const(isdefined(arg1.val, idx))
@@ -467,11 +504,6 @@ end
                     if aundefᵢ isa Bool
                         return Const(!aundefᵢ)
                     end
-                end
-            elseif !isvatuple(a1)
-                fieldT = fieldtype(a1, idx)
-                if isa(fieldT, DataType) && isbitstype(fieldT)
-                    return Const(true)
                 end
             end
         # datatype_fieldcount is what `fieldcount` uses internally
@@ -508,7 +540,7 @@ function sizeof_nothrow(@nospecialize(x))
         return !hasintersect(x, Type)
     end
     xw = widenconst(x)
-    isType(xw) && !isconstType(xw) && return false
+    isType(xw) && !isegalType(xw) && return false
     x = unwrap_unionall(t)
     # instances are variable-sized, so the type itself has no definite size
     x === Core.CancellationTokenSource && return false
@@ -885,7 +917,7 @@ end
 @nospecs function typeof_tfunc(𝕃::AbstractLattice, t)
     isa(t, Const) && return Const(typeof(t.val))
     t = widenconst(t)
-    if isconstType(t)
+    if isegalType(t)
         return Const(typeof(type_parameter(t)))
     elseif isTypeEq(t)
         # the value is only `== tp`, so its `typeof` is not pinned down (#61323)
@@ -1165,7 +1197,7 @@ end
         return getfield_nothrow(𝕃, rewrap_unionall(s.a, s00), name, boundscheck) &&
                getfield_nothrow(𝕃, rewrap_unionall(s.b, s00), name, boundscheck)
     elseif isa(s, Core.TypeEgal)
-        s = s0 = typeof(type_parameter(s)) # the only instance is the parameter
+        s = typeof(type_parameter(s)) # the only instance is the parameter
     end
     if isa(s, DataType)
         # Can't say anything about abstract types
@@ -1182,7 +1214,8 @@ end
         field === nothing && return false
         field <= datatype_min_ninitialized(s) && return true
         # `try_compute_fieldidx` already check for field index bound.
-        !isvatuple(s) && isbitstype(fieldtype(s0, field)) && return true
+        # N.B. `fieldtype(s0, field)` can be the upper bound of a type variable that is `Union{}` at runtime
+        !isvatuple(s) && isbitstype(fieldtype(s, field)) && return true
     end
 
     return false
@@ -1423,7 +1456,7 @@ end
                 _ft = unwrapva(ftypes[i])
                 valid_as_lattice(_ft, true) || continue
                 setfield && isconst(s, i) && continue
-                t = tmerge(t, rewrap_unionall(_ft, s00))
+                t = tmerge(t, rewrap_fieldtype(_ft, s00))
                 t === Any && break
             end
             return t
@@ -1434,6 +1467,7 @@ end
     end
     if s <: Tuple && fld >= nf && isvarargtype(ftypes[nf])
         R = unwrapva(ftypes[nf])
+        valid_as_lattice(R, true) || return Bottom
     else
         if fld < 1 || fld > nf
             return Bottom
@@ -1446,7 +1480,7 @@ end
             return R
         end
     end
-    return rewrap_unionall(R, s00)
+    return rewrap_fieldtype(R, s00)
 end
 
 @nospecs function setfield!_tfunc(𝕃::AbstractLattice, o, f, v, order)
@@ -1496,7 +1530,8 @@ end
         # `try_compute_fieldidx` already check for field index bound.
         isconst(s, field) && return false
         isfieldatomic(s, field) && return false # TODO: currently we're only testing for ordering === :not_atomic
-        v_expected = fieldtype(s0, field)
+        v_expected = fieldtype(s, field)
+        has_free_typevars(v_expected) && return false # only bounds of the type are known
         ⊑ = partialorder(𝕃)
         return v ⊑ v_expected
     end
@@ -1655,6 +1690,16 @@ function fieldtype_egal_lattice(@nospecialize(s0))
     return isa(s, Core.TypeEgal)
 end
 
+# The result for an argument that is known up to `===`, or `Bottom` if `fieldtype` throws
+function fieldtype_const(@nospecialize(s), name::Const)
+    try
+        return Const(fieldtype(s, name.val))
+    catch ex
+        ex isa InterruptException && rethrow()
+        return Bottom
+    end
+end
+
 @nospecs function fieldtype_nothrow(𝕃::AbstractLattice, s0, name)
     s0 === Bottom && return true # unreachable
     ⊑ = partialorder(𝕃)
@@ -1678,41 +1723,7 @@ end
     s, exact = instanceof_tfunc(s0, false)
     s === Bottom && return false # always
     egal = isa(s0, Const) || fieldtype_egal_lattice(s0)
-    return _fieldtype_nothrow(s, exact, egal, name)
-end
-
-function _fieldtype_nothrow(@nospecialize(s), exact::Bool, egal::Bool, name::Const)
-    u = unwrap_unionall(s)
-    if isa(u, Union)
-        a = _fieldtype_nothrow(u.a, exact, egal, name)
-        b = _fieldtype_nothrow(u.b, exact, egal, name)
-        return exact ? (a || b) : (a && b)
-    end
-    egal || return false
-    u isa DataType || return false
-    isabstracttype(u) && return false
-    if u.name === _NAMEDTUPLE_NAME && !isconcretetype(u)
-        # TODO: better approximate inference
-        return false
-    end
-    fld = name.val
-    if isa(fld, Symbol)
-        fld = fieldindex(u, fld, false)
-    end
-    isa(fld, Int) || return false
-    ftypes = datatype_fieldtypes(u)
-    nf = length(ftypes)
-    fld >= 1 || return false
-    if u.name === Tuple.name && nf > 0 && isvarargtype(ftypes[nf])
-        if !exact && fld >= nf
-            # If we don't know the exact type, the length of the tuple will be determined
-            # at runtime and we can't say anything.
-            return false
-        end
-    elseif fld > nf
-        return false
-    end
-    return true
+    return exact && egal && fieldtype_const(s, name) !== Bottom
 end
 
 @nospecs function fieldtype_tfunc(𝕃::AbstractLattice, s0, name, boundscheck)
@@ -1746,28 +1757,45 @@ end
     s === Bottom && return Bottom
     # `exact` from a `Type{X}` element still admits `==`-equal but non-egal reps
     # of `X`, whose `fieldtype` results are only `==`-equal to the stored type;
-    # the `Const` folds below additionally require an egality-certain argument
-    # value (#61323)
-    egal = isa(s0, Const) || isa(widenconst(s0), Core.TypeEgal)
+    # the `Const` folds below additionally require a constant argument value (#61323)
+    egal = isa(s0, Const) || isconstType(widenconst(s0))
+    exact && egal && isa(name, Const) && return fieldtype_const(s, name)
     return _fieldtype_tfunc(𝕃, s, name, exact, egal)
 end
 
+# A variable of `s` can be diagonal in the type `ft` of a field, e.g. `Tuple{T,T}`, although it is
+# not in `s`. Other types that are `==` to `s` or a subtype of it can then have a field type that
+# is not a subtype of the rewrapped `ft`, e.g. `Tuple{Any,Any}`.
+function widen_diagonal_fieldtype(@nospecialize(ft), @nospecialize(s))
+    return isa(s, UnionAll) && has_free_typevars(ft) ? widen_diagonal(ft, s) : ft
+end
+
 # `egal` must be true only if `s` is the type of a runtime value (a canonical
-# tag, whose stored field types are interned) or the egality-certain value of a
+# tag, whose stored field types are interned) or the constant value of a
 # `fieldtype` argument; a merely `==`-certain `fieldtype` argument yields field
-# types that are `==` but not necessarily `===` the stored ones (#61323).
+# types that are `==` but not necessarily `===` the stored ones (#61323), and a
+# `===`-certain one can yield field types with other `TypeVar`s (see `isconstType`).
 @nospecs function _fieldtype_tfunc(𝕃::AbstractLattice, s, name, exact::Bool, egal::Bool)
     exact = exact && !has_free_typevars(s)
     u = unwrap_unionall(s)
     if isa(u, Union)
-        ta0 = _fieldtype_tfunc(𝕃, rewrap_unionall(u.a, s), name, exact, egal)
-        tb0 = _fieldtype_tfunc(𝕃, rewrap_unionall(u.b, s), name, exact, egal)
-        ta0 ⊑ tb0 && return tb0
-        tb0 ⊑ ta0 && return ta0
+        # `fieldtype` simplifies and rewraps the `Union` of the members' field types, not each of
+        # them as done here, so the results are only `==`.
+        ta0 = _fieldtype_tfunc(𝕃, rewrap_unionall(u.a, s), name, exact, false)
+        tb0 = _fieldtype_tfunc(𝕃, rewrap_unionall(u.b, s), name, exact, false)
+        ta0 === Bottom && return tb0
+        tb0 === Bottom && return ta0
         ta, exacta, _, istypea = instanceof_tfunc(ta0, false)
         tb, exactb, _, istypeb = instanceof_tfunc(tb0, false)
-        if exact && exacta && exactb
-            return Const(Union{ta, tb})
+        # Unless `name` is constant, `ta0` and `tb0` merge the types of all fields. They may
+        # then be for different fields, and a member may not have the field at all.
+        samefield = isa(name, Const)
+        if samefield || (exacta && exactb)
+            ta0 ⊑ tb0 && return tb0
+            tb0 ⊑ ta0 && return ta0
+        end
+        if samefield && exact && exacta && exactb
+            return Type{Union{ta, tb}}
         end
         if istypea && istypeb
             return Type{<:Union{ta, tb}}
@@ -1821,10 +1849,15 @@ end
                 continue
             end
             exactft1 = exact || (!has_free_typevars(ft1) && u.name !== Tuple.name)
+            if !egal
+                wft1 = widen_diagonal_fieldtype(ft1, s)
+                exactft1 &= wft1 === ft1
+                ft1 = wft1
+            end
             ft1 = rewrap_unionall(ft1, s)
             if exactft1
                 # `fieldtype` returns exactly (`===`) the stored type, but only
-                # an egality-certain argument pins which stored rep is returned
+                # a constant argument pins which stored rep is returned
                 ft1 = egal ? Const(ft1) : Type{ft1}
             elseif ft1 isa Type || ft1 isa TypeVar
                 if ft1 === Any && u.name === Tuple.name
@@ -1868,9 +1901,14 @@ end
     end
 
     exactft = exact || (!has_free_typevars(ft) && u.name !== Tuple.name)
+    if !egal
+        wft = widen_diagonal_fieldtype(ft, s)
+        exactft &= wft === ft
+        ft = wft
+    end
     ft = rewrap_unionall(ft, s)
     if exactft
-        # only an egality-certain argument pins the stored rep (see above)
+        # only a constant argument pins the stored rep (see above)
         return egal ? Const(ft) : Type{ft}
     end
     if u.name === Tuple.name && ft === Any
@@ -1914,6 +1952,7 @@ function typeeq_apply_type_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any})
         (isa(v, Type) || isa(v, TypeVar) || valid_tparam(v)) || return Bottom
         return Const(apply_type(TypeEq, v))
     end
+    isTypeEgal(ai) && return Core.TypeEgal{TypeEq{type_parameter(ai)}}
     if isTypeEq(ai)
         # the argument is only `== X`, so the result is only `== Type{X}` (#61323)
         return Type{ai}
@@ -1939,7 +1978,8 @@ function typeegal_apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any
     if isa(ai, Const)
         return isa(ai.val, Type)
     end
-    # for a non-constant parameter we cannot rule out non-types
+    isTypeEgal(ai) && return true
+    # for any other parameter we cannot rule out non-types
     return false
 end
 
@@ -1951,6 +1991,7 @@ function typeegal_apply_type_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any})
         isa(v, Type) || return Bottom
         return Const(Core.apply_type(Core.TypeEgal, v))
     end
+    isTypeEgal(ai) && return Core.TypeEgal{ai}
     return Core.TypeEgal
 end
 
@@ -1992,66 +2033,330 @@ function tuple_apply_type_nothrow(argtypes::Vector{Any})
     return nonconcrete
 end
 
-function apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospecialize(rt))
-    rt === Type && return false
+# Besides checking a parameter against the bounds of the type variable that it replaces,
+# `apply_type` checks it wherever the variable occurs in the body of the `UnionAll` type, e.g.
+# the length of a `Vararg` must be a non-negative `Int`. These are the classes of parameters
+# that it accepts there, as a bitmask (see `accepted_tparams`). A type variable is accepted
+# unless the bitmask is `0x00`.
+const TPARAM_BOTTOM     = 0x01 # `Union{}`
+const TPARAM_TYPE       = 0x02 # types other than `Union{}`
+const TPARAM_LENGTH     = 0x04 # non-negative `Int`s
+const TPARAM_SYMBOL     = 0x08 # `Symbol`s
+const TPARAM_ADDRSPACE  = 0x10 # `Core.AddrSpace`s
+const TPARAM_NAMES      = 0x20 # tuples of distinct `Symbol`s
+const TPARAM_NONTYPE    = 0x40 # other valid parameters that are not types
+const TPARAM_ANY        = 0x7f
+# only tuple types with as many fields as the names of the `NamedTuple` whose field types they
+# are (see `namedtuple_fieldtypes_nothrow`)
+const TPARAM_FIELDTYPES = 0x80
+const TPARAM_UNUSED     = 0xff # the type variable does not occur
+
+# The classes of parameters for the type variable `v` that `apply_type` accepts where `v`
+# occurs in `t`, a part of the body of a `UnionAll` type. This is `0x00` if they are not
+# known, e.g. for an alias whose bounds are looser than those of the type that it names.
+# `seen` are the types that were already visited for `v`. `inner` collects the `UnionAll` types
+# in `t` whose variable must be checked as well.
+function accepted_tparams(@nospecialize(t), v::TypeVar, seen::IdSet{Any}, inner::Vector{UnionAll})
+    if isa(t, Union)
+        # members of a `Union`, and bounds of a type variable, must be types
+        return accepted_tparams_in(t.a, v, TPARAM_BOTTOM | TPARAM_TYPE, seen, inner) &
+               accepted_tparams_in(t.b, v, TPARAM_BOTTOM | TPARAM_TYPE, seen, inner)
+    elseif isa(t, UnionAll)
+        # New bounds can remove `t.var`: equal bounds replace it, the upper bound can replace it
+        # if it occurs once, and `Union{Int,S}` is `Int` for `S<:Union{}`. The result may not be
+        # valid. Assume that if the lower bound contains `v`. If the upper bound does, check
+        # where `t.var` occurs.
+        has_typevar(t.var.lb, v) && return 0x00
+        has_typevar(t.var.ub, v) && !contains_is(inner, t) && push!(inner, t)
+        return accepted_tparams_in(t.var.ub, v, TPARAM_BOTTOM | TPARAM_TYPE, seen, inner) &
+               accepted_tparams_in(t.body, v, 0x00, seen, inner)
+    elseif isTypeEq(t)
+        return accepted_tparams_in(type_parameter(t), v, TPARAM_ANY, seen, inner)
+    elseif !isa(t, DataType)
+        # e.g. `Core.TypeEgal{T}` takes no type variable
+        return 0x00
+    elseif t in seen
+        # The result for the first occurrence of `t` is part of the final result, too. `t` can
+        # also occur in its own supertype, e.g. `struct Tree{T} <: AbstractTree{Tree{T}} end`.
+        return TPARAM_UNUSED
+    end
+    push!(seen, t)
+    tn = t.name
+    accepted = TPARAM_UNUSED
+    if tn === Tuple.name
+        for p in t.parameters
+            # the fields of a tuple type must not be `Union{}`, unless they are an empty `Vararg`
+            direct = TPARAM_ANY & ~TPARAM_BOTTOM
+            if isvarargtype(p)
+                if isdefined(p, :N)
+                    # only a type variable that is the whole length (not e.g. in a `Union`)
+                    N = p.N
+                    # `Vararg{Union{}, N}` in a tuple type is only valid for `N == 0`
+                    N === v && isdefined(p, :T) && p.T === Bottom && return 0x00
+                    accepted &= (N !== v && has_typevar(N, v)) ? 0x00 :
+                        accepted_tparams_in(N, v, TPARAM_LENGTH, seen, inner)
+                else
+                    direct = TPARAM_ANY
+                end
+                isdefined(p, :T) || continue
+                p = p.T
+            end
+            k = accepted_tparams_in(p, v, direct, seen, inner)
+            # a `Union` of type variables is `Union{}` if all of them are
+            if direct & TPARAM_BOTTOM == 0x00 && isa(p, Union) &&
+               all(@nospecialize(x) -> isa(x, TypeVar), uniontypes(p))
+                k &= ~TPARAM_BOTTOM
+            end
+            accepted &= k
+        end
+        return accepted
+    elseif tn === _NAMEDTUPLE_NAME
+        # the names are checked only once the field types have no free type variables, so if
+        # those are a type variable, `apply_type_nothrow` checks the names together with them
+        # (otherwise the number of names must match them, which is not known here)
+        names, types = t.parameters[1], t.parameters[2]
+        if has_typevar(names, v)
+            # a type that contains `v` is not a tuple of names
+            names === v && isa(types, TypeVar) || return 0x00
+            accepted &= TPARAM_ANY
+        end
+        if has_typevar(types, v)
+            if types === v
+                accepted &= TPARAM_FIELDTYPES
+            elseif tparam_class(names) == TPARAM_NAMES && isa(types, DataType) &&
+                   types.name === Tuple.name && !isvatuple(types) &&
+                   length(types.parameters) == length(names)
+                accepted &= accepted_tparams(types, v, seen, inner)
+            else
+                return 0x00
+            end
+        end
+        return accepted
+    end
+    ismemory = tn === GenericMemory.body.body.body.name ||
+               tn === GenericMemoryRef.body.body.body.name
+    wparams = (unwrap_unionall(tn.wrapper)::DataType).parameters
+    for i = 1:length(t.parameters)
+        p = t.parameters[i]
+        has_typevar(p, v) || continue
+        if ismemory && i != 2
+            # the `kind` and the `addrspace` of a `GenericMemory`
+            accepted &= p === v ? (i == 1 ? TPARAM_SYMBOL : TPARAM_ADDRSPACE) : 0x00
+            continue
+        end
+        # the declared bounds of the type are checked as well, which are those of `v` itself
+        # when `t` is the type or a partial application of it
+        wv = wparams[i]::TypeVar
+        if !(wv.lb === Bottom && wv.ub === Any) && wv !== v
+            p === v || return 0x00
+            (has_free_typevars(wv.lb) || has_free_typevars(wv.ub)) && return 0x00
+            (has_free_typevars(v.lb) || has_free_typevars(v.ub)) && return 0x00
+            (wv.lb <: v.lb && v.ub <: wv.ub) || return 0x00
+        end
+        # and so are the other parameters against bounds that depend on this one
+        for j = 1:length(wparams)
+            wj = wparams[j]::TypeVar
+            if j != i && (has_typevar(wj.lb, wv) || has_typevar(wj.ub, wv))
+                t.parameters[j] === wj || return 0x00
+            end
+        end
+        accepted &= accepted_tparams_in(p, v, TPARAM_ANY, seen, inner)
+    end
+    # The supertype is instantiated with these parameters as well. `t.super` can be unset, e.g. in
+    # the bound of a type variable that was loaded from a package image.
+    return accepted & accepted_tparams_in(supertype(t), v, 0x00, seen, inner)
+end
+# the classes of parameters for `v` that are valid in `p`, a part of a type where the classes
+# `direct` are valid
+accepted_tparams_in(@nospecialize(p), v::TypeVar, direct::UInt8, seen::IdSet{Any},
+                    inner::Vector{UnionAll}) =
+    p === v ? direct : has_typevar(p, v) ? accepted_tparams(p, v, seen, inner) : TPARAM_UNUSED
+
+# the class of the parameter `x` (see `accepted_tparams`), or `0x00` if it is not valid
+function tparam_class(@nospecialize x)
+    x === Bottom && return TPARAM_BOTTOM
+    isa(x, Type) && return TPARAM_TYPE
+    isa(x, Int) && return x >= 0 ? TPARAM_LENGTH : TPARAM_NONTYPE
+    isa(x, Symbol) && return TPARAM_SYMBOL
+    isa(x, Core.AddrSpace) && return TPARAM_ADDRSPACE
+    valid_tparam(x) || return 0x00
+    if isa(x, Tuple)
+        for i = 1:nfields(x)
+            xi = getfield(x, i)
+            isa(xi, Symbol) || return TPARAM_NONTYPE
+            for j = 1:(i-1)
+                xi === getfield(x, j) && return TPARAM_NONTYPE
+            end
+        end
+        return TPARAM_NAMES
+    end
+    return TPARAM_NONTYPE
+end
+
+# the classes of the parameters of type `t` that are not types (see `accepted_tparams`)
+function tparam_nontype_classes(@nospecialize t)
+    classes = 0x00
+    hasintersect(t, Int) && (classes |= TPARAM_LENGTH | TPARAM_NONTYPE)
+    hasintersect(t, Symbol) && (classes |= TPARAM_SYMBOL)
+    hasintersect(t, Core.AddrSpace) && (classes |= TPARAM_ADDRSPACE)
+    hasintersect(t, Tuple) && (classes |= TPARAM_NAMES | TPARAM_NONTYPE)
+    t <: Union{Type, Int, Symbol, Core.AddrSpace, Tuple} || (classes |= TPARAM_NONTYPE)
+    return classes
+end
+
+# Whether the parameter `ai` is valid as the field types of a `NamedTuple` with `n` names, i.e.
+# it is a tuple `DataType` with `n` fields (or `Union{}` if `n > 0`). A `Type{T}` value may be
+# any type `== T`, e.g. a `Union` of tuple types, unless it is the result of `typeof`.
+function namedtuple_fieldtypes_nothrow(@nospecialize(ai), n::Int, istypeof::Bool)
+    if isa(ai, Const) || isTypeEgal(ai)
+        T = isa(ai, Const) ? ai.val : type_parameter(ai)
+        T === Bottom && return n > 0
+        return isa(T, DataType) && T.name === Tuple.name && !isvatuple(T) &&
+               length(T.parameters) == n
+    elseif isa(ai, Union)
+        return namedtuple_fieldtypes_nothrow(ai.a, n, istypeof) &&
+               namedtuple_fieldtypes_nothrow(ai.b, n, istypeof)
+    end
+    istypeof || return false
+    T = instanceof_tfunc(ai, false)[1]
+    return T !== Bottom && T <: NTuple{n, Any}
+end
+
+"""
+    apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, rt, istypeof=nothing)::Bool
+
+Whether `Core.apply_type` with `argtypes` (and the result `rt`) is known not to throw. If
+`istypeof(i)` is `true`, the `i`-th argument is known to be the result of `typeof`, i.e. a
+concrete `DataType`.
+"""
+function apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospecialize(rt),
+                            @nospecialize(istypeof=nothing))
+    (rt === Bottom || rt === Type) && return false
     length(argtypes) >= 1 || return false
     headtypetype = argtypes[1]
     if isa(headtypetype, Const)
         headtype = headtypetype.val
-    elseif isconstType(headtypetype)
+    elseif isegalType(headtypetype)
         headtype = type_parameter(headtypetype)
     else
         return false
     end
     # We know the apply_type is well formed. Otherwise our rt would have been
     # Bottom (or Type).
-    (headtype === Union) && return true
+    if headtype === Union
+        # `Union{T}` is `T` itself, which must still be a type or a type variable
+        return length(argtypes) != 2 || ⊑(𝕃, widenconst(argtypes[2]), Union{Type,TypeVar})
+    end
     headtype === TypeEq && return typeeq_apply_type_nothrow(𝕃, argtypes)
     headtype === Core.TypeEgal && return typeegal_apply_type_nothrow(𝕃, argtypes)
     # before looking at `rt`, which is also a `Const` if one arm of a union split throws
     headtype === Tuple && return tuple_apply_type_nothrow(argtypes)
-    isa(rt, Const) && return true
+    # If every parameter is known (or known up to `==`), `apply_type_tfunc` instantiated the
+    # type with them, so that `rt` would have been `Bottom` if that had thrown. (This is not exact
+    # for the length of a `Vararg`: it can be a `Union`, but not a tuple type that is `==` to it.)
+    allexact = true
+    for i = 2:length(argtypes)
+        ai = widenslotwrapper(argtypes[i])
+        if isa(ai, Const)
+            v = ai.val
+            allexact &= isa(v, Type) || isa(v, TypeVar) || valid_tparam(v)
+        else
+            allexact &= isa(ai, PartialTypeVar) || (isType(ai) && !has_free_typevars(ai))
+        end
+    end
+    # (a `Const` result of union splitting does not mean that every split succeeded)
+    isa(rt, Const) && allexact && return true
+    # TODO: implement optimization for isvarargtype(headtype) (which is valid but is not a UnionAll)
+    isa(headtype, UnionAll) || return false
+    allexact && return true
+    uw = unwrap_unionall(headtype)
     u = headtype
-    # TODO: implement optimization for isvarargtype(u) occurrences (which are valid but are not UnionAll)
     for i = 2:length(argtypes)
         isa(u, UnionAll) || return false
         ai = widenconditional(argtypes[i])
-        if ⊑(𝕃, ai, TypeVar) || ai === DataType
+        v = u.var
+        # the classes of parameters that `apply_type` accepts where `v` occurs, including the
+        # bounds of the type variables that follow it
+        inner = UnionAll[]
+        accepted = accepted_tparams_in(u.body, v, 0x00, IdSet{Any}(), inner)
+        for t in inner # this can add to `inner`
+            accepted &= accepted_tparams_in(t.body, t.var, 0x00, IdSet{Any}(), inner)
+        end
+        accepted == 0x00 && return false
+        unconstrained = v.lb === Bottom && v.ub === Any
+        if ⊑(𝕃, ai, TypeVar)
             # We don't know anything about the bounds of this typevar, but as
             # long as the UnionAll is not constrained, that's ok.
-            if !(u.var.lb === Union{} && u.var.ub === Any)
-                return false
+            unconstrained || return false
+        elseif accepted == TPARAM_FIELDTYPES
+            names = isa(uw, DataType) && uw.name === _NAMEDTUPLE_NAME && uw.parameters[2] === v ?
+                uw.parameters[1] : nothing
+            if i == 3 && names === headtype.var
+                # `NamedTuple{names, T}`
+                names = argtypes[2]
+                names = isa(names, Const) ? names.val : nothing
             end
+            tparam_class(names) == TPARAM_NAMES || return false
+            namedtuple_fieldtypes_nothrow(ai, length(names),
+                istypeof !== nothing && istypeof(i)::Bool) || return false
+            if isa(ai, Const) || isTypeEgal(ai)
+                (has_free_typevars(v.lb) || has_free_typevars(v.ub)) && return false
+                T = isa(ai, Const) ? ai.val : type_parameter(ai)
+                v.lb <: T <: v.ub || return false
+            else
+                isa(v.ub, Type) && !has_free_typevars(v.ub) && v.lb === Bottom || return false
+                instanceof_tfunc(ai, false)[1] <: v.ub || return false
+            end
+        elseif ai === DataType
+            accepted & TPARAM_TYPE == 0x00 && return false
+            unconstrained || return false
         elseif (isa(ai, Const) && isa(ai.val, Type)) || isconstType(ai)
             ai = isa(ai, Const) ? ai.val : type_parameter(ai)
-            if has_free_typevars(u.var.lb) || has_free_typevars(u.var.ub)
+            accepted & tparam_class(ai) == 0x00 && return false
+            if has_free_typevars(v.lb) || has_free_typevars(v.ub)
                 return false
             end
-            if !(u.var.lb <: ai <: u.var.ub)
+            if !(v.lb <: ai <: v.ub)
                 return false
             end
+        elseif isa(ai, Const)
+            # a value that is not a type is valid only for an unconstrained type variable
+            accepted & tparam_class(ai.val) == 0x00 && return false
+            unconstrained || return false
         else
+            t = widenconst(ai)
             T, exact, _, istype = instanceof_tfunc(ai, false)
             if T === Bottom
-                if !(u.var.lb === Union{} && u.var.ub === Any)
-                    return false
-                end
-                if !valid_tparam_type(widenconst(ai))
+                # `ai` is not a type with instances, but it may be `Union{}` or e.g. `Type{1}`
+                classes = tparam_nontype_classes(t)
+                isa(Bottom, t) && (classes |= TPARAM_BOTTOM)
+                hasintersect(t, Type) && (classes |= TPARAM_TYPE)
+                classes & ~accepted == 0x00 || return false
+                unconstrained || return false
+                if !valid_tparam_type(t)
                     return false
                 end
             else
                 istype || return false
-                if isa(u.var.ub, TypeVar)
+                # `Type{T}` includes `Union{}` for any `T >: Union{}`, but `typeof` never
+                # returns it
+                if isa(Bottom, t) && !(istypeof !== nothing && istypeof(i)::Bool)
+                    classes = TPARAM_BOTTOM | TPARAM_TYPE
+                else
+                    classes = TPARAM_TYPE
+                end
+                classes & ~accepted == 0x00 || return false
+                if isa(v.ub, TypeVar) || has_free_typevars(v.lb) || has_free_typevars(v.ub)
                     return false
                 end
                 Tub = T
                 while isa(Tub, TypeVar)
                     Tub = Tub.ub
                 end
-                if !(Tub <: u.var.ub)
+                if !(Tub <: v.ub)
                     return false
                 end
-                if exact ? !(u.var.lb <: T) : !(u.var.lb === Bottom)
+                if exact ? !(v.lb <: T) : !(v.lb === Bottom)
                     return false
                 end
             end
@@ -2073,7 +2378,7 @@ function apply_type_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any};
     headtypetype = widenslotwrapper(headtypetype)
     if isa(headtypetype, Const)
         headtype = headtypetype.val
-    elseif isconstType(headtypetype)
+    elseif isegalType(headtypetype)
         headtype = type_parameter(headtypetype)
     elseif isTypeEq(headtypetype)
         # an `==`-only head cannot be pinned down; a `Union` head can also collapse
@@ -2119,6 +2424,7 @@ function apply_type_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any};
             ai = argtypes[i]
             if isTypeEgal(ai)
                 aty = type_parameter(ai)
+                allconst &= isconstType(ai)
             elseif isTypeEq(ai)
                 aty = type_parameter(ai)
                 # `Union` instantiation does not canonicalize its arguments the
@@ -2138,15 +2444,16 @@ function apply_type_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any};
     if headtype === Core.TypeEgal
         return typeegal_apply_type_tfunc(𝕃, argtypes)
     end
+    anyeq = !(isa(headtypetype, Const) || isconstType(headtypetype))
     if 1 < unionsplitcost(𝕃, argtypes) ≤ max_union_splitting
         rt = Bottom
         for split_argtypes = switchtupleunion(𝕃, argtypes)
-            this_rt = widenconst(_apply_type_tfunc(𝕃, headtype, split_argtypes))
+            this_rt = widenconst(_apply_type_tfunc(𝕃, headtype, split_argtypes, anyeq))
             rt = Union{rt, this_rt}
         end
         return rt
     end
-    return _apply_type_tfunc(𝕃, headtype, argtypes)
+    return _apply_type_tfunc(𝕃, headtype, argtypes, anyeq)
 end
 
 function apply_type_arg_value(@nospecialize(t))
@@ -2186,7 +2493,9 @@ function partial_typeofvararg_value(@nospecialize(t))
     end
 end
 
-@nospecs function _apply_type_tfunc(𝕃::AbstractLattice, headtype, argtypes::Vector{Any})
+# `anyeq`: the head, or some argument (see below), is only known up to type equality (`==`),
+# or up to the `TypeVar`s that it holds
+@nospecs function _apply_type_tfunc(𝕃::AbstractLattice, headtype, argtypes::Vector{Any}, anyeq::Bool)
     largs = length(argtypes)
     istuple = headtype === Tuple
     if !istuple && !isa(headtype, UnionAll) && !isvarargtype(headtype)
@@ -2195,7 +2504,6 @@ end
     uw = unwrap_unionall(headtype)
     uncertain = false
     canconst = true
-    anyeq = false # some argument is only known up to type equality (`==`)
     tparams = Any[]
     outervars = TypeVar[]
 
@@ -2217,6 +2525,7 @@ end
     for i = 2:largs
         ai = widenslotwrapper(argtypes[i])
         if isTypeEgal(ai)
+            anyeq |= !isconstType(ai)
             push!(tparams, type_parameter(ai))
         elseif isTypeEq(ai)
             aip1 = type_parameter(ai)
@@ -2464,7 +2773,7 @@ end
     memt = tmeet(𝕃, instanceof_tfunc(memtype, true)[1], GenericMemory)
     memt == Union{} && return memt
     # PartialStruct so that loads of Const `length` get inferred
-    return PartialStruct(𝕃, memt, Union{Nothing,Bool}[false,false], Any[memlen, Ptr{Nothing}])
+    return PartialStruct(𝕃, memt, Union{Nothing,Bool}[false,false], Any[widenslotwrapper(memlen), Ptr{Nothing}])
 end
 add_tfunc(Core.memorynew, 2, 2, memorynew_tfunc, 10)
 
@@ -2595,7 +2904,7 @@ end
         if isa(m, DataType)
             T = m.parameters[2]
             valid_as_lattice(T, true) || return Bottom
-            return rewrap_unionall(T, m0)
+            return rewrap_fieldtype(T, m0)
         end
     end
     return Any
@@ -2652,6 +2961,10 @@ end
        !is_valid_oc_argtype(argt, source.val)
         return Bottom
     end
+
+    # A call checks the arguments and the return value against the declared types, so it can
+    # only be inferred from the source if these types are known exactly.
+    (argt_exact && ub_exact) || return t
 
     return PartialOpaque(t, tuple_tfunc(𝕃, env), mi, source.val)
 end
@@ -2724,6 +3037,7 @@ function memoryrefop_builtin_common_nothrow(𝕃::AbstractLattice, argtypes::Vec
     boundscheck = argtypes[3 + ismemoryset]
     memtype = widenconst(argtypes[1])
     memoryref_builtin_common_typecheck(𝕃, boundscheck, memtype, order) || return false
+    memoryref_order_nothrow(memtype, order, #=storing=#ismemoryset || f === memoryrefunset!) || return false
     if ismemoryset
         # Additionally check element type compatibility
         memoryset_typecheck(𝕃, memtype, argtypes[2]) || return false
@@ -2766,6 +3080,18 @@ end
 @nospecs function memoryref_builtin_common_typecheck(𝕃::AbstractLattice, boundscheck, memtype, order)
     ⊑ = partialorder(𝕃)
     return boundscheck ⊑ Bool && memtype ⊑ GenericMemoryRef && order ⊑ Symbol
+end
+
+# The order has to fit the memory, also if the bounds check is disabled.
+@nospecs function memoryref_order_nothrow(memtype, order, storing::Bool)
+    isa(order, Const) || return false
+    order = get_atomic_order(order.val::Symbol, #=loading=#!storing, storing)
+    if memtype <: GenericMemoryRef{:not_atomic}
+        return order === MEMORY_ORDER_NOTATOMIC
+    elseif memtype <: GenericMemoryRef{:atomic}
+        return order !== MEMORY_ORDER_NOTATOMIC && order !== MEMORY_ORDER_INVALID
+    end
+    return false
 end
 
 function memorynew_nothrow(argtypes::Vector{Any})
@@ -3055,6 +3381,20 @@ function is_lazy_datatype_field_argtype(@nospecialize(obj), @nospecialize(name))
     return fidx == DATATYPE_SUPER_FIELDINDEX || fidx == DATATYPE_TYPES_FIELDINDEX
 end
 
+# Whether `argtypes` (an object and a field name) may access a field of a `Core.TypeName` that is not `const`,
+# such as `max_methods`. Every value leads to its `TypeName` (`typeof(x).name`), including types and functions,
+# which are mutation free. So these fields are global state, although `TypeName` is marked as mutation free
+# too, and `:inaccessiblememonly` must not be refined to ignore an access to them.
+function is_typename_state_access(argtypes::Vector{Any})
+    isempty(argtypes) && return false
+    obj = unwrapva(argtypes[1])
+    hasintersect(widenconst_split(ignorelimited(obj)), Core.TypeName) || return false
+    name = length(argtypes) < 2 ? nothing : argtypes[2]
+    name isa Const || return true
+    fidx = _getfield_fieldindex(Core.TypeName, name)
+    return fidx !== nothing && !isconst(Core.TypeName, fidx)
+end
+
 function isdefined_effects(𝕃::AbstractLattice, argtypes::Vector{Any})
     # consistent if the first arg is immutable
     na = length(argtypes)
@@ -3075,7 +3415,7 @@ function isdefined_effects(𝕃::AbstractLattice, argtypes::Vector{Any})
         consistent = ALWAYS_FALSE
     end
     nothrow = isdefined_nothrow(𝕃, argtypes)
-    if hasintersect(widenconst(wobj), Module)
+    if hasintersect(widenconst(wobj), Module) || is_typename_state_access(argtypes)
         inaccessiblememonly = ALWAYS_FALSE
     elseif is_mutation_free_argtype(wobj)
         inaccessiblememonly = ALWAYS_TRUE
@@ -3152,6 +3492,8 @@ function getfield_effects(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospeci
     end
     bcheck = getfield_boundscheck(argtypes)
     nothrow = getfield_nothrow(𝕃, argtypes, bcheck)
+    # `singletonname` is only set while the type is being created, so reading it is `:consistent`
+    typename_state = is_typename_state_access(argtypes) && argtypes[2] !== Const(:singletonname)
     if is_relocatable_ptr_field(argtypes[1], argtypes[2])
         if !ismutabletype(widenconst_split(obj)) || is_mutation_free_argtype(obj)
             # access to immutable / mutation-free types is not modelled by `inaccessiblememonly`
@@ -3163,6 +3505,8 @@ function getfield_effects(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospeci
     elseif is_immutable_argtype(obj) || is_const_field_argtype(obj, argtypes[2])
         # :consistent if the argtype is immutable or the field is const
         consistent = ALWAYS_TRUE
+    elseif typename_state
+        consistent = ALWAYS_FALSE
     elseif is_mutation_free_argtype(obj)
         # or if the object is mutation free, unless a lazily filled slot may throw now and succeed later
         consistent = nothrow || !is_lazy_datatype_field_argtype(obj, argtypes[2]) ?
@@ -3186,6 +3530,8 @@ function getfield_effects(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospeci
         inaccessiblememonly = ALWAYS_FALSE
     elseif is_relocatable_ptr_field(argtypes[1], argtypes[2])
         inaccessiblememonly = INACCESSIBLEMEM_OR_ARGMEMONLY
+    elseif typename_state
+        inaccessiblememonly = ALWAYS_FALSE
     elseif is_immutable_argtype(obj) || is_mutation_free_argtype(obj) || is_const_field_argtype(obj, argtypes[2])
         # a field that never changes is not mutable memory
         inaccessiblememonly = ALWAYS_TRUE
@@ -3381,6 +3727,9 @@ function builtin_effects(𝕃::AbstractLattice, @nospecialize(f::Builtin), argty
         nothrow = builtin_nothrow(𝕃, f, argtypes, rt)
         if contains_is(_INACCESSIBLEMEM_BUILTINS, f)
             inaccessiblememonly = ALWAYS_TRUE
+        elseif (f === setfield! || f === swapfield! || f === modifyfield! || f === replacefield!) &&
+               is_typename_state_access(argtypes)
+            inaccessiblememonly = ALWAYS_FALSE
         elseif contains_is(_ARGMEM_BUILTINS, f)
             inaccessiblememonly = INACCESSIBLEMEM_OR_ARGMEMONLY
         else
@@ -3483,7 +3832,7 @@ function builtin_tfunction(interp::AbstractInterpreter, @nospecialize(f), argtyp
                            sv::Union{AbsIntState, Nothing})
     𝕃ᵢ = typeinf_lattice(interp)
     # Early constant evaluation for foldable builtins with all const args
-    if isa(f, IntrinsicFunction) ? is_pure_intrinsic_infer(f) : (contains_is(_PURE_BUILTINS, f) || (contains_is(_CONSISTENT_BUILTINS, f) && contains_is(_EFFECT_FREE_BUILTINS, f)))
+    if isa(f, IntrinsicFunction) ? (is_pure_intrinsic_infer(f) && intrinsic_noub(f, argtypes)) : (contains_is(_PURE_BUILTINS, f) || (contains_is(_CONSISTENT_BUILTINS, f) && contains_is(_EFFECT_FREE_BUILTINS, f)))
         if is_all_const_arg(argtypes, 1)
             argvals = collect_const_args(argtypes, 1)
             try
@@ -3566,28 +3915,47 @@ _iszero(@nospecialize x) = x === Intrinsics.xor_int(x, x)
 _isneg1(@nospecialize x) = _iszero(Intrinsics.not_int(x))
 _istypemin(@nospecialize x) = !_iszero(x) && Intrinsics.neg_int(x) === x
 
+# Whether the builtin `f` writes to the memory of an array or to a pointer. That memory can be
+# read-only, such as a file mapped with `Mmap`, and then the write throws a `ReadOnlyMemoryError`.
+# The builtins that are missing here, such as `memoryrefswap!`, have the exception type `Any`.
+function may_write_readonly_memory(@nospecialize(f))
+    return f === memoryrefset! || f === memoryrefunset! || f === unsafe_memoryrefstore! ||
+        f === Intrinsics.pointerset || f === Intrinsics.atomic_pointerset ||
+        f === Intrinsics.atomic_pointerswap || f === Intrinsics.atomic_pointerreplace ||
+        # an atomic load of 16 bytes can be a `cmpxchg16b`, which needs write access
+        f === Intrinsics.atomic_pointerref
+end
+
 function builtin_exct(𝕃::AbstractLattice, @nospecialize(f::Builtin), argtypes::Vector{Any}, @nospecialize(rt))
     if isa(f, IntrinsicFunction)
         return intrinsic_exct(𝕃, f, argtypes)
     elseif f === Core._svec_ref
-        return BoundsError
+        ⊑ = partialorder(𝕃)
+        if length(argtypes) == 2 && !isvarargtype(argtypes[2]) &&
+                argtypes[1] ⊑ SimpleVector && argtypes[2] ⊑ Int
+            return BoundsError
+        end
     end
     return Any
 end
 
+# Whether the operands are known to be valid for the division `f`. If they are not,
+# `checked_*` intrinsics throw, and the others have undefined behavior.
 function div_nothrow(f::IntrinsicFunction, @nospecialize(arg1), @nospecialize(arg2))
     isa(arg2, Const) || return false
     den_val = arg2.val
     _iszero(den_val) && return false
-    f !== Intrinsics.checked_sdiv_int && return true
+    # Only `checked_srem_int` defines the remainder of typemin(T)/-1
+    (f === Intrinsics.checked_sdiv_int || f === Intrinsics.sdiv_int ||
+     f === Intrinsics.srem_int) || return true
     # Nothrow as long as we additionally don't do typemin(T)/-1
     return !_isneg1(den_val) || (isa(arg1, Const) && !_istypemin(arg1.val))
 end
 
 function known_is_valid_intrinsic_elptr(𝕃::AbstractLattice, @nospecialize(ptr))
     ptrT = typeof_tfunc(𝕃, ptr)
-    isa(ptrT, Const) || return false
-    return is_valid_intrinsic_elptr(ptrT.val)
+    isa(ptrT, Const) && ptrT.val <: Ptr || return false
+    return is_valid_intrinsic_elptr(pointer_eltype(ptr))
 end
 
 function intrinsic_exct(𝕃::AbstractLattice, f::IntrinsicFunction, argtypes::Vector{Any})
@@ -3621,7 +3989,7 @@ function intrinsic_exct(𝕃::AbstractLattice, f::IntrinsicFunction, argtypes::V
         warg1 = widenconst(arg1)
         warg2 = widenconst(arg2)
         if !(warg1 === warg2 && isprimitivetype(warg1))
-            return Union{TypeError, DivideError}
+            return Union{ErrorException, DivideError}
         end
         if !div_nothrow(f, arg1, arg2)
             return DivideError
@@ -3667,6 +4035,7 @@ function intrinsic_exct(𝕃::AbstractLattice, f::IntrinsicFunction, argtypes::V
         if !(nbits === xnbits || (ty === Bool && xnbits === 8) || (xty === Bool && nbits === 8))
             return ErrorException
         end
+        bitcast_addrspaces_valid(ty, xty) === true || return ErrorException
         return Union{}
     end
 
@@ -3765,6 +4134,20 @@ function intrinsic_nothrow(f::IntrinsicFunction, argtypes::Vector{Any})
     return intrinsic_exct(SimpleInferenceLattice.instance, f, argtypes) === Union{}
 end
 
+# Query whether the given intrinsic is free of undefined behavior. This only models division.
+function intrinsic_noub(f::IntrinsicFunction, argtypes::Vector{Any})
+    (f === Intrinsics.sdiv_int || f === Intrinsics.udiv_int ||
+     f === Intrinsics.srem_int || f === Intrinsics.urem_int) || return true
+    (length(argtypes) == 2 && !hasvarargtype(argtypes)) || return false
+    arg1, arg2 = argtypes[1], argtypes[2]
+    isa(arg2, Const) || return false
+    T = typeof(arg2.val)
+    if !(isprimitivetype(T) && hasintersect(widenconst(arg1), T))
+        return true # must throw and noub
+    end
+    return div_nothrow(f, arg1, arg2)
+end
+
 function _is_effect_free_infer(f::IntrinsicFunction)
      return !(f === Intrinsics.pointerset ||
               f === Intrinsics.atomic_pointerref ||
@@ -3808,7 +4191,8 @@ function intrinsic_effects(f::IntrinsicFunction, argtypes::Vector{Any})
     end
     nothrow = intrinsic_nothrow(f, argtypes)
     inaccessiblememonly = is_effect_free && !(f === Intrinsics.pointerref) ? ALWAYS_TRUE : ALWAYS_FALSE
-    return Effects(EFFECTS_TOTAL; consistent, effect_free, nothrow, inaccessiblememonly)
+    noub = intrinsic_noub(f, argtypes) ? ALWAYS_TRUE : ALWAYS_FALSE
+    return Effects(EFFECTS_TOTAL; consistent, effect_free, nothrow, inaccessiblememonly, noub)
 end
 
 # TODO: this function is a very buggy and poor model of the return_type function
@@ -3853,11 +4237,11 @@ function return_type_tfunc(interp::AbstractInterpreter, argtypes::Vector{Any}, s
         # declared by the OC type without inspecting the opaque closure source.
         uaft = unwrap_unionall(aftw)
         if isa(uaft, DataType) && aftw <: Core.OpaqueClosure
-            ocargt = rewrap_unionall(uaft.parameters[1], aftw)
+            ocargt = rewrap_fieldtype(uaft.parameters[1], aftw)
             if !hasintersect(af_argtype, ocargt)
                 return Future(CallMeta(Const(Union{}), Union{}, RT_CALL_EFFECTS, NoCallInfo()))
             end
-            ocrt = rewrap_unionall(uaft.parameters[2], aftw)
+            ocrt = rewrap_fieldtype(uaft.parameters[2], aftw)
             if aftw isa DataType
                 return Future(CallMeta(Const(ocrt), Union{}, RT_CALL_EFFECTS, NoCallInfo()))
             else
@@ -3921,7 +4305,12 @@ end
 # a simplified model of abstract_call_gf_by_type for applicable
 function abstract_applicable(interp::AbstractInterpreter, argtypes::Vector{Any}, sv::AbsIntState)
     length(argtypes) < 2 && return Future(CallMeta(Bottom, ArgumentError, EFFECTS_THROWS, NoCallInfo()))
-    isvarargtype(argtypes[2]) && return Future(CallMeta(Bool, ArgumentError, EFFECTS_THROWS, NoCallInfo()))
+    # If the answer isn't known, no edge is added. So nothing would invalidate the answer of a concrete
+    # evaluation when a method is added or deleted, and this must not be `:foldable`.
+    unknown_effects = Effects(EFFECTS_TOTAL; consistent=ALWAYS_FALSE)
+    if isvarargtype(argtypes[2])
+        return Future(CallMeta(Bool, ArgumentError, Effects(unknown_effects; nothrow=false), NoCallInfo()))
+    end
     argtypes = argtypes[2:end]
     atype = argtypes_to_type(argtypes)
     info = NoCallInfo()
@@ -3949,7 +4338,7 @@ function abstract_applicable(interp::AbstractInterpreter, argtypes::Vector{Any},
             end
         end
     end
-    return Future(CallMeta(rt, Union{}, EFFECTS_TOTAL, info))
+    return Future(CallMeta(rt, Union{}, rt === Bool ? unknown_effects : EFFECTS_TOTAL, info))
 end
 add_tfunc(applicable, 1, INT_INF, @nospecs((𝕃::AbstractLattice, f, args...)->Bool), 40)
 
@@ -3994,13 +4383,13 @@ end
 # N.B.: typename maps type equivalence classes to a single value
 function typename_static(@nospecialize(t))
     t isa Const && return _typename(t.val)
-    t isa Conditional && return Bool.name
     t = unwrap_unionall(widenconst(t))
     return isType(t) ? _typename(type_parameter(t)) : Core.TypeName
 end
 
 function global_order_exct(@nospecialize(o), loading::Bool, storing::Bool)
     if !(o isa Const)
+        o = widenconst(o)
         if o === Symbol
             return ConcurrencyViolationError
         elseif !hasintersect(o, Symbol)
@@ -4020,6 +4409,19 @@ function global_order_exct(@nospecialize(o), loading::Bool, storing::Bool)
     else
         return TypeError
     end
+end
+
+# the same for the two orders of an operation that stores only on success
+function global_order_exct(@nospecialize(success), @nospecialize(failure))
+    exct = Union{global_order_exct(success, #=loading=#true, #=storing=#true),
+                 global_order_exct(failure, #=loading=#true, #=storing=#false)}
+    if exct === Union{}
+        # each is valid, but the one for failure must not be stronger than the one for success
+        success_order = get_atomic_order((success::Const).val::Symbol, #=loading=#true, #=storing=#true)
+        failure_order = get_atomic_order((failure::Const).val::Symbol, #=loading=#true, #=storing=#false)
+        failure_order.x > success_order.x && return ConcurrencyViolationError
+    end
+    return exct
 end
 
 @nospecs function get_binding_type_nothrow(𝕃::AbstractLattice, M, s)

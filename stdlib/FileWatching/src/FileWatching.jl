@@ -599,11 +599,14 @@ Base.stat(pfw::PollingFileWatcher) = Base.Filesystem.checkstat(@lock pfw.notify 
 
 # n.b. this _wait may return spuriously early with a timedout event
 function _wait(fdw::_FDWatcher, mask::FDEvent, tok::Base.MaybeToken)
-    iolock_begin()
     preserve_handle(fdw)
-    lock(fdw.notify)
-    locked = true
+    locked = false
     try
+        # Every exit from the `try` releases the iolock, so take it inside:
+        # leaving the `try` restores the sigatomic level from its entry
+        iolock_begin()
+        lock(fdw.notify)
+        locked = true
         events = FDEvent(fdw.events & mask.events)
         if !isopen(fdw) # !open
             throw(EOFError())
@@ -1018,7 +1021,7 @@ Monitor a file for changes by polling every `interval_s` seconds until a change 
 `timeout_s` seconds have elapsed. The `interval_s` should be a long period; the default is
 5.007 seconds.
 
-Returns a pair of status objects `(previous, current)` when a change is detected.
+Return a pair of status objects `(previous, current)` when a change is detected.
 The `previous` status is always a `StatStruct`, but it may have all of the fields zeroed
 (indicating the file didn't previously exist, or wasn't previously accessible).
 

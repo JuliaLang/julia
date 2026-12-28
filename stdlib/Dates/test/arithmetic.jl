@@ -373,6 +373,22 @@ end
     @test t + Dates.Millisecond(1) == Dates.Time(0, 0, 0, 1)
     @test t + Dates.Microsecond(1) == Dates.Time(0, 0, 0, 0, 1)
     @test_throws MethodError t + Dates.Day(1)
+    @testset "Periods whose length in nanoseconds overflows Int64" begin
+        @test t + Dates.Hour(2562048) == t
+        @test t - Dates.Hour(2562048) == t
+        @test t + Dates.Second(10000000000) == Dates.Time(17, 46, 40)
+        @test t - Dates.Second(10000000000) == Dates.Time(6, 13, 20)
+        # Here only the sum overflows
+        @test Dates.Time(12) + Dates.Nanosecond(typemax(Int64)) == Dates.Time(11, 47, 16, 854, 775, 807)
+        day = big(Dates.value(Dates.Nanosecond(Dates.Day(1))))
+        for P in (Dates.Hour, Dates.Minute, Dates.Second, Dates.Millisecond, Dates.Microsecond, Dates.Nanosecond),
+            n in (typemin(Int64), typemin(Int64) + 1, -Int64(10)^17, Int64(10)^17, typemax(Int64) - 1, typemax(Int64)),
+            t in (typemin(Dates.Time), Dates.Time(12), typemax(Dates.Time))
+            ns = n * big(Dates.value(Dates.Nanosecond(P(1))))
+            @test t + P(n) == Dates.Time(Dates.Nanosecond(mod(Dates.value(t) + ns, day)))
+            @test t - P(n) == Dates.Time(Dates.Nanosecond(mod(Dates.value(t) - ns, day)))
+        end
+    end
     @testset "Time-TimePeriod arithmetic inequalities" begin
         t = Dates.Time(4, 20)
         @test t - Dates.Nanosecond(1) < t
@@ -529,6 +545,23 @@ end
         @test_throws MethodError Dates.Hour(1) - t3
         @test_throws MethodError (Dates.Month(1) + Dates.Day(1)) - t1
         @test_throws MethodError (Dates.Hour(1) + Dates.Minute(1)) - t3
+    end
+    @testset "zero-dimensional arrays" begin
+        # unlike an explicit broadcast, these return an array
+        for x in (Dates.Date(2009, 1, 1), Dates.DateTime(2009, 1, 1))
+            for y in (Dates.Day(1), Dates.Month(1) + Dates.Day(1))
+                @test (fill(x) + y)::Array{typeof(x), 0} == fill(x + y)
+                @test (y + fill(x))::Array{typeof(x), 0} == fill(x + y)
+                @test (x + fill(y))::Array{typeof(x), 0} == fill(x + y)
+                @test (fill(y) + x)::Array{typeof(x), 0} == fill(x + y)
+                @test (fill(x) - y)::Array{typeof(x), 0} == fill(x - y)
+                @test (view([x], 1) + y)::Array{typeof(x), 0} == fill(x + y)
+                @test fill(x) .+ y === x + y
+            end
+            y = x - Dates.Day(1)
+            @test (fill(x) - y)::Array{typeof(x - y), 0} == fill(x - y)
+            @test (x - fill(y))::Array{typeof(x - y), 0} == fill(x - y)
+        end
     end
     @testset "TimeZone" begin
         # best we can get in Dates as there is no other tz functionality

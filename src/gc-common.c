@@ -270,17 +270,19 @@ static void jl_gc_run_finalizers_in_list(jl_task_t *ct, arraylist_t *list) JL_NO
     uint8_t bound_default = ct->bound_cancel_default;
     JL_GC_PUSH1(&bound_token);
     // empty out the first two entries for the GC frame
-    arraylist_push(list, list->items[0]);
-    arraylist_push(list, list->items[1]);
-    jl_gc_push_arraylist(ct, list);
-    void **items = list->items;
     size_t len = list->len;
+    arraylist_grow(list, 2);
+    void **items = list->items;
+    memmove(&items[2], &items[0], len * sizeof(void*));
+    jl_gc_push_arraylist(ct, list);
     JL_UNLOCK_NOGC(&finalizers_lock);
     // run finalizers in reverse order they were added, so lower-level finalizers run last
-    for (size_t i = len-4; i >= 2; i -= 2)
-        run_finalizer(ct, items[i], items[i + 1]);
-    // first entries were moved last to make room for GC frame metadata
-    run_finalizer(ct, items[len-2], items[len-1]);
+    for (size_t n = len; n > 0; n -= 2) {
+        // The frame ends with the finalizer that is running, so that
+        // `jl_gc_reregister_finalizers` can find those that are left.
+        items[0] = (void*)JL_GC_ENCODE_PUSHFINLIST(n);
+        run_finalizer(ct, items[n], items[n + 1]);
+    }
     // matches the jl_gc_push_arraylist above
     JL_GC_POP();
     ct->sticky = sticky;
@@ -297,16 +299,10 @@ JL_DLLEXPORT void jl_gc_init_finalizer_rng_state(void)
     jl_rng_split(finalizer_rngState, jl_current_task->rngState);
 }
 
-void run_finalizers(jl_task_t *ct, int finalizers_thread)
+// Runs everything in `to_finalize`. Requires the finalizers lock to be held for
+// the current thread and releases it before the first finalizer runs.
+static void run_finalizers_and_unlock(jl_task_t *ct, int finalizers_thread) JL_NOTSAFEPOINT_LEAVE_WITH_CANSAFEPOINT
 {
-    // Racy fast path:
-    // The race here should be OK since the race can only happen if
-    // another thread is writing to it with the lock held. In such case,
-    // we don't need to run pending finalizers since the writer thread
-    // will flush it.
-    if (to_finalize.len == 0)
-        return;
-    JL_LOCK_NOGC(&finalizers_lock);
     if (to_finalize.len == 0) {
         JL_UNLOCK_NOGC(&finalizers_lock);
         return;
@@ -331,10 +327,11 @@ void run_finalizers(jl_task_t *ct, int finalizers_thread)
     uint64_t last_fpctrl = jl_fpctrl_enter_default();
 
     // This releases the finalizers lock.
-    int8_t was_in_finalizer = ct->ptls->in_finalizer;
-    ct->ptls->in_finalizer = !finalizers_thread;
+    int8_t was_in_finalizer = jl_atomic_load_relaxed(&ct->ptls->in_finalizer);
+    jl_atomic_store_relaxed(&ct->ptls->in_finalizer, !finalizers_thread);
     jl_gc_run_finalizers_in_list(ct, &copied_list);
-    ct->ptls->in_finalizer = was_in_finalizer;
+    // release: `jl_gc_wait_for_running_finalizers` waits for this
+    jl_atomic_store_release(&ct->ptls->in_finalizer, was_in_finalizer);
     arraylist_free(&copied_list);
 
     memcpy(&ct->rngState[0], &save_rngState[0], sizeof(save_rngState));
@@ -345,12 +342,25 @@ void run_finalizers(jl_task_t *ct, int finalizers_thread)
     jl_fpctrl_restore(last_fpctrl);
 }
 
+void run_finalizers(jl_task_t *ct, int finalizers_thread)
+{
+    // Racy fast path:
+    // The race here should be OK since the race can only happen if
+    // another thread is writing to it with the lock held. In such case,
+    // we don't need to run pending finalizers since the writer thread
+    // will flush it.
+    if (to_finalize.len == 0)
+        return;
+    JL_LOCK_NOGC(&finalizers_lock);
+    run_finalizers_and_unlock(ct, finalizers_thread);
+}
+
 JL_DLLEXPORT void jl_gc_run_pending_finalizers(jl_task_t *ct)
 {
     if (ct == NULL)
         ct = jl_current_task;
     jl_ptls_t ptls = ct->ptls;
-    if (!ptls->in_finalizer && ptls->locks.len == 0 && ptls->finalizers_inhibited == 0 && ptls->engine_nqueued == 0) {
+    if (!jl_atomic_load_relaxed(&ptls->in_finalizer) && ptls->locks.len == 0 && ptls->finalizers_inhibited == 0 && ptls->engine_nqueued == 0) {
         run_finalizers(ct, 0);
     }
 }
@@ -409,7 +419,7 @@ JL_DLLEXPORT void jl_gc_enable_finalizers(jl_task_t *ct, int on)
 
 JL_DLLEXPORT int8_t jl_gc_is_in_finalizer(void)
 {
-    return jl_current_task->ptls->in_finalizer;
+    return jl_atomic_load_relaxed(&jl_current_task->ptls->in_finalizer);
 }
 
 static void schedule_all_finalizers(arraylist_t *flist) JL_NOTSAFEPOINT
@@ -426,13 +436,41 @@ static void schedule_all_finalizers(arraylist_t *flist) JL_NOTSAFEPOINT
     flist->len = 0;
 }
 
+// Let other threads finish the pending finalizers that they are running, so that an exit does not
+// cut them off. `jl_task_frame_noreturn` has dropped the runtime locks of this thread that they may
+// need, and has cleared `in_finalizer` of threads that run an exit themselves.
+void jl_gc_wait_for_running_finalizers(jl_task_t *ct)
+{
+    // A signal that interrupts the wait may run the exit again on this thread. Do not wait then, so
+    // that a finalizer that never returns cannot keep the process alive.
+    static _Atomic(jl_ptls_t) waiting = NULL;
+    jl_ptls_t ptls = ct->ptls;
+    if (jl_atomic_load_relaxed(&waiting) == ptls)
+        return;
+    jl_atomic_store_relaxed(&waiting, ptls);
+    // A thread that takes pending finalizers sets `in_finalizer` before it releases this lock.
+    JL_LOCK_NOGC(&finalizers_lock);
+    JL_UNLOCK_NOGC(&finalizers_lock);
+    for (int i = 0; i < jl_atomic_load_acquire(&jl_n_threads); i++) {
+        jl_ptls_t ptls2 = jl_atomic_load_relaxed(&jl_all_tls_states)[i];
+        if (ptls2 == NULL || ptls2 == ptls)
+            continue;
+        while (jl_atomic_load_acquire(&ptls2->in_finalizer)) {
+            int8_t gc_state = jl_gc_safe_enter(ptls); // the finalizer may run the GC
+            uv_sleep(1);
+            jl_gc_safe_leave(ptls, gc_state);
+        }
+    }
+    jl_atomic_store_relaxed(&waiting, NULL);
+}
+
 void jl_gc_run_all_finalizers(jl_task_t *ct)
 {
     int gc_n_threads;
     jl_ptls_t* gc_all_tls_states;
     gc_n_threads = jl_atomic_load_acquire(&jl_n_threads);
     gc_all_tls_states = jl_atomic_load_relaxed(&jl_all_tls_states);
-    // this is called from `jl_atexit_hook`; threads could still be running
+    // this is called from `jl_exit_cleanup`; threads could still be running
     // so we have to guard the finalizers' lists
     JL_LOCK_NOGC(&finalizers_lock);
     schedule_all_finalizers(&finalizer_list_marked);
@@ -441,9 +479,10 @@ void jl_gc_run_all_finalizers(jl_task_t *ct)
         if (ptls2 != NULL)
             schedule_all_finalizers(&ptls2->finalizers);
     }
-    // unlock here because `run_finalizers` locks this
-    JL_UNLOCK_NOGC(&finalizers_lock);
-    run_finalizers(ct, 1);
+    // Keep the lock until this thread has taken the whole list. Otherwise another
+    // thread could take it, and nothing would wait for that thread before the
+    // process exits.
+    run_finalizers_and_unlock(ct, 1);
 }
 
 void jl_gc_add_finalizer_(jl_ptls_t ptls, void *v, void *f) JL_NOTSAFEPOINT
@@ -472,6 +511,33 @@ void jl_gc_add_finalizer_(jl_ptls_t ptls, void *v, void *f) JL_NOTSAFEPOINT
     items[oldlen] = v;
     items[oldlen + 1] = f;
     jl_atomic_store_release((_Atomic(size_t)*)&a->len, oldlen + 2);
+}
+
+// Called by `jl_exit`, which does not return to the finalizers that `ct` is running. Register those
+// that were to run after them again, so that they run at exit with all others.
+void jl_gc_reregister_finalizers(jl_task_t *ct) JL_NOTSAFEPOINT
+{
+    // Each `exit` in a finalizer runs on top of the previous one. After this many, drop the
+    // finalizers that are left, so that the stack does not overflow.
+    static _Atomic(int) remaining_exits = 100;
+    arraylist_t lists;
+    arraylist_new(&lists, 0);
+    for (jl_gcframe_t *s = ct->gcstack; s != NULL; s = s->prev) {
+        if ((s->nroots & JL_GCFRAME_KIND_MASK) == JL_GCFRAME_FINLIST)
+            arraylist_push(&lists, s);
+    }
+    if (lists.len > 0 && jl_atomic_fetch_add_relaxed(&remaining_exits, -1) > 0) {
+        // the innermost list is registered last, so that it runs first
+        while (lists.len > 0) {
+            jl_gcframe_t *s = (jl_gcframe_t*)arraylist_pop(&lists);
+            void **items = (void**)s;
+            size_t n = JL_GC_DECODE_NROOTS(s->nroots);
+            // skip the last one, which is running (see `jl_gc_run_finalizers_in_list`)
+            for (size_t i = 2; i < n; i += 2)
+                jl_gc_add_finalizer_(ct->ptls, items[i], items[i + 1]);
+        }
+    }
+    arraylist_free(&lists);
 }
 
 JL_DLLEXPORT void jl_gc_add_ptr_finalizer(jl_ptls_t ptls, jl_value_t *v, void *f) JL_NOTSAFEPOINT
@@ -723,7 +789,8 @@ int gc_slot_to_fieldidx(void *obj, void *slot, jl_datatype_t *vt) JL_NOTSAFEPOIN
     return nf - 1;
 }
 
-int gc_slot_to_arrayidx(void *obj, void *_slot) JL_NOTSAFEPOINT
+// The index of the element that contains the slot, or -1 if the slot is not in an element
+ssize_t gc_slot_to_arrayidx(void *obj, void *_slot) JL_NOTSAFEPOINT
 {
     char *slot = (char*)_slot;
     jl_datatype_t *vt = (jl_datatype_t*)jl_typeof(obj);
@@ -744,11 +811,12 @@ int gc_slot_to_arrayidx(void *obj, void *_slot) JL_NOTSAFEPOINT
         jl_genericmemory_t *mem = (jl_genericmemory_t*)obj;
         start = (char*)mem->ptr;
         len = mem->length;
+        elsize = vt->layout->size;
     }
     else if (vt == jl_cancel_source_type) {
-        // the (strong) `parent` slots of the trailing link entries are the
-        // only slots marked as an array (see the objarray mark with stride
-        // sizeof(jl_cancel_parent_link_t) in gc-stock.c)
+        // the (strong) `parent` slots of the trailing link entries (see the
+        // objarray mark with stride sizeof(jl_cancel_parent_link_t) in
+        // gc-stock.c)
         jl_cancel_source_t *s = (jl_cancel_source_t*)obj;
         start = (char*)jl_cancel_source_links(s);
         len = s->nparents;

@@ -181,6 +181,20 @@ function multiq_insert(task::Task, priority::UInt16)
     return true
 end
 
+# Remove the task at `idx` from `heap`, whose lock the caller holds.
+function multiq_deleteat!(heap::taskheap, idx::Int32)
+    ntasks = heap.ntasks
+    @atomic :monotonic heap.ntasks = ntasks - Int32(1)
+    heap.tasks[idx] = heap.tasks[ntasks]
+    Base.unsetindex!(heap.tasks, Int(ntasks))
+    if idx < ntasks
+        multiq_sift_down(heap, idx)
+        multiq_sift_up(heap, idx)
+    end
+    @atomic :monotonic heap.priority = ntasks > 1 ? heap.tasks[1].priority : typemax(UInt16)
+    return nothing
+end
+
 yield_os_thread() = @static Sys.iswindows() ? ccall(:SwitchToThread, stdcall, Cint, ()) : ccall(:sched_yield, Cint, ())
 
 function multiq_deletemin()
@@ -239,19 +253,29 @@ function multiq_deletemin()
         end
         break
     end
-    ntasks = heap.ntasks
-    @atomic :monotonic heap.ntasks = ntasks - Int32(1)
-    heap.tasks[1] = heap.tasks[ntasks]
-    Base.unsetindex!(heap.tasks, Int(ntasks))
-    prio1 = typemax(UInt16)
-    if ntasks > 1
-        multiq_sift_down(heap, Int32(1))
-        prio1 = heap.tasks[1].priority
-    end
-    @atomic :monotonic heap.priority = prio1
+    multiq_deleteat!(heap, Int32(1))
     unlock(heap.lock)
 
     return task
+end
+
+# Take `task` out of the multiqueue, wherever it is, and return whether it was there. This is
+# a linear search, meant for error paths. Another thread can pop the task in the meantime,
+# unless the caller is running it, which pins it to this thread.
+function multiq_delete!(task::Task)
+    tpid = ccall(:jl_get_task_threadpoolid, Int8, (Any,), task)
+    tpid > -1 || return false # Foreign thread
+    for heap in heaps[tpid + 1]
+        @lock heap.lock begin
+            for idx = Int32(1):heap.ntasks
+                if heap.tasks[idx] === task
+                    multiq_deleteat!(heap, idx)
+                    return true
+                end
+            end
+        end
+    end
+    return false
 end
 
 function multiq_check_empty()

@@ -1,6 +1,6 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-using Test, Base.BinaryPlatforms, Base.BinaryPlatforms.CPUID
+using Test, Libdl, Base.BinaryPlatforms, Base.BinaryPlatforms.CPUID
 
 @testset "CPUID" begin
     @test CPUID.cpu_isa() isa CPUID.ISA
@@ -524,6 +524,27 @@ end
     @test parse_dl_name_version("libfoo-bar.dll", "windows") == ("libfoo-bar", nothing)
 end
 
+@testset "version symbols of libstdc++" begin
+    # `dlsym` doesn't find these symbols before glibc 2.28, and then we look for them in the file.
+    # Both must work with any glibc. On other platforms, the symbols may not exist.
+    file_has_symbol = BinaryPlatforms._file_has_symbol
+    has_version_symbol = BinaryPlatforms._has_version_symbol
+    if Sys.islinux() && libc(HostPlatform()) == "glibc"
+        for path in filter(p -> startswith(basename(p), "libstdc++.so"), Libdl.dllist())
+            handle = Libdl.dlopen(path, Libdl.RTLD_NOLOAD)
+            for name in ("GLIBCXX_3.4", "GLIBCXX_3.4.18")
+                @test file_has_symbol(path, name)
+                @test has_version_symbol(handle, name)
+            end
+            @test !file_has_symbol(path, "GLIBCXX_3.4.9999")
+            @test !has_version_symbol(handle, "GLIBCXX_3.4.9999")
+            Libdl.dlclose(handle)
+        end
+    end
+    @test !file_has_symbol(joinpath(@__DIR__, "does-not-exist.so"), "GLIBCXX_3.4")
+    @test !file_has_symbol(@__FILE__, "GLIBCXX_3.4")
+end
+
 @testset "Sys.is* overloading" begin
     # Test that we can indeed ask if something is linux or windows, etc...
     @test Sys.islinux(P("aarch64", "linux"))
@@ -537,14 +558,68 @@ end
     @test !Sys.isbsd(P("x86_64", "linux"; libc="musl"))
 end
 
+@testset "libstdc++ version from the file name" begin
+    # With musl, `libstdc++` has no symbol versions, so we have only the name of the file
+    from_filename = BinaryPlatforms._libstdcxx_version_from_filename
+    mktempdir() do dir
+        path = joinpath(dir, "libstdc++.so.6.0.33")
+        touch(path)
+        @test from_filename(path, 99) == v"3.4.33"
+        @test from_filename(path, 30) == v"3.4.30"
+        @test from_filename(path, 18) == v"3.4.18"
+        @test from_filename(path, 17) === nothing
+        if Sys.isunix()
+            link = joinpath(dir, "libstdc++.so.6")
+            symlink(basename(path), link)
+            @test from_filename(link, 99) == v"3.4.33"
+        end
+
+        # A copy may have only the major version in its name
+        path = joinpath(mkdir(joinpath(dir, "copy")), "libstdc++.so.6")
+        touch(path)
+        @test from_filename(path, 99) === nothing
+    end
+
+    if libc(HostPlatform()) == "musl"
+        paths = filter(contains("libstdc++.so"), Libdl.dllist())
+        expected = isempty(paths) ? nothing : from_filename(first(paths), 99)
+        @test detect_libstdcxx_version(99) == expected
+    end
+end
+
 @testset "Compiler ABI detection" begin
     # Let's check and ensure that we can autodetect the currently-running Julia process
     @test detect_libgfortran_version() !== nothing
+    # A system image without CompilerSupportLibraries_jll may have no `libgfortran` to detect
+    script = """
+        filter!(((id, _),) -> id.name != "CompilerSupportLibraries_jll", Base.loaded_modules)
+        has_libgfortran = any(contains("libgfortran"), Base.Libc.Libdl.dllist())
+        version = Base.BinaryPlatforms.detect_libgfortran_version()
+        exit((version !== nothing) == has_libgfortran ? 0 : 1)
+        """
+    @test success(pipeline(`$(Base.julia_cmd()) --startup-file=no -e $script`; stderr))
 
     # We run these to get coverage, but we can't test anything, because we could be built
     # with `clang`, which wouldn't have any `libstdc++` constraints at all
     detect_libstdcxx_version()
     detect_cxxstring_abi()
+end
+
+@testset "latest libstdc++ version" begin
+    # We should find the latest `GLIBCXX_3.4.N` that the loaded library has, however new it is.
+    # There is nothing to find on platforms where `libstdc++` is not used or has no such symbols.
+    version = detect_libstdcxx_version()
+    if version !== nothing
+        path = first(filter(contains("libstdc++"), Libdl.dllist()))
+        handle = Libdl.dlopen(path, Libdl.RTLD_NOLOAD)
+        has_version(n) = Libdl.dlsym(handle, "GLIBCXX_3.4.$n"; throw_error=false) !== nothing
+        @test has_version(version.patch)
+        @test !any(has_version, version.patch .+ (1:20))
+
+        # The search can be limited to older versions
+        @test detect_libstdcxx_version(18) == v"3.4.18"
+        @test detect_libstdcxx_version(17) === nothing
+    end
 end
 
 @testset "select_platform" begin

@@ -116,8 +116,9 @@ function term(io::IO, md::List, columns, depth::Int = 1)
         end
         content = read(seekstart(buf), AnnotatedString)
         lines = split(rstrip(content), '\n')
+        # Other Unicode spaces, such as U+00A0, belong to the text and not to its indentation
         common_indent = minimum(
-            (sum((1 for _ in Iterators.takewhile(isspace, line)), init=0)
+            (sum((1 for _ in Iterators.takewhile(in(whitespace), line)), init=0)
              for line in Iterators.filter(!isempty, lines)),
             init=if isempty(lines) 0 else length(first(lines)) end)
         for (l, line) in enumerate(lines)
@@ -201,7 +202,10 @@ function term(io::IO, ::HorizontalRule, columns)
     print(io, ' '^margin, styled"{markdown_hrule:$('─'^(columns - 2margin))}")
 end
 
+# Some elements only have a method for an `AnnotIO`. An element without any method, such as an
+# inline element that stands alone, is shown like other objects.
 function term(io::IO, md::MarkdownElement, columns)
+    io isa AnnotIO && return show(io, MIME"text/plain"(), md)
     a = IOContext(AnnotatedIOBuffer(), io)
     term(a, md, columns)
     print(io, read(seekstart(a.io), AnnotatedString))
@@ -248,12 +252,25 @@ function terminline(io::IO, f::Footnote)
 end
 
 function terminline(io::AnnotIO, md::Link)
-    annots = if occursin(r"^(https?|file)://", md.url)
-        (:face => :markdown_link, :link => md.url)
+    if occursin(r"^(https?|file)://", md.url)
+        with_output_annotations(io -> terminline(io, md.text), io,
+                                :face => :markdown_link, :link => md.url)
     else
-        (:face => :markdown_link,)
+        # Nothing to click on (a cross-reference such as `@ref`, a relative path, ...),
+        # so the text should not look like a link.
+        terminline(io, md.text)
+        # There is no hyperlink that leads to the target, so print it
+        _has_hidden_target(md) && terminline(io, " ($(md.url))")
     end
-    with_output_annotations(io -> terminline(io, md.text), io, annots...)
+end
+
+# Whether the text of a link does not tell its target. Documenter's `@ref`, `@id` etc. are not
+# targets, and the text of an autolink, such as `<me@example.org>`, is the target.
+function _has_hidden_target(md::Link)
+    (isempty(md.url) || Base.startswith(md.url, '@')) && return false
+    length(md.text) == 1 || return true
+    text = md.text[1]
+    return !(text isa String && (text == md.url || "mailto:" * text == md.url))
 end
 
 function terminline(io::IO, code::Code)
@@ -271,7 +288,9 @@ end
 
 terminline(io::IO, md::HTMLInline) = print(io, md.content)
 
+# As for `term`; here, most block elements have no method
 function terminline(io::IO, md::MarkdownElement)
+    io isa AnnotIO && return show(io, MIME"text/plain"(), md)
     a = IOContext(AnnotatedIOBuffer(), io)
     terminline(a, md)
     print(io, read(seekstart(a.io), AnnotatedString))

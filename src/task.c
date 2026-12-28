@@ -325,7 +325,7 @@ void JL_NORETURN jl_finish_task(jl_task_t *ct)
         ct->ctx.stkbuf = NULL;
     }
     // ensure that state is cleared
-    ct->ptls->in_finalizer = 0;
+    jl_atomic_store_relaxed(&ct->ptls->in_finalizer, 0);
     ct->ptls->in_pure_callback = 0;
     ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
     // let the runtime know this task is dead and find a new task to run
@@ -668,7 +668,7 @@ JL_DLLEXPORT void jl_switch(void) JL_CANSAFEPOINT_ENTER_LEAVE
     jl_task_t *ct = jl_current_task;
     jl_ptls_t ptls = ct->ptls;
     jl_task_t *t = ptls->next_task;
-    if (t == ct && !ptls->in_finalizer && !ptls->in_pure_callback) {
+    if (t == ct && !jl_atomic_load_relaxed(&ptls->in_finalizer) && !ptls->in_pure_callback) {
         // switching to self is a no-op, but only when a task switch would
         // have been permitted at all: the forbidden-context errors below must
         // not depend on whether the scheduler happened to have another
@@ -677,7 +677,7 @@ JL_DLLEXPORT void jl_switch(void) JL_CANSAFEPOINT_ENTER_LEAVE
         return;
     }
     int8_t gc_state = jl_gc_unsafe_enter(ptls);
-    if (ptls->in_finalizer)
+    if (jl_atomic_load_relaxed(&ptls->in_finalizer))
         jl_error("task switch not allowed from inside gc finalizer");
     if (ptls->in_pure_callback)
         jl_error("task switch not allowed from inside staged nor pure functions");
@@ -1707,7 +1707,7 @@ JL_NORETURN void jl_abandon_task_cb(void) JL_CANSAFEPOINT
     jl_atomic_store_release(&ptls->abandon_state, JL_ABANDON_FINISHED);
 
     // Clear state that might cause issues during switch
-    ptls->in_finalizer = 0;
+    jl_atomic_store_relaxed(&ptls->in_finalizer, 0);
     ptls->in_pure_callback = 0;
 
     // The task state is already ABANDONED, so ctx_switch treats the victim
@@ -1745,9 +1745,12 @@ int jl_abandon_try_commit(jl_ptls_t ptls2) JL_NOTSAFEPOINT
     //    runtime interactions, and may be mid stop-the-world handshake;
     //  - the thread is inside ctx_switch with the outgoing context only
     //    partially saved;
+    //  - a fatal signal makes thread 0 exit, and a switch to another task
+    //    would replace the exit;
     //  - runtime (jl_mutex_t) locks are held - including the uv loop lock,
     //    whose owner is checked explicitly since takeover paths acquire it
     //    through trylock variants;
+    //  - the thread takes or holds coverage_lock, which is not a jl_mutex_t;
     //  - a finalizer is running, or finalizers are inhibited (ReentrantLock
     //    holders raise this; the counter would leak and permanently disable
     //    finalizers on this thread);
@@ -1761,11 +1764,13 @@ int jl_abandon_try_commit(jl_ptls_t ptls2) JL_NOTSAFEPOINT
     if (ct != t ||
         jl_atomic_load_relaxed(&ptls2->gc_state) != 0 ||
         ptls2->in_task_switch ||
+        (ptls2->tid == 0 && jl_atomic_load_acquire(&jl_exit_thread0_requested)) ||
         ptls2->locks.len != 0 ||
-        ptls2->in_finalizer ||
+        jl_atomic_load_relaxed(&ptls2->in_finalizer) ||
         ptls2->finalizers_inhibited != 0 ||
         ptls2->defer_signal != 0 ||
         ptls2->safe_restore != NULL ||
+        jl_atomic_load_relaxed(&ptls2->coverage_locked) ||
         jl_atomic_load_relaxed(&ptls2->sleep_check_state) != 0 || // 0 == not_sleeping
         jl_atomic_load_relaxed(&jl_uv_mutex.owner) == ct) {
         // Ping before the terminal store: the requester consumes (and may

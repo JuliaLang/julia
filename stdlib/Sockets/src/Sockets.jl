@@ -40,7 +40,7 @@ using Base: LibuvStream, LibuvServer, PipeEndpoint, @handle_as, uv_error, associ
     notify_error, uv_req_set_data, preserve_handle, unpreserve_handle, _UVError, IOError,
     eventloop, StatusUninit, StatusInit, StatusConnecting, StatusOpen, StatusClosing, StatusClosed, StatusActive,
     preserve_handle, unpreserve_handle, iolock_begin, iolock_end,
-    uv_status_string, check_open, OS_HANDLE, RawFD,
+    uv_status_string, check_open, check_handle, OS_HANDLE, RawFD,
     UV_EINVAL, UV_ENOMEM, UV_ENOBUFS, UV_EAGAIN, UV_ECONNABORTED, UV_EADDRINUSE, UV_EACCES, UV_EADDRNOTAVAIL,
     UV_EAI_ADDRFAMILY, UV_EAI_AGAIN, UV_EAI_BADFLAGS,
     UV_EAI_BADHINTS, UV_EAI_CANCELED, UV_EAI_FAIL,
@@ -149,7 +149,7 @@ Base.fd(server::TCPServer) = Base._fd(server)
 """
     accept(server[, client])
 
-Accepts a connection on the given server and returns a connection to the client. An
+Accept a connection on the given server and return a connection to the client. An
 uninitialized client stream may be provided, in which case it will be used instead of
 creating a new stream.
 """
@@ -185,10 +185,13 @@ mutable struct UDPSocket <: LibuvStream
     status::Int
     recvnotify::Base.ThreadSynchronizer
     cond::Base.ThreadSynchronizer
+    # A datagram that `uv_recvcb` received when nobody was waiting for it
+    # any more, kept for the next `recvfrom`. Protected by the iolock.
+    undelivered::Union{Nothing, Tuple{Union{InetAddr{IPv4}, InetAddr{IPv6}}, Vector{UInt8}}}
 
     function UDPSocket(handle::Ptr{Cvoid}, status)
         cond = Base.ThreadSynchronizer()
-        udp = new(handle, status, Base.ThreadSynchronizer(cond.lock), cond)
+        udp = new(handle, status, Base.ThreadSynchronizer(cond.lock), cond, nothing)
         associate_julia_struct(udp.handle, udp)
         finalizer(uvfinalize, udp)
         return udp
@@ -269,6 +272,7 @@ function bind(sock::Union{TCPServer, UDPSocket, TCPSocket}, host::IPAddr, port::
     if sock.status != StatusInit
         error("$(typeof(sock)) is not in initialization state")
     end
+    check_handle(sock)
     flags = 0
     if isa(host, IPv6) && ipv6only
         flags |= isa(sock, UDPSocket) ? UV_UDP_IPV6ONLY : UV_TCP_IPV6ONLY
@@ -313,6 +317,7 @@ function setopt(sock::UDPSocket; multicast_loop=nothing, multicast_ttl=nothing, 
     if sock.status == StatusUninit
         error("Cannot set options on uninitialized socket")
     end
+    check_handle(sock)
     if multicast_loop !== nothing
         uv_error("multicast_loop", ccall(:uv_udp_set_multicast_loop, Cint, (Ptr{Cvoid}, Cint), sock.handle, multicast_loop))
     end
@@ -358,7 +363,15 @@ function recvfrom(sock::UDPSocket; cancel::Base.CancelTokenArg=Base.DEFAULT_CANC
     if sock.status != StatusInit && sock.status != StatusOpen && sock.status != StatusActive
         error("UDPSocket is not initialized and open")
     end
-    if ccall(:uv_is_active, Cint, (Ptr{Cvoid},), sock.handle) == 0
+    check_handle(sock)
+    undelivered = sock.undelivered
+    if undelivered !== nothing
+        sock.undelivered = nothing
+        iolock_end()
+        return undelivered
+    end
+    # Don't ask uv_is_active: it is also true while a send is pending
+    if sock.status != StatusActive
         err = ccall(:uv_udp_recv_start, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}),
                     sock,
                     @cfunction(Base.uv_alloc_buf, Cvoid, (Ptr{Cvoid}, Csize_t, Ptr{Cvoid})),
@@ -378,10 +391,10 @@ function recvfrom(sock::UDPSocket; cancel::Base.CancelTokenArg=Base.DEFAULT_CANC
         return (from, data)
     catch
         # A cancelled (or otherwise interrupted) wait must not leave
-        # continuous reception running with nobody waiting: a datagram
-        # arriving after this unwind would be consumed by the callback and
-        # dropped (`recvnotify` is edge-triggered), starving the next
-        # recvfrom. Mirror the callback's stop logic; the iolock must be
+        # continuous reception running with nobody waiting: later datagrams
+        # belong in the kernel buffer. (One that arrived before this point
+        # was kept by the callback in `sock.undelivered`.) Mirror the
+        # callback's stop logic; the iolock must be
         # (re)taken first - iolock before recvnotify is the callback's lock
         # order (a wait-throw released this frame's level already).
         locked && (unlock(sock.recvnotify); locked = false)
@@ -436,7 +449,12 @@ function uv_recvcb(handle::Ptr{Cvoid}, nread::Cssize_t, buf::Ptr{Cvoid}, addr::P
                 port = ntoh(ccall(:jl_sockaddr_port6, UInt16, (Ptr{Cvoid},), addr))
             end
             from = InetAddr(host, port)
-            notify(sock.recvnotify, (from, buf), all=false)
+            if notify(sock.recvnotify, (from, buf), all=false) == 0
+                # The last waiter was cancelled, but has not run yet to stop
+                # reception. That happens below, before another datagram can
+                # arrive, so there is never more than one to keep.
+                sock.undelivered = (from, buf)
+            end
         end
         if sock.status == StatusActive && isempty(sock.recvnotify)
             sock.status = StatusOpen
@@ -483,6 +501,7 @@ function send(sock::UDPSocket, ipaddr::IPAddr, port::Integer, msg;
     if sock.status != StatusInit && sock.status != StatusOpen && sock.status != StatusActive
         error("UDPSocket is not initialized and open")
     end
+    check_handle(sock)
     src = Base.cancel_source(Base.resolve_cancel_token(cancel))
     # entry check: throw before handing anything to libuv
     Base._iolocked_checkcancel(src)
@@ -535,6 +554,7 @@ function connect!(sock::TCPSocket, host::Union{IPv4, IPv6}, port::Integer)
     if sock.status != StatusInit
         error("TCPSocket is not in initialization state")
     end
+    check_handle(sock)
     if !(0 <= port <= typemax(UInt16))
         throw(ArgumentError("port out of range, must be 0 ≤ port ≤ 65535, got $port"))
     end
@@ -731,6 +751,8 @@ function accept_nonblock(server::TCPServer, client::TCPSocket)
     if client.status != StatusInit
         error("client TCPSocket is not in initialization state")
     end
+    check_handle(server)
+    check_handle(client)
     err = ccall(:uv_accept, Int32, (Ptr{Cvoid}, Ptr{Cvoid}), server.handle, client.handle)
     if err == 0
         client.status = StatusOpen
@@ -784,7 +806,7 @@ const localhost = ip"127.0.0.1"
 """
     listenany([host::IPAddr,] port_hint; backlog::Integer=BACKLOG_DEFAULT) -> (UInt16, TCPServer)
 
-Create a `TCPServer` on any port, using hint as a starting point. Returns a tuple of the
+Create a `TCPServer` on any port, using hint as a starting point. Return a tuple of the
 actual port that the server was created on and the server itself.
 The backlog argument defines the maximum length to which the queue of pending connections for sockfd may grow.
 """
@@ -811,6 +833,7 @@ listenany(default_port; backlog::Integer=BACKLOG_DEFAULT) = listenany(localhost,
 
 function udp_set_membership(sock::UDPSocket, group_addr::String,
                             interface_addr::Union{Nothing, String}, operation)
+    check_handle(sock)
     if interface_addr === nothing
         interface_addr = C_NULL
     end
@@ -879,7 +902,7 @@ socket is connected to. Valid only for connected TCP sockets.
 getpeername(sock::TCPSocket) = _sockname(sock, false)
 
 function _sockname(sock, self=true)
-    sock.status == StatusInit || check_open(sock)
+    sock.status == StatusInit ? check_handle(sock) : check_open(sock)
     rport = Ref{Cushort}(0)
     raddress = zeros(UInt8, 16)
     rfamily = Ref{Cuint}(0)

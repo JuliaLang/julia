@@ -271,7 +271,7 @@ that metadata would not be able to achieve the same purpose. Metadata is suppose
 to always be discardable without altering the semantics of the program. However,
 failing to identify a GC-tracked pointer alters the resulting program behavior
 dramatically - it'll probably crash or return wrong results. We currently use
-three different address spaces (their numbers are defined in `src/codegen_shared.cpp`):
+four different address spaces (their numbers are defined in `src/llvm-codegen-shared.h`):
 
 - GC Tracked Pointers (currently 10): These are pointers to boxed values that may be put
   into a GC frame. It is loosely equivalent to a `jl_value_t*` pointer on the C
@@ -288,11 +288,11 @@ three different address spaces (their numbers are defined in `src/codegen_shared
   future), but unlike the other pointers need not be rooted if passed to a
   call (they do still need to be rooted if they are live across another safepoint
   between the definition and the call).
-- Pointers loaded from tracked object (currently 13): This is used by arrays,
-  which themselves contain a pointer to the managed data. This data area is owned
-  by the array, but is not a GC-tracked object by itself. The compiler guarantees
-  that as long as this pointer is live, the object that this pointer was loaded
-  from will keep being live.
+- Loaded Pointers (currently 13): These are pointers to data that belongs to a GC
+  tracked object, but that may be a separate allocation, such as the elements of a
+  `Memory`. The data is not a GC tracked object by itself. These pointers are created
+  by the `julia.gc_loaded` intrinsic described below, which names the object. Uses of
+  these pointers generate uses of that object.
 
 ### Invariants
 
@@ -300,7 +300,7 @@ The GC root placement pass makes use of several invariants, which need
 to be observed by the frontend and are preserved by the optimizer.
 
 First, only the following address space casts are allowed:
-- 0->{Tracked,Derived,CalleeRooted}: It is allowable to decay an untracked pointer to any of the
+- 0->{Tracked,Derived,CalleeRooted,Loaded}: It is allowable to decay an untracked pointer to any of the
   others. However, do note that the optimizer has broad license to not root
   such a value. It is never safe to have a value in address space 0 in any part
   of the program if it is (or is derived from) a value that requires a GC root.
@@ -311,6 +311,9 @@ First, only the following address space casts are allowed:
 - Tracked->CalleeRooted: Addrspace CalleeRooted serves merely as a hint that a GC root is not
   required. However, do note that the Derived->CalleeRooted decay is prohibited, since
   pointers should generally be storable to a GC slot, even in this address space.
+- 0->Loaded: This is only allowed for data that needs no root, for example because it is on
+  the stack. For all other data use `julia.gc_loaded`. There are no casts from Loaded to
+  another address space.
 
 Now let us consider what constitutes a use:
 - Loads whose loaded values are in one of the address spaces
@@ -332,7 +335,7 @@ the operation is a noop, the resulting pointer will not be validly storable
 to a GC slot and may thus not be in this address space. If such a pointer
 is required, it should be decayed to addrspace Derived first.
 
-Lastly, we disallow `inttoptr`/`ptrtoint` instructions in these address spaces.
+Lastly, we disallow `inttoptr`/`ptrtoint`/`ptrtoaddr` instructions in these address spaces.
 Having these instructions would mean that some `i64` values are really GC tracked.
 This is problematic, because it breaks that stated requirement that we're able
 to identify GC-relevant pointers. This invariant is accomplished using the LLVM
@@ -370,6 +373,12 @@ The GC root placement pass will treat the `jl_roots` operand bundle as if it wer
 a regular operand. However, as a final step, after the GC roots are inserted,
 it will drop the operand bundle to avoid confusing instruction selection.
 
+If the code generator emits an LLVM intrinsic for the [`ccall`](@ref), as for `memcpy`,
+an operand bundle is not enough: the optimizer may replace the intrinsic with other
+instructions, such as a load and a store, which do not have the bundle. The intrinsic
+is therefore put between `llvm.julia.gc_preserve_begin` and `llvm.julia.gc_preserve_end`,
+like the code in a [`GC.@preserve`](@ref) block.
+
 ### Supporting [`pointer_from_objref`](@ref)
 
 [`pointer_from_objref`](@ref) is special because it requires the user to take
@@ -406,6 +415,33 @@ of the intrinsic. The caller remains responsible for the object being alive when
 Note that in particular `@julia.pointer_to_objref(@julia.pointer_from_objref(%obj))` is not
 legal without additional external rooting.
 
+### Loading references after a type check
+
+Often, an object is only known to contain a reference after a check of its type:
+```julia
+y isa Tuple{String} ? y[1] : nothing
+```
+LLVM can move the load of `y[1]` in front of the check if it knows that the memory can be read, for
+example because it sees the allocation of `y`. If `y` has another type, the loaded value may be anything.
+It is not used, but it can still be alive at a safepoint, and then the GC would mark it.
+Therefore, codegen gets the address of such a reference from another intrinsic:
+```llvm
+declare ptr addrspace(11) @julia.objref_slot.p11(ptr addrspace(11) %slot)
+declare ptr addrspace(13) @julia.objref_slot.p13(ptr addrspace(13) %slot)
+```
+It returns its argument, but LLVM does not know that, so it does not know if it can read the result. The first
+form is for fields of objects, the second one for elements of a `Memory`. The result may only be used as the
+address of loads of this one reference. Numbers, copies and stores use the original address. So if LLVM concludes
+from one load that it can read the result, then this slot does hold a reference. For the same reason, codegen only
+sets the attribute `dereferenceable(8)` on a call where the object is known to have a reference there: right behind
+the load of the object, if its type is the declared type of the field that it was loaded from. The call is not
+needed if the type is known wherever the object is defined, for example for an argument of the function. The GC root
+placement pass replaces the calls by their argument before it looks for roots.
+
+The comments on `objref_slot_p11_func` and `jl_cgval_t::known_typ` in `src/codegen.cpp` say why simpler forms
+do not work. An `addrspacecast` to an address space for references could replace the call one to one, but LLVM
+currently assumes that memory can still be read after the cast.
+
 ### Keeping values alive in the absence of uses
 
 In certain cases it is necessary to keep an object alive, even though there is
@@ -419,9 +455,91 @@ void @llvm.julia.gc_preserve_end(token)
 ```
 (The `llvm.` in the name is required in order to be able to use the `token`
 type). The semantics of these intrinsics are as follows:
-At any safepoint that is dominated by a `gc_preserve_begin` call, but that is not dominated by a corresponding `gc_preserve_end` call (i.e. a call whose argument
-is the token returned by a `gc_preserve_begin` call), the values passed as
-arguments to that `gc_preserve_begin` will be kept live. Note that the
+At any safepoint that is dominated by a `gc_preserve_begin` call, and that can be
+reached from it without passing a corresponding `gc_preserve_end` call (i.e. a call whose argument
+is the token returned by the `gc_preserve_begin` call), the values passed as
+arguments to that `gc_preserve_begin` will be kept live. If another path to such a
+safepoint does pass a `gc_preserve_end`, they will also be kept live between the two. Note that the
 `gc_preserve_begin` still counts as a regular use of those values, so the
 standard lifetime semantics will ensure that the values will be kept alive
 before entering the preserve region.
+
+### Accessing the data of a `Memory`
+
+A `Memory` contains a pointer to its data in address space 0. The data is part of the `Memory`
+object, a buffer that the GC frees together with the object, the contents of a `String` that
+the object references, or foreign memory. The root placement pass cannot find the `Memory` from
+this pointer, because its search for the object behind a pointer ends at a load. If nothing else
+uses the `Memory`, the GC can free it at a safepoint between the load of the pointer and the
+access to the data. A cast of the pointer to Derived does not help, since it does not name the
+object either. The intrinsic `julia.gc_loaded` makes the connection:
+```llvm
+declare ptr addrspace(13) @julia.gc_loaded(ptr addrspace(10) %obj, ptr %data)
+```
+The result is `%data` as a Loaded pointer. Each use of the result, or of a pointer computed from
+it, is a use of `%obj`. Late GC lowering places the roots, and then replaces the call by an
+address space cast of `%data`. For example, `@inbounds v[i]` for a `Vector{Float64}` is emitted
+as (shortened)
+```llvm
+%data = load ptr, ptr addrspace(11) %ref_ptr
+%mem = load ptr addrspace(10), ptr addrspace(11) %ref_mem
+%base = call ptr addrspace(13) @julia.gc_loaded(ptr addrspace(10) %mem, ptr %data)
+%element = getelementptr inbounds i8, ptr addrspace(13) %base, i64 %byteoffset
+%x = load double, ptr addrspace(13) %element
+```
+The object is the `Memory`, and not the `Array` that the pointer was loaded from, because the
+`Array` can be given another `Memory` while the pointer is in use.
+
+These rules apply to code that emits the intrinsic:
+- `%obj` must be the object that keeps the data alive. For the data of a `Memory` this is always
+  the `Memory`, even if a `String` owns the data, since the GC marks the `String` through it.
+- `%obj` and `%data` must belong together: they come from the same `MemoryRef`, or `%data` was
+  loaded from `%obj`. No pass checks this.
+- The arguments only have to be valid where the data is accessed. LLVM may move the call to a
+  place where it is not, for example in front of a null check, and there `%obj` can be null and
+  `%data` undefined. For this reason, neither the declaration (`gc_loaded_func` in
+  `src/codegen.cpp`) nor a call may use `noundef`. `%obj` must not be `nonnull` either, because
+  LLVM could then use another value instead of null, and the GC would mark that value.
+- `%data` should be the pointer as it was loaded, with the pointer arithmetic applied to the
+  result. Then the call does not depend on the index and can be moved out of a loop over the
+  elements. `emit_memoryref_ptr` rebuilds the `getelementptr` instructions for this purpose.
+- The result must not be returned or stored to memory. A `MemoryRef` that is returned or stored
+  consists of the pointer in address space 0 and the `Memory`, and each access calls
+  `julia.gc_loaded` again. If the elements are an isbits `Union` or have no size, the `MemoryRef`
+  has the number of elements before this one instead of the pointer. An access to a `Union` then
+  loads the pointer from the `Memory` first, and elements without a size have no data to access.
+
+The call is `speculatable` and `memory(none)`, so LLVM may remove it, merge it with a call that
+has the same two arguments, and move it across safepoints and out of conditional code. This is
+valid because rooting does not begin at the call, unlike for `julia.pointer_to_objref`: `%obj`
+is a tracked value already, and is rooted where necessary from its own definition to the last
+use of the result.
+
+Several passes know the intrinsic:
+- Root placement continues the search for the base of a pointer at `%obj`. For a φ-node or
+  `select` of Loaded pointers, it inserts another one that selects the object. A Loaded pointer
+  that is itself loaded from memory is a deprecated form, which roots the object it is loaded from.
+- `AllocOpt` does not treat the call as an escape of `%obj`. When it moves a `Memory` to the stack,
+  it replaces the call by a cast, or `%obj` by `null`, since the data then needs no root.
+- The write barrier for an element is `julia.field_write_barrier.p13`. It takes the `Memory` as
+  the parent, and Loaded pointers as the slots.
+- Cancellation lowering treats the call as a pure address computation, which does not end a region
+  that can be reset.
+- `JuliaLICM` moves the call only when it tries to hoist a write barrier whose slot depends on it.
+  All other calls are left to LLVM's own LICM.
+
+Until late GC lowering, LLVM does not know that the result points to the same memory as `%data`,
+and it cannot vectorize a loop that contains the call. LICM has to hoist the call first, which
+requires that `%obj` and `%data` are available in front of the loop. If their loads cannot be
+hoisted, for example because they are conditional and LLVM cannot prove that they are safe to
+execute early, the call stays in the loop, and `-pass-remarks-analysis=loop-vectorize` reports
+`call instruction cannot be vectorized`.
+
+Do not use `julia.gc_loaded` in these cases:
+- For a pointer into a tracked object itself, cast the object to Derived.
+- If the result is the address, as for `pointer(v)`, use the pointer in address space 0. As with
+  `pointer_from_objref`, the caller then has to keep the object alive, for example with
+  `GC.@preserve`. For the arguments of a `ccall`, the `jl_roots` operand bundle does this.
+- If an object has to stay alive without a visible use, use `gc_preserve_begin`. To LLVM, the
+  `gc_preserve` intrinsics may read and write any memory, so they prevent more optimizations
+  than `julia.gc_loaded`.

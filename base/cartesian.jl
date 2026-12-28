@@ -222,7 +222,7 @@ end
 """
     @ntuple N expr
 
-Generates an `N`-tuple. `@ntuple 2 i` would generate `(i_1, i_2)`, and `@ntuple 2 k->k+1`
+Generate an `N`-tuple. `@ntuple 2 i` would generate `(i_1, i_2)`, and `@ntuple 2 k->k+1`
 would generate `(2,3)`.
 """
 macro ntuple(N::Int, ex)
@@ -234,7 +234,7 @@ end
     @nif N conditionexpr expr
     @nif N conditionexpr expr elseexpr
 
-Generates a sequence of `if ... elseif ... else ... end` statements. For example:
+Generate a sequence of `if ... elseif ... else ... end` statements. For example:
 
     @nif 3 d->(i_d > size(A,d)) d->(error("Dimension ", d, " too big")) d->println("All OK")
 

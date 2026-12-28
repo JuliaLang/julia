@@ -3,6 +3,7 @@
 #include <julia.h>
 #include <stdio.h>
 #include <math.h>
+#include <pthread.h>
 
 JULIA_DEFINE_FAST_TLS // only define this once, in an executable
 
@@ -22,6 +23,14 @@ int pgcstack_agrees(void)
     return jl_get_pgcstack_inline() == jl_get_pgcstack();
 }
 
+void *call_from_foreign_thread(void *arg)
+{
+    jl_adopt_thread();
+    jl_value_t *ret = jl_eval_string("GC.gc(); Threads.threadpool() === :foreign ? sqrt(2.0) : 0.0");
+    *(double*)arg = jl_exception_occurred() ? NAN : jl_unbox_float64(ret);
+    return NULL;
+}
+
 jl_value_t *checked_eval_string(const char* code)
 {
     jl_value_t *result = jl_eval_string(code);
@@ -38,10 +47,32 @@ jl_value_t *checked_eval_string(const char* code)
     return result;
 }
 
-int main()
+// Act like another user of the libLLVM that Julia uses, such as a second Julia runtime:
+// register libraries with it that Julia will also register (#65778).
+void register_with_llvm(const char *libllvm_path, int nlibs, char *libs[])
+{
+    int (*load_permanently)(const char *filename) = NULL;
+    jl_libhandle libllvm = jl_dlopen(libllvm_path, JL_RTLD_NOW);
+    if (!libllvm || !jl_dlsym(libllvm, "LLVMLoadLibraryPermanently", (void**)&load_permanently, 0, 0)) {
+        fprintf(stderr, "could not use %s\n", libllvm_path);
+        exit(1);
+    }
+    for (int i = 0; i < nlibs; i++) {
+        if (load_permanently(libs[i])) {
+            fprintf(stderr, "LLVM could not load %s\n", libs[i]);
+            exit(1);
+        }
+    }
+}
+
+int main(int argc, char *argv[])
 {
     // check that setting options works
     jl_options.opt_level = 1;
+
+    // optional arguments: the path of libLLVM, and libraries to register with it
+    if (argc > 1)
+        register_with_llvm(argv[1], argc - 2, argv + 2);
 
     jl_init();
 
@@ -184,6 +215,20 @@ int main()
         bar();
         checked_eval_string("bar() = println(\"calling new bar\")");
         bar();
+    }
+
+    {
+        // Calling Julia from a thread that it did not start
+
+        pthread_t thread;
+        double retDouble = NAN;
+        pthread_create(&thread, NULL, call_from_foreign_thread, &retDouble);
+        // the other thread collects garbage, which must not wait for this one
+        int8_t gc_state = jl_gc_safe_enter(jl_current_task->ptls);
+        pthread_join(thread, NULL);
+        jl_gc_safe_leave(jl_current_task->ptls, gc_state);
+        printf("sqrt(2.0) on a foreign thread: %e\n", retDouble);
+        fflush(stdout);
     }
 
     {

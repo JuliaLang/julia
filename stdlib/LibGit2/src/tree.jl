@@ -2,6 +2,7 @@
 
 function GitTree(c::GitCommit)
     tree_out = Ref{Ptr{Cvoid}}(C_NULL)
+    check_repository(c)
     @check ccall((:git_commit_tree, libgit2), Cint, (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}), tree_out, c)
     GitTree(repository(c), tree_out[])
 end
@@ -22,6 +23,7 @@ function GitTree(repo::GitRepo, tree_oid::GitHash)
     ensure_initialized()
     tree_out = Ref{Ptr{Cvoid}}(C_NULL)
     oid_ptr = Ref(tree_oid)
+    @assert repo.ptr != C_NULL
     @check ccall((:git_tree_lookup, libgit2), Cint,
                  (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}, Ptr{GitHash}),
                  tree_out, repo, oid_ptr)
@@ -47,6 +49,7 @@ that the entry will be skipped if `post` is `false`.
 """
 function treewalk(f, tree::GitTree, post::Bool = false)
     ensure_initialized()
+    check_repository(tree)
     # NOTE: don't use @check/GitError directly, because the code can be arbitrary
     payload = Any[ tree, f ]
     cbf = @cfunction(function treewalk_callback(root_cstr::Cstring, entry_ptr::Ptr{Cvoid}, payload::Vector{Any})::Cint
@@ -54,7 +57,12 @@ function treewalk(f, tree::GitTree, post::Bool = false)
             root = unsafe_string(root_cstr)
             tree = payload[1]::GitTree
             f = payload[2]
-            entry = GitTreeEntry(tree, entry_ptr, false)
+            # The entry may belong to a subtree, which libgit2 frees when it leaves it, and
+            # `f` may keep the entry for longer than that, so pass a copy
+            entry_ptr_ptr = Ref{Ptr{Cvoid}}(C_NULL)
+            @check ccall((:git_tree_entry_dup, libgit2), Cint,
+                         (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}), entry_ptr_ptr, entry_ptr)
+            entry = GitTreeEntry(tree, entry_ptr_ptr[])
             return f(root, entry)
         end, Cint, (Cstring, Ptr{Cvoid}, Ref{Vector{Any}}))
     # libgit2 only records that the callback stopped the walk if no older error is set
@@ -135,10 +143,17 @@ function Base.getindex(tree::GitTree, i::Integer)
         throw(BoundsError(tree, i))
     end
     ensure_initialized()
-    te_ptr = ccall((:git_tree_entry_byindex, libgit2),
-                   Ptr{Cvoid},
-                   (Ptr{Cvoid}, Csize_t), tree, i-1)
-    return GitTreeEntry(tree, te_ptr, false)
+    # The entry belongs to `tree`, so it must not be freed, and is valid only until `tree` is
+    # closed. Return a copy, which can be closed like any other object.
+    te_ptr_ptr = Ref{Ptr{Cvoid}}(C_NULL)
+    GC.@preserve tree begin # preserve `tree` object until its entry is copied
+        te_ptr = ccall((:git_tree_entry_byindex, libgit2),
+                       Ptr{Cvoid},
+                       (Ptr{Cvoid}, Csize_t), tree, i-1)
+        @check ccall((:git_tree_entry_dup, libgit2), Cint,
+                     (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}), te_ptr_ptr, te_ptr)
+    end
+    return GitTreeEntry(tree, te_ptr_ptr[])
 end
 
 """
@@ -189,10 +204,11 @@ function _getindex(tree::GitTree, target::AbstractString)
     end
 
     entry = Ref{Ptr{Cvoid}}(C_NULL)
+    check_repository(tree)
     err = ccall((:git_tree_entry_bypath, libgit2), Cint, (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}, Cstring), entry, tree, target)
     err == Int(Error.ENOTFOUND) && return nothing
     err < 0 && throw(Error.GitError(err))
-    entry = GitTreeEntry(tree, entry[], true #= N.B.: Most other lookups need false here =#)
+    entry = GitTreeEntry(tree, entry[]) # N.B.: Unlike the other lookups, this one returns a copy
     return GitObject(entry)
 end
 
@@ -246,6 +262,7 @@ function apply_to_tree(repo::GitRepo, preimage::GitTree, diff::GitDiff, options:
     ensure_initialized()
     out_index_ptr = Ref{Ptr{Cvoid}}(C_NULL)
     opts_ptr = Ref(options)
+    check_repository(preimage)
     @check ccall((:git_apply_to_tree, libgit2), Cint,
                  (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{ApplyOptions}),
                  out_index_ptr, repo, preimage, diff, opts_ptr)

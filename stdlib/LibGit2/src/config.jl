@@ -193,7 +193,7 @@ function GitConfigIter(cfg::GitConfig)
     ci_ptr = Ref{Ptr{Cvoid}}(C_NULL)
     @check ccall((:git_config_iterator_new, libgit2), Cint,
                   (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}), ci_ptr, cfg)
-    return GitConfigIter(ci_ptr[])
+    return GitConfigIter(cfg, ci_ptr[])
 end
 
 function GitConfigIter(cfg::GitConfig, name::AbstractString)
@@ -202,7 +202,7 @@ function GitConfigIter(cfg::GitConfig, name::AbstractString)
     @check ccall((:git_config_multivar_iterator_new, libgit2), Cint,
                   (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}, Cstring, Cstring),
                   ci_ptr, cfg, name, C_NULL)
-    return GitConfigIter(ci_ptr[])
+    return GitConfigIter(cfg, ci_ptr[])
 end
 
 function GitConfigIter(cfg::GitConfig, name::AbstractString, value::Regex)
@@ -211,7 +211,7 @@ function GitConfigIter(cfg::GitConfig, name::AbstractString, value::Regex)
     @check ccall((:git_config_multivar_iterator_new, libgit2), Cint,
                   (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}, Cstring, Cstring),
                   ci_ptr, cfg, name, value.pattern)
-    return GitConfigIter(ci_ptr[])
+    return GitConfigIter(cfg, ci_ptr[])
 end
 
 function GitConfigIter(cfg::GitConfig, name::Regex)
@@ -220,20 +220,35 @@ function GitConfigIter(cfg::GitConfig, name::Regex)
     @check ccall((:git_config_iterator_glob_new, libgit2), Cint,
                   (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}, Cstring),
                   ci_ptr, cfg, name.pattern)
-    return GitConfigIter(ci_ptr[])
+    return GitConfigIter(cfg, ci_ptr[])
 end
+
+# libgit2 frees the entries of a configuration file when the iterator advances to the next
+# file. Return `entry` with copies of its strings, which `ci` keeps alive.
+copy_strings!(ci::GitConfigIter, entry::ConfigEntry) =
+    ConfigEntry(ntuple(i -> copy_string!(ci, getfield(entry, i)), Val(fieldcount(ConfigEntry)))...)
+
+function copy_string!(ci::GitConfigIter, ptr::Cstring)
+    ptr == C_NULL && return ptr # e.g. the value of a key without `=`
+    str = unsafe_string(ptr)
+    Base.push!(ci.strings, str)
+    return Base.unsafe_convert(Cstring, str)
+end
+copy_string!(::GitConfigIter, field) = field
 
 function Base.iterate(ci::GitConfigIter, _state=nothing)
     ensure_initialized()
-    entry_ptr_ptr = Ref{Ptr{ConfigEntry}}(C_NULL)
-    err = ccall((:git_config_next, libgit2), Cint,
-                 (Ptr{Ptr{ConfigEntry}}, Ptr{Cvoid}), entry_ptr_ptr, ci)
-    if err == Cint(Error.GIT_OK)
-        return (unsafe_load(entry_ptr_ptr[]), nothing)
-    elseif err == Cint(Error.ITEROVER)
-        return nothing
-    else
-        throw(GitError(err))
+    entry_ptr_ptr = Ref{Ptr{ConfigEntry{Nothing}}}(C_NULL)
+    GC.@preserve ci begin
+        err = ccall((:git_config_next, libgit2), Cint,
+                     (Ptr{Ptr{ConfigEntry{Nothing}}}, Ptr{Cvoid}), entry_ptr_ptr, ci)
+        if err == Cint(Error.GIT_OK)
+            return (with_owner(copy_strings!(ci, unsafe_load(entry_ptr_ptr[])), ci), nothing)
+        elseif err == Cint(Error.ITEROVER)
+            return nothing
+        else
+            throw(GitError(err))
+        end
     end
 end
 

@@ -53,3 +53,9 @@ let code = """
     """
     @test read(`$(Base.julia_cmd()) --startup-file=no --compile=min -e $code`, String) == "ok"
 end
+
+# An undefined SSA value in a top-level thunk is an error
+let src = Meta.lower(Main, :(f(1))).args[1]::Core.CodeInfo
+    src.code[1] = Expr(:new, Core.SSAValue(2))
+    @test_throws "IR Validity): SSAValue(2) used before it is defined" Core.eval(Main, Expr(:thunk, src))
+end

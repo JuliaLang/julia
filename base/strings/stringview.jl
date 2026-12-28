@@ -31,7 +31,7 @@ cconvert(::Type{Ptr{Int8}}, s::DenseStringViewAndSub) = s
 """
     reverse(s::AbstractString)::AbstractString
 
-Reverses a string. Technically, this function reverses the codepoints in a string and its
+Reverse a string. Technically, this function reverses the codepoints in a string and its
 main utility is for reversed-order string processing, especially for reversed
 regular-expression searches. See also [`reverseind`](@ref) to convert indices in `s` to
 indices in `reverse(s)` and vice-versa, and `graphemes` from module `Unicode` to

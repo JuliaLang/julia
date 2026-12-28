@@ -144,6 +144,8 @@ function valid_st1(st::SyntaxTree)
 end
 
 vst1(vcx::Validation1Context, st::SyntaxTree)::ValidationResult = @stm st begin
+    (_, when=lowers_to_too_large(st)) ->
+        @fail(without_children(st), "expression too large")
     [:identifier] -> vst1_ident(vcx, st)
     [:value] -> pass()
     [:block xs...] -> allv(vst1, vcx, xs)
@@ -193,11 +195,16 @@ vst1(vcx::Validation1Context, st::SyntaxTree)::ValidationResult = @stm st begin
         vst1_jump_label(vcx, lab)
     ([:break lab x], when=vcx.in_loop||vcx.in_symblock) ->
         vst1_jump_label(vcx, lab) & vst1(vcx, x)
-    [:for [:block is...] body] ->
-        allv(vst1_iter, vcx, is) &
+    # `break` in an iterator exits this loop, but `continue` needs an outer one.  The
+    # last iteration variable is assigned inside of the innermost loop.
+    [:for [:block is... i] body] ->
+        allv(vst1_iter, with(vcx; in_symblock=true), is) &
+        vst1_iter(with(vcx; in_symblock=true), i; lhs_vcx=with(vcx; in_loop=true)) &
+        vst1(with(vcx; in_loop=true, in_gscope=false), body)
+    [:for [:block] body] ->
         vst1(with(vcx; in_loop=true, in_gscope=false), body)
     [:for iter1 body] ->
-        vst1_iter(vcx, iter1) &
+        vst1_iter(with(vcx; in_symblock=true), iter1; lhs_vcx=with(vcx; in_loop=true)) &
         vst1(with(vcx; in_loop=true, in_gscope=false), body)
     [:while cond body] ->
         vst1(with(vcx; in_loop=true), cond) &
@@ -230,7 +237,11 @@ vst1(vcx::Validation1Context, st::SyntaxTree)::ValidationResult = @stm st begin
         @fail(st, "`comparison` expects n>=3 args and odd n") :
         # TODO: can we restrict xs[2:2:end] to identifier or .identifier?
         allv(vst1, vcx, xs[2:2:end]) &
-        allv(vst1, vcx, xs[1:2:end])
+        # The outer operands are arguments of one call each.  An inner operand is
+        # evaluated once and used in two calls, so it must be a single value.
+        vst1_call_arg(vcx, xs[1]) &
+        allv(vst1, vcx, xs[3:2:end-2]) &
+        vst1_call_arg(vcx, xs[end])
     [:<: xs...] -> allv(vst1_call_arg, vcx, xs)
     [:>: xs...] -> allv(vst1_call_arg, vcx, xs)
     [:--> xs...] -> allv(vst1_call_arg, vcx, xs)
@@ -334,10 +345,13 @@ vst1(vcx::Validation1Context, st::SyntaxTree)::ValidationResult = @stm st begin
     [:the_exception] -> pass()
     # (throw_undef_if_not var_name cond)
     [:throw_undef_if_not [:identifier] cond] -> vst1(vcx, cond)
-    [:opaque_closure argt lb ub bool [:function [:tuple _...] body]] ->
+    ([:opaque_closure argt lb ub bool [:function sig _]],
+     when=!is_eventually_call(sig)) ->
         allv(vst1, vcx, [argt, lb, ub, bool]) & vst1_function(vcx, st[end])
-    [:opaque_closure argt lb ub bool lam] ->
-        allv(vst1, vcx, [argt, lb, ub, bool]) & vst1_lam(vcx, lam)
+    [:opaque_closure argt lb ub bool [:-> _ _]] ->
+        allv(vst1, vcx, [argt, lb, ub, bool]) & vst1_lam(vcx, st[end])
+    [:opaque_closure _ _ _ _ lam] ->
+        @fail(lam, "expected `->` expression or anonymous `function`")
     # huge mess: pre-lowered OC
     [:new_opaque_closure argt lb ub bool
      [:opaque_closure_method _ [:value] [:value] [:value] [:value]] idk...] ->
@@ -595,11 +609,11 @@ vst1_call(vcx, st) = @stm st begin
             @fail(st, "cglobal must have one or two arguments")) &
         allv(vst1_call_arg, vcx, args)
     [:call f [:parameters kwargs...] args...] ->
-        (vst1_ident(vcx, f) | vst1(vcx, f)) &
+        vst1(vcx, f) &
         allv(vst1_call_arg, vcx, args) &
         allv(vst1_call_kwarg, vcx, kwargs)
     [:call f args...] ->
-        (vst1_ident(vcx, f) | vst1(vcx, f)) &
+        vst1(vcx, f) &
         allv(vst1_call_arg, vcx, args)
     [:call _...] -> @fail(st, "malformed `call`")
     _ -> unknown()
@@ -657,8 +671,8 @@ vst1_lam_lhs(vcx, st) = @stm st begin
     [:block x] -> _calldecl_positionals(vcx, SyntaxList(x), true)
     [:block x p] -> _calldecl_positionals(vcx, SyntaxList(x), true) &
         @stm (p=strip_arg_meta(p)) begin
-            [:(=) kw v] -> vst1_param(vcx, kw) & vst1(vcx, v)
-            [:kw kw v] -> vst1_param(vcx, kw) & vst1(vcx, v)
+            [:(=) kw v] -> vst1_param(vcx, kw) & vst1(default_vcx(vcx), v)
+            [:kw kw v] -> vst1_param(vcx, kw) & vst1(default_vcx(vcx), v)
             [:... kw] -> vst1_param_varkw(vcx, kw)
             _ -> vst1_param(vcx, p)
         end
@@ -697,11 +711,13 @@ vst1_function_calldecl(vcx, st) = @stm st begin
         vst1_function_calldecl(vcx, callex) &
         allv(vst1_typevar_decl, with(vcx; readable_underscore=true), tds)
     [:(::) callex rt] ->
-        vst1_simple_calldecl(vcx, st[1]) & vst1(vcx, rt)
-    [:call _...] -> vst1_simple_calldecl(vcx, st)
+        vst1_simple_calldecl(vcx, st[1]) &
+        vst1(with(vcx; return_ok=true, toplevel=false, in_gscope=false), rt)
     # anonymous function syntax `function (x); end` or `function (x...); end` is
-    # subject to bad-arglist rules (block, etc.)
-    _ -> vst1_lam_lhs(vcx, st) | @fail(st, "malformed `call` in function decl")
+    # subject to bad-arglist rules (block, etc.).  Unlike in `x -> x`, a single
+    # argument must be wrapped in one of these (flisp: just-arglist?)
+    (_, when=(head(st) in (:tuple, :block, :...))) -> vst1_lam_lhs(vcx, st)
+    _ -> vst1_simple_calldecl(vcx, st)
 end
 
 vst1_simple_calldecl(vcx, st) = @stm st begin
@@ -711,6 +727,10 @@ vst1_simple_calldecl(vcx, st) = @stm st begin
         vst1_calldecl_kws(vcx, st[2])
     [:call f ps...] -> vst1_calldecl_name(vcx, f) &
         _calldecl_positionals(vcx, ps, false)
+    # not reachable from the parser alone, but `function @m() end` gets here if
+    # the macro returns a symbol
+    [:identifier] -> @fail(st, "expected an argument list after the function name \
+        (if a macro gives the name, write `(@m)()`, not `@m()`)")
     _ -> @fail(st, "expected `call` expression")
 end
 
@@ -774,6 +794,8 @@ function _calldecl_positionals(vcx, params_meta, eq_is_kw)
     ok = Ref(pass())
     params = map(strip_arg_meta, params_meta)
     va_ok = vst1_pparam_va(vcx, params[end]; eq_is_kw)
+    # a vararg with a default is itself the final optional param
+    va_has_default = is_known(va_ok) && head(params[end]) !== :...
     if is_known(va_ok)
         params = params[1:end-1]
         ok[] &= va_ok
@@ -782,7 +804,7 @@ function _calldecl_positionals(vcx, params_meta, eq_is_kw)
     for (i, p) in enumerate(params)
         if head(p) === :kw || head(p) === :(=) && eq_is_kw
             require_assign = true
-            allow_val_splat = i == lastindex(params) && !is_known(va_ok)
+            allow_val_splat = i == lastindex(params) && !va_has_default
             ok[] &= vst1_pparam_and_default(vcx, p; eq_is_kw, allow_val_splat)
         elseif head(p) === :...
             ok[] &= @fail(p, "`...` may only be used on the final parameter")
@@ -795,13 +817,16 @@ function _calldecl_positionals(vcx, params_meta, eq_is_kw)
     return ok[]
 end
 
+# Default values are evaluated in a method body, unlike the argument types
+default_vcx(vcx) = with(vcx; return_ok=true, toplevel=false, in_gscope=false)
+
 # TODO: flisp optional-positional-defs counts a wrapped `...` as an optional
 # arg, not a vararg, but it appears to work the same
 vst1_pparam_va(vcx, st; eq_is_kw) = @stm st begin
     [:kw [:... va] val] ->
-        vst1_pparam_typed_tuple(vcx, va) & vst1_splat_or_val(vcx, val)
+        vst1_pparam_typed_tuple(vcx, va) & vst1_splat_or_val(default_vcx(vcx), val)
     ([:(=) [:... va] val], when=eq_is_kw) ->
-        vst1_pparam_typed_tuple(vcx, va) & vst1_splat_or_val(vcx, val)
+        vst1_pparam_typed_tuple(vcx, va) & vst1_splat_or_val(default_vcx(vcx), val)
     [:... va] -> vst1_pparam_typed_tuple(vcx, va)
     _ -> unknown()
 end
@@ -847,15 +872,15 @@ end
 vst1_pparam_and_default(vcx, st; eq_is_kw, allow_val_splat) = @stm st begin
     [:kw id val] ->
         vst1_pparam_typed_tuple(vcx, id) & @stm val begin
-            [:... v] -> allow_val_splat ? vst1(vcx, v) :
+            [:... v] -> allow_val_splat ? vst1(default_vcx(vcx), v) :
                 @fail(val, "splat only allowed on final positional default arg")
-            _ -> vst1(with(vcx; return_ok=true, toplevel=false, in_gscope=false), val)
+            _ -> vst1(default_vcx(vcx), val)
         end
     ([:(=) id val], when=eq_is_kw) ->
         vst1_pparam_typed_tuple(vcx, id) & @stm val begin
-            [:... v] -> allow_val_splat ? vst1(vcx, v) :
+            [:... v] -> allow_val_splat ? vst1(default_vcx(vcx), v) :
                 @fail(val, "splat only allowed on final positional default arg")
-            _ -> vst1(with(vcx; return_ok=true, toplevel=false, in_gscope=false), val)
+            _ -> vst1(default_vcx(vcx), val)
         end
     _ -> @fail(st, "malformed optional positional parameter; expected `=`")
 end
@@ -876,10 +901,9 @@ vst1_param_varkw(vcx, st) = @stm st begin
     _ -> @fail(st, "expected identifier")
 end
 
-# note no return_ok in default val, unlike positional defaults, due to bugs
 vst1_param_kw(vcx, st) = @stm (st=strip_arg_meta(st)) begin
     [:kw id val] ->
-        vst1_param(vcx, id) & vst1(with(vcx; toplevel=false, in_gscope=false), val)
+        vst1_param(vcx, id) & vst1(default_vcx(vcx), val)
     [:... _...] ->
         @fail(st, "`...` may only be used for the final keyword parameter")
     _ -> vst1_param(vcx, st) |
@@ -968,6 +992,9 @@ vst1_assign(vcx, st; in_const = false) = @stm st begin
     # `vst1_assign_lhs_nontuple` also accepts call forms, but that is a lowering
     # bug where the "function body" is evaluated immediately
     ([:(=) l r], when=is_eventually_call(l)) -> vst1_function(vcx, st)
+    # This may not create the tuple on the right, so don't limit its size here
+    [:(=) [:tuple _...] [:tuple _...]] ->
+        vst1_assign_lhs(vcx, st[1]; in_const) & vst1_tuple(vcx, st[2])
     [:(=) l r] -> vst1_assign_lhs(vcx, l; in_const) & vst1(vcx, r)
     [:(=) _...] -> @fail(st, "malformed assignment")
     _ -> unknown()
@@ -994,7 +1021,7 @@ vst1_assign_lhs(vcx, st; in_const=false, in_tuple=false) = @stm st begin
     # [:(::) [:tuple _...] t] -> ???
     [:... x] -> !in_tuple ?
         @fail(st, "splat on left side of assignment must be in a tuple") :
-        vst1_assign_lhs_nontuple(vcx, x; in_const)
+        vst1_assign_lhs(vcx, x; in_const)
     ([:parameters _...], when=in_tuple) -> @fail(st, """
         property destructuring must use a single `;` before the property \
         names, e.g. `(; a, b) = rhs`""")
@@ -1028,7 +1055,9 @@ vst1_assign_lhs_nontuple(vcx, st; in_const=false, in_tuple=false) = @stm st begi
         vst1_ident(vcx, st; lhs=true)
 end
 
-vst1_dotassign_lhs(vcx, st) = vst1_assign_lhs(vcx, st) | vst1(vcx, st)
+# The left side of `.=` is evaluated like any other expression, so if it is
+# invalid, prefer the errors from `vst1` to those for an assignment target.
+vst1_dotassign_lhs(vcx, st) = vst1(vcx, st) | vst1_assign_lhs(vcx, st)
 
 # TODO: more validation is possible here, e.g. when row/nrow can show up in ncat
 vst1_arraylike(vcx, st) = @stm st begin
@@ -1076,6 +1105,28 @@ function maxlen(err_st::SyntaxTree, sl, n::Int)
             "expected at most ", n, " argument", (n === 1 ? "" : "s")))
 end
 
+# hack: protect the interpreter on 32-bit, where the arguments of a call can
+# overflow the stack.  `_to_lowered_expr` applies this limit to all lowered code.
+const MAX_LOWERED_ARGS = 520000
+
+# Whether `st` is sure to exceed the limit once it is lowered.  Checked early,
+# because lowering something this large takes long.  Splats and keyword arguments
+# are moved to calls of their own, so with those we can't be sure.  (This also
+# rejects what lowering would only drop, such as the arguments of `new` if there
+# are more than fields, or the type of a local that is never assigned.)
+lowers_to_too_large(st) = numchildren(st) > MAX_LOWERED_ARGS &&
+    head(st) in (:call, :new, :tuple, :curly, :string, :ref,
+                 :vect, :hcat, :vcat, :typed_hcat, :typed_vcat) &&
+    !any(c->head(c) in (:..., :kw, :(=), :parameters), children(st))
+
+# The original form of `st` without its children, for errors about its size.
+# This also drops the provenance, or else `showerror` would print all of it.
+function without_children(st)
+    st = prov_end(st)
+    is_leaf(st) && return st
+    return @mknode(st; source=first_linenode(st), children=SyntaxList())
+end
+
 vst1_splat_or_val(vcx, st) = @stm st begin
     [:... x] -> vst1_splat_or_val(vcx, x)
     [:... _...] -> @fail(st, "expected one argument to `...`")
@@ -1083,27 +1134,36 @@ vst1_splat_or_val(vcx, st) = @stm st begin
 end
 
 vst1_generator(vcx, st) = let
-    vcx = with(vcx; return_ok=false, toplevel=false, in_gscope=false,
-               in_loop=false, in_symblock=false)
+    vcx = with(vcx; return_ok=false, toplevel=false, in_gscope=false)
+    f_vcx = with(vcx; in_loop=false, in_symblock=false)
     @stm st begin
         [:generator _] -> @fail(st, "`generator` requires >=2 args")
         [:generator val [:filter cond is...]] ->
-            vst1(vcx, val) &
-            vst1(vcx, cond) &
-            allv(vst1_iter, vcx, is)
+            vst1(f_vcx, val) &
+            vst1(f_vcx, cond) &
+            allv(vst1_generator_iter, vcx, is)
         [:generator val is...] ->
-            vst1(with(vcx; readable_underscore=true), val) &
-            allv(vst1_iter, vcx, is)
+            vst1(with(f_vcx; readable_underscore=true), val) &
+            allv(vst1_generator_iter, vcx, is)
         [:generator _...] -> @fail(st, "malformed `generator`")
         _ -> @fail(st, "expected `generator`")
     end
 end
 
-vst1_iter(vcx, st) = @stm st begin
-    [:(=) [:outer i] v] -> vst1_assign_lhs(vcx, i) & vst1(vcx, v)
+# The iterated value is evaluated outside of the generator's functions, so `break`
+# and `continue` there belong to the surrounding code.  The iteration variable is
+# assigned inside of them.
+vst1_generator_iter(vcx, st) =
+    vst1_iter(vcx, st; lhs_vcx=with(vcx; in_loop=false, in_symblock=false))
+
+vst1_iter(vcx, st; lhs_vcx=vcx) = @stm st begin
+    [:(=) [:outer i] v] -> vst1_assign_lhs(lhs_vcx, i) & vst1(vcx, v)
     # rare, malformed, happens to work in desugaring
-    [:(=) i [:... v]] -> vst1_assign_lhs(vcx, i) & vst1(vcx, v)
-    [:(=) i v] -> vst1_assign_lhs(vcx, i) & vst1(vcx, v)
+    [:(=) i [:... v]] -> vst1_assign_lhs(lhs_vcx, i) & vst1(vcx, v)
+    [:(=) i v] -> vst1_assign_lhs(lhs_vcx, i) & vst1(vcx, v)
+    # The parser produces `=` for all three, but `i in v` quoted on its own is a call
+    ([:call f i v], when=(est_syntax_name(f, "") in ("in", "∈") && isnothing(f.mod))) ->
+        vst1_iter(vcx, @ast _ st [:(=) i v]; lhs_vcx)
     _ -> @fail(st, "expected one of `=`, `in`, `∈`")
 end
 
@@ -1162,7 +1222,7 @@ end
 # and `quote`.
 
 """
-Assumes `st` is parsed from surface syntax, and not a partially-expanded tree.
+Assume `st` is parsed from surface syntax, and not a partially-expanded tree.
 """
 function valid_st0(st::SyntaxTree)
     DEBUG && assert_syntax(st)
@@ -1257,6 +1317,8 @@ vst2(vcx::Validation2Context, st::SyntaxTree) = @stm st begin
     [:&& xs...] -> allv(vst2, vcx, xs)
     [:|| xs...] -> allv(vst2, vcx, xs)
     [:symbolicblock [:symboliclabel] body] -> vst2(vcx, body)
+    # The symbol `loop` tells a loop from an anonymous `@label` block
+    [:symbolicblock [:symboliclabel] body [:symbol]] -> vst2(vcx, body)
     [:break [:symboliclabel]] -> pass()
     [:break [:symboliclabel] x] -> vst2(vcx, x)
     [:return x] -> vst2(vcx, x)
@@ -1280,6 +1342,9 @@ vst2(vcx::Validation2Context, st::SyntaxTree) = @stm st begin
     # Declare a zero-method generic function with global `name` or creates a
     # closure object and assigns it to the local `name`.
     [:function_decl x] -> vst2_ident(vcx, x)
+    # As above for the keyword body function `x` of a function.  `is_global` (an
+    # `:isglobal` form or a Bool) tells if that function is global.
+    [:function_decl x is_global] -> vst2_ident(vcx, x) & vst2(vcx, is_global)
     # Evaluates to the type of the function or closure with given `name`
     [:function_type x] -> vst2(vcx, x)
     [:method mtable argtypes lam] -> !vcx.in_method_defs ?
@@ -1323,7 +1388,7 @@ vst2(vcx::Validation2Context, st::SyntaxTree) = @stm st begin
     # Note to variable analysis that x is always defined before use
     [:always_defined x] -> vst2_ident(vcx, x)
     # Lowering-internal assertion
-    [:assert [:symbol] x] -> vst2(vcx, x)
+    [:assert [:symbol] xs...] -> minlen(st, xs, 1) & allv(vst2, vcx, xs)
     # The contained block of code causes no side effects and can be removed by a
     # later lowering pass if its value isn't used
     [:removable x] -> vst2(vcx, x)

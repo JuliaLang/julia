@@ -129,13 +129,18 @@ _ + 1
 3   (call core.tuple 1 2)
 4   (call %₂ %₃)
 5   TestMod.c
-6   (call core.tuple %₅)
-7   (call core.apply_type core.NamedTuple %₆)
-8   TestMod.d
-9   (call core.tuple %₈)
-10  (call %₇ %₉)
-11  (call top.merge %₄ %₁₀)
-12  (return %₁₁)
+6   (call core.isa %₅ core.Symbol)
+7   (gotoifnot %₆ label₉)
+8   (goto label₁₁)
+9   (new core.TypeError :named tuple field name "" core.Symbol %₅)
+10  (call core.throw %₉)
+11  (call core.tuple %₅)
+12  (call core.apply_type core.NamedTuple %₁₁)
+13  TestMod.d
+14  (call core.tuple %₁₃)
+15  (call %₁₂ %₁₄)
+16  (call top.merge %₄ %₁₅)
+17  (return %₁₆)
 
 ########################################
 # Error: Named tuple with repeated fields
@@ -323,10 +328,11 @@ end
 3   (call core.svec %₂)
 4   (call JuliaLowering.interpolate_syntax (syntaxinert (call (syntaxunquote f) x y)) %₃)
 5   (call Base.JuliaLowering._eval_fill_context %₄ SyntaxContext(#=omitted=#))
-6   (= slot₁/eval_result (call Base.JuliaLowering.at_eval_hook TestMod %₅))
-7   latestworld
-8   slot₁/eval_result
-9   (return %₈)
+6   (call Base.JuliaLowering.at_eval_hook TestMod %₅)
+7   (= slot₁/eval_result %₆)
+8   latestworld
+9   slot₁/eval_result
+10  (return %₉)
 
 ########################################
 # @eval with module
@@ -338,10 +344,11 @@ end
 4   (call core.svec %₃)
 5   (call JuliaLowering.interpolate_syntax (syntaxinert (call (syntaxunquote f) x y)) %₄)
 6   (call Base.JuliaLowering._eval_fill_context %₅ SyntaxContext(#=omitted=#))
-7   (= slot₁/eval_result (call Base.JuliaLowering.at_eval_hook %₁ %₆))
-8   latestworld
-9   slot₁/eval_result
-10  (return %₉)
+7   (call Base.JuliaLowering.at_eval_hook %₁ %₆)
+8   (= slot₁/eval_result %₇)
+9   latestworld
+10  slot₁/eval_result
+11  (return %₁₀)
 
 ########################################
 # Juxtaposition
@@ -607,7 +614,7 @@ const f(x::Int)::Int = x+1
 9   (call core.svec %₆ %₇ %₈)
 10  (call core.define_method TestMod TestMod.f %₉
     --- code_info
-    slots: [slot₁/#self#(!read) slot₂/x slot₃/tmp(!read)]
+    slots: [slot₁/#self#(!read) slot₂/x slot₃/tmp]
     1   TestMod.Int
     2   TestMod.+
     3   (= slot₃/tmp (call %₂ slot₂/x 1))

@@ -224,6 +224,7 @@ end
 Ideally a lexer is stateless but some state is needed here for:
 * Disambiguating cases like x' (adjoint) vs 'x' (character literal)
 * Tokenizing code within string interpolations
+* Telling apart `.`, `..` and `...`, which are emitted as single dots
 """
 mutable struct Lexer{IO_t <: IO}
     io::IO_t
@@ -231,6 +232,7 @@ mutable struct Lexer{IO_t <: IO}
     token_startpos::Int
 
     last_token::Kind
+    ndots::Int # If `last_token` is K".": the number of dots so far in `.`, `..` or `...`
     string_states::Vector{StringState}
     chars::Tuple{Char,Char,Char,Char}
     charspos::Tuple{Int,Int,Int,Int}
@@ -261,7 +263,7 @@ function Lexer(io::IO)
         end
     end
     Lexer(io, position(io),
-                  K"error", Vector{StringState}(),
+                  K"error", 0, Vector{StringState}(),
                   (c1,c2,c3,c4), (p1,p2,p3,p4))
 end
 Lexer(str::AbstractString) = Lexer(IOBuffer(str))
@@ -269,7 +271,7 @@ Lexer(str::AbstractString) = Lexer(IOBuffer(str))
 """
     tokenize(x)
 
-Returns an `Iterable` containing the tokenized input. Can be reverted by e.g.
+Return an `Iterable` containing the tokenized input. Can be reverted by e.g.
 `join(untokenize.(tokenize(x)))`.
 """
 tokenize(x) = Lexer(x)
@@ -307,28 +309,28 @@ startpos(l::Lexer) = l.token_startpos
 """
     peekchar(l::Lexer)
 
-Returns the next character without changing the lexer's state.
+Return the next character without changing the lexer's state.
 """
 peekchar(l::Lexer) = l.chars[2]
 
 """
 dpeekchar(l::Lexer)
 
-Returns the next two characters without changing the lexer's state.
+Return the next two characters without changing the lexer's state.
 """
 dpeekchar(l::Lexer) = l.chars[2], l.chars[3]
 
 """
 peekchar3(l::Lexer)
 
-Returns the next three characters without changing the lexer's state.
+Return the next three characters without changing the lexer's state.
 """
 peekchar3(l::Lexer) = l.chars[2], l.chars[3], l.chars[4]
 
 """
     _position(l::Lexer)
 
-Returns the current position.
+Return the current position.
 """
 _position(l::Lexer) = l.charspos[1]
 
@@ -342,7 +344,7 @@ _eof(l::Lexer) = eof(l.io)
 """
     start_token!(l::Lexer)
 
-Updates the lexer's state such that the next `RawToken` will start at the current
+Update the lexer's state such that the next `RawToken` will start at the current
 position.
 """
 function start_token!(l::Lexer)
@@ -352,7 +354,7 @@ end
 """
     readchar(l::Lexer)
 
-Returns the next character and increments the current position.
+Return the next character and increment the current position.
 """
 function readchar(l::Lexer)
     c = readchar(l.io)
@@ -364,8 +366,8 @@ end
 """
     accept(l::Lexer, f::Union{Function, Char, Vector{Char}, String})
 
-Consumes the next character `c` if either `f::Function(c)` returns true, `c == f`
-for `c::Char` or `c in f` otherwise. Returns `true` if a character has been
+Consume the next character `c` if either `f::Function(c)` returns true, `c == f`
+for `c::Char` or `c in f` otherwise. Return `true` if a character has been
 consumed and `false` otherwise.
 """
 @inline function accept(l::Lexer, f::Union{Function, Char, Vector{Char}, String})
@@ -384,7 +386,7 @@ end
 """
     accept_batch(l::Lexer, f)
 
-Consumes all following characters until `accept(l, f)` is `false`.
+Consume all following characters until `accept(l, f)` is `false`.
 """
 @inline function accept_batch(l::Lexer, f)
     ok = false
@@ -397,7 +399,7 @@ end
 """
     emit(l::Lexer, kind::Kind)
 
-Returns a `RawToken` of kind `kind` and starts a new `RawToken`.
+Return a `RawToken` of kind `kind` and start a new `RawToken`.
 """
 function emit(l::Lexer, kind::Kind)
     tok = RawToken(kind, startpos(l), _position(l) - 1, PREC_NONE)
@@ -407,16 +409,16 @@ function emit(l::Lexer, kind::Kind)
 end
 
 function emit_operator(l::Lexer, kind::Kind, precedence::PrecedenceLevel, take_suffix=optakessuffix(kind))
+    # Record the kind without the suffix, so that `lex_prime` takes the second
+    # `'` in `x'ᵀ'` for an operator, too.
+    l.last_token = kind
     if take_suffix
         while isopsuffix(peekchar(l))
             readchar(l)
             kind = K"Operator"
         end
     end
-    tok = RawToken(kind, startpos(l), _position(l) - 1, precedence)
-
-    l.last_token = kind
-    return tok
+    return RawToken(kind, startpos(l), _position(l) - 1, precedence)
 end
 
 # Check whether the operator just lexed forms a compound assignment like `+=`,
@@ -456,7 +458,7 @@ end
 """
     next_token(l::Lexer)
 
-Returns the next `RawToken`.
+Return the next `RawToken`.
 """
 function next_token(l::Lexer, start = true)
     start && start_token!(l)
@@ -935,7 +937,8 @@ function lex_minus(l::Lexer)
         else
             return emit(l, K"ErrorInvalidOperator") # "--" is an invalid operator
         end
-    elseif l.last_token != K"." && accept(l, '>')
+    elseif !(l.last_token == K"." && l.ndots == 1) && accept(l, '>')
+        # There is no `.->`, but `->` can follow a quoted `...`, as in `:...->x`
         return emit_operator(l, K"->", PREC_ARROW)
     elseif accept(l, '%')
         return emit_wrapping_operator_or_compound_assign(l, K"-%", PREC_PLUS)
@@ -1070,7 +1073,7 @@ function lex_digit(l::Lexer, kind)
             elseif isfloat
                 return emit(l, K"ErrorHexFloatMustContainP") # `0x.` `0x1.0`
             end
-            is_bin_oct_hex_int = !isfloat
+            is_bin_oct_hex_int = true # or a hex float, which needs the same check
         elseif pc == 'b'
             readchar(l)
             had_digits = accept_number(l, isbinary)
@@ -1083,12 +1086,17 @@ function lex_digit(l::Lexer, kind)
             is_bin_oct_hex_int = true
         end
         if is_bin_oct_hex_int
-            pc = peekchar(l)
+            pc,ppc = dpeekchar(l)
             @assert @isdefined(had_digits)
-            if !had_digits || isdigit(pc) || is_identifier_start_char(pc)
+            if pc == '.' && ppc != '.' && !is_dottable_operator_start_char(ppc)
+                # Only hex literals can have a fractional part
+                accept_batch(l, c->(c == '.' || isdigit(c)))
+                # `0b1.` `0b1.1` `0o17.4`
+                return emit(l, K"ErrorInvalidNumericConstant")
+            elseif !had_digits || isdigit(pc) || is_identifier_start_char(pc)
                 accept_batch(l, c->isdigit(c) || is_identifier_start_char(c))
                 # `0x` `0xg` `0x_` `0x-`
-                # `0b123` `0o78p` `0xenomorph` `0xaα`
+                # `0b123` `0o78p` `0xenomorph` `0xaα` `0x1p1x` `0x1.0p1x`
                 return emit(l, K"ErrorInvalidNumericConstant")
             end
         end
@@ -1100,12 +1108,16 @@ function lex_prime(l)
     if l.last_token == K"Identifier"         ||
          is_contextual_keyword(l.last_token) ||
          is_word_operator(l.last_token)      ||
-         l.last_token == K"."                ||
+         # A character literal can follow the operator `..`, as in `'a'..'b'`
+         (l.last_token == K"." && l.ndots != 2) ||
          l.last_token ==  K")"               ||
          l.last_token ==  K"]"               ||
          l.last_token ==  K"}"               ||
          l.last_token == K"'"                ||
          l.last_token == K"end"              ||
+         # The end of a string. After an opening delimiter, `lex_string_chunk`
+         # reads the `'` as part of the string.
+         l.last_token in KSet"\" \"\"\" ` ```" ||
          is_literal(l.last_token)
         # FIXME ^ This doesn't cover all cases - probably needs involvement
         # from the parser state.
@@ -1164,18 +1176,21 @@ end
 
 function lex_dot(l::Lexer)
     if l.last_token == K"@"
-        if accept(l, '.')
-            if !accept(l, '.') && is_dottable_operator_start_char(peekchar(l))
-                readchar(l)
-                return emit(l, K"ErrorInvalidOperator")
-            end
+        if dpeekchar(l) == ('.', '.')
+            # `...` is not a macro name. The parser rejects it.
+            return emit(l, K".")
+        elseif accept(l, '.') && is_dottable_operator_start_char(peekchar(l))
+            readchar(l)
+            return emit(l, K"ErrorInvalidOperator")
         end
-        # Emit `.`, `..` and `...` as identifiers after `@`
+        # Emit `.` and `..` as identifiers after `@`
         emit(l, K"Identifier")
     elseif l.last_token != K"." && Base.isdigit(peekchar(l))
         # Only start a numeric constant if the previous token wasn't a dot
         return lex_digit(l, K"Float")
     else
+        # As in the parser, `....` is `...` and `.`
+        l.ndots = l.last_token == K"." && l.ndots < 3 ? l.ndots + 1 : 1
         return emit(l, K".")
     end
 end

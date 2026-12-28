@@ -8,6 +8,9 @@ struct ClosureInfo
     # associated field in the closure type.
     field_inds::Dict{IdTag,Int}
     capt_sp::Vector{SyntaxTree}
+    # True for the keyword body function of a global function.  Its methods are
+    # defined where those of the global function are, and not lifted out of a loop.
+    is_global_kw_body::Bool
 end
 
 mutable struct ClosureConversionCtx <: AbstractLoweringContext
@@ -34,6 +37,20 @@ mutable struct ClosureConversionCtx <: AbstractLoweringContext
     # Populated with function_decl, then unpopulated with the first
     # corresponding method_defs
     const closure_structs::Dict{ClosureKey,SyntaxTree}
+    # True if this expression will be evaluated in `toplevel_stmts` and not in its
+    # place.  Reset to false for the body of a method, which isn't evaluated there.
+    const moved::Bool
+    # The `(method f)` forms of global functions `f` that the current top-level loop
+    # has declared so far.  An entry is removed when it is used to declare `f` in
+    # front of the loop (see `:bindingid` in `_convert_closures`).
+    const loop_functions::Dict{IdTag,SyntaxTree}
+    # Locals whose `:local` statement, at the start of their scope, has been seen
+    const declared_locals::Set{IdTag}
+    # Those that `convert_local_function_decl` declared, until the `:local` statement
+    # of their own scope is converted
+    const early_locals::Set{IdTag}
+    # Variables whose declared type we're currently converting
+    const types_in_conversion::Set{IdTag}
 end
 
 function current_lambda_bindings(ctx::ClosureConversionCtx)
@@ -60,19 +77,43 @@ function captured_var_access(ctx, ex)
     end
 end
 
+# Convert the declared type of the local variable `b`, or return `nothing` if it
+# has none.
+#
+# The type may mention `b` itself, as in `x::typeof(x) = x`, or a variable whose
+# declared type does.  Within its own type, `b` is treated as undeclared, since
+# reading or assigning it would otherwise convert the same type again, forever.
+function convert_declared_type(ctx, b)
+    if isnothing(b.type) || b.id in ctx.types_in_conversion
+        return nothing
+    end
+    push!(ctx.types_in_conversion, b.id)
+    type = _convert_closures(ctx, binding_type_ex(ctx, b))
+    delete!(ctx.types_in_conversion, b.id)
+    return type
+end
+
 function get_box_contents(ctx::ClosureConversionCtx, var, box_ex)
     b = get_binding(ctx, var)
     box = ssavar(ctx, box_ex)
     undef_var = new_local_binding(ctx, var, b.name)
     box_access =
         @ast ctx var [:call "getfield"::core box "contents"::symbol]
-    if !isnothing(b.type)
-        box_access = @ast ctx var [:call
-            "typeassert"::core
-            box_access
-            _convert_closures(ctx, renumber_assigned_ssavalues(
-                ctx, binding_type_ex(ctx, b)))
-        ]
+    type = convert_declared_type(ctx, b)
+    if !isnothing(type)
+        type = renumber_assigned_ssavalues(ctx, type)
+        box_access = if isnothing(b.passed_type)
+            @ast ctx var [:call "typeassert"::core box_access type]
+        else
+            # Use a slot so that inference learns the type from the `isa`
+            tmp = new_local_binding(ctx, var, "tmp", is_always_defined=true)
+            @ast ctx var [:block
+                [:(=) tmp box_access]
+                [:if [:call "isa"::core tmp _convert_closures(ctx, b.passed_type)]
+                    tmp
+                    [:call "typeassert"::core tmp type]]
+            ]
+        end
     end
     @ast ctx var [:block
         [:(=) box box_ex]
@@ -199,16 +240,14 @@ function convert_assignment(ctx, ex)
     else
         @jl_assert binfo.kind in (:local, :argument, :typevar) ex
         boxed = is_boxed(binfo)
-        if isnothing(binfo.type) && !boxed
+        type = convert_declared_type(ctx, binfo)
+        if isnothing(type) && !boxed
             @ast ctx ex [:(=) var rhs0]
         else
             # Typed local
             tmp_rhs0 = ssavar(ctx, rhs0)
-            rhs = isnothing(binfo.type) ? tmp_rhs0 :
-                convert_for_type_decl(
-                    ctx, ex, tmp_rhs0,
-                    _convert_closures(ctx, binding_type_ex(ctx, binfo)),
-                    true)
+            rhs = isnothing(type) ? tmp_rhs0 :
+                convert_for_type_decl(ctx, ex, tmp_rhs0, type, true)
             assignment = if boxed
                 @ast ctx ex [:call
                     "setfield!"::core
@@ -225,6 +264,16 @@ function convert_assignment(ctx, ex)
                 tmp_rhs0
             ]
         end
+    end
+end
+
+# The signature of an inner function is evaluated in the top-level thunk, so it can't
+# use the variables of the functions around it.  Throw if `b`, which is needed in the
+# thunk, isn't one of the thunk's own variables `top`.
+function check_signature_variable(top::LambdaBindings, srcref, b::BindingInfo)
+    if b.kind in (:local, :argument) && !b.is_ssa && b.lambda_id != top.scope_id
+        throw(LoweringError(srcref, "$(_var_str(b.kind)) `$(b.name)` cannot be used in \
+                                     the signature of an inner function"))
     end
 end
 
@@ -275,6 +324,8 @@ function closure_type_fields(ctx, srcref, closure_binds, is_opaque)
     field_inds = Dict{IdTag,Int}()
     field_is_box = Vector{Bool}()
     for (i,id) in enumerate(field_orig_bindings)
+        ctx.lifted &&
+            check_signature_variable(ctx.top_bindings, srcref, get_binding(ctx, id))
         push!(field_is_box, is_boxed(ctx, id))
         field_inds[id] = i
     end
@@ -302,6 +353,33 @@ function is_boxed(ctx, x)
     is_boxed(get_binding(ctx, x))
 end
 
+# An argument keeps the value which was passed until it's first assigned, also if
+# the function body declares its type, as in `x::T = x`.  So reading its box gives
+# a value of either the type of the passed value or the declared type.  The latter
+# may not be known yet before the assignment, so `get_box_contents` checks for the
+# former first.  It's in a variable that is captured by every lambda which captures
+# the argument, and which doesn't specialize closures on it for a `@nospecialize`d
+# argument.
+function add_passed_types!(ctx::VariableAnalysisContext)
+    for i in 1:length(ctx.bindings.info)
+        b = get_binding(ctx, i)
+        b.kind === :argument && !isnothing(b.type) && is_boxed(b) || continue
+        type_b = _new_binding(ctx.bindings, binding_ex(ctx, b), "typeof($(b.name))",
+                              :local; lambda_id=b.lambda_id, is_internal=true,
+                              unboxed=true, is_read=true, is_assigned=true,
+                              is_assigned_once=true, is_captured=true,
+                              is_always_defined=true,
+                              is_nospecialize=b.is_nospecialize)
+        b.passed_type = binding_ex(ctx, type_b)
+        for s in ctx.scopes
+            locals_capt = s.locals_capt
+            if !isnothing(locals_capt) && haskey(locals_capt, b.id)
+                locals_capt[type_b.id] = locals_capt[b.id]
+            end
+        end
+    end
+end
+
 # Is a field in the closure argument `self`.  Exception: non-OC sparams are type
 # params to the `self` type, and are rewritten later in linearization.
 function is_self_captured(ctx, x)
@@ -313,6 +391,35 @@ function is_self_captured(ctx, x)
     else
         out
     end
+end
+
+# The operands of `static_eval` and `foreignsymbol` are evaluated outside of the
+# method that contains them, without its local variables.  Return a binding in
+# `ex` that has no value there, or `nothing`.
+function static_eval_disallowed_binding(ctx, ex)
+    if head(ex) === :bindingid
+        b = get_binding(ctx, ex)
+        allowed = if b.kind === :global
+            true
+        elseif ctx.lifted
+            # Not in a method body.  A static parameter is a typevar here.
+            false
+        elseif is_self_captured(ctx, ex)
+            # `replace_captured_locals` puts the value of a capture into a global
+            # method, which is of no use if it is a box.  In a closure, the
+            # capture is a field.
+            !(ctx.capture_rewriting isa ClosureInfo) && !is_boxed(b)
+        else
+            b.kind === :static_parameter
+        end
+        return allowed ? nothing : ex
+    elseif !is_leaf(ex) && !is_quoted(ex)
+        for e in children(ex)
+            r = static_eval_disallowed_binding(ctx, e)
+            isnothing(r) || return r
+        end
+    end
+    return nothing
 end
 
 # Should comply with whatever `jl_demangle_typename` expects
@@ -329,7 +436,9 @@ end
 
 function convert_local_function_decl(ctx, ex)
     ck = closure_key(ctx, ex[1])
-    haskey(ctx.closure_infos, ck) && return @ast ctx ex (::tombstone)
+    if haskey(ctx.closure_infos, ck) || is_redundant_function_decl(ctx, ck, ex)
+        return @ast ctx ex (::tombstone)
+    end
 
     closure_binds = ctx.closure_bindings[ck]
     field_syms, field_orig_bindings, field_inds, field_is_box, capt_sp =
@@ -339,9 +448,23 @@ function convert_local_function_decl(ctx, ex)
     sp_syms = mapsyntax(sp->newleaf(sp, :symbol,
                                     get_binding(ctx, syntax_id(sp)).name),
                         capt_sp)
+    for sp in capt_sp
+        # The typevar of a static parameter of a global method in a loop is created
+        # in the loop, but this closure's type and methods are defined in front of
+        # it (`toplevel_stmts`).  The `:method` case in `_convert_closures` has
+        # removed that typevar from `sp_typevars`, so create another one here.  The
+        # bounds can use variables of the loop, so leave them out; a method of the
+        # closure can then be less specific than outside of a loop.
+        get!(ctx.sp_typevars, syntax_id(sp)) do
+            tv = ssavar(ctx, sp)
+            push!(ctx.toplevel_stmts, @ast ctx sp [:(=) tv [:call
+                "TypeVar"::core get_binding(ctx, sp).name::symbol]])
+            syntax_id(tv)
+        end
+    end
     field_is_nospec = Bool[
-        !boxed && get_binding(ctx, id).is_nospecialize &&
-            !is_self_captured(ctx, binding_ex(ctx, id))
+        !boxed && !is_self_captured(ctx, binding_ex(ctx, id)) &&
+            is_nospecialize_arg(current_lambda_bindings(ctx), get_binding(ctx, id))
         for (id, boxed) in zip(field_orig_bindings, field_is_box)]
     nospec_arg = !any(field_is_nospec) ? nothing :
         @ast ctx ex [:call "svec"::core [f::value for f in field_is_nospec]...]
@@ -359,10 +482,28 @@ function convert_local_function_decl(ctx, ex)
         push!(ctx.toplevel_stmts, @ast ctx ex (::latestworld_if_toplevel))
         define_clstruct = nothing
     end
+    is_global_kw_body = numchildren(ex) == 2 && ex[2].value::Bool
     ctx.closure_infos[ck] =
-        ClosureInfo(ck, global_clstruct, field_syms, field_inds, capt_sp)
+        ClosureInfo(ck, global_clstruct, field_syms, field_inds, capt_sp,
+                    is_global_kw_body)
     type_params = mapsyntax(capt_sp) do sp
         is_self_captured(ctx, sp) ? captured_var_access(ctx, sp) : sp
+    end
+    # A captured variable may come from the signature of a method which is evaluated
+    # after this: at top level any method of the function, in a loop there one that
+    # follows the loop.  But the closure needs the variable's box now, so declare the
+    # variable here, or in `toplevel_stmts` if the methods go there as well, e.g. in
+    # front of the loop.  If a function around this captures the variable, it already
+    # has the box.
+    early_decls = SyntaxList()
+    for id in field_orig_bindings
+        if get_binding(ctx, id).is_signature_local && !(id in ctx.declared_locals) &&
+                !is_self_captured(ctx, binding_ex(ctx, id))
+            decl = @ast ctx ex [:local binding_ex(ctx, id)]
+            push!(ctx.toplevel ? early_decls : ctx.toplevel_stmts,
+                  _convert_closures(ctx, decl))
+            push!(ctx.early_locals, id)
+        end
     end
     init_closure_args = SyntaxList()
     for (id, boxed, nospec) in zip(field_orig_bindings, field_is_box, field_is_nospec)
@@ -371,6 +512,12 @@ function convert_local_function_decl(ctx, ex)
             # Access from outer closure if necessary but do not
             # unbox to feed into the inner nested closure.
             field_val = captured_var_access(ctx, field_val)
+        elseif get_binding(ctx, id).kind === :local && !(id in ctx.declared_locals)
+            # The variable's scope comes later, e.g. one with another method that
+            # captures it.  So the variable is not always defined, even if it is
+            # within that scope.  The error should point to this closure, not there.
+            get_binding(ctx, id).is_always_defined = false
+            field_val = newleaf(ex, :bindingid, id)
         end
         push!(init_closure_args, field_val)
         if !boxed && !nospec
@@ -381,6 +528,7 @@ function convert_local_function_decl(ctx, ex)
     end
     ctx.closure_structs[ck] = clstruct = ssavar(ctx, ex[1])
     @ast ctx ex [:block
+        early_decls...
         define_clstruct
         (::latestworld_if_toplevel)
         closure_type := if isempty(type_params)
@@ -399,19 +547,23 @@ end
 # desugaring).  For top-level `st`, this means setting up a new `toplevel_stmts`
 # catcher for all children of `st` to add to.  Otherwise, expressions use their
 # parent's catcher.  An exception to "as little as necessary" is made for loops
-# for performance reasons.
+# for performance reasons: the types and methods of closures are lifted out of a
+# top-level loop.  Methods of global functions stay in the loop, together with those
+# of their keyword body functions, whose signatures contain the same types.
 function map_cl_convert(ctx::ClosureConversionCtx, ex)
     if !ctx.toplevel
         mapchildren(e->_convert_closures(ctx, e), ex)
     elseif head(ex) === :_while || head(ex) === :_do_while
-        mapchildren(e->_convert_closures(
-            ClosureConversionCtx(
-                ctx.bindings, ctx.mod,
-                ctx.closure_bindings, ctx.capture_rewriting, ctx.top_bindings,
-                ctx.lambda_bindings, ctx.sp_typevars, false, ctx.lifted,
-                ctx.toplevel_pure, ctx.toplevel_stmts, ctx.closure_infos,
-                ctx.closure_structs),
-            e), ex)
+        # Code that is moved (a signature) can use functions of the loop around it
+        loop_functions = ctx.moved ? ctx.loop_functions : Dict{IdTag,SyntaxTree}()
+        loop_ctx = ClosureConversionCtx(
+            ctx.bindings, ctx.mod,
+            ctx.closure_bindings, ctx.capture_rewriting, ctx.top_bindings,
+            ctx.lambda_bindings, ctx.sp_typevars, false, ctx.lifted,
+            ctx.toplevel_pure, ctx.toplevel_stmts, ctx.closure_infos,
+            ctx.closure_structs, ctx.moved, loop_functions,
+            ctx.declared_locals, ctx.early_locals, ctx.types_in_conversion)
+        mapchildren(e->_convert_closures(loop_ctx, e), ex)
     else
         toplevel_stmts = SyntaxList()
         ctx2 = ClosureConversionCtx(
@@ -419,12 +571,13 @@ function map_cl_convert(ctx::ClosureConversionCtx, ex)
             ctx.closure_bindings, ctx.capture_rewriting, ctx.top_bindings,
             ctx.lambda_bindings, ctx.sp_typevars, true, ctx.lifted,
             ctx.toplevel_pure, toplevel_stmts, ctx.closure_infos,
-            ctx.closure_structs)
+            ctx.closure_structs, ctx.moved, ctx.loop_functions,
+            ctx.declared_locals, ctx.early_locals, ctx.types_in_conversion)
         res = mapchildren(e->_convert_closures(ctx2, e), ex)
         if isempty(toplevel_stmts)
             res
         else
-            @ast ctx ex [:block toplevel_stmts... res]
+            @ast ctx ex [:block [:lifted toplevel_stmts...] res]
         end
     end
 end
@@ -436,6 +589,14 @@ function _convert_closures(ctx::ClosureConversionCtx, ex)
         if ctx.lifted && haskey(ctx.sp_typevars, b.id)
             binding_ex(ctx, ctx.sp_typevars[b.id])
         else
+            if ctx.moved && b.kind === :global
+                # If this is a function that the loop declares, `ex` is evaluated before
+                # that declaration, so declare it in front of the loop, too.  It then
+                # exists even if the loop has no iterations, so this isn't done for the
+                # other functions of the loop.
+                decl = pop!(ctx.loop_functions, b.id, nothing)
+                isnothing(decl) || push!(ctx.toplevel_stmts, decl)
+            end
             access = is_self_captured(ctx, ex) ? captured_var_access(ctx, ex) : ex
             is_boxed(ctx, ex) ? get_box_contents(ctx, ex, access) : access
         end
@@ -443,6 +604,15 @@ function _convert_closures(ctx::ClosureConversionCtx, ex)
         ex
     elseif k == :(=)
         convert_assignment(ctx, ex)
+    elseif k == :static_eval || k == :foreignsymbol
+        badvar = static_eval_disallowed_binding(ctx, ex[1])
+        if !isnothing(badvar)
+            default = k == :foreignsymbol ?
+                "function name and library expression" : "syntax"
+            name_hint = getmeta(ex, :name_hint, default)::String
+            throw(LoweringError(badvar, "$(name_hint) cannot reference local variable"))
+        end
+        map_cl_convert(ctx, ex)
     elseif k == :isdefined
         if head(ex[1]) === :static_parameter
             ex
@@ -453,8 +623,10 @@ function _convert_closures(ctx::ClosureConversionCtx, ex)
         elseif is_boxed(b)
             access = is_self_captured(ctx, ex[1]) ? captured_var_access(ctx, ex[1]) : ex[1]
             @ast ctx ex [:call "isdefined"::core access "contents"::symbol]
-        else
+        elseif b.is_always_defined || is_self_captured(ctx, ex[1])
             @ast ctx ex true::value
+        else
+            ex
         end
     elseif k == :decl
         @jl_assert head(ex[1]) == :bindingid ex
@@ -462,7 +634,15 @@ function _convert_closures(ctx::ClosureConversionCtx, ex)
         if binfo.kind == :global
             # flisp has this, but our :assert handling is in a previous pass
             # [:assert "toplevel_only"::symbol [:syntaxinert ex]]
-            make_globaldecl(ctx, ex, binfo.mod, binfo.name, true, _convert_closures(ctx, ex[2]))
+            # `make_globaldecl` moves this if it isn't at top level
+            ctx2 = ClosureConversionCtx(
+                ctx.bindings, ctx.mod,
+                ctx.closure_bindings, ctx.capture_rewriting, ctx.top_bindings,
+                ctx.lambda_bindings, ctx.sp_typevars, ctx.toplevel, ctx.lifted,
+                ctx.toplevel_pure, ctx.toplevel_stmts, ctx.closure_infos,
+                ctx.closure_structs, ctx.moved || !ctx.toplevel, ctx.loop_functions,
+                ctx.declared_locals, ctx.early_locals, ctx.types_in_conversion)
+            make_globaldecl(ctx, ex, binfo.mod, binfo.name, true, _convert_closures(ctx2, ex[2]))
         else
             newleaf(ex, :tombstone)
         end
@@ -478,9 +658,14 @@ function _convert_closures(ctx::ClosureConversionCtx, ex)
             ex[1].value.mod, String(ex[1].value.name)
         end
         @ast ctx ex [:unused_only make_globaldecl(ctx, ex, mod, name, false)]
+    elseif k == :local && syntax_id(ex[1]) in ctx.early_locals
+        # Done already by `convert_local_function_decl`
+        delete!(ctx.early_locals, syntax_id(ex[1]))
+        newleaf(ex, :tombstone)
     elseif k == :local
         var = ex[1]
         binfo = get_binding(ctx, var)
+        push!(ctx.declared_locals, binfo.id)
         if is_boxed(binfo)
             @ast ctx ex [:(=) var [:call "Box"::core]]
         elseif !binfo.is_always_defined
@@ -496,7 +681,15 @@ function _convert_closures(ctx::ClosureConversionCtx, ex)
         if haskey(ctx.closure_bindings, closure_key(ctx, func_name))
             convert_local_function_decl(ctx, ex)
         else
-            @ast ctx ex [:block [:method func_name] (::tombstone)]
+            decl = @ast ctx ex [:method func_name]
+            # If this top-level expression also defines `func_name` as a constant, that
+            # can be a type `A`.  A function `A` that is declared in front of the loop
+            # would then give the moved methods the signature `typeof(A)` of that
+            # function, and calls of the type's constructor would fail.
+            if !ctx.toplevel && !get_binding(ctx, func_name).is_const
+                ctx.loop_functions[syntax_id(func_name)] = decl
+            end
+            @ast ctx ex [:block decl (::tombstone)]
         end
     elseif k == :method
         @jl_assert ctx.lifted ex
@@ -520,10 +713,17 @@ function _convert_closures(ctx::ClosureConversionCtx, ex)
         mtable = head(ex[1]) === :bindingid &&
             haskey(ctx.closure_bindings, closure_key(ctx, ex[1])) ?
             @ast(ctx, ex[1], (::nothing)) : _convert_closures(ctx, ex[1])
+        sig = _convert_closures(ctx, ex[2])
+        if !ctx.toplevel && (isnothing(cr) || cr.is_global_kw_body)
+            # A method that stays in a loop does so with its typevars, but the
+            # methods of the closures in its body are lifted out of the loop
+            # (see `map_cl_convert`), so they can't use these typevars.
+            foreach(sp->delete!(ctx.sp_typevars, syntax_id(sp)), sps)
+        end
         @ast ctx ex [:method
             mtable
             [:call "svec"::core
-                _convert_closures(ctx, ex[2])
+                sig
                 [:call "svec"::core tvs...]
                 (::sourcelocation)]
             closure_convert_lambda(ctx, ex[3], sps)
@@ -551,12 +751,19 @@ function _convert_closures(ctx::ClosureConversionCtx, ex)
         name = ex[1]
         is_closure = head(name) == :bindingid && get_binding(ctx, name).kind === :local
         cap_rewrite = is_closure ? ctx.closure_infos[closure_key(ctx, name)] : nothing
+        # The methods of a local function are moved to top level, but not those of the
+        # keyword body function of a global function, which stay with its methods.
+        is_lifted = is_closure && !cap_rewrite.is_global_kw_body
+        # The signature of a lifted method is evaluated at top level (see below), so a
+        # method defined in it can stay in place, after the variables that it uses.
         ctx2 = ClosureConversionCtx(
             ctx.bindings, ctx.mod,
             ctx.closure_bindings, cap_rewrite,
             ctx.top_bindings, ctx.lambda_bindings, ctx.sp_typevars,
-            ctx.toplevel, true, ctx.toplevel_pure, ctx.toplevel_stmts,
-            ctx.closure_infos, ctx.closure_structs)
+            ctx.toplevel || is_lifted, true, ctx.toplevel_pure, ctx.toplevel_stmts,
+            ctx.closure_infos, ctx.closure_structs,
+            ctx.moved || is_lifted && !ctx.toplevel, ctx.loop_functions,
+            ctx.declared_locals, ctx.early_locals, ctx.types_in_conversion)
         tvs = map_cl_convert(ctx2, ex[2])
         assign_fname = !is_closure ? nothing : let ck = closure_key(ctx, name)
             cl_ssa = get(ctx.closure_structs, ck, nothing)
@@ -567,7 +774,7 @@ function _convert_closures(ctx::ClosureConversionCtx, ex)
                 convert_assignment(ctx, @ast ctx ex [:(=) name cl_ssa])
             end
         end
-        if is_closure && !ctx.toplevel
+        if is_lifted && !ctx.toplevel
             push!(ctx2.toplevel_stmts, tvs)
             push!(ctx2.toplevel_stmts, map_cl_convert(ctx2, ex[3]))
             @ast ctx ex [:block assign_fname (::tombstone)]
@@ -580,13 +787,14 @@ function _convert_closures(ctx::ClosureConversionCtx, ex)
             ck = closure_key(ctx, name)
             cl_ssa = get(ctx.closure_structs, ck, nothing)
             if cl_ssa === nothing
-                @ast ctx ex (::tombstone)
+                # `f` may not be defined yet
+                @ast ctx ex [:removable (::nothing)]
             else
                 delete!(ctx.closure_structs, ck)
                 convert_assignment(ctx, @ast ctx ex [:(=) name cl_ssa])
             end
         else
-            @ast ctx ex (::tombstone)
+            @ast ctx ex [:removable name]
         end
     elseif k == :_opaque_closure
         ck = closure_key(ctx, ex[1])
@@ -595,13 +803,17 @@ function _convert_closures(ctx::ClosureConversionCtx, ex)
             closure_type_fields(ctx, ex, closure_binds, true)
 
         capture_rewrites = ClosureInfo(
-            ck, ex #=unused=#, field_syms, field_inds, capt_sp)
+            ck, ex #=unused=#, field_syms, field_inds, capt_sp, false)
+        # Collect the top-level code from the lambda here.  `map_cl_convert` does it for
+        # other expressions, but isn't called for an opaque closure.
+        toplevel_stmts = ctx.toplevel ? SyntaxList() : ctx.toplevel_stmts
         ctx2 = ClosureConversionCtx(
             ctx.bindings, ctx.mod,
             ctx.closure_bindings, capture_rewrites, ctx.top_bindings,
             ctx.lambda_bindings, ctx.sp_typevars, false, false,
-            ctx.toplevel_pure, ctx.toplevel_stmts, ctx.closure_infos,
-            ctx.closure_structs)
+            ctx.toplevel_pure, toplevel_stmts, ctx.closure_infos,
+            ctx.closure_structs, false, ctx.loop_functions,
+            ctx.declared_locals, ctx.early_locals, ctx.types_in_conversion)
         argt = _convert_closures(ctx, ex[2])
         rt_lb = _convert_closures(ctx, ex[3])
         rt_ub = _convert_closures(ctx, ex[4])
@@ -614,7 +826,7 @@ function _convert_closures(ctx::ClosureConversionCtx, ex)
             end
             push!(init_closure_args, init_arg)
         end
-        @ast ctx ex [:new_opaque_closure
+        oc = @ast ctx ex [:new_opaque_closure
             argt # arg type tuple
             rt_lb # return_lower_bound
             rt_ub # return_upper_bound
@@ -628,6 +840,7 @@ function _convert_closures(ctx::ClosureConversionCtx, ex)
             ]
             init_closure_args...
         ]
+        ctx.toplevel ? @ast(ctx, ex, [:block [:lifted toplevel_stmts...] oc]) : oc
     else
         map_cl_convert(ctx, ex)
     end
@@ -651,7 +864,9 @@ function closure_convert_lambda(ctx, ex, sps)
         lbs, ctx.sp_typevars,
         k === :toplevel_lambda, k === :toplevel_lambda,
         ctx.toplevel_pure && k == :generated_lambda,
-        ctx.toplevel_stmts, ctx.closure_infos, ctx.closure_structs)
+        ctx.toplevel_stmts, ctx.closure_infos, ctx.closure_structs,
+        false, ctx.loop_functions, ctx.declared_locals, ctx.early_locals,
+        ctx.types_in_conversion)
     lambda_children = SyntaxList()
     push!(lambda_children, ex[1])
     push!(lambda_children, ex[2])
@@ -662,6 +877,17 @@ function closure_convert_lambda(ctx, ex, sps)
     for arg in children(ex[2])
         head(arg) != :placeholder || continue
         if is_boxed(ctx, arg)
+            passed_type = get_binding(ctx, arg).passed_type
+            if !isnothing(passed_type)
+                # Defined from here on, and `@nospecialize` without arguments covers it too
+                type_b = get_binding(ctx, passed_type)
+                push!(ctx.declared_locals, type_b.id)
+                type_b.is_nospecialize = is_nospecialize_arg(lbs, get_binding(ctx, arg))
+                push!(body_stmts, @ast ctx arg [:(=)
+                    passed_type
+                    [:call "typeof"::core arg]
+                ])
+            end
             push!(body_stmts, @ast ctx arg [:(=)
                 arg
                 [:call "Box"::core arg]
@@ -674,12 +900,6 @@ function closure_convert_lambda(ctx, ex, sps)
         push!(body_stmts, _convert_closures(ctx2, e))
     end
     push!(lambda_children, @ast ctx2 ex[4] [:block body_stmts...])
-
-    if numchildren(ex) > 4
-        # Convert return type
-        @jl_assert numchildren(ex) == 5 ex
-        push!(lambda_children, _convert_closures(ctx2, ex[5]))
-    end
 
     lam = @mknode(ex; children=lambda_children)
     if !isnothing(interpolations) && !isempty(interpolations)
@@ -718,13 +938,16 @@ Invariants:
 )
     # TODO: ctx.mod is used instead of syntax_module(ex) beyond this point,
     # which is dubious
+    add_passed_types!(ctx)
     lbs = lambda_bindings(ex[1])
     ctx_out = ClosureConversionCtx(ctx.bindings, ctx.layer.mod,
                                    ctx.closure_bindings, nothing,
                                    lbs, lbs, ctx.sp_typevars,
                                    false, true, true, SyntaxList(),
                                    Dict{ClosureKey,ClosureInfo}(),
-                                   Dict{ClosureKey,SyntaxTree}())
+                                   Dict{ClosureKey,SyntaxTree}(),
+                                   false, Dict{IdTag,SyntaxTree}(),
+                                   Set{IdTag}(), Set{IdTag}(), Set{IdTag}())
     ex_out = closure_convert_lambda(ctx_out, ex, children(ex[3]))
     if !isempty(ctx_out.toplevel_stmts)
         throw(LoweringError(first(ctx_out.toplevel_stmts), "top level code was found outside any top level context. `@generated` functions may not contain closures, including `do` syntax and generators/comprehension"))

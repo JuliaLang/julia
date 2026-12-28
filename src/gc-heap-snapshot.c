@@ -167,6 +167,8 @@ typedef struct {
     size_t num_nodes; // Since we stream out to files,
     size_t num_edges; // we need to track the counts here.
 
+    char all_one; // whether to report the size of every node as 1
+
     // Used for streaming
     // Since nodes and edges are just one giant array of integers, we stream them as
     // *BINARY DATA*: a sequence of bytes, each of which is a 64-bit integer (big enough to
@@ -192,7 +194,7 @@ static HeapSnapshot *g_snapshot = NULL;
 // mutex for gc-heap-snapshot.
 jl_mutex_t heapsnapshot_lock;
 
-static void final_serialize_heap_snapshot(ios_t *json, ios_t *strings, HeapSnapshot *snapshot, char all_one);
+static void final_serialize_heap_snapshot(ios_t *json, ios_t *strings, HeapSnapshot *snapshot);
 static inline void _record_gc_edge(const char *edge_type,
                                    jl_value_t *a, jl_value_t *b, size_t name_or_index) JL_NOTSAFEPOINT;
 static void _record_gc_just_edge(const char *edge_type, size_t from_idx, size_t to_idx, size_t name_or_idx) JL_NOTSAFEPOINT;
@@ -212,6 +214,7 @@ JL_DLLEXPORT void jl_gc_take_heap_snapshot(ios_t *nodes, ios_t *edges,
     snapshot.edges = edges;
     snapshot.strings = strings;
     snapshot.json = json;
+    snapshot.all_one = all_one;
     snapshot._gc_root_idx = 1;
     snapshot._gc_finlist_root_idx = 2;
 
@@ -236,7 +239,7 @@ JL_DLLEXPORT void jl_gc_take_heap_snapshot(ios_t *nodes, ios_t *edges,
 
     // When we return, the snapshot is full
     // Dump the snapshot
-    final_serialize_heap_snapshot(json, strings, &snapshot, all_one);
+    final_serialize_heap_snapshot(json, strings, &snapshot);
 
     // Cleanup
     htable_free(&snapshot.node_ptr_to_index_map);
@@ -251,7 +254,8 @@ static void serialize_node(HeapSnapshot *snapshot, Node node) JL_NOTSAFEPOINT
     ios_write(snapshot->nodes, (char*)&node.type, sizeof(node.type));
     ios_write(snapshot->nodes, (char*)&node.name, sizeof(node.name));
     ios_write(snapshot->nodes, (char*)&node.id, sizeof(node.id));
-    ios_write(snapshot->nodes, (char*)&node.self_size, sizeof(node.self_size));
+    size_t self_size = snapshot->all_one ? 1 : node.self_size;
+    ios_write(snapshot->nodes, (char*)&self_size, sizeof(self_size));
     // NOTE: We don't write edge_count, since it's always 0. It will be reconstructed in
     // post-processing.
     ios_write(snapshot->nodes, (char*)&node.trace_node_id, sizeof(node.trace_node_id));
@@ -518,10 +522,9 @@ static size_t record_pointer_to_gc_snapshot(void *a, size_t bytes, const char *n
     return idx;
 }
 
-static void _fieldpath_for_slot(void *obj, void *slot, ios_t *result) JL_NOTSAFEPOINT
+// Append the path of the field that contains `slot`, for data of type `objtype` at `obj`
+static void _fieldpath_for_slot(void *obj, jl_datatype_t *objtype, void *slot, ios_t *result) JL_NOTSAFEPOINT
 {
-    jl_datatype_t *objtype = (jl_datatype_t*)jl_typeof(obj);
-
     while (1) {
         int i = gc_slot_to_fieldidx(obj, slot, objtype);
 
@@ -626,15 +629,59 @@ void _gc_heap_snapshot_record_array_edge(jl_value_t *from, jl_value_t *to, size_
     _record_gc_edge("element", from, to, index);
 }
 
+// Record an edge with the name in `path`, and close `path`
+static void _record_property_edge(jl_value_t *from, jl_value_t *to, ios_t *path) JL_NOTSAFEPOINT
+{
+    ios_putc('\0', path); // NUL-terminate for st_find_or_serialize
+    size_t name_idx = st_find_or_serialize(&g_snapshot->names, g_snapshot->strings, (const char *)path->buf);
+    ios_close(path);
+    _record_gc_edge("property", from, to, name_idx);
+}
+
 void _gc_heap_snapshot_record_object_edge(jl_value_t *from, jl_value_t *to, void *slot) JL_NOTSAFEPOINT
 {
     ios_t path;
     ios_mem(&path, 128);
-    _fieldpath_for_slot(from, slot, &path);
-    ios_putc('\0', &path); // NUL-terminate for st_find_or_serialize
-    size_t name_idx = st_find_or_serialize(&g_snapshot->names, g_snapshot->strings, (const char *)path.buf);
-    ios_close(&path);
-    _record_gc_edge("property", from, to, name_idx);
+    _fieldpath_for_slot(from, (jl_datatype_t*)jl_typeof(from), slot, &path);
+    _record_property_edge(from, to, &path);
+}
+
+// Record an edge for a slot that the GC marks as part of an array
+void _gc_heap_snapshot_record_array_slot_edge(jl_value_t *from, jl_value_t *to, void *slot) JL_NOTSAFEPOINT
+{
+    ssize_t index = gc_slot_to_arrayidx(from, slot);
+    if (index < 0) {
+        if (jl_is_cancel_source(from) || jl_is_wait_entry(from)) {
+            // one of the fixed fields in front of the array
+            _gc_heap_snapshot_record_object_edge(from, to, slot);
+        }
+        else {
+            // from a foreign mark function, by `jl_gc_mark_queue_objarray`
+            _gc_heap_snapshot_record_internal_array_edge(from, to);
+        }
+        return;
+    }
+    // An inline element can hold several references, so the index alone doesn't identify the slot
+    ios_t path;
+    const jl_datatype_layout_t *layout = ((jl_datatype_t*)jl_typeof(from))->layout;
+    if (jl_is_genericmemory(from) && !layout->flags.arrayelem_isboxed) {
+        char *elem = (char*)((jl_genericmemory_t*)from)->ptr + index * layout->size;
+        if (layout->flags.arrayelem_islocked)
+            elem += LLT_ALIGN(sizeof(jl_mutex_t), JL_SMALL_BYTE_ALIGNMENT);
+        ios_mem(&path, 128);
+        ios_printf(&path, "[%zd].", index);
+        _fieldpath_for_slot(elem, (jl_datatype_t*)jl_tparam1(jl_typeof(from)), slot, &path);
+        _record_property_edge(from, to, &path);
+    }
+    else if (jl_is_wait_entry(from)) {
+        jl_wait_slot_t *wait_slot = &jl_wait_entry_slots((jl_wait_entry_t*)from)[index];
+        ios_mem(&path, 128);
+        ios_printf(&path, "[%zd].%s", index, slot == (void*)&wait_slot->owner ? "owner" : "next");
+        _record_property_edge(from, to, &path);
+    }
+    else {
+        _gc_heap_snapshot_record_array_edge(from, to, index);
+    }
 }
 
 void _gc_heap_snapshot_record_module_to_binding(jl_module_t *module, jl_value_t *bindings, jl_value_t *bindingkeyset) JL_NOTSAFEPOINT
@@ -696,7 +743,7 @@ static void _record_gc_just_edge(const char *edge_type, size_t from_idx, size_t 
     serialize_edge(g_snapshot, edge);
 }
 
-static void final_serialize_heap_snapshot(ios_t *json, ios_t *strings, HeapSnapshot *snapshot, char all_one)
+static void final_serialize_heap_snapshot(ios_t *json, ios_t *strings, HeapSnapshot *snapshot)
 {
     // mimicking https://github.com/nodejs/node/blob/5fd7a72e1c4fbaf37d3723c4c81dce35c149dc84/deps/v8/src/profiler/heap-snapshot-generator.cc#L2567-L2567
     // also https://github.com/microsoft/vscode-v8-heap-tools/blob/c5b34396392397925ecbb4ecb904a27a2754f2c1/v8-heap-parser/src/decoder.rs#L43-L51

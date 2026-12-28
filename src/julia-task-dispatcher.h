@@ -455,6 +455,19 @@ safelookup(ExecutionSession &ES,
   return PromisedFuture.get(static_cast<JuliaTaskDispatcher&>(ES.getExecutorProcessControl().getDispatcher()));
 }
 
+// As safelookup, but only find the flags of the symbols, which does not materialize them.
+Expected<SymbolFlagsMap>
+safelookupFlags(ExecutionSession &ES,
+                const JITDylibSearchOrder &SearchOrder,
+                SymbolLookupSet Symbols, LookupKind K = LookupKind::Static) JL_CANSAFEPOINT {
+  JuliaTaskDispatcher::future<MSVCPExpected<SymbolFlagsMap>> PromisedFuture;
+  auto NotifyComplete = [PromisedResult = PromisedFuture.get_promise()](Expected<SymbolFlagsMap> R) {
+    PromisedResult.set_value(std::move(R));
+  };
+  ES.lookupFlags(K, SearchOrder, std::move(Symbols), std::move(NotifyComplete));
+  return PromisedFuture.get(static_cast<JuliaTaskDispatcher&>(ES.getExecutorProcessControl().getDispatcher()));
+}
+
 Expected<ExecutorSymbolDef>
 safelookup(ExecutionSession &ES,
            const JITDylibSearchOrder &SearchOrder,

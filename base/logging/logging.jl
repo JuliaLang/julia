@@ -180,7 +180,9 @@ const AboveMaxLevel = LogLevel( 1000001)
 
 # Global log limiting mechanism for super fast but inflexible global log limiting.
 # Atomic ensures that the value is always consistent across threads.
-const _min_enabled_level = Threads.Atomic{Int32}(Debug)
+# This starts out as if by `disable_logging(BelowMinLevel)`: the logger decides about all higher levels,
+# but `depwarn`, which logs at `BelowMinLevel` if deprecation warnings are off, stays cheap.
+const _min_enabled_level = Threads.Atomic{Int32}(BelowMinLevel + 1)
 
 function show(io::IO, level::LogLevel)
     if     level == BelowMinLevel  print(io, "BelowMinLevel")
@@ -445,6 +447,17 @@ end
     end
 end
 
+# Add `key=value` to the keywords of a log record. The caller puts these into a named tuple,
+# so check here that `key` is new, or else lowering reports an error in the generated code.
+function push_logmsg_kwarg!(kwargs::Vector{Any}, key::Symbol, @nospecialize(value))
+    for kw in kwargs
+        if (kw::Expr).head === :kw && kw.args[1] === key
+            throw(ArgumentError("key `$key` is repeated in logging macro call"))
+        end
+    end
+    push!(kwargs, Expr(:kw, key, esc(value)))
+end
+
 function process_logmsg_exs(_orig_module, _file, _line, level, message, exs...)
     @nospecialize
     local _group, _id
@@ -470,12 +483,12 @@ function process_logmsg_exs(_orig_module, _file, _line, level, message, exs...)
                 _line = esc(v)
             else
                 # Copy across key value pairs for structured log records
-                push!(kwargs, Expr(:kw, k, esc(v)))
+                push_logmsg_kwarg!(kwargs, k, v)
             end
         elseif ex isa Expr && ex.head === :... # Keyword splatting
             push!(kwargs, esc(ex))
         else # Positional arguments - will be converted to key value pairs automatically.
-            push!(kwargs, Expr(:kw, Symbol(ex), esc(ex)))
+            push_logmsg_kwarg!(kwargs, Symbol(ex), ex)
         end
     end
 
@@ -702,7 +715,7 @@ min_enabled_level(logger::SimpleLogger) = logger.min_level
 
 catch_exceptions(logger::SimpleLogger) = false
 
-function handle_message(logger::SimpleLogger, level::LogLevel, message, _module, group, id,
+function handle_message(logger::SimpleLogger, level, message, _module, group, id,
                         filepath, line; kwargs...)
     @nospecialize
     maxlog = get(kwargs, :maxlog, nothing)
@@ -716,7 +729,7 @@ function handle_message(logger::SimpleLogger, level::LogLevel, message, _module,
     buf = IOBuffer()
     stream::IO = logger.stream
     iob = IOContext(buf, stream)
-    levelstr = level == Warn ? "Warning" : string(level)
+    levelstr = level === Warn ? "Warning" : string(level)::String
     msglines = eachsplit(chomp(convert(String, string(message))::String), '\n')
     msg1, rest = Iterators.peel(msglines)
     println(iob, "┌ ", levelstr, ": ", msg1)

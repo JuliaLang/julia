@@ -9,7 +9,7 @@
 """
 module Experimental
 
-using Base: Threads, ScopedValues, sync_varname, is_function_def
+using Base: Threads, ScopedValues, sync_varname, init_sync_var, is_function_def
 using Base: GenericCondition
 using Base.Meta
 
@@ -29,6 +29,11 @@ end
 Base.IndexStyle(::Type{<:Const}) = IndexLinear()
 Base.size(C::Const) = size(C.a)
 Base.axes(C::Const) = axes(C.a)
+# As a `DenseArray`, a `Const` must be able to describe and point to its memory
+Base.elsize(::Type{<:Const{T}}) where {T} = Base.elsize(Array{T})
+Base.cconvert(::Type{P}, C::Const) where {P<:Ptr} = Base.cconvert(P, C.a)
+Base.dataids(C::Const) = Base.dataids(C.a)
+Base.unaliascopy(C::Const) = typeof(C)(Base.unaliascopy(C.a))
 Base.@assume_effects :noub_if_noinbounds function Base.getindex(A::Const, i::Int)
     @inline
     @boundscheck Base.checkbounds(A.a, i)
@@ -129,12 +134,12 @@ macro sync(block)
     # token of a fresh cancellation source; on the fail-fast path (and on
     # cancellation from outside) the source is cancelled, reaching all
     # children through the token tree without awaiting them
-    scoped_block = Expr(:tryfinally, esc(block), nothing,
+    scoped_block = Expr(:tryfinally, Expr(:block, __source__, esc(block)), nothing,
         :(Base.Scope(Core.current_scope()::Union{Nothing, Base.Scope},
                      Base.CANCEL_TOKEN => Base.CancellationToken(var"#sync_src#"))))
     quote
-        let var"#sync_src#" = Base.CancellationTokenSource(Base.default_cancel_token()),
-            $var = Channel(Inf)
+        let var"#sync_src#" = Base.CancellationTokenSource(Base.default_cancel_token())
+            $(init_sync_var(block, :(Channel(Inf))))
             v = $scoped_block
             sync_end($var, var"#sync_src#")
             v

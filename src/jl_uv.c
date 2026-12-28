@@ -16,6 +16,7 @@
 #include <malloc.h>
 #else
 #include "errno.h"
+#include <fcntl.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #endif
@@ -158,6 +159,20 @@ void JL_UV_LOCK(void)
     }
 }
 
+void JL_UV_UNLOCK(void)
+{
+    // a thread outside the thread pools may never return to the scheduler, so inside a threaded
+    // region it must hand the event loop back to any pool thread that went to sleep because
+    // we held the iolock
+    jl_task_t *ct = jl_current_task;
+    int handoff = jl_uv_mutex.count == 1 && jl_threadpoolid(jl_atomic_load_relaxed(&ct->tid)) == -1;
+    JL_UNLOCK(&jl_uv_mutex);
+    // after the unlock, so a thread that saw the iolock held is already marked sleeping,
+    // and a threaded region entered after this load finds the iolock free
+    if (handoff && jl_atomic_load(&_threadedregion))
+        jl_wake_io_loop_thread();
+}
+
 /**
  * @brief Begin an IO lock.
  */
@@ -177,18 +192,54 @@ JL_DLLEXPORT void jl_iolock_end(void) JL_CANSAFEPOINT
         jl_uv_loop_unwatched = 0;
         jl_wake_io_loop_thread();
     }
-    // a thread outside the thread pools never returns to the scheduler, so inside a threaded
-    // region it must hand the event loop back to any pool thread that went to sleep because
-    // we held the iolock
-    jl_task_t *ct = jl_current_task;
-    int handoff = jl_uv_mutex.count == 1 && jl_threadpoolid(jl_atomic_load_relaxed(&ct->tid)) == -1;
     JL_UV_UNLOCK();
-    // after the unlock, so a thread that saw the iolock held is already marked sleeping,
-    // and a threaded region entered after this load finds the iolock free
-    if (handoff && jl_atomic_load(&_threadedregion))
-        jl_wake_io_loop_thread();
 }
 
+
+#ifndef _OS_WINDOWS_
+// The streams for the pipes and terminals that we got as stdin, stdout and stderr, each with a
+// duplicate of the descriptor that we got. The stream itself uses a non-blocking one.
+static struct {
+    uv_handle_t *handle;
+    int fd;
+} inherited_stdio[3] = {{NULL, -1}, {NULL, -1}, {NULL, -1}};
+
+void jl_uv_keep_inherited_fd(int fd, uv_handle_t *handle) JL_NOTSAFEPOINT
+{
+    if (handle->type == UV_NAMED_PIPE || handle->type == UV_TTY) {
+        inherited_stdio[fd].handle = handle;
+        inherited_stdio[fd].fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    }
+}
+
+static void close_inherited_fd(uv_handle_t *handle) JL_NOTSAFEPOINT
+{
+    for (int i = 0; i < 3; i++) {
+        if (inherited_stdio[i].handle == handle) {
+            if (inherited_stdio[i].fd != -1)
+                close(inherited_stdio[i].fd);
+            inherited_stdio[i].handle = NULL;
+            inherited_stdio[i].fd = -1;
+        }
+    }
+}
+
+/**
+ * @brief Get the descriptor that a standard stream was made from.
+ *
+ * @param handle A pointer to `uv_handle_t` representing the stream.
+ * @return A duplicate of the descriptor, which stays valid until the stream is closed,
+ *         or -1 if this is not a pipe or terminal that the process started with.
+ */
+JL_DLLEXPORT int jl_uv_inherited_fd(uv_handle_t *handle) JL_NOTSAFEPOINT
+{
+    for (int i = 0; i < 3; i++) {
+        if (inherited_stdio[i].handle == handle)
+            return inherited_stdio[i].fd;
+    }
+    return -1;
+}
+#endif
 
 static void jl_uv_call_close_callback(jl_value_t *val) JL_CANSAFEPOINT
 {
@@ -214,6 +265,9 @@ static void jl_uv_closeHandle(uv_handle_t *handle) JL_CANSAFEPOINT
         JL_STDOUT = (JL_STREAM*)STDOUT_FILENO;
     if (handle == (uv_handle_t*)JL_STDERR)
         JL_STDERR = (JL_STREAM*)STDERR_FILENO;
+#ifndef _OS_WINDOWS_
+    close_inherited_fd(handle);
+#endif
     // also let the client app do its own cleanup
     if (handle->type != UV_FILE && handle->data) {
         jl_task_t *ct = jl_current_task;
@@ -535,7 +589,8 @@ JL_DLLEXPORT void jl_uv_disassociate_julia_struct(uv_handle_t *handle)
           See also `enum uv_process_flags` in the libuv documentation.
  * @param env An array of C strings for setting environment variables. The array should be null-terminated.
  * @param cwd A C string representing the current working directory for the process.
- * @param cpumask A C string representing the CPU affinity mask for the process.
+ * @param cpumask A C string representing the CPU affinity mask for the process, or NULL for the default: the mask
+          that this process was started with if JULIA_EXCLUSIVE pinned its threads, else that of the calling thread.
           See also the `cpumask` field of the `uv_process_options_t` structure in the libuv documentation.
  * @param cpumask_size The size of the cpumask.
  * @param uid The user ID for the process (only used if UV_PROCESS_SETUID flag is set).
@@ -574,7 +629,20 @@ JL_DLLEXPORT int jl_spawn(char *name, char **argv,
     }
     opts.exit_cb = cb;
     jl_iolock_begin();
+    // The child inherits the CPU affinity mask of this thread. If JULIA_EXCLUSIVE pinned our
+    // threads, that mask depends on where the current task happens to run, so go back to the
+    // one that this process was started with while we spawn. Setting `opts.cpumask` would also
+    // work, but makes libuv use `fork`, which is much slower than `posix_spawn`.
+    char *threadmask = NULL;
+    uv_thread_t self = uv_thread_self();
+    if (cpumask == NULL && jl_startup_cpumask != NULL) {
+        threadmask = (char*)alloca(uv_cpumask_size());
+        if (uv_thread_setaffinity(&self, jl_startup_cpumask, threadmask, uv_cpumask_size()) != 0)
+            threadmask = NULL; // let the child inherit what there is
+    }
     int r = uv_spawn(loop, proc, &opts);
+    if (threadmask != NULL)
+        uv_thread_setaffinity(&self, threadmask, NULL, uv_cpumask_size());
     jl_iolock_end();
     return r;
 }
@@ -680,9 +748,9 @@ JL_DLLEXPORT int jl_fs_access(char *path, int mode)
 JL_DLLEXPORT int jl_fs_write(uv_os_fd_t handle, const char *data, size_t len,
                              int64_t offset) JL_NOTSAFEPOINT
 {
-    jl_task_t *ct = jl_get_current_task();
     // TODO: fix this cheating
-    if (jl_get_safe_restore() || ct == NULL || jl_atomic_load_relaxed(&ct->tid) != jl_atomic_load_relaxed(&io_loop_tid))
+    // Only `jl_uv_puts` gets here, which has no offset and ignores the result
+    if (jl_get_safe_restore() || jl_get_current_task() == NULL)
 #ifdef _OS_WINDOWS_
         return WriteFile(handle, data, len, NULL, NULL);
 #else
@@ -1120,18 +1188,21 @@ JL_DLLEXPORT int jl_tcp_quickack(uv_tcp_t *handle, int on)
 
 #endif
 
+// Whether to use `SO_REUSEPORT`. All supported Unix systems have it (Linux since 3.9), and
+// Windows does not. On Darwin, connections from a reused port can fail (#38812), so say no there
+// too, although `jl_tcp_reuseport` works.
 JL_DLLEXPORT int jl_has_so_reuseport(void)
 {
-#if defined(SO_REUSEPORT) && !defined(_OS_DARWIN_)
-    return 1;
-#else
+#if defined(_OS_WINDOWS_) || defined(_OS_DARWIN_)
     return 0;
+#else
+    return 1;
 #endif
 }
 
 JL_DLLEXPORT int jl_tcp_reuseport(uv_tcp_t *handle)
 {
-#if defined(SO_REUSEPORT)
+#ifndef _OS_WINDOWS_
     int fd = (handle)->io_watcher.fd;
     int yes = 1;
     if (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, sizeof(yes))) {

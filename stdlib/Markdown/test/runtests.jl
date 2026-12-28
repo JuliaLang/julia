@@ -5,6 +5,11 @@ import Markdown: Bold, Code, Footnote, Header, Italic, LaTeX, LineBreak, MD, Par
     Strikethrough, Table
 import Base: show
 
+# Some tests compare the escape sequences of the default faces, so undo the user's
+# customisations. They would otherwise be loaded at the first styled output.
+StyledStrings.load_customisations!()
+StyledStrings.resetfaces!()
+
 @test isempty(Test.detect_closure_boxes(Markdown))
 
 # Basics
@@ -121,6 +126,37 @@ end
     ```julia
     foo()
     ```"""
+
+    # both fences can be indented by up to three spaces, independently of each other
+    for i in 0:3, j in 0:3, fence in ("```", "~~~~")
+        text = """
+            $(" "^i)$(fence)julia
+            $(" "^i)a
+            $(" "^i)  b
+            $(" "^j)$fence
+            """
+        code = Code("julia", "a\n  b")
+        @test Markdown.parse(text) == MD(code)
+        @test Markdown.parse(chomp(text)) == MD(code)
+        @test Markdown.parse("x\n" * text * "y\n\n```\nz\n```") ==
+            MD([Paragraph("x"), code, Paragraph("y"), Code("z")])
+    end
+    # lines with less indentation than the opening fence
+    @test Markdown.parse("  ```\na\n b\n   c\n  ```") == MD(Code("a\nb\n c"))
+    @test Markdown.parse("  ```math\n  x\n  ```") == MD(LaTeX("x"))
+    # indented fences that do not close the block
+    @test Markdown.parse("```\n  ```julia\n  ````\n    ```\n```") ==
+        MD(Code("  ```julia\n  ````\n    ```"))
+    # `plain` puts a longer fence around those that would close the block
+    for i in 0:4
+        text = "a\n$(" "^i)```\nb"
+        fence = i < 4 ? "````" : "```"
+        @test Markdown.plain(Code(text)) == "$fence\n$text\n$fence\n"
+        @test Markdown.parse("$fence\n$text\n$fence\n") == MD(Code(text))
+    end
+    # four spaces make an indented code block
+    @test Markdown.parse("    ```\n    a\n    ```\n\nb\n\n```\nc\n```") ==
+        MD([Code("```\na\n```"), Paragraph("b"), Code("c")])
 end
 
 @testset "linefeeds" begin
@@ -129,6 +165,25 @@ end
     @test Markdown.parse("hello\r*julia*") == MD(Paragraph(Any["hello\n", Italic(Any["julia"])]))
     @test Markdown.parse("hello\r", flavor = :github) == MD(Paragraph(["hello"]))
     @test Markdown.parse("#\r") == MD(Header{1}(""))
+end
+
+@testset "whitespace at the end of the input" begin
+    # a last line of only spaces and tabs is blank, also if it has no line end
+    for blank in (" ", "    ", "\t", " \n  ")
+        @test isempty(Markdown.parse(blank))
+        for s in ("# a\n", "a\n\n", "```\na\n```\n", "---\n", "    a\n")
+            @test Markdown.parse(s * blank) == Markdown.parse(s)
+        end
+    end
+    @test md"""
+        # a
+          """ == MD(Header{1}("a"))
+    # nested content
+    @test Markdown.parse("-    ") == Markdown.parse("-")
+    @test Markdown.parse("> # a\n>   ") == Markdown.parse("> # a")
+    @test Markdown.parse("!!! note\n    # a\n      ") == Markdown.parse("!!! note\n    # a")
+    # the indentation of a line with text is kept
+    @test Markdown.parse("# a\n \n     b") == MD(Header{1}("a"), Code(" b"))
 end
 
 @testset "footnotes" begin
@@ -225,6 +280,21 @@ end
     @test occursin(".\\footnotemark[note]", latex)
     @test occursin("\n\\footnotetext[1]{Footnote text for", latex)
     @test occursin("\n\\footnotetext[note]{A longer footnote:\n", latex)
+
+    # No blank line is needed between a paragraph and a footnote.
+    for flavor in (:julia, :github, :common)
+        footnotes = [Footnote("1", Any[Paragraph("One.")]),
+                     Footnote("2", Any[Paragraph("Two."), Paragraph("Still two.")])]
+        text = "Text,[^1] and more.[^2]\n[^1]: One.\n[^2]: Two.\n\n    Still two.\n"
+        paragraph = Paragraph(["Text,", Footnote("1", nothing), " and more.", Footnote("2", nothing)])
+        @test Markdown.parse(text; flavor) == MD([paragraph; footnotes])
+        quoted = replace(text, r"^"m => "> ")
+        @test Markdown.parse(quoted; flavor) == MD(Markdown.BlockQuote([paragraph; footnotes]))
+
+        # A line that starts with a footnote reference is still part of the paragraph.
+        @test Markdown.parse("Text\n[^1] and more."; flavor) ==
+            MD(Paragraph(["Text\n", Footnote("1", nothing), " and more."]))
+    end
 end
 
 @testset "lists" begin
@@ -249,7 +319,9 @@ end
         - two
            * three
            * four
-        ... another paragraph.
+        ... and more.
+
+        Another paragraph.
         """
     )
     @test typeof.(doc) == [Markdown.Paragraph, Markdown.List, Markdown.Paragraph]
@@ -262,7 +334,7 @@ end
     @test isa(doc[2].items[2][2], Markdown.List)
     @test length(doc[2].items[2][2].items) === 2
     @test doc[2].items[2][2].items[1][1].content[1] == "three"
-    @test doc[2].items[2][2].items[2][1].content[1] == "four"
+    @test doc[2].items[2][2].items[2][1].content[1] == "four\n... and more."
 
     @test Markdown.parse("12345678901234567890. item")[1] isa Markdown.Paragraph
 end
@@ -311,6 +383,34 @@ end
     @test sprint(Markdown.term, md"[x](@ref)") == "  x"
     @test sprint(Markdown.term, md"[x](@ref something)") == "  x"
     @test sprint(Markdown.term, md"![x](https://julialang.org)") == "  (Image: x)"
+
+    # only links that can be clicked are styled as links (#61179)
+    ansi(s) = sprint(Markdown.term, Markdown.parse(s); context = :color => true)
+    @test occursin("\e]8;;https://julialang.org\e\\", ansi("[x](https://julialang.org)"))
+    @test ansi("[x](https://julialang.org)") != ansi("x")
+    for (url, shown) in ("@ref" => "", "@ref something" => "", "@id something" => "",
+                         "../manual.md" => " (../manual.md)", "#section" => " (#section)")
+        @test ansi("[x]($url)") == ansi("x$shown")
+        @test ansi("a [`<`]($url) b") == ansi("a `<`$shown b")
+        @test ansi("# [x]($url)") == ansi("# x$shown")
+    end
+
+    # the URL of a link that is not a terminal hyperlink is printed after its text
+    for url in ("docs/notes.md", "#section", "mailto:me@example.org", "ftp://example.org/x")
+        @test sprint(Markdown.term, Markdown.parse("a [*x* y]($url).")) == "  a x y ($url)."
+        color = sprint(Markdown.term, Markdown.parse("a [x]($url)."); context = :color => true)
+        @test endswith(color, " ($url).")
+        @test !occursin("\e]8;", color)
+    end
+    color = sprint(Markdown.term, md"[x](https://julialang.org)"; context = :color => true)
+    @test occursin("\e]8;;https://julialang.org\e\\", color)
+    @test !occursin("(", color)
+    # not if there is no URL, or if the text is the URL
+    @test sprint(Markdown.term, md"[x]()") == "  x"
+    @test sprint(Markdown.term, md"# [x](@id y)") == "  x\n  ≡"
+    @test sprint(Markdown.term, md"<ftp://example.org/x>") == "  ftp://example.org/x"
+    @test sprint(Markdown.term, md"<mailto:me@example.org>") == "  mailto:me@example.org"
+    @test sprint(Markdown.term, md"<me@example.org>") == "  me@example.org"
 
     # math (LaTeX)
     @test sprint(Markdown.term, md"""
@@ -366,6 +466,13 @@ end
         out
     end
     @test allunique(outs)
+
+    # invalid UTF-8 is laid out like valid text, and its bytes are not changed
+    for input in ("- a é", "1. é\n   - é", "> a é", "    é", "```\né\n```",
+                  "!!! note\n    a é", "[^1]: a é")
+        @test sprint(Markdown.term, Markdown.parse(replace(input, "é" => "\xe9"))) ==
+            replace(sprint(Markdown.term, Markdown.parse(input)), "é" => "\xe9")
+    end
 end
 
 @testset "Issue #38275" begin
@@ -738,6 +845,26 @@ end
             Markdown.htmlesc(io, sprint(Markdown.plaininline, r))
         end
     @test Markdown.html(sum_ref) == "<p>Behaves like <a href=\"test\">sum (see Julia docs)</a></p>\n"
+
+    # A block element inside a line, an inline element that stands alone, and an element that
+    # the renderer doesn't know are shown with `show`. They used to recurse without end.
+    @testset "elements without a terminal method" begin
+        for text in ("x", "# x", "- x", "> x", "!!! note\n    x", "---", "<div>", "| a | b |\n|---|---|")
+            x = only(Markdown.parse(text).content)
+            @test sprint(Markdown.term, md"text $x", 200) == "  text " * repr(x)
+            @test sprint(Markdown.term, MD(Paragraph([Bold(Any[x])])), 200) == "  " * repr(x)
+        end
+        for x in (Bold("x"), Italic("x"), Markdown.Link(Any["x"], "https://julialang.org"), Markdown.Image("x.png", "x"))
+            @test sprint(Markdown.term, md"$x", 200) == repr(x)
+        end
+        struct Reference3 <: Markdown.MarkdownElement end
+        Base.show(io::IO, ::MIME"text/plain", ::Reference3) = print(io, "see Julia docs")
+        ref = Reference3()
+        @test sprint(Markdown.term, md"text $ref") == "  text see Julia docs"
+        @test sprint(Markdown.term, md"$ref") == "see Julia docs"
+        # methods for an annotated `IO` are still found from another `IO`
+        @test sprint(Markdown.terminline, Bold("x")) == "x"
+    end
 end
 
 @testset "GH tables" begin
@@ -948,6 +1075,30 @@ end
     # code spans and emphasis on their own are unchanged
     @test md"`*a*`" == MD(Paragraph(Code("*a*")))
     @test md"*a* `b` *c*" == MD(Paragraph([Italic("a"), " ", Code("b"), " ", Italic("c")]))
+end
+
+@testset "interpolations bind more tightly than emphasis" begin
+    # issue #43001: a delimiter inside an interpolated expression can't close emphasis
+    @test Markdown.parse(raw"a*$(x*y)") == MD(Paragraph(["a*", :(x*y)]))
+    @test Markdown.parse(raw"*$(x*y)* b*") == MD(Paragraph([Italic([:(x*y)]), " b*"]))
+    @test Markdown.parse(raw"**a $(f(\"**\")) b**") == MD(Paragraph([Bold(["a ", :(f("**")), " b"])]))
+    @test Markdown.parse(raw"_$(x_)_") == MD(Paragraph([Italic([:x_])]))
+    @test Markdown.parse(raw"~$(~x)~") == MD(Paragraph([Strikethrough([:(~x)])]))
+    @test Markdown.parse(raw"~~$(x[~~y])~~") == MD(Paragraph([Strikethrough([:(x[~~y])])]))
+    @test Markdown.parse(raw"*$[x*y, z]*") == MD(Paragraph([Italic([:([x*y, z])])]))
+    @test Markdown.parse(raw"*$(α*β) γ* δ") == MD(Paragraph([Italic([:(α*β), " γ"]), " δ"]))
+    @test Markdown.parse(raw"*$(`*`)*") == MD(Paragraph([Italic([:(`*`)])]))
+    @test Markdown.parse(raw"*$(a*b)$*") == MD(Paragraph([Italic([LaTeX("(a*b)")])]))
+    # a delimiter that ends an interpolated name still does
+    @test Markdown.parse(raw"_$x_ *$x*") == MD(Paragraph([Italic([:x]), " ", Italic([:x])]))
+    @test Markdown.parse(raw"*$x$*") == MD(Paragraph([Italic([LaTeX("x")])]))
+    # an escaped dollar sign or an invalid expression doesn't hide a delimiter
+    @test Markdown.parse(raw"*\$(x*y)") == MD(Paragraph([Italic(["\$", "(x"]), "y)"]))
+    @test Markdown.parse(raw"*\\$(x*y)*") == MD(Paragraph([Italic(["\\", :(x*y)])]))
+    @test Markdown.parse(raw"*$(x y* z)") == MD(Paragraph([Italic(["\$(x y"]), " z)"]))
+    @test Markdown.parse(raw"*$(0, 1]$* (a)") == MD(Paragraph([Italic([LaTeX("(0, 1]")]), " (a)"]))
+    # nor does anything in a flavor without interpolation
+    @test Markdown.parse(raw"*$(x*y)"; flavor=:common) == MD(Paragraph([Italic(["\$(x"]), "y)"]))
 end
 
 @testset "Admonitions" begin
@@ -1390,6 +1541,43 @@ end
     @test expected == Markdown.latex(md)
 end
 
+@testset "indentation of list items with markers of different widths" begin
+    # The nested blocks line up with the text of their own item, not with that of the first one.
+    content = """
+        x
+
+        ```julia
+        a
+          b
+        ```
+
+            code
+
+        - c
+          - d
+        """
+    for flavor in (:julia, :github, :common),
+        markers in (["9.", "10."], [" 9.", "10."], ["99)", "100)", "101)"], ["1.", "  2.", " 3."],
+                    ["-", " -", "  -", "   -"], ["   +", "  +", " +", "+"])
+        text = join(m * " " * replace(content, r"\n(?=.)" => "\n" * " "^(length(m) + 1))
+                    for m in markers)
+        list = only(Markdown.parse(text; flavor))
+        @test length(list.items) == length(markers)
+        @test all(item -> MD(item) == Markdown.parse(content), list.items)
+    end
+    # The text of an item can start in the line after the marker.
+    list = only(Markdown.parse("- a\n-\n  b\n\n      code\n- c"))
+    @test MD(list.items[2]) == MD([Paragraph("b"), Code("code")])
+    # Markers that do not line up with the text of the item above are not nested in it.
+    list = only(Markdown.parse("- a\n - b\n  - c\n   - d\n  - e\n - f\n- g"))
+    @test length(list.items) == 7
+    # Text that lines up only with an earlier item is not part of the last one.
+    @test length(Markdown.parse("9. a\n10. b\n\n   c")) == 2
+    # The plain text output of a long list is parsed as the same list.
+    list = MD(Markdown.List([[Paragraph("a"), Code("b\n  c")] for _ in 1:101], 1, true))
+    @test Markdown.parse(Markdown.plain(list)) == list
+end
+
 @testset "non-ASCII digits are not list markers" begin
     for s in ("۱. item", "１. item", "۱) item")
         @test typeof.(Markdown.parse(s)) == [Markdown.Paragraph]
@@ -1427,6 +1615,20 @@ end
     @test all(l -> startswith(l, ' '^Markdown.margin * StyledStrings.ANSI_STYLE_CODES.bold_weight) ||
                    startswith(l, StyledStrings.ANSI_STYLE_CODES.bold_weight * ' '^Markdown.margin),
               lines)
+end
+
+@testset "hard line break before a word wider than the terminal" begin
+    # `wraplines` tried to wrap at a space from before the line break. It printed
+    # empty lines if that space was next to the break, and never returned otherwise.
+    shown(s) = sprint(show, MIME("text/plain"), Markdown.parse(s),
+                      context = :displaysize => (24, 24))
+    url = "https://docs.julialang.org/"
+    @test shown("See the manual: \\\n$url") == "  See the manual: \n  $url"
+    @test shown("See the manual:\\\n$url") == "  See the manual:\n  $url"
+    @test shown("See the manual:\\\n$url or ask others for help") ==
+        "  See the manual:\n  $url\n  or ask others for\n  help"
+    @test shown("- a b\\\n  `$url`\\\n  c") == "  • a b\n    $url\n    c"
+    @test shown("# a b<br>$url") == "  a b\n  $url\n  $('≡'^27)"
 end
 
 @testset "issue 49454, check this can print" begin
@@ -1527,6 +1729,30 @@ end
     @test Markdown.html(md) == "<ul>\n<li>a</li>\n<li>b</li>\n</ul>\n<p>Text</p>\n"
 end
 
+@testset "issue #40169: tabs in list indentation" begin
+    # A tab extends to the next multiple of four columns
+    samehtml(a, b) = Markdown.html(Markdown.parse(a)) == Markdown.html(Markdown.parse(b))
+    md = Markdown.parse("- a\n\t- b\n\t- c\n- d")
+    @test length(md) == 1
+    @test Markdown.plain(md) == "  * a\n      * b\n      * c\n  * d\n"
+    @test samehtml("- a\n\t- b\n\t\t- c\n\t- d", "- a\n    - b\n        - c\n    - d")
+    @test samehtml("- a\n  - b\n\t- c", "- a\n  - b\n    - c")
+    @test samehtml("- a\n \t- b", "- a\n    - b")
+    @test samehtml("1. a\n\t- b\n2. c", "1. a\n    - b\n2. c")
+    @test samehtml("10) a\n\t- b\n\t\t- c", "10) a\n    - b\n        - c")
+    @test samehtml("- a\n\n\tb\n\n\t\tcode", "- a\n\n    b\n\n        code")
+    # after the list marker
+    @test samehtml("-\ta\n-\tb", "-   a\n-   b")
+    @test samehtml("1.\ta\n2.\tb\n\n\tc", "1.  a\n2.  b\n\n    c")
+    @test samehtml("-\t\tcode", "-       code")
+    @test samehtml("-\t\n\ta", "-\n    a")
+    # not enough indentation
+    @test length(Markdown.parse("1000. a\n\n\tcode")) == 2
+    # tabs in a nested code block are preserved
+    code = Markdown.parse("- a\n  ```\n  \tb\n  ```")[1].items[1][2]
+    @test code.code == "\tb"
+end
+
 @testset "issue #29995" begin
     m = Markdown.parse("---")
     io = IOBuffer()
@@ -1546,6 +1772,7 @@ end
     @test contains_X(md"**$x**") # Bold
     @test contains_X(md"*$x*") # Italic
     @test contains_X(md"~$x~") # Strikethrough
+    @test contains_X(md"*$(x*x)*") # Italic, with its delimiter in the expression (issue #43001)
     @test contains_X( # Table
         md"""
         | name |
@@ -1554,12 +1781,74 @@ end
         """)
 end
 
+@testset "issues #38229 and #52697: interpolation or math at the start of a block" begin
+    x, y = 1, 2
+    par(xs...) = Paragraph(Any[xs...])
+    # with text after it on the same line, it is a part of the paragraph
+    @test md"$x is one, $y is two" == MD(par(1, " is one, ", 2, " is two"))
+    @test md"$(x + y), $y" == MD(par(3, ", ", 2))
+    @test md"$x - $y" == MD(par(1, " - ", 2))
+    @test md"$x # one" == MD(par(1, " # one"))
+    @test md"$a$ and $b$" == MD(par(LaTeX("a"), " and ", LaTeX("b")))
+    @test md"$|a| < 1$." == MD(par(LaTeX("|a| < 1"), "."))
+    @test md"$[a, b[$ is open" == MD(par(LaTeX("[a, b["), " is open"))
+    @test Markdown.parse("\$x is\r\none") == MD(par(:x, " is\none"))
+    @test md"""
+        $x is one
+        and $y is two
+
+        $y is two
+        """ == MD(par(1, " is one\nand ", 2, " is two"), par(2, " is two"))
+    for item in Any[md"- $x is one", md"1. $a$ is math", md"> $x is one"]
+        block = only(item.content)
+        content = block isa Markdown.List ? only(block.items) : block.content
+        @test only(content) isa Paragraph
+    end
+    @test md"""
+        $x is one
+        =========
+        """ == MD(Header(Any[1, " is one"], 1))
+    @test only(md"""
+        $x | $y
+        ---|---
+        3  | 4
+        """.content) isa Markdown.Table
+
+    # without, it is a block of its own
+    @test md"$x" == MD(1)
+    @test md"$a$" == MD(LaTeX("a"))
+    @test Markdown.parse("\$x \t\r\n\r\ntext") == MD(:x, par("text"))
+    @test md"""
+        $a$
+        $x
+        text
+        """ == MD(LaTeX("a"), 1, par("text"))
+    # `$$` always starts a display equation
+    @test md"$$a$$ is math" == MD(LaTeX("a"), par("is math"))
+    # a paragraph would end at the blank line, or at the line that looks like a list
+    @test md"""
+        $(begin
+            x
+
+        end) is one
+        """ == MD(1, par("is one"))
+    @test md"""
+        $a
+        + b$ is math
+        """ == MD(LaTeX("a\n+ b"), par("is math"))
+end
+
 @testset "issue #40080: empty list item breaks display()" begin
     d = TextDisplay(devnull)
     display(d, md"""
                1. hello
                2.
                """)
+end
+
+@testset "interpolation with a mismatched bracket is text" begin
+    @test Markdown.parse(raw"cost $(0, 1] here") == MD(Paragraph([raw"cost $(0, 1] here"]))
+    @test Markdown.parse(raw"$[0, 1) here") == MD(Paragraph([raw"$[0, 1) here"]))
 end
 
 @testset "issue #37232: linebreaks" begin
@@ -1735,6 +2024,58 @@ end
     @test expected == Markdown.html(md)
 end
 
+@testset "issue #30198: lazy continuation lines in lists and block quotes" begin
+    # a line that continues a paragraph needs neither the indentation nor the `>`,
+    # so both texts must have the same meaning
+    for flavor in (:common, :github, :julia), (lazy, full) in (
+            "- a\nb"                  => "- a\n  b",
+            "- a\n b\nc\n- d"         => "- a\n  b\n  c\n- d",
+            "1. a\nb\n  c\n2. d"      => "1. a\n   b\n   c\n2. d",
+            "- a\n\n  b\nc"           => "- a\n\n  b\n  c",
+            "- a\n  - b\nc\n  d\n- e" => "- a\n  - b\n    c\n    d\n- e",
+            "> a\nb\n> c"            => "> a\n> b\n> c",
+            ">>> a\n> b\n>>c\nd"     => ">>> a\n>>> b\n>>> c\n>>> d",
+            "> - a\nb\n> - c"        => "> - a\n>   b\n> - c",
+            "- > a\nb\n  > c\n- d"   => "- > a\n  > b\n  > c\n- d",
+            "- *a\nb*"               => "- *a\n  b*",
+            "- a\\\nb"               => "- a\\\n  b",
+            # would mean something else if they did not have to continue the paragraph
+            "- a\n==="               => "- a\n  \\===",
+            "> a\n==="               => "> a\n> \\===",
+            "- - a\n==="             => "- - a\n    \\===",
+            "> a\n    - b"           => "> a\n> \\- b",
+            "> - a\n      - b"       => "> - a\n>   \\- b",
+            "- a | b\n:-- | :--"     => "- a | b\n  :-- \\| :--",
+            # no paragraph to continue
+            "> a\n>\nb"              => "> a\n\nb",
+            "- > a\n  >\nb"          => "- > a\n\nb",
+            "- # a\nb"               => "- # a\n\nb",
+            "-\nb"                   => "-\n\nb",
+            "-     a\nb"             => "-     a\n\nb",
+            "- ```\n  a\n  ```\nb"   => "- ```\n  a\n  ```\n\nb",
+            # blocks that interrupt a paragraph
+            "- a\n# b\n- c"          => "- a\n\n# b\n\n- c",
+            "- a\n---\nb"            => "- a\n\n---\n\nb",
+            "- a\n* b\nc"            => "- a\n\n* b\n  c",
+            "- a\n1. b"              => "- a\n\n1. b",
+            "- a\n> b\n- c"          => "- a\n\n> b\n\n- c",
+            "> a\n```\nb\n```\n> c"  => "> a\n\n```\nb\n```\n\n> c",
+            "> - a\n!!! note\n    b" => "> - a\n\n!!! note\n    b",
+        )
+        expected = html(Markdown.parse(full; flavor))
+        @test html(Markdown.parse(lazy; flavor)) == expected
+        @test html(Markdown.parse(replace(lazy, "\n" => "\r\n"); flavor)) == expected
+    end
+
+    # a paragraph can go on after a backslash and a blank line, but not with a lazy line
+    for text in ("- a\\\n\nb", "> a\\\n>\nb", "- > a\\\n  >\nb")
+        @test length(Markdown.parse(text)) == 2
+    end
+
+    # must not overflow the stack
+    @test length(Markdown.parse("- a\n> b\n"^10_000)) == 20_000
+end
+
 @testset "Lazy Strings" begin
     @test Markdown.parse(lazy"foo") == Markdown.parse("foo")
 end
@@ -1906,6 +2247,25 @@ end
     @test typeof.(md) == [Markdown.Header{1}, Markdown.Paragraph, Markdown.List, Markdown.HorizontalRule, Markdown.Paragraph, Markdown.HorizontalRule]
 end
 
+@testset "issue #50992: NUL is replaced with U+FFFD" begin
+    text = "a\0b `\0`\n\n    \0\n\n> - \0"
+    for flavor in (:common, :github, :julia), input in (text, IOBuffer(text), SubString(text))
+        @test Markdown.html(Markdown.parse(input; flavor)) == """
+            <p>a\ufffdb <code>\ufffd</code></p>
+            <pre><code>\ufffd\n</code></pre>
+            <blockquote>
+            <ul>
+            <li>\ufffd</li>
+            </ul>
+            </blockquote>
+            """
+    end
+    # like U+FFFD, it counts as punctuation next to a delimiter
+    @test Markdown.parse("\0_a_\0") == Markdown.parse("\ufffd_a_\ufffd") == MD(Paragraph(["\ufffd", Italic("a"), "\ufffd"]))
+    # other characters stay as they are, also if they are invalid
+    @test Markdown.parse("\b\xff\0")[1].content == ["\b\xff\ufffd"]
+end
+
 @testset "issue #46991: Preserve non-breaking space" begin
     # reference: normal spaces
     input = "abc\\\n    | def"
@@ -1927,6 +2287,15 @@ end
     @test str_nbsp == "  abc\n  $nbsp| def"
 end
 
+@testset "closing sequence of a header" begin
+    @test Markdown.parse("# title ##") == MD(Header{1}("title"))
+    @test Markdown.parse("# a ## b#") == MD(Header{1}("a ## b#"))
+
+    # The text of the header does not have to be valid UTF-8
+    @test Markdown.parse("# caf\xe9") == MD(Header{1}("caf\xe9"))
+    @test Markdown.parse("## caf\xe9 #\xe9 ##") == MD(Header{2}("caf\xe9 #\xe9"))
+end
+
 @testset "Hack for handling <br>" begin
     md = Markdown.parse("""
     1<br>
@@ -1943,6 +2312,29 @@ end
     @test all(i -> md[1].content[i] isa LineBreak, 2:2:16)
     @test all(i -> md[1].content[i] isa String, 1:2:15)
 
+end
+
+@testset "spaces of more than one byte in the terminal" begin
+    shown(s, columns) = sprint(show, MIME("text/plain"), Markdown.parse(s),
+                               context = :displaysize => (24, columns))
+    for sp in (" ", "\u00a0", "\u3000")
+        # wrapping at such a space before and after a long word
+        for word in ("x"^20, "字"^10)
+            wrapped = "  ab cd\n  $word\n  ef gh"
+            @test shown("ab cd$(sp)$(word)$(sp)ef gh", 20) == wrapped
+            @test shown("ab cd$(sp)$(word) ef gh", 20) == wrapped
+            @test shown("`ab cd$(sp)$(word)$(sp)ef gh`", 20) == wrapped
+            @test shown("ab cd$(sp)$(word)", 20) == "  ab cd\n  $word"
+            @test shown("ab cd$(sp)$(word)$(sp)", 20) == "  ab cd\n  $word"
+        end
+    end
+    # at the start of a list item
+    for sp in ("\u00a0", "\u3000")
+        @test shown("- $(sp)a", 80) == "  • $(sp)a"
+        @test shown("- $(sp)$(sp)a\\\n  $(sp)b", 80) == "  • $(sp)$(sp)a\n    $(sp)b"
+        @test shown("- a\n  1. $(sp)b", 80) == "  • a\n    1. $(sp)b"
+    end
+    @test shown("- &nbsp;a", 80) == "  • \u00a0a"
 end
 
 @testset "rst and LaTeX rendering of strikethrough and raw HTML" begin
@@ -1996,6 +2388,23 @@ end
             @test only(md.content) isa Markdown.HTMLBlock
         end
     end
+end
+
+@testset "nested blocks have the flavor of the document" begin
+    # the flavors differ in interpolation, math, dashes, strikethrough and tables
+    text = "a \$x -- ~~b~~ and \$c\$\n\n| d |\n|---|\n| e |"
+    for flavor in (:common, :github, :julia)
+        for (first, rest) in ("- " => "  ", "1. " => "   ", "[^1]: " => "    ",
+                              "> " => "> ", "!!! note\n    " => "    ")
+            nested = first * replace(text, "\n" => "\n" * rest)
+            block = only(Markdown.parse(nested; flavor).content)
+            content = block isa Markdown.List ? only(block.items) :
+                      block isa Footnote ? block.text : block.content
+            @test MD(content) == Markdown.parse(text; flavor)
+        end
+    end
+    @test Markdown.html(Markdown.parse("- a\n  - b \$x -- c"; flavor = :common)) ==
+        "<ul>\n<li>a<ul>\n<li>b \$x -- c</li>\n</ul></li>\n</ul>\n"
 end
 
 # a package adding a broad `similar` method must not invalidate showing a list

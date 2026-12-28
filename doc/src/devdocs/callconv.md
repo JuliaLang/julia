@@ -5,7 +5,7 @@ Julia uses three calling conventions for four distinct purposes:
 | Name    | Prefix    | Purpose                          |
 |:------- |:--------- |:-------------------------------- |
 | Native  | `julia_`  | Speed via specialized signatures |
-| JL Call | `jlcall_` | Wrapper for generic calls        |
+| JL Call | `jfptr_`  | Wrapper for generic calls        |
 | JL Call | `jl_`     | Builtins                         |
 | C ABI   | `jlcapi_` | Wrapper callable from C          |
 
@@ -16,7 +16,9 @@ signature.
 
   * LLVM ghosts (zero-length types) are omitted.
   * LLVM scalars and vectors are passed by value.
-  * LLVM aggregates (arrays and structs) are passed by reference.
+  * LLVM aggregates (arrays and structs) are passed by reference. On x86, so are vectors of more than
+    16 bytes, because the registers that LLVM would use for them depend on the CPU features, and functions
+    that are compiled for different features can call each other.
 
 A small return value is returned as LLVM return values. A large return value is returned via
 the "structure return" (`sret`) convention, where the caller provides a pointer to a return slot.

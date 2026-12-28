@@ -1,8 +1,9 @@
 """
-    Diagnostic(first_byte, last_byte; [error="msg" | warning="msg"])
+    Diagnostic(first_byte, last_byte; [error="msg" | warning="msg" | note="msg"])
 
 A diagnostic message, referring to the source code byte range
-first_byte:last_byte, with a `warning` or `error` message.
+first_byte:last_byte, with a `warning` or `error` message. A `note` points to
+another place that helps to understand the error or warning emitted before it.
 
 Messages should be concise, matter-of-fact and not include decorations:
 
@@ -29,16 +30,17 @@ struct Diagnostic
     message::String
 end
 
-function Diagnostic(first_byte, last_byte; error=nothing, warning=nothing)
-    message = !isnothing(error)   ? error :
-              !isnothing(warning) ? warning :
-              Base.error("No message in diagnostic")
-    level = !isnothing(error) ? :error : :warning
+function Diagnostic(first_byte, last_byte; error=nothing, warning=nothing, note=nothing)
+    level, message = !isnothing(error)   ? (:error, error) :
+                     !isnothing(warning) ? (:warning, warning) :
+                     !isnothing(note)    ? (:note, note) :
+                     Base.error("No message in diagnostic")
     Diagnostic(first_byte, last_byte, level, message)
 end
 
 byte_range(d::Diagnostic) = d.first_byte:d.last_byte
 is_error(d::Diagnostic)   = d.level === :error
+is_note(d::Diagnostic)    = d.level === :note
 
 # Make relative path into a file URL
 function _file_url(filename)
@@ -103,6 +105,20 @@ end
 
 function show_diagnostics(io::IO, diagnostics::AbstractVector{Diagnostic}, text::AbstractString)
     show_diagnostics(io, diagnostics, SourceFile(text))
+end
+
+# Sort by position, keeping each note directly after the diagnostic it belongs to
+function sort_diagnostics!(diagnostics::Vector{Diagnostic})
+    length(diagnostics) > 1 || return diagnostics
+    sort_keys = Int[]
+    key = 0
+    for d in diagnostics
+        if !is_note(d)
+            key = first_byte(d)
+        end
+        push!(sort_keys, key)
+    end
+    return permute!(diagnostics, sortperm(sort_keys))
 end
 
 function any_error(diagnostics::AbstractVector{Diagnostic})

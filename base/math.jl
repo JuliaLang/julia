@@ -25,7 +25,7 @@ using .Base: sign_mask, exponent_mask, exponent_one,
             significand_bits, exponent_bits, exponent_bias,
             exponent_raw_max, clamp, clamp!, two_mul
 
-using Core.Intrinsics: sqrt_llvm, min_float, max_float
+using Core.Intrinsics: sqrt_llvm, min_float, max_float, fma_float
 
 using .Base: IEEEFloat
 
@@ -1170,7 +1170,11 @@ julia> modf(-3.5)
 (-0.5, -3.0)
 ```
 """
-modf(x) = isinf(x) ? (flipsign(zero(x), x), x) : (rem(x, one(x)), trunc(x))
+function modf(x)
+    # `isinf(missing)` is `missing`, and so are both parts below
+    coalesce(isinf(x), false) && return (flipsign(zero(x), x), x)
+    return (rem(x, one(x)), trunc(x))
+end
 
 function modf(x::T) where T<:IEEEFloat
     isinf(x) && return (copysign(zero(T), x), x)

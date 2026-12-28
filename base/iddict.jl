@@ -81,13 +81,17 @@ function setindex!(d::IdDict{K,V}, @nospecialize(val), @nospecialize(key)) where
     if !(val isa V) # avoid a dynamic call
         val = convert(V, val)::V
     end
-    if d.ndel >= ((3*length(d.ht))>>2)
-        rehash!(d, max((length(d.ht)%UInt)>>1, 32))
-        d.ndel = 0
-    end
     inserted = RefValue{Cint}(0)
     d.ht = ccall(:jl_eqtable_put, Memory{Any}, (Any, Any, Any, Ptr{Cint}), d.ht, key, val, inserted)
-    d.count += inserted[]
+    if inserted[] != 0
+        d.count += 1
+        # Rehash only after an insertion: `map!` and `mergewith!` assign to
+        # existing keys while they iterate, so that must not move any entries.
+        if d.ndel >= ((3*length(d.ht))>>2)
+            rehash!(d, max((length(d.ht)%UInt)>>1, 32))
+            d.ndel = 0
+        end
+    end
     return d
 end
 

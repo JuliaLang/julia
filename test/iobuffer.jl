@@ -693,6 +693,31 @@ end
     @test read(s, UInt8) == UInt8('b')
 end
 
+@testset "BufferStream reads keep the mark" begin # issue #24465
+    for (readsome, bytes) in ((s -> read(s, 2), b"bc"), (readavailable, b"bcdef"), (read, b"bcdef"))
+        s = Base.BufferStream()
+        write(s, "abcdef")
+        close(s)
+        @test read(s, UInt8) == UInt8('a')
+        mark(s)
+        @test readsome(s) == bytes
+        @test ismarked(s)
+        reset(s)
+        @test !ismarked(s)
+        @test readavailable(s) == b"bcdef"
+        @test eof(s)
+    end
+    # what is written after a read of everything is kept too
+    s = Base.BufferStream()
+    write(s, "abc")
+    mark(s)
+    @test readavailable(s) == b"abc"
+    write(s, "def")
+    @test readavailable(s) == b"def"
+    reset(s)
+    @test readavailable(s) == b"abcdef"
+end
+
 @testset "BufferStream writepartial" begin
     s = Base.BufferStream()
     @test writepartial(s, "ab") == 2
@@ -862,6 +887,69 @@ end
     close(io)
 end
 
+@testset "peek keeps the mark" begin # issue #40500
+    for io in (IOBuffer("abcd"), PipeBuffer(collect(b"abcd")), Base.AnnotatedIOBuffer(IOBuffer("abcd")))
+        @test read(io, Char) == 'a'
+        mark(io)
+        @test read(io, Char) == 'b'
+        @test peek(io, Char) == 'c'
+        @test startswith(io, "cd")
+        @test ismarked(io)
+        reset(io)
+        @test read(io, String) == "bcd"
+    end
+    # the position can be before the mark
+    io = IOBuffer("abcd")
+    seek(io, 2)
+    mark(io)
+    seek(io, 1)
+    @test peek(io, Char) == 'b'
+    @test position(io) == 1
+    @test reset(io) == 2
+
+    # `read(io, Char)` calls `peek` if the character is not ASCII
+    io = Base.BufferStream()
+    write(io, "αβ")
+    @test peek(io, Char) == 'α'
+    @test !ismarked(io)
+    mark(io)
+    @test read(io, Char) == 'α'
+    @test startswith(io, 'β')
+    @test reset(io) == 0
+    @test read(io, Char) == 'α'
+
+    # the buffer of a stream can be compacted while `peek` waits
+    io = Base.BufferStream()
+    write(io, 'a'^100)
+    read(io, 90)
+    mark(io)
+    read(io, 10)
+    t = @async peek(io, Char)
+    yield()
+    write(io, 'b'^1000)
+    close(io)
+    @test fetch(t) == 'b'
+    @test bytesavailable(io) == 1000
+    @test ismarked(io)
+    reset(io)
+    @test read(io, String) == 'a'^10 * 'b'^1000
+end
+
+# A type can have its own `mark` and `reset`, but no `ismarked` or `position`
+struct MarkResetIO <: IO
+    io::IOBuffer
+end
+Base.read(io::MarkResetIO, ::Type{UInt8}) = read(io.io, UInt8)
+Base.eof(io::MarkResetIO) = eof(io.io)
+Base.mark(io::MarkResetIO) = mark(io.io)
+Base.reset(io::MarkResetIO) = reset(io.io)
+@testset "peek with only mark and reset" begin
+    io = MarkResetIO(IOBuffer("abcd"))
+    @test peek(io, Char) == 'a'
+    @test startswith(io, "ab")
+    @test read(io, Char) == 'a'
+end
+
 # Multi-byte peek respects view offsets and shifted Array storage.
 @testset "dense multi-byte peek" begin
     value = UInt32(0x12345678)
@@ -922,6 +1010,73 @@ end
     @test read(io) == data
 end
 
+@testset "#65759 data that cannot be resized or replaced" begin
+    new_data() = view(collect(b"_abcdef_"), 2:7)
+    new_buffer(; kws...) = IOBuffer(new_data(); read=true, write=true, truncate=false, kws...)
+
+    # There is no way to make room, and trying to leaves the buffer as it was
+    io = seekend(new_buffer())
+    @test_throws ArgumentError write(io, 0x01)
+    @test_throws ArgumentError write(io, "xyz")
+    @test_throws ArgumentError truncate(io, 7)
+    @test_throws ArgumentError copy(io)
+    @test position(io) == 6
+    @test take!(io) == b"abcdef"
+    # `take!` ends the ownership of the data, so this would need new storage too
+    @test_throws ArgumentError write(io, 0x01)
+    @test_throws ArgumentError truncate(io, 1)
+    @test_throws ArgumentError copy(io)
+    @test close(io) === nothing
+
+    # No new storage is needed if `maxsize` limits the buffer to the data ...
+    io = seek(new_buffer(maxsize=6), 4)
+    @test write(io, "xyz") == 2
+    @test write(io, 0x01) == 0
+    @test take!(io) == b"abcdxy"
+
+    strided = view(collect(0x01:0x08), 1:2:7)
+    io = seekend(IOBuffer(strided; read=true, write=true, truncate=false, maxsize=4))
+    @test write(io, "xyz") == 0
+    @test take!(io) == [0x01, 0x03, 0x05, 0x07]
+    @test strided == [0x01, 0x03, 0x05, 0x07]
+
+    # ... or if the data has enough room
+    io = new_buffer()
+    truncate(io, 2)
+    truncate(io, 5)
+    @test take!(io) == b"ab\0\0\0"
+
+    # ... or if compaction makes enough room: it moves the bytes that are left to the start
+    for maxsize in (6, 8)
+        io = PipeBuffer(new_data(); maxsize)
+        @test read(io, 4) == b"abcd"
+        @test write(io, "xyz") == 3
+        @test read(io) == b"efxyz"
+    end
+    io = PipeBuffer(new_data())
+    @test read(io) == b"abcdef"
+    @test write(io, "xyz") == 3
+    @test read(io) == b"xyz"
+    @test position(io) == 9
+
+    io = new_buffer()
+    @test close(io) === nothing
+    @test !isopen(io)
+end
+
+@testset "growing data that is not a Memory" begin
+    # `similar` of a `GenericArray` is a `GenericArray`, so it can be replaced
+    io = IOBuffer(Test.GenericArray(collect(b"abc")); read=true, write=true, truncate=false)
+    @test read(io, UInt8) == UInt8('a')
+    io2 = copy(io)
+    seekend(io)
+    @test write(io, "def") == 3
+    @test take!(io) == b"abcdef"
+    @test typeof(io2) == typeof(io)
+    @test read(io2) == b"bc"
+    @test close(io2) === nothing
+end
+
 @testset "Writing Char to full buffer" begin
     io = IOBuffer(;maxsize=1)
     write(io, 'a')
@@ -970,6 +1125,65 @@ end
         print_show(io, x) = (print(io, x); show(io, x); show(IOContext(io, :compact => true), x))
         io = IOBuffer()
         print_show(io, x) # compile, and make room in `io`
+        truncate(io, 0)
+        @test (@allocated print_show(io, x)) == 0
+    end
+end
+
+@testset "printing floats in place" begin
+    @testset for (x, p, s, c) in Any[
+            # value, print, show, compact show; the first three are the longest of their type
+            (-1.2345678901234568e-300, "-1.2345678901234568e-300", "-1.2345678901234568e-300", "-1.23457e-300"),
+            (-0.000100000034f0, "-0.000100000034", "-0.000100000034f0", "-0.0001"),
+            (Float16(-0.00010014), "-0.00010014", "Float16(-0.00010014)", "-0.00010014"),
+            (123.456, "123.456", "123.456", "123.456"),
+            (1.5f10, "1.5e10", "1.5f10", "1.5f10"),
+            (Float16(1.5), "1.5", "Float16(1.5)", "1.5"),
+            (NaN32, "NaN", "NaN32", "NaN"),
+            (-Inf, "-Inf", "-Inf", "-Inf"),
+            (-0.0, "-0.0", "-0.0", "-0.0"),
+        ]
+        print_show(io, x) = (print(io, x); show(io, x); show(IOContext(io, :compact => true), x))
+        io = IOBuffer()
+        print_show(io, x)
+        @test String(take!(io)) == p * s * c
+        print_show(io, x) # the buffer was taken
+        @test String(take!(io)) == p * s * c
+        foreach(_ -> print(io, x, ','), 1:1000) # growth
+        @test String(take!(io)) == (p * ',')^1000
+        for n in (1, 5, 10, 30) # some have room for the text, but not for the longest one of the type
+            io = IOBuffer(; maxsize=n)
+            print(io, x)
+            print(io, x)
+            @test String(take!(io)) == first(p^2, n)
+        end
+        io = IOBuffer(; append=true)
+        write(io, "ab")
+        seekstart(io)
+        print(io, x)
+        @test String(take!(io)) == "ab" * p
+        io = IOBuffer()
+        write(io, 'a'^40)
+        seek(io, 2)
+        show(io, x) # overwriting must not touch what follows
+        @test String(take!(io)) == "aa" * s * 'a'^(38 - length(s))
+        io = PipeBuffer()
+        print(io, x)
+        show(io, x)
+        @test read(io, String) == p * s
+        for n in (length(p), 40)
+            data = fill(0xff, n)
+            io = IOBuffer(data; write=true, truncate=true)
+            print(io, x)
+            # the text is in `data` if it fits, and nothing is written past it
+            @test data == [codeunits(p); fill(0xff, n - length(p))]
+        end
+        io = IOBuffer()
+        closewrite(io) # there is room, but it must not be used
+        @test_throws ArgumentError print(io, x)
+        @test string("x = ", x, ", ", x) == "x = $p, $p"
+        io = IOBuffer(; sizehint=100)
+        print_show(io, x) # compile
         truncate(io, 0)
         @test (@allocated print_show(io, x)) == 0
     end

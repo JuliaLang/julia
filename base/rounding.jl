@@ -41,6 +41,9 @@ Currently supported rounding modes are:
 - [`RoundUp`](@ref)
 - [`RoundDown`](@ref)
 
+[`setrounding`](@ref) supports all of these except `RoundNearestTiesAway` and
+`RoundNearestTiesUp`.
+
 !!! compat "Julia 1.9"
     `RoundFromZero` requires at least Julia 1.9. Prior versions support
     `RoundFromZero` for `BigFloat`s only.
@@ -195,7 +198,8 @@ arithmetic functions ([`+`](@ref), [`-`](@ref), [`*`](@ref),
 functions may give incorrect or invalid values when using rounding modes other than the
 default [`RoundNearest`](@ref).
 
-Note that this is currently only supported for `T == BigFloat`.
+Note that this is currently only supported for `T == BigFloat`, and not for the modes
+[`RoundNearestTiesAway`](@ref) and [`RoundNearestTiesUp`](@ref).
 
 !!! warning
 
@@ -216,10 +220,10 @@ See [`RoundingMode`](@ref) for available modes.
 """
 :rounding
 
-setrounding_raw(::Type{<:Union{Float32,Float64}}, i::Integer) = ccall(:jl_set_fenv_rounding, Int32, (Int32,), i)
-rounding_raw(::Type{<:Union{Float32,Float64}}) = ccall(:jl_get_fenv_rounding, Int32, ())
+setrounding_raw(::Type{<:Union{Float16,Float32,Float64}}, i::Integer) = ccall(:jl_set_fenv_rounding, Int32, (Int32,), i)
+rounding_raw(::Type{<:Union{Float16,Float32,Float64}}) = ccall(:jl_get_fenv_rounding, Int32, ())
 
-rounding(::Type{T}) where {T<:Union{Float32,Float64}} = from_fenv(rounding_raw(T))
+rounding(::Type{T}) where {T<:Union{Float16,Float32,Float64}} = from_fenv(rounding_raw(T))
 rounding(::Type{Union{}}, slurp...) = throw(MethodError(rounding, (Union{}, slurp...)))
 
 """
@@ -291,6 +295,21 @@ function _convert_rounding(::Type{T}, x::Real, r::RoundingMode{:FromZero}) where
         y < x ? nextfloat(y) : y
     end
 end
+function _convert_rounding(::Type{T}, x::Real, r::Union{RoundingMode{:NearestTiesUp},RoundingMode{:NearestTiesAway}}) where T<:AbstractFloat
+    y = _convert_rounding(T, x, RoundToZero)
+    y == x && return y
+    neg = x < 0.0
+    mid = _midpoint_from_zero(y, neg)
+    away = x == mid ? tie_breaker_rounds_away_from_zero(r, neg) : neg ? x < mid : x > mid
+    away ? (neg ? prevfloat(y) : nextfloat(y)) : y
+end
+
+# The exact midpoint between `y` and the next value away from zero, which is below `y` if
+# `neg`. It has one significant bit more than `y`. See mpfr.jl for `Float64` and `BigFloat`.
+function _midpoint_from_zero(y::AbstractFloat, neg::Bool)
+    half = widen(eps(y)) / 2
+    neg ? widen(y) - half : widen(y) + half
+end
 
 
 # Default definitions
@@ -300,7 +319,7 @@ end
 
 If `yes` is `false`, subsequent floating-point operations follow rules for IEEE arithmetic
 on subnormal values ("denormals"). Otherwise, floating-point operations are permitted (but
-not required) to convert subnormal inputs or outputs to zero. Returns `true` unless
+not required) to convert subnormal inputs or outputs to zero. Return `true` unless
 `yes==true` but the hardware does not support zeroing of subnormal numbers.
 
 `set_zero_subnormals(true)` can speed up some computations on some hardware. However, it can
@@ -334,7 +353,7 @@ using .Rounding
     round(x, [r::RoundingMode]; digits::Integer=0, base = 10)
     round(x, [r::RoundingMode]; sigdigits::Integer, base = 10)
 
-Rounds the number `x`.
+Round the number `x`.
 
 Without keyword arguments, `x` is rounded to an integer value, returning a value of type
 `T`, or of the same type of `x` if no `T` is provided. An [`InexactError`](@ref) will be

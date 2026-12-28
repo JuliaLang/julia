@@ -72,6 +72,20 @@ end
 Base.close(hist::HistoryFile) = close(hist.file)
 
 """
+    linenumber(file::Base.Filesystem.File, offset::Integer) -> Int
+
+Return the number of the line in `file` that holds the byte at the zero-based `offset`.
+
+This reads the start of the file again, but does not change its position.
+"""
+function linenumber(file::Base.Filesystem.File, offset::Integer)
+    pos = position(file)
+    before = read(seekstart(file), offset)
+    seek(file, pos)
+    count(==(UInt8('\n')), before) + 1
+end
+
+"""
     update!(hist::HistoryFile) -> HistoryFile
 
 Read any new entries from the history file and record them as `HistEntry`s.
@@ -110,7 +124,8 @@ function update!(hist::HistoryFile)
             pos >= length(bytes) && break
             entrystart = pos
             if bytes[pos] != UInt8('#')
-                @warn S"Malformed history entry: expected meta-line starting with {success:'#'} at byte {emphasis:$(offset + pos - 1)} in \
+                @warn S"Malformed history entry: expected meta-line starting with {success:'#'} \
+                       at line {emphasis:$(linenumber(file, offset + pos - 1))} (byte {emphasis:$(offset + pos - 1)}) in \
                        {(underline=grey),link=$(Base.Filesystem.uripath(hist.path)):$(contractuser(hist.path))}, but found \
                        {error:$(sprint(show, Char(bytes[pos])))} instead" _id=:invalid_history_entry maxlog=3 _file=nothing _line=nothing
                 pos = findnext(bytes, pos, UInt8('\n')) + 1
@@ -152,16 +167,18 @@ function update!(hist::HistoryFile)
             end
             if pos >= length(bytes)
                 # Potentially incomplete entry; roll back to start
-                seek(file, offset + entrystart - 1)
+                pos = entrystart
                 break
             elseif bytes[pos] == UInt8(' ')
-                @warn S"Malformed history content: expected line to start with {success:'\\t'} at byte {emphasis:$(offset + pos - 1)} in \
+                @warn S"Malformed history content: expected line to start with {success:'\\t'} \
+                        at line {emphasis:$(linenumber(file, offset + pos - 1))} (byte {emphasis:$(offset + pos - 1)}) in \
                         {(underline=grey),link=$(Base.Filesystem.uripath(hist.path)):$(contractuser(hist.path))}, but found \
                         space ({error:' '}) instead. A text editor may have converted tabs to spaces in the \
                         history file." _id=:invalid_history_content_spc maxlog=1 _file=nothing _line=nothing
                 continue
             elseif bytes[pos] != UInt8('\t')
-                @warn S"Malformed history content: expected line to start with {success:'\\t'} at byte {emphasis:$(offset + pos - 1)} in \
+                @warn S"Malformed history content: expected line to start with {success:'\\t'} \
+                        at line {emphasis:$(linenumber(file, offset + pos - 1))} (byte {emphasis:$(offset + pos - 1)}) in \
                         {(underline=grey),link=$(Base.Filesystem.uripath(hist.path)):$(contractuser(hist.path))}, but found \
                         {error:$(sprint(show, Char(bytes[pos])))} instead" _id=:invalid_history_content maxlog=3 _file=nothing _line=nothing
                 continue
@@ -176,6 +193,11 @@ function update!(hist::HistoryFile)
                 else
                     break
                 end
+            end
+            if bytes[pos] != UInt8('\n')
+                # Incomplete last line; roll back to the start of the entry
+                pos = entrystart
+                break
             end
             contentend, pos = pos, contentstart
             content = Vector{UInt8}(undef, contentend - contentstart - nlines)

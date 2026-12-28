@@ -271,6 +271,17 @@ end
     Meta.parse("\"foo\r\nbar\"") == Meta.parse("\"foo\rbar\"") == Meta.parse("\"foo\nbar\"")
 @test '\r' == first("\r") == first("\r\n") # still allow explicit \r
 
+# issue #38908 -- the same in raw strings and commands, also after a backslash
+@testset "line endings after a backslash in raw strings" begin
+    for parse in (Meta.parse, Base.JuliaSyntax.fl_parse), eol in ("\n", "\r\n", "\r")
+        rawstr(s) = parse(s).args[end]
+        @test rawstr("raw\"a\\$(eol)b$(eol)c\"") == "a\\\nb\nc"
+        @test rawstr("raw\"a\\\\$(eol)$(eol)b\"") == "a\\\\\n\nb"
+        @test rawstr("raw\"\"\"$(eol)  a\\$(eol)  b$(eol)  c\"\"\"") == "a\\\nb\nc"
+        @test rawstr("`a\\$(eol)b$(eol)c`") == "a\\\nb\nc"
+    end
+end
+
 # allow invalid UTF-8 in string literals
 @test "\ud800"[1] == Char(0xd800)
 @test "\udfff"[1] == Char(0xdfff)
@@ -533,6 +544,23 @@ let m_error, error_out, filename = Base.source_path()
     m_error = try @eval method_c6(a::Vararg{:A}) = 1; catch e; e; end
     error_out = sprint(showerror, m_error)
     @test startswith(error_out, "ArgumentError: invalid type for argument a in method definition for method_c6 at $filename:")
+
+    # issue #53179
+    m_error = try @eval method_c6(a::Union{}) = 1; catch e; e; end
+    error_out = sprint(showerror, m_error)
+    @test startswith(error_out, "ArgumentError: invalid type for argument a in method definition for method_c6 at $filename:")
+
+    m_error = try @eval method_c6(::Union{}) = 1; catch e; e; end
+    error_out = sprint(showerror, m_error)
+    @test startswith(error_out, "ArgumentError: invalid type for argument number 1 in method definition for method_c6 at $filename:")
+
+    m_error = try @eval struct StructC6; a::Union{}; end; catch e; e; end
+    error_out = sprint(showerror, m_error)
+    @test startswith(error_out, "ArgumentError: invalid type for argument a in method definition for StructC6 at $filename:")
+
+    m_error = try @eval method_c6(a::Vararg{Union{}}, b) = 1; catch e; e; end
+    error_out = sprint(showerror, m_error)
+    @test startswith(error_out, "ArgumentError: Vararg on non-final argument in method definition for method_c6 at $filename:")
 end
 
 # issue #7272
@@ -1268,6 +1296,24 @@ let a = [], b = [4,3,2,1]
     @test a == [1,2]
 end
 
+# issue #49924, nested splats in `ref`
+let a = [(), (1,), (2,3)], b = ((1,), (2,)), x = reshape(1:24, 2, 3, 4), y = collect(x)
+    @test Int[(a...)...] == [1, 2, 3]
+    @test Int[0, (a...)..., 4] == [0, 1, 2, 3, 4]
+    @test x[(a...)...] == x[(((a,)...)...)...] == x[1, 2, 3]
+    @test x[(b...)..., begin] == x[1, 2, 1]
+    @test x[(b...)..., end] == x[1, 2, 4]
+    @test x[(((end,), (end,))...)..., end] == x[(end, end)..., end] == x[2, 2, 4]
+    # the indices are counted for `end`, but iterated only once
+    @test x[(Iterators.Stateful(b)...)..., end] == x[1, 2, 4]
+    y[(a...)...] = 0
+    @test y[1, 2, 3] == 0
+    y[(b...)..., end] += 100
+    @test y[1, 2, 4] == x[1, 2, 4] + 100
+    y[(b...)..., end-1:end] .= -1
+    @test y[1, 2, :] == [x[1, 2, 1], x[1, 2, 2], -1, -1]
+end
+
 # issue #44239
 struct KWGetindex end
 Base.getindex(::KWGetindex, args...; kws...) = (args, NamedTuple(kws))
@@ -1277,6 +1323,28 @@ let A = KWGetindex(), a = [], b = [4,3,2,1]
     @test A[f(), g()..., k = f()] === ((2,), (k = 2,))
     @test a == [1, 2, 1]
     @test A[var"end"=1] === ((), (var"end" = 1,))
+end
+
+# the array is evaluated before the indices, also if one of them is a splat
+let q = [[1, 2, 3], [4, 5, 6]]
+    @test pop!(q)[(length(q),)...] == 4
+end
+let order = [], A = collect(reshape(1:24, 2, 3, 4))
+    f(name, x) = (push!(order, name); x)
+    @test f(:A, A)[f(:i, (1, 2))..., f(:j, 3)] == A[1, 2, 3]
+    @test order == [:A, :i, :j]
+    empty!(order)
+    f(:A, A)[f(:i, (1, 2))..., f(:j, 3)] = f(:x, 0)
+    @test A[1, 2, 3] == 0
+    @test order == [:A, :i, :j, :x]
+    empty!(order)
+    f(:A, A)[f(:i, (1, 2))..., f(:j, 3)] += f(:x, 5)
+    @test A[1, 2, 3] == 5
+    @test order == [:A, :i, :j, :x]
+    empty!(order)
+    f(:A, A)[f(:i, (1, 2))..., f(:j, 3:4)] .= f(:x, -1)
+    @test A[1, 2, 3:4] == [-1, -1]
+    @test order == [:A, :i, :j, :x]
 end
 
 @testset "raw_str macro" begin
@@ -1721,8 +1789,16 @@ end
 # #16356
 @test_parseerror "0xapi"
 
+# #11212
+@test_parseerror "0x1p1x"
+@test_parseerror "0x1.0p1x"
+@test_parseerror "0x1.0p1f0"
+
 # #60189
 @test_parseerror "0x1p3.2"
+
+# there are no binary float literals
+@test_parseerror "0b1.1"
 
 # #22523 #22712
 @test_parseerror "a?b:c"
@@ -1948,6 +2024,84 @@ let x = 0
     @test x == 3
 end
 
+@testset "`@goto` into a scope" begin
+    # the variables are new in each iteration, although the start of all their scopes is skipped
+    function goto_captured()
+        r = []
+        i = 0
+        while i < 2
+            i += 1
+            @goto outside
+            let x = 0
+                let y = 0
+                    @label inside
+                    push!(r, @isdefined(x), @isdefined(y))
+                    x = y = i
+                    push!(r, () -> (x += 1; y += 2; (x, y)))
+                end
+            end
+        end
+        return [f isa Function ? f() : f for f in r]
+        @label outside
+        @goto inside
+    end
+    @test goto_captured() == [false, false, (2, 3), false, false, (3, 4)]
+
+    function goto_uncaptured(first)
+        for i in 1:2
+            i > 1 && @goto inside
+            let x = i
+                local y = i
+                @label inside
+                (first ? x : y) + 1
+            end
+        end
+    end
+    @test_throws UndefVarError(:x, :local) goto_uncaptured(true)
+    @test_throws UndefVarError(:y, :local) goto_uncaptured(false)
+
+    # a jump into a loop can skip the only assignment of a captured variable ...
+    function goto_into_loop(v)
+        f = nothing
+        @goto inside
+        @label again
+        x = v
+        while f === nothing
+            f = () -> x
+            @goto again
+            @label inside
+        end
+        return f()
+    end
+    @test goto_into_loop(1) == 1
+
+    # ... but if it doesn't, closures get the value itself
+    function goto_after_assignment(xs)
+        fs = []
+        for i in 1:3
+            x = xs[i]
+            first = true
+            if x == 0
+                @goto inside
+            end
+            while first
+                push!(fs, () -> x)
+                @label inside
+                first = false
+            end
+        end
+        return [getfield(f, 1) for f in fs]
+    end
+    @test goto_after_assignment([5, 6, 7]) == [5, 6, 7]
+end
+
+# the same in a signature, which is evaluated outside of the function
+function goto_in_signature()
+    f(x::(false && @goto inside; let T = Int; @label inside; (() -> T = Int)() end)) = x
+    return f(1)
+end
+@test goto_in_signature() == 1
+
 function captured_and_shadowed_sp(x::T) where T
     function g()
         (T,
@@ -1958,6 +2112,18 @@ function captured_and_shadowed_sp(x::T) where T
     g()
 end
 @test captured_and_shadowed_sp(1) === (Int, 0)
+
+# `g` is created with its first method, when `y` doesn't exist yet.  There is no useful
+# meaning for that (issue #15602), but it shouldn't crash
+function capture_from_inner_scope()
+    for i in [1]
+        i == 1 && (g() = 1)
+        let y = i
+            g(x) = y += x
+        end
+    end
+end
+@test_throws UndefVarError(:y, :local) capture_from_inner_scope()
 
 function capture_with_conditional_label()
     @goto foo
@@ -2012,6 +2178,174 @@ end
 f30656(T) = (t, _)::Pair -> t >= T
 f30656(10)(11=>1)
 @test !isdefined(@__MODULE__, :_)
+
+# `@goto` into a loop or call skips values that the code after the label uses
+let lowerings = Any[Meta.lower]
+    if isdefined(Base, :fl_lower) && Core._lower !== Base.fl_lower
+        push!(lowerings, (m, ex) -> Base.fl_lower(m, ex, Base.get_world_counter(), false, LineNumberNode(0))[1])
+    end
+    @testset "`@goto` into a loop or call" for lower in lowerings, interpret in (false, true)
+        m = Module()
+        Core.eval(m, :(using Test))
+        interpret && Core.eval(m, :(Base.Experimental.@compiler_options compile=min))
+        Core.eval(m, lower(m, quote
+            function into_for(skip, stop)
+                r = []
+                skip && @goto inside
+                str = "ab"
+                for c in str
+                    push!(r, c)
+                    @label inside
+                    length(r) == stop && return r
+                end
+                return r
+            end
+            @test into_for(false, -1) == ['a', 'b']
+            # No value is needed if the function returns before the next iteration
+            @test into_for(true, 0) == []
+            @test (try
+                into_for(true, -1)
+            catch e
+                (typeof(e), stacktrace(catch_backtrace())[1].func)
+            end) == (UndefVarError, :into_for)
+
+            # The value from the first iteration is not used in the second one
+            function into_call()
+                for i in 1:2
+                    i == 2 && @goto inside
+                    x = (i == 1 ? "a" : "b", begin
+                        @label inside
+                        i
+                    end)
+                    i == 2 && return x
+                end
+            end
+            @test_throws UndefVarError into_call()
+
+            # `x` is always defined where it is evaluated
+            function into_call_after_assignment(skip)
+                skip && @goto inside
+                x = "a"
+                (x, begin
+                    @label inside
+                    2
+                end)
+            end
+            @test_throws UndefVarError(:x, :local) into_call_after_assignment(true)
+
+            # Only an error leads to the use of the skipped value
+            function into_call_before_catch(skip)
+                skip && @goto inside
+                ("a" * "b", begin
+                    @label inside
+                    try
+                        return error()
+                    catch
+                    end
+                    2
+                end)
+            end
+            @test into_call_before_catch(false) == ("ab", 2)
+
+            # An `else` block is outside of the `try`. The assignment to `x` never completes.
+            function into_else(skip)
+                skip && @goto inside
+                try
+                    error()
+                catch
+                    1
+                else
+                    @label inside
+                    x = return 2
+                end
+            end
+            @test into_else(false) == 1
+            @test into_else(true) == 2
+
+            # Variables and globals are read at the jump instead
+            function into_update(xs)
+                s = 0
+                for x in xs
+                    x > 1 && @goto inside
+                    s += begin
+                        x = 10
+                        @label inside
+                        x
+                    end
+                end
+                return s
+            end
+            @test into_update([1, 2, 1, 3]) == 25
+
+            # Jumping back into the loop continues with its values
+            function out_of_and_into_for(skip, xs)
+                n = 0
+                skip && @goto back
+                @goto start
+                @label before
+                xs = nothing
+                @goto back
+                @label start
+                for x in xs
+                    @goto after
+                    @label back
+                    n += 1
+                end
+                return n
+                @label after
+                @goto before
+            end
+            @test out_of_and_into_for(false, 1:3) == 3
+
+            # No value is ever skipped here, although the `while` loop ends in between
+            function back_into_for(xs)
+                n = 0
+                @goto start
+                while true
+                    @goto back
+                    @label start
+                    for x in xs
+                        @goto outside
+                        @label back
+                        n += 1
+                    end
+                    return n
+                    @label outside
+                end
+            end
+            @test back_into_for(1:3) == 3
+
+            # `x` is preserved in the whole block, also if its end is not reached. There is no way
+            # around the start of the block: the second `@goto outside` is dead code, and
+            # `while true` is only left by a jump.
+            function into_preserve(skip)
+                try
+                    if skip
+                        @goto inside
+                        @goto outside
+                    end
+                    x = [1]
+                    w = WeakRef(x)
+                    while true
+                        GC.@preserve x begin
+                            @label inside
+                            @goto outside
+                            @label back
+                            GC.gc()
+                            return w.value !== nothing
+                        end
+                    end
+                    @label outside
+                    @goto back
+                catch e
+                    return e
+                end
+            end
+            @test into_preserve(false) === true
+            @test into_preserve(true) isa ErrorException
+        end))
+    end
+end
 
 # issue #30772
 function f30772(a::T) where T
@@ -2151,8 +2485,61 @@ end
 end
 @test f33135(0) == 1
 
+# A label can have the name of a captured variable that is stored in a box
+function label_named_like_boxed_argument(x)
+    g = () -> x += 1
+    @label x
+    g() < 6 && @goto x
+    return x
+end
+@test label_named_like_boxed_argument(3) == 6
+# or of a variable that is used only in the signature of a local method, or only outside of it
+function label_named_like_signature_local()
+    n = 1
+    @label T
+    g(::(T = Int; T), ::(@label n; Int)) = n
+    return g(2, 3)
+end
+@test label_named_like_signature_local() == 1
+# A label is not a use of the static parameter, so the type of `g` doesn't depend on it
+function label_named_like_static_parameter(::T) where {T}
+    g(::(@label T; Int)) = 1
+    return length(typeof(g).parameters)
+end
+@test label_named_like_static_parameter(3) == 0
+
 # issue #33227
 @test Meta.isexpr(Meta.lower(Main, :((@label a; @goto a))), :thunk)
+
+# `finally` blocks are lowered to one copy for exceptions, and one for everything else.
+# Each needs its own labels.
+function label_in_finally(x, throws)
+    log = []
+    try
+        try
+            throws && error()
+        finally
+            x == 1 && @goto skip
+            push!(log, "not skipped")
+            @label skip
+            # not the same label `after` as the one below
+            Base.Experimental.@opaque(() -> (@goto after; @label after))()
+            x == 2 && @goto after
+            push!(log, "end")
+        end
+    catch
+    end
+    @label after
+    return log
+end
+for throws in (false, true)
+    @test label_in_finally(1, throws) == ["end"]
+    @test label_in_finally(2, throws) == ["not skipped"]
+end
+@test_throws "attempt to jump into catch or finally block" @eval function (f)
+    @goto l
+    try; f(); finally; f(); @label l; end
+end
 
 # issue #33250
 @test_loweringerror(:(f(b=b...)), "\"...\" expression cannot be used as keyword argument value")
@@ -2685,6 +3072,12 @@ end
     @test ncalls_in_lowered(:((.+)(a, b .- (.^)(c, 2))), GlobalRef(Base, :broadcasted)) == 3
     @test ncalls_in_lowered(:((.+)(a, b .- (.^)(c, 2))), GlobalRef(Base, :materialize)) == 1
     @test ncalls_in_lowered(:((.+)(a, b .- (.^)(c, 2))), GlobalRef(Base, :BroadcastFunction)) == 0
+
+    # macros can replace the operator by any expression, also with flisp lowering (#53494)
+    ex = Expr(:., :(Base.:+))
+    fl_ex = Base.fl_lower(@__MODULE__, ex, Base.get_world_counter(), false, LineNumberNode(0))[1]
+    @test Core.eval(@__MODULE__, ex) === Base.BroadcastFunction(+)
+    @test Core.eval(@__MODULE__, fl_ex) === Base.BroadcastFunction(+)
 end
 
 module M59008 # dotop with globalref LHS
@@ -2818,12 +3211,41 @@ using ..Mod
 end
 @test Mod3.f(10) == 21
 @test !isdefined(Mod3, :func)
-@test_throws ErrorException("invalid method definition in Mod3: function Mod.f must be explicitly imported to be extended") Core.eval(Mod3, :(f(x::Int) = x))
+@test_throws ErrorException("invalid method definition in Mod3: function Mod.func must be explicitly imported to be extended") Core.eval(Mod3, :(f(x::Int) = x))
 @test !isdefined(Mod3, :always_undef) # resolve this binding now in Mod3
 @test Core.eval(Mod3, :(always_undef(x::Int) = x)) == invokelatest(getglobal, Mod3, :always_undef)
 @test Core.eval(Mod3, :(const always_undef = 3)) == invokelatest(getglobal, Mod3, :always_undef)
 @test_throws ErrorException("cannot declare Mod3.f constant; it was already declared as an import") Core.eval(Mod3, :(const f = 3))
 @test_throws ErrorException("cannot declare Mod.maybe_undef constant; it was already declared global") Core.eval(Mod, :(const maybe_undef = 3))
+
+# Messages about a renamed import use the name that exists in the module it comes from
+module RenamedSource
+func(x) = x
+v = 1
+struct T; x; y; end
+global undef_func
+end
+module RenamedImport
+using ..RenamedSource: func as f, v as w, T as P
+import ..RenamedSource: undef_func as g
+end
+module RenamedExport
+using ..RenamedSource: v as w, T as P
+export w, P
+end
+module RenamedUsing
+using ..RenamedExport
+end
+@test_throws ErrorException("invalid method definition in RenamedImport: function RenamedSource.func must be explicitly imported to be extended") Core.eval(RenamedImport, :(f(x::Int) = x))
+@test_throws ErrorException("invalid method definition in RenamedImport: imported function RenamedSource.undef_func does not exist") Core.eval(RenamedImport, :(g(x::Int) = x))
+@test_throws ErrorException("cannot assign a value to imported variable RenamedSource.v from module RenamedImport") Core.eval(RenamedImport, :(w = 2))
+@test_throws ErrorException("cannot assign a value to imported variable RenamedSource.v from module RenamedUsing") setglobal!(RenamedUsing, :w, 2)
+let path = join(fullname(RenamedSource), '.')
+    @test_warn "qualify `P` as `$path.T` in the method signature or explicitly `import $path: T as P`." Core.eval(RenamedImport, :(P(x) = P(x, x)))
+end
+let path = join(fullname(RenamedExport), '.')
+    @test_warn "qualify `P` as `RenamedExport.P` in the method signature or explicitly `import $path: P`." Core.eval(RenamedUsing, :(P(x::Int) = P(x, x)))
+end
 
 module Mod4
 global undefined_imported_function
@@ -2832,6 +3254,27 @@ module Mod5
 import ..Mod4: undefined_imported_function
 end
 @test_throws ErrorException("invalid method definition in Mod5: imported function Mod4.undefined_imported_function does not exist") Core.eval(Mod5, :(undefined_imported_function(x::Int) = x))
+
+# issue #45253 - defining a method by the name of a non-constant global
+module Mod45253
+struct A end
+alias = A
+notfunc = 5
+end
+module Mod45253Import
+import ..Mod45253: alias as also_alias, notfunc
+end
+@test_throws ErrorException("cannot define function alias; it already refers to the non-constant global variable Mod45253.alias.\n" *
+    "Hint: To add a method to the current value of `alias`, qualify the name as `Mod45253.alias` in the method signature.") Core.eval(Mod45253, :(alias(x) = x))
+@test_throws ErrorException("cannot define function also_alias; it already refers to the non-constant global variable Mod45253.alias.\n" *
+    "Hint: To add a method to the current value of `also_alias`, qualify the name as `Mod45253Import.also_alias` in the method signature.") Core.eval(Mod45253Import, :(also_alias(x) = x))
+for m in (Mod45253, Mod45253Import)
+    @test_throws ErrorException("cannot define function notfunc; it already refers to the non-constant global variable Mod45253.notfunc.") Core.eval(m, :(notfunc(x) = x))
+end
+Core.eval(Mod45253, :(Mod45253.alias(x) = (1, x)))
+Core.eval(Mod45253Import, :(Mod45253Import.also_alias(x, y) = (2, x, y)))
+@test Mod45253.A(3) == (1, 3)
+@test Mod45253.A(3, 4) == (2, 3, 4)
 
 z = 42
 import .z as also_z
@@ -2972,6 +3415,64 @@ end
         a, b... = t
         @test a === ""
         @test b === (y = 1, z = 3.0)
+    end
+end
+
+@testset "a slurp declares its name like the rest of the pattern" begin
+    b = 0
+    for (a, b...) in [(1, 2, 3)]
+        @test b === (2, 3)
+    end
+    @test b === 0
+    bs = []
+    for (a, b...) in [(1, 2, 3)], c in 1:2
+        push!(bs, b)
+        b = c
+    end
+    @test bs == [(2, 3), (2, 3)]
+    @test b === 0
+    @test [(a, b) for (a, b...) in [(1, 2, 3)]] == [(1, (2, 3))]
+    @test b === 0
+    @test [(b, c) for (a, b...) in [(1, 2, 3)] if length(b) == 2 for c in b] == [((2, 3), 2), ((2, 3), 3)]
+    @test b === 0
+    let (a, b...) = (b, 2, 3)
+        @test (a, b) === (0, (2, 3))
+    end
+    @test b === 0
+    let
+        local (a, (b..., c)) = (1, (2, 3, 4))
+        @test b === (2, 3)
+    end
+    @test b === 0
+    f((a, b...), c) = (b, c)
+    @test f((1, 2, 3), 4) === ((2, 3), 4)
+    @test b === 0
+    @test map(((a, b...),) -> b, [(1, 2, 3)]) == [(2, 3)]
+    @test b === 0
+
+    m = Module()
+    @test begin
+        @eval m let; global (x1, ys1...) = (1, 2, 3); end
+        @eval m ys1
+    end === (2, 3)
+    @test begin
+        @eval m let; global (x2, (ys2::Any..., z2)) = (1, (2, 3)); end
+        @eval m ys2
+    end === (2,)
+    @test begin
+        @eval m let; const global (x3, ys3...) = (1, 2, 3); end
+        @eval m ys3
+    end === (2, 3)
+    @test isconst(m, :ys3)
+
+    # a type declaration applies to the new variable
+    let c = 0
+        let
+            local a, c::Tuple... = 1, 2, 3
+            @test c === (2, 3)
+            @test_throws MethodError c = 4
+        end
+        @test c === 0
     end
 end
 
@@ -3117,6 +3618,28 @@ end == 4
     @test ncalls_in_lowered(:((.!)(1 .< A .< 2)), GlobalRef(Base, :materialize)) == 1
 end
 
+@testset "chained comparison with `Expr(:., op)` as operator" begin
+    # `op` can be any expression, and `Expr(:., op)` is the same as `.op`
+    lt = Expr(:., :(Base.:<))
+    todotted(x) = x === :.< ? lt : x isa Expr ? Expr(x.head, map(todotted, x.args)...) : x
+    fl_eval(ex) = Core.eval(@__MODULE__,
+        Base.fl_lower(@__MODULE__, ex, Base.get_world_counter(), false, LineNumberNode(0))[1])
+    for ex in (:([1, 5] .< [2, 4] .< [3, 6]),
+               :(.!([1, 5] .< [2, 4] .< [3, 6])),
+               :(1 < 2 .< [1, 3]),
+               :([1, 3] .< 2 < 3),
+               :(let log = []
+                     f(x) = (push!(log, x); x)
+                     (f(1) .< f(2) .< f(3), f(4) < f(0) < f(5) .< f(6), log)
+                 end))
+        dotted = todotted(ex)
+        @test dotted != ex
+        @test Core.eval(@__MODULE__, dotted) == Core.eval(@__MODULE__, ex)
+        @test fl_eval(dotted) == fl_eval(ex)
+    end
+    @test ncalls_in_lowered(todotted(:(.!(1 .< A .< 2))), GlobalRef(Base, :materialize)) == 1
+end
+
 # issue #39705
 @eval f39705(x) = $(Expr(:||)) && x
 @test f39705(1) === false
@@ -3176,6 +3699,30 @@ macro m_nospecialize_unnamed_hygiene()
 end
 
 @test @m_nospecialize_unnamed_hygiene()(1) === Any
+
+# issue #52060 - `@nospecialize` on a destructured argument
+@testset "nospecialize destructured argument" begin
+    @testset for (f, args) in Any[
+            ((x, @nospecialize (a, b)::Pair) -> (a, b), (0, 1 => 2)),
+            ((x, @nospecialize((; b, a))) -> (a, b), (0, (a=1, b=2))),
+            ((x, @nospecialize((a, b)::Int...)) -> (a, b), (0, 1, 2)),
+            ((x, @nospecialize((a, _)), (_, b)) -> (a, b), (0, (1, 0), (0, 2))),
+        ]
+        @test only(methods(f)).nospecialize == 0b10
+        @test f(args...) == (1, 2)
+    end
+    # methods for default values and keyword arguments
+    f52060(x, @nospecialize((a, b)=(1, 2))) = (a, b)
+    @test f52060(0) == f52060(0, 1 => 2) == (1, 2)
+    @test only(methods(f52060, (Any, Any))).nospecialize == 0b10
+    g52060(x, @nospecialize((a, b)); k) = (a, b, k)
+    @test g52060(0, (1, 2); k=3) == (1, 2, 3)
+    @test only(methods(g52060)).nospecialize == 0b10
+    @test only(methods(Core.kwcall, (Any, typeof(g52060), Vararg))).nospecialize == 0b1000
+    h52060(x, @specialize((a, b))) = (@nospecialize; (a, b))
+    @test h52060(0, (1, 2)) == (1, 2)
+    @test only(methods(h52060)).nospecialize == ~Int32(0b10)
+end
 
 # https://github.com/JuliaLang/julia/issues/40574
 @testset "no mutation while destructuring" begin
@@ -3312,7 +3859,9 @@ end
     @test f() == 1
     ex = Expr(:vcat)
     ex.args = fill!(Vector{Any}(undef, 600000), 1)
-    @test_throws "expression too large" eval(ex)
+    err = @test_throws "expression too large" eval(ex)
+    # the message shouldn't contain the whole expression
+    @test sizeof(sprint(showerror, err.value)) < 1000
 end
 
 # issue 25678
@@ -3762,10 +4311,106 @@ end
 macro z49984(s); :(let a; $(esc(s)); end); end
 @test let a = 1; @z49984(a) === 1; end
 
+# hygiene of the bindings of a `let` that is the whole result of a macro
+module LetBindingHygiene
+macro result(ex) # `ex` belongs to this module
+    return ex
+end
+macro plus_one(ex)
+    return :(1 + $(esc(ex)))
+end
+f, n, s, x = "f", "n", "s", "x"
+end
+@testset "macro hygiene of `let` bindings" begin
+    # `macroexpand` always uses the old macro expander
+    @testset for expand in (identity, ex -> macroexpand(@__MODULE__, ex))
+        result(ex) = Core.eval(@__MODULE__, expand(:(LetBindingHygiene.@result $ex)))
+
+        # variables that a value introduces
+        @test result(:(let z = begin; local s; s = 5; s; end; z; end)) === 5
+        @test result(:(let z = begin; local s = 5; s; end; (z, s); end)) === (5, 5)
+        @test result(:(let z = (s = 5); (z, s); end)) === (5, 5)
+        @test result(:(let s = begin; local s = 5; s + 1; end; s; end)) === 6
+        @test result(:(let z = @plus_one(begin; local s; s = 5; s; end); z; end)) === 6
+        @test result(:(let z = let y = (local s = 5; s); y; end; (z, s); end)) === (5, 5)
+        @test result(:(let $(esc(:y)) = 1, z = (local s = 5; s); (z, $(esc(:y))); end)) === (5, 1)
+        @test result(:(let $(esc(:(y = 1))), z = (local s = 5; s); (z, $(esc(:y))); end)) === (5, 1)
+
+        # the same names in inner scopes, and global variables
+        @test result(:(let z = (map(y -> (s = y; s), 1:2), s); z; end)) == ([1, 2], "s")
+        @test result(:(let z = (sum([s for s in 1:2]), s); z; end)) === (3, "s")
+        @test result(:(let z = let x = x; x; end; z; end)) === "x"
+        @test result(:(let z = (try; s = 1; catch; end; s); z; end)) === "s"
+        @test result(:(let z = (try; s = 1; catch; else; s = 2; end; s); z; end)) === "s"
+        @test result(:(let z = x, x = 1; (z, x); end)) === ("x", 1)
+        @test result(:(let x = x; x; end)) === "x"
+        @test result(:(let $(esc(:x)) = 1; (x, $(esc(:x))); end)) === ("x", 1)
+
+        # values that are a scope themselves
+        @test result(:(let z = x -> x + 1; z(1); end)) === 2
+        @test result(:(let z = function (x) x + 1 end; z(1); end)) === 2
+        @test result(:(let z = try; error("e"); catch x; x.msg; end; z; end)) === "e"
+        @test result(:(let z = try; error("e"); catch x; x.msg; else; 1; end; z; end)) === "e"
+
+        # the variables of earlier bindings
+        @test result(:(let x = 1, n = x; (x, n); end)) === (1, 1)
+        @test result(:(let (x, (n, s)) = (1, (2, 3)), z = n + s; z; end)) === 5
+        @test result(:(let x::Int = 1, n = (s = x; s + 1); (x, n, s); end)) === (1, 2, 1)
+
+        # functions
+        @test result(:(let f(x) = x + 1; f(1); end)) === 2
+        @test result(:(let f(x::T; n = 1) where {T} = (local s = x; (s, n, T)); f(2); end)) === (2, 1, Int)
+        @test result(:(let f(x) = x == 0 ? n : f(x - 1), n = f(1); n; end)) === "n"
+        @test result(:(let f() = n; n = 1; f(); end)) === 1
+        @test result(:(let $(esc(:y))(x) = x, z = $(esc(:(y(1)))); z; end)) === 1
+        @test result(:(begin; let f(x) = x + 1; f(1); end; end)) === 2
+    end
+    @test (LetBindingHygiene.f, LetBindingHygiene.n) === ("f", "n")
+    @test (LetBindingHygiene.s, LetBindingHygiene.x) === ("s", "x")
+
+    err = try Core.eval(@__MODULE__, Expr(:local, GlobalRef(@__MODULE__, :x))); catch e; e; end
+    @test err isa ErrorException && startswith(err.msg, "syntax: ")
+end
+
 # issues #37783, #39929, #42552, #43379, and #48332
 let x = 1 => 2
     @test_throws ErrorException @eval a => b = 2
     @test_throws "function Base.=> must be explicitly imported to be extended" @eval a => b = 2
+end
+
+# The hints in the warning about an extended constructor name the type in a way that works
+module ConstructorHints
+module Outer
+module var"Inner module"
+export ⊕, var"a b", T
+struct ⊕ end
+struct var"a b" end
+struct T end
+end
+end
+module Implicit
+using ..Outer.var"Inner module"
+end
+module Explicit
+using ..Outer.var"Inner module": ⊕, var"a b", T
+end
+end
+let inner = "var\"Inner module\"", path = join((fullname(ConstructorHints.Outer)..., inner), '.')
+    for (mod, qualifier) in ((ConstructorHints.Implicit, inner), (ConstructorHints.Explicit, path)),
+            name in ("var\"⊕\"", "var\"a b\"", "T")
+        sym = Meta.parse(name)
+        V = Val{nameof(mod)}
+        @test_warn(["refers to `$path.$name`", "use `function $name end`",
+                    "qualify `$name` as `$qualifier.$name` in the method signature or explicitly `import $path: $name`"],
+                   Core.eval(mod, :($sym(::$V) = 1)))
+        @test_nowarn Core.eval(mod, Meta.parse("$qualifier.$name(::$V, x) = 2"))
+        @test_nowarn Core.eval(mod, Meta.parse("import $path: $name"))
+        @test_nowarn Core.eval(mod, :($sym(::$V, x, y) = 3))
+        T = invokelatest(getglobal, ConstructorHints.Outer.var"Inner module", sym)
+        @test invokelatest(T, V()) == 1
+        @test invokelatest(T, V(), 0) == 2
+        @test invokelatest(T, V(), 0, 0) == 3
+    end
 end
 
 # Splatting in non-final default value (Ref #50518)
@@ -3961,6 +4606,82 @@ let nnames = length(names(MacroHygieneGenerator; all=true))
     @test length(names(MacroHygieneGenerator; all=true)) == nnames
 end
 
+# hygiene of the default values, types and destructuring of arguments in the result of a macro
+module DefaultValueHygiene
+macro result(ex) # `ex` belongs to this module
+    return ex
+end
+a, b, n, T = "a", "b", "n", String
+end
+@testset "macro hygiene of argument defaults, types and destructuring" begin
+    # `macroexpand` always uses the old macro expander
+    @testset for expand in (identity, ex -> macroexpand(@__MODULE__, ex))
+        result(ex) = Core.eval(@__MODULE__, expand(:(DefaultValueHygiene.@result $ex)))
+
+        # a default value does not see its own argument, nor those after it
+        for f in (:(f(x, n = n) = (x, n)), :(function f(x, n = n); (x, n); end),
+                  :(f = (x, n = n) -> (x, n)), :(f = function (x, n = n); (x, n); end),
+                  :(f(x::T, n::S = n) where {T, S} = (x, n)), :(f(x, n = n, r...) = (x, n, r...)),
+                  :(f(x, n = let n = n; n; end) = (x, n)))
+            @test result(:(begin; $f; (f(1), f(1, 2)); end)) === ((1, "n"), (1, 2))
+            @test result(:(begin; n = 3; $f; (f(1), f(1, 2)); end)) === ((1, 3), (1, 2))
+        end
+        @test result(:(begin; f(a, b = a, n = b) = (a, b, n); (f(1), f(1, 2)); end)) === ((1, 1, 1), (1, 2, 2))
+        @test result(:(begin; f(a = b, b = n; n = 1) = (a, b, n); f(); end)) === ("b", "n", 1)
+        @test result(:(begin; f(a, b = n) = (n = 1; (a, b, n)); f(0); end)) === (0, "n", 1)
+        @test result(:(begin; f(; n = a, a = n) = (n, a); (f(), f(n = 1)); end)) === (("a", "a"), (1, 1))
+        @test result(:(begin; f(a; n = n, b = (a, n)) = b; f(1); end)) === (1, "n")
+        @test result(:(begin; f(a, n = $(esc(3)), b = n) = (a, n, b); f(1); end)) === (1, 3, 3)
+        @test result(:(begin; f($(esc(:n)), n = n) = ($(esc(:n)), n); f(1); end)) === (1, "n")
+        @test result(:(begin; f(x::S, n = S) where {S} = n; f(1); end)) === Int
+        @test result(:(begin; f(a, b, n) = 0; (n::typeof(f))(a, b = n) = b === f; f(1); end))
+
+        # variables in a default value
+        @test result(:(begin; f(a, n = (n = a; n + 1)) = n; f(1); end)) === 2
+        @test result(:(begin; f(a, n = (local b = a; b + 1)) = (n, a); f(1); end)) === (2, 1)
+        @test result(:(begin; f(a, n = n -> n + a) = n(1); f(1); end)) === 2
+        @test result(:(begin; f(a, n = [n + a for n in 1:2]) = n; f(1); end)) == [2, 3]
+
+        # keyword arguments of a call in a default value or type
+        @test result(:(begin; g(; n = 1) = n; f(a, b = g(n = a)) = b; f(5); end)) === 5
+        @test result(:(begin; g(; n = 1) = n; f(n, b = g(; n)) = b; f(5); end)) === 5
+        @test result(:(begin; g(; n = 1) = Int; f(b::g(n = 2), n::g(; n) = 3) = n; f(5); end)) === 3
+
+        # a type sees none of the arguments
+        @test result(:(begin; f(n, a::typeof(n)) = a; f(1, "x"); end)) == "x"
+        @test result(:(begin; f(T::T) = T; f("x"); end)) == "x"
+        @test result(:(begin; f(T::T = "x"; n::T = "y") = (T, n); f(); end)) == ("x", "y")
+        @test result(:(begin; f(n::S) where {S <: typeof(n)} = S; f("x"); end)) === String
+        @test result(:(begin; f(n, a = 1.5)::typeof(a) = n; f(1); end)) === 1.0
+
+        # destructuring
+        @test result(:(begin; f((a, b), n = a; T = b) = (a, b, n, T); f((1, 2)); end)) === (1, 2, "a", "b")
+        nt = (a = 1, b = 2)
+        for f in (:(f((; a, b)) = (a, b)), :(function f((; a, b)); (a, b); end), :(f = ((; a, b),) -> (a, b)),
+                  :(f = function ((; a, b),); (a, b); end), :(f((; a, b)::S) where {S <: NamedTuple} = (a, b)),
+                  :(f((; a, b)::NamedTuple = 0, n = a; T = 1) = (() -> (a, b))()),
+                  :(f((; a, b)) = ($(Expr(:meta, :inline)); (a, b))))
+            @test result(:(begin; $f; f($nt); end)) === (1, 2)
+            @test result(:(begin; a = 5; $f; (f($nt), a); end)) === ((1, 2), 5)
+        end
+        @test result(:(map([$nt]) do (; a, b); (a, b); end)) == [(1, 2)]
+        @test result(:(begin; f((; a, b), n = a; T = b) = (a, b, n, T); f($nt); end)) === (1, 2, "a", "b")
+        @test result(:(begin; f(((; a), b), (; n) = (n = a,)) = (a, b, n); f(($nt, 3)); end)) === (1, 3, "a")
+        @test result(:(begin; f((; a, b)) = (a += 1; (a, b)); f($nt); end)) === (2, 2)
+        @test result(:(begin; function f((; a, b)); end; f($nt); end)) === nothing
+        @test result(:(begin; f((; a, $(esc(:b)))) = (a, b, $(esc(:b))); f($nt); end)) === (1, "b", 2)
+        ex = expand(:(DefaultValueHygiene.@result (f((; a, b)) = (a, b, $(esc(:a))); f($nt))))
+        @test Core.eval(@__MODULE__, :(let a = 3; $ex; end)) === (1, 2, 3)
+        @test_throws FieldError result(:(begin; f((; a, n)) = a; f($nt); end))
+
+        # macro definitions
+        @test result(:(macro $(esc(:defaults))(a, b = a, n = n); (a, b, n); end)) isa Function
+        @test Core.eval(@__MODULE__, :(@defaults 1)) === (1, 1, "n")
+        @test Core.eval(@__MODULE__, :(@defaults 1 2 3)) === (1, 2, 3)
+    end
+    @test (DefaultValueHygiene.a, DefaultValueHygiene.b, DefaultValueHygiene.n) === ("a", "b", "n")
+end
+
 # Issue #53729 - Lowering recursion into Expr(:toplevel)
 @test eval(Expr(:let, Expr(:block), Expr(:block, Expr(:toplevel, :(f53729(x) = x)), :(x=1)))) == 1
 @test f53729(2) == 2
@@ -3980,6 +4701,87 @@ end
 @test f54701() == 3
 @test !@isdefined(a54701)
 @test !@isdefined(b54701)
+
+# hygiene of the arguments of functions in the result of a macro, above all of keyword arguments
+module ArgumentHygiene
+macro result(ex) # `ex` belongs to this module
+    return ex
+end
+j, k, w, T = "j", "k", "w", "T"
+end
+@testset "macro hygiene of function arguments" begin
+    # `macroexpand` always uses the old macro expander
+    @testset for expand in (identity, ex -> macroexpand(@__MODULE__, ex))
+        result(ex) = Core.eval(@__MODULE__, expand(:(ArgumentHygiene.@result $ex)))
+
+        for f in (
+                :(function (w; k = 2); (w, k); end), :((w; k = 2) -> (w, k)),
+                :(function (w; k::Int = 2); (w, k); end), :((w; k::Int = 2) -> (w, k)),
+                :(function (w::T; k::T = 2) where {T}; (w, k); end), :(((w::T; k::T = 2) where {T}) -> (w, k)),
+                :(function (w, j = 3; k = 2); (w, k); end), :((w, j = 3; k = 2) -> (w, k)),
+                :(function (w; j = w + 1, k = j); (w, k); end), :((w; j = w + 1, k = j) -> (w, k)),
+                :(function (w; k = 2, j...); (w, k); end), :((w; k = 2, j...) -> (w, k)),
+                :(function (w; k = 2); (() -> (w, k))(); end), :((w; k = 2) -> (() -> (w, k))()))
+            @test result(:(($f)(1))) === (1, 2)
+            @test result(:(($f)(1; k = 3))) === (1, 3)
+            @test result(:(begin; f = $f; (f(1; k = 3), k); end)) === ((1, 3), "k")
+            @test result(:(begin; f = $f; k = 4; (f(1; k = 3), k); end)) === ((1, 3), 4)
+        end
+        @test result(:(map(function (w; k = 2); w * k; end, [1, 2]))) == [2, 4]
+
+        # without a default value, or only keywords
+        @test result(:((function (w; k); (w, k); end)(1; k = 3))) === (1, 3)
+        @test result(:(((w; k) -> (w, k))(1; k = 3))) === (1, 3)
+        @test result(:(((w; k::Int) -> (w, k))(1; k = 3))) === (1, 3)
+        @test result(:((function (; k = 2); k; end)())) === 2
+        @test result(:(((; k = 2) -> k)())) === 2
+        @test result(:(((w; j...) -> (w, values(j)))(1; k = 3))) === (1, (k = 3,))
+
+        # the default value of a keyword does not see its own name, nor those after it
+        for f in (:(f = function (w; k = k, j = k); (w, k, j); end), :(f = (w; k = k, j = k) -> (w, k, j)),
+                  :(f(w; k = k, j = k) = (w, k, j)))
+            @test result(:(begin; $f; f(1); end)) === (1, "k", "k")
+            @test result(:(begin; $f; f(1; k = 3); end)) === (1, 3, 3)
+            @test result(:(begin; k = 4; $f; f(1); end)) === (1, 4, 4)
+        end
+        @test result(:((function (; k = j, j = 3); (k, j); end)())) === ("j", 3)
+        @test result(:((function (; k = (k = 1; k + 1)); k; end)())) === 2
+        @test result(:((function (; k = begin; local k = 1; k + 1; end); k; end)())) === 2
+
+        # escaped arguments
+        @test result(:((function (w; $(esc(:k)) = 2); ($(esc(:k)), k); end)(1))) === (2, "k")
+        @test result(:(((w; $(esc(:k)) = 2) -> ($(esc(:k)), k))(1))) === (2, "k")
+        @test result(:((($(esc(:w)); k = 2) -> ($(esc(:w)), w, k))(1))) === (1, "w", 2)
+        @test result(:(begin; f = $(esc(:w)) -> (w = 5; ($(esc(:w)), w)); f(1); end)) === (1, 5)
+
+        # other forms of anonymous functions
+        @test result(:((((w::T,) where {T}) -> (w, T))(1))) === (1, Int)
+        @test result(:((function (w...); w; end)(1, 2))) === (1, 2)
+        @test result(:(((w;) -> w)(1))) === 1
+
+        # functions as the value of a `let` binding, as the binding itself, and as the body of a generator
+        for f in (:(function (w; k = 2); (w, k); end), :((w; k = 2) -> (w, k)))
+            @test result(:(let f = $f; (f(1), f(1; k = 3), k); end)) === ((1, 2), (1, 3), "k")
+            @test result(:(([$f for i in 1:1][1](1; k = 3), k))) === ((1, 3), "k")
+        end
+        @test result(:(let f(w; k = 2) = (w, k); (f(1), f(1; k = 3), k); end)) === ((1, 2), (1, 3), "k")
+        @test result(:(let f(w::T, j = w; k = j) where {T} = (T, k); f(1); end)) === (Int, 1)
+        @test result(:([w -> w + i for i in 1:2][2](1))) === 3
+        for g in (:(let g = (; k = k) -> k; (g(), g(k = 3)); end), :(let g(; k = k) = k; (g(), g(k = 3)); end),
+                  :(([(; k = k) -> k for i in 1:1][1](), [(; k = k) -> k for i in 1:1][1](k = 3))))
+            @test result(:(begin; f(; k = 1) = $g; f(); end)) === (1, 3)
+        end
+
+        # issue #64973: assignment to a keyword argument
+        @test result(:(begin; f(w; k) = (k = w + k; k); f(1; k = 2); end)) === 3
+        @test result(:(begin; function f(w::T; k = 2) where {T}; k = w + k; k; end; f(1); end)) === 3
+        @test result(:((function (w; k = 2); k = w + k; k; end)(1))) === 3
+        @test result(:(((w; k = 2) -> (k = w + k; k))(1))) === 3
+        @test result(:(begin; f(; k = 1) = (let k = 5; k; end, [k for k in 1:2], k); f(); end)) == (5, [1, 2], 1)
+        @test result(:(begin; f($(esc(:w)); k = 2) = (w = 5; ($(esc(:w)), w, k)); f(1); end)) === (1, 5, 2)
+    end
+    @test (ArgumentHygiene.j, ArgumentHygiene.k, ArgumentHygiene.w) === ("j", "k", "w")
+end
 
 # Issue #54607 - binding creation in foreign modules should not be permitted
 module Foreign54607
@@ -4370,12 +5172,34 @@ end
 # Ambiguous 1-arg anonymous vs macrosig
 @test_parseerror "function (@foo(a)) end"
 
+# issue #58840 - macro call that gives only the name, and no argument list
+macro callmename()
+    esc(:callme)
+end
+@test_loweringerror(:(function @callmename(); 1 end), "invalid syntax function (thismodule).callme")
+@test_loweringerror(:(function @callmename()::Int; 1 end), "invalid syntax function Core.typeassert((thismodule).callme, (thismodule).Int)")
+@test_loweringerror(:(function @callmename() where T; 1 end), "invalid assignment location \"callme where T\"")
+function (@callmename)()
+    return 5
+end
+@test callme() === 5
+
 # #57267 - Missing `latestworld` after typealias
 abstract type A57267{S, T} end
 @test_nowarn @eval begin
     B57267{S} = A57267{S, 1}
     const C57267 = B57267
 end
+
+# #60001 - rhs of a type alias in a chain of assignments was evaluated outside
+# the scope of the type parameters
+module ChainedAlias60001
+    T = 1
+    a = b = A{T} = Vector{T}
+    f() = (c = C{S<:Integer} = Vector{S}; (c, C))
+end
+@test ChainedAlias60001.a === ChainedAlias60001.b === ChainedAlias60001.A === Vector
+@test ChainedAlias60001.f() === (Vector{S} where S<:Integer, Vector{S} where S<:Integer)
 
 # #57404 - Binding ambiguity resolution ignores guard bindings
 module Ambig57404
@@ -4401,6 +5225,25 @@ module FuncDecl57546
     @test_nowarn @eval function Any end
     @test isa(Any, Function)
     @test isempty(methods(Any))
+end
+
+# The warning about a constructor for a type that was not explicitly imported names the source
+# location (#58372) and, if several modules export the type, one that has it (#58552)
+module ConstructorWarning
+    using Test
+    module Def; export T; struct T end; end
+    module Alias; using ..Def; export Al; const Al = T; end
+    module A; using ..Def, ..Alias; export T, Al, =>; end
+    module B; using ..Def, ..Alias; export T, Al; end
+    module UseAB; using ..A, ..B; end
+    module UseDefA; using ..Def, ..A; end
+    @test_warn(["`UseAB` without explicit qualification or import.\n  likely near some file.jl:3\n",
+                "qualify `T` as `A.T`"],
+               include_string(UseAB, "\n\nT(x::Int) = T()\n", "some file.jl"))
+    @test_warn "qualify `Al` as `A.Al`" @eval UseAB Al(x::Int8) = T()
+    @test_warn "qualify `T` as `Def.T`" @eval UseDefA T(x::Int16) = T()
+    @test_throws "function Base.=> must be explicitly imported" @eval UseAB (a::Int => b::T) = 1
+    @test_throws "imported variable A.T from module UseAB" setglobal!(UseAB, :T, 1)
 end
 
 # #57334
@@ -4561,11 +5404,21 @@ end
 # Capturing a @nospecialize argument should result in an Any field in the closure
 module NoSpecClosure
     K(@nospecialize(x)) = y -> x
+    function K_body(x)
+        @nospecialize
+        y -> x
+    end
+    @nospecialize
+    K_module(x) = y -> x
+    @specialize
+    K_reset(x) = y -> x
 end
-let f = NoSpecClosure.K(1)
+for K in (NoSpecClosure.K, NoSpecClosure.K_body, NoSpecClosure.K_module) # issue #60303
+    f = K(1)
     @test f(2) == 1
     @test typeof(f).parameters == Core.svec()
 end
+@test typeof(NoSpecClosure.K_reset(1)).parameters == Core.svec(Int)
 
 @testset "@__FUNCTION__ and Expr(:thisfunction)" begin
     @testset "Basic usage" begin
@@ -4647,6 +5500,10 @@ end
             result = f2(n=5)
             @test result == 120
         end
+
+        # in the return type
+        f3(; n=1)::typeof(@__FUNCTION__) = f3
+        @test f3() === f3(n=2) === f3
     end
 
     @testset "Callable structs" begin

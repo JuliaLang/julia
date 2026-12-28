@@ -2,7 +2,9 @@
 
 #include "llvm-gc-interface-passes.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/InlineAsm.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/Support/Casting.h"
 
@@ -190,7 +192,8 @@ static std::pair<Value*,int> FindBaseValue(const State &S, Value *V, bool UseCac
                         Value *Mask = II->getArgOperand(1);
                         Value *Passthrough = II->getArgOperand(2);
                         if (!isa<Constant>(Mask) || !cast<Constant>(Mask)->isAllOnesValue()) {
-                            assert(isa<UndefValue>(Passthrough) && "unimplemented");
+                            // undef until DefinePointers made it null
+                            assert(isa<Constant>(Passthrough) && cast<Constant>(Passthrough)->isNullValue() && "unimplemented");
                             (void)Passthrough;
                         }
                         CurrentV = II->getOperand(0);
@@ -1203,17 +1206,6 @@ State LateLowerGCFrame::LocalScan(Function &F) {
                     if (II->getIntrinsicID() == Intrinsic::masked_load ||
                         II->getIntrinsicID() == Intrinsic::masked_gather) {
                         if (auto VTy = dyn_cast<VectorType>(II->getType())) {
-                            if (CountTrackedPointers(VTy->getElementType()).count) {
-                                // LLVM sometimes tries to materialize these operations with undefined pointers in our non-integral address space.
-                                // Hopefully LLVM didn't already propagate that information and poison our users. Set those to NULL now.
-                                // LLVM 22 dropped the alignment operand from masked.load/gather,
-                                // shifting the passthrough operand from index 3 down to 2.
-                                unsigned passthruIdx = 2;
-                                Value *passthru = II->getArgOperand(passthruIdx);
-                                if (isa<UndefValue>(passthru)) {
-                                    II->setArgOperand(passthruIdx, Constant::getNullValue(passthru->getType()));
-                                }
-                            }
                             if (hasLoadedTy(VTy->getElementType())) {
                                 // These are not real defs
                                 continue;
@@ -1445,10 +1437,12 @@ State LateLowerGCFrame::LocalScan(Function &F) {
                     SmallVector<int, 1> RefinedPtr{};
                     bool task_local = false;
                     auto origin = ASCI->getPointerOperand()->stripPointerCasts();
-                    if (auto LI = dyn_cast<LoadInst>(origin)) {
-                        if (isLoadFromConstGV(LI, task_local)) {
-                            RefinedPtr.push_back(task_local ? -1 : -2);
-                        }
+                    // This may be a choice between several constants: a `Bool` is boxed as one, and
+                    // LLVM moves casts behind a select or phi. An argument counts as task local,
+                    // but an untracked one may be any object, so trust that only for loads.
+                    if (isLoadFromConstGV(origin, task_local) &&
+                            (!task_local || isa<LoadInst>(origin))) {
+                        RefinedPtr.push_back(task_local ? -1 : -2);
                     }
                     MaybeNoteDef(S, BBS, ASCI, std::move(RefinedPtr));
                 }
@@ -1652,6 +1646,82 @@ void LateLowerGCFrame::RefineLiveSet(LargeSparseBitVector &LS, State &S, ArrayRe
     }
 }
 
+// Add the values of each `gc_preserve_begin` to the live sets of the safepoints in its region, i.e.
+// of those that it dominates and that can be reached from it without passing one of its
+// `gc_preserve_end`s.
+//
+// Some paths may leave the region through an `end` and others without one (e.g. by a `break` out of
+// `GC.@preserve`). The region goes on where they join, but the values may have been freed on a path
+// with an `end`, and must not be put back into the GC frame. As for ordinary uses, a value has to be
+// live wherever a safepoint that needs it can still be reached, so also after such an `end`.
+void LateLowerGCFrame::AddPreservedValues(State &S) {
+    for (const auto &it : S.GCPreserves) {
+        Instruction *Begin = it.first;
+        const auto &Values = it.second;
+        if (Values.empty())
+            continue;
+        BasicBlock *BeginBB = Begin->getParent();
+        // The first `end` in each block
+        SmallDenseMap<BasicBlock *, Instruction *, 4> Ends;
+        for (User *U : Begin->users()) {
+            auto *I = cast<Instruction>(U);
+            Instruction *&End = Ends[I->getParent()];
+            if (!End || I->comesBefore(End))
+                End = I;
+        }
+        // Add the values at the safepoints of a block after `From` and before `To`, if not null.
+        // Return whether there are any.
+        auto AddValues = [&](BasicBlock *BB, Instruction *From, Instruction *To) {
+            const BBState &BBS = S.BBStates[BB];
+            if (!BBS.HasSafepoint)
+                return false;
+            // The safepoints are numbered from the end of the block to its start
+            const auto *First = S.SafepointNumbering.begin() + BBS.LastSafepoint;
+            const auto *Last = S.SafepointNumbering.begin() + BBS.FirstSafepoint + 1;
+            if (To)
+                First = std::partition_point(First, Last, [To](Instruction *Safepoint) {
+                    return To->comesBefore(Safepoint);
+                });
+            const auto *Safepoint = First;
+            for (; Safepoint != Last && (!From || From->comesBefore(*Safepoint)); ++Safepoint) {
+                for (int Num : Values)
+                    S.LiveSets[Safepoint - S.SafepointNumbering.begin()].set(Num);
+            }
+            return Safepoint != First;
+        };
+        // The blocks that are entered in the region. Only look at those that the `begin`
+        // dominates: the values may not exist in others.
+        SmallSetVector<BasicBlock *, 8> Region;
+        auto VisitRegion = [&](BasicBlock *BB, Instruction *From) {
+            Instruction *End = Ends.lookup(BB);
+            if (!End) {
+                if (!S.DT)
+                    S.DT = &GetDT();
+                for (BasicBlock *Succ : successors(BB)) {
+                    if (S.DT->properlyDominates(BeginBB, Succ))
+                        Region.insert(Succ);
+                }
+            }
+            return AddValues(BB, From, End);
+        };
+        // The blocks that a value has to be live at the start of, for a safepoint in the region
+        SmallSetVector<BasicBlock *, 8> LiveIn;
+        VisitRegion(BeginBB, Begin);
+        for (size_t i = 0; i < Region.size(); i++) {
+            if (VisitRegion(Region[i], nullptr))
+                LiveIn.insert(Region[i]);
+        }
+        for (size_t i = 0; i < LiveIn.size(); i++) {
+            for (BasicBlock *Pred : predecessors(LiveIn[i])) {
+                Instruction *From = Pred == BeginBB ? Begin : nullptr;
+                AddValues(Pred, From, nullptr);
+                if (!From)
+                    LiveIn.insert(Pred);
+            }
+        }
+    }
+}
+
 void LateLowerGCFrame::ComputeLiveSets(State &S) {
     // Iterate over all safe points. Add to live sets all those variables that
     // are now live across their parent block.
@@ -1668,32 +1738,8 @@ void LateLowerGCFrame::ComputeLiveSets(State &S) {
                 LS.set(Live);
         }
         RefineLiveSet(LS, S, S.CalleeRoots[idx]);
-        // If the function has GC preserves, figure out whether we need to
-        // add in any extra live values.
-        if (!S.GCPreserves.empty()) {
-            if (!S.DT) {
-                S.DT = &GetDT();
-            }
-            for (auto it2 : S.GCPreserves) {
-                if (!S.DT->dominates(it2.first, Safepoint))
-                    continue;
-                bool OutsideRange = false;
-                for (const User *U : it2.first->users()) {
-                    // If this is dominated by an end, we don't need to add
-                    // the values to our live set.
-                    if (S.DT->dominates(cast<Instruction>(U), Safepoint)) {
-                        OutsideRange = true;
-                        break;
-                    }
-                }
-                if (OutsideRange)
-                    continue;
-                for (unsigned Num : it2.second) {
-                    LS.set(Num);
-                }
-            }
-        }
     }
+    AddPreservedValues(S);
     // Compute the interference graph
     S.Neighbors.resize(S.MaxPtrNumber+1);
     for (Instruction *&Safepoint : S.SafepointNumbering) {
@@ -2439,41 +2485,62 @@ bool LateLowerGCFrame::CleanupIR(Function &F, State *S, bool *CFGModified) {
     return ChangesMade;
 }
 
-// Compute the set of all objects that are live in from all predecessors
+// Compute the set of all objects that are live in from all predecessors. `LiveOuts` has the
+// objects that are live out of the predecessors without a safepoint.
 // TODO: reset any slots that contain values which are only live from some predecessors
-static void AddInPredecessorLiveOuts(BasicBlock *BB, LargeSparseBitVector &LiveIn, State &S)
+static void AddInPredecessorLiveOuts(BasicBlock *BB, LargeSparseBitVector &LiveIn, State &S,
+                                     const DenseMap<BasicBlock *, LargeSparseBitVector> &LiveOuts)
 {
+    // Nothing is live at function entry, which has no predecessors
     bool First = true;
-    std::set<BasicBlock *> Visited;
-    SmallVector<BasicBlock *, 0> WorkList;
-    WorkList.push_back(BB);
-    while (!WorkList.empty()) {
-        BB = &*WorkList.back();
-        WorkList.pop_back();
-        // Nothing is live at function entry
-        if (BB == &S.F->getEntryBlock()) {
-            LiveIn.clear();
-            return;
+    for (BasicBlock *Pred : predecessors(BB)) {
+        const BBState &PredBBS = S.BBStates[Pred];
+        const LargeSparseBitVector *LiveOut;
+        if (PredBBS.HasSafepoint) {
+            LiveOut = &S.LiveSets[PredBBS.LastSafepoint];
+        } else {
+            auto It = LiveOuts.find(Pred);
+            if (It == LiveOuts.end())
+                continue; // Not visited yet, or unreachable
+            LiveOut = &It->second;
         }
-        for (BasicBlock *Pred : predecessors(BB)) {
-            if (!Visited.insert(Pred).second)
+        if (First) {
+            LiveIn = *LiveOut;
+            First = false;
+        } else {
+            LiveIn &= *LiveOut;
+        }
+        if (LiveIn.empty()) // Just a compiler performance optimization
+            return;
+    }
+}
+
+// Compute the set of all objects that are live out of each reachable block without a
+// safepoint. No GC frame stores are placed in these blocks, so it is the same set that is
+// live in from their predecessors.
+static DenseMap<BasicBlock *, LargeSparseBitVector> ComputeLiveOutsWithoutSafepoint(State &S)
+{
+    // Iterate to the greatest fixpoint. In reverse post-order, only a back edge can come from a
+    // block that was not visited yet. The first pass ignores those edges, and later passes can
+    // only remove objects from the sets.
+    DenseMap<BasicBlock *, LargeSparseBitVector> LiveOuts;
+    ReversePostOrderTraversal<Function *> RPOT(S.F);
+    bool Changed = true;
+    while (Changed) {
+        Changed = false;
+        for (BasicBlock *BB : RPOT) {
+            if (S.BBStates[BB].HasSafepoint)
                 continue;
-            if (!S.BBStates[Pred].HasSafepoint) {
-                WorkList.push_back(Pred);
-                continue;
-            } else {
-                int LastSP = S.BBStates[Pred].LastSafepoint;
-                if (First) {
-                    LiveIn |= S.LiveSets[LastSP];
-                    First = false;
-                } else {
-                    LiveIn &= S.LiveSets[LastSP];
-                }
-                if (LiveIn.empty()) // Just a compiler performance optimization
-                    return;
+            LargeSparseBitVector LiveOut;
+            AddInPredecessorLiveOuts(BB, LiveOut, S, LiveOuts);
+            auto [It, Inserted] = LiveOuts.try_emplace(BB);
+            if (Inserted || It->second != LiveOut) {
+                It->second = std::move(LiveOut);
+                Changed = true;
             }
         }
     }
+    return LiveOuts;
 }
 
 void LateLowerGCFrame::PlaceGCFrameStore(State &S, unsigned R, unsigned MinColorRoot,
@@ -2514,12 +2581,13 @@ void LateLowerGCFrame::PlaceGCFrameReset(unsigned Slot, unsigned Count, Value *G
 void LateLowerGCFrame::PlaceGCFrameStores(State &S, unsigned MinColorRoot,
                                           ArrayRef<int> Colors, int PreAssignedColors, Value *GCFrame)
 {
+    const auto LiveOuts = ComputeLiveOutsWithoutSafepoint(S);
     for (auto &BB : *S.F) {
         const BBState &BBS = S.BBStates[&BB];
         if (!BBS.HasSafepoint)
             continue;
         LargeSparseBitVector LiveIn;
-        AddInPredecessorLiveOuts(&BB, LiveIn, S);
+        AddInPredecessorLiveOuts(&BB, LiveIn, S, LiveOuts);
         const LargeSparseBitVector *LastLive = &LiveIn;
         for (int Safepoint = BBS.FirstSafepoint; Safepoint >= BBS.LastSafepoint; --Safepoint) {
             const LargeSparseBitVector &NowLive = S.LiveSets[Safepoint];
@@ -2711,6 +2779,88 @@ void LateLowerGCFrame::PlaceRootsAndUpdateCalls(ArrayRef<int> Colors, int PreAss
     }
 }
 
+// Replace the undefined GC pointers in a constant by null. An aggregate that is undefined as a
+// whole becomes zero. `BecomesTracked`: the constant is a pointer in address space 0, or a
+// vector of them, that is cast to a GC pointer later, so treat it like one.
+static Constant *DefinePointers(Constant *C, bool BecomesTracked)
+{
+    if (!BecomesTracked && CountTrackedPointers(C->getType()).count == 0)
+        return C;
+    if (isa<UndefValue>(C)) // includes poison
+        return Constant::getNullValue(C->getType());
+    if (!isa<ConstantAggregate>(C))
+        return C;
+    SmallVector<Constant*, 4> Elts;
+    for (Use &Elt : C->operands())
+        Elts.push_back(DefinePointers(cast<Constant>(Elt), BecomesTracked));
+    if (auto *ST = dyn_cast<StructType>(C->getType()))
+        return ConstantStruct::get(ST, Elts);
+    if (auto *AT = dyn_cast<ArrayType>(C->getType()))
+        return ConstantArray::get(AT, Elts);
+    return ConstantVector::get(Elts);
+}
+
+// A GC pointer that the program doesn't use can be undef or poison. For an undefined variable,
+// codegen uses null, but LLVM may merge that with other values: `select i1 poison, ptr null,
+// ptr null` is poison. For LLVM this makes no difference. But if another path uses the pointer
+// later, it is live at a safepoint, and we may store it into the GC frame. The GC would then
+// follow whatever happens to be in the register.
+//
+// So before we look for roots, replace undef and poison by null, and freeze the condition of
+// each select, so that it gives one of its two values. Then phi nodes, selects and shuffles of
+// defined pointers are defined. This stays so: a later pass may replace an undefined value by a
+// defined one, but not the other way round, except on paths that the program never takes.
+//
+// Loads, calls and `extractelement` with a variable index are left alone. We rely on codegen
+// that they give null or an object, also on paths where the result isn't used.
+static void DefinePointers(Function &F)
+{
+    // LLVM also merges pointers in address space 0 and casts the result to a GC pointer. Constants,
+    // for instance, are loaded as such pointers (see `literal_pointer_val`). Find those casts, and
+    // the phi nodes, selects and vector instructions that their operands come from.
+    SmallSetVector<Instruction*, 8> Untracked;
+    for (Instruction &I : instructions(F)) {
+        if (auto *ASCI = dyn_cast<AddrSpaceCastInst>(&I)) {
+            if (CountTrackedPointers(ASCI->getDestTy()).count && !CountTrackedPointers(ASCI->getSrcTy()).count)
+                Untracked.insert(ASCI);
+        }
+    }
+    for (size_t i = 0; i < Untracked.size(); i++) {
+        for (Value *V : Untracked[i]->operands()) {
+            if (V->getType()->isPtrOrPtrVectorTy() &&
+                (isa<PHINode>(V) || isa<SelectInst>(V) || isa<FreezeInst>(V) || isa<InsertElementInst>(V) ||
+                 isa<ExtractElementInst>(V) || isa<ShuffleVectorInst>(V)))
+                Untracked.insert(cast<Instruction>(V));
+        }
+    }
+    for (Instruction &I : make_early_inc_range(instructions(F))) {
+        bool BecomesTracked = Untracked.contains(&I);
+        for (Use &U : I.operands()) {
+            if (auto *C = dyn_cast<Constant>(U))
+                U.set(DefinePointers(C, BecomesTracked && C->getType()->isPtrOrPtrVectorTy()));
+        }
+        if (!BecomesTracked && CountTrackedPointers(I.getType()).count == 0)
+            continue;
+        if (auto *SI = dyn_cast<SelectInst>(&I)) {
+            Value *Cond = SI->getCondition();
+            if (!isGuaranteedNotToBeUndefOrPoison(Cond, nullptr, SI))
+                SI->setCondition(new FreezeInst(Cond, Cond->getName() + ".fr", SI->getIterator()));
+        }
+        else if (auto *SVI = dyn_cast<ShuffleVectorInst>(&I)) {
+            // Take the elements that the mask leaves undefined from a vector of nulls.
+            auto *VTy = dyn_cast<FixedVectorType>(SVI->getType());
+            if (!VTy || !is_contained(SVI->getShuffleMask(), PoisonMaskElem))
+                continue;
+            SmallVector<int, 8> Mask;
+            for (int Elt : SVI->getShuffleMask())
+                Mask.push_back(Mask.size() + (Elt == PoisonMaskElem ? VTy->getNumElements() : 0));
+            auto *Defined = new ShuffleVectorInst(SVI, Constant::getNullValue(VTy), Mask, "",
+                                                  std::next(SVI->getIterator()));
+            SVI->replaceUsesWithIf(Defined, [=](Use &U) { return U.getUser() != Defined; });
+        }
+    }
+}
+
 bool LateLowerGCFrame::runOnFunction(Function &F, bool *CFGModified) {
     if (F.hasFnAttribute("thunk"))
         return false;
@@ -2720,24 +2870,32 @@ bool LateLowerGCFrame::runOnFunction(Function &F, bool *CFGModified) {
     LLVM_DEBUG(dbgs() << "GC ROOT PLACEMENT: Processing function " << F.getName() << "\n");
 
     pgcstack = getPGCstack(F);
+    for (auto &BB : F) {
+        for (auto &I : make_early_inc_range(BB)) {
+            auto *CI = dyn_cast<CallInst>(&I);
+            if (!CI)
+                continue;
+            if (isObjrefSlotFunc(CI->getCalledOperand())) {
+                CI->replaceAllUsesWith(CI->getArgOperand(0));
+                CI->eraseFromParent();
+                continue;
+            }
+            // Drop the optimistic memory effects codegen put on "julia.safepoint"
+            // calls (see add_fn_attrs_for_effects). They were only valid while the
+            // GC frame was implicit: once this pass makes the frame stores
+            // explicit, a callee that claims not to read them would let DSE/GVN
+            // delete or forward the roots it actually scans through pgcstack.
+            if (!pgcstack || !CI->hasFnAttr("julia.safepoint"))
+                continue;
+            CI->removeFnAttr(Attribute::Memory);
+            for (unsigned i = 0; i < CI->arg_size(); i++) {
+                if (CI->getParamAttr(i, "gcstack").isValid())
+                    CI->removeParamAttr(i, Attribute::ReadNone);
+            }
+        }
+    }
     if (pgcstack) {
-      // Drop the optimistic memory effects codegen put on "julia.safepoint"
-      // calls (see add_fn_attrs_for_effects). They were only valid while the
-      // GC frame was implicit: once this pass makes the frame stores
-      // explicit, a callee that claims not to read them would let DSE/GVN
-      // delete or forward the roots it actually scans through pgcstack.
-      for (auto &BB : F) {
-          for (auto &I : BB) {
-              auto *CI = dyn_cast<CallInst>(&I);
-              if (!CI || !CI->hasFnAttr("julia.safepoint"))
-                  continue;
-              CI->removeFnAttr(Attribute::Memory);
-              for (unsigned i = 0; i < CI->arg_size(); i++) {
-                  if (CI->getParamAttr(i, "gcstack").isValid())
-                      CI->removeParamAttr(i, Attribute::ReadNone);
-              }
-          }
-      }
+      DefinePointers(F);
       State S = LocalScan(F);
       ElideFreshWriteBarriers(F, S);
       // If there is no safepoint after the first reachable def, then we don't need any roots (even those for allocas)

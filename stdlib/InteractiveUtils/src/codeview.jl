@@ -26,9 +26,7 @@ struct ArgInfo
 
     # Construct from a function object + argtypes
     function ArgInfo(@nospecialize(f), @nospecialize(t))
-        if isa(f, Core.Builtin)
-            throw(ArgumentError("argument is not a generic function"))
-        elseif f isa Core.OpaqueClosure
+        if f isa Core.OpaqueClosure
             return new(f, Base.to_tuple_type(t))
         else
             return new(nothing, signature_type(f, t))
@@ -51,7 +49,7 @@ end
 
 function warntype_type_printer(io::IO; @nospecialize(type), used::Bool, show_type::Bool=true, _...)
     (show_type && used) || return nothing
-    str = "::$type"
+    str = sprint(print, "::", type; context=io)
     cls = Base.Compiler.IRShow.warntype_type_class(type)
     if !highlighting[:warntype]
         print(io, str)
@@ -141,7 +139,7 @@ end
 """
     code_warntype([io::IO], f, types; debuginfo=:default, optimize=false)
 
-Prints lowered and type-inferred ASTs for the methods matching the given generic function
+Print lowered and type-inferred ASTs for the methods matching the given generic function
 and type signature to `io` which defaults to `stdout`. The ASTs are annotated in such a way
 as to cause non-concrete types which may be problematic for performance to be emphasized
 (if color is available, displayed in red). This serves as a warning of potential type instability.
@@ -151,6 +149,10 @@ characteristics of a particular type is an implementation detail of the compiler
 `code_warntype` will err on the side of coloring types red if they might be a performance
 concern, so some types may be colored red even if they do not impact performance.
 Small unions of concrete types are usually not a concern, so these are highlighted in yellow.
+
+Long arrays that inference knows as constants are abbreviated when `io` is not given. With an
+explicit `io`, its `:limit` property decides (see [`IOContext`](@ref)), so that
+`code_warntype(stdout, f, types)` prints them in full.
 
 Keyword argument `debuginfo` may be one of `:source`, `:none` or `:default`, to specify the verbosity of code comments.
 Unless the user changes `Base.IRShow.default_debuginfo[]`, the value `:default` is equivalent to `:source`.
@@ -193,6 +195,8 @@ function code_warntype(io::IO, arginfo::ArgInfo;
         if src isa Core.CodeInfo
             print_warntype_codeinfo(io, src, src.rettype, nargs;
                                     lineprinter, label_dynamic_calls = optimize)
+        elseif match.method.sig <: Tuple{Core.Builtin, Vararg}
+            println(io, "  builtin function, which has no Julia code to infer")
         else
             println(io, "  inference not successful")
         end
@@ -201,8 +205,9 @@ function code_warntype(io::IO, arginfo::ArgInfo;
 end
 code_warntype(io::IO, @nospecialize(f), @nospecialize(tt=Base.default_tt(f)); kwargs...) = code_warntype(io, ArgInfo(f, tt); kwargs...)
 code_warntype(io::IO, @nospecialize(argtypes::Union{Tuple,Type{<:Tuple}}); kwargs...) = code_warntype(io, ArgInfo(argtypes); kwargs...)
-code_warntype(f; kwargs...) = (@nospecialize; code_warntype(stdout, f; kwargs...))
-code_warntype(f, argtypes; kwargs...) = (@nospecialize; code_warntype(stdout, f, argtypes; kwargs...))
+# these are typically used interactively, so abbreviate long constants
+code_warntype(f; kwargs...) = (@nospecialize; code_warntype(IOContext(stdout, :limit => true), f; kwargs...))
+code_warntype(f, argtypes; kwargs...) = (@nospecialize; code_warntype(IOContext(stdout, :limit => true), f, argtypes; kwargs...))
 
 using Base: CodegenParams
 
@@ -224,6 +229,10 @@ function _dump_function(arginfo::ArgInfo, native::Bool, wrapper::Bool,
     warning = ""
     # get the MethodInstance for the method match
     if arginfo.oc === nothing
+        # check the signature, since the macros don't pass the function itself
+        if arginfo.tt <: Tuple{Core.Builtin, Vararg}
+            throw(ArgumentError("argument is not a generic function"))
+        end
         world = Base.get_world_counter()
         match = Base._which(arginfo.tt; world)
         mi = Base.specialize_method(match)
@@ -335,7 +344,7 @@ end
 """
     code_llvm([io=stdout,], f, types; raw=false, dump_module=false, optimize=true, debuginfo=:default, llvm_options="")
 
-Prints the LLVM bitcodes generated for running the method matching the given generic
+Print the LLVM bitcodes generated for running the method matching the given generic
 function and type signature to `io`.
 
 If the `optimize` keyword is `false`, the code will be shown before LLVM optimizations.
@@ -372,7 +381,7 @@ code_llvm(args...; kwargs...) = (@nospecialize; code_llvm(stdout, args...; kwarg
 """
     code_native([io=stdout,], f, types; syntax=:intel, debuginfo=:default, binary=false, dump_module=true, raw=false)
 
-Prints the native assembly instructions generated for running the method matching the given
+Print the native assembly instructions generated for running the method matching the given
 generic function and type signature to `io`.
 
 * Set assembly syntax by setting `syntax` to `:intel` (default) for intel syntax or `:att` for AT&T syntax.

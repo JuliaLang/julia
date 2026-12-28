@@ -164,6 +164,7 @@ for each node `st`, we
   2. rearrange `cs` based on length(cs), their/our/parent's head/flags, etc.
   3. let `ret_cs` be `map(convert, cs)`
   4. return our new node `convert(st)` with `ret_cs` as children.
+
 However, we can stop and return an answer between any of these steps.  For
 example, deleting a child is easy in (2), but new non-leaf children we insert
 should be added to `ret_cs` rather than `cs` (unless the new child has

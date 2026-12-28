@@ -479,6 +479,22 @@ end
     @test Dates.parse_components(str, Dates.DateFormat(escaped_format)) == parsed
 end
 
+# A backslash that is itself escaped does not escape the format code after it
+@testset "Issue #31248" begin
+    d = Dates.Date(2019, 3, 4)
+    @test Dates.format(d, raw"yyyy\\yyyy-mm") == raw"2019\2019-03"
+    for (f, str) in ((raw"yyyy\\mm\\dd", raw"2019\03\04"),
+                     (raw"\\yyyy-mm-dd", raw"\2019-03-04"),
+                     (raw"yyyy\\\\mm-dd", raw"2019\\03-04"),
+                     # an odd number of backslashes still escapes the code
+                     (raw"yyyy\mm-dd", raw"2019m3-04"),
+                     (raw"yyyy\\\mm-dd", raw"2019\m3-04"))
+        @test Dates.format(d, f) == str
+        @test Dates.format(d, Dates.DateFormat(f)) == str
+        @test Dates.Date(str, f) == d
+    end
+end
+
 @testset "Issue 10817" begin
     @test Dates.Date("Apr 01 2014", "uuu dd yyyy") == Dates.Date(2014, 4, 1)
     @test_throws ArgumentError Dates.Date("Apr 01 xx 2014", "uuu dd zz yyyy")
@@ -689,6 +705,27 @@ end
 @testset "Issue #50328: parsing negative years" begin
     @test Date("-2013-10-10") == Date(-2013, 10, 10)
     @test Date("-2013") == Date(-2013, 01, 01)
+end
+
+@testset "Issue #27311: parsing strings with another character type" begin
+    # The characters of an `AnnotatedString` are `AnnotatedChar`s
+    for (T, str, df) in (
+            (Date, "-2020-01-02", ISODateFormat),
+            (Date, "Thu, 2 JANUARY 2020", dateformat"e, d U y"),
+            (Date, "2020年1月2日", dateformat"y年m月d日"),
+            (DateTime, "2020-01-02T03:04:05.678", ISODateTimeFormat),
+            (DateTime, "20200102 0304PM", dateformat"yyyymmdd IIMMp"),
+            (Time, "03:04:05.678", ISOTimeFormat),
+            (Time, "03:04:05.123456789", dateformat"HH:MM:SS.n"),
+        )
+        @test parse(T, Base.AnnotatedString(str), df) === parse(T, str, df)
+        @test tryparse(T, Base.AnnotatedString(str), df) === parse(T, str, df)
+    end
+    for (T, str) in ((Date, "2020x01"), (DateTime, "2020-01-02 03"), (Time, "03:04x"))
+        @test_throws ArgumentError parse(T, Base.AnnotatedString(str))
+        @test tryparse(T, Base.AnnotatedString(str)) === nothing
+    end
+    @test Date(Base.AnnotatedString("2020-01-02", [(1:4, :face, :bold)])) === Date(2020, 1, 2)
 end
 
 end

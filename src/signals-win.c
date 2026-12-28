@@ -74,6 +74,7 @@ void __cdecl crt_sig_handler(int sig, int num)
         if (sig == SIGSEGV) { // restarting jl_ or profile
             jl_jmp_buf *saferestore = jl_get_safe_restore();
             if (saferestore) {
+                jl_set_safe_restore(NULL); // see `segv_handler` in signals-unix.c
                 signal(sig, (void (__cdecl *)(int))crt_sig_handler);
                 jl_longjmp(*saferestore, 1);
                 return;
@@ -145,6 +146,7 @@ static void jl_throw_in_ctx(jl_task_t *ct, jl_value_t *excpt, PCONTEXT ctxThread
 {
     jl_jmp_buf *saferestore = jl_get_safe_restore();
     if (saferestore) { // restarting jl_ or profile
+        jl_set_safe_restore(NULL); // see `segv_handler` in signals-unix.c
         if (!jl_simulate_longjmp(*saferestore, ctxThread, 1))
             abort();
         return;
@@ -832,6 +834,10 @@ int jl_thread_suspend(int16_t tid, bt_context_t *ctx)
 static ULONG64 *profile_resume_cycles = NULL;
 static int profile_resume_cycles_size = 0;
 
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x2
+#endif
+
 static DWORD WINAPI profile_bt( LPVOID lparam )
 {
     // Note: illegal to use jl_* functions from this thread except for profiling-specific functions
@@ -840,10 +846,23 @@ static DWORD WINAPI profile_bt( LPVOID lparam )
         jl_safe_fprintf(ios_safe_stderr, "failed to create profile watchdog timer queue.\n");
         abort();
     }
+    // `Sleep` takes whole milliseconds, which is too coarse to vary a delay of 1 ms.
+    HANDLE hDelayTimer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (hDelayTimer == NULL) // not supported before Windows 10, version 1803
+        hDelayTimer = CreateWaitableTimerExW(NULL, NULL, 0, TIMER_ALL_ACCESS);
     jl_profile_prefault_tls();
     while (1) {
-        DWORD timeout_ms = nsecprof / (GIGA / 1000);
-        Sleep(timeout_ms > 0 ? timeout_ms : 1);
+        uint64_t delay = nsecprof;
+        if (delay < GIGA / 1000) // leave the program some time to run
+            delay = GIGA / 1000;
+        delay = profile_random_delay(delay);
+        LARGE_INTEGER due;
+        due.QuadPart = -(LONGLONG)(delay / 100); // relative time in units of 100 ns
+        if (!SetWaitableTimer(hDelayTimer, &due, 0, NULL, NULL, FALSE) ||
+            WaitForSingleObject(hDelayTimer, INFINITE) != WAIT_OBJECT_0) {
+            jl_safe_fprintf(ios_safe_stderr, "failed to wait for profile timer.\n");
+            abort();
+        }
         if (jl_profile_is_buffer_full())
             jl_profile_stop_timer(); // does not change the thread state
         if (!profile_running) {
@@ -968,6 +987,7 @@ static DWORD WINAPI profile_bt( LPVOID lparam )
     hBtThread = NULL;
     uv_mutex_unlock(&bt_data_prof_lock);
     jl_profile_stop_timer();
+    CloseHandle(hDelayTimer);
     DeleteTimerQueue(hTimerQueue);
     return 0;
 }

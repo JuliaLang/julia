@@ -26,6 +26,10 @@ const IRShow = Base.Compiler.IRShow
     @test ioc.dict == Base.ImmutableDict(Base.ImmutableDict{Symbol, Any}(:x, 1),
                                          :y => 2)
     @test Base.ImmutableDict((key => ioc[key] for key in keys(ioc))...) == ioc.dict
+    # a tuple of pairs is the same as the pairs themselves
+    @test IOContext(io, (:x => 1, :y => 2)) === IOContext(io, :x => 1, :y => 2)
+    @test IOContext(ioc, (:x => 3,)) === IOContext(ioc, :x => 3)
+    @test IOContext(ioc, ()) === ioc
     @test keys(IOBuffer()) isa Base.KeySet
     @test length(keys(IOBuffer())) == 0
 end
@@ -41,6 +45,81 @@ lens = length.(eachline(IOBuffer(replstr([" "^100 10;10 10]))))
 # alignment of multiline items in arrays
 lens = length.(eachline(IOBuffer(replstr([[Array{Pair,0}(undef)] 10;10 10]))))
 @test lens[2] == lens[3]
+
+# alignment of items with different 2-arg and `text/plain` show methods (#53480)
+module AlignTextPlain
+    struct Item; n::Int; end
+    Base.show(io::IO, x::Item) = print(io, "Item(", x.n, ")")
+    Base.show(io::IO, ::MIME"text/plain", x::Item) = print(io, "no. ", lpad(x.n, 3, '0'))
+
+    struct Num <: Real; x::Float64; end
+    Base.show(io::IO, x::Num) = print(io, "Num(", x.x, ")")
+    Base.show(io::IO, ::MIME"text/plain", x::Num) = print(io, x.x)
+
+    struct Colored; end
+    Base.show(io::IO, x::Colored) = print(io, "Colored()")
+    Base.show(io::IO, ::MIME"text/plain", x::Colored) = printstyled(io, "red"; color=:red)
+
+    struct Link; end
+    Base.show(io::IO, x::Link) = print(io, "Link()")
+    Base.show(io::IO, ::MIME"text/plain", x::Link) =
+        print(io, get(io, :color, false) ? "\e]8;;https://julialang.org\e\\link\e]8;;\e\\" : "link")
+
+    mutable struct Multiline; count::Int; end
+    Base.show(io::IO, x::Multiline) = print(io, "Multiline()")
+    Base.show(io::IO, ::MIME"text/plain", x::Multiline) = (x.count += 1; print(io, "two\nlines"))
+
+    mutable struct Growing; count::Int; end
+    Base.show(io::IO, x::Growing) = print(io, "Growing()")
+    Base.show(io::IO, ::MIME"text/plain", x::Growing) = print(io, "x"^(x.count += 1))
+
+    struct Wrapper; x::Any; end
+    Base.show(io::IO, x::Wrapper) = (print(io, "("); show(io, x.x); print(io, ")"))
+    Base.alignment(io::IO, x::Wrapper) = Base.alignment(io, x.x) .+ (2, 0)
+end
+@testset "alignment of matrix elements with a text/plain show method" begin
+    (; Item, Num, Colored, Link, Multiline, Growing, Wrapper) = AlignTextPlain
+    @test replstr(Any[Item(22) 4.0 403.52; Item(6) 3.0 403.24; Item(916) 3.0 403.27]) == """
+        3×3 Matrix{Any}:
+         no. 022  4.0  403.52
+         no. 006  3.0  403.24
+         no. 916  3.0  403.27"""
+    # numbers are aligned at the decimal point
+    @test replstr(Any[Num(1.5) 1; 10.25 2; Num(100.125) 3]) == """
+        3×2 Matrix{Any}:
+           1.5    1
+          10.25   2
+         100.125  3"""
+    # escape sequences have no width
+    @test replstr([Colored() 1; 2 3], :color => true) ==
+        "2×2 Matrix{Any}:\n  \e[31mred\e[39m  1\n 2     3"
+    @test replstr([Link() 1; 2 3], :color => true) ==
+        "2×2 Matrix{Any}:\n  \e]8;;https://julialang.org\e\\link\e]8;;\e\\  1\n 2      3"
+    # the number of columns that fit depends on the text that is printed
+    @test split(replstr(fill(Item(123456), 2, 6)), '\n')[2] == " " * join(fill("no. 123456", 6), "  ")
+    # 2-arg show is used for the parts of a pair, so strings aren't elided there
+    str = "x"^100
+    @test replstr([str => 1, "y" => 2]) == """
+        2-element Vector{Pair{String, $Int}}:
+         "$str" => 1
+         $(" "^99)"y" => 2"""
+
+    # `text/plain` output with several lines isn't printed, and generated only once
+    x = Multiline(0)
+    @test replstr([x 1; 2 3]) ==
+        "2×2 Matrix{Any}:\n  Multiline()  1\n 2             3"
+    @test x.count == 1
+    # no error if the output changes while the matrix is printed
+    @test contains(replstr([Growing(0) 1]), "\n x")
+    # methods of `alignment` in packages rely on 2-arg show of the wrapped value
+    @test replstr([Wrapper(Item(1)) 1; Wrapper(Item(100)) 2; 10 3]) == """
+        3×2 Matrix{Any}:
+         (Item(1))    1
+         (Item(100))  2
+         10           3"""
+    # other callers of `alignment` measure 2-arg show
+    @test Base.alignment(IOBuffer(), Item(22)) == (0, 8)
+end
 
 struct T5589
     names::Vector{String}
@@ -268,6 +347,18 @@ end
 @test_repr "(>:)(b, c; a = 1)"
 @test_repr "(&)(b, c; a = 1)"
 @test_repr "==(1, 2, atol = 0.1)"
+
+# calls of operators that are not calls without the parentheses
+for op in ("<:", ">:", "&", "\$"), args in ("", "a", "a...", "a..., b", "a, b, c", "(a, b)")
+    local s = "($op)($args)"
+    local ex = Meta.parse(s)
+    @test ex.head === :call
+    @test string(ex) == s
+end
+@test string(:(Val{(<:)(a...)})) == "Val{(<:)(a...)}"
+@test string(Expr(:call, GlobalRef(Core, :<:), :(a...))) == "(<:)(a...)"
+@test_repr "Val{<:(a...)}"
+@test_repr "-(a, b, c)"
 @test repr(:(1:2...)) == ":(1:2...)"
 
 @test repr(:(1 := 2)) == ":(1 := 2)"
@@ -521,6 +612,56 @@ f
 end
 """
 
+# issue #56198: a condition that is a block or a quote
+@weak_test_repr """if begin
+# line meta
+a = 1
+# line meta
+a < b
+end
+# line meta
+c
+else
+# line meta
+d
+end
+"""
+
+@weak_test_repr """if a
+# line meta
+b
+elseif begin
+# line meta
+c
+# line meta
+d
+end
+# line meta
+e
+end
+"""
+
+@weak_test_repr "while (a; b); c; end"
+@weak_test_repr "if begin end; a; end"
+@weak_test_repr "if :(a + b); c; end"
+@weak_test_repr "while :(a + b); c; end"
+# the parser wraps the condition of `elseif` in a block, but a macro may put its own block there
+@test string(Expr(:if, :a, :b, Expr(:elseif, Expr(:block, :c, :d), :e))) == """
+    if a
+        b
+    elseif begin
+            c
+            d
+        end
+        e
+    end"""
+@test string(Base.remove_linenums!(:(if a; b; elseif c; d; end))) == """
+    if a
+        b
+    elseif c
+        d
+    end"""
+
 @weak_test_repr """f(x, y) do z, w
 # line meta
 a
@@ -572,6 +713,26 @@ end
         @test Meta.isidentifier(Symbol(normalized))
         @test Meta.parse(spelling) === Symbol(normalized)
         @test repr(sym) == "Symbol($(repr(spelling)))"
+        # `var"..."` keeps the spelling
+        ex = Expr(:call, :f, sym)
+        @test eval(Meta.parse(repr(ex))) == ex
+        nt = NamedTuple{(sym,)}((1,))
+        @test eval(Meta.parse(repr(nt))) === nt
+    end
+end
+
+# issue #60429: The same for an operator's spelling.
+@testset "Operator normalization" begin
+    for (spelling, normalized) in (("\u2212", "-"), ("\u00b7", "\u22c5"), ("\u0387", "\u22c5"),
+                                   (".\u2212", ".-"), ("\u2212=", "-="), ("\u2212\u2081", "-\u2081"),
+                                   ("<\u0338", "\u226e"), ("+\u0340", "+\u0300"))
+        sym = Symbol(spelling)
+        @test Meta.isoperator(sym)
+        @test repr(sym) == "Symbol($(repr(spelling)))"
+        @test eval(Meta.parse(repr(sym))) === sym
+        sym = Symbol(normalized)
+        @test repr(sym) == ":$normalized"
+        @test eval(Meta.parse(repr(sym))) === sym
     end
 end
 
@@ -629,6 +790,18 @@ module var"#43932#" end
 
 @test_repr "Int[i for i=1:10]"
 @test_repr "Int[(i, j) for (i, j) in zip(1:10,1:0)]"
+
+# `outer` in a loop or generator
+@test repr(Expr(:for, :($(Expr(:outer, :i)) = 1:3), Expr(:block, :x))) == ":(for outer i = 1:3\n      x\n  end)"
+@test repr(:([x for outer i in 1:3])) == ":([x for outer i = 1:3])"
+@weak_test_repr "for outer i in a, j in b, outer k in c; x; end"
+@weak_test_repr "for outer (i, j) in a; x; end"
+@weak_test_repr "for outer (+) in a; x; end"
+@weak_test_repr "for outer in a, outer outer in b; x; end"
+@test_repr "(x for outer i in a, outer j in b)"
+@test_repr "[x for outer i in a if c for j in b, outer k in c]"
+# it is not syntax anywhere else
+@test repr(:($(Expr(:outer, :i)) = 1:3)) == ":(\$(Expr(:outer, :i)) = 1:3)"
 
 @test_repr "[1 2 3; 4 5 6; 7 8 9]'"
 
@@ -742,6 +915,22 @@ end
 @test_repr "X where T = 1"
 @test_repr "Array{<:Real}"
 @test_repr "Array{>:Real}"
+
+# issues #41954 and #49494: parentheses around the operands of `->` and `where`
+for s in ("(b + c) -> q", "(-b) -> q", "(b^c) -> q", "(b && c) -> q", "(a -> b) -> c",
+          "((x, y) where T) -> x", "((x::T) where {T<:Integer}) -> x",
+          "((x, ::Type{T}) where {T}) -> T", "((::Type{T}) where {T}) -> T",
+          "(::T) where T", "(<:T) where S", "(<:T) -> x",
+          "a where (b && c)", "a where (b || c)", "a where (b --> c)", "a where (b => c)",
+          "a where (b where c)")
+    test_repr(s, true)
+end
+@test string(Expr(:->, :(b + c), :q)) == "(b + c)->q"
+@test string(Expr(:->, :((x::T) where T), :x)) == "((x::T) where T)->x"
+@test string(Expr(:->, :(x::T), :(x + 1))) == "x::T->x + 1"
+@test string(Expr(:->, Expr(:(::), :T), :x)) == "::T->x"
+@test string(:(a where (b && c))) == "a where (b && c)"
+@test string(:(a where b <: c <: d)) == "a where b <: c <: d"
 
 @test repr(Base.typename(Array)) == "typename(Array)"
 
@@ -963,6 +1152,9 @@ struct Callable end
 (::Callable)(x::Float64) = 2
 (::Callable)(x::String) = 3
 const h = Callable()
+struct Red end
+Base.show(io::IO, ::Red) = printstyled(io, "Red()", color=:red)
+red(::T) where {T<:Val{Red()}} = 1
 Core.eval(@__MODULE__,
           Expr(:function, Expr(:call, :nofile), Expr(:block, LineNumberNode(1, :none), nothing)))
 Core.eval(@__MODULE__, Expr(:function, Expr(:call, :noline), Expr(:block, nothing)))
@@ -985,6 +1177,16 @@ end
     @test startswith(sprint(Base.show_method_table, methods(MethodShowMod.f), -1, false), "\n [1] f(")
 end
 
+@testset "method show: no colors in HTML" begin
+    for f in (MethodShowMod.f, MethodShowMod.red)
+        ms = methods(f)
+        @test occursin("\e[", repr("text/plain", ms, context = :color => true))
+        for x in (ms, first(ms), collect(ms))
+            @test repr("text/html", x, context = :color => true) == repr("text/html", x)
+        end
+    end
+end
+
 @testset "method show: vectors of methods" begin
     ms = collect(methods(MethodShowMod.f))
     lines = split(repr("text/plain", ms), '\n')
@@ -1005,12 +1207,71 @@ end
           "Core.methodtable is a Core.MethodTable with $(length(Core.methodtable)) methods."
 end
 
+module var"Escape<&>"
+f(x::Type{T}, var"a<b"::Vector{<:T}; var"c&d"=1) where {T<:Number} = 1
+struct S{X} end
+(var"s&"::S{X})() where {X<:Integer} = 1
+S{X}(x) where {X<:Integer} = 1
+a & b = 1
+struct MethodVector{X} <: AbstractVector{Method} end
+Base.size(::MethodVector) = (0,)
+Core.eval(@__MODULE__, Expr(:function, Expr(:call, :location),
+                            Expr(:block, LineNumberNode(1, Symbol("/nonexistent/\"<&>.jl")), nothing)))
+end
+
+@testset "method show: escaping in HTML (#5239)" begin
+    M = var"Escape<&>"
+    name = "$(@__MODULE__).var\"Escape&lt;&amp;&gt;\""
+    html(x) = repr("text/html", x)
+    for (ms, header, signature) in (
+            (methods(M.f), "generic function <b>f</b> from $name",
+             "f(x::<b>Type{T}</b>, var\"a&lt;b\"::<b>Vector{&lt;:T}</b>; <i>var\"c&amp;d\"</i>)<i> where T&lt;:Number</i>"),
+            (methods(M.S{Int}()), "callable object",
+             "(var\"s&amp;\"::<b>$name.S{X}</b>)()<i> where X&lt;:Integer</i>"),
+            (methods(M.S{Int}, (Int,)), "type constructor", "$name.S{X}(x)<i> where X&lt;:Integer</i>"),
+            (methods(M.:&), "generic function <b>&amp;</b> from $name", "&amp;(a, b)"))
+        @test startswith(html(ms), "# 1 method for $header:<ul><li> $signature in $name at ")
+        @test startswith(html(only(ms)), "$signature in $name at ")
+    end
+    @test html(methods(<:)) ==
+          "# 1 method for builtin function <b>&lt;:</b> from Core:<ul><li> &lt;:(...) in Core</li> </ul>"
+    @test html(M.MethodVector{:<}()) == "0-element $name.MethodVector{:&lt;}"
+    @test html(only(methods(M.location))) == "location() in $name at " *
+          "<a href=\"file:///nonexistent/&quot;&lt;&amp;&gt;.jl\" target=\"_blank\">/nonexistent/\"&lt;&amp;&gt;.jl:1</a>"
+end
+
 @testset "method show: url" begin
     for (path, line) in ((:none, 1), (:string, 1), (Symbol(@__FILE__), 0), (Symbol("In[12]"), 1))
         mod = Module()
         Core.eval(mod, Expr(:function, Expr(:call, :k), Expr(:block, LineNumberNode(line, path), nothing)))
         @test Base.url(only(methods(@invokelatest mod.k))) == ""
     end
+end
+
+@testset "method show: url for the parts of Julia outside of base/" begin
+    commit = Base.GIT_VERSION_INFO.commit
+    julia = "https://github.com/JuliaLang/julia/tree/" * (isempty(commit) ? "v$VERSION" : commit)
+    for (m, path) in (which(Symbol, (Symbol,)) => "base/boot.jl",
+                      first(methods(Base.Compiler.typeinf_ext)) => "Compiler/src/typeinfer.jl",
+                      first(methods(Base.Compiler.construct_ssa!)) => "Compiler/src/ssair/slot2ssa.jl",
+                      first(methods(Base.JuliaSyntax.parsestmt)) => "JuliaSyntax/src/julia/parser_api.jl",
+                      first(methods(Base.JuliaLowering.lower)) => "JuliaLowering/src/eval.jl",
+                      which(detect_ambiguities, (Module,)) => "stdlib/Test/src/Test.jl")
+        @test Base.url(m) == "$julia/$path#L$(m.line)"
+        @test occursin("<a href=\"$julia/$path#L$(m.line)\"", repr("text/html", m))
+    end
+    # standard libraries with a repository of their own
+    m = which(det, (Matrix{Float64},))
+    prefix = r"^https://github\.com/KenoAIStaging/LinearAlgebra\.jl/tree/[0-9a-f]{40}/src/"
+    @test occursin(prefix, Base.url(m))
+    @test endswith(Base.url(m), "/$(basename(string(m.file)))#L$(m.line)")
+    for (name, repo, commit) in Base.EXTERNAL_STDLIBS
+        @test isdir(joinpath(Sys.STDLIB, name))
+        @test occursin(r"^https://[^ ]+(?<!\.git)$", repo)
+        @test occursin(r"^[0-9a-f]{40}$", commit)
+    end
+    # code from elsewhere that is evaluated into these modules is not in base/
+    @test allequal(Base.url(only(methods(f))) for f in (() -> 0, @eval(Base, () -> 0), @eval(Core, () -> 0)))
 end
 
 import LibGit2
@@ -1048,6 +1309,27 @@ import LibGit2
     end
 end
 
+@testset "method show: Compiler, JuliaSyntax and JuliaLowering" begin
+    # Their recorded paths lead to the data directory of the build tree (#52656)
+    share = joinpath(abspath(Sys.BINDIR, Base.DATAROOTDIR, "julia"), "")
+    for (f, dir) in ((Base.Compiler.typeinf_type, joinpath("Compiler", "src")),
+                     (Base.Compiler.construct_ssa!, joinpath("Compiler", "src", "ssair")),
+                     (Base.JuliaSyntax.show_diagnostics, joinpath("JuliaSyntax", "src")),
+                     (Base.JuliaLowering.eval_import, joinpath("JuliaLowering", "src")))
+        m = first(methods(f))
+        file = Base.fixup_stdlib_path(string(m.file))
+        @test startswith(file, joinpath(share, dir, ""))
+        @test isfile(file)
+        @test first(functionloc(m)) == file
+        frame = StackTraces.StackFrame(m.name, m.file, Int(m.line))
+        @test occursin(contractuser(file), sprint(Base.show_backtrace, [frame]))
+    end
+    # paths of other code stay as they are
+    for file in ("array.jl", joinpath("..", "julia", "JuliaSyntax", "src", "utils.jl"), "REPL[1]", "")
+        @test Base.fixup_stdlib_path(file) == file
+    end
+end
+
 @testset "method show: functionloc" begin
     m = which(MethodShowMod.g, ())
     @test functionloc(MethodShowMod.g) == functionloc(m) == (@__FILE__, m.line)
@@ -1057,6 +1339,39 @@ end
     @test_throws "object is not callable" functionloc(1)
     @test_throws "function has no definitions" functionloc(Core.eval(Module(), :(function nodefs end)))
     @test_throws "could not determine location" functionloc(MethodShowMod.noline)
+end
+
+@testset "method show: files of Base in another directory" begin
+    # The recorded paths are relative to the directory of Base, not to the current one (#31961)
+    ms = Method[which(+, (Int, Int)), which(Core.eval, (Module, Any)), which(sin, (Float64,)),
+                only(methods(Base.Compiler.ssa_inlining_pass!))]
+    mktempdir() do dir
+        cwd = mkpath(joinpath(dir, "a", "base"))
+        for m in ms
+            isabspath(string(m.file)) && continue
+            file = joinpath(cwd, string(m.file))
+            mkpath(dirname(file))
+            write(file, "not in Base")
+        end
+        cd(cwd) do
+            for m in ms
+                file, _ = functionloc(m)
+                @test isabspath(file) && basename(file) == basename(string(m.file))
+                @test isfile(file) && read(file, String) != "not in Base"
+            end
+            @test isabspath(chopprefix(Base.fileurl("boot.jl", Core), "file://"))
+            infos = Tuple{String,Int}[]
+            show(IOContext(IOBuffer(), :last_shown_line_infos => infos), "text/plain", ms)
+            @test infos == functionloc.(ms)
+            show(IOContext(IOBuffer(), :last_shown_line_infos => infos), "text/plain", methods(Base.inbase))
+            @test infos == functionloc.(methods(Base.inbase))
+
+            # other modules can have a file with such a name
+            mod = Module()
+            include_string(mod, "f() = 1", "boot.jl")
+            @test functionloc(@invokelatest mod.f) == ("boot.jl", 1)
+        end
+    end
 end
 
 # Method location correction (Revise integration)
@@ -1368,6 +1683,18 @@ end"""
 @test repr(Expr(:quote, QuoteNode(Expr(:$, :x)))) == ":(\$(Expr(:quote, :(\$(QuoteNode(:(\$(Expr(:\$, :x)))))))))"
 @test repr(Expr(:quote, Expr(:quote, Expr(:foo)))) == ":(\$(Expr(:quote, :(\$(Expr(:quote, :(\$(Expr(:foo)))))))))"
 
+# LineNumberNode as a value in an expression (#57876)
+for line in (LineNumberNode(1, :file), LineNumberNode(2, Symbol("REPL[1]")), LineNumberNode(3)),
+    ex in (QuoteNode(line), Expr(:quote, line), Expr(:inert, line), Expr(:foo, line, 1))
+
+    for ex in (ex, Expr(:call, :f, ex), QuoteNode(ex), Expr(:quote, ex))
+        @test eval(Meta.parse(repr(ex))) == ex
+    end
+end
+@test repr(QuoteNode(LineNumberNode(1, :file))) == ":(\$(QuoteNode(LineNumberNode(1, :file))))"
+@test repr(Expr(:quote, LineNumberNode(1, :file))) == ":(\$(Expr(:quote, LineNumberNode(1, :file))))"
+@test string(Expr(:call, :f, QuoteNode(LineNumberNode(1, :file)))) == "f(\$(QuoteNode(LineNumberNode(1, :file))))"
+
 # unquoting
 @test_repr "\$y"
 @test_repr "\$\$y"
@@ -1506,6 +1833,17 @@ let x = [], y = [], z = Base.ImmutableDict(x => y)
     @test sum(Returns(1), eachmatch(r"circular reference", dz)) == 4
 end
 
+# issue #37522: a callable struct that contains itself
+struct Callable37522 <: Function
+    x::Any
+end
+let d = Dict{Any, Any}(), v = [], T = "$(curmod_prefix)Callable37522"
+    d[2] = Callable37522(d)
+    @test repr(d[2]) == "$T(Dict{Any, Any}(2 => $T(#= circular reference @-2 =#)))"
+    push!(v, sin ∘ Callable37522(v))
+    @test repr(v[1].inner) == "$T(Any[sin ∘ $T(#= circular reference @-2 =#)])"
+end
+
 # PR 16221
 # Printing of upper and lower bound of a TypeVar
 @test string(TypeVar(:V, Signed, Real)) == "Signed<:V<:Real"
@@ -1610,10 +1948,30 @@ end
 @test repr(:(z for z = 1:5, y = 1:5)) == ":((z for z = 1:5, y = 1:5))"
 @test_repr "(x for i in a, b in c)"
 @test_repr "(x for a in b, c in d for e in f)"
+# several iterators in one `for` that has a filter (issue #19381)
+@test repr(:(x for a in b, c in d if e)) == ":((x for a = b, c = d if e))"
+@test repr(:([x for a in b, c in d if e])) == ":([x for a = b, c = d if e])"
+@test repr(:(T[x for a in b if c for d in e, f in g, h in i if j])) ==
+    ":(T[x for a = b if c for d = e, f = g, h = i if j])"
+@test_repr "(x for a in b, c in d if e for f in g, h in (y for y in i, z in j if k) if l)"
 
 for op in (:(.=), :(.+=), :(.&=))
     @test repr(Meta.parse("x $op y")) == ":(x $op y)"
 end
+
+# the iterator of a generator or loop needs parentheses, unless it binds tighter than a comparison
+@testset "($itr) as an iterator" for itr in (
+        "a = b", "a => b", "a -> b", "a --> b", "a → b", "a || b", "a && b", "a .&& b",
+        "a < b", "a .== b", "a < b <= c", "a in b", "a isa T", "a <: b")
+    for s in ("(x for i in ($itr))", "[x for i in ($itr) if c]", "T[x for i in a, j in ($itr)]",
+              "(x for i in ($itr) for j in ($itr) if c)",
+              "for i in ($itr); x; end", "for i in ($itr), j in ($itr); x; end")
+        test_repr(s, true)
+    end
+end
+@test string(:(x for i in (a || b) if c || d)) == "(x for i = (a || b) if c || d)"
+@test string(:([x for i in a |> f, j in 1:n + 1, k in !b])) == "[x for i = a |> f, j = 1:n + 1, k = !b]"
+@test string(Expr(:let, :(i = (a || b)), Expr(:block))) == "let i = a || b\nend"
 
 # pretty-printing of compact broadcast expressions (#17289)
 @test repr(:(f.(X, Y))) == ":(f.(X, Y))"
@@ -1637,6 +1995,26 @@ test_repr("a.:(begin
 test_repr("a.:(=)")
 test_repr("a.:(:)")
 test_repr("(:).a")
+# `a.$b` has a QuoteNode as its field, `a.:($b)` a :quote (#37651)
+for field in ("\$b", ":(\$b)", "\$(b + c)", "\$(\$b)", ":(\$\$b)", ":(b + \$c)", ":(:(\$b))",
+              ":(b.\$c)", ":(b.:(\$c))", "\$b.\$c", "\$b(1)", "\$b[1]"),
+    str in ("a.$field", ":(a.$field)", "f(a.$field)")
+
+    ex = Meta.parse(str)
+    @test string(ex) == str
+    @test eval(Meta.parse(repr(ex))) == ex
+end
+for x in (Expr(:$, :b), Expr(:$, Expr(:foo)), :(b + c), Expr(:foo), Expr(:quote, Expr(:foo)),
+          QuoteNode(:b), QuoteNode(:(b + c)), QuoteNode(Expr(:$, :b)))
+    for q in (QuoteNode(x), Expr(:quote, x)),
+        ex in (Expr(:., :a, q), Expr(:., :a, Expr(:quote, Expr(:., :b, q))))
+
+        @test eval(Meta.parse(repr(ex))) == ex
+    end
+end
+@test repr(Meta.parse("a.\$b")) == ":(a.\$(:(\$(Expr(:\$, :b)))))"
+@test repr(Meta.parse("a.:(\$b)")) == ":(a.:(\$b))"
+@test repr(Meta.parse("a.:(b + c)")) == ":(a.:(b + c))"
 @test eval(eval(Meta.parse(repr(:`ls x y`)))) == `ls x y`
 @test repr(Expr(:., :a, :b, :c)) == ":(\$(Expr(:., :a, :b, :c)))"
 @test repr(Expr(:., :a, :b)) == ":(\$(Expr(:., :a, :b)))"
@@ -1646,6 +2024,22 @@ test_repr("(:).a")
 @test repr(GlobalRef(Main, :in)) == ":(Main.in)"
 @test repr(GlobalRef(Main, :+)) == ":(Main.:+)"
 @test repr(GlobalRef(Main, :(:))) == ":(Main.:(:))"
+
+# Operators that need parentheses after a `:`
+for op in ("==", "===", "=>", "==₁", "===₁", "=>₁", "==′′", "..")
+    opsym = Symbol(op)
+    @test repr(opsym) == ":($op)"
+    @test eval(Meta.parse(repr(opsym))) === opsym
+    @test_repr "a.:($op)"
+    @test_repr "a.:($op).(x)"
+    @test_repr "f(:($op))"
+    @test repr(GlobalRef(Main, opsym)) == ":(Main.:($op))"
+    @test repr(Expr(:., GlobalRef(Main, opsym), Expr(:tuple, :x))) == ":(Main.:($op).(x))"
+end
+for op in ("!=₁", "<=₁", ".==", ".==₁", "-->₁", "≡")
+    @test repr(Symbol(op)) == ":$op"
+    @test_repr "a.:$op.(x)"
+end
 
 # Test compact printing of homogeneous tuples
 @test repr(NTuple{7,Int64}) == "NTuple{7, Int64}"
@@ -1714,6 +2108,14 @@ end
 RecordingDisplay() = RecordingDisplay(Any[])
 Base.display(d::RecordingDisplay, x::Int) = (push!(d.log, x); :plain)
 Base.display(d::RecordingDisplay, ::MIME"text/foo", x) = (push!(d.log, x); :foo)
+# `display(::AmbiguousDisplay, ::AmbiguouslyDisplayed)` is ambiguous, also with a MIME type.
+abstract type AbstractAmbiguousDisplay <: AbstractDisplay end
+struct AmbiguousDisplay <: AbstractAmbiguousDisplay end
+struct AmbiguouslyDisplayed end
+Base.display(::AmbiguousDisplay, x) = nothing
+Base.display(::AmbiguousDisplay, ::MIME, x) = nothing
+Base.display(::AbstractAmbiguousDisplay, ::AmbiguouslyDisplayed) = nothing
+Base.display(::AbstractAmbiguousDisplay, ::MIME, ::AmbiguouslyDisplayed) = nothing
 # Fails the way a display does when it can't handle a value, so lower displays get a turn.
 struct RejectingDisplay <: AbstractDisplay end
 Base.display(::RejectingDisplay, x) = show(devnull, MIME("image/x-none"), x)
@@ -1721,6 +2123,16 @@ Base.display(::RejectingDisplay, m::MIME, x) = throw(MethodError(display, (m, x)
 struct BrokenDisplay <: AbstractDisplay end
 Base.display(::BrokenDisplay, x) = error("broken display")
 Base.display(::BrokenDisplay, ::MIME, x) = error("broken display")
+# Types whose `show` methods end in a MethodError
+abstract type AbstractAmbiguousShow end
+struct AmbiguousShow <: AbstractAmbiguousShow end
+Base.show(::IO, ::AmbiguousShow) = nothing
+Base.show(::IOBuffer, ::AbstractAmbiguousShow) = nothing
+struct BrokenShow end
+Base.show(io::IO, ::BrokenShow) = (print(io, "partial "); show(io, MIME("image/x-none"), 1))
+struct ForwardingShow end
+Base.show(io::IO, ::ForwardingShow) = print(io, "text")
+Base.show(io::IO, m::MIME"image/x-none", ::ForwardingShow) = show(io, m, 1)
 
 # Which display in the stack handles each way of displaying and redisplaying a value
 @testset "display stack" begin
@@ -1759,6 +2171,20 @@ Base.display(::BrokenDisplay, ::MIME, x) = error("broken display")
             @test_throws MethodError f(MIME("text/bar"), 1)
         end
 
+        # If the call of `display` is ambiguous, lower displays get a turn, and the error says so.
+        pushdisplay(AmbiguousDisplay())
+        let x = AmbiguouslyDisplayed()
+            for f in (display, redisplay)
+                @test_throws ["display(::", "AmbiguousDisplay, ::", "AmbiguouslyDisplayed) is ambiguous"] f(x)
+                for mime in ("text/bar", MIME("text/bar"))
+                    @test_throws ["display(::", "AmbiguousDisplay, ::MIME{Symbol(\"text/bar\")}, ::",
+                                  "AmbiguouslyDisplayed) is ambiguous"] f(mime, x)
+                end
+                @test f("text/foo", x) === f(MIME("text/foo"), x) === :foo
+            end
+        end
+        @test popdisplay() === AmbiguousDisplay()
+
         # A display that can't handle the value passes it down, other errors are not hidden.
         pushdisplay(RejectingDisplay())
         for (f, result) in forms
@@ -1781,6 +2207,32 @@ Base.display(::BrokenDisplay, ::MIME, x) = error("broken display")
         @test_throws KeyError popdisplay(RecordingDisplay())
         @test popdisplay(lower) === lower
         @test Base.Multimedia.displays == [upper]
+
+        # A MethodError from inside `show` is reported as it is, and no other display is tried (#18221).
+        empty!(Base.Multimedia.displays)
+        lower, upper = TextDisplay(IOBuffer()), TextDisplay(IOBuffer())
+        pushdisplay(lower)
+        pushdisplay(upper)
+        for f in (display, redisplay)
+            @test_throws ["show(::IOBuffer, ::", "AmbiguousShow) is ambiguous"] f(AmbiguousShow())
+            @test_throws "no method matching show(::IOBuffer, ::MIME" f(BrokenShow())
+            @test takestring!(upper.io) == "partial "
+            @test isempty(takestring!(lower.io))
+        end
+
+        # A value that can't be shown as the display's MIME type is passed down, also if it has a
+        # method that forwards to one without. The last display's error is the one reported.
+        @test popdisplay() === upper
+        pushdisplay(RejectingDisplay())
+        for f in (display, redisplay)
+            f(1.5)
+            f(ForwardingShow())
+            @test takestring!(lower.io) == "1.5\ntext\n"
+        end
+        popdisplay(lower)
+        for f in (display, redisplay)
+            @test_throws "no method matching show(" f(1.5)
+        end
     finally
         empty!(Base.Multimedia.displays)
         append!(Base.Multimedia.displays, saved)
@@ -1838,10 +2290,14 @@ end
 
 # static_show
 
-function static_shown(x)
+function static_shown(x; func_sig::Bool=false)
     p = Pipe()
     Base.link_pipe!(p, reader_supports_async=true, writer_supports_async=true)
-    ccall(:jl_static_show, Csize_t, (Ptr{Cvoid}, Any), p.in, x)
+    if func_sig
+        ccall(:jl_static_show_func_sig, Csize_t, (Ptr{Cvoid}, Any), p.in, x)
+    else
+        ccall(:jl_static_show, Csize_t, (Ptr{Cvoid}, Any), p.in, x)
+    end
     @async close(p.in)
     return read(p.out, String)
 end
@@ -1914,6 +2370,29 @@ struct var"%X%" end  # Invalid name without '#'
 # output format, just ensure that it prints at least the parts we expect:
 @test occursin(".var\"#X#\"", static_shown(var"#X#"))  # Leading `.` tests it printed a module name.
 @test occursin(r"Set{var\"[^\"]+\"} where var\"[^\"]+\"", static_shown(Set{<:Any}))
+
+# `_` can't be used as a value, so a type variable with this name is shown with a number
+@testset "static_show() of a type variable named $name" for name in ("_", "__")
+    a, b, c = TypeVar(Symbol(name)), TypeVar(Symbol(name)), TypeVar(Symbol(name), Integer)
+    d = TypeVar(Symbol(name), Ref{a})
+    @testset for (ty, str) in (
+            UnionAll(a, Pair{a, a}) => "Pair{_1, _1} where _1",
+            UnionAll(c, Ref{c}) => "Ref{_1} where _1<:Integer",
+            UnionAll(a, UnionAll(b, Pair{b, a})) => "Pair{_2, _1} where _2 where _1",
+            UnionAll(a, UnionAll(d, Pair{a, d})) => "Pair{_1, _2} where _2<:Ref{_1} where _1",
+            # side by side, and the same variable twice
+            UnionAll(a, Pair{UnionAll(b, Pair{a, b}), UnionAll(c, Pair{a, c})}) =>
+                "Pair{Pair{_1, _2} where _2, Pair{_1, _2} where _2<:Integer} where _1",
+            UnionAll(a, Pair{a, UnionAll(a, Pair{a, a})}) =>
+                "Pair{_1, Pair{_1, _1} where _1} where _1",
+        )
+        str = replace(str, "_" => name)
+        @test static_shown(ty) == str
+        @test ty == eval(Meta.parse(str))
+    end
+    @test static_shown(UnionAll(a, UnionAll(d, Tuple{typeof(sin), a, d})); func_sig=true) ==
+        replace("sin(_1, _2) where {_1, _2<:Ref{_1}}", "_" => name)
+end
 
 # Test that static_shown is returning valid, correct julia expressions
 @testset "static_show() prints valid julia" begin
@@ -1988,6 +2467,45 @@ struct var"%X%" end  # Invalid name without '#'
     end
 end
 
+# Nested type variables with the same name must not be mixed up (#58588)
+@testset "static_show() of type variables with the same name" begin
+    A, B, T1 = TypeVar(:T), TypeVar(:T), TypeVar(:T1)
+    ref(var::TypeVar, body) = Ref{UnionAll(var, body)}
+    @testset for (ty, str) in (
+            UnionAll(A, ref(B, Pair{B, Ref{A}})) => "Ref{Pair{T1, Ref{T}} where T1} where T",
+            # the name with a number can be in use, too
+            UnionAll(T1, ref(A, ref(B, Pair{Pair{T1, A}, B}))) =>
+                "Ref{Ref{Pair{Pair{T1, T}, T2} where T2} where T} where T1",
+            UnionAll(A, ref(B, ref(T1, Pair{Pair{A, B}, T1}))) =>
+                "Ref{Ref{Pair{Pair{T, T1}, T11} where T11} where T1} where T",
+            let D = TypeVar(Symbol("#s")), E = TypeVar(Symbol("#s"))
+                UnionAll(D, ref(E, Pair{D, E}))
+            end => "Ref{Pair{var\"#s\", var\"#s1\"} where var\"#s1\"} where var\"#s\"",
+            # in the bounds of another variable
+            let D = TypeVar(:T, Ref{A}, Any)
+                UnionAll(A, ref(D, Pair{A, D}))
+            end => "Ref{Pair{T, T1} where Ref{T}<:T1<:Any} where T",
+            let D = TypeVar(:D, ref(B, Pair{A, B}))
+                UnionAll(A, ref(D, Ref{D}))
+            end => "Ref{Ref{D} where D<:Ref{Pair{T, T1} where T1}} where T",
+            # no renaming if the outer variable is not used inside
+            UnionAll(A, Pair{A, UnionAll(B, Ref{B})}) => "Pair{T, Ref{T} where T} where T",
+            # the same variable twice
+            let D = TypeVar(:T, Integer)
+                UnionAll(D, Pair{D, UnionAll(D, Ref{D})})
+            end => "Pair{T, Ref{T} where T<:Integer} where T<:Integer",
+        )
+        @test static_shown(ty) == str
+        @test ty == eval(Meta.parse(str))
+    end
+
+    f58588(::(Ref{Pair{T, Z} where T} where Z){Ref{T}}) where {T} = nothing
+    @test endswith(static_shown(only(methods(f58588))), "(Ref{Pair{T1, Ref{T}} where T1}) where {T}")
+    let D = TypeVar(:T, Ref{A}), sig = UnionAll(A, UnionAll(D, Tuple{typeof(sin), A, D}))
+        @test static_shown(sig; func_sig=true) == "sin(T, T1) where {T, T1<:Ref{T}}"
+    end
+end
+
 # Test that static show prints something reasonable for `<:Function` types
 @test static_shown(:) == "Base.Colon()"
 
@@ -2007,6 +2525,46 @@ let
     @test occursin("CodeInstance", ci_s)
     @test occursin("f_test_static_show_mi_ci", mi_s)
     @test occursin("f_test_static_show_mi_ci", ci_s)
+end
+
+# Test that static show prints only the name of the function in a method signature if that is
+# the name of a global function, and its type otherwise (#52811)
+static_show_global(x) = 1
+static_show_closure() = (inner(x) = 1)
+struct StaticShowCallable end
+(::StaticShowCallable)(x) = 1
+StaticShowCallable(x) = StaticShowCallable()
+struct StaticShowParametric{T} end
+(::StaticShowParametric{T})(x::T) where {T} = 1
+(::StaticShowParametric)(x, y) = 1
+StaticShowParametric{T}(x::T) where {T} = StaticShowParametric{T}()
+abstract type StaticShowFunction <: Function end
+struct StaticShowFunction1 <: StaticShowFunction end
+struct StaticShowFunction2 <: StaticShowFunction end
+(::StaticShowFunction)(x) = 1
+(::Union{StaticShowFunction1,StaticShowFunction2})(x, y) = 1
+(::Type{T})(x) where {T<:StaticShowFunction} = T()
+let anon = () -> nothing, inner = static_show_closure()
+    C, P, P1, F, F12 = map(static_shown, (StaticShowCallable, StaticShowParametric, StaticShowParametric{Int},
+        StaticShowFunction, Union{StaticShowFunction1,StaticShowFunction2}))
+    PT = static_shown(Base.unwrap_unionall(StaticShowParametric))
+    for (f, types, sig) in (
+            (static_show_global, (Int,), "static_show_global(Any)"),
+            (anon, (), "(::$(static_shown(typeof(anon))))()"),
+            (inner, (Int,), "(::$(static_shown(typeof(inner))))(Any)"),
+            (StaticShowCallable(), (Int,), "(::$C)(Any)"),
+            (StaticShowCallable, (Int,), "(::Type{$C})(Any)"),
+            (StaticShowParametric{Int}(), (Int,), "(::$PT)(T) where {T}"),
+            (StaticShowParametric{Int}(), (Int, Int), "(::$P)(Any, Any)"),
+            (StaticShowParametric{Int}, (Int,), "(::Type{$PT})(T) where {T}"),
+            (StaticShowFunction1(), (Int,), "(::$F)(Any)"),
+            (StaticShowFunction1(), (Int, Int), "(::$F12)(Any, Any)"),
+            (StaticShowFunction1, (Int,), "(::Type{T})(Any) where {T<:$F}"),
+        )
+        @test static_shown(which(f, types)) == sig
+    end
+    mi = Base.method_instance(StaticShowParametric{Int}(), (Int,))
+    @test static_shown(mi) == "MethodInstance (::$P1)($Int) from (::$PT)(T) where {T}"
 end
 
 # Test @show
@@ -2037,6 +2595,36 @@ end
     @test sprint(show, Val(Float64))  == "Val{Float64}()"  # Val of a type
     @test sprint(show, Val(:Float64)) == "Val{:Float64}()" # Val of a symbol
     @test sprint(show, Val(true))     == "Val{true}()"     # Val of a value
+end
+
+# Two types that differ only in the type of an integer parameter must not look the same (#57189)
+@testset "printing of integers in type parameters" begin
+    @testset for I in (Int8, Int16, Int32, Int64, Int128)
+        seven = I === Int ? "7" : "$I(7)"
+        @testset for (T, str) in (
+                Val{I(7)}                       => "Val{$seven}",
+                Val{(I(7),)}                    => "Val{($seven,)}",
+                Val{((I(7), :a), 0x07)}         => "Val{(($seven, :a), 0x07)}",
+                Val{(a = I(7),)}                => "Val{(a = $seven,)}",
+                Val{(a = (I(7),), var"b c" = 1.5)} => "Val{(a = ($seven,), var\"b c\" = 1.5)}",
+                Tuple{I(7), I(7)}               => "Tuple{$seven, $seven}",
+                Tuple{Int, Vararg{I(7)}}        => "Tuple{$Int, Vararg{$seven}}",
+                NamedTuple{(:a,), Tuple{I(7)}}  => "@NamedTuple{a::$seven}",
+                Type{I(7)}                      => "Type{$seven}",
+                Array{Int8, I(7)}               => "Array{Int8, $seven}",
+                AbstractArray{<:Any, I(7)}      => "AbstractArray{<:Any, $seven}",
+                Vector{Val{I(7)}}               => "Vector{Val{$seven}}")
+            @test eval(Meta.parse(str)) === T
+            @test repr(T) == str
+        end
+        for x in (typemin(I), typemax(I))
+            @test eval(Meta.parse(repr(Val{x}))) === Val{x}
+        end
+    end
+    @test repr(Val{()}) == "Val{()}"
+    @test repr(Val{(;)}) == "Val{NamedTuple()}"
+    # outside of types, integers are still shown without their type
+    @test repr((Int16(7), (a = Int16(7),))) == "(7, (a = 7,))"
 end
 
 @testset "printing of Pair's" begin
@@ -2089,6 +2677,16 @@ end
     # left-alignment when not using the "=>" symbol
     @test replstr(Any[Pair{Integer,Int64}(1, 2), Pair{Integer,Int64}(33, 4)]) ==
         "2-element Vector{Any}:\n Pair{Integer, Int64}(1, 2)\n Pair{Integer, Int64}(33, 4)"
+    # no alignment for a first field that takes several lines (#50396)
+    @test replstr([Expr(:block, :a) => 1, Expr(:block, :a, :b) => 2]) ==
+        "2-element Vector{Pair{Expr, $Int}}:\n quote\n    a\nend => 1\n quote\n    a\n    b\nend => 2"
+    @test replstr(Any[Expr(:block, :a, :b) => 1, 2 => 3, 44 => 5]) ==
+        "3-element Vector{Any}:\n     quote\n    a\n    b\nend => 1\n  2 => 3\n 44 => 5"
+    @test replstr(Any[1 => Expr(:block, :a), 22 => 3]) ==
+        "2-element Vector{Any}:\n  1 => quote\n    a\nend\n 22 => 3"
+    # strings are not elided in a pair
+    @test replstr(["a"^200 => 1, "b" => 2]) ==
+        "2-element Vector{Pair{String, $Int}}:\n \"$("a"^200)\" => 1\n $(" "^199)\"b\" => 2"
 end
 
 @testset "alignment for complex arrays" begin # (#34763)
@@ -2204,6 +2802,11 @@ end
 module UnexportedOperators
 function + end
 function == end
+function ==₁ end
+(..)(a, b) = nothing
+struct ⊕ end
+struct ⊞{T} end
+struct ==₂ end
 end
 
 @testset "Parseable printing of types" begin
@@ -2211,6 +2814,15 @@ end
     @test repr(typeof(Base.show_default)) == "typeof(Base.show_default)"
     @test repr(typeof(UnexportedOperators.:+)) == "typeof($(curmod_prefix)UnexportedOperators.:+)"
     @test repr(typeof(UnexportedOperators.:(==))) == "typeof($(curmod_prefix)UnexportedOperators.:(==))"
+    @test repr(typeof(UnexportedOperators.:(==₁))) == "typeof($(curmod_prefix)UnexportedOperators.:(==₁))"
+    @test repr(UnexportedOperators.:⊕) == "$(curmod_prefix)UnexportedOperators.:⊕"
+    @test repr(UnexportedOperators.:⊞{Bool}()) == "$(curmod_prefix)UnexportedOperators.:⊞{Bool}()"
+    let T = UnexportedOperators.:(==₂)
+        # after `T` is replaced, it prints as `@world(UnexportedOperators.:(==₂), 1:2)`
+        @eval UnexportedOperators struct ==₂; x::Int; end
+        @test startswith(repr(T), "@world($(curmod_prefix)UnexportedOperators.:(==₂), ")
+        @test eval(Meta.parse(repr(T))) === T
+    end
     anonfn = x->2x
     modname = string(@__MODULE__)
     anonfn_type_repr = "$modname.var\"$(typeof(anonfn).name.name)\""
@@ -2221,6 +2833,33 @@ end
     clo = mkclosure(10)
     @test repr("text/plain", clo) == "$(typeof(clo).name.singletonname) (generic function with 1 method)"
     @test repr(UnionAll) == "UnionAll"
+end
+
+@testset "Parseable printing of operator functions" begin
+    # from a module where they are not visible
+    for (f, str) in (UnexportedOperators.:+     => ":+",
+                     UnexportedOperators.:(==)  => ":(==)",
+                     UnexportedOperators.:(==₁) => ":(==₁)",
+                     UnexportedOperators.:(..)  => ":(..)")
+        str = "$(curmod_prefix)UnexportedOperators.$str"
+        @test repr(f) == str
+        @test repr(f => 1) == "($str) => 1"
+        @test eval(Meta.parse(str)) === f
+        @test isequal(eval(Meta.parse(repr(Any[1 f 2]))), Any[1 f 2])
+    end
+
+    # `in` and `isa` are infix operators, too
+    for (x, str) in ((in => 1)   => "(in) => 1",
+                     (isa => in) => "(isa) => (in)",
+                     (in ∘ sin)  => "(in) ∘ sin",
+                     (sin ∘ isa) => "sin ∘ (isa)",
+                     (!in)       => "!(in)")
+        @test repr(x) == str
+        @test eval(Meta.parse(str)) === x
+        @test repr(Any[2 x]) == "Any[2 $str]"
+        @test isequal(eval(Meta.parse("Any[2 $str]")), Any[2 x])
+    end
+    @test repr(in) == "in"
 end
 
 let x = TypeVar(:_), y = TypeVar(:_)
@@ -2238,6 +2877,14 @@ let x, y, x
     @test repr(UnionAll(z, UnionAll(x, UnionAll(y, Tuple{z,y,x})))) == "Tuple{a, a2, a1} where {a, a1, a2}"
 end
 
+# a name is not repeated in a `where` clause, even if the outer variable occurs only in a bound (#50246)
+let x = TypeVar(:a), y = TypeVar(:b, Ref{x}), z = TypeVar(:a), w = TypeVar(:b, Ref{z})
+    T = UnionAll(x, UnionAll(y, UnionAll(z, UnionAll(w, Tuple{y,w}))))
+    @test repr(T) == "Tuple{b, b1} where {a, b<:Ref{a}, a1, b1<:Ref{a1}}"
+    @test sprint((io, T) -> Base.show_tuple_as_call(io, :f, T; hasfirst=false), T) ==
+        "(::b, ::b1) where {a, b<:Ref{a}, a1, b1<:Ref{a1}}"
+end
+
 let x = TypeVar(:_, Number), y = TypeVar(:_, Number)
     @test repr(UnionAll(x, UnionAll(y, Pair{x,y}))) == "Pair{_1, _2} where {_1<:Number, _2<:Number}"
     @test repr(UnionAll(y, UnionAll(x, Pair{x,y}))) == "Pair{_2, _1} where {_1<:Number, _2<:Number}"
@@ -2247,6 +2894,42 @@ end
 
 
 is_juliarepr(x) = eval(Meta.parse(repr(x))) == x
+
+# The variable of a `where` is renamed if another one with the same name is used inside of it
+@testset "typevars with clashing names" begin
+    T, T′, T1 = TypeVar(:T), TypeVar(:T), TypeVar(:T1)
+    T″, S = TypeVar(:T, Ref{T}), TypeVar(:S, Ref{T′})
+    for (ty, str) in Pair{Any,String}[
+            UnionAll(T′, Ref{Pair{T,T′}}) => "Ref{Pair{T, T1}} where T1",
+            UnionAll(T′, Ref{Tuple{T,T1,T′}}) => "Ref{Tuple{T, T1, T2}} where T2",
+            # type aliases
+            UnionAll(T′, Vector{Pair{T,T′}}) => "Vector{Pair{T, T1}} where T1",
+            UnionAll(T′, Vector{Tuple{T,T1,T′}}) => "Vector{Tuple{T, T1, T2}} where T2",
+            UnionAll(T′, UnionAll(S, Vector{Tuple{T,S}})) =>
+                "Vector{Tuple{T, S}} where {T1, S<:Ref{T1}}",
+            UnionAll(T″, Vector{Tuple{T″,T″}}) => "Vector{Tuple{T1, T1}} where T1<:Ref{T}",
+            Union{Nothing, UnionAll(T′, Vector{Pair{T,T′}})} =>
+                "Union{Nothing, Vector{Pair{T, T1}} where T1}",
+            Union{Nothing, UnionAll(T′, StridedVector{Pair{T,T′}})} =>
+                "Union{Nothing, StridedVector{Pair{T, T1}} where T1}",
+        ]
+        @test repr(ty) == str
+        # the other variable can also belong to an outer `where`
+        @test repr(UnionAll(T1, UnionAll(T, Pair{Pair{T,T1},ty}))) ==
+            "Pair{Pair{T, T1}, $str} where {T1, T}"
+        @test is_juliarepr(UnionAll(T1, UnionAll(T, ty)))
+    end
+    @test repr(UnionAll(T, UnionAll(T′, Vector{Pair{T,T′}}))) ==
+        "Vector{Pair{T, T1}} where {T, T1}"
+    @test repr(UnionAll(T, Union{Vector{Int}, Vector{T}})) == "Union{Vector{$Int}, Vector{T}} where T"
+    let x = TypeVar(:_)
+        @test repr(UnionAll(x, Vector{Pair{x,x}})) == "Vector{Pair{_1, _1}} where _1"
+    end
+    PairVector{S} = Vector{Pair{S,T}} where {T}
+    f(x::PairVector{T}, y::T) where {T} = 1
+    @test occursin("(x::Vector{Pair{T, T1}} where T1, y::T) where T", repr(only(methods(f))))
+end
+
 @testset "unionall types" begin
     X = TypeVar(gensym())
     Y = TypeVar(gensym(), Ref, Ref)
@@ -2290,6 +2973,21 @@ is_juliarepr(x) = eval(Meta.parse(repr(x))) == x
     @test endswith(repr(TestTVUpper{<:Real}), "TestTVUpper{<:Real}")
     @test endswith(repr(TestTVUpper), "TestTVUpper")
     @test endswith(repr(TestTVUpper{<:Signed}), "TestTVUpper{<:Signed}")
+
+    # also for `Type`, whether or not the bound is from Base
+    tname = repr(TestTVUpper)
+    @test repr(Type{<:Number}) == "Type{<:Number}"
+    @test repr(Type{<:TestTVUpper}) == "Type{<:$tname}"
+    @test repr(Type{>:TestTVUpper}) == "Type{>:$tname}"
+    @test repr(Type{<:TestTVUpper{<:Signed}}) == "Type{<:$tname{<:Signed}}"
+    @test repr(Type{<:TestTVUpper{T}} where T<:Signed) == "Type{<:$tname{T}} where T<:Signed"
+    @test repr(Type{T} where T<:TestTVUpper) == "Type{T} where T<:$tname"
+    @test repr(Pair{Type{T}, T} where T<:TestTVUpper) == "Pair{Type{T}, T} where T<:$tname"
+    @test repr(Vector{Type{<:TestTVUpper}}) == "Vector{Type{<:$tname}}"
+    @test is_juliarepr(Type{<:TestTVUpper})
+    @test repr("text/plain", Type{<:Number}) == "Type{<:Number} (alias for TypeEq{<:Number})"
+    # `TypeEq` alone would be the kind
+    @test repr("text/plain", Type) == "Type (alias for TypeEq{T} where T)"
 
     # exception for tuples
     @test is_juliarepr(Tuple)
@@ -2371,6 +3069,14 @@ end
     @test String(take!(b)) == "TypeA"
 end
 
+# `U` is only used for printing if it is exported
+module MWhereEltype
+export A, B, U
+struct A{S} end
+struct B{S, T} end
+const U{S, T} = Union{B{S, T}, A{T}}
+end
+
 @testset "typeinfo" begin
     @test replstr([[Int16(1)]]) == "1-element Vector{Vector{Int16}}:\n [1]"
     @test showstr([[Int16(1)]]) == "Vector{Int16}[[1]]"
@@ -2394,8 +3100,8 @@ end
 
     # issue #27680
     @test showstr(Set([(1.0, 1.0), (2.0, 2.0), (3.0, 3.0)])) == (sizeof(Int) == 8 ?
-              "Set([(2.0, 2.0), (1.0, 1.0), (3.0, 3.0)])" :
-              "Set([(2.0, 2.0), (1.0, 1.0), (3.0, 3.0)])")
+              "Set([(1.0, 1.0), (3.0, 3.0), (2.0, 2.0)])" :
+              "Set([(1.0, 1.0), (2.0, 2.0), (3.0, 3.0)])")
 
     # issue #27747
     let t = (x = Integer[1, 2],)
@@ -2422,6 +3128,19 @@ end
     @test showstr(Dict(true=>false)) == "Dict{Bool, Bool}(1 => 0)"
     @test showstr(Dict((1 => 2) => (3 => 4))) == "Dict((1 => 2) => (3 => 4))"
 
+    # issue #54126, the summary of `pairs(::NamedTuple)` does not show the value type
+    let kw = pairs((a = true, b = false))
+        str = "pairs(::NamedTuple) with 2 entries:\n  :a => true\n  :b => false"
+        @test replstr(kw) == str
+        @test sprint(show, MIME("text/plain"), kw) == str
+    end
+    @test replstr(pairs((; x = Float32[1, 2]))) ==
+        "pairs(::NamedTuple) with 1 entry:\n  :x => Float32[1.0, 2.0]"
+    # these summaries do show it
+    @test replstr(pairs((true, false))) ==
+        "pairs(::Tuple{Bool, Bool}) with 2 entries:\n  1 => 1\n  2 => 0"
+    @test replstr(Dict(:a => true)) == "Dict{Symbol, Bool} with 1 entry:\n  :a => 1"
+
     # issue #27979 (displaying arrays of pairs containing arrays as first member)
     @test replstr([[1.0]=>1.0]) == "1-element Vector{Pair{Vector{Float64}, Float64}}:\n [1.0] => 1.0"
 
@@ -2442,9 +3161,43 @@ end
     @test replstr((; var"a"=1, b=2)) == "(a = 1, b = 2)"
     @test replstr((; a=1, b=2)) == "(a = 1, b = 2)"
 
+    # issue #60428, NamedTuple with operators as field names
+    @testset "operator $name" for name in (:+, :(==), :&, :$, :(:), :.., Symbol(".+"))
+        nt = NamedTuple{(name, :in, :end)}((1, 2, 3))
+        @test showstr(nt) == """(var"$name" = 1, in = 2, var"end" = 3)"""
+        @test eval(Meta.parse(repr(nt))) === nt
+        @test eval(Meta.parse(repr(typeof(nt)))) === typeof(nt)
+    end
+
     # issue 48828, typeinfo missing for arrays with >2 dimensions
     @test showstr(Float16[1.0 3.0; 2.0 4.0;;; 5.0 7.0; 6.0 8.0]) ==
                  "Float16[1.0 3.0; 2.0 4.0;;; 5.0 7.0; 6.0 8.0]"
+
+    # issue #43616, an eltype that is printed with `where` needs parentheses
+    @testset "eltype with `where`" begin
+        M = MWhereEltype
+        T = M.A{S} where S<:Integer
+        a, b = M.A{Int8}(), M.A{Int16}()
+        for (x, str) in Any[
+                (T[], "(A{S} where S<:Integer)[]"),
+                (T[a, b], "(A{S} where S<:Integer)[A{Int8}(), A{Int16}()]"),
+                (T[a b; b a], "(A{S} where S<:Integer)[A{Int8}() A{Int16}(); A{Int16}() A{Int8}()]"),
+                (T[a;;; b], "(A{S} where S<:Integer)[A{Int8}();;; A{Int16}()]"),
+                (Set(T[a]), "Set((A{S} where S<:Integer)[A{Int8}()])"),
+                (Any[T[a]], "Any[(A{S} where S<:Integer)[A{Int8}()]]"),
+                ([(a=1, b=2), (a=3, c=4)],
+                    "(NamedTuple{names, Tuple{$Int, $Int}} where names)[(a = 1, b = 2), (a = 3, c = 4)]"),
+                # a `Union` that is printed as an alias
+                (Union{M.B{S, Int} where S, M.A{Int}}[], "(U{S, $Int} where S)[]"),
+                # no parentheses without `where`, or if it is inside of braces
+                (M.B{Int}[M.B{Int, Int}()], "B{$Int}[B{$Int, $Int}()]"),
+                (Vector{T}[[a]], "Vector{A{S} where S<:Integer}[[A{Int8}()]]"),
+                (Union{Nothing, T}[a], "Union{Nothing, A{S} where S<:Integer}[A{Int8}()]")]
+            @test repr(x; context=:module=>M) == str
+            y = Core.eval(M, Meta.parse(str))
+            @test typeof(y) == typeof(x) && y == x
+        end
+    end
 end
 
 @testset "#14684: `display` should print associative types in full" begin
@@ -2524,6 +3277,8 @@ end
     @test repr("image/png", UInt8[2,3,4,7]) == UInt8[2,3,4,7]
     @test repr("text/plain", 3.141592653589793) == "3.141592653589793"
     @test repr("text/plain", 3.141592653589793, context=:compact=>true) == "3.14159"
+    @test repr("text/plain", (3.141592653589793, 0x0f), context=(:compact=>true, :hexunsigned=>false)) ==
+        "(3.14159, UInt8(15))"
     @test repr("text/plain", context=:compact=>true) == "\"text/plain\""
     @test repr(MIME("text/plain"), context=:compact=>true) == "MIME type text/plain"
 end
@@ -2578,6 +3333,26 @@ h_line() = f_line()
 @test sprint(Base.show_unquoted, Core.Compiler.Argument(23)) == "_23"
 @test sprint(Base.show_unquoted, Core.Compiler.Argument(-2)) == "_-2"
 
+# A quoted IR node is a value, so what is printed for it has to give the same node
+for x in (GlobalRef(Base, :sin), GlobalRef(Main, :+), GlobalRef(Base.Threads, :(==)),
+          GlobalRef(Core, Symbol("@doc")), GlobalRef(Main, Symbol("a b")),
+          Core.SSAValue(1), Core.SlotNumber(2), Core.GotoNode(3), Core.GotoIfNot(Core.SSAValue(1), 3),
+          Core.ReturnNode(), Core.ReturnNode(GlobalRef(Base, :sin)), Core.UpsilonNode(:a))
+    for quoted in (QuoteNode(x), Expr(:quote, x), Expr(:inert, x)),
+        ex in (quoted, Expr(:call, :f, quoted), QuoteNode(quoted), Expr(:quote, quoted))
+
+        @test eval(Meta.parse(repr(ex))) == ex
+    end
+end
+@test repr(QuoteNode(GlobalRef(Base, :sin))) == ":(\$(QuoteNode(GlobalRef(Base, :sin))))"
+@test repr(Expr(:quote, GlobalRef(Base, :sin))) == ":(\$(Expr(:quote, GlobalRef(Base, :sin))))"
+@test string(QuoteNode(GlobalRef(Base, :sin))) == "\$(QuoteNode(GlobalRef(Base, :sin)))"
+@test sprint(show, QuoteNode(Core.SlotNumber(2)); context=:SOURCE_SLOTNAMES=>["#self#", "x"]) ==
+    ":(\$(QuoteNode($(Core.SlotNumber)(2))))"
+@test eval(eval(Meta.parse(repr(@macroexpand @invokelatest sin(0.0))))) === 0.0
+# but as an operand it is code
+@test repr(Expr(:foo, GlobalRef(Base, :sin), Core.SSAValue(1), Core.SlotNumber(2))) ==
+    ":(\$(Expr(:foo, :(Base.sin), :(%1), :(_2))))"
 
 eval(Meta.parse("""function my_fun28173(x)
     y = if x == 1
@@ -2651,6 +3426,33 @@ let src = code_typed(gcd, (Int, Int), debuginfo=:source)[1][1]
     lines = split(sprint(show, ir), '\n')
     @test all(isspace, pop!(lines))
     @test pop!(lines) == "   !!! ──       unreachable::#UNDEF"
+end
+
+# Calls are labeled as `dynamic`, `builtin` or `intrinsic` only in optimized code (#59687)
+module IRShowLabels
+    any_global::Any = sin
+    call_const(x) = sin(x)
+    call_arg(f, x) = f(x)
+    call_sparam(::Val{T}) where {T} = T(1)
+    call_global() = any_global(1.0) # looks the same before and after optimization
+end
+@testset "call labels in CodeInfo" begin
+    has_labels(src; kwargs...) = occursin(r"\b(dynamic|builtin|intrinsic) ", sprint(io -> show(io, src; kwargs...)))
+    @test !has_labels(Meta.lower(Main, :(sin(1.0))).args[1])
+    for (f, types) in ((IRShowLabels.call_const, (Any,)), (IRShowLabels.call_arg, (Any, Any)),
+                       (IRShowLabels.call_sparam, (Val,)), (IRShowLabels.call_global, ()))
+        @test !has_labels(only(code_lowered(f, types)))
+        for debuginfo in (:source, :none)
+            unopt = only(code_typed(f, types; optimize=false, debuginfo))[1]
+            @test !has_labels(unopt)
+            @test !has_labels(unopt; debuginfo=:none)
+            @test !contains(sprint(IRShow.show_ir, unopt), "dynamic ")
+            opt = only(code_typed(f, types; optimize=true, debuginfo))[1]
+            @test has_labels(opt)
+            @test has_labels(opt; debuginfo=:none)
+            @test contains(sprint(IRShow.show_ir, opt), "dynamic ")
+        end
+    end
 end
 
 @testset "printing and interpolating nothing" begin
@@ -2970,12 +3772,53 @@ let T = TypeVar(:T, Union{}, Integer), S = TypeVar(:S, Union{}, T)
         "$(curmod_prefix)MBoundedAlias2.U{T, S} where {T<:Integer, S<:T}"
 end
 
+# An alias isn't used if the type leaves a parameter open (`T` of `TupleA`), or if it can't be
+# applied to the parameters (`NestedA{Union{}, 0}`)
+module MUnusedAliasParam
+export A, TupleA, NestedA
+struct A{S, D} end
+const TupleA{T, N, D} = A{NTuple{N, T}, D}
+const NestedA{T, N} = A{NTuple{N, Tuple{T}}, Vector{T}}
+end
+let T = MUnusedAliasParam.A{Tuple{}, Vector{Union{}}},
+    str = "$(curmod_prefix)MUnusedAliasParam.A{Tuple{}, Vector{Union{}}}"
+    @test string(T) == str
+    @test string(Union{Nothing, T}) == "Union{Nothing, $str}"
+end
+
 for T in (Union{Int, Vector{Vector{C}} where C}, Union{Int, Vector{Vector{C}} where C<:Real},
           Union{Nothing, Matrix{Int}, Vector{Vector{C}} where C},
           Union{Nothing, Vector{Vector{C}} where C<:D} where D)
     @test eval(Meta.parse(repr(T))) == T
 end
 @test string(Union{Int64, Vector{Vector{C}} where C}) == "Union{Int64, Vector{Vector{C}} where C}"
+
+# Looking for an alias must not take exponential time to match the typevars of two types
+@testset "aliases with a typevar in several unions" begin
+    E{T} = NTuple{2,NTuple{2,Union{Nothing,T}}}
+    str = "Tuple{Tuple{Union{Nothing, T}, Union{Nothing, T}}, Tuple{Union{Nothing, T}, Union{Nothing, T}}}"
+    for (name, A) in ("Vector" => Vector, "AbstractMatrix" => AbstractMatrix,
+                      "VecOrMat" => VecOrMat, "StridedVector" => StridedVector)
+        @test string(A{E{T}} where T) == "$name{$str} where T"
+        @test startswith(repr("text/plain", A{E{T}} where T), "$name{$str} where T (alias for ")
+        x = Union{Nothing, A{E{T}}} where T
+        @test string(x) == repr("text/plain", x) == "Union{Nothing, $name{$str}} where T"
+        # only creating this type takes too long for `VecOrMat` in a build with assertions
+        A === VecOrMat && continue
+        @test string(Union{Nothing, A{E{T}} where T}) == "Union{Nothing, $name{$str} where T}"
+    end
+    @test string(Vector{Tuple{Vararg{Tuple{Vararg{Union{Nothing,T}}}}}} where T) ==
+        "Vector{Tuple{Vararg{Tuple{Vararg{Union{Nothing, T}}}}}} where T"
+    f(::Vector{E{T}} where T) = 1
+    @test occursin("(::Vector{$str} where T)", repr(only(methods(f))))
+end
+let T = TypeVar(:T), V = TypeVar(:V, Core.TypeApp(Ref, Int))
+    # `T` is free in one member of the union, and has a `where` in the other
+    @test string(UnionAll(T, Union{Matrix{T}, UnionAll(T, Vector{T})})) == "Union{Matrix{T}, Vector} where T"
+    # the bound of a typevar is a deferred type application
+    @test startswith(string(Vector{V}), "Vector{V}")
+    @test startswith(string(Union{Nothing, Set{V}, Vector{Int}}), "Union{Nothing, Set{V<:")
+end
 
 @test sprint(show, :(./)) == ":((./))"
 @test sprint(show, :((.|).(.&, b))) == ":((.|).((.&), b))"
@@ -2987,6 +3830,26 @@ for s in (Symbol("'"), Symbol("'⁻¹"))
     @test !Base.isunaryoperator(s)
     @test !Base.isbinaryoperator(s)
     @test Base.ispostfixoperator(s)
+end
+
+# A quoted operator must not lex together with what is shown after it (#42508)
+@test repr(:(:(.)')) == ":((:.)')"
+@test repr(:((:.).x)) == ":((:.).x)"
+@test repr(:((:.)...)) == ":((:.)...)"
+@test repr(:((:<)::T)) == ":(:< :: T)"
+@test repr(:((:<):1)) == ":(:< : 1)"
+@test repr(:(1 + :< : 2 : 3)) == ":(1 + :< : 2 : 3)"
+@test string(Expr(:(::), GlobalRef(Base, :<), :T)) == "Base.:< :: T"
+@test string(Expr(:->, QuoteNode(:-), 1)) == ":- -> 1"
+@testset "quoted operator $op before another token" for op in
+        (:., :.., :..., :<, :>, :.<, :.>, :+, :-, :.+, :+₁, :&&, :$, :(=), :(:), :(::), :(==))
+    q = QuoteNode(op)
+    for x in (q, Expr(:., :a, q), Expr(:call, :+, 1, q), Expr(:call, :-, q), Expr(:(::), :x, q), Expr(:&, q)),
+        ex in (Expr(Symbol("'"), x), Expr(:call, Symbol("'ᵀ"), x), Expr(:., x, QuoteNode(:b)),
+               Expr(:(::), x, :T), Expr(:call, :(:), x, 1), Expr(:call, :(:), 1, x, :b),
+               Expr(:call, :f, Expr(:..., x)))
+        @test Meta.parse(string(ex)) == ex
+    end
 end
 
 @testset "method printing with non-standard identifiers ($mime)" for mime in (
@@ -3045,6 +3908,31 @@ end
     @test replstr([[1;]]) == "1-element Vector{Vector{$Int}}:\n [1]"
     @test replstr([[1;;]]) == "1-element Vector{Matrix{$Int}}:\n [1;;]"
     @test replstr([[1;;;]]) == "1-element Vector{Array{$Int, 3}}:\n [1;;;]"
+end
+
+struct CallableIn39091 <: Function
+    a::Any
+end
+
+@testset "operators in the rows of a matrix (#39091)" begin
+    for (A, str) in (Any[1 (+) 1 1]                  => "Any[1 (+) 1 1]",
+                     Any[(!) (+)]                    => "Any[(!) (+)]",
+                     Any[1 (/); 2 (*)]               => "Any[1 (/); 2 (*)]",
+                     Any[1 (in) 1;;; (isa) sin (<:)] => "Any[1 (in) 1;;; (isa) sin (<:)]",
+                     Any[(+) => 1 !(+) :+]           => "Any[(+) => 1 !(+) :+]",
+                     # no spaces, no parentheses
+                     Any[+; -;;]                     => "Any[+; -;;]",
+                     Any[+, -]                       => "Any[+, -]")
+        @test repr(A) == str
+        @test isequal(eval(Meta.parse(str)), A)
+    end
+    @test repr([(+) (+)]) == "[(+) (+)]"
+    @test replstr(Any[1 (+) 1]) == "1×3 Matrix{Any}:\n 1  +  1"
+
+    # a function object that contains the matrix
+    A = Any[1 2]
+    A[1] = CallableIn39091(A)
+    @test repr(A) == "Any[$CallableIn39091(#= circular reference @-2 =#) 2]"
 end
 
 @testset "ncat and nrow" begin
@@ -3256,6 +4144,32 @@ end
     verify_display(ir)
 end
 
+@testset "IncrementalCompact: display after the last statement was compacted" begin
+    # `inflate_ir` makes a CFG whose index has the end of the last block
+    foo(i) = i + 42
+    get_ir() = Core.Compiler.inflate_ir(only(code_typed(foo, (Int,)))[1])
+
+    # the compact for inlining still has blocks of the outer one after its own
+    bar(i) = i == 1 ? 1 : 2
+    outer = Core.Compiler.IncrementalCompact(only(Base.code_ircode(bar, (Int,)))[1])
+    Core.Compiler.iterate(outer)
+    compact = Core.Compiler.IncrementalCompact(outer, get_ir(), outer.result_idx)
+    while Core.Compiler.iterate(compact) !== nothing
+        @test contains(sprint(show, compact), "return")
+    end
+    @test contains(sprint(show, compact), r"└── +return %\d+\n─+\n *$")
+
+    # the last block does not end before the node that is still to be attached to it
+    ir = get_ir()
+    inst = Core.Compiler.NewInstruction(Expr(:call, :identity, 1), Int)
+    Core.Compiler.insert_node!(ir, length(ir.stmts), inst, #=attach_after=#true)
+    compact = Core.Compiler.IncrementalCompact(ir)
+    while compact.idx <= length(ir.stmts)
+        Core.Compiler.iterate(compact)
+    end
+    @test contains(sprint(show, compact), r"│ +return %\d+\n─+\n *└── .*identity\(1\)")
+end
+
 @testset "IRCode: CFG display" begin
     # get a cfg
     function foo(i)
@@ -3268,6 +4182,73 @@ end
     str = sprint(io->show(io, cfg))
     @test contains(str, r"CFG with \d+ blocks")
     @test contains(str, r"bb 1 \(stmt.+\) → bb.*")
+end
+
+@testset "IncrementalCompact: only used statements are displayed with a number" begin
+    new_node(args...) = Core.Compiler.NewInstruction(Expr(:call, :identity, args...), Int)
+
+    # make some IR where statements 1 and 2 are used by the next one
+    ir = only(Base.code_ircode(() -> nothing, ()))[1]
+    ssa1 = Core.Compiler.insert_node!(ir, 1, new_node(1))
+    ssa2 = Core.Compiler.insert_node!(ir, 1, new_node(2, ssa1))
+    Core.Compiler.insert_node!(ir, 1, new_node(3, ssa2))
+    ir = Core.Compiler.compact!(ir)
+    # add nodes that are not used, so that the numbers change
+    Core.Compiler.insert_node!(ir, 1, new_node(4))
+    Core.Compiler.insert_node!(ir, 1, new_node(5))
+
+    function numbered(compact)
+        lines = split(sprint(show, compact), '\n')
+        return [i for i in 1:5 if contains(only(filter(contains("identity($i"), lines)), r"%\d+ += ")]
+    end
+    compact = Core.Compiler.IncrementalCompact(ir)
+    @test numbered(compact) == [1, 2]
+    while Core.Compiler.iterate(compact) !== nothing
+        @test numbered(compact) == [1, 2]
+        if compact.idx == 4
+            # use a compacted statement in a node that is not compacted yet
+            node = new_node(6, Core.SSAValue(compact.result_idx - 1))
+            Core.Compiler.insert_node!(compact, Core.Compiler.OldSSAValue(compact.idx), node)
+            break
+        end
+    end
+    @test numbered(compact) == [1, 2, 3]
+    while Core.Compiler.iterate(compact) !== nothing
+        @test numbered(compact) == [1, 2, 3]
+    end
+
+    # a compacted φ node refers to statements that are not compacted yet as `OldSSAValue`s
+    function foo(n)
+        i = 0
+        while i < n
+            i += 1
+        end
+        return i
+    end
+    compact = Core.Compiler.IncrementalCompact(only(Base.code_ircode(foo, (Int,)))[1])
+    seen = false
+    while Core.Compiler.iterate(compact) !== nothing
+        str = sprint(show, compact)
+        for m in eachmatch(r"OldSSAValue\((\d+)\)", str)
+            seen = true
+            @test contains(str, Regex("%$(m[1]) += "))
+        end
+    end
+    @test seen
+
+    # nothing gets the number of a statement in a dead block, which a φ node still refers to
+    ir = only(Base.code_ircode((c, x) -> 2 * (c ? x + 1 : x - 1), (Bool, Int)))[1]
+    (; blocks) = ir.cfg
+    ir.stmts.stmt[last(blocks[1].stmts)] = Core.GotoNode(3)
+    filter!(!=(2), blocks[1].succs)
+    empty!(blocks[2].preds)
+    for _ in blocks[2].stmts
+        Core.Compiler.insert_node!(ir, first(blocks[3].stmts), new_node(4))
+    end
+    compact = Core.Compiler.IncrementalCompact(ir, true)
+    while Core.Compiler.iterate(compact) !== nothing
+        @test !contains(sprint(show, compact), r"%\d+ += .*identity\(4\)")
+    end
 end
 
 @testset "IncrementalCompact: correctly display attach-after nodes" begin
@@ -3323,6 +4304,59 @@ end
 
     ir = Core.Compiler.complete(compact)
     verify_display(ir)
+end
+
+@testset "issue #47288, #50149: IncrementalCompact display of nodes that are yet to be inserted" begin
+    new_node(x) = Core.Compiler.NewInstruction(Expr(:call, :identity, x), Int)
+
+    # get some IR, with a block (the third one) that falls through to the next
+    foo(c, i) = (c ? i + 1 : i - 1) * 2
+    ir = only(Base.code_ircode(foo, (Bool, Int)))[1]
+    @test length(ir.cfg.blocks) == 4
+    fallthrough = last(ir.cfg.blocks[3].stmts)
+    ret = length(ir.stmts)
+
+    # insert nodes in the IR, not in the order of their positions
+    Core.Compiler.insert_node!(ir, ret, new_node(3))
+    Core.Compiler.insert_node!(ir, 2, new_node(1))
+
+    # compact the first instruction, then insert pending nodes, one of which is returned
+    compact = Core.Compiler.IncrementalCompact(ir)
+    state = Core.Compiler.iterate(compact)
+    node = Core.Compiler.insert_node!(compact, Core.SSAValue(ret), new_node(4))
+    Core.Compiler.insert_node!(compact, Core.SSAValue(ret), new_node(5))
+    Core.Compiler.insert_node!(compact, Core.SSAValue(fallthrough), new_node(2), #=attach_after=#true)
+    compact.ir.stmts[ret][:stmt] = Core.ReturnNode(Core.SSAValue(node.id))
+
+    # the pending node should be shown with the number that refers to it (without coloring the use)
+    str = sprint(show, compact; context=:color=>true)
+    @test contains(str, "\e[32m%$(node.id) =")
+    @test contains(str, "return %$(node.id)")
+
+    # at every point we should be able to observe each node once, and in order
+    markers(ir) = [m.match for m in eachmatch(r"identity\(\d\)", sprint(show, ir))]
+    while state !== nothing
+        @test markers(compact) == ["identity($i)" for i in 1:5]
+        if compact.idx == fallthrough + 1 && length(compact.pending_perm) == 3
+            # the third block does not end before the node that is attached to it
+            @test contains(sprint(show, compact), r"└── .*identity\(2\).*\n.*4 ┄ .*φ")
+        end
+        state = Core.Compiler.iterate(compact, state[2])
+    end
+    @test markers(compact) == ["identity($i)" for i in 1:5]
+    @test markers(Core.Compiler.complete(compact)) == ["identity($i)" for i in 1:5]
+
+    # what is only used by uncompacted or pending nodes should be shown with its number
+    bar(i) = (i + 42) * 2
+    ir = only(Base.code_ircode(bar, (Int,)))[1]
+    Core.Compiler.insert_node!(ir, 1, new_node(1))
+    compact = Core.Compiler.IncrementalCompact(ir)
+    Core.Compiler.iterate(compact)
+    Core.Compiler.iterate(compact)
+    @test contains(sprint(show, compact), r"─ +dynamic identity\(1\).*\n.* %2 = .*add_int")
+    node = Core.Compiler.insert_node!(compact, Core.SSAValue(3), new_node(Core.SSAValue(2)))
+    Core.Compiler.insert_node!(compact, Core.SSAValue(3), new_node(node))
+    @test contains(sprint(show, compact), Regex("%$(node.id) = .*identity\\(%2\\)"))
 end
 
 let buf = IOBuffer()
@@ -3568,6 +4602,62 @@ end
     @test sprint(show, Expr(:macrocall, 1, nothing)) == ":(1)"
     @test sprint(Base.show_unquoted, Core.SSAValue(5), 0, 0; context=(:maxssaid => 2, :color => true)) ==
           "\e[31m%5\e[39m"
+end
+
+# These were printed as text that parses to another expression, or not at all
+@testset "expressions that did not parse back" begin
+    @testset "quoted expression as a branch or body" begin
+        ex = :(true ? :(f(x)) : :(g(x)))
+        @test string(ex) == "if true\n    :(f(x))\nelse\n    :(g(x))\nend"
+        @test eval(Meta.parse(string(ex))) == :(f(x))
+        @test eval(eval(Meta.parse(repr(ex)))) == :(f(x))
+        @test string(Expr(:if, :c, Expr(:quote, Expr(:block, :a, :b)))) ==
+            "if c\n    quote\n        a\n        b\n    end\nend"
+    end
+
+    @testset "`:` followed by whitespace" begin
+        @test string(:(c ? 1 : (:))) == "if c\n    1\nelse\n    (:)\nend"
+        for s in ("begin; (:); a; end", "begin; return (:); a; end", "f() do; (:); end",
+                  "[(:) for i in x]", "((:) for i in x for j in y)", "a[(b; (:))]")
+            test_repr(s, true)
+        end
+        @test string(:(f(:, x[:]))) == "f(:, x[:])"
+    end
+
+    @testset "$item in a row or macro call" for item in (
+            "::T", "<:T", ">:T", "::T = 1", ".-x", ".-x * b", "+", "==", ":", "*()",
+            "!=()", "-->(b, c, d)", "in", "in(b, c, d)", "isa => 1", "where")
+        for s in ("[a ($item)]", "[($item) a]", "[a ($item) b; c d e]", "T[a ($item)]",
+                  "@m a ($item)", "@m ($item) a")
+            test_repr(s, true)
+        end
+    end
+    @test string(:([a -b !c :d inner (::T)])) == "[a -b !c :d inner (::T)]"
+    @test string(Meta.parse("[a \$b &c]")) == "[a \$b &c]"
+    @test endswith(string(:(@m ::S (::T) -x (+))), "@m ::S (::T) -x (+)")
+
+    # `begin` is an index there
+    @testset "block in `T[...]`" begin
+        for s in ("T[(() -> f(x)) for x in y]", "T[(a; b) c]", "T[(a; b); c]", "T[(a; b);; c]")
+            test_repr(s, true)
+        end
+    end
+
+    @testset "$cond as a condition" for cond in ("a = b", "a += b", "a .= b", "a := b", "a ~ b", "a => b")
+        for s in ("(x for i in A if ($cond))", "if ($cond); x; end", "while ($cond); x; end",
+                  "if a; x; elseif ($cond); y; else; z; end")
+            test_repr(s, true)
+        end
+    end
+    @test string(:(x for i in A if a == b || c)) == "(x for i = A if a == b || c)"
+
+    @testset "line numbers between the bindings of `$head`" for head in (:let, :for)
+        l = LineNumberNode(1, :none)
+        str = "$head #= none:1 =# x = 1, #= none:1 =# #= none:1 =# y = 2 #= none:1 =#\n    x\nend"
+        @test string(Expr(head, Expr(:block, l, :(x = 1), l, l, :(y = 2), l), Expr(:block, :x))) == str
+        @test Base.remove_linenums!(Meta.parse(str)) ==
+            Expr(head, Expr(:block, :(x = 1), :(y = 2)), Expr(:block, :x))
+    end
 end
 
 @testset "showarg" begin

@@ -95,11 +95,17 @@ end
 (*)(A::Period, B::AbstractArray) = Broadcast.broadcast_preserving_zero_d(*, A, B)
 (*)(A::AbstractArray, B::Period) = Broadcast.broadcast_preserving_zero_d(*, A, B)
 
-for f in Any[==, isless, /, rem, mod, lcm, gcd]
+for f in Any[/, rem, mod, lcm, gcd]
     op = nameof(f)
     @eval ($op)(x::Period, y::Period) = ($op)(promote(x, y)...)
 end
 div(x::Period, y::Period, r::RoundingMode) = div(promote(x, y)..., r)
+
+==(x::Period, y::Period) = ==(comparands(x, y)...)
+Base.isless(x::Period, y::Period) = isless(comparands(x, y)...)
+# What to compare for two periods of different types. The methods for the types defined in
+# Dates are below, next to their conversions.
+comparands(x::Period, y::Period) = promote(x, y)
 
 # intfuncs
 Base.gcdx(a::T, b::T) where {T<:Period} = ((g, x, y) = gcdx(value(a), value(b)); return T(g), x, y)
@@ -209,7 +215,7 @@ CompoundPeriod(p::Period...) = CompoundPeriod(Period[p...])
 """
     canonicalize(::Period)::CompoundPeriod
 
-Reduces the `Period` into its canonical form by applying the following rules:
+Reduce the `Period` into its canonical form by applying the following rules:
 
 * Any `Period` large enough be partially representable by a coarser `Period` will be broken
   into multiple `Period`s (eg. `Hour(30)` becomes `Day(1) + Hour(6)`)
@@ -381,6 +387,8 @@ Base.zero(::Union{CompoundPeriod,Type{CompoundPeriod}}) = CompoundPeriod()
 # Fixed-value Periods (periods corresponding to a well-defined time interval,
 # as opposed to variable calendar intervals like Year).
 const FixedPeriod = Union{Week, Day, Hour, Minute, Second, Millisecond, Microsecond, Nanosecond}
+# The fixed-value TimePeriods. A day is a whole number of each of them.
+const FixedTimePeriod = Union{Hour, Minute, Second, Millisecond, Microsecond, Nanosecond}
 
 # like div but throw an error if remainder is nonzero
 function divexact(x, y)
@@ -426,10 +434,16 @@ const OtherPeriod = Union{Month, Quarter, Year}
 (==)(x::FixedPeriod, y::OtherPeriod) = iszero(x) & iszero(y)
 (==)(x::OtherPeriod, y::FixedPeriod) = y == x
 
+# Comparisons must not throw when one period does not fit in the type of the other, so convert
+# to Int128 counts of the finest unit instead of promoting. No built-in period overflows that.
+comparands(x::FixedPeriod, y::FixedPeriod) = widevalue(Nanosecond, x), widevalue(Nanosecond, y)
+comparands(x::OtherPeriod, y::OtherPeriod) = widevalue(Month, x), widevalue(Month, y)
+widevalue(::Type{P}, x::Period) where {P<:Period} = widemul(value(x), value(P(oneunit(x))))
+
 const zero_or_fixedperiod_seed = UInt === UInt64 ? 0x5b7fc751bba97516 : 0xeae0fdcb
 const nonzero_otherperiod_seed = UInt === UInt64 ? 0xe1837356ff2d2ac9 : 0x170d1b00
 otherperiod_seed(x) = iszero(value(x)) ? zero_or_fixedperiod_seed : nonzero_otherperiod_seed
-# tons() will overflow for periods longer than ~300,000 years, implying a hash collision
+# tons() will overflow for periods longer than ~292 years, implying a hash collision
 # which is relatively harmless given how infrequently such periods should appear
 Base.hash(x::FixedPeriod, h::UInt) = hash(tons(x), h + zero_or_fixedperiod_seed)
 # Overflow can also happen here for really long periods (~8e17 years)
@@ -450,9 +464,20 @@ Base.isless(x::OtherPeriod, y::FixedPeriod) = throw(MethodError(isless, (x, y)))
 
 Base.isless(x::Period, y::CompoundPeriod) = CompoundPeriod(x) < y
 Base.isless(x::CompoundPeriod, y::Period) = x < CompoundPeriod(y)
-Base.isless(x::CompoundPeriod, y::CompoundPeriod) = tons(x) < tons(y)
+function Base.isless(x::CompoundPeriod, y::CompoundPeriod)
+    isbuiltin(p) = p isa Union{FixedPeriod, OtherPeriod}
+    if all(isbuiltin, x.periods) && all(isbuiltin, y.periods)
+        return exact_tons(x) < exact_tons(y)
+    end
+    # Period types defined elsewhere need not be a whole number of nanoseconds long
+    return tons(x) < tons(y)
+end
+# Like tons, but without overflow and rounding. The average lengths of Month, Quarter and
+# Year are whole numbers of nanoseconds, too.
+exact_tons(p::Union{FixedPeriod, OtherPeriod}) = Int128(value(p)) * Int128(tons(oneunit(p)))
+exact_tons(c::CompoundPeriod) = sum(exact_tons, c.periods; init = Int128(0))
 # truncating conversions to milliseconds, nanoseconds and days:
-# overflow can happen for periods longer than ~300,000 years
+# for a single period, toms can overflow above ~292 million years, and tons above ~292 years
 toms(c::Nanosecond)  = div(value(c), 1000000, RoundNearest)
 toms(c::Microsecond) = div(value(c), 1000, RoundNearest)
 toms(c::Millisecond) = value(c)
@@ -464,7 +489,11 @@ toms(c::CompoundPeriod) = isempty(c.periods) ? 0.0 : sum(p -> convert(Float64, t
 tons(x)              = toms(x) * 1000000
 tons(x::Microsecond) = value(x) * 1000
 tons(x::Nanosecond)  = value(x)
-tons(c::CompoundPeriod) = isempty(c.periods) ? 0.0 : sum(p -> convert(Float64, tons(p))::Float64, c.periods)
+# isless needs this for periods of any length, so multiply in a wider type than tons(p) does
+tons(c::CompoundPeriod) = isempty(c.periods) ? 0.0 :
+    sum(p -> convert(Float64, widen(value(p)) * tons(oneunit(p)))::Float64, c.periods)
+days(c::Nanosecond)  = div(value(c), 86400000000000)
+days(c::Microsecond) = div(value(c), 86400000000)
 days(c::Millisecond) = div(value(c), 86400000)
 days(c::Second)      = div(value(c), 86400)
 days(c::Minute)      = div(value(c), 1440)

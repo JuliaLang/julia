@@ -279,11 +279,58 @@ let x = [1,2,3]
     @. f(x) = x^2
     @test f(x) == [1,4,9]
 end
+@testset "@. with a return type or `where` in the signature" begin
+    x = [1,2,3]
+    @. f1(x::T) where {T} = x^2
+    @. f2(x)::Vector{Float64} = x^2
+    @. (f3(x::T)::T) where {T} = x^2
+    @. function f4(x::Vector{T}, y::S=1)::Vector{T} where {T<:Real, Int<:S<:Real}; x^2 + y; end
+    @. function f5(x::Vector{T}) where T<:S where S>:Int; x^2; end
+    @. function f6(x)::Vector{Float64}; x^2; end
+    @test f1(x) == f3(x) == f5(x) == [1,4,9]
+    @test f2(x)::Vector{Float64} == f6(x)::Vector{Float64} == [1,4,9]
+    @test f4(x) == [2,5,10]
+    @test (@. let f(x)::Vector{Float64} = x^2; $f(x); end)::Vector{Float64} == [1,4,9]
+    # a spliced call is not a signature
+    y = copy(x)
+    @. $view(y, 2:3)::AbstractVector = x[1:2] + 10
+    @test y == [1,11,12]
+    @. $view(y, 2:3) = 0
+    @test y == [1,0,0]
+end
+@testset "@. with bounds of type parameters" begin
+    x = [1,2,3]
+    @test (@. function (x::Vector{T}) where {T<:Real}; x^2; end)(x) == [1,4,9]
+    @test (@. function (x::Vector{T}) where {Int<:T<:Real}; x^2; end)(x) == [1,4,9]
+    @test (@. ((x::Vector{T}) where {T>:Int}) -> x^2)(x) == [1,4,9]
+    @test (@. (x::Vector{<:Real}) -> x^2)(x) == [1,4,9]
+    @test (@. [x, 1] isa Vector{<:Real}) == [true, false]
+    @test (@. $Ref(x) isa (Vector{T} where T<:$eltype(x)))
+end
 
 # Issue #23622: @. with chained comparisons
 let x = [1,2,3]
     @test (1 .< x .< 3) == @.(1 < x < 3) == (@. 1 .< x .< 3) == [false, true, false]
     @test (x .=== 1:3 .=== [1,2,3]) == @.(x === 1:3 === [1,2,3]) == [true, true, true]
+    # `isa` is not an operator symbol, so it has no form like `.<`
+    @test @.(1 < Any[1, 2, 2.5] isa Int) == [false, true, false]
+end
+
+# interaction of @. with type definitions (`<:` is not an operator in their signatures)
+@. abstract type AtDotAbstract{T, Int<:S<:Real} <: Real end
+@. struct AtDotStruct{T<:Vector{<:Real}, S>:Int} <: Real; x::T; y::S; end
+@. mutable struct AtDotMutable{T<:Real} <: AtDotAbstract{T, Integer}; x::T; end
+@. primitive type AtDotPrimitive <: Unsigned 8 * 2 end
+@. struct $(AtDotSpliced{T<:Real} <: Real); x::T; end
+@. struct AtDotSplicedParam <: AbstractArray{Int, $(1 + 1)}; end
+@testset "interaction of @. with type definitions" begin
+    @test (AtDotAbstract{T, S} where {T, Int<:S<:Real}) == AtDotAbstract <: Real
+    @test (AtDotStruct{T, S} where {T<:Vector{<:Real}, S>:Int}) == AtDotStruct <: Real
+    @test (AtDotMutable{T} where {T<:Real}) == AtDotMutable <: AtDotAbstract{<:Real, Integer}
+    @test AtDotPrimitive <: Unsigned
+    @test sizeof(AtDotPrimitive) == 2
+    @test (AtDotSpliced{T} where {T<:Real}) == AtDotSpliced <: Real
+    @test AtDotSplicedParam <: AbstractMatrix{Int}
 end
 
 @testset "interaction of @. with generators" begin
@@ -295,6 +342,31 @@ end
     let m = @. [(x+y) for x in [[1,2],[10,20]], y in [100]]
         @test m[1] == [101,102]
         @test m[2] == [110,120]
+    end
+end
+
+# issue #45804
+@testset "interaction of @. with named tuples" begin
+    let x = [1,2,3], a = [0,0,0]
+        @test (@. (a = x + 1,)) == (; a = [2,3,4])
+        @test (@. (a = x + 1, b = (c = 2x,), x)) == (; a = [2,3,4], b = (; c = [2,4,6]), x)
+        @test a == [0,0,0]
+        # but assignments that do not name a field still get dotted
+        @test (@. (a .= x + 1, 1)) === (a, 1)
+        @test a == [2,3,4]
+        @test (@. (a += 1, 1)) === (a, 1)
+        @test a == [3,4,5]
+        @test (@. ((a = 2x; a), 1)) === (a, 1)
+        @test a == [2,4,6]
+    end
+end
+
+@testset "interaction of @. with default arguments" begin
+    let x = [1,2,3]
+        @test (@. (p, q = 2p) -> p * q)(x) == [2,8,18]
+        @test (@. (p; q = 2p) -> p * q)(x) == [2,8,18]
+        @test (@. (p = 2x) -> p * x)() == [2,8,18]
+        @test (@. function (p, q = 2p); p * q; end)(x) == [2,8,18]
     end
 end
 
@@ -639,6 +711,23 @@ end
     @test Set(exp.(Set([1,2,3]))) == Set(exp.([1,2,3]))
 end
 
+# A tuple is an object like any other here: it fails when it is called, and with the same error
+@testset "broadcasting a tuple as the function" begin
+    fs = (sin, cos)
+    x = [1.0, 2.0]
+    msg = "objects of type $(typeof(fs)) are not callable"
+    @test_throws MethodError msg fs.(1.0)
+    @test_throws MethodError msg fs.(x)
+    @test_throws MethodError msg fs.((1.0, 2.0))
+    @test_throws MethodError msg fs.()
+    @test_throws MethodError msg x .= fs.(x)
+    @test_throws MethodError msg broadcast(fs, x, 2)
+    @test_throws MethodError "objects of type Tuple{} are not callable" ().(x)
+    @test isempty(fs.(Float64[]))
+    style = Broadcast.DefaultArrayStyle{1}()
+    @test Broadcast.Broadcasted(style, fs, (x,)) === Broadcast.Broadcasted(style, fs, (x,), nothing)
+end
+
 # Test that broadcasting identity where the input and output Array shapes do not match
 # yields the correct result, not merely a partial copy. See pull request #19895 for discussion.
 let N = 5
@@ -731,6 +820,29 @@ end
     @test A[2] isa UnitRange
     @test A[1] == [0,0,0]
     @test_throws Base.CanonicalIndexError A[2] .= 0
+end
+
+@testset "issue #34002: scalar .= into an empty array converts nothing" begin
+    for A in (Int[], zeros(2, 0), falses(0, 3), view([1, 2], 1:0)), x in (missing, "a", Ref(missing), fill(missing))
+        @test (A .= x) === A
+        @test broadcast!(identity, A, x) === A
+    end
+    a = [1, 2]
+    a[Int[]] .= missing
+    @test a == [1, 2]
+    @test_throws MethodError a .= missing
+    @test_throws MethodError fill(1) .= missing
+
+    # not empty, although its length overflows to 0
+    struct Huge34002 <: AbstractMatrix{Int}
+        val::Base.RefValue{Int}
+    end
+    Base.size(::Huge34002) = (typemax(Int) ÷ 2 + 1, 4)
+    Base.fill!(A::Huge34002, x) = (A.val[] = x; A)
+    A = Huge34002(Ref(1))
+    @test length(A) == 0
+    A .= 2
+    @test A.val[] == 2
 end
 
 # Issue #22180
@@ -1378,4 +1490,30 @@ end
     Base.getindex(A::BottomEltypeIndices62564, i::Int) = throw(BoundsError(A, i))
 
     @test identity.(BottomEltypeIndices62564()) == Union{}[]
+end
+
+@testset "issue #30438: size mismatch errors show the sizes" begin
+    A, B = zeros(3,5), zeros(2,2)
+    common(msg) = DimensionMismatch("arrays could not be broadcast to a common size: got " * msg)
+    @test_throws common("size (3, 5) and size (2, 2), mismatch at dim 1") A .+ B
+    @test_throws common("size (3, 5) and size (3, 2), mismatch at dim 2") A .+ zeros(3,2)
+    @test_throws common("size (5,) and size (3, 5), mismatch at dim 1") zeros(5) .+ A
+    @test_throws common("size (2,) and size (3,), mismatch at dim 1") (1,2) .+ (1,2,3)
+    # a fused argument counts with its own size
+    @test_throws common("size (3, 4) and size (2,), mismatch at dim 1") zeros(3) .+ zeros(1,4) .+ zeros(2)
+    @test_throws common("size (3,) and size (4,), mismatch at dim 1") Broadcast.broadcast_shape((3,), (4,))
+    # sizes can agree although the axes do not
+    V = view(zeros(5), Base.IdentityUnitRange(2:4))
+    @test_throws common("axes (2:4,) and axes (1:3,), mismatch at dim 1") V .+ zeros(3)
+
+    dest(msg) = DimensionMismatch("array could not be broadcast to match destination: array has " * msg)
+    @test_throws dest("size (2, 2), destination has size (3, 5), mismatch at dim 1") A .= B
+    @test_throws dest("size (2, 2), destination has size (3, 5), mismatch at dim 1") A .= A .+ B
+    @test_throws dest("size (3, 4), destination has size (3, 5), mismatch at dim 2") A .= zeros(3,4)
+    @test_throws dest("size (4,), destination has size (3,), mismatch at dim 1") A[:,1] .= 1:4
+    @test_throws dest("size (2, 5, 2), destination has size (3, 5), mismatch at dim 1") A .= zeros(2,5,2)
+    @test_throws dest("axes (1:3,), destination has axes (2:4,), mismatch at dim 1") V .= zeros(3)
+    fewer(msg) = DimensionMismatch("cannot broadcast array to have fewer non-singleton dimensions: array has " * msg)
+    @test_throws fewer("size (3, 5), destination has size (3,)") zeros(3) .= A
+    @test_throws fewer("size (3, 5), destination has size ()") fill(0.0) .= A
 end

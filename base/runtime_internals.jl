@@ -226,9 +226,11 @@ end
 # `@deprecate` deprecates a method rather than the binding, so it is intentionally not reported here.
 isdeprecated(m::Module, s::Symbol) = ccall(:jl_is_binding_deprecated, Cint, (Any, Any), m, s) != 0
 
+# The module that owns the binding that `s` resolves to in `m`, or `nothing` if there is no single
+# owner, because `s` is a constant that several modules in the `using`s of `m` define (with the same value).
 function binding_module(m::Module, s::Symbol)
     p = ccall(:jl_get_module_of_binding, Ptr{Cvoid}, (Any, Any), m, s)
-    p == C_NULL && return m
+    p == C_NULL && return nothing
     return unsafe_pointer_to_objref(p)::Module
 end
 
@@ -302,6 +304,13 @@ convert(::Type{Core.Binding}, gr::Core.GlobalRef) = gr.binding
 function lookup_binding_partition(world::UInt, gr::Core.GlobalRef)
     b = convert(Core.Binding, gr)
     return lookup_binding_partition(world, b)
+end
+
+# The binding that `gr` refers to in `world` after following all imports. Unlike `binding_module`,
+# this also tells its name, which differs from `gr.name` if an import renamed it.
+function ultimate_binding(world::UInt, gr::Core.GlobalRef)
+    b = convert(Core.Binding, gr)
+    return ccall(:jl_get_ultimate_binding, Ref{Core.Binding}, (Any, UInt), b, world)
 end
 
 partition_restriction(bpart::Core.BindingPartition) = ccall(:jl_bpart_get_restriction_value, Any, (Any,), bpart)
@@ -644,6 +653,9 @@ struct DataTypeLayout
 end
 
 function DataTypeLayout(dt::DataType)
+    # The layout of a type with free type variables may not have been computed yet. The callers
+    # are foldable, so whether this throws must not depend on that.
+    ccall(:jl_struct_try_layout, Cint, (Any,), dt)
     layout = dt.layout::Ptr{Cvoid}
     layout == C_NULL && throw(UndefRefError())
     return unsafe_load(convert(Ptr{DataTypeLayout}, layout))
@@ -769,6 +781,16 @@ Can be called on any `isconcretetype`, but only meaningful on `Memory`.
 """
 datatype_arrayelem(dt::DataType) = (@_foldable_meta; datatype_arrayelem(DataTypeLayout(dt)))
 datatype_arrayelem(dtl::DataTypeLayout) = (dtl.flags >> 3) & 3
+
+"""
+    Base.datatype_locksize(dt::DataType)::Int
+
+Return the size of the lock before each element of this `AtomicMemory` type, including the
+padding after the lock, or 0 if the elements have no lock.
+Can be called on any `isconcretetype`, but only meaningful on `AtomicMemory`.
+"""
+datatype_locksize(dt::DataType) = (@_foldable_meta; datatype_locksize(DataTypeLayout(dt)))
+datatype_locksize(dtl::DataTypeLayout) = (dtl.flags & (1<<6)) != 0 ? 16 : 0
 
 datatype_layoutsize(dt::DataType) = (@_foldable_meta; datatype_layoutsize(DataTypeLayout(dt)))
 datatype_layoutsize(dtl::DataTypeLayout) = dtl.size % Int
@@ -1655,7 +1677,8 @@ function rewrap_free_typevars(@nospecialize(t), pre=Core.svec())
     isvarargtype(t) && return t
     fv = find_free_typevars(t)
     for i in length(fv):-1:1
-        v = fv[i]::TypeVar
+        v = fv[i]
+        v isa TypeVar || continue # a deferred type application (`Core.TypeApp`)
         wrap = true
         for p in pre
             if p === v
@@ -1947,7 +1970,9 @@ function may_invoke_generator(method::Method, @nospecialize(atype), sparams::Sim
     (nslots >= firstarg + length(sparams) + length(at.parameters)) || return false
 
     for i = 1:nsparams
-        if isa(sparams[i], SimpleVector)
+        # A static parameter whose value is not known is an `svec(tvar, constrained)` marker, or
+        # `Vararg` if it is the unknown length `N` of a `Vararg{T,N}`
+        if isa(sparams[i], SimpleVector) || isvarargtype(sparams[i])
             if (ast_slotflag(code, firstarg + i) & SLOT_USED) != 0
                 return false
             end

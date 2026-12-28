@@ -1040,6 +1040,38 @@ DLLEXPORT struct_va_sret test_va_sret(double a, ...) {
     return r;
 }
 
+#ifndef _OS_WINDOWS_
+#include <errno.h>
+#include <signal.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+DLLEXPORT int sigterm_sleep_seconds = 1;
+
+// A signal handler that sends SIGTERM to this process, and returns `sigterm_sleep_seconds` later
+// (used in test/cmdlineargs.jl)
+DLLEXPORT void sigterm_and_sleep(int sig)
+{
+    int last_errno = errno;
+    kill(getpid(), SIGTERM);
+    struct timespec left = {sigterm_sleep_seconds, 0};
+    while (nanosleep(&left, &left) == -1 && errno == EINTR) { }
+    errno = last_errno;
+}
+
+// `signal`, but the handler runs on the signal stack
+DLLEXPORT int signal_on_sigstack(int sig, void (*handler)(int))
+{
+    struct sigaction act;
+    memset(&act, 0, sizeof(act));
+    sigemptyset(&act.sa_mask);
+    act.sa_handler = handler;
+    act.sa_flags = SA_ONSTACK;
+    return sigaction(sig, &act, NULL);
+}
+#endif
+
 // Exercise ABI classification at register boundaries; sentinels detect miscounts.
 typedef struct {
     int64_t i[8];
@@ -1157,6 +1189,8 @@ typedef double abi_V2d __attribute__((vector_size(16)));
 typedef struct { double d; abi_V1d v; } abi_S_dV1;
 typedef struct { double d; abi_V2i v; } abi_S_dV2i;
 typedef struct { abi_V1f v; } abi_S_V1f;
+typedef struct { abi_V2d v; } abi_S_V2d;
+typedef __int128 abi_V1q __attribute__((vector_size(16)));
 typedef struct { __int128 x; } abi_A16;
 ABI_FP1(Float32, float)
 ABI_FP1(Float64, double)
@@ -1185,6 +1219,8 @@ ABI_BASIC(V2d, abi_V2d)
 ABI_BASIC(S_dV1, abi_S_dV1)
 ABI_BASIC(S_dV2i, abi_S_dV2i)
 ABI_BASIC(S_V1f, abi_S_V1f)
+ABI_BASIC(S_V2d, abi_S_V2d)
+ABI_BASIC(V1q, abi_V1q)
 ABI_I128(A16, abi_A16)
 ABI_VA_I128(Int128, __int128)
 ABI_VA_BASIC(S_f, abi_S_f)
@@ -1213,6 +1249,18 @@ ABI_MIXED(S_hi, abi_S_hi)
 ABI_VA_BASIC(Float16, _Float16)
 #else
 DLLEXPORT int abi_probe_float16 = 0;
+#endif
+
+#ifdef _OS_LINUX_
+// If this library is preloaded, all files seem to be on a file system of the type
+// `CCALLTEST_FS_TYPE` (used in test/jit.jl). Only sets the first member of `struct statfs`,
+// `f_type`. Its header is not used, since it may rename `statfs` to `statfs64`.
+DLLEXPORT int statfs(const char *path, unsigned long *f_type)
+{
+    const char *type = getenv("CCALLTEST_FS_TYPE");
+    *f_type = type ? strtoul(type, NULL, 0) : 0;
+    return 0;
+}
 #endif
 
 // global variable for cglobal testing
