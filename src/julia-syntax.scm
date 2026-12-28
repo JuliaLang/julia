@@ -4409,7 +4409,9 @@ f(x) = yt(x)
         ;; for the label at the start of a loop that `@goto` enters, but only from before the
         ;; loop, `seen` at the first such `@goto`
         (seen-at-goto (table))
-        (seen   (table))) ;; all variables we've seen assignments to
+        (seen   (table))  ;; all variables we've seen assignments to, except those which might
+                          ;; be assigned again after a closure captured them
+        (labels (table))) ;; for each label we've seen, `decl` and `seen` at that point
     ;; Collect candidate variables: those that are only assigned once.
     ;; This populates the initial `unused` table.
     (for-each (lambda (v)
@@ -4450,7 +4452,10 @@ f(x) = yt(x)
           ;; When a variable is assigned, move it to the live set to protect
           ;; it from being removed from `unused`.
           (begin (put! live var #t)
-                 (put! seen var #t)
+                 ;; The next iteration of a loop assigns variables declared outside of it
+                 ;; again, so closures need to share them (issue #37690).
+                 (if (not (and (has? outer-decl var) (vinfo:capt (assq var vi))))
+                     (put! seen var #t))
                  (del! unused var))))
     (define (declare! var)
       (if (has? unused var)
@@ -4463,6 +4468,16 @@ f(x) = yt(x)
     (define (leave-loop! old-outer-decl)
       (set! decl outer-decl)
       (set! outer-decl old-outer-decl))
+    (define (visit-goto! name)
+      ;; If this jumps back, the code since the label is a loop as well.
+      (let ((label (get labels name #f)))
+        (if label
+            (for-each (lambda (v)
+                        (let ((var (car v)))
+                          (if (and (vinfo:capt v) (has? seen var)
+                                   (has? (car label) var) (not (has? (cdr label) var)))
+                              (del! seen var))))
+                      vi))))
     (define (visit-test e)
       (cond ((and (pair? e) (eq? (car e) '&&))
              (eager-any visit (cdr (flatten-ex '&& e))))
@@ -4509,15 +4524,19 @@ f(x) = yt(x)
             ((eq? (car e) 'break)
              (begin0 (and (length> e 2) (visit (caddr e)))
                      (kill)))
-            ((memq (car e) '(label symbolicgoto))
-             (if (eq? (car e) 'symbolicgoto)
-                 (for-each (lambda (start) (put! seen-at-goto start (table.clone seen)))
-                           (cddr e)))
+            ((eq? (car e) 'label)
+             (kill)
+             #f)
+            ((eq? (car e) 'symbolicgoto)
+             (for-each (lambda (start) (put! seen-at-goto start (table.clone seen)))
+                       (cddr e))
+             (visit-goto! (cadr e))
              (kill)
              #f)
             ((eq? (car e) 'symboliclabel)
              (if (length> e 2) ;; see `mark-skipping-label!`
                  (set! skippable (table)))
+             (put! labels (cadr e) (cons (table.clone decl) (table.clone seen)))
              ;; `seen-at-goto` has an entry if this is the start of a loop that `@goto` only enters
              ;; from before it. If a live variable was seen at the first of these `@goto`s, its
              ;; single assignment comes before all of them, without a `@label` between it and the
