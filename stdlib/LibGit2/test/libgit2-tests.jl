@@ -422,6 +422,26 @@ end
     @testset "private key, no passphrase" begin
         @test !LibGit2.is_passphrase_required(joinpath(KEY_DIR, "valid"))
     end
+
+    # Only the first two lines of a key matter. These are from keys made by `ssh-keygen`.
+    @testset "$name" for (name, required, header, data) in [
+            ("OpenSSH format, no passphrase", false, "OPENSSH PRIVATE KEY",
+             "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW"),
+            ("OpenSSH format, with passphrase", true, "OPENSSH PRIVATE KEY",
+             "b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABAzn5CcSV"),
+            ("OpenSSH format, with passphrase, other cipher", true, "OPENSSH PRIVATE KEY",
+             "b3BlbnNzaC1rZXktdjEAAAAAHWNoYWNoYTIwLXBvbHkxMzA1QG9wZW5zc2guY29tAAAABm"),
+            ("OpenSSH format, invalid data", false, "OPENSSH PRIVATE KEY", ""),
+            ("PKCS #8, no passphrase", false, "PRIVATE KEY",
+             "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgHFYaAJF0kb1rrT8N"),
+            ("PKCS #8, with passphrase", true, "ENCRYPTED PRIVATE KEY",
+             "MIGjMF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBBL0thp218mfbENLGob")]
+        mktemp() do path, io
+            println(io, "-----BEGIN $header-----\n$data")
+            close(io)
+            @test LibGit2.is_passphrase_required(path) == required
+        end
+    end
 end
 
 @testset "GitCredential" begin
