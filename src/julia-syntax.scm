@@ -3922,23 +3922,39 @@ f(x) = yt(x)
         ,(delete-duplicates (append (lam:sp lam) capt-sp)))
        ,body)))
 
-;; renumber ssavalues assigned in an expr, allowing it to be repeated
+;; renumber ssavalues assigned in an expr and rename labels defined in it,
+;; allowing it to be repeated
 (define (renumber-assigned-ssavalues e)
-  (let ((vals (expr-find-all (lambda (x) (and (assignment? x) (ssavalue? (cadr x))))
-                             e
-                             cadadr)))
-    (if (null? vals)
+  (let ((ssavals (table))
+        (labels  (table)))
+    (let find ((x e) (in-lambda #f))
+      (if (not (or (atom? x) (quoted? x)))
+          (let ((in-lambda (or in-lambda (eq? (car x) 'lambda))))
+            (cond ((and (assignment? x) (ssavalue? (cadr x)))
+                   (put! ssavals (cadadr x) (make-ssavalue)))
+                  ;; A lambda has its own labels.  All loops use the same two labels, also
+                  ;; nested ones.  These are not renamed, because a `break` or `continue`
+                  ;; in e can be for a loop around e.
+                  ((and (not in-lambda)
+                        (or (eq? (car x) 'symboliclabel)
+                            (and (eq? (car x) 'symbolicblock)
+                                 (not (default-scope-label? (cadr x))))))
+                   (put! labels (cadr x) (named-gensy (cadr x)))))
+            (for-each (lambda (y) (find y in-lambda)) (cdr x)))))
+    (if (and (null? (table.keys ssavals)) (null? (table.keys labels)))
         e
-        (let ((repl (table)))
-          (for-each (lambda (id) (put! repl id (make-ssavalue)))
-                    vals)
-          (let do-replace ((x e))
-            (if (or (atom? x) (quoted? x))
-                x
-                (if (eq? (car x) 'ssavalue)
-                    (or (get repl (cadr x) #f) x)
-                    (cons (car x)
-                          (map do-replace (cdr x))))))))))
+        (let do-replace ((x e) (in-lambda #f))
+          (cond ((atom? x) x)
+                ((and (memq (car x) '(symboliclabel symbolicgoto symbolicblock break))
+                      (not in-lambda))
+                 `(,(car x) ,(get labels (cadr x) (cadr x))
+                   ,@(map (lambda (y) (do-replace y #f)) (cddr x))))
+                ((quoted? x) x)
+                ((eq? (car x) 'ssavalue) (get ssavals (cadr x) x))
+                (else
+                 (let ((in-lambda (or in-lambda (eq? (car x) 'lambda))))
+                   (cons (car x)
+                         (map (lambda (y) (do-replace y in-lambda)) (cdr x))))))))))
 
 (define (convert-for-type-decl rhs t assert lam)
   (if (equal? t '(core Any))
@@ -4902,7 +4918,7 @@ f(x) = yt(x)
           #f
           (let ((restore-token (let loop ((s src-tokens))
                                  (if (not (pair? s))
-                                     (error "Attempt to jump into catch block"))
+                                     (error "attempt to jump into catch or finally block"))
                                  (if (eq? (cdr s) dest-tokens)
                                      (car s)
                                      (loop (cdr s))))))
@@ -5667,7 +5683,9 @@ f(x) = yt(x)
                         (if plist (set-car! (cdr point) `(leave ,@plist))))
                       (let ((pexc (pop-exc-expr src-catch-tokens target-catch-tokens)))
                         (if pexc (set-cdr! point (cons pexc (cdr point)))))))))
-              handler-goto-fixups)
+              ;; In order, to report an error in a `finally` block for the first copy of
+              ;; its code.  Only the second copy gets new labels
+              (reverse handler-goto-fixups))
     (let* ((stmts (reverse! code))
            (di    (definitely-initialized-vars stmts vi))
            (body  (cons 'block (filter (lambda (e)

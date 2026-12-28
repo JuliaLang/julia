@@ -258,17 +258,28 @@ function flatten_blocks(st::SyntaxTree)
     end
 end
 
-# Hack.  Used for assignment to variables with `decl`, since the type may change
-# between assignments.  flisp: renumber-assigned-ssavalues
+# Hack.  Used to repeat code: the type in assignments to variables with `decl`,
+# since it may change between assignments, and `finally` blocks.  Also makes new
+# labels for those defined in `st`.  flisp: renumber-assigned-ssavalues
 function renumber_assigned_ssavalues(ctx, st)
     ssamap = Dict{IdTag, IdTag}()
-    _find_assigned_ssavars!(ctx, ssamap, st)
-    isempty(ssamap) && return st
-    _replace_binding_ids(ctx, ssamap, st)
+    labels = Dict{NameKey, SyntaxContext}()
+    _find_assigned_ssavars!(ctx, ssamap, labels, st)
+    isempty(ssamap) && isempty(labels) && return st
+    _replace_binding_ids(ctx, ssamap, st, labels)
 end
-function _find_assigned_ssavars!(ctx, ssamap, st)
+function _find_assigned_ssavars!(ctx, ssamap, labels, st)
+    k = head(st)
+    if k === :symboliclabel
+        # All loops use the same two labels, also nested ones.  These are not renamed,
+        # because a `break` or `continue` in `st` can be for a loop around `st`
+        if !isnothing(labels) && !(syntax_name(st) in ("loop-exit", "loop-cont"))
+            labels[NameKey(st)] = new_internal_context(st)
+        end
+        return
+    end
     (is_leaf(st) || is_quoted(st)) && return
-    if head(st) == :(=) && head(st[1]) == :bindingid
+    if k == :(=) && head(st[1]) == :bindingid
         b = get_binding(ctx, st[1])
         if b.is_ssa
             ssamap[b.id] = syntax_id(ssavar(ctx, st[1], b.name))
@@ -277,15 +288,23 @@ function _find_assigned_ssavars!(ctx, ssamap, st)
                 ctx.bindings, b.node_id, b.name, :typevar).id
         end
     end
-    foreach(e->_find_assigned_ssavars!(ctx, ssamap, e), children(st))
+    # `break` only refers to its label.  The labels in a lambda are its own.
+    args = k === :break ? children(st)[2:end] : children(st)
+    labels2 = k === :lambda ? nothing : labels
+    foreach(e->_find_assigned_ssavars!(ctx, ssamap, labels2, e), args)
 end
-function _replace_binding_ids(ctx, ssamap, st)
-    if head(st) == :bindingid
+function _replace_binding_ids(ctx, ssamap, st, labels=nothing)
+    k = head(st)
+    if k == :bindingid
         id = get(ssamap, syntax_id(st), nothing)
         isnothing(id) ? st : newleaf(st, :bindingid, id)
+    elseif k === :symboliclabel || k === :symbolicgoto
+        sc = isnothing(labels) ? nothing : get(labels, NameKey(st), nothing)
+        isnothing(sc) ? st : @mknode(st; context=sc)
     elseif is_leaf(st) || is_quoted(st)
         st
     else
-        mapchildren(e->_replace_binding_ids(ctx, ssamap, e), st)
+        labels2 = k === :lambda ? nothing : labels
+        mapchildren(e->_replace_binding_ids(ctx, ssamap, e, labels2), st)
     end
 end

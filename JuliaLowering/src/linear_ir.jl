@@ -186,7 +186,7 @@ function compile_pop_exception(ctx, srcref, src_tokens, dest_tokens)
     # It's enough to check the token on the top of the dest stack.
     n = length(dest_tokens)
     jump_ok = n == 0 || (n <= length(src_tokens) && syntax_id(dest_tokens[n]) == syntax_id(src_tokens[n]))
-    jump_ok || throw(LoweringError(srcref, "attempt to jump into catch block"))
+    jump_ok || throw(LoweringError(srcref, "attempt to jump into catch or finally block"))
     if n < length(src_tokens)
         @ast ctx srcref [:pop_exception src_tokens[n+1]]
     else
