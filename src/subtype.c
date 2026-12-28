@@ -1777,7 +1777,22 @@ static int var_gt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, jl_param_pos_t par
     // when the var is pinned (`lb === ub`), `a <= ub` was just checked and a
     // join picking `a` proves `lb <= a`, i.e. `a` respells the same type
     int pinned = (bb->lb == bb->ub && bb->lb != jl_bottom_type);
-    jl_value_t *lb = simple_join(bb->lb, a);
+    jl_value_t *lb;
+    if (!jl_is_type(a) && !jl_is_typevar(a) && jl_has_free_typevars(bb->lb)) {
+        // `a` is a value, like a length, and a variable in the lower bound could allow it.
+        if (param == PARAM_INVARIANT) { // `b` is equal to `a`
+            if (!subtype_ccheck(bb->lb, a, e))
+                return 0;
+            lb = a;
+        }
+        else {
+            // `b` can be `a` or `Any`. No lower bound says that, but an intersection may be too large.
+            lb = e->intersection ? bb->lb : (jl_value_t*)jl_any_type;
+        }
+    }
+    else {
+        lb = simple_join(bb->lb, a);
+    }
     JL_GC_PUSH1(&lb);
     // keep the existing spelling unless `a`'s is more authoritative (see `lb_spell`)
     if (lb == a && spell <= bb->lb_spell && (pinned || is_respelling(bb->lb, a)))
@@ -5034,12 +5049,35 @@ static jl_value_t *intersect_union(jl_value_t *x, jl_uniontype_t *u, jl_stenv_t 
 
 static int subtype_in_env_existential(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAFEPOINT;
 
+// Whether the variables in the lower bound of `bb` allow the value `v`. This doesn't give them `v` as an
+// upper bound, since a variable in the result can't have such a bound.
+static int lb_allows_const(jl_varbinding_t *bb, jl_value_t *v JL_MAYBE_UNROOTED, jl_stenv_t *e) JL_CANSAFEPOINT
+{
+    if (!jl_has_free_typevars(bb->lb))
+        return 1;
+    jl_savedenv_t se;
+    JL_GC_PUSH1(&v);
+    save_env(e, &se, 1);
+    int issub = subtype_in_env_existential(bb->lb, v, e);
+    restore_env(e, &se, 1);
+    free_env(&se);
+    JL_GC_POP();
+    return issub;
+}
+
 // set a variable to a non-type constant
 static jl_value_t *set_var_to_const(jl_varbinding_t *bb, jl_value_t *v JL_MAYBE_UNROOTED, jl_stenv_t *e, int R, jl_param_pos_t param) JL_CANSAFEPOINT
 {
     int offset = R ? -e->Loffset : e->Loffset;
+    if (offset == 0 && param != PARAM_NONE) {
+        JL_GC_PUSH1(&v);
+        int allowed = lb_allows_const(bb, v, e);
+        JL_GC_POP();
+        if (!allowed)
+            return jl_bottom_type;
+    }
     if (offset == 0 && (param == PARAM_NONE || (e->optional_element &&
-            (jl_has_free_typevars(bb->var->ub) || jl_has_free_typevars(bb->ub))))) {
+            (jl_has_free_typevars(bb->var->ub) || jl_has_free_typevars(bb->ub) || jl_has_free_typevars(bb->lb))))) {
         // Only check that `v` fits, but don't set the variable. With PARAM_NONE, `v` is only the bound
         // of another variable, or a member of a union. And what holds for an element that may not
         // exist must not be required of the other arguments (this is only done for a variable that is
@@ -5067,7 +5105,7 @@ static jl_value_t *set_var_to_const(jl_varbinding_t *bb, jl_value_t *v JL_MAYBE_
         else
             return jl_bottom_type;
     }
-    else if (bb->lb == jl_bottom_type && offset == 0) {
+    else if ((bb->lb == jl_bottom_type || jl_has_free_typevars(bb->lb)) && offset == 0) {
         // The upper bound can be another variable `S`. The check then joins `v` into the lower
         // bound of `S`, which can still be `v` or `Any` (only `v` if `S` is a length).
         JL_GC_PUSH1(&v);
@@ -5574,7 +5612,7 @@ static int has_typevar_via_flatten_env(jl_value_t *x, jl_tvar_t *t, jl_ivarbindi
 // Whether a length can be between these bounds: they are Bottom and Any, or contain other variables
 static int is_length_bounds(jl_value_t *lb, jl_value_t *ub) JL_NOTSAFEPOINT
 {
-    return (lb == jl_bottom_type || jl_is_typevar(lb)) &&
+    return (lb == jl_bottom_type || jl_has_free_typevars(lb)) &&
            (ub == (jl_value_t*)jl_any_type || jl_has_free_typevars(ub));
 }
 
@@ -5679,7 +5717,8 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
     // result here never contains one.
     assert(!jl_is_intersecttype(vb->ub));
     // try to reduce var to a single value
-    if (jl_is_long(vb->ub) && jl_is_typevar(vb->lb)) {
+    if (jl_is_long(vb->ub) && (jl_is_typevar(vb->lb) || (vb->intvalued && vb->lb == jl_bottom_type))) {
+        // the only length below the upper bound `3` is `3`
         varval = vb->ub;
     }
     else if (bounds_pin_var(vb->lb, vb->ub)) {
