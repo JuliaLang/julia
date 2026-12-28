@@ -1566,6 +1566,45 @@ end
     @test Float16(0) in r
 end
 
+@testset "all elements of a range of $T are in it" for T in (Float16, Float32)
+    # the step and the index of an element are more precise than a `T`
+    for r in (range(T(0), T(1), 1000), range(T(-3), T(2), 777), 0.5 .+ T(0.25) .* (1:100))
+        @test all(in(r), r)
+        @test all(in(reverse(r)), r)
+        @test all(in(r[10:90]), r[10:90])
+        @test !(nextfloat(r[60]) in r)
+        @test all(i -> searchsorted(r, r[i]) == i:i, eachindex(r))
+        @test all(i -> searchsorted(reverse(r), reverse(r)[i]; rev=true) == i:i, eachindex(r))
+    end
+    n = T === Float16 ? 5000 : 10^8
+    r = range(T(-1), T(1), n)
+    @test all(i -> (@inferred in(r[i], r)), n ÷ 10 * 4 .+ (1:1000))
+    @test !(T(1.5) in r)
+    @test !(T(NaN) in r)
+    # The step is about as small as the distance of the numbers. In the first range, 1 is the value
+    # of an element that is not the closest one, and the ends of the second one are rounded.
+    x = one(T)
+    r = range(prevfloat(x, 8), nextfloat(x, 4), 10)
+    @test x in r
+    @test all(in(r), r)
+    for L in (Int, UInt)
+        r = range(prevfloat(x, 8), nextfloat(x), L(12))[2:11]
+        @test all(in(r), r)
+        @test all(x -> r[searchsortedfirst(r, x)] == r[searchsortedlast(r, x)] == x, r)
+    end
+    # a `T` can't represent the step
+    x = floatmin(T)
+    r = StepRangeLen{T}(Float64(x), Float64(eps(x))/3, 10)
+    @test step(r) == 0
+    @test all(in(r), r)
+    @test !(x + Float64(eps(x))/2 in r)
+    @test r[searchsortedfirst(r, nextfloat(x))] == nextfloat(x)
+    # the step is much smaller than the rounding error of the elements
+    r = StepRangeLen{T}(1 + 2.0^-30, 1e-30, 3)
+    @test one(T) in r
+    @test !(nextfloat(one(T)) in r)
+end
+
 @testset "LinRange ops" begin
     @test 2*LinRange(0,3,4) == LinRange(0,6,4)
     @test LinRange(0,3,4)*2 == LinRange(0,6,4)

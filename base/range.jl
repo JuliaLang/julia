@@ -821,12 +821,19 @@ function step(r::LinRange{<:_RangeWrappingInteger})
 end
 step(r::LinRange{Float16}) = Float16(_first_and_step(r)[2])
 
-# `(first(r), step(r))`, to find an element or to add up all of them. A `Float16` can't represent
-# large indices, and the step of a long `LinRange` isn't precise enough in one, so use `Float64`s.
-_first_and_step(r::AbstractRange) = (first(r), step(r))
-function _first_and_step(r::LinRange{Float16})
+# `(f, step(r))` for `f = first(r)`, to find an element or to add up all of them. A `Float16` can't
+# represent large indices, and the step of a long range isn't precise enough in one. The same holds
+# for the indices of very long ranges of `Float32`s. The elements of these ranges are computed with
+# `Float64`s and then rounded, so use `Float64`s that aren't rounded.
+_first_and_step(r::AbstractRange, f=first(r)) = (f, step(r))
+function _first_and_step(r::LinRange{Float16}, _=nothing)
     a, b = Float64(first(r)), Float64(last(r))
     return (a, (b - a)/r.lendiv)
+end
+const _NarrowStepRangeLen{T<:Union{Float16,Float32}} = StepRangeLen{T,<:Any,<:Union{Float64,Integer}}
+function _first_and_step(r::_NarrowStepRangeLen, _=nothing)
+    st = Float64(r.step)
+    return (Float64(r.ref) + _range_offset(oneunit(r.offset), r.offset, st), st)
 end
 
 # high-precision step
@@ -1675,6 +1682,20 @@ function _in_range(x, r::AbstractRange)
     iszero(st) && return true
     n = round(Integer, (x - f) / st) + 1
     n >= 1 && n <= length(r) && r[n] == x
+end
+function _in_range(x, r::_NarrowStepRangeLen{T}) where {T<:Union{Float16,Float32}}
+    isempty(r) && return false
+    f, l = first(r), last(r)
+    f <= x <= l || l <= x <= f || return false
+    f == l && return true # also if the step is so tiny that `x - f0` is a huge number of steps
+    f0, st = _first_and_step(r)
+    n = round(Integer, (x - f0) / st) + 1
+    n >= 1 && n <= length(r) && r[n] == x && return true
+    # If the step is about as small as the distance between two numbers, then an element next to
+    # `r[n]` can round to `x` although `r[n]` doesn't, and `n` can be beyond the ends, which are
+    # rounded, too.
+    abs(st) > Float64(eps(T)) * max(abs(f), abs(l), floatmin(T)) && return false
+    return any(i -> r[i] == x, clamp(n - 1, 1, length(r)):clamp(n + 1, 1, length(r)))
 end
 in(x::Real, r::AbstractRange{<:Real}) = _in_range(x, r)
 # This method needs to be defined separately since -(::T, ::T) can be implemented
