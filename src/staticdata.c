@@ -2976,7 +2976,7 @@ static void jl_strip_all_codeinfos(jl_array_t *mod_array) JL_CANSAFEPOINT
     jl_foreach_reachable_mtable(strip_all_codeinfos_mt, mod_array, NULL);
 }
 
-static int strip_module(jl_module_t *m, jl_sym_t *docmeta_sym) JL_CANSAFEPOINT
+static int strip_module(jl_module_t *m, jl_sym_t *docmeta_sym, jl_datatype_t *docmeta_type) JL_CANSAFEPOINT JL_GC_DISABLED
 {
     size_t world = jl_atomic_load_relaxed(&jl_world_counter);
     jl_svec_t *table = jl_atomic_load_relaxed(&m->bindings);
@@ -2991,24 +2991,15 @@ static int strip_module(jl_module_t *m, jl_sym_t *docmeta_sym) JL_CANSAFEPOINT
                 jl_module_t *child = (jl_module_t*)v;
                 if (child != m && child->parent == m && child->name == name) {
                     // this is the original/primary binding for the submodule
-                    if (!strip_module(child, docmeta_sym))
+                    if (!strip_module(child, docmeta_sym, docmeta_type))
                         return 0;
                 }
             }
-        }
-        if (name == docmeta_sym) {
-            if (jl_atomic_load_relaxed(&b->value))
-                record_field_change((jl_value_t*)b, (jl_value_t**)&b->value, jl_nothing);
-            // TODO: this is a pretty stupidly unsound way to do this, but it is way to late here to do this correctly (by calling delete_binding and getting an updated world age then dropping all partitions from older worlds)
-            jl_binding_partition_t *bp = jl_atomic_load_relaxed(&b->partitions);
-            // The last partition's `next` holds a backreference to `b`, so stop
-            // when we reach something that is no longer a partition.
-            while (bp && jl_is_binding_partition((jl_value_t*)bp)) {
-                if (jl_bkind_is_defined_constant(jl_binding_kind(bp))) {
-                    // XXX: bp->kind = PARTITION_KIND_UNDEF_CONST;
-                    record_field_change((jl_value_t*)bp, (jl_value_t**)&bp->restriction, NULL);
-                }
-                bp = jl_atomic_load_relaxed(&bp->next);
+            else if (name == docmeta_sym && jl_typeis(v, docmeta_type)) {
+                // Write an empty `IdDict` in place of the docstrings, so that the binding is
+                // still a valid constant, and docstrings can be added after loading the image.
+                jl_value_t *fields[] = {jl_an_empty_memory_any, jl_box_long(0), jl_box_long(0)}; // ht, count, ndel
+                record_object_change(v, jl_new_structv(docmeta_type, fields, 3));
             }
         }
     }
@@ -3016,22 +3007,24 @@ static int strip_module(jl_module_t *m, jl_sym_t *docmeta_sym) JL_CANSAFEPOINT
 }
 
 
-static void jl_strip_all_docmeta(jl_array_t *mod_array) JL_CANSAFEPOINT
+static void jl_strip_all_docmeta(jl_array_t *mod_array) JL_CANSAFEPOINT JL_GC_DISABLED
 {
     jl_sym_t *docmeta_sym = NULL;
+    jl_datatype_t *docmeta_type = NULL;
     if (jl_base_module) {
         jl_value_t *docs = jl_get_global(jl_base_module, jl_symbol("Docs"));
         if (docs && jl_is_module(docs)) {
             docmeta_sym = (jl_sym_t*)jl_get_global((jl_module_t*)docs, jl_symbol("META"));
+            docmeta_type = (jl_datatype_t*)jl_get_global((jl_module_t*)docs, jl_symbol("METAType"));
         }
     }
-    if (!docmeta_sym)
+    if (!docmeta_sym || !docmeta_type)
         return;
     for (size_t i = 0; i < jl_array_nrows(mod_array); i++) {
         jl_module_t *m = (jl_module_t*)jl_array_ptr_ref(mod_array, i);
         assert(jl_is_module(m));
         if (m->parent == m) // some toplevel modules (really just Base) aren't actually
-            strip_module(m, docmeta_sym);
+            strip_module(m, docmeta_sym, docmeta_type);
     }
 }
 

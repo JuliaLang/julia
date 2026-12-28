@@ -2442,6 +2442,18 @@ end
         if isfile(joinpath(dir, "sys.o.a"))
             Base.Linking.link_image(joinpath(dir, "sys.o.a"), joinpath(dir, "sys.so"))
             @test readchomp(`$(Base.julia_cmd()) -t1,0 -J $(dir)/sys.so -E 'hasmethod(sort, (Vector{Int},), (:dims,))'`) == "true"
+            # the image has no docstrings, but modules can still be documented (#61351)
+            code = """
+                import Base.Docs
+                f() = 1
+                g() = 2
+                print(Docs.hasdoc(Base, :sort), Docs.hasdoc(@__MODULE__, :f))
+                @doc "new docs" f
+                @doc (@doc f) g
+                Core.eval(Base, :(@doc "new docs" sort))
+                print(Docs.hasdoc(Base, :sort), Docs.hasdoc(@__MODULE__, :g))
+                """
+            @test test_read_success(`$(Base.julia_cmd()) -t1,0 -J $(dir)/sys.so -e $code`) == "falsefalsetruetrue"
         end
     end
 end
