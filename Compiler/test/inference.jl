@@ -1850,6 +1850,35 @@ f19957(::Any...) = "no"
 g19957(x) = f19957(x...)
 @test Base.return_types(g19957, (Int,)) == Any[Int8]
 
+# a splat of a value that may be something that can't be iterated
+splat_maybe_nothing(c) = (v = c ? nothing : 5; (v...,))
+splat_maybe_nothing_unused(c) = (v = c ? nothing : 5; (v...,); nothing)
+splat_maybe_nothing_sum(c) = (v = c ? nothing : 5; +(1, v..., v...))
+@test splat_maybe_nothing(false) === (5,)
+@test splat_maybe_nothing_sum(false) === 11
+@test_throws MethodError splat_maybe_nothing(true)
+@test_throws MethodError splat_maybe_nothing_unused(true)
+@test_throws MethodError splat_maybe_nothing_sum(true)
+
+# a splat depends on the methods of `iterate`, also if they don't exist yet, or if there is no call to infer or inline
+struct IterateLater1; end
+struct IterateLater2; end
+struct IterateLater3; end
+splat_later(x) = (x...,)
+splat_later_union(c) = (v = c ? IterateLater2() : 5; (v...,))
+splat_later_vararg(a, b) = (a..., b...)[2]
+Base.iterate(::IterateLater3) = (7, nothing)
+Base.iterate(::IterateLater3, ::Nothing) = nothing
+@test_throws MethodError splat_later_union(true)
+@test splat_later_vararg([1], IterateLater3()) === 7
+Base.iterate(::IterateLater2, s=1) = s > 2 ? nothing : (s, s + 1)
+Base.iterate(::IterateLater3) = ("s", nothing)
+@test splat_later_union(true) === (1, 2)
+@test splat_later_vararg([1], IterateLater3()) === "s"
+@test_throws MethodError splat_later(IterateLater1())
+Base.iterate(::IterateLater1, s=1) = s > 2 ? nothing : (s, s + 1)
+@test splat_later(IterateLater1()) === (1, 2) # used to crash
+
 # Inference for some type-level computation
 fUnionAll(::Type{T}) where {T} = Type{S} where S <: T
 @inferred fUnionAll(Real) == Type{T} where T <: Real
