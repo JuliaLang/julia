@@ -112,7 +112,8 @@ typedef struct jl_varbinding_t {
     int8_t intvalued; // intvalued: must be integer-valued; i.e. occurs as N in Vararg{_,N}
     int8_t limited;
     int8_t intersected; // whether this variable has been intersected
-    int8_t widened_to_kind;   // Type{X} was widened to a union of kinds
+    int8_t widened_to_kind;   // Type{X} was widened: 1 to a union of kinds,
+                              // 2 to all types in `ub` (see `widen_Type_to_union`)
     int8_t lb_certainty; // strongest channel (jl_bound_certainty_t) through which a
                          // lower-bound contribution arrived; a type-valued binding
                          // below BOUND_EGAL is only known up to `==` (#61323) and is
@@ -147,7 +148,7 @@ typedef struct jl_varbinding_t {
     // array of typevars that our bounds depend on, whose UnionAlls need to be
     // moved outside ours.
     jl_array_t *innervars;
-    jl_unionall_t *ua;      // the UnionAll, for computing `body_occurs_inv` on demand
+    jl_unionall_t *ua;      // the UnionAll, for computing facts about it on demand
     struct jl_varbinding_t *prev;
 } jl_varbinding_t;
 
@@ -1743,28 +1744,44 @@ static jl_value_t *widen_Type_if_concrete(jl_value_t *t JL_PROPAGATES_ROOT, jl_s
 }
 
 static int try_subtype_in_env_existential(jl_value_t *a, jl_value_t *b, jl_stenv_t *e) JL_CANSAFEPOINT;
+static jl_value_t *intersect_aside(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, int depth) JL_CANSAFEPOINT;
+static int occurs_in_other_bound(jl_varbinding_t *vb) JL_NOTSAFEPOINT;
 
 // Map Type{X} to kind type (DataType, UnionAll, Union, TypeofBottom) over union
-// only if the widened kind satisfies `bound` , otherwise leave unchanged
-static jl_value_t *widen_Type_to_union(jl_value_t *t, jl_value_t *bound, jl_stenv_t *e) JL_CANSAFEPOINT
+// if `X` isn't a variable or a union with one, and the kind satisfies `bb->ub`.
+// Otherwise map it to all types in `bb->ub`. If another variable has `bb->var` in
+// a bound, do that for a kind, too: `bb->var` can also be `Type{X}`, and that
+// bound may only hold for `Type{X}`, not for its kind (`Type{Union{}}` is `==`
+// to its kind).
+static jl_value_t *widen_Type_to_union(jl_value_t *t, jl_varbinding_t *bb, jl_stenv_t *e) JL_CANSAFEPOINT
 {
-    if (jl_is_some_Type(t) && !jl_is_typevar(jl_some_Type_T(t))) {
+    if (jl_is_some_Type(t) || jl_is_kind(t)) {
         // This runs in the existential (intersection) direction only, where
         // the tag selects the (nonempty) tag-homogeneous slice of `Type{X}`'s
         // members as the witness for the variable, so widening the bound to
         // the tag remains a valid choice under `==`-class semantics (#33136);
         // the result may then under-represent members of other tags, as
         // intersection always could for diagonal variables.
-        jl_value_t *w = jl_typeof(jl_some_Type_T(t));
-        if (!try_subtype_in_env_existential(w, bound, e))
-            return t;
-        return w;
+        if (is_typeofbottom_typealias(t) || !occurs_in_other_bound(bb)) {
+            if (jl_is_kind(t))
+                return t;
+            jl_value_t *X = jl_some_Type_T(t);
+            // `Union{Int,S}` is the DataType `Int` for `S == Int`
+            if (!jl_is_typevar(X) && !(jl_is_uniontype(X) && jl_has_free_typevars(X)) &&
+                try_subtype_in_env_existential(jl_typeof(X), bb->ub, e))
+                return jl_typeof(X);
+        }
+        bb->widened_to_kind = 2;
+        if (bb->lb != jl_bottom_type && !jl_is_some_Type(bb->lb) && !is_kind_or_anytype(bb->lb))
+            return bb->ub; // `bb->lb` may have values that are not types
+        jl_value_t *w = intersect_aside(bb->ub, (jl_value_t*)jl_anytype_type, e, bb->depth0);
+        return w == jl_bottom_type ? t : w;
     }
     if (jl_is_uniontype(t)) {
         jl_value_t *wa = NULL, *wb = NULL;
         JL_GC_PUSH2(&wa, &wb);
-        wa = widen_Type_to_union(((jl_uniontype_t*)t)->a, bound, e);
-        wb = widen_Type_to_union(((jl_uniontype_t*)t)->b, bound, e);
+        wa = widen_Type_to_union(((jl_uniontype_t*)t)->a, bb, e);
+        wb = widen_Type_to_union(((jl_uniontype_t*)t)->b, bb, e);
         if (wa != ((jl_uniontype_t*)t)->a || wb != ((jl_uniontype_t*)t)->b)
             wa = simple_join(wa, wb);
         else
@@ -1776,7 +1793,7 @@ static jl_value_t *widen_Type_to_union(jl_value_t *t, jl_value_t *bound, jl_sten
         jl_unionall_t *u = (jl_unionall_t*)t;
         jl_value_t *body = NULL;
         JL_GC_PUSH1(&body);
-        body = widen_Type_to_union(u->body, bound, e);
+        body = widen_Type_to_union(u->body, bb, e);
         if (body != u->body && !jl_has_typevar(body, u->var)) {
             JL_GC_POP();
             return body;
@@ -5004,18 +5021,19 @@ static jl_value_t *intersect_var(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int
     }
     bb->constraint_used = 1;
     if (bb->constraintkind == 1) {
-        if (!jl_is_some_Type(ub) && !jl_is_uniontype(ub) && !jl_is_unionall(ub)) {
+        if (!jl_is_some_Type(ub) && !jl_is_kind(ub) && !jl_is_uniontype(ub) && !jl_is_unionall(ub)) {
             // this branch is a fast path if there are no `Type`s and not needed for correctness
             set_bound(&bb->ub, ub, b, e);
             return (jl_value_t*)b;
         }
         jl_value_t *ub2 = NULL;
         JL_GC_PUSH2(&ub, &ub2);
-        ub2 = widen_Type_to_union(ub, bb->ub, e);
+        ub2 = widen_Type_to_union(ub, bb, e);
         if (ub2 != ub) {
             set_bound(&bb->ub, ub2, b, e);
-            if (jl_is_concrete_type(ub2)) {
-                // all members widened to the same concrete kind
+            if (jl_is_concrete_type(ub2) || bb->widened_to_kind == 2) {
+                // all members widened to the same concrete kind, or `b` would
+                // lose which types they are
                 JL_GC_POP();
                 return ub;
             }
@@ -5244,8 +5262,10 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
     }
     // TODO: `vb.occurs_cov == 1`, we could also substitute Tuple{<:X} => Tuple{X},
     // but it may change some ambiguity errors so we don't need to do it yet.
-    else if (cov_count(vb) && is_leaf_bound(vb->ub) && !jl_has_free_typevars(vb->ub)) {
-        // replace T<:x with x in covariant position when possible
+    else if (cov_count(vb) && is_leaf_bound(vb->ub) && !jl_has_free_typevars(vb->ub) &&
+             !(jl_is_kind(vb->ub) && !is_typeofbottom_typealias(vb->ub) && occurs_in_other_bound(vb))) {
+        // replace T<:x with x in covariant position when possible (not for a kind
+        // if `T` is in a bound of another variable, see `widen_Type_to_union`)
         varval = vb->ub;
     }
 
@@ -5719,6 +5739,21 @@ static int var_occurs_in_inner_ub_visit(jl_value_t *v, int pos, jl_typeenv_t *bi
 
 JL_TYPE_WALKER(var_occurs_in_inner_ub, var_occurs_in_inner_ub_visit)
 
+static int var_occurs_in_inner_bound_visit(jl_value_t *v, int pos, jl_typeenv_t *binders, void *var) JL_NOTSAFEPOINT
+{
+    if (v == (jl_value_t*)var)
+        return (pos & (JL_WALK_UB | JL_WALK_LB)) != 0;
+    return var_occurs_in_inner_ub_visit(v, pos, binders, var);
+}
+
+JL_TYPE_WALKER(var_occurs_in_inner_bound, var_occurs_in_inner_bound_visit)
+
+// does another variable have `vb->var` in one of its bounds?
+static int occurs_in_other_bound(jl_varbinding_t *vb) JL_NOTSAFEPOINT
+{
+    return var_occurs_in_inner_bound(vb->ua->body, 0, NULL, vb->ua->var);
+}
+
 static int never_occurs_in_inside_ub(jl_value_t *v, jl_tvar_t *var) JL_NOTSAFEPOINT
 {
     return !var_occurs_in_inner_ub(v, 0, NULL, var);
@@ -5787,6 +5822,7 @@ static jl_value_t *intersect_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_
     save_env(e, &se, 1);
     size_t *outer_ninner = (size_t*)alloca(current_env_length(e) * sizeof(size_t));
     snapshot_env_extra(e, outer_ninner);
+    int narrowed = 0;
     int noinv = !body_occurs_inv;
     if (is_leaf_typevar(u->var) && noinv && unionall_always_cov(u, param))
         vb.constraintkind = 1;
@@ -5818,27 +5854,30 @@ static jl_value_t *intersect_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_
             reintersection = 0;
         if (reintersection) {
             if (constraint1 == 1) {
+                // start with the concrete type that all positions share, if there is one
+                narrowed = vb.widened_to_kind && is_leaf_bound(vb.ub);
                 vb.lb = vb.var->lb;
-                vb.ub = vb.var->ub;
+                if (!narrowed)
+                    vb.ub = vb.var->ub;
             }
             restore_env(e, &se, vb.constraintkind == 1 ? 1 : 0);
             vb.occurs = vb.occurs_cov = vb.occurs_inv = vb.cov_diag = 0;
             res = intersect_unionall_(t, u, e, R, param, &vb);
         }
     }
-    if (res != jl_bottom_type && vb.constraintkind == 1 && vb.widened_to_kind == 1) {
-        // a `Type` was widened to a non-concrete kind union during intersection
+    if (res != jl_bottom_type && vb.constraintkind == 1 && vb.widened_to_kind) {
+        // a `Type` was widened to a non-concrete type during intersection
         if (cov_count(&vb) > 1) {
             // diagonal: reintersect if able to narrow across positions to a leaf bound
             // otherwise use original (possibly non-precise) bound
-            if (is_leaf_bound(vb.ub)) {
+            if (!narrowed && is_leaf_bound(vb.ub)) {
                 restore_env(e, &se, 1);
                 vb.lb = vb.var->lb;
                 vb.occurs = vb.occurs_cov = vb.occurs_inv = vb.cov_diag = 0;
                 res = intersect_unionall_(t, u, e, R, param, &vb);
             }
         }
-        else {
+        else if (vb.widened_to_kind == 1) {
             // actually non-diagonal: reintersect without widening or constraint
             restore_env(e, &se, 1);
             vb.lb = vb.var->lb;
@@ -7062,6 +7101,27 @@ static int might_intersect_concrete(jl_value_t *a) JL_NOTSAFEPOINT
     return 0;
 }
 
+// An argument `x::T` can be a type that satisfies the bound `ub` of `T`, while the value
+// of `T` is the kind of `x`. Can it be outside of `ub`, as `DataType` is for `Type{<:Real}`?
+static int kind_violates_bound(jl_value_t *ub) JL_CANSAFEPOINT
+{
+    jl_value_t *t = jl_unwrap_unionall(ub);
+    if (jl_is_typevar(t))
+        return kind_violates_bound(((jl_tvar_t*)t)->ub);
+    if (jl_is_uniontype(t)) {
+        jl_value_t *member = jl_rewrap_unionall(((jl_uniontype_t*)t)->a, ub);
+        JL_GC_PUSH1(&member);
+        int violates = kind_violates_bound(member);
+        if (!violates) {
+            member = jl_rewrap_unionall(((jl_uniontype_t*)t)->b, ub);
+            violates = kind_violates_bound(member);
+        }
+        JL_GC_POP();
+        return violates;
+    }
+    return jl_is_some_Type(t) && !jl_types_equal(ub, (jl_value_t*)jl_type_type);
+}
+
 // sets *issubty to 1 iff `a` is a subtype of `b`
 jl_value_t *jl_type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t **penv, int *issubty)
 {
@@ -7157,7 +7217,10 @@ jl_value_t *jl_type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t *
         jl_unionall_t *ub = (jl_unionall_t*)b;
         while (jl_is_unionall(ub)) {
             int constrained = constrains_param_static(ub->var, ub->body, 1);
-            env[i++] = wrap_tvar_env((jl_value_t*)ub->var, constrained);
+            // if the value can violate the bound, use a variable without one
+            jl_tvar_t *v = !unionall_body_occurs_inv(ub) && kind_violates_bound(ub->var->ub) ?
+                           ((jl_unionall_t*)jl_type_type)->var : ub->var;
+            env[i++] = wrap_tvar_env((jl_value_t*)v, constrained);
             ub = (jl_unionall_t*)ub->body;
         }
         sz = szb;
