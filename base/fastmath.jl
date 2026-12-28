@@ -100,8 +100,13 @@ const rewrite_op =
          :^= => :^)
 
 function make_fastmath(expr::Expr)
-    if expr.head === :quote
+    if expr.head === :quote || expr.head === :inert
         return expr
+    elseif expr.head === :isdefined || expr.head === :isglobal
+        # from `@isdefined` or `@invokelatest`: the argument has to stay a name
+        return expr
+    elseif expr.head === :var"hygienic-scope"
+        return make_fastmath_escaped(expr, 0)
     elseif expr.head === :call && expr.args[1] === :^
         ea = expr.args
         if length(ea) >= 3 && isa(ea[3], Int)
@@ -132,6 +137,39 @@ function make_fastmath(symb::Symbol)
 end
 make_fastmath(expr) = expr
 
+# `expr` is the result of a macro in the argument of `@fastmath`. Change only the parts that
+# come from the argument, which are escaped, and not the code that the macro added.
+# `scopes` is the number of macros around `expr` that it is not escaped from.
+function make_fastmath_escaped(@nospecialize(expr), scopes::Int)
+    isa(expr, Expr) || return expr
+    if expr.head === :quote || expr.head === :inert
+        return expr
+    elseif expr.head === :var"hygienic-scope"
+        scopes += 1
+    elseif expr.head === :escape
+        scopes -= 1
+        scopes == 0 && return Expr(:escape, make_fastmath(expr.args[1]))
+    end
+    let scopes = scopes # a closure that captures the reassigned argument needs a `Box`
+        Base.exprarray(expr.head, Base.mapany(arg -> make_fastmath_escaped(arg, scopes), expr.args))
+    end
+end
+
+# Apply `make_fastmath` to the argument of each `@.` in `expr`. This has to be done before the
+# `@.` is expanded, since `make_fastmath` doesn't replace the `.+` that it makes from a `+`.
+make_fastmath_dot(expr) = expr
+function make_fastmath_dot(expr::Expr)
+    if expr.head === :quote
+        return expr
+    elseif expr.head === :macrocall && is_dot_macro(expr.args[1])
+        return make_fastmath(expr)
+    end
+    Base.exprarray(expr.head, Base.mapany(make_fastmath_dot, expr.args))
+end
+is_dot_macro(name) = name === Symbol("@__dot__")
+is_dot_macro(name::GlobalRef) = is_dot_macro(name.name)
+is_dot_macro(name::Expr) = name.head === :. && name.args[end] == QuoteNode(Symbol("@__dot__"))
+
 """
     @fastmath expr
 
@@ -150,6 +188,10 @@ such as `+` or `sin` in `expr` are replaced with calls to their counterparts in
 refer to in the current scope. For arguments without a fast-math implementation,
 these fall back to the `Base` functions (e.g. `Base.sin`).
 
+Macro calls in `expr` are expanded before the transformation. In their results, only the
+code that comes from `expr` is transformed, not the code that the macros add. Quoted code
+is not transformed.
+
 # Examples
 ```jldoctest
 julia> @fastmath 1+2
@@ -163,7 +205,17 @@ julia> @macroexpand @fastmath sin(x) + y
 ```
 """
 macro fastmath(expr)
-    make_fastmath(esc(expr))
+    # Other macros have to get their arguments as they were written, so expand them first
+    try
+        expr = macroexpand(__module__, make_fastmath_dot(expr); legacyscope=false)
+    catch err
+        # `macroexpand` can't call every macro. If `@fastmath` is in the result of another macro,
+        # `expr` may call a macro that is only defined in the module of that macro, which isn't
+        # known here (UndefVarError). And macros of `EXPERIMENTAL_EDITION` don't take an `Expr`
+        # (MethodError). Leave the macros to the caller then, and transform their arguments.
+        err isa Union{UndefVarError, MethodError} || rethrow()
+    end
+    esc(make_fastmath(expr))
 end
 
 
