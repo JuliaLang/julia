@@ -644,6 +644,254 @@ join:
   ret void
 }
 
+declare void @one_arg_boxed(ptr addrspace(10))
+declare i32 @sigsetjmp(ptr, i32) returns_twice
+declare token @llvm.julia.gc_preserve_begin(...)
+declare void @llvm.julia.gc_preserve_end(token)
+
+; Irreducible two-entry loop with roots defined in entry and both loop blocks.
+define void @irreducible_cfg(i1 %c0, i1 %c1, i1 %c2, i64 %a) {
+; CHECK-LABEL: @irreducible_cfg
+; CHECK: %gcframe = call ptr @julia.new_gc_frame(i32 3)
+; FINAL-LABEL: @irreducible_cfg
+; FINAL: %gcframe = alloca ptr addrspace(10), i32 5
+entry:
+  %pgcstack = call {}*** @julia.get_pgcstack()
+  %e = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  br i1 %c0, label %L1, label %L2
+
+L1:
+  %p1 = phi ptr addrspace(10) [ %e, %entry ], [ %v2, %L2 ]
+  %v1 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  call void @boxed_simple(ptr addrspace(10) %e, ptr addrspace(10) %p1)
+  call void @one_arg_boxed(ptr addrspace(10) %v1)
+  br i1 %c1, label %L2, label %exit
+
+L2:
+  %p2 = phi ptr addrspace(10) [ %e, %entry ], [ %v1, %L1 ]
+  %v2 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  call void @boxed_simple(ptr addrspace(10) %e, ptr addrspace(10) %p2)
+  call void @one_arg_boxed(ptr addrspace(10) %v2)
+  br i1 %c2, label %L1, label %exit
+
+exit:
+  ret void
+}
+
+; Callee-rooted call in the middle of a BB creates a safepoint live-range hole:
+; %x is live at SP1, excluded at SP2 (callee-rooted), and live again at SP3,
+; while %z is live only at SP2 (inside %x's hole) and must not reuse %x's slot.
+define void @callee_root_hole_single_bb(i64 %a, ptr %out) {
+; CHECK-LABEL: @callee_root_hole_single_bb
+; CHECK: %gcframe = call ptr @julia.new_gc_frame(i32 3)
+; CHECK: call void @jl_safepoint()
+; CHECK: call i32 @rooting_callee
+; CHECK: call void @jl_safepoint()
+top:
+  %pgcstack = call {}*** @julia.get_pgcstack()
+  %x = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %y = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  call void @jl_safepoint()
+  %z = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %x12 = addrspacecast ptr addrspace(10) %x to ptr addrspace(12)
+  %r = call i32 @rooting_callee(ptr addrspace(12) %x12, ptr addrspace(12) %x12)
+  store ptr addrspace(10) %z, ptr %out
+  call void @jl_safepoint()
+  call void @boxed_simple(ptr addrspace(10) %x, ptr addrspace(10) %y)
+  ret void
+}
+
+; GC.@preserve keeping a value alive on one branch after its last normal use,
+; while gc_preserve_end terminates preservation on the other branch.
+define void @gc_preserve_across_branch(i64 %a, i1 %cond) {
+; CHECK-LABEL: @gc_preserve_across_branch
+; CHECK: %gcframe = call ptr @julia.new_gc_frame(i32 2)
+top:
+  %pgcstack = call {}*** @julia.get_pgcstack()
+  %v = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %tok = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
+  br i1 %cond, label %ended, label %preserved
+
+ended:
+; CHECK-LABEL: ended:
+; CHECK-NOT: store ptr addrspace(10) %v
+; CHECK: call void @jl_safepoint()
+  call void @llvm.julia.gc_preserve_end(token %tok)
+  call void @jl_safepoint()
+  ret void
+
+preserved:
+; CHECK-LABEL: preserved:
+; CHECK: store ptr addrspace(10) %v
+; CHECK: %w = call ptr addrspace(10) @jl_box_int64
+; CHECK: store ptr addrspace(10) %w
+; CHECK: call void @jl_safepoint()
+  %w = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  call void @jl_safepoint()
+  call void @one_arg_boxed(ptr addrspace(10) %w)
+  call void @llvm.julia.gc_preserve_end(token %tok)
+  ret void
+}
+
+; returns_twice pre-assigned slots must coexist with dynamic dead-slot resets
+; without resetting the pre-assigned slots.
+define void @returns_twice_with_dynamic_resets(i64 %a, i1 %cond) {
+; CHECK-LABEL: @returns_twice_with_dynamic_resets
+; CHECK: %gcframe = call ptr @julia.new_gc_frame(i32 7)
+top:
+  %sigframe = alloca [208 x i8], align 16
+  %pgcstack = call {}*** @julia.get_pgcstack()
+  %rt = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %val = call i32 @sigsetjmp(ptr %sigframe, i32 0) returns_twice
+  %v0 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %v1 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %v2 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %v3 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %v4 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %v5 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  call void @jl_safepoint()
+  br i1 %cond, label %use_all, label %drop_dyn
+
+use_all:
+  call void @boxed_simple(ptr addrspace(10) %rt, ptr addrspace(10) %v0)
+  call void @boxed_simple(ptr addrspace(10) %v1, ptr addrspace(10) %v2)
+  call void @boxed_simple(ptr addrspace(10) %v3, ptr addrspace(10) %v4)
+  call void @one_arg_boxed(ptr addrspace(10) %v5)
+  ret void
+
+drop_dyn:
+; CHECK-LABEL: drop_dyn:
+; CHECK-NOT: @julia.get_gc_frame_slot(ptr %gcframe, i32 0)
+; CHECK: [[SLOT1:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 1)
+; CHECK-NEXT: call void @llvm.memset.p0.i{{32|64}}(ptr align {{4|8}} [[SLOT1]], i8 0, i{{32|64}} {{24|48}}, i1 false)
+; CHECK-NEXT: call void @jl_safepoint()
+  call void @jl_safepoint()
+  call void @one_arg_boxed(ptr addrspace(10) %rt)
+  ret void
+}
+
+; Self-loop BB with PHI live at an early safepoint and a new def after it
+; feeding the PHI along the back-edge.
+define void @self_loop_phi_and_defs(i64 %a, i1 %cond) {
+; CHECK-LABEL: @self_loop_phi_and_defs
+; CHECK: %gcframe = call ptr @julia.new_gc_frame(i32 2)
+top:
+  %pgcstack = call {}*** @julia.get_pgcstack()
+  %init = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  br label %loop
+
+loop:
+  %p = phi ptr addrspace(10) [ %init, %top ], [ %x, %loop ]
+  call void @jl_safepoint()
+  %x = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  call void @boxed_simple(ptr addrspace(10) %p, ptr addrspace(10) %x)
+  br i1 %cond, label %loop, label %exit
+
+exit:
+  ret void
+}
+
+; Unreachable blocks with pairwise overlapping live sets must not collide.
+define void @unreachable_overlapping_cliques(i64 %a, i1 %c1, i1 %c2) {
+; CHECK-LABEL: @unreachable_overlapping_cliques
+; CHECK: %gcframe = call ptr @julia.new_gc_frame(i32 3)
+top:
+  %pgcstack = call {}*** @julia.get_pgcstack()
+  ret void
+
+unreach_def:
+  %u = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %v = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %w = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  br i1 %c1, label %u1, label %u2
+
+u1:
+  call void @boxed_simple(ptr addrspace(10) %u, ptr addrspace(10) %v)
+  unreachable
+
+u2:
+  br i1 %c2, label %u2a, label %u2b
+
+u2a:
+  call void @boxed_simple(ptr addrspace(10) %v, ptr addrspace(10) %w)
+  unreachable
+
+u2b:
+  call void @boxed_simple(ptr addrspace(10) %u, ptr addrspace(10) %w)
+  unreachable
+}
+
+declare <130 x ptr addrspace(10)> @alloc_vec130()
+declare void @use_vec130(<130 x ptr addrspace(10)>)
+
+; Dead-slot run coalescing across multiple 64-slot words: 130 roots live,
+; keeping chosen boundary slots tests runs spanning full 64-bit words,
+; closing at bit 63, and crossing bit 63/64, plus a cold leaf def reusing slot 0.
+define void @multi_word_dead_slot_reset(i64 %a, i8 %mode) {
+; CHECK-LABEL: @multi_word_dead_slot_reset
+; CHECK: %gcframe = call ptr @julia.new_gc_frame(i32 130)
+top:
+  %pgcstack = call {}*** @julia.get_pgcstack()
+  %vec = call <130 x ptr addrspace(10)> @alloc_vec130()
+  call void @jl_safepoint()
+  switch i8 %mode, label %drop_all [
+    i8 0, label %use_all
+    i8 1, label %keep_boundary
+    i8 2, label %keep_word1_live
+  ]
+
+use_all:
+  call void @use_vec130(<130 x ptr addrspace(10)> %vec)
+  ret void
+
+keep_boundary:
+; Elements are numbered sequentially (0..129) and colored in reverse, so element
+; 67 maps to slot 62, leaving runs [0..61] (62 slots) and [63..129] (67 slots,
+; crossing bit 63 -> full word 1 -> bit 129).
+; CHECK-LABEL: keep_boundary:
+; CHECK-NEXT: [[RUN1:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 0)
+; CHECK-NEXT: call void @llvm.memset.p0.i{{32|64}}(ptr align {{4|8}} [[RUN1]], i8 0, i{{32|64}} {{248|496}}, i1 false)
+; CHECK-NEXT: [[RUN2:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 63)
+; CHECK-NEXT: call void @llvm.memset.p0.i{{32|64}}(ptr align {{4|8}} [[RUN2]], i8 0, i{{32|64}} {{268|536}}, i1 false)
+; CHECK-NEXT: call void @jl_safepoint()
+  call void @jl_safepoint()
+  %keep62 = extractelement <130 x ptr addrspace(10)> %vec, i32 67
+  call void @one_arg_boxed(ptr addrspace(10) %keep62)
+  ret void
+
+keep_word1_live:
+; Keep slot 64 (element 65) and slot 128 (element 1), leaving a run ending
+; cleanly at bit 63 ([0..63], 64 slots), a run [65..127] (63 slots), and a
+; single slot 129.
+; CHECK-LABEL: keep_word1_live:
+; CHECK-NEXT: [[RUNA:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 0)
+; CHECK-NEXT: call void @llvm.memset.p0.i{{32|64}}(ptr align {{4|8}} [[RUNA]], i8 0, i{{32|64}} {{256|512}}, i1 false)
+; CHECK-NEXT: [[RUNB:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 65)
+; CHECK-NEXT: call void @llvm.memset.p0.i{{32|64}}(ptr align {{4|8}} [[RUNB]], i8 0, i{{32|64}} {{252|504}}, i1 false)
+; CHECK-NEXT: [[RUNC:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 129)
+; CHECK-NEXT: store ptr addrspace(10) null, ptr [[RUNC]]
+; CHECK-NEXT: call void @jl_safepoint()
+  call void @jl_safepoint()
+  %keep64 = extractelement <130 x ptr addrspace(10)> %vec, i32 65
+  %keep128 = extractelement <130 x ptr addrspace(10)> %vec, i32 1
+  call void @boxed_simple(ptr addrspace(10) %keep64, ptr addrspace(10) %keep128)
+  ret void
+
+drop_all:
+; Drop all 130 slots (spanning two full 64-bit words and 2 bits into word 2),
+; and define a local root in the cold leaf block that reuses slot 0.
+; CHECK-LABEL: drop_all:
+; CHECK-NEXT: [[RUNALL:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 0)
+; CHECK-NEXT: call void @llvm.memset.p0.i{{32|64}}(ptr align {{4|8}} [[RUNALL]], i8 0, i{{32|64}} {{520|1040}}, i1 false)
+; CHECK-NEXT: %err = call ptr addrspace(10) @jl_box_int64
+; CHECK-NEXT: [[ERRSLOT:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 0)
+; CHECK-NEXT: store ptr addrspace(10) %err, ptr [[ERRSLOT]]
+; CHECK-NEXT: call void @one_arg_boxed(ptr addrspace(10) %err)
+  %err = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  call void @one_arg_boxed(ptr addrspace(10) %err)
+  ret void
+}
+
 attributes #10 = { nounwind willreturn memory(argmem: read) "julia.safepoint" }
 attributes #11 = { nounwind willreturn memory(read) "julia.safepoint" }
 attributes #12 = { nounwind willreturn memory(argmem: read) }

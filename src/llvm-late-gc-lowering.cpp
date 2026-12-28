@@ -383,7 +383,7 @@ void LateLowerGCFrame::LiftSelect(State &S, SelectInst *SI) {
         SelectInst *SelectBase = SelectInst::Create(Cond, TrueElem, FalseElem, "gclift", SI->getIterator());
         int Number = ++S.MaxPtrNumber;
         S.AllPtrNumbering[SelectBase] = Number;
-        S.ReversePtrNumbering[Number] = SelectBase;
+        S.ReversePtrNumbering.push_back(SelectBase);
         if (isa<PointerType>(SI->getType()))
             S.AllPtrNumbering[SI] = Number;
         else
@@ -443,7 +443,7 @@ void LateLowerGCFrame::LiftPhi(State &S, PHINode *Phi) {
         PHINode *lift = PHINode::Create(T_prjlvalue, Phi->getNumIncomingValues(), "gclift", Phi->getIterator());
         int Number = ++S.MaxPtrNumber;
         S.AllPtrNumbering[lift] = Number;
-        S.ReversePtrNumbering[Number] = lift;
+        S.ReversePtrNumbering.push_back(lift);
         if (isa<PointerType>(PTy))
             S.AllPtrNumbering[Phi] = Number;
         else
@@ -517,7 +517,7 @@ int LateLowerGCFrame::NumberBase(State &S, Value *CurrentV)
     } else {
         assert((CurrentV->getType()->isPointerTy() && isTrackedValue(CurrentV)));
         Number = ++S.MaxPtrNumber;
-        S.ReversePtrNumbering[Number] = CurrentV;
+        S.ReversePtrNumbering.push_back(CurrentV);
     }
     S.AllPtrNumbering[CurrentV] = Number;
     return Number;
@@ -646,7 +646,7 @@ SmallVector<int, 0> LateLowerGCFrame::NumberAllBase(State &S, Value *CurrentV) {
         for (unsigned i = 0; i < tracked.count; ++i) {
             int Num = ++S.MaxPtrNumber;
             Numbers.push_back(Num);
-            S.ReversePtrNumbering[Num] = CurrentV;
+            S.ReversePtrNumbering.push_back(CurrentV);
         }
     }
     if (isa<PointerType>(CurrentV->getType())) {
@@ -716,11 +716,10 @@ static void NoteDef(State &S, BBState &BBS, int Num) {
     BBS.Defs.set(Num);
     BBS.UpExposedUses.reset(Num);
     // This value could potentially be live at any following safe point
-    // if it ends up live out, so add it to the LiveIfLiveOut lists for all
-    // following safepoints.
+    // if it ends up live out, so record it at the first following safepoint
+    // in this BB; ComputeLiveSets propagates it forward across the BB.
     if (BBS.HasSafepoint)
-        for (int Safepoint = BBS.FirstSafepoint; Safepoint >= BBS.LastSafepoint; --Safepoint)
-            S.LiveIfLiveOut[Safepoint].push_back(Num);
+        S.LiveIfLiveOut[BBS.FirstSafepoint].push_back(Num);
 }
 
 bool LateLowerGCFrame::MaybeNoteDef(State &S, BBState &BBS, Value *Def,
@@ -834,17 +833,18 @@ static void dumpBitVectorValues(State &S, LargeSparseBitVector &BV, ModuleSlotTr
 
 static void dumpBBState(const BasicBlock &BB, State &S, ModuleSlotTracker &MST)
 {
+    BBState &BBS = S.getBBState(&BB);
     dbgs() << "Liveness analysis for BB " << BB.getName();
     dbgs() << "\n\tDefs: ";
-    dumpBitVectorValues(S, S.BBStates[&BB].Defs, MST);
+    dumpBitVectorValues(S, BBS.Defs, MST);
     dbgs() << "\n\tPhiOuts: ";
-    dumpBitVectorValues(S, S.BBStates[&BB].PhiOuts, MST);
+    dumpBitVectorValues(S, BBS.PhiOuts, MST);
     dbgs() << "\n\tUpExposedUses: ";
-    dumpBitVectorValues(S, S.BBStates[&BB].UpExposedUses, MST);
+    dumpBitVectorValues(S, BBS.UpExposedUses, MST);
     dbgs() << "\n\tLiveIn: ";
-    dumpBitVectorValues(S, S.BBStates[&BB].LiveIn, MST);
+    dumpBitVectorValues(S, BBS.LiveIn, MST);
     dbgs() << "\n\tLiveOut: ";
-    dumpBitVectorValues(S, S.BBStates[&BB].LiveOut, MST);
+    dumpBitVectorValues(S, BBS.LiveOut, MST);
     dbgs() << "\n";
 }
 
@@ -1088,10 +1088,13 @@ void LateLowerGCFrame::FixUpRefinements(ArrayRef<int> PHINumbers, State &S)
         // Not sure if `Num` can be `-1`
         if (Num < 0 || HasBitSet(extern_rooted, Num))
             continue;
+        auto RefIt = S.Refinements.find(Num);
+        if (RefIt == S.Refinements.end())
+            continue;
         // N.B.: We reset the bit vector below on every iteration
         visited[Num] = true;
         auto Phi = cast<PHINode>(S.ReversePtrNumbering[Num]);
-        auto &RefinedPtr = S.Refinements[Num];
+        auto &RefinedPtr = RefIt->second;
         unsigned j = 0; // new length
         for (unsigned i = 0; i < RefinedPtr.size(); i++) {
             auto refine = RefinedPtr[i];
@@ -1184,7 +1187,7 @@ State LateLowerGCFrame::LocalScan(Function &F) {
     State S(F);
     SmallVector<int, 8> PHINumbers;
     for (BasicBlock &BB : F) {
-        BBState &BBS = S.BBStates[&BB];
+        BBState &BBS = S.getBBState(&BB);
         // Avoid tracking safepoints until we reach the first instruction the defines a value.
         for (auto it = BB.rbegin(); it != BB.rend(); ++it) {
             Instruction &I = *it;
@@ -1272,7 +1275,7 @@ State LateLowerGCFrame::LocalScan(Function &F) {
                 if (!CI->canReturnTwice()) {
                     if (callee) {
                         if (callee == gc_preserve_begin_func) {
-                            SmallVector<int, 0> args;
+                            LargeSparseBitVector Preserved;
                             for (Use &U : CI->args()) {
                                 Value *V = U;
                                 if (isa<Constant>(V))
@@ -1281,18 +1284,19 @@ State LateLowerGCFrame::LocalScan(Function &F) {
                                     if (isSpecialPtr(V->getType())) {
                                         int Num = Number(S, V);
                                         if (Num >= 0)
-                                            args.push_back(Num);
+                                            Preserved.set(Num);
                                     }
                                 } else {
                                     SmallVector<int, 0> Nums = NumberAll(S, V);
                                     for (int Num : Nums) {
                                         if (Num < 0)
                                             continue;
-                                        args.push_back(Num);
+                                        Preserved.set(Num);
                                     }
                                 }
                             }
-                            S.GCPreserves[CI] = args;
+                            if (!Preserved.empty())
+                                S.GCPreserves.emplace_back(CI, std::move(Preserved));
                             continue;
                         }
                         // Known functions emitted in codegen that are not safepoints
@@ -1427,7 +1431,7 @@ State LateLowerGCFrame::LocalScan(Function &F) {
                     }
                     unsigned nIncoming = Phi->getNumIncomingValues();
                     for (unsigned i = 0; i < nIncoming; ++i) {
-                        BBState &IncomingBBS = S.BBStates[Phi->getIncomingBlock(i)];
+                        BBState &IncomingBBS = S.getBBState(Phi->getIncomingBlock(i));
                         NoteUse(S, IncomingBBS, Phi->getIncomingValue(i), IncomingBBS.PhiOuts, F);
                     }
                 } else if (tracked.count) {
@@ -1532,6 +1536,19 @@ bool LateLowerGCFrame::MaybeTrackStore(State &S, StoreInst *I) {
     return Tracked;
 }
 
+static void buildPostOrder(const State &S,
+                           SmallVectorImpl<std::pair<BasicBlock *, unsigned>> &PostOrder,
+                           SmallVectorImpl<unsigned> &PostOrderPos) {
+    unsigned NumBBs = S.BBStates.size();
+    PostOrder.reserve(NumBBs);
+    PostOrderPos.assign(NumBBs, UINT_MAX);
+    for (BasicBlock *BB : post_order(S.F)) {
+        unsigned BBIdx = S.getBBIndex(BB);
+        PostOrderPos[BBIdx] = PostOrder.size();
+        PostOrder.emplace_back(BB, BBIdx);
+    }
+}
+
 /*
  * DataFlow equations:
  * LiveIn[BB] = UpExposedUses[BB] ∪ (LiveOut[BB] - Defs[BB])
@@ -1541,31 +1558,35 @@ bool LateLowerGCFrame::MaybeTrackStore(State &S, StoreInst *I) {
  * algorithms. If this starts becoming a problem, we should use one of them.
  */
 void LateLowerGCFrame::ComputeLiveness(State &S) {
-    bool Converged = false;
     /* Liveness is a reverse problem, so post-order is a good way to perform this iteration. */
+    SmallVector<std::pair<BasicBlock *, unsigned>, 0> PostOrder;
+    SmallVector<unsigned, 0> PostOrderPos;
+    buildPostOrder(S, PostOrder, PostOrderPos);
+    bool HasBackEdge = false;
+    bool Converged = false;
     LargeSparseBitVector NewLive;
     while (!Converged) {
         bool AnyChanged = false;
-        for (BasicBlock *BB : post_order(S.F)) {
-            // This could all be done more efficiently, by only updating what
-            // changed - Let's get it working first though.
-            BBState &BBS = S.BBStates[BB];
+        for (size_t i = 0; i < PostOrder.size(); ++i) {
+            BasicBlock *BB = PostOrder[i].first;
+            BBState &BBS = S.BBStates[PostOrder[i].second];
             NewLive = BBS.PhiOuts;
             for (BasicBlock *Succ : successors(BB)) {
-                NewLive |= S.BBStates[Succ].LiveIn;
+                unsigned SuccIdx = S.getBBIndex(Succ);
+                if (!HasBackEdge && PostOrderPos[SuccIdx] >= i)
+                    HasBackEdge = true;
+                NewLive |= S.BBStates[SuccIdx].LiveIn;
             }
-            if (NewLive != BBS.LiveOut) {
-                AnyChanged = true;
-                BBS.LiveOut = NewLive;
-            }
+            if (NewLive == BBS.LiveOut)
+                continue;
+            AnyChanged = true;
+            BBS.LiveOut = NewLive;
             NewLive.intersectWithComplement(BBS.Defs);
             NewLive |= BBS.UpExposedUses;
-            if (NewLive != BBS.LiveIn) {
-                AnyChanged = true;
+            if (NewLive != BBS.LiveIn)
                 std::swap(BBS.LiveIn, NewLive);
-            }
         }
-        Converged = !AnyChanged;
+        Converged = !AnyChanged || !HasBackEdge;
     }
     ComputeLiveSets(S);
 }
@@ -1586,21 +1607,23 @@ JL_USED_FUNC static void dumpSafepointsForBBName(Function &F, State &S, const ch
     }
 }
 
-static bool IsIndirectlyRooted(const State &S, LargeSparseBitVector &Visited, LargeSparseBitVector &IndirectlyRootedLS, const LargeSparseBitVector &LS, int RefPtr) {
-    if (HasBitSet(IndirectlyRootedLS, RefPtr))
+static bool IsIndirectlyRooted(const State &S, SmallVectorImpl<uint32_t> &VisitedGen,
+                               SmallVectorImpl<uint32_t> &RootedGen, uint32_t Gen,
+                               const LargeSparseBitVector &LS, int RefPtr) {
+    if (RootedGen[RefPtr] == Gen)
         return true;
-    if (HasBitSet(Visited, RefPtr))
+    if (VisitedGen[RefPtr] == Gen)
         return false;
     const auto it = S.Refinements.find(RefPtr);
     if (it == S.Refinements.end()) {
-        Visited.set(RefPtr);
+        VisitedGen[RefPtr] = Gen;
         return false;
     }
     const auto &RefinedPtr = it->second;
     assert(!RefinedPtr.empty());
     bool rooted = true;
     for (auto NRefPtr: RefinedPtr) {
-        if (NRefPtr < 0 || IsIndirectlyRooted(S, Visited, IndirectlyRootedLS, LS, NRefPtr)) {
+        if (NRefPtr < 0 || IsIndirectlyRooted(S, VisitedGen, RootedGen, Gen, LS, NRefPtr)) {
             continue;
         }
         // Not indirectly rooted, but in LS - can be used to establish a root
@@ -1610,164 +1633,133 @@ static bool IsIndirectlyRooted(const State &S, LargeSparseBitVector &Visited, La
         break;
     }
     if (rooted)
-        IndirectlyRootedLS.set(RefPtr);
-    Visited.set(RefPtr);
+        RootedGen[RefPtr] = Gen;
+    VisitedGen[RefPtr] = Gen;
     return rooted;
 }
 
-void LateLowerGCFrame::RefineLiveSet(LargeSparseBitVector &LS, State &S, ArrayRef<int> CalleeRoots)
+static void RefineLiveSet(LargeSparseBitVector &LS, const State &S, ArrayRef<int> CalleeRoots,
+                          const LargeSparseBitVector &AlwaysRooted,
+                          const LargeSparseBitVector &CondRefinable,
+                          SmallVectorImpl<uint32_t> &VisitedGen,
+                          SmallVectorImpl<uint32_t> &RootedGen, uint32_t Gen,
+                          SmallVectorImpl<int> &Candidates)
 {
-    // It is possible that a value is not directly rooted by the refinements in the live set, but rather
-    // indirectly by following the edges of the refinement graph to all the values that root it.
-    // For example, suppose we have:
-    // LS: 1 4 5
-    // Refinements: 1 -> {2,3}
-    //              2 -> 4
-    //              3 -> 5
-    // Even though {2,3} is not in the LiveSet, we can still refine, because we can follow the edges to
-    // the roots {4, 5} which are in the live set. The two bit vectors here cache the lookup for efficiency.
-    LargeSparseBitVector Visited;
-    LargeSparseBitVector IndirectlyRootedLS;
+    // Remove values that are unconditionally externally/permanently rooted.
+    if (!AlwaysRooted.empty())
+        LS.intersectWithComplement(AlwaysRooted);
+
     for (auto Num: CalleeRoots) {
         // For callee rooted values, they are all kept alive at the safepoint.
         // Make sure they are marked (even though they probably are already)
         // so that other values can be refined to them.
-        IndirectlyRootedLS.set(Num);
+        RootedGen[Num] = Gen;
         // Now unmark all values that are rooted by the callee after
         // refining other values to them.
         LS.reset(Num);
     }
 
-    // Now remove all values from the LiveSet that's kept alive by other objects
-    // This loop only mutate `LS` which isn't read from in the loop body so
-    // a single pass is enough.
-    auto it = LS.begin();
-    while (it != LS.end()) {
-        int Idx = *it;
-        bool rooted = IsIndirectlyRooted(S, Visited, IndirectlyRootedLS, LS, Idx);
-        ++it;
-        if (rooted) {
+    if (CondRefinable.empty())
+        return;
+
+    // Only values with conditional refinements can be indirectly rooted by
+    // other members of LS or CalleeRoots.
+    Candidates.clear();
+    LargeSparseBitVector::appendIntersect(LS, CondRefinable, Candidates);
+    if (Candidates.empty())
+        return;
+
+    for (int Idx : Candidates) {
+        if (IsIndirectlyRooted(S, VisitedGen, RootedGen, Gen, LS, Idx))
             LS.reset(Idx);
-        }
     }
+}
+
+static void resetUsedColor(BitVector &UsedColors, int Color,
+                           SmallVectorImpl<std::pair<int, bool>> *UndoStack) {
+    assert((unsigned)Color < UsedColors.size() && UsedColors[Color] && "Resetting unused color");
+    UsedColors.reset(Color);
+    if (UndoStack)
+        UndoStack->emplace_back(Color, true);
+}
+
+static int assignNewColor(BitVector &UsedColors, int PreAssignedColors,
+                          SmallVectorImpl<std::pair<int, bool>> *UndoStack) {
+    int NewColor = UsedColors.find_first_unset();
+    if (NewColor == -1) {
+        NewColor = (int)UsedColors.size();
+        UsedColors.resize(NewColor + 1, false);
+    }
+    UsedColors.set(NewColor);
+    if (UndoStack)
+        UndoStack->emplace_back(NewColor, false);
+    return NewColor + PreAssignedColors;
 }
 
 void LateLowerGCFrame::ComputeLiveSets(State &S) {
-    // Iterate over all safe points. Add to live sets all those variables that
-    // are now live across their parent block.
-    for (Instruction *&Safepoint : S.SafepointNumbering) {
-        int idx = &Safepoint - S.SafepointNumbering.begin();
-        BasicBlock *BB = Safepoint->getParent();
-        BBState &BBS = S.BBStates[BB];
+    // Partition refinements into unconditionally rooted (-1/-2) and conditional.
+    LargeSparseBitVector AlwaysRooted;
+    LargeSparseBitVector CondRefinable;
+    for (const auto &kv : S.Refinements) {
+        if (kv.second.empty())
+            continue;
+        if (kv.second.size() == 1 && kv.second[0] < 0)
+            AlwaysRooted.set(kv.first);
+        else
+            CondRefinable.set(kv.first);
+    }
+
+    if (!S.GCPreserves.empty() && !S.DT)
+        S.DT = &GetDT();
+
+    SmallVector<uint32_t, 0> VisitedGen(S.MaxPtrNumber + 1, 0);
+    SmallVector<uint32_t, 0> RootedGen(S.MaxPtrNumber + 1, 0);
+    uint32_t Gen = 0;
+    SmallVector<int, 32> Candidates;
+    S.EverLive.clear();
+
+    // Iterate over all basic blocks and their safepoints in forward order.
+    for (BasicBlock &BB : *S.F) {
+        BBState &BBS = S.getBBState(&BB);
+        if (!BBS.HasSafepoint)
+            continue;
         LargeSparseBitVector LiveAcross = BBS.LiveIn;
         LiveAcross &= BBS.LiveOut;
-        LargeSparseBitVector &LS = S.LiveSets[idx];
-        LS |= LiveAcross;
-        for (int Live : S.LiveIfLiveOut[idx]) {
-            if (HasBitSet(BBS.LiveOut, Live))
-                LS.set(Live);
-        }
-        RefineLiveSet(LS, S, S.CalleeRoots[idx]);
-        // If the function has GC preserves, figure out whether we need to
-        // add in any extra live values.
-        if (!S.GCPreserves.empty()) {
-            if (!S.DT) {
-                S.DT = &GetDT();
+        for (int idx = BBS.FirstSafepoint; idx >= BBS.LastSafepoint; --idx) {
+            for (int Live : S.LiveIfLiveOut[idx]) {
+                if (HasBitSet(BBS.LiveOut, Live))
+                    LiveAcross.set(Live);
             }
-            for (auto it2 : S.GCPreserves) {
-                if (!S.DT->dominates(it2.first, Safepoint))
-                    continue;
-                bool OutsideRange = false;
-                for (const User *U : it2.first->users()) {
-                    // If this is dominated by an end, we don't need to add
-                    // the values to our live set.
-                    if (S.DT->dominates(cast<Instruction>(U), Safepoint)) {
-                        OutsideRange = true;
-                        break;
+            LargeSparseBitVector &LS = S.LiveSets[idx];
+            LS |= LiveAcross;
+            ++Gen;
+            RefineLiveSet(LS, S, S.CalleeRoots[idx], AlwaysRooted, CondRefinable,
+                          VisitedGen, RootedGen, Gen, Candidates);
+            // If the function has GC preserves, figure out whether we need to
+            // add in any extra live values.
+            if (!S.GCPreserves.empty()) {
+                Instruction *Safepoint = S.SafepointNumbering[idx];
+                for (const auto &entry : S.GCPreserves) {
+                    if (!S.DT->dominates(entry.first, Safepoint))
+                        continue;
+                    bool OutsideRange = false;
+                    for (const User *U : entry.first->users()) {
+                        // If this is dominated by an end, we don't need to add
+                        // the values to our live set.
+                        if (S.DT->dominates(cast<Instruction>(U), Safepoint)) {
+                            OutsideRange = true;
+                            break;
+                        }
                     }
-                }
-                if (OutsideRange)
-                    continue;
-                for (unsigned Num : it2.second) {
-                    LS.set(Num);
+                    if (OutsideRange)
+                        continue;
+                    LS |= entry.second;
                 }
             }
-        }
-    }
-    // Compute the interference graph
-    S.Neighbors.resize(S.MaxPtrNumber+1);
-    for (Instruction *&Safepoint : S.SafepointNumbering) {
-        int idx = &Safepoint - S.SafepointNumbering.begin();
-        const LargeSparseBitVector &LS = S.LiveSets[idx];
-        for (int idx : LS) {
-            S.Neighbors[idx] |= LS;
+            S.EverLive |= LS;
         }
     }
 }
-
-/* For chordal interference graphs, this class gives the vertices in a (reverse
- * - depending on definition) perfect elimination ordering, in such a way that
- * greedy coloring gives an optimal coloring. Since our roots are in SSA form,
- * the interference should be chordal.
- */
-namespace {
-struct PEOIterator {
-    struct Element {
-        unsigned weight;
-        unsigned pos;
-    };
-    SmallVector<Element, 0> Elements;
-    SmallVector<SmallVector<int, 0>> Levels;
-    const SmallVector<LargeSparseBitVector, 0> &Neighbors;
-    PEOIterator(const SmallVector<LargeSparseBitVector, 0> &Neighbors) : Neighbors(Neighbors) {
-        // Initialize State
-        SmallVector<int, 0> FirstLevel;
-        for (unsigned i = 0; i < Neighbors.size(); ++i) {
-            FirstLevel.push_back(i);
-            Element E{0, i};
-            Elements.push_back(E);
-        }
-        Levels.push_back(FirstLevel);
-    }
-    int next() {
-        // Find the element in the highest bucket
-        int NextElement = -1;
-        while (NextElement == -1 && !Levels.empty()) {
-            SmallVector<int, 0> &LastLevel = Levels.back();
-            while (NextElement == -1 && !LastLevel.empty()) {
-                NextElement = LastLevel.back();
-                LastLevel.pop_back();
-            }
-            if (LastLevel.empty())
-                Levels.pop_back();
-        }
-        if (NextElement == -1)
-            return NextElement;
-        // Make sure not to try to reuse this later.
-        Elements[NextElement].weight = (unsigned)-1;
-        // Raise neighbors
-        for (int Neighbor : Neighbors[NextElement]) {
-            if (Neighbor == NextElement)
-                continue;
-            Element &NElement = Elements[Neighbor];
-            // Already processed. Don't re-enqueue
-            if (NElement.weight == (unsigned)-1)
-                continue;
-            // Kill old queue position
-            Levels[NElement.weight][NElement.pos] = -1;
-            // Raise the neighbor to the next level.
-            NElement.weight += 1;
-            if (NElement.weight >= Levels.size())
-                Levels.push_back(SmallVector<int, 0>{});
-            Levels[NElement.weight].push_back(Neighbor);
-            NElement.pos = Levels[NElement.weight].size()-1;
-        }
-        // As an enhancement, we might want to periodically compactify the whole
-        // data structure. This could be done here.
-        return NextElement;
-    }
-};
-}  // anonymous namespace
 
 JL_USED_FUNC static void dumpColorAssignments(const State &S, const ArrayRef<int> &Colors)
 {
@@ -1775,15 +1767,20 @@ JL_USED_FUNC static void dumpColorAssignments(const State &S, const ArrayRef<int
         if (Colors[i] == -1)
             continue;
         dbgs() << "\tValue ";
-        S.ReversePtrNumbering.at(i)->printAsOperand(dbgs());
+        S.ReversePtrNumbering[i]->printAsOperand(dbgs());
         dbgs() << " assigned color " << Colors[i] << "\n";
     }
 }
 
-std::pair<SmallVector<int, 0>, int> LateLowerGCFrame::ColorRoots(const State &S) {
+// Color GC roots directly over the dominator tree using post-refinement
+// safepoint liveness, avoiding materializing an explicit O(N^2) interference
+// graph. Since every tracked value is an SSA definition, its live range forms
+// a connected subtree of the dominator tree, so pre-order greedy coloring is
+// optimal on the SSA safepoint-liveness interference graph and strictly sound
+// on all CFGs.
+std::pair<SmallVector<int, 0>, int> LateLowerGCFrame::ColorRoots(State &S) {
     SmallVector<int, 0> Colors;
     Colors.resize(S.MaxPtrNumber + 1, -1);
-    PEOIterator Ordering(S.Neighbors);
     int PreAssignedColors = 0;
     /* First assign permanent slots to things that need them due
        to returns_twice */
@@ -1794,33 +1791,292 @@ std::pair<SmallVector<int, 0>, int> LateLowerGCFrame::ColorRoots(const State &S)
                 Colors[Idx] = PreAssignedColors++;
         }
     }
-    /* Greedy coloring */
-    int MaxAssignedColor = -1;
-    int ActiveElement = 1;
-    BitVector UsedColors;
-    while ((ActiveElement = Ordering.next()) != -1) {
-        if (Colors[ActiveElement] != -1)
-            continue;
-        UsedColors.resize(MaxAssignedColor + 2, false);
-        UsedColors.reset();
-        if (S.Neighbors[ActiveElement].empty()) {
-            // No need to color a value not live at any safe point
-            continue;
-        }
-        for (int Neighbor : S.Neighbors[ActiveElement]) {
-            int NeighborColor = Colors[Neighbor];
-            if (NeighborColor == -1)
-                continue;
-            if (NeighborColor < PreAssignedColors)
-                continue;
-            UsedColors[NeighborColor - PreAssignedColors] = 1;
-        }
-        int NewColor = UsedColors.flip().find_first();
-        if (NewColor > MaxAssignedColor)
-            MaxAssignedColor = NewColor;
-        NewColor += PreAssignedColors;
-        Colors[ActiveElement] = NewColor;
+    if (S.EverLive.empty())
+        return {Colors, PreAssignedColors};
+
+    unsigned NumBBs = S.BBStates.size();
+    for (BBState &BBS : S.BBStates) {
+        BBS.Defs.clear();
+        BBS.UpExposedUses.clear();
+        BBS.LiveIn.clear();
+        BBS.LiveOut.clear();
     }
+    for (int Num : S.EverLive) {
+        Instruction *DefI = cast<Instruction>(S.ReversePtrNumbering[Num]);
+        S.BBStates[S.getBBIndex(DefI->getParent())].Defs.set(Num);
+    }
+
+    SmallVector<std::pair<BasicBlock *, unsigned>, 0> PostOrder;
+    SmallVector<unsigned, 0> PostOrderPos;
+    buildPostOrder(S, PostOrder, PostOrderPos);
+    for (const auto &Entry : PostOrder) {
+        BBState &BBS = S.BBStates[Entry.second];
+        if (BBS.HasSafepoint && BBS.FirstSafepoint != BBS.LastSafepoint) {
+            for (int idx = BBS.FirstSafepoint; idx >= BBS.LastSafepoint; --idx)
+                BBS.UpExposedUses |= S.LiveSets[idx];
+        }
+    }
+
+    // Compute safepoint-level LiveIn / LiveOut:
+    //   SPLiveOut[B] = union_{Succ} SPLiveIn[Succ]
+    //   SPLiveIn[B]  = (SPUse[B] | SPLiveOut[B]) \ SPDefs[B]
+    LargeSparseBitVector NewLive;
+    bool HasBackEdge = false;
+    bool FirstPass = true;
+    bool Converged = false;
+    while (!Converged) {
+        bool AnyChanged = false;
+        for (size_t i = 0; i < PostOrder.size(); ++i) {
+            BasicBlock *BB = PostOrder[i].first;
+            BBState &BBS = S.BBStates[PostOrder[i].second];
+            NewLive.clear();
+            for (BasicBlock *Succ : successors(BB)) {
+                unsigned SuccIdx = S.getBBIndex(Succ);
+                if (FirstPass && PostOrderPos[SuccIdx] >= i)
+                    HasBackEdge = true;
+                NewLive |= S.BBStates[SuccIdx].LiveIn;
+            }
+            if (NewLive != BBS.LiveOut) {
+                AnyChanged = true;
+                BBS.LiveOut = NewLive;
+            } else if (!FirstPass) {
+                continue;
+            }
+            if (BBS.HasSafepoint) {
+                if (BBS.FirstSafepoint == BBS.LastSafepoint)
+                    NewLive |= S.LiveSets[BBS.FirstSafepoint];
+                else
+                    NewLive |= BBS.UpExposedUses;
+            }
+            NewLive.intersectWithComplement(BBS.Defs);
+            if (NewLive != BBS.LiveIn) {
+                AnyChanged = true;
+                std::swap(BBS.LiveIn, NewLive);
+            }
+        }
+        FirstPass = false;
+        Converged = !AnyChanged || !HasBackEdge;
+    }
+
+    if (!S.DT)
+        S.DT = &GetDT();
+    DomTreeNode *RootNode = S.DT->getNode(&S.F->getEntryBlock());
+
+    // Mark dominator ancestors of blocks with defs so cold subtrees with no
+    // defs (e.g. throw blocks) are skipped without visiting them.
+    SmallVector<uint8_t, 0> SubtreeHasDefs(NumBBs, 0);
+    for (BasicBlock &BB : *S.F) {
+        if (S.BBStates[S.getBBIndex(&BB)].Defs.empty())
+            continue;
+        for (DomTreeNode *N = S.DT->getNode(&BB); N; N = N->getIDom()) {
+            uint8_t &Mark = SubtreeHasDefs[S.getBBIndex(N->getBlock())];
+            if (Mark)
+                break;
+            Mark = 1;
+        }
+    }
+
+    struct DTFrame {
+        DomTreeNode *Node;
+        unsigned ParentBBIdx;
+        bool Leaving;
+        size_t UndoMark;
+    };
+    BitVector UsedColors;
+    BitVector LeafUsed;
+    SmallVector<std::pair<int, bool>, 64> UndoStack;
+    SmallVector<DTFrame, 64> Stack;
+    SmallVector<int, 32> DiffBuf;
+    SmallVector<int, 32> BornDefs;
+    LargeSparseBitVector RemainingDefs;
+    LargeSparseBitVector LiveAfter;
+    SmallVector<int, 32> DiesAfterFlat;
+    SmallVector<unsigned, 8> DiesAfterOffsets;
+
+    if (RootNode && SubtreeHasDefs[S.getBBIndex(RootNode->getBlock())])
+        Stack.push_back({RootNode, UINT_MAX, false, 0});
+
+    while (!Stack.empty()) {
+        DTFrame Frame = Stack.pop_back_val();
+        if (Frame.Leaving) {
+            while (UndoStack.size() > Frame.UndoMark) {
+                auto Entry = UndoStack.pop_back_val();
+                if (Entry.second)
+                    UsedColors.set(Entry.first);
+                else
+                    UsedColors.reset(Entry.first);
+            }
+            continue;
+        }
+
+        BasicBlock *BB = Frame.Node->getBlock();
+        unsigned BBIdx = S.getBBIndex(BB);
+        const BBState &BBS = S.BBStates[BBIdx];
+
+        bool HasActiveChild = false;
+        for (DomTreeNode *Child : *Frame.Node) {
+            if (SubtreeHasDefs[S.getBBIndex(Child->getBlock())]) {
+                HasActiveChild = true;
+                break;
+            }
+        }
+
+        if (BBS.Defs.empty()) {
+            // Passthrough block: no new defs to color, and SPLiveOut[BB] is a
+            // subset of SPLiveOut[IDom], so just drop values dead by exit.
+            size_t UndoMark = UndoStack.size();
+            Stack.push_back({Frame.Node, Frame.ParentBBIdx, true, UndoMark});
+            if (Frame.ParentBBIdx != UINT_MAX) {
+                const LargeSparseBitVector &ParentOut = S.BBStates[Frame.ParentBBIdx].LiveOut;
+                if (ParentOut != BBS.LiveOut) {
+                    DiffBuf.clear();
+                    LargeSparseBitVector::appendDiff(ParentOut, BBS.LiveOut, DiffBuf);
+                    for (int u : DiffBuf) {
+                        int c = Colors[u] - PreAssignedColors;
+                        if (c >= 0)
+                            resetUsedColor(UsedColors, c, &UndoStack);
+                    }
+                }
+            }
+        } else {
+            // For dominator-tree leaves (e.g. cold throw blocks) whose LiveIn is
+            // much smaller than their IDom's LiveOut, build a scratch color set
+            // from LiveIn instead of diffing and undoing all of ParentOut.
+            BitVector *CurUsed = &UsedColors;
+            SmallVectorImpl<std::pair<int, bool>> *CurUndo = &UndoStack;
+            if (!HasActiveChild && Frame.ParentBBIdx != UINT_MAX &&
+                BBS.LiveIn.numChunks() * 2 <= S.BBStates[Frame.ParentBBIdx].LiveOut.numChunks()) {
+                LeafUsed.reset();
+                for (int u : BBS.LiveIn) {
+                    int c = Colors[u] - PreAssignedColors;
+                    if (c >= 0) {
+                        if ((unsigned)c >= LeafUsed.size())
+                            LeafUsed.resize(c + 1, false);
+                        LeafUsed.set(c);
+                    }
+                }
+                CurUsed = &LeafUsed;
+                CurUndo = nullptr;
+            } else {
+                size_t UndoMark = UndoStack.size();
+                Stack.push_back({Frame.Node, Frame.ParentBBIdx, true, UndoMark});
+
+                // 1. Free colors of values in SPLiveOut[IDom] \ SPLiveIn[BB].
+                if (Frame.ParentBBIdx != UINT_MAX) {
+                    const LargeSparseBitVector &ParentOut = S.BBStates[Frame.ParentBBIdx].LiveOut;
+                    if (ParentOut != BBS.LiveIn) {
+                        DiffBuf.clear();
+                        LargeSparseBitVector::appendDiff(ParentOut, BBS.LiveIn, DiffBuf);
+                        for (int u : DiffBuf) {
+                            int c = Colors[u] - PreAssignedColors;
+                            if (c >= 0)
+                                resetUsedColor(UsedColors, c, &UndoStack);
+                        }
+                    }
+                }
+            }
+
+            // 2. Walk safepoints in BB forward: color newly active defs in BBS.Defs
+            //    at their first safepoint, and free values after their last safepoint.
+            //    Iterate BornDefs in reverse since backward LocalScan assigns descending
+            //    IDs to sequential defs, yielding program-order slot assignments.
+            RemainingDefs = BBS.Defs;
+            if (BBS.HasSafepoint) {
+                int NumSP = BBS.FirstSafepoint - BBS.LastSafepoint + 1;
+                DiesAfterFlat.clear();
+                DiesAfterOffsets.clear();
+                DiesAfterOffsets.reserve(NumSP + 1);
+                DiesAfterOffsets.push_back(0);
+                if (NumSP == 1) {
+                    const LargeSparseBitVector &LS = S.LiveSets[BBS.LastSafepoint];
+                    if (LS != BBS.LiveOut)
+                        LargeSparseBitVector::appendDiff(LS, BBS.LiveOut, DiesAfterFlat);
+                    DiesAfterOffsets.push_back(DiesAfterFlat.size());
+                } else {
+                    LiveAfter = BBS.LiveOut;
+                    for (int off = 0; off < NumSP; ++off) {
+                        int idx = BBS.LastSafepoint + off;
+                        const LargeSparseBitVector &LS = S.LiveSets[idx];
+                        if (LS != LiveAfter)
+                            LargeSparseBitVector::appendDiff(LS, LiveAfter, DiesAfterFlat);
+                        DiesAfterOffsets.push_back(DiesAfterFlat.size());
+                        if (off + 1 < NumSP)
+                            LiveAfter |= LS;
+                    }
+                }
+                for (int off = NumSP - 1; off >= 0; --off) {
+                    int idx = BBS.LastSafepoint + off;
+                    const LargeSparseBitVector &LS = S.LiveSets[idx];
+                    if (!RemainingDefs.empty()) {
+                        BornDefs.clear();
+                        LargeSparseBitVector::appendIntersect(LS, RemainingDefs, BornDefs);
+                        for (size_t d = BornDefs.size(); d > 0; --d) {
+                            int v = BornDefs[d - 1];
+                            if (Colors[v] == -1)
+                                Colors[v] = assignNewColor(*CurUsed, PreAssignedColors, CurUndo);
+                            RemainingDefs.reset(v);
+                        }
+                    }
+                    for (unsigned k = DiesAfterOffsets[off], ke = DiesAfterOffsets[off + 1]; k < ke; ++k) {
+                        int u = DiesAfterFlat[k];
+                        int c = Colors[u] - PreAssignedColors;
+                        if (c >= 0)
+                            resetUsedColor(*CurUsed, c, CurUndo);
+                    }
+                }
+            }
+
+            // 3. Color any remaining def in BB that is live into dominated children
+            //    (not live at a safepoint inside BB itself).
+            if (!RemainingDefs.empty()) {
+                BornDefs.clear();
+                LargeSparseBitVector::appendIntersect(BBS.LiveOut, RemainingDefs, BornDefs);
+                for (size_t d = BornDefs.size(); d > 0; --d) {
+                    int u = BornDefs[d - 1];
+                    if (Colors[u] == -1)
+                        Colors[u] = assignNewColor(*CurUsed, PreAssignedColors, CurUndo);
+                }
+            }
+        }
+
+        // 4. Push children that need coloring (reverse pushed slice for canonical pre-order).
+        if (HasActiveChild) {
+            size_t ChildStart = Stack.size();
+            for (DomTreeNode *Child : *Frame.Node) {
+                unsigned ChildIdx = S.getBBIndex(Child->getBlock());
+                if (SubtreeHasDefs[ChildIdx])
+                    Stack.push_back({Child, BBIdx, false, 0});
+            }
+            std::reverse(Stack.begin() + ChildStart, Stack.end());
+        }
+    }
+
+    // Fallback for any values live only in unreachable blocks (not in DominatorTree).
+    int NextUnreachableColor = PreAssignedColors;
+    for (int C : Colors) {
+        if (C >= NextUnreachableColor)
+            NextUnreachableColor = C + 1;
+    }
+    for (int u : S.EverLive) {
+        if (Colors[u] == -1)
+            Colors[u] = NextUnreachableColor++;
+    }
+
+#ifndef NDEBUG
+    BitVector CheckColors;
+    for (const LargeSparseBitVector &LS : S.LiveSets) {
+        CheckColors.reset();
+        for (int u : LS) {
+            int c = Colors[u];
+            assert(c >= 0 && "Uncolored live GC root");
+            if ((unsigned)c >= CheckColors.size())
+                CheckColors.resize(c + 1, false);
+            assert(!CheckColors[c] && "GC root color collision at safepoint");
+            CheckColors.set(c);
+        }
+    }
+#endif
+
     return {Colors, PreAssignedColors};
 }
 
@@ -2444,12 +2700,11 @@ bool LateLowerGCFrame::CleanupIR(Function &F, State *S, bool *CFGModified) {
 static void AddInPredecessorLiveOuts(BasicBlock *BB, LargeSparseBitVector &LiveIn, State &S)
 {
     bool First = true;
-    std::set<BasicBlock *> Visited;
-    SmallVector<BasicBlock *, 0> WorkList;
+    SmallPtrSet<BasicBlock *, 8> Visited;
+    SmallVector<BasicBlock *, 8> WorkList;
     WorkList.push_back(BB);
     while (!WorkList.empty()) {
-        BB = &*WorkList.back();
-        WorkList.pop_back();
+        BB = WorkList.pop_back_val();
         // Nothing is live at function entry
         if (BB == &S.F->getEntryBlock()) {
             LiveIn.clear();
@@ -2458,11 +2713,12 @@ static void AddInPredecessorLiveOuts(BasicBlock *BB, LargeSparseBitVector &LiveI
         for (BasicBlock *Pred : predecessors(BB)) {
             if (!Visited.insert(Pred).second)
                 continue;
-            if (!S.BBStates[Pred].HasSafepoint) {
+            const BBState &PredBBS = S.getBBState(Pred);
+            if (!PredBBS.HasSafepoint) {
                 WorkList.push_back(Pred);
                 continue;
             } else {
-                int LastSP = S.BBStates[Pred].LastSafepoint;
+                int LastSP = PredBBS.LastSafepoint;
                 if (First) {
                     LiveIn |= S.LiveSets[LastSP];
                     First = false;
@@ -2512,36 +2768,85 @@ void LateLowerGCFrame::PlaceGCFrameReset(unsigned Slot, unsigned Count, Value *G
 }
 
 void LateLowerGCFrame::PlaceGCFrameStores(State &S, unsigned MinColorRoot,
-                                          ArrayRef<int> Colors, int PreAssignedColors, Value *GCFrame)
+                                          ArrayRef<int> Colors, int PreAssignedColors,
+                                          int MaxColor, Value *GCFrame)
 {
+    LargeSparseBitVector LiveIn;
+    SmallVector<int, 16> DeadIdxs;
+    SmallVector<int, 16> BornIdxs;
+    unsigned NumDynColors = MaxColor >= PreAssignedColors ? (unsigned)(MaxColor - PreAssignedColors + 1) : 0;
+    SmallVector<uint64_t, 8> DeadWords((NumDynColors + 63) / 64, 0);
     for (auto &BB : *S.F) {
-        const BBState &BBS = S.BBStates[&BB];
+        const BBState &BBS = S.getBBState(&BB);
         if (!BBS.HasSafepoint)
             continue;
-        LargeSparseBitVector LiveIn;
-        AddInPredecessorLiveOuts(&BB, LiveIn, S);
-        const LargeSparseBitVector *LastLive = &LiveIn;
+        const LargeSparseBitVector *LastLive = nullptr;
+        if (BasicBlock *SinglePred = BB.getSinglePredecessor()) {
+            const BBState &PredBBS = S.getBBState(SinglePred);
+            if (PredBBS.HasSafepoint)
+                LastLive = &S.LiveSets[PredBBS.LastSafepoint];
+        }
+        if (!LastLive) {
+            LiveIn.clear();
+            AddInPredecessorLiveOuts(&BB, LiveIn, S);
+            LastLive = &LiveIn;
+        }
         for (int Safepoint = BBS.FirstSafepoint; Safepoint >= BBS.LastSafepoint; --Safepoint) {
             const LargeSparseBitVector &NowLive = S.LiveSets[Safepoint];
-            // reset slots which are no longer alive, as runs of adjacent slots
-            SmallVector<int, 8> Dead;
-            for (int Idx : *LastLive) {
-                if (Colors[Idx] >= PreAssignedColors && !HasBitSet(NowLive, Idx))
-                    Dead.push_back(Colors[Idx]);
+            if (*LastLive == NowLive)
+                continue;
+            DeadIdxs.clear();
+            BornIdxs.clear();
+            LargeSparseBitVector::appendSymDiff(*LastLive, NowLive, DeadIdxs, BornIdxs);
+            // Reset slots which are no longer alive, as runs of adjacent slots.
+            unsigned MinDeadWord = UINT_MAX;
+            unsigned MaxDeadWord = 0;
+            for (int Idx : DeadIdxs) {
+                int c = Colors[Idx] - PreAssignedColors;
+                if (c >= 0) {
+                    unsigned w = (unsigned)c / 64;
+                    DeadWords[w] |= uint64_t(1) << ((unsigned)c % 64);
+                    if (w < MinDeadWord) MinDeadWord = w;
+                    if (w > MaxDeadWord) MaxDeadWord = w;
+                }
             }
-            llvm::sort(Dead);
-            for (size_t i = 0, j; i < Dead.size(); i = j) {
-                for (j = i + 1; j < Dead.size() && Dead[j] == Dead[j - 1] + 1; j++) {}
-                PlaceGCFrameReset(Dead[i] + MinColorRoot, j - i, GCFrame,
-                                  S.SafepointNumbering[Safepoint]);
+            if (MinDeadWord <= MaxDeadWord) {
+                unsigned RunStart = 0;
+                bool InRun = false;
+                // Sentinel iteration at MaxDeadWord + 1 flushes any open run.
+                for (unsigned w = MinDeadWord; w <= MaxDeadWord + 1; ++w) {
+                    uint64_t W = 0;
+                    if (w <= MaxDeadWord) {
+                        W = DeadWords[w];
+                        DeadWords[w] = 0;
+                    }
+                    unsigned Bit = 0;
+                    while (Bit < 64) {
+                        if (InRun) {
+                            unsigned Ones = llvm::countr_one(W >> Bit);
+                            if (Bit + Ones == 64)
+                                break;
+                            PlaceGCFrameReset(RunStart + PreAssignedColors + MinColorRoot,
+                                              w * 64 + Bit + Ones - RunStart, GCFrame,
+                                              S.SafepointNumbering[Safepoint]);
+                            InRun = false;
+                            Bit += Ones;
+                        } else {
+                            uint64_t Rem = W >> Bit;
+                            if (Rem == 0)
+                                break;
+                            Bit += llvm::countr_zero(Rem);
+                            RunStart = w * 64 + Bit;
+                            InRun = true;
+                        }
+                    }
+                }
             }
             // store values which are alive in this safepoint but
             // haven't been stored in the GC frame before
-            for (int Idx : NowLive) {
-                if (!HasBitSet(*LastLive, Idx)) {
-                    PlaceGCFrameStore(S, Idx, MinColorRoot, Colors, GCFrame,
-                      S.SafepointNumbering[Safepoint]);
-                }
+            for (int Idx : BornIdxs) {
+                PlaceGCFrameStore(S, Idx, MinColorRoot, Colors, GCFrame,
+                  S.SafepointNumbering[Safepoint]);
             }
             LastLive = &NowLive;
         }
@@ -2698,7 +3003,7 @@ void LateLowerGCFrame::PlaceRootsAndUpdateCalls(ArrayRef<int> Colors, int PreAss
         pushGcframe->setArgOperand(1, NRoots);
 
         // Insert GC frame stores
-        PlaceGCFrameStores(S, AllocaSlot - 2, Colors, PreAssignedColors, gcframe);
+        PlaceGCFrameStores(S, AllocaSlot - 2, Colors, PreAssignedColors, MaxColor, gcframe);
         // Insert GCFrame pops
         for (auto &BB : *F) {
             if (isa<ReturnInst>(BB.getTerminator())) {
@@ -2741,12 +3046,15 @@ bool LateLowerGCFrame::runOnFunction(Function &F, bool *CFGModified) {
       State S = LocalScan(F);
       ElideFreshWriteBarriers(F, S);
       // If there is no safepoint after the first reachable def, then we don't need any roots (even those for allocas)
-      if (std::any_of(S.BBStates.begin(), S.BBStates.end(),
-                  [&F](auto BBS) {
-                      if (BBS.first == &F.getEntryBlock())
-                          return BBS.second.FirstSafepointAfterFirstDef != -1;
-                      return BBS.second.HasSafepoint;
-                  })) {
+      bool NeedsRoots = false;
+      for (const BasicBlock &BB : F) {
+          const BBState &BBS = S.getBBState(&BB);
+          if (&BB == &F.getEntryBlock() ? BBS.FirstSafepointAfterFirstDef != -1 : BBS.HasSafepoint) {
+              NeedsRoots = true;
+              break;
+          }
+      }
+      if (NeedsRoots) {
         ComputeLiveness(S);
         auto Colors = ColorRoots(S);
         std::map<Value *, std::pair<int, int>> CallFrames; // = OptimizeCallFrames(S, Ordering);
