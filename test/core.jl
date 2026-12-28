@@ -10079,8 +10079,9 @@ end
 @test phic_narrowed(false, Ref{AbstractFloat}(1.5)) === 1.5
 @test phic_narrowed(true, Ref{AbstractFloat}(1.5)) === nothing
 
-# The value of a variable that is undefined on entry to a `try` may be copied through the
-# PhiC slot and by phi nodes, but nothing may look at its type or its fields.
+# The value of a variable that is undefined on entry to a `try` may be copied through the PhiC
+# slot and by phi nodes. Its box may be null, so its type tag and fields must not be read without
+# a check. If it is a union without a box, it needs a valid index.
 @noinline throw_if(c::Bool) = c && error()
 function undef_phic_union(c::Bool, d::Bool)
     if c
@@ -10169,8 +10170,8 @@ function undef_phic_loop(d::Bool, @nospecialize(y))
 end
 @test undef_phic_loop(true, 1.5) == [1.5, 1.5]
 @test undef_phic_loop(false, 1.5) == [:undef, nothing]
-# The same for boxes that are picked by the bits of the value: these are what the register held,
-# so the calls to `use_ints` leave a large integer in as many registers as possible.
+# The same for a `Bool` or `UInt8`, whose bits pick the box. If these are not frozen, the box or
+# its index is whatever a register held, so `use_ints` is called to leave large integers there.
 @noinline use_ints(a::Int, b::Int, c::Int, d::Int, e::Int, f::Int) = Base.inferencebarrier(a)::Int
 @noinline opaque_uint8(x) = Base.inferencebarrier(x)::UInt8
 @noinline sink_any(@nospecialize(x)) = Base.inferencebarrier(x)

@@ -4216,9 +4216,10 @@ static Value *load_i8box(jl_codectx_t &ctx, Value *v, jl_datatype_t *ty) JL_CANS
 static Value *_boxed_special(jl_codectx_t &ctx, const jl_cgval_t &vinfo, Type *t) JL_CANSAFEPOINT
 {
     jl_value_t *jt = vinfo.typ;
-    // A phi node may box an undefined value, whose bits are poison. Its box is never used, but it
-    // must still be an object, since it may be a gc root. So freeze the bits before they select one
-    // of the preallocated boxes: from a table, or for a `Bool`, `jl_true` or `jl_false`.
+    // A phi node may box an undefined value, whose bits may be poison. The program never uses its
+    // box, but it must still be an object, since it may be a gc root, or codegen may read its type
+    // tag. So freeze the bits before they select one of the preallocated boxes: from a table, or
+    // for a `Bool`, `jl_true` or `jl_false`.
     auto frozen_value = [&] () JL_CANSAFEPOINT {
         return ctx.builder.CreateFreeze(as_value(ctx, t, vinfo));
     };
