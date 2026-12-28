@@ -7,6 +7,9 @@ Base.:-(::Any)
 Base.:(+)
 Base.:-(::Any, ::Any)
 Base.:*(::Any, ::Any...)
+Base.var"+%"
+Base.var"-%"
+Base.var"*%"
 Base.:(/)
 Base.:\(::Any, ::Any)
 Base.:^(::Number, ::Number)
@@ -230,6 +233,7 @@ Base.Checked.checked_pow
 Base.Checked.add_with_overflow
 Base.Checked.sub_with_overflow
 Base.Checked.mul_with_overflow
+Base.Experimental.@make_all_arithmetic_checked
 ```
 
 ## Signs

@@ -661,7 +661,19 @@ if !render_pdf && doc.user.doctest ∉ (:fix, :only)
 end
 
 # Update this when the number of public docstrings missing from the manual changes.
-const known_missing_from_manual = 315
+const known_missing_from_manual = 318
+
+# Documenter skips a docstring if its name is not public in the module where the docstring is
+# written. Find the public names that are missing from the manual, but skipped because they are
+# only documented in another module, for example in `Base.BaseDocs` (base/docs/basedocs.jl).
+function missing_names_documented_elsewhere(doc)
+    modules = setdiff(doc.blueprint.modules, Documenter.submodules(CHECKDOCS_IGNORED_MODULES))
+    public = Set(Docs.Binding(mod, name) for mod in modules for name in names(mod))
+    documented = Set(binding for mod in modules for binding in keys(Docs.meta(mod)))
+    checked = keys(Documenter.allbindings(:public, modules))
+    in_manual = Set(object.binding for object in keys(doc.internal.objects) if Documenter.is_canonical(object))
+    return setdiff(intersect(public, documented), checked, in_manual)
+end
 
 # Documenter skips the document checks when only running doctests.
 if doc.user.doctest ∉ (:fix, :only)
@@ -669,11 +681,17 @@ if doc.user.doctest ∉ (:fix, :only)
     missing_from_manual = with_logger(NullLogger()) do
         Documenter.missingdocs(doc)
     end
+    documented_elsewhere = missing_names_documented_elsewhere(doc)
+    if !isempty(documented_elsewhere)
+        @warn "$(length(documented_elsewhere)) public names that are documented in another module \
+            are not included in the manual:\n\n    $(join(sort!(string.(documented_elsewhere)), "\n    "))"
+        missing_from_manual += length(documented_elsewhere)
+    end
     if missing_from_manual > known_missing_from_manual
         error("""
             $(missing_from_manual - known_missing_from_manual) public docstring(s) are not included in the manual \
-            (expected $known_missing_from_manual, found $missing_from_manual). See the `missing_docs` \
-            warning above for the full list, and add the new ones to the manual.""")
+            (expected $known_missing_from_manual, found $missing_from_manual). See the warnings above \
+            for the full list, and add the new ones to the manual.""")
     elseif missing_from_manual < known_missing_from_manual
         error("""
             The number of public docstrings missing from the manual has decreased from \
