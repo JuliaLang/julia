@@ -1076,6 +1076,9 @@ function test_allocs()
     @test 0 == @allocations sort!(i, rev=false)
     rand!(i)
     @test 0 == @allocations sort!(i, order=Base.Reverse)
+    p = [Pair(rand(1:5), k) for k in 1:16]
+    sort!(copy(p); by=first) # compile
+    @test 0 == @allocations sort!(p; by=first)
 end
 @testset "Small calls do not unnecessarily allocate" begin
     test_allocs()
@@ -1089,6 +1092,60 @@ end
             @test issorted(sort(x), by=x -> x+7)
             reverse!(x)
         end
+    end
+    # StableCheckSorted must preserve relative order of equal keys when reversing
+    for alg in (Base.DEFAULT_STABLE, Base.Sort.StableCheckSorted(InsertionSort))
+        @test sort([3 => 1, 2 => 2, 2 => 3, 1 => 4]; by=first, alg) == [1 => 4, 2 => 2, 2 => 3, 3 => 1]
+        @test sort([2 => 1, 2 => 2, 1 => 3]; by=first, alg) == [1 => 3, 2 => 1, 2 => 2]
+        @test sort([3 => 1, 2 => 2, 1 => 3]; by=first, alg) == [1 => 3, 2 => 2, 3 => 1]
+        o_hi = OffsetArray([3 => 1, 2 => 2, 1 => 3], typemax(Int)-3)
+        @test sort(o_hi; by=first, alg) == OffsetArray([1 => 3, 2 => 2, 3 => 1], typemax(Int)-3)
+    end
+end
+
+struct BoundaryIndexedVec{T,I<:Integer} <: AbstractVector{T}
+    data::Vector{T}
+    first::I
+end
+Base.size(v::BoundaryIndexedVec) = (length(v.data),)
+function Base.axes(v::BoundaryIndexedVec{T,I}) where {T,I}
+    n = length(v.data)
+    r = n == 0 ? (v.first : v.first - one(I)) : (v.first : v.first + I(n - 1))
+    return (Base.IdentityUnitRange(r),)
+end
+Base.getindex(v::BoundaryIndexedVec, i::Integer) = v.data[Int(i - v.first) + 1]
+Base.setindex!(v::BoundaryIndexedVec, x, i::Integer) = (v.data[Int(i - v.first) + 1] = x; v)
+
+@testset "send_to_end! reverse-direction and boundary indices" begin
+    for v0 in (Float64[], [NaN], [1.0], [NaN, 1.0, NaN, 2.0], [1.0, 2.0, 3.0], [NaN, NaN, NaN]),
+        order in (Base.Forward, Base.Reverse), end_stable in (false, true)
+        v = copy(v0)
+        lo, hi = Base.Sort.send_to_end!(isnan, v, order, end_stable; lo=firstindex(v), hi=lastindex(v))
+        if order === Base.Forward
+            @test lo == firstindex(v)
+            @test all(!isnan, v[lo:hi])
+            @test all(isnan, v[hi+1:lastindex(v)])
+        else
+            @test hi == lastindex(v)
+            @test all(isnan, v[firstindex(v):lo-1])
+            @test all(!isnan, v[lo:hi])
+        end
+    end
+    # Underflow safety at typemin(Int) and Unsigned axes
+    for data in ([NaN, 2.0, NaN, 1.0], [1.0, 2.0], [NaN, NaN])
+        o_lo = BoundaryIndexedVec(copy(data), typemin(Int))
+        lo, hi = Base.Sort.send_to_end!(isnan, o_lo, Base.Reverse, false; lo=firstindex(o_lo), hi=lastindex(o_lo))
+        @test lo === typemin(Int) + count(isnan, data) && hi === lastindex(o_lo)
+        @test lo == firstindex(o_lo) || all(isnan, [o_lo[i] for i in firstindex(o_lo):lo-1])
+        @test [o_lo[i] for i in lo:hi] == filter(!isnan, data)
+    end
+    for data in (Float64[], [NaN, 2.0, NaN, 1.0], [1.0, 2.0], [NaN, NaN])
+        u = BoundaryIndexedVec(copy(data), UInt(1))
+        lo, hi = Base.Sort.send_to_end!(isnan, u, Base.Reverse, false; lo=firstindex(u), hi=lastindex(u))
+        @test lo === UInt(count(isnan, data) + 1) && hi === UInt(length(data))
+        u2 = BoundaryIndexedVec(copy(data), UInt(1))
+        lo2, hi2 = Base.Sort.send_to_end!(isnan, u2, Base.Forward, true; lo=firstindex(u2), hi=lastindex(u2))
+        @test lo2 === UInt(1) && hi2 === UInt(count(!isnan, data))
     end
 end
 
