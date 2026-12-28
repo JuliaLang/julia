@@ -1374,6 +1374,58 @@ end
     end
 end
 
+# Editing a recalled entry never changes the history. The edit is kept while moving to other
+# entries, until the line is submitted or cancelled (#40186).
+@testset "editing recalled history entries" begin
+    function press_lines(keys)
+        hist_path = tempname()
+        repl, s = press_repl!("f(1)\rf(2)\rf(3)\r" * keys) do repl, s
+            repl.interface.modes[1].hist.history = REPL.History.HistoryFile(hist_path)
+            for _ in 1:(3 + count('\r', keys))
+                LineEdit.prompt!(repl.t, repl.interface, s)
+                LineEdit.reset_state(s)
+            end
+        end
+        hist = repl.interface.modes[1].hist.history
+        histfile = REPL.History.update!(REPL.History.HistoryFile(hist_path))
+        # what is in memory is also what is in the file
+        @test [(e.mode, e.content) for e in hist] == [(e.mode, e.content) for e in histfile]
+        close(hist)
+        close(histfile)
+        rm(hist_path)
+        mode = findfirst(==(LineEdit.mode(s)), repl.interface.modes)
+        return LineEdit.input_string(LineEdit.state(s)), mode, [e.content for e in hist]
+    end
+    up, down, pageup, pagedown = "\e[A", "\e[B", "\e[5~", "\e[6~"
+    edit = "$up$up\x15f"                         # recall `f(2)` and replace it with `f`
+    f123 = ["f(1)", "f(2)", "f(3)"]
+    for (keys, expected, modeidx, history) in (
+            # the edit is still there after a look at other entries
+            ("$edit$up", "f(1)", 1, [f123; "f(1)"]),
+            ("$edit$up$down", "f", 1, [f123; "f"]),
+            ("$edit$pageup$pagedown", "f", 1, [f123; "f"]),
+            ("$edit$down$up", "f", 1, [f123; "f"]),
+            # and gone after submitting or cancelling a line
+            ("$edit$up\rf$up$up", "f(3)", 1, [f123; "f(1)"; "f(3)"]),
+            ("$edit$up\rf$up$up$up", "f(2)", 1, [f123; "f(1)"; "f(2)"]),
+            ("$edit$up\r$down", "f(2)", 1, [f123; "f(1)"; "f(2)"]),
+            ("$edit$up\x03f$up$up", "f(2)", 1, [f123; "f(2)"]),
+            ("$edit$pageup\x03$pageup$pageup", "f(2)", 1, [f123; "f(2)"]),
+            ("$edit$pagedown$pagedown\x03$pageup$pageup", "f(2)", 1, [f123; "f(2)"]),
+            # an edit of the last entry is a new entry once it is submitted
+            ("$up\x15g(3)$pageup$pagedown", "g(3)", 1, [f123; "g(3)"]),
+            # the mode can be edited too
+            ("$up$up\x01?$up$down", "f(2)", 3, [f123; "f(2)"]),
+            ("$up$up\x01?$up$down\x05\x7f", "f(2", 3, [f123; "f(2"]),
+            ("$up$up\x01?$up\x03$up$up", "f(2)", 1, [f123; "f(2)"]),
+        )
+        text, mode, contents = press_lines(keys)
+        @test (keys => text) == (keys => expected)
+        @test mode == modeidx
+        @test contents == history
+    end
+end
+
 help_result(line, mod::Module=Base) = Core.eval(mod, REPL._helpmode(IOBuffer(), line, mod))
 
 # Docs.helpmode tests: we test whether the correct expressions are being generated here,

@@ -1004,10 +1004,17 @@ mutable struct REPLHistoryProvider <: HistoryProvider
     last_buffer::IOBuffer
     last_mode::Union{Nothing,Prompt}
     mode_mapping::Dict{Symbol,Prompt}
+    # Edited versions of entries in `history`, by index. They are kept
+    # only until the current input is submitted or cancelled.
+    edits::Dict{Int,HistEntry}
 end
 REPLHistoryProvider(mode_mapping::Dict{Symbol}) =
     REPLHistoryProvider(HistoryFile(), 1, 1, -1, IOBuffer(),
-                        nothing, mode_mapping)
+                        nothing, mode_mapping, Dict{Int,HistEntry}())
+
+# The entry at `idx`, with the edits made to it since the prompt was shown
+edited_entry(hist::REPLHistoryProvider, idx::Int) =
+    get(() -> hist.history[idx], hist.edits, idx)
 
 function add_history(hist::REPLHistoryProvider, s::PromptState)
     str = rstrip(takestring!(copy(s.input_buffer)))
@@ -1031,11 +1038,8 @@ function history_move(s::Union{LineEdit.MIState,LineEdit.PrefixSearchState}, his
         hist.last_mode = LineEdit.mode(s)
         hist.last_buffer = copy(LineEdit.buffer(s))
     else
-        # NOTE: Modifying the history is a bit funky, so
-        # we reach into the internals of `HistoryFile`
-        # to do so rather than implementing `setindex!`.
-        oldrec = hist.history.records[save_idx]
-        hist.history.records[save_idx] = HistEntry(
+        oldrec = hist.history[save_idx]
+        hist.edits[save_idx] = HistEntry(
             mode_idx(hist, LineEdit.mode(s)),
             oldrec.date,
             LineEdit.input_string(s),
@@ -1051,9 +1055,10 @@ function history_move(s::Union{LineEdit.MIState,LineEdit.PrefixSearchState}, his
         hist.last_mode = nothing
         hist.last_buffer = IOBuffer()
     else
-        if haskey(hist.mode_mapping, hist.history[idx].mode)
-            LineEdit.transition(s, hist.mode_mapping[hist.history[idx].mode]) do
-                LineEdit.replace_line(s, hist.history[idx].content)
+        entry = edited_entry(hist, idx)
+        if haskey(hist.mode_mapping, entry.mode)
+            LineEdit.transition(s, hist.mode_mapping[entry.mode]) do
+                LineEdit.replace_line(s, entry.content)
             end
         else
             return :skip
@@ -1067,7 +1072,7 @@ end
 # REPL History can also transitions modes
 function LineEdit.accept_result_newmode(hist::REPLHistoryProvider)
     if 1 <= hist.cur_idx <= length(hist.history)
-        return hist.mode_mapping[hist.history[hist.cur_idx].mode]
+        return hist.mode_mapping[edited_entry(hist, hist.cur_idx).mode]
     end
     return nothing
 end
@@ -1148,8 +1153,10 @@ function history_move_prefix(s::LineEdit.PrefixSearchState,
     hist.last_idx = -1
     max_idx = length(hist.history)+1
     idxs = backwards ? ((cur_idx-1):-1:1) : ((cur_idx+1):1:max_idx)
+    matches(entry) = startswith(entry.content, prefix) &&
+        (entry.content != cur_response || get(hist.mode_mapping, entry.mode, nothing) !== LineEdit.mode(s))
     for idx in idxs
-        if (idx == max_idx) || (startswith(hist.history[idx].content, prefix) && (hist.history[idx].content != cur_response || get(hist.mode_mapping, hist.history[idx].mode, nothing) !== LineEdit.mode(s)))
+        if idx == max_idx || matches(edited_entry(hist, idx))
             m = history_move(s, hist, idx)
             if m === :ok
                 if idx == max_idx
@@ -1177,6 +1184,7 @@ history_prev_prefix(s::LineEdit.PrefixSearchState, hist::REPLHistoryProvider, pr
     history_move_prefix(s, hist, prefix, true)
 
 function history_reset_state(hist::REPLHistoryProvider)
+    empty!(hist.edits)
     if hist.cur_idx != length(hist.history) + 1
         hist.last_idx = hist.cur_idx
         hist.cur_idx = length(hist.history) + 1
