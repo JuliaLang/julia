@@ -103,6 +103,7 @@ typedef struct jl_varbinding_t {
                         // diagonal iff it occurred >= 2 times in some single
                         // scope (the outer scope or any consistency check),
                         // rather than summed across consistency checks.
+    int8_t triangular;  // `jl_stenv_t.triangular` when this variable was introduced
     int8_t concrete;    // 1 if another variable has a constraint forcing this one to be concrete
     int8_t max_offset;  // record the maximum positive offset of the variable (up to 32)
                         // max_offset < 0 if this variable occurs outside VarargNum.
@@ -234,6 +235,7 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
                               // binding (see `spell_authority`)
     int intersection;         // true iff subtype is being called from intersection
     int triangular;           // when intersecting Ref{X} with Ref{<:Y}
+    int outer_triangular;     // `triangular` when the variable with this bound `Y` was introduced
     int in_bound;             // when intersecting the bound of a variable
     int optional;             // when intersecting types that don't have to match: the bounds of a variable,
                               // which can be `Union{}`, members of a union, which can match others, or
@@ -4208,6 +4210,7 @@ static void init_stenv(jl_stenv_t *e, jl_value_t *x, jl_value_t *y, jl_value_t *
     e->value_descent = 0;
     e->intersection = 0;
     e->triangular = 0;
+    e->outer_triangular = 0;
     e->in_bound = 0;
     e->optional = 0;
     e->ignore_lb_required = 0;
@@ -5332,6 +5335,32 @@ static int check_unsat_bound(jl_value_t *t, jl_tvar_t *v, jl_stenv_t *e) JL_NOTS
 
 static int intersect_var_ccheck_in_env(jl_value_t *xlb, jl_value_t *xub, jl_value_t *ylb, jl_value_t *yub, jl_stenv_t *e, int flip) JL_CANSAFEPOINT;
 
+// Before the bound of `vb` is intersected. `vb` is a variable in a type that has to be below a bound,
+// like `Vector{T}` for `Vector{<:Int}`. For `Vector{<:S}`, this has to hold for all types below `S`, so
+// `S<:Int`. But if the `where` of `T<:S` is outside, only `T<:Int` is known, and nothing about `S`.
+// So clear the flag, unless `vb` was introduced while the same types were compared, or together with
+// the variable that has the bound: if that one stands for all its types, `vb` does, too.
+static void leave_triangular(jl_varbinding_t *vb, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    if (vb && (!vb->triangular ||
+               (vb->triangular != e->triangular && vb->triangular != e->outer_triangular)))
+        e->triangular = 0;
+}
+
+// Does `t` contain a variable whose `where` is in the type that has to be below a bound, or a
+// variable of the bound that could become equal to such a variable?
+static int has_triangular_var(jl_value_t *t, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    int inside = 0, found = 0;
+    for (jl_varbinding_t *v = e->vars; v != NULL; v = v->prev) {
+        if (v->triangular && (v->triangular - 1) != v->existential)
+            inside = 1;
+        if (v->triangular && jl_has_typevar(t, v->var))
+            found = 1;
+    }
+    return inside && found;
+}
+
 static jl_value_t *intersect_var(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int8_t R, jl_param_pos_t param) JL_CANSAFEPOINT
 {
     int innervar = 0;
@@ -5379,11 +5408,14 @@ static jl_value_t *intersect_var(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int
                 int old_triangular = e->triangular;
                 // Memorize the side we meet the triangular intersection on.
                 e->triangular = R + 1;
+                int old_outer_triangular = e->outer_triangular;
+                e->outer_triangular = bb->triangular;
                 jl_ccheck_t check = { (jl_value_t*)b, a, 2, e->cchecks };
                 e->cchecks = &check;
                 ub = R ? intersect_aside(a, bb->ub, e, bb->depth0) : intersect_aside(bb->ub, a, e, bb->depth0);
                 e->cchecks = check.prev;
                 e->triangular = old_triangular;
+                e->outer_triangular = old_outer_triangular;
             }
             jl_savedenv_t se;
             save_env(e, &se, 1);
@@ -5416,6 +5448,13 @@ static jl_value_t *intersect_var(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int
         JL_GC_POP();
         return ub;
     }
+    // Whether `b` is in a type that has to be below a bound (see above). Then `b` has to be below `a`.
+    // But keep the flag if `a` depends on a `where` in that type. Otherwise, this `where` can end up
+    // outside of the type.
+    int old_triangular = e->triangular;
+    int triangular = old_triangular && (old_triangular - 1) != R;
+    if (triangular && !has_triangular_var(a, e))
+        leave_triangular(bb, e);
     // This intersection is for an upper bound. But `subtype_in_env` can also lead back here, and it
     // only knows `cchecks`.
     jl_typeenv_t frame = { b, a, e->intersecting };
@@ -5425,9 +5464,10 @@ static jl_value_t *intersect_var(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int
     jl_value_t *ub = R ? intersect_aside(a, bb->ub, e, bb->depth0) : intersect_aside(bb->ub, a, e, bb->depth0);
     e->cchecks = check.prev;
     e->intersecting = frame.prev;
+    e->triangular = old_triangular;
     if (ub == jl_bottom_type)
         return jl_bottom_type;
-    if (e->triangular && ((e->triangular - 1) != R)) {
+    if (triangular) {
         if (check_unsat_bound(ub, b, e))
             return jl_bottom_type;
         set_bound(&bb->ub, ub, b, e);
@@ -6380,6 +6420,7 @@ static jl_value_t *intersect_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_
     vb.ua = u;
     vb.body_occurs_inv = body_occurs_inv;
     vb.depth0 = e->invdepth;
+    vb.triangular = e->triangular;
     vb.prev = e->vars;
     JL_GC_PUSH4(&res, &vb.lb, &vb.ub, &vb.innervars);
     save_env(e, &se, 1);
@@ -7264,7 +7305,10 @@ static jl_value_t *intersect(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_par
                 jl_value_t *ub=NULL, *lb=NULL;
                 JL_GC_PUSH2(&lb, &ub);
                 int d = xx ? xx->depth0 : yy ? yy->depth0 : 0;
+                int old_triangular = e->triangular;
+                leave_triangular(old_triangular - 1 == R ? yy : xx, e);
                 ub = R ? intersect_aside(yub, xub, e, d) : intersect_aside(xub, yub, e, d);
+                e->triangular = old_triangular;
                 if (reachable_var(xlb, (jl_tvar_t*)y, e))
                     lb = ylb;
                 else
