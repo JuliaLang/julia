@@ -260,6 +260,27 @@ end
            log
     end
     """) == [3, 1, 0, 4]
+
+    # The first and last operands can be splatted, like the arguments of a call
+    @testset "splat in $ex" for (ex, val) in [
+            "1 < 2 < x..."            => true
+            "1 < 4 < x..."            => false
+            "x... < 4 < 5"            => true
+            "x... < 4 < x..."         => false
+            "1 < 2 < (x..., e...)..." => true
+            "1 .< [2, 3] .< x..."     => [true, false]
+            "x... .< [3, 4] .< 5"     => [false, true]
+            "x... < 4 .< ([4, 5],)..." => [false, true]
+        ]
+        @test JuliaLowering.include_string(
+            test_mod, "let x = (3,), e = (); $ex; end") == val
+    end
+    # The others can't: they are evaluated once and used in two calls
+    @testset "splat in $ex" for ex in [
+            "1 < x... < 4", "1 .< x... .< 4", "1 < x... .< 4", "1 < 2 < x... < 4"]
+        @test_throws "unexpected `...`" JuliaLowering.include_string(
+            test_mod, "let x = (3,); $ex; end")
+    end
 end
 
 #-------------------------------------------------------------------------------
