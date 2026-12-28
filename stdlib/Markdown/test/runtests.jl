@@ -131,6 +131,25 @@ end
     @test Markdown.parse("#\r") == MD(Header{1}(""))
 end
 
+@testset "whitespace at the end of the input" begin
+    # a last line of only spaces and tabs is blank, also if it has no line end
+    for blank in (" ", "    ", "\t", " \n  ")
+        @test isempty(Markdown.parse(blank))
+        for s in ("# a\n", "a\n\n", "```\na\n```\n", "---\n", "    a\n")
+            @test Markdown.parse(s * blank) == Markdown.parse(s)
+        end
+    end
+    @test md"""
+        # a
+          """ == MD(Header{1}("a"))
+    # nested content
+    @test Markdown.parse("-    ") == Markdown.parse("-")
+    @test Markdown.parse("> # a\n>   ") == Markdown.parse("> # a")
+    @test Markdown.parse("!!! note\n    # a\n      ") == Markdown.parse("!!! note\n    # a")
+    # the indentation of a line with text is kept
+    @test Markdown.parse("# a\n \n     b") == MD(Header{1}("a"), Code(" b"))
+end
+
 @testset "footnotes" begin
     @test md"A footnote [^foo]." == MD(Paragraph(["A footnote ", Footnote("foo", nothing), "."]))
 

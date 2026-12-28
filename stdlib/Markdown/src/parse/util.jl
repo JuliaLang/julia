@@ -21,12 +21,17 @@ Skip any leading blank lines. Returns the number skipped.
 function skipblank(io::IO)
     start = position(io)
     i = 0
+    rest = false # whether there is something after the last line end
     for c in readeach(io, Char)
-        c == '\n' && (start = position(io); i+=1; continue)
-        c == '\r' && (start = position(io); i+=1; continue)
-        c in whitespace || break
+        c == '\n' && (start = position(io); i+=1; rest = false; continue)
+        c == '\r' && (start = position(io); i+=1; rest = false; continue)
+        c in whitespace && (rest = true; continue)
+        # this line isn't blank, so go back to its start
+        seek(io, start)
+        return i
     end
-    seek(io, start)
+    # the last line is blank too if it has only whitespace and no line end
+    rest && (i += 1)
     return i
 end
 
