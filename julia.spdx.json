@@ -457,6 +457,136 @@
             "summary": "Zstandard, or zstd as short version, is a fast lossless compression algorithm."
         },
         {
+            "name": "Font Awesome",
+            "SPDXID": "SPDXRef-FontAwesome",
+            "downloadLocation": "git+https://github.com/FortAwesome/Font-Awesome.git",
+            "filesAnalyzed": false,
+            "homepage": "https://fontawesome.com",
+            "sourceInfo": "The version in use can be found in the file deps/checksums/cdnjs",
+            "licenseConcluded": "MIT AND OFL-1.1",
+            "licenseDeclared": "MIT AND OFL-1.1",
+            "copyrightText": "Copyright (c) 2023 Fonticons, Inc. (https://fontawesome.com)",
+            "summary": "Font Awesome is a font of icons. The MIT license applies to its stylesheets.",
+            "comment": "It is part of the HTML manual that is bundled with Julia, not of the Julia binary."
+        },
+        {
+            "name": "headroom.js",
+            "SPDXID": "SPDXRef-headroom.js",
+            "downloadLocation": "git+https://github.com/WickyNilliams/headroom.js.git",
+            "filesAnalyzed": false,
+            "homepage": "https://wicky.nillia.ms/headroom.js/",
+            "sourceInfo": "The version in use can be found in the file deps/checksums/cdnjs",
+            "licenseConcluded": "MIT",
+            "licenseDeclared": "MIT",
+            "copyrightText": "Copyright (c) 2013 Nick Williams",
+            "summary": "headroom.js hides the header of a page until it is needed.",
+            "comment": "It is part of the HTML manual that is bundled with Julia, not of the Julia binary."
+        },
+        {
+            "name": "highlight.js",
+            "SPDXID": "SPDXRef-highlight.js",
+            "downloadLocation": "git+https://github.com/highlightjs/highlight.js.git",
+            "filesAnalyzed": false,
+            "homepage": "https://highlightjs.org",
+            "sourceInfo": "The version in use can be found in the file deps/checksums/cdnjs",
+            "licenseConcluded": "BSD-3-Clause",
+            "licenseDeclared": "BSD-3-Clause",
+            "copyrightText": "Copyright (c) 2006, Ivan Sagalaev.",
+            "summary": "highlight.js is a syntax highlighter.",
+            "comment": "It is part of the HTML manual that is bundled with Julia, not of the Julia binary."
+        },
+        {
+            "name": "jQuery",
+            "SPDXID": "SPDXRef-jQuery",
+            "downloadLocation": "git+https://github.com/jquery/jquery.git",
+            "filesAnalyzed": false,
+            "homepage": "https://jquery.com",
+            "sourceInfo": "The version in use can be found in the file deps/checksums/cdnjs",
+            "licenseConcluded": "MIT",
+            "licenseDeclared": "MIT",
+            "copyrightText": "Copyright OpenJS Foundation and other contributors, https://openjsf.org/",
+            "summary": "jQuery is a JavaScript library to work with HTML documents.",
+            "comment": "It is part of the HTML manual that is bundled with Julia, not of the Julia binary."
+        },
+        {
+            "name": "jQuery UI",
+            "SPDXID": "SPDXRef-jQueryUI",
+            "downloadLocation": "git+https://github.com/jquery/jquery-ui.git",
+            "filesAnalyzed": false,
+            "homepage": "https://jqueryui.com",
+            "sourceInfo": "The version in use can be found in the file deps/checksums/cdnjs",
+            "licenseConcluded": "MIT",
+            "licenseDeclared": "MIT",
+            "copyrightText": "Copyright jQuery Foundation and other contributors, https://jquery.org/",
+            "summary": "jQuery UI is a library of user interface widgets for jQuery.",
+            "comment": "It is part of the HTML manual that is bundled with Julia, not of the Julia binary."
+        },
+        {
+            "name": "JuliaMono",
+            "SPDXID": "SPDXRef-JuliaMono",
+            "downloadLocation": "git+https://github.com/cormullion/juliamono.git",
+            "filesAnalyzed": false,
+            "homepage": "https://juliamono.netlify.app",
+            "sourceInfo": "The version in use can be found in the file deps/checksums/cdnjs",
+            "licenseConcluded": "OFL-1.1",
+            "licenseDeclared": "OFL-1.1",
+            "copyrightText": "Copyright (c) 2020 - 2023, cormullion",
+            "summary": "JuliaMono is a monospaced font for programming.",
+            "comment": "It is part of the HTML manual that is bundled with Julia, not of the Julia binary."
+        },
+        {
+            "name": "KaTeX",
+            "SPDXID": "SPDXRef-KaTeX",
+            "downloadLocation": "git+https://github.com/KaTeX/KaTeX.git",
+            "filesAnalyzed": false,
+            "homepage": "https://katex.org",
+            "sourceInfo": "The version in use can be found in the file deps/checksums/cdnjs",
+            "licenseConcluded": "MIT AND OFL-1.1",
+            "licenseDeclared": "MIT AND OFL-1.1",
+            "copyrightText": "Copyright (c) 2013-2020 Khan Academy and other contributors\nCopyright (c) 2009-2010, Design Science, Inc.\nCopyright (c) 2014-2018 Khan Academy",
+            "summary": "KaTeX displays mathematical formulas. The OFL-1.1 applies to its fonts.",
+            "comment": "It is part of the HTML manual that is bundled with Julia, not of the Julia binary."
+        },
+        {
+            "name": "Lato",
+            "SPDXID": "SPDXRef-Lato",
+            "downloadLocation": "git+https://github.com/betsol/lato-font.git",
+            "filesAnalyzed": false,
+            "homepage": "https://www.latofonts.com",
+            "sourceInfo": "The version in use can be found in the file deps/checksums/cdnjs",
+            "licenseConcluded": "MIT AND OFL-1.1",
+            "licenseDeclared": "MIT AND OFL-1.1",
+            "copyrightText": "Copyright (c) 2011-2015 by tyPoland Lukasz Dziedzic\nCopyright (c) 2014 Slava Fomin II",
+            "summary": "Lato is a sans serif font. The MIT license applies to its stylesheet.",
+            "comment": "It is part of the HTML manual that is bundled with Julia, not of the Julia binary."
+        },
+        {
+            "name": "MiniSearch",
+            "SPDXID": "SPDXRef-MiniSearch",
+            "downloadLocation": "git+https://github.com/lucaong/minisearch.git",
+            "filesAnalyzed": false,
+            "homepage": "https://lucaong.github.io/minisearch/",
+            "sourceInfo": "The version in use can be found in the file deps/checksums/cdnjs",
+            "licenseConcluded": "MIT",
+            "licenseDeclared": "MIT",
+            "copyrightText": "Copyright 2022 Luca Ongaro",
+            "summary": "MiniSearch is a full-text search engine.",
+            "comment": "It is part of the HTML manual that is bundled with Julia, not of the Julia binary."
+        },
+        {
+            "name": "RequireJS",
+            "SPDXID": "SPDXRef-RequireJS",
+            "downloadLocation": "git+https://github.com/requirejs/requirejs.git",
+            "filesAnalyzed": false,
+            "homepage": "https://requirejs.org",
+            "sourceInfo": "The version in use can be found in the file deps/checksums/cdnjs",
+            "licenseConcluded": "MIT",
+            "licenseDeclared": "MIT",
+            "copyrightText": "Copyright jQuery Foundation and other contributors, https://jquery.org/",
+            "summary": "RequireJS loads JavaScript files and modules.",
+            "comment": "It is part of the HTML manual that is bundled with Julia, not of the Julia binary."
+        },
+        {
             "name": "patchelf",
             "SPDXID": "SPDXRef-patchelf",
             "downloadLocation": "git+https://github.com/NixOS/patchelf.git",
@@ -671,6 +801,56 @@
         {
             "spdxElementId": "SPDXRef-zstd",
             "relationshipType": "BUILD_DEPENDENCY_OF",
+            "relatedSpdxElement": "SPDXRef-JuliaMain"
+        },
+        {
+            "spdxElementId": "SPDXRef-FontAwesome",
+            "relationshipType": "CONTAINED_BY",
+            "relatedSpdxElement": "SPDXRef-JuliaMain"
+        },
+        {
+            "spdxElementId": "SPDXRef-headroom.js",
+            "relationshipType": "CONTAINED_BY",
+            "relatedSpdxElement": "SPDXRef-JuliaMain"
+        },
+        {
+            "spdxElementId": "SPDXRef-highlight.js",
+            "relationshipType": "CONTAINED_BY",
+            "relatedSpdxElement": "SPDXRef-JuliaMain"
+        },
+        {
+            "spdxElementId": "SPDXRef-jQuery",
+            "relationshipType": "CONTAINED_BY",
+            "relatedSpdxElement": "SPDXRef-JuliaMain"
+        },
+        {
+            "spdxElementId": "SPDXRef-jQueryUI",
+            "relationshipType": "CONTAINED_BY",
+            "relatedSpdxElement": "SPDXRef-JuliaMain"
+        },
+        {
+            "spdxElementId": "SPDXRef-JuliaMono",
+            "relationshipType": "CONTAINED_BY",
+            "relatedSpdxElement": "SPDXRef-JuliaMain"
+        },
+        {
+            "spdxElementId": "SPDXRef-KaTeX",
+            "relationshipType": "CONTAINED_BY",
+            "relatedSpdxElement": "SPDXRef-JuliaMain"
+        },
+        {
+            "spdxElementId": "SPDXRef-Lato",
+            "relationshipType": "CONTAINED_BY",
+            "relatedSpdxElement": "SPDXRef-JuliaMain"
+        },
+        {
+            "spdxElementId": "SPDXRef-MiniSearch",
+            "relationshipType": "CONTAINED_BY",
+            "relatedSpdxElement": "SPDXRef-JuliaMain"
+        },
+        {
+            "spdxElementId": "SPDXRef-RequireJS",
+            "relationshipType": "CONTAINED_BY",
             "relatedSpdxElement": "SPDXRef-JuliaMain"
         },
         {

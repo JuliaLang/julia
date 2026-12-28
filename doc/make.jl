@@ -30,7 +30,10 @@ using Pkg
 Pkg.activate(documenter_project_dir)
 Pkg.instantiate()
 
+include("cdnjs.jl")
+
 if "deps" in ARGS
+    foreach(CDNJS.cached, keys(CDNJS.checksums()))
     exit()
 end
 
@@ -598,7 +601,7 @@ else
             "assets/julia-manual.css",
             "assets/julia.ico",
         ],
-        analytics = "UA-28835595-6",
+        analytics = ("deploy" in ARGS) ? "UA-28835595-6" : "",
         collapselevel = 1,
         sidebar_sitename = false,
         ansicolor = true,
@@ -631,6 +634,17 @@ doc = makedocs(
     meta      = Dict(:DocTestSyntax => VERSION),
     debug     = true, # makes makedocs return the Document for the check below
 )
+
+# Let the manual that comes with Julia work without a network (JuliaLang/julia#19354)
+if !render_pdf && doc.user.doctest ∉ (:fix, :only)
+    try
+        CDNJS.bundle(output_path; deploy = "deploy" in ARGS, fix = "cdnjs=fix" in ARGS)
+    catch
+        # `make install` takes the manual for finished if this file exists
+        Base.rm(joinpath(output_path, "index.html"))
+        rethrow()
+    end
+end
 
 # Update this when the number of public docstrings missing from the manual changes.
 const known_missing_from_manual = 316
