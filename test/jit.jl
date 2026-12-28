@@ -507,6 +507,32 @@ end
     end
 end
 
+# Not being allowed to write to the cache is no reason for a message. Other errors are
+# described, also if they are Win32 errors.
+@testset "object-cache that cannot be opened" begin
+    mktempdir() do dir
+        function objcache_messages()
+            cmd = `$(Base.julia_cmd()) --startup-file=no -e "ccall(:jl_objcache_kv_enabled, Cint, ())"`
+            err = IOBuffer()
+            run(pipeline(addenv(cmd, "JULIA_OBJCACHE" => "1", "JULIA_OBJCACHE_PATH" => dir); stderr=err))
+            return filter(contains("objcache"), split(String(take!(err)), '\n'))
+        end
+        lockfile = joinpath(dir, "lock.mdb")
+        touch(lockfile)
+        chmod(lockfile, 0o444)
+        @test isempty(objcache_messages())
+        chmod(lockfile, 0o644)
+        if Sys.iswindows()
+            # open the file without sharing it, so that Julia gets ERROR_SHARING_VIOLATION
+            UV_FS_O_EXLOCK = 0x10000000
+            f = Base.Filesystem.open(lockfile, Base.JL_O_RDWR | UV_FS_O_EXLOCK)
+            msgs = objcache_messages()
+            close(f)
+            @test occursin(r"^objcache error \(\d+\): (?!\(null\))\S", only(msgs))
+        end
+    end
+end
+
 # `Base.Experimental.prune_objcache` removes the entries not used recently and writes a
 # smaller copy of the cache.
 @testset "object-cache pruning" begin
