@@ -299,6 +299,8 @@ let cases = Pair{String,Compiler.IRCode}[
             modified(ir -> (ir.cfg.index[1] = 3)),
         "First statement of BB 2 (3) does not match end of previous (1)" =>
             modified(ir -> (set_bb_stmts!(ir, 2, 3, 3); ir.cfg.index[2] = 4)),
+        "Block 2 comes before its immediate dominator 3" =>
+            make_ircode(Any[GotoNode(3), ReturnNode(1), GotoNode(2)]; verify=false),
         "Block 2 ends in return or unreachable, but has successors" =>
             modified(ir -> (push!(ir.cfg.blocks[2].succs, 3); push!(ir.cfg.blocks[3].preds, 2))),
         "does not match GotoNode terminator (3)" =>

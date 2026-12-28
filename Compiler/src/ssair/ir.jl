@@ -806,9 +806,9 @@ struct CFGTransformState
     result_bbs::Vector{BasicBlock}
     bb_rename_pred::Vector{Int}
     bb_rename_succ::Vector{Int}
-    domtree::Union{Nothing, DomTree}
-    # Scratch buffers reused for the in-place domtree updates performed while
-    # killing edges. Non-`nothing` exactly when `domtree` is.
+    domtree::Union{Nothing, DomTree} # empty until `kill_edge_terminator!` deletes an edge
+    # Scratch buffers reused for computing the domtree and for the in-place updates
+    # performed while killing edges. Non-`nothing` exactly when `domtree` is.
     domtree_cache::Union{Nothing, DomTreeCache}
 end
 
@@ -850,11 +850,10 @@ function CFGTransformState!(blocks::Vector{BasicBlock}, allow_cfg_transforms::Bo
                 result_bbs = BasicBlock[blocks[i] for i = 1:length(blocks) if bb_rename[i] != -1]
             end
         end
-        # Reuse the same cache for the initial construction and any later
-        # in-place updates while killing edges during compaction.
+        # Most compactions don't delete any CFG edge, and don't need the dominator tree.
+        # `kill_edge_terminator!` computes it when it deletes the first one.
+        domtree = DomTree()
         domtree_cache = DomTreeCache()
-        # TODO: This could be done by just renaming the domtree
-        domtree = construct_domtree(result_bbs; cache=domtree_cache)
     else
         bb_rename = Vector{Int}()
         result_bbs = blocks
@@ -1543,8 +1542,12 @@ function kill_edge_terminator!(compact::IncrementalCompact, active_bb::Int, from
     deleteat!(preds, pred_idx)
     deleteat!(succs, findfirst(x::Int->x==bb_rename_succ[to], succs)::Int)
     if domtree !== nothing
-        domtree_delete_edge!(domtree, result_bbs, bb_rename_pred[from], bb_rename_succ[to];
-                             cache=domtree_cache::DomTreeCache)
+        if isempty(domtree.nodes) # the first deleted edge
+            update_domtree!(result_bbs, domtree, true, 0; cache=domtree_cache::DomTreeCache)
+        else
+            domtree_delete_edge!(domtree, result_bbs, bb_rename_pred[from], bb_rename_succ[to];
+                                 cache=domtree_cache::DomTreeCache)
+        end
     end
     # Check if the block is now dead
     if length(preds) == 0 || (domtree !== nothing && bb_unreachable(domtree, bb_rename_succ[to]))
@@ -2369,7 +2372,10 @@ function complete(compact::IncrementalCompact)
         resize!(compact.result, length(compact.result) - nundef)
     end
 
-    return IRCode(compact.ir, compact.result, cfg, compact.new_new_nodes)
+    ir = IRCode(compact.ir, compact.result, cfg, compact.new_new_nodes)
+    domtree = compact.cfg_transform.domtree
+    (domtree === nothing || isempty(domtree.nodes)) && return ir # no CFG edge was deleted
+    return ensure_domsorted(ir, domtree)
 end
 
 function compact!(code::IRCode, allow_cfg_transforms::Bool=false)

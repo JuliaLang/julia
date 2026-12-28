@@ -6341,23 +6341,23 @@ for code in Vector{Any}[
     @test_throws "unbalanced try/catch" Compiler.compute_trycatch(code)
 end
 
-# A block can end with a call that throws, without any successors. Block 2 doesn't lead to the
+# A block can end with a call that throws, without any successors. Block 4 doesn't lead to the
 # `:leave` that follows it.
 let ir = make_ircode(Any[
-        #= 1=# Core.GotoIfNot(Core.Argument(2), 5),
-        #= 2=# Expr(:call, GlobalRef(Core, :throw), 1),
-        #= 3=# Expr(:leave, Core.SSAValue(5)),
-        #= 4=# Core.ReturnNode(1),
-        #= 5=# EnterNode(7),
-        #= 6=# Core.GotoNode(3),
-        #= 7=# Expr(:pop_exception, Core.SSAValue(5)),
+        #= 1=# Core.GotoIfNot(Core.Argument(2), 4),
+        #= 2=# EnterNode(7),
+        #= 3=# Core.GotoNode(5),
+        #= 4=# Expr(:call, GlobalRef(Core, :throw), 1),
+        #= 5=# Expr(:leave, Core.SSAValue(2)),
+        #= 6=# Core.ReturnNode(1),
+        #= 7=# Expr(:pop_exception, Core.SSAValue(2)),
         #= 8=# Core.ReturnNode(2)
     ]; verify=false)
-    ir.stmts[2][:type] = Union{}
-    Compiler.kill_edge!(ir.cfg.blocks, 2, 3)
+    ir.stmts[4][:type] = Union{}
+    Compiler.kill_edge!(ir.cfg.blocks, 4, 5)
     Compiler.verify_ir(ir)
     (;handler_at) = Compiler.compute_trycatch(ir)
-    @test handler_at == [(0, 0), (0, 0), (1, 0), (0, 0), (0, 0), (1, 0), (0, 1), (0, 0)]
+    @test handler_at == [(0, 0), (0, 0), (1, 0), (0, 0), (1, 0), (0, 0), (0, 1), (0, 0)]
 end
 
 # With `@goto`, the code of a `try` can precede the code that leads to its `:enter`. The outer

@@ -1132,7 +1132,8 @@ for code in (Any[
             # Block 6
             ReturnNode(2),
         ]), T in (Bool, Any, Union{Nothing,Bool}, Nothing)
-    ir = make_ircode(copy(code); slottypes=Any[Tuple{}, T, Bool])
+    # not verified here, since not all of the blocks are in dominance order
+    ir = make_ircode(copy(code); slottypes=Any[Tuple{}, T, Bool], verify=false)
     ir = Compiler.cfg_simplify!(ir)
     Compiler.verify_ir(ir)
     @test !any(stmt -> isa(stmt, GotoIfNot) && stmt.cond === Argument(2), ir.stmts.stmt)
@@ -2661,7 +2662,7 @@ let code = Any[
         # block 8
         ReturnNode(nothing),
     ]
-    ir = make_ircode(code; ssavaluetypes=Any[Any, Any, Union{}, Any, Any, Any, Union{}, Union{}], verify=true)
+    ir = make_ircode(code; ssavaluetypes=Any[Any, Any, Union{}, Any, Any, Any, Union{}, Union{}], verify=false)
     @test length(ir.cfg.blocks) == 8
 
     # The IR should remain valid after domsorting
@@ -2669,6 +2670,41 @@ let code = Any[
     domtree = Compiler.construct_domtree(ir)
     ir = Compiler.domsort_ssa!(ir, domtree)
     Compiler.verify_ir(ir)
+end
+
+let code = Any[
+        # block 1
+        GotoNode(5), # skip
+        # block 2
+        Expr(:gc_preserve_end, SSAValue(7)), # not domsorted
+        Expr(:gc_preserve_end, SSAValue(100)), # compaction can leave an out-of-range value here
+        ReturnNode(1),
+        # block 3
+        GotoIfNot(Argument(1), 2),
+        # block 4
+        Expr(:call, throw, 1), # no successor, once the edge to the next block is gone
+        # block 5
+        Expr(:gc_preserve_begin, Argument(1)), # unreachable, but used in block 2
+        GotoNode(2),
+        # block 6
+        GotoNode(7),
+    ]
+    ir = make_ircode(code; ssavaluetypes=Any[Any, Nothing, Nothing, Any, Any, Union{}, Any, Any, Any], verify=false)
+    Compiler.kill_edge!(ir, 4, 5)
+    # new nodes go away with their (unreachable) block
+    dropped = Compiler.insert_node!(ir, 8, Compiler.NewInstruction(UpsilonNode(1), Int))
+    kept = Compiler.insert_node!(ir, 5, Compiler.NewInstruction(UpsilonNode(2), Int))
+    phic = Compiler.insert_node!(ir, 2, Compiler.NewInstruction(PhiCNode(Any[dropped, kept]), Int))
+    ir[SSAValue(4)][:stmt] = ReturnNode(phic)
+    ir = Compiler.domsort_ssa!(ir, Compiler.construct_domtree(ir))
+    Compiler.verify_ir(ir)
+    @test length(ir.cfg.blocks) == 4
+    @test isempty(ir.cfg.blocks[3].succs)
+    @test length(ir.new_nodes) == 2
+    ir = Compiler.compact!(ir)
+    Compiler.verify_ir(ir)
+    phic = only(stmt for stmt in ir.stmts.stmt if isa(stmt, PhiCNode))
+    @test ir[only(phic.values)][:stmt] === UpsilonNode(2)
 end
 
 # https://github.com/JuliaLang/julia/issues/57141
@@ -3219,3 +3255,64 @@ end.code)
     parse_in_try(s)
     return r[]
 end.code)
+
+# Deleting a CFG edge can leave a block before its new immediate dominator. The blocks have to be
+# sorted again, or SROA forwards a value to a use that precedes it, which later passes misread.
+mutable struct Issue53013
+    x::Int
+end
+# the edge is deleted when ADCE folds the branch in the inlinee,
+@inline function issue53013_folded(data)
+    if false
+        @label a
+        return data.x
+    end
+    data.x += 1
+    @goto a
+end
+function issue53013_adce(x)
+    y = issue53013_folded(Issue53013(x))
+    s = 0
+    for _ in 1:3
+        s += y
+    end
+    return s
+end
+# when irinterp folds it,
+Base.@assume_effects :foldable function issue53013_foldable(c::Bool, x::Int, y)
+    if c
+        @label a
+        return y[1] + 1
+    end
+    y = (x + 1,)
+    @goto a
+end
+issue53013_irinterp(x, y) = issue53013_foldable(false, x, y)
+# or when the inliner finds out that `issue53013_throws` does not return. This also leaves uses in
+# unreachable blocks,
+issue53013_throws(x) = (Ref(true)[] && error(); x)
+function issue53013_unreachable(c::Bool, x)
+    data = Issue53013(x)
+    if c
+        issue53013_throws(x)
+        data.x += 1
+    end
+    return data.x
+end
+# or a φ-node with a single edge, whose value is a statement that SROA has just inserted
+issue53013_nothing(x) = (issue53013_throws(x); nothing)
+function issue53013_loop(n)
+    p = (x = 0,)
+    for i in 1:n
+        p = p.x < 100 ? (x = i,) : issue53013_nothing(i)
+    end
+    return p.x
+end
+for (f, args, result) in Any[
+        (issue53013_adce, (10,), 33),
+        (issue53013_irinterp, (1, (1,)), 3),
+        (issue53013_unreachable, (false, 1), 1),
+        (issue53013_loop, (3,), 3)]
+    Compiler.verify_ir(only(Base.code_ircode(f, Base.typesof(args...)))[1])
+    @test f(args...) == result
+end
