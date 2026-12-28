@@ -1899,6 +1899,16 @@ Base.display(::RejectingDisplay, m::MIME, x) = throw(MethodError(display, (m, x)
 struct BrokenDisplay <: AbstractDisplay end
 Base.display(::BrokenDisplay, x) = error("broken display")
 Base.display(::BrokenDisplay, ::MIME, x) = error("broken display")
+# Types whose `show` methods end in a MethodError
+abstract type AbstractAmbiguousShow end
+struct AmbiguousShow <: AbstractAmbiguousShow end
+Base.show(::IO, ::AmbiguousShow) = nothing
+Base.show(::IOBuffer, ::AbstractAmbiguousShow) = nothing
+struct BrokenShow end
+Base.show(io::IO, ::BrokenShow) = (print(io, "partial "); show(io, MIME("image/x-none"), 1))
+struct ForwardingShow end
+Base.show(io::IO, ::ForwardingShow) = print(io, "text")
+Base.show(io::IO, m::MIME"image/x-none", ::ForwardingShow) = show(io, m, 1)
 
 # Which display in the stack handles each way of displaying and redisplaying a value
 @testset "display stack" begin
@@ -1959,6 +1969,32 @@ Base.display(::BrokenDisplay, ::MIME, x) = error("broken display")
         @test_throws KeyError popdisplay(RecordingDisplay())
         @test popdisplay(lower) === lower
         @test Base.Multimedia.displays == [upper]
+
+        # A MethodError from inside `show` is reported as it is, and no other display is tried (#18221).
+        empty!(Base.Multimedia.displays)
+        lower, upper = TextDisplay(IOBuffer()), TextDisplay(IOBuffer())
+        pushdisplay(lower)
+        pushdisplay(upper)
+        for f in (display, redisplay)
+            @test_throws ["show(::IOBuffer, ::", "AmbiguousShow) is ambiguous"] f(AmbiguousShow())
+            @test_throws "no method matching show(::IOBuffer, ::MIME" f(BrokenShow())
+            @test takestring!(upper.io) == "partial "
+            @test isempty(takestring!(lower.io))
+        end
+
+        # A value that can't be shown as the display's MIME type is passed down, also if it has a
+        # method that forwards to one without. The last display's error is the one reported.
+        @test popdisplay() === upper
+        pushdisplay(RejectingDisplay())
+        for f in (display, redisplay)
+            f(1.5)
+            f(ForwardingShow())
+            @test takestring!(lower.io) == "1.5\ntext\n"
+        end
+        popdisplay(lower)
+        for f in (display, redisplay)
+            @test_throws "no method matching show(" f(1.5)
+        end
     finally
         empty!(Base.Multimedia.displays)
         append!(Base.Multimedia.displays, saved)
