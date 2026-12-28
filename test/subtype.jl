@@ -1313,6 +1313,18 @@ end
     @test Tuple{Ref{Union{Int, String}}} <: (Tuple{Ref{X}} where {R, T <: Union{Nothing, R}, X <: T})
 end
 
+# in an intersection, occurrences of `T` in a bound and then in the body don't make it diagonal
+@testintersect(Tuple{Vector{Tuple{Integer}}, Int, Any},
+               Tuple{Vector{<:Tuple{T}}, T, Int} where T,
+               Tuple{Vector{Tuple{Integer}}, Int, Int})
+# nor do they in the other order, so inference finds the first method, too
+nondiagonal(::T, ::Vector{<:Tuple{T}}, ::Int) where {T} = 1
+nondiagonal(::Any, ::Any, ::Any) = 2
+call_nondiagonal(x, y, z) = nondiagonal(x[]::Int, y::Vector{Tuple{Integer}}, z[])
+@test call_nondiagonal(Ref{Any}(1), Tuple{Integer}[], Ref{Any}(1)) == 1
+# but two occurrences in the same bound do
+@testintersect(Tuple{Vector{Tuple{Integer,Integer}}, Any}, Tuple{Vector{<:Tuple{T,T}}, Int} where T, Bottom)
+
 
 let S = ccall(:jl_new_unionall, Any, (Any, Any), TypeVar(:T), Any),
     VS = TypeVar(:T),
