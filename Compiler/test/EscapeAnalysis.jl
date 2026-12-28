@@ -1746,6 +1746,342 @@ end
 @test (@code_escapes scope_folding()) isa EAUtils.EscapeResult
 @test (@code_escapes scope_folding_opt()) isa EAUtils.EscapeResult
 
+# the object of type `T` that the analyzed function allocates
+function allocated(result, @nospecialize(T))
+    return SSAValue(only(filter(1:length(result.ir.stmts)) do i
+        inst = result.ir[SSAValue(i)]
+        return isnew(inst[:stmt]) && inst[:type] == T
+    end))
+end
+
+# the last argument of a vararg method stands for any number of operands
+@noinline store_varargs!(a::SafeRef{Any}, xs...) = (a[] = xs; nothing)
+@noinline store_vararg!(xs::Vararg{Any,N}) where {N} = (setfield!(xs[1]::SafeRef{Any}, 1, xs[N]); nothing)
+@noinline store_third_vararg!(xs::Vararg{Any,N}) where {N} = (setfield!(xs[2]::SafeRef{Any}, 1, xs[3]); nothing)
+@noinline choose_by_last_vararg(xs::Vararg{Any,N}) where {N} = xs[3] ? 1 : 2
+@testset "aliases of vararg operands" begin
+    # no operand
+    @test (code_escapes((Any,)) do x
+        a = SafeRef{Any}(x)
+        store_varargs!(a)
+        return nothing
+    end) isa EAUtils.EscapeResult
+    let result = code_escapes((String,)) do s
+            a = SafeRef{Any}(nothing)
+            o = SafeRef(s)
+            store_varargs!(a, 1, o)
+            return a
+        end
+        r = only(findall(isreturn, result.ir.stmts.stmt))
+        @test has_return_escape(result.state[allocated(result, SafeRef{String})], r)
+    end
+    # one of these operands is stored into another one
+    let result = code_escapes((String,)) do s
+            a = SafeRef{Any}(nothing)
+            o = SafeRef(s)
+            store_vararg!(a, 1, o)
+            return a
+        end
+        r = only(findall(isreturn, result.ir.stmts.stmt))
+        @test has_return_escape(result.state[allocated(result, SafeRef{String})], r)
+    end
+    # ... and the first operand can't have an alias
+    let result = code_escapes((String,)) do s
+            a = SafeRef{Any}(nothing)
+            o = SafeRef(s)
+            store_third_vararg!(1, a, o)
+            return a
+        end
+        r = only(findall(isreturn, result.ir.stmts.stmt))
+        @test has_return_escape(result.state[allocated(result, SafeRef{String})], r)
+    end
+    # a callee without effects doesn't store anything
+    let result = code_escapes((String,Bool)) do s, c
+            a = SafeRef{Any}(nothing)
+            o = SafeRef(s)
+            a[] = choose_by_last_vararg(a, o, c)
+            return a
+        end
+        r = only(findall(isreturn, result.ir.stmts.stmt))
+        @test !has_return_escape(result.state[allocated(result, SafeRef{String})], r)
+    end
+end
+
+# In each of these functions `o` escapes, because it is stored into an object that others know as well.
+const KNOWN = SafeRef{Any}(nothing)
+const KNOWN_HOLDER = SafeRef{Any}(KNOWN)
+mutable struct KnownException <: Exception; x::Any; end
+struct HoldsRef; x::Any; end
+@noinline store!(a::SafeRef{Any}, x) = (a[] = x; nothing)
+@noinline store_wrapped!(a::SafeRef{Any}, x) = (a[] = SafeRef{Any}(x); nothing)
+@noinline maybe_return(x, c::Bool) = c ? x : nothing
+@noinline maybe_throw(x, c::Bool) = (c && throw(KnownException(x)); nothing)
+@noinline wrap(x) = SafeRef{Any}(x)
+@noinline hide_and_return(x) = (store!(SafeRef{Any}(nothing), 1); Core.compilerbarrier(:type, x))
+# with an object of its own that it passes on, so that the analysis runs
+@noinline get_known(x) = (store!(SafeRef{Any}(nothing), x); KNOWN_HOLDER[])
+@noinline throw_known() = throw(KnownException(nothing))
+const KNOWN_SVEC = Core.svec(KNOWN)
+@noinline first_of_svec(s::Core.SimpleVector, c::Bool) = c ? s[1] : nothing
+@noinline first_of_svec_with_cache(s::Core.SimpleVector, c::Bool) = (store!(SafeRef{Any}(nothing), 1); c ? s[1] : nothing)
+@testset "objects that others know" begin
+    function escape_of_object(f, @nospecialize(argtypes=()))
+        result = code_escapes(f, argtypes)
+        return result.state[allocated(result, SafeRef{Int})]
+    end
+    # a constant in the code, or a constant global, that may be the result of a ϕ-node
+    for known in (KNOWN, QuoteNode(KNOWN), GlobalRef(@__MODULE__, :KNOWN))
+        f = @eval (c::Bool) -> begin
+            r = c ? $known : SafeRef{Any}(1)
+            o = SafeRef(1)
+            r[] = o
+            nothing
+        end
+        @test has_all_escape(escape_of_object(f, (Bool,)))
+        # ... or is returned by a callee without effects
+        f = @eval (c::Bool) -> begin
+            r = maybe_return($known, c)
+            o = SafeRef(1)
+            r isa SafeRef{Any} && (r[] = o)
+            nothing
+        end
+        @test has_all_escape(escape_of_object(f, (Bool,)))
+        # ... or is held by an object whose fields aren't analyzed, because a callee gets it
+        f = @eval () -> begin
+            a = SafeRef{Any}($known)
+            store!(SafeRef{Any}(1), a)
+            r = a[]
+            o = SafeRef(1)
+            r isa SafeRef{Any} && (r[] = o)
+            nothing
+        end
+        @test has_all_escape(escape_of_object(f))
+    end
+    # a constant that nothing can be stored into
+    @test has_no_escape(escape_of_object((Bool,)) do c
+        o = SafeRef(1)
+        Core.donotdelete(c ? "a" : o)
+        nothing
+    end)
+    # an object that stands in the code as a statement
+    let result = code_escapes((String,)) do s
+            r = wrap(s)
+            o = SafeRef(1)
+            r[] = o
+            return r
+        end
+        i = only(findall(isinvoke(:wrap), result.ir.stmts.stmt))
+        o = allocated(result, SafeRef{Int})
+        @test !has_all_escape(result.state[SSAValue(i)]) # the callee returns a new object
+        @test !has_all_escape(result.state[o])
+        result.ir[SSAValue(i)][:stmt] = QuoteNode(KNOWN)
+        @test has_all_escape(code_escapes(result.ir, 2).state[o])
+    end
+    # the result of a call, of a `ccall`, or of a load through a pointer
+    @test has_all_escape(escape_of_object() do
+        r = get_known(1)
+        o = SafeRef(1)
+        r isa SafeRef{Any} && (r[] = o)
+        nothing
+    end)
+    @test has_all_escape(escape_of_object((Ptr{Cvoid},)) do p
+        r = unsafe_pointer_to_objref(p)
+        o = SafeRef(1)
+        r isa SafeRef{Any} && (r[] = o)
+        nothing
+    end)
+    @test has_all_escape(escape_of_object((Ptr{Any},)) do p
+        r = unsafe_load(p)
+        o = SafeRef(1)
+        r isa SafeRef{Any} && (r[] = o)
+        nothing
+    end)
+    # memory that a pointer refers to
+    @test has_all_escape(escape_of_object((Ptr{Any},)) do p
+        unsafe_store!(p, SafeRef(1))
+        nothing
+    end)
+    @test has_all_escape(escape_of_object((Ptr{Any},)) do p
+        unsafe_store!(p, SafeRef(1), :monotonic)
+        nothing
+    end)
+    @test has_all_escape(escape_of_object() do
+        Base.llvmcall("ret void", Cvoid, Tuple{Any}, SafeRef(1))
+    end)
+    # a `ccall` that gets the object in a struct
+    @test has_all_escape(escape_of_object() do
+        ccall(:jl_, Cvoid, (HoldsRef,), HoldsRef(SafeRef(1)))
+    end)
+    # an element of a constant `SimpleVector`, which is identity-free itself
+    for load in (first_of_svec, first_of_svec_with_cache)
+        @test has_all_escape(escape_of_object(@eval((c::Bool) -> begin
+            r = $load(KNOWN_SVEC, c)
+            o = SafeRef(1)
+            r isa SafeRef{Any} && (r[] = o)
+            nothing
+        end), (Bool,)))
+    end
+    # the stored object that `setfield!` returns
+    @test has_all_escape(escape_of_object() do
+        r = setfield!(KNOWN, :x, SafeRef{Any}(1))
+        r[] = SafeRef(1)
+        nothing
+    end)
+    # an exception
+    @test has_all_escape(escape_of_object() do
+        try
+            throw_known()
+        catch err
+            err isa KnownException && (err.x = SafeRef(1))
+        end
+        nothing
+    end)
+    # the scope of a `try`
+    @test has_all_escape(escape_of_object(@eval () -> begin
+        o = SafeRef(1)
+        $(Expr(:tryfinally, :(println()), :(), :o))
+        nothing
+    end))
+    # what the finalizer of another object holds
+    @test has_all_escape(escape_of_object((SafeRef{Any},)) do x
+        o = SafeRef(1)
+        finalizer(_ -> (KNOWN[] = o; nothing), x)
+        nothing
+    end)
+end
+@testset "aliases that a new object makes" begin
+    function return_escape_of_object(f, @nospecialize(argtypes=()))
+        result = code_escapes(f, argtypes)
+        r = only(findall(isreturn, result.ir.stmts.stmt))
+        return has_return_escape(result.state[allocated(result, SafeRef{Int})], r)
+    end
+    # the callee stores the object into a new one, and that into its argument
+    @test return_escape_of_object() do
+        a = SafeRef{Any}(nothing)
+        store_wrapped!(a, SafeRef(1))
+        return a
+    end
+    # what is loaded from an object whose fields aren't analyzed may be what it was made of
+    @test return_escape_of_object((Any,)) do x
+        b = SafeRef{Any}(x)
+        a = SafeRef{Any}(b)
+        store!(SafeRef{Any}(1), a)
+        r = a[]
+        o = SafeRef(1)
+        r isa SafeRef{Any} && (r[] = o)
+        return b
+    end
+    @test return_escape_of_object() do
+        b = SafeRef{Any}(1)
+        a = wrap(b)
+        r = a[]
+        o = SafeRef(1)
+        r isa SafeRef{Any} && (r[] = o)
+        return b
+    end
+    # the callee returns an argument that escapes there
+    @test return_escape_of_object((Any,)) do x
+        b = SafeRef{Any}(x)
+        r = hide_and_return(b)
+        o = SafeRef(1)
+        r isa SafeRef{Any} && (r[] = o)
+        return b
+    end
+    # a ϕ-node merges it with an object that has fewer fields
+    @test return_escape_of_object((Bool,)) do c
+        r = c ? SafeRefs{Any,Any}(nothing, SafeRef(1)) : SafeRef{Any}(1)
+        if r isa SafeRef{Any}
+            println(r[])
+        end
+        return r
+    end
+    # it is an element of the tuple given to `:splatnew`
+    @test return_escape_of_object(@eval((c::Bool) -> begin
+        o = SafeRef(1)
+        t = c ? (1, o) : (1,)
+        r = $(Expr(:splatnew, SafeRefs{Any,Any}, :t))
+        return r[2]
+    end), (Bool,))
+    # `:splatnew` makes an object that holds an argument, and another argument gets that object
+    let result = code_escapes(@eval((a::SafeRef{Any}, t::Tuple{SafeRef{Int},Vararg{Int}}) -> begin
+            a[] = $(Expr(:splatnew, SafeRefs{Any,Any}, :t))
+            nothing
+        end), (SafeRef{Any}, Tuple{SafeRef{Int},Vararg{Int}}))
+        @test isaliased(Argument(2), Argument(3), result.state)
+    end
+end
+@testset "exceptions that hold an object" begin
+    # thrown by a callee without effects
+    let result = code_escapes((Any,Bool)) do x, c
+            maybe_throw(x, c)
+            nothing
+        end
+        @test has_thrown_escape(result.state[Argument(2)])
+    end
+    # `TypeError: non-boolean used in boolean context`
+    let result = code_escapes((Any,)) do x
+            return x ? 1 : 2
+        end
+        @test has_thrown_escape(result.state[Argument(2)])
+    end
+end
+
+# inlined finalizers must not run while the object can still be reached
+mutable struct Finalizable; x::Any; alive::Bool; end
+@noinline finalize!(o::Finalizable) = (o.alive = false; nothing)
+Finalizable(x) = finalizer(finalize!, Finalizable(x, true))
+const FINALIZED = SafeRef{Any}(nothing)
+@noinline pass(x) = Base.inferencebarrier(x)
+finalizer_in_callee() = (a = SafeRef{Any}(nothing); store_wrapped!(a, Finalizable(1)); a)
+@eval finalizer_in_constant(c) = (r = c ? $KNOWN : SafeRef{Any}(1); r[] = Finalizable(1); nothing)
+finalizer_in_pointer(p) = (unsafe_store!(p, Finalizable(1)); nothing)
+finalizer_in_finalizer() = (o = Finalizable(1); KNOWN[] = finalizer(_ -> (FINALIZED[] = o.alive; nothing), Finalizable(2)); nothing)
+finalizer_in_known(p) = (r = unsafe_pointer_to_objref(p); o = Finalizable(1); r isa SafeRef{Any} && (r[] = o); nothing)
+# a callee can store one field of its argument into another, or the argument itself
+@noinline store_field!(xs) = (y = xs[2]; y isa SafeRef{Any} && (y[] = xs[1]); nothing)
+@noinline store_self!(x) = (y = x[]; y isa SafeRef{Any} && (y[] = x); nothing)
+@noinline clear!(x) = (x[] = nothing; nothing)
+finalizer_in_other_field() = (r = SafeRef{Any}(1); store_field!(SafeRefs{Any,Any}(Finalizable(1), r)); r)
+@noinline finalizer_in_argument(r) = (x = SafeRef{Any}(r); finalizer(clear!, x); store_self!(x); nothing)
+# Callees without effects. The native compiler has no `ArgEscapeCache` for them (`EAUtils` has).
+finalizer_in_returned(c) = (r = maybe_return(KNOWN, c); o = Finalizable(1); r isa SafeRef{Any} && (r[] = o); nothing)
+finalizer_in_wrapped() = (b = SafeRef{Any}(1); r = wrap(b)[]; o = Finalizable(1); r isa SafeRef{Any} && (r[] = o); b)
+@noinline maybe_throw_deeper(x, c) = (store!(SafeRef{Any}(nothing), 1); maybe_throw(x, c); nothing)
+@inline function catch_known(x, c)
+    try
+        maybe_throw_deeper(x, c)
+    catch err
+        FINALIZED[] = err
+    end
+    nothing
+end
+finalizer_in_exception(c) = (o = Finalizable(1, true); catch_known(o, c); finalizer(finalize!, o); nothing)
+@testset "finalizers of objects that escape" begin
+    @test finalizer_in_callee()[][].alive
+    finalizer_in_constant(pass(true))
+    @test KNOWN[].alive
+    let r = Ref{Any}(nothing)
+        GC.@preserve r finalizer_in_pointer(Ptr{Any}(pointer_from_objref(r)))
+        @test r[].alive
+    end
+    finalizer_in_finalizer()
+    finalize(KNOWN[])
+    @test FINALIZED[]
+    GC.@preserve KNOWN finalizer_in_known(pointer_from_objref(KNOWN))
+    @test KNOWN[].alive
+    @test finalizer_in_other_field()[].alive
+    KNOWN[] = nothing
+    finalizer_in_returned(pass(true))
+    @test KNOWN[].alive
+    @test finalizer_in_wrapped()[].alive
+    finalizer_in_exception(pass(true))
+    @test FINALIZED[].x.alive
+    let r = SafeRef{Any}(1)
+        finalizer_in_argument(r)
+        @test r[][] === r
+    end
+end
+
 @testset "EscapeInfo hash consistent with ==" begin
     @test hash(NoEscape()) == hash(NoEscape())
     @test hash(EscapeInfo(NoEscape(), IndexableFields(2))) ==
