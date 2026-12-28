@@ -2978,6 +2978,61 @@ mktempdir() do dir
                 end
             end
 
+            @testset "non-standard port" begin
+                (; CERT_ACCEPT, CERT_REJECT, CERT_TYPE_SSH, DIRECTION_FETCH, DIRECTION_PUSH) = LibGit2.Consts
+
+                # Verify a server at 127.0.0.1 as libgit2 does it when it connects to `remote`.
+                # As nothing listens there, libgit2 itself calls only the `remote_ready` callback.
+                function check_certificate(remote, direction, key)
+                    callbacks = LibGit2.RemoteCallbacks(LibGit2.Callbacks())
+                    @test_throws LibGit2.GitError LibGit2.connect(remote, direction, callbacks)
+                    GC.@preserve key begin
+                        cert = LibGit2.CertHostKey(CERT_TYPE_SSH, 0, Tuple(zeros(UInt8, 16)), Tuple(zeros(UInt8, 20)),
+                                                   Tuple(zeros(UInt8, 32)), 0, pointer(key), length(key))
+                        ccall(callbacks.certificate_check, Cint, (Ref{LibGit2.CertHostKey}, Cint, Cstring, Any),
+                              cert, 0, "127.0.0.1", callbacks.payload)
+                    end
+                end
+
+                mktempdir() do dir
+                    # github_key belongs to port 1, gitlab_key to port 2, and another key to port 22
+                    port_hosts = joinpath(dir, "known_hosts")
+                    open(port_hosts, write=true) do io
+                        for line in eachline(known_hosts)
+                            name, type, key = split(line)
+                            name = name == "github.com" ? "[127.0.0.1]:1" :
+                                   type == "ssh-ed25519" ? "[127.0.0.1]:2" : "127.0.0.1"
+                            println(io, join((name, type, key), " "))
+                        end
+                    end
+
+                    repo = LibGit2.init(joinpath(dir, "repo"))
+                    LibGit2.set_remote_fetch_url(repo, "origin", "ssh://git@127.0.0.1:1/repo")
+                    LibGit2.set_remote_push_url(repo, "origin", "ssh://git@127.0.0.1:2/repo")
+                    remote = LibGit2.lookup_remote(repo, "origin")
+
+                    output = joinpath(dir, "output")
+                    open(output, write=true) do io
+                        redirect_stderr(io) do
+                            withenv("SSH_KNOWN_HOSTS_FILES" => port_hosts) do
+                                @test check_certificate(remote, DIRECTION_FETCH, github_key) == CERT_ACCEPT
+                                @test check_certificate(remote, DIRECTION_FETCH, gitlab_key) == CERT_REJECT
+                                @test check_certificate(remote, DIRECTION_PUSH, github_key) == CERT_REJECT
+                                @test check_certificate(remote, DIRECTION_PUSH, gitlab_key) == CERT_ACCEPT
+                            end
+                            withenv("SSH_KNOWN_HOSTS_FILES" => empty_file) do
+                                @test check_certificate(remote, DIRECTION_FETCH, github_key) == CERT_REJECT
+                            end
+                        end
+                    end
+                    # the command that is suggested for an unknown host
+                    @test occursin(r"`ssh(-keyscan)? -p 1 127\.0\.0\.1\b", read(output, String))
+
+                    close(remote)
+                    close(repo)
+                end
+            end
+
             rm(empty_file)
         end
 
