@@ -81,8 +81,10 @@ struct BottomRF{T}
     rf::T
 end
 
-@inline (op::BottomRF)(::_InitialValue, x) = reduce_first(op.rf, x)
-@inline (op::BottomRF)(acc, x) = op.rf(acc, x)
+# This is a single method on purpose. With one for `::_InitialValue` and one for the rest, a
+# call with a widely inferred `acc` matches both, and inference then gives up early on an
+# `op.rf` that recurses into another reduction (#64493).
+@inline (op::BottomRF)(acc, x) = acc isa _InitialValue ? reduce_first(op.rf, x) : op.rf(acc, x)
 
 """
     MappingRF(f, rf) -> rf′

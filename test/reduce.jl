@@ -843,3 +843,17 @@ end
     @test nested_sum(v) == sum(v)^2
     @test nested_prod(v) == 0.0
 end
+
+# functions that recurse into nested tuples, with an accumulator that is not inferred well
+leaftype_l(x::Number) = typeof(x)
+leaftype_l(x::Tuple) = mapreduce(leaftype_l, promote_type, x; init=Bool)
+leaftype_r(x::Number) = typeof(x)
+leaftype_r(x::Tuple) = mapfoldr(leaftype_r, promote_type, x; init=Bool)
+leaftype_g(x::Number) = typeof(x)
+leaftype_g(x::Tuple) = foldl(promote_type, Iterators.map(leaftype_g, x); init=Bool)
+@testset "type-stability for recursive reductions (#64493)" begin
+    for f in (leaftype_l, leaftype_r, leaftype_g)
+        @test @inferred(f((1, (2.0f0, 3)))) === Float32
+        @test @inferred(f((1, (2.0f0, (3, 4.0))))) === Float64
+    end
+end
