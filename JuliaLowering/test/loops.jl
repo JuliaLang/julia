@@ -471,6 +471,43 @@ for run in (jl_eval, fl_eval)
     @test run(test_mod, "@label l begin; try; break l 1; finally; break l; end; end") === nothing
 end
 
+# `continue` in the bounds of type parameters and in the indices of assignments
+@testset "continue in $ex" for (ex, results) in [
+        "Vector{<:X}" => [Vector{<:Int}, Vector{<:Real}]
+        "Vector{>:X}" => [Vector{>:Int}, Vector{>:Real}]
+        "Vector{T} where T<:X" => [Vector{<:Int}, Vector{<:Real}]
+        "Vector{T} where X<:T<:Any" => [Vector{>:Int}, Vector{>:Real}]
+        "(struct S{T<:X} end; S.var.ub)" => [Int, Real]
+        "(abstract type A{T<:X} end; A.var.ub)" => [Int, Real]
+        "(d = Dict(); d[X] = 1; d)" => [Dict(Int=>1), Dict(Real=>1)]
+        "(d = Dict(); (d[X], y) = (1, 2); d)" => [Dict(Int=>1), Dict(Real=>1)]
+    ]
+    @test jl_eval(Module(), """
+    let a = []
+        for x = Any[Int, nothing, Real]
+            push!(a, $(replace(ex, "X" => "@something(x, continue)")))
+        end
+        a
+    end
+    """) == results
+end
+
+@test jl_eval(test_mod, """
+let a = [0, 0]
+    @label outer for i = Any[1, nothing, 2]
+        a[@something(i, break outer a)] = 1
+    end
+end
+""") == [1, 0]
+
+# ... also if the whole loop is there
+@test jl_eval(test_mod, """
+let a = [0, 0, 0]
+    a[map(x -> (for i = 1:3; i < x && continue; return i; end), 2:3)] = [4, 5]
+    a
+end
+""") == [0, 4, 5]
+
 end
 
 # JuliaLang/julia#35532: `x in itr` quoted on its own is a call, while the parser makes it
