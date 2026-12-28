@@ -367,6 +367,19 @@ end
     @test error.value.code == Base.UV_ESRCH
 end
 
+@assert !ispath("pidfile")
+@testset "close when the fd is bad" begin
+    # as with ESTALE from NFS, after another host has deleted the file
+    lockf = mkpidlock("pidfile")
+    file = File(lockf.fd.handle)
+    lockf.fd.handle = Base.INVALID_OS_HANDLE
+    @test_logs (:warn, "failed to remove pidfile on close") @test !close(lockf)
+    @test !isopen(lockf.fd)
+    @test samefile(stat(file), stat("pidfile")) # it could be the lock of someone else
+    close(file)
+    rm("pidfile")
+end
+
 @assert !ispath("pidfile-2")
 @testset "mkpidlock non-blocking stale lock break" begin
     # Without waiting, a live process's lock is refused until it is 25 * stale_age

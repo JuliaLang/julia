@@ -368,20 +368,27 @@ function Base.close(lock::LockMonitor)
     isopen(lock.fd) || return false
     removed = false
     path = lock.path
-    pathstat = try
-            # Windows sometimes likes to return EACCES here,
-            # if the path is in the process of being deleted
-            stat(path)
+    samelock = try
+            # Windows sometimes likes to return EACCES for the path,
+            # if it is in the process of being deleted.
+            # NFS returns ESTALE for the fd, if another host has deleted the file.
+            samefile(stat(path), stat(lock.fd))
         catch ex
             ex isa IOError || rethrow()
             removed = ex
-            nothing
+            false
         end
-    if pathstat !== nothing && samefile(stat(lock.fd), pathstat)
+    if samelock
         # try not to delete someone else's lock
         removed = tryrmopenfile(path)
     end
-    close(lock.fd)
+    try
+        close(lock.fd)
+    catch ex
+        # The fd is closed even so. NFS can report here that it failed to write our pid,
+        # for example because the file is gone.
+        ex isa IOError || rethrow()
+    end
     havelock = removed === true
     havelock || @warn "failed to remove pidfile on close" path=path removed=removed
     return havelock
