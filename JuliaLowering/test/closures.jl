@@ -1401,6 +1401,52 @@ func_in_own_sp(func_in_own_sp)
     end
     f_global_in_tvbounds(1), f_global_in_tvbounds(1.5)
     """) == ((1, Int), (2, Float64))
+
+    # The methods of the closures are lifted out of the loop, but the typevars of
+    # the global methods aren't, and their bounds differ between iterations
+    @test JuliaLowering.include_string(test_mod, """
+    for F in (Float32, Float64)
+        global f_loop_sp(x::S) where {S<:F} = (() -> S)()
+        global f_loop_sp_vector(x::Vector{S}) where {S<:F} =
+            ([S(2)*y for y in x], sum(S(2)*y for y in x))
+        global function f_loop_sp_do(x::S, n) where {S<:F}
+            map(1:n) do i
+                x + S(i)
+            end
+        end
+        global f_loop_sp_optarg(x::S, y=(() -> S)()) where {S<:F} = y
+        # used in the signature only
+        global f_loop_sp_sig(x::S) where {S<:F} =
+            (g(::S) = 1; g(::Any) = 2; (g(x), g("")))
+        # used by two levels of closures and in a bound
+        global f_loop_sp_nested(x::V) where {S<:F, V<:AbstractVector{S}} =
+            (g(y::U) where {U<:S} = (() -> (S, U, V))(); g(x[1]))
+    end
+    """) == nothing
+    @testset for F in (Float32, Float64)
+        @test test_mod.f_loop_sp(F(1)) == F
+        @test test_mod.f_loop_sp_vector(F[1, 2]) == (F[2, 4], F(6))
+        @test test_mod.f_loop_sp_do(F(1), 2) == F[2, 3]
+        @test test_mod.f_loop_sp_optarg(F(1)) == F
+        @test test_mod.f_loop_sp_sig(F(1)) == (1, 2)
+        @test test_mod.f_loop_sp_nested(F[1]) == (F, F, Vector{F})
+    end
+
+    # Also if the bounds don't use the loop variable, and in a struct definition
+    @test JuliaLowering.include_string(test_mod, """
+    let i = 0
+        while (i += 1) <= 2
+            global f_while_sp(x::Vararg{Any,N}) where N = ntuple(j -> (x[N-j+1], i), Val(N))
+            struct LoopSp{S}
+                x::S
+                LoopSp{S}(x) where S = new((() -> convert(S, x))())
+            end
+        end
+    end
+    """) == nothing
+    @test test_mod.f_while_sp(1, 2) == ((2, 3), (1, 3))
+    @test length(methods(test_mod.f_while_sp)) == 1
+    @test test_mod.LoopSp{Int}(1.0).x === 1
 end
 
 # questionable test: g_shadowed_by_sparam is not an sparam of the single-arg
@@ -1519,6 +1565,25 @@ end
     end
     (isdefined(@__MODULE__, :f))
     """) == true
+
+    # The body of `f` is a closure's method.  Its signature and the type of `y` are
+    # evaluated in front of the loop, and need `f` and `g`.
+    @test JuliaLowering.include_string(@newmod(), """
+    let i = 0
+        while (global g() = i; (i += 1) < 3)
+            global f(; k) = k
+            global y::typeof(g) = g
+        end
+    end
+    f(k=y())
+    """) == 3
+    # must not declare the type `A` as a function
+    @test_throws UndefVarError JuliaLowering.include_string(@newmod(), """
+    for i in 1:1
+        struct A; x; end
+        A(; x) = A(x)
+    end
+    """)
 end
 
 # A function definition is treated as an assignment to a name
