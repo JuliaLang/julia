@@ -475,6 +475,32 @@ end
 @test first(only(code_typed((Int,)) do x; @inline overdub54341(x, 1); end)) isa Core.CodeInfo
 @test_throws "Wrong number of arguments" overdub54341(1, 2, 3)
 
+# A generator may return the same `CodeInfo` for several signatures, so it must not be
+# modified: static parameters are filled in for the types of a `ccall`, and inference stores
+# its results in the `CodeInfo` that it gets.
+const shared_codeinfo = Ref{Core.CodeInfo}()
+shared_codeinfo_generator(world::UInt, source::Method, T, self, x) = shared_codeinfo[]
+@eval function shared_codeinfo_caller(x::T) where {T}
+    $(Expr(:meta, :generated, shared_codeinfo_generator))
+    $(Expr(:meta, :generated_only))
+end
+shared_codeinfo[] = generate_lambda_ex(Base.get_world_counter(), only(methods(shared_codeinfo_caller)),
+    (:shared_codeinfo_caller, :x), (:T,), quote
+        s = ccall(:jl_copy_ast, Ref{T}, (Any,), x)
+        for i = 1:2
+            s += x
+        end
+        return s
+    end)
+let src = shared_codeinfo[], code = repr(src.code)
+    @test only(code_lowered(shared_codeinfo_caller, (Int,))) !== src
+    @test shared_codeinfo_caller(1) === 3
+    @test shared_codeinfo_caller(1.5) === 4.5
+    @test (() -> shared_codeinfo_caller(2))() === 6
+    @test src.ssavaluetypes isa Int
+    @test repr(src.code) == code
+end
+
 # Generated functions may attach method-table edges as `(invokesig, mt)` pairs, the form
 # inference emits. Registering them when the source is cached for the interpreter used to
 # treat the `MethodTable` as a `MethodInstance` and hang trying to take its lock.

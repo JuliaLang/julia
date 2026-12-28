@@ -872,7 +872,9 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
         if (!jl_is_code_info(ex)) {
             jl_error("As of Julia 1.12, generated functions must return `CodeInfo`. See `Base.generated_body_to_codeinfo`.");
         }
-        func = (jl_code_info_t*)ex;
+        // Everything below and the caller modify the result, but it may not belong to us:
+        // a generator can return the same CodeInfo again, or the source of another method.
+        func = (jl_code_info_t*)jl_copy_ast(ex);
         jl_array_t *stmts = (jl_array_t*)func->code;
         resolve_definition_effects_in_ir(stmts, def->module, mi->sparam_vals, (jl_value_t*)mi);
         ex = NULL;
