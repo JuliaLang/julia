@@ -2691,8 +2691,26 @@ function compact_dead_loop(x::Bool)
     @label inside
     @goto again
 end
-for (f, args) in ((compact_dead_back_edge, (Int,)), (compact_dead_phi, (Int, Int)), (compact_dead_loop, (Bool,)))
-    Compiler.verify_ir(only(Base.code_ircode(f, args))[1])
+# Here `v` is undefined on the edge that goes away
+function compact_dead_undef(x::Int, n::Int)
+    a = Ref(false)
+    if x > n
+        v = x
+        @label merge
+        return v
+    end
+    a[] && @goto merge
+    return 0
+end
+for (f, args) in ((compact_dead_back_edge, (Int,)), (compact_dead_phi, (Int, Int)),
+                  (compact_dead_loop, (Bool,)), (compact_dead_undef, (Int, Int)))
+    ir = try
+        Compiler.__set_check_ssa_counts(true)
+        only(Base.code_ircode(f, args))[1]
+    finally
+        Compiler.__set_check_ssa_counts(false)
+    end
+    Compiler.verify_ir(ir)
 end
 @test compact_dead_back_edge(20) == 20
 # The edge that goes away leads back to a block with a `π` before its `φ`

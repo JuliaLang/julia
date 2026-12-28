@@ -1544,7 +1544,7 @@ function kill_edge_terminator!(compact::IncrementalCompact, active_bb::Int, from
             # Kill all statements in the block
             stmts = result_bbs[bb_rename_succ[to]].stmts
             for stmt in stmts
-                compact.result[stmt][:stmt] = nothing
+                compact[SSAValue(stmt)] = nothing
             end
             compact.result[last(stmts)][:stmt] = ReturnNode()
             compact.result[last(stmts)][:type] = Union{} # with another type, DCE could delete it
@@ -1567,6 +1567,7 @@ function kill_edge_terminator!(compact::IncrementalCompact, active_bb::Int, from
                 isa(stmt, PhiNode) || continue
                 i = findfirst(x::Int32->x==bb_rename_pred[from], stmt.edges)
                 if i !== nothing
+                    isassigned(stmt.values, i) && kill_current_use!(compact, stmt.values[i])
                     deleteat!(stmt.edges, i)
                     deleteat!(stmt.values, i)
                 end
