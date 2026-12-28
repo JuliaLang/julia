@@ -315,8 +315,13 @@ void jl_exit_cleanup(int exitcode) JL_NO_SAFEPOINT_ANALYSIS
     JL_STDOUT = (uv_stream_t*) STDOUT_FILENO;
     JL_STDERR = (uv_stream_t*) STDERR_FILENO;
 
-    if (ct && jl_image_restored)
+    if (ct && jl_image_restored) {
+        // these may use objects that the next call finalizes, so wait for them first
+        jl_gc_wait_for_running_finalizers(ct);
         jl_gc_run_all_finalizers(ct);
+        // another thread may have started more before the last call took the rest
+        jl_gc_wait_for_running_finalizers(ct);
+    }
 
     uv_loop_t *loop = jl_global_event_loop();
     if (loop != NULL) {

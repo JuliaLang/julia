@@ -202,7 +202,7 @@ typedef struct _jl_tls_states_t {
     // callbacks (such as generated functions)
     // as it may make compilation undecidable
     int16_t in_pure_callback;
-    int16_t in_finalizer;
+    _Atomic(int16_t) in_finalizer; // read from foreign threads
     int16_t disable_gc;
     // Counter to disable finalizer **on the current thread**
     int finalizers_inhibited;

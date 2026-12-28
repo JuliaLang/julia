@@ -188,6 +188,45 @@ using Test
         wait(p)
         @test p.exitcode == 11
     end
+    @testset "exit waits for finalizers that other threads are running" begin
+        # The spawned task finalizes `garbage`, and is not done with it when the `atexit` hooks have
+        # run. The exit finalizes `alive`, but only after that.
+        gen_cmd(rest_of_finalizer) = _atexit_tests_gen_cmd_eval("""
+            const running = Threads.Atomic{Bool}(false)
+            const exiting = Threads.Atomic{Bool}(false)
+            print_name(name) = ccall(:jl_safe_printf, Cvoid, (Cstring,), name)
+            function finalize_garbage(_)
+                @atomic running[] = true
+                while !exiting[]; GC.safepoint(); end
+                $rest_of_finalizer
+                print_name("garbage ")
+            end
+            @noinline make_garbage() = (finalizer(finalize_garbage, Ref(0)); nothing)
+            const alive = finalizer(_ -> print_name("alive"), Ref(0))
+            atexit(() -> @atomic exiting[] = true)
+            GC.disable_finalizers() # on this thread, which has to get to the exit
+            Threads.@spawn while !running[]; make_garbage(); GC.gc(); end
+            while !running[]; GC.safepoint(); end
+            """)
+        err = IOBuffer()
+        cmd = gen_cmd("GC.gc(); t = time(); while time() < t + 1; GC.safepoint(); end")
+        @test success(pipeline(cmd; stderr = err))
+        @test occursin(r"^(garbage )+alive$", String(take!(err)))
+        # a signal ends the wait for a finalizer that never returns
+        if !Sys.iswindows()
+            cmd = gen_cmd("""
+                while true
+                    Libc.systemsleep(1)
+                    ccall(:kill, Cint, (Cint, Cint), getpid(), Base.SIGTERM)
+                    GC.safepoint()
+                end
+                """)
+            p = run(pipeline(cmd; stderr = devnull); wait = false)
+            @test timedwait(() -> process_exited(p), 60) === :ok
+            kill(p, Base.SIGKILL)
+            @test p.termsignal == Base.SIGTERM
+        end
+    end
     @testset "test calling atexit() in parallel with running atexit hooks." begin
         # These tests cover 3 parallelism cases, as described by the following comments.
         julia_expr_list = Dict(

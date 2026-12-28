@@ -331,10 +331,11 @@ void run_finalizers(jl_task_t *ct, int finalizers_thread)
     uint64_t last_fpctrl = jl_fpctrl_enter_default();
 
     // This releases the finalizers lock.
-    int8_t was_in_finalizer = ct->ptls->in_finalizer;
-    ct->ptls->in_finalizer = !finalizers_thread;
+    int8_t was_in_finalizer = jl_atomic_load_relaxed(&ct->ptls->in_finalizer);
+    jl_atomic_store_relaxed(&ct->ptls->in_finalizer, !finalizers_thread);
     jl_gc_run_finalizers_in_list(ct, &copied_list);
-    ct->ptls->in_finalizer = was_in_finalizer;
+    // release: `jl_gc_wait_for_running_finalizers` waits for this
+    jl_atomic_store_release(&ct->ptls->in_finalizer, was_in_finalizer);
     arraylist_free(&copied_list);
 
     memcpy(&ct->rngState[0], &save_rngState[0], sizeof(save_rngState));
@@ -350,7 +351,7 @@ JL_DLLEXPORT void jl_gc_run_pending_finalizers(jl_task_t *ct)
     if (ct == NULL)
         ct = jl_current_task;
     jl_ptls_t ptls = ct->ptls;
-    if (!ptls->in_finalizer && ptls->locks.len == 0 && ptls->finalizers_inhibited == 0 && ptls->engine_nqueued == 0) {
+    if (!jl_atomic_load_relaxed(&ptls->in_finalizer) && ptls->locks.len == 0 && ptls->finalizers_inhibited == 0 && ptls->engine_nqueued == 0) {
         run_finalizers(ct, 0);
     }
 }
@@ -409,7 +410,7 @@ JL_DLLEXPORT void jl_gc_enable_finalizers(jl_task_t *ct, int on)
 
 JL_DLLEXPORT int8_t jl_gc_is_in_finalizer(void)
 {
-    return jl_current_task->ptls->in_finalizer;
+    return jl_atomic_load_relaxed(&jl_current_task->ptls->in_finalizer);
 }
 
 static void schedule_all_finalizers(arraylist_t *flist) JL_NOTSAFEPOINT
@@ -424,6 +425,34 @@ static void schedule_all_finalizers(arraylist_t *flist) JL_NOTSAFEPOINT
         schedule_finalization(v, f);
     }
     flist->len = 0;
+}
+
+// Let other threads finish the pending finalizers that they are running, so that an exit does not
+// cut them off. `jl_task_frame_noreturn` has dropped the runtime locks of this thread that they may
+// need, and has cleared `in_finalizer` of threads that run an exit themselves.
+void jl_gc_wait_for_running_finalizers(jl_task_t *ct)
+{
+    // A signal that interrupts the wait may run the exit again on this thread. Do not wait then, so
+    // that a finalizer that never returns cannot keep the process alive.
+    static _Atomic(jl_ptls_t) waiting = NULL;
+    jl_ptls_t ptls = ct->ptls;
+    if (jl_atomic_load_relaxed(&waiting) == ptls)
+        return;
+    jl_atomic_store_relaxed(&waiting, ptls);
+    // A thread that takes pending finalizers sets `in_finalizer` before it releases this lock.
+    JL_LOCK_NOGC(&finalizers_lock);
+    JL_UNLOCK_NOGC(&finalizers_lock);
+    for (int i = 0; i < jl_atomic_load_acquire(&jl_n_threads); i++) {
+        jl_ptls_t ptls2 = jl_atomic_load_relaxed(&jl_all_tls_states)[i];
+        if (ptls2 == NULL || ptls2 == ptls)
+            continue;
+        while (jl_atomic_load_acquire(&ptls2->in_finalizer)) {
+            int8_t gc_state = jl_gc_safe_enter(ptls); // the finalizer may run the GC
+            uv_sleep(1);
+            jl_gc_safe_leave(ptls, gc_state);
+        }
+    }
+    jl_atomic_store_relaxed(&waiting, NULL);
 }
 
 void jl_gc_run_all_finalizers(jl_task_t *ct)
