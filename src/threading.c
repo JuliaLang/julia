@@ -9,6 +9,10 @@
 #include "julia_assert.h"
 #include "processor.h"
 
+#ifndef _OS_WINDOWS_
+#include <sys/resource.h>
+#endif
+
 #ifdef _COMPILER_TSAN_ENABLED_
 #include <sanitizer/tsan_interface.h>
 #endif
@@ -970,6 +974,24 @@ static int next_allowed_cpu(const char *allowed, int masksize, int cpu)
     return cpu;
 }
 
+// The runtime cannot start without this thread: say why it could not be created, and exit.
+// `err` is a libuv error code.
+void JL_NORETURN jl_thread_create_error(const char *purpose, int err)
+{
+    jl_safe_printf("ERROR: Could not create a thread for %s: %s (%s)\n",
+                   purpose, uv_strerror(err), uv_err_name(err));
+#ifndef _OS_WINDOWS_
+    // Unless it is unlimited, the stack size limit is normally the stack size of a new thread too
+    struct rlimit rl;
+    if (err == UV_EAGAIN && getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+        jl_safe_printf("The process may be out of memory or threads, or its stack size limit "
+                       "(`ulimit -s`, now %" PRIu64 " KiB) may be too large.\n",
+                       (uint64_t)rl.rlim_cur / 1024);
+    }
+#endif
+    exit(1);
+}
+
 void jl_start_threads(void)
 {
     int nthreads = jl_atomic_load_relaxed(&jl_n_threads);
@@ -1038,7 +1060,9 @@ void jl_start_threads(void)
         jl_threadarg_t *t = (jl_threadarg_t *)malloc_s(sizeof(jl_threadarg_t)); // ownership will be passed to the thread
         t->tid = i;
         t->barrier = &thread_init_done;
-        uv_thread_create(&uvtid, jl_threadfun, t); // NOLINT[julia-first-decl-annotations]
+        int err = uv_thread_create(&uvtid, jl_threadfun, t); // NOLINT[julia-first-decl-annotations]
+        if (err != 0)
+            jl_thread_create_error("running tasks", err);
 
         // Interactive pool threads get the low IDs, so check if this is a
         // default pool thread.

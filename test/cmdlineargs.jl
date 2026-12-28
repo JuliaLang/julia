@@ -2666,3 +2666,30 @@ end
 
 # https://github.com/JuliaLang/julia/issues/59103
 @test test_read_success(addenv(`$(Base.julia_cmd()) -g2 -e 'println("done")'`, "ENABLE_GDBLISTENER" => "1")) == "done"
+
+# https://github.com/JuliaLang/julia/issues/33480 The error for a thread that cannot be created
+# at startup should give the reason, and startup should not hang.
+if Sys.islinux() && Sys.WORD_SIZE == 64 &&
+        !haskey(Base.BinaryPlatforms.tags(Base.BinaryPlatforms.HostPlatform()), "sanitize")
+    @testset "thread creation fails at startup: $limits" for limits in (
+            # a stack of 1 PiB does not fit into the address space
+            "ulimit -S -s 1099511627776",
+            # room for one stack of 8 GiB, but not for two. The rest has to be enough for the
+            # threads that did start, or they may fail first.
+            "ulimit -S -s 8388608 && ulimit -S -v 14680064")
+        # other GCs may reserve more address space than that
+        Base.USING_STOCK_GC || !occursin("-v", limits) || continue
+        success(`sh -c $limits`) || continue # over the hard limit
+        script = limits * raw""" && exec "$@" """
+        cmd = `sh -c $script sh $(Base.julia_cmd()) --startup-file=no --threads=4 -e 0`
+        errp = PipeBuffer()
+        p = run(pipeline(ignorestatus(cmd), stderr=errp), wait=false)
+        t = Timer(_ -> kill(p, Base.SIGKILL), 120)
+        wait(p)
+        close(t)
+        err = read(errp, String)
+        @test !Base.process_signaled(p) && p.exitcode == 1
+        @test startswith(err, "ERROR: Could not create a thread for ")
+        @test occursin("`ulimit -s`, now ", err)
+    end
+end

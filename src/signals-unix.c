@@ -1713,9 +1713,9 @@ void restore_signals(void)
     }
 #endif
 
-    if (pthread_create(&signals_thread, NULL, signal_listener, NULL) != 0) {
-        jl_error("pthread_create(signal_listener) failed");
-    }
+    int err = pthread_create(&signals_thread, NULL, signal_listener, NULL);
+    if (err != 0)
+        jl_thread_create_error("signal handling", uv_translate_sys_error(err));
 }
 
 static void fpe_handler(int sig, siginfo_t *info, void *context) JL_CANSAFEPOINT
