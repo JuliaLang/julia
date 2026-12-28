@@ -58,6 +58,36 @@ function user_abort()
     return Cint(Error.EUSER)
 end
 
+# For a prompt that got no answer. At a terminal, this means that the user cancelled the
+# request. Without one there is likely no user, so say how to provide credentials instead.
+function unanswered_prompt(p::CredentialPayload)
+    stdin isa Base.TTY && return user_abort()
+    ensure_initialized()
+    # Leave out the username, as it can be an access token
+    url = git_url(scheme=p.scheme, host=p.host)
+    hint = if p.credential isa SSHCredential
+        "To provide an SSH key, add it to a running ssh-agent, or set the environment " *
+        "variables SSH_KEY_PATH (private key file), SSH_PUB_KEY_PATH (public key file, by " *
+        "default the private key file with \".pub\" appended) and SSH_KEY_PASS (passphrase, " *
+        "if the key has one)."
+    else
+        "To provide a username and password, set up a git credential helper (see " *
+        "`git help credentials`)."
+    end
+    ccall((:git_error_set_str, libgit2), Cint,
+          (Cint, Cstring), Cint(Error.Callback),
+          "Access to '$url' was denied: no valid credentials were found, and Julia could " *
+          "not ask for them because the environment is non-interactive (standard input is " *
+          "not a terminal). $hint")
+    return Cint(Error.EUSER)
+end
+
+# Base only has a `getpass` method for terminals, but packages can add methods for other streams
+function prompt_password(message::AbstractString)
+    applicable(Base.getpass, stdin, stdout, message) || return nothing
+    return Base.getpass(message)
+end
+
 function prompt_limit()
     ensure_initialized()
     ccall((:git_error_set_str, libgit2), Cint,
@@ -131,7 +161,7 @@ function authenticate_ssh(libgit2credptr::Ptr{Ptr{Cvoid}}, p::CredentialPayload,
         if isempty(cred.user) || username_ptr == Cstring(C_NULL)
             url = git_url(scheme=p.scheme, host=p.host)
             response = Base.prompt("Username for '$url'", default=cred.user)
-            response === nothing && return user_abort()
+            response === nothing && return unanswered_prompt(p)
             cred.user = response
         end
 
@@ -141,7 +171,7 @@ function authenticate_ssh(libgit2credptr::Ptr{Ptr{Cvoid}}, p::CredentialPayload,
         last_private_key = cred.prvkey
         if !isfile(cred.prvkey) || !revised || !haskey(ENV, "SSH_KEY_PATH")
             response = Base.prompt("Private key location for '$url'", default=cred.prvkey)
-            response === nothing && return user_abort()
+            response === nothing && return unanswered_prompt(p)
             cred.prvkey = expanduser(response)
 
             # Only update the public key if the private key changed
@@ -155,7 +185,7 @@ function authenticate_ssh(libgit2credptr::Ptr{Ptr{Cvoid}}, p::CredentialPayload,
         stale = !p.first_pass && cred.prvkey == last_private_key && cred.pubkey != cred.prvkey * ".pub"
         if isfile(cred.prvkey) && (stale || !isfile(cred.pubkey))
             response = Base.prompt("Public key location for '$url'", default=cred.pubkey)
-            response === nothing && return user_abort()
+            response === nothing && return unanswered_prompt(p)
             cred.pubkey = expanduser(response)
         end
 
@@ -168,8 +198,8 @@ function authenticate_ssh(libgit2credptr::Ptr{Ptr{Cvoid}}, p::CredentialPayload,
                 response === nothing && return user_abort()
                 cred.pass = response[2]
             else
-                response = Base.getpass("Passphrase for $(cred.prvkey)")
-                response === nothing && return user_abort()
+                response = prompt_password("Passphrase for $(cred.prvkey)")
+                response === nothing && return unanswered_prompt(p)
                 cred.pass = response
                 isempty(cred.pass) && return user_abort()  # Ambiguous if EOF or newline
             end
@@ -225,12 +255,12 @@ function authenticate_userpass(libgit2credptr::Ptr{Ptr{Cvoid}}, p::CredentialPay
             cred.user, cred.pass = response
         else
             response = Base.prompt("Username for '$url'", default=username)
-            response === nothing && return user_abort()
+            response === nothing && return unanswered_prompt(p)
             cred.user = response
 
             url = git_url(scheme=p.scheme, host=p.host, username=cred.user)
-            response = Base.getpass("Password for '$url'")
-            response === nothing && return user_abort()
+            response = prompt_password("Password for '$url'")
+            response === nothing && return unanswered_prompt(p)
             cred.pass = response
             isempty(cred.pass) && return user_abort()  # Ambiguous if EOF or newline
         end

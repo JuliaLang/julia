@@ -3101,6 +3101,47 @@ mktempdir() do dir
             Base.shred!(valid_cred)
         end
 
+        @testset "Credential prompt without a terminal (#59341)" begin
+            # The error after a server that refuses all credentials has asked for some
+            function unattended_error(url, username, allowed_types)
+                payload = LibGit2.CredentialPayload(allow_ssh_agent=false, allow_git_helpers=false)
+                redirect_stdio(stdin=devnull, stdout=devnull) do
+                    err = Cint(0)
+                    while err == 0
+                        err = ccall(LibGit2.credentials_cb(), Cint,
+                                    (Ptr{Ptr{Cvoid}}, Cstring, Cstring, Cuint, Any),
+                                    Ref{Ptr{Cvoid}}(C_NULL), url, username, allowed_types, payload)
+                    end
+                    LibGit2.GitError(err)
+                end
+            end
+
+            withenv("SSH_KEY_PATH" => nothing,
+                    "SSH_PUB_KEY_PATH" => nothing,
+                    "SSH_KEY_PASS" => nothing,
+                    HOME => dir) do
+                @testset "SSH_KEY_PATH=$key" for key in (nothing, "valid", "valid-passphrase")
+                    withenv("SSH_KEY_PATH" => key === nothing ? nothing : joinpath(KEY_DIR, key)) do
+                        err = unattended_error("git@github.com:test/package.jl", "git",
+                                               LibGit2.Consts.CREDTYPE_SSH_KEY)
+                        @test err.class == LibGit2.Error.Callback
+                        @test err.code == LibGit2.Error.EUSER
+                        @test startswith(err.msg, "Access to 'github.com' was denied")
+                        @test contains(err.msg, "non-interactive")
+                        @test contains(err.msg, "SSH_KEY_PATH")
+                    end
+                end
+            end
+
+            err = unattended_error("https://token@github.com/test/package.jl", "token",
+                                   LibGit2.Consts.CREDTYPE_USERPASS_PLAINTEXT)
+            @test err.class == LibGit2.Error.Callback
+            @test err.code == LibGit2.Error.EUSER
+            @test startswith(err.msg, "Access to 'https://github.com' was denied")
+            @test contains(err.msg, "non-interactive")
+            @test contains(err.msg, "git credential helper")
+        end
+
         @testset "SSH agent username" begin
             url = "github.com:test/package.jl"
 
