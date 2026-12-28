@@ -470,11 +470,15 @@ end
                 UInt64(10):UInt64(20), UInt64(10):Int8(3):UInt64(100),
                 big(-100):big(15):big(100), big(100):big(-15):big(-100),
                 false:true, true:false, StepRange(true, Int8(-1), false),
+                # ranges of integers with a floating-point step
+                LinRange{Int}(-100, 100, 9), LinRange{Int}(60, -60, 9), LinRange{BigInt}(-90, 90, 5),
+                StepRangeLen{Int8,Float64,Float64}(-100.0, 50.0, 5),
             ]
             for r in ranges, span in spans
                 @test findall(in(span), r) == findall(in(span), collect(r))
             end
         end
+        @test findall(in(2:6), LinRange{Int}(1, 9, 5)) === 2:1:3
     end
     @testset "findfirst" begin
         @test findfirst(==(1), Base.IdentityUnitRange(-1:1)) == 1
