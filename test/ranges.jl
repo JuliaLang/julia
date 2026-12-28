@@ -1939,6 +1939,29 @@ end
         @test r[end] === 1.0
     end
 end
+
+# issue #64136
+@testset "range hits both endpoints for type $T" for T in (Float16, Float32, Float64)
+    # stop is much smaller than start
+    for a in T[1, -pi, sqrt(2)], b in T[1e-10, -1e-20, 1e-30, -1e-300, 0], n in (3, 7, 20, 24, 50, 60)
+        r = range(a, b; length=n)
+        @test first(r) == a
+        @test last(r) == b
+    end
+    # the element closest to zero is the last but one
+    for n in (T === Float16 ? (50, 1000) : (10^6, 10^8)), x in T[0.7, 0.8, 0.9]
+        r = range(one(T), -x/n; length=n)
+        @test first(r) == one(T)
+        @test last(r) == -x/n
+    end
+    # the length needs more than half of the bits of T
+    for a in T[0.3956, -0.524, 1.234], b in T[0.551, -0.1436, 0.0123], n in (440, 3170, 9476)
+        r = range(a, b; length=n)
+        @test first(r) == a
+        @test last(r) == b
+    end
+end
+
 @testset "issue #20381" begin
     r = range(-big(1.0), stop=big(1.0), length=4)
     @test isa(@inferred(r[2]), BigFloat)

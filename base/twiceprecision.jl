@@ -704,12 +704,16 @@ function _linspace(start::T, stop::T, len::Integer) where {T<:IEEEFloat}
     step_hi_pre = clamp(step, max(-(m+ref)/k, (-m+ref)/k), min((m-ref)/k, (m+ref)/k))
     nb = nbitslen(T, len, imin)
     step_hi = truncbits(step_hi_pre, nb)
-    x1_hi, x1_lo = add12((1-imin)*step_hi, ref)
-    x2_hi, x2_lo = add12((len-imin)*step_hi, ref)
+    # For narrower `T`, the range stores `Float64`s, so compute the low parts in that precision
+    ref_hi, step_hi = asF64(ref), asF64(step_hi)
+    x1_hi, x1_lo = add12((1-imin)*step_hi, ref_hi)
+    x2_hi, x2_lo = add12((len-imin)*step_hi, ref_hi)
     a, b = (start - x1_hi) - x1_lo, (stop - x2_hi) - x2_lo
     step_lo = (b - a)/(len - 1)
-    ref_lo = a - (1 - imin)*step_lo
-    steprangelen_hp(T, (ref, ref_lo), (step_hi, step_lo), 0, len, imin)
+    # `step_lo` is rounded, so `ref_lo` can match only one endpoint exactly. The error left at
+    # the other one scales with the larger endpoint, and can exceed a much smaller `stop`.
+    ref_lo = abs(stop) < abs(start)/2 ? b - (len - imin)*step_lo : a - (1 - imin)*step_lo
+    steprangelen_hp(T, (ref_hi, ref_lo), (step_hi, step_lo), 0, len, imin)
 end
 
 # range for rational numbers, start = start_n/den, stop = stop_n/den
