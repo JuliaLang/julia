@@ -1723,6 +1723,11 @@ namespace {
             PM->run(M);
             Out = std::move(ObjBuffer);
             ObjBuffer.clear();
+            // This includes errors from optimizing the module.
+            if (hasLLVMErrors(M.getContext()))
+                return make_error<StringError>("LLVM reported errors for module '" +
+                                                   M.getModuleIdentifier() + "'",
+                                               inconvertibleErrorCode());
             return Error::success();
         }
     };

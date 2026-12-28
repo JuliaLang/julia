@@ -3150,6 +3150,28 @@ precompile_test_harness("No package module") do load_path
     @test occursin("package code should instead use it directly from that stdlib", String(take!(io)))
 end
 
+# If LLVM reports an error, the code it generated must not get into a package image.
+if Base.JLOptions().use_pkgimages == 1
+    precompile_test_harness("Errors from LLVM code generation") do load_path
+        io = IOBuffer()
+        write(joinpath(load_path, "LLVMErrorInImage.jl"),
+            """
+            module LLVMErrorInImage
+            f() = Base.llvmcall((\"""
+                define i32 @entry() alwaysinline {
+                    %r = call i32 asm "", "={nosuchreg}"()
+                    ret i32 %r
+                }\""", "entry"), Int32, Tuple{})
+            precompile(f, ())
+            end
+            """)
+        @test_throws r"Failed to precompile LLVMErrorInImage" Base.compilecache(Base.identify_package("LLVMErrorInImage"), io, io)
+        err = String(take!(io))
+        @test occursin(r"error: .*nosuchreg", err)
+        @test occursin("LLVM reported errors", err)
+    end
+end
+
 precompile_test_harness("Constprop CodeInstance invalidation") do load_path
     write(joinpath(load_path, "DefineTheMethod.jl"),
         """

@@ -541,6 +541,33 @@ end
                       "JULIA_OBJCACHE" => "0"), String) == "nothing"
 end
 
+# If LLVM reports an error, the code it generated must neither run nor get into the cache,
+# from which a second process would load it without an error.
+@testset "errors from LLVM code generation" begin
+    mktempdir() do dir
+        script = """
+            f() = Base.llvmcall((\"""
+                define i32 @entry() alwaysinline {
+                    %r = call i32 asm "", "={nosuchreg}"()
+                    ret i32 %r
+                }\""", "entry"), Int32, Tuple{})
+            f()
+            print("f() returned")
+        """
+        cmd = `$(Base.julia_cmd()) --startup-file=no --color=no -e $script`
+        # this is expected to abort, which should not leave a core dump
+        Sys.isunix() && (cmd = `sh -c 'ulimit -c 0; exec "$@"' sh $cmd`)
+        cmd = addenv(cmd, "JULIA_OBJCACHE" => "1", "JULIA_OBJCACHE_PATH" => dir)
+        for _ in 1:2
+            out, err = IOBuffer(), IOBuffer()
+            p = run(pipeline(ignorestatus(cmd); stdout=out, stderr=err))
+            @test !success(p)
+            @test isempty(String(take!(out)))
+            @test occursin(r"error: .*nosuchreg", String(take!(err)))
+        end
+    end
+end
+
 # Processes that open a cache at the same time all get to use it, and exit together.
 @testset "object-cache shared by processes" begin
     mktempdir() do dir
