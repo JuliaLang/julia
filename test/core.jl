@@ -366,6 +366,8 @@ Type{AbstractSet}  # cache this
 @test typejoin(Union{Int,AbstractString}, Int) == Union{Int,AbstractString}
 @test typejoin(Union{Int,AbstractString}, Int8) == Any
 @test typejoin(Tuple{}, Tuple{Int}) == Tuple{Vararg{Int}}
+# no tuple field can have the upper bound of these variables as its type
+@test typejoin(Tuple{Int, T} where T<:Union{}, Tuple{String, T} where T<:Union{}) == (Tuple{Any, T} where T<:Union{})
 
 # typejoin associativity
 abstract type Foo____{K} end
