@@ -11,11 +11,6 @@ export HAMT
 # dictionary, since each persistent operation would duplicate
 # the root table.
 #
-# We do not handle perfect hash-collision. We would need to
-# add an additional node type for Collisions. Perfect hash
-# collisions should not occur in practice since we perform
-# rehashing after using 55 bits (MAX_SHIFT) of the original hash.
-#
 # Use https://github.com/vchuravy/HashArrayMappedTries.jl if
 # you want to use this implementation in a package.
 #
@@ -24,14 +19,20 @@ export HAMT
 #
 # We use a branching width (ENTRY_COUNT) of 32, giving us
 # 5bits of indexing per level
-# 0000_00000_00000_00000_00000_00000_00000_00000_00000_00000_00000_00000
-# L11  L10   L9    L8    L7    L6    L5    L4    L3    L2    L1    L0
+# 0000_00000_00000_00000_00000_00000_00000_00000_00000_00000_00000_00000_00000
+# L12  L11   L10   L9    L8    L7    L6    L5    L4    L3    L2    L1    L0
 #
 # At each level we use a 32bit bitmap to store which elements are occupied.
 # Since our storage is "sparse" we need to map from index in [0,31] to
 # the actual storage index. We mask the bitmap with (1 << i) - 1 and count
 # the ones in the result. The number of set ones (+1) gives us the index
 # into the storage array.
+#
+# Different keys can have the same hash. Bagwell rehashes the key to get
+# more bits, but our hash is the `objectid`, and we have no second hash function
+# that is consistent with `===`. Instead, there is one more level after all bits
+# of the hash are used. The keys in a trie at this level all have the same
+# hash, so its storage is a list that we search, and its bitmap has no meaning.
 #
 # HAMT can be both persistent and non-persistent.
 # The `path` function searches for a matching entry, and for persistency
@@ -43,11 +44,10 @@ export HAMT
 
 const ENTRY_COUNT = UInt(32)
 const BITMAP = UInt32
-const NBITS = sizeof(UInt) * 8
+const NBITS = sizeof(UInt) * 8 # of the hash
 # @assert ispow2(ENTRY_COUNT)
 const BITS_PER_LEVEL = trailing_zeros(ENTRY_COUNT)
 const LEVEL_MASK = (UInt(1) << BITS_PER_LEVEL) - UInt(1)
-const MAX_SHIFT = (NBITS ÷ BITS_PER_LEVEL - 1) *  BITS_PER_LEVEL
 
 mutable struct Leaf{K, V}
     const key::K
@@ -116,34 +116,17 @@ HAMT(pair::Pair{K,V}) where {K, V} = HAMT{K,V}(pair)
 struct HashState{K}
     key::K
     hash::UInt
-    depth::Int
     shift::Int
 end
-HashState(key) = HashState(key, objectid(key), 0, 0)
-Base.@assume_effects :terminates_locally function HashState{K}(@nospecialize(other::HashState), @nospecialize(key)) where {K}
-    h = HashState{K}(key, objectid(key), 0, 0)
-    while h.depth !== other.depth
-        h = next(h)
-    end
-    return h
-end
-Base.@assume_effects :terminates_locally HashState(other::HashState, key) = HashState{typeof(key)}(other, key)
+HashState(key) = HashState(key, objectid(key), 0)
+# The state for `key` at the same level as `other`
+HashState{K}(@nospecialize(other::HashState), @nospecialize(key)) where {K} = HashState{K}(key, objectid(key), other.shift)
+HashState(other::HashState, key) = HashState{typeof(key)}(other, key)
 
-function next(h::HashState{K}) where {K}
-    depth = h.depth + 1
-    shift = h.shift + BITS_PER_LEVEL
-    # Assert disabled for effect precision
-    # @assert h.shift <= MAX_SHIFT
-    if shift > MAX_SHIFT
-        # Note we use `UInt(depth ÷ BITS_PER_LEVEL)` to seed the hash function
-        # the hash docs, do we need to hash `UInt(depth ÷ BITS_PER_LEVEL)` first?
-        h_hash = hash(objectid(h.key), UInt(depth ÷ BITS_PER_LEVEL))
-        shift = 0
-    else
-        h_hash = h.hash
-    end
-    return HashState{K}(h.key, h_hash, depth, shift)
-end
+next(h::HashState{K}) where {K} = HashState{K}(h.key, h.hash, h.shift + BITS_PER_LEVEL)
+
+# Whether all bits of the hash are used, so that the trie at this level is a list
+islastlevel(h::HashState) = h.shift >= NBITS
 
 struct BitmapIndex
     x::UInt
@@ -156,12 +139,12 @@ Base.:(>>)(v, bi::BitmapIndex) = v >> bi.x
 isset(trie::HAMT, bi::BitmapIndex) = isodd(trie.bitmap >> bi)
 function set!(trie::HAMT, bi::BitmapIndex)
     trie.bitmap |= (UInt32(1) << bi)
-    # Invariant: count_ones(trie.bitmap) == Base.length(trie.data)
+    # Invariant (except at the last level): count_ones(trie.bitmap) == Base.length(trie.data)
 end
 
 function unset!(trie::HAMT, bi::BitmapIndex)
     trie.bitmap &= ~(UInt32(1) << bi)
-    # Invariant: count_ones(trie.bitmap) == Base.length(trie.data)
+    # Invariant (except at the last level): count_ones(trie.bitmap) == Base.length(trie.data)
 end
 
 function entry_index(trie::HAMT, bi::BitmapIndex)
@@ -169,7 +152,7 @@ function entry_index(trie::HAMT, bi::BitmapIndex)
     count_ones(trie.bitmap & mask) + 1
 end
 
-islevel_empty(trie::HAMT) = trie.bitmap == 0
+islevel_empty(trie::HAMT) = isempty(trie.data)
 islevel_empty(::Leaf) = false
 
 """
@@ -192,6 +175,17 @@ new persistent tree.
     end
     while true
         bi = BitmapIndex(h)
+        if islastlevel(h)
+            # all keys here have the hash of `h.key`
+            n = length(trie.data)
+            for i in 1:n
+                leaf = @inbounds trie.data[i]
+                if leaf isa Leaf{K,V} && leaf.key === h.key
+                    return true, true, trie, i, bi, top, h
+                end
+            end
+            return true, false, trie, n + 1, bi, top, h
+        end
         i = entry_index(trie, bi)
         if isset(trie, bi)
             next = @inbounds trie.data[i]
@@ -232,9 +226,6 @@ or grows the HAMT by inserting a new trie instead.
         # collision -> grow
         leaf = @inbounds trie.data[i]::Leaf{K,V}
         leaf_h = HashState{K}(h, leaf.key)
-        if leaf_h.hash == h.hash
-            error("Perfect hash collision")
-        end
         while true
             new_trie = HAMT{K, V}()
             if present
@@ -249,7 +240,7 @@ or grows the HAMT by inserting a new trie instead.
             leaf_h = next(leaf_h)
             bi_new = BitmapIndex(h)
             bi_old = BitmapIndex(leaf_h)
-            if bi_new == bi_old # collision in new trie -> retry
+            if bi_new == bi_old && !islastlevel(h) # collision in new trie -> retry
                 trie = new_trie
                 bi = bi_new
                 present = false
