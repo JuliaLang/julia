@@ -90,17 +90,9 @@ end
 Check if an `IO` object starts with a prefix, which can be either a string, a
 character, or a tuple/vector/set of characters.  See also [`peek`](@ref).
 """
-function startswith(io::IO, prefix::Base.Chars)
-    mark(io)
-    c = read(io, Char)
-    reset(io)
-    return c in prefix
-end
+startswith(io::IO, prefix::Base.Chars) = peek(io, Char) in prefix
 function startswith(io::IO, prefix::UTF8String)
-    mark(io)
-    s = read(io, ncodeunits(prefix))
-    reset(io)
-    return s == codeunits(prefix)
+    return lookahead(io -> read(io, ncodeunits(prefix)) == codeunits(prefix), io)::Bool
 end
 startswith(io::IO, prefix::AbstractString) = startswith(io, String(prefix)::String)
 

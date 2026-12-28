@@ -380,13 +380,28 @@ function unsafe_read(s::IO, p::Ptr{UInt8}, n::UInt)
     nothing
 end
 
-function peek(s::IO, ::Type{T}) where T
-    mark(s)
-    try read(s, T)::T
+# Call `f(s)`, and then go back to the current position. A stream has only one mark. If the
+# caller has set it, leave it there: it also keeps the data that follow it in the buffer.
+function lookahead(f, s::IO)
+    pos = marked_position(s)
+    pos === nothing && mark(s)
+    try
+        return f(s)
     finally
-        reset(s)
+        pos === nothing ? reset(s) : seek_marked(s, pos)
     end
 end
+# For an `s` of unknown type, inference doesn't look at this: packages with streams of their own add
+# methods to `mark`, `reset`, `ismarked`, `position` and `seek`.
+typeof(lookahead).name.concrete_only = true
+
+# The current position if `s` has a mark, else `nothing`. Types that don't use the field `mark`
+# have their own `mark` and `reset`, but not always `ismarked` and `position`.
+marked_position(s::IO) = hasfield(typeof(s), :mark) && ismarked(s) ? position(s) : nothing
+# Go back to a position from `marked_position`, and keep the mark
+seek_marked(s::IO, pos) = seek(s, pos)
+
+peek(s::IO, ::Type{T}) where {T} = lookahead(s -> read(s, T)::T, s)::T
 peek(s::IO, ::Type{Union{}}, slurp...) = throw(MethodError(peek, (s, Union{}, slurp...)))
 
 peek(s) = peek(s, UInt8)::UInt8
@@ -533,6 +548,8 @@ readbytes!(io::AbstractPipe, target::AbstractVector{UInt8}, n=length(target); ca
     cancel === DEFAULT_CANCEL ? readbytes!(pipe_reader(io)::IO, target, n) :
                                 readbytes!(pipe_reader(io)::IO, target, n; cancel)
 peek(io::AbstractPipe, ::Type{T}) where {T} = peek(pipe_reader(io)::IO, T)::T
+marked_position(io::AbstractPipe) = marked_position(pipe_reader(io)::IO)
+seek_marked(io::AbstractPipe, pos) = seek_marked(pipe_reader(io)::IO, pos)
 wait_readnb(io::AbstractPipe, nb::Int) = wait_readnb(pipe_reader(io)::IO, nb)
 eof(io::AbstractPipe; cancel::CancelTokenArg=DEFAULT_CANCEL) =
     (cancel === DEFAULT_CANCEL ? eof(pipe_reader(io)::IO) :

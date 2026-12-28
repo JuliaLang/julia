@@ -2301,13 +2301,8 @@ unmark(x::LibuvStream)   = unmark(x.buffer)
 reset(x::LibuvStream)    = reset(x.buffer)
 ismarked(x::LibuvStream) = ismarked(x.buffer)
 
-function peek(s::LibuvStream, ::Type{T}) where T
-    mark(s)
-    try read(s, T)
-    finally
-        reset(s)
-    end
-end
+marked_position(x::LibuvStream)  = marked_position(x.buffer)
+seek_marked(x::LibuvStream, pos) = seek_marked(x.buffer, pos)
 
 # BufferStream's are non-OS streams, backed by a regular IOBuffer
 mutable struct BufferStream <: LibuvStream

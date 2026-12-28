@@ -230,6 +230,31 @@ for (name, f) in l
     @test_throws EOFError read!(io(), Vector{UInt8}(undef, n))
     @test_throws EOFError read!(io(), Vector{UInt8}(undef, n))
 
+    if name != "File" # does not support `mark`
+        verbose && println("$name peek and startswith with a mark...") # issue #40500
+        s1 = io()
+        @test peek(s1, Char) == read(s1, Char) == 'C'
+        @test !ismarked(s1)
+        mark(s1)
+        @test read(s1, Char) == '1'
+        for T in (UInt8, UInt16, Char)
+            @test peek(s1, T) == read(IOBuffer(",C2"), T)
+            @test ismarked(s1)
+        end
+        for (prefix, result) in ((',', true), ('1', false), (",C2", true), ("1", false))
+            @test startswith(s1, prefix) == result
+            @test ismarked(s1)
+        end
+        @test_throws EOFError peek(s1, UInt128)
+        @test ismarked(s1)
+        @test read(s1, Char) == ','
+        reset(s1)
+        @test !ismarked(s1)
+        @test read(s1, String) == text[2:end]
+        @test_throws EOFError startswith(s1, 'C')
+        @test !ismarked(s1)
+    end
+
     old_text = text
     cleanup()
 

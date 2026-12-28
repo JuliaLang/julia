@@ -520,6 +520,13 @@ function seek(io::GenericIOBuffer, n::Int)
     return io
 end
 
+# A buffer that is not seekable can only go back to the mark, and then forward from there
+function seek_marked(io::GenericIOBuffer, pos::Int)
+    m = reset(io)
+    mark(io)
+    return skip(io, pos - m)
+end
+
 function seekend(io::GenericIOBuffer)
     io.ptr = io.size+1
     return io

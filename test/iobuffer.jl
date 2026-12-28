@@ -887,6 +887,69 @@ end
     close(io)
 end
 
+@testset "peek keeps the mark" begin # issue #40500
+    for io in (IOBuffer("abcd"), PipeBuffer(collect(b"abcd")), Base.AnnotatedIOBuffer(IOBuffer("abcd")))
+        @test read(io, Char) == 'a'
+        mark(io)
+        @test read(io, Char) == 'b'
+        @test peek(io, Char) == 'c'
+        @test startswith(io, "cd")
+        @test ismarked(io)
+        reset(io)
+        @test read(io, String) == "bcd"
+    end
+    # the position can be before the mark
+    io = IOBuffer("abcd")
+    seek(io, 2)
+    mark(io)
+    seek(io, 1)
+    @test peek(io, Char) == 'b'
+    @test position(io) == 1
+    @test reset(io) == 2
+
+    # `read(io, Char)` calls `peek` if the character is not ASCII
+    io = Base.BufferStream()
+    write(io, "αβ")
+    @test peek(io, Char) == 'α'
+    @test !ismarked(io)
+    mark(io)
+    @test read(io, Char) == 'α'
+    @test startswith(io, 'β')
+    @test reset(io) == 0
+    @test read(io, Char) == 'α'
+
+    # the buffer of a stream can be compacted while `peek` waits
+    io = Base.BufferStream()
+    write(io, 'a'^100)
+    read(io, 90)
+    mark(io)
+    read(io, 10)
+    t = @async peek(io, Char)
+    yield()
+    write(io, 'b'^1000)
+    close(io)
+    @test fetch(t) == 'b'
+    @test bytesavailable(io) == 1000
+    @test ismarked(io)
+    reset(io)
+    @test read(io, String) == 'a'^10 * 'b'^1000
+end
+
+# A type can have its own `mark` and `reset`, but no `ismarked` or `position`
+struct MarkResetIO <: IO
+    io::IOBuffer
+end
+Base.read(io::MarkResetIO, ::Type{UInt8}) = read(io.io, UInt8)
+Base.eof(io::MarkResetIO) = eof(io.io)
+Base.mark(io::MarkResetIO) = mark(io.io)
+Base.reset(io::MarkResetIO) = reset(io.io)
+@testset "peek with only mark and reset" begin
+    io = MarkResetIO(IOBuffer("abcd"))
+    @test peek(io, Char) == 'a'
+    @test startswith(io, "ab")
+    @test read(io, Char) == 'a'
+end
+
 # Multi-byte peek respects view offsets and shifted Array storage.
 @testset "dense multi-byte peek" begin
     value = UInt32(0x12345678)
