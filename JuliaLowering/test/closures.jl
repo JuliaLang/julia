@@ -2237,6 +2237,24 @@ end
     @test fl_eval(@newmod(), "let; f() = 0; let x = 1; global f(y) = x; end; f(); end") === 0
 end
 
+@testset "local method in the signature of another local method" begin
+    for sig in [
+            "f(x::(let T = Int; h(y::T) = y; typeof(h(1)) end)) = x"
+            "f(x::(let T = Int; h = (y::T) -> y; typeof(h(1)) end)) = x"
+            "f(x::(let T = Int; h(y::S) where {S<:T} = S; h(1) end)) = x"
+            "f(x::(let T = Int; h() = (q(y::T) = y; q(1)); typeof(h()) end)) = x"
+            "f(x::(let T = Int; h(y::(let U = T; q(z::U) = z; typeof(q(1)) end)) = y; typeof(h(1)) end)) = x"
+            "f(x::S) where {S<:(let T = Int; h(y::T) = y; typeof(h(1)) end)} = x"
+        ], code in [
+            "let; $sig; (f(1), applicable(f, \"\")); end"
+            "function g(); $sig; (f(1), applicable(f, \"\")); end; g()"
+            "let; function g(); $sig; (f(1), applicable(f, \"\")); end; g(); end"
+            "function g(); local r; for i in 1:2; $sig; r = (f(1), applicable(f, \"\")); end; r; end; g()"
+        ]
+        @test JuliaLowering.include_string(Module(), code) === (1, false)
+    end
+end
+
 @testset "captured type declarations" begin
    JuliaLowering.include_string(test_mod, """
    function f_boxed_typed_capture(v, k)

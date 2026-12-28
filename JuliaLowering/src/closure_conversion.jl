@@ -496,12 +496,14 @@ function map_cl_convert(ctx::ClosureConversionCtx, ex)
     if !ctx.toplevel
         mapchildren(e->_convert_closures(ctx, e), ex)
     elseif head(ex) === :_while || head(ex) === :_do_while
+        # Code that is moved (a signature) can use functions of the loop around it
+        loop_functions = ctx.moved ? ctx.loop_functions : Dict{IdTag,SyntaxTree}()
         loop_ctx = ClosureConversionCtx(
             ctx.bindings, ctx.mod,
             ctx.closure_bindings, ctx.capture_rewriting, ctx.top_bindings,
             ctx.lambda_bindings, ctx.sp_typevars, false, ctx.lifted,
             ctx.toplevel_pure, ctx.toplevel_stmts, ctx.closure_infos,
-            ctx.closure_structs, false, Dict{IdTag,SyntaxTree}(),
+            ctx.closure_structs, ctx.moved, loop_functions,
             ctx.declared_locals, ctx.early_locals)
         mapchildren(e->_convert_closures(loop_ctx, e), ex)
     else
@@ -511,7 +513,7 @@ function map_cl_convert(ctx::ClosureConversionCtx, ex)
             ctx.closure_bindings, ctx.capture_rewriting, ctx.top_bindings,
             ctx.lambda_bindings, ctx.sp_typevars, true, ctx.lifted,
             ctx.toplevel_pure, toplevel_stmts, ctx.closure_infos,
-            ctx.closure_structs, false, ctx.loop_functions,
+            ctx.closure_structs, ctx.moved, ctx.loop_functions,
             ctx.declared_locals, ctx.early_locals)
         res = mapchildren(e->_convert_closures(ctx2, e), ex)
         if isempty(toplevel_stmts)
@@ -580,7 +582,7 @@ function _convert_closures(ctx::ClosureConversionCtx, ex)
                 ctx.closure_bindings, ctx.capture_rewriting, ctx.top_bindings,
                 ctx.lambda_bindings, ctx.sp_typevars, ctx.toplevel, ctx.lifted,
                 ctx.toplevel_pure, ctx.toplevel_stmts, ctx.closure_infos,
-                ctx.closure_structs, !ctx.toplevel, ctx.loop_functions,
+                ctx.closure_structs, ctx.moved || !ctx.toplevel, ctx.loop_functions,
                 ctx.declared_locals, ctx.early_locals)
             make_globaldecl(ctx, ex, binfo.mod, binfo.name, true, _convert_closures(ctx2, ex[2]))
         else
@@ -691,11 +693,13 @@ function _convert_closures(ctx::ClosureConversionCtx, ex)
         name = ex[1]
         is_closure = head(name) == :bindingid && get_binding(ctx, name).kind === :local
         cap_rewrite = is_closure ? ctx.closure_infos[closure_key(ctx, name)] : nothing
+        # The signature of a local method is evaluated at top level (see below), so a
+        # method defined in it can stay in place, after the variables that it uses.
         ctx2 = ClosureConversionCtx(
             ctx.bindings, ctx.mod,
             ctx.closure_bindings, cap_rewrite,
             ctx.top_bindings, ctx.lambda_bindings, ctx.sp_typevars,
-            ctx.toplevel, true, ctx.toplevel_pure, ctx.toplevel_stmts,
+            ctx.toplevel || is_closure, true, ctx.toplevel_pure, ctx.toplevel_stmts,
             ctx.closure_infos, ctx.closure_structs,
             ctx.moved || is_closure && !ctx.toplevel, ctx.loop_functions,
             ctx.declared_locals, ctx.early_locals)
