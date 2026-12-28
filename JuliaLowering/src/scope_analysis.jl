@@ -74,8 +74,9 @@ mutable struct ScopeResolutionContext <: AbstractLoweringContext
     # Every static parameter corresponds to some typevar (top-level local)
     # required to create this method
     const sp_typevars::Dict{IdTag, IdTag}
-    # Typevars referenced in each typevar's bounds.  Closures capturing a static
-    # parameter must also capture the sparams of its typevar's dependencies
+    # Typevars and static parameters referenced in each typevar's bounds.  A
+    # closure that captures a static parameter must also capture the static
+    # parameters that the bounds of its typevar refer to
     const tv_deps::Dict{IdTag, Vector{IdTag}}
     const enable_soft_scopes::Bool
     const world::UInt
@@ -252,12 +253,13 @@ function resolve_name(ctx, ex; exclude_toplevel_globals=false)
     return nothing
 end
 
-# Collect typevar bindings referenced in `ex` (a resolved typevar bound)
+# Collect the bindings of typevars and static parameters referenced in `ex` (a
+# resolved typevar bound)
 function _typevar_refs!(out, ctx, ex)
     k = head(ex)
     if k == :bindingid
         b = get_binding(ctx, ex)
-        b.kind === :typevar && !(b.id in out) && push!(out, b.id)
+        b.kind in (:typevar, :static_parameter) && !(b.id in out) && push!(out, b.id)
     elseif !is_leaf(ex) && needs_resolution(ex)
         foreach(e->_typevar_refs!(out, ctx, e), children(ex))
     end
@@ -855,19 +857,20 @@ function expand_captured_sp_deps!(ctx, cb::ClosureBindings)
     while !isempty(todo)
         sp = pop!(todo)
         owner = ctx.scopes[get_binding(ctx, sp).lambda_id]
-        for dep_tv in get(ctx.tv_deps, ctx.sp_typevars[sp], ())
-            # The sparam for dep_tv in the same lambda that owns `sp`
-            dep_sp = nothing
-            for id in keys(owner.locals_capt)
+        for dep in get(ctx.tv_deps, ctx.sp_typevars[sp], ())
+            # In the body of its method, `dep` is an sparam already.  In the
+            # signature it is a typevar: find its sparam in the lambda that owns `sp`
+            dep_sp = get_binding(ctx, dep).kind === :static_parameter ? dep : nothing
+            isnothing(dep_sp) && for id in keys(owner.locals_capt)
                 b = get_binding(ctx, id)
                 if b.kind === :static_parameter &&
-                        get(ctx.sp_typevars, b.id, IdTag(0)) == dep_tv
+                        get(ctx.sp_typevars, b.id, IdTag(0)) == dep
                     dep_sp = id
                     break
                 end
             end
             isnothing(dep_sp) && throw(LoweringError(
-                binding_ex(ctx, dep_tv), "unimplemented capture in sparam bounds"))
+                binding_ex(ctx, dep), "unimplemented capture in sparam bounds"))
             dep_sp in sps && continue
             push!(sps, dep_sp)
             push!(cb.capt_sp, dep_sp)

@@ -1346,7 +1346,8 @@ func_in_own_sp(func_in_own_sp)
     begin
         function f_nested_owner_bound()
             function g(x::T) where T
-                h(y::U) where {U<:T} = (y, T, U)
+                # `() -> U` also captures `T`
+                h(y::U) where {U<:T} = (y, T, (() -> U)())
                 h(x)
             end
             g
