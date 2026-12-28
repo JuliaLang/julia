@@ -656,6 +656,23 @@ function io_has_tvar_name(io::IOContext, name::Symbol, @nospecialize(x))
 end
 io_has_tvar_name(io::IO, name::Symbol, @nospecialize(x)) = false
 
+# Take the outermost type variable off `x`, to be shown in the same `where` clause as those in
+# `wheres`. If its name is `_`, or taken by one of `wheres` or by another type variable of `x`
+# that `io` has in its `:unionall_env`, rename it: a method definition cannot repeat a name.
+function open_unionall(io::IO, x::UnionAll, wheres::Vector{TypeVar})
+    var = x.var
+    taken(name::Symbol) = io_has_tvar_name(io, name, x) || any(v -> v.name === name, wheres)
+    if var.name === :_ || taken(var.name)
+        counter = 1
+        while taken(Symbol(var.name, counter))
+            counter += 1
+        end
+        newvar = TypeVar(Symbol(var.name, counter), var.lb, var.ub)
+        return newvar, x{newvar}
+    end
+    return var, x.body
+end
+
 modulesof!(s::Set{Module}, x::TypeVar) = modulesof!(s, x.ub)
 modulesof!(s::Set{Module}, ::Core.TypeApp) = s
 function modulesof!(s::Set{Module}, x::TypeEq)
@@ -1152,21 +1169,7 @@ function _show_type(io::IO, @nospecialize(x::Type))
     wheres = TypeVar[]
     let io = IOContext(io)
         while x isa UnionAll
-            var = x.var
-            if var.name === :_ || io_has_tvar_name(io, var.name, x)
-                counter = 1
-                while true
-                    newname = Symbol(var.name, counter)
-                    if !io_has_tvar_name(io, newname, x)
-                        var = TypeVar(newname, var.lb, var.ub)
-                        x = x{var}
-                        break
-                    end
-                    counter += 1
-                end
-            else
-                x = x.body
-            end
+            var, x = open_unionall(io, x, wheres)
             push!(wheres, var)
             io = IOContext(io, :unionall_env => var)
         end
@@ -2829,14 +2832,14 @@ function show_tuple_as_call(out::IO, name::Symbol, sig::Type;
         print(out, demangle ? demangle_function_name(name) : name, "(...)")
         return
     end
-    tv = Any[]
+    tv = TypeVar[]
     buf = IOBuffer()
     io = IOContext(buf, out)
     env_io = io
     while isa(sig, UnionAll)
-        push!(tv, sig.var)
-        env_io = IOContext(env_io, :unionall_env => sig.var)
-        sig = sig.body
+        var, sig = open_unionall(env_io, sig, tv)
+        push!(tv, var)
+        env_io = IOContext(env_io, :unionall_env => var)
     end
     n = 1
     sig = (sig::DataType).parameters

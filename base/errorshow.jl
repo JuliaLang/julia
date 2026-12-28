@@ -483,6 +483,29 @@ end
 striptype(::Type{T}) where {T} = T
 striptype(::Any) = nothing
 
+# Print the signature `sig` as a method definition to be copied: types are not abbreviated, and a
+# function or type of another module is qualified even if its name is visible, because without an
+# explicit `import` only the qualified name adds a method to it.
+function show_method_to_define(io::IO, @nospecialize(sig::Type))
+    io = IOContext(io, :stacktrace_types_limited => nothing)
+    params = (unwrap_unionall(sig)::DataType).parameters
+    ft = params[1]
+    callee = nothing
+    if ft isa DataType && ft <: Function && isempty(ft.parameters) && _isself(ft)
+        callee = GlobalRef(ft.name.module, ft.name.singletonname)
+    elseif isType(ft) && (T = type_parameter(ft); T isa Type && print_without_params(T))
+        tn = (unwrap_unionall(T)::DataType).name
+        tn.name === tn.singletonname && (callee = GlobalRef(tn.module, tn.name))
+    end
+    if callee === nothing || callee.mod === get(io, :module, Main)
+        show_tuple_as_call(io, :function, sig)
+    else
+        show_globalref(io, callee)
+        show_tuple_as_call(io, :function, rewrap_unionall(Tuple{params[2:end]...}, sig); hasfirst=false)
+    end
+    nothing
+end
+
 function showerror_ambiguous(io::IO, meths, f, args::Type)
     @nospecialize f args
     print(io, "MethodError: ")
@@ -500,7 +523,7 @@ function showerror_ambiguous(io::IO, meths, f, args::Type)
         let sigfix=Core.Box(sigfix)
             if all(m->morespecific(sigfix.contents, m.sig), meths)
                 print(io, "\nPossible fix, define\n  ")
-                show_tuple_as_call(io, :function,  sigfix.contents)
+                show_method_to_define(io, sigfix.contents)
             else
                 print(io, "To resolve the ambiguity, try making one of the methods more specific, or ")
                 print(io, "adding a new method more specific than any of the existing applicable methods.")
