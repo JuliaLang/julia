@@ -257,6 +257,40 @@ end
     @test isempty(Profile.callers("f2", data, lidict; filename = "/a/file2.jl", linerange = 5:9))
 end
 
+@testset "source files that cannot be accessed" begin # issue #45658
+    function printed(file; format)
+        lidict = Dict{UInt64,Vector{StackFrame}}(
+            UInt64(1) => [StackFrame(:cfun, Symbol(file), 1, nothing, true, false, UInt64(0))])
+        data = Profile.add_fake_meta(UInt64[1, 0])
+        io = IOBuffer()
+        Profile.print(IOContext(io, :displaysize => (50, 2000)), data, lidict; format, C = true)
+        return String(take!(io))
+    end
+    mktempdir() do dir
+        # looking up a name that is too long is an error for every user, root included
+        toolong = "x"^300 * ".c"
+        # a directory that may not be searched, as /root in the debug info of a C library
+        denied = joinpath(mkdir(joinpath(dir, "denied")), "file.c")
+        chmod(dirname(denied), 0o000)
+        # a file that can be accessed, next to a Project file that may not be read
+        project = joinpath(mkdir(joinpath(dir, "unreadable")), "Project.toml")
+        write(project, "name = \"Unreadable\"")
+        chmod(project, 0o000)
+        neighbor = joinpath(dirname(project), "file.c")
+        touch(neighbor)
+        libname = Base.Filesystem.path_separator * toolong
+        @testset for format in [:flat, :tree]
+            @test occursin(toolong, printed(toolong; format))
+            @test occursin(joinpath(dir, toolong), printed(joinpath(dir, toolong); format))
+            @test occursin("@julialib" * libname, printed(abspath(Sys.BINDIR, Base.LIBDIR) * libname; format))
+            @test occursin(denied, printed(denied; format))
+            # chmod does not stop root from reading the Project file, nor anyone on Windows
+            @test occursin(isreadable(project) ? joinpath("@Unreadable", "file.c") : neighbor,
+                           printed(neighbor; format))
+        end
+    end
+end
+
 @testset "editor links" begin
     for (editor, link) in ("code" => "vscode://file//a/b%20c.jl:3",
                            "subl" => "subl://open?url=file:///a/b%20c.jl&line=3",
