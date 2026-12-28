@@ -3478,27 +3478,7 @@ function __require_prelocked(pkg::PkgId, env)
                             maybe_fetch_cache(pkg, spec.path) && return nothing
                         end
                         if !generating_output() && !parallel_precompile_attempted[] && !disable_parallel_precompile && @isdefined(Precompilation)
-                            parallel_precompile_attempted[] = true
-                            # the precompile driver explains the actionable reasons to the user;
-                            # this is the full record for `JULIA_DEBUG=loading`
-                            @debug "Precompiling $(pkg_log_name(pkg))$(list_reasons(reasons; full=true))"
-                            # Note that we use @invokelatest here to avoid world
-                            # age issues when printing, see:
-                            # https://github.com/JuliaLang/julia/issues/60223
-                            precompiled = @invokelatest Precompilation.precompilepkgs([pkg]; _from_loading=true, ignore_loaded=false,
-                                                                                         _reasons=reasons)
-                            # precompiled returns either nothing, indicating it needs serial precompile,
-                            # or the entry(ies) that it found would be best to load (possibly because it just created it)
-                            # or an empty set of entries (indicating the precompile should be skipped)
-                            if precompiled !== nothing
-                                isempty(precompiled) && return PrecompilableError() # oops, Precompilation forgot to report what this might actually be
-                                local cachefile = precompiled[1]::String
-                                local ocachefile = nothing
-                                if JLOptions().use_pkgimages == 1
-                                    ocachefile = ocachefile_from_cachefile(cachefile)
-                                end
-                                return cachefile, ocachefile
-                            end
+                            return missing # call the driver below, when the lock file is released
                         end
                         triggers = get(EXT_PRIMED, pkg, nothing)
                         loadable_exts = nothing
@@ -3519,8 +3499,43 @@ function __require_prelocked(pkg::PkgId, env)
                     end
                 end
             end
+            if ismissing(loaded)
+                parallel_precompile_attempted[] = true
+                # the precompile driver explains the actionable reasons to the user;
+                # this is the full record for `JULIA_DEBUG=loading`
+                @debug "Precompiling $(pkg_log_name(pkg))$(list_reasons(reasons; full=true))"
+                # This waits for the driver, so it must not hold the lock file of `pkg`: the driver takes
+                # it to compile `pkg`. The driver may also have a job for another task, which waits for a
+                # process that needs this lock file.
+                unlock(require_lock)
+                loaded = try
+                    # Note that we use @invokelatest here to avoid world
+                    # age issues when printing, see:
+                    # https://github.com/JuliaLang/julia/issues/60223
+                    precompiled = @invokelatest Precompilation.precompilepkgs([pkg]; _from_loading=true, ignore_loaded=false,
+                                                                                 _reasons=reasons)
+                    # precompiled returns either nothing, indicating that the cache should be searched
+                    # again, and that it needs serial precompile if that doesn't find a usable file,
+                    # or the entry(ies) that it found would be best to load (possibly because it just created it)
+                    # or an empty set of entries (indicating the precompile should be skipped)
+                    if precompiled === nothing
+                        nothing
+                    elseif isempty(precompiled)
+                        PrecompilableError() # oops, Precompilation forgot to report what this might actually be
+                    else
+                        local cachefile = precompiled[1]::String
+                        local ocachefile = nothing
+                        if JLOptions().use_pkgimages == 1
+                            ocachefile = ocachefile_from_cachefile(cachefile)
+                        end
+                        (cachefile, ocachefile)
+                    end
+                finally
+                    lock(require_lock; cancel=nothing)
+                end
+            end
             loaded isa Module && return loaded
-            if isnothing(loaded) # maybe_cachefile_lock returns nothing if it had to wait for another process
+            if isnothing(loaded) # there may be a usable cache file now
                 @goto load_from_cache # the new cachefile will have the newest mtime so will come first in the search
             elseif isa(loaded, Exception)
                 if precompilableerror(loaded)
