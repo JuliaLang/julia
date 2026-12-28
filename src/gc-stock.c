@@ -3799,14 +3799,19 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
             if (ptls2 != NULL) {
                 // 1.1. mark every thread local root
                 gc_queue_thread_local(mq_dest, ptls2);
-                // 1.2. mark any managed objects in the backtrace buffer
-                // TODO: treat these as roots for gc_heap_snapshot_record
-                gc_queue_bt_buf(mq_dest, ptls2);
-                // 1.3. mark every object in the remset
+                // 1.2. mark every object in the remset
                 gc_queue_remset(mq_dest, ptls2);
             }
         }
         gc_check_all_remsets_are_empty();
+        // 1.3. mark any managed objects in the backtrace buffers, which can refer to
+        // objects in the remset of any thread
+        // TODO: treat these as roots for gc_heap_snapshot_record
+        for (int t_i = 0; t_i < gc_n_threads; t_i++) {
+            jl_ptls_t ptls2 = gc_all_tls_states[t_i];
+            if (ptls2 != NULL)
+                gc_queue_bt_buf(mq, ptls2);
+        }
         // 1.4. in a full sweep, enqueue image remset
         // (image objects are a third, "permanent" GC generation)
         if (prev_sweep_full)

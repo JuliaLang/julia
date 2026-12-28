@@ -340,6 +340,22 @@ GC.enable(true); GC.gc(false) # incremental collection
 @test typeof(dims54422) == Vector{Any}
 @test isempty(dims54422)
 
+# The backtrace of a pending exception refers to `Main`, which the write barrier has queued.
+@testset "collection with a backtrace of top-level code" begin
+    prog = """
+        deep(n) = n == 0 ? throw(nothing) : (deep(n - 1); nothing)
+        function g()
+            GC.enable(false)
+            zeros(10^7)
+            try deep(10) catch end
+            GC.enable(true) # the next allocation collects
+            try deep(10^4) catch end
+        end
+        g()
+        """
+    @test success(`$(Base.julia_cmd()) --startup-file=no -e $prog`)
+end
+
 @testset "buffers from libc malloc" begin
     # `jl_readuntil` reads a line longer than its inline buffer into a libc-malloc'd buffer that
     # the GC takes over as a `Memory`
