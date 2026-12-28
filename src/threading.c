@@ -844,6 +844,11 @@ void jl_init_threading(void)
     char *endptr, *endptri;
 
     if (jl_options.nthreads != 0) { // --threads specified
+        if (jl_options.nthreads_per_pool == NULL) {
+            // An embedder may set only `nthreads`. All of these threads go to the default pool.
+            jl_options.nthreadpools = 1;
+            jl_options.nthreads_per_pool = &jl_options.nthreads;
+        }
         nthreads = jl_options.nthreads_per_pool[0];
         if (nthreads < 0)
             nthreads = jl_effective_threads();
