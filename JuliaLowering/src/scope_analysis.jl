@@ -994,8 +994,18 @@ function analyze_variables!(ctx, ex)
         @jl_assert false ex
     elseif !needs_resolution(ex)
         return
-    elseif k == :local || k == :global
-        # Presence of BindingId within local/global is ignored.
+    elseif k == :local
+        # Already known to the lambda that contains `ex`.  But closure conversion
+        # copies the declared type of a variable to every access, and in another
+        # lambda, the locals of the copy (like `T` in `Vector{T} where T`) belong
+        # to that lambda instead of being captured.
+        b = get_binding(ctx, ex[1])
+        if !(ctx.lifted && b.lambda_id == top_scope(ctx).id)
+            get!(ctx.lambda_bindings.locals_capt, b.id, false)
+        end
+        return
+    elseif k == :global
+        # Presence of BindingId within global is ignored.
         return
     elseif k == :decl && head(ex[1]) == :bindingid &&
             get_binding(ctx, ex[1]).kind in (:local, :argument)
