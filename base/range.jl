@@ -1354,7 +1354,16 @@ end
 intersect(r::OneTo, s::OneTo) = OneTo(min(r.stop,s.stop))
 union(r::OneTo, s::OneTo) = OneTo(max(r.stop,s.stop))
 
-intersect(r::AbstractUnitRange{<:Integer}, s::AbstractUnitRange{<:Integer}) = max(first(r),first(s)):min(last(r),last(s))
+function intersect(r::AbstractUnitRange{<:Integer}, s::AbstractUnitRange{<:Integer})
+    lo = max(first(r), first(s))
+    hi = min(last(r), last(s))
+    if promote_typeof(lo, hi) <: Unsigned && hi < zero(hi)
+        # No common element, but the type of the result can't represent `hi`, and neither
+        # `lo - 1`, the stop of an empty range that starts at `lo`, if `lo` is zero.
+        return max(lo, oneunit(lo)):zero(lo)
+    end
+    return lo:hi
+end
 
 intersect(i::Integer, r::AbstractUnitRange{<:Integer}) = range(max(i, first(r)), length=in(i, r))
 

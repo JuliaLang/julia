@@ -578,6 +578,25 @@ end
         @test isempty(intersect(-3:7, 2:1))
         @test intersect(-8:-3, -2:2) === -2:-3
         @test intersect(-3:7, 2:1) === 2:1
+        @testset "unsigned and signed unit ranges" begin
+            @test intersect(UInt(1):UInt(10), -5:5) === UInt(1):UInt(5)
+            # The type of the result can't represent the negative end
+            @test intersect(UInt(3):UInt(10), -5:-1) === UInt(3):UInt(2)
+            @test intersect(-5:-1, UInt(3):UInt(10)) === UInt(3):UInt(2)
+            @test intersect(UInt(0):UInt(10), -5:-1) === UInt(1):UInt(0)
+            @test intersect(UInt(0):UInt(10), 0:-1) === UInt(1):UInt(0)
+            @test intersect(Base.OneTo(UInt(5)), Int8(-5):Int8(-1)) === UInt(1):UInt(0)
+            # Here it can
+            @test intersect(0x00:0x05, -5:-1) === 0:-1
+            for U in (UInt8, UInt, UInt128), S in (Int8, Int, Int128)
+                rs = (U(a):U(b) for a in (0, 1, 50, 127), b in (0, 1, 50, 127))
+                ss = (S(a):S(b) for a in (-128, -1, 0, 1, 50), b in (-128, -1, 0, 1, 50))
+                @test all(Iterators.product(rs, ss)) do (r, s)
+                    i = intersect(r, s)
+                    i isa UnitRange{promote_type(U, S)} && i == intersect(s, r) == filter(in(s), collect(r))
+                end
+            end
+        end
         @test intersect(1:11, -2:3:15) === 1:3:10
         @test intersect(1:11, -2:2:15) === 2:2:10
         @test intersect(1:11, -2:1:15) === 1:1:11
