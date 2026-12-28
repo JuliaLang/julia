@@ -457,8 +457,8 @@ from those of the source file(s), similar to the Unix `cp -p` command.
     Using `force=true` when `dst` is a directory will result in loss of all the contents present
     in the `dst` directory, and `dst` will become a file that has the contents of `src` instead.
 
-!!! compat "Julia 1.13"
-    Prior to Julia 1.13, the file permissions and other metadata were not necessarily
+!!! compat "Julia 1.14"
+    Prior to Julia 1.14, the file permissions and other metadata were not necessarily
     preserved (e.g. the permissions were modified by the current `umask` on Unix systems).
 """
 function cp(src::AbstractString, dst::AbstractString; force::Bool=false,
