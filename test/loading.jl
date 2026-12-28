@@ -1715,6 +1715,57 @@ end
     end
 end
 
+@testset "error for a missing package names the environment to instantiate #50948" begin
+    mktempdir() do dir
+        uuid = "7a7dd4b2-0a4f-4d2f-9c55-0d6a7c7e5f10"
+        pkg = PkgId(UUID(uuid), "NotInstalled")
+        mkpath(joinpath(dir, "pkg", "src"))
+        write(joinpath(dir, "pkg", "src", "NotInstalled.jl"), "module NotInstalled end")
+        listed = "[deps]\nNotInstalled = \"$uuid\"\n"
+        entry(source) = "manifest_format = \"2.0\"\n[[deps.NotInstalled]]\nuuid = \"$uuid\"\n$source\n"
+        not_in_depot = entry("git-tree-sha1 = \"$(repeat('0', 40))\"")
+        for (name, project, manifest) in (("complete", listed, entry("path = \"../pkg\"")),
+                                          ("not_in_depot", listed, not_in_depot),
+                                          ("not_in_manifest", listed, "manifest_format = \"2.0\"\n"),
+                                          ("no_manifest", listed, nothing),
+                                          ("indirect", "", not_in_depot),
+                                          ("unrelated", "", "manifest_format = \"2.0\"\n"))
+            env = mkdir(joinpath(dir, name))
+            write(joinpath(env, "Project.toml"), project)
+            manifest === nothing || write(joinpath(env, "Manifest.toml"), manifest)
+        end
+        old_load_path = copy(LOAD_PATH)
+        function load_error(envs, args...)
+            copy!(LOAD_PATH, [joinpath(dir, env) for env in envs])
+            err = try
+                Base.require(args...)
+            catch err
+                err
+            end
+            @test err isa ArgumentError
+            @test occursin("is required but does not seem to be installed:\n", err.msg)
+            return err.msg
+        end
+        hint(env) = " - Run `Pkg.instantiate()` in the environment $(repr(joinpath(dir, env))) to install all recorded dependencies.\n"
+        try
+            # the environment that lists the package, although the next one has it
+            for env in ("not_in_depot", "not_in_manifest", "no_manifest")
+                @test occursin(hint(env), load_error([env], Main, :NotInstalled))
+                @test occursin(hint(env), load_error(["unrelated", env, "complete"], Main, :NotInstalled))
+            end
+            # an environment before that one can end the search too
+            @test occursin(hint("indirect"), load_error(["indirect", "complete"], Main, :NotInstalled))
+            @test occursin(hint("indirect"), load_error(["unrelated", "indirect", "complete"], pkg))
+            # no environment records the package
+            for (env, pkg) in (("unrelated", pkg), ("complete", PkgId("NotInstalled")))
+                @test occursin(" - Run `Pkg.instantiate()` to install all recorded dependencies.\n", load_error([env], pkg))
+            end
+        finally
+            copy!(LOAD_PATH, old_load_path)
+        end
+    end
+end
+
 # A package loading something that is not its dependency points at manifests resolved by another julia
 @testset "missing dependency error lists manifests from other julia versions" begin
     mktempdir() do dir
