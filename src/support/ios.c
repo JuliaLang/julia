@@ -710,8 +710,10 @@ int ios_flush(ios_t *s)
 
     s->ndirty = 0;
 
-    if (err)
+    if (err) {
+        errno = err; // the `lseek` above overwrites it if the descriptor cannot seek
         return err;
+    }
     if (nw < ntowrite)
         return -1;
     return 0;
