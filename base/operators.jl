@@ -712,6 +712,18 @@ julia> inv(A) * x
 # counts can shift in either direction, and are translated here to unsigned
 # counts. Integer datatypes only need to implement the unsigned version.
 
+# `x << c` for a count that is too large to be passed on as an `Int` or `UInt`.
+# A type with a `typemax` has a fixed width, so all bits are shifted out. Types without
+# one, like `BigInt`, would have to represent the result, which is only possible for zero.
+function shl_large(x::Integer, c::Integer)
+    hastypemax(typeof(x)) || iszero(x) || throw(OverflowError(
+        LazyString("shift count ", c, " is out of range and the computation will overflow")))
+    return zero(x) << 0  # for type stability
+end
+
+# `x >>> c` for such a count: 0, or -1 if `x` is negative and its type has no fixed width
+lshr_large(x::Integer) = x >= 0 ? zero(x) >>> 0 : -one(x) >>> typemax(Int)
+
 """
     <<(x, n)
 
@@ -735,7 +747,8 @@ See also [`>>`](@ref), [`>>>`](@ref), [`exp2`](@ref), [`ldexp`](@ref).
 function <<(x::Integer, c::Integer)
     @inline
     typemin(Int) <= c <= typemax(Int) && return x << (c % Int)
-    (x >= 0 || c >= 0) && return zero(x) << 0  # for type stability
+    c >= 0 && return shl_large(x, c)
+    x >= 0 && return zero(x) << 0  # for type stability
     oftype(x, -1)
 end
 function <<(x::Integer, c::Unsigned)
@@ -743,7 +756,7 @@ function <<(x::Integer, c::Unsigned)
     if c isa UInt
         throw(MethodError(<<, (x, c)))
     end
-    c <= typemax(UInt) ? x << (c % UInt) : zero(x) << UInt(0)
+    c <= typemax(UInt) ? x << (c % UInt) : shl_large(x, c)
 end
 <<(x::Integer, c::Int) = c >= 0 ? x << unsigned(c) : x >> unsigned(-c)
 
@@ -783,7 +796,8 @@ function >>(x::Integer, c::Integer)
         throw(MethodError(>>, (x, c)))
     end
     typemin(Int) <= c <= typemax(Int) && return x >> (c % Int)
-    (x >= 0 || c < 0) && return zero(x) >> 0
+    c < 0 && return shl_large(x, c)
+    x >= 0 && return zero(x) >> 0
     oftype(x, -1)
 end
 >>(x::Integer, c::Int) = c >= 0 ? x >> unsigned(c) : x << unsigned(-c)
@@ -817,14 +831,16 @@ See also [`>>`](@ref), [`<<`](@ref).
 """
 function >>>(x::Integer, c::Integer)
     @inline
-    typemin(Int) <= c <= typemax(Int) ? x >>> (c % Int) : zero(x) >>> 0
+    typemin(Int) <= c <= typemax(Int) && return x >>> (c % Int)
+    c < 0 && return shl_large(x, c)
+    lshr_large(x)
 end
 function >>>(x::Integer, c::Unsigned)
     @inline
     if c isa UInt
         throw(MethodError(>>>, (x, c)))
     end
-    c <= typemax(UInt) ? x >>> (c % UInt) : zero(x) >>> 0
+    c <= typemax(UInt) ? x >>> (c % UInt) : lshr_large(x)
 end
 >>>(x::Integer, c::Int) = c >= 0 ? x >>> unsigned(c) : x << unsigned(-c)
 

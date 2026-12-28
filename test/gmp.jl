@@ -208,6 +208,50 @@ end
     @test BigInt(5) << -1 == 2
     @test BigInt(-5) >> -3 == -40
     @test BigInt(-5) << -1 == -3
+
+    # issue #57502: counts that do not fit in an `Int`
+    for n in (big(2)^70, Int128(2)^70, UInt128(2)^70)
+        for x in (big(5), big(-5))
+            @test_throws OverflowError x << n
+            @test x >> n == x >>> n == (x < 0 ? -1 : 0)
+        end
+        @test iszero(big(0) << n)
+        @test iszero(big(0) >> n)
+        @test iszero(big(0) >>> n)
+    end
+    for n in (-big(2)^70, -Int128(2)^70, typemin(Int128))
+        for x in (big(5), big(-5))
+            @test_throws OverflowError x >> n
+            @test_throws OverflowError x >>> n
+            @test x << n == (x < 0 ? -1 : 0)
+        end
+        @test iszero(big(0) << n)
+        @test iszero(big(0) >> n)
+        @test iszero(big(0) >>> n)
+    end
+    # counts that fit in a `UInt`, but not in the `Culong` that GMP takes on Windows
+    for n in (typemax(UInt), typemax(UInt) >> 1, UInt(typemax(UInt32)) + (Sys.WORD_SIZE == 64))
+        for x in (big(5), big(-5), big(2)^70, -big(2)^70)
+            @test x >> n == x >>> n == (x < 0 ? -1 : 0)
+        end
+        @test iszero(big(0) << n)
+        @test iszero(big(0) >> n)
+    end
+    if Sys.WORD_SIZE == 64
+        @test_throws OutOfMemoryError big(5) << typemax(UInt)
+        @test_throws OutOfMemoryError big(5) << (UInt(1) << 40)
+    end
+    # types of fixed width still shift out all bits
+    for x in (Int8(5), Int8(-5), 0x05, Int128(-5), true), n in (big(2)^70, typemax(UInt128))
+        S = typeof(x << 0)
+        @test x << n === x >>> n === zero(S)
+        @test x >> n === (x < 0 ? S(-1) : zero(S))
+    end
+    for x in (Int8(5), Int8(-5), 0x05, Int128(-5), true), n in (-big(2)^70, typemin(Int128))
+        S = typeof(x << 0)
+        @test x >> n === x >>> n === zero(S)
+        @test x << n === (x < 0 ? S(-1) : zero(S))
+    end
 end
 @testset "boolean ops" begin
     @test ~BigInt(123) == -124
