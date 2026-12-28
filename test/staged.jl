@@ -551,6 +551,36 @@ end
 typed_edge_target(x::Int) = x + 2
 @test typed_edge_caller(1) == 3
 
+# The code of a generator is cached for the interpreter. After it was invalidated, it can still be
+# used in an older world, but the callers that are inferred there are not valid in newer worlds.
+module InvalidatedGeneratorCode
+    Base.Experimental.@compiler_options compile=min
+    import ..generate_lambda_ex
+    target(::Int) = 1
+    function generator(world::UInt, source::Method, _)
+        sig = Tuple{typeof(target), Any}
+        min_world, max_world = Ref{UInt}(1), Ref{UInt}(typemax(UInt))
+        n = length(Base._methods_by_ftype(sig, nothing, -1, world, false, min_world, max_world, Ref{Int32}(0)))
+        ci = generate_lambda_ex(world, source, (:nmethods,), (), :(return $n))
+        ci.edges = Any[sig, Core.methodtable]
+        ci.min_world = min_world[]
+        ci.max_world = max_world[]
+        return ci
+    end
+    @eval function nmethods()
+        $(Expr(:meta, :generated, generator))
+        $(Expr(:meta, :generated_only))
+    end
+end
+invalidated_generator_caller() = InvalidatedGeneratorCode.nmethods()
+let world = Base.get_world_counter()
+    @test invokelatest(InvalidatedGeneratorCode.nmethods) == 1
+    @eval InvalidatedGeneratorCode target(::String) = 2
+    @test Base.invoke_in_world(world, invalidated_generator_caller) == 1
+    @test invokelatest(invalidated_generator_caller) == 2
+    @test invokelatest(InvalidatedGeneratorCode.nmethods) == 2
+end
+
 # Test the module resolution scope of generated methods that are type constructors
 module GeneratedScope57417
     using Test

@@ -819,6 +819,19 @@ JL_DLLEXPORT jl_code_instance_t *jl_cache_uninferred(jl_method_instance_t *mi JL
     return newci;
 }
 
+// Copy the code of a generator out of the CodeInstance that `jl_code_for_staged` cached it in.
+// If this was invalidated since, the code is not valid in newer worlds, which `max_world` of the
+// code itself doesn't show.
+static jl_code_info_t *jl_copy_cached_uninferred(jl_code_instance_t *ci) JL_CANSAFEPOINT
+{
+    jl_code_info_t *src = (jl_code_info_t*)jl_copy_ast(jl_atomic_load_relaxed(&ci->inferred));
+    assert(jl_is_code_info(src)); // make sure this did not get `nothing` put here
+    size_t max_world = jl_atomic_load_acquire(&ci->max_world);
+    if (src->max_world > max_world)
+        src->max_world = max_world;
+    return src;
+}
+
 // Return a newly allocated CodeInfo for the function signature
 // effectively described by the tuple (specTypes, env, Method) inside linfo
 JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROPAGATES_ROOT, size_t world, jl_code_instance_t **cache JL_OUT_ROOTED_BY_ARG(0))
@@ -830,13 +843,11 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
         // This is the cached output the generated function (or top-level thunk).
         // This cache has a non-standard owner (indicated by `->owner === :uninferred`),
         // so it doesn't get confused for inference results.
-        jl_code_info_t *src = (jl_code_info_t*)jl_atomic_load_relaxed(&uninferred_ci->inferred);
-        assert(jl_is_code_info(src)); // make sure this did not get `nothing` put here
         // A caller that checked the cache itself may get here because another thread
         // filled it since, and still expects `*cache` set.
         if (cache)
             *cache = uninferred_ci;
-        return (jl_code_info_t*)jl_copy_ast((jl_value_t*)src);
+        return jl_copy_cached_uninferred(uninferred_ci);
     }
 
     JL_TIMING(STAGED_FUNCTION, STAGED_FUNCTION);
@@ -914,8 +925,7 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
             ci = jl_new_codeinst_for_uninferred(mi, uninferred);
             jl_code_instance_t *cached_ci = jl_cache_uninferred(mi, cache_ci, world, ci);
             if (cached_ci != ci) {
-                func = (jl_code_info_t*)jl_copy_ast(jl_atomic_load_relaxed(&cached_ci->inferred));
-                assert(jl_is_code_info(func));
+                func = jl_copy_cached_uninferred(cached_ci);
             }
             else if (uninferred->edges != jl_nothing) {
                 // N.B.: This needs to match `store_backedges` on the julia side
