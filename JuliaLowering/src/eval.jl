@@ -447,8 +447,12 @@ end
 # the Expr is only a part of the method, record the interpolation too.
 function _di_sourcerefs(st::SyntaxTree, surrounding=nothing,
                         ci::SyntaxTree=st, ci_file=nothing)
-    nodes = SyntaxTree[st]
     mc = macro_prov(st)
+    if mc === nothing && _di_interpolated_at(st) === nothing
+        # Most statements: neither from a macro nor from an interpolated Expr
+        return Union{SourceRef,LineNumberNode}[sourceref(st)]
+    end
+    nodes = SyntaxTree[st]
     while !isnothing(mc) && mc !== surrounding
         push!(nodes, mc)
         mc = macro_prov(mc)

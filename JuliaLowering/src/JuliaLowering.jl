@@ -14,7 +14,7 @@ else
 end
 
 using Base: ScopeLayer, SyntaxContext, SourceCode, SourceRef, Syntax, MacroContext,
-    SourceAttrType, head, flattened_provenance, sourceref, unexpanded_sourceref,
+    SourceAttrType, head, flattened_provenance, sourceref,
     mapchildren, provenance, DEBUG_LOWERING,
     is_base_layer, base_layer, escape_layer, remove_scope, fill_context,
     trim_provenance, prov_end,
