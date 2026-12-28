@@ -1765,6 +1765,40 @@ let f = open(file, "w")
         f = RawFD(ccall(:open, Cint, (Cstring, Cint, UInt32...), file, Base.Filesystem.JL_O_RDONLY))
     end
     test_LibcFILE(Libc.FILE(f, Libc.modestr(true, false)))
+    f = Base.Filesystem.open(file, Base.Filesystem.JL_O_RDWR)
+    test_LibcFILE(Libc.FILE(f))
+    close(f)
+end
+
+# An open file for which `Libc.FILE` fails
+struct NoLibcFILE <: IO
+    io::IOStream
+    readable::Bool
+    position::Int
+end
+Base.fd(s::NoLibcFILE) = fd(s.io)
+Base.isreadable(s::NoLibcFILE) = s.readable
+Base.iswritable(s::NoLibcFILE) = false
+Base.position(s::NoLibcFILE) = s.position
+
+@testset "`Libc.FILE` does not leak a file descriptor when it fails" begin
+    # `dup` returns the lowest free descriptor
+    function next_fd(io)
+        newfd = Libc.dup(RawFD(fd(io)))
+        close(Libc.FILE(newfd, "r"))
+        return Base.cconvert(Cint, newfd)
+    end
+    open(file) do io
+        for (s, err) in ((NoLibcFILE(io, false, 0), ArgumentError), # no mode for `fdopen`
+                         (NoLibcFILE(io, true, -1), SystemError))   # `fseek` fails
+            before = next_fd(io)
+            for _ in 1:50
+                @test_throws err Libc.FILE(s)
+            end
+            # leave room for descriptors that something else opens at the same time
+            @test next_fd(io) < before + 25
+        end
+    end
 end
 
 @test_throws SystemError Libc.dup(RawFD(-1))
