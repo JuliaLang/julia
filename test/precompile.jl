@@ -241,6 +241,15 @@ precompile_test_harness(false) do dir
               const gr54932 = GlobalRef(Base, gensym(:hash54932))
               const dict54932 = Dict(gr54932 => :found)
 
+              # bindings that the image of their module doesn't have, and some that are in an image
+              const binding_grs = [GlobalRef(m, name)
+                  for m in (Base, Main, Base.Iterators, @__MODULE__, Bar)
+                  for name in (:sum, :not_defined_1, :not_defined_2, :not_defined_3)]
+              const binding_keys = Any[binding_grs; map(gr -> gr.binding, binding_grs)]
+              const binding_oids = map(objectid, binding_keys)
+              const binding_iddict = IdDict{Any,Int}(k => i for (i, k) in pairs(binding_keys))
+              const binding_dict = Dict{Any,Int}(k => i for (i, k) in pairs(binding_keys))
+
               # issue #28998
               const x28998 = [missing, 2, missing, 6, missing,
                               missing, missing, missing,
@@ -385,6 +394,15 @@ precompile_test_harness(false) do dir
 
         @test Foo.d29936a === Dict
         @test Foo.d29936b === Dict{K,V} where {V,K}
+
+        # the ids of bindings and `GlobalRef`s don't change when the image is loaded
+        @test allunique(Foo.binding_oids)
+        @test map(objectid, Foo.binding_keys) == Foo.binding_oids
+        @test [get(Foo.binding_iddict, k, 0) for k in Foo.binding_keys] == eachindex(Foo.binding_keys)
+        @test [get(Foo.binding_dict, k, 0) for k in Foo.binding_keys] == eachindex(Foo.binding_keys)
+        # a binding of a module that isn't in an image has an id of its own
+        m1, m2 = Module(:SameName), Module(:SameName)
+        @test objectid(GlobalRef(m1, :x).binding) != objectid(GlobalRef(m2, :x).binding)
 
         gr = Foo.gr54932
         fresh = GlobalRef(gr.mod, gr.name)
