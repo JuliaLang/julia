@@ -2213,6 +2213,44 @@ let err_str
     @test occursin("The anonymous function", err_str)
 end
 
+# Macro calls and signatures are shown without the arguments that macro expansion adds (issue #26676)
+module Issue26676
+    using Base: MacroContext, Syntax
+    macro old(x) end
+    macro va(x::Symbol, ys::Symbol...) end
+    macro var"a b"() end
+    # methods of both kinds, and one that macro expansion cannot call
+    var"@new"(__context__::MacroContext, x::Syntax) = x
+    macro new() end
+    var"@new"(x::String) = x
+end
+let M = Issue26676, line = LineNumberNode(1),
+    syntax = Base.Syntax(:value, nothing, 1, line, Base.SyntaxContext(M, (1, 14)))
+    @test_throws(["MethodError: no method matching @old()\n", "\n  @old(!Matched::Any)\n"],
+                 macroexpand(M, :(@old)))
+    @test_throws(["MethodError: no method matching @old(::$Int, ::Symbol)\n", "\n  @old(::Any)\n"],
+                 macroexpand(M, :(@old 1 x)))
+    @test_throws(["MethodError: no method matching @va(::Symbol, ::Symbol, ::$Int)\n",
+                  "\n  @va(::Symbol, !Matched::Symbol...)\n"],
+                 macroexpand(M, :(@va x y 1)))
+    @test_throws(["MethodError: no method matching @var\"a b\"(::Symbol)\n", "\n  @var\"a b\"()\n"],
+                 macroexpand(M, :(@var"a b" x)))
+    @test_throws(["MethodError: no method matching @new(::Base.Syntax, ::Base.Syntax)\n",
+                  "\n  @new(::Base.Syntax)\n", "\n  @new()\n", "\n  var\"@new\"(!Matched::String)\n"],
+                 M.var"@new"(Base.MacroContext(syntax), syntax, syntax))
+    # macro expansion that passes the location and module does not look for the other kind
+    @test_throws(["MethodError: no method matching @new(::$Int)\n", "\n  @new()\n",
+                  "\n  var\"@new\"(!Matched::Base.MacroContext, !Matched::Base.Syntax)\n"],
+                 M.var"@new"(line, M, 1))
+    # other calls show all arguments
+    @test_throws(["MethodError: no method matching var\"@old\"(::$Int)\n",
+                  "\n  var\"@old\"(!Matched::LineNumberNode, !Matched::Module, !Matched::Any)\n"],
+                 M.var"@old"(1))
+    @test_throws(["MethodError: no method matching invoke var\"@old\"(::LineNumberNode, ::Module)\n",
+                  "\n  var\"@old\"(::LineNumberNode, ::Module, !Matched::Any)\n"],
+                 invoke(M.var"@old", Tuple{LineNumberNode, Module}, line, M))
+end
+
 # Test that error hints catch abstract exception supertypes (issue #58367)
 
 module Hinterland
