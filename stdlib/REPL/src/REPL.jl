@@ -1391,7 +1391,7 @@ function mode_keymap(julia_prompt::Prompt)
     end,
     "^C" => function (s::MIState,o...)
         LineEdit.move_input_end(s)
-        LineEdit.refresh_line(s)
+        LineEdit.refresh_multi_line(s; show_cursor=false)
         print(LineEdit.terminal(s), "^C\n\n")
         transition(s, julia_prompt)
         transition(s, :reset)

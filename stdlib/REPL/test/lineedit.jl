@@ -605,6 +605,112 @@ end
         "\r\e[2Cend\r\e[5C"
 end
 
+# Enough of a terminal to tell which rows are on the screen and which ones have scrolled off
+mutable struct TestScreen
+    const cols::Int
+    const rows::Vector{String}
+    const scrollback::Vector{String}
+    row::Int
+    col::Int
+end
+TestScreen(rows, cols) = TestScreen(cols, fill("", rows), String[], 1, 1)
+
+function draw!(s::TestScreen, output::String)
+    function newline()
+        if s.row < length(s.rows)
+            s.row += 1
+        else
+            push!(s.scrollback, popfirst!(s.rows))
+            push!(s.rows, "")
+        end
+    end
+    for m in eachmatch(r"\e\[([?>=]?)(\d*)(?:;\d+)*([@-~])|\e[=>]|([^\e])"s, output)
+        n = max(1, something(tryparse(Int, something(m[2], "")), 1))
+        if m[3] !== nothing && isempty(m[1])
+            if m[3] == "A"
+                s.row = max(s.row - n, 1)
+            elseif m[3] == "B"
+                s.row = min(s.row + n, length(s.rows))
+            elseif m[3] == "C"
+                s.col = min(s.col + n, s.cols)
+            elseif m[3] == "K"
+                s.rows[s.row] = first(s.rows[s.row], s.col - 1)
+            end
+        elseif m[4] == "\r"
+            s.col = 1
+        elseif m[4] == "\n"
+            newline()
+        elseif m[4] !== nothing
+            s.col > s.cols && (newline(); s.col = 1)
+            line = rpad(s.rows[s.row], s.col - 1)
+            s.rows[s.row] = first(line, s.col - 1) * m[4] * chop(line, head=s.col, tail=0)
+            s.col += 1
+        end
+    end
+    return s
+end
+
+# issue #57231
+@testset "input that is taller than the terminal" begin
+    screen = TestScreen(5, 20)
+    output = IOContext(IOBuffer(), :displaysize => (5, 20))
+    # everything that is left of the input, once it is submitted or aborted
+    lines = string.("line ", 1:8)
+    transcript = [i == 1 ? "test> line 1" : "      line $i" for i in 1:8]
+    for (last_key, last_row) in ("\r" => "      line 8", "\x03" => "      line 8^C")
+        keys = join(lines, "\e\r") * "\e[A"^9 * "\e[B"^9 * last_key
+        term = FakeTerminal(IOBuffer(keys * "\r"), output, IOBuffer(), false)
+        s = LineEdit.init_state(term, LineEdit.ModalInterface([LineEdit.Prompt("test> ")]))
+        LineEdit.prompt!(term, s.interface, s)
+        draw!(screen, String(take!(output.io)))
+        rows = [screen.scrollback; screen.rows]
+        @test count(startswith("test> l"), rows) == 1
+        @test rows[1:8] == [transcript[1:7]; last_row]
+        @test all(row -> row in ("", "test>", "test> "), rows[9:end])
+        screen = TestScreen(5, 20)
+    end
+
+    # while it is edited, only the rows around the cursor are drawn
+    term = FakeTerminal(IOBuffer(), output, IOBuffer(), false)
+    s = LineEdit.init_state(term, LineEdit.ModalInterface([LineEdit.Prompt("test> ")]))
+    function refreshed(pos)
+        seek(buffer(s), pos)
+        LineEdit.refresh_line(s)
+        draw!(screen, String(take!(output.io)))
+        @test isempty(screen.scrollback)
+        return screen.rows, (screen.row, screen.col)
+    end
+    edit_insert(s, join(lines, '\n'))
+    @test refreshed(8 * 7 - 1) == (transcript[4:8], (5, 13))
+    @test refreshed(4 * 7) == (transcript[3:7], (3, 7))
+    @test refreshed(0) == (transcript[1:5], (1, 7))
+
+    # the lines around the cursor wrap
+    s = LineEdit.init_state(term, LineEdit.ModalInterface([LineEdit.Prompt("test> ")]))
+    screen = TestScreen(5, 20)
+    a, b = join('a':'t')^4, join('A':'T')^4
+    edit_insert(s, a * "\n" * b)
+    wrapped = [["test> " * a[1:14]]; [a[15:20] * a[1:14] for _ in 1:3]; [a[15:20]];
+               [" "^6 * b[1:14]]; [b[15:20] * b[1:14] for _ in 1:3]; [b[15:20]]]
+    @test refreshed(0) == (wrapped[1:5], (1, 7))
+    @test refreshed(80) == (wrapped[3:7], (3, 7))
+    @test refreshed(100) == (wrapped[5:9], (3, 6))
+    @test refreshed(161) == (wrapped[6:10], (5, 7))
+    # the cursor is behind the last column, so it is shown in an empty row
+    edit_insert(s, "x"^14)
+    @test refreshed(175) == ([wrapped[7:9]; b[15:20] * "x"^14; ""], (5, 1))
+
+    # the color that the prompt sets for the input is there even if the prompt isn't visible
+    prompt = LineEdit.Prompt("test> "; prompt_suffix="\e[31m")
+    s = LineEdit.init_state(term, LineEdit.ModalInterface([prompt]))
+    edit_insert(s, join(lines, '\n'))
+    take!(output.io)
+    LineEdit.refresh_line(s)
+    drawn = String(take!(output.io))
+    @test !occursin("test>", drawn)
+    @test occursin(r"\e\[31m.*line 4"s, drawn)
+end
+
 @testset "shift selection" begin
     s = new_state()
     edit_insert(s, "αä🐨") # for issue #28183
