@@ -136,6 +136,19 @@ rem(x, y, r::RoundingMode)
 rem(x, y, ::RoundingMode{:ToZero}) = rem(x, y)
 rem(x, y, ::RoundingMode{:Down}) = mod(x, y)
 rem(x, y, ::RoundingMode{:Up}) = mod(x, -y)
+# not `mod(x, -y)` if `-y` wraps around, since `y` is unsigned or `typemin`
+rem(x::AbstractFloat, y::Integer, r::RoundingMode{:Up}) = rem(promote(x, y)..., r)
+function rem(x::Real, y::Integer, r::RoundingMode{:Up})
+    if y isa Signed && !(x isa Signed)
+        # the common type of `x` and `y` can be unsigned
+        z = -y
+        z == y || return mod(x, z)
+    end
+    x isa Integer || return rem(promote(x, y)..., r)
+    x, y = _promote_if_signed(x, y)
+    m = mod(x, y)
+    return m - (iszero(m) ? zero(y) : y)
+end
 function rem(x, y, r::Union{typeof(RoundNearest),
                             typeof(RoundNearestTiesAway),
                             typeof(RoundNearestTiesUp)})
@@ -152,7 +165,12 @@ function rem(x::Integer, y::Integer, rnd::Union{typeof(RoundNearestTiesAway),
                                                 typeof(RoundNearestTiesUp)})
     divrem(x, y, rnd)[2]
 end
+# `mod` of a signed and a narrower unsigned integer is unsigned. That can't represent a negative
+# remainder, but their common type can.
+_promote_if_signed(x, y) = (x, y)
+_promote_if_signed(x::Signed, y::Unsigned) = promote_typeof(x, y) <: Signed ? promote(x, y) : (x, y)
 function rem(x, y, ::typeof(RoundFromZero))
+    x, y = _promote_if_signed(x, y)
     signbit(x) == signbit(y) ? rem(x, y, RoundUp) : rem(x, y, RoundDown)
 end
 function rem(x::AbstractFloat, y::AbstractFloat, rnd::Union{typeof(RoundNearestTiesAway),
