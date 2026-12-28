@@ -622,7 +622,15 @@ function typeinfo_prefix(io::IO, X)
         elseif print_without_params(eltype_X)
             sprint(show_type_name, unwrap_unionall(eltype_X).name; context=io), false # Print "Array" rather than "Array{T,N}"
         else
-            sprint(print, eltype_X; context=io), false
+            str = sprint(print, eltype_X; context=io)
+            # A `where` clause would also take the brackets that follow, so put such a type in
+            # parentheses. Only a `UnionAll`, or a `Union` that is printed as an alias, can
+            # have a `where` that is not inside of braces.
+            if occursin(" where ", str) &&
+                    (eltype_X isa UnionAll || (eltype_X isa Union && !startswith(str, "Union{")))
+                str = "($str)"
+            end
+            str, false
         end
     end
 end

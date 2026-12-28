@@ -2435,6 +2435,14 @@ end
     @test String(take!(b)) == "TypeA"
 end
 
+# `U` is only used for printing if it is exported
+module MWhereEltype
+export A, B, U
+struct A{S} end
+struct B{S, T} end
+const U{S, T} = Union{B{S, T}, A{T}}
+end
+
 @testset "typeinfo" begin
     @test replstr([[Int16(1)]]) == "1-element Vector{Vector{Int16}}:\n [1]"
     @test showstr([[Int16(1)]]) == "Vector{Int16}[[1]]"
@@ -2509,6 +2517,32 @@ end
     # issue 48828, typeinfo missing for arrays with >2 dimensions
     @test showstr(Float16[1.0 3.0; 2.0 4.0;;; 5.0 7.0; 6.0 8.0]) ==
                  "Float16[1.0 3.0; 2.0 4.0;;; 5.0 7.0; 6.0 8.0]"
+
+    # issue #43616, an eltype that is printed with `where` needs parentheses
+    @testset "eltype with `where`" begin
+        M = MWhereEltype
+        T = M.A{S} where S<:Integer
+        a, b = M.A{Int8}(), M.A{Int16}()
+        for (x, str) in Any[
+                (T[], "(A{S} where S<:Integer)[]"),
+                (T[a, b], "(A{S} where S<:Integer)[A{Int8}(), A{Int16}()]"),
+                (T[a b; b a], "(A{S} where S<:Integer)[A{Int8}() A{Int16}(); A{Int16}() A{Int8}()]"),
+                (T[a;;; b], "(A{S} where S<:Integer)[A{Int8}();;; A{Int16}()]"),
+                (Set(T[a]), "Set((A{S} where S<:Integer)[A{Int8}()])"),
+                (Any[T[a]], "Any[(A{S} where S<:Integer)[A{Int8}()]]"),
+                ([(a=1, b=2), (a=3, c=4)],
+                    "(NamedTuple{names, Tuple{$Int, $Int}} where names)[(a = 1, b = 2), (a = 3, c = 4)]"),
+                # a `Union` that is printed as an alias
+                (Union{M.B{S, Int} where S, M.A{Int}}[], "(U{S, $Int} where S)[]"),
+                # no parentheses without `where`, or if it is inside of braces
+                (M.B{Int}[M.B{Int, Int}()], "B{$Int}[B{$Int, $Int}()]"),
+                (Vector{T}[[a]], "Vector{A{S} where S<:Integer}[[A{Int8}()]]"),
+                (Union{Nothing, T}[a], "Union{Nothing, A{S} where S<:Integer}[A{Int8}()]")]
+            @test repr(x; context=:module=>M) == str
+            y = Core.eval(M, Meta.parse(str))
+            @test typeof(y) == typeof(x) && y == x
+        end
+    end
 end
 
 @testset "#14684: `display` should print associative types in full" begin
