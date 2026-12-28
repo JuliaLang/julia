@@ -172,17 +172,17 @@ struct Logged{F}
     mod::Module
     collection::Set{Pair{Module,Symbol}}
 end
-function (la::Logged)(m::Module, s::Symbol)
+function (la::Logged)(m::Module, s::Symbol, args...)
     m !== la.mod && Base.isdefined(m, s) && !Base.ispublic(m, s) && push!(la.collection, m => s)
-    la.f(m, s)
+    la.f(m, s, args...)
 end
 (la::Logged)(args...) = la.f(args...)
 
 function log_nonpublic_access(expr::Expr, mod::Module, internal_access::Set{Pair{Module,Symbol}})
     if expr.head === :. && length(expr.args) == 2 && !is_tuple(expr.args[2])
         Expr(:call, Logged(getproperty, mod, internal_access), log_nonpublic_access.(expr.args, (mod,), (internal_access,))...)
-    elseif expr.head === :call && expr.args[1] === Base.Docs.Binding
-        Expr(:call, Logged(Base.Docs.Binding, mod, internal_access), log_nonpublic_access.(expr.args[2:end], (mod,), (internal_access,))...)
+    elseif expr.head === :call && (expr.args[1] === Binding || expr.args[1] === propertydoc)
+        Expr(:call, Logged(expr.args[1], mod, internal_access), log_nonpublic_access.(expr.args[2:end], (mod,), (internal_access,))...)
     else
         Expr(expr.head, log_nonpublic_access.(expr.args, (mod,), (internal_access,))...)
     end
@@ -251,9 +251,12 @@ function doc(binding::Binding, sig::Type = Union{})
 end
 
 # Some additional convenience `doc` methods that take objects rather than `Binding`s.
-doc(obj::UnionAll) = doc(Base.unwrap_unionall(obj))
-doc(object, sig::Type = Union{}) = doc(aliasof(object, typeof(object)), sig)
-doc(object, sig...)              = doc(object, Tuple{sig...})
+doc(obj::UnionAll, sig::Type = Union{}) = doc(Base.unwrap_unionall(obj), sig)
+function doc(object, sig::Type = Union{})
+    docs = getdoc(object, sig)
+    return docs === nothing ? doc(aliasof(object, typeof(object)), sig) : docs
+end
+doc(object, sig...) = doc(object, Tuple{sig...})
 
 function lookup_doc(@nospecialize(ex))
     if isa(ex, Expr) && ex.head !== :(.) && Base.isoperator(ex.head)
@@ -289,13 +292,34 @@ function lookup_doc(@nospecialize(ex))
     if isa(name, Expr) && !isexpr(name, :(.))
         return :($(doc)($(typeof)($(esc(ex)))))
     end
-    binding = esc(bindingexpr(name))
-    if isexpr(ex, :call) || isexpr(ex, :macrocall) || isexpr(ex, :where)
-        sig = esc(signature(ex))
-        :($(doc)($binding, $sig))
+    if isfield(name)
+        # What to show for `a.b` depends on the value of `a`, so it is decided after evaluation
+        object, property = (name::Expr).args
+        lookup = :($(propertydoc)($(esc(object)), $(esc(property))))
     else
-        :($(doc)($binding))
+        lookup = :($(doc)($(esc(bindingexpr(name)))))
     end
+    if isexpr(ex, :call) || isexpr(ex, :macrocall) || isexpr(ex, :where)
+        push!(lookup.args, esc(signature(ex)))
+    end
+    return lookup
+end
+
+# Documentation for `object.name`, or for a call of it if there is a signature `sig`.
+function propertydoc(@nospecialize(object), @nospecialize(name), @nospecialize(sig...))
+    # `object` is a module, or a package has added a method to `Binding` for it.
+    applicable(Binding, object, name) && return doc(Binding(object, name), sig...)
+    object isa Type && return fielddoc(object, name)
+    # Prefer what is written about the field to general documentation for its value.
+    T = typeof(object)
+    docs = documented_field(aliasof(T, T), name)
+    docs === nothing || return docs
+    value = try
+        getproperty(object, name)
+    catch
+        return list_fields(T) # there is no such property, or it has no value yet
+    end
+    return doc(value, sig...)
 end
 
 # Object Summaries.
@@ -643,27 +667,12 @@ function _repl(x, brief::Bool=true, mod::Module=Main, internal_accesses::Union{N
     end
     #docs = lookup_doc(x) # TODO
     docs = esc(:(@doc $x))
-    docs = if isfield(x)
-        quote
-            if $(esc(x.args[1])) isa Type
-                fielddoc($(esc(x.args[1])), $(esc(x.args[2])))
-            else
-                $docs
-            end
-        end
-    else
-        docs
-    end
     docs = log_nonpublic_access(macroexpand(mod, docs), mod, internal_accesses)
     :(REPL.trimdocs($docs, $brief))
 end
 
-"""
-    fielddoc(binding, field)
-
-Return documentation for a particular `field` of a type if it exists.
-"""
-function fielddoc(binding::Binding, field::Symbol)
+# The docstring of a `field` of the type `binding`, or `nothing` if it has none.
+function documented_field(binding::Binding, @nospecialize(field))
     for mod in modules
         dict = meta(mod; autoinit=false)
         isnothing(dict) && continue
@@ -682,15 +691,35 @@ function fielddoc(binding::Binding, field::Symbol)
             end
         end
     end
-    fs = fieldnames(resolve(binding))
+    return nothing
+end
+
+function list_fields(@nospecialize T)
+    fs = fieldnames(T)
     fields = isempty(fs) ? "no fields" : (length(fs) == 1 ? "field " : "fields ") *
                                           join(("`$f`" for f in fs), ", ", ", and ")
-    Markdown.parse("`$(resolve(binding))` has $fields.")
+    Markdown.parse("`$T` has $fields.")
+end
+
+"""
+    fielddoc(binding, field)
+
+Return documentation for a particular `field` of a type if it exists.
+"""
+function fielddoc(binding::Binding, field::Symbol)
+    docs = documented_field(binding, field)
+    return docs === nothing ? list_fields(resolve(binding)) : docs
 end
 
 # As with the additional `doc` methods, this converts an object to a `Binding` first.
-fielddoc(obj::UnionAll, field::Symbol) = fielddoc(Base.unwrap_unionall(obj), field)
 fielddoc(object, field::Symbol) = fielddoc(aliasof(object, typeof(object)), field)
+function fielddoc(T::Union{DataType,UnionAll}, field::Symbol)
+    D = Base.unwrap_unionall(T)
+    D isa DataType || return fielddoc(D, field)
+    docs = documented_field(aliasof(D, D), field)
+    # The binding can stand for another type: that of `@NamedTuple{a::Int}` is `NamedTuple`.
+    return docs === nothing ? list_fields(T) : docs
+end
 
 
 # Search & Rescue

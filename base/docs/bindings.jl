@@ -15,7 +15,16 @@ struct Binding
     end
 end
 
-bindingexpr(x) = Expr(:call, Binding, splitexpr(x)...)
+bindingexpr(x) = Expr(:call, isexpr(x, :.) ? propertybinding : Binding, splitexpr(x)...)
+
+# The binding of `x.v`. Packages can add methods to `Binding` for an `x` that isn't a module.
+function propertybinding(@nospecialize(x), @nospecialize(v))
+    if v isa Symbol && !applicable(Binding, x, v)
+        error("Could not find something to document: `$v` is a property of an object of type ",
+              "`$(typeof(x))`, not a name in a module.")
+    end
+    return Binding(x, v)
+end
 
 defined(b::Binding) = invokelatest(isdefinedglobal, b.mod, b.var)
 resolve(b::Binding) = invokelatest(getglobal, b.mod, b.var)
