@@ -7500,6 +7500,108 @@ static int kind_violates_bound(jl_value_t *ub) JL_CANSAFEPOINT
     return jl_is_some_Type(t) && !jl_types_equal(ub, (jl_value_t*)jl_type_type);
 }
 
+// Whether an argument with the declared type `t` determines `var` up to `==`, whatever the
+// other arguments are. That takes an occurrence of `var` in invariant position or as the
+// length of a `Vararg`. Occurrences inside a `Union` or in the element type of a `Vararg`
+// don't count, since a call may match without them. A false return is always safe.
+static int determines_param_static(jl_tvar_t *var, jl_value_t *t, int covariant) JL_NOTSAFEPOINT
+{
+    if (t == (jl_value_t*)var)
+        return !covariant;
+    if (jl_is_vararg(t))
+        return jl_unwrap_vararg_num(t) == (jl_value_t*)var;
+    while (jl_is_unionall(t)) {
+        if (((jl_unionall_t*)t)->var == var) // `var` is rebound
+            return 0;
+        t = ((jl_unionall_t*)t)->body;
+    }
+    if (jl_is_typeeq(t))
+        return determines_param_static(var, jl_typeeq_T(t), 0);
+    if (!jl_is_datatype(t))
+        return 0;
+    covariant = covariant && jl_is_tuple_type(t);
+    for (size_t i = 0, n = jl_nparams(t); i < n; i++) {
+        if (determines_param_static(var, jl_tparam(t, i), covariant))
+            return 1;
+    }
+    return 0;
+}
+
+// Whether `var`, a variable of the method signature `sig`, occurs in an argument other than
+// the `j`th or in the bounds of another variable.
+static int param_occurs_elsewhere(jl_tvar_t *var, jl_value_t *sig, size_t j) JL_NOTSAFEPOINT
+{
+    for (; jl_is_unionall(sig); sig = ((jl_unionall_t*)sig)->body) {
+        jl_tvar_t *v = ((jl_unionall_t*)sig)->var;
+        if (v != var && (jl_has_typevar(v->lb, var) || jl_has_typevar(v->ub, var)))
+            return 1;
+    }
+    for (size_t i = 0, n = jl_nparams(sig); i < n; i++) {
+        if (i != j && jl_has_typevar(jl_tparam(sig, i), var))
+            return 1;
+    }
+    return 0;
+}
+
+// Fill in `env` for the intersection `ti` of a call with the method signature `sig` when
+// `ti` is not a subtype of `sig`, which happens when it can't express how the arguments
+// depend on each other. One argument can still determine a variable by itself, so compare
+// `ti` with `sig` one argument at a time, ignoring the others. Entries for variables that no
+// argument determines are set to NULL.
+static void subtype_env_by_arg(jl_value_t *ti, jl_value_t *sig, jl_value_t **env, int envsz) JL_CANSAFEPOINT
+{
+    memset(env, 0, envsz*sizeof(void*));
+    jl_value_t *usig = jl_unwrap_unionall(sig);
+    if (!jl_is_tuple_type(usig) || !jl_is_tuple_type(jl_unwrap_unionall(ti)))
+        return;
+    jl_value_t **argenv, **argsig;
+    JL_GC_PUSHARGS(argenv, envsz + 1);
+    argsig = &argenv[envsz];
+    for (size_t j = 0, n = jl_nparams(usig); j < n; j++) {
+        jl_value_t *t = jl_tparam(usig, j);
+        int queried = 0;
+        jl_unionall_t *ua = (jl_unionall_t*)sig;
+        for (int i = 0; i < envsz; i++, ua = (jl_unionall_t*)ua->body) {
+            jl_tvar_t *var = ua->var;
+            if (env[i])
+                continue;
+            // `x::T` determines `T` if nothing else constrains it and the type of the
+            // argument is known exactly (checked below)
+            int is_argtype = t == (jl_value_t*)var && var->lb == jl_bottom_type &&
+                             !param_occurs_elsewhere(var, sig, j);
+            if (!is_argtype && !determines_param_static(var, t, 1))
+                continue;
+            if (!queried) {
+                jl_svec_t *params = jl_svec_copy(((jl_datatype_t*)usig)->parameters);
+                *argsig = (jl_value_t*)params;
+                for (size_t k = 0; k < n; k++) {
+                    if (k != j)
+                        jl_svecset(params, k, jl_is_vararg(jl_tparam(usig, k)) ?
+                                              jl_tparam0(jl_anytuple_type) : (jl_value_t*)jl_any_type);
+                }
+                *argsig = jl_apply_tuple_type(params, 1);
+                *argsig = jl_rewrap_unionall_(*argsig, sig);
+                if (!jl_subtype_env(ti, *argsig, argenv, envsz))
+                    break;
+                queried = 1;
+            }
+            // skip values that are not the same for all calls after all
+            jl_value_t *val = argenv[i];
+            if (val == NULL || (is_argtype && !jl_is_concrete_type(val)) ||
+                (jl_is_svec(val) && jl_svecref(val, 1) != jl_true))
+                continue;
+            if (!is_argtype && jl_is_type(val) && val != jl_bottom_type && !jl_has_free_typevars(val)) {
+                // A call may bind `var` to another spelling of this type, for example from
+                // one of the other arguments, so the value is only certain up to `==`.
+                argenv[i] = (jl_value_t*)jl_new_typevar(var->name, val, val);
+                argenv[i] = wrap_tvar_env(argenv[i], 1);
+            }
+            env[i] = argenv[i];
+        }
+    }
+    JL_GC_POP();
+}
+
 // sets *issubty to 1 iff `a` is a subtype of `b`
 jl_value_t *jl_type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t **penv, int *issubty)
 {
@@ -7511,7 +7613,7 @@ jl_value_t *jl_type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t *
     if (jl_is_typeapp(a) || jl_is_typeapp(b))
         jl_error("internal error: TypeApp in type intersection");
     int szb = penv ? jl_subtype_env_size(b) : 0;
-    int sz = 0, i = 0;
+    int i;
     jl_value_t **env, **ans;
     JL_GC_PUSHARGS(env, szb+1);
     ans = &env[szb];
@@ -7519,7 +7621,7 @@ jl_value_t *jl_type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t *
     int lta = jl_is_concrete_type(a);
     int ltb = jl_is_concrete_type(b);
     if (jl_subtype_env(a, b, env, szb)) {
-        *ans = a; sz = szb;
+        *ans = a;
         if (issubty) *issubty = 1;
     }
     // else if (lta && ltb) { // !jl_type_equality_is_identity known in this case because obviously_disjoint returned false
@@ -7527,6 +7629,8 @@ jl_value_t *jl_type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t *
     // }
     else if (jl_subtype(b, a)) {
         *ans = b;
+        if (szb)
+            memset(env, 0, szb*sizeof(void*));
     }
     else {
         // TODO: these tests could probably be ordered better with above
@@ -7574,38 +7678,29 @@ jl_value_t *jl_type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t *
                 *ans = b;
             }
         }
-        sz = szb;
         // TODO: compute better `env` directly during intersection.
         // for now, we attempt to compute env by using subtype on the intersection result
         if (szb > 0 && !jl_types_equal(b, (jl_value_t*)jl_type_type)) {
-            if (!jl_subtype_env(*ans, b, env, szb)) {
-                sz = 0;
-            }
+            if (!jl_subtype_env(*ans, b, env, szb))
+                subtype_env_by_arg(*ans, b, env, szb);
         }
     }
-    if (sz > 0 && szb > 0) {
-        for (i = 0; i < sz; i++) {
-            if (!env[i]) {
-                sz = 0;
-                break;
-            }
-        }
-    }
-    if (sz == 0 && szb > 0) {
+    if (szb > 0) {
+        // the variables that are still unknown stand for themselves
         jl_unionall_t *ub = (jl_unionall_t*)b;
-        for (i = 0; jl_is_unionall(ub); i++) {
-            int constrained = constrains_param_static(ub->var, ub->body, 1);
-            // if the value can violate the bound, use a variable without one
-            jl_tvar_t *v = !unionall_body_occurs_inv(ub) && kind_violates_bound(ub->var->ub) ?
-                           ((jl_unionall_t*)jl_type_type)->var : ub->var;
-            env[i] = wrap_tvar_env((jl_value_t*)v, constrained);
-            ub = (jl_unionall_t*)ub->body;
+        for (i = 0; i < szb; i++, ub = (jl_unionall_t*)ub->body) {
+            if (!env[i]) {
+                int constrained = constrains_param_static(ub->var, ub->body, 1);
+                // if the value can violate the bound, use a variable without one
+                jl_tvar_t *v = !unionall_body_occurs_inv(ub) && kind_violates_bound(ub->var->ub) ?
+                               ((jl_unionall_t*)jl_type_type)->var : ub->var;
+                env[i] = wrap_tvar_env((jl_value_t*)v, constrained);
+            }
         }
-        sz = szb;
     }
     if (penv) {
-        jl_svec_t *e = jl_alloc_svec(sz);
-        for (i = 0; i < sz; i++) {
+        jl_svec_t *e = jl_alloc_svec(szb);
+        for (i = 0; i < szb; i++) {
             assert(env[i]);
             jl_svecset(e, i, env[i]);
         }

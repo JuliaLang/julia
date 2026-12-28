@@ -10108,4 +10108,21 @@ end >: TupleIsNotATuple
 @test Base.infer_return_type(call_tuple_constructor, (Array{Int},)) == Tuple{Vararg{Int}}
 @test Base.infer_return_type(call_tuple_constructor, (Union{Int,Float64},)) == Union{Tuple{Int},Tuple{Float64}}
 
+# the known type parameters of a constructor call are not lost if another one is unknown
+struct Issue50965{T,B,S}
+    b::B
+    s::S
+    Issue50965{T,B}(b::B, s::S) where {T,B,S} = new{T,B,S}(b, s)
+end
+make50965(r) = (b = r[]; Issue50965{Float64,typeof(b)}(b, 1))
+@test Base.infer_return_type(make50965, (Ref{Any},)) == Issue50965{Float64,B,Int} where {B}
+@test make50965(Ref{Any}("a")) === Issue50965{Float64,String}("a", 1)
+@eval struct Issue48325{N,B,P}
+    x::B
+    y::P
+    Issue48325{N,B,P}(x::B, y::P) where {N,B,P} = $(Expr(:new, :(Issue48325{N,B,P}), :x, :y))
+end
+@test only(Base.code_typed_by_type(Tuple{Type{Issue48325{1,Float64,Tuple{T}}} where T<:Union{Float64,Tuple{Float64}},
+                                         Float64, Tuple{Float64}}))[2] <: Issue48325{1,Float64}
+
 end # module inference
