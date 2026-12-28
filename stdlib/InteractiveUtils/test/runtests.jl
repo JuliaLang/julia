@@ -183,6 +183,38 @@ tag = "ANY"
     @test warntype_hastag(g, Tuple{Float64}, "::Float64")
 end
 
+# issue #30448
+struct ConstArrayField
+    a::Vector{Int}
+end
+const const_array = collect(1:1000)
+const const_array_field = ConstArrayField(collect(1:1000))
+@testset "code_warntype abbreviates constant arrays" begin
+    array_plus(x) = const_array .+ x
+    field_plus(x) = const_array_field.a .+ x
+    for f in (array_plus, field_plus)
+        # an explicit `io` decides with its `:limit` property
+        full = sprint(code_warntype, f, Tuple{Int})
+        @test occursin("498, 499, 500, 501, 502", full)
+        @test sprint(code_warntype, f, Tuple{Int}; context=:limit=>false) == full
+        limited = sprint(code_warntype, f, Tuple{Int}; context=:limit=>true)
+        @test occursin("::Core.Const(", limited)
+        @test occursin("9, 10  …  991, 992", limited)
+        @test !occursin("499, 500, 501", limited)
+        # the default output is always abbreviated
+        for show_warntype in (() -> code_warntype(f, Tuple{Int}),
+                              () -> code_warntype(Tuple{typeof(f), Int}),
+                              () -> @code_warntype f(1))
+            output = mktemp() do _, io
+                redirect_stdout(show_warntype, io)
+                seekstart(io)
+                read(io, String)
+            end
+            @test output == limited
+        end
+    end
+end
+
 end # module WarnType
 
 # Adds test for PR #17636

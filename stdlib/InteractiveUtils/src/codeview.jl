@@ -51,7 +51,7 @@ end
 
 function warntype_type_printer(io::IO; @nospecialize(type), used::Bool, show_type::Bool=true, _...)
     (show_type && used) || return nothing
-    str = "::$type"
+    str = sprint(print, "::", type; context=io)
     cls = Base.Compiler.IRShow.warntype_type_class(type)
     if !highlighting[:warntype]
         print(io, str)
@@ -152,6 +152,10 @@ characteristics of a particular type is an implementation detail of the compiler
 concern, so some types may be colored red even if they do not impact performance.
 Small unions of concrete types are usually not a concern, so these are highlighted in yellow.
 
+Long arrays that inference knows as constants are abbreviated when `io` is not given. With an
+explicit `io`, its `:limit` property decides (see [`IOContext`](@ref)), so that
+`code_warntype(stdout, f, types)` prints them in full.
+
 Keyword argument `debuginfo` may be one of `:source`, `:none` or `:default`, to specify the verbosity of code comments.
 Unless the user changes `Base.IRShow.default_debuginfo[]`, the value `:default` is equivalent to `:source`.
 
@@ -201,8 +205,9 @@ function code_warntype(io::IO, arginfo::ArgInfo;
 end
 code_warntype(io::IO, @nospecialize(f), @nospecialize(tt=Base.default_tt(f)); kwargs...) = code_warntype(io, ArgInfo(f, tt); kwargs...)
 code_warntype(io::IO, @nospecialize(argtypes::Union{Tuple,Type{<:Tuple}}); kwargs...) = code_warntype(io, ArgInfo(argtypes); kwargs...)
-code_warntype(f; kwargs...) = (@nospecialize; code_warntype(stdout, f; kwargs...))
-code_warntype(f, argtypes; kwargs...) = (@nospecialize; code_warntype(stdout, f, argtypes; kwargs...))
+# these are typically used interactively, so abbreviate long constants
+code_warntype(f; kwargs...) = (@nospecialize; code_warntype(IOContext(stdout, :limit => true), f; kwargs...))
+code_warntype(f, argtypes; kwargs...) = (@nospecialize; code_warntype(IOContext(stdout, :limit => true), f, argtypes; kwargs...))
 
 using Base: CodegenParams
 
