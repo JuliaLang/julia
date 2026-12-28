@@ -1229,6 +1229,30 @@ mktempdir() do dir
                 @test all(_ -> read_blob(repo, large_id) == large_content, 1:20)
             end
         end
+        @testset "tree entries" begin
+            tree_repo = joinpath(dir, "Example.TreeEntries")
+            LibGit2.with(LibGit2.init(tree_repo)) do repo
+                names = sort!(["file$i" for i in 1:300])
+                for name in names
+                    write(joinpath(tree_repo, name), name)
+                end
+                LibGit2.add!(repo, ".")
+                tree = LibGit2.GitTree(repo, LibGit2.with(LibGit2.write_tree!, LibGit2.GitIndex(repo)))
+                @test LibGit2.count(tree) == length(names)
+
+                # closing an entry does not change the tree
+                for _ in 1:2
+                    @test [LibGit2.with(LibGit2.filename, tree[i]) for i in eachindex(names)] == names
+                end
+
+                # The entries stay valid when the tree is closed. libgit2 frees the tree then,
+                # unless it is small enough for its cache.
+                entries = [tree[i] for i in eachindex(names)]
+                close(tree)
+                @test map(LibGit2.filename, entries) == names
+                @test LibGit2.content(LibGit2.GitBlob(entries[end])) == names[end]
+            end
+        end
         @testset "trees" begin
             LibGit2.with(LibGit2.GitRepo(cache_repo)) do repo
                 @test_throws LibGit2.Error.GitError LibGit2.GitTree(repo, "HEAD")

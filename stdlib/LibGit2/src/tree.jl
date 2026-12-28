@@ -140,10 +140,17 @@ function Base.getindex(tree::GitTree, i::Integer)
         throw(BoundsError(tree, i))
     end
     ensure_initialized()
-    te_ptr = ccall((:git_tree_entry_byindex, libgit2),
-                   Ptr{Cvoid},
-                   (Ptr{Cvoid}, Csize_t), tree, i-1)
-    return GitTreeEntry(tree, te_ptr, false)
+    # The entry belongs to `tree`, so it must not be freed, and is valid only until `tree` is
+    # closed. Return a copy, which can be closed like any other object.
+    te_ptr_ptr = Ref{Ptr{Cvoid}}(C_NULL)
+    GC.@preserve tree begin # preserve `tree` object until its entry is copied
+        te_ptr = ccall((:git_tree_entry_byindex, libgit2),
+                       Ptr{Cvoid},
+                       (Ptr{Cvoid}, Csize_t), tree, i-1)
+        @check ccall((:git_tree_entry_dup, libgit2), Cint,
+                     (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}), te_ptr_ptr, te_ptr)
+    end
+    return GitTreeEntry(tree, te_ptr_ptr[])
 end
 
 """
@@ -197,7 +204,7 @@ function _getindex(tree::GitTree, target::AbstractString)
     err = ccall((:git_tree_entry_bypath, libgit2), Cint, (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}, Cstring), entry, tree, target)
     err == Int(Error.ENOTFOUND) && return nothing
     err < 0 && throw(Error.GitError(err))
-    entry = GitTreeEntry(tree, entry[], true #= N.B.: Most other lookups need false here =#)
+    entry = GitTreeEntry(tree, entry[]) # N.B.: Unlike the other lookups, this one returns a copy
     return GitObject(entry)
 end
 
