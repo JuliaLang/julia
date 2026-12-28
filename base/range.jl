@@ -1294,35 +1294,112 @@ function intersect(r::StepRange{<:Integer}, s::AbstractUnitRange{<:Integer})
 end
 
 function intersect(r::StepRange, s::StepRange)
-    T = promote_type(eltype(r), eltype(s))
-    S = promote_type(typeof(step(r)), typeof(step(s)))
-    if isempty(r) || isempty(s)
-        return StepRange{T,S}(first(r), step(r), first(r)-step(r))
-    end
+    R = StepRange{promote_type(eltype(r), eltype(s)), promote_type(typeof(step(r)), typeof(step(s)))}
+    # The steps don't matter then, and may not have a common multiple (`Month` and `Day`)
+    (isempty(r) || isempty(s)) && return _empty_steprange(R, first(r), step(r))
 
     start1, step1, stop1 = first_step_last_ascending(r)
     start2, step2, stop2 = first_step_last_ascending(s)
-    a = lcm(step1, step2)
+    # If negating a step of `typemin` wrapped around, `abs` corrects that in a wider type
+    step1, step2 = map(abs, promote(step1, step2))
+    ste = step(r) < zero(step(r)) ? -lcm(step1, step2) : lcm(step1, step2)
 
-    g, x, _ = gcdx(step1, step2)
-
-    if !iszero(rem(start1 - start2, g))
-        # Unaligned, no overlap possible.
-        if  step(r) < zero(step(r))
-            return StepRange{T,S}(stop1, -a, stop1+a)
-        else
-            return StepRange{T,S}(start1, a, start1-a)
+    lo, hi = max(start1, start2), min(stop1, stop2)
+    if lo <= hi
+        g = gcd(step1, step2)
+        # The range that starts last contains `lo`
+        i, j = start1 < start2 ?
+            _common_offsets(promote(step2, step1, g, lo - start1, hi - lo)...) :
+            _common_offsets(promote(step1, step2, g, lo - start2, hi - lo)...)
+        if i <= j
+            x, y = lo + i, lo + j
+            return ste < zero(ste) ? R(y, ste, x) : R(x, ste, y)
         end
     end
+    return _empty_steprange(R, first(r), ste)
+end
 
-    z = div(start1 - start2, g)
-    b = start1 - x * z * step1
-    # Possible points of the intersection of r and s are
-    # ..., b-2a, b-a, b, b+a, b+2a, ...
-    # Determine where in the sequence to start and stop.
-    m = max(start1 + mod(b - start1, a), start2 + mod(b - start2, a))
-    n = min(stop1 - mod(stop1 - b, a), stop2 - mod(stop2 - b, a))
-    step(r) < zero(step(r)) ? StepRange{T,S}(n, -a, m) : StepRange{T,S}(m, a, n)
+# The same, but without overflow if the numbers are close to the limits of their type
+function intersect(r::StepRange{<:Integer}, s::StepRange{<:Integer})
+    R = StepRange{promote_type(eltype(r), eltype(s)), promote_type(typeof(step(r)), typeof(step(s)))}
+    step1, step2 = Integer(step(r)), Integer(step(s))
+    start1, stop1 = step1 < zero(step1) ? (last(r), first(r)) : (first(r), last(r))
+    start2, stop2 = step2 < zero(step2) ? (last(s), first(s)) : (first(s), last(s))
+    S = promote_typeof(step1, step2)
+    # The result can't be descending if the type of the step is unsigned
+    descending = step1 < zero(step1) && !(S <: Unsigned)
+
+    # The size of a step and the difference of two elements of a range always fit in an unsigned
+    # type that is as wide as the widest type, even if the elements themselves wrap around in it
+    U = promote_typeof(start1, step1, start2, step2)
+    if U <: Union{Bool,BitInteger}
+        U = unsigned(U)
+    end
+    a = step1 < zero(step1) ? -%(step1 % U) : step1 % U
+    b = step2 < zero(step2) ? -%(step2 % U) : step2 % U
+    g = gcd(a, b)
+
+    # If the least common multiple doesn't fit in the type of the step, use some other step.
+    # That is only wrong if there are two or more elements.
+    l, overflow = mul_with_overflow(a, div(b, g))
+    l = descending ? -%(l) : l
+    ste = l % S
+    fits = !overflow && ste % U == l && (ste < zero(ste)) == descending
+    if !fits
+        ste = descending ? -oneunit(S) : oneunit(S)
+    end
+
+    lo, hi = max(start1, start2), min(stop1, stop2)
+    if lo <= hi
+        i, j = start1 < start2 ?
+            _common_offsets(b, a, g, lo % U -% start1 % U, hi % U -% lo % U) :
+            _common_offsets(a, b, g, lo % U -% start2 % U, hi % U -% lo % U)
+        if i <= j
+            fits || i == j ||
+                throw(OverflowError(LazyString("step of the intersection does not fit in ", S)))
+            x, y = lo +% i % typeof(lo), lo +% j % typeof(lo)
+            return descending ? R(y, ste, x) : R(x, ste, y)
+        end
+    end
+    start = first(r) % eltype(R)
+    if S <: Unsigned
+        # `StepRange` computes the end of an empty range in this type, so it can't be negative
+        start = max(start, oneunit(start))
+    end
+    stop = (descending ? start +% oneunit(start) : start -% oneunit(start)) % eltype(R)
+    return _empty_steprange(R, start, ste, stop)
+end
+
+# Find the multiples of `a` in `0:len` that are a multiple of `b` if `d` is added to them.
+# Return the first and the last one, or if there are none, a first one that is greater.
+# `g` is `gcd(a, b)`.
+function _common_offsets(a::T, b::T, g::T, d::T, len::T) where {T}
+    iszero(rem(d, g)) || return a, zero(a)
+    # `d + i*a` is a multiple of `b` for one `i` in `0:m-1`, and then for every `m`-th one
+    m = div(b, g)
+    i = _mulmod(m - rem(div(d, g), m), invmod(div(a, g), m), m)
+    n = div(len, a)
+    i <= n || return a, zero(a)
+    return i * a, (n - rem(n - i, m)) * a
+end
+
+# `mod(x * y, m)`, also if `x * y` overflows
+function _mulmod(x::T, y::T, m::T) where {T<:Integer}
+    xy, overflow = mul_with_overflow(x, y)
+    return overflow ? oftype(m, mod(widemul(x, y), m)) : mod(xy, m)
+end
+
+function _empty_steprange(::Type{R}, start, step) where {R<:StepRange}
+    start = convert(eltype(R), start)
+    stop = step < zero(step) ? start + oneunit(step) : start - oneunit(step)
+    return _empty_steprange(R, start, step, stop)
+end
+
+# `start` and `stop` differ by one. They are swapped if `stop` wrapped around, so that the
+# range is always empty.
+function _empty_steprange(::Type{R}, start, step, stop) where {R<:StepRange}
+    lo, hi = minmax(start, stop)
+    return step < zero(step) ? R(lo, step, hi) : R(hi, step, lo)
 end
 
 function intersect(r1::AbstractRange, r2::AbstractRange)
