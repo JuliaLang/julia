@@ -1118,12 +1118,16 @@ static jl_value_t *simple_meet(jl_value_t *a, jl_value_t *b, int overesi) JL_CAN
         return b;
     if (b == (jl_value_t*)jl_any_type || a == jl_bottom_type)
         return a;
+    if (!jl_is_type(b) && !jl_is_typevar(b) && jl_is_intersecttype(a) &&
+        obviously_egal(((jl_intersecttype_t*)a)->b, b))
+        return a; // the value `b` is already in the meet
     if (overesi == 1 && (jl_is_intersecttype(a) || jl_is_intersecttype(b)))
         // one operand is already an internal `Intersect` meet node.
         // Represent the combined meet exactly by nesting.
         return jl_new_struct(jl_intersect_type, a, b);
     if (!(jl_is_type(a) || jl_is_typevar(a)) || !(jl_is_type(b) || jl_is_typevar(b)))
-        return jl_bottom_type;
+        // One is a value, like a length. If the other one has a variable, this could allow the value.
+        return overesi == 1 ? jl_new_struct(jl_intersect_type, a, b) : jl_bottom_type;
     // as in `simple_join`: a kind contains a `TypeEgal{T}` with that tag and
     // `Type{Union{}}` (`== TypeofBottom`), but not other `Type{T}`s (#33136)
     if (jl_is_kind(a) && jl_is_typeegal(b) && jl_typeof(jl_typeegal_T(b)) == a)

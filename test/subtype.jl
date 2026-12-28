@@ -4560,3 +4560,12 @@ let F = Pair{X, Vector{Union{Int, X}}} where X
         Tuple{Int, Vector{W}, Vector{T}} where {W, T<:(Pair{Z, O} where {Z, O<:Vector{Union{Z, W}}})}) ==
         Tuple{Int, Vector{Int}, Vector{F}}
 end
+# The upper bound of a value, like a length, can have a variable. Large numbers aren't cached.
+let A = Tuple{Val{1000},NTuple{1000,Int}}
+    @test A <: (Tuple{Val{N},NTuple{N,Int}} where {T,N<:T})
+    @test A <: (Tuple{Val{N},NTuple{N,Int}} where {T,N<:Union{T,Int}})
+end
+@test !(Tuple{Ref{Val{2}},Val{2}} <: (Tuple{Ref{Union{Val{S},Val{T}}},Val{S}} where {T,S<:Real}))
+let f(::Val{N}, ::Vararg{Int,N}) where {T,N<:T} = N
+    @test f(Val(1), 1) == 1
+end
