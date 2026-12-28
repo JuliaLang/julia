@@ -1961,6 +1961,18 @@ let errs = IOBuffer()
     @test occursin("disable_new_worlds", String(take!(errs)))
 end
 
+# images are linked against the system's dynamic linker, whose name depends on the platform
+@testset "Base.Linking.DYNAMIC_LINKER" begin
+    for path in ("/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux.so.2", "/lib/ld-linux-aarch64.so.1",
+                 "/lib/ld-linux-armhf.so.3", "/lib/ld-linux-riscv64-lp64d.so.1", "/lib64/ld64.so.2",
+                 "/lib/ld-musl-x86_64.so.1", "/libexec/ld-elf.so.1")
+        @test occursin(Base.Linking.DYNAMIC_LINKER, path)
+    end
+    for path in ("/lib64/libc.so.6", "/usr/lib/libld64.so.2", "/opt/ld64.so.2/libfoo.so.1")
+        @test !occursin(Base.Linking.DYNAMIC_LINKER, path)
+    end
+end
+
 # every library the runtime loads from this installation must be declared
 @testset "Base.Linking.runtime_libraries" begin
     libs = Base.Linking.runtime_libraries()

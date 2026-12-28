@@ -202,6 +202,10 @@ function _find_loaded(re::Regex)
     return p
 end
 
+# The dynamic linker of glibc, musl or FreeBSD. On powerpc64le, glibc calls it `ld64.so.2`.
+# Before glibc 2.34, `ld-linux*.so.N` is a symlink to e.g. `ld-2.31.so`.
+const DYNAMIC_LINKER = r"/ld(?:64\.so\.\d+|-(?:(?:linux|musl|elf)[^/]*\.so\.\d+|[\d.]+\.so))$"
+
 function link_image_cmd(path, out; is_sysimage::Bool = false, debug_runtime::Bool = isdebugbuild())
     PRIVATE_LIBDIR = "-L$(private_libdir())"
     LIBDIR = "-L$(libdir())"
@@ -237,8 +241,7 @@ function link_image_cmd(path, out; is_sysimage::Bool = false, debug_runtime::Boo
         # but without repeated libraries (lld auto-resolves circular library references)
         # musl has no separate libc.so: its dynamic loader is also the C library
         libc           = _find_loaded(r"/(?:libc|ld-musl-[^/]+)\.so\.\d+$")     # system libc
-        # system ld; before glibc 2.34, `ld-linux*.so.N` is a symlink to e.g. `ld-2.31.so`
-        ld_linux       = _find_loaded(r"/ld-(?:(?:linux|musl|elf)[^/]*\.so\.\d+|[\d.]+\.so)$")
+        ld_linux       = _find_loaded(DYNAMIC_LINKER)                           # system ld
         libc_nonshared = _find_static("libc_nonshared.a")
         append!(LIBS,     String["-lgcc", "--as-needed", "-lgcc_s", "-latomic", "--no-as-needed"])
         # musl has no separate libm: its math functions are part of libc
