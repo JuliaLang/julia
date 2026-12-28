@@ -1924,6 +1924,20 @@ if opt_level > 0
     end
 end
 
+# No write barrier for a permanently allocated child, also if it is one of several (#22426)
+old_barrier(b, y) = (b.x = y; nothing)
+old_barrier_boxed(b, c) = (b.x = c.x::Bool; nothing)
+old_barrier_constants(b, c) = (b.x = ifelse(c, "a", "b"); nothing)
+old_barrier_maybe_constant(b, c, y) = (b.x = ifelse(c, "a", y); nothing)
+# The concurrent GC of MMTk needs the barrier for the reference that is overwritten, whatever the child is
+if opt_level > 0 && Base.USING_STOCK_GC
+    @test !occursin("queue_root", get_llvm(old_barrier, Tuple{FreshBarrierBox, Bool}))
+    @test !occursin("queue_root", get_llvm(old_barrier, Tuple{FreshBarrierBox, Union{Bool, Nothing}}))
+    @test !occursin("queue_root", get_llvm(old_barrier_boxed, Tuple{FreshBarrierBox, FreshBarrierBox}))
+    @test !occursin("queue_root", get_llvm(old_barrier_constants, Tuple{FreshBarrierBox, Bool}))
+    @test occursin("queue_root", get_llvm(old_barrier_maybe_constant, Tuple{FreshBarrierBox, Bool, String}))
+end
+
 # Aggregate barriers identify the stored payload's references, including locked elements.
 struct FieldBarrierElement
     tag::Int

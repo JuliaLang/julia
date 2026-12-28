@@ -1445,10 +1445,12 @@ State LateLowerGCFrame::LocalScan(Function &F) {
                     SmallVector<int, 1> RefinedPtr{};
                     bool task_local = false;
                     auto origin = ASCI->getPointerOperand()->stripPointerCasts();
-                    if (auto LI = dyn_cast<LoadInst>(origin)) {
-                        if (isLoadFromConstGV(LI, task_local)) {
-                            RefinedPtr.push_back(task_local ? -1 : -2);
-                        }
+                    // This may be a choice between several constants: a `Bool` is boxed as one, and
+                    // LLVM moves casts behind a select or phi. An argument counts as task local,
+                    // but an untracked one may be any object, so trust that only for loads.
+                    if (isLoadFromConstGV(origin, task_local) &&
+                            (!task_local || isa<LoadInst>(origin))) {
+                        RefinedPtr.push_back(task_local ? -1 : -2);
                     }
                     MaybeNoteDef(S, BBS, ASCI, std::move(RefinedPtr));
                 }
