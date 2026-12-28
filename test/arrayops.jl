@@ -2033,6 +2033,26 @@ end
     @test prepend!(A, view(A, 5:-1:1)) == [5,4,3,2,1,1,2,3,4,5]
     A = Any[1,2,3]
     @test prepend!(A, view(A, 2:3)) == Any[2,3,1,2,3]
+    A = [1,2,3]
+    @test prepend!(A, view(reinterpret(UInt, A), 2:3)) == [2,3,1,2,3]
+    A = [1,2,3,4]
+    @test prepend!(A, view(A, [1 2; 3 4])) == [1,3,2,4,1,2,3,4]
+    A = [1,2,3,4]
+    @test prepend!(A, reshape(view(A, 1:4), 2, 2)) == [1,2,3,4,1,2,3,4]
+
+    # iterators that get longer as the vector grows (`check` stops an endless loop)
+    check(x, A) = length(A) < 100 ? x : error("vector grows without end")
+    A = [1,2,3]
+    @test append!(A, (check(10x, A) for x in A)) == [1,2,3,10,20,30]
+    A = [4.0,9.0]
+    @test append!(A, (-sqrt(x) for x in A)) == [4,9,-2,-3] # no `sqrt` of a new element
+    A = [1,2,3]
+    @test append!(A, (check(x, A) for x in transpose(A))) == [1,2,3,1,2,3]
+    A = OffsetVector([1,2,3], 0:2)
+    @test append!(A, (check(10x, A) for x in A)) == OffsetVector([1,2,3,10,20,30], 0:5)
+    A = [1,2,3]
+    prepend!(A, (check(10x, A) for x in A)) # the new elements are not specified
+    @test length(A) == 6 && A[4:6] == [1,2,3]
 
     # iterators with length:
     @test append!([1,2], (9,8)) == [1,2,9,8] == push!([1,2], (9,8)...)
