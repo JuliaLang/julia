@@ -2147,7 +2147,19 @@ end
 end
 @inline union_split(f, x, ::Tuple{}, args::Vararg{Any, N}) where {N} = f(x, args...)
 
+# Turn the result `h` of hashing one element into the seed for the next one.
+@inline function hash_accumulator(h, isstatic::Bool)
+    h isa UInt && return h
+    h = convert(UInt, h)
+    # A dynamic call of `hash` takes and returns a boxed `UInt`. Its result is inferred as `Any`, and
+    # so is `h` here. Don't assert its type: callers would then unbox the seed, and allocate a new
+    # box for the next such call. A static call takes its seed without a box, so it needs the assertion.
+    return isstatic ? h::UInt : h
+end
+
 function hash_shaped(A, h0::UInt, eltype_hint=())
+    # whether the calls of `hash` are static (with an `eltype_hint`, most of them)
+    isstatic = eltype_hint !== () || isconcretetype(eltype(A))
     h::UInt = h0
     # Axes are themselves AbstractArrays, so hashing them directly would stack overflow
     # Instead hash the tuple of firsts and lasts along each dimension
@@ -2157,26 +2169,27 @@ function hash_shaped(A, h0::UInt, eltype_hint=())
 
     if len < 8
         # for the shortest arrays we chain directly
+        p = h
         for elt in A
-            h = union_split(hash, elt, eltype_hint, h)
+            p = hash_accumulator(union_split(hash, elt, eltype_hint, p), isstatic)
         end
-        return h
+        return p::UInt
     elseif len < 32768
         # separate accumulator streams, unrolled
-        @nexprs 8 i -> p_i::UInt = h
+        @nexprs 8 i -> p_i = h
         off = firstindex(A) - 1
         n  = 1
         limit = len - 7
         while n <= limit
-            @nexprs 8 i -> p_i = union_split(hash, A[off + n + i - 1], eltype_hint, p_i)
+            @nexprs 8 i -> p_i = hash_accumulator(union_split(hash, A[off + n + i - 1], eltype_hint, p_i), isstatic)
             n += 8
         end
         while n <= len
-            p_1 = union_split(hash, A[off + n], eltype_hint, p_1)
+            p_1 = hash_accumulator(union_split(hash, A[off + n], eltype_hint, p_1), isstatic)
             n += 1
         end
         # fold all streams back together
-        @nexprs 8 i -> h = hash_mix_linear(p_i, h)
+        @nexprs 8 i -> h = hash_mix_linear(p_i::UInt, h)
         return hash_uint(h)
     else
         return _hash_fib(A, h)

@@ -482,6 +482,22 @@ Base.decompose(x::DecomposedReal) = (x.num, x.pow, x.den)
     @test hash(BigFloat(typemin(Int64))) == hash(typemin(Int64))
 end
 
+@testset "allocations for arrays with abstract element types" begin
+    f(v) = hash(v, UInt(0))
+    # each dynamic call of `hash` allocates its result, but should not allocate its second argument
+    for v in (Any[string(i) for i in 1:1000],
+              Real[isodd(i) ? i : Float64(i) for i in 1:1000],
+              Any[i for i in 1:40, j in 1:25],
+              Any[1, "a", 2.0, 'b', 3, "c", 4.0])
+        f(v)
+        @test (@allocations f(v)) < 1.5 * length(v)
+    end
+    # these calls are static, but their results are not inferred: don't allocate the second argument
+    v = [Some{Any}(i) for i in 1:8]
+    f(v)
+    @test (@allocations f(v)) < 2.5 * length(v)
+end
+
 @testset "type hashes of package images do not depend on the build" begin
     mktempdir() do dir
         write(joinpath(dir, "TypeNameHashProbe.jl"), "module TypeNameHashProbe\nstruct T end\nend\n")
