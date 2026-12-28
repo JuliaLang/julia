@@ -2719,6 +2719,19 @@ end
     @test showstr(Dict(true=>false)) == "Dict{Bool, Bool}(1 => 0)"
     @test showstr(Dict((1 => 2) => (3 => 4))) == "Dict((1 => 2) => (3 => 4))"
 
+    # issue #54126, the summary of `pairs(::NamedTuple)` does not show the value type
+    let kw = pairs((a = true, b = false))
+        str = "pairs(::NamedTuple) with 2 entries:\n  :a => true\n  :b => false"
+        @test replstr(kw) == str
+        @test sprint(show, MIME("text/plain"), kw) == str
+    end
+    @test replstr(pairs((; x = Float32[1, 2]))) ==
+        "pairs(::NamedTuple) with 1 entry:\n  :x => Float32[1.0, 2.0]"
+    # these summaries do show it
+    @test replstr(pairs((true, false))) ==
+        "pairs(::Tuple{Bool, Bool}) with 2 entries:\n  1 => 1\n  2 => 0"
+    @test replstr(Dict(:a => true)) == "Dict{Symbol, Bool} with 1 entry:\n  :a => 1"
+
     # issue #27979 (displaying arrays of pairs containing arrays as first member)
     @test replstr([[1.0]=>1.0]) == "1-element Vector{Pair{Vector{Float64}, Float64}}:\n [1.0] => 1.0"
 
