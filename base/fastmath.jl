@@ -196,7 +196,8 @@ ge_fast(x, y) = le_fast(y, x)
 isinf_fast(x) = false
 isfinite_fast(x) = true
 isnan_fast(x) = false
-issubnormal_fast(x) = false
+# unlike for NaN and Inf, there is no fast-math flag for subnormal numbers
+issubnormal_fast(x) = issubnormal(x)
 
 # complex numbers
 
