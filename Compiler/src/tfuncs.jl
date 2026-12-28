@@ -457,6 +457,8 @@ end
                 end
             elseif idx ≤ 0 || (!isvatuple(a1) && idx > fieldcount(a1))
                 return Const(false)
+            elseif !isvatuple(a1) && isbitstype(fieldtype(a1, idx))
+                return Const(true) # a field of bits type is always defined
             elseif isa(arg1, Const)
                 if !ismutabletype(a1) || isconst(a1, idx)
                     return Const(isdefined(arg1.val, idx))
@@ -467,11 +469,6 @@ end
                     if aundefᵢ isa Bool
                         return Const(!aundefᵢ)
                     end
-                end
-            elseif !isvatuple(a1)
-                fieldT = fieldtype(a1, idx)
-                if isa(fieldT, DataType) && isbitstype(fieldT)
-                    return Const(true)
                 end
             end
         # datatype_fieldcount is what `fieldcount` uses internally

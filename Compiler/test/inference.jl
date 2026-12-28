@@ -2001,6 +2001,9 @@ let isdefined_tfunc(@nospecialize xs...) =
     @test isdefined_tfunc(ComplexF32, Const(0)) === Const(false)
     @test isdefined_tfunc(SometimesDefined, Const(:x)) == Bool
     @test isdefined_tfunc(SometimesDefined, Const(:y)) === Const(false)
+    # a field of bits type is always defined, also if more is known about the object
+    @test isdefined_tfunc(Const(Ref(1)), Const(:x)) === Const(true)
+    @test isdefined_tfunc(PartialStruct(Compiler.fallback_lattice, Base.RefValue{Int}, Any[Int]), Const(:x)) === Const(true)
     @test isdefined_tfunc(Core.SimpleVector, Const(1)) === Const(false)
     @test Const(false) ⊑ isdefined_tfunc(Const(:x), Symbol)
     @test Const(false) ⊑ isdefined_tfunc(Const(:x), Const(:y))
