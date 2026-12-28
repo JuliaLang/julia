@@ -203,7 +203,9 @@ endif # JULIACODEGEN == LLVM
 # Use subst to work around llvm-configure bug in Yggdrasil build: https://github.com/llvm/llvm-project/pull/139945
 CG_LLVMLINK := $(subst /workspace/destdir/lib/libzstd.dll.a,-lzstd,$(CG_LLVMLINK))
 RT_LLVM_LINK_ARGS := $(subst /workspace/destdir/lib/libzstd.dll.a,-lzstd,$(shell $(LLVM_CONFIG_HOST) --libs $(RT_LLVM_LIBS) --system-libs --link-static))
-RT_LLVMLINK += $(LLVM_LDFLAGS) $(RT_LLVM_LINK_ARGS)
+# RT_LIBS names -lzstd itself, since the runtime needs it even if LLVM was built without it.
+# Don't repeat it here: the linker on macOS warns about duplicate libraries.
+RT_LLVMLINK += $(LLVM_LDFLAGS) $(filter-out -lzstd,$(RT_LLVM_LINK_ARGS))
 ifeq ($(OS), WINNT)
 RT_LLVMLINK += -luuid -lole32
 endif
