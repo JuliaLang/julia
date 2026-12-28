@@ -2031,6 +2031,8 @@ for (f, writable, unix_fd) in
     @eval const ($f) = RedirectStdStream($unix_fd, $writable)
 end
 function _redirect_io_libc(stream, unix_fd::Int)
+    # C may still hold output that was printed for the old destination
+    unix_fd == 0 || Libc.flush_cstdio()
     posix_fd = _fd(stream)
     @static if Sys.iswindows()
         if 0 <= unix_fd <= 2

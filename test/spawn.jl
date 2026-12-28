@@ -457,6 +457,47 @@ end
     @test ret == "hello from stdin"
 end
 
+# issue #8765
+@testset "redirecting the output of C" begin
+    # What C has buffered goes to where stdout pointed when it was printed
+    cprint(s) = foreach(c -> @ccall(putchar(c::Cint)::Cint), codeunits(s))
+    mktempdir() do dir
+        outer = joinpath(dir, "outer.txt")
+        inner = joinpath(dir, "inner.txt")
+        redirect_stdio(stdout=outer) do
+            cprint("before, ")
+            redirect_stdio(() -> cprint("inside"), stdout=inner)
+            cprint("after")
+        end
+        @test read(outer, String) == "before, after"
+        @test read(inner, String) == "inside"
+    end
+
+    # C still line-buffers a terminal if its first output was redirected.
+    # `_exit` does not flush, so a line that is still buffered would be lost.
+    if !Sys.iswindows()
+        isdefined(Main, :FakePTYs) || @eval Main include("testhelpers/FakePTYs.jl")
+        script = """
+            redirect_stdout(() -> @ccall(puts("inside"::Cstring)::Cint), devnull)
+            @ccall puts("after"::Cstring)::Cint
+            @ccall _exit(0::Cint)::Cvoid
+            """
+        Main.FakePTYs.with_fake_pty() do pts, ptm
+            p = run(`$(Base.julia_cmd()) --startup-file=no -e $script`, devnull, pts, stderr; wait=false)
+            Base.close_stdio(pts)
+            output = UInt8[]
+            try
+                while !eof(ptm)
+                    append!(output, readavailable(ptm))
+                end
+            catch # EIO once the child has closed its end of the pty
+            end
+            @test success(p)
+            @test chomp(String(output)) == "after"
+        end
+    end
+end
+
 # issue #36136
 @testset "redirect to devnull" begin
     @test redirect_stdout(devnull) do; println("Hello") end === nothing
