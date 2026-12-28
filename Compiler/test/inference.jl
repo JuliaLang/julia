@@ -8652,6 +8652,11 @@ end === Union{ErrorException, TypeError, UndefVarError}
     isdefinedglobal(m, s, b)
 end === Union{TypeError, UndefVarError}
 
+# arguments that are a field of another argument, or the elements of a vector
+@test Base.infer_exception_type(o -> getglobal(Core, :Int, o.value), (Some{Symbol},)) === ConcurrencyViolationError
+@test Base.infer_return_type(v -> isdefined(Core, :Int, v...), (Vector{Symbol},)) === Bool
+@test Base.infer_return_type(n -> Core.memorynew(Memory{Int}, n.value), (Some{Int},)) === Memory{Int}
+
 # Issue #58257 - Hang in inference during BindingPartition resolution
 module A58257
     module B58257

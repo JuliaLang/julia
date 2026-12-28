@@ -2473,7 +2473,7 @@ end
     memt = tmeet(𝕃, instanceof_tfunc(memtype, true)[1], GenericMemory)
     memt == Union{} && return memt
     # PartialStruct so that loads of Const `length` get inferred
-    return PartialStruct(𝕃, memt, Union{Nothing,Bool}[false,false], Any[memlen, Ptr{Nothing}])
+    return PartialStruct(𝕃, memt, Union{Nothing,Bool}[false,false], Any[widenslotwrapper(memlen), Ptr{Nothing}])
 end
 add_tfunc(Core.memorynew, 2, 2, memorynew_tfunc, 10)
 
@@ -4010,6 +4010,7 @@ end
 
 function global_order_exct(@nospecialize(o), loading::Bool, storing::Bool)
     if !(o isa Const)
+        o = widenconst(o)
         if o === Symbol
             return ConcurrencyViolationError
         elseif !hasintersect(o, Symbol)
