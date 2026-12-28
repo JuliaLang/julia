@@ -1,9 +1,5 @@
 # flisp: dot-operators
-function is_dotted_operator(s::AbstractString)
-    return length(s) >= 2 &&
-        s[1] === '.' && s[2] !== '.' &&
-        Base.isoperator(s[2:end])
-end
+is_dotted_operator(s::AbstractString) = JuliaSyntax.operator_info(s).dotted
 
 # Messy: expr uses a different head for every op `(a op= b)` and `(a .op= b)`.
 # RawGreenNode uses op= and .op= with an extra argument specifying `op`.  The
