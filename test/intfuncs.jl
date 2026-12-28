@@ -420,6 +420,9 @@ end
     @test prevpow(Int64(10), Int64(1234567890123456789)) === Int64(1000000000000000000)
     @test prevpow(10, 101.0) === 100
     @test prevpow(10.0, 101) === 100.0
+    # the logarithm is rounded up to the exponent of a power that overflows
+    @test prevpow(Int64(8), typemax(Int64)) === Int64(8)^20
+    @test prevpow(UInt64(4), typemax(UInt64)) === UInt64(4)^31
     @test_throws DomainError prevpow(0, 3)
     @test_throws DomainError prevpow(3, 0)
 
