@@ -4435,6 +4435,25 @@ end
 # a length difference where only the shorter tuple has a known length
 @test typeintersect(Tuple{Tuple{Tuple{Int,Vararg{Int}}}, Vararg{Tuple{NTuple{N,Int}, Vararg{Int,N}}}} where N, Tuple{Vararg{T}} where T) ==
     Tuple{Tuple{Tuple{Int,Vararg{Int}}}}
+# The length of an empty `Vararg` can't have two values, but two lengths can be equal
+@test typeintersect(Tuple{NTuple{N,Int}, Vararg{Tuple{Int,Int,Vararg{String,N}}}} where N, Tuple{T,Vararg{T}} where T) == Tuple{NTuple{N,Int}} where N
+@test typeintersect(Tuple{Ref{NTuple{N,Int}}, NTuple{N,String}} where N, Tuple{Ref{NTuple{N,Int}}, NTuple{N,Int}} where N) == Tuple{Ref{Tuple{}}, Tuple{}}
+# `L` is equal to `M` and known when the intersection is repeated
+@test typeintersect(Tuple{NTuple{M,Int}, Vararg{NTuple{N,String},N}} where {N,M}, NTuple{L,NTuple{L,Int}} where L) == Tuple{Tuple{Int}}
+
+# This would take hours if the elements of nested `Vararg`s were intersected twice at each level
+let Ns = [TypeVar(:N) for _ in 1:12], T = foldl((T, N) -> NTuple{N,T}, Ns; init = Int), S(ps...) = foldr(UnionAll, Ns; init = Tuple{Ref{T}, ps...})
+    @test typeintersect(S(Int, Any), S(Any, Int)) == S(Int, Int)
+end
+# but the elements of an inner one can be of different members of a union, or it can be empty
+@test Tuple{Val{1}, Tuple{String,Missing}} <: typeintersect(Tuple{Val{N}, Vararg{Tuple{Vararg{Union{Missing,S}}}}} where {S,N},
+                                                            Tuple{Any, Vararg{Tuple{Vararg{Union{Missing,String}}}}})
+@test typeintersect(Ref{NTuple{M,NTuple{M,Tuple{Vararg{Vector{S}}}}}} where {M,S}, Ref{NTuple{M,Tuple{Any,Vararg{NTuple{M,Vector{T}},N}}}} where {M,N,T}) === Ref{Tuple{}}
+
+# If the elements of `Vararg`s in a parameter can't be equal, there are none. But `<:` can miss that they can be equal.
+@test typeintersect(Ref{NTuple{N,Int}} where N, Ref{NTuple{N,Real}} where N) === Ref{Tuple{}}
+@test Tuple{Val{0}, Ref{Tuple{Ref{Tuple{}}}}} <: typeintersect(Tuple{Val{N}, Ref{NTuple{M,Ref{NTuple{N,X}} where X}}} where {N,M},
+                                                               Tuple{Val{0}, Ref{NTuple{L,Ref{Z}}}} where {L,Z})
 
 # issue #65566: each variable of a `Union` member used to be intersected twice, nested
 struct Cache65566{P, M} end
