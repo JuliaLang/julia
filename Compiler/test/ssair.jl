@@ -152,6 +152,43 @@ end
 @test f32579(0, true) === true
 @test f32579(0, false) === false
 
+# Test that DCE keeps the `unreachable` that marks the end of a dead block, whatever the statement was
+# that it replaced
+ends_in_terminator(ir::Compiler.IRCode) = all(ir.cfg.blocks) do bb
+    !isempty(bb.succs) || isa(ir[SSAValue(last(bb.stmts))][:stmt], ReturnNode)
+end
+let code = Any[
+        # Block 1
+        GotoNode(3),
+        # Block 2 (falls through, and is compacted before the branch to it is folded)
+        Expr(:call, tuple),
+        # Block 3
+        GotoIfNot(true, 2),
+        # Block 4
+        ReturnNode(1),
+    ]
+    # Block 3 dominates block 2, so the input is not in dominance order
+    ir = make_ircode(code; verify=false)
+    ir[SSAValue(2)][:flag] = Compiler.IR_FLAGS_REMOVABLE
+    ir = Compiler.compact!(ir, true)
+    @test ends_in_terminator(ir)
+end
+# Here constant propagation finds that the division throws. The control flow graph of a cached
+# function is computed from its statements again. Without the `unreachable`, the branch that throws
+# would lead to the multiplication, where `3x` is not defined
+throws_in_branch(c, k, x) = 2 * (c > 0 ? 3x : div(1, k) + x)
+calls_throws_in_branch(c, x) = throws_in_branch(c, 0, x)
+let ir = only(Base.code_ircode((c, x) -> calls_throws_in_branch(c, x) + 1, (Int, Int)))[1]
+    @test Compiler.verify_ir(ir) === nothing
+end
+
+# The same if the statement that throws is the last one of a block that falls through
+throws_at_block_end(c, k, x) = 2 * (c > 0 ? 3x : div(1, k))
+calls_throws_at_block_end(c, x) = throws_at_block_end(c, 0, x)
+let ir = only(Base.code_ircode(calls_throws_at_block_end, (Int, Int)))[1]
+    @test ends_in_terminator(ir)
+end
+
 # Test for bug caused by renaming blocks improperly, related to PR #32145
 let code = Any[
         # block 1
