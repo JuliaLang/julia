@@ -946,10 +946,24 @@ _drop_zerodim(I::Tuple{CartesianIndex{0}, Vararg}) = (@inline; _drop_zerodim(tai
     _, indstail = IteratorsMD.split(inds, Val(N))
     (map(Fix1(to_index, A), I[1].I)..., to_indices(A, indstail, tail(I))...)
 end
-# For arrays of CartesianIndex, we just skip the appropriate number of inds
-@inline function to_indices(A, inds, I::Tuple{AbstractArray{CartesianIndex{N}}, Vararg}) where N
-    _, indstail = IteratorsMD.split(inds, Val(N))
-    (to_index(A, I[1]), to_indices(A, indstail, tail(I))...)
+# For arrays of CartesianIndex, we just skip the appropriate number of inds. The element type
+# may also be one that only includes them, as in `CartesianIndex[...]` or `Any[...]`
+@inline function to_indices(A, inds, I::Tuple{AbstractArray{T}, Vararg}) where {N, T>:CartesianIndex{N}}
+    I1 = _narrow_cartesian(I[1])
+    (to_index(A, I1), to_indices(A, _skip_inds(inds, I1), tail(I))...)
+end
+_skip_inds(inds, ::AbstractArray{CartesianIndex{N}}) where {N} = (@inline; IteratorsMD.split(inds, Val(N))[2])
+_skip_inds(inds, ::AbstractArray) = (@inline; safe_tail(inds))
+# Bounds checking and the indexing itself find N in the element type, so an array that does
+# hold CartesianIndex{N}s has to be converted to that element type
+_narrow_cartesian(I::AbstractArray{CartesianIndex{N}}) where {N} = I
+function _narrow_cartesian(I::AbstractArray)
+    any(i -> i isa CartesianIndex, I) || return I
+    i1 = first(I)
+    i1 isa CartesianIndex && all(i -> i isa typeof(i1), I) ||
+        throw(ArgumentError(LazyString("invalid index: ", limitrepr(I), " of type ", typeof(I),
+            "; an array with a `CartesianIndex` must hold only `CartesianIndex`es of the same dimensionality")))
+    return convert(AbstractArray{CartesianIndex{length(i1)}}, I)
 end
 # And boolean arrays behave similarly; they also skip their number of dimensions
 @inline function to_indices(A, inds, I::Tuple{AbstractArray{Bool, N}, Vararg}) where N

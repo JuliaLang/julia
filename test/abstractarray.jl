@@ -2078,6 +2078,42 @@ end
     @test (@inferred to_indices([], (1, CIdx(1, 1), 1, CIdx(1, 1), 1, CIdx(1, 1), 1))) == ntuple(Returns(1), 10)
 end
 
+@testset "arrays of CartesianIndex with an abstract element type (issue #48655)" begin
+    CIdx = CartesianIndex
+    A = reshape(collect(1:24), 2, 3, 4)
+    is1 = [CIdx(2), CIdx(1)]
+    is2 = [CIdx(2, 3) CIdx(1, 2); CIdx(1, 1) CIdx(2, 3)]
+    is3 = [CIdx(2, 3, 4), CIdx(1, 2, 3)]
+    for (T, B) in ((CIdx, A), (Any, PermutedDimsArray(permutedims(A, (3, 2, 1)), (3, 2, 1))),
+                   (Union{Nothing,CIdx{0},CIdx{1},CIdx{2},CIdx{3}}, isodd.(A)))
+        for I in ((is3,), (is2, 4), (is2, :), (is1, is2), (2, is2), (is1, 2, is1), ([CIdx()], is2, 2:3))
+            J = map(i -> i isa Array ? Array{T}(i) : i, I)
+            @test B[J...] == B[I...]
+            @test view(B, J...) == view(B, I...)
+            X = reverse(B[I...])
+            @test setindex!(deepcopy(B), X, J...) == setindex!(deepcopy(B), X, I...)
+        end
+        @test_throws BoundsError B[T[CIdx(3, 1)], 1]
+        @test_throws BoundsError B[T[CIdx(1, 1)], 5]
+        @test isempty(B[T[]])
+        @test size(B[T[], 1:2, :]) == (0, 2, 4)
+    end
+    @test A[Union{Int,CIdx{2}}[CIdx(2, 3)], 4] == [24]
+    # the axes of the index array are kept
+    @test axes(A[OffsetArray(Any[is3...], -1)]) == axes(A[OffsetArray(is3, -1)])
+    # integers in such arrays index a single dimension
+    @test A[Any[24, 0x01]] == [24, 1]
+    @test A[Any[2, 1], Any[3], 4] == [24; 23;;]
+    @test (@inferred A[Any[2, 1], 1:2, :]) == A[2:-1:1, 1:2, :]
+    @test Base.infer_return_type(setindex!, (Matrix{Int}, Vector{Int}, Vector)) == Matrix{Int}
+    # but there is no way to combine indices that span different numbers of dimensions
+    for I in (Any[1, CIdx(1)], Any[CIdx(1), 1], CIdx[CIdx(1), CIdx(1, 1)], Union{Nothing,CIdx{1}}[CIdx(1), nothing])
+        @test_throws "only `CartesianIndex`es of the same dimensionality" A[I]
+        @test_throws "only `CartesianIndex`es of the same dimensionality" A[I, 1, 1] = [1, 2]
+        @test_throws "only `CartesianIndex`es of the same dimensionality" view(A, I, 1, 1)
+    end
+end
+
 @testset "type-based offset axes check" begin
     a = randn(ComplexF64, 10)
     b = randn(ComplexF64, 4, 4, 4, 4)
