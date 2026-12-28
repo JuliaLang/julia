@@ -4349,6 +4349,41 @@ let x = 1 => 2
     @test_throws "function Base.=> must be explicitly imported to be extended" @eval a => b = 2
 end
 
+# The hints in the warning about an extended constructor name the type in a way that works
+module ConstructorHints
+module Outer
+module var"Inner module"
+export ⊕, var"a b", T
+struct ⊕ end
+struct var"a b" end
+struct T end
+end
+end
+module Implicit
+using ..Outer.var"Inner module"
+end
+module Explicit
+using ..Outer.var"Inner module": ⊕, var"a b", T
+end
+end
+let inner = "var\"Inner module\"", path = join((fullname(ConstructorHints.Outer)..., inner), '.')
+    for (mod, qualifier) in ((ConstructorHints.Implicit, inner), (ConstructorHints.Explicit, path)),
+            name in ("var\"⊕\"", "var\"a b\"", "T")
+        sym = Meta.parse(name)
+        V = Val{nameof(mod)}
+        @test_warn(["refers to `$path.$name`", "use `function $name end`",
+                    "qualify `$name` as `$qualifier.$name` in the method signature or explicitly `import $path: $name`"],
+                   Core.eval(mod, :($sym(::$V) = 1)))
+        @test_nowarn Core.eval(mod, Meta.parse("$qualifier.$name(::$V, x) = 2"))
+        @test_nowarn Core.eval(mod, Meta.parse("import $path: $name"))
+        @test_nowarn Core.eval(mod, :($sym(::$V, x, y) = 3))
+        T = invokelatest(getglobal, ConstructorHints.Outer.var"Inner module", sym)
+        @test invokelatest(T, V()) == 1
+        @test invokelatest(T, V(), 0) == 2
+        @test invokelatest(T, V(), 0, 0) == 3
+    end
+end
+
 # Splatting in non-final default value (Ref #50518)
 for expr in (quote
     function g1(a=(1,2)..., b...=3)

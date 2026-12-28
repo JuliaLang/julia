@@ -890,7 +890,7 @@ static size_t jl_static_show_name(JL_STREAM *out, const char *sn) JL_NOTSAFEPOIN
     return n;
 }
 
-static size_t jl_static_show_symbol(JL_STREAM *out, jl_sym_t *name) JL_NOTSAFEPOINT
+size_t jl_static_show_symbol(JL_STREAM *out, jl_sym_t *name) JL_NOTSAFEPOINT
 {
     return jl_static_show_name(out, jl_symbol_name(name));
 }
