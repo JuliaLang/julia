@@ -8,20 +8,10 @@ struct Binding
         # Normalise the binding module for module symbols so that:
         #   Binding(Base, :Base) === Binding(Main, :Base)
         m = nameof(m) === v ? parentmodule(m) : m
-        # Walk every explicit by-name import to recover the canonical `(mod, name)` pair,
-        # threading `as`-renames through chained re-exports.
-        # `partition_restriction` only walks one hop; `binding_module` walks all hops
-        # but drops the name.
-        world = Base.get_world_counter()
-        while Base.invoke_in_world(world, isdefinedglobal, m, v)
-            bpart = Base.lookup_binding_partition(world, GlobalRef(m, v))
-            Base.is_some_explicit_imported(Base.binding_kind(bpart)) || break
-            imported = Base.partition_restriction(bpart)::Core.Binding
-            next_m, next_v = imported.globalref.mod, imported.globalref.name
-            (next_m === m && next_v === v) && break
-            m, v = next_m, next_v
-        end
-        new(Base.binding_module(m, v), v)
+        # Follow imports to the binding that has the docs. This can change the name as well as
+        # the module, if the name was imported as `using A: x as y` on the way.
+        gr = Base.ultimate_binding(Base.get_world_counter(), GlobalRef(m, v)).globalref
+        new(gr.mod, gr.name)
     end
 end
 

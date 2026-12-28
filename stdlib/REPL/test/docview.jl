@@ -218,6 +218,60 @@ end
     @test !contains(docstr, "No documentation found.")
 end
 
+# As above, but the renamed name is exported, and visible because of a plain `using`.
+module RenamedExportOrigin
+    "func docstring"
+    func() = 1
+    "decoy docstring"
+    decoy() = 2
+    "constant docstring"
+    const constant = 3
+    "variable docstring"
+    global variable = 4
+    "undefined docstring"
+    global undefined
+    "Param docstring"
+    struct Param{T} end
+    "mac docstring"
+    macro mac() end
+end
+module RenamedExport
+    using ..RenamedExportOrigin: func as decoy, func as func2, constant as constant2,
+        variable as variable2, undefined as undefined2, Param as Param2, @mac as @mac2
+    export decoy, func2, constant2, variable2, undefined2, Param2, @mac2
+end
+module RenamedExportUser
+    using ..RenamedExport
+end
+module RenamedExportAgain
+    using ..RenamedExport
+    export func2
+end
+module RenamedExportTwice
+    using ..RenamedExportAgain: func2 as func3
+    export func3
+end
+module RenamedExportTwiceUser
+    using ..RenamedExportTwice
+end
+@testset "renamed exports resolve docstring" begin
+    @testset "$mod.$name" for (mod, name, origin) in (
+            (RenamedExportUser, "decoy", "func"),
+            (RenamedExportUser, "func2", "func"),
+            (RenamedExportUser, "constant2", "constant"),
+            (RenamedExportUser, "variable2", "variable"),
+            (RenamedExportUser, "undefined2", "undefined"),
+            (RenamedExport, "undefined2", "undefined"),
+            (RenamedExportUser, "Param2", "Param"),
+            (RenamedExportUser, "@mac2", "@mac"),
+            (RenamedExportTwiceUser, "func3", "func"))
+        @test Base.Docs.Binding(mod, Symbol(name)) === Base.Docs.Binding(RenamedExportOrigin, Symbol(origin))
+        @test Base.Docs.hasdoc(mod, Symbol(name))
+        docstr = string(eval(REPL.helpmode(IOBuffer(), name, mod)))
+        @test docstr == "$(lstrip(origin, '@')) docstring\n"
+    end
+end
+
 # Regression: by-name re-exports without `as`-rename must keep normalising
 # the binding through the full import chain.
 module ChainedReexportInner
