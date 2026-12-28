@@ -2273,8 +2273,9 @@ function show_generator(io, ex::Expr, indent, quote_level)
     end
 end
 
-# Show the `i = itr, j = itr` of a `for` loop or generator. Unlike in an assignment, only operators
-# that bind tighter than a comparison can be used in `itr` without parentheses.
+# Show the `i = itr, outer j = itr` of a `for` loop or generator. `outer` is syntax only there. Unlike
+# in an assignment, only operators that bind tighter than a comparison can be used in `itr` without
+# parentheses.
 function show_iteration_specs(io::IO, specs::Vector, indent::Int, quote_level::Int)
     for (i, spec) in enumerate(specs)
         i > 1 && print(io, ", ")
@@ -2282,6 +2283,11 @@ function show_iteration_specs(io::IO, specs::Vector, indent::Int, quote_level::I
     end
 end
 function show_iteration_spec(io::IO, @nospecialize(spec), indent::Int, quote_level::Int)
+    if is_expr(spec, :(=), 2) && is_expr((spec::Expr).args[1], :outer, 1)
+        var, itr = (spec::Expr).args
+        print(io, "outer ")
+        spec = Expr(:(=), (var::Expr).args[1], itr)
+    end
     if is_expr(spec, :(=), 2)
         show_list(io, (spec::Expr).args, " = ", indent, prec_comparison, quote_level, true)
     else

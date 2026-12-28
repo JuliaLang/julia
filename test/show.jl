@@ -791,6 +791,18 @@ module var"#43932#" end
 @test_repr "Int[i for i=1:10]"
 @test_repr "Int[(i, j) for (i, j) in zip(1:10,1:0)]"
 
+# `outer` in a loop or generator
+@test repr(Expr(:for, :($(Expr(:outer, :i)) = 1:3), Expr(:block, :x))) == ":(for outer i = 1:3\n      x\n  end)"
+@test repr(:([x for outer i in 1:3])) == ":([x for outer i = 1:3])"
+@weak_test_repr "for outer i in a, j in b, outer k in c; x; end"
+@weak_test_repr "for outer (i, j) in a; x; end"
+@weak_test_repr "for outer (+) in a; x; end"
+@weak_test_repr "for outer in a, outer outer in b; x; end"
+@test_repr "(x for outer i in a, outer j in b)"
+@test_repr "[x for outer i in a if c for j in b, outer k in c]"
+# it is not syntax anywhere else
+@test repr(:($(Expr(:outer, :i)) = 1:3)) == ":(\$(Expr(:outer, :i)) = 1:3)"
+
 @test_repr "[1 2 3; 4 5 6; 7 8 9]'"
 
 @weak_test_repr "baremodule X
