@@ -649,6 +649,68 @@ end
 @test Array(view(view(reshape(1:13^3, 13, 13, 13), 3:7, 6:6, :), 1:2:5, :, 1:2:5)) ==
     cat([68,70,72],[406,408,410],[744,746,748]; dims=3)
 
+# macros that use `@view` or `@views` on expressions of their caller
+module ViewMacros
+macro view_last(A, i)
+    return :(@view $(esc(A))[$(esc(i)), end])
+end
+macro view_ref(ex)
+    A, inds... = map(esc, ex.args)
+    return :(@view $A[$(inds...)])
+end
+macro views_expr(ex)
+    return :(@views $(esc(ex)))
+end
+macro views_assign(ex, x)
+    return :(@views $(esc(ex)) = $(esc(x)))
+end
+macro views_add(ex, x)
+    A, inds... = map(esc, ex.args)
+    return :(@views $A[$(inds...)] += $(esc(x)))
+end
+macro last_index()
+    return :end
+end
+module Nested
+using ..ViewMacros: @view_ref
+const w = [1, 2]
+macro view_ref2(ex)
+    return :(@view_ref $(Expr(:ref, map(esc, ex.args)...)))
+end
+macro last_w()
+    return :(w[end])
+end
+macro view_at_w(A)
+    return :(@view $(esc(A))[$(@__MODULE__).@last_w])
+end
+macro view_w(i)
+    return :(@view w[$(esc(i))])
+end
+macro plus_one(ex)
+    return :(1 + $(esc(ex)))
+end
+# the variables for `end` are in the value of a `let` that is the whole result
+macro let_view()
+    return :(let z = @view(w[end])[]; z; end)
+end
+macro let_views()
+    return :(@views let z = w[2:end]; z; end)
+end
+macro let_view_plus_one()
+    return :(let z = $(@__MODULE__).@plus_one(@view(w[min(end, 3)])[]); z; end)
+end
+macro let_view_ref()
+    return :(let z = @view_ref(w[min(end, 3)]); z; end)
+end
+macro let_view_at_w()
+    return :(let z = @view(w[$(@__MODULE__).@last_w]); z; end)
+end
+macro let_view_w()
+    return :(let z = $(@__MODULE__).@view_w($(:end)); z; end)
+end
+end
+end
+
 @testset "@view (and replace_ref_begin_end!)" begin
     @test_throws ArgumentError(
         "Invalid use of @view macro: argument must be a reference expression A[...]."
@@ -777,6 +839,47 @@ end
     let size=(x,y)-> error("should not happen"), Base=nothing
         @test X[1:end,2,2] == @views X[1:end,2,2]
     end
+    let length=nothing, (+)=nothing
+        @test X[u...,end] == @view X[u...,end]
+    end
+
+    # test escaped expressions in the result of another macro
+    v = [2,3]
+    @test (ViewMacros.@view_last X v...) == fill(X[2,3,end])
+    @test (ViewMacros.@view_ref X[v...,end]) == fill(X[2,3,4])
+    @test (ViewMacros.@view_ref X[end,v[end],begin+1:end]) == X[2,3,2:4]
+    @test (ViewMacros.@view_ref X[ViewMacros.@view_ref(Y[end-1:end]),1,end]) == X[[2,1],1,4]
+    @test (ViewMacros.Nested.@view_ref2 X[v...,end]) == fill(X[2,3,4])
+    @test (ViewMacros.Nested.@view_at_w Y) == fill(3)
+    @test Y[ViewMacros.Nested.@view_w(end)[]] == Y[2]
+    let nothing
+        @test Y[ViewMacros.Nested.@view_w(end)[]] == Y[2]
+    end
+    @test (ViewMacros.Nested.@let_view) == 2
+    @test (ViewMacros.Nested.@let_views)::SubArray == [2]
+    @test (ViewMacros.Nested.@let_view_plus_one) == 3
+    @test (ViewMacros.Nested.@let_view_ref) == fill(2)
+    @test (ViewMacros.Nested.@let_view_at_w) == fill(2)
+    @test (ViewMacros.Nested.@let_view_w) == fill(2)
+    @test (ViewMacros.@views_expr X[1:end,v[end],end])::SubArray == X[1:2,3,4]
+    @test (ViewMacros.@views_expr sum(Y[begin+1:end])) == 6
+    @test (ViewMacros.@views_expr Y[2:ViewMacros.@last_index]) == Y[2:4]
+    @test (ViewMacros.@view_ref X[v...,ViewMacros.@last_index]) == fill(X[2,3,4])
+    let x = [1,2,3,4]
+        ViewMacros.@views_expr x[2:end] .= x[1:end-1]
+        @test x == [1,1,2,3]
+        ViewMacros.@views_assign x[[begin,end]] [5,6]
+        @test x == [5,1,2,6]
+        ViewMacros.@views_add x[(end,)...] 1
+        @test x == [5,1,2,7]
+    end
+
+    # `begin` and `end` belong to the innermost indexing expression around them
+    @test Y[ViewMacros.@view_ref(v[end])[]] == Y[3]
+    @test Y[ViewMacros.@views_expr v[end]] == Y[3]
+    @test Y[ViewMacros.@views_expr identity(end)] == Y[4]
+    @test Y[@views identity(end)] == Y[4]
+    @test Y[@view(fill(end,2)[1:1])] == Y[[4]]
 end
 
 @testset "issue #18034: an isbits, IndexLinear view of an immutable Array" begin
