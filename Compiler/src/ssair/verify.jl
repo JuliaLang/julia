@@ -380,6 +380,15 @@ function verify_ir(ir::IRCode, print::Bool=true,
             is_phinode_block = false
         end
         if isa(stmt, PhiCNode)
+            for pred in ir.cfg.blocks[bb].preds
+                # The predecessor 0 of a catch block stands for exceptions
+                (pred == 0 || bb_unreachable(domtree, pred)) && continue
+                terminator = ir[SSAValue(last(ir.cfg.blocks[pred].stmts))][:stmt]
+                if !(isa(terminator, EnterNode) && terminator.catch_dest == bb)
+                    @verify_error "Block $bb has the PhiC node $idx, but block $pred leads there without an exception"
+                    raise_error()
+                end
+            end
             for i = 1:length(stmt.values)
                 val = stmt.values[i]
                 if !isa(val, SSAValue)

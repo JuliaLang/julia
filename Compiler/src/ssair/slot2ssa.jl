@@ -225,10 +225,19 @@ needs to make sure that we always visit `B` before `A`.
          In Proceedings of the 22nd ACM SIGPLAN-SIGACT symposium on Principles of programming languages (POPL '95).
          Association for Computing Machinery, New York, NY, USA, 62–73.
          DOI: <https://doi.org/10.1145/199448.199464>.
+
+The catch blocks in `phic_bbs` also define the variable, by a `PhiCNode`. If such a block is the header
+of a loop, this definition comes before the loop (see `domsort_ssa!`).
 """
-function iterated_dominance_frontier(cfg::CFG, liveness::BlockLiveness, domtree::DomTree)
+function iterated_dominance_frontier(cfg::CFG, liveness::BlockLiveness, domtree::DomTree,
+                                      phic_bbs::Union{Nothing,Vector{Int}}=nothing)
     defs = liveness.def_bbs
     heap = Tuple{Int, Int}[(defs[i], domtree.nodes[defs[i]].level) for i in 1:length(defs)]
+    if phic_bbs !== nothing
+        for bb in phic_bbs
+            bb in defs || push!(heap, (bb, domtree.nodes[bb].level))
+        end
+    end
     heap_order = By(x -> -x[2])
     heapify!(heap, heap_order)
     phiblocks = Int[]
@@ -259,6 +268,8 @@ function iterated_dominance_frontier(cfg::CFG, liveness::BlockLiveness, domtree:
                 # We don't dominate succ. We need to place a phinode,
                 # unless liveness said otherwise.
                 succ in processed && continue
+                # A `PhiCNode` comes before the loop, so it is no reason for a phinode at its start
+                succ == node && !(node in defs) && continue
                 push!(processed, succ)
                 if liveness.live_in_bbs !== nothing && !(succ in liveness.live_in_bbs)
                     continue
@@ -284,10 +295,21 @@ function iterated_dominance_frontier(cfg::CFG, liveness::BlockLiveness, domtree:
     phiblocks
 end
 
-function rename_incoming_edge(old_edge::Int, old_to::Int, result_order::Vector{Int}, bb_rename::Vector{Int})
-    old_edge == 0 && return 0
+# Whether `domsort_ssa!` has split this catch block, and put a new block in front of it
+is_split_catch(new_bb::Int, result_order::Vector{Int}) = new_bb > 1 && result_order[new_bb - 1] < 0
+
+function is_enter_edge(ir::IRCode, from::Int, to::Int)
+    terminator = ir[SSAValue(last(ir.cfg.blocks[from].stmts))][:stmt]
+    return isa(terminator, EnterNode) && terminator.catch_dest == to
+end
+
+function rename_incoming_edge(ir::IRCode, old_edge::Int, old_to::Int, result_order::Vector{Int}, bb_rename::Vector{Int})
+    new_to = bb_rename[old_to]
+    is_split = is_split_catch(new_to, result_order)
+    old_edge == 0 && return is_split ? -1 : 0
     new_edge_from = bb_rename[old_edge]
     new_edge_from < 0 && return new_edge_from
+    is_split && is_enter_edge(ir, old_edge, old_to) && return new_to - 1
     if old_edge == old_to - 1
         # Could have been a crit edge break
         if new_edge_from < length(result_order) && result_order[new_edge_from + 1] == 0
@@ -297,8 +319,9 @@ function rename_incoming_edge(old_edge::Int, old_to::Int, result_order::Vector{I
     new_edge_from
 end
 
-function rename_outgoing_edge(old_to::Int, old_from::Int, result_order::Vector{Int}, bb_rename::Vector{Int})
+function rename_outgoing_edge(ir::IRCode, old_to::Int, old_from::Int, result_order::Vector{Int}, bb_rename::Vector{Int})
     new_edge_to = bb_rename[old_to]
+    is_split_catch(new_edge_to, result_order) && is_enter_edge(ir, old_from, old_to) && return new_edge_to - 1
     if old_from == old_to - 1
         # Could have been a crit edge break
         if bb_rename[old_from] < length(result_order) && result_order[bb_rename[old_from]+1] == 0
@@ -308,13 +331,13 @@ function rename_outgoing_edge(old_to::Int, old_from::Int, result_order::Vector{I
     new_edge_to
 end
 
-function rename_phinode_edges(node::PhiNode, bb::Int, result_order::Vector{Int}, bb_rename::Vector{Int})
+function rename_phinode_edges(ir::IRCode, node::PhiNode, bb::Int, result_order::Vector{Int}, bb_rename::Vector{Int})
     new_values = Any[]
     new_edges = Int32[]
     for (idx, edge) in pairs(node.edges)
         edge = Int(edge)
         (edge == 0 || bb_rename[edge] != -1) || continue
-        new_edge_from = edge == 0 ? 0 : rename_incoming_edge(edge, bb, result_order, bb_rename)
+        new_edge_from = edge == 0 ? 0 : rename_incoming_edge(ir, edge, bb, result_order, bb_rename)
         push!(new_edges, new_edge_from)
         if isassigned(node.values, idx)
             push!(new_values, node.values[idx])
@@ -331,22 +354,32 @@ the domtree than `bb2`, it will come first in the linear order). The resulting
 `ir` has the property that a linear traversal of basic blocks will also be a
 RPO traversal and in particular, any use of an SSA value must come after
 (by linear order) its definition.
+
+If a catch block has other predecessors than its `:enter`, because it starts with a loop, it is split:
+the `:enter` then leads to a new block in front of it, which has the `PhiCNode`s.
 """
 function domsort_ssa!(ir::IRCode, domtree::DomTree)
     # Mapping from new → old BB index
-    # An "old" index of 0 means that this was a BB inserted as part of a fixup (see below)
+    # An "old" index of 0 means that this was a BB inserted as part of a fixup (see below),
+    # and a negative one that it was inserted to split the catch block after it
     result_order = Int[]
 
     # Mapping from old → new BB index
     bb_rename = fill(-1, length(ir.cfg.blocks))
 
-    # The number of GotoNodes we need to insert to preserve control-flow after sorting
+    # The number of statements we need to insert: GotoNodes to preserve control-flow after
+    # sorting, and one for each split catch block
     nfixupstmts = 0
 
     # node queued up for scheduling (-1 === nothing)
     node_to_schedule = 1
     worklist = Int[]
     while node_to_schedule !== -1
+        if node_to_schedule < 0
+            push!(result_order, node_to_schedule)
+            nfixupstmts += 1
+            node_to_schedule = -node_to_schedule
+        end
         # First assign a new BB index to `node_to_schedule`
         push!(result_order, node_to_schedule)
         bb_rename[node_to_schedule] = length(result_order)
@@ -363,6 +396,9 @@ function domsort_ssa!(ir::IRCode, domtree::DomTree)
                 # Schedule the fall through node first,
                 # so we can retain the fall through
                 node_to_schedule = node
+            elseif isa(terminator, EnterNode) && node == terminator.catch_dest &&
+                   length(ir.cfg.blocks[node].preds) > 2 # not only the `:enter` and 0
+                push!(worklist, -node)
             else
                 push!(worklist, node)
             end
@@ -390,7 +426,7 @@ function domsort_ssa!(ir::IRCode, domtree::DomTree)
     new_bbs = Vector{BasicBlock}(undef, length(result_order))
     nstmts = 0
     for i in result_order
-        if i !== 0
+        if i > 0
             nstmts += length(ir.cfg.blocks[i].stmts)
         end
     end
@@ -412,6 +448,15 @@ function domsort_ssa!(ir::IRCode, domtree::DomTree)
             new_bbs[new_bb] = BasicBlock(nidx:nidx, [new_bb - 1], [stmt.label])
             bb_start_off += 1
             continue
+        elseif bb < 0
+            nidx = bb_start_off + 1
+            node = result[nidx]
+            node[:stmt], node[:type], node[:line] = nothing, Nothing, NoLineUpdate
+            new_preds = Int[i == 0 ? 0 : bb_rename[i] for i in ir.cfg.blocks[-bb].preds
+                            if i == 0 || (bb_rename[i] != -1 && is_enter_edge(ir, i, -bb))]
+            new_bbs[new_bb] = BasicBlock(nidx:nidx, new_preds, [new_bb + 1])
+            bb_start_off += 1
+            continue
         end
         old_inst_range = ir.cfg.blocks[bb].stmts
         inst_range = (bb_start_off+1):(bb_start_off+length(old_inst_range))
@@ -422,7 +467,7 @@ function domsort_ssa!(ir::IRCode, domtree::DomTree)
             node[] = ir.stmts[idx]
             stmt = node[:stmt]
             if isa(stmt, PhiNode)
-                node[:stmt] = rename_phinode_edges(stmt, bb, result_order, bb_rename)
+                node[:stmt] = rename_phinode_edges(ir, stmt, bb, result_order, bb_rename)
             end
         end
         # Now fix up the terminator
@@ -446,7 +491,9 @@ function domsort_ssa!(ir::IRCode, domtree::DomTree)
             if isa(terminator, GotoIfNot)
                 result[inst_range[end]][:stmt] = GotoIfNot(terminator.cond, bb_rename[terminator.dest])
             elseif isa(terminator, EnterNode)
-                result[inst_range[end]][:stmt] = EnterNode(terminator, terminator.catch_dest == 0 ? 0 : bb_rename[terminator.catch_dest])
+                (; catch_dest) = terminator
+                result[inst_range[end]][:stmt] = EnterNode(terminator,
+                    catch_dest == 0 ? 0 : rename_outgoing_edge(ir, catch_dest, bb, result_order, bb_rename))
             else
                 @assert isexpr(terminator, :leave)
             end
@@ -462,8 +509,8 @@ function domsort_ssa!(ir::IRCode, domtree::DomTree)
         bb_start_off += length(inst_range)
         local new_preds, new_succs
         let bb = bb, bb_rename = bb_rename, result_order = result_order
-            new_preds = Int[bb for bb in (rename_incoming_edge(i, bb, result_order, bb_rename) for i in ir.cfg.blocks[bb].preds) if bb != -1]
-            new_succs = Int[              rename_outgoing_edge(i, bb, result_order, bb_rename) for i in ir.cfg.blocks[bb].succs]
+            new_preds = Int[bb for bb in (rename_incoming_edge(ir, i, bb, result_order, bb_rename) for i in ir.cfg.blocks[bb].preds) if bb != -1]
+            new_succs = Int[              rename_outgoing_edge(ir, i, bb, result_order, bb_rename) for i in ir.cfg.blocks[bb].succs]
         end
         new_bbs[new_bb] = BasicBlock(inst_range, new_preds, new_succs)
     end
@@ -475,13 +522,18 @@ function domsort_ssa!(ir::IRCode, domtree::DomTree)
     for i = 1:length(ir.new_nodes)
         new_info = ir.new_nodes.info[i]
         new_new_info = NewNodeInfo(inst_rename[new_info.pos].id, new_info.attach_after)
-        new_new_nodes.info[i] = new_new_info
         new_node = new_new_nodes.stmts[i]
         new_node[] = ir.new_nodes.stmts[i]
         new_node_inst = new_node[:stmt]
         if isa(new_node_inst, PhiNode)
-            new_node_inst = rename_phinode_edges(new_node_inst, block_for_inst(ir.cfg, new_info.pos), result_order, bb_rename)
+            new_node_inst = rename_phinode_edges(ir, new_node_inst, block_for_inst(ir.cfg, new_info.pos), result_order, bb_rename)
+        elseif isa(new_node_inst, PhiCNode)
+            new_bb = bb_rename[block_for_inst(ir.cfg, new_info.pos)]
+            if is_split_catch(new_bb, result_order)
+                new_new_info = NewNodeInfo(first(new_bbs[new_bb - 1].stmts), false)
+            end
         end
+        new_new_nodes.info[i] = new_new_info
         new_node[:stmt] = renumber_ssa!(new_node_inst, inst_rename, true)
     end
     ir.debuginfo.codelocs = result.line
@@ -572,6 +624,7 @@ function construct_ssa!(ci::CodeInfo, ir::IRCode, sv::OptimizationState,
     for (; leave_block) in catch_entry_blocks
         new_phic_nodes[leave_block] = NewPhiCNode2[]
     end
+    phic_bbs = isempty(catch_entry_blocks) ? nothing : Int[]
     @zone "CC: IDF" for (idx, slot) in Iterators.enumerate(defuses)
         # No uses => no need for phi nodes
         isempty(slot.uses) && continue
@@ -599,6 +652,7 @@ function construct_ssa!(ci::CodeInfo, ir::IRCode, sv::OptimizationState,
         end
 
         @zone "CC: LIVENESS" (live = compute_live_ins(cfg, slot))
+        phic_bbs === nothing || empty!(phic_bbs)
         for li in live.live_in_bbs
             push!(live_slots[li], idx)
             cidx = findfirst(x::TryCatchRegion->x.leave_block==li, catch_entry_blocks)
@@ -629,18 +683,11 @@ function construct_ssa!(ci::CodeInfo, ir::IRCode, sv::OptimizationState,
                 push!(new_phic_nodes[li], NewPhiCNode2(SlotNumber(idx),
                     NewSlotPhi{PhiCNode}(phic_ssa, node, undef_ssaval, undef_node)))
                 # Inform IDF that we now have a def in the catch block
-                if !(li in live.def_bbs)
-                    push!(live.def_bbs, li)
-                end
+                push!(phic_bbs::Vector{Int}, li)
             end
         end
-        phiblocks = iterated_dominance_frontier(cfg, live, domtree)
+        phiblocks = iterated_dominance_frontier(cfg, live, domtree, phic_bbs)
         for block in phiblocks
-            # a catch block can also be a loop header; its φᶜ then merges every incoming value
-            if haskey(new_phic_nodes, block) &&
-               any(phic::NewPhiCNode2 -> slot_id(phic.slot) == idx, new_phic_nodes[block])
-                continue
-            end
             push!(phi_slots[block], idx)
             node = PhiNode()
             bbstate = sv.bb_states[block]
@@ -693,6 +740,13 @@ function construct_ssa!(ci::CodeInfo, ir::IRCode, sv::OptimizationState,
                 break
             end
         end
+        # Record phi_C nodes if necessary, for the edge from the `:enter` (and not from a loop in the catch block)
+        if haskey(new_phic_nodes, item) && TryCatchRegion(pred, item) in catch_entry_blocks
+            for (; slot, insert) in new_phic_nodes[item]
+                (; ssaval, undef_ssaval) = insert
+                incoming_vals[slot_id(slot)] = Pair{Any, Any}(ssaval, undef_ssaval)
+            end
+        end
         # Insert phi nodes if necessary
         for (idx, slot) in Iterators.enumerate(phi_slots[item])
             (; ssaval, node, undef_ssaval, undef_node) = new_phi_nodes[item][idx]
@@ -710,32 +764,7 @@ function construct_ssa!(ci::CodeInfo, ir::IRCode, sv::OptimizationState,
 
             incoming_vals[slot] = Pair{Any, Any}(ssaval, undef_ssaval)
         end
-        # an ordinary edge into a catch block (a loop back edge) feeds its φᶜ nodes through ϒ nodes
-        if haskey(new_phic_nodes, item) && pred != 0 && TryCatchRegion(pred, item) ∉ catch_entry_blocks
-            last_stmt = last(cfg.blocks[pred].stmts)
-            attach_after = !isterminator(code[last_stmt])
-            for (; slot, insert) in new_phic_nodes[item]
-                (; node, undef_node) = insert
-                (ival, idef) = incoming_vals[slot_id(slot)]
-                ivalundef = ival === UNDEF_TOKEN
-                Υ = NewInstruction(ivalundef ? UpsilonNode() : UpsilonNode(ival),
-                                   ivalundef ? Union{} : typ_for_val(ival, ci, ir, -1, sv.slottypes))
-                push!(node.values, NewSSAValue(insert_node!(ir, last_stmt, Υ, attach_after).id - length(ir.stmts)))
-                if undef_node !== nothing
-                    Υundef = NewInstruction(UpsilonNode(idef), Bool)
-                    push!(undef_node.values,
-                          NewSSAValue(insert_node!(ir, last_stmt, Υundef, attach_after).id - length(ir.stmts)))
-                end
-            end
-        end
         (item in visited) && continue
-        # Record phi_C nodes if necessary
-        if haskey(new_phic_nodes, item)
-            for (; slot, insert) in new_phic_nodes[item]
-                (; ssaval, undef_ssaval) = insert
-                incoming_vals[slot_id(slot)] = Pair{Any, Any}(ssaval, undef_ssaval)
-            end
-        end
         # Record Pi nodes if necessary
         has_pinode = fill(false, length(sv.slottypes))
         for slot in live_slots[item]
