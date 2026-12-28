@@ -2205,6 +2205,11 @@ end
             @generated function fds_nested(x, (a, (b, c))); @legacy_quote_to_syntax quote a + b + c end; end
             fds_nested(1, (2, (3, 4)))
         """; edition) == 9
+        # Nested destructuring of a slurp.
+        @test jl_eval(test_mod, raw"""
+            @generated function fds_slurp(x, (a, (b, c)...)); @legacy_quote_to_syntax quote a + b + c end; end
+            fds_slurp(1, (2, 3, 4))
+        """; edition) == 9
         # Destructured first argument.
         @test jl_eval(test_mod, raw"""
             @generated function fds_first((a, b)); @legacy_quote_to_syntax quote a + b end; end
