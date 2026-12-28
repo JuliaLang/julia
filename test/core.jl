@@ -9756,6 +9756,25 @@ end
 @test Tuple{Vararg{Int}} === Union{Tuple{Int}, Tuple{}, Tuple{Int, Int, Vararg{Int}}}
 @test (Tuple{Vararg{T}} where T) === (Union{Tuple{T, T, Vararg{T}}, Tuple{}, Tuple{T}} where T)
 @test_broken (Tuple{Vararg{T}} where T) === Union{Tuple{T, T, Vararg{T}} where T, Tuple{}, Tuple{T} where T}
+# the length may be written as a variable (#56732)
+let A = Tuple{Int,Vararg{Int}}, A′ = Tuple{Int,Vararg{Int,N}} where N,
+    B = Tuple{Float64,Vararg{Float64}}, B′ = Tuple{Float64,Vararg{Float64,N}} where N
+    @test A == A′ && B == B′
+    @test Tuple{Vararg{Int}} === Union{Tuple{}, A′}
+    @test Tuple{Vararg{Int}} === Union{Tuple{Int}, Tuple{}, Tuple{Int,Int,Vararg{Int,N}} where N}
+    @test (Tuple{Vararg{T}} where T) === (Union{Tuple{}, Tuple{T,Vararg{T,N}} where N} where T)
+    # only one of the two can take the `Tuple{}`, which must not depend on how they are written
+    @test Union{Tuple{}, A, B} === Union{Tuple{}, A′, B} === Union{Tuple{}, A, B′} === Union{Tuple{}, A′, B′}
+    # unrelated components that are sorted between the tuples don't matter
+    @test Union{Tuple{}, Int, A} === Union{Tuple{}, Int, A′} === Union{Int, Tuple{Vararg{Int}}}
+    @test Union{Tuple{Int,Int}, Tuple{String}, Tuple{Int,Int,Int,Vararg{Int}}} ===
+        Union{Tuple{String}, Tuple{Int,Int,Vararg{Int}}}
+    # if nothing else is left, it is still possible to apply it to a length
+    @test Union{A′, Union{}}{2} === Union{A′, Tuple{Int,Int}}{2} === NTuple{3,Int}
+    # `N` is more than just the length
+    @test !(Tuple{Val{3},Val{3}} <: Union{Tuple{}, Tuple{Val{N},Vararg{Val{N},N}} where N})
+    @test Tuple{Val{1},Val{1}} <: Union{Tuple{}, Tuple{Val{N},Vararg{Val{N},N}} where N}
+end
 
 @test sizeof(Pair{Union{typeof(Union{}),Nothing}, Union{Type{Union{}},Nothing}}(Union{}, Union{})) == 2
 
