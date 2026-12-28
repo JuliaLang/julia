@@ -427,7 +427,7 @@ end
 # only for dependent images.
 let test_code =
     """
-    using Test
+    using Test, Serialization
     include("precompile_utils.jl")
 
     precompile_test_harness("deferred binding backedges") do load_path
@@ -468,6 +468,47 @@ let test_code =
             @eval using DeferredBackedgesD
             @test nbackedges(DeferredBackedgesA, :read_me) == 2
             @test (@eval DeferredBackedgesD.g()) == 1
+        end
+    end
+
+    # A binding of `Main` can change before the package that names it is loaded, which does
+    # not count as a replacement of an image binding (#66075)
+    precompile_test_harness("binding of Main defined before loading") do load_path
+        write(joinpath(load_path, "NamesMain.jl"),
+              "module NamesMain
+                 @eval f() = \\\$(GlobalRef(Main, :names_main_value))
+                 precompile(f, ())
+               end")
+        Base.compilecache(Base.PkgId("NamesMain"))
+        Core.eval(Main, :(const names_main_value = 1))
+        @eval using NamesMain
+        invokelatest() do
+            RU = Base.Compiler.ReinferUtils
+            @test RU.image_deps_unreplaced(RU.external_blob_index(NamesMain))
+            @test NamesMain.f() === 1
+            Core.eval(Main, :(const names_main_value = 2))
+            @test invokelatest(NamesMain.f) === 2
+        end
+    end
+
+    # The methods of a deserialized function belong to `Main` and not to a module of the image
+    precompile_test_harness("binding of Main used by a deserialized function") do load_path
+        file = joinpath(load_path, "function.jls")
+        @invokelatest serialize(file, Core.eval(Main, :(() -> cospi(0.0))))
+        write(joinpath(load_path, "DeserializedNamesMain.jl"),
+              "module DeserializedNamesMain
+                 using Serialization
+                 const f = deserialize(\$(repr(file)))
+                 callf() = f()
+                 precompile(callf, ())
+               end")
+        Base.compilecache(Base.PkgId("DeserializedNamesMain"))
+        @eval using DeserializedNamesMain
+        invokelatest() do
+            @test DeserializedNamesMain.f() === DeserializedNamesMain.callf() === 1.0
+            Core.eval(Main, :(cospi(x) = :from_main))
+            @test invokelatest(DeserializedNamesMain.f) === :from_main
+            @test invokelatest(DeserializedNamesMain.callf) === :from_main
         end
     end
 

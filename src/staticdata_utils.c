@@ -500,15 +500,28 @@ struct extext_collection {
     jl_array_t *records;
 };
 
+// Is the function that `m` extends new in this image? `m->module` does not tell for an
+// anonymous function that `deserialize` made: its methods keep the module that they were
+// written in, usually `Main`, and its type is in `Serialization.__deserialized_types__`.
+static int is_method_of_new_function(jl_method_t *m) JL_NOTSAFEPOINT
+{
+    if (jl_object_in_image((jl_value_t*)m))
+        return 0;
+    jl_typename_t *tn = jl_nth_argument_datatypename(m->sig, 1);
+    if (tn != NULL && tn == jl_kwcall_type->name)
+        tn = jl_nth_argument_datatypename(m->sig, 3);
+    return tn != NULL && !jl_object_in_image((jl_value_t*)tn);
+}
+
 // For every method:
-// - if the method is owned by a worklist module, add it to the list of things to be
-//   verified on reloading
+// - if the method is owned by a worklist module, or extends a function that is new in this
+//   image, add it to the list of things to be verified on reloading
 // - if the method is extext, record that it needs to be reinserted later in the method table
 static int jl_collect_methcache_from_mod(jl_typemap_entry_t *ml, void *closure) JL_CANSAFEPOINT
 {
     struct extext_collection *s = (struct extext_collection*)closure;
     jl_method_t *m = ml->func.method;
-    if (!jl_object_in_image((jl_value_t*)m->module)) {
+    if (!jl_object_in_image((jl_value_t*)m->module) || is_method_of_new_function(m)) {
         jl_array_ptr_1d_push(s->methods, (jl_value_t*)m); // extext
         jl_array_ptr_1d_push(s->records, jl_get_ext_backinterferences(m));
     }

@@ -665,6 +665,8 @@ let f_data
     end
     f = deserialize(IOBuffer(base64decode(f_data)))
     @test invokelatest(f, 10,3) == 23
+    # that it refers to `Main` is not in the old format, but has to be known if a package image contains it
+    @test Base.has_image_globalref(only(methods(f)))
 end
 
 # issue #33466, IdDict

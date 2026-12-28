@@ -1238,9 +1238,9 @@ function handle_deserialize(s::AbstractSerializer, b::Int32)
     elseif b == GLOBALREF_TAG
         return GlobalRef(deserialize(s)::Module, deserialize(s)::Symbol)
     elseif b == FULL_GLOBALREF_TAG
-        ty = deserialize(s)
-        tn = unwrap_unionall(ty).name
-        return GlobalRef(tn.module, tn.name)
+        # Refer to the type itself, not to its name in `__deserialized_types__`. A package image
+        # that contains this code does not contain a binding that was added to that module.
+        return deserialize(s)::Type
     elseif b == LONGTUPLE_TAG
         return deserialize_tuple(s, Int(_read(s.io, Int32)))
     elseif b == LONGEXPR_TAG
@@ -1628,6 +1628,9 @@ function deserialize(s::AbstractSerializer, ::Type{CodeInfo})
     end
     if format_version(s) >= 30
         ci.has_image_globalref = deserialize(s)::Bool
+    else
+        # Not known, so a method that is saved in a package image must be scanned when it is loaded
+        ci.has_image_globalref = true
     end
     if format_version(s) >= 24
         ci.nospecializeinfer = deserialize(s)::Bool
