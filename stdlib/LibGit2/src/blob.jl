@@ -20,8 +20,10 @@ is binary and not valid Unicode.
 """
 function rawcontent(blob::GitBlob)
     ensure_initialized()
-    ptr = ccall((:git_blob_rawcontent, libgit2), Ptr{UInt8}, (Ptr{Cvoid},), blob)
-    copy(unsafe_wrap(Array, ptr, (length(blob),), own = false))
+    GC.@preserve blob begin # preserve `blob` object until return of `copy`
+        ptr = ccall((:git_blob_rawcontent, libgit2), Ptr{UInt8}, (Ptr{Cvoid},), blob)
+        return copy(unsafe_wrap(Array, ptr, (length(blob),), own = false))
+    end
 end
 
 """

@@ -521,8 +521,10 @@ The fields represent:
   * `mode`: the [`stat`](@ref) mode for the item.
   * `id_abbrev`: only present in LibGit2 versions newer than or equal to `0.25.0`.
      The length of the `id` field when converted using [`string`](@ref). Usually equal to `OID_HEXSZ` ($OID_HEXSZ).
+  * `owner`: not in the C struct. The `GitDiff` that frees the memory of `path`, or `nothing`.
+    `path` is valid until `owner` is closed.
 """
-struct DiffFile
+struct DiffFile{O}
     id::GitHash
     path::Cstring
     size::Int64
@@ -531,6 +533,7 @@ struct DiffFile
     @static if LibGit2.VERSION >= v"0.25.0"
         id_abbrev::UInt16
     end
+    owner::O
 end
 
 function Base.show(io::IO, df::DiffFile)
@@ -557,13 +560,13 @@ The fields represent:
   * `old_file`: A [`DiffFile`](@ref) containing information about the file(s) before the changes.
   * `new_file`: A [`DiffFile`](@ref) containing information about the file(s) after the changes.
 """
-struct DiffDelta
+struct DiffDelta{O}
     status::Cint
     flags::UInt32
     similarity::UInt16
     nfiles::UInt16
-    old_file::DiffFile
-    new_file::DiffFile
+    old_file::DiffFile{O}
+    new_file::DiffFile{O}
 end
 
 function Base.show(io::IO, dd::DiffDelta)
@@ -741,9 +744,11 @@ end
     LibGit2.IndexEntry
 
 In-memory representation of a file entry in the index.
-Matches the [`git_index_entry`](https://libgit2.org/libgit2/#HEAD/type/git_index_entry) struct.
+Matches the [`git_index_entry`](https://libgit2.org/libgit2/#HEAD/type/git_index_entry) struct,
+followed by the field `owner`: the `GitIndex` that frees the memory of `path`, or `nothing`.
+`path` is valid until `owner` is closed or changed.
 """
-struct IndexEntry
+struct IndexEntry{O}
     ctime::IndexTime
     mtime::IndexTime
 
@@ -760,6 +765,8 @@ struct IndexEntry
     flags_extended::UInt16
 
     path::Ptr{UInt8}
+
+    owner::O
 end
 Base.show(io::IO, ie::IndexEntry) = print(io, "IndexEntry($(string(ie.id)))")
 
@@ -916,11 +923,14 @@ The fields represent:
     between the file as it exists in HEAD and in the index.
   * `index_to_workdir`: a pointer to a `DiffDelta` which encapsulates the difference(s)
     between the file as it exists in the index and in the [`workdir`](@ref).
+  * `owner`: not in the C struct. The [`GitStatus`](@ref) that frees the memory of the two `DiffDelta`s, or `nothing`.
+    They are valid until `owner` is closed.
 """
-struct StatusEntry
+struct StatusEntry{O}
     status::Cuint
-    head_to_index::Ptr{DiffDelta}
-    index_to_workdir::Ptr{DiffDelta}
+    head_to_index::Ptr{DiffDelta{Nothing}}
+    index_to_workdir::Ptr{DiffDelta{Nothing}}
+    owner::O
 end
 
 """
@@ -959,9 +969,11 @@ end
 """
     LibGit2.ConfigEntry
 
-Matches the [`git_config_entry`](https://libgit2.org/libgit2/#HEAD/type/git_config_entry) struct.
+Matches the [`git_config_entry`](https://libgit2.org/libgit2/#HEAD/type/git_config_entry) struct,
+followed by the field `owner`: the `GitConfigIter` that frees the memory of the strings, or `nothing`.
+The strings are valid until `owner` is closed or advanced to the next entry.
 """
-struct ConfigEntry
+struct ConfigEntry{O}
     name::Cstring
     value::Cstring
     @static if LibGit2.VERSION >= v"1.8.0"
@@ -977,11 +989,14 @@ struct ConfigEntry
         # In 1.8.0, the unused payload value has been removed
         payload::Ptr{Cvoid}
     end
+    owner::O
 end
-@assert Base.allocatedinline(ConfigEntry)
+@assert Base.allocatedinline(ConfigEntry{Nothing})
 
 function Base.show(io::IO, ce::ConfigEntry)
-    print(io, "ConfigEntry(\"", unsafe_string(ce.name), "\", \"", unsafe_string(ce.value), "\")")
+    GC.@preserve ce begin
+        print(io, "ConfigEntry(\"", unsafe_string(ce.name), "\", \"", unsafe_string(ce.value), "\")")
+    end
 end
 
 """
@@ -990,7 +1005,7 @@ end
 Matches the [`git_config_backend_entry`](https://libgit2.org/libgit2/#HEAD/type/git_config_backend_entry) struct.
 """
 struct ConfigBackendEntry
-    entry::ConfigEntry
+    entry::ConfigEntry{Nothing}
     free::Ptr{Cvoid}
 end
 @assert Base.allocatedinline(ConfigBackendEntry)
@@ -1021,7 +1036,7 @@ Refer to the [git config syntax documentation](https://git-scm.com/docs/git-conf
 for more details.
 """
 function split_cfg_entry(ce::ConfigEntry)
-    key = unsafe_string(ce.name)
+    key, value = GC.@preserve ce (unsafe_string(ce.name), unsafe_string(ce.value))
 
     # Determine the positions of the delimiters
     subsection_delim = something(findfirst(isequal('.'), key), 0)
@@ -1030,7 +1045,6 @@ function split_cfg_entry(ce::ConfigEntry)
     section = SubString(key, 1, subsection_delim - 1)
     subsection = SubString(key, subsection_delim + 1, name_delim - 1)
     name = SubString(key, name_delim + 1)
-    value = unsafe_string(ce.value)
 
     return (section, subsection, name, value)
 end
@@ -1041,7 +1055,7 @@ end
     AbstractGitObject
 
 `AbstractGitObject`s must obey the following interface:
-- `obj.owner`, if present, must be a `Union{Nothing,GitRepo,GitTree}`
+- `obj.owner`, if present, must be a `Union{Nothing,GitRepo,GitTree,GitConfig}`
 - `obj.ptr`, if present, must be a `Union{Ptr{Cvoid},Ptr{SignatureStruct}}`
 """
 abstract type AbstractGitObject end
@@ -1052,7 +1066,7 @@ function Base.getproperty(obj::AbstractGitObject, name::Symbol)
     # has an `AbstractGitObject` without being certain about the concrete type.
     # See detailed explanation in https://github.com/JuliaLang/julia/pull/36452.
     if name === :owner
-        return getfield(obj, :owner)::Union{Nothing,GitRepo,GitTree}
+        return getfield(obj, :owner)::Union{Nothing,GitRepo,GitTree,GitConfig}
     elseif name === :ptr
         return getfield(obj, :ptr)::Union{Ptr{Cvoid},Ptr{SignatureStruct}}
     else
@@ -1085,14 +1099,14 @@ for (typ, owntyp, sup, cname) in Tuple{Symbol,Any,Symbol,Symbol}[
     (:GitRevWalker,      :GitRepo,                :AbstractGitObject, :git_revwalk),
     (:GitReference,      :GitRepo,                :AbstractGitObject, :git_reference),
     (:GitDescribeResult, :GitRepo,                :AbstractGitObject, :git_describe_result),
-    (:GitDiff,           nothing,                 :AbstractGitObject, :git_diff),
+    (:GitDiff,           :(Union{GitRepo, Nothing}), :AbstractGitObject, :git_diff),
     (:GitDiffStats,      nothing,                 :AbstractGitObject, :git_diff_stats),
     (:GitAnnotated,      :GitRepo,                :AbstractGitObject, :git_annotated_commit),
     (:GitRebase,         :GitRepo,                :AbstractGitObject, :git_rebase),
     (:GitBlame,          :GitRepo,                :AbstractGitObject, :git_blame),
     (:GitStatus,         :GitRepo,                :AbstractGitObject, :git_status_list),
     (:GitBranchIter,     :GitRepo,                :AbstractGitObject, :git_branch_iterator),
-    (:GitConfigIter,     nothing,                 :AbstractGitObject, :git_config_iterator),
+    (:GitConfigIter,     :GitConfig,              :AbstractGitObject, :git_config_iterator),
     (:GitUnknownObject,  :GitRepo,                :GitObject,         :git_object),
     (:GitCommit,         :GitRepo,                :GitObject,         :git_commit),
     (:GitBlob,           :GitRepo,                :GitObject,         :git_blob),
@@ -1213,8 +1227,10 @@ The fields represent:
     * `summary`: a string summary.
     * `boundary`: `1` if the original commit is a "boundary" commit (for instance, if it's
        equal to an oldest commit set in `options`), `0` otherwise.
+    * `owner`: not in the C struct. The [`GitBlame`](@ref) that frees the memory of the signatures and
+       strings, or `nothing`. They are valid until `owner` is closed.
 """
-@kwdef struct BlameHunk
+@kwdef struct BlameHunk{O}
     lines_in_hunk::Csize_t                = Csize_t(0)
 
     final_commit_id::GitHash              = GitHash()
@@ -1236,8 +1252,20 @@ The fields represent:
         summary::Cstring                      = Cstring(C_NULL)
     end
     boundary::Cchar                       = Cchar(0)
+    owner::O                              = nothing
 end
-@assert Base.allocatedinline(BlameHunk)
+@assert Base.allocatedinline(BlameHunk{Nothing})
+
+# `x` was loaded from a struct that belongs to the libgit2 object `owner`, which frees the memory that the pointers in
+# `x` refer to. Return `x` with `owner` in the field of that name, so that the result keeps this memory alive.
+function with_owner(x::T, owner) where T<:Union{DiffFile{Nothing}, IndexEntry{Nothing}, StatusEntry{Nothing},
+                                                ConfigEntry{Nothing}, BlameHunk{Nothing}}
+    fields = ntuple(i -> getfield(x, i), Val(fieldcount(T) - 1))
+    return Base.typename(T).wrapper(fields..., owner)
+end
+with_owner(dd::DiffDelta{Nothing}, owner) =
+    DiffDelta(dd.status, dd.flags, dd.similarity, dd.nfiles,
+              with_owner(dd.old_file, owner), with_owner(dd.new_file, owner))
 
 """
     with(f::Function, obj)

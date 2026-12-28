@@ -35,7 +35,7 @@ function diff_tree(repo::GitRepo, tree::GitTree, pathspecs::AbstractString=""; c
                      (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{DiffOptionsStruct}),
                      diff_ptr_ptr, repo, tree, isempty(pathspecs) ? C_NULL : pathspecs)
     end
-    return GitDiff(diff_ptr_ptr[])
+    return GitDiff(repo, diff_ptr_ptr[])
 end
 
 """
@@ -54,7 +54,7 @@ function diff_tree(repo::GitRepo, oldtree::GitTree, newtree::GitTree)
     @check ccall((:git_diff_tree_to_tree, libgit2), Cint,
                   (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{DiffOptionsStruct}),
                    diff_ptr_ptr, repo, oldtree, newtree, C_NULL)
-    return GitDiff(diff_ptr_ptr[])
+    return GitDiff(repo, diff_ptr_ptr[])
 end
 
 """
@@ -124,9 +124,9 @@ function Base.getindex(diff::GitDiff, i::Integer)
     ensure_initialized()
     GC.@preserve diff begin # preserve `diff` object until return of `unsafe_load`
         delta_ptr = ccall((:git_diff_get_delta, libgit2),
-                          Ptr{DiffDelta},
+                          Ptr{DiffDelta{Nothing}},
                           (Ptr{Cvoid}, Csize_t), diff, i-1)
-        return unsafe_load(delta_ptr)
+        return with_owner(unsafe_load(delta_ptr), diff)
     end
 end
 

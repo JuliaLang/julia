@@ -207,10 +207,10 @@ function Base.getindex(idx::GitIndex, i::Integer)
     ensure_initialized()
     GC.@preserve idx begin
         ie_ptr = ccall((:git_index_get_byindex, libgit2),
-                       Ptr{IndexEntry},
+                       Ptr{IndexEntry{Nothing}},
                        (Ptr{Cvoid}, Csize_t), idx.ptr, i-1)
         ie_ptr == C_NULL && return nothing
-        elem = unsafe_load(ie_ptr)
+        elem = with_owner(unsafe_load(ie_ptr), idx)
     end
     return elem
 end
@@ -237,7 +237,7 @@ of a multi-branch "octopus" merge, stages `2`, `3`, and `4` might be used).
 """
 function stage(ie::IndexEntry)
     ensure_initialized()
-    return ccall((:git_index_entry_stage, libgit2), Cint, (Ptr{IndexEntry},), Ref(ie))
+    return ccall((:git_index_entry_stage, libgit2), Cint, (Ptr{Cvoid},), Ref(ie))
 end
 
 function Base.show(io::IO, idx::GitIndex)
