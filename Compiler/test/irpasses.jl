@@ -838,6 +838,15 @@ let code = Any[
     @test Compiler.verify_ir(ir) === nothing
 end
 
+# irinterp removes the edge for `1` from a lifted `PhiNode` that the lifted `Core.ifelse` doesn't select
+function lift_ifelse_lost_edge(cond, n)
+    a = cond ? 1 : nothing
+    b = ifelse(n > 0, a, "abc")
+    b === nothing && return 0
+    return b isa Int ? 1 : 2
+end
+@test (n -> lift_ifelse_lost_edge(false, n))(0) == 2
+
 # Issue #31546 - missing widenconst in SROA
 function f_31546(x)
     (a, b) = x == "r"  ? (false, false) :
