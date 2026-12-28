@@ -741,12 +741,50 @@ end
     tlf = Ref(false)
     str = sprint(Base.showerror, ex50803; context=(:displaysize=>(1000, 120), :stacktrace_types_limited=>tlf))
     @test tlf[]
-    @test occursin("::SubArray{…}", str)
+    @test occursin("::SubArray{UInt8, 3, Base.ReinterpretArray{…}, Tuple{…}, false}", str)
     tlf[] = false
     str = sprint(Base.showerror, ex50803; context=(:displaysize=>(1000, 10000), :stacktrace_types_limited=>tlf))
     @test !tlf[]
     str = sprint(Base.showerror, ex50803; context=(:displaysize=>(1000, 120)))
-    @test !occursin("::SubArray{…}", str)
+    @test !occursin("SubArray{UInt8, 3, Base.ReinterpretArray{…}", str)
+end
+
+struct Foo52113{A,B} end
+bar52113(::Foo52113{Tuple{Int}}) = 1
+const Real52113 = Union{Bool,Int8,Int16,Int32,Int64,UInt8,UInt16,UInt32,UInt64,Float16,Float32,Float64}
+baz52113(::Foo52113{<:Tuple{Vararg{Union{Char,Int}}}}, ::Any) = 1
+baz52113(::Foo52113, ::Tuple{Real52113,Vararg{Real52113}}) = 2
+
+@testset "MethodError with types longer than a line (#52113)" begin
+    function limited_error(columns, f, args...)
+        ex = try
+            f(args...)
+        catch e
+            e
+        end::MethodError
+        tlf = Ref(false)
+        str = sprint(Base.showerror, ex; context=(:displaysize=>(50, columns), :stacktrace_types_limited=>tlf))
+        return str, tlf[]
+    end
+    x = Foo52113{Tuple{repeat([Char, Int], 15)...},Float64}()
+    fixargs = "(::$Foo52113{<:$(Tuple{Vararg{Union{Char,Int}}})}, ::$(Tuple{Real52113,Vararg{Real52113}}))"
+    # more than 120, but less than 500 characters
+    for columns in (40, 80, 120)
+        str, limited = limited_error(columns, bar52113, x)
+        @test startswith(str, "MethodError: no method matching bar52113(::$(typeof(x)))\n")
+        @test !limited
+        str, limited = limited_error(columns, baz52113, x, (1, 2))
+        @test startswith(str, "MethodError: baz52113(::$(typeof(x)), ::$(Tuple{Int,Int})) is ambiguous.\n")
+        @test contains(split(str, "Possible fix, define\n")[2], fixargs)
+        @test !limited
+    end
+    # more than 500 characters, or 5 lines of 100, but less than 5 lines of 250
+    str, limited = limited_error(100, bar52113, x, x, x, x)
+    @test startswith(str, "MethodError: no method matching bar52113($(join(fill("::$Foo52113{Tuple{…}, Float64}", 4), ", ")))\n")
+    @test limited
+    str, limited = limited_error(250, bar52113, x, x, x, x)
+    @test startswith(str, "MethodError: no method matching bar52113($(join(fill("::$(typeof(x))", 4), ", ")))\n")
+    @test !limited
 end
 
 # Issue #20556

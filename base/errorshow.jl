@@ -311,7 +311,10 @@ function showerror(io::IO, ex::MethodError)
     # Render into a buffer so that the printer is compiled for one concrete IO type and is
     # not invalidated by packages adding `write` methods for their own IO types
     buf = IOBuffer()
-    ctx = IOContext(IOContext(buf, io), :displaysize => displaysize(io))::IOContext{IOBuffer}
+    # The types are what explains this error, so abbreviate a signature only if it is longer
+    # than 5 lines or 500 characters
+    ctx = IOContext(IOContext(buf, io), :displaysize => displaysize(io),
+                    :type_limit_size => (5, 500))::IOContext{IOBuffer}
     try
         showerror_methoderror(ctx, ex)
     finally

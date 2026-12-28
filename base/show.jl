@@ -2883,11 +2883,14 @@ function show_tuple_as_call(out::IO, name::Symbol, sig::Type;
     nothing
 end
 
+# If `:stacktrace_types_limited` is set in `out`, abbreviate the types in the signature `str` when
+# it is longer than `:type_limit_size`, which is `(lines, characters)`, whichever is more
 function type_limited_string_from_context(out::IO, str::String)
     typelimitflag = get(out, :stacktrace_types_limited, nothing)
     if typelimitflag isa RefValue{Bool}
         sz = get(out, :displaysize, Base.displaysize_(out))::Tuple{Int, Int}
-        str_lim = type_depth_limit(str, max(sz[2], 120))
+        lines, chars = get(out, :type_limit_size, (1, 120))::Tuple{Int, Int}
+        str_lim = type_depth_limit(str, max(lines * sz[2], chars))
         if sizeof(str_lim) < sizeof(str)
             typelimitflag[] = true
         end
