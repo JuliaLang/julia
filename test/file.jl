@@ -2109,6 +2109,40 @@ end
         end
     end
 end
+
+@testset "mv and cp without a source leave the destination alone" begin
+    mktempdir() do dir
+        file = joinpath(dir, "file")
+        full = joinpath(dir, "full")
+        write(file, "keep")
+        mkdir(full)
+        write(joinpath(full, "f"), "keep")
+        # the last one fails with `ENOTDIR` rather than `ENOENT`, where the OS tells them apart
+        srcs = [joinpath(dir, "none"), joinpath(full, "none"), joinpath(file, "none")]
+        for src in srcs, dst in (file, full), force in (false, true)
+            # not an `ArgumentError` about `dst`, which is not the problem
+            @test_throws Base.IOError mv(src, dst; force)
+            @test_throws Base.IOError cp(src, dst; force)
+            @test_throws Base.IOError cp(src, dst; force, follow_symlinks=true)
+        end
+        @test_throws Base._UVError("stat($(repr(srcs[1])))", Base.UV_ENOENT) cp(srcs[1], full; force=true)
+        @test isfile(file) && read(file, String) == "keep"
+        @test isdir(full) && read(joinpath(full, "f"), String) == "keep"
+
+        if !Sys.iswindows()
+            # a dangling symlink can be copied, but not what it refers to
+            dangling = joinpath(dir, "dangling")
+            symlink("nowhere", dangling)
+            for force in (false, true)
+                @test_throws Base.IOError cp(dangling, file; force, follow_symlinks=true)
+            end
+            @test isfile(file) && read(file, String) == "keep"
+            @test_throws "`force=true` is required to remove" cp(dangling, file)
+            @test cp(dangling, file; force=true) == file
+            @test readlink(file) == "nowhere"
+        end
+    end
+end
 @test mkpath("") == ""
 @test mkpath("/") == "/"
 
