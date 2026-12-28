@@ -1,8 +1,9 @@
 # JuliaLowering
 
 JuliaLowering.jl is an implementation of Julia's macro expansion and lowering
-passes.  It's intended to replace the original femtolisp implementation of macro
-expansion and lowering, but it's not active by default yet.
+passes.  Since Julia 1.14, it is used by default instead of the original
+femtolisp implementation, which can still be selected by starting Julia with the
+environment variable `JULIA_USE_FLISP_LOWERING=1`.
 
 ## Goals
 
@@ -18,54 +19,48 @@ expansion and lowering, but it's not active by default yet.
 
 ## Trying it out
 
+There is nothing to set up, since JuliaLowering is active by default.  For
+example, its error messages show which part of the input is at fault:
+
 ```julia
-# ./julia --project=./JuliaLowering
-julia> using Pkg; Pkg.instantiate(); using JuliaLowering
-
-julia> JuliaLowering.include_string(Main, """
-       macro macro_with_no_escape(x)
-           x
+julia> function f(x,(y,z)=(1,2),(a,b))
        end
-
-       global @macro_with_no_escape(g) = 1
-       @show g
-       """)
-g = 1
-1
-
-julia> JuliaLowering.include_string(Main, """
-       function f(x,(y,z)=(1,2),(a,b))
-       end
-       """)
-ERROR: LoweringError:
+ERROR: syntax: all function parameters after an optional parameter must also be optional
+@ REPL[1]:1
 function f(x,(y,z)=(1,2),(a,b))
-#                        └───┘ ── all function parameters after an optional parameter must also be optional
+#                        └───┘
 end
 
-julia> JuliaLowering.include_string(Main, """
-       function f(x,(y,z)=(1,2),(a,b)=(3,4))
+julia> function f(x,(y,z)=(1,2),(a,b)=(3,4))
            function g(@nospecialize(x:Int))
            end
        end
-       """)
-ERROR: LoweringError:
+ERROR: syntax: expected identifier or `identifier::type`
+@ REPL[2]:2
 function f(x,(y,z)=(1,2),(a,b)=(3,4))
     function g(@nospecialize(x:Int))
-#                            └───┘ ── expected identifier or `identifier::type`
+#                            └───┘
     end
 end
 ```
 
-You can also activate JuliaLowering as default in the REPL:
+To try out changes to JuliaLowering itself without rebuilding Julia, load your
+modified copy as a package:
 
+```julia
+# ./julia --project=./JuliaLowering
+julia> using Pkg; Pkg.instantiate(); using JuliaLowering
+
+julia> JuliaLowering.include_string(Main, "1 + 2")
+3
 ```
+
+This runs the given code with your copy, while everything else still uses the one
+that is built into Julia.  To use your copy for all further input, run
+
+```julia
 julia> @activate JuliaLowering
 ```
-
-Further input will be lowered with JuliaLowering, but note that all the good
-things about doing so are TODO, since parser output takes a round-trip through
-`Expr` (the current focus is finding and fixing lowering bugs where that doesn't
-matter).
 
 ## Syntax type
 
