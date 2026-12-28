@@ -324,19 +324,28 @@ end
     @test @fastmath (1 + 1 / n) ^ 4503599627370496 ≈ ℯ
 end
 
-# Test that x^2 is inlined to fmul for all float types (issue #60639)
+# Test that x^2 and x^3 are inlined to fmul for all float types (issue #60639),
+# with the fast-math flags (issue #45271)
 @testset "pow_fast inlining for literal powers" begin
-    for T in (Float16, Float32, Float64)
-        f(x) = @fastmath x^2
-        llvm = sprint(code_llvm, f, (T,))
-        # Should be inlined to fmul, not call power_by_squaring
-        @test occursin("fmul", llvm)
-        @test !occursin("power_by_squaring", llvm)
+    for T in (Float16, Float32, Float64, ComplexF32, ComplexF64)
+        f2(x) = @fastmath x^2
+        f3(x) = @fastmath x^3
+        for f in (f2, f3)
+            llvm = sprint(code_llvm, f, (T,))
+            # Should be inlined to fmul, not call power_by_squaring
+            @test occursin("fmul fast", llvm)
+            @test !occursin("power_by_squaring", llvm)
+        end
     end
 end
 
 # Test correctness of pow_fast for Float32/Float16 with various exponents (issue #60639)
 @testset "pow_fast correctness" begin
+    for T in (Float16, Float32, Float64, ComplexF32, ComplexF64)
+        x = convert(T, T <: Complex ? 1.5 - 2.5im : 2.5)
+        @test (@fastmath x^2)::T ≈ x^2
+        @test (@fastmath x^3)::T ≈ x^3
+    end
     for T in (Float16, Float32)
         x = T(2.5)
         # Exponents that fit in Int32
