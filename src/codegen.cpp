@@ -6485,6 +6485,14 @@ static jl_cgval_t emit_call_specfun_other(jl_codectx_t &ctx, bool is_opaque_clos
         argvals[idx] = ctx.pgcstack;
         idx++;
     }
+    // Passing a pointer to a stack slot keeps the slot in memory for the whole function. If the
+    // call never returns, pass a copy that is made here instead, so that SROA can still promote
+    // the slot, and only the path that throws has to write the value to memory.
+    auto copy_required = [&](const jl_cgval_t &arg) {
+        return jlretty == jl_bottom_type && !arg.isboxed && arg.V &&
+               (!arg.inline_roots.empty() || arg.ispointer()) &&
+               isa<AllocaInst>(arg.V->stripInBoundsOffsets());
+    };
     for (size_t i = 0; i < nargs; i++) {
         // n.b.: specTypes is required to be a datatype by construction for specsig
         if (is_opaque_closure && i == 0) {
@@ -6526,11 +6534,15 @@ static jl_cgval_t emit_call_specfun_other(jl_codectx_t &ctx, bool is_opaque_clos
             else if (et->isAggregateType()) {
                 auto tracked = CountTrackedPointers(et);
                 if (tracked.count && !tracked.all) {
-                    auto [val, roots, result_tbaa] = split_value(ctx, arg, Align(julia_alignment(jt)), /*copy_required*/false);
+                    auto [val, roots, result_tbaa] = split_value(ctx, arg, Align(julia_alignment(jt)), copy_required(arg));
                     Value *proots = roots.get_ptr(ctx);
                     assert(val);
                     argvals[idx] = decay_derived(ctx, val);
                     argvals[++idx] = proots;
+                }
+                else if (!tracked.count && copy_required(arg)) {
+                    Value *val = std::get<0>(split_value(ctx, arg, Align(julia_alignment(jt)), /*copy_required*/true));
+                    argvals[idx] = decay_derived(ctx, val);
                 }
                 else {
                     if (!arg.isboxed)

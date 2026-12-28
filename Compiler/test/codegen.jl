@@ -137,6 +137,37 @@ end
     end
 end
 
+# A struct that is passed by reference to a function that throws should only be stored on the
+# path that calls it.
+@testset "by-reference arguments of throwing calls" begin
+    @noinline throw_by_ref(x) = throw(ArgumentError("bad: $x"))
+    function check_bits(a::Int, b::Int)
+        x = (a, b)
+        a < b || throw_by_ref(x)
+        return x[2] - x[1]
+    end
+    function check_with_ptr(a::Int, b::Int, s::String)
+        x = (s, a, b)
+        a < b || throw_by_ref(x)
+        return x[3] - x[2]
+    end
+    first_of_view(v, i) = first(reinterpret(Int64, @view v[i:i+7]))
+    @test check_bits(1, 3) == check_with_ptr(1, 3, "s") == 2
+    @test_throws ArgumentError("bad: (3, 1)") check_bits(3, 1)
+    @test_throws ArgumentError("bad: (\"s\", 3, 1)") check_with_ptr(3, 1, "s")
+    if !is_debug_build && opt_level > 0 && Base.JLOptions().can_inline != 0
+        for (f, t) in ((check_bits, Tuple{Int, Int}),
+                       (check_with_ptr, Tuple{Int, Int, String}),
+                       (first_of_view, Tuple{Vector{UInt8}, Int}))
+            blocks = split(get_llvm(f, t), "\n\n")
+            hot = filter(!contains("unreachable"), blocks)
+            @test 0 < length(hot) < length(blocks)
+            @test !any(contains("store $Iptr %\""), hot)
+            @test !any(contains("llvm.memcpy"), hot)
+        end
+    end
+end
+
 if !is_debug_build && opt_level > 0
     # Make sure getptls call is removed at IR level with optimization on
     @test !occursin(" call ", strip_debug_calls(get_llvm(identity, Tuple{String})))
