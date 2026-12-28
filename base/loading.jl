@@ -285,6 +285,7 @@ struct LoadingCache
     identified_where::Dict{Tuple{PkgId, String}, Union{Nothing, Tuple{PkgId, String}}}
     identified::Dict{String, Union{Nothing, Tuple{PkgId, String}}}
     located::Dict{Tuple{PkgId, Union{String, Nothing}}, Union{Tuple{PkgLoadSpec, String}, Nothing}}
+    task::Task # that made it
 end
 const LOADING_CACHE = Ref{Union{LoadingCache, Nothing}}(nothing) # n.b.: all access to and through this are protected by require_lock
 # for the environment of `parent`, or for the active one if that is `nothing`
@@ -297,7 +298,8 @@ LoadingCache(parent=loading_cache()) = LoadingCache(
     Set{String}(),
     Dict{Tuple{PkgId, String}, Union{Nothing, Tuple{PkgId, String}}}(),
     Dict{String, Union{Nothing, Tuple{PkgId, String}}}(),
-    Dict{Tuple{PkgId, Union{String, Nothing}}, Union{Tuple{PkgLoadSpec, String}, Nothing}}()
+    Dict{Tuple{PkgId, Union{String, Nothing}}, Union{Tuple{PkgLoadSpec, String}, Nothing}}(),
+    current_task()
 )
 # the cache of a request to a precompile session, seen only by tasks of that session; also protected by
 # require_lock
@@ -3246,7 +3248,11 @@ function require(uuidkey::PkgId)
 end
 function __require(uuidkey::PkgId)
     @lock require_lock begin
-    set_cache = loading_cache() === nothing
+    # Keep the cache of an outer `require` of this task, which uses it after this one. But replace the
+    # cache of another task, which can end while `__require_prelocked` waits. After the wait, the cache
+    # is put back, and no task would remove it.
+    cache = LOADING_CACHE[]
+    set_cache = SESSION_LOADING_CACHE[] === nothing && (cache === nothing || cache.task !== current_task())
     set_cache && (LOADING_CACHE[] = LoadingCache())
     try
         return _require_prelocked(uuidkey)
@@ -3459,7 +3465,20 @@ function __require_prelocked(pkg::PkgId, env)
         if !generating_output(#=incremental=#false)
             # If a background precompile task is working on this package,
             # temporarily monitor it until done, then retry from cache.
-            if Precompilation.wait_for_pending_package(pkg)
+            if Precompilation.is_package_pending(pkg)
+                # Temporarily _unlock_, as the background task needs the lock to finish. It may have
+                # been started in another environment, so don't leave it the cache for this one.
+                cache = LOADING_CACHE[]
+                LOADING_CACHE[] = nothing
+                unlock(require_lock)
+                try
+                    # the monitor needs a clean line and the terminal in its normal mode
+                    undo_early_prompt()
+                    Precompilation.wait_for_pending_package(pkg)
+                finally
+                    lock(require_lock; cancel=nothing)
+                    LOADING_CACHE[] = cache
+                end
                 @goto load_from_cache
             end
             # spawn off a new incremental pre-compile task for recursive `require` calls
@@ -5043,9 +5062,26 @@ function maybe_cachefile_lock(f, pkg::PkgId, srcpath::String; stale_age=compilec
             else
                 @logmsg verbosity "Waiting for another machine (hostname: $hostname, pid: $pid) to finish precompiling $(repr(MIME"text/plain"(), pkg)). Pidfile: $pidfile"
             end
-            # wait until the lock is available, but don't actually acquire it
-            # returning nothing indicates a process waited for another
-            return @invokelatest mkpidlock_hook(Returns(nothing), pidfile; stale_age)
+            # `require` holds `require_lock` here, SparseArrays doesn't. Release it, since the other
+            # process may in turn wait for a package that this process is precompiling in the
+            # background, which needs the lock. That may be for another environment than the one
+            # that `LOADING_CACHE` describes, so remove the cache meanwhile.
+            havelock = require_lock.locked_by === current_task()
+            if havelock
+                cache = LOADING_CACHE[]
+                LOADING_CACHE[] = nothing
+                unlock(require_lock)
+            end
+            try
+                # wait until the lock is available, but don't actually acquire it
+                # returning nothing indicates a process waited for another
+                return @invokelatest mkpidlock_hook(Returns(nothing), pidfile; stale_age)
+            finally
+                if havelock
+                    lock(require_lock; cancel=nothing)
+                    LOADING_CACHE[] = cache
+                end
+            end
         end
         return cachefile
     else
