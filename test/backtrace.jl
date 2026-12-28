@@ -202,6 +202,17 @@ let bt, found = false
     @test found
 end
 
+# issue #28205: a call given to `@sync` directly is located in the caller's file
+let linenum = @__LINE__() + 1
+    f28205() = @sync backtrace()
+    g28205() = Base.Experimental.@sync backtrace()
+    for (i, f) in enumerate((f28205, g28205))
+        frame = first(stacktrace(f()))
+        @test frame.file === Symbol(@__FILE__)
+        @test frame.line == linenum + i - 1
+    end
+end
+
 # Syntax error locations appear in backtraces
 let trace = try
         eval(Expr(:error, 1))
