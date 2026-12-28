@@ -1630,6 +1630,22 @@ using Base: typed_hvncat
         @test [v v;;; fill(v, 1, 2)] == fill(v, 1, 2, 2)
     end
 
+    # arrays next to a scalar must have length 1 in all dimensions other than the concatenated one
+    for v in (1, "test")
+        for sz in ((1, 2, 0), (1, 2, 2), (1, 0, 2), (1, 2, 1, 0), (0, 2), (0, 2, 1))
+            @test_throws DimensionMismatch hvncat(2, v, fill(v, sz))
+            @test_throws DimensionMismatch hvncat(2, fill(v, sz), v)
+        end
+        @test_throws DimensionMismatch hvncat(1, v, fill(v, 2, 0))
+        @test_throws DimensionMismatch hvncat((2,), true, v, fill(v, 2, 0))
+        @test_throws DimensionMismatch hvncat(((2,),), true, v, fill(v, 1, 2, 0))
+        # the lengths of the arguments add up to the length of a 1×4×1 array
+        @test_throws DimensionMismatch [v;; fill(v, 1, 2, 0);; fill(v, 1, 1, 3)]
+        @test [v;; fill(v, 1, 2, 1, 1)] == fill(v, 1, 3, 1, 1)
+        @test [v;; fill(v, 1, 0, 1)] == fill(v, 1, 1, 1)
+        @test [v;;; fill(v, 1, 1)] == fill(v, 1, 1, 2)
+    end
+
     # output dimensions are maximum of input dimensions and concatenation dimension
     begin
         v1 = fill(1, 1, 1)

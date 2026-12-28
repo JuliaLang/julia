@@ -2476,10 +2476,12 @@ function _typed_hvncat(::Type{T}, ::Val{N}, as...) where {T, N}
     nd = N
     Ndim = 0
     for i ∈ eachindex(as)
-        Ndim += cat_size(as[i], N)
-        nd = max(nd, cat_ndims(as[i]))
-        for d ∈ 1:N-1
-            cat_size(as[i], d) == 1 ||
+        a = as[i]
+        nda = cat_ndims(a)
+        Ndim += cat_size(a, N)
+        nd = max(nd, nda)
+        for d ∈ 1:nda
+            d == N || cat_size(a, d) == 1 ||
                 throw(DimensionMismatch("all dimensions of element $i other than $N must be of length 1"))
         end
     end
