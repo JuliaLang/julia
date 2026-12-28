@@ -4093,7 +4093,7 @@ function write_blocking_pkg(depot, name, deps, started, signal)
     write(joinpath(depot, "dev", name, "src", "$name.jl"), """
         module $name
         $(join(("import $dep\n" for dep in deps)))
-        touch($(repr(started)))
+        write($(repr(started)), string(getpid()))
         while !isfile($(repr(signal)))
             sleep(0.05)
         end
@@ -4369,7 +4369,8 @@ end
     end
 end
 
-# A run that is cancelled with its launcher still cleans up if another task has a lock of the state
+# A run that is cancelled with its launcher still cleans up if another task has a lock of the state, and
+# ends its workers
 @testset "precompilepkgs cancelled while $name is locked" for name in (:lock, :pkg_done)
     BG = Base.Precompilation.BG
     mkdepottempdir() do depot
@@ -4385,7 +4386,7 @@ end
                 Base.Precompilation.precompilepkgs(; io=IOContext(output.in, :force_fancyprint => true))
             end
             try
-                wait_until(() -> isfile(started))
+                wait_until(() -> filesize(started) > 0)
                 readuntil(output, "\e[?25l") # the progress display hides the cursor
                 shown = @async readuntil(output, "\e[?25h")
                 run = BG.task
@@ -4397,6 +4398,8 @@ end
                 @test !istaskfailed(run)
                 @test_throws TaskFailedException wait(t)
                 @test timedwait(() -> istaskdone(shown), 10) === :ok
+                worker_exists() = ccall(:uv_kill, Cint, (Cint, Cint), parse(Cint, read(started, String)), 0) == 0
+                @test timedwait(() -> !worker_exists(), 60) === :ok
             finally
                 close(output)
                 touch(signal)
