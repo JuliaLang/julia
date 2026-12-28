@@ -752,6 +752,19 @@ let
 end
 """) isa Function
 
+# Closures in the signature of a local function
+@testset "closure in signature: $code" for (code, result) in [
+        ("let; c() = (f(x::(T = Int; let; (() -> T)(); end)) = x; f(1)); c(); end", 1),
+        ("let; c() = (f(x::(T = Int; (Base.Experimental.@opaque () -> T)())) = x; f(1)); c(); end",
+         1),
+        # `c` has to capture a variable of the signature if the body of `f` uses it
+        ("c() = (f(x::(T = Int; T)) = T; f(1)); c()", Int),
+        # `y` is a local variable of the top-level thunk, but not from the signature
+        ("let; c() = (f(x::(global g = () -> y; Int)) = x); y = 2; g(); end", 2),
+    ]
+    @test jl_eval(Module(), code) === result
+end
+
 # Anonymous function syntax with `function`
 @test JuliaLowering.include_string(test_mod, """
 begin

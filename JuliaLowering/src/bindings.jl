@@ -191,7 +191,8 @@ struct LambdaBindings
     scope_id::ScopeId
     # A map from every referenced local binding ID to whether the local is
     # captured (true) or native to this lambda (false).  References in inner
-    # lambdas count: `inner.locals_capt[id]` implies `haskey(locals_capt, id)`
+    # lambdas count: `inner.locals_capt[id]` implies `haskey(locals_capt, id)`,
+    # unless `inner` is part of a method signature and captures it from there.
     # TODO: If we use scope ID as a lambda ID and give BindingInfo a field
     # noting which lambda it belongs to, we could just make this a BitSet of
     # vars present, where we tell if a binding is captured by comparing

@@ -3066,7 +3066,9 @@ expand_opaque_closure(ctx, ex) = @stm ex begin
         raw_args = append!(SyntaxList(), children(sig))
         arg_stmts = lower_destructuring_args!(ctx, raw_args)
 
-        arg_names = SyntaxList(newsym(ctx, lam[1], "#self#"))
+        # Scope analysis has to tell this from the self argument of a method
+        arg_names = SyntaxList(setmeta!(newsym(ctx, lam[1], "#self#"),
+                                        :is_opaque_closure_self, true))
         inner_arg_types = SyntaxList()
         for a in raw_args
             if head(argt) !== :nothing && head(a) === :(::)
