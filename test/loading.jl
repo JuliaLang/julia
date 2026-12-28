@@ -1047,6 +1047,48 @@ end
     end
 end
 
+# Each package gets its own UUID and edition if another one is loaded before its module is evaluated,
+# also if the module is in a file that is included into `@__MODULE__` or `Base.__toplevel__`
+@testset "overlapping loads from source" begin
+    mktempdir() do dir
+        pkgs = [Base.PkgId(Base.UUID(rand(UInt128)), name) for name in ("OverlapA", "OverlapB")]
+        for ((; uuid, name), toplevel) in zip(pkgs, ("@__MODULE__", "Base.__toplevel__"))
+            src = mkpath(joinpath(dir, name, "src"))
+            write(joinpath(dir, name, "Project.toml"), "name = \"$name\"\nuuid = \"$uuid\"\n")
+            write(joinpath(src, "$name.jl"), "__precompile__(false); Base.include($toplevel, \"impl.jl\")")
+            write(joinpath(src, "impl.jl"), "module $name end")
+        end
+        mods = Module[]
+        reached = Channel{Nothing}(2)
+        go = Dict("$name.jl" => Base.Event() for (; name) in pkgs)
+        # called right before a file is evaluated
+        function callback(mod, path)
+            push!(mods, mod)
+            event = get(go, basename(path), nothing)
+            event === nothing || (put!(reached, nothing); wait(event))
+        end
+        pushfirst!(LOAD_PATH, dir)
+        push!(Base.include_callbacks, callback)
+        try
+            tasks = map(pkgs) do pkg
+                task = @async Base.require(pkg)
+                bind(reached, task) # `take!` throws if the load fails
+                take!(reached)
+                task
+            end
+            for (pkg, task) in zip(pkgs, tasks)
+                notify(go["$(pkg.name).jl"])
+                m = fetch(task)
+                @test (Base.PkgId(m), Core.get_edition(m)) == (pkg, Base.OLDEST_EDITION)
+            end
+        finally
+            pop!(Base.include_callbacks)
+            popfirst!(LOAD_PATH)
+        end
+        @test mods == fill(Base.__toplevel__, 4)
+    end
+end
+
 # issue #28190
 module Foo28190; import Libdl; end
 import .Foo28190.Libdl; import Libdl
