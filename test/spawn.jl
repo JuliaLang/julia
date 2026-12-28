@@ -1908,3 +1908,20 @@ end
         end
     end
 end
+
+@testset "copy lines from a stream to another stream" begin
+    # `write(stdout, ...)` waits and switches to the other task, so `copyline` must not hold the iolock then
+    code = """
+    @sync for i in 1:2
+        p = Base.link_pipe!(Pipe(); reader_supports_async=true, writer_supports_async=true)
+        write(p, "a\\n")
+        @async copyline(stdout, p; keep=true)
+    end
+    """
+    buf = IOBuffer()
+    p = run(pipeline(`$(Base.julia_cmd()) --startup-file=no -e $code`; stdout=buf, stderr); wait=false)
+    timedwait(() -> process_exited(p), 120.0)
+    kill(p, Base.SIGKILL) # if it hangs
+    @test success(p)
+    @test String(take!(buf)) == "a\na\n"
+end

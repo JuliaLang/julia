@@ -1373,10 +1373,22 @@ function copyuntil(out::IO, x::LibuvStream, c::UInt8; keep::Bool=false, cancel::
             end
         end
     end
-    # thread the resolved token (or explicit shield): the in-memory copy's
-    # write to `out` is itself token-gated
-    copyuntil(out, buf, c; keep, cancel=tok)
-    iolock_end()
+    if out isa GenericIOBuffer
+        # a write to memory doesn't wait, so it can run with the iolock held.
+        # thread the resolved token (or explicit shield): the in-memory copy's
+        # write to `out` is itself token-gated
+        copyuntil(out, buf, c; keep, cancel=tok)
+        iolock_end()
+    else
+        # `write` can wait for the event loop, which no thread can run while a
+        # suspended task holds the iolock: take the line out, unlock, then write
+        checkcancel(tok) # before the line is taken out, so that it stays in the stream
+        data = view(buf.data, buf.ptr:buf.size)
+        line = read!(buf, StringVector(something(findfirst(==(c), data), length(data))); cancel=nothing)
+        iolock_end()
+        keep || isempty(line) || last(line) != c || pop!(line)
+        write(out, line; cancel=tok)
+    end
     return out
 end
 

@@ -1997,10 +1997,16 @@ end
     end
     Base.release(sem)
 
-    write(p.in, "hello\nrest")
+    write(p.in, "hello\nagain\nrest")
+    close(p.in)
     with(CANCEL_TOKEN => dead) do
         # readline's inner copyuntil calls run under the shield
         @test readline(p.out; cancel=nothing) == "hello"
+        # a cancelled `copyuntil` leaves the line in the stream
+        out = IOBuffer()
+        @test_throws CancellationRequest copyuntil(IOContext(out), p.out, 0x0a)
+        copyuntil(IOContext(out), p.out, 0x0a; cancel=nothing)
+        @test String(take!(out)) == "again"
         @test read(p.out, 4; cancel=nothing) == b"rest"
     end
     close(p)
