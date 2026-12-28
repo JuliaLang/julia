@@ -407,9 +407,9 @@ function exec_options(opts)
     # process cmds list
     for (cmd, arg) in cmds
         if cmd == 'e'
-            __script_entry_eval(Main, parse_input_line(arg; mod=Main))
+            __script_entry_eval(Main, parse_input_line(arg; mod=Main, type=Syntax))
         elseif cmd == 'E'
-            invokelatest(show, __script_entry_eval(Main, parse_input_line(arg; mod=Main)))
+            invokelatest(show, __script_entry_eval(Main, parse_input_line(arg; mod=Main, type=Syntax)))
             println()
         elseif cmd == 'm'
             entrypoint = push!(split(arg, "."), "main")
