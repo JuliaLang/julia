@@ -1662,11 +1662,16 @@
    ((and (pair? lhs)
          (eq? (car lhs) 'curly))
     (expand-unionall-def (cadr e) (caddr e) const?))
-   ((assignment? (caddr e))
+   ((and (assignment? (caddr e)) (not (ssavalue? lhs)))
     ;; chain of assignments - convert a=b=c to `b=c; a=c`
+    ;; Definitions of functions and type aliases end the chain, since their rhs
+    ;; can't be evaluated on its own: convert a=X{T}=c to `rr=(X{T}=c); a=rr`
+    ;; (`rr` is an ssavalue, so the first of these isn't a chain again)
     (let loop ((lhss (list lhs))
                (rhs  (caddr e)))
-      (if (and (assignment? rhs) (not (eventually-call? (cadr rhs))))
+      (if (and (assignment? rhs)
+               (not (eventually-call? (cadr rhs)))
+               (not (and (pair? (cadr rhs)) (eq? (caadr rhs) 'curly))))
           (loop (cons (cadr rhs) lhss) (caddr rhs))
           (let* ((rr (if (symbol-like? rhs) rhs (make-ssavalue)))
                  (lhss (reverse lhss))
@@ -1674,9 +1679,7 @@
                  (lhss (cdr lhss))
                  (lhss (reverse lhss)))
             (expand-forms
-             `(block ,.(if (eq? rr rhs) '() `((= ,rr ,(if (assignment? rhs)
-                                                          (assignment-to-function (cadr rhs) rhs)
-                                                          rhs))))
+             `(block ,.(if (eq? rr rhs) '() `((= ,rr ,rhs)))
                      ,@(map (lambda (l) `(= ,l ,rr)) lhss)
                      ;; In const x = y = z, only x becomes const
                      ,(maybe-wrap-const `(= ,lhs0 ,rr))

@@ -4531,6 +4531,16 @@ abstract type A57267{S, T} end
     const C57267 = B57267
 end
 
+# #60001 - rhs of a type alias in a chain of assignments was evaluated outside
+# the scope of the type parameters
+module ChainedAlias60001
+    T = 1
+    a = b = A{T} = Vector{T}
+    f() = (c = C{S<:Integer} = Vector{S}; (c, C))
+end
+@test ChainedAlias60001.a === ChainedAlias60001.b === ChainedAlias60001.A === Vector
+@test ChainedAlias60001.f() === (Vector{S} where S<:Integer, Vector{S} where S<:Integer)
+
 # #57404 - Binding ambiguity resolution ignores guard bindings
 module Ambig57404
     module A
