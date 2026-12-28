@@ -742,8 +742,13 @@ function process_indices(sctx::StatementListCtx, arr, idxs)
     splats = SyntaxList()
     for (n, idx0) in enumerate(idxs)
         is_splat = head(idx0) == :...
-        val = replace_beginend(sctx, is_splat ? idx0[1] : idx0,
-                               arr, n, splats, n == length(idxs))
+        arg = is_splat ? idx0[1] : idx0
+        if is_splat && head(arg) == :...
+            # Collect the indices of `(x...)...`, so that a later `begin` or
+            # `end` can use their number
+            arg = @ast sctx idx0 [:call "tuple"::core idx0]
+        end
+        val = replace_beginend(sctx, arg, arr, n, splats, n == length(idxs))
         idx = head(val) === :kw || !has_splats || is_simple_atom(sctx, val) ?
             val : emit_ref_tmp(sctx, val, idxs[n+1:end])
         if is_splat

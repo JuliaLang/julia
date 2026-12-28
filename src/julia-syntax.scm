@@ -148,7 +148,11 @@
       (if (null? lst)
           (values (reverse ret) (reverse stmts))
           (let* ((idx0 (car lst))
-                 (idx  (if (vararg? idx0) (cadr idx0) idx0))
+                 (idx  (cond ((not (vararg? idx0)) idx0)
+                             ;; collect the indices of `(x...)...`, so that a later
+                             ;; `begin` or `end` can use their number
+                             ((vararg? (cadr idx0)) `(call (core tuple) ,idx0))
+                             (else (cadr idx0))))
                  (last (null? (cdr lst)))
                  (replaced (replace-beginend idx a n tuples last))
                  (val      (if (kwarg? replaced) (caddr replaced) replaced))

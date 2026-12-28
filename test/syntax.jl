@@ -1279,6 +1279,24 @@ let a = [], b = [4,3,2,1]
     @test a == [1,2]
 end
 
+# issue #49924, nested splats in `ref`
+let a = [(), (1,), (2,3)], b = ((1,), (2,)), x = reshape(1:24, 2, 3, 4), y = collect(x)
+    @test Int[(a...)...] == [1, 2, 3]
+    @test Int[0, (a...)..., 4] == [0, 1, 2, 3, 4]
+    @test x[(a...)...] == x[(((a,)...)...)...] == x[1, 2, 3]
+    @test x[(b...)..., begin] == x[1, 2, 1]
+    @test x[(b...)..., end] == x[1, 2, 4]
+    @test x[(((end,), (end,))...)..., end] == x[(end, end)..., end] == x[2, 2, 4]
+    # the indices are counted for `end`, but iterated only once
+    @test x[(Iterators.Stateful(b)...)..., end] == x[1, 2, 4]
+    y[(a...)...] = 0
+    @test y[1, 2, 3] == 0
+    y[(b...)..., end] += 100
+    @test y[1, 2, 4] == x[1, 2, 4] + 100
+    y[(b...)..., end-1:end] .= -1
+    @test y[1, 2, :] == [x[1, 2, 1], x[1, 2, 2], -1, -1]
+end
+
 # issue #44239
 struct KWGetindex end
 Base.getindex(::KWGetindex, args...; kws...) = (args, NamedTuple(kws))

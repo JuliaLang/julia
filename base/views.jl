@@ -48,7 +48,13 @@ function replace_ref_begin_end_!(__module__::Module, ex, withex, escs::Int)
         for j = 2:nargs+1
             exj = unwrap_scopes(ref_ex.args[j], escs)
             if isexpr(exj, :...)
-                ref_ex.args[j] = Expr(:..., Meta.reescape(exj.args[1], ref_ex.args[j]))
+                arg = Meta.reescape(exj.args[1], ref_ex.args[j])
+                if isexpr(unwrap_scopes(arg, escs), :...)
+                    # collect the indices of `(x...)...`, so that they can be counted
+                    # and stored in a temporary
+                    arg = Expr(:call, tuple, Expr(:..., arg))
+                end
+                ref_ex.args[j] = Expr(:..., arg)
                 need_temps = true
             end
         end
