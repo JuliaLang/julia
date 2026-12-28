@@ -3041,6 +3041,7 @@ function spawn_precompile_tasks!(s::PrecompileSession, packages::RequestedPackag
                     t_monitor = Threads.@spawn :samepool precompilepkgs_monitor_std(s, pkg_config, job, std_out,
                         single_requested_pkg)
 
+                    pid_ch = Channel{Int32}(1)
                     try
                         @lock s.print_lock begin
                             !s.fancyprint && isempty(s.pkg_queue) && BG.monitoring && print_header(s)
@@ -3059,7 +3060,6 @@ function spawn_precompile_tasks!(s::PrecompileSession, packages::RequestedPackag
                             flags
                         end
 
-                        pid_ch = Channel{Int32}(1)
                         fullname = full_name(s.ext_to_parent, pkg)
                         Base.errormonitor(Threads.@spawn :samepool begin
                             pid = try; take!(pid_ch); catch; Int32(0); end
@@ -3140,7 +3140,7 @@ function spawn_precompile_tasks!(s::PrecompileSession, packages::RequestedPackag
                             Base.close_pipe_sync(std_wr)
                             wait(t_monitor)
                         finally
-                            try; close(pid_ch); catch; end
+                            close(pid_ch)
                             @lock s.print_lock clear_pid!(job)
                             Base.release(s.parallel_limiter)
                         end
