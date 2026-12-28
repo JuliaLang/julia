@@ -358,7 +358,9 @@ end
     @test Dates.toms(d)  == Dates.value(Dates.Millisecond(d)) == 86400000
     @test Dates.toms(w)  == Dates.value(Dates.Millisecond(w)) == 604800000
 
-    @test Dates.days(ms) == Dates.days(s) == Dates.days(mi) == Dates.days(h) == 0
+    @test Dates.days(ns) == Dates.days(us) == Dates.days(ms) == Dates.days(s) == Dates.days(mi) == Dates.days(h) == 0
+    @test Dates.days(Dates.Nanosecond(86_400_000_000_000)) == 1
+    @test Dates.days(Dates.Microsecond(86_400_000_000)) == 1
     @test Dates.days(Dates.Millisecond(86400000)) == 1
     @test Dates.days(Dates.Second(86400)) == 1
     @test Dates.days(Dates.Minute(1440)) == 1
@@ -408,6 +410,7 @@ end
     @test d != 23h + 59mi
     @test m != d + Dates.CompoundPeriod()
     @test Dates.days(Dates.Week(1) + d) === 8.0
+    @test Dates.days(d + us + ns) === 1.0
     @test Dates.days(Dates.CompoundPeriod()) === 0.0
 end
 @testset "compound period simplification" begin
