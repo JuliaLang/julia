@@ -2237,6 +2237,35 @@ end
 @test Compiler.is_inaccessiblememonly(Base.infer_effects(x -> getfield(x, 1), (Tuple{Vector{Int}},)))
 @test !Compiler.is_inaccessiblememonly(Base.infer_effects(x -> getfield(x, :ptr), (Memory{Int},)))
 
+# The fields of a `Core.TypeName` that are not `const` are global state: every value leads to them,
+# also a function or a type, which is mutation free otherwise
+set_max_methods!(tn::Core.TypeName) = (tn.max_methods = 0x03; nothing)
+set_max_methods!(@nospecialize T::DataType) = set_max_methods!(T.name)
+set_max_methods!(@nospecialize f::Function) = set_max_methods!(typeof(f))
+get_max_methods(@nospecialize f::Function) = typeof(f).name.max_methods
+for T in (Core.TypeName, DataType, Function, typeof(sin))
+    @test !Compiler.is_effect_free(Base.infer_effects(set_max_methods!, (T,)))
+    @test !fully_eliminated(x -> (set_max_methods!(x); nothing), (T,))
+end
+@test !Compiler.is_effect_free(Base.infer_effects((x, v) -> (setfield!(x, :singletonname, v); nothing), (Core.TypeName, Symbol)))
+@test !Compiler.is_effect_free(Base.infer_effects((x, n, v) -> (setfield!(x, n, v); nothing), (Core.TypeName, Symbol, UInt8)))
+for T in (Function, typeof(sin))
+    @test !Compiler.is_consistent(Base.infer_effects(get_max_methods, (T,)))
+end
+@test !fully_eliminated(() -> get_max_methods(sin), ())
+@test !Compiler.is_consistent(Base.infer_effects(x -> isdefined(x, :partial), (Core.TypeName,)))
+# but not the fields that don't change
+@test Compiler.is_foldable(Base.infer_effects(x -> x.flags, (Core.TypeName,)))
+@test Compiler.is_foldable(Base.infer_effects(nameof, (typeof(sin),)))
+@test fully_eliminated(() -> nameof(sin), (); retval=:sin)
+let f = function (x) end, g = function (x) end
+    @noinline getm() = (Int(get_max_methods(f)), Int(get_max_methods(g)))
+    setall!(fs) = for f in fs; set_max_methods!(f); end
+    @test getm() == (0, 0)
+    setall!((f, g))
+    @test getm() == (3, 3)
+end
+
 # relocated pointer fields are not folded from constant objects
 const relocatable_mem = Memory{Int}(undef, 2)
 const relocatable_refs = (memoryref(relocatable_mem, 1), memoryref(relocatable_mem, 2))
