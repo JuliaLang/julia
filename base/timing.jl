@@ -79,6 +79,10 @@ struct GC_Num
 end
 
 gc_num() = ccall(:jl_gc_num, GC_Num, ())
+# Read the counters into an existing object. In code compiled without inference, the result of
+# `gc_num()` is boxed after the counters were read, so a measurement that starts there would
+# include that allocation.
+gc_num(r::Ref{GC_Num}) = (r[] = gc_num(); nothing)
 
 # This type is to represent differences in the counters, so fields may be negative
 struct GC_Diff
@@ -596,9 +600,10 @@ function _gen_allocation_measurer(ex, fname::Symbol, source::LineNumberNode)
             # are sufficiently different that the compiler can remove allocations here
             # that it cannot remove there, giving inconsistent numbers.
             local b1 = Ref{Int64}(0)
-            local stats = Base.gc_num()
+            local stats = Ref{GC_Num}()
+            gc_num(stats)
             $(Expr(:block, source, esc(ex)))
-            local diff = Base.GC_Diff(Base.gc_num(), stats)
+            local diff = Base.GC_Diff(Base.gc_num(), stats[])
             gc_bytes(b1)
             Base.gc_alloc_count(diff)
         end
@@ -692,6 +697,39 @@ macro lock_conflicts(ex)
     end
 end
 
+# The counters that `@timed` reads before and after it runs the expression. The code that uses
+# the macro may be compiled without inference, such as a top-level expression that also
+# defines a method, and then every value in it is boxed. To leave those allocations out of the
+# measurement, `timed_start` stores the counters in an object that was allocated before, and
+# `timed_stop` reads all of them before it returns.
+struct TimedCounters
+    gcstats::GC_Num
+    time::UInt64
+    compile_times::Tuple{UInt64, UInt64}
+    lock_conflicts::Int
+end
+
+# inlined so that `start` need not be allocated at all in code that is inferred
+@inline function timed_start(start::Ref{TimedCounters})
+    Threads.lock_profiling(true)
+    lock_conflicts = Threads.LOCK_CONFLICT_COUNT[]
+    gcstats = gc_num()
+    time = time_ns()
+    cumulative_compile_timing(true)
+    compile_times = cumulative_compile_time_ns()
+    start[] = TimedCounters(gcstats, time, compile_times, lock_conflicts)
+    return
+end
+
+function timed_stop()
+    time = time_ns()
+    cumulative_compile_timing(false)
+    compile_times = cumulative_compile_time_ns()
+    lock_conflicts = Threads.LOCK_CONFLICT_COUNT[]
+    Threads.lock_profiling(false)
+    return TimedCounters(gc_num(), time, compile_times, lock_conflicts)
+end
+
 """
     @timed
 
@@ -742,27 +780,19 @@ julia> stats.recompile_time
 macro timed(ex)
     quote
         Experimental.@force_compile
-        Threads.lock_profiling(true)
-        local lock_conflicts = Threads.LOCK_CONFLICT_COUNT[]
-        local stats = gc_num()
-        local elapsedtime = time_ns()
-        cumulative_compile_timing(true)
-        local compile_elapsedtimes = cumulative_compile_time_ns()
-        local val = @__tryfinally($(Expr(:block, __source__, esc(ex))),
-            (elapsedtime = time_ns() -% elapsedtime;
-            cumulative_compile_timing(false);
-            compile_elapsedtimes = map(-%, cumulative_compile_time_ns(), compile_elapsedtimes);
-            lock_conflicts = Threads.LOCK_CONFLICT_COUNT[] - lock_conflicts;
-            Threads.lock_profiling(false))
-        )
-        local diff = GC_Diff(gc_num(), stats)
+        local start = Ref{TimedCounters}()
+        local stop
+        timed_start(start)
+        local val = @__tryfinally($(Expr(:block, __source__, esc(ex))), stop = timed_stop())
+        local diff = GC_Diff(stop.gcstats, start[].gcstats)
+        local compile_elapsedtimes = map(-%, stop.compile_times, start[].compile_times)
         (
             value=val,
-            time=elapsedtime/1e9,
+            time=(stop.time -% start[].time)/1e9,
             bytes=diff.allocd,
             gctime=diff.total_time/1e9,
             gcstats=diff,
-            lock_conflicts=lock_conflicts,
+            lock_conflicts=stop.lock_conflicts - start[].lock_conflicts,
             compile_time=compile_elapsedtimes[1]/1e9,
             recompile_time=compile_elapsedtimes[2]/1e9
         )

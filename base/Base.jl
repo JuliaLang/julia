@@ -618,6 +618,11 @@ precompile(Tuple{typeof(show_hook_error), Any, Vector{Union{Ptr{Nothing}, Interp
 # system do: nothing else compiles it into the image.
 precompile(Tuple{typeof(readlines), Pipe})
 precompile(Tuple{typeof(read), Pipe, Type{String}})
+# `@timed` and `@allocations` call these while they measure, and would count the allocations for
+# compiling them, or for looking them up, if the caller is compiled without inference.
+precompile(Tuple{typeof(timed_start), RefValue{TimedCounters}})
+precompile(Tuple{typeof(timed_stop)})
+precompile(Tuple{typeof(gc_num), RefValue{GC_Num}})
 
 function start_sigint_listener()
     cond = AsyncCondition()
