@@ -578,11 +578,6 @@ function est_to_dst(ctx::SyntaxCompatContext, st::SyntaxTree)
             end
             @mknode(st; children=out_cs)
         end
-        # flisp macro expansion treated const as local, so names got mangled
-        # throughout the thunk.  JL uses locals for this, so strip const.
-        ([:const [:(=) l r]], when=ctx.toplevel && is_flisp_compat(l) &&
-            !is_base_layer(l.context)) ->
-            @ast _ st [:(=) rec(l) rec(r)]
         (_, when=(s = opeq_op(st); s !== nothing)) -> let
              (op_s, out_k) = s[1] === '.' ?
                  (s[nextind(s,1):end], :var".op=") :
