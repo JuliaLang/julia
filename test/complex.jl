@@ -1301,6 +1301,17 @@ end
     end
 end
 
+@testset "$f of a rational complex number" for f in (asec, acsc, acot, asech, acsch, acoth)
+    x = Rational{Int}[-1//0, -3, -1, -1//3, 0, 1//3, 1, 3, typemax(Int), 1//0]
+    for z in complex.(x, permutedims(x))
+        @test isequal(f(z), f(float(z)))
+    end
+    # A zero imaginary part is taken to be above a branch cut on the real axis
+    for x in (-3//1, -1//3, 1//3, 3//1)
+        @test f(complex(x)) ≈ f(complex(float(x), 1e-12))
+    end
+end
+
 # real(C) with C a Complex Unionall
 @test real(Complex{<:AbstractFloat}) == AbstractFloat
 

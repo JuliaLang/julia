@@ -1115,6 +1115,10 @@ for (tfa, tfainv, hfa, hfainv, fn) in ((:asec, :acos, :asech, :acosh, "secant"),
 
         Compute the inverse hyperbolic $($fn) of `x`.
         """ ($hfa)(y::Number) = ($hfainv)(inv(y))
+        # The sign of a zero in `inv(y)` selects the side of a branch cut, but `inv` is
+        # exact for rational components and gives a zero without a sign.
+        ($tfa)(y::Complex) = ($tfainv)(inv(float(y)))
+        ($hfa)(y::Complex) = ($hfainv)(inv(float(y)))
     end
 end
 
