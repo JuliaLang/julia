@@ -431,6 +431,14 @@ end
 # _show_nonempty & _show_empty: main helper functions for show(io, X)
 # typeinfo agnostic
 
+# Whether `f` needs parentheses if spaces separate it from other elements, as in `[a (+) b]`
+# and `[a (in) b]`. This looks at the name of `f` and not at how `f` prints, because a function
+# object can be large, or contain the array that is being shown.
+function has_operator_name(f::Function)
+    name = nameof(f)
+    return isoperator(name) || name === :in || name === :isa
+end
+
 """
 `_show_nonempty(io, X::AbstractMatrix, prefix)` prints matrix X with opening and closing square brackets,
 preceded by `prefix`, supposed to encode the type of the elements.
@@ -467,7 +475,10 @@ function _show_nonempty(io::IO, @nospecialize(X::AbstractMatrix), prefix::String
                         print(io, undef_ref_str)
                     else
                         el = X[i,j]
+                        parens = nc > 1 && el isa Function && has_operator_name(el)
+                        parens && print(io, "(")
                         show(io, el)
+                        parens && print(io, ")")
                     end
                 end
                 if last(cr) == last(indc)

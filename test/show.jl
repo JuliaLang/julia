@@ -3327,6 +3327,31 @@ end
     @test replstr([[1;;;]]) == "1-element Vector{Array{$Int, 3}}:\n [1;;;]"
 end
 
+struct CallableIn39091 <: Function
+    a::Any
+end
+
+@testset "operators in the rows of a matrix (#39091)" begin
+    for (A, str) in (Any[1 (+) 1 1]                  => "Any[1 (+) 1 1]",
+                     Any[(!) (+)]                    => "Any[(!) (+)]",
+                     Any[1 (/); 2 (*)]               => "Any[1 (/); 2 (*)]",
+                     Any[1 (in) 1;;; (isa) sin (<:)] => "Any[1 (in) 1;;; (isa) sin (<:)]",
+                     Any[(+) => 1 !(+) :+]           => "Any[(+) => 1 !(+) :+]",
+                     # no spaces, no parentheses
+                     Any[+; -;;]                     => "Any[+; -;;]",
+                     Any[+, -]                       => "Any[+, -]")
+        @test repr(A) == str
+        @test isequal(eval(Meta.parse(str)), A)
+    end
+    @test repr([(+) (+)]) == "[(+) (+)]"
+    @test replstr(Any[1 (+) 1]) == "1×3 Matrix{Any}:\n 1  +  1"
+
+    # a function object that contains the matrix
+    A = Any[1 2]
+    A[1] = CallableIn39091(A)
+    @test repr(A) == "Any[$CallableIn39091(#= circular reference @-2 =#) 2]"
+end
+
 @testset "ncat and nrow" begin
     @test_repr "[1;;]"
     @test_repr "[1;;;]"
