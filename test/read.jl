@@ -772,6 +772,128 @@ let p = Pipe()
     @test !isopen(p.out)
 end
 
+# While a large read waits, a temporary buffer around the array of its caller is in the stream.
+# Other tasks that read from the stream or mark it must not notice.
+@testset "use of a stream during a large read" begin
+    nb = Base.SZ_UNBUFFERED_IO + 100
+    data = rand(UInt8, 4nb)
+    # start a task that calls `f(s)`, and return it when it waits for data
+    function start(f, s)
+        n = length(Base.waitqueue(s.cond))
+        t = @async f(s)
+        while length(Base.waitqueue(s.cond)) == n && !istaskdone(t)
+            yield()
+        end
+        return t
+    end
+    function with_pipe(f)
+        p = Pipe()
+        Base.link_pipe!(p, reader_supports_async=true, writer_supports_async=true)
+        try
+            f(p.out, p.in)
+        finally
+            close(p.out) # first, or `close(p.in)` can wait forever for a write if a test fails
+            close(p.in)
+        end
+    end
+    # these use `unsafe_read` and `readbytes!`
+    read_new!(s) = read!(s, Vector{UInt8}(undef, nb))
+    read_nb(s) = read(s, nb)
+
+    @testset "mark" for large in (read_new!, read_nb), buffered in (0, 10)
+        with_pipe() do s, w
+            write(w, data[1:buffered])
+            t = start(large, s)
+            while bytesavailable(s) < buffered
+                yield()
+            end
+            @test !ismarked(s)
+            mark(s)
+            @test ismarked(s)
+            write(w, data[buffered+1:nb])
+            @test fetch(t) == data[1:nb]
+            @test ismarked(s)
+            reset(s)
+            @test !ismarked(s)
+            @test read(s, nb) == data[1:nb]
+        end
+    end
+
+    # what does not wait, or is shielded, also works in a cancelled scope
+    @testset "cancelled task" for large in (read_new!, read_nb)
+        source = Base.CancellationTokenSource()
+        Base.cancel!(source)
+        with_pipe() do s, w
+            t = start(large, s)
+            write(w, data[1:10])
+            while bytesavailable(s) < 10
+                yield()
+            end
+            Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(source)) do
+                mark(s)
+                @test read(s, 5; cancel=nothing) == data[1:5]
+                reset(s)
+            end
+            write(w, data[11:nb])
+            @test fetch(t) == data[1:nb]
+        end
+        with_pipe() do s, w
+            t = start(large, s)
+            write(w, data[1:10])
+            while bytesavailable(s) < 10
+                yield()
+            end
+            Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(source)) do
+                @test read(s, 5; cancel=nothing) == data[1:5]
+            end
+            write(w, data[11:nb+5])
+            @test fetch(t) == data[6:nb+5]
+        end
+    end
+
+    @testset "read of the data that have arrived" for large in (read_new!, read_nb),
+            small in (s -> read(s, 10), s -> [read(s, UInt8)], readavailable,
+                      s -> readuntil(s, data[10]; keep=true))
+        with_pipe() do s, w
+            t = start(large, s)
+            write(w, data[1:10])
+            while bytesavailable(s) < 10
+                yield()
+            end
+            bytes = small(s)
+            n = length(bytes)
+            @test bytes == data[1:n]
+            write(w, data[11:nb+n])
+            @test fetch(t) == data[n+1:nb+n]
+            @test bytes == data[1:n]
+        end
+    end
+
+    @testset "two waiting readers" for large in (read_new!, read_nb),
+            other in (s -> read(s, 2nb), s -> read(s, 10), s -> [read(s, UInt8)],
+                      s -> readuntil(s, data[10]; keep=true)), large_first in (true, false)
+        with_pipe() do s, w
+            t1, t2 = map(f -> start(f, s), large_first ? (large, other) : (other, large))
+            writer = @async (write(w, data); close(w))
+            bytes1, bytes2, rest = fetch(t1), fetch(t2), read(s)
+            # it is not specified who gets the first part
+            @test [bytes1; bytes2; rest] == data || [bytes2; bytes1; rest] == data
+            wait(writer)
+        end
+    end
+
+    @testset "read until the end" for large in (read_new!, read_nb), large_first in (true, false)
+        with_pipe() do s, w
+            t1, t2 = map(f -> start(f, s), large_first ? (large, read) : (read, large))
+            write(w, data[1:nb])
+            @test fetch(large_first ? t1 : t2) == data[1:nb]
+            write(w, data[nb+1:2nb])
+            close(w)
+            @test fetch(large_first ? t2 : t1) == data[nb+1:2nb]
+        end
+    end
+end
+
 @testset "Pipe writes" begin
     p = Pipe()
     Base.link_pipe!(p, reader_supports_async=true, writer_supports_async=true)
