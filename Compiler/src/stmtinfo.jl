@@ -212,7 +212,9 @@ end
 
 function add_inference_proof!(edges::Vector{Any}, proof::LocalInferenceProof,
                               @nospecialize(paired_edge=nothing))
-    any(edge -> edge === proof, edges) || push!(edges, proof)
+    # Don't search `edges` for the proof, since that takes quadratic time in a function with
+    # many calls. `materialize_inference_edges` drops repeated proofs.
+    push!(edges, proof)
     return nothing
 end
 
