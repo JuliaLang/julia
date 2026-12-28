@@ -830,6 +830,17 @@ static int in_union(jl_value_t *u, jl_value_t *x) JL_NOTSAFEPOINT
     return in_union(((jl_uniontype_t*)u)->a, x) || in_union(((jl_uniontype_t*)u)->b, x);
 }
 
+// Whether one of `x` and `y` is a `Union` and the other one is a value that is not a type, like
+// the parameter of `Val{2}`. As a `Union` is a type, they can't be equal, which an invariant
+// parameter requires. Comparing the members one by one would miss that: a typevar in the `Union`
+// can match the value.
+static int is_union_and_value(jl_value_t *x, jl_value_t *y) JL_NOTSAFEPOINT
+{
+    if (jl_is_uniontype(x))
+        return !jl_is_type(y) && !jl_is_typevar(y);
+    return jl_is_uniontype(y) && !jl_is_type(x) && !jl_is_typevar(x);
+}
+
 static int obviously_in_union(jl_value_t *u, jl_value_t *x)
 {
     jl_value_t *a = NULL, *b = NULL;
@@ -3390,6 +3401,8 @@ static int names_differ(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
 
 static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param)
 {
+    if (param == PARAM_INVARIANT && is_union_and_value(x, y))
+        return 0;
     if (jl_is_uniontype(x)) {
         if (obviously_egal(x, y))
             return 1;
@@ -6709,6 +6722,8 @@ static int var_always_occurs_as_parameter(jl_value_t *t, jl_tvar_t *var, int par
 static jl_value_t *intersect(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param)
 {
     if (x == y) return y;
+    if (param == PARAM_INVARIANT && is_union_and_value(x, y))
+        return jl_bottom_type;
     if (jl_is_typevar(x)) {
         if (jl_is_typevar(y)) {
             int xinner = 0, yinner = 0;
@@ -8295,6 +8310,8 @@ static int type_morespecific_(jl_value_t *a, jl_value_t *b, int invariant, jl_ty
         if (jl_is_unionall(b)) {
             HANDLE_UNIONALL_B;
         }
+        if (is_union_and_value(a, b))
+            return 0;
         // Union a is more specific than b if some element of a is more specific than b, but
         // not vice-versa.
         if (sub_msp(b, a, env))
