@@ -1459,12 +1459,30 @@ function vcat(rs::AbstractRange{T}...) where T
     end
     a = Vector{T}(undef, n)
     i = 1
-    for ra in rs, x in ra
-        @inbounds a[i] = x
-        i += 1
+    for ra in rs
+        i = store_range!(a, i, ra)::Int
     end
     return a
 end
+
+# Store the elements of `r` in `a`, the first one at index `i`. Return the index after the last one.
+# The caller makes room for `length(r)` elements, but iteration can give more: that of an
+# `OrdinalRange` only stops at `last(r)`, which it can miss if adding the step rounds.
+function store_range!(a::Array{T,1}, i::Int, r::AbstractRange{T}) where {T}
+    @inline
+    n::Int = length(r)
+    k = 1
+    for x in r
+        # unlike the bounds check of `setindex!`, this one lets LLVM vectorize ranges of floats
+        k <= n || throw_boundserror(r, k)
+        @inbounds a[i + k - 1] = x
+        k += 1
+    end
+    return i + k - 1
+end
+# If inference doesn't know the type of `r`, don't look at the iteration of all kinds of ranges. It
+# calls `*`, `+` and `>` with values of any type `T`, and packages add methods to these.
+typeof(store_range!).name.concrete_only = true
 
 # This method differs from that for AbstractArrays as it
 # use iteration instead of indexing. This works even if certain
@@ -1472,12 +1490,9 @@ end
 # See https://github.com/JuliaLang/julia/pull/27302
 # Similarly, collect(r::AbstractRange) uses iteration
 function Array{T,1}(r::AbstractRange{T}) where {T}
-    a = Vector{T}(undef, length(r))
-    i = 1
-    for x in r
-        @inbounds a[i] = x
-        i += 1
-    end
+    # inference can't tell the type of `a` if it doesn't know that of the length
+    a = Vector{T}(undef, length(r))::Vector{T}
+    store_range!(a, 1, r)
     return a
 end
 collect(r::AbstractRange) = Array(r)
