@@ -391,6 +391,9 @@ public:
 
 // Determine if object of bitstype ty maps to a native x86 SIMD type (__m128, __m256, or __m512) in C
 static bool is_native_simd_type(jl_datatype_t *dt) JL_CANSAFEPOINT {
+    if (!jl_is_tuple_type(dt))
+        // Other structs of `VecElement`s are not vectors.
+        return false;
     size_t size = jl_datatype_size(dt);
     if (size != 16 && size != 32 && size != 64)
         // Wrong size for xmm, ymm, or zmm register.

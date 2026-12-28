@@ -237,6 +237,10 @@ struct Struct19ZeroSize
     y::FourVecElements
     w::FourVecElements
 end
+let x = ccall((:test_12, libccalltest), FourVecElements, (FourVecElements, Float32),
+              FourVecElements(1, 2, 3, 4), 0.25f0)
+    @test x === FourVecElements(1.25, 1.5, 3.75, 3)
+end
 let fourvec(v...) = FourVecElements(map(VecElement, Float32.(v))...),
     a = Struct19ZeroSize(Union{}, fourvec(1, 2, 3, 4), fourvec(5, 6, 7, 8), fourvec(9, 10, 11, 12)),
     floats(s) = Float32[getfield(getfield(s, f), i).value for f in (:x, :y, :w) for i in 1:4]
