@@ -9563,6 +9563,11 @@ end
 @overlay mt cos(x::Float64) = 2
 # parametric function def
 @overlay mt tan(x::T) where {T} = 3
+# function def with keyword arguments (#58700)
+let m = @overlay mt tan(x::Int, y=1; k=1) = 3
+    @test isa(m, Method)
+    @test m.sig == Tuple{typeof(tan), Int, Any}
+end
 # block form, including docstrings and other macros
 @overlay mt begin
     """

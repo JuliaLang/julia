@@ -2952,12 +2952,19 @@ function keywords_method_def_expr(ctx, src, mtable, sparams, argl, body, rett, o
         end
     end
     if overlay || head(mtable) === :nothing
+        ret = @ast ctx src (::nothing)
+        if overlay
+            # An overlay definition returns the new method, not the function.  Of the
+            # methods defined here, choose the nokw method with all optargs.
+            ret = ssavar(ctx, mtable)
+            mdefs2 = @ast ctx src [:(=) ret mdefs2]
+        end
         @ast ctx src [:block
             [:function_decl m1_name]
             [:method_defs m1_name method_def_sparams(ctx, src, sparams) mdefs1]
             [:method_defs (::nothing) method_def_sparams(ctx, src, pos_sparams) mdefs2]
             [:method_defs (::nothing) method_def_sparams(ctx, src, pos_sparams) mdefs3]
-            (::nothing)]
+            ret]
     else
         @ast ctx src [:block
             [:function_decl m1_name]
