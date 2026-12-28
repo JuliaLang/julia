@@ -1267,6 +1267,10 @@ end
 
 # bulk read / write
 
+# Take all bytes that are available in the `buffer` of a stream. This gives away the memory of
+# the buffer to avoid a copy, unless there is a mark, since `reset` needs the bytes again.
+take_available!(buffer::IOBuffer) = ismarked(buffer) ? read(buffer) : take!(buffer)
+
 readbytes!(s::LibuvStream, a::Vector{UInt8}, nb = length(a)) = readbytes!(s, a, Int(nb))
 function readbytes!(s::LibuvStream, a::Vector{UInt8}, nb::Int; cancel::CancelTokenArg=DEFAULT_CANCEL)
     tok = resolve_cancel_token(precheck_cancel_arg(cancel))
@@ -1286,7 +1290,9 @@ function readbytes!(s::LibuvStream, a::Vector{UInt8}, nb::Int; cancel::CancelTok
         end
     end
 
-    if nb <= SZ_UNBUFFERED_IO # Under this limit we are OK with copying the array from the stream's buffer
+    # Under this limit we are OK with copying the array from the stream's buffer.
+    # With a mark we have to, since `reset` needs the bytes to be in there.
+    if nb <= SZ_UNBUFFERED_IO || ismarked(sbuf)
         wait_locked(s, sbuf, nb, tok)
     end
     if bytesavailable(sbuf) >= nb
@@ -1312,7 +1318,7 @@ end
 function read(stream::LibuvStream; cancel::CancelTokenArg=DEFAULT_CANCEL)
     wait_readnb(stream, typemax(Int), resolve_cancel_token(precheck_cancel_arg(cancel)))
     iolock_begin()
-    bytes = take!(stream.buffer)
+    bytes = take_available!(stream.buffer)
     iolock_end()
     return bytes
 end
@@ -1335,7 +1341,9 @@ function unsafe_read(s::LibuvStream, p::Ptr{UInt8}, nb::UInt; cancel::CancelToke
         end
     end
 
-    if nb <= SZ_UNBUFFERED_IO # Under this limit we are OK with copying the array from the stream's buffer
+    # Under this limit we are OK with copying the array from the stream's buffer.
+    # With a mark we have to, since `reset` needs the bytes to be in there.
+    if nb <= SZ_UNBUFFERED_IO || ismarked(sbuf)
         wait_locked(s, sbuf, Int(nb), tok)
     end
     if bytesavailable(sbuf) >= nb
@@ -1374,7 +1382,7 @@ function readavailable(this::LibuvStream; cancel::CancelTokenArg=DEFAULT_CANCEL)
     iolock_begin()
     buf = this.buffer
     @assert buf.seekable == false "buffer should not be seekable"
-    bytes = take!(buf)
+    bytes = take_available!(buf)
     iolock_end()
     return bytes
 end
@@ -2377,7 +2385,7 @@ function readavailable(this::BufferStream; cancel::CancelTokenArg=DEFAULT_CANCEL
         wait_readnb(this, 1, tok)
         buf = this.buffer
         @assert buf.seekable == false "buffer should not be seekable"
-        take!(buf)
+        take_available!(buf)
     end
     return bytes
 end
@@ -2386,7 +2394,7 @@ function read(stream::BufferStream; cancel::CancelTokenArg=DEFAULT_CANCEL)
     tok = resolve_cancel_token(precheck_cancel_arg(cancel))
     bytes = lock(stream.cond) do
         wait_close(stream, tok)
-        take!(stream.buffer)
+        take_available!(stream.buffer)
     end
     return bytes
 end

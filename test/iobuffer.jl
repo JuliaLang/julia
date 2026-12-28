@@ -693,6 +693,31 @@ end
     @test read(s, UInt8) == UInt8('b')
 end
 
+@testset "BufferStream reads keep the mark" begin # issue #24465
+    for (readsome, bytes) in ((s -> read(s, 2), b"bc"), (readavailable, b"bcdef"), (read, b"bcdef"))
+        s = Base.BufferStream()
+        write(s, "abcdef")
+        close(s)
+        @test read(s, UInt8) == UInt8('a')
+        mark(s)
+        @test readsome(s) == bytes
+        @test ismarked(s)
+        reset(s)
+        @test !ismarked(s)
+        @test readavailable(s) == b"bcdef"
+        @test eof(s)
+    end
+    # what is written after a read of everything is kept too
+    s = Base.BufferStream()
+    write(s, "abc")
+    mark(s)
+    @test readavailable(s) == b"abc"
+    write(s, "def")
+    @test readavailable(s) == b"def"
+    reset(s)
+    @test readavailable(s) == b"abcdef"
+end
+
 @testset "BufferStream writepartial" begin
     s = Base.BufferStream()
     @test writepartial(s, "ab") == 2
