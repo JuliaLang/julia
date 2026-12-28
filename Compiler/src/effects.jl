@@ -351,8 +351,13 @@ is_removable_if_unused(effects::Effects) =
     is_terminates(effects) &&
     is_nothrow(effects)
 
+# Whether a finalizer may be called by the function that registers it, after the last use of the
+# object. So it may neither throw into that function nor use the state of its task. It must also
+# terminate: the function only continues after that, so a finalizer that waits for something which
+# the function does later, e.g. for the release of a lock, would wait forever.
 is_finalizer_inlineable(effects::Effects) =
     is_nothrow(effects) &&
+    is_terminates(effects) &&
     is_notaskstate(effects)
 
 is_consistent_if_notreturned(effects::Effects)         = !iszero(effects.consistent & CONSISTENT_IF_NOTRETURNED)
