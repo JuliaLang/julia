@@ -2426,9 +2426,6 @@ if threadpoolsize(:default) >= 3 && Base.USING_STOCK_GC
     @test first(Iterators.filter(!isnothing, tries))
 end
 
-# disarm the watchdog, so that it does not kill whatever this process runs next (keep this last)
-close(threads_watchdog_timer)
-
 # Allocations on one thread must not be missing from the total while another one enables and
 # disables the GC (#64042)
 @noinline alloc100() = Memory{UInt8}(undef, 100)
@@ -2556,3 +2553,6 @@ threadpoolsize(:default) > 1 && @testset "defining a method while a generator ru
     @eval m target(::Symbol) = 3
     @test invokelatest(nmethods) == invokelatest(caller) == 3
 end
+
+# disarm the watchdog, so that it does not kill whatever this process runs next (keep this last)
+close(threads_watchdog_timer)
