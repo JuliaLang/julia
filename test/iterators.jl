@@ -218,6 +218,11 @@ for xs in Any["abc", [1, 2, 3]]
     @test @inferred isempty(drop(drop(xs, 2), 2))
     @test drop(take(drop(xs, 1), 2), 1) === take(drop(xs, 2), 1)
     @test take(drop(take(xs, 3), 1), 1) === take(drop(xs, 1), 1)
+    @test_throws ArgumentError drop(drop(xs, 2), -1)
+    @test_throws ArgumentError drop(take(drop(xs, 2), 1), -1)
+    @test drop(drop(xs, 1), typemax(Int)) === drop(xs, typemax(Int))
+    @test drop(drop(xs, typemax(Int)), 1) === drop(xs, typemax(Int))
+    @test drop(take(drop(xs, 1), 2), typemax(Int)) === take(drop(xs, typemax(Int)), 0)
 end
 
 # takewhile
