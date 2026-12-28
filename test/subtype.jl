@@ -150,6 +150,34 @@ function test_diagonal()
     @test !issub(Tuple{T, T, Ref{T}} where T>:Integer, Tuple{S, S, Ref{Q} where Q} where S)
     @test !issub(Tuple{T, T, Ref{T}} where T>:Any, Tuple{S, S, Ref{Q} where Q} where S)
 
+    # the same if the scope of the variable on the left ends first
+    @test !issub(Tuple{Tuple{T, T, Ref{T}} where T}, Tuple{Tuple{S, S, Ref}} where S)
+    @test  issub(Tuple{Tuple{T, T, Ref{T}} where T<:Int}, Tuple{Tuple{S, S, Ref}} where S)
+    @test !issub(Tuple{Tuple{T, T, Ref{T}} where T>:Int}, Tuple{Tuple{S, S, Ref}} where S)
+    @test !issub(Tuple{Tuple{T, T} where T>:Integer}, Tuple{Tuple{S, S}} where S)
+    @test !issub(Tuple{Tuple{T, Ref{T}} where T>:Integer, Integer}, Tuple{Tuple{S, Ref}, S} where S)
+    @test !issub(Tuple{Tuple{Ref{T}, Vararg{T}} where T}, Tuple{Tuple{Ref, Vararg{S}}} where S)
+    @test  issub(Tuple{Tuple{T, T, T} where T}, Tuple{Tuple{S, S, S}} where S)
+    @test  issub(Tuple{Tuple{T, Ref{T}} where T}, Tuple{Tuple{S, Ref}} where S)
+    # `V` is `Vector{T}` or `Union{}`, but `Tuple{T}` can be abstract
+    @test  issub(Tuple{Tuple{V, V, Ref{V}} where {T, V<:Vector{T}}}, Tuple{Tuple{S, S, Ref}} where S)
+    @test !issub(Tuple{Tuple{V, V, Ref{V}} where {T, V<:Tuple{T}}}, Tuple{Tuple{S, S, Ref}} where S)
+    # `S` is above the second `T` only for the first member of the union, which doesn't match
+    @test  issub(Tuple{Tuple{T, T} where T<:Real, Tuple{Tuple{T, Ref{T}} where T>:Real, String}},
+                 Tuple{Tuple{S, S}, Q} where {S, Q<:Union{Tuple{Tuple{S, Any}, Int}, Tuple{Any, V} where V>:String}})
+
+    # `T` isn't diagonal in `X` and `Y`: (1, 1, 2.0) isa X
+    let X = Tuple{S, S, T} where {T, S<:T}, Y = Tuple{T, S, S} where {T, S<:T}
+        @test  issub(Tuple{Int, Int, Float64}, X)
+        @test !issub(X, Tuple{R, R, R} where R)
+        @test !issub(Tuple{X}, Tuple{Tuple{R, R, R}} where R)
+        @test !issub(Tuple{Y}, Tuple{Tuple{R, R, R}} where R)
+        @test !issub(Tuple{X, Int}, Tuple{Tuple{Vararg{R}}, Int} where R)
+        @test !issub(Tuple{Tuple{X}}, Tuple{Tuple{Tuple{R, R, R}}} where R)
+        @test  issub(Tuple{X}, Tuple{Tuple{R, R, Q}} where {R, Q})
+        @test  issub(Tuple{X{Int}}, Tuple{Tuple{R, R, R}} where R)
+    end
+
     @test  issub(Tuple{T, T} where Int<:T<:Int, Tuple{T, T} where Int<:T<:Int)
     @test  issub(Tuple{T, T} where T>:Int, Tuple{T, T} where T>:Int)
     @test  issub(Tuple{Tuple{T, T} where T>:Int}, Tuple{Tuple{T, T} where T>:Int})
@@ -198,6 +226,17 @@ function test_diagonal()
     # non-types
     @test issub_strict(Tuple{3,3}, NTuple)
     @test !issub(Tuple{3,4}, NTuple)
+end
+
+struct ChainedFieldType
+    x::(Tuple{S, S, T} where {T, S<:T})
+end
+same_types(::NTuple{N, R}) where {N, R} = true
+same_types(::Tuple) = false
+call_same_types(b) = same_types(b.x)
+@testset "method for a field whose type has a non-diagonal variable" begin
+    @test call_same_types(ChainedFieldType((1, 1, 2)))
+    @test !call_same_types(ChainedFieldType((1, 1, 2.0)))
 end
 
 # level 3: UnionAll
