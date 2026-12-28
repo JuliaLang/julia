@@ -6,9 +6,8 @@ struct GC_Num
     # after the end of every garbage collection cycle, so it will always be zero if observed
     # during execution of Julia user code
     allocd::Int64
-    # (GC Internal) Number of allocated bytes within a `gc_disable/gc_enable` block. This field is
-    # reset after every garbage collection cycle and will always be zero in case of no use
-    # of `gc_disable/gc_enable` blocks
+    # (GC Internal) No longer used, always zero. It counted the bytes that were allocated while
+    # the GC was disabled
     deferred_alloc::Int64
     # (GC Internal) Number of bytes freed in the current collection cycle. This field is
     # reset after every garbage collection cycle and will always be zero when observed
@@ -95,7 +94,7 @@ struct GC_Diff
 end
 
 gc_total_bytes(gc_num::GC_Num) =
-    gc_num.allocd + gc_num.deferred_alloc + gc_num.total_allocd
+    gc_num.allocd + gc_num.total_allocd
 
 function GC_Diff(new::GC_Num, old::GC_Num)
     # logic from `jl_gc_total_bytes`
@@ -145,7 +144,7 @@ since then.
 """
 function gc_live_bytes()
     num = gc_num()
-    ccall(:jl_gc_live_bytes, Int64, ()) + num.allocd + num.deferred_alloc
+    ccall(:jl_gc_live_bytes, Int64, ()) + num.allocd
 end
 
 # must be kept in sync with the value from `src/gc-tls-stock.h`

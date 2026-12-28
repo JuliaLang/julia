@@ -31,9 +31,8 @@ typedef struct {
     // after the end of every garbage collection cycle, so it will always be zero if observed
     // during execution of Julia user code
     int64_t allocd;
-    // (GC Internal) Number of allocated bytes within a `gc_disable/gc_enable` block. This field is
-    // reset after every garbage collection cycle and will always be zero in case of no use
-    // of `gc_disable/gc_enable` blocks
+    // (GC Internal) No longer used, always zero. It counted the bytes that were allocated while
+    // the GC was disabled
     int64_t deferred_alloc;
     // (GC Internal) Number of bytes freed bytes in the current collection cycle. This field is
     // reset after every garbage collection cycle and will always be zero when observed
