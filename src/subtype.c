@@ -141,8 +141,9 @@ typedef struct jl_varbinding_t {
                           // was pushed at depth0 *strictly greater* than this var's
                           // depth0 and has since been popped. Such "inner" tvars
                           // would not be substituted by going to a more concrete LHS
-                          // (they live inside Type{...}/etc value positions), so the
-                          // binding is leaky regardless of what `constrained` says.
+                          // (they live inside Type{...}/etc value positions), so a
+                          // value that still has free typevars is leaky regardless of
+                          // what `constrained` says.
     int8_t body_occurs_inv; // cached `var_occurs_invariant(u->body, u->var)` — the
                             // static "occurs invariantly" check used by the diagonal
                             // rule (since #34272). Unlike the dynamic `occurs_inv`
@@ -2178,6 +2179,10 @@ static jl_value_t *subtype_unionall_envout_value(jl_value_t *t, jl_unionall_t *u
                                                  jl_value_t **new_tvar JL_REQUIRE_ROOTED_SLOT,
                                                  int constrained) JL_CANSAFEPOINT
 {
+    // `tainted_inner` says that a bound has had a free typevar of an inner UnionAll.
+    // The branches below that check it return `lb`, which can't leak one if it is closed.
+    if (!jl_has_free_typevars(lb))
+        vb->tainted_inner = 0;
     if (vb->intvalued && lb == (jl_value_t*)jl_any_type)
         return (jl_value_t*)jl_wrap_vararg(NULL, NULL, 0, 0); // special token result that represents N::Int in the envout
     if (!vb->pinned && lb != jl_bottom_type) {

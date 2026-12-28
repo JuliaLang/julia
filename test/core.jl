@@ -10040,6 +10040,9 @@ pinned_gci_62001(::Type{<:PinnedSA62001{<:PinnedPL62001}}, ::Type{<:Type{Val{S}}
 # a generated function's generator receives the representative value
 @generated pinned_gg_62001(::Type{<:Type{Val{S}}}) where {S} = QuoteNode(S)
 @test pinned_gg_62001(Type{Val{pinned_schema_62001}}) === pinned_schema_62001
+# `Vector` has a type variable of its own, but it is still the value of `T`
+@generated unionall_sparam(::Type{Pair{T,<:T}}) where {T} = QuoteNode(T)
+@test unionall_sparam(Pair{Vector,<:Vector}) === Vector
 
 # The PhiC slot for a union of singletons can hold just the selector.
 # The catch block must reload it after the last assignment in the try block.
