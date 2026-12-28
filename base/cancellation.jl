@@ -480,21 +480,27 @@ const WAIT_AUX_WATCHER_BIT = UInt64(0x100)
 # already on `src` (the common case - a task parking repeatedly under its
 # ambient token pays no registry work after the first park), or free. When
 # it is bound to a *different* source (the task's governing token changed),
-# the owner unregisters it - the one O(list) operation on a park path, paid
-# once per token migration - and rebinds. A cache entry stuck on a wait
-# queue (stale registration from an interrupted wait, not yet collected)
-# leaves a fresh single-use entry whose source registration becomes an
-# unarmed corpse for pruning.
+# the owner unregisters it - an O(list) operation on a park path, paid once
+# per token migration - and rebinds. If a walk is running on that source,
+# the owner retires the entry (which can prune the list) and caches a new
+# one. A cache entry stuck on a wait queue (stale registration from an
+# interrupted wait, not yet collected) leaves a fresh single-use entry whose
+# source registration becomes an unarmed corpse for pruning.
 function _cancel_wait_entry(waiter::Task, src::CancellationTokenSource,
                             min_severity::UInt8)
     w = waiter.cached_cancel_entry
     if w isa WaitEntry2 && (@atomic :monotonic w.owner1) === nothing
         o = @atomic :monotonic w.owner2
-        if !(o === src || o === nothing)
-            # rebind: physically drop the stale sticky registration first
-            unregister_cancellation!(o::CancellationTokenSource, w)
+        # rebind: physically drop the stale sticky registration first
+        if o === src || o === nothing || try_unregister_cancellation!(o::CancellationTokenSource, w)
+            @atomic :monotonic w.task = waiter
+        else
+            # a walk is running: don't wait for it, but leave the entry to a
+            # later cancellation or prune
+            retire_cancellation_entry!(w)
+            w = WaitEntry2(waiter)
+            waiter.cached_cancel_entry = w
         end
-        @atomic :monotonic w.task = waiter
     elseif w isa WaitEntry2
         w = WaitEntry2(waiter)
     else
@@ -530,12 +536,14 @@ end
 # armed/unarmed is tracked by the task's `waiting_on` claim word), and a
 # repeat park under the same source re-arms the already-registered entry
 # with no shared-memory operation. Only walks (cancellation delivery,
-# pruning, and the owner-side `unregister_cancellation!`) rewrite links,
+# pruning, and the owner-side `try_unregister_cancellation!`) rewrite links,
 # serialized by the source's `walk_lock`, which no park or wakeup ever
-# takes.
+# waits for.
 
 # Serialize walks on `src` (cancellation delivery, pruning, owner-side
-# unregistration). Never taken on park/wake paths; contended walkers sleep.
+# unregistration). Park/wake paths only try to take it: they may run with a
+# spin lock or the iolock held, and then must not switch tasks. `cancel!` and
+# `redeliver!` wait for it.
 # The lock object is installed lazily by the first walker, so sources that
 # are never walked stay two words smaller than a ReentrantLock.
 function _walk_lock(src::CancellationTokenSource)
@@ -595,11 +603,12 @@ end
 # sticky registration eagerly - rebinding the cached cancel entry after a
 # token migration - not on any wakeup path (normal wakeups leave the
 # registration in place). `w` must be unarmed and owned by the caller.
-function unregister_cancellation!(src::CancellationTokenSource, w::WaitEntry)
+# Returns whether `w` is unregistered: `false` if another walk is running.
+function try_unregister_cancellation!(src::CancellationTokenSource, w::WaitEntry)
     wi = _find_slot(w, src)
-    wi == 0 && return nothing
+    wi == 0 && return true
     wslot = slots(w)[wi]
-    _lock_walk(src)
+    _trylock_walk(src) || return false
     prev = nothing # the predecessor's slot for `src`, once past the head
     x = _waiters_head(src)
     while x isa WaitEntry
@@ -621,6 +630,13 @@ function unregister_cancellation!(src::CancellationTokenSource, w::WaitEntry)
                 prev.next = xnext
             end
             wslot.next = nothing
+            # Keep `reg_count` near the length of the list, or the prune
+            # threshold grows with every token change. It can be 0, as a walk's
+            # resync misses concurrent pushes, but can't get to 0 after the
+            # check: only holders of the walk lock lower it.
+            if (@atomic :monotonic src.reg_count) != 0
+                @atomic :monotonic src.reg_count -= UInt32(1)
+            end
             break
         end
         prev = slot
@@ -628,13 +644,15 @@ function unregister_cancellation!(src::CancellationTokenSource, w::WaitEntry)
     end
     wslot.owner = nothing
     _unlock_walk(src)
-    return nothing
+    return true
 end
 
-# Mark the single-use entry `w` as done with its (sticky) source
-# registrations: walks then collect it like an entry of a completed task.
-# For per-call entries (`Experimental.wait_with_timeout`, waitany) whose
-# task may live - and keep registering - indefinitely.
+# Mark `w`, which its task will not arm again, as done with its (sticky)
+# source registrations: cancellation and prune walks then collect it like an
+# entry of a completed task. For entries of tasks that may live - and keep
+# registering - indefinitely: per-call entries
+# (`Experimental.wait_with_timeout`, waitany) and a cached entry that was
+# replaced.
 function retire_cancellation_entry!(w::WaitEntry)
     @atomic :monotonic w.task = nothing
     for slot in slots(w)
@@ -648,7 +666,7 @@ end
 # Never delivers - delivery is `cancel!`'s walk, and any registrant racing
 # a cancellation is covered by its own state recheck.
 @noinline function _try_prune!(src::CancellationTokenSource)
-    _trylock_walk(src) || return nothing  # a running walk collects anyway
+    _trylock_walk(src) || return nothing  # the next death retries, see _note_dead_registration!
     _walk_waiters!(src, 0x00)
     _unlock_walk(src)
     return nothing

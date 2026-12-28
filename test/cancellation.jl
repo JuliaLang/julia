@@ -906,6 +906,28 @@ end
     wait(t)
 end
 
+@testset "waiter registry: token migration does not wait for a walk" begin
+    # `wait` may be called with a spin lock or the iolock held, so it must not
+    # switch tasks before it parks, even if a walk on the previous source is running
+    src1 = CancellationTokenSource()
+    src2 = CancellationTokenSource()
+    c = Channel{Int}(0)
+    t = @async begin
+        take!(c; cancel=CancellationToken(src1))
+        take!(c; cancel=CancellationToken(src2))
+    end
+    @test timedwait(() -> parked_on(t, src1), 10.0) == :ok
+    Base._lock_walk(src1)
+    put!(c, 1)
+    @test timedwait(() -> parked_on(t, src2), 10.0) == :ok
+    Base._unlock_walk(src1)
+    # a prune collects the registration that was left behind
+    Base._try_prune!(src1)
+    @test isempty(registry_entries(src1))
+    put!(c, 2)
+    wait(t)
+end
+
 @testset "waiter registry: pruning" begin
     # entries of completed tasks are pruned once enough dead registrations
     # accumulate (the dead-count threshold), without any cancellation
@@ -935,6 +957,14 @@ end
         end
     end
     @test length(registry_entries(src2)) < 40
+
+    # the entries of tasks that changed their token several times are pruned, too
+    src3 = CancellationTokenSource()
+    toks = repeat([CancellationToken(CancellationTokenSource()), CancellationToken(src3)], 5)
+    for _ in 1:80
+        wait(@async foreach(tok -> wait(@async(nothing); cancel=tok), toks))
+    end
+    @test length(registry_entries(src3)) < 40
 end
 
 @testset "waiter registry: registration racing cancellation" begin

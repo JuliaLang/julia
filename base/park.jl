@@ -325,7 +325,8 @@ function _source_wait_enqueue!(src::CancellationTokenSource, w::WaitEntry, aux::
             end
         end
         # approximate list length, feeding the scaled prune threshold
-        # (resynced by every walk; see _note_dead_registration!)
+        # (resynced by cancellation and prune walks; see
+        # _note_dead_registration!)
         @atomic :monotonic src.reg_count += UInt32(1)
     else
         # Sticky re-arm (already registered): upgrade this thread's
