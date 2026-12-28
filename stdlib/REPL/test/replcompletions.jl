@@ -3108,6 +3108,34 @@ let t = REPLCompletions.repl_eval_ex(
 end
 @test REPLCompletions.repl_eval_ex(:(unlock(global_completion_lock)), @__MODULE__) !== nothing
 
+# Completion follows assignments to globals within the expression (#65998)
+module Issue65998
+    old = Some("old")
+    typed::Float64 = 1.0
+end
+let eval_ex(s) = REPLCompletions.repl_eval_ex(Meta.parse(s), Issue65998)
+    for (s, expected) in (
+            "(new = Some(1); new)." => ["value"],
+            "(new = Some(1))." => ["value"],
+            "(global new = Some(1); new)." => ["value"],
+            "((new, new2) = (1, Some(2)); new2)." => ["value"],
+            "(old = (a=1,); old)." => ["a"],
+            "(old = (a=old,); old.a)." => ["value"],
+            "(new = old; old = (a=1,); new)." => ["value"],
+            "(if rand(Bool); old = (a=1,); end; old)." => ["a", "value"])
+        c, r = test_complete_context(s, Issue65998)
+        @test sort(c) == expected
+    end
+    @test eval_ex("(new = 1; new)") === Core.Const(1)
+    @test eval_ex("(new::Float64 = 1; new)") === Core.Const(1.0)
+    @test eval_ex("(typed = 2; typed)") === Core.Const(2.0)
+    @test eval_ex("(typed += 2; typed)") === Core.Const(3.0)
+    @test eval_ex("(new += 1; new)") === nothing
+    # nothing was assigned
+    @test !isdefined(Issue65998, :new)
+    @test Issue65998.old === Some("old") && Issue65998.typed === 1.0
+end
+
 # Test that `jl_resolve_definition_effects_in_ir` is called correctly and inference doesn't pass unexpected toplevel code
 let s = "(@ccall strlen(\"foo\"::Cstring)::Csize_t).|"
     _, _, res  = test_complete_pos(s)
