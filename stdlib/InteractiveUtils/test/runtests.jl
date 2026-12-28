@@ -816,6 +816,15 @@ end # module ReflectionTest
 @test !isempty(sprint(code_native, f18883, Tuple{}))
 @test !isempty(sprint(code_native, (typeof(f18883),)))
 
+# Issue #54577, the function signature and the locations of variables are debug info
+f54577(x) = x
+@testset "$freflect with debuginfo=:none" for freflect in (code_llvm, code_native)
+    output(debuginfo) = sprint(io -> freflect(io, f54577, (Int,); debuginfo))
+    @test occursin("; Function Signature: ", output(:source))
+    @test !occursin("Function Signature", output(:none))
+    @test !occursin("DEBUG_VALUE", output(:none))
+end
+
 ix86 = r"i[356]86"
 
 if Sys.ARCH === :x86_64 || occursin(ix86, string(Sys.ARCH))
