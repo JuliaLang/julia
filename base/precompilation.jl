@@ -213,13 +213,14 @@ mutable struct PrecompileJob
     verbose_timing::String  # raw payload from the worker subprocess; surfaced in verbose mode
     peak_rss_bytes::UInt64  # max RSS observed by `poll_process_stats!`; 0 on unsupported platforms
     cachefile::Union{Nothing, String}  # the usable cache file that the job found or made
+    unprecompilable::Bool  # the package can't be precompiled by design, as with `__precompile__(false)`
     # notified when the job is done, or earlier for a circular dependency or if the run is stopped
     const done::Base.Event
     const packages::RequestedPackages
     const keep_old_builds::Threads.Atomic{Bool}  # see `compilecache`; the jobs for the same package and flags share it
     const replaces::Union{Nothing, PrecompileJob}  # the finished job of an earlier request for the same version
     PrecompileJob(packages, keep_old_builds=Threads.Atomic{Bool}(false), replaces=nothing) =
-        new(JOB_PENDING, 0.0, "", IOBuffer(), Int32(0), false, "", false, "", UInt64(0), nothing, Base.Event(), packages,
+        new(JOB_PENDING, 0.0, "", IOBuffer(), Int32(0), false, "", false, "", UInt64(0), nothing, false, Base.Event(), packages,
             keep_old_builds, replaces)
 end
 
@@ -1292,7 +1293,7 @@ end
 
 # What this session resolved for everything a worker precompiling `pkg` may load, so that
 # the worker does not look any of it up again. The dependencies of `pkg` are done by now.
-function preresolved_closure(s::PrecompileSession, packages::RequestedPackages, pkg::PkgId)
+function preresolved_closure(s::PrecompileSession, packages::RequestedPackages, jobs::Dict{PkgConfig, PrecompileJob}, (pkg, config)::PkgConfig)
     load_path = Base.load_path()
     # the graph only says what the environment it was built from resolves
     resolved = !isempty(load_path) && abspath(load_path[1]) == packages.env_path
@@ -1300,6 +1301,7 @@ function preresolved_closure(s::PrecompileSession, packages::RequestedPackages, 
     seen = Set{PkgId}(nodes)
     loadable = Vector{PkgId}[]
     extensions = Union{Nothing, Vector{Pair{String, Vector{PkgId}}}}[]
+    unprecompilable = Bool[]
     i = 0
     while i < length(nodes)
         node = nodes[i += 1]
@@ -1310,6 +1312,8 @@ function preresolved_closure(s::PrecompileSession, packages::RequestedPackages, 
         end
         push!(loadable, resolved ? get(Vector{PkgId}, packages.loadable, node) : PkgId[])
         push!(extensions, resolved ? get(packages.extensions, node, nothing) : nothing)
+        job = get(jobs, (node, config), nothing)
+        push!(unprecompilable, job !== nothing && job.unprecompilable)
     end
     sourcespecs = Vector{Union{Nothing, Base.PkgLoadSpec}}(nothing, length(nodes))
     cachefiles = Vector{Union{Nothing, String}}(nothing, length(nodes))
@@ -1322,7 +1326,7 @@ function preresolved_closure(s::PrecompileSession, packages::RequestedPackages, 
         path === nothing || checked_now!(s, path) || (cachefiles[i] = nothing)
     end
     return Base.PreresolvedPkg[
-        Base.PreresolvedPkg(nodes[i], loadable[i], sourcespecs[i], cachefiles[i], UInt128(0), extensions[i])
+        Base.PreresolvedPkg(nodes[i], loadable[i], sourcespecs[i], cachefiles[i], UInt128(0), extensions[i], unprecompilable[i])
         for i in eachindex(nodes)]
 end
 
@@ -2933,6 +2937,7 @@ function spawn_precompile_tasks!(s::PrecompileSession, packages::RequestedPackag
                     @lock s.print_lock begin
                         Base.@logmsg s.logcalls "Disabled precompiling $(repr(MIME"text/plain"(), pkg)) since the text `__precompile__(false)` was found in file."
                     end
+                    job.unprecompilable = true
                     # The request ends only after these. If it was merged into a run, the monitor
                     # that shows the progress returns when this task ends, so wait for them here.
                     foreach(dep -> wait(jobs[(dep, config)].done), deps)
@@ -3056,11 +3061,12 @@ function spawn_precompile_tasks!(s::PrecompileSession, packages::RequestedPackag
                             Base.compilecache(pkg, sourcespec, std_wr, std_wr, !s.ignore_loaded;
                                               flags=flags_, cacheflags, loadable_exts, signal_channel=make_signal_channel(),
                                               pid_channel=pid_ch, report_timing=true,
-                                              preresolved=preresolved_closure(s, packages, pkg),
+                                              preresolved=preresolved_closure(s, packages, jobs, pkg_config),
                                               job.keep_old_builds)
                         end
                         if ret isa Exception
                             mark_soft_error!(job)
+                            job.unprecompilable = Base.precompilableerror(ret)
                             !s.fancyprint && !s.brief && BG.monitoring && @lock s.print_lock begin
                                 println(s.logio, timing_string(t), color_string("  ? ", Base.warn_color(), s.hascolor), name)
                             end
