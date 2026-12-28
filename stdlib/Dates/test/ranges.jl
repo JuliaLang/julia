@@ -628,6 +628,14 @@ a = Dates.Time(23, 1, 1)
 
     @test length(utm_typemax:Millisecond(1):utm_typemax) == 1
     @test length(utm_typemin:-Millisecond(1):utm_typemin) == 1
+
+    # Steps of a Time range whose length in nanoseconds overflows Int64
+    for step in (Hour(5124096), Hour(Int64(2)^51), Minute(typemax(Int64)), Nanosecond(typemax(Int64)))
+        @test collect(Time(0):step:Time(1)) == [Time(0)]
+        @test collect(Time(1):-step:Time(0)) == [Time(1)]
+        @test isempty(Time(1):step:Time(0))
+        @test !(Time(0, 25, 26, 290, 448, 384) in Time(0):step:Time(1))
+    end
 end
 
 # Issue #45816
