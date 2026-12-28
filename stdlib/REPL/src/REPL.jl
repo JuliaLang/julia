@@ -233,7 +233,14 @@ end
 const softscope! = softscope
 
 function print_qualified_access_warning(mod::Module, owner::Module, name::Symbol)
-    @warn string(name, " is defined in ", owner, " and is not public in ", mod) maxlog = 1 _id = string("repl-warning-", mod, "-", owner, "-", name) _line = nothing _file = nothing _module = nothing
+    origin = string("defined in ", owner)
+    if nameof(owner) === name && isdefinedglobal(owner, name) && getglobal(owner, name) === owner
+        # `name` is the binding that the module `owner` has for itself, but "X is defined in X"
+        # tells the user nothing, so refer to the parent of `owner` if it has one.
+        origin = Base.moduleroot(owner) === owner ? "a separate module" :
+            string("defined in ", parentmodule(owner))
+    end
+    @warn string(name, " is ", origin, " and is not public in ", mod) maxlog = 1 _id = string("repl-warning-", mod, "-", owner, "-", name) _line = nothing _file = nothing _module = nothing
 end
 
 function has_ancestor(query::Module, target::Module)
