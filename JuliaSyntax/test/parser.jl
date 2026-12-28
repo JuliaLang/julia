@@ -184,6 +184,7 @@ tests = [
         # `..` may be directly followed by the operand-starting operators `: :: $ '`
         "a..:b"      => "(call-i a (DotsIdentifier-2) (quote-: b))"
         "'a'..'b'"   => "(call-i (char 'a') (DotsIdentifier-2) (char 'b'))"
+        "'a'..'\\n'"  => "(call-i (char 'a') (DotsIdentifier-2) (char '\\n'))"
         "a..\$b"     => "(call-i a (DotsIdentifier-2) (\$ b))"
         "a..::b"     => "(call-i a (DotsIdentifier-2) (::-pre b))"
         "a.. .+b"    => "(call-i a (DotsIdentifier-2) (dotcall-pre + b))"
@@ -358,6 +359,7 @@ tests = [
         "a::b"     =>  "(::-i a b)"
         "a::b::c"  =>  "(::-i (::-i a b) c)"
         "a->b"     =>  "(-> (tuple a) b)"
+        ":...->b"  =>  "(-> (tuple (quote-: (DotsIdentifier-3))) b)"
         "(a,b)->c" =>  "(-> (tuple-p a b) c)"
         "(a;b=1)->c" =>  "(-> (tuple-p a (parameters (= b 1))) c)"
         "x::T->c"  =>  "(-> (tuple (::-i x T)) c)"

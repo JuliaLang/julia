@@ -224,6 +224,7 @@ end
 Ideally a lexer is stateless but some state is needed here for:
 * Disambiguating cases like x' (adjoint) vs 'x' (character literal)
 * Tokenizing code within string interpolations
+* Telling apart `.`, `..` and `...`, which are emitted as single dots
 """
 mutable struct Lexer{IO_t <: IO}
     io::IO_t
@@ -231,6 +232,7 @@ mutable struct Lexer{IO_t <: IO}
     token_startpos::Int
 
     last_token::Kind
+    ndots::Int # If `last_token` is K".": the number of dots so far in `.`, `..` or `...`
     string_states::Vector{StringState}
     chars::Tuple{Char,Char,Char,Char}
     charspos::Tuple{Int,Int,Int,Int}
@@ -261,7 +263,7 @@ function Lexer(io::IO)
         end
     end
     Lexer(io, position(io),
-                  K"error", Vector{StringState}(),
+                  K"error", 0, Vector{StringState}(),
                   (c1,c2,c3,c4), (p1,p2,p3,p4))
 end
 Lexer(str::AbstractString) = Lexer(IOBuffer(str))
@@ -935,7 +937,8 @@ function lex_minus(l::Lexer)
         else
             return emit(l, K"ErrorInvalidOperator") # "--" is an invalid operator
         end
-    elseif l.last_token != K"." && accept(l, '>')
+    elseif !(l.last_token == K"." && l.ndots == 1) && accept(l, '>')
+        # There is no `.->`, but `->` can follow a quoted `...`, as in `:...->x`
         return emit_operator(l, K"->", PREC_ARROW)
     elseif accept(l, '%')
         return emit_wrapping_operator_or_compound_assign(l, K"-%", PREC_PLUS)
@@ -1105,7 +1108,8 @@ function lex_prime(l)
     if l.last_token == K"Identifier"         ||
          is_contextual_keyword(l.last_token) ||
          is_word_operator(l.last_token)      ||
-         l.last_token == K"."                ||
+         # A character literal can follow the operator `..`, as in `'a'..'b'`
+         (l.last_token == K"." && l.ndots != 2) ||
          l.last_token ==  K")"               ||
          l.last_token ==  K"]"               ||
          l.last_token ==  K"}"               ||
@@ -1185,6 +1189,8 @@ function lex_dot(l::Lexer)
         # Only start a numeric constant if the previous token wasn't a dot
         return lex_digit(l, K"Float")
     else
+        # As in the parser, `....` is `...` and `.`
+        l.ndots = l.last_token == K"." && l.ndots < 3 ? l.ndots + 1 : 1
         return emit(l, K".")
     end
 end
