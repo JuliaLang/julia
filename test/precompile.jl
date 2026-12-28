@@ -253,6 +253,19 @@ precompile_test_harness(false) do dir
                       Tuple{typeof(Base.include), Module, String}, Core.svec())
               end
 
+              # issue #52915
+              const linfos52915 = [
+                  # the last one is of a method of this module, the others are not
+                  Base.specialize_method(which(sig), sig, Core.svec()) for sig in Any[
+                      Tuple{typeof(Base.include), Module, String},
+                      Tuple{typeof(Base.include), Module, SubString{String}},
+                      Tuple{typeof(Base.include), Module, Union{String, SubString{String}}},
+                      Tuple{typeof(Base.include), Module, SubString{T}} where T<:AbstractString,
+                      Tuple{typeof(Base.include), Module, SubString{T}} where T<:Union{String, SubString{String}},
+                      Tuple{typeof(foo), Int}]]
+              const oids52915 = map(objectid, linfos52915)
+              const dict52915 = IdDict{Core.MethodInstance,Int}(mi => i for (i, mi) in pairs(linfos52915))
+
               g() = override(1.0)
               Test.@test g() === 2.0 # compile this
               gnc() = overridenc(1.0)
@@ -339,6 +352,11 @@ precompile_test_harness(false) do dir
     @eval $Foo2.overridenc(::Int) = rand() + 97.0
     @eval $Foo2.overridenc(::Float32) = rand() + 100.0
 
+    # Issue #52915: `Foo` has the same specializations, but with another name for the type variable
+    linfos52915 = [Base.specialize_method(which(sig), sig, Core.svec()) for sig in Any[
+        Tuple{typeof(Base.include), Module, SubString{S}} where S<:AbstractString,
+        Tuple{typeof(Base.include), Module, SubString{S}} where S<:Union{String, SubString{String}}]]
+
     Foo = Base.require(Main, Foo_module)
     Base.invokelatest() do # use invokelatest to see the results of loading the compile
         @test Foo.foo(17) == 18
@@ -374,6 +392,12 @@ precompile_test_harness(false) do dir
         @test hash(gr) == hash(fresh)
         @test Foo.dict54932[gr] === :found
         @test Foo.dict54932[fresh] === :found
+
+        # Issue #52915
+        @test Foo.linfos52915[4] === linfos52915[1]
+        @test Foo.linfos52915[5] === linfos52915[2]
+        @test map(objectid, Foo.linfos52915) == Foo.oids52915
+        @test [get(Foo.dict52915, mi, 0) for mi in Foo.linfos52915] == 1:6
 
         @test Foo.x28998[end] == 6
 

@@ -3094,6 +3094,14 @@ JL_DLLEXPORT uintptr_t jl_type_hash(jl_value_t *v) JL_NOTSAFEPOINT
     return type_hash(v, 0);
 }
 
+// `jl_type_hash(v)`, or if that is 0, a hash that may differ between some types that are `==`,
+// such as `Tuple{Union{A,B}}` and `Union{Tuple{A},Tuple{B}}`, but not if only the names of
+// typevars differ
+uintptr_t jl_type_hash_nofail(jl_value_t *v) JL_NOTSAFEPOINT
+{
+    return type_hash(v, 1);
+}
+
 static unsigned typekey_hash(jl_typename_t *tn, jl_value_t **key, size_t n, int nofail) JL_NOTSAFEPOINT
 {
     assert(tn != jl_type_typename || n == 0 || key[0] != jl_bottom_type); // `TypeEq{Union{}}` gets returned directly by `jl_wrap_Type`, so the hash isn't relevant to compute here

@@ -571,6 +571,16 @@ static uintptr_t NOINLINE jl_object_id__cold(uintptr_t tv, jl_value_t *v) JL_NOT
             jl_module_t *m = (jl_module_t*)v;
             return m->hash;
         }
+        if (dt == jl_method_instance_type) {
+            jl_method_instance_t *mi = (jl_method_instance_t*)v;
+            jl_value_t *def = mi->def.value;
+            jl_value_t *types = mi->specTypes;
+            // When a package image is loaded, a MethodInstance of a method from another image is
+            // replaced by the one that this session has for the same `def` and equal `specTypes`,
+            // so its id must depend on nothing else. (The fields are NULL before initialization.)
+            if (def != NULL && types != NULL && jl_is_method(def))
+                return bitmix(jl_object_id(def), jl_type_hash_nofail(types));
+        }
         uintptr_t bits = jl_astaggedvalue(v)->header;
         if (bits & GC_PERM)
             return ((uintptr_t*)v)[-2];
