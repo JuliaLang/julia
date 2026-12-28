@@ -7592,6 +7592,57 @@ let m = only(methods(pinnedstaged62001))
     @test any(v -> v === X, retvals)
 end
 
+# The bound of a static parameter `P<:Tuple{T,T}` does not tell that `T` is concrete if the
+# method has a `v::Vector{T}` too
+struct DiagonalSparams; x; v; end
+diagonal_sparam_same(::Tuple{T,T}) where {T} = true
+diagonal_sparam_same(::Tuple) = false
+diagonal_sparam(x::P, v::Vector{T}) where {T,P<:Tuple{T,T}} = P
+diagonal_sparam_egal(x::P, v::Vector{T}) where {T,P<:Tuple{T,T}} = P === Tuple{Int,Float64}
+diagonal_sparam_assert(x::P, v::Vector{T}) where {T,P<:Tuple{T,T}} = P::Type{Tuple{Int,Float64}}
+diagonal_sparam_type(::Type{P}, v::Vector{T}) where {T,P<:Tuple{T,T}} = P === Tuple{Any,Any}
+diagonal_sparam_nested(x::Q, v::Vector{T}) where {T,P<:Tuple{T,T},Q<:Vector{P}} = Q === Vector{Tuple{Int,Float64}}
+diagonal_sparam_lower(x::P, y::T) where {T>:Int,P<:Tuple{T,Vararg{T}}} = P === Tuple{Int}
+diagonal_sparam_ccall(x, v::Vector{T}) where {T} =
+    diagonal_sparam_same(ccall(:jl_call1, Ref{Tuple{T,T}}, (Any, Any), identity, x))
+diagonal_sparam_ccall_bound(x::P, v::Vector{T}) where {T,P<:Tuple{T,T}} =
+    diagonal_sparam_same(ccall(:jl_call1, Ref{P}, (Any, Any), identity, x))
+diagonal_sparam_float_int_vector(::Tuple{Float64,Int,Vector{Int}}) = true
+diagonal_sparam_ccall_chain(x, v::Vector{T}, w::Vector{W}) where {T,V<:T,W>:V} =
+    diagonal_sparam_float_int_vector(ccall(:jl_call1, Ref{Tuple{Float64,T,Vector{W}}}, (Any, Any), identity, x))
+let x = DiagonalSparams((1, 2.0), Any[])
+    f1(x) = diagonal_sparam_egal(x.x, x.v)
+    @test f1(x)
+    f2(x) = diagonal_sparam_assert(x.x, x.v)
+    @test f2(x) === Tuple{Int,Float64} # was compiled as unreachable
+    f3(x) = diagonal_sparam_type(x.x, x.v)
+    @test f3(DiagonalSparams(Tuple{Any,Any}, Any[]))
+    f4(x) = diagonal_sparam_nested(x.x, x.v)
+    @test f4(DiagonalSparams([(1, 2.0)], Any[]))
+    f5(x) = diagonal_sparam_ccall(x.x, x.v)
+    @test !f5(x)
+    f6(x) = diagonal_sparam_ccall_bound(x.x, x.v)
+    @test !f6(x)
+    # type intersection returns the bounds `Int<:T<:Tuple` for this call
+    f7(x) = diagonal_sparam_lower(x.x::Tuple, x.v::Tuple)
+    @test f7(DiagonalSparams((1,), (1, 2)))
+    # `T` is not in the lower bound of `W` itself
+    f8(x) = diagonal_sparam_ccall_chain(x.x, x.v, x.v)
+    @test f8(DiagonalSparams((1.0, 1, [1]), Int[]))
+end
+@test Base.infer_return_type(diagonal_sparam, (Any, Any)) == Type{P} where P<:Tuple{Any,Any}
+# `T` can also be a variable of the argument types
+diagonal_sparam_any(x::P, v) where {P} = P
+@test Base.infer_return_type(diagonal_sparam_any, Tuple{Tuple{T,T},Vector{T}} where T) == Type{P} where P<:Tuple{Any,Any}
+diagonal_sparam_bound(x::P, v::Vector{T}) where {T<:Integer,P<:Tuple{T,Vararg{T}}} = P
+@test Base.infer_return_type(diagonal_sparam_bound, (Any, Any)) == Type{P} where P<:Tuple{Integer,Vararg{Integer}}
+# `T` has to be concrete here
+diagonal_sparam_really(::Type{P}, i::Int) where {T,P<:Tuple{T,T}} = P
+@test Base.infer_return_type(diagonal_sparam_really, (Any, Int)) == Type{P} where {T,P<:Tuple{T,T}}
+# `T` is not repeated in the signature, but in the type of the `ccall`
+diagonal_sparam_ccall_once(::Tuple{T,S}, x) where {T,S<:T} = ccall(:jl_call1, Ref{Tuple{T,T}}, (Any, Any), identity, x)
+@test Base.infer_return_type(diagonal_sparam_ccall_once, (Any, Any)) === Tuple{Any,Any}
+
 # Closed type-valued arguments should make `Core.Typeof` infer the `TypeEgal` branch.
 @test @inferred(Core.has_free_typevars(Pair)) === false
 @test @inferred(Core.Typeof(Pair)) === Core.TypeEgal{Pair}
@@ -8542,9 +8593,184 @@ end
     Val(countvars50037(1, var))
 end == Val{1}
 
+# `T` is not diagonal in `Type{Tuple{T,T}}`, so it says nothing about the types of the elements of `x::t`
+struct AssertDiagonal; x; t::Type; end
+same_eltypes_asserted(::Tuple{T,T}) where T = true
+same_eltypes_asserted(::Tuple) = false
+int_and_float(::Tuple{Int,Float64}) = true
+two_ints_and_vector(::Tuple{Int,Int,Vector{Int}}) = true
+float_int_vector(::Tuple{Float64,Int,Vector{Int}}) = true
+assert_diagonal(f, x, t::Type{Tuple{T,T}}) where T = f(x::t)
+assert_bounded(f, x, t::Type{Tuple{S,T}}) where {T,S<:T} = f(x::t)
+assert_lower_bounded(f, x, t::Type{Tuple{T,T,Vector{S}}}) where {T,S>:T} = f(x::t)
+assert_chain(f, x, t::Type{Tuple{Float64,T,Vector{W}}}) where {T,V<:T,W>:V} = f(x::t)
+is_int_type(::Type{Int}) = true
+assert_union(f, x, t::Union{Type{Tuple{T}},Type{Type{V}}}) where {T<:Real,V>:T} = f(x::t)
+const OptionalDiagonal = Type{Tuple{Tuple{T,T},Union{Nothing,Vector{S}}}} where {T,S<:Vector{T}}
+assert_optional(@nospecialize(x), @nospecialize(t::OptionalDiagonal)) =
+    (y = x::t; y isa Tuple{Any,Nothing} && y isa Tuple{Tuple{Int,Float64},Nothing})
+isa_vararg_tuple(x, t::Type{Tuple{Vararg{T}}}) where T = x isa t
+let x = AssertDiagonal((1, 2.0), Tuple{Any,Any})
+    f1(x) = assert_diagonal(same_eltypes_asserted, x.x, x.t)
+    @test !f1(x)
+    f2(x) = assert_diagonal(int_and_float, x.x, x.t)
+    @test f2(x) # was compiled as unreachable
+    f3(x) = assert_bounded(same_eltypes_asserted, x.x, x.t)
+    @test !f3(x)
+    f4(x) = assert_lower_bounded(two_ints_and_vector, x.x, x.t)
+    @test f4(AssertDiagonal((1, 1, [1]), Tuple{Int,Int,Vector{Int}}))
+    f5(x) = isa_vararg_tuple(x.x::Tuple{Int,Float64}, x.t)
+    @test f5(AssertDiagonal(x.x, Tuple))
+    @test !f5(AssertDiagonal(x.x, Tuple{Vararg{Int}})) # not every `t` contains `x`
+    f6(x) = assert_chain(float_int_vector, x.x, x.t)
+    @test f6(AssertDiagonal((1.0, 1, [1]), Tuple{Float64,Int,Vector{Int}}))
+    f7(x) = assert_union(is_int_type, x.x, x.t)
+    @test f7(AssertDiagonal(Int, Type{Int}))
+    f8(x) = assert_optional(x.x, x.t::OptionalDiagonal)
+    @test f8(AssertDiagonal(((1, 2.0), nothing), Tuple{Tuple{Any,Any},Union{Nothing,Vector{Vector{Any}}}}))
+end
+let instanceof_tfunc = Compiler.instanceof_tfunc
+    @test instanceof_tfunc(Type{Tuple{T,T}} where T) === (Tuple{Any,Any}, false, false, true)
+    @test instanceof_tfunc(Type{Tuple{T,T}} where T<:Int) === (Tuple{Int,Int}, false, false, true)
+    @test instanceof_tfunc(Type{Tuple{Vararg{T}}} where T) === (Tuple, false, false, true)
+    @test instanceof_tfunc(Type{Tuple{Int,Vararg{T,2}}} where T<:Real)[1] === Tuple{Int,Real,Real}
+    # variables that also occur in an invariant parameter stay
+    @test instanceof_tfunc(Type{Tuple{T,T,Vector{T}}} where T)[1] == Tuple{T,T,Vector{T}} where T
+    @test instanceof_tfunc(Type{Tuple{T,T,S,Vector{S}}} where {T,S})[1] == Tuple{Any,Any,S,Vector{S}} where S
+    @test instanceof_tfunc(Union{Type{Tuple{T,T}},Type{Vector{T}}} where T)[1] == Union{Tuple{Any,Any},Vector}
+    # a `Union` in the parameter becomes a part of another one
+    @test Tuple{Int,Int,Float64} <:
+        instanceof_tfunc(Union{Type{Int},Type{Union{Tuple{S,T,T},Vector{T}}}} where {T,S<:T})[1]
+    # those of the parameter itself too
+    @test instanceof_tfunc(Type{Tuple{T,T,Tuple{S,S} where S}} where T)[1] == Tuple{Any,Any,Tuple{S,S} where S}
+    # variables that depend on each other
+    @test instanceof_tfunc(Type{Tuple{S,T}} where {T,S<:T})[1] === Tuple{Any,Any}
+    @test instanceof_tfunc(Union{Type{Tuple{S,T}},Type{Tuple{S,T,T}}} where {T,S<:T})[1] ===
+        Union{Tuple{Any,Any},Tuple{Any,Any,Any}}
+    @test instanceof_tfunc(Type{R} where {T,S<:T,R<:Tuple{S,T}})[1] === Tuple{Any,Any}
+    @test instanceof_tfunc(Type{Tuple{Union{T,Vector{S}},T,S,S}} where {T,S})[1] === NTuple{4,Any}
+    @test Tuple{Int,Int,Type{Int},Type{Int}} <:
+        instanceof_tfunc(Type{Tuple{T,T,S,S}} where {T,S<:Type{T}})[1]
+    # the result must still be right as a parameter of another type
+    @test Tuple{Tuple{Int,Float64,Vector{Real}}} <:
+        Tuple{instanceof_tfunc(Type{Tuple{T,T,Vector{S}}} where {T,S>:T})[1]}
+    @test Tuple{Tuple{Float64,Int,Vector{Int}}} <:
+        Tuple{instanceof_tfunc(Type{Tuple{Float64,T,Vector{W}}} where {T,V<:T,W>:V})[1]}
+    @test Tuple{Type{Int}} <:
+        Tuple{instanceof_tfunc(Union{Type{Tuple{T}},Type{Type{V}}} where {T<:Real,V>:T})[1]}
+    # a variable that has no value
+    @test instanceof_tfunc(Type{Tuple{T,T}} where T<:Union{})[1] <: Tuple{Any,Any}
+end
+
 # Issue #52168
 f52168(x, t::Type) = x::NTuple{2, Base.inferencebarrier(t)::Type}
 @test f52168((1, 2.), Any) === (1, 2.)
+
+# A field or element of type `Tuple{T,T}` does not tell that `T` is concrete
+struct DiagonalField{T}
+    x
+    y::Tuple{T,T}
+    z
+    DiagonalField{T}(x, y) where T = new{T}(x, y)
+end
+mutable struct MutableDiagonalField{T}
+    const x
+    y::Tuple{T,T}
+    MutableDiagonalField{T}(x) where T = new{T}(x)
+    MutableDiagonalField{T}(x, y) where T = new{T}(x, y)
+end
+struct DiagonalFieldBound{T,S<:Tuple{T,T}}; y::Vector{S}; end
+struct DiagonalFieldLowerBound{T,S>:T}; y::Tuple{T,T,Vector{S}}; end
+struct DiagonalUnionField{T}; y::Union{Tuple{T,T},Vector{T}}; end
+struct DiagonalNestedUnionField{T,S<:T}; y::Tuple{Tuple{S,T},Union{Nothing,Vector{T}}}; end
+struct DiagonalTupleBoundField{T,S<:Tuple{T}}; y::Tuple{S,T,Union{Nothing,Vector{T}}}; end
+struct DiagonalVectorBoundField{T,S<:Vector{T}}; y::Tuple{Tuple{T,T},Union{Nothing,Vector{S}}}; end
+struct DiagonalChainedBoundField{T,S<:Tuple{T,T},V<:Union{S,Vector{T}}}; y::Tuple{V,Int}; end
+struct DiagonalFieldInt{T<:Int}; x; y::Tuple{T,T}; DiagonalFieldInt{T}(x) where T = new{T}(x); end
+is_diagonal(::Tuple{T,T}) where T = true
+is_diagonal(::Tuple) = false
+@eval new_diagonal_field(T, x, y) = $(Expr(:new, :(DiagonalField{T}), :x, :y))
+@eval new_undef_diagonal_field(T, x) = $(Expr(:new, :(MutableDiagonalField{T}), :x))
+@eval isdefined_diagonal_field(T, x) = isdefined($(Expr(:new, :(DiagonalFieldInt{T}), :x)), :y)
+let AnyTuple = Tuple{Any,Any}, OC = Core.OpaqueClosure{Tuple{},Tuple{T,T}} where T
+    # fields
+    @test Base.infer_return_type(x -> x.y, (DiagonalField,)) === AnyTuple
+    @test Base.infer_return_type(x -> x.y, (DiagonalField{<:Real},)) === Tuple{Real,Real}
+    @test AnyTuple <: Base.infer_return_type(getfield, (Pair{Tuple{T,T},Int} where T, Int))
+    @test Vector{Tuple{Int,Float64}} <: Base.infer_return_type(x -> x.y, (DiagonalFieldBound,))
+    @test Base.infer_return_type(first, (Tuple{Tuple{T,T},Vector{T}} where T,)) === AnyTuple
+    @test Base.infer_return_type(x -> x.a, (@NamedTuple{a::Tuple{T,T}} where T,)) === AnyTuple
+    @test Compiler.getfield_tfunc(Compiler.fallback_lattice, Pair{Tuple{Vararg{Tuple{T}}},Int} where T<:Union{},
+        Const(1)) <: Tuple # a variable bounded by `Union{}`
+    @test Compiler.getfield_tfunc(Compiler.fallback_lattice, Pair{Tuple{Vararg{Tuple{S}}},T} where {T<:Union{},S<:T},
+        Const(1)) <: Tuple
+    @test Tuple{Int,Int,Tuple{Int,Float64}} <: Compiler.getfield_tfunc(Compiler.fallback_lattice,
+        Pair{Tuple{T,T,Tuple{A,B}},A} where {T,B,A<:B}, Const(1)) # a variable bounded by another one
+    @test Tuple{Int,Int,Int,Float64} <: Compiler.getfield_tfunc(Compiler.fallback_lattice,
+        Pair{Tuple{Union{T,Vector{S}},T,S,S},S} where {T,S}, Const(1)) # `S` is diagonal once `T` is `Any`
+    # each part of a `Union` must be right on its own
+    @test Tuple{Int,Float64} <: Base.infer_return_type(x -> x.y::Tuple, (DiagonalUnionField,))
+    # the type must still be right as a parameter of another type
+    @test Tuple{Tuple{Int,Int,Vector{Int}}} <: Tuple{Base.infer_return_type(x -> x.y, (DiagonalFieldLowerBound,))}
+    @test Tuple{Vector{Int}} <: Tuple{Compiler.getfield_tfunc(Compiler.fallback_lattice,
+        Pair{Union{Tuple{T},Vector{S}},T} where {T,S>:T}, Const(1))}
+    # type intersection can return bounds that exclude each other
+    @test Tuple{Int} <: Compiler.getfield_tfunc(Compiler.fallback_lattice,
+        Tuple{Tuple{T,Vararg{T}},T} where Int<:T<:Tuple, Const(1))
+    # variables that are not diagonal and those that the type of the field binds itself stay
+    @test Compiler.getfield_tfunc(Compiler.fallback_lattice, Pair{Tuple{T,T,Vector{T}},T} where T, Const(1)) ==
+        Tuple{T,T,Vector{T}} where T
+    @test Compiler.getfield_tfunc(Compiler.fallback_lattice, Pair{Tuple{S,S,Vector{T}} where S,T} where T, Const(1)) ==
+        Tuple{S,S,Vector{T}} where {S,T}
+    # elements of a `Memory`
+    @test Base.infer_return_type(x -> x[1], (Memory{Union{Nothing,Tuple{T,T}}} where T,)) === Union{Nothing,AnyTuple}
+    @test Base.infer_return_type(x -> x[1], (Vector{NTuple{N,T}} where {N,T},)) == Tuple
+    # fields of a `PartialStruct`
+    @test Base.infer_return_type((T, x, y) -> new_diagonal_field(T, x, y).y, (Type, Any, Any)) === AnyTuple
+    @test Base.infer_return_type((T, x, y) -> new_diagonal_field(T, x, y).y, (Type, Any, Tuple{Int,Float64})) ===
+        Tuple{Int,Float64}
+    @test Base.infer_return_type((Type, Bool)) do T, c
+        x = c ? new_diagonal_field(T, 1, (1, 2.0)) : new_diagonal_field(T, 1, (2.0, 1))
+        return x.y
+    end === AnyTuple
+    @test Base.infer_return_type((T, x) -> new_undef_diagonal_field(T, x).y, (Type, Int)) === AnyTuple
+    @test Base.infer_return_type(x -> isdefined(x, :z) ? x.y : (1, 2), (DiagonalField,)) === AnyTuple
+    @test Base.infer_return_type(x -> x.x isa Int ? x.y : (1, 2), (DiagonalField,)) === AnyTuple
+    # splatting
+    @test Base.infer_return_type(x -> tuple(x...)[1], (Tuple{Tuple{T,T},Vector{T}} where T,)) === AnyTuple
+    @test AnyTuple <: Base.infer_return_type(x -> tuple(x...)[1],
+        (Union{Tuple{Tuple{T,T},Int},Tuple{Vector{T},Int}} where T,))
+    # opaque closures
+    @test Base.infer_return_type(f -> f(), (OC,)) === AnyTuple
+    @test Type{AnyTuple} <: Base.infer_return_type(f -> Compiler.return_type(f, Tuple{}), (OC,))
+    @test Base.infer_return_type(f -> Compiler.return_type(f, Tuple{Int,Float64}),
+        (Core.OpaqueClosure{Tuple{T,T},Bool} where T,)) !== Core.TypeofBottom
+end
+let v = Any[DiagonalField{Any}(1, (1, 2.0)), MutableDiagonalField{Any}(1, (1, 1))]
+    f(v) = (y = (v[1]::DiagonalField).y; (y isa Tuple{Int,Float64}, is_diagonal(y)))
+    @test f(v) === (true, false)
+    g(v) = (x = v[2]::MutableDiagonalField; setfield!(x, :y, (1, 2.0)); x.y)
+    @test g(v) === (1, 2.0) # was compiled as unreachable
+    @test !isdefined_diagonal_field(Union{}, 1) # the type of the field is `Union{}`, not `Tuple{Int,Int}`
+end
+let v = Any[DiagonalFieldLowerBound{Int,Int}((1, 1, [1])), DiagonalUnionField{Any}((1, 2.0))]
+    two_ints(::Tuple{Int,Int,Vector{Int}}) = true
+    f(v) = two_ints((v[1]::DiagonalFieldLowerBound).y)
+    @test f(v)
+    g(v) = (y = (v[2]::DiagonalUnionField).y::Tuple; (y isa Tuple{Int,Float64}, is_diagonal(y)))
+    @test g(v) === (true, false)
+    # no bound adds another `T`, which would be wrong once a type check excludes the `Vector{T}`
+    k(v) = (y = (v[1]::DiagonalNestedUnionField).y; y isa Tuple{Any,Nothing} && y isa Tuple{Tuple{Int,Float64},Nothing})
+    @test k(Any[DiagonalNestedUnionField{Any,Int}(((1, 2.0), nothing))])
+    l(v) = (y = (v[1]::DiagonalTupleBoundField).y; y isa Tuple{Any,Any,Nothing} && y isa Tuple{Tuple{Int},Float64,Nothing})
+    @test l(Any[DiagonalTupleBoundField{Any,Tuple{Any}}(((1,), 2.0, nothing))])
+    # the `Vector{T}` in the bound of `S` does not keep `T` from being diagonal once the `Vector{S}` is excluded
+    m(v) = (y = (v[1]::DiagonalVectorBoundField).y; y isa Tuple{Any,Nothing} && y isa Tuple{Tuple{Int,Float64},Nothing})
+    @test m(Any[DiagonalVectorBoundField{Any,Vector{Any}}(((1, 2.0), nothing))])
+    # the bound of `S`, which the one of `V` contains, adds no `T` either
+    n(v) = (y = (v[1]::DiagonalChainedBoundField).y; y isa Tuple{Tuple,Int} && y isa Tuple{Tuple{Int,Float64},Int})
+    @test n(Any[DiagonalChainedBoundField{Any,Tuple{Int,Float64},Tuple{Int,Float64}}(((1, 2.0), 3))])
+end
 
 # Issue #27031
 let x = 1, _Any = Any
@@ -8553,6 +8779,81 @@ let x = 1, _Any = Any
     @noinline notsame27031(tt::Tuple{T, S}) where {T, S} = "OK"
     foo27031() = bar27031((x, 1.0), Val{_Any})
     @test foo27031() == "OK"
+end
+
+# An argument `p::Tuple{T,T}` does not tell that `T` is concrete if the method has a `v::Vector{T}` too
+struct DiagonalArgs; p::Tuple{Any,Any}; v::Vector; end
+same_eltypes(::Tuple{T,T}) where T = true
+same_eltypes(::Tuple) = false
+diagonal_arg(p::Tuple{T,T}, v::Vector{T}) where T = p
+diagonal_arg_really(p::Tuple{T,T}, i::Int) where T = p
+diagonal_arg_isa(p::Tuple{T,T}, v::Vector{T}) where T = (p isa Tuple{Int,Float64}, same_eltypes(p))
+diagonal_arg_assert(p::Tuple{T,T}, v::Vector{T}) where T = p::Tuple{Int,Float64}
+@noinline diagonal_arg_cond(p::Tuple{T,T}, v::Vector{T}) where T = p isa Tuple{Int,Any}
+diagonal_arg_union(p::Union{Tuple{T,T},Vector{T}}, v::Vector{T}) where T = same_eltypes(p::Tuple)
+float_int_and_vector(::Tuple{Float64,Int,Vector{Int}}) = true
+diagonal_arg_chain(p::Tuple{Float64,T,Vector{W}}, v::Vector{T}) where {T,V<:T,W>:V} = float_int_and_vector(p)
+diagonal_arg_bounded(p::Tuple{S,T}, i::Int) where {T,S<:T} = same_eltypes(p)
+diagonal_arg_optional(p::Tuple{T,V,Union{Nothing,Pair{S,S}}}, i::Int) where {T,S<:T,V} =
+    p isa Tuple{Int,Any,Any} && p isa Tuple{Int,String,Pair{Integer,Integer}}
+let x = DiagonalArgs((1, 2.0), Any[])
+    f1(x) = diagonal_arg_isa(x.p, x.v)
+    @test f1(x) === (true, false)
+    f2(x) = diagonal_arg_assert(x.p, x.v)
+    @test f2(x) === (1, 2.0) # was compiled as unreachable
+    # what the caller knows about the argument after the call
+    f3(x) = (p = x.p; diagonal_arg_cond(p, x.v); same_eltypes(p))
+    @test !f3(x)
+    f4(x) = (p = x.p; diagonal_arg_cond(p, x.v) ? same_eltypes(p) : nothing)
+    @test f4(x) === false
+    f5(x) = (diagonal_arg_cond(x.p, x.v); same_eltypes(x.p))
+    @test !f5(x)
+    f6(x) = diagonal_arg_union(x[1], x[2])
+    @test !f6(Any[(1, 2.0), Any[]])
+    f7(x) = diagonal_arg_chain(x[1], x[2])
+    @test f7(Any[(1.0, 1, [1]), Int[]])
+    f8(x) = diagonal_arg_bounded(x[1], x[2])
+    @test !f8(Any[(1, 2.0), 1])
+    f9(x) = diagonal_arg_optional(x[1], x[2])
+    @test f9(Any[(1, "a", Pair{Integer,Integer}(1, 2)), 1])
+end
+@test Base.infer_return_type(diagonal_arg, (Any, Any)) === Tuple{Any,Any}
+@test Base.infer_return_type(diagonal_arg_really, (Any, Any)) == Tuple{T,T} where T
+let argtype = Compiler.signature_argtype
+    @test argtype(Tuple{Tuple{T,T},Vector{T}} where T<:Real, 1) === Tuple{Real,Real}
+    @test argtype(Tuple{Vector{T},Vararg{Tuple{T,T}}} where T, 3) === Tuple{Any,Any}
+    # only `T` is not diagonal
+    @test argtype(Tuple{Tuple{T,T,S,S},Vector{T}} where {T,S}, 1) == Tuple{Any,Any,S,S} where S
+    # `S` is not diagonal in the argument alone
+    @test argtype(Tuple{Tuple{S,T,T},S} where {T,S<:Real}, 1) == Tuple{Real,T,T} where T
+    @test argtype(Tuple{Tuple{S,T},Int} where {T,S}, 1) === Tuple{Any,Any}
+    @test argtype(Tuple{Tuple{Vararg{T}},Int} where T, 1) == Tuple{Vararg{T}} where T
+    # occurrences in bounds
+    @test argtype(Tuple{Tuple{T,T},S} where {T,S<:Vector{T}}, 1) === Tuple{Any,Any}
+    @test argtype(Tuple{S,Vector{T}} where {T,S<:Tuple{T,T}}, 1) === Tuple{Any,Any}
+    @test argtype(Tuple{Tuple{S,T},Vector{S}} where {T,S<:T}, 1) === Tuple{Any,Any}
+    @test argtype(Tuple{Tuple{S,S,T},Vector{S}} where {T,S<:T}, 1) === Tuple{Any,Any,Any}
+    # `T` is not diagonal here, but would be in the simplified `Tuple{T,T}`
+    @test argtype(Tuple{Tuple{S,T},Int} where {T,S<:T}, 1) === Tuple{Any,Any}
+    @test argtype(Tuple{Tuple{S,V},Int} where {T,S<:T,V<:T}, 1) === Tuple{Any,Any}
+    @test argtype(Tuple{Tuple{S,T},Int} where {T,S<:Tuple{T}}, 1) === Tuple{Tuple{Any},Any}
+    # and here it is
+    @test argtype(Tuple{P,Int} where {T,P<:Tuple{T,T}}, 1) == Tuple{T,T} where T
+    @test Tuple{Int,Float64,Vector{Real}} <:
+        argtype(Tuple{Tuple{T,T,Vector{S}},Vector{T}} where {T,S>:T}, 1)
+    # `T` is not in the lower bound of `W` itself, and the result must still be right as a parameter
+    @test Tuple{Tuple{Float64,Int,Vector{Int}}} <:
+        Tuple{argtype(Tuple{Tuple{Float64,T,Vector{W}},Vector{T}} where {T,V<:T,W>:V}, 1)}
+    # each part of a `Union` must be right on its own
+    @test argtype(Tuple{Union{Tuple{T,T},Vector{T}},Vector{T}} where T, 1) === Union{Tuple{Any,Any},Vector}
+    @test argtype(Tuple{Union{Tuple{T,T},Nothing},Int} where T, 1) == Union{Tuple{T,T},Nothing} where T
+    # `T` is not diagonal in the signature, but would be if `S` were replaced by its bound alone
+    @test Tuple{Float64,String} <: argtype(Tuple{Tuple{S,T},Vector{S}} where {T,S<:Union{T,Int}}, 1)
+    # `S` is diagonal once `T` is `Any`
+    @test argtype(Tuple{Tuple{Union{T,Vector{S}},T,S,S},Vector{T}} where {T,S}, 1) === Tuple{Any,Any,Any,Any}
+    # variables that have no value
+    @test argtype(Tuple{Tuple{T,T},Vector{T}} where T<:Union{}, 1) <: Tuple{Any,Any}
+    @test argtype(Tuple{Tuple{T,T},Vector{T}} where Int<:T<:String, 1) === Any
 end
 
 # Issue #51927

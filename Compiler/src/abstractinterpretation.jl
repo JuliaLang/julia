@@ -597,7 +597,7 @@ function conditional_argtype(𝕃ᵢ::AbstractLattice, @nospecialize(rt), @nospe
         @assert fieldcount(sig) == i
         argt = unwrapva(argt)
     end
-    argt = tmeet(𝕃ᵢ, argt, fieldtype(sig, i))
+    argt = tmeet(𝕃ᵢ, argt, signature_argtype(sig, i))
     if isa(rt, InterConditional) && rt.slot == i
         return InterConditional(i, tmeet(𝕃ᵢ, rt.thentype, widenconst(argt)), tmeet(𝕃ᵢ, rt.elsetype, widenconst(argt)))
     end
@@ -624,7 +624,7 @@ function collect_slot_refinements(𝕃ᵢ::AbstractLattice, applicable::Vector{M
             for j = 1:length(applicable)
                 (;match) = applicable[j]
                 valid_as_lattice(match.spec_types, true) || continue
-                sigt = sigt ⊔ fieldtype(match.spec_types, i)
+                sigt = sigt ⊔ signature_argtype(match.spec_types, i)
             end
             if sigt ⊏ argt # i.e. signature type is strictly more specific than the type of the argument slot
                 if slotrefinements === nothing
@@ -642,7 +642,7 @@ function collect_slot_refinements(𝕃ᵢ::AbstractLattice, applicable::Vector{M
             for j = 1:length(applicable)
                 (;match) = applicable[j]
                 valid_as_lattice(match.spec_types, true) || continue
-                sigt = sigt ⊔ fieldtype(match.spec_types, i)
+                sigt = sigt ⊔ signature_argtype(match.spec_types, i)
             end
             if sigt ⊏ argt # i.e. signature type is strictly more specific than the field type
                 newtyp = form_mustalias_refinement(alias, sigt)
@@ -1782,7 +1782,7 @@ function precise_container_type(interp::AbstractInterpreter, @nospecialize(itft)
                 has_valid_elements(t::DataType) || continue
                 tps = (t::DataType).parameters
                 for j in 1:ltp
-                    result[j] = tmerge(result[j], rewrap_unionall(tps[j], tti0))
+                    result[j] = tmerge(result[j], rewrap_fieldtype(tps[j], tti0))
                 end
             end
             return Future(AbstractIterationResult(result, nothing))
@@ -1804,7 +1804,7 @@ function precise_container_type(interp::AbstractInterpreter, @nospecialize(itft)
         if isa(tti0, DataType)
             elts = Any[ tti0.parameters[i] for i = 1:len ]
         else
-            elts = Any[ fieldtype(tti0, i) for i = 1:len ]
+            elts = Any[ widened_fieldtype(tti0, i) for i = 1:len ]
             va && (elts[len] = Vararg{elts[len]})
         end
         return Future(AbstractIterationResult(elts, nothing))
@@ -2492,7 +2492,7 @@ function form_partially_defined_struct(𝕃ᵢ::AbstractLattice, @nospecialize(o
     nminfld = datatype_min_ninitialized(objt)
     fldidx ≤ nminfld && return nothing
     fldcnt = fieldcount_noerror(objt)::Int
-    fields = Any[fieldtype(objt0, i) for i = 1:fldcnt]
+    fields = Any[widened_fieldtype(objt0, i) for i = 1:fldcnt]
     if fields[fldidx] === Union{}
         return nothing # `Union{}` field never transitions to be defined
     end
@@ -3248,12 +3248,12 @@ function abstract_call_opaque_closure(interp::AbstractInterpreter, closure::Part
         end
         ftt = closure.typ
         rty = (unwrap_unionall(ftt)::DataType).parameters[2]
-        rty = rewrap_unionall(rty isa TypeVar ? rty.ub : rty, ftt)
+        rty isa TypeVar && (rty = rty.ub)
         # analyze implicit type asserts on argument and return type
-        needs_typecheck = check && !(rt ⊑ rty && match.spec_types ⊑ ocsig_box.contents)
+        needs_typecheck = check && !(rt ⊑ rewrap_unionall(rty, ftt) && match.spec_types ⊑ ocsig_box.contents)
         rt = from_interprocedural!(interp, rt, sv, arginfo, match.spec_types, vtypes)
         if needs_typecheck
-            rt = tmeet(typeinf_lattice(interp), rt, rty)
+            rt = tmeet(typeinf_lattice(interp), rt, rewrap_fieldtype(rty, ftt))
             effects = Effects(effects; nothrow=false)
             # The number of arguments may be wrong too, unless the signature is covered.
             exct = exct ⊔ (match.fully_covers ? TypeError : Union{MethodError,TypeError})
@@ -3288,7 +3288,7 @@ function abstract_call_unknown(interp::AbstractInterpreter, @nospecialize(ft),
     elseif hasintersect(wft, Core.OpaqueClosure)
         uft = unwrap_unionall(wft)
         if isa(uft, DataType)
-            return Future(CallMeta(rewrap_unionall(uft.parameters[2], wft), Any, Effects(), NoCallInfo()))
+            return Future(CallMeta(rewrap_fieldtype(uft.parameters[2], wft), Any, Effects(), NoCallInfo()))
         end
         return Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
     elseif wft !== Union{} && wft <: Core.LazyLibraryCallback && !isconcretetype(wft)
@@ -3336,12 +3336,11 @@ function sp_type_rewrap(@nospecialize(T), mi::MethodInstance, isreturn::Bool)
             if !isempty(mi.sparam_vals)
                 sparam_vals = Any[isvarargtype(v) ? TypeVar(:N, Union{}, Any) :
                                   v for v in  mi.sparam_vals]
-                free_sps_before = find_free_typevars(mi.specTypes)
                 T = ccall(:jl_instantiate_type_in_env, Any, (Any, Any, Ptr{Any}), T, spsig, sparam_vals)
                 isref && isreturn && T === Any && return Bottom # catch invalid return Ref{T} where T = Any
-                T = rewrap_free_typevars(T, free_sps_before)
+                T = rewrap_sparam_type(T, mi.specTypes)
             else
-                T = rewrap_unionall(T, spsig)
+                T = rewrap_sparam_type(T, spsig)
             end
         end
     end
@@ -3590,7 +3589,7 @@ function abstract_eval_new(interp::AbstractInterpreter, e::Expr, sstate::Stateme
             local allconst = isconcretedispatch(rt)
             for i = 1:nargs
                 at = widenslotwrapper(abstract_eval_value(interp, e.args[i+1], sstate, sv))
-                ft = fieldtype(rt, i)
+                ft = widened_fieldtype(rt, i)
                 nothrow && (nothrow = ⊑(𝕃ᵢ, at, ft))
                 at = tmeet(𝕃ᵢ, at, ft)
                 at === Bottom && return RTEffects(Bottom, TypeError, EFFECTS_THROWS)
@@ -3620,7 +3619,7 @@ function abstract_eval_new(interp::AbstractInterpreter, e::Expr, sstate::Stateme
                 if nargs < fcount # fill in uninitialized fields
                     for i = (nargs+1):fcount
                         ft = fieldtype(rt, i)
-                        push!(ats, ft)
+                        push!(ats, widened_fieldtype(rt, i))
                         uft = fieldtype(ut, i) # `ft` can be the upper bound of a type variable that is `Union{}` at runtime
                         if ft === Union{} # `Union{}`-typed field is never initialized
                             push!(undefs, true)
@@ -4673,7 +4672,7 @@ end
             a = widenreturn_noslotwrapper(𝕃, a, info)
             if !anyrefine
                 # TODO: consider adding && const_prop_profitable(a) here?
-                anyrefine = has_extended_info(a) || a ⊏ fieldtype(rt.typ, i)
+                anyrefine = has_extended_info(a) || a ⊏ widened_fieldtype(rt.typ, i)
             end
             fields[i] = a
         end
