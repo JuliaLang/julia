@@ -2011,3 +2011,9 @@ msan_abi_cfunction() = @cfunction(msan_abi_callback, Cdouble, (Cint, MSanABIPair
         @test occursin("call void @__msan_warning_with_origin_noreturn", ir)
     end
 end
+
+# a `const` field that is also `@atomic` keeps the requested ordering
+mutable struct ConstAtomicField
+    const @atomic x::Int
+end
+@test occursin(r"load atomic .* acquire", get_llvm(r -> getfield(r, :x, :acquire), Tuple{ConstAtomicField}))
