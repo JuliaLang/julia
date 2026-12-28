@@ -796,6 +796,45 @@ end
     @test isequal(extrema(x, dims=1), [(missing, missing) (missing, missing)])
 end
 
+@testset "minimum/maximum/extrema over dims with unordered values from `f`" begin
+    # `f` gives `missing` only in some of the slices, and the eltype of `A` does not allow it
+    f(x) = x < 3 ? missing : x
+    for T in (Float64, BigInt, Any)
+        A = T[1 3 5; 2 4 1]
+        for dims in (1, 2, (1, 2), 3)
+            B = map(f, A)
+            for op in (minimum, maximum, extrema)
+                @test isequal(op(f, A; dims), op(B; dims))
+            end
+            @test isequal(mapreduce(f, min, A; dims), minimum(B; dims))
+            @test isequal(mapreduce(f, max, A; dims), maximum(B; dims))
+        end
+        S = Union{Missing, T}
+        @test eltype(minimum(f, A; dims=1)) == S
+        @test eltype(maximum(f, A; dims=1)) == S
+        @test eltype(extrema(f, A; dims=1)) == Tuple{S, S}
+    end
+    # more than 16 elements in a contiguous slice
+    A = reshape(1:60, 20, 3)
+    g(x) = x == 21 ? missing : -x
+    @test isequal(minimum(g, A; dims=1), [-20 missing -60])
+    @test isequal(maximum(g, A; dims=1), [-1 missing -41])
+    @test isequal(extrema(g, A; dims=1), [(-20, -1) (missing, missing) (-60, -41)])
+    # `f` changes the type
+    A = ["a" missing; "bb" "c"]
+    @test isequal(minimum(x -> ismissing(x) ? x : length(x), A; dims=1), [1 missing])
+    @test isequal(maximum(x -> ismissing(x) ? x : length(x), A; dims=1), [2 missing])
+    @test isequal(extrema(x -> ismissing(x) ? x : length(x), A; dims=1), [(1, 2) (missing, missing)])
+    # all values in the first slice are unordered, but not all of them are `missing`
+    A = [1 2; 3 4]
+    h(x) = x == 1 ? NaN : x == 2 ? missing : x
+    for (f, A) in ((h, A), (identity, Any[NaN missing; 3 4]))
+        @test isequal(minimum(f, A; dims=1), [NaN missing])
+        @test isequal(maximum(f, A; dims=1), [NaN missing])
+        @test isequal(extrema(f, A; dims=1), [(NaN, NaN) (missing, missing)])
+    end
+end
+
 # issue #26709
 @testset "dimensional reduce with custom non-bitstype types" begin
     struct Variable

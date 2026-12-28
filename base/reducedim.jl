@@ -84,6 +84,25 @@ function _reducedim_init(f, op, fv, fop, A, region)
     return reducedim_initarray(A, region, z, Tr)
 end
 
+# If `f` gives unordered values in the first slice `A1`, there may be no single initial value
+# that suits all elements of the result of `min`, `max` or `extrema`. In that case, start each
+# element with its own first value, like `mapfirst!`. The reduction visits `A1` again, but this
+# does not matter because these operations are idempotent.
+function reducedim_initfirst(f, A, region, A1, ::Type{T}) where {T}
+    return _reducedim_initfirst(A, region, map(f, A1), T)
+end
+function reducedim_initfirst(f::ExtremaMap, A, region, A1, ::Type{T}) where {T}
+    R = _reducedim_initfirst(A, region, map(x -> first(f(x)), A1), T)
+    return map!(x -> (x, x), similar(R, Tuple{eltype(R),eltype(R)}), R)
+end
+function _reducedim_initfirst(A, region, fA1::AbstractArray{S}, ::Type{T}) where {S,T}
+    # prefer the element type `T` derived from `A`, but make room for `missing`
+    Tr = nonmissingtype(S) <: T ? Union{S,T} : S
+    R = reducedim_initarray(A, region, first(fA1), Tr)
+    copyto!(R, fA1)
+    return R
+end
+
 # initialization when computing minima and maxima requires a little care
 for (f1, f2, initval, typeextreme) in ((:min, :max, :Inf, :typemax), (:max, :min, :(-Inf), :typemin))
     @eval function reducedim_init(f, op::typeof($f1), A::AbstractArray, region)
@@ -116,8 +135,8 @@ for (f1, f2, initval, typeextreme) in ((:min, :max, :Inf, :typemax), (:max, :min
                 Tnm = nonmissingtype(Tr)
                 if Tnm !== Union{} && Tnm <: Union{BitInteger, IEEEFloat, BigFloat}
                     v0 = $typeextreme(Tnm)
-                elseif !all(isunordered, A1)
-                    v0 = mapreduce(f, $f2, Iterators.filter(!isunordered, A1))
+                else
+                    return reducedim_initfirst(f, A, region, A1, T)
                 end
             end
             # v0 may have changed type.
@@ -159,8 +178,8 @@ function reducedim_init(f::ExtremaMap, op::typeof(_extrema_rf), A::AbstractArray
             Tminnm <: Union{BitInteger, IEEEFloat, BigFloat} &&
             Tmaxnm <: Union{BitInteger, IEEEFloat, BigFloat}
             v0 = (typemax(Tminnm), typemin(Tmaxnm))
-        elseif !all(isunordered, A1)
-            v0 = reverse(mapreduce(f, op, Iterators.filter(!isunordered, A1)))
+        else
+            return reducedim_initfirst(f, A, region, A1, T)
         end
     end
     # v0 may have changed type.
