@@ -975,6 +975,61 @@ JL_DLLEXPORT jl_code_info_t *jl_copy_code_info(jl_code_info_t *src)
     return newsrc;
 }
 
+// The partition to read `gr` from in `world`, or `gr` if it must be read at run time. This
+// freezes the same kinds of partitions as the optimizer does.
+static jl_value_t *resolve_global_read(jl_value_t *gr JL_PROPAGATES_ROOT, size_t world) JL_CANSAFEPOINT
+{
+    jl_binding_t *b = jl_get_module_binding(jl_globalref_mod(gr), jl_globalref_name(gr), 1);
+    jl_binding_partition_t *bpart = jl_get_binding_partition(b, world);
+    jl_binding_partition_t *leaf = jl_get_leaf_binding_partition(bpart, world, 0);
+    if ((bpart->kind | leaf->kind) & PARTITION_FLAG_DEPWARN)
+        return gr;
+    enum jl_partition_kind kind = jl_binding_kind(leaf);
+    if (jl_bkind_is_real_constant(kind) ? leaf->restriction != NULL :
+            (kind == PARTITION_KIND_GLOBAL && leaf == bpart))
+        return (jl_value_t*)leaf;
+    return gr;
+}
+
+static void resolve_global_reads(jl_expr_t *e, size_t world) JL_CANSAFEPOINT
+{
+    size_t i = 0;
+    if (e->head == jl_assign_sym)
+        i = 1;
+    else if (e->head != jl_call_sym && e->head != jl_new_sym && e->head != jl_splatnew_sym)
+        return;
+    for (; i < jl_expr_nargs(e); i++) {
+        jl_value_t *arg = jl_exprarg(e, i);
+        if (jl_is_globalref(arg))
+            jl_exprargset(e, i, resolve_global_read(arg, world));
+        else if (jl_is_expr(arg))
+            resolve_global_reads((jl_expr_t*)arg, world);
+    }
+}
+
+// Copy uninferred `src` for use in only `world`, with its global reads resolved there
+JL_DLLEXPORT jl_code_info_t *jl_resolve_globals_in_world(jl_code_info_t *src, size_t world)
+{
+    jl_array_t *code = NULL;
+    JL_GC_PUSH2(&src, &code);
+    code = jl_array_copy(src->code);
+    src = jl_copy_code_info(src);
+    jl_gc_write(src, src->code, jl_array_t, code);
+    for (size_t i = 0; i < jl_array_nrows(code); i++) {
+        jl_value_t *stmt = jl_array_ptr_ref(code, i);
+        if (jl_is_globalref(stmt)) {
+            jl_array_ptr_set(code, i, resolve_global_read(stmt, world));
+        }
+        else if (jl_is_expr(stmt)) {
+            stmt = jl_copy_ast(stmt);
+            jl_array_ptr_set(code, i, stmt);
+            resolve_global_reads((jl_expr_t*)stmt, world);
+        }
+    }
+    JL_GC_POP();
+    return src;
+}
+
 // return a new lambda-info that has some extra static parameters merged in
 jl_method_instance_t *jl_get_specialized(jl_method_t *m, jl_value_t *types, jl_svec_t *sp)
 {

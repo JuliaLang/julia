@@ -611,6 +611,9 @@ void jl_generate_fptr_for_unspecialized_impl(jl_code_instance_t *unspec)
         src = (jl_code_info_t*)def->source;
         if (src && (jl_value_t*)src != jl_nothing)
             src = jl_uncompress_ir(def, NULL, (jl_value_t*)src);
+        size_t world = jl_atomic_load_relaxed(&unspec->min_world);
+        if (src && jl_is_code_info(src) && world == jl_atomic_load_relaxed(&unspec->max_world))
+            src = jl_resolve_globals_in_world(src, world);
     }
     else {
         jl_method_instance_t *mi = jl_get_ci_mi(unspec);
