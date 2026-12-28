@@ -1014,7 +1014,7 @@ function lift_svec_ref!(compact::IncrementalCompact, idx::Int, stmt::Expr)
             compact[idx] = def.args[valI+1]
         elseif is_known_call(def, Core._compute_sparams, compact)
             valI != 1 && return # TODO generalize this for more values of valI
-            res = _lift_svec_ref(def, compact)
+            res = _lift_svec_ref(def, compact, idx)
             res === nothing && return
             compact[idx] = res.val
         end
@@ -1146,7 +1146,7 @@ end
 # we want to do is clean this up when it got inserted by inlining,
 # which always targets simple `svec` call or `_compute_sparams`,
 # so this specialized lifting would be enough
-@inline function _lift_svec_ref(def::Expr, compact::IncrementalCompact)
+@inline function _lift_svec_ref(def::Expr, compact::IncrementalCompact, idx::Int)
     length(def.args) >= 3 || return nothing
     m = argextype(def.args[2], compact)
     isa(m, Const) || return nothing
@@ -1201,7 +1201,11 @@ end
     applyTvar = applyT.var
     applyTbody = applyT.body
 
-    arg = unwrap_unionall(arg)
+    in_bound = false # is `tvar` used in the bound of a parameter that is missing in `arg`?
+    while isa(arg, UnionAll)
+        in_bound |= has_typevar(arg.var.lb, tvar) || has_typevar(arg.var.ub, tvar)
+        arg = arg.body
+    end
     applyTbody = unwrap_unionall(applyTbody)
 
     (isa(arg, DataType) && isa(applyTbody, DataType)) || return nothing
@@ -1209,7 +1213,34 @@ end
     length(applyTbody.parameters) == length(arg.parameters) || return nothing
     for i = 1:length(applyTbody.parameters)
         if applyTbody.parameters[i] === applyTvar && arg.parameters[i] === tvar
-            return LiftedValue(argdef.args[3])
+            val = argdef.args[3]
+            # A value that is not a type is the same object in the new type.
+            hasintersect(widenconst(argextype(val, compact)), Type) || return LiftedValue(val)
+            # The parameter of the new type can be a type that is equal to `val`, but not the
+            # same object, so read it from the new type. `tvar` can have the value of yet
+            # another equal object if it has a lower bound, or is used in another parameter or
+            # in the bound of a missing one.
+            (tvar.lb === Union{} && !in_bound) || return nothing
+            ps = arg.parameters
+            any(j::Int -> j != i && has_typevar(ps[j], tvar), 1:length(ps)) && return nothing
+            # In the wrapper of a type, each missing parameter is itself a parameter of the body,
+            # so the result still has a `UnionAll` for it. Other types can lose one:
+            # `(Tuple{S, Union{S, B}} where B) where S` applied to `Any` is a `DataType`.
+            body = applyT.body
+            isa(body, DataType) || applyT === applyTbody.name.wrapper || return nothing
+            function read_field(x, @nospecialize(T), f::Symbol, @nospecialize(fT))
+                x = insert_node!(compact, SSAValue(idx),
+                    removable_if_unused(NewInstruction(PiNode(x, T), T)))
+                return insert_node!(compact, SSAValue(idx), removable_if_unused(NewInstruction(
+                    Expr(:call, GlobalRef(Core, :getfield), x, QuoteNode(f)), fT)))
+            end
+            newT = rarg
+            while isa(body, UnionAll)
+                newT = read_field(newT, UnionAll, :body, Any)
+                body = body.body
+            end
+            params = read_field(newT, DataType, :parameters, SimpleVector)
+            return LiftedValue(Expr(:call, GlobalRef(Core, :_svec_ref), params, i))
         end
     end
     return nothing

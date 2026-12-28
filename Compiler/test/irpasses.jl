@@ -1568,6 +1568,38 @@ function a47180(b; stdout )
 end
 @test isa(a47180(``; stdout), Base.AbstractCmd)
 
+# A type can have another parameter than the one it was applied to, if they are equal:
+# `Val{W}` is `Val{Int}` for `W == Int`
+struct SparamBound{A, B<:A} end
+const SparamAlias{S} = SparamBound{S, Vector}
+const SparamOnce{S} = Tuple{S}
+const SparamTwice{S} = Tuple{S, Vector{S}}
+const SparamUnion{S} = Tuple{S, Union{S, B}} where B
+get_sparam(::Val{T}) where {T} = T
+get_sparam(::SparamBound{T}) where {T} = T
+get_sparam(::Type{Array{T}}) where {T} = T
+get_sparam(::Type{SparamTwice{T}}) where {T} = T
+get_sparam(::Type{Tuple{T, Any}}) where {T} = T
+get_sparam(::Type{SparamOnce{T}}) where {T>:(Tuple{S} where S)} = T
+get_val_sparam(x) = get_sparam(Val{x}())
+get_array_sparam(x) = get_sparam(Array{x})
+let W = Base.inferencebarrier(Union{S1, S2} where {S1<:Int, S2<:Int})
+    @test get_val_sparam(W) === get_array_sparam(W) === Int
+    for f in (get_val_sparam, get_array_sparam)
+        src = code_typed1(f, (Any,))
+        @test !any(iscall((src, Core._compute_sparams)), src.code)
+    end
+    # `T` has the value of another equal object
+    @test (x -> get_sparam(SparamTwice{x}))(Base.inferencebarrier(Type)) ===
+        Base.inferencebarrier(get_sparam)(SparamTwice{Type})
+    @test (@nospecialize(x::Type{>:Tuple{Any}}) -> get_sparam(SparamOnce{x}))(Tuple{Any}) ===
+        Base.inferencebarrier(get_sparam)(SparamOnce{Tuple{Any}})
+    @test (@nospecialize(x::Type{>:Vector}) -> get_sparam(SparamAlias{x}()))(
+        Union{Vector{T}, T} where T>:Int) === Any
+    # this type has no missing parameter
+    @test (x -> get_sparam(SparamUnion{x}))(Base.inferencebarrier(Any)) === Any
+end
+
 # Test that _compute_sparams can be eliminated for NamedTuple
 named_tuple_elim(name::Symbol, result) = NamedTuple{(name,)}(result)
 let src = code_typed1(named_tuple_elim, Tuple{Symbol, Tuple})
