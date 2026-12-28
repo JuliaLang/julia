@@ -317,7 +317,7 @@ end
 8   (call core.svec %₅ %₆ %₇)
 9   (call core.define_method TestMod TestMod.f %₈
     --- code_info
-    slots: [slot₁/#self#(!read) slot₂/x slot₃/tmp(!read)]
+    slots: [slot₁/#self#(!read) slot₂/x slot₃/tmp]
     1   TestMod.Int
     2   (gotoifnot slot₂/x label₃)
     3   (= slot₃/tmp 0xff)
@@ -354,7 +354,7 @@ end
 8   (call core.svec %₅ %₆ %₇)
 9   (call core.define_method TestMod TestMod.f %₈
     --- code_info
-    slots: [slot₁/#self#(!read) slot₂/c(!read) slot₃/b1 slot₄/b2 slot₅/tmp(!read) slot₆/tmp(!read) slot₇/tmp(!read)]
+    slots: [slot₁/#self#(!read) slot₂/c(!read) slot₃/b1 slot₄/b2 slot₅/tmp slot₆/tmp slot₇/tmp]
     1   TestMod.Union
     2   TestMod.Integer
     3   (call core.TypeVar :#T1 %₂)
@@ -1243,7 +1243,7 @@ end
 16  (call core.svec %₁₃ %₁₄ %₁₅)
 17  (call core.define_method TestMod TestMod.f %₁₆
     --- code_info
-    slots: [slot₁/#self#(!read) slot₂/x(!read) slot₃/tmp(!read)]
+    slots: [slot₁/#self#(!read) slot₂/x(!read) slot₃/tmp]
     1   TestMod.T
     2   (= slot₃/tmp core.nothing)
     3   (call core.isa slot₃/tmp %₁)

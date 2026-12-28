@@ -614,7 +614,7 @@ const f(x::Int)::Int = x+1
 9   (call core.svec %₆ %₇ %₈)
 10  (call core.define_method TestMod TestMod.f %₉
     --- code_info
-    slots: [slot₁/#self#(!read) slot₂/x slot₃/tmp(!read)]
+    slots: [slot₁/#self#(!read) slot₂/x slot₃/tmp]
     1   TestMod.Int
     2   TestMod.+
     3   (= slot₃/tmp (call %₂ slot₂/x 1))

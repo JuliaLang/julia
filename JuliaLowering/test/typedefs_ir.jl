@@ -775,7 +775,7 @@ end
 64  (call core.svec %₆₁ %₆₂ %₆₃)
 65  (call core.define_method TestMod core.nothing %₆₄
     --- code_info
-    slots: [slot₁/#ctor-self# slot₂/y slot₃/z slot₄/tmp(!read)]
+    slots: [slot₁/#ctor-self# slot₂/y slot₃/z slot₄/tmp]
     1   TestMod.ReallyXIPromise
     2   slot₁/#ctor-self#
     3   TestMod.+

@@ -792,7 +792,7 @@ A (usually temporary) container for holding lowered (and possibly inferred) sour
     A `UInt8` array of slot properties, represented as bit flags:
 
       * 0x02 - assigned (only false if there are *no* assignment statements with this var on the left)
-      * 0x08 - used (if there is any read or write of the slot)
+      * 0x08 - used (if there is any read of the slot)
       * 0x10 - statically assigned once
 
   * `ssavaluetypes`

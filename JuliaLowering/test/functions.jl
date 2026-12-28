@@ -558,6 +558,58 @@ end
     """)
     @test first(methods(test_mod.f45162)).called != 0
     @test first(methods(test_mod.f45162_2)).called != 0
+
+    # Slots are marked as used (0x08) if they are read, including those of
+    # temporary values (#48596)
+    add_reads!(reads, @nospecialize(x)) =
+        if x isa Core.SlotNumber
+            push!(reads, x.id)
+        elseif x isa Core.ReturnNode
+            isdefined(x, :val) && add_reads!(reads, x.val)
+        elseif x isa Core.GotoIfNot
+            add_reads!(reads, x.cond)
+        elseif x isa Expr
+            foreach(a -> add_reads!(reads, a),
+                    x.head === :(=) ? x.args[2:end] : x.args)
+        end
+    @testset "$prog" for prog in [
+                "f48596(c) = (local x; y = c; nothing)",
+                "f48596(c) = (x = if c; 1; end; x)",
+                "f48596(c) = (x = try; c; catch; 2; end; x)",
+                "f48596(c) = (x = while c; c && break; end; x)",
+                "f48596(c)::Int = c",
+                "f48596(c) = (T = Int; x::T = c; x)",
+                "f48596(c) = (x::Int = c; nothing)",
+                "f48596(c) = (c = c + 1; c)",
+                "f48596(c) = (c = 1; nothing)", # the copy of `c` is not read
+                "f48596(c) = (g() = (c = 1); g(); c)",
+                "f48596(c) = (try; c && return c(); finally; c(); end; 1)",
+                "f48596(c) = (try; c(); finally; c(); end; 1)", # nor is the tag here
+            ], eval_str in (JuliaLowering.include_string, fl_eval)
+        m = Module()
+        eval_str(m, prog)
+        ci = Base.uncompressed_ir(only(methods(Base.invokelatest(getglobal, m, :f48596))))
+        reads = Set{Int}()
+        foreach(stmt -> add_reads!(reads, stmt), ci.code)
+        local_slots = ci.nargs+1:length(ci.slotflags)
+        @test !isempty(local_slots)
+        @test filter(i -> ci.slotflags[i] & 0x08 != 0, local_slots) ==
+            filter(in(reads), local_slots)
+    end
+
+    # If the flag is missing for an argument of a generator, inference runs the
+    # generator with types that are not concrete
+    for eval_str in (JuliaLowering.include_string, fl_eval)
+        m = Module()
+        eval_str(m, """
+        @generated function g48596(T)
+            x::T = 1
+            return typeof(x)
+        end
+        h48596(r) = g48596(r[])
+        """)
+        @test @invokelatest(m.h48596(Ref{Real}(1.5))) === Float64
+    end
 end
 
 @testset "nospecialize" begin
