@@ -220,7 +220,7 @@ The hour of day of a `DateTime` as an [`Int64`](@ref).
 """
 hour(dt::DateTime)
 
-for func in (:minute, :second, :millisecond)
+for func in (:minute, :second)
     name = string(func)
     @eval begin
         @doc """
@@ -230,6 +230,13 @@ for func in (:minute, :second, :millisecond)
         """ $func(dt::DateTime)
     end
 end
+
+"""
+    millisecond(dt::DateTime)::Int64
+
+The millisecond part of a `DateTime` as an [`Int64`](@ref), from 0 to 999.
+"""
+millisecond(dt::DateTime)
 
 for parts in (["year", "month"], ["month", "day"], ["year", "month", "day"])
     name = join(parts)
@@ -244,13 +251,35 @@ for parts in (["year", "month"], ["month", "day"], ["year", "month", "day"])
     end
 end
 
-for func in (:hour, :minute, :second, :millisecond, :microsecond, :nanosecond)
+for func in (:hour, :minute, :second)
     name = string(func)
     @eval begin
         @doc """
             $($name)(t::Union{Time,Timestamp})::Int64
 
         The $($name) of a `Time` or `Timestamp` as an [`Int64`](@ref).
+        """ $func(t::Time)
+    end
+end
+
+for func in (:millisecond, :microsecond, :nanosecond)
+    name = string(func)
+    @eval begin
+        @doc """
+            $($name)(t::Union{Time,Timestamp})::Int64
+
+        The $($name) part of a `Time` or `Timestamp` as an [`Int64`](@ref), from 0 to 999.
+        The fraction of a second is divided into millisecond, microsecond, and nanosecond
+        parts of three digits each.
+
+        # Examples
+        ```jldoctest
+        julia> t = Time(1, 2, 3, 456, 789, 12)
+        01:02:03.456789012
+
+        julia> millisecond(t), microsecond(t), nanosecond(t)
+        (456, 789, 12)
+        ```
         """ $func(t::Time)
     end
 end
