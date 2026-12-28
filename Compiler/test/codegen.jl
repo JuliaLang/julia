@@ -1084,6 +1084,13 @@ end
 # issue 48917, hoisting load to above the parent
 f48917(x, w) = (y = (a=1, b=x); z = (; a=(a=(1, w), b=(3, y))))
 @test f48917(1,2) == (a = (a = (1, 2), b = (3, (a = 1, b = 1))),)
+# the result of the store is the stored tuple, but it is used more often
+mutable struct AtomicTriple; @atomic t::NTuple{3,Int}; end
+function store_and_use_twice(a, x)
+    t = @atomic a.t = (x, 2, 3)
+    return (t, x), t
+end
+@test store_and_use_twice(AtomicTriple((0, 0, 0)), 1) === (((1, 2, 3), 1), (1, 2, 3))
 
 # https://github.com/JuliaLang/julia/issues/50317 getproperty allocation on struct with 1 field
 struct Wrapper50317
