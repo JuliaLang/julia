@@ -3,6 +3,7 @@
 module SortingTests
 
 using Base.Order
+using LinearAlgebra: Diagonal
 using Random
 using Test
 
@@ -1104,6 +1105,45 @@ Base.similar(A::MyArray49392, ::Type{T}, dims::Dims{N}) where {T, N} = MyArray49
     x = rand(10, 10)
     y = MyArray49392(copy(x))
     @test all(sort!(y, dims=2) .== sort!(x,dims=2))
+end
+
+struct MyLinearArray49394{T, N} <: AbstractArray{T, N}
+    data::Array{T, N}
+end
+Base.size(A::MyLinearArray49394) = size(A.data)
+Base.IndexStyle(::Type{<:MyLinearArray49394}) = IndexLinear()
+Base.getindex(A::MyLinearArray49394, i::Int) = A.data[i]
+Base.setindex!(A::MyLinearArray49394, v, i::Int) = setindex!(A.data, v, i)
+Base.similar(A::MyLinearArray49394, ::Type{T}, dims::Dims{N}) where {T, N} = MyLinearArray49394(similar(A.data, T, dims))
+
+@testset "The type of sort(A; dims) does not depend on dims (#49394)" begin
+    sort_along(A, dims; kws...) = sort(A; dims, kws...)
+    for data in (rand(4, 40), rand(1:9, 3, 4, 35)),
+            wrap in (MyArray49392, MyLinearArray49394, x -> OffsetArray(MyArray49392(x), ntuple(-, ndims(x))))
+        A = wrap(copy(data))
+        for dims in 1:ndims(A)
+            B = @inferred sort_along(A, dims)
+            @test typeof(B) == typeof(A)
+            @test axes(B) == axes(A)
+            @test collect(B) == sort(data; dims)
+            @test collect(sort(A; dims, rev=true, scratch=eltype(A)[])) == sort(data; dims, rev=true)
+            @test collect(A) == data
+        end
+    end
+    @test sort(MyArray49392(fill(1)); dims=1) == fill(1)
+    for dims in 1:2
+        @test size(sort(MyArray49392(zeros(0, 40)); dims)) == (0, 40)
+    end
+    @test_throws ArgumentError sort(MyArray49392(zeros(0, 40)); dims=3)
+
+    # `permutedims` returns its argument for a `Diagonal`
+    D = Diagonal([1, 2, 3])
+    for dims in 1:2, rev in (false, true)
+        B = @inferred sort_along(D, dims; rev)
+        @test B isa Matrix{Int}
+        @test B == sort(Matrix(D); dims, rev)
+        @test D == Diagonal([1, 2, 3])
+    end
 end
 
 @testset "MissingOptimization fastpath for Perm ordering when lo:hi ≠ eachindex(v)" begin
