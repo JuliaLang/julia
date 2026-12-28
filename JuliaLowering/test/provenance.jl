@@ -33,6 +33,22 @@ end
     test_byte_precise(csbt, numchildren(st[2]))
 end
 
+@testset "Empty span at the start of the source" begin
+    # The parser puts an empty error node, with bytes 1:0, before the stray token
+    for code in (")", "]", "}", ",", ")\n1")
+        @test_throws ["ParseError", "unexpected `$(code[1])`"] JuliaLowering.include_string(test_mod, code)
+    end
+    frames = try
+        JuliaLowering.include_string(test_mod, ")")
+        @test false=="expected error"
+    catch
+        stacktrace(catch_backtrace())
+    end
+    frame = frames[findfirst(x->x.func===Symbol("top-level scope"), frames)]
+    fl = Base.StackTraces.frame_location(frame)
+    @test (fl.line, fl.col) == (1, 1)
+end
+
 @testset "Attaching DebugInfo to methods" begin
     local f = JuliaLowering.include_string(test_mod, """
     function f_with_debuginfo(x)
