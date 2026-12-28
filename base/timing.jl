@@ -400,15 +400,17 @@ julia> for loop in 1:3
 ```
 """
 macro time(ex)
+    # Without `__source__`, a call without a line number of its own, as in `@time f()`,
+    # would get the line of this macro body. The other macros here do the same.
     quote
-        @time nothing $(esc(ex))
+        @time nothing $(Expr(:block, __source__, esc(ex)))
     end
 end
 macro time(msg, ex)
     quote
-        local _msg = $(esc(msg))
+        local _msg = $(Expr(:block, __source__, esc(msg)))
         local _msg_str = _msg === nothing ? _msg : string(_msg)
-        local ret = @timed $(esc(ex))
+        local ret = @timed $(Expr(:block, __source__, esc(ex)))
         time_print(stdout, ret.time*1e9, ret.gcstats.allocd, ret.gcstats.total_time, gc_alloc_count(ret.gcstats), ret.lock_conflicts, ret.compile_time*1e9, ret.recompile_time*1e9, true; msg=_msg_str)
         ret.value
     end
@@ -431,7 +433,7 @@ sleep(1): 1.002164 seconds (4 allocations: 128 bytes)
 """
 macro showtime(ex)
     quote
-        @time $(sprint(show_unquoted,ex)) $(esc(ex))
+        @time $(sprint(show_unquoted,ex)) $(Expr(:block, __source__, esc(ex)))
     end
 end
 
@@ -478,14 +480,14 @@ full collections:   0
 """
 macro timev(ex)
     quote
-        @timev nothing $(esc(ex))
+        @timev nothing $(Expr(:block, __source__, esc(ex)))
     end
 end
 macro timev(msg, ex)
     quote
-        local _msg = $(esc(msg))
+        local _msg = $(Expr(:block, __source__, esc(msg)))
         local _msg_str = _msg === nothing ? _msg : string(_msg)
-        local ret = @timed $(esc(ex))
+        local ret = @timed $(Expr(:block, __source__, esc(ex)))
         timev_print(ret.time*1e9, ret.gcstats, ret.lock_conflicts, (ret.compile_time*1e9, ret.recompile_time*1e9); msg=_msg_str)
         ret.value
     end
@@ -513,7 +515,7 @@ macro elapsed(ex)
     quote
         Experimental.@force_compile
         local t0 = time_ns()
-        $(esc(ex))
+        $(Expr(:block, __source__, esc(ex)))
         (time_ns() -% t0) / 1e9
     end
 end
@@ -566,15 +568,15 @@ function is_simply_call(@nospecialize ex)
     return true
 end
 
-function _gen_allocation_measurer(ex, fname::Symbol)
+function _gen_allocation_measurer(ex, fname::Symbol, source::LineNumberNode)
     if isexpr(ex, :call)
         if !is_simply_call(ex)
-            ex = :((() -> $ex)())
+            ex = Expr(:call, Expr(:->, Expr(:tuple), Expr(:block, source, ex)))
         end
         pushfirst!(ex.args, GlobalRef(Base, fname))
         return quote
             Experimental.@force_compile
-            $(esc(ex))
+            $(Expr(:block, source, esc(ex)))
         end
     elseif fname === :allocated
         # v1.11-compatible implementation
@@ -583,7 +585,7 @@ function _gen_allocation_measurer(ex, fname::Symbol)
             local b0 = Ref{Int64}(0)
             local b1 = Ref{Int64}(0)
             gc_bytes(b0)
-            $(esc(ex))
+            $(Expr(:block, source, esc(ex)))
             gc_bytes(b1)
             b1[] - b0[]
         end
@@ -596,7 +598,7 @@ function _gen_allocation_measurer(ex, fname::Symbol)
             # that it cannot remove there, giving inconsistent numbers.
             local b1 = Ref{Int64}(0)
             local stats = Base.gc_num()
-            $(esc(ex))
+            $(Expr(:block, source, esc(ex)))
             local diff = Base.GC_Diff(Base.gc_num(), stats)
             gc_bytes(b1)
             Base.gc_alloc_count(diff)
@@ -633,7 +635,7 @@ julia> @allocated rand(10^6)
 ```
 """
 macro allocated(ex)
-    _gen_allocation_measurer(ex, :allocated)
+    _gen_allocation_measurer(ex, :allocated, __source__)
 end
 
 """
@@ -654,7 +656,7 @@ julia> @allocations rand(10^6)
     This macro was added in Julia 1.9.
 """
 macro allocations(ex)
-    _gen_allocation_measurer(ex, :allocations)
+    _gen_allocation_measurer(ex, :allocations, __source__)
 end
 
 
@@ -686,7 +688,7 @@ macro lock_conflicts(ex)
     quote
         Threads.lock_profiling(true)
         local lock_conflicts = Threads.LOCK_CONFLICT_COUNT[]
-        @__tryfinally($(esc(ex)), Threads.lock_profiling(false))
+        @__tryfinally($(Expr(:block, __source__, esc(ex))), Threads.lock_profiling(false))
         Threads.LOCK_CONFLICT_COUNT[] - lock_conflicts
     end
 end
@@ -747,7 +749,7 @@ macro timed(ex)
         local elapsedtime = time_ns()
         cumulative_compile_timing(true)
         local compile_elapsedtimes = cumulative_compile_time_ns()
-        local val = @__tryfinally($(esc(ex)),
+        local val = @__tryfinally($(Expr(:block, __source__, esc(ex))),
             (elapsedtime = time_ns() -% elapsedtime;
             cumulative_compile_timing(false);
             compile_elapsedtimes = map(-%, cumulative_compile_time_ns(), compile_elapsedtimes);
@@ -775,7 +777,7 @@ macro time_imports(ex)
         Base.Threads.atomic_add!(Base.TIMING_IMPORTS, 1)
         @__tryfinally(
             # try
-            $(esc(ex)),
+            $(Expr(:block, __source__, esc(ex))),
             # finally
             Base.Threads.atomic_sub!(Base.TIMING_IMPORTS, 1)
         )
@@ -787,7 +789,7 @@ macro trace_compile(ex)
         ccall(:jl_force_trace_compile_timing_enable, Cvoid, ())
         @__tryfinally(
             # try
-            $(esc(ex)),
+            $(Expr(:block, __source__, esc(ex))),
             # finally
             ccall(:jl_force_trace_compile_timing_disable, Cvoid, ())
         )
@@ -799,7 +801,7 @@ macro trace_dispatch(ex)
         ccall(:jl_force_trace_dispatch_enable, Cvoid, ())
         @__tryfinally(
             # try
-            $(esc(ex)),
+            $(Expr(:block, __source__, esc(ex))),
             # finally
             ccall(:jl_force_trace_dispatch_disable, Cvoid, ())
         )

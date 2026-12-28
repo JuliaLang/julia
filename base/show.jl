@@ -1523,7 +1523,7 @@ macro show(exs...)
     blk = Expr(:block)
     for ex in exs
         push!(blk.args, :(println($(sprint(show_unquoted,ex)*" = "),
-                                  repr(begin local value = $(esc(ex)) end))))
+                                  repr(begin local value = $(Expr(:block, __source__, esc(ex))) end))))
     end
     isempty(exs) || push!(blk.args, :value)
     return blk

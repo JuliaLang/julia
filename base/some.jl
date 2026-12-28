@@ -154,7 +154,7 @@ macro something(args...)
         arg  = args[i]
         val = Cartesian.inlineanonymous(:val, i)
         expr = quote
-            $val = $(esc(arg))
+            $val = $(Expr(:block, __source__, esc(arg)))
             if !isnothing($val)
                 # unwrap eagerly to help type inference
                 $something($val)

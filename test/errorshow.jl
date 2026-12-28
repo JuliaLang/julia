@@ -1245,22 +1245,29 @@ end
 
 @testset "Location of stack frames of Base in another directory" begin
     # Ctrl-Q in the REPL opens the files that are listed in `last_shown_line_infos` (#25757)
+    # The code of `@lock` calls `lock` itself, so that call is located in Base. An expression that
+    # is given to the macro is located in the file with the macro call.
+    code = """
+        struct FailingLock end
+        Base.lock(::FailingLock) = error()
+        @lock FailingLock() nothing
+        """
     frames = try
-        include_string(Module(), "@lock ReentrantLock() error()", "error.jl")
+        include_string(Module(), code, "error.jl")
     catch
-        stacktrace(catch_backtrace())[1:3]
+        stacktrace(catch_backtrace())[1:4]
     end
-    @test [frame.func for frame in frames] == [:error, Symbol("macro expansion"), Symbol("top-level scope")]
+    @test [frame.func for frame in frames] == [:error, :lock, Symbol("macro expansion"), Symbol("top-level scope")]
     mktempdir() do dir
         cd(dir) do
             foreach(touch, ("error.jl", "lock.jl"))
             infos = Tuple{String,Int}[]
             Base.show_backtrace(IOContext(IOBuffer(), :last_shown_line_infos => infos), frames)
             files = first.(infos)
-            @test basename.(files) == ["error.jl", "lock.jl", "error.jl"]
-            @test all(file -> isabspath(file) && isfile(file), files[1:2])
-            # the last frame is not from Base, although Base has a file with that name
-            @test files[3] == "error.jl"
+            @test basename.(files) == ["error.jl", "error.jl", "lock.jl", "error.jl"]
+            @test all(file -> isabspath(file) && isfile(file), files[[1, 3]])
+            # these frames are not from Base, although Base has a file with that name
+            @test files[2] == files[4] == "error.jl"
 
             output = withenv("JULIA_STACKTRACE_EXPAND_BASEPATHS" => "true") do
                 sprint(Base.show_backtrace, frames)

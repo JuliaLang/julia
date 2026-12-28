@@ -454,7 +454,7 @@ ERROR: `b` is still missing
 macro coalesce(args...)
     expr = :(missing)
     for arg in reverse(args)
-        expr = :(!ismissing((val = $(esc(arg));)) ? val : $expr)
+        expr = :(!ismissing((val = $(Expr(:block, __source__, esc(arg)));)) ? val : $expr)
     end
     return :(let val; $expr; end)
 end
