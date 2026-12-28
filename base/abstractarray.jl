@@ -1142,8 +1142,9 @@ function copyto!(dest::AbstractArray, dstart::Integer,
     dstart = Int(dstart)
     sstart = Int(sstart)
     n = Int(n)
-    src′ = unalias(dest, src)
-    return _copyto_loops!(dest, dstart:dstart+n-1, src′, sstart:sstart+n-1)
+    Rdest, Rsrc = dstart:dstart+n-1, sstart:sstart+n-1
+    mightalias(dest, src) && return _copyto_aliased!(dest, (Rdest,), src, (Rsrc,), (n,))
+    return _copyto_loops!(dest, Rdest, src, Rsrc)
 end
 
 function _copyto_loops!(dest::AbstractArray, Rdest::UnitRange{Int}, src::AbstractArray, Rsrc::UnitRange{Int})
@@ -1152,6 +1153,21 @@ function _copyto_loops!(dest::AbstractArray, Rdest::UnitRange{Int}, src::Abstrac
         @inbounds dest[i] = src[i + Δi]
     end
     return dest
+end
+
+# Like `_copyto_loops!(dest, Rdest..., src, Rsrc...)`, for arrays that may share memory.
+# `unaliascopy(src)` copies all of `src`, however small the region is. Copy only the region
+# to a buffer of size `sz` (with the indices `Rbuf`), unless its elements could still refer
+# to the memory that is written to, as the views in `eachcol(A)` do.
+@noinline function _copyto_aliased!(dest::AbstractArray, Rdest::Tuple, src::AbstractArray, Rsrc::Tuple,
+                                    sz::Dims, Rbuf::Tuple = map(n -> 1:n, sz))
+    T = eltype(src)
+    if isbitstype(T) || isbitsunion(T) || src isa Union{Array, SubArray{<:Any,<:Any,<:Array}}
+        buf = Array{T}(undef, sz)
+        _copyto_loops!(buf, Rbuf..., src, Rsrc...)
+        return _copyto_loops!(dest, Rdest..., buf, Rbuf...)
+    end
+    return _copyto_loops!(dest, Rdest..., unaliascopy(src), Rsrc...)
 end
 
 function copy(a::AbstractArray)
@@ -1172,8 +1188,9 @@ function copyto!(B::AbstractVecOrMat{R}, ir_dest::AbstractRange{Int}, jr_dest::A
     end
     @boundscheck checkbounds(B, ir_dest, jr_dest)
     @boundscheck checkbounds(A, ir_src, jr_src)
-    A′ = unalias(B, A)
-    return _copyto_loops!(B, ir_dest, jr_dest, A′, ir_src, jr_src)
+    mightalias(B, A) && return _copyto_aliased!(B, (ir_dest, jr_dest), A, (ir_src, jr_src),
+                                                (Int(length(ir_src)), Int(length(jr_src))))
+    return _copyto_loops!(B, ir_dest, jr_dest, A, ir_src, jr_src)
 end
 
 function _copyto_loops!(B::AbstractVecOrMat, ir_dest::AbstractRange{Int}, jr_dest::AbstractRange{Int},

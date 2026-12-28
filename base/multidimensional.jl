@@ -1229,8 +1229,9 @@ function copyto!(dest::AbstractArray{T1,N}, Rdest::CartesianIndices{N},
     @boundscheck checkbounds(dest, last(Rdest))
     @boundscheck checkbounds(src, first(Rsrc))
     @boundscheck checkbounds(src, last(Rsrc))
-    src′ = unalias(dest, src)
-    return _copyto_loops!(dest, Rdest, src′, Rsrc)
+    mightalias(dest, src) && return _copyto_aliased!(dest, (Rdest,), src, (Rsrc,),
+                                                     size(Rsrc), (CartesianIndices(size(Rsrc)),))
+    return _copyto_loops!(dest, Rdest, src, Rsrc)
 end
 
 function _copyto_loops!(dest::AbstractArray{T1,N}, Rdest::CartesianIndices{N},
