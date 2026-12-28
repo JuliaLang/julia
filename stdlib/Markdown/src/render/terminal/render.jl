@@ -116,8 +116,9 @@ function term(io::IO, md::List, columns, depth::Int = 1)
         end
         content = read(seekstart(buf), AnnotatedString)
         lines = split(rstrip(content), '\n')
+        # Other Unicode spaces, such as U+00A0, belong to the text and not to its indentation
         common_indent = minimum(
-            (sum((1 for _ in Iterators.takewhile(isspace, line)), init=0)
+            (sum((1 for _ in Iterators.takewhile(in(whitespace), line)), init=0)
              for line in Iterators.filter(!isempty, lines)),
             init=if isempty(lines) 0 else length(first(lines)) end)
         for (l, line) in enumerate(lines)

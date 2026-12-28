@@ -2164,6 +2164,29 @@ end
 
 end
 
+@testset "spaces of more than one byte in the terminal" begin
+    shown(s, columns) = sprint(show, MIME("text/plain"), Markdown.parse(s),
+                               context = :displaysize => (24, columns))
+    for sp in (" ", "\u00a0", "\u3000")
+        # wrapping at such a space before and after a long word
+        for word in ("x"^20, "字"^10)
+            wrapped = "  ab cd\n  $word\n  ef gh"
+            @test shown("ab cd$(sp)$(word)$(sp)ef gh", 20) == wrapped
+            @test shown("ab cd$(sp)$(word) ef gh", 20) == wrapped
+            @test shown("`ab cd$(sp)$(word)$(sp)ef gh`", 20) == wrapped
+            @test shown("ab cd$(sp)$(word)", 20) == "  ab cd\n  $word"
+            @test shown("ab cd$(sp)$(word)$(sp)", 20) == "  ab cd\n  $word"
+        end
+    end
+    # at the start of a list item
+    for sp in ("\u00a0", "\u3000")
+        @test shown("- $(sp)a", 80) == "  • $(sp)a"
+        @test shown("- $(sp)$(sp)a\\\n  $(sp)b", 80) == "  • $(sp)$(sp)a\n    $(sp)b"
+        @test shown("- a\n  1. $(sp)b", 80) == "  • a\n    1. $(sp)b"
+    end
+    @test shown("- &nbsp;a", 80) == "  • \u00a0a"
+end
+
 @testset "rst and LaTeX rendering of strikethrough and raw HTML" begin
     # Strikethrough and raw HTML are parsed into their own nodes, which the rst and
     # LaTeX renderers must handle instead of throwing a MethodError

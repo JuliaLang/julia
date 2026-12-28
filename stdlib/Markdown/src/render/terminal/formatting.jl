@@ -46,11 +46,11 @@ function wraplines(content::Union{Annot, SubString{<:Annot}}, width::Integer = 8
             column = 0
         elseif column >= width && most_recent_break_opportunity > 1
             if lastwrap == most_recent_break_opportunity
-                nextbreak = findfirst(isspace, @view s[nextind(s, lastwrap):end])
+                nextbreak = findnext(isspace, s, nextind(s, lastwrap))
                 if isnothing(nextbreak)
                     break
                 else
-                    most_recent_break_opportunity = lastwrap + nextbreak
+                    most_recent_break_opportunity = nextbreak
                 end
                 i = most_recent_break_opportunity
             else
@@ -63,7 +63,7 @@ function wraplines(content::Union{Annot, SubString{<:Annot}}, width::Integer = 8
         column += textwidth(s[i])
         i = nextind(s, i)
     end
-    if lastwrap < slen
+    if nextind(s, lastwrap) <= slen
         push!(lines, content[nextind(s, lastwrap):end])
     end
     lines
