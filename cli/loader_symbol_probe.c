@@ -9,8 +9,28 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <unistd.h>
 #include <sys/mman.h>
 #include <linux/elf.h>
+
+// Read a range of the file `fd` to the same offset in `image`, which is as large as the file.
+// Return 0 if the range is not inside the file, or could not be read.
+static int read_range(int fd, void *image, size_t image_sz, size_t offset, size_t size)
+{
+    if (offset > image_sz || size > image_sz - offset)
+        return 0;
+
+    while (size > 0) {
+        ssize_t nread = pread(fd, (char *)image + offset, size, offset);
+        if (nread > 0) {
+            offset += nread;
+            size -= nread;
+        } else if (nread == 0 || errno != EINTR) {
+            return 0;
+        }
+    }
+    return 1;
+}
 
 static Elf64_Shdr *Elf64_get_section(Elf64_Ehdr *hdr, size_t i)
 {
@@ -30,9 +50,12 @@ static Elf64_Sym *Elf64_get_symbol(Elf64_Ehdr *hdr, Elf64_Shdr *section, size_t 
     return (Elf64_Sym *)&((char *)hdr)[byte_offset];
 }
 
-static int Elf64_locate_symbol(Elf64_Ehdr *hdr, const char *symbol)
+static int Elf64_locate_symbol(int fd, Elf64_Ehdr *hdr, size_t library_sz, const char *symbol)
 {
     if (hdr->e_type != ET_DYN)
+        return 0;
+
+    if (!read_range(fd, hdr, library_sz, hdr->e_shoff, (size_t)hdr->e_shnum * hdr->e_shentsize))
         return 0;
 
     for (size_t sect_idx = 0; sect_idx < hdr->e_shnum; sect_idx++) {
@@ -41,6 +64,10 @@ static int Elf64_locate_symbol(Elf64_Ehdr *hdr, const char *symbol)
             continue;
 
         Elf64_Shdr *strtab_shdr = Elf64_get_section(hdr, shdr->sh_link);
+        if (!read_range(fd, hdr, library_sz, shdr->sh_offset, shdr->sh_size) ||
+            !read_range(fd, hdr, library_sz, strtab_shdr->sh_offset, strtab_shdr->sh_size))
+            return 0;
+
         const char *strtab = Elf64_get_strtab(hdr, strtab_shdr);
 
         size_t nsymbols = shdr->sh_size / shdr->sh_entsize;
@@ -72,9 +99,12 @@ static Elf32_Sym *Elf32_get_symbol(Elf32_Ehdr *hdr, Elf32_Shdr *section, size_t 
     return (Elf32_Sym *)&((char *)hdr)[byte_offset];
 }
 
-static int Elf32_locate_symbol(Elf32_Ehdr *hdr, const char *symbol)
+static int Elf32_locate_symbol(int fd, Elf32_Ehdr *hdr, size_t library_sz, const char *symbol)
 {
     if (hdr->e_type != ET_DYN)
+        return 0;
+
+    if (!read_range(fd, hdr, library_sz, hdr->e_shoff, (size_t)hdr->e_shnum * hdr->e_shentsize))
         return 0;
 
     for (size_t sect_idx = 0; sect_idx < hdr->e_shnum; sect_idx++) {
@@ -83,6 +113,10 @@ static int Elf32_locate_symbol(Elf32_Ehdr *hdr, const char *symbol)
             continue;
 
         Elf32_Shdr *strtab_shdr = Elf32_get_section(hdr, shdr->sh_link);
+        if (!read_range(fd, hdr, library_sz, shdr->sh_offset, shdr->sh_size) ||
+            !read_range(fd, hdr, library_sz, strtab_shdr->sh_offset, strtab_shdr->sh_size))
+            return 0;
+
         const char *strtab = Elf32_get_strtab(hdr, strtab_shdr);
 
         size_t nsymbols = shdr->sh_size / shdr->sh_entsize;
@@ -115,16 +149,33 @@ static int Elf32_locate_symbol(Elf32_Ehdr *hdr, const char *symbol)
 #error "no ELF machine type is known for this architecture"
 #endif
 
+/**
+ * Return whether the dynamic symbol table of the file `library` contains `symbol`.
+ *
+ * This reads the needed parts of the file into anonymous memory and does not map the
+ * file: the library may be loaded with `dlopen` next, and valgrind can abort if that
+ * overlaps an earlier mapping of the same file, even though it was unmapped
+ * (https://github.com/JuliaLang/julia/issues/63820).
+ **/
 int jl_loader_locate_symbol(const char *library, const char *symbol)
 {
     size_t library_sz;
-    void *elf_file = jl_loader_open_via_mmap(library, &library_sz);
-    if (elf_file == NULL)
+    int fd = jl_loader_open(library, &library_sz);
+    if (fd < 0)
         return 0;
+
+    void *elf_file = mmap(
+        NULL, library_sz, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, /* offset */ 0
+    );
+    if (MAP_FAILED == elf_file) {
+        close(fd);
+        return 0;
+    }
 
     int found = 0;
     const char *hdr = (const char *)elf_file;
-    if (library_sz < EI_NIDENT || memcmp(hdr, ELFMAG, SELFMAG) != 0)
+    if (!read_range(fd, elf_file, library_sz, 0, EI_NIDENT) || memcmp(hdr, ELFMAG, SELFMAG) != 0)
         goto bail;
 
     if (hdr[EI_DATA] != ELFDATA2LSB)
@@ -138,23 +189,24 @@ int jl_loader_locate_symbol(const char *library, const char *symbol)
         goto bail;
 #endif
     if (hdr[EI_CLASS] == ELFCLASS32) {
-        if (library_sz < sizeof(Elf32_Ehdr))
+        if (!read_range(fd, elf_file, library_sz, 0, sizeof(Elf32_Ehdr)))
             goto bail;
         Elf32_Ehdr *ehdr = (Elf32_Ehdr *)hdr;
         if (ehdr->e_machine != JL_ELF_MACHINE)
             goto bail;
-        found = Elf32_locate_symbol(ehdr, symbol);
+        found = Elf32_locate_symbol(fd, ehdr, library_sz, symbol);
     } else if (hdr[EI_CLASS] == ELFCLASS64) {
-        if (library_sz < sizeof(Elf64_Ehdr))
+        if (!read_range(fd, elf_file, library_sz, 0, sizeof(Elf64_Ehdr)))
             goto bail;
         Elf64_Ehdr *ehdr = (Elf64_Ehdr *)hdr;
         if (ehdr->e_machine != JL_ELF_MACHINE)
             goto bail;
-        found = Elf64_locate_symbol(ehdr, symbol);
+        found = Elf64_locate_symbol(fd, ehdr, library_sz, symbol);
     }
 
 bail:
     munmap(elf_file, library_sz);
+    close(fd);
     return found;
 }
 
