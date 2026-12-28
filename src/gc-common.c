@@ -752,7 +752,8 @@ int gc_slot_to_fieldidx(void *obj, void *slot, jl_datatype_t *vt) JL_NOTSAFEPOIN
     return nf - 1;
 }
 
-int gc_slot_to_arrayidx(void *obj, void *_slot) JL_NOTSAFEPOINT
+// The index of the element that contains the slot, or -1 if the slot is not in an element
+ssize_t gc_slot_to_arrayidx(void *obj, void *_slot) JL_NOTSAFEPOINT
 {
     char *slot = (char*)_slot;
     jl_datatype_t *vt = (jl_datatype_t*)jl_typeof(obj);
@@ -773,11 +774,12 @@ int gc_slot_to_arrayidx(void *obj, void *_slot) JL_NOTSAFEPOINT
         jl_genericmemory_t *mem = (jl_genericmemory_t*)obj;
         start = (char*)mem->ptr;
         len = mem->length;
+        elsize = vt->layout->size;
     }
     else if (vt == jl_cancel_source_type) {
-        // the (strong) `parent` slots of the trailing link entries are the
-        // only slots marked as an array (see the objarray mark with stride
-        // sizeof(jl_cancel_parent_link_t) in gc-stock.c)
+        // the (strong) `parent` slots of the trailing link entries (see the
+        // objarray mark with stride sizeof(jl_cancel_parent_link_t) in
+        // gc-stock.c)
         jl_cancel_source_t *s = (jl_cancel_source_t*)obj;
         start = (char*)jl_cancel_source_links(s);
         len = s->nparents;

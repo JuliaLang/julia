@@ -715,6 +715,73 @@ end
     end
 end
 
+# a reference from an array gives one edge, which has the index of the element, or a name with the
+# index and the field if the elements are stored inline (#61396, #63443)
+@testset "HeapSnapshot edges of arrays" begin
+    script = """
+        using Profile
+        mutable struct Leaf end
+        struct One; n::Int; x::Leaf; end
+        struct Two; x::Leaf; y::Leaf; end
+        struct Nested; a::Leaf; t::Tuple{Int,Leaf}; two::Two; end
+        struct Wide; n::NTuple{256,Int}; x::Leaf; y::Leaf; end # needs 16-bit pointer offsets
+        two() = Two(Leaf(), Leaf())
+        nested() = Nested(Leaf(), (1, Leaf()), two())
+        wide() = Wide(ntuple(identity, 256), Leaf(), Leaf())
+        const boxed = Memory{Leaf}([Leaf(), Leaf()])
+        const ones = Memory{One}([One(1, Leaf()), One(2, Leaf()), One(3, Leaf())])
+        const twos = Memory{Two}([two(), two()])
+        const nesteds = Memory{Nested}([nested(), nested()])
+        const wides = Memory{Wide}([wide(), wide()])
+        const locked = AtomicMemory{Nested}(undef, 2)
+        for i in 1:2
+            @atomic locked[i] = nested()
+        end
+        const waiter = Core.WaitEntryN(current_task(), 2)
+        const source = Base.CancellationTokenSource(Base.CancellationToken(Base.CancellationTokenSource()))
+        # The scan of an old array first looks for an object that is not marked yet. That it stops
+        # inside of an element must not give a second edge for the fields before.
+        const marked_first = Any[twos[1].x, twos[2].x, wides[1].x, wides[2].x]
+        for _ in 1:3
+            GC.gc()
+        end
+        Profile.take_heap_snapshot(ARGS[1])
+        """
+    sshot = mktempdir() do tmpdir
+        fname = joinpath(tmpdir, "arrays.heapsnapshot")
+        run(`$(Base.julia_cmd()) --startup-file=no -e $script $fname`)
+        read(fname, String)
+    end
+    nodes = reshape(snapshot_array(sshot, "nodes"), 7, :)
+    edges = reshape(snapshot_array(sshot, "edges"), 3, :)
+    # there is one string per line
+    strs = strip.(split(chopsuffix(last(split(sshot, "\"strings\":[\n")), "]}"), ",\n"), '"')
+    type_index(key, type) = findfirst(==("\"$type\""), split(match(Regex("\"$key\":\\[\\[([^]]*)\\]"), sshot)[1], ',')) - 1
+    element = type_index("edge_types", "element")
+    datatype = type_index("node_types", "jl_datatype_t")
+    @test maximum(edges[2, edges[1, :] .== element]) < typemax(Int32)
+
+    # the indices or names of the edges from the instances of the type called `name`
+    edges_end = cumsum(nodes[5, :])
+    function edge_labels(name)
+        idx = findall((nodes[1, :] .!= datatype) .& (strs[nodes[2, :] .+ 1] .== name))
+        node_edges = reduce(hcat, [edges[:, edges_end[i]-nodes[5, i]+1:edges_end[i]] for i in idx])
+        return [type == element ? string(label) : strs[label+1] for (type, label, _) in eachcol(node_edges)]
+    end
+    nested_fields = ("a", "t.[1]", "two.x", "two.y")
+    for (name, labels) in [
+            "Memory{Main.Leaf}" => ["0", "1"],
+            "Memory{Main.One}" => ["[0].x", "[1].x", "[2].x"],
+            "Memory{Main.Two}" => ["[0].x", "[0].y", "[1].x", "[1].y"],
+            "Memory{Main.Nested}" => ["[$i].$f" for i in 0:1 for f in nested_fields],
+            "Memory{Main.Wide}" => ["[0].x", "[0].y", "[1].x", "[1].y"],
+            "GenericMemory{:atomic, Main.Nested, Core.AddrSpace{Core}(0x00)}" => ["[$i].$f" for i in 0:1 for f in nested_fields],
+            "WaitEntryN" => ["task", "[0].owner", "[1].owner", "[0].next", "[1].next"]]
+        @test edge_labels(name) == labels
+    end
+    @test issubset(["waiters_head", "walk_lock", "0"], edge_labels("CancellationTokenSource"))
+end
+
 @testset "take_heap_snapshot to an IO stream" begin
     mktempdir() do tmpdir
         out_file = joinpath(tmpdir, "io_method.heapsnapshot")

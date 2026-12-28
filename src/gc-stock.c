@@ -2472,7 +2472,7 @@ STATIC_INLINE void gc_mark_objarray_(jl_ptls_t ptls, jl_value_t *obj_parent, jl_
             jl_value_t **slot = obj_begin;
             new_obj = *slot;
             if (new_obj != NULL) {
-                verify_parent2("obj array", obj_parent, obj_begin, "elem(%d)",
+                verify_parent2("obj array", obj_parent, obj_begin, "elem(%zd)",
                                gc_slot_to_arrayidx(obj_parent, obj_begin));
                 if (!gc_in_image(new_obj)) {
                     jl_taggedvalue_t *o = jl_astaggedvalue(new_obj);
@@ -2490,7 +2490,7 @@ STATIC_INLINE void gc_mark_objarray_(jl_ptls_t ptls, jl_value_t *obj_parent, jl_
         jl_value_t **slot = obj_begin;
         new_obj = *obj_begin;
         if (new_obj != NULL) {
-            verify_parent2("obj array", obj_parent, obj_begin, "elem(%d)",
+            verify_parent2("obj array", obj_parent, obj_begin, "elem(%zd)",
                         gc_slot_to_arrayidx(obj_parent, obj_begin));
             gc_assert_parent_validity(obj_parent, new_obj);
             gc_try_claim_and_push(mq, new_obj, &nptr);
@@ -2518,17 +2518,19 @@ STATIC_INLINE void gc_mark_memory8_(jl_ptls_t ptls, jl_value_t *ary8_parent, jl_
     int serial_old = (nptr & 0x2) && gc_mark_is_serial();
     if (!serial_old)
         ary8_end = gc_chunk_split(mq, GC_ary8_chunk, ary8_parent, ary8_begin, ary8_end, elem_begin, elem_end, elsize, nptr, &shared);
-    if ((nptr & 0x2) == 0x2) {
+    if ((nptr & 0x2) == 0x2 && !gc_heap_snapshot_enabled) {
         // pre-scan this object: most of this object should be old, so look for
         // the first young object before starting this chunk
         // (this also would be valid for young objects, but probably less beneficial)
+        // (not for a heap snapshot: the element where this stops is scanned again
+        // below, which would record some of its edges twice)
         for (; ary8_begin < ary8_end; ary8_begin += elsize) {
             int early_end = 0;
             for (uint8_t *pindex = elem_begin; pindex < elem_end; pindex++) {
                 jl_value_t **slot = &ary8_begin[*pindex];
                 new_obj = *slot;
                 if (new_obj != NULL) {
-                    verify_parent2("array", ary8_parent, &new_obj, "elem(%d)",
+                    verify_parent2("array", ary8_parent, &new_obj, "elem(%zd)",
                                 gc_slot_to_arrayidx(ary8_parent, ary8_begin));
                     if (!gc_in_image(new_obj)) {
                         jl_taggedvalue_t *o = jl_astaggedvalue(new_obj);
@@ -2539,7 +2541,6 @@ STATIC_INLINE void gc_mark_memory8_(jl_ptls_t ptls, jl_value_t *ary8_parent, jl_
                             break;
                         }
                     }
-                    gc_heap_snapshot_record_array_edge(ary8_parent, slot);
                 }
             }
             if (early_end)
@@ -2552,7 +2553,7 @@ STATIC_INLINE void gc_mark_memory8_(jl_ptls_t ptls, jl_value_t *ary8_parent, jl_
             jl_value_t **slot = &ary8_begin[*pindex];
             new_obj = *slot;
             if (new_obj != NULL) {
-                verify_parent2("array", ary8_parent, &new_obj, "elem(%d)",
+                verify_parent2("array", ary8_parent, &new_obj, "elem(%zd)",
                                gc_slot_to_arrayidx(ary8_parent, ary8_begin));
                 gc_assert_parent_validity(ary8_parent, new_obj);
                 gc_try_claim_and_push(mq, new_obj, &nptr);
@@ -2582,17 +2583,19 @@ STATIC_INLINE void gc_mark_memory16_(jl_ptls_t ptls, jl_value_t *ary16_parent, j
     int serial_old = (nptr & 0x2) && gc_mark_is_serial();
     if (!serial_old)
         ary16_end = gc_chunk_split(mq, GC_ary16_chunk, ary16_parent, ary16_begin, ary16_end, elem_begin, elem_end, elsize, nptr, &shared);
-    if ((nptr & 0x2) == 0x2) {
+    if ((nptr & 0x2) == 0x2 && !gc_heap_snapshot_enabled) {
         // pre-scan this object: most of this object should be old, so look for
         // the first young object before starting this chunk
         // (this also would be valid for young objects, but probably less beneficial)
+        // (not for a heap snapshot: the element where this stops is scanned again
+        // below, which would record some of its edges twice)
         for (; ary16_begin < ary16_end; ary16_begin += elsize) {
             int early_end = 0;
             for (uint16_t *pindex = elem_begin; pindex < elem_end; pindex++) {
                 jl_value_t **slot = &ary16_begin[*pindex];
                 new_obj = *slot;
                 if (new_obj != NULL) {
-                    verify_parent2("array", ary16_parent, &new_obj, "elem(%d)",
+                    verify_parent2("array", ary16_parent, &new_obj, "elem(%zd)",
                                 gc_slot_to_arrayidx(ary16_parent, ary16_begin));
                     if (!gc_in_image(new_obj)) {
                         jl_taggedvalue_t *o = jl_astaggedvalue(new_obj);
@@ -2603,7 +2606,6 @@ STATIC_INLINE void gc_mark_memory16_(jl_ptls_t ptls, jl_value_t *ary16_parent, j
                             break;
                         }
                     }
-                    gc_heap_snapshot_record_array_edge(ary16_parent, slot);
                 }
             }
             if (early_end)
@@ -2616,7 +2618,7 @@ STATIC_INLINE void gc_mark_memory16_(jl_ptls_t ptls, jl_value_t *ary16_parent, j
             jl_value_t **slot = &ary16_begin[*pindex];
             new_obj = *slot;
             if (new_obj != NULL) {
-                verify_parent2("array", ary16_parent, &new_obj, "elem(%d)",
+                verify_parent2("array", ary16_parent, &new_obj, "elem(%zd)",
                                gc_slot_to_arrayidx(ary16_parent, ary16_begin));
                 gc_assert_parent_validity(ary16_parent, new_obj);
                 gc_try_claim_and_push(mq, new_obj, &nptr);
