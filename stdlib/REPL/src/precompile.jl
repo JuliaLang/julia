@@ -65,7 +65,7 @@ function repl_workload()
     # Event to signal that REPL.activate has been called
     activate_done = Base.Event()
 
-    atreplinit() do repl
+    function workload_replinit(repl)
         # Set the prompt_ready_event on the repl - run_frontend will copy it to mistate
         if repl isa REPL.LineEditREPL
             repl.prompt_ready_event = prompt_ready
@@ -78,6 +78,7 @@ function repl_workload()
         end
         Base.errormonitor(t)
     end
+    atreplinit(workload_replinit)
 
     repl_script = """
     2+2
@@ -198,6 +199,11 @@ function repl_workload()
             redirect_stdin(isopen(orig_stdin) ? orig_stdin : devnull)
             redirect_stdout(isopen(orig_stdout) ? orig_stdout : devnull)
             close(pts)
+            # If this process writes a system image, the state of Base is saved in it,
+            # so leave nothing of this session behind
+            filter!(!=(workload_replinit), Base.repl_hooks)
+            Base.MainInclude.ans = nothing
+            Base.MainInclude.err = nothing
         end
         wait(tee)
     end
