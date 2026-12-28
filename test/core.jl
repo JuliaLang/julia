@@ -9898,6 +9898,22 @@ end
 @test gtuple_sparam_value_62099(Tuple{Type{Int}}) === Type{Int}
 @test gvararg_sparam_value_62099(Tuple{Type{Int}}) === Type{Int}
 
+# `Vector{Union{}}` matches `Vector{<:Vector{T}}` for every `T`
+f1_sparam_in_bound(::Vector{<:Vector{T}}) where {T} = @isdefined(T)
+f2_sparam_in_bound(::Type{<:Vector{<:Vector{T}}}) where {T} = @isdefined(T)
+f3_sparam_in_bound(::Type{<:Vector{<:S}}) where {T,S<:Vector{T}} = @isdefined(T)
+f4_sparam_in_bound(::Vector{<:Vector{T}}, ::T) where {T} = T
+let g(f, ::Type{D}, r) where {D} = f(r[]::D)
+    @test g(f1_sparam_in_bound, Vector{<:Vector{Int}}, Ref{Any}(Vector{Int}[]))
+    @test !g(f1_sparam_in_bound, Vector{<:Vector{Int}}, Ref{Any}(Union{}[]))
+    @test !g(f1_sparam_in_bound, Vector{<:Vector{Union{}}}, Ref{Any}(Union{}[]))
+    @test !g(f2_sparam_in_bound, Type{<:Vector{<:Vector{Int}}}, Ref{Any}(Vector{Union{}}))
+    @test !g(f3_sparam_in_bound, Type{<:Vector{<:Vector{Int}}}, Ref{Any}(Vector{Union{}}))
+    @test Type{Int} <: Base.infer_return_type(f4_sparam_in_bound, (Vector{<:Vector{Integer}}, Int)) # for `Union{}[]`
+end
+# A `Zip{Tuple{V}}` has a field of type `Tuple{V}`, so `V` is never `Union{}`
+@test Base.infer_return_type(x -> Base.IteratorSize(zip(x)), (AbstractVector{Int},)) == Base.HasShape{1}
+
 # An inferred / constant-folded type must not contain a `(tvar, constrains_bool)`
 # SimpleVector pair as a type parameter. The intersection-env svec format must
 # stay confined to env entries; downstream consumers of intersection results
