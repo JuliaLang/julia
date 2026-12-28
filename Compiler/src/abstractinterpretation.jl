@@ -3096,12 +3096,6 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
                 return abstract_call_unionall(interp, argtypes, call)
             end
         end
-    elseif f === Tuple && la == 2
-        aty = argtypes[2]
-        ty = isvarargtype(aty) ? unwrapva(aty) : widenconst(aty)
-        if !isconcretetype(ty)
-            return Future(CallMeta(Tuple, Any, EFFECTS_UNKNOWN, NoCallInfo()))
-        end
     elseif is_return_type(f)
         return return_type_tfunc(interp, argtypes, si, sv)
     elseif la == 3 && f === Core.:(!==)

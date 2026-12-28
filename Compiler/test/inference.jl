@@ -9774,4 +9774,19 @@ function cycle_try3(x, n)
 end
 @test last(only(code_typed(cycle_try1, (Tuple{Int}, Int); interp=UnreachableInterp()))) === Union{}
 
+# issue #56121: `Tuple(x)` has methods like any other function, and they need not return a `Tuple`
+struct TupleIsNotATuple end
+Base.Tuple(x::TupleIsNotATuple) = x
+call_tuple_constructor(x) = Tuple(x)
+@test Base.infer_return_type(call_tuple_constructor, (Union{TupleIsNotATuple,Int},)) == Union{TupleIsNotATuple,Tuple{Int}}
+@test Base.infer_return_type(call_tuple_constructor, (Any,)) >: TupleIsNotATuple
+@test Base.infer_return_type((Vector{Union{TupleIsNotATuple,Int}},)) do xs
+    Tuple(xs...)
+end >: TupleIsNotATuple
+@test !((() -> Tuple(Core.compilerbarrier(:type, TupleIsNotATuple())::Union{TupleIsNotATuple,Int}) isa Tuple)())
+# the methods in Base are still known to return a `Tuple`
+@test Base.infer_return_type(call_tuple_constructor, (Vector,)) == Tuple
+@test Base.infer_return_type(call_tuple_constructor, (Array{Int},)) == Tuple{Vararg{Int}}
+@test Base.infer_return_type(call_tuple_constructor, (Union{Int,Float64},)) == Union{Tuple{Int},Tuple{Float64}}
+
 end # module inference
