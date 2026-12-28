@@ -698,10 +698,11 @@ vst1_function_calldecl(vcx, st) = @stm st begin
         allv(vst1_typevar_decl, with(vcx; readable_underscore=true), tds)
     [:(::) callex rt] ->
         vst1_simple_calldecl(vcx, st[1]) & vst1(vcx, rt)
-    [:call _...] -> vst1_simple_calldecl(vcx, st)
     # anonymous function syntax `function (x); end` or `function (x...); end` is
-    # subject to bad-arglist rules (block, etc.)
-    _ -> vst1_lam_lhs(vcx, st) | @fail(st, "malformed `call` in function decl")
+    # subject to bad-arglist rules (block, etc.).  Unlike in `x -> x`, a single
+    # argument must be wrapped in one of these (flisp: just-arglist?)
+    (_, when=(head(st) in (:tuple, :block, :...))) -> vst1_lam_lhs(vcx, st)
+    _ -> vst1_simple_calldecl(vcx, st)
 end
 
 vst1_simple_calldecl(vcx, st) = @stm st begin
@@ -711,6 +712,10 @@ vst1_simple_calldecl(vcx, st) = @stm st begin
         vst1_calldecl_kws(vcx, st[2])
     [:call f ps...] -> vst1_calldecl_name(vcx, f) &
         _calldecl_positionals(vcx, ps, false)
+    # not reachable from the parser alone, but `function @m() end` gets here if
+    # the macro returns a symbol
+    [:identifier] -> @fail(st, "expected an argument list after the function name \
+        (if a macro gives the name, write `(@m)()`, not `@m()`)")
     _ -> @fail(st, "expected `call` expression")
 end
 

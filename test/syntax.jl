@@ -4512,6 +4512,18 @@ end
 # Ambiguous 1-arg anonymous vs macrosig
 @test_parseerror "function (@foo(a)) end"
 
+# issue #58840 - macro call that gives only the name, and no argument list
+macro callmename()
+    esc(:callme)
+end
+@test_loweringerror(:(function @callmename(); 1 end), "invalid syntax function (thismodule).callme")
+@test_loweringerror(:(function @callmename()::Int; 1 end), "invalid syntax function Core.typeassert((thismodule).callme, (thismodule).Int)")
+@test_loweringerror(:(function @callmename() where T; 1 end), "invalid assignment location \"callme where T\"")
+function (@callmename)()
+    return 5
+end
+@test callme() === 5
+
 # #57267 - Missing `latestworld` after typealias
 abstract type A57267{S, T} end
 @test_nowarn @eval begin

@@ -553,6 +553,26 @@ function f[](x,y)
 end
 
 ########################################
+# Error: Function name without argument list (from macro, #58840)
+function @main()
+    print("hello")
+end
+#---------------------
+syntax: expected an argument list after the function name (if a macro gives the name, write `(@m)()`, not `@m()`)
+@ :1
+└───Expression: main
+
+########################################
+# Error: Function name without argument list, with return type
+function @main()::Int
+    0
+end
+#---------------------
+syntax: expected an argument list after the function name (if a macro gives the name, write `(@m)()`, not `@m()`)
+@ :1
+└───Expression: main
+
+########################################
 # Simple positional args with defaults
 function f(x::T, y::S=1, z::U=2)
     (x,y)
