@@ -1352,6 +1352,25 @@ function undot(x::Expr)
         x
     end
 end
+# whether `x` is the signature of a named function: `f(x)`, `f(x)::T`, `f(x) where T`, ...
+# (`$f(x)::T = ...` is not a definition, but an assignment to the elements of `f(x)`)
+issignature(x) = false
+function issignature(x::Expr)
+    if x.head === :(::) || x.head === :where
+        issignature(x.args[1])
+    else
+        x.head === :call && !Meta.isexpr(x.args[1], :$)
+    end
+end
+# `<:` and `>:` give the bounds of the type variables of a `where`, they are not operators there
+dotbounds(x) = x
+function dotbounds(x::Expr)
+    if x.head === :(<:) || x.head === :(>:) || x.head === :comparison
+        Expr(x.head, Base.mapany(__dot__, x.args)...)
+    else
+        __dot__(x)
+    end
+end
 __dot__(x) = x
 function __dot__(x::Expr)
     dotargs = Base.mapany(__dot__, x.args)
@@ -1380,9 +1399,11 @@ function __dot__(x::Expr)
     elseif x.head === :generator || x.head === :filter
         Expr(x.head, dotargs[1], map(undot, dotargs[2:end])...)
     elseif (x.head === :(=) || x.head === :function || x.head === :macro) &&
-           Meta.isexpr(x.args[1], :call) # function or macro definition
+           issignature(x.args[1]) # function or macro definition
         Expr(x.head, x.args[1], dotargs[2])
-    elseif x.head === :(<:) || x.head === :(>:)
+    elseif x.head === :where
+        Expr(:where, dotargs[1], Base.mapany(dotbounds, x.args[2:end])...)
+    elseif (x.head === :(<:) || x.head === :(>:)) && length(x.args) > 1 # not `Vector{<:T}`
         tmp = x.head === :(<:) ? :.<: : :.>:
         Expr(:call, tmp, dotargs...)
     else
