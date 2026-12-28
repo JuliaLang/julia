@@ -2922,6 +2922,9 @@ end
     A = Tuple{Tuple{Vararg{Union{Int8, Vector{T}}}}, T} where T
     @testintersect(A, Tuple{Tuple{Vararg{Vector{Int}}}, Float64}, Tuple{Tuple{}, Float64})
     @test typeintersect(A, Tuple{Tuple{Vararg{Union{Vector{Int}, Int16}}}, Float64}) != Union{}
+    # and the next parameter has its own choices
+    @test Tuple{Tuple{Ref{Int}}, Nothing} <: typeintersect(Tuple{Tuple{Vararg{Union{Ref{T}, Tuple{T}}}}, Any} where T,
+                                                           Tuple{Tuple{Vararg{Union{Real, Ref}}}, Union{Nothing, Ref{S}}} where S)
 end
 
 #issue #49354 (requires assertions enabled)

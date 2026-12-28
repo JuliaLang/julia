@@ -6541,8 +6541,13 @@ static jl_value_t *intersect_tuple(jl_datatype_t *xd, jl_datatype_t *yd, jl_sten
             e->vararg_elements--;
             e->optional = save_optional;
             e->optional_element = optional;
-            if (ii == jl_bottom_type)
+            if (ii == jl_bottom_type) {
+                // Drop the bounds, but not the choices of union members: the next parameter would
+                // use the same ones again, and some combinations would never be tried.
+                int16_t rdepth = e->Runions.depth;
                 restore_env(e, &se, 1);
+                e->Runions.depth = rdepth;
+            }
             free_env(&se);
         }
         else {
