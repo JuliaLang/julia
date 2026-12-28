@@ -521,13 +521,13 @@ function define_and_document(def, docex::Expr)
     end
 end
 
-function calldoc(__source__, __module__, str, def::Expr)
-    @nospecialize str
+function calldoc(__source__, __module__, str, def::Expr, ex)
+    @nospecialize str ex
     args = callargs(def)
     if isempty(args) || all(validcall, args)
         objectdoc(__source__, __module__, str, nothing, def, signature(def))
     else
-        docerror(def)
+        docerror(ex)
     end
 end
 callargs(ex::Expr) = isexpr(ex, :where) ? callargs(ex.args[1]) :
@@ -819,15 +819,17 @@ function docm(source::LineNumberNode, mod::Module, meta, ex, define::Bool = true
     # Some documented expressions may be decorated with macro calls which obscure the actual
     # expression. Expand the macro calls.
     x = macroexpand(mod, ex)
-    return _docm(source, mod, meta, x, define)
+    return _docm(source, mod, meta, x, ex, define)
 end
 
-function _docm(source::LineNumberNode, mod::Module, meta, x, define::Bool = true)
+# Documents `x`, which is the expansion of `ex` or a part of it. Error messages show `ex`.
+function _docm(source::LineNumberNode, mod::Module, meta, x, ex, define::Bool = true)
+    @nospecialize ex
     if isexpr(x, :var"hygienic-scope")
-        x.args[1] = _docm(source, mod, meta, x.args[1])
+        x.args[1] = _docm(source, mod, meta, x.args[1], ex)
         return x
     elseif isexpr(x, :escape)
-        x.args[1] = _docm(source, mod, meta, x.args[1])
+        x.args[1] = _docm(source, mod, meta, x.args[1], ex)
         return x
     elseif isexpr(x, :block)
         docarg = 0
@@ -843,7 +845,7 @@ function _docm(source::LineNumberNode, mod::Module, meta, x, define::Bool = true
             break
         end
         if docarg != 0
-            x.args[docarg] = _docm(source, mod, meta, x.args[docarg], define)
+            x.args[docarg] = _docm(source, mod, meta, x.args[docarg], ex, define)
             return x
         end
     end
@@ -878,7 +880,7 @@ function _docm(source::LineNumberNode, mod::Module, meta, x, define::Bool = true
     #
     isexpr(x, FUNC_HEADS) && is_signature((x::Expr).args[1]) ? objectdoc(source, mod, meta, def, x::Expr, signature(x::Expr)) :
     (isexpr(x, :function) || isexpr(x, :macro)) && !isexpr((x::Expr).args[1], :call) ? objectdoc(source, mod, meta, def, x::Expr) :
-    iscallexpr(x) ? calldoc(source, mod, meta, x::Expr) :
+    iscallexpr(x) ? calldoc(source, mod, meta, x::Expr, ex) :
 
     # Type definitions.
     #
@@ -913,12 +915,13 @@ function _docm(source::LineNumberNode, mod::Module, meta, x, define::Bool = true
     # All other expressions are undocumentable and should be handled on a case-by-case basis
     # with `@__doc__`. Unbound string literals are also undocumentable since they cannot be
     # retrieved from the module's metadata `IdDict` without a reference to the string.
-    docerror(x)
+    docerror(ex)
 
     return doc
 end
 
 function docerror(@nospecialize ex)
+    ex = unescape(ex)
     txt = """
     cannot document the following expression:
 
