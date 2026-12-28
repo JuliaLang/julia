@@ -179,16 +179,6 @@ function finish!(interp::AbstractInterpreter, caller::InferenceState, validation
         if debuginfo === nothing
             debuginfo = DebugInfo(mi)
         end
-        # if we aren't cached, we don't need this edge
-        # but our caller might, so let's just make it anyways.
-        # No caller can reach a tombstoned CodeInstance (they copy its edges instead),
-        # and each new caller infers it again, so its backedges would only pile up.
-        unique_backedges = false
-        if max_world >= validation_world && !result.tombstone
-            # if we can record all of the backedges in the global reverse-cache,
-            # we can now widen our applicability in the global cache too
-            unique_backedges = store_backedges(ci, edges)
-        end
         ipo_effects = encode_effects(result.ipo_effects)
         time_now = _time_ns()
         time_self_ns = caller.time_self_ns + (time_now - time_before)
@@ -198,8 +188,18 @@ function finish!(interp::AbstractInterpreter, caller::InferenceState, validation
             ci, widenconst_split(result_type), widenconst_split(result.exc_result), rettype_const, inferred_result,
             const_flags, min_world, max_world,
             ipo_effects, result.analysis_results, time_total, caller.time_caches, time_self_ns * 1e-9, debuginfo, edges)
-        if unique_backedges
-            @atomic :monotonic ci.flags |= CI_FLAGS_UNIQUE_BACKEDGES
+        # if we aren't cached, we don't need this edge
+        # but our caller might, so let's just make it anyways.
+        # No caller can reach a tombstoned CodeInstance (they copy its edges instead),
+        # and each new caller infers it again, so its backedges would only pile up.
+        # Another thread that defines a method reads the `edges` of every backedge, so only
+        # store them once `ci` is filled.
+        if max_world >= validation_world && !result.tombstone
+            # if we can record all of the backedges in the global reverse-cache,
+            # we can now widen our applicability in the global cache too
+            if store_backedges(ci, edges)
+                @atomic :monotonic ci.flags |= CI_FLAGS_UNIQUE_BACKEDGES
+            end
         end
     elseif caller.cache_mode === CACHE_MODE_LOCAL
         result.src = transform_result_for_local_cache(interp, result)
@@ -280,7 +280,8 @@ function promotecache!(interp::AbstractInterpreter, caller::InferenceState)
     nothing
 end
 
-function finish!(interp::AbstractInterpreter, mi::MethodInstance, ci::CodeInstance, src::CodeInfo)
+# `src` was retrieved after the world counter was at `validation_world`
+function finish!(interp::AbstractInterpreter, mi::MethodInstance, ci::CodeInstance, src::CodeInfo, validation_world::UInt)
     user_edges = src.edges
     edges = user_edges isa SimpleVector ? user_edges : user_edges === nothing ? Core.svec() : Core.svec(user_edges...)
     di = src.debuginfo
@@ -289,20 +290,16 @@ function finish!(interp::AbstractInterpreter, mi::MethodInstance, ci::CodeInstan
     const_flags = 0x0
     ipo_effects = zero(UInt32)
     min_world = src.min_world
-    max_world = src.max_world
-    if max_world >= get_world_counter()
-        max_world = typemax(UInt)
-    end
-    unique_backedges = false
-    if max_world == typemax(UInt)
-        # if we can record all of the backedges in the global reverse-cache,
-        # we can now widen our applicability in the global cache too
-        unique_backedges = store_backedges(ci, edges)
-    end
+    max_world = min(src.max_world, validation_world)
     ccall(:jl_fill_codeinst, Cvoid, (Any, Any, Any, Any, Any, Int32, UInt, UInt, UInt32, Any, Float64, Float64, Float64, Any, Any),
         ci, rettype, exctype, nothing, nothing, const_flags, min_world, max_world, ipo_effects, nothing, 0.0, 0.0, 0.0, di, edges)
-    if unique_backedges
-        @atomic :monotonic ci.flags |= CI_FLAGS_UNIQUE_BACKEDGES
+    # as above, only store the backedges once `ci` is filled
+    if max_world == validation_world
+        # if we can record all of the backedges in the global reverse-cache,
+        # we can now widen our applicability in the global cache too
+        if store_backedges(ci, edges)
+            @atomic :monotonic ci.flags |= CI_FLAGS_UNIQUE_BACKEDGES
+        end
     end
     code_cache(interp)[mi] = ci
     codegen = codegen_cache(interp)
@@ -310,6 +307,8 @@ function finish!(interp::AbstractInterpreter, mi::MethodInstance, ci::CodeInstan
         codegen[ci] = src
     end
     engine_reject(interp, ci)
+    # as in `finish_nocycle`
+    ccall(:jl_promote_ci_to_current, Cvoid, (Any, UInt), ci, validation_world)
     return nothing
 end
 
@@ -2096,9 +2095,10 @@ function typeinf_ext(interp::AbstractInterpreter, mi::MethodInstance, source_mod
     end
     if !InferenceParams(interp).force_enable_inference
         if isa(def, Method) && ccall(:jl_get_module_infer, Cint, (Any,), def.module) == 0
+            validation_world = get_world_counter()
             src = retrieve_code_info(mi, get_inference_world(interp))
             if src isa CodeInfo
-                finish!(interp, mi, ci, src)
+                finish!(interp, mi, ci, src, validation_world)
             else
                 engine_reject(interp, ci)
                 ccall(:jl_typeinf_timing_end, Cvoid, (UInt64, Cint), start_time, 0)

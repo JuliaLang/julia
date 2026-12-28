@@ -875,6 +875,9 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
         if (ct->world_age > jl_atomic_load_acquire(&jl_world_counter))
             jl_error("The generator method cannot run until it is added to a method table.");
 
+        // The generator may not know about a method that another thread defines while it runs
+        size_t validation_world = jl_atomic_load_acquire(&jl_world_counter);
+
         // invoke code generator
         jl_tupletype_t *ttdt = (jl_tupletype_t*)jl_unwrap_unionall(tt);
         ex = jl_call_staged(def, generator, world, mi->sparam_vals, jl_svec_data(ttdt->parameters), jl_nparams(ttdt));
@@ -923,6 +926,11 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
             // since enabling `needs_cache_for_correctness` is unsound in the presence of cache files
             uninferred = (jl_code_info_t*)jl_copy_ast((jl_value_t*)func);
             ci = jl_new_codeinst_for_uninferred(mi, uninferred);
+            // Code with edges is only valid in later worlds once they are recorded below
+            int promote = uninferred->max_world == ~(size_t)0 &&
+                uninferred->edges != jl_nothing && uninferred->edges != (jl_value_t*)jl_emptysvec;
+            if (promote)
+                jl_atomic_store_relaxed(&ci->max_world, validation_world);
             jl_code_instance_t *cached_ci = jl_cache_uninferred(mi, cache_ci, world, ci);
             if (cached_ci != ci) {
                 func = jl_copy_cached_uninferred(cached_ci);
@@ -957,6 +965,8 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
                             jl_method_instance_add_backedge((jl_method_instance_t*)ex, kind, ci);
                     }
                 }
+                if (promote)
+                    jl_promote_ci_to_current(ci, validation_world);
             }
             if (cache)
                 *cache = cached_ci;
