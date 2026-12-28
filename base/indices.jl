@@ -344,15 +344,37 @@ axes(S::Slice) = (axes1(S),)
 axes1(S::Slice) = IdentityUnitRange(S.indices)
 axes1(S::Slice{<:AbstractOneTo{<:Integer}}) = S.indices
 
-first(S::Slice) = first(S.indices)
-last(S::Slice) = last(S.indices)
+# `Slice` and `IdentityUnitRange` are ranges of `Int`, but the range that they wrap may have
+# another element type, so `first` and `last` have to convert its elements. Return a limit that
+# is not an element as it is: packages have unit ranges whose `last` is infinite.
+int_limit(::AbstractUnitRange{T}, x::T) where {T} = convert(Int, x)
+int_limit(::AbstractUnitRange, x) = x
+first(S::Slice) = int_limit(S.indices, first(S.indices))
+last(S::Slice) = int_limit(S.indices, last(S.indices))
 size(S::Slice) = (length(S.indices),)
 getindex(S::Slice, i::Integer) = (@inline; @boundscheck checkbounds(S, i); convert(eltype(S), i))
 getindex(S::Slice, i::Bool) = throw(ArgumentError("invalid index: $i of type Bool"))
-getindex(S::Slice, i::AbstractUnitRange{<:Integer}) = (@inline; @boundscheck checkbounds(S, i); i)
-getindex(S::Slice, i::StepRange{<:Integer}) = (@inline; @boundscheck checkbounds(S, i); i)
+function getindex(S::Slice, i::AbstractUnitRange{<:Integer})
+    @inline
+    @boundscheck checkbounds(S, i)
+    return convert(AbstractUnitRange{eltype(S)}, i)
+end
+function getindex(S::Slice, i::AbstractUnitRange{Bool})
+    @inline
+    @boundscheck checkbounds(S, i)
+    range(first(i) ? first(S) : last(S), length = last(i))
+end
+function getindex(S::Slice, i::StepRange{<:Integer})
+    @inline
+    @boundscheck checkbounds(S, i)
+    return StepRange{eltype(S)}(i)
+end
+function getindex(S::Slice, i::StepRange{Bool})
+    @inline
+    @boundscheck checkbounds(S, i)
+    range(first(i) ? first(S) : last(S), length = count(i), step = Int(step(i)))
+end
 show(io::IO, r::Slice) = print(io, "Base.Slice(", r.indices, ")")
-iterate(S::Slice, s...) = iterate(S.indices, s...)
 
 """
     IdentityUnitRange(range::AbstractUnitRange)
@@ -372,8 +394,8 @@ axes(S::IdentityUnitRange) = (axes1(S),)
 axes1(S::IdentityUnitRange) = S
 axes1(S::IdentityUnitRange{<:AbstractOneTo{<:Integer}}) = S.indices
 
-first(S::IdentityUnitRange) = first(S.indices)
-last(S::IdentityUnitRange) = last(S.indices)
+first(S::IdentityUnitRange) = int_limit(S.indices, first(S.indices))
+last(S::IdentityUnitRange) = int_limit(S.indices, last(S.indices))
 size(S::IdentityUnitRange) = (length(S.indices),)
 unsafe_length(S::IdentityUnitRange) = unsafe_length(S.indices)
 getindex(S::IdentityUnitRange, i::Integer) = (@inline; @boundscheck checkbounds(S, i); convert(eltype(S), i))
@@ -391,7 +413,7 @@ end
 function getindex(S::IdentityUnitRange, i::StepRange{<:Integer})
     @inline
     @boundscheck checkbounds(S, i)
-    return convert(AbstractRange{eltype(S)}, i)
+    return StepRange{eltype(S)}(i)
 end
 function getindex(S::IdentityUnitRange, i::StepRange{Bool})
     @inline
@@ -415,7 +437,6 @@ function getindex(S::Slice{<:AbstractUnitRange{<:Integer}},
     return i
 end
 show(io::IO, r::IdentityUnitRange) = print(io, "Base.IdentityUnitRange(", r.indices, ")")
-iterate(S::IdentityUnitRange, s...) = iterate(S.indices, s...)
 
 # For AbstractOneTo, the values and indices of the values are identical, so this may be defined in Base.
 # In general such an indexing operation would produce offset ranges

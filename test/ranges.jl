@@ -2442,6 +2442,7 @@ end
     s = StepRange(true, -1, false)
     @test r[s] == collect(r)[collect(s)] == [1]
     @test Base.IdentityUnitRange(r)[s] == [1]
+    @test Base.Slice(r)[s] == [1]
     @test_throws BoundsError r[true:true:false]
     @test_throws BoundsError r[true:true:true]
 
@@ -2564,23 +2565,53 @@ end
     @test 0.2 * (-2:2:2) == [-0.4, 0, 0.4]
 end
 
-@testset "IdentityUnitRange indexing" begin
-    @testset "Indexing into an IdentityUnitRange" begin
-        @testset for r in Any[-1:20, Base.OneTo(20)]
-            ri = Base.IdentityUnitRange(r)
+@testset "IdentityUnitRange and Slice indexing" begin
+    # issue #30740
+    @testset "Indexing into $(nameof(IR))" for IR in (Base.IdentityUnitRange, Base.Slice)
+        @testset for r in Any[-1:20, Base.OneTo(20), Int8(-1):Int8(20), Base.OneTo(UInt8(20))]
+            ri = IR(r)
             @test_throws "invalid index" ri[true]
-            @testset for s in Any[Base.OneTo(6), Base.OneTo{BigInt}(6), 3:6, big(3):big(6), 3:2:7]
-                @test mapreduce(==, &, ri[s], ri[s[begin]]:step(s):ri[s[end]])
-                @test axes(ri[s]) == axes(s)
-                @test eltype(ri[s]) == eltype(ri)
+            @testset for s in Any[Base.OneTo(6), Base.OneTo{BigInt}(6), 3:6, big(3):big(6), Int16(3):Int16(6), 4:3,
+                                  3:2:7, Int16(3):Int16(2):Int16(7), UInt8(7):Int8(-2):UInt8(3), UInt(3):UInt(2):UInt(7),
+                                  big(3):2:big(7), 7:2:3]
+                rs = @inferred ri[s]
+                @test rs isa (s isa AbstractUnitRange ? AbstractUnitRange{Int} : StepRange{Int})
+                @test rs == s
+                @test axes(rs) == axes(s)
+                eltype(s) === Int && @test rs === s
+                s isa Base.OneTo && @test rs === Base.OneTo(6)
             end
+            @test_throws BoundsError ri[Int16(3):Int16(21)]
+            @test_throws BoundsError ri[Int16(3):Int16(2):Int16(21)]
         end
         @testset "Bool indices" begin
-            r = 1:1
-            @test Base.IdentityUnitRange(r)[true:true] == r[true:true]
-            @test Base.IdentityUnitRange(r)[true:true:true] == r[true:true:true]
-            @test_throws BoundsError Base.IdentityUnitRange(1:2)[true:true]
-            @test_throws BoundsError Base.IdentityUnitRange(1:2)[true:true:true]
+            for r in Any[1:1, Int8(1):Int8(1)]
+                @test IR(r)[true:true] === (1:1)[true:true]
+                @test IR(r)[false:false] === (1:1)[false:false]
+                @test IR(r)[true:true:true] === (1:1)[true:true:true]
+            end
+            for r in Any[1:2, Base.OneTo(2), Base.OneTo(Int8(2))]
+                @test IR(r)[false:true] === (1:2)[false:true]
+                @test IR(r)[false:true:true] === (1:2)[false:true:true]
+            end
+            @test_throws BoundsError IR(1:2)[true:true]
+            @test_throws BoundsError IR(1:2)[true:true:true]
+        end
+    end
+    # issue #40013
+    @testset "elements of $(nameof(IR)) are of its eltype" for IR in (Base.IdentityUnitRange, Base.Slice)
+        @testset for r in Any[Int8(-100):Int8(100), big(-100):big(100), Base.OneTo(Int8(100)), Base.OneTo(UInt(100)),
+                              UInt8(5):UInt8(4)]
+            ri = IR(r)
+            ref = Int(first(r)):Int(last(r))
+            @test eltype(ri) === Int
+            @test @inferred(first(ri)) === first(ref)
+            @test @inferred(last(ri)) === last(ref)
+            @test @inferred(length(ri)) === length(ref)
+            @test all(splat(===), zip(ri, ref))
+            @test sum(ri) === sum(ref)
+            @test UnitRange(ri) === ref
+            @test ri .+ Int8(1) === ref .+ 1
         end
     end
     @testset "Indexing with IdentityUnitRange" begin
