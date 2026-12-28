@@ -1784,6 +1784,29 @@ STATIC_INLINE jl_method_instance_t *typemap_entry_linfo(jl_typemap_entry_t *entr
     return jl_atomic_load_relaxed((_Atomic(jl_method_instance_t*)*)&entry->func.linfo);
 }
 
+JL_DLLEXPORT jl_value_t *jl_normalize_to_compilable_sig(jl_tupletype_t *ti, jl_svec_t *env, jl_method_t *m,
+                                                        int return_if_compileable) JL_CANSAFEPOINT;
+
+// If `recache_method` found that the compilation signature for `tt` cannot be cached,
+// return the MethodInstance of that signature, which `recache_method` then caches for each
+// call signature instead. Otherwise, or if that is not known yet, return NULL.
+static jl_method_instance_t *uncacheable_compilation_mi(
+        jl_method_t *definition JL_PROPAGATES_ROOT, jl_tupletype_t *tt, jl_svec_t *sparams) JL_CANSAFEPOINT
+{
+    if (!tt->isdispatchtuple)
+        return NULL;
+    jl_value_t *compilationsig = jl_normalize_to_compilable_sig(tt, sparams, definition, 1);
+    if (jl_egal(compilationsig, (jl_value_t*)tt))
+        return NULL;
+    JL_GC_PUSH1(&compilationsig);
+    jl_method_instance_t *mi = jl_specializations_get_linfo(definition, compilationsig, /*only lookup*/NULL);
+    JL_GC_POP();
+    // code for other static parameters cannot serve this call
+    if (mi && mi->cache_with_orig && jl_egal((jl_value_t*)sparams, (jl_value_t*)mi->sparam_vals))
+        return mi;
+    return NULL;
+}
+
 static jl_method_instance_t *cache_result(
         jl_methtable_t *mt, jl_methcache_t *mc, _Atomic(jl_typemap_t*) *cache, jl_value_t *parent JL_PROPAGATES_ROOT,
         jl_tupletype_t *tt, // the original tupletype of the signature
@@ -1822,7 +1845,12 @@ static jl_method_instance_t *cache_result(
         return newmeth;
     }
 
-    newmeth = jl_specializations_get_linfo(definition, (jl_value_t*)tt, sparams);
+    // `tt` gets a MethodInstance of its own, for inference to decide what to compile for
+    // it. But if the resulting compilation signature is known not to be cacheable, every
+    // new `tt` ends up here, so don't add a MethodInstance for each of them.
+    newmeth = uncacheable_compilation_mi(definition, tt, sparams);
+    if (newmeth == NULL)
+        newmeth = jl_specializations_get_linfo(definition, (jl_value_t*)tt, sparams);
     JL_GC_PUSH1(&newmeth);
     cache_insert(mc, cache, parent, definition, min_valid, max_valid, current_world, tt,
         jl_emptysvec, newmeth, offs);
