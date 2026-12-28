@@ -1164,13 +1164,14 @@ end
 
 function lex_dot(l::Lexer)
     if l.last_token == K"@"
-        if accept(l, '.')
-            if !accept(l, '.') && is_dottable_operator_start_char(peekchar(l))
-                readchar(l)
-                return emit(l, K"ErrorInvalidOperator")
-            end
+        if dpeekchar(l) == ('.', '.')
+            # `...` is not a macro name. The parser rejects it.
+            return emit(l, K".")
+        elseif accept(l, '.') && is_dottable_operator_start_char(peekchar(l))
+            readchar(l)
+            return emit(l, K"ErrorInvalidOperator")
         end
-        # Emit `.`, `..` and `...` as identifiers after `@`
+        # Emit `.` and `..` as identifiers after `@`
         emit(l, K"Identifier")
     elseif l.last_token != K"." && Base.isdigit(peekchar(l))
         # Only start a numeric constant if the previous token wasn't a dot

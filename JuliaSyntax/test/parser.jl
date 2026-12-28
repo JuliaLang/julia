@@ -505,6 +505,16 @@ tests = [
         # Macro names
         "@! x"  => "(macrocall (macro_name !) x)"
         "@.. x" => "(macrocall (macro_name ..) x)"
+        "@(..) x" => "(macrocall (macro_name (parens (DotsIdentifier-2))) x)"
+        # `...` is not a macro name
+        "@..."    => "(macrocall (macro_name (error (DotsIdentifier-3))))"
+        "@... x"  => "(macrocall (macro_name (error (DotsIdentifier-3))) x)"
+        "@...(x)" => "(macrocall-p (macro_name (error (DotsIdentifier-3))) x)"
+        "@...+x"  => "(macrocall (macro_name (error (DotsIdentifier-3))) (call-pre + x))"
+        "@....x"  => "(macrocall (macro_name (. (error (DotsIdentifier-3)) x)))"
+        "A.@... x"  => "(macrocall (. A (macro_name (error (DotsIdentifier-3)))) x)"
+        "@(...) x"  => "(macrocall (macro_name (error (parens (DotsIdentifier-3)))) x)"
+        "@var\"...\" x" => "(macrocall (macro_name (var ...)) x)"
         "@\$ y"  => "(macrocall (macro_name \$) y)"
         "@[x] y z" => "(macrocall (macro_name (error (vect x))) y z)"
         # Special @doc parsing rules
@@ -695,6 +705,7 @@ tests = [
         "export a"   =>  "(export a)"
         "export @a"  =>  "(export (macro_name a))"
         "export @var\"'\"" =>  "(export (macro_name (var ')))"
+        "export @..." =>  "(export (macro_name (error (DotsIdentifier-3))))"
         "export a, \n @b"  =>  "(export a (macro_name b))"
         "export +, =="     =>  "(export + ==)"
         "export \n a"      =>  "(export a)"
