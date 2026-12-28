@@ -5,6 +5,11 @@ import Markdown: Bold, Code, Footnote, Header, Italic, LaTeX, LineBreak, MD, Par
     Strikethrough, Table
 import Base: show
 
+# Some tests compare the escape sequences of the default faces, so undo the user's
+# customisations. They would otherwise be loaded at the first styled output.
+StyledStrings.load_customisations!()
+StyledStrings.resetfaces!()
+
 @test isempty(Test.detect_closure_boxes(Markdown))
 
 # Basics
