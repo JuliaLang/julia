@@ -416,6 +416,14 @@ static void write_self_mem(void *dest, void *ptr, size_t size) JL_NOTSAFEPOINT
             return;
         if (ret == -1 && (errno == EAGAIN || errno == EINTR))
             continue;
+        if (ret <= 0) {
+            // The kernel returns 0 if the process that opened the file has exited. This
+            // happens in a forked child, where the file still refers to the parent.
+            if (ret == 0)
+                errno = ESRCH;
+            perror(__func__);
+            abort();
+        }
         assert((size_t)ret < size);
         size -= ret;
         ptr = (char*)ptr + ret;
