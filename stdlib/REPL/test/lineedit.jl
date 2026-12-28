@@ -488,6 +488,25 @@ let buf = IOBuffer()
     @test position(buf) == 0
 end
 
+# These commands can move the cursor even if they find nothing to change
+@testset "redraw if only the cursor moves: $f" for (f, text, from, to) in (
+        (LineEdit.edit_transpose_chars, "a", 1, 0),
+        (LineEdit.edit_upper_case, "f(x))", 3, 5),
+        (LineEdit.edit_lower_case, "f(x))", 3, 5),
+        (LineEdit.edit_title_case, "f(x))", 3, 5))
+    s = new_state()
+    out = LineEdit.terminal(s).out_stream
+    edit_insert(s, text)
+    seek(buffer(s), from)
+    take!(out)
+    f(s)
+    @test content(s) == text
+    @test position(s) == to
+    @test endswith(String(take!(out)), "\r\e[$(textwidth("test> ") + to)C")
+    LineEdit.edit_undo!(s) # undoes the insertion, as nothing was changed since
+    @test content(s) == ""
+end
+
 @testset "edit_word_transpose" begin
     local buf, mode
     buf = IOBuffer()

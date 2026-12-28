@@ -1613,7 +1613,8 @@ end
 function edit_transpose_chars(s::MIState)
     set_action!(s, :edit_transpose_chars)
     push_undo(s)
-    return edit_transpose_chars(buffer(s)) ? refresh_line(s) : pop_undo(s)
+    edit_transpose_chars(buffer(s)) || pop_undo(s)
+    return refresh_line(s) # the cursor may have moved even if nothing was transposed
 end
 
 function edit_transpose_chars(buf::IOBuffer)
@@ -1722,7 +1723,8 @@ end
 
 function edit_replace_word_right(s::Union{MIState,ModeState}, replace::Function)
     push_undo(s)
-    return edit_replace_word_right(buffer(s), replace) ? refresh_line(s) : pop_undo(s)
+    edit_replace_word_right(buffer(s), replace) || pop_undo(s)
+    return refresh_line(s) # the cursor may have moved even if there was no word to replace
 end
 
 function edit_replace_word_right(buf::IOBuffer, replace::Function)
