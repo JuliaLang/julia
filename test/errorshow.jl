@@ -1355,6 +1355,16 @@ end
                          ("eval_import_path", "module.jl"), ("_eval_using", "module.jl"),
                          ("top-level scope", "none")])) == ["require", "top-level scope"]
 
+    # the same with the frames of a real error
+    for ex in (:(using NotAPackage52988), :(import NotAPackage52988: a))
+        bt = try
+            Core.eval(Main, ex)
+        catch
+            catch_backtrace()
+        end
+        @test funcs(Base.process_backtrace(stacktrace(bt)))[1:2] == ["require", "top-level scope"]
+    end
+
     # user code that errors while the package is being loaded must be kept
     @test funcs(process([("inner", "BadPkg.jl"), ("top-level scope", "BadPkg.jl"),
                          ("include", "Base.jl"), ("__require_prelocked", "loading.jl"),
