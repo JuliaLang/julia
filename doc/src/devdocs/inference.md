@@ -9,13 +9,21 @@ the blog posts below:
 2. [Gives a high level view of inference with a focus on its inter-procedural convergence guarantee.](https://juliahub.com/blog/inference-convergence-algorithm-in-julia)
 3. [Explains a refinement on the algorithm introduced in 2.](https://juliahub.com/blog/inference-convergence-algorithm-in-julia-revisited)
 
-## Debugging compiler.jl
+## Debugging Compiler.jl
 
-You can start a Julia session, edit `compiler/*.jl` (for example to
-insert `print` statements), and then replace `Core.Compiler` in your
-running session by navigating to `base` and executing
-`include("compiler/compiler.jl")`. This trick typically leads to much faster
-development than if you rebuild Julia for each change.
+You can edit the files in `Compiler/src` (for example to insert `print`
+statements), start a Julia session with `./usr/bin/julia --project=Compiler`,
+and load the edited compiler as a package:
+
+```julia
+using InteractiveUtils, Compiler
+@activate Compiler
+```
+
+The reflection functions, such as [`code_typed`](@ref), then use this copy of the
+compiler instead of the one in the system image, `Base.Compiler`. With
+`@activate Compiler[:codegen]`, Julia also uses it to compile code. This trick
+typically leads to much faster development than if you rebuild Julia for each change.
 
 Alternatively, you can use the [Revise.jl](https://github.com/timholy/Revise.jl)
 package to track the compiler changes by using the command
@@ -49,14 +57,14 @@ A `CodeInfo` object may be obtained with
 ci = (@code_typed convert(Int, UInt(1)))[1]
 ```
 
-## The inlining algorithm (`inline_worthy`)
+## The inlining algorithm (`inline_cost_model`)
 
 Much of the hardest work for inlining runs in `ssa_inlining_pass!`.
 However, if your question is "why didn't my function inline?"
-then you will most likely be interested in `inline_worthy`,
-which makes a decision to inline the function call or not.
+then you will most likely be interested in `inline_cost_model`,
+which computes the cost that decides whether to inline the function call or not.
 
-`inline_worthy` implements a cost-model, where "cheap" functions get
+`inline_cost_model` implements a cost-model, where "cheap" functions get
 inlined; more specifically, we inline functions if their anticipated
 run-time is not large compared to the time it would take to
 [issue a call](https://en.wikipedia.org/wiki/Calling_convention) to
@@ -86,7 +94,7 @@ input and output types were inferred in advance) is assigned a fixed
 cost (currently 20 cycles). In contrast, a `:call` expression, for
 functions other than intrinsics/builtins, indicates that the call will
 require dynamic dispatch, in which case we assign a cost set by
-`Params.inline_nonleaf_penalty` (currently set at `1000`). Note
+`OptimizationParams.inline_nonleaf_penalty` (currently set at `1000`). Note
 that this is not a "first-principles" estimate of the raw cost of
 dynamic dispatch, but a mere heuristic indicating that dynamic
 dispatch is extremely expensive.

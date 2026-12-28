@@ -123,7 +123,7 @@ jl_value_t *example() JL_CANSAFEPOINT {
 }
 ```
 
-### `JL_MAYBE_UNROOTED`/`JL_ROOTS_TEMPORARILY`
+### `JL_MAYBE_UNROOTED`
 
 When `JL_MAYBE_UNROOTED` is annotated as an argument on a function,
 indicates that said argument may be passed, even if it is not rooted.
@@ -132,21 +132,18 @@ the julia ABI guarantees that callers root values before passing them to
 callees. However, some functions do not follow this ABI and allow values
 to be passed to them even though they are not rooted. Note however, that
 this does not automatically imply that said argument will be preserved.
-The `ROOTS_TEMPORARILY` annotation provides the stronger guarantee that,
-not only may the value be unrooted when passed, it will also be preserved
-across any internal safepoints by the callee.
 
 Note that not annotating with `JL_CANSAFEPOINT` essentially implies
-`JL_MAYBE_UNROOTED`/`JL_ROOTS_TEMPORARILY`, because the rootedness of an
-argument is irrelevant if the function contains no safepoints.
+`JL_MAYBE_UNROOTED`, because the rootedness of an argument is irrelevant if
+the function contains no safepoints.
 
-One additional point to note is that these annotations apply on both the
-caller and the callee side. On the caller side, they lift rootedness
+One additional point to note is that this annotation applies on both the
+caller and the callee side. On the caller side, it lifts rootedness
 restrictions that are normally required for julia ABI functions. On
-the callee side, they have the reverse effect of preventing these arguments
+the callee side, it has the reverse effect of preventing these arguments
 from being considered implicitly rooted.
 
-If either of these annotations is applied to the function as a whole, it applies
+If this annotation is applied to the function as a whole, it applies
 to all arguments of the function. This should generally only be necessary for
 varargs functions.
 

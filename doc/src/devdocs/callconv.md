@@ -5,7 +5,7 @@ Julia uses three calling conventions for four distinct purposes:
 | Name    | Prefix    | Purpose                          |
 |:------- |:--------- |:-------------------------------- |
 | Native  | `julia_`  | Speed via specialized signatures |
-| JL Call | `jlcall_` | Wrapper for generic calls        |
+| JL Call | `jfptr_`  | Wrapper for generic calls        |
 | JL Call | `jl_`     | Builtins                         |
 | C ABI   | `jlcapi_` | Wrapper callable from C          |
 

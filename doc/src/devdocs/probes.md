@@ -90,9 +90,9 @@ the probe handler.
 1. `julia:gc__begin`: GC begins running on one thread and triggers stop-the-world.
 2. `julia:gc__stop_the_world`: All threads have reached a safepoint and GC runs.
 3. `julia:gc__mark__begin`: Beginning the mark phase
-4. `julia:gc__mark_end(scanned_bytes, perm_scanned)`: Mark phase ended
-5. `julia:gc__sweep_begin(full)`: Starting sweep
-6. `julia:gc__sweep_end`: Sweep phase finished
+4. `julia:gc__mark__end(scanned_bytes, perm_scanned)`: Mark phase ended
+5. `julia:gc__sweep__begin(full)`: Starting sweep
+6. `julia:gc__sweep__end`: Sweep phase finished
 7. `julia:gc__end`: GC is finished, other threads continue work
 8. `julia:gc__finalizer`: Initial GC thread has finished running finalizers
 

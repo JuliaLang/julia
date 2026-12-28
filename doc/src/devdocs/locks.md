@@ -39,7 +39,6 @@ exception frames, and taking/releasing locks.
       This lock is acquired implicitly by `JL_LOCK` and `JL_UNLOCK`. Use the
       `_NOGC` variants to avoid that for level 1 locks.
 
-* `shared_map_lock.mtx` (`uv_mutex_t`)
 * `finalizers_lock` (`jl_mutex_t`)
 * `gc_pages_lock` (`uv_mutex_t`)
 * `gc_perm_lock` (`uv_mutex_t`)
@@ -48,11 +47,11 @@ exception frames, and taking/releasing locks.
 * `flisp_lock` (`uv_mutex_t`)
   !!! note
       flisp itself is already threadsafe; this lock only protects the
-      `jl_ast_context_list_t` pool.  Likewise, the `ResourcePool<?>::mutexes`
+      pool of free `jl_ast_context_t`s.  Likewise, the `ResourcePool<?>::mutexes`
       just protect the associated resource pool.
 
 * `ResourcePool<?>.mutex` (`std::mutex`)
-* `RLST_mutex` (`std::mutex`)
+* `JuliaOJIT.SharedBytesMutex` (`std::mutex`)
 * `llvm_printing_mutex` (`std::mutex`)
 * `jl_locked_stream.mutex` (`std::mutex`)
 * `ObjCache.Mutex` (`std::mutex`)
@@ -108,8 +107,6 @@ No Julia code may be called while holding a lock above this point.
 * `world_counter_lock`
 
 ### Level 7
-
-* `JuliaOJIT::EmissionMutex` (`std::recursive_mutex`)
 
 * `jl_modules_mutex`
 
