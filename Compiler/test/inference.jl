@@ -8395,6 +8395,10 @@ A58257.B58257.get!    # Creates binding partition in A.B, N+1:∞
 Base.invoke_in_world(A58257.B58257.age, getglobal, A58257, :get!) # Expands binding partition in A through <N
 @test Base.infer_return_type(A58257.f) == typeof(Base.get!) # Attempt to lookup A.B in world age N hangs
 
+# `isdefinedglobal` with a splat may get the wrong number of arguments
+@test Base.infer_exception_type((m, xs) -> isdefinedglobal(m, xs...), (Module, Tuple{Vararg{Symbol}})) ===
+    Union{ArgumentError, ConcurrencyViolationError, TypeError, UndefVarError}
+
 # Tests for `reformulate_globals_pass!`.
 module ReformGlobals
     global g::Int = 0
