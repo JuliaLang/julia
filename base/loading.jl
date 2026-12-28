@@ -4271,6 +4271,12 @@ function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectab
 
         # Forward signals from the channel to the subprocess
         if signal_channel !== nothing
+            cancelled = @lock Precompilation.BG begin
+                push!(Precompilation.worker_processes, p)
+                Precompilation.BG.cancel_requested
+            end
+            # the atexit hook may have run before the worker was in the list
+            cancelled && kill(p, SIGKILL)
             let p = p
                 # not cancellable, as it ends when the channel is closed below
                 ScopedValues.@with CANCEL_TOKEN => nothing Base.errormonitor(Threads.@spawn :samepool begin
@@ -4298,6 +4304,7 @@ function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectab
             rethrow()
         finally
             if signal_channel !== nothing
+                @lock Precompilation.BG filter!(!=(p), Precompilation.worker_processes)
                 close(signal_channel)
             end
         end

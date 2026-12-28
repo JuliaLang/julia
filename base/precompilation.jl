@@ -1662,14 +1662,21 @@ function stop_background_precompile(; graceful::Bool = true)
     end
 end
 
+# The running workers, which this hook kills. Guarded by the lock of `BG`.
+const worker_processes = Base.Process[]
 const register_atexit_hook = Base.OncePerProcess{Nothing}() do
-    Base.atexit() do
-        task = @lock BG BG.task
-        task === nothing && return
-        istaskdone(task) && return
-        stop_background_precompile(; graceful=false)
-        wait(task)
-    end
+    # Run this after the other hooks, unlike a hook of `atexit`: once the cancelled run has ended, the main
+    # task goes on, and while another hook waits, it could exit first, with its own status.
+    @lock Base._atexit_hooks_lock push!(Base.atexit_hooks, () -> begin
+        # Don't wait for the run: a signal runs this on top of the current task of thread 0, and the run may
+        # wait for that task.
+        if stop_background_precompile(; graceful=false)
+            # The tasks that forward this signal to the workers may not get to run any more, and neither may
+            # the one that draws the progress display and then shows the cursor again.
+            kill((@lock BG copy(worker_processes)), Base.SIGKILL)
+            can_fancyprint(stderr) && Core.print(Core.stderr, ansi_enablecursor)
+        end
+    end)
     nothing
 end
 
@@ -2051,8 +2058,7 @@ function launch_background_precompile(pkgs::Union{Vector{String}, Vector{PkgId}}
         BG.work_channel = Channel{PrecompileRequest}(Inf)
     end
 
-    # Register an atexit hook (once) to cleanly shut down background precompilation
-    # before the event loop is torn down.
+    # Register an atexit hook (once) that cancels a run which is still going on when Julia exits.
     register_atexit_hook()
 
     # Launch new background precompilation
