@@ -247,6 +247,20 @@ JL_NO_ASAN static void jl_call_in_ctx(jl_ptls_t ptls, void (*fptr)(void) JL_CANS
 }
 #endif
 
+// Make `e` the pending exception of the thread `ptls`, and return the handler of its task `ct` to
+// throw it to. This pops the current handler if it can't be used.
+static jl_handler_t *jl_set_sig_exception(jl_ptls_t ptls, jl_task_t *ct, jl_value_t *e) JL_NOTSAFEPOINT
+{
+    // A handler starts with `jl_eh_restore_state`, which first pops it, and later takes the pending
+    // exception. So if the handler that the pending exception was thrown to is still `ct->eh`, the
+    // stack overflowed before it was popped. It would do so again, so continue with the next one.
+    if (ptls->sig_exception != NULL && ct->eh != NULL && ct->eh == ptls->sig_eh)
+        ct->eh = ct->eh->prev;
+    ptls->sig_eh = ct->eh;
+    ptls->sig_exception = e;
+    return ct->eh;
+}
+
 static void jl_throw_in_ctx(jl_task_t *ct, jl_value_t *e, int sig, void *sigctx)
 {
     jl_ptls_t ptls = ct->ptls;
@@ -264,9 +278,8 @@ static void jl_throw_in_ctx(jl_task_t *ct, jl_value_t *e, int sig, void *sigctx)
     ptls->bt_size =
         rec_backtrace_ctx(ptls->bt_data, JL_MAX_BT_SIZE, jl_to_bt_context(sigctx),
                             ct->gcstack);
-    ptls->sig_exception = e;
     ptls->io_wait = 0;
-    jl_handler_t *eh = ct->eh;
+    jl_handler_t *eh = jl_set_sig_exception(ptls, ct, e);
     if (eh != NULL) {
         asan_unpoison_task_stack(ct, &eh->eh_ctx);
         jl_longjmp_in_ctx(sig, sigctx, eh->eh_ctx, 1);
