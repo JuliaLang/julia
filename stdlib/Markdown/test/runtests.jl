@@ -351,6 +351,16 @@ end
     @test sprint(Markdown.term, md"[x](@ref something)") == "  x"
     @test sprint(Markdown.term, md"![x](https://julialang.org)") == "  (Image: x)"
 
+    # only links that can be clicked are styled as links (#61179)
+    ansi(s) = sprint(Markdown.term, Markdown.parse(s); context = :color => true)
+    @test occursin("\e]8;;https://julialang.org\e\\", ansi("[x](https://julialang.org)"))
+    @test ansi("[x](https://julialang.org)") != ansi("x")
+    for url in ("@ref", "@ref something", "@id something", "../manual.md", "#section")
+        @test ansi("[x]($url)") == ansi("x")
+        @test ansi("a [`<`]($url) b") == ansi("a `<` b")
+        @test ansi("# [x]($url)") == ansi("# x")
+    end
+
     # math (LaTeX)
     @test sprint(Markdown.term, md"""
     ```math
