@@ -1760,9 +1760,9 @@ function precise_container_type(interp::AbstractInterpreter, @nospecialize(itft)
             end
             result = Any[ Union{} for _ in 1:ltp ]
             for t in utis
+                has_valid_elements(t::DataType) || continue
                 tps = (t::DataType).parameters
                 for j in 1:ltp
-                    @assert valid_as_lattice(tps[j], true)
                     result[j] = tmerge(result[j], rewrap_unionall(tps[j], tti0))
                 end
             end
@@ -1770,24 +1770,25 @@ function precise_container_type(interp::AbstractInterpreter, @nospecialize(itft)
         end
     end
     if tti0 <: Tuple
-        if isa(tti0, DataType)
-            return Future(AbstractIterationResult(Any[ p for p in tti0.parameters ], nothing))
-        elseif !isa(tti, DataType)
+        if !isa(tti, DataType)
             return Future(AbstractIterationResult(Any[Vararg{Any}], nothing))
-        else
-            len = length(tti.parameters)
-            last = tti.parameters[len]
-            va = isvarargtype(last)
-            elts = Any[ fieldtype(tti0, i) for i = 1:len ]
-            if va
-                if elts[len] === Union{}
-                    pop!(elts)
-                else
-                    elts[len] = Vararg{elts[len]}
-                end
-            end
-            return Future(AbstractIterationResult(elts, nothing))
+        elseif !has_valid_elements(tti)
+            # this statement is actually unreachable
+            return Future(AbstractIterationResult(Any[Bottom], nothing, EFFECTS_THROWS))
         end
+        len = length(tti.parameters)
+        va = isvatuple(tti)
+        if va && !valid_as_lattice(unwrapva(tti.parameters[len]), true)
+            len -= 1 # the `Vararg` is empty
+            va = false
+        end
+        if isa(tti0, DataType)
+            elts = Any[ tti0.parameters[i] for i = 1:len ]
+        else
+            elts = Any[ fieldtype(tti0, i) for i = 1:len ]
+            va && (elts[len] = Vararg{elts[len]})
+        end
+        return Future(AbstractIterationResult(elts, nothing))
     elseif tti0 === SimpleVector
         return Future(AbstractIterationResult(Any[Vararg{Any}], nothing))
     elseif tti0 === Any

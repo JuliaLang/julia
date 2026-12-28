@@ -1432,6 +1432,7 @@ end
     end
     if s <: Tuple && fld >= nf && isvarargtype(ftypes[nf])
         R = unwrapva(ftypes[nf])
+        valid_as_lattice(R, true) || return Bottom
     else
         if fld < 1 || fld > nf
             return Bottom

@@ -86,6 +86,12 @@ function valid_as_lattice(@nospecialize(x), astag::Bool=false)
     return false
 end
 
+# A parameter of a `Tuple` type is not always the type of an element: it can be a value, as in
+# `Tuple{Int, 1}`, or a type without instances. Then no tuple has the type `t`, unless it is the
+# parameter of the last `Vararg`, which can be empty.
+has_valid_elements(t::DataType) =
+    all(@nospecialize(p) -> isvarargtype(p) || valid_as_lattice(p, true), t.parameters)
+
 function valid_typeof_tparam(@nospecialize(t))
     if t === Symbol || t === Module || isbitstype(t)
         return true

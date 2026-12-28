@@ -1053,7 +1053,7 @@ function is_valid_type_for_apply_rewrite(@nospecialize(typ), params::Optimizatio
     end
     isa(typ, DataType) || return false
     if typ.name === Tuple.name
-        return !isvatuple(typ) && length(typ.parameters) <= params.max_tuple_splat
+        return !isvatuple(typ) && length(typ.parameters) <= params.max_tuple_splat && has_valid_elements(typ)
     else
         return false
     end

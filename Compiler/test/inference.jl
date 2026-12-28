@@ -5474,6 +5474,28 @@ g37943(i::Int) = fieldtype(Pair{false, T} where T, i)
 # the runtime-constructed `where`-type argument is only `==`-certain (#61323)
 @test only(Base.return_types(g37943, Tuple{Int})) == Union{Type{Union{}}, Type{Any}}
 
+# a parameter of a tuple type can be a value, which is not the type of an element
+splat_tuple_value_param(x) = (x...,)
+nested_splat_tuple_value_param(xs...) = ((xs...)...,)
+for T in Any[Tuple{Int,1}, Tuple{1}, Tuple{:a,Vararg{Int}}, Tuple{Tuple{1}},
+             (Tuple{T,1} where T), (Tuple{T,T,1} where T<:Integer),
+             NamedTuple{(:a,),Tuple{1}}, Union{Tuple{Int,1},Tuple{1}}]
+    @test Base.infer_return_type(splat_tuple_value_param, (T,)) === Union{}
+    @test Base.infer_return_type(x -> +(x...), (T,)) === Union{}
+    # there can still be no `xs`
+    @test Base.infer_return_type(nested_splat_tuple_value_param, (Vararg{T},)) === Tuple{}
+end
+@test Base.infer_return_type(splat_tuple_value_param, (Union{Tuple{Int,1},Tuple{Int,Int}},)) === Tuple{Int,Int}
+@test Base.infer_return_type(nested_splat_tuple_value_param, (Vararg{Union{Tuple{Tuple{1}},Tuple{Int}}},)) === Tuple{Vararg{Int}}
+# if it is in the `Vararg`, there are just no more elements
+for T in Any[Tuple{Int,Vararg{1}}, (Tuple{Int,Vararg{1,N}} where N)]
+    @test (1,) isa T
+    @test Base.infer_return_type(splat_tuple_value_param, (T,)) === Tuple{Int}
+    @test Base.infer_return_type(x -> x[1], (T,)) === Int
+    @test Base.infer_return_type(x -> x[2], (T,)) === Union{}
+end
+@test Base.infer_return_type(splat_tuple_value_param, (Tuple{Vector{T},T,Vararg{1}} where T,)) === Tuple{Vector,Any}
+
 # Don't let PartialStruct prevent const prop
 f_partial_struct_constprop(a, b) = (a[1]+b[1], nothing)
 g_partial_struct_constprop() = Val{f_partial_struct_constprop((1,), (1,))[1]}()
