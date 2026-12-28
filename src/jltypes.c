@@ -1851,6 +1851,7 @@ jl_datatype_t *jl_apply_cmpswap_type(jl_value_t *ty)
 JL_EXTENSION struct _jl_typestack_t {
     jl_datatype_t *tt;
     struct _jl_typestack_t *prev;
+    int lent; // whether `prev` came from `typecache_stack`
 };
 
 // The instantiation stack of the critical region of `inst_datatype_inner`, or
@@ -2364,7 +2365,7 @@ jl_datatype_t *jl_lookup_or_defer_type_(jl_datatype_t *dt)
     jl_svec_t *p = dt->parameters;
     ptrhash_put(&r->pending, dt, region_encode(0));
     jl_typestack_t *saved = typecache_stack;
-    jl_typestack_t top = { dt, saved };
+    jl_typestack_t top = { dt, saved, 1 };
     typecache_stack = &top;
     jl_datatype_t *lkup = NULL;
     JL_TRY {
@@ -2601,10 +2602,13 @@ jl_value_t *jl_substitute_datatype(jl_value_t *t, jl_datatype_t * x, jl_datatype
 }
 
 static jl_value_t *lookup_type_stack(jl_typestack_t *stack, jl_datatype_t *tt, size_t ntp,
-                                     jl_value_t **iparams) JL_CANSAFEPOINT
+                                     jl_value_t **iparams, int cacheable) JL_CANSAFEPOINT
 {
     // if an identical instantiation is already in process somewhere up the
     // stack, return it. this computes a fixed point for recursive types.
+    // `typecache_stack` is only searched for cacheable types
+    if (stack == NULL && cacheable)
+        stack = typecache_stack_held();
     jl_typename_t *tn = tt->name;
     while (stack != NULL) {
         JL_GC_PROMISE_ROOTED(stack->tt);
@@ -2621,6 +2625,8 @@ static jl_value_t *lookup_type_stack(jl_typestack_t *stack, jl_datatype_t *tt, s
             }
             return (jl_value_t*)stack->tt;
         }
+        if (stack->lent && !cacheable)
+            break;
         stack = stack->prev;
     }
     return NULL;
@@ -3183,9 +3189,7 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
             return lkup;
         }
     }
-    if (stack == NULL)
-        stack = typecache_stack_held();
-    jl_value_t *stack_lkup = lookup_type_stack(stack, dt, ntp, iparams);
+    jl_value_t *stack_lkup = lookup_type_stack(stack, dt, ntp, iparams, cacheable);
     if (stack_lkup) {
         JL_GC_POP();
         return stack_lkup;
@@ -3283,7 +3287,7 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
                     return lkup;
                 }
             }
-            jl_value_t *stack_lkup = lookup_type_stack(stack, dt, ntp, iparams);
+            jl_value_t *stack_lkup = lookup_type_stack(stack, dt, ntp, iparams, cacheable);
             if (stack_lkup) {
                 JL_GC_POP();
                 return stack_lkup;
@@ -3406,7 +3410,8 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
     // associate these parameters with the new type on
     // the stack, in case one of its field types references it.
     top.tt = (jl_datatype_t*)ndt;
-    top.prev = stack;
+    top.lent = stack == NULL;
+    top.prev = top.lent ? typecache_stack_held() : stack;
     stack = &top;
     if (cacheable)
         res = inst_datatype_region(dt, ndt, stack, env, check, nothrow, low);
@@ -4111,7 +4116,7 @@ static jl_svec_t *inst_fieldtypes(jl_datatype_t *st, void *stack, int cacheable,
     // Unlike `jl_datatype_compute_super`, it does not lend `st`: the types left
     // lazy are those of a type with free typevars, or of a provisional type the
     // loader lends itself (`jl_lookup_or_defer_type_`)
-    jl_typestack_t top = { st, stack ? (jl_typestack_t*)stack : typecache_stack_held() };
+    jl_typestack_t top = { st, stack ? (jl_typestack_t*)stack : typecache_stack_held(), stack == NULL };
     return inst_ftypes(wt->types, &env[n - 1], &top, cacheable, failed);
 }
 
@@ -4200,7 +4205,7 @@ JL_DLLEXPORT jl_datatype_t *jl_datatype_compute_super(jl_datatype_t *ndt JL_PROP
     // `ndt` is lent with the stack, or the check above never sees it: a cache
     // lookup made for this declaration asks subtyping for this very supertype,
     // and the computation begins again, without end
-    jl_typestack_t stop = { ndt, stack };
+    jl_typestack_t stop = { ndt, stack, 1 };
     typecache_stack = &stop;
     jl_value_t *s = NULL;
     JL_GC_PUSH1(&s);
@@ -4237,6 +4242,7 @@ void jl_reinstantiate_inner_types(jl_datatype_t *t) // can throw!
     jl_typestack_t top;
     top.tt = t;
     top.prev = NULL;
+    top.lent = 0;
     size_t i, j, n = jl_svec_len(t->parameters);
     jl_array_t *partial = t->name->partial;
     if (partial == NULL)
@@ -4281,7 +4287,7 @@ void jl_reinstantiate_inner_types(jl_datatype_t *t) // can throw!
         // of ndt references ndt (directly or indirectly), we need ndt on
         // the stack so lookup_type_stack can find it and return the
         // in-progress type instead of recursing infinitely.
-        jl_typestack_t ndt_top = { ndt, &top };
+        jl_typestack_t ndt_top = { ndt, &top, 0 };
         jl_publish_fieldtypes(ndt, inst_ftypes(t->types, &env[n - 1], &ndt_top, region == NULL, NULL));
         // in a region, the layout is computed at publication, once every
         // instantiation of the group has its field types

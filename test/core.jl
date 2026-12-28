@@ -10184,6 +10184,19 @@ let K = OrphanInProgress.K
     @test supertype(K{Int}).parameters[1] === Vector{K{Int}}
 end
 
+# issue #66066
+module NestedConstructors
+abstract type A{T, N} end
+struct S{T, N} <: A{Ref{Union{T, Int}}, N} end
+const V = Vector{Vector{Union{X, Y}}} where {X, Y}
+end
+@testset "types with nested uses of their own type constructor" begin
+    (; A, S, V) = NestedConstructors
+    @test eltype(Vector{Array{Array}}) === Array{Array}
+    @test eltype(Vector{Union{Vector{V}, V}}) == Union{Vector{V}, V}
+    @test S{S{S}} <: A{Ref{Union{S{S}, Int}}}
+end
+
 # Method tables and dispatch caches keep their entries in insertion-ordered dicts that
 # grow by appending. Every entry must stay reachable as a dict grows through many sizes.
 module OrderedDictGrowth
