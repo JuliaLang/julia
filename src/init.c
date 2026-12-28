@@ -248,7 +248,14 @@ JL_DLLEXPORT void jl_raise(int signo)
 
 static int jl_image_restored = 0;
 
-JL_DLLEXPORT void jl_atexit_hook(int exitcode) JL_NO_SAFEPOINT_ANALYSIS
+// 1 once `jl_exit_cleanup` is done, 2 once `jl_atexit_hook` is done, when C `exit` or an embedding
+// program continues. In both, a fatal signal ends the process without running the exit again, which
+// may never finish: on the same thread, it may wait for a lock that the first one holds, and on
+// another thread, the first one stops it.
+_Atomic(int) jl_exit_cleanup_done = 0;
+
+// Run the exit hooks and finalizers, write the requested output files, and close the event loop.
+void jl_exit_cleanup(int exitcode) JL_NO_SAFEPOINT_ANALYSIS
 {
     uv_tty_reset_mode();
 
@@ -361,6 +368,18 @@ JL_DLLEXPORT void jl_atexit_hook(int exitcode) JL_NO_SAFEPOINT_ANALYSIS
 #endif
         // no JL_UV_UNLOCK(), since it is now torn down
     }
+    jl_atomic_store_relaxed(&jl_exit_cleanup_done, 1);
+}
+
+JL_DLLEXPORT void jl_atexit_hook(int exitcode) JL_NO_SAFEPOINT_ANALYSIS
+{
+    jl_exit_cleanup(exitcode);
+
+    if (jl_atomic_load_relaxed(&jl_all_tls_states) == NULL)
+        return;
+
+    jl_task_t *ct = jl_get_current_task();
+    // This waits forever if a thread never reaches a safepoint.
     if (ct)
         jl_safepoint_suspend_all_threads(ct); // Destroy other threads, so that they don't segfault
     if (ct)
@@ -374,6 +393,7 @@ JL_DLLEXPORT void jl_atexit_hook(int exitcode) JL_NO_SAFEPOINT_ANALYSIS
 #ifdef _OS_WINDOWS_
     jl_fin_stackwalk();
 #endif
+    jl_atomic_store_relaxed(&jl_exit_cleanup_done, 2);
 }
 
 JL_DLLEXPORT void jl_postoutput_hook(void)

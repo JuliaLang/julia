@@ -960,6 +960,8 @@ JL_DLLEXPORT void jl_wakeup_thread_from_foreign(int16_t tid) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_membarrier(void) JL_NOTSAFEPOINT;
 extern _Atomic(int) jl_sigint_dispatch_pending;
 extern _Atomic(int) jl_exit_thread0_pending;
+extern _Atomic(int) jl_exit_cleanup_done;
+void jl_exit_cleanup(int exitcode) JL_CANSAFEPOINT;
 #ifndef _OS_WINDOWS_
 void jl_exit_thread0_pending_cb(void) JL_CANSAFEPOINT;
 #endif

@@ -82,8 +82,10 @@ object) when the process receives the signal `signum`, for example `Base.SIGHUP`
 By default the condition only observes the signal, which still has its usual effect:
 `SIGTERM`, for instance, still exits Julia. Pass `intercept=true` to replace the usual
 effect. While any intercepting condition for `signum` is open, the signal only notifies the
-conditions, and closing the last one with [`close`](@ref) restores the usual effect. Some
-effects happen regardless: a stopped process still resumes on `SIGCONT`.
+conditions, and closing the last one with [`close`](@ref) restores the usual effect. Once an
+exit has run the `atexit` hooks, `SIGHUP`, `SIGQUIT` and `SIGTERM` can end the process even if
+they are intercepted. Some effects happen regardless: a stopped process still resumes on
+`SIGCONT`.
 
 To clean up when `SIGTERM` stops Julia, prefer [`atexit`](@ref) to intercepting the signal,
 since that exit runs the `atexit` hooks. Intercept it only when the program must decide for

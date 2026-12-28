@@ -384,6 +384,13 @@ static int jl_thread_suspend_and_get_state(int tid, int timeout, bt_context_t *c
 // the next wait), so resume and wake it; jl_task_get_next then runs the exit.
 static void jl_exit_thread0_wake(jl_ptls_t ptls2, int signo) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_LEAVE
 {
+    if (jl_atomic_load_relaxed(&jl_exit_cleanup_done)) {
+        // another thread runs the exit, and doesn't let thread 0 continue
+        jl_safe_printf("\n[%d] signal %d: %s\n", (int)getpid(), signo, jl_strsignal(signo));
+        for (size_t i = 0; i < ptls2->bt_size; i += jl_bt_entry_size(ptls2->bt_data + i))
+            jl_fprint_bt_entry_codeloc(ios_safe_stderr, ptls2->bt_data + i);
+        jl_raise(signo);
+    }
     jl_atomic_store_release(&jl_exit_thread0_pending, signo);
     jl_thread_resume(0);
     // resume before locking: thread 0 may own sleep_lock
@@ -738,9 +745,16 @@ void jl_send_abandon_signal(int16_t tid) JL_NOTSAFEPOINT
 static int thread0_exit_signo = 0;
 static void jl_exit_thread0_cb(void) JL_CANSAFEPOINT
 {
-    jl_gc_enable_from_nonmutator(1);
+    int cleanup_done = jl_atomic_load_relaxed(&jl_exit_cleanup_done);
+    // C `exit` may have been interrupted, and may hold locks that the report needs
+    if (cleanup_done == 2)
+        jl_raise(thread0_exit_signo);
+    if (!cleanup_done)
+        jl_gc_enable_from_nonmutator(1);
     jl_fprint_critical_error(ios_safe_stderr, thread0_exit_signo, 0, NULL, jl_current_task);
-    jl_atexit_hook(128);
+    // `jl_raise` runs no destructors, so the other threads don't have to be stopped
+    if (!cleanup_done)
+        jl_exit_cleanup(128);
     jl_raise(thread0_exit_signo);
 }
 
@@ -1365,10 +1379,19 @@ static void run_saved_handler(int sig)
     sigaction(sig, &ours, NULL);
 }
 
+// While an exit waits for the other threads, no watcher runs anymore, and a cancellation only helps
+// if the thread that it waits for can be cancelled. So let a request to end the process end it then.
+// Other intercepted signals are still dropped, so that a clock or a notification doesn't end it.
+static int signal_ends_waiting_exit(int sig) JL_NOTSAFEPOINT
+{
+    return (sig == SIGHUP || sig == SIGINT || sig == SIGQUIT || sig == SIGTERM) &&
+           jl_atomic_load_relaxed(&jl_exit_cleanup_done) == 1;
+}
+
 static void signal_watch_handler(int sig)
 {
     int last_errno = errno;
-    if (!jl_notify_signal_watchers(sig))
+    if (signal_ends_waiting_exit(sig) || !jl_notify_signal_watchers(sig))
         run_saved_handler(sig);
     errno = last_errno;
 }
@@ -1515,12 +1538,13 @@ static void *signal_listener(void *arg) JL_NOTSAFEPOINT
 #endif
         if (sig == SIGINT && jl_ignore_sigint())
             continue;
+        int exit_waits = signal_ends_waiting_exit(sig);
         // Watchers do not see a parent's exit, which must always end this process.
-        if (!profile && !parent_exited && jl_notify_signal_watchers(sig))
+        if (!profile && !parent_exited && !exit_waits && jl_notify_signal_watchers(sig))
             continue;
 
         if (sig == SIGINT) {
-            if (jl_sigint_get_policy() == JL_SIGINT_EXIT ||
+            if (exit_waits || jl_sigint_get_policy() == JL_SIGINT_EXIT ||
                     !jl_sigint_request_cancellation()) {
                 critical = 1;
             }
@@ -1618,7 +1642,10 @@ static void *signal_listener(void *arg) JL_NOTSAFEPOINT
 //#endif
             // Keep GC from running while thread 0 is redirected, and wait out a
             // running one. Undone by jl_exit_thread0_cb (here and signals-mach.c).
-            jl_gc_enable_from_nonmutator(0);
+            // At the end of the exit, don't wait: a running one may wait for the same thread as
+            // the exit, and jl_exit_thread0_cb then runs no Julia code.
+            if (!jl_atomic_load_relaxed(&jl_exit_cleanup_done))
+                jl_gc_enable_from_nonmutator(0);
             jl_exit_thread0(sig, signal_bt_data, signal_bt_size);
         }
         else if (critical) {
