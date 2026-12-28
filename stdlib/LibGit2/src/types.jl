@@ -301,6 +301,7 @@ The fields represent:
      - `PROXY_NONE`: do not attempt the connection through a proxy.
      - `PROXY_AUTO`: attempt to figure out the proxy configuration from the git configuration.
      - `PROXY_SPECIFIED`: connect using the URL given in the `url` field of this struct.
+
      Default is to auto-detect the proxy type.
   * `url`: the URL of the proxy.
   * `credential_cb`: a pointer to a callback function which will be called if the remote

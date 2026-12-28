@@ -140,6 +140,7 @@ Unlike the shell `PATH` variable but similar to [`JULIA_LOAD_PATH`](@ref JULIA_L
 empty entries in [`JULIA_DEPOT_PATH`](@ref JULIA_DEPOT_PATH) have special behavior:
 - At the end, it is expanded to the default value of `DEPOT_PATH`, *excluding* the user depot.
 - At the start, it is expanded to the default value of `DEPOT_PATH`, *including* the user depot.
+
 This allows easy overriding of the user depot, while still retaining access to resources that
 are bundled with Julia, like cache files, artifacts, etc. For example, to switch the user depot
 to `/foo/bar` use a trailing `:`

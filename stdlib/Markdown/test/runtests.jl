@@ -288,7 +288,9 @@ end
         - two
            * three
            * four
-        ... another paragraph.
+        ... and more.
+
+        Another paragraph.
         """
     )
     @test typeof.(doc) == [Markdown.Paragraph, Markdown.List, Markdown.Paragraph]
@@ -301,7 +303,7 @@ end
     @test isa(doc[2].items[2][2], Markdown.List)
     @test length(doc[2].items[2][2].items) === 2
     @test doc[2].items[2][2].items[1][1].content[1] == "three"
-    @test doc[2].items[2][2].items[2][1].content[1] == "four"
+    @test doc[2].items[2][2].items[2][1].content[1] == "four\n... and more."
 
     @test Markdown.parse("12345678901234567890. item")[1] isa Markdown.Paragraph
 end
@@ -1934,6 +1936,58 @@ end
     """
 
     @test expected == Markdown.html(md)
+end
+
+@testset "issue #30198: lazy continuation lines in lists and block quotes" begin
+    # a line that continues a paragraph needs neither the indentation nor the `>`,
+    # so both texts must have the same meaning
+    for flavor in (:common, :github, :julia), (lazy, full) in (
+            "- a\nb"                  => "- a\n  b",
+            "- a\n b\nc\n- d"         => "- a\n  b\n  c\n- d",
+            "1. a\nb\n  c\n2. d"      => "1. a\n   b\n   c\n2. d",
+            "- a\n\n  b\nc"           => "- a\n\n  b\n  c",
+            "- a\n  - b\nc\n  d\n- e" => "- a\n  - b\n    c\n    d\n- e",
+            "> a\nb\n> c"            => "> a\n> b\n> c",
+            ">>> a\n> b\n>>c\nd"     => ">>> a\n>>> b\n>>> c\n>>> d",
+            "> - a\nb\n> - c"        => "> - a\n>   b\n> - c",
+            "- > a\nb\n  > c\n- d"   => "- > a\n  > b\n  > c\n- d",
+            "- *a\nb*"               => "- *a\n  b*",
+            "- a\\\nb"               => "- a\\\n  b",
+            # would mean something else if they did not have to continue the paragraph
+            "- a\n==="               => "- a\n  \\===",
+            "> a\n==="               => "> a\n> \\===",
+            "- - a\n==="             => "- - a\n    \\===",
+            "> a\n    - b"           => "> a\n> \\- b",
+            "> - a\n      - b"       => "> - a\n>   \\- b",
+            "- a | b\n:-- | :--"     => "- a | b\n  :-- \\| :--",
+            # no paragraph to continue
+            "> a\n>\nb"              => "> a\n\nb",
+            "- > a\n  >\nb"          => "- > a\n\nb",
+            "- # a\nb"               => "- # a\n\nb",
+            "-\nb"                   => "-\n\nb",
+            "-     a\nb"             => "-     a\n\nb",
+            "- ```\n  a\n  ```\nb"   => "- ```\n  a\n  ```\n\nb",
+            # blocks that interrupt a paragraph
+            "- a\n# b\n- c"          => "- a\n\n# b\n\n- c",
+            "- a\n---\nb"            => "- a\n\n---\n\nb",
+            "- a\n* b\nc"            => "- a\n\n* b\n  c",
+            "- a\n1. b"              => "- a\n\n1. b",
+            "- a\n> b\n- c"          => "- a\n\n> b\n\n- c",
+            "> a\n```\nb\n```\n> c"  => "> a\n\n```\nb\n```\n\n> c",
+            "> - a\n!!! note\n    b" => "> - a\n\n!!! note\n    b",
+        )
+        expected = html(Markdown.parse(full; flavor))
+        @test html(Markdown.parse(lazy; flavor)) == expected
+        @test html(Markdown.parse(replace(lazy, "\n" => "\r\n"); flavor)) == expected
+    end
+
+    # a paragraph can go on after a backslash and a blank line, but not with a lazy line
+    for text in ("- a\\\n\nb", "> a\\\n>\nb", "- > a\\\n  >\nb")
+        @test length(Markdown.parse(text)) == 2
+    end
+
+    # must not overflow the stack
+    @test length(Markdown.parse("- a\n> b\n"^10_000)) == 20_000
 end
 
 @testset "Lazy Strings" begin
