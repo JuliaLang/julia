@@ -1256,6 +1256,7 @@ static Function *emitDeferredStub(jl_codegen_output_t &out, Function *F, jl_code
     LLVMContext &Ctx = M.getContext();
     Function *Stub = Function::Create(F->getFunctionType(), GlobalValue::ExternalLinkage, "", M);
     Stub->copyAttributesFrom(F);
+    Stub->removeFnAttr("julia.ipo_reset_safe"); // F drops the region itself, CI's code can run in it
     markSlowPath(F);
     F->setLinkage(GlobalValue::InternalLinkage);
     F->setName(Twine("deferred"));

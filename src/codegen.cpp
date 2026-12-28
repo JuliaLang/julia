@@ -8624,6 +8624,9 @@ Function *emit_specsig_to_fptr1(jl_codegen_output_t &out, jl_code_instance_t *ci
         get_specsig_function(out, &out.get_module(), nullptr, gf_thunk_name, specTypes,
                              ci->rettype, is_opaque_closure);
     Function *spec_func = cast<Function>(info.decl.getCallee());
+    // The reset region of the caller may be open (see mark_reset_safe). Let CancellationLowering drop
+    // it before this enters the runtime, to box arguments and to compile `ci`.
+    spec_func->addFnAttr("julia.ipo_reset_safe");
     emit_specsig_to_fptr1(spec_func, info.cc, info.return_roots, specTypes, ci->rettype,
                           is_opaque_closure, out, func);
     return spec_func;

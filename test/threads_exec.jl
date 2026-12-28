@@ -2110,6 +2110,24 @@ if threadpoolsize(:default) > 1
     @test relink_race_misses(Module(), 5000) == 0
 end
 
+# A reset must not abandon the runtime while it compiles a function that is called behind a point.
+# The process would hang, since the runtime does not release its locks.
+@noinline compiled_when_called(x::Int, ::Val{N}) where {N} = (for i in 1:N; x = 3x ⊻ i; end; x)
+function call_behind_point(v, call)
+    Base.@cancel_check
+    return call ? compiled_when_called(1, v) : 0
+end
+if threadpoolsize() >= 2
+    let t = Threads.@spawn foreach(n -> call_behind_point(Val(n), true), 1:10)
+        while !istaskdone(t)
+            GC.safepoint()
+            tid = @ccall jl_get_task_tid(t::Any)::Int16
+            tid >= 0 && @ccall jl_send_preempt_signal(tid::Int16)::Cvoid
+        end
+        wait(t)
+    end
+end
+
 # Threads that create opaque closures with the same signature share a wrapper, and must wait for the
 # thread that compiles it
 @testset "concurrent opaque closure construction" begin
