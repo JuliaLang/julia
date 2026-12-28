@@ -291,6 +291,7 @@ macro test_logs(exs...)
                         end
                     end
                 catch e
+                    interrupts_tests(e) && rethrow()
                     if $(broken !== nothing && esc(broken))
                         testres = Broken(:test, $orig_expr)
                     else
