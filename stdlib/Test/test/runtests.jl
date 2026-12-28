@@ -265,6 +265,32 @@ end
     end
 end
 
+# Values without fields, such as numbers and strings, are compared by their contents
+@enum TestThrowsEnum enum_a enum_b
+mutable struct TestThrowsNoFields end
+@testset "@test_throws with thrown values without fields" begin
+    @test_throws 1 throw(1)
+    @test_throws NaN throw(NaN)
+    @test_throws :a throw(:a)
+    @test_throws enum_a throw(enum_a)
+    @test_throws TestThrowsNoFields() throw(TestThrowsNoFields())
+    # A string only has to occur in the thrown one
+    @test_throws "disk full" throw("disk full")
+    @test_throws "disk full" throw("disk full: /dev/sda")
+    let results = @testset NoThrowTestSet begin
+            @test_throws 1 throw(2)
+            @test_throws 1.0 throw(2.0)
+            @test_throws 'a' throw('b')
+            @test_throws :a throw(:b)
+            @test_throws enum_a throw(enum_b)
+            @test_throws "disk full" throw("not a directory")
+            @test_throws "disk full: /dev/sda" throw("disk full")
+        end
+        @test length(results) == 7
+        @test all(r -> r isa Test.Fail && r.test_type === :test_throws_wrong, results)
+    end
+end
+
 @testset "@test_warn/@test_nowarn broken/skip keywords" begin
     # @test_warn with broken=true when test fails (no warning) should be Broken
     let results = @testset NoThrowTestSet begin
