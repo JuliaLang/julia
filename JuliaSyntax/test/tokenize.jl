@@ -306,6 +306,15 @@ end
     @test roundtrip("''''") == "''''"
     @test kind.(collect(tokenize("''''"))) == [K"'", K"Char", K"'", K"'", K"EndMarker"]
 
+    # ' after a closing string delimiter is an operator
+    for str in ["\"s\"", "\"\"\"s\"\"\"", "`s`", "```s```", "\"\"", "\"\$x\"", "m\"s\"", "var\"s\""]
+        @test last(toks("$str' x"), 3) == ["'"=>K"'", " "=>K"Whitespace", "x"=>K"Identifier"]
+        @test last(toks("$str'ᵀ"), 1) == ["'ᵀ"=>K"Operator"]
+    end
+    # but not after an opening one, or if there is whitespace
+    @test toks("\"' x\"") == ["\""=>K"\"", "' x"=>K"String", "\""=>K"\""]
+    @test last(toks("\"s\" ' '"), 4) == [" "=>K"Whitespace", "'"=>K"'", " "=>K"Char", "'"=>K"'"]
+
     @test tok("()'", 3).kind == K"'"
     @test tok("{}'", 3).kind == K"'"
     @test tok("[]'", 3).kind == K"'"

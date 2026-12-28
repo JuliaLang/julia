@@ -1111,6 +1111,9 @@ function lex_prime(l)
          l.last_token ==  K"}"               ||
          l.last_token == K"'"                ||
          l.last_token == K"end"              ||
+         # The end of a string. After an opening delimiter, `lex_string_chunk`
+         # reads the `'` as part of the string.
+         l.last_token in KSet"\" \"\"\" ` ```" ||
          is_literal(l.last_token)
         # FIXME ^ This doesn't cover all cases - probably needs involvement
         # from the parser state.
