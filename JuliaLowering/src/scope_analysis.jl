@@ -945,6 +945,10 @@ function analyze_variables!(ctx, ex)
         name = ex[1]
         b = get_binding(ctx, name)
         if b.kind === :local
+            # Generated code has no top level to define the closure type at, and no
+            # typevars for its static params.  Check this before anything needs them
+            head(top_scope(ctx).node_id) !== :toplevel_lambda && throw(LoweringError(
+                ex, "`@generated` functions may not contain closures, including `do` syntax and generators/comprehension"))
             init_closure_bindings!(ctx, name)
         end
         add_assign!(b)

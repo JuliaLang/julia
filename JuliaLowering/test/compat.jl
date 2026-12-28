@@ -640,6 +640,10 @@ end
                     Expr(:block, Expr(:return, :T))), :T)
     @test fl_eval(test_mod, lam) isa Core.CodeInfo
     @test jl_eval(test_mod, lam; edition=JL_NEW_EDITION) isa Core.CodeInfo
+
+    # A generator can lower such a lambda with `Base.generated_body_to_codeinfo`
+    lam.args[1].args[2] = :(return y -> T)
+    @test_throws "`@generated` functions may not contain closures" jl_eval(test_mod, lam)
 end
 
 # `x^n` is rewritten to `literal_pow(^, x, Val(n))` if n is an Int
