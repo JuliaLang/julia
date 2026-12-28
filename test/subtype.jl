@@ -3542,6 +3542,12 @@ let f(::Vector{A}, ::B) where {A, B>:A} = B,
     @test !k(Val(typemax(Int)), 1)
 end
 
+# When a check fails, the alternative that is tried next must not see its changes to the bounds of variables
+@test (Tuple{Vector{Vector{>:S}}, Vector{S}} where S) <:
+      (Tuple{Vector{Vector{>:Union{U,V}}}, Vector{T}} where {T, U<:T, V<:Union{Int,T}})
+@test (Tuple{Vector{Pair{A,B} where {A<:S, B>:A}}, Vector{S}} where S) <:
+      (Tuple{Vector{Pair{A,B} where {A<:U, B>:A}}, Vector{T}} where {T, U>:T})
+
 # PR #61915: `concrete_min` must treat a `Type{T}` (`TypeEq`) element as
 # contributing no fixed concrete type, so the covariant-tuple diagonal rule in
 # `obvious_subtype` does not wrongly reject a `Tuple` of `Type{}`s against a

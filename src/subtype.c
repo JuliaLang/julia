@@ -1464,13 +1464,13 @@ static void pop_consistency_scope(jl_stenv_t *e, const int8_t *saved, int nsaved
 }
 
 // When expanding a universal variable's declared upper/lower bound during
-// `var_lt` / `var_gt`, occurrences contributed by the expanded bound (which
-// can only mention forall-side vars) must not combine with occurrences in the
-// enclosing tuple body. We push a separate evidence frame for forall vars
-// only: their counts are reset before the recursive subtype call and folded
-// into `cov_diag` afterward, while exists-side vars continue accumulating in
-// the current scope (their occurrences in the call's right-hand structure are
-// still part of the surrounding pattern).
+// `var_lt` / `var_gt`, occurrences of forall-side vars contributed by the
+// expanded bound must not combine with occurrences in the enclosing tuple
+// body. We push a separate evidence frame for forall vars only: their counts
+// are reset before the recursive subtype call and folded into `cov_diag`
+// afterward, while exists-side vars continue accumulating in the current
+// scope (their occurrences in the call's right-hand structure are still part
+// of the surrounding pattern).
 static int push_forall_bound_scope(jl_stenv_t *e, int8_t *saved) JL_NOTSAFEPOINT
 {
     jl_varbinding_t *v = e->vars;
@@ -3435,6 +3435,24 @@ static int names_differ(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
     return 0;
 }
 
+// Check `x <: y`. If it fails, undo its changes to the bounds of existential variables, so that the
+// caller can try an alternative. Not inlined, to keep the stack frame of the recursive `subtype` small.
+static NOINLINE int subtype_or_restore(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param) JL_CANSAFEPOINT
+{
+    jl_savedenv_t se;
+    save_env(e, &se, 1);
+    int sub = subtype(x, y, e, param);
+    if (!sub) {
+        // Keep the depth, so that the alternative makes its own union decisions. With the old depth, it
+        // would take over the ones made here. If a loop in this check is already done with them, their
+        // other choices would not be tried for the alternative.
+        se.rdepth = e->Runions.depth;
+        restore_env(e, &se, 1);
+    }
+    free_env(&se);
+    return sub;
+}
+
 static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param)
 {
     if (param == PARAM_INVARIANT && is_union_and_value(x, y))
@@ -3589,8 +3607,6 @@ static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t p
                 return var_gt((jl_tvar_t*)y, x, e, param, yy, yinner);
             }
             // check ∀x,y . x<:y
-            // the bounds of left-side variables never change, and can only lead
-            // to other left-side variables, so using || here is safe.
             if (xfree_singleton)
                 return singleton_typevar_subtype((jl_tvar_t*)x, y);
             if (yfree_singleton)
@@ -3599,7 +3615,10 @@ static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t p
             // just like var_lt/var_gt.
             if (xinner && yinner && e->intersection)
                 return 1;
-            return subtype(xub, y, e, param) || subtype(x, ylb, e, param);
+            // `xub` and `ylb` can lead to existential variables: a `where` inside the right-hand type is
+            // universal in the reverse check of an invariant parameter, but its bounds can refer to
+            // existential variables from further out.
+            return subtype_or_restore(xub, y, e, param) || subtype(x, ylb, e, param);
         }
         int xinner = 0;
         jl_varbinding_t *xb = lookup_binding(e, (jl_tvar_t*)x, &xinner);
