@@ -561,6 +561,28 @@ function _iolocked_checkcancel(src::Union{Nothing, CancellationTokenSource})
     return nothing
 end
 
+# Where task switches are not allowed (see `check_switch_allowed`), throw instead of waiting for
+# the issued uv request `req`, and leave it to its callback like after an interrupted wait.
+# `others` are the earlier requests of a split write. Must run before the wait is armed. Releases
+# the caller's iolock if it throws.
+function _check_uvreq_wait_allowed(req::Ptr{Cvoid}, others::Union{Nothing, Vector{Ptr{Cvoid}}},
+                                   trycancel::Bool, @nospecialize(owner))
+    try
+        check_switch_allowed()
+    catch
+        while true
+            trycancel && ccall(:uv_cancel, Cint, (Ptr{Cvoid},), req) # ignore any errors
+            uv_req_set_data(req, UV_REQ_DETACHED)
+            _root_detached_uvreq!(req, owner)
+            (others === nothing || isempty(others)) && break
+            req = pop!(others) # tail-first, see _end_split_uvreq_wait!
+        end
+        iolock_end()
+        rethrow()
+    end
+    return nothing
+end
+
 # Arm the wait for the issued uv request `req`: pick the wait entry (with a
 # cancellation-source slot when governed by `src`), arm it, record `witness`
 # (the waitee identity - the handle, or the request itself when there is
@@ -665,6 +687,7 @@ end
 # released.
 function _wait_uvreq(src::Union{Nothing, CancellationTokenSource}, @nospecialize(witness),
                      req::Ptr{Cvoid}, trycancel::Bool, @nospecialize(owner))
+    _check_uvreq_wait_allowed(req, nothing, trycancel, owner)
     ct = current_task()
     uvw = UvReqWait(req, witness, owner, trycancel)
     if src === nothing
@@ -1420,6 +1443,7 @@ function _uv_write_wait(s::LibuvStream, p::Ptr{UInt8}, n::UInt,
         iolock_end()
         rethrow()
     end
+    _check_uvreq_wait_allowed(uvw, others, true, owner)
     w = _begin_uvreq_wait!(src, s, uvw)
     if others !== nothing
         # A split write: point every chunk request at the wait entry and

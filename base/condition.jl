@@ -354,6 +354,9 @@ function wait(c::GenericCondition, tok::MaybeToken; first::Bool=false,
     end
     local w::WaitEntry, parked::Bool
     try
+        # `park!` checks this too, but only when the cleanup below already owns `w`, which can
+        # be the armed entry of the `wait` under a finalizer: `notify` pops it, then claims it.
+        check_switch_allowed()
         w = if src === nothing
             _cached_wait_entry(ct)
         elseif cancel_value

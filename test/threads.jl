@@ -275,6 +275,86 @@ end
     # JET.@test_call notify(::Condition)
 end
 
+# A finalizer can run on top of a task that is parked in `wait`. If it tries to block, this is
+# refused, and must neither unregister that task nor drop its wakeup (#64522).
+@testset "blocking in a finalizer on top of a parked task" begin
+    # Call `f` in a finalizer that runs on top of a task in `wait`, which is `:parked`, `:woken`,
+    # or `:popped`: another thread is in the middle of `notify` and has taken the task out of the
+    # wait queue, but not claimed it yet. Return the error of `f` and the value that `wait` returned.
+    function block_on_top_of_wait(f, state::Symbol)
+        c = Base.ThreadSynchronizer()
+        err = Ref{Any}(nothing)
+        entry = Ref{Base.WaitEntry}()
+        wake(val) = @lock c notify(c, val)
+        @noinline register(f) = (finalizer(f, Ref(0)); nothing)
+        function fin(_)
+            ontop = current_task() === t
+            if ontop
+                err[] = try; f(); :blocked; catch e; e; end
+            end
+            if state === :parked
+                wake(ontop)
+            elseif state === :popped
+                Base.claim_wait(t, entry[]) && schedule(t, ontop) # the rest of `notify`
+            end
+            nothing
+        end
+        # called by the event loop, which runs on top of the task that parked last on its thread
+        function callback()
+            current_task() === t || return wake(false) # try again
+            if state === :woken
+                wake(true)
+            elseif state === :popped
+                entry[] = @lock c popfirst!(Base.waitqueue(c))
+            end
+            register(fin)
+            GC.gc() # the event loop runs the finalizer when it returns
+        end
+        callback_ref = Ref{Any}(callback)
+        t = Task() do
+            local val
+            while err[] === nothing
+                @lock c begin
+                    # let a libuv worker do nothing, then call `callback`
+                    ccall(:jl_queue_work, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Any, Any),
+                          cglobal(:jl_free), C_NULL,
+                          @cfunction((r, _) -> (r[](); nothing), Cvoid, (Ref{Base.RefValue{Any}}, Any)),
+                          callback_ref, nothing)
+                    val = wait(c)
+                end
+            end
+            val
+        end
+        ccall(:jl_set_task_tid, Cint, (Any, Cint), t, 0) # the event loop runs on thread 1
+        GC.@preserve callback_ref begin
+            schedule(t)
+            timedwait(() -> istaskdone(t), 60)
+        end
+        return err[], istaskdone(t) ? fetch(t) : :lost_wakeup
+    end
+
+    refused = (ErrorException("task switch not allowed from inside gc finalizer"), true)
+    pipe() = Base.link_pipe!(Pipe(); reader_supports_async=true, writer_supports_async=true)
+    written, idle = pipe(), pipe()
+    locked = ReentrantLock()
+    unlock_it = Event()
+    holder = @async @lock locked wait(unlock_it)
+    @test timedwait(() -> islocked(locked), 10) == :ok
+    @testset "$name, $state" for state in (:parked, :popped, :woken), (name, f) in (
+            "write" => () -> write(written, "x"),
+            "read" => () -> read(idle, UInt8),
+            "wait(::Condition)" => () -> wait(Condition()),
+            "wait()" => () -> wait(),
+            "lock" => () -> lock(locked),
+            "@threadcall" => () -> @threadcall(:jl_free, Cvoid, (Ptr{Cvoid},), C_NULL))
+        @test block_on_top_of_wait(f, state) == refused
+    end
+    notify(unlock_it)
+    wait(holder)
+    close(written)
+    close(idle)
+end
+
 # the cached WaitEntry makes the steady-state park/wake cycle allocation-free:
 # the same entry object is recycled across parks, and nothing on the park or
 # notify path allocates (in particular, the queue-identity witness must be a
