@@ -726,4 +726,16 @@ end
         """) == []
     end
 
+# The value is kept in a slot, which `T` can't be assigned to directly
+@testset "$run: $body" for body in [
+        "try; return T; finally; sin(1); end",
+        "@label l begin; x == 1 && break l T; T; end",
+        # A `break` value that never returns
+        "@label l begin; x == 1 && break l (return T); 2; end",
+    ], run in (jl_eval, fl_eval)
+    f = run(@newmod(), "f(x::T) where {T} = $body; f")
+    @test isempty(Base.Compiler.validate_code(only(code_lowered(f))))
+    @test f(1) === Int
+end
+
 end
