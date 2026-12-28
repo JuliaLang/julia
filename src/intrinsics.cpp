@@ -247,14 +247,13 @@ static Constant *julia_const_to_llvm(jl_codectx_t &ctx, const void *ptr, jl_data
                 UndefValue::get(GetElementPtrInst::getTypeAtIndex(lt, fields.size())));
         const uint8_t *ov = (const uint8_t*)ptr + offs;
         if (jl_is_uniontype(ft)) {
-            // compute the same type layout as julia_struct_to_llvm
-            size_t fsz = 0, al = 0;
-            (void)jl_islayout_inline(ft, &fsz, &al); // compute al
-            fsz = jl_field_size(bt, i); // get LLT_ALIGN(fsz+1,al)
+            // use the words that julia_struct_to_llvm has chosen
+            Type *AlignmentType = lt->getStructElementType(llvm_idx);
+            size_t al = AlignmentType->getPrimitiveSizeInBits() / 8;
+            size_t fsz = jl_field_size(bt, i); // the size of the union, plus the selector
             uint8_t sel = ((const uint8_t*)ptr)[offs + fsz - 1];
             jl_value_t *active_ty = normalize_typeofbottom_layout_alias(jl_nth_union_component(ft, sel));
             size_t active_sz = jl_datatype_size(active_ty);
-            Type *AlignmentType = IntegerType::get(ctx.builder.getContext(), 8 * al);
             unsigned NumATy = (fsz - 1) / al;
             unsigned remainder = (fsz - 1) % al;
             while (NumATy--) {

@@ -839,6 +839,16 @@ let v = ((1, 2, 3, 4), ("a", 5), (6, "b", 7, 8)), w = ((9, 10, 11, 12), ("c", 13
     @test swap_fields!(FieldsA(v...), FieldsB(0, w...)) === (w..., v...)
 end
 
+# LLVM sees this union as integers that are smaller than its alignment
+struct ConstUnionVec
+    a::Int8
+    b::Union{Int8,NTuple{8,VecElement{Float32}}}
+end
+const const_union_vec = ConstUnionVec(1, ntuple(i -> VecElement(Float32(i)), 8))
+is_const_union_vec(x) = const_union_vec === x
+@test is_const_union_vec(const_union_vec)
+@test !is_const_union_vec(ConstUnionVec(1, Int8(2)))
+
 # test sret pointing into a struct containing a tracked pointer
 # reduced from TerminalLoggers/ProgressLogging
 const _PROGRESS_LOGGING_UUID_NS_test = Base.UUID("1e962757-ea70-431a-b9f6-aadf988dcb7f")
