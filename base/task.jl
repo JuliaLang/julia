@@ -342,7 +342,7 @@ function unsafe_abandon!(t::Task, next_task::Task, @nospecialize(result))
         # A forcibly abandoned task never goes through the regular task
         # completion path, so wake up anyone waiting on it. (The waiters
         # observe the already-stored abandoned state; they do not touch the
-        # task's stack. The root task's donenotify may be `nothing`.)
+        # task's stack.)
         donenotify = t.donenotify
         if donenotify isa ThreadSynchronizer
             lock(donenotify)
@@ -1211,7 +1211,9 @@ function task_done_hook(t::Task)
     end
 end
 
-function init_task_lock(t::Task) # Function only called from jl_adopt_thread so foreign tasks have a lock.
+# The runtime creates root tasks without calling `Task(f)`, so they start without a lock.
+# Called from `__init__` for the main thread and from `jl_adopt_thread` for foreign threads.
+function init_task_lock(t::Task)
     if t.donenotify === nothing
         t.donenotify = ThreadSynchronizer()
     end

@@ -896,6 +896,19 @@ end
     end
 end
 
+# The root task is created by the runtime, not by `Task(f)`.
+@testset "wait for the root task (#53670)" begin
+    root = Base.roottask
+    src = Base.CancellationTokenSource()
+    t = @async wait(root; cancel=Base.CancellationToken(src))
+    @test timedwait(() -> parked_on(t, root) || istaskdone(t), 10.0) == :ok
+    @test parked_on(t, root)
+    Base.cancel!(src)
+    @test_throws TaskFailedException wait(t)
+    @test t.exception isa Base.CancellationRequest
+    @test !parked_on(t, root)
+end
+
 @testset "jl_*affinity" begin
     cpumasksize = @ccall uv_cpumask_size()::Cint
     if cpumasksize > 0 # otherwise affinities are not supported on the platform (UV_ENOTSUP)
