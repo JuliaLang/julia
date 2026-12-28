@@ -318,6 +318,23 @@ for f in (recur_reach1, recur_reach2, recur_reach3)
     @test !Compiler.is_noub(effects) && !Compiler.is_effect_free(effects)
 end
 
+# `:nortcall` override (https://github.com/JuliaLang/julia/issues/64893)
+rtcall64893(@nospecialize(T)) = Core.Compiler.return_type(identity, Tuple{T})
+Base.@assume_effects :nortcall nortcall64893(@nospecialize(T)) = rtcall64893(T)
+@test !Compiler.is_nortcall(Base.infer_effects(rtcall64893, (Type,)))
+@test Compiler.is_nortcall(Base.infer_effects(nortcall64893, (Type,)))
+@test Base.infer_effects((Type,)) do T
+    Base.@assume_effects :nortcall
+    rtcall64893(T)
+end |> Compiler.is_nortcall
+@test Base.infer_effects((Type,)) do T
+    Base.@assume_effects :nortcall rtcall64893(T)
+end |> Compiler.is_nortcall
+@test Base.infer_effects((Type,)) do T
+    Base.@assume_effects :foldable !:nortcall
+    rtcall64893(T)
+end |> !Compiler.is_nortcall
+
 # anonymous function support for `@assume_effects`
 @test fully_eliminated() do
     map((2,3,4)) do x
