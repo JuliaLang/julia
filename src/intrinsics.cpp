@@ -646,7 +646,7 @@ static jl_cgval_t generic_bitcast(jl_codectx_t &ctx, ArrayRef<jl_cgval_t> argv) 
         error_unless(ctx, isprimitive, "bitcast: value not a primitive type");
         return emit_runtime_call(ctx, bitcast, argv, 2);
     }
-    if (jl_datatype_nbits((jl_datatype_t*)v.typ) != nbits) {
+    if (!jl_bitcast_size_matches((jl_datatype_t*)v.typ, bt)) {
         emit_error(ctx, "bitcast: argument bitsize does not match bitsize of target type");
         return jl_cgval_t();
     }
@@ -678,6 +678,8 @@ static jl_cgval_t generic_bitcast(jl_codectx_t &ctx, ArrayRef<jl_cgval_t> argv) 
     if (vxt != llvmt) {
         if (llvmt->isIntegerTy(1)) {
             vx = ctx.builder.CreateTrunc(vx, llvmt);
+        } else if (vxt->isIntegerTy(1)) {
+            vx = ctx.builder.CreateZExt(vx, llvmt);
         } else if (vxt->isPointerTy() && !llvmt->isPointerTy()) {
             Type *int_t = llvmt->isIntegerTy() ? llvmt : Type::getIntNTy(ctx.builder.getContext(), nbits);
             vx = ctx.builder.CreatePtrToInt(vx, int_t);
