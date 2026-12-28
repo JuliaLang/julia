@@ -2137,6 +2137,15 @@ end
     @test str_nbsp == "  abc\n  $nbsp| def"
 end
 
+@testset "closing sequence of a header" begin
+    @test Markdown.parse("# title ##") == MD(Header{1}("title"))
+    @test Markdown.parse("# a ## b#") == MD(Header{1}("a ## b#"))
+
+    # The text of the header does not have to be valid UTF-8
+    @test Markdown.parse("# caf\xe9") == MD(Header{1}("caf\xe9"))
+    @test Markdown.parse("## caf\xe9 #\xe9 ##") == MD(Header{2}("caf\xe9 #\xe9"))
+end
+
 @testset "Hack for handling <br>" begin
     md = Markdown.parse("""
     1<br>

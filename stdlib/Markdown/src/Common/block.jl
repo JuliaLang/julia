@@ -67,7 +67,7 @@ function hashheader(stream::IO, md::MD)
 
         if c != '\n' # Non-empty header
             h = strip(readline(stream))
-            h = (match(r"(.*?)( +#+)?$", h)::AbstractMatch).captures[1]
+            h = replace(h, r" +#+$" => "") # remove the closing sequence
             buffer = IOBuffer()
             print(buffer, h)
             push!(md.content, Header(parseinline(seek(buffer, 0), md), level))
