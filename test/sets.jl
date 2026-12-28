@@ -604,6 +604,18 @@ end
     @test eltype(unique!([i for i in ["1"] if i isa Int])) <: Union{}
 end
 
+@testset "vectors with a fixed length are not modified if they would have to shrink (#53920)" begin
+    for v0 in ([1, 1, 2, 3], [3, 1, 3, 2]), # sorted and unsorted, for `unique!`
+        f! in (unique!, v -> unique!(isodd, v), v -> union!(v, [9]), v -> symdiff!(v, [1, 9]),
+               v -> intersect!(v, [2]), v -> setdiff!(v, [1]))
+        for v in (view(copy(v0), :), copyto!(Memory{Int}(undef, 4), v0),
+                  OffsetArray(view(copy(v0), :), -1))
+            @test_throws MethodError f!(v)
+            @test collect(v) == v0
+        end
+    end
+end
+
 @testset "allunique" begin
     @test allunique([])
     @test allunique(Set())

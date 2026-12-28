@@ -1724,6 +1724,15 @@ end
     eoa = OffsetArray([], -5)
     filter!(x -> x > 5, eoa)
     @test isempty(eoa)
+
+    # vectors with a fixed length are not modified if they would have to shrink (#53920)
+    for a in (view([1, 2, 3, 4], :), copyto!(Memory{Int}(undef, 4), 1:4),
+              reinterpret(UInt, [1, 2, 3, 4]), OffsetArray([1, 2, 3, 4], -5))
+        @test_throws MethodError filter!(iseven, a)
+        @test collect(a) == 1:4
+        @test filter!(>(0), a) === a
+        @test collect(a) == 1:4
+    end
 end
 
 @testset "filter curried #41173" begin

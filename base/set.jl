@@ -376,6 +376,7 @@ function unique!(f, A::AbstractVector; seen::Union{Nothing,Set}=nothing)
     if length(A) <= 1
         return A
     end
+    resize!(A, length(A)) # if `A` has a fixed length, throw before overwriting any element
 
     i = firstindex(A)::Int
     x = @inbounds A[i]
@@ -418,6 +419,7 @@ _unique!(A::AbstractVector) = unique!(identity, A::AbstractVector)
 # through A, we resize A based on the number of unique elements that we see.
 function _groupedunique!(A::AbstractVector)
     isempty(A) && return A
+    resize!(A, length(A)) # if `A` has a fixed length, throw before overwriting any element
     idxs = eachindex(A)
     y = first(A)
     # We always keep the first element
