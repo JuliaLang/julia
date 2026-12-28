@@ -174,6 +174,25 @@ sockets_watchdog_timer = Timer(_ -> killjob("KILLING BY SOCKETS TEST WATCHDOG\n"
     # too many fields
     @test_throws ArgumentError parse(IPv6, "256:256:256:256:256:256:256:256:256:256:256:256")
     @test_throws "too many fields in IPv6 address" parse(IPv6, "1:2:3:4:5:6:7:8:9")
+    # a leading or trailing "::" that compresses exactly one group
+    @test parse(IPv6, "1:2:3:4:5:6:7::") == parse(IPv6, "1:2:3:4:5:6:7:0")
+    @test parse(IPv6, "::1:2:3:4:5:6:7") == parse(IPv6, "0:1:2:3:4:5:6:7")
+    @test parse(IPv6, "2001:db8:1:2:3:4:5::") == IPv6(0x20010db8000100020003000400050000)
+    @test parse(IPv6, "::1:2:3:4:5:1.2.3.4") == IPv6(0x1000200030004000501020304)
+    @test parse(IPAddr, "1:2:3:4:5:6:7::") == parse(IPv6, "1:2:3:4:5:6:7:0")
+    @test string(parse(IPv6, "::abcd:2:3:4:5:6:7")) == "0:abcd:2:3:4:5:6:7"
+    # these still have too many fields
+    @test_throws "too many fields in IPv6 address" parse(IPv6, "1:2:3:4:5:6:7:8:")
+    @test_throws "too many fields in IPv6 address" parse(IPv6, ":1:2:3:4:5:6:7:8")
+    @test_throws "too many fields in IPv6 address" parse(IPv6, ":1:2:3:4:5:6:7:")
+    @test_throws "too many fields in IPv6 address" parse(IPv6, "1:2:3:4:5:6:7:::")
+    @test_throws "too many fields in IPv6 address" parse(IPv6, ":::1:2:3:4:5:6:7")
+    @test_throws "too many fields in IPv6 address" parse(IPv6, "1:2:3::5:6:7::")
+    @test_throws "too many fields in IPv6 address" parse(IPv6, "::1:2:3::5:6:7")
+    @test_throws "too many fields in IPv6 address" parse(IPv6, "1:2:3:4::6:7:8:9")
+    @test_throws "too many fields in IPv6 address" parse(IPv6, "1:2:3:4:5:6:7::1.2.3.4")
+    @test_throws ArgumentError parse(IPv6, "::1:2:3:4:5:6:1.2.3.4")
+    @test_throws ArgumentError parse(IPv6, "1:2:3:4:5:6:7:1.2.3.4")
     @test_throws "empty field in IPv4 address" parse(IPv4, "1..2.3")
 
     @test_throws ArgumentError IPv4(-1)
