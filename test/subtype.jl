@@ -4733,3 +4733,52 @@ end
 # `T` isn't 1 if there are no elements
 @test Tuple{Tuple{},Val{2}} <:
     typeintersect(Tuple{Tuple{Vararg{Val{1}}},Any}, Tuple{Tuple{Vararg{Val{T}}},Val{T}} where {N,T>:N})
+
+# Right answers and calls that a change of `subtype` could lose. Hidden from inference, which takes `<:` for nothrow.
+const subtype_hidden = Ref{Any}(<:)
+f_lb_union(::Ref{Tuple{Union{Ref{T},T,S}} where T<:Real}) where {S>:Int} = 1
+f_union_vararg(::Ref{Tuple{Union{String,S},S,Vararg{Union{Real,T}}} where T<:S}) where {S} = S
+struct AnyNTuple; t::(NTuple{N,T} where {N,T}); end
+f_no_sparam(::Tuple{S,S,S,Vararg{R}}) where {R,S>:R} = @isdefined(R)
+f_no_sparam(x::AnyNTuple) = f_no_sparam(x.t)
+@testset "unions and inner variables in invariant parameters" begin
+    issub_(@nospecialize(x), @nospecialize(y)) = subtype_hidden[](x, y)
+    @test f_lb_union(Ref{Tuple{Union{Ref{T},T,String}} where T<:Real}()) == 1
+    let U = Union{String,Real}
+        @test f_union_vararg(Ref{Tuple{U,U,Vararg{Union{Real,T}}} where T<:U}()) == U
+    end
+    @test !f_no_sparam(AnyNTuple((1, 1, 1)))
+    @test !f_no_sparam((1, 1, 1))
+
+    # an equation without a solution, such as `T == Vector{T}`, and similar ones
+    let B = Vector{Union{Vector{S},S}} where S, Y = Ref{Union{Vector{Union{Vector{T},T}},T}} where T,
+        C = Vector{Union{Vector{Union{Vector{S},Vector{Union{Vector{S},S}},S}},S}} where S
+        @test !issub_(Ref{Vector{B}}, Y)
+        @test !issub_(Ref{C}, Y)
+        @test !issub_(Ref{Vector{C}}, Y)
+        @test !issub_(Ref{Vector{Vector{Union{Vector{Vector{S}},Vector{S},S}} where S}}, Y)
+        @test !issub_(Ref{Vector{Vector{Union{Vector{Union{Vector{S},S}},S}} where S}}, Y)
+    end
+    @test !issub_(Ref{Vector{Vector{<:W}} where W}, Ref{Union{Vector{Vector{T}},R}} where {T,R})
+    @test !issub_(Pair{Union{Vector{V},V},Int} where V<:(Vector{Union{Int,S}} where S), Pair{Union{R,T},T} where {T,R})
+    @test !issub_(Ref{Vector{Vector{Union{Vector{Vector{Union{Vector{S},S}} where S>:V}, V}} where V}},
+                  Ref{Union{Vector{T},T}} where T)
+    @test !issub_(Ref{Vector{Pair{S,S} where S}},
+                  Ref{Vector{Union{T,R}}} where {T<:(Pair{S,Vector{S}} where S), R>:(Pair{T,S} where S<:T)})
+
+    # `T = Int` and `T = Union{Int,String}`
+    @test issub_(Ref{Tuple{Union{Int,V},Union{Int,V}} where V}, Ref{Tuple{Union{T,S},Union{T,S}} where S} where T)
+    @test issub_(Ref{Tuple{Vararg{Union{Int,String,V}}} where V<:Union{Int,String}}, Ref{Tuple{Vararg{T}}} where T)
+    @test issub_(Tuple{S,S} where {T<:Union{Int,String},S<:T}, Union{Tuple{Any,String},Tuple{Int,Union{Int,String}}})
+
+    # the same type with two spellings, here `Vector`
+    let V1 = Array{S,1} where S, V2 = Array{R,1} where R
+        @test issub_(Ref{Tuple{(Tuple{Union{Vector{V},V},V,V2} where V<:Vector),Union{Nothing,Ref{V1}}}},
+                     Ref{Tuple{(Tuple{Union{Vector{U},U},U,T} where U<:T),Union{Nothing,Ref{T}}}} where T)
+    end
+    @test issub_(Ref{Tuple{(Tuple{Union{Vector{V},V},Union{String,Vector,V}} where Type{Int8}<:V<:Union{Nothing,Type{Int8}}),Union{String,Type{Int8}}}},
+                 Ref{Tuple{(Tuple{Union{Vector{U},U},Union{String,Vector,U}} where T<:U<:Union{Nothing,T}),Union{String,T}}} where T)
+    # this took seconds
+    @test issub_(Ref{Tuple{Ref{Tuple{Union{Number,V}}},Ref{Tuple{Union{Int8,T},Union{Number,V}}}} where V<:Union{Int16,T}} where T<:Number,
+                 Ref{Tuple{Ref{Tuple{Union{S,V}}},Ref{Tuple{Union{Int8,T},Union{S,V}}}} where V<:Union{Int16,T}} where {S>:Int16,T<:S})
+end
