@@ -254,6 +254,36 @@ end
     @test_throws ErrorException error("test") skip=false
 end
 
+# Values that are not exceptions can be equal although their fields differ
+struct TestThrowsNotException
+    x
+end
+@testset "@test_throws with thrown arrays, dictionaries and numbers" begin
+    @test_throws [1] throw([1])
+    @test_throws [NaN 1] throw([NaN 1])
+    @test_throws trues(2) throw(trues(2))
+    @test_throws big(1) throw(big(1))
+    @test_throws big(1.5) throw(big(1.5))
+    @test_throws Dict(1 => 2) throw(delete!(Dict(1 => 2, 3 => 4), 3))
+    @test_throws Dict("a" => 1) throw(Dict("a" => 1))
+    @test_throws Set(["a"]) throw(Set(["a"]))
+    # Without a method of `==`, the fields decide
+    @test_throws TestThrowsNotException([1]) throw(TestThrowsNotException([1]))
+    let results = @testset NoThrowTestSet begin
+            @test_throws [1] throw([2])
+            @test_throws [1] throw([1.0])
+            @test_throws trues(2) throw(falses(2))
+            @test_throws big(1) throw(big(2))
+            @test_throws Dict(1 => 2) throw(Dict(1 => 3))
+            @test_throws Dict("a" => 1) throw(Dict("a" => 2))
+            @test_throws Set(["a"]) throw(Set(["b"]))
+            @test_throws TestThrowsNotException([1]) throw(TestThrowsNotException([2]))
+        end
+        @test length(results) == 8
+        @test all(r -> r isa Test.Fail && r.test_type === :test_throws_wrong, results)
+    end
+end
+
 @testset "@test_throws context keyword" begin
     # context should be included in failure output
     let fails = @testset NoThrowTestSet begin
