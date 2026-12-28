@@ -9,7 +9,7 @@
 """
 module Experimental
 
-using Base: Threads, ScopedValues, sync_varname, is_function_def
+using Base: Threads, ScopedValues, sync_varname, init_sync_var, is_function_def
 using Base: GenericCondition
 using Base.Meta
 
@@ -133,8 +133,8 @@ macro sync(block)
         :(Base.Scope(Core.current_scope()::Union{Nothing, Base.Scope},
                      Base.CANCEL_TOKEN => Base.CancellationToken(var"#sync_src#"))))
     quote
-        let var"#sync_src#" = Base.CancellationTokenSource(Base.default_cancel_token()),
-            $var = Channel(Inf)
+        let var"#sync_src#" = Base.CancellationTokenSource(Base.default_cancel_token())
+            $(init_sync_var(block, :(Channel(Inf))))
             v = $scoped_block
             sync_end($var, var"#sync_src#")
             v

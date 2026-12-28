@@ -329,6 +329,64 @@ let t = nothing
     @test x27164[] == 2
 end
 
+# `@sync` in a macro waits for tasks of the macro and of its caller (#28775)
+module SyncInMacro28775
+macro wait_all(ex)
+    quote
+        n = Ref(0)
+        @sync begin
+            @async n[] += 1
+            $(esc(ex))
+        end
+        n[]
+    end
+end
+macro wait_all_nested(ex)
+    :(@wait_all $(esc(ex)))
+end
+macro wait_all_experimental(ex)
+    :(Base.Experimental.@sync $(esc(ex)))
+end
+macro unescaped(ex)
+    :(identity($ex))
+end
+end
+
+@testset "`@sync` in a macro, $lowering lowering" for lowering in (:default, :flisp)
+    function eval28775(ex)
+        if lowering === :flisp
+            line = LineNumberNode(@__LINE__, Symbol(@__FILE__))
+            ex = Base.fl_lower(SyncInMacro28775, ex, Base.get_world_counter(), false, line)[1]
+        end
+        Core.eval(SyncInMacro28775, ex)
+    end
+    @test eval28775(:(@wait_all nothing)) == 1
+    @test eval28775(:(let y = Ref(0)
+        (@wait_all(@async (yield(); y[] += 1)), y[])
+    end)) == (1, 1)
+    @test eval28775(:(let y = Ref(0)
+        (@wait_all_nested(@async (yield(); y[] += 1)), y[])
+    end)) == (1, 1)
+    @test eval28775(:(let y = Ref(0)
+        @wait_all_experimental @async y[] += 1
+        y[]
+    end)) == 1
+    # each task belongs to the innermost `@sync`
+    @test eval28775(:(let y = Ref(0), inner = 0
+        @wait_all begin
+            @async y[] += 1
+            @wait_all_nested @async (yield(); y[] += 10)
+            inner = y[]
+            @async y[] += 100
+        end
+        (inner, y[])
+    end)) in ((10, 111), (11, 111))
+    # the `esc` cancels the scope of `@unescaped`, so there is no scope further out
+    @test eval28775(:(let y = 1
+        @sync @unescaped $(esc(:(y + 1)))
+    end)) == 2
+end
+
 # timing macros
 
 # test that they don't introduce global vars

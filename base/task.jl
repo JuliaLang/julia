@@ -891,6 +891,45 @@ const sync_varname = gensym(:sync)
     throw(c_ex)
 end
 
+# The largest number of scopes that a macro call in `ex` is escaped out of. This is not 0 if a
+# macro passes code of its caller on to another macro. Escaped code without macro calls does not
+# count: only a macro can refer to `sync_varname`, and the scope may not exist, if the code is an
+# argument of a macro that does not escape it. In code that is already expanded, count the
+# variable itself.
+function sync_escape_depth(@nospecialize(ex), depth::Int=0)
+    ex === sync_varname && return depth
+    ex isa Expr || return 0
+    maxdepth = ex.head === :macrocall ? depth : 0
+    if ex.head === :escape
+        depth += 1
+    elseif ex.head === :var"hygienic-scope"
+        depth -= 1
+    end
+    for arg in ex.args
+        maxdepth = max(maxdepth, sync_escape_depth(arg, depth))
+    end
+    return maxdepth
+end
+
+# Code for a `@sync` macro that sets its variable to `value`. An `@async` in `block` refers to
+# `esc(sync_varname)`, which is a variable in the scope of the code that contains the `@async`.
+# If `@sync` is used in a macro, this can be code of the caller of that macro (or of its caller,
+# and so on), which is escaped in `block`, so set the variable in each of these scopes.
+function init_sync_var(@nospecialize(block), @nospecialize(value))
+    init = Expr(:block)
+    var = sync_varname
+    # Not bound by `let`, since flisp lowering would not find an escaped variable there
+    decl = Expr(:local, var)
+    for _ in 0:sync_escape_depth(block)
+        var = esc(var)
+        decl = esc(decl)
+        push!(init.args, decl)
+        value = :($var = $value)
+    end
+    push!(init.args, value)
+    return init
+end
+
 """
     @sync
 
@@ -925,8 +964,8 @@ macro sync(block)
         :(Scope(Core.current_scope()::Union{Nothing, Scope},
                 CANCEL_TOKEN => CancellationToken(var"#sync_src#"))))
     quote
-        let var"#sync_src#" = CancellationTokenSource(default_cancel_token()),
-            $var = Channel(Inf)
+        let var"#sync_src#" = CancellationTokenSource(default_cancel_token())
+            $(init_sync_var(block, :(Channel(Inf))))
             v = $scoped_block
             sync_end($var, var"#sync_src#")
             v
