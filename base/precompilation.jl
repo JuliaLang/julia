@@ -203,6 +203,17 @@ mark_dep_failed!(j::PrecompileJob, root::String) = (j.status = JOB_DEP_FAILED; j
 set_pid!(j::PrecompileJob, pid::Int32) = (j.pid = pid; j.had_pid = true)
 clear_pid!(j::PrecompileJob) = (j.pid = Int32(0))
 
+# Clean up after the worker of `job`, whose process id came through `pid_channel`, and release its
+# slot. This has to complete even if the surrounding scope is cancelled, so shield it.
+function finish_worker!(limiter::WorkerLimiter, print_lock::ReentrantLock, job::PrecompileJob, pid_channel::Channel{Int32})
+    Base.ScopedValues.@with Base.CANCEL_TOKEN => nothing begin
+        close(pid_channel)
+        @lock print_lock clear_pid!(job)
+        Base.release(limiter)
+    end
+    return nothing
+end
+
 function clear_failure!(j::PrecompileJob)
     j.status = JOB_PENDING
     j.error_msg = ""
@@ -3026,12 +3037,7 @@ function spawn_precompile_tasks!(s::PrecompileSession;
                             Base.close_pipe_sync(std_wr)
                             wait(t_monitor)
                         finally
-                            # shielded, so that the worker slot is released even if the scope is cancelled
-                            Base.ScopedValues.@with Base.CANCEL_TOKEN => nothing begin
-                                close(pid_ch)
-                                @lock s.print_lock clear_pid!(job)
-                                Base.release(s.parallel_limiter)
-                            end
+                            finish_worker!(s.parallel_limiter, s.print_lock, job, pid_ch)
                         end
                     end
                 else
