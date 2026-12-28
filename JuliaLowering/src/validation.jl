@@ -1271,6 +1271,8 @@ vst2(vcx::Validation2Context, st::SyntaxTree) = @stm st begin
     [:&& xs...] -> allv(vst2, vcx, xs)
     [:|| xs...] -> allv(vst2, vcx, xs)
     [:symbolicblock [:symboliclabel] body] -> vst2(vcx, body)
+    # The symbol `loop` tells a loop from an anonymous `@label` block
+    [:symbolicblock [:symboliclabel] body [:symbol]] -> vst2(vcx, body)
     [:break [:symboliclabel]] -> pass()
     [:break [:symboliclabel] x] -> vst2(vcx, x)
     [:return x] -> vst2(vcx, x)

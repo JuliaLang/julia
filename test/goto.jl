@@ -636,6 +636,30 @@ end
         end
     end))
 
+# `continue` in the iterator or condition of an inner loop belongs to the outer loop
+function continue_in_iterator()
+    result = Int[]
+    for x in Any[[1, 2], nothing, [3]]
+        for y in @something(x, continue)
+            push!(result, y)
+        end
+    end
+    result
+end
+@test continue_in_iterator() == [1, 2, 3]
+
+function continue_in_while_condition()
+    result = Int[]
+    for i in 1:3
+        while (i == 2 && continue; true)
+            push!(result, i)
+            break
+        end
+    end
+    result
+end
+@test continue_in_while_condition() == [1, 3]
+
 # issue #61129 - @goto into a while loop with break should not error
 function goto_into_while_break()
     @goto foo

@@ -2133,7 +2133,8 @@
                            (_do_while
                             (block ,body
                                    (= ,next (call (top iterate) ,coll ,state)))
-                            (call (top not_int) (call (core ===) ,next (null))))))))))))
+                            (call (top not_int) (call (core ===) ,next (null)))))))))
+      #t))) ;; mark as a loop
 
 ;; wrap `expr` in a function appropriate for consuming values from given ranges
 (define (func-for-generator-ranges expr range-exprs flat outervars)
@@ -2410,7 +2411,8 @@
   `(symbolicblock loop-exit
                   (_while ,(expand-forms (cadr e))
                           (symbolicblock loop-cont
-                                        (scope-block ,(blockify (expand-forms (caddr e))))))))
+                                        (scope-block ,(blockify (expand-forms (caddr e))))))
+                  #t)) ;; mark as a loop
 
 (define (expand-vcat e
                      (vcat '((top vcat)))
@@ -3030,9 +3032,9 @@
 
    'symbolicblock
    (lambda (e)
-     ;; (symbolicblock name body) -> expand body
+     ;; (symbolicblock name body [loop?]) -> expand body
      ;; The @label macro inserts the continue block for loops, so we just expand the body
-     `(symbolicblock ,(cadr e) ,(expand-forms (caddr e))))
+     `(symbolicblock ,(cadr e) ,(expand-forms (caddr e)) ,@(cdddr e)))
 
    'for
    (lambda (e)
@@ -3705,7 +3707,8 @@
          (error "\"module\" expression not at top level"))
         ((eq? (car e) 'symbolicblock)
          `(symbolicblock ,(cadr e) ;; label name of symbolic block
-                         ,(resolve-scopes- (caddr e) scope '() loc))) ;; body of symbolic block
+                         ,(resolve-scopes- (caddr e) scope '() loc) ;; body of symbolic block
+                         ,@(cdddr e)))
         ((eq? (car e) 'with-static-parameters)
          `(with-static-parameters
            ,(resolve-scopes- (cadr e) scope (cddr e) loc)
@@ -5397,6 +5400,7 @@ f(x) = yt(x)
              ;; Labeled block/loop that can be exited with `break name value`
              (let* ((name (cadr e))
                     (body (caddr e))
+                    (loop? (length> e 3)) ;; else a `@label` block
                     (endl (make-label))
                     (need-value (or value tail))
                     (result-var (if need-value (new-mutable-var name) #f)))
@@ -5409,7 +5413,7 @@ f(x) = yt(x)
                      (put! label-nesting name 'symbolicblock)))
                ;; Compile body with this block in break-labels
                (let ((body-val (compile body
-                                        (cons (list name endl handler-token-stack catch-token-stack result-var)
+                                        (cons (list name endl handler-token-stack catch-token-stack result-var loop?)
                                               break-labels)
                                         need-value #f)))
                  ;; If body produces a value and we haven't broken, assign it to result-var
@@ -5444,14 +5448,17 @@ f(x) = yt(x)
                                                     "` block is disallowed; "
                                                     "use `break " name "` to exit the block")))
                                  (check (cdr labels))))))
-                     ;; If targeting loop-cont, check that there is no loop-exit
-                     ;; (anonymous @label block) between here and the target.
+                     ;; If targeting loop-cont, check that there is no anonymous
+                     ;; @label block between here and the target.
                      ;; `continue` inside `@label` block is disallowed.
+                     ;; The loop-exit of a loop is fine: we are in its iterator or
+                     ;; condition, where `continue` belongs to the outer loop.
                      (if (eq? (cadr e) 'loop-cont)
                          (let check ((labels break-labels))
                            (if (not (eq? (car labels) labl))
                                (begin
-                                 (if (eq? (caar labels) 'loop-exit)
+                                 (if (and (eq? (caar labels) 'loop-exit)
+                                          (not (list-ref (car labels) 5)))
                                      (error "`continue` inside an anonymous `@label` block is not allowed"))
                                  (check (cdr labels))))))
                      ;; A break without a value gives nothing
