@@ -349,14 +349,84 @@ _mapreduce_dim(f, op, ::_InitialValue, A::AbstractArrayOrBroadcasted, ::Colon) =
 _mapreduce_dim(f, op, nt, A::AbstractArrayOrBroadcasted, dims::D) where {D} =
     mapreducedim!(f, op, reducedim_initarray(A, dims, nt), A)
 
-_mapreduce_dim(f, op, ::_InitialValue, A::AbstractArrayOrBroadcasted, dims::D) where {D} =
-    mapreducedim!(f, op, reducedim_init(f, op, A, dims), A)
+_mapreduce_dim(f::F, op::OP, ::_InitialValue, A::AbstractArrayOrBroadcasted, dims::D) where {F,OP,D} =
+    _mapreducedim_seeded!(f, op, reducedim_init(f, op, A, dims), A, dims)
 
 _mapreduce_dim(f, op, nt, R::ReshapedArray, ::Colon) =
     _mapreduce_dim(f, op, nt, parent(R), :)
 
 _mapreduce_dim(f, op, i::_InitialValue, R::ReshapedArray, ::Colon) =
     _mapreduce_dim(f, op, i, parent(R), :)
+
+# `reducedim_init` derives the initial value in `R`, and its type `T`, from one or a few values of
+# `f`. If the reduced values may have other types, choose the element type of the result from them.
+function _mapreducedim_seeded!(f::F, op::OP, R::AbstractArray{T}, A, dims::D) where {F,OP,T,D}
+    isempty(A) && return R
+    v0 = first(R)
+    hasmissing = v0 isa Tuple ? any(ismissing, v0) : ismissing(v0)
+    Tf = promote_op(f, eltype(A))
+    isstable = promote_op(op, T, Tf) <: T
+    isstable && !hasmissing && return mapreducedim!(f, op, R, A)
+    if hasmissing || op isa Union{typeof(min),typeof(max),typeof(_extrema_rf),typeof(&)}
+        # `missing` is not neutral, and `typemax(T)` or `true` need not be for values of other types,
+        # so use no initial value.
+        rf = BottomRF(op)
+        V = _mapreducedim_widen(f, rf, _InitialValue(), A, dims)
+        isstable = isstable && promote_op(rf, _InitialValue, Tf) <: T
+    else
+        V = _mapreducedim_widen(f, op, v0, A, dims)
+    end
+    if isstable || all(x -> x isa T, V)
+        copyto!(R, V)
+        return R
+    end
+    P, J = _reduced_eltypes(op, T, V)
+    try
+        RP = _similar_copy(R, P, V)
+        isequal(RP, V) && return RP
+    catch e
+        e isa InexactError || rethrow()
+    end
+    # Promotion rounds large integers, and throws for negative numbers if `P` is unsigned. In that
+    # case, let the values keep their types.
+    return _similar_copy(R, J, V)
+end
+
+# Reduce into an array that can hold all intermediate values as they are.
+function _mapreducedim_widen(f::F, op::OP, init::T, A, dims::D) where {F,OP,T,D}
+    Tf = promote_op(f, eltype(A))
+    Tr = promote_op(op, T, Tf)
+    S = Union{T,Tr}
+    Tp = promote_op(op, Tf, Tf) # a slice may be reduced in parts
+    isclosed = promote_op(op, T, Tp) <: S && promote_op(op, Tr, Tf) <: S && promote_op(op, Tr, Tp) <: S
+    V = reducedim_initarray(A, dims, init, isclosed ? S : Any)
+    mapreducedim!(f, op, V, A)
+    return V
+end
+
+function _similar_copy(R, T, V)
+    C = similar(R, T)
+    copyto!(C, V)
+    return C
+end
+
+# Two element types for the reduced values `V`: The first is `T`, with room for `missing`, if they
+# promote to it, and otherwise the type that they promote to. The second can hold them as they are.
+_reduced_eltypes(op, T, V) = _reduced_eltypes(T, V)
+function _reduced_eltypes(::typeof(_extrema_rf), T, V)
+    Pmin, Jmin = _reduced_eltypes(fieldtype(T, 1), Iterators.map(first, V))
+    Pmax, Jmax = _reduced_eltypes(fieldtype(T, 2), Iterators.map(last, V))
+    return Tuple{Pmin,Pmax}, Tuple{Jmin,Jmax}
+end
+function _reduced_eltypes(T, V)
+    S = Union{}
+    for x in V
+        x isa S || (S = Union{S,typeof(x)})
+    end
+    Tm = Missing <: S ? Union{Missing,T} : T
+    P = promote_union(S)
+    return (promote_type(Tm, P) <: Tm ? Tm : P)::Type, promote_typejoin_union(S)
+end
 
 """
     reduce(f, A::AbstractArray; dims=:, [init])
