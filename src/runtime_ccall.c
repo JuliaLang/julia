@@ -60,9 +60,10 @@ void *jl_load_and_lookup(const char *f_lib, const char *f_name, _Atomic(void*) *
     return ptr;
 }
 
-// jl_load_and_lookup, but with library computed at run time on first call
+// jl_load_and_lookup, but with library computed at run time on first call. `native` is the
+// symbol's address if the system linker resolved it, or NULL to look it up by name.
 JL_DLLEXPORT
-void *jl_lazy_load_and_lookup(jl_value_t *lib_val, jl_value_t *f_name)
+void *jl_lazy_load_and_lookup(jl_value_t *lib_val, jl_value_t *f_name, void *native)
 {
     void *lib_ptr;
     const char *fname_str;
@@ -80,7 +81,15 @@ void *jl_lazy_load_and_lookup(jl_value_t *lib_val, jl_value_t *f_name)
         else if (jl_is_string(lib_val))
             lib_ptr = jl_get_library(jl_string_data(lib_val));
         else if (jl_libdl_dlopen_func != NULL) {
-            lib_ptr = jl_unbox_voidpointer(jl_apply_generic(jl_libdl_dlopen_func, &lib_val, 1));
+            jl_value_t *handle = jl_apply_generic(jl_libdl_dlopen_func, &lib_val, 1);
+            if (jl_typeof(handle) != (jl_value_t*)jl_voidpointer_type)
+                jl_type_error("dlopen", (jl_value_t*)jl_voidpointer_type, handle);
+            lib_ptr = jl_unbox_voidpointer(handle);
+            if (native != NULL)
+                return native;
+            if (lib_ptr == NULL)
+                jl_errorf("could not look up symbol \"%s\": opening its library returned no handle",
+                          fname_str);
         } else
             jl_type_error("cglobal/ccall", (jl_value_t*)jl_symbol_type, lib_val);
     }
