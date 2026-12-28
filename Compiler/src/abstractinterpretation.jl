@@ -4617,7 +4617,8 @@ end
         ⊏ = strictpartialorder(𝕃)
         for i in 1:length(fields)
             a = fields[i]
-            a = isvarargtype(a) ? a : widenreturn_noslotwrapper(𝕃, a, info)
+            isvarargtype(a) && continue # matches the information in `rt.typ`
+            a = widenreturn_noslotwrapper(𝕃, a, info)
             if !anyrefine
                 # TODO: consider adding && const_prop_profitable(a) here?
                 anyrefine = has_extended_info(a) || a ⊏ fieldtype(rt.typ, i)

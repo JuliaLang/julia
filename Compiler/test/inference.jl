@@ -9543,6 +9543,17 @@ issue63351(c, xs) = c ? (1, :a, xs...) : (2, :a, xs...)
     @test issue63351(true, Any[3]) === (1, :a, 3)
 end
 
+# JuliaLang/julia#62057: the trailing `Vararg` of a `PartialStruct` is not a lattice element
+struct Issue62057A; x::Tuple{Vararg{Vector{T} where T<:Real}}; end
+struct Issue62057B; x::Tuple{Vararg{Vector{S} where S<:Real}}; end
+issue62057_merge(c, a, b, n) = first(c ? ((1, a.x...), 2) : ((1, b.x...), n))
+issue62057_return(xs) = (TypeVar(:T), xs...)
+@testset "trailing `Vararg` of a `PartialStruct`" begin
+    @test Base.infer_return_type(issue62057_merge, (Bool, Issue62057A, Issue62057B, Int)) ==
+        Tuple{Int, Vararg{Vector{T} where T<:Real}}
+    @test Base.infer_return_type(issue62057_return, (Vector{Int},)) == Tuple{TypeVar, Vararg{Int}}
+end
+
 # irinterp must visit every reachable block even when block numbers are not in
 # topological order: once constant folding kills the fall-through path into a join
 # block, that block may be reachable only through a jump from a higher-numbered block (#63136)
