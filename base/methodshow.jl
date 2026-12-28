@@ -394,6 +394,24 @@ function inbase(m::Module)
 end
 fileurl(file, m=nothing) = let f = find_source_file(file, m); f === nothing ? "" : "file://"*f; end
 
+# The url of a line in a file of the Julia repository
+function julia_repo_url(path::AbstractString, line)
+    commit = GIT_VERSION_INFO.commit
+    # without a commit, this url will only work if we're on a tagged release
+    ref = isempty(commit) ? "v$VERSION" : commit
+    return "https://github.com/JuliaLang/julia/tree/$ref/$path#L$line"
+end
+
+# The url of a line in a file of a standard library, given its path relative to `Sys.STDLIB`
+function stdlib_url(path::AbstractString, line)
+    Sys.iswindows() && (path = replace(path, '\\' => '/'))
+    name = first(eachsplit(path, '/'))
+    for (external, repo, commit) in EXTERNAL_STDLIBS
+        name == external && return "$repo/tree/$commit$(chopprefix(path, name))#L$line"
+    end
+    return julia_repo_url("stdlib/$path", line)
+end
+
 function url(m::Method)
     M = parentmodule(m)
     (m.file === :null || m.file === :string) && return ""
@@ -401,13 +419,18 @@ function url(m::Method)
     line = m.line
     (line <= 0 || occursin(r"In\[[0-9]+\]"a, file)) && return ""
     Sys.iswindows() && (file = replace(file, '\\' => '/'))
-    if inbase(M)
-        if isempty(Base.GIT_VERSION_INFO.commit)
-            # this url will only work if we're on a tagged release
-            return "https://github.com/JuliaLang/julia/tree/v$VERSION/base/$file#L$line"
-        else
-            return "https://github.com/JuliaLang/julia/tree/$(Base.GIT_VERSION_INFO.commit)/base/$file#L$line"
-        end
+    if inbase(M) || M === Core
+        # Files are relative to base/, but the Compiler, JuliaSyntax and JuliaLowering
+        # were included from the build's copy of their directories in the repository.
+        datadir = DATAROOT * "julia/"
+        startswith(file, datadir) && return julia_repo_url(chopprefix(file, datadir), line)
+        # An absolute path is that of other code, which was evaluated into this module.
+        isabspath(file) || return julia_repo_url("base/$file", line)
+    end
+    stdlib_dir = joinpath(Sys.STDLIB, "")
+    stdlib_file = normpath(fixup_stdlib_path(file))
+    if startswith(stdlib_file, stdlib_dir)
+        return stdlib_url(chopprefix(stdlib_file, stdlib_dir), line)
     end
     libgit2_id = PkgId(UUID((0x76f85450_5226_5b5a,0x8eaa_529ad045b433)), "LibGit2")
     LibGit2 = maybe_root_module(libgit2_id)
