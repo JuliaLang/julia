@@ -1179,6 +1179,42 @@ end
     @test content(press("\x1f")) == ""
 end
 
+# Keys without a binding do nothing, however long their escape sequence is (#28799).
+@testset "unbound keys" begin
+    bound_keys = ("\e[[B", "\eO6P") # F2 on the Linux console, Ctrl-Shift-F1
+    # Up starts a prefix search, which passes most keys on to the keymap of the prompt.
+    function press_with_search(keys)
+        hist = LineEdit.EmptyHistoryProvider()
+        prompt = LineEdit.Prompt("test> "; hist)
+        search, search_keymap = LineEdit.setup_prefix_keymap(hist, prompt)
+        bindings = Dict{Any,Any}(key => (s, o...) -> LineEdit.edit_insert(s, "!") for key in bound_keys)
+        prompt.keymap_dict = LineEdit.keymap([bindings, search_keymap, LineEdit.default_keymap, LineEdit.escape_defaults])
+        term = FakeTerminal(IOBuffer(keys * "\r"), IOBuffer(), IOBuffer(), false)
+        s = LineEdit.init_state(term, LineEdit.ModalInterface(LineEdit.TextInterface[prompt, search]))
+        LineEdit.prompt!(term, s.interface, s)
+        return s
+    end
+    up = "\e[A"
+    for key in (
+            "\eOP", "\e[11~", "\e[[A", "\e[[E", # F1 in xterm and rxvt, F1 and F5 on the Linux console
+            "\e[15~", "\e[21~", "\e[24~", # F5, F10, F12
+            "\e[1;2P", "\e[1;6P", "\eO2P", "\e[15;2~", "\e[24;5~", "\e[24;10~", # with modifiers
+            "\e[23\$", "\e[3\$", "\e[11^", "\e[23@", # with modifiers in rxvt
+            "\e[2;5~", "\e[3;5~", "\e[5;2~", "\e[1;6A", "\e[1;10D", # other keys with modifiers
+            "\e[98;5u", "\e[27;5;98~", "\e[<0;10;20M", "\e[201~",
+        )
+        @test (key => content(press("a$(key)b"))) == (key => "ab")
+        @test (key => content(press_with_search("a$(key)b"))) == (key => "ab")
+        @test (key => content(press_with_search("a$up$(key)b"))) == (key => "ab")
+    end
+    # A binding for such a key works, also in a prefix search.
+    for key in bound_keys, keys in ("a$(key)b", "a$up$(key)b")
+        s = press_with_search(keys)
+        @test (keys => content(s)) == (keys => "a!b")
+        @test !s.aborted
+    end
+end
+
 @testset "show" begin
     prompt = LineEdit.Prompt(() -> "test> ")
     @test occursin("test> ", repr(prompt))

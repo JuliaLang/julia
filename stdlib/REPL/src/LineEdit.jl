@@ -2149,7 +2149,10 @@ function match_input(f::Function, s::Union{Nothing,MIState}, term, cs::Vector{Ch
     end
 end
 
-match_input(k::Nothing, s, term, cs, keymap) = (s,p) -> return :ok
+function match_input(k::Nothing, s, term, cs, keymap)
+    skip_escape_sequence(term, cs)
+    return (s,p) -> return :ok
+end
 match_input(k::KeyAlias, s::Union{Nothing,MIState}, term, cs, keymap::Dict{Char}) =
     match_input(keymap, s, IOBuffer(k.seq), Char[], keymap)
 
@@ -2165,6 +2168,27 @@ function match_input(k::Dict{Char}, s::Union{Nothing,MIState}, term::Union{Abstr
     key = haskey(k, c) ? c : wildcard
     # if we don't match on the key, look for a default action then fallback on 'nothing' to ignore
     return match_input(get(k, key, nothing), s, term, cs, keymap)
+end
+
+# Like `match_input`, for a key of which `start` was already read from `term`.
+function match_started_input(keymap::Dict{Char}, s::MIState, term::AbstractTerminal, start::AbstractString)
+    k = keymap
+    for c in start
+        k isa Dict{Char} || break
+        k = get(k, haskey(k, c) ? c : wildcard, nothing)
+    end
+    return match_input(k, s, term, collect(Char, start), keymap)
+end
+
+# Read the rest of the escape sequence that starts with `cs`. A keymap can only ignore sequences of
+# a given length, but keys can have parameters of any length, such as "\e[15;5~" for Ctrl-F5.
+function skip_escape_sequence(term, cs::Vector{Char})
+    length(cs) > 2 && cs[1] == '\e' && cs[2] in ('[', 'O') || return
+    # The Linux console sends "\e[[A" to "\e[[E" for F1 to F5
+    incomplete = cs[end] in '0':'?' || cs == ['\e', '[', '[']
+    while incomplete && !eof(term)
+        incomplete = read(term, Char) in '0':'?'
+    end
 end
 
 update_key_repeats(s, keystroke) = nothing
@@ -2360,14 +2384,6 @@ const escape_defaults = merge!(
         "\e[?" => (s::MIState, o...) -> receive_private_csi!(s.terminal_properties, terminal(s)),
         # Intercept OSC responses
         "\e]" => (s::MIState, o...) -> receive_osc!(s.terminal_properties, terminal(s)),
-        # Also ignore extended escape sequences
-        # TODO: Support ranges of characters
-        "\e[1**" => nothing,
-        "\e[2**" => nothing,
-        "\e[3**" => nothing,
-        "\e[4**" => nothing,
-        "\e[5**" => nothing,
-        "\e[6**" => nothing,
         # less commonly used VT220 editing keys
         "\e[2~" => nothing, # insert
         "\e[3~" => nothing, # delete
@@ -3220,7 +3236,7 @@ const prefix_history_keymap = merge!(
             accept_result(s, data.histprompt);
             ps = state(s, mode(s))
             map = keymap(ps, mode(s))
-            match_input(map, s, IOBuffer(c))(s, keymap_data(ps, mode(s)))
+            match_started_input(map, s, terminal(s), c)(s, keymap_data(ps, mode(s)))
         end,
         # match escape sequences for pass through
         "^x*" => "*",
