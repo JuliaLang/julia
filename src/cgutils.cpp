@@ -3238,7 +3238,9 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
                     cmpop = mark_julia_type(ctx, Compare, true, cmpop.typ);
             }
             else {
-                Compare = Constant::getNullValue(ctx.types().T_prjlvalue); // TODO: does this need to be an invalid bit pattern?
+                // Start with a compare that always fails, to get the current value. This cannot be
+                // null, since a place that has no value yet would match that and be written to.
+                Compare = track_pjlvalue(ctx, ConstantExpr::getIntToPtr(ConstantInt::get(ctx.types().T_size, 1), ctx.types().T_pjlvalue));
                 needloop = true;
             }
         }

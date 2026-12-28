@@ -363,6 +363,29 @@ test_field_undef(ARefxy{Union{Nothing,Integer}})
 test_field_undef(ARefxy{UndefComplex{Any}})
 test_field_undef(ARefxy{UndefComplex{UndefComplex{Any}}})
 
+# Replacing a value that is not there yet must not store the new one, also if the expected
+# value is not boxed
+mutable struct AtomicAny
+    @atomic x::Any
+    AtomicAny() = new()
+end
+global undef_replaceglobal::Integer
+@noinline replace_unboxed!(r::AtomicAny, x::Int, y) = replacefield!(r, :x, x, y, :sequentially_consistent)
+@noinline replace_unboxed!(m::AtomicMemory{Any}, x::Int, y) = @atomicreplace m[1] x => y
+@noinline replace_unboxed!(::Module, x::Int, y::Int) =
+    replaceglobal!(@__MODULE__, :undef_replaceglobal, x, y, :sequentially_consistent)
+let r = AtomicAny(), m = AtomicMemory{Any}(undef, 1)
+    @test_throws UndefRefError replace_unboxed!(r, 1, 2)
+    @test !isdefined(r, :x)
+    @atomic r.x = 1
+    @test replace_unboxed!(r, 1, 2) === replaceresult(Any, 1, true)
+    @test replace_unboxed!(r, 1, 3) === replaceresult(Any, 2, false)
+    @test_throws UndefRefError replace_unboxed!(m, 1, 2)
+    @test !isassigned(m, 1)
+    @test_throws UndefVarError replace_unboxed!(@__MODULE__, 1, 2)
+    @test !isdefined(@__MODULE__, :undef_replaceglobal)
+end
+
 @noinline function _test_once_undef(r)
     r = r[]
     TT = fieldtype(typeof(r), :x)
