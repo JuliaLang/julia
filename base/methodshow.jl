@@ -284,7 +284,7 @@ function show_method(io::IO, m::Method;
     end
 end
 
-function show_method_list_header(io::IO, ms::MethodList, namefmt::Function)
+function show_method_list_header(io::IO, ms::MethodList, namefmt::Function, modulefmt::Function=identity)
     tn = ms.tn
     name = tn.singletonname
     hasname = isdefined(tn.module, name) &&
@@ -305,7 +305,7 @@ function show_method_list_header(io::IO, ms::MethodList, namefmt::Function)
 
         col = get_stacktrace_color(parentmodule_before_main(tn.module))
 
-        printstyled(io, tn.module, color=col)
+        printstyled(io, modulefmt(tn.module), color=col)
     elseif '#' in sname
         print(io, " for anonymous function ", namedisplay)
     elseif iskindtype(tn.wrapper)
@@ -437,18 +437,22 @@ function url(m::Method)
     return fileurl(file, M)
 end
 
+# Escape text for the content of an HTML element (in an attribute value, `"` has to be escaped too)
+htmlescape(s::AbstractString) = replace(s, '&' => "&amp;", '<' => "&lt;", '>' => "&gt;")
+
 function show(io::IO, ::MIME"text/html", m::Method)
     tv, decls, _file, line = arg_decl_parts(m, true)
     sig = unwrap_unionall(m.sig)
     if sig <: Tuple{Core.Builtin, Vararg}
-        print(io, m.name, "(...) in ", parentmodule(m))
+        print(io, htmlescape(string(m.name)), "(...) in ", htmlescape(string(parentmodule(m))))
         return
     end
     print(io, decls[1][2], "(")
     join(
         io,
         String[
-            isempty(d[2]) ? string(d[1]) : string(d[1], "::<b>", d[2] , "</b>") for d in decls[2:end]
+            isempty(d[2]) ? htmlescape(d[1]) : string(htmlescape(d[1]), "::<b>", htmlescape(d[2]), "</b>")
+            for d in decls[2:end]
         ],
         ", ",
         ", ",
@@ -456,19 +460,18 @@ function show(io::IO, ::MIME"text/html", m::Method)
     kwargs = kwarg_decl(m)
     if !isempty(kwargs)
         print(io, "; <i>")
-        join(io, map(sym_to_string, kwargs), ", ", ", ")
+        join(io, map(htmlescape ∘ sym_to_string, kwargs), ", ", ", ")
         print(io, "</i>")
     end
     print(io, ")")
     if !isempty(tv)
-        print(io,"<i>")
-        show_method_params(io, tv)
-        print(io,"</i>")
+        print(io, "<i>", htmlescape(sprint(show_method_params, tv, context=io)), "</i>")
     end
-    print(io, " in ", parentmodule(m))
+    print(io, " in ", htmlescape(string(parentmodule(m))))
     if line > 0
         file, line = updated_methodloc(m)
-        u = url(m)
+        file = htmlescape(file)
+        u = replace(htmlescape(url(m)), '"' => "&quot;")
         if isempty(u)
             print(io, " at ", file, ":", line)
         else
@@ -479,7 +482,7 @@ function show(io::IO, ::MIME"text/html", m::Method)
 end
 
 function show(io::IO, mime::MIME"text/html", ms::MethodList)
-    show_method_list_header(io, ms, str -> "<b>"*str*"</b>")
+    show_method_list_header(io, ms, str -> "<b>"*htmlescape(str)*"</b>", htmlescape ∘ string)
     print(io, "<ul>")
     for meth in ms
         print(io, "<li> ")
@@ -509,7 +512,7 @@ function show(io::IO, mime::MIME"text/plain", mt::AbstractVector{Method})
 end
 
 function show(io::IO, mime::MIME"text/html", mt::AbstractVector{Method})
-    summary(io, mt)
+    print(io, htmlescape(sprint(summary, mt, context=io)))
     if !isempty(mt)
         print(io, ":<ul>")
         for d in mt

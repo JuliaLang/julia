@@ -2783,16 +2783,16 @@ function show_signature_function(io::IO, @nospecialize(ft), demangle=false, farg
             print_within_stacktrace(io, uwmod, '.', bold=true)
         end
         s = sprint(show_sym, (demangle ? demangle_function_name : identity)(uw.name.singletonname), context=io)
-        print_within_stacktrace(io, s, bold=true)
+        print_within_stacktrace(io, html ? htmlescape(s) : s, bold=true)
     elseif isType(ft) && (f = type_parameter(ft); !isa(f, TypeVar))
         uwf = unwrap_unionall(f)
         parens = isa(f, UnionAll) && !(isa(uwf, DataType) && f === uwf.name.wrapper)
         parens && print(io, "(")
-        print_within_stacktrace(io, f, bold=true)
+        print_within_stacktrace(io, html ? htmlescape(sprint(print, f, context=io)) : f, bold=true)
         parens && print(io, ")")
     else
         if html
-            print(io, "($fargname::<b>", ft, "</b>)")
+            print(io, "(", htmlescape(fargname), "::<b>", htmlescape(sprint(print, ft, context=io)), "</b>)")
         else
             print_within_stacktrace(io, "($fargname::", ft, ")", bold=true)
         end
