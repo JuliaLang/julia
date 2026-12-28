@@ -1939,9 +1939,16 @@ function (g::Core.GeneratedFunctionStub)(world::UInt, source::Method, @nospecial
     file = source.file
     file isa Symbol || (file = :none)
     loc = LineNumberNode(Int(source.line), file)
+    prologue = if source.nkw > 0
+        # With keywords, the first argument is an internal function.  `@__FUNCTION__`
+        # is the argument after the keywords.
+        (loc, Expr(:meta, Symbol("thisfunction-original"), g.argnames[source.nkw + 2]))
+    else
+        (loc,)
+    end
     lam = Expr(:lambda, Expr(:argnames, g.argnames...).args,
                Expr(:var"scope-block",
-                    Expr(:block, loc, Expr(:return, body))))
+                    Expr(:block, prologue..., Expr(:return, body))))
     if g.spnames !== Core.svec()
         lam = Expr(Symbol("with-static-parameters"), lam, g.spnames...)
     end

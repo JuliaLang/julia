@@ -2673,6 +2673,8 @@ end
 function _untyped_arg(a)
     @jl_assert head(a) === :(::) || head(a) === :_typevar a
     aname = setmeta(a[1], :nospecialize, true)
+    # In the generator, the marked argument is only the type of the function
+    setmeta!(aname, :thisfunction_original, false)
     @ast _ a [:(::) aname "Any"::core]
 end
 
@@ -2867,14 +2869,15 @@ function keywords_method_def_expr(ctx, src, mtable, sparams, argl, body, rett, o
     kws = argl[end]
     pargl = argl[1:end-1]
     @jl_assert head(kws) === :parameters src
-    pos_decls = mapsyntax(a->head(a)===:kw ? a[1] : a, pargl)
-    # Mark the wrapper, not the body method, as the "self" arg to @__FUNCTION__.
+    # Mark the function itself, not the body method or `Core.kwcall`, as the
+    # "self" arg to @__FUNCTION__.
     # TODO: We could probably unify this with is_kwcall_self with a generic
     # "closure not on first arg" flag if we're willing to pass the closure to
     # the body method through this arg instead of the first.
-    pos_decls[1] = let p = pos_decls[1]
+    pargl[1] = let p = pargl[1]
         @ast ctx p [:(::) setmeta(p[1], :thisfunction_original, true) p[2]]
     end
+    pos_decls = mapsyntax(a->head(a)===:kw ? a[1] : a, pargl)
 
     # Positional names and splatted vararg so we can `(call f forward_pargl...)`
     forward_pargl = let l = mapindex(pos_decls, 1)

@@ -666,8 +666,8 @@ vst1_lam_lhs(vcx, st) = @stm st begin
     [:block x] -> _calldecl_positionals(vcx, SyntaxList(x), true)
     [:block x p] -> _calldecl_positionals(vcx, SyntaxList(x), true) &
         @stm (p=strip_arg_meta(p)) begin
-            [:(=) kw v] -> vst1_param(vcx, kw) & vst1(vcx, v)
-            [:kw kw v] -> vst1_param(vcx, kw) & vst1(vcx, v)
+            [:(=) kw v] -> vst1_param(vcx, kw) & vst1(default_vcx(vcx), v)
+            [:kw kw v] -> vst1_param(vcx, kw) & vst1(default_vcx(vcx), v)
             [:... kw] -> vst1_param_varkw(vcx, kw)
             _ -> vst1_param(vcx, p)
         end
@@ -812,13 +812,16 @@ function _calldecl_positionals(vcx, params_meta, eq_is_kw)
     return ok[]
 end
 
+# Default values are evaluated in a method body, unlike the argument types
+default_vcx(vcx) = with(vcx; return_ok=true, toplevel=false, in_gscope=false)
+
 # TODO: flisp optional-positional-defs counts a wrapped `...` as an optional
 # arg, not a vararg, but it appears to work the same
 vst1_pparam_va(vcx, st; eq_is_kw) = @stm st begin
     [:kw [:... va] val] ->
-        vst1_pparam_typed_tuple(vcx, va) & vst1_splat_or_val(vcx, val)
+        vst1_pparam_typed_tuple(vcx, va) & vst1_splat_or_val(default_vcx(vcx), val)
     ([:(=) [:... va] val], when=eq_is_kw) ->
-        vst1_pparam_typed_tuple(vcx, va) & vst1_splat_or_val(vcx, val)
+        vst1_pparam_typed_tuple(vcx, va) & vst1_splat_or_val(default_vcx(vcx), val)
     [:... va] -> vst1_pparam_typed_tuple(vcx, va)
     _ -> unknown()
 end
@@ -864,15 +867,15 @@ end
 vst1_pparam_and_default(vcx, st; eq_is_kw, allow_val_splat) = @stm st begin
     [:kw id val] ->
         vst1_pparam_typed_tuple(vcx, id) & @stm val begin
-            [:... v] -> allow_val_splat ? vst1(vcx, v) :
+            [:... v] -> allow_val_splat ? vst1(default_vcx(vcx), v) :
                 @fail(val, "splat only allowed on final positional default arg")
-            _ -> vst1(with(vcx; return_ok=true, toplevel=false, in_gscope=false), val)
+            _ -> vst1(default_vcx(vcx), val)
         end
     ([:(=) id val], when=eq_is_kw) ->
         vst1_pparam_typed_tuple(vcx, id) & @stm val begin
-            [:... v] -> allow_val_splat ? vst1(vcx, v) :
+            [:... v] -> allow_val_splat ? vst1(default_vcx(vcx), v) :
                 @fail(val, "splat only allowed on final positional default arg")
-            _ -> vst1(with(vcx; return_ok=true, toplevel=false, in_gscope=false), val)
+            _ -> vst1(default_vcx(vcx), val)
         end
     _ -> @fail(st, "malformed optional positional parameter; expected `=`")
 end
@@ -893,10 +896,9 @@ vst1_param_varkw(vcx, st) = @stm st begin
     _ -> @fail(st, "expected identifier")
 end
 
-# note no return_ok in default val, unlike positional defaults, due to bugs
 vst1_param_kw(vcx, st) = @stm (st=strip_arg_meta(st)) begin
     [:kw id val] ->
-        vst1_param(vcx, id) & vst1(with(vcx; toplevel=false, in_gscope=false), val)
+        vst1_param(vcx, id) & vst1(default_vcx(vcx), val)
     [:... _...] ->
         @fail(st, "`...` may only be used for the final keyword parameter")
     _ -> vst1_param(vcx, st) |
