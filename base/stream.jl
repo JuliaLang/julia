@@ -1147,6 +1147,7 @@ end
     Pipe()
 
 Construct an uninitialized Pipe object, especially for IO communication between multiple processes.
+What one process or task writes to a pipe can be read by another one, in the same order.
 
 The appropriate end of the pipe will be automatically initialized if the object is used in
 process spawning. This can be useful to easily obtain references in process pipelines, e.g.:
@@ -2172,43 +2173,86 @@ iterate(p::Pipe, i::Int) = i == 1 ? (p.in, 2) : nothing
 getindex(p::Pipe, key::Int) = key == 1 ? p.out : key == 2 ? p.in : throw(KeyError(key))
 
 """
-    redirect_stdout([stream]) -> stream
+    redirect_stdout(stream) -> stream
+    redirect_stdout() -> Pipe
 
-Create a pipe to which all C and Julia level [`stdout`](@ref) output
-will be redirected. Return a stream representing the pipe ends.
-Data written to [`stdout`](@ref) may now be read from the `rd` end of
-the pipe.
+Redirect the standard output of the whole process: what is written to [`stdout`](@ref),
+including by C libraries and by programs started with [`run`](@ref) afterwards, goes to
+`stream`. This lasts until `redirect_stdout` is called again, for example with the original
+`stdout`.
 
-!!! note
-    `stream` must be a compatible objects, such as an `IOStream`, `TTY`,
-    [`Pipe`](@ref), socket, or `devnull`.
+To redirect only while a function runs, use `redirect_stdout(f, stream)` or
+[`redirect_stdio`](@ref), which also accepts the name of a file.
 
-See also [`redirect_stdio`](@ref).
+The `stream` can be a file that was opened for writing with [`open`](@ref),
+[`devnull`](@ref) to discard the output, a terminal (`Base.TTY`, the usual type of `stdout`
+in an interactive session), a [`Pipe`](@ref), or a network socket. It cannot be an
+[`IOBuffer`](@ref), which exists only inside Julia and is unknown to the operating system.
+
+Without an argument, create a [`Pipe`](@ref), redirect to it, and return it. What is written
+to `stdout` can then be read from this pipe. A pipe holds only a limited amount of data, and
+[`print`](@ref) waits while it is full, so read from the pipe in another task.
+
+See also [Redirecting the standard streams](@ref man-redirect-standard-streams) in the manual.
+
+# Examples
+Write to a file:
+```julia-repl
+julia> original = stdout;
+
+julia> file = open("output.txt", "w");
+
+julia> redirect_stdout(file);
+
+julia> println("Hello, file!")
+
+julia> redirect_stdout(original);
+
+julia> close(file)
+
+julia> read("output.txt", String)
+"Hello, file!\\n"
+```
+
+Get the output as a string:
+```julia-repl
+julia> original = stdout;
+
+julia> pipe = redirect_stdout();
+
+julia> reader = Threads.@spawn read(pipe, String);
+
+julia> println("Hello, pipe!")
+
+julia> redirect_stdout(original);
+
+julia> closewrite(pipe) # no more output, so that `read` returns
+
+julia> fetch(reader)
+"Hello, pipe!\\n"
+```
 """
 redirect_stdout
 
 """
-    redirect_stderr([stream]) -> stream
+    redirect_stderr(stream) -> stream
+    redirect_stderr() -> Pipe
 
-Like [`redirect_stdout`](@ref), but for [`stderr`](@ref).
-
-!!! note
-    `stream` must be a compatible objects, such as an `IOStream`, `TTY`,
-    [`Pipe`](@ref), socket, or `devnull`.
+Like [`redirect_stdout`](@ref), but for [`stderr`](@ref), the stream for error messages,
+warnings and log messages.
 
 See also [`redirect_stdio`](@ref).
 """
 redirect_stderr
 
 """
-    redirect_stdin([stream]) -> stream
+    redirect_stdin(stream) -> stream
+    redirect_stdin() -> Pipe
 
-Like [`redirect_stdout`](@ref), but for [`stdin`](@ref).
-Note that the direction of the stream is reversed.
-
-!!! note
-    `stream` must be a compatible objects, such as an `IOStream`, `TTY`,
-    [`Pipe`](@ref), socket, or `devnull`.
+Like [`redirect_stdout`](@ref), but for [`stdin`](@ref), and in the other direction: what
+is read from `stdin` afterwards comes from `stream`, which must be open for reading. With
+[`devnull`](@ref), `stdin` is empty. Without an argument, what is written to the returned
+[`Pipe`](@ref) can be read from `stdin`.
 
 See also [`redirect_stdio`](@ref).
 """
@@ -2345,24 +2389,44 @@ end
 """
     redirect_stdout(f::Function, stream)
 
-Run the function `f` while redirecting [`stdout`](@ref) to `stream`.
-Upon completion, [`stdout`](@ref) is restored to its prior setting.
+Run the function `f` while redirecting [`stdout`](@ref) to `stream`, and return its result.
+Upon completion, [`stdout`](@ref) is restored to its prior setting. The `stream` stays open.
+
+# Examples
+```jldoctest
+julia> open("output.txt", "w") do file
+           redirect_stdout(file) do
+               println("Hello, file!")
+           end
+       end
+
+julia> read("output.txt", String)
+"Hello, file!\\n"
+
+julia> rm("output.txt")
+
+julia> redirect_stdout(devnull) do
+           println("Nobody will see this.")
+           1 + 1
+       end
+2
+```
 """
 redirect_stdout(f::Function, stream)
 
 """
     redirect_stderr(f::Function, stream)
 
-Run the function `f` while redirecting [`stderr`](@ref) to `stream`.
-Upon completion, [`stderr`](@ref) is restored to its prior setting.
+Run the function `f` while redirecting [`stderr`](@ref) to `stream`, and return its result.
+Upon completion, [`stderr`](@ref) is restored to its prior setting. The `stream` stays open.
 """
 redirect_stderr(f::Function, stream)
 
 """
     redirect_stdin(f::Function, stream)
 
-Run the function `f` while redirecting [`stdin`](@ref) to `stream`.
-Upon completion, [`stdin`](@ref) is restored to its prior setting.
+Run the function `f` while redirecting [`stdin`](@ref) to `stream`, and return its result.
+Upon completion, [`stdin`](@ref) is restored to its prior setting. The `stream` stays open.
 """
 redirect_stdin(f::Function, stream)
 
