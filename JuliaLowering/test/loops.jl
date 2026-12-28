@@ -457,6 +457,66 @@ let fs = fl_eval(@newmod(), """
     @test fs[1].x === 1
 end
 
+# `break` in the iterator of a `for` loop exits that loop, but `continue` there
+# belongs to a loop around it
+@testset "break in for iterator" for run in (jl_eval, fl_eval)
+    @test run(test_mod, """
+    let a = []
+        for x in Any[1:2, nothing, 5:6], y in @something(x, break)
+            push!(a, y)
+        end
+        a
+    end
+    """) == [1, 2]
+
+    @test run(test_mod, "for i in (true ? break : 1:1); error(); end") === nothing
+    @test_throws "`continue`" run(test_mod, "for i in (true ? continue : 1:1); end")
+end
+
+# The first iterators of a comprehension or generator are evaluated outside of its
+# functions, so `break` and `continue` there belong to the surrounding loop
+@testset "break and continue in iterator of $ex" for (ex, results) in [
+        "[y for y in X]" => [[1, 2], [3]]
+        "Int[y for y in X]" => [[1, 2], [3]]
+        "sum(y for y in X)" => [3, 3]
+        "[y for y in X if y > 1]" => [[2], [3]]
+        "Int[y for y in X if y > 1]" => [[2], [3]]
+        "[y + z for z in 1:1, y in X]" => [[2 3], [4;;]]
+        "Int[y + z for z in 1:1, y in X]" => [[2 3], [4;;]]
+        "[z for y in X for z in 1:y]" => [[1, 1, 2], [1, 2, 3]]
+        "[y for y in [z for z in X]]" => [[1, 2], [3]]
+    ], run in (jl_eval, fl_eval)
+    code(jump) = """
+    let a = []
+        for x in Any[1:2, nothing, 3:3]
+            push!(a, $(replace(ex, "X" => "@something(x, $jump)")))
+        end
+        a
+    end
+    """
+    @test run(test_mod, code("continue")) == results
+    @test run(test_mod, code("break")) == results[1:1]
+end
+
+# ... unlike the rest of it
+@testset "$jump in $ex" for ex in [
+        "[X for y in 1:2]"
+        "Int[X for y in 1:2]"
+        "[y for y in 1:2 if X]"
+        "[z for y in 1:2 for z in X]"
+        "[[z for z in X] for y in 1:2]"
+        "[0 for a[X] in 1:2]"
+        "Int[0 for a[X] in 1:2]"
+    ], jump in ("continue", "break")
+    @test_throws "`$jump` outside of a `while` or `for` loop" jl_eval(test_mod, """
+    let a = [0]
+        for x in 1:2
+            $(replace(ex, "X" => "@something(nothing, $jump)"))
+        end
+    end
+    """)
+end
+
 # Values of labeled breaks are scope-resolved: variables (not just
 # literals) work as break values, including from inside nested scopes
 @test JuliaLowering.include_string(test_mod, """

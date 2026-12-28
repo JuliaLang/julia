@@ -195,15 +195,16 @@ vst1(vcx::Validation1Context, st::SyntaxTree)::ValidationResult = @stm st begin
         vst1_jump_label(vcx, lab)
     ([:break lab x], when=vcx.in_loop||vcx.in_symblock) ->
         vst1_jump_label(vcx, lab) & vst1(vcx, x)
-    # The last iteration variable is assigned inside of the innermost loop
+    # `break` in an iterator exits this loop, but `continue` needs an outer one.  The
+    # last iteration variable is assigned inside of the innermost loop.
     [:for [:block is... i] body] ->
-        allv(vst1_iter, vcx, is) &
-        vst1_iter(vcx, i; lhs_vcx=with(vcx; in_loop=true)) &
+        allv(vst1_iter, with(vcx; in_symblock=true), is) &
+        vst1_iter(with(vcx; in_symblock=true), i; lhs_vcx=with(vcx; in_loop=true)) &
         vst1(with(vcx; in_loop=true, in_gscope=false), body)
     [:for [:block] body] ->
         vst1(with(vcx; in_loop=true, in_gscope=false), body)
     [:for iter1 body] ->
-        vst1_iter(vcx, iter1; lhs_vcx=with(vcx; in_loop=true)) &
+        vst1_iter(with(vcx; in_symblock=true), iter1; lhs_vcx=with(vcx; in_loop=true)) &
         vst1(with(vcx; in_loop=true, in_gscope=false), body)
     [:while cond body] ->
         vst1(with(vcx; in_loop=true), cond) &
@@ -1133,21 +1134,27 @@ vst1_splat_or_val(vcx, st) = @stm st begin
 end
 
 vst1_generator(vcx, st) = let
-    vcx = with(vcx; return_ok=false, toplevel=false, in_gscope=false,
-               in_loop=false, in_symblock=false)
+    vcx = with(vcx; return_ok=false, toplevel=false, in_gscope=false)
+    f_vcx = with(vcx; in_loop=false, in_symblock=false)
     @stm st begin
         [:generator _] -> @fail(st, "`generator` requires >=2 args")
         [:generator val [:filter cond is...]] ->
-            vst1(vcx, val) &
-            vst1(vcx, cond) &
-            allv(vst1_iter, vcx, is)
+            vst1(f_vcx, val) &
+            vst1(f_vcx, cond) &
+            allv(vst1_generator_iter, vcx, is)
         [:generator val is...] ->
-            vst1(with(vcx; readable_underscore=true), val) &
-            allv(vst1_iter, vcx, is)
+            vst1(with(f_vcx; readable_underscore=true), val) &
+            allv(vst1_generator_iter, vcx, is)
         [:generator _...] -> @fail(st, "malformed `generator`")
         _ -> @fail(st, "expected `generator`")
     end
 end
+
+# The iterated value is evaluated outside of the generator's functions, so `break`
+# and `continue` there belong to the surrounding code.  The iteration variable is
+# assigned inside of them.
+vst1_generator_iter(vcx, st) =
+    vst1_iter(vcx, st; lhs_vcx=with(vcx; in_loop=false, in_symblock=false))
 
 vst1_iter(vcx, st; lhs_vcx=vcx) = @stm st begin
     [:(=) [:outer i] v] -> vst1_assign_lhs(lhs_vcx, i) & vst1(vcx, v)
