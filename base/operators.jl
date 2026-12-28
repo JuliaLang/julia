@@ -711,6 +711,8 @@ julia> inv(A) * x
 # Core <<, >>, and >>> take either Int or UInt as second arg. Signed shift
 # counts can shift in either direction, and are translated here to unsigned
 # counts. Integer datatypes only need to implement the unsigned version.
+# Counts of other types are passed on as an Int, or as a UInt if only their
+# magnitude `n` fits in one (`n` is negative if `c` is the `typemin` of its type).
 
 # `x << c` for a count that is too large to be passed on as an `Int` or `UInt`.
 # A type with a `typemax` has a fixed width, so all bits are shifted out. Types without
@@ -747,6 +749,8 @@ See also [`>>`](@ref), [`>>>`](@ref), [`exp2`](@ref), [`ldexp`](@ref).
 function <<(x::Integer, c::Integer)
     @inline
     typemin(Int) <= c <= typemax(Int) && return x << (c % Int)
+    n = abs(c)
+    0 <= n <= typemax(UInt) && return c >= 0 ? x << (n % UInt) : x >> (n % UInt)
     c >= 0 && return shl_large(x, c)
     x >= 0 && return zero(x) << 0  # for type stability
     oftype(x, -1)
@@ -796,6 +800,8 @@ function >>(x::Integer, c::Integer)
         throw(MethodError(>>, (x, c)))
     end
     typemin(Int) <= c <= typemax(Int) && return x >> (c % Int)
+    n = abs(c)
+    0 <= n <= typemax(UInt) && return c >= 0 ? x >> (n % UInt) : x << (n % UInt)
     c < 0 && return shl_large(x, c)
     x >= 0 && return zero(x) >> 0
     oftype(x, -1)
@@ -832,6 +838,8 @@ See also [`>>`](@ref), [`<<`](@ref).
 function >>>(x::Integer, c::Integer)
     @inline
     typemin(Int) <= c <= typemax(Int) && return x >>> (c % Int)
+    n = abs(c)
+    0 <= n <= typemax(UInt) && return c >= 0 ? x >>> (n % UInt) : x << (n % UInt)
     c < 0 && return shl_large(x, c)
     lshr_large(x)
 end
