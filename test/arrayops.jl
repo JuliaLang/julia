@@ -3597,6 +3597,31 @@ end
     end
 end
 
+@testset "setindex! from a source without linear indexing" begin
+    A = zeros(Int, 4, 4, 4)
+    Is = Any[([1 5; 64 7],), (:, [CartesianIndex(1, 2), CartesianIndex(4, 3)])]
+    for i in (2, 2:3, [3, 1], [2, 2], [1 2; 4 3], fill(3), [true, false, true, false], OffsetArray([4, 1, 2], -2))
+        push!(Is, (i, :, 2:3), (:, 3, i))
+    end
+    for I in Is
+        sz = Base.index_sizes(to_indices(A, I)...)
+        X = reshape(1:prod(sz), sz)
+        V = view(zeros(Int, sz .+ 2), map(n -> 2:n+1, sz)...) # not contiguous
+        V .= X
+        expected = setindex!(copy(A), X, I...)
+        @test setindex!(copy(A), V, I...) == expected
+        @test setindex!(PermutedDimsArray(copy(A), (3, 1, 2)), V, I...) == expected
+    end
+
+    # the axes of the source are not those of the indices
+    B = reshape(Vector(1:25), 5, 5)
+    @test setindex!(zeros(Int, 3, 3), OffsetArray(view(B, 2:4, 2:4), -2, -2), :, :) == B[2:4, 2:4]
+    # the source shares memory with the destination, which can also be an index
+    @test setindex!(copy(B), B[1:3, 1:3], 2:4, 2:4) == setindex!(B, view(B, 1:3, 1:3), 2:4, 2:4)
+    J = [3 1; 2 2; 1 3]
+    @test setindex!(copy(J), J[[2, 1, 3], :], J[:, 1], :) == setindex!(J, view(J, [2, 1, 3], :), view(J, :, 1), :)
+end
+
 @testset "setindex! with a LogicalIndex from to_indices (#64386)" begin
     A = zeros(4)
     A[only(to_indices(A, ([true, false, true, false],)))] = [1.0, 2.0]
