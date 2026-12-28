@@ -1058,11 +1058,14 @@ function expand_comprehension_to_loops(ctx, ex)
         [:for [:iteration Iterators.reverse(new_iterspecs)...]
             [:block
                 val := body
-                # TODO: inbounds setindex
+                # `result` was allocated for the size of `full_iter`, so the store
+                # needs no check, which could keep the loop from being vectorized
+                [:inbounds true::value]
                 [:if size_unknown
                     [:call "push!"::top result val]
                     [:call "setindex!"::top result val idx]
                 ]
+                [:inbounds_pop]
                 [:(=) idx [:call "add_int"::top idx 1::value]]
             ]
         ]

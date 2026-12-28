@@ -318,7 +318,7 @@ T[(x,y) for x in xs, y in ys]
 11  slot₂/
 12  (call core.=== %₁₁ core.nothing)
 13  (call top.not_int %₁₂)
-14  (gotoifnot %₁₃ label₄₈)
+14  (gotoifnot %₁₃ label₅₀)
 15  slot₂/
 16  (= slot₃/y (call core.getfield %₁₅ 1))
 17  (call core.getfield %₁₅ 2)
@@ -326,30 +326,32 @@ T[(x,y) for x in xs, y in ys]
 19  slot₄/
 20  (call core.=== %₁₉ core.nothing)
 21  (call top.not_int %₂₀)
-22  (gotoifnot %₂₁ label₄₂)
+22  (gotoifnot %₂₁ label₄₄)
 23  slot₃/y
 24  (= slot₅/y %₂₃)
 25  slot₄/
 26  (= slot₆/x (call core.getfield %₂₅ 1))
 27  (call core.getfield %₂₅ 2)
 28  (call core.tuple slot₆/x slot₅/y)
-29  (gotoifnot %₅ label₃₂)
-30  (call top.push! %₇ %₂₈)
-31  (goto label₃₄)
-32  slot₁/
-33  (call top.setindex! %₇ %₂₈ %₃₂)
-34  slot₁/
-35  (= slot₁/ (call top.add_int %₃₄ 1))
-36  (= slot₄/ (call top.iterate %₁ %₂₇))
-37  slot₄/
-38  (call core.=== %₃₇ core.nothing)
-39  (call top.not_int %₃₈)
-40  (gotoifnot %₃₉ label₄₂)
-41  (goto label₂₃)
-42  (= slot₂/ (call top.iterate %₂ %₁₇))
-43  slot₂/
-44  (call core.=== %₄₃ core.nothing)
-45  (call top.not_int %₄₄)
-46  (gotoifnot %₄₅ label₄₈)
-47  (goto label₁₅)
-48  (return %₇)
+29  (inbounds true)
+30  (gotoifnot %₅ label₃₃)
+31  (call top.push! %₇ %₂₈)
+32  (goto label₃₅)
+33  slot₁/
+34  (call top.setindex! %₇ %₂₈ %₃₃)
+35  (inbounds_pop)
+36  slot₁/
+37  (= slot₁/ (call top.add_int %₃₆ 1))
+38  (= slot₄/ (call top.iterate %₁ %₂₇))
+39  slot₄/
+40  (call core.=== %₃₉ core.nothing)
+41  (call top.not_int %₄₀)
+42  (gotoifnot %₄₁ label₄₄)
+43  (goto label₂₃)
+44  (= slot₂/ (call top.iterate %₂ %₁₇))
+45  slot₂/
+46  (call core.=== %₄₅ core.nothing)
+47  (call top.not_int %₄₆)
+48  (gotoifnot %₄₇ label₅₀)
+49  (goto label₁₅)
+50  (return %₇)
