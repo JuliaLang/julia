@@ -52,6 +52,10 @@ end
 @test !isempty(Libdl.find_library(["libccalltest"], [private_libdir]))
 @test !isempty(Libdl.find_library("libccalltest", [private_libdir]))
 @test !isempty(Libdl.find_library(:libccalltest, [private_libdir]))
+# a single location does not have to be in a list (#17936)
+for names in (["libccalltest"], "libccalltest", :libccalltest)
+    @test Libdl.find_library(names, private_libdir) == joinpath(private_libdir, "libccalltest")
+end
 
 # dlopen should be able to handle absolute and relative paths, with and without dlext
 let dl = C_NULL
