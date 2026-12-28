@@ -1491,6 +1491,10 @@ let src = code_typed1(named_tuple_elim, Tuple{Symbol, Tuple})
           count(iscall(x->!isa(argextype(x, src).val, Core.Builtin)), src.code) == 0
 end
 
+# A static parameter of a `Vararg` that the inlined call passes no arguments for
+vararg_sparam_isdefined(x, ys::T...) where {T} = @isdefined(T)
+@test code_typed1(x -> vararg_sparam_isdefined(x), (Int,)) isa Core.CodeInfo
+
 # Test that sroa works if the struct type is a PartialStruct
 mutable struct OneConstField
     const a::Int

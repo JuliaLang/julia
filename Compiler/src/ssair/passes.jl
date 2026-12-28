@@ -1092,6 +1092,8 @@ end
     any(has_typevar_closure, i+1:length_sig_parameters) && return nothing
 
     arg = sig_parameters[i]
+    # A `Vararg` may have no argument, so `def.args[2 + i]` may not exist
+    isvarargtype(arg) && return nothing
 
     rarg = def.args[2 + i]
     isa(rarg, SSAValue) || return nothing
