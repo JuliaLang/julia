@@ -1796,4 +1796,51 @@ end
     @test_throws MethodError @invokelatest(hid(Union{}))
 end
 
+# The error for an ambiguous call with keyword arguments shows calls and methods of the function,
+# not of `Core.kwcall`, and defining what it suggests resolves the ambiguity (#49555)
+ambig_kw(x::Int, y; a=1) = 1
+ambig_kw(x, y::Int; a=1, b=2, kw...) = 2
+struct AmbigKw{T} end
+AmbigKw{T}(x::Int, y; a=1) where {T} = 1
+AmbigKw{T}(x, y::Int; a=1) where {T} = 2
+(::AmbigKw)(x::S, y...; a=1) where {S<:Integer} = 1
+(f::AmbigKw)(x, y::Int...; a=1) = 2
+@testset "ambiguous call with keywords: $call" for (f, call, candidates, fix) in Any[
+        (ambig_kw, "ambig_kw(::$Int, ::$Int; a::String)",
+         ["ambig_kw(x::$Int, y; a)", "ambig_kw(x, y::$Int; a, b, kw...)"],
+         "ambig_kw(::$Int, ::$Int; kws...)"),
+        (AmbigKw{Int}, "AmbigKw{$Int}(::$Int, ::$Int; a::String)",
+         ["$(curmod_prefix)AmbigKw{T}(x::$Int, y; a) where T",
+          "$(curmod_prefix)AmbigKw{T}(x, y::$Int; a) where T"],
+         "AmbigKw{T}(::$Int, ::$Int; kws...) where T"),
+        (AmbigKw{Int}(), "(::AmbigKw{$Int})(::$Int, ::$Int; a::String)",
+         ["(::$(curmod_prefix)AmbigKw)(x::S, y...; a) where S<:Integer",
+          "(f::$(curmod_prefix)AmbigKw)(x, y::$Int...; a)"],
+         "(::AmbigKw)(::S, ::Vararg{$Int}; kws...) where S<:Integer")]
+    errstr(result) = sprint(showerror, result.value; context=(:module => @__MODULE__))
+    str = errstr(@test_throws MethodError f(1, 2; a=""))
+    @test startswith(str, "MethodError: $call is ambiguous.\n")
+    for candidate in candidates
+        @test occursin("\n  $candidate\n    @ $curmod_str", str)
+    end
+    @test endswith(str, "\nPossible fix, define\n  $fix\n")
+    @test !occursin("kwcall", str)
+    # the same for `invoke`, which has only the argument types
+    str = errstr(@test_throws MethodError invoke(f, Tuple{Int, Int}, 1, 2; a=""))
+    @test startswith(str, "MethodError: $call is ambiguous.\n")
+    Core.eval(@__MODULE__, Meta.parse("$fix = :resolved"))
+    @test invokelatest(f, 1, 2; a="") === :resolved
+end
+
+# A `kwcall` method that is written by hand can be for certain keywords only. A definition of
+# `ambig_kwcall(::Int, ::Int; kws...)` is not more specific than that.
+function ambig_kwcall end
+Core.kwcall(kws::NamedTuple{(:a,)}, ::typeof(ambig_kwcall), x::Int, y) = 1
+Core.kwcall(kws::NamedTuple{(:a,)}, ::typeof(ambig_kwcall), x, y::Int) = 2
+let result = @test_throws MethodError ambig_kwcall(1, 2; a=1)
+    str = sprint(showerror, result.value; context=(:module => @__MODULE__))
+    @test startswith(str, "MethodError: ambig_kwcall(::$Int, ::$Int; a::$Int) is ambiguous.\n")
+    @test endswith(str, "kwcall(::NamedTuple{(:a,)}, ::typeof(ambig_kwcall), ::$Int, ::$Int)\n")
+end
+
 nothing
