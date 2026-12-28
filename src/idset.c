@@ -19,6 +19,15 @@ static int idset_eq(size_t idx, const void *y, jl_value_t *data, uint_t hv)
     return x == NULL ? 0 : jl_egal(x, (jl_value_t*)y);
 }
 
+static int idset_interchangeable(size_t idx, const void *y, jl_value_t *data, uint_t hv)
+{
+    if (idx >= ((jl_genericmemory_t*)data)->length)
+        return 0; // We got a OOB access, probably due to a data race
+    jl_value_t *x = jl_genericmemory_ptr_ref(data, idx);
+    // x should not be NULL, unless there was concurrent corruption
+    return x == NULL ? 0 : jl_interchangeable(x, (jl_value_t*)y);
+}
+
 jl_genericmemory_t *jl_idset_rehash(jl_genericmemory_t *keys, jl_genericmemory_t *idxs, size_t newsz)
 {
     if (newsz == 0)
@@ -47,6 +56,15 @@ jl_value_t *jl_idset_get(jl_genericmemory_t *keys, jl_genericmemory_t *idxs, jl_
     return jl_genericmemory_ptr_ref(keys, idx);
 }
 
+// Like jl_idset_get, but compare with `jl_interchangeable`. If the callers insert the keys that
+// this doesn't find, the set can hold several keys that are `===`.
+jl_value_t *jl_idset_get_interchangeable(jl_genericmemory_t *keys, jl_genericmemory_t *idxs, jl_value_t *key) JL_NOTSAFEPOINT
+{
+    ssize_t idx = jl_smallintset_lookup(idxs, idset_interchangeable, key, (jl_value_t*)keys, jl_object_id(key), 0);
+    if (idx == -1)
+        return NULL;
+    return jl_genericmemory_ptr_ref(keys, idx);
+}
 
 static ssize_t idset_compact(jl_genericmemory_t *keys)
 {

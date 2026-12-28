@@ -473,7 +473,7 @@ public:
     }
     jl_value_t *get(jl_value_t *val)
     {
-        return jl_idset_get(list, keyset, val);
+        return jl_idset_get_interchangeable(list, keyset, val);
     }
 };
 }
@@ -514,7 +514,7 @@ static void aot_optimize_roots(jl_codegen_output_t &out, egal_set &method_roots,
                 if (mval)
                     return mval;
             }
-            return jl_as_global_root(val, 1);
+            return jl_literal_as_global_root(val);
         };
         jl_value_t *mval = get_global_root();
         if (mval != val) {
