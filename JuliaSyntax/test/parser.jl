@@ -542,7 +542,17 @@ tests = [
         "@(...) x"  => "(macrocall (macro_name (error (parens (DotsIdentifier-3)))) x)"
         "@var\"...\" x" => "(macrocall (macro_name (var ...)) x)"
         "@\$ y"  => "(macrocall (macro_name \$) y)"
+        "@+= x"     => "(macrocall (macro_name +=) x)"
+        "@>>>=(x)"  => "(macrocall-p (macro_name >>>=) x)"
+        "[@\$= x]"  => "(vect (macrocall (macro_name \$=) x))"
+        "A.@⊻= x"   => "(macrocall (. A (macro_name ⊻=)) x)"
+        with_version(v"1.14", "@+%= x" => "(macrocall (macro_name +%=) x)")
+        with_version(v"1.13", "@+%= x" => "(macrocall (macro_name (error +%=)) x)")
         "@[x] y z" => "(macrocall (macro_name (error (vect x))) y z)"
+        # Literals are not macro names
+        "@true x"   => "(macrocall (macro_name (error true)) x)"
+        "A.@1.5 x"  => "(macrocall (. A (macro_name (error 1.5))) x)"
+        "@1(x)"     => "(macrocall-p (macro_name (error 1)) x)"
         # Special @doc parsing rules
         "@doc x\ny"    =>  "(macrocall (macro_name doc) x y)"
         "A.@doc x\ny"  =>  "(macrocall (. A (macro_name doc)) x y)"
@@ -752,6 +762,7 @@ tests = [
         "export \n a"      =>  "(export a)"
         "export \$a, \$(a*b)"  =>  "(export (\$ a) (\$ (parens (call-i a * b))))"
         "export (x::T)"  =>  "(export (error (parens (::-i x T))))"
+        "export (x+=1)"  =>  "(export (error (parens (op= x + 1))))"
         "export outer"  =>  "(export outer)"
         "export (\$f)"  =>  "(export (parens (\$ f)))"
     ],
@@ -930,6 +941,10 @@ tests = [
         "import A.:+"   =>  "(import (importpath A (quote-: +)))"
         "import A.(:+)" =>  "(import (importpath A (parens (quote-: +))))"
         "import A.:(+)" =>  "(import (importpath A (quote-: (parens +))))"
+        "import A.:+="  =>  "(import (importpath A (quote-: (op= +))))"
+        "import A.:(+=)"   =>  "(import (importpath A (quote-: (parens (op= +)))))"
+        "import A.:(x+=1)" =>  "(import (importpath A (error (quote-: (parens (op= x + 1))))))"
+        "import A.@+="  =>  "(import (importpath A (macro_name +=)))"
         "import A.=="   =>  "(import (importpath A ==))"
         "import A.⋆.f"  =>  "(import (importpath A ⋆ f))"
         "import A..."   =>  "(import (importpath A (DotsIdentifier-2)))"

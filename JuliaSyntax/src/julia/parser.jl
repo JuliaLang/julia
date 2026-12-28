@@ -2615,7 +2615,8 @@ function parse_do(ps::ParseState)
 end
 
 function _is_valid_macro_name(peektok)
-    return !is_error(peektok.kind) && (peektok.is_leaf || peektok.kind == K"var")
+    k = peektok.kind
+    return !is_error(k) && !is_literal(k) && (peektok.is_leaf || k == K"var")
 end
 
 # flisp: parse-macro-name
@@ -2627,6 +2628,15 @@ function parse_macro_name(ps::ParseState)
     # @var"#" x   ==>  (macrocall (macro_name (var #)) x)
     bump_disallowed_space(ps)
     mark = position(ps)
+    t = peek_token(ps, skip_newlines=false)
+    if is_prec_compound_assign(t)
+        # `+=` is lexed as two tokens, but it's a single name here
+        # @+= x  ==>  (macrocall (macro_name +=) x)
+        bump_glue(ps, K"Identifier", EMPTY_FLAGS)
+        #v1.13: @+%= x  ==>  (macrocall (macro_name (error +%=)) x)
+        min_supported_wrapping_arithmetic_op(ps, mark, t)
+        return
+    end
     parse_atom(ps, false)
     b = peek_behind(ps, skip_parens=false)
     if b.kind == K"parens"
@@ -2639,6 +2649,7 @@ function parse_macro_name(ps::ParseState)
         end
     elseif !_is_valid_macro_name(b)
         # @[x] y z  ==>  (macrocall (macro_name (error (vect x))) y z)
+        # @true x   ==>  (macrocall (macro_name (error true)) x)
         emit(ps, mark, K"error", error="invalid macro name")
     end
 end
@@ -2692,6 +2703,12 @@ function parse_import_atsym(ps::ParseState, allow_quotes=true)
         end
         ok = (b.is_leaf  && (b.kind == K"Identifier" || is_operator(b.kind))) ||
              (!b.is_leaf && (b.kind in KSet"$ var" || b.kind == K"DotsIdentifier"))
+        if b.kind == K"op="
+            # Only the operator itself is a name
+            # import A.:+=   ==>  (import (importpath A (quote-: (op= +))))
+            # export (x+=1)  ==>  (export (error (parens (op= x + 1))))
+            ok = first_child_position(ps, pos) == last_child_position(ps, pos)
+        end
         if !ok
             emit(ps, mark, K"error", error="expected identifier")
         end
