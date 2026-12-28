@@ -172,10 +172,16 @@ function ip_matches_func(ip, func::Symbol)
     return false
 end
 
-__script_entry_include(mod::Module, path::String) = _include(identity, mod, path)
-__script_entry_include_string(mod::Module, code::String, filename::String) =
+# In a backtrace, functions starting with `__repl_entry` or `__script_entry` mark where Julia's
+# own code runs user code, and those starting with `__script_exit` where user code calls Julia's
+# evaluation code. The frames in between are hidden, and if one of the pair is missing, frames
+# of the user are hidden as well. So evaluation code has to run user code through an entry, and
+# the markers must not be inlined: without debug info, which the system image may lack,
+# backtraces do not have the frames of inlined functions.
+@noinline __script_entry_include(mod::Module, path::String) = _include(identity, mod, path)
+@noinline __script_entry_include_string(mod::Module, code::String, filename::String) =
     include_string(mod, code, filename)
-__script_entry_eval(mod::Module, @nospecialize(ex)) = Core.eval(mod, ex)
+@noinline __script_entry_eval(mod::Module, @nospecialize(ex)) = Core.eval(mod, ex)
 
 is_driver_entry(frame) = !frame.from_c &&
     (startswith(String(frame.func), "__repl_entry") ||
@@ -247,7 +253,7 @@ end
 display_error(er, bt=nothing) = display_error(stderr, er, bt)
 
 # N.B.: Any functions starting with __repl_entry cut off backtraces when printing in the REPL.
-__repl_entry_client_eval(mod::Module, @nospecialize(ast)) = Core.eval(mod, ast)
+@noinline __repl_entry_client_eval(mod::Module, @nospecialize(ast)) = Core.eval(mod, ast)
 
 function eval_user_input(errio, @nospecialize(ast), show_value::Bool)
     errcount = 0

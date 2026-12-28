@@ -2236,6 +2236,47 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
     rm(script; force=true)
 end
 
+# This must not depend on debug info, which the system image may lack: without it, the frames
+# of inlined functions are missing from a backtrace. Also, no way to evaluate code may hide the
+# frames of the user (issue #42776).
+let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
+    code = """
+        @noinline function f()
+            bt = filter!(frame -> !frame.inlined, stacktrace(backtrace()))
+            names = [String(frame.func) for frame in Base.scrub_repl_backtrace(bt)]
+            # closures, and functions that call Julia's evaluation code, are of no interest
+            filter!(name -> !startswith(name, "#") && !(name in ("macroexpand", "at_eval_hook")), names)
+            println(join(names, ", "))
+        end
+        f()
+        macro m() f() end
+        @m
+        module M; __init__() = Main.f(); end
+        Core.eval(Main, Meta.lower(Main, :(f())))
+        Core.eval(Main, Expr(:macrocall, :(f(); var"@m"), nothing))
+        @noinline g() = macroexpand(Main, :(@m))
+        wait(@async g())
+        @noinline h() = @eval f()
+        wait(@async h())
+        """
+    script = tempname() * ".jl"
+    write(script, code)
+    for cmd in (`$exename -e $code`, `$exename $script`, `$exename -L $script -e 0`,
+                pipeline(`$exename -`, stdin=script), pipeline(exename, stdin=script))
+        # the last command also prints the value of each expression
+        @test filter(startswith("f, "), readlines(cmd)) == [
+            "f, top-level scope",
+            "f, @m",
+            "f, __init__",
+            "f, top-level scope, eval, top-level scope",
+            "f, top-level scope, eval, top-level scope", # the name of the macro
+            "f, @m, eval, top-level scope",
+            "f, @m, g",
+            "f, top-level scope, h"]
+    end
+    rm(script; force=true)
+end
+
 # Issue #29855
 for yn in ("no", "yes")
     exename = `$(Base.julia_cmd()) --inline=no --startup-file=no --color=no --inline=$yn`

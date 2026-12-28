@@ -370,7 +370,7 @@ const install_packages_hooks = Any[]
 
 # N.B.: Any functions starting with __repl_entry cut off backtraces when
 # printing in the REPL.
-__repl_entry_eval(mod, s) = invokelatest(Core.eval, mod, s)
+@noinline __repl_entry_eval(mod, s) = invokelatest(Core.eval, mod, s)
 
 function toplevel_eval_with_hooks(mod::Module, s::Syntax)
     if !(head(s) === :toplevel)
@@ -711,10 +711,10 @@ function print_response(repl::AbstractREPL, @nospecialize(response), show_value:
 end
 
 # N.B.: Any functions starting with __repl_entry cut off backtraces when printing in the REPL.
-__repl_entry_display(@nospecialize val) = Base.invokelatest(display, val)
-__repl_entry_display(specialdisplay::Union{AbstractDisplay,Nothing}, @nospecialize val) = Base.invokelatest(display, specialdisplay, val)
+@noinline __repl_entry_display(@nospecialize val) = Base.invokelatest(display, val)
+@noinline __repl_entry_display(specialdisplay::Union{AbstractDisplay,Nothing}, @nospecialize val) = Base.invokelatest(display, specialdisplay, val)
 
-function __repl_entry_display_error(errio::IO, @nospecialize errval)
+@noinline function __repl_entry_display_error(errio::IO, @nospecialize errval)
     # this will be set to true if types in the stacktrace are truncated
     limitflag = Ref(false)
     errio = IOContext(errio, :stacktrace_types_limited => limitflag)

@@ -2064,6 +2064,31 @@ fake_repl() do stdin_write, stdout_read, repl
     @test readline(stdout_read) == "Stacktrace:"
     readuntil(stdout_read, "\n\n", keep=true)
     readuntil(stdout_read, "julia> ", keep=true)
+    # check that hiding the REPL's own frames does not depend on the frames of inlined functions,
+    # which are missing if the system image has no debug info (issue #42776)
+    write(stdin_write, "bt = filter(fr -> !fr.inlined, stacktrace(backtrace()));\n")
+    readline(stdout_read)
+    readuntil(stdout_read, "\e[0m\n")
+    readuntil(stdout_read, "julia> ", keep=true)
+    write(stdin_write, "length(Base.scrub_repl_backtrace(bt))\n")
+    readline(stdout_read)
+    @test readline(stdout_read) == "\e[0m1" skip = Sys.iswindows() && Sys.WORD_SIZE == 32
+    readuntil(stdout_read, "julia> ", keep=true)
+    # the same while the REPL shows a value or an error
+    write(stdin_write, "struct ShowBT42776 <: Exception end; " *
+        "Base.show(io::IO, ::ShowBT42776) = print(io, Base.scrub_repl_backtrace(" *
+        "filter(fr -> !fr.inlined, stacktrace(backtrace())))[end].func);\n")
+    readline(stdout_read)
+    readuntil(stdout_read, "\e[0m\n")
+    readuntil(stdout_read, "julia> ", keep=true)
+    write(stdin_write, "ShowBT42776()\n")
+    readline(stdout_read)
+    @test readline(stdout_read) == "\e[0mdisplay" skip = Sys.iswindows() && Sys.WORD_SIZE == 32
+    readuntil(stdout_read, "julia> ", keep=true)
+    write(stdin_write, "throw(ShowBT42776())\n")
+    readline(stdout_read)
+    @test readline(stdout_read) == "\e[0mERROR: display_error" skip = Sys.iswindows() && Sys.WORD_SIZE == 32
+    readuntil(stdout_read, "julia> ", keep=true)
     write(stdin_write, '\x04')
     Base.wait(repltask)
 end

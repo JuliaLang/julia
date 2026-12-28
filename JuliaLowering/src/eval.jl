@@ -854,9 +854,12 @@ function to_compatible_exception(@nospecialize(exc))
     end
 end
 
-__script_entry_eval_thunk(mod::Module, code::Core.CodeInfo) =
+# User code runs below these. See base/client.jl for the names, and why they are `@noinline`.
+@noinline __script_entry_eval_thunk(mod::Module, code::Core.CodeInfo) =
     @ccall jl_eval_thunk(mod::Any, code::Any, #=fast=#1::Cint)::Any
-__script_entry_end_module(mod::Module) =
+@noinline __script_entry_eval_lowered(mod::Module, @nospecialize(ex)) =
+    @ccall jl_toplevel_eval(mod::Any, ex::Any)::Any
+@noinline __script_entry_end_module(mod::Module) =
     @ccall jl_end_new_module(mod::Module)::Cvoid
 
 function _eval(mod::Module, iter::LoweringIterator,
