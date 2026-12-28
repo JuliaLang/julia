@@ -714,9 +714,10 @@ The `:nothrow` setting asserts that this method does not throw an exception
 !!! note
     If the execution of a method may raise `MethodError`s and similar exceptions, then
     the method is not considered as `:nothrow`.
-    However, note that environment-dependent errors like `StackOverflowError` or `InterruptException`
-    are not modeled by this effect and thus a method that may result in `StackOverflowError`
-    does not necessarily need to be `!:nothrow` (although it should usually be `!:terminates` too).
+    However, note that environment-dependent errors like `StackOverflowError`, `InterruptException`
+    or `ReadOnlyMemoryError` are not modeled by this effect and thus a method that may result in
+    `StackOverflowError` does not necessarily need to be `!:nothrow` (although it should usually be
+    `!:terminates` too).
 
 ---
 ## `:terminates_globally`

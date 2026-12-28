@@ -457,3 +457,49 @@ end
         finalize(stream)
     end
 end
+
+# Stores to read-only memory that are caught in the function that does the store
+function catch_readonly_setindex!(a)
+    try
+        a[1] = 1
+    catch e
+        return (typeof(e), e isa ReadOnlyMemoryError)
+    end
+end
+function catch_readonly_store!(p, domain_error)
+    x = 1
+    try
+        domain_error && throw(DomainError(x))
+        x = "a"
+        unsafe_store!(p, 1)
+    catch e
+        return (typeof(e), x)
+    end
+end
+function finally_readonly_store!(p, r)
+    try
+        unsafe_store!(p, 1)
+    finally
+        r[] = true
+    end
+end
+# (see stdlib/Mmap/test/runtests.jl for the platforms)
+if !(Sys.ARCH === :powerpc64le || Sys.ARCH === :ppc64le) && !(Sys.isfreebsd() && Sys.ARCH === :aarch64)
+    @testset "ReadOnlyMemoryError in a `try`" begin
+        mktemp() do path, io
+            write(io, zeros(Int, 1))
+            close(io)
+            a = open(io -> Mmap.mmap(io, Vector{Int}, 1), path, "r")
+            GC.@preserve a begin
+                p = pointer(a)
+                @test catch_readonly_setindex!(a) == (ReadOnlyMemoryError, true)
+                @test catch_readonly_store!(p, true) == (DomainError, 1)
+                @test catch_readonly_store!(p, false) == (ReadOnlyMemoryError, "a")
+                r = Ref(false)
+                @test_throws ReadOnlyMemoryError finally_readonly_store!(p, r)
+                @test r[]
+            end
+            finalize(a.ref.mem) # unmap the file, so that it can be removed on Windows
+        end
+    end
+end
