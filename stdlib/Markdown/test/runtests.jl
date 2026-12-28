@@ -366,6 +366,13 @@ end
         out
     end
     @test allunique(outs)
+
+    # invalid UTF-8 is laid out like valid text, and its bytes are not changed
+    for input in ("- a é", "1. é\n   - é", "> a é", "    é", "```\né\n```",
+                  "!!! note\n    a é", "[^1]: a é")
+        @test sprint(Markdown.term, Markdown.parse(replace(input, "é" => "\xe9"))) ==
+            replace(sprint(Markdown.term, Markdown.parse(input)), "é" => "\xe9")
+    end
 end
 
 @testset "Issue #38275" begin

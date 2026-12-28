@@ -230,6 +230,15 @@ show(io::IO, ::MIME"text/plain", s::AnnotatedString) =
 ncodeunits(c::AnnotatedChar) = ncodeunits(c.char)
 codepoint(c::AnnotatedChar) = codepoint(c.char)
 
+# The wrapped character can be malformed or overlong. The `AbstractChar` fallbacks
+# for these assume that it is not, or convert it with `codepoint`, which throws for
+# the former and drops the encoding of the latter.
+Char(c::AnnotatedChar) = Char(c.char)::Char
+ismalformed(c::AnnotatedChar) = ismalformed(c.char)::Bool
+isoverlong(c::AnnotatedChar) = isoverlong(c.char)::Bool
+isascii(c::AnnotatedChar) = isascii(c.char)::Bool
+show_invalid(io::IO, c::AnnotatedChar) = show_invalid(io, c.char)
+
 # Avoid the iteration fallback with comparison
 cmp(a::AnnotatedString, b::AbstractString) = cmp(a.string, b)
 cmp(a::AbstractString, b::AnnotatedString) = cmp(a, b.string)
