@@ -1540,6 +1540,16 @@ end
     @test @views mightalias(AA[1:1], AA[1:2])
 
     @test @views !mightalias(zeros(0)[:], zeros(0, 0)[:, :])
+
+    # A step that cannot be negated
+    D = collect(1:1000)
+    r = 1000:Int8(-128):1
+    @test last(r) == 104
+    for (u, alias) in ((1:1000, true), (101:108, true), (1:103, false), (105:200, false))
+        @test mightalias(view(D, u), view(D, r)) == alias
+        @test mightalias(view(D, r), view(D, u)) == alias
+    end
+    @test copyto!(view(D, 101:108), view(D, r)) == r
 end
 
 @testset "lexicographic comparison" begin

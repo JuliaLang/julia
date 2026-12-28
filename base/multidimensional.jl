@@ -1173,7 +1173,10 @@ _indicesmightoverlap(A::Tuple{}, B::Tuple) = error("malformed subarray")
 _indicesmightoverlap(A::Tuple, B::Tuple{}) = error("malformed subarray")
 # For ranges, it's relatively cheap to construct the intersection
 @inline function _indicesmightoverlap(A::Tuple{AbstractRange{<:Real}, Vararg{Any}}, B::Tuple{AbstractRange{<:Real}, Vararg{Any}})
-    !isempty(intersect(A[1], B[1])) ? _indicesmightoverlap(tail(A), tail(B)) : false
+    # Put a unit range second: if it is first, the result is ascending, and `intersect` throws
+    # for a step of `typemin`, which cannot be negated.
+    overlap = A[1] isa AbstractUnitRange ? intersect(B[1], A[1]) : intersect(A[1], B[1])
+    !isempty(overlap) ? _indicesmightoverlap(tail(A), tail(B)) : false
 end
 # But in the common AbstractUnitRange case, there's an even faster shortcut
 @inline function _indicesmightoverlap(A::Tuple{AbstractUnitRange{<:Real}, Vararg{Any}}, B::Tuple{AbstractUnitRange{<:Real}, Vararg{Any}})

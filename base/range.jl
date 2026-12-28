@@ -1288,6 +1288,12 @@ intersect(i::Integer, r::AbstractUnitRange{<:Integer}) = range(max(i, first(r)),
 intersect(r::AbstractUnitRange{<:Integer}, i::Integer) = intersect(i, r)
 
 function intersect(r::AbstractUnitRange{<:Integer}, s::StepRange{<:Integer})
+    if has_typemin_step(s)
+        i = intersect_typemin_step(s, r)
+        # Only a second element needs the negated step
+        length(i) > 1 && throw(OverflowError("cannot negate a range step of typemin"))
+        return StepRange(first(i), oneunit(step(i)), last(i))
+    end
     T = promote_type(eltype(r), eltype(s))
     if isempty(s)
         StepRange{T}(first(r), +step(s), first(r)-step(s))
@@ -1309,8 +1315,30 @@ function first_step_last_ascending(r::StepRange)
     end
 end
 
+# whether the step cannot be negated, because that overflows
+has_typemin_step(r::StepRange) = step(r) < zero(step(r)) && -step(r) < zero(step(r))
+
+# `intersect(r, s)` for a step of `typemin`, without negating the step
+function intersect_typemin_step(r::StepRange{E}, s::AbstractUnitRange{<:Integer}) where {E<:Integer}
+    T = promote_type(E, eltype(s))
+    lo = max(last(r), first(s))
+    hi = min(first(r), last(s))
+    if lo <= hi
+        lo, hi = convert(E, lo), convert(E, hi)
+        # The size of the step is a power of two, so the remainder of a difference
+        # consists of its low bits, which are right even if the difference overflows.
+        mask = ~step(r) % E
+        lo += (first(r) - lo) & mask
+        hi -= (hi - first(r)) & mask
+        lo <= hi && return StepRange{T}(hi, step(r), lo)
+    end
+    return StepRange{T}(oneunit(T), oneunit(step(r)), zero(T))
+end
+
 function intersect(r::StepRange{<:Integer}, s::AbstractUnitRange{<:Integer})
-    if step(r) < 0
+    if has_typemin_step(r)
+        intersect_typemin_step(r, s)
+    elseif step(r) < 0
         reverse(intersect(s, reverse(r)))
     else
         intersect(s, r)

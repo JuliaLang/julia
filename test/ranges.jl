@@ -594,6 +594,27 @@ end
         @test intersect(reverse(typemin(Int):2:typemax(Int)),typemin(Int):2:typemax(Int)) == reverse(typemin(Int):2:typemax(Int))
         @test intersect(typemin(Int):2:typemax(Int),reverse(typemin(Int):2:typemax(Int))) == typemin(Int):2:typemax(Int)
 
+        @testset "StepRange with a step of typemin($T)" for T in (Int8, Int16, Int32, Int64, Int128)
+            s = T(5):typemin(T):typemin(T)+T(5)
+            for r in (1:10, T(1):T(10), 0x01:0x0a, 5:5)
+                @test intersect(r, s) == intersect(s, r) == [5]
+            end
+            for r in (6:10, -10:4, T(1):T(4), UInt128(0):UInt128(4), 10:1)
+                @test isempty(intersect(r, s))
+                @test isempty(intersect(s, r))
+            end
+            @test isempty(intersect(1:10, T(5):typemin(T):T(6)))
+            @test isempty(intersect(T(5):typemin(T):T(6), 1:10))
+            # With two common elements, only the descending result can be represented
+            r = typemin(T):typemax(T)
+            @test intersect(s, r) === s
+            @test_throws OverflowError intersect(r, s)
+        end
+        # More than two elements, as the step has a smaller type than the elements
+        @test intersect(1000:Int8(-128):0, 500:800) === 744:Int8(-128):616
+        @test intersect(500:700, 1000:Int8(-128):0) == [616]
+        @test_throws OverflowError intersect(500:800, 1000:Int8(-128):0)
+
         @test intersect(UnitRange(1, 2), 3) === UnitRange(3, 2)
         @test intersect(UnitRange(1, 2), UnitRange(1, 5), UnitRange(3, 7), UnitRange(4, 6)) === UnitRange(4, 2)
 
