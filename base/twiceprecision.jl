@@ -534,7 +534,7 @@ function getindex(r::StepRangeLen{T,<:TwicePrecision,<:TwicePrecision}, s::Ordin
                 return StepRangeLen{T}(first(r), rstep, zero(L), oneunit(L))
             end
         else # len == 2
-            return StepRangeLen{T}(last(r), step(r), oneunit(L), oneunit(L))
+            return StepRangeLen{T}(last(r), rstep, oneunit(L), oneunit(L))
         end
     else
         soffset = round(L, (r.offset - first(s))/sstep + 1)
@@ -548,11 +548,47 @@ function getindex(r::StepRangeLen{T,<:TwicePrecision,<:TwicePrecision}, s::Ordin
         end
         soffset = max(oneunit(L), soffset)
         if ioffset == r.offset
-            return StepRangeLen{T}(r.ref, newstep, len, soffset)
+            ref = r.ref
         else
-            return StepRangeLen{T}(r.ref + _scale_step(rstep, ioffset-r.offset), newstep, len, soffset)
+            ref = r.ref + _scale_step(rstep, ioffset-r.offset)
         end
+        q = StepRangeLen{T}(ref, newstep, len, soffset)
+        # (Ranges of narrower types store `Float64`s, which don't overflow.)
+        if q isa StepRangeLen{Float64,TwicePrecision{Float64},TwicePrecision{Float64}} &&
+                !isfinite(abs(ref.hi) + len*abs(newstep.hi))
+            return _getindex_overflow(r, s, q, ioffset)
+        end
+        return q
     end
+end
+
+# The elements of a range can be farther apart than `floatmax`. If this makes `unsafe_getindex`
+# overflow for `q = r[s]`, although the elements of `r` are finite, return a range that works.
+# `ioffset` is the index in `r` of the reference element of `q`.
+@noinline function _getindex_overflow(r::StepRangeLen, s::OrdinalRange, q::StepRangeLen{Float64}, ioffset::Integer)
+    ref, step, len, offset = q.ref, q.step, length(q), q.offset
+    len > 0 || return q
+    n1, n2 = offset - oneunit(offset), len - offset
+    # `unsafe_getindex` adds up the high parts first. Check this for the first and last element.
+    isfinite(ref.hi - n1*step.hi) & isfinite(ref.hi + n2*step.hi) && return q
+    a, b = unsafe_getindex(r, first(s)), unsafe_getindex(r, last(s))
+    isfinite(a) & isfinite(b) || return q
+    if len == 2
+        # The step itself can overflow, so split it like `_linspace` does
+        return typeof(q)(TwicePrecision(a), TwicePrecision(-a, b), len, oneunit(offset))
+    end
+    isfinite(ref.hi) || (ref = _getindex_hiprec(r, ioffset))
+    if len > 2
+        # Limit step.hi so that neither (i-offset)*step.hi nor ref.hi+(i-offset)*step.hi
+        # overflows, and leave the rest to step.lo
+        m = prevfloat(floatmax())
+        step_max = m/max(n1, n2)
+        n = (ref.hi < 0) == (step.hi < 0) ? n2 : n1  # number of steps away from zero
+        n > 0 && (step_max = min(step_max, (m - abs(ref.hi))/n))
+        step_hi = truncbits(clamp(step.hi, -step_max, step_max), nbitslen(q))
+        step = TwicePrecision(step_hi, (step.hi - step_hi) + step.lo)
+    end
+    return typeof(q)(ref, step, len, offset)
 end
 
 *(x::Real, r::StepRangeLen{<:Real,<:TwicePrecision}) =
