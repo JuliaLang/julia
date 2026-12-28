@@ -285,6 +285,36 @@ end
     @test Dates.Millisecond(1) != Dates.Year(1)
 end
 
+@testset "comparisons of periods that do not fit in each other's type" begin
+    @test Dates.Day(110_000) > Dates.Nanosecond(1)
+    @test Dates.Day(-110_000) < Dates.Nanosecond(1)
+    @test Dates.Day(110_000) != Dates.Nanosecond(1)
+    @test !isequal(Dates.Nanosecond(1), Dates.Day(110_000))
+    @test Dates.DateTime(2025) - Dates.DateTime(1725) > Dates.Nanosecond(0)
+    @test max(Dates.Day(110_000), Dates.Nanosecond(1)) === Dates.Day(110_000)
+    @test sort(Dates.Period[Dates.Week(20_000), Dates.Nanosecond(1), Dates.Day(-110_000)]) ==
+        Dates.Period[Dates.Day(-110_000), Dates.Nanosecond(1), Dates.Week(20_000)]
+    @test !(Dates.Nanosecond(1) in [Dates.Day(110_000)])
+    @test Dates.CompoundPeriod(Dates.Week(20_000)) != Dates.Nanosecond(1)
+
+    # Pairs of about equal length, or as close to it as the types allow, against exact lengths
+    fixed = (Dates.Week => big(604_800_000_000_000), Dates.Day => big(86_400_000_000_000),
+             Dates.Hour => big(3_600_000_000_000), Dates.Minute => big(60_000_000_000),
+             Dates.Second => big(1_000_000_000), Dates.Millisecond => big(1_000_000),
+             Dates.Microsecond => big(1_000), Dates.Nanosecond => big(1))
+    other = (Dates.Year => big(12), Dates.Quarter => big(3), Dates.Month => big(1))
+    clamp64(n) = Int64(clamp(n, typemin(Int64), typemax(Int64)))
+    for units in (fixed, other), (P, p) in units, (Q, q) in units
+        for n in (typemin(Int64), -1, 0, 1, typemax(Int64)), dx in -1:1, dy in -1:1
+            x = clamp64(n * q ÷ p + dx)
+            y = clamp64(x * p ÷ q + dy)
+            @test (P(x) == Q(y)) == (x * p == y * q)
+            @test isless(P(x), Q(y)) == (x * p < y * q)
+            @test isless(Q(y), P(x)) == (y * q < x * p)
+        end
+    end
+end
+
 struct Beat <: Dates.Period
     value::Int64
 end
