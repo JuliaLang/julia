@@ -1327,15 +1327,21 @@ press_repl!(keys) = press_repl!((_...) -> nothing, keys)
 end
 
 @testset "history keys" begin
-    function press_history(keys)
+    # `newentries` is what another session adds to the history file while the line is entered
+    function press_history(keys; history=fakehistory, newentries="", lines=1)
         hist_path = tempname()
-        write(hist_path, fakehistory)
+        write(hist_path, history)
         repl, s = press_repl!(keys) do repl, s
             modes = repl.interface.modes
             hp = modes[1].hist
             hp.history = REPL.History.HistoryFile(hist_path)
             REPL.history_do_initialize(hp)
             REPL.history_reset_state(hp)
+            open(io -> write(io, newentries), hist_path, append=true)
+            for _ in 2:lines
+                LineEdit.prompt!(repl.t, repl.interface, s)
+                LineEdit.reset_state(s)
+            end
         end
         close(repl.interface.modes[1].hist.history)
         rm(hist_path)
@@ -1372,6 +1378,32 @@ end
         @test (keys => text) == (keys => expected)
         @test mode === modes[modeidx]
     end
+
+    # alt-> and ^R read new entries of other sessions, which go before the input in progress
+    newentries = "# time: 2014-06-30 21:44:29 EDT\n# mode: shell\n\tpwd\n"
+    cancelsearch = "\x12\x07"                    # ^R ^G
+    for history in (fakehistory, ""), (keys, expected, modeidx) in (
+            ("wip\e>", "wip", 1),
+            ("wip\e>\ep", "pwd", 2),
+            ("wip\e>\ep\en", "wip", 1),
+            ("wip$cancelsearch", "wip", 1),
+            ("wip$cancelsearch\ep", "pwd", 2),
+            ("wip$cancelsearch\ep\en", "wip", 1),
+            ("wip$cancelsearch\e>", "wip", 1),
+            ("wip$cancelsearch$(up)!", "wip!", 1), # no match, so the mode stays the same
+            ("\x12\r\e>", "pwd", 2),             # ^R selects the newest entry
+        )
+        text, mode, modes = press_history(keys; history, newentries)
+        @test (keys => text) == (keys => expected)
+        @test mode === modes[modeidx]
+    end
+    for keys in ("wip\ep\e>", "wip\ep\ep\e>")    # alt-> from an older entry
+        text, mode, modes = press_history(keys; newentries)
+        @test (keys => text) == (keys => "wip")
+        @test mode === modes[1]
+    end
+    # a submitted line goes after the new entries, so nothing follows it
+    @test press_history("wip\r$down"; newentries, lines=2)[1] == ""
 end
 
 # Editing a recalled entry never changes the history. The edit is kept while moving to other

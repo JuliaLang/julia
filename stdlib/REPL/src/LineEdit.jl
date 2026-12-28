@@ -1925,6 +1925,7 @@ history_first(::EmptyHistoryProvider) = ("", false)
 history_last(::EmptyHistoryProvider) = ("", false)
 add_history(::EmptyHistoryProvider, s) = nothing
 add_history(s::PromptState) = add_history(mode(s).hist, s)
+history_update(::HistoryProvider) = nothing
 history_next_prefix(s, hist, prefix) = false
 history_prev_prefix(s, hist, prefix) = false
 
@@ -3130,6 +3131,7 @@ function history_search(mistate::MIState)
     if mistate.terminal_properties.da1 === nothing
         write(term, "\e[c")
     end
+    history_update(mimode.hist)
     result = histsearch(mimode.hist.history, term, prefix, mistate.terminal_properties)
     mimode = if isnothing(result.mode)
         mistate.current_mode
