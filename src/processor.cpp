@@ -617,7 +617,9 @@ static uint32_t match_sysimg_target(void *ctx, const void *id, jl_value_t **reje
     // Clamp JIT vector features to match the sysimage target's vector width.
     // On x86, AVX/AVX-512 change how VecElement tuples are passed in registers
     // (FixedVectorType maps to xmm/ymm/zmm), so the JIT must not use wider
-    // vectors than the sysimage clone it calls into.
+    // vectors than the sysimage clone it calls into. (Specialized signatures
+    // avoid this by passing vectors wider than xmm registers by reference, see
+    // `deserves_byref` in codegen.cpp.)
     // TODO: aarch64 SVE uses scalable vectors which Julia doesn't generate
     // (only FixedVectorType/NEON), so SVE clamping is not needed for ABI
     // correctness. RISC-V V is similar. Revisit if Julia adds scalable vector

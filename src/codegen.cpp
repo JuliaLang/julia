@@ -1894,10 +1894,24 @@ static bool deserves_unionbox(jl_value_t* t) JL_CANSAFEPOINT
 {
     return !deserves_stack(t);
 }
-static bool deserves_sret(jl_value_t *dt, Type *T)
+// Whether specialized signatures pass a value of the unboxed type `T` by reference.
+// This is the case for aggregates, and for vectors that LLVM would pass in different
+// registers depending on the CPU features. Functions from images and from the JIT call
+// each other, but may be compiled for different features. On x86, the features make no
+// difference for vectors of up to 16 bytes, but wider ones are passed in xmm, ymm or
+// zmm registers depending on whether AVX and AVX-512 are enabled.
+static bool deserves_byref(const jl_codegen_output_t &out, Type *T)
+{
+    if (T->isVectorTy())
+        return out.TargetTriple.isX86() && out.DL.getTypeStoreSize(T).getFixedValue() > 16;
+    return T->isAggregateType();
+}
+static bool deserves_sret(const jl_codegen_output_t &out, jl_value_t *dt, Type *T)
 {
     assert(jl_is_datatype(dt));
-    return (size_t)jl_datatype_size(dt) > sizeof(void*) && !T->isFloatingPointTy() && !T->isVectorTy();
+    if (T->isVectorTy())
+        return deserves_byref(out, T);
+    return (size_t)jl_datatype_size(dt) > sizeof(void*) && !T->isFloatingPointTy();
 }
 static void union_alloca_type(jl_uniontype_t *ut,
         bool &allunbox, size_t &nbytes, size_t &align, size_t &min_align, size_t &inline_roots) JL_CANSAFEPOINT;
@@ -6548,7 +6562,7 @@ static jl_cgval_t emit_call_specfun_other(jl_codectx_t &ctx, bool is_opaque_clos
             if (isboxed) {
                 argvals[idx] = boxed(ctx, arg);
             }
-            else if (et->isAggregateType()) {
+            else if (deserves_byref(ctx.emission_context, et)) {
                 auto tracked = CountTrackedPointers(et);
                 if (tracked.count && !tracked.all) {
                     auto [val, roots, result_tbaa] = split_value(ctx, arg, Align(julia_alignment(jt)), copy_required(arg));
@@ -8718,7 +8732,7 @@ static void emit_specsig_to_specsig(
         else {
             Value *arg_v = &*AI;
             ++AI;
-            if (!isboxed && et->isAggregateType()) {
+            if (!isboxed && deserves_byref(out, et)) {
                 auto tracked = CountTrackedPointers(et);
                 jl_gc_roots_t roots;
                 if (tracked.count && !tracked.all) {
@@ -9732,7 +9746,7 @@ jl_returninfo_t get_specsig_function(jl_codegen_output_t &out, Module *M, Value 
         bool retboxed;
         rt = _julia_type_to_llvm(&out, M->getContext(), jlrettype, &retboxed, /*noboxing*/false);
         assert(!retboxed);
-        if (rt != getVoidTy(M->getContext()) && deserves_sret(jlrettype, rt)) {
+        if (rt != getVoidTy(M->getContext()) && deserves_sret(out, jlrettype, rt)) {
             auto tracked = CountTrackedPointers(rt, true);
             assert(!tracked.derived);
             tracked_count = tracked.count;
@@ -9826,7 +9840,7 @@ jl_returninfo_t get_specsig_function(jl_codegen_output_t &out, Module *M, Value 
         }
         AttrBuilder param(M->getContext());
         Type *ty = et;
-        if (et == nullptr || et->isAggregateType()) { // aggregate types are passed by pointer
+        if (et == nullptr || deserves_byref(out, et)) {
             addNoCaptureAttr(param);
             param.addAttribute(Attribute::ReadOnly);
             ty = PointerType::get(M->getContext(), AddressSpace::Derived);
@@ -9852,7 +9866,7 @@ jl_returninfo_t get_specsig_function(jl_codegen_output_t &out, Module *M, Value 
             const char *arg_typename = jl_is_datatype(jt) ? jl_symbol_name(((jl_datatype_t*)jt)->name->name) : "<unknown type>";
             argnames.push_back((genname + StringRef("::") + arg_typename).str());
         }
-        if (et && et->isAggregateType()) {
+        if (et && deserves_byref(out, et)) {
             auto tracked = CountTrackedPointers(et);
             if (tracked.count && !tracked.all) {
                 attrs.push_back(AttributeSet::get(M->getContext(), param));
@@ -10770,7 +10784,7 @@ static jl_llvm_functions_t
         ++AI;
         AttrBuilder param(ctx.builder.getContext(), f->getAttributes().getParamAttrs(Arg->getArgNo()));
         jl_cgval_t theArg;
-        if (!isboxed && llvmArgType->isAggregateType()) {
+        if (!isboxed && deserves_byref(ctx.emission_context, llvmArgType)) {
             maybe_mark_argument_dereferenceable(param, argType);
             jl_gc_roots_t roots;
             auto tracked = CountTrackedPointers(llvmArgType);
