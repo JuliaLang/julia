@@ -72,6 +72,7 @@ tests = [
         "a, b = c, d" =>  "(= (tuple a b) (tuple c d))"
         "x, = xs"     =>  "(= (tuple x) xs)"
         "[a ~b]"      =>  "(hcat a (call-pre ~ b))"
+        "[a .~b]"     =>  "(vect (dotcall-i a ~ b))"
         "a ~ b"       =>  "(call-i a ~ b)"
         "a .~ b"      =>  "(dotcall-i a ~ b)"
         "[a ~ b c]"   =>  "(hcat (call-i a ~ b) c)"
@@ -203,6 +204,16 @@ tests = [
         "[x +₁y]"    =>  "(vect (call-i x +₁ y))"
         "[x+y+z]"    =>  "(vect (call-i x + y z))"
         "[x+y + z]"  =>  "(vect (call-i x + y z))"
+        # Dotted operators are infix calls, whatever the whitespace
+        "[x .+y]"    =>  "(vect (dotcall-i x + y))"
+        "[x .-y z]"  =>  "(hcat (dotcall-i x - y) z)"
+        "[x; 1 .+f(y)]" =>  "(vcat x (dotcall-i 1 + (call f y)))"
+        "[x .+[y z] for i in j]" =>  "(comprehension (generator (dotcall-i x + (hcat y z)) (iteration (in i j))))"
+        "x[i .-1]"   =>  "(ref x (dotcall-i i - 1))"
+        "@m x .+y"   =>  "(macrocall (macro_name m) (dotcall-i x + y))"
+        # but prefix calls at the start of an element
+        "[x (.+y)]"  =>  "(hcat x (parens (dotcall-pre + y)))"
+        "[x\n.+y]"   =>  "(vcat x (dotcall-pre + y))"
         # Dotted and normal operators
         "a +₁ b +₁ c" =>  "(call-i (call-i a +₁ b) +₁ c)"
         "a .+ b .+ c" =>  "(dotcall-i (dotcall-i a + b) + c)"

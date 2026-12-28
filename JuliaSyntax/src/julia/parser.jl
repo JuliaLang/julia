@@ -359,9 +359,8 @@ function is_unary_op(t, isdot)
 end
 
 # Operators that are both unary and binary
-function is_both_unary_and_binary(t, isdot)
-    k = kind(t)
-    k in KSet"+ +% - -% ⋆ ± ∓" || (k in KSet"$ & ~" && !isdot)
+function is_both_unary_and_binary(t)
+    kind(t) in KSet"+ +% - -% ⋆ ± ∓ $ & ~"
 end
 
 function is_string_macro_suffix(k)
@@ -653,9 +652,12 @@ function parse_assignment_with_initial_ex(ps::ParseState, mark, down::T) where {
     end
 
     if k == K"~"
-        if ps.space_sensitive && preceding_whitespace(t) && !preceding_whitespace(peek_token(ps, 2))
+        if ps.space_sensitive && !isdot && preceding_whitespace(t) &&
+                !preceding_whitespace(peek_token(ps, 2))
             # Unary ~ in space sensitive context is not assignment precedence
-            # [a ~b]  ==>  (hcat a (call-pre ~ b))
+            # [a ~b]   ==>  (hcat a (call-pre ~ b))
+            # but the dotted operator is always infix here
+            # [a .~b]  ==>  (vect (dotcall-i a ~ b))
             return
         end
         # ~ is currently the only assignment-precedence operator which is parsed as a call.
@@ -1077,8 +1079,8 @@ function parse_with_chains(ps::ParseState, down, is_op, chain_ops)
     mark = position(ps)
     down(ps)
     while ((isdot, isassign, t) = peek_dotted_op_token(ps); is_op(t) && !isassign)
-        if ps.space_sensitive && preceding_whitespace(t) &&
-                is_both_unary_and_binary(t, isdot) &&
+        if ps.space_sensitive && !isdot && preceding_whitespace(t) &&
+                is_both_unary_and_binary(t) &&
                 !preceding_whitespace(peek_token(ps, 2))
             # The following is two elements of a hcat
             # [x +y]     ==>  (hcat x (call-pre + y))
@@ -1087,6 +1089,8 @@ function parse_with_chains(ps::ParseState, down, is_op, chain_ops)
             # [x +₁y]    ==>  (vect (call-i x +₁ y))
             # [x+y+z]    ==>  (vect (call-i x + y z))
             # [x+y + z]  ==>  (vect (call-i x + y z))
+            # Dotted operators are always infix here
+            # [x .+y]    ==>  (vect (dotcall-i x + y))
             break
         end
         bump_dotted(ps, isdot, t, remap_kind=K"Identifier")
@@ -1112,7 +1116,7 @@ function parse_chain(ps::ParseState, down, op_kind)
             break
         end
         if ps.space_sensitive && preceding_whitespace(t) &&
-            is_both_unary_and_binary(t, false) &&
+            is_both_unary_and_binary(t) &&
             !preceding_whitespace(peek_token(ps, 2))
             # [x +y]  ==>  (hcat x (call-pre + y))
             break
