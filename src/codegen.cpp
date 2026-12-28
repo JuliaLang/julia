@@ -8292,8 +8292,15 @@ static jl_cgval_t emit_expr(jl_codectx_t &ctx, jl_value_t *expr, ssize_t ssaidx_
 
         for (int i = 0, ie = nargs; i < ie; ++i) {
             Metadata *MD = to_md_tree(args[i], ctx.builder.getContext());
-            if (MD)
-                MDs.push_back(MD);
+            if (!MD)
+                continue;
+            // This allows LowerSIMDLoop to set fast-math flags on the reductions of the loop, so
+            // ignore it in IEEE mode, as math_builder does for `@fastmath`. The pass can't check
+            // the option itself: the object cache is keyed on the IR from before optimization.
+            if (jl_options.fast_math == JL_OPTIONS_FAST_MATH_OFF && isa<MDString>(MD) &&
+                cast<MDString>(MD)->getString() == "julia.simdloop")
+                continue;
+            MDs.push_back(MD);
         }
 
         ctx.LoopID = MDNode::getDistinct(ctx.builder.getContext(), MDs);
