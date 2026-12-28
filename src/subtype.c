@@ -5461,6 +5461,9 @@ static int has_typevar_via_flatten_env(jl_value_t *x, jl_tvar_t *t, jl_ivarbindi
         return (v->T && has_typevar_via_flatten_env(v->T, t, allvars, checked)) ||
             (v->N && has_typevar_via_flatten_env(v->N, t, allvars, checked));
     }
+    else if (jl_is_some_Type(x)) {
+        return has_typevar_via_flatten_env(jl_some_Type_T(x), t, allvars, checked);
+    }
     else if (jl_is_datatype(x)) {
         for (size_t i = 0; i < jl_nparams(x); i++) {
             if (has_typevar_via_flatten_env(jl_tparam(x, i), t, allvars, checked))
@@ -5539,6 +5542,33 @@ static int bounds_pin_var(jl_value_t *lb, jl_value_t *ub) JL_CANSAFEPOINT
         jl_is_type(lb) && jl_is_type(ub) &&
         !jl_has_free_typevars(lb) && !jl_has_free_typevars(ub) &&
         jl_types_equal(lb, ub);
+}
+
+// Is `ib` an inner variable that would depend on itself if `bound` became one of its bounds?
+// A variable of the environment may do so until it is finished, but inner variables only get
+// sorted and wrapped around the result, which is impossible if they depend on each other.
+static int is_circular_innervar(jl_ivarbinding_t *ib, jl_value_t *bound, jl_ivarbinding_t *allvars, int8_t *checked, int vcount) JL_NOTSAFEPOINT
+{
+    if (ib->root->var == *ib->var)
+        return 0;
+    memset(checked, 0, vcount);
+    return has_typevar_via_flatten_env(bound, *ib->var, allvars, checked);
+}
+
+// `t where v`, but without the bounds of `v` that refer to `other`
+static jl_value_t *wrap_without_bounds_on(jl_value_t *t, jl_tvar_t *v, jl_tvar_t *other) JL_CANSAFEPOINT
+{
+    int inlb = jl_has_typevar(v->lb, other), inub = jl_has_typevar(v->ub, other);
+    if (!inlb && !inub)
+        return jl_new_unionall(v, t);
+    jl_tvar_t *newv = NULL;
+    JL_GC_PUSH2(&t, &newv);
+    newv = jl_new_typevar(v->name, inlb ? jl_bottom_type : v->lb,
+                          inub ? (jl_value_t*)jl_any_type : v->ub);
+    t = jl_substitute_var(t, v, (jl_value_t*)newv);
+    t = jl_new_unionall(newv, t);
+    JL_GC_POP();
+    return t;
 }
 
 // Caller might not have rooted `res`
@@ -5672,7 +5702,12 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
                 JL_GC_POP();
                 return jl_bottom_type;
             }
-            if (varval) {
+            if ((varval || ilb == (jl_value_t*)vb->var) &&
+                is_circular_innervar(btemp, vb->lb, allvars, checked, vcount)) {
+                ilb = jl_bottom_type;
+                set_ivar_slot(btemp, btemp->lb, ilb);
+            }
+            else if (varval) {
                 substitute = 1;
             }
             else if (ilb == (jl_value_t*)vb->var) {
@@ -5692,7 +5727,13 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
                     return jl_bottom_type;
                 }
             }
-            if (varval) {
+            if ((varval || iub == (jl_value_t*)vb->var) &&
+                is_circular_innervar(btemp, vb->ub, allvars, checked, vcount)) {
+                // widen `ivar <: Ref{T}` to `ivar <: (Ref{T} where T)`
+                iub = jl_type_unionall(vb->var, iub);
+                set_ivar_slot(btemp, btemp->ub, iub);
+            }
+            else if (varval) {
                 substitute = 1;
             }
             else if (iub == (jl_value_t*)vb->var) {
@@ -5717,12 +5758,25 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
         }
         if (innerflag) {
             memset(checked, 0, vcount);
-            if (btemp->root == vb || bdepth0 != vb->depth0 ||
-                has_typevar_via_flatten_env(vb->lb, ivar, allvars, checked) ||
-                has_typevar_via_flatten_env(vb->ub, ivar, allvars, checked)) {
+            if (bdepth0 != vb->depth0) {
                 if (innerflag & 1)
                     set_ivar_slot(btemp, btemp->lb, jl_new_unionall(vb->var, ilb));
                 if (innerflag & 2)
+                    set_ivar_slot(btemp, btemp->ub, jl_new_unionall(vb->var, iub));
+            }
+            else if (btemp->root == vb ||
+                     has_typevar_via_flatten_env(vb->lb, ivar, allvars, checked) ||
+                     has_typevar_via_flatten_env(vb->ub, ivar, allvars, checked)) {
+                // The two variables depend on each other. The upper bound can be widened to
+                // `Ref{T} where T`, but `ivar >: Ref{T}` for some `T` does not imply
+                // `ivar >: (Ref{T} where T)`, so the lower bound has to be dropped.
+                // If it was equal to the upper bound, that one must not refer to `ivar`
+                // through the bounds of `T` either, or intersection may not terminate.
+                if (innerflag & 1)
+                    set_ivar_slot(btemp, btemp->lb, jl_bottom_type);
+                if (innerflag == 3)
+                    set_ivar_slot(btemp, btemp->ub, wrap_without_bounds_on(iub, vb->var, ivar));
+                else if (innerflag & 2)
                     set_ivar_slot(btemp, btemp->ub, jl_new_unionall(vb->var, iub));
             }
             else {

@@ -904,7 +904,7 @@ function test_intersection()
             X = Tuple{Ptr{Bptr}, Ptr{Ptr{Bptr}}}
 
             @test X <: A1 && X <: A2
-            @test_broken X <: I
+            @test X <: I
         end
     end
 
@@ -3038,6 +3038,30 @@ let S = Tuple{Val{<:T}, Union{Int,T}} where {T},
     T = Tuple{Union{Int,T}, Val{<:T}} where {T}
     @testintersect(S, T, !Union{})
     @test !Base.has_free_typevars(typeintersect(S, T))
+end
+
+# circular bounds between inner variables: these did not terminate, lost types,
+# or gave a type with free variables
+for (S, T, A) in Any[
+        (Tuple{Type{<:T}, T, T} where {T},
+         Tuple{R, Vector{R}, Vector{T}} where {T, R<:Union{Nothing,T}},
+         Tuple{Type{Vector{Any}}, Vector{Any}, Vector{Any}}),
+        (Tuple{T, Q, Vector{Union{Nothing,Q}}, Any} where {T, R<:T, Q<:Union{Nothing,R}},
+         Tuple{Tuple{R,Any}, R, Vararg{Vector{T}}} where {T, R<:T},
+         Tuple{Tuple{Nothing,Any}, Nothing, Vector{Nothing}, Vector{Nothing}}),
+        (Tuple{Union{Nothing,R}, R, Union{Nothing,Vector{T}}} where {T, R<:Union{Vector{T},T}},
+         Tuple{Vector{Vector{S}} where S<:T, T, T} where {T},
+         Tuple{Vector{Vector{Union{}}}, Vector{Vector{Union{}}}, Vector{Vector{Union{}}}}),
+        (Tuple{T, Vector{T}} where {T},
+         Tuple{Type{R}, Vector{T}} where {T, R<:T},
+         Tuple{Type{Int}, Vector{Any}}),
+        (Tuple{Vector{Vector{S}} where S<:T, Vector{T}} where {T},
+         Tuple{Vector{T}, Vector{Tuple{T}}} where {T},
+         Tuple{Vector{Vector{Union{}}}, Vector{Tuple{Vector{Union{}}}}})]
+    for I in (typeintersect(S, T), typeintersect(T, S))
+        @test !Base.has_free_typevars(I)
+        @test A <: I
+    end
 end
 
 #issue 55230
