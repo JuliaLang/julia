@@ -318,3 +318,29 @@ end
         """
     @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $script`) == "true true"
 end
+
+# Scripts and the REPL run in a scope that holds nothing but `CANCEL_TOKEN`. Reading another
+# scoped value there must not search the scope (which, among other things, boxed the default).
+@noinline read_scoped(sv) = sv[]
+@testset "scope with only CANCEL_TOKEN" begin
+    CT = Base.CANCEL_TOKEN
+    tok = Base.CancellationToken(Base.CancellationTokenSource())
+    sv = ScopedValue(10^6)
+    unset = ScopedValue{Int}()
+    lazy = LazyScopedValue{Int}(OncePerProcess(() -> 3))
+    # Replaces the scope of the test set, which holds more than the token
+    in_token_scope(f) = ScopedValues.@enter_scope Base.Scope(nothing, CT, tok) f()
+
+    @test in_token_scope(() -> (read_scoped(sv); @allocated read_scoped(sv))) == 0
+    @test in_token_scope(() -> (CT[], sv[], lazy[])) === (tok, 10^6, 3)
+    @test in_token_scope(() -> (ScopedValues.get(unset), isassigned(unset))) === (nothing, false)
+    @test_throws KeyError in_token_scope(() -> unset[])
+
+    # Other values set inside of it, before and after another token
+    @test in_token_scope(() -> @with sv=>2 (CT[], sv[])) === (tok, 2)
+    @test in_token_scope(() -> @with sv=>2 @with CT=>nothing (CT[], sv[])) === (nothing, 2)
+    @test in_token_scope(() -> @with CT=>nothing (CT[], sv[])) === (nothing, 10^6)
+    @test in_token_scope(() -> @with CT=>nothing @with unset=>4 (CT[], sv[], unset[])) === (nothing, 10^6, 4)
+    @test in_token_scope(() -> @with CT=>nothing sv=>5 (CT[], sv[])) === (nothing, 5)
+    @test in_token_scope(() -> @with sv=>6 CT=>nothing (CT[], sv[])) === (nothing, 6)
+end
