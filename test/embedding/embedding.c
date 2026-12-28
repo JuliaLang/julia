@@ -3,6 +3,7 @@
 #include <julia.h>
 #include <stdio.h>
 #include <math.h>
+#include <pthread.h>
 
 JULIA_DEFINE_FAST_TLS // only define this once, in an executable
 
@@ -20,6 +21,14 @@ __declspec(dllexport) __cdecl
 int pgcstack_agrees(void)
 {
     return jl_get_pgcstack_inline() == jl_get_pgcstack();
+}
+
+void *call_from_foreign_thread(void *arg)
+{
+    jl_adopt_thread();
+    jl_value_t *ret = jl_eval_string("GC.gc(); Threads.threadpool() === :foreign ? sqrt(2.0) : 0.0");
+    *(double*)arg = jl_exception_occurred() ? NAN : jl_unbox_float64(ret);
+    return NULL;
 }
 
 jl_value_t *checked_eval_string(const char* code)
@@ -184,6 +193,20 @@ int main()
         bar();
         checked_eval_string("bar() = println(\"calling new bar\")");
         bar();
+    }
+
+    {
+        // Calling Julia from a thread that it did not start
+
+        pthread_t thread;
+        double retDouble = NAN;
+        pthread_create(&thread, NULL, call_from_foreign_thread, &retDouble);
+        // the other thread collects garbage, which must not wait for this one
+        int8_t gc_state = jl_gc_safe_enter(jl_current_task->ptls);
+        pthread_join(thread, NULL);
+        jl_gc_safe_leave(jl_current_task->ptls, gc_state);
+        printf("sqrt(2.0) on a foreign thread: %e\n", retDouble);
+        fflush(stdout);
     }
 
     {

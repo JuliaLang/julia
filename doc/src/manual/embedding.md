@@ -627,33 +627,57 @@ In general, the Julia C API is not fully thread-safe. When embedding Julia in a 
 the following restrictions:
 
 * `jl_init()` may only be called once in the application life-time. The same applies to `jl_atexit_hook()`, and it may only be called after `jl_init()`.
-* `jl_...()` API functions may only be called from the thread in which `jl_init()` was called, *or from threads started by the Julia runtime*. Calling Julia API functions from user-started threads is not supported, and may lead to undefined behaviour and crashes.
+* `jl_...()` API functions may only be called from the thread in which `jl_init()` was called, from threads started by the Julia runtime, *or from threads that have called `jl_adopt_thread()`*. Calling them from other threads is not supported, and will most likely segfault.
 
-The second condition above implies that you can not safely call `jl_...()` functions from threads that were not started by Julia (the thread calling `jl_init()` being the exception). For example, the following is not supported and will most likely segfault:
+The second condition above implies that a thread that was not started by Julia has to call `jl_adopt_thread()` before any other `jl_...()` function (the thread calling `jl_init()` being the exception). It can do so once `jl_init()` has returned:
 
 ```c
-void *func(void*)
+#include <julia.h>
+#include <pthread.h>
+#include <stdio.h>
+JULIA_DEFINE_FAST_TLS
+
+void *func(void *arg)
 {
-    // Wrong, jl_eval_string() called from thread that was not started by Julia
-    jl_eval_string("println(Threads.threadid())");
+    // Make this thread known to Julia, before using the rest of the API
+    jl_adopt_thread();
+
+    jl_value_t *ret = jl_eval_string("sum(sqrt, 1:100)");
+    *(double*)arg = jl_unbox_float64(ret);
     return NULL;
 }
 
 int main()
 {
     pthread_t t;
+    double result;
 
     jl_init();
 
     // Start a new thread
-    pthread_create(&t, NULL, func, NULL);
-    pthread_join(t, NULL);
+    pthread_create(&t, NULL, func, &result);
 
+    // Wait for it, and let the garbage collector run in the meantime
+    int8_t gc_state = jl_gc_safe_enter(jl_current_task->ptls);
+    pthread_join(t, NULL);
+    jl_gc_safe_leave(jl_current_task->ptls, gc_state);
+
+    printf("%f\n", result);
     jl_atexit_hook(0);
 }
 ```
 
-Instead, performing all Julia calls from the same user-created thread will work:
+When using threads in this way, note that:
+
+* `jl_adopt_thread()` may only be called once per thread, and aborts the program if the thread is known to Julia already. Function pointers created with [`@cfunction`](@ref) and [`Base.@ccallable`](@ref) functions adopt the calling thread by themselves, so a thread that only calls those does not need `jl_adopt_thread()`. A thread that also uses other API functions has to call it before anything else.
+* Before Julia can collect garbage, all threads that it knows have to stop, including the one that called `jl_init()`. A thread does not stop while it runs C code, so put code that may block or run for a long time between `jl_gc_safe_enter()` and `jl_gc_safe_leave()`. The garbage collector then does not wait for the thread, which in turn must not access Julia objects or use other `jl_...()` functions between these two calls. Without them, the program above would deadlock if `func()` triggered a garbage collection while `main()` waits in `pthread_join()`.
+* I/O in Julia, such as `println` to a terminal or a pipe, relies on an event loop, which normally runs on the thread that called `jl_init()`. While that thread is blocked in C, I/O on other threads may not finish. For example, the program above could deadlock if `func()` called `println`. To avoid this, let that thread wait in Julia instead, for example for an [`AsyncCondition`](@ref Base.AsyncCondition) that the other thread notifies.
+* Adopted threads should exit before `jl_atexit_hook()` is called. The call may not return if one of them is still running C code, unless that code is between `jl_gc_safe_enter()` and `jl_gc_safe_leave()`. An adopted thread that uses Julia or exits after the call hangs.
+
+!!! compat "Julia 1.9"
+    Calling Julia from threads that it did not start requires at least Julia 1.9.
+
+Performing all Julia calls from the same user-created thread, including `jl_init()`, will work without `jl_adopt_thread()`:
 
 ```c
 void *func(void*)
