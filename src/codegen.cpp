@@ -11052,9 +11052,12 @@ static jl_llvm_functions_t
         std::function<void(jl_debuginfo_t *debuginfo, jl_value_t *func)> record_line_exists = [&](jl_debuginfo_t *debuginfo, jl_value_t *func) {
             if (!jl_is_symbol(debuginfo->def)) // this is a path
                 func = debuginfo->def; // this is inlined
-            for (size_t i = 0; i < jl_svec_len(debuginfo->edges); i++) {
-                jl_debuginfo_t *edge = (jl_debuginfo_t*)jl_svecref(debuginfo->edges, i);
-                record_line_exists(edge, NULL);
+            if (jl_is_debuginfo(debuginfo->linetable)) {
+                // from the optimizer: the edges are inlined functions
+                for (size_t i = 0; i < jl_svec_len(debuginfo->edges); i++) {
+                    jl_debuginfo_t *edge = (jl_debuginfo_t*)jl_svecref(debuginfo->edges, i);
+                    record_line_exists(edge, NULL);
+                }
             }
             while (jl_is_debuginfo(debuginfo->linetable))
                 debuginfo = (jl_debuginfo_t*)debuginfo->linetable;
@@ -11063,7 +11066,8 @@ static jl_llvm_functions_t
             if (file.empty())
                 file = "<missing>";
             bool is_user_code = frame_is_user_code(modu, file);
-            if (do_coverage(is_user_code, file)) {
+            bool file_covered = do_coverage(is_user_code, file);
+            if (file_covered) {
                 int32_t extraline = jl_cdi_external_firstline(debuginfo);
                 if (extraline != -1)
                     coverageAllocLine(ctx, file, extraline, is_user_code);
@@ -11071,15 +11075,28 @@ static jl_llvm_functions_t
                 int32_t defline = coverageDefLine(func, deffile);
                 if (defline > 0)
                     coverageAllocLine(ctx, deffile, defline, is_user_code);
-                for (size_t pc = 1; 1; pc++) {
-                    struct jl_codeloc_t lineidx = jl_uncompress1_codeloc(debuginfo, pc);
-                    if (lineidx.loc == -1)
-                        break;
-                    int32_t line = lineidx.loc;
-                    if (line > 0 && jl_is_string(debuginfo->linetable))
-                        line = jl_cdi_firstxy(debuginfo, pc).first;
-                    if (line > 0)
-                        coverageAllocLine(ctx, file, line, is_user_code);
+            }
+            for (size_t pc = 1; 1; pc++) {
+                struct jl_codeloc_t lineidx = jl_uncompress1_codeloc(debuginfo, pc);
+                if (lineidx.loc == -1)
+                    break;
+                int32_t line = lineidx.loc;
+                if (line > 0 && jl_is_string(debuginfo->linetable))
+                    line = jl_cdi_firstxy(debuginfo, pc).first;
+                if (line > 0 && file_covered)
+                    coverageAllocLine(ctx, file, line, is_user_code);
+                // From lowering: the edges have the lines of macro expansions, including those of the
+                // macro's arguments. Other functions and top-level code from the same expression can
+                // share them, so record only the lines of this statement.
+                jl_debuginfo_t *expansion = debuginfo;
+                while (lineidx.to > 0 && lineidx.pc > 0) {
+                    expansion = (jl_debuginfo_t*)jl_svecref(expansion->edges, lineidx.to - 1);
+                    line = jl_cdi_firstxy(expansion, lineidx.pc).first;
+                    lineidx = jl_uncompress1_codeloc(expansion, lineidx.pc);
+                    StringRef expfile = jl_cdi_file(expansion);
+                    bool exp_is_user_code = frame_is_user_code(jl_debuginfo_module1(expansion->def), expfile);
+                    if (line > 0 && do_coverage(exp_is_user_code, expfile))
+                        coverageAllocLine(ctx, expfile, line, exp_is_user_code);
                 }
             }
         };
