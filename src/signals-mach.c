@@ -195,14 +195,19 @@ static kern_return_t profiler_segv_handler(
 // Defined in arch/<arch>/macos_call_frame_unwind.S
 extern void jl_fake_signal_return(void);
 
-// Optimized version of `jl_call_in_state` that avoids saving most CPU registers.
-static void jl_noreturn_call_in_state(host_thread_state_t *state, void (*fptr)(void), uintptr_t arg0, uintptr_t arg1) JL_NOTSAFEPOINT
+static uintptr_t jl_get_sp_from_state(const host_thread_state_t *state) JL_NOTSAFEPOINT
 {
 #ifdef _CPU_X86_64_
-    uintptr_t sp = state->__rsp;
+    return state->__rsp;
 #elif defined(_CPU_AARCH64_)
-    uintptr_t sp = state->__sp;
+    return state->__sp;
 #endif
+}
+
+// Optimized version of `jl_call_in_state` that avoids saving most CPU registers.
+// `fptr` runs on the stack below `sp`.
+static void jl_noreturn_call_in_state(host_thread_state_t *state, uintptr_t sp, void (*fptr)(void), uintptr_t arg0, uintptr_t arg1) JL_NOTSAFEPOINT
+{
     sp = (sp - 256) & ~(uintptr_t)15; // redzone and re-alignment
     assert(sp % 16 == 0);
 #ifdef _CPU_X86_64_
@@ -243,7 +248,7 @@ static int jl_longjmp_in_state(host_thread_state_t *state, host_float_state_t *f
     if (!jl_simulate_longjmp(jmpbuf, (bt_context_t*)state, val)) {
         // for sanitizer builds, fallback to calling longjmp on the original stack
         // (this will fail for stack overflow, but that is hardly sanitizer-legal anyways)
-        jl_noreturn_call_in_state(state, (void (*)(void))longjmp, (uintptr_t)jmpbuf, val);
+        jl_noreturn_call_in_state(state, jl_get_sp_from_state(state), (void (*)(void))longjmp, (uintptr_t)jmpbuf, val);
         return 0;
     }
 #if defined(_CPU_AARCH64_)
@@ -326,6 +331,20 @@ static void jl_throw_in_state(jl_ptls_t ptls2, thread_port_t thread, host_thread
         jl_handler_t *eh = jl_set_sig_exception(ptls2, ct, exception);
         if (eh != NULL) {
             asan_unpoison_task_stack(ct, &eh->eh_ctx);
+            if (!is_addr_on_sigstack(ptls2, (void*)jl_get_sp_from_state(state))) {
+                // Don't unwind into the interrupted code from there, see `jl_throw_in_ctx`
+#ifdef _CPU_X86_64_
+                state->__rip = 0;
+#elif defined(_CPU_AARCH64_)
+                state->__pc = 0;
+#endif
+                // Start in the middle of the signal stack. XNU doesn't look at the stack pointer to see if a
+                // thread is on this stack, but at a flag that it sets when it delivers a signal there. So it
+                // would put the frame of a signal with `SA_ONSTACK` at the top, even while this function runs.
+                size_t ssize = ptls2->signal_stack_size ? ptls2->signal_stack_size : sig_stack_size;
+                jl_noreturn_call_in_state(state, (uintptr_t)ptls2->signal_stack + ssize / 2, jl_throw_in_ctx_cb, 0, 0);
+                return;
+            }
             jl_longjmp_in_thread(thread, state, eh->eh_ctx, 1);
         }
         else {
@@ -765,7 +784,7 @@ static void jl_send_reset_signal(int16_t tid, int reset_code) JL_NOTSAFEPOINT
                 // once the redirect is committed, so that any failure
                 // resumes the thread exactly as it was, with the
                 // (unconsumed) region republished.
-                jl_noreturn_call_in_state(&state, (void (*)(void))longjmp,
+                jl_noreturn_call_in_state(&state, jl_get_sp_from_state(&state), (void (*)(void))longjmp,
                                           (uintptr_t)reset_ctx->mctx, reset_code);
                 if (thread_set_state(thread, MACH_THREAD_STATE,
                                      (thread_state_t)&state,
@@ -827,7 +846,7 @@ void jl_send_abandon_signal(int16_t tid) JL_NOTSAFEPOINT
         // cannot redirect; leave the request pending for a retry/withdraw
     }
     else if (jl_abandon_try_commit(ptls2)) {
-        jl_noreturn_call_in_state(&state, (void (*)(void))&jl_abandon_task_cb, 0, 0);
+        jl_noreturn_call_in_state(&state, jl_get_sp_from_state(&state), (void (*)(void))&jl_abandon_task_cb, 0, 0);
         if (thread_set_state(thread, MACH_THREAD_STATE, (thread_state_t)&state, count) != KERN_SUCCESS) {
             // Roll the commit back: nothing observable was published yet
             // (the task state is written by the callback).
@@ -890,7 +909,7 @@ static void jl_exit_thread0(int signo, jl_bt_element_t *bt_data, size_t bt_size)
     kern_return_t ret = thread_abort(thread);
     HANDLE_MACH_ERROR("thread_abort", ret);
 
-    jl_noreturn_call_in_state(&state, (void (*)(void))&jl_exit_thread0_cb, signo, 0);
+    jl_noreturn_call_in_state(&state, jl_get_sp_from_state(&state), (void (*)(void))&jl_exit_thread0_cb, signo, 0);
     unsigned int count = MACH_THREAD_STATE_COUNT;
     ret = thread_set_state(thread, MACH_THREAD_STATE, (thread_state_t)&state, count);
     HANDLE_MACH_ERROR("thread_set_state", ret);

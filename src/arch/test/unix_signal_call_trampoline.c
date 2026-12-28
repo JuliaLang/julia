@@ -3,9 +3,10 @@
 // Tests jl_fake_signal_return (src/arch/<arch>/unix_signal_call_trampoline.S), used
 // the way jl_call_in_ctx (src/signals-unix.c) uses it: a signal handler saves
 // the interrupted pc and sp and resumes the thread in the trampoline, which
-// must call the function on the interrupted stack (below the interrupted
-// stack pointer), with the stack aligned as at a call, and with unwind info
-// and frame records that lead back into the interrupted code.
+// must call the function on the stack that the handler chose (here the
+// interrupted one, below the interrupted stack pointer), with the stack
+// aligned as at a call, and with unwind info and frame records that lead back
+// into the interrupted code.
 
 #define _GNU_SOURCE
 #include <setjmp.h>

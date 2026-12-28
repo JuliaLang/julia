@@ -86,6 +86,19 @@ function test()
     end
 end
 
+# `task_scanner` fails if a collection that is due runs on the signal stack. Test this before the first
+# output: if that goes to a pipe, it creates a task, and `task_scanner` crashes on the guard pages of its stack.
+overflow() = 1 + Base.inferencebarrier(overflow)()
+catch_overflow() = try overflow() catch end
+function collecting()
+    catch_overflow() # compile it
+    GC.enable(false)
+    zeros(10^7)
+    GC.enable(true) # the next allocation collects
+    catch_overflow()
+end
+redirect_stderr(collecting, devnull) # without the warning about the stack overflow
+
 @time test()
 
 global corrupted_roots = 0
