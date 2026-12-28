@@ -691,4 +691,25 @@ end
     @test Date("-2013") == Date(-2013, 01, 01)
 end
 
+@testset "Issue #27311: parsing strings with another character type" begin
+    # The characters of an `AnnotatedString` are `AnnotatedChar`s
+    for (T, str, df) in (
+            (Date, "-2020-01-02", ISODateFormat),
+            (Date, "Thu, 2 JANUARY 2020", dateformat"e, d U y"),
+            (Date, "2020年1月2日", dateformat"y年m月d日"),
+            (DateTime, "2020-01-02T03:04:05.678", ISODateTimeFormat),
+            (DateTime, "20200102 0304PM", dateformat"yyyymmdd IIMMp"),
+            (Time, "03:04:05.678", ISOTimeFormat),
+            (Time, "03:04:05.123456789", dateformat"HH:MM:SS.n"),
+        )
+        @test parse(T, Base.AnnotatedString(str), df) === parse(T, str, df)
+        @test tryparse(T, Base.AnnotatedString(str), df) === parse(T, str, df)
+    end
+    for (T, str) in ((Date, "2020x01"), (DateTime, "2020-01-02 03"), (Time, "03:04x"))
+        @test_throws ArgumentError parse(T, Base.AnnotatedString(str))
+        @test tryparse(T, Base.AnnotatedString(str)) === nothing
+    end
+    @test Date(Base.AnnotatedString("2020-01-02", [(1:4, :face, :bold)])) === Date(2020, 1, 2)
+end
+
 end
