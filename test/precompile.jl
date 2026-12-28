@@ -6983,6 +6983,7 @@ precompile_test_harness("pkgimage type cache dedup with unset supertype") do dir
               abstract type A{T} end
               struct S{T} <: A{Vector{T}} end
               const V{T} = S{Vector{T}}
+              struct Bounded{T,U<:S{T}} end
               const P0 = S{Tuple{Int}}
               const P1 = S{Tuple{Char}}
           end
@@ -7000,6 +7001,10 @@ precompile_test_harness("pkgimage type cache dedup with unset supertype") do dir
     @eval using UnsetSuperDep
     T = invokelatest(() -> UnsetSuperDep.P0)
     @test !isdefined(T, :super)
+    # inference looks at the supertype of the bound, which is unset, too
+    B = invokelatest(() -> UnsetSuperDep.Bounded)
+    @test !isdefined(Base.unwrap_unionall(B).parameters[2].ub, :super)
+    @test invokelatest(() -> Base.infer_return_type((T, U) -> UnsetSuperDep.Bounded{T,U}, (Type, Type))) <: Type
     # a raw read of the unset slot is not folded to a throw
     @test invokelatest(() -> Base.infer_return_type(() -> getfield(UnsetSuperDep.P0, :super))) !== Union{}
     # nor is it moved out of a loop, in front of the call that fills the slot

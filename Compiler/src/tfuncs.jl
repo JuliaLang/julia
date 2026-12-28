@@ -2025,8 +2025,205 @@ function tuple_apply_type_nothrow(argtypes::Vector{Any})
     return nonconcrete
 end
 
-function apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospecialize(rt))
-    rt === Type && return false
+# Besides checking a parameter against the bounds of the type variable that it replaces,
+# `apply_type` checks it wherever the variable occurs in the body of the `UnionAll` type, e.g.
+# the length of a `Vararg` must be a non-negative `Int`. These are the classes of parameters
+# that it accepts there, as a bitmask (see `accepted_tparams`). A type variable is accepted
+# unless the bitmask is `0x00`.
+const TPARAM_BOTTOM     = 0x01 # `Union{}`
+const TPARAM_TYPE       = 0x02 # types other than `Union{}`
+const TPARAM_LENGTH     = 0x04 # non-negative `Int`s
+const TPARAM_SYMBOL     = 0x08 # `Symbol`s
+const TPARAM_ADDRSPACE  = 0x10 # `Core.AddrSpace`s
+const TPARAM_NAMES      = 0x20 # tuples of distinct `Symbol`s
+const TPARAM_NONTYPE    = 0x40 # other valid parameters that are not types
+const TPARAM_ANY        = 0x7f
+# only tuple types with as many fields as the names of the `NamedTuple` whose field types they
+# are (see `namedtuple_fieldtypes_nothrow`)
+const TPARAM_FIELDTYPES = 0x80
+const TPARAM_UNUSED     = 0xff # the type variable does not occur
+
+# The classes of parameters for the type variable `v` that `apply_type` accepts where `v`
+# occurs in `t`, a part of the body of a `UnionAll` type. This is `0x00` if they are not
+# known, e.g. for an alias whose bounds are looser than those of the type that it names.
+# `seen` are the types that were already visited for `v`. `inner` collects the `UnionAll` types
+# in `t` whose variable must be checked as well.
+function accepted_tparams(@nospecialize(t), v::TypeVar, seen::IdSet{Any}, inner::Vector{UnionAll})
+    if isa(t, Union)
+        # members of a `Union`, and bounds of a type variable, must be types
+        return accepted_tparams_in(t.a, v, TPARAM_BOTTOM | TPARAM_TYPE, seen, inner) &
+               accepted_tparams_in(t.b, v, TPARAM_BOTTOM | TPARAM_TYPE, seen, inner)
+    elseif isa(t, UnionAll)
+        # New bounds can remove `t.var`: equal bounds replace it, the upper bound can replace it
+        # if it occurs once, and `Union{Int,S}` is `Int` for `S<:Union{}`. The result may not be
+        # valid. Assume that if the lower bound contains `v`. If the upper bound does, check
+        # where `t.var` occurs.
+        has_typevar(t.var.lb, v) && return 0x00
+        has_typevar(t.var.ub, v) && !contains_is(inner, t) && push!(inner, t)
+        return accepted_tparams_in(t.var.ub, v, TPARAM_BOTTOM | TPARAM_TYPE, seen, inner) &
+               accepted_tparams_in(t.body, v, 0x00, seen, inner)
+    elseif isTypeEq(t)
+        return accepted_tparams_in(type_parameter(t), v, TPARAM_ANY, seen, inner)
+    elseif !isa(t, DataType)
+        # e.g. `Core.TypeEgal{T}` takes no type variable
+        return 0x00
+    elseif t in seen
+        # The result for the first occurrence of `t` is part of the final result, too. `t` can
+        # also occur in its own supertype, e.g. `struct Tree{T} <: AbstractTree{Tree{T}} end`.
+        return TPARAM_UNUSED
+    end
+    push!(seen, t)
+    tn = t.name
+    accepted = TPARAM_UNUSED
+    if tn === Tuple.name
+        for p in t.parameters
+            # the fields of a tuple type must not be `Union{}`, unless they are an empty `Vararg`
+            direct = TPARAM_ANY & ~TPARAM_BOTTOM
+            if isvarargtype(p)
+                if isdefined(p, :N)
+                    # only a type variable that is the whole length (not e.g. in a `Union`)
+                    N = p.N
+                    # `Vararg{Union{}, N}` in a tuple type is only valid for `N == 0`
+                    N === v && isdefined(p, :T) && p.T === Bottom && return 0x00
+                    accepted &= (N !== v && has_typevar(N, v)) ? 0x00 :
+                        accepted_tparams_in(N, v, TPARAM_LENGTH, seen, inner)
+                else
+                    direct = TPARAM_ANY
+                end
+                isdefined(p, :T) || continue
+                p = p.T
+            end
+            k = accepted_tparams_in(p, v, direct, seen, inner)
+            # a `Union` of type variables is `Union{}` if all of them are
+            if direct & TPARAM_BOTTOM == 0x00 && isa(p, Union) &&
+               all(@nospecialize(x) -> isa(x, TypeVar), uniontypes(p))
+                k &= ~TPARAM_BOTTOM
+            end
+            accepted &= k
+        end
+        return accepted
+    elseif tn === _NAMEDTUPLE_NAME
+        # the names are checked only once the field types have no free type variables, so if
+        # those are a type variable, `apply_type_nothrow` checks the names together with them
+        # (otherwise the number of names must match them, which is not known here)
+        names, types = t.parameters[1], t.parameters[2]
+        if has_typevar(names, v)
+            # a type that contains `v` is not a tuple of names
+            names === v && isa(types, TypeVar) || return 0x00
+            accepted &= TPARAM_ANY
+        end
+        if has_typevar(types, v)
+            if types === v
+                accepted &= TPARAM_FIELDTYPES
+            elseif tparam_class(names) == TPARAM_NAMES && isa(types, DataType) &&
+                   types.name === Tuple.name && !isvatuple(types) &&
+                   length(types.parameters) == length(names)
+                accepted &= accepted_tparams(types, v, seen, inner)
+            else
+                return 0x00
+            end
+        end
+        return accepted
+    end
+    ismemory = tn === GenericMemory.body.body.body.name ||
+               tn === GenericMemoryRef.body.body.body.name
+    wparams = (unwrap_unionall(tn.wrapper)::DataType).parameters
+    for i = 1:length(t.parameters)
+        p = t.parameters[i]
+        has_typevar(p, v) || continue
+        if ismemory && i != 2
+            # the `kind` and the `addrspace` of a `GenericMemory`
+            accepted &= p === v ? (i == 1 ? TPARAM_SYMBOL : TPARAM_ADDRSPACE) : 0x00
+            continue
+        end
+        # the declared bounds of the type are checked as well, which are those of `v` itself
+        # when `t` is the type or a partial application of it
+        wv = wparams[i]::TypeVar
+        if !(wv.lb === Bottom && wv.ub === Any) && wv !== v
+            p === v || return 0x00
+            (has_free_typevars(wv.lb) || has_free_typevars(wv.ub)) && return 0x00
+            (has_free_typevars(v.lb) || has_free_typevars(v.ub)) && return 0x00
+            (wv.lb <: v.lb && v.ub <: wv.ub) || return 0x00
+        end
+        # and so are the other parameters against bounds that depend on this one
+        for j = 1:length(wparams)
+            wj = wparams[j]::TypeVar
+            if j != i && (has_typevar(wj.lb, wv) || has_typevar(wj.ub, wv))
+                t.parameters[j] === wj || return 0x00
+            end
+        end
+        accepted &= accepted_tparams_in(p, v, TPARAM_ANY, seen, inner)
+    end
+    # The supertype is instantiated with these parameters as well. `t.super` can be unset, e.g. in
+    # the bound of a type variable that was loaded from a package image.
+    return accepted & accepted_tparams_in(supertype(t), v, 0x00, seen, inner)
+end
+# the classes of parameters for `v` that are valid in `p`, a part of a type where the classes
+# `direct` are valid
+accepted_tparams_in(@nospecialize(p), v::TypeVar, direct::UInt8, seen::IdSet{Any},
+                    inner::Vector{UnionAll}) =
+    p === v ? direct : has_typevar(p, v) ? accepted_tparams(p, v, seen, inner) : TPARAM_UNUSED
+
+# the class of the parameter `x` (see `accepted_tparams`), or `0x00` if it is not valid
+function tparam_class(@nospecialize x)
+    x === Bottom && return TPARAM_BOTTOM
+    isa(x, Type) && return TPARAM_TYPE
+    isa(x, Int) && return x >= 0 ? TPARAM_LENGTH : TPARAM_NONTYPE
+    isa(x, Symbol) && return TPARAM_SYMBOL
+    isa(x, Core.AddrSpace) && return TPARAM_ADDRSPACE
+    valid_tparam(x) || return 0x00
+    if isa(x, Tuple)
+        for i = 1:nfields(x)
+            xi = getfield(x, i)
+            isa(xi, Symbol) || return TPARAM_NONTYPE
+            for j = 1:(i-1)
+                xi === getfield(x, j) && return TPARAM_NONTYPE
+            end
+        end
+        return TPARAM_NAMES
+    end
+    return TPARAM_NONTYPE
+end
+
+# the classes of the parameters of type `t` that are not types (see `accepted_tparams`)
+function tparam_nontype_classes(@nospecialize t)
+    classes = 0x00
+    hasintersect(t, Int) && (classes |= TPARAM_LENGTH | TPARAM_NONTYPE)
+    hasintersect(t, Symbol) && (classes |= TPARAM_SYMBOL)
+    hasintersect(t, Core.AddrSpace) && (classes |= TPARAM_ADDRSPACE)
+    hasintersect(t, Tuple) && (classes |= TPARAM_NAMES | TPARAM_NONTYPE)
+    t <: Union{Type, Int, Symbol, Core.AddrSpace, Tuple} || (classes |= TPARAM_NONTYPE)
+    return classes
+end
+
+# Whether the parameter `ai` is valid as the field types of a `NamedTuple` with `n` names, i.e.
+# it is a tuple `DataType` with `n` fields (or `Union{}` if `n > 0`). A `Type{T}` value may be
+# any type `== T`, e.g. a `Union` of tuple types, unless it is the result of `typeof`.
+function namedtuple_fieldtypes_nothrow(@nospecialize(ai), n::Int, istypeof::Bool)
+    if isa(ai, Const) || isTypeEgal(ai)
+        T = isa(ai, Const) ? ai.val : type_parameter(ai)
+        T === Bottom && return n > 0
+        return isa(T, DataType) && T.name === Tuple.name && !isvatuple(T) &&
+               length(T.parameters) == n
+    elseif isa(ai, Union)
+        return namedtuple_fieldtypes_nothrow(ai.a, n, istypeof) &&
+               namedtuple_fieldtypes_nothrow(ai.b, n, istypeof)
+    end
+    istypeof || return false
+    T = instanceof_tfunc(ai, false)[1]
+    return T !== Bottom && T <: NTuple{n, Any}
+end
+
+"""
+    apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, rt, istypeof=nothing)::Bool
+
+Whether `Core.apply_type` with `argtypes` (and the result `rt`) is known not to throw. If
+`istypeof(i)` is `true`, the `i`-th argument is known to be the result of `typeof`, i.e. a
+concrete `DataType`.
+"""
+function apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospecialize(rt),
+                            @nospecialize(istypeof=nothing))
+    (rt === Bottom || rt === Type) && return false
     length(argtypes) >= 1 || return false
     headtypetype = argtypes[1]
     if isa(headtypetype, Const)
@@ -2038,53 +2235,120 @@ function apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospe
     end
     # We know the apply_type is well formed. Otherwise our rt would have been
     # Bottom (or Type).
-    (headtype === Union) && return true
+    if headtype === Union
+        # `Union{T}` is `T` itself, which must still be a type or a type variable
+        return length(argtypes) != 2 || ⊑(𝕃, widenconst(argtypes[2]), Union{Type,TypeVar})
+    end
     headtype === TypeEq && return typeeq_apply_type_nothrow(𝕃, argtypes)
     headtype === Core.TypeEgal && return typeegal_apply_type_nothrow(𝕃, argtypes)
     # before looking at `rt`, which is also a `Const` if one arm of a union split throws
     headtype === Tuple && return tuple_apply_type_nothrow(argtypes)
-    isa(rt, Const) && return true
+    # If every parameter is known (or known up to `==`), `apply_type_tfunc` instantiated the
+    # type with them, so that `rt` would have been `Bottom` if that had thrown. (This is not exact
+    # for the length of a `Vararg`: it can be a `Union`, but not a tuple type that is `==` to it.)
+    allexact = true
+    for i = 2:length(argtypes)
+        ai = widenslotwrapper(argtypes[i])
+        if isa(ai, Const)
+            v = ai.val
+            allexact &= isa(v, Type) || isa(v, TypeVar) || valid_tparam(v)
+        else
+            allexact &= isa(ai, PartialTypeVar) || (isType(ai) && !has_free_typevars(ai))
+        end
+    end
+    # (a `Const` result of union splitting does not mean that every split succeeded)
+    isa(rt, Const) && allexact && return true
+    # TODO: implement optimization for isvarargtype(headtype) (which is valid but is not a UnionAll)
+    isa(headtype, UnionAll) || return false
+    allexact && return true
+    uw = unwrap_unionall(headtype)
     u = headtype
-    # TODO: implement optimization for isvarargtype(u) occurrences (which are valid but are not UnionAll)
     for i = 2:length(argtypes)
         isa(u, UnionAll) || return false
         ai = widenconditional(argtypes[i])
-        if ⊑(𝕃, ai, TypeVar) || ai === DataType
+        v = u.var
+        # the classes of parameters that `apply_type` accepts where `v` occurs, including the
+        # bounds of the type variables that follow it
+        inner = UnionAll[]
+        accepted = accepted_tparams_in(u.body, v, 0x00, IdSet{Any}(), inner)
+        for t in inner # this can add to `inner`
+            accepted &= accepted_tparams_in(t.body, t.var, 0x00, IdSet{Any}(), inner)
+        end
+        accepted == 0x00 && return false
+        unconstrained = v.lb === Bottom && v.ub === Any
+        if ⊑(𝕃, ai, TypeVar)
             # We don't know anything about the bounds of this typevar, but as
             # long as the UnionAll is not constrained, that's ok.
-            if !(u.var.lb === Union{} && u.var.ub === Any)
-                return false
+            unconstrained || return false
+        elseif accepted == TPARAM_FIELDTYPES
+            names = isa(uw, DataType) && uw.name === _NAMEDTUPLE_NAME && uw.parameters[2] === v ?
+                uw.parameters[1] : nothing
+            if i == 3 && names === headtype.var
+                # `NamedTuple{names, T}`
+                names = argtypes[2]
+                names = isa(names, Const) ? names.val : nothing
             end
+            tparam_class(names) == TPARAM_NAMES || return false
+            namedtuple_fieldtypes_nothrow(ai, length(names),
+                istypeof !== nothing && istypeof(i)::Bool) || return false
+            if isa(ai, Const) || isTypeEgal(ai)
+                (has_free_typevars(v.lb) || has_free_typevars(v.ub)) && return false
+                T = isa(ai, Const) ? ai.val : type_parameter(ai)
+                v.lb <: T <: v.ub || return false
+            else
+                isa(v.ub, Type) && !has_free_typevars(v.ub) && v.lb === Bottom || return false
+                instanceof_tfunc(ai, false)[1] <: v.ub || return false
+            end
+        elseif ai === DataType
+            accepted & TPARAM_TYPE == 0x00 && return false
+            unconstrained || return false
         elseif (isa(ai, Const) && isa(ai.val, Type)) || isconstType(ai)
             ai = isa(ai, Const) ? ai.val : type_parameter(ai)
-            if has_free_typevars(u.var.lb) || has_free_typevars(u.var.ub)
+            accepted & tparam_class(ai) == 0x00 && return false
+            if has_free_typevars(v.lb) || has_free_typevars(v.ub)
                 return false
             end
-            if !(u.var.lb <: ai <: u.var.ub)
+            if !(v.lb <: ai <: v.ub)
                 return false
             end
+        elseif isa(ai, Const)
+            # a value that is not a type is valid only for an unconstrained type variable
+            accepted & tparam_class(ai.val) == 0x00 && return false
+            unconstrained || return false
         else
+            t = widenconst(ai)
             T, exact, _, istype = instanceof_tfunc(ai, false)
             if T === Bottom
-                if !(u.var.lb === Union{} && u.var.ub === Any)
-                    return false
-                end
-                if !valid_tparam_type(widenconst(ai))
+                # `ai` is not a type with instances, but it may be `Union{}` or e.g. `Type{1}`
+                classes = tparam_nontype_classes(t)
+                isa(Bottom, t) && (classes |= TPARAM_BOTTOM)
+                hasintersect(t, Type) && (classes |= TPARAM_TYPE)
+                classes & ~accepted == 0x00 || return false
+                unconstrained || return false
+                if !valid_tparam_type(t)
                     return false
                 end
             else
                 istype || return false
-                if isa(u.var.lb, TypeVar) || isa(u.var.ub, TypeVar)
+                # `Type{T}` includes `Union{}` for any `T >: Union{}`, but `typeof` never
+                # returns it
+                if isa(Bottom, t) && !(istypeof !== nothing && istypeof(i)::Bool)
+                    classes = TPARAM_BOTTOM | TPARAM_TYPE
+                else
+                    classes = TPARAM_TYPE
+                end
+                classes & ~accepted == 0x00 || return false
+                if isa(v.ub, TypeVar) || has_free_typevars(v.lb) || has_free_typevars(v.ub)
                     return false
                 end
                 Tub = T
                 while isa(Tub, TypeVar)
                     Tub = Tub.ub
                 end
-                if !(Tub <: u.var.ub)
+                if !(Tub <: v.ub)
                     return false
                 end
-                if exact ? !(u.var.lb <: T) : !(u.var.lb === Bottom)
+                if exact ? !(v.lb <: T) : !(v.lb === Bottom)
                     return false
                 end
             end

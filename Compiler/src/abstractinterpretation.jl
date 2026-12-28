@@ -1698,6 +1698,20 @@ end
 # No slots in irinterp
 ssa_def_slot(@nospecialize(arg), ::Union{VarTable,Nothing}, ::IRInterpretationState) = nothing
 
+# Whether `arg` is the result of a `typeof` call, which is always a concrete `DataType`.
+function is_typeof_def(@nospecialize(arg), sv::InferenceState)
+    isa(arg, SSAValue) || return false
+    stmt = sv.src.code[arg.id]
+    isexpr(stmt, :call) && length(stmt.args) == 2 || return false
+    f = stmt.args[1]
+    if isa(f, SSAValue)
+        ft = sv.ssavaluetypes[f.id]
+        return isa(ft, Const) && ft.val === typeof
+    end
+    return isa(f, GlobalRef) && f.mod === Core && f.name === :typeof
+end
+is_typeof_def(@nospecialize(arg), sv::IRInterpretationState) = is_typeof_def(arg, sv.ir)
+
 struct AbstractIterationResult
     cti::Vector{Any}
     info::MaybeAbstractIterationInfo
@@ -3060,6 +3074,11 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
         rt = abstract_call_builtin(interp, f, arginfo, vtypes, sv)
         ft = popfirst!(argtypes)
         effects = builtin_effects(𝕃ᵢ, f, argtypes, rt)
+        if f === Core.apply_type && !effects.nothrow && isa(fargs, Vector{Any}) &&
+           apply_type_nothrow(𝕃ᵢ, argtypes, rt, (i::Int)->is_typeof_def(fargs[i+1], sv))
+            # e.g. `NamedTuple{names, typeof(args)}`
+            effects = Effects(effects; nothrow=true)
+        end
         if effects.nothrow
             exct = Union{}
         else
