@@ -421,6 +421,17 @@ end
     @test occursin("@LinearAlgebra" * slash, str)
     @test occursin("@juliasrc" * slash, str)
     @test occursin("@julialib" * slash, str)
+
+    # sources that are included in Base from the data directory (#52656)
+    for (f, name) in ((Base.Compiler.construct_ssa!, "@Compiler"),
+                      (Base.JuliaSyntax.show_diagnostics, "@JuliaSyntax"),
+                      (Base.JuliaLowering.eval_import, "@JuliaLowering"))
+        file = first(methods(f)).file
+        path, pkgname, short = Profile.short_path(file, Profile.FileNameMap())
+        @test isfile(path)
+        @test pkgname == name
+        @test startswith(short, joinpath(slash, "src", ""))
+    end
 end
 
 function run_with_watchdog(cmd, timeout=600)
