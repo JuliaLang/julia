@@ -407,6 +407,24 @@ end
     @test i == 1
 end
 
+@testset "chained comparisons with @." begin
+    a = [1, 5]; b = [2.0, 4.0]; c = [3, 6]
+    @test (@fastmath @. a < b < c) == [true, false]
+    @test (@fastmath @. a <= b != c) == [true, false]
+    @test (@fastmath @. c > b >= a == a) == [true, false]
+    @test (@fastmath @. 1 < b < 3) == [true, false]
+    @test (@fastmath @. a < b ≈ [2, 4]) == [true, false]
+    @test (@fastmath @. a' < b < c) == [true false; true false]
+    @test (@fastmath @. @. a < b < c) == [true, false]
+    y = zeros(2)
+    @fastmath @. y = ifelse(a < b < c, 1.0, 2.0)
+    @test y == [1.0, 2.0]
+    # each operand is evaluated once
+    n = 0
+    @test (@fastmath @. a < $(n += 1; b) < c) == [true, false]
+    @test n == 1
+end
+
 @testset "@fastmath-related crash (#49907)" begin
     x = @fastmath maximum(Float16[1,2,3]; init = Float16(0))
     @test x == Float16(3)

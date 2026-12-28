@@ -312,6 +312,8 @@ end
 let x = [1,2,3]
     @test (1 .< x .< 3) == @.(1 < x < 3) == (@. 1 .< x .< 3) == [false, true, false]
     @test (x .=== 1:3 .=== [1,2,3]) == @.(x === 1:3 === [1,2,3]) == [true, true, true]
+    # `isa` is not an operator symbol, so it has no form like `.<`
+    @test @.(1 < Any[1, 2, 2.5] isa Int) == [false, true, false]
 end
 
 # interaction of @. with type definitions (`<:` is not an operator in their signatures)
