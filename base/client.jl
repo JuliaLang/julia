@@ -479,6 +479,7 @@ end
 function uninit_exec_options()
     global PROGRAM_FILE = ""
     global have_color = nothing
+    global have_truecolor = nothing
     global is_interactive = false
     nothing
 end
