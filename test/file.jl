@@ -1518,10 +1518,24 @@ if !Sys.iswindows() || Sys.windows_version() >= Sys.WINDOWS_VISTA_VER
         @test_throws(ArgumentError("'$nonexisting_src' is not a directory. Use `cp(src, dst)`"),
                      Base.cptree(nonexisting_src, dst; force=true, follow_symlinks=true))
         # cp
-        @test_throws Base._UVError("copyfile", Base.UV_ENOENT) cp(nonexisting_src, dst; force=true, follow_symlinks=false)
-        @test_throws Base._UVError("copyfile", Base.UV_ENOENT) cp(nonexisting_src, dst; force=true, follow_symlinks=true)
+        @test_throws Base._UVError("copyfile($(repr(nonexisting_src)), $(repr(dst)))", Base.UV_ENOENT) cp(nonexisting_src, dst; force=true, follow_symlinks=false)
+        @test_throws Base._UVError("copyfile($(repr(nonexisting_src)), $(repr(dst)))", Base.UV_ENOENT) cp(nonexisting_src, dst; force=true, follow_symlinks=true)
         # mv
         @test_throws Base._UVError("rename($(repr(nonexisting_src)), $(repr(dst)))", Base.UV_ENOENT) mv(nonexisting_src, dst; force=true)
+        # a destination that cannot be created
+        file = joinpath(tmpdir, "file")
+        write(file, "x")
+        nodir_dst = joinpath(tmpdir, "nonexisting_dir", "dst")
+        @test_throws Base._UVError("copyfile($(repr(file)), $(repr(nodir_dst)))", Base.UV_ENOENT) cp(file, nodir_dst)
+        if !Sys.iswindows()
+            # the error names the file in the directory that cannot be copied
+            srcdir = joinpath(tmpdir, "srcdir")
+            dangling = joinpath(srcdir, "sub", "dangling")
+            mkpath(dirname(dangling))
+            symlink("nowhere", dangling)
+            @test_throws(Base._UVError("copyfile($(repr(dangling)), $(repr(joinpath(dst, "sub", "dangling"))))", Base.UV_ENOENT),
+                         cp(srcdir, dst; follow_symlinks=true))
+        end
     end
 end
 
