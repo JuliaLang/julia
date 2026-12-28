@@ -205,6 +205,11 @@ end
     @test run(raw"let x = :(identity(1)); @eval $x; end") == 1
     @test run(raw"let x = @legacy_quote_to_syntax(:identity); @eval $x; end") == Base.identity
     @test run(raw"let x = @legacy_quote_to_syntax(:(identity(1))); @eval $x; end") == 1
+    @test Base.invokelatest(run(raw"""let x = :(@generated eval_interp_gen(x) =
+            @legacy_quote_to_syntax(:(x)))
+        @eval $x
+    end"""), 3) == 3
+    @test run(raw"let x = :(GC.@preserve test_mod_global identity(1)); @eval $x; end") == 1
 
     # interpolate into quote
     @test run(raw"let test_mod_global = 0xbad

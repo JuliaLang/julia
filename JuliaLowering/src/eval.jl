@@ -410,9 +410,8 @@ function _collect_locs!(st, codeinfos, top_file, top_spanset, files, spansets)
             if c_file === top_file
                 push!(top_spanset, _di_pos(c))
             else
-                # unexpected when c_file isa sourcecode (likely need further
-                # restriction in apply_expansion_layer or adopt_scope)
-                @jl_assert c_file isa Symbol c
+                # Either `c` or the code around it was interpolated, e.g. by
+                # `@eval`.  Any mix of files and `SourceCode`s is possible.
                 collect1(c_file, _di_pos(c))
             end
             mfile = _di_sourcefile(c, true)
@@ -445,9 +444,7 @@ function add_ci_debuginfo!(st::SyntaxTree,
             ufile = _di_sourcefile(c)
             upos = _di_pos(c)
             foreign_linenode = false
-            # false due to trim_provenance (`@eval`, generated-func desugaring)
-            # @jl_assert typeof(top_file) === typeof(ufile) c st
-            if ufile isa SourceCode # precise provenance
+            if ufile isa SourceCode && ufile === top_file # precise provenance
                 out_1 = Int32(searchsortedfirst(top_spans, upos))
             elseif ufile === top_file
                 i = searchsortedfirst(top_spans, upos)
@@ -455,10 +452,10 @@ function add_ci_debuginfo!(st::SyntaxTree,
                 out_1 = top_spans[i][1]
             end
             if ufile !== top_file
-                # this loc must be from Expr translation, so assume this is more
-                # useful than the expanded provenance (which is almost(?)
-                # certainly the same as the unexpanded provenance), and use
-                # out_1 from the previous iteration
+                # this loc must be from Expr translation or interpolation, so
+                # assume this is more useful than the expanded provenance (which
+                # is almost(?) certainly the same as the unexpanded provenance),
+                # and use out_1 from the previous iteration
                 out_2 = edge_i = findfirst(==(ufile), edge_files)
                 @jl_assert out_2 !== nothing (st, "macro loc not collected?")
                 out_3 = Int32(searchsortedfirst(edge_spans[edge_i], upos))
