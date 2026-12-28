@@ -1745,6 +1745,8 @@ int jl_abandon_try_commit(jl_ptls_t ptls2) JL_NOTSAFEPOINT
     //    runtime interactions, and may be mid stop-the-world handshake;
     //  - the thread is inside ctx_switch with the outgoing context only
     //    partially saved;
+    //  - a fatal signal makes thread 0 exit, and a switch to another task
+    //    would replace the exit;
     //  - runtime (jl_mutex_t) locks are held - including the uv loop lock,
     //    whose owner is checked explicitly since takeover paths acquire it
     //    through trylock variants;
@@ -1761,6 +1763,7 @@ int jl_abandon_try_commit(jl_ptls_t ptls2) JL_NOTSAFEPOINT
     if (ct != t ||
         jl_atomic_load_relaxed(&ptls2->gc_state) != 0 ||
         ptls2->in_task_switch ||
+        (ptls2->tid == 0 && jl_atomic_load_acquire(&jl_exit_thread0_requested)) ||
         ptls2->locks.len != 0 ||
         ptls2->in_finalizer ||
         ptls2->finalizers_inhibited != 0 ||

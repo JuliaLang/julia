@@ -379,6 +379,17 @@ int exc_reg_is_write_fault(uintptr_t esr) {
 
 static int jl_thread_suspend_and_get_state(int tid, int timeout, bt_context_t *ctx) JL_NOTSAFEPOINT_ENTER_CONDITIONAL(1);
 
+// Thread 0 is suspended and will exit. Nothing may replace the exit: no jump back to the interrupted
+// code for a cancellation or preemption, and no switch to another task because the current one is
+// abandoned (see `jl_abandon_try_commit`).
+static void jl_exit_thread0_commit(jl_ptls_t ptls2) JL_NOTSAFEPOINT
+{
+    jl_task_t *ct2 = jl_atomic_load_relaxed(&ptls2->current_task);
+    jl_atomic_store_release(&ct2->reset_ctx, NULL);
+    jl_atomic_store_release(&ct2->cancel_handler_ctx, NULL);
+    jl_atomic_store_release(&jl_exit_thread0_requested, 1);
+}
+
 // Thread 0 is suspended while parked in the scheduler. Redirecting it out of
 // its condition variable wait corrupts pthread state (FreeBSD's libthr aborts
 // the next wait), so resume and wake it; jl_task_get_next then runs the exit.
@@ -771,6 +782,7 @@ static void jl_exit_thread0(int signo, jl_bt_element_t *bt_data, size_t bt_size)
     bt_context_t signal_context;
     // This also makes sure `sleep` is aborted.
     if (jl_thread_suspend_and_get_state(0, 30, &signal_context)) {
+        jl_exit_thread0_commit(ptls2);
         thread0_exit_signo = signo;
         ptls2->bt_size = bt_size; // <= JL_MAX_BT_SIZE
         memcpy(ptls2->bt_data, bt_data, ptls2->bt_size * sizeof(bt_data[0]));
