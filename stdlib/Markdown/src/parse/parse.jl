@@ -102,8 +102,12 @@ _parse(stream::IO, block::MD; breaking = false) =
 
 Parse the content of `stream` as Julia-flavored Markdown text and return the corresponding `MD` object.
 """
-function parse(stream::IO; flavor = julia)
+parse(stream::IO; flavor = julia) = parse(read(stream, String), flavor = flavor)
+
+function parse(text::String; flavor = julia)
     isa(flavor, Symbol) && (flavor = flavors[flavor])
+    # CommonMark requires that NUL is replaced (section "Insecure characters")
+    stream = IOBuffer(replace(text, '\0' => '\ufffd'))
     markdown = MD(flavor)
     while _parse(stream, markdown, flavor) end
     return markdown
