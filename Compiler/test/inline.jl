@@ -1545,6 +1545,111 @@ let
     @test get_finalization_count() == 1000
 end
 
+# Test that a finalizer is not inlined if its object is stored in an object that is known
+# elsewhere, and that a callee returns
+mutable struct FinalizedInKnown; alive::Bool; end
+mutable struct KnownContainer; x::Any; end
+const known_container = KnownContainer(nothing)
+@noinline finalize_in_known!(obj::FinalizedInKnown) = (obj.alive = false; nothing)
+@noinline return_container(container::KnownContainer) = container
+function store_in_returned()
+    obj = FinalizedInKnown(true)
+    finalizer(finalize_in_known!, obj)
+    return_container(known_container).x = obj
+    nothing
+end
+# with `store_in_returned` inlined, the argument of `return_container` is the global itself
+call_store_in_returned() = (store_in_returned(); nothing)
+@eval function store_in_returned_literal()
+    obj = FinalizedInKnown(true)
+    finalizer(finalize_in_known!, obj)
+    return_container($known_container).x = obj
+    nothing
+end
+let
+    call_store_in_returned()
+    @test known_container.x.alive
+    store_in_returned_literal()
+    @test known_container.x.alive
+end
+
+# The same if the object that it is stored in is a literal in the code, which nobody returns
+@noinline store_in_container!(container::KnownContainer, @nospecialize(x)) = (container.x = x; nothing)
+@eval function store_in_literal()
+    obj = FinalizedInKnown(true)
+    finalizer(finalize_in_known!, obj)
+    store_in_container!($known_container, obj)
+end
+@eval function store_in_selected_literal(c::Bool)
+    obj = FinalizedInKnown(true)
+    finalizer(finalize_in_known!, obj)
+    container = c ? $known_container : KnownContainer(nothing)
+    container.x = obj
+    nothing
+end
+let
+    store_in_literal()
+    @test known_container.x.alive
+    store_in_selected_literal(true)
+    @test known_container.x.alive
+end
+
+# The same if the container is taken out of another object, by this function or by a callee
+mutable struct MutableOuter; container::KnownContainer; end
+struct ImmutableOuter; container::KnownContainer; end
+@noinline get_container(outer::ImmutableOuter) = outer.container
+@noinline get_container(outer::Tuple{KnownContainer,Int}) = outer[1]
+@noinline get_container(outer::Core.SimpleVector) = outer[1]::KnownContainer
+@noinline get_known_svec(c::Bool) = c ? Core.svec(known_container) : Core.svec(KnownContainer(nothing))
+@eval function store_in_loaded_literal()
+    outer = MutableOuter($known_container)
+    obj = FinalizedInKnown(true)
+    finalizer(finalize_in_known!, obj)
+    outer.container.x = obj
+    nothing
+end
+function store_in_unwrapped()
+    obj = FinalizedInKnown(true)
+    finalizer(finalize_in_known!, obj)
+    get_container(ImmutableOuter(known_container)).x = obj
+    nothing
+end
+function store_in_tuple_element(i::Int)
+    obj = FinalizedInKnown(true)
+    finalizer(finalize_in_known!, obj)
+    get_container((known_container, i)).x = obj
+    nothing
+end
+function store_in_svec_element(c::Bool)
+    obj = FinalizedInKnown(true)
+    finalizer(finalize_in_known!, obj)
+    get_container(get_known_svec(c)).x = obj
+    nothing
+end
+# the callee has no effects, and a `SimpleVector` is identity-free
+const known_container_svec = Core.svec(known_container)
+@noinline maybe_get_container(outer::Core.SimpleVector, c::Bool) = c ? outer[1] : nothing
+@noinline function store_in_known_svec!(@nospecialize(x), c::Bool)
+    container = maybe_get_container(known_container_svec, c)
+    container isa KnownContainer && (container.x = x)
+    nothing
+end
+function store_in_known_svec_element(c::Bool)
+    obj = FinalizedInKnown(true)
+    finalizer(finalize_in_known!, obj)
+    store_in_known_svec!(obj, c)
+    nothing
+end
+let
+    for store in (store_in_loaded_literal, store_in_unwrapped,
+                  () -> store_in_tuple_element(1), () -> store_in_svec_element(true),
+                  () -> store_in_known_svec_element(true))
+        known_container.x = nothing
+        store()
+        @test known_container.x.alive
+    end
+end
+
 # Test that finalizers that don't do anything are just erased from the IR
 function useless_finalizer()
     x = Ref(1)

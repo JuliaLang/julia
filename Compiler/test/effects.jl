@@ -1652,6 +1652,42 @@ end
 @test_broken Compiler.is_effect_free(Base.infer_effects(set_arr_with_unused_arg_2, (Vector{Int},)))
 @test_broken Compiler.is_effect_free_if_inaccessiblememonly(Base.infer_effects(set_arg_arr!, (Vector{Int},)))
 
+# EA must not take an object that a callee returned for a new one: it may be known elsewhere
+mutable struct ReturnedObject; x::Int; end
+struct ReturnedHolder; obj::ReturnedObject; end
+const known_object1, known_object2 = ReturnedObject(0), ReturnedObject(0)
+const known_svec = Core.svec(known_object1)
+@noinline set_returned!(obj::ReturnedObject, x::Int) = (obj.x = x; nothing)
+@noinline set_returned!(holder::ReturnedHolder, x::Int) = (holder.obj.x = x; nothing)
+Base.@assume_effects :nothrow @noinline set_returned!(sv::Core.SimpleVector, x::Int) =
+    ((sv[1]::ReturnedObject).x = x; nothing)
+# each of these writes to an object of its own, so that EA runs on it
+@noinline return_new(x::Int) = (obj = ReturnedObject(x); set_returned!(obj, 1); obj)
+@noinline return_argument(obj::ReturnedObject) = (set_returned!(ReturnedObject(0), 1); obj)
+@noinline return_field(holder::ReturnedHolder) = (set_returned!(ReturnedObject(0), 1); holder.obj)
+@noinline return_known(x::Int) =
+    (set_returned!(ReturnedObject(0), 1); x > 0 ? known_object1 : known_object2)
+@noinline return_new_with_known(x::Int) =
+    (set_returned!(ReturnedObject(0), 1); ReturnedHolder(x > 0 ? known_object1 : known_object2))
+@noinline return_svec(x::Int) = x > 0 ? known_svec : Core.svec(known_object2)
+@noinline set_returned_new!(x::Int) = set_returned!(return_new(x), x)
+@noinline set_returned_new_argument!(x::Int) = set_returned!(return_argument(return_new(x)), x)
+@noinline set_returned_new_field!(x::Int) = set_returned!(return_field(ReturnedHolder(return_new(x))), x)
+@noinline set_returned_known!(x::Int) = set_returned!(return_known(x), x)
+@noinline set_returned_known_argument!(x::Int) = set_returned!(return_argument(return_known(x)), x)
+@noinline set_returned_known_field!(x::Int) = set_returned!(return_field(return_new_with_known(x)), x)
+@noinline set_returned_new_with_known!(x::Int) = set_returned!(return_new_with_known(x), x)
+@noinline set_returned_svec!(x::Int) = set_returned!(return_svec(x), x)
+for func in (set_returned_new!, set_returned_new_argument!, set_returned_new_field!)
+    @test Compiler.is_effect_free(Base.infer_effects(func, (Int,)))
+end
+for func in (set_returned_known!, set_returned_known_argument!, set_returned_known_field!,
+             set_returned_new_with_known!, set_returned_svec!)
+    @test !Compiler.is_effect_free(Base.infer_effects(func, (Int,)))
+    known_object1.x = 0
+    @test @eval ((x) -> ($func(x); known_object1.x))(41) == 41
+end
+
 # EA-based refinement of :effect_free
 function f_EA_refine(ax, b)
     bx = Ref{Any}()
