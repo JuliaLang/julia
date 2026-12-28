@@ -139,6 +139,15 @@
                (map (lambda (x) (replace-beginend x a n tuples last))
                     (cdr ex))))))
 
+;; does the array `a` of `a[idxs...]` need a temporary, to be evaluated before the
+;; indices? `process-indices` repeats it for `begin` and `end`, and moves the indices
+;; out of the call if there is a splat.
+(define (ref-needs-temp? a idxs)
+  (and (not (effect-free? a))
+       (or (any vararg? idxs)
+           (contains (lambda (x) (or (eq? x 'begin) (eq? x 'end)))
+                     idxs))))
+
 ;; go through indices and replace the `begin` or `end` symbol
 ;; a = array being indexed, i = list of indices
 ;; returns (values index-list stmts) where stmts are statements that need
@@ -1788,9 +1797,7 @@
        (let ((a    (cadr lhs))
              (idxs (cddr lhs))
              (rhs  (caddr e)))
-         (let* ((reuse (and (pair? a)
-                            (contains (lambda (x) (eq? x 'end))
-                                      idxs)))
+         (let* ((reuse (ref-needs-temp? a idxs))
                 (arr   (if reuse (make-ssavalue) a))
                 (stmts (if reuse `((= ,arr ,(expand-forms a))) '()))
                 (rrhs (and (pair? rhs) (not (ssavalue? rhs)) (not (quoted? rhs))))
@@ -2048,9 +2055,7 @@
 (define (partially-expand-ref e)
   (let ((a    (cadr e))
         (idxs (cddr e)))
-    (let* ((reuse (and (pair? a)
-                       (contains (lambda (x) (or (eq? x 'begin) (eq? x 'end)))
-                                 idxs)))
+    (let* ((reuse (ref-needs-temp? a idxs))
            (arr   (if reuse (make-ssavalue) a))
            (stmts (if reuse `((= ,arr ,a)) '())))
       (receive
