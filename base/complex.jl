@@ -394,6 +394,17 @@ muladd(z::Complex, w::Complex, x::Real) =
 /(a::R, z::S) where {R<:Real,S<:Complex} = (T = promote_type(R,S); a*inv(T(z)))
 /(z::Complex, x::Real) = Complex(real(z)/x, imag(z)/x)
 
+# The generic `\` conjugates both numbers, which would negate an unsigned imaginary part
+\(x::Union{Real,Complex}, y::Complex{<:Unsigned}) = _unsigned_ldiv(x, y)
+\(x::Complex{<:Unsigned}, y::Union{Real,Complex}) = _unsigned_ldiv(x, y)
+\(x::Complex{<:Unsigned}, y::Complex{<:Unsigned}) = _unsigned_ldiv(x, y)
+_unsigned_ldiv(x, y) = y / x
+function _unsigned_ldiv(x::_IntegerOrComplex, y::_IntegerOrComplex)
+    # `/` can convert both to unsigned numbers, but one of them can be negative
+    u = float(one(promote_type(real(typeof(x)), real(typeof(y)))))
+    return (y*u) / (x*u)
+end
+
 function /(a::Complex{T}, b::Complex{T}) where T<:Real
     are = real(a); aim = imag(a); bre = real(b); bim = imag(b)
     if (isinf(bre) | isinf(bim))
