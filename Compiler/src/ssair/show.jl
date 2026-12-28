@@ -1056,28 +1056,13 @@ function show_ir(io::IO, compact::IncrementalCompact, config::IRShowConfig=defau
     end
 
     # while compacting, the end of the active result bb will not have been determined
-    # (this is done post-hoc by `finish_current_bb!`), so determine it here from scratch.
+    # (this is done post-hoc by `finish_current_bb!`). As only what has been compacted
+    # is printed here, it is enough to let this bb extend past the last such statement.
     result_bbs = copy(compact.cfg_transform.result_bbs)
     if compact.active_result_bb <= length(result_bbs)
-        # count the total number of nodes we'll add to this block
-        input_bb_idx = block_for_inst(compact.ir.cfg, compact.idx)
-        input_bb = compact.ir.cfg.blocks[input_bb_idx]
-        count = 0
-        for input_idx in input_bb.stmts.start:input_bb.stmts.stop
-            pop_new_node! = new_nodes_iter(compact.ir)
-            while pop_new_node!(input_idx) !== nothing
-                count += 1
-            end
-            while pop_new_node!(input_idx; attach_after=true) !== nothing
-                count += 1
-            end
-        end
-
-        still_to_be_inserted = (last(input_bb.stmts) - compact.idx) + count
-
         result_bb = result_bbs[compact.active_result_bb]
         result_bbs[compact.active_result_bb] = BasicBlock(result_bb,
-            StmtRange(first(result_bb.stmts), compact.result_idx+still_to_be_inserted))
+            StmtRange(first(result_bb.stmts), compact.result_idx))
     end
     compact_cfg = CFG(result_bbs, Int[first(result_bbs[i].stmts) for i in 2:length(result_bbs)])
 

@@ -3256,6 +3256,32 @@ end
     verify_display(ir)
 end
 
+@testset "IncrementalCompact: display after the last statement was compacted" begin
+    # `inflate_ir` makes a CFG whose index has the end of the last block
+    foo(i) = i + 42
+    get_ir() = Core.Compiler.inflate_ir(only(code_typed(foo, (Int,)))[1])
+
+    # the compact for inlining still has blocks of the outer one after its own
+    bar(i) = i == 1 ? 1 : 2
+    outer = Core.Compiler.IncrementalCompact(only(Base.code_ircode(bar, (Int,)))[1])
+    Core.Compiler.iterate(outer)
+    compact = Core.Compiler.IncrementalCompact(outer, get_ir(), outer.result_idx)
+    while Core.Compiler.iterate(compact) !== nothing
+        @test contains(sprint(show, compact), "return")
+    end
+    @test contains(sprint(show, compact), r"└── +return %\d+\n─+\n *$")
+
+    # the last block does not end before the node that is still to be attached to it
+    ir = get_ir()
+    inst = Core.Compiler.NewInstruction(Expr(:call, :identity, 1), Int)
+    Core.Compiler.insert_node!(ir, length(ir.stmts), inst, #=attach_after=#true)
+    compact = Core.Compiler.IncrementalCompact(ir)
+    while compact.idx <= length(ir.stmts)
+        Core.Compiler.iterate(compact)
+    end
+    @test contains(sprint(show, compact), r"│ +return %\d+\n─+\n *└── .*identity\(1\)")
+end
+
 @testset "IRCode: CFG display" begin
     # get a cfg
     function foo(i)
