@@ -391,7 +391,7 @@ JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection) {
         jl_atomic_fetch_add_relaxed((_Atomic(uint64_t)*)&gc_num.deferred_alloc, localbytes);
         return;
     }
-    mmtk_handle_user_collection_request(ptls, collection);
+    mmtk_handle_user_collection_request(ptls, collection & ~JL_GC_FORCE_FULL_SWEEP);
 }
 
 
@@ -1553,7 +1553,7 @@ void jl_print_gc_stats(JL_STREAM *s)
 
 JL_DLLEXPORT int jl_gc_enable_conservative_gc_support(void)
 {
-    return 0;
+    return -1; // not supported
 }
 
 JL_DLLEXPORT int jl_gc_conservative_gc_support_enabled(void)
