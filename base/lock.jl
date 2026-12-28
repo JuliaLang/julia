@@ -996,6 +996,8 @@ OncePerThread(initializer) = OncePerThread{Base.promote_op(initializer), typeof(
                 end
                 if state == PerStateInitial
                     # won the race, drop lock in exchange for state, and run user initializer
+                    # without finalizers, since one that needs this value would wait forever
+                    GC.disable_finalizers()
                     @atomic :monotonic ss[tid] = PerStateConcurrent
                     result = try
                         unlock(PerThreadLock)
@@ -1004,6 +1006,7 @@ OncePerThread(initializer) = OncePerThread{Base.promote_op(initializer), typeof(
                         lock(PerThreadLock)
                         ss = @atomic :monotonic once.ss
                         @atomic :release ss[tid] = PerStateErrored
+                        GC.enable_finalizers()
                         rethrow()
                     end
                     # store result and notify waiters
@@ -1012,6 +1015,7 @@ OncePerThread(initializer) = OncePerThread{Base.promote_op(initializer), typeof(
                     @atomic :release xs[tid] = result
                     ss = @atomic :monotonic once.ss
                     @atomic :release ss[tid] = PerStateHasrun
+                    GC.enable_finalizers() # they run once the lock is released
                 elseif state == PerStateErrored
                     error("OncePerThread initializer failed previously")
                 elseif state != PerStateHasrun

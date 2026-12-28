@@ -1160,6 +1160,29 @@ end
 let once = OncePerThread{Int}(() -> 1.5)
     @test_throws InexactError once()
     @test (@atomic once.ss)[threadid()] == Base.PerStateErrored
+    @test ccall(:jl_gc_get_finalizers_inhibited, Int32, (Ptr{Cvoid},), C_NULL) == 0
+end
+@testset "finalizer that needs the value of a `OncePerThread` while it is created" begin
+    # if this fails, the child hangs, so kill it
+    program = """
+        const once = OncePerThread{Vector{Int}}() do
+            GC.gc()
+            return Int[]
+        end
+        @noinline garbage() = (finalizer(_ -> push!(once(), 1), Ref(0)); nothing)
+        garbage()
+        once()
+        GC.gc()
+        exit(once() == [1] ? 0 : 1)
+        """
+    # a single thread, since the finalizer could run on any other one
+    cmd = `$(Base.julia_cmd()) --startup-file=no --threads=1,0 -e $program`
+    proc = run(pipeline(cmd; stdout, stderr); wait=false)
+    t = Timer(60) do _
+        kill(proc, Base.SIGKILL)
+    end
+    @test success(proc)
+    close(t)
 end
 
 let once = OncePerTask(() -> return [nothing])
