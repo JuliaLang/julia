@@ -46,7 +46,7 @@ block_for_inst(cfg::CFG, inst::Int) = block_for_inst(cfg.index, inst)
 @inline function basic_blocks_starts(stmts::Vector{Any})
     jump_dests = BitSet()
     push!(jump_dests, 1) # function entry point
-    phis_start = 1 # with only φ-nodes and deleted statements (`nothing`) from here to `idx`
+    phis_start = 1 # with only φ-nodes and statements that may precede them from here to `idx`
     # First go through and compute jump destinations
     for idx in 1:length(stmts)
         stmt = stmts[idx]
@@ -80,7 +80,7 @@ block_for_inst(cfg::CFG, inst::Int) = block_for_inst(cfg.index, inst)
             for edge in stmt.edges
                 phis_start <= edge+1 <= idx && push!(jump_dests, Int(edge)+1)
             end
-        elseif stmt !== nothing
+        elseif isterminator(stmt) || !is_valid_phiblock_stmt(stmt)
             phis_start = idx+1
         end
     end

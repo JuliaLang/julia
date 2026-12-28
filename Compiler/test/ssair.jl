@@ -1697,7 +1697,7 @@ end
 @test f62818(nothing) === nothing
 
 # A block that is only entered by falling through starts after the edge of its φ-node, which can
-# be before the φ-node: there may be deleted statements in between
+# be before the φ-node: there may be constants in between, or deleted statements (see below)
 let code = Any[
         # block 1
         GotoIfNot(Argument(2), 3)
@@ -1706,11 +1706,11 @@ let code = Any[
         # block 3
         nothing
         # block 4
-        nothing
+        42
         PhiNode(Int32[3], Any[1])
         ReturnNode(SSAValue(5))
     ]
-    ssavaluetypes = Any[Any, Any, Nothing, Nothing, Int, Any]
+    ssavaluetypes = Any[Any, Any, Nothing, Int, Int, Any]
     ir = make_ircode(code; ssavaluetypes, slottypes=Any[Any,Bool])
     @test [first(bb.stmts) for bb in ir.cfg.blocks] == [1, 2, 3, 4]
     oc = Core.OpaqueClosure(ir)
