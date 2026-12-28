@@ -126,6 +126,37 @@ end
     ```julia
     foo()
     ```"""
+
+    # both fences can be indented by up to three spaces, independently of each other
+    for i in 0:3, j in 0:3, fence in ("```", "~~~~")
+        text = """
+            $(" "^i)$(fence)julia
+            $(" "^i)a
+            $(" "^i)  b
+            $(" "^j)$fence
+            """
+        code = Code("julia", "a\n  b")
+        @test Markdown.parse(text) == MD(code)
+        @test Markdown.parse(chomp(text)) == MD(code)
+        @test Markdown.parse("x\n" * text * "y\n\n```\nz\n```") ==
+            MD([Paragraph("x"), code, Paragraph("y"), Code("z")])
+    end
+    # lines with less indentation than the opening fence
+    @test Markdown.parse("  ```\na\n b\n   c\n  ```") == MD(Code("a\nb\n c"))
+    @test Markdown.parse("  ```math\n  x\n  ```") == MD(LaTeX("x"))
+    # indented fences that do not close the block
+    @test Markdown.parse("```\n  ```julia\n  ````\n    ```\n```") ==
+        MD(Code("  ```julia\n  ````\n    ```"))
+    # `plain` puts a longer fence around those that would close the block
+    for i in 0:4
+        text = "a\n$(" "^i)```\nb"
+        fence = i < 4 ? "````" : "```"
+        @test Markdown.plain(Code(text)) == "$fence\n$text\n$fence\n"
+        @test Markdown.parse("$fence\n$text\n$fence\n") == MD(Code(text))
+    end
+    # four spaces make an indented code block
+    @test Markdown.parse("    ```\n    a\n    ```\n\nb\n\n```\nc\n```") ==
+        MD([Code("```\na\n```"), Paragraph("b"), Code("c")])
 end
 
 @testset "linefeeds" begin
@@ -1490,6 +1521,43 @@ end
             \end{itemize}
             """
     @test expected == Markdown.latex(md)
+end
+
+@testset "indentation of list items with markers of different widths" begin
+    # The nested blocks line up with the text of their own item, not with that of the first one.
+    content = """
+        x
+
+        ```julia
+        a
+          b
+        ```
+
+            code
+
+        - c
+          - d
+        """
+    for flavor in (:julia, :github, :common),
+        markers in (["9.", "10."], [" 9.", "10."], ["99)", "100)", "101)"], ["1.", "  2.", " 3."],
+                    ["-", " -", "  -", "   -"], ["   +", "  +", " +", "+"])
+        text = join(m * " " * replace(content, r"\n(?=.)" => "\n" * " "^(length(m) + 1))
+                    for m in markers)
+        list = only(Markdown.parse(text; flavor))
+        @test length(list.items) == length(markers)
+        @test all(item -> MD(item) == Markdown.parse(content), list.items)
+    end
+    # The text of an item can start in the line after the marker.
+    list = only(Markdown.parse("- a\n-\n  b\n\n      code\n- c"))
+    @test MD(list.items[2]) == MD([Paragraph("b"), Code("code")])
+    # Markers that do not line up with the text of the item above are not nested in it.
+    list = only(Markdown.parse("- a\n - b\n  - c\n   - d\n  - e\n - f\n- g"))
+    @test length(list.items) == 7
+    # Text that lines up only with an earlier item is not part of the last one.
+    @test length(Markdown.parse("9. a\n10. b\n\n   c")) == 2
+    # The plain text output of a long list is parsed as the same list.
+    list = MD(Markdown.List([[Paragraph("a"), Code("b\n  c")] for _ in 1:101], 1, true))
+    @test Markdown.parse(Markdown.plain(list)) == list
 end
 
 @testset "non-ASCII digits are not list markers" begin

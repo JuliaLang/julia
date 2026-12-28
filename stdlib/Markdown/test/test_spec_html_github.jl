@@ -51,11 +51,6 @@ known_broken = BitSet([
     126,
     127,
     128,
-    131,
-    132,
-    133,
-    135,
-    136,
     137,
     138,
     139,
@@ -89,7 +84,6 @@ known_broken = BitSet([
     237,
     254,
     257,
-    263,
     267,
     271,
     276,
@@ -103,17 +97,12 @@ known_broken = BitSet([
     292,
     293,
     294,
-    295,
     296,
     298,
     299,
     300,
     304,
     307,
-    310,
-    311,
-    312,
-    313,
     315,
     317,
     318,
@@ -1259,26 +1248,26 @@ end
     actual = Markdown.html(md)
     @test expected == actual
 
-    # Example 131 (known broken)
+    # Example 131
     input = " ```\n aaa\naaa\n```\n"
     md = Markdown.parse(input; flavor=:github)
     expected = "<pre><code>aaa\naaa\n</code></pre>\n"
     actual = Markdown.html(md)
-    expected == actual && push!(now_passing, 131)
+    @test expected == actual
 
-    # Example 132 (known broken)
+    # Example 132
     input = "  ```\naaa\n  aaa\naaa\n  ```\n"
     md = Markdown.parse(input; flavor=:github)
     expected = "<pre><code>aaa\naaa\naaa\n</code></pre>\n"
     actual = Markdown.html(md)
-    expected == actual && push!(now_passing, 132)
+    @test expected == actual
 
-    # Example 133 (known broken)
+    # Example 133
     input = "   ```\n   aaa\n    aaa\n  aaa\n   ```\n"
     md = Markdown.parse(input; flavor=:github)
     expected = "<pre><code>aaa\n aaa\naaa\n</code></pre>\n"
     actual = Markdown.html(md)
-    expected == actual && push!(now_passing, 133)
+    @test expected == actual
 
     # Example 134
     input = "    ```\n    aaa\n    ```\n"
@@ -1287,19 +1276,19 @@ end
     actual = Markdown.html(md)
     @test expected == actual
 
-    # Example 135 (known broken)
+    # Example 135
     input = "```\naaa\n  ```\n"
     md = Markdown.parse(input; flavor=:github)
     expected = "<pre><code>aaa\n</code></pre>\n"
     actual = Markdown.html(md)
-    expected == actual && push!(now_passing, 135)
+    @test expected == actual
 
-    # Example 136 (known broken)
+    # Example 136
     input = "   ```\naaa\n  ```\n"
     md = Markdown.parse(input; flavor=:github)
     expected = "<pre><code>aaa\n</code></pre>\n"
     actual = Markdown.html(md)
-    expected == actual && push!(now_passing, 136)
+    @test expected == actual
 
     # Example 137 (known broken)
     input = "```\naaa\n    ```\n"
@@ -2225,12 +2214,12 @@ end
     actual = Markdown.html(md)
     @test expected == actual
 
-    # Example 263 (known broken)
+    # Example 263
     input = "1.  foo\n\n    ```\n    bar\n    ```\n\n    baz\n\n    > bam\n"
     md = Markdown.parse(input; flavor=:github)
     expected = "<ol>\n<li>\n<p>foo</p>\n<pre><code>bar\n</code></pre>\n<p>baz</p>\n<blockquote>\n<p>bam</p>\n</blockquote>\n</li>\n</ol>\n"
     actual = Markdown.html(md)
-    expected == actual && push!(now_passing, 263)
+    @test expected == actual
 
     # Example 264
     input = "- Foo\n\n      bar\n\n\n      baz\n"
@@ -2449,12 +2438,12 @@ end
     actual = Markdown.html(md)
     expected == actual && push!(now_passing, 294)
 
-    # Example 295 (known broken)
+    # Example 295
     input = "- foo\n - bar\n  - baz\n   - boo\n"
     md = Markdown.parse(input; flavor=:github)
     expected = "<ul>\n<li>foo</li>\n<li>bar</li>\n<li>baz</li>\n<li>boo</li>\n</ul>\n"
     actual = Markdown.html(md)
-    expected == actual && push!(now_passing, 295)
+    @test expected == actual
 
     # Example 296 (known broken)
     input = "10) foo\n    - bar\n"
@@ -2561,33 +2550,33 @@ end
     actual = Markdown.html(md)
     @test expected == actual
 
-    # Example 310 (known broken)
+    # Example 310
     input = "- a\n - b\n  - c\n   - d\n  - e\n - f\n- g\n"
     md = Markdown.parse(input; flavor=:github)
     expected = "<ul>\n<li>a</li>\n<li>b</li>\n<li>c</li>\n<li>d</li>\n<li>e</li>\n<li>f</li>\n<li>g</li>\n</ul>\n"
     actual = Markdown.html(md)
-    expected == actual && push!(now_passing, 310)
+    @test expected == actual
 
-    # Example 311 (known broken)
+    # Example 311
     input = "1. a\n\n  2. b\n\n   3. c\n"
     md = Markdown.parse(input; flavor=:github)
     expected = "<ol>\n<li>\n<p>a</p>\n</li>\n<li>\n<p>b</p>\n</li>\n<li>\n<p>c</p>\n</li>\n</ol>\n"
     actual = Markdown.html(md)
-    expected == actual && push!(now_passing, 311)
+    @test expected == actual
 
-    # Example 312 (known broken)
+    # Example 312
     input = "- a\n - b\n  - c\n   - d\n    - e\n"
     md = Markdown.parse(input; flavor=:github)
     expected = "<ul>\n<li>a</li>\n<li>b</li>\n<li>c</li>\n<li>d\n- e</li>\n</ul>\n"
     actual = Markdown.html(md)
-    expected == actual && push!(now_passing, 312)
+    @test expected == actual
 
-    # Example 313 (known broken)
+    # Example 313
     input = "1. a\n\n  2. b\n\n    3. c\n"
     md = Markdown.parse(input; flavor=:github)
     expected = "<ol>\n<li>\n<p>a</p>\n</li>\n<li>\n<p>b</p>\n</li>\n</ol>\n<pre><code>3. c\n</code></pre>\n"
     actual = Markdown.html(md)
-    expected == actual && push!(now_passing, 313)
+    @test expected == actual
 
     # Example 314
     input = "- a\n- b\n\n- c\n"

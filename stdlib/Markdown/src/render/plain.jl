@@ -21,8 +21,8 @@ end
 
 function plain(io::IO, code::Code)
     # If the code includes a fenced block this will break parsing,
-    # so it must be enclosed by a longer ````-sequence.
-    n = mapreduce(m -> length(m.match), max, eachmatch(r"^`+"m, code.code); init=2) + 1
+    # so it must be enclosed by a longer ````-sequence. `\K` drops the indentation.
+    n = mapreduce(m -> length(m.match), max, eachmatch(r"^ {0,3}\K`+"m, code.code); init=2) + 1
     println(io, "`" ^ n, code.language)
     println(io, code.code)
     println(io, "`" ^ n)
