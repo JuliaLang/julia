@@ -22,6 +22,7 @@ function GitTree(repo::GitRepo, tree_oid::GitHash)
     ensure_initialized()
     tree_out = Ref{Ptr{Cvoid}}(C_NULL)
     oid_ptr = Ref(tree_oid)
+    @assert repo.ptr != C_NULL
     @check ccall((:git_tree_lookup, libgit2), Cint,
                  (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}, Ptr{GitHash}),
                  tree_out, repo, oid_ptr)
