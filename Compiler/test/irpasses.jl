@@ -1522,6 +1522,52 @@ let ci = code_typed1(optimize=false) do
     @test !any(@nospecialize(stmt)->isa(stmt, Core.GotoIfNot), ir.stmts.stmt)
 end
 
+# but if the constant is not a `Bool`, it must not become an expression in the branch, which has
+# to throw. The `Symbol` was evaluated as a global variable
+symbol_condition = true
+mutable struct SymbolCondition
+    flag::Any
+end
+symbol_condition_caller() = SymbolCondition(:symbol_condition).flag ? 1 : 2
+@test_throws TypeError symbol_condition_caller()
+let code = Any[
+        # Block 1
+        GotoIfNot(Argument(2), 3),
+        # Block 2
+        ReturnNode(1),
+        # Block 3
+        ReturnNode(2),
+    ]
+    for val in (:symbol_condition, GlobalRef(@__MODULE__, :symbol_condition), SSAValue(1), nothing)
+        ir = make_ircode(copy(code); slottypes=Any[Tuple{}, Core.Const(val)])
+        ir = Compiler.compact!(ir, true)
+        Compiler.verify_ir(ir)
+        @test ir.stmts.stmt[1] === GotoIfNot(Argument(2), 3)
+    end
+    # The statement that computes the condition is still used
+    let ir = make_ircode(Any[
+            # Block 1
+            Expr(:call, GlobalRef(Core, :typeassert), Argument(2), GlobalRef(Core, :String)),
+            GotoIfNot(SSAValue(1), 4),
+            # Block 2
+            ReturnNode(1),
+            # Block 3
+            ReturnNode(2),
+        ]; slottypes=Any[Tuple{}, Any], ssavaluetypes=Any[Core.Const("not a Bool"), Any, Any, Any])
+        ir.stmts[1][:flag] |= Compiler.IR_FLAGS_REMOVABLE
+        ir = Compiler.compact!(ir, true)
+        Compiler.verify_ir(ir)
+        @test iscall((ir, typeassert), ir.stmts.stmt[1])
+        @test ir.stmts.stmt[2] === GotoIfNot(SSAValue(1), 3)
+    end
+    for val in (true, false)
+        ir = make_ircode(copy(code); slottypes=Any[Tuple{}, Core.Const(val)])
+        ir = Compiler.compact!(ir, true)
+        Compiler.verify_ir(ir)
+        @test !any(@nospecialize(stmt) -> isa(stmt, GotoIfNot), ir.stmts.stmt)
+    end
+end
+
 # Test that adce_pass! can drop phi node uses that can be concluded unused
 # from PiNode analysis.
 let src = @eval Module() begin

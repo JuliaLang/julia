@@ -1707,9 +1707,12 @@ function process_node!(compact::IncrementalCompact, result_idx::Int, inst::Instr
             if !isa(cond, Bool)
                 condT = widenconditional(argextype(cond, compact))
                 isa(condT, Const) || @goto bail
+                condval = condT.val
+                # Leave the condition as it is if the branch throws: `condval` can be a `Symbol`
+                # or another value that would be evaluated here
+                isa(condval, Bool) || @goto bail
                 kill_current_use!(compact, cond)
-                cond = condT.val
-                isa(cond, Bool) || @goto bail
+                cond = condval
             end
             if cond
                 ssa_rename[idx] = nothing
