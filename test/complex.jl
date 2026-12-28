@@ -1182,6 +1182,19 @@ end
     @test (2+0im)^(-21//10) === (2//1+0im)^(-21//10) === 2^-2.1 - 0.0im
 end
 
+@testset "abstract component type" begin
+    for T in (AbstractFloat, Real)
+        for z in (1.0+2.0im, 2.0+0.0im, -2.0+0.0im, 0.0+0.0im), p in (1.5+1.0im, 1.5+0.0im, 2.0+0.0im, 0.0+0.0im)
+            @test Complex{T}(z)^p === z^p
+        end
+        for f in (float, sqrt, log, tanh, atanh)
+            @test f(Complex{T}(0.5, 0.25)) === f(0.5+0.25im)
+            # components of different types
+            @test f(Complex{T}(big(0.5), 0.25))::Complex{BigFloat} == f(big(0.5+0.25im))
+        end
+    end
+end
+
 @testset "more cpow" begin
     # for testing signs of zeros, it is useful to convert ±0.0 to ±1e-15
     zero2small(r::Real) = iszero(r) ? copysign(1e-15, r) : r

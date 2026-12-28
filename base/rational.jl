@@ -229,7 +229,12 @@ big(z::Complex{<:Rational{<:Integer}}) = Complex{Rational{BigInt}}(z)
 
 promote_rule(::Type{Rational{T}}, ::Type{S}) where {T<:Integer,S<:Integer} = Rational{promote_type(T,S)}
 promote_rule(::Type{Rational{T}}, ::Type{Rational{S}}) where {T<:Integer,S<:Integer} = Rational{promote_type(T,S)}
-promote_rule(::Type{Rational{T}}, ::Type{S}) where {T<:Integer,S<:AbstractFloat} = promote_type(T,S)
+function promote_rule(::Type{Rational{T}}, ::Type{S}) where {T<:Integer,S<:AbstractFloat}
+    P = promote_type(T,S)
+    # If `T` or `S` is abstract, `P` may be `Real`. Both arguments are `Real` already, so
+    # `promote` could not change them, but every `Rational` converts to an `AbstractFloat`.
+    return AbstractFloat <: P ? AbstractFloat : P
+end
 
 widen(::Type{Rational{T}}) where {T} = Rational{widen(T)}
 
