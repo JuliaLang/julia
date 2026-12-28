@@ -546,6 +546,11 @@ A `generic` or empty CPU name means the basic required feature set of the target
 which is at least the architecture the C/C++ runtime is compiled with. Each string
 is interpreted by LLVM.
 
+The process that builds an image also runs code for the first target, so that target is
+limited to the CPU features of the machine that builds the image. To build an image for a
+machine with more features, put a target that the building machine can run first, as in
+`generic;skylake-avx512,clone_all`.
+
 !!! note
     Package images can only target the same or more specific CPU features than
     their base system image.

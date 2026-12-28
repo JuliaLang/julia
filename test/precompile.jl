@@ -2714,6 +2714,30 @@ if Base.get_bool_env("CI", false) && (Sys.ARCH === :x86_64 || Sys.ARCH === :aarc
     end
 end
 
+# The process that writes a package image also runs code for the first target, so that target
+# is limited to the features of the host, but the other targets are not (issue #65613)
+if Sys.ARCH === :x86_64 && Base.JLOptions().use_pkgimages == 1
+    precompile_test_harness("First CPU target beyond the host") do load_path
+        write(joinpath(load_path, "FirstTarget.jl"),
+              """
+              module FirstTarget
+              @noinline f(x) = x & (x + 1) # one instruction with TBM
+              const y = f(11)
+              end
+              """)
+        # Only some old AMD CPUs have TBM
+        ji, _ = withenv("JULIA_CPU_TARGET" => "native,tbm;native,tbm,clone_all") do
+            Base.compilecache(Base.PkgId("FirstTarget"))
+        end
+        targets = Base.parse_image_targets(Base.parse_cache_header(ji)[6])
+        host_has_tbm = occursin("+tbm", ccall(:jl_get_cpu_features, String, ()))
+        @test occursin("+tbm", targets[1].features_en) == host_has_tbm
+        @test occursin("+tbm", targets[2].features_en)
+        @eval using FirstTarget
+        @test invokelatest(() -> FirstTarget.y) == 8
+    end
+end
+
 precompile_test_harness("No backedge precompile") do load_path
     # Test that the system doesn't accidentally forget to revalidate a method without backedges
     write(joinpath(load_path, "NoBackEdges.jl"),
