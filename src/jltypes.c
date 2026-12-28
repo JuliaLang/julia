@@ -762,6 +762,33 @@ STATIC_INLINE int is_value_param(jl_value_t *p) JL_NOTSAFEPOINT
 }
 
 static int datatype_name_cmp(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT;
+static int value_param_cmp(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT;
+static int param_name_cmp(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT;
+
+// `datatype_name_cmp`, but `Type{T}` and `TypeEgal{T}` are ordered like datatypes with the
+// name of their kind, `Core.TypeEq` or `Core.TypeEgal`, and the parameter `T`
+static int type_name_cmp(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
+{
+    int Ta = jl_is_some_Type(a), Tb = jl_is_some_Type(b);
+    if (Ta && Tb && jl_typeof(a) == jl_typeof(b))
+        return param_name_cmp(jl_some_Type_T(a), jl_some_Type_T(b));
+    return datatype_name_cmp(Ta ? jl_typeof(a) : a, Tb ? jl_typeof(b) : b);
+}
+
+// order two type parameters; 0 if they are equal or not compared, such as a datatype and
+// a UnionAll, or anything with a typevar or a `Union`
+static int param_name_cmp(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
+{
+    if (a == b)
+        return 0;
+    if ((jl_is_datatype(a) || jl_is_some_Type(a)) && (jl_is_datatype(b) || jl_is_some_Type(b)))
+        return type_name_cmp(a, b);
+    if (jl_is_unionall(a) && jl_is_unionall(b))
+        return type_name_cmp(jl_unwrap_unionall(a), jl_unwrap_unionall(b));
+    if (is_value_param(a) && is_value_param(b))
+        return value_param_cmp(a, b);
+    return 0;
+}
 
 // order two value type parameters by their type, then by value; 0 if there is
 // no deterministic order
@@ -801,36 +828,19 @@ static int datatype_name_cmp(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
         return cmp;
     // compare up to 3 type parameters
     for (int i = 0; i < 3 && i < jl_nparams(a); i++) {
-        jl_value_t *ap = jl_tparam(a, i);
-        jl_value_t *bp = jl_tparam(b, i);
-        if (ap == bp) {
-            continue;
-        }
-        else if (jl_is_datatype(ap) && jl_is_datatype(bp)) {
-            cmp = datatype_name_cmp(ap, bp);
-            if (cmp != 0)
-                return cmp;
-        }
-        else if (jl_is_unionall(ap) && jl_is_unionall(bp)) {
-            cmp = datatype_name_cmp(jl_unwrap_unionall(ap), jl_unwrap_unionall(bp));
-            if (cmp != 0)
-                return cmp;
-        }
-        else if (is_value_param(ap) && is_value_param(bp)) {
-            cmp = value_param_cmp(ap, bp);
-            if (cmp != 0)
-                return cmp;
-        }
-        else {
-            // give up
-            cmp = 0;
-        }
+        cmp = param_name_cmp(jl_tparam(a, i), jl_tparam(b, i));
+        if (cmp != 0)
+            return cmp;
     }
     return cmp;
 }
 
 // sort singletons first, then DataTypes, then UnionAlls,
 // ties broken alphabetically including module name & type parameters
+//
+// `Type{T}` is sorted like a DataType, and typevars come last. This order decides how
+// typevars are bound: `foo(Int)` with `foo(::Union{T, Type{<:T}}) where T` matches both
+// components, and the first one, `Type{<:T}`, gives `T = Int`.
 static int union_sort_cmp(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
 {
     if (a == NULL)
@@ -838,6 +848,8 @@ static int union_sort_cmp(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
     if (b == NULL)
         return -1;
     if (jl_is_datatype(a)) {
+        if (jl_is_some_Type(b))
+            return jl_is_datatype_singleton((jl_datatype_t*)a) || jl_isbits(a) ? -1 : type_name_cmp(a, b);
         if (!jl_is_datatype(b))
             return -1;
         if (jl_is_datatype_singleton((jl_datatype_t*)a)) {
@@ -862,23 +874,10 @@ static int union_sort_cmp(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
     }
     else {
         if (jl_is_datatype(b))
-            return 1;
-        // `Type{T}`/`TypeEgal{T}` wrappers sort like the `Type` datatypes they
-        // used to be: after other datatypes, but before typevars and unionalls,
-        // so that e.g. `Union{T, Type{T}}` keeps its historical component order
-        // (the subtype environment binds a variable from the first matching
-        // branch, and `foo(::Union{T, Type{T}}) where T` must bind `T` from the
-        // `Type{T}` component when both match, #62141)
-        if (jl_is_some_Type(a)) {
-            if (!jl_is_some_Type(b))
-                return -1;
-            // order two wrappers by their parameters, as the parameter
-            // comparison loop used to
-            return datatype_name_cmp(jl_some_Type_T(a), jl_some_Type_T(b));
-        }
-        if (jl_is_some_Type(b))
-            return 1;
-        return datatype_name_cmp(jl_unwrap_unionall(a), jl_unwrap_unionall(b));
+            return jl_is_some_Type(a) ? -union_sort_cmp(b, a) : 1;
+        if (jl_is_some_Type(a) != jl_is_some_Type(b))
+            return jl_is_some_Type(a) ? -1 : 1;
+        return type_name_cmp(jl_unwrap_unionall(a), jl_unwrap_unionall(b));
     }
 }
 

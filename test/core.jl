@@ -6769,6 +6769,12 @@ end
 @test Base.uniontypes(Union{Val{:b}, Val{:a}}) == Any[Val{:a}, Val{:b}]
 @test Base.uniontypes(Union{Val{:a}, Val{1}}) == Any[Val{1}, Val{:a}]
 @test Union{Pair{Val{1}, Val{2}}, Pair{Val{2}, Val{1}}} === Union{Pair{Val{2}, Val{1}}, Pair{Val{1}, Val{2}}}
+# `Type{T}` is sorted by name like a datatype, and a typevar comes after it
+f_union_order(::Union{T, Type{<:T}}) where {T} = T
+@test f_union_order(Int) === Int
+g_union_order(::Union{UnionAll, Type{T}}) where {T} = T
+@test g_union_order(Vector) === Vector
+@test Base.uniontypes(Union{Ref{UnionAll}, Ref{Type{Int}}}) == Any[Ref{Type{Int}}, Ref{UnionAll}]
 
 # issue 18933
 module GlobalDef18933
