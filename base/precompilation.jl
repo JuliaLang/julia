@@ -1688,12 +1688,12 @@ function keyboard_tip(s::BackgroundPrecompileState)
 end
 
 function monitor_background_precompile(io::IO = stderr, detachable::Bool = true, wait_for_pkg::Union{Nothing, PkgId} = nothing;
-                                       key_controls::Union{Bool, Nothing} = nothing)
-    _monitor_background_precompile(unstable_iocontext(io), detachable, wait_for_pkg; key_controls)
+                                       key_controls::Union{Bool, Nothing} = nothing, run::Union{Task, Nothing} = nothing)
+    _monitor_background_precompile(unstable_iocontext(io), detachable, wait_for_pkg; key_controls, run)
 end
 
 function _monitor_background_precompile(io::IOContext{IO}, detachable::Bool, wait_for_pkg::Union{Nothing, PkgId};
-                                        key_controls::Union{Bool, Nothing})
+                                        key_controls::Union{Bool, Nothing}, run::Union{Task, Nothing})
     # By default only enable key controls when this task is the foreground task (see #61563, #61698).
     # Falls back to roottask when no foreground task is registered (e.g. non-REPL interactive scripts).
     foreground = current_task() === something(Base.foreground_task(), Base.roottask)
@@ -1703,7 +1703,13 @@ function _monitor_background_precompile(io::IOContext{IO}, detachable::Bool, wai
 
     @lock BG begin
         completed_at = BG.completed_at
+        # The run to monitor. It is over when `BG.task` is no longer this task. `BG.completed_at`
+        # doesn't tell, since the next run can start, and reset it, before anyone here looks at it.
         task = BG.task
+        # The `run` that the caller waits for, or the one that was compiling the package, can be over
+        # already, and another one can have started, for example while the caller printed a message.
+        over = run !== nothing ? task !== run : wait_for_pkg !== nothing && !is_package_pending(wait_for_pkg)
+        over && return
     end
 
     if task === nothing || istaskdone(task)
@@ -1770,12 +1776,12 @@ function _monitor_background_precompile(io::IOContext{IO}, detachable::Bool, wai
                 end
                 try
                     while true
-                        completed = @lock BG (BG.completed_at !== nothing)
+                        completed = @lock BG (BG.task !== task)
                         if completed || exit_requested[] || cancel_requested[] || interrupt_requested[]
                             break
                         end
                         Base.wait_readnb(stdin, 1)
-                        completed = @lock BG (BG.completed_at !== nothing)
+                        completed = @lock BG (BG.task !== task)
                         if completed || exit_requested[] || cancel_requested[] || interrupt_requested[]
                             break
                         end
@@ -1888,7 +1894,7 @@ function _monitor_background_precompile(io::IOContext{IO}, detachable::Bool, wai
                 # and drain_work_channel! hasn't processed it).
                 # Also check completed_pkgids in case the package was added and
                 # removed before we started watching.
-                while get(BG.pending_pkgids, wait_for_pkg, 0) == 0 && wait_for_pkg ∉ BG.completed_pkgids && BG.completed_at === nothing
+                while get(BG.pending_pkgids, wait_for_pkg, 0) == 0 && wait_for_pkg ∉ BG.completed_pkgids && BG.task === task
                     wait(BG.pkg_done)
                 end
                 # Now wait for it to finish
@@ -1912,7 +1918,7 @@ function _monitor_background_precompile(io::IOContext{IO}, detachable::Bool, wai
         # Wait for task completion or user action
         @lock BG.task_done begin
             while !exit_requested[] && !cancel_requested[] && !interrupt_requested[]
-                BG.completed_at !== nothing && break
+                BG.task !== task && break
                 wait(BG.task_done)
             end
         end
@@ -2017,15 +2023,8 @@ function launch_background_precompile(pkgs::Union{Vector{String}, Vector{PkgId}}
                                        skip_dependents::Bool,
                                        force::Bool,
                                        force_stdlibs::Bool)
-    # Stop any existing background precompilation
-    @lock BG begin
-        if BG.task !== nothing && !istaskdone(BG.task)
-            BG.interrupt_requested = true
-            @lock BG.task_done notify(BG.task_done)
-        end
-    end
-
-    # Wait for previous task to complete
+    # Wait for the previous task to complete. It takes no more requests, but can still be
+    # precompiling for those that were merged into it, so don't interrupt it.
     old_task = @lock BG BG.task
     if old_task !== nothing
         wait(old_task)
@@ -2142,6 +2141,7 @@ function _precompilepkgs(pkgs::Union{Vector{String}, Vector{PkgId}},
                 req = PrecompileRequest(copy(pkgs), internal_call, strict, warn_loaded, timing, _from_loading, _reasons,
                                         configs, io, fancyprint′, manifest, ignore_loaded, detachable,
                                         skip_dependents, force, force_stdlibs, Channel{Any}(1), loading_cache)
+                run_task = BG.task
                 try
                     # Enable verbose before enqueueing, and only ever turn it on so a
                     # non-verbose merge doesn't disable an already-verbose run.
@@ -2179,7 +2179,7 @@ function _precompilepkgs(pkgs::Union{Vector{String}, Vector{PkgId}},
             nothing
         end
         try
-            monitor_background_precompile(io, detachable, wait_for_pkg)
+            monitor_background_precompile(io, detachable, wait_for_pkg; run=run_task)
             # The monitor can return before the result is there, for example if the run has already
             # completed the package for another request. The run puts the result when the jobs of this
             # request are done.
@@ -2198,7 +2198,7 @@ function _precompilepkgs(pkgs::Union{Vector{String}, Vector{PkgId}},
     end
 
     # Launched new task — wait for full completion
-    monitor_background_precompile(io, detachable)
+    monitor_background_precompile(io, detachable; run=run_task)
 
     (@lock BG BG.task === run_task) && return nothing # detached
     ret, ex = fetch(run_task)
@@ -3117,7 +3117,8 @@ end
 function drain_work_channel!(s::PrecompileSession, work_channel::Channel{PrecompileRequest})
     drainer = Threads.@spawn :samepool begin
         while true
-            isopen(work_channel) || break
+            # when the channel is closed, there can still be requests in it
+            (isopen(work_channel) || isready(work_channel)) || break
             should_stop(s) && break
             request = try; take!(work_channel); catch; break; end
             waiter_spawned = false

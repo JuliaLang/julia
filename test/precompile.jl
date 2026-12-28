@@ -4701,6 +4701,141 @@ precompile_test_harness("Preferences hash collision (issue #59344), part 2") do 
     end
 end
 
+# A request that was merged into a run doesn't wait for the next run, which can start while the request
+# still prints its message
+struct GatedIO <: IO
+    reached::Base.Event
+    gate::Base.Event
+end
+Base.unsafe_write(io::GatedIO, ::Ptr{UInt8}, n::UInt) = (notify(io.reached); wait(io.gate); Int(n))
+@testset "precompilation run that starts before a merged request monitors its own" begin
+    mkdepottempdir() do depot
+        flagfile(name) = joinpath(depot, name)
+        names = ("FirstPkg", "MergedPkg", "NextPkg")
+        project_path = write_precompile_env(depot, [(name, "c1900000-0000-0000-0000-00000000001$i", String[]) for (i, name) in enumerate(names)])
+        for name in ("FirstPkg", "NextPkg")
+            write_blocking_pkg(depot, name, String[], flagfile("started_$name"), flagfile("signal_$name"))
+        end
+        with_precompile_env(depot, project_path) do
+            request(name, io=devnull) = @async Base.Precompilation.precompilepkgs([Base.identify_package(name)]; _from_loading=true, io)
+            io = GatedIO(Base.Event(), Base.Event())
+            try
+                first = request("FirstPkg")
+                wait_until(() -> isfile(flagfile("started_FirstPkg")) || istaskdone(first))
+                merged = request("MergedPkg", io)
+                wait(io.reached)
+                touch(flagfile("signal_FirstPkg"))
+                wait(first)
+                next = request("NextPkg")
+                wait_until(() -> isfile(flagfile("started_NextPkg")) || istaskdone(next))
+                notify(io.gate)
+                @test timedwait(() -> istaskdone(merged), 20) === :ok
+                @test !istaskdone(next)
+                touch(flagfile("signal_NextPkg"))
+                @test occursin("MergedPkg", only(fetch(merged)))
+                wait(next)
+            finally
+                foreach(name -> touch(flagfile("signal_$name")), names)
+                notify(io.gate)
+            end
+        end
+    end
+end
+
+# When the packages that a run was started for are done, it goes on with those of merged requests, but
+# takes no more requests. The next request then waits for the run and doesn't interrupt it.
+@testset "precompilepkgs request during the merged part of a run" begin
+    mkdepottempdir() do depot
+        flagfile(name) = joinpath(depot, name)
+        names = ("FirstPkg", "MergedPkg", "LatePkg")
+        project_path = write_precompile_env(depot, [(name, "c1300000-0000-0000-0000-00000000000$i", String[]) for (i, name) in enumerate(names)])
+        for name in ("FirstPkg", "MergedPkg")
+            write_blocking_pkg(depot, name, String[], flagfile("started_$name"), flagfile("signal_$name"))
+        end
+        with_precompile_env(depot, project_path) do
+            (; BG, launch_lock) = Base.Precompilation
+            request(name) = @async Base.Precompilation.precompilepkgs([Base.identify_package(name)];
+                _from_loading=true, ignore_loaded=false, io=IOBuffer(), fancyprint=false)
+            requests = Task[]
+            try
+                for name in ("FirstPkg", "MergedPkg")
+                    push!(requests, request(name))
+                    wait_until(() -> isfile(flagfile("started_$name")) || istaskdone(requests[1]))
+                end
+                touch(flagfile("signal_FirstPkg"))
+                wait_until(() -> !isopen(BG.work_channel))
+                push!(requests, request("LatePkg"))
+                wait_until(() -> islocked(launch_lock) || istaskdone(requests[3]))
+            finally
+                foreach(name -> touch(flagfile("signal_$name")), names)
+            end
+            for (name, t) in zip(names, requests)
+                @test occursin(name, only(fetch(t)))
+            end
+        end
+    end
+end
+
+# The requests that are still in the queue when a run stops taking more are handled as well
+@testset "requests that are queued when a run stops taking more" begin
+    mkdepottempdir() do depot
+        project_path = write_precompile_env(depot, [("FirstPkg", "c2000000-0000-0000-0000-000000000001", String[])])
+        with_precompile_env(depot, project_path) do
+            (; BG, precompilepkgs) = Base.Precompilation
+            request() = @async precompilepkgs(["FirstPkg"]; io=devnull)
+            wait(request()) # so that the next run is short
+            channel = BG.work_channel
+            requests = [request()]
+            while BG.work_channel === channel || isopen(BG.work_channel)
+                append!(requests, [request() for _ in 1:3])
+                yield()
+            end
+            @test all(t -> only(fetch(t)) isa String, requests)
+        end
+    end
+end
+
+# A run can start as soon as the one before it ends. The call that started the earlier one, here
+# reading the keys of a terminal, still notices the end.
+if !Sys.iswindows() # child-on-fake-pty tests are skipped on Windows (see misc.jl)
+    @testset "precompilation run that starts when another one ends" begin
+        isdefined(Main, :FakePTYs) || @eval Main include("testhelpers/FakePTYs.jl")
+        mkdepottempdir() do depot
+            project_path = write_precompile_env(depot, [
+                ("FirstPkg", "c1900000-0000-0000-0000-000000000001", String[]),
+                ("LatePkg", "c1900000-0000-0000-0000-000000000002", String[])])
+            script = """
+                (; BG, precompilepkgs) = Base.Precompilation
+                load(name) = precompilepkgs([Base.identify_package(name)]; _from_loading=true, ignore_loaded=false)
+                channel = BG.work_channel
+                late = @async begin
+                    while BG.work_channel === channel || isopen(BG.work_channel)
+                        yield()
+                    end
+                    load("LatePkg")
+                end
+                try load("FirstPkg") catch end
+                wait(late; throw=false)
+                exit()
+                """
+            cmd = addenv(`$(Base.julia_cmd()) --startup-file=no -i --project=$project_path -e $script`,
+                         "JULIA_DEPOT_PATH" => depot, "TERM" => "dumb")
+            pts, ptm = Main.FakePTYs.open_fake_pty()
+            p = run(cmd, pts, pts, pts; wait=false)
+            Base.close_stdio(pts)
+            timeout = Timer(_ -> kill(p, Base.SIGKILL), 300)
+            try
+                read(ptm)
+            catch # EIO once the child has closed its end of the pty
+            end
+            wait(p)
+            close(timeout)
+            close(ptm)
+            @test success(p)
+        end
+    end
+end
+
 # Workspace sub-environment precompilation should not precompile packages from other sub-environments
 @testset "workspace sub-environment precompilation scoping" begin
     mkdepottempdir() do depot
