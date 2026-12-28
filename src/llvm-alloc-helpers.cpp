@@ -131,6 +131,7 @@ JL_USED_FUNC void AllocUseInfo::dump(llvm::raw_ostream &OS)
     OS << "addrescaped: " << addrescaped << '\n';
     OS << "returned: " << returned << '\n';
     OS << "haserror: " << haserror << '\n';
+    OS << "usedoutside: " << usedoutside << '\n';
     OS << "hasload: " << hasload << '\n';
     OS << "haspreserve: " << haspreserve << '\n';
     OS << "hasunknownmem: " << hasunknownmem << '\n';
@@ -426,6 +427,9 @@ void jl_alloc::runEscapeAnalysis(llvm::CallInst *I, EscapeAnalysisRequiredArgs r
             if (!check_inst(inst, use))
                 return;
             required.use_info.uses.insert(inst);
+        }
+        else {
+            required.use_info.usedoutside = true;
         }
         if (cur.use_it == cur.use_end) {
             if (required.check_stack.empty())

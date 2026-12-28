@@ -13,6 +13,7 @@
 #include <llvm/Analysis/ScalarEvolution.h>
 #include <llvm/ADT/Statistic.h>
 #include <llvm/IR/Dominators.h>
+#include <llvm/IR/PatternMatch.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Transforms/Utils/LoopUtils.h>
 
@@ -24,6 +25,7 @@
 #define DEBUG_TYPE "julia-licm"
 
 using namespace llvm;
+using namespace llvm::PatternMatch;
 
 STATISTIC(HoistedPreserveBegin, "Number of gc_preserve_begin instructions hoisted out of a loop");
 STATISTIC(SunkPreserveEnd, "Number of gc_preserve_end instructions sunk out of a loop");
@@ -121,6 +123,19 @@ static bool makeLoopInvariant(Loop *L, Value *V, bool &Changed, Instruction *Ins
   if (Instruction *I = dyn_cast<Instruction>(V))
     return makeLoopInvariant(L, I, Changed, InsertPt, MSSAU, SE);
   return true; // All non-instructions are loop-invariant.
+}
+
+// Check if an exception caught by the `setjmp` call `sj` may continue in the loop. It can't if
+// the handler always leaves the loop, e.g. to rethrow the exception after a `finally`.
+static bool continuesInLoop(Loop *L, CallInst *sj) {
+    Value *cond;
+    BasicBlock *true_bb, *false_bb;
+    if (match(sj->getParent()->getTerminator(), m_Br(m_Value(cond), true_bb, false_bb))) {
+        auto *cmp = dyn_cast<ICmpInst>(cond);
+        if (cmp && cmp->isEquality() && cmp->getOperand(0) == sj && match(cmp->getOperand(1), m_Zero()))
+            return L->contains(cmp->getPredicate() == ICmpInst::ICMP_EQ ? false_bb : true_bb);
+    }
+    return true;
 }
 
 struct JuliaLICM : public JuliaPassContext {
@@ -246,6 +261,26 @@ struct JuliaLICM : public JuliaPassContext {
             }
             bool always_reached = exits.finite && exit_pts.size() == exits.blocks.size();
             return std::make_pair(exit_pts, always_reached);
+        };
+
+        // Lazily check if an exception that is thrown after leaving the loop may be caught in
+        // it and continue there. The CFG has no edge for that.
+        // A `julia.cancellation_point` returns twice too, but only while its reset region is
+        // open. CancellationLowering closes the region before every store and every call that
+        // may have effects, so the object can't have been changed or stored since it was opened.
+        std::optional<bool> catches;
+        auto may_reenter = [&] {
+            if (!catches) {
+                catches = llvm::any_of(L->blocks(), [&](BasicBlock *bb) {
+                    return llvm::any_of(*bb, [&](Instruction &I) {
+                        auto *CI = dyn_cast<CallInst>(&I);
+                        return CI && CI->canReturnTwice() &&
+                               CI->getCalledOperand() != cancel_point_func &&
+                               continuesInLoop(L, CI);
+                    });
+                });
+            }
+            return *catches;
         };
 
         bool changed = false;
@@ -425,6 +460,16 @@ struct JuliaLICM : public JuliaPassContext {
                             return OptimizationRemarkMissed(DEBUG_TYPE, "Escape", call)
                                 << "not hoisting gc allocation " << ore::NV("GC Allocation", call)
                                 << " because it may have an object stored to it";
+                        });
+                        continue;
+                    }
+                    if (use_info.usedoutside && may_reenter()) {
+                        // An exception thrown after the loop can start the next iteration,
+                        // which must not get the object that was used after the loop
+                        REMARK([&](){
+                            return OptimizationRemarkMissed(DEBUG_TYPE, "Escape", call)
+                                << "not hoisting gc allocation " << ore::NV("GC Allocation", call)
+                                << " because an exception may continue in the loop after its use outside";
                         });
                         continue;
                     }

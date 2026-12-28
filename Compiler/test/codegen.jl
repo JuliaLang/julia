@@ -2411,3 +2411,21 @@ msan_abi_cfunction() = @cfunction(msan_abi_callback, Cdouble, (Cint, MSanABIPair
         @test occursin("call void @__msan_warning_with_origin_noreturn", ir)
     end
 end
+
+# An exception thrown after LLVM's loop was left continues in the loop, whose next iteration
+# must not get the same object again
+function loop_try_refs(ns)
+    out = Ref{Int}[]
+    for n in ns
+        try
+            r = Ref(n)
+            if n < 0
+                push!(out, r)
+                error()
+            end
+        catch
+        end
+    end
+    return out
+end
+@test getindex.(loop_try_refs([-1, -2])) == [-1, -2]

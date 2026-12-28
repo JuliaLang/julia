@@ -226,6 +226,61 @@ return:
   ret {} addrspace(10)* %alloc
 }
 
+; COM: An exception that `@use` throws after the loop continues at the setjmp in the loop. The next
+; COM: iteration then needs a new object if `@use` got the last one, but not if it stayed in the loop.
+; CHECK-LABEL: @julia_setjmp_continues_loop
+define void @julia_setjmp_continues_loop(ptr %buf) {
+top:
+  %pgcstack = call ptr @julia.get_pgcstack()
+; CHECK: preheader:
+; CHECK-NEXT: %local = call noalias nonnull ptr addrspace(10) @julia.gc_alloc_obj
+  br label %preheader
+preheader:
+  br label %loop
+; CHECK: loop:
+; CHECK-NEXT: %escaped = call noalias nonnull ptr addrspace(10) @julia.gc_alloc_obj
+loop:
+  %escaped = call noalias nonnull ptr addrspace(10) @julia.gc_alloc_obj(ptr nonnull %pgcstack, i64 8, ptr addrspace(10) @tag)
+  %local = call noalias nonnull ptr addrspace(10) @julia.gc_alloc_obj(ptr nonnull %pgcstack, i64 8, ptr addrspace(10) @tag)
+  store i64 1, ptr addrspace(10) %local, align 8
+  %val = call i32 @sigsetjmp(ptr %buf, i32 0) returns_twice
+  %caught = icmp ne i32 %val, 0
+  br i1 %caught, label %loop, label %return
+return:
+  call void @use(ptr addrspace(10) %escaped)
+  ret void
+}
+
+; COM: No iteration can follow the use here: the handler always leaves the loop, and a cancellation
+; COM: point doesn't return again after the object may have escaped.
+; CHECK-LABEL: @julia_setjmp_leaves_loop
+define void @julia_setjmp_leaves_loop(ptr %buf, i1 zeroext %ret) {
+top:
+  %pgcstack = call ptr @julia.get_pgcstack()
+; CHECK: preheader:
+; CHECK-NEXT: %alloc = call noalias nonnull ptr addrspace(10) @julia.gc_alloc_obj
+  br label %preheader
+preheader:
+  br label %loop
+loop:
+  %code = call i32 @julia.cancellation_point()
+  %alloc = call noalias nonnull ptr addrspace(10) @julia.gc_alloc_obj(ptr nonnull %pgcstack, i64 8, ptr addrspace(10) @tag)
+  %val = call i32 @sigsetjmp(ptr %buf, i32 0) returns_twice
+  %nothrow = icmp eq i32 %val, 0
+  br i1 %nothrow, label %try, label %catch
+try:
+  br i1 %ret, label %return, label %loop
+return:
+  call void @use(ptr addrspace(10) %alloc)
+  ret void
+catch:
+  ret void
+}
+
+declare i32 @julia.cancellation_point() returns_twice
+
+declare i32 @sigsetjmp(ptr, i32) returns_twice
+
 ; Function Attrs: allocsize(1)
 declare noalias nonnull {} addrspace(10)* @julia.gc_alloc_obj({}**, i64, {} addrspace(10)*) #1
 
