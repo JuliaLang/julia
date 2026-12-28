@@ -827,6 +827,31 @@ end
             @test_throws OverflowError binomial(n, k)
         end
     end
+    # 128-bit types, up to the largest n for which binomial(n, k) fits (issue #31093)
+    binomial_allocated(n, k) = @allocated binomial(n, k)
+    for T in (Int128, UInt128), k in 2:65
+        n, toolarge = big(2k), big(2)^65
+        while toolarge - n > 1
+            m = (n + toolarge) ÷ 2
+            if binomial(m, k) <= typemax(T)
+                n = m
+            else
+                toolarge = m
+            end
+        end
+        exact = T(binomial(n, k))
+        @test binomial(T(n), T(k)) === exact
+        @test binomial(T(n), T(n - k)) === exact
+        @test binomial(T(2k), T(k)) === T(binomial(big(2k), k))
+        @test_throws OverflowError binomial(T(n + 1), T(k))
+        if T <: Signed
+            @test binomial(T(k - 1 - n), T(k)) === (iseven(k) ? exact : -exact)
+            @test_throws OverflowError binomial(T(k - 2 - n), T(k))
+        end
+        # no BigInt
+        @test binomial_allocated(T(n), T(k)) == 0
+        @test binomial_allocated(T(2k), T(k)) == 0
+    end
     for x in ((false,false), (false,true), (true,false), (true,true))
         @test binomial(x...) == (x != (false,true))
     end
