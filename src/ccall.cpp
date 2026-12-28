@@ -1333,7 +1333,8 @@ static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nar
 // Returns ctx.types().T_prjlvalue
 static Value *box_ccall_result(jl_codectx_t &ctx, Value *result, Value *runtime_dt, jl_value_t *rt)
 {
-    // XXX: need to handle parameterized zero-byte types (singleton)
+    if (type_is_ghost(result->getType())) // a type without data, for which `jl_new_bits` reads nothing
+        return emit_new_bits(ctx, runtime_dt, Constant::getNullValue(getPointerTy(ctx.builder.getContext())));
     const DataLayout &DL = ctx.builder.GetInsertBlock()->getModule()->getDataLayout();
     result = zext_struct_helper(ctx, result, julia_memory_access_type(result->getType(), rt));
     unsigned nb = DL.getTypeAllocSize(result->getType());

@@ -2517,6 +2517,17 @@ empty_mutable_return() = ccall(:jl_flush_cstdio, EmptyMutableReturn, ())
 @test empty_mutable_return() isa EmptyMutableReturn
 @test empty_mutable_return() !== empty_mutable_return()
 
+# returning field-less structs whose type parameter is only known at run time
+struct EmptyReturnT{T} end
+mutable struct EmptyMutableReturnT{T} end
+@noinline empty_returns(::Type{T}) where {T} =
+    (ccall(:jl_flush_cstdio, EmptyReturnT{T}, ()), ccall(:jl_flush_cstdio, EmptyMutableReturnT{T}, ()))
+let T = Type{Type{Int}}, (x, y) = empty_returns(T)
+    @test x === EmptyReturnT{T}()
+    @test y isa EmptyMutableReturnT{T}
+    @test y !== empty_returns(T)[2]
+end
+
 @generated function generated_world_counter()
     return :($(Base.get_world_counter()))
 end
