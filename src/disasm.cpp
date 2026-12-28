@@ -1298,13 +1298,13 @@ jl_value_t *jl_dump_function_asm_impl(jl_llvmf_dump_t* dump, char emit_mc, const
             const MCAsmInfo &MAI = TM->getMCAsmInfo();
             const MCRegisterInfo &MRI = TM->getMCRegisterInfo();
             const MCInstrInfo &MII = *TM->getMCInstrInfo();
-            unsigned OutputAsmDialect = MAI.getAssemblerDialect();
+            // MAI refers to these options, and the AsmPrinter gets the dialect from there too
             if (!strcmp(asm_variant, "att"))
-                OutputAsmDialect = 0;
+                Options.OutputAsmVariant = 0;
             if (!strcmp(asm_variant, "intel"))
-                OutputAsmDialect = 1;
+                Options.OutputAsmVariant = 1;
             std::unique_ptr<MCInstPrinter> InstPrinter(TM->getTarget().createMCInstPrinter(
-                                                           jl_ExecutionEngine->getTargetTriple(), OutputAsmDialect, MAI, MII, MRI));
+                                                           jl_ExecutionEngine->getTargetTriple(), MAI.getOutputAssemblerDialect(), MAI, MII, MRI));
             std::unique_ptr<MCAsmBackend> MAB(TM->getTarget().createMCAsmBackend(
                 STI, MRI, Options));
             std::unique_ptr<MCCodeEmitter> MCE;
