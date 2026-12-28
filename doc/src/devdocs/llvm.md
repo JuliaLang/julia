@@ -406,6 +406,33 @@ of the intrinsic. The caller remains responsible for the object being alive when
 Note that in particular `@julia.pointer_to_objref(@julia.pointer_from_objref(%obj))` is not
 legal without additional external rooting.
 
+### Loading references after a type check
+
+Often, an object is only known to contain a reference after a check of its type:
+```julia
+y isa Tuple{String} ? y[1] : nothing
+```
+LLVM can move the load of `y[1]` in front of the check if it knows that the memory can be read, for
+example because it sees the allocation of `y`. If `y` has another type, the loaded value may be anything.
+It is not used, but it can still be alive at a safepoint, and then the GC would mark it.
+Therefore, codegen gets the address of such a reference from another intrinsic:
+```llvm
+declare ptr addrspace(11) @julia.objref_slot.p11(ptr addrspace(11) %slot)
+declare ptr addrspace(13) @julia.objref_slot.p13(ptr addrspace(13) %slot)
+```
+It returns its argument, but LLVM does not know that, so it does not know if it can read the result. The first
+form is for fields of objects, the second one for elements of a `Memory`. The result may only be used as the
+address of loads of this one reference. Numbers, copies and stores use the original address. So if LLVM concludes
+from one load that it can read the result, then this slot does hold a reference. For the same reason, codegen only
+sets the attribute `dereferenceable(8)` on a call where the object is known to have a reference there: right behind
+the load of the object, if its type is the declared type of the field that it was loaded from. The call is not
+needed if the type is known wherever the object is defined, for example for an argument of the function. The GC root
+placement pass replaces the calls by their argument before it looks for roots.
+
+The comments on `objref_slot_p11_func` and `jl_cgval_t::known_typ` in `src/codegen.cpp` say why simpler forms
+do not work. An `addrspacecast` to an address space for references could replace the call one to one, but LLVM
+currently assumes that memory can still be read after the cast.
+
 ### Keeping values alive in the absence of uses
 
 In certain cases it is necessary to keep an object alive, even though there is
