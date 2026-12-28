@@ -839,8 +839,11 @@ void jl_init_threading(void)
     // and `jl_n_threads_per_pool`.
     jl_n_threadpools = 2;
     int16_t nthreads = JULIA_NUM_THREADS;
+    // The GC stops other threads with a fault that our signal handler catches, so without
+    // the handler there can be only one thread.
+    int single_threaded = jl_options.handle_signals == JL_OPTIONS_HANDLE_SIGNALS_OFF;
     // if generating output default to 0 interactive threads, otherwise default to 1
-    int16_t nthreadsi = jl_generating_output() ? 0 : 1;
+    int16_t nthreadsi = (jl_generating_output() || single_threaded) ? 0 : 1;
     char *endptr, *endptri;
 
     if (jl_options.nthreads != 0) { // --threads specified
@@ -882,6 +885,14 @@ void jl_init_threading(void)
                 cp = endptri;
             }
         }
+    }
+
+    // GC threads are never stopped, so they do not count here
+    if (single_threaded && nthreads + nthreadsi > 1) {
+        jl_error("Cannot use `--handle-signals=no` with multiple threads.\n"
+                 "This will cause segmentation faults due to GC safepoint failures.\n"
+                 "Remove `--handle-signals=no`, or use only one thread (`--threads=1` or JULIA_NUM_THREADS=1).\n"
+                 "See: https://github.com/JuliaLang/julia/issues/50278");
     }
 
     int cpu = jl_effective_threads();
