@@ -8,7 +8,7 @@ Module containing the broadcasting implementation.
 module Broadcast
 
 using .Base.Cartesian
-using .Base: OneTo, tail, isoperator, promote_typejoin, promote_typejoin_union, unalias, negate
+using .Base: AbstractOneTo, OneTo, tail, isoperator, promote_typejoin, promote_typejoin_union, unalias, negate
 import .Base: copy, copyto!, axes
 export broadcast, broadcast!, BroadcastStyle, broadcast_axes, broadcastable, dotview, @__dot__, BroadcastFunction
 
@@ -521,17 +521,21 @@ function broadcast_shape end
 broadcast_shape(shape::Tuple) = shape
 broadcast_shape(shape::Tuple, shape1::Tuple, shapes::Tuple...) = broadcast_shape(_bcs(shape, shape1), shapes...)
 # _bcs consolidates two shapes into a single output shape
-_bcs(::Tuple{}, ::Tuple{}) = ()
-_bcs(::Tuple{}, newshape::Tuple) = (newshape[1], _bcs((), tail(newshape))...)
-_bcs(shape::Tuple, ::Tuple{}) = (shape[1], _bcs(tail(shape), ())...)
-function _bcs(shape::Tuple, newshape::Tuple)
-    return (_bcs1(shape[1], newshape[1]), _bcs(tail(shape), tail(newshape))...)
+# (the recursion peels off dimensions, and carries the complete shapes `a` and `b` for the error message)
+_bcs(shape::Tuple, newshape::Tuple) = _bcs(shape, newshape, shape, newshape)
+_bcs(::Tuple{}, ::Tuple{}, ::Tuple, ::Tuple) = ()
+_bcs(::Tuple{}, newshape::Tuple, a::Tuple, b::Tuple) = (newshape[1], _bcs((), tail(newshape), a, b)...)
+_bcs(shape::Tuple, ::Tuple{}, a::Tuple, b::Tuple) = (shape[1], _bcs(tail(shape), (), a, b)...)
+function _bcs(shape::Tuple, newshape::Tuple, a::Tuple, b::Tuple)
+    ax = _bcs1(shape[1], newshape[1])
+    ax === nothing && throw_shape_mismatch(a, b, length(a) - length(shape) + 1)
+    return (ax, _bcs(tail(shape), tail(newshape), a, b)...)
 end
-# _bcs1 handles the logic for a single dimension
-_bcs1(a::Integer, b::Integer) = a == 1 ? b : (b == 1 ? a : (a == b ? a : throw(DimensionMismatch(LazyString("arrays could not be broadcast to a common size; got a dimension with lengths ", a, " and ", b)))))
-_bcs1(a::Integer, b) = a == 1 ? b : (first(b) == 1 && last(b) == a ? b : throw(DimensionMismatch(LazyString("arrays could not be broadcast to a common size; got a dimension with lengths ", a, " and ", length(b)))))
+# _bcs1 handles the logic for a single dimension, and returns `nothing` if the lengths don't match
+_bcs1(a::Integer, b::Integer) = a == 1 ? b : (b == 1 ? a : (a == b ? a : nothing))
+_bcs1(a::Integer, b) = a == 1 ? b : (first(b) == 1 && last(b) == a ? b : nothing)
 _bcs1(a, b::Integer) = _bcs1(b, a)
-_bcs1(a, b) = _bcsm(b, a) ? axistype(b, a) : _bcsm(a, b) ? axistype(a, b) : throw(DimensionMismatch(LazyString("arrays could not be broadcast to a common size: a has axes ", a, " and b has axes ", b)))
+_bcs1(a, b) = _bcsm(b, a) ? axistype(b, a) : _bcsm(a, b) ? axistype(a, b) : nothing
 # _bcsm tests whether the second index is consistent with the first
 _bcsm(a, b) = a == b || length(b) == 1
 _bcsm(a, b::Number) = b == 1
@@ -543,21 +547,45 @@ axistype(a::T, b::T) where T = a
 axistype(a::OneTo, b::OneTo) = OneTo{Int}(a)
 axistype(a, b) = UnitRange{Int}(a)
 
+# Describe two shapes for an error message: as sizes, or as index ranges if some axis may not start
+# at one. This and the functions that throw are free of dynamic dispatch and don't print anything,
+# because they can be part of a GPU kernel.
+const OneToShape = Tuple{Vararg{Union{Integer,AbstractOneTo}}}
+_describe_shapes(a::OneToShape, b::OneToShape) =
+    LazyString("size ", map(last, a)), LazyString("size ", map(last, b))
+function _describe_shapes(a::Tuple, b::Tuple)
+    indexrange(ax) = ax isa AbstractUnitRange ? (first(ax):last(ax)) : ax
+    return LazyString("axes ", map(indexrange, a)), LazyString("axes ", map(indexrange, b))
+end
+
+@noinline function throw_shape_mismatch(a::Tuple, b::Tuple, dim::Int)
+    shape1, shape2 = _describe_shapes(a, b)
+    throw(DimensionMismatch(LazyString("arrays could not be broadcast to a common size: got ",
+        shape1, " and ", shape2, ", mismatch at dim ", dim)))
+end
+
+@noinline function throw_destination_mismatch(shp::Tuple, Ashp::Tuple)
+    dim = findfirst(!, map(_bcsm, shp, Ashp))
+    dest, src = _describe_shapes(shp, Ashp)
+    if dim === nothing
+        throw(DimensionMismatch(LazyString("cannot broadcast array to have fewer non-singleton dimensions: array has ",
+            src, ", destination has ", dest)))
+    end
+    throw(DimensionMismatch(LazyString("array could not be broadcast to match destination: array has ",
+        src, ", destination has ", dest, ", mismatch at dim ", dim)))
+end
+
 ## Check that all arguments are broadcast compatible with shape
 # comparing one input against a shape
 check_broadcast_shape(shp) = nothing
-check_broadcast_shape(shp, ::Tuple{}) = nothing
-check_broadcast_shape(::Tuple{}, ::Tuple{}) = nothing
-function check_broadcast_shape(::Tuple{}, Ashp::Tuple)
-    if any(ax -> length(ax) != 1, Ashp)
-        throw(DimensionMismatch("cannot broadcast array to have fewer non-singleton dimensions"))
-    end
+function check_broadcast_shape(shp, Ashp::Tuple)
+    _fits_shape(shp, Ashp) || throw_destination_mismatch(shp, Ashp)
     nothing
 end
-function check_broadcast_shape(shp, Ashp::Tuple)
-    _bcsm(shp[1], Ashp[1]) || throw(DimensionMismatch("array could not be broadcast to match destination"))
-    check_broadcast_shape(tail(shp), tail(Ashp))
-end
+_fits_shape(shp, ::Tuple{}) = true
+_fits_shape(::Tuple{}, ::Tuple{}) = true
+_fits_shape(::Tuple{}, Ashp::Tuple) = all(ax -> length(ax) == 1, Ashp)
+_fits_shape(shp, Ashp::Tuple) = _bcsm(shp[1], Ashp[1]) && _fits_shape(tail(shp), tail(Ashp))
 @inline check_broadcast_axes(shp, A) = check_broadcast_shape(shp, axes(A))
 # comparing many inputs
 @inline function check_broadcast_axes(shp, A, As...)

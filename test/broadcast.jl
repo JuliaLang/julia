@@ -1427,3 +1427,29 @@ end
 
     @test identity.(BottomEltypeIndices62564()) == Union{}[]
 end
+
+@testset "issue #30438: size mismatch errors show the sizes" begin
+    A, B = zeros(3,5), zeros(2,2)
+    common(msg) = DimensionMismatch("arrays could not be broadcast to a common size: got " * msg)
+    @test_throws common("size (3, 5) and size (2, 2), mismatch at dim 1") A .+ B
+    @test_throws common("size (3, 5) and size (3, 2), mismatch at dim 2") A .+ zeros(3,2)
+    @test_throws common("size (5,) and size (3, 5), mismatch at dim 1") zeros(5) .+ A
+    @test_throws common("size (2,) and size (3,), mismatch at dim 1") (1,2) .+ (1,2,3)
+    # a fused argument counts with its own size
+    @test_throws common("size (3, 4) and size (2,), mismatch at dim 1") zeros(3) .+ zeros(1,4) .+ zeros(2)
+    @test_throws common("size (3,) and size (4,), mismatch at dim 1") Broadcast.broadcast_shape((3,), (4,))
+    # sizes can agree although the axes do not
+    V = view(zeros(5), Base.IdentityUnitRange(2:4))
+    @test_throws common("axes (2:4,) and axes (1:3,), mismatch at dim 1") V .+ zeros(3)
+
+    dest(msg) = DimensionMismatch("array could not be broadcast to match destination: array has " * msg)
+    @test_throws dest("size (2, 2), destination has size (3, 5), mismatch at dim 1") A .= B
+    @test_throws dest("size (2, 2), destination has size (3, 5), mismatch at dim 1") A .= A .+ B
+    @test_throws dest("size (3, 4), destination has size (3, 5), mismatch at dim 2") A .= zeros(3,4)
+    @test_throws dest("size (4,), destination has size (3,), mismatch at dim 1") A[:,1] .= 1:4
+    @test_throws dest("size (2, 5, 2), destination has size (3, 5), mismatch at dim 1") A .= zeros(2,5,2)
+    @test_throws dest("axes (1:3,), destination has axes (2:4,), mismatch at dim 1") V .= zeros(3)
+    fewer(msg) = DimensionMismatch("cannot broadcast array to have fewer non-singleton dimensions: array has " * msg)
+    @test_throws fewer("size (3, 5), destination has size (3,)") zeros(3) .= A
+    @test_throws fewer("size (3, 5), destination has size ()") fill(0.0) .= A
+end
