@@ -314,7 +314,7 @@ static void jl_win_init_cancel_handler_delivery(void)
 // failing simply drops the request (recovery is level-triggered at the
 // task's next cancellation point), and the caller retries.
 static int jl_thread_suspend_and_get_state(int tid, int timeout, bt_context_t *ctx);
-void jl_thread_resume(int tid);
+static void resume_thread(int tid) JL_NOTSAFEPOINT;
 
 static void jl_send_reset_signal(int16_t tid, int reset_code) JL_NOTSAFEPOINT
 {
@@ -442,7 +442,7 @@ static void jl_send_reset_signal(int16_t tid, int reset_code) JL_NOTSAFEPOINT
 republish:
     jl_atomic_store_release(&ct2->reset_ctx, reset_ctx);
 resume:
-    jl_thread_resume(tid);
+    resume_thread(tid);
     ReleaseSRWLockExclusive(&ctx_rewrite_lock);
 }
 
@@ -497,7 +497,7 @@ void jl_send_abandon_signal(int16_t tid) JL_NOTSAFEPOINT
             jl_atomic_store_release(&ptls2->abandon_state, JL_ABANDON_REFUSED);
         }
     }
-    jl_thread_resume(tid);
+    resume_thread(tid);
     ReleaseSRWLockExclusive(&ctx_rewrite_lock);
 }
 
@@ -765,13 +765,23 @@ typedef struct {
     int tid;
 } profile_timeout_data_t;
 
+static void resume_thread(int tid) JL_NOTSAFEPOINT
+{
+    jl_ptls_t ptls2 = jl_atomic_load_relaxed(&jl_all_tls_states)[tid];
+    HANDLE hThread = ptls2->system_id;
+    if ((DWORD)-1 == ResumeThread(hThread)) {
+        jl_safe_fprintf(ios_safe_stderr, "failed to resume main thread! aborting.\n");
+        abort();
+    }
+}
+
 static void CALLBACK profile_timeout_cb(PVOID lpParam, BOOLEAN TimerOrWaitFired)
 {
     profile_timeout_data_t *data = (profile_timeout_data_t*)lpParam;
     if (TimerOrWaitFired && data != NULL && data->abort_ptr != NULL) {
         // Timeout reached, signal an abort should occur
         if (jl_atomic_exchange(data->abort_ptr, 2) == 1) {
-            jl_thread_resume(data->tid);
+            resume_thread(data->tid); // the sampler releases the profile lock
             data->tid = -1;
         }
     }
@@ -807,14 +817,13 @@ static int jl_thread_suspend_and_get_state(int tid, int timeout, bt_context_t *c
 
 void jl_thread_resume(int tid)
 {
-    jl_ptls_t ptls2 = jl_atomic_load_relaxed(&jl_all_tls_states)[tid];
-    HANDLE hThread = ptls2->system_id;
-    if ((DWORD)-1 == ResumeThread(hThread)) {
-        jl_safe_fprintf(ios_safe_stderr, "failed to resume main thread! aborting.\n");
-        abort();
-    }
+    resume_thread(tid);
+    jl_unlock_profile();
 }
 
+// On success, this keeps the profile (read) lock until `jl_thread_resume`, for the caller to
+// unwind the thread. Unwinding can't take the lock itself: the thread may be waiting to
+// write-lock it, and new readers can block behind that until the thread is resumed.
 int jl_thread_suspend(int16_t tid, bt_context_t *ctx)
 {
     jl_lock_profile(); // prevent concurrent mutation
@@ -824,7 +833,8 @@ int jl_thread_suspend(int16_t tid, bt_context_t *ctx)
     int success = jl_thread_suspend_and_get_state(tid, 0, ctx);
     uv_mutex_unlock(&jl_dll_notify_lock);
     uv_mutex_unlock(&jl_in_stackwalk);
-    jl_unlock_profile();
+    if (!success)
+        jl_unlock_profile();
     return success;
 }
 
@@ -939,6 +949,9 @@ static DWORD WINAPI profile_bt( LPVOID lparam )
                     if (!QueryThreadCycleTime(ptls->system_id, &profile_resume_cycles[tid]))
                         profile_resume_cycles[tid] = 0;
                     jl_thread_resume(tid);
+                }
+                else {
+                    jl_unlock_profile(); // the watchdog resumed the thread
                 }
                 // Wait for callback to complete or cancel before continuing
                 if (hTimer != NULL)

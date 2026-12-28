@@ -61,6 +61,9 @@ exception frames, and taking/releasing locks.
   (`uv_mutex_t`) when both are needed. The i686 dbghelp callback can then nest the read lock; a
   fresh read request under `jl_in_stackwalk` could block behind a queued writer while another
   reader waits for `jl_in_stackwalk`.
+  For the same reason, never request it while another thread is suspended, as that thread may be
+  the queued writer: `jl_thread_suspend` returns with the read lock held on Windows, and
+  `jl_thread_resume` releases it.
 * `profile_show_peek_cond_lock` (`jl_mutex_t`)
 * `trampoline_lock` (`uv_mutex_t`)
 * `bt_data_prof_lock` (`uv_mutex_t`)
