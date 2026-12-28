@@ -1714,6 +1714,35 @@ let r = Ref{Any}("123456789")
     end
 end
 
+# the data of an NTuple{N,Any} is an array of references only if no element is stored inline
+let cf = @cfunction(identity, Any, (Ref{Any},)),
+    call(args, n) = ccall(:jl_call, Any, (Any, Ptr{Any}, UInt32), tuple, args, n),
+    refs = ("a", :b, big(1))
+
+    for r in (Ref{NTuple{3,Any}}(refs), Ref(NTuple{3,Any}[refs], 1))
+        @test call(r, 3) === refs
+        @test ccall(cf, Any, (Ref{Any},), r) === "a"
+    end
+    for t in (("a", 2), ("a", nothing), ("a", Some("b")), (1, 2)),
+        r in (Ref{NTuple{2,Any}}(t), Ref(NTuple{2,Any}[t], 1))
+        @test_throws ArgumentError ccall(cf, Any, (Ref{Any},), r)
+        @test_throws ArgumentError call(r, 2)
+    end
+    @test_throws UndefRefError call(Ref{NTuple{2,Any}}(), 2)
+    # an Array, MemoryRef or Ptr of such tuples points to references to the tuples
+    for a in (NTuple{2,Any}[(1, 2)], memoryref(Memory{NTuple{2,Any}}(undef, 1)))
+        a[] = (1, 2)
+        @test call(a, 1) === ((1, 2),)
+        GC.@preserve a @test call(Base.unsafe_convert(Ptr{NTuple{2,Any}}, Base.cconvert(Ptr{Any}, a)), 1) === ((1, 2),)
+    end
+
+    # an empty array of references as Ptr{Any}, but a single value as Ref{Any}
+    for r in (Ref(()), Ref([()], 1), memoryref(Memory{Tuple{}}(undef, 1)))
+        @test call(r, 0) === ()
+        @test ccall(cf, Any, (Ref{Any},), r) === r
+    end
+end
+
 
 struct SpillPint
     a::Ptr{Cint}

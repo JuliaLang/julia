@@ -186,10 +186,23 @@ cconvert(::Type{Ref{P}}, a::Array) where {P<:Union{Ptr,Cwstring,Cstring}} = Ref{
 # pass NTuple{N,T} as Ptr{T}/Ref{T}
 cconvert(::Type{Ref{T}}, t::NTuple{N,T}) where {N,T} = Ref{NTuple{N,T}}(t)
 cconvert(::Type{Ref{T}}, r::Ref{NTuple{N,T}}) where {N,T} = r
+# Ref(()) is a Ref{NTuple{0,T}} for every T, but as Ref{Any} it is a value, like Ref((1,))
+cconvert(::Type{Ref{Any}}, r::Ref{Tuple{}}) = Ref{Any}(r)
 unsafe_convert(::Type{Ref{T}}, r::Ref{NTuple{N,T}}) where {N,T} =
     convert(Ptr{T}, unsafe_convert(Ptr{NTuple{N,T}}, r))
 unsafe_convert(::Type{Ptr{T}}, r::Ref{NTuple{N,T}}) where {N,T} =
     convert(Ptr{T}, unsafe_convert(Ptr{NTuple{N,T}}, r))
+# The data of a tuple is an array of references (Ptr{Any}) only if no element is stored inline
+function unsafe_convert(::Union{Type{Ptr{Any}},Type{Ref{Any}}},
+                        r::Union{RefValue{NTuple{N,Any}},RefArray{NTuple{N,Any}}}) where {N}
+    for x in r[]
+        if allocatedinline(typeof(x))
+            throw(ArgumentError(LazyString("cannot pass a Ref{NTuple{", N, ",Any}} as an array of references, ",
+                "because the tuple stores an element of type ", typeof(x), " inline; use a Vector{Any} instead")))
+        end
+    end
+    return convert(Ptr{Any}, unsafe_convert(Ptr{NTuple{N,Any}}, r))
+end
 unsafe_convert(::Type{Ptr{T}}, r::Ptr{NTuple{N,T}}) where {N,T} =
     convert(Ptr{T}, r)
 # Every tuple is an NTuple{N,Any}, but its data is not an array of references in general.
