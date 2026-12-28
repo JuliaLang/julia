@@ -536,8 +536,8 @@ test_toplevel_programs = [
     end
 
     # empty let block linenumbernode is accepted by lowering
-    fl_eval(test_mod, Expr(:let, Expr(:block, LineNumberNode(1)), Expr(:block, 1))) == 1
-    jl_eval(test_mod, Expr(:let, Expr(:block, LineNumberNode(1)), Expr(:block, 1)); edition=JL_NEW_EDITION) == 1
+    @test fl_eval(test_mod, Expr(:let, Expr(:block, LineNumberNode(1)), Expr(:block, 1))) == 1
+    @test jl_eval(test_mod, Expr(:let, Expr(:block, LineNumberNode(1)), Expr(:block, 1)); edition=JL_NEW_EDITION) == 1
 end
 
 @testset "non-ASCII operator handling" begin
