@@ -218,6 +218,9 @@ JL_DLLEXPORT void jl_exit(int exitcode)
         jl_printf(JL_STDERR, "ERROR: exited before writing the image requested by --output\n");
         exitcode = 1;
     }
+    jl_task_t *ct = jl_get_current_task();
+    if (ct != NULL)
+        jl_gc_reregister_finalizers(ct);
     jl_atexit_hook(exitcode);
     exit(exitcode);
 }
