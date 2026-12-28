@@ -50,6 +50,7 @@
 
 // support
 #include <llvm/ADT/BitmaskEnum.h>
+#include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/ADT/SmallBitVector.h>
 #include <llvm/ADT/Statistic.h>
 #include <llvm/Support/raw_ostream.h>
@@ -7717,6 +7718,24 @@ static void emit_gc_preserve_uses(jl_codectx_t &ctx)
             for (BasicBlock *pred : inverse_depth_first_ext(bb, returning))
                 (void)pred;
     }
+    // LLVM may find out that a loop in a region is never left, and remove what uses the token or the
+    // values after it. Then nothing keeps it from copying the `gc_preserve_begin`, e.g. if it unrolls
+    // a loop around the region. If several copies lead to the inner loop, they can't all dominate it,
+    // but late GC lowering only preserves the values of those that do. In this order, only the back
+    // edge of a loop leads to a visited block, and a region that begins in that block is not around
+    // the loop.
+    SmallPtrSet<BasicBlock*, 32> visited;
+    for (BasicBlock *bb : ReversePostOrderTraversal<Function*>(ctx.f)) {
+        visited.insert(bb);
+        for (BasicBlock *succ : successors(bb)) {
+            if (!visited.count(succ))
+                continue;
+            for (OpenRegion *region = open.lookup(succ); region; region = region->next) {
+                if (region->begin->getParent() != succ)
+                    region->begin->setCannotDuplicate();
+            }
+        }
+    }
     for (BasicBlock *bb : bbs) {
         if (!open.lookup(bb))
             continue;
@@ -7816,17 +7835,6 @@ static void emit_stmtpos(jl_codectx_t &ctx, jl_value_t *expr, int ssaval_result)
             if (enter_stmt == jl_nothing)
                 continue;
             if (ctx.scope_restore.count(enter_idx)) {
-                // TODO: The semantics of `gc_preserve` are not perfect here. An `Expr(:enter, ...)` block may
-                //       have multiple exits, but effects of `preserve_end` are only extended to the end of the
-                //       dominance of each `Expr(:leave, ...)`.
-                //
-                //       That means that a scope object can suddenly end up preserved again outside of an
-                //       `Expr(:enter, ...)` region where it ought to be dead. It'd be preferable if the effects
-                //       of gc_preserve_end propagated through a control-flow joins as long as all incoming
-                //       agree about the preserve state.
-                //
-                //       This is correct as-is anyway - it just means the scope lives longer than it needs to
-                //       if the `Expr(:enter, ...)` has multiple exits.
                 std::tie(token, scope_to_restore) = ctx.scope_restore[enter_idx];
                 ctx.builder.CreateCall(prepare_call(gc_preserve_end_func), {token});
             }

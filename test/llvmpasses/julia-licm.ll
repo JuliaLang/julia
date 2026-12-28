@@ -28,7 +28,7 @@ top:
   br label %preheader
 ; CHECK: preheader:
 preheader:
-; CHECK-NEXT: %preserve_token = call token (...) @llvm.julia.gc_preserve_begin
+; CHECK-NEXT: %preserve_token = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %obj) [[NODUP:#[0-9]+]]
 ; CHECK-NEXT: br label %loop
   br label %loop
 ; CHECK: loop:
@@ -258,6 +258,85 @@ attributes #3 = { inaccessiblemem_or_argmemonly }
 !6 = !{!"jtbaa", !7, i64 0}
 !7 = !{!"jtbaa"}
 
+; COM: The region ends before %return, although its `end` doesn't dominate that, but not before
+; COM: %fail. The `begin` must not be duplicated, since LLVM may find out that %err is always true
+; CHECK-LABEL: @nested_loop_exits
+define void @nested_loop_exits(ptr addrspace(10) %obj, i1 %err, i1 %c1, i1 %c2) {
+; CHECK: top:
+; CHECK: %token = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %obj) [[NODUP]]
+; CHECK-NEXT: br label %outer
+; CHECK-NOT: gc_preserve
+top:
+  %pgcstack = call ptr @julia.get_pgcstack()
+  br label %outer
+outer:
+  %i = phi i32 [ 0, %top ], [ %i.next, %outer.latch ]
+  br label %inner
+inner:
+  %j = phi i32 [ 0, %outer ], [ %j.next, %latch ]
+  %j.next = add i32 %j, 1
+  %inner.done = icmp eq i32 %j.next, 4
+  br i1 %inner.done, label %outer.latch, label %body
+body:
+  %token = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %obj)
+  br i1 %err, label %fail, label %latch
+latch:
+  call void @llvm.julia.gc_preserve_end(token %token)
+  br i1 %c1, label %found, label %inner
+found:
+  br i1 %c2, label %return, label %outer.latch
+outer.latch:
+  %i.next = add i32 %i, 1
+  %outer.done = icmp eq i32 %i.next, 4
+  br i1 %outer.done, label %return, label %outer
+fail:
+  unreachable
+; CHECK: return:
+; CHECK-NEXT: call void @llvm.julia.gc_preserve_end(token %token)
+; CHECK-NEXT: ret void
+return:
+  ret void
+}
+
+; COM: %inner always ends, so the `begin` in front of it can be duplicated, but not the one in
+; COM: front of %outer, since LLVM may find out that %wait1 and %wait2 are endless
+; CHECK-LABEL: @finite_loop_preserves
+define void @finite_loop_preserves(ptr addrspace(10) %obj1, i1 %c) {
+; CHECK: top:
+; CHECK: %token1 = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %obj1) [[NODUP]]
+; CHECK: outer:
+; CHECK: %token2 = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %obj2){{$}}
+; CHECK: inner:
+top:
+  %pgcstack = call ptr @julia.get_pgcstack()
+  br label %outer
+outer:
+  %obj2 = phi ptr addrspace(10) [ %obj1, %top ], [ null, %outer.latch ]
+  %i = phi i32 [ 0, %top ], [ %i.next, %outer.latch ]
+  br label %inner
+inner:
+  %j = phi i32 [ 0, %outer ], [ %j.next, %inner ]
+  %token1 = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %obj1)
+  %token2 = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %obj2)
+  call void @llvm.julia.gc_preserve_end(token %token2)
+  call void @llvm.julia.gc_preserve_end(token %token1)
+  %j.next = add i32 %j, 1
+  %inner.done = icmp eq i32 %j.next, 4
+  br i1 %inner.done, label %inner.exit, label %inner
+inner.exit:
+  br i1 %c, label %wait1, label %wait2
+wait1:
+  br label %wait2
+wait2:
+  br i1 %c, label %wait1, label %outer.latch
+outer.latch:
+  %i.next = add i32 %i, 1
+  %outer.done = icmp eq i32 %i.next, 4
+  br i1 %outer.done, label %return, label %outer
+return:
+  ret void
+}
+
 ; COM: Keep loop-local preserve tokens inside their defining loop, while still
 ; COM: sinking ends for tokens defined outside all loops to every exit.
 ; CHECK-LABEL: @nested_loop_preserves
@@ -349,3 +428,5 @@ loop:
 exit:
   ret void
 }
+
+; CHECK: attributes [[NODUP]] = { noduplicate }
