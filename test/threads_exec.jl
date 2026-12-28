@@ -338,7 +338,7 @@ end
 # Make sure that eval'ing in a different module doesn't mess up other threads
 orig_curmodule14726 = @__MODULE__
 main_var14726 = 1
-@eval Main module M14726
+module M14726
 module_var14726 = 1
 end
 
@@ -358,7 +358,7 @@ end
     @test @__MODULE__() == orig_curmodule14726
 end
 
-@eval Main module M14726_2
+module M14726_2
 using Test
 using Base.Threads
 @threads for i in 1:100
