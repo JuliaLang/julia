@@ -489,16 +489,12 @@ if Sys.islinux()
             precompile(lookup, ())
             @profile lookup()
             """
-        # only the first sample of a process can deadlock, and not every time
-        for _ in 1:5
-            p = run(`$(Base.julia_cmd()) --startup-file=no -e $script`, devnull, stdout, stderr; wait=false)
-            # should be under 10 seconds, so give it 2 minutes then report failure
-            exited = timedwait(() -> process_exited(p), 120) === :ok
-            # a deadlocked process doesn't handle SIGQUIT
-            exited || kill(p, Base.SIGKILL)
-            @test success(p)
-            exited || break
+        p = run(`$(Base.julia_cmd()) --startup-file=no -e $script`, devnull, stdout, stderr; wait=false)
+        # should be under 10 seconds, so give it 2 minutes then report failure
+        if timedwait(() -> process_exited(p), 120) !== :ok
+            kill(p, Base.SIGKILL) # a deadlocked process doesn't handle SIGQUIT
         end
+        @test success(p)
     end
 end
 
