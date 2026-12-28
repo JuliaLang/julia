@@ -401,6 +401,43 @@ let st = try f_parent3(1, 2, 3, -10) catch; stacktrace(catch_backtrace()) end
     @test sf.linfo.def === which(f_inner3, (Int,))
 end
 
+# Code that runs without inference, such as that of a macro, has the frame of its method (#36338)
+macro uninferred_macro(ex)
+    error("in the macro body")
+end
+module UninferredFrames
+Base.Experimental.@compiler_options infer=false
+f(x) = error("in f")
+f_kw(x; y=1) = error("in f_kw")
+f_expansion(x) = @timed error("in the expansion")
+end
+let caller_of_error = function (f, args...; kws...)
+        st = try Base.invokelatest(f, args...; kws...) catch; stacktrace(catch_backtrace()) end
+        return st[(findfirst(sf -> sf.func === :error, st) + 1):end]
+    end
+    @testset "$name" for (name, m, st) in [
+            ("macro", only(methods(var"@uninferred_macro")),
+             caller_of_error(macroexpand, @__MODULE__, :(@uninferred_macro 1))),
+            ("infer=false", only(methods(UninferredFrames.f)),
+             caller_of_error(UninferredFrames.f, 1))]
+        @test st[1].func === m.name
+        @test st[1].linfo isa Core.MethodInstance
+        @test st[1].linfo.def === m
+        @test parentmodule(st[1]) === m.module
+        @test !st[1].inlined
+    end
+    st = caller_of_error(UninferredFrames.f_kw, 1; y=2)
+    @test startswith(sprint(show, st[1]), "f_kw(x::Any; y::Any) at stacktraces.jl:")
+    @test st[2].func === :f_kw
+    # Code from the expansion of a macro has no method, and a frame of its own
+    st = caller_of_error(UninferredFrames.f_expansion, 1)
+    @test st[1].func === Symbol("macro expansion")
+    @test st[1].linfo === nothing
+    @test st[1].inlined
+    @test st[2].func === :f_expansion
+    @test !st[2].inlined
+end
+
 # The generated inner method has no source location of its own.
 macro wrap_in_closure(f)
     body = f.args[2]
