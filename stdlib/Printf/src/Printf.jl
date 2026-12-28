@@ -427,21 +427,10 @@ function fmt(buf, pos, arg, spec::Spec{T}) where {T <: Ints}
         buf[pos + 1] = UInt8('X')
         pos += 2
     end
-    if zero && arglen2 < width
-        for _ = 1:(width - arglen2)
-            buf[pos] = UInt8('0')
-            pos += 1
-        end
-    elseif n < prec
-        for _ = 1:(prec - n)
-            buf[pos] = UInt8('0')
-            pos += 1
-        end
-    elseif arglen < arglen2
-        for _ = 1:(arglen2 - arglen)
-            buf[pos] = UInt8('0')
-            pos += 1
-        end
+    # `%p` can have both the `0` flag and a precision
+    for _ = 1:max(prec - n, zero && width > arglen ? width - arglen : 0)
+        buf[pos] = UInt8('0')
+        pos += 1
     end
     while i > 0
         @inbounds buf[pos + i - 1] = bs == 16 ?
