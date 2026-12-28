@@ -544,8 +544,8 @@ function _sigint_dispatch_pass()
 end
 
 # Arbitrate and run pending ^C dispatch. Called from the sigint listener
-# tasks on their async notification, and inline from any idle thread's
-# scheduler loop (see jl_dispatch_sigint_inline in src/scheduler.c) - the
+# tasks on their async notification, and by any idle thread's scheduler loop
+# (see `sigint_dispatch_task`) - the
 # pass only needs an ordinary task context, which keeps the event loop out
 # of the delivery path even when its owning thread is stuck in a foreign
 # call. `trylock` (never a parking `lock`): if another pass is running, it
@@ -572,6 +572,27 @@ function maybe_dispatch_sigint()
     nothing
 end
 
+# The task that an idle thread runs next when a ^C dispatch is pending (called
+# from its scheduler loop, see jl_sigint_dispatch_task in src/scheduler.c). The
+# pass should not run on the thread's current task: that one can be registered on
+# a wait queue already, and then it can't also wait for the walk lock of a source
+# in `cancel!`.
+function sigint_dispatch_task()
+    # A pass is running: it takes the claim, or the next idle iteration does. A new
+    # task couldn't get the lock, and the loop would create one after the other for
+    # as long as that pass waits.
+    islocked(sigint_pass_lock) && return nothing
+    if Threads.threadpool() === :foreign
+        # This thread can return to C at any time, and a task that waits for the walk
+        # lock might then never resume, with `sigint_pass_lock` taken. So run the pass
+        # on the current task. If that is registered on a wait queue, the pass fails
+        # instead of waiting, and only this ^C is lost.
+        maybe_dispatch_sigint()
+        return nothing
+    end
+    return maybe_record_enqueued!(_new_sched_task(maybe_dispatch_sigint))
+end
+
 function sigint_listener(cond::AsyncCondition)
     while _trywait(cond)
         maybe_dispatch_sigint()
@@ -582,6 +603,7 @@ end
 # The dispatch path must not hit the JIT on the first ^C: it runs from the
 # scheduler's idle loop, and a press on a cold or loaded session would
 # stall interactive response behind the compile - bake it into the image.
+precompile(Tuple{typeof(sigint_dispatch_task)})
 precompile(Tuple{typeof(maybe_dispatch_sigint)})
 precompile(Tuple{typeof(_sigint_dispatch_pass)})
 precompile(Tuple{typeof(cancel!), CancellationTokenSource, CancellationRequest})

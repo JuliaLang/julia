@@ -1614,14 +1614,15 @@ function wait_forever_handle_error(@nospecialize e)
     return nothing
 end
 
-function _new_sched_task()
+# Create a task for the scheduler, without a change to the random numbers of the current task.
+function _new_sched_task(f=wait_forever)
     ct = current_task()
     rngState0 = ct.rngState0
     rngState1 = ct.rngState1
     rngState2 = ct.rngState2
     rngState3 = ct.rngState3
     rngState4 = ct.rngState4
-    t = Task(wait_forever)
+    t = Task(f)
     ct.rngState0 = rngState0
     ct.rngState1 = rngState1
     ct.rngState2 = rngState2

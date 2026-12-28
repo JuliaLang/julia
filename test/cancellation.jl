@@ -2612,6 +2612,18 @@ Sys.isunix() && @testset "^C" begin
     @test !occursin("fatal", output)
     @test p.exitcode == 1
 
+    # ^C while a walk is running on the source: the dispatch waits for the walk lock
+    _, p = run_with_sigint("""
+        Base.Experimental.task_metrics(true) # asserts that the dispatch task was recorded as enqueued
+        src = Base.CANCEL_TOKEN[].source
+        @async (Base._lock_walk(src); sleep(1; cancel=nothing); Base._unlock_walk(src))
+        yield()
+        println("CHILD-READY")
+        elapsed = @elapsed try sleep(20) catch end
+        exit(elapsed < 10 ? 0 : 1)
+        """, [0.5]; threads=1)
+    @test success(p)
+
     # ^C stops a swarm of print-flooding tasks and the script continues
     # (issue #47839)
     output, p = run_with_sigint("""
