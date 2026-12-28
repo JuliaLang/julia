@@ -460,9 +460,11 @@ $(eval $(call bb-install,llvm-tools,LLVM_TOOLS,false,true))
 $(build_prefix)/manifest/llvm-tools uninstall-llvm-tools: \
 	TAR:=$(TAR) --exclude=llvm-config.exe
 
+# Only installed on Darwin, but `contrib/refresh_checksums.mk` needs `checksum-compilerrt` on every OS
+$(eval $(call bb-install,compilerrt,COMPILERRT,false,false))
+
 ifeq ($(OS),Darwin)
 # compiler-rt is required for linking sysimages on Darwin
-$(eval $(call bb-install,compilerrt,COMPILERRT,false,false))
 $(build_libdir)/libclang_rt.osx.a: $(build_prefix)/manifest/compilerrt
 	mv $(build_libdir)/darwin/libclang_rt.osx.a $@
 	touch $@
