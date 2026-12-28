@@ -241,6 +241,8 @@ div(x::AbstractIrrational, y::AbstractIrrational, r::RoundingMode) = div(Float64
 
 ^(x::AbstractIrrational, y::Integer) = float(x)^y
 
+fma(x::AbstractIrrational, y::AbstractIrrational, z::AbstractIrrational) = fma(Float64(x), Float64(y), Float64(z))
+
 round(x::Irrational, r::RoundingMode) = round(float(x), r)
 
 """
