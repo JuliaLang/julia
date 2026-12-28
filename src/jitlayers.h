@@ -73,6 +73,8 @@ inline int jl_is_timing_passes = 0;
 inline int jl_is_timing_trace = 0;
 inline unsigned jl_timing_trace_granularity = 500;
 inline std::string jl_timing_trace_file;
+// Whether JULIA_LLVM_ARGS contained options when LLVM was initialized.
+inline int jl_has_llvm_args = 0;
 
 inline LLVMOrcThreadSafeContextRef wrap(const orc::ThreadSafeContext *P) JL_NOTSAFEPOINT;
 inline LLVMOrcThreadSafeModuleRef wrap(const orc::ThreadSafeModule *P) JL_NOTSAFEPOINT;

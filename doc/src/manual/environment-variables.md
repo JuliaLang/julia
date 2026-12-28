@@ -667,7 +667,9 @@ On debug builds of Julia this is always enabled. Recommended to use with `-g 2`.
 
 ### [`JULIA_LLVM_ARGS`](@id JULIA_LLVM_ARGS)
 
-Arguments to be passed to the LLVM backend.
+Arguments to be passed to the LLVM backend. If this is set, the JIT does not use the native
+code cache (see [`JULIA_OBJCACHE`](@ref JULIA_OBJCACHE)), so that the options apply to all code
+that it compiles.
 
 ### `JULIA_FALLBACK_REPL`
 

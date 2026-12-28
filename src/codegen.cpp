@@ -12212,6 +12212,8 @@ extern "C" void jl_init_llvm(void)
                                 /*Errs=*/nullptr,
                                 /*VFS=*/nullptr,
                                 "JULIA_LLVM_ARGS");
+    const char *llvm_args = getenv("JULIA_LLVM_ARGS");
+    jl_has_llvm_args = llvm_args && *llvm_args;
 
     // Set preferred non-default options
     cl::Option *clopt;

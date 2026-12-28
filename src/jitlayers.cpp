@@ -1149,7 +1149,11 @@ public:
             // statistics from inside the optimizer, so a warm cache hit would
             // keep it from ever firing. Bypass the object cache while the
             // hook is installed.
-            if (*JIT.get_dump_llvm_opt_stream())
+            // Do the same if there are options in JULIA_LLVM_ARGS, which are
+            // not part of the cache key. Adding them would not be enough: many
+            // print something while LLVM runs, and with -opt-bisect-limit the
+            // code also depends on what was compiled before it.
+            if (*JIT.get_dump_llvm_opt_stream() || jl_has_llvm_args)
                 Obj = Compile();
             else
                 Obj = JIT.OCache.get(*Out.module, Compile);

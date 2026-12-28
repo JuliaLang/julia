@@ -228,6 +228,7 @@ end
             "JULIA_OBJCACHE_PATH" => joinpath(dir, "cache"),
             "JULIA_OBJCACHE_CAPACITY" => string(512 << 10),
             "JULIA_OBJCACHE_LOG" => logfile,
+            "JULIA_LLVM_ARGS" => nothing, # with options, the JIT does not use the cache
         )
         outpath = joinpath(dir, "stdout")
         errpath = joinpath(dir, "stderr")
@@ -293,6 +294,29 @@ end
     end
 end
 
+# Options in `JULIA_LLVM_ARGS` can change the code, or make LLVM print something while it
+# runs, so the JIT must then neither load code from the cache nor store any.
+@testset "object-cache with JULIA_LLVM_ARGS" begin
+    mktempdir() do dir
+        function lookups(llvm_args)
+            logfile = tempname(dir)
+            cmd = addenv(`$(Base.julia_cmd()) --startup-file=no -e "f(x) = x + 1; f(1)"`,
+                         "JULIA_OBJCACHE" => "1",
+                         "JULIA_OBJCACHE_PATH" => joinpath(dir, "cache"),
+                         "JULIA_OBJCACHE_LOG" => logfile,
+                         "JULIA_LLVM_ARGS" => llvm_args)
+            run(pipeline(cmd; stderr=devnull)) # with a log, statistics are printed at exit
+            return count(startswith("lookup,"), eachline(logfile))
+        end
+        if lookups(nothing) == 0
+            @test_skip false # the cache is disabled here
+        else
+            @test lookups("-vectorize-loops=false") == 0
+            @test lookups("") > 0
+        end
+    end
+end
+
 # A system crash can leave the cache's meta page pointing to pages that a lost commit
 # overwrote, or past the end of the file. Julia must then disable the cache and name its
 # directory, instead of hanging, crashing or loading the wrong object code.
@@ -325,7 +349,8 @@ end
         """
         function run_julia(cache, script)
             cmd = addenv(`$(Base.julia_cmd()) --startup-file=no -e $script`,
-                         "JULIA_OBJCACHE" => "1", "JULIA_OBJCACHE_PATH" => cache)
+                         "JULIA_OBJCACHE" => "1", "JULIA_OBJCACHE_PATH" => cache,
+                         "JULIA_LLVM_ARGS" => nothing)
             out, err = Pipe(), Pipe()
             proc = run(pipeline(cmd; stdout=out, stderr=err), wait=false)
             close(out.in); close(err.in)
