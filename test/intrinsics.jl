@@ -1323,3 +1323,78 @@ mutable struct BoolUnionField; x::Union{Bool,Nothing}; end
     @test same(vec, VecElement(isodd(b)))
     @test !same(vec, VecElement(iseven(b)))
 end
+
+# `Bool` should work like any other type with one bit, except where this says otherwise
+struct OneBitPadded{T}; a::T; b::Int; end
+struct OneBitPacked{T}; a::T; b::UInt8; end
+@testset "Bool compared to another type with one bit" begin
+    OneBit = @eval module $(gensym())
+        primitive type Bool 1 end
+    end
+    seq = :sequentially_consistent
+    # a `T` whose first byte is `b`
+    function dirty(T, b)
+        r = Ref{T}()
+        GC.@preserve r begin
+            p = Ptr{UInt8}(pointer_from_objref(r))
+            Libc.memset(p, 0, sizeof(T))
+            unsafe_store!(p, b)
+        end
+        return r
+    end
+    firstbyte(r) = GC.@preserve r unsafe_load(Ptr{UInt8}(pointer_from_objref(r)))
+    bits(x) = Core.Intrinsics.zext_int(UInt8, x)
+    outcome(f, args...) = try Base.invokelatest(f, args...) catch err; typeof(err) end
+    egal, replace!, id = Any[===, Core.Intrinsics.atomic_pointerreplace, objectid] # calls of these use the runtime
+    @noinline compiled_egal(r, x) = r[] === x
+    @noinline load(r) = bits(r[])
+    @noinline copy!(to, from) = (to[] = from[]; to)
+    byte = @cfunction(identity, UInt8, (UInt8,))
+    to_c = Dict(T => @eval(r -> ccall($byte, UInt8, ($T,), r[])) for T in (Bool, OneBit.Bool))
+    argtype(T) = String(match(r"\(i\d+", sprint(io -> code_llvm(io, identity, (T,); debuginfo=:none, raw=true))).match)
+    same = [
+        :bitsize => T -> Core.bitsizeof(T),
+        :register => argtype,
+        :load => T -> load(dirty(T, 0xfe)),
+        :copy => T -> firstbyte(copy!(dirty(T, 0x00), dirty(T, 0x03))),
+        :to_c => T -> to_c[T](dirty(T, 0x03)),
+        :compiled_egal => T -> compiled_egal(dirty(T, 0x03), dirty(T, 0x01)[]),
+        (Symbol(name, :_, W) => (T -> f(dirty(W{T}, 0x03), dirty(W{T}, 0x01)))
+            for (name, f) in (:compiled_egal => (a, b) -> compiled_egal(a, b[]),)
+            for W in (OneBitPadded, OneBitPacked))...,
+        :egal => T -> egal(dirty(OneBitPadded{T}, 0x03)[], dirty(OneBitPadded{T}, 0x01)[]),
+        :objectid => T -> id(dirty(OneBitPadded{T}, 0x03)[]) == id(dirty(OneBitPadded{T}, 0x01)[]),
+        :replace => T -> begin
+            r, x = dirty(T, 0x03), dirty(T, 0x01)[]
+            res = GC.@preserve r replace!(Ptr{T}(pointer_from_objref(r)), x, x, seq, seq)
+            (res.success, firstbyte(Ref(res)), firstbyte(r))
+        end,
+    ]
+    @testset "$name" for (name, f) in same
+        @test f(Bool) === f(OneBit.Bool)
+    end
+    # TODO: the runtime uses the memory of a struct as a whole if it has no other padding
+    broken = [
+        :egal => T -> egal(dirty(OneBitPacked{T}, 0x03)[], dirty(OneBitPacked{T}, 0x01)[]),
+        :objectid => T -> id(dirty(OneBitPacked{T}, 0x03)[]) == id(dirty(OneBitPacked{T}, 0x01)[]),
+    ]
+    @testset "$name" for (name, f) in broken
+        @test f(OneBit.Bool)
+        @test_broken f(Bool)
+    end
+    different = [
+        :sorting => T -> begin
+            f, t = (Val{dirty(T, b)[]} for b in 0x00:0x01)
+            Union{f,t}.a === Union{t,f}.a === f
+        end,
+        :haspadding => T -> Base.datatype_haspadding(T),
+        :haspadding_struct => T -> Base.datatype_haspadding(OneBitPacked{T}),
+        :vector => T -> Base.datatype_alignment(NTuple{4,VecElement{T}}),
+        :bitcast => T -> outcome(Core.bitcast, UInt8, dirty(T, 0x01)[]),
+        :reinterpret => T -> outcome(reinterpret, UInt16, (dirty(T, 0x01)[], dirty(T, 0x01)[])),
+        :llvmcall => T -> outcome(@eval(x -> $bits(Base.llvmcall("ret i8 %0", $T, Tuple{$T}, x))), dirty(T, 0x01)[]),
+    ]
+    @testset "$name" for (name, f) in different
+        @test f(Bool) !== f(OneBit.Bool)
+    end
+end

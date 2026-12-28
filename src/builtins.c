@@ -159,7 +159,7 @@ static int NOINLINE compare_fields(const jl_value_t *a, const jl_value_t *b, jl_
                     continue; // skip this field (it is #undef)
                 }
             }
-            if (!ft->layout->flags.haspadding && ft->layout->flags.isbitsegal) {
+            if (!ft->layout->flags.haspadding && ft->layout->flags.isbitsegal && !ft->layout->flags.unused_bits) {
                 if (!bits_equal(ao, bo, ft->layout->size))
                     return 0;
             }
@@ -385,7 +385,7 @@ inline int jl_egal__bits(const jl_value_t *a JL_MAYBE_UNROOTED, const jl_value_t
         return 1;
     size_t nf = jl_datatype_nfields(dt);
     if (nf == 0)
-        return dt->layout->flags.haspadding ? primitive_bits_equal(a, b, dt) : bits_equal(a, b, sz);
+        return dt->layout->flags.unused_bits ? primitive_bits_equal(a, b, dt) : bits_equal(a, b, sz);
     if (!dt->layout->flags.haspadding && dt->layout->flags.isbitsegal)
         return bits_equal(a, b, sz);
     return compare_fields(a, b, dt);
@@ -506,7 +506,7 @@ static uintptr_t immut_id_(jl_datatype_t *dt, jl_value_t *v, uintptr_t h) JL_NOT
         // a few select pointers (notably symbol) also have special hash values
         // which may affect the stability of the objectid hash, even though
         // they don't affect egal comparison
-        if (nf == 0 && dt->layout->flags.haspadding) {
+        if (nf == 0 && dt->layout->flags.unused_bits) {
             // hash only the value bits, so padding cannot perturb the hash
             size_t nb = used_bytes(dt);
             void *buf = alloca(nb);
