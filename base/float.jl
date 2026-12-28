@@ -1172,7 +1172,18 @@ function float(A::AbstractArray{T}) where T
     if !isconcretetype(T)
         error("`float` not defined on abstractly-typed arrays; please convert to a more specific type")
     end
-    convert(AbstractArray{typeof(float(zero(T)))}, A)
+    _convert_elements(float, A)
+end
+
+# `f.(A)` for `f` in `(float, complex)`, if `eltype(A)` is concrete. In contrast to a broadcast,
+# `convert` keeps the kind of array (e.g. `Hermitian`), and returns `A` if it has nothing to do.
+_convert_elements(f, A::AbstractArray{T}) where {T} = convert(AbstractArray{typeof(f(zero(T)))}, A)
+function _convert_elements(f, A::AbstractArray{T}) where {T<:AbstractArray}
+    # Most array types have no `zero(T)`, because they do not determine the size.
+    S = promote_op(f, T)
+    # If inference does not know the type of `f(::T)`, let the elements determine it.
+    isconcretetype(S) || return broadcast_preserving_zero_d(f, A)::AbstractArray
+    return convert(AbstractArray{S}, A)
 end
 
 float(r::StepRange) = float(r.start):float(r.step):float(last(r))

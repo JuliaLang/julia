@@ -1172,7 +1172,7 @@ function complex(A::AbstractArray{T}) where T
     if !isconcretetype(T)
         error("`complex` not defined on abstractly-typed arrays; please convert to a more specific type")
     end
-    convert(AbstractArray{typeof(complex(zero(T)))}, A)
+    _convert_elements(complex, A)
 end
 
 ## Machine epsilon for complex ##
