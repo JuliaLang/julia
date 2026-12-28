@@ -254,7 +254,11 @@ function show_convert_error(io::IO, ex::MethodError, arg_types_param)
         print(io, "First argument to `convert` must be a Type, got ", ex.args[1])
     else
         p2 = arg_types_param[2]
-        print_one_line = isa(T, DataType) && isa(p2, DataType) && T.name != p2.name
+        # Put similar types below each other, to make them easy to compare. The type of a type
+        # (`Type{S}` or `Core.TypeEgal{S}`) is not a `DataType`, and is not similar to any.
+        print_one_line = isa(T, DataType) ?
+            isType(p2) || (isa(p2, DataType) && T.name != p2.name) :
+            isType(T) && isa(p2, DataType)
         printstyled(io, "Cannot `convert` an object of type ")
         print_one_line || printstyled(io, "\n  ")
         print_with_compare(io, p2, T, :light_green)
