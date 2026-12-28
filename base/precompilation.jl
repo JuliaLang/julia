@@ -1160,14 +1160,33 @@ function build_dep_graph(env::ExplicitEnv, manifest::Bool, _from_loading::Bool, 
     # consider exts of project deps to be project deps so that errors are reported
     append!(project_deps, keys(filter(d -> last(d) in project_deps, ext_to_parent)))
 
-    # An extension effectively depends on another extension if it has a strict superset of its triggers
-    for ext_a in keys(ext_to_parent)
-        for ext_b in keys(ext_to_parent)
-            if triggers[ext_a] ⊋ triggers[ext_b]
-                push!(triggers[ext_a], ext_b)
-                push!(direct_deps[ext_a], ext_b)
-            end
+    # The extensions that are loaded with one of their triggers alone, by that trigger, because it
+    # (indirectly) depends on the other ones
+    loaded_with = Dict{PkgId, Vector{PkgId}}()
+    trigger_deps = Dict{PkgId, Set{PkgId}}()
+    for ext in keys(ext_to_parent), trigger in direct_deps[ext]
+        deps = get!(trigger_deps, trigger) do
+            all_deps = Set{PkgId}((trigger,))
+            visit_indirect_deps!(direct_deps, Set{PkgId}(), trigger, all_deps)
+            all_deps
         end
+        issubset(direct_deps[ext], deps) && push!(get!(Vector{PkgId}, loaded_with, trigger), ext)
+    end
+    # An extension effectively depends on another extension if it has a strict superset of its
+    # triggers, or a trigger that loads the other one, unless the same trigger also loads it.
+    # `Base.loadable_extensions_for` has the same rule.
+    exts = collect(keys(ext_to_parent))
+    ext_deps = map(exts) do ext
+        deps = filter(dep -> triggers[ext] ⊋ triggers[dep], exts)
+        for trigger in direct_deps[ext]
+            loaded = get(Vector{PkgId}, loaded_with, trigger)
+            ext in loaded || union!(deps, loaded)
+        end
+        return deps
+    end
+    for (ext, deps) in zip(exts, ext_deps)
+        append!(triggers[ext], deps)
+        append!(direct_deps[ext], deps)
     end
 
     # A package depends on an extension if it (indirectly) depends on all extension triggers
@@ -1263,8 +1282,11 @@ function filter_dep_graph!(direct_deps, pkg_names, ext_to_parent, requested_pkgi
         end
     end
     triggered = PkgId[]
-    for ext in keys(ext_to_parent)
-        if issubset(collect_all_deps(direct_deps, ext), keep)
+    ext_deps = [ext => collect_all_deps(direct_deps, ext) for ext in keys(ext_to_parent)]
+    # an extension that another one depends on has fewer dependencies, and so goes first
+    sort!(ext_deps, by = length ∘ last)
+    for (ext, deps) in ext_deps
+        if issubset(deps, keep)
             push!(keep, ext)
         elseif triggered_exts && any(in(keep), direct_deps[ext])
             push!(triggered, ext)
@@ -1275,8 +1297,6 @@ function filter_dep_graph!(direct_deps, pkg_names, ext_to_parent, requested_pkgi
     if !isempty(triggered)
         outside = unique!(PkgId[dep for ext in triggered for dep in direct_deps[ext] if !(dep in keep)])
         precompiled = Dict(zip(outside, Base.isprecompiled(outside; ignore_loaded=true)))
-        # an extension with fewer triggers goes first, as one with more can depend on it
-        sort!(triggered, by = ext -> length(direct_deps[ext]))
         for ext in triggered
             if all(dep -> dep in keep || precompiled[dep], direct_deps[ext])
                 push!(keep, ext)
