@@ -79,7 +79,6 @@ exception frames, and taking/releasing locks.
 * `precompile_field_replace_lock`
 * `live_tasks_lock` (`uv_mutex_t`)
 * `heapsnapshot_lock`
-* `jitlock`
 * `jl_safepoint_suspend_all_threads` and `jl_safepoint_resume_all_threads`
   !!! note
       Inside a region protected by these functions, all other threads are
