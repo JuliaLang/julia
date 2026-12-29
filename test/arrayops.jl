@@ -748,6 +748,102 @@ end
         end
         @test findall(pred46425, [false, false, true, true]) == [3]
     end
+
+    @testset "findall(f, ::Array) and findall(f, ::Memory) edge cases" begin
+        # 0D arrays
+        r0t = @inferred findall(x -> x > 0, fill(1.0))
+        r0f = @inferred findall(x -> x > 2, fill(1.0))
+        @test r0t == [CartesianIndex()] && r0t isa Vector{CartesianIndex{0}}
+        @test r0f == CartesianIndex{0}[] && r0f isa Vector{CartesianIndex{0}}
+
+        # Empty 1D/2D/3D arrays and Memory
+        @test (@inferred findall(x -> x > 0, Float64[])) == Int[]
+        @test (@inferred findall(x -> x > 0, Matrix{Float64}(undef, 0, 0))) == CartesianIndex{2}[]
+        @test (@inferred findall(x -> x > 0, Matrix{Float64}(undef, 0, 5))) == CartesianIndex{2}[]
+        @test (@inferred findall(x -> x > 0, Array{Float64, 3}(undef, 0, 2, 3))) == CartesianIndex{3}[]
+        @test (@inferred findall(x -> x > 0, Memory{Float64}(undef, 0))) == Int[]
+        @test findall(x -> error("should not be called"), Float64[]) == Int[]
+        rmiss = @inferred findall(x -> missing, Float64[])
+        @test rmiss isa Vector{Int} && isempty(rmiss)
+
+        # Chunk and bitcache boundaries (1D Array and Memory)
+        for n in (0, 1, 2, 63, 64, 65, 127, 128, 129, 255, 256, 257, 4095, 4096, 4097)
+            v = collect(1:n)
+            @test findall(isodd, v) == collect(1:2:n)
+            @test findall(x -> true, v) == collect(1:n)
+            @test findall(x -> false, v) == Int[]
+            @test findall(==(1), v) == (n == 0 ? Int[] : [1])
+            @test findall(==(n), v) == (n == 0 ? Int[] : [n])
+            if n <= 257
+                mem = Memory{Int}(v)
+                @test findall(isodd, mem) == collect(1:2:n)
+                @test findall(x -> true, mem) == collect(1:n)
+                @test findall(x -> false, mem) == Int[]
+            end
+        end
+
+        # 2D/3D/4D small (<= 64) and large (> 64) shapes
+        for sz in ((1, 1), (3, 4), (1, 1, 1, 63), (8, 8), (5, 13), (4, 4, 5), (2, 3, 4, 5))
+            A = reshape(collect(1:prod(sz)), sz)
+            @test findall(isodd, A) == [k for (k, v) in pairs(A) if isodd(v)]
+            @test findall(x -> true, A) == vec(collect(keys(A)))
+            @test findall(x -> false, A) == CartesianIndex{length(sz)}[]
+        end
+
+        # Non-Bool / missing / nothing predicate returns throw TypeError
+        @test_throws TypeError findall(x -> x, [0, 1])
+        @test_throws TypeError findall(x -> x, [1, 0])
+        @test_throws TypeError findall(x -> x, collect(1:100))
+        @test_throws TypeError findall(x -> x > 0, [1.0, missing])
+        @test_throws TypeError findall(x -> x > 0, [missing, 1.0])
+        @test_throws TypeError findall(x -> x > 0, vcat(fill(1.0, 70), [missing]))
+        @test_throws TypeError findall(x -> nothing, [1])
+        @test_throws TypeError findall(x -> nothing, fill(1.0))
+        @test_throws TypeError findall(x -> 1, fill(1.0))
+        @test_throws TypeError findall(x -> x, Any[true, 1])
+        @test_throws TypeError findall(x -> x == 1 ? true : 0, [1, 2])
+        @test_throws TypeError findall(x -> x == 1 ? true : missing, [1, 2])
+        @test_throws TypeError findall(x -> x, Memory{Int}([0, 1]))
+
+        # Union{Missing, T} and Any
+        u = Union{Float64, Missing}[1.0, missing, 0.2, 0.8, missing]
+        @test findall(ismissing, u) == [2, 5]
+        @test findall(!ismissing, u) == [1, 3, 4]
+        @test findall(x -> !ismissing(x) && x > 0.5, u) == [1, 4]
+        @test findall(identity, Any[true, false, true]) == [1, 3]
+        @test findall(identity, Any[]) == Int[]
+
+        # Evaluation order: strictly once per element in column-major linear order
+        for A in (collect(1:10), collect(1:130), reshape(1:12, 3, 4), reshape(1:130, 5, 26))
+            seen = Int[]
+            res = findall(x -> (push!(seen, x); isodd(x)), A)
+            @test seen == vec(A)
+            @test res == [k for (k, v) in pairs(A) if isodd(v)]
+        end
+
+        # Shifted Vector (non-zero MemoryRef offset), small-union shifted Vectors, #undef, and zero-size element types
+        sv = collect(1:150)
+        popfirst!(sv)
+        popfirst!(sv)
+        @test findall(isodd, sv) == [i for (i, v) in enumerate(sv) if isodd(v)]
+        su1 = Union{Int, Float64}[isodd(i) ? i : float(i) for i in 1:150]
+        popfirst!(su1)
+        popfirst!(su1)
+        @test findall(x -> x isa Int, su1) == [i for (i, v) in enumerate(su1) if v isa Int]
+        su2 = Union{String, Nothing}[isodd(i) ? "a$i" : nothing for i in 1:150]
+        popfirst!(su2)
+        popfirst!(su2)
+        @test findall(isnothing, su2) == [i for (i, v) in enumerate(su2) if isnothing(v)]
+        @test_throws UndefRefError findall(x -> true, Vector{String}(undef, 5))
+        @test_throws UndefRefError findall(x -> true, Vector{String}(undef, 100))
+        @test_throws UndefRefError findall(x -> true, Memory{String}(undef, 100))
+        @test findall(isnothing, fill(nothing, 100)) == collect(1:100)
+        @test findall(isnothing, Memory{Nothing}(undef, 100)) == collect(1:100)
+
+        # Fix2{typeof(in)} disambiguation on non-Real Array and Memory
+        @test findall(in([1 + 1im]), Memory{Complex{Int}}([1 + 1im, 2 + 2im])) == [1]
+        @test findall(in(["b"]), ["a", "b", "c", "b"]) == [2, 4]
+    end
 end
 @testset "find with Matrix" begin
     A = [1 2 0; 3 4 0]
