@@ -110,13 +110,9 @@ end
 function retrieve_code_info(mi::MethodInstance, world::UInt)
     def = mi.def
     if !isa(def, Method)
-        ci = get_cached_uninferred(mi, world)
-        src = ci.inferred
-        # Inference may corrupt the src, which is fine, because this is a
-        # (short-lived) top-level thunk, but set it to NULL anyway, so we
-        # can catch it if somebody tries to read it again by accident.
-        # @atomic ci.inferred = C_NULL
-        return src
+        # Inference modifies the source, but the original is still needed: it is what runs
+        # if inference fails, and the caller of `eval` may evaluate the same thunk again.
+        return copy(get_cached_uninferred(mi, world).inferred::CodeInfo)
     end
     c = hasgenerator(def) ? get_staged(mi, world) : nothing
     if c === nothing && isdefined(def, :source)
