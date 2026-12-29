@@ -67,7 +67,7 @@ function bootstrap!()
     global bootstrapping_compiler = true
     ccall(:jl_start_bootstrap, Cvoid, ())
     let time() = ccall(:jl_clock_now, Float64, ())
-        println("Compiling the compiler. This may take several minutes ...")
+        println("Compiling the compiler...")
 
         ssa_inlining_pass!_tt = Tuple{typeof(ssa_inlining_pass!), IRCode, InliningState{NativeInterpreter}, Bool}
         optimize_tt = Tuple{typeof(optimize), NativeInterpreter, OptimizationState{NativeInterpreter}, InferenceResult}
