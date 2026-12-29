@@ -564,6 +564,74 @@ end
     end
 end
 
+# Code compiled with one value of JULIA_LLVM_ARGS must not be reused with another (#66223).
+@testset "object-cache keyed by JULIA_LLVM_ARGS" begin
+    mktempdir() do dir
+        # Avoid constant data, which is compiled differently when the cache is disabled.
+        script = """
+            using InteractiveUtils
+            function f(a::Vector{Int}, c::Bool, d::Bool)
+                s = 0
+                for i in eachindex(a), j in eachindex(a)
+                    v = @inbounds a[i]
+                    w = @inbounds a[j]
+                    if c
+                        s += v * w + (v >> 1)
+                        s = d ? s - w : s + 3w
+                    else
+                        s -= v + w * 7
+                        s = d ? xor(s, w) : s | v
+                    end
+                end
+                return s
+            end
+            code = sprint(io -> code_native(io, f, (Vector{Int}, Bool, Bool); debuginfo=:none, dump_module=false))
+            if ccall(:jl_objcache_kv_enabled, Cint, ()) != 0
+                # wait until the writer stored the compiled code
+                key = string(getpid())
+                ccall(:jl_objcache_kv_put, Cint, (Cstring, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t),
+                      "llvm-args-test", key, sizeof(key), key, sizeof(key))
+                for _ in 1:600
+                    ccall(:jl_objcache_kv_get, Any, (Cstring, Ptr{UInt8}, Csize_t),
+                          "llvm-args-test", key, sizeof(key)) === nothing || break
+                    sleep(0.05)
+                end
+            end
+            print(code)
+        """
+        # Addresses differ between processes, so compare the number of branch targets.
+        function native(cache=nothing, args=nothing)
+            cmd = addenv(`$(Base.julia_cmd()) --startup-file=no -e $script`,
+                         "JULIA_OBJCACHE" => cache === nothing ? "0" : "1",
+                         "JULIA_OBJCACHE_PATH" => cache,
+                         "JULIA_LLVM_ARGS" => args)
+            return count(r"^L\d+:$"m, read(cmd, String))
+        end
+        args = "-unswitch-threshold=10"
+        plain = native()
+        withargs = native(nothing, args)
+        if plain == withargs
+            @test_skip false
+            return
+        end
+
+        cache = joinpath(dir, "cache")
+        cached = native(cache)
+        if !isfile(joinpath(cache, "data.mdb"))
+            @test_skip false # the cache is disabled here
+            return
+        end
+        @test native(cache) == cached
+        cached_args = native(cache, args)
+        @test cached_args == withargs
+        @test cached_args != cached
+
+        fresh = joinpath(dir, "fresh")
+        native(fresh, args)
+        @test native(fresh) == plain
+    end
+end
+
 # Callees called only where they might not run are compiled when first called (see
 # `stmts_likely_to_run` and `add_codeinsts_to_jit!`). These functions must not be called
 # before the tests below.

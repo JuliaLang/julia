@@ -25,7 +25,7 @@ using endianness = llvm::endianness;
 static constexpr int OBJCACHE_SCHEMA = 1;
 
 // part of every key, so that builds with another value format can share the database
-static constexpr uint8_t OBJCACHE_VALUE_FORMAT = 1;
+static constexpr uint8_t OBJCACHE_VALUE_FORMAT = 2;
 
 // Skip atime refreshes when the existing access time is within this many
 // nanoseconds of the new one, to avoid excessive LRU bookkeeping writes.
@@ -388,6 +388,9 @@ static ObjCache::Hash hashModule(const llvm::Module &M) JL_NOTSAFEPOINT
     // Compiled code needs to have the same jl_tls_offset value as the running
     // process (see LowerPTLSPass).
     Hasher.update({(uint8_t *)&jl_tls_offset, sizeof jl_tls_offset});
+    const char *LLVMArgs = getenv("JULIA_LLVM_ARGS");
+    if (LLVMArgs && *LLVMArgs)
+        Hasher.update(LLVMArgs);
     Hasher.update({(uint8_t *)&ModHash[0], sizeof ModHash});
     return Hasher.final();
 }
