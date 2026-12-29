@@ -184,6 +184,68 @@ const HISTORY_SAMPLE_INCOMPLETE = """
             @test hist[1] == HistEntry(:pkg, DateTime("2025-05-10T12:34:56"), "st", 1)
             close(hist)
         end
+        @testset "Append after an unterminated last line" begin
+            # A truncated trailing metadata line must not be glued to the next
+            # entry written by `push!`, otherwise a reader that rolled back to
+            # the start of the incomplete entry picks up the stale timestamp.
+            for truncated in ["# time: 2020-01-01 00:00:00Z\n# mode: jul",
+                              "# time: 2020-01-01 00:00:00Z\n# mode: julia",
+                              "# time: 2020-01-01 00:00:00Z"]
+                write(hpath, truncated)
+                reader = HistoryFile(hpath)
+                @test_nowarn update!(reader)
+                @test isempty(reader)
+                writer = HistoryFile(hpath)
+                push!(writer, HistEntry(:julia, DateTime("2026-01-01T00:00:00"), "new_command()", 0))
+                @test read(hpath, String) == truncated * "\n# time: 2026-01-01 00:00:00Z\n# mode: julia\n\tnew_command()\n"
+                @test_nowarn update!(reader)
+                @test length(reader) == 1
+                @test reader[1] == HistEntry(:julia, DateTime("2026-01-01T00:00:00"), "new_command()", 1)
+                @test length(writer) == 1
+                @test writer[1].date == DateTime("2026-01-01T00:00:00")
+                reopened = HistoryFile(hpath)
+                @test_nowarn update!(reopened)
+                @test length(reopened) == 1
+                @test reopened[1] == HistEntry(:julia, DateTime("2026-01-01T00:00:00"), "new_command()", 1)
+                close(reader)
+                close(writer)
+                close(reopened)
+            end
+            # A complete last entry without a trailing newline is kept intact
+            # when the next entry is appended.
+            complete = "# time: 2020-01-01 00:00:00Z\n# mode: julia\n\tx = 1"
+            write(hpath, complete)
+            reader = HistoryFile(hpath)
+            @test_nowarn update!(reader)
+            @test length(reader) == 1
+            writer = HistoryFile(hpath)
+            push!(writer, HistEntry(:pkg, DateTime("2026-01-01T00:00:00"), "st", 0))
+            @test read(hpath, String) == complete * "\n# time: 2026-01-01 00:00:00Z\n# mode: pkg\n\tst\n"
+            update!(reader)
+            @test length(reader) == 2
+            @test reader[1] == HistEntry(:julia, DateTime("2020-01-01T00:00:00"), "x = 1", 1)
+            @test reader[2] == HistEntry(:pkg, DateTime("2026-01-01T00:00:00"), "st", 2)
+            reopened = HistoryFile(hpath)
+            update!(reopened)
+            @test length(reopened) == 2
+            @test reopened[1] == HistEntry(:julia, DateTime("2020-01-01T00:00:00"), "x = 1", 1)
+            @test reopened[2] == HistEntry(:pkg, DateTime("2026-01-01T00:00:00"), "st", 2)
+            close(reader)
+            close(writer)
+            close(reopened)
+            # A truncated metadata line that is completed later (not by `push!`)
+            # is still picked up by a reader that rolled back.
+            write(hpath, "# time: 2020-01-01 00:00:00Z\n# mode: jul")
+            reader = HistoryFile(hpath)
+            @test_nowarn update!(reader)
+            open(hpath, "a") do io
+                write(io, "ia\n\told()\n")
+            end
+            @test_nowarn update!(reader)
+            @test length(reader) == 1
+            @test reader[1] == HistEntry(:julia, DateTime("2020-01-01T00:00:00"), "old()", 1)
+            close(reader)
+        end
     end
 
     @testset "History round trip" begin

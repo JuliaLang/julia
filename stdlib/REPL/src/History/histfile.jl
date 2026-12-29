@@ -223,6 +223,16 @@ function Base.push!(hist::HistoryFile, entry::HistEntry)
         push!(hist.records, entry)
         isopen(hist.file) || return hist
         content = IOBuffer()
+        # If the file ends with an unterminated line (e.g. an entry that was cut
+        # off), terminate that line first so the new entry starts on its own line.
+        fsize = filesize(hist.file)
+        if fsize > 0
+            savedpos = position(hist.file)
+            seek(hist.file, fsize - 1)
+            lastbyte = read(hist.file, UInt8)
+            seek(hist.file, savedpos)
+            lastbyte == UInt8('\n') || write(content, '\n')
+        end
         write(content, "# time: ",
               Dates.format(entry.date, REPL_DATE_FORMAT), "Z\n",
               "# mode: ", String(entry.mode), '\n')
