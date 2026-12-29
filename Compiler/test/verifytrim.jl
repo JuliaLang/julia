@@ -162,6 +162,13 @@ namedtuple(l::Loose) = merge((; x=l.a), (; y=1))
 splat(l::Loose, v::Vector{Any}) = splatted(l.a, v...)
 type_params(T::Type, n::Int) = Vector{T}(undef, n)
 loop(l::Loose) = (x = 0; for i in 1:3; x += l.a; end; x)
+branch(l::Loose, b::Bool) = (if b; q = l.a; else; q = 1; end; q + 1)
+ternary(l::Loose, b::Bool) = (b ? l.a : 1) + 1
+catch_variable(l::Loose) = (z = 1; try; z = l.a; z + 1; catch; end; z * 2)
+@inline add_twice(w) = (w2 = w; for i in 1:2; w2 += 1; end; w2)
+inlined_variable(l::Loose) = add_twice(l.a)
+@inline pick(l::Loose, b::Bool) = (if b; hidden = l.a; else; hidden = 1; end; hidden)
+other_frame(l::Loose, b::Bool) = pick(l, b) + 1
 exception(l::Loose) = try; error(l.a); catch e; e == 1; end
 captured(l::Loose) = (() -> l.a + 1)()
 boxed() = (n = 0; f = () -> (n += 1); f(); n)
@@ -184,7 +191,12 @@ let M = string(TrimSource)
             (TrimSource.namedtuple, "merge(\n  (;\n    x = l.a::Any\n  )::NamedTuple{(:x,)"),
             (TrimSource.splat, "$M.splatted(\n  l.a::Any,\n  v::Vector{Any}...\n)::"),
             (TrimSource.type_params, "(Vector{T}::Type{Vector{T}} where T)($M.undef::UndefInitializer, n::$Int)"),
-            (TrimSource.loop, "+(\n  (unknown intermediate)::Any,\n  l.a::Any\n)::Any"),
+            (TrimSource.loop, "+(\n  x::Any,\n  l.a::Any\n)::Any"),
+            (TrimSource.branch, "+(\n  q::Any,\n  1::$Int\n)::Any"),
+            (TrimSource.ternary, "+(\n  (unknown intermediate)::Any,\n  1::$Int\n)::Any"),
+            (TrimSource.catch_variable, "*(\n  z::Any,\n  2::$Int\n)::Any"),
+            (TrimSource.inlined_variable, "+(\n  w2::Any,\n  1::$Int\n)::Any"),
+            (TrimSource.other_frame, "+(\n  (unknown intermediate)::Any,\n  1::$Int\n)::Any"),
             (TrimSource.exception, "(caught exception)::Any"),
             (TrimSource.captured, "l.a::Any" => "(l::$M.Loose).a::Any"),
             (TrimSource.boxed, "(n::Core.Box).contents::Any"),

@@ -2,7 +2,8 @@
 
 import ..Compiler: NativeInterpreter, argtypes_to_type, compileable_specialization_for_call,
     threads_deferred_call_type, is_threads_call_def, foreign_library_type, _libdl_dlopen, _compileable_methods, method_table,
-    partition_owner, partition_rt, globalref_leaf_partition, instanceof_tfunc
+    partition_owner, partition_rt, globalref_leaf_partition, instanceof_tfunc,
+    debug_variable, edge_debuginfo, getdebugidx
 
 using ..Compiler:
      # operators
@@ -138,6 +139,40 @@ function unwrap_stmt(codeinfo::CodeInfo, @nospecialize(stmt))
     end
 end
 
+# Whether the statement at `pc` is from one of the frames in the stacktrace of `errorpc`
+function in_stacktrace(di::Core.DebugInfo, pc::Int, errorpc::Int)
+    while true
+        edge, edgepc = edge_debuginfo(di, pc)
+        edge === nothing && return true
+        erroredge, erroredgepc = edge_debuginfo(di, errorpc)
+        # both are inlined from the same call
+        edge === erroredge && getdebugidx(di, pc)[1] == getdebugidx(di, errorpc)[1] || return false
+        di, pc, errorpc = edge, edgepc, erroredgepc
+    end
+end
+
+# The name of the source variable that `val` is the value of, if known
+function variable_name(io::IO, codeinfo::CodeInfo, @nospecialize(val))
+    pc = 0
+    while true
+        if val isa SSAValue
+            pc = val.id
+            val = codeinfo.code[pc]
+        elseif val isa PiNode
+            val = val.val
+        else
+            break
+        end
+    end
+    (val isa PhiNode || val isa PhiCNode) && pc != 0 || return nothing
+    name = debug_variable(codeinfo.debuginfo, pc)
+    name === nothing && return nothing
+    str = Base.string(name)
+    (Base.contains(str, '#') || Base.contains(str, '@')) && return nothing # compiler-generated
+    in_stacktrace(codeinfo.debuginfo, pc, get(io, :TRIM_ERROR_STMT, 0)::Int) || return nothing
+    return Base.sprint(Base.show_sym, name)
+end
+
 # Convert Core.Argument to slot name symbol if available
 function argument_name(codeinfo::CodeInfo, arg::Core.Argument)
     slotnames = codeinfo.slotnames
@@ -237,6 +272,8 @@ function print_global(io::IO, partition::Core.BindingPartition, stable::Bool)
 end
 
 function print_value(io::IO, codeinfo::CodeInfo, @nospecialize(stmt), stable::Bool)
+    name = variable_name(io, codeinfo, stmt)
+    name === nothing || return print_value(io, name, stable)
     stmt = unwrap_stmt(codeinfo, stmt)
     if stmt isa GlobalRef
         print_global(io, globalref_leaf_partition(stmt, codeinfo), stable)
@@ -296,9 +333,12 @@ function print_accessed(io::IO, codeinfo::CodeInfo, sptypes::Vector{VarState}, @
 end
 
 function print_index(io::IO, codeinfo::CodeInfo, @nospecialize(index))
+    name = variable_name(io, codeinfo, index)
     index = unwrap_stmt(codeinfo, index)
     print(io, "[")
-    if index isa Core.Argument || index isa Int
+    if name !== nothing
+        print_value(io, name, true)
+    elseif index isa Core.Argument || index isa Int
         print_value(io, codeinfo, index, true)
     else
         print(io, "…")
@@ -400,6 +440,8 @@ end
 # Print `stmt` as the source that it was most likely lowered from
 function print_stmt_colored(io::IO, codeinfo::CodeInfo, sptypes::Vector{VarState}, @nospecialize(stmt);
                             depth::Int=0, stable::Bool=false, indent::Int=0)
+    name = variable_name(io, codeinfo, stmt)
+    name === nothing || return print_value(io, name, stable)
     stmt = unwrap_stmt(codeinfo, stmt)
 
     if isexpr(stmt, :cfunction, 5) && stmt.args[4] isa SimpleVector
@@ -496,6 +538,7 @@ function verify_print_stmt(io::IO, codeinfo::CodeInfo, sptypes::Vector{VarState}
     codeinfo.slotnames !== nothing && (io = IOContext(io, :SOURCE_SLOTNAMES => sourceinfo_slotnames(codeinfo)))
     stmt = unwrap_stmt(codeinfo, codeinfo.code[stmtidx])
     typ = argextype_widened(SSAValue(stmtidx), codeinfo, sptypes)
+    io = IOContext(io, :TRIM_ERROR_STMT => stmtidx)
     print_stmt_colored(io, codeinfo, sptypes, stmt)
     print(io, "::")
     print_type_colored(io, typ)
