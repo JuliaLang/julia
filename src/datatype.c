@@ -46,6 +46,7 @@ JL_DLLEXPORT jl_methcache_t *jl_new_method_cache(void)
     jl_methcache_t *mc =
         (jl_methcache_t*)jl_gc_alloc(ct->ptls, sizeof(jl_methcache_t),
                                      jl_methcache_type);
+    memset(mc, 0, sizeof(jl_methcache_t)); // the padding of `writelock` is part of a field, so it is serialized
     jl_atomic_store_relaxed(&mc->cache, jl_nothing);
     JL_MUTEX_INIT(&mc->writelock, "methodtable->writelock");
     return mc;
@@ -653,6 +654,94 @@ static size_t hidden_struct_size(jl_datatype_t *st) JL_NOTSAFEPOINT
     if (st == jl_unionall_type)
         return sizeof(jl_unionall_t);
     return 0;
+}
+
+static int may_have_padding(const jl_datatype_layout_t *layout) JL_NOTSAFEPOINT
+{
+    // `haspadding` does not include the unused bytes of unions, but these are never `isbitsegal`.
+    // The unused bits of a primitive type are always written along with its value.
+    return layout->nfields > 0 && (layout->flags.haspadding || !layout->flags.isbitsegal);
+}
+
+// Zero the bytes of an inline value that don't hold any data, for a field or array element of
+// type `ty` that takes up `size` bytes (without a selector byte). `sel` is the component of a
+// union that is stored.
+static void zero_inline_padding(char *data, size_t size, jl_value_t *ty, uint8_t sel) JL_NOTSAFEPOINT
+{
+    if (jl_is_uniontype(ty))
+        ty = jl_nth_union_component(ty, sel);
+    ty = normalize_typeofbottom_layout_alias(ty);
+    assert(jl_is_datatype(ty));
+    int32_t first_ptr = ((jl_datatype_t*)ty)->layout->first_ptr;
+    size_t used = jl_datatype_size(ty);
+    if (first_ptr >= 0 && ((jl_value_t**)data)[first_ptr] == NULL)
+        used = 0; // the whole struct is #undef, whatever its other bytes are
+    assert(used <= size);
+    memset(data + used, 0, size - used);
+    if (used)
+        jl_zero_padding(data, (jl_datatype_t*)ty);
+}
+
+// Zero the padding in `data`, a copy of the contents of an object of type `t`, including in
+// inline fields and in the unused part of unions. It is left uninitialized when objects are
+// allocated, so without this, equal objects may be serialized differently.
+void jl_zero_padding(char *data, jl_datatype_t *t) JL_NOTSAFEPOINT
+{
+    const jl_datatype_layout_t *layout = t->layout;
+    size_t i, nf = layout->nfields;
+    if (!may_have_padding(layout))
+        return;
+    assert(hidden_struct_size(t) == 0);
+    size_t last = 0;
+    for (i = 0; i < nf; i++) {
+        size_t offset = jl_field_offset(t, i);
+        size_t size = jl_field_size(t, i);
+        memset(data + last, 0, offset - last);
+        last = offset + size;
+        if (size > 0 && !jl_field_isptr(t, i))
+            jl_zero_field_padding(data + offset, t, i);
+    }
+    memset(data + last, 0, layout->size - last);
+}
+
+// Like `jl_zero_padding`, for a copy of only the inline field `i` of an object of type `t`
+void jl_zero_field_padding(char *data, jl_datatype_t *t, size_t i) JL_NOTSAFEPOINT
+{
+    assert(!jl_field_isptr(t, i));
+    jl_value_t *ty = jl_field_type_concrete(t, i);
+    size_t size = jl_field_size(t, i);
+    uint8_t sel = 0;
+    if (jl_is_uniontype(ty)) {
+        sel = ((uint8_t*)data)[--size];
+        if (jl_nth_union_component(ty, sel) == NULL) {
+            // This is in a struct that was never assigned, for which `new` leaves the selector uninitialized
+            memset(data, 0, size + 1);
+            return;
+        }
+    }
+    zero_inline_padding(data, size, ty, sel);
+}
+
+// Like `jl_zero_padding`, for a copy of `len` elements of a GenericMemory of type `t` that are
+// stored inline. `typetags` are the selector bytes of these elements if they are unions.
+void jl_zero_memory_padding(char *data, jl_datatype_t *t, size_t len, const uint8_t *typetags) JL_NOTSAFEPOINT
+{
+    const jl_datatype_layout_t *layout = t->layout;
+    assert(!layout->flags.arrayelem_isboxed);
+    jl_value_t *ty = jl_tparam1(t);
+    size_t i, size = layout->size;
+    if (!layout->flags.arrayelem_isunion) {
+        jl_datatype_t *layout_ty = (jl_datatype_t*)normalize_typeofbottom_layout_alias(ty);
+        if (size == jl_datatype_size(layout_ty) && !may_have_padding(layout_ty->layout))
+            return;
+    }
+    size_t lock_size = layout->flags.arrayelem_islocked ? LLT_ALIGN(sizeof(jl_mutex_t), JL_SMALL_BYTE_ALIGNMENT) : 0;
+    for (i = 0; i < len; i++) {
+        memset(data, 0, lock_size);
+        zero_inline_padding(data + lock_size, size - lock_size, ty,
+                            layout->flags.arrayelem_isunion ? typetags[i] : 0);
+        data += size;
+    }
 }
 
 void jl_compute_field_offsets(jl_datatype_t *st)
