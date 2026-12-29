@@ -2485,8 +2485,12 @@ static int is_replacing(char ambig, jl_value_t *type, jl_method_t *m, jl_method_
     size_t k;
     for (k = 0; k < n; k++) {
         jl_method_t *m2 = d[k];
+        // without an ambiguity, a method m2 that covers the intersection too matters only if
+        // it is more specific than the new method (below): skip the subtype tests otherwise
+        if (m == m2 || (!ambig && !morespec[k]))
+            continue;
         // see if m2 also fully covered this intersection
-        if (m == m2 || !(jl_subtype(isect, m2->sig) || (isect2 && jl_subtype(isect2, m2->sig))))
+        if (!(jl_subtype(isect, m2->sig) || (isect2 && jl_subtype(isect2, m2->sig))))
             continue;
         if (morespec[k])
             // not actually shadowing this--m2 will still be better
@@ -3800,10 +3804,13 @@ void jl_method_table_activate_with_record(jl_method_t *method, jl_array_t *recor
     size_t rn = 0; // that replayed head
     size_t nrec = 0; // of which the record's own entries
     if (replaying) {
+        // allocated for a head that is not empty: most methods of an image have none
         nrec = jl_array_nrows(record);
-        oldvalue = (jl_value_t*)jl_alloc_vec_any(0);
-        for (size_t i = 0; i < nrec; i++)
-            jl_array_ptr_1d_push((jl_array_t*)oldvalue, jl_array_ptr_ref(record, i));
+        if (nrec > 0) {
+            oldvalue = (jl_value_t*)jl_alloc_vec_any(0);
+            for (size_t i = 0; i < nrec; i++)
+                jl_array_ptr_1d_push((jl_array_t*)oldvalue, jl_array_ptr_ref(record, i));
+        }
         size_t nint = jl_idset_max(interferences);
         for (size_t i = 0; i < nint; i++) {
             jl_method_t *m = (jl_method_t*)jl_genericmemory_ptr_ref(interferences, i);
@@ -3814,9 +3821,11 @@ void jl_method_table_activate_with_record(jl_method_t *method, jl_array_t *recor
                 j++;
             if (j < nrec)
                 continue; // ambiguous, listed above
+            if (oldvalue == NULL)
+                oldvalue = (jl_value_t*)jl_alloc_vec_any(0);
             jl_array_ptr_1d_push((jl_array_t*)oldvalue, (jl_value_t*)m);
         }
-        rn = jl_array_nrows(oldvalue);
+        rn = oldvalue == NULL ? 0 : jl_array_nrows(oldvalue);
         // a recorded method was deleted or replaced since, so scan everything
         for (size_t i = 0; i < rn && replaying; i++) {
             jl_method_t *m = (jl_method_t*)jl_array_ptr_ref(oldvalue, i);
