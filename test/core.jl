@@ -10259,3 +10259,11 @@ for _ in 1:2
     @test Base.inferencebarrier(vtail_t)(Int, Vector, Union{}, Int) == 1
     @test Base.inferencebarrier(vtail_t)(Int, Vector, 1) == 2
 end
+
+# inferring a top-level expression must not change its source, which may run again
+let thk = Meta.lower(@__MODULE__, :(let s = 0; for i in 1:3; s += i; end; s; end))
+    src = thk.args[1]::Core.CodeInfo
+    @test Core.eval(@__MODULE__, thk) == 6
+    @test src.ssavaluetypes isa Int
+    @test Core.eval(@__MODULE__, thk) == 6
+end
