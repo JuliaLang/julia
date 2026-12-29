@@ -3957,3 +3957,8 @@ let unequal(a, b) = ccall(:jl_obviously_unequal, Cint, (Any, Any), a, b) != 0
     @test !unequal(Type{NTuple{N,Int} where N}, Type{Tuple{Vararg{Int}}})
     @test Type{NTuple{N,Int} where N} == Type{Tuple{Vararg{Int}}}
 end
+
+# Two lengths with other variables as bounds: this failed an assertion
+let A = Tuple{Int,NTuple{M,Int}} where {L,M<:L}, B = Tuple{Any,Tuple{Int,Int,Vararg{Int,N}}} where {L,N<:L}
+    @test_broken Tuple{Int,Tuple{Int,Int}} <: typeintersect(A, B)
+end
