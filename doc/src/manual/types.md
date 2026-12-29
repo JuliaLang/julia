@@ -19,7 +19,7 @@ The default behavior in Julia when types are omitted is to allow values to be of
 one can write many useful Julia functions without ever explicitly using types. When additional
 expressiveness is needed, however, it is easy to gradually introduce explicit type annotations
 into previously "untyped" code. Adding annotations serves three primary purposes: to take advantage
-of Julia's powerful multiple-dispatch mechanism,  to improve human readability, and to catch
+of Julia's powerful multiple-dispatch mechanism, to improve human readability, and to catch
 programmer errors.
 
 Describing Julia in the lingo of [type systems](https://en.wikipedia.org/wiki/Type_system), it
@@ -32,7 +32,7 @@ While this might at first seem unduly restrictive, it has many beneficial conseq
 few drawbacks. It turns out that being able to inherit behavior is much more important than being
 able to inherit structure, and inheriting both causes significant difficulties in traditional
 object-oriented languages. While concrete types do have abstract subtypes, there are only two examples of this
-([`Union{}`](@ref man-abstract-types) and [`Type{T}`](@ref man-typet-type))) and additional subtypes
+([`Union{}`](@ref man-abstract-types) and [`Type{T}`](@ref man-typet-type)) and additional subtypes
 of concrete types cannot be declared.
 
 Other high-level aspects of Julia's type system that should be mentioned up front are:
@@ -113,7 +113,7 @@ x::Int8 = 10   # as the left-hand side of an assignment
 
 and applies to the whole current scope, even before the declaration.
 
-As of Julia 1.8, type declarations can now be used in global scope i.e.
+As of Julia 1.8, type declarations can now be used in global scope i.e.,
 type annotations can be added to global variables to make accessing them type stable.
 ```julia
 julia> x::Int = 10
@@ -274,7 +274,7 @@ primitive type Float16 <: AbstractFloat 16 end
 primitive type Float32 <: AbstractFloat 32 end
 primitive type Float64 <: AbstractFloat 64 end
 
-primitive type Bool <: Integer 8 end
+primitive type Bool <: Integer 1 end
 primitive type Char <: AbstractChar 32 end
 
 primitive type Int8    <: Signed   8 end
@@ -296,25 +296,38 @@ primitive type «name» «bits» end
 primitive type «name» <: «supertype» «bits» end
 ```
 
-The number of bits indicates how much storage the type requires and the name gives the new type
-a name. A primitive type can optionally be declared to be a subtype of some supertype. If a supertype
-is omitted, then the type defaults to having `Any` as its immediate supertype. The declaration
-of [`Bool`](@ref) above therefore means that a boolean value takes eight bits to store, and has
-[`Integer`](@ref) as its immediate supertype. Currently, only sizes that are multiples of
-8 bits are supported and you are more likely to experience bugs with sizes other than those used above.
-Therefore, boolean values, although they really need just a single bit, cannot be declared to be any
-smaller than eight bits.
+The number of bits gives the declared logical width of the primitive type, and the name gives the
+new type a name. A primitive type can optionally be declared to be a subtype of some supertype. If a
+supertype is omitted, then the type defaults to having `Any` as its immediate supertype. The
+declaration of [`Bool`](@ref) above therefore means that a boolean value has a logical width of one
+bit, and has [`Integer`](@ref) as its immediate supertype. A primitive type of `N` bits keeps
+its value in the first `cld(N, 8)` bytes. Its alignment is that of the smallest of `Int8`,
+`Int16`, `Int32` and `Int64` that holds those bytes, or that of `Int128` if none does, and
+`sizeof(T)` rounds the value bytes up to a multiple of that alignment; it always equals
+`Base.elsize(Array{T})`. Up to 64 bits this is the layout the platform's C ABI gives
+`_BitInt(N)`. Wider types can differ: x86-64 aligns `_BitInt(128)` to 8 bytes, but
+`primitive type T 128 end`, like `UInt128` and C's `unsigned __int128`, to 16; so `_BitInt(136)`
+takes 24 bytes where a 136-bit primitive type takes 32. Bits past the declared width are padding
+and take no part in comparison or hashing. Only those of a [`Bool`](@ref) are not padding: they are
+always zero, and `reinterpret` converts between a `Bool` and the byte that it is stored in.
+Use [`bitsizeof(T)`](@ref bitsizeof) to query the declared logical
+width — for `primitive type T 24 end`, `bitsizeof(T)` is 24 while `sizeof(T)` is 4.
 
-The types [`Bool`](@ref), [`Int8`](@ref) and [`UInt8`](@ref) all have identical representations:
-they are eight-bit chunks of memory. Since Julia's type system is nominative, however, they
-are not interchangeable despite having identical structure. A fundamental difference between
-them is that they have different supertypes: [`Bool`](@ref)'s direct supertype is [`Integer`](@ref),
-[`Int8`](@ref)'s is [`Signed`](@ref), and [`UInt8`](@ref)'s is [`Unsigned`](@ref). All other
-differences between [`Bool`](@ref), [`Int8`](@ref), and [`UInt8`](@ref) are matters of
+Non-byte primitive widths are accepted, but remain an expert-only feature. They are more likely to
+expose compiler, runtime, or ABI bugs than the standard built-in primitive widths, and arrays store
+each element in `sizeof(T)` bytes rather than packing bits. Therefore, boolean values, although
+they really need just a single bit, should still use the built-in [`Bool`](@ref) unless
+you are deliberately working with these expert-only semantics.
+
+The types [`Int8`](@ref) and [`UInt8`](@ref) have identical representations: they are eight-bit
+chunks of memory. Since Julia's type system is nominative, however, they are not interchangeable
+despite having identical structure. A fundamental difference between them is that they have different
+supertypes: [`Int8`](@ref)'s direct supertype is [`Signed`](@ref), and [`UInt8`](@ref)'s is
+[`Unsigned`](@ref). All other differences between [`Int8`](@ref) and [`UInt8`](@ref) are matters of
 behavior -- the way functions are defined to act when given objects of these types as
 arguments. This is why a nominative type system is necessary: if structure determined type,
-which in turn dictates behavior, then it would be impossible to make [`Bool`](@ref) behave
-any differently than [`Int8`](@ref) or [`UInt8`](@ref).
+which in turn dictates behavior, then it would be impossible to make [`Int8`](@ref) behave
+any differently than [`UInt8`](@ref).
 
 ## Composite Types
 
@@ -470,7 +483,7 @@ To recap, two essential properties define immutability in Julia:
   * It is not permitted to modify the value of an immutable type.
     * For bits types this means that the bit pattern of a value once set will never change
       and that value is the identity of a bits type.
-    * For composite  types, this means that the identity of the values of its fields will
+    * For composite types, this means that the identity of the values of its fields will
       never change. When the fields are bits types, that means their bits will never change,
       for fields whose values are mutable types like arrays, that means the fields will
       always refer to the same mutable value even though that mutable value's content may
@@ -510,7 +523,7 @@ ERROR: setfield!: const field .b of type Baz cannot be changed
 
 ## Mutually Recursive Types
 
-Because julia's top level scope is procedural, types defined later in a file are not available for
+Because Julia's top level scope is procedural, types defined later in a file are not available for
 earlier field types. This is generally not a problem if types are written in the order they are
 used, but of course this does not work if there are cycles in the field type definitions:
 
@@ -1465,7 +1478,7 @@ is raised:
 
 ```jldoctest; filter = r"Closest candidates.*"s
 julia> supertype(Union{Float64,Int64})
-ERROR: MethodError: no method matching supertype(::Type{Union{Float64, Int64}})
+ERROR: MethodError: no method matching supertype(::Core.TypeEgal{Union{Float64, Int64}})
 The function `supertype` exists, but no method is defined for this combination of argument types.
 
 Closest candidates are:

@@ -77,6 +77,9 @@ end
 @enum Negative _neg1=-1 _neg2=-2
 @test Int(_neg1) === -1
 @test Int(_neg2) === -2
+# Enum extrema follow numeric value regardless of declaration order (#64217).
+@test typemin(Negative) === _neg2
+@test typemax(Negative) === _neg1
 @test_throws InexactError UInt8(_neg1)
 @enum Negative2 _neg5=-5 _neg4 _neg3
 @test Int(_neg5) === -5
@@ -105,6 +108,13 @@ end
 
 @enum Test4::UInt16 _one_Test4=0x01 _two_Test4=0x0002 _three_Test4=0x03
 @test Core.sizeof(Test4) == 2
+
+# an enum of `Bool`s has the size and the bits of a byte, also in vectors
+@enum TestBool::Bool no_TestBool=false yes_TestBool=true
+@test sizeof(NTuple{3,VecElement{TestBool}}) == sizeof(NTuple{3,VecElement{Bool}}) == 4
+@test reinterpret(UInt8, yes_TestBool) === 0x01
+@test TestBool(true) === yes_TestBool
+@test Bool(yes_TestBool) === true
 
 @enum Test5::UInt32 _one_Test5=0x01 _two_Test5=0x00000002 _three_Test5=0x00000003
 @test Core.sizeof(Test5) == 4
@@ -163,6 +173,8 @@ let b = IOBuffer()
 end
 
 @enum UI8::UInt8 ten=0x0A thr=0x03 sevn=0x07 fiftn=0xF0
+@test typemin(UI8) === thr
+@test typemax(UI8) === fiftn
 @test repr("text/plain", UI8)   == "Enum $(string(UI8)):\nten = 0x0a\nthr = 0x03\nsevn = 0x07\nfiftn = 0xf0"
 @test repr("text/plain", ten)   == "$(string(ten))::UI8 = 0x0a"
 @test repr("text/plain", thr)   == "$(string(thr))::UI8 = 0x03"
@@ -195,7 +207,7 @@ struct HashEnum4 <: Enum{Int} end
 
 @test (Vector{Fruit}(undef, 3) .= apple) == [apple, apple, apple]
 
-# long, discongruous
+# long, discontiguous
 @enum Alphabet begin
     alphabet_a
     alphabet_b

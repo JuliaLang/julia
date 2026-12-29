@@ -30,7 +30,7 @@ end
 
 # Like `SimpleArgtypes`, but allows the argtypes to be wider than the current call.
 # As a result, it is not legal to refine the cache result with information more
-# precise than was it deducible from the `WidenedSimpleArgtypes`.
+# precise than what was deducible from the `WidenedSimpleArgtypes`.
 struct WidenedArgtypes
     argtypes::Vector{Any}
 end
@@ -160,7 +160,8 @@ function va_process_argtypes(𝕃::AbstractLattice, given_argtypes::Vector{Any},
 end
 
 function most_general_argtypes(method::Union{Method,Nothing}, @nospecialize(specTypes))
-    mi_argtypes = Any[(unwrap_unionall(specTypes)::DataType).parameters...]
+    params = (unwrap_unionall(specTypes)::DataType).parameters
+    mi_argtypes = Any[params[i] for i = 1:length(params)]
     nargtypes = length(mi_argtypes)
     nargs = isa(method, Method) ? Int(method.nargs) : 0
     if length(mi_argtypes) < nargs && isvarargtype(mi_argtypes[end])
@@ -171,7 +172,6 @@ function most_general_argtypes(method::Union{Method,Nothing}, @nospecialize(spec
     # we already handled the last element of `cache_argtypes` (and decremented `nargs` so that
     # we don't overwrite the result of that work here).
     tail_index = min(nargtypes, nargs)
-    local lastatype
     for i = 1:nargtypes
         atyp = mi_argtypes[i]
         wasva = false
@@ -190,12 +190,12 @@ function most_general_argtypes(method::Union{Method,Nothing}, @nospecialize(spec
         end
         mi_argtypes[i] = atyp
         if wasva
-            lastatype = atyp
+            # the vararg also covers the positional arguments after it
+            for j = (tail_index+1):(nargs-1)
+                mi_argtypes[j] = atyp
+            end
             mi_argtypes[end] = Vararg{widenconst(atyp)}
         end
-    end
-    for i = (tail_index+1):(nargs-1)
-        mi_argtypes[i] = lastatype
     end
     return mi_argtypes
 end
@@ -213,12 +213,19 @@ function elim_free_typevars(@nospecialize t)
     end
 end
 
-function constprop_cache_lookup(𝕃::AbstractLattice, mi::MethodInstance, given_argtypes::Vector{Any}, cache::InferenceCache)
+function constprop_cache_lookup(𝕃::AbstractLattice, mi::MethodInstance,
+                                given_argtypes::Vector{Any}, cache::InferenceCache,
+                                world::UInt)
     nargtypes = length(given_argtypes)
     indices = get_indices(cache, mi)
     found_tombstone = false
     for idx in indices
-        cached_result = cache.results[idx]
+        cached = cache.results[idx]
+        cached_result = cached isa LocalInferenceResult ? cached.result : cached
+        cached_result.cache_world == world || continue
+        valid_worlds = cached isa LocalInferenceResult ?
+            proof_worlds(cached.proof) : cached_result.valid_worlds
+        world in valid_worlds || continue
         cache_argtypes = cached_result.argtypes
         if length(cache_argtypes) != nargtypes
             # A `MethodInstance` whose `specTypes` ends in an unbounded `Vararg` (i.e. its
@@ -246,7 +253,7 @@ function constprop_cache_lookup(𝕃::AbstractLattice, mi::MethodInstance, given
             found_tombstone = true
             @goto next_cache
         end
-        return cached_result
+        return cached
         @label next_cache
     end
     return found_tombstone ? missing : nothing

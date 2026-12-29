@@ -1,0 +1,199 @@
+Fix two uses of uninitialized values that MemorySanitizer reports.
+
+The CBLAS tests read a T/F flag with `%d`, which leaves `rewi` unset, and with a 64-bit
+interface they only set half of `layout`. And the threaded `ger` doesn't set the unused
+`range_m`.
+
+It is passed on to `ger_kernel`, which ignores it, but clang checks the parameters of a call
+by default.
+
+--- a/driver/level2/ger_thread.c
++++ b/driver/level2/ger_thread.c
+@@ -176,6 +176,7 @@
+     queue[num_cpu].mode    = mode;
+     queue[num_cpu].routine = ger_kernel;
+     queue[num_cpu].args    = &args;
++    queue[num_cpu].range_m = NULL;
+     queue[num_cpu].range_n = &range_n[num_cpu];
+     queue[num_cpu].sa      = NULL;
+     queue[num_cpu].sb      = NULL;
+--- a/ctest/c_cblat2c.c
++++ b/ctest/c_cblat2c.c
+@@ -427,6 +427,7 @@
+     }
+ /*     Read the flag that directs rewinding of the snapshot file. */
+    fgets(line,80,stdin);
++   rewi = FALSE_;
+    sscanf(line,"%d",&rewi);
+    rewi = rewi && trace;
+ /*     Read the flag that directs stopping on any failure. */
+@@ -442,6 +443,7 @@
+    if (tmpchar=='T')tsterr=TRUE_;
+ /*     Read the flag that indicates whether row-major data layout to be tested. */
+    fgets(line,80,stdin);
++   layout = 0;
+    sscanf(line,"%d",&layout);
+ /*     Read the threshold value of the test ratio */
+    fgets(line,80,stdin);
+--- a/ctest/c_cblat3c.c
++++ b/ctest/c_cblat3c.c
+@@ -410,6 +410,7 @@
+     }
+ /*     Read the flag that directs rewinding of the snapshot file. */
+    fgets(line,80,stdin);
++   rewi = FALSE_;
+    sscanf(line,"%d",&rewi);
+    rewi = rewi && trace;
+ /*     Read the flag that directs stopping on any failure. */
+@@ -422,6 +423,7 @@
+    tsterr=FALSE_;
+    if (tmpchar=='T')tsterr=TRUE_;
+    fgets(line,80,stdin);
++   layout = 0;
+    sscanf(line,"%d",&layout);
+    fgets(line,80,stdin);
+    sscanf(line,"%f",&thresh);
+--- a/ctest/c_cblat3c_3m.c
++++ b/ctest/c_cblat3c_3m.c
+@@ -415,6 +415,7 @@
+     }
+ /*     Read the flag that directs rewinding of the snapshot file. */
+    fgets(line,80,stdin);
++   rewi = FALSE_;
+    sscanf(line,"%d",&rewi);
+    rewi = rewi && trace;
+ /*     Read the flag that directs stopping on any failure. */
+@@ -427,6 +428,7 @@
+    tsterr=FALSE_;
+    if (tmpchar=='T')tsterr=TRUE_;
+    fgets(line,80,stdin);
++   layout = 0;
+    sscanf(line,"%d",&layout);
+    fgets(line,80,stdin);
+    sscanf(line,"%f",&thresh);
+--- a/ctest/c_dblat2c.c
++++ b/ctest/c_dblat2c.c
+@@ -419,6 +419,7 @@
+     }
+ /*     Read the flag that directs rewinding of the snapshot file. */
+    fgets(line,80,stdin);
++   rewi = FALSE_;
+    sscanf(line,"%d",&rewi);
+    rewi = rewi && trace;
+ /*     Read the flag that directs stopping on any failure. */
+@@ -434,6 +435,7 @@
+    if (tmpchar=='T')tsterr=TRUE_;
+ /*     Read the flag that indicates whether row-major data layout to be tested. */
+    fgets(line,80,stdin);
++   layout = 0;
+    sscanf(line,"%d",&layout);
+ /*     Read the threshold value of the test ratio */
+    fgets(line,80,stdin);
+--- a/ctest/c_dblat3c.c
++++ b/ctest/c_dblat3c.c
+@@ -387,6 +387,7 @@
+     }
+ /*     Read the flag that directs rewinding of the snapshot file. */
+    fgets(line,80,stdin);
++   rewi = FALSE_;
+    sscanf(line,"%d",&rewi);
+    rewi = rewi && trace;
+ /*     Read the flag that directs stopping on any failure. */
+@@ -402,6 +403,7 @@
+    if (tmpchar=='T')tsterr=TRUE_;
+ /*     Read the flag that indicates whether row-major data layout to be tested. */
+    fgets(line,80,stdin);
++   layout = 0;
+    sscanf(line,"%d",&layout);
+ /*     Read the threshold value of the test ratio */
+    fgets(line,80,stdin);
+--- a/ctest/c_sblat2c.c
++++ b/ctest/c_sblat2c.c
+@@ -418,6 +418,7 @@
+     }
+ /*     Read the flag that directs rewinding of the snapshot file. */
+    fgets(line,80,stdin);
++   rewi = FALSE_;
+    sscanf(line,"%d",&rewi);
+    rewi = rewi && trace;
+ /*     Read the flag that directs stopping on any failure. */
+@@ -433,6 +434,7 @@
+    if (tmpchar=='T')tsterr=TRUE_;
+ /*     Read the flag that indicates whether row-major data layout to be tested. */
+    fgets(line,80,stdin);
++   layout = 0;
+    sscanf(line,"%d",&layout);
+ /*     Read the threshold value of the test ratio */
+    fgets(line,80,stdin);
+--- a/ctest/c_sblat3c.c
++++ b/ctest/c_sblat3c.c
+@@ -383,6 +383,7 @@
+     }
+ /*     Read the flag that directs rewinding of the snapshot file. */
+    fgets(line,80,stdin);
++   rewi = FALSE_;
+    sscanf(line,"%d",&rewi);
+    rewi = rewi && trace;
+ /*     Read the flag that directs stopping on any failure. */
+@@ -398,6 +399,7 @@
+    if (tmpchar=='T')tsterr=TRUE_;
+ /*     Read the flag that indicates whether row-major data layout to be tested. */
+    fgets(line,80,stdin);
++   layout = 0;
+    sscanf(line,"%d",&layout);
+ /*     Read the threshold value of the test ratio */
+    fgets(line,80,stdin);
+--- a/ctest/c_zblat2c.c
++++ b/ctest/c_zblat2c.c
+@@ -428,6 +428,7 @@
+     }
+ /*     Read the flag that directs rewinding of the snapshot file. */
+    fgets(line,80,stdin);
++   rewi = FALSE_;
+    sscanf(line,"%d",&rewi);
+    rewi = rewi && trace;
+ /*     Read the flag that directs stopping on any failure. */
+@@ -443,6 +444,7 @@
+    if (tmpchar=='T')tsterr=TRUE_;
+ /*     Read the flag that indicates whether row-major data layout to be tested. */
+    fgets(line,80,stdin);
++   layout = 0;
+    sscanf(line,"%d",&layout);
+ /*     Read the threshold value of the test ratio */
+    fgets(line,80,stdin);
+--- a/ctest/c_zblat3c.c
++++ b/ctest/c_zblat3c.c
+@@ -403,6 +403,7 @@
+     }
+ /*     Read the flag that directs rewinding of the snapshot file. */
+    fgets(line,80,stdin);
++   rewi = FALSE_;
+    sscanf(line,"%d",&rewi);
+    rewi = rewi && trace;
+ /*     Read the flag that directs stopping on any failure. */
+@@ -417,6 +418,7 @@
+    if (tmpchar=='T')tsterr=TRUE_;
+ /*     Read the flag that indicates whether row-major data layout to be tested. */
+    fgets(line,80,stdin);
++   layout = 0;
+    sscanf(line,"%d",&layout);
+ /*     Read the threshold value of the test ratio */
+    fgets(line,80,stdin);
+--- a/ctest/c_zblat3c_3m.c
++++ b/ctest/c_zblat3c_3m.c
+@@ -405,6 +405,7 @@
+     }
+ /*     Read the flag that directs rewinding of the snapshot file. */
+    fgets(line,80,stdin);
++   rewi = FALSE_;
+    sscanf(line,"%d",&rewi);
+    rewi = rewi && trace;
+ /*     Read the flag that directs stopping on any failure. */
+@@ -419,6 +420,7 @@
+    if (tmpchar=='T')tsterr=TRUE_;
+ /*     Read the flag that indicates whether row-major data layout to be tested. */
+    fgets(line,80,stdin);
++   layout = 0;
+    sscanf(line,"%d",&layout);
+ /*     Read the threshold value of the test ratio */
+    fgets(line,80,stdin);

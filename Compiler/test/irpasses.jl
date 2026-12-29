@@ -577,6 +577,49 @@ let # lifting `isa` through Core.ifelse
     @test count(iscall((src, isa)), src.code) == 0
 end
 
+# `isa` must not be lifted when its second argument may not be a type, since it throws then
+lift_isa_nontype(b::Bool, e::Bool) = isa(b ? 1 : 3.0, e ? Union{Int, String} : 1)
+let src = code_typed1(lift_isa_nontype, (Bool, Bool))
+    @test count(iscall((src, isa)), src.code) == 1
+end
+@test lift_isa_nontype(true, true)
+@test !lift_isa_nontype(false, true)
+@test_throws TypeError lift_isa_nontype(true, false)
+@test_throws TypeError lift_isa_nontype(false, false)
+# nor must the call be removed when inference already knows its result if it returns
+isa_maybe_nontype(b::Bool) = isa(1, b ? Int : 1)
+let src = code_typed1(isa_maybe_nontype, (Bool,))
+    @test count(iscall((src, isa)), src.code) == 1
+end
+@test isa_maybe_nontype(true)
+@test_throws TypeError isa_maybe_nontype(false)
+# while `Union{}` is a valid second argument
+struct IsaBottomField
+    t::Type
+end
+isa_bottom_field(b::Bool) = 1 isa (b ? IsaBottomField(Int) : IsaBottomField(Union{})).t
+@test isa_bottom_field(true)
+@test !isa_bottom_field(false)
+
+# a φ-node of a loop can have the lifted comparison itself as a value
+function lift_isa_loop(x)
+    for _ in 1:3
+        x = x isa Bool
+    end
+    return x
+end
+function lift_egal_loop(x)
+    for _ in 1:3
+        x = x === nothing
+    end
+    return x
+end
+let src = code_typed1(lift_isa_loop, (Float64,))
+    @test count(iscall((src, isa)), src.code) == 0
+end
+@test lift_isa_loop(2.0)
+@test !lift_egal_loop(nothing)
+
 let # lifting `isdefined` through PhiNode
     src = code_typed1((Bool,Some{Int},)) do c, x
         y = c ? x : nothing
@@ -808,6 +851,7 @@ function each_stmt_a_bb(stmts, preds, succs)
     empty!(ir.stmts.info); append!(ir.stmts.info, [NoCallInfo() for _ = 1:length(stmts)])
     empty!(ir.cfg.blocks); append!(ir.cfg.blocks, [BasicBlock(StmtRange(i, i), preds[i], succs[i]) for i = 1:length(stmts)])
     empty!(ir.cfg.index);  append!(ir.cfg.index,  [i for i = 2:length(stmts)])
+    append!(ir.argtypes, Any[Bool for _ = 1:6])
     Compiler.verify_ir(ir)
     return ir
 end
@@ -935,6 +979,224 @@ let ir = Base.code_ircode(; optimize_until="CC: SLOT2REG") do
     @test na < nb
 end
 
+# `cfg_simplify!` must keep the `PhiCNode` operand of an upsilon in a block that it merges
+# into its successor (here the join block of `x > 0 && ...`, which holds only the
+# upsilon of `done = false`)
+@noinline upsilon_merged_g(x) = x == 1 ? error("boom") : nothing
+@inline function upsilon_merged(x, flag::Bool, r)
+    done = true
+    try
+        x > 0 && upsilon_merged_g(x + 1)
+        done = false
+        @goto next
+        @label next
+        upsilon_merged_g(x)
+        done = true
+    finally
+        r[] = done
+    end
+    return flag
+end
+let ir = only(Base.code_ircode(upsilon_merged, (Int, Bool, Base.RefValue{Bool})))[1]
+    nupsilon_false(ir) = count(s -> s isa UpsilonNode && s.val === false, ir.stmts.stmt)
+    @test nupsilon_false(ir) == 1
+    ir = Compiler.cfg_simplify!(ir)
+    Compiler.verify_ir(ir)
+    @test nupsilon_false(ir) == 1
+end
+# Inlining a const-propagated callee runs `cfg_simplify!` on it
+@noinline upsilon_merged_caller(x, r) = upsilon_merged(x, true, r)
+let r = Ref(true)
+    @test_throws ErrorException upsilon_merged_caller(1, r)
+    @test !r[]
+end
+
+# `cfg_simplify!` must keep the empty block at the start of this catch block: the φ-nodes of
+# the loop get their first value from it, and can't get one from the block of the `:enter`
+const LOOP_IN_CATCH_LOG = Int[]
+@noinline loop_in_catch_log(i::Int) = (push!(LOOP_IN_CATCH_LOG, i); nothing)
+@noinline loop_in_catch_g(x::Int) = x > 3 ? error() : x
+@inline function loop_in_catch(x::Int, flag::Bool)
+    try
+        flag && loop_in_catch_g(x)
+    catch
+        for i in 1:3
+            loop_in_catch_log(i)
+        end
+        return true
+    end
+    return false
+end
+# Inlining a const-propagated callee runs `cfg_simplify!` on it
+loop_in_catch_caller(x::Int) = loop_in_catch(x, true)
+@test loop_in_catch_caller(4)
+@test LOOP_IN_CATCH_LOG == 1:3
+@test !loop_in_catch_caller(1)
+@test LOOP_IN_CATCH_LOG == 1:3
+let ir = only(Base.code_ircode(loop_in_catch, (Int, Bool)))[1]
+    ir = Compiler.cfg_simplify!(ir)
+    Compiler.verify_ir(ir)
+    enter = only(stmt for stmt in ir.stmts.stmt if isa(stmt, EnterNode))
+    @test !isa(ir.stmts.stmt[first(ir.cfg.blocks[enter.catch_dest].stmts)], PhiNode)
+    @test all(stmt -> !isa(stmt, PhiNode) || !(0 in stmt.edges), ir.stmts.stmt)
+end
+# the same with one more level, where the block of the `:enter` gets merged
+@inline function loop_in_catch_middle(x::Int, flag::Bool)
+    flag && loop_in_catch_log(0)
+    return loop_in_catch(x, flag)
+end
+loop_in_catch_caller2(x::Int) = loop_in_catch_middle(x, true)
+let ir = only(Base.code_ircode(loop_in_catch_caller2, (Int,)))[1]
+    Compiler.verify_ir(ir)
+    @test count(stmt -> isa(stmt, EnterNode), ir.stmts.stmt) == 1 # inlined
+end
+
+# `cfg_simplify!` must keep the error for a condition that is not a `Bool` if both ways of the
+# branch lead to the same block, but nothing if there can't be an error
+for code in (Any[
+            # Block 1
+            GotoIfNot(Argument(2), 3),
+            # Block 2 (dropped)
+            nothing,
+            # Block 3
+            ReturnNode(1)
+        ], Any[
+            # Block 1
+            GotoIfNot(Argument(2), 5),
+            # Block 2 (both ways of the branch lead here once block 4 is dropped)
+            Expr(:call, GlobalRef(Core, :donotdelete), 1),
+            GotoIfNot(Argument(3), 6),
+            # Block 3
+            ReturnNode(1),
+            # Block 4
+            GotoNode(2),
+            # Block 5
+            ReturnNode(2),
+        ], Any[
+            # Block 1
+            GotoNode(3),
+            # Block 2 (dropped, and stands before its predecessor)
+            GotoNode(4),
+            # Block 3
+            GotoIfNot(Argument(2), 2),
+            # Block 4 (both ways of the branch lead here once block 2 is dropped)
+            Expr(:call, GlobalRef(Core, :donotdelete), 1),
+            GotoIfNot(Argument(3), 7),
+            # Block 5
+            ReturnNode(1),
+            # Block 6
+            ReturnNode(2),
+        ]), T in (Bool, Any, Union{Nothing,Bool}, Nothing)
+    ir = make_ircode(copy(code); slottypes=Any[Tuple{}, T, Bool])
+    ir = Compiler.cfg_simplify!(ir)
+    Compiler.verify_ir(ir)
+    @test !any(stmt -> isa(stmt, GotoIfNot) && stmt.cond === Argument(2), ir.stmts.stmt)
+    @test count(iscall((ir, typeassert)), ir.stmts.stmt) == (T !== Bool)
+end
+# Inlining a const-propagated callee runs `cfg_simplify!` on it
+@inline function noop_branch_empty(@nospecialize(flag), verbose::Bool)
+    if flag
+        verbose && println("message")
+    end
+    return 1
+end
+noop_branch_empty_caller(flags::Vector{Any}) = noop_branch_empty(flags[1], false)
+@test noop_branch_empty_caller(Any[true]) == noop_branch_empty_caller(Any[false]) == 1
+@test_throws TypeError noop_branch_empty_caller(Any[nothing])
+@inline function noop_branch_backwards(@nospecialize(flag), verbose::Bool)
+    if flag
+        @label start
+        verbose && println("message")
+    else
+        @goto start
+    end
+    return 1
+end
+noop_branch_backwards_caller(flags::Vector{Any}) = noop_branch_backwards(flags[1], false)
+@test noop_branch_backwards_caller(Any[true]) == noop_branch_backwards_caller(Any[false]) == 1
+@test_throws TypeError noop_branch_backwards_caller(Any[nothing])
+# without an error to keep, nothing of the branch is left
+let src = code_typed1(flag -> noop_branch_empty(flag, false), (Bool,))
+    @test !any(x -> isa(x, GotoIfNot) || iscall((src, typeassert), x), src.code)
+end
+
+# Issue #66077: `cfg_simplify!` must keep a block of an empty endless loop
+@noinline cfg_simplify_ask(x::Bool) = Base.inferencebarrier(x)::Bool
+@inline function empty_loop_one_block(a::Bool, b::Bool, n::Int)
+    cfg_simplify_ask(a) && @goto dead
+    cfg_simplify_ask(b) && @goto dead
+    return n + 1
+    @label dead
+    @goto dead
+end
+@inline function empty_loop_two_blocks(a::Bool, b::Bool, n::Int)
+    cfg_simplify_ask(a) && @goto x
+    cfg_simplify_ask(b) && @goto y
+    return n + 1
+    @label x
+    @goto y
+    @label y
+    @goto x
+end
+for f in (empty_loop_one_block, empty_loop_two_blocks)
+    ir = only(Base.code_ircode(f, (Bool, Bool, Int)))[1]
+    ir = Compiler.cfg_simplify!(ir)
+    Compiler.verify_ir(ir)
+    @test any(((i, bb),) -> i in bb.succs, enumerate(ir.cfg.blocks))
+end
+# Inlining a const-propagated callee runs `cfg_simplify!` on it
+empty_loop_caller1(a::Bool, b::Bool) = empty_loop_one_block(a, b, 3)
+empty_loop_caller2(a::Bool, b::Bool) = empty_loop_two_blocks(a, b, 3)
+@test empty_loop_caller1(false, false) == 4
+@test empty_loop_caller2(false, false) == 4
+
+# `cfg_simplify!` must look through the empty blocks it already dropped: here the φ-node at `j`
+# takes different values from the `if ask(d)` block, directly and through `e1` and `e2`
+@inline function drop_two_empty_blocks(a::Bool, b::Bool, c::Bool, d::Bool, n::Int)
+    r = 1
+    if cfg_simplify_ask(a)
+        cfg_simplify_ask(b) && @goto e1
+        cfg_simplify_ask(c) && @goto e2
+        return 0
+    end
+    if cfg_simplify_ask(d)
+        @label j
+        return r + n
+    else
+        @label e1
+        n + 1 # unused, so this block becomes empty
+        @label e2
+        r = 2
+        @goto j
+    end
+end
+let ir = only(Base.code_ircode(drop_two_empty_blocks, (Bool, Bool, Bool, Bool, Int)))[1]
+    ir = Compiler.cfg_simplify!(ir)
+    Compiler.verify_ir(ir)
+    phi = only(stmt for stmt in ir.stmts.stmt if isa(stmt, PhiNode))
+    @test allunique(phi.edges)
+end
+# the same if there is a constant before the φ-node
+let ir = make_ircode(Any[
+        GotoIfNot(Argument(2), 5),
+        # block 2
+        1,
+        PhiNode(Int32[1, 5], Any[true, false]),
+        ReturnNode(SSAValue(3)),
+        # block 3, empty
+        GotoNode(2),
+    ]; slottypes=Any[Any, Bool])
+    ir = Compiler.cfg_simplify!(ir)
+    Compiler.verify_ir(ir)
+    phi = only(stmt for stmt in ir.stmts.stmt if isa(stmt, PhiNode))
+    @test allunique(phi.edges)
+end
+# Inlining a const-propagated callee runs `cfg_simplify!` on it
+drop_two_empty_blocks_caller(a::Bool, b::Bool, c::Bool, d::Bool) = drop_two_empty_blocks(a, b, c, d, 3)
+@test drop_two_empty_blocks_caller(false, false, false, true) == 4
+@test drop_two_empty_blocks_caller(false, false, false, false) == 5
+@test drop_two_empty_blocks_caller(true, true, false, false) == 5
+
 # Issue #29213
 function f_29213()
     while true
@@ -987,19 +1249,9 @@ function pi_on_argument(x)
     end
     return -2
 end
-let code = code_typed(pi_on_argument, Tuple{Any})[1].first.code,
-    nisa = 0, found_pi = false
-    for stmt in code
-        if Meta.isexpr(stmt, :call)
-            callee = stmt.args[1]
-            if (callee === isa || callee === :isa || (isa(callee, GlobalRef) &&
-                                                      callee.name === :isa))
-                nisa += 1
-            end
-        elseif stmt === Core.PiNode(Core.Argument(2), Core.Argument)
-            found_pi = true
-        end
-    end
+let src = code_typed(pi_on_argument, Tuple{Any})[1].first
+    nisa = count(iscall((src, isa)), src.code)
+    found_pi = any(==(Core.PiNode(Core.Argument(2), Core.Argument)), src.code)
     @test nisa == 1
     @test found_pi
 end
@@ -1128,6 +1380,32 @@ end
     end
 end
 
+# a dead `:new` with fewer arguments than the fields that are always initialized throws,
+# so DCE must keep it
+struct NewTooFewArgsDCE
+    x::Int
+    y::Int
+end
+let ir = make_ircode(Any[ReturnNode(nothing)])
+    Compiler.insert_node!(ir, SSAValue(1),
+        Compiler.NewInstruction(Expr(:new, NewTooFewArgsDCE, 1), NewTooFewArgsDCE))
+    ir = Compiler.compact!(ir)
+    @test count(isnew, ir.stmts.stmt) == 1
+end
+# but it may still remove a dead `:new` that initializes only the fields that every inner
+# constructor initializes
+mutable struct NewMinArgsDCE
+    x::Int
+    y::Any
+    NewMinArgsDCE(x) = new(x)
+end
+let ir = make_ircode(Any[ReturnNode(nothing)])
+    Compiler.insert_node!(ir, SSAValue(1),
+        Compiler.NewInstruction(Expr(:new, NewMinArgsDCE, 1), NewMinArgsDCE))
+    ir = Compiler.compact!(ir)
+    @test count(isnew, ir.stmts.stmt) == 0
+end
+
 # allow branch folding to look at type information
 let ci = code_typed1(optimize=false) do
         cond = 1 + 1 == 2
@@ -1181,7 +1459,7 @@ end
 
 @test Compiler.is_effect_free(Base.infer_effects(getfield, (Complex{Int}, Symbol)))
 
-# We consider a potential deprecatio warning an effect, so for completely unknown getglobal,
+# We consider a potential deprecation warning an effect, so for completely unknown getglobal,
 # we taint the effect_free bit.
 @test !Compiler.is_effect_free(Base.infer_effects(getglobal, (Module, Symbol)))
 
@@ -1253,6 +1531,10 @@ let src = code_typed1(named_tuple_elim, Tuple{Symbol, Tuple})
           count(iscall(x->!isa(argextype(x, src).val, Core.Builtin)), src.code) == 0
 end
 
+# A static parameter of a `Vararg` that the inlined call passes no arguments for
+vararg_sparam_isdefined(x, ys::T...) where {T} = @isdefined(T)
+@test code_typed1(x -> vararg_sparam_isdefined(x), (Int,)) isa Core.CodeInfo
+
 # Test that sroa works if the struct type is a PartialStruct
 mutable struct OneConstField
     const a::Int
@@ -1303,17 +1585,17 @@ let src = code_typed1(mut50285, Tuple{Bool, Int, Float64})
 end
 
 # Test that we can eliminate new{typeof(x)}(x)
-struct TParamTypeofTest1{T}
+@eval struct TParamTypeofTest1{T}
     x::T
-    @eval TParamTypeofTest1(x) = $(Expr(:new, :(TParamTypeofTest1{typeof(x)}), :x))
+    TParamTypeofTest1(x) = $(Expr(:new, :(TParamTypeofTest1{typeof(x)}), :x))
 end
 tparam_typeof_test_elim1(x) = TParamTypeofTest1(x).x
 @test fully_eliminated(tparam_typeof_test_elim1, Tuple{Any})
 
-struct TParamTypeofTest2{S,T}
+@eval struct TParamTypeofTest2{S,T}
     x::S
     y::T
-    @eval TParamTypeofTest2(x, y) = $(Expr(:new, :(TParamTypeofTest2{typeof(x),typeof(y)}), :x, :y))
+    TParamTypeofTest2(x, y) = $(Expr(:new, :(TParamTypeofTest2{typeof(x),typeof(y)}), :x, :y))
 end
 tparam_typeof_test_elim2(x, y) = TParamTypeofTest2(x, y).x
 @test fully_eliminated(tparam_typeof_test_elim2, Tuple{Any,Any})
@@ -1321,8 +1603,8 @@ tparam_typeof_test_elim2(x, y) = TParamTypeofTest2(x, y).x
 # Test that sroa doesn't get confused by free type parameters in struct types
 struct Wrap1{T}
     x::T
-    @eval @inline (T::Type{Wrap1{X}} where X)(x) = $(Expr(:new, :T, :x))
 end
+@eval @inline (T::Type{Wrap1{X}} where X)(x) = $(Expr(:new, :T, :x))
 Wrap1(x) = Wrap1{typeof(x)}(x)
 
 function wrap1_wrap1_ifelse(b, x, w1)
@@ -1543,11 +1825,34 @@ let code = Any[
     sv.bb_states[#=block_id=#4].vartable[#=slot_id=#4] = VarState(Bool, #=def=#7, #=maybe_undef=#false)
     sv.bb_states[#=block_id=#5].vartable[#=slot_id=#4] = VarState(Bool, #=def=#7, #=maybe_undef=#false)
 
-    ir = Compiler.convert_to_ircode(src, sv)
+    ir = Compiler.convert_to_ircode!(src, sv)
     ir = Compiler.slot2reg(ir, src, sv)
     ir = Compiler.compact!(ir)
 
     Compiler.verify_ir(ir)
+end
+
+# The result slot of a value-position `while` with a conditional `break` is
+# unassigned on the break path; lowering guards the read with `isdefined` and
+# backfills `nothing`. Driving the optimizer directly from lowered
+# (uninferred) code must treat every non-argument slot as maybe-undef —
+# slotflags carry no used-undef information — or the guard is folded away.
+f_breakblock_undef(c) = (v = while true; c && break; end; v)
+@test f_breakblock_undef(true) === nothing
+let m = only(methods(f_breakblock_undef))
+    mi = Compiler.specialize_method(m, Tuple{typeof(f_breakblock_undef),Bool}, Core.svec())
+    ci = Base.uncompressed_ir(m)
+    ci.slottypes = Any[Any for _ = 1:length(ci.slotflags)]
+    ci.ssavaluetypes = Any[Any for _ = 1:(ci.ssavaluetypes::Int)]
+    sv = Compiler.OptimizationState(mi, ci, Compiler.NativeInterpreter())
+    ir = Compiler.convert_to_ircode!(ci, sv)
+    ir = Compiler.slot2reg(ir, ci, sv)
+    ir = Compiler.compact!(ir)
+    Compiler.verify_ir(ir)
+    Compiler.replace_code_newstyle!(ci, ir)
+    ci.ssavaluetypes = length(ci.ssavaluetypes::Vector{Any})
+    oc = Core.OpaqueClosure(ci; sig=Tuple{Bool}, rettype=Any, nargs=1)
+    @test oc(true) === nothing
 end
 
 function f_with_merge_to_entry_block()
@@ -1892,6 +2197,20 @@ let (ir,rt) = only(Base.code_ircode((Int,)) do y
     @test rt == Union{Nothing,Float64}
 end
 
+# issue #62082: a frame-less (`catch_dest == 0`) EnterNode's scope operand must be
+# renumbered too, else `Core.current_scope()` reads a stale value in the scoped region
+let sval = ScopedValue(1)
+    @noinline observe_scope() = Core.current_scope()
+    function scope_renumber(c::Bool)
+        if c
+            error("x")
+        end
+        @with sval => 2 observe_scope()
+    end
+    @test scope_renumber(false) isa Base.ScopedValues.Scope
+    @test_throws ErrorException scope_renumber(true)
+end
+
 # Test that adce_pass! sets Refined on PhiNode values
 let code = Any[
     # Basic Block 1
@@ -2083,7 +2402,7 @@ let code = Any[
         # block 1
         GotoNode(4), # skip
         # block 2
-        Expr(:leave, SSAValue(1)), # not domsorted - make sure we move it correctly
+        Expr(:leave, SSAValue(4)), # not domsorted - make sure we move it correctly
         # block 3
         ReturnNode(2),
         # block 4
@@ -2091,7 +2410,7 @@ let code = Any[
         # block 5
         GotoIfNot(Argument(1), 2),
         # block 6
-        Expr(:leave, SSAValue(1)),
+        Expr(:leave, SSAValue(4)),
         # block 7
         ReturnNode(1),
         # block 8
@@ -2149,6 +2468,15 @@ let src = code_typed1(()) do
     end
     @test count(iscall((src, isdefined)), src.code) == 0
 end
+
+# eliminating a `setfield!` must keep its return value
+sroa_setfield_return(y::Int) = setfield!(Ref(0), :x, y)
+let src = code_typed1(sroa_setfield_return, (Int,))
+    @test !any(iscall((src, setfield!)), src.code)
+    @test src.code[end] == ReturnNode(Argument(2))
+end
+@test sroa_setfield_return(42) == 42
+
 # We should successfully fold the default values of a ScopedValue
 const svalconstprop = ScopedValue(1)
 foosvalconstprop() = svalconstprop[]
@@ -2160,6 +2488,43 @@ let src = code_typed1(foosvalconstprop, ())
     @test count(is_constfield_load, src.code) == 0
 end
 
+# JuliaLang/julia#58330: propagate SROA type refinements through scoped value reads and comparisons
+const sval58330 = ScopedValue(1)
+struct SROAEgalNonConst
+    x::Any
+end
+
+@testset "SROA type refinement propagation" begin
+    let (ir, _) = only(Base.code_ircode(()) do
+            @with sval58330 => 2 sval58330[]
+        end)
+        ret = only(filter(isreturn, ir.stmts.stmt))
+        @test singleton_type(Compiler.argextype(ret.val, ir)) === 2
+    end
+
+    let (ir, _) = only(Base.code_ircode(()) do
+            with(sval58330 => 2) do
+                sval58330[]
+            end
+        end)
+        ret = only(filter(isreturn, ir.stmts.stmt))
+        @test singleton_type(Compiler.argextype(ret.val, ir)) === 2
+    end
+
+    let (ir, _) = only(Base.code_ircode(
+            (Bool, Int, Float64, String); optimize_until="CC: SROA") do b, x, y, z
+            local val
+            if b
+                val = SROAEgalNonConst(x)
+            else
+                val = SROAEgalNonConst(y)
+            end
+            val.x === z
+        end)
+        ret = only(filter(isreturn, ir.stmts.stmt))
+        @test singleton_type(Compiler.argextype(ret.val, ir)) === false
+    end
+end
 # JuliaLang/julia #59548
 # Rewrite `Core._apply_iterate` to use `Core.svec` instead of `tuple` to better match
 # the codegen ABI
@@ -2172,6 +2537,16 @@ let src = code_typed1((Vector{Any},)) do xs
         println(stdout, 1, xs...) # convert tuples represented by `PartialStruct`
     end
     @test count(iscall((src, Core.svec)), src.code) == 1
+end
+# The φ-node for `n[]` has to go before the `svec`, which was inserted at the same place earlier
+function splat_after_branch(c, x, xs)
+    n = Ref(1)
+    c && (n[] = 2)
+    ys = (x..., xs...)
+    return n[], ys
+end
+let ir = only(Base.code_ircode(splat_after_branch, (Bool, Tuple{Int}, Vector{Int})))[1]
+    @test Compiler.verify_ir(ir) === nothing
 end
 
 # Negative NewSSAValue ids must be preserved during compaction
@@ -2205,3 +2580,167 @@ let src = code_typed1((Bool,)) do cond
     # the lifting cache should deduplicate: only 1 phi for `p.x`, not 2
     @test count(x -> isa(x, Core.PhiNode), src.code) == 1
 end
+
+function inserted_phi_goto(x)
+    r = Ref{Any}(x)
+    if false
+        @label a
+        return r[]
+    end
+    r[] += 1
+    r[] * 100
+    @goto a
+end
+function inserted_phi_collatz(n, ::Val{skipcheck}) where skipcheck
+    st = Ref{Any}(n)
+    k = Ref{Any}(0)
+    skipcheck && @goto step
+    @label check
+    st[] == 1 && return k[]
+    @label step
+    st[] = iseven(st[]) ? st[] ÷ 2 : 3st[] + 1
+    k[] += 1
+    @goto check
+end
+@testset "#53011: forward reference from inserted phi" begin
+    @test inserted_phi_goto(15) == 16
+    @test code_typed1(inserted_phi_collatz, (Int, Val{true})) isa CodeInfo
+    @test inserted_phi_collatz(6, Val(true)) == 8
+end
+
+# JuliaLang/julia#65450: when SROA forwards the stored value to a field read, it must keep
+# the type inference narrowed the read to, even if the stored value has a wider type
+getfield_objects_narrowed65450(src::CodeInfo) = all(src.code) do @nospecialize stmt
+    !iscall((src, getfield), stmt) || argextype(stmt.args[2], src) === Some{Int8}
+end
+
+struct NarrowedRead65450
+    x::Union{Some{Int8}, Nothing}
+end
+@inline function narrowed_read_wrap65450(x::Float32)
+    return x > 0 ? NarrowedRead65450(Some(Int8(1))) :
+           x < 0 ? NarrowedRead65450(Some(Int8(-1))) : NarrowedRead65450(nothing)
+end
+function narrowed_read65450(x::Float32)
+    found = narrowed_read_wrap65450(x)
+    found.x isa Nothing && return Int8(0)
+    return found.x.value
+end
+
+# the stored value and the narrowed read have overlapping types, neither containing the other
+@noinline narrowed_overlap_val65450(v::Float32) = v > 0 ? Some(Int8(1)) : nothing
+struct NarrowedOverlapRead65450
+    x::Any
+end
+function narrowed_overlap_read65450(v::Float32)
+    found = NarrowedOverlapRead65450(narrowed_overlap_val65450(v))
+    found.x isa Some || return Int8(0)
+    return found.x.value
+end
+
+mutable struct NarrowedMutableRead65450
+    const x::Union{Some{Int8}, Nothing}
+    NarrowedMutableRead65450(b::Bool) = new(b ? Some(Int8(1)) : nothing)
+end
+function narrowed_mutable_read65450(b::Bool)
+    found = NarrowedMutableRead65450(b)
+    found.x isa Nothing && return Int8(0)
+    return found.x.value
+end
+
+mutable struct NarrowedMutableOverlapRead65450
+    const x::Any
+    NarrowedMutableOverlapRead65450(v::Float32) = new(narrowed_overlap_val65450(v))
+end
+function narrowed_mutable_overlap_read65450(v::Float32)
+    found = NarrowedMutableOverlapRead65450(v)
+    found.x isa Some || return Int8(0)
+    return found.x.value
+end
+
+mutable struct NarrowedAnyRead65450
+    const x::Any
+    NarrowedAnyRead65450(b::Bool) = new(b ? 1.0 : "a")
+end
+function narrowed_any_read65450(b::Bool)
+    found = NarrowedAnyRead65450(b)
+    found.x isa Real || return 0
+    return found.x isa Int ? 1 : 2
+end
+
+@testset "#65450: SROA keeps the type inference narrowed a field read to" begin
+    # immutable structs
+    @test is_load_forwarded(code_typed1(narrowed_read65450, (Float32,)))
+    @test narrowed_read65450.(Float32[2, -1, 0]) == Int8[1, -1, 0]
+
+    @test getfield_objects_narrowed65450(code_typed1(narrowed_overlap_read65450, (Float32,)))
+    @test narrowed_overlap_read65450(1f0) === Int8(1)
+    @test narrowed_overlap_read65450(-1f0) === Int8(0)
+
+    # mutable structs
+    let src = code_typed1(narrowed_mutable_read65450, (Bool,))
+        @test !any(isnew, src.code)
+        @test getfield_objects_narrowed65450(src)
+    end
+    @test narrowed_mutable_read65450(true) === Int8(1)
+    @test narrowed_mutable_read65450(false) === Int8(0)
+
+    let src = code_typed1(narrowed_mutable_overlap_read65450, (Float32,))
+        @test !any(isnew, src.code)
+        @test getfield_objects_narrowed65450(src)
+    end
+    @test narrowed_mutable_overlap_read65450(1f0) === Int8(1)
+    @test narrowed_mutable_overlap_read65450(-1f0) === Int8(0)
+
+    # the narrowed type must not be taken for more than inference proved
+    let src = code_typed1(narrowed_any_read65450, (Bool,))
+        @test !any(isnew, src.code)
+        @test !any(src.code) do @nospecialize stmt
+            isa(stmt, ReturnNode) && isdefined(stmt, :val) && stmt.val === 1
+        end
+    end
+    @test narrowed_any_read65450(true) == 2
+    @test narrowed_any_read65450(false) == 0
+end
+
+@testset "try_resolve_finalizer! narrows finalizer_stmt to Expr" begin
+    sig = Tuple{
+        Compiler.IRCode, Int, Int, Compiler.SSADefUse, Compiler.InliningState,
+        Compiler.LazyDomtree, Compiler.LazyPostDomtree,
+        Compiler.CallInfo,
+    }
+    src = code_typed1(Compiler.try_resolve_finalizer!, sig)
+    # `finalizer_stmt` should be narrowed to `Expr` so `length(finalizer_stmt.args) >= 4`
+    # does not dispatch dynamically on `>=(::Any, ::Int)`.
+    @test !any(src.code) do @nospecialize stmt
+        isa(stmt, Expr) && stmt.head === :call && length(stmt.args) >= 1 &&
+            (stmt.args[1] === GlobalRef(Compiler, :(>=)) ||
+             stmt.args[1] === GlobalRef(Base, :(>=)) ||
+             stmt.args[1] === (>=))
+    end
+end
+
+# A single-valued φ-node that SROA inserts can have a value that is a `NewSSAValue`. The dead loop
+# leaves the φ-node that gets lifted here.
+@inline function dead_loop_identity(@nospecialize x)
+    y = x
+    while Ref(false)[]
+        y = nothing
+    end
+    return y
+end
+function lift_single_value_phi(n)
+    x = nothing
+    y = 1
+    for i in 1:n
+        Base.inferencebarrier(y === nothing)
+        x === nothing || Base.inferencebarrier(1)
+        x = dead_loop_identity(y)
+        y = iseven(i) ? 3 : nothing
+    end
+    return x
+end
+@test code_typed1(lift_single_value_phi, (Int,)) isa Core.CodeInfo
+@test lift_single_value_phi(1) === 1
+@test lift_single_value_phi(2) === nothing
+@test lift_single_value_phi(3) === 3

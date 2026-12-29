@@ -5,7 +5,7 @@ include("irutils.jl")
 
 using Test
 
-using .Compiler: CFG, BasicBlock, NewSSAValue
+using .Compiler: BasicBlock, CFG, NewSSAValue
 
 make_bb(preds, succs) = BasicBlock(Compiler.StmtRange(0, 0), preds, succs)
 
@@ -170,11 +170,10 @@ let code = Any[
     @test Compiler.verify_ir(ir) === nothing
 end
 
-# Test that the verifier doesn't choke on cglobals (which aren't linearized)
+# Test that the verifier accepts a syntactic-tuple first argument to :foreignglobal (cglobal)
 let code = Any[
-        Expr(:call, GlobalRef(Main, :cglobal),
-                    Expr(:call, Core.tuple, :(:c)), Nothing),
-                    Compiler.ReturnNode()
+        Expr(:foreignglobal, Expr(:tuple, QuoteNode(:c))),
+        Compiler.ReturnNode()
     ]
     ir = make_ircode(code)
     @test Compiler.verify_ir(ir) === nothing
@@ -198,6 +197,223 @@ let code = Any[
     ir = make_ircode(code; verify=false)
     ir = Compiler.compact!(ir, true)
     @test_throws ["IR verification failed.", "Code location: "] Compiler.verify_ir(ir, false)
+end
+
+# Test that the verifier rejects each kind of malformed IR, and says why
+function verifier_output(f)
+    return mktemp() do path, io
+        err = redirect_stdio(; stdout=io, stderr=io) do
+            try
+                f()
+            catch err
+                err
+            end
+        end
+        flush(io)
+        return err, read(path, String)
+    end
+end
+function set_bb_stmts!(ir::Compiler.IRCode, bb::Int, first::Int, last::Int)
+    (; preds, succs) = ir.cfg.blocks[bb]
+    ir.cfg.blocks[bb] = BasicBlock(Compiler.StmtRange(first, last), preds, succs)
+    return ir
+end
+function retarget_edge!(ir::Compiler.IRCode, from::Int, old::Int, new::Int)
+    blocks = ir.cfg.blocks
+    replace!(blocks[from].succs, old => new)
+    filter!(!=(from), blocks[old].preds)
+    push!(blocks[new].preds, from)
+    return ir
+end
+tuple_call(args...) = Expr(:call, GlobalRef(Core, :tuple), args...)
+branch_ir() = make_ircode(Any[GotoIfNot(true, 3), ReturnNode(1), ReturnNode(2)])
+enter_ir() = make_ircode(Any[EnterNode(3), ReturnNode(1), ReturnNode(2)])
+modified(f, ir::Compiler.IRCode=branch_ir()) = (f(ir); ir)
+let cases = Pair{String,Compiler.IRCode}[
+        "CFG index length (0) does not correspond to # of blocks 3" =>
+            modified(ir -> empty!(ir.cfg.index)),
+        "IR type length is invalid 4 / 3" => modified(ir -> push!(ir.stmts.type, Any)),
+        "IR info length is invalid 4 / 3" => modified(ir -> push!(ir.stmts.info, Compiler.NoCallInfo())),
+        "IR line length is invalid 10 / 9" => modified(ir -> push!(ir.stmts.line, 0)),
+        "IR flag length is invalid 4 / 3" => modified(ir -> push!(ir.stmts.flag, 0x0)),
+        "Predecessor 9 of block 2 out of bounds for IR" =>
+            modified(ir -> push!(ir.cfg.blocks[2].preds, 9)),
+        "Predecessor 2 of block 3 not in successor list" =>
+            modified(ir -> push!(ir.cfg.blocks[3].preds, 2)),
+        "Double edge from 1 to 2 not correctly accounted" =>
+            modified(ir -> (ir.cfg.blocks[1].succs .= 2; empty!(ir.cfg.blocks[3].preds))),
+        "Successor 9 of block 2 out of bounds for IR" =>
+            modified(ir -> push!(ir.cfg.blocks[2].succs, 9)),
+        "Successor 3 of block 2 not in predecessor list" =>
+            modified(ir -> push!(ir.cfg.blocks[2].succs, 3)),
+        "First statement of BB 3 (0) out of bounds for IR (length=3)" =>
+            modified(ir -> set_bb_stmts!(ir, 3, 0, 3)),
+        "Last statement of BB 3 (9) out of bounds for IR (length=3)" =>
+            modified(ir -> set_bb_stmts!(ir, 3, 3, 9)),
+        "End of BB 1 (1) is not one less than CFG index (3)" =>
+            modified(ir -> (ir.cfg.index[1] = 3)),
+        "First statement of BB 2 (3) does not match end of previous (1)" =>
+            modified(ir -> (set_bb_stmts!(ir, 2, 3, 3); ir.cfg.index[2] = 4)),
+        "Block 2 ends in return or unreachable, but has successors" =>
+            modified(ir -> (push!(ir.cfg.blocks[2].succs, 3); push!(ir.cfg.blocks[3].preds, 2))),
+        "does not match GotoNode terminator (3)" =>
+            modified(ir -> retarget_edge!(ir, 1, 3, 2),
+                make_ircode(Any[GotoNode(3), ReturnNode(1), ReturnNode(2)])),
+        "Block 1 terminator forms a double edge to block 2" =>
+            make_ircode(Any[GotoIfNot(true, 2), ReturnNode(1)]; verify=false),
+        "does not match GotoIfNot terminator" => modified(ir -> retarget_edge!(ir, 1, 3, 1)),
+        "does not match :enter terminator" =>
+            modified(ir -> (filter!(!=(3), ir.cfg.blocks[1].succs); empty!(ir.cfg.blocks[3].preds)),
+                enter_ir()),
+        "does not match :enter terminator" => modified(ir -> (ir.stmts.stmt[1] = EnterNode(2)), enter_ir()),
+        "does not match fall-through terminator %2" =>
+            modified(ir -> retarget_edge!(ir, 2, 3, 1),
+                make_ircode(Any[GotoIfNot(true, 3), tuple_call(), ReturnNode(1)])),
+        # an `:enter` must end its block too
+        "does not match fall-through terminator %2" =>
+            modified(make_ircode(Any[EnterNode(4), tuple_call(), ReturnNode(1), ReturnNode(2)])) do ir
+                set_bb_stmts!(ir, 1, 1, 2)
+                set_bb_stmts!(ir, 2, 3, 3)
+                ir.cfg.index[1] = 3
+            end,
+        "End of last BB 1 does not match last IR statement 2" =>
+            modified(ir -> (empty!(ir.cfg.index); resize!(ir.cfg.blocks, 1)),
+                make_ircode(Any[ReturnNode(1), ReturnNode(2)])),
+        "φ node 4 is not at the beginning of the basic block 3" =>
+            make_ircode(Any[GotoIfNot(true, 3), GotoNode(3), tuple_call(),
+                PhiNode(Int32[1, 2], Any[1, 2]), ReturnNode(SSAValue(4))]; verify=false),
+        "Edge list φ node 3 in bb 3 not unique (double edge?)" =>
+            make_ircode(Any[GotoIfNot(true, 3), GotoNode(3),
+                PhiNode(Int32[1, 1], Any[1, 2]), ReturnNode(SSAValue(3))]; verify=false),
+        "of φ node 3 not in predecessor list" =>
+            modified(ir -> (ir.stmts.stmt[3] = PhiNode(Int32[1, 3], Any[1, 2])),
+                make_ircode(Any[GotoIfNot(true, 3), GotoNode(3),
+                    PhiNode(Int32[1, 2], Any[1, 2]), ReturnNode(SSAValue(3))])),
+        # edge 0 is the function entry, not the predecessor 0 of a catch block
+        "φ node 4 has an edge from the function entry, but is not in the first block" =>
+            modified(ir -> (ir.stmts.stmt[4] = PhiNode(Int32[0], Any[2])),
+                make_ircode(Any[EnterNode(4), Expr(:leave, SSAValue(1)), ReturnNode(1),
+                    PhiNode(), ReturnNode(SSAValue(4))])),
+        # a φ node of a catch block can't take a value from the `:enter`
+        "φ node 4 takes a value over the exception edge from block 1" =>
+            make_ircode(Any[EnterNode(4), Expr(:leave, SSAValue(1)), ReturnNode(1),
+                PhiNode(Int32[1], Any[2]), ReturnNode(SSAValue(4))]; verify=false),
+        # a non-φ statement among the φ nodes is checked like an operand
+        "Left over slot detected in converted IR" =>
+            make_ircode(Any[GotoIfNot(true, 3), GotoNode(3), PhiNode(Int32[1, 2], Any[1, 2]),
+                SlotNumber(2), PhiNode(Int32[1, 2], Any[1, 2]), tuple_call(),
+                ReturnNode(SSAValue(3))]; verify=false),
+        "Operand 1 of PhiC node 1 must be an SSA Value." =>
+            make_ircode(Any[PhiCNode(Any[1]), ReturnNode(1)]; verify=false),
+        "Operand 1 of PhiC node 2 must reference an Upsilon node." =>
+            make_ircode(Any[tuple_call(), PhiCNode(Any[SSAValue(1)]), ReturnNode(1)]; verify=false),
+        "Terminator 1 in bb 1 is not the last statement in the block" =>
+            modified(ir -> (ir.stmts.stmt[1] = ReturnNode(2)),
+                make_ircode(Any[tuple_call(), ReturnNode(1)])),
+        "Explicit terminators (other than ReturnNode) must have `Any` type" =>
+            modified(ir -> (ir.stmts.type[1] = Int), make_ircode(Any[GotoNode(2), ReturnNode(1)])),
+        "Assignment should have been removed during SSA conversion" =>
+            make_ircode(Any[Expr(:(=), SSAValue(1), 1), ReturnNode(1)]; verify=false),
+        "malformed isdefined" =>
+            make_ircode(Any[Expr(:isdefined, Argument(1), 1, 2), ReturnNode(1)]; verify=false),
+        "malformed throw_undef_if_not" =>
+            make_ircode(Any[Expr(:throw_undef_if_not, :x, true, 1, 2), ReturnNode(1)]; verify=false),
+        "Malformed :leave - Expected `Nothing` or SSAValue" =>
+            make_ircode(Any[Expr(:leave, 1), ReturnNode(1)]; verify=false),
+        "Malformed :leave - argument ssavalue should point to `nothing` or :enter" =>
+            make_ircode(Any[tuple_call(), Expr(:leave, SSAValue(1)), ReturnNode(1)]; verify=false),
+        "Def (0) is invalid in final IR" =>
+            make_ircode(Any[tuple_call(SSAValue(0)), ReturnNode(1)]; verify=false),
+        "Def (-1) is invalid in final IR" =>
+            make_ircode(Any[tuple_call(SSAValue(-1)), ReturnNode(1)]; verify=false),
+        "Def (5) points to non-existent new node" =>
+            make_ircode(Any[tuple_call(SSAValue(5)), ReturnNode(1)]; verify=false),
+        "Def (2) does not dominate use (1) in same BB" =>
+            make_ircode(Any[tuple_call(SSAValue(2)), tuple_call(), ReturnNode(1)]; verify=false),
+        "Def (4) does not dominate use (1) in same BB" =>
+            modified(make_ircode(Any[tuple_call(), tuple_call(), ReturnNode(1)])) do ir
+                new = Compiler.insert_node!(ir, 2, Compiler.NewInstruction(tuple_call(), Any))
+                ir.stmts.stmt[1] = tuple_call(new)
+            end,
+        "Basic Block 2 does not dominate block 3 (tried to use value %2 at %4)" =>
+            make_ircode(Any[GotoIfNot(true, 4), tuple_call(), ReturnNode(1),
+                tuple_call(SSAValue(2)), ReturnNode(1)]; verify=false),
+        "At statement %2: Invalid use of value statement or terminator %1" =>
+            make_ircode(Any[GotoNode(2), tuple_call(SSAValue(1)), ReturnNode(1)]; verify=false),
+        "Basic Block 2 does not dominate block 3 (tried to use value %2 at %4)" =>
+            make_ircode(Any[GotoIfNot(true, 4), tuple_call(), ReturnNode(1),
+                ReturnNode(SSAValue(2))]; verify=false),
+        "Basic Block 2 does not dominate block 3 (tried to use value %2 at %4)" =>
+            make_ircode(Any[GotoIfNot(true, 4), tuple_call(), ReturnNode(1),
+                GotoIfNot(SSAValue(2), 6), ReturnNode(1), ReturnNode(2)]; verify=false),
+        "At statement %2: Invalid use of value statement or terminator %1" =>
+            make_ircode(Any[GotoNode(2), ReturnNode(SSAValue(1))]; verify=false),
+        "At statement %1: Left over SSA marker" =>
+            make_ircode(Any[tuple_call(Compiler.OldSSAValue(1)), ReturnNode(1)]; verify=false),
+        "At statement %1: Left over SSA marker" =>
+            make_ircode(Any[tuple_call(NewSSAValue(1)), ReturnNode(1)]; verify=false),
+    ]
+    @testset "$msg" for (msg, ir) in cases
+        err, out = verifier_output(() -> Compiler.verify_ir(ir))
+        @test err isa ErrorException && startswith(err.msg, "IR verification failed.")
+        @test occursin(msg, out)
+    end
+end
+# Test that the error names the method instance, and that the IR is printed
+let ir = modified(ir -> push!(ir.cfg.blocks[2].succs, 3)),
+    mi = Base.method_instance(identity, (Int,))
+    err, out = verifier_output() do
+        Compiler.verify_ir(ir, true, false, Compiler.SimpleInferenceLattice.instance, mi)
+    end
+    @test occursin("Method instance: $mi", err.msg)
+    @test occursin("goto #3 if not true", out)
+end
+# Test that nothing is printed when printing is turned off
+let ir = modified(ir -> push!(ir.cfg.blocks[2].succs, 3))
+    err, out = verifier_output(() -> Compiler.verify_ir(ir, false))
+    @test err isa ErrorException
+    @test isempty(out)
+end
+# Test that a debuginfo edge index with no matching edge is reported
+let di = Compiler.DebugInfoStream(Int32[0, 0, 0, 0, 1, 0])
+    @test verifier_output(() -> Compiler.verify_linetable(di, 2)) ==
+        (nothing, "Malformed debuginfo index into edges\n")
+end
+
+# Test unusual IR that the verifier accepts
+let cases = Compiler.IRCode[
+        # a block ending in a call known to throw may have no successors
+        modified(make_ircode(Any[GotoIfNot(true, 3), tuple_call(), ReturnNode(1)])) do ir
+            empty!(ir.cfg.blocks[2].succs)
+            filter!(!=(2), ir.cfg.blocks[3].preds)
+            ir.stmts.type[2] = Union{}
+        end,
+        # a φ node with a value from the function entry
+        modified(ir -> (ir.stmts.stmt[1] = PhiNode(Int32[0], Any[1])),
+            make_ircode(Any[PhiNode(), ReturnNode(SSAValue(1))])),
+        # a φ node with a value from the `:enter` at the start of the `try` block, and one
+        # without a value from there at the start of the catch block
+        make_ircode(Any[EnterNode(5), PhiNode(Int32[1], Any[1]), Expr(:leave, SSAValue(1)),
+            ReturnNode(SSAValue(2)), PhiNode(Int32[1], Vector{Any}(undef, 1)), ReturnNode(2)]),
+        # a φ edge from an unreachable block
+        make_ircode(Any[GotoNode(3), GotoNode(3), PhiNode(Int32[1, 2], Any[1, 2]),
+            ReturnNode(SSAValue(3))]; verify=false),
+        # globals that are only tested for definedness, and a GC preserve token
+        make_ircode(Any[Expr(:isdefined, GlobalRef(Main, :undefined_global_verify_ir)),
+            Expr(:throw_undef_if_not, GlobalRef(Main, :undefined_global_verify_ir), SSAValue(1)),
+            Expr(:gc_preserve_begin), Expr(:gc_preserve_end, SSAValue(3)), ReturnNode(1)];
+            verify=false),
+        # a constant of a top module, as lowering emits it
+        make_ircode(Any[tuple_call(GlobalRef(Base, :pi)), ReturnNode(1)]),
+        # a use of a node that is still pending insertion
+        modified(make_ircode(Any[tuple_call(), tuple_call(), ReturnNode(1)])) do ir
+            new = Compiler.insert_node!(ir, 2, Compiler.NewInstruction(tuple_call(), Any))
+            ir.stmts.stmt[2] = tuple_call(new)
+        end,
+    ]
+    for ir in cases
+        @test Compiler.verify_ir(ir) === nothing
+    end
 end
 
 # Issue #29107
@@ -371,7 +587,7 @@ let cfg = CFG(BasicBlock[
     Compiler.cfg_delete_edge!(cfg, 6, 5)
     Compiler.domtree_delete_edge!(domtree, cfg.blocks, 6, 5)
     @test domtree.idoms_bb == Compiler.naive_idoms(cfg.blocks) == [0, 1, 1, 3, 2, 4]
-    # Add edge back (testing second case for insertion)
+    # Add edge back (testing last case for insertion)
     Compiler.cfg_insert_edge!(cfg, 6, 5)
     Compiler.domtree_insert_edge!(domtree, cfg.blocks, 6, 5)
     @test domtree.idoms_bb == Compiler.naive_idoms(cfg.blocks) == [0, 1, 1, 3, 1, 4]
@@ -664,6 +880,26 @@ let code = Any[
     @test Compiler.verify_ir(ir) === nothing
 end
 
+# Nodes attached after the last statement of a dead block are deleted with it, whether they were
+# inserted before or during the compaction
+for during_compaction in (false, true)
+    ir = make_ircode(Any[
+        # block 1
+        GotoIfNot(false, 3),
+        # block 2 (dead)
+        Expr(:call, println),
+        # block 3
+        ReturnNode(nothing),
+    ])
+    inst = NewInstruction(Expr(:call, print), Nothing)
+    during_compaction || insert_node!(ir, SSAValue(2), inst, #=attach_after=#true)
+    compact = Compiler.IncrementalCompact(ir, #=allow_cfg_transforms=#true)
+    during_compaction && insert_node!(compact, SSAValue(2), inst, #=attach_after=#true)
+    for _ in compact; end
+    ir = Compiler.finish(compact)
+    @test !any(iscall((ir, print)), ir.stmts.stmt)
+end
+
 # compact constant PiNode
 let code = Any[
         PiNode(0.0, Const(0.0))
@@ -801,6 +1037,89 @@ end
 end
 @test f_unreachable_phinode_edge2(1, 2) == 2
 
+# Preserve an undefined incoming value when slot2ssa creates a PhiNode (#55388).
+function undef_phinode55388(nextstate, loopcond, valuecond, returncond)
+    nextstate && @goto state3
+    while loopcond
+        ct = valuecond ? [] : nothing
+        if returncond
+            return
+            @label state3
+        end
+        Base.donotdelete(ct)
+    end
+    nothing
+end
+let src = code_typed1(undef_phinode55388, (Bool, Bool, Bool, Bool))
+    @test any(src.code) do stmt
+        isa(stmt, PhiNode) || return false
+        return any(i -> !isassigned(stmt.values, i), eachindex(stmt.edges))
+    end
+end
+@test_throws UndefVarError undef_phinode55388(true, true, true, false)
+@test undef_phinode55388(false, false, false, false) === nothing
+
+# ... and the same for a slot whose definitions live inside an exception region,
+# which reaches the `PhiCNode`/`UpsilonNode` path instead (#55388).
+@noinline maythrow55388(x) = x === nothing ? throw(ArgumentError("nothing")) : x
+function undef_phicnode55388(nextstate, loopcond, valuecond)
+    nextstate && @goto state3
+    while loopcond
+        local ct
+        try
+            ct = maythrow55388(valuecond ? [] : nothing)
+        catch
+            ct = nothing
+        end
+        @label state3
+        Base.donotdelete(ct)
+    end
+    nothing
+end
+let src = code_typed1(undef_phicnode55388, (Bool, Bool, Bool))
+    @test any(src.code) do stmt
+        isa(stmt, PhiNode) || return false
+        return any(i -> !isassigned(stmt.values, i), eachindex(stmt.edges))
+    end
+end
+@test_throws UndefVarError undef_phicnode55388(true, true, true)
+@test undef_phicnode55388(false, false, false) === nothing
+
+# a loop at the start of a catch block, so the catch block is also the loop header
+function catch_loop_header(r)
+    x = 0
+    try
+        x = 1
+        error()
+    catch
+        while r[] < 3
+            r[] += 1
+            x += 1
+        end
+    end
+    return x
+end
+function catch_loop_header_undef(n)
+    local y
+    try
+        error()
+    catch
+        i = 0
+        while i < n
+            i += 1
+            y = i
+        end
+    end
+    return y
+end
+for (f, argtypes) in ((catch_loop_header, (Base.RefValue{Int},)), (catch_loop_header_undef, (Int,)))
+    ir = first(only(Base.code_ircode(f, argtypes)))
+    @test (Compiler.verify_ir(ir); true)
+end
+@test catch_loop_header(Ref(0)) == 4
+@test catch_loop_header_undef(2) == 2
+@test_throws UndefVarError catch_loop_header_undef(0)
+
 global global_error_switch::Bool = true
 function gen_must_throw_phinode_edge(world::UInt, source, _)
     ci = make_codeinfo(Any[
@@ -830,6 +1149,22 @@ end
 global global_error_switch = false
 @test f_must_throw_phinode_edge() == 1
 
+# Test that IRShow debuginfo printing works with IRCode owned by the active Compiler module.
+function irshow_debuginfo_smoke(x)
+    y = x + 1
+    return y
+end
+let ir = first(only(Base.code_ircode(irshow_debuginfo_smoke, (Int,))))
+    output = sprint(Compiler.IRShow.show_ir, ir,
+                    Compiler.IRShow.default_config(ir; debuginfo=:source_inline))
+    @test occursin("return", output)
+end
+
+let mi = Base.method_instance(sin, (Float64,))
+    mi_info = Compiler.Timings.InferenceFrameInfo(mi, Compiler.VarState[], Any[Core.Const(sin), Float64], 2)
+    @test sprint(show, mi_info) == "InferenceFrameInfo for sin(::Float64)"
+end
+
 function roundtrip_di(codelocs, firstline, nstmts)
     str = ccall(:jl_compress_codelocs,
                 Any, (Int32, Any, Int), firstline, codelocs, nstmts)::String;
@@ -851,6 +1186,24 @@ let cl = Int32[0,0,0,255,0,0,256,0,0,257,0,0]
     @test roundtrip_di(cl, 1, 4) == cl
     @test roundtrip_di(cl, 32, 4) == cl
     @test roundtrip_di(cl, 33, 4) == cl
+end
+
+# Test line comparisons with byte-precise debuginfo.
+let sbt = String(UInt8[
+        1, 0, 0, 0, # byte offset
+        1, 0, 0, 0, # line offset
+        2, 0, 0, 0, # number of locations
+        1, 1,       # byte and span encoding lengths
+        0, 1, 2, 1, # byte spans
+        0, 2,       # line starts
+    ])
+    codelocs = Int32[1, 0, 0, 2, 0, 0]
+    str = ccall(:jl_compress_codelocs,
+                Any, (Int32, Any, Int), Int32(-1), codelocs, 2)::String
+    di = Core.DebugInfo(:foo, sbt, Core.svec(), str)
+    @test !Compiler.changed_lineinfo(di, 1, 1)
+    @test Compiler.changed_lineinfo(di, 2, 1)
+    @test !Compiler._should_instrument(di, true)
 end
 
 @test_throws ErrorException Base.code_ircode(+, (Float64, Float64); optimize_until = "nonexisting pass name")
@@ -891,3 +1244,75 @@ end
     (Float32, Float32, Float64),
     (Float32, Float32, Float32),
 ]
+
+# Tests that phi-edge cleanup during compaction terminates when the phi block
+# begins with a `nothing` statement rather than a PhiNode (#62818).
+function f62818(c)
+    r = Ref(false)
+    while true
+        if c !== nothing
+            r[] = true
+        end
+        if r[]
+            continue
+        else
+            break
+        end
+    end
+end
+@test only(Base.return_types(f62818, Tuple{Nothing})) === Nothing
+@test f62818(nothing) === nothing
+
+# A block that is only entered by falling through starts after the edge of its φ-node, which can
+# be before the φ-node: there may be deleted statements in between
+let code = Any[
+        # block 1
+        GotoIfNot(Argument(2), 3)
+        # block 2
+        ReturnNode(0)
+        # block 3
+        nothing
+        # block 4
+        nothing
+        PhiNode(Int32[3], Any[1])
+        ReturnNode(SSAValue(5))
+    ]
+    ssavaluetypes = Any[Any, Any, Nothing, Nothing, Int, Any]
+    ir = make_ircode(code; ssavaluetypes, slottypes=Any[Any,Bool])
+    @test [first(bb.stmts) for bb in ir.cfg.blocks] == [1, 2, 3, 4]
+    oc = Core.OpaqueClosure(ir)
+    @test oc(true) == 0
+    @test oc(false) == 1
+end
+# the optimizer deletes the φ-node of `a`, which comes before the one of `b`
+function deleted_phi_before_phi()
+    a = 1
+    b = 1
+    t = 0
+    while true
+        t = 10
+        while true
+            done = Ref(true)
+            done[] && break
+            t = a
+        end
+        a += 1
+        b += 1
+        done = Ref(true)
+        done[] && break
+    end
+    return b + t
+end
+@test deleted_phi_before_phi() == 12
+
+# A φ-node that loses all its edges, but is still an operand of another φ-node
+@noinline lost_phi_edges_load(r) = r[]
+function lost_phi_edges(x, reset, other, r)
+    extra = lost_phi_edges_load(r)
+    reset && (extra = nothing)
+    other && (extra = 7)
+    return extra === nothing ? x : extra
+end
+Base.@constprop :none lost_phi_edges2(x, reset, other, r) = lost_phi_edges(x, reset, other, r)
+call_lost_phi_edges(x, other, r) = lost_phi_edges2(x, true, other, r)
+@test call_lost_phi_edges(5, false, Ref{Union{Int,String}}("a")) == 5

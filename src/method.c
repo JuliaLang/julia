@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-static void check_c_types(const char *where, jl_value_t *rt, jl_value_t *at)
+static void check_c_types(const char *where, jl_value_t *rt, jl_value_t *at) JL_CANSAFEPOINT
 {
     if (jl_is_svec(rt))
         jl_errorf("%s: missing return type", where);
@@ -39,14 +39,13 @@ void jl_add_scanned_method(jl_module_t *m, jl_method_t *meth)
 {
     JL_LOCK(&m->lock);
     if (m->scanned_methods == jl_nothing) {
-        m->scanned_methods = (jl_value_t*)jl_alloc_vec_any(0);
-        jl_gc_wb(m, m->scanned_methods);
+        jl_gc_write(m, m->scanned_methods, jl_value_t, (jl_value_t*)jl_alloc_vec_any(0));
     }
     jl_array_ptr_1d_push((jl_array_t*)m->scanned_methods, (jl_value_t*)meth);
     JL_UNLOCK(&m->lock);
 }
 
-JL_DLLEXPORT void jl_scan_method_source_now(jl_method_t *m, jl_value_t *src)
+JL_DLLEXPORT void jl_scan_method_source_now(jl_method_t *m, jl_value_t *src) JL_CANSAFEPOINT
 {
     if (!jl_atomic_fetch_or(&m->did_scan_source, 1)) {
         jl_code_info_t *code = NULL;
@@ -63,8 +62,7 @@ JL_DLLEXPORT void jl_scan_method_source_now(jl_method_t *m, jl_value_t *src)
             if (jl_is_globalref(stmt)) {
                 jl_globalref_t *gr = (jl_globalref_t*)stmt;
                 jl_binding_t *b = gr->binding;
-                if (!b)
-                    b = jl_get_module_binding(gr->mod, gr->name, 1);
+                assert(b);
                 any_implicit |= jl_maybe_add_binding_backedge(b, (jl_value_t*)m, m);
             }
         }
@@ -74,10 +72,112 @@ JL_DLLEXPORT void jl_scan_method_source_now(jl_method_t *m, jl_value_t *src)
     }
 }
 
+static void normalize_foreignsymbol(jl_expr_t *e, jl_module_t *module, const char *kind) JL_CANSAFEPOINT
+{
+    jl_task_t *ct = jl_current_task;
+    jl_value_t *fptr = jl_exprarg(e, 0);
+    if (jl_is_quotenode(fptr)) {
+        if (jl_is_string(jl_quotenode_value(fptr)) || jl_is_tuple(jl_quotenode_value(fptr)))
+            fptr = jl_quotenode_value(fptr);
+    }
+    if (jl_is_tuple(fptr)) {
+        jl_expr_t *tupex = jl_exprn(jl_tuple_sym, jl_nfields(fptr));
+        jl_value_t *v = NULL;
+        JL_GC_PUSH2(&tupex, &v);
+        for (long i = 0; i < jl_nfields(fptr); i++) {
+            v = jl_fieldref(fptr, i);
+            if (!jl_is_string(v))
+                v = jl_new_struct(jl_quotenode_type, v);
+            jl_exprargset(tupex, i, v);
+        }
+        jl_exprargset(e, 0, tupex);
+        fptr = (jl_value_t*)tupex;
+        JL_GC_POP();
+    }
+    if (jl_is_expr(fptr) && ((jl_expr_t*)fptr)->head == jl_tuple_sym) {
+        jl_expr_t *tuple_expr = (jl_expr_t*)fptr;
+        size_t nargs_tuple = jl_expr_nargs(tuple_expr);
+        if (nargs_tuple == 0)
+            jl_errorf("%s function name cannot be empty tuple", kind);
+        if (nargs_tuple > 2)
+            jl_errorf("%s function name tuple can have at most 2 elements", kind);
+        for (size_t i = 0; i < nargs_tuple; i++) {
+            jl_value_t *arg = jl_exprarg(tuple_expr, i);
+            if (jl_is_expr(arg) && ((jl_expr_t*)arg)->head == jl_dot_sym) {
+                jl_expr_t *dot_expr = (jl_expr_t*)arg;
+                if (jl_expr_nargs(dot_expr) != 2)
+                    jl_errorf("%s function name: invalid dot expression", kind);
+                jl_value_t *mod_expr = jl_exprarg(dot_expr, 0);
+                jl_value_t *sym_expr = jl_exprarg(dot_expr, 1);
+                if (!(jl_is_quotenode(sym_expr) && jl_is_symbol(jl_quotenode_value(sym_expr))))
+                    jl_type_error("ccall/cglobal name dot expression", (jl_value_t*)jl_symbol_type, sym_expr);
+                JL_TRY {
+                    jl_value_t *mod_val = jl_toplevel_eval(module, mod_expr);
+                    JL_TYPECHK(ccall/cglobal name dot expression, module, mod_val);
+                    JL_GC_PROMISE_ROOTED(mod_val);
+                    jl_sym_t *sym = (jl_sym_t*)jl_quotenode_value(sym_expr);
+                    jl_value_t *globalref = jl_module_globalref((jl_module_t*)mod_val, sym);
+                    jl_exprargset(tuple_expr, i, globalref);
+                }
+                JL_CATCH {
+                    if (jl_typetagis(jl_current_exception(ct), jl_errorexception_type))
+                        jl_errorf("could not evaluate %s function/library name (it might depend on a local variable)", kind);
+                    else
+                        jl_rethrow();
+                }
+            }
+            else if (jl_is_quotenode(arg)) {
+                if (i == 0) {
+                    jl_value_t *quoted_val = jl_quotenode_value(arg);
+                    if (!jl_is_symbol(quoted_val) && !jl_is_string(quoted_val)) {
+                        char namebuf[64];
+                        snprintf(namebuf, sizeof(namebuf), "%s function name", kind);
+                        jl_type_error(namebuf, (jl_value_t*)jl_symbol_type, jl_quotenode_value(arg));
+                    }
+                }
+            }
+            else if (!jl_is_globalref(arg) && jl_isa_ast_node(arg)) {
+                char namebuf[64];
+                snprintf(namebuf, sizeof(namebuf), "%s %s name", kind, i == 0 ? "function" : "library");
+                jl_type_error(namebuf, (jl_value_t*)jl_symbol_type, arg);
+            }
+        }
+    }
+    else if (jl_is_string(fptr) || (jl_is_quotenode(fptr) && jl_is_symbol(jl_quotenode_value(fptr)))) {
+        jl_expr_t *tupex = jl_exprn(jl_tuple_sym, 1);
+        jl_exprargset(tupex, 0, fptr);
+        jl_exprargset(e, 0, tupex);
+    }
+    else {
+        // preserve argument (1-arg, pointer form)
+    }
+}
+
+static void check_foreign_id(jl_value_t *meta, size_t len)
+{
+    JL_TYPECHK(ccall/cglobal metadata, simplevector, meta);
+    if (jl_svec_len(meta) != len)
+        jl_error("invalid ccall/cglobal metadata length");
+    jl_value_t *owner = jl_svecref(meta, 0);
+    if (!jl_is_method(owner) && !jl_is_method_instance(owner))
+        jl_type_error("ccall/cglobal ID owner", (jl_value_t*)jl_method_type, owner);
+    JL_TYPECHK(ccall/cglobal ID, long, jl_svecref(meta, 1));
+}
+
+static jl_value_t *foreign_id_metadata(jl_value_t *owner, size_t k, jl_value_t *cc) JL_CANSAFEPOINT
+{
+    jl_value_t *meta = jl_box_long(k);
+    JL_GC_PUSH1(&meta);
+    meta = (jl_value_t*)(cc ? jl_svec3(owner, meta, cc) : jl_svec2(owner, meta));
+    meta = jl_new_struct(jl_quotenode_type, meta);
+    JL_GC_POP();
+    return meta;
+}
+
 // Resolve references to non-locally-defined variables to become references to global
 // variables in `module` (unless the rvalue is one of the type parameters in `sparam_vals`).
-static jl_value_t *resolve_definition_effects(jl_value_t *expr, jl_module_t *module, jl_svec_t *sparam_vals, jl_value_t *binding_edge,
-                                              int binding_effects)
+static jl_value_t *resolve_definition_effects(jl_value_t *expr, jl_module_t *module, jl_svec_t *sparam_vals,
+                                              jl_value_t *foreign_id_owner, size_t *foreign_id_k) JL_CANSAFEPOINT
 {
     if (jl_is_symbol(expr)) {
         jl_errorf("Found raw symbol %s in code returned from lowering. Expected all symbols to have been resolved to GlobalRef or slots.",
@@ -91,10 +191,10 @@ static jl_value_t *resolve_definition_effects(jl_value_t *expr, jl_module_t *mod
     jl_expr_t *e = (jl_expr_t*)expr;
     // These exprs are not fully linearized
     if (e->head == jl_assign_sym) {
-        jl_exprargset(e, 1, resolve_definition_effects(jl_exprarg(e, 1), module, sparam_vals, binding_edge, binding_effects));
+        jl_exprargset(e, 1, resolve_definition_effects(jl_exprarg(e, 1), module, sparam_vals, foreign_id_owner, foreign_id_k));
         return expr;
     } else if (e->head == jl_new_opaque_closure_sym) {
-        jl_exprargset(e, 4, resolve_definition_effects(jl_exprarg(e, 4), module, sparam_vals, binding_edge, binding_effects));
+        jl_exprargset(e, 4, resolve_definition_effects(jl_exprarg(e, 4), module, sparam_vals, foreign_id_owner, foreign_id_k));
         return expr;
     }
     size_t nargs = jl_array_nrows(e->args);
@@ -125,8 +225,13 @@ static jl_value_t *resolve_definition_effects(jl_value_t *expr, jl_module_t *mod
         if (typ == (jl_value_t*)jl_voidpointer_type) {
             jl_value_t *a = jl_exprarg(e, 1);
             JL_TYPECHK(cfunction method definition, quotenode, a);
-            *(jl_value_t**)a = jl_toplevel_eval(module, *(jl_value_t**)a);
-            jl_gc_wb(a, *(jl_value_t**)a);
+            // The code of several methods may share this QuoteNode: `jl_method_set_source` copies
+            // the statement, but `jl_copy_ast` does not copy a QuoteNode. So replace it.
+            a = jl_toplevel_eval(module, jl_quotenode_value(a));
+            JL_GC_PUSH1(&a);
+            a = jl_new_struct(jl_quotenode_type, a);
+            jl_exprargset(e, 1, a);
+            JL_GC_POP();
         }
         jl_value_t *rt = jl_exprarg(e, 2);
         jl_value_t *at = jl_exprarg(e, 3);
@@ -160,88 +265,9 @@ static jl_value_t *resolve_definition_effects(jl_value_t *expr, jl_module_t *mod
         return expr;
     }
     if (e->head == jl_foreigncall_sym) {
-        JL_NARGSV(ccall method definition, 5); // (fptr, rt, at, nreq, (cc, effects, gc_safe))
+        JL_NARGSV(ccall method definition, 5); // (target, rt, at, nreq, cc or svec(owner, k, cc))
         jl_task_t *ct = jl_current_task;
-        jl_value_t *fptr = jl_exprarg(e, 0);
-        // Handle dot expressions in tuple arguments for ccall by converting to GlobalRef eagerly
-        jl_sym_t *tuple_sym = jl_symbol("tuple");
-        if (jl_is_quotenode(fptr)) {
-            if (jl_is_string(jl_quotenode_value(fptr)) || jl_is_tuple(jl_quotenode_value(fptr)))
-                fptr = jl_quotenode_value(fptr);
-        }
-        if (jl_is_tuple(fptr)) {
-            // convert literal Tuple to Expr tuple
-            jl_expr_t *tupex = jl_exprn(tuple_sym, jl_nfields(fptr));
-            jl_value_t *v = NULL;
-            JL_GC_PUSH2(&tupex, &v);
-            for (long i = 0; i < jl_nfields(fptr); i++) {
-                v = jl_fieldref(fptr, i);
-                if (!jl_is_string(v))
-                    v = jl_new_struct(jl_quotenode_type, v);
-                jl_exprargset(tupex, i, v);
-            }
-            jl_exprargset(e, 0, tupex);
-            fptr = (jl_value_t*)tupex;
-            JL_GC_POP();
-        }
-        if (jl_is_expr(fptr) && ((jl_expr_t*)fptr)->head == tuple_sym) {
-            // verify Expr tuple can be interpreted and handle
-            jl_expr_t *tuple_expr = (jl_expr_t*)fptr;
-            size_t nargs_tuple = jl_expr_nargs(tuple_expr);
-            if (nargs_tuple == 0)
-                jl_error("ccall function name cannot be empty tuple");
-            if (nargs_tuple > 2)
-                jl_error("ccall function name tuple can have at most 2 elements");
-            // Validate tuple elements are not more complicated than inference/codegen can safely handle
-            for (size_t i = 0; i < nargs_tuple; i++) {
-                jl_value_t *arg = jl_exprarg(tuple_expr, i);
-                // Handle dot expressions by converting to a GlobalRef
-                if (jl_is_expr(arg) && ((jl_expr_t*)arg)->head == jl_dot_sym) {
-                    jl_expr_t *dot_expr = (jl_expr_t*)arg;
-                    if (jl_expr_nargs(dot_expr) != 2)
-                        jl_error("ccall function name: invalid dot expression");
-                    jl_value_t *mod_expr = jl_exprarg(dot_expr, 0);
-                    jl_value_t *sym_expr = jl_exprarg(dot_expr, 1);
-                    if (!(jl_is_quotenode(sym_expr) && jl_is_symbol(jl_quotenode_value(sym_expr))))
-                        jl_type_error("ccall name dot expression", (jl_value_t*)jl_symbol_type, sym_expr);
-                    JL_TRY {
-                        // Evaluate the module expression
-                        jl_value_t *mod_val = jl_toplevel_eval(module, mod_expr);
-                        JL_TYPECHK(ccall name dot expression, module, mod_val);
-                        JL_GC_PROMISE_ROOTED(mod_val);
-                        // Create GlobalRef from evaluated module and quoted symbol
-                        jl_sym_t *sym = (jl_sym_t*)jl_quotenode_value(sym_expr);
-                        jl_value_t *globalref = jl_module_globalref((jl_module_t*)mod_val, sym);
-                        jl_exprargset(tuple_expr, i, globalref);
-                    }
-                    JL_CATCH {
-                        if (jl_typetagis(jl_current_exception(ct), jl_errorexception_type))
-                            jl_error("could not evaluate ccall function/library name (it might depend on a local variable)");
-                        else
-                            jl_rethrow();
-                    }
-                }
-                else if (jl_is_quotenode(arg)) {
-                    if (i == 0) {
-                        // function name must be a symbol or string, library can be anything
-                        jl_value_t *quoted_val = jl_quotenode_value(arg);
-                        if (!jl_is_symbol(quoted_val) && !jl_is_string(quoted_val))
-                            jl_type_error("ccall function name", (jl_value_t*)jl_symbol_type, jl_quotenode_value(arg));
-                    }
-                }
-                else if (!jl_is_globalref(arg) && jl_isa_ast_node(arg)) {
-                    jl_type_error(i == 0 ? "ccall function name" : "ccall library name", (jl_value_t*)jl_symbol_type, arg);
-                }
-            }
-        }
-        else if (jl_is_string(fptr) || (jl_is_quotenode(fptr) && jl_is_symbol(jl_quotenode_value(fptr)))) {
-            // convert String to Expr (String,)
-            // convert QuoteNode(Symbol) to Expr (QuoteNode(Symbol),)
-            jl_expr_t *tupex = jl_exprn(tuple_sym, 1);
-            jl_exprargset(tupex, 0, fptr);
-            jl_exprargset(e, 0, tupex);
-            fptr = (jl_value_t*)tupex;
-        }
+        normalize_foreignsymbol(e, module, "ccall");
         jl_value_t *rt = jl_exprarg(e, 1);
         jl_value_t *at = jl_exprarg(e, 2);
         if (!jl_is_type(rt)) {
@@ -272,14 +298,37 @@ static jl_value_t *resolve_definition_effects(jl_value_t *expr, jl_module_t *mod
         JL_TYPECHK(ccall method definition, long, jl_exprarg(e, 3));
         JL_TYPECHK(ccall method definition, quotenode, jl_exprarg(e, 4));
         jl_value_t *cc = jl_quotenode_value(jl_exprarg(e, 4));
+        int has_id = jl_is_svec(cc);
+        if (has_id) {
+            check_foreign_id(cc, 3);
+            cc = jl_svecref(cc, 2);
+        }
         if (!jl_is_symbol(cc)) {
             JL_TYPECHK(ccall method definition, tuple, cc);
-            if (jl_nfields(cc) != 3) {
-                jl_error("In ccall calling convention, expected two argument tuple or symbol.");
+            if (jl_nfields(cc) < 3 || jl_nfields(cc) > 4) {
+                jl_error("In ccall calling convention, expected a symbol or a "
+                         "(cconv, effects, gc_safe[, cancel_handler]) tuple.");
             }
             JL_TYPECHK(ccall method definition, symbol, jl_get_nth_field(cc, 0));
             JL_TYPECHK(ccall method definition, uint16, jl_get_nth_field(cc, 1));
-            JL_TYPECHK(ccall method definition, bool, jl_get_nth_field(cc, 2));
+            for (size_t i = 2; i < (size_t)jl_nfields(cc); i++)
+                JL_TYPECHK(ccall method definition, bool, jl_get_nth_field(cc, i));
+        }
+        if (foreign_id_owner && !has_id)
+            jl_exprargset(e, 4, foreign_id_metadata(foreign_id_owner, ++*foreign_id_k, cc));
+    }
+    if (e->head == jl_foreignglobal_sym) {
+        JL_NARGS(cglobal method definition, 1, 2); // (target[, id])
+        if (nargs == 2) {
+            JL_TYPECHK(cglobal method definition, quotenode, jl_exprarg(e, 1));
+            check_foreign_id(jl_quotenode_value(jl_exprarg(e, 1)), 2);
+        }
+        normalize_foreignsymbol(e, module, "cglobal");
+        if (foreign_id_owner && nargs == 1) {
+            jl_value_t *meta = foreign_id_metadata(foreign_id_owner, ++*foreign_id_k, NULL);
+            JL_GC_PUSH1(&meta);
+            jl_array_ptr_1d_push(e->args, meta);
+            JL_GC_POP();
         }
     }
     if (e->head == jl_call_sym && nargs > 0 &&
@@ -312,22 +361,29 @@ static jl_value_t *resolve_definition_effects(jl_value_t *expr, jl_module_t *mod
     return expr;
 }
 
-JL_DLLEXPORT void jl_resolve_definition_effects_in_ir(jl_array_t *stmts, jl_module_t *m, jl_svec_t *sparam_vals, jl_value_t *binding_edge,
-                              int binding_effects)
+static void resolve_definition_effects_in_ir(jl_array_t *stmts, jl_module_t *m, jl_svec_t *sparam_vals,
+                                             jl_value_t *foreign_id_owner) JL_CANSAFEPOINT
 {
+    size_t foreign_id_k = 0;
     size_t i, l = jl_array_nrows(stmts);
     for (i = 0; i < l; i++) {
         jl_value_t *stmt = jl_array_ptr_ref(stmts, i);
-        jl_array_ptr_set(stmts, i, resolve_definition_effects(stmt, m, sparam_vals, binding_edge, binding_effects));
+        jl_array_ptr_set(stmts, i, resolve_definition_effects(stmt, m, sparam_vals, foreign_id_owner, &foreign_id_k));
     }
 }
 
-jl_value_t *expr_arg1(jl_value_t *expr) {
+JL_DLLEXPORT void jl_resolve_definition_effects_in_ir(jl_array_t *stmts, jl_module_t *m, jl_svec_t *sparam_vals, jl_value_t *binding_edge,
+                              int binding_effects)
+{
+    resolve_definition_effects_in_ir(stmts, m, sparam_vals, NULL);
+}
+
+static jl_value_t *expr_arg1(jl_value_t *expr) {
     jl_array_t *args = ((jl_expr_t*)expr)->args;
     return jl_array_ptr_ref(args, 0);
 }
 
-static jl_value_t *alloc_edges(arraylist_t *edges_list)
+static jl_value_t *alloc_edges(arraylist_t *edges_list) JL_CANSAFEPOINT
 {
     jl_value_t *jledges = (jl_value_t*)jl_alloc_svec(edges_list->len);
     jl_value_t *jledges2 = NULL;
@@ -358,7 +414,7 @@ static jl_value_t *alloc_edges(arraylist_t *edges_list)
     return jledges;
 }
 
-static void add_edge(arraylist_t *edges_list, arraylist_t *inlinestack, int32_t *p_to, int32_t *p_pc)
+static void add_edge(arraylist_t *edges_list, arraylist_t *inlinestack, int32_t *p_to, int32_t *p_pc) JL_CANSAFEPOINT
 {
     jl_value_t *locinfo = (jl_value_t*)arraylist_pop(inlinestack);
     jl_sym_t *filesym = (jl_sym_t*)jl_fieldref_noalloc(locinfo, 0);
@@ -400,7 +456,7 @@ static void add_edge(arraylist_t *edges_list, arraylist_t *inlinestack, int32_t 
     *p_pc = (i - 2) / 3 + 1;
 }
 
-jl_debuginfo_t *jl_linetable_to_debuginfo(jl_array_t *codelocs_any, jl_array_t *linetable)
+static jl_debuginfo_t *jl_linetable_to_debuginfo(jl_array_t *codelocs_any, jl_array_t *linetable) JL_CANSAFEPOINT
 {
     size_t nlocs = jl_array_nrows(codelocs_any);
     jl_value_t *toplocinfo = jl_array_ptr_ref(linetable, 0);
@@ -462,23 +518,22 @@ jl_code_info_t *jl_new_code_info_from_ir(jl_expr_t *ir)
 
     jl_array_t *codelocs_any = (jl_array_t*)jl_exprarg(ir, 3);
     jl_array_t *linetable = (jl_array_t*)jl_exprarg(ir, 4);
-    li->debuginfo = jl_linetable_to_debuginfo(codelocs_any, linetable);
-    jl_gc_wb(li, li->debuginfo);
+    jl_gc_write(li, li->debuginfo, jl_debuginfo_t, jl_linetable_to_debuginfo(codelocs_any, linetable));
 
     assert(jl_is_expr(bodyex));
     jl_array_t *body = bodyex->args;
-    li->code = body;
-    jl_gc_wb(li, li->code);
+    jl_gc_write(li, li->code, jl_array_t, body);
     size_t n = jl_array_nrows(body);
     jl_value_t **bd = (jl_value_t**)jl_array_ptr_data((jl_array_t*)li->code);
-    li->ssaflags = jl_alloc_array_1d(jl_array_uint32_type, n);
-    jl_gc_wb(li, li->ssaflags);
+    jl_gc_write(li, li->ssaflags, jl_array_t, jl_alloc_array_1d(jl_array_uint32_type, n));
     int inbounds_depth = 0; // number of stacked inbounds
     // isempty(inline_flags): no user callsite inline annotation
     // last(inline_flags) == 1: callsite inline region
     // last(inline_flags) == 0: callsite noinline region
     arraylist_t *inline_flags = arraylist_new((arraylist_t*)malloc_s(sizeof(arraylist_t)), 0);
-    arraylist_t *purity_exprs = arraylist_new((arraylist_t*)malloc_s(sizeof(arraylist_t)), 0);
+    // effect override flags of each enclosing :purity region, decoded up front
+    // so that the :purity exprs, which are dropped from the code, need no root
+    arraylist_t *purity_flags = arraylist_new((arraylist_t*)malloc_s(sizeof(arraylist_t)), 0);
     size_t j;
     for (j = 0; j < n; j++) {
         jl_value_t *st = bd[j];
@@ -575,11 +630,17 @@ jl_code_info_t *jl_new_code_info_from_ir(jl_expr_t *ir)
         else if (jl_is_expr(st) && ((jl_expr_t*)st)->head == jl_purity_sym) {
             is_flag_stmt = 1;
             size_t na = jl_expr_nargs(st);
-            if (na == NUM_EFFECTS_OVERRIDES)
-                arraylist_push(purity_exprs, (void*)st);
+            if (na == NUM_EFFECTS_OVERRIDES) {
+                uint32_t purity_flag = 0;
+                for (int k = 0; k < NUM_EFFECTS_OVERRIDES; k++) {
+                    if (jl_unbox_bool(jl_exprarg(st, k)))
+                        purity_flag |= 1 << (NUM_IR_FLAGS+k);
+                }
+                arraylist_push(purity_flags, (void*)(uintptr_t)purity_flag);
+            }
             else {
                 assert(na == 0);
-                arraylist_pop(purity_exprs);
+                arraylist_pop(purity_flags);
             }
             bd[j] = jl_nothing;
         }
@@ -596,7 +657,9 @@ jl_code_info_t *jl_new_code_info_from_ir(jl_expr_t *ir)
         else {
             if (jl_is_expr(st) && ((jl_expr_t*)st)->head == jl_assign_sym)
                 st = jl_exprarg(st, 1);
-            if (jl_is_expr(st) && (((jl_expr_t*)st)->head == jl_foreigncall_sym || ((jl_expr_t*)st)->head == jl_cfunction_sym))
+            if (jl_is_expr(st) && (((jl_expr_t*)st)->head == jl_foreigncall_sym ||
+                                   ((jl_expr_t*)st)->head == jl_foreignglobal_sym ||
+                                   ((jl_expr_t*)st)->head == jl_cfunction_sym))
                 li->has_fcall = 1;
         }
         if (is_flag_stmt)
@@ -609,37 +672,27 @@ jl_code_info_t *jl_new_code_info_from_ir(jl_expr_t *ir)
                 void* inline_flag = inline_flags->items[inline_flags->len-1];
                 flag |= 1 << (inline_flag ? 1 : 2);
             }
-            int n_purity_exprs = purity_exprs->len;
-            if (n_purity_exprs > 0) {
-                // apply all purity overrides
-                for (int i = 0; i < n_purity_exprs; i++) {
-                    void* purity_expr = purity_exprs->items[i];
-                    for (int j = 0; j < NUM_EFFECTS_OVERRIDES; j++) {
-                        flag |= jl_unbox_bool(jl_exprarg((jl_value_t*)purity_expr, j)) ? (1 << (NUM_IR_FLAGS+j)) : 0;
-                    }
-                }
-            }
+            // apply all purity overrides
+            for (size_t i = 0; i < purity_flags->len; i++)
+                flag |= (uint32_t)(uintptr_t)purity_flags->items[i];
             jl_array_uint32_set(li->ssaflags, j, flag);
         }
     }
-    assert(inline_flags->len == 0 && purity_exprs->len == 0); // malformed otherwise
-    arraylist_free(inline_flags); arraylist_free(purity_exprs);
-    free(inline_flags); free(purity_exprs);
+    assert(inline_flags->len == 0 && purity_flags->len == 0); // malformed otherwise
+    arraylist_free(inline_flags); arraylist_free(purity_flags);
+    free(inline_flags); free(purity_flags);
     jl_array_t *vinfo = (jl_array_t*)jl_exprarg(ir, 1);
     jl_array_t *vis = (jl_array_t*)jl_array_ptr_ref(vinfo, 0);
     size_t nslots = jl_array_nrows(vis);
     jl_value_t *ssavalue_types = jl_array_ptr_ref(vinfo, 2);
     assert(jl_is_long(ssavalue_types));
     size_t nssavalue = jl_unbox_long(ssavalue_types);
-    li->slotnames = jl_alloc_array_1d(jl_array_symbol_type, nslots);
-    jl_gc_wb(li, li->slotnames);
-    li->slotflags = jl_alloc_array_1d(jl_array_uint8_type, nslots);
-    jl_gc_wb(li, li->slotflags);
-    li->ssavaluetypes = jl_box_long(nssavalue);
-    jl_gc_wb(li, li->ssavaluetypes);
+    jl_gc_write(li, li->slotnames, jl_array_t, jl_alloc_array_1d(jl_array_symbol_type, nslots));
+    jl_gc_write(li, li->slotflags, jl_array_t, jl_alloc_array_1d(jl_array_uint8_type, nslots));
+    jl_gc_write(li, li->ssavaluetypes, jl_value_t, jl_box_long(nssavalue));
 
     // Flags that need to be copied to slotflags
-    const uint8_t vinfo_mask = 8 | 16 | 32 | 64;
+    const uint8_t vinfo_mask = 8 | 16 | 64;
     int i;
     for (i = 0; i < nslots; i++) {
         jl_value_t *vi = jl_array_ptr_ref(vis, i);
@@ -715,7 +768,7 @@ JL_DLLEXPORT jl_code_info_t *jl_new_code_info_uninit(void)
 
 // invoke (compiling if necessary) the jlcall function pointer for a method template
 static jl_value_t *jl_call_staged(jl_method_t *def, jl_value_t *generator,
-        size_t world, jl_svec_t *sparam_vals, jl_value_t **args, uint32_t nargs)
+        size_t world, jl_svec_t *sparam_vals, jl_value_t **args, uint32_t nargs) JL_CANSAFEPOINT
 {
     size_t n_sparams = jl_svec_len(sparam_vals);
     jl_value_t **gargs;
@@ -724,6 +777,14 @@ static jl_value_t *jl_call_staged(jl_method_t *def, jl_value_t *generator,
     gargs[0] = jl_box_ulong(world);
     gargs[1] = (jl_value_t*)def;
     memcpy(&gargs[2], jl_svec_data(sparam_vals), n_sparams * sizeof(void*));
+    // Generators receive the sparam values; a pinned env uncertainty marker is
+    // defined up to type equality and reads as its `==`-representative
+    // (genuinely undefined sparams still pass their marker through).
+    for (size_t i = 0; i < n_sparams; i++) {
+        jl_value_t *v = jl_sparam_defined_value(gargs[2 + i]);
+        if (v != NULL)
+            gargs[2 + i] = v;
+    }
     memcpy(&gargs[2 + n_sparams], args, (def->nargs - def->isva) * sizeof(void*));
     if (def->isva)
         gargs[totargs - 1] = jl_f_tuple(NULL, &args[def->nargs - 1], nargs - def->nargs + 1);
@@ -771,6 +832,10 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
         // so it doesn't get confused for inference results.
         jl_code_info_t *src = (jl_code_info_t*)jl_atomic_load_relaxed(&uninferred_ci->inferred);
         assert(jl_is_code_info(src)); // make sure this did not get `nothing` put here
+        // A caller that checked the cache itself may get here because another thread
+        // filled it since, and still expects `*cache` set.
+        if (cache)
+            *cache = uninferred_ci;
         return (jl_code_info_t*)jl_copy_ast((jl_value_t*)src);
     }
 
@@ -791,6 +856,7 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
     int last_lineno = jl_atomic_load_relaxed(&jl_lineno);
     int last_in = ct->ptls->in_pure_callback;
     size_t last_age = ct->world_age;
+    uint64_t last_fpctrl = jl_fpctrl_enter_default();
 
     JL_TRY {
         ct->ptls->in_pure_callback = 1;
@@ -808,7 +874,7 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
         }
         func = (jl_code_info_t*)ex;
         jl_array_t *stmts = (jl_array_t*)func->code;
-        jl_resolve_definition_effects_in_ir(stmts, def->module, mi->sparam_vals, NULL, 1);
+        resolve_definition_effects_in_ir(stmts, def->module, mi->sparam_vals, (jl_value_t*)mi);
         ex = NULL;
 
         // If this generated function has an opaque closure, cache it for
@@ -870,16 +936,13 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
                     else if (jl_is_binding(kind)) {
                         jl_add_binding_backedge((jl_binding_t*)kind, (jl_value_t*)ci);
                     }
-                    else if (jl_is_mtable(kind)) {
-                        assert(i < l);
-                        ex = data[i++];
-                        if ((jl_methtable_t*)kind == jl_method_table)
-                            jl_method_table_add_backedge(ex, ci);
-                    }
                     else {
                         assert(i < l);
                         ex = data[i++];
-                        jl_method_instance_add_backedge((jl_method_instance_t*)ex, kind, ci);
+                        if (jl_is_mtable(ex)) // abstract dispatch (`invokesig, mt`)
+                            jl_method_table_add_backedge(kind, ci);
+                        else
+                            jl_method_instance_add_backedge((jl_method_instance_t*)ex, kind, ci);
                     }
                 }
             }
@@ -890,10 +953,12 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
         ct->ptls->in_pure_callback = last_in;
         jl_atomic_store_relaxed(&jl_lineno, last_lineno);
         ct->world_age = last_age;
+        jl_fpctrl_restore(last_fpctrl);
     }
     JL_CATCH {
         ct->ptls->in_pure_callback = last_in;
         jl_atomic_store_relaxed(&jl_lineno, last_lineno);
+        jl_fpctrl_restore(last_fpctrl);
         jl_rethrow();
     }
     JL_GC_POP();
@@ -910,6 +975,61 @@ JL_DLLEXPORT jl_code_info_t *jl_copy_code_info(jl_code_info_t *src)
     return newsrc;
 }
 
+// The partition to read `gr` from in `world`, or `gr` if it must be read at run time. This
+// freezes the same kinds of partitions as the optimizer does.
+static jl_value_t *resolve_global_read(jl_value_t *gr JL_PROPAGATES_ROOT, size_t world) JL_CANSAFEPOINT
+{
+    jl_binding_t *b = jl_get_module_binding(jl_globalref_mod(gr), jl_globalref_name(gr), 1);
+    jl_binding_partition_t *bpart = jl_get_binding_partition(b, world);
+    jl_binding_partition_t *leaf = jl_get_leaf_binding_partition(bpart, world, 0);
+    if ((bpart->kind | leaf->kind) & PARTITION_FLAG_DEPWARN)
+        return gr;
+    enum jl_partition_kind kind = jl_binding_kind(leaf);
+    if (jl_bkind_is_real_constant(kind) ? leaf->restriction != NULL :
+            (kind == PARTITION_KIND_GLOBAL && leaf == bpart))
+        return (jl_value_t*)leaf;
+    return gr;
+}
+
+static void resolve_global_reads(jl_expr_t *e, size_t world) JL_CANSAFEPOINT
+{
+    size_t i = 0;
+    if (e->head == jl_assign_sym)
+        i = 1;
+    else if (e->head != jl_call_sym && e->head != jl_new_sym && e->head != jl_splatnew_sym)
+        return;
+    for (; i < jl_expr_nargs(e); i++) {
+        jl_value_t *arg = jl_exprarg(e, i);
+        if (jl_is_globalref(arg))
+            jl_exprargset(e, i, resolve_global_read(arg, world));
+        else if (jl_is_expr(arg))
+            resolve_global_reads((jl_expr_t*)arg, world);
+    }
+}
+
+// Copy uninferred `src` for use in only `world`, with its global reads resolved there
+JL_DLLEXPORT jl_code_info_t *jl_resolve_globals_in_world(jl_code_info_t *src, size_t world)
+{
+    jl_array_t *code = NULL;
+    JL_GC_PUSH2(&src, &code);
+    code = jl_array_copy(src->code);
+    src = jl_copy_code_info(src);
+    jl_gc_write(src, src->code, jl_array_t, code);
+    for (size_t i = 0; i < jl_array_nrows(code); i++) {
+        jl_value_t *stmt = jl_array_ptr_ref(code, i);
+        if (jl_is_globalref(stmt)) {
+            jl_array_ptr_set(code, i, resolve_global_read(stmt, world));
+        }
+        else if (jl_is_expr(stmt)) {
+            stmt = jl_copy_ast(stmt);
+            jl_array_ptr_set(code, i, stmt);
+            resolve_global_reads((jl_expr_t*)stmt, world);
+        }
+    }
+    JL_GC_POP();
+    return src;
+}
+
 // return a new lambda-info that has some extra static parameters merged in
 jl_method_instance_t *jl_get_specialized(jl_method_t *m, jl_value_t *types, jl_svec_t *sp)
 {
@@ -921,7 +1041,7 @@ jl_method_instance_t *jl_get_specialized(jl_method_t *m, jl_value_t *types, jl_s
     return new_linfo;
 }
 
-JL_DLLEXPORT void jl_method_set_source(jl_method_t *m, jl_code_info_t *src)
+JL_DLLEXPORT void jl_method_set_source(jl_method_t *m, jl_code_info_t *src) JL_CANSAFEPOINT
 {
     uint8_t j;
     uint8_t called = 0;
@@ -946,11 +1066,13 @@ JL_DLLEXPORT void jl_method_set_source(jl_method_t *m, jl_code_info_t *src)
     m->purity.bits = src->purity.bits;
 
     jl_array_t *copy = NULL;
+    jl_value_t *stmt_copy = NULL;
     jl_svec_t *sparam_vars = jl_outer_unionall_vars(m->sig);
-    JL_GC_PUSH3(&copy, &sparam_vars, &src);
+    JL_GC_PUSH4(&copy, &stmt_copy, &sparam_vars, &src);
     assert(jl_typetagis(src->code, jl_array_any_type));
     jl_array_t *stmts = (jl_array_t*)src->code;
     size_t i, n = jl_array_nrows(stmts);
+    size_t foreign_id_k = 0;
     copy = jl_alloc_vec_any(n);
     for (i = 0; i < n; i++) {
         jl_value_t *st = jl_array_ptr_ref(stmts, i);
@@ -1008,8 +1130,7 @@ JL_DLLEXPORT void jl_method_set_source(jl_method_t *m, jl_code_info_t *src)
                     jl_error("duplicate @generated function body");
                 jl_value_t *gexpr = jl_exprarg(st, 1);
                 // the frontend would put (new (core GeneratedFunctionStub) funcname argnames sp) here, for example
-                m->generator = jl_toplevel_eval(m->module, gexpr);
-                jl_gc_wb(m, m->generator);
+                jl_gc_write(m, m->generator, jl_value_t, jl_toplevel_eval(m->module, gexpr));
                 st = jl_nothing;
             }
             else if (nargs == 1 && jl_exprarg(st, 0) == (jl_value_t*)jl_generated_only_sym) {
@@ -1022,7 +1143,17 @@ JL_DLLEXPORT void jl_method_set_source(jl_method_t *m, jl_code_info_t *src)
             }
         }
         else {
-            st = resolve_definition_effects(st, m->module, sparam_vars, (jl_value_t*)m, 1);
+            jl_value_t *rhs = jl_is_expr(st) && ((jl_expr_t*)st)->head == jl_assign_sym ? jl_exprarg(st, 1) : st;
+            if (jl_is_expr(rhs) && (((jl_expr_t*)rhs)->head == jl_foreigncall_sym ||
+                                    ((jl_expr_t*)rhs)->head == jl_foreignglobal_sym ||
+                                    ((jl_expr_t*)rhs)->head == jl_cfunction_sym ||
+                                    ((jl_expr_t*)rhs)->head == jl_new_opaque_closure_sym)) {
+                // `src` can be installed in several methods (e.g. by a loop), and
+                // `resolve_definition_effects` modifies these expressions, so copy them first
+                stmt_copy = jl_copy_ast(st);
+                st = stmt_copy;
+            }
+            st = resolve_definition_effects(st, m->module, sparam_vars, (jl_value_t*)m, &foreign_id_k);
         }
         jl_array_ptr_set(copy, i, st);
     }
@@ -1032,20 +1163,15 @@ JL_DLLEXPORT void jl_method_set_source(jl_method_t *m, jl_code_info_t *src)
     if (src->nargs == 0)
         src->nargs = m->nargs;
     assert(m->nargs == src->nargs);
-    src->code = copy;
-    jl_gc_wb(src, copy);
-    m->slot_syms = jl_compress_argnames(src->slotnames);
-    jl_gc_wb(m, m->slot_syms);
+    jl_gc_write(src, src->code, jl_array_t, copy);
+    jl_gc_write(m, m->slot_syms, jl_value_t, jl_compress_argnames(src->slotnames));
     if (gen_only) {
         m->source = NULL;
     }
     else {
-        m->debuginfo = src->debuginfo;
-        jl_gc_wb(m, m->debuginfo);
-        m->source = (jl_value_t*)src;
-        jl_gc_wb(m, m->source);
-        m->source = (jl_value_t*)jl_compress_ir(m, NULL);
-        jl_gc_wb(m, m->source);
+        jl_gc_write(m, m->debuginfo, jl_debuginfo_t, src->debuginfo);
+        jl_gc_write(m, m->source, jl_value_t, (jl_value_t*)src);
+        jl_gc_write(m, m->source, jl_value_t, (jl_value_t*)jl_compress_ir(m, NULL));
     }
     JL_GC_POP();
 }
@@ -1057,7 +1183,9 @@ JL_DLLEXPORT jl_method_t *jl_new_method_uninit(jl_module_t *module)
         (jl_method_t*)jl_gc_alloc(ct->ptls, sizeof(jl_method_t), jl_method_type);
     jl_atomic_store_relaxed(&m->specializations, (jl_value_t*)jl_emptysvec);
     jl_atomic_store_relaxed(&m->speckeyset, (jl_genericmemory_t*)jl_an_empty_memory_any);
-    m->sig = NULL;
+    // `sig` and `name` are inside the min-initialized prefix (ninitialized == 10),
+    // so codegen omits null checks for them; they must never be observable as NULL.
+    m->sig = jl_bottom_type;
     m->slot_syms = NULL;
     m->roots = NULL;
     m->root_blocks = NULL;
@@ -1069,7 +1197,7 @@ JL_DLLEXPORT jl_method_t *jl_new_method_uninit(jl_module_t *module)
     m->debuginfo = NULL;
     jl_atomic_store_relaxed(&m->unspecialized, NULL);
     m->generator = NULL;
-    m->name = NULL;
+    m->name = jl_empty_sym;
     m->file = jl_empty_sym;
     m->line = 0;
     m->called = 0xff;
@@ -1080,7 +1208,7 @@ JL_DLLEXPORT jl_method_t *jl_new_method_uninit(jl_module_t *module)
     m->isva = 0;
     m->nargs = 0;
     jl_atomic_store_relaxed(&m->primary_world, ~(size_t)0);
-    jl_atomic_store_relaxed(&m->dispatch_status, 0);
+    jl_atomic_store_relaxed(&m->dispatch_status, METHOD_SIG_NO_LOSERS);
     jl_atomic_store_relaxed(&m->interferences, (jl_genericmemory_t*)jl_an_empty_memory_any);
     m->is_for_opaque_closure = 0;
     m->nospecializeinfer = 0;
@@ -1089,6 +1217,7 @@ JL_DLLEXPORT jl_method_t *jl_new_method_uninit(jl_module_t *module)
     m->purity.bits = 0;
     m->max_varargs = UINT8_MAX;
     JL_MUTEX_INIT(&m->writelock, "method->writelock");
+    jl_atomic_store_relaxed(&m->interp_sites, NULL);
     return m;
 }
 
@@ -1112,7 +1241,7 @@ int get_next_edge(jl_array_t *list JL_PROPAGATES_ROOT, int i,
         return i + 1;
     }
     assert(jl_is_type(item));
-    // An `invoke` call, it's a (sig, MethodInstance) pair
+    // An `invoke` call, it's a (sig, CodeInstance) pair
     if (invokesig != NULL)
         *invokesig = item;
     *caller = (jl_code_instance_t*)jl_array_ptr_ref(list, i + 1);
@@ -1166,7 +1295,7 @@ void jl_mi_done_backedges(jl_method_instance_t *mi JL_PROPAGATES_ROOT, uint8_t o
             }
             if (insb == 0) {
                 // All were deleted
-                mi->backedges = NULL;
+                jl_gc_write(mi, mi->backedges, jl_array_t, NULL);
             } else {
                 jl_array_del_end(backedges, n - insb);
             }
@@ -1198,8 +1327,7 @@ jl_method_t *jl_make_opaque_closure_method(jl_module_t *module, jl_value_t *name
     m->file = jl_is_symbol(file) ? (jl_sym_t*)file : jl_empty_sym;
     m->line = jl_linenode_line(functionloc);
     if (isinferred) {
-        m->slot_syms = jl_compress_argnames(ci->slotnames);
-        jl_gc_wb(m, m->slot_syms);
+        jl_gc_write(m, m->slot_syms, jl_value_t, jl_compress_argnames(ci->slotnames));
     } else {
         jl_method_set_source(m, ci);
     }
@@ -1302,14 +1430,8 @@ JL_DLLEXPORT jl_method_t* jl_method_def(jl_svec_t *argdata,
 
     // TODO: derive our debug name from the syntax instead of the type
     // if we have a kwcall, try to derive the name from the callee argument method table
-    jl_datatype_t *dtname = (jl_datatype_t*)jl_argument_datatype(jl_kwcall_type && ft == (jl_value_t*)jl_kwcall_type && nargs >= 3 ? jl_svecref(atypes, 2) : ft);
-    name = (jl_value_t*)dtname != jl_nothing ? dtname->name->singletonname : jl_any_type->name->singletonname;
-    if (jl_is_typeeq((jl_value_t*)dtname)) {
-        dtname = (jl_datatype_t*)jl_argument_datatype(jl_typeeq_T((jl_value_t*)dtname));
-        if ((jl_value_t*)dtname != jl_nothing) {
-            name = dtname->name->singletonname;
-        }
-    }
+    jl_value_t *dtname = jl_argument_datatypename(jl_kwcall_type && ft == (jl_value_t*)jl_kwcall_type && nargs >= 3 ? jl_svecref(atypes, 2) : ft);
+    name = dtname != jl_nothing ? ((jl_typename_t*)dtname)->singletonname : jl_any_type->name->singletonname;
 
     if (!jl_is_code_info(f)) {
         // this occurs when there is a closure being added to an out-of-scope function
@@ -1359,7 +1481,7 @@ JL_DLLEXPORT jl_method_t* jl_method_def(jl_svec_t *argdata,
                       jl_symbol_name(file),
                       line,
                       jl_symbol_name(((jl_tvar_t*)tv)->name));
-        argtype = jl_new_struct(jl_unionall_type, tv, argtype);
+        argtype = jl_new_unionall((jl_tvar_t*)tv, argtype);
     }
     if (jl_has_free_typevars(argtype)) {
         jl_exceptionf(jl_argumenterror_type,
@@ -1373,9 +1495,7 @@ JL_DLLEXPORT jl_method_t* jl_method_def(jl_svec_t *argdata,
         jl_errorf("cannot add methods to builtin function `%s`", jl_symbol_name(name));
 
     m = jl_new_method_uninit(module);
-    m->external_mt = (jl_value_t*)external_mt;
-    if (external_mt)
-        jl_gc_wb(m, external_mt);
+    jl_gc_write_fresh(m, m->external_mt, jl_value_t, (jl_value_t*)external_mt);
     m->sig = argtype;
     m->name = name;
     m->isva = isva;
@@ -1384,7 +1504,7 @@ JL_DLLEXPORT jl_method_t* jl_method_def(jl_svec_t *argdata,
     m->line = line;
     jl_method_set_source(m, f);
 
-    jl_method_table_insert(mt, m, NULL);
+    jl_method_table_insert(mt, m);
     if (jl_newmeth_tracer)
         jl_call_tracer(jl_newmeth_tracer, (jl_value_t*)m);
     JL_GC_POP();
@@ -1443,7 +1563,7 @@ static uint64_t current_root_id(jl_array_t *root_blocks)
 }
 
 // Add a new block of `len` roots with key `modid` (module id)
-static void add_root_block(jl_array_t *root_blocks, uint64_t modid, size_t len)
+static void add_root_block(jl_array_t *root_blocks, uint64_t modid, size_t len) JL_CANSAFEPOINT
 {
     assert(jl_is_array(root_blocks));
     jl_array_grow_end(root_blocks, 2);
@@ -1454,15 +1574,13 @@ static void add_root_block(jl_array_t *root_blocks, uint64_t modid, size_t len)
 }
 
 // Allocate storage for roots
-static void prepare_method_for_roots(jl_method_t *m, uint64_t modid)
+static void prepare_method_for_roots(jl_method_t *m, uint64_t modid) JL_CANSAFEPOINT
 {
     if (!m->roots) {
-        m->roots = jl_alloc_vec_any(0);
-        jl_gc_wb(m, m->roots);
+        jl_gc_write(m, m->roots, jl_array_t, jl_alloc_vec_any(0));
     }
     if (!m->root_blocks && modid != 0) {
-        m->root_blocks = jl_alloc_array_1d(jl_array_uint64_type, 0);
-        jl_gc_wb(m, m->root_blocks);
+        jl_gc_write(m, m->root_blocks, jl_array_t, jl_alloc_array_1d(jl_array_uint64_type, 0));
     }
 }
 
@@ -1481,6 +1599,23 @@ JL_DLLEXPORT void jl_add_method_root(jl_method_t *m, jl_module_t *mod, jl_value_
         add_root_block(m->root_blocks, modid, jl_array_nrows(m->roots));
     jl_array_ptr_1d_push(m->roots, root);
     JL_GC_POP();
+}
+
+// Whether `root` is among the roots of `m`
+JL_DLLEXPORT int jl_method_has_root(jl_method_t *m, jl_value_t *root)
+{
+    int found = 0;
+    JL_LOCK(&m->writelock); // protect the roots array
+    if (m->roots) {
+        for (size_t i = 0, l = jl_array_nrows(m->roots); i < l; i++) {
+            if (jl_array_ptr_ref(m->roots, i) == root) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    JL_UNLOCK(&m->writelock);
+    return found;
 }
 
 // Add a list of roots with key `modid` to a method

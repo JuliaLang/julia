@@ -53,14 +53,17 @@ end
 struct MethodMatchTarget
     match::MethodMatch
     edges::Vector{Union{Nothing,CodeInstance}}
+    needs_mi_edges::BitVector
     call_results::Vector{Union{Nothing,InferredCallResult}}
     edge_idx::Int
 end
 
-struct MethodMatches
-    applicable::Vector{MethodMatchTarget}
-    info::MethodMatchInfo
-    valid_worlds::WorldRange
+# Mutable (with const fields) so that the one allocation is shared wherever they are held as
+# `Union{MethodMatches,UnionSplitMethodMatches}`, instead of being boxed again each time.
+mutable struct MethodMatches
+    const applicable::Vector{MethodMatchTarget}
+    const info::MethodMatchInfo
+    const valid_worlds::WorldRange
 end
 any_ambig(result::MethodLookupResult) = result.ambig
 any_ambig(info::MethodMatchInfo) = any_ambig(info.results)
@@ -69,11 +72,11 @@ fully_covering(info::MethodMatchInfo) = info.fullmatch
 fully_covering(m::MethodMatches) = fully_covering(m.info)
 multiple_methods(m::MethodMatches) = length(m.applicable) > 1
 
-struct UnionSplitMethodMatches
-    applicable::Vector{MethodMatchTarget}
-    applicable_argtypes::Vector{Vector{Any}}
-    info::UnionSplitInfo
-    valid_worlds::WorldRange
+mutable struct UnionSplitMethodMatches
+    const applicable::Vector{MethodMatchTarget}
+    const applicable_argtypes::Vector{Vector{Any}}
+    const info::UnionSplitInfo
+    const valid_worlds::WorldRange
 end
 any_ambig(info::UnionSplitInfo) = any(any_ambig, info.split)
 any_ambig(m::UnionSplitMethodMatches) = any_ambig(m.info)
@@ -89,15 +92,6 @@ function multiple_methods(m::UnionSplitMethodMatches)
         end
     end
     return false
-end
-
-nmatches(info::MethodMatchInfo) = length(info.results)
-function nmatches(info::UnionSplitInfo)
-    n = 0
-    for mminfo in info.split
-        n += nmatches(mminfo)
-    end
-    return n
 end
 
 # intermediate state for computing gfresult
@@ -132,7 +126,11 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
         return Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
     end
     current_world = get_world_counter()
-    matches = find_method_matches(interp, argtypes, atype; max_methods, fargs=arginfo.fargs)
+    # Branch on `fargs` so that both keyword calls are statically dispatched.
+    fargs = arginfo.fargs
+    matches = fargs === nothing ?
+        find_method_matches(interp, argtypes, atype; max_methods) :
+        find_method_matches(interp, argtypes, atype; max_methods, fargs)
     if isa(matches, FailedMethodMatch)
         add_remark!(interp, sv, matches.reason)
         return Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
@@ -140,6 +138,17 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
 
     (; valid_worlds, applicable) = matches
     update_valid_age!(sv, get_inference_world(interp), valid_worlds) # need to record the negative world now, since even if we don't generate any useful information, inlining might want to add an invoke edge and it won't have this information anymore
+    # Concrete-only functions refuse to commit (and record no backedge) when any
+    # applicable match has a non-concrete signature, regardless of scope. This is the
+    # generalization of the top-level `!isdispatchtuple` bail below to a per-function opt-in.
+    if is_concrete_only(func)
+        for i = 1:length(applicable)
+            if !isdispatchtuple(applicable[i].match.spec_types)
+                add_remark!(interp, sv, "Refusing to infer non-concrete call site for concrete-only function")
+                return Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
+            end
+        end
+    end
     if bail_out_toplevel_call(interp, sv)
         local napplicable = length(applicable)
         for i = 1:napplicable
@@ -159,9 +168,9 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
     # split the for loop off into a function, so that we can pause and restart it at will
     function infercalls(interp, sv)
         local napplicable = length(applicable)
-        local multiple_matches = multiple_methods(matches)
+        local multiple_matches = multiple_methods(state.matches)
         while state.inferidx <= napplicable
-            (; match, edges, call_results, edge_idx) = applicable[state.inferidx]
+            (; match, edges, needs_mi_edges, call_results, edge_idx) = applicable[state.inferidx]
             local method = match.method
             local sig = match.spec_types
             if bail_out_call(interp, InferenceLoopState(state.rettype, state.all_effects), sv)
@@ -181,7 +190,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
             #end
             mresult = abstract_call_method(interp, method, sig, match.sparams, multiple_matches, si, sv)::Future
             function handle1(interp, sv)
-                local (; rt, exct, effects, edge, call_result) = mresult[]
+                local (; rt, exct, effects, edge, needs_mi_edge, call_result) = mresult[]
                 this_conditional = ignorelimited(rt)
                 this_rt = widenwrappedconditional(rt)
                 this_exct = exct
@@ -195,8 +204,15 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
                 if const_call_result !== nothing
                     this_const_conditional = ignorelimited(const_call_result.rt)
                     this_const_rt = widenwrappedconditional(const_call_result.rt)
-                    const_result = const_edge = nothing
-                    if this_const_rt ⊑ₚ this_rt
+                    narrowed = narrow_mustalias(𝕃ₚ, this_const_rt, this_rt)
+                    if narrowed !== this_const_rt
+                        this_const_rt = narrowed
+                        this_const_conditional = ignorelimited(narrowed)
+                    end
+                    const_result = nothing
+                    # compare the values only: `narrow_mustalias` above has put the alias of
+                    # `this_rt` on `this_const_rt` where applicable
+                    if this_const_rt ⊑ₚ widenwrappedmustalias(this_rt)
                         # As long as the const-prop result we have is not *worse* than
                         # what we found out on types, we'd like to use it. Even if the
                         # end result is exactly equivalent, it is likely that the IR
@@ -206,9 +222,9 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
                         # e.g. in cases when there are cycles but cached result is still accurate
                         this_conditional = this_const_conditional
                         this_rt = this_const_rt
-                        (; effects, const_result, const_edge) = const_call_result
+                        (; effects, const_result) = const_call_result
                     elseif is_better_effects(const_call_result.effects, effects)
-                        (; effects, const_result, const_edge) = const_call_result
+                        (; effects, const_result) = const_call_result
                     else
                         add_remark!(interp, sv, "[constprop] Discarded because the result was wider than inference")
                     end
@@ -216,15 +232,13 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
                     # because consistent-cy does not apply to exceptions.
                     if const_call_result.exct ⋤ this_exct
                         this_exct = const_call_result.exct
-                        (; const_result, const_edge) = const_call_result
+                        (; const_result) = const_call_result
                     else
                         add_remark!(interp, sv, "[constprop] Discarded exception type because result was wider than inference")
                     end
-                    if const_edge !== nothing
-                        edge = const_edge
-                        update_valid_age!(sv, get_inference_world(interp), world_range(const_edge))
-                    end
                     if const_result !== nothing
+                        update_valid_age!(sv, get_inference_world(interp),
+                            proof_worlds(inference_proof(const_result)))
                         call_result = const_result
                     end
                 end
@@ -255,6 +269,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
                     end
                 end
                 edges[edge_idx] = edge
+                needs_mi_edges[edge_idx] = needs_mi_edge
                 call_results[edge_idx] = call_result
 
                 state.inferidx += 1
@@ -304,14 +319,14 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
             state.all_effects = Effects()
         end
 
-        # Also considering inferring the compilation signature for this method, so
+        # Also consider inferring the compilation signature for this method, so
         # it is available to the compiler in case it ends up needing it for the invoke.
         if (isa(sv, InferenceState) && infer_compilation_signature(interp) &&
             (!is_removable_if_unused(state.all_effects) || !call_result_unused(si)))
             inferidx = SafeBox{Int}(1)
             function infercalls2(interp, sv)
                 local napplicable = length(applicable)
-                local multiple_matches = multiple_methods(matches)
+                local multiple_matches = multiple_methods(state.matches)
                 while inferidx[] <= napplicable
                     (; match, call_results, edge_idx) = applicable[inferidx[]]
                     inferidx[] += 1
@@ -319,7 +334,8 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
                     local sig = match.spec_types
                     local mi = specialize_method(match; preexisting=true)
                     local call_result = call_results[edge_idx]
-                    if mi === nothing || !(call_result isa InferenceResult) || !const_prop_methodinstance_heuristic(interp, call_result, mi, arginfo, sv)
+                    if (mi === nothing || !(call_result isa LocalInferenceResult) ||
+                        !const_prop_methodinstance_heuristic(interp, call_result.result, mi, arginfo, sv))
                         csig = get_compileable_sig(method, sig, match.sparams)
                         if csig !== nothing && (!seenall || csig !== sig) # corresponds to whether the first look already looked at this, so repeating abstract_call_method is not useful
                             #println(sig, " changed to ", csig, " for ", method)
@@ -330,9 +346,9 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
                                 if edge !== nothing
                                     local sig = match.spec_types
                                     local mi = get_ci_mi(edge)
-                                    local vw = matches.valid_worlds
-                                    ccall(:jl_recache_method_by_type, Cvoid, (Any, Any, Any, UInt, UInt, UInt, UInt),
-                                            sig, mi, mi.specTypes, get_inference_world(interp),
+                                    local vw = valid_worlds
+                                    ccall(:jl_recache_method_by_type, Cvoid, (Any, Any, Any, Any, UInt, UInt, UInt, UInt),
+                                            sig, match.sparams, mi, mi.specTypes, get_inference_world(interp)::UInt,
                                             first(vw), last(vw), current_world)
                                 end
                                 return true
@@ -385,7 +401,7 @@ function find_union_split_method_matches(interp::AbstractInterpreter, argtypes::
         arg_n = split_argtypes[i]::Vector{Any}
         sig_n = argtypes_to_type(arg_n)
         sig_n === Bottom && continue
-        thismatches = findall(sig_n, method_table(interp); limit = max_methods)
+        thismatches = findall(sig_n, method_table(interp); limit = max_methods)::Union{MethodLookupResult,Nothing}
         if thismatches === nothing
             return FailedMethodMatch("For one of the union split cases, too many methods matched")
         end
@@ -395,7 +411,8 @@ function find_union_split_method_matches(interp::AbstractInterpreter, argtypes::
         thisinfo = MethodMatchInfo(thismatches, mt, sig_n, thisfullmatch)
         push!(infos, thisinfo)
         for idx = 1:length(thismatches)
-            push!(applicable, MethodMatchTarget(thismatches[idx], thisinfo.edges, thisinfo.call_results, idx))
+            push!(applicable, MethodMatchTarget(thismatches[idx], thisinfo.edges,
+                thisinfo.needs_mi_edges, thisinfo.call_results, idx))
             push!(applicable_argtypes, arg_n)
         end
     end
@@ -405,7 +422,7 @@ function find_union_split_method_matches(interp::AbstractInterpreter, argtypes::
 end
 
 function find_simple_method_matches(interp::AbstractInterpreter, @nospecialize(atype), max_methods::Int)
-    matches = findall(atype, method_table(interp); limit = max_methods)
+    matches = findall(atype, method_table(interp); limit = max_methods)::Union{MethodLookupResult,Nothing}
     if matches === nothing
         # this means too many methods matched
         # (assume this will always be true, so we don't compute / update valid age in this case)
@@ -414,7 +431,8 @@ function find_simple_method_matches(interp::AbstractInterpreter, @nospecialize(a
     fullmatch = any(match::MethodMatch->match.fully_covers, matches)
     mt = Core.methodtable
     info = MethodMatchInfo(matches, mt, atype, fullmatch)
-    applicable = MethodMatchTarget[MethodMatchTarget(matches[idx], info.edges, info.call_results, idx) for idx = 1:length(matches)]
+    applicable = MethodMatchTarget[MethodMatchTarget(matches[idx], info.edges,
+        info.needs_mi_edges, info.call_results, idx) for idx = 1:length(matches)]
     return MethodMatches(applicable, info, matches.valid_worlds)
 end
 
@@ -437,7 +455,7 @@ In such cases `maybecondinfo` should be either of:
 - `maybecondinfo::Tuple{Vector{Any},Vector{Any}}`: precomputed argument type refinement information
 - method call signature tuple type
 When we deal with multiple `MethodMatch`es, it's better to precompute `maybecondinfo` by
-`tmerge`ing argument signature type of each method call.
+`tmerge`ing argument signature types of each method call.
 """
 function from_interprocedural!(interp::AbstractInterpreter, @nospecialize(rt), sv::AbsIntState,
                                arginfo::ArgInfo, @nospecialize(maybecondinfo), vtypes::Union{VarTable,Nothing})
@@ -466,7 +484,7 @@ end
 function from_intermustalias(𝕃ᵢ::AbstractLattice, rt::InterMustAlias, arginfo::ArgInfo, vtypes::Union{VarTable,Nothing}, sv::AbsIntState)
     fargs = arginfo.fargs
     if fargs !== nothing && 1 ≤ rt.slot ≤ length(fargs)
-        arg = ssa_def_slot(fargs[rt.slot], sv)
+        arg = ssa_def_slot(fargs[rt.slot], vtypes, sv)
         if isa(arg, SlotNumber)
             @assert vtypes !== nothing
             argtyp = widenslotwrapper(arginfo.argtypes[rt.slot])
@@ -498,20 +516,26 @@ function from_interconditional(𝕃ᵢ::AbstractLattice, @nospecialize(rt), sv::
         # and intersect all equivalent arguments with it
         argtyp = argtypes[i]
         if alias === nothing
-            arg = ssa_def_slot(fargs[i], sv)
+            arg = ssa_def_slot(fargs[i], vtypes, sv)
             if isa(arg, SlotNumber) && widenslotwrapper(argtyp) isa Type
+                # refine the slot itself
                 old = argtyp
                 id = slot_id(arg)
-            elseif argtyp isa MustAlias
+                argalias = nothing
+            elseif argtyp isa MustAlias && slot == 0
+                # refine the field of slot `argtyp.slot` that this argument aliases:
+                # the field is a different object from that slot, so it can't be
+                # intersected with a refinement target on the slot itself
                 old = argtyp.fldtyp
                 id = argtyp.slot
+                argalias = argtyp
             else
                 continue # unlikely to refine
             end
         elseif argtyp isa MustAlias && issubalias(argtyp, alias)
-            arg = nothing
             old = alias.fldtyp
             id = alias.slot
+            argalias = argtyp
         else
             continue
         end
@@ -542,14 +566,10 @@ function from_interconditional(𝕃ᵢ::AbstractLattice, @nospecialize(rt), sv::
             end
             if (slot > 0 || condval !== false) && thentype ⋤ old
                 slot = id
-                if !(arg isa SlotNumber) && argtyp isa MustAlias
-                    alias = argtyp
-                end
+                alias = argalias
             elseif (slot > 0 || condval !== true) && elsetype ⋤ old
                 slot = id
-                if !(arg isa SlotNumber) && argtyp isa MustAlias
-                    alias = argtyp
-                end
+                alias = argalias
             else # reset: no new useful information for this slot
                 slot = 0
                 alias = nothing
@@ -571,20 +591,20 @@ end
 
 function conditional_argtype(𝕃ᵢ::AbstractLattice, @nospecialize(rt), @nospecialize(sig),
                              argtypes::Vector{Any}, i::Int)
-    if isa(rt, InterConditional) && rt.slot == i
-        return rt
-    else
-        argt = widenslotwrapper(argtypes[i])
-        if isvarargtype(argt)
-            @assert fieldcount(sig) == i
-            argt = unwrapva(argt)
-        end
-        thentype = elsetype = tmeet(𝕃ᵢ, argt, fieldtype(sig, i))
-        condval = maybe_extract_const_bool(rt)
-        condval === true && (elsetype = Bottom)
-        condval === false && (thentype = Bottom)
-        return InterConditional(i, thentype, elsetype)
+    argt = widenslotwrapper(argtypes[i])
+    if isvarargtype(argt)
+        @assert fieldcount(sig) == i
+        argt = unwrapva(argt)
     end
+    argt = tmeet(𝕃ᵢ, argt, fieldtype(sig, i))
+    if isa(rt, InterConditional) && rt.slot == i
+        return InterConditional(i, tmeet(𝕃ᵢ, rt.thentype, widenconst(argt)), tmeet(𝕃ᵢ, rt.elsetype, widenconst(argt)))
+    end
+    thentype = elsetype = argt
+    condval = maybe_extract_const_bool(rt)
+    condval === true && (elsetype = Bottom)
+    condval === false && (thentype = Bottom)
+    return InterConditional(i, thentype, elsetype)
 end
 
 function collect_slot_refinements(𝕃ᵢ::AbstractLattice, applicable::Vector{MethodMatchTarget},
@@ -665,7 +685,7 @@ function abstract_call_method(interp::AbstractInterpreter,
     # look through the parents list to see if there's a call to the same method
     # and from the same method.
     # Returns the topmost occurrence of that repeated edge.
-    edgecycle = edgelimited = false
+    edgecycle = edgelimited = edgerecursed = false
     topmost = nothing
 
     for sv′ in AbsIntStackUnwind(sv)
@@ -673,9 +693,9 @@ function abstract_call_method(interp::AbstractInterpreter,
         if method === infmi.def
             if infmi.specTypes::Type == sig::Type
                 # avoid widening when detecting self-recursion
-                # TODO: merge call cycle and return right away
                 topmost = nothing
                 edgecycle = true
+                edgerecursed = true
                 break
             end
             topmost === nothing || continue
@@ -725,8 +745,8 @@ function abstract_call_method(interp::AbstractInterpreter,
                 # if we don't (typically) actually care about this result,
                 # don't bother trying to examine some complex abstract signature
                 # since it's very unlikely that we'll try to inline this,
-                # or want make an invoke edge to its calling convention return type.
-                # (non-typically, this means that we lose the ability to detect a guaranteed StackOverflow in some cases)
+                # or want to make an invoke edge to its calling convention return type.
+                # (atypically, this means that we lose the ability to detect a guaranteed StackOverflow in some cases)
                 return Future(MethodCallResult(Any, Any, Effects(), nothing, true, true))
             end
             add_remark!(interp, sv, washardlimit ? RECURSION_MSG_HARDLIMIT : RECURSION_MSG)
@@ -782,7 +802,7 @@ function abstract_call_method(interp::AbstractInterpreter,
         #     sig = ?
     end
 
-    return typeinf_edge(interp, method, sig, sparams, sv, edgecycle, edgelimited)
+    return typeinf_edge(interp, method, sig, sparams, sv, edgecycle, edgelimited, edgerecursed)
 end
 
 function edge_matches_sv(interp::I, frame::AbsIntState,
@@ -854,18 +874,6 @@ function matches_sv(parent::AbsIntState, sv::AbsIntState)
             method_for_inference_limit_heuristics(sv) === method_for_inference_limit_heuristics(parent))
 end
 
-function is_edge_recursed(edge::CodeInstance, caller::AbsIntState)
-    return any(AbsIntStackUnwind(caller)) do sv::AbsIntState
-        return edge.def === frame_instance(sv)
-    end
-end
-
-function is_method_recursed(method::Method, caller::AbsIntState)
-    return any(AbsIntStackUnwind(caller)) do sv::AbsIntState
-        return method === frame_instance(sv).def
-    end
-end
-
 function is_constprop_edge_recursed(edge::MethodInstance, caller::AbsIntState)
     return any(AbsIntStackUnwind(caller)) do sv::AbsIntState
         return edge === frame_instance(sv) && is_constproped(sv)
@@ -878,7 +886,7 @@ function is_constprop_method_recursed(method::Method, caller::AbsIntState)
     end
 end
 
-# keeps result and context information of abstract_method_call, which will later be used for
+# keeps result and context information of abstract_call_method, which will later be used for
 # backedge computation, and concrete evaluation or constant-propagation
 struct MethodCallResult
     rt
@@ -888,10 +896,14 @@ struct MethodCallResult
     edgecycle::Bool
     edgelimited::Bool
     call_result::Union{Nothing,InferredCallResult}
+    needs_mi_edge::Bool # targetless body-derived facts require an invalidation target
     function MethodCallResult(@nospecialize(rt), @nospecialize(exct), effects::Effects,
                               edge::Union{Nothing,CodeInstance}, edgecycle::Bool, edgelimited::Bool,
-                              call_result::Union{Nothing,InferredCallResult} = nothing)
-        return new(rt, exct, effects, edge, edgecycle, edgelimited, call_result)
+                              call_result::Union{Nothing,InferredCallResult} = nothing;
+                              needs_mi_edge::Bool = false)
+        @assert !needs_mi_edge || (edge === nothing && call_result === nothing)
+        return new(rt, exct, effects, edge, edgecycle, edgelimited, call_result,
+            needs_mi_edge)
     end
 end
 
@@ -905,19 +917,16 @@ struct ConstCallResult
     exct::Any
     const_result::InferredCallResult
     effects::Effects
-    const_edge::Union{Nothing,CodeInstance}
     function ConstCallResult(
         @nospecialize(rt), @nospecialize(exct),
-        const_result::InferredCallResult, effects::Effects,
-        const_edge::Union{Nothing,CodeInstance})
-        return new(rt, exct, const_result, effects, const_edge)
+        const_result::InferredCallResult, effects::Effects)
+        return new(rt, exct, const_result, effects)
     end
     function ConstCallResult(
             result::ConstCallResult;
-            effects::Effects = result.effects,
-            const_edge::Union{Nothing,CodeInstance} = result.const_edge
+            effects::Effects = result.effects
         )
-        return new(result.rt, result.exct, result.const_result, effects, const_edge)
+        return new(result.rt, result.exct, result.const_result, effects)
     end
 end
 
@@ -968,17 +977,20 @@ function abstract_call_method_with_const_args(interp::AbstractInterpreter,
     # try constant prop'
     new_result = const_prop_call(interp, mi, result, arginfo, sv, concrete_eval_result)
     new_result === nothing && return nothing
-    if eligibility === :none
+    # running a call that never returns gains nothing, and if it also cannot throw,
+    # its code is unreachable and may be undefined behavior
+    if eligibility === :none && new_result.rt !== Bottom
         # const-prop' may have refined effects to be foldable when the original
         # call was not; in that case, prefer concrete eval over the const-prop' result
+        proof = inference_proof(new_result.const_result)
         new_eligibility = _concrete_eval_eligible(
-            interp, f, new_result.effects, new_result.const_edge, arginfo, sv)
+            interp, f, new_result.effects, proof, arginfo, sv)
         if new_eligibility === :concrete_eval
             new_concrete_eval_result = _concrete_eval_call(
-                interp, f, new_result.const_edge::CodeInstance, new_result.effects, arginfo, sv, invokecall)
+                interp, f, result.edge, new_result.effects, arginfo, sv, invokecall; proof)
             if new_concrete_eval_result !== nothing
                 if use_concrete_eval_result(interp, new_concrete_eval_result)
-                    return ConstCallResult(new_concrete_eval_result; const_edge = new_result.const_edge)
+                    return new_concrete_eval_result
                 elseif new_concrete_eval_result.rt !== Bottom
                     always_nothrow = true
                 end
@@ -1030,12 +1042,13 @@ function concrete_eval_eligible(
         interp::AbstractInterpreter, @nospecialize(f), result::MethodCallResult,
         arginfo::ArgInfo, sv::AbsIntState
     )
-    return _concrete_eval_eligible(interp, f, result.effects, result.edge, arginfo, sv)
+    proof = result.call_result === nothing ? result.edge : inference_proof(result.call_result)
+    return _concrete_eval_eligible(interp, f, result.effects, proof, arginfo, sv)
 end
 
 function _concrete_eval_eligible(
         interp::AbstractInterpreter, @nospecialize(f), effects::Effects,
-        edge::Union{Nothing,CodeInstance}, arginfo::ArgInfo, sv::AbsIntState
+        proof::Union{Nothing,InferenceProof}, arginfo::ArgInfo, sv::AbsIntState
     )
     if inbounds_option() === :off
         if !is_nothrow(effects)
@@ -1044,7 +1057,7 @@ function _concrete_eval_eligible(
             return :none
         end
     end
-    if edge !== nothing && is_foldable(effects, #=check_rtcall=#true)
+    if proof !== nothing && is_foldable(effects, #=check_rtcall=#true)
         if f !== nothing && is_all_const_arg(arginfo, #=start=#2)
             if (is_nonoverlayed(interp) || is_nonoverlayed(effects) ||
                 # Even if overlay methods are involved, when `:consistent_overlay` is
@@ -1106,13 +1119,15 @@ function concrete_eval_call(
         interp::AbstractInterpreter, @nospecialize(f), result::MethodCallResult,
         arginfo::ArgInfo, sv::AbsIntState, invokecall::Union{InvokeCall,Nothing} = nothing
     )
+    proof = result.call_result === nothing ? result.edge : inference_proof(result.call_result)
     return _concrete_eval_call(
-        interp, f, result.edge::CodeInstance, result.effects, arginfo, sv, invokecall)
+        interp, f, result.edge, result.effects, arginfo, sv, invokecall; proof)
 end
 
 function _concrete_eval_call(
-        interp::AbstractInterpreter, @nospecialize(f), edge::CodeInstance, effects::Effects,
-        arginfo::ArgInfo, ::AbsIntState, invokecall::Union{InvokeCall,Nothing} = nothing
+        interp::AbstractInterpreter, @nospecialize(f), edge::Union{Nothing,CodeInstance}, effects::Effects,
+        arginfo::ArgInfo, ::AbsIntState, invokecall::Union{InvokeCall,Nothing} = nothing;
+        proof::Union{Nothing,InferenceProof} = nothing
     )
     args = collect_const_args(arginfo, #=start=#2)
     if invokecall !== nothing
@@ -1125,12 +1140,19 @@ function _concrete_eval_call(
         Core._call_in_world_total(world, f, args...)
     catch
         # The evaluation threw. By :consistent-cy, we're guaranteed this would have happened at runtime.
-        # Howevever, at present, :consistency does not mandate the type of the exception
-        concrete_result = ConcreteResult(edge, effects)
-        return ConstCallResult(Bottom, Any, concrete_result, effects, #=const_edge=#nothing)
+        # However, at present, :consistency does not mandate the type of the exception
+        concrete_result = ConcreteResult(edge, effects; proof)
+        return ConstCallResult(Bottom, Any, concrete_result, effects)
     end
-    concrete_result = ConcreteResult(edge, EFFECTS_TOTAL, value)
-    return ConstCallResult(Const(value), Bottom, concrete_result, EFFECTS_TOTAL, #=const_edge=#nothing)
+    rt = Const(value)
+    # A non-mutation-free value obtained by concrete evaluation may refer to global
+    # memory (e.g. a const global `Ref`), so preserve the `:inaccessiblememonly` taint
+    # of the call: otherwise the caller may access the value's memory and still be
+    # refined to be `:inaccessiblememonly` (and thus `:consistent`)
+    concrete_effects = is_mutation_free_argtype(rt) ? EFFECTS_TOTAL :
+        Effects(EFFECTS_TOTAL; inaccessiblememonly=effects.inaccessiblememonly)
+    concrete_result = ConcreteResult(edge, concrete_effects, value; proof)
+    return ConstCallResult(rt, Bottom, concrete_result, concrete_effects)
 end
 
 # check if there is a cycle and duplicated inference of `mi`
@@ -1174,8 +1196,8 @@ function maybe_get_const_prop_profitable(interp::AbstractInterpreter,
         return nothing
     end
     mi = mi::MethodInstance
-    inf_result = result.call_result
-    inf_result = inf_result isa InferenceResult ? inf_result : nothing
+    call_result = result.call_result
+    inf_result = call_result isa LocalInferenceResult ? call_result.result : nothing
     if !force && !const_prop_methodinstance_heuristic(interp, inf_result, mi, arginfo, sv)
         add_remark!(interp, sv, "[constprop] Disabled by method instance heuristic")
         return nothing
@@ -1253,17 +1275,13 @@ function is_const_prop_profitable_conditional(cnd::Conditional, fargs::Vector{An
 end
 
 function find_constrained_arg(cnd::Conditional, fargs::Vector{Any}, sv::InferenceState)
-    slot = cnd.slot
     for i in 1:length(fargs)
-        arg = ssa_def_slot(fargs[i], sv)
-        if isa(arg, SlotNumber) && slot_id(arg) == slot
-            return i
-        end
+        holds_slot_value(fargs[i], cnd.slot, cnd.ssadef, sv) && return i
     end
     return nothing
 end
 
-# checks if all argtypes has additional information other than what `Type` can provide
+# checks if all argtypes have additional information other than what `Type` can provide
 function is_all_overridden(interp::AbstractInterpreter, (; fargs, argtypes)::ArgInfo, sv::AbsIntState)
     𝕃ᵢ = typeinf_lattice(interp)
     for i in 1:length(argtypes)
@@ -1314,10 +1332,10 @@ function const_prop_function_heuristic(interp::AbstractInterpreter, @nospecializ
         # it is almost useless to inline the op when all the same type,
         # but highly worthwhile to inline promote of a constant
         length(argtypes) > 2 || return false
-        t1 = widenconst(argtypes[2])
+        t1 = widenconst_split(argtypes[2])
         for i in 3:length(argtypes)
             at = argtypes[i]
-            ty = isvarargtype(at) ? unwraptv(at) : widenconst(at)
+            ty = isvarargtype(at) ? unwraptv(at) : widenconst_split(at)
             if ty !== t1
                 return true
             end
@@ -1375,12 +1393,15 @@ end
 function semi_concrete_eval_call(interp::AbstractInterpreter,
     mi::MethodInstance, result::MethodCallResult, arginfo::ArgInfo, sv::AbsIntState)
     call_result = result.call_result
-    call_result isa InferenceResult || return nothing
-    codeinst = call_result.ci
-    codeinst isa CodeInstance || return nothing
-    inferred = call_result.src
+    call_result isa LocalInferenceResult || return nothing
+    inf_result = call_result.result
+    edge = result.edge
+    edge isa CodeInstance || return nothing
+    proof = inference_proof(call_result)
+    inferred = inf_result.src
     src_inlining_policy(interp, mi, inferred, NoCallInfo(), IR_FLAG_NULL) || return nothing # hack to work-around test failures caused by #58183 until both it and #48913 are fixed
-    irsv = IRInterpretationState(interp, codeinst, mi, arginfo.argtypes, inferred)
+    irsv = IRInterpretationState(interp, edge, mi, arginfo.argtypes, inferred,
+                                 proof_worlds(proof))
     irsv === nothing && return nothing
     assign_parentchild!(irsv, sv)
     rt, (nothrow, noub) = ir_abstract_constant_propagation(interp, irsv)
@@ -1399,23 +1420,51 @@ function semi_concrete_eval_call(interp::AbstractInterpreter,
             effects = Effects(effects; noub=ALWAYS_TRUE)
         end
         exct = refine_exception_type(result.exct, effects)
-        # TODO: SemiConcreteResult fails to preserve the ci_as_edge value
-        semi_concrete_result = SemiConcreteResult(codeinst, ir, effects, spec_info(irsv))
-        const_edge = nothing # TODO use the edges from irsv?
-        return ConstCallResult(rt, exct, semi_concrete_result, effects, const_edge)
+        proof_edges = Any[]
+        add_inference_proof!(proof_edges, proof, edge)
+        for info in ir.stmts.info
+            add_edges!(proof_edges, info)
+        end
+        append!(proof_edges, irsv.edges)
+        semi_concrete_proof = LocalInferenceProof(irsv.valid_worlds,
+            Core.svec(proof_edges...))
+        semi_concrete_result = SemiConcreteResult(edge, ir, effects, spec_info(irsv);
+                                                  proof = semi_concrete_proof)
+        return ConstCallResult(rt, exct, semi_concrete_result, effects)
     end
     nothing
 end
 
-function const_prop_result(inf_result::InferenceResult)
-    @assert isdefined(inf_result, :ci_as_edge) "InferenceResult without ci_as_edge"
-    return ConstCallResult(inf_result.result, inf_result.exc_result, inf_result,
-                           inf_result.ipo_effects, inf_result.ci_as_edge)
+function const_prop_result(local_result::LocalInferenceResult)
+    inf_result = local_result.result
+    return ConstCallResult(inf_result.result, inf_result.exc_result, local_result,
+                           inf_result.ipo_effects)
 end
 
 # return cached result of constant analysis
-return_localcache_result(::AbstractInterpreter, inf_result::InferenceResult, ::AbsIntState) =
-    const_prop_result(inf_result)
+return_localcache_result(::AbstractInterpreter, local_result::LocalInferenceResult, ::AbsIntState) =
+    const_prop_result(local_result)
+
+function const_prop_inference_proof(frame::InferenceState, result::MethodCallResult,
+                                    concrete_eval_result::Union{Nothing,ConstCallResult})
+    proof_edges = Any[]
+    valid_worlds = frame.valid_worlds
+    # This proof is cached independently of the executable target chosen at a
+    # particular call site, so it must remain self-contained. Pairing/elision is
+    # only valid later, when the cached result is attached to a concrete CallInfo.
+    add_result_proof!(proof_edges, result.call_result)
+    if result.call_result !== nothing
+        valid_worlds = intersect(valid_worlds,
+            proof_worlds(inference_proof(result.call_result)))
+    end
+    if concrete_eval_result !== nothing
+        add_result_proof!(proof_edges, concrete_eval_result.const_result)
+        valid_worlds = intersect(valid_worlds,
+            proof_worlds(inference_proof(concrete_eval_result.const_result)))
+    end
+    append!(proof_edges, frame.edges)
+    return LocalInferenceProof(valid_worlds, Core.svec(proof_edges...))
+end
 
 function compute_forwarded_argtypes(interp::AbstractInterpreter, arginfo::ArgInfo, sv::AbsIntState)
     𝕃ᵢ = typeinf_lattice(interp)
@@ -1432,31 +1481,33 @@ function const_prop_call(interp::AbstractInterpreter,
     forwarded_argtypes = compute_forwarded_argtypes(interp, arginfo, sv)
     # use `cache_argtypes` that has been constructed for fresh regular inference if available
     call_result = result.call_result
-    if call_result isa InferenceResult
-        cache_argtypes = call_result.argtypes
+    if call_result isa LocalInferenceResult
+        cache_argtypes = call_result.result.argtypes
     else
         cache_argtypes = matching_cache_argtypes(𝕃ᵢ, mi)
     end
     argtypes = matching_cache_argtypes(𝕃ᵢ, mi, forwarded_argtypes, cache_argtypes)
     argtypes = get_nospecializeinfer_argtypes(argtypes, cache_argtypes, mi.def::Method)
-    inf_result = constprop_cache_lookup(𝕃ᵢ, mi, argtypes, get_inference_cache(interp))
+    inf_result = constprop_cache_lookup(𝕃ᵢ, mi, argtypes, get_inference_cache(interp),
+        get_inference_world(interp))
     if inf_result === missing
         # a previous const-prop attempt hit a cycle and produced a limited result;
         # don't re-attempt the same work that would lead to the same limited outcome
         add_remark!(interp, sv, "[constprop] Found cached but limited constant inference result")
         return nothing
-    elseif inf_result isa InferenceResult
+    elseif inf_result isa LocalInferenceResult
         # found the cache for this constant prop'
-        if inf_result.result === nothing
-            add_remark!(interp, sv, "[constprop] Found cached constant inference in a cycle")
-            return nothing
-        end
-        @assert inf_result.linfo === mi "MethodInstance for cached inference result does not match"
+        @assert inf_result.result.linfo === mi "MethodInstance for cached inference result does not match"
         return return_localcache_result(interp, inf_result, sv)
+    elseif inf_result isa InferenceResult
+        # Raw entries are internal sentinels for an unresolved constant-inference cycle.
+        @assert inf_result.result === nothing
+        add_remark!(interp, sv, "[constprop] Found cached constant inference in a cycle")
+        return nothing
     end
     overridden_by_const = falses(length(argtypes))
     for i = 1:length(argtypes)
-        if argtypes[i] !== argtype_by_index(cache_argtypes, i)
+        if unwrapva(argtypes[i]) !== argtype_by_index(cache_argtypes, i)
             overridden_by_const[i] = true
         end
     end
@@ -1481,6 +1532,7 @@ function const_prop_call(interp::AbstractInterpreter,
         @assert callstack[end] === frame && length(callstack) == frame.frameid
         pop!(callstack)
         # add to the cache to record that this will always fail
+        inf_result.cache_world = get_inference_world(interp)::UInt
         push!(get_inference_cache(interp), inf_result)
         return nothing
     end
@@ -1491,8 +1543,6 @@ function const_prop_call(interp::AbstractInterpreter,
         add_remark!(interp, sv, "[constprop] Constant inference produced a limited result")
         return nothing
     end
-    existing_edge = result.edge
-    inf_result.ci_as_edge = codeinst_as_edge(interp, frame, existing_edge)
     @assert frame.frameid != 0 && frame.cycleid == frame.frameid
     @assert frame.parentid == sv.frameid
     @assert inf_result.result !== nothing
@@ -1504,7 +1554,14 @@ function const_prop_call(interp::AbstractInterpreter,
         inf_result.result = concrete_eval_result.rt
         inf_result.ipo_effects = concrete_eval_result.effects
     end
-    return const_prop_result(inf_result)
+    # The caller may retain regular-inference return/exception facts while taking
+    # only an effect (or another component) from constant propagation. Make the
+    # const result's proof certify every input to that component-wise merge, not
+    # merely the const-prop frame itself.
+    proof = const_prop_inference_proof(frame, result, concrete_eval_result)
+    local_result = LocalInferenceResult(inf_result, proof, get_inference_world(interp))
+    push!(get_inference_cache(interp), local_result)
+    return const_prop_result(local_result)
 end
 
 struct ForwardableArgtypes
@@ -1513,12 +1570,8 @@ struct ForwardableArgtypes
 end
 
 function find_mustalias_target_arg(ma::MustAlias, fargs::Vector{Any}, sv::InferenceState)
-    slot = ma.slot
     for i in 1:length(fargs)
-        arg = ssa_def_slot(fargs[i], sv)
-        if isa(arg, SlotNumber) && slot_id(arg) == slot
-            return i
-        end
+        holds_slot_value(fargs[i], ma.slot, ma.ssadef, sv) && return i
     end
     return nothing
 end
@@ -1569,62 +1622,77 @@ function matching_cache_argtypes(𝕃::AbstractLattice, mi::MethodInstance,
     return pick_const_args!(𝕃, given_argtypes, cache_argtypes)
 end
 
-# This is only for use with `Conditional`.
-# In general, usage of this is wrong.
-function ssa_def_slot(@nospecialize(arg), sv::InferenceState)
+# Call `f(slot, def)` for each slot whose value `arg` may hold, where `def` is the definition
+# of `slot` that the value came from, `typemin(Int)` if that is not known, or `nothing` if
+# `arg` is the slot itself. Stops at the first result of `f` other than `nothing`, and returns it.
+function foreach_slot_source(f::F, @nospecialize(arg), sv::InferenceState) where {F}
+    isa(arg, Argument) && (arg = SlotNumber(arg.n))
+    isa(arg, SlotNumber) && return f(arg, nothing)
+    isa(arg, SSAValue) || return nothing
     code = sv.src.code
-    init = sv.currpc
-    while isa(arg, SSAValue)
-        init = arg.id
-        arg = code[init]
+    init = arg.id
+    while isa(code[init], SSAValue)
+        init = (code[init]::SSAValue).id
     end
-    if isa(arg, Argument)
-        arg = SlotNumber(arg.n)
+    src = code[init]
+    isa(src, Argument) && (src = SlotNumber(src.n))
+    if isa(src, SlotNumber) # %init = x
+        r = f(src, slot_ssadef_before(sv, src, init))
+        r === nothing || return r
     end
-    if arg isa SlotNumber
-        # found this kind of pattern:
-        # %init = SlotNumber(x)
-        # [...]
-        # goto if not isa(%init, T)
-        # now conservatively make sure there isn't potentially another conflicting assignment
-        # to the same slot between the def and usage
-        # we can assume the IR is sorted, since the front-end only creates SSA values in order
-        for i = init:(sv.currpc-1)
-            e = code[i]
-            if isexpr(e, :(=)) && e.args[1] === arg
-                return nothing
-            end
-        end
-    else
-        # there might still be the following kind of pattern (see #45499):
-        # %init = ...
-        # [...]
-        # SlotNumber(x) = %init
-        # [...]
-        # goto if not isa(%init, T)
-        # let's check if there is a slot assigned to the def SSA value but also there isn't
-        # any potentially conflicting assignment to the same slot
-        arg = nothing
-        def = SSAValue(init)
-        for i = (init+1):(sv.currpc-1)
-            e = code[i]
-            if isexpr(e, :(=))
-                lhs = e.args[1]
-                if isa(lhs, SlotNumber)
-                    lhs === arg && return nothing
-                    rhs = e.args[2]
-                    if rhs === def
-                        arg = lhs
-                    end
-                end
+    def = SSAValue(init)
+    for i in sv.ssavalue_uses[init] # x = %init
+        e = code[i]
+        if isexpr(e, :(=)) && e.args[2] === def
+            lhs = e.args[1]
+            if isa(lhs, SlotNumber)
+                r = f(lhs, i)
+                r === nothing || return r
             end
         end
     end
-    return arg
+    return nothing
+end
+
+# Whether `slot` still has the definition `def` at the current statement.
+function slot_has_def(slot::SlotNumber, def::Union{Int,Nothing}, vtypes::Union{VarTable,Nothing},
+                      sv::InferenceState)
+    def === nothing && return true
+    def == typemin(Int) && return false
+    if vtypes === nothing
+        return slot_ssadef_before(sv, slot, sv.currpc) == def
+    end
+    return vtypes[slot_id(slot)].ssadef == def
+end
+
+# Whether `arg` holds the value of slot `slot` from its current definition `ssadef`.
+holds_slot_value(@nospecialize(arg), slot::Int, ssadef::Int, sv::InferenceState) =
+    foreach_slot_source(arg, sv) do s::SlotNumber, def::Union{Int,Nothing}
+        slot_id(s) == slot && (def === nothing || def == ssadef) ? true : nothing
+    end === true
+holds_slot_value(@nospecialize(arg), ::Int, ::Int, ::IRInterpretationState) = false
+
+# A slot whose current value `arg` holds, to attach a `Conditional` or `MustAlias` to.
+ssa_def_slot(@nospecialize(arg), vtypes::Union{VarTable,Nothing}, sv::InferenceState) =
+    foreach_slot_source(arg, sv) do s::SlotNumber, def::Union{Int,Nothing}
+        slot_has_def(s, def, vtypes, sv) ? s : nothing
+    end
+
+# The reaching definition of `slot` just before statement `pc` (see `VarState`).
+function slot_ssadef_before(sv::InferenceState, slot::SlotNumber, pc::Int)
+    bb = block_for_inst(sv.cfg, pc)
+    entry = sv.bb_states[bb]
+    entry === nothing && return typemin(Int)
+    defs = sv.slot_defs[slot_id(slot)]
+    i = searchsortedlast(defs.data, pc - 1, defs.start, defs.stop, Forward)
+    if i ≥ defs.start && defs.data[i] ≥ first(sv.cfg.blocks[bb].stmts)
+        return defs.data[i]
+    end
+    return entry.vartable[slot_id(slot)].ssadef
 end
 
 # No slots in irinterp
-ssa_def_slot(@nospecialize(arg), ::IRInterpretationState) = nothing
+ssa_def_slot(@nospecialize(arg), ::Union{VarTable,Nothing}, ::IRInterpretationState) = nothing
 
 struct AbstractIterationResult
     cti::Vector{Any}
@@ -1721,10 +1789,15 @@ function precise_container_type(interp::AbstractInterpreter, @nospecialize(itft)
     elseif tti0 === Any
         return Future(AbstractIterationResult(Any[Vararg{Any}], nothing, Effects()))
     elseif tti0 <: Array || tti0 <: GenericMemory
-        if eltype(tti0) === Union{}
-            return Future(AbstractIterationResult(Any[], nothing))
-        end
-        return Future(AbstractIterationResult(Any[Vararg{eltype(tti0)}], nothing))
+        # Reading the elements has the effects of `memoryrefget`: the result depends on
+        # mutable memory, and an `#undef` element throws `UndefRefError`.
+        T = eltype(tti0)
+        maybe_atomic = !(tti0 <: Array || tti0 <: GenericMemory{:not_atomic})
+        nothrow = !element_undefable(T, maybe_atomic)
+        effects = Effects(EFFECTS_TOTAL; consistent=CONSISTENT_IF_INACCESSIBLEMEMONLY,
+            inaccessiblememonly=INACCESSIBLEMEM_OR_ARGMEMONLY, nothrow)
+        cti = T === Union{} ? Any[] : Any[Vararg{T}]
+        return Future(AbstractIterationResult(cti, nothing, effects))
     else
         return abstract_iteration(interp, itft, typ, vtypes, sv)
     end
@@ -1947,8 +2020,7 @@ end
 
 # do apply(af, fargs...), where af is a function value
 function abstract_apply(interp::AbstractInterpreter, argtypes::Vector{Any}, si::StmtInfo,
-                        vtypes::Union{VarTable,Nothing}, sv::AbsIntState,
-                        max_methods::Int=get_max_methods(interp, sv))
+                        vtypes::Union{VarTable,Nothing}, sv::AbsIntState)
     itft = Core.Box(argtype_by_index(argtypes, 2))
     aft = argtype_by_index(argtypes, 3)
     (itft.contents === Bottom || aft === Bottom) && return Future(CallMeta(Bottom, Any, EFFECTS_THROWS, NoCallInfo()))
@@ -2014,14 +2086,16 @@ function abstract_apply(interp::AbstractInterpreter, argtypes::Vector{Any}, si::
                     # We can't represent a repeating sequence of the same types,
                     # so tmerge everything together to get one type that represents
                     # everything.
-                    argt = cti[end]
-                    if isvarargtype(argt)
-                        argt = unwrapva(argt)
+                    if !isempty(cti)
+                        argt = cti[end]
+                        if isvarargtype(argt)
+                            argt = unwrapva(argt)
+                        end
+                        for k in 1:(length(cti)-1)
+                            argt = tmerge(argt, cti[k])
+                        end
+                        cti = Any[Vararg{argt}]
                     end
-                    for k in 1:(length(cti)-1)
-                        argt = tmerge(argt, cti[k])
-                    end
-                    cti = Any[Vararg{argt}]
                 end
                 state.all_effects = merge_effects(state.all_effects, ai_effects)
                 if info !== nothing
@@ -2075,7 +2149,7 @@ function abstract_apply(interp::AbstractInterpreter, argtypes::Vector{Any}, si::
                     break
                 end
             end
-            state.callfuture = abstract_call(interp, ArgInfo(nothing, ct), si, vtypes, sv, max_methods)::Future{CallMeta}
+            state.callfuture = abstract_call(interp, ArgInfo(nothing, ct), si, vtypes, sv)::Future{CallMeta}
             if !isready(state.callfuture)
                 state.nextstate = 0x3
                 return false
@@ -2193,12 +2267,10 @@ function abstract_call_builtin(interp::AbstractInterpreter, f::Builtin, (; fargs
                 return newcnd.val::Bool ? tx : ty
             else
                 # try to simulate this as a real conditional (`cnd ? x : y`), so that the penalty for using `ifelse` instead isn't too high
-                a = ssa_def_slot(fargs[3], sv)
-                b = ssa_def_slot(fargs[4], sv)
-                if isa(a, SlotNumber) && cnd.slot == slot_id(a)
+                if holds_slot_value(fargs[3], cnd.slot, cnd.ssadef, sv)
                     tx = (cnd.thentype ⊑ tx ? cnd.thentype : tx ⊓ widenconst(cnd.thentype))
                 end
-                if isa(b, SlotNumber) && cnd.slot == slot_id(b)
+                if holds_slot_value(fargs[4], cnd.slot, cnd.ssadef, sv)
                     ty = (cnd.elsetype ⊑ ty ? cnd.elsetype : ty ⊓ widenconst(cnd.elsetype))
                 end
                 return tx ⊔ ty
@@ -2212,7 +2284,7 @@ function abstract_call_builtin(interp::AbstractInterpreter, f::Builtin, (; fargs
         a3 = argtypes[3]
         if isa(a3, Const)
             if rt !== Bottom && !isalreadyconst(rt)
-                var = ssa_def_slot(fargs[2], sv)
+                var = ssa_def_slot(fargs[2], vtypes, sv)
                 if isa(var, SlotNumber)
                     vartyp = widenslotwrapper(argtypes[2])
                     fldidx = maybe_const_fldidx(vartyp, a3.val)
@@ -2229,7 +2301,7 @@ function abstract_call_builtin(interp::AbstractInterpreter, f::Builtin, (; fargs
         # perform very limited back-propagation of type information for `is` and `isa`
         if f === isa
             # try splitting value argument, based on types
-            a = ssa_def_slot(fargs[2], sv)
+            a = ssa_def_slot(fargs[2], vtypes, sv)
             a2 = argtypes[2]
             a3 = argtypes[3]
             if isa(a, SlotNumber)
@@ -2250,7 +2322,7 @@ function abstract_call_builtin(interp::AbstractInterpreter, f::Builtin, (; fargs
             end
             # try splitting type argument, based on value
             if isdispatchelem(widenconst(a2)) && a3 isa Union && !has_free_typevars(a3) && !isa(rt, Const)
-                b = ssa_def_slot(fargs[3], sv)
+                b = ssa_def_slot(fargs[3], vtypes, sv)
                 if isa(b, SlotNumber)
                     # !(x isa T) implies !(Type{a2} <: T)
                     # TODO: complete splitting, based on which portions of the Union a3 for which isa_tfunc returns Const(true) or Const(false) instead of Bool
@@ -2261,8 +2333,8 @@ function abstract_call_builtin(interp::AbstractInterpreter, f::Builtin, (; fargs
                 end
             end
         elseif f === (===)
-            a = ssa_def_slot(fargs[2], sv)
-            b = ssa_def_slot(fargs[3], sv)
+            a = ssa_def_slot(fargs[2], vtypes, sv)
+            b = ssa_def_slot(fargs[3], vtypes, sv)
             aty = argtypes[2]
             bty = argtypes[3]
             # if doing a comparison to a singleton, consider returning a `Conditional` instead
@@ -2332,7 +2404,7 @@ function abstract_call_builtin(interp::AbstractInterpreter, f::Builtin, (; fargs
                 return Conditional(aty.slot, vtyp.ssadef, thentype, elsetype)
             end
         elseif f === isdefined
-            a = ssa_def_slot(fargs[2], sv)
+            a = ssa_def_slot(fargs[2], vtypes, sv)
             if isa(a, SlotNumber)
                 argtype2 = argtypes[2]
                 if isa(argtype2, Union)
@@ -2388,6 +2460,7 @@ function form_partially_defined_struct(𝕃ᵢ::AbstractLattice, @nospecialize(o
     fldidx === nothing && return nothing
     if isa(obj, PartialStruct)
         _getundefs(obj)[fldidx] === false && return nothing
+        obj.fields[fldidx] === Union{} && return nothing # `Union{}` field never transitions to be defined
         newundefs = copy(_getundefs(obj))
         newundefs[fldidx] = false
         return PartialStruct(𝕃ᵢ, obj.typ, newundefs, copy(obj.fields))
@@ -2430,6 +2503,9 @@ function abstract_call_unionall(interp::AbstractInterpreter, argtypes::Vector{An
     canconst = true
     if isa(a3, Const)
         body = a3.val
+    elseif isconstType(a3)
+        # the body value is pinned exactly (`===`)
+        body = type_parameter(a3)
     elseif isType(a3)
         body = type_parameter(a3)
         canconst = false
@@ -2461,23 +2537,30 @@ function get_ci_abi(ci::CodeInstance)
     (def::MethodInstance).specTypes
 end
 
+# whether `invoke(f, ci, args...)` passes its argument type check for any arguments of `argtype`
+function invoke_ci_argtypes_valid(@nospecialize(argtype), ci::CodeInstance)
+    argtype <: get_ci_abi(ci) || return false
+    isa(ci.def, ABIOverride) && return true
+    defdef = get_ci_mi(ci).def
+    return !isa(defdef, Method) || argtype <: defdef.sig
+end
+
 function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::StmtInfo, vtypes::Union{VarTable,Nothing}, sv::AbsIntState)
     argtypes = arginfo.argtypes
     ft′ = argtype_by_index(argtypes, 2)
     ft = widenconst(ft′)
     ft === Bottom && return Future(CallMeta(Bottom, Any, EFFECTS_THROWS, NoCallInfo()))
     types = argtype_by_index(argtypes, 3)
-    our_world = get_inference_world(interp)
+    our_world = get_inference_world(interp)::UInt
     if types isa Const && types.val isa Union{Method, CodeInstance}
         method_or_ci = types.val
         if isa(method_or_ci, CodeInstance)
             argtype = argtypes_to_type(pushfirst!(argtype_tail(argtypes, 4), ft))
             specsig = get_ci_abi(method_or_ci)
-            defdef = get_ci_mi(method_or_ci).def
             exct_ci = method_or_ci.exctype
             if !hasintersect(argtype, specsig)
                 return Future(CallMeta(Bottom, TypeError, EFFECTS_THROWS, NoCallInfo()))
-            elseif !(argtype <: specsig) || ((!isa(method_or_ci.def, ABIOverride) && isa(defdef, Method)) && !(argtype <: defdef.sig))
+            elseif !invoke_ci_argtypes_valid(argtype, method_or_ci)
                 exct_ci = Union{exct_ci, TypeError}
             end
             callee_valid_range = WorldRange(method_or_ci.min_world, method_or_ci.max_world)
@@ -2489,8 +2572,10 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
                 end
                 return Future(CallMeta(Bottom, ErrorException, EFFECTS_THROWS, NoCallInfo()))
             end
+            # a foreign CodeInstance throws if its owner has not added code for it to the JIT
+            # (a native one falls back to `jl_invoke` of its MethodInstance)
             # TODO: When we add curing, we may want to assume this is nothrow
-            if (method_or_ci.owner === Nothing && method_or_ci.def.def isa Method)
+            if method_or_ci.owner !== nothing
                 exct_ci = Union{exct_ci, ErrorException}
             end
             update_valid_age!(sv, our_world, callee_valid_range)
@@ -2532,7 +2617,9 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
     ti = tienv[1]
     env = tienv[2]::SimpleVector
     mresult = abstract_call_method(interp, method, ti, env, false, si, sv)::Future
-    match = MethodMatch(ti, env, method, argtype <: method.sig)
+    # `invoke` checks the arguments against the requested signature (`lookupsig`),
+    # which may be narrower than `method.sig`.
+    match = MethodMatch(ti, env, method, argtype <: lookupsig)
     ft′_box = Core.Box(ft′)
     lookupsig_box = Core.Box(lookupsig)
     invokecall = InvokeCall(types)
@@ -2555,23 +2642,22 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
         const_call_result = abstract_call_method_with_const_args(interp,
             result, f, arginfo′, si, match, sv, invokecall)
         if const_call_result !== nothing
-            const_result = const_edge = nothing
+            const_result = nothing
             if const_call_result.rt ⊑ rt
-                (; rt, effects, const_result, const_edge) = const_call_result
+                (; rt, effects, const_result) = const_call_result
             end
             if const_call_result.exct ⋤ exct
-                (; exct, const_result, const_edge) = const_call_result
-            end
-            if const_edge !== nothing
-                edge = const_edge
-                update_valid_age!(sv, get_inference_world(interp), world_range(const_edge))
+                (; exct, const_result) = const_call_result
             end
             if const_result !== nothing
+                update_valid_age!(sv, get_inference_world(interp),
+                    proof_worlds(inference_proof(const_result)))
                 call_result = const_result
             end
         end
         rt = from_interprocedural!(interp, rt, sv, arginfo′, sig, vtypes)
-        info = InvokeCallInfo(edge, match, call_result, lookupsig_box.contents)
+        info = InvokeCallInfo(edge, match, call_result, lookupsig_box.contents,
+            result.needs_mi_edge)
         if !match.fully_covers
             effects = Effects(effects; nothrow=false)
             exct = exct ⊔ TypeError
@@ -2689,21 +2775,19 @@ binding_world_hints(world::UInt, sv::AbsIntState) = WorldWithRange(world, sv.val
         end
         gr = GlobalRef(M, s)
         world = get_inference_world(interp)
-        (valid_worlds, rt) = scan_leaf_partitions(interp, gr, binding_world_hints(world, sv)) do interp::AbstractInterpreter, ::Core.Binding, partition::Core.BindingPartition
-            local rt
-            kind = binding_kind(partition)
-            if is_some_guard(kind) || kind == PARTITION_KIND_DECLARED
-                # We do not currently assume an invalidation for guard -> defined transitions
-                # rt = Const(nothing)
-                rt = Type
-            elseif is_some_const_binding(kind)
-                rt = Const(Any)
-            else
-                rt = Const(partition_restriction(partition))
-            end
-            rt
-        end
+        valid_worlds, leaf = binding_access_range(gr, binding_world_hints(world, sv), false)
         update_valid_age!(sv, world, valid_worlds)
+        partition = leaf.partition
+        kind = binding_kind(partition)
+        if is_some_guard(kind) || kind == PARTITION_KIND_DECLARED
+            # We do not currently assume an invalidation for guard -> defined transitions
+            # rt = Const(nothing)
+            rt = Type
+        elseif is_some_const_binding(kind)
+            rt = Const(Any)
+        else
+            rt = Const(partition_restriction(partition))
+        end
         return CallMeta(rt, Union{}, EFFECTS_TOTAL, GlobalAccessInfo(convert(Core.Binding, gr)))
     elseif !hasintersect(widenconst(M), Module) || !hasintersect(widenconst(s), Symbol)
         return CallMeta(Union{}, TypeError, EFFECTS_THROWS, NoCallInfo())
@@ -2739,12 +2823,10 @@ function abstract_eval_setglobal!(interp::AbstractInterpreter, sv::AbsIntState, 
         end
         return CallMeta(Union{}, Union{TypeError, ErrorException}, EFFECTS_THROWS, NoCallInfo())
     end
-    ⊑ = partialorder(typeinf_lattice(interp))
     if !(hasintersect(widenconst(M), Module) && hasintersect(widenconst(s), Symbol))
         return CallMeta(Union{}, TypeError, EFFECTS_THROWS, NoCallInfo())
-    elseif M ⊑ Module && s ⊑ Symbol
-        return CallMeta(v, ErrorException, setglobal!_effects, NoCallInfo())
     end
+    # even a known `Module` and `Symbol` may name a typed global that rejects `v`
     return CallMeta(v, Union{TypeError, ErrorException}, setglobal!_effects, NoCallInfo())
 end
 
@@ -2772,28 +2854,60 @@ function abstract_eval_setglobal!(interp::AbstractInterpreter, sv::AbsIntState, 
     end
 end
 
-function abstract_eval_swapglobal!(interp::AbstractInterpreter, sv::AbsIntState, saw_latestworld::Bool,
-                                   @nospecialize(M), @nospecialize(s), @nospecialize(v))
-    scm = abstract_eval_setglobal!(interp, sv, saw_latestworld, M, s, v)
-    scm.rt === Bottom && return scm
-    gcm = abstract_eval_getglobal(interp, sv, saw_latestworld, M, s)
-    return CallMeta(gcm.rt, Union{scm.exct,gcm.exct}, merge_effects(scm.effects, gcm.effects), scm.info)
-end
-
-function abstract_eval_swapglobal!(interp::AbstractInterpreter, sv::AbsIntState, saw_latestworld::Bool,
-                                   @nospecialize(M), @nospecialize(s), @nospecialize(v), @nospecialize(order))
-    scm = abstract_eval_setglobal!(interp, sv, saw_latestworld, M, s, v, order)
-    scm.rt === Bottom && return scm
-    gcm = abstract_eval_getglobal(interp, sv, saw_latestworld, M, s, order)
-    return CallMeta(gcm.rt, Union{scm.exct,gcm.exct}, merge_effects(scm.effects, gcm.effects), scm.info)
+# Shared model for the read-modify-write global builtins (`swapglobal!`, `replaceglobal!`).
+# The runtime resolves a single binding for the whole operation: `jl_get_binding_wr` (a
+# `write=true` walk, which never follows imports -- a store through an import throws) picks
+# the slot that is both read and written, so the read is modeled from that same own
+# partition rather than from the leaf a `getglobal` would resolve. The read is observable
+# without a successful store (`replaceglobal!` returns the old value when the comparison
+# fails), so its exception type and effects are always merged in; conversely, when the store
+# can never succeed the old value is never returned, so the result type is `Bottom`.
+# Returns the operation's `CallMeta` -- whose `rt` is the type of the value read -- paired
+# with the binding's declared type, or `nothing` if the partition does not declare one.
+function abstract_eval_rmwglobal!(interp::AbstractInterpreter, sv::AbsIntState, saw_latestworld::Bool,
+                                  @nospecialize(M), @nospecialize(s), @nospecialize(v))
+    if isa(M, Const) && isa(s, Const)
+        M, s = M.val, s.val
+        if M isa Module && s isa Symbol
+            gr = GlobalRef(M, s)
+            info = GlobalAccessInfo(convert(Core.Binding, gr))
+            if saw_latestworld
+                return Pair{CallMeta,Any}(CallMeta(Any, Any,
+                    merge_effects(generic_getglobal_effects, setglobal!_effects), info), nothing)
+            end
+            world = get_inference_world(interp)
+            valid_worlds, leaf = binding_access_range(gr, binding_world_hints(world, sv), true)
+            update_valid_age!(sv, world, valid_worlds)
+            partition = leaf.partition
+            rte = abstract_eval_partition_load(interp, leaf)
+            (srt, sexct) = global_assignment_binding_rt_exct(interp, partition, v)
+            exct = Union{rte.exct, sexct}
+            effects = merge_effects(rte.effects, Effects(setglobal!_effects, nothrow=exct===Bottom))
+            T = binding_kind(partition) == PARTITION_KIND_GLOBAL ? partition_restriction(partition) : nothing
+            return Pair{CallMeta,Any}(CallMeta(srt === Bottom ? Bottom : rte.rt, exct, effects, info), T)
+        end
+        return Pair{CallMeta,Any}(CallMeta(Union{}, TypeError, EFFECTS_THROWS, NoCallInfo()), nothing)
+    end
+    if !(hasintersect(widenconst(M), Module) && hasintersect(widenconst(s), Symbol))
+        return Pair{CallMeta,Any}(CallMeta(Union{}, TypeError, EFFECTS_THROWS, NoCallInfo()), nothing)
+    end
+    # even a known `Module` and `Symbol` may name a typed global that rejects `v`
+    exct = Union{UndefVarError, TypeError, ErrorException}
+    return Pair{CallMeta,Any}(CallMeta(Any, exct,
+        merge_effects(generic_getglobal_effects, setglobal!_effects), NoCallInfo()), nothing)
 end
 
 function abstract_eval_swapglobal!(interp::AbstractInterpreter, sv::AbsIntState, saw_latestworld::Bool, argtypes::Vector{Any})
     if !isvarargtype(argtypes[end])
-        if length(argtypes) == 4
-            return abstract_eval_swapglobal!(interp, sv, saw_latestworld, argtypes[2], argtypes[3], argtypes[4])
-        elseif length(argtypes) == 5
-            return abstract_eval_swapglobal!(interp, sv, saw_latestworld, argtypes[2], argtypes[3], argtypes[4], argtypes[5])
+        if length(argtypes) in (4, 5)
+            cm = abstract_eval_rmwglobal!(interp, sv, saw_latestworld, argtypes[2], argtypes[3], argtypes[4])
+            sg = cm.first
+            if length(argtypes) == 5
+                # a swap both loads and stores, so the order is validated once, as the runtime
+                # does with `jl_get_atomic_order_checked(order, #=loading=#1, #=storing=#1)`
+                sg = merge_exct(sg, global_order_exct(argtypes[5], #=loading=#true, #=storing=#true))
+            end
+            return sg
         else
             return CallMeta(Union{}, ArgumentError, EFFECTS_THROWS, NoCallInfo())
         end
@@ -2830,31 +2944,10 @@ end
 function abstract_eval_replaceglobal!(interp::AbstractInterpreter, sv::AbsIntState, saw_latestworld::Bool, argtypes::Vector{Any})
     if !isvarargtype(argtypes[end])
         if length(argtypes) in (5, 6, 7)
-            (M, s, v) = argtypes[2], argtypes[3], argtypes[5]
-            T = nothing
-            if isa(M, Const) && isa(s, Const)
-                M, s = M.val, s.val
-                M isa Module || return CallMeta(Union{}, TypeError, EFFECTS_THROWS, NoCallInfo())
-                s isa Symbol || return CallMeta(Union{}, TypeError, EFFECTS_THROWS, NoCallInfo())
-                gr = GlobalRef(M, s)
-                v′ = RefValue{Any}(v)
-                world = get_inference_world(interp)
-                (valid_worlds, (rte, T)) = scan_leaf_partitions(interp, gr, binding_world_hints(world, sv)) do interp::AbstractInterpreter, binding::Core.Binding, partition::Core.BindingPartition
-                    partition_T = nothing
-                    partition_rte = abstract_eval_partition_load(interp, binding, partition)
-                    if binding_kind(partition) == PARTITION_KIND_GLOBAL
-                        partition_T = partition_restriction(partition)
-                    end
-                    partition_exct = Union{partition_rte.exct, global_assignment_binding_rt_exct(interp, partition, v′[])[2]}
-                    partition_rte = RTEffects(partition_rte.rt, partition_exct, partition_rte.effects)
-                    Pair{RTEffects, Any}(partition_rte, partition_T)
-                end
-                update_valid_age!(sv, world, valid_worlds)
-                effects = merge_effects(rte.effects, Effects(setglobal!_effects, nothrow=rte.exct===Bottom))
-                sg = CallMeta(Any, rte.exct, effects, GlobalAccessInfo(convert(Core.Binding, gr)))
-            else
-                sg = abstract_eval_setglobal!(interp, sv, saw_latestworld, M, s, v)
-            end
+            # only the `desired` value (`argtypes[5]`) is type-checked against the binding;
+            # `expected` is merely compared
+            cm = abstract_eval_rmwglobal!(interp, sv, saw_latestworld, argtypes[2], argtypes[3], argtypes[5])
+            sg = cm.first
             if length(argtypes) >= 6
                 goe = global_order_exct(argtypes[6], #=loading=#true, #=storing=#true)
                 sg = merge_exct(sg, goe)
@@ -2863,6 +2956,8 @@ function abstract_eval_replaceglobal!(interp::AbstractInterpreter, sv::AbsIntSta
                 goe = global_order_exct(argtypes[7], #=loading=#true, #=storing=#false)
                 sg = merge_exct(sg, goe)
             end
+            sg.rt === Bottom && return sg
+            T = cm.second
             rt = T === nothing ?
                 ccall(:jl_apply_cmpswap_type, Any, (Any,), S) where S :
                 ccall(:jl_apply_cmpswap_type, Any, (Any,), T)
@@ -2886,27 +2981,47 @@ function argtypes_are_actually_getglobal(argtypes::Vector{Any})
     return isa(M.val, Module) && isa(s.val, Symbol)
 end
 
+# The optimizer turns splatted tuples into `Core.svec` calls, and the type of an svec does not
+# record its elements. Look through those calls so that splatting them stays precise.
+function svec_apply_argtypes(𝕃::AbstractLattice, fargs::Vector{Any}, argtypes::Vector{Any}, ir::IRCode)
+    newargtypes = argtypes
+    for i in 4:min(length(fargs), length(argtypes))
+        a = fargs[i]
+        isa(a, SSAValue) || continue
+        isa(argtypes[i], Const) && continue
+        stmt = ir[a][:stmt]
+        is_known_call(stmt, Core.svec, ir) || continue
+        if newargtypes === argtypes
+            newargtypes = copy(argtypes)
+        end
+        newargtypes[i] = tuple_tfunc(𝕃, Any[argextype(x, ir) for x in stmt.args[2:end]])
+    end
+    return newargtypes
+end
+
 # call where the function is known exactly
 function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
         arginfo::ArgInfo, si::StmtInfo, vtypes::Union{VarTable,Nothing},
         sv::AbsIntState, max_methods::Int = get_max_methods(interp, f, sv))
-    (; fargs, argtypes) = arginfo
-    argtypes::Vector{Any} = arginfo.argtypes  # declare type because the closure below captures `argtypes`
-    fargs = arginfo.fargs
+    (; fargs, argtypes) = arginfo # don't reassign `argtypes`: closures below capture it
     la = length(argtypes)
     𝕃ᵢ = typeinf_lattice(interp)
     if isa(f, Builtin)
         if f === _apply_iterate
-            return abstract_apply(interp, argtypes, si, vtypes, sv, max_methods)
+            if sv isa IRInterpretationState && fargs !== nothing
+                return abstract_apply(interp, svec_apply_argtypes(𝕃ᵢ, fargs, argtypes, sv.ir), si, vtypes, sv)
+            end
+            return abstract_apply(interp, argtypes, si, vtypes, sv)
         elseif f === invoke
             return abstract_invoke(interp, arginfo, si, vtypes, sv)
         elseif f === modifyfield! || f === Core.modifyglobal! ||
+               f === Core.modifyglobal_partition ||
                f === Core.memoryrefmodify! || f === atomic_pointermodify
             return abstract_modifyop!(interp, f, argtypes, si, vtypes, sv)
         elseif f === Core.finalizer
             return abstract_finalizer(interp, argtypes, vtypes, sv)
         elseif f === applicable
-            return abstract_applicable(interp, argtypes, sv, max_methods)
+            return abstract_applicable(interp, argtypes, sv)
         elseif f === throw
             return abstract_throw(interp, argtypes, sv)
         elseif f === Core.throw_methoderror
@@ -2931,6 +3046,8 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
             return Future(abstract_eval_isdefinedglobal(interp, sv, si.saw_latestworld, argtypes))
         elseif f === Core.get_binding_type
             return Future(abstract_eval_get_binding_type(interp, sv, argtypes))
+        elseif f === Core._task
+            return abstract_eval_task_builtin(interp, arginfo, si, vtypes, sv)
         end
         rt = abstract_call_builtin(interp, f, arginfo, vtypes, sv)
         ft = popfirst!(argtypes)
@@ -2946,7 +3063,7 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
             if f === typeassert
                 # perform very limited back-propagation of invariants after this type assertion
                 if rt !== Bottom && isa(fargs, Vector{Any})
-                    farg2 = ssa_def_slot(fargs[2], sv)
+                    farg2 = ssa_def_slot(fargs[2], vtypes, sv)
                     if farg2 isa SlotNumber
                         refinements = SlotRefinement(farg2, rt)
                     end
@@ -2955,7 +3072,7 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
                 # from there on we know that the struct field will never be undefined,
                 # so we try to encode that information with a `PartialStruct`
                 if rt !== Bottom && isa(fargs, Vector{Any})
-                    farg2 = ssa_def_slot(fargs[2], sv)
+                    farg2 = ssa_def_slot(fargs[2], vtypes, sv)
                     if farg2 isa SlotNumber
                         refined = form_partially_defined_struct(𝕃ᵢ, argtypes[2], argtypes[3])
                         if refined !== nothing
@@ -2998,9 +3115,8 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
             end
         end
     elseif la == 3 && f === Core.:(>:)
-        # mark issupertype as a exact alias for issubtype
+        # mark issupertype as an exact alias for issubtype
         # swap T1 and T2 arguments and call <:
-        atype = argtypes_to_type(argtypes)
         let call = abstract_call_gf_by_type(interp, f, ArgInfo(fargs, Any[Const(f), Any, Any]), si, Tuple{typeof(f), Any, Any}, vtypes, sv, max_methods)::Future
             if fargs !== nothing && length(fargs) == 3
                 fargs_reverse = Any[<:, fargs[3], fargs[2]]
@@ -3022,38 +3138,35 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
     if f === TypeVar && !isvarargtype(argtypes[end])
         # Manually look through the definition of TypeVar to
         # make sure to be able to get `PartialTypeVar`s out.
-        2 ≤ la ≤ 4 || return Future{CallMeta}(call, sv, interp) do call, sv, interp
+        2 ≤ la ≤ 4 || return Future{CallMeta}(call, interp, sv) do _, _, _
             return CallMeta(Bottom, Any, EFFECTS_THROWS, NoCallInfo())
         end
-        # make sure generic code is prepared for inlining if needed later
-        let T = Any[Type{TypeVar}, Any, Any, Any]
-            resize!(T, la)
-            atype = Tuple{T...}
-            T[1] = Const(TypeVar)
-            return Future{CallMeta}(call, interp, sv) do call, interp, sv
-                n = argtypes[2]
-                ub_var = Const(Any)
-                lb_var = Const(Union{})
-                if la == 4
-                    ub_var = argtypes[4]
-                    lb_var = argtypes[3]
-                elseif la == 3
-                    ub_var = argtypes[3]
-                end
-                pT = typevar_tfunc(𝕃ᵢ, n, lb_var, ub_var)
-                typevar_argtypes = Any[n, lb_var, ub_var]
-                effects = builtin_effects(𝕃ᵢ, Core._typevar, typevar_argtypes, pT)
-                if effects.nothrow
-                    exct = Union{}
-                else
-                    exct = builtin_exct(𝕃ᵢ, Core._typevar, typevar_argtypes, pT)
-                end
-                return CallMeta(pT, exct, effects, call.info)
+        return Future{CallMeta}(call, interp, sv) do call, interp, sv
+            local effects, exct
+            n = argtypes[2]
+            ub_var = Const(Any)
+            lb_var = Const(Union{})
+            if la == 4
+                ub_var = argtypes[4]
+                lb_var = argtypes[3]
+            elseif la == 3
+                ub_var = argtypes[3]
             end
+            pT = typevar_tfunc(𝕃ᵢ, n, lb_var, ub_var)
+            typevar_argtypes = Any[n, lb_var, ub_var]
+            effects = builtin_effects(𝕃ᵢ, Core._typevar, typevar_argtypes, pT)
+            if effects.nothrow
+                exct = Union{}
+            else
+                exct = builtin_exct(𝕃ᵢ, Core._typevar, typevar_argtypes, pT)
+            end
+            return CallMeta(pT, exct, effects, call.info)
         end
     elseif la == 2 && f === Core.typename
         return Future{CallMeta}(call, interp, sv) do call, interp, sv
-            return CallMeta(typename_static(argtypes[2]), Bottom, EFFECTS_TOTAL, MethodResultPure())
+            # wrap `call.info` so that a call that does not fold to a constant can still be
+            # inlined, rather than left as a dynamic dispatch
+            return CallMeta(typename_static(argtypes[2]), Bottom, EFFECTS_TOTAL, MethodResultPure(call.info))
         end
     elseif f === Core._hasmethod
         return Future{CallMeta}(call, interp, sv) do call, interp, sv
@@ -3092,18 +3205,16 @@ function abstract_call_opaque_closure(interp::AbstractInterpreter, closure::Part
             const_call_result = abstract_call_method_with_const_args(interp, result,
                 #=f=#nothing, arginfo, si, match, sv)
             if const_call_result !== nothing
-                const_result = const_edge = nothing
+                const_result = nothing
                 if const_call_result.rt ⊑ rt
-                    (; rt, effects, const_result, const_edge) = const_call_result
+                    (; rt, effects, const_result) = const_call_result
                 end
                 if const_call_result.exct ⋤ exct
-                    (; exct, const_result, const_edge) = const_call_result
-                end
-                if const_edge !== nothing
-                    edge = const_edge
-                    update_valid_age!(sv, get_inference_world(interp), world_range(const_edge))
+                    (; exct, const_result) = const_call_result
                 end
                 if const_result !== nothing
+                    update_valid_age!(sv, get_inference_world(interp),
+                        proof_worlds(inference_proof(const_result)))
                     call_result = const_result
                 end
             end
@@ -3112,13 +3223,13 @@ function abstract_call_opaque_closure(interp::AbstractInterpreter, closure::Part
             ftt = closure.typ
             rty = (unwrap_unionall(ftt)::DataType).parameters[2]
             rty = rewrap_unionall(rty isa TypeVar ? rty.ub : rty, ftt)
-            if !(rt ⊑ rty && sig ⊑ ocsig_box.contents)
+            if !(rt ⊑ rty && match.spec_types ⊑ ocsig_box.contents)
                 effects = Effects(effects; nothrow=false)
                 exct = exct ⊔ TypeError
             end
         end
         rt = from_interprocedural!(interp, rt, sv, arginfo, match.spec_types, vtypes)
-        info = OpaqueClosureCallInfo(edge, match, call_result)
+        info = OpaqueClosureCallInfo(edge, match, call_result, result.needs_mi_edge)
         return CallMeta(rt, exct, effects, info)
     end
 end
@@ -3141,7 +3252,7 @@ function abstract_call_unknown(interp::AbstractInterpreter, @nospecialize(ft),
         return abstract_call_opaque_closure(interp,
             ft, ArgInfo(arginfo.fargs, newargtypes), si, vtypes, sv, #=check=#true)
     end
-    wft = widenconst(ft)
+    wft = widenconst_split(ft)
     if hasintersect(wft, Builtin)
         add_remark!(interp, sv, "Could not identify method table for call")
         return Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
@@ -3150,6 +3261,10 @@ function abstract_call_unknown(interp::AbstractInterpreter, @nospecialize(ft),
         if isa(uft, DataType)
             return Future(CallMeta(rewrap_unionall(uft.parameters[2], wft), Any, Effects(), NoCallInfo()))
         end
+        return Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
+    elseif wft !== Union{} && wft <: Core.LazyLibraryCallback && !isconcretetype(wft)
+        # An abstract call of `LazyLibrary` on-load callbacks must be opaque to
+        # inference so that callback code is collected separately in `collectinvokes!`
         return Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
     end
     # non-constant function, but the number of arguments is known and the `f` is not a builtin or intrinsic
@@ -3167,7 +3282,7 @@ function abstract_call(interp::AbstractInterpreter, arginfo::ArgInfo, si::StmtIn
         max_methods = max_methods == typemin(Int) ? get_max_methods(interp, sv) : max_methods
         return abstract_call_unknown(interp, ft, arginfo, si, vtypes, sv, max_methods)
     end
-    max_methods = max_methods == typemin(Int) ? get_max_methods(interp, f, sv) : max_methods
+    max_methods = max_methods == typemin(Int) ? get_max_methods(interp, max_methods_callee(f, arginfo.argtypes), sv) : max_methods
     return abstract_call_known(interp, f, arginfo, si, vtypes, sv, max_methods)
 end
 
@@ -3246,26 +3361,26 @@ function abstract_eval_special_value(interp::AbstractInterpreter, @nospecialize(
     elseif isa(e, GlobalRef)
         # No need for an edge since an explicit GlobalRef will be picked up by the source scan
         return abstract_eval_globalref(interp, e, sstate.saw_latestworld, sv)
+    elseif isa(e, Core.BindingPartition)
+        return abstract_eval_partition_load(interp, partition_owner(e), e)
     end
     if isa(e, QuoteNode)
         e = e.value
     end
-    effects = Effects(EFFECTS_TOTAL;
-        inaccessiblememonly = is_mutation_free_argtype(typeof(e)) ? ALWAYS_TRUE : ALWAYS_FALSE)
-    return RTEffects(Const(e), Union{}, effects)
+    rt = Const(e)
+    return RTEffects(rt, Union{}, constant_effects(rt))
 end
 
+# obtaining a constant that refers to mutable memory reaches that memory (see `:inaccessiblememonly`)
+constant_effects(@nospecialize rt) = is_mutation_free_argtype(rt) ? EFFECTS_TOTAL :
+    Effects(EFFECTS_TOTAL; inaccessiblememonly=ALWAYS_FALSE)
+
 function abstract_eval_value_expr(interp::AbstractInterpreter, e::Expr, sv::AbsIntState)
-    if e.head === :call && length(e.args) ≥ 1
-        # TODO: We still have non-linearized cglobal
-        @assert e.args[1] === Core.tuple || e.args[1] === GlobalRef(Core, :tuple)
-    else
-        @assert e.head !== :(=)
-        # Some of our tests expect us to handle invalid IR here and error later
-        # - permit that for now.
-        # @assert false "Unexpected EXPR head in value position"
-        merge_effects!(interp, sv, EFFECTS_UNKNOWN)
-    end
+    @assert e.head !== :(=)
+    # Some of our tests expect us to handle invalid IR here and error later
+    # - permit that for now.
+    # @assert false "Unexpected EXPR head in value position"
+    merge_effects!(interp, sv, EFFECTS_UNKNOWN)
     return Any
 end
 
@@ -3287,9 +3402,22 @@ function collect_argtypes(interp::AbstractInterpreter, ea::Vector{Any}, sstate::
         if ai === Bottom
             return nothing
         end
-        argtypes[i] = ai
+        argtypes[i] = widen_stale_slotwrapper(ai, sstate.vtypes)
     end
     return argtypes
+end
+
+# A `Conditional` or `MustAlias` whose slot has been reassigned since it was formed no
+# longer describes the slot's current value, so it must not reach the callee, where it
+# would be applied to whichever argument currently reads that slot (see `find_constrained_arg`).
+function widen_stale_slotwrapper(@nospecialize(typ), vtypes::Union{VarTable,Nothing})
+    vtypes === nothing && return typ
+    if isa(typ, Conditional)
+        conditional_valid(typ, vtypes) || return widenconditional(typ)
+    elseif isa(typ, MustAlias)
+        vtypes[typ.slot].ssadef == typ.ssadef || return widenmustalias(typ)
+    end
+    return typ
 end
 
 struct RTEffects
@@ -3341,21 +3469,61 @@ function is_field_pointerfree(dt::DataType, fidx::Int)
     dt.layout::Ptr{Cvoid} == C_NULL && return false
     DataTypeFieldDesc(dt)[fidx].isptr && return false
     ft = fieldtype(dt, fidx)
-    return ft isa DataType && datatype_pointerfree(ft)
+    ft isa DataType || return false
+    # Without a field layout, conservatively treat the allocation as inconsistent.
+    ft.layout::Ptr{Cvoid} == C_NULL && return true
+    return datatype_pointerfree(ft)
+end
+
+# The helpers below loop instead of calling `any` or `all` with a closure, since a closure
+# capturing `dt` would have a different type for each value of `dt` at runtime.
+
+function any_field_pointerfree(dt::DataType, fidxs::UnitRange{Int})
+    for fidx in fidxs
+        is_field_pointerfree(dt, fidx) && return true
+    end
+    return false
+end
+
+# whether each of `vals` is an instance of the type of the corresponding field of `dt`
+function all_isa_fieldtypes(@nospecialize(vals::Tuple), dt::DataType)
+    for i = 1:length(vals)
+        getfield(vals, i) isa fieldtype(dt, i) || return false
+    end
+    return true
+end
+
+# whether each of `fields` is a subtype of the type of the corresponding field of `dt`
+function all_partialorder_fieldtypes(𝕃::AbstractLattice, fields::Vector{Any}, dt::DataType)
+    for i = 1:length(fields)
+        ⊑(𝕃, fields[i], fieldtype(dt, i)) || return false
+    end
+    return true
 end
 
 function abstract_eval_new(interp::AbstractInterpreter, e::Expr, sstate::StatementState,
                            sv::AbsIntState)
     𝕃ᵢ = typeinf_lattice(interp)
-    rt, _... = instanceof_tfunc(abstract_eval_value(interp, e.args[1], sstate, sv), true)
+    argtype = abstract_eval_value(interp, e.args[1], sstate, sv)
+    rt, _... = instanceof_tfunc(argtype, true)
     ut = unwrap_unionall(rt)
+    # only the runtime may allocate such a type (see `check_new_struct_type`)
+    isa(ut, DataType) && datatype_hashiddenfields(ut) && return RTEffects(Bottom, ErrorException, EFFECTS_THROWS)
     exct = Union{ErrorException,TypeError}
     if isa(ut, DataType) && !isabstracttype(ut)
         ismutable = ismutabletype(ut)
         fcount = datatype_fieldcount(ut)
         nargs = length(e.args) - 1
+        # whether the type passes `check_new_struct_type`: `:new` throws on a `UnionAll` or
+        # `Union` rep that is only `==` to `rt` (#61323)
+        typenothrow = isconcretedispatch(rt) && widenconst(argtype) <: DataType
+        # the runtime requires a value for every field that is always initialized, and no more
+        # values than fields (see `jl_new_structv`)
+        if nargs < datatype_min_ninitialized(ut) || (fcount !== nothing && nargs > fcount)
+            return RTEffects(Bottom, typenothrow ? ErrorException : exct, EFFECTS_THROWS)
+        end
         has_any_uninitialized = fcount === nothing || (fcount > nargs &&
-            any(i::Int->is_field_pointerfree(ut, i), (nargs+1):fcount))
+            any_field_pointerfree(ut, (nargs+1):fcount))
         if has_any_uninitialized
             # allocation with undefined field is inconsistent always
             consistent = ALWAYS_FALSE
@@ -3366,13 +3534,12 @@ function abstract_eval_new(interp::AbstractInterpreter, e::Expr, sstate::Stateme
         else
             consistent = ALWAYS_TRUE # immutable allocation is consistent
         end
-        # `:new` can carry `PartialStruct` even when `rt` isn't isconcretedispatch` —
+        # `:new` can carry `PartialStruct` even when `rt` isn't `isconcretedispatch` —
         # partially-instantiated parametric types (e.g. `Generator{Vector{Int}, F<:OC{Tuple{Int}, T} where T}`) still
         # have well-defined field count, and field-level extended lattice elements carry
         # information beyond the declared type.
         if fcount !== nothing
-            nothrow = isconcretedispatch(rt)
-            @assert nargs ≤ fcount "malformed :new expression" # syntactically enforced by the front-end
+            nothrow = typenothrow
             ats = Vector{Any}(undef, nargs)
             local anyrefine = false
             local allconst = isconcretedispatch(rt)
@@ -3411,7 +3578,7 @@ function abstract_eval_new(interp::AbstractInterpreter, e::Expr, sstate::Stateme
                         push!(ats, ft)
                         if ft === Union{} # `Union{}`-typed field is never initialized
                             push!(undefs, true)
-                        elseif isconcretetype(ft) && datatype_pointerfree(ft) # this check is probably incomplete
+                        elseif isconcretetype(ft) && allocatedinline(ft) && datatype_pointerfree(ft) # this check is probably incomplete
                             push!(undefs, false)
                         # TODO If we can implement the query such that it accurately
                         #      identifies fields that never be `#undef'd, we can make the
@@ -3447,24 +3614,27 @@ end
 function abstract_eval_splatnew(interp::AbstractInterpreter, e::Expr, sstate::StatementState,
                                 sv::AbsIntState)
     𝕃ᵢ = typeinf_lattice(interp)
-    rt, isexact = instanceof_tfunc(abstract_eval_value(interp, e.args[1], sstate, sv), true)
+    argtype = abstract_eval_value(interp, e.args[1], sstate, sv)
+    rt, isexact = instanceof_tfunc(argtype, true)
+    ut = unwrap_unionall(rt)
+    # only the runtime may allocate such a type (see `check_new_struct_type`)
+    isa(ut, DataType) && datatype_hashiddenfields(ut) && return RTEffects(Bottom, ErrorException, EFFECTS_THROWS)
+    # `:splatnew` throws on a `UnionAll` or `Union` rep that is only `==` to `rt` (#61323)
+    isexact = isexact && widenconst(argtype) <: DataType
     nothrow = false
     if length(e.args) == 2 && isconcretedispatch(rt) && !ismutabletype(rt)
         at = abstract_eval_value(interp, e.args[2], sstate, sv)
         n = fieldcount(rt)
-        if (isa(at, Const) && isa(at.val, Tuple) && n == length(at.val::Tuple) &&
-            (let t = rt, at = at
-                all(i::Int -> getfield(at.val::Tuple, i) isa fieldtype(t, i), 1:n)
-            end))
+        if (isa(at, Const) && let atval = at.val
+                isa(atval, Tuple) && n == length(atval) && all_isa_fieldtypes(atval, rt)
+            end)
             nothrow = isexact
             rt = Const(ccall(:jl_new_structt, Any, (Any, Any), rt, at.val))
         elseif at isa PartialStruct
             if ⊑(𝕃ᵢ, at, Tuple) && n > 0
                 fields = at.fields
                 if (n == length(fields) && !isvarargtype(fields[end]) &&
-                    (let t = rt
-                        all(i::Int -> ⊑(𝕃ᵢ, fields[i], fieldtype(t, i)), 1:n)
-                    end))
+                    all_partialorder_fieldtypes(𝕃ᵢ, fields, rt))
                     nothrow = isexact
                     undefs = Union{Nothing,Bool}[false for _ in 1:n]
                     rt = PartialStruct(𝕃ᵢ, rt, undefs, fields)
@@ -3477,6 +3647,63 @@ function abstract_eval_splatnew(interp::AbstractInterpreter, e::Expr, sstate::St
     consistent = !ismutabletype(rt) ? ALWAYS_TRUE : CONSISTENT_IF_NOTRETURNED
     effects = Effects(EFFECTS_TOTAL; consistent, nothrow)
     return RTEffects(rt, Any, effects)
+end
+
+# Effects of the `Core._task` builtin itself; the deferred body does not run here.
+# Creating a task returns a fresh mutable object, inherits the current task's scope
+# and forks its RNG state (advancing the parent's internal RNG via `jl_rng_split`),
+# so the call is not consistent, not effect-free, and accesses task state. It may
+# throw, e.g. for an invalid stack size, but always terminates and has no UB.
+const TASK_BUILTIN_EFFECTS = Effects(EFFECTS_TOTAL;
+    consistent=ALWAYS_FALSE, effect_free=ALWAYS_FALSE, nothrow=false,
+    notaskstate=false, inaccessiblememonly=ALWAYS_FALSE)
+
+function abstract_eval_task_builtin(interp::AbstractInterpreter, arginfo::ArgInfo, si::StmtInfo,
+                                    vtypes::Union{VarTable,Nothing}, sv::AbsIntState)
+    argtypes = arginfo.argtypes
+    la = length(argtypes)
+    isva = !isempty(argtypes) && isvarargtype(argtypes[end])
+    if isva
+        la > 5 && return Future(CallMeta(Bottom, Any, EFFECTS_THROWS, NoCallInfo()))
+        size_arg = argtype_by_index(argtypes, 3)
+    elseif !(3 <= la <= 4)
+        return Future(CallMeta(Bottom, Any, EFFECTS_THROWS, NoCallInfo()))
+    else
+        size_arg = argtypes[3]
+    end
+    if !hasintersect(widenconst(size_arg), Int)
+        return Future(CallMeta(Bottom, Any, EFFECTS_THROWS, NoCallInfo()))
+    end
+    if isva && la < 5
+        # Without a fixed invoke target, the vararg may supply any of the required
+        # arguments, so only retain the builtin's guaranteed return type.
+        return Future(CallMeta(Task, Any, TASK_BUILTIN_EFFECTS, NoCallInfo()))
+    end
+    func_arg = argtypes[2]
+
+    # Handle the fixed Method/CodeInstance/Type argument (4th parameter) as invoke.
+    # A trailing vararg may be empty; non-empty tails throw an arity error before
+    # the deferred invoke can run.
+    if la >= 4
+        invoke_args = Any[Const(Core.invoke), func_arg, argtypes[4]]
+        invoke_arginfo = ArgInfo(nothing, invoke_args)
+        invoke_future = abstract_invoke(interp, invoke_arginfo, si, vtypes, sv)
+        return Future{CallMeta}(task_callmeta, invoke_future, interp, sv)
+    end
+
+    # Otherwise use abstract_call for function analysis
+    callinfo_future = abstract_call(interp, ArgInfo(nothing, Any[func_arg]), StmtInfo(true, si.saw_latestworld), vtypes, sv, #=max_methods=#1)
+    return Future{CallMeta}(task_callmeta, callinfo_future, interp, sv)
+end
+
+# Convert the `CallMeta` of the task body call into the `CallMeta` of the `Core._task`
+# call that creates it, tracking the body's result type with a `PartialTask` and keeping
+# its call information for the inlining pass.
+function task_callmeta(call::CallMeta, ::AbstractInterpreter, ::AbsIntState)
+    fetch_type = widenconst(call.rt)
+    rt_result = fetch_type === Any ? Task : PartialTask(fetch_type)
+    info_result = TaskCallInfo(call.info)
+    return CallMeta(rt_result, Any, TASK_BUILTIN_EFFECTS, info_result)
 end
 
 function abstract_eval_new_opaque_closure(interp::AbstractInterpreter, e::Expr, sstate::StatementState,
@@ -3494,7 +3721,9 @@ function abstract_eval_new_opaque_closure(interp::AbstractInterpreter, e::Expr, 
             mi = frame_instance(sv)
             rt = opaque_closure_tfunc(𝕃ᵢ, argtypes[1], argtypes[2], argtypes[3],
                 argtypes[5], argtypes[6:end], mi)
-            if ea[4] !== true && isa(rt, PartialOpaque)
+            if rt === Bottom
+                effects = EFFECTS_THROWS
+            elseif ea[4] !== true && isa(rt, PartialOpaque)
                 rt = widenconst(rt)
                 # Propagation of PartialOpaque disabled
             end
@@ -3572,7 +3801,7 @@ function abstract_eval_isdefinedglobal(interp::AbstractInterpreter, mod::Module,
     if allow_import !== true
         gr = GlobalRef(mod, sym)
         partition = lookup_binding_partition!(interp, gr, sv)
-        if allow_import !== true && is_some_binding_imported(binding_kind(partition))
+        if allow_import !== true && !is_leaf_partition(partition)
             if allow_import === false
                 rt = Const(false)
             else
@@ -3583,8 +3812,9 @@ function abstract_eval_isdefinedglobal(interp::AbstractInterpreter, mod::Module,
     end
 
     world = get_inference_world(interp)
-    (_valid_worlds, rte) = abstract_load_all_consistent_leaf_partitions(interp, gr, binding_world_hints(world, sv))
-    # XXX: it is unsound to ignore valid_worlds here
+    valid_worlds, leaf = binding_access_range(gr, binding_world_hints(world, sv), false)
+    update_valid_age!(sv, world, valid_worlds)
+    rte = abstract_eval_partition_load(interp, leaf)
     if rte.exct == Union{}
         rt = Const(true)
     elseif rte.rt === Union{} && rte.exct === UndefVarError
@@ -3607,11 +3837,13 @@ function abstract_eval_isdefinedglobal(interp::AbstractInterpreter, @nospecializ
             end
         else
             allow_import = allow_import_arg.val
+            isa(allow_import, Bool) || return CallMeta(Union{}, TypeError, EFFECTS_THROWS, NoCallInfo())
         end
     end
     if order_arg !== nothing
-        exct = global_order_exct(order_arg, #=loading=#true, #=storing=#false)
-        if !(isa(order_arg, Const) && get_atomic_order(order_arg.val, #=loading=#true, #=storing=#false).x >= MEMORY_ORDER_UNORDERED.x)
+        exct = Union{exct, global_order_exct(order_arg, #=loading=#true, #=storing=#false)}
+        order = isa(order_arg, Const) ? order_arg.val : nothing
+        if !(isa(order, Symbol) && get_atomic_order(order, #=loading=#true, #=storing=#false).x >= MEMORY_ORDER_UNORDERED.x)
             exct = Union{exct, ConcurrencyViolationError}
         end
     end
@@ -3643,7 +3875,7 @@ function abstract_eval_isdefinedglobal(interp::AbstractInterpreter, sv::AbsIntSt
     elseif length(argtypes) > 6
         return CallMeta(Union{}, ArgumentError, EFFECTS_THROWS, NoCallInfo())
     else
-        return CallMeta(Bool, Union{ConcurrencyViolationError, TypeError, UndefVarError}, generic_isdefinedglobal_effects, NoCallInfo())
+        return CallMeta(Bool, generic_getglobal_exct, generic_isdefinedglobal_effects, NoCallInfo())
     end
 end
 
@@ -3709,11 +3941,10 @@ function abstract_eval_statement_expr(interp::AbstractInterpreter, e::Expr, ssta
         return abstract_eval_new_opaque_closure(interp, e, sstate, sv)
     elseif ehead === :foreigncall
         return abstract_eval_foreigncall(interp, e, sstate, sv)
+    elseif ehead === :foreignglobal
+        return abstract_eval_foreignglobal(interp, e, sstate, sv)
     elseif ehead === :cfunction
         return abstract_eval_cfunction(interp, e, sstate, sv)
-    elseif ehead === :method
-        rt = (length(e.args) == 1) ? Any : Method
-        return RTEffects(rt, Any, EFFECTS_UNKNOWN)
     elseif ehead === :copyast
         return abstract_eval_copyast(interp, e, sstate, sv)
     elseif ehead === :invoke || ehead === :invoke_modify
@@ -3791,11 +4022,30 @@ function abstract_eval_foreigncall(interp::AbstractInterpreter, e::Expr, sstate:
         abstract_eval_value(interp, x, sstate, sv)
     end
     cconv = e.args[5]
-    if isa(cconv, QuoteNode) && (v = cconv.value; isa(v, Tuple{Symbol, UInt16, Bool}))
-        override = decode_effects_override(v[2])
-        effects = override_effects(effects, override)
+    if isa(cconv, QuoteNode)
+        cc = cconv.value
+        cc isa SimpleVector && (cc = cc[3])
+        if isa(cc, Union{Tuple{Symbol, UInt16, Bool}, Tuple{Symbol, UInt16, Bool, Bool}})
+            override = decode_effects_override(cc[2])
+            effects = override_effects(effects, override)
+        end
     end
     return RTEffects(t, Any, effects)
+end
+
+function abstract_eval_foreignglobal(interp::AbstractInterpreter, e::Expr, sstate::StatementState, sv::AbsIntState)
+    arg = e.args[1]
+    # Evaluate the arguments to constrain the world for codegen
+    if isexpr(arg, :tuple)
+        for elt in arg.args
+            abstract_eval_value(interp, elt, sstate, sv)
+            #TODO: implement abstract_eval_nonlinearized_foreigncall_name correctly?
+            #      (see foreigncall implementation above)
+        end
+    else
+        abstract_eval_value(interp, arg, sstate, sv)
+    end
+    return RTEffects(Ptr{Cvoid}, Any, EFFECTS_UNKNOWN)
 end
 
 function abstract_eval_phi(interp::AbstractInterpreter, phi::PhiNode, sstate::StatementState, sv::AbsIntState)
@@ -3811,11 +4061,6 @@ function abstract_eval_phi(interp::AbstractInterpreter, phi::PhiNode, sstate::St
     return rt
 end
 
-function stmt_taints_inbounds_consistency(sv::AbsIntState)
-    propagate_inbounds(sv) && return true
-    return has_curr_ssaflag(sv, IR_FLAG_INBOUNDS)
-end
-
 function merge_override_effects!(interp::AbstractInterpreter, effects::Effects, sv::InferenceState)
     # N.B.: This only applies to the effects of the statement itself.
     # It is possible for arguments (GlobalRef/:static_parameter) to throw,
@@ -3824,6 +4069,20 @@ function merge_override_effects!(interp::AbstractInterpreter, effects::Effects, 
     effects = override_effects(effects, override)
     set_curr_ssaflag!(sv, flags_for_effects(effects), IR_FLAGS_EFFECTS)
     merge_effects!(interp, sv, effects)
+    return effects
+end
+
+# Resolve a callee's `:noub_if_noinbounds` against the `@inbounds` state of the call at `pc`.
+@inline function adjust_noub_for_inbounds(effects::Effects, sv::InferenceState, pc::Int)
+    if effects.noub === NOUB_IF_NOINBOUNDS
+        if has_flag(sv.ssaflags[pc], IR_FLAG_INBOUNDS)
+            return Effects(effects; noub=ALWAYS_FALSE)
+        elseif !propagate_inbounds(sv)
+            # The callee read our inbounds flag, but unless we propagate inbounds,
+            # we ourselves don't read our parent's inbounds.
+            return Effects(effects; noub=ALWAYS_TRUE)
+        end
+    end
     return effects
 end
 
@@ -3846,17 +4105,28 @@ world_range(ci::CodeInfo) = WorldRange(ci.min_world, ci.max_world)
 world_range(ci::CodeInstance) = WorldRange(ci.min_world, ci.max_world)
 world_range(compact::IncrementalCompact) = world_range(compact.ir)
 
-# Like `walk_binding_partition` but drops the WorldRange tracking — IR-only callers
-# don't use it.
-@inline function walk_to_leaf_partition(binding::Core.Binding, partition::Core.BindingPartition, world::UInt)
-    while is_some_binding_imported(binding_kind(partition))
-        binding = partition_restriction(partition)::Core.Binding
-        partition = lookup_binding_partition(world, binding)
-    end
-    return (binding, partition)
+# The leaf a global access resolves to: the binding and partition that carry
+# the access's behavior, and whether `getglobal` would deprecation-warn for it.
+struct LeafAccess
+    binding::Core.Binding
+    partition::Core.BindingPartition
+    depwarn::Bool
 end
 
+# Like `walk_binding_partition` but drops the WorldRange tracking — IR-only callers don't use it.
+@inline function walk_to_leaf_partition(binding::Core.Binding, partition::Core.BindingPartition, world::UInt)
+    leaf = walk_binding_partition(binding, partition, world, false).second
+    return (leaf.binding, leaf.partition)
+end
+
+# Whether `partition` is a leaf partition is the inverse of asking if it is imported.
+# A non-leaf partition isn't resolved to a specific behavior, so queries that reach that case are necessarily conservative,
+# thus the compiler usually avoids attempting those queries itself by using walk_to_leaf_partition.
+@inline is_leaf_partition(partition::Core.BindingPartition) =
+    !is_some_binding_imported(binding_kind(partition))
+
 @inline function partition_rt(partition::Core.BindingPartition)
+    is_leaf_partition(partition) || return Any
     kind = binding_kind(partition)
     (is_some_guard(kind) || kind == PARTITION_KIND_DECLARED) && return Any
     if is_defined_const_binding(kind)
@@ -3867,6 +4137,7 @@ end
 end
 
 @inline function partition_rt_widened(partition::Core.BindingPartition)
+    is_leaf_partition(partition) || return Any
     kind = binding_kind(partition)
     (is_some_guard(kind) || kind == PARTITION_KIND_DECLARED) && return Any
     if is_defined_const_binding(kind)
@@ -3895,8 +4166,8 @@ globalref_rt_widened(g::GlobalRef, src::Union{CodeInfo, IRCode, IncrementalCompa
 
 # `singleton_type`-compatible variant — skips the `Const(...)` box on defined-const
 # bindings, and (like `singleton_type`) also unwraps `Type{T}` / singleton restrictions.
-function globalref_singleton(g::GlobalRef, src::Union{CodeInfo, IRCode, IncrementalCompact})
-    partition = globalref_leaf_partition(g, src)
+function partition_singleton(partition::Core.BindingPartition)
+    is_leaf_partition(partition) || return nothing
     kind = binding_kind(partition)
     (is_some_guard(kind) || kind == PARTITION_KIND_DECLARED) && return nothing
     if is_defined_const_binding(kind)
@@ -3906,6 +4177,9 @@ function globalref_singleton(g::GlobalRef, src::Union{CodeInfo, IRCode, Incremen
     return singleton_type(partition_restriction(partition))
 end
 
+globalref_singleton(g::GlobalRef, src::Union{CodeInfo, IRCode, IncrementalCompact}) =
+    partition_singleton(globalref_leaf_partition(g, src))
+
 function lookup_binding_partition!(interp::AbstractInterpreter, g::Union{GlobalRef, Core.Binding}, sv::AbsIntState)
     world = get_inference_world(interp)
     partition = lookup_binding_partition(world, g)
@@ -3913,31 +4187,53 @@ function lookup_binding_partition!(interp::AbstractInterpreter, g::Union{GlobalR
     partition
 end
 
-function walk_binding_partition(imported_binding::Core.Binding, partition::Core.BindingPartition, world::UInt)
+# Walk `(b, partition)` to the `LeafAccess` of a read (`write=false`), following imports, or
+# of a store (`write=true`), which never follows them, along with the world range over which
+# every partition on the walk is the one looked up.
+function walk_binding_partition(b::Core.Binding, partition::Core.BindingPartition, world::UInt, write::Bool)
     valid_worlds = WorldRange(partition.min_world, partition.max_world)
-    while is_some_binding_imported(binding_kind(partition))
-        imported_binding = partition_restriction(partition)::Core.Binding
-        partition = lookup_binding_partition(world, imported_binding)
-        valid_worlds = intersect(valid_worlds, WorldRange(partition.min_world, partition.max_world))
+    depwarn = (partition.kind & PARTITION_FLAG_DEPWARN) != 0
+    if !write
+        passed_explicit = false
+        while !is_leaf_partition(partition)
+            is_some_explicit_imported(binding_kind(partition)) && (passed_explicit = true)
+            b = partition_restriction(partition)::Core.Binding
+            partition = lookup_binding_partition(world, b)
+            valid_worlds = intersect(valid_worlds, WorldRange(partition.min_world, partition.max_world))
+            passed_explicit || (depwarn |= (partition.kind & PARTITION_FLAG_DEPWARN) != 0)
+        end
     end
-    return Pair{WorldRange, Pair{Core.Binding, Core.BindingPartition}}(valid_worlds, imported_binding=>partition)
+    return Pair{WorldRange, LeafAccess}(valid_worlds, LeafAccess(b, partition, depwarn))
 end
+
 
 function abstract_eval_binding_partition!(interp::AbstractInterpreter, g::GlobalRef, sv::AbsIntState)
     b = convert(Core.Binding, g)
     partition = lookup_binding_partition!(interp, b, sv)
     world = get_inference_world(interp)
-    valid_worlds, (_, partition) = walk_binding_partition(b, partition, world)
+    valid_worlds, leaf = walk_binding_partition(b, partition, world, false)
     update_valid_age!(sv, world, valid_worlds)
-    return partition
+    return leaf.partition
 end
 
-function abstract_eval_partition_load(interp::Union{AbstractInterpreter,Nothing}, binding::Core.Binding, partition::Core.BindingPartition)
+abstract_eval_partition_load(interp::AbstractInterpreter, leaf::LeafAccess) =
+        abstract_eval_partition_load(leaf, InferenceParams(interp).assume_bindings_static)
+abstract_eval_partition_load(interp::AbstractInterpreter, binding::Core.Binding, partition::Core.BindingPartition) =
+        abstract_eval_partition_load(binding, partition, InferenceParams(interp).assume_bindings_static)
+abstract_eval_partition_load(leaf::LeafAccess, assume_bindings_static::Bool) =
+        abstract_eval_partition_load(leaf.binding, leaf.partition, assume_bindings_static, leaf.depwarn)
+
+# The load of a bare `partition`, where `isdepwarn` can either be its own flag
+# or computed from a leaf walk, depending on how partition was arrived at.
+function abstract_eval_partition_load(binding::Core.Binding, partition::Core.BindingPartition, assume_bindings_static::Bool,
+                                      isdepwarn::Bool = (partition.kind & PARTITION_FLAG_DEPWARN) != 0)
     kind = binding_kind(partition)
-    isdepwarn = (partition.kind & PARTITION_FLAG_DEPWARN) != 0
     local_getglobal_effects = Effects(generic_getglobal_effects, effect_free=isdepwarn ? ALWAYS_FALSE : ALWAYS_TRUE)
+    if !is_leaf_partition(partition)
+        return RTEffects(Any, UndefVarError, local_getglobal_effects)
+    end
     if is_some_guard(kind)
-        if interp !== nothing && InferenceParams(interp).assume_bindings_static
+        if assume_bindings_static
             return RTEffects(Union{}, UndefVarError, EFFECTS_THROWS)
         else
             # We do not currently assume an invalidation for guard -> defined transitions
@@ -3953,8 +4249,7 @@ function abstract_eval_partition_load(interp::Union{AbstractInterpreter,Nothing}
             return RTEffects(Any, UndefVarError, local_getglobal_effects)
         end
         rt = Const(partition_restriction(partition))
-        return RTEffects(rt, Union{}, Effects(EFFECTS_TOTAL,
-            inaccessiblememonly=is_mutation_free_argtype(rt) ? ALWAYS_TRUE : ALWAYS_FALSE,
+        return RTEffects(rt, Union{}, Effects(constant_effects(rt);
             effect_free=isdepwarn ? ALWAYS_FALSE : ALWAYS_TRUE))
     end
 
@@ -3968,8 +4263,8 @@ function abstract_eval_partition_load(interp::Union{AbstractInterpreter,Nothing}
         rt = partition_restriction(partition)
         effects = local_getglobal_effects
     end
-    if (interp !== nothing && InferenceParams(interp).assume_bindings_static &&
-        kind in (PARTITION_KIND_GLOBAL, PARTITION_KIND_DECLARED) &&
+    if (assume_bindings_static &&
+        is_some_global(kind) &&
         isdefined(binding, :value))
         exct = Union{}
         effects = Effects(generic_getglobal_effects; nothrow=true)
@@ -3981,89 +4276,99 @@ function abstract_eval_partition_load(interp::Union{AbstractInterpreter,Nothing}
     return RTEffects(rt, exct, effects)
 end
 
-function scan_specified_partitions(query::F1, walk_binding_partition::F2,
-    interp::Union{AbstractInterpreter,Nothing}, g::GlobalRef, wwr::WorldWithRange) where {F1,F2}
-    binding = convert(Core.Binding, g)
+# This key is our definition for whether two binding partition behave identically under a global access.
+# Shared between invalidations and inference, so they have a common vocabulary of what it means to be valid interchangeably.
+# It ignores flag such as `export`/`public`, so those queries must not be folded by inference.
+
+# The first element is the maximum information inference/codegen reads from a partition.
+# The second element is the maximum information inference/codegen can write via a partition.
+#
+# The identity for `DECLARED` matters because the load half of the key does not separate it from a
+# deprecated guard-like partition (both are `Any`/`UndefVarError` with `effect_free` false),
+# while a store to the former is `nothrow` and a store to the latter throws.
+#
+# Within `DECLARED` the key deliberately says less than it does for `GLOBAL`: it does not separate a
+# deprecated partition from an undeprecated one. That is correct as things stand since nothing ever freezes a
+# `DECLARED` partition, and would need to fixed if we ever want to start optimizing these.
+#
+# The depwarn flag is carried through the effect_free of the result.
+function binding_access_key(leaf::LeafAccess)
+    kind = binding_kind(leaf.partition)
+    slot = is_some_global(kind) ? leaf.binding : nothing
+    return Pair{RTEffects,Union{Core.Binding,Nothing}}(abstract_eval_partition_load(leaf, false), slot)
+end
+
+# Evaluate the query "which world range is a global access to `g` valid over, and which partition does it resolve to."
+# n.b. Passing `write=false` never returns a wider valid world range than `write=true`, but it may change the behavior of the returned partition.
+# n.b. The returned partition might not actually be in the lookup world, but it does have identical access behavior to the partition that is.
+binding_access_range(g::GlobalRef, wwr::WorldWithRange, write::Bool) =
+    binding_access_range(convert(Core.Binding, g), wwr, write)
+function binding_access_range(binding::Core.Binding, wwr::WorldWithRange, write::Bool)
     lookup_world = max_world(wwr.valid_worlds)
     wwr_min = min_world(wwr.valid_worlds)
-    # The @inlines are because copying RTEffects is surprisingly expensive.
     binding_partition = lookup_binding_partition(lookup_world, binding)
-    partition_validity, (leaf_binding, leaf_partition) = @inline walk_binding_partition(binding, binding_partition, lookup_world)
+    partition_validity, leaf = walk_binding_partition(binding, binding_partition, lookup_world, write)
     @assert lookup_world in partition_validity
-    rte = @inline query(interp, leaf_binding, leaf_partition)
     total_validity = partition_validity
     total_min = min_world(total_validity)
+    # The partition found in the lookup world already covers everything asked for, so no
+    # earlier partition can widen the answer. Returning here rather than falling into the
+    # scan below is what keeps the query cheap: `binding_access_key` allocates, and this is
+    # the common case (the binding was last repartitioned before `wwr_min`), so
+    # materializing a key that is never compared would dominate the cost of the query.
+    total_min <= wwr_min && return total_validity, leaf
+    key = binding_access_key(leaf)
     lookup_world = total_min - 1
 
     # Scan backwards to find the largest sub-range of valid_worlds that
-    # gives a consistent answer and contains wwr.this.
+    # gives a consistent key and contains wwr.this.
     while total_min > wwr_min
         if lookup_world < binding_partition.min_world
             binding_partition = lookup_binding_partition(lookup_world, binding, binding_partition)
         end
         while lookup_world >= binding_partition.min_world && total_min > wwr_min
-            partition_validity, (leaf_binding, leaf_partition) = @inline walk_binding_partition(binding, binding_partition, lookup_world)
-            @assert lookup_world in partition_validity
-            this_rte = @inline query(interp, leaf_binding, leaf_partition)
-            if this_rte === rte
-                total_validity = union(total_validity, partition_validity)
+            this_partition_validity, this_leaf = walk_binding_partition(binding, binding_partition, lookup_world, write)
+            @assert lookup_world in this_partition_validity
+            this_key = binding_access_key(this_leaf)
+            if this_key === key
+                total_validity = union(total_validity, this_partition_validity)
             else
-                # Answer changed: if we already cover wwr.this, return current answer
+                # Key changed: if we already cover wwr.this, return current range
                 total_min <= wwr.this && @goto out
-                # Otherwise the old answer wasn't for our world, start fresh
-                total_validity = partition_validity
-                rte = this_rte
+                # Otherwise the old key wasn't for our world, start fresh
+                total_validity = this_partition_validity
+                leaf = this_leaf
+                key = this_key
             end
             total_min = min_world(total_validity)
             lookup_world = total_min - 1
         end
     end
 @label out
-    return Pair{WorldRange, typeof(rte)}(total_validity, rte)
+    return total_validity, leaf
 end
-
-scan_leaf_partitions(query::F, ::Nothing, g::GlobalRef, wwr::WorldWithRange) where F =
-    scan_specified_partitions(query, walk_binding_partition, nothing, g, wwr)
-scan_leaf_partitions(query::F, interp::AbstractInterpreter, g::GlobalRef, wwr::WorldWithRange) where F =
-    scan_specified_partitions(query, walk_binding_partition, interp, g, wwr)
-
-function scan_partitions(query::F, interp::AbstractInterpreter, g::GlobalRef, wwr::WorldWithRange) where F
-    walk_binding_partition = function (b::Core.Binding, partition::Core.BindingPartition, ::UInt)
-        Pair{WorldRange, Pair{Core.Binding, Core.BindingPartition}}(
-            WorldRange(partition.min_world, partition.max_world), b=>partition)
-    end
-    return scan_specified_partitions(query, walk_binding_partition, interp, g, wwr)
-end
-
-abstract_load_all_consistent_leaf_partitions(interp::AbstractInterpreter, g::GlobalRef, wwr::WorldWithRange) =
-    scan_leaf_partitions(abstract_eval_partition_load, interp, g, wwr)
-abstract_load_all_consistent_leaf_partitions(::Nothing, g::GlobalRef, wwr::WorldWithRange) =
-    scan_leaf_partitions(abstract_eval_partition_load, nothing, g, wwr)
 
 function abstract_eval_globalref(interp::AbstractInterpreter, g::GlobalRef, saw_latestworld::Bool, sv::AbsIntState{I}) where {I<:AbstractInterpreter}
     if saw_latestworld
         return RTEffects(Any, Any, generic_getglobal_effects)
     end
-    # For inference purposes, we don't particularly care which global binding we end up loading, we only
-    # care about its type. However, we would still like to terminate the world range for the particular
-    # binding we end up reaching such that codegen can emit a simpler pointer load.
+    # For inference purposes, we don't particularly care which global partition we end up loading, we
+    # only care about its type, but we still narrow `valid_worlds` to the binding's access range.
+    # The optimizer would have to narrow to that anyways in order to be valid to optimize this load to a single pointer.
     world = get_inference_world(interp::I)
-    (valid_worlds, ret) = scan_leaf_partitions(abstract_eval_partition_load, interp, g, binding_world_hints(world, sv))
+    valid_worlds, leaf = binding_access_range(g, binding_world_hints(world, sv), false)
     update_valid_age!(sv, world, valid_worlds)
-    return ret
+    return abstract_eval_partition_load(interp, leaf)
 end
 
 function global_assignment_rt_exct(interp::AbstractInterpreter, sv::AbsIntState, saw_latestworld::Bool, g::GlobalRef, @nospecialize(newty))
     if saw_latestworld
         return Pair{Any,Any}(newty, Union{TypeError, ErrorException})
     end
-    newty′ = RefValue{Any}(newty)
     world = get_inference_world(interp)
-    (valid_worlds, ret) = scan_partitions(interp, g, binding_world_hints(world, sv)) do interp::AbstractInterpreter, ::Core.Binding, partition::Core.BindingPartition
-        global_assignment_binding_rt_exct(interp, partition, newty′[])
-    end
+    valid_worlds, leaf = binding_access_range(g, binding_world_hints(world, sv), true)
     update_valid_age!(sv, world, valid_worlds)
-    return ret
+    return global_assignment_binding_rt_exct(interp, leaf.partition, newty)
 end
 
 function global_assignment_binding_rt_exct(interp::AbstractInterpreter, partition::Core.BindingPartition, @nospecialize(newty))
@@ -4143,12 +4448,7 @@ end
             (; rt, exct, effects, refinements) = abstract_eval_special_value(interp, stmt, sstate, frame)
         else
             hd = stmt.head
-            if hd === :method
-                fname = stmt.args[1]
-                if isa(fname, SlotNumber)
-                    changes = StateUpdate(fname, VarState(Any, frame.currpc, #= undef =# false))
-                end
-            elseif (hd === :code_coverage_effect ||
+            if (hd === :code_coverage_effect ||
                     # :boundscheck can be narrowed to Bool
                     (hd !== :boundscheck && is_meta_expr(stmt)))
                 rt = Nothing
@@ -4170,15 +4470,7 @@ end
                 end
                 result = result[]
                 (; rt, exct, effects, refinements) = result
-                if effects.noub === NOUB_IF_NOINBOUNDS
-                    if has_curr_ssaflag(frame, IR_FLAG_INBOUNDS)
-                        effects = Effects(effects; noub=ALWAYS_FALSE)
-                    elseif !propagate_inbounds(frame)
-                        # The callee read our inbounds flag, but unless we propagate inbounds,
-                        # we ourselves don't read our parent's inbounds.
-                        effects = Effects(effects; noub=ALWAYS_TRUE)
-                    end
-                end
+                effects = adjust_noub_for_inbounds(effects, frame, frame.currpc)
                 @assert !isa(rt, TypeVar) "unhandled TypeVar"
                 rt = maybe_singleton_const(rt)
                 if !isempty(frame.pclimitations)
@@ -4290,8 +4582,10 @@ end
 end
 @nospecializeinfer function bool_rt_to_conditional(@nospecialize(rt), slot_id::Int, info::BestguessInfo)
     ⊑ᵢ = ⊑(typeinf_lattice(info.interp))
+    change = info.changes[slot_id]
+    change.ssadef == 0 || return rt # the slot no longer holds the argument
     old = info.slottypes[slot_id]
-    new = widenslotwrapper(info.changes[slot_id].typ) # avoid nested conditional
+    new = widenslotwrapper(change.typ) # avoid nested conditional
     if isvarargtype(old) || isvarargtype(new)
         return rt
     end
@@ -4332,6 +4626,8 @@ end
             fields[i] = a
         end
         anyrefine && return PartialStruct(𝕃ᵢ, rt.typ, _getundefs(rt), fields)
+    elseif isa(rt, PartialTask)
+        return rt # already widened, by construction
     end
     if isa(rt, PartialOpaque)
         return rt # XXX: this case was missed in #39512
@@ -4347,7 +4643,7 @@ end
 end
 @nospecializeinfer function widenreturn_consts(@nospecialize(rt))
     isa(rt, Const) && return rt
-    return widenconst(rt)
+    return widenconst_split(rt)
 end
 
 @nospecializeinfer function widenreturn(::JLTypeLattice, @nospecialize(rt), ::BestguessInfo)
@@ -4358,7 +4654,7 @@ end
 end
 
 function handle_control_backedge!(interp::AbstractInterpreter, frame::InferenceState, from::Int, to::Int)
-    if from > to
+    if from >= to
         if is_effect_overridden(frame, :terminates_locally)
             # this backedge is known to terminate
         else
@@ -4571,7 +4867,7 @@ function typeinf_local(interp::AbstractInterpreter, frame::InferenceState, nextr
                     @goto branch
                 elseif isa(stmt, GotoIfNot)
                     condx = stmt.cond
-                    condslot = ssa_def_slot(condx, frame)
+                    condslot = ssa_def_slot(condx, currstate, frame)
                     condt = abstract_eval_value(interp, condx, StatementState(currstate, currsaw_latestworld), frame)
                     if condt === Bottom
                         ssavaluetypes[currpc] = Bottom
@@ -4723,7 +5019,7 @@ function typeinf_local(interp::AbstractInterpreter, frame::InferenceState, nextr
             end
             if changes !== nothing
                 stoverwrite1!(currstate, changes)
-                update_alias_table!(slot_aliases, stmt, frame.src.code)
+                update_alias_table!(slot_aliases, stmt, frame.src.code, currstate, bbstart, currpc)
             end
             if refinements isa SlotRefinement
                 apply_refinement!(𝕃ᵢ, refinements.slot, refinements.typ, currstate, changes, slot_aliases)
@@ -4783,14 +5079,17 @@ function apply_refinement!(
     vtype = currstate[slotid]
     oldtyp = vtype.typ
     ⊏ = strictpartialorder(𝕃ᵢ)
-    if newtyp ⊏ oldtyp
-        refinement = StateRefinement(slotid, newtyp, vtype.undef)
+    # a slot holding a `MustAlias` still aliases the field after the refinement,
+    # so compare with the field type and keep the alias (cf. `conditional_change`)
+    if newtyp ⊏ widenmustalias(ignorelimited(oldtyp))
+        refinement = StateRefinement(slotid, narrow_mustalias(𝕃ᵢ, newtyp, oldtyp), vtype.undef)
         strefine1!(currstate, refinement)
         for i in 1:length(currstate)
             slot_aliases[i] == slotid || continue
             alias_vtype = currstate[i]
-            if newtyp ⊏ alias_vtype.typ
-                strefine1!(currstate, StateRefinement(i, newtyp, alias_vtype.undef))
+            if newtyp ⊏ widenmustalias(ignorelimited(alias_vtype.typ))
+                alias_newtyp = narrow_mustalias(𝕃ᵢ, newtyp, alias_vtype.typ)
+                strefine1!(currstate, StateRefinement(i, alias_newtyp, alias_vtype.undef))
             end
         end
     end
@@ -4817,16 +5116,8 @@ end
 
 # Core transfer function: update an alias table for a single statement.
 # Handles assignments (`y = x`) and `NewvarNode` declaration
-function update_alias_table!(aliases::Vector{Int}, @nospecialize(stmt), code::Vector{Any})
-    if isa(stmt, Expr) && stmt.head === :method && length(stmt.args) >= 1
-        fname = stmt.args[1]
-        if isa(fname, SlotNumber)
-            # :method can assign to a slot without an explicit `=` wrapper.
-            # Kill alias information for that slot and any slots pointing to it.
-            clear_slot_aliases!(aliases, slot_id(fname))
-        end
-        return
-    end
+function update_alias_table!(aliases::Vector{Int}, @nospecialize(stmt), code::Vector{Any},
+                             currstate::VarTable, bbstart::Int, currpc::Int)
     if isa(stmt, NewvarNode)
         # When a slot is killed, also clear any slots that alias it, since
         # those aliases are now stale (the target has a new undefined value).
@@ -4844,11 +5135,21 @@ function update_alias_table!(aliases::Vector{Int}, @nospecialize(stmt), code::Ve
     # They still hold the OLD value of lhs, so the alias lhs_id→... is stale.
     clear_slot_aliases!(aliases, lhs_id)
     rhs === nothing && return
+    readpc = currpc
     while isa(rhs, SSAValue)
-        rhs = code[rhs.id]
+        readpc = rhs.id
+        rhs = code[readpc]
     end
     if isa(rhs, SlotNumber)
         rhs_id = slot_id(rhs)
+        if readpc != currpc
+            # `lhs` holds the value the slot had when it was read at `readpc`, which is
+            # stale if the slot was reassigned in between (e.g. `x, y = y, x`).
+            # `ssadef` can only order definitions within the current block,
+            # so give up on reads from earlier blocks.
+            readpc ≥ bbstart || return
+            readpc < currstate[rhs_id].ssadef < currpc && return
+        end
         rhs_alias = aliases[rhs_id]
         aliases[lhs_id] = rhs_alias == 0 ? rhs_id : rhs_alias
     end
@@ -4907,18 +5208,19 @@ function conditional_change(𝕃ᵢ::AbstractLattice, currstate::VarTable, condt
     if iskindtype(newtyp)
         # this code path corresponds to the special handling for `isa(x, iskindtype)` check
         # implemented within `abstract_call_builtin`
-    elseif ⊑(𝕃ᵢ, ignorelimited(newtyp), ignorelimited(oldtyp))
+    elseif ⊑(𝕃ᵢ, newtyp, widenmustalias(ignorelimited(oldtyp)))
         # approximate test for `typ ∩ oldtyp` being better than `oldtyp`
         # since we probably formed these types with `typesubstract`,
         # the comparison is likely simple
+    elseif condt.isdefined && then_or_else === :then && vtype.undef
+        # For `@isdefined slot`, the type may not be a refinement
+        # but the `.undef` information still can be
+        return StateRefinement(condt.slot, oldtyp, #= undef =# false)
     else
         return nothing
     end
-    if oldtyp isa LimitedAccuracy
-        # typ is better unlimited, but we may still need to compute the tmeet with the limit
-        # "causes" since we ignored those in the comparison
-        newtyp = tmerge(𝕃ᵢ, newtyp, LimitedAccuracy(Bottom, oldtyp.causes))
-    end
+    newtyp = narrow_mustalias(𝕃ᵢ, newtyp, oldtyp) # intersect with mustalias info from `oldtyp`, if possible
+    newtyp = narrow_limited_typ(newtyp, oldtyp)   # intersect with "limited" causes from `oldtyp`
     # if this `Conditional` is from `@isdefined condt.slot`, refine its `undef` information
     newundef = condt.isdefined ? (then_or_else === :else) : vtype.undef
     return StateRefinement(condt.slot, newtyp, newundef)
@@ -4930,10 +5232,11 @@ function condition_object_change(currstate::VarTable, condt::Conditional,
     if then_or_else === :then
         thentype = condt.thentype
         elsetype = Union{}
-    elseif then_or_else === :else
+    else
+        @assert then_or_else === :else
         thentype = Union{}
         elsetype = condt.elsetype
-    else @assert false end
+    end
     newcondt = Conditional(condt.slot, condt.ssadef, thentype, elsetype)
     return StateRefinement(slot_id(condslot), newcondt, vtype.undef)
 end
@@ -4961,7 +5264,7 @@ function typeinf(interp::AbstractInterpreter, frame::InferenceState{I}) where {I
                 takenext = length(callstack)
             end
         end
-        interp = callee.interp
+        interp = callee.interp::I
         nextstateid = takenext + 1 - frame.frameid
         while length(nextstates) < nextstateid
             push!(nextstates, CurrentState())
@@ -4975,14 +5278,17 @@ function typeinf(interp::AbstractInterpreter, frame::InferenceState{I}) where {I
         elseif isdefined(nextstates[nextstateid], :result) || !isempty(callee.ip)
             # Next make progress on this frame
             prev = length(callee.tasks) + 1
-            nextstates[nextstateid] = typeinf_local(interp, callee, nextstates[nextstateid])
+            # dynamic call, so that inference does not fold `typeinf_local` and all it
+            # reaches into one cycle with `typeinf` (cycle members are not inlined into
+            # each other); pass the field (already boxed) so this does not box `interp`
+            nextstates[nextstateid] = compilerbarrier(:type, typeinf_local)(callee.interp, callee, nextstates[nextstateid])::CurrentState
             reverse!(callee.tasks, prev)
         elseif callee.cycleid == length(callstack)
             # With no active ip's and no cycles, frame is done
             time_now = _time_ns()
             callee.time_self_ns += (time_now - time_before)
             time_before = time_now
-            finish_nocycle(interp, callee, time_before)
+            time_before = finish_nocycle(interp, callee, time_before)
             callee.frameid == 0 && break
             takenext = length(callstack)
             nextstateid = takenext + 1 - frame.frameid
@@ -5006,7 +5312,7 @@ function typeinf(interp::AbstractInterpreter, frame::InferenceState{I}) where {I
                 end
             end
             if no_active_ips_in_cycle
-                finish_cycle(interp, callstack, callee.cycleid, time_before)
+                time_before = finish_cycle(interp, callstack, callee.cycleid, time_before)
             end
             takenext = length(callstack)
             nextstateid = takenext + 1 - frame.frameid

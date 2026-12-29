@@ -23,6 +23,7 @@ Base.ispunct
 Base.isspace
 Base.isuppercase
 Base.isxdigit
+Base.raw_substring
 ```
 
 ## String Basics
@@ -47,6 +48,7 @@ Base.textwidth
 ```@docs
 Base.SubString
 Base.LazyString
+Base.StringView
 ```
 
 ## Concatenation
@@ -71,8 +73,10 @@ Base.cmp(::AbstractString, ::AbstractString)
 ```@docs
 Base.transcode
 Base.ncodeunits(::AbstractString)
+Base.ncodeunits(::Char)
 Base.codeunit
 Base.codeunits
+Base.CodeUnits
 Base.ascii
 Base.isascii
 ```
@@ -105,7 +109,7 @@ The list here is not exhaustive, for example there are also
 - [markdown string literals](@ref stdlib-markdown-literals) of the form `md"..."`,
 - [regular expressions and substitution string literals](@ref base-regex-literals), and
 - large integer literals for 128 bit constants of the form
-  [`int128"..."`](@ref Base.@int128_str) resp. [`uint128"..."`](@ref Base.@uint128_str).
+  [`int128"..."`](@ref Base.@int128_str) and [`uint128"..."`](@ref Base.@uint128_str).
 
 ```@docs
 Base.@lazy_str
@@ -120,12 +124,14 @@ Base.Docs.@text_str
 See also the [Julia manual section about this topic](@ref man-regex-literals).
 
 ```@docs
+Base.AbstractPattern
 Base.Regex
 Base.@r_str
 Base.SubstitutionString
 Base.@s_str
 Base.match
 Base.eachmatch
+Base.AbstractMatch
 Base.RegexMatch
 Base.keys(::RegexMatch)
 Base.:*(r1::Union{Regex,AbstractString,AbstractChar}, rs::Union{Regex,AbstractString,AbstractChar}...)
@@ -183,11 +189,15 @@ See also the [section about regular expressions](@ref base-regex-literals).
 
 ```@docs
 Base.findfirst(::AbstractString, ::AbstractString)
+Base.findfirst(::AbstractChar, ::AbstractString)
 Base.findnext(::AbstractString, ::AbstractString, ::Integer)
 Base.findnext(::AbstractChar, ::AbstractString, ::Integer)
 Base.findlast(::AbstractString, ::AbstractString)
 Base.findlast(::AbstractChar, ::AbstractString)
 Base.findprev(::AbstractString, ::AbstractString, ::Integer)
+Base.findprev(::AbstractChar, ::AbstractString, ::Integer)
+Base.findall(::Union{AbstractPattern, AbstractString, AbstractVector{UInt8}}, ::Union{AbstractPattern, AbstractString, AbstractVector{UInt8}})
+Base.findall(::AbstractChar, ::AbstractString)
 ```
 
 ```@docs
@@ -237,4 +247,5 @@ Base.AnnotatedChar
 Base.annotatedstring
 Base.annotations
 Base.annotate!
+Base.unannotate
 ```

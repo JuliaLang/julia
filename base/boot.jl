@@ -8,6 +8,12 @@
 #    T
 #end
 #const Type = TypeEq(T) where T
+# TypeEgal{T} is the egality-based dual of TypeEq{T}: its only instance is `T`
+# itself (matched by `===`), used internally for dispatch-cache specialization.
+# Free typevars are disallowed inside TypeEgal.
+#struct TypeEgal <: AnyType
+#    T
+#end
 
 #abstract type Vararg{T} end
 
@@ -190,8 +196,8 @@
 #    sticky::UInt8
 #    priority::UInt16
 #    @atomic _isexception::UInt8
-#    pad00::UInt8
-#    pad01::UInt8
+#    @atomic preempt_request::UInt8
+#    bound_cancel_default::UInt8
 #    pad02::UInt8
 #    rngState0::UInt64
 #    rngState1::UInt64
@@ -206,6 +212,11 @@
 #    @atomic last_started_running_at::UInt64
 #    @atomic running_time_ns::UInt64
 #    @atomic finished_at::UInt64
+#    @atomic waiting_on::Any
+#    cached_wait_entry::Any
+#    cached_cancel_entry::Any
+#    invoked::Any
+#    @atomic bound_cancel_token::Union{Nothing, CancellationTokenSource}
 #end
 
 export
@@ -233,7 +244,7 @@ export
     Expr, QuoteNode, LineNumberNode, GlobalRef,
     # object model functions
     fieldtype, getfield, setfield!, swapfield!, modifyfield!, replacefield!, setfieldonce!,
-    nfields, throw, tuple, ===, isdefined,
+    nfields, throw, tuple, ===, isdefined, bitsizeof,
     # access to globals
     getglobal, setglobal!, swapglobal!, modifyglobal!, replaceglobal!, setglobalonce!, isdefinedglobal,
     # ifelse, sizeof    # not exported, to avoid conflicting with Base
@@ -262,7 +273,7 @@ primitive type Float64 <: AbstractFloat 64 end
 
 primitive type BFloat16 <: AbstractFloat 16 end
 
-#primitive type Bool <: Integer 8 end
+#primitive type Bool <: Integer 1 end
 abstract type AbstractChar end
 primitive type Char <: AbstractChar 32 end
 
@@ -286,13 +297,78 @@ end
 function Typeof end
 ccall(:jl_toplevel_eval_in, Any, (Any, Any),
       Core, quote
-      (f::typeof(Typeof))(x) = ($(_expr(:meta,:nospecialize,:x)); isa(x,Type) ? Type{x} : typeof(x))
+      (f::typeof(Typeof))(x) = begin
+          $(_expr(:meta,:nospecialize,:x))
+          if isa(x,Type)
+              TypeEgal{x}
+          else
+              typeof(x)
+          end
+      end
+      end)
+
+# like `Typeof`, but yields the equality kind `Type{x}` for type values; used
+# by lowering to spell the callee self-type of method definitions, so equal
+# UnionAll spellings share the constructor method they define
+function TypeEqOf end
+ccall(:jl_toplevel_eval_in, Any, (Any, Any),
+      Core, quote
+      (f::typeof(TypeEqOf))(x) = begin
+          $(_expr(:meta,:nospecialize,:x))
+          isa(x,Type) ? Type{x} : typeof(x)
+      end
       end)
 
 function iterate end
 
 macro nospecialize(x)
     _expr(:escape, _expr(:meta, :nospecialize, x))
+end
+
+# Create and declare the type of a closure, with a type parameter for each
+# captured static parameter (`capt_sp`, their names) and for each field that is
+# neither boxed nor `@nospecialize`d (see jl_eval_closure_type)
+eval_closure_type(mod::Module, name::Symbol, capt_sp::SimpleVector, field_names::SimpleVector,
+                  field_is_box::SimpleVector, field_is_nospec=nothing) =
+    ccall(:jl_eval_closure_type, Any, (Any, Any, Any, Any, Any, Any),
+          mod, name, capt_sp, field_names, field_is_box, field_is_nospec)
+
+function replace_captured_locals(ci::CodeInfo, locals::SimpleVector)
+    ci = ccall(:jl_copy_ast, Any, (Any,), ci)::CodeInfo
+    _replace_captured_locals!(getfield(ci, :code), locals)
+    return ci
+end
+# `stmts` (and the expressions in it) are fresh copies, so they can be updated in place
+function _replace_captured_locals!(stmts::Array{Any,1}, locals::SimpleVector)
+    n = getfield(getfield(stmts, :size), 1)
+    i = 1
+    while Intrinsics.sle_int(i, n)
+        ref = memoryrefnew(getfield(stmts, :ref), i, false)
+        e = _replace_captured_local(memoryrefget(ref, :not_atomic, false), locals)
+        memoryrefset!(ref, e, :not_atomic, false)
+        i = Intrinsics.add_int(i, 1)
+    end
+end
+function _replace_captured_local(@nospecialize(e), locals::SimpleVector)
+    if isa(e, Expr)
+        args = getfield(e, :args)
+        if getfield(e, :head) === :captured_local
+            idx = memoryrefget(memoryrefnew(getfield(args, :ref), 1, false), :not_atomic, false)
+            v = _svec_ref(locals, idx::Int)
+            # as `isa_lowering_ast_node`: values which would otherwise be read as syntax
+            if isa(v, Symbol) || isa(v, QuoteNode) || isa(v, Expr) || isa(v, GlobalRef)
+                return QuoteNode(v)
+            end
+            return v
+        end
+        # could possibly limit to foreigncall
+        _replace_captured_locals!(args, locals)
+    elseif isa(e, QuoteNode)
+        # `jl_copy_ast` does not copy what a QuoteNode holds
+        v = ccall(:jl_copy_ast, Any, (Any,), getfield(e, :value))
+        return QuoteNode(_replace_captured_local(v, locals))
+    end
+    return e
 end
 Expr(@nospecialize args...) = _expr(args...)
 
@@ -356,8 +432,6 @@ unsafe_convert(::Type{T}, x::T) where {T} = x
 # will be inserted by the frontend for closures
 _typeof_captured_variable(@nospecialize t) = (@_total_meta; t isa Type && has_free_typevars(t) ? typeof(t) : Typeof(t))
 
-has_free_typevars(@nospecialize t) = (@_total_meta; ccall(:jl_has_free_typevars, Int32, (Any,), t) === Int32(1))
-
 # dispatch token indicating a kwarg (keyword sorter) call
 function kwcall end
 # deprecated internal functions:
@@ -369,6 +443,74 @@ kwftype(@nospecialize(t)) = typeof(kwcall)
 # occasionally in user code from eltype).
 Union{}(a...) = throw(ArgumentError("cannot construct a value of type Union{} for return result"))
 kwcall(kwargs, ::Type{Union{}}, a...) = Union{}(a...)
+
+# resolve_typegroup must be defined before any struct definition, since all structs
+# are now lowered using the typegroup mechanism (for #60919 safety).
+function resolve_typegroup(mod::Module, typevars::SimpleVector, struct_infos::SimpleVector, old_types::SimpleVector)
+    n = _svec_len(typevars)
+    if n === 0
+        return ()
+    end
+    return ccall(:jl_resolve_typegroup, Any, (Any, Any, Any, Any), mod, typevars, struct_infos, old_types)
+end
+
+# n.b. TypeApp and apply_type_or_typeapp must be defined before the first
+# struct definition, whose lowered field-type thunks may call them.
+# TypeApp: lazy type application for typegroup blocks.
+# Represents a single type application step, like UnionAll represents a single where binding.
+# T{P1, P2} is TypeApp(TypeApp(T, P1), P2) -- nested left-to-right.
+# Allowed inside UnionAll; rejected by subtyping/intersection (like free typevars).
+struct TypeApp
+    head::Any            # Type constructor (TypeVar, Type, or outer TypeApp)
+    param::Any           # Single type parameter
+    function TypeApp(@nospecialize(head), @nospecialize(param))
+        return new(head, param)
+    end
+end
+
+# Check if a value contains a TypeApp anywhere in its structure
+function _contains_typeapp(@nospecialize(x))
+    if x isa TypeApp
+        return true
+    end
+    if x isa UnionAll
+        return _contains_typeapp(x.body)
+    end
+    return false
+end
+
+function apply_type_or_typeapp(@nospecialize(tc), @nospecialize params...)
+    # Head is TypeVar/TypeApp => must defer (apply_type requires UnionAll/DataType head)
+    if tc isa TypeVar || tc isa TypeApp
+        # Build nested TypeApp chain: TypeApp(TypeApp(tc, p1), p2), ...
+        n = nfields(params)
+        result = tc
+        i = 1
+        while Intrinsics.sle_int(i, n)
+            result = TypeApp(result, getfield(params, i))
+            i = Intrinsics.add_int(i, 1)
+        end
+        return result
+    end
+    # Any param contains TypeApp => must defer
+    n = nfields(params)
+    i = 1
+    while Intrinsics.sle_int(i, n)
+        if _contains_typeapp(getfield(params, i))
+            # Build nested TypeApp chain for all params
+            result = tc
+            j = 1
+            while Intrinsics.sle_int(j, n)
+                result = TypeApp(result, getfield(params, j))
+                j = Intrinsics.add_int(j, 1)
+            end
+            return result
+        end
+        i = Intrinsics.add_int(i, 1)
+    end
+    # All concrete -- real apply_type
+    return apply_type(tc, params...)
+end
 
 abstract type Exception end
 struct ErrorException <: Exception
@@ -472,9 +614,9 @@ MethodError(@nospecialize(f), @nospecialize(args)) = MethodError(f, args, typema
 
 struct AssertionError <: Exception
     msg::AbstractString
-    AssertionError(msg::AbstractString) = new(msg)
+    AssertionError(msg::AbstractString) = (@noinline; new(msg))
 end
-AssertionError() = AssertionError("")
+AssertionError() = (@noinline; AssertionError(""))
 
 struct FieldError <: Exception
     type::DataType
@@ -509,6 +651,8 @@ end
 struct TrimFailure <: Exception
     TrimFailure() = new()
 end
+# `Libdl.LazyLibraryCallback`, defined here to be visible to the compiler
+abstract type LazyLibraryCallback end
 
 String(s::String) = s  # no constructor yet
 
@@ -589,6 +733,15 @@ struct PartialOpaque
     PartialOpaque(@nospecialize(typ::Type), @nospecialize(env), parent::MethodInstance, source) = new(typ, env, parent, source)
 end
 
+struct PartialTask
+    fetch_type
+    PartialTask(@nospecialize(fetch_type)) = new(fetch_type)
+end
+
+struct PossiblyAmbiguous
+    PossiblyAmbiguous() = new()
+end
+
 eval(Core, quote
     GotoNode(label::Int) = $(Expr(:new, :GotoNode, :label))
     NewvarNode(slot::SlotNumber) = $(Expr(:new, :NewvarNode, :slot))
@@ -642,10 +795,6 @@ function CodeInstance(
 end
 GlobalRef(m::Module, s::Symbol) = ccall(:jl_module_globalref, Ref{GlobalRef}, (Any, Any), m, s)
 Module(name::Symbol=:anonymous, std_imports::Bool=true, default_names::Bool=true) = ccall(:jl_f_new_module, Ref{Module}, (Any, Bool, Bool), name, std_imports, default_names)
-
-function _Task(@nospecialize(f), reserved_stack::Int, completion_future)
-    return ccall(:jl_new_task, Ref{Task}, (Any, Any, Int), f, completion_future, reserved_stack)
-end
 
 const NTuple{N,T} = Tuple{Vararg{T,N}}
 
@@ -737,6 +886,8 @@ end))
 Array{T}(::UndefInitializer, m::Int) where {T} = Array{T, 1}(undef, m)
 Array{T}(::UndefInitializer, m::Int, n::Int) where {T} = Array{T, 2}(undef, m, n)
 Array{T}(::UndefInitializer, m::Int, n::Int, o::Int) where {T} = Array{T, 3}(undef, m, n, o)
+# Guard against invalidations due to spurious `Tuple{}` intersections
+Array{T}(::UndefInitializer, ::Tuple{}) where {T} = Array{T, 0}(undef)
 Array{T}(::UndefInitializer, d::NTuple{N, Int}) where {T, N} = Array{T, N}(undef, d)
 # empty vector constructor
 (self::Type{Array{T, 1}})() where {T} = self(undef, 0)
@@ -873,8 +1024,8 @@ struct CoreSTDERR <: IO
 end
 const stdout = CoreSTDOUT()
 const stderr = CoreSTDERR()
-io_pointer(::CoreSTDOUT) = Intrinsics.pointerref(Intrinsics.cglobal(:jl_uv_stdout, Ptr{Cvoid}), 1, 1)
-io_pointer(::CoreSTDERR) = Intrinsics.pointerref(Intrinsics.cglobal(:jl_uv_stderr, Ptr{Cvoid}), 1, 1)
+io_pointer(::CoreSTDOUT) = Intrinsics.pointerref(cglobal(:jl_uv_stdout, Ptr{Cvoid}), 1, 1)
+io_pointer(::CoreSTDERR) = Intrinsics.pointerref(cglobal(:jl_uv_stderr, Ptr{Cvoid}), 1, 1)
 
 unsafe_write(io::IO, x::Ptr{UInt8}, nb::UInt) =
     (ccall(:jl_uv_puts, Cvoid, (Ptr{Cvoid}, Ptr{UInt8}, UInt), io_pointer(io), x, nb); nb)
@@ -888,7 +1039,7 @@ function write(io::IO, x::String)
     return nb
 end
 
-show(io::IO, @nospecialize x) = ccall(:jl_static_show, Cvoid, (Ptr{Cvoid}, Any), io_pointer(io), x)
+show(io::IO, @nospecialize x) = (ccall(:jl_static_show, UInt, (Ptr{Cvoid}, Any), io_pointer(io), x); nothing)
 print(io::IO, x::AbstractChar) = ccall(:jl_uv_putc, Cvoid, (Ptr{Cvoid}, Char), io_pointer(io), x)
 print(io::IO, x::String) = (write(io, x); nothing)
 print(io::IO, @nospecialize x) = show(io, x)
@@ -919,23 +1070,18 @@ NamedTuple() = NamedTuple{(),Tuple{}}(())
 eval(Core, :(NamedTuple{names}(args::Tuple) where {names} =
              $(Expr(:splatnew, :(NamedTuple{names,typeof(args)}), :args))))
 
-using .Intrinsics: sle_int, add_int
+using .Intrinsics: sle_int, add_int, eq_int, trunc_int, lshr_int, sub_int, shl_int, bitcast, sext_int, zext_int, and_int, or_int, slt_int, xor_int
 
 eval(Core, :((NT::Type{NamedTuple{names,T}})(args::T) where {names, T <: Tuple} =
              $(Expr(:splatnew, :NT, :args))))
 
 # constructors for built-in types
 
-import .Intrinsics: eq_int, trunc_int, lshr_int, sub_int, shl_int, bitcast, sext_int, zext_int, and_int
-
 function is_top_bit_set(x)
     @inline
-    eq_int(trunc_int(UInt8, lshr_int(x, sub_int(shl_int(sizeof(x), 3), 1))), trunc_int(UInt8, 1))
-end
-
-function is_top_bit_set(x::Union{Int8,UInt8})
-    @inline
-    eq_int(lshr_int(x, 7), trunc_int(typeof(x), 1))
+    # the top bit is set iff x is negative as a signed number; Core has no
+    # `zero`, and `xor_int(x, x)` is a zero of any width
+    slt_int(x, xor_int(x, x))
 end
 
 # n.b. This function exists for CUDA to overload to configure error behavior (see #48097)
@@ -944,8 +1090,8 @@ throw_inexacterror(func::Symbol, to, val) = throw(InexactError(func, to, val))
 function check_sign_bit(::Type{To}, x) where {To}
     @inline
     # the top bit is the sign bit of x but "sign bit" sounds better in stacktraces
-    # n.b. if x is signed, then sizeof(x) === sizeof(To), otherwise sizeof(x) >= sizeof(To)
-    is_top_bit_set(x) && throw_inexacterror(sizeof(x) === sizeof(To) ? :convert : :trunc, To, x)
+    # n.b. if x is signed, then bitsizeof(x) === bitsizeof(To), otherwise bitsizeof(x) >= bitsizeof(To)
+    is_top_bit_set(x) && throw_inexacterror(bitsizeof(x) === bitsizeof(To) ? :convert : :trunc, To, x)
     x
 end
 
@@ -975,7 +1121,7 @@ toInt8(x::UInt16)     = checked_trunc_sint(Int8, check_sign_bit(Int8, x))
 toInt8(x::UInt32)     = checked_trunc_sint(Int8, check_sign_bit(Int8, x))
 toInt8(x::UInt64)     = checked_trunc_sint(Int8, check_sign_bit(Int8, x))
 toInt8(x::UInt128)    = checked_trunc_sint(Int8, check_sign_bit(Int8, x))
-toInt8(x::Bool)       = bitcast(Int8, x)
+toInt8(x::Bool)       = zext_int(Int8, x)
 toInt16(x::Int8)      = sext_int(Int16, x)
 toInt16(x::Int16)     = x
 toInt16(x::Int32)     = checked_trunc_sint(Int16, x)
@@ -1030,7 +1176,7 @@ toUInt8(x::UInt16)    = checked_trunc_uint(UInt8, x)
 toUInt8(x::UInt32)    = checked_trunc_uint(UInt8, x)
 toUInt8(x::UInt64)    = checked_trunc_uint(UInt8, x)
 toUInt8(x::UInt128)   = checked_trunc_uint(UInt8, x)
-toUInt8(x::Bool)      = bitcast(UInt8, x)
+toUInt8(x::Bool)      = zext_int(UInt8, x)
 toUInt16(x::Int8)     = sext_int(UInt16, check_sign_bit(UInt16, x))
 toUInt16(x::Int16)    = bitcast(UInt16, check_sign_bit(UInt16, x))
 toUInt16(x::Int32)    = checked_trunc_uint(UInt16, x)
@@ -1128,26 +1274,27 @@ end
 # Bindings for the julia frontend.  The internal jl_parse and jl_lower will call
 # Core._parse and Core._lower respectively (if they are not `nothing`.)
 
-#    Core._parse(text, filename, lineno, offset, options)
+#    Core._parse(text, filename, lineno, offset, options, edition)
 #
 # Parse Julia code from the buffer `text`, starting at `offset` and attributing
-# it to `filename`. `text` may be a `String` or `svec(ptr::Ptr{UInt8},
-# len::Int)` for a raw unmanaged buffer. `options` should be one of `:atom`,
-# `:statement` or `:all`, indicating how much the parser will consume.
+# it to `filename`. `options` should be one of `:atom`, `:statement` or `:all`,
+# indicating how much the parser will consume.
 #
-# `_parse` must return an `svec` containing an `Expr` and the new offset as an
-# `Int`.
+# Return (ast, offset) containing an `Expr` (or `Syntax` on newer versions) and
+# the new offset as an `Int`.
 _parse = nothing
 
-#    Core._lower(code, module, filename="none", linenum=0, world=0xfff..., warn=false)
+#    Core._lower(module, code, world, warn, loc)
 #
 # Lower `code` (usually Expr), returning `svec(e::Any xs::Any...)` where `e` is
 # the lowered code, and `xs` is possible additional information from
 # JuliaLowering (TBD).
 _lower = nothing
+_toplevel_eval = nothing
 
 _setparser!(parser) = setglobal!(Core, :_parse, parser)
 _setlowerer!(lowerer) = setglobal!(Core, :_lower, lowerer)
+_set_toplevel_eval!(f) = setglobal!(Core, :_toplevel_eval, f)
 
 # support for deprecated uses of builtin functions
 _apply(x...) = _apply_iterate(Main.Base.iterate, x...)
@@ -1167,70 +1314,6 @@ struct Pair{A, B}
         @inline
         return new(a::A, b::B)
     end
-end
-
-# TypeApp: lazy type application for typegroup blocks.
-# Represents a single type application step, like UnionAll represents a single where binding.
-# T{P1, P2} is TypeApp(TypeApp(T, P1), P2) -- nested left-to-right.
-# Allowed inside UnionAll; rejected by subtyping/intersection (like free typevars).
-struct TypeApp
-    head::Any            # Type constructor (TypeVar, Type, or outer TypeApp)
-    param::Any           # Single type parameter
-    function TypeApp(@nospecialize(head), @nospecialize(param))
-        return new(head, param)
-    end
-end
-
-# Check if a value contains a TypeApp anywhere in its structure
-function _contains_typeapp(@nospecialize(x))
-    if x isa TypeApp
-        return true
-    end
-    if x isa UnionAll
-        return _contains_typeapp(x.body)
-    end
-    return false
-end
-
-function apply_type_or_typeapp(@nospecialize(tc), @nospecialize params...)
-    # Head is TypeVar/TypeApp => must defer (apply_type requires UnionAll/DataType head)
-    if tc isa TypeVar || tc isa TypeApp
-        # Build nested TypeApp chain: TypeApp(TypeApp(tc, p1), p2), ...
-        n = nfields(params)
-        result = tc
-        i = 1
-        while sle_int(i, n)
-            result = TypeApp(result, getfield(params, i))
-            i = add_int(i, 1)
-        end
-        return result
-    end
-    # Any param contains TypeApp => must defer
-    n = nfields(params)
-    i = 1
-    while sle_int(i, n)
-        if _contains_typeapp(getfield(params, i))
-            # Build nested TypeApp chain for all params
-            result = tc
-            j = 1
-            while sle_int(j, n)
-                result = TypeApp(result, getfield(params, j))
-                j = add_int(j, 1)
-            end
-            return result
-        end
-        i = add_int(i, 1)
-    end
-    # All concrete -- real apply_type
-    return apply_type(tc, params...)
-end
-
-function resolve_typegroup(mod::Module, typevars::SimpleVector, struct_infos::SimpleVector)
-    n = _svec_len(typevars)
-    if n === 0
-        return ()
-    end
-    return ccall(:jl_resolve_typegroup, Any, (Any, Any, Any), mod, typevars, struct_infos)
 end
 
 function _hasmethod(@nospecialize(tt)) # this function has a special tfunc
@@ -1277,18 +1360,35 @@ function typename(a::Union)
 end
 typename(union::UnionAll) = typename(union.body)
 
-# Special inference support to avoid execess specialization of these methods.
+# Special inference support to avoid excess specialization of these methods.
 # TODO: Replace this by a generic heuristic.
 (>:)(@nospecialize(a), @nospecialize(b)) = (b <: a)
 (!==)(@nospecialize(a), @nospecialize(b)) = Intrinsics.not_int(a === b)
 
 include(Core, "optimized_generics.jl")
 
-# Used only be the magic @VERSION macro
-struct MacroSource
-    lno::Any # ::LineNumberNode, but needs to be a pointer
-    syntax_ver::Any # ::VersionNumber =#
-    MacroSource(@nospecialize(lno), @nospecialize(syntax_ver)) = new(lno, syntax_ver)
+const JULIA_EDITIONS = svec(
+    (1, 13),
+    (1, 14),
+    (1, 15),
+    (65535, 65535)
+)
+const OLDEST_EDITION = (1, 13)
+const FLISP_EDITION = (1, 14)
+const EXPERIMENTAL_EDITION = _svec_ref(JULIA_EDITIONS, _svec_len(JULIA_EDITIONS))
+# const LATEST_EDITION, defined later, is the last entry <= VERSION
+
+function set_edition(mod::Module, ed::Tuple{Int, Int})
+    maj = shl_int(UInt32(getfield(ed, 1)), 16)
+    min = UInt32(getfield(ed, 2))
+    n = or_int(maj, min)
+    ccall(:jl_set_module_edition, Nothing, (Any, UInt32), mod, n)
+end
+function get_edition(mod::Module)
+    n = ccall(:jl_get_module_edition, UInt32, (Any,), mod)
+    maj = Int(lshr_int(n, 16))
+    min = Int(trunc_int(UInt16, n))
+    (maj, min)
 end
 
 ccall(:jl_set_istopmod, Cvoid, (Any, Bool), Core, true)

@@ -22,7 +22,7 @@ or early initialization. Other options are handled later by [`exec_options()` in
 `jl_parse_opts()` stores command line options in the [global `jl_options` struct](https://github.com/JuliaLang/julia/blob/master/src/julia.h).
 
 `jl_resolve_sysimg_location()` searches configured paths for the base system image.
-See [Building the Julia system image](@ref Building-the-Julia-system-image).
+See [Julia images](@ref).
 
 If a sysimage is found, it is pre-loaded via [`jl_preload_sysimg()` from `staticdata.c`](https://github.com/JuliaLang/julia/blob/master/src/staticdata.c).
 
@@ -130,7 +130,7 @@ global C pointers to Julia globals defined in `boot.jl`.
 
 From this point on, the code is again uniform, regardless of whether there is a sysimage or not.
 
-Now it runs a loops to call
+Now it runs a loop to call
 [`jl_module_run_initializer()`](https://github.com/JuliaLang/julia/blob/master/src/module.c) for
 each deserialized module to run the `__init__()` function.
 
@@ -139,7 +139,7 @@ is called
 
 !!! sidebar "sysimg"
     If there is a sysimg file, it contains a pre-cooked image of the `Core` and `Main` modules (and
-    whatever else is created by `boot.jl`). See [Building the Julia system image](@ref Building-the-Julia-system-image).
+    whatever else is created by `boot.jl`). See [Julia images](@ref).
 
     [`jl_restore_system_image()`](https://github.com/JuliaLang/julia/blob/master/src/staticdata.c) deserializes
     the saved sysimg into the current Julia runtime environment and initialization continues after
@@ -162,9 +162,7 @@ executes it.
 
 ## `Base._start`
 
-[`Base._start`](https://github.com/JuliaLang/julia/blob/master/base/client.jl) calls [`Base.exec_options`](https://github.com/JuliaLang/julia/blob/master/base/client.jl)
-which calls [`jl_parse_input_line("println("Hello World!")")`](https://github.com/JuliaLang/julia/blob/master/src/ast.c)
-to create an expression object and [`Core.eval(Main, ex)`](@ref Core.eval) to execute the parsed expression `ex` in the module context of `Main`.
+[`Base._start`](https://github.com/JuliaLang/julia/blob/master/base/client.jl) calls [`Base.exec_options`](https://github.com/JuliaLang/julia/blob/master/base/client.jl) which calls [`Meta.parse`](https://github.com/JuliaLang/julia/blob/master/base/meta.jl) to create an expression object and [`Core.eval(Main, ex)`](@ref Core.eval) to execute the parsed expression `ex` in the module context of `Main`.
 
 ## `Core.eval`
 
@@ -188,8 +186,8 @@ Hello World!
 
 | Stack frame                    | Source code     | Notes                                                |
 |:------------------------------ |:--------------- |:---------------------------------------------------- |
-| `jl_uv_write()`                | `jl_uv.c`       | called though [`ccall`](@ref)                        |
-| `julia_write_282942`           | `stream.jl`     | function `write!(s::IO, a::Array{T}) where T`        |
+| `jl_uv_write()`                | `jl_uv.c`       | called through [`ccall`](@ref)                        |
+| `julia_write_282942`           | `stream.jl`     | function `write(s::IO, a::Array{T}) where T`        |
 | `julia_print_284639`           | `ascii.jl`      | `print(io::IO, s::String) = (write(io, s); nothing)` |
 | `jlcall_print_284639`          |                 |                                                      |
 | `jl_apply()`                   | `julia.h`       |                                                      |

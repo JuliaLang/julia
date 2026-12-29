@@ -122,9 +122,10 @@ end
 end
 
 """
-    contains(haystack::AbstractString, needle)
+    contains(haystack::AbstractString, needle::Union{AbstractString,AbstractPattern,AbstractChar})
 
-Return `true` if `haystack` contains `needle`.
+Return `true` if `haystack` contains `needle`. If `needle` is a regular expression, check
+whether `haystack` contains a match.
 This is the same as `occursin(needle, haystack)`, but is provided for consistency with
 `startswith(haystack, needle)` and `endswith(haystack, needle)`.
 
@@ -386,9 +387,7 @@ end
         has_cr = has_lf & two_bytes & (@inbounds(cu[ncu - two_bytes]) == 0x0d)
         ncu - (has_lf + has_cr)
     end
-    off = s isa String ? 0 : s.offset
-    par = s isa String ? s : s.string
-    @inbounds @inline SubString{String}(par, off, len, Val{:noshift}())
+    @inbounds raw_substring(s, 1, len)
 end
 """
     lstrip([pred=isspace,] str::AbstractString)::SubString
@@ -511,6 +510,19 @@ julia> lpad("March", 10)
 """
 lpad(s, n::Integer, p::Union{AbstractChar,AbstractString}=' ') = lpad(string(s)::AbstractString, n, string(p))
 
+# Pad for the last `0 < r < textwidth(p)` columns: the shortest prefix of a string pad
+# covering `r` columns, or the whole char for a char pad. When `r` falls inside a wide
+# character, the pad overshoots the requested width.
+function _pad_remainder(p::AbstractString, r::Int)
+    width = 0
+    for (i, c) in pairs(p)
+        width += Int(textwidth(c))::Int
+        width >= r && return @view p[begin:i]
+    end
+    return SubString(p) # unreachable: caller guarantees r < textwidth(p)
+end
+_pad_remainder(p::AbstractChar, r::Int) = p
+
 function lpad(
     s::Union{AbstractChar,AbstractString},
     n::Integer,
@@ -528,7 +540,7 @@ function lpad(
             (s isa AbstractString && codeunit(s) != UInt8 ? "?" : " (bytes)?"))))
     end
     q, r = divrem(m, l)
-    r == 0 ? stringfn(p^q, s) : stringfn(p^q, first(p, r), s)
+    r == 0 ? stringfn(p^q, s) : stringfn(p^q, _pad_remainder(p, r), s)
 end
 
 """
@@ -568,7 +580,7 @@ function rpad(
             (s isa AbstractString && codeunit(s) != UInt8 ? "?" : " (bytes)?"))))
     end
     q, r = divrem(m, l)
-    r == 0 ? stringfn(s, p^q) : stringfn(s, p^q, first(p, r))
+    r == 0 ? stringfn(s, p^q) : stringfn(s, p^q, _pad_remainder(p, r))
 end
 
 """
@@ -671,12 +683,11 @@ function ctruncate(str::AbstractString, maxwidth::Integer, replacement::Union{Ab
     end
 end
 
-# return whether textwidth(str) <= maxwidth
-function check_textwidth(str::AbstractString, maxwidth::Integer)
+function check_textwidth(str::AbstractString, maxwidth::Integer, charwidth::F = textwidth) where {F}
     # check efficiently for early return if str is wider than maxwidth
     total_width = 0
     for c in str
-        total_width += textwidth(c)
+        total_width += charwidth(c)
         total_width > maxwidth && return false
     end
     return true
@@ -687,9 +698,10 @@ function string_truncate_boundaries(
             maxwidth::Integer,
             replacement::Union{AbstractString,AbstractChar},
             ::Val{mode},
-            prefer_left::Bool = true) where {mode}
+            prefer_left::Bool = true,
+            charwidth::F = textwidth) where {mode,F}
     maxwidth >= 0 || throw(ArgumentError("maxwidth $maxwidth should be non-negative"))
-    check_textwidth(str, maxwidth) && return nothing
+    check_textwidth(str, maxwidth, charwidth) && return nothing
 
     l0, _ = left, right = firstindex(str), lastindex(str)
     width = textwidth(replacement)
@@ -697,7 +709,7 @@ function string_truncate_boundaries(
     rm_width_left, rm_width_right, force_other = 0, 0, false
     @inbounds while true
         if mode === :left || (mode === :center && (!prefer_left || left > l0))
-            rm_width = textwidth(str[right])
+            rm_width = charwidth(str[right])
             if mode === :left || (rm_width_right <= rm_width_left || force_other)
                 force_other = false
                 (width += rm_width) <= maxwidth || break
@@ -708,10 +720,10 @@ function string_truncate_boundaries(
             end
         end
         if mode ∈ (:right, :center)
-            rm_width = textwidth(str[left])
+            rm_width = charwidth(str[left])
             if mode === :left || (rm_width_left <= rm_width_right || force_other)
                 force_other = false
-                (width += textwidth(str[left])) <= maxwidth || break
+                (width += rm_width) <= maxwidth || break
                 rm_width_left += rm_width
                 left = nextind(str, left)
             else
@@ -805,8 +817,11 @@ function iterate(itr::PartitionIterator{<:AbstractString}, state = firstindex(it
     return SubString(itr.c, state, r), nextind(itr.c, r)
 end
 
+# Limits beyond Int's range cannot constrain the number of pieces in a string.
+_split_limit(limit::Integer) = Int(clamp(limit, 0, typemax(Int)))
+
 eachsplit(str::T, splitter; limit::Integer=0, keepempty::Bool=true) where {T<:AbstractString} =
-    SplitIterator(str, splitter, limit, keepempty)
+    SplitIterator(str, splitter, _split_limit(limit), keepempty)
 
 eachsplit(str::T, splitter::Union{Tuple{Vararg{AbstractChar}},AbstractVector{<:AbstractChar},Set{<:AbstractChar}};
           limit::Integer=0, keepempty=true) where {T<:AbstractString} =
@@ -870,7 +885,7 @@ eltype(::Type{<:RSplitIterator{<:SubString{T}}}) where T = SubString{T}
 IteratorSize(::Type{<:RSplitIterator}) = SizeUnknown()
 
 eachrsplit(str::T, splitter; limit::Integer=0, keepempty::Bool=true) where {T<:AbstractString} =
-    RSplitIterator(str, splitter, limit, keepempty)
+    RSplitIterator(str, splitter, _split_limit(limit), keepempty)
 
 eachrsplit(str::T, splitter::Union{Tuple{Vararg{AbstractChar}},AbstractVector{<:AbstractChar},Set{<:AbstractChar}};
           limit::Integer=0, keepempty=true) where {T<:AbstractString} =
@@ -957,7 +972,11 @@ split(str::AbstractString;
     rsplit(s::AbstractString; limit::Integer=0, keepempty::Bool=false)
     rsplit(s::AbstractString, chars; limit::Integer=0, keepempty::Bool=true)
 
-Similar to [`split`](@ref), but starting from the end of the string.
+Similar to [`split`](@ref), but starting from the end of the string. The splits are found
+from right to left (which matters e.g. when `limit` is given), but the substrings are still
+returned in the order in which they appear in `s`.
+
+See also [`eachrsplit`](@ref), which yields the substrings from right to left.
 
 # Examples
 ```jldoctest

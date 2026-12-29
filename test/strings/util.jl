@@ -67,6 +67,18 @@ end
     @test rpad("⟨k|H₁|k̃⟩", 12) |> textwidth == 12
     @test lpad("⟨k|H₁|k⟩", 12) |> textwidth == 12
     @test rpad("⟨k|H₁|k⟩", 12) |> textwidth == 12
+    # wide pad with a remainder: fill whole columns when possible, otherwise
+    # overshoot the requested width
+    @test lpad("x", 6, '🍕') == "🍕🍕🍕x" == lpad("x", 6, "🍕")
+    @test rpad("x", 6, '🍕') == "x🍕🍕🍕" == rpad("x", 6, "🍕")
+    @test lpad('x', 6, '🍕') == "🍕🍕🍕x"
+    @test rpad('x', 6, '🍕') == "x🍕🍕🍕"
+    @test lpad("x", 6, "🍕a") == "🍕a🍕x"
+    @test rpad("x", 6, "🍕a") == "x🍕a🍕"
+    @test lpad("x", 5, "🍕a") == "🍕a🍕x"
+    @test rpad("x", 5, "🍕a") == "x🍕a🍕"
+    @test lpad("x", 7, "a🍕b") == "a🍕ba🍕x"
+    @test rpad("x", 7, "a🍕b") == "xa🍕ba🍕"
     for pad in (rpad, lpad), p in ('\0', "\0", "\0\0", "\u302")
         if ncodeunits(p) == 1
             @test_throws r".*has zero textwidth.*maybe you want.*bytes.*" pad("foo", 10, p)
@@ -177,8 +189,9 @@ end
     for n in [7,8]
         @test collect(Iterators.partition("foobars",n))[1]=="foobars"
     end
+    @test collect(Iterators.partition("∀ϵ∃Δ",typemax(Int))) == ["∀ϵ∃Δ"]
 
-    # HOWEVER enumerate explicitly slices String "atoms" so `Chars` are returned
+    # HOWEVER enumerate explicitly slices String "atoms" so `Tuple{Int, Char}` pairs are returned
     let v=collect(Iterators.partition(enumerate("foobars"),1))
         @test v==Vector{Tuple{Int64, Char}}[[(1, 'f')],[(2, 'o')],[(3, 'o')],[(4, 'b')],[(5, 'a')],[(6, 'r')], [(7, 's')]]
     end
@@ -279,6 +292,26 @@ end
           split("α β γ", isspace) == rsplit("α β γ", isspace) == ["α","β","γ"]
     @test split("ö.", ".") == rsplit("ö.", ".") == ["ö",""]
     @test split("α β γ", "β") == rsplit("α β γ", "β") == ["α "," γ"]
+end
+
+@testset "split limits with non-Int integers" begin
+    # Integer limits should work in both directions, including outside the Int range.
+    @test split("a,b,c", ","; limit=Int32(2)) == ["a", "b,c"]
+    @test rsplit("a,b,c", ","; limit=Int32(2)) == ["a,b", "c"]
+    for f in (split, rsplit, eachsplit, eachrsplit)
+        for limit in (Int32(2), UInt(2), big(2))
+            for delimiter in (",", ',', isequal(','))
+                @test collect(f("a,,b,c", delimiter; limit, keepempty=false)) ==
+                      collect(f("a,,b,c", delimiter; limit=2, keepempty=false))
+            end
+            @test collect(f("a b c"; limit)) == collect(f("a b c"; limit=2))
+            @test collect(f("a,b,c", ","; limit=one(limit))) ==
+                  collect(f("a,b,c", ","; limit=1))
+        end
+        for limit in (big(2)^100, typemax(UInt), -big(2)^100, typemin(Int))
+            @test collect(f("a,b,c", ","; limit)) == collect(f("a,b,c", ","; limit=0))
+        end
+    end
 end
 
 @testset "eachrsplit" begin

@@ -35,7 +35,7 @@ index e4431eeb..07cae852 100644
 +unw_ensure_tls (void)
 +{
 +#if defined(HAVE___CACHE_PER_THREAD) && HAVE___CACHE_PER_THREAD
-+  static _Thread_local int alloc_trigger;
++  static _Thread_local volatile int alloc_trigger;
 +  alloc_trigger = 1;
 +  return alloc_trigger;
 +#else

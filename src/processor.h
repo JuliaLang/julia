@@ -34,7 +34,7 @@ typedef struct _jl_image_fptrs_t {
     // function pointers
     void **ptrs;
 
-    // Following fields contains the information about the selected target.
+    // Following fields contain the information about the selected target.
     // All of these fields are 0 if the selected targets have all the functions cloned.
     // Instead the offsets are stored in `nptrs` and `ptrs`.
 
@@ -43,7 +43,7 @@ typedef struct _jl_image_fptrs_t {
     // function pointer of cloned functions
     void **clone_ptrs;
     // sorted indices of the cloned functions (including the tag bit)
-    const uint32_t *clone_idxs;
+    uint32_t *clone_idxs;
 } jl_image_fptrs_t;
 
 struct _jl_image_t {
@@ -53,6 +53,7 @@ struct _jl_image_t {
     uint32_t ngvars;
     jl_image_fptrs_t fptrs;
     void **jl_small_typeof;
+    const void *coverage; // jl_image_coverage_t *, if built with coverage counters
 };
 
 // The header for each image
@@ -180,32 +181,42 @@ jl_image_t jl_load_pkgimg(jl_image_buf_t image);
 void jl_set_sysimage_cpu_target(const char *cpu_target) JL_NOTSAFEPOINT;
 
 // Return the name of the host CPU as a julia string.
-JL_DLLEXPORT jl_value_t *jl_get_cpu_name(void);
+JL_DLLEXPORT jl_value_t *jl_get_cpu_name(void) JL_CANSAFEPOINT;
 // Return the features of the host CPU as a julia string.
-JL_DLLEXPORT jl_value_t *jl_get_cpu_features(void);
+JL_DLLEXPORT jl_value_t *jl_get_cpu_features(void) JL_CANSAFEPOINT;
 // Return the CPU target string used to build the current sysimage
-JL_DLLEXPORT jl_value_t *jl_get_sysimage_cpu_target(void);
-// Dump the name and feature set of the host CPU
-JL_DLLEXPORT jl_value_t *jl_cpu_has_fma(int bits);
+JL_DLLEXPORT jl_value_t *jl_get_sysimage_cpu_target(void) JL_CANSAFEPOINT;
 // Check if the CPU has native FMA instructions;
 // For debugging only
+JL_DLLEXPORT jl_value_t *jl_cpu_has_fma(int bits);
+// Check if codegen for the JIT target enables every LLVM feature in the
+// comma-separated list `features`
+JL_DLLEXPORT int jl_cpu_has_features(const char *features) JL_NOTSAFEPOINT;
+// Return the LLVM features (comma-separated) of the host architecture that codegen
+// can enable: hardware features that are usable outside the kernel
+JL_DLLEXPORT jl_value_t *jl_cpu_codegen_features(void) JL_CANSAFEPOINT;
+// Return the features listed by jl_cpu_codegen_features (comma-separated) that a
+// clone targeting `cpu_name` is compiled with, or `nothing` if the name is unknown
+JL_DLLEXPORT jl_value_t *jl_cpu_target_features(const char *cpu_name) JL_CANSAFEPOINT;
+// Dump the name and feature set of the host CPU
 JL_DLLEXPORT void jl_dump_host_cpu(void);
-JL_DLLEXPORT jl_value_t* jl_check_pkgimage_clones(char* data);
+JL_DLLEXPORT jl_value_t* jl_check_pkgimage_clones(char* data) JL_CANSAFEPOINT;
 
-JL_DLLEXPORT int32_t jl_set_zero_subnormals(int8_t isZero);
-JL_DLLEXPORT int32_t jl_get_zero_subnormals(void);
-JL_DLLEXPORT int32_t jl_set_default_nans(int8_t isDefault);
-JL_DLLEXPORT int32_t jl_get_default_nans(void);
+JL_DLLEXPORT int32_t jl_set_zero_subnormals(int8_t isZero) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int32_t jl_get_zero_subnormals(void) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int32_t jl_set_default_nans(int8_t isDefault) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int32_t jl_get_default_nans(void) JL_NOTSAFEPOINT;
 
 /**
  * System image contents.
  *
- * These symbols are typically dummy values, unless statically linking
- * libjulia-* and the sysimage together (see null_sysimage.c), in which
- * case they allow accessing the local copy of the sysimage.
+ * Defined by the sysimage and only referenced when it is statically linked
+ * with libjulia-internal (JL_LIBRARY_STATIC); see get_image_buf in staticdata.c.
  **/
-typedef void jl_image_unpack_func_t(void *handle, jl_image_buf_t *image);
-extern jl_image_unpack_func_t *jl_image_unpack;
+typedef void (JL_NOTSAFEPOINT *jl_image_unpack_func_t)(void *handle, jl_image_buf_t *image);
+#ifdef JL_LIBRARY_STATIC
+extern jl_image_unpack_func_t jl_image_unpack;
+#endif
 
 /**
  * CPU name and feature string for LLVM.
@@ -286,8 +297,9 @@ extern "C" JL_DLLEXPORT jl_llvm_target_t jl_get_llvm_target(const char *cpu_targ
  */
 extern "C" JL_DLLEXPORT jl_llvm_target_t jl_get_llvm_disasm_target(void) JL_NOTSAFEPOINT;
 
-extern "C" JL_DLLEXPORT jl_value_t* jl_reflect_clone_targets();
-extern "C" JL_DLLEXPORT jl_value_t *jl_feature_bits_to_string(const uint8_t *bits, int32_t nwords);
+extern "C" JL_DLLEXPORT jl_value_t* jl_reflect_clone_targets() JL_CANSAFEPOINT;
+extern "C" JL_DLLEXPORT int32_t jl_get_sysimage_matched_target_index(void)  JL_CANSAFEPOINT;
+extern "C" JL_DLLEXPORT jl_value_t *jl_feature_bits_to_string(const uint8_t *bits, int32_t nwords) JL_CANSAFEPOINT;
 #endif
 
 #endif

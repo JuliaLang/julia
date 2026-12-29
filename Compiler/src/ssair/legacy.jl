@@ -5,7 +5,7 @@
     inflate_ir!(ci::CodeInfo, sptypes::Vector{VarState}, argtypes::Vector{Any}) -> ir::IRCode
 
 Inflates `ci::CodeInfo`-IR to `ir::IRCode`-format.
-This should be used with caution as it is a in-place transformation where the fields of
+This should be used with caution as it is an in-place transformation where the fields of
 the original `ci::CodeInfo` are modified.
 """
 function inflate_ir!(ci::CodeInfo, mi::MethodInstance)
@@ -38,9 +38,9 @@ function inflate_ir!(ci::CodeInfo, sptypes::Vector{VarState}, argtypes::Vector{A
     nstmts = length(code)
     ssavaluetypes = ci.ssavaluetypes
     if !isa(ssavaluetypes, Vector{Any})
-        ssavaluetypes = Any[ Any for i = 1:ssavaluetypes::Int ]
+        ssavaluetypes = Any[ Any for _ = 1:ssavaluetypes::Int ]
     end
-    info = CallInfo[NoCallInfo() for i = 1:nstmts]
+    info = CallInfo[NoCallInfo() for _ = 1:nstmts]
     di = DebugInfoStream(nothing, ci.debuginfo, nstmts)
     stmts = InstructionStream(code, ssavaluetypes, info, di.codelocs, ci.ssaflags)
     meta = Expr[]
@@ -64,7 +64,7 @@ function inflate_ir(ci::CodeInfo)
     isa(parent, MethodInstance) && return inflate_ir(ci, parent)
     # XXX the length of `ci.slotflags` may be different from the actual number of call
     # arguments, but we really don't know that information in this case
-    argtypes = Any[ Any for i = 1:length(ci.slotflags) ]
+    argtypes = Any[ Any for _ = 1:length(ci.slotflags) ]
     return inflate_ir(ci, VarState[], argtypes)
 end
 
@@ -97,6 +97,13 @@ function replace_code_newstyle!(ci::CodeInfo, ir::IRCode)
             code[i] = GotoNode(first(ir.cfg.blocks[stmt.label].stmts))
         elseif isa(stmt, GotoIfNot)
             code[i] = GotoIfNot(stmt.cond, first(ir.cfg.blocks[stmt.dest].stmts))
+        elseif isa(stmt, PhiNode) && isempty(stmt.edges)
+            # The value of a φ-node without edges is never used at run time, even where another φ-node
+            # or a `Core.ifelse` still has it as an operand. The φ-node must not stay, since `code`
+            # doesn't store where blocks start. If the block before falls through and nothing jumps to
+            # this one, only an edge of a φ-node shows that it starts here. An empty φ-node would then
+            # be in the middle of the block before.
+            code[i] = nothing
         elseif isa(stmt, PhiNode)
             code[i] = PhiNode(Int32[edge == 0 ? 0 : last(ir.cfg.blocks[edge].stmts) for edge in stmt.edges], stmt.values)
         elseif isa(stmt, EnterNode)

@@ -8,6 +8,27 @@ include $(JULIAHOME)/deps/llvm-ver.make
 
 TAGGED_RELEASE_BANNER := ""
 
+# Build metadata tag for a build that behaves differently from a regular build of the
+# same source (e.g. `opt` for the PGO/LTO builds of `contrib/optimized`).  It is shown
+# as `+tag` after the version in the banner and in `versioninfo()`.
+JULIA_BUILD_VARIANT :=
+
+# Extended platform tags (`-key+value`) describing this build, appended to the host
+# triplet after the detected compiler ABI tags.  Currently records which sanitizer
+# (if any) this build uses, so that `HostPlatform()` selects matching sanitized artifacts
+BUILD_EXT_TAGS :=
+ifeq ($(SANITIZE),1)
+ifeq ($(SANITIZE_MEMORY_ORIGINS),1)
+BUILD_EXT_TAGS := -sanitize+memory_retval_origins
+else ifeq ($(SANITIZE_MEMORY),1)
+BUILD_EXT_TAGS := -sanitize+memory_retval
+else ifeq ($(SANITIZE_ADDRESS),1)
+BUILD_EXT_TAGS := -sanitize+address
+else ifeq ($(SANITIZE_THREAD),1)
+BUILD_EXT_TAGS := -sanitize+thread
+endif
+endif
+
 all: $(addprefix $(BUILDDIR)/,pcre_h.jl errno_h.jl build_h.jl.phony features_h.jl file_constants.jl uv_constants.jl version_git.jl.phony)
 
 PCRE_CONST := 0x[0-9a-fA-F]+|[0-9]+|\([\-0-9]+\)
@@ -68,6 +89,7 @@ endif
 	@printf "%s\n" "const libllvm_name = \"$(LLVM_SHARED_LIB_NAME)\"" >> $@
 	@printf "%s\n" "const VERSION_STRING = \"$(JULIA_VERSION)\"" >> $@
 	@printf "%s\n" "const TAGGED_RELEASE_BANNER = \"$(TAGGED_RELEASE_BANNER)\"" >> $@
+	@printf "%s\n" "const BUILD_VARIANT = \"$(JULIA_BUILD_VARIANT)\"" >> $@
 	@printf "%s\n" "const SYSCONFDIR = "$(call shell_escape,$(call julia_escape,$(call normalize_path,$(sysconfdir_rel)))) >> $@
 	@printf "%s\n" "const DATAROOTDIR = "$(call shell_escape,$(call julia_escape,$(call normalize_path,$(datarootdir_rel)))) >> $@
 	@printf "%s\n" "const DOCDIR = "$(call shell_escape,$(call julia_escape,$(call normalize_path,$(docdir_rel)))) >> $@
@@ -77,17 +99,21 @@ endif
 	@printf "%s\n" "const PRIVATE_LIBEXECDIR = "$(call shell_escape,$(call julia_escape,$(call normalize_path,$(private_libexecdir_rel)))) >> $@
 	@printf "%s\n" "const INCLUDEDIR = "$(call shell_escape,$(call julia_escape,$(call normalize_path,$(includedir_rel)))) >> $@
 	@printf "%s\n" "const SOURCEDIR = "$(call shell_escape,$(call julia_escape,$(call normalize_path,$(shell echo $(call cygpath_w,$(JULIAHOME)))))) >> $@
-ifeq ($(DARWIN_FRAMEWORK), 1)
-	@printf "%s\n" "const DARWIN_FRAMEWORK = true" >> $@
-	@printf "%s\n" "const DARWIN_FRAMEWORK_NAME = \"$(FRAMEWORK_NAME)\"" >> $@
-else
-	@printf "%s\n" "const DARWIN_FRAMEWORK = false" >> $@
-endif
 ifeq ($(OS), Darwin)
 	@printf "%s\n" "const MACOS_PRODUCT_VERSION = \"$(shell sw_vers -productVersion)\"" >> $@
 	@printf "%s\n" "const MACOS_PLATFORM_VERSION = \"$(shell xcrun --sdk macosx --show-sdk-version)\"" >> $@
 endif
 	@printf "%s\n" "const BUILD_TRIPLET = \"$(BB_TRIPLET_LIBGFORTRAN_CXXABI)\"" >> $@
+	@printf "%s\n" "const BUILD_EXT_TAGS = \"$(BUILD_EXT_TAGS)\"" >> $@
+	@printf "%s\n" "const COMPRESS_PKGIMAGE_DEBUG_SECTIONS = \"$(COMPRESS_PKGIMAGE_DEBUG_SECTIONS)\"" >> $@
+
+	@# From `JL_RUNTIME_LIBS` in Make.inc. A trailing `*` marks a prefix.
+	@printf "%s\n" "const RUNTIME_LIBRARY_NAMES = String[" >> $@
+	@$(foreach lib,$(JL_RUNTIME_LIBS),printf "%s\n" "    \"$(lib)\"," >> $@;)
+	@printf "%s\n" "]" >> $@
+	@printf "%s\n" "const CODEGEN_LIBRARY_NAMES = String[" >> $@
+	@$(foreach lib,$(JL_RUNTIME_CODEGEN_LIBS),printf "%s\n" "    \"$(lib)\"," >> $@;)
+	@printf "%s\n" "]" >> $@
 
 	@# This to ensure that we always rebuild this file, but only when it is modified do we touch build_h.jl,
 	@# ensuring we rebuild the system image as infrequently as possible
@@ -186,6 +212,21 @@ SYMLINK_SYSTEM_LIBRARIES += symlink_$2
 endif
 endef
 
+# Also create an unversioned `lib<name>` symlink next to the versioned one
+# created by `symlink_system_library`, for libraries that must be resolvable
+# via `-l<name>` (which only matches unversioned names).
+define symlink_system_library_unversioned
+symlink_$2_unversioned: $$(build_private_libdir)/$2.$$(SHLIB_EXT)
+$$(build_private_libdir)/$2.$$(SHLIB_EXT): | $$(build_private_libdir)/$$(libname_$2)
+	@if [ -e "$$(build_private_libdir)/$$(libname_$2)" ]; then \
+		printf "ln -sf %s %s\n" "$$(libname_$2)" "$$@" && \
+		ln -sf "$$(libname_$2)" "$$@"; \
+	fi
+ifneq ($$(USE_SYSTEM_$1),0)
+SYMLINK_SYSTEM_LIBRARIES += symlink_$2_unversioned
+endif
+endef
+
 # libexec executables
 symlink_p7zip: $(build_private_libexecdir)/7z$(EXE)
 
@@ -198,6 +239,25 @@ $(build_private_libexecdir)/7z$(EXE):
 	[ -e "$(7Z_PATH)" ] && \
 	rm -f "$@" && \
 	ln -sf "$(7Z_PATH)" "$@"
+
+symlink_zstd: $(build_private_libexecdir)/zstd$(EXE)
+symlink_zstdmt: $(build_private_libexecdir)/zstdmt$(EXE)
+
+ifneq ($(USE_SYSTEM_ZSTD),0)
+SYMLINK_SYSTEM_LIBRARIES += symlink_zstd symlink_zstdmt
+ZSTD_PATH := $(shell which zstd$(EXE))
+ZSTDMT_PATH := $(shell which zstdmt$(EXE))
+endif
+
+$(build_private_libexecdir)/zstd$(EXE):
+	[ -e "$(ZSTD_PATH)" ] && \
+	rm -f "$@" && \
+	ln -sf "$(ZSTD_PATH)" "$@"
+
+$(build_private_libexecdir)/zstdmt$(EXE):
+	[ -e "$(ZSTDMT_PATH)" ] && \
+	rm -f "$@" && \
+	ln -sf "$(ZSTDMT_PATH)" "$@"
 
 symlink_llvm_utils: $(build_depsbindir)/lld$(EXE) $(build_depsbindir)/dsymutil$(EXE)
 
@@ -218,12 +278,6 @@ $(build_depsbindir)/dsymutil$(EXE):
 	ln -sf "$(DSYMUTIL_PATH)" "$@"
 
 # the following excludes: libuv.a, libutf8proc.a
-
-ifneq ($(USE_SYSTEM_LIBM),0)
-$(eval $(call symlink_system_library,LIBM,$(LIBMNAME)))
-else ifneq ($(USE_SYSTEM_OPENLIBM),0)
-$(eval $(call symlink_system_library,OPENLIBM,$(LIBMNAME)))
-endif
 
 # On macOS, libgcc_s has soversion 1.1 always on aarch64 and only for GCC 12+
 # (-> libgfortran 5) on x86_64
@@ -249,6 +303,14 @@ $(eval $(call symlink_system_library,CSL,libssp,0,ALLOW_FAILURE))
 $(eval $(call symlink_system_library,CSL,libatomic,1,ALLOW_FAILURE))
 $(eval $(call symlink_system_library,CSL,libgomp,1,ALLOW_FAILURE))
 $(eval $(call symlink_system_library,CSL,libquadmath,0,ALLOW_FAILURE))
+# Base.Linking links pkgimages with `-lgcc_s` and `-latomic`, which only match
+# unversioned library names, so create those too (#63094)
+ifneq ($(OS),Darwin)
+ifneq ($(OS),WINNT)
+$(eval $(call symlink_system_library_unversioned,CSL,libgcc_s))
+$(eval $(call symlink_system_library_unversioned,CSL,libatomic))
+endif
+endif
 $(eval $(call symlink_system_library,PCRE,libpcre2-8))
 $(eval $(call symlink_system_library,DSFMT,libdSFMT))
 $(eval $(call symlink_system_library,LIBBLASTRAMPOLINE,libblastrampoline))
@@ -264,6 +326,7 @@ $(eval $(call symlink_system_library,LIBSSH2,libssh2))
 $(eval $(call symlink_system_library,NGHTTP2,libnghttp2))
 $(eval $(call symlink_system_library,CURL,libcurl))
 $(eval $(call symlink_system_library,LIBGIT2,libgit2))
+$(eval $(call symlink_system_library,LIBPICOSAT,libpicosat))
 $(eval $(call symlink_system_library,LIBSUITESPARSE,libamd))
 $(eval $(call symlink_system_library,LIBSUITESPARSE,libcamd))
 $(eval $(call symlink_system_library,LIBSUITESPARSE,libccolamd))

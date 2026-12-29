@@ -365,7 +365,7 @@ end
     @test all(A[5:15:120] .== -1)
     @test @inferred(strides(sA)) == (1,3,15)
     @test stride(sA,3) == 15
-    @test stride(sA,4) == 120
+    @test stride(sA,4) == 136
     test_bounds(sA)
     sA = view(A, 1:3, 1:5, 5)
     sA[1:3,1:5] .= -2
@@ -376,6 +376,7 @@ end
     @test all(A[:,:,5] .== 4)
     @test @inferred(strides(sA)) == (1,3)
     test_bounds(sA)
+    @test stride(view(A, 1, 2, 3), 1) == 1
     sA = view(A, 1:3, 3:3, 2:5)
     @test size(sA) == (3,1,4)
     @test axes(sA) === (Base.OneTo(3), Base.OneTo(1), Base.OneTo(4))
@@ -608,6 +609,32 @@ end
     B = view(A, :, :)
     @test parent(B) === A
     @test parent(view(B, 0x1, :)) === parent(view(B, 0x1, :)) === A
+end
+
+@testset "views with non-Int range indices" begin
+    A = collect(reshape(1.0:24.0, 4, 6))
+    @test @inferred(view(A, 1, UInt64(1):UInt64(2))) == A[1, 1:2]
+
+    v = view(vec(A), UInt64(1):UInt64(2):UInt64(5))
+    @test collect(v) == vec(A)[1:2:5]
+    @test strides(v) === (2,)
+    check_strided_get(v)
+
+    v = view(A, UInt64(2):UInt64(3), UInt64(4):UInt64(5))
+    @test strides(v) === (1, 4)
+    big_v = view(vec(A), big(1):big(2):big(5))
+    @test strides(big_v) === (2,)
+
+    # views of a non-contiguous strided parent
+    S = Strider(collect(1.0:24.0), (2, 8), (2, 3))
+    sv = view(S, big(1):big(2), big(1):big(3))
+    @test strides(sv) === (2, 8)
+    check_strided_get(sv)
+
+    R = reshape(UInt64(1):UInt64(2):UInt64(15), 2, 4)
+    @test view(vec(A), R) == vec(A)[R]
+
+    @test_throws BoundsError view(vec(A), typemax(UInt):typemax(UInt))
 end
 
 @testset "issue #15168" begin
@@ -844,6 +871,13 @@ end
     @test @inferred(Base.unaliascopy(V))::typeof(V) == V == A[i1, 1:5, i2, i3]
     V = view(A, i1, 1:5, i3, i2)
     @test @inferred(Base.unaliascopy(V))::typeof(V) == V == A[i1, 1:5, i3, i2]
+    # more indices than their element type can count
+    a = collect(1:256)
+    i4 = repeat(UInt8[3, 2], 128)
+    V = view(a, i4)
+    @test @inferred(Base.unaliascopy(V))::typeof(V) == V == a[i4]
+    @views a[1:256] .= a[i4]
+    @test a == i4
 
     @testset "custom ranges" begin
         struct MyStepRange{T} <: OrdinalRange{T,T}
@@ -1100,6 +1134,17 @@ end
     @test Base.mightalias(@view(C[begin:2:end, :, 1]), view(A, :, :, 2)) # This is overly conservative
 end
 
+@testset "aliasing checks with arrays of CartesianIndex" begin
+    M = [1 2 3; 4 5 6; 7 8 9]
+    inds = [CartesianIndex(3, 3), CartesianIndex(2, 2), CartesianIndex(1, 1)]
+    for row in (1, 1:1, [1]), I in (inds, StepRangeLen(inds[1], CartesianIndex(-1, -1), 3))
+        @test Base.mightalias(view(M, row, :), view(M, I))
+        @test Base.mightalias(view(M, I), view(M, row, :))
+    end
+    @views M[1, :] .= M[inds]
+    @test M == [9 5 1; 4 5 6; 7 8 9]
+end
+
 @testset "aliasing check with reshaped subarrays" begin
     C = rand(2,1)
     V1 = @view C[1, :]
@@ -1210,4 +1255,19 @@ end
 @testset "copyto! @inbounds propagation" begin
     @test @inbounds(copyto!(Vector{Int}(undef, 10), 1, collect(1:10), 1, 10)) == 1:10
     @test_throws BoundsError copyto!(Vector{Int}(undef, 5), 1, collect(1:10), 1, 10)
+end
+
+@testset "strided views with reshaped range indices" begin
+    # A reshaped range with any constant step (not just unit step) is a valid
+    # strided index.
+    B = collect(1.0:100.0)
+    @testset "reshaped range $(R.parent)" for R in (reshape(3:14, 3, 4),
+                                                    reshape(1:2:16, 2, 4),
+                                                    reshape(16:-2:1, 2, 4),
+                                                    reshape(big(1):big(2):big(16), 2, 4))
+        v = view(B, R)
+        @test strides(v) isa NTuple{2,Int}
+        @test strides(v) == (step(R.parent), size(R, 1)*step(R.parent))
+        check_strided_get(v)
+    end
 end
