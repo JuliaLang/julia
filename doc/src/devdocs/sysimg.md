@@ -582,12 +582,13 @@ The following import types exist:
   | `type`         | 4     | `IMPORT_SINGLETON`                               |
   | `import_index` | 60    | Index of the datatype's `IMPORT_DATATYPE` import (must be smaller) |
 
-- `IMPORT_DATATYPE` (5), `IMPORT_METHOD_INSTANCE` (6) and `IMPORT_BINDING` (7) -
+- `IMPORT_DATATYPE` (5), `IMPORT_METHOD_INSTANCE` (6), `IMPORT_BINDING` (7) and
+  `IMPORT_CALL_ABI` (8) -
   resolves to an object that must be created by the loader.
 
   | Field         | Width | Notes                                                    |
   |:--------------|-------|:---------------------------------------------------------|
-  | `type`        | 4     | One of the three types above                             |
+  | `type`        | 4     | One of the four types above                              |
   | `record`      | 60    | Offset of the object's record in the auxdata section     |
 
   If we know a DataType, MethodInstance, or Binding is owned by the image, we
@@ -599,7 +600,7 @@ The following import types exist:
   The DataType's `parameters` might depend on some imports.  They must have a
   lower index than the `IMPORT_DATATYPE`.
 
-- `IMPORT_SPECPTR` (8) - resolves to the `specptr` of a `CodeInstance` in a
+- `IMPORT_SPECPTR` (9) - resolves to the `specptr` of a `CodeInstance` in a
   dependency image.
 
   | Field    | Width | Notes                                        |
@@ -654,6 +655,15 @@ auxdata record:
   |:-------|:---------|
   | `mod`  | reloc    |
   | `name` | reloc    |
+
+- `IMPORT_CALL_ABI`
+
+  | Field     | Encoding |
+  |:----------|:---------|
+  | `sigt`    | reloc    |
+  | `rt`      | reloc    |
+  | `specsig` | u32      |
+  | `kind`    | u32      |
 
 ##### Binds section
 
@@ -737,6 +747,8 @@ The action for an object in the fixup_objs section depends on its type:
 | `Module`s                                                              | Set the high 64 bits of the build ID to the `checksum`, and, in incremental images, register its `using`s |
 | `MethodInstance`s of methods owned by another image (incremental only) | Insert into the method's specializations                                                                  |
 | `CancellationTokenSource`s                                             | Attach to its parents, and take on their cancellation state                                               |
+| `CallABI`s (system images only) and `DispatchTrampoline`s              | Insert into the cache                                                                                     |
+| `ABIAdapter`s                                                          | Insert into the cache, if native code is used                                                             |
 | `Method`s, `TypeMapEntry`s and `CodeInstance`s (incremental only)      | Activate once the image is loaded                                                                         |
 
 ##### Fptrs section

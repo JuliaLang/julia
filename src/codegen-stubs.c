@@ -22,6 +22,7 @@ JL_DLLEXPORT void jl_get_llvm_gvs_fallback(void *native_code, size_t *num, void 
 JL_DLLEXPORT void jl_get_llvm_gv_inits_fallback(void *native_code, size_t *num, void **inits) UNAVAILABLE
 JL_DLLEXPORT void jl_get_llvm_external_fns_fallback(void *native_code, size_t *num_els, jl_code_instance_t *fns) UNAVAILABLE
 JL_DLLEXPORT void jl_get_llvm_cis_fallback(void *native_code, size_t *num_els, jl_code_instance_t **CIs) UNAVAILABLE
+JL_DLLEXPORT void jl_get_llvm_adapters_fallback(void *native_code, size_t *num_els, jl_emitted_adapter_t *adapters) UNAVAILABLE
 
 JL_DLLEXPORT jl_value_t *jl_dump_method_asm_fallback(jl_method_instance_t *linfo, size_t world,
         char emit_mc, char getwrapper, const char* asm_variant, const char *debuginfo, char binary) UNAVAILABLE
@@ -171,6 +172,7 @@ JL_DLLEXPORT void jl_get_function_id_fallback(void *native_code, jl_code_instanc
         int32_t *func_idx, int32_t *specfunc_idx) UNAVAILABLE
 
 
+
 JL_DLLEXPORT void *jl_get_llvm_function_fallback(void *native_code, uint32_t idx) UNAVAILABLE
 
 JL_DLLEXPORT LLVMOrcThreadSafeModuleRef jl_get_llvm_module_fallback(void *native_code) UNAVAILABLE
@@ -195,7 +197,20 @@ JL_DLLEXPORT uint64_t jl_getUnwindInfo_fallback(uint64_t dwAddr) JL_NOTSAFEPOINT
 
 JL_DLLEXPORT void jl_register_passbuilder_callbacks_fallback(void *PB) { }
 
-JL_DLLEXPORT void *jl_jit_abi_converter_fallback(jl_task_t *ct, jl_abi_t from_abi, jl_code_instance_t *codeinst) UNAVAILABLE
+JL_DLLEXPORT void *jl_jit_abi_converter_fallback(jl_task_t *ct, jl_call_abi_t *from_abi, jl_code_instance_t *codeinst, jl_value_t **invokee) JL_CANSAFEPOINT
+{
+    // Only adapters from loaded images are available. If there is none for `codeinst`,
+    // use the dynamic-dispatch adapter instead (see #61949).
+    (void)ct;
+    void *f = jl_lookup_abi_adapter(from_abi, codeinst, NULL, NULL, NULL, invokee);
+    if (f == NULL && codeinst != NULL)
+        f = jl_lookup_abi_adapter(from_abi, NULL, NULL, NULL, NULL, invokee);
+    if (f != NULL)
+        return f;
+    jl_errorf("cfunction: no ABI adapter is available for this signature in a build without "
+              "codegen (none was compiled into a loaded image)");
+    return NULL;
+}
 
 //LLVM C api to the julia JIT
 JL_DLLEXPORT void* JLJITGetLLVMOrcExecutionSession_fallback(void* JIT) UNAVAILABLE

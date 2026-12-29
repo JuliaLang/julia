@@ -59,4 +59,6 @@ outdir = ARGS[1]
     @test lines[38] == "mpfr: 1.4142135623730951 2.718281828459045 33333333333333333333"
     @test lines[39] == "regex: 12 beta one,two,three a#b#c# true"
     @test lines[40] == "sigint: 3"
+    @test lines[41] == "cfunc: 42"
+    @test lines[42] == "cfunc_any: 7"
 end

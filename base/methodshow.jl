@@ -384,6 +384,41 @@ show(io::IO, ms::MethodList) = show_method_table(io, ms)
 show(io::IO, ::MIME"text/plain", ms::MethodList) = show_method_table(io, ms)
 show(io::IO, mt::Core.MethodTable) = print(io, mt.module, ".", mt.name, " is a Core.MethodTable with ", length(mt), " methods.")
 
+# Call `f` on each `CallABI` in an `ABIAdapterCache`, or on each `DispatchTrampoline` in a `DispatchTrampolineCache`
+function _foreach_cache_item(f, c::Union{Core.ABIAdapterCache, Core.DispatchTrampolineCache})
+    tm = getfield(c, :cache)
+    tm === nothing || visit(tm) do @nospecialize item
+        while true
+            f(item)
+            isdefined(item, :next, :acquire) || break
+            item = getfield(item, :next, :acquire)
+        end
+    end
+    nothing
+end
+
+# Total `ABIAdapter`s or `DispatchTrampoline`s in a cache
+function _cache_item_count(c::Core.ABIAdapterCache)
+    total = Ref(0)
+    _foreach_cache_item(c) do abi
+        total[] += isdefined(abi, :unspecialized, :acquire)
+        if isdefined(abi, :adapters, :acquire)
+            table = getfield(abi, :adapters, :acquire)::Memory{Any} # alternating keys and values
+            total[] += count(i -> isassigned(table, i), 2:2:length(table))
+        end
+    end
+    return total[]
+end
+function _cache_item_count(c::Core.DispatchTrampolineCache)
+    total = Ref(0)
+    _foreach_cache_item(_ -> (total[] += 1), c)
+    return total[]
+end
+show(io::IO, c::Core.ABIAdapterCache) = print(io, "Core.ABIAdapterCache with ",
+    _cache_item_count(c), " adapters.")
+show(io::IO, c::Core.DispatchTrampolineCache) = print(io, "Core.DispatchTrampolineCache with ",
+    _cache_item_count(c), " trampolines.")
+
 function inbase(m::Module)
     if m == Base
         true

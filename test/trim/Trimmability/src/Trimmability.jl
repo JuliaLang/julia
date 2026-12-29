@@ -278,6 +278,16 @@ end
     println(Core.stdout, "sigint: ", y)
 end
 
+cfunc_target(x::Cint) = x + Cint(1)
+cfunc_any(@nospecialize(x)) = Cint(7)
+
+function _test_cfunction()
+    cf1 = @cfunction(cfunc_target, Cint, (Cint,))
+    println(Core.stdout, "cfunc: ", GC.@preserve cf1 ccall(Base.unsafe_convert(Ptr{Cvoid}, cf1), Cint, (Cint,), Cint(41)))
+    cf2 = @cfunction(cfunc_any, Cint, (Any,))
+    println(Core.stdout, "cfunc_any: ", GC.@preserve cf2 ccall(Base.unsafe_convert(Ptr{Cvoid}, cf2), Cint, (Any,), 1.5))
+end
+
 function @main(args::Vector{String})::Cint
     println(Core.stdout, str())
     println(Core.stdout, PROGRAM_FILE)
@@ -341,6 +351,7 @@ function @main(args::Vector{String})::Cint
     _test_mpfr()
     _test_regex()
     _test_sigint(length(args))
+    _test_cfunction()
 
     Base.donotdelete(reshape([1,2,3],:,1,1))
 
