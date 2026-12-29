@@ -891,6 +891,8 @@ macro assume_effects(args...)
     if override′ !== nothing
         # anonymous function case
         return Expr(:meta, form_purity_expr(override′))
+    elseif is_effect_setting_syntax(lastex)
+        throw(ArgumentError("`@assume_effects $lastex` not supported"))
     else
         # call site annotation case
         return Expr(:block,
@@ -899,6 +901,15 @@ macro assume_effects(args...)
                     Expr(:purity), # region end token
                     :val)
     end
+end
+
+# whether `ex` is written like a setting, i.e. `:name` or `!:name`, regardless of
+# whether `name` is a supported one
+function is_effect_setting_syntax(@nospecialize(ex))
+    while isexpr(ex, :call, 2) && ex.args[1] === :(!)
+        ex = ex.args[2]
+    end
+    return isa(ex, QuoteNode) && isa(ex.value, Symbol)
 end
 
 function compute_assumed_settings(settings)
@@ -979,6 +990,8 @@ function compute_assumed_setting(override::EffectsOverride, @nospecialize(settin
         return EffectsOverride(override; noub = val)
     elseif setting === :noub_if_noinbounds
         return EffectsOverride(override; noub_if_noinbounds = val)
+    elseif setting === :nortcall
+        return EffectsOverride(override; nortcall = val)
     elseif setting === :foldable
         consistent = effect_free = terminates_globally = noub = nortcall = val
         return EffectsOverride(override; consistent, effect_free, terminates_globally, noub, nortcall)

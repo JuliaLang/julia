@@ -1841,6 +1841,9 @@ end
             @test e.error isa ArgumentError
         end
     end
+    # an unknown setting in the last position is not a call site annotation (issue #64893)
+    @test_throws "`@assume_effects :unknown` not supported" @macroexpand Base.@assume_effects :unknown
+    @test_throws "`@assume_effects !:unknown` not supported" @macroexpand Base.@assume_effects :total !:unknown
 end
 
 # Interrupt (SIGINT/Ctrl-C) delivery: an interrupt must reach user code, not be
