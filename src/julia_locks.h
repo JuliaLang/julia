@@ -132,7 +132,6 @@ int pthread_rwlock_unlock(pthread_rwlock_t *lock) JL_NOTSAFEPOINT JL_NOTSAFEPOIN
 }
 
 #include <mutex>
-#include <shared_mutex>
 #include <condition_variable>
 
 // n.b. we should add mutex_lock_safe aliases, which assert !jl_gcunsaferegion instead of enter/leave
@@ -158,8 +157,6 @@ template JL_NOTSAFEPOINT_ENTER std::lock_guard<std::mutex>::lock_guard(std::mute
 JL_TSA_ANNOTATE_SCOPED_LOCK(std::lock_guard, lock_guard, std::mutex);
 #endif
 JL_TSA_ANNOTATE_LOCK(std::unique_lock, unique_lock, std::mutex);
-JL_TSA_ANNOTATE_LOCK(std::unique_lock, unique_lock, std::shared_mutex);
-JL_TSA_ANNOTATE_LOCK(std::shared_lock, shared_lock, std::shared_mutex);
 #pragma clang diagnostic pop
 
 #undef JL_TSA_ANNOTATE_SCOPED_LOCK

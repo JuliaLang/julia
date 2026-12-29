@@ -14,7 +14,6 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <shared_mutex>
 #include <type_traits>
 #include <utility>
 
@@ -162,7 +161,9 @@ public:
     jl_code_instance_t *lookup_image_cinst(uint64_t base, void *fptr) JL_NOTSAFEPOINT;
     Locked<objfilemap_t>::LockT get_objfile_map() JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER;
 
-    std::shared_mutex symbol_mutex;
+    // Not a `std::shared_mutex`: on MinGW, that doesn't exclude other threads while the first
+    // one to lock it initializes it (https://github.com/mingw-w64/mingw-w64/commit/fcc67d0d7897)
+    std::mutex symbol_mutex;
 };
 
 #endif
