@@ -1234,6 +1234,7 @@ JL_DLLEXPORT jl_value_t *jl_new_bits(jl_value_t *dt, const void *data)
         jl_set_typetagof(v, bt->smalltag, 0);
     // TODO: make this a memmove_refs if relevant
     memcpy(jl_assume_aligned(v, sizeof(void*)), data, nb);
+    clear_unused_bits((char*)v, bt);
     return v;
 }
 
@@ -1286,6 +1287,7 @@ JL_DLLEXPORT jl_value_t *jl_atomic_new_bits(jl_value_t *dt, const char *data)
 #endif
     else
         abort();
+    clear_unused_bits((char*)v, bt);
     return v;
 }
 
@@ -1366,6 +1368,7 @@ JL_DLLEXPORT jl_value_t *jl_atomic_swap_bits(jl_value_t *dt, char *dst, const jl
     if (bt->smalltag)
         jl_set_typetagof(v, bt->smalltag, 0);
     atomic_swap_bits_into(v, dst, src, nb);
+    clear_unused_bits((char*)v, bt);
     return v;
 }
 
@@ -1373,6 +1376,12 @@ JL_DLLEXPORT int jl_atomic_bool_cmpswap_bits(char *dst, const jl_value_t *expect
 {
     // dst must have the required alignment for an atomic of the given size
     // n.b.: this can spuriously fail if there are padding bits, the caller should deal with that
+    jl_datatype_t *dt = (jl_datatype_t*)jl_typeof(expected);
+    if (dt->layout->flags.unused_bits) {
+        // the box of a primitive value doesn't keep the unused bits in `dst`, so ignore those
+        _Alignas(MAX_POINTERATOMIC_SIZE) char y[MAX_POINTERATOMIC_SIZE];
+        return jl_atomic_cmpswap_bits(dt, (jl_value_t*)y, dst, expected, src, nb);
+    }
     int success;
     if (nb == 0) {
         success = 1;
@@ -1521,6 +1530,7 @@ JL_DLLEXPORT int jl_atomic_cmpswap_bits(jl_datatype_t *dt, jl_value_t *y /* NEW 
     else {
         abort();
     }
+    clear_unused_bits((char*)y, dt);
     return success;
 }
 
@@ -1961,6 +1971,7 @@ JL_DLLEXPORT jl_value_t *jl_get_nth_field(jl_value_t *v, size_t i)
         jl_lock_value((jl_mutex_t*)v);
         memcpy((char*)r, (char*)v + offs, fsz);
         jl_unlock_value((jl_mutex_t*)v);
+        clear_unused_bits((char*)r, (jl_datatype_t*)layout_ty);
     }
     else {
         // TODO: a finalizer here could make the isunion case not quite right
@@ -2076,6 +2087,7 @@ inline jl_value_t *swap_bits(jl_value_t *ty, char *v, uint8_t *psel, jl_value_t 
                 jl_gc_multi_wb(parent, px, rhs); // rhs is immutable
             memcpy(px, (char*)rhs, fsz);
             unlock(v, parent, needlock, isatomic);
+            clear_unused_bits((char*)r, (jl_datatype_t*)layout_ty);
         }
         else {
             r = jl_new_bits(isunion ? normalize_typeofbottom_layout_alias(jl_nth_union_component(ty, *psel)) : layout_ty, v);
@@ -2181,6 +2193,7 @@ inline jl_value_t *modify_bits(jl_value_t *ty, char *p, uint8_t *psel, jl_value_
             char *px = lock(p, parent, needlock, isatomic);
             memcpy((char*)r, px, fsz);
             unlock(p, parent, needlock, isatomic);
+            clear_unused_bits((char*)r, (jl_datatype_t*)rty);
         }
         else {
             r = jl_new_bits(rty, p);
@@ -2319,6 +2332,7 @@ inline jl_value_t *replace_bits(jl_value_t *ty, char *p, uint8_t *psel, jl_value
             rty = normalize_typeofbottom_layout_alias(jl_nth_union_component(rty, *psel));
         size_t rsz = jl_datatype_size((jl_datatype_t*)rty); // need to shrink-wrap the compare
         memcpy((char*)r, px, rsz); // copy field // TODO: make this a memmove_refs if relevant
+        clear_unused_bits((char*)r, (jl_datatype_t*)rty);
         if (isunion)
             *((uint8_t*)r + fsz - 1) = *psel; // copy union bits
         success = (rty == jl_typeof(expected));
