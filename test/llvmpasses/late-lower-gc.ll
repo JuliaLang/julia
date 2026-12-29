@@ -13,6 +13,9 @@ declare void @jl_safepoint()
 declare {} addrspace(10)* @jl_apply_generic({} addrspace(10)*, {} addrspace(10)**, i32)
 declare noalias nonnull {} addrspace(10)* @julia.gc_alloc_obj({}**, i64, {} addrspace(10)*)
 declare i32 @rooting_callee({} addrspace(12)*, {} addrspace(12)*)
+declare token @llvm.julia.gc_preserve_begin(...)
+declare void @llvm.julia.gc_preserve_end(token)
+declare i32 @sigsetjmp(ptr, i32) returns_twice
 
 define void @gc_frame_lowering(i64 %a, i64 %b) {
 top:
@@ -444,6 +447,13 @@ top:
   br i1 %cond, label %use_all, label %keep_one
 
 use_all:
+; CHECK: use_all:
+; CHECK: call void @boxed_simple(ptr addrspace(10) %v0, ptr addrspace(10) %v1)
+; CHECK-NEXT: call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 {{[0-9]+}})
+; CHECK-NEXT: store ptr addrspace(10) null
+; CHECK-NEXT: call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 {{[0-9]+}})
+; CHECK-NEXT: store ptr addrspace(10) null
+; CHECK-NEXT: call void @boxed_simple(ptr addrspace(10) %v2, ptr addrspace(10) %v3)
   call void @boxed_simple(ptr addrspace(10) %v0, ptr addrspace(10) %v1)
   call void @boxed_simple(ptr addrspace(10) %v2, ptr addrspace(10) %v3)
   call void @boxed_simple(ptr addrspace(10) %v4, ptr addrspace(10) %v5)
@@ -451,13 +461,112 @@ use_all:
 
 keep_one:
 ; CHECK: keep_one:
-; CHECK-NEXT: [[RUN_SLOT:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 0)
-; CHECK-NEXT: call void @llvm.memset.p0.i{{32|64}}(ptr align {{4|8}} [[RUN_SLOT]], i8 0, i{{32|64}} {{16|32}}, i1 false)
-; CHECK-NEXT: [[SINGLE_SLOT:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 5)
-; CHECK-NEXT: store ptr addrspace(10) null, ptr [[SINGLE_SLOT]]
+; CHECK-NEXT: [[RUN_SLOT:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 1)
+; CHECK-NEXT: call void @llvm.memset.p0.i{{32|64}}(ptr align {{4|8}} [[RUN_SLOT]], i8 0, i{{32|64}} {{20|40}}, i1 false)
 ; CHECK-NEXT: call void @jl_safepoint()
   call void @jl_safepoint()
   call void @boxed_simple(ptr addrspace(10) %v4, ptr addrspace(10) %v4)
+  ret void
+}
+
+; When greedy PEO coloring interleaves slots from two cohorts of roots that die
+; at different safepoints, reorder flexible colors so each cohort occupies a
+; contiguous range and resets coalesce into llvm.memset.
+define void @order_interleaved_dead_slots(i64 %a, i1 %cond) {
+top:
+; CHECK-LABEL: @order_interleaved_dead_slots
+; CHECK: %gcframe = call ptr @julia.new_gc_frame(i32 8)
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %b0 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %b1 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %b2 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %b3 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %tok = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %b0, ptr addrspace(10) %b1, ptr addrspace(10) %b2, ptr addrspace(10) %b3)
+  %r0 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %r1 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %r2 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %r3 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  call void @jl_safepoint()
+  br i1 %cond, label %err_p2, label %p3_0
+
+err_p2:
+; CHECK: err_p2:
+; CHECK-NEXT: [[R_SLOT:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 {{[0-9]+}})
+; CHECK-NEXT: call void @llvm.memset.p0.i{{32|64}}(ptr align {{4|8}} [[R_SLOT]], i8 0, i{{32|64}} {{16|32}}, i1 false)
+; CHECK-NEXT: call void @jl_safepoint()
+  call void @jl_safepoint()
+  unreachable
+
+p3_0:
+; CHECK: p3_0:
+; CHECK-NEXT: [[B_SLOT:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 {{[0-9]+}})
+; CHECK-NEXT: call void @llvm.memset.p0.i{{32|64}}(ptr align {{4|8}} [[B_SLOT]], i8 0, i{{32|64}} {{16|32}}, i1 false)
+; CHECK-NEXT: %q1 = call ptr addrspace(10) @jl_box_int64
+  call void @llvm.julia.gc_preserve_end(token %tok)
+  %q1 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %q2 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %q3 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %y0 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  call void @jl_safepoint()
+  call void @boxed_simple(ptr addrspace(10) %y0, ptr addrspace(10) %r0)
+  br label %p3_1
+
+p3_1:
+  %y1 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  call void @jl_safepoint()
+  call void @boxed_simple(ptr addrspace(10) %y1, ptr addrspace(10) %q1)
+  call void @boxed_simple(ptr addrspace(10) %y1, ptr addrspace(10) %r1)
+  br label %p3_2
+
+p3_2:
+  %y2 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  call void @jl_safepoint()
+  call void @boxed_simple(ptr addrspace(10) %y2, ptr addrspace(10) %q2)
+  call void @boxed_simple(ptr addrspace(10) %y2, ptr addrspace(10) %r2)
+  br label %p3_3
+
+p3_3:
+  %y3 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  call void @jl_safepoint()
+  call void @boxed_simple(ptr addrspace(10) %y3, ptr addrspace(10) %q3)
+  call void @boxed_simple(ptr addrspace(10) %y3, ptr addrspace(10) %r3)
+  ret void
+}
+
+; Reordering flexible colors must keep returns_twice pre-assigned slots fixed
+; and never reset them.
+define void @order_preserves_returns_twice_slot(i64 %a, i1 %cond) {
+top:
+; CHECK-LABEL: @order_preserves_returns_twice_slot
+; CHECK: %gcframe = call ptr @julia.new_gc_frame(i32 6)
+; CHECK: [[SAVED_SLOT:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 0)
+; CHECK-NEXT: store ptr addrspace(10) %saved, ptr [[SAVED_SLOT]]
+; CHECK-NOT: get_gc_frame_slot(ptr %gcframe, i32 0)
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %sigframe = alloca [208 x i8], align 16
+  %saved = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %val = call i32 @sigsetjmp(ptr %sigframe, i32 0) returns_twice
+  %v0 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %v1 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %v2 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %v3 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %v4 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  call void @jl_safepoint()
+  br i1 %cond, label %use_all, label %keep_one
+
+use_all:
+  call void @boxed_simple(ptr addrspace(10) %v0, ptr addrspace(10) %v1)
+  call void @boxed_simple(ptr addrspace(10) %v2, ptr addrspace(10) %v3)
+  call void @boxed_simple(ptr addrspace(10) %v4, ptr addrspace(10) %saved)
+  ret void
+
+keep_one:
+; CHECK: keep_one:
+; CHECK-NEXT: [[RUN_SLOT:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 2)
+; CHECK-NEXT: call void @llvm.memset.p0.i{{32|64}}(ptr align {{4|8}} [[RUN_SLOT]], i8 0, i{{32|64}} {{16|32}}, i1 false)
+; CHECK-NEXT: call void @jl_safepoint()
+  call void @jl_safepoint()
+  call void @boxed_simple(ptr addrspace(10) %v3, ptr addrspace(10) %saved)
   ret void
 }
 
