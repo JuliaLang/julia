@@ -2,7 +2,7 @@
 
 import ..Compiler: NativeInterpreter, argtypes_to_type, compileable_specialization_for_call,
     threads_deferred_call_type, is_threads_call_def, foreign_library_type, _libdl_dlopen, _compileable_methods, method_table,
-    partition_owner, partition_rt, globalref_leaf_partition
+    partition_owner, partition_rt, globalref_leaf_partition, instanceof_tfunc
 
 using ..Compiler:
      # operators
@@ -151,14 +151,75 @@ const MAX_NESTING_DEPTH = 1
 
 function is_call_expr(codeinfo::CodeInfo, @nospecialize(stmt))
     stmt = unwrap_stmt(codeinfo, stmt)
-    return stmt isa Expr && stmt.head ∈ (:call, :invoke, :foreigncall, :foreignglobal, :new)
+    return stmt isa Expr && stmt.head ∈ (:call, :invoke, :invoke_modify, :foreigncall, :foreignglobal, :new)
 end
 
-function has_unstable_arg(codeinfo::CodeInfo, sptypes::Vector{VarState}, args, startidx::Int)
-    for i in (startidx + 1):length(args)
-        is_type_stable(argextype_widened(args[i], codeinfo, sptypes)) || return true
+# The callee and arguments of a call-like statement, without the target of an `:invoke`
+function call_args(stmt::Expr)
+    startidx = stmt.head === :invoke || stmt.head === :invoke_modify ? 2 : 1
+    return Any[stmt.args[i] for i in startidx:length(stmt.args)]
+end
+
+# The function that `stmt` calls, if it is a `:call` or `:invoke` of a known function
+function called_function(codeinfo::CodeInfo, sptypes::Vector{VarState}, @nospecialize(stmt))
+    (isexpr(stmt, :call) || isexpr(stmt, :invoke)) || return nothing
+    args = call_args(stmt)
+    isempty(args) && return nothing
+    return singleton_type(argextype(args[1], codeinfo, sptypes))
+end
+
+is_self(codeinfo::CodeInfo, @nospecialize(stmt)) =
+    stmt isa Core.Argument && argument_name(codeinfo, stmt) === Symbol("#self#")
+
+# Match an access `x.name` and return `(x, name)`
+function field_access(codeinfo::CodeInfo, sptypes::Vector{VarState}, @nospecialize(stmt))
+    called_function(codeinfo, sptypes, stmt) === Core.getfield || return nothing
+    args = call_args(stmt)
+    length(args) >= 3 || return nothing
+    name = argextype(args[3], codeinfo, sptypes)
+    (name isa Core.Const && name.val isa Symbol) || return nothing
+    if length(args) > 3
+        # an explicit atomic ordering would be lost
+        argextype_widened(args[4], codeinfo, sptypes) === Bool || return nothing
     end
-    return false
+    return (args[2], name.val)
+end
+
+# The names of a `NamedTuple` type, if they are known
+function namedtuple_names(@nospecialize(typ))
+    typ <: NamedTuple || return nothing
+    typ = Base.unwrap_unionall(typ)
+    typ isa DataType || return nothing
+    names = typ.parameters[1]
+    return names isa Tuple ? names : nothing
+end
+
+# An argument to print as `prefix * value::type * suffix`
+struct PrintedArg
+    prefix::String
+    value::Any
+    suffix::String
+    PrintedArg(prefix::String, @nospecialize(value), suffix::String) = new(prefix, value, suffix)
+end
+PrintedArg(@nospecialize(value)) = PrintedArg("", value, "")
+
+keyword_arg(name::Symbol, @nospecialize(value)) =
+    PrintedArg(Base.string(Base.sprint(Base.show_sym, name), " = "), value, "")
+
+# The entries of a `NamedTuple` as keyword arguments, or `nothing` if they are not known
+function namedtuple_args(codeinfo::CodeInfo, sptypes::Vector{VarState}, @nospecialize(nt))
+    typ = argextype(nt, codeinfo, sptypes)
+    if typ isa Core.Const && typ.val isa NamedTuple
+        return PrintedArg[keyword_arg(name, QuoteNode(val)) for (name, val) in Base.pairs(typ.val)]
+    end
+    stmt = unwrap_stmt(codeinfo, nt)
+    return isexpr(stmt, :new) ? namedtuple_new_args(codeinfo, sptypes, stmt) : nothing
+end
+
+function namedtuple_new_args(codeinfo::CodeInfo, sptypes::Vector{VarState}, stmt::Expr)
+    names = namedtuple_names(instanceof_tfunc(argextype(stmt.args[1], codeinfo, sptypes))[1])
+    (names !== nothing && length(stmt.args) == length(names) + 1) || return nothing
+    return PrintedArg[keyword_arg(names[i], stmt.args[i + 1]) for i in 1:length(names)]
 end
 
 # Print named functions, types and modules as themselves (`+`), and any other global as the
@@ -183,8 +244,16 @@ function print_value(io::IO, codeinfo::CodeInfo, @nospecialize(stmt), stable::Bo
         print_global(io, stmt, stable)
     elseif stmt isa Core.Argument
         print_value(io, argument_name(codeinfo, stmt), stable)
-    elseif stmt isa QuoteNode && stmt.value isa Symbol
+    elseif stmt isa QuoteNode
         print_value(io, Base.repr(stmt.value), stable)  # Show :symbol with colon
+    elseif isexpr(stmt, :copyast)
+        print_value(io, codeinfo, stmt.args[1], stable)
+    elseif isexpr(stmt, :the_exception)
+        print_value(io, "(caught exception)", stable)
+    elseif isexpr(stmt, :new_opaque_closure)
+        print_value(io, "@opaque(…)", stable)
+    elseif stmt isa Expr || stmt isa PhiNode || stmt isa PhiCNode
+        print_value(io, "(unknown intermediate)", stable) # has no equivalent in the source
     else
         print_value(io, Base.repr(stmt), stable)
     end
@@ -196,7 +265,8 @@ function print_typed(io::IO, codeinfo::CodeInfo, sptypes::Vector{VarState}, @nos
     typ = argextype_widened(stmt, codeinfo, sptypes)
     arg_stable = is_type_stable(typ)
     # Fold deeply nested stable calls
-    if arg_stable && depth >= MAX_NESTING_DEPTH && is_call_expr(codeinfo, stmt)
+    if arg_stable && depth >= MAX_NESTING_DEPTH && is_call_expr(codeinfo, stmt) &&
+            field_access(codeinfo, sptypes, unwrap_stmt(codeinfo, stmt)) === nothing
         printstyled(io, "(…)"; color=:light_black)
     else
         print_stmt_colored(io, codeinfo, sptypes, stmt; depth=depth, stable=arg_stable, indent=indent)
@@ -211,52 +281,215 @@ function should_elide_type(@nospecialize(stmt), @nospecialize(typ))
     return false
 end
 
+# Print the object that is accessed by `x.name` or `x[i]`. The type is only omitted for named
+# arguments, since the stacktrace already includes it.
+function print_accessed(io::IO, codeinfo::CodeInfo, sptypes::Vector{VarState}, @nospecialize(obj);
+                        depth::Int, indent::Int)
+    stmt = unwrap_stmt(codeinfo, obj)
+    if stmt isa Core.Argument && !is_self(codeinfo, stmt)
+        print_value(io, codeinfo, stmt, false)
+    else
+        print(io, "(")
+        print_typed(io, codeinfo, sptypes, obj, false; depth=depth+1, indent)
+        print(io, ")")
+    end
+end
+
+function print_index(io::IO, codeinfo::CodeInfo, @nospecialize(index))
+    index = unwrap_stmt(codeinfo, index)
+    print(io, "[")
+    if index isa Core.Argument || index isa Int
+        print_value(io, codeinfo, index, true)
+    else
+        print(io, "…")
+    end
+    print(io, "]")
+end
+
+# Print the array element that `Core.memoryrefget(ref, ...)` loads as `x[i]`
+function print_memoryref_load(io::IO, codeinfo::CodeInfo, sptypes::Vector{VarState}, @nospecialize(ref);
+                              depth::Int, indent::Int)
+    index = nothing
+    stmt = unwrap_stmt(codeinfo, ref)
+    if called_function(codeinfo, sptypes, stmt) === Core.memoryrefnew
+        args = call_args(stmt)
+        if length(args) >= 3
+            index = args[3]
+            stmt = unwrap_stmt(codeinfo, args[2])
+        end
+    end
+    access = field_access(codeinfo, sptypes, stmt)
+    if access !== nothing && access[2] === :ref && argextype_widened(access[1], codeinfo, sptypes) <: Array
+        print_accessed(io, codeinfo, sptypes, access[1]; depth, indent)
+    else
+        print(io, "(unknown intermediate)")
+    end
+    print_index(io, codeinfo, index)
+end
+
+# Print `args`, of which those from `kwstart` onwards are keyword arguments
+function print_args(io::IO, codeinfo::CodeInfo, sptypes::Vector{VarState}, args::Vector{PrintedArg},
+                    kwstart::Int, stable::Bool; depth::Int, indent::Int)
+    use_multiline = false
+    if !stable
+        for arg in args
+            is_type_stable(argextype_widened(arg.value, codeinfo, sptypes)) || (use_multiline = true)
+        end
+    end
+    for i in 1:length(args)
+        arg = args[i]
+        i == kwstart ? print(io, ";") : i > 1 && print(io, ",")
+        if use_multiline
+            println(io)
+            print(io, "  " ^ (indent + 1))
+        elseif i > 1 || i == kwstart
+            print(io, " ")
+        end
+        print(io, arg.prefix)
+        print_typed(io, codeinfo, sptypes, arg.value, stable; depth=depth+1, indent=indent+1)
+        print(io, arg.suffix)
+    end
+    use_multiline && (println(io); print(io, "  " ^ indent))
+    print(io, ")")
+end
+
+function print_callee(io::IO, codeinfo::CodeInfo, sptypes::Vector{VarState}, @nospecialize(callee), stable::Bool;
+                      depth::Int, indent::Int)
+    if should_elide_type(unwrap_stmt(codeinfo, callee), argextype_widened(callee, codeinfo, sptypes))
+        print_value(io, codeinfo, callee, stable)
+    else
+        print(io, "(")
+        print_typed(io, codeinfo, sptypes, callee, stable; depth=depth+1, indent)
+        print(io, ")")
+    end
+end
+
+function print_foreign_target(io::IO, codeinfo::CodeInfo, sptypes::Vector{VarState}, @nospecialize(target), stable::Bool)
+    if !isexpr(target, :tuple)
+        print_value(io, codeinfo, target, stable) # a pointer
+    elseif length(target.args) == 1
+        print_value(io, codeinfo, target.args[1], stable)
+    else
+        print(io, "(")
+        for i in 1:length(target.args)
+            i > 1 && print(io, ", ")
+            arg = target.args[i]
+            if arg isa QuoteNode || arg isa String
+                print_value(io, codeinfo, arg, stable)
+            else
+                print_typed(io, codeinfo, sptypes, arg, stable; depth=1)
+            end
+        end
+        print(io, ")")
+    end
+end
+
+# Print `:cfunction` as the equivalent `@cfunction`
+function print_cfunction(io::IO, codeinfo::CodeInfo, sptypes::Vector{VarState}, stmt::Expr; indent::Int)
+    _, f, rt, argtypes = stmt.args
+    print(io, "@cfunction(")
+    print_typed(io, codeinfo, sptypes, f, false; depth=1, indent)
+    print(io, ", ", rt, ", (")
+    for i in 1:length(argtypes)
+        i > 1 && print(io, " ")
+        print(io, argtypes[i], ",")
+    end
+    print(io, "))")
+end
+
+# Print `stmt` as the source that it was most likely lowered from
 function print_stmt_colored(io::IO, codeinfo::CodeInfo, sptypes::Vector{VarState}, @nospecialize(stmt);
                             depth::Int=0, stable::Bool=false, indent::Int=0)
     stmt = unwrap_stmt(codeinfo, stmt)
 
-    if !is_call_expr(codeinfo, stmt)
+    if isexpr(stmt, :cfunction, 5) && stmt.args[4] isa SimpleVector
+        return print_cfunction(io, codeinfo, sptypes, stmt; indent)
+    elseif !is_call_expr(codeinfo, stmt)
         return print_value(io, codeinfo, stmt, stable)
-    end
-
-    if stmt.head === :foreigncall || stmt.head === :foreignglobal
+    elseif stmt.head === :foreigncall || stmt.head === :foreignglobal
         print_value(io, stmt.head === :foreigncall ? "ccall" : "cglobal", stable)
         print(io, "(")
-        length(stmt.args) >= 1 && print_value(io, codeinfo, stmt.args[1], stable)
+        length(stmt.args) >= 1 && print_foreign_target(io, codeinfo, sptypes, stmt.args[1], stable)
+        stmt.head === :foreigncall && print(io, ", …")
         print(io, ")")
-    else
-        startidx = stmt.head === :invoke ? 2 : 1
-        farg = startidx <= length(stmt.args) ? stmt.args[startidx] : nothing
-        nargs = length(stmt.args) - startidx
-
-        # Print function call
-        if farg !== nothing
-            fstmt = unwrap_stmt(codeinfo, farg)
-            ftyp = argextype_widened(farg, codeinfo, sptypes)
-            needs_type = !should_elide_type(fstmt, ftyp)
-            needs_type && print(io, "(")
-            print_value(io, codeinfo, farg, stable)
-            if needs_type
-                printstyled(io, "::"; color=:light_black)
-                print_type_colored(io, ftyp)
-                print(io, ")")
-            end
-        end
-        print(io, "(")
-        use_multiline = !stable && nargs > 0 && has_unstable_arg(codeinfo, sptypes, stmt.args, startidx)
-        for i in (startidx + 1):length(stmt.args)
-            i > startidx + 1 && print(io, ",")
-            if use_multiline
-                println(io)
-                print(io, "  " ^ (indent + 1))
-            elseif i > startidx + 1
-                print(io, " ")
-            end
-            print_typed(io, codeinfo, sptypes, stmt.args[i], stable; depth=depth+1, indent=indent+1)
-        end
-        use_multiline && nargs > 0 && (println(io); print(io, "  " ^ indent))
-        print(io, ")")
+        return
     end
+
+    if stmt.head === :new
+        kwargs = namedtuple_new_args(codeinfo, sptypes, stmt)
+        if kwargs !== nothing
+            print(io, "(")
+            return print_args(io, codeinfo, sptypes, kwargs, 1, stable; depth, indent)
+        end
+    end
+
+    args = call_args(stmt)
+    isempty(args) && return print(io, "()")
+    f = called_function(codeinfo, sptypes, stmt)
+
+    access = field_access(codeinfo, sptypes, stmt)
+    if access !== nothing
+        obj, name = access
+        # a field of a closure is a variable that it captures
+        if !is_self(codeinfo, unwrap_stmt(codeinfo, obj))
+            print_accessed(io, codeinfo, sptypes, obj; depth, indent)
+            print(io, ".")
+        end
+        return print_value(io, Base.sprint(Base.show_sym, name), stable)
+    elseif f === Core.getfield && length(args) >= 3 && argextype_widened(args[2], codeinfo, sptypes) <: Tuple
+        print_accessed(io, codeinfo, sptypes, args[2]; depth, indent)
+        return print_index(io, codeinfo, args[3])
+    elseif f === Core.memoryrefget && length(args) >= 2
+        return print_memoryref_load(io, codeinfo, sptypes, args[2]; depth, indent)
+    elseif f === Core.apply_type && length(args) >= 2
+        print_value(io, codeinfo, args[2], stable)
+        print(io, "{")
+        for i in 3:length(args)
+            i > 3 && print(io, ", ")
+            print_stmt_colored(io, codeinfo, sptypes, args[i]; depth=depth+1, stable=true, indent)
+        end
+        return print(io, "}")
+    end
+
+    callee = args[1]
+    printed = PrintedArg[]
+    kwstart = 0
+    if f === Core.kwcall && length(args) >= 3
+        # kwcall((; k = v), f, x) => f(x; k = v)
+        callee = args[3]
+        for i in 4:length(args)
+            push!(printed, PrintedArg(args[i]))
+        end
+        kwargs = namedtuple_args(codeinfo, sptypes, args[2])
+        kwargs === nothing && (kwargs = PrintedArg[PrintedArg("", args[2], "...")])
+        isempty(kwargs) || (kwstart = length(printed) + 1)
+        for kwarg in kwargs
+            push!(printed, kwarg)
+        end
+    elseif f === Core._apply_iterate && length(args) >= 3 &&
+            singleton_type(argextype(args[2], codeinfo, sptypes)) === Base.iterate
+        # _apply_iterate(iterate, f, (x,), y) => f(x, y...)
+        callee = args[3]
+        for i in 4:length(args)
+            arg = unwrap_stmt(codeinfo, args[i])
+            packer = called_function(codeinfo, sptypes, arg)
+            if packer === Core.tuple || packer === Core.svec
+                elts = call_args(arg)
+                for j in 2:length(elts)
+                    push!(printed, PrintedArg(elts[j]))
+                end
+            else
+                push!(printed, PrintedArg("", args[i], "..."))
+            end
+        end
+    else
+        for i in 2:length(args)
+            isexpr(args[i], :boundscheck) || push!(printed, PrintedArg(args[i]))
+        end
+    end
+    print_callee(io, codeinfo, sptypes, callee, stable; depth, indent)
+    print(io, "(")
+    print_args(io, codeinfo, sptypes, printed, kwstart, stable; depth, indent)
 end
 
 function verify_print_stmt(io::IO, codeinfo::CodeInfo, sptypes::Vector{VarState}, stmtidx::Int)

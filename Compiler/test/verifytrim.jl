@@ -111,7 +111,7 @@ let M = string(TrimGlobals)
             (TrimGlobals.read_qualified, "+(\n  $M.Other.counter::Any,"),
             (TrimGlobals.read_imported, ".counter::Any,"),
             (TrimGlobals.read_undefined, "+(\n  $M.undefined_global::Any,"),
-            (TrimGlobals.read_const, "getfield($M.ref::Base.RefValue{Any}, :x::Symbol)::Any"),
+            (TrimGlobals.read_const, "($M.ref::Base.RefValue{Any}).x::Any"),
             (TrimGlobals.call_global, "($M.x::Any)(1::$Int)::Any"),
             (TrimGlobals.modify, "`Core.modifyglobal!` from statement modifyglobal!($M::Module, :x::Symbol, +::typeof(+), 1::$Int, :monotonic::Symbol)"))
         errors, parents = get_verify_typeinf_trim(trim_infos(f))
@@ -136,6 +136,68 @@ let M = string(TrimGlobals)
                        if Meta.isexpr(src.code[i], (:call, :invoke_modify))]
         @test any(contains(expected), reprs)
         @test !any(contains(r"BindingPartition|_partition|QuoteNode"), reprs)
+    end
+end
+
+# statements are printed as the source that they were lowered from
+module TrimSource
+struct Loose; a; end
+mutable struct Mut; f::Function; end
+# enough methods that a call with an unknown argument is not resolved
+for T in (Int, String, Symbol, Char, Float64)
+    @eval kwf(x::$T; scale::Int=1) = x
+end
+splatted(xs...) = xs
+global lib::Any = "lib"
+field(l::Loose) = l.a + 1
+field_atomic(m::Mut, l::Loose) = getfield(l, :a, :not_atomic) + 1
+callee(m::Mut) = m.f(1)
+callee_call(l::Loose) = typeof(l.a)(1)
+index(v::Vector{Any}, i::Int) = @inbounds v[i] + 1
+index_field(r::Base.RefValue{Vector{Any}}) = @inbounds r[][1] + 1
+kwcall(l::Loose) = kwf(l.a; scale=2)
+kwcall_dynamic(l::Loose) = kwf(l.a; scale=l.a)
+kwcall_splat(l::Loose) = kwf(1; l.a...)
+namedtuple(l::Loose) = merge((; x=l.a), (; y=1))
+splat(l::Loose, v::Vector{Any}) = splatted(l.a, v...)
+type_params(T::Type, n::Int) = Vector{T}(undef, n)
+loop(l::Loose) = (x = 0; for i in 1:3; x += l.a; end; x)
+exception(l::Loose) = try; error(l.a); catch e; e == 1; end
+captured(l::Loose) = (() -> l.a + 1)()
+boxed() = (n = 0; f = () -> (n += 1); f(); n)
+cfunc(m::Mut) = @cfunction($(m.f), Int, (Int, Ptr{Cvoid}))
+ccall_lib() = ccall((:foo, lib), Int, ())
+ccall_disallowed() = ccall(:jl_apply, Any, (Any,), 1)
+end
+
+let M = string(TrimSource)
+    for (f, expected) in (
+            (TrimSource.field, "+(\n  l.a::Any,\n  1::$Int\n)::Any\n"),
+            (TrimSource.field_atomic, "getfield(l::$M.Loose, :a::Symbol, :not_atomic::Symbol)::Any"),
+            (TrimSource.callee, "from statement (m.f::Function)(1::$Int)::Any\n"),
+            (TrimSource.callee_call, "(typeof(\n  l.a::Any\n)::DataType)(1::$Int)::Any"),
+            (TrimSource.index, "\n  v[i]::Any,"),
+            (TrimSource.index_field, "\n  (r.x::Vector{Any})[1]::Any,"),
+            (TrimSource.kwcall, "$M.kwf(\n  l.a::Any;\n  scale = 2::$Int\n)::Any"),
+            (TrimSource.kwcall_dynamic, "$M.kwf(\n  l.a::Any;\n  scale = l.a::Any\n)::Any"),
+            (TrimSource.kwcall_splat, "$M.kwf(\n  1::$Int;\n  merge(\n    NamedTuple()::@NamedTuple{},\n    l.a::Any\n  )::Any...\n)::$Int"),
+            (TrimSource.namedtuple, "merge(\n  (;\n    x = l.a::Any\n  )::NamedTuple{(:x,)"),
+            (TrimSource.splat, "$M.splatted(\n  l.a::Any,\n  v::Vector{Any}...\n)::"),
+            (TrimSource.type_params, "(Vector{T}::Type{Vector{T}} where T)($M.undef::UndefInitializer, n::$Int)"),
+            (TrimSource.loop, "+(\n  (unknown intermediate)::Any,\n  l.a::Any\n)::Any"),
+            (TrimSource.exception, "(caught exception)::Any"),
+            (TrimSource.captured, "l.a::Any" => "(l::$M.Loose).a::Any"),
+            (TrimSource.boxed, "(n::Core.Box).contents::Any"),
+            (TrimSource.cfunc, "from statement @cfunction(m.f::Function, $Int, ($Int, Ptr{Nothing},))::Base.CFunction\n"),
+            (TrimSource.ccall_lib, "from statement ccall((:foo, $M.lib::Any), …)::$Int\n"),
+            (TrimSource.ccall_disallowed, "from statement ccall(:jl_apply, …)::Any\n"))
+        errors, parents = get_verify_typeinf_trim(trim_infos(f))
+        reprs = String[first(split(sprint(verify_print_error, desc, parents, warn), "\nStacktrace:"))
+                       for (warn, desc) in errors if desc isa CallMissing]
+        @testset "$f" begin
+            @test any(repr -> any(s -> occursin(s, repr), expected isa Pair ? expected : (expected,)), reprs)
+            @test !any(contains(r"φ|Expr\(|%\d|_\d+\b|kwcall|_apply_iterate|memoryref|boundscheck|#self#"), reprs)
+        end
     end
 end
 
