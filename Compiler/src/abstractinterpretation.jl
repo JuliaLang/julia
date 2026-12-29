@@ -4877,6 +4877,7 @@ function typeinf_local(interp::AbstractInterpreter, frame::InferenceState, nextr
                     if nothrow
                         add_curr_ssaflag!(frame, IR_FLAG_NOTHROW)
                     else
+                        set_curr_ssaflag!(frame, IR_FLAG_NULL, IR_FLAG_NOTHROW)
                         update_exc_bestguess!(interp, TypeError, frame)
                         propagate_to_error_handler!(𝕃ᵢ, currstate, slot_aliases, currsaw_latestworld, frame)
                         merge_effects!(interp, frame, EFFECTS_THROWS)
