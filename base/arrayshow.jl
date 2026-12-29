@@ -61,20 +61,18 @@ Parameter `sep::Integer` is number of spaces to put between elements.
 Alignment is reported as a vector of (left,right) tuples, one for each
 column going across the screen.
 """
-function alignment(io::IO, @nospecialize(X::AbstractVecOrMat),
-        rows::AbstractVector{T}, cols::AbstractVector{V},
-        cols_if_complete::Integer, cols_otherwise::Integer, sep::Integer,
-        #= `size(X) may not infer, set this in caller =# ncols::Integer=size(X, 2)) where {T,V}
+alignment(io::IO, X::AbstractVecOrMat, rows::AbstractVector, cols::AbstractVector,
+        cols_if_complete::Integer, cols_otherwise::Integer, sep::Integer, ncols::Integer=size(X, 2)) =
+    _alignment(io, _matrix_ref(X), rows, cols, cols_if_complete, cols_otherwise, sep, ncols)
+
+@noinline function _alignment(io::IO, X::RefValue, rows::AbstractVector{T}, cols::AbstractVector{V},
+        cols_if_complete::Integer, cols_otherwise::Integer, sep::Integer, ncols::Integer) where {T,V}
     a = Tuple{T, V}[]
     width = 0
     for j in cols # need to go down each column one at a time
         l = r = 0
         for i in rows # plumb down and see what largest element sizes are
-            if isassigned(X,i,j)
-                aij = alignment(io, X[i,j])::Tuple{Int,Int}
-            else
-                aij = undef_ref_alignment
-            end
+            aij = _cell_alignment(io, X[], i, j)::Tuple{Int,Int}
             l = max(l, aij[1]) # left characters
             r = max(r, aij[2]) # right characters
         end
@@ -93,6 +91,9 @@ function alignment(io::IO, @nospecialize(X::AbstractVecOrMat),
     return a
 end
 
+@noinline _cell_alignment(io::IO, X::AbstractVecOrMat, i, j) =
+    isassigned(X, i, j) ? alignment(io, X[i, j])::Tuple{Int,Int} : undef_ref_alignment
+
 """
 `print_matrix_row(io, X, A, i, cols, sep)` produces the aligned output for
 a single matrix row X[i, cols] where the desired list of columns is given.
@@ -101,32 +102,44 @@ is specified as string sep.
 `print_matrix_row` will also respect compact output for elements.
 """
 function print_matrix_row(io::IO,
-        @nospecialize(X::AbstractVecOrMat), A::Vector,
+        X::AbstractVecOrMat, A::Vector,
         i::Integer, cols::AbstractVector, sep::AbstractString,
-        #= `axes(X)` may not infer, set this in caller =# idxlast::Integer=last(axes(X, 2)))
+        idxlast::Integer=last(axes(X, 2)))
+    _print_matrix_row(io, _matrix_ref(X), A, i, cols, sep, idxlast)
+end
+
+@noinline function _print_matrix_row(io::IO, X::RefValue, A::Vector,
+        i::Integer, cols::AbstractVector, sep::AbstractString, idxlast::Integer)
     for (k, j) = enumerate(cols)
         k > length(A) && break
-        if isassigned(X,i,j)
-            x = X[i,j]
-            a = alignment(io, x)::Tuple{Int,Int}
-
-            # First try 3-arg show
-            sx = sprint(show, MIME"text/plain"(), x, context=io, sizehint=0)
-
-            # If the output contains line breaks, try 2-arg show instead.
-            if occursin('\n', sx)
-                sx = sprint(show, x, context=io, sizehint=0)
-            end
-        else
-            a = undef_ref_alignment
-            sx = undef_ref_str
-        end
+        a = _cell_alignment(io, X[], i, j)::Tuple{Int,Int}
+        sx = _cell_string(io, X[], i, j)::AbstractString
         l = repeat(" ", A[k][1]-a[1]) # pad on left and right as needed
         r = j == idxlast ? "" : repeat(" ", A[k][2]-a[2])
-        prettysx = replace_in_print_matrix(X,i,j,sx)
-        print(io, l, prettysx, r)
+        print(io, l, sx, r)
         if k < length(A); print(io, sep); end
     end
+end
+
+@noinline function _cell_string(io::IO, X::AbstractVecOrMat, i, j)
+    str = isassigned(X, i, j) ? _cell_string(io, X[i, j]) : undef_ref_str
+    return replace_in_print_matrix(X, i, j, str)
+end
+
+@noinline _cell_context(io::IO) = IOContext(IOBuffer(sizehint=0), io)
+@noinline _take_cell!(ctx::IOContext{IOBuffer}) = takestring!(ctx.io)
+
+function _cell_string(io::IO, x)
+    # First try 3-arg show
+    ctx = _cell_context(io)
+    show(ctx, MIME"text/plain"(), x)
+    str = _take_cell!(ctx)
+    # If the output contains line breaks, try 2-arg show instead.
+    if @noinline occursin('\n', str)
+        show(ctx, x)
+        str = _take_cell!(ctx)
+    end
+    return str
 end
 
 
@@ -174,10 +187,14 @@ function print_matrix(io::IO, X::AbstractVecOrMat,
                       vdots::AbstractString = "\u22ee",
                       ddots::AbstractString = "  \u22f1  ",
                       hmod::Integer = 5, vmod::Integer = 5)
-    _print_matrix(io, inferencebarrier(X), pre, sep, post, hdots, vdots, ddots, hmod, vmod, unitrange(axes(X,1)), unitrange(axes(X,2)))
+    _print_matrix(io, X, pre, sep, post, hdots, vdots, ddots, hmod, vmod, unitrange(axes(X,1)), unitrange(axes(X,2)))
 end
 
-function _print_matrix(io, @nospecialize(X::AbstractVecOrMat), pre, sep, post, hdots, vdots, ddots, hmod, vmod, rowsA, colsA)
+_print_matrix(io, X::AbstractVecOrMat, pre, sep, post, hdots, vdots, ddots, hmod, vmod, rowsA, colsA) =
+    _print_matrix(io, _matrix_ref(X), pre, sep, post, hdots, vdots, ddots, hmod, vmod, rowsA, colsA)
+
+# `@constprop :none` so that this is not re-inferred for each vector type
+@constprop :none @noinline function _print_matrix(io, X::RefValue, pre, sep, post, hdots, vdots, ddots, hmod, vmod, rowsA, colsA)
     hmod, vmod = Int(hmod)::Int, Int(vmod)::Int
     ncols, idxlast = length(colsA), last(colsA)
     if !(get(io, :limit, false)::Bool)
@@ -210,26 +227,26 @@ function _print_matrix(io, @nospecialize(X::AbstractVecOrMat), pre, sep, post, h
     else
         colsA = [colsA;]
     end
-    A = alignment(io, X, rowsA, colsA, screenwidth, screenwidth, sepsize, ncols)
+    A = _alignment(io, X, rowsA, colsA, screenwidth, screenwidth, sepsize, ncols)
     # Nine-slicing is accomplished using print_matrix_row repeatedly
     if m <= screenheight # rows fit vertically on screen
         if n <= length(A) # rows and cols fit so just print whole matrix in one piece
             for i in rowsA
                 print(io, i == first(rowsA) ? pre : presp)
-                print_matrix_row(io, X,A,i,colsA,sep,idxlast)
+                print_matrix_row(io, X[],A,i,colsA,sep,idxlast)
                 print(io, i == last(rowsA) ? post : postsp)
                 if i != last(rowsA); println(io); end
             end
         else # rows fit down screen but cols don't, so need horizontal ellipsis
             c = div(screenwidth-length(hdots)::Int+1,2)+1  # what goes to right of ellipsis
-            Ralign = reverse(alignment(io, X, rowsA, reverse(colsA), c, c, sepsize, ncols)) # alignments for right
+            Ralign = reverse(_alignment(io, X, rowsA, reverse(colsA), c, c, sepsize, ncols)) # alignments for right
             c = screenwidth - sum(map(sum,Ralign)) - (length(Ralign)-1)*sepsize - length(hdots)::Int
-            Lalign = alignment(io, X, rowsA, colsA, c, c, sepsize, ncols) # alignments for left of ellipsis
+            Lalign = _alignment(io, X, rowsA, colsA, c, c, sepsize, ncols) # alignments for left of ellipsis
             for i in rowsA
                 print(io, i == first(rowsA) ? pre : presp)
-                print_matrix_row(io, X,Lalign,i,colsA[1:length(Lalign)],sep,idxlast)
+                print_matrix_row(io, X[],Lalign,i,colsA[1:length(Lalign)],sep,idxlast)
                 print(io, (i - first(rowsA)) % hmod == 0 ? hdots : repeat(" ", length(hdots)::Int))
-                print_matrix_row(io, X, Ralign, i, (n - length(Ralign)) .+ colsA, sep, idxlast)
+                print_matrix_row(io, X[], Ralign, i, (n - length(Ralign)) .+ colsA, sep, idxlast)
                 print(io, i == last(rowsA) ? post : postsp)
                 if i != last(rowsA); println(io); end
             end
@@ -238,7 +255,7 @@ function _print_matrix(io, @nospecialize(X::AbstractVecOrMat), pre, sep, post, h
         if n <= length(A) # rows don't fit, cols do, so only vertical ellipsis
             for i in rowsA
                 print(io, i == first(rowsA) ? pre : presp)
-                print_matrix_row(io, X,A,i,colsA,sep,idxlast)
+                print_matrix_row(io, X[],A,i,colsA,sep,idxlast)
                 print(io, i == last(rowsA) ? post : postsp)
                 if i != rowsA[end] || i == rowsA[halfheight]; println(io); end
                 if i == rowsA[halfheight]
@@ -249,15 +266,15 @@ function _print_matrix(io, @nospecialize(X::AbstractVecOrMat), pre, sep, post, h
             end
         else # neither rows nor cols fit, so use all 3 kinds of dots
             c = div(screenwidth-length(hdots)::Int+1,2)+1
-            Ralign = reverse(alignment(io, X, rowsA, reverse(colsA), c, c, sepsize, ncols))
+            Ralign = reverse(_alignment(io, X, rowsA, reverse(colsA), c, c, sepsize, ncols))
             c = screenwidth - sum(map(sum,Ralign)) - (length(Ralign)-1)*sepsize - length(hdots)::Int
-            Lalign = alignment(io, X, rowsA, colsA, c, c, sepsize, ncols)
+            Lalign = _alignment(io, X, rowsA, colsA, c, c, sepsize, ncols)
             r = mod((length(Ralign)-n+1),vmod) # where to put dots on right half
             for i in rowsA
                 print(io, i == first(rowsA) ? pre : presp)
-                print_matrix_row(io, X,Lalign,i,colsA[1:length(Lalign)],sep,idxlast)
+                print_matrix_row(io, X[],Lalign,i,colsA[1:length(Lalign)],sep,idxlast)
                 print(io, (i - first(rowsA)) % hmod == 0 ? hdots : repeat(" ", length(hdots)::Int))
-                print_matrix_row(io, X,Ralign,i,(n-length(Ralign)).+colsA,sep,idxlast)
+                print_matrix_row(io, X[],Ralign,i,(n-length(Ralign)).+colsA,sep,idxlast)
                 print(io, i == last(rowsA) ? post : postsp)
                 if i != rowsA[end] || i == rowsA[halfheight]; println(io); end
                 if i == rowsA[halfheight]
@@ -370,37 +387,49 @@ end
 print_array(io::IO, X::AbstractArray{<:Any, 0}) =
     isassigned(X) ? show(io, X[]) : print(io, undef_ref_str)
 print_array(io::IO, X::AbstractVecOrMat) = print_matrix(io, X)
-print_array(io::IO, X::AbstractArray) = show_nd(io, X, print_matrix, true)
+print_array(io::IO, X::AbstractArray) = invokelatest(show_nd, io, X, print_matrix, true)
 
 # typeinfo aware
 # implements: show(io::IO, ::MIME"text/plain", X::AbstractArray)
 function show(io::IO, ::MIME"text/plain", X::AbstractArray)
     if isempty(X) && (get(io, :compact, false)::Bool || X isa AbstractVector)
-        return show(io, X)
+        return invokelatest(show, io, X) # avoid compiling this until needed
     end
     # 1) show summary before setting :compact
     summary(io, X)
     isempty(X) && return
+    recur_io, oneline = _text_array_context(io, X, eltype(X), size(X))
+    recur_io === nothing && return
+    oneline && return invokelatest(_show_oneline_truncated, recur_io, X)
+    # 4) show actual content
+    print_array(recur_io, X)
+end
+
+# returns the context for the content (`nothing` if circular) and whether to show it on one line
+@noinline @nospecializeinfer function _text_array_context(io::IO, @nospecialize(X), @nospecialize(T::Type), sz::Tuple{Vararg{Integer}})
     print(io, ":")
-    show_circular(io, X) && return
+    show_circular(io, X) && return nothing, false
 
     # 2) compute new IOContext
-    if !haskey(io, :compact) && length(axes(X, 2)) > 1
+    io = IOContext(io)
+    if !haskey(io, :compact) && length(sz) > 1 && sz[2] > 1
         io = IOContext(io, :compact => true)
     end
-    if get(io, :limit, false)::Bool && eltype(X) === Method
+    limit = get(io, :limit, false)::Bool
+    if limit && T === Method
         # override usual show method for Vector{Method}: don't abbreviate long lists
         io = IOContext(io, :limit => false)
+        limit = false
     end
 
-    if get(io, :limit, false)::Bool
+    if limit
         # when there is no vertical room to show even one row of entries
         # plus a vertical ellipsis, show as many entries as fit on a single
         # line, truncated to the terminal width (#58323)
         screenheight = displaysize(io)[1] - 4
-        if screenheight <= 0 || (screenheight == 1 && (ndims(X) > 2 || size(X, 1) > 1))
+        if screenheight <= 0 || (screenheight == 1 && (length(sz) > 2 || (length(sz) > 0 && sz[1] > 1)))
             print(io, ' ')
-            return _show_oneline_truncated(io, X)
+            return io, true
         end
     end
     println(io)
@@ -412,11 +441,7 @@ function show(io::IO, ::MIME"text/plain", X::AbstractArray)
     # we assume this function is always called from top-level, i.e. that it's not nested
     # within another "show" method; hence we always print the summary, without
     # checking for current :typeinfo (this could be changed in the future)
-    io = IOContext(io, :typeinfo => eltype(X))
-
-    # 4) show actual content
-    recur_io = IOContext(io, :SHOWN_SET => X)
-    print_array(recur_io, X)
+    return IOContext(io, Pair{Symbol,Any}(:typeinfo, T), Pair{Symbol,Any}(:SHOWN_SET, X)), false
 end
 
 function _show_oneline_truncated(io::IO, X::AbstractArray)

@@ -298,6 +298,20 @@ function _test_print_arrays()
     println(Core.stdout, "interpolate arrays: $(A) $(v)")
 end
 
+# Test `text/plain` display of arrays
+function _test_display_arrays()
+    mime = MIME"text/plain"()
+    show(Core.stdout, mime, [1, 20, 3])
+    println(Core.stdout)
+    show(Core.stdout, mime, [1.5 2.25; 10.0 3.0])
+    println(Core.stdout)
+    show(Core.stdout, mime, ["a" "b"])
+    println(Core.stdout)
+    io = IOContext(Core.stdout, :limit => true, :displaysize => (9, 24))
+    show(io, mime, [i * j for i in 1:20, j in 1:20])
+    println(Core.stdout)
+end
+
 # Test `summary`, which is often used in error messages
 function _test_summary()
     v = [1, 2, 3]
@@ -369,6 +383,7 @@ function @main(args::Vector{String})::Cint
     _test_regex()
     _test_sigint(length(args))
     _test_print_arrays()
+    _test_display_arrays()
     _test_summary()
 
     Base.donotdelete(reshape([1,2,3],:,1,1))

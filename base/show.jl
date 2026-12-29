@@ -3242,8 +3242,12 @@ function dump(arg; maxdepth=DUMP_DEFAULT_MAXDEPTH)
 end
 
 nocolor(io::IO) = IOContext(io, :color => false)
-alignment_from_show(io::IO, x::Any) =
-    textwidth(sprint(show, x, context=nocolor(io), sizehint=0))
+function alignment_from_show(io::IO, x::Any)
+    ctx = _nocolor_cell_context(io)
+    show(ctx, x)
+    return @noinline textwidth(_take_cell!(ctx))
+end
+@noinline _nocolor_cell_context(io::IO) = IOContext(IOBuffer(sizehint=0), ImmutableDict{Symbol,Any}(ioproperties(io), :color, false))
 alignment_from_show(io::IO, x::AbstractString) =
     textwidth(sprint(show, MIME"text/plain"(), x, context=nocolor(io), sizehint=0))
 
@@ -3270,19 +3274,19 @@ function alignment(io::IO, x::Real)
     s = sprint(show, x, context=nocolor(io), sizehint=0)
     m = match(r"^(.*?)((?:(?:[\.eE]|(?<=\d)[fF]).*)?)$", s)
     m === nothing ? (textwidth(s), 0) :
-                    (textwidth(m.captures[1]), textwidth(m.captures[2]))
+                    (textwidth(m.captures[1]::AbstractString), textwidth(m.captures[2]::AbstractString))
 end
 function alignment(io::IO, x::Complex)
     s = sprint(show, x, context=nocolor(io), sizehint=0)
     m = match(r"^(.*[^ef][\+\-])(.*)$", s)
     m === nothing ? (textwidth(s), 0) :
-                    (textwidth(m.captures[1]), textwidth(m.captures[2]))
+                    (textwidth(m.captures[1]::AbstractString), textwidth(m.captures[2]::AbstractString))
 end
 function alignment(io::IO, x::Rational)
     s = sprint(show, x, context=nocolor(io), sizehint=0)
     m = match(r"^(.*?/)(/.*)$", s)
     m === nothing ? (textwidth(s), 0) :
-                    (textwidth(m.captures[1]), textwidth(m.captures[2]))
+                    (textwidth(m.captures[1]::AbstractString), textwidth(m.captures[2]::AbstractString))
 end
 
 function alignment(io::IO, x::Pair)
