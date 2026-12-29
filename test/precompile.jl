@@ -7367,6 +7367,47 @@ end
     end
 end
 
+# `llvmcall` bodies must stay private to each shard of an image. Otherwise a body behind a false
+# `@cpu_supports` outlives inlining and is compiled for a CPU that cannot run it (#65535).
+if Sys.ARCH === :aarch64
+    precompile_test_harness("llvmcall bodies in sharded images") do load_path
+        write(joinpath(load_path, "ShardedLLVMCall.jl"),
+              """
+              module ShardedLLVMCall
+              const BEXT = \"\"\"
+                  declare <vscale x 2 x i64> @llvm.aarch64.sve.bext.x.nxv2i64(<vscale x 2 x i64>, <vscale x 2 x i64>)
+                  define i64 @entry(i64 %0, i64 %1) #0 {
+                      %x = insertelement <vscale x 2 x i64> poison, i64 %0, i64 0
+                      %m = insertelement <vscale x 2 x i64> poison, i64 %1, i64 0
+                      %r = call <vscale x 2 x i64> @llvm.aarch64.sve.bext.x.nxv2i64(<vscale x 2 x i64> %x, <vscale x 2 x i64> %m)
+                      %v = extractelement <vscale x 2 x i64> %r, i64 0
+                      ret i64 %v
+                  }
+                  attributes #0 = { alwaysinline }
+                  \"\"\"
+              function lowbits(x::UInt64)
+                  if Base.@cpu_supports aarch64 "sve-bitperm"
+                      return Base.llvmcall((BEXT, "entry"), UInt64, Tuple{UInt64, UInt64}, x, 0xff % UInt64)
+                  end
+                  return x & 0xff
+              end
+              precompile(lowbits, (UInt64,))
+              # Enough code to split the image into more than one shard.
+              for i in 1:300
+                  f = Symbol(:filler, i)
+                  @eval \$f(x::Vector{Int}) = (s = \$i; for v in x; s += v * \$i; end; push!(x, s); string(s))
+                  @eval precompile(\$f, (Vector{Int},))
+              end
+              end
+              """)
+        withenv("JULIA_IMAGE_THREADS" => "2") do
+            Base.compilecache(Base.PkgId("ShardedLLVMCall"))
+        end
+        M = Base.require(@__MODULE__, :ShardedLLVMCall)
+        @test (@invokelatest M.lowbits(0x1234 % UInt64)) == 0x34
+    end
+end
+
 finish_precompile_test!()
 if original_num_precompile_tasks === nothing
     delete!(ENV, "JULIA_NUM_PRECOMPILE_TASKS")
