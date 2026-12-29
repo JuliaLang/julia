@@ -1351,7 +1351,7 @@ static Value *box_ccall_result(jl_codectx_t &ctx, Value *result, Value *runtime_
 {
     // XXX: need to handle parameterized zero-byte types (singleton)
     const DataLayout &DL = ctx.builder.GetInsertBlock()->getModule()->getDataLayout();
-    result = zext_struct_helper(ctx, result, julia_memory_access_type(result->getType(), rt));
+    result = zext_struct(ctx, result);
     unsigned nb = DL.getTypeAllocSize(result->getType());
     unsigned align = sizeof(void*); // Allocations are at least pointer aligned
     jl_aliasinfo_t ai = jl_is_mutable(rt) ? ctx.alias().mutab : ctx.alias().immut;
@@ -2601,7 +2601,7 @@ jl_cgval_t function_sig_t::emit_a_ccall(
             if (static_rt && !jl_is_primitivetype(rt))
                 return mark_julia_slot(result, rt, NULL, ctx.alias().stack);
             ++SRetCCalls;
-            result = ctx.builder.CreateLoad(zext_struct_type(sretty), result);
+            result = ctx.builder.CreateLoad(c_storage_type(sretty), result);
             setName(ctx.emission_context, result, "returned");
             result = trunc_struct_helper(ctx, result, sretty);
         }

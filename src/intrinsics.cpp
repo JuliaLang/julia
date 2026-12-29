@@ -333,28 +333,47 @@ static Constant *undef_value_for_type(Type *T) {
     return undef;
 }
 
-// The type an aggregate occupies in memory: every integer element byte-rounded
-// (e.g. i1 Bool in llvmcall types). Returns T itself when nothing widens, so
-// identified struct types survive the round trip.
-static Type *zext_struct_type(Type *T)
+// Change the width of each integer in T to `widen` of it. Returns T itself if none changes,
+// so identified struct types survive the round trip.
+template<typename F>
+static Type *map_integer_types(Type *T, F &&widen)
 {
     if (auto *AT = dyn_cast<ArrayType>(T)) {
-        return ArrayType::get(zext_struct_type(AT->getElementType()), AT->getNumElements());
+        return ArrayType::get(map_integer_types(AT->getElementType(), widen), AT->getNumElements());
     }
     else if (auto *ST = dyn_cast<StructType>(T)) {
         SmallVector<Type*> Elements(ST->element_begin(), ST->element_end());
         bool widened = false;
         for (size_t i = 0; i < Elements.size(); i++) {
-            Type *E = zext_struct_type(Elements[i]);
+            Type *E = map_integer_types(Elements[i], widen);
             widened |= E != Elements[i];
             Elements[i] = E;
         }
         return widened ? StructType::get(ST->getContext(), Elements, ST->isPacked()) : T;
     }
     else if (auto *VT = dyn_cast<VectorType>(T)) {
-        return VectorType::get(zext_struct_type(VT->getElementType()), VT);
+        return VectorType::get(map_integer_types(VT->getElementType(), widen), VT);
     }
-    return julia_primitive_storage_type(T);
+    else if (auto *IT = dyn_cast<IntegerType>(T)) {
+        return IntegerType::get(IT->getContext(), widen(IT));
+    }
+    return T;
+}
+
+// The type to access a T in memory that has the layout of Julia. Each integer has the
+// `sizeof` of its Julia type, so this includes the padding.
+static Type *zext_struct_type(jl_codectx_t &ctx, Type *T)
+{
+    const DataLayout &DL = jl_Module->getDataLayout();
+    return map_integer_types(T, [&](IntegerType *IT) -> unsigned { return DL.getTypeAllocSizeInBits(IT); });
+}
+
+// The type to access a T in memory from C, which can have less padding (or none) than Julia:
+// for example, `_BitInt(129)` has 24 bytes on x86-64, and 32 in Julia. So this only includes
+// the bytes that contain the value.
+static Type *c_storage_type(Type *T)
+{
+    return map_integer_types(T, [](IntegerType *IT) -> unsigned { return alignTo(IT->getBitWidth(), 8); });
 }
 
 // Rebuild a value to match zext_struct_type.
@@ -387,7 +406,7 @@ static Value *zext_struct_helper(jl_codectx_t &ctx, Value *V, Type *T2)
 
 static Value *zext_struct(jl_codectx_t &ctx, Value *V)
 {
-    return zext_struct_helper(ctx, V, zext_struct_type(V->getType()));
+    return zext_struct_helper(ctx, V, zext_struct_type(ctx, V->getType()));
 }
 
 // Inverse of zext_struct_helper: narrow a value loaded at its storage width
@@ -525,7 +544,7 @@ static Value *emit_unbox(jl_codectx_t &ctx, Type *to, const jl_cgval_t &x, Maybe
         ai = combined_ai;
     }
     assert(p); // clang-sa doesn't know that x.ispointer() implied this is true
-    Instruction *load = ctx.builder.CreateAlignedLoad(julia_memory_access_type(to, x.typ), p, alignment);
+    Instruction *load = ctx.builder.CreateAlignedLoad(zext_struct_type(ctx, to), p, alignment);
     setName(ctx.emission_context, load, p->getName() + ".unbox");
     ai.decorateInst(load);
     return trunc_struct_helper(ctx, load, to);
@@ -548,10 +567,17 @@ static void emit_unbox_store(jl_codectx_t &ctx, const jl_cgval_t &x, Value *dest
 
     if (!x.ispointer()) { // already unboxed, but sometimes need conversion (e.g. f32 -> i32)
         assert(x.V);
-        Value *unboxed = zext_struct_helper(ctx, x.V, julia_memory_access_type(x.V->getType(), x.typ));
+        Value *unboxed = zext_struct(ctx, x.V);
         StoreInst *store = ctx.builder.CreateAlignedStore(unboxed, dest, align_dst);
         store->setVolatile(isVolatile);
         dest_ai.decorateInst(store);
+        return;
+    }
+
+    if (jl_is_primitivetype(x.typ) && ((jl_datatype_t*)x.typ)->layout->flags.unused_bits) {
+        // don't copy the unused bits
+        Value *unboxed = emit_unbox(ctx, julia_type_to_llvm(ctx, x.typ), x, align_src);
+        emit_unbox_store(ctx, jl_cgval_t(unboxed, x.typ, NULL), dest, dest_ai, align_src, align_dst, isVolatile);
         return;
     }
 
@@ -642,7 +668,7 @@ static jl_cgval_t generic_bitcast(jl_codectx_t &ctx, ArrayRef<jl_cgval_t> argv) 
         auto register_type = vxt->isIntegerTy(1) ? getInt8Ty(ctx.builder.getContext()) : vxt;
         jl_aliasinfo_t ai = v.aliasinfo;
         vx = ai.decorateInst(ctx.builder.CreateLoad(
-            zext_struct_type(register_type),
+            zext_struct_type(ctx, register_type),
             maybe_decay_tracked(ctx, v.V)));
         setName(ctx.emission_context, vx, "bitcast");
         vx = trunc_struct_helper(ctx, vx, register_type);
@@ -966,10 +992,7 @@ static jl_cgval_t emit_pointerset(jl_codectx_t &ctx, ArrayRef<jl_cgval_t> argv) 
         setName(ctx.emission_context, im1, "pointerset_offset");
         auto gep = emit_ptrgep(ctx, thePtr, im1);
         setName(ctx.emission_context, gep, "pointerset_ptr");
-        if (!x.inline_roots.empty())
-            recombine_value(ctx, x, gep, jl_aliasinfo_t(), Align(align_nb), false);
-        else
-            emit_memcpy(ctx, gep, jl_aliasinfo_t(), x, size, Align(align_nb), Align(julia_alignment(ety)));
+        emit_unbox_store(ctx, x, gep, jl_aliasinfo_t(), Align(julia_alignment(ety)), Align(align_nb), false);
     }
     else {
         bool isboxed;
