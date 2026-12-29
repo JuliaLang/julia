@@ -3957,3 +3957,8 @@ let unequal(a, b) = ccall(:jl_obviously_unequal, Cint, (Any, Any), a, b) != 0
     @test !unequal(Type{NTuple{N,Int} where N}, Type{Tuple{Vararg{Int}}})
     @test Type{NTuple{N,Int} where N} == Type{Tuple{Vararg{Int}}}
 end
+
+# a variable in a lower bound can't be replaced by its upper bound
+@test ((Ref(1),),) isa Tuple{Tuple{Ref{>:T}} where T<:Real}
+# as a lower bound, `V` allows `L` to be abstract, but `Int` doesn't
+@test ((1, 'a', 1),) isa Tuple{Tuple{L,L,V} where {V<:Int,L>:V}}
