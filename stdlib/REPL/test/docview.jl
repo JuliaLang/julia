@@ -43,6 +43,31 @@ end
     @test isempty(sprint(REPL.apropos, "no such docs\\E|println"))
 end
 
+"ScopedModuleMarker"
+module AproposTest
+    "ScopedSearchMarker(x)"
+    f(x) = x
+    module Child
+        "ScopedSearchMarker(x)"
+        g(x) = x
+    end
+    module Empty end
+end
+
+@testset "module-specific apropos" begin
+    # Search only docstrings registered in the requested module.
+    @test sprint(REPL.apropos, AproposTest, "ScopedModuleMarker") == string(AproposTest, "\n")
+    expected = string(AproposTest, ".f\n")
+    @test sprint(REPL.apropos, AproposTest, "scopedsearchmarker(") == expected
+    @test sprint(REPL.apropos, AproposTest, r"ScopedSearchM.rker") == expected
+    @test isempty(sprint(REPL.apropos, AproposTest, r"scopedsearchmarker"))
+    @test isempty(sprint(REPL.apropos, AproposTest.Empty, "ScopedSearchMarker"))
+    @test isnothing(Base.Docs.meta(AproposTest.Empty; autoinit=false))
+    @test sprint(REPL.apropos, AproposTest.Child, "ScopedSearchMarker") ==
+        string(AproposTest.Child, ".g\n")
+    @test occursin(expected, sprint(REPL.apropos, "ScopedSearchMarker"))
+end
+
 @testset "quoting in doc search" begin
     str = get_help_io("mutable s")
     @test occursin("'mutable struct'", str)

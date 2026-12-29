@@ -999,14 +999,29 @@ stripmd(x::Markdown.Table) =
 apropos(string) = apropos(stdout, string)
 apropos(io::IO, string) = apropos(io, r""i * "$string")
 
+apropos(mod::Module, pattern) = apropos(stdout, mod, pattern)
+apropos(io::IO, mod::Module, string) = apropos(io, mod, r""i * "$string")
+
 function apropos(io::IO, needle::Regex)
     for mod in modules
         # Module doc might be in README.md instead of the META dict
         docsearch(doc(mod), needle) && println(io, mod)
-        dict = meta(mod; autoinit=false)
-        isnothing(dict) && continue
-        for (k, v) in dict
-            docsearch(v, needle) && println(io, k)
-        end
+        _apropos(io, mod, needle)
+    end
+end
+
+function apropos(io::IO, mod::Module, needle::Regex)
+    # The module's own docstring can also appear in its metadata.
+    matched = docsearch(doc(mod), needle)
+    matched && println(io, mod)
+    _apropos(io, mod, needle, matched ? aliasof(mod, Module) : nothing)
+end
+
+function _apropos(io::IO, mod::Module, needle::Regex, skip=nothing)
+    dict = meta(mod; autoinit=false)
+    isnothing(dict) && return
+    for (k, v) in dict
+        k === skip && continue
+        docsearch(v, needle) && println(io, k)
     end
 end

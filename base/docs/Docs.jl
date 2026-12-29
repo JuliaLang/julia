@@ -836,8 +836,12 @@ function parsedoc end
 
 """
     apropos([io::IO=stdout], pattern::Union{AbstractString,Regex})
+    apropos([io::IO=stdout], mod::Module, pattern::Union{AbstractString,Regex})
 
 Search available docstrings for entries containing `pattern`.
+If `mod` is given, search the module's own documentation and docstrings registered
+in that module. For example, `apropos(Base, "sort")` searches `Base` without
+recursively searching its submodules.
 
 When `pattern` is a string, case is ignored. Results are printed to `io`.
 
@@ -848,6 +852,9 @@ help?> "pattern"
 
 !!! compat "Julia 1.11"
     In Julia 1.11 and newer, `apropos` requires that the `REPL` stdlib is loaded.
+
+!!! compat "Julia 1.15"
+    The `mod` argument requires Julia 1.15 or later.
 """
 function apropos end
 

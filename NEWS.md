@@ -146,6 +146,7 @@ Standard library changes
 
 #### REPL
 
+* `apropos(mod, pattern)` searches documentation in a single module ([#48447]).
 * In shell mode, commands can be joined with `&&`, `||` and `;`, which run them as in a shell,
   so that, for example, `cd build && make` works. In command literals these operators still
   have to be quoted. Shell mode now also requires the characters that command literals reject
