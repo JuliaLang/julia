@@ -3957,3 +3957,29 @@ let unequal(a, b) = ccall(:jl_obviously_unequal, Cint, (Any, Any), a, b) != 0
     @test !unequal(Type{NTuple{N,Int} where N}, Type{Tuple{Vararg{Int}}})
     @test Type{NTuple{N,Int} where N} == Type{Tuple{Vararg{Int}}}
 end
+
+# In `<: Union{P,Q}`, a later element can decide which variable has a type
+let R = Base.RefValue, IC = Union{Int,Char}, X = Tuple{Ref{<:Union{P,Q}},Ref{P},Ref{Q}} where {P,Q}
+    for (S, Y) in ((Tuple{R{IC},R{Char},R{Int}}, Tuple{R{IC},R{Char},Any}),
+                   (Tuple{R{IC},R{Int},R{Char}}, Tuple{R{IC},Any,Any}))
+        @test S <: X && S <: typeintersect(X, Y) && S <: typeintersect(Y, X)
+    end
+    # bounds that all choices have in common stay
+    @test typeintersect(Tuple{Ref{<:Union{Missing,T}},Ref{T}} where T, Tuple{R{Union{Missing,Int}},Any}) ==
+        Tuple{R{Union{Missing,Int}},Ref{T}} where T>:Int
+    # `Ref{Char}` only allows `Int` in `Q`
+    @test typeintersect(Tuple{Ref{<:Tuple{Union{P,Q},Ref{P}}},Ref{Q}} where {P,Q}, Tuple{R{Tuple{Int,Ref{Char}}},Any}) ==
+        Tuple{R{Tuple{Int,Ref{Char}}},Ref{Q}} where Q>:Int
+    # `Q` isn't diagonal, since the first element can be in `P`
+    @test Tuple{R{Tuple{Any,Any}},R{Char}} <:
+        typeintersect(Tuple{Ref{<:Tuple{Union{P,Q},Q}},Ref{<:Q}} where {P,Q}, Tuple{R{Tuple{Any,Any}},Any})
+    # another member of the union on the left needs another choice for the first one
+    let A = Union{R{Char},Ref{R{Char}}}
+        @test Tuple{R{A},R{Any}} <: typeintersect(Tuple{Ref{<:Union{Ref{P},P}},Ref{P}} where P, Tuple{R{A},Any})
+    end
+    # the result for the first choice doesn't get lost
+    let A = Tuple{Vector{Union{Nothing,T}},Ref{Vector{S}}} where {T,U<:Vector{T},S<:Union{Vector{U},U}},
+        B = Tuple{Vector{Union{Nothing,T}},Ref{Vector{Vector{Vector{Int}}}}} where Int<:T<:Union{Int,Vector{Int}}
+        @test Tuple{Vector{Union{Nothing,Int}},Ref{Vector{Vector{Vector{Int}}}}} <: typeintersect(A, B)
+    end
+end
