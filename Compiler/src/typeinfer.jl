@@ -352,7 +352,7 @@ function propagate_unpublished_cycle_proof!(
         frames::Vector{AbsIntState{I}}, cycleid::Int, world::UInt,
         cycle_valid_worlds::WorldRange
     ) where {I<:AbstractInterpreter}
-    unpublished = InferenceState{I}[]
+    unpublished = Vector{InferenceState{I}}(undef, 0)
     anchor = nothing
     for frameid = cycleid:length(frames)
         caller = frames[frameid]::InferenceState
