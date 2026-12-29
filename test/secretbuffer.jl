@@ -1,6 +1,6 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-const BASE_TEST_PATH = joinpath(Sys.BINDIR, "..", "share", "julia", "test")
+const BASE_TEST_PATH = joinpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "test")
 isdefined(Main, :ChallengePrompts) || @eval Main include(joinpath($(BASE_TEST_PATH), "testhelpers", "ChallengePrompts.jl"))
 using .Main.ChallengePrompts: challenge_prompt
 
@@ -20,6 +20,19 @@ using Test, Random
         @test shred!(secret) === secret
         @test read(secret, String) == ""
         @test str == "foobar"
+    end
+
+    @testset "unused data is zeroed" begin
+        # leave garbage in the memory that the buffers can get
+        garbage = [fill!(Memory{UInt8}(undef, n), 0xff) for n in (128, 288), _ in 1:1000]
+        garbage = nothing
+        GC.gc()
+        for n in (0, 5, 129), _ in 1:100
+            secret = SecretBuffer()
+            write(secret, "x"^n)
+            @test all(iszero, @view secret.data[n+1:end])
+            shred!(secret)
+        end
     end
 
     @testset "finalizer" begin
@@ -159,7 +172,8 @@ using Test, Random
         write(s4, randstring(1234))
         s4data = s4.data
         copy!(s4, s3)
-        @test s3.data == s4.data
+        @test s3.size == s4.size
+        @test view(s3.data, 1:s3.size) == view(s4.data, 1:s4.size)
         @test read(s3) == read(s4) == codeunits("original")
         @test all(iszero, s4data)
         shred!(s3); shred!(s4)
@@ -197,6 +211,18 @@ using Test, Random
             @test isshredded(s5)
             @test v5 == read(s6) == codeunits("frperg")
             shred!(s5); shred!(s6)
+
+            # Backspace (^H) and DEL both delete the previous character
+            v7, s7 = challenge_prompt(:(s=Base.getpass("LPAwVZM8D4I> ", with_suffix=false); (read(s), Base.shred!(s))), ["LPAwVZM8D4I> " => "\bab\bc\x7fdé\x7f\n"])
+            @test isshredded(s7)
+            @test v7 == codeunits("ad")
+            shred!(s7)
+
+            secret = "x"^130 * "пароль€ऄ"
+            v9, s9 = challenge_prompt(:(s=Base.getpass("LPAwVZM8D4I> ", with_suffix=false); (read(s), Base.shred!(s))), ["LPAwVZM8D4I> " => secret * "\n"])
+            @test isshredded(s9)
+            @test v9 == codeunits(secret)
+            shred!(s9)
         end
     end
 end

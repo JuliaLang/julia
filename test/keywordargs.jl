@@ -298,6 +298,13 @@ end
     @test_throws UndefKeywordError f34516(1)
     g34516(@nospecialize(x); k=0) = 0
     @test only(methods(Core.kwcall, (Any, typeof(g34516), Vararg))).nospecialize != 0
+    # issue #65901: a nospecialized keyword applies to the NamedTuple argument
+    h34516(a; j=0, @nospecialize(k=0)) = 0
+    @test only(methods(Core.kwcall, (Any, typeof(h34516), Vararg))).nospecialize == 0b001
+    i34516(a; j=0, k=0) = (@nospecialize k; 0)
+    @test only(methods(Core.kwcall, (Any, typeof(i34516), Vararg))).nospecialize == 0b001
+    j34516(a; j=0, k=0) = (@nospecialize a k; 0)
+    @test only(methods(Core.kwcall, (Any, typeof(j34516), Vararg))).nospecialize == 0b101
 end
 @testset "issue #21518" begin
     a = 0
@@ -400,3 +407,13 @@ function f50518(xs...=["a", "b", "c"]...; debug=false)
     return xs[1]
 end
 @test f50518() == f50518(;debug=false) == "a"
+
+# issue #62277
+struct Issue62277
+    S::Vector{Symbol}
+    Issue62277(s::Vector{Symbol}; cached=false) = new(s)
+end
+Issue62277(s::AbstractVector{<:Union{Char,AbstractString,Symbol}}; cached=false) =
+    Issue62277(Symbol.(s); cached)
+@test Issue62277([:a, :b]; cached=false).S == [:a, :b]
+@test Issue62277(['a', 'b']).S == [:a, :b]

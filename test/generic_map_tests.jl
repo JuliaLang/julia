@@ -83,7 +83,7 @@ function testmap_equivalence(mapf, f, c...)
     x1 = mapf(f,c...)
     x2 = map(f,c...)
 
-    if Base.IteratorSize isa Base.HasShape
+    if Base.IteratorSize(x2) isa Base.HasShape
         @test size(x1) == size(x2)
     else
         @test length(x1) == length(x2)
@@ -99,7 +99,14 @@ end
 function run_map_equivalence_tests(mapf)
     testmap_equivalence(mapf, identity, (1,2,3,4))
     testmap_equivalence(mapf, (x,y,z)->x+y+z, 1,2,3)
-    testmap_equivalence(mapf, x->x ? false : true, BitMatrix(undef, 10,10))
-    testmap_equivalence(mapf, Returns("foobar"), BitMatrix(undef, 10,10))
-    testmap_equivalence(mapf, (x,y,z)->string(x,y,z), BitVector(undef, 10), fill(1.0, 10), "1234567890")
+    testmap_equivalence(mapf, x->x ? false : true, isodd.(reshape(1:100, 10, 10)))
+    testmap_equivalence(mapf, Returns("foobar"), isodd.(reshape(1:100, 10, 10)))
+    testmap_equivalence(mapf, (x,y,z)->string(x,y,z), isodd.(1:10), fill(1.0, 10), "1234567890")
+
+    let A = reshape(1:12, 3, 4)
+        testmap_equivalence(mapf, identity, (x^2 for x in A))
+    end
+
+    testmap_equivalence(mapf, +, [1,2,3], [4,5])
+    @test_throws DimensionMismatch mapf(+, rand(2,2), rand(3,3))
 end

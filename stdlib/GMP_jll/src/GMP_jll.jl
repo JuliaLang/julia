@@ -17,15 +17,8 @@ const LIBPATH_list = String[]
 artifact_dir::String = ""
 
 libgmp_path::String = ""
-const libgmp = LazyLibrary(
-    if Sys.iswindows()
-        BundledLazyLibraryPath("libgmp-10.dll")
-    elseif Sys.isapple()
-        BundledLazyLibraryPath("libgmp.10.dylib")
-    else
-        BundledLazyLibraryPath("libgmp.so.10")
-    end
-)
+# Base's library, so that GMP is set up for Julia however it is first loaded
+const libgmp = Base.GMP.libgmp
 
 libgmpxx_path::String = ""
 const libgmpxx = LazyLibrary(
@@ -53,6 +46,10 @@ function eager_mode()
     dlopen(libgmpxx)
 end
 is_available() = true
+
+# JLLWrappers path compatibility accessors
+get_libgmp_path() = libgmp_path
+get_libgmpxx_path() = libgmpxx_path
 
 function __init__()
     global libgmp_path = string(libgmp.path)

@@ -2,6 +2,12 @@
 
 import Base.StackTraces: lookup
 
+# Check that glibc's saved stack pointer can be demangled on supported targets.
+if Sys.islinux() && Sys.ARCH in (:i686, :x86_64, :armv7l, :aarch64) &&
+        Base.BinaryPlatforms.libc(Base.BinaryPlatforms.HostPlatform()) == "glibc"
+    @test ccall(:jl_ptr_demangle_available, Cint, ()) == 1
+end
+
 # Test location information for inlined code (ref issues #1334 #12544)
 module test_inline_bt
 using Test
@@ -17,13 +23,13 @@ end
 
 # same-file inline
 eval(Expr(:function, Expr(:call, :test_inline_1),
-          Expr(:block, Expr(:line, 99, Symbol("backtrace.jl")),
-                       Expr(:block, Expr(:line, 42),
+          Expr(:block, LineNumberNode(99, Symbol("backtrace.jl")),
+                       Expr(:block, LineNumberNode(42, Symbol("backtrace.jl")),
                                     Expr(:meta, :push_loc, Symbol("backtrace.jl"), :inlfunc),
-                                    Expr(:line, 37),
+                                    LineNumberNode(37, Symbol("backtrace.jl")),
                                     Expr(:call, :throw, "foo"),
                                     Expr(:meta, :pop_loc),
-                                    Expr(:line, 99)))))
+                                    LineNumberNode(99, Symbol("backtrace.jl"))))))
 
 @test functionloc(test_inline_1) == ("backtrace.jl", 99)
 try
@@ -31,9 +37,10 @@ try
     error("unexpected")
 catch err
     lkup = get_bt_frames(:test_inline_1, catch_backtrace())
-    @test length(lkup) == 2
-    @test endswith(string(lkup[2].file), "backtrace.jl")
-    @test lkup[2].line == 42
+    # JuliaLowering ignores `push_loc`/`pop_loc`
+    @test_broken length(lkup) == 2
+    @test_broken endswith(string(lkup[2].file), "backtrace.jl")
+    @test_broken lkup[2].line == 42
     # TODO: we don't support surface AST locations with inlined function names
     @test_broken lkup[1].func === :inlfunc
     @test endswith(string(lkup[1].file), "backtrace.jl")
@@ -43,12 +50,12 @@ end
 # different-file inline
 const absfilepath = Sys.iswindows() ? "C:\\foo\\bar\\baz.jl" : "/foo/bar/baz.jl"
 eval(Expr(:function, Expr(:call, :test_inline_2),
-          Expr(:block, Expr(:line, 81, Symbol("backtrace.jl")),
+          Expr(:block, LineNumberNode(81, Symbol("backtrace.jl")),
                        Expr(:block, Expr(:meta, :push_loc, Symbol(absfilepath)),
-                                    Expr(:line, 111),
+                                    LineNumberNode(111, Symbol("backtrace.jl")),
                                     Expr(:call, :throw, "foo"),
                                     Expr(:meta, :pop_loc),
-                                    Expr(:line, 99)))))
+                                    LineNumberNode(99, Symbol("backtrace.jl"))))))
 
 @test functionloc(test_inline_2) == ("backtrace.jl", 81)
 try
@@ -56,10 +63,11 @@ try
     error("unexpected")
 catch err
     lkup = get_bt_frames(:test_inline_2, catch_backtrace())
-    @test length(lkup) == 2
-    @test endswith(string(lkup[2].file), "backtrace.jl")
-    @test lkup[2].line == 81
-    @test string(lkup[1].file) == absfilepath
+    # JuliaLowering ignores `push_loc`/`pop_loc`
+    @test_broken length(lkup) == 2
+    @test_broken endswith(string(lkup[2].file), "backtrace.jl")
+    @test_broken lkup[2].line == 81
+    @test_broken string(lkup[1].file) == absfilepath
     @test lkup[1].line == 111
 end
 
@@ -291,6 +299,28 @@ let code = """
     @test occursin("InterpreterIP in top-level CodeInfo for Main.A", bt_str)
 end
 
+# Interpreted method and generated function frames show their method
+module InterpFrames
+Base.Experimental.@compiler_options compile=min infer=false
+foo() = error("Expected")
+@generated gen(x) = :(error("Expected"))
+end
+# the method's own frame is outermost (a generated body comes as a macro expansion)
+function interp_frame(f)
+    bt = try f() catch; catch_backtrace() end
+    return last(lookup(bt[findfirst(ip -> ip isa Base.InterpreterIP, bt)]))
+end
+# JuliaLowering-lowered frames also print a column (`file:line:col`)
+strip_col(s) = replace(s, r"(:\d+):\d+$" => s"\1")
+let sf = interp_frame(InterpFrames.foo)
+    @test strip_col(sprint(show, sf)) == "foo() at backtrace.jl:$(only(methods(InterpFrames.foo)).line)"
+    @test parentmodule(sf) === InterpFrames
+end
+let sf = interp_frame(() -> InterpFrames.gen(1))
+    @test strip_col(sprint(show, sf)) == "gen(x::$Int) at backtrace.jl:$(only(methods(InterpFrames.gen)).line)"
+    @test parentmodule(sf) === InterpFrames
+end
+
 """
     _reformat_sp(bt_data...) -> sp::Vector{Ptr{Cvoid}}
 
@@ -379,4 +409,55 @@ end
 
 @testset "`lookup` return type inference" begin
     @test Vector{StackTraces.StackFrame} === Base.infer_return_type(lookup)
+end
+
+# A backtrace taken in a callback from C has to step through the C library's frames.
+# On Apple M6, macOS system libraries use compact unwind encodings (PAuth_LR frames)
+# that LLVM libunwind versions without support for them abort on.
+const qsort_backtrace = Ref{Any}(nothing)
+function qsort_cmp_with_backtrace(a::Ptr{Cint}, b::Ptr{Cint})::Cint
+    qsort_backtrace[] === nothing && (qsort_backtrace[] = backtrace())
+    return unsafe_load(a) - unsafe_load(b)
+end
+@noinline function qsort_with_backtrace()
+    A = Cint[3, 1, 2]
+    cmp = @cfunction(qsort_cmp_with_backtrace, Cint, (Ptr{Cint}, Ptr{Cint}))
+    ccall(:qsort, Cvoid, (Ptr{Cint}, Csize_t, Csize_t, Ptr{Cvoid}), A, length(A), sizeof(Cint), cmp)
+    return A
+end
+@testset "backtrace through a C library callback" begin
+    @test qsort_with_backtrace() == Cint[1, 2, 3]
+    frames = stacktrace(qsort_backtrace[], true)
+    @test any(f -> f.func === :qsort_cmp_with_backtrace, frames)
+    if Sys.isapple() || Sys.islinux()
+        @test any(f -> f.func === :qsort_with_backtrace, frames)
+    end
+end
+
+# Recording backtraces while the JIT registers code used to deadlock on 32-bit
+# Windows, the only platform where this can deadlock; the timeout also catches severe
+# starvation of the JIT by the throwing threads. Runs in a child process, so that a hang
+# fails this test only.
+@testset "backtraces while the JIT registers code" begin
+    script = """
+        struct Tag{N} end
+        f(::Tag{N}, x) where {N} = x + N
+        const stop = Threads.Atomic{Bool}(false)
+        function throw_loop()
+            while !stop[]
+                try error() catch; end
+            end
+        end
+        throwers = [Threads.@spawn(throw_loop()) for _ in 1:3]
+        for n in 1:100
+            Base.invokelatest(f, Tag{n}(), n) # each specialization registers a JIT object
+        end
+        stop[] = true
+        foreach(wait, throwers)
+        """
+    p = run(pipeline(`$(Base.julia_cmd()) --startup-file=no -t4 -e $script`; stderr); wait=false)
+    finished = timedwait(() -> process_exited(p), 120) === :ok
+    finished || kill(p, Base.SIGKILL)
+    wait(p)
+    @test finished && success(p)
 end

@@ -9,11 +9,11 @@ literals `md"..."` and `doc"..."`.
 """
 module Markdown
 
-import Base: AnnotatedString, AnnotatedIOBuffer, show, ==, with_output_color, mapany
+import Base: ==, AnnotatedIOBuffer, AnnotatedString, mapany, show
 using Base64: stringmime
 
-using StyledStrings: StyledStrings, Face, addface!, @styled_str, styled
-using JuliaSyntaxHighlighting: highlight, highlight!
+using StyledStrings: @styled_str, Face, StyledStrings, addface!, styled
+using JuliaSyntaxHighlighting: highlight!
 
 # Margin for printing in terminal.
 const margin = 2
@@ -33,7 +33,7 @@ include("render/latex.jl")
 include("render/rst.jl")
 include("render/terminal/render.jl")
 
-export @md_str, @doc_str
+export @doc_str, @md_str
 
 public MD, parse
 
@@ -47,7 +47,7 @@ const MARKDOWN_FACES = [
     :markdown_h6 => Face(height=1.05, inherit=:markdown_header),
     :markdown_admonition => Face(weight=:bold),
     :markdown_code => Face(inherit=:code),
-    :markdown_julia_prompt => Face(inherit=:repl_prompt_julia),
+    :markdown_julia_prompt => Face(slant=:italic, foreground=:bright_green, inherit=:repl_prompt_julia),
     :markdown_footnote => Face(inherit=:bright_yellow),
     :markdown_hrule => Face(inherit=:shadow),
     :markdown_inlinecode => Face(inherit=:markdown_code),
@@ -119,7 +119,7 @@ corresponding [`MD`](@ref) object.
 the manual section on [documentation](@ref man-documentation) for more information.
 
 # Examples
-```
+```jldoctest
 julia> s = doc"f(x) = 2*x"
   f(x) = 2*x
 
@@ -148,6 +148,7 @@ if Base.generating_output()
     **bold text**
     *italicized text*
     ***bold and italicized text***
+    ~~strikethrough effect~~
     > blockquote
     1. First item
     2. Second item

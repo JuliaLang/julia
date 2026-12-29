@@ -3,12 +3,40 @@
 using Libdl
 using Pkg
 using Test
-prev_env = Base.active_project()
-Pkg.activate(temp=true)
-Pkg.add(Pkg.PackageSpec(name="ObjectFile", uuid="d8793406-e978-5875-9003-1fc021f44a92", version="0.4"))
-using ObjectFile
-try
 
+# ObjectFile.jl must not be installed into the normal depots, as that corrupts state for the Pkg tests.
+# A source tree has a depot for this. CI tests an installed Julia, so it uses a temporary one.
+buildroot = get(ENV, "JULIA_TEST_BUILDROOT", joinpath(@__DIR__, ".."))
+depspath = joinpath(buildroot, "deps", "jlutilities")
+objectfile_depot = if ispath(depspath)
+    joinpath(realpath(depspath), "depot")
+elseif Base.get_bool_env("JULIA_TEST_IS_BASE_CI", false)
+    # Windows cannot delete a pkgimage while it is loaded
+    mktempdir(; cleanup = !Sys.iswindows())
+end
+if objectfile_depot !== nothing
+    pushfirst!(DEPOT_PATH, objectfile_depot)
+    old_active_project = Base.active_project()
+    Base.redirect_stdout(devnull) do
+        Base.redirect_stderr(devnull) do
+            Pkg.activate(joinpath(@__DIR__, "stdlib_dependencies"))
+            Pkg.instantiate()
+        end
+    end
+    using ObjectFile
+    popfirst!(DEPOT_PATH)
+    Base.set_active_project(old_active_project)
+else
+    # Otherwise expect that the user has installed it for us - warn if not
+    ObjectFile_pkgid = Base.PkgId(Base.UUID("d8793406-e978-5875-9003-1fc021f44a92"), "ObjectFile")
+    if Base.locate_package(ObjectFile_pkgid) !== nothing
+        @eval using ObjectFile
+    end
+end
+
+if !@isdefined(ObjectFile)
+    @warn("ObjectFile.jl not available; skipping stdlib JLL dependency tests")
+else
     strip_soversion(lib::AbstractString) = Base.BinaryPlatforms.parse_dl_name_version(lib)[1]
 
     function get_deps_objectfile_macos(lib_path::String)
@@ -234,6 +262,10 @@ try
                             missing_deps = setdiff(missing_deps, ["libpcre2-8"])
                             extraneous_deps = setdiff(extraneous_deps, ["libpcre2"])
                         end
+                        # These stdlibs do not depend on CompilerSupportLibraries_jll, so they cannot declare this
+                        if Sys.WORD_SIZE == 32 && stdlib_name in ("Zlib_jll", "libpicosat_jll")
+                            missing_deps = setdiff(missing_deps, ["libgcc_s_sjlj"])
+                        end
                     end
 
                     if prop_name == :libspqr
@@ -249,8 +281,8 @@ try
 
                     # This is a manually-managed special case
                     if stdlib_name == "libblastrampoline_jll" &&
-                       prop_name == :libblastrampoline &&
-                       extraneous_deps in (["libopenblas64_"], ["libopenblas"])
+                        prop_name == :libblastrampoline &&
+                        extraneous_deps in (["libopenblas64_"], ["libopenblas"])
                         deps_mismatch = false
                     end
 
@@ -314,13 +346,5 @@ try
                 end
             end
         end
-    end
-
-finally
-    if prev_env !== nothing
-        Pkg.activate(prev_env)
-    else
-        # If no previous environment, activate the default one
-        Pkg.activate()
     end
 end

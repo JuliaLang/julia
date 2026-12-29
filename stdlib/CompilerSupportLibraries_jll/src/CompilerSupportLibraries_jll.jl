@@ -76,7 +76,10 @@ const libgfortran = LazyLibrary(
     else
         error("CompilerSupportLibraries_jll: Library 'libgfortran' is not available for $(Sys.KERNEL)")
     end;
-    dependencies = @static if @isdefined(libquadmath)
+    # On macOS, this library and libstdc++ do not link against libgcc_s
+    dependencies = @static if Sys.isapple()
+        LazyLibrary[libquadmath]
+    elseif @isdefined(libquadmath)
         LazyLibrary[libgcc_s, libquadmath]
     else
         LazyLibrary[libgcc_s]
@@ -94,7 +97,11 @@ const libstdcxx = LazyLibrary(
     else
         error("CompilerSupportLibraries_jll: Library 'libstdcxx' is not available for $(Sys.KERNEL)")
     end;
-    dependencies = LazyLibrary[libgcc_s]
+    dependencies = @static if Sys.isapple()
+        LazyLibrary[]
+    else
+        LazyLibrary[libgcc_s]
+    end
 )
 
 libgomp_path::String = ""
@@ -134,15 +141,13 @@ end
 
 # Conform to LazyJLLWrappers API
 function eager_mode()
-    if @isdefined(libatomic)
-        dlopen(libatomic)
-    end
+    dlopen(libatomic)
     dlopen(libgcc_s)
     dlopen(libgomp)
-    if @isdefined libquadmath
+    @static if @isdefined libquadmath
         dlopen(libquadmath)
     end
-    if @isdefined libssp
+    @static if @isdefined libssp
         dlopen(libssp)
     end
     dlopen(libgfortran)
@@ -150,14 +155,19 @@ function eager_mode()
 end
 is_available() = true
 
+# JLLWrappers path compatibility accessors
+get_libgfortran_path() = libgfortran_path
+get_libstdcxx_path() = libstdcxx_path
+get_libgomp_path() = libgomp_path
+
 function __init__()
     global libatomic_path = string(libatomic.path)
     global libgcc_s_path = string(libgcc_s.path)
     global libgomp_path = string(libgomp.path)
-    if @isdefined libquadmath_path
+    @static if @isdefined libquadmath_path
         global libquadmath_path = string(libquadmath.path)
     end
-    if @isdefined libssp_path
+    @static if @isdefined libssp_path
         global libssp_path = string(libssp.path)
     end
     global libgfortran_path = string(libgfortran.path)

@@ -27,6 +27,7 @@ See [API FAQ](@ref man-api) for more information.
 Base.exit
 Base.atexit
 Base.isinteractive
+Base.@main
 Base.summarysize
 Base.__precompile__
 Base.include
@@ -38,12 +39,15 @@ Base.OncePerProcess
 Base.OncePerTask
 Base.OncePerThread
 Base.which(::Any, ::Any)
+Base.which(::Any)
+Base.which(::Module, ::Symbol)
 Base.methods
 Base.@show
 ans
 err
 Base.active_project
 Base.set_active_project
+Base.active_manifest
 ```
 
 ## [Keywords](@id Keywords)
@@ -54,6 +58,9 @@ This is the list of reserved keywords in Julia:
 `global`, `if`, `import`, `let`, `local`, `macro`, `module`, `quote`,
 `return`, `struct`, `true`, `try`, `using`, `while`.
 Those keywords are not allowed to be used as variable names.
+
+Names starting and ending with double underscores, or dunders, are reserved for use by Julia. This includes macros. Examples of dunder names currently in use include [`__init__`](@ref), [`__source__`](@ref), [`__module__`](@ref), [`__precompile__`](@ref), [`@__dot__`](@ref), [`@__DIR__`](@ref), [`@__FILE__`](@ref), [`@__LINE__`](@ref), and [`@__MODULE__`](@ref). These reservations are not currently enforced by the parser.
+
 
 The following two-word sequences are reserved:
 `abstract type`, `mutable struct`, `primitive type`.
@@ -140,8 +147,6 @@ Core.:(===)
 Core.isa
 Base.isequal
 Base.isless
-Base.ispositive
-Base.isnegative
 Base.isunordered
 Base.ifelse
 Core.typeassert
@@ -225,6 +230,7 @@ Base.isfieldatomic
 
 ```@docs
 Base.sizeof(::Type)
+Core.bitsizeof
 Base.isconcretetype
 Base.isbits
 Base.isbitstype
@@ -292,10 +298,12 @@ Base.:(|>)
 Base.:(∘)
 Base.ComposedFunction
 Base.splat
+Base.unsplat
 Base.Fix
 Base.Fix1
 Base.Fix2
 Returns
+Base.tap
 ```
 
 ## Syntax
@@ -352,14 +360,34 @@ Base.success
 Base.process_running
 Base.process_exited
 Base.kill(::Base.Process, ::Integer)
+Base.kill(::Integer, ::Integer)
+Base.SIGHUP
+Base.SIGINT
+Base.SIGQUIT
+Base.SIGKILL
+Base.SIGUSR1
+Base.SIGUSR2
+Base.SIGPIPE
+Base.SIGALRM
+Base.SIGTERM
+Base.SIGCHLD
+Base.SIGCONT
+Base.SIGWINCH
+Base.SIGINFO
+Base.sigrtmin
+Base.sigrtmax
+Base.signal_name
 Base.Sys.set_process_title
 Base.Sys.get_process_title
 Base.ignorestatus
 Base.detach
 Base.Cmd
+Core.@cmd
 Base.setenv
 Base.addenv
 Base.withenv
+Base.setuid
+Base.setgid
 Base.shell_escape
 Base.shell_split
 Base.shell_escape_posixly
@@ -369,6 +397,7 @@ Base.escape_microsoft_c_args
 Base.setcpuaffinity
 Base.pipeline(::Any, ::Any, ::Any, ::Any...)
 Base.pipeline(::Base.AbstractCmd)
+Base.pipeline(::Base.AbstractCmd, ::Pair{<:Integer, <:Base.Redirectable})
 Base.Libc.gethostname
 Base.Libc.getpid
 Base.Libc.time()
@@ -395,12 +424,18 @@ Base.Sys.isnetbsd
 Base.Sys.isdragonfly
 Base.Sys.iswindows
 Base.Sys.windows_version
+Base.Sys.detectwsl
+Base.Sys.cpu_info
+Base.Sys.cpu_summary
+Base.Sys.CPUinfo
 Base.Sys.free_memory
 Base.Sys.total_memory
 Base.Sys.free_physical_memory
 Base.Sys.total_physical_memory
 Base.Sys.uptime
 Base.Sys.sysimage_target
+Base.Sys.matched_sysimage_target
+Base.@cpu_supports
 Base.Sys.isjsvm
 Base.Sys.loadavg
 Base.Sys.isexecutable
@@ -470,6 +505,8 @@ Base.Timer(::Function, ::Real)
 Base.Timer
 Base.AsyncCondition
 Base.AsyncCondition(::Function)
+Base.SignalCondition
+Base.SignalCondition(::Function, ::Integer)
 ```
 
 ## Reflection
@@ -480,6 +517,7 @@ Base.parentmodule
 Base.pathof(::Module)
 Base.pkgdir(::Module)
 Base.pkgversion(::Module)
+Base.pkgrevision(::Module)
 Base.moduleroot
 __module__
 __source__
@@ -520,10 +558,10 @@ Docs.undocumented_names
 ```@docs
 Base.identify_package
 Base.locate_package
-Base.require
 Base.compilecache
 Base.isprecompiled
 Base.get_extension
+Base.load_path
 ```
 
 ## Internals
@@ -549,6 +587,7 @@ Base.code_lowered
 Base.code_typed
 Base.precompile
 Base.jit_total_bytes
+Base.generating_output
 ```
 
 ## Meta
@@ -559,5 +598,10 @@ Meta.isidentifier
 Meta.isoperator
 Meta.isunaryoperator
 Meta.isbinaryoperator
+Meta.ispostfixoperator
 Meta.show_sexpr
+Meta.replace_sourceloc!
+Base.operator_precedence
+Base.operator_associativity
+Base.remove_linenums!
 ```

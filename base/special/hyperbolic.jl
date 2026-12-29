@@ -106,9 +106,9 @@ function cosh(x::T) where T<:Union{Float32,Float64}
     #    1. Replace x by |x| (cosh(x) = cosh(-x)).
     #    2. Find the branch and the expression to calculate and return it
     #      a)   x <= COSH_SMALL_X
-    #               approximate sinh(x) with a minimax polynomial
+    #               approximate cosh(x) with a minimax polynomial
     #      b)   COSH_SMALL_X <= x < H_LARGE_X
-    #               return cosh(x) = = (exp(x) + exp(-x))/2
+    #               return cosh(x) = (exp(x) + exp(-x))/2
     #      e)   H_LARGE_X  <= x
     #               return cosh(x) = exp(x/2)/2 * exp(x/2)
     #               Note that this branch automatically deals with Infs and NaNs
@@ -124,21 +124,41 @@ function cosh(x::T) where T<:Union{Float32,Float64}
     return T(.5)*(E + 1/E)
 end
 
+# Once cosh and sinh overflow, their inverses 2exp(-|x|) can still be subnormal, so
+# compute them as (2E)*E with E = exp(-|x|/2), which rounds once.
+function sech(x::T) where T<:Union{Float32,Float64}
+    absx = abs(x)
+    absx >= H_LARGE_X(T) || return inv(cosh(x))
+    E = exp(T(-.5)*absx)
+    return (2*E)*E
+end
+function csch(x::T) where T<:Union{Float32,Float64}
+    absx = abs(x)
+    absx >= H_LARGE_X(T) || return inv(sinh(x))
+    E = exp(T(-.5)*absx)
+    return copysign((2*E)*E, x)
+end
+# cosh and sinh overflow Float16 well before sech and csch underflow it
+sech(x::Float16) = Float16(sech(Float32(x)))
+csch(x::Float16) = Float16(csch(Float32(x)))
+
 # tanh methods
 TANH_LARGE_X(::Type{Float64}) = 44.0
 TANH_LARGE_X(::Type{Float32}) = 18.0f0
 TANH_SMALL_X(::Type{Float64}) = 1.0
 TANH_SMALL_X(::Type{Float32}) = 1.3862944f0       #2*log(2)
 @inline function tanh_kernel(x::Float64)
-    return evalpoly(x, (1.0, -0.33333333333332904, 0.13333333333267555,
-                        -0.05396825393066753, 0.02186948742242217,
-                        -0.008863215974794633, 0.003591910693118715,
-                        -0.0014542587440487815, 0.0005825521659411748,
-                        -0.00021647574085351332, 5.5752458452673005e-5))
+    return x*evalpoly(x*x, (1.0, -0.33333333333332904, 0.13333333333267555,
+                            -0.05396825393066753, 0.02186948742242217,
+                            -0.008863215974794633, 0.003591910693118715,
+                            -0.0014542587440487815, 0.0005825521659411748,
+                            -0.00021647574085351332, 5.5752458452673005e-5))
 end
 @inline function tanh_kernel(x::Float32)
-    return evalpoly(x, (1.0f0, -0.3333312f0, 0.13328037f0,
-                        -0.05350336f0, 0.019975215f0, -0.0050525228f0))
+    x2 = x*x
+    q = evalpoly(x2, (-0.3333312f0, 0.13328037f0,
+                      -0.05350336f0, 0.019975215f0, -0.0050525228f0))
+    return muladd(x*x2, q, x)
 end
 function tanh(x::T) where T<:Union{Float32, Float64}
     # Method
@@ -153,7 +173,7 @@ function tanh(x::T) where T<:Union{Float32, Float64}
     #            return 1
     abs2x = abs(2x)
     abs2x >= TANH_LARGE_X(T) && return copysign(one(T), x)
-    abs2x <= TANH_SMALL_X(T) && return x*tanh_kernel(x*x)
+    abs2x <= TANH_SMALL_X(T) && return copysign(tanh_kernel(x), x)
     k = exp(abs2x)
     return copysign(1 - 2/(k+1), x)
 end
@@ -162,7 +182,7 @@ end
 AH_LN2(::Type{Float64}) = 6.93147180559945286227e-01
 AH_LN2(::Type{Float32}) = 6.9314718246f-01
 # asinh methods
-function asinh(x::T) where T <: Union{Float32, Float64}
+@assume_effects :nothrow function asinh(x::T) where T <: Union{Float32, Float64}
     # Method
     # mathematically asinh(x) = sign(x)*log(|x| + sqrt(x*x + 1))
     # is the principle value of the inverse hyperbolic sine
@@ -175,6 +195,8 @@ function asinh(x::T) where T <: Union{Float32, Float64}
     #        return sign(x)*log(2|x|+1/(|x|+sqrt(x*x+1)))
     #    d) |x| >= 2^28
     #        return sign(x)*(log(x)+ln2))
+    # Non-finite inputs are handled below; all log/log1p calls receive positive
+    # arguments, so this function never throws for Float32/Float64.
     if !isfinite(x)
         return x
     end
@@ -240,7 +262,7 @@ end
 @noinline atanh_domain_error(x) = throw(DomainError(x, "atanh(x) is only defined for |x| ≤ 1."))
 function atanh(x::T) where T <: Union{Float32, Float64}
     # Method
-    # 1.Reduced x to positive by atanh(-x) = -atanh(x)
+    # 1. Reduce x to positive by atanh(-x) = -atanh(x)
     # 2. Find the branch and the expression to calculate and return it
     #     a) 0 <= x < 0.5
     #         return 0.5*log1p(2x/(1-x))

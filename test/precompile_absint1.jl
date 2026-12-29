@@ -19,7 +19,24 @@ precompile_test_harness() do load_path
             import Base.Compiler: Compiler
             include($newinterp_path)
             @newinterp PrecompileInterpreter
+
+            # the owner of a root inferred with constant arguments: found again in a
+            # package image because separately constructed owners are `===`
+            struct SeededOwner
+                owner
+                argtypes::Tuple
+            end
+            seeded_root(n::Int) = n
+            function infer_seeded(n::Int)
+                interp = PrecompileInterpreter()
+                mi = Base.method_instance(seeded_root, (Int,))
+                argtypes = Any[Core.Const(seeded_root), Core.Const(n)]
+                result = Compiler.InferenceResult(mi, argtypes, BitVector((false, true)))
+                owner = SeededOwner(Compiler.cache_owner(interp), Tuple(argtypes))
+                return Compiler.typeinf_ext(interp, result, owner, Compiler.SOURCE_MODE_NOT_REQUIRED)
+            end
         end
+        const seeded_ci = Custom.infer_seeded(1)
 
         Base.return_types((Float64,)) do x
             basic_caller(x)
@@ -43,39 +60,39 @@ precompile_test_harness() do load_path
         let m = only(methods(TestAbsIntPrecompile1.basic_callee))
             mi = only(Base.specializations(m))
             ci = mi.cache
-            @test isdefined(ci, :next)
+            ci = check_presence(mi, nothing)
+            @test ci === nothing
+            ci = check_presence(mi, cache_owner)
+            @test ci !== nothing
             @test ci.owner === cache_owner
             @test ci.max_world == typemax(UInt)
             @test Base.module_build_id(TestAbsIntPrecompile1) ==
                 Base.object_build_id(ci)
-            ci = ci.next
-            @test !isdefined(ci, :next)
-            @test ci.owner === nothing
-            @test ci.max_world == typemax(UInt)
+        end
+        let Custom = TestAbsIntPrecompile1.Custom, ci = TestAbsIntPrecompile1.seeded_ci
+            mi = Base.method_instance(Custom.seeded_root, (Int,))
+            owner = Custom.SeededOwner(cache_owner,
+                (Core.Const(Custom.seeded_root), Core.Const(1)))
+            @test check_presence(mi, owner) === ci
+            @test ci.rettype_const === 1
             @test Base.module_build_id(TestAbsIntPrecompile1) ==
                 Base.object_build_id(ci)
+            @test Custom.infer_seeded(1) === ci
+            @test Custom.infer_seeded(2) !== ci
         end
         let m = only(methods(sum, (Vector{Float64},)))
-            found = false
             for mi in Base.specializations(m)
                 if mi isa Core.MethodInstance && mi.specTypes == Tuple{typeof(sum),Vector{Float64}}
-                    ci = mi.cache
-                    @test isdefined(ci, :next)
+                    ci = check_presence(mi, nothing)
+                    @test ci === nothing
+                    ci = check_presence(mi, cache_owner)
+                    @test ci !== nothing
                     @test ci.owner === cache_owner
                     @test ci.max_world == typemax(UInt)
                     @test Base.module_build_id(TestAbsIntPrecompile1) ==
                         Base.object_build_id(ci)
-                    ci = ci.next
-                    @test !isdefined(ci, :next)
-                    @test ci.owner === nothing
-                    @test ci.max_world == typemax(UInt)
-                    @test Base.module_build_id(TestAbsIntPrecompile1) ==
-                        Base.object_build_id(ci)
-                    found = true
-                    break
                 end
             end
-            @test found
         end
     end
 end

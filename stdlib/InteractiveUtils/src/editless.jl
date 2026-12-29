@@ -82,8 +82,8 @@ already work:
 The following defines the usage of terminal-based `emacs`:
 
     define_editor(
-        r"\\bemacs\\b.*\\s(-nw|--no-window-system)\\b", wait=true) do cmd, path, line
-        `\$cmd +\$line \$path`
+        r"\\bemacs\\b.*\\s(-nw|--no-window-system)\\b", wait=true) do cmd, path, line, column
+        `\$cmd +\$line:\$column \$path`
     end
 
 !!! compat "Julia 1.4"
@@ -120,7 +120,7 @@ editor_matches(ps::AbstractArray, cmd::Cmd) = any(editor_matches(p, cmd) for p i
 
 function define_default_editors()
     # fallback: just call the editor with the path as argument
-    define_editor(r".*") do cmd, path, line, column
+    define_editor(r".*") do cmd, path, _line, _column
         `$cmd $path`
     end
     # vim family
@@ -142,7 +142,7 @@ function define_default_editors()
     for (editors, wait) in [
         [[r"\bemacs"], false],
         [[r"\bemacs\b.*\s(-nw|--no-window-system)\b",
-          r"\bemacsclient\b.\s*-(-?nw|t|-?tty)\b"], true],
+          r"\bemacsclient\b.*\s-(-?nw|t|-?tty)\b"], true],
     ]
         define_editor(editors; wait) do cmd, path, line, column
             `$cmd +$line:$column $path`
@@ -152,29 +152,29 @@ function define_default_editors()
     define_editor("gedit") do cmd, path, line, column
         `$cmd +$line:$column $path`
     end
-    define_editor(["micro", "kak"]; wait=true) do cmd, path, line, column
+    define_editor(["micro", "kak"]; wait=true) do cmd, path, line, _column
         `$cmd +$line $path`
     end
     define_editor(["hx", "helix"]; wait=true) do cmd, path, line, column
         `$cmd $path:$line:$column`
     end
-    define_editor(["textmate", "mate", "kate"]) do cmd, path, line, column
+    define_editor(["textmate", "mate", "kate"]) do cmd, path, line, _column
         `$cmd $path -l $line`
     end
-    define_editor([r"\bsubl", r"\batom", "pycharm", "bbedit"]) do cmd, path, line, column
+    define_editor([r"\bsubl", r"\batom", "pycharm", "bbedit"]) do cmd, path, line, _column
         `$cmd $path:$line`
     end
     define_editor(["code", "code-insiders"]) do cmd, path, line, column
         `$cmd -g $path:$line:$column`
     end
-    define_editor(r"\bnotepad++") do cmd, path, line, column
+    define_editor(r"\bnotepad\+\+") do cmd, path, line, _column
         `$cmd $path -n$line`
     end
     if Sys.iswindows()
         define_editor(r"\bCODE\.EXE\b"i) do cmd, path, line, column
             `$cmd -g $path:$line:$column`
         end
-        callback = function (cmd::Cmd, path::AbstractString, line::Integer)
+        callback = function (cmd::Cmd, path::AbstractString, _line::Integer)
             cmd == `open` || return false
             # don't emit this ccall on other platforms
             @static if Sys.iswindows()
@@ -188,7 +188,7 @@ function define_default_editors()
         end
         pushfirst!(EDITOR_CALLBACKS, callback)
     elseif Sys.isapple()
-        define_editor("open") do cmd, path, line, column
+        define_editor("open") do _cmd, path, _line, _column
             `open -t $path`
         end
     end
@@ -200,15 +200,17 @@ define_default_editors()
 
 Determine the editor to use when running functions like `edit`. Returns a `Cmd`
 object. Change editor by setting `JULIA_EDITOR`, `VISUAL` or `EDITOR`
-environment variables.
+environment variables. The value is split like a shell command (see `Base.shell_split`),
+so it may contain flags, and spaces or backslashes in the path must be quoted or escaped.
 """
 function editor()
     # Note: the editor path can include spaces (if escaped) and flags.
     for var in ["JULIA_EDITOR", "VISUAL", "EDITOR"]
         str = get(ENV, var, nothing)
         str === nothing && continue
-        isempty(str) && error("invalid editor \$$var: $(repr(str))")
-        return Cmd(shell_split(str))
+        args = shell_split(str)
+        isempty(args) && error("invalid editor \$$var: $(repr(str))")
+        return Cmd(args)
     end
     editor_file = "/etc/alternatives/editor"
     editor = (Sys.iswindows() || Sys.isapple()) ? "open" :
@@ -216,8 +218,17 @@ function editor()
     return Cmd([editor])
 end
 
+function find_source(path::AbstractString)
+    path isa String || (path = convert(String, path))
+    if endswith(path, ".jl")
+        p = find_source_file(path)
+        p !== nothing && return p
+    end
+    return path
+end
+
 """
-    edit(path::AbstractString, line::Integer=0, column::Integer=0)
+    edit(path::AbstractString, line::Integer=1, column::Integer=1)
 
 Edit a file or directory optionally providing a line number to edit the file at.
 Return to the `julia` prompt when you quit the editor. The editor can be changed
@@ -228,12 +239,8 @@ by setting `JULIA_EDITOR`, `VISUAL` or `EDITOR` as an environment variable.
 
 See also [`InteractiveUtils.define_editor`](@ref).
 """
-function edit(path::AbstractString, line::Integer=0, column::Integer=0)
-    path isa String || (path = convert(String, path))
-    if endswith(path, ".jl")
-        p = find_source_file(path)
-        p !== nothing && (path = p)
-    end
+function edit(path::AbstractString, line::Integer=1, column::Integer=1)
+    path = find_source(path)
     cmd = editor()
     for callback in EDITOR_CALLBACKS
         if !applicable(callback, cmd, path, line, column)
@@ -246,38 +253,11 @@ function edit(path::AbstractString, line::Integer=0, column::Integer=0)
     error("no editor found")
 end
 
-"""
-    edit(function, [types])
-    edit(module)
-
-Edit the definition of a function, optionally specifying a tuple of types to indicate which
-method to edit. For modules, open the main source file. The module needs to be loaded with
-`using` or `import` first.
-
-!!! compat "Julia 1.1"
-    `edit` on modules requires at least Julia 1.1.
-
-To ensure that the file can be opened at the given line, you may need to call
-`InteractiveUtils.define_editor` first.
-"""
-function edit(@nospecialize f)
-    ms = methods(f).ms
-    length(ms) == 1 && edit(functionloc(ms[1])...)
-    length(ms) > 1 && return ms
-    length(ms) == 0 && functionloc(f) # throws
-    nothing
-end
-edit(m::Method) = edit(functionloc(m)...)
-edit(@nospecialize(f), idx::Integer) = edit(methods(f).ms[idx])
-edit(f, t) = (@nospecialize; edit(functionloc(f, t)...))
-edit(@nospecialize argtypes::Union{Tuple, Type{<:Tuple}}) = edit(functionloc(argtypes)...)
-edit(file::Nothing, line::Integer) = error("could not find source file for function")
-edit(m::Module) = edit(pathof(m))
-
 # terminal pager
 
 if Sys.iswindows()
     function less(file::AbstractString, line::Integer)
+        file = find_source(file)
         pager = shell_split(get(ENV, "PAGER", "more"))
         if pager[1] == "more"
             g = ""
@@ -290,6 +270,7 @@ if Sys.iswindows()
     end
 else
     function less(file::AbstractString, line::Integer)
+        file = find_source(file)
         pager = shell_split(get(ENV, "PAGER", "less"))
         run(`$pager +$(line)g $file`)
         nothing
@@ -304,12 +285,90 @@ the `julia` prompt when you quit the pager.
 """
 less(file::AbstractString) = less(file, 1)
 
-"""
-    less(function, [types])
+# methods shared by edit and less
 
-Show the definition of a function using the default pager, optionally specifying a tuple of
-types to indicate which method to see.
 """
-less(f)                   = less(functionloc(f)...)
-less(f, @nospecialize t)  = less(functionloc(f,t)...)
-less(file, line::Integer) = error("could not find source file for function")
+    edit(f, [types])
+
+Edit the definition of a function, optionally specifying a tuple of types to indicate which
+method to edit.
+
+    edit(::Method)
+
+Edit the definition of a method by specifying a method object.
+
+    edit(f, n::Integer)
+
+Edit the nth method in `methods(f)`.
+
+    edit(argtypes::Union{Tuple, Type{<:Tuple}})
+
+Edit a method specified as a tuple of types or Tuple type.
+
+    edit(::Module)
+
+Edit the main source file of a module. The module must be loaded with `using` or `import` first.
+
+    edit(::Module, ::Symbol)
+
+Edit the definition of a documented global variable or type.
+
+!!! compat "Julia 1.1"
+    `edit` on modules requires at least Julia 1.1.
+
+To ensure that the file can be opened at the given line, you may need to call
+`InteractiveUtils.define_editor` first.
+"""
+function edit end
+
+"""
+    less(arguments...)
+
+Show a definition using the default pager. Accepted arguments are the same as for [`edit`](@ref).
+"""
+function less end
+
+let _editless = Union{typeof(edit), typeof(less)}
+    function (el::_editless)(@nospecialize f)
+        ms = methods(f).ms
+        length(ms) == 1 && el(functionloc(ms[1])...)
+        length(ms) > 1 && return ms
+        length(ms) == 0 && functionloc(f) # throws
+        nothing
+    end
+    (el::_editless)(m::Method) = el(functionloc(m)...)
+    (el::_editless)(@nospecialize(f), idx::Integer) = el(methods(f).ms[idx])
+    (el::_editless)(f, t) = (@nospecialize; el(functionloc(f, t)...))
+    (el::_editless)(@nospecialize argtypes::Union{Tuple, Type{<:Tuple}}) = el(functionloc(argtypes)...)
+    (::_editless)(::Nothing, ::Integer) = error("could not find source file for function")
+    function (el::_editless)(m::Module)
+        path = pathof(m)
+        path === nothing && error("could not find source file for module: $m")
+        el(path)
+    end
+    (el::_editless)(m::Module, n::Symbol) = el(varloc(m, n)...)
+end
+
+# find where a (documented) global is defined using the doc system
+function varloc(mod::Module, name::Symbol)
+    m = Base.Docs.meta(mod)
+    if m !== nothing
+        bnd = Base.Docs.Binding(mod, name)
+        if haskey(m, bnd)
+            docstr = m[bnd]
+            if docstr isa Base.Docs.MultiDoc
+                length(docstr.docs) != 1 && @goto err
+                docstr = only(docstr.docs).second
+            end
+            if docstr isa Base.Docs.DocStr
+                mm = docstr.data
+                if haskey(mm, :path) && haskey(mm, :linenumber)
+                    p = mm[:path]
+                    return (something(find_source_file(p), p), mm[:linenumber])
+                end
+            end
+        end
+    end
+    @label err
+    error("could not determine location of variable $mod.$name")
+end

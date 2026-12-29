@@ -204,7 +204,6 @@ TypeName
   max_args: Int32 0
   n_uninitialized: Int32 0
   flags: UInt8 0x02
-  cache_entry_count: UInt8 0x00
   max_methods: UInt8 0x00
   constprop_heuristic: UInt8 0x00
 ```
@@ -525,6 +524,6 @@ than the other.)  Likewise, `Tuple{Int,Vararg{Int}}` is not a subtype of `Tuple{
 considered more specific. However, `morespecific` does get a bonus for length: in particular,
 `Tuple{Int,Int}` is more specific than `Tuple{Int,Vararg{Int}}`.
 
-Additionally, if 2 methods are defined with identical signatures, per type-equal, then they
+Additionally, if 2 methods are defined with identical signatures (i.e., type-equal signatures), then they
 will instead be compared by order of addition, such that the later method is more specific
 than the earlier one.

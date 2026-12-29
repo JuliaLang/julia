@@ -42,7 +42,7 @@
 struct ABI_PPC64leLayout : AbiLayout {
 
 // count the homogeneous floating aggregate size (saturating at max count of 8)
-unsigned isHFA(jl_datatype_t *ty, jl_datatype_t **ty0, bool *hva) const
+unsigned isHFA(jl_datatype_t *ty, jl_datatype_t **ty0, bool *hva) const JL_CANSAFEPOINT
 {
     if (jl_datatype_size(ty) > 128 || ty->layout->npointers || !ty->layout->flags.isbitsegal || ty->layout->flags.haspadding)
         return 9;
@@ -60,31 +60,34 @@ unsigned isHFA(jl_datatype_t *ty, jl_datatype_t **ty0, bool *hva) const
         return 1;
     }
 
-    // handle homogeneous vector aggregates
-    jl_datatype_t *fld0 = (jl_datatype_t*)jl_field_type(ty, 0);
-    if (!jl_is_datatype(fld0) || ty->name == jl_vecelement_typename)
-        return 9;
-    if (fld0->name == jl_vecelement_typename) {
-        if (!jl_is_primitivetype(jl_tparam0(fld0)) || jl_datatype_size(ty) > 16)
+    // a `VecElement` outside a vector tuple is laid out as its element
+    if (ty->name == jl_vecelement_typename) {
+        jl_datatype_t *el = (jl_datatype_t*)jl_field_type(ty, 0);
+        if (!jl_is_datatype(el) || el->layout == NULL)
             return 9;
-        if (l != 1 && l != 2 && l != 4 && l != 8 && l != 16)
+        return isHFA(el, ty0, hva);
+    }
+
+    // handle homogeneous vector aggregates: only a `VecElement` tuple lowered
+    // as a 16-byte LLVM vector fills a vector register
+    if (is_vector_type(ty)) {
+        if (jl_datatype_size(ty) != 16)
             return 9;
         *hva = true;
         if (*ty0 == NULL)
             *ty0 = ty;
         else if (!*hva || jl_datatype_size(ty) != jl_datatype_size(*ty0))
             return 9;
-        for (i = 1; i < l; i++) {
-            jl_datatype_t *fld = (jl_datatype_t*)jl_field_type(ty, i);
-            if (fld != fld0)
-                return 9;
-        }
         return 1;
     }
 
     // recurse through other struct types
     int n = 0;
     for (i = 0; i < l; i++) {
+        // a zero-size field adds no member, and its declared type may be
+        // `Type{Union{}}`, which is not a DataType
+        if (jl_field_size(ty, i) == 0)
+            continue;
         jl_datatype_t *fld = (jl_datatype_t*)jl_field_type(ty, i);
         if (!jl_is_datatype(fld) || ((jl_datatype_t*)fld)->layout == NULL || jl_is_layout_opaque(((jl_datatype_t*)fld)->layout))
             return 9;
@@ -95,7 +98,7 @@ unsigned isHFA(jl_datatype_t *ty, jl_datatype_t **ty0, bool *hva) const
     return n;
 }
 
-bool use_sret(jl_datatype_t *dt, LLVMContext &ctx) override
+bool use_sret(jl_datatype_t *dt, LLVMContext &ctx) override JL_CANSAFEPOINT
 {
     jl_datatype_t *ty0 = NULL;
     bool hva = false;
@@ -104,7 +107,7 @@ bool use_sret(jl_datatype_t *dt, LLVMContext &ctx) override
     return false;
 }
 
-bool needPassByRef(jl_datatype_t *dt, AttrBuilder &ab, LLVMContext &ctx, Type *Ty) override
+bool needPassByRef(jl_datatype_t *dt, AttrBuilder &ab, LLVMContext &ctx, Type *Ty) override JL_CANSAFEPOINT
 {
     jl_datatype_t *ty0 = NULL;
     bool hva = false;
@@ -115,7 +118,7 @@ bool needPassByRef(jl_datatype_t *dt, AttrBuilder &ab, LLVMContext &ctx, Type *T
     return false;
 }
 
-Type *preferred_llvm_type(jl_datatype_t *dt, bool isret, LLVMContext &ctx) const override
+Type *preferred_llvm_type(jl_datatype_t *dt, bool isret, LLVMContext &ctx) const override JL_CANSAFEPOINT
 {
     // Arguments are either scalar or passed by value
 
@@ -160,6 +163,11 @@ Type *preferred_llvm_type(jl_datatype_t *dt, bool isret, LLVMContext &ctx) const
         }
     }
     return Type::getIntNTy(ctx, size * 8);
+}
+
+bool caller_extends_param(unsigned nbits, const Triple &TT) const override
+{
+    return nbits <= 32;
 }
 
 };

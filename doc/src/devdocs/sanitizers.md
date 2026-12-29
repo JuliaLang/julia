@@ -62,7 +62,7 @@ LLVM makes `testall1` take 8-10 times as long while using 20 times as much memor
 reduced to respectively a factor of 3 and 4 by using the options described below).
 
 By default, Julia sets the `allow_user_segv_handler=1` ASAN flag, which is required for signal
-delivery to work properly. You can define other options using the `ASAN_OPTIONS` environment flag,
+delivery to work properly. You can define other options using the `ASAN_OPTIONS` environment variable,
 in which case you'll need to repeat the default option mentioned before. For example, memory usage
 can be reduced by specifying `fast_unwind_on_malloc=0` and `malloc_context_size=2`, at the cost
 of backtrace accuracy. For now, Julia also sets `detect_leaks=0`, but this should be removed in
@@ -136,6 +136,16 @@ to build `julia-debug` with ASAN.
 
 For detecting use of uninitialized memory, you can use Clang's [memory sanitizer (MSAN)](https://clang.llvm.org/docs/MemorySanitizer.html)
 by compiling with `SANITIZE_MEMORY=1`.
+
+Set `SANITIZE_MEMORY_ORIGINS=1` instead to also track the origins of uninitialized values, so
+that reports say where a value was allocated and stored. This is slower and uses more memory.
+
+MSAN needs every library in the process to be instrumented, and instrumented in the same way.
+Julia therefore treats these as two different ABIs, with the platform tags
+`sanitize+memory_retval` and `sanitize+memory_retval_origins`, and only uses artifacts built for
+the one it was built with. Both use clang's default convention for parameters and return values
+(`-fsanitize-memory-param-retval`), including in the code that Julia generates. Artifacts with
+the older tag `sanitize+memory` don't all do so, and are not used.
 
 ## Thread Sanitizer (TSAN)
 

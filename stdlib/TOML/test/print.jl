@@ -67,9 +67,36 @@ end
     "\x7f" = "\x7f"
     """
     @test roundtrip(s)
+    @test toml_str(Dict("a" => "x\fy\rz")) == "a = \"x\\fy\\rz\"\n"
+    @test roundtrip("a = \"x\\fy\\rz\"")
 
     d = Dict("str" => string(Char(0xd800)))
     @test_throws ErrorException TOML.print(devnull, d)
+end
+
+@testset "printing Base.TOML dates and times" begin
+    # without Dates, Base's parser returns its own date and time structs
+    s = """
+    d = 1979-05-27
+    dt = 1979-05-27T07:32:00Z
+    dtms = 1979-05-27T07:32:00.099Z
+    t = 07:32:01.500
+    """
+    d = Base.TOML.parse(Base.TOML.Parser{nothing}(s))
+    @test d["t"] === Base.TOML.Time(7, 32, 1, 500)
+    @test toml_str(d; sorted=true) == s
+end
+
+@testset "conversion function results and printing to stdout" begin
+    @test_throws "did not return a valid TOML type but a `Complex{$Int}`" toml_str(x -> 2x, Dict("a" => 1im))
+    mktemp() do path, io
+        redirect_stdout(io) do
+            TOML.print(Dict("a" => 1))
+            TOML.print(x -> x.a, Dict("b" => MyStruct(2)))
+        end
+        close(io)
+        @test read(path, String) == "a = 1\nb = 2\n"
+    end
 end
 
 str = """
@@ -221,6 +248,26 @@ d = Dict("a" => 1, "b" => 2)
 inline_tables = IdSet{Dict}([d])
 s = "{a = 1, b = 2}"
 @test toml_str(d; sorted=true, inline_tables) == s
+
+# an array with a table in `inline_tables` is printed inline
+d = Dict("a" => [Dict("c" => 1), Dict("c" => 2)], "b" => Dict("a" => [Dict("c" => 3)]))
+inline_tables = IdSet{Dict}([d["a"][2], d["b"]["a"][1]])
+s = """
+a = [{c = 1}, {c = 2}]
+
+[b]
+a = [{c = 3}]
+"""
+@test toml_str(d; sorted=true, inline_tables) == s
+@test roundtrip(s)
+
+# inline tables are sorted with `by` too
+d = Dict("a" => Dict[Dict(:z => 1, "aa" => 2), Dict("c" => 3)])
+inline_tables = IdSet{Dict}([d["a"][2]])
+@test toml_str(d; sorted=true, by=string, inline_tables) == "a = [{aa = 2, z = 1}, {c = 3}]\n"
+d["a"][1] = Dict("x" => :val)
+@test sprint(io -> TOML.print(_ -> Dict(:z => 1, "aa" => 2), io, d; sorted=true, by=string, inline_tables)) ==
+    "a = [{x = {aa = 2, z = 1}}, {c = 3}]\n"
 
 
 # multiline strings (#55083)

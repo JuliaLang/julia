@@ -36,16 +36,6 @@ determine how to assign or pass it somewhere.
 They are created via one of the helper constructors, usually:
 `mark_julia_type` (for immediate values) and `mark_julia_slot` (for pointers to values).
 
-The function `convert_julia_type` can transform between any two types.
-It returns an R-value with `cgval.typ` set to `typ`.
-It'll cast the object to the requested representation,
-making heap boxes, allocating stack copies, and computing tagged unions as
-needed to change the representation.
-
-By contrast `update_julia_type` will change `cgval.typ` to `typ`,
-only if it can be done at zero-cost (i.e. without emitting any code).
-
-
 ## Union representation
 
 Inferred union types may be stack allocated via a tagged type representation.
@@ -57,7 +47,6 @@ The primitive routines that need to be able to handle tagged unions are:
 - isa
 - is
 - emit_typeof
-- emit_sizeof
 - boxed
 - unbox
 - specialized cc-ret
@@ -65,23 +54,23 @@ The primitive routines that need to be able to handle tagged unions are:
 Everything else should be possible to handle in inference by using these
 primitives to implement union-splitting.
 
-The representation of the tagged-union is as a pair
-of `< void* union, byte selector >`.
-The selector is fixed-size as `byte & 0x7f`,
+The representation of the tagged-union is as a triple
+of `< void* union, jl_value_t* box, byte selector >`.
+The selector is fixed-size as `byte`,
 and will union-tag the first 126 isbits.
 It records the one-based depth-first count into the type-union of the
-isbits objects inside. An index of zero indicates that the `union*` is
-actually a tagged heap-allocated `jl_value_t*`,
+isbits objects inside. An index of zero indicates that the value is
+actually a tagged heap-allocated `jl_value_t*` (held in `box`),
 and needs to be treated as normal for a boxed object rather than as a
 tagged union.
 
-The high bit of the selector (`byte & 0x80`) can be tested to determine if the
-`void*` is actually a heap-allocated (`jl_value_t*`) box,
-thus avoiding the cost of re-allocating a box,
-while maintaining the ability to efficiently handle union-splitting based on the low bits.
+The `box` is non-NULL exactly when the value is a heap-allocated (`jl_value_t*`) box,
+in which case `union == box`. Testing it avoids the cost of re-allocating a box,
+while maintaining the ability to efficiently handle union-splitting based on the selector.
+A NULL `box` with a selector of zero is an undefined value.
 
-It is guaranteed that `byte & 0x7f` is an exact test for the type,
-if the value can be represented by a tag – it will never be marked `byte = 0x80`.
+It is guaranteed that `byte` is an exact test for the type,
+if the value can be represented by a tag – a boxed value of such a type will never have `byte = 0`.
 It is not necessary to also test the type-tag when testing `isa`.
 
 The `union*` memory region may be allocated at *any* size.

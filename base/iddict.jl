@@ -28,10 +28,13 @@ mutable struct IdDict{K,V} <: AbstractDict{K,V}
     ht::Memory{Any}
     count::Int
     ndel::Int
-    IdDict{K,V}() where {K, V} = new{K,V}(Memory{Any}(undef, 32), 0, 0)
+    IdDict{K,V}() where {K, V} = new{K,V}(Memory{Any}(undef, 0), 0, 0)
 
     function IdDict{K,V}(itr) where {K, V}
         d = IdDict{K,V}()
+        if IteratorSize(itr) isa Union{HasLength, HasShape}
+            sizehint!(d, length(itr))
+        end
         for (k,v) in itr; d[k] = v; end
         d
     end

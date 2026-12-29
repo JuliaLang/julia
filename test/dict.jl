@@ -207,6 +207,11 @@ end
 end
 
 @test_throws KeyError Dict("a"=>2)[Base.secret_table_token]
+# the value type must not be widened by the lookup sentinel
+@test Base.infer_return_type((Dict{Int,Vector{Int}}, Pair{Int,Vector{Int}})) do d, p
+    v = get(d, p.first, Base.secret_table_token)
+    v !== Base.secret_table_token ? v : nothing
+end == Union{Nothing,Vector{Int}}
 
 @testset "issue #1821" begin
     d = Dict{String, Vector{Int}}()
@@ -398,6 +403,11 @@ end
     str = String(take!(io))
     @test str == "Dict{$(Int), String}()"
     close(io)
+
+    @test !occursin('…', repr(Dict(i => i for i in 1:10); context = :limit => true))
+    s11 = repr(Dict(i => i for i in 1:11); context = :limit => true)
+    @test count("=>", s11) == 10
+    @test endswith(s11, "…)")
 end
 
 
@@ -502,6 +512,14 @@ end
     str13 = sprint(io -> show(io, MIME("text/plain"), d13); context = (:displaysize=>(30,80), :color=>true, :limit=>true))
     @test count('\n', str13) == 1
     @test occursin('…', str13)
+
+    # no extra reset when the last escape before the cut is already a reset
+    @test Base._truncate_at_width_or_chars(true, "ab\e[0mcdefgh", 4) == "ab\e[0mc…"
+    @test Base._truncate_at_width_or_chars(true, "ab\e[31mcdefgh", 4) == "ab\e[31mc\e[0m…"
+    @test textwidth(Base.ANSIIterator("α\e[?25l界\e[0m")) == 3
+    @test textwidth(Base.ANSIIterator("\eM\e[1 qx")) == 1
+    @test collect(Base.ANSIIterator("α\e[12")) == collect(pairs("α\e[12"))
+    @test collect(Base.ANSIIterator("a\xffβ")) == collect(pairs("a\xffβ"))
 end
 
 @testset "Issue #15739" begin # Compact REPL printouts of an `AbstractDict` use brackets when appropriate
@@ -509,7 +527,7 @@ end
     buf = IOBuffer()
     show(IOContext(buf, :compact => true), d)
 
-    # Check explicitly for the expected strings, since the CPU bitness effects
+    # Check explicitly for the expected strings, since the CPU bitness affects
     # dictionary ordering.
     result = String(take!(buf))
     @test occursin("Dict", result)
@@ -793,6 +811,10 @@ end
     d = Dict('a'=>1, 'b'=>1, 'c'=> 3)
     @test [d[k] for k in keys(d)] == [d[k] for k in eachindex(d)] ==
           [v for (k, v) in d] == [d[x[1]] for (i, x) in enumerate(d)]
+
+    # the element of `values` is a value, not a key, even when the dict's type is not concrete
+    @test Base.infer_return_type(d -> first(values(d)), (Dict{Symbol,Vector{T}} where T,)) == Vector
+    @test Base.infer_return_type(d -> first(keys(d)), (Dict{Vector{T},Symbol} where T,)) == Vector
 end
 
 @testset "consistency of dict iteration order (issue #56841)" begin
@@ -907,6 +929,10 @@ import Base.ImmutableDict
     @test d6[:b] == 3
 
     @test !haskey(ImmutableDict(-0.0=>1), 0.0)
+
+    d7 = ImmutableDict(:a => 1)
+    @test Base.setindex(d7, 2, :a) == ImmutableDict(:a => 1, :a => 2)
+    @test Base.setindex(d7, 2, :b) == ImmutableDict(:a => 1, :b => 2)
 end
 
 @testset "filtering" begin
@@ -1093,6 +1119,14 @@ Dict(1 => rand(2,3), 'c' => "asdf") # just make sure this does not trigger a dep
     @test length(d26939.ht) == 0
     @test length(d26939) == 0
 
+    wkd = WeakKeyDict()
+    wkd[A] = 1
+    (@noinline d -> d[[1]] = 2)(wkd)
+    GC.gc()
+    @test length(wkd) == length(collect(wkd))
+    wkd[A] = 3
+    @test length(wkd) == 1
+
     # WeakKeyDict does not convert keys on setting
     @test_throws ArgumentError WeakKeyDict{Vector{Int},Any}([5.0]=>1)
     wkd = WeakKeyDict(A=>2)
@@ -1123,6 +1157,158 @@ Dict(1 => rand(2,3), 'c' => "asdf") # just make sure this does not trigger a dep
     GC.@preserve A B C D nothing
 end
 
+@testset "WeakValueIdDict" begin
+    A = [1]
+    B = [2]
+    C = [3]
+    a = Ref(2)
+    b = Ref(3)
+    c = Ref(4)
+
+    # construction (values must be mutable, so Refs stand in for them)
+    wid = Base.WeakValueIdDict()
+    wid[A] = a
+    wid[B] = b
+    wid[C] = c
+    @test Base.WeakValueIdDict(A=>a, B=>b, C=>c) == wid
+    @test isa(Base.WeakValueIdDict(A=>a, B=>b, C=>c), Base.WeakValueIdDict{Vector{Int},Base.RefValue{Int}})
+    @test Base.WeakValueIdDict(k=>v for (k,v) in [(A,a), (B,b), (C,c)]) == wid
+    @test Base.WeakValueIdDict([(A,a), (B,b), (C,c)]) == wid
+    @test copy(wid) == wid
+
+    # keyed by identity, not equality
+    A2 = [1]
+    @test !haskey(wid, A2)
+    @test get(wid, A2, nothing) === nothing
+    wid[A2] = Ref(5)
+    @test wid[A][] == 2
+    @test wid[A2][] == 5
+    @test length(wid) == 4
+    delete!(wid, A2)
+
+    @test wid[A] === a
+    @test get(wid, A, c) === a
+    @test getkey(wid, A, nothing) === A
+    @test getkey(wid, A2, 321) === 321
+    @test length(wid) == 3
+    @test !isempty(wid)
+    @test pop!(wid, C) === c
+    @test length(wid) == 2
+    @test pop!(wid, C, c) === c
+    @test C ∉ keys(wid)
+    @test length(wid) == 2
+    @test get!(wid, C, c) === c
+    @test get!(wid, C, b) === c
+    @test get!(() -> b, wid, [4]) === b
+    @test length(wid) == 4
+
+    wid = empty!(wid)
+    @test wid == empty(wid)
+    @test typeof(wid) == typeof(empty(wid))
+    @test length(wid) == 0
+    @test isempty(wid)
+    @test isa(wid, Base.WeakValueIdDict)
+    @test_throws ArgumentError Base.WeakValueIdDict([1, 2, 3])
+
+    # a collected value makes its entry vanish (assert only once the value is
+    # observably gone, so the test cannot fail on a conservatively-rooted ref)
+    widgc = Base.WeakValueIdDict{Vector{Int},Base.RefValue{Int}}()
+    vref = (@noinline function (d, k)
+        v = Ref(1)
+        d[k] = v
+        return WeakRef(v)
+    end)(widgc, A)
+    GC.gc()
+    GC.gc()
+    if vref.value === nothing
+        @test !haskey(widgc, A)
+        @test length(widgc) == 0
+    end
+    delete!(widgc, A)
+    @test get!(() -> b, widgc, A) === b # re-mint after collection
+    @test length(widgc) == 1
+
+    # keys are held strongly while their entry is present; once the value is
+    # collected, the next mutation sweeps the entry and releases the key
+    kref, vref2 = (@noinline function (d)
+        k = [99]
+        v = Ref(1)
+        d[k] = v
+        return WeakRef(k), WeakRef(v)
+    end)(widgc)
+    GC.gc()
+    GC.gc()
+    @test kref.value !== nothing # pinned by the table even after its value died
+    if vref2.value === nothing
+        @test length(widgc) == 1 # the dead entry is already treated as absent
+    end
+    widgc[[123]] = Ref(6) # mutation sweeps value-dead entries
+    GC.gc()
+    GC.gc()
+    if kref.value === nothing
+        @test !haskey(widgc, [99]) # (an egal key never matched anyway: identity keying)
+    end
+
+    # nothing is not a valid key or value
+    @test !haskey(widgc, nothing)
+    @test_throws KeyError(nothing) widgc[nothing]
+    @test_throws KeyError(nothing) get(widgc, nothing, 1)
+    @test_throws KeyError(nothing) get(() -> 1, widgc, nothing)
+    @test_throws KeyError(nothing) pop!(widgc, nothing)
+    @test getkey(widgc, nothing, 321) === 321
+    @test pop!(widgc, nothing, 321) === 321
+    @test delete!(widgc, nothing) === widgc
+    @test_throws ArgumentError widgc[nothing] = Ref(1)
+    @test_throws ArgumentError get!(widgc, nothing, Ref(1))
+    @test_throws ArgumentError widgc[[5]] = nothing
+
+    @test_throws ArgumentError widgc[A] = Ref(1.0)
+    @test_throws ArgumentError get!(widgc, B, Ref(1.0))
+    @test widgc[A] === b
+    @test !haskey(widgc, B)
+
+    GC.@preserve A B C a b c nothing
+end
+
+@testset "Weak dictionary finalizers: $D" for D in (WeakKeyDict, Base.WeakValueIdDict)
+    # A rooted entry finalizer must not keep its dictionary alive.
+    live = [0]
+    f, wr = (@noinline function (live)
+        local d = D(live=>live)
+        return d.finalizer, WeakRef(d)
+    end)(live)
+    GC.@preserve f live begin
+        GC.gc(); GC.gc()
+        @test wr.value === nothing
+    end
+
+    # A dictionary recovered from another finalizer must still clean up dead entries.
+    anchor, recovered = Ref(0), Ref{Any}()
+    (@noinline function (anchor, recovered)
+        saved = D{Vector{Int},Vector{Int}}()
+        finalizer(_ -> (recovered[] = saved), anchor)
+        return nothing
+    end)(anchor, recovered)
+    GC.gc(); GC.gc()
+    finalize(anchor)
+    d = recovered[]
+    keyref, valueref = (@noinline function (d)
+        deadkey, deadvalue = [1], [2]
+        d[deadkey] = deadvalue
+        return WeakRef(deadkey), WeakRef(deadvalue)
+    end)(d)
+    GC.gc(); GC.gc()
+    @test isempty(collect(d))
+    @test isempty(d)
+    key, value = [3], [4]
+    d[key] = value
+    @test length(d.ht) == 1
+    GC.gc(); GC.gc()
+    @test keyref.value === nothing
+    @test valueref.value === nothing
+    GC.@preserve d key value nothing
+end
+
 import Base.PersistentDict
 @testset "PersistentDict" begin
     @testset "HAMT HashState" begin
@@ -1149,6 +1335,24 @@ import Base.PersistentDict
 
         @test Core.Compiler.is_removable_if_unused(Base.infer_effects(Base.HAMT.init_hamt, (Type{Vector{Any}},Type{Int},Vector{Any},Int)))
         @test Core.Compiler.is_removable_if_unused(Base.infer_effects(Base.HAMT.HAMT{Vector{Any},Int}, (Pair{Vector{Any},Int},)))
+    end
+    @testset "updates do not modify earlier versions" begin
+        keys = [Ref(i) for i in 1:300]
+        dict = PersistentDict{Any, Int}()
+        ref = Dict{Any, Int}()
+        versions = [(dict, copy(ref))]
+        for i in 1:3000
+            k = keys[mod1(i * 7919, length(keys))]
+            if i % 3 == 0
+                dict = Base.delete(dict, k)
+                delete!(ref, k)
+            else
+                dict = PersistentDict(dict, k => i)
+                ref[k] = i
+            end
+            push!(versions, (dict, copy(ref)))
+        end
+        @test all(((d, r),) -> Dict{Any, Int}(d) == r, versions)
     end
     @testset "basics" begin
         dict = PersistentDict{Int, Int}()
@@ -1289,8 +1493,6 @@ struct NonFunctionCallable end
     @test @inferred mergewith(NonFunctionCallable(), d1, d2) == Dict("A" => 1, "B" => 5, "C" => 4)
     @test foldl(mergewith(+), [d1, d2]; init=Dict{Union{},Union{}}()) ==
         Dict("A" => 1, "B" => 5, "C" => 4)
-    # backward compatibility
-    @test @inferred merge(+, d1, d2) == Dict("A" => 1, "B" => 5, "C" => 4)
 end
 
 @testset "Dict merge!" begin
@@ -1366,6 +1568,23 @@ end
     @test_throws KeyError pop!(d, 1)
     @test pop!(d, 1, 0) == 0
     @test pop!(d) == (3=>4)
+    @test_throws ArgumentError pop!(d)
+
+    # interleaved pop!/insert visits every element and doesn't rescan from the start (#63769)
+    d = Dict(i => i for i in 1:1000)
+    seen = Set{Int}()
+    for i in 1001:3000
+        k, v = pop!(d)
+        @test k == v && !(k in seen)
+        push!(seen, k)
+        d[i] = i
+    end
+    @test length(d) == 1000
+    @test isempty(intersect(seen, keys(d)))
+    @test union(seen, keys(d)) == Set(1:3000)
+    while !isempty(d)
+        pop!(d)
+    end
     @test_throws ArgumentError pop!(d)
 end
 

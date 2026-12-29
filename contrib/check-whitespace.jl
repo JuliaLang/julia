@@ -33,11 +33,14 @@ allow_tabs(path) =
     endswith(path, "test/triplequote.jl")
 
 function check_whitespace()
-    # Get file list from ARGS if provided, otherwise use git ls-files
     errors = Set{Tuple{String,Int,String}}()
-    files_to_check = filter(arg -> arg != "--fix", ARGS)
+    files_to_check = filter(arg -> !startswith(arg, "-"), ARGS)
     if isempty(files_to_check)
-        files_to_check = eachline(`git ls-files -- $patterns`)
+        if "--stdin" in ARGS
+            files_to_check = collect(eachline(stdin))
+        else
+            files_to_check = collect(eachline(`git ls-files -- $patterns`))
+        end
     end
 
     files_fixed = 0
@@ -51,7 +54,7 @@ function check_whitespace()
             end
             newcontent = replace(newcontent,
                 r"\s*$" => '\n',                # Remove trailing whitespace and normalize line ending at eof
-                r"\s*?[\r\n]" => '\n',          # Remove trailing whitespace and normalize line endings on each line
+                r"[^\S\r\n]*(?:\r\n?|\n)" => '\n', # Remove trailing whitespace and normalize line endings on each line
                 r"\xa0" => ' '                  # Replace non-breaking spaces
             )
             if content != newcontent

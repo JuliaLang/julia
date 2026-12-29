@@ -12,28 +12,9 @@ ReshapedArray(parent::AbstractArray{T}, dims::NTuple{N,Int}, mi) where {T,N} = R
 # IndexLinear ReshapedArray
 const ReshapedArrayLF{T,N,P<:AbstractArray} = ReshapedArray{T,N,P,Tuple{}}
 
-# Fast iteration on ReshapedArrays: use the parent iterator
-struct ReshapedArrayIterator{I,M}
-    iter::I
-    mi::NTuple{M,SignedMultiplicativeInverse{Int}}
-end
-ReshapedArrayIterator(A::ReshapedArray) = _rs_iterator(parent(A), A.mi)
-function _rs_iterator(P, mi::NTuple{M}) where M
-    iter = eachindex(P)
-    ReshapedArrayIterator{typeof(iter),M}(iter, mi)
-end
-
 struct ReshapedIndex{T}
     parentindex::T
 end
-
-# eachindex(A::ReshapedArray) = ReshapedArrayIterator(A)  # TODO: uncomment this line
-@inline function iterate(R::ReshapedArrayIterator, i...)
-    item, inext = iterate(R.iter, i...)
-    ReshapedIndex(item), inext
-end
-length(R::ReshapedArrayIterator) = length(R.iter)
-eltype(::Type{<:ReshapedArrayIterator{I}}) where {I} = @isdefined(I) ? ReshapedIndex{eltype(I)} : Any
 
 @noinline throw_dmrsa(dims, len) =
     throw(DimensionMismatch(LazyString("new dimensions ", dims, " must be consistent with array length ", len)))
@@ -50,17 +31,16 @@ eltype(::Type{<:ReshapedArrayIterator{I}}) where {I} = @isdefined(I) ? ReshapedI
     return $(Expr(:new, :(Array{T,N}), :ref, :dims))
 end
 
-## reshape!(::Array, ::Dims) returns the original array, but must have the same dimensions and length as the original
+## reshape!(::Array, ::Dims) returns the original array, but the new dimensions must have the same total length as the original
 # see also resize! for a similar operation that can change the length
 function reshape!(a::Array{T,N}, dims::NTuple{N,Int}) where {T,N}
     len = Core.checked_dims(dims...) # make sure prod(dims) doesn't overflow (and because of the comparison to length(a))
     if len != length(a)
         throw_dmrsa(dims, length(a))
     end
-    setfield!(a, :dims, dims)
+    setfield!(a, :size, dims)
     return a
 end
-
 
 
 """
@@ -220,7 +200,7 @@ end
 # General reshape
 function _reshape(parent::AbstractArray, dims::Dims)
     n = length(parent)
-    prod(dims) == n || _throw_dmrs(n, "size", dims)
+    Core.checked_dims(dims...) == n || _throw_dmrs(n, "size", dims)
     __reshape((parent, IndexStyle(parent)), dims)
 end
 
@@ -257,7 +237,6 @@ similar(::Type{TA}, dims::Dims) where {T,N,P,TA<:ReshapedArray{T,N,P}} = similar
 IndexStyle(::Type{<:ReshapedArrayLF}) = IndexLinear()
 parent(A::ReshapedArray) = A.parent
 parentindices(A::ReshapedArray) = map(oneto, size(parent(A)))
-reinterpret(::Type{T}, A::ReshapedArray, dims::Dims) where {T} = reinterpret(T, parent(A), dims)
 elsize(::Type{<:ReshapedArray{<:Any,<:Any,P}}) where {P} = elsize(P)
 
 unaliascopy(A::ReshapedArray) = typeof(A)(unaliascopy(A.parent), A.dims, A.mi)
@@ -355,22 +334,64 @@ unsafe_convert(::Type{Ptr{T}}, a::ReshapedArray{T}) where {T} = unsafe_convert(P
 const ReshapedUnitRange{T,N,A<:AbstractUnitRange} = ReshapedArray{T,N,A,Tuple{}}
 viewindexing(I::Tuple{Slice, ReshapedUnitRange, Vararg{ScalarIndex}}) = IndexLinear()
 viewindexing(I::Tuple{ReshapedRange, Vararg{ScalarIndex}}) = IndexLinear()
-compute_stride1(s, inds, I::Tuple{ReshapedRange, Vararg{Any}}) = s*step(I[1].parent)
+compute_stride1(s, inds, I::Tuple{ReshapedRange, Vararg{Any}}) = s * Int(step(I[1].parent))
 compute_offset1(parent::AbstractVector, stride1::Integer, I::Tuple{ReshapedRange}) =
-    (@inline; first(I[1]) - first(axes1(I[1]))*stride1)
-substrides(strds::NTuple{N,Int}, I::Tuple{ReshapedUnitRange, Vararg{Any}}) where N =
-    (size_to_strides(strds[1], size(I[1])...)..., substrides(tail(strds), tail(I))...)
+    (@inline; Int(first(I[1])) - Int(first(axes1(I[1])))*stride1)
+substrides(strds::NTuple{N,Int}, I::Tuple{ReshapedRange{<:Integer}, Vararg{Any}}) where N =
+    (size_to_strides(strds[1]*Int(step(I[1].parent)), size(I[1])...)..., substrides(tail(strds), tail(I))...)
 
-# cconvert(::Type{<:Ptr}, V::SubArray{T,N,P,<:Tuple{Vararg{Union{RangeIndex,ReshapedUnitRange}}}}) where {T,N,P} = V
-function unsafe_convert(::Type{Ptr{S}}, V::SubArray{T,N,P,<:Tuple{Vararg{Union{RangeIndex,ReshapedUnitRange}}}}) where {S,T,N,P}
+# The indices of a strided SubArray: scalar positions, ranges with a constant
+# step, and reshaped ranges with a constant step.
+const StridedSubArrayIndex = Union{Integer, AbstractRange{<:Integer}, ReshapedRange{<:Integer}}
+
+# This exists for backwards compatibility, normally the cconvert method below will be used
+function unsafe_convert(::Type{Ptr{S}}, V::SubArray{T,N,P,<:Tuple{Vararg{StridedSubArrayIndex}}}) where {S,T,N,P}
     parent = V.parent
-    p = cconvert(Ptr{T}, parent) # XXX: this should occur in cconvert, the result is not GC-rooted
     Δmem = if _checkcontiguous(Bool, parent)
         (first_index(V) - firstindex(parent)) * elsize(parent)
     else
         _memory_offset(parent, map(first, V.indices)...)
     end
-    return Ptr{S}(unsafe_convert(Ptr{T}, p) + Δmem)
+    return Ptr{S}(unsafe_convert(Ptr{T}, parent) + Int(Δmem))
+end
+
+struct OffsetCConvert{T, C}
+    byte_offset::Int
+    cconv_parent::C
+end
+
+# Avoid unneeded nesting
+function _offset_cconvert(::Type{Ptr{T}}, byte_offset::Int, cconv_parent::OffsetCConvert{T}) where {T}
+    _offset_cconvert(
+        Ptr{T},
+        cconv_parent.byte_offset + byte_offset,
+        cconv_parent.cconv_parent,
+    )
+end
+function _offset_cconvert(::Type{Ptr{T}}, byte_offset::Int, cconv_parent::C) where {T,C}
+    OffsetCConvert{T,C}(
+        byte_offset,
+        cconv_parent,
+    )
+end
+
+function unsafe_convert(::Type{Ptr{S}}, c::OffsetCConvert{T}) where {S, T}
+    Ptr{S}(unsafe_convert(Ptr{T}, c.cconv_parent) + c.byte_offset)
+end
+
+function cconvert(::Type{Ptr{S}}, V::SubArray{T,N,P,<:Tuple{Vararg{StridedSubArrayIndex}}}) where {S,T,N,P}
+    parent = V.parent
+    p = cconvert(Ptr{T}, parent)
+    Δmem = if _checkcontiguous(Bool, parent)
+        (first_index(V) - firstindex(parent)) * elsize(parent)
+    else
+        _memory_offset(parent, map(first, V.indices)...)
+    end
+    _offset_cconvert(
+        Ptr{T},
+        Int(Δmem),
+        p,
+    )
 end
 
 _checkcontiguous(::Type{Bool}, A::AbstractArray) = false
@@ -421,3 +442,16 @@ function merge_adjacent_dim(apsz::Dims{N}, apst::Dims{N}, n::Int = 1) where {N}
     end
     return sz, st, n
 end
+
+map(f, R::ReshapedArray) = reshape(map(f, parent(R)), size(R))
+
+iterate(R::ReshapedArray) = iterate(parent(R))
+iterate(R::ReshapedArray, state) = iterate(parent(R), state)
+
+copyto_unaliased!(deststyle::IndexLinear, dest::AbstractArray, ::IndexStyle, src::ReshapedArray) =
+    copyto_unaliased!(deststyle, dest, IndexStyle(parent(src)), parent(src))
+
+mapfoldl_impl(f, op, nt, R::ReshapedArray) = mapfoldl_impl(f, op, nt, parent(R))
+mapfoldr_impl(f, op, nt, R::ReshapedArray) = mapfoldr_impl(f, op, nt, parent(R))
+
+in(x, R::ReshapedArray) = in(x, parent(R))

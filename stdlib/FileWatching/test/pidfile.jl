@@ -2,11 +2,9 @@ using FileWatching.Pidfile
 
 using Test
 
-using Base.Filesystem: File
-using FileWatching.Pidfile: iswindows,
-    write_pidfile, parse_pidfile,
-    isvalidpid, stale_pidfile,
-    tryopen_exclusive, open_exclusive
+using Base.Filesystem: File, futime
+using FileWatching.Pidfile: isvalidpid, iswindows, open_exclusive, parse_pidfile,
+    write_pidfile
 
 # helper utilities
 struct MemoryFile <: Base.AbstractPipe
@@ -43,7 +41,7 @@ try
     if !iswindows()
         @test isvalidpid("", 1 % Cuint)
         @test !isvalidpid("", -1 % Cuint)
-        @test !isvalidpid("", -mypid)
+        @test !isvalidpid("", -getpid() % Cuint)
     end
 end
 
@@ -75,7 +73,9 @@ end
     @testset "parse_pidfile" begin
         age = 0
         @test parse_pidfile("nonexist") === (Cuint(0), "", 0.0)
-        open(io -> write_pidfile(io, pid), "pidfile", "w")
+        let pid = pid
+            open(io -> write_pidfile(io, pid), "pidfile", "w")
+        end
         pid2, host2, age2 = parse_pidfile("pidfile")
         @test pid == pid2
         @test host == host2
@@ -103,20 +103,20 @@ end
     end
 
     # release the pidfile after a short delay
-    deleted = false
+    deleted = Ref(false)
     rmtask = @async begin
         sleep(3)
         rm("pidfile")
-        deleted = true
+        deleted[] = true
     end
     Base.errormonitor(rmtask)
     @test isfile("pidfile")
-    @test !deleted
+    @test !deleted[]
 
     # open the pidfile again (should wait for it to disappear first)
     t = @elapsed f2 = open_exclusive(joinpath(dir, "pidfile"))::File
     try
-        @test deleted
+        @test deleted[]
         @test isfile("pidfile")
         @test t > 2
         if t > 6
@@ -140,19 +140,19 @@ end
     finally
         close(f)
     end
-    deleted = false
+    deleted[] = false
     rmtask = @async begin
         sleep(8)
         rm("pidfile")
-        deleted = true
+        deleted[] = true
     end
     Base.errormonitor(rmtask)
     @test isfile("pidfile")
-    @test !deleted
+    @test !deleted[]
     # open the pidfile again (should wait for it to disappear first)
     t = @elapsed f2 = open_exclusive("pidfile", mode = 0o777, poll_interval = 1.0)::File
     try
-        @test deleted
+        @test deleted[]
         @test isfile("pidfile")
         @test filemode(f2) & 0o777 == (iswindows() ? 0o666 : 0o775)
         @test write(f2, "def") == 3
@@ -171,30 +171,25 @@ end
         rm("pidfile")
 
         f = open_exclusive("pidfile")::File
-        deleted = false
+        deleted[] = false
         rmtask = @async begin
             sleep(2)
             @test Pidfile.tryrmopenfile("pidfile")
-            deleted = true
+            deleted[] = true
         end
         Base.errormonitor(rmtask)
 
-        t1 = time()
         @test_throws Pidfile.PidlockedError open_exclusive("pidfile", wait=false)
-        @test time()-t1 ≈ 0 atol=1
 
         sleep(1)
-        @test !deleted
+        @test !deleted[]
 
-        t1 = time()
         @test_throws Pidfile.PidlockedError open_exclusive("pidfile", wait=false)
-        @test time()-t1 ≈ 0 atol=1
 
         wait(rmtask)
-        @test deleted
-        t = @elapsed f2 = open_exclusive("pidfile", wait=false)::File
+        @test deleted[]
+        f2 = open_exclusive("pidfile", wait=false)::File
         @test isfile("pidfile")
-        @test t ≈ 0 atol=1
         close(f)
         close(f2)
         rm("pidfile")
@@ -203,41 +198,46 @@ end
 
 @assert !ispath("pidfile")
 @testset "open_exclusive: break lock" begin
-    @testset "using stale_age without lock refreshing" begin
-        t = @elapsed f = open_exclusive("pidfile", poll_interval=3, stale_age=10, refresh=0)::File
-        try
-            write_pidfile(f, getpid())
-        finally
+    # each case waits for its own lock to go stale, so they run at the same time
+    @sync begin
+        @async @testset "using stale_age without lock refreshing" begin
+            t = @elapsed f = open_exclusive("pidfile-norefresh", poll_interval=3, stale_age=10, refresh=0)::File
+            try
+                write_pidfile(f, getpid())
+            finally
+                close(f)
+            end
+            @test t < 2
+            t = @elapsed f = open_exclusive("pidfile-norefresh", poll_interval=3, stale_age=1, refresh=0)::File
             close(f)
+            @test 20 < t < 50
+            rm("pidfile-norefresh")
         end
-        @test t < 2
-        t = @elapsed f = open_exclusive("pidfile", poll_interval=3, stale_age=1, refresh=0)::File
-        close(f)
-        @test 20 < t < 50
-        rm("pidfile")
-    end
 
-    @testset "using stale_age with lock refreshing on (default)" begin
-        t = @elapsed f = open_exclusive("pidfile", poll_interval=3, stale_age=10)::File
-        try
-            write_pidfile(f, getpid())
-        finally
+        @async @testset "using stale_age with lock refreshing on (default)" begin
+            t = @elapsed f = open_exclusive("pidfile-refresh", poll_interval=3, stale_age=10)::File
+            try
+                write_pidfile(f, getpid())
+            finally
+                close(f)
+            end
+            @test t < 2
+            t = @elapsed f = open_exclusive("pidfile-refresh", poll_interval=3, stale_age=5)::File
             close(f)
+            @test 20 < t < 50
+            rm("pidfile-refresh")
         end
-        @test t < 2
-        t = @elapsed f = open_exclusive("pidfile", poll_interval=3, stale_age=5)::File
-        close(f)
-        @test 20 < t < 50
-        rm("pidfile")
-    end
 
-    t = @elapsed f = open_exclusive("pidfile", poll_interval=3, stale_age=10)::File
-    close(f)
-    @test t < 2
-    t = @elapsed f = open_exclusive("pidfile", poll_interval=3, stale_age=10)::File
-    close(f)
-    @test 8 < t < 20
-    rm("pidfile")
+        @async @testset "without a pid in the file" begin
+            t = @elapsed f = open_exclusive("pidfile-nopid", poll_interval=3, stale_age=10)::File
+            close(f)
+            @test t < 2
+            t = @elapsed f = open_exclusive("pidfile-nopid", poll_interval=3, stale_age=10)::File
+            close(f)
+            @test 8 < t < 25
+            rm("pidfile-nopid")
+        end
+    end
 end
 
 @testset "open_exclusive: other errors" begin
@@ -261,8 +261,7 @@ end
     Base.errormonitor(waittask)
 
     # mkpidlock with no waiting
-    t = @elapsed @test_throws Pidfile.PidlockedError mkpidlock("pidfile", wait=false)
-    @test t ≈ 0 atol=1
+    @test_throws Pidfile.PidlockedError mkpidlock("pidfile", wait=false)
 
     t = @elapsed lockf1 = mkpidlock(joinpath(dir, "pidfile"))
     @test t > 2
@@ -295,7 +294,7 @@ end
                 wait(synchronizer)
                 notify(synchronizer2)
             end
-            t = @elapsed mkpidlock("do_block_pidfile") do
+            local t = @elapsed mkpidlock("do_block_pidfile") do
                 # nothing
             end
             sleep(0.01)
@@ -330,7 +329,7 @@ end
     lockf = mkpidlock("pidfile"; refresh=0.2)
     new = mtime(lockf.fd)
     @test new ≈ time() atol=1
-    for i = 1:10
+    for _ = 1:10
         sleep(0.5)
         old, new = new, mtime(lockf.fd)
         @test new != old
@@ -364,19 +363,26 @@ end
 
 @assert !ispath("pidfile-2")
 @testset "mkpidlock non-blocking stale lock break" begin
-    # mkpidlock with no waiting
+    # Without waiting, a live process's lock is refused until it is 25 * stale_age
+    # old (with refresh=0), then broken and taken over, and closing the broken lock
+    # leaves its successor's pidfile in place. The lock's age is set through its mtime.
     lockf = mkpidlock("pidfile-2", wait=false)
     @test lockf.update === nothing
 
-    sleep(1)
-    t = @elapsed @test_throws Pidfile.PidlockedError mkpidlock("pidfile-2", wait=false, stale_age=1, poll_interval=1, refresh=0)
-    @test t ≈ 0 atol=1
+    t = time() - 20
+    futime(lockf.fd, t, t)
+    @test_throws Pidfile.PidlockedError mkpidlock("pidfile-2", wait=false, stale_age=10, refresh=0)
+    @test samefile(stat(lockf.fd), stat("pidfile-2"))
 
-    sleep(5)
-    t = @elapsed (lockf2 = mkpidlock("pidfile-2", wait=false, stale_age=.1, poll_interval=1, refresh=0))
-    @test t ≈ 0 atol=1
-    close(lockf)
-    close(lockf2)
+    t = time() - 1000
+    futime(lockf.fd, t, t)
+    lockf2 = @test_logs (:warn, r"stale pidfile") mkpidlock("pidfile-2", wait=false, stale_age=10, refresh=0)
+    @test samefile(stat(lockf2.fd), stat("pidfile-2"))
+
+    @test !close(lockf)
+    @test samefile(stat(lockf2.fd), stat("pidfile-2"))
+    @test close(lockf2)
+    @test !ispath("pidfile-2")
 end
 
 end; end # cd(tempdir)

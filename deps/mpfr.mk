@@ -8,7 +8,7 @@ endif
 ifneq ($(USE_BINARYBUILDER_MPFR),1)
 
 MPFR_CONFIGURE_OPTS := $(CONFIGURE_COMMON)
-MPFR_CONFIGURE_OPTS += --enable-thread-safe --enable-shared-cache --disable-float128 --disable-decimal-float
+MPFR_CONFIGURE_OPTS += --enable-thread-safe --disable-float128 --disable-decimal-float
 MPFR_CONFIGURE_OPTS += --enable-shared --disable-static
 
 ifeq ($(USE_SYSTEM_GMP), 0)
@@ -60,7 +60,7 @@ $(eval $(call staged-install, \
 
 clean-mpfr:
 	-rm -f $(BUILDDIR)/mpfr-$(MPFR_VER)/build-configured $(BUILDDIR)/mpfr-$(MPFR_VER)/build-compiled
-	-$(MAKE) -C $(BUILDDIR)/mpfr-$(MPFR_VER) clean
+	-if [ -d $(BUILDDIR)/mpfr-$(MPFR_VER) ]; then $(MAKE) -C $(BUILDDIR)/mpfr-$(MPFR_VER) clean; fi
 
 distclean-mpfr:
 	rm -rf $(SRCCACHE)/mpfr-$(MPFR_VER).tar.bz2 \

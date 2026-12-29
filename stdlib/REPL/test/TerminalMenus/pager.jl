@@ -37,3 +37,25 @@ let p = Pager(content)
     @test contains(str, "(10 / 22)  45%")
     @test endswith(str, "leo in vitae turpis massa sed. Elementum facilisis leo vel fringilla est.")
 end
+
+let new_stdin = Base.BufferStream(), out = IOBuffer()
+    write(new_stdin, "q")
+    term = TerminalMenus.default_terminal(; in=new_stdin, out=out)
+    @test (@test_logs (:warn, r"Unable to enter raw mode") TerminalMenus.pager(term, collect(1:100))) === nothing
+    @test contains(String(take!(out)), "100-element Vector{$Int}:")
+end
+
+let p = Pager("")
+    @test isempty(p.lines)
+    @test TerminalMenus.header(p) == "(0 / 0) 100%"
+    buffer = IOBuffer()
+    TerminalMenus.printmenu(buffer, p, 1)
+    @test contains(String(take!(buffer)), "(0 / 0) 100%")
+end
+
+let new_stdin = Base.BufferStream(), out = IOBuffer()
+    write(new_stdin, "q")
+    term = TerminalMenus.default_terminal(; in=new_stdin, out=out)
+    @test (@test_logs (:warn, r"Unable to enter raw mode") TerminalMenus.pager(term, Text(""))) === nothing
+    @test contains(String(take!(out)), "(0 / 0) 100%")
+end

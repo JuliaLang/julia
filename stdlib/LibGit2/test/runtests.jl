@@ -1,6 +1,8 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-using Test, LibGit2
+using LibGit2, Test
+
+@test isempty(Test.detect_closure_boxes(LibGit2))
 
 @testset verbose=true "LibGit2 $test" for test in eachline(joinpath(@__DIR__, "testgroups"))
     include("$test.jl")

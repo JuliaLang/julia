@@ -171,18 +171,6 @@
             "summary": "Double precision SIMD-oriented Fast Mersenne Twister"
         },
         {
-            "name": "OpenLibm",
-            "SPDXID": "SPDXRef-OpenLibm",
-            "downloadLocation": "git+https://github.com/JuliaMath/openlibm.git",
-            "filesAnalyzed": false,
-            "homepage": "https://julialang.org",
-            "sourceInfo": "The git hash of the version in use can be found in the file deps/openlibm.version",
-            "licenseConcluded": "MIT",
-            "licenseDeclared": "MIT AND BSD-2-Clause-FreeBSD AND ISC",
-            "copyrightText": "Copyright (c) 2011-14 The Julia Project.  Copyright (c) 2008 Stephen L. Moshier steve@moshier.net  Copyright 1992-2011 The FreeBSD Project. All rights reserved.  Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.",
-            "summary": "High quality system independent, portable, open source libm implementation"
-        },
-        {
             "name": "GMP",
             "SPDXID": "SPDXRef-GMP",
             "downloadLocation": "https://gmplib.org/download/gmp/",
@@ -329,6 +317,30 @@
             "summary": "nghttp2 is an implementation of HTTP/2 and its header compression algorithm HPACK in C."
         },
         {
+            "name": "mimalloc",
+            "SPDXID": "SPDXRef-mimalloc",
+            "downloadLocation": "git+https://github.com/microsoft/mimalloc.git",
+            "filesAnalyzed": false,
+            "homepage": "https://github.com/microsoft/mimalloc",
+            "sourceInfo": "The git hash of the version in use can be found in the file deps/mimalloc.version",
+            "licenseConcluded": "MIT",
+            "licenseDeclared": "MIT",
+            "copyrightText": "Copyright (c) 2018-2025 Microsoft Corporation, Daan Leijen",
+            "summary": "mimalloc is a general purpose memory allocator. Julia uses it for large garbage-collected objects on Linux and Windows."
+        },
+        {
+            "name": "PicoSAT",
+            "SPDXID": "SPDXRef-PicoSAT",
+            "downloadLocation": "git+https://github.com/JuliaLang/PicoSAT.git",
+            "filesAnalyzed": false,
+            "homepage": "https://fmv.jku.at/picosat/",
+            "sourceInfo": "The git hash of the version in use can be found in the file deps/libpicosat.version",
+            "licenseConcluded": "MIT",
+            "licenseDeclared": "MIT",
+            "copyrightText": "Copyright (c) 2006 - 2014, Armin Biere, Johannes Kepler University.",
+            "summary": "PicoSAT is a SAT solver for boolean satisfiability problems in conjunctive normal form."
+        },
+        {
             "name": "libunwind",
             "SPDXID": "SPDXRef-libunwind",
             "downloadLocation": "git+https://github.com/libunwind/libunwind.git",
@@ -411,7 +423,7 @@
         {
             "name": "7-Zip",
             "SPDXID": "SPDXRef-7zip",
-            "downloadLocation": "https://sourceforge.net/projects/p7zip/files/p7zip",
+            "downloadLocation": "https://github.com/ip7z/7zip/releases",
             "filesAnalyzed": false,
             "homepage": "https://www.7-zip.org",
             "sourceInfo": "The version in use can be found in the file deps/p7zip.version",
@@ -547,11 +559,6 @@
             "relatedSpdxElement": "SPDXRef-JuliaMain"
         },
         {
-            "spdxElementId": "SPDXRef-OpenLibm",
-            "relationshipType": "BUILD_DEPENDENCY_OF",
-            "relatedSpdxElement": "SPDXRef-JuliaMain"
-        },
-        {
             "spdxElementId": "SPDXRef-GMP",
             "relationshipType": "BUILD_DEPENDENCY_OF",
             "relatedSpdxElement": "SPDXRef-JuliaMain"
@@ -608,6 +615,16 @@
         },
         {
             "spdxElementId": "SPDXRef-NGHTTP2",
+            "relationshipType": "BUILD_DEPENDENCY_OF",
+            "relatedSpdxElement": "SPDXRef-JuliaMain"
+        },
+        {
+            "spdxElementId": "SPDXRef-mimalloc",
+            "relationshipType": "BUILD_DEPENDENCY_OF",
+            "relatedSpdxElement": "SPDXRef-JuliaMain"
+        },
+        {
+            "spdxElementId": "SPDXRef-PicoSAT",
             "relationshipType": "BUILD_DEPENDENCY_OF",
             "relatedSpdxElement": "SPDXRef-JuliaMain"
         },

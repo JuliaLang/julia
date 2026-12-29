@@ -4,6 +4,8 @@ using Test, Logging
 
 import Logging: min_enabled_level, shouldlog, handle_message
 
+@test isempty(Test.detect_closure_boxes(Logging))
+
 @noinline func1() = backtrace()
 
 # see "custom log macro" testset
@@ -17,6 +19,13 @@ macro customlog(exs...) Base.CoreLogging.logmsg_code((Base.CoreLogging.@_sourcei
     @test :AbstractLogger in names(Logging, all=true)  # exported public type
     @test :Info in names(Logging, all=true)            # non-exported public constant
     @test :handle_message in names(Logging, all=true)  # non-exported public function
+end
+
+@testset "LogLevel compatibility with integers" begin
+    @test Logging.Debug + 1000 == Logging.Info
+    @test Logging.Warn - 1000 == Logging.Info
+    @test Logging.Info < 500
+    @test 500 < Logging.Warn
 end
 
 @testset "ConsoleLogger" begin
@@ -51,6 +60,14 @@ end
         end
     end
     @test String(take!(buf)) == ""
+    for m in (-1, typemin(Int))
+        with_logger(ConsoleLogger(io)) do
+            for i in 1:3
+                @info "test" maxlog=m
+            end
+        end
+        @test String(take!(buf)) == ""
+    end
 
     # Check that the AnnotatedString path works too
     with_logger(logger) do
@@ -226,20 +243,20 @@ end
         ┌ PREFIX msg
         │   a =
         │    100×100 Matrix{Float64}:
-        │     1.00001  1.00001  1.00001  1.00001  …  1.00001  1.00001  1.00001
-        │     1.00001  1.00001  1.00001  1.00001     1.00001  1.00001  1.00001
-        │     1.00001  1.00001  1.00001  1.00001     1.00001  1.00001  1.00001
-        │     ⋮                                   ⋱                    EOL
-        │     1.00001  1.00001  1.00001  1.00001     1.00001  1.00001  1.00001
-        │     1.00001  1.00001  1.00001  1.00001     1.00001  1.00001  1.00001
+        │     1.00001  1.00001  1.00001  …  1.00001  1.00001  1.00001
+        │     1.00001  1.00001  1.00001     1.00001  1.00001  1.00001
+        │     1.00001  1.00001  1.00001     1.00001  1.00001  1.00001
+        │     ⋮                          ⋱                    EOL
+        │     1.00001  1.00001  1.00001     1.00001  1.00001  1.00001
+        │     1.00001  1.00001  1.00001     1.00001  1.00001  1.00001
         │   b =
         │    10×10 Matrix{Float64}:
-        │     2.00002  2.00002  2.00002  2.00002  …  2.00002  2.00002  2.00002
-        │     2.00002  2.00002  2.00002  2.00002     2.00002  2.00002  2.00002
-        │     2.00002  2.00002  2.00002  2.00002     2.00002  2.00002  2.00002
-        │     ⋮                                   ⋱                    EOL
-        │     2.00002  2.00002  2.00002  2.00002     2.00002  2.00002  2.00002
-        │     2.00002  2.00002  2.00002  2.00002     2.00002  2.00002  2.00002
+        │     2.00002  2.00002  2.00002  …  2.00002  2.00002  2.00002
+        │     2.00002  2.00002  2.00002     2.00002  2.00002  2.00002
+        │     2.00002  2.00002  2.00002     2.00002  2.00002  2.00002
+        │     ⋮                          ⋱                    EOL
+        │     2.00002  2.00002  2.00002     2.00002  2.00002  2.00002
+        │     2.00002  2.00002  2.00002     2.00002  2.00002  2.00002
         └ SUFFIX
         """, "EOL"=>"") # EOL hack to work around git whitespace errors
         # Limiting the amount which is printed

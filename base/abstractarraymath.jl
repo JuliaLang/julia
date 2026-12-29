@@ -49,14 +49,17 @@ _sub(t::Tuple, s::Tuple) = _sub(tail(t), tail(s))
     dropdims(A; dims)
 
 Return an array with the same data as `A`, but with the dimensions specified by
-`dims` removed. `size(A,d)` must equal 1 for every `d` in `dims`,
-and repeated dimensions or numbers outside `1:ndims(A)` are forbidden.
+`dims` removed.
+
+Repeated dimensions or numbers outside `1:ndims(A)` are forbidden.
+Moreover `size(A,d)` must equal 1 for every `d` in `dims`.
 
 The result shares the same underlying data as `A`, such that the
 result is mutable if and only if `A` is mutable, and setting elements of one
 alters the values of the other.
 
-See also: [`reshape`](@ref), [`vec`](@ref).
+Inverse of [`insertdims`](@ref).
+See also [`reshape`](@ref), [`vec`](@ref).
 
 # Examples
 ```jldoctest
@@ -103,8 +106,7 @@ _dropdims(A::AbstractArray, dim::Integer) = _dropdims(A, (Int(dim),))
 """
     insertdims(A; dims)
 
-Inverse of [`dropdims`](@ref); return an array with new singleton dimensions
-at every dimension in `dims`.
+Return an array with new singleton dimensions at every dimension in `dims`.
 
 Repeated dimensions are forbidden and the largest entry in `dims` must be
 less than or equal than `ndims(A) + length(dims)`.
@@ -113,7 +115,9 @@ The result shares the same underlying data as `A`, such that the
 result is mutable if and only if `A` is mutable, and setting elements of one
 alters the values of the other.
 
-See also: [`dropdims`](@ref), [`reshape`](@ref), [`vec`](@ref).
+Inverse of [`dropdims`](@ref).
+See also [`reshape`](@ref), [`vec`](@ref).
+
 # Examples
 ```jldoctest
 julia> x = [1 2 3; 4 5 6]
@@ -150,7 +154,7 @@ function _insertdims(A::AbstractArray{T, N}, dims::NTuple{M, Int}) where {T, N, 
     end
 
     # acc is a tuple, where the first entry is the final shape
-    # the second entry off acc is a counter for the axes of A
+    # the second entry of acc is a counter for the axes of A
     inds= Base._foldoneto((acc, i) ->
                             i ∈ dims
                                 ? ((acc[1]..., Base.OneTo(1)), acc[2])
@@ -288,7 +292,7 @@ reim(A::AbstractArray)
 
 -(A::AbstractArray) = broadcast_preserving_zero_d(-, A)
 
-+(x::AbstractArray{<:Number}) = x
++(x::AbstractArray) = broadcast_preserving_zero_d(+, x)
 *(x::AbstractArray{<:Number,2}) = x
 
 # index A[:,:,...,i,:,:,...] where "i" is in dimension "d"
@@ -300,7 +304,7 @@ Return a view of all the data of `A` where the index for dimension `d` equals `i
 
 Equivalent to `view(A,:,:,...,i,:,:,...)` where `i` is in position `d`.
 
-See also: [`eachslice`](@ref).
+See also [`eachslice`](@ref).
 
 # Examples
 ```jldoctest
@@ -320,7 +324,7 @@ julia> selectdim(A, 2, 3:4)
  7  8
 ```
 """
-@inline selectdim(A::AbstractArray, d::Integer, i) = _selectdim(A, d, i, _setindex(i, d, map(Slice, axes(A))...))
+@inline selectdim(A::AbstractArray, d::Integer, i) = _selectdim(A, d, i, _setindex(i, d, map(Returns(:), axes(A))...))
 @noinline function _selectdim(A, d, i, idxs)
     d >= 1 || throw(ArgumentError("dimension must be ≥ 1, got $d"))
     nd = ndims(A)
@@ -342,7 +346,7 @@ first dimension.
 The generated code is most efficient when the shift amounts are known at compile-time, i.e.,
 compile-time constants.
 
-See also: [`circshift!`](@ref), [`circcopy!`](@ref), [`bitrotate`](@ref), [`<<`](@ref).
+See also [`circshift!`](@ref), [`circcopy!`](@ref), [`bitrotate`](@ref), [`<<`](@ref).
 
 # Examples
 ```jldoctest
@@ -415,7 +419,7 @@ end
 
 Construct an array by repeating array `A` a given number of times in each dimension, specified by `counts`.
 
-See also: [`fill`](@ref), [`Iterators.repeated`](@ref), [`Iterators.cycle`](@ref).
+See also [`fill`](@ref), [`Iterators.repeated`](@ref), [`Iterators.cycle`](@ref).
 
 # Examples
 ```jldoctest
@@ -554,7 +558,7 @@ repeat_inner_outer(arr, inner, outer) = repeat_outer(repeat_inner(arr, inner), o
 
 function repeat_outer(a::AbstractMatrix, (m,n)::NTuple{2, Any})
     o, p = size(a,1), size(a,2)
-    b = similar(a, o*m, p*n)
+    b = similar(a, Base.checked_mul(o, m), Base.checked_mul(p, n))
     for j=1:n
         d = (j-1)*p+1
         R = d:d+p-1
@@ -568,7 +572,7 @@ end
 
 function repeat_outer(a::AbstractVector, (m,)::Tuple{Any})
     o = length(a)
-    b = similar(a, o*m)
+    b = similar(a, Base.checked_mul(o, m))
     for i=1:m
         c = (i-1)*o+1
         @inbounds b[c:c+o-1] = a
@@ -578,7 +582,7 @@ end
 
 function repeat_outer(arr::AbstractArray{<:Any,N}, dims::NTuple{N,Any}) where {N}
     insize  = size(arr)
-    outsize = map(*, insize, dims)
+    outsize = map(Base.checked_mul, insize, dims)
     out = similar(arr, outsize)
     for I in CartesianIndices(arr)
         for J in CartesianIndices(dims)
@@ -593,7 +597,7 @@ function repeat_outer(arr::AbstractArray{<:Any,N}, dims::NTuple{N,Any}) where {N
 end
 
 function repeat_inner(arr, inner)
-    outsize = map(*, size(arr), inner)
+    outsize = map(Base.checked_mul, size(arr), inner)
     out = similar(arr, outsize)
     for I in CartesianIndices(arr)
         for J in CartesianIndices(inner)
