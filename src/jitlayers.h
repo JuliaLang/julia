@@ -111,6 +111,7 @@ struct OptimizationOptions {
     bool sanitize_memory_origins; // with sanitize_memory, also track where poisoned values come from
     bool sanitize_thread;
     bool sanitize_address;
+    bool profile_inline = false; // inline the calls that the workload profile shows to be hot
 
     static constexpr OptimizationOptions defaults(
         bool lower_intrinsics=true,
@@ -514,6 +515,7 @@ jl_code_info_t *jl_get_method_ir(jl_code_instance_t *ci) JL_CANSAFEPOINT;
 void emit_always_inline(jl_codegen_output_t &out,
                         unique_function<jl_code_info_t *(jl_code_instance_t *)> get_src) JL_CANSAFEPOINT;
 void emit_llvmcall_modules(jl_codegen_output_t &out) JL_NOTSAFEPOINT;
+void jl_set_profile_summary(jl_codegen_output_t &out) JL_NOTSAFEPOINT;
 
 enum CompilationPolicy {
     Default = 0,

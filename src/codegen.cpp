@@ -45,6 +45,7 @@
 #include <llvm/IR/AutoUpgrade.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/MDBuilder.h>
+#include <llvm/ProfileData/ProfileCommon.h>
 #include <llvm/IR/ValueHandle.h>
 #include <llvm/Analysis/InstructionSimplify.h>
 
@@ -3682,6 +3683,28 @@ static jl_branch_profile_t *get_branch_profile(jl_code_instance_t *codeinst, siz
         it->second->counts.size() != 1 + 2 * nbranches)
         return nullptr;
     return it->second.get();
+}
+
+// Give LLVM the distribution of the counts, which decides what is hot.
+void jl_set_profile_summary(jl_codegen_output_t &out)
+{
+    InstrProfSummaryBuilder builder{ProfileSummaryBuilder::DefaultCutoffs.vec()};
+    bool any = false;
+    {
+        std::lock_guard<std::mutex> lock(branch_profile_lock);
+        for (auto &[ci, decls] : out.ci_funcs) {
+            auto it = branch_profiles.find(ci);
+            if (it == branch_profiles.end() || it->second->counts[0] == 0)
+                continue;
+            any = true;
+            ArrayRef<uint64_t> counts = it->second->counts;
+            builder.addEntryCount(counts[0]);
+            for (uint64_t count : counts.drop_front())
+                builder.addInternalCount(count);
+        }
+    }
+    if (any)
+        out.get_module().setProfileSummary(builder.getSummary()->getMD(out.get_context()), ProfileSummary::PSK_Instr);
 }
 
 static MDNode *branch_profile_weights(jl_codectx_t &ctx, uint64_t a, uint64_t b)
@@ -10494,8 +10517,20 @@ static jl_llvm_functions_t
     topinfo.loc = topdebugloc;
     topinfo.edgeid = 0;
     SmallVector<DebugLineTable, 0> prev_lineinfo, new_lineinfo;
-    // toplevel code has no CodeInstance for a backtrace to rebuild its frames from
-    const bool inline_scopes = ctx.params->debug_info_inline_scopes || !jl_is_method(ctx.linfo->def.method);
+    jl_branch_profile_t *profile = nullptr;
+    DenseMap<int, size_t> profile_index; // index of the counts for each GotoIfNot
+    if (codeinst && use_branch_profile(ctx.emission_context.imaging_mode)) {
+        for (size_t i = 0; i < stmtslen; i++) {
+            if (jl_is_gotoifnot(jl_array_ptr_ref(stmts, i)))
+                profile_index.insert({(int)i, 1 + 2 * profile_index.size()});
+        }
+        profile = get_branch_profile(codeinst, stmtslen, profile_index.size(), !ctx.emission_context.imaging_mode);
+    }
+    // LLVM only inlines functions that the workload ran
+    const bool llvm_inline = profile && ctx.emission_context.imaging_mode && profile->counts[0] && src->inlining != 2;
+    // toplevel code has no CodeInstance for a backtrace to rebuild its frames from,
+    // and neither does code that LLVM inlines
+    const bool inline_scopes = ctx.params->debug_info_inline_scopes || !jl_is_method(ctx.linfo->def.method) || llvm_inline;
     auto update_lineinfo = [&](size_t outerpc) {
         std::function<bool(jl_debuginfo_t *, jl_value_t *, size_t, size_t, bool)>
             append_lineinfo = [&](jl_debuginfo_t *debuginfo, jl_value_t *func, size_t to,
@@ -10771,15 +10806,6 @@ static jl_llvm_functions_t
         record_line_exists(src->debuginfo, (jl_value_t*)lam);
     }
 
-    jl_branch_profile_t *profile = nullptr;
-    DenseMap<int, size_t> profile_index; // index of the counts for each GotoIfNot
-    if (codeinst && use_branch_profile(ctx.emission_context.imaging_mode)) {
-        for (size_t i = 0; i < stmtslen; i++) {
-            if (jl_is_gotoifnot(jl_array_ptr_ref(stmts, i)))
-                profile_index.insert({(int)i, 1 + 2 * profile_index.size()});
-        }
-        profile = get_branch_profile(codeinst, stmtslen, profile_index.size(), !ctx.emission_context.imaging_mode);
-    }
     Value *profile_counts = nullptr; // set if this code updates the counts
     if (profile && !ctx.emission_context.imaging_mode) {
         // the address is filled in when linking, so that the object can be cached
@@ -10793,6 +10819,8 @@ static jl_llvm_functions_t
     else if (profile && profile->counts[0]) {
         f->setEntryCount(profile->counts[0]);
     }
+    if (ctx.emission_context.imaging_mode && use_branch_profile(true) && !llvm_inline)
+        f->addFnAttr(Attribute::NoInline);
 
     come_from_bb[0] = ctx.builder.GetInsertBlock();
 

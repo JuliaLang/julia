@@ -7367,6 +7367,99 @@ end
     end
 end
 
+# LLVM inlines hot calls of the workload into the package image
+precompile_test_harness("workload profile") do load_path
+    write(joinpath(load_path, "WorkloadProfile.jl"),
+        """
+        module WorkloadProfile
+        struct Bytes <: AbstractVector{UInt8}
+            data::Memory{UInt8}
+            offset::Int
+            len::Int
+        end
+        Base.size(b::Bytes) = (b.len,)
+        Base.@propagate_inbounds Base.getindex(b::Bytes, i::Int) = b.data[b.offset + i]
+        # passes a struct by reference from the stack to a hot callee
+        function run(n::Int)
+            data = Memory{UInt8}(undef, 64)
+            for i in 1:64
+                data[i] = (i * 37) % UInt8
+            end
+            h = UInt(0)
+            for i in 1:n
+                b = Bytes(data, i % 7, i % 50 + 1)
+                h ⊻= hash(view(data, 1:(i % 40 + 1))) ⊻ Base.hash_bytes(b, UInt64(h), Base.HASH_SECRET) % UInt
+            end
+            return h
+        end
+
+        mutable struct Context
+            const enabled::Bool
+            const parent::Any
+            count::Int
+        end
+        const last_context = Ref{Any}()
+        const record_frames = Ref(false)
+        const frames = Any[]
+        @noinline function record()
+            if record_frames[]
+                record_frames[] = false
+                append!(frames, stacktrace())
+            end
+        end
+        # reads constant fields of an object that the caller has just allocated
+        function visit(ctx::Context, n::Int)
+            ctx.enabled || return -1
+            for i in 1:n
+                # too expensive for the Julia inliner
+                ctx.count += (i * n) % (i + 3) + n % (i + 1) - ctx.count % (n + i) + (n << 2) % (i + 5)
+                last_context[] = ctx
+                record()
+            end
+            return ctx.count + (ctx.parent === nothing ? 1 : 2)
+        end
+        function run_contexts(n::Int)
+            s = 0
+            for i in 1:n
+                ctx = if i % 3 == 0
+                    Context(i % 5 != 0, nothing, i)
+                else
+                    Context(i % 7 != 0, last_context, 2i)
+                end
+                last_context[] = ctx
+                s += visit(ctx, i % 10)
+            end
+            return s
+        end
+        profile = Base.get_bool_env("TEST_PROFILE_WORKLOAD", false)
+        profile && ccall(:jl_profile_workload_enable, Cvoid, ())
+        run(500)
+        run_contexts(500)
+        profile && ccall(:jl_profile_workload_disable, Cvoid, ())
+        end
+        """)
+    script = """
+        push!(LOAD_PATH, $(repr(load_path)))
+        using WorkloadProfile
+        print(WorkloadProfile.run(1234), " ", WorkloadProfile.run_contexts(1234))
+        WorkloadProfile.record_frames[] = true
+        WorkloadProfile.run_contexts(1234)
+        for f in WorkloadProfile.frames[1:3]
+            print(" ", f.func, ":", f.line)
+        end
+        print("\\n", WorkloadProfile.frames[2].inlined)
+        """
+    results = map(("0", "1")) do profile
+        mktempdir() do depot
+            env = "TEST_PROFILE_WORKLOAD" => profile, "JULIA_DEPOT_PATH" => depot * (Sys.iswindows() ? ";" : ":")
+            split(readchomp(addenv(`$(Base.julia_cmd()) --startup-file=no --pkgimages=yes -O2 -e $script`, env...)), '\n')
+        end
+    end
+    @test contains(results[1][1], r"^\d+ -?\d+ record:\d+ visit:\d+ run_contexts:\d+$")
+    @test results[1][1] == results[2][1]
+    @test last.(results) == ("false", "true")
+end
+
 finish_precompile_test!()
 if original_num_precompile_tasks === nothing
     delete!(ENV, "JULIA_NUM_PRECOMPILE_TASKS")

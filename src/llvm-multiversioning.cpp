@@ -569,6 +569,8 @@ void CloneCtx::prepare_vmap(ValueToValueMapTy &vmap)
     // The `DISubprogram` cloning on LLVM 5.0 handles this
     // but it doesn't hurt to enforce the identity either.
     auto &MD = vmap.MD();
+    // drop the mappings of subprograms that were inlined into functions cloned earlier
+    MD.clear();
     if (M.getNamedMetadata("llvm.dbg.cu"))
         for (auto cu: M.getNamedMetadata("llvm.dbg.cu")->operands()) {
             MD[cu].reset(cu);
@@ -725,6 +727,7 @@ void CloneCtx::clone_bodies()
             if (i != 0) {
                 group_F = groups[i].base_func(F);
                 if (!F->isDeclaration()) {
+                    prepare_vmap(*groups[i].vmap);
                     clone_function(F, group_F, *groups[i].vmap);
                 }
             }
