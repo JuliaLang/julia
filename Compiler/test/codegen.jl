@@ -2033,3 +2033,10 @@ mutable struct ConstAtomicField
     const @atomic x::Int
 end
 @test occursin(r"load atomic .* acquire", get_llvm(r -> getfield(r, :x, :acquire), Tuple{ConstAtomicField}))
+
+# the last bytes of a union whose size isn't a multiple of its alignment
+struct UnionLastBytes; r::String; u::Union{Int32,NTuple{11,UInt8}}; end
+union_last_bytes(c, x, y) = Core.ifelse(c, x, y).u
+let x = UnionLastBytes("", ntuple(UInt8, 11))
+    @test union_last_bytes(true, x, UnionLastBytes("", Int32(0))) === x.u
+end

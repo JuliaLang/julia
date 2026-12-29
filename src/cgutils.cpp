@@ -3714,13 +3714,10 @@ static jl_cgval_t emit_getfield_knownidx(jl_codectx_t &ctx, const jl_cgval_t &st
                     ctx.builder.CreateAlignedStore(fldv, fldp, Align(align));
                 }
                 // emit remaining bytes up to tindex
-                if (i < ptindex - st_idx) {
-                    Value *staddr = emit_ptrgep(ctx, lv, i * align);
-                    for (; i < ptindex - st_idx; i++) {
-                        Value *fldv = ctx.builder.CreateExtractValue(obj, ArrayRef<unsigned>(st_idx + i));
-                        Value *fldp = emit_ptrgep(ctx, staddr, i);
-                        ctx.builder.CreateAlignedStore(fldv, fldp, Align(1));
-                    }
+                for (unsigned offs = i * align; i < ptindex - st_idx; i++, offs++) {
+                    Value *fldv = ctx.builder.CreateExtractValue(obj, ArrayRef<unsigned>(st_idx + i));
+                    Value *fldp = emit_ptrgep(ctx, lv, offs);
+                    ctx.builder.CreateAlignedStore(fldv, fldp, Align(1));
                 }
                 setNameWithField(ctx.emission_context, lv, get_objname, jt, idx, Twine());
             }
@@ -4807,13 +4804,10 @@ static jl_cgval_t emit_new_struct(jl_codectx_t &ctx, jl_value_t *ty, size_t narg
                                 strct = ctx.builder.CreateInsertValue(strct, fldv, ArrayRef<unsigned>(llvm_idx + i));
                             }
                             // emit remaining bytes up to tindex
-                            if (i < ptindex - llvm_idx) {
-                                Value *staddr = emit_ptrgep(ctx, lv, i * al);
-                                for (; i < ptindex - llvm_idx; i++) {
-                                    Value *fldp = emit_ptrgep(ctx, staddr, i);
-                                    Value *fldv = strct_ai.decorateInst(ctx.builder.CreateAlignedLoad(getInt8Ty(ctx.builder.getContext()), fldp, Align(1)));
-                                    strct = ctx.builder.CreateInsertValue(strct, fldv, ArrayRef<unsigned>(llvm_idx + i));
-                                }
+                            for (unsigned offs = i * al; i < ptindex - llvm_idx; i++, offs++) {
+                                Value *fldp = emit_ptrgep(ctx, lv, offs);
+                                Value *fldv = strct_ai.decorateInst(ctx.builder.CreateAlignedLoad(getInt8Ty(ctx.builder.getContext()), fldp, Align(1)));
+                                strct = ctx.builder.CreateInsertValue(strct, fldv, ArrayRef<unsigned>(llvm_idx + i));
                             }
                         }
                         llvm_idx = ptindex;
