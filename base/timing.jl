@@ -259,8 +259,8 @@ function format_bytes(bytes; binary=true) # also used by InteractiveUtils
 end
 
 function time_print(io::IO, elapsedtime, bytes=0, gctime=0, allocs=0, lock_conflicts=0, compile_time=0, recompile_time=0, newline=false;
-                    msg::Union{String,Nothing}=nothing)
-    timestr = Ryu.writefixed(Float64(elapsedtime/1e9), 6)
+                    msg::Union{String,Nothing}=nothing, digits::Int=6)
+    timestr = Ryu.writefixed(Float64(elapsedtime/1e9), digits)
     str = sprint() do io
         if msg isa String
             print(io, msg, ": ")
