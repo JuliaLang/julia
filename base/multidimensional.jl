@@ -1042,7 +1042,7 @@ end
     $(_generate_unsafe_getindex!_body(2))
 end
 
-@noinline throw_checksize_error(A, sz) = throw(DimensionMismatch("output array is the wrong size; expected $sz, got $(size(A))"))
+@noinline throw_checksize_error(A, sz) = throw(DimensionMismatch(LazyString("output array is the wrong size; expected ", sz, ", got ", size(A))))
 
 ## setindex! ##
 function _setindex!(l::IndexStyle, A::AbstractArray, x, I::Union{Real, AbstractArray}...)
