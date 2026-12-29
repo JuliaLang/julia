@@ -173,6 +173,20 @@ const HISTORY_SAMPLE_INCOMPLETE = """
             @test hist[3].date == DateTime("2025-05-10T12:36:00")
             @test hist[4].mode === :help
             @test hist[4].date == DateTime("2025-05-10T12:37:00")
+            # The '\r' of a CRLF line ending is not part of the command either.
+            @test [r.content for r in hist] == ["st", "ls", "1 + 1", "cos"]
+            close(hist)
+        end
+        @testset "CRLF multiline content" begin
+            sample = "# time: 2025-05-10 12:34:56Z\r\n# mode: julia\r\n\ta = 1\r\n\tb = 2\r\n\t\r\n\tc\r\n" *
+                     "# time: 2025-05-10 12:35:00Z\r\n# mode: julia\r\n\td\re\r\n\tf"
+            write(hpath, sample)
+            hist = HistoryFile(hpath)
+            @test_nowarn update!(hist)
+            @test length(hist) == 2
+            @test hist[1].content == "a = 1\nb = 2\n\nc"
+            # A '\r' that is not followed by '\n' is kept.
+            @test hist[2].content == "d\re\nf"
             close(hist)
         end
         @testset "Metadata line without colon" begin
@@ -221,12 +235,16 @@ const HISTORY_SAMPLE_INCOMPLETE = """
             writer = HistoryFile(hpath)
             push!(writer, HistEntry(:pkg, DateTime("2026-01-01T00:00:00"), "st", 0))
             @test read(hpath, String) == complete * "\n# time: 2026-01-01 00:00:00Z\n# mode: pkg\n\tst\n"
-            update!(reader)
+            # The reader had already consumed the last entry, so the newline
+            # inserted before the appended entry must not be reported as a
+            # malformed (blank) line.
+            @test_nowarn update!(reader)
             @test length(reader) == 2
             @test reader[1] == HistEntry(:julia, DateTime("2020-01-01T00:00:00"), "x = 1", 1)
             @test reader[2] == HistEntry(:pkg, DateTime("2026-01-01T00:00:00"), "st", 2)
+            @test position(reader.file) == filesize(hpath)
             reopened = HistoryFile(hpath)
-            update!(reopened)
+            @test_nowarn update!(reopened)
             @test length(reopened) == 2
             @test reopened[1] == HistEntry(:julia, DateTime("2020-01-01T00:00:00"), "x = 1", 1)
             @test reopened[2] == HistEntry(:pkg, DateTime("2026-01-01T00:00:00"), "st", 2)
@@ -245,6 +263,16 @@ const HISTORY_SAMPLE_INCOMPLETE = """
             @test length(reader) == 1
             @test reader[1] == HistEntry(:julia, DateTime("2020-01-01T00:00:00"), "old()", 1)
             close(reader)
+            # A genuine blank line is still reported as malformed.
+            write(hpath, complete * "\n\n# time: 2026-01-01 00:00:00Z\n# mode: pkg\n\tst\n")
+            hist = HistoryFile(hpath)
+            # Use a test logger, since earlier tests may already have exhausted
+            # the `maxlog=3` limit of this warning on the console logger.
+            logs, = Test.collect_test_logs(() -> update!(hist))
+            @test any(l -> occursin("Malformed history entry", string(l.message)), logs)
+            @test length(hist) == 2
+            @test hist[2] == HistEntry(:pkg, DateTime("2026-01-01T00:00:00"), "st", 2)
+            close(hist)
         end
     end
 

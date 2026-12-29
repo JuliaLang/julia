@@ -87,6 +87,13 @@ function update!(hist::HistoryFile)
     try
         lock(hist)
         bytes = read(file)
+        # Byte right before the unread region, or '\n' at the start of the file.
+        prevbyte = UInt8('\n')
+        if offset > 0
+            seek(file, offset - 1)
+            prevbyte = read(file, UInt8)
+            seekend(file)
+        end
         function findnext(data::Vector{UInt8}, index::Int, byte::UInt8, limit::Int = length(data))
             for i in index:limit
                 data[i] == byte && return i
@@ -109,6 +116,13 @@ function update!(hist::HistoryFile)
         while true
             pos >= length(bytes) && break
             entrystart = pos
+            if bytes[pos] == UInt8('\n') && (pos > 1 ? bytes[pos-1] : prevbyte) != UInt8('\n')
+                # A newline that terminates a line which was previously read
+                # without its trailing newline (e.g. added by `push!` before
+                # appending a new entry) is not a blank line.
+                pos += 1
+                continue
+            end
             if bytes[pos] != UInt8('#')
                 @warn S"Malformed history entry: expected meta-line starting with {success:'#'} at byte {emphasis:$(offset + pos - 1)} in \
                        {(underline=grey),link=$(Base.Filesystem.uripath(hist.path)):$(contractuser(hist.path))}, but found \
@@ -191,11 +205,24 @@ function update!(hist::HistoryFile)
             bytescopied = 0
             while pos < contentend
                 lineend = findnext(bytes, pos, UInt8('\n'))
-                nbytes = lineend - pos - (lineend == contentend && has_trailing_nl)
+                line_nl = bytes[lineend] == UInt8('\n')
+                stop = lineend - line_nl
+                # Drop the '\r' of a CRLF line ending, as `chomp` did in the
+                # earlier line-based history reader.
+                if line_nl && stop > pos && bytes[stop] == UInt8('\r')
+                    stop -= 1
+                end
+                nbytes = stop - pos
                 copyto!(content, bytescopied + 1, bytes, pos + 1, nbytes)
                 bytescopied += nbytes
+                if line_nl && lineend < contentend
+                    # Newline between the lines of a multiline entry
+                    bytescopied += 1
+                    content[bytescopied] = UInt8('\n')
+                end
                 pos = lineend + 1
             end
+            resize!(content, bytescopied)
             pos = contentend + 1
             entry = HistEntry(mode, time, String(content), histindex += 1)
             push!(records, entry)
