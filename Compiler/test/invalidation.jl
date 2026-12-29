@@ -622,3 +622,17 @@ let isvalid(mi) = isdefined(mi, :cache) && mi.cache.max_world == typemax(UInt)
     @eval Base.sizeof(::Type{ExtendedSizeof.Sized}) = 1
     @test all(isvalid, mis)
 end
+
+# Packages extend `>`, which must not invalidate binding invalidation.
+module ExtendedGreater
+    struct Tracked end
+end
+let isvalid(mi) = isdefined(mi, :cache) && mi.cache.max_world == typemax(UInt)
+    f = Compiler.ReinferUtils.invalidate_method_for_globalref!
+    types = (GlobalRef, Method, Core.BindingPartition, UInt)
+    @test precompile(f, types)
+    mi = only(Base.method_instances(f, types, Base.get_world_counter()))
+    @test isvalid(mi)
+    @eval Base.:(>)(::ExtendedGreater.Tracked, ::Integer) = false
+    @test isvalid(mi)
+end
