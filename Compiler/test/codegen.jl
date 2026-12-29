@@ -2011,3 +2011,29 @@ msan_abi_cfunction() = @cfunction(msan_abi_callback, Cdouble, (Cint, MSanABIPair
         @test occursin("call void @__msan_warning_with_origin_noreturn", ir)
     end
 end
+
+# An object that only escapes on an error path is only allocated there
+mutable struct ErrorPathObj; x::Float64; y::Any; end
+mutable struct ErrorPathExc <: Exception; a::Int; obj::ErrorPathObj; t::NTuple{8,Int}; end
+@noinline throw_error_path_obj(obj) = throw(ErrorPathExc(1, obj, ntuple(identity, 8)))
+function error_path_direct(x)
+    obj = ErrorPathObj(x, "y")
+    obj.x > 1e9 && throw_error_path_obj(obj)
+    return obj.x
+end
+# the exception is allocated before the block that stores the object in it
+@noinline function error_path_stored(x, r::Vector{Any}, t)
+    obj = ErrorPathObj(x, "y")
+    obj.x > 1e9 && throw(ErrorPathExc(@inbounds(r[1])::Int, obj, t))
+    return obj.x
+end
+error_path_allocs(x) = @allocated error_path_direct(x)
+@testset "objects that escape on error paths" begin
+    error_path_allocs(1.0)
+    @test error_path_allocs(1.0) == 0
+    for f in (() -> error_path_direct(2e9), () -> error_path_stored(2e9, Any[1], ntuple(identity, 8)))
+        e = try f() catch e; e end
+        GC.gc(false)
+        @test e.obj.x == 2e9 && e.obj.y == "y"
+    end
+end

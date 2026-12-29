@@ -6,6 +6,7 @@
 #include "julia_assert.h"
 
 #include <llvm/Analysis/LoopInfo.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/IntrinsicInst.h>
 
 #define DEBUG_TYPE "escape-analysis"
@@ -283,6 +284,7 @@ void jl_alloc::runEscapeAnalysis(llvm::CallInst *I, EscapeAnalysisRequiredArgs r
                 if (isa<UnreachableInst>(call->getParent()->getTerminator())) {
                     LLVM_DEBUG(dbgs() << "Detected use of allocation in block terminating with unreachable, likely error function\n");
                     required.use_info.haserror = true;
+                    required.use_info.error_blocks.insert(call->getParent());
                     return true;
                 }
                 LLVM_DEBUG(dbgs() << "Unknown call, marking escape\n");
@@ -304,6 +306,19 @@ void jl_alloc::runEscapeAnalysis(llvm::CallInst *I, EscapeAnalysisRequiredArgs r
         if (auto store = dyn_cast<StoreInst>(inst)) {
             // Only store value count
             if (use->getOperandNo() != StoreInst::getPointerOperandIndex()) {
+                // the destination must be newer than anything from the start of this block, so that
+                // the store needs no write barrier if the object is replaced by a copy made there
+                auto dest = getUnderlyingObject(store->getPointerOperand());
+                auto dest_alloc = dyn_cast<CallInst>(dest);
+                bool fresh_dest = isa<AllocaInst>(dest) ||
+                    (dest_alloc && dest_alloc->getParent() == store->getParent() &&
+                     dest_alloc->getCalledOperand() == required.pass.alloc_obj_func);
+                if (fresh_dest && isa<UnreachableInst>(store->getParent()->getTerminator())) {
+                    LLVM_DEBUG(dbgs() << "Object is stored to a new object in an error block\n");
+                    required.use_info.haserror = true;
+                    required.use_info.error_blocks.insert(store->getParent());
+                    return true;
+                }
                 LLVM_DEBUG(dbgs() << "Object address is stored somewhere, marking escape\n");
                 REMARK([&]() {
                     std::string str;

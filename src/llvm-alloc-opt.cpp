@@ -36,6 +36,7 @@
 #include "llvm-pass-helpers.h"
 #include "llvm-alloc-helpers.h"
 
+#include <functional>
 #include <map>
 #include <set>
 
@@ -49,6 +50,7 @@ STATISTIC(RemovedAllocs, "Total number of heap allocations elided");
 STATISTIC(DeletedAllocs, "Total number of heap allocations fully deleted");
 STATISTIC(SplitAllocs, "Total number of allocations split into registers");
 STATISTIC(StackAllocs, "Total number of allocations moved to the stack");
+STATISTIC(SunkAllocs, "Total number of allocations copied into error blocks");
 STATISTIC(RemovedTypeofs, "Total number of typeofs removed");
 STATISTIC(RemovedWriteBarriers, "Total number of write barriers removed");
 STATISTIC(RemovedGCPreserve, "Total number of GC preserve instructions removed");
@@ -142,6 +144,7 @@ private:
     void replaceIntrinsicUseWith(IntrinsicInst *call, Intrinsic::ID ID,
                                  Instruction *orig_i, Instruction *new_i);
     void removeWriteBarrierUse(CallInst *call, Instruction *val);
+    bool sinkToErrorBlocks(CallInst *orig_inst, size_t sz);
     void removeAlloc(CallInst *orig_inst);
     void moveToStack(CallInst *orig_inst, size_t sz, bool has_ref, AllocFnKind allockind);
     void initializeAlloca(IRBuilder<> &prolog_builder, AllocaInst *buff, AllocFnKind allockind);
@@ -242,6 +245,18 @@ void Optimizer::optimizeAll()
             });
             if (use_info.hastypeof)
                 optimizeTag(orig);
+            continue;
+        }
+        if (use_info.haserror && !use_info.returned && !is_memory && sinkToErrorBlocks(orig, sz)) {
+            REMARK([&]() {
+                std::string str;
+                llvm::raw_string_ostream rso(str);
+                orig->print(rso);
+                return OptimizationRemark(DEBUG_TYPE, "Sunk Allocation", orig)
+                    << "GC allocation copied into error blocks " << ore::NV("GC Allocation", StringRef(str));
+            });
+            // look at it again without the error uses
+            worklist.insert(item);
             continue;
         }
         if (use_info.haserror || use_info.returned) {
@@ -803,6 +818,109 @@ bool Optimizer::forwardMemoryData(CallInst *orig_inst, Value *data)
     for (auto store: stores)
         store->eraseFromParent();
     return false;
+}
+
+// Give each error block its own heap copy of the object, so that the original can be moved to
+// the stack. These blocks have no successors, so no later code in this function can tell the
+// copy from the original.
+bool Optimizer::sinkToErrorBlocks(CallInst *orig_inst, size_t sz)
+{
+    // the copy is made field by field, so every write must be to a known field,
+    // and a raw pointer could still access the original in the error block
+    if (use_info.addrescaped || use_info.hasunknownmem || !use_info.memsets.empty())
+        return false;
+    // the copy would only replace the original
+    if (use_info.error_blocks.contains(orig_inst->getParent()))
+        return false;
+    bool has_ref = false;
+    SmallVector<std::pair<uint32_t, Type*>, 8> fields;
+    for (auto &memop: use_info.memops) {
+        auto &field = memop.second;
+        if (field.multiloc || (field.hasobjref && (field.hasaggr || field.size != sizeof(void*))))
+            return false;
+        // an access that never runs can be out of bounds
+        if (uint64_t(memop.first) + field.size > sz)
+            return false;
+        has_ref |= field.hasobjref;
+        auto elty = field.elty;
+        if (!elty) {
+            // accessed as several types, so copy the bits
+            if (field.hasobjref || field.size > 8 || !isPowerOf2_32(field.size))
+                return false;
+            elty = Type::getIntNTy(pass.getLLVMContext(), field.size * 8);
+        }
+        fields.push_back({memop.first, elty});
+    }
+    // an exception handler in this function could use the original after the throw
+    if (F.callsFunctionThatReturnsTwice())
+        return false;
+
+    // pointers derived inside of an error block are updated through their operands
+    SmallSetVector<Instruction*, 8> derived;
+    SmallVector<Use*, 8> error_uses;
+    derived.insert(orig_inst);
+    for (size_t i = 0; i < derived.size(); i++) {
+        for (Use &use: derived[i]->uses()) {
+            auto user = cast<Instruction>(use.getUser());
+            if (use_info.error_blocks.contains(user->getParent())) {
+                error_uses.push_back(&use);
+                continue;
+            }
+            auto call = dyn_cast<CallInst>(user);
+            if (isa<AddrSpaceCastInst>(user) || isa<BitCastInst>(user) || isa<GetElementPtrInst>(user) ||
+                (call && call->getCalledOperand() == pass.gc_loaded_func))
+                derived.insert(user);
+        }
+    }
+    if (error_uses.empty())
+        return false;
+
+    for (auto bb: use_info.error_blocks) {
+        IRBuilder<> builder(&*bb->getFirstInsertionPt());
+        builder.SetCurrentDebugLocation(orig_inst->getDebugLoc());
+        auto copy = cast<CallInst>(orig_inst->clone());
+        builder.Insert(copy, orig_inst->getName());
+        // no safepoint before the last store, so these need no write barrier
+        Align align = orig_inst->getRetAlign().valueOrOne();
+        auto T_derived = PointerType::get(pass.getLLVMContext(), AddressSpace::Derived);
+        auto from = builder.CreateAddrSpaceCast(orig_inst, T_derived);
+        auto to = builder.CreateAddrSpaceCast(copy, T_derived);
+        for (auto [offset, elty]: fields) {
+            auto field_align = commonAlignment(align, offset);
+            auto field_ptr = [&, offset = offset] (Value *obj) {
+                return builder.CreateConstInBoundsGEP1_32(builder.getInt8Ty(), obj, offset);
+            };
+            auto val = builder.CreateAlignedLoad(elty, field_ptr(from), field_align);
+            builder.CreateAlignedStore(val, field_ptr(to), field_align);
+        }
+        // recreate the derived pointers from the copy
+        SmallDenseMap<Instruction*, Instruction*, 8> remapped;
+        remapped[orig_inst] = copy;
+        std::function<Instruction*(Instruction*)> remap = [&] (Instruction *inst) {
+            if (auto new_inst = remapped.lookup(inst))
+                return new_inst;
+            auto new_inst = inst->clone();
+            for (Use &op: new_inst->operands()) {
+                auto op_inst = dyn_cast<Instruction>(op.get());
+                if (op_inst && derived.contains(op_inst))
+                    op.set(remap(op_inst));
+            }
+            builder.Insert(new_inst, inst->getName());
+            remapped[inst] = new_inst;
+            return new_inst;
+        };
+        for (auto use: error_uses) {
+            if (cast<Instruction>(use->getUser())->getParent() == bb)
+                use->set(remap(cast<Instruction>(use->get())));
+        }
+        // its tag can still be forwarded
+        pushInstruction(copy);
+    }
+    // the copies may read references before they are first stored
+    if (has_ref)
+        orig_inst->addFnAttr(Attribute::getWithAllocKind(pass.getLLVMContext(), AllocFnKind::Alloc));
+    ++SunkAllocs;
+    return true;
 }
 
 // This function should not erase any safepoint so that the lifetime marker can find and cache

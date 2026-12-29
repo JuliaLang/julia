@@ -4,6 +4,7 @@
 #define LLVM_ALLOC_HELPERS_H
 #include <llvm-c/Types.h>
 
+#include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallSet.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/OptimizationRemarkEmitter.h>
@@ -69,6 +70,8 @@ namespace jl_alloc {
     struct AllocUseInfo {
         llvm::SmallSet<llvm::Instruction*,16> uses;
         llvm::SmallSet<llvm::CallInst*,4> preserves;
+        // Blocks that contain an error use
+        llvm::SmallSetVector<llvm::BasicBlock*,2> error_blocks;
         std::map<uint32_t,Field> memops;
         // The offset and size of each memset, which isn't in `memops`
         llvm::SmallVector<std::pair<uint32_t,uint32_t>,4> memsets;
@@ -125,6 +128,7 @@ namespace jl_alloc {
             has_unknown_unboxed = false;
             uses.clear();
             preserves.clear();
+            error_blocks.clear();
             memops.clear();
             memsets.clear();
         }
