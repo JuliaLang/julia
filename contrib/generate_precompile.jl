@@ -422,7 +422,7 @@ function generate_precompile_statements()
 
     tot_time = time_ns() - start_time
     println("Precompilation complete. Summary:")
-    print("Total ─────── "); Base.time_print(stdout, tot_time); println()
+    print("Total ─────── "); Base.time_print(stdout, tot_time; digits=3); println()
     GC.gc(true); GC.gc(false); # reduce memory footprint
     return
 end
@@ -435,7 +435,7 @@ println("Outputting sysimage file...")
 let pre_output_time = time_ns()
     Base.postoutput() do
         output_time = time_ns() - pre_output_time
-        print(Core.stdout, "Output ────── "); Base.time_print(Core.stdout, output_time); println(Core.stdout)
+        print(Core.stdout, "Output ────── "); Base.time_print(Core.stdout, output_time; digits=3); println(Core.stdout)
     end
 end
 
