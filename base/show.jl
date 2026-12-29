@@ -497,8 +497,8 @@ keys(io::IO) = keys(ImmutableDict{Symbol,Any}())
 
 displaysize(io::IOContext) = haskey(io, :displaysize) ? io[:displaysize]::Tuple{Int,Int} : displaysize(io.io)::Tuple{Int,Int}
 
-show_circular(io::IO, @nospecialize(x)) = false
-function show_circular(io::IOContext, @nospecialize(x))
+@nospecializeinfer show_circular(io::IO, @nospecialize(x)) = false
+@nospecializeinfer function show_circular(io::IOContext, @nospecialize(x))
     d = 1
     for (k, v) in io.dict
         if k === :SHOWN_SET
@@ -539,14 +539,14 @@ julia> print("Hello World!")
 Hello World!
 ```
 """
-show(io::IO, @nospecialize(x)) = show_default(io, x)
+@nospecializeinfer show(io::IO, @nospecialize(x)) = show_default(io, x)
 
 show(x) = show(stdout, x)
 
 # avoid inferring show_default on the type of `x`
-show_default(io::IO, @nospecialize(x)) = _show_default(io, inferencebarrier(x))
+@nospecializeinfer show_default(io::IO, @nospecialize(x)) = _show_default(io, inferencebarrier(x))
 
-function _show_default(io::IO, @nospecialize(x))
+@nospecializeinfer function _show_default(io::IO, @nospecialize(x))
     t = typeof(x)
     show(io, inferencebarrier(t)::DataType)
     print(io, '(')
@@ -636,7 +636,7 @@ print(io::IO, f::Core.IntrinsicFunction) = print(io, nameof(f))
 
 show(io::IO, ::MIME"text/plain", ::Core.TypeofBottom) = print(io, "Union{}")
 
-function print_without_params(@nospecialize(x))
+@nospecializeinfer function print_without_params(@nospecialize(x))
     b = unwrap_unionall(x)
     return isa(b, DataType) && b.name.wrapper === x
 end
@@ -1512,7 +1512,7 @@ has_tight_type(p::Pair) =
     typeof(p.first)  == typeof(p).parameters[1] &&
     typeof(p.second) == typeof(p).parameters[2]
 
-isdelimited(io::IO, x) = true
+@nospecializeinfer isdelimited(io::IO, @nospecialize(x)) = true
 isdelimited(io::IO, x::Function) = !isoperator(Symbol(x))
 
 # !isdelimited means that the Pair is printed with "=>" (like in "1 => 2"),
@@ -1631,31 +1631,54 @@ function show_mi(io::IO, mi::Core.MethodInstance, from_stackframe::Bool=false)
     end
 end
 
-function show_delim_array(io::IO, itr::Union{AbstractArray,SimpleVector}, op, delim, cl,
-                          delim_one, i1=first(LinearIndices(itr)), l=last(LinearIndices(itr)))
+function show_delim_array_elements(io::IO, itr::Union{AbstractArray,SimpleVector}, delim, delim_one,
+                                   i1=first(LinearIndices(itr)), l=last(LinearIndices(itr)))
+    recur_io = IOContext(io, Pair{Symbol,Any}(:SHOWN_SET, itr))
+    first = true
+    i = i1
+    if l >= i1
+        while true
+            if !isassigned(itr, i)
+                print(io, undef_ref_str)
+            else
+                x = itr[i]
+                show(recur_io, x)
+            end
+            if i == l
+                delim_one && first && print(io, delim)
+                break
+            end
+            i += 1
+            first = false
+            print(io, delim)
+            print(io, ' ')
+        end
+    end
+end
+
+@nospecializeinfer function show_delim_array(io::IO, @nospecialize(itr::Union{AbstractArray,SimpleVector}),
+                          @nospecialize(op), delim, @nospecialize(cl), delim_one)
     print(io, op)
     if !show_circular(io, itr)
-        recur_io = IOContext(io, :SHOWN_SET => itr)
-        first = true
-        i = i1
-        if l >= i1
-            while true
-                if !isassigned(itr, i)
-                    print(io, undef_ref_str)
-                else
-                    x = itr[i]
-                    show(recur_io, x)
-                end
-                if i == l
-                    delim_one && first && print(io, delim)
-                    break
-                end
-                i += 1
-                first = false
-                print(io, delim)
-                print(io, ' ')
-            end
-        end
+        show_delim_array_elements(io, itr, delim, delim_one)
+    end
+    print(io, cl)
+end
+
+@nospecializeinfer function show_delim_array(io::IO, @nospecialize(itr::Union{AbstractArray,SimpleVector}),
+                          @nospecialize(op), delim, @nospecialize(cl), delim_one, i1)
+    print(io, op)
+    if !show_circular(io, itr)
+        show_delim_array_elements(io, itr, delim, delim_one, i1)
+    end
+    print(io, cl)
+end
+
+@nospecializeinfer function show_delim_array(io::IO, @nospecialize(itr::Union{AbstractArray,SimpleVector}),
+                          @nospecialize(op), delim, @nospecialize(cl), delim_one, i1, l)
+    print(io, op)
+    if !show_circular(io, itr)
+        show_delim_array_elements(io, itr, delim, delim_one, i1, l)
     end
     print(io, cl)
 end
@@ -1663,7 +1686,7 @@ end
 function show_delim_array(io::IO, itr, op, delim, cl, delim_one, i1=1, n=typemax(Int))
     print(io, op)
     if !show_circular(io, itr)
-        recur_io = IOContext(io, :SHOWN_SET => itr)
+        recur_io = IOContext(io, Pair{Symbol,Any}(:SHOWN_SET, itr))
         y = iterate(itr)
         first = true
         i0 = i1-1
@@ -3244,8 +3267,11 @@ function dump(arg; maxdepth=DUMP_DEFAULT_MAXDEPTH)
 end
 
 nocolor(io::IO) = IOContext(io, :color => false)
-alignment_from_show(io::IO, x::Any) =
-    textwidth(sprint(show, x, context=nocolor(io), sizehint=0))
+@nospecializeinfer function alignment_from_show(io::IO, @nospecialize(x::Any))
+    s = IOBuffer(sizehint=0)
+    show(IOContext(s, ImmutableDict{Symbol,Any}(ioproperties(io), :color, false)), x)
+    return textwidth(takestring!(s))
+end
 alignment_from_show(io::IO, x::AbstractString) =
     textwidth(sprint(show, MIME"text/plain"(), x, context=nocolor(io), sizehint=0))
 
@@ -3265,7 +3291,7 @@ julia> Base.alignment(stdout, 1 + 10im)
 (3, 5)
 ```
 """
-alignment(io::IO, x::Any) = (0, alignment_from_show(io, x))
+@nospecializeinfer alignment(io::IO, @nospecialize(x::Any)) = (0, alignment_from_show(io, x))
 alignment(io::IO, x::Number) = (alignment_from_show(io, x), 0)
 alignment(io::IO, x::Integer) = (alignment_from_show(io, x), 0)
 function alignment(io::IO, x::Real)
@@ -3287,10 +3313,10 @@ function alignment(io::IO, x::Rational)
                     (textwidth(m.captures[1]), textwidth(m.captures[2]))
 end
 
-function alignment(io::IO, x::Pair)
+@nospecializeinfer function alignment(io::IO, @nospecialize(x::Pair))
     fullwidth = alignment_from_show(io, x)
     if !isdelimited(io, x) # i.e. use "=>" for display
-        ctx = IOContext(io, :typeinfo => gettypeinfos(io, x)[1])
+        ctx = IOContext(io, Pair{Symbol,Any}(:typeinfo, gettypeinfos(io, x)[1]))
         left = alignment_from_show(ctx, x.first)
         left += 2 * !isdelimited(ctx, x.first) # for parens around p.first
         left += !(get(io, :compact, false)::Bool) # spaces are added around "=>"
@@ -3341,12 +3367,12 @@ _indsstring(i) = string(i)
 _indsstring(i::Union{IdentityUnitRange, Slice}) = string(i.indices)
 
 # anything array-like gets summarized e.g. 10-element Array{Int64,1}
-summary(io::IO, a::AbstractArray) = array_summary(io, a, axes(a))
-function array_summary(io::IO, a, inds::Tuple{Vararg{OneTo}})
+@nospecializeinfer summary(io::IO, @nospecialize(a::AbstractArray)) = array_summary(io, a, axes(a))
+@nospecializeinfer function array_summary(io::IO, @nospecialize(a), inds::Tuple{Vararg{OneTo}})
     print(io, dims2string(length.(inds)), " ")
     showarg(io, a, true)
 end
-function array_summary(io::IO, a, inds)
+@nospecializeinfer function array_summary(io::IO, @nospecialize(a), inds)
     print(io, dims2string(length.(inds)), " ")
     showarg(io, a, true)
     print(io, " with indices ", inds2string(inds))
@@ -3409,7 +3435,7 @@ type, indicating that any recursed calls are not at the top level.
 Printing the parent as `::Array{Float64,3}` is the fallback (non-toplevel)
 behavior, because no specialized method for `Array` has been defined.
 """
-function showarg(io::IO, @nospecialize(x), toplevel)
+@nospecializeinfer function showarg(io::IO, @nospecialize(x), toplevel)
     toplevel || print(io, "::")
     print(io, typeof(x))
 end
@@ -3424,7 +3450,7 @@ function showarg(io::IO, a::Array{Union{}}, toplevel)
 end
 
 # Container specializations
-function showarg(io::IO, v::SubArray, toplevel)
+@nospecializeinfer function showarg(io::IO, @nospecialize(v::SubArray), toplevel)
     print(io, "view(")
     showarg(io, parent(v), false)
     showindices(io, v.indices...)
@@ -3438,7 +3464,7 @@ showindices(io, ind1, inds...) =
     (print(io, ", ", ind1); showindices(io, inds...))
 showindices(io) = nothing
 
-function showarg(io::IO, r::ReshapedArray, toplevel)
+@nospecializeinfer function showarg(io::IO, @nospecialize(r::ReshapedArray), toplevel)
     print(io, "reshape(")
     showarg(io, parent(r), false)
     if !isempty(r.dims)

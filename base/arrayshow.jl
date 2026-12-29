@@ -57,7 +57,7 @@ Parameter `sep::Integer` is number of spaces to put between elements.
 Alignment is reported as a vector of (left,right) tuples, one for each
 column going across the screen.
 """
-function alignment(io::IO, @nospecialize(X::AbstractVecOrMat),
+@nospecializeinfer function alignment(io::IO, @nospecialize(X::AbstractVecOrMat),
         rows::AbstractVector{T}, cols::AbstractVector{V},
         cols_if_complete::Integer, cols_otherwise::Integer, sep::Integer,
         #= `size(X) may not infer, set this in caller =# ncols::Integer=size(X, 2)) where {T,V}
@@ -96,7 +96,7 @@ The corresponding alignment A is used, and the separation between elements
 is specified as string sep.
 `print_matrix_row` will also respect compact output for elements.
 """
-function print_matrix_row(io::IO,
+@nospecializeinfer function print_matrix_row(io::IO,
         @nospecialize(X::AbstractVecOrMat), A::Vector,
         i::Integer, cols::AbstractVector, sep::AbstractString,
         #= `axes(X)` may not infer, set this in caller =# idxlast::Integer=last(axes(X, 2)))
@@ -107,11 +107,15 @@ function print_matrix_row(io::IO,
             a = alignment(io, x)::Tuple{Int,Int}
 
             # First try 3-arg show
-            sx = sprint(show, MIME"text/plain"(), x, context=io, sizehint=0)
+            s = IOBuffer(sizehint=0)
+            ctx = IOContext(s, io)
+            show(ctx, MIME"text/plain"(), x)
+            sx = takestring!(s)
 
             # If the output contains line breaks, try 2-arg show instead.
             if occursin('\n', sx)
-                sx = sprint(show, x, context=io, sizehint=0)
+                show(ctx, x)
+                sx = takestring!(s)
             end
         else
             a = undef_ref_alignment
@@ -162,7 +166,7 @@ string post (printed at the end of the last row of the matrix).
 Also options to use different ellipsis characters hdots, vdots, ddots.
 These are repeated every hmod or vmod elements.
 """
-function print_matrix(io::IO, X::AbstractVecOrMat,
+@nospecializeinfer function print_matrix(io::IO, @nospecialize(X::AbstractVecOrMat),
                       pre::AbstractString = " ",  # pre-matrix string
                       sep::AbstractString = "  ", # separator between elements
                       post::AbstractString = "",  # post-matrix string
@@ -173,7 +177,7 @@ function print_matrix(io::IO, X::AbstractVecOrMat,
     _print_matrix(io, inferencebarrier(X), pre, sep, post, hdots, vdots, ddots, hmod, vmod, unitrange(axes(X,1)), unitrange(axes(X,2)))
 end
 
-function _print_matrix(io, @nospecialize(X::AbstractVecOrMat), pre, sep, post, hdots, vdots, ddots, hmod, vmod, rowsA, colsA)
+@nospecializeinfer function _print_matrix(io, @nospecialize(X::AbstractVecOrMat), pre, sep, post, hdots, vdots, ddots, hmod, vmod, rowsA, colsA)
     hmod, vmod = Int(hmod)::Int, Int(vmod)::Int
     ncols, idxlast = length(colsA), last(colsA)
     if !(get(io, :limit, false)::Bool)
@@ -276,10 +280,10 @@ end
 
 # typeinfo agnostic
 # n-dimensional arrays
-show_nd(io::IO, a::AbstractArray, print_matrix::Function, show_full::Bool) =
+@nospecializeinfer show_nd(io::IO, @nospecialize(a::AbstractArray), @nospecialize(print_matrix::Function), show_full::Bool) =
     _show_nd(io, inferencebarrier(a), print_matrix, show_full, map(unitrange, axes(a)))
 
-function _show_nd(io::IO, @nospecialize(a::AbstractArray), print_matrix::Function, show_full::Bool, axs::Tuple{Vararg{AbstractUnitRange}})
+@nospecializeinfer function _show_nd(io::IO, @nospecialize(a::AbstractArray), @nospecialize(print_matrix::Function), show_full::Bool, axs::Tuple{Vararg{AbstractUnitRange}})
     limit = get(io, :limit, false)::Bool
     if isempty(a)
         return
@@ -350,7 +354,7 @@ function _show_nd(io::IO, @nospecialize(a::AbstractArray), print_matrix::Functio
     end
 end
 
-function _show_nd_label(io::IO, a::AbstractArray, idxs)
+@nospecializeinfer function _show_nd_label(io::IO, @nospecialize(a::AbstractArray), idxs)
     print(io, "[:, :, ")
     for i = 1:length(idxs)-1
         print(io, idxs[i], ", ")
@@ -363,14 +367,14 @@ end
 # Note that this is for showing the content inside the array, and for `MIME"text/plain".
 # There are `show(::IO, ::A) where A<:AbstractArray` methods that don't use this
 # e.g. show_vector, show_zero_dim
-print_array(io::IO, X::AbstractArray{<:Any, 0}) =
+@nospecializeinfer print_array(io::IO, @nospecialize(X::AbstractArray{<:Any, 0})) =
     isassigned(X) ? show(io, X[]) : print(io, undef_ref_str)
-print_array(io::IO, X::AbstractVecOrMat) = print_matrix(io, X)
-print_array(io::IO, X::AbstractArray) = show_nd(io, X, print_matrix, true)
+@nospecializeinfer print_array(io::IO, @nospecialize(X::AbstractVecOrMat)) = print_matrix(io, X)
+@nospecializeinfer print_array(io::IO, @nospecialize(X::AbstractArray)) = show_nd(io, X, print_matrix, true)
 
 # typeinfo aware
 # implements: show(io::IO, ::MIME"text/plain", X::AbstractArray)
-function show(io::IO, ::MIME"text/plain", X::AbstractArray)
+@nospecializeinfer function show(io::IO, ::MIME"text/plain", @nospecialize(X::AbstractArray))
     if isempty(X) && (get(io, :compact, false)::Bool || X isa AbstractVector)
         return show(io, X)
     end
@@ -408,19 +412,23 @@ function show(io::IO, ::MIME"text/plain", X::AbstractArray)
     # we assume this function is always called from top-level, i.e. that it's not nested
     # within another "show" method; hence we always print the summary, without
     # checking for current :typeinfo (this could be changed in the future)
-    io = IOContext(io, :typeinfo => eltype(X))
+    io = IOContext(io, Pair{Symbol,Any}(:typeinfo, eltype(X)))
 
     # 4) show actual content
-    recur_io = IOContext(io, :SHOWN_SET => X)
+    recur_io = IOContext(io, Pair{Symbol,Any}(:SHOWN_SET, X))
     print_array(recur_io, X)
 end
 
-function _show_oneline_truncated(io::IO, X::AbstractArray)
+@nospecializeinfer function _show_oneline_truncated(io::IO, @nospecialize(X::AbstractArray))
     cols = displaysize(io)[2]
-    used = textwidth(sprint(summary, X; context=io)) + 2
+    s = IOBuffer(sizehint=0)
+    summary(IOContext(s, io), X)
+    used = textwidth(takestring!(s)) + 2
     width = max(cols - used, 8)
-    ctx = IOContext(io, :typeinfo => typeof(X), :compact => true)
-    str = sprint(show, X; context=ctx, sizehint=min(4width, 4096))
+    s2 = IOBuffer(sizehint=min(4width, 4096))
+    ctx = IOContext(IOContext(s2, io), Pair{Symbol,Any}(:typeinfo, typeof(X)), :compact => true)
+    show(ctx, X)
+    str = takestring!(s2)
     print(io, _truncate_at_width_or_chars(get(io, :color, false)::Bool, str, width))
 end
 
@@ -435,10 +443,10 @@ end
 `_show_nonempty(io, X::AbstractMatrix, prefix)` prints matrix X with opening and closing square brackets,
 preceded by `prefix`, supposed to encode the type of the elements.
 """
-_show_nonempty(io::IO, X::AbstractMatrix, prefix::String) =
+@nospecializeinfer _show_nonempty(io::IO, @nospecialize(X::AbstractMatrix), prefix::String) =
     _show_nonempty(io, inferencebarrier(X), prefix, false, axes(X))
 
-function _show_nonempty(io::IO, @nospecialize(X::AbstractMatrix), prefix::String, drop_brackets::Bool, axs::Tuple{AbstractUnitRange,AbstractUnitRange})
+@nospecializeinfer function _show_nonempty(io::IO, @nospecialize(X::AbstractMatrix), prefix::String, drop_brackets::Bool, axs::Tuple{AbstractUnitRange,AbstractUnitRange})
     @assert !isempty(X) "X should be non-empty"
     limit = get(io, :limit, false)::Bool
     indr, indc = axs
@@ -487,48 +495,48 @@ function _show_nonempty(io::IO, @nospecialize(X::AbstractMatrix), prefix::String
 end
 
 
-function _show_nonempty(io::IO, X::AbstractArray, prefix::String)
+@nospecializeinfer function _show_nonempty(io::IO, @nospecialize(X::AbstractArray), prefix::String)
     print(io, prefix)
-    show_nd(io, X, (io, slice) -> _show_nonempty(io, inferencebarrier(slice), prefix, true, axes(slice)), false)
+    show_nd(io, X, (io, @nospecialize(slice)) -> (@nospecializeinfer; _show_nonempty(io, inferencebarrier(slice), prefix, true, axes(slice))), false)
 end
 
 # a specific call path is used to show vectors (show_vector)
-_show_nonempty(::IO, ::AbstractVector, ::String) =
+@nospecializeinfer _show_nonempty(::IO, @nospecialize(::AbstractVector), ::String) =
     error("_show_nonempty(::IO, ::AbstractVector, ::String) is not implemented")
 
-_show_nonempty(io::IO, X::AbstractArray{T,0} where T, prefix::String) = print_array(io, X)
+@nospecializeinfer _show_nonempty(io::IO, @nospecialize(X::AbstractArray{T,0} where T), prefix::String) = print_array(io, X)
 
 # NOTE: it's not clear how this method could use the :typeinfo attribute
-function _show_empty(io::IO, X::Array)
+@nospecializeinfer function _show_empty(io::IO, @nospecialize(X::Array))
     show(io, typeof(X))
     print(io, "(undef, ", join(size(X),", "), ')')
 end
-_show_empty(io, X::AbstractArray) = summary(io, X)
+@nospecializeinfer _show_empty(io, @nospecialize(X::AbstractArray)) = summary(io, X)
 
 # typeinfo aware (necessarily)
-function show(io::IO, X::AbstractArray)
+@nospecializeinfer function show(io::IO, @nospecialize(X::AbstractArray))
+    X isa AbstractVector && return show_vector(io, X)
     ndims(X) == 0 && return show_zero_dim(io, X)
-    ndims(X) == 1 && return show_vector(io, X)
     prefix, implicit = typeinfo_prefix(io, X)
     if !implicit
-        io = IOContext(io, :typeinfo => eltype(X))
+        io = IOContext(io, Pair{Symbol,Any}(:typeinfo, eltype(X)))
     end
     if isempty(X)
         return _show_empty(io, X)
     end
     show_circular(io, X) && return
-    recur_io = IOContext(io, :SHOWN_SET => X)
+    recur_io = IOContext(io, Pair{Symbol,Any}(:SHOWN_SET, X))
     _show_nonempty(recur_io, X, prefix)
 end
 
 ### 0-dimensional arrays (#31481)
 show_zero_dim(io::IO, X::BitArray{0}) = print(io, "BitArray(", Int(X[]), ")")
-function show_zero_dim(io::IO, X::AbstractArray{T, 0}) where T
+@nospecializeinfer function show_zero_dim(io::IO, @nospecialize(X::AbstractArray{<:Any, 0}))
     if isassigned(X)
         print(io, "fill(")
         show(io, X[])
     else
-        print(io, "Array{", T, ", 0}(")
+        print(io, "Array{", eltype(X), ", 0}(")
         show(io, undef)
     end
     print(io, ")")
@@ -539,12 +547,12 @@ end
 # typeinfo aware
 # NOTE: v is not constrained to be a vector, as this function can work with iterables
 # in general (it's used e.g. by show(::IO, ::Set))
-function show_vector(io::IO, v, opn='[', cls=']')
+@nospecializeinfer function show_vector(io::IO, @nospecialize(v), opn='[', cls=']')
     prefix, implicit = typeinfo_prefix(io, v)
-    print(io, prefix)
+    isempty(prefix) || print(io, prefix)
     # directly or indirectly, the context now knows about eltype(v)
     if !implicit
-        io = IOContext(io, :typeinfo => eltype(v))
+        io = IOContext(io, Pair{Symbol,Any}(:typeinfo, eltype(v)))
     end
     limited = get(io, :limit, false)::Bool
 
@@ -594,7 +602,7 @@ function typeinfo_implicit(@nospecialize(T))
 end
 
 # X not constrained, can be any iterable (cf. show_vector)
-function typeinfo_prefix(io::IO, X)
+@nospecializeinfer function typeinfo_prefix(io::IO, @nospecialize(X))::Tuple{String, Bool}
     typeinfo = get(io, :typeinfo, Any)::Type
 
     if !(X isa typeinfo)
@@ -607,11 +615,17 @@ function typeinfo_prefix(io::IO, X)
 
     if X isa AbstractDict
         if eltype_X == eltype_ctx
-            sprint(show_type_name, typeof(X).name; context=io), false
+            s = IOBuffer(sizehint=0)
+            show_type_name(IOContext(s, io), typeof(X).name)
+            takestring!(s), false
         elseif !isempty(X) && _typeinfo_implicit(keytype(X)) && _typeinfo_implicit(valtype(X))
-            sprint(show_type_name, typeof(X).name; context=io), true
+            s = IOBuffer(sizehint=0)
+            show_type_name(IOContext(s, io), typeof(X).name)
+            takestring!(s), true
         else
-            sprint(print, typeof(X); context=io), false
+            s = IOBuffer(sizehint=0)
+            print(IOContext(s, io), typeof(X))
+            takestring!(s), false
         end
     else
         # Types hard-coded here are those which are created by default for a given syntax
@@ -620,9 +634,13 @@ function typeinfo_prefix(io::IO, X)
         elseif !isempty(X) && _typeinfo_implicit(eltype_X)
             "", true
         elseif print_without_params(eltype_X)
-            sprint(show_type_name, unwrap_unionall(eltype_X).name; context=io), false # Print "Array" rather than "Array{T,N}"
+            s = IOBuffer(sizehint=0)
+            show_type_name(IOContext(s, io), unwrap_unionall(eltype_X).name) # Print "Array" rather than "Array{T,N}"
+            takestring!(s), false
         else
-            sprint(print, eltype_X; context=io), false
+            s = IOBuffer(sizehint=0)
+            print(IOContext(s, io), eltype_X)
+            takestring!(s), false
         end
     end
 end

@@ -3661,3 +3661,52 @@ end
     @test repr(Core.EvalInto(Base.Iterators)) == "Core.EvalInto(Base.Iterators)"
     @test repr(Base.IncludeInto(Base.Iterators)) == "Base.IncludeInto(Base.Iterators)"
 end
+
+if Base.JLOptions().compile_enabled in (1, 2)
+    @testset "arrayshow avoids unnecessary specialization" begin
+        struct ArrayShowNoSpec1; a::Int; b::Float64; end
+        struct ArrayShowNoSpec2; a::Int; b::Float64; end
+
+        count_compiled_specs(m::Method) = count(mi -> isdefined(mi, :cache), Base.specializations(m))
+
+        # Warm up with ArrayShowNoSpec1
+        v1 = [ArrayShowNoSpec1(1, 1.0), ArrayShowNoSpec1(2, 2.0)]
+        m1 = [ArrayShowNoSpec1(1, 1.0) ArrayShowNoSpec1(2, 2.0)]
+        a1 = reshape([ArrayShowNoSpec1(i, float(i)) for i in 1:8], 2, 2, 2)
+        for x in (v1, m1, a1)
+            sprint(show, x)
+            sprint(show, MIME"text/plain"(), x)
+        end
+
+        tracked = [
+            which(show, (IO, AbstractArray)),
+            which(show, (IO, MIME"text/plain", AbstractArray)),
+            which(Base.show_vector, (IO, Any)),
+            which(Base.typeinfo_prefix, (IO, Any)),
+            which(Base.print_matrix, (IO, AbstractVecOrMat)),
+            which(Base.print_array, (IO, AbstractVecOrMat)),
+            which(Base.print_array, (IO, AbstractArray)),
+            which(Base.show_nd, (IO, AbstractArray, Function, Bool)),
+            which(Base.show_delim_array, (IO, AbstractArray, Any, Any, Any, Any)),
+            which(Base.summary, (IO, AbstractArray)),
+            which(Base.alignment, (IO, Any)),
+            which(Base.replace_in_print_matrix, (AbstractVector, Int, Int, String)),
+            which(Base.replace_in_print_matrix, (AbstractMatrix, Int, Int, String)),
+        ]
+        before = map(count_compiled_specs, tracked)
+
+        # Print fresh type ArrayShowNoSpec2: none of the tracked methods should compile new specializations
+        v2 = [ArrayShowNoSpec2(1, 1.0), ArrayShowNoSpec2(2, 2.0)]
+        m2 = [ArrayShowNoSpec2(1, 1.0) ArrayShowNoSpec2(2, 2.0)]
+        a2 = reshape([ArrayShowNoSpec2(i, float(i)) for i in 1:8], 2, 2, 2)
+        for x in (v2, m2, a2)
+            sprint(show, x)
+            sprint(show, MIME"text/plain"(), x)
+        end
+
+        after = map(count_compiled_specs, tracked)
+        for (m, b, a) in zip(tracked, before, after)
+            @test (m, a) == (m, b)
+        end
+    end
+end
