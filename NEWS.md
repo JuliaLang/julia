@@ -43,6 +43,9 @@ Compiler/Runtime improvements
 * Julia now starts much faster when loading a system image, even when it is very large, and many
   pages of the image can be shared between processes, reducing memory consumption on machines
   running many instances of Julia ([#64840]).
+* Optimization remarks of LLVM, enabled using the `-pass-remarks` options in `JULIA_LLVM_ARGS`,
+  are now printed with the inlining stack of the code that they are about, instead of only the
+  innermost source location, which is usually in Base ([#65887]).
 
 Command-line option changes
 ---------------------------
