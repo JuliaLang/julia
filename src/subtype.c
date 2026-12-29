@@ -223,7 +223,9 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
     int vararg_elements;
     // Should `x <: Union{A,B}` try both `A` and `B` and merge the bounds that they give? 2: compare a variable with the next union as a whole
     int8_t all_members;
-    int8_t other_choices;     // did a check with `<:` only try a part of the choices for unions?
+    // Can a check with `<:` have missed something? It only tried a part of the choices for unions, or it has rejected a bound with an inner
+    // variable, although a single value could be right for all values of that.
+    int8_t other_choices;
     int8_t merge_choices;     // should the checks in this intersection merge the bounds for all choices? See `intersect_outermost`
 } jl_stenv_t;
 
@@ -1976,6 +1978,24 @@ static jl_value_t *substitute_bound(jl_value_t *t, jl_tvar_t *var, jl_value_t **
     return res;
 }
 
+// Remove the members of the union `t` that have `var`. The other ones stay as they are, in the same order. Return NULL if there are none.
+static jl_value_t *without_members(jl_value_t *t, jl_tvar_t *var) JL_CANSAFEPOINT
+{
+    if (!jl_is_uniontype(t))
+        return jl_has_typevar(t, var) ? NULL : t;
+    jl_value_t *a = without_members(((jl_uniontype_t*)t)->a, var), *b = NULL;
+    JL_GC_PUSH2(&a, &b);
+    b = without_members(((jl_uniontype_t*)t)->b, var);
+    if (a == NULL)
+        t = b;
+    else if (b == NULL)
+        t = a;
+    else if (a != ((jl_uniontype_t*)t)->a || b != ((jl_uniontype_t*)t)->b)
+        t = jl_new_struct(jl_uniontype_type, a, b);
+    JL_GC_POP();
+    return t;
+}
+
 static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8_t R, jl_param_pos_t param) JL_CANSAFEPOINT
 {
     u = unalias_unionall(u, e);
@@ -2095,8 +2115,21 @@ static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8
                 // take the full range. However, the `∃` qualifier needs a single value, so unless `T` is similarly
                 // constrained, this is unsatisfiable.
                 if (vb.lb != vb.ub) {
-                    JL_GC_POP();
-                    return 0;
+                    // But a single value can be right for all `T`, like `Ref{T} where T` for `S>:Ref{T}`. An intersection must not
+                    // miss that, so leave out this bound when it's repeated with wider bounds.
+                    if (!e->all_members) {
+                        e->other_choices |= e->intersection;
+                        JL_GC_POP();
+                        return 0;
+                    }
+                    if (lb_has_var) {
+                        btemp->lb = without_members(btemp->lb, old_tvar);
+                        if (btemp->lb == NULL)
+                            btemp->lb = jl_bottom_type;
+                    }
+                    if (ub_has_var)
+                        btemp->ub = (jl_value_t*)jl_any_type;
+                    continue;
                 }
             }
             btemp->tainted_inner = 1;
@@ -4265,7 +4298,21 @@ static int subtype_in_env_(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, int all_
 
 static int subtype_in_env(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAFEPOINT
 {
-    return subtype_in_env_(x, y, e, 0, NULL);
+    int8_t other_choices = 0;
+    jl_savedenv_t se;
+    if (e->merge_choices)
+        save_env(e, &se, 1);
+    int sub = subtype_in_env_(x, y, e, 0, &other_choices);
+    if (!e->merge_choices) {
+        e->other_choices |= !sub && other_choices;
+        return sub;
+    }
+    if (!sub && other_choices) {
+        restore_env(e, &se, 1);
+        sub = subtype_in_env_(x, y, e, 1, NULL);
+    }
+    free_env(&se);
+    return sub;
 }
 
 // Like `subtype_in_env`, for a check in an intersection that keeps the bounds. A later part of the intersection can need another choice for

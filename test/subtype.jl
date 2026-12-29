@@ -3983,3 +3983,17 @@ let R = Base.RefValue, IC = Union{Int,Char}, X = Tuple{Ref{<:Union{P,Q}},Ref{P},
         @test Tuple{Vector{Union{Nothing,Int}},Ref{Vector{Vector{Vector{Int}}}}} <: typeintersect(A, B)
     end
 end
+
+# A bound with an inner variable can hold for all of its values: `T>:Ref` is above each `Ref{X}`
+let R = Base.RefValue, V = Vector
+    for (S, A, B) in Any[
+            (Tuple{V{Union{Missing,Ref}},V{Union{Missing,Ref}}}, Tuple{V{Union{Missing,T}},V{Union{Missing,Ref}}} where T, Tuple{V{T},V{T}} where T),
+            (Tuple{V{Union{Missing,Int}},R{Pair{X,V{Union{Missing,Int,X}}} where X}}, Tuple{V,Ref{Pair{X,V{Union{Missing,Int,X}}} where X}},
+             Tuple{V{W},Ref{T}} where {W,T<:(Pair{Z,V{Union{Z,W}}} where Z)}),
+            (Tuple{V,R{V{<:V}}}, Tuple{T,Ref{V{<:V{<:T}}}} where T, Tuple{T,Ref{V{<:T}}} where T),
+            (Tuple{V{V{<:V}},V{V}}, Tuple{V{V{<:V}},V}, Tuple{V{V{<:T}},V{T}} where T),
+            (V{Union{Missing,Ref}}, Union{Int,V{S}} where S>:Ref, Union{Int,V{Union{Missing,T}}} where T)]
+        @test S <: typeintersect(A, B)
+        @test S <: typeintersect(B, A)
+    end
+end
