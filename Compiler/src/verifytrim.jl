@@ -1,7 +1,8 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
 import ..Compiler: NativeInterpreter, argtypes_to_type, compileable_specialization_for_call,
-    threads_deferred_call_type, is_threads_call_def, foreign_library_type, _libdl_dlopen, _compileable_methods, method_table
+    threads_deferred_call_type, is_threads_call_def, foreign_library_type, _libdl_dlopen, _compileable_methods, method_table,
+    partition_owner, partition_rt, globalref_leaf_partition
 
 using ..Compiler:
      # operators
@@ -84,6 +85,45 @@ function print_value(io::IO, @nospecialize(x), stable::Bool)
     stable ? printstyled(io, x; color=:light_black) : print(io, x)
 end
 
+# The optimizer rewrites global accesses to `Core.*_partition` builtins. Convert these back to
+# the public form of the same access, so that they can be printed in terms of the source.
+function unwrap_global_access(@nospecialize(stmt))
+    if isexpr(stmt, :call)
+        base = 1
+    elseif isexpr(stmt, :invoke_modify)
+        base = 2 # skip the CodeInstance
+    else
+        return stmt
+    end
+    length(stmt.args) > base || return stmt
+    callee, target = stmt.args[base], stmt.args[base + 1]
+    (callee isa GlobalRef && callee.mod === Core && target isa QuoteNode) || return stmt
+    target = target.value
+    if callee.name === :getglobal_partition
+        target isa GlobalRef || return stmt
+        order = stmt.args[end]
+        # an ordinary read `M.x`
+        order isa QuoteNode && order.value in (:unordered, :monotonic) && return target
+        return Expr(:call, GlobalRef(Core, :getglobal), target.mod, QuoteNode(target.name), order)
+    end
+    target isa Core.BindingPartition || return stmt
+    g = partition_owner(target).globalref
+    if callee.name === :isdefinedglobal_partition
+        return Expr(:call, GlobalRef(Core, :isdefinedglobal), g.mod, QuoteNode(g.name))
+    end
+    name = callee.name === :setglobal_partition ? :setglobal! :
+           callee.name === :swapglobal_partition ? :swapglobal! :
+           callee.name === :modifyglobal_partition ? :modifyglobal! :
+           callee.name === :replaceglobal_partition ? :replaceglobal! :
+           callee.name === :setglobalonce_partition ? :setglobalonce! :
+           return stmt
+    ex = Expr(:call, GlobalRef(Core, name), g.mod, QuoteNode(g.name))
+    for i in (base + 2):length(stmt.args)
+        push!(ex.args, stmt.args[i])
+    end
+    return ex
+end
+
 # Unwrap SSAValue and PiNode to get the underlying statement
 function unwrap_stmt(codeinfo::CodeInfo, @nospecialize(stmt))
     while true
@@ -93,7 +133,7 @@ function unwrap_stmt(codeinfo::CodeInfo, @nospecialize(stmt))
         elseif stmt isa PiNode
             stmt = stmt.val
         else
-            return stmt
+            return unwrap_global_access(stmt)
         end
     end
 end
@@ -121,11 +161,26 @@ function has_unstable_arg(codeinfo::CodeInfo, sptypes::Vector{VarState}, args, s
     return false
 end
 
+# Print named functions, types and modules as themselves (`+`), and any other global as the
+# binding that is accessed (`Main.x`)
+function print_global(io::IO, partition::Core.BindingPartition, stable::Bool)
+    typ = partition_rt(partition)
+    if typ isa Core.Const
+        val = typ.val
+        if val isa Type || val isa Module ||
+                (val isa Function && !Base.startswith(Base.string(Base.nameof(val)), '#'))
+            return print_value(io, Base.repr(val), stable)
+        end
+    end
+    return print_value(io, partition_owner(partition).globalref, stable)
+end
+
 function print_value(io::IO, codeinfo::CodeInfo, @nospecialize(stmt), stable::Bool)
     stmt = unwrap_stmt(codeinfo, stmt)
     if stmt isa GlobalRef
-        # TODO: This is not correct.
-        print_value(io, stmt.name, stable)
+        print_global(io, globalref_leaf_partition(stmt, codeinfo), stable)
+    elseif stmt isa Core.BindingPartition
+        print_global(io, stmt, stable)
     elseif stmt isa Core.Argument
         print_value(io, argument_name(codeinfo, stmt), stable)
     elseif stmt isa QuoteNode && stmt.value isa Symbol
@@ -151,7 +206,7 @@ function print_typed(io::IO, codeinfo::CodeInfo, sptypes::Vector{VarState}, @nos
 end
 
 function should_elide_type(@nospecialize(stmt), @nospecialize(typ))
-    stmt isa GlobalRef && isdispatchelem(typ) && return true
+    (stmt isa GlobalRef || stmt isa Core.BindingPartition) && isdispatchelem(typ) && return true
     stmt isa Callable && return true
     return false
 end
@@ -398,7 +453,7 @@ function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance,
                 elseif Core.modifyglobal! isa ftyp
                     error = "trim verification not yet implemented for builtin `Core.modifyglobal!`"
                 elseif Core.modifyglobal_partition isa ftyp
-                    error = "trim verification not yet implemented for builtin `Core.modifyglobal_partition`"
+                    error = "trim verification not yet implemented for builtin `Core.modifyglobal!`"
                 elseif Core.memoryrefmodify! isa ftyp
                     error = "trim verification not yet implemented for builtin `Core.memoryrefmodify!`"
                 else @assert false "unexpected builtin" end

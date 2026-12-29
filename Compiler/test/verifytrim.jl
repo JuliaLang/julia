@@ -73,6 +73,72 @@ let infos = typeinf_ext_toplevel(Any[Core.svec(Nothing, Tuple{typeof(finalizer),
     @test occursin(r"\[1\] finalizer\(f::Any, o::Any\)"s, repr)
 end
 
+# global accesses are printed as they appear in the source, not as the `Core.BindingPartition`s
+# and `Core.*_partition` builtins that the optimizer replaces them with
+module TrimGlobals
+module Other
+    global counter::Any = 1
+end
+using .Other: counter
+global x::Any = 1
+global n::Int = 1
+const ref = Ref{Any}(1)
+read_local() = x + 1
+read_qualified() = Other.counter + 1
+read_imported() = counter + 1
+read_undefined() = undefined_global + 1
+read_const() = ref[] + 1
+call_global() = x(1)
+modify() = modifyglobal!(TrimGlobals, :x, +, 1, :monotonic)
+read_acquire() = getglobal(TrimGlobals, :x, :acquire)
+isdef() = isdefinedglobal(Other, :counter)
+set(@nospecialize v) = setglobal!(TrimGlobals, :x, v, :monotonic)
+swap(@nospecialize v) = swapglobal!(TrimGlobals, :x, v)
+replace(@nospecialize v) = replaceglobal!(TrimGlobals, :x, 1, v)
+setonce(@nospecialize v) = setglobalonce!(TrimGlobals, :x, v)
+@noinline combine(a, b) = a + b
+modify_invoke() = modifyglobal!(TrimGlobals, :n, combine, 1) # an `:invoke_modify`
+end
+
+function trim_infos(f)
+    sig = Tuple{typeof(f), fieldtypes(only(methods(f)).sig)[2:end]...}
+    return typeinf_ext_toplevel(Any[Core.svec(Any, sig)], [Base.get_world_counter()], true, false)[1]
+end
+
+let M = string(TrimGlobals)
+    for (f, expected) in (
+            (TrimGlobals.read_local, "unresolved call from statement +(\n  $M.x::Any,\n  1::$Int\n)::Any\n"),
+            (TrimGlobals.read_qualified, "+(\n  $M.Other.counter::Any,"),
+            (TrimGlobals.read_imported, ".counter::Any,"),
+            (TrimGlobals.read_undefined, "+(\n  $M.undefined_global::Any,"),
+            (TrimGlobals.read_const, "getfield($M.ref::Base.RefValue{Any}, :x::Symbol)::Any"),
+            (TrimGlobals.call_global, "($M.x::Any)(1::$Int)::Any"),
+            (TrimGlobals.modify, "`Core.modifyglobal!` from statement modifyglobal!($M::Module, :x::Symbol, +::typeof(+), 1::$Int, :monotonic::Symbol)"))
+        errors, parents = get_verify_typeinf_trim(trim_infos(f))
+        reprs = String[sprint(verify_print_error, desc, parents, warn) for (warn, desc) in errors if desc isa CallMissing]
+        @test any(contains(expected), reprs)
+        @test !any(contains(r"BindingPartition|_partition|QuoteNode"), reprs)
+    end
+
+    # accesses that do not cause an error themselves, but may be printed as an argument
+    for (f, expected) in (
+            (TrimGlobals.read_acquire, "getglobal($M::Module, :x::Symbol, :acquire::Symbol)::Any"),
+            (TrimGlobals.isdef, "isdefinedglobal($M.Other::Module, :counter::Symbol)::Bool"),
+            (TrimGlobals.set, "setglobal!("),
+            (TrimGlobals.swap, "swapglobal!("),
+            (TrimGlobals.replace, "replaceglobal!("),
+            (TrimGlobals.setonce, "setglobalonce!("),
+            (TrimGlobals.modify_invoke, "modifyglobal!($M::Module, :n::Symbol, $M.combine::"))
+        ci, src = only((infos[i], infos[i+1]) for infos in (trim_infos(f),) for i in eachindex(infos)
+                       if infos[i] isa Core.CodeInstance && Compiler.get_ci_mi(infos[i]).def.name === nameof(f))
+        sptypes = Compiler.sptypes_from_meth_instance(Compiler.get_ci_mi(ci))
+        reprs = String[sprint(TrimVerifier.verify_print_stmt, src, sptypes, i) for i in eachindex(src.code)
+                       if Meta.isexpr(src.code[i], (:call, :invoke_modify))]
+        @test any(contains(expected), reprs)
+        @test !any(contains(r"BindingPartition|_partition|QuoteNode"), reprs)
+    end
+end
+
 # test that basic `cfunction` generation is allowed, when the dispatch target can be resolved
 make_cfunction() = @cfunction(+, Float64, (Int64,Int64))
 let infos = typeinf_ext_toplevel(Any[Core.svec(Ptr{Cvoid}, Tuple{typeof(make_cfunction)})], [Base.get_world_counter()], true, false)[1]
