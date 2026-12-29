@@ -414,9 +414,9 @@ mutable struct InferenceState{I<:AbstractInterpreter}
         unreachable = BitSet()
         pclimitations = IdSet{InferenceState}()
         limitations = IdSet{InferenceState}()
-        cycle_backedges = Tuple{InferenceState{I},Int}[]
+        cycle_backedges = Vector{Tuple{InferenceState{I},Int}}(undef, 0)
         limited_results = nothing
-        callstack = Union{InferenceState{I},IRInterpretationState{I}}[]
+        callstack = Vector{Union{InferenceState{I},IRInterpretationState{I}}}(undef, 0)
         tasks = WorkThunk[]
 
         valid_worlds = WorldRange(1, get_world_counter())
@@ -513,7 +513,7 @@ mutable struct IRInterpretationState{I<:AbstractInterpreter}
         end
         tasks = WorkThunk[]
         edges = Any[]
-        callstack = Union{InferenceState{I},IRInterpretationState{I}}[]
+        callstack = Vector{Union{InferenceState{I},IRInterpretationState{I}}}(undef, 0)
         return new{I}(spec_info, ir, mi, valid_worlds,
                 curridx, 0.0, 0, argtypes_refined, ir.sptypes, tpdum,
                 ssa_refined, lazyreachability, tasks, edges, callstack, 0, 0, interp)
