@@ -46,6 +46,10 @@ end
 
 const undef_ref_alignment = (3,3)
 
+# hide the type of `X`, to compile the printing code only once (JuliaC overrides this for `--trim`)
+_matrix_param(X::AbstractVecOrMat) = AbstractVecOrMat
+_matrix_ref(X) = RefValue{_matrix_param(X)}(X)
+
 """
 `alignment(io, X, rows, cols, cols_if_complete, cols_otherwise, sep)` returns the
 alignment for specified parts of array `X`, returning the (left,right) info.
@@ -436,10 +440,13 @@ end
 preceded by `prefix`, supposed to encode the type of the elements.
 """
 _show_nonempty(io::IO, X::AbstractMatrix, prefix::String) =
-    _show_nonempty(io, inferencebarrier(X), prefix, false, axes(X))
+    _show_nonempty(io, X, prefix, false, axes(X))
 
-function _show_nonempty(io::IO, @nospecialize(X::AbstractMatrix), prefix::String, drop_brackets::Bool, axs::Tuple{AbstractUnitRange,AbstractUnitRange})
-    @assert !isempty(X) "X should be non-empty"
+_show_nonempty(io::IO, X::AbstractMatrix, prefix::String, drop_brackets::Bool, axs::Tuple{AbstractUnitRange,AbstractUnitRange}) =
+    _show_matrix(io, _matrix_ref(X), prefix, drop_brackets, axs)
+
+@noinline function _show_matrix(io::IO, X::RefValue, prefix::String, drop_brackets::Bool, axs::Tuple{AbstractUnitRange,AbstractUnitRange})
+    @assert !isempty(X[]) "X should be non-empty"
     limit = get(io, :limit, false)::Bool
     indr, indc = axs
     nr, nc = length(indr), length(indc)
@@ -463,12 +470,7 @@ function _show_nonempty(io::IO, @nospecialize(X::AbstractMatrix), prefix::String
             for cr in (cr1, cr2)
                 for j in cr
                     j > first(cr) && print(io, " ")
-                    if !isassigned(X,i,j)
-                        print(io, undef_ref_str)
-                    else
-                        el = X[i,j]
-                        show(io, el)
-                    end
+                    _show_cell(io, X[], i, j)
                 end
                 if last(cr) == last(indc)
                     i < last(indr) && print(io, "; ")
@@ -486,6 +488,10 @@ function _show_nonempty(io::IO, @nospecialize(X::AbstractMatrix), prefix::String
     return nothing
 end
 
+@noinline function _show_cell(io::IO, X::AbstractVecOrMat, i, j)
+    isassigned(X, i, j) ? show(io, X[i, j]) : print(io, undef_ref_str)
+    return nothing
+end
 
 function _show_nonempty(io::IO, X::AbstractArray, prefix::String)
     print(io, prefix)
@@ -507,18 +513,15 @@ _show_empty(io, X::AbstractArray) = summary(io, X)
 
 # typeinfo aware (necessarily)
 function show(io::IO, X::AbstractArray)
+    X isa AbstractVector && return show_vector(io, X)
     ndims(X) == 0 && return show_zero_dim(io, X)
-    ndims(X) == 1 && return show_vector(io, X)
-    prefix, implicit = typeinfo_prefix(io, X)
-    if !implicit
-        io = IOContext(io, :typeinfo => eltype(X))
-    end
-    if isempty(X)
-        return _show_empty(io, X)
-    end
-    show_circular(io, X) && return
-    recur_io = IOContext(io, :SHOWN_SET => X)
-    _show_nonempty(recur_io, X, prefix)
+    prefix, io = _typeinfo_context(io, X, eltype(X), !isempty(X) && _typeinfo_implicit(eltype(X)))
+    # avoid compiling the uncommon cases until needed
+    isempty(X) && return invokelatest(_show_empty, io, X)
+    recur_io = _enter_shown(io, X)
+    recur_io === nothing && return
+    X isa AbstractMatrix && return _show_nonempty(recur_io, X, prefix)
+    return invokelatest(_show_nonempty, recur_io, X, prefix)
 end
 
 ### 0-dimensional arrays (#31481)
@@ -540,12 +543,8 @@ end
 # NOTE: v is not constrained to be a vector, as this function can work with iterables
 # in general (it's used e.g. by show(::IO, ::Set))
 function show_vector(io::IO, v, opn='[', cls=']')
-    prefix, implicit = typeinfo_prefix(io, v)
-    print(io, prefix)
-    # directly or indirectly, the context now knows about eltype(v)
-    if !implicit
-        io = IOContext(io, :typeinfo => eltype(v))
-    end
+    prefix, io = _typeinfo_context(io, v, eltype(v), !isempty(v) && _typeinfo_implicit(eltype(v)))
+    isempty(prefix) || @noinline print(io, prefix)
     limited = get(io, :limit, false)::Bool
 
     if limited && length(v) > 20
@@ -579,7 +578,7 @@ typeinfo_eltype(typeinfo::Type{<:AbstractSet{T}}) where {T} = eltype(typeinfo)
 #  (https://github.com/JuliaLang/julia/issues/56080)
 #
 # This makes the call less efficient, but avoids being invalidated by Dates.
-_typeinfo_implicit(@nospecialize(T)) = Base.invoke_in_world(Base.tls_world_age(), typeinfo_implicit, T)::Bool
+_typeinfo_implicit(@nospecialize(T)) = invokelatest(typeinfo_implicit, T)::Bool
 
 # types that can be parsed back accurately from their un-decorated representations
 function typeinfo_implicit(@nospecialize(T))
@@ -593,36 +592,54 @@ function typeinfo_implicit(@nospecialize(T))
          (T <: AbstractDict && _typeinfo_implicit(keytype(T)) && _typeinfo_implicit(valtype(T))))
 end
 
+typeinfo_has_eltype(@nospecialize(typeinfo::Type), @nospecialize(T::Type)) =
+    typeinfo !== Any && (typeinfo <: AbstractArray{T} || typeinfo <: AbstractSet{T})
+
 # X not constrained, can be any iterable (cf. show_vector)
 function typeinfo_prefix(io::IO, X)
-    typeinfo = get(io, :typeinfo, Any)::Type
+    eltype_X = eltype(X)
+    if !(X isa AbstractDict)
+        return _typeinfo_prefix(io, X, eltype_X, !isempty(X) && _typeinfo_implicit(eltype_X))
+    end
 
+    typeinfo = get(io, :typeinfo, Any)::Type
     if !(X isa typeinfo)
         typeinfo = Any
     end
 
     # what the context already knows about the eltype of X:
     eltype_ctx = typeinfo_eltype(typeinfo)
-    eltype_X = eltype(X)
 
-    if X isa AbstractDict
-        if eltype_X == eltype_ctx
-            sprint(show_type_name, typeof(X).name; context=io), false
-        elseif !isempty(X) && _typeinfo_implicit(keytype(X)) && _typeinfo_implicit(valtype(X))
-            sprint(show_type_name, typeof(X).name; context=io), true
-        else
-            sprint(print, typeof(X); context=io), false
-        end
+    if eltype_X == eltype_ctx
+        sprint(show_type_name, typeof(X).name; context=io), false
+    elseif !isempty(X) && _typeinfo_implicit(keytype(X)) && _typeinfo_implicit(valtype(X))
+        sprint(show_type_name, typeof(X).name; context=io), true
     else
-        # Types hard-coded here are those which are created by default for a given syntax
-        if eltype_X == eltype_ctx
-            "", false
-        elseif !isempty(X) && _typeinfo_implicit(eltype_X)
-            "", true
-        elseif print_without_params(eltype_X)
-            sprint(show_type_name, unwrap_unionall(eltype_X).name; context=io), false # Print "Array" rather than "Array{T,N}"
-        else
-            sprint(print, eltype_X; context=io), false
-        end
+        sprint(print, typeof(X); context=io), false
     end
+end
+
+# `typeinfo_prefix` for non-dictionaries, where `T` is the eltype of `X`
+@nospecializeinfer function _typeinfo_prefix(io::IO, @nospecialize(X), @nospecialize(T::Type), implicit::Bool)
+    # Types hard-coded here are those which are created by default for a given syntax
+    typeinfo = get(io, :typeinfo, Any)::Type
+    if X isa typeinfo && typeinfo_has_eltype(typeinfo, T)
+        return "", false
+    elseif implicit
+        return "", true
+    end
+    s = IOBuffer(sizehint=0)
+    ctx = IOContext(s, io)
+    if print_without_params(T)
+        show_type_name(ctx, (unwrap_unionall(T)::DataType).name) # Print "Array" rather than "Array{T,N}"
+    else
+        print(ctx, T)
+    end
+    return takestring!(s), false
+end
+
+@noinline @nospecializeinfer function _typeinfo_context(io::IO, @nospecialize(X), @nospecialize(T::Type), implicit::Bool)
+    prefix, implicit = _typeinfo_prefix(io, X, T, implicit)
+    # directly or indirectly, the context now knows about eltype(X)
+    return prefix, implicit ? IOContext(io) : IOContext(io, Pair{Symbol,Any}(:typeinfo, T))
 end
