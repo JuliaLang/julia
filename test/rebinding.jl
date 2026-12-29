@@ -1182,18 +1182,21 @@ let m = BackdatedNotFrozen
     @test rt === Int
 end
 
-# The inline store to a typed global never freezes the value slot's definedness at compile
-# time: `setglobalonce!` compiled while the global is assigned still attempts its store, and
-# the RMW kinds still null-check what they load.
+# Code never assumes that a global assigned at compile time stays assigned (see
+# `abstract_eval_partition_load`): a read still checks the value slot, `setglobalonce!`
+# still attempts its store, and the RMW kinds still null-check what they load.
 module StoreNoFrozenDefinedness
     using Test
     using InteractiveUtils
     global g::Int
     g = 1
+    fread() = g
     fonce() = setglobalonce!(@__MODULE__, :g, 2)
     fswap() = swapglobal!(@__MODULE__, :g, 2)
     @test fonce() === false
     @test fswap() === 1
+    @test occursin("jl_undefined_var_error", sprint(code_llvm, fread, ()))
+    @test Base.infer_exception_type(fread, ()) === UndefVarError
     @test occursin("cmpxchg", sprint(code_llvm, fonce, ()))
     @test occursin("jl_undefined_var_error", sprint(code_llvm, fswap, ()))
 end
