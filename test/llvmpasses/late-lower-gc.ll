@@ -10,6 +10,8 @@ declare void @boxed_simple({} addrspace(10)*, {} addrspace(10)*)
 declare {} addrspace(10)* @jl_box_int64(i64)
 declare {}*** @julia.get_pgcstack()
 declare void @jl_safepoint()
+declare void @fill_roots(ptr)
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
 declare {} addrspace(10)* @jl_apply_generic({} addrspace(10)*, {} addrspace(10)**, i32)
 declare noalias nonnull {} addrspace(10)* @julia.gc_alloc_obj({}**, i64, {} addrspace(10)*)
 declare i32 @rooting_callee({} addrspace(12)*, {} addrspace(12)*)
@@ -241,6 +243,115 @@ define swiftcc ptr addrspace(10) @insert_element(ptr swiftself "gcstack" %0) {
 ; CHECK: [[gc_slot_addr_:%.*]] = insertelement <4 x ptr> {{zeroinitializer|splat \(ptr null\)}}, ptr [[gc_slot_addr_:%.*]], i32 0
 ; CHECK: call void @julia.pop_gc_frame(ptr %gcframe)
   ret ptr addrspace(10) null
+}
+
+; The slots of a new frame are null already, so clearing them again is redundant, even if
+; there are stores to the task in between.
+define void @clear_roots_after_reset_ctx() {
+; CHECK-LABEL: @clear_roots_after_reset_ctx
+; CHECK: %roots = call ptr @julia.get_gc_frame_slot(
+; CHECK: store atomic volatile ptr null, ptr %reset_ctx_ptr
+; CHECK-NEXT: fence syncscope("singlethread") seq_cst
+; CHECK-NEXT: call void @fill_roots(
+  %roots = alloca [2 x ptr addrspace(10)], align 8
+  %pgcstack = call {}*** @julia.get_pgcstack()
+  %task = getelementptr i8, ptr %pgcstack, i64 -96
+  %reset_ctx_ptr = getelementptr i8, ptr %task, i64 176
+  store atomic volatile ptr null, ptr %reset_ctx_ptr monotonic, align 8
+  fence syncscope("singlethread") seq_cst
+  call void @llvm.memset.p0.i64(ptr align 8 %roots, i8 0, i64 8, i1 false)
+  call void @fill_roots(ptr "julia.return_roots"="2" %roots)
+  call void @jl_safepoint()
+  call void @fill_roots(ptr %roots)
+  ret void
+}
+
+; This store is recorded before the call shows that the alloca holds roots.
+define void @clear_untyped_root() {
+; CHECK-LABEL: @clear_untyped_root
+; CHECK: %root = call ptr @julia.get_gc_frame_slot(
+; CHECK-NOT: store ptr addrspace(10) null
+; CHECK: call void @fill_roots(
+entry:
+  %root = alloca [8 x i8], align 8
+  %pgcstack = call {}*** @julia.get_pgcstack()
+  store ptr addrspace(10) null, ptr %root, align 8
+  br label %then
+
+then:
+  call void @fill_roots(ptr "julia.return_roots"="1" %root)
+  call void @jl_safepoint()
+  call void @fill_roots(ptr %root)
+  ret void
+}
+
+; It is not redundant once something else may have been stored to them, directly or not.
+define void @clear_roots_after_call(i1 %c) {
+; CHECK-LABEL: @clear_roots_after_call
+; CHECK: %a = call ptr @julia.get_gc_frame_slot(
+; CHECK: call void @fill_roots(
+; CHECK-NEXT: call void @llvm.memset.p0.i64(ptr align 8 %a, i8 0, i64 8, i1 false)
+; CHECK-NEXT: call void @jl_safepoint()
+  %a = alloca [2 x ptr addrspace(10)], align 8
+  %b = alloca [2 x ptr addrspace(10)], align 8
+  %pgcstack = call {}*** @julia.get_pgcstack()
+  %p = select i1 %c, ptr %a, ptr %b
+  call void @fill_roots(ptr "julia.return_roots"="2" %p)
+  call void @llvm.memset.p0.i64(ptr align 8 %a, i8 0, i64 8, i1 false)
+  call void @jl_safepoint()
+  call void @fill_roots(ptr %a)
+  call void @fill_roots(ptr %b)
+  ret void
+}
+
+define void @clear_root_after_escape(ptr addrspace(10) %v) {
+; CHECK-LABEL: @clear_root_after_escape
+; CHECK: %root = call ptr @julia.get_gc_frame_slot(
+; CHECK: store ptr addrspace(10) %v, ptr %alias
+; CHECK-NEXT: store ptr addrspace(10) null, ptr %root
+  %root = alloca ptr addrspace(10), align 8
+  %address = alloca ptr, align 8
+  %pgcstack = call {}*** @julia.get_pgcstack()
+  store ptr %root, ptr %address, align 8
+  %alias = load ptr, ptr %address, align 8
+  store ptr addrspace(10) %v, ptr %alias, align 8
+  store ptr addrspace(10) null, ptr %root, align 8
+  call void @fill_roots(ptr "julia.return_roots"="1" %root)
+  call void @jl_safepoint()
+  call void @fill_roots(ptr %root)
+  ret void
+}
+
+; including before the frame is pushed
+define void @clear_root_after_early_store(ptr addrspace(10) %v) {
+; CHECK-LABEL: @clear_root_after_early_store
+; CHECK: %root = call ptr @julia.get_gc_frame_slot(
+; CHECK: store ptr addrspace(10) %v, ptr %root
+; CHECK: call void @julia.push_gc_frame(
+; CHECK-NEXT: store ptr addrspace(10) null, ptr %root
+  %root = alloca ptr addrspace(10), align 8
+  store ptr addrspace(10) %v, ptr %root, align 8
+  %pgcstack = call {}*** @julia.get_pgcstack()
+  store ptr addrspace(10) null, ptr %root, align 8
+  call void @fill_roots(ptr "julia.return_roots"="1" %root)
+  call void @jl_safepoint()
+  call void @fill_roots(ptr %root)
+  ret void
+}
+
+define void @clear_root_after_xchg(ptr addrspace(10) %v) {
+; CHECK-LABEL: @clear_root_after_xchg
+; CHECK: %root = call ptr @julia.get_gc_frame_slot(
+; CHECK: atomicrmw xchg ptr %root
+; CHECK-NEXT: store ptr addrspace(10) null, ptr %root
+  %root = alloca ptr addrspace(10), align 8
+  %pgcstack = call {}*** @julia.get_pgcstack()
+  %old = atomicrmw xchg ptr %root, ptr addrspace(10) %v monotonic, align 8
+  store ptr addrspace(10) null, ptr %root, align 8
+  call void @fill_roots(ptr "julia.return_roots"="1" %root)
+  call void @jl_safepoint()
+  call void @fill_roots(ptr %root)
+  ret void
 }
 
 ; Vectorization may give tracked-pointer allocas a larger alignment than the
