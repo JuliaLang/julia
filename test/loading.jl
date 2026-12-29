@@ -289,6 +289,328 @@ end
     end
 end
 
+# Edge cases of how environments are read.
+@testset "structured environments" begin
+    function with_load_path(f, paths...)
+        old_load_path = copy(LOAD_PATH)
+        try
+            copy!(LOAD_PATH, collect(String, paths))
+            f()
+        finally
+            copy!(LOAD_PATH, old_load_path)
+        end
+    end
+    parent_uuid = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+    trigger_uuid = UUID("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+    dep_a = UUID("11111111-1111-4111-8111-111111111111")
+    dep_b = UUID("22222222-2222-4222-8222-222222222222")
+
+    @testset "malformed project of an unrelated implicit package" begin
+        mktempdir() do dir
+            mkpath(joinpath(dir, "Good", "src"))
+            write(joinpath(dir, "Good", "src", "Good.jl"), "module Good\nend\n")
+            mkpath(joinpath(dir, "Parent", "src"))
+            write(joinpath(dir, "Parent", "src", "Parent.jl"), "module Parent\nend\n")
+            mkpath(joinpath(dir, "Parent", "ext"))
+            write(joinpath(dir, "Parent", "ext", "ParentExt.jl"), "module ParentExt\nend\n")
+            write(joinpath(dir, "Parent", "Project.toml"), """
+                name = "Parent"
+                uuid = "$parent_uuid"
+                [weakdeps]
+                Trigger = "$trigger_uuid"
+                [extensions]
+                ParentExt = "Trigger"
+                """)
+            mkpath(joinpath(dir, "Bad", "src"))
+            write(joinpath(dir, "Bad", "src", "Bad.jl"), "module Bad\nend\n")
+            write(joinpath(dir, "Bad", "Project.toml"), "name = \"Bad\"\nuuid = \"not-a-uuid\"\n")
+            with_load_path(dir) do
+                @test Base.identify_package("Good") == PkgId("Good")
+                ext = PkgId(Base.uuid5(parent_uuid, "ParentExt"), "ParentExt")
+                @test Base.identify_package(ext, "Trigger") == PkgId(trigger_uuid, "Trigger")
+                @test Base.locate_package(ext) == joinpath(dir, "Parent", "ext", "ParentExt.jl")
+            end
+        end
+    end
+
+    @testset "extension triggers are dependencies of the parent" begin
+        mktempdir() do dir
+            project = joinpath(dir, "Project.toml")
+            write(project, """
+                name = "Parent"
+                uuid = "$parent_uuid"
+                [extras]
+                Trigger = "$trigger_uuid"
+                [extensions]
+                ParentExt = "Trigger"
+                """)
+            @test_throws "trigger \"Trigger\" of extension \"ParentExt\" is not a dependency of Parent" Base.ExplicitEnv(project)
+        end
+        # packages with the same name
+        mktempdir() do dir
+            write(joinpath(dir, "Project.toml"), """
+                [deps]
+                ParentA = "$parent_uuid"
+                ParentB = "$trigger_uuid"
+                """)
+            write(joinpath(dir, "Manifest.toml"), """
+                manifest_format = "2.0"
+
+                [[deps.Dup]]
+                uuid = "$dep_a"
+                path = "DupA"
+
+                [[deps.Dup]]
+                uuid = "$dep_b"
+                path = "DupB"
+
+                [[deps.ParentA]]
+                uuid = "$parent_uuid"
+                path = "ParentA"
+                weakdeps = {Dup = "$dep_a"}
+                    [deps.ParentA.extensions]
+                    AExt = "Dup"
+
+                [[deps.ParentB]]
+                uuid = "$trigger_uuid"
+                path = "ParentB"
+                weakdeps = {Dup = "$dep_b"}
+                    [deps.ParentB.extensions]
+                    BExt = "Dup"
+                """)
+            with_load_path(dir) do
+                ext_a = PkgId(Base.uuid5(parent_uuid, "AExt"), "AExt")
+                ext_b = PkgId(Base.uuid5(trigger_uuid, "BExt"), "BExt")
+                @test Base.identify_package(ext_a, "Dup") == PkgId(dep_a, "Dup")
+                @test Base.identify_package(ext_b, "Dup") == PkgId(dep_b, "Dup")
+            end
+        end
+    end
+
+    @testset "a package is located by name and uuid" begin
+        mktempdir() do dir
+            root = joinpath(dir, "Real")
+            mkpath(joinpath(root, "src"))
+            write(joinpath(root, "src", "Real.jl"), "module Real\nend\n")
+            write(joinpath(root, "src", "Wrong.jl"), "module Wrong\nend\n")
+            write(joinpath(dir, "Project.toml"), "[deps]\nReal = \"$dep_a\"\n")
+            write(joinpath(dir, "Manifest.toml"), """
+                manifest_format = "2.0"
+                [[deps.Real]]
+                uuid = "$dep_a"
+                path = "Real"
+                """)
+            with_load_path(dir) do
+                @test Base.locate_package(PkgId(dep_a, "Real")) == joinpath(root, "src", "Real.jl")
+                @test Base.locate_package(PkgId(dep_a, "Wrong")) === nothing
+            end
+        end
+    end
+
+    @testset "a project dependency without a manifest entry is searched for in later environments" begin
+        mktempdir() do dir
+            env1 = joinpath(dir, "Env1")
+            env2 = joinpath(dir, "Env2")
+            mkpath(env1)
+            mkpath(joinpath(env2, "Dep", "src"))
+            write(joinpath(env2, "Dep", "src", "Dep.jl"), "module Dep\nend\n")
+            write(joinpath(env1, "Project.toml"), """
+                name = "Pkg"
+                uuid = "$parent_uuid"
+                [deps]
+                Dep = "$dep_a"
+                """)
+            write(joinpath(env2, "Project.toml"), "[deps]\nDep = \"$dep_a\"\n")
+            write(joinpath(env2, "Manifest.toml"), """
+                manifest_format = "2.0"
+                [[deps.Dep]]
+                uuid = "$dep_a"
+                path = "Dep"
+                """)
+            with_load_path(env1, env2) do
+                dep = PkgId(dep_a, "Dep")
+                @test Base.locate_package(dep) == joinpath(env2, "Dep", "src", "Dep.jl")
+                @test Base.locate_package(dep, joinpath(env1, "Project.toml")) === nothing
+            end
+        end
+    end
+
+    @testset "an extension is not taken from a later environment than its uninstalled parent" begin
+        mktempdir() do dir
+            env1 = joinpath(dir, "Env1")
+            env2 = joinpath(dir, "Env2")
+            mkpath(env1)
+            mkpath(joinpath(env2, "Parent", "ext"))
+            write(joinpath(env2, "Parent", "ext", "ParentExt.jl"), "module ParentExt\nend\n")
+            for (env, source) in ((env1, "git-tree-sha1 = \"$("0"^40)\""), (env2, "path = \"Parent\""))
+                write(joinpath(env, "Project.toml"), "[deps]\nParent = \"$parent_uuid\"\n")
+                write(joinpath(env, "Manifest.toml"), """
+                    manifest_format = "2.0"
+                    [[deps.Parent]]
+                    uuid = "$parent_uuid"
+                    $source
+                    weakdeps = {Trigger = "$trigger_uuid"}
+                        [deps.Parent.extensions]
+                        ParentExt = "Trigger"
+                    [[deps.Trigger]]
+                    uuid = "$trigger_uuid"
+                    path = "Trigger"
+                    """)
+            end
+            with_load_path(env1, env2) do
+                ext = PkgId(Base.uuid5(parent_uuid, "ParentExt"), "ParentExt")
+                @test Base.locate_package(ext) === nothing
+                with_load_path(env2) do
+                    @test Base.locate_package(ext) == joinpath(env2, "Parent", "ext", "ParentExt.jl")
+                end
+            end
+        end
+    end
+
+    @testset "the project file says what the deps of the project are" begin
+        mktempdir() do dir
+            project = joinpath(dir, "Project.toml")
+            write(project, """
+                name = "Root"
+                uuid = "$parent_uuid"
+                [deps]
+                Dep = "$dep_a"
+                Weak = "$dep_b"
+                [weakdeps]
+                Weak = "$dep_b"
+                """)
+            write(joinpath(dir, "Manifest.toml"), """
+                manifest_format = "2.0"
+                [[deps.Dep]]
+                uuid = "$dep_a"
+                path = "Dep"
+                [[deps.Root]]
+                uuid = "$parent_uuid"
+                path = "."
+                """)
+            env = Base.ExplicitEnv(project)
+            @test env.deps[parent_uuid] == [dep_a]
+            @test env.weakdeps[parent_uuid] == [dep_b]
+            root = PkgId(parent_uuid, "Root")
+            with_load_path(dir) do
+                @test Base.identify_package(root, "Dep") == PkgId(dep_a, "Dep")
+                @test Base.identify_package("Dep") == PkgId(dep_a, "Dep")
+                @test Base.identify_package("Root") == root
+                # a dependency that is also a weak dependency is only loadable by an extension
+                @test Base.identify_package("Weak") === nothing
+                @test Base.identify_package(root, "Weak") === nothing
+            end
+            # also for a package of a package directory
+            mkpath(joinpath(dir, "pkgs", "Root", "src"))
+            write(joinpath(dir, "pkgs", "Root", "src", "Root.jl"), "module Root\nend\n")
+            cp(project, joinpath(dir, "pkgs", "Root", "Project.toml"))
+            with_load_path(joinpath(dir, "pkgs")) do
+                @test Base.identify_package(root, "Dep") == PkgId(dep_a, "Dep")
+                @test Base.identify_package(root, "Weak") === nothing
+            end
+        end
+    end
+
+    @testset "an extension of a package whose manifest path is its entry file" begin
+        mktempdir() do dir
+            mkpath(joinpath(dir, "Parent", "src"))
+            write(joinpath(dir, "Parent", "src", "Parent.jl"), "module Parent\nend\n")
+            mkpath(joinpath(dir, "Parent", "ext"))
+            write(joinpath(dir, "Parent", "ext", "ParentExt.jl"), "module ParentExt\nend\n")
+            write(joinpath(dir, "Project.toml"), "[deps]\nParent = \"$parent_uuid\"\n")
+            write(joinpath(dir, "Manifest.toml"), """
+                manifest_format = "2.0"
+                [[deps.Parent]]
+                uuid = "$parent_uuid"
+                path = "Parent/src/Parent.jl"
+                weakdeps = {Trigger = "$trigger_uuid"}
+                    [deps.Parent.extensions]
+                    ParentExt = "Trigger"
+                """)
+            with_load_path(dir) do
+                @test Base.locate_package(PkgId(parent_uuid, "Parent")) == joinpath(dir, "Parent", "src", "Parent.jl")
+                ext = PkgId(Base.uuid5(parent_uuid, "ParentExt"), "ParentExt")
+                @test Base.locate_package(ext) == joinpath(dir, "Parent", "ext", "ParentExt.jl")
+            end
+        end
+    end
+
+    @testset "a stdlib and its extensions are loaded when the tree of the manifest is not installed" begin
+        mktempdir() do dir
+            statistics = UUID("10745b16-79ce-11e8-11f9-7d13ad32a3b2")
+            write(joinpath(dir, "Project.toml"), "[deps]\nStatistics = \"$statistics\"\n")
+            write(joinpath(dir, "Manifest.toml"), """
+                manifest_format = "2.0"
+                [[deps.Statistics]]
+                uuid = "$statistics"
+                git-tree-sha1 = "$("0"^40)"
+                weakdeps = {SparseArrays = "2f01184e-e22b-5df5-ae63-d93ebab69eaf"}
+                    [deps.Statistics.extensions]
+                    SparseArraysExt = "SparseArrays"
+                """)
+            with_load_path(dir) do
+                root = joinpath(Sys.STDLIB, "Statistics")
+                @test Base.locate_package(PkgId(statistics, "Statistics")) == joinpath(root, "src", "Statistics.jl")
+                ext = PkgId(Base.uuid5(statistics, "SparseArraysExt"), "SparseArraysExt")
+                @test Base.locate_package(ext) == joinpath(root, "ext", "SparseArraysExt.jl")
+            end
+        end
+    end
+
+    @testset "a package without a uuid is not searched for in a manifest" begin
+        mktempdir() do dir
+            env1, env2 = joinpath(dir, "Env1"), joinpath(dir, "Env2")
+            mkpath(env1)
+            mkpath(env2)
+            write(joinpath(env1, "Project.toml"), "")
+            write(joinpath(env1, "Manifest.toml"), "not a manifest")
+            write(joinpath(env2, "Bare.jl"), "module Bare\nend\n")
+            with_load_path(env1, env2) do
+                @test Base.find_package("Bare") == joinpath(env2, "Bare.jl")
+            end
+            # the search ends at a load path entry that is not an environment too
+            none = joinpath(dir, "None")
+            with_load_path(none, env2) do
+                @test Base.locate_package(PkgId("Bare")) == joinpath(env2, "Bare.jl")
+                @test Base.locate_package(PkgId("Bare"), none) === nothing
+            end
+        end
+    end
+
+    @testset "preferences of the workspace of a project that has no file yet" begin
+        mktempdir() do dir
+            write(joinpath(dir, "Project.toml"), "[workspace]\nprojects = [\"member\"]\n[preferences]\nx = 1\n")
+            mkpath(joinpath(dir, "member"))
+            with_load_path(joinpath(dir, "member", "Project.toml")) do
+                @test Base.get_preferences()["x"] == 1
+            end
+        end
+    end
+
+    @testset "explicit environments are read again when their files change" begin
+        mktempdir() do dir
+            project = joinpath(dir, "Project.toml")
+            write(project, "[deps]\nDep = \"$dep_a\"\n")
+            with_load_path(dir) do
+                @test Base.identify_package("Dep") == PkgId(dep_a, "Dep")
+                @test Base.locate_package(PkgId(dep_a, "Dep")) === nothing
+                mkpath(joinpath(dir, "Dep", "src"))
+                write(joinpath(dir, "Dep", "src", "Dep.jl"), "module Dep\nend\n")
+                write(joinpath(dir, "Manifest.toml"), """
+                    manifest_format = "2.0"
+                    [[deps.Dep]]
+                    uuid = "$dep_a"
+                    path = "Dep"
+                    """)
+                @test Base.locate_package(PkgId(dep_a, "Dep")) == joinpath(dir, "Dep", "src", "Dep.jl")
+                # of another size, as the mtime may be the same
+                write(project, "[deps]\nDep = \"$dep_b\"\n\n")
+                @test Base.identify_package("Dep") == PkgId(dep_b, "Dep")
+            end
+        end
+    end
+end
+
 ## functional testing of package identification, location & loading ##
 
 saved_load_path = copy(LOAD_PATH)
@@ -1221,9 +1543,15 @@ end
             uuid = "e2000000-0000-0000-0000-000000000003"
             """)
         parent = Base.PkgId(Base.UUID(parent_uuid), "Parent")
-        msg = "expected a single entry for \"Dep\" in $(repr(project))"
-        @test_throws msg Base.explicit_manifest_deps_get(project, parent, "Dep")
-        @test_throws msg @lock Base.require_lock Base.insert_extension_triggers(project, parent)
+        msg = "expected a single entry for \"Dep\" in $(repr(joinpath(dir, "Manifest.toml")))"
+        @test_throws msg Base.ExplicitEnv(project)
+        old_load_path = copy(LOAD_PATH)
+        try
+            copy!(LOAD_PATH, [project])
+            @test_throws msg Base.identify_package(parent, "Dep")
+        finally
+            copy!(LOAD_PATH, old_load_path)
+        end
     end
 end
 
@@ -3356,4 +3684,90 @@ end
         print(ci.max_world == typemax(UInt), " ", load() isa Module)
         """
     @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $script`) == "true true"
+end
+
+# What a package does to the environment while it is precompiled is seen by its queries.
+@testset "environment mutation during precompilation" begin
+    mktempdir() do dir
+        envdir = joinpath(dir, "newenv")
+        mkpath(joinpath(envdir, "src"))
+        write(joinpath(envdir, "Project.toml"), """
+            name = "Bar"
+            uuid = "e055e4a3-e2ad-4d44-a8f8-45f6c1cfa557"
+            """)
+        write(joinpath(envdir, "src", "Bar.jl"), "module Bar end\n")
+        # of another size than the file it replaces, as the mtime may be the same
+        write(joinpath(dir, "Project2.toml"), """
+            name = "Bar"
+            uuid = "11185417-b280-44b3-8b93-e275eb9530a6"
+            version = "0.1.0"
+            """)
+        pkgdir = joinpath(dir, "EnvMutator")
+        mkpath(joinpath(pkgdir, "src"))
+        write(joinpath(pkgdir, "Project.toml"), """
+            name = "EnvMutator"
+            uuid = "d95cb0d4-7bcc-4a86-a381-9832d34dbbe4"
+            version = "0.1.0"
+
+            [deps]
+            Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
+            """)
+        write(joinpath(pkgdir, "src", "EnvMutator.jl"), """
+            module EnvMutator
+            Base.generating_output(true) || error("expected to run in a precompile worker")
+            using Dates # load a dependency before the mutations below
+            envdir = ENV["ENV_MUTATOR_ENVDIR"]
+            pushfirst!(LOAD_PATH, envdir)
+            joinpath(envdir, "Project.toml") in Base.load_path() || error("load_path is stale")
+            pkg = Base.PkgId(Base.UUID("e055e4a3-e2ad-4d44-a8f8-45f6c1cfa557"), "Bar")
+            Base.locate_package(pkg) === nothing && error("package of the added environment not found")
+            cp(ENV["ENV_MUTATOR_PROJECT2"], joinpath(envdir, "Project.toml"); force=true)
+            push!(LOAD_PATH, joinpath(envdir, "nonexistent"))
+            pkg2 = Base.PkgId(Base.UUID("11185417-b280-44b3-8b93-e275eb9530a6"), "Bar")
+            Base.locate_package(pkg2) === nothing && error("changed project file not read again")
+            end
+            """)
+        depot = joinpath(dir, "depot")
+        @test success(addenv(
+            `$(Base.julia_cmd()) --startup-file=no --project=$pkgdir -e 'using EnvMutator'`,
+            "JULIA_DEPOT_PATH" => depot * Base.Filesystem.pathsep(),
+            "ENV_MUTATOR_ENVDIR" => envdir,
+            "ENV_MUTATOR_PROJECT2" => joinpath(dir, "Project2.toml")))
+    end
+end
+
+# The environment is read when a top-level `using` begins and stays the same for that load,
+# with or without precompilation (#28756).
+@testset "LOAD_PATH changes during a load do not affect it" begin
+    mktempdir() do dir
+        a, b = joinpath(dir, "a"), joinpath(dir, "b")
+        mkpath(a); mkpath(b)
+        write(joinpath(b, "ModB.jl"), "module ModB end\n")
+        write(joinpath(a, "ModC.jl"), "module ModC end\n")
+        depot = joinpath(dir, "depot")
+        function run_script(compile, script)
+            cmd = addenv(`$(Base.julia_cmd()) $compile --startup-file=no -e $script`,
+                         "JULIA_DEPOT_PATH" => depot * Base.Filesystem.pathsep())
+            out = PipeBuffer()
+            proc = run(pipeline(ignorestatus(cmd), stdout=out, stderr=out))
+            return success(proc), read(out, String)
+        end
+        for load_other in (false, true), compile in (`--compiled-modules=no`, ``)
+            write(joinpath(a, "ModA.jl"), """
+                module ModA
+                push!(LOAD_PATH, $(repr(b)))
+                $(load_other ? "using ModC" : "")
+                using ModB
+                end
+                """)
+            ok, output = run_script(compile, "push!(LOAD_PATH, $(repr(a))); using ModA")
+            @test !ok
+            @test contains(output, "Package ModB not found")
+        end
+        for compile in (`--compiled-modules=no`, ``)
+            ok, output = run_script(compile, "push!(LOAD_PATH, $(repr(a)), $(repr(b))); using ModA; print(\"MODA_LOADED\")")
+            @test ok
+            @test contains(output, "MODA_LOADED")
+        end
+    end
 end

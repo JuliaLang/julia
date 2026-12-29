@@ -631,11 +631,33 @@ for wop in (:*%, :+%, :-%)
         throw(MethodError($wop, (a, b)))
 end
 
-# Revise calls this
-function explicit_manifest_entry_path(args...)
-    spec = explicit_manifest_entry_load_spec(args...)
-    spec === nothing && return nothing
-    return spec.path
+# Loading internals that packages call
+
+# Revise
+function explicit_manifest_entry_path(manifest_file::String, pkg::PkgId, entry::Dict{String,Any})
+    path = get(entry, "path", nothing)::Union{Nothing, String}
+    hash = get(entry, "git-tree-sha1", nothing)::Union{Nothing, String}
+    if path !== nothing
+        root = normpath(abspath(dirname(manifest_file), path))
+    elseif hash !== nothing
+        root = find_installed_tree(pkg, SHA1(hash))
+        root === nothing && return missing
+        root = abspath(root)
+    else
+        spec = @lock require_lock _locate_package(stdlib_env(), pkg)
+        return spec !== nothing && isfile(spec.path) ? spec.path : nothing
+    end
+    return entry_path(root, pkg.name, get(entry, "entryfile", nothing)::Union{Nothing, String})
+end
+
+# Aqua
+function locate_package_env(pkg::PkgId, stopenv::Union{String, Nothing}=nothing)
+    assert_havelock(require_lock)
+    stack = current_env_stack()
+    found = _locate_package(stack, pkg, search_stopenv(stopenv))
+    found === nothing && return nothing
+    i = findfirst(env -> env === found.env, stack.envs)
+    return found.spec, (i === nothing ? Sys.STDLIB : stack.load_path[i])
 end
 
 # These functions get called from generated functions a lot where printing causes errors. We have the following options:

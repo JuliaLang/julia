@@ -3800,14 +3800,18 @@ end
         printf = Base.UUID("de0858da-6303-5e67-8744-51eddeeeb8d7")
         project_file = joinpath(dir, "Project.toml")
         write(project_file, "[deps]\nDates = \"$dates\"\n")
-        env = Base.Precompilation.ExplicitEnv(project_file)
+        env = Base.Precompilation.precompile_env(project_file)
         @test env.project_deps == Dict("Dates" => dates)
         @test printf in env.deps[dates]
         @test env.lookup_strategy[dates] === nothing
         @test env.lookup_strategy[printf] === nothing
 
         write(project_file, "[deps]\nDates = \"$dates\"\nExample = \"7876af07-990d-54b4-ab0e-23690620f79a\"\n")
-        @test isempty(Base.Precompilation.ExplicitEnv(project_file).project_deps)
+        @test isempty(Base.Precompilation.precompile_env(project_file).project_deps)
+
+        # a project without a uuid is not a package to precompile
+        write(project_file, "name = \"App\"\n[deps]\nDates = \"$dates\"\n")
+        @test Base.Precompilation.precompile_env(project_file).project_deps == Dict("Dates" => dates)
     end
 end
 
@@ -3851,12 +3855,12 @@ end
             [[deps.Statistics]]
             $statistics_source
             uuid = "$statistics"
-            """); Base.Precompilation.ExplicitEnv(project_file))
+            """); Base.Precompilation.precompile_env(project_file))
         env = explicit_env("")
         @test env.deps[root] == [dep2]
         @test env.extensions[root] == Dict("RootExt" => [statistics])
         # a stdlib has the extensions of the copy that is loaded
-        has_stdlib_ext(env) = haskey(env.extensions[statistics], "SparseArraysExt")
+        has_stdlib_ext(env) = haskey(get(Dict{String, Vector{Base.UUID}}, env.extensions, statistics), "SparseArraysExt")
         @test has_stdlib_ext(env)
         @test !has_stdlib_ext(explicit_env("path = \"Statistics\""))
         tree = "1"^40
