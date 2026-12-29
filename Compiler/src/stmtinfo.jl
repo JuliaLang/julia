@@ -14,10 +14,12 @@ struct CallMeta
     effects::Effects
     info::CallInfo
     refinements # ::Union{Nothing,SlotRefinement,Vector{Any}}
+    # false if the call may use a tracked box in its arguments in a way that inference didn't see
+    boxes_followed::Bool
     function CallMeta(rt::Any, exct::Any, effects::Effects, info::CallInfo,
-                      refinements=nothing)
+                      refinements=nothing, boxes_followed::Bool=false)
         @nospecialize rt exct info
-        return new(rt, exct, effects, info, refinements)
+        return new(rt, exct, effects, info, refinements, boxes_followed)
     end
 end
 

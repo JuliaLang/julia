@@ -9663,4 +9663,155 @@ function cycle_try3(x, n)
 end
 @test last(only(code_typed(cycle_try1, (Tuple{Int}, Int); interp=UnreachableInterp()))) === Union{}
 
+# contents of a `Core.Box` (#15276)
+module BoxContents
+using Test
+const escaped = Ref{Any}(nothing)
+@noinline call(f) = f()
+@noinline returnit(f) = f
+@noinline escape(f) = (escaped[] = f; nothing)
+@noinline splat(fs...) = (foreach(f -> f(), fs); nothing)
+Base.@constprop :none call_unspecialized(f) = f()
+poke(f, v) = (getfield(f, 1).contents = v; nothing)
+
+function count_calls(f, xs)
+    n = 0
+    foreach(xs) do x
+        n += 1
+        f(x)
+    end
+    return n
+end
+running_sum(xs) = (n = 0; r = map(x -> (n += x), xs); (n, r))
+through_kwarg(; f) = f()
+kwarg() = (n = 0; through_kwarg(; f = () -> (n += 1)); n)
+returned() = (n = 0; f = () -> (n += 1); returnit(f)(); n)
+composed() = (n = 0; f = x -> (n += x); (f ∘ identity ∘ abs)(1); n) # splats constant tuples too
+looped() = (n = 0; f = () -> (n = n < 3 ? n + 1 : 10.5); while n < 10; f(); end; n)
+two_types() = (n = 0; f = () -> (n = "s"); f(); n)
+# the type of the closure depends on the type of `t`
+unknown_capture(x) = (n = 0; t = x[]; foreach(_ -> (n += 1; t), 1:3); n)
+
+store() = (n = 0; f = () -> (n = "s"); escape(f); escaped[](); n)
+unspecialized() = (n = 0; f = () -> (n = "s"); call_unspecialized(f); n)
+latest() = (n = 0; f = () -> (n = "s"); Base.invokelatest(f); n)
+in_task() = (n = 0; wait(@async (n = "s")); n)
+thrown() = (n = 0; f = () -> (n = "s"); try; throw(f); catch e; e(); end; n)
+through_reflection() = (n = 0; f = () -> (n += 1); poke(f, "s"); n)
+merged(c) = (n = 0; m = 0; f = () -> (n = 1.5); g = () -> (m = "s"); h = c ? f : g; h(); (n, m))
+either_same(c) = (n = 0; f = () -> (n = 1.5); g = () -> (n = "s"); (c ? f : g)(); n)
+varargs() = (n = 0; m = 0; splat(() -> (n = 1.5), () -> (m = "s")); (n, m))
+growing() = (n = (); for i in 1:6; f = () -> (n = (n, i)); f(); end; n)
+undefined(c) = (local n; f = () -> n; c && (n = 1); f())
+reassigned_arg(n, xs) = (foreach(x -> (n += x), xs); n)
+conditional(x) = (n = 0; f = () -> (isodd(x) && (n += x); nothing); for _ in 1:x; f(); end; n)
+@noinline recur(f, k, x) = k == 0 ? f(x) : recur(f, k - 1, k == 1 ? "s" : x)
+recursive(k) = (n = 0; recur(x -> (n = x), k, 1); n)
+@noinline recur_return(f, k) = k == 0 ? f : recur_return(f, k - 1)
+recursive_return(k) = (n = 0; recur_return(() -> (n = "s"), k)(); n)
+@noinline recur_use(f, k) = k == 0 ? f : (recur_use(f, k - 1)(k); f)
+recursive_use(k) = (n = 0; recur_use(x -> (n = "s"), k); n)
+growing_type(k) = (n = 0; recur_grow(_ -> (n = 1.5), k); n)
+Base.@constprop :aggressive @noinline recur_grow(f, k) = k == 0 ? f(k) : (y = 0; recur_grow(x -> (y = "s"; f(x)), k - 1); y)
+struct Pair2; a; b; end
+# stored in another object
+stored() = (n = 0; local g; f = () -> (n = "s"); h = () -> g(); g = f; h(); n)
+in_ref() = (n = 0; f = () -> (n = "s"); r = Ref(f); r[](); n)
+foreign() = (n = 0; f = () -> (n = "s"); ccall(:jl_call0, Any, (Any,), f); n)
+# only one of the return types has the closure
+@noinline pick_method(f, ::Int) = f
+@noinline pick_method(f, ::String) = 1
+two_methods(c) = (n = 0; f = () -> (n = "s"); g = pick_method(f, c ? 1 : "a"); g isa Int || g(); n)
+@noinline pick_return(c, f) = (c && return f; return 1)
+two_returns(c) = (n = 0; f = () -> (n = "s"); g = pick_return(c, f); g isa Int || g(); n)
+@noinline pick_second(f, ::Int) = 1
+@noinline pick_second(f, ::String) = f
+second_method(c) = (n = 0; f = () -> (n = "s"); g = pick_second(f, c ? 1 : "a"); g isa Int || g(); n)
+@noinline pick_any(c, f, x) = (c && return x[]; return f)
+any_first(c) = (n = 0; f = () -> (n = "s"); g = pick_any(c, f, Ref{Any}(1)); g isa Int || g(); n)
+# splatted calls
+splat_builtin() = (n = 0; f = () -> (n = "s"); r = Ref{Any}(); setfield!(r, :x, (f,)...); r[](); n)
+splat_pick(c) = (n = 0; f = () -> (n = "s"); g = pick_method(f, (c ? (1,) : ("a",))...); g isa Int || g(); n)
+@noinline call_last(g, rest...) = rest[end]()
+splat_before(xs) = (n = 0; m = 0; f = () -> (n = "s"); g = () -> (m = 1.5); call_last(g, xs..., f); n)
+struct Holder{T}; x::T; end
+splat_field() = (n = 0; m = 0; f = () -> (n = "s"); g = () -> (m = 1.5); h = Holder((f,)); call_last(g, h.x...); n)
+in_svec() = (n = 0; f = () -> (n = "s"); Core.svec(f)[1](); n)
+# two references to the same box, of which one is lost
+half_merged(c) = (n = 0; f = () -> (n = 1.5); g = () -> (n = "s"); (c ? Pair2(f, f) : Pair2(f, g)).b(); n)
+half_ifelse(c) = (n = 0; f = () -> (n = "s"); g = Core.ifelse(c, (f, f), (f, 1))[2]; g isa Int || g(); n)
+Base.@nospecializeinfer @noinline call_both(@nospecialize(f), g) = (f(); g())
+half_unspecialized() = (n = 0; call_both(() -> (n = "s"), () -> n); n)
+# each level of the recursion has its own box
+Base.@constprop :aggressive @noinline recur_box(f, k, _) = k == 0 ? (f(); 0) : (n = 0; recur_box(() -> (n = "s"), k - 1, true); n)
+box_per_level(k) = recur_box(() -> nothing, k, true)
+# exceptions that hold the closure
+no_method(::Int) = nothing
+partial_method(f, ::Int) = f
+caught_args() = (n = 0; f = () -> (n = "s"); try; no_method(f); catch e; e.args[1](); end; n)
+caught_partial(x) = (n = 0; f = () -> (n = "s"); try; partial_method(f, x[]); catch e; e.args[1](); end; n)
+caught_cond() = (n = 0; f = () -> (n = "s"); try; f ? 1 : 2; catch e; e.got(); end; n)
+caught_builtin() = (n = 0; f = () -> (n = "s"); try; 1 isa f; catch e; e.got(); end; n)
+@eval caught_new(T) = (n = 0; f = () -> (n = "s"); try; $(Expr(:new, :(Holder{T[]}), :f)); catch e; e.got(); end; n)
+# trailing arguments
+@noinline recur_trailing(f, xs...) = xs[2] == 0 ? f() : (recur_trailing(f, xs[1], xs[2] - 1); nothing)
+trailing(x) = (n = 0; recur_trailing(() -> (n = "s"), x[], 2); n)
+too_many(xs) = (n = 0; filter(x -> (n += 1; x > 1), (xs...,)); n)
+condition(k) = (n = true; f = () -> (n = 1); for _ in 1:k; n ? nothing : nothing; f(); end; n)
+caught_condition(k) = try; condition(k); catch; "caught"; end
+assigned(v) = (n = 0; f = () -> (n = v); r = try; n; catch; ""; end; f(); (r, n))
+is_assigned(c) = (local n; f = () -> @isdefined(n); c && (n = 1); f())
+assigned_in_try(x) = (local n; f = () -> @isdefined(n); try; n = error(x); catch; end; f())
+end
+
+@testset "Core.Box contents" begin
+    BC = BoxContents
+    @test Base.infer_return_type(BC.count_calls, (typeof(identity), Vector{Int})) === Int
+    # an empty `map` falls back to `Vector{Any}`
+    @test Base.infer_return_type(BC.running_sum, (Vector{Int},)) <: Tuple{Int,Union{Vector{Int},Vector{Any}}}
+    @test Base.infer_return_type(BC.kwarg, ()) === Int
+    @test Base.infer_return_type(BC.returned, ()) === Int
+    @test Base.infer_return_type(BC.composed, ()) === Int
+    @test Base.infer_return_type(BC.looped, ()) === Union{Int,Float64}
+    @test Base.infer_return_type(BC.two_types, ()) === Union{Int,String}
+    @test Base.infer_return_type(BC.unknown_capture, (Ref{Any},)) === Int
+    @test Base.infer_return_type(BC.undefined, (Bool,)) === Int
+    @test Base.infer_return_type(BC.reassigned_arg, (Int, Vector{Int})) === Int
+    # the box itself must be gone too
+    for (f, argtypes) in Any[(BC.count_calls, (typeof(identity), Vector{Int})),
+                             (BC.reassigned_arg, (Int, Vector{Int})), (BC.conditional, (Int,))]
+        @test !any(@nospecialize(t) -> t === Core.Box, only(code_typed(f, argtypes))[1].ssavaluetypes)
+    end
+
+    # the inferred type must cover what a use that inference can't follow stores
+    for (f, args, val) in Any[
+            (BC.store, (), "s"), (BC.unspecialized, (), "s"), (BC.latest, (), "s"),
+            (BC.in_task, (), "s"), (BC.thrown, (), "s"), (BC.through_reflection, (), "s"),
+            (BC.merged, (true,), (1.5, 0)), (BC.merged, (false,), (0, "s")),
+            (BC.either_same, (true,), 1.5), (BC.either_same, (false,), "s"),
+            (BC.varargs, (), (1.5, "s")), (BC.growing, (), (((((((), 1), 2), 3), 4), 5), 6)),
+            (BC.recursive, (3,), "s"), (BC.recursive_return, (3,), "s"),
+            (BC.recursive_use, (3,), "s"),
+            (BC.stored, (), "s"), (BC.in_ref, (), "s"), (BC.foreign, (), "s"),
+            (BC.two_methods, (true,), "s"), (BC.two_methods, (false,), 0),
+            (BC.two_returns, (true,), "s"), (BC.two_returns, (false,), 0),
+            (BC.splat_builtin, (), "s"), (BC.splat_pick, (true,), "s"), (BC.splat_pick, (false,), 0),
+            (BC.second_method, (false,), "s"), (BC.any_first, (false,), "s"),
+            (BC.splat_before, ([1],), "s"), (BC.splat_field, (), "s"), (BC.in_svec, (), "s"),
+            (BC.growing_type, (3,), 1.5), (BC.half_merged, (false,), "s"),
+            (BC.half_ifelse, (true,), "s"), (BC.half_unspecialized, (), "s"),
+            (BC.box_per_level, (1,), "s"),
+            (BC.caught_args, (), "s"), (BC.caught_partial, (Ref{Any}("a"),), "s"),
+            (BC.caught_cond, (), "s"), (BC.caught_builtin, (), "s"),
+            (BC.caught_new, (Ref{Any}(Int),), "s"), (BC.unknown_capture, (Ref{Any}(1),), 3),
+            (BC.trailing, (Ref{Any}(1),), "s"), (BC.too_many, ([1, 2, 3],), 3),
+            (BC.caught_condition, (2,), "caught"), (BC.assigned, (3,), (0, 3)),
+            (BC.is_assigned, (true,), true), (BC.is_assigned, (false,), false),
+            (BC.assigned_in_try, ("",), false), (BC.conditional, (3,), 9)]
+        rt = Base.infer_return_type(f, typeof(args)) # before the call, which caches its own result
+        @test f(args...) === val
+        @test val isa rt
+    end
+end
+
 end # module inference

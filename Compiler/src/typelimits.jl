@@ -653,6 +653,14 @@ end
     return tmerge(widenlattice(𝕃), typea, typeb)
 end
 
+@nospecializeinfer function tmerge_field(𝕃::PartialsLattice, @nospecialize(typea), @nospecialize(typeb))
+    if isa(typea, PartialBox) && isa(typeb, PartialBox)
+        typea.site === typeb.site || return nothing
+        return PartialBox(typea.site, tmerge(JLTypeLattice(), typea.contents, typeb.contents))
+    end
+    return tmerge_field(widenlattice(𝕃), typea, typeb)
+end
+
 # N.B. This can also be called with both typea::Const and typeb::Const to
 # to recover PartialStruct from `Const`s with overlapping fields.
 @nospecializeinfer function tmerge_partial_struct(𝕃::PartialsLattice, @nospecialize(typea), @nospecialize(typeb))
@@ -741,6 +749,13 @@ end
         typea === typeb && return typea
         psrt = tmerge_partial_struct(lattice, typea, typeb)
         psrt !== nothing && return psrt
+    end
+
+    if isa(typea, PartialBox) || isa(typeb, PartialBox)
+        merged = tmerge_field(lattice, typea, typeb)
+        merged !== nothing && return merged
+        isa(typea, PartialBox) && (typea = Core.Box)
+        isa(typeb, PartialBox) && (typeb = Core.Box)
     end
 
     # Don't widen const here - external AbstractInterpreter might insert lattice

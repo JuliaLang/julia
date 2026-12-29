@@ -102,6 +102,33 @@ const NULL_ANALYSIS_RESULTS = AnalysisResults(nothing)
 # Abstract type for completed call inference results that can be stored in CallInfo
 abstract type InferredCallResult end
 
+# one allocation of a `Core.Box` that inference tracks
+mutable struct BoxSite
+    contents    # ::Type, everything stored so far
+    const ncalls::RefValue{Int} # calls that it was followed into, shared with the boxes allocated there
+    owner       # ::Union{Nothing,InferenceState}, the frame that allocates the box
+    const pc::Int
+    BoxSite(@nospecialize(contents), ncalls::RefValue{Int}, @nospecialize(owner), pc::Int) =
+        new(contents, ncalls, owner, pc)
+end
+
+"""
+    PartialBox(site::BoxSite, contents)
+
+Extended lattice element for the `Core.Box` allocated at `site`, whose contents are assumed
+to have type `contents`. The type starts as `Union{}`. Storing any other type widens it, and
+using the box in a way that inference can't see makes it `Any`. Each change makes inference
+revisit the allocation.
+
+This element is only valid while the frame with the allocation is being inferred. It must not
+be returned from that frame or reach the optimizer.
+"""
+struct PartialBox
+    site::BoxSite
+    contents # ::Type
+    PartialBox(site::BoxSite, @nospecialize(contents)) = new(site, contents)
+end
+
 """
     result::InferenceResult
 
