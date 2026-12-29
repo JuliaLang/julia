@@ -3647,15 +3647,28 @@ static int forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl
     assert(e->Lunions.depth == 0);
     jl_savedenv_t se;
     save_env(e, &se, 1);
+    // In an intersection, an occurrence of a variable in `y` counts once for all members of a union
+    // in `x`, as in `local_forall_exists_subtype`. `<:` also checks some bounds here, and can lose
+    // a match by that.
+    int nvars = current_env_length(e);
+    int8_t *cov_entry = (int8_t*)alloca(2 * nvars);
+    int8_t *cov_max = cov_entry + nvars;
+    get_occurs_cov(e, cov_entry);
+    memcpy(cov_max, cov_entry, nvars);
 
     e->Lunions.used = 0;
     int sub;
     while (1) {
         sub = exists_subtype(x, y, e, &se, param);
+        max_occurs_cov(e, cov_max);
         if (!sub || !next_union_state(e, 0))
             break;
+        if (e->intersection)
+            set_occurs_cov(e, cov_entry);
         re_save_env(e, &se, 1);
     }
+    if (sub && e->intersection)
+        set_occurs_cov(e, cov_max);
 
     free_env(&se);
     return sub;
