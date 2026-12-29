@@ -1843,3 +1843,9 @@ end
     @test_throws UndefRefError undef_ref_fields_getfield(1)
     @test_throws UndefRefError undef_ref_fields_loop(1)
 end
+
+# a `const` field that is also `@atomic` keeps the requested ordering
+mutable struct ConstAtomicField
+    const @atomic x::Int
+end
+@test occursin(r"load atomic .* acquire", get_llvm(r -> getfield(r, :x, :acquire), Tuple{ConstAtomicField}))
