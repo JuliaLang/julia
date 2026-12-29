@@ -1093,38 +1093,17 @@ void _jl_mutex_init(jl_mutex_t *lock, const char *name) JL_NOTSAFEPOINT
 #endif
 }
 
-void _jl_mutex_wait(jl_task_t *self, jl_mutex_t *lock, int safepoint) JL_NO_SAFEPOINT_ANALYSIS
+// Wait until the lock is free and take it, parking the thread while it is held.
+static NOINLINE void _jl_mutex_acquire_slow(jl_task_t *self, jl_mutex_t *lock, int safepoint) JL_CANSAFEPOINT JL_NO_SAFEPOINT_ANALYSIS
 {
-    jl_task_t *owner = jl_atomic_load_relaxed(&lock->owner);
-    if (jl_mutex_owner(owner) == self) {
-        lock->count++;
-        return;
-    }
-#ifdef _COMPILER_TSAN_ENABLED_
-    __tsan_mutex_pre_divert(lock, 0);
-#endif
-    // Don't use JL_TIMING for instant acquires, results in large blowup of events
-    jl_profile_lock_start_wait(lock);
-    if (owner == NULL && jl_atomic_cmpswap(&lock->owner, &owner, self)) {
-        lock->count = 1;
-        jl_profile_lock_acquired(lock);
-#ifdef _COMPILER_TSAN_ENABLED_
-        __tsan_mutex_post_divert(lock, 0);
-#endif
-        return;
-    }
     JL_TIMING(LOCK_SPIN, LOCK_SPIN);
+    jl_task_t *owner;
     uint32_t idx = jl_mutex_park_idx(lock);
     while (1) {
         owner = jl_atomic_load_relaxed(&lock->owner);
         if (jl_mutex_owner(owner) == NULL) {
             // Owner slot is free -- grab it.
             if (jl_atomic_cmpswap(&lock->owner, &owner, self)) {
-                lock->count = 1;
-                jl_profile_lock_acquired(lock);
-#ifdef _COMPILER_TSAN_ENABLED_
-                __tsan_mutex_post_divert(lock, 0);
-#endif
                 return;
             }
             continue; // raced; retry
@@ -1150,9 +1129,33 @@ void _jl_mutex_wait(jl_task_t *self, jl_mutex_t *lock, int safepoint) JL_NO_SAFE
         if (safepoint)
             jl_gc_safe_leave(self->ptls, gc_state);
     }
+}
+
+// Inlined into its callers, so that taking a free lock needs no further call.
+STATIC_INLINE void _jl_mutex_acquire(jl_task_t *self, jl_mutex_t *lock, int safepoint) JL_CANSAFEPOINT JL_NO_SAFEPOINT_ANALYSIS
+{
+    jl_task_t *owner = jl_atomic_load_relaxed(&lock->owner);
+    if (jl_mutex_owner(owner) == self) {
+        lock->count++;
+        return;
+    }
+#ifdef _COMPILER_TSAN_ENABLED_
+    __tsan_mutex_pre_divert(lock, 0);
+#endif
+    // Don't use JL_TIMING for instant acquires, results in large blowup of events
+    jl_profile_lock_start_wait(lock);
+    if (__unlikely(owner != NULL || !jl_atomic_cmpswap(&lock->owner, &owner, self)))
+        _jl_mutex_acquire_slow(self, lock, safepoint);
+    lock->count = 1;
+    jl_profile_lock_acquired(lock);
 #ifdef _COMPILER_TSAN_ENABLED_
     __tsan_mutex_post_divert(lock, 0);
 #endif
+}
+
+void _jl_mutex_wait(jl_task_t *self, jl_mutex_t *lock, int safepoint) JL_NO_SAFEPOINT_ANALYSIS
+{
+    _jl_mutex_acquire(self, lock, safepoint);
 }
 
 static void jl_lock_frame_push(jl_task_t *self, jl_mutex_t *lock) JL_NOTSAFEPOINT
@@ -1182,19 +1185,7 @@ void _jl_mutex_lock(jl_task_t *self, jl_mutex_t *lock)
     __tsan_mutex_pre_lock(lock, __tsan_mutex_write_reentrant);
 #endif
     JL_SIGATOMIC_BEGIN_self();
-#ifndef _COMPILER_TSAN_ENABLED_
-    // The common case of `_jl_mutex_wait` without calling it: the lock is free.
-    jl_task_t *owner = jl_atomic_load_relaxed(&lock->owner);
-    if (__likely(owner == NULL && jl_atomic_cmpswap(&lock->owner, &owner, self))) {
-        lock->count = 1;
-        jl_profile_lock_start_wait(lock);
-        jl_profile_lock_acquired(lock);
-    }
-    else
-#endif
-    {
-        _jl_mutex_wait(self, lock, 1);
-    }
+    _jl_mutex_acquire(self, lock, 1);
     jl_lock_frame_push(self, lock);
 #ifdef _COMPILER_TSAN_ENABLED_
     __tsan_mutex_post_lock(lock, __tsan_mutex_write_reentrant, 1);
