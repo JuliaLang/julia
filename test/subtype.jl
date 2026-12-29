@@ -3957,3 +3957,25 @@ let unequal(a, b) = ccall(:jl_obviously_unequal, Cint, (Any, Any), a, b) != 0
     @test !unequal(Type{NTuple{N,Int} where N}, Type{Tuple{Vararg{Int}}})
     @test Type{NTuple{N,Int} where N} == Type{Tuple{Vararg{Int}}}
 end
+
+# A `Vararg` can be empty, and then its elements don't restrict `T`. `W` is a subtype of `A` and `B`
+let V = Vector
+    for (W, A, B) in Any[
+            (Tuple{V{Char}}, Tuple{V{T},Vararg{Ref{T}}} where T, Tuple{V,Vararg{Ref{Int}}}),
+            # `T` is not the length `N`
+            (Tuple{V{Char}}, Tuple{V{T},Vararg{Ref{T},N}} where {T,N}, Tuple{V,Vararg{Ref{Int}}}),
+            (Tuple{Ref{Tuple{}},V{Char}}, Tuple{Ref{NTuple{N,T}},V{T}} where {N,T}, Tuple{Ref{NTuple{N,Int}},V} where N),
+            # only one of the tuples is empty, also if both have the same `Vararg`
+            (Tuple{Tuple{Tuple{V{Char}},Tuple{V{Int},Int}}}, Tuple{Tuple{Tuple{V{S},Vararg{S}},Tuple{V{T},Vararg{T}}}} where {S,T},
+             Tuple{Tuple{Tuple{V,Vararg{Int}},Tuple{V,Vararg{Int}}}}),
+            (Tuple{Tuple{},Tuple{Char}}, Tuple{Tuple{Vararg{T}},Tuple{Vararg{T}}} where T, Tuple{Tuple{Vararg{Int}},Tuple{Vararg{Char}}}),
+            # the result with elements lacks `W`, too, and the one for `Int` in the `Union` never has any
+            (Tuple{V{Union{Int,Missing}},V{Int}}, Tuple{V{Union{Missing,T}},V,Vararg{Union{Int,Ref{T}}}} where T<:Signed,
+             Tuple{V{Union{Missing,T}},V{T},Vararg{Ref{T}}} where T),
+            # a member of the parameter of `Ref` has to stay equal
+            (Tuple{Ref{Union{Missing,Tuple{Int,Vararg{Int}}}},V{Int}}, Tuple{Ref{Union{Missing,Tuple{S,Vararg{S}} where S<:T}},V{T}} where T,
+             Tuple{Ref{Union{Missing,Tuple{T,Vararg{Union{T,U}}}}},V{T}} where {T,U<:V})]
+        @test W <: typeintersect(A, B)
+        @test W <: typeintersect(B, A)
+    end
+end

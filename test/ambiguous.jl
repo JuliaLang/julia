@@ -1662,4 +1662,11 @@ let ambig = Ref{Int32}(0),
 end
 @test_throws MethodError BottomGuardReplace.f(String[], Union{})
 
+# The first method also covers all calls with an empty `Vararg` here, so the second one is no match
+module VarargCover
+f(x::T, ys::T...) where {T<:Real} = 1
+f(x::T, ys::T...) where {T} = 2
+end
+@test length(Base.methods(VarargCover.f, Tuple{Real,Vararg{Int}})) == 1
+
 nothing

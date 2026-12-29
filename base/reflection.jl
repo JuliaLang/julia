@@ -1282,6 +1282,12 @@ function isambiguous(m1::Method, m2::Method; ambiguous_bottom::Bool=false)
         return true
     end
     if !(ti <: m1.sig && ti <: m2.sig)
+        # `typeintersect` joins tuples of different lengths to a single tuple type, which can
+        # be too large. So try them one by one.
+        tu = ccall(:jl_intersect_types, Any, (Any, Any), m1.sig, m2.sig)
+        if tu isa Union && any(t -> t <: m1.sig && t <: m2.sig && inner(t), uniontypes(tu))
+            return true
+        end
         # When type-intersection fails, it's often also not commutative. Thus
         # checking the reverse may allow detecting ambiguity solutions
         # correctly in more cases (and faster).
