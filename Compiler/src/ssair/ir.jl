@@ -353,6 +353,88 @@ function resize!(stmts::InstructionStream, len)
     return stmts
 end
 
+function Core.DebugInfo(di::DebugInfoStream, nstmts::Int, stmts::InstructionStream)
+    varnames, varlocs = collect_variables(di, stmts)
+    return DebugInfo(something(di.def), di.linetable, Core.svec(di.edges...),
+        ccall(:jl_compress_codelocs, Any, (Int32, Any, Int), di.firstline, di.codelocs, nstmts)::String,
+        varnames, varlocs)
+end
+
+# Whether `stmt` is still the statement that `info` was recorded for
+defines_variable(@nospecialize(stmt), info::CallInfo) =
+    info isa VariableInfo && (stmt isa PhiNode || stmt isa PhiCNode)
+
+# Collect the `VariableInfo` of `stmts` in the format of `DebugInfo`
+function collect_variables(di::DebugInfoStream, stmts::InstructionStream)
+    variables = VariableInfo[]
+    varlocs = Int32[]
+    for pc = 1:length(stmts.info)
+        info = stmts.info[pc]
+        defined = defines_variable(stmts.stmt[pc], info)
+        if getdebugidx(di, pc)[2] == 0
+            defined || continue
+            info = info::VariableInfo
+            i = 1
+            while i <= length(variables) && variables[i] !== info
+                i += 1
+            end
+            i > length(variables) && push!(variables, info)
+            push!(varlocs, pc, i)
+        elseif !defined
+            # This has the location of an inlined statement, but it may not be that statement
+            edge, epc = edge_debuginfo(di, pc)
+            if edge !== nothing && debug_variable(edge, epc) !== nothing
+                push!(varlocs, pc, 0)
+            end
+        end
+    end
+    isempty(varlocs) && return Core.svec(), ""
+    names = Any[var.name for var in variables]
+    return Core.svec(names...), ccall(:jl_pchar_to_string, Ref{String}, (Ptr{Int32}, Csize_t),
+                                      varlocs, sizeof(Int32) * length(varlocs))
+end
+
+nvariable_locations(di::DebugInfo) = Core.sizeof(di.varlocs) ÷ (2 * sizeof(Int32))
+
+# The `i`-th `(pc, index into di.varnames)` in `di.varlocs`
+function variable_location(di::DebugInfo, i::Int)
+    varlocs = di.varlocs
+    GC.@preserve varlocs begin
+        ptr = convert(Ptr{Int32}, ccall(:jl_string_ptr, Ptr{UInt8}, (Any,), varlocs))
+        return (Int(unsafe_load(ptr, 2i - 1)), Int(unsafe_load(ptr, 2i)))
+    end
+end
+
+# The index into `di.varnames` recorded for `pc`, or `nothing` if there is no entry
+function variable_index(di::DebugInfo, pc::Int)
+    lo, hi = 1, nvariable_locations(di)
+    while lo <= hi
+        mid = (lo + hi) >>> 1
+        varpc, var = variable_location(di, mid)
+        varpc == pc && return var
+        varpc < pc ? (lo = mid + 1) : (hi = mid - 1)
+    end
+    return nothing
+end
+
+"""
+    debug_variable(di::DebugInfo, pc::Int) -> name::Union{Symbol,Nothing}
+
+The name of the source variable whose value is defined by the statement at `pc`, if known.
+The variables of an inlined function are looked up in its own `DebugInfo`.
+"""
+function debug_variable(di::DebugInfo, pc::Int)
+    while true
+        var = variable_index(di, pc)
+        if var !== nothing
+            return var == 0 ? nothing : di.varnames[var]::Symbol
+        end
+        edge, epc = edge_debuginfo(di, pc)
+        edge === nothing && return nothing
+        di, pc = edge, epc
+    end
+end
+
 struct Instruction
     data::InstructionStream
     idx::Int

@@ -398,7 +398,8 @@ static jl_value_t *alloc_edges(arraylist_t *edges_list) JL_CANSAFEPOINT
         }
         codelocs = (jl_value_t*)jl_compress_codelocs(line, codelocs, nlocs);
         jledges2 = alloc_edges(edges_list2);
-        jl_value_t *debuginfo = jl_new_struct(jl_debuginfo_type, file, jl_nothing, jledges2, codelocs);
+        jl_value_t *debuginfo = jl_new_struct(jl_debuginfo_type, file, jl_nothing, jledges2, codelocs,
+                                              jl_emptysvec, jl_an_empty_string);
         jledges2 = NULL;
         jl_svecset(jledges, i, debuginfo);
         free(edges_list2);
@@ -491,7 +492,8 @@ static jl_debuginfo_t *jl_linetable_to_debuginfo(jl_array_t *codelocs_any, jl_ar
     }
     codelocs = (jl_value_t*)jl_compress_codelocs(topline, codelocs, nlocs);
     jledges = alloc_edges(&edges_list);
-    debuginfo = (jl_debuginfo_t*)jl_new_struct(jl_debuginfo_type, topfile, jl_nothing, jledges, codelocs);
+    debuginfo = (jl_debuginfo_t*)jl_new_struct(jl_debuginfo_type, topfile, jl_nothing, jledges, codelocs,
+                                               jl_emptysvec, jl_an_empty_string);
     JL_GC_POP();
     return debuginfo;
 }

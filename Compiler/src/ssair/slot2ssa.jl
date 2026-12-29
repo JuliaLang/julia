@@ -598,6 +598,8 @@ function construct_ssa!(ci::CodeInfo, ir::IRCode, sv::OptimizationState,
             continue
         end
 
+        slotname = ci.slotnames[idx]
+        var = slotname === Symbol("") ? NoCallInfo() : VariableInfo(slotname)
         @zone "CC: LIVENESS" (live = compute_live_ins(cfg, slot))
         for li in live.live_in_bbs
             push!(live_slots[li], idx)
@@ -615,7 +617,7 @@ function construct_ssa!(ci::CodeInfo, ir::IRCode, sv::OptimizationState,
                 vt = bbstate.vartable[idx]
                 phic_ssa = NewSSAValue(
                     insert_node!(ir, insertpoint,
-                        NewInstruction(node, vt.typ)).id - length(ir.stmts))
+                        NewInstruction(node, vt.typ, var, nothing, nothing)).id - length(ir.stmts))
                 undef_node = undef_ssaval = nothing
                 if vt.typ === Union{}
                     undef_ssaval = false
@@ -647,7 +649,7 @@ function construct_ssa!(ci::CodeInfo, ir::IRCode, sv::OptimizationState,
             @assert bbstate !== nothing
             vt = bbstate.vartable[idx]
             ssaval = NewSSAValue(insert_node!(ir,
-                first_insert_for_bb(code, cfg, block), NewInstruction(node, vt.typ)).id - length(ir.stmts))
+                first_insert_for_bb(code, cfg, block), NewInstruction(node, vt.typ, var, nothing, nothing)).id - length(ir.stmts))
             undef_node = undef_ssaval = nothing
             if vt.typ === Union{}
                 undef_ssaval = false

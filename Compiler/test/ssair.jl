@@ -1268,3 +1268,40 @@ function deleted_phi_before_phi()
     return b + t
 end
 @test deleted_phi_before_phi() == 12
+
+# phi nodes record the variable that they were inserted for
+function phi_variables(@nospecialize(f), @nospecialize(tt))
+    src = only(code_typed(f, tt; optimize=true, debuginfo=:source)).first
+    return Pair{Any,Union{Symbol,Nothing}}[stmt => Compiler.debug_variable(src.debuginfo, pc)
+        for (pc, stmt) in enumerate(src.code) if stmt isa Union{Core.PhiNode,Core.PhiCNode}]
+end
+names_of(vars) = Symbol[name for (_, name) in vars if name !== nothing]
+
+debugvar_loop(a) = (x = 0; for i in 1:3; x += a[]; end; x)
+let vars = phi_variables(debugvar_loop, (Base.RefValue{Any},))
+    @test :x in names_of(vars)
+end
+debugvar_ternary(a, b) = (b ? a[] : 1) + 1
+let vars = phi_variables(debugvar_ternary, (Base.RefValue{Any}, Bool))
+    @test !isempty(vars) && isempty(names_of(vars))
+end
+debugvar_catch(a) = (z = 1; try; z = a[]; error(); catch; end; z)
+let vars = phi_variables(debugvar_catch, (Base.RefValue{Any},))
+    @test any(((stmt, name),) -> stmt isa Core.PhiCNode && name === :z, vars)
+end
+# through inlining, both from the `IRCode` and from a cached `CodeInfo`
+@inline debugvar_inner(w) = (w2 = w; for i in 1:2; w2 += 1; end; w2)
+debugvar_outer(a) = (k = 0; for i in 1:3; k += debugvar_inner(a[]); a[] = k; end; k)
+let vars = phi_variables(debugvar_outer, (Base.RefValue{Any},))
+    @test issubset((:w2, :k), names_of(vars))
+end
+# the variables of an inlined function are only in its own `DebugInfo`
+let src = only(code_typed(debugvar_outer, (Base.RefValue{Any},); optimize=true, debuginfo=:source)).first
+    @test :w2 ∉ src.debuginfo.varnames
+    @test any(di -> :w2 in di.varnames, src.debuginfo.edges)
+end
+# variables with the same name are distinct
+debugvar_shadow(a) = (x = 0; for i in 1:3; x += a[]; let x = 1; while a[] === x; x += a[]; end; a[] = x; end; end; x)
+let src = only(code_typed(debugvar_shadow, (Base.RefValue{Any},); optimize=true, debuginfo=:source)).first
+    @test count(==(:x), src.debuginfo.varnames) == 2
+end

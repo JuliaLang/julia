@@ -351,6 +351,8 @@ typedef struct JL_GC_TRACKED_TYPE _jl_debuginfo_t {
     jl_value_t *linetable; // debuginfo, compressed string, or nothing
     jl_svec_t *edges; // Memory{DebugInfo}
     jl_value_t *codelocs; // String // Memory{UInt8} // compressed info
+    jl_svec_t *varnames; // Memory{Symbol} // the name of each variable in varlocs
+    jl_value_t *varlocs; // String // sorted pairs of Int32: (pc, index into varnames or 0)
 } jl_debuginfo_t;
 
 // the following mirrors `struct EffectsOverride` in `base/expr.jl`

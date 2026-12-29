@@ -142,6 +142,8 @@
 #    linetable::Any # (Union{Nothing,DebugInfo})
 #    edges::SimpleVector # Vector{DebugInfo}
 #    codelocs::String # compressed Vector{UInt8}
+#    varnames::SimpleVector # Vector{Symbol}
+#    varlocs::String # sorted pairs of Int32: (pc, index into varnames or 0)
 #end
 
 #struct GotoNode
@@ -759,9 +761,11 @@ eval(Core, quote
         return $(Expr(:new, :LineNumberNode, :l, :f))
     end
     DebugInfo(def::Union{Method,MethodInstance,Symbol}, linetable::Union{Nothing,DebugInfo,String}, edges::SimpleVector, codelocs::String) =
-        $(Expr(:new, :DebugInfo, :def, :linetable, :edges, :codelocs))
+        $(Expr(:new, :DebugInfo, :def, :linetable, :edges, :codelocs, Core.svec(), ""))
+    DebugInfo(def::Union{Method,MethodInstance,Symbol}, linetable::Union{Nothing,DebugInfo,String}, edges::SimpleVector, codelocs::String, varnames::SimpleVector, varlocs::String) =
+        $(Expr(:new, :DebugInfo, :def, :linetable, :edges, :codelocs, :varnames, :varlocs))
     DebugInfo(def::Union{Method,MethodInstance,Symbol}) =
-        $(Expr(:new, :DebugInfo, :def, nothing, Core.svec(), ""))
+        $(Expr(:new, :DebugInfo, :def, nothing, Core.svec(), "", Core.svec(), ""))
     SlotNumber(n::Int) = $(Expr(:new, :SlotNumber, :n))
     PhiNode(edges::Array{Int32, 1}, values::Array{Any, 1}) = $(Expr(:new, :PhiNode, :edges, :values))
     PiNode(@nospecialize(val), @nospecialize(typ)) = $(Expr(:new, :PiNode, :val, :typ))

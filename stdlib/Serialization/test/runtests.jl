@@ -1029,3 +1029,11 @@ end
     @test s.counter == 0
     @test isempty(s.backref_table)
 end
+
+# the variables of a `DebugInfo`
+let f(a) = (x = 0; for i in 1:3; x += a[]; end; x)
+    di = only(code_typed(f, (Base.RefValue{Any},); debuginfo=:source)).first.debuginfo
+    di2 = deserialize(seekstart((io = IOBuffer(); serialize(io, di); io)))
+    @test !isempty(di.varnames)
+    @test di2.varnames == di.varnames && di2.varlocs == di.varlocs
+end

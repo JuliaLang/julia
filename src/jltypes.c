@@ -4948,17 +4948,21 @@ void jl_init_types(void) JL_GC_DISABLED
     jl_debuginfo_type =
         jl_new_datatype(jl_symbol("DebugInfo"), core,
                         jl_any_type, jl_emptysvec,
-                        jl_perm_symsvec(4,
+                        jl_perm_symsvec(6,
                             "def",
                             "linetable",
                             "edges",
-                            "codelocs"),
-                        jl_svec(4,
+                            "codelocs",
+                            "varnames",
+                            "varlocs"),
+                        jl_svec(6,
                             jl_any_type, // union(jl_method_instance_type, jl_method_type, jl_symbol_type),
                             jl_any_type, // union(jl_nothing, jl_debuginfo_type)
                             jl_simplevector_type, // memory{debuginfo}
+                            jl_string_type,
+                            jl_simplevector_type, // memory{symbol}
                             jl_string_type),
-                        jl_emptysvec, 0, 0, 4);
+                        jl_emptysvec, 0, 0, 6);
     jl_debuginfo_type->name->mayinlinealloc = 0;
 
     jl_code_info_type =

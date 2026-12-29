@@ -24,6 +24,17 @@ end
 struct NoCallInfo <: CallInfo end
 add_edges_impl(::Vector{Any}, ::NoCallInfo) = nothing
 
+"""
+    info::VariableInfo <: CallInfo
+
+The source variable that a `PhiNode` or `PhiCNode` was inserted for. Each variable has a
+unique object, since different variables may have the same name.
+"""
+mutable struct VariableInfo <: CallInfo
+    const name::Symbol
+end
+add_edges_impl(::Vector{Any}, ::VariableInfo) = nothing
+
 # InferredCallResult is defined in types.jl with LocalInferenceResult
 
 struct ConcreteResult <: InferredCallResult

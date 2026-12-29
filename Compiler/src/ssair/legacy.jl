@@ -41,10 +41,26 @@ function inflate_ir!(ci::CodeInfo, sptypes::Vector{VarState}, argtypes::Vector{A
         ssavaluetypes = Any[ Any for _ = 1:ssavaluetypes::Int ]
     end
     info = CallInfo[NoCallInfo() for _ = 1:nstmts]
+    restore_variables!(info, code, ci.debuginfo)
     di = DebugInfoStream(nothing, ci.debuginfo, nstmts)
     stmts = InstructionStream(code, ssavaluetypes, info, di.codelocs, ci.ssaflags)
     meta = Expr[]
     return IRCode(stmts, cfg, di, argtypes, meta, sptypes, world_range(ci))
+end
+
+function restore_variables!(info::Vector{CallInfo}, code::Vector{Any}, di::DebugInfo)
+    variables = VariableInfo[VariableInfo(di.varnames[i]::Symbol) for i = 1:length(di.varnames)]
+    for pc = 1:length(code)
+        stmt = code[pc]
+        (stmt isa PhiNode || stmt isa PhiCNode) || continue
+        var = variable_index(di, pc)
+        if var === nothing
+            name = debug_variable(di, pc) # from an inlined function
+            name === nothing || (info[pc] = VariableInfo(name))
+        elseif var != 0
+            info[pc] = variables[var]
+        end
+    end
 end
 
 """
@@ -88,7 +104,7 @@ function replace_code_newstyle!(ci::CodeInfo, ir::IRCode)
         push!(ssaflags, IR_FLAG_NULL)
     end
     @assert debuginfo.codelocs === stmts.line "line table not from debuginfo"
-    ci.debuginfo = DebugInfo(debuginfo, length(code))
+    ci.debuginfo = DebugInfo(debuginfo, length(code), stmts)
     # Translate BB Edges to statement edges
     # (and undo normalization for now)
     for i = 1:length(code)

@@ -91,7 +91,7 @@ const TAGS = Any[
 const NTAGS = length(TAGS)
 @assert NTAGS == 255
 
-const ser_version = 31 # do not make changes without bumping the version #!
+const ser_version = 32 # do not make changes without bumping the version #!
 
 format_version(::AbstractSerializer) = ser_version
 format_version(s::Serializer) = s.version
@@ -1913,6 +1913,17 @@ function deserialize(s::AbstractSerializer, t::DataType)
         end
         return ccall(:jl_new_structv, Any, (Any, Ptr{Any}, UInt32), t, vflds, na)
     end
+end
+
+function deserialize(s::AbstractSerializer, ::Type{DebugInfo})
+    def = deserialize(s)
+    linetable = deserialize(s)
+    edges = deserialize(s)::SimpleVector
+    codelocs = deserialize(s)::String
+    format_version(s) < 32 && return DebugInfo(def, linetable, edges, codelocs)
+    varnames = deserialize(s)::SimpleVector
+    varlocs = deserialize(s)::String
+    return DebugInfo(def, linetable, edges, codelocs, varnames, varlocs)
 end
 
 function deserialize_dict(s::AbstractSerializer, T::Type{<:AbstractDict})

@@ -983,7 +983,7 @@ function retrieve_ir_for_inlining(mi::MethodInstance, ir::IRCode, preserve_local
         ir = copy(ir)
     end
     ir.debuginfo.def = mi
-    debuginfo = DebugInfo(ir.debuginfo, length(ir.stmts))
+    debuginfo = DebugInfo(ir.debuginfo, length(ir.stmts), ir.stmts)
     strip_untracked_coverage_effects!(mi, ir, debuginfo)
     # COMBAK this is not correct, we should make `InferenceResult` propagate `SpecInfo`
     spec_info = let m = mi.def::Method

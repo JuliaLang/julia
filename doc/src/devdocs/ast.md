@@ -877,6 +877,8 @@ struct Core.DebugInfo
     linetable::Union{Nothing,DebugInfo}
     edges::SimpleVector{DebugInfo}
     codelocs::String # compressed data
+    varnames::SimpleVector{Symbol}
+    varlocs::String # compressed data
 end
 mutable struct Core.Compiler.DebugInfoStream
     def::Union{Method,MethodInstance,Symbol}
@@ -906,6 +908,14 @@ end
 
   * `edges` : Vector of the unique DebugInfo for every function inlined into this (which
     recursively have the edges for everything inlined into them).
+
+  * `varnames`, `varlocs` : The source variables that `PhiNode`s and `PhiCNode`s were inserted
+    for. `varlocs` contains a pair of `Int32`s for each of these statements, in order: the index
+    of the statement, and an index into `varnames`. Distinct variables with the same name have
+    separate entries in `varnames`. The variables of inlined functions are not repeated here:
+    if a statement has no entry, it is looked up in `edges` in the same way as its line number.
+    An index of zero means that the statement has no variable, even if that lookup finds one.
+    See `Core.Compiler.debug_variable`.
 
   * `firstline` (when uncompressed to DebugInfoStream)
 
