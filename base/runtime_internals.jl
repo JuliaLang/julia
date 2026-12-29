@@ -258,6 +258,8 @@ const PARTITION_KIND_DECLARED           = 0x8
 const PARTITION_KIND_GUARD              = 0x9
 const PARTITION_KIND_UNDEF_CONST        = 0xa
 const PARTITION_KIND_BACKDATED_CONST    = 0xb
+const PARTITION_KIND_CYCLIC_EXPLICIT    = 0xc
+const PARTITION_KIND_CYCLIC_IMPORTED    = 0xd
 
 const PARTITION_FLAG_EXPORTED     = 0x10
 const PARTITION_FLAG_DEPRECATED   = 0x20
@@ -271,14 +273,19 @@ const PARTITION_MASK_FLAG         = 0x1f0
 const BINDING_FLAG_ANY_IMPLICIT_EDGES = 0x8
 
 const JL_MODULE_USING_REEXPORT = 0x1
+const JL_MODULE_IMPORT_ALLOW_CYCLE = 0x1
 
 is_defined_const_binding(kind::UInt8) = (kind == PARTITION_KIND_CONST || kind == PARTITION_KIND_CONST_IMPORT || kind == PARTITION_KIND_IMPLICIT_CONST || kind == PARTITION_KIND_BACKDATED_CONST)
 is_some_const_binding(kind::UInt8) = (is_defined_const_binding(kind) || kind == PARTITION_KIND_UNDEF_CONST)
-is_some_imported(kind::UInt8) = (kind == PARTITION_KIND_IMPLICIT_GLOBAL || kind == PARTITION_KIND_IMPLICIT_CONST || kind == PARTITION_KIND_EXPLICIT || kind == PARTITION_KIND_IMPORTED)
+is_some_imported(kind::UInt8) = (kind == PARTITION_KIND_IMPLICIT_GLOBAL || kind == PARTITION_KIND_IMPLICIT_CONST || kind == PARTITION_KIND_EXPLICIT || kind == PARTITION_KIND_IMPORTED || is_some_cyclic_imported(kind))
 is_some_implicit(kind::UInt8) = (kind == PARTITION_KIND_IMPLICIT_GLOBAL || kind == PARTITION_KIND_IMPLICIT_CONST || kind == PARTITION_KIND_GUARD || kind == PARTITION_KIND_FAILED)
+# An explicit import that lookups follow, which excludes cyclic ones
 is_some_explicit_imported(kind::UInt8) = (kind == PARTITION_KIND_EXPLICIT || kind == PARTITION_KIND_IMPORTED)
 is_some_binding_imported(kind::UInt8) = is_some_explicit_imported(kind) || kind == PARTITION_KIND_IMPLICIT_GLOBAL
-is_some_guard(kind::UInt8) = (kind == PARTITION_KIND_GUARD || kind == PARTITION_KIND_FAILED || kind == PARTITION_KIND_UNDEF_CONST)
+# An explicit import that is undefined because it is part of a cycle of imports
+is_some_cyclic_imported(kind::UInt8) = (kind == PARTITION_KIND_CYCLIC_EXPLICIT || kind == PARTITION_KIND_CYCLIC_IMPORTED)
+# A binding that is known to have no value
+is_some_guard(kind::UInt8) = (kind == PARTITION_KIND_GUARD || kind == PARTITION_KIND_FAILED || kind == PARTITION_KIND_UNDEF_CONST || is_some_cyclic_imported(kind))
 # A global variable: accessed through the binding's own value slot (typed, or `Any` if weakly declared).
 is_some_global(kind::UInt8) = (kind == PARTITION_KIND_GLOBAL || kind == PARTITION_KIND_DECLARED)
 
@@ -290,13 +297,7 @@ function lookup_binding_partition(world::UInt, b::Core.Binding, previous_partiti
     ccall(:jl_get_binding_partition_with_hint, Ref{Core.BindingPartition}, (Any, Any, UInt), b, previous_partition, world)
 end
 
-function convert(::Type{Core.Binding}, gr::Core.GlobalRef)
-    if isdefined(gr, :binding)
-        return gr.binding
-    else
-        return ccall(:jl_get_module_binding, Ref{Core.Binding}, (Any, Any, Cint), gr.mod, gr.name, true)
-    end
-end
+convert(::Type{Core.Binding}, gr::Core.GlobalRef) = gr.binding
 
 function lookup_binding_partition(world::UInt, gr::Core.GlobalRef)
     b = convert(Core.Binding, gr)
@@ -322,7 +323,10 @@ binding_kind(m::Module, s::Symbol) = binding_kind(lookup_binding_partition(tls_w
 """
     delete_binding(mod::Module, sym::Symbol)
 
-Force the binding `mod.sym` to be undefined again, allowing it be redefined.
+Delete the definition or explicit import of `mod.sym`, allowing it to be redefined.
+Unless a module that `mod` is `using` provides a binding of the same name, this makes
+`mod.sym` undefined.
+
 Note that this operation is very expensive, requiring a full scan of all code in the system,
 as well as potential recompilation of any methods that (may) have used binding
 information.
@@ -405,6 +409,8 @@ function fieldname(t::DataType, i::Integer)
 end
 
 fieldname(t::UnionAll, i::Integer) = fieldname(unwrap_unionall(t), i)
+fieldname(t::Core.TypeEgal, i::Integer) = fieldname(typeof(type_parameter(t)), i)
+fieldname(::TypeEq, ::Integer) = throw(ArgumentError("type does not have definite field names"))
 fieldname(t::Type{<:Tuple}, i::Integer) =
     i < 1 || i > fieldcount(t) ? throw(BoundsError(t, i)) : Int(i)
 
@@ -433,6 +439,8 @@ julia> fieldnames(Tuple{String,Int})
 fieldnames(t::DataType) = (fieldcount(t); # error check to make sure type is specific enough
                            (_fieldnames(t)...,))::Tuple{Vararg{Symbol}}
 fieldnames(t::UnionAll) = fieldnames(unwrap_unionall(t))
+fieldnames(t::Core.TypeEgal) = fieldnames(typeof(type_parameter(t)))
+fieldnames(::TypeEq) = throw(ArgumentError("type does not have a definite number of fields"))
 fieldnames(::Core.TypeofBottom) =
     throw(ArgumentError("The empty type does not have field names since it does not have instances."))
 fieldnames(t::Type{<:Tuple}) = ntuple(identity, fieldcount(t))
@@ -631,8 +639,8 @@ struct DataTypeLayout
     # arrayelem_isatomic : 1;
     # arrayelem_islocked : 1;
     # isbitsegal : 1;
-    # unused_bits : 3;
-    # padding : 5;
+    # unused_bits : 7;
+    # padding : 1;
 end
 
 function DataTypeLayout(dt::DataType)
@@ -856,6 +864,11 @@ end
 
 ismutabletypename(tn::Core.TypeName) = tn.flags & 0x2 == 0x2
 
+# instances hold data that the Julia-visible fields do not describe (C-only fields after
+# them, an opaque layout, or trailing variable-sized data), so only the runtime can allocate
+# them (`Expr(:new)` throws)
+datatype_hashiddenfields(dt::DataType) = (@_total_meta; dt.name.flags & 0x8 == 0x8)
+
 """
     isstructtype(T)::Bool
 
@@ -941,10 +954,8 @@ Determine whether type `T` is a [`Tuple`](@ref) that could appear as a type
 signature in dispatch.  For this to be true, every element of the tuple type
 must be either:
 - [concrete](@ref isconcretetype) but not a [kind type](@ref Base.iskindtype)
-- the egality kind `Core.TypeEgal{U}` with no free type variables in `U` (a
-  `Type{U}` slot is not enough, since it also admits `==`-equal but non-`===`
-  argument values; `Type{Union{}}` is the exception, the bottom object being
-  unique)
+- the egality kind `Core.TypeEgal{U}`
+- `Type{Union{}}` or `typeof(Union{})`, since these all represent the same singleton
 
 !!! note
     A dispatch tuple is relevant for method dispatch because it has no inhabited
@@ -1268,6 +1279,7 @@ julia> structinfo(Base.Filesystem.StatStruct)
 """
 fieldoffset(x::DataType, idx::Integer) = (@_foldable_meta; ccall(:jl_get_field_offset, Csize_t, (Any, Cint), x, idx))
 fieldoffset(x::DataType, name::Symbol) = fieldoffset(x, fieldindex(x, name))
+fieldoffset(x::Core.TypeEgal, idx::Union{Integer,Symbol}) = fieldoffset(typeof(type_parameter(x)), idx)
 
 """
     fieldtype(T, name::Symbol | index::Int)
@@ -1338,9 +1350,11 @@ function fieldindex(t::UnionAll, name::Symbol, err::Bool=true)
     return _fieldindex(t, name, err)
 end
 
-function fieldindex(t::Union, name::Symbol, err::Bool=true)
+function fieldindex(t::Union{Union,TypeEq,Core.TypeofBottom}, name::Symbol, err::Bool=true)
     return _fieldindex(t, name, err)
 end
+
+fieldindex(t::Core.TypeEgal, name::Symbol, err::Bool=true) = fieldindex(typeof(type_parameter(t)), name, err)
 
 function _fieldindex(@nospecialize(t), name::Symbol, err::Bool)
     idx = _fieldindex_noerror(t, name)
@@ -1381,12 +1395,12 @@ function datatype_fieldcount(t::DataType)
     elseif isabstracttype(t)
         return nothing
     end
+    # Equivalent to length(t.types), but `t.types` is lazy and we do not want
+    # to be forced to compute it (nor can inference assume it is defined).
     if t.name === Tuple.name
         isvatuple(t) && return nothing
-        return length(t.types)
+        return length(t.parameters)
     end
-    # Equivalent to length(t.types), but `t.types` is lazy and we do not want
-    # to be forced to compute it.
     return length(t.name.names)
 end
 
@@ -1459,11 +1473,17 @@ function fieldcount(@nospecialize t)
     if t === Union{}
         throw(ArgumentError("The empty type does not have a well-defined number of fields since it does not have instances."))
     end
+    if t isa Core.TypeEgal
+        return nfields(type_parameter(t))
+    end
     t = unwrap_unionall(t)
     if t isa Union
         fcount = _fieldcount_noerror(t)
         fcount === nothing && throw(ArgumentError("type does not have a definite number of fields"))
         return fcount
+    end
+    if t isa TypeEq
+        throw(ArgumentError("type does not have a definite number of fields"))
     end
     if !(t isa DataType)
         throw(TypeError(:fieldcount, DataType, t))
@@ -1500,6 +1520,7 @@ julia> fieldtypes(Foo)
 ```
 """
 fieldtypes(@nospecialize T::Type) = (@_foldable_meta; ntupleany(i -> fieldtype(T, i), fieldcount(T)))
+fieldtypes(T::Core.TypeEgal) = fieldtypes(typeof(type_parameter(T)))
 
 # return all instances, for types that can be enumerated
 
@@ -1520,6 +1541,7 @@ julia> instances(Color)
 function instances end
 
 function to_tuple_type(@nospecialize(t))
+    @_terminates_locally_meta
     if isa(t, Tuple) || isa(t, AbstractArray) || isa(t, SimpleVector)
         t = Tuple{t...}
     end
@@ -1545,6 +1567,39 @@ function signature_type(@nospecialize(f), @nospecialize(argtypes))
     ft = Core.Typeof(f)
     u = unwrap_unionall(argtypes)::DataType
     return rewrap_unionall(Tuple{ft, u.parameters...}, argtypes)
+end
+
+"""
+    Base.hint_call_signature(sig::Type)
+
+Rewrite a precompile hint `sig` for compatibility. In particular, this rewrites
+Type{} signatures to TypeEgal{} to handle precompile statements emitted by previous
+versions of Julia that lacked `TypeEgal`.
+"""
+function hint_call_signature(@nospecialize(sig::Type))
+    (isa(sig, DataType) && sig.name === Tuple.name) || return sig
+    params = sig.parameters
+    newparams = nothing
+    for i = 1:length(params)
+        p = params[i]
+        if p === Core.TypeofBottom
+            q = Type{Union{}}
+        elseif isTypeEq(p) && !has_free_typevars(p) && type_parameter(p) !== Union{}
+            q = Core.TypeEgal{type_parameter(p)}
+        else
+            continue
+        end
+        if newparams === nothing
+            # copied without a splat: this is reachable from `Base.__init__`, through
+            # `atexit`, so that `--trim` has to resolve every call in it
+            newparams = Vector{Any}(undef, length(params))
+            for j = 1:length(params)
+                newparams[j] = params[j]
+            end
+        end
+        newparams[i] = q
+    end
+    return newparams === nothing ? sig : Tuple{newparams...}
 end
 
 function get_methodtable(m::Method)
@@ -1722,6 +1777,11 @@ end
 
 Return the method table for `f`.
 
+The returned methods correspond to calls to the callable object `f` itself.
+For a type, these are its constructor methods. For example, `methods(T)` and
+`methods(T{Int})` list the constructors for `T` and `T{Int}`, respectively.
+See [Methods](@ref) and [Constructors](@ref man-constructors).
+
 If `types` is specified, return an array of methods whose types match.
 If `module` is specified, return an array of methods defined in that module.
 A list of modules can also be specified as an array or set.
@@ -1793,8 +1853,9 @@ end
 hasgenerator(m::Method) = isdefined(m, :generator)
 hasgenerator(m::Core.MethodInstance) = hasgenerator(m.def::Method)
 
-function _uncompressed_ir(m::Method)
-    s = m.source
+# The result must not be modified: it can be the method's own source, since the interpreter
+# replaces `m.source` by the uncompressed code (see `jl_code_or_ci_for_interpreter`).
+function _uncompressed_ir(m::Method, @nospecialize(s = m.source))
     if s isa String
         s = ccall(:jl_uncompress_ir, Ref{CodeInfo}, (Any, Ptr{Cvoid}, Any), m, C_NULL, s)
     end
@@ -1802,7 +1863,7 @@ function _uncompressed_ir(m::Method)
 end
 
 _uncompressed_ir(codeinst::CodeInstance, s::String) =
-    ccall(:jl_uncompress_ir, Ref{CodeInfo}, (Any, Any, Any), codeinst.def.def::Method, codeinst, s)
+    ccall(:jl_uncompress_ir, Ref{CodeInfo}, (Any, Any, Any), get_ci_mi(codeinst).def::Method, codeinst, s)
 
 function get_ci_mi(codeinst::CodeInstance)
     def = codeinst.def
@@ -1865,7 +1926,14 @@ function may_invoke_generator(method::Method, @nospecialize(atype), sparams::Sim
     # For now, only handle the (common, generated by the frontend case) that the
     # generator only has one method
     generator = method.generator
-    isa(generator, Core.GeneratedFunctionStub) || return false
+    firstarg = if isa(generator, Core.GeneratedFunctionStub)
+        1
+    elseif isdefinedglobal(Base, :SyntaxGeneratedFunctionStub) &&
+            isa(generator, Base.SyntaxGeneratedFunctionStub)
+        2
+    else
+        return false
+    end
     tt = Tuple{typeof(generator.gen), Vararg{Any}}
     gen_mthds = _methods_by_ftype(tt, #=lim=#1, method.primary_world)
     gen_mthds isa Vector || return false
@@ -1878,9 +1946,8 @@ function may_invoke_generator(method::Method, @nospecialize(atype), sparams::Sim
     nslots = ccall(:jl_ir_nslots, Int, (Any,), code)
     at = unwrap_unionall(atype)
     at isa DataType || return false
-    (nslots >= 1 + length(sparams) + length(at.parameters)) || return false
+    (nslots >= firstarg + length(sparams) + length(at.parameters)) || return false
 
-    firstarg = 1
     for i = 1:nsparams
         if isa(sparams[i], SimpleVector)
             if (ast_slotflag(code, firstarg + i) & SLOT_USED) != 0
@@ -1991,47 +2058,58 @@ hasintersect(@nospecialize(a), @nospecialize(b)) = typeintersect(a, b) !== Botto
 
 # high-level, more convenient method lookup functions
 
-function visit(f, mt::Core.MethodTable)
-    mt.defs !== nothing && visit(f, mt.defs)
+function visit(f::F, mt::Core.MethodTable) where F
+    defs = mt.defs
+    defs === nothing || visit_typemap(f, defs)
     nothing
 end
-function visit(f, mc::Core.TypeMapLevel)
-    function avisit(f, e::Memory{Any})
-        # slot 1 holds the smallintset index; key/value pairs follow, so values
-        # live on the odd slots starting at 3 (see mtcache layout in src/typemap.c)
-        for i in 3:2:length(e)
-            isassigned(e, i) || continue
-            ei = e[i]
-            if ei isa Memory{Any}
-                for j in 3:2:length(ei)
-                    isassigned(ei, j) || continue
-                    visit(f, ei[j])
-                end
-            else
-                visit(f, ei)
+# a typemap node is either a `TypeMapEntry` list or a `TypeMapLevel`
+function visit_typemap(f::F, @nospecialize(node)) where F
+    if node isa Core.TypeMapEntry
+        visit(f, node)
+    else
+        visit(f, node::Core.TypeMapLevel)
+    end
+    nothing
+end
+function visit_typemap_table(f::F, e::Memory{Any}) where F
+    # slot 1 holds the smallintset index; key/value pairs follow, so values
+    # live on the odd slots starting at 3 (see mtcache layout in src/typemap.c)
+    for i in 3:2:length(e)
+        isassigned(e, i) || continue
+        ei = e[i]
+        if ei isa Memory{Any}
+            for j in 3:2:length(ei)
+                isassigned(ei, j) || continue
+                visit_typemap(f, ei[j])
             end
+        else
+            visit_typemap(f, ei)
         end
     end
-    if mc.targ !== nothing
-        avisit(f, mc.targ::Memory{Any})
-    end
-    if mc.arg1 !== nothing
-        avisit(f, mc.arg1::Memory{Any})
-    end
-    if mc.tname !== nothing
-        avisit(f, mc.tname::Memory{Any})
-    end
-    if mc.name1 !== nothing
-        avisit(f, mc.name1::Memory{Any})
-    end
-    mc.list !== nothing && visit(f, mc.list)
-    mc.any !== nothing && visit(f, mc.any)
     nothing
 end
-function visit(f, d::Core.TypeMapEntry)
-    while d !== nothing
+function visit(f::F, mc::Core.TypeMapLevel) where F
+    targ = mc.targ
+    targ === nothing || visit_typemap_table(f, targ::Memory{Any})
+    arg1 = mc.arg1
+    arg1 === nothing || visit_typemap_table(f, arg1::Memory{Any})
+    tname = mc.tname
+    tname === nothing || visit_typemap_table(f, tname::Memory{Any})
+    name1 = mc.name1
+    name1 === nothing || visit_typemap_table(f, name1::Memory{Any})
+    list = mc.list
+    list === nothing || visit(f, list::Core.TypeMapEntry)
+    any = mc.any
+    any === nothing || visit_typemap(f, any)
+    nothing
+end
+function visit(f::F, d::Core.TypeMapEntry) where F
+    while true
         f(d.func)
-        d = d.next
+        next = d.next
+        next === nothing && break
+        d = next::Core.TypeMapEntry
     end
     nothing
 end
@@ -2073,8 +2151,15 @@ function length(mt::Core.MethodTable)
 end
 isempty(mt::Core.MethodTable) = (mt.defs === nothing)
 
-uncompressed_ir(m::Method) = isdefined(m, :source) ? _uncompressed_ir(m) :
-                             isdefined(m, :generator) ? error("Method is @generated; try `code_lowered` instead.") :
-                             error("Code for this Method is not available.")
+# This is always a new object. The caller may modify it and its statements, but not the
+# constants in them (such as quoted expressions), which the method still uses.
+function uncompressed_ir(m::Method)
+    if isdefined(m, :source)
+        s = m.source
+        return s isa CodeInfo ? copy(s) : _uncompressed_ir(m, s)
+    end
+    isdefined(m, :generator) && error("Method is @generated; try `code_lowered` instead.")
+    error("Code for this Method is not available.")
+end
 
 has_image_globalref(m::Method) = ccall(:jl_ir_flag_has_image_globalref, Bool, (Any,), m.source)

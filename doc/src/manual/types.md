@@ -274,7 +274,7 @@ primitive type Float16 <: AbstractFloat 16 end
 primitive type Float32 <: AbstractFloat 32 end
 primitive type Float64 <: AbstractFloat 64 end
 
-primitive type Bool <: Integer 8 end
+primitive type Bool <: Integer 1 end
 primitive type Char <: AbstractChar 32 end
 
 primitive type Int8    <: Signed   8 end
@@ -299,28 +299,35 @@ primitive type «name» <: «supertype» «bits» end
 The number of bits gives the declared logical width of the primitive type, and the name gives the
 new type a name. A primitive type can optionally be declared to be a subtype of some supertype. If a
 supertype is omitted, then the type defaults to having `Any` as its immediate supertype. The
-declaration of [`Bool`](@ref) above therefore means that a boolean value has a logical width of eight
-bits, and has [`Integer`](@ref) as its immediate supertype. Primitive types continue to use
-byte-rounded storage, so `sizeof(T)` rounds their storage size up to a whole number of bytes even
-when their logical width is not a multiple of 8 bits. Use `Core.bitsizeof(T)` to query the declared
-logical width.
+declaration of [`Bool`](@ref) above therefore means that a boolean value has a logical width of one
+bit, and has [`Integer`](@ref) as its immediate supertype. A primitive type of `N` bits keeps
+its value in the first `cld(N, 8)` bytes. Its alignment is that of the smallest of `Int8`,
+`Int16`, `Int32` and `Int64` that holds those bytes, or that of `Int128` if none does, and
+`sizeof(T)` rounds the value bytes up to a multiple of that alignment; it always equals
+`Base.elsize(Array{T})`. Up to 64 bits this is the layout the platform's C ABI gives
+`_BitInt(N)`. Wider types can differ: x86-64 aligns `_BitInt(128)` to 8 bytes, but
+`primitive type T 128 end`, like `UInt128` and C's `unsigned __int128`, to 16; so `_BitInt(136)`
+takes 24 bytes where a 136-bit primitive type takes 32. Bits past the declared width are padding
+and take no part in comparison or hashing. Only those of a [`Bool`](@ref) are not padding: they are
+always zero, and `reinterpret` converts between a `Bool` and the byte that it is stored in.
+Use [`bitsizeof(T)`](@ref bitsizeof) to query the declared logical
+width — for `primitive type T 24 end`, `bitsizeof(T)` is 24 while `sizeof(T)` is 4.
 
 Non-byte primitive widths are accepted, but remain an expert-only feature. They are more likely to
-expose compiler, runtime, or ABI bugs than the standard built-in primitive widths, and arrays still
-use byte-rounded element storage rather than packed bit layouts. Therefore, boolean values, although
-they really need just a single bit, should still use the built-in eight-bit [`Bool`](@ref) unless
+expose compiler, runtime, or ABI bugs than the standard built-in primitive widths, and arrays store
+each element in `sizeof(T)` bytes rather than packing bits. Therefore, boolean values, although
+they really need just a single bit, should still use the built-in [`Bool`](@ref) unless
 you are deliberately working with these expert-only semantics.
 
-The types [`Bool`](@ref), [`Int8`](@ref) and [`UInt8`](@ref) all have identical representations:
-they are eight-bit chunks of memory. Since Julia's type system is nominative, however, they
-are not interchangeable despite having identical structure. A fundamental difference between
-them is that they have different supertypes: [`Bool`](@ref)'s direct supertype is [`Integer`](@ref),
-[`Int8`](@ref)'s is [`Signed`](@ref), and [`UInt8`](@ref)'s is [`Unsigned`](@ref). All other
-differences between [`Bool`](@ref), [`Int8`](@ref), and [`UInt8`](@ref) are matters of
+The types [`Int8`](@ref) and [`UInt8`](@ref) have identical representations: they are eight-bit
+chunks of memory. Since Julia's type system is nominative, however, they are not interchangeable
+despite having identical structure. A fundamental difference between them is that they have different
+supertypes: [`Int8`](@ref)'s direct supertype is [`Signed`](@ref), and [`UInt8`](@ref)'s is
+[`Unsigned`](@ref). All other differences between [`Int8`](@ref) and [`UInt8`](@ref) are matters of
 behavior -- the way functions are defined to act when given objects of these types as
 arguments. This is why a nominative type system is necessary: if structure determined type,
-which in turn dictates behavior, then it would be impossible to make [`Bool`](@ref) behave
-any differently than [`Int8`](@ref) or [`UInt8`](@ref).
+which in turn dictates behavior, then it would be impossible to make [`Int8`](@ref) behave
+any differently than [`UInt8`](@ref).
 
 ## Composite Types
 

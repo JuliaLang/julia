@@ -192,6 +192,24 @@ $(DEPOT_PATH[1])/logs/repl_history.jl
 ### [`JULIA_MAX_NUM_PRECOMPILE_FILES`](@id JULIA_MAX_NUM_PRECOMPILE_FILES)
 
 Sets the maximum number of different instances of a single package that are to be stored in the precompile cache (default = 10).
+Cache files that a running session has loaded are not removed, so a package can have more files
+than this while those sessions run.
+
+### [`JULIA_OBJCACHE`](@id JULIA_OBJCACHE)
+
+Julia keeps machine code compiled by the JIT in a native code cache, so that later sessions
+that compile the same code can load it instead. Setting `JULIA_OBJCACHE` to `0` disables the
+cache.
+
+The cache is stored in `cache/v<major>.<minor>/objcache-lmdb1/<target>` in the first depot of
+[`JULIA_DEPOT_PATH`](@ref JULIA_DEPOT_PATH), or in the directory given by
+`JULIA_OBJCACHE_PATH`. It is disabled on network and cluster file systems, and on Linux on
+FUSE mounts. `JULIA_OBJCACHE_PATH` can name a directory on a local file system instead.
+
+`JULIA_OBJCACHE_CAPACITY` sets the size in bytes at which the least recently used entries
+start to be removed (512 MiB by default, 32 MiB on 32-bit systems). The file keeps its size
+after entries are removed; `Base.Experimental.prune_objcache` removes the entries not used
+recently and writes a smaller copy of the file, for example to save between CI jobs.
 
 ### [`JULIA_VERBOSE_LINKING`](@id JULIA_VERBOSE_LINKING)
 
@@ -319,17 +337,6 @@ Specify the file or directory containing the certificate authority roots. See [`
 
 ## External applications
 
-### [`JULIA_SHELL`](@id JULIA_SHELL)
-
-The absolute path of the shell with which Julia should execute external commands
-(via `Base.repl_cmd()`). Defaults to the environment variable `$SHELL`, and
-falls back to `/bin/sh` if `$SHELL` is unset.
-
-!!! note
-
-    On Windows, this environment variable is ignored, and external commands are
-    executed directly.
-
 ### [`JULIA_EDITOR`](@id JULIA_EDITOR)
 
 The editor returned by `InteractiveUtils.editor()` and used in, e.g., [`InteractiveUtils.edit`](@ref),
@@ -340,6 +347,12 @@ over `$EDITOR`. If none of these environment variables is set, then the editor
 is taken to be `open` on Windows and OS X, or `/etc/alternatives/editor` if it
 exists, or `emacs` otherwise.
 
+The value is split into the command and its arguments like a shell command line (see
+[`Base.shell_split`](@ref)), without invoking a shell. It may therefore include flags, as in
+`emacs -nw`, but spaces and backslashes in a path must be quoted or escaped. For example, the
+Windows path `C:\Vim\vim.exe` must be written as `C:\\Vim\\vim.exe`, `'C:\Vim\vim.exe'` or
+`C:/Vim/vim.exe`.
+
 To use Visual Studio Code on Windows, set `$JULIA_EDITOR` to `code.cmd`.
 
 ## Parallelization
@@ -347,7 +360,9 @@ To use Visual Studio Code on Windows, set `$JULIA_EDITOR` to `code.cmd`.
 ### [`JULIA_CPU_THREADS`](@id JULIA_CPU_THREADS)
 
 Overrides the global variable [`Base.Sys.CPU_THREADS`](@ref), the number of
-logical CPU cores available.
+logical CPU cores available. It also caps [`Sys.EFFECTIVE_CPU_THREADS`](@ref), which is
+what `auto` means for `--threads`, `--procs` and [`JULIA_NUM_THREADS`](@ref JULIA_NUM_THREADS),
+and which bounds the default number of GC threads.
 
 ### [`JULIA_WORKER_TIMEOUT`](@id JULIA_WORKER_TIMEOUT)
 
@@ -363,7 +378,7 @@ non-positive integer, or if the number of CPU threads cannot be determined
 through system calls, then the number of threads is set to `1`.
 
 If `$JULIA_NUM_THREADS` is set to `auto`, then the number of threads will be set
-to the number of CPU threads. It can also be set to a comma-separated string to
+to [`Sys.EFFECTIVE_CPU_THREADS`](@ref). It can also be set to a comma-separated string to
 specify the size of the `:default` and `:interactive` [threadpools](@ref
 man-threadpools), respectively:
 ```bash
@@ -406,11 +421,7 @@ Sets the number of threads used by Garbage Collection. If unspecified is set to 
 
 An unsigned 32-bit integer that sets the number of threads used by image
 compilation in this Julia process. The value of this variable may be
-ignored if the module is a small module. If left unspecified, the smaller
-of the value of [`JULIA_CPU_THREADS`](@ref JULIA_CPU_THREADS) or half the
-number of logical CPU cores is used in its place.
-On 32-bit platforms the image is still split into this many shards, but they
-are compiled one at a time to bound memory use.
+ignored if the module is a small module.
 
 During parallel package precompilation, workers additionally coordinate their
 CPU usage through a shared token pool sized by
@@ -426,10 +437,22 @@ A boolean value that determines if detailed timing information is printed during
 
 If set to anything besides `0`, then Julia's thread policy is consistent with
 running on a dedicated machine: each thread in the default threadpool is
-affinitized.  [Interactive threads](@ref man-threadpools) remain under the
-control of the operating system scheduler.
+pinned to its own CPU, in order, from the CPUs the process is allowed to run on
+(on platforms that support thread affinity, i.e. not macOS). Requesting more
+default-pool threads than there are such CPUs is an error.
+[Interactive threads](@ref man-threadpools) remain under the control of the
+operating system scheduler.
 
 Otherwise, Julia lets the operating system handle thread policy.
+
+### [`JULIA_COPY_STACKS`](@id JULIA_COPY_STACKS)
+
+If set to `1` or `yes`, tasks created without an explicit stack size do not get a stack of their
+own. Instead, they run on the native stack of the thread, which is saved and restored by copying
+on each task switch. This is intended for embedding scenarios where other code requires running
+on the thread's native stack, such as the JVM. It is generally discouraged, since among other
+things each task then stays on the thread it first runs on. Defaults to `0` (or `no`); any other
+value is an error.
 
 ## Garbage Collection
 
@@ -444,7 +467,7 @@ Forces garbage collection if memory usage is higher than the given value. The va
     - M  (mebibytes)
     - G  (gibibytes)
     - T  (tebibytes)
-    - %  (percentage of physical memory)
+    - %  (percentage of physical memory, or of the cgroup memory limit if lower)
 
 For example, `JULIA_HEAP_SIZE_HINT=1G` would provide a 1 GB heap size hint to the garbage collector.
 
@@ -561,6 +584,23 @@ A few special features are supported:
 
 ## Debugging and profiling
 
+### [`JULIA_PKGIMAGE_DLOPEN`](@id JULIA_PKGIMAGE_DLOPEN)
+
+On macOS, Julia maps package images directly to speed up package loading.
+Julia's backtraces and profiler can still identify package code, but LLDB,
+Instruments and macOS crash reports rely on the system dynamic loader.
+To make package code visible to these tools, start Julia with
+
+```sh
+JULIA_PKGIMAGE_DLOPEN=1 julia
+```
+
+Any nonempty value other than `0` makes Julia load package images with `dlopen`.
+This variable has no effect on other operating systems.
+
+!!! compat "Julia 1.15"
+    This environment variable requires Julia 1.15 or later.
+
 ### [`JULIA_DEBUG`](@id JULIA_DEBUG)
 
 Enable debug logging for a file or module, see [`Logging`](@ref man-logging) for more information.
@@ -606,11 +646,12 @@ event listener for just-in-time (JIT) profiling.
     This environment variable only has an effect if Julia was compiled with JIT
     profiling support, using either
     * Intel's [VTune™ Amplifier](https://software.intel.com/en-us/vtune)
-      (`USE_INTEL_JITEVENTS` set to `1` in the build configuration), or
+      (`USE_INTEL_JITEVENTS` set to `1` in the build configuration). This integration is enabled
+      by default on x86-64 Linux.
     * [OProfile](https://oprofile.sourceforge.io/news/) (`USE_OPROFILE_JITEVENTS` set to `1`
       in the build configuration).
     * [Perf](https://perf.wiki.kernel.org) (`USE_PERF_JITEVENTS` set to `1`
-      in the build configuration). This integration is enabled by default.
+      in the build configuration). This integration is enabled by default on Linux.
 
 ### [`ENABLE_GDBLISTENER`](@id ENABLE_GDBLISTENER)
 

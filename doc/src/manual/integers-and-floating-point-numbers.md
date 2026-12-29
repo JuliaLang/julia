@@ -30,7 +30,7 @@ The following are Julia's primitive numeric types:
 | [`UInt64`](@ref)  |         | 64             | 0              | 2^64 - 1      |
 | [`Int128`](@ref)  | ✓       | 128            | -2^127         | 2^127 - 1     |
 | [`UInt128`](@ref) |         | 128            | 0              | 2^128 - 1     |
-| [`Bool`](@ref)    | N/A     | 8              | `false` (0)    | `true` (1)    |
+| [`Bool`](@ref)    | N/A     | 1              | `false` (0)    | `true` (1)    |
 
   * **Floating-point types:**
 
@@ -629,7 +629,8 @@ julia> typeof(y)
 BigInt
 ```
 
-The default precision (in number of bits of the significand) and rounding mode of [`BigFloat`](@ref)
+The default precision (in number of bits of the significand, initially 256, see
+[`precision(BigFloat)`](@ref precision)) and rounding mode of [`BigFloat`](@ref)
 operations can be changed globally by calling [`setprecision`](@ref) and [`setrounding`](@ref),
 and all further calculations will take these changes into account. Alternatively, the precision
 or the rounding can be changed only within the execution of a particular block of code by using

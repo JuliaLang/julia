@@ -189,6 +189,7 @@ end
             @test lcm(T[-2]) ⟷ T(2)
             @test lcm(T[4, -6]) ⟷ T(12)
             @test lcm(T[-4, -6]) ⟷ T(12)
+            T <: Base.BitSigned && @test_throws OverflowError lcm(T[typemin(T)])
         end
 
         @test lcm(T[2, 4, 6]) ⟷ T(12)
@@ -363,6 +364,11 @@ end
             @test (a % T) * b == 1
         end
     end
+    # `Type{Union{}}` dispatches to its own method, which throws, instead of matching `Type{T}` methods
+    for n in (3, big(3))
+        @test_throws MethodError(invmod, (n, Union{})) invmod(n, Union{})
+        @test which(invmod, (typeof(n), Type{Union{}})).sig == Tuple{typeof(invmod), Any, Type{Union{}}, Vararg}
+    end
 end
 
 @testset "powermod" begin
@@ -414,6 +420,9 @@ end
     @test prevpow(Int64(10), Int64(1234567890123456789)) === Int64(1000000000000000000)
     @test prevpow(10, 101.0) === 100
     @test prevpow(10.0, 101) === 100.0
+    # the logarithm is rounded up to the exponent of a power that overflows
+    @test prevpow(Int64(8), typemax(Int64)) === Int64(8)^20
+    @test prevpow(UInt64(4), typemax(UInt64)) === UInt64(4)^31
     @test_throws DomainError prevpow(0, 3)
     @test_throws DomainError prevpow(3, 0)
 
@@ -804,6 +813,22 @@ end
         # Arguments of different Integer types do not lead to computation of
         # generalized binomial coefficient (issue #54296)
         @test @inferred(binomial(Int64(5), T(2))) === Int64(10)
+
+        # negative n where k - 1 - n overflows (issue #64201)
+        @test binomial(typemin(T), one(T)) === typemin(T)
+        @test binomial(-T(2), typemax(T)) === typemin(T)
+        @test_throws OverflowError binomial(typemin(T), T(2))
+        @test_throws OverflowError binomial(typemin(T) + one(T), T(2))
+        @test_throws OverflowError binomial(-T(3), typemax(T))
+    end
+    # exhaustive check against BigInt for Int8
+    for n in typemin(Int8):typemax(Int8), k in Int8(0):typemax(Int8)
+        exact = binomial(big(n), big(k))
+        if typemin(Int8) <= exact <= typemax(Int8)
+            @test binomial(n, k) === Int8(exact)
+        else
+            @test_throws OverflowError binomial(n, k)
+        end
     end
     for x in ((false,false), (false,true), (true,false), (true,true))
         @test binomial(x...) == (x != (false,true))
@@ -826,7 +851,7 @@ end
 @testset "concrete-foldability: `hastypemax`" begin
     @test Base.infer_effects(Base.hastypemax, (Type,)) |> Core.Compiler.is_foldable
     @test Base.infer_effects(Base.hastypemax, (DataType,)) |> Core.Compiler.is_foldable
-    for t in (Bool, Int, BigInt)
+    for t in (Bool, Int, BigInt, Union{})
         @test Base.infer_effects(Base.hastypemax, (Type{t},)) |> Core.Compiler.is_foldable
     end
 end
@@ -835,6 +860,7 @@ end
     @test Base.hastypemax(Bool)
     @test Base.hastypemax(Int)
     @test !Base.hastypemax(BigInt)
+    @test !Base.hastypemax(Union{})
 end
 
 @testset "literal power" begin

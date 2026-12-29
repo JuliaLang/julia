@@ -14,6 +14,10 @@
 # Set to zero to turn off extra precompile (e.g. for the REPL)
 JULIA_PRECOMPILE ?= 1
 
+# Set to zero to write the heap of the system image into sys.$(SHLIB_EXT) instead of
+# sys.$(SHLIB_EXT).ji beside it
+SPLIT_SYSIMAGE ?= 1
+
 # Set to 1 to compile coverage instrumentation into the sysimage and the
 # stdlib pkgimages. The resulting images collect coverage without recompiling
 # any image code when run with `--code-coverage` in the default `hit` mode,
@@ -25,6 +29,15 @@ JULIA_COVERAGE_IMAGES ?= 0
 # expanded because Make.user is read below.
 JULIA_COVERAGE_IMAGE_FLAGS = $(if $(filter 1,$(JULIA_COVERAGE_IMAGES)),--code-coverage=all)
 
+# Set to 0 to leave the HTML manual out of `make install` and `make binary-dist`,
+# which then do not build it. For builds nobody reads the manual from, such as CI
+# test builds.
+JULIA_INSTALL_DOCS ?= 1
+
+# Set to 1 to also bundle stdlib pkgimages for `--check-bounds=yes`.
+# Use `make checkbounds-pkgimages` to distribute these separately instead.
+JULIA_CHECK_BOUNDS_PKGIMAGES ?= 0
+
 # Set FORCE_ASSERTIONS to 1 to enable assertions in the C and C++ portions
 # of the Julia code base. You may also want to set LLVM_ASSERTIONS to 1,
 # which will enable assertions in LLVM.
@@ -34,6 +47,12 @@ FORCE_ASSERTIONS ?= 0
 
 # Set BOOTSTRAP_DEBUG_LEVEL to 1 to enable Julia-level stacktrace during bootstrapping.
 BOOTSTRAP_DEBUG_LEVEL ?= 0
+
+# Debug info level for the C/C++ runtime in release builds: 1 keeps line tables and
+# inlining information (enough for backtraces), 2 adds variables and types for
+# debugging with gdb/lldb. Defaults to 2 in assert builds or when BOOTSTRAP_DEBUG_LEVEL
+# is set. Debug builds always use 2.
+RUNTIME_DEBUG_LEVEL ?= $(if $(filter 1,$(FORCE_ASSERTIONS))$(filter-out 0,$(BOOTSTRAP_DEBUG_LEVEL)),2,1)
 
 # OPENBLAS build options
 OPENBLAS_TARGET_ARCH:=
@@ -50,9 +69,6 @@ USE_SYSTEM_LLVM:=0
 USE_SYSTEM_LIBUNWIND:=0
 DISABLE_LIBUNWIND:=0
 USE_SYSTEM_PCRE:=0
-USE_SYSTEM_LIBM:=0
-USE_SYSTEM_OPENLIBM:=0
-UNTRUSTED_SYSTEM_LIBM:=0
 USE_SYSTEM_DSFMT:=0
 USE_SYSTEM_LIBBLASTRAMPOLINE:=0
 USE_SYSTEM_BLAS:=0
@@ -74,6 +90,7 @@ USE_SYSTEM_ZSTD:=0
 USE_SYSTEM_LMDB:=0
 USE_SYSTEM_P7ZIP:=0
 USE_SYSTEM_LLD:=0
+USE_SYSTEM_LIBPICOSAT:=0
 
 # Link libjulia-internal with static libgcc and libstdc++
 USE_RT_STATIC_LIBGCC:=1
@@ -285,46 +302,8 @@ endif
 # Whether to use GPL libraries or not.
 USE_GPL_LIBS ?= 1
 
-# Whether to install Julia as a framework on Darwin (Apple) platforms.
-DARWIN_FRAMEWORK ?= 0
-
-# Override in Make.user to customize the framework:
-FRAMEWORK_NAME ?= Julia
-FRAMEWORK_VERSION ?= $(JULIA_MAJOR_VERSION).$(JULIA_MINOR_VERSION)
-
-# The prefix for all code sign identifiers.
-DARWIN_CODESIGN_ID_BASE ?= org.julialang.julia
-# The codesign id for the ui/repl (also embedded in Info.plist).
-darwin_codesign_id_julia_ui := $(DARWIN_CODESIGN_ID_BASE).ui
-# The prefix for all deps.
-darwin_codesign_id_julia_deps := $(DARWIN_CODESIGN_ID_BASE).deps
-
-# Directories and file structure of a Darwin framework:
-framework_directory:=$(FRAMEWORK_NAME).framework
-framework_versions:=$(framework_directory)/Versions
-framework_currver:=$(framework_versions)/$(FRAMEWORK_VERSION)
-framework_dylib:=$(framework_currver)/$(FRAMEWORK_NAME)
-framework_headers:=$(framework_currver)/Headers
-framework_documentation:=$(framework_currver)/Documentation
-framework_resources:=$(framework_currver)/Resources
-framework_frameworks:=$(framework_currver)/Frameworks
-framework_modules:=$(framework_currver)/Modules
-framework_helpers:=$(framework_currver)/Helpers
-framework_infoplist:=$(framework_resources)/Info.plist
-
 # Directories where said libraries get installed to
 prefix ?= $(BUILDROOT)/julia-$(JULIA_COMMIT)
-ifeq ($(DARWIN_FRAMEWORK), 1)
-bindir := $(prefix)/$(framework_helpers)
-libdir := $(prefix)/$(framework_currver)
-libexecdir := $(prefix)/$(framework_helpers)
-datarootdir := $(prefix)/$(framework_resources)
-docdir := $(prefix)/$(framework_documentation)
-mandir := $(datarootdir)/man
-man1dir := $(mandir)/man1
-includedir := $(prefix)/$(framework_headers)
-sysconfdir := $(prefix)/$(framework_resources)
-else
 bindir := $(prefix)/bin
 libdir := $(prefix)/lib
 libexecdir := $(prefix)/libexec
@@ -334,7 +313,6 @@ mandir := $(datarootdir)/man
 man1dir := $(mandir)/man1
 includedir := $(prefix)/include
 sysconfdir := $(prefix)/etc
-endif
 
 # Directories where things get built into
 build_prefix := $(BUILDROOT)/usr$(MAYBE_HOST)
@@ -361,11 +339,7 @@ build_libdir := $(build_prefix)/lib/$(MULTIARCH)
 endif
 
 # Private library directories
-ifeq ($(DARWIN_FRAMEWORK), 1)
-private_libdir := $(prefix)/$(framework_frameworks)
-else
 private_libdir := $(libdir)/julia
-endif
 build_private_libdir := $(build_libdir)/julia
 
 private_libexecdir := $(libexecdir)/julia
@@ -596,12 +570,15 @@ JCXXFLAGS_CLANG    = $(JCXXFLAGS_COMMON) -pedantic
 JCXXFLAGS_GCC      = $(JCXXFLAGS_COMMON) -fno-gnu-unique
 
 DEBUGFLAGS_COMMON  = -O0 -DJL_DEBUG_BUILD -fstack-protector
-DEBUGFLAGS_CLANG   = $(DEBUGFLAGS_COMMON) -g
-DEBUGFLAGS_GCC     = $(DEBUGFLAGS_COMMON) -ggdb2
+DEBUGFLAGS_CLANG   = $(DEBUGFLAGS_COMMON) -gdwarf-5
+DEBUGFLAGS_GCC     = $(DEBUGFLAGS_COMMON) -ggdb2 -gdwarf-5
 
+ifeq ($(filter 1 2,$(RUNTIME_DEBUG_LEVEL)),)
+$(error RUNTIME_DEBUG_LEVEL must be 1 or 2, got '$(RUNTIME_DEBUG_LEVEL)')
+endif
 SHIPFLAGS_COMMON   = -O3
-SHIPFLAGS_CLANG    = $(SHIPFLAGS_COMMON) -g
-SHIPFLAGS_GCC      = $(SHIPFLAGS_COMMON) -ggdb2 -falign-functions
+SHIPFLAGS_CLANG    = $(SHIPFLAGS_COMMON) -gdwarf-5 $(if $(filter 2,$(RUNTIME_DEBUG_LEVEL)),-g,-gline-tables-only)
+SHIPFLAGS_GCC      = $(SHIPFLAGS_COMMON) -gdwarf-5 -ggdb$(RUNTIME_DEBUG_LEVEL) -falign-functions
 
 
 BOLT_LDFLAGS :=
@@ -648,12 +625,12 @@ export MACOSX_DEPLOYMENT_TARGET=$(MACOSX_VERSION_MIN)
 endif
 endif
 
-# Conditional setting of RELRO flag for enhanced security on Linux builds.
+# Conditional setting of RELRO flag for enhanced security on Linux and FreeBSD builds.
 # RELRO (Read-Only Relocations) is a security feature that marks certain sections
 # of the binary as read-only to prevent exploitation techniques like
 # GOT (Global Offset Table) overwriting attacks.
-ifeq ($(OS),Linux)
-    RELRO_FLAG := -Wl,-z,relro
+ifneq (,$(filter $(OS),Linux FreeBSD))
+    RELRO_FLAG := -Wl,-z,relro -Wl,-z,now
 else
     RELRO_FLAG :=
 endif
@@ -668,49 +645,16 @@ ifeq ($(OS),WINNT)
 JL_VISIBILITY_FLAGS :=
 endif
 
-ifeq ($(USECCACHE), 1)
-# Expand CC, CXX and FC here already because we want the original definition and not the ccache version.
-CC_ARG   := $(CC)
-CXX_ARG  := $(CXX)
-FC_ARG   := $(FC)
-# Expand CC, CXX and FC here already to avoid recursive referencing.
-CC_FULL  := ccache $(CC)
-CXX_FULL := ccache $(CXX)
-FC_FULL  := ccache $(FC)
-# Add an extra indirection to make CC/CXX/FC non-simple vars
-# (because of how -m$(BINARY) is added later on).
-CC       := $(CC_FULL)
-CXX      := $(CXX_FULL)
-FC       := $(FC_FULL)
-CC_BASE  := ccache
-CXX_BASE := ccache
-FC_BASE  := ccache
-ifeq ($(USECLANG),1)
-# ccache and Clang don't do well together
-# https://petereisentraut.blogspot.be/2011/05/ccache-and-clang.html
-CC += -Qunused-arguments
-CXX += -Qunused-arguments
-# https://petereisentraut.blogspot.be/2011/09/ccache-and-clang-part-2.html
-export CCACHE_CPP2 := yes
-endif
-else #USECCACHE
-CC_BASE := $(shell printf "%s\n" $(call shell_escape,$(CC)) | cut -d' ' -f1)
-CC_ARG := $(shell printf "%s\n" $(call shell_escape,$(CC)) | cut -s -d' ' -f2-)
-CXX_BASE := $(shell printf "%s\n" $(call shell_escape,$(CXX)) | cut -d' ' -f1)
-CXX_ARG := $(shell printf "%s\n" $(call shell_escape,$(CXX)) | cut -s -d' ' -f2-)
-FC_BASE := $(shell printf "%s\n" $(call shell_escape,$(FC)) 2>/dev/null | cut -d' ' -f1)
-FC_ARG := $(shell printf "%s\n" $(call shell_escape,$(FC)) 2>/dev/null | cut -s -d' ' -f2-)
-endif
-
 JFFLAGS := -O2 $(fPIC)
-CPP := $(CC) -E
+CPP = $(CC) -E
 AR := $(CROSS_COMPILE)ar
 AS := $(CROSS_COMPILE)as
 LD := $(CROSS_COMPILE)ld
 RANLIB := $(CROSS_COMPILE)ranlib
 OBJCOPY := $(CROSS_COMPILE)objcopy
+READELF := $(CROSS_COMPILE)readelf
 
-CPP_STDOUT := $(CPP) -P
+CPP_STDOUT = $(CPP) -P
 
 # file extensions
 ifeq ($(OS), WINNT)
@@ -799,6 +743,67 @@ ifeq (exists, $(shell [ -e $(BUILDROOT)/$(MAKE_USER_FNAME) ] && echo exists ))
 include $(BUILDROOT)/$(MAKE_USER_FNAME)
 endif
 
+# Wrap CC/CXX/FC with ccache, if requested. This must happen after the second
+# inclusion of Make.user above, which may (re)define CC/CXX/FC: doing this
+# earlier would drop the ccache prefix again and desync CC/CXX from
+# CC_BASE/CXX_BASE (#64494).
+ifeq ($(USECCACHE), 1)
+# Expand CC, CXX and FC here already because we want the original definition and not the ccache version.
+CC_ARG   := $(CC)
+CXX_ARG  := $(CXX)
+FC_ARG   := $(FC)
+# Expand CC, CXX and FC here already to avoid recursive referencing.
+CC_FULL  := ccache $(CC)
+CXX_FULL := ccache $(CXX)
+FC_FULL  := ccache $(FC)
+# Add an extra indirection to make CC/CXX/FC non-simple vars
+# (because of how -m$(BINARY) is added later on). Overriding is required
+# to change these variables at all when the user defined them with
+# `override` in Make.user or on the command line, but avoid it otherwise,
+# so that later plain `+=` appends (e.g. -march=...) keep working.
+ifneq (,$(filter command override,$(origin CC)))
+override CC := $(CC_FULL)
+else
+CC := $(CC_FULL)
+endif
+ifneq (,$(filter command override,$(origin CXX)))
+override CXX := $(CXX_FULL)
+else
+CXX := $(CXX_FULL)
+endif
+ifneq (,$(filter command override,$(origin FC)))
+override FC := $(FC_FULL)
+else
+FC := $(FC_FULL)
+endif
+CC_BASE  := ccache
+CXX_BASE := ccache
+FC_BASE  := ccache
+ifeq ($(USECLANG),1)
+# ccache and Clang don't do well together
+# https://petereisentraut.blogspot.be/2011/05/ccache-and-clang.html
+ifneq (,$(filter command override,$(origin CC)))
+override CC += -Qunused-arguments
+else
+CC += -Qunused-arguments
+endif
+ifneq (,$(filter command override,$(origin CXX)))
+override CXX += -Qunused-arguments
+else
+CXX += -Qunused-arguments
+endif
+# https://petereisentraut.blogspot.be/2011/09/ccache-and-clang-part-2.html
+export CCACHE_CPP2 := yes
+endif
+else #USECCACHE
+CC_BASE := $(shell printf "%s\n" $(call shell_escape,$(CC)) | cut -d' ' -f1)
+CC_ARG := $(shell printf "%s\n" $(call shell_escape,$(CC)) | cut -s -d' ' -f2-)
+CXX_BASE := $(shell printf "%s\n" $(call shell_escape,$(CXX)) | cut -d' ' -f1)
+CXX_ARG := $(shell printf "%s\n" $(call shell_escape,$(CXX)) | cut -s -d' ' -f2-)
+FC_BASE := $(shell printf "%s\n" $(call shell_escape,$(FC)) 2>/dev/null | cut -d' ' -f1)
+FC_ARG := $(shell printf "%s\n" $(call shell_escape,$(FC)) 2>/dev/null | cut -s -d' ' -f2-)
+endif
+
 # A bit of a kludge to work around libraries linking to FreeBSD's outdated system libgcc_s
 # Instead, let's link to the libgcc_s corresponding to the installation of gfortran
 ifeq ($(OS),FreeBSD)
@@ -830,19 +835,25 @@ ifneq ($(CC_BASE)$(CXX_BASE),$(shell printf "%s\n" $(call shell_escape,$(CC)) | 
     $(error Forgot override directive on CC or CXX in Make.user? Cowardly refusing to build)
 endif
 
-ifeq ($(DARWIN_FRAMEWORK),1)
-ifneq ($(OS), Darwin)
-	$(error Darwin framework cannot be enabled for non-Darwin OS)
-endif
-endif
-
-bootstrap_julia_flags :=
-
 ifeq ($(SANITIZE),1)
 SANITIZE_OPTS :=
 SANITIZE_LDFLAGS :=
+# MSAN with and without origin tracking are different ABIs, as every library has to agree on
+# it: `sanitize+memory_retval_origins` and `sanitize+memory_retval` in platform triplets.
+ifeq ($(SANITIZE_MEMORY_ORIGINS),1)
+override SANITIZE_MEMORY := 1
+endif
 ifeq ($(SANITIZE_MEMORY),1)
-SANITIZE_OPTS += -fsanitize=memory -fsanitize-memory-track-origins -fno-omit-frame-pointer
+# How parameters and return values pass their shadow is also part of the ABI (the `retval` in
+# the platform tags). This is the default since clang 16, and must match what
+# `addSanitizerPasses` in src/pipeline.cpp does.
+SANITIZE_OPTS += -fsanitize=memory -fsanitize-memory-param-retval -fno-omit-frame-pointer
+ifeq ($(SANITIZE_MEMORY_ORIGINS),1)
+SANITIZE_OPTS += -fsanitize-memory-track-origins
+# clang has no macro for this
+JCFLAGS += -D_COMPILER_MSAN_ORIGINS_ENABLED_
+JCXXFLAGS += -D_COMPILER_MSAN_ORIGINS_ENABLED_
+endif
 SANITIZE_LDFLAGS += $(SANITIZE_OPTS)
 ifneq ($(findstring $(OS),Linux FreeBSD OpenBSD),)
 SANITIZE_LDFLAGS += -Wl,--warn-unresolved-symbols
@@ -855,9 +866,6 @@ endif
 ifeq ($(SANITIZE_THREAD),1)
 SANITIZE_OPTS += -fsanitize=thread -fsanitize-ignorelist=$(JULIAHOME)/contrib/tsan/ignorelist.txt
 SANITIZE_LDFLAGS += -fsanitize=thread
-ifneq ($(CROSS_BOOTSTRAP_JULIA),)
-bootstrap_julia_flags += --target-sanitize=thread
-endif
 endif
 ifeq ($(SANITIZE_OPTS),)
 $(error SANITIZE=1, but no sanitizer selected, set either SANITIZE_MEMORY, SANITIZE_THREAD, or SANITIZE_ADDRESS)
@@ -1003,6 +1011,13 @@ JLDFLAGS += $(LINKER_GC_LDFLAGS)
 JCFLAGS += $(LINKER_GC_CFLAGS)
 JCXXFLAGS += $(LINKER_GC_CXXFLAGS)
 
+endif
+
+ifneq ($(findstring $(OS),Linux FreeBSD),)
+COMPRESS_DEBUG_SECTIONS ?= zlib
+ifeq ($(USE_SYSTEM_LLVM)$(USE_SYSTEM_LLD),00)
+COMPRESS_PKGIMAGE_DEBUG_SECTIONS ?= zstd
+endif
 endif
 
 # ===========================================================================
@@ -1314,9 +1329,33 @@ endif
 endif
 
 
+# Unwind with framehop (deps/framehopunwind.mk). On by default on aarch64, except with
+# musl, which LibFramehopUnwind_jll does not cover.
+ifeq ($(ARCH)-$(DISABLE_LIBUNWIND),aarch64-0)
+ifneq ($(filter $(OS),Linux Darwin),)
+ifeq (,$(findstring musl,$(shell $(CC) -dumpmachine 2>/dev/null)))
+USE_FRAMEHOP ?= 1
+endif
+endif
+endif
+USE_FRAMEHOP ?= 0
+FRAMEHOPUNWIND :=
+ifeq ($(USE_FRAMEHOP), 1)
+ifeq ($(filter $(OS)-$(ARCH),Linux-x86_64 Linux-aarch64 FreeBSD-x86_64 Darwin-x86_64 Darwin-aarch64),)
+$(error USE_FRAMEHOP=1 is not supported on $(OS)-$(ARCH))
+endif
+ifneq ($(DISABLE_LIBUNWIND), 0)
+$(error USE_FRAMEHOP=1 cannot be combined with DISABLE_LIBUNWIND=1)
+endif
+FRAMEHOPUNWIND := -lframehopunwind
+JCPPFLAGS_COMMON += -DJL_USE_FRAMEHOP
+endif
+
 ifeq ($(OS),WINNT)
 LIBUNWIND:=
 else ifneq ($(DISABLE_LIBUNWIND), 0)
+LIBUNWIND:=
+else ifeq ($(USE_FRAMEHOP), 1)
 LIBUNWIND:=
 else
 LIBUNWIND:=-lunwind
@@ -1435,20 +1474,33 @@ LIBLAPACKNAME := liblapack
 endif
 endif
 
-ifeq ($(USE_SYSTEM_LIBM), 1)
-LIBM := -lm
-LIBMNAME := libm
-else
-LIBM := -lopenlibm
-LIBMNAME := libopenlibm
-endif
-
 ifeq ($(USE_SYSTEM_LIBUV), 1)
   LIBUV := $(LOCALBASE)/lib/libuv-julia.a
   LIBUV_INC := $(LOCALBASE)/include
 else
   LIBUV := $(build_libdir)/libuv.a
   LIBUV_INC := $(build_includedir)
+endif
+
+# Allocate the GC's large objects with mimalloc instead of the system allocator.
+# Linux and Windows only: it is not faster than the system allocator on macOS, and is
+# not benchmarked elsewhere.
+ifneq ($(filter Linux WINNT,$(OS)),)
+WITH_MIMALLOC ?= 1
+else
+WITH_MIMALLOC ?= 0
+endif
+# The sanitizers need to intercept the allocations.
+ifeq ($(SANITIZE),1)
+override WITH_MIMALLOC := 0
+endif
+
+ifeq ($(WITH_MIMALLOC), 1)
+  MIMALLOC := $(build_libdir)/libmimalloc.a
+  JCFLAGS += -DMIMALLOC_ENABLED
+  JCXXFLAGS += -DMIMALLOC_ENABLED
+else
+  MIMALLOC :=
 endif
 
 ifeq ($(USE_SYSTEM_UTF8PROC), 1)
@@ -1490,6 +1542,7 @@ endif
 
 # Auto-detect triplet once, create different versions that we use as defaults below for each BB install target
 FC_VERSION := $(shell $(FC) -dM -E - < /dev/null 2>/dev/null | grep __GNUC__ | cut -d' ' -f3)
+FC_OR_CC_VERSION := $(FC_VERSION)
 ifeq ($(USEGCC)$(FC_VERSION),1)
 FC_OR_CC_VERSION := $(shell $(CC) -dumpfullversion -dumpversion 2>/dev/null | cut -d'.' -f1)
 # n.b. clang's __GNUC__ macro pretends to be gcc 4.2.1, so leave it as the empty string here if the compiler is not certain to be GCC
@@ -1510,6 +1563,21 @@ LIBC := musl
 else
 LIBC := glibc
 endif
+endif
+
+# The system math library, as named by `Base.libm_name`. An unversioned `libm.so` can be a
+# linker script that cannot be loaded at runtime, so use the versioned names where they exist.
+# musl reserves `libm.so` as an alias for itself. On Windows, ucrtbase has the C99 math functions
+# that packages call, which msvcrt does not, although Julia itself links against msvcrt.
+LIBMNAME := libm
+ifeq ($(LIBC),glibc)
+LIBMNAME := libm.so.6
+else ifeq ($(LIBC),musl)
+LIBMNAME := libm.so
+else ifeq ($(OS),FreeBSD)
+LIBMNAME := libm.so.5
+else ifeq ($(OS),WINNT)
+LIBMNAME := ucrtbase
 endif
 
 # CSL_NEXT_GLIBCXX_VERSION is a triple of the symbols representing support for whatever
@@ -1539,7 +1607,7 @@ CSL_NEXT_GLIBCXX_VERSION=GLIBCXX_3\.4\.35|GLIBCXX_3\.5\.|GLIBCXX_4\.
 # Note: we explicitly _do not_ define `CSL` here, since it requires some more
 # advanced techniques to decide whether it should be installed from a BB source
 # or not.  See `deps/csl.mk` for more detail.
-BB_PROJECTS := BLASTRAMPOLINE OPENBLAS LLVM LIBSUITESPARSE OPENLIBM GMP OPENSSL LIBSSH2 NGHTTP2 MPFR CURL LIBGIT2 PCRE LIBUV LIBUNWIND DSFMT OBJCONV ZLIB ZSTD P7ZIP LLD LIBTRACYCLIENT BOLT
+BB_PROJECTS := BLASTRAMPOLINE OPENBLAS LLVM LIBSUITESPARSE GMP OPENSSL LIBSSH2 NGHTTP2 MPFR CURL LIBGIT2 PCRE LIBUV LIBUNWIND DSFMT OBJCONV ZLIB ZSTD P7ZIP LLD LIBTRACYCLIENT BOLT LIBPICOSAT MIMALLOC FRAMEHOPUNWIND
 
 define SET_BB_DEFAULT
 # First, check to see if BB is disabled on a global setting
@@ -1578,7 +1646,7 @@ endif
 FC_EXEMPT_GOALS := get getall light-source-dist full-source-dist print-%
 ifneq (,$(filter-out $(FC_EXEMPT_GOALS),$(or $(MAKECMDGOALS),x)))
 ifeq ($(FC_VERSION),)
-ifneq ($(USE_BINARYBUILDER_OPENBLAS)$(USE_BINARYBUILDER_LIBSUITESPARSE),11)
+ifeq ($(or $(filter 1,$(SANITIZE_MEMORY)),$(filter 11,$(USE_BINARYBUILDER_OPENBLAS)$(USE_BINARYBUILDER_LIBSUITESPARSE))),)
 $(error "Attempting to build OpenBLAS or SuiteSparse without a functioning fortran compiler!")
 endif
 endif
@@ -1606,6 +1674,10 @@ else
   INSTALL_NAME_CHANGE_CMD := true -ignore
   DSYMUTIL := true -ignore
 endif
+
+# $(call dsymutil,binary[,bundle]): also drop the bundle's Relocations directory,
+# which only dsymutil itself reads back (to relink mergeable libraries).
+dsymutil = $(DSYMUTIL) -o $(or $(2),$(1).dSYM) $(1) && rm -rf $(or $(2),$(1).dSYM)/Contents/Resources/Relocations
 
 # shared library runtime paths
 ifneq (,$(filter $(OS),WINNT emscripten))
@@ -1713,7 +1785,7 @@ WIN_LD_DLL_ENTRY := _DllMainCRTStartup
 WIN_LD_EXE_ENTRY := _mainCRTStartup
 endif
 WIN_LD_SHARED_FLAGS := -m $(WIN_LD_EMULATION) -shared -Bdynamic -e $(WIN_LD_DLL_ENTRY) --enable-auto-image-base --allow-multiple-definition
-WIN_LD_EXE_FLAGS := -m $(WIN_LD_EMULATION) -Bdynamic --subsystem console -e $(WIN_LD_EXE_ENTRY)
+WIN_LD_EXE_FLAGS := -m $(WIN_LD_EMULATION) -Bdynamic --subsystem console --tsaware -e $(WIN_LD_EXE_ENTRY)
 WIN_CRT_LIB := -lmsvcrt-os
 # libmsvcrt-os.a contains MinGW CRT objects that can refer back to
 # libmingw32.a/libmingwex.a; keep the selected CRT last.
@@ -1723,8 +1795,7 @@ WIN_LD_EXE_CRT_START := $(build_private_libdir)/crt2.o $(build_private_libdir)/c
 WIN_LD_CRT_END_OBJ := $(build_private_libdir)/crtend.o
 WIN_LD_CRT_END := $(WIN_MINGW_CRT_LIBS) $(WIN_LD_CRT_END_OBJ)
 WIN_LD_STDCXX := $(build_shlibdir)/$(call versioned_libname,libstdc++,6)
-WIN_LD_ATOMIC := $(build_shlibdir)/$(call versioned_libname,libatomic,1)
-WIN_SYSTEM_LIBS := -lpsapi -lkernel32 -lws2_32 -liphlpapi -lwinmm -ldbghelp -luserenv -lsecur32 -lsynchronization $(WIN_LD_ATOMIC) -lole32
+WIN_SYSTEM_LIBS := -lpsapi -lkernel32 -lws2_32 -liphlpapi -lwinmm -ldbghelp -luserenv -lsecur32 -lsynchronization -latomic -lole32
 DLLTOOL := $(CROSS_COMPILE)dlltool
 ifeq ($(BINARY),64)
 DLLTOOL_MACHINE := i386:x86-64
@@ -1745,7 +1816,6 @@ ifeq ($(ARCH),i686)
 JLDFLAGS += --large-address-aware
 endif
 JCPPFLAGS_COMMON += -D_WIN32_WINNT=0x0602 # (0x0602 = _WIN32_WINNT_WIN8)
-UNTRUSTED_SYSTEM_LIBM := 1
 # Use hard links for files on windows, rather than soft links
 #   https://stackoverflow.com/questions/3648819/how-to-make-a-symbolic-link-with-cygwin-in-windows-7
 # Usage: $(WIN_MAKE_HARD_LINK) <source> <target>
@@ -1840,11 +1910,6 @@ USE_BINARYBUILDER_OPENBLAS := 0
 USE_BINARYBUILDER_LIBSUITESPARSE := 0
 endif
 
-ifeq ($(USE_SYSTEM_LIBM),1)
-# If we're using system libm, disable BB OpenLibm
-USE_BINARYBUILDER_OPENLIBM := 0
-endif
-
 
 # Note: we're passing *FLAGS here computed based on your system compiler to
 # clang. If that causes you problems, you might want to build and/or run
@@ -1926,16 +1991,20 @@ endif
 ifeq ($(BUILD_OS), WINNT) # MSYS
 spawn = $(1)
 cygpath_w = `cygpath -w $(1)`
+cygpath_m = `cygpath -m $(1)`
 else ifneq (,$(findstring CYGWIN,$(BUILD_OS))) # Cygwin
 spawn = $(1)
 cygpath_w = `cygpath -w $(1)`
+cygpath_m = `cygpath -m $(1)`
 else
 ifeq ($(OS), WINNT) # unix-to-Windows cross-compile
 spawn = $(WINE) $(1)
 cygpath_w = `$(WINE) winepath.exe -w $(1)`
+cygpath_m = $(1)
 else # not Windows
 spawn = $(1)
 cygpath_w = $(1)
+cygpath_m = $(1)
 endif
 endif
 
@@ -1948,15 +2017,9 @@ JULIA_BUILD_MODE := debug
 endif
 endif
 
-ifneq ($(CROSS_BOOTSTRAP_JULIA),)
-JULIA_EXECUTABLE_debug := $(CROSS_BOOTSTRAP_JULIA)
-JULIA_EXECUTABLE_release := $(CROSS_BOOTSTRAP_JULIA)
-JULIA_EXECUTABLE := $(CROSS_BOOTSTRAP_JULIA)
-else
 JULIA_EXECUTABLE_debug := $(build_bindir)/julia-debug$(EXE)
 JULIA_EXECUTABLE_release := $(build_bindir)/julia$(EXE)
 JULIA_EXECUTABLE := $(JULIA_EXECUTABLE_$(JULIA_BUILD_MODE))
-endif
 
 JULIA_SYSIMG_debug := $(build_private_libdir)/sys-debug.$(SHLIB_EXT)
 JULIA_SYSIMG_release := $(build_private_libdir)/sys.$(SHLIB_EXT)
@@ -2023,19 +2086,8 @@ LIBSTDCXX_INSTALL_DEPLIB := $(call dep_lib_path,$(shlibdir),$(private_shlibdir)/
 endif
 
 
-# USE_SYSTEM_LIBM and USE_SYSTEM_OPENLIBM causes it to get symlinked into build_private_shlibdir
-ifeq ($(USE_SYSTEM_LIBM),1)
-LIBM_BUILD_DEPLIB := $(call dep_lib_path,$(build_shlibdir),$(build_private_shlibdir)/$(LIBMNAME).$(SHLIB_EXT))
-else ifeq ($(USE_SYSTEM_OPENLIBM),1)
-LIBM_BUILD_DEPLIB := $(call dep_lib_path,$(build_shlibdir),$(build_private_shlibdir)/$(LIBMNAME).$(SHLIB_EXT))
-else
-LIBM_BUILD_DEPLIB := $(call dep_lib_path,$(build_shlibdir),$(build_shlibdir)/$(LIBMNAME).$(SHLIB_EXT))
-endif
-LIBM_INSTALL_DEPLIB := $(call dep_lib_path,$(shlibdir),$(private_shlibdir)/$(LIBMNAME).$(SHLIB_EXT))
-
 # We list:
 #  * libgcc_s, because FreeBSD needs to load ours, not the system one.
-#  * libopenlibm, because Windows has an untrustworthy libm, and we want to use ours more than theirs
 #  * libstdc++, because while performing `libstdc++` probing we need to
 #    know the path to the bundled `libstdc++` library.
 #  * libjulia-internal, which must always come second-to-last.
@@ -2047,8 +2099,8 @@ LIBM_INSTALL_DEPLIB := $(call dep_lib_path,$(shlibdir),$(private_shlibdir)/$(LIB
 # That second point will no longer be true for most deps once they are placed within Artifacts directories.
 # Note that we prefix `libjulia-codegen` and `libjulia-internal` with `@` to signify to the loader that it
 # should not automatically dlopen() it in its loading loop, it is "special" and should happen later.
-# We do the same for `libstdc++`, and explicitly place it _after_ `libgcc_s`, and `libm` since `libstdc++`
-# may depend on those libraries (e.g. when USE_SYSTEM_LIBM=1)
+# We do the same for `libstdc++`, and explicitly place it _after_ `libgcc_s` since `libstdc++`
+# may depend on that library
 
 # Helper function to join a list with colons, then place an extra at the end.
 define build_deplibs
@@ -2057,7 +2109,6 @@ endef
 
 LOADER_BUILD_DEP_LIBS = $(call build_deplibs, \
     $(LIBGCC_BUILD_DEPLIB) \
-    $(LIBM_BUILD_DEPLIB) \
     @$(LIBSTDCXX_BUILD_DEPLIB) \
     @$(LIBJULIAINTERNAL_BUILD_DEPLIB) \
     @$(LIBJULIACODEGEN_BUILD_DEPLIB) \
@@ -2065,7 +2116,6 @@ LOADER_BUILD_DEP_LIBS = $(call build_deplibs, \
 
 LOADER_DEBUG_BUILD_DEP_LIBS = $(call build_deplibs, \
    $(LIBGCC_BUILD_DEPLIB) \
-   $(LIBM_BUILD_DEPLIB) \
    @$(LIBSTDCXX_BUILD_DEPLIB) \
    @$(LIBJULIAINTERNAL_DEBUG_BUILD_DEPLIB) \
    @$(LIBJULIACODEGEN_DEBUG_BUILD_DEPLIB) \
@@ -2073,18 +2123,66 @@ LOADER_DEBUG_BUILD_DEP_LIBS = $(call build_deplibs, \
 
 LOADER_INSTALL_DEP_LIBS = $(call build_deplibs, \
     $(LIBGCC_INSTALL_DEPLIB) \
-    $(LIBM_INSTALL_DEPLIB) \
     @$(LIBSTDCXX_INSTALL_DEPLIB) \
     @$(LIBJULIAINTERNAL_INSTALL_DEPLIB) \
     @$(LIBJULIACODEGEN_INSTALL_DEPLIB) \
 )
 LOADER_DEBUG_INSTALL_DEP_LIBS = $(call build_deplibs, \
     $(LIBGCC_INSTALL_DEPLIB) \
-    $(LIBM_INSTALL_DEPLIB) \
     @$(LIBSTDCXX_INSTALL_DEPLIB) \
     @$(LIBJULIAINTERNAL_DEBUG_INSTALL_DEPLIB) \
     @$(LIBJULIACODEGEN_DEBUG_INSTALL_DEPLIB) \
 )
+
+# Shared libraries, besides Julia's own, that the runtime needs. The top level Makefile
+# installs them and `base/Makefile` writes them into `Base.RUNTIME_LIBRARY_NAMES`.
+# The `-0`/`-1` suffix is the `USE_SYSTEM_*` value. Only `+=` is used, so that
+# `$(LLVM_SHARED_LIB_NAME)` is expanded later, where `deps/llvm-ver.make` defines it.
+JL_RUNTIME_LIBS-$(USE_SYSTEM_PCRE) += libpcre2-8
+JL_RUNTIME_LIBS-$(USE_SYSTEM_DSFMT) += libdSFMT
+JL_RUNTIME_LIBS-$(USE_SYSTEM_GMP) += libgmp
+JL_RUNTIME_LIBS-$(USE_SYSTEM_MPFR) += libmpfr
+JL_RUNTIME_LIBS-$(USE_SYSTEM_ZLIB) += libz
+JL_RUNTIME_LIBS-$(USE_SYSTEM_ZSTD) += libzstd
+ifneq ($(LIBUNWIND),)
+JL_RUNTIME_LIBS-$(USE_SYSTEM_LIBUNWIND) += libunwind
+endif
+# compiler support libraries
+JL_RUNTIME_LIBS-$(USE_SYSTEM_CSL) += libgfortran libquadmath libstdc++ libgomp libssp libatomic
+ifeq ($(OS),WINNT)
+# Windows names `libgcc_s` by architecture, like `LIBGCC_NAME`
+ifeq ($(BINARY),32)
+JL_RUNTIME_LIBS-$(USE_SYSTEM_CSL) += libgcc_s_sjlj
+else
+JL_RUNTIME_LIBS-$(USE_SYSTEM_CSL) += libgcc_s_seh
+endif
+JL_RUNTIME_LIBS-$(USE_SYSTEM_CSL) += libwinpthread
+else
+JL_RUNTIME_LIBS-$(USE_SYSTEM_CSL) += libgcc_s
+endif
+ifeq ($(SANITIZE),1)
+ifeq ($(USECLANG),1)
+JL_RUNTIME_LIBS-0 += libclang_rt.asan-*
+else
+JL_RUNTIME_LIBS-0 += libasan
+endif
+endif
+ifeq ($(WITH_TRACY),1)
+JL_RUNTIME_LIBS-0 += libTracyClient
+endif
+ifeq (${USE_THIRD_PARTY_GC},mmtk)
+JL_RUNTIME_LIBS-0 += libmmtk_julia
+endif
+ifeq ($(USE_FRAMEHOP),1)
+JL_RUNTIME_LIBS-0 += libframehopunwind
+endif
+JL_RUNTIME_LIBS = $(JL_RUNTIME_LIBS-0) $(JL_RUNTIME_LIBS-1)
+
+# Libraries needed only to generate code at run time
+ifeq ($(USE_LLVM_SHLIB),1)
+JL_RUNTIME_CODEGEN_LIBS-$(USE_SYSTEM_LLVM) += libLLVM $(LLVM_SHARED_LIB_NAME)
+endif
+JL_RUNTIME_CODEGEN_LIBS = $(JL_RUNTIME_CODEGEN_LIBS-0) $(JL_RUNTIME_CODEGEN_LIBS-1)
 
 # Colors for make
 ifndef VERBOSE

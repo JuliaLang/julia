@@ -385,6 +385,44 @@ test_once_undef(ARefxy{Union{Nothing,Integer}})
 test_once_undef(ARefxy{UndefComplex{Any}})
 test_once_undef(ARefxy{UndefComplex{UndefComplex{Any}}})
 
+# An atomic field that is one reference stored inline is a single word: setonce
+# compares that word alone, whatever the field after it holds.
+struct OneInlinePtr
+    a::Any
+end
+@noinline function _test_once_oneptr_field(r)
+    r = r[]
+    x, y = OneInlinePtr(:x), OneInlinePtr(:y)
+    r.y = y
+    @test setfieldonce!(r, :x, x, :sequentially_consistent) === true
+    @test getfield(r, :x, :sequentially_consistent) === x
+    @test setfieldonce!(r, :x, y, :sequentially_consistent) === false
+    @test getfield(r, :x, :sequentially_consistent) === x
+    @test r.y === y
+    nothing
+end
+_test_once_oneptr_field(Ref(ARefxy{OneInlinePtr}()))
+_test_once_oneptr_field(Ref{Any}(ARefxy{OneInlinePtr}()))
+
+# While the reference of a wider atomic field is undefined, its other bits are
+# whatever the object's memory held before: setonce succeeds regardless.
+struct InlinePtrAndInt
+    a::Any
+    n::Int
+end
+@noinline once_dirty_heap(n) = (length(Any[Refxy((-1, -1), (-1, -1)) for _ in 1:n]); GC.gc())
+@noinline once_fresh(n) = [ARefxy{InlinePtrAndInt}() for _ in 1:n]
+@noinline function _test_once_dirty(rs)
+    x = InlinePtrAndInt(:x, 1)
+    @test all(r -> setfieldonce!(r, :x, x, :sequentially_consistent), rs)
+    @test all(r -> getfield(r, :x, :sequentially_consistent) === x, rs)
+    nothing
+end
+once_dirty_heap(1000)
+_test_once_dirty(once_fresh(1000))
+once_dirty_heap(1000)
+_test_once_dirty(Any[once_fresh(1000)...])
+
 @test_throws ErrorException @macroexpand @atomic foo()
 @test_throws ErrorException @macroexpand @atomic foo += bar
 @test_throws ErrorException @macroexpand @atomic foo +%= bar
@@ -1155,6 +1193,25 @@ test_memory_undef(Union{Nothing,Integer})
 test_memory_undef(UndefComplex{Any})
 test_memory_undef(UndefComplex{UndefComplex{Any}})
 
+# If the modify callback moves an inline union to another arm, the runtime
+# modify must retry without writing, so the retry sees the callback's store.
+mutable struct ModifyUnionArm
+    y::Union{Nothing,Int8}
+end
+for T in (Nothing, Type{Union{}})
+    m = Memory{Union{T,Int8}}(undef, 1)
+    m[1] = T === Nothing ? nothing : Union{}
+    calls = 0
+    op = (old, new) -> (calls += 1; calls == 1 && (m[1] = Int8(7)); new)
+    @test Base.inferencebarrier(memoryrefmodify!)(memoryref(m), op, Int8(42), :not_atomic, false) === Pair{eltype(m),eltype(m)}(Int8(7), Int8(42))
+    @test calls == 2
+end
+let x = ModifyUnionArm(nothing), calls = 0
+    op = (old, new) -> (calls += 1; calls == 1 && (x.y = Int8(7)); new)
+    @test Base.inferencebarrier(modifyfield!)(x, :y, op, Int8(42), :not_atomic) === Pair{Union{Nothing,Int8},Union{Nothing,Int8}}(Int8(7), Int8(42))
+    @test calls == 2
+end
+
 # memoryrefunset! — every scenario below is exercised twice: once with `Ref(r)`
 # (the memref's type stays concrete, so emit_f_opmemory in src/codegen.cpp lowers
 # the call inline), and once with `Ref{Any}(r)` (the memref's static type is Any,
@@ -1396,6 +1453,33 @@ test_memory_unset_multiptr(ThreeInlinePtr, AtomicMemory{ThreeInlinePtr}, Val(:un
     @test_throws ConcurrencyViolationError Base.unsetindex_atomic!(mem, :acquire_release, 1)
     @test_throws ConcurrencyViolationError Base.unsetindex_atomic!(mem, :not_atomic, 1)
     @test_throws BoundsError Base.unsetindex_atomic!(mem, :release, 0)
+    @atomic :monotonic mem[1] = "value"
+    @test Base.unsetindex_atomic!(mem, :release, Int8(1)) === mem
+    @test !isassigned(mem, 1)
+    @test_throws BoundsError Base.unsetindex_atomic!(mem, :release, Int8(2))
+end
+
+# The atomic index functions convert the new value to the element type.
+@testset "atomic index functions convert values" begin
+    order = :sequentially_consistent
+    mem = AtomicMemory{Int}(undef, 2)
+    @test Base.setindex_atomic!(mem, order, 1.0, 1) === 1
+    @test Base.swapindex_atomic!(mem, order, Int32(5), 1) === 1
+    @test Base.swapindex_atomic!(mem, order, 6.0, 1) === 5
+    @test_throws InexactError Base.swapindex_atomic!(mem, order, 2.5, 1)
+    @test Base.replaceindex_atomic!(mem, order, order, 6, 7.0, 1) === (old = 6, success = true)
+    @test Base.replaceindex_atomic!(mem, order, order, 6, 8.0, 1) === (old = 7, success = false)
+    @test_throws InexactError Base.replaceindex_atomic!(mem, order, order, 7, 8.5, 1)
+    @test Base.getindex_atomic(mem, order, 1) === 7
+    @test_throws BoundsError Base.swapindex_atomic!(mem, order, 1, 3)
+
+    smem = AtomicMemory{String}(undef, 2)
+    @test Base.setindexonce_atomic!(smem, order, order, SubString("ab", 1, 1), 1)
+    @test !Base.setindexonce_atomic!(smem, order, order, SubString("ab", 2, 2), 1)
+    @test Base.getindex_atomic(smem, order, 1) === "a"
+    @test Base.replaceindex_atomic!(smem, order, order, "a", SubString("xy"), 1) == (old = "a", success = true)
+    @test Base.getindex_atomic(smem, order, 1) === "xy"
+    @test_throws MethodError Base.setindexonce_atomic!(smem, order, order, 1, 2)
 end
 
 @noinline function _test_once_undef(r)
@@ -1420,6 +1504,23 @@ test_once_undef(Any)
 test_once_undef(Union{Nothing,Integer})
 test_once_undef(UndefComplex{Any})
 test_once_undef(UndefComplex{UndefComplex{Any}})
+
+# setonce of an element that is one reference stored inline leaves the element
+# after it out of the comparison
+@noinline function _test_once_oneptr_memory(mem)
+    mem = mem[]
+    x, y = OneInlinePtr(:x), OneInlinePtr(:y)
+    r = GenericMemoryRef(mem, 1)
+    memoryrefset!(GenericMemoryRef(mem, 2), y, :sequentially_consistent, true)
+    @test memoryrefsetonce!(r, x, :sequentially_consistent, :sequentially_consistent, true) === true
+    @test memoryrefget(r, :sequentially_consistent, true) === x
+    @test memoryrefsetonce!(r, y, :sequentially_consistent, :sequentially_consistent, true) === false
+    @test memoryrefget(r, :sequentially_consistent, true) === x
+    @test memoryrefget(GenericMemoryRef(mem, 2), :sequentially_consistent, true) === y
+    nothing
+end
+_test_once_oneptr_memory(Ref(AtomicMemory{OneInlinePtr}(undef, 2)))
+_test_once_oneptr_memory(Ref{Any}(AtomicMemory{OneInlinePtr}(undef, 2)))
 
 mutable struct Atomic57190
     @atomic x::Int
@@ -1531,4 +1632,68 @@ if Base.JLOptions().depwarn == 2
     @atomic a[] = 5                 # the supported replacement
     @test (@atomic a[]) == 5
     @test (@atomic a[] += 1) == 6   # atomic read-modify-write replacement for `a[] += 1`
+end
+
+# an atomic modify op that is a closure or a callable struct with fields
+# (https://github.com/JuliaLang/julia/issues/63924)
+struct AddScaled63924
+    w::Int
+end
+(f::AddScaled63924)(x, y) = x + y * f.w
+@testset "atomic modify with a non-singleton op" begin
+    r = ARefxy(1, 2)
+    function modify_closure(r, v, w)
+        op(x, y) = x + y * w
+        @atomic r.x op v
+    end
+    @test modify_closure(r, 2, 3) === (1 => 7)
+    @test (@atomic r.x) === 7
+    @test modifyfield!(r, :x, AddScaled63924(4), 2, :sequentially_consistent) === (7 => 15)
+    @test (@atomic r.x) === 15
+    p = Ptr{Int}(Libc.malloc(sizeof(Int)))
+    unsafe_store!(p, 1)
+    @test Base.unsafe_modify!(p, AddScaled63924(5), 2, :sequentially_consistent) === (1 => 11)
+    @test unsafe_load(p) === 11
+    Libc.free(p)
+end
+
+primitive type UnusedBits12 12 end
+primitive type UnusedBits17 17 end
+primitive type UnusedBits24 24 end # the padding is a whole byte
+primitive type UnusedBits129 129 end # atomic operations need a lock
+mutable struct UnusedBitsAtomic{T}; @atomic x::T; end
+mutable struct UnusedBitsPlain{T}; x::T; end
+@testset "the runtime zeroes the unused bits of $T" for T in (UnusedBits12, UnusedBits17, UnusedBits24, UnusedBits129)
+    trunc(x) = sizeof(T) > 16 ? Core.Intrinsics.zext_int(T, x) : Core.Intrinsics.trunc_int(T, x)
+    x, y = trunc(0x00000123), trunc(0x00000456)
+    bytes(p::Ptr) = [unsafe_load(Ptr{UInt8}(p), i) for i in 1:sizeof(T)]
+    bytes(@nospecialize(x)) = GC.@preserve x bytes(ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), x))
+    clean(x) = [reinterpret(UInt8, [x]); zeros(UInt8, sizeof(T) - 2)]
+    # set all the unused bits in memory
+    function dirty(r)
+        GC.@preserve r begin
+            p = Ptr{UInt8}(pointer_from_objref(r)) + fieldoffset(typeof(r), 1)
+            nbits = Core.bitsizeof(T)
+            for i in nbits:8sizeof(T)-1
+                b = unsafe_load(p, i ÷ 8 + 1)
+                unsafe_store!(p, b | (0x01 << (i % 8)), i ÷ 8 + 1)
+            end
+        end
+        return r
+    end
+    get, swap!, modify!, replace! = Any[getfield, swapfield!, modifyfield!, replacefield!]
+    right(_, x) = x
+    for (R, order) in ((UnusedBitsAtomic{T}, (:sequentially_consistent,)), (UnusedBitsPlain{T}, ()))
+        @test bytes(get(dirty(R(x)), :x, order...)) == clean(0x0123)
+        @test bytes(swap!(dirty(R(x)), :x, y, order...)) == clean(0x0123)
+        r = dirty(R(x))
+        old = modify!(r, :x, right, y, order...)
+        @test bytes(old) == clean(0x0123)
+        @test getfield(r, :x, order...) === y
+        for (expected, success) in ((y, false), (x, true))
+            old = replace!(dirty(R(x)), :x, expected, y, order...)
+            @test old.success === success
+            @test bytes(old) == clean(0x0123)
+        end
+    end
 end

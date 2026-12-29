@@ -587,10 +587,13 @@ end
             (0xd800, false), (0xdfff, false),
             (0xe000, true), (0xffff, true),
             (0x10000, true), (0x10ffff, true),
-            (0x110000, false)
+            (0x110000, false), (-1, false), (Int8(-1), false)
         )
         @test isvalid(Char, val) == pass
+        # no value has type `Union{}`
+        @test !isvalid(Union{}, val)
     end
+    @test !isvalid(Union{}, 'a')
     for (val, pass) in (
             ("\x00", true),
             ("\x7f", true),
@@ -927,6 +930,8 @@ end
         @test nextind(s, 16, 1) == 17
         @test nextind(s, 16, 2) == 18
         @test nextind(s, 16, 3) == 19
+        @test nextind(s, 0, typemax(Int)) == typemax(Int)
+        @test nextind(s, 16, typemax(Int)) == typemax(Int)
         @test_throws BoundsError nextind(s, 17)
         @test_throws BoundsError nextind(s, 17, 0)
         @test_throws BoundsError nextind(s, 17, 1)
@@ -970,6 +975,11 @@ end
     @test last(s, 4) == "ϵ²>0"
     @test last(s, length(s)) == s
     @test last(s, length(s)+1) == s
+    # issue #64143
+    for t in (s, GenericString(s))
+        @test first(t, typemax(Int)) == s
+        @test last(t, typemax(Int)) == s
+    end
 end
 
 @testset "invalid code point" begin
@@ -1205,6 +1215,12 @@ end
     @test sprint(showerror, e) == "StringIndexError: invalid index [2], valid nearby index [1]=>'κ'"
 end
 
+@testset "issue #64633: showerror with truncated SubString" begin
+    s = Base.raw_substring("Hello, Bjørn!", 11, 4)
+    err = StringIndexError(s, 1)
+    @test sprint(showerror, err) == "StringIndexError: invalid index [1]"
+end
+
 @testset "summary" begin
     @test sprint(summary, "foα") == "4-codeunit String"
     @test sprint(summary, SubString("foα", 2)) == "3-codeunit SubString{String}"
@@ -1301,6 +1317,7 @@ end
                    (cmp, (Symbol, Symbol)),
                    (String, (Symbol,)),
                    (length, (String,)),
+                   (length, (SubString{String},)),
                    (hash, (String,UInt)),
                    (hash, (Char,UInt)),
                    (startswith, (String, String)),
@@ -1320,6 +1337,8 @@ end
     for (f, Ts) in [(^, (String, Int)),
                    (^, (Char, Int)),
                    (codeunit, (String, Int)),
+                   (iterate, (String, Int)),
+                   (length, (String, Int, Int)),
                    ]
         e = Base.infer_effects(f, Ts)
         @test Core.Compiler.is_foldable(e) context=(f, Ts)
@@ -1335,6 +1354,15 @@ end
         e = Base.infer_effects(f, Ts)
         @test !Core.Compiler.is_foldable(e) context=(f, Ts)
         @test !Core.Compiler.is_removable_if_unused(e) context=(f, Ts)
+    end
+    # `@inbounds codeunit` can read past the end of the string, so inference must not
+    # treat a wrapper around it as free of undefined behavior (issue #66013)
+    let e = Base.infer_effects((s, i) -> @inbounds(codeunit(s, i)), (String, Int))
+        @test !Core.Compiler.is_noub(e)
+    end
+    # `iterate_continued` does not check the index it is given, so it has the same problem
+    let e = Base.infer_effects(Base.iterate_continued, (String, Int, UInt32))
+        @test !Core.Compiler.is_noub(e)
     end
     @test_throws ArgumentError Symbol("a\0a")
 

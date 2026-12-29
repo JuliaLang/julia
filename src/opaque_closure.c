@@ -112,6 +112,11 @@ static jl_opaque_closure_t *new_opaque_closure(jl_tupletype_t *argt, jl_value_t 
                 (jl_fptr_args_t)jl_fptr_const_opaque_closure_typeerror;
             captures = ci->rettype_const;
         }
+        if (!(specsigflags & JL_CI_FLAGS_SPECPTR_SPECIALIZED)) {
+            // Compiled callers pass the arguments of `specptr` with the specialized signature,
+            // but this code does not use it, for example because all arguments are boxed.
+            specptr = NULL; // this will force codegen of the unspecialized version
+        }
     }
 
     jl_value_t *oc_type JL_ALWAYS_LEAFTYPE = jl_apply_type2((jl_value_t*)jl_opaque_closure_type, (jl_value_t*)argt, selected_rt);
@@ -127,7 +132,10 @@ static jl_opaque_closure_t *new_opaque_closure(jl_tupletype_t *argt, jl_value_t 
             jl_emit_codeinsts_to_jit(&ci, &src, 1); // confusing this actually calls jl_emit_oc_wrapper and never actually compiles ci (which would be impossible since it cannot have source)
             jl_compile_codeinst(ci);
         }
-        specptr = jl_atomic_load_relaxed(&ci->specptr.fptr);
+        // another thread may still be compiling the wrapper, so wait until its `specptr` is available
+        uint8_t wrapper_flags;
+        jl_callptr_t wrapper_invoke;
+        jl_read_codeinst_invoke(ci, &wrapper_flags, &wrapper_invoke, &specptr, 1);
     }
     jl_opaque_closure_t *oc = (jl_opaque_closure_t*)jl_gc_alloc(ct->ptls, sizeof(jl_opaque_closure_t), oc_type);
     oc->source = source;
@@ -222,7 +230,7 @@ JL_CALLABLE(jl_f_opaque_closure_call) JL_CANSAFEPOINT
         jl_method_error(F, args, nargs + 1, oc->world);
     argt = jl_unwrap_unionall(argt);
     assert(jl_is_datatype(argt));
-    jl_svec_t *types = jl_get_fieldtypes((jl_datatype_t*)argt);
+    jl_svec_t *types = ((jl_datatype_t*)argt)->parameters; // a tuple's field types
     size_t ntypes = jl_svec_len(types);
     for (int i = 0; i < nargs; ++i) {
         jl_value_t *typ = i >= ntypes ? jl_svecref(types, ntypes-1) : jl_svecref(types, i);

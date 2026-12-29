@@ -3,6 +3,7 @@
 #ifndef LLVM_PASS_HELPERS_H
 #define LLVM_PASS_HELPERS_H
 
+#include <optional>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/Instructions.h>
@@ -57,8 +58,10 @@ struct JuliaPassContext {
     llvm::Function *gc_preserve_begin_func;
     llvm::Function *gc_preserve_end_func;
     llvm::Function *pointer_from_objref_func;
+    llvm::Function *pointer_to_objref_func;
     llvm::Function *gc_loaded_func;
     llvm::Function *alloc_obj_func;
+    llvm::Function *alloc_memory_func;
     llvm::Function *typeof_func;
     llvm::Function *blackbox_func;
     llvm::Function *object_write_barrier_func;
@@ -132,6 +135,10 @@ struct JuliaPassContext {
     llvm::Function *getOrDeclare(
         const jl_intrinsics::IntrinsicDescription &desc);
 
+    // If `call` is a `julia.gc_alloc_memory` of a constant size whose data will be inline,
+    // returns the size of the whole object.
+    std::optional<size_t> getInlineMemorySize(const llvm::CallInst *call) const;
+
 private:
     llvm::Module *module;
 };
@@ -142,11 +149,10 @@ namespace jl_intrinsics {
     extern const IntrinsicDescription getGCFrameSlot;
 
     // `julia.gc_alloc_bytes`: an intrinsic that allocates
-    // the bytes for an object, but does not initialize the
-    // tag field. That is, its semantics and signature are
-    // the same as for `julia.gc_alloc_obj`, except that
-    // the object's tag field is neither initialized nor
-    // passed as an argument.
+    // the bytes for an object and initializes its tag field.
+    // Unlike `julia.gc_alloc_obj`, it takes the ptls rather
+    // than the current task, and the tag as an integer.
+    // FinalLowerGC lowers it to the allocator for its size.
     extern const IntrinsicDescription GCAllocBytes;
 
     // `julia.new_gc_frame`: creates a GC frame, honoring any return alignment attribute.
@@ -198,6 +204,10 @@ namespace jl_well_known {
     extern const WellKnownFunctionDescription GCSmallAllocResetSafe;
     extern const WellKnownFunctionDescription GCQueueRootResetSafe;
     extern const WellKnownFunctionDescription GCAllocTypedResetSafe;
+
+    // `jl_alloc_genericmemory_unchecked`: allocates a GenericMemory, leaving its length and
+    // data uninitialized.
+    extern const WellKnownFunctionDescription GCAllocGenericMemory;
 }
 
 void setName(llvm::Value *V, const llvm::Twine &Name, int debug_info);

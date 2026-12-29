@@ -11,23 +11,6 @@
 # exception, since the bottom object is unique.
 isconstType(@nospecialize t) = isTypeEgal(t) || (isTypeEq(t) && type_parameter(t) === Union{})
 
-"""
-    isTypeDataType(@nospecialize t)::Bool
-
-For a type `t` test whether ∀S s.t. `isa(S, rewrap_unionall(Type{t}, ...))`,
-we have `isa(S, DataType)`. In particular, if a statement is typed as `Type{t}`
-(potentially wrapped in some `UnionAll`), then we are guaranteed that this statement
-will be a `DataType` at runtime (and not e.g. a `Union` or `UnionAll` typeequal to it).
-"""
-function isTypeDataType(@nospecialize t)
-    isType(t) && return false
-    isa(t, DataType) || return false
-    # Could be Union{} at runtime
-    t === Core.TypeofBottom && return false
-    # Return true if `t` is not covariant
-    return t.name !== Tuple.name
-end
-
 has_extended_info(@nospecialize x) = (!isa(x, Type) && !isvarargtype(x)) || isType(x)
 
 # Subtyping currently intentionally answers certain queries incorrectly for kind types. For
@@ -37,10 +20,27 @@ has_extended_info(@nospecialize x) = (!isa(x, Type) && !isvarargtype(x)) || isTy
 isnotbrokensubtype(@nospecialize(a), @nospecialize(b)) = (!iskindtype(b) || !isType(a) || b <: a)
 
 function argtypes_to_type(argtypes::Vector{Any})
-    argtypes = anymap(@nospecialize(a) -> isvarargtype(a) ? a : widenconst(a), argtypes)
-    filter!(@nospecialize(x) -> !isvarargtype(x) || valid_as_lattice(unwrapva(x), true), argtypes)
-    all(@nospecialize(x) -> isvarargtype(x) || valid_as_lattice(x, true), argtypes) || return Bottom
-    return Tuple{argtypes...}
+    n = length(argtypes)
+    types = Vector{Any}(undef, n)
+    nt = 0
+    vararg_at = 0 # where the first `Vararg` is in `types`
+    for i = 1:n
+        a = argtypes[i]
+        if isvarargtype(a)
+            valid_as_lattice(unwrapva(a), true) || continue
+            vararg_at == 0 && (vararg_at = nt + 1)
+        else
+            a = widenconst_split(a)
+            valid_as_lattice(a, true) || return Bottom
+        end
+        types[nt += 1] = a
+    end
+    if vararg_at != 0 && vararg_at != nt
+        # a `Vararg` that is not last is an error, which `apply_type` throws
+        return Tuple{resize!(types, nt)...}
+    end
+    # every parameter was checked above, so skip the checks and the splat of `apply_type`
+    return ccall(:jl_apply_tuple_type_v, Any, (Ptr{Any}, Csize_t), types, nt)
 end
 
 function isknownlength(t::DataType)
@@ -56,7 +56,7 @@ has_concrete_subtype(d::DataType) = d.flags & 0x0020 == 0x0020 # n.b. often comp
 # Accepts TypeVars and has_free_typevar also, since it assumes the user will rewrap it correctly
 # If astag is true, then also requires that it be a possible type tag for a valid object
 function valid_as_lattice(@nospecialize(x), astag::Bool=false)
-    x === Bottom && false
+    x === Bottom && return false
     x isa TypeVar && return valid_as_lattice(x.ub, astag)
     x isa UnionAll && (x = unwrap_unionall(x))
     if x isa Union
@@ -121,8 +121,11 @@ function typesubtract(@nospecialize(a), @nospecialize(b), max_union_splitting::I
     if isa(ua, Union)
         uua = typesubtract(rewrap_unionall(ua.a, a), b, max_union_splitting)
         uub = typesubtract(rewrap_unionall(ua.b, a), b, max_union_splitting)
-        return Union{valid_as_lattice(uua, true) ? uua : Union{},
-                     valid_as_lattice(uub, true) ? uub : Union{}}
+        ret = Union{valid_as_lattice(uua, true) ? uua : Union{},
+                    valid_as_lattice(uub, true) ? uub : Union{}}
+        # wrapping each member on its own can make a variable diagonal and lose values
+        ua !== a && !(a <: Union{ret, b}) && return a
+        return ret
     elseif a isa DataType
         ub = unwrap_unionall(b)
         if ub isa DataType
@@ -300,7 +303,7 @@ function unionsplitcost(𝕃::AbstractLattice, argtypes::Union{SimpleVector,Vect
         end
         ti = argtypes[i]
         if has_extended_unionsplit(𝕃) && !isvarargtype(ti)
-            ti = widenconst(ti)
+            ti = widenconst_split(ti)
         end
         if isa(ti, Union)
             nti = unionlen(ti)
@@ -427,12 +430,6 @@ function unwraptv_ub(@nospecialize t)
     end
     return t
 end
-function unwraptv_lb(@nospecialize t)
-    while isa(t, TypeVar)
-        t = t.lb
-    end
-    return t
-end
 const unwraptv = unwraptv_ub
 
 """
@@ -445,7 +442,7 @@ This query is specifically designed for `adjust_effects`, enabling it to refine 
 graph when the return value type is `is_identity_free_argtype`, ensuring that the allocated
 mutable objects are never returned.
 """
-is_identity_free_argtype(@nospecialize ty) = is_identity_free_type(widenconst(ignorelimited(ty)))
+is_identity_free_argtype(@nospecialize ty) = is_identity_free_type(widenconst_split(ignorelimited(ty)))
 is_identity_free_type(@nospecialize ty) = isidentityfree(ty)
 
 """
@@ -457,12 +454,13 @@ them to prove `:consistent`-cy of `getfield` / `isdefined` calls when applied to
 objects. Otherwise, we need to additionally prove that the non-immutable object is not a
 global object to prove the `:consistent`-cy.
 """
-is_immutable_argtype(@nospecialize argtype) = is_immutable_type(widenconst(ignorelimited(argtype)))
+is_immutable_argtype(@nospecialize argtype) = is_immutable_type(widenconst_split(ignorelimited(argtype)))
 is_immutable_type(@nospecialize ty) = _is_immutable_type(unwrap_unionall(ty))
 function _is_immutable_type(@nospecialize ty)
     if isa(ty, Union)
         return _is_immutable_type(ty.a) && _is_immutable_type(ty.b)
     end
+    isa(ty, TypeVar) && return is_immutable_type(ty.ub)
     isType(ty) && return false
     return !isabstracttype(ty) && !ismutabletype(ty)
 end
@@ -478,5 +476,5 @@ and is supposed to improve the analysis accuracy by not tainting the `:inaccessi
 property when there is access to mutation-free global object.
 """
 is_mutation_free_argtype(@nospecialize(argtype)) =
-    is_mutation_free_type(widenconst(ignorelimited(argtype)))
+    is_mutation_free_type(widenconst_split(ignorelimited(argtype)))
 is_mutation_free_type(@nospecialize ty) = ismutationfree(ty)

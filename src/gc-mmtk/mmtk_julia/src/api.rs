@@ -359,6 +359,16 @@ pub extern "C" fn mmtk_is_mapped_address(address: Address) -> bool {
 #[no_mangle]
 pub extern "C" fn mmtk_handle_user_collection_request(tls: VMMutatorThread, collection: u8) {
     let _errno = PreserveErrno::new();
+    // If another thread already requested a pause (e.g. an allocation hit the heap target), wait
+    // for it like the stock GC does, without marking it user-triggered: the heap target is only
+    // updated after automatic collections, so a thread calling `GC.gc()` in a loop would
+    // otherwise keep it from ever growing, and every allocation would collect again.
+    // Read the epoch first, so that a pause ending in between is not waited for twice.
+    let epoch = mmtk_gc_epoch();
+    if SINGLETON.get_gc_status() == GcStatus::PauseRequested {
+        crate::collection::wait_for_pause(epoch);
+        return;
+    }
     AtomicIsize::fetch_add(&USER_TRIGGERED_GC, 1, Ordering::SeqCst);
     if !memory_manager::is_collection_enabled(&SINGLETON) {
         AtomicIsize::fetch_add(&USER_TRIGGERED_GC, -1, Ordering::SeqCst);
@@ -664,7 +674,7 @@ pub extern "C" fn mmtk_get_obj_size(obj: ObjectReference) -> usize {
     }
 }
 
-#[cfg(all(feature = "object_pinning", not(feature = "non_moving")))]
+#[cfg(all(feature = "object_pinning", feature = "moving"))]
 #[no_mangle]
 pub extern "C" fn mmtk_pin_object(object: ObjectReference) -> bool {
     // We may in the future replace this with a check for the immix space (bound check), which should be much cheaper.
@@ -676,7 +686,7 @@ pub extern "C" fn mmtk_pin_object(object: ObjectReference) -> bool {
     }
 }
 
-#[cfg(all(feature = "object_pinning", not(feature = "non_moving")))]
+#[cfg(all(feature = "object_pinning", feature = "moving"))]
 #[no_mangle]
 pub extern "C" fn mmtk_unpin_object(object: ObjectReference) -> bool {
     if mmtk_object_is_managed_by_mmtk(object.to_raw_address().as_usize()) {
@@ -687,7 +697,7 @@ pub extern "C" fn mmtk_unpin_object(object: ObjectReference) -> bool {
     }
 }
 
-#[cfg(all(feature = "object_pinning", not(feature = "non_moving")))]
+#[cfg(all(feature = "object_pinning", feature = "moving"))]
 #[no_mangle]
 pub extern "C" fn mmtk_is_pinned(object: ObjectReference) -> bool {
     if mmtk_object_is_managed_by_mmtk(object.to_raw_address().as_usize()) {

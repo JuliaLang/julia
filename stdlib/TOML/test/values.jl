@@ -56,6 +56,8 @@ end
     @test testval("2_0.0"       , 20.0)
     @test testval("2_0.0_0e0_0" , 20.0)
     @test testval("2_0.1_0e1_0" , 20.1e10)
+    @test testval("6.022_140_76e23", 6.02214076e23)
+    @test testval("1_000e3"        , 1e6)
 
     @test testval("1_0"    , 10    |> Int64)
     @test testval("1_0_0"  , 100   |> Int64)
@@ -75,6 +77,8 @@ end
     @test testval("0o1526535761042630654411", 0o1526535761042630654411 |> UInt64) # UInt64
     @test testval("0o3467204325743773607311464533371572447656531", 0o3467204325743773607311464533371572447656531 |> UInt128) # UInt128
     @test testval("0o34672043257437736073114645333715724476565312", 0o34672043257437736073114645333715724476565312 |> BigInt) # BigInt
+    @test testval("0o2000000000000000000000", UInt128(2)^64) # 22 digits, too large for UInt64
+    @test testval("0o4000000000000000000000000000000000000000000", big(2)^128) # 43 digits, too large for UInt128
 
     @test testval("0b10001010",0b10001010 |> UInt64) # UInt8
     @test testval("0b11111010001100",0b11111010001100 |> UInt64) # UInt16
@@ -92,6 +96,12 @@ end
     @test failval("__0"    , Internals.ErrUnexpectedStartOfValue)
     @test failval("1_0_"   , Internals.ErrTrailingUnderscoreNumber)
     @test failval("1_0__0" , Internals.ErrUnderscoreNotSurroundedByDigits)
+
+    # A base prefix must be followed by a digit of that base
+    for s in ("0o8", "0b2", "0x-1", "0b:00", "0x")
+        @test failval(s, Internals.ErrGenericValueError)
+    end
+    @test failval("0x.5", Internals.ErrGenericValueError) # no hex floats
 end
 
 
@@ -135,6 +145,10 @@ end
     @test failval("2016-09-09T09:09:09x"  , Internals.ErrParsingDateTime)
     @test failval("2016-09-09s09:09:09Z"  , Internals.ErrParsingDateTime)
     @test failval("2016-09-09T09:09:09x"  , Internals.ErrParsingDateTime)
+    @test failval("-200-01-01"            , Internals.ErrParsingDateTime)
+    @test failval("+999-01-01"            , Internals.ErrParsingDateTime)
+    @test failval("+2000-01-01"           , Internals.ErrParsingDateTime)
+    @test failval("-0001-01-01"           , Internals.ErrParsingDateTime)
 end
 
 @testset "Time" begin
@@ -153,6 +167,9 @@ end
     # With optional seconds, "09:09" is a valid time; "x09" triggers newline error
     @test failval("09:09x09", Internals.ErrExpectedNewLineKeyValue)
     @test failval("09:09:0x", Internals.ErrParsingDateTime)
+    @test failval("+1:30:00", Internals.ErrParsingDateTime)
+    @test failval("-0:30:00", Internals.ErrParsingDateTime)
+    @test failval("+01:30:00", Internals.ErrParsingDateTime)
 end
 
 # TODO: Add more dedicated value tests
@@ -168,9 +185,14 @@ end
     @test testval("\"\\x00\"", "\0")
     @test testval("\"\\x41\"", "A")
     @test testval("\"\\x7f\"", "\x7f")
-    @test testval("\"\\xff\"", "\xff")
-    @test testval("\"\\xFF\"", "\xff")
+    @test testval("\"\\xff\"", "\u00ff")
+    @test testval("\"\\xFF\"", "\u00ff")
     @test testval("\"\\x0A\"", "\n")
+    # \xHH is the code point U+00HH, not a raw byte (#64171)
+    @test testval("\"Jos\\xE9\"", "José")
+    @test testval("\"\\x80\\xe9\\u00e9\"", "\u0080éé")
+    @test testval("\"\\\\xE9\"", "\\xE9")
+    @test testval("\"\\\\\\xE9\"", "\\é")
 
     # \xHH in multiline strings
     @test testval("\"\"\"\\x41\"\"\"", "A")
@@ -178,37 +200,56 @@ end
     # Invalid: \x with invalid hex digits
     @test failval("\"\\xG0\"", Internals.ErrInvalidUnicodeScalar)
 
-    #=
-    Found these examples of string tests somewhere
-    quot0=""" """    # valid
-    quot1=""" """"   # valid
-    quot2=""" """""  # valid
-    quot3=""" """""" # invalid
-    apos0=''' '''    # valid
-    apos1=''' ''''   # valid
-    apos2=''' '''''  # valid
-    apos3=''' '''''' # invalid
+    # Line-ending backslash is only valid in multiline basic strings
+    @test failval("\"x\\\ny\"", Internals.ErrInvalidEscapeCharacter)
+    @test failval("\"x\\\r\ny\"", Internals.ErrInvalidEscapeCharacter)
+    @test testval("\"\"\"x\\\ny\"\"\"", "xy")
+    # whitespace may follow the backslash
+    @test testval("\"\"\"x \\ \t\n  y\"\"\"", "x y")
+    @test testval("\"\"\"x \\ \r\n\n  y\"\"\"", "x y")
+    @test failval("\"\"\"x \\ y\"\"\"", Internals.ErrInvalidEscapeCharacter)
+    @test failval("\"x \\ \ny\"", Internals.ErrInvalidEscapeCharacter)
+    # a line does not end with only a carriage return
+    @test failval("\"\"\"x\\\ry\"\"\"", Internals.ErrInvalidEscapeCharacter)
+    @test failval("\"\"\"x \\ \ry\"\"\"", Internals.ErrInvalidEscapeCharacter)
+    @test failval("\"\"\"x \\ \n\ry\"\"\"", Internals.ErrInvalidEscapeCharacter)
 
-    quot4=""""""     # valid (6 in a row, empty string)
-    quot5="""" """   # valid
-    quot6=""""" """  # valid
-    quot7="""""" """ # invalid
-    apos4=''''''     # valid (6 in a row, empty string)
-    apos5='''' '''   # valid
-    apos6=''''' '''  # valid
-    apos7='''''' ''' # invalid
+    # Up to two quotes right before the closing delimiter of a multiline
+    # string are part of its content (#64174)
+    @test testval("\"\"\" \"\"\"", " ")
+    @test testval("\"\"\" \"\"\"\"", " \"")
+    @test testval("\"\"\" \"\"\"\"\"", " \"\"")
+    @test failval("\"\"\" \"\"\"\"\"\"", Internals.ErrExpectedNewLineKeyValue)
+    @test testval("''' '''", " ")
+    @test testval("''' ''''", " '")
+    @test testval("''' '''''", " ''")
+    @test failval("''' ''''''", Internals.ErrExpectedNewLineKeyValue)
 
-    quot8="""""\""""""     # valid (5 at start, 6 at end)
-    quot9="""""\"""\"""""" # valid (3 in the middle 5 at start, 6 at end)
+    @test testval("\"\"\"\"\"\"", "")
+    @test testval("\"\"\"\" \"\"\"", "\" ")
+    @test testval("\"\"\"\"\" \"\"\"", "\"\" ")
+    @test failval("\"\"\"\"\"\" \"\"\"", Internals.ErrExpectedNewLineKeyValue)
+    @test testval("''''''", "")
+    @test testval("'''' '''", "' ")
+    @test testval("''''' '''", "'' ")
+    @test failval("'''''' '''", Internals.ErrExpectedNewLineKeyValue)
 
-    =#
+    # 5 quotes at the start and 6 at the end, one of them escaped
+    @test testval("\"\"\"\"\"\\\"\"\"\"\"\"", "\"\"\"\"\"")
+    @test testval("\"\"\"\"\"\\\"\"\"\\\"\"\"\"\"\"", "\"\"\"\"\"\"\"\"")
 end
 
 @testset "Array" begin
     @test testval("[1,2,3]", Int64[1,2,3])
     @test testval("[1.0, 2.0, 3.0]", Float64[1.0, 2.0, 3.0])
+    @test testval("[0x1, 0x2]", UInt64[1, 2])
+    @test testval("[true, false]", Bool[true, false])
+    @test testval("[\"a\", \"b\"]", String["a", "b"])
     @test testval("[1.0, 2.0, 3]", Any[1.0, 2.0, Int64(3)])
     @test testval("[1.0, 2, \"foo\"]", Any[1.0, Int64(2), "foo"])
+    # Base's parser stores dates in internal structs
+    @test Base.TOML.parse(Base.TOML.Parser{nothing}("a = [1979-05-27, 1979-05-28]"))["a"] ==
+          Any[Base.TOML.Date(1979, 5, 27), Base.TOML.Date(1979, 5, 28)]
 end
 
 @testset "Inline tables - TOML v1.1" begin

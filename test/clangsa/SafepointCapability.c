@@ -73,6 +73,18 @@ void gc_safe_region(void) JL_CANSAFEPOINT {
     may_safepoint();
 }
 
+// JL_CANCALLBACK may safepoint, but doesn't require the gc-unsafe region.
+void can_callback(void) JL_CANCALLBACK;
+void callback_either_region(void) JL_CANSAFEPOINT {
+    can_callback();
+    gc_unsafe_leave();
+    can_callback();
+    gc_unsafe_enter();
+    lock_nogc();
+    can_callback(); // expected-warning{{cannot call function 'can_callback' while notsafepoint 'jl_notsafepoint' is held}}
+    unlock_nogc();
+}
+
 void enter_leave_balanced(void) JL_CANSAFEPOINT_ENTER_LEAVE {
     gc_unsafe_enter();
     may_safepoint();

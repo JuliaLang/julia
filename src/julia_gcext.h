@@ -109,15 +109,21 @@ JL_DLLEXPORT void jl_gc_schedule_foreign_sweepfunc(jl_ptls_t ptls, jl_value_t *b
 // reason is that array contents aren't marked separately, so if the
 // object itself is not visible to the GC, neither are the contents.
 
-// Enable support for conservative marking. The function returns
-// whether support was already enabled. The function may implicitly
-// trigger a full garbage collection to properly update all internal
-// data structures.
+// Enable support for conservative marking. The function returns 1 if
+// support was already enabled, and 0 if it wasn't, but is now. It
+// returns a negative value if the GC in use doesn't have this support.
+//
+// If Julia is initialized, this takes a full garbage collection. If the
+// GC is disabled, the function returns a negative value as well, and
+// can be called again later.
+//
+// A scanner that is registered earlier is also called during this
+// collection, before support is enabled. It must not mark conservatively
+// until jl_gc_conservative_gc_support_enabled() returns 1.
 JL_DLLEXPORT int jl_gc_enable_conservative_gc_support(void) JL_CANSAFEPOINT;
 
 // This function returns whether support for conservative scanning has
-// been enabled. The return values are the same as for
-// jl_gc_enable_conservative_gc_support().
+// been enabled.
 JL_DLLEXPORT int jl_gc_conservative_gc_support_enabled(void) JL_NOTSAFEPOINT;
 
 // Returns the base address of a memory block, assuming it is stored in

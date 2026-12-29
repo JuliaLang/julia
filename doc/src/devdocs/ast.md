@@ -443,14 +443,20 @@ These symbols appear in the `head` field of [`Expr`](@ref)s in lowered form.
 
   * `new`
 
-    Allocates a new struct-like object. First argument is the type. The [`new`](@ref) pseudo-function is lowered
-    to this, and the type is always inserted by the compiler. This is very much an internal-only
-    feature, and does no checking. Evaluating arbitrary `new` expressions can easily segfault.
+    Allocates a new struct-like object. First argument is the type, and the rest are the values
+    of its leading fields. The [`new`](@ref) pseudo-function is lowered to this, and the type is
+    always inserted by the compiler. This is very much an internal-only feature, and it does not
+    `convert` the values (lowering inserts those calls). It throws if the type is not a concrete
+    `DataType` or is one that only the runtime may allocate, if it is given fewer values than the
+    fields that every instance has initialized (all of them, unless the `new` calls of the inner
+    constructors leave some uninitialized) or more values than fields, or if a value is not an
+    instance of its field type. The fields without a value are left uninitialized.
 
   * `splatnew`
 
-    Similar to `new`, except field values are passed as a single tuple. Works similarly to
-    `splat(new)` if `new` were a first-class function, hence the name.
+    Similar to `new`, except field values are passed as a single tuple, which must hold a value
+    for every field. Works similarly to `splat(new)` if `new` were a first-class function, hence
+    the name.
 
   * `isdefined`
 
@@ -494,6 +500,27 @@ These symbols appear in the `head` field of [`Expr`](@ref)s in lowered form.
     Marks the end of the a loop. Contains metadata that is passed to `LowerSimdLoop` to either mark
     the inner loop of `@simd` expression, or to propagate information to LLVM loop passes.
 
+  * `gc_preserve_begin`
+
+    Part of the implementation of [`GC.@preserve`](@ref). The arguments are values to keep rooted
+    (alive) until the matching `gc_preserve_end`. Yields a token which is consumed by
+    `gc_preserve_end`. See also [Keeping values alive in the absence of uses](@ref).
+
+  * `gc_preserve_end`
+
+    Ends the region started by a `gc_preserve_begin`. `args[1]` is the token from the associated
+    `gc_preserve_begin`.
+
+  * `aliasscope`
+
+    Part of the implementation of `Base.Experimental.@aliasscope`. Has no arguments. Starts a region
+    (ended by the matching `popaliasscope`) in which the compiler may assume that `Const` arrays are
+    not modified through stores within the region. Regions may be nested.
+
+  * `popaliasscope`
+
+    Ends the region started by the innermost `aliasscope`. Has no arguments.
+
   * `copyast`
 
     Part of the implementation of quasi-quote. The argument is a surface syntax AST that is simply
@@ -505,6 +532,12 @@ These symbols appear in the `head` field of [`Expr`](@ref)s in lowered form.
     arguments are free-form. The following kinds of metadata are commonly used:
 
       * `:inline` and `:noinline`: Inlining hints.
+
+  * `foreignglobal`
+
+    Takes the address of a global for `cglobal`. Its arguments are the name of the global, as
+    for `foreigncall`, and optionally a `QuoteNode` of its [ID](@ref foreign-call-id)
+    `Core.svec(owner, k)`.
 
   * `foreigncall`
 
@@ -530,9 +563,12 @@ These symbols appear in the `head` field of [`Expr`](@ref)s in lowered form.
 
         The number of required arguments for a varargs function definition.
 
-      * `args[5]::QuoteNode{<:Union{Symbol,Tuple{Symbol,UInt16}, Tuple{Symbol,UInt16,Bool}}`: calling convention
+      * `args[5]::QuoteNode` : calling convention
 
-        The calling convention for the call, optionally with effects, and `gc_safe` (safe to execute concurrently to GC.).
+        The quoted value is either the convention itself or `Core.svec(owner, k, convention)`
+        when the call has an [ID](@ref foreign-call-id). The convention is a `Symbol` or
+        a tuple `(cconv, effects, gc_safe[, cancel_guard])`. The optional `cancel_guard` flag
+        indicates that the first two arguments specify a cancellation handler and its state.
 
       * `args[6:5+length(args[3])]` : arguments
 
@@ -578,6 +614,14 @@ These symbols appear in the `head` field of [`Expr`](@ref)s in lowered form.
     !!! compat "Julia 1.7"
         Opaque closures were added in Julia 1.7
 
+
+### [Foreign call IDs](@id foreign-call-id)
+
+At method definition, each `foreigncall` and `foreignglobal` without an ID receives an
+`(owner, k)` pair, including calls through pointers. The owner is the defining `Method`
+or, for code returned by a generator, the `MethodInstance`. The index `k::Int` counts
+the expressions given an ID, from one in statement order. Copies of such an expression
+keep its ID across inlining and specialization, even when its target varies at runtime.
 
 ### [Method](@id ast-lowered-method)
 
@@ -737,7 +781,6 @@ A (usually temporary) container for holding lowered (and possibly inferred) sour
       * 0x02 - assigned (only false if there are *no* assignment statements with this var on the left)
       * 0x08 - used (if there is any read or write of the slot)
       * 0x10 - statically assigned once
-      * 0x20 - might be used before assigned. This flag is only valid after type inference.
 
   * `ssavaluetypes`
 

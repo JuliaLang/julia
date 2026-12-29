@@ -23,17 +23,17 @@ include(strcat(BUILDROOT, "version_git.jl")) # include($BUILDROOT/base/version_g
 # a slightly more verbose fashion than usual, because we're running so early.
 let os = ccall(:jl_get_UNAME, Any, ())
     if os === :Darwin || os === :Apple
-        if DARWIN_FRAMEWORK
-            push!(DL_LOAD_PATH, "@loader_path/Frameworks")
-        end
         push!(DL_LOAD_PATH, "@loader_path")
     end
 end
 
+# meta.jl uses this to convert parse results
+function syntax_to_expr end
+
 # metaprogramming
 include("meta.jl")
 using .Meta
-using .Meta: is_id_char, parser_for_module
+using .Meta: is_id_char
 
 # Strings
 include("multimedia.jl")
@@ -98,6 +98,19 @@ include("some.jl")
 include("dict.jl")
 include("set.jl")
 
+include("syntax.jl")
+
+# Convenience function for `jl_parse`. Note that bootstrap `include` also goes through
+# `jl_parse`, which uses this as soon as it is defined.
+function _c_parseall_expr(code::Core.SimpleVector, filename::String,
+                          lineno::Int, mod::Union{Module, Nothing})
+    (ptr, len) = code
+    str = unsafe_string(ptr, len)
+    pfm = Meta.parser_for_module(mod)
+    ex, offset = Meta._parse_string(str, filename, lineno, 1, :all, Expr, pfm)
+    return Core.svec(ex, offset-1)
+end
+
 # Dynamic scopes (types only; the ScopedValues API is included much later)
 include("scope.jl")
 # Cancellation tokens (the `cancel` keyword-argument machinery is used from
@@ -142,6 +155,7 @@ using .Libc: getpid, gethostname, time, memcpy, memset, memmove, memcmp
 
 # More strings & printing
 include("regex.jl")
+include("parsers/Parsers.jl")
 include("parse.jl")
 include("shell.jl")
 const IRShow = Compiler.IRShow # an alias for compatibility
@@ -288,15 +302,22 @@ include("initdefs.jl")
 # worker threads
 include("threadcall.jl")
 
+# Compatibility with when Compiler was in Core
+@eval Core const Compiler = $Base.Compiler
+@eval Compiler const fl_parse = $Base.fl_parse
+
 # code loading
 include("uuid.jl")
 include("pkgid.jl")
 include("toml/toml.jl")
 include("linking.jl")
 include("loading.jl")
+include("loading_cache.jl")
 
 # BinaryPlatforms, used by Artifacts.  Needs `Sort`.
 include("binaryplatforms.jl")
+
+using .BinaryPlatforms.CPUID: @cpu_supports
 
 # misc useful functions & macros
 include("timing.jl")
@@ -308,6 +329,28 @@ include("deprecated.jl")
 #
 # Some additional basic documentation
 include("docs/basedocs.jl")
+
+# Compiler frontend
+include(@__MODULE__, string(DATAROOT, "julia/JuliaSyntax/src/JuliaSyntax.jl"))
+JuliaSyntax.enable_in_core!(true; freeze_world_age=false)
+
+# Classify names as operators (for printing) as JuliaSyntax does from now on,
+# rather than as the runtime's frontend, which the definitions of these in
+# meta.jl and show.jl ask for bootstrapping
+delete_method(which(Meta._isoperator, (Any,)))
+delete_method(which(Meta.isunaryoperator, (Symbol,)))
+delete_method(which(Meta.is_unary_and_binary_operator, (Symbol,)))
+delete_method(which(Meta.is_syntactic_operator, (Symbol,)))
+delete_method(which(operator_precedence, (Symbol,)))
+Meta._isoperator(s) = JuliaSyntax.operator_info(s).isop
+Meta.isunaryoperator(s::Symbol) = JuliaSyntax.operator_info(s).unary
+Meta.is_unary_and_binary_operator(s::Symbol) = JuliaSyntax.operator_info(s).unary_binary
+Meta.is_syntactic_operator(s::Symbol) = JuliaSyntax.operator_info(s).syntactic
+Meta.is_dotted_operator(s::Symbol) = JuliaSyntax.operator_info(s).dotted
+operator_precedence(s::Symbol) = Int(JuliaSyntax.operator_info(s).prec)
+
+include(@__MODULE__, string(DATAROOT, "julia/JuliaLowering/src/JuliaLowering.jl"))
+JuliaLowering.activate!(true; freeze_world_age=false)
 
 # Documentation -- should always be included last in sysimg.
 include("docs/Docs.jl")
@@ -335,20 +378,6 @@ a_method_to_overwrite_in_test() = inferencebarrier(1)
 @noinline include(mapexpr::Function, mod::Module, _path::AbstractString) = _include(mapexpr, mod, _path)
 (this::IncludeInto)(fname::AbstractString) = include(identity, this.m, fname)
 (this::IncludeInto)(mapexpr::Function, fname::AbstractString) = include(mapexpr, this.m, fname)
-
-# Compatibility with when Compiler was in Core
-@eval Core const Compiler = $Base.Compiler
-@eval Compiler const fl_parse = $Base.fl_parse
-
-# Compiler frontend
-Core.println("JuliaSyntax/src/JuliaSyntax.jl")
-include(@__MODULE__, string(DATAROOT, "julia/JuliaSyntax/src/JuliaSyntax.jl"))
-JuliaSyntax.enable_in_core!(true; freeze_world_age=false)
-
-# May be replaced in incremental sysimage build after-the-fact
-const JuliaLowering = nothing
-
-set_syntax_version(Base, VERSION)
 
 end_base_include = time_ns()
 
@@ -384,7 +413,9 @@ end
 function start_profile_listener()
     cond = AsyncCondition()
     uv_unref(cond.handle)
-    t = errormonitor(Threads.@spawn(profile_printing_listener(cond)))
+    # on the interactive pool, so that exit() is not held up by a busy default pool
+    # (e.g. a REPL hint task inferring a slow call)
+    t = errormonitor(Threads.@spawn :interactive profile_printing_listener(cond))
     atexit() do
         # destroy this callback when exiting
         ccall(:jl_set_peek_cond, Cvoid, (Ptr{Cvoid},), C_NULL)
@@ -417,8 +448,11 @@ const _sigint_episode = Ref{Tuple{Union{Nothing, CancellationTokenSource}, UInt6
 # has no published token binding, and Distributed points it at the handler
 # of the most recent remotely-submitted request.
 const _sigint_foreground_task = Ref{Union{Nothing, Task}}(nothing)
+# The token a `disable_sigint` region shields, for `reenable_sigint` to
+# restore; unset outside any region.
+const _sigint_shielded_token = ScopedValues.ScopedValue{Union{Nothing, CancellationToken}}()
 
-"""
+@doc """
     Base.sigint_new_episode!([src::CancellationTokenSource]) -> CancellationToken
 
 Install `src` (a fresh standalone source by default) as the ^C episode
@@ -553,6 +587,16 @@ precompile(Tuple{typeof(maybe_dispatch_sigint)})
 precompile(Tuple{typeof(_sigint_dispatch_pass)})
 precompile(Tuple{typeof(cancel!), CancellationTokenSource, CancellationRequest})
 precompile(Tuple{typeof(redeliver!), CancellationTokenSource})
+# The same for the error reports of a scheduler task, of an `errormonitor`ed one and of an
+# `atexit` hook: they are called only through `invokelatest`, so that nothing else compiles
+# them into the image.
+precompile(Tuple{typeof(wait_forever_handle_error), Any})
+precompile(Tuple{typeof(report_task_failure), Task})
+precompile(Tuple{typeof(show_hook_error), Any, Vector{Union{Ptr{Nothing}, InterpreterIP}}})
+# Reading the output of a command through a `Pipe`, as package initializers that probe the
+# system do: nothing else compiles it into the image.
+precompile(Tuple{typeof(readlines), Pipe})
+precompile(Tuple{typeof(read), Pipe, Type{String}})
 
 function start_sigint_listener()
     cond = AsyncCondition()
@@ -592,8 +636,13 @@ function __init__()
     init_depot_path()
     init_load_path()
     init_active_project()
+    init_debuginfo_source_paths()
     append!(empty!(_sysimage_modules), keys(loaded_modules))
     empty!(loaded_precompiles) # If we load a packageimage when building the image this might not be empty
+    empty!(loaded_cachefile_locks) # opened by the process that built the image
+    empty!(session_build_locks)
+    atexit(release_cachefile_locks)
+    empty!(checksums_valid)
     for mod in loaded_modules_order
         push!(get!(Vector{Module}, loaded_precompiles, PkgId(mod)), mod)
     end
@@ -609,19 +658,8 @@ function __init__()
     _require_world_age[] = get_world_counter()
     # Prevent spawned Julia process from getting stuck waiting on Tracy to connect.
     delete!(ENV, "JULIA_WAIT_FOR_TRACY")
-    if get_bool_env("JULIA_USE_FLISP_PARSER", false) === true
-        JuliaSyntax.enable_in_core!(false)
-    else
-        JuliaSyntax.enable_in_core!(true; freeze_world_age=true)
-    end
-
-    if JuliaLowering !== nothing && get_bool_env("JULIA_USE_FLISP_LOWERING", true) === false
-        # This is not available by default, but JuliaLowering can be added to
-        # Base after-the-fact via an incremental sysimage build.
-        JuliaLowering.activate!()
-    end
-
     CoreLogging.global_logger(CoreLogging.ConsoleLogger())
+    init_frontend()
     nothing
 end
 

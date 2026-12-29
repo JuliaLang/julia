@@ -18,23 +18,44 @@ end
     bsbmp = Compiler.BitSetBoundedMinPrioritySet(5)
     Compiler.push!(bsbmp, 2)
     Compiler.push!(bsbmp, 2)
-    iterateok = true
-    cnt = 0
-    @eval Compiler for v in $bsbmp
-        if cnt == 0
-            iterateok &= v == 2
-        elseif cnt == 1
-            iterateok &= v == 5
-        else
-            iterateok = false
+    Compiler.push!(bsbmp, 5)
+    function elements(set)
+        out = Int[]
+        for v in set
+            push!(out, v)
         end
-        cnt += 1
+        return out
     end
-    @test iterateok
+    @test elements(bsbmp) == [2, 5]
     @test Compiler.popfirst!(bsbmp) == 2
+    @test elements(bsbmp) == [5]
     Compiler.push!(bsbmp, 1)
+    @test elements(bsbmp) == [1, 5]
     @test Compiler.popfirst!(bsbmp) == 1
+    @test Compiler.popfirst!(bsbmp) == 5
+    @test elements(bsbmp) == []
     @test Compiler.isempty(bsbmp)
+    # the largest value stays in the set when a smaller one follows it
+    Compiler.push!(bsbmp, 5)
+    Compiler.push!(bsbmp, 3)
+    @test elements(bsbmp) == [3, 5]
+    # a popped value does not come back
+    Compiler.push!(bsbmp, 4)
+    @test Compiler.popfirst!(bsbmp) == 3
+    Compiler.push!(bsbmp, 4)
+    @test Compiler.popfirst!(bsbmp) == 4
+    Compiler.push!(bsbmp, 1)
+    @test elements(bsbmp) == [1, 5]
+end
+
+@testset "IntDisjointSet" begin
+    IntDisjointSet = Compiler.EscapeAnalysis.IntDisjointSet
+    s = IntDisjointSet{Int}(2)
+    @test push!(s) == 3
+    @test length(s) == 3
+    @test s.ngroups == 3
+    @test Compiler.EscapeAnalysis.find_root!(s, 3) == 3
+    @test_throws "the maximum number of elements in IntDisjointSet{Int8} is 127" push!(IntDisjointSet{Int8}(127))
 end
 
 @testset "basic heap functionality" begin

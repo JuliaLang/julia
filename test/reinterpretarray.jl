@@ -1,12 +1,71 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
 using Test
+using InteractiveUtils: code_llvm
 isdefined(Main, :OffsetArrays) || @eval Main include("testhelpers/OffsetArrays.jl")
 using .Main.OffsetArrays
 isdefined(Main, :TSlow) || @eval Main include("testhelpers/arrayindexingtypes.jl")
 using .Main: TSlow, WrapperArray
 isdefined(Main, :StridedArrays) || @eval Main include("testhelpers/StridedArrays.jl")
 using .Main.StridedArrays
+
+struct ReinterpretShrinkValue
+    parent::Vector{UInt8}
+end
+function Base.convert(::Type{UInt32}, value::ReinterpretShrinkValue)
+    empty!(value.parent)
+    return UInt32(0)
+end
+
+# Reinterpretation follows resizing, including during value conversion.
+@testset "dense reinterpret storage" begin
+    function resize_during_reinterpret!(a)
+        values = zeros(eltype(a), 2)
+        for i in eachindex(values)
+            if i == 2
+                resize!(parent(a), 4096)
+                fill!(parent(a), 0x00)
+                GC.gc()
+            end
+            values[i] = a[1]
+            a[1] = values[1] + one(values[1])
+        end
+        return Tuple(values)
+    end
+    p = zeros(UInt8, 8)
+    a = reinterpret(UInt16, view(p, UInt(3):UInt(6)))
+    a[2] = reinterpret(UInt16, (0xa1, 0xb2))
+    @test p == [0x00, 0x00, 0x00, 0x00, 0xa1, 0xb2, 0x00, 0x00]
+
+    p = copyto!(Memory{UInt8}(undef, 8), 0x01:0x08)
+    a = reinterpret(UInt16, view(p, 3:6))
+    @test a[1] === reinterpret(UInt16, (0x03, 0x04))
+    a[2] = reinterpret(UInt16, (0xa1, 0xb2))
+    @test Tuple(p) === (0x01, 0x02, 0x03, 0x04, 0xa1, 0xb2, 0x07, 0x08)
+
+    p = zeros(UInt8, 4)
+    @test_throws BoundsError setindex!(reinterpret(UInt32, p), ReinterpretShrinkValue(p), 1)
+
+    p = collect(UInt8, 1:8)
+    a = reinterpret(UInt32, p)
+    expected = reinterpret(UInt32, (0x01, 0x02, 0x03, 0x04))
+    @test resize_during_reinterpret!(a) === (expected, UInt32(0))
+    @test a[1] == expected + UInt32(1)
+
+    p = collect(UInt8, 1:8)
+    a = reinterpret(UInt16, p)
+    resize!(p, 6; first=true)
+    @test a[1] == reinterpret(UInt16, (0x03, 0x04))
+    a[1] = reinterpret(UInt16, (0xa1, 0xb2))
+    @test p[1:2] == [0xa1, 0xb2]
+
+    for p in (fill(nothing, 3), Memory{Nothing}(undef, 3))
+        a = reinterpret(UInt8, p)
+        @test isempty(a)
+        @test_throws BoundsError a[1]
+        @test_throws BoundsError setindex!(a, 0x01, 1)
+    end
+end
 
 tslow(a::AbstractArray) = TSlow(a)
 wrapper(a::AbstractArray) = WrapperArray(a)
@@ -43,6 +102,16 @@ test_many_wrappers(B, (identity, tslow)) do _B
     @test @inferred(ndims(reinterpret(reshape, Int128, _B))) == 1
     @test @inferred(axes(reinterpret(reshape, Int128, _B))) === (Base.OneTo(3),)
     @test @inferred(size(reinterpret(reshape, Int128, _B))) == (3,)
+end
+let n = typemax(Int) ÷ sizeof(Int) + 2
+    a = reinterpret(Tuple{Int}, 1:n)
+    @test size(a) == (n,)
+    @test a[n] === (n,)
+end
+let n = typemax(Int) ÷ 2sizeof(Int) + 2
+    b = reinterpret(NTuple{2,Int}, reshape(1:4n, 2n, 2))
+    @test size(b) == (n, 2)
+    @test length(b) == 2n
 end
 
 @test_throws ArgumentError("cannot reinterpret `Int64` as `Vector{Int64}`, type `Vector{Int64}` is not a bits type") reinterpret(Vector{Int64}, A)
@@ -130,6 +199,8 @@ test_many_wrappers((A, Ars, B)) do (A, Ars, B)
         @test Bc == Complex{Int64}[5+6im, 7+8im, 9-5im]
         Brrs[last(eachindex(Brrs))] = 22
         @test Bc == Complex{Int64}[5+6im, 7+8im, 9+22im]
+        @test replace(Brrs, 22 => 0) == [5 7 9; 6 8 0]
+        @test replace(x -> x + 1, Brrs, count=1) == [6 7 9; 6 8 22]
 
         A1 = reinterpret(Float64, _A)
         A2 = reinterpret(ComplexF64, _A)
@@ -664,6 +735,43 @@ let R = reinterpret(reshape, Float32, ComplexF32[1.0f0+2.0f0*im, 4.0f0+3.0f0*im]
     @test Array(R)::Matrix{Float32} == [1.0f0 4.0f0; 2.0f0 3.0f0]
 end
 
+@testset "Reinterpret between differently padded bitstypes" begin
+    struct PaddedInner
+        x::UInt8
+        y::UInt8
+    end
+    struct PaddedOuter1
+        a::UInt32
+        b::PaddedInner
+    end
+    struct PaddedOuter2
+        a::PaddedInner
+        b::UInt32
+    end
+    o1 = PaddedOuter1(0x04030201, PaddedInner(0x05, 0x06))
+    o2 = PaddedOuter2(PaddedInner(0x01, 0x02), 0x06050403)
+    @test reinterpret(PaddedOuter2, o1) === o2
+    @test reinterpret(PaddedOuter1, o2) === o1
+
+    # a copy plan of many regions is still computed at compile time
+    nested(T, n) = n == 0 ? T : Tuple{UInt8, nested(T, n - 1), UInt8}
+    In = Tuple{UInt8, nested(Tuple{UInt8, Int64, UInt8}, 30), Int64, UInt8, UInt8}
+    Out = Tuple{UInt8, Int64, nested(Tuple{UInt8, Float64, UInt8}, 31)}
+    x = reinterpret(In, ntuple(UInt8, 81))
+    y = reinterpret(Out, x)
+    @test reinterpret(NTuple{81, UInt8}, y) === ntuple(UInt8, 81)
+    @test reinterpret(In, y) === x
+    f(x) = reinterpret(Out, x)
+    f(x)
+    @test @allocated(f(x)) == 0
+    # without computing the plan or looking up field offsets at run time
+    for (T, S) in ((Out, In), (PaddedOuter2, PaddedOuter1))
+        ir = sprint(io -> code_llvm(io, Base._reinterpret_padding, (Core.TypeEgal{T}, S); dump_module=true))
+        @test !occursin("packed_copies", ir)
+        @test !occursin("jl_get_field_offset", ir)
+    end
+end
+
 @testset "issue #54623" begin
     x = 0xabcdef01234567
     @test reinterpret(reshape, UInt8, fill(x)) == [0x67, 0x45, 0x23, 0x01, 0xef, 0xcd, 0xab, 0x00]
@@ -678,12 +786,18 @@ end
     primitive type RUInt23 23 end
     primitive type RUInt63 63 end
 
-    @test Base.ispacked(RUInt24)
-    @test Base.ispacked(RUInt40)
-    @test Base.ispacked(RUInt48)
-    @test !Base.datatype_haspadding(RUInt24)
-    @test !Base.datatype_haspadding(RUInt40)
-    @test !Base.datatype_haspadding(RUInt48)
+    @test !Base.ispacked(RUInt24)
+    @test !Base.ispacked(RUInt40)
+    @test !Base.ispacked(RUInt48)
+    @test Base.datatype_haspadding(RUInt24)
+    @test Base.datatype_haspadding(RUInt40)
+    @test Base.datatype_haspadding(RUInt48)
+    @test Base.non_padding_bytes(RUInt24) == Bool[1, 1, 1, 0]
+    @test Base.non_padding_bytes(RUInt40) == Bool[1, 1, 1, 1, 1, 0, 0, 0]
+    @test Base.non_padding_bytes(RUInt48) == Bool[1, 1, 1, 1, 1, 1, 0, 0]
+    # a partial byte is neither value nor padding
+    @test_throws ArgumentError Base.non_padding_bytes(RUInt17)
+    @test_throws ArgumentError Base.packedsize(RUInt17)
     @test Base.packedsize(RUInt24) == 3
     @test Base.packedsize(RUInt40) == 5
     @test Base.packedsize(RUInt48) == 6
@@ -723,7 +837,7 @@ end
 
     # Dense odd-bit arrays use allocation-size strides and reject byte reinterpretation.
     for (T, W, storage_size, allocation_size) in (
-        (RUInt23, UInt32, 3, 4),
+        (RUInt23, UInt32, 4, 4),
         (RUInt63, UInt64, 8, 8),
     )
         values = Core.Intrinsics.trunc_int.(T, W[1, 2, 3])
@@ -887,6 +1001,43 @@ end
     c = collect(b)
     @test c[5] == b[5] == 0x00
     @test vec(c) == reinterpret(UInt8, a)
+    r = reinterpret(reshape, Int8, OffsetArray(reinterpret(reshape, UInt8, UInt16[0x0201, 0x0403, 0x0605]), 0, 0))
+    @test map(identity, r) == Int8[1 3 5; 2 4 6]
+end
+
+@testset "nested reshaped reinterpret (#64160)" begin
+    a = UInt32[0x04030201, 0x08070605, 0x0c0b0a09]
+    b = reinterpret(reshape, UInt16, a)
+    c = @inferred reinterpret(reshape, UInt8, b)
+    @test size(c) == (2, 2, 3)
+    @test c == reinterpret(reshape, UInt8, collect(b))
+    @test collect(c) == reshape(UInt8.(1:12), 2, 2, 3)
+    @test c[2, 1, 3] == 0x0a
+    c[1, 2, 3] = 0xff
+    @test a == UInt32[0x04030201, 0x08070605, 0x0cff0a09]
+    @test reinterpret(reshape, UInt32, b) === a
+    @test reinterpret(reshape, UInt16, b) === b
+    @test reinterpret(reshape, UInt16, c) === b
+    @test_throws ArgumentError reinterpret(reshape, UInt32, c)
+    @test_throws ArgumentError reinterpret(reshape, UInt64, reinterpret(reshape, UInt16, UInt32[1 2 3; 4 5 6]))
+
+    x = UInt8.(reshape(1:8, 2, 2, 2))
+    y = @inferred reinterpret(reshape, UInt32, reinterpret(reshape, UInt16, x))
+    @test y == collect(y) == UInt32[0x04030201, 0x08070605]
+    y[2] = 0x0d0c0b0a
+    @test x[:, :, 2] == UInt8[0x0a 0x0c; 0x0b 0x0d]
+
+    a = UInt64[1]
+    b = reinterpret(reshape, Tuple{UInt8,UInt32}, a)
+    @test reinterpret(reshape, UInt32, b) === reinterpret(reshape, UInt32, a)
+end
+
+@testset "BitArray from and into a reshaped reinterpret" begin
+    X = reinterpret(reshape, Bool, UInt16[0x0001, 0x0100, 0x0101])
+    @test BitArray(X) == Bool[1 0 1; 0 1 1]
+    @test copyto!(falses(2, 3), X) == Bool[1 0 1; 0 1 1]
+    @test all(nextind(X, a) == b for (a, b) in zip(eachindex(X), Iterators.drop(eachindex(X), 1)))
+    @test all(prevind(X, b) == a for (a, b) in zip(eachindex(X), Iterators.drop(eachindex(X), 1)))
 end
 
 @testset "pointer indexing with an offset axis" begin
@@ -898,4 +1049,37 @@ end
     R[3] = 0
     @test M[:, 3] == zeros(Int8, 4)
     @test M[:, [1, 2, 4]] == reshape(Int8.([1:8; 13:16]), 4, 3)
+end
+
+@testset "reshaped reinterpret through a pass-through wrapper with offset axes" begin
+    v = UInt32[0x04030201, 0x08070605, 0x0c0b0a09]
+    O = OffsetArray(reinterpret(reshape, UInt8, v), 0, 10)
+    @test sum(O) == sum(collect(O)) == 78
+    @test maximum(O) == 0x0c
+    O = OffsetArray(reinterpret(reshape, UInt8, v), 5, 10)
+    @test sum(O) == sum(collect(O)) == 78
+    w = zeros(UInt32, 3)
+    copyto!(OffsetArray(reinterpret(reshape, UInt8, w), 5, 10), reshape(UInt8.(1:12), 4, 3))
+    @test w == v
+
+    big = UInt32[0x04030201, 0x08070605, 0x0c0b0a09, 0x100f0e0d, 0xaaaaaaaa, 0xbbbbbbbb]
+    R = reinterpret(reshape, UInt16, OffsetArray(view(big, 1:4), 2))
+    O = OffsetArray(R, 0, 0)
+    @test sum(O) == sum(R)
+    copyto!(O, zeros(UInt16, 2, 4))
+    @test big == UInt32[0, 0, 0, 0, 0xaaaaaaaa, 0xbbbbbbbb]
+    src = UInt16[1 3 5 7; 2 4 6 8]
+    copyto!(O, src)
+    @test [O[i, j] for i in 1:2, j in 3:6] == src
+    @test big[5:6] == UInt32[0xaaaaaaaa, 0xbbbbbbbb]
+
+    m = UInt32[1 2; 3 4]
+    R3 = reinterpret(reshape, UInt8, OffsetArray(m, 5, -2))
+    O3 = OffsetArray(R3, 0, 0, 0)
+    @test sum(O3) == sum(R3) == 10
+    fill!(O3, 0x01)
+    @test all(==(0x01010101), m)
+    src3 = reshape(UInt8.(1:16), 4, 2, 2)
+    copyto!(O3, src3)
+    @test [O3[i, j, k] for i in 1:4, j in 6:7, k in -1:0] == src3
 end

@@ -316,7 +316,7 @@ struct LazyLibraryPath
     pieces::Tuple{Vararg{Any}}
     LazyLibraryPath(pieces...) = new(pieces)
 end
-@inline Base.string(llp::LazyLibraryPath) = joinpath(String[string(p) for p in llp.pieces])
+@inline Base.string(llp::LazyLibraryPath) = joinpath(String[string(p)::String for p in llp.pieces])
 Base.cconvert(::Type{Cstring}, llp::LazyLibraryPath) = Base.cconvert(Cstring, string(llp))
 # Define `print` so that we can wrap this in a `LazyString`
 Base.print(io::IO, llp::LazyLibraryPath) = print(io, string(llp))
@@ -324,8 +324,17 @@ Base.print(io::IO, llp::LazyLibraryPath) = print(io, string(llp))
 # Helper to get `$(private_shlibdir)` at runtime
 struct PrivateShlibdirGetter; end
 const private_shlibdir = Base.OncePerProcess{String}() do
-    libname = ifelse(isdebugbuild(), "libjulia-internal-debug", "libjulia-internal")
-    dirname(dlpath(libname))
+    p = ccall(:jl_get_libjulia_internal_path, Cstring, ())
+    if p == C_NULL
+        # libjulia-internal is linked into the executable, so it cannot tell us
+        # where the private libraries live. Assume the installed layout, which
+        # keeps them in `$(private_shlibdir)` relative to the executable.
+        bindir = Sys.BINDIR::String # `Sys.BINDIR` is declared after this file
+        return Sys.iswindows() ? bindir : abspath(bindir, Base.PRIVATE_LIBDIR)
+    end
+    path = unsafe_string(p)
+    Sys.iswindows() && Libc.free(p)
+    return dirname(path)
 end
 Base.string(::PrivateShlibdirGetter) = private_shlibdir()
 
@@ -346,6 +355,40 @@ const libgmp = LazyLibrary(BundledLazyLibraryPath("libgmp.so.10"))
 See also [`LazyLibrary`](@ref), [`LazyLibraryPath`](@ref).
 """
 BundledLazyLibraryPath(subpath) = LazyLibraryPath(PrivateShlibdirGetter(), subpath)
+
+function Base.show(io::IO, llp::LazyLibraryPath)
+    pieces = llp.pieces
+    # `PrivateShlibdirGetter()` dlopens. Avoid doing so in `show`.
+    # Like `Library`, avoids printing the full path when bundled.
+    if length(pieces) == 2 && pieces[1] isa PrivateShlibdirGetter
+        show(io, pieces[2])
+    else
+        print(io, "LazyLibraryPath(")
+        join(io, (sprint(show, p) for p in pieces), ", ")
+        print(io, ")")
+    end
+end
+
+"""
+    LazyLibraryCallback
+
+Abstract supertype for `on_load_callback`s of a [`LazyLibrary`](@ref) that are usable
+under `--trim`. Subtypes must be concrete and callable with no arguments:
+
+```julia
+struct MyLibOnLoad <: Libdl.LazyLibraryCallback end
+(::MyLibOnLoad)() = @ccall mylib.mylib_init()::Cvoid
+
+const mylib = LazyLibrary("libmylib"; on_load_callback = MyLibOnLoad())
+```
+
+Such Methods will be compiled unconditionally under `--trim`, even if the
+type is never instantiated or called.
+
+!!! compat "Julia 1.14"
+    `LazyLibraryCallback` was added in Julia 1.14.
+"""
+const LazyLibraryCallback = Core.LazyLibraryCallback
 
 # Small helper struct to initialize a LazyLibrary with its initial set of dependencies
 struct InitialDependencies{T}
@@ -371,12 +414,18 @@ This is a thread-safe mechanism for on-demand library initialization.
   as it is not expected that `ccall()` should result in large amounts of Julia code being run.
   You may call `ccall()` from within the `on_load_callback` but only for the current library
   and its dependencies, and user should not call `wait()` on any tasks within the on load
-  callback as they may deadlock).
+  callback as they may deadlock). To be usable under `--trim`, this must be a
+  [`LazyLibraryCallback`](@ref Libdl.LazyLibraryCallback).
 
 The dlopen operation is thread-safe: only one thread loads the library, acquired after the
 release store of the reference to each dependency from loading of each dependency. Other
 tasks block until loading completes. The handle is then cached and reused for all subsequent
 calls (there is no dlclose for lazy library and dlclose should not be called on the returned handle).
+
+If the library is linked natively into the running image `dlopen` does not load it again,
+but it still calls `dlopen` for any dependencies, typically also linked natively, and runs
+`on_load_callback`. When there is no handle to return (e.g. :static linkage), `dlopen`
+returns `C_NULL` even if the library initialization has run successfully.
 
 !!! compat "Julia 1.11"
     `LazyLibrary` was added in Julia 1.11.
@@ -418,6 +467,10 @@ mutable struct LazyLibrary
 
     # Pointer that we eventually fill out upon first `dlopen()`
     @atomic handle::Ptr{Cvoid}
+
+    # How the library is linked into this image: `:lazy` (default), `:dynamic` or `:static`
+    linkage::Symbol
+
     function LazyLibrary(path; flags = default_rtld_flags, dependencies = LazyLibrary[],
                          on_load_callback = nothing)
         return new(
@@ -429,8 +482,20 @@ mutable struct LazyLibrary
             on_load_callback,
             Base.ReentrantLock(),
             C_NULL,
+            :lazy,
         )
     end
+end
+
+# overrides for JuliaC under `--trim`
+@noinline _invoke_on_load_callback(@nospecialize(cb)) = cb()
+@noinline _lazy_library_path_string(@nospecialize(path)) = string(path)
+
+# Only print the path and avoid printing all the dependencies
+function Base.show(io::IO, ll::LazyLibrary)
+    print(io, "LazyLibrary(")
+    show(io, ll.path)
+    print(io, ")")
 end
 
 # We support adding dependencies only because of very special situations
@@ -462,6 +527,19 @@ end
 # how to call `dlopen()`.
 Base.unsafe_store!(cglobal(:jl_libdl_dlopen_func, Any), dlopen)
 
+# Special sentinel to mark a library with `:static` linkage as "opened"
+const STATIC_HANDLE = Ptr{Cvoid}(1)
+
+# Load the actual shared library (or get a handle)
+function load_library(ll::LazyLibrary, flags::Integer; kwargs...)
+    path = _lazy_library_path_string(ll.path)
+    if ll.linkage === :dynamic
+        # the system loader may have found it at a different path
+        return dlopen(basename(path), flags | RTLD_NOLOAD; kwargs...)
+    end
+    return dlopen(path, flags; kwargs...)
+end
+
 function dlopen(ll::LazyLibrary, flags::Integer = ll.flags; kwargs...)
     handle = @atomic :acquire ll.handle
     if handle == C_NULL
@@ -470,16 +548,21 @@ function dlopen(ll::LazyLibrary, flags::Integer = ll.flags; kwargs...)
             if ll.handle == C_NULL
                 # Ensure that all dependencies are loaded
                 for dep in ll.dependencies()
-                    dlopen(dep; kwargs...)
+                    dlopen(dep; kwargs...) === nothing && return nothing
                 end
 
-                # Load our library
-                handle = dlopen(string(ll.path), flags; kwargs...)
+                # Load our library, unless it is linked statically
+                if ll.linkage === :static
+                    handle = STATIC_HANDLE
+                else
+                    handle = load_library(ll, flags; kwargs...)
+                    handle === nothing && return nothing
+                end
                 @atomic :release ll.handle = handle
 
                 # Only the thread that loaded the library calls the `on_load_callback()`.
                 if ll.on_load_callback !== nothing
-                    ll.on_load_callback()
+                    _invoke_on_load_callback(ll.on_load_callback)
                 end
             else
                 # Another thread loaded the library while we were waiting
@@ -500,7 +583,7 @@ function dlopen(ll::LazyLibrary, flags::Integer = ll.flags; kwargs...)
         end
     end
 
-    return handle
+    return handle == STATIC_HANDLE ? C_NULL : handle
 end
 dlopen(x::Any) = throw(TypeError(:dlopen, "", Union{Symbol,String,LazyLibrary}, x))
 dlsym(ll::LazyLibrary, args...; kwargs...) = dlsym(dlopen(ll), args...; kwargs...)

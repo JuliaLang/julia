@@ -1,6 +1,6 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-using Test, Mmap, Random
+using Mmap, Random, Test
 
 @test isempty(Test.detect_closure_boxes(Mmap))
 
@@ -69,6 +69,12 @@ close(s)
 
 # negative length
 @test_throws ArgumentError mmap(file, Vector{UInt8}, -1)
+let sz = filesize(file)
+    s = open(file, "r+")
+    @test_throws ArgumentError mmap(s, Matrix{UInt8}, (-64, -64))
+    close(s)
+    @test filesize(file) == sz # not grown
+end
 # negative offset
 @test_throws ArgumentError mmap(file, Vector{UInt8}, 1, -1)
 
@@ -211,6 +217,11 @@ b = @inferred mmap(s, BitArray, (17,13))
 @test Test._check_bitarray_consistency(b)
 @test b == trues(17,13)
 @test_throws ArgumentError mmap(s, BitArray, (7,3))
+b = mmap(s, BitArray, (0,3))
+@test b == falses(0,3)
+@test Mmap.sync!(b) === nothing
+Sys.isunix() && @test Mmap.madvise!(b) === nothing
+@test_throws ArgumentError mmap(s, BitArray, (0,3), -1)
 
 # Memory-mapped BitArray dimensions must be checked before computing the mapped size.
 overflow_dim = Int(typemax(UInt) ÷ 3 + 1)
@@ -425,12 +436,12 @@ end
         io = open(Mmap.SharedMemory, "", 12; readonly = false, create = true)
         m = mmap(io, Vector{UInt8}, 12)
         @test_throws ArgumentError mmap(io, Vector{UInt8}, 12)
-        close(io); finalize(m); m = nothing; GC.gc()
+        close(io); finalize(m); GC.gc()
 
         io = open(Mmap.SharedMemory, shm_name, 12; readonly = false, create = true)
         m = mmap(io, Vector{UInt8}, 12)
         @test_throws ArgumentError mmap(io, Vector{UInt8}, 12)
-        close(io); finalize(m); m = nothing; GC.gc()
+        close(io); finalize(m); GC.gc()
     end
 
     @testset "Anonymous SharedMemory mmaps are independent" begin
@@ -443,7 +454,7 @@ end
         m1 .= 1
         @test all(m1 .== 1)
         @test all(m2 .== 0)
-        close(io1); close(io2); finalize(m1); finalize(m2); m1 = m2 = nothing; GC.gc()
+        close(io1); close(io2); finalize(m1); finalize(m2); GC.gc()
     end
 
     @testset "SharedMemory modes" begin
@@ -458,7 +469,7 @@ end
         if !(Sys.isfreebsd() && Sys.ARCH === :aarch64)
             @test_throws ReadOnlyMemoryError m .= 1
         end
-        close(io1); close(io2); finalize(m); m = nothing; GC.gc()
+        close(io1); close(io2); finalize(m); GC.gc()
     end
 
     @static if Sys.islinux()
@@ -496,7 +507,7 @@ end
             # page as the real region is indistinguishable from it, so mmap() succeeds for it too.
             io5 = open(Mmap.SharedMemory, name, 100; readonly = false, create = false)
             m = mmap(io5, Vector{UInt8}, 100)
-            finalize(m); m = nothing; GC.gc()
+            finalize(m); GC.gc()
 
             close(io1); close(io3); close(io4); close(io5)
         end
@@ -512,7 +523,7 @@ end
         m1 .= 1
         @test all(m1 .== 1)
         @test all(m2 .== 1)
-        close(io1); close(io2); finalize(m1); finalize(m2); m1 = m2 = nothing; GC.gc()
+        close(io1); close(io2); finalize(m1); finalize(m2); GC.gc()
     end
 
     @testset "Resource cleanup" begin
@@ -654,10 +665,10 @@ touch(file)
 open(file, "r+") do s
     A = mmap(s, Vector{UInt8}, (10,), 0)
     Mmap.sync!(A)
-    finalize(A); A = nothing; GC.gc()
+    finalize(A); GC.gc()
     A = mmap(s, Vector{UInt8}, (10,), 1)
     Mmap.sync!(A)
-    finalize(A); A = nothing;
+    finalize(A)
 end
 GC.gc()
 rm(file)
@@ -679,6 +690,7 @@ rm(file)
 file = tempname()
 primitive type PrimType9Bytes 9*8 end
 arr = Vector{PrimType9Bytes}(undef, 2)
+GC.@preserve arr Base.memset(pointer(arr), 0x5a, sizeof(arr)) # includes the padding
 write(file, arr)
 m = mmap(file, Vector{PrimType9Bytes})
 @test length(m) == 2
@@ -690,4 +702,43 @@ rm(file)
 
 @testset "Docstrings" begin
     @test isempty(Docs.undocumented_names(Mmap))
+end
+
+if Sys.islinux() && Sys.ARCH === :riscv64
+    @testset "instruction-fetch faults are not writes" begin
+        # The fault decoder must not interpret non-executable bytes as a store,
+        # including an instruction whose second halfword is on an inaccessible page.
+        for mode in ("noexec", "inaccessible", "straddling")
+            script = """
+                using Mmap
+                ccall(:setrlimit, Cint, (Cint, Ref{NTuple{2, Culong}}), 4, (0, 0))
+                data = mmap(Vector{UInt8}, 2 * Mmap.PAGESIZE)
+                GC.@preserve data begin
+                    p = pointer(data)
+                    if $(repr(mode)) == "straddling"
+                        p += Mmap.PAGESIZE - 2
+                    end
+                    unsafe_store!(Ptr{UInt16}(p), 0x3023) # sd zero, 0(a0)
+                    unsafe_store!(Ptr{UInt16}(p + 2), 0x0005)
+                    if $(repr(mode)) == "inaccessible"
+                        @assert ccall(:mprotect, Cint, (Ptr{Cvoid}, Csize_t, Cint),
+                                      pointer(data), Mmap.PAGESIZE, 0) == 0
+                    elseif $(repr(mode)) == "straddling"
+                        @assert ccall(:mprotect, Cint, (Ptr{Cvoid}, Csize_t, Cint),
+                                      pointer(data), Mmap.PAGESIZE, 5) == 0
+                        @assert ccall(:mprotect, Cint, (Ptr{Cvoid}, Csize_t, Cint),
+                                      pointer(data) + Mmap.PAGESIZE, Mmap.PAGESIZE, 0) == 0
+                    end
+                    try
+                        ccall(p, Cvoid, ())
+                    catch
+                        exit(42)
+                    end
+                end
+                """
+            p = run(pipeline(ignorestatus(`$(Base.julia_cmd()) --startup-file=no -e $script`),
+                             stdout=devnull, stderr=devnull))
+            @test Base.process_signaled(p) && p.termsignal == 11 # SIGSEGV on Linux
+        end
+    end
 end

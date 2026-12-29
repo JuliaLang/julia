@@ -8,17 +8,13 @@
 # to allow them to be used inside the global code cache.
 import Core: Const, InterConditional, PartialStruct, InterMustAlias, PartialTask
 
-function may_form_limited_typ(@nospecialize(aty), @nospecialize(bty), @nospecialize(xty))
-    if aty isa LimitedAccuracy
-        if bty isa LimitedAccuracy
-            return LimitedAccuracy(xty, union!(copy(aty.causes), bty.causes))
-        else
-            return LimitedAccuracy(xty, copy(aty.causes))
-        end
-    elseif bty isa LimitedAccuracy
-        return LimitedAccuracy(xty, copy(bty.causes))
-    end
-    return nothing
+
+# Narrow `x` by the `LimitedAccuracy` of `y`. If `y` is limited, return `x` limited by the
+# causes of `y` (and of `x`, if any). Otherwise return `x` unchanged.
+@nospecializeinfer function narrow_limited_typ(@nospecialize(x), @nospecialize(y))
+    y isa LimitedAccuracy || return x
+    x isa LimitedAccuracy && return LimitedAccuracy(x.typ, union!(copy(x.causes), y.causes))
+    return LimitedAccuracy(x, copy(y.causes))
 end
 
 """
@@ -54,8 +50,8 @@ struct Conditional
                          isdefined::Bool=false)
         assert_nested_slotwrapper(thentype)
         assert_nested_slotwrapper(elsetype)
-        limited = may_form_limited_typ(thentype, elsetype, Bool)
-        limited !== nothing && return limited
+        limited = narrow_limited_typ(narrow_limited_typ(Bool, elsetype), thentype)
+        limited isa LimitedAccuracy && return limited
         return new(slot, ssadef, thentype, elsetype, isdefined)
     end
 end
@@ -102,8 +98,8 @@ struct MustAlias
         assert_nested_slotwrapper(fldtyp)
         # @assert !isalreadyconst(vartyp) "vartyp is already const"
         # @assert !isalreadyconst(fldtyp) "fldtyp is already const"
-        limited = may_form_limited_typ(vartyp, fldtyp, fldtyp)
-        limited !== nothing && return limited
+        limited = narrow_limited_typ(fldtyp, vartyp)
+        limited isa LimitedAccuracy && return limited
         return new(slot, ssadef, vartyp, fldidx, fldtyp)
     end
 end
@@ -113,10 +109,19 @@ MustAlias(var::SlotNumber, ssadef::Int, @nospecialize(vartyp), fldidx::Int, @nos
 const AnyMustAlias = Union{MustAlias,InterMustAlias}
 function InterMustAlias(alias::MustAlias)
     @assert alias.ssadef == 0
-    limited = may_form_limited_typ(alias.vartyp, alias.fldtyp, alias.fldtyp)
-    limited !== nothing && return limited
+    limited = narrow_limited_typ(alias.fldtyp, alias.vartyp)
+    limited isa LimitedAccuracy && return limited
     InterMustAlias(alias.slot, alias.vartyp, alias.fldidx, alias.fldtyp)
 end
+
+# Return an alias of the same field as `alias`, with `vartyp` and `fldtyp` replaced.
+# Not a constructor method: `InterMustAlias` is a `Core` type shared by all `Compiler`s.
+update_mustalias(alias::MustAlias;
+    @nospecialize(vartyp = alias.vartyp), @nospecialize(fldtyp = alias.fldtyp)) =
+    MustAlias(alias.slot, alias.ssadef, vartyp, alias.fldidx, fldtyp)
+update_mustalias(alias::InterMustAlias;
+    @nospecialize(vartyp = alias.vartyp), @nospecialize(fldtyp = alias.fldtyp)) =
+    InterMustAlias(alias.slot, vartyp, alias.fldidx, fldtyp)
 
 struct PartialTypeVar
     tv::TypeVar
@@ -298,6 +303,12 @@ end
     end
     return typ
 end
+@nospecializeinfer function widenwrappedmustalias(@nospecialize typ)
+    if isa(typ, LimitedAccuracy)
+        return LimitedAccuracy(widenmustalias(typ.typ), typ.causes)
+    end
+    return widenmustalias(typ)
+end
 
 @nospecializeinfer function isalreadyconst(@nospecialize t)
     isa(t, Const) && return true
@@ -354,8 +365,28 @@ end
 end
 
 function issubalias(a::AnyMustAlias, b::AnyMustAlias)
-    return a.slot == b.slot && a.fldidx == b.fldidx &&
+    return is_same_alias(a, b) &&
         a.vartyp ⊑ b.vartyp && a.fldtyp ⊑ b.fldtyp
+end
+
+is_same_alias(a::MustAlias, b::MustAlias) =
+    a.slot == b.slot && a.ssadef == b.ssadef && a.fldidx == b.fldidx
+is_same_alias(a::InterMustAlias, b::InterMustAlias) = a.slot == b.slot && a.fldidx == b.fldidx
+is_same_alias(@nospecialize(a), @nospecialize(b)) = false
+
+# Narrow `x` by the must-alias information of `y`, if possible.
+# Otherwise return x unchanged.
+@nospecializeinfer function narrow_mustalias(𝕃::AbstractLattice, @nospecialize(x), @nospecialize(y))
+    alias = ignorelimited(y)
+    !isa(alias, AnyMustAlias) && return x
+    typ = ignorelimited(x)
+    typ === Bottom && return x # Union{} is maximally narrow
+    isa(typ, AnyMustAlias) && return x # do not attempt to intersect alias information
+    isa(typ, AnyConditional) && return x # ... or other wrappers
+    # keep a known value as is, like the `getfield` case of `abstract_call_builtin`
+    isalreadyconst(typ) && return x
+    # this is an intersection with `y`, so keep the limitations of both
+    return narrow_limited_typ(narrow_limited_typ(update_mustalias(alias; fldtyp = typ), x), y)
 end
 
 # LimitedAccuracy
@@ -402,11 +433,10 @@ end
         a = Bool
     elseif isa(b, ConditionalT)
         if isa(a, Const) && isa(a.val, Bool)
-           if (a.val === true && b.thentype === Any && b.elsetype === Bottom) ||
-              (a.val === false && b.elsetype === Any && b.thentype === Bottom)
-               # this Conditional contains distinctly no lattice information, and is simply an alternative representation of the Const Bool used for internal tracking purposes
-               return true
-           end
+            thentype, elsetype = a.val ? (Any, Bottom) : (Bottom, Any)
+            a = isa(b, Conditional) ? Conditional(b.slot, b.ssadef, thentype, elsetype) :
+                                      InterConditional(b.slot, thentype, elsetype)
+            return issubconditional(lattice, a, b)
         end
         return false
     end
@@ -421,7 +451,7 @@ end
         end
         a = widenmustalias(a)
     elseif isa(b, MustAliasT)
-        return ⊏(widenlattice(𝕃), a, widenmustalias(b))
+        return a === Union{}
     end
     return ⊑(widenlattice(𝕃), a, b)
 end
@@ -469,19 +499,12 @@ end
                 nfields(a.val) == length(b.fields) || return false
             else
                 widea <: wideb || return false
-                # for structs we need to check that `a` does not have less information than `b` that may be partially initialized
-                n_initialized(a) ≥ n_initialized(b) || return false
             end
             nf = nfields(a.val)
             for i in 1:nf
-                if !isdefined(a.val, i)
-                    _getundefs(b)[i] === false && return false # conflicting defined-ness information
-                    continue # since ∀ T Union{} ⊑ T
-                end
-                i > length(b.fields) && break # `a` has more information than `b` that is partially initialized struct
-                if _getundefs(b)[i] === true
-                    return false # conflicting defined-ness information
-                end
+                bundefᵢ = _getundefs(b)[i]
+                bundefᵢ === nothing || field_undef(a, i) === bundefᵢ || return false
+                isdefined(a.val, i) || continue # since ∀ T Union{} ⊑ T
                 bfᵢ = b.fields[i]
                 if i == nf
                     bfᵢ = unwrapva(bfᵢ)
@@ -490,7 +513,7 @@ end
             end
             return true
         end
-        return false
+        return a === Union{}
     end
     if isa(a, PartialOpaque)
         if isa(b, PartialOpaque)
@@ -500,7 +523,7 @@ end
         end
         return ⊑(widenlattice(lattice), widenconst(a), b)
     elseif isa(b, PartialOpaque)
-        return false
+        return a === Union{}
     end
     if isa(a, PartialTask)
         if isa(b, PartialTask)
@@ -508,7 +531,7 @@ end
         end
         return ⊑(widenlattice(lattice), Task, b)
     elseif isa(b, PartialTask)
-        return false
+        return a === Union{}
     end
     return ⊑(widenlattice(lattice), a, b)
 end
@@ -526,11 +549,12 @@ end
         if issingletontype(a)
             return a.instance === b.val
         end
-        return false
+        return a === Union{}
     elseif isa(a, PartialTypeVar)
-        return b === TypeVar || a === b
+        isa(b, PartialTypeVar) && return a === b
+        return ⊑(widenlattice(lattice), TypeVar, b)
     elseif isa(b, PartialTypeVar)
-        return false
+        return a === Union{}
     end
     return ⊑(widenlattice(lattice), a, b)
 end
@@ -658,7 +682,7 @@ end
         end
         return v
     end
-    tmeet(widenlattice(lattice), widenconst(v), t)
+    tmeet(widenlattice(lattice), widenconst_split(v), t)
 end
 
 @nospecializeinfer function tmeet(lattice::ConditionalsLattice, @nospecialize(v), @nospecialize(t::AnyType))
@@ -671,9 +695,14 @@ end
     tmeet(widenlattice(lattice), v, t)
 end
 
-@nospecializeinfer function tmeet(𝕃::MustAliasesLattice, @nospecialize(v), @nospecialize(t::AnyType))
-    if isa(v, MustAlias)
-        v = widenmustalias(v)
+@nospecializeinfer function tmeet(𝕃::AnyMustAliasesLattice, @nospecialize(v), @nospecialize(t::AnyType))
+    if is_valid_lattice_norec(𝕃, v)
+        # The value still is the aliased field, so meet the field type and keep the alias,
+        # unless the field value is now known
+        fldtyp = tmeet(widenlattice(𝕃), v.fldtyp, t)
+        fldtyp === Bottom && return Bottom
+        isalreadyconst(fldtyp) && return fldtyp
+        return update_mustalias(v; fldtyp)
     end
     return tmeet(widenlattice(𝕃), v, t)
 end
@@ -690,12 +719,6 @@ end
     tmeet(widenlattice(lattice), v, t)
 end
 
-@nospecializeinfer function tmeet(𝕃::InterMustAliasesLattice, @nospecialize(v), @nospecialize(t::AnyType))
-    if isa(v, InterMustAlias)
-        v = widenmustalias(v)
-    end
-    return tmeet(widenlattice(𝕃), v, t)
-end
 
 """
     widenconst(x) -> t::Type
@@ -703,12 +726,10 @@ end
 Widens extended lattice element `x` to native `Type` representation.
 """
 widenconst(::AnyConditional) = Bool
-widenconst(a::AnyMustAlias) = widenconst(widenmustalias(a))
-# a closed type value widens to the egality kind, mirroring how `jl_inst_arg_tuple_type`
-# keys runtime dispatch (`Const(v) ⊑ TypeEgal{v} ⊑ Type{v}`); an open one only to its
-# `==`-class `Type{v}`
-widenconst(c::Const) = (v = c.val; isa(v, Type) ?
-    (has_free_typevars(v) ? Type{v} : Core.TypeEgal{v}) : typeof(v))
+widenconst(a::AnyMustAlias) = widenconst_split(widenmustalias(a))
+# a type value widens to the egality kind, mirroring how `jl_inst_arg_tuple_type`
+# keys runtime dispatch (`Const(v) ⊑ TypeEgal{v} ⊑ Type{v}`)
+widenconst(c::Const) = (v = c.val; isa(v, Type) ? Core.TypeEgal{v} : typeof(v))
 widenconst(::PartialTypeVar) = TypeVar
 widenconst(t::Core.PartialStruct) = t.typ
 widenconst(t::PartialOpaque) = t.typ
@@ -718,9 +739,44 @@ widenconst(::TypeVar) = error("unhandled TypeVar")
 widenconst(::TypeofVararg) = error("unhandled Vararg")
 widenconst(::LimitedAccuracy) = error("unhandled LimitedAccuracy")
 
+"""
+    widenconst_split(x) -> t::Type
+
+`widenconst(x)` for an `x` whose lattice element type is not known statically.
+Checks for the common lattice elements first, so that the call avoids a dynamic dispatch
+in the common case.
+"""
+function widenconst_split(@nospecialize x)
+    isa(x, AnyType) && return x
+    isa(x, Const) && return widenconst(x)
+    isa(x, PartialStruct) && return widenconst(x)
+    isa(x, AnyConditional) && return Bool
+    isa(x, MustAlias) && return widenconst(x)
+    return widenconst(x)
+end
+
 ####################
 # state management #
 ####################
+
+# If the referenced `ssadef` lost dominance, renumber to the effective phi node
+# where sound or otherwise drop the wrapper. This effectively checks the slotwrapper
+# validity at the CFG join point, where dominance was lost.
+@nospecializeinfer function renumber_slotwrapper(@nospecialize(typ), from::VarTable, to::VarTable, join_pc::Int)
+    w = ignorelimited(typ)
+    (isa(w, Conditional) || isa(w, MustAlias)) || return typ
+    w.ssadef == 0 && return typ # the initial value of an argument is never redefined
+    ssadef = from[w.slot].ssadef
+    w.ssadef == ssadef == to[w.slot].ssadef && return typ
+    if w.ssadef != ssadef
+        w = widenslotwrapper(w)
+    elseif isa(w, Conditional)
+        w = Conditional(w.slot, join_pc, w.thentype, w.elsetype; w.isdefined)
+    else
+        w = MustAlias(w.slot, join_pc, w.vartyp, w.fldidx, w.fldtyp)
+    end
+    return isa(typ, LimitedAccuracy) ? LimitedAccuracy(w, typ.causes) : w
+end
 
 function smerge(lattice::AbstractLattice, sa::Union{NotFound,VarState}, sb::Union{NotFound,VarState}, join_pc::Int)
     sa === sb && return sa
@@ -729,11 +785,24 @@ function smerge(lattice::AbstractLattice, sa::Union{NotFound,VarState}, sb::Unio
     return VarState(tmerge(lattice, sa.typ, sb.typ), sa.ssadef == sb.ssadef ? sa.ssadef : join_pc, sa.undef | sb.undef)
 end
 
-@nospecializeinfer @inline schanged(lattice::AbstractLattice, @nospecialize(n), @nospecialize(o), join_pc::Int) =
-    (n !== o) && (o === NOT_FOUND || (n !== NOT_FOUND && !(n.undef <= o.undef && (n.ssadef === o.ssadef || o.ssadef === join_pc) && ⊑(lattice, n.typ, o.typ))))
+@nospecializeinfer @inline function schanged(lattice::AbstractLattice, @nospecialize(n), @nospecialize(o), join_pc::Int)
+    n === o && return false
+    o === NOT_FOUND && return true
+    n === NOT_FOUND && return false
+    nv, ov = n::VarState, o::VarState
+    return !(nv.undef <= ov.undef && (nv.ssadef === ov.ssadef || ov.ssadef === join_pc) && ⊑(lattice, nv.typ, ov.typ))
+end
 
 function stupdate!(lattice::AbstractLattice, state::VarTable, changes::VarTable, join_pc::Int)
     changed = false
+    for i = 1:length(state) # before any `ssadef` in `state` is merged
+        oldtype = state[i]
+        oldtyp = renumber_slotwrapper(oldtype.typ, state, changes, join_pc)
+        if oldtyp !== oldtype.typ
+            state[i] = VarState(oldtyp, oldtype.ssadef, oldtype.undef)
+            changed = true
+        end
+    end
     for i = 1:length(state)
         newtype = changes[i]
         oldtype = state[i]
@@ -742,6 +811,10 @@ function stupdate!(lattice::AbstractLattice, state::VarTable, changes::VarTable,
         # that would exist at the beginning of the BasicBlock.
         #
         # This effectively applies the "path-convergence criterion" for SSA construction.
+        #
+        # A slot wrapper follows the definition of its slot through the merge.
+        newtyp = renumber_slotwrapper(newtype.typ, changes, state, join_pc)
+        newtyp === newtype.typ || (newtype = VarState(newtyp, newtype.ssadef, newtype.undef))
         if schanged(lattice, newtype, oldtype, join_pc)
             state[i] = smerge(lattice, oldtype, newtype, join_pc)
             changed = true
@@ -793,3 +866,15 @@ end
 # a special getter for `PartialStruct` to achieve better type stability:
 # `(x::PartialStruct).undefs` will be lowered to `getfield(x, :undefs)::Any` otherwise
 _getundefs(p::PartialStruct) = Base.getproperty(p, :undefs)
+
+# What is known about whether the `i`-th field is defined, encoded as in `undefs`
+field_undef(p::PartialStruct, i::Int) = _getundefs(p)[i]
+function field_undef(c::Const, i::Int)
+    t = typeof(c.val)
+    isconst(t, i) && return !isdefined(c.val, i)
+    # Any other field can be assigned later, and precompiled code can run in a process where an
+    # earlier assignment didn't happen. So only its type counts, not whether it is defined now.
+    i ≤ datatype_min_ninitialized(t) && return false
+    ft = fieldtype(t, i)
+    return ft === Union{} ? true : isbitstype(ft) ? false : nothing
+end

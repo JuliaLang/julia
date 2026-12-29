@@ -668,8 +668,9 @@ files.
 
 Currently Julia supports `Intel VTune`, `OProfile` and `perf` as external profiling tools.
 
-Depending on the tool you choose, compile with `USE_INTEL_JITEVENTS`, `USE_OPROFILE_JITEVENTS` and
-`USE_PERF_JITEVENTS` set to 1 in `Make.user`. Multiple flags are supported.
+Support for `perf` is built in by default on Linux, and support for `Intel VTune` on x86-64 Linux. For
+other cases, compile with `USE_INTEL_JITEVENTS`, `USE_OPROFILE_JITEVENTS` or `USE_PERF_JITEVENTS` set to 1
+in `Make.user`. Multiple flags are supported.
 
 Before running Julia set the environment variable [`ENABLE_JITPROFILING`](@ref ENABLE_JITPROFILING) to 1.
 

@@ -14,7 +14,7 @@ end
 rst(io::IO, md::MD) = rst(io, md.content)
 
 function rst(io::IO, header::Header{l}) where l
-    s = rstinline(header.text)
+    s = sprint(rstinline, header.text)
     println(io, s)
     println(io, string("*=-~:.^"[l])^length(s))
     println(io)
@@ -90,8 +90,14 @@ function rst(io::IO, md::Admonition)
     println(io)
 end
 
-function rst(io::IO, md::HorizontalRule)
-    println(io, "–" ^ 5)
+function rst(io::IO, md::HTMLBlock)
+    for line in md.content
+        println(io, line)
+    end
+end
+
+function rst(io::IO, ::HorizontalRule)
+    println(io, "-" ^ 5)
 end
 
 function rst(io::IO, l::LaTeX)
@@ -111,7 +117,7 @@ function rstinline(io::IO, md...)
     wasCode = false
     for el in md
         wasCode && isa(el, AbstractString) && !Base.startswith(el, " ") && print(io, "\\ ")
-        wasCode = (isa(el, Code) || isa(el, LaTeX) || isa(el, Link)) && (wasCode = true)
+        wasCode = isa(el, Code) || isa(el, LaTeX) || isa(el, Link)
         rstinline(io, el)
     end
 end
@@ -138,9 +144,19 @@ rstinline(io::IO, md::Bold) = rstinline(io, "**", md.text, "**")
 
 rstinline(io::IO, md::Italic) = rstinline(io, "*", md.text, "*")
 
+# reStructuredText has no built-in strikethrough markup, so approximate it with literal
+# `~~`, using escaped spaces so that any markup nested directly inside is still recognized
+function rstinline(io::IO, md::Strikethrough)
+    print(io, "~~\\ ")
+    rstinline(io, md.text)
+    print(io, "\\ ~~")
+end
+
 rstinline(io::IO, md::Code) = print(io, "``", md.code, "``")
 
-rstinline(io::IO, br::LineBreak) = println(io)
+rstinline(io::IO, ::LineBreak) = println(io)
+
+rstinline(io::IO, md::HTMLInline) = print(io, md.content)
 
 rstinline(io::IO, l::LaTeX) = print(io, ":math:`", l.formula, "`")
 

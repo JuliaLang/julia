@@ -14,27 +14,18 @@
 #include <llvm/Analysis/TargetTransformInfo.h>
 #include <llvm/ExecutionEngine/Orc/CompileUtils.h>
 #include <llvm/ExecutionEngine/Orc/ExecutionUtils.h>
-#if JL_LLVM_VERSION < 220000
-#include <llvm/ExecutionEngine/Orc/DebugObjectManagerPlugin.h>
-#endif
-#if JL_LLVM_VERSION >= 210000
 #  include <llvm/ExecutionEngine/Orc/SelfExecutorProcessControl.h>
-#endif
 #include <llvm/ExecutionEngine/Orc/TargetProcess/JITLoaderGDB.h>
-#if JL_LLVM_VERSION >= 200000
 #include <llvm/ExecutionEngine/Orc/AbsoluteSymbols.h>
 #include <llvm/ExecutionEngine/Orc/EHFrameRegistrationPlugin.h>
-#endif
-#if JL_LLVM_VERSION >= 180000
 #include <llvm/ExecutionEngine/Orc/Debugging/DebugInfoSupport.h>
 #include <llvm/ExecutionEngine/Orc/Debugging/PerfSupportPlugin.h>
 #include <llvm/ExecutionEngine/Orc/TargetProcess/JITLoaderPerf.h>
-#endif
-#if JL_LLVM_VERSION >= 190000
 #include <llvm/ExecutionEngine/Orc/Debugging/VTuneSupportPlugin.h>
 #include <llvm/ExecutionEngine/Orc/TargetProcess/JITLoaderVTune.h>
-#endif
 #include <llvm/ExecutionEngine/Orc/ExecutorProcessControl.h>
+#include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Support/DynamicLibrary.h>
 #include <llvm/Support/FormattedStream.h>
@@ -46,10 +37,8 @@
 #include <llvm/Bitcode/BitcodeWriter.h>
 
 #include <llvm/ExecutionEngine/JITLink/JITLink.h>
-#if JL_LLVM_VERSION >= 210000
 #include <llvm/ExecutionEngine/JITLink/EHFrameSupport.h>
 #include <llvm/ExecutionEngine/Orc/Shared/WrapperFunctionUtils.h>
-#endif
 #include <llvm/ExecutionEngine/Orc/ObjectFileInterface.h>
 #include <llvm/ExecutionEngine/Orc/DebugUtils.h>
 #include <llvm/Object/ELFObjectFile.h>
@@ -71,11 +60,7 @@ using namespace llvm;
 #include "processor.h"
 #include "julia-task-dispatcher.h"
 
-#if JL_LLVM_VERSION >= 180000
 # include <llvm/ExecutionEngine/Orc/Debugging/DebuggerSupportPlugin.h>
-#else
-# include <llvm/ExecutionEngine/Orc/DebuggerSupportPlugin.h>
-#endif
 # include <llvm/ExecutionEngine/JITLink/EHFrameSupport.h>
 # include <llvm/ExecutionEngine/JITLink/JITLinkMemoryManager.h>
 # include <llvm/ExecutionEngine/Orc/MapperJITLinkMemoryManager.h>
@@ -218,10 +203,8 @@ static void jl_promote_method_roots(jl_codegen_output_t &out, jl_method_instance
 
 StringRef jl_codegen_output_t::strip_linux(StringRef name)
 {
-    if (TargetTriple.isOSLinux()) {
-        if (name[0] == '@')
-            return name.drop_front();
-    }
+    if (TargetTriple.isOSLinux())
+        name.consume_front("@");
     return name;
 }
 
@@ -239,6 +222,7 @@ static std::string make_name_unique(Ts... args) JL_NOTSAFEPOINT
     std::string name;
     raw_string_ostream s{name};
     (s << ... << args);
+    assert(name.empty() || !isDigit(name.back())); // see jl_name_counter_t
     s << global_name_counter.fetch_add(1, memory_order_relaxed);
     return name;
 }
@@ -296,7 +280,7 @@ jl_emitted_output_t jl_codegen_output_t::finish(std::unique_ptr<LLVMContext> ctx
     auto info = std::make_unique<jl_linker_info_t>();
     auto intern = [&](StringRef name) JL_NOTSAFEPOINT {
         SmallString<128> buf;
-        Mangler::getNameWithPrefix(buf, name, DL);
+        llvm::Mangler::getNameWithPrefix(buf, name, DL);
         return SSP.intern(buf);
     };
 
@@ -311,6 +295,18 @@ jl_emitted_output_t jl_codegen_output_t::finish(std::unique_ptr<LLVMContext> ctx
         info->call_targets[call] = intern(target.decl->getName());
     for (auto [val, gv] : global_targets) {
         info->global_targets[val] = intern(gv->getName());
+    }
+    if (!deferred_gots.empty()) {
+        // Kept, and their addresses taken, so that they stay in the object for the JIT to
+        // find and point at the code, even if optimizing removes the calls through them, and
+        // so that their loads are not folded to their initial value. Already in a fixed
+        // order (see emit_deferred_trampolines).
+        SmallVector<GlobalValue *, 0> gots;
+        for (auto [ci, api, got] : deferred_gots) {
+            gots.push_back(got);
+            info->deferred_gots.push_back({ci, api, intern(got->getName())});
+        }
+        appendToCompilerUsed(*mod, gots);
     }
 
     if (!coverage_counters.empty()) {
@@ -452,6 +448,8 @@ static void jl_publish_compiled_ci(jl_code_instance_t *ci,
     }
 }
 
+// GC-unsafe only: jl_static_show reads Julia objects and roots some on the GC stack, which must
+// not change while the thread is GC-safe, as a GC may be walking it meanwhile
 static void jl_do_dump_compile(jl_code_instance_t *codeinst, uint64_t time) JL_NOTSAFEPOINT
 {
     jl_method_instance_t *mi = jl_get_ci_mi(codeinst);
@@ -467,6 +465,55 @@ static void jl_do_dump_compile(jl_code_instance_t *codeinst, uint64_t time) JL_N
     float orig_time = julia_half_to_float(jl_atomic_load_relaxed(&codeinst->time_compile));
     jl_atomic_store_relaxed(&codeinst->time_compile,
                             julia_double_to_half(orig_time + time * 1e-9));
+}
+
+static void markSlowPath(Function *F) JL_NOTSAFEPOINT;
+static Function *emitDeferredStub(jl_codegen_output_t &out, Function *F, jl_code_instance_t *CI, jl_invoke_api_t API) JL_NOTSAFEPOINT;
+
+// Calls to code that has none yet, such as those that add_codeinsts_to_jit! leaves out of the
+// batch because they might not run, go through trampolines that compile the callee when first
+// called. Emit those into the batch's own module, rather than leaving them to be made one module
+// each when the batch is linked (see linkCallTarget).
+static void emit_deferred_trampolines(jl_codegen_output_t &out) JL_CANSAFEPOINT
+{
+    SmallVector<std::pair<jl_code_instance_t *, jl_invoke_api_t>, 0> calls;
+    for (auto &[call, target] : out.call_targets) {
+        auto [ci, api] = call;
+        if (!target.decl->isDeclaration() || out.ci_funcs.count(ci))
+            continue;
+        if (api != JL_INVOKE_SPECSIG && api != JL_INVOKE_ARGS)
+            continue;
+        if (ci->owner != jl_nothing || jl_atomic_load_relaxed(&ci->invoke) != NULL)
+            continue;
+        jl_method_instance_t *mi = jl_get_ci_mi(ci);
+        if (jl_is_method(mi->def.value) && mi->def.method->is_for_opaque_closure)
+            continue;
+        calls.push_back({ci, static_cast<jl_invoke_api_t>(api)});
+    }
+    // In the order codegen named the calls, not that of call_targets, which depends on where
+    // CodeInstances are in memory: the object cache can only reuse a module that is emitted
+    // the same way in every session.
+    std::sort(calls.begin(), calls.end(), [&](auto &a, auto &b) JL_NOTSAFEPOINT {
+        return out.call_targets.find(a)->second.decl->getName() <
+               out.call_targets.find(b)->second.decl->getName();
+    });
+    for (auto [ci, api] : calls) {
+        Function *F = emit_tojlinvoke(ci, "jl_invoke_deferred", out); // may safepoint
+        markSlowPath(F);
+        if (api == JL_INVOKE_SPECSIG)
+            F = emit_specsig_to_fptr1(out, ci, F); // may safepoint
+        // emitting may have inserted into call_targets
+        auto It = out.call_targets.find({ci, api});
+        Function *Decl = It->second.decl;
+        if (Decl->getFunctionType() != F->getFunctionType())
+            continue; // leave it to linkCallTarget (F is unused, so will be dropped)
+        Function *Stub = emitDeferredStub(out, F, ci, api);
+        Stub->setLinkage(GlobalValue::InternalLinkage);
+        Stub->setName(out.make_name("deferred"));
+        Decl->replaceAllUsesWith(Stub);
+        Decl->eraseFromParent();
+        out.call_targets.erase(It);
+    }
 }
 
 extern "C" JL_DLLEXPORT_CODEGEN void
@@ -505,12 +552,14 @@ jl_emit_codeinsts_to_jit_impl(jl_code_instance_t **codeinsts, jl_code_info_t **s
         jl_promote_method_roots(out, mi);
         emit_always_inline(out, jl_get_method_ir); // contains safepoints
 
-        // Non-opaque-closure MethodInstances are considered globally rooted
-        // through their methods, but for OC, we need to create a global root
-        // here.
+        // Non-opaque-closure CodeInstances are considered globally rooted through
+        // their methods, but for OC, we need to create a global root here (not when
+        // the code is registered, which runs under the JIT's locks).
         if (jl_is_method(mi->def.value) && mi->def.method->is_for_opaque_closure)
-            jl_as_global_root((jl_value_t*)mi, 1);
+            jl_as_global_root((jl_value_t*)codeinst, 1);
     }
+
+    emit_deferred_trampolines(out); // contains safepoints
 
     out.temporary_roots = nullptr;
     out.temporary_roots_set.clear();
@@ -562,6 +611,9 @@ void jl_generate_fptr_for_unspecialized_impl(jl_code_instance_t *unspec)
         src = (jl_code_info_t*)def->source;
         if (src && (jl_value_t*)src != jl_nothing)
             src = jl_uncompress_ir(def, NULL, (jl_value_t*)src);
+        size_t world = jl_atomic_load_relaxed(&unspec->min_world);
+        if (src && jl_is_code_info(src) && world == jl_atomic_load_relaxed(&unspec->max_world))
+            src = jl_resolve_globals_in_world(src, world);
     }
     else {
         jl_method_instance_t *mi = jl_get_ci_mi(unspec);
@@ -609,8 +661,12 @@ jl_value_t *jl_dump_method_asm_impl(jl_method_instance_t *mi, size_t world,
     // printing via disassembly
     jl_code_instance_t *codeinst = jl_compile_method_internal(mi, world);
     if (codeinst) {
-        uintptr_t fptr = (uintptr_t)jl_atomic_load_acquire(&codeinst->invoke);
-        uintptr_t specfptr = (uintptr_t)jl_atomic_load_relaxed(&codeinst->specptr.fptr);
+        uint8_t specsigflags;
+        jl_callptr_t invoke;
+        void *specptr;
+        jl_read_codeinst_invoke(codeinst, &specsigflags, &invoke, &specptr, /* waitcompile */ 1);
+        uintptr_t fptr = (uintptr_t)invoke;
+        uintptr_t specfptr = (uintptr_t)specptr;
         if (getwrapper || specfptr == 0)
             specfptr = fptr;
         if (specfptr != 0)
@@ -619,7 +675,6 @@ jl_value_t *jl_dump_method_asm_impl(jl_method_instance_t *mi, size_t world,
     return jl_an_empty_string;
 }
 
-#if JL_LLVM_VERSION >= 180000
 CodeGenOptLevel CodeGenOptLevelFor(int optlevel)
 {
 #ifdef DISABLE_OPT
@@ -631,19 +686,6 @@ CodeGenOptLevel CodeGenOptLevelFor(int optlevel)
         CodeGenOptLevel::Aggressive;
 #endif
 }
-#else
-CodeGenOpt::Level CodeGenOptLevelFor(int optlevel)
-{
-#ifdef DISABLE_OPT
-    return CodeGenOpt::None;
-#else
-    return optlevel == 0 ? CodeGenOpt::None :
-        optlevel == 1 ? CodeGenOpt::Less :
-        optlevel == 2 ? CodeGenOpt::Default :
-        CodeGenOpt::Aggressive;
-#endif
-}
-#endif
 
 static auto countBasicBlocks(const Function &F) JL_NOTSAFEPOINT
 {
@@ -747,9 +789,8 @@ void JLDebuginfoPlugin::registerWithGDB(orc::ExecutionSession &ES, JITObjectInfo
             GDBRegistrar, R, /*AutoRegisterCode*/true);
     if (!Register) {
         // reportError runs an unknown callback, which cannot be annotated as
-        // safe here (but is), and takes its Error by value (see
-        // JL_SA_BROKEN_PARAM_DTORS)
-#if !defined(__clang_gcanalyzer__) && !defined(JL_SA_BROKEN_PARAM_DTORS)
+        // safe here (but is)
+#ifndef __clang_gcanalyzer__
         ES.reportError(Register.takeError());
 #endif
         return;
@@ -759,8 +800,8 @@ void JLDebuginfoPlugin::registerWithGDB(orc::ExecutionSession &ES, JITObjectInfo
     // llvm_orc_registerJITLoaderGDBAllocAction, which only appends to the GDB
     // JIT descriptor list and never runs Julia code.
     // (reportError also runs an unknown callback, which cannot be annotated as
-    // safe here, and takes its Error by value)
-#if !defined(__clang_gcanalyzer__) && !defined(JL_SA_BROKEN_PARAM_DTORS)
+    // safe here)
+#ifndef __clang_gcanalyzer__
     if (auto Err = Register->runWithSPSRetErrorMerged()) {
         ES.reportError(std::move(Err));
         return;
@@ -783,7 +824,7 @@ void JLDebuginfoPlugin::enableGDBRegistration(orc::ExecutorAddr Registrar)
 // bytes, while allocations made inside the uninstrumented libLLVM touch no
 // shadow state. A block libLLVM carves out of a slab our calls created is
 // therefore live but still shadow-poisoned; repair that before reading it.
-static void unpoisonLinkGraphBlocks(const jitlink::Section &Sec) JL_NOTSAFEPOINT
+void unpoisonLinkGraphBlocks(const jitlink::Section &Sec) JL_NOTSAFEPOINT
 {
 #ifdef _COMPILER_ASAN_ENABLED_
     for (const jitlink::Block *B : Sec.blocks())
@@ -811,8 +852,10 @@ void JLDebuginfoPlugin::notifyMaterializingWithInfo(
     auto NewObj =
         cantFail(object::ObjectFile::createObjectFile(NewBuffer->getMemBufferRef()));
 
+    // n.b. Objects added through the external API have no LinkerInfo.
     SmallVector<std::pair<_Atomic(uint64_t) *, jitlink::Symbol *>, 0> CoverageCounters;
-    if (!LinkerInfo->coverage_counters.empty()) {
+    SmallVector<std::tuple<jl_code_instance_t *, jl_invoke_api_t, jitlink::Symbol *>, 0> DeferredGOTs;
+    if (LinkerInfo && (!LinkerInfo->coverage_counters.empty() || !LinkerInfo->deferred_gots.empty())) {
         StringMap<jitlink::Symbol *> DefinedSymbols;
         for (auto *Sym : G.defined_symbols()) {
             if (Sym->hasName())
@@ -826,6 +869,14 @@ void JLDebuginfoPlugin::notifyMaterializingWithInfo(
             It->second->setLive(true);
             CoverageCounters.push_back({slot, It->second});
         }
+        for (auto &[ci, api, name] : LinkerInfo->deferred_gots) {
+            auto It = DefinedSymbols.find(*name);
+            assert(It != DefinedSymbols.end());
+            if (It == DefinedSymbols.end())
+                continue; // its trampoline then stays on the slow path
+            It->second->setLive(true); // as for the counters
+            DeferredGOTs.push_back({ci, api, It->second});
+        }
     }
 
     {
@@ -833,7 +884,7 @@ void JLDebuginfoPlugin::notifyMaterializingWithInfo(
         assert(PendingObjs.count(&MR) == 0);
         PendingObjs[&MR] = std::unique_ptr<JITObjectInfo>(new JITObjectInfo{
             std::move(NewBuffer), std::move(NewObj), {}, std::move(LinkerInfo),
-            std::move(CoverageCounters)});
+            std::move(CoverageCounters), std::move(DeferredGOTs)});
     }
 }
 
@@ -903,6 +954,11 @@ Error JLDebuginfoPlugin::notifyEmitted(MaterializationResponsibility &MR) JL_NO_
             jl_coverage_register_counter(
                 slot, (_Atomic(uint64_t)*)counter->getAddress().getValue());
         }
+        // A GOT entry registered late, after its callee was compiled, still points at the
+        // trampoline's slow path, which points it at the code on the first call.
+        for (auto &[ci, api, got] : NewInfo->DeferredGOTs)
+            jl_ExecutionEngine->addDeferredStub(
+                ci, api, (std::atomic<void *> *)got->getAddress().getValue());
         PendingObjs.erase(&MR);
     }
 
@@ -1109,18 +1165,12 @@ public:
         }
         uint64_t end_time = jl_hrtime();
 
-        for (auto [CI, _] : Out.linker_info->ci_funcs) {
-            JL_GC_PROMISE_ROOTED(CI);
-            jl_do_dump_compile(CI, end_time - start_time);
-        }
-
         auto G = jitlink::createLinkGraphFromObject(Obj->getMemBufferRef(),
                                                     ES.getSymbolStringPool());
         if (!G) {
             // reportError runs an unknown callback, which cannot be annotated
-            // as safe here (but is), and takes its Error by value (see
-            // JL_SA_BROKEN_PARAM_DTORS)
-#if !defined(__clang_gcanalyzer__) && !defined(JL_SA_BROKEN_PARAM_DTORS)
+            // as safe here (but is)
+#ifndef __clang_gcanalyzer__
             ES.reportError(G.takeError());
 #endif
             R->failMaterialization();
@@ -1134,6 +1184,10 @@ public:
 
         jl_task_t *ct = jl_current_task;
         uint8_t gc_state = jl_gc_unsafe_enter(ct->ptls);
+        for (auto [CI, _] : Out.linker_info->ci_funcs) {
+            JL_GC_PROMISE_ROOTED(CI);
+            jl_do_dump_compile(CI, end_time - start_time);
+        }
         JIT.publishCIs(CIs);
         jl_gc_unsafe_leave(ct->ptls, gc_state);
 
@@ -1164,11 +1218,100 @@ private:
     jl_emitted_output_t Out;
 };
 
+// x16, x17 (ip0, ip1) are the intra-procedure-call scratch registers
+static const char *deferred_stub_asm_aarch64_macho =
+    "adrp  x16, ${0}@page\n"
+    "ldr   x16, [x16, ${0}@pageoff]\n"
+    "br    x16\n";
+
+static const char *deferred_stub_asm_aarch64 =
+    "adrp  x16, ${0}\n"
+    "ldr   x16, [x16, :lo12:${0}]\n"
+    "br    x16\n";
+
+// r11 carries no arguments in any x86-64 calling convention. The JIT uses the large code
+// model there, so the GOT entry may be out of reach of a RIP-relative load.
+static const char *deferred_stub_asm_x86_64 =
+    "movabsq $$${0:c}, %r11\n"
+    "jmpq    *(%r11)\n";
+
+// A trampoline for calls to CI, which has no code yet (see linkCallTarget): a function with the
+// type of `F` that jumps to what its GOT entry points to. That is `F` (which compiles CI) until
+// linkDeferredStubs points it at CI's code. The GOT entry is a global in the module, so that the
+// module is the same in every session and the object cache can reuse it, which the JIT
+// registers once linked (see JLDebuginfoPlugin::notifyEmitted).
+//
+// Where it can, the trampoline is a jump through the entry written in assembly, as for the
+// thunks of calls between package images (see emit_pkg_plt_thunk). It then leaves every
+// argument and the return in place, which a call in IR cannot do for every ABI: LLVM returns
+// some `swiftcc` aggregates in memory, and a call that returns in memory cannot be made a
+// tail call, so the result would be copied through the trampoline's frame.
+// The slow path of a deferred stub runs once, to compile its callee, so is not worth optimizing.
+static void markSlowPath(Function *F) JL_NOTSAFEPOINT
+{
+    F->addFnAttr(Attribute::OptimizeNone);
+    F->addFnAttr(Attribute::NoInline);
+}
+
+static Function *emitDeferredStub(jl_codegen_output_t &out, Function *F, jl_code_instance_t *CI, jl_invoke_api_t API) JL_NOTSAFEPOINT
+{
+    Module &M = *F->getParent();
+    LLVMContext &Ctx = M.getContext();
+    Function *Stub = Function::Create(F->getFunctionType(), GlobalValue::ExternalLinkage, "", M);
+    Stub->copyAttributesFrom(F);
+    markSlowPath(F);
+    F->setLinkage(GlobalValue::InternalLinkage);
+    F->setName(Twine("deferred"));
+    auto *PtrT = PointerType::get(Ctx, 0);
+    auto *GOT = new GlobalVariable(M, PtrT, false, GlobalVariable::InternalLinkage, F,
+                                   out.make_name("deferred_got"));
+    GOT->setAlignment(Align(sizeof(void *)));
+    out.deferred_gots.push_back({CI, API, GOT});
+    IRBuilder<> B(BasicBlock::Create(Ctx, "top", Stub));
+    const Triple &TT = out.TargetTriple;
+    const char *Code = nullptr;
+    if (TT.isAArch64())
+        Code = TT.getObjectFormat() == Triple::MachO ? deferred_stub_asm_aarch64_macho
+                                                     : deferred_stub_asm_aarch64;
+    else if (TT.getArch() == Triple::x86_64)
+        Code = deferred_stub_asm_x86_64;
+    if (Code) {
+        Stub->addFnAttr(Attribute::Naked);
+        Stub->addFnAttr(Attribute::NoInline);
+        Stub->addFnAttr("frame-pointer", "none");
+        auto *AsmTy = FunctionType::get(Type::getVoidTy(Ctx), {PtrT}, false);
+        CallInst *Call = B.CreateCall(InlineAsm::get(AsmTy, Code, "s", true, false), {GOT});
+        Call->addFnAttr(Attribute::NoReturn);
+        B.CreateUnreachable();
+        return Stub;
+    }
+    LoadInst *Target = B.CreateAlignedLoad(PtrT, GOT, Align(sizeof(void *)));
+    Target->setAtomic(AtomicOrdering::Monotonic);
+    SmallVector<Value *, 0> Args;
+    for (auto &Arg : Stub->args())
+        Args.push_back(&Arg);
+    // Not marked as passing return roots, which belong to the stub's caller: GC lowering
+    // expects those to be allocas of the calling function.
+    AttributeList Attrs = F->getAttributes();
+    for (unsigned i = 0; i < Args.size(); i++)
+        Attrs = Attrs.removeParamAttribute(Ctx, i, "julia.return_roots");
+    CallInst *Call = B.CreateCall(FunctionCallee(F->getFunctionType(), Target), Args);
+    Call->setAttributes(Attrs);
+    Call->setCallingConv(F->getCallingConv());
+    // Not `musttail`, which LLVM cannot honor for a return in memory (see above).
+    Call->setTailCallKind(CallInst::TCK_Tail);
+    if (Stub->getReturnType()->isVoidTy())
+        B.CreateRetVoid();
+    else
+        B.CreateRet(Call);
+    return Stub;
+}
+
 class JLTrampolineMaterializationUnit : public orc::MaterializationUnit {
 public:
     JLTrampolineMaterializationUnit(JuliaOJIT &JIT, ObjectLinkingLayer &OL,
                                     SymbolStringPtr Sym, jl_code_instance_t *CI,
-                                    jl_invoke_api_t API) JL_NOTSAFEPOINT
+                                    jl_invoke_api_t API, bool Deferred) JL_NOTSAFEPOINT
       : orc::MaterializationUnit({{{JIT.mangle(*Sym),
                                     JITSymbolFlags::Exported | JITSymbolFlags::Callable}},
                                   {}}),
@@ -1176,7 +1319,8 @@ public:
         OL(OL),
         Sym(Sym),
         CI(CI),
-        API(API)
+        API(API),
+        Deferred(Deferred)
     {
         assert(API == JL_INVOKE_ARGS || API == JL_INVOKE_SPECSIG);
     };
@@ -1191,10 +1335,14 @@ public:
 
         jl_task_t *ct = jl_current_task;
         uint8_t state = jl_gc_unsafe_enter(ct->ptls);
-        Function *F = emit_tojlinvoke(CI, "", Out);
+        Function *F = emit_tojlinvoke(CI, Deferred ? "jl_invoke_deferred" : "", Out);
+        if (Deferred)
+            markSlowPath(F);
         if (API == JL_INVOKE_SPECSIG)
             F = emit_specsig_to_fptr1(Out, CI, F); // may safepoint
         jl_gc_unsafe_leave(ct->ptls, state);
+        if (Deferred)
+            F = emitDeferredStub(Out, F, CI, API);
         F->setLinkage(GlobalValue::ExternalLinkage);
         F->setName(*Sym);
 
@@ -1204,10 +1352,7 @@ public:
                     JIT, OL,
                     Out.finish(std::move(Ctx), std::move(Mod),
                                *R->getExecutionSession().getSymbolStringPool()))))) {
-            // reportError takes its Error by value (see JL_SA_BROKEN_PARAM_DTORS)
-#ifndef JL_SA_BROKEN_PARAM_DTORS
             R->getExecutionSession().reportError(std::move(Err));
-#endif
             R->failMaterialization();
         }
     }
@@ -1222,9 +1367,9 @@ private:
     SymbolStringPtr Sym;
     jl_code_instance_t *CI;
     jl_invoke_api_t API;
+    bool Deferred; // see linkCallTarget
 };
 
-#if defined(LLVM_SHLIB)
 namespace JLEHFrames {
 static Error registerEHFrames(orc::ExecutorAddrRange EHFrameSection) {
     register_eh_frames(EHFrameSection.Start.toPtr<uint8_t *>(), static_cast<size_t>(EHFrameSection.size()));
@@ -1236,18 +1381,6 @@ static Error deregisterEHFrames(orc::ExecutorAddrRange EHFrameSection) {
     return Error::success();
 }
 }
-#if JL_LLVM_VERSION < 210000
-class JLEHFrameRegistrar final : public jitlink::EHFrameRegistrar {
-public:
-    Error registerEHFrames(orc::ExecutorAddrRange EHFrameSection) override {
-        return JLEHFrames::registerEHFrames(EHFrameSection);
-    }
-
-    Error deregisterEHFrames(orc::ExecutorAddrRange EHFrameSection) override {
-        return JLEHFrames::deregisterEHFrames(EHFrameSection);
-    }
-};
-#else
 namespace JLEHFrames {
     static auto
     registerEHFrameSectionAllocAction(const char *ArgData, size_t ArgSize) {
@@ -1265,8 +1398,6 @@ namespace JLEHFrames {
             .release();
     }
 }
-#endif
-#endif
 
 // A simple forwarding class, since OrcJIT v2 needs a unique_ptr, while we have a shared_ptr
 namespace {
@@ -1335,7 +1466,6 @@ namespace {
         //options.PrintMachineCode = true; //Print machine code produced during JIT compiling
 #if defined(MSAN_EMUTLS_WORKAROUND)
         options.EmulatedTLS = true;
-        options.ExplicitEmulatedTLS = true;
 #endif
 #if defined(_CPU_RISCV64_)
         // we set these manually to avoid LLVM defaulting to soft-float
@@ -1361,31 +1491,20 @@ namespace {
             // Let LLVM pick a default suitable for jitting on 32bit
             CodeModel::Large;
 #else
-            None;
+            std::nullopt;
 #endif
         if (TheTriple.isAArch64())
             codemodel = CodeModel::Small;
-#if JL_LLVM_VERSION < 200000
-        else if (TheTriple.isRISCV()) {
-            // RISC-V only supports large code model from LLVM 20
-            // https://github.com/llvm/llvm-project/pull/70308
-            codemodel = CodeModel::Medium;
-        }
-#endif
         // Generate simpler code for JIT
         Reloc::Model relocmodel = Reloc::Static;
         if (TheTriple.isRISCV()) {
-            // until large code model is supported, use PIC for RISC-V
-            // https://github.com/llvm/llvm-project/issues/106203
+            // Static relocation is no cheaper than PIC under the large code model:
+            // both load external addresses indirectly.
             relocmodel = Reloc::PIC_;
         }
         auto optlevel = CodeGenOptLevelFor(jl_options.opt_level);
         auto TM = TheTarget->createTargetMachine(
-#if JL_LLVM_VERSION < 210000
-                TheTriple.getTriple(),
-#else
                 TheTriple,
-#endif
                 TheCPU, FeaturesStr,
                 options,
                 relocmodel,
@@ -1582,17 +1701,53 @@ namespace {
         T &transform;
     };
 
+    // Build the pipeline once for every module compiled with this target machine.
+    struct EmitterT {
+        std::unique_ptr<TargetMachine> TM;
+        std::unique_ptr<legacy::PassManager> PM;
+        SmallVector<char, 0> ObjBuffer;
+        std::unique_ptr<raw_svector_ostream> ObjStream;
+
+        EmitterT(std::unique_ptr<TargetMachine> TM) JL_NOTSAFEPOINT : TM(std::move(TM)) {}
+        ~EmitterT() JL_NOTSAFEPOINT = default;
+
+        Error emit(Module &M, SmallVector<char, 0> &Out) JL_NOTSAFEPOINT {
+            if (!PM) {
+                ObjStream = std::make_unique<raw_svector_ostream>(ObjBuffer);
+                auto NewPM = std::make_unique<legacy::PassManager>();
+                MCContext *Ctx;
+                if (TM->addPassesToEmitMC(*NewPM, Ctx, *ObjStream))
+                    return make_error<StringError>("Target does not support MC emission",
+                                                   inconvertibleErrorCode());
+                PM = std::move(NewPM);
+            }
+            PM->run(M);
+            Out = std::move(ObjBuffer);
+            ObjBuffer.clear();
+            return Error::success();
+        }
+    };
+
+    struct EmitterCreator {
+        TMCreator CreateTM;
+        EmitterCreator(TargetMachine &TM, int optlevel) JL_NOTSAFEPOINT : CreateTM(TM, optlevel) {}
+        std::unique_ptr<EmitterT> operator()() JL_NOTSAFEPOINT {
+            return std::make_unique<EmitterT>(CreateTM());
+        }
+    };
+
     template<size_t N>
     struct CompilerT : orc::IRCompileLayer::IRCompiler {
 
         CompilerT(orc::IRSymbolMapper::ManglingOptions MO, TargetMachine &TM) JL_NOTSAFEPOINT
             : orc::IRCompileLayer::IRCompiler(MO) {
             for (size_t i = 0; i < N; ++i) {
-                TMs[i] = std::make_unique<JuliaOJIT::ResourcePool<std::unique_ptr<TargetMachine>>>(TMCreator(TM, i));
+                Emitters[i] = std::make_unique<JuliaOJIT::ResourcePool<std::unique_ptr<EmitterT>>>(EmitterCreator(TM, i));
             }
         }
 
         Expected<std::unique_ptr<MemoryBuffer>> operator()(Module &M) override {
+            jl_fpctrl_default_scope fpctrl_scope;
             JL_TIMING(LLVM_JIT, JIT_Compile);
             size_t PoolIdx;
             if (auto opt_level = M.getModuleFlag("julia.optlevel")) {
@@ -1603,20 +1758,13 @@ namespace {
             }
             assert(PoolIdx < N && "Invalid optimization level for compiler!");
 
-            auto TM = **TMs[PoolIdx];
+            auto Emitter = **Emitters[PoolIdx];
             if (M.getDataLayout().isDefault())
-                M.setDataLayout((*TM)->createDataLayout());
+                M.setDataLayout((*Emitter)->TM->createDataLayout());
 
             SmallVector<char, 0> ObjBufferSV;
-            {
-                raw_svector_ostream ObjStream(ObjBufferSV);
-                legacy::PassManager PM;
-                MCContext *Ctx;
-                if ((*TM)->addPassesToEmitMC(PM, Ctx, ObjStream))
-                    return make_error<StringError>("Target does not support MC emission",
-                                                   inconvertibleErrorCode());
-                PM.run(M);
-            }
+            if (Error Err = (*Emitter)->emit(M, ObjBufferSV))
+                return std::move(Err);
 
             // OrcJIT requires that all modules / files have unique names:
             // https://llvm.org/doxygen/namespacellvm_1_1orc.html#a1f5a1bc60c220cdccbab0f26b2a425e1
@@ -1627,7 +1775,7 @@ namespace {
                                                              false);
         }
 
-        std::array<std::unique_ptr<JuliaOJIT::ResourcePool<std::unique_ptr<TargetMachine>>>, N> TMs;
+        std::array<std::unique_ptr<JuliaOJIT::ResourcePool<std::unique_ptr<EmitterT>>>, N> Emitters;
         _Atomic(size_t) bufcounter{0};
     };
 }
@@ -1928,27 +2076,10 @@ JuliaOJIT::JuliaOJIT()
     OptimizeLayer(ES, JITPointersLayer, IRTransformRef(*Optimizers)),
     DebuginfoPlugin(std::make_shared<JLDebuginfoPlugin>())
 {
-#if JL_LLVM_VERSION < 210000
-# if defined(LLVM_SHLIB)
-    // When dynamically linking against LLVM, use our custom EH frame registration code
-    // also used with RTDyld to inform both our and the libc copy of libunwind.
-    auto ehRegistrar = std::make_unique<JLEHFrameRegistrar>();
-# else
-    auto ehRegistrar = std::make_unique<jitlink::InProcessEHFrameRegistrar>();
-# endif
-    ObjectLayer.addPlugin(std::make_unique<EHFrameRegistrationPlugin>(
-        ES, std::move(ehRegistrar)));
-#else
-    // LLVM 21+ removed EHFrameRegistrar. Use our own plugin for custom registration
-    // when dynamically linking, plus the built-in plugin for standard registration.
-# if defined(LLVM_SHLIB)
+    // register JIT unwind info through register_eh_frames
     ObjectLayer.addPlugin(std::make_unique<EHFrameRegistrationPlugin>(
         ExecutorAddr::fromPtr(JLEHFrames::registerEHFrameSectionAllocAction),
         ExecutorAddr::fromPtr(JLEHFrames::deregisterEHFrameSectionAllocAction)));
-# else
-    ObjectLayer.addPlugin(cantFail(EHFrameRegistrationPlugin::Create(ES)));
-# endif
-#endif
 
     ObjectLayer.addPlugin(DebuginfoPlugin);
     ObjectLayer.addPlugin(std::make_unique<JLMemoryUsagePlugin>(&jit_bytes_size));
@@ -1966,10 +2097,10 @@ JuliaOJIT::JuliaOJIT()
     libhandles.insert(jl_exe_handle);
 #ifdef _OS_WINDOWS_
     // Find where compiler symbols (assumed by LLVM) are linked from
-    // by looking for an exported data symbol, or by typical name.
-    // libgcc_s_seh-1 doesn't export any data, so we have to hard-code a name.
+    // by looking for an exported data symbol, or by name.
+    // libgcc_s doesn't export any data, so we use its name from Make.inc.
     // libwinpthreads-1 exports a single symbol: the pthread_key_dest table.
-    libhandles.insert(jl_dlopen("libgcc_s_seh-1.dll", JL_RTLD_NOLOAD));
+    libhandles.insert(jl_dlopen(JL_LIBGCC_NAME, JL_RTLD_NOLOAD));
     libhandles.insert(jl_find_dynamic_library_by_addr((void*)&_pthread_key_dest, /* throw_err */ 1, 0));
     // Add system C libraries explicitly too.
     // Unlike posix, these aren't automatically handled by recursive search from libjulia-internal.
@@ -2038,9 +2169,30 @@ JuliaOJIT::JuliaOJIT()
         { mangle("__truncsfhf2"),   { mangle("julia__gnu_f2h_ieee"),  JITSymbolFlags::Exported } },
         { mangle("__truncdfhf2"),   { mangle("julia__truncdfhf2"),    JITSymbolFlags::Exported } },
 #endif
+#ifdef __SIZEOF_INT128__
+        // Unlike the routines above, these use the hard-float half ABI on x86_64 Darwin too
+        { mangle("__floattihf"),    { mangle("julia__floattihf"),     JITSymbolFlags::Exported } },
+        { mangle("__floatuntihf"),  { mangle("julia__floatuntihf"),   JITSymbolFlags::Exported } },
+        { mangle("__fixhfti"),      { mangle("julia__fixhfti"),       JITSymbolFlags::Exported } },
+        { mangle("__fixunshfti"),   { mangle("julia__fixunshfti"),    JITSymbolFlags::Exported } },
+#endif
         // BFloat16 conversion routines
         { mangle("__truncsfbf2"),   { mangle("julia__truncsfbf2"),    JITSymbolFlags::Exported } },
         { mangle("__truncdfbf2"),   { mangle("julia__truncdfbf2"),    JITSymbolFlags::Exported } },
+#ifdef _OS_WINDOWS_
+        // libm calls that LLVM can emit, which msvcrt.dll does not export on every architecture.
+        // mingw's fma and fmaf are not correctly rounded, so these use Julia's implementations.
+        { mangle("fma"),            { mangle("julia_fma"),            JITSymbolFlags::Exported } },
+        { mangle("fmaf"),           { mangle("julia_fmaf"),           JITSymbolFlags::Exported } },
+        { mangle("rint"),           { mangle("julia_rint"),           JITSymbolFlags::Exported } },
+        { mangle("rintf"),          { mangle("julia_rintf"),          JITSymbolFlags::Exported } },
+        { mangle("trunc"),          { mangle("julia_trunc"),          JITSymbolFlags::Exported } },
+        { mangle("truncf"),         { mangle("julia_truncf"),         JITSymbolFlags::Exported } },
+        { mangle("floorf"),         { mangle("julia_floorf"),         JITSymbolFlags::Exported } },
+        { mangle("ceilf"),          { mangle("julia_ceilf"),          JITSymbolFlags::Exported } },
+        { mangle("fmodf"),          { mangle("julia_fmodf"),          JITSymbolFlags::Exported } },
+        { mangle("powf"),           { mangle("julia_powf"),           JITSymbolFlags::Exported } },
+#endif
     };
     cantFail(GlobalJD.define(orc::symbolAliases(jl_crt)));
 
@@ -2129,6 +2281,11 @@ orc::SymbolStringPtr JuliaOJIT::mangle(StringRef Name)
 void JuliaOJIT::addGlobalMapping(StringRef Name, uint64_t Addr)
 {
     cantFail(JD.define(orc::absoluteSymbols({{mangle(Name), {ExecutorAddr::fromPtr((void*)Addr), JITSymbolFlags::Exported}}})));
+}
+
+void JuliaOJIT::addSharedGlobalMapping(StringRef Name, uint64_t Addr)
+{
+    cantFail(GlobalJD.define(orc::absoluteSymbols({{mangle(Name), {ExecutorAddr::fromPtr((void*)Addr), JITSymbolFlags::Exported}}})));
 }
 
 
@@ -2245,6 +2402,7 @@ uint64_t JuliaOJIT::getFunctionAddress(StringRef Name)
 void JuliaOJIT::publishCIs(ArrayRef<jl_code_instance_t *> CIs, bool Wait)
 {
     orc::SymbolLookupSet Exports;
+    SmallVector<std::pair<jl_code_instance_t *, CISymbolPtr>, 1> Pending;
     {
         std::unique_lock Lock{LinkerMutex};
         for (auto CI : CIs) {
@@ -2252,6 +2410,7 @@ void JuliaOJIT::publishCIs(ArrayRef<jl_code_instance_t *> CIs, bool Wait)
             if (It == CISymbols.end())
                 return;
             auto CISym = It->second;
+            Pending.push_back({CI, CISym});
             if (CISym.invoke)
                 Exports.add(CISym.invoke);
             if (CISym.specptr)
@@ -2260,7 +2419,7 @@ void JuliaOJIT::publishCIs(ArrayRef<jl_code_instance_t *> CIs, bool Wait)
     }
 
     JuliaTaskDispatcher::future<void> F;
-    auto Callback = [this, CIs = SmallVector<jl_code_instance_t *, 1>(CIs),
+    auto Callback = [this, Pending = std::move(Pending),
                      P = Wait ? std::optional(F.get_promise()) :
                                 std::nullopt](Expected<SymbolMap> SymsE) JL_NOTSAFEPOINT {
         std::unique_lock Lock{LinkerMutex};
@@ -2271,9 +2430,14 @@ void JuliaOJIT::publishCIs(ArrayRef<jl_code_instance_t *> CIs, bool Wait)
             abort();
         }
         auto Syms = std::move(*SymsE);
-        for (auto [i, CI] : llvm::enumerate(CIs)) {
+        for (const auto &[CI, S] : Pending) {
+            // Each CI is looked up both when it is linked and by the threads that wait for it.
+            // Once one of these has published it, it may be unregistered (jl_invoke_oneshot) and
+            // freed before the others get here, so don't access it unless it is still registered.
+            auto It = CISymbols.find(CI);
+            if (It == CISymbols.end() || It->second.invoke != S.invoke || It->second.specptr != S.specptr)
+                continue;
             jl_codeinst_funcs_t<void *> Addrs{};
-            const auto &S = CISymbols.at(CIs[i]);
             Addrs.invoke_api = S.invoke_api;
             if (S.invoke)
                 Addrs.invoke = (void *)Syms.at(S.invoke).getAddress().getValue();
@@ -2305,6 +2469,58 @@ void JuliaOJIT::unregisterCI(jl_code_instance_t *CI)
 {
     std::unique_lock Lock{LinkerMutex};
     CISymbols.erase(CI);
+    std::unique_lock StubsLock{DeferredStubsMutex};
+    DeferredStubs.erase(CI);
+}
+
+void JuliaOJIT::addDeferredStub(jl_code_instance_t *CI, jl_invoke_api_t API, std::atomic<void *> *GOT)
+{
+    std::unique_lock StubsLock{DeferredStubsMutex};
+    DeferredStubs[CI].push_back({GOT, API});
+}
+
+void JuliaOJIT::linkDeferredStubs(jl_code_instance_t *CI)
+{
+    std::unique_lock StubsLock{DeferredStubsMutex};
+    auto It = DeferredStubs.find(CI);
+    if (It == DeferredStubs.end())
+        return;
+    // The code must have the ABI the trampolines were made for (that of CI's definition and
+    // return type), and be valid in every world CI is.
+    size_t MinWorld = jl_atomic_load_relaxed(&CI->min_world);
+    size_t MaxWorld = jl_atomic_load_relaxed(&CI->max_world);
+    for (jl_code_instance_t *C = jl_atomic_load_relaxed(&jl_get_ci_mi(CI)->cache); C;
+         C = jl_atomic_load_relaxed(&C->next)) {
+        if (C != CI && !(jl_egal(C->def, CI->def) && jl_egal(C->owner, CI->owner) &&
+                         jl_egal(C->rettype, CI->rettype) &&
+                         jl_atomic_load_relaxed(&C->min_world) <= MinWorld &&
+                         jl_atomic_load_relaxed(&C->max_world) >= MaxWorld))
+            continue;
+        jl_callptr_t Invoke = jl_atomic_load_acquire(&C->invoke);
+        if (Invoke == NULL || Invoke == jl_fptr_wait_for_compiled_addr)
+            continue;
+        if (!(jl_atomic_load_acquire(&C->flags) & JL_CI_FLAGS_INVOKE_MATCHES_SPECPTR))
+            continue;
+        void *SpecPtr = jl_atomic_load_relaxed(&C->specptr.fptr);
+        jl_invoke_api_t API = jl_callptr_invoke_api(Invoke);
+        if (SpecPtr == NULL || !(API == JL_INVOKE_SPECSIG || API == JL_INVOKE_ARGS))
+            continue;
+        auto &Stubs = It->second;
+        for (size_t i = 0; i < Stubs.size();) {
+            if (Stubs[i].second == API) {
+                Stubs[i].first->store(SpecPtr, std::memory_order_release);
+                Stubs[i] = Stubs.back();
+                Stubs.pop_back();
+            }
+            else {
+                i++;
+            }
+        }
+        if (Stubs.empty()) {
+            DeferredStubs.erase(It);
+            return;
+        }
+    }
 }
 
 #define addAbsoluteToMap(map,name) \
@@ -2315,10 +2531,6 @@ void JuliaOJIT::enableJITDebuggingSupport()
     orc::SymbolMap GDBFunctions;
     auto registerJITLoaderGDBAllocAction = addAbsoluteToMap(GDBFunctions,llvm_orc_registerJITLoaderGDBAllocAction);
     (void)registerJITLoaderGDBAllocAction;
-#if JL_LLVM_VERSION < 220000
-    auto registerJITLoaderGDBWrapper = addAbsoluteToMap(GDBFunctions,llvm_orc_registerJITLoaderGDBWrapper);
-    (void)registerJITLoaderGDBWrapper;
-#endif
     cantFail(JD.define(orc::absoluteSymbols(GDBFunctions)));
     if (TM->getTargetTriple().isOSBinFormatMachO()) {
         auto RegisterSym = cantFail(
@@ -2328,10 +2540,6 @@ void JuliaOJIT::enableJITDebuggingSupport()
     }
 #ifndef _COMPILER_ASAN_ENABLED_ // TODO: Fix duplicated sections spam #51794
     else if (TM->getTargetTriple().isOSBinFormatELF()) {
-#if JL_LLVM_VERSION < 220000
-        //EPCDebugObjectRegistrar doesn't take a JITDylib, so we have to directly provide the call address
-        ObjectLayer.addPlugin(std::make_unique<orc::DebugObjectManagerPlugin>(ES, std::make_unique<orc::EPCDebugObjectRegistrar>(ES, registerJITLoaderGDBWrapper)));
-#else
         // LLVM 22 replaced DebugObjectManagerPlugin with ELFDebugObjectPlugin,
         // which emits the debug object into a JIT allocation of its own and then
         // blocks the linker thread until that allocation is finalized. Blocking
@@ -2340,14 +2548,12 @@ void JuliaOJIT::enableJITDebuggingSupport()
         // register the copy of the object that JLDebuginfoPlugin already keeps
         // instead. See JLDebuginfoPlugin::registerWithGDB.
         DebuginfoPlugin->enableGDBRegistration(registerJITLoaderGDBAllocAction);
-#endif
     }
 #endif
 }
 
 void JuliaOJIT::enableIntelJITEventListener()
 {
-#if JL_LLVM_VERSION >= 190000
     if (TM->getTargetTriple().isOSBinFormatELF()) {
         orc::SymbolMap VTuneFunctions;
         auto RegisterImplAddr = addAbsoluteToMap(VTuneFunctions,llvm_orc_registerVTuneImpl);
@@ -2360,7 +2566,6 @@ void JuliaOJIT::enableIntelJITEventListener()
         ObjectLayer.addPlugin(std::make_unique<VTuneSupportPlugin>(
             ES.getExecutorProcessControl(), RegisterImplAddr, UnregisterImplAddr, EmitDebugInfo));
     }
-#endif
 }
 
 void JuliaOJIT::enableOProfileJITEventListener()
@@ -2370,7 +2575,6 @@ void JuliaOJIT::enableOProfileJITEventListener()
 
 void JuliaOJIT::enablePerfJITEventListener()
 {
-#if JL_LLVM_VERSION >= 180000
     if (TM->getTargetTriple().isOSBinFormatELF()) {
         orc::SymbolMap PerfFunctions;
         auto StartAddr = addAbsoluteToMap(PerfFunctions,llvm_orc_registerJITLoaderPerfStart);
@@ -2384,7 +2588,6 @@ void JuliaOJIT::enablePerfJITEventListener()
         ObjectLayer.addPlugin(std::make_unique<PerfSupportPlugin>(
             ES.getExecutorProcessControl(), StartAddr, EndAddr, ImplAddr, EmitDebugInfo, EmitUnwindInfo));
     }
-#endif
 }
 
 const DataLayout& JuliaOJIT::getDataLayout() const
@@ -2395,7 +2598,7 @@ const DataLayout& JuliaOJIT::getDataLayout() const
 std::string JuliaOJIT::getMangledName(StringRef Name)
 {
     SmallString<128> FullName;
-    Mangler::getNameWithPrefix(FullName, Name, DL);
+    llvm::Mangler::getNameWithPrefix(FullName, Name, DL);
     return FullName.str().str();
 }
 
@@ -2526,12 +2729,21 @@ bool JuliaOJIT::linkOutput(orc::MaterializationResponsibility &MR, MemoryBufferR
     SmallSet<SymbolStringPtr, 2> OwnedSyms;
     for (auto &KV : MR.getSymbols())
         OwnedSyms.insert(KV.first);
+    // Another thread may have claimed a CI after this module was emitted but
+    // before this materialization unit registered its interface. The bodies
+    // in this graph for that CI get that thread's names, and must not be
+    // exported here.
+    SmallSet<SymbolStringPtr, 2> ForeignCISyms;
     for (auto &[CI, Funcs] : Info->ci_funcs) {
         auto &S = CISymbols.at(CI);
         if (Funcs.invoke)
             RenameDef(Funcs.invoke, S.invoke);
         if (Funcs.specptr)
             RenameDef(Funcs.specptr, S.specptr);
+        if (S.invoke && !OwnedSyms.contains(S.invoke))
+            ForeignCISyms.insert(S.invoke);
+        if (S.specptr && !OwnedSyms.contains(S.specptr))
+            ForeignCISyms.insert(S.specptr);
     }
 
     // Pre-pass: find CI equivalents, and build EquivMap for use in the main
@@ -2574,24 +2786,14 @@ bool JuliaOJIT::linkOutput(orc::MaterializationResponsibility &MR, MemoryBufferR
             makeAnonymousLinkGraphSymbol(G, *DestSym);
         It->second = renameLinkGraphSymbol(G, *It->second, Dest);
     }
-    SmallSet<SymbolStringPtr, 0> KnownCISyms;
-    for (auto &KV : CISymbols) {
-        auto &S = KV.second;
-        if (S.invoke)
-            KnownCISyms.insert(S.invoke);
-        if (S.specptr)
-            KnownCISyms.insert(S.specptr);
-    }
-    SmallVector<jitlink::Symbol *, 0> DefinedSyms;
-    for (auto *Sym : G.defined_symbols())
-        DefinedSyms.push_back(Sym);
-    // Another thread may have claimed a CI after this module was emitted but
-    // before this materialization unit registered its interface. Any body that
-    // remains in this graph for that CI must not be exported here.
-    for (auto *Sym : DefinedSyms) {
-        if (Sym->hasName() && KnownCISyms.contains(Sym->getName()) &&
-            !OwnedSyms.contains(Sym->getName()))
-            makeAnonymousLinkGraphSymbol(G, *Sym);
+    if (!ForeignCISyms.empty()) {
+        SmallVector<jitlink::Symbol *, 0> DefinedSyms;
+        for (auto *Sym : G.defined_symbols())
+            DefinedSyms.push_back(Sym);
+        for (auto *Sym : DefinedSyms) {
+            if (Sym->hasName() && ForeignCISyms.contains(Sym->getName()))
+                makeAnonymousLinkGraphSymbol(G, *Sym);
+        }
     }
 
     // Rename globals and add mappings
@@ -2617,7 +2819,12 @@ bool JuliaOJIT::linkOutput(orc::MaterializationResponsibility &MR, MemoryBufferR
         ++i;
         ++LinkedGlobals;
     }
-    cantFail(JD.define(orc::absoluteSymbols(std::move(GlobalSyms))));
+    // Not cantFail, which only checks in LLVM assertion builds: on a name
+    // collision, code would silently use another global.
+    if (auto Err = JD.define(orc::absoluteSymbols(std::move(GlobalSyms)))) {
+        logAllUnhandledErrors(std::move(Err), errs(), "Failed to define global symbols in JIT: ");
+        abort();
+    }
 
     DebuginfoPlugin->notifyMaterializingWithInfo(MR, G, ObjBuf, std::move(Info));
     return true;
@@ -2642,19 +2849,22 @@ orc::SymbolStringPtr JuliaOJIT::linkCallTarget(orc::MaterializationResponsibilit
     CISymbolPtr *Sym = linkCISymbol(CI);
 
     // If !Sym: The target CI was not compiled, so generate a tojlinvoke
-    // trampoline that will cause it to be compiled.
-    // TODO: replace this with a GOT/PLT mechanism that avoids the jl_invoke
-    // after it has been compiled.
+    // trampoline that will cause it to be compiled. It jumps through a GOT
+    // entry, pointed at the code once there is some (linkDeferredStubs), so
+    // that from then on the call costs an indirect jump rather than a jl_invoke.
     //
     // We also generate a tojlinvoke to handle args1 -> specsig.
     CISymbolPtr Trampoline;
     if (!Sym || Sym->invoke_api != API) {
+        jl_method_instance_t *MI = jl_get_ci_mi(CI);
+        bool Deferred = !Sym && CI->owner == jl_nothing &&
+            !(jl_is_method(MI->def.value) && MI->def.method->is_for_opaque_closure);
         auto TSym = ES.intern(Names("tojlinvoke#", name_from_method_instance(jl_get_ci_mi(CI)), "#"));
         Trampoline.specptr = mangle(*TSym);
         Trampoline.invoke_api = API;
         Sym = &Trampoline;
         auto Err = JD.define(std::make_unique<JLTrampolineMaterializationUnit>(
-            *this, ObjectLayer, TSym, CI, API));
+            *this, ObjectLayer, TSym, CI, API, Deferred));
         if (Err) {
 #ifndef __clang_analyzer__ // reportError calls an arbitrary function, which the static analyzer thinks might be a safepoint
             MR.getExecutionSession().reportError(std::move(Err));
@@ -2710,13 +2920,18 @@ CISymbolPtr *JuliaOJIT::linkCISymbol(jl_code_instance_t *CI)
     SymbolMap Symbols;
     const char *Name = jl_symbol_name(jl_get_ci_mi(CI)->def.method->name);
 
-    auto SpecSym = mangle(Names(jl_symbol_prefix(JL_SYMBOL_SPECPTR_IMG, API), "#", Name));
+    auto SpecSym = mangle(Names(jl_symbol_prefix(JL_SYMBOL_SPECPTR_IMG, API), "#", Name, "#"));
     Symbols[SpecSym] = {ExecutorAddr::fromPtr(SpecPtr), JITSymbolFlags::Exported};
     if (API == JL_INVOKE_SPECSIG) {
-        InvokeSym = mangle(Names(jl_symbol_prefix(JL_SYMBOL_INVOKE_IMG, API), "#", Name));
+        InvokeSym = mangle(Names(jl_symbol_prefix(JL_SYMBOL_INVOKE_IMG, API), "#", Name, "#"));
         Symbols[InvokeSym] = {ExecutorAddr::fromPtr(Invoke), JITSymbolFlags::Exported};
     }
-    cantFail(JD.define(orc::absoluteSymbols(Symbols)));
+    // Not cantFail, which only checks in LLVM assertion builds: on a name
+    // collision, calls would silently be linked to another method.
+    if (auto Err = JD.define(orc::absoluteSymbols(Symbols))) {
+        logAllUnhandledErrors(std::move(Err), errs(), "Failed to define image function symbols in JIT: ");
+        abort();
+    }
 
     auto &CISym = CISymbols[CI] = {API, InvokeSym, SpecSym};
     return &CISym;
@@ -2787,11 +3002,7 @@ std::unique_ptr<TargetMachine> JuliaOJIT::cloneTargetMachine() const
 {
     auto NewTM = std::unique_ptr<TargetMachine>(getTarget()
         .createTargetMachine(
-#if JL_LLVM_VERSION < 210000
-            getTargetTriple().str(),
-#else
             getTargetTriple(),
-#endif
             getTargetCPU(),
             getTargetFeatureString(),
             getTargetOptions(),
@@ -2824,6 +3035,19 @@ TargetIRAnalysis JuliaOJIT::getTargetIRAnalysis() const {
 static void decorate_module(Module &M) {
     auto TT = Triple(M.getTargetTriple());
     if (TT.isOSWindows() && TT.getArch() == Triple::x86_64) {
+        // debuginfo registers unwind info for each function symbol in the object, and a
+        // private function may get no symbol. Without an entry, Windows unwinds it as a
+        // leaf, so an exception raised below it (e.g. a safepoint fault while a PLT thunk
+        // resolves its symbol) is never dispatched and kills the process.
+        for (Function &F : M) {
+            if (!F.isDeclaration() && F.hasPrivateLinkage()) {
+                // setName picks a name unused in the module; the `__unnamed_N` the mangler
+                // gives unnamed globals may already be taken
+                if (!F.hasName())
+                    F.setName("jl_unnamed");
+                F.setLinkage(GlobalValue::InternalLinkage);
+            }
+        }
         // Add special values used by debuginfo to build the UnwindData table registration for Win64
         // This used to be GV, but with https://reviews.llvm.org/D100944 we no longer can emit GV into `.text`
         // and with JITLink it became difficult to change the content afterwards, but we
@@ -2834,11 +3058,7 @@ static void decorate_module(Module &M) {
 #define ASM_USES_ELF // use ELF or COFF syntax based on FORCE_ELF
         StringRef inline_asm(
     ".section"
-#if JL_LLVM_VERSION >= 180000
         " .ltext,\"ax\",@progbits\n"
-#else
-        " .text\n"
-#endif
     ".globl __julia_personality\n"
     "\n"
 #ifdef ASM_USES_ELF
@@ -2860,11 +3080,7 @@ static void decorate_module(Module &M) {
     "  .byte 1;\n"    // first instruction
     "  .byte 0x50;\n" // push RBP
     "  .int __catchjmp - "
-#if JL_LLVM_VERSION >= 180000
     ".ltext;\n" // Section-relative offset (if using COFF and JITLink, this can be relative to __ImageBase instead, though then we could possibly use pdata/xdata directly then)
-#else
-    ".text;\n"
-#endif
     ".size __UnwindData, 12\n"
     "\n"
 #ifdef ASM_USES_ELF
@@ -2896,6 +3112,11 @@ void jl_decorate_llvm_module_impl(LLVMModuleRef m) JL_NOTSAFEPOINT
 void add_named_global(StringRef name, void *addr)
 {
     jl_ExecutionEngine->addGlobalMapping(name, (uint64_t)(uintptr_t)addr);
+}
+
+void add_shared_named_global(StringRef name, void *addr)
+{
+    jl_ExecutionEngine->addSharedGlobalMapping(name, (uint64_t)(uintptr_t)addr);
 }
 
 extern "C" JL_DLLEXPORT_CODEGEN
@@ -2930,6 +3151,21 @@ int jl_objcache_kv_enabled_impl(void) JL_CANSAFEPOINT_ENTER_LEAVE
     return jl_ExecutionEngine->objCacheKVEnabled();
 }
 
+extern "C" JL_DLLEXPORT_CODEGEN
+int64_t jl_objcache_prune_impl(int64_t cutoff) JL_CANSAFEPOINT_ENTER_LEAVE
+{
+    return jl_ExecutionEngine->objCachePrune(cutoff);
+}
+
+// Returns null on success, or a description of the error.
+extern "C" JL_DLLEXPORT_CODEGEN
+const char *jl_objcache_compact_impl(const char *dir) JL_CANSAFEPOINT_ENTER_LEAVE
+{
+    static thread_local std::string Err;
+    Err = jl_ExecutionEngine->objCacheCompact(dir);
+    return Err.empty() ? nullptr : Err.c_str();
+}
+
 // API for adding bytes to record being owned by the JIT
 void jl_jit_add_bytes(size_t bytes)
 {
@@ -2947,4 +3183,10 @@ extern "C" JL_DLLEXPORT_CODEGEN
 void jl_jit_unregister_ci_impl(jl_code_instance_t *ci)
 {
     jl_ExecutionEngine->unregisterCI(ci);
+}
+
+extern "C" JL_DLLEXPORT_CODEGEN
+void jl_jit_link_deferred_stubs_impl(jl_code_instance_t *ci)
+{
+    jl_ExecutionEngine->linkDeferredStubs(ci);
 }

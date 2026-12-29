@@ -121,7 +121,7 @@ JL_DLLEXPORT void jl_gc_set_cb_notify_gc_pressure(jl_gc_cb_notify_gc_pressure_t 
 // malloc wrappers, aligned allocation
 // =========================================================================== //
 
-#if defined(_OS_WINDOWS_)
+#if defined(_OS_WINDOWS_) && !defined(MIMALLOC_ENABLED)
 // helper function based partly on wine msvcrt80+ heap.c
 // but with several fixes to improve the correctness of the computation and remove unnecessary parameters
 #define SAVED_PTR(x) ((void *)((DWORD_PTR)((char *)x - sizeof(void *)) & \
@@ -136,11 +136,15 @@ static size_t _jl_aligned_msize(void *p)
 
 size_t memory_block_usable_size(void *p, int isaligned) JL_NOTSAFEPOINT
 {
-#if defined(_OS_WINDOWS_)
+#if defined(MIMALLOC_ENABLED)
+    if (isaligned)
+        return mi_usable_size(p);
+#elif defined(_OS_WINDOWS_)
     if (isaligned)
         return _jl_aligned_msize(p);
-    else
-        return _msize(p);
+#endif
+#if defined(_OS_WINDOWS_)
+    return _msize(p);
 #elif defined(_OS_DARWIN_)
     return malloc_size(p);
 #else
@@ -245,7 +249,7 @@ static void finalize_object(arraylist_t *list, jl_value_t *o,
 static void jl_gc_push_arraylist(jl_task_t *ct, arraylist_t *list) JL_NOTSAFEPOINT
 {
     void **items = list->items;
-    items[0] = (void*)JL_GC_ENCODE_PUSHARGS(list->len - 2);
+    items[0] = (void*)JL_GC_ENCODE_PUSHFINLIST(list->len - 2);
     items[1] = ct->gcstack;
     ct->gcstack = (jl_gcframe_t*)items;
 }
@@ -316,7 +320,7 @@ void run_finalizers(jl_task_t *ct, int finalizers_thread)
     jl_gc_wb_finalizer_queue(&to_finalize);
     arraylist_new(&to_finalize, 0);
 
-    // Finalizers shouldn't affect either rng or errno state
+    // Finalizers shouldn't affect the rng, errno, or floating-point control state
     uint64_t save_rngState[JL_RNG_SIZE];
     memcpy(&save_rngState[0], &ct->rngState[0], sizeof(save_rngState));
     jl_rng_split(ct->rngState, finalizer_rngState);
@@ -324,6 +328,7 @@ void run_finalizers(jl_task_t *ct, int finalizers_thread)
 #ifdef _OS_WINDOWS_
     DWORD last_error = GetLastError();
 #endif
+    uint64_t last_fpctrl = jl_fpctrl_enter_default();
 
     // This releases the finalizers lock.
     int8_t was_in_finalizer = ct->ptls->in_finalizer;
@@ -337,6 +342,7 @@ void run_finalizers(jl_task_t *ct, int finalizers_thread)
     SetLastError(last_error);
 #endif
     errno = last_errno;
+    jl_fpctrl_restore(last_fpctrl);
 }
 
 JL_DLLEXPORT void jl_gc_run_pending_finalizers(jl_task_t *ct)
@@ -611,7 +617,6 @@ JL_DLLEXPORT jl_value_t *jl_gc_small_alloc_reset_safe(jl_ptls_t ptls, int offset
     jl_task_t *ct = jl_atomic_load_relaxed(&ptls->current_task);
     jl_reset_ctx_t *reset_ctx = reset_region_unpublish(ct);
     jl_value_t *val = jl_gc_small_alloc(ptls, offset, osize, type);
-    jl_set_typeof(val, type);
     reset_region_republish(ct, reset_ctx);
     return val;
 }
@@ -622,7 +627,6 @@ JL_DLLEXPORT jl_value_t *jl_gc_big_alloc_reset_safe(jl_ptls_t ptls, size_t sz,
     jl_task_t *ct = jl_atomic_load_relaxed(&ptls->current_task);
     jl_reset_ctx_t *reset_ctx = reset_region_unpublish(ct);
     jl_value_t *val = jl_gc_big_alloc(ptls, sz, type);
-    jl_set_typeof(val, type);
     reset_region_republish(ct, reset_ctx);
     return val;
 }
@@ -652,64 +656,25 @@ JL_DLLEXPORT jl_value_t *(jl_gc_alloc)(jl_ptls_t ptls, size_t sz, void *ty)
     return jl_gc_alloc_(ptls, sz, ty);
 }
 
-JL_DLLEXPORT void *jl_malloc(size_t sz) JL_CANSAFEPOINT
+JL_DLLEXPORT void *jl_malloc(size_t sz) JL_NOTSAFEPOINT
 {
-    return jl_gc_counted_malloc(sz);
-}
-
-// === GMP allocation hooks ===================================================
-// These are special reset-safe versions of GMP's allocation functions. GMP is
-// generally reset-safe, but our allocators are not, so unpublish the reset
-// region around them as the *_reset_safe entry points above do.
-
-JL_DLLEXPORT void *jl_gmp_counted_malloc(size_t sz)
-{
-    jl_task_t *ct = jl_get_current_task();
-    if (ct == NULL || ct->ptls == NULL)
-        return jl_gc_counted_malloc(sz);
-    jl_reset_ctx_t *reset_ctx = reset_region_unpublish(ct);
-    void *data = jl_gc_counted_malloc(sz);
-    reset_region_republish(ct, reset_ctx); // may longjmp
-    return data;
-}
-
-JL_DLLEXPORT void *jl_gmp_counted_realloc_with_old_size(void *p, size_t old, size_t sz)
-{
-    jl_task_t *ct = jl_get_current_task();
-    if (ct == NULL || ct->ptls == NULL)
-        return jl_gc_counted_realloc_with_old_size(p, old, sz);
-    jl_reset_ctx_t *reset_ctx = reset_region_unpublish(ct);
-    void *data = jl_gc_counted_realloc_with_old_size(p, old, sz);
-    reset_region_republish(ct, reset_ctx); // may longjmp
-    return data;
-}
-
-JL_DLLEXPORT void jl_gmp_counted_free_with_size(void *p, size_t sz)
-{
-    jl_task_t *ct = jl_get_current_task();
-    if (ct == NULL || ct->ptls == NULL) {
-        jl_gc_counted_free_with_size(p, sz);
-        return;
-    }
-    jl_reset_ctx_t *reset_ctx = reset_region_unpublish(ct);
-    jl_gc_counted_free_with_size(p, sz);
-    reset_region_republish(ct, reset_ctx); // may longjmp
+    return jl_gc_counted_malloc_(sz, 1);
 }
 
 //_unchecked_calloc does not check for potential overflow of nm*sz
-STATIC_INLINE void *_unchecked_calloc(size_t nm, size_t sz) JL_CANSAFEPOINT {
+STATIC_INLINE void *_unchecked_calloc(size_t nm, size_t sz) JL_NOTSAFEPOINT {
     size_t nmsz = nm*sz;
-    return jl_gc_counted_calloc(nmsz, 1);
+    return jl_gc_counted_calloc_(nmsz, 1, 1);
 }
 
-JL_DLLEXPORT void *jl_calloc(size_t nm, size_t sz) JL_CANSAFEPOINT
+JL_DLLEXPORT void *jl_calloc(size_t nm, size_t sz) JL_NOTSAFEPOINT
 {
-    if (nm > SSIZE_MAX/sz)
+    if (sz != 0 && nm > SSIZE_MAX/sz)
         return NULL;
     return _unchecked_calloc(nm, sz);
 }
 
-JL_DLLEXPORT void jl_free(void *p)
+JL_DLLEXPORT void jl_free(void *p) JL_NOTSAFEPOINT
 {
     if (p != NULL) {
         size_t sz = memory_block_usable_size(p, 0);
@@ -717,10 +682,10 @@ JL_DLLEXPORT void jl_free(void *p)
     }
 }
 
-JL_DLLEXPORT void *jl_realloc(void *p, size_t sz) JL_CANSAFEPOINT
+JL_DLLEXPORT void *jl_realloc(void *p, size_t sz) JL_NOTSAFEPOINT
 {
     size_t old = p ? memory_block_usable_size(p, 0) : 0;
-    return jl_gc_counted_realloc_with_old_size(p, old, sz);
+    return jl_gc_counted_realloc_(p, old, sz, 1);
 }
 
 // =========================================================================== //
@@ -738,9 +703,9 @@ size_t jl_genericmemory_nbytes(jl_genericmemory_t *m) JL_NOTSAFEPOINT
 }
 
 // tracking Memorys with malloc'd storage
-void jl_gc_track_malloced_genericmemory(jl_ptls_t ptls, jl_genericmemory_t *m, int isaligned){
+void jl_gc_track_malloced_genericmemory(jl_ptls_t ptls, jl_genericmemory_t *m, int flags){
     // This is **NOT** a GC safe point.
-    void *a = (void*)((uintptr_t)m | !!isaligned);
+    void *a = (void*)((uintptr_t)m | (flags & GC_MALLOCD_FLAGS));
     small_arraylist_push(&ptls->gc_tls_common.heap.mallocarrays, a);
 }
 

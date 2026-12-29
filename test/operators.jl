@@ -441,3 +441,54 @@ end
     end == Bool
     @test Base.infer_return_type(in, (Symbol,Tuple{Vararg{String}})) == Bool
 end
+
+# issue #65421
+struct WrappingFallbackAny; x::Int; end
+struct WrappingFallbackNumber <: Number; x::Int; end
+struct WrappingFallbackInteger <: Integer; x::Int; end
+for T in (WrappingFallbackAny, WrappingFallbackNumber, WrappingFallbackInteger)
+    @eval begin
+        Base.:+(a::$T, b::$T) = $T(a.x + b.x)
+        Base.:-(a::$T, b::$T) = $T(a.x - b.x)
+        Base.:*(a::$T, b::$T) = $T(a.x * b.x)
+        Base.:-(a::$T) = $T(-a.x)
+    end
+    T <: Number || continue
+    @eval begin
+        Base.promote_rule(::Type{$T}, ::Type{Int}) = $T
+        Base.convert(::Type{$T}, x::Int) = $T(x)
+    end
+end
+
+@testset "wrapping operator fallbacks" begin
+    @testset for T in (WrappingFallbackAny, WrappingFallbackNumber, WrappingFallbackInteger)
+        a, b = T(5), T(3)
+        @test a +% b === T(8)
+        @test a -% b === T(2)
+        @test a *% b === T(15)
+        @test -%(a) === T(-5)
+        @test +%(a, b, a) === T(13)
+        @test *%(a, b, a) === T(75)
+        if T <: Number
+            @test +%(a) === a
+            @test *%(a) === a
+            @test a +% 3 === 3 +% a === T(8)
+            @test a -% 3 === T(2)
+            @test a *% 3 === T(15)
+        end
+    end
+    @test +%(3) === 3
+    @test *%(3) === 3
+    @test *%((3,)...) === 3
+    @test -%(big(3)) == -3
+    @test (1//2) *% (1//2) == 1//4
+    @testset for x in (1.0, 1.0f0, Float16(1), big(1.0), pi)
+        @test_throws MethodError x +% x
+        @test_throws MethodError x -% x
+        @test_throws MethodError x *% x
+        @test_throws MethodError x +% 1
+        @test_throws MethodError (+%)(x)
+        @test_throws MethodError (-%)(x)
+        @test_throws MethodError (*%)(x)
+    end
+end

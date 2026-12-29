@@ -183,6 +183,10 @@ typedef struct {
 } struct18;
 
 typedef struct {
+    struct { float v[4]; } x, y, z;
+} struct19;
+
+typedef struct {
     jint x;
     jint y;
     char z;
@@ -500,6 +504,16 @@ DLLEXPORT struct18 test_18(struct18 a, int8_t b) {
     return a;
 }
 
+DLLEXPORT struct19 test_19(struct19 a, float b) {
+    //Twelve floats: too many for a homogeneous aggregate
+    for (int i = 0; i < 4; i++) {
+        a.x.v[i] += b*1;
+        a.y.v[i] += b*2;
+        a.z.v[i] += b*3;
+    }
+    return a;
+}
+
 // Note for AArch64:
 // `i128` is a native type on aarch64 so the type here is wrong.
 // However, it happens to have the same calling convention with `[2 x i64]`
@@ -757,11 +771,12 @@ DLLEXPORT void *test_echo_p(void *p) {
     return p;
 }
 
-#if defined(_CPU_X86_64_)
+#if defined(_CPU_X86_64_) || defined(_CPU_X86_)
 
 #include <xmmintrin.h>
 
-DLLEXPORT __m128i test_m128i(__m128i a, __m128i b, __m128i c, __m128i d)
+DLLEXPORT __attribute__((target("sse2")))
+__m128i test_m128i(__m128i a, __m128i b, __m128i c, __m128i d)
 {
     // 64-bit x86 has only level 2 SSE, which does not have a <4 x int32> multiplication,
     // so we use floating-point instead, and assume caller knows about the hack.
@@ -770,9 +785,24 @@ DLLEXPORT __m128i test_m128i(__m128i a, __m128i b, __m128i c, __m128i d)
                                                     _mm_cvtepi32_ps(_mm_sub_epi32(c,d)))));
 }
 
-DLLEXPORT __m128 test_m128(__m128 a, __m128 b, __m128 c, __m128 d)
+DLLEXPORT __attribute__((target("sse2")))
+__m128 test_m128(__m128 a, __m128 b, __m128 c, __m128 d)
 {
     return _mm_add_ps(a, _mm_mul_ps(b, _mm_sub_ps(c, d)));
+}
+
+DLLEXPORT __attribute__((target("sse2")))
+__m128 test_m128_cb(__m128 (*f)(__m128, __m128, __m128, __m128),
+                    __m128 a, __m128 b, __m128 c, __m128 d)
+{
+    return f(a, b, c, d);
+}
+
+DLLEXPORT __attribute__((target("sse2")))
+__m128i test_m128i_cb(__m128i (*f)(__m128i, __m128i, __m128i, __m128i),
+                      __m128i a, __m128i b, __m128i c, __m128i d)
+{
+    return f(a, b, c, d);
 }
 
 #endif
@@ -993,6 +1023,23 @@ DLLEXPORT int64_t test_reg_32_va(int n, ...) {
     return x;
 }
 
+// Every supported C ABI returns this aggregate through a hidden result pointer.
+typedef struct {
+    double a;
+    int64_t b;
+    int64_t pad[6];
+} struct_va_sret;
+
+DLLEXPORT struct_va_sret test_va_sret(double a, ...) {
+    struct_va_sret r = {0};
+    va_list ap;
+    va_start(ap, a);
+    r.a = a;
+    r.b = va_arg(ap, int);
+    va_end(ap);
+    return r;
+}
+
 // Exercise ABI classification at register boundaries; sentinels detect miscounts.
 typedef struct {
     int64_t i[8];
@@ -1044,6 +1091,16 @@ DLLEXPORT int abi_probe_va_i128_regs = 1;
                 abi_probe.d[4] = d4; abi_probe.d[5] = d5; abi_probe.d[6] = d6;
 #define ABI_S8D ABI_S7D abi_probe.d[7] = d7;
 
+// GCC (13 to at least 16) passes a `_Float16` that it loads directly from a
+// locally bound symbol, under -fPIC, in a floating-point register without
+// NaN-boxing it, which RISC-V CPUs with Zfh then read as NaN
+// (JuliaLang/julia#63880). Hide the buffer's address from it.
+static inline const char *abi_probe_src(void)
+{
+    const char *buf = abi_probe.buf;
+    __asm__("" : "+r"(buf));
+    return buf;
+}
 #define ABI_PROBE(name, T, G, F) \
     DLLEXPORT void test_abi_arg_##name##_##G##_##F(ABI_P##G##I ABI_P##F##D T x, int64_t s1, double s2) { \
         ABI_S##G##I ABI_S##F##D \
@@ -1052,7 +1109,7 @@ DLLEXPORT int abi_probe_va_i128_regs = 1;
         ABI_S##G##I ABI_S##F##D abi_probe.s1 = s1; \
         T r; memcpy(&r, abi_probe.buf, sizeof(r)); return r; } \
     DLLEXPORT void test_abi_cbarg_##name##_##G##_##F(void (*cb)(ABI_P##G##I ABI_P##F##D T, int64_t, double)) { \
-        T x; memcpy(&x, abi_probe.buf, sizeof(x)); cb(ABI_A##G##I ABI_A##F##D x, -77, 3.25); } \
+        T x; memcpy(&x, abi_probe_src(), sizeof(x)); cb(ABI_A##G##I ABI_A##F##D x, -77, 3.25); } \
     DLLEXPORT void test_abi_cbret_##name##_##G##_##F(T (*cb)(ABI_P##G##I ABI_P##F##D int64_t)) { \
         T r = cb(ABI_A##G##I ABI_A##F##D -77); memcpy(abi_probe.buf, &r, sizeof(r)); }
 // Vary the leading arguments to exercise register-pair alignment and spills.

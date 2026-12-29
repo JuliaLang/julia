@@ -169,6 +169,7 @@ end
     run_gctest("gc/linkedlist.jl")
     run_gctest("gc/objarray.jl")
     run_gctest("gc/chunks.jl")
+    run_gctest("gc/old_array_chunks.jl")
     run_gctest("gc/copyto.jl")
 end
 
@@ -189,6 +190,93 @@ end
     @test success(cmd)
 end
 
+# GC and backtrace() must handle finalizer-list frames while finalizers run.
+# Counters are atomic because finalizers may run on different threads.
+const FIN_CFUNC_RAN = Threads.Atomic{Int}(0)
+const FIN_JULIA_RAN = Threads.Atomic{Int}(0)
+const FIN_NESTED_RAN = Threads.Atomic{Int}(0)
+const FIN_BACKTRACE_FRAMES = Threads.Atomic{Int}(0)
+
+fin_cfunc_callback(::Ptr{Cvoid}) = (Threads.atomic_add!(FIN_CFUNC_RAN, 1); nothing)
+const FIN_CFUNC_PTR = @cfunction(fin_cfunc_callback, Cvoid, (Ptr{Cvoid},))
+
+fin_julia_callback(@nospecialize(_)) = (Threads.atomic_add!(FIN_JULIA_RAN, 1); nothing)
+fin_nested_callback(@nospecialize(_)) = (Threads.atomic_add!(FIN_NESTED_RAN, 1); nothing)
+fin_collect_callback(@nospecialize(_)) = (GC.gc(true); nothing)
+fin_backtrace_callback(@nospecialize(_)) = (FIN_BACKTRACE_FRAMES[] = length(backtrace()); nothing)
+
+# Not inlined, so that the objects are unreachable once this returns.
+@noinline function register_finalizer_batch(n)
+    for i in 1:n
+        # mix @cfunction finalizers, which are tagged in the list, with untagged Julia ones
+        finalizer(isodd(i) ? FIN_CFUNC_PTR : fin_julia_callback, Ref(i))
+    end
+    finalizer(fin_collect_callback, Ref(0))
+    finalizer(fin_backtrace_callback, Ref(0))
+    nested = Ref(0)
+    finalizer(fin_nested_callback, nested)
+    finalizer(_ -> finalize(nested), Ref(0))
+    nothing
+end
+
+@testset "collection during finalization" begin
+    n = 200
+    FIN_CFUNC_RAN[] = 0
+    FIN_JULIA_RAN[] = 0
+    FIN_NESTED_RAN[] = 0
+    FIN_BACKTRACE_FRAMES[] = 0
+    register_finalizer_batch(n)
+    GC.gc(true)
+    GC.gc(true)
+    GC.gc(true)
+    @test FIN_CFUNC_RAN[] == count(isodd, 1:n)
+    @test FIN_JULIA_RAN[] == count(iseven, 1:n)
+    # finalize() called from a finalizer runs a nested batch
+    @test FIN_NESTED_RAN[] == 1
+    # stack walking works while a finalizer-list frame is installed
+    @test FIN_BACKTRACE_FRAMES[] > 0
+end
+
+# Quick collections must see stores into old WeakRefs, whether the new value
+# dies young or survives.
+mutable struct WeakRefBox
+    x::Int
+end
+@noinline function old_weakrefs(n)
+    vals = [WeakRefBox(i) for i in 1:n]
+    wrs = [WeakRef(v) for v in vals]
+    GC.gc(true); GC.gc(false); GC.gc(false)
+    return vals, wrs
+end
+@noinline store_young_weakref!(wr) = (wr.value = WeakRefBox(-1); nothing)
+@noinline function store_young_weakrefs!(held, wrs)
+    for wr in wrs
+        v = WeakRefBox(0)
+        push!(held, v)
+        wr.value = v
+    end
+end
+@noinline weakrefs_hold(wrs, vals) = all(i -> wrs[i].value === vals[i], eachindex(wrs, vals))
+@noinline weakrefs_cleared(wrs) = all(wr -> wr.value === nothing, wrs)
+
+function weakref_generations_test()
+    vals, wrs = old_weakrefs(100)
+    foreach(store_young_weakref!, wrs)
+    GC.gc(false)
+    @test weakrefs_cleared(wrs)
+
+    vals, wrs = old_weakrefs(100)
+    held = WeakRefBox[]
+    store_young_weakrefs!(held, wrs)
+    for _ in 1:4
+        GC.gc(false)
+        @test weakrefs_hold(wrs, held)
+    end
+    empty!(held)
+    GC.gc(true); GC.gc(true)
+    @test weakrefs_cleared(wrs)
+end
+
 #FIXME: Issue #57103 disabling tests for MMTk, since
 # they rely on information that is specific to the stock GC.
 @static if Base.USING_STOCK_GC
@@ -205,6 +293,10 @@ end
     full_sweep_reasons_test()
 end
 
+@testset "WeakRef generations" begin
+    weakref_generations_test()
+end
+
 @testset "GC concurrent sweep reuse stress smoke" begin
     run_gc_aba_sweep_crash_oracle()
 end
@@ -217,6 +309,17 @@ end
     cmd = `$(Base.julia_cmd()) --depwarn=error --startup-file=no --gc-sweep-always-full -e $prog`
     @test success(cmd)
 end
+end
+
+# The only pointer of an element is more than a batch of the array scan into it on 32-bit.
+struct FarPointerElem
+    pad::NTuple{8000,Int32}
+    p::Any
+end
+@testset "old array of elements with a far pointer" begin
+    a = Vector{FarPointerElem}(undef, 4)
+    GC.gc(true); GC.gc(true); GC.gc(true)
+    @test length(a) == 4
 end
 
 @testset "Base.GC docstrings" begin
@@ -236,3 +339,34 @@ end
 GC.enable(true); GC.gc(false) # incremental collection
 @test typeof(dims54422) == Vector{Any}
 @test isempty(dims54422)
+
+@testset "buffers from libc malloc" begin
+    # `jl_readuntil` reads a line longer than its inline buffer into a libc-malloc'd buffer that
+    # the GC takes over as a `Memory`
+    line = repeat("JuliaLang is a GitHub organization.", 100)
+    mktemp() do path, io
+        write(io, line, "\n")
+        close(io)
+        @test readline(path) == line
+    end
+    # `unsafe_wrap` with `own=true`, also when empty or of zero-size elements
+    let a = unsafe_wrap(Array, Ptr{Float64}(Libc.malloc(16)), 0; own=true),
+        b = unsafe_wrap(Array, Ptr{Nothing}(Libc.malloc(16)), 3; own=true),
+        c = unsafe_wrap(Array, Ptr{UInt8}(Libc.malloc(4000)), 4000; own=true)
+        @test isempty(a)
+        @test length(b) == 3
+        fill!(c, UInt8('a'))
+        @test String(c) == "a"^4000
+    end
+    GC.gc()
+    # C libraries use `jl_malloc` etc. as allocator hooks, and may already hold memory from libc
+    let p = Libc.malloc(16)
+        unsafe_store!(Ptr{Int}(p), 42)
+        p = ccall(:jl_realloc, Ptr{Cvoid}, (Ptr{Cvoid}, Csize_t), p, 4096)
+        @test unsafe_load(Ptr{Int}(p)) == 42
+        ccall(:jl_free, Cvoid, (Ptr{Cvoid},), p)
+        p = ccall(:jl_malloc, Ptr{Cvoid}, (Csize_t,), 16)
+        @test p != C_NULL
+        Libc.free(p)
+    end
+end

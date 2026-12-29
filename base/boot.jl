@@ -244,7 +244,7 @@ export
     Expr, QuoteNode, LineNumberNode, GlobalRef,
     # object model functions
     fieldtype, getfield, setfield!, swapfield!, modifyfield!, replacefield!, setfieldonce!,
-    nfields, throw, tuple, ===, isdefined,
+    nfields, throw, tuple, ===, isdefined, bitsizeof,
     # access to globals
     getglobal, setglobal!, swapglobal!, modifyglobal!, replaceglobal!, setglobalonce!, isdefinedglobal,
     # ifelse, sizeof    # not exported, to avoid conflicting with Base
@@ -273,7 +273,7 @@ primitive type Float64 <: AbstractFloat 64 end
 
 primitive type BFloat16 <: AbstractFloat 16 end
 
-#primitive type Bool <: Integer 8 end
+#primitive type Bool <: Integer 1 end
 abstract type AbstractChar end
 primitive type Char <: AbstractChar 32 end
 
@@ -300,7 +300,7 @@ ccall(:jl_toplevel_eval_in, Any, (Any, Any),
       (f::typeof(Typeof))(x) = begin
           $(_expr(:meta,:nospecialize,:x))
           if isa(x,Type)
-              has_free_typevars(x) ? Type{x} : TypeEgal{x}
+              TypeEgal{x}
           else
               typeof(x)
           end
@@ -323,6 +323,52 @@ function iterate end
 
 macro nospecialize(x)
     _expr(:escape, _expr(:meta, :nospecialize, x))
+end
+
+# Create and declare the type of a closure, with a type parameter for each
+# captured static parameter (`capt_sp`, their names) and for each field that is
+# neither boxed nor `@nospecialize`d (see jl_eval_closure_type)
+eval_closure_type(mod::Module, name::Symbol, capt_sp::SimpleVector, field_names::SimpleVector,
+                  field_is_box::SimpleVector, field_is_nospec=nothing) =
+    ccall(:jl_eval_closure_type, Any, (Any, Any, Any, Any, Any, Any),
+          mod, name, capt_sp, field_names, field_is_box, field_is_nospec)
+
+function replace_captured_locals(ci::CodeInfo, locals::SimpleVector)
+    ci = ccall(:jl_copy_ast, Any, (Any,), ci)::CodeInfo
+    _replace_captured_locals!(getfield(ci, :code), locals)
+    return ci
+end
+# `stmts` (and the expressions in it) are fresh copies, so they can be updated in place
+function _replace_captured_locals!(stmts::Array{Any,1}, locals::SimpleVector)
+    n = getfield(getfield(stmts, :size), 1)
+    i = 1
+    while Intrinsics.sle_int(i, n)
+        ref = memoryrefnew(getfield(stmts, :ref), i, false)
+        e = _replace_captured_local(memoryrefget(ref, :not_atomic, false), locals)
+        memoryrefset!(ref, e, :not_atomic, false)
+        i = Intrinsics.add_int(i, 1)
+    end
+end
+function _replace_captured_local(@nospecialize(e), locals::SimpleVector)
+    if isa(e, Expr)
+        args = getfield(e, :args)
+        if getfield(e, :head) === :captured_local
+            idx = memoryrefget(memoryrefnew(getfield(args, :ref), 1, false), :not_atomic, false)
+            v = _svec_ref(locals, idx::Int)
+            # as `isa_lowering_ast_node`: values which would otherwise be read as syntax
+            if isa(v, Symbol) || isa(v, QuoteNode) || isa(v, Expr) || isa(v, GlobalRef)
+                return QuoteNode(v)
+            end
+            return v
+        end
+        # could possibly limit to foreigncall
+        _replace_captured_locals!(args, locals)
+    elseif isa(e, QuoteNode)
+        # `jl_copy_ast` does not copy what a QuoteNode holds
+        v = ccall(:jl_copy_ast, Any, (Any,), getfield(e, :value))
+        return QuoteNode(_replace_captured_local(v, locals))
+    end
+    return e
 end
 Expr(@nospecialize args...) = _expr(args...)
 
@@ -605,6 +651,8 @@ end
 struct TrimFailure <: Exception
     TrimFailure() = new()
 end
+# `Libdl.LazyLibraryCallback`, defined here to be visible to the compiler
+abstract type LazyLibraryCallback end
 
 String(s::String) = s  # no constructor yet
 
@@ -688,6 +736,10 @@ end
 struct PartialTask
     fetch_type
     PartialTask(@nospecialize(fetch_type)) = new(fetch_type)
+end
+
+struct PossiblyAmbiguous
+    PossiblyAmbiguous() = new()
 end
 
 eval(Core, quote
@@ -987,7 +1039,7 @@ function write(io::IO, x::String)
     return nb
 end
 
-show(io::IO, @nospecialize x) = ccall(:jl_static_show, Cvoid, (Ptr{Cvoid}, Any), io_pointer(io), x)
+show(io::IO, @nospecialize x) = (ccall(:jl_static_show, UInt, (Ptr{Cvoid}, Any), io_pointer(io), x); nothing)
 print(io::IO, x::AbstractChar) = ccall(:jl_uv_putc, Cvoid, (Ptr{Cvoid}, Char), io_pointer(io), x)
 print(io::IO, x::String) = (write(io, x); nothing)
 print(io::IO, @nospecialize x) = show(io, x)
@@ -1018,23 +1070,18 @@ NamedTuple() = NamedTuple{(),Tuple{}}(())
 eval(Core, :(NamedTuple{names}(args::Tuple) where {names} =
              $(Expr(:splatnew, :(NamedTuple{names,typeof(args)}), :args))))
 
-using .Intrinsics: sle_int, add_int
+using .Intrinsics: sle_int, add_int, eq_int, trunc_int, lshr_int, sub_int, shl_int, bitcast, sext_int, zext_int, and_int, or_int, slt_int, xor_int
 
 eval(Core, :((NT::Type{NamedTuple{names,T}})(args::T) where {names, T <: Tuple} =
              $(Expr(:splatnew, :NT, :args))))
 
 # constructors for built-in types
 
-import .Intrinsics: eq_int, trunc_int, lshr_int, sub_int, shl_int, bitcast, sext_int, zext_int, and_int
-
 function is_top_bit_set(x)
     @inline
-    eq_int(trunc_int(UInt8, lshr_int(x, sub_int(shl_int(sizeof(x), 3), 1))), trunc_int(UInt8, 1))
-end
-
-function is_top_bit_set(x::Union{Int8,UInt8})
-    @inline
-    eq_int(lshr_int(x, 7), trunc_int(typeof(x), 1))
+    # the top bit is set iff x is negative as a signed number; Core has no
+    # `zero`, and `xor_int(x, x)` is a zero of any width
+    slt_int(x, xor_int(x, x))
 end
 
 # n.b. This function exists for CUDA to overload to configure error behavior (see #48097)
@@ -1043,8 +1090,8 @@ throw_inexacterror(func::Symbol, to, val) = throw(InexactError(func, to, val))
 function check_sign_bit(::Type{To}, x) where {To}
     @inline
     # the top bit is the sign bit of x but "sign bit" sounds better in stacktraces
-    # n.b. if x is signed, then sizeof(x) === sizeof(To), otherwise sizeof(x) >= sizeof(To)
-    is_top_bit_set(x) && throw_inexacterror(sizeof(x) === sizeof(To) ? :convert : :trunc, To, x)
+    # n.b. if x is signed, then bitsizeof(x) === bitsizeof(To), otherwise bitsizeof(x) >= bitsizeof(To)
+    is_top_bit_set(x) && throw_inexacterror(bitsizeof(x) === bitsizeof(To) ? :convert : :trunc, To, x)
     x
 end
 
@@ -1074,7 +1121,7 @@ toInt8(x::UInt16)     = checked_trunc_sint(Int8, check_sign_bit(Int8, x))
 toInt8(x::UInt32)     = checked_trunc_sint(Int8, check_sign_bit(Int8, x))
 toInt8(x::UInt64)     = checked_trunc_sint(Int8, check_sign_bit(Int8, x))
 toInt8(x::UInt128)    = checked_trunc_sint(Int8, check_sign_bit(Int8, x))
-toInt8(x::Bool)       = bitcast(Int8, x)
+toInt8(x::Bool)       = zext_int(Int8, x)
 toInt16(x::Int8)      = sext_int(Int16, x)
 toInt16(x::Int16)     = x
 toInt16(x::Int32)     = checked_trunc_sint(Int16, x)
@@ -1129,7 +1176,7 @@ toUInt8(x::UInt16)    = checked_trunc_uint(UInt8, x)
 toUInt8(x::UInt32)    = checked_trunc_uint(UInt8, x)
 toUInt8(x::UInt64)    = checked_trunc_uint(UInt8, x)
 toUInt8(x::UInt128)   = checked_trunc_uint(UInt8, x)
-toUInt8(x::Bool)      = bitcast(UInt8, x)
+toUInt8(x::Bool)      = zext_int(UInt8, x)
 toUInt16(x::Int8)     = sext_int(UInt16, check_sign_bit(UInt16, x))
 toUInt16(x::Int16)    = bitcast(UInt16, check_sign_bit(UInt16, x))
 toUInt16(x::Int32)    = checked_trunc_uint(UInt16, x)
@@ -1227,26 +1274,27 @@ end
 # Bindings for the julia frontend.  The internal jl_parse and jl_lower will call
 # Core._parse and Core._lower respectively (if they are not `nothing`.)
 
-#    Core._parse(text, filename, lineno, offset, options, version)
+#    Core._parse(text, filename, lineno, offset, options, edition)
 #
 # Parse Julia code from the buffer `text`, starting at `offset` and attributing
-# it to `filename`. `text` may be a `String` or `svec(ptr::Ptr{UInt8},
-# len::Int)` for a raw unmanaged buffer. `options` should be one of `:atom`,
-# `:statement` or `:all`, indicating how much the parser will consume.
+# it to `filename`. `options` should be one of `:atom`, `:statement` or `:all`,
+# indicating how much the parser will consume.
 #
-# `_parse` must return an `svec` containing an `Expr` and the new offset as an
-# `Int`.
+# Return (ast, offset) containing an `Expr` (or `Syntax` on newer versions) and
+# the new offset as an `Int`.
 _parse = nothing
 
-#    Core._lower(code, module, filename="none", linenum=0, world=0xfff..., warn=false)
+#    Core._lower(module, code, world, warn, loc)
 #
 # Lower `code` (usually Expr), returning `svec(e::Any xs::Any...)` where `e` is
 # the lowered code, and `xs` is possible additional information from
 # JuliaLowering (TBD).
 _lower = nothing
+_toplevel_eval = nothing
 
 _setparser!(parser) = setglobal!(Core, :_parse, parser)
 _setlowerer!(lowerer) = setglobal!(Core, :_lower, lowerer)
+_set_toplevel_eval!(f) = setglobal!(Core, :_toplevel_eval, f)
 
 # support for deprecated uses of builtin functions
 _apply(x...) = _apply_iterate(Main.Base.iterate, x...)
@@ -1319,11 +1367,28 @@ typename(union::UnionAll) = typename(union.body)
 
 include(Core, "optimized_generics.jl")
 
-# Used only by the magic @VERSION macro
-struct MacroSource
-    lno::Any # ::LineNumberNode, but needs to be a pointer
-    syntax_ver::Any # ::VersionNumber =#
-    MacroSource(@nospecialize(lno), @nospecialize(syntax_ver)) = new(lno, syntax_ver)
+const JULIA_EDITIONS = svec(
+    (1, 13),
+    (1, 14),
+    (1, 15),
+    (65535, 65535)
+)
+const OLDEST_EDITION = (1, 13)
+const FLISP_EDITION = (1, 14)
+const EXPERIMENTAL_EDITION = _svec_ref(JULIA_EDITIONS, _svec_len(JULIA_EDITIONS))
+# const LATEST_EDITION, defined later, is the last entry <= VERSION
+
+function set_edition(mod::Module, ed::Tuple{Int, Int})
+    maj = shl_int(UInt32(getfield(ed, 1)), 16)
+    min = UInt32(getfield(ed, 2))
+    n = or_int(maj, min)
+    ccall(:jl_set_module_edition, Nothing, (Any, UInt32), mod, n)
+end
+function get_edition(mod::Module)
+    n = ccall(:jl_get_module_edition, UInt32, (Any,), mod)
+    maj = Int(lshr_int(n, 16))
+    min = Int(trunc_int(UInt16, n))
+    (maj, min)
 end
 
 ccall(:jl_set_istopmod, Cvoid, (Any, Bool), Core, true)

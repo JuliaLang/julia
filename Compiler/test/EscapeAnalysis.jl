@@ -207,6 +207,20 @@ end
         end
         @test has_all_escape(result.state[Argument(2)])
     end
+    let # :foreignglobal, with an ID
+        result = code_escapes((Any,)) do p
+            cglobal(p) # may throw for a non-pointer
+        end
+        @test has_thrown_escape(result.state[Argument(2)])
+    end
+
+    let # :foreignglobal
+        result = code_escapes() do
+            cglobal(Symbol("jl_n_threads"), Cint)
+        end
+        i = only(findall(x -> Meta.isexpr(x, :foreignglobal), result.ir.stmts.stmt))
+        @test has_no_escape(result.state[SSAValue(i)])
+    end
 end
 
 @testset "builtins" begin
@@ -287,6 +301,21 @@ end
         r = only(findall(isreturn, result.ir.stmts.stmt))
         @test has_return_escape(result.state[Argument(2)], r)
         @test !has_all_escape(result.state[Argument(2)])
+    end
+
+    let # setfield! with an explicit ordering
+        result = code_escapes((SafeRef{Any}, Any)) do s, x
+            setfield!(s, :x, x, :not_atomic)
+            nothing
+        end
+        @test !has_thrown_escape(result.state[Argument(2)])
+        @test !has_thrown_escape(result.state[Argument(3)])
+        result = code_escapes((SafeRef{Any}, Any)) do s, x
+            setfield!(s, :x, x, :release) # throws since `x` is not an atomic field
+            nothing
+        end
+        @test has_thrown_escape(result.state[Argument(2)])
+        @test has_thrown_escape(result.state[Argument(3)])
     end
 end
 
@@ -1726,6 +1755,82 @@ end
     @test allunique(hash.([NoEscape(), ArgEscape(), ReturnEscape(1), ThrownEscape(1),
                            AllEscape(), EscapeInfo(NoEscape(), IndexableFields(2)),
                            EscapeInfo(NoEscape(), Unindexable())]))
+end
+
+@testset "⊑ₑ respects ==" begin
+    ⊑ₑ, ⊥ = EscapeAnalysis.:⊑ₑ, EscapeAnalysis.⊥
+    x = ignore_argescape(⊥)
+    @test x == ⊥ && x !== ⊥
+    @test x ⊑ₑ ⊥
+end
+
+# all elements of an alias set share the same escape information, however the set was merged
+@testset "alias set propagation" begin
+    EA = EscapeAnalysis
+    let estate = EA.EscapeState(0, 4)
+        EA.propagate_changes!(estate, EA.Change[
+            EA.AliasChange(1, 2), EA.AliasChange(3, 4), EA.AliasChange(2, 4)])
+        @test sort!(EA.getaliases(1, estate)) == 1:4
+        @test EA.propagate_changes!(estate, EA.Change[EA.EscapeChange(1, EA.ReturnEscape(1))])
+        @test all(i -> has_return_escape(estate[SSAValue(i)]), 1:4)
+        @test EA.propagate_changes!(estate, EA.Change[EA.EscapeChange(4, EA.⊤)])
+        @test all(i -> estate[SSAValue(i)] === EA.⊤, 1:4)
+        @test !EA.propagate_changes!(estate, EA.Change[EA.EscapeChange(3, EA.ReturnEscape(2))])
+    end
+    let estate = EA.EscapeState(0, 5)
+        EA.propagate_changes!(estate, EA.Change[
+            EA.AliasChange(1, 2), EA.EscapeChange(1, EA.ReturnEscape(1))])
+        EA.propagate_changes!(estate, EA.Change[
+            EA.AliasChange(3, 4), EA.EscapeChange(4, EA.ThrownEscape(2))])
+        # merging alias sets merges their escape information
+        @test EA.propagate_changes!(estate, EA.Change[EA.AliasChange(2, 3)])
+        @test all(1:4) do i
+            x = estate[SSAValue(i)]
+            return has_return_escape(x) && has_thrown_escape(x, 2)
+        end
+        @test EA.propagate_changes!(estate, EA.Change[EA.LivenessChange(1, 5)])
+        @test all(i -> 5 in estate[SSAValue(i)].Liveness, 1:4)
+        @test estate[SSAValue(5)] === EA.⊥ && EA.getaliases(5, estate) === nothing
+        # `setindex!` sets the escape information of the whole alias set
+        estate[SSAValue(2)] = EA.⊤
+        @test all(i -> estate[SSAValue(i)] === EA.⊤, 1:4)
+        @test estate[SSAValue(5)] === EA.⊥
+    end
+end
+
+using .EscapeAnalysis: AInfo, ⊑ₑ, ⊏ₑ, ⋤ₑ, ⊔ₑ
+@testset "EscapeInfo lattice order" begin
+    fields(infos...) = IndexableFields(AInfo[AInfo(Any[x...]) for x in infos])
+    elements = EscapeInfo[
+        EscapeAnalysis.NotAnalyzed(), NoEscape(), ArgEscape(), ReturnEscape(1),
+        ThrownEscape(1), ThrownEscape(2), AllEscape(),
+        EscapeInfo(ReturnEscape(1); Liveness=BitSet(1:2)),
+        EscapeInfo(NoEscape(); Liveness=EscapeAnalysis.TOP_LIVENESS),
+        EscapeInfo(NoEscape(); ThrownEscape=EscapeAnalysis.TOP_THROWN_ESCAPE),
+        EscapeInfo(NoEscape(), true),
+        EscapeInfo(NoEscape(), IndexableFields(0)),
+        EscapeInfo(NoEscape(), fields((), ())),
+        EscapeInfo(NoEscape(), fields((1,), ())),
+        EscapeInfo(NoEscape(), fields((1,), (2,))),
+        EscapeInfo(NoEscape(), fields((1,))),
+        EscapeInfo(NoEscape(), Unindexable()),
+        EscapeInfo(NoEscape(), Unindexable(AInfo(Any[1]))),
+        EscapeInfo(NoEscape(), Unindexable(AInfo(Any[1, 2]))),
+    ]
+    for x in elements, y in elements
+        @test (x == y) == (x ⊑ₑ y && y ⊑ₑ x)
+        @test (x ⊏ₑ y) == (x ⊑ₑ y && !(y ⊑ₑ x))
+        x ⊑ₑ y && @test (x ⋤ₑ y) == (x ⊏ₑ y)
+        j = x ⊔ₑ y
+        @test x ⊑ₑ j && y ⊑ₑ j
+        x ⊑ₑ y && @test j == y
+    end
+
+    # each field's aliases must be a subset of the unindexable aliases, not just the last field's
+    x = EscapeInfo(NoEscape(), IndexableFields([AInfo(Any[1]), AInfo()]))
+    @test !(x ⊑ₑ EscapeInfo(NoEscape(), Unindexable()))
+    @test x ⊑ₑ EscapeInfo(NoEscape(), Unindexable(AInfo(Any[1])))
+    @test EscapeInfo(NoEscape(), IndexableFields(0)) ⊑ₑ EscapeInfo(NoEscape(), Unindexable())
 end
 
 end # module test_EA

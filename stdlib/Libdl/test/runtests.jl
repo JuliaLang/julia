@@ -18,11 +18,7 @@ if !Sys.iswindows() || Sys.windows_version() >= Sys.WINDOWS_VISTA_VER
     end
 end
 @test length(filter(dlls) do dl
-      if Base.DARWIN_FRAMEWORK
-          return occursin(Regex("^$(Base.DARWIN_FRAMEWORK_NAME)(?:_debug)?\$"), basename(dl))
-      else
-          return occursin(Regex("^libjulia-internal(?:.*)\\.$(Libdl.dlext)(?:\\..+)?\$"), basename(dl))
-      end
+      return occursin(Regex("^libjulia-internal(?:.*)\\.$(Libdl.dlext)(?:\\..+)?\$"), basename(dl))
     end) == 1 # look for something libjulia-like (but only one)
 
 # library handle pointer must not be NULL
@@ -40,17 +36,18 @@ end
 
 # Find the library directory by finding the path of libjulia-internal (or libjulia-internal-debug,
 # as the case may be) to get the private library directory
-private_libdir = if Base.DARWIN_FRAMEWORK
-    if Base.isdebugbuild()
-        dirname(abspath(Libdl.dlpath(Base.DARWIN_FRAMEWORK_NAME * "_debug")))
-    else
-        joinpath(dirname(abspath(Libdl.dlpath(Base.DARWIN_FRAMEWORK_NAME))),"Frameworks")
-    end
-elseif Base.isdebugbuild()
+private_libdir = if Base.isdebugbuild()
     dirname(abspath(Libdl.dlpath("libjulia-internal-debug")))
 else
     dirname(abspath(Libdl.dlpath("libjulia-internal")))
 end
+
+# libjulia-internal is a shared library here, so it reports its own path
+let p = ccall(:jl_get_libjulia_internal_path, Cstring, ())
+    @test p != C_NULL
+    Sys.iswindows() && Libc.free(p)
+end
+@test realpath(Base.Libc.Libdl.private_shlibdir()) == realpath(private_libdir)
 
 @test !isempty(Libdl.find_library(["libccalltest"], [private_libdir]))
 @test !isempty(Libdl.find_library("libccalltest", [private_libdir]))
@@ -277,6 +274,12 @@ mktempdir() do dir
 end
 
 ## Tests for LazyLibrary
+# Path piece whose `string()` records that it was resolved, to check that `show` stays lazy
+mutable struct ResolvingPiece
+    resolved::Bool
+end
+Base.string(p::ResolvingPiece) = (p.resolved = true; "dir")
+
 @testset "LazyLibrary" begin
     lclf_path = joinpath(private_libdir, "libccalllazyfoo.$(Libdl.dlext)")
     lclb_path = joinpath(private_libdir, "libccalllazybar.$(Libdl.dlext)")
@@ -350,6 +353,88 @@ end
     libname = LazyLibraryPath(private_libdir, "libccalllazyfoo.$(Libdl.dlext)")
     lazy_name_lazy_lib = LazyLibrary(libname)
     @test dlpath(lazy_name_lazy_lib) == realpath(string(libname))
+
+    # Test that `show` is compact and does not resolve the lazy path
+    @test repr(libccalllazyfoo) == "LazyLibrary($(repr(lclf_path)))"
+    @test repr(libname) == "LazyLibraryPath($(repr(private_libdir)), $(repr("libccalllazyfoo.$(Libdl.dlext)")))"
+    @test repr(lazy_name_lazy_lib) == "LazyLibrary($(repr(libname)))"
+    @test repr(LazyLibrary(BundledLazyLibraryPath("libfoo.$(Libdl.dlext)"))) ==
+        "LazyLibrary($(repr("libfoo.$(Libdl.dlext)")))"
+    let piece = ResolvingPiece(false),
+        lazy_path = LazyLibraryPath(piece, "libfoo.$(Libdl.dlext)")
+        @test repr(lazy_path) == "LazyLibraryPath($(repr(piece)), $(repr("libfoo.$(Libdl.dlext)")))"
+        @test !piece.resolved
+        @test string(lazy_path) == joinpath("dir", "libfoo.$(Libdl.dlext)")
+        @test piece.resolved
+    end
+
+    let missing_lib = LazyLibrary("libdefinitely_missing"; on_load_callback=() -> error("unreachable")),
+        missing_dep = LazyLibrary(lclf_path; dependencies=[missing_lib])
+        @test dlopen(missing_lib; throw_error=false) === nothing
+        @test missing_lib.handle == C_NULL
+        @test dlopen(missing_dep; throw_error=false) === nothing
+        @test missing_dep.handle == C_NULL
+        @test_throws ErrorException dlopen(missing_lib)
+    end
+
+    # Opening a statically linked library opens its dependencies and runs its callback, but
+    # does not load it
+    let dep = LazyLibrary(lclf_path), callback_handles = []
+        global liblinked = LazyLibrary("libdefinitely_missing"; dependencies = [dep],
+                                       on_load_callback = () -> push!(callback_handles, dlopen(liblinked)))
+        liblinked.linkage = :static
+        @test dlopen(liblinked) == dlopen(liblinked) == C_NULL
+        @test callback_handles == [C_NULL]
+        @test dep.handle != C_NULL
+        @test_throws ArgumentError dlsym(liblinked, :foo)
+        @test_throws ArgumentError dlpath(liblinked)
+        @test_throws "returned no handle" @ccall liblinked.foo()::Cvoid
+        dlclose(dep.handle)
+    end
+
+    # Opening a dynamically linked library finds the copy that is already loaded
+    let loaded = dlopen(lclf_path), ncallbacks = Ref(0)
+        lib = LazyLibrary(joinpath("elsewhere", basename(lclf_path)); on_load_callback = () -> ncallbacks[] += 1)
+        lib.linkage = :dynamic
+        missing_lib = LazyLibrary("libdefinitely_missing"; on_load_callback = () -> error("unreachable"))
+        missing_lib.linkage = :dynamic
+        pushfirst!(DL_LOAD_PATH, private_libdir)
+        try
+            @test dlopen(lib) == dlopen(lib) == loaded
+            @test ncallbacks[] == 1
+            @test dlsym(lib, :foo) == dlsym(loaded, :foo)
+            @test dlopen(missing_lib; throw_error = false) === nothing
+            @test_throws ErrorException dlopen(missing_lib)
+        finally
+            popfirst!(DL_LOAD_PATH)
+            dlclose(loaded)
+            lib.handle == C_NULL || dlclose(lib.handle)
+        end
+    end
+
+    # The linkage can be replaced in the image being written, without affecting this process
+    mktempdir() do dir
+        write(joinpath(dir, "LinkedLib.jl"), """
+            module LinkedLib
+            using Libdl
+            const lib = LazyLibrary("libdefinitely_missing")
+            const relinked = LazyLibrary("libdefinitely_missing")
+            set_image_linkage(ll, linkage) =
+                ccall(:jl_set_precompile_field_replace, Cvoid, (Any, Any, Any), ll, :linkage, linkage)
+            set_image_linkage(lib, :static)
+            set_image_linkage(relinked, :static)
+            set_image_linkage(relinked, :lazy)
+            lib.linkage === :lazy || error("the running process was affected")
+            end
+            """)
+        script = """
+            pushfirst!(LOAD_PATH, ARGS[1])
+            pushfirst!(DEPOT_PATH, mktempdir(ARGS[1]))
+            using LinkedLib
+            exit(LinkedLib.lib.linkage === :static && LinkedLib.relinked.linkage === :lazy ? 0 : 1)
+            """
+        @test success(pipeline(`$(Base.julia_cmd()) --startup-file=no -e $script $dir`; stderr))
+    end
 
     # Test parallel loading doesn't return C_NULL (issue #60378)
     script = """

@@ -66,7 +66,7 @@ end
 
 # Convenient wrappers for ParseStream
 
-function Base.peek(ps::ParseState, n=1; skip_newlines=nothing)
+function peek(ps::ParseState, n=1; skip_newlines=nothing)
     skip_nl = isnothing(skip_newlines) ? ps.whitespace_newline : skip_newlines
     peek(ps.stream, n; skip_newlines=skip_nl)
 end
@@ -114,7 +114,7 @@ function steal_token_bytes!(ps::ParseState, args...)
     steal_token_bytes!(ps.stream, args...)
 end
 
-function Base.position(ps::ParseState, args...)
+function position(ps::ParseState, args...)
     position(ps.stream, args...)
 end
 
@@ -470,7 +470,7 @@ end
 # a \n b    ==>  (block a b)
 #
 # flisp: parse-block
-function parse_block(ps::ParseState, down=parse_eq, mark=position(ps))
+function parse_block(ps::ParseState, down::F=parse_eq, mark=position(ps)) where {F}
     parse_block_inner(ps::ParseState, down)
     emit(ps, mark, K"block")
 end
@@ -625,23 +625,28 @@ function parse_assignment_with_initial_ex(ps::ParseState, mark, down::T) where {
         # f() = 1  ==>  (function-= (call f) 1)
         # f() .= 1 ==>  (.= (call f) 1)
         # a .= b   ==>  (.= a b)
+        # a .:= b  ==>  (error a b)
         is_short_form_func = k == K"=" && !isdot && was_eventually_call(ps)
+        bump_trivia(ps)
+        op_mark = position(ps)
         if is_compound_assignment
             # x += y   ==>  (op= x + y)
             # x .+= y  ==>  (.op= x + y)
-            bump_trivia(ps)
             bump_dotted(ps, isdot, t, remap_kind=K"Identifier")
             bump(ps, TRIVIA_FLAG) # bump the =
             k = K"op=" # Set k for the emit below
         else
             bump_dotted(ps, isdot, t, TRIVIA_FLAG)
         end
+        if isdot
+            k = dotted(ps, k, op_mark)
+        end
         bump_trivia(ps)
         # Syntax Edition TODO: We'd like to call `down` here when
         # is_short_form_func is true, to prevent `f() = 1 = 2` from parsing.
         parse_assignment(ps, down)
         emit(ps, mark,
-             is_short_form_func ? K"function" : (isdot ? dotted(k) : k),
+             is_short_form_func ? K"function" : k,
              is_short_form_func ? SHORT_FORM_FUNCTION_FLAG : flags(t))
     end
 end
@@ -767,7 +772,9 @@ function parse_arrow(ps::ParseState)
     end
 end
 
-function dotted(k)
+# Get the dotted version of the operator kind `k`. Must be called directly after
+# bumping the operator, which starts at `op_mark`.
+function dotted(ps::ParseState, k, op_mark)
     if k == K"||"
         return K".||"
     elseif k == K"&&"
@@ -777,7 +784,8 @@ function dotted(k)
     elseif k == K"op="
         return K".op="
     else
-        error("Unexpected dotted operator: $k")
+        emit_diagnostic(ps, op_mark, error = "Operator is invalid for broadcasting")
+        return K"error"
     end
 end
 
@@ -788,9 +796,14 @@ function parse_lazy_cond(ps::ParseState, down, is_op, self)
     (isdot, isassign, t) = peek_dotted_op_token(ps)
     k = kind(t)
     if is_op(t)
+        bump_trivia(ps)
+        op_mark = position(ps)
         bump_dotted(ps, isdot, t, TRIVIA_FLAG)
+        if isdot
+            k = dotted(ps, k, op_mark)
+        end
         self(ps)
-        emit(ps, mark, isdot ? dotted(k) : k, flags(t))
+        emit(ps, mark, k, flags(t))
         if isdot
             min_supported_version(v"1.7", ps, mark, "dotted operators `.||` and `.&&`")
         end
@@ -1511,21 +1524,11 @@ function parse_unary_prefix(ps::ParseState, has_unary_prefix=false)
     end
 end
 
-function maybe_parsed_macro_name(ps, processing_macro_name, last_identifier_orig_kind, mark)
+function maybe_parsed_macro_name(ps, processing_macro_name, mark)
     if processing_macro_name
         emit(ps, mark, K"macro_name")
-        maybe_parsed_special_macro(ps, last_identifier_orig_kind)
     end
     return false
-end
-
-function maybe_parsed_special_macro(ps, last_identifier_orig_kind)
-    is_special = last_identifier_orig_kind == K"VERSION"
-    if is_special && ps.stream.version >= (1, 14)
-        # Encode the current parser version into an invisible token
-        bump_invisible(ps, K"VERSION",
-            set_numeric_flags(ps.stream.version[2] * 10))
-    end
 end
 
 # Parses a chain of suffixes at function call precedence, leftmost binding
@@ -1575,8 +1578,7 @@ function parse_call_chain(ps::ParseState, mark, is_macrocall=false)
             # A.@var"#" a ==> (macrocall (. A (macro_name (var #))) a)
             # @+x y       ==> (macrocall (macro_name +) x y)
             # A.@.x       ==> (macrocall (. A (macro_name .)) x)
-            maybe_parsed_macro_name(
-                ps, processing_macro_name, last_identifier_orig_kind, mark)
+            maybe_parsed_macro_name(ps, processing_macro_name, mark)
             let ps = with_space_sensitive(ps)
                 # Space separated macro arguments
                 # A.@foo a b    ==> (macrocall (. A (macro_name foo)) a b)
@@ -1617,7 +1619,7 @@ function parse_call_chain(ps::ParseState, mark, is_macrocall=false)
             # (a=1)()  ==>  (call (parens (= a 1)))
             # f (a)    ==>  (call f (error-t) a)
             processing_macro_name = maybe_parsed_macro_name(
-                ps, processing_macro_name, last_identifier_orig_kind, mark)
+                ps, processing_macro_name, mark)
             bump_disallowed_space(ps)
             bump(ps, TRIVIA_FLAG)
             opts = parse_call_arglist(ps, K")")
@@ -1638,7 +1640,7 @@ function parse_call_chain(ps::ParseState, mark, is_macrocall=false)
             end
         elseif k == K"["
             processing_macro_name = maybe_parsed_macro_name(
-                ps, processing_macro_name, last_identifier_orig_kind, mark)
+                ps, processing_macro_name, mark)
             m = position(ps)
             # a [i]  ==>  (ref a (error-t) i)
             bump_disallowed_space(ps)
@@ -1706,7 +1708,7 @@ function parse_call_chain(ps::ParseState, mark, is_macrocall=false)
                 if is_macrocall
                     # Recover by pretending we do have the syntax
                     processing_macro_name = maybe_parsed_macro_name(
-                        ps, processing_macro_name, last_identifier_orig_kind, mark)
+                        ps, processing_macro_name, mark)
                     # @M.(x)  ==> (macrocall (dotcall (macro_name M) (error-t) x))
                     bump_invisible(ps, K"error", TRIVIA_FLAG)
                     emit_diagnostic(ps, mark,
@@ -1760,7 +1762,6 @@ function parse_call_chain(ps::ParseState, mark, is_macrocall=false)
                 macro_atname_range = (m, position(ps))
                 is_macrocall = true
                 emit(ps, mark, K".")
-                maybe_parsed_special_macro(ps, last_identifier_orig_kind)
             elseif k == K"'"
                 # f.'  =>  (dotcall-post f (error '))
                 bump(ps, remap_kind=K"Identifier")  # bump '
@@ -1809,7 +1810,7 @@ function parse_call_chain(ps::ParseState, mark, is_macrocall=false)
             emit(ps, mark, K"call", POSTFIX_OP_FLAG)
         elseif k == K"{"
             processing_macro_name = maybe_parsed_macro_name(
-                ps, processing_macro_name, last_identifier_orig_kind, mark)
+                ps, processing_macro_name, mark)
             # Type parameter curlies and macro calls
             m = position(ps)
             # S {a} ==> (curly S (error-t) a)
@@ -2172,17 +2173,13 @@ function parse_resword(ps::ParseState)
         # module A end  ==> (module A (block))
         # baremodule A end ==> (module-bare A (block))
         bump(ps, TRIVIA_FLAG)
-        if is_reserved_word(peek(ps))
+        # The name may be on the next line, so look past newlines here too
+        if is_reserved_word(peek(ps, skip_newlines=true))
             # module do \n end  ==>  (module (error do) (block))
+            # module \n struct \n end  ==>  (module (error struct) (block))
+            bump_trivia(ps, skip_newlines=true)
             bump(ps, error="Invalid module name")
         else
-            if ps.stream.version >= (1, 14)
-                # Encode the parser version that parsed this module - the runtime
-                # will use this to set the same parser version for runtime `include`
-                # etc into this module.
-                bump_invisible(ps, K"VERSION",
-                    set_numeric_flags(ps.stream.version[2] * 10))
-            end
             # module $A end  ==>  (module ($ A) (block))
             parse_unary_prefix(ps)
         end
@@ -2317,7 +2314,11 @@ function parse_function_signature(ps::ParseState, is_function::Bool)
             bump(ps, TRIVIA_FLAG)
             is_empty_tuple = peek(ps, skip_newlines=true) == K")"
             opts = parse_brackets(ps, K")") do had_commas, had_splat, num_semis, num_subexprs
-                _parsed_call = was_eventually_call(ps)
+                # For `(; x=1)` peek_behind skips the parameters TOMBSTONE and
+                # lands before the `(`, e.g. on the call of an enclosing signature
+                _parsed_call = num_semis == 0 &&
+                               peek_behind_pos(ps).node_index > mark.node_index &&
+                               was_eventually_call(ps)
                 _maybe_grouping_parens = !had_commas && !had_splat && num_semis == 0 && num_subexprs == 1
                 # Check if there's a newline between `)` and the next `(` or `.`.
                 # We need to find where `)` is and check what immediately follows it.

@@ -249,6 +249,26 @@ begin
         # A single `store_backedges` invocation should de-duplicate any of the
         # edges it is adding.
         @test N′ - N == 1
+
+        # Long edge lists take a different (hashed) path: the same MethodInstance seen
+        # plainly and via `invoke` (which stores its signature alongside the caller)
+        # should each be added once.
+        invokesig = Tuple{typeof(deduped_callee), Int}
+        long_edges = Core.svec(invokesig, callee_mi, callee_mi, invokesig, callee_mi, fill(callee_mi, 80)...)
+        Core.Compiler.store_backedges(ci, long_edges)
+        N″ = length(callee_mi.backedges)
+        @test N″ - N′ == 3
+
+        # Missing-method edges all have the same target, so only their signatures differ.
+        missing_edges = Any[]
+        for i in 1:40
+            push!(missing_edges, Tuple{typeof(deduped_callee), Val{i}}, Core.methodtable)
+        end
+        @test Core.Compiler.store_backedges(ci, Core.svec(missing_edges...))
+        @test !Core.Compiler.store_backedges(ci, Core.svec(missing_edges..., missing_edges[1:2]...))
+        @test ci.max_world == typemax(UInt)
+        @eval deduped_callee(::Val{40}) = 40
+        @test ci.max_world != typemax(UInt)
     end
 end
 
@@ -510,4 +530,95 @@ let RU = Compiler.ReinferUtils
     b = convert(Core.Binding, GlobalRef(Base, :sin))
     @test b.partitions.min_world <= Base.get_require_world()
     @test !RU.binding_changed_since_require_world(b, Base.get_world_counter())
+end
+
+# A method defined after a loaded code instance was activated, but before its edges are
+# verified, must invalidate it.
+module StaleActivationWorld
+    h(x::Integer) = 1
+    g(x) = h(x)
+end
+let RU = Compiler.ReinferUtils, M = StaleActivationWorld
+    mi_h = Base.specialize_method(only(methods(M.h)), Tuple{typeof(M.h),Int}, Core.svec())
+    mi_g = Base.specialize_method(only(methods(M.g)), Tuple{typeof(M.g),Int}, Core.svec())
+    activation_world = Base.get_world_counter()
+    @eval M h(x::Int) = 2
+    ci = Core.CodeInstance(mi_g, nothing, Any, Any, nothing, nothing, Int32(0), activation_world,
+                           activation_world, UInt32(0), nothing, nothing, Core.svec())
+    @atomic ci.max_world = RU.WORLD_AGE_REVALIDATION_SENTINEL
+    @atomic ci.edges = Core.svec(mi_h)
+    _, _, maxworld = RU.verify_method(ci, Base.get_world_counter(), RU.VerifyMethodWorkspace())
+    @test maxworld < Base.get_world_counter()
+end
+
+# A result with limited accuracy is never cached, and every new caller infers it again.
+# Its CodeInstance must not be registered as a backedge, or each caller adds another one.
+# Here the inner `memo` call is widened against the outer one, which limits the cycle
+# `p` <-> `q` in between (issue #63933).
+module LimitedResultBackedges
+    struct Box{T}
+        x::T
+    end
+    struct Holder
+        b::Box
+    end
+    @noinline call(f) = f()
+    @noinline memo(f) = call(f)
+    inner(b::Box) = memo(() -> b.x)
+    p(x::Int, h::Holder) = x < 0 ? q(x, h) : 0
+    q(x::Int, h::Holder) = x < -1 ? p(x, h) : inner(h.b)
+    caller1(h::Holder) = memo(() -> p(1, h))
+    caller2(h::Holder) = memo(() -> p(2, h))
+end
+let M = LimitedResultBackedges
+    for caller in (M.caller1, M.caller2)
+        Base.return_types(caller, (M.Holder,); interp=InvalidationTester())
+    end
+    for callee in (M.p, M.q)
+        mi = Base.method_instance(callee, (Int, M.Holder))
+        @test !isdefined(mi, :cache)
+        cis = filter(mi.backedges) do edge
+            edge isa Core.CodeInstance && edge.owner === InvalidationTesterToken()
+        end
+        @test !isempty(cis)
+        @test all(ci -> ci.max_world == typemax(UInt), cis)
+    end
+end
+
+# A published member of an inference cycle that consumed an unpublished member, here `u`
+# whose source is limited, must be invalidated when a dependency of that member changes.
+module UnpublishedCycleMemberInvalidation
+    const COND = Ref(true)
+    leaf() = 1
+    p(x) = COND[] ? 0 : a((x,))
+    a(x) = COND[] ? 0 : u(x)
+    u(x) = (y = p(x); Base.donotdelete(y); leaf(); COND[] && return 1; c(x); a(x); 1)
+    c(x) = COND[] ? 2 : (u(x); 2)
+end
+let interp = InvalidationTester()
+    M = UnpublishedCycleMemberInvalidation
+    @test Base.infer_return_type(M.p, (Int,); interp) === Int
+    ci = Base.method_instance(M.c, (Tuple{Int},)).cache
+    @test ci.owner === InvalidationTesterToken()
+    @test ci.max_world == typemax(UInt)
+    world = Base.get_world_counter()
+    @eval M leaf() = 2
+    @test ci.max_world != typemax(UInt)
+    @test ci.max_world <= world
+end
+
+# Packages extend `sizeof(::Type)`, which must not invalidate the compiler.
+module ExtendedSizeof
+    struct Sized end
+end
+let isvalid(mi) = isdefined(mi, :cache) && mi.cache.max_world == typemax(UInt)
+    mis = map([(Compiler.count_const_size, (Any, Bool)),
+               (Compiler.is_valid_type_for_apply_rewrite,
+                (Any, Compiler.OptimizationParams))]) do (f, types)
+        @test precompile(f, types)
+        only(Base.method_instances(f, types, Base.get_world_counter()))
+    end
+    @test all(isvalid, mis)
+    @eval Base.sizeof(::Type{ExtendedSizeof.Sized}) = 1
+    @test all(isvalid, mis)
 end

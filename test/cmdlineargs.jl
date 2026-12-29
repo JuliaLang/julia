@@ -76,7 +76,8 @@ let
 end
 
 if Sys.isunix()
-    @testset "SIGQUIT prints task backtraces" begin
+    # with the event loop on another thread, thread 0 sleeps in the scheduler
+    @testset "SIGQUIT prints task backtraces (io_thread=$io_thread)" for io_thread in (false, true)
         script = """
             mutable struct RLimit
                 cur::Int64
@@ -84,6 +85,7 @@ if Sys.isunix()
             end
             const RLIMIT_CORE = 4 # from /usr/include/sys/resource.h
             ccall(:setrlimit, Cint, (Cint, Ref{RLimit}), RLIMIT_CORE, Ref(RLimit(0, 0)))
+            $(io_thread ? "Base.Experimental.make_io_thread(); sleep(0.1)" : "")
             write(stdout, "r")
             wait()
         """
@@ -97,13 +99,34 @@ if Sys.isunix()
         # The process will not ignore the second SIGQUIT, but the kernel might ignore it.
         # So keep sending SIGQUIT every few seconds until the kernel delivers the second one
         # and `p` exits.
-        t = Timer(0, interval=10) do t; Base.kill(p, Base.SIGQUIT); end
+        # the delay lets the child go idle, so thread 0 parks in the scheduler
+        t = Timer(0.5, interval=10) do t; Base.kill(p, Base.SIGQUIT); end
         wait(p)
         close(t)
         err_s = readchomp(errp)
         @test Base.process_signaled(p) && p.termsignal == Base.SIGQUIT
         @test occursin("==== Thread ", err_s)
         @test occursin("==== Done", err_s)
+    end
+
+    # issue #50743
+    @testset "abort backtrace reaches Julia" begin
+        script = """
+            mutable struct RLimit
+                cur::Int64
+                max::Int64
+            end
+            const RLIMIT_CORE = 4 # from /usr/include/sys/resource.h
+            ccall(:setrlimit, Cint, (Cint, Ref{RLimit}), RLIMIT_CORE, Ref(RLimit(0, 0)))
+            @noinline abort_from_julia() = ccall(:abort, Cvoid, ())
+            abort_from_julia()
+        """
+        exename = `$(Base.julia_cmd()) --startup-file=no --color=no --compile=yes -g1`
+        errp = PipeBuffer()
+        p = run(pipeline(ignorestatus(`$exename -e $script`), stderr=errp))
+        err_s = read(errp, String)
+        @test Base.process_signaled(p) && p.termsignal == 6 # SIGABRT
+        @test occursin("abort_from_julia at none:", err_s)
     end
 end
 
@@ -207,6 +230,15 @@ end
         @test occursin("Available CPU targets:", v[2])
         @test occursin("Host CPU:", v[2])
     end
+
+    # Test an incompatible `cpu_target` names the missing features
+    if Sys.ARCH === :x86_64
+        let v = readchomperrors(`$(Base.julia_cmd(; cpu_target="native,-sse2")) --startup-file=no -e ''`)
+            @test !v[1]
+            @test occursin("Unable to find compatible target in cached code image. It was compiled for", v[3])
+            @test occursin(r"lacks: [^.]*\bsse2\b", v[3])
+        end
+    end
 end
 
 let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`,
@@ -262,45 +294,38 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`,
     end
     real_threads = string(ccall(:jl_cpu_threads, Int32, ()))
     for nc in ("0", "-2", "x", "2x", " ", "")
-        v = readchomperrors(setenv(`$exename -i -E 'Sys.CPU_THREADS'`, "JULIA_CPU_THREADS" => nc, "HOME" => homedir()))
+        v = readchomperrors(addenv(`$exename -i -E 'Sys.CPU_THREADS'`, "JULIA_CPU_THREADS" => nc))
         @test v == (true, real_threads,
             "WARNING: couldn't parse `JULIA_CPU_THREADS` environment variable. Defaulting Sys.CPU_THREADS to $real_threads.")
     end
     for nc in ("1", " 1 ", " +1 ", " 0x1 ")
-        @testset let v = readchomperrors(setenv(`$exename -i -E 'Sys.CPU_THREADS'`, "JULIA_CPU_THREADS" => nc, "HOME" => homedir()))
+        @testset let v = readchomperrors(addenv(`$exename -i -E 'Sys.CPU_THREADS'`, "JULIA_CPU_THREADS" => nc))
             @test v[1]
             @test v[2] == "1"
             @test isempty(v[3])
         end
     end
 
-    @testset let v = readchomperrors(setenv(`$exename -e 0`, "JULIA_LLVM_ARGS" => "-print-options", "HOME" => homedir()))
+    @testset let v = readchomperrors(addenv(`$exename -e 0`, "JULIA_LLVM_ARGS" => "-print-options"))
         @test v[1]
         @test contains(v[2], r"print-options + = 1")
         @test contains(v[2], r"combiner-store-merge-dependence-limit + = 4")
         @test contains(v[2], r"enable-tail-merge + = 2")
         @test isempty(v[3])
     end
-    @testset let v = readchomperrors(setenv(`$exename -e 0`, "JULIA_LLVM_ARGS" => "-print-options -enable-tail-merge=1 -combiner-store-merge-dependence-limit=6", "HOME" => homedir()))
+    @testset let v = readchomperrors(addenv(`$exename -e 0`, "JULIA_LLVM_ARGS" => "-print-options -enable-tail-merge=1 -combiner-store-merge-dependence-limit=6"))
         @test v[1]
         @test contains(v[2], r"print-options + = 1")
         @test contains(v[2], r"combiner-store-merge-dependence-limit + = 6")
         @test contains(v[2], r"enable-tail-merge + = 1")
         @test isempty(v[3])
     end
-    if Base.libllvm_version < v"15" #LLVM over 15 doesn't care for multiple options
-        @testset let v = readchomperrors(setenv(`$exename -e 0`, "JULIA_LLVM_ARGS" => "-print-options -enable-tail-merge=1 -enable-tail-merge=1", "HOME" => homedir()))
-            @test !v[1]
-            @test isempty(v[2])
-            @test v[3] == "julia: for the --enable-tail-merge option: may only occur zero or one times!"
-        end
-    end
     @testset "time-trace" begin
         mktempdir() do dir
             tracefile = joinpath(dir, "test_trace.json")
             # Use forward slashes on Windows to avoid LLVM command line parser issues with backslashes
             tracefile_arg = Sys.iswindows() ? replace(tracefile, "\\" => "/") : tracefile
-            v = readchomperrors(setenv(`$exename -e "1+1"`, "JULIA_LLVM_ARGS" => "-time-trace -time-trace-file=$tracefile_arg", "HOME" => homedir()))
+            v = readchomperrors(addenv(`$exename -e "1+1"`, "JULIA_LLVM_ARGS" => "-time-trace -time-trace-file=$tracefile_arg"))
             @test v[1]
             @test isfile(tracefile)
             content = read(tracefile, String)
@@ -331,7 +356,7 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
         let expanded = abspath(expanduser("~/foo/Project.toml"))
             @test expanded == readchomp(`$exename --project='~/foo' -e 'println(Base.active_project())'`)
             @test expanded == readchomp(`$exename -P '~/foo' -e 'println(Base.active_project())'`)
-            @test expanded == readchomp(setenv(`$exename -e 'println(Base.active_project())'`, "JULIA_PROJECT" => "~/foo", "HOME" => homedir()))
+            @test expanded == readchomp(addenv(`$exename -e 'println(Base.active_project())'`, "JULIA_PROJECT" => "~/foo"))
         end
     end
 
@@ -359,7 +384,9 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
     @test tempdir() == readchomp(addenv(`$exename -e 'println(Base.active_project())'`, "JULIA_PROJECT" => "@temp", "HOME" => homedir()))[1:lastindex(tempdir())]
 
     # --quiet, --banner
-    let p = "print((Base.JLOptions().quiet, Base.JLOptions().banner))"
+    # without the `-q` that `julia_cmd()` passes on from a quiet parent
+    let p = "print((Base.JLOptions().quiet, Base.JLOptions().banner))",
+        exename = `$(filter(!=("-q"), collect(exename)))`
         @test read(`$exename                   -e $p`, String) == "(0, -1)"
         @test read(`$exename -q                -e $p`, String) == "(1, 0)"
         @test read(`$exename --quiet           -e $p`, String) == "(1, 0)"
@@ -435,6 +462,16 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
     # Strictly test for failed error, not a segfault, since we had a false positive with just `success()` before.
     @test errors_not_signals(`$exename -C invalidtarget`)
     @test errors_not_signals(`$exename --cpu-target=invalidtarget`)
+    # Target 2 cannot use another partial target as its base.
+    let v = readchomperrors(`$exename --cpu-target='generic;generic,base(0);generic,base(1)' --output-o=$(tempname())`)
+        @test !v[1]
+        @test contains(v[3], "Invalid base for cpu target 2")
+    end
+    # Even a `clone_all` target must name an earlier base. Target 5 does not exist.
+    let v = readchomperrors(`$exename --cpu-target='generic;generic,clone_all,base(5)' --output-o=$(tempname())`)
+        @test !v[1]
+        @test contains(v[3], "Invalid base for cpu target 1")
+    end
 
     # -t, --threads
     code = "print(Threads.threadpoolsize())"
@@ -445,6 +482,25 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
         read(`$exename --threads=auto -e $code`, String) ==
         read(`$exename -tauto -e $code`, String) ==
         read(`$exename -t auto -e $code`, String)
+    # `auto` agrees with Sys.EFFECTIVE_CPU_THREADS, which honours JULIA_CPU_THREADS
+    let code = "print(Threads.threadpoolsize() == Sys.EFFECTIVE_CPU_THREADS)"
+        for nc in ("1", "2")
+            cmd = addenv(`$exename -t auto -e $code`, "JULIA_CPU_THREADS" => nc)
+            @test read(cmd, String) == "true"
+            cmd = addenv(`$exename -e $code`, "JULIA_CPU_THREADS" => nc,
+                         "JULIA_NUM_THREADS" => "auto")
+            @test read(cmd, String) == "true"
+        end
+        @test read(addenv(`$exename -t auto -e $code2`, "JULIA_CPU_THREADS" => "1"), String) == "2"
+    end
+    # the runtime parses JULIA_CPU_THREADS like Base (checked without starting
+    # an uncapped `auto` pool)
+    let code = "print(ccall(:jl_effective_threads, Int32, ()) == Sys.EFFECTIVE_CPU_THREADS)"
+        for nc in ("1", " +1 ", " 0x1 ", "0b10", "010", "0x0x1", "0b0x1", "0b0b1", "0x", "99999", "0", "-1", "+-1", "1x", "invalid", "")
+            cmd = addenv(`$exename -t1 -e $code`, "JULIA_CPU_THREADS" => nc)
+            @test read(pipeline(cmd; stderr=devnull), String) == "true"
+        end
+    end
     for nt in (nothing, "1")
         withenv("JULIA_NUM_THREADS" => nt) do
             @test read(`$exename --threads=2 -e $code`, String) ==
@@ -480,6 +536,12 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
 
     # --procs
     @test readchomp(`$exename -q -p 2 -e "println(nworkers())"`) == "2"
+    mktemp() do file, io
+        print(io, "loaded = myid()")
+        close(io)
+        code = "print(nprocs(), remotecall_fetch(getglobal, 2, Main, :loaded))"
+        @test readchomp(`$exename -q --compiled-modules=no --depwarn=error -p 1 -L $file -e $code`) == "22"
+    end
     @test errors_not_signals(`$exename -p 0`)
     let p = run(`$exename --procs=1.0`, wait=false)
         wait(p)
@@ -497,6 +559,9 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             read(`$exename --threads=auto -e $code`, String) ==
             read(`$exename -tauto -e $code`, String) ==
             read(`$exename -t auto -e $code`, String)
+        withenv("JULIA_NUM_GC_THREADS" => nothing) do
+            @test read(addenv(`$exename -t auto -e $code`, "JULIA_CPU_THREADS" => "1"), String) == "1"
+        end
         for nt in (nothing, "1")
             withenv("JULIA_NUM_GC_THREADS" => nt) do
                 @test test_read_success(`$exename --gcthreads=2 -e $code`) == "2"
@@ -715,10 +780,81 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             run(`$cov_exename --code-coverage=$outfile --code-coverage=@$foobar $srcfile`)
             @test contains(read(outfile, String), realpath(srcfile))
             rm(outfile)
+            # a path list tracks files under any entry, and entries are resolved separately
+            sep = Sys.iswindows() ? ';' : ':'
+            run(`$cov_exename --code-coverage=$outfile --code-coverage=@$foo$sep$foobar $srcfile`)
+            @test contains(read(outfile, String), realpath(srcfile))
+            rm(outfile)
+            run(`$cov_exename --code-coverage=$outfile --code-coverage=@$foo$sep$(joinpath(parent, "Foob")) $srcfile`)
+            @test !contains(read(outfile, String), realpath(srcfile))
+            rm(outfile)
+            cd(foo) do
+                @test readchomp(`$cov_exename -e 'print(unsafe_string(Base.JLOptions().tracked_path))' --code-coverage=@.$sep../Foobar`) == "$foo$sep$foobar"
+                @test readchomp(`$cov_exename -e 'print(unsafe_string(Base.JLOptions().tracked_path))' --track-allocation=@.$sep../Foobar`) == "$foo$sep$foobar"
+            end
+            @test contains(readchomp(`$cov_exename --code-coverage=@$foo$sep$foobar -e 'print(Base.julia_cmd())'`),
+                           "--code-coverage=@$foo$sep$foobar")
+            # code outside the tracked path keeps its effects, and tracked code inlined into it its counters
+            libfile = joinpath(foo, "lib.jl")
+            write(libfile, """
+                pure(x) = x + 1
+                @inline apply(f) = f()
+                """)
+            write(srcfile, """
+                include($(repr(libfile)))
+                Base.infer_effects(pure, (Int,)) == Base.infer_effects(+, (Int, Int)) || exit(1)
+                g() = apply() do
+                    x = 1
+                    nothing
+                end
+                g()
+                """)
+            run(`$cov_exename --code-coverage=$outfile --code-coverage=@$foobar $srcfile`)
+            got = read(outfile, String)
+            @test !contains(got, realpath(libfile))
+            @test contains(got, "DA:4,1\nDA:5,1\n")
+            rm(outfile)
+            # any entry inside the system image's sources rules out plain caches
+            basefile = abspath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "base", "Base.jl")
+            @test !Base.tracked_path_overlaps_sysimage("$foo$sep$foobar")
+            @test Base.tracked_path_overlaps_sysimage("$foo$sep$basefile")
+        end
+
+        # excluded files record nothing and are optimized as without coverage
+        mktempdir() do parent
+            excluded = realpath(mkdir(joinpath(parent, "excluded")))
+            other = realpath(mkdir(joinpath(parent, "other")))
+            libfile = joinpath(other, "lib.jl")
+            write(libfile, "g(x) = x + 1\n")
+            srcfile = joinpath(excluded, "main.jl")
+            write(srcfile, """
+                include($(repr(libfile)))
+                h(x) = (x, x)
+                g(h(1)[1])
+                print(Base.Compiler.is_effect_free(Base.infer_effects(h, (Int,))))
+                """)
+            outfile = joinpath(parent, "exclude.info")
+            @test readchomp(`$cov_exename_hit --code-coverage=$outfile $srcfile`) == "false"
+            @test contains(read(outfile, String), "SF:$srcfile")
+            rm(outfile)
+            # a list ending in `.info` must not be taken for a tracefile
+            exclude = join([excluded, joinpath(parent, "missing.info")], Sys.iswindows() ? ';' : ':')
+            @test readchomp(`$cov_exename_hit --code-coverage=$outfile --code-coverage=-$exclude $srcfile`) == "true"
+            report = read(outfile, String)
+            @test !contains(report, "SF:$srcfile")
+            @test contains(report, "SF:$libfile")
+            rm(outfile)
+            # allocation tracking still sees the file as instrumented
+            @test readchomp(`$cov_exename_hit --code-coverage=$outfile --code-coverage=-$exclude --track-allocation=@$excluded $srcfile`) == "false"
+            pidfile = joinpath(parent, "exclude-%p.info")
+            @test contains(readchomp(`$cov_exename_hit --code-coverage=$pidfile --code-coverage=-$excluded -e 'print(Base.julia_cmd())'`),
+                           "--code-coverage=-$excluded")
+            @test readchomp(`$cov_exename_hit --code-coverage=-$excluded -e 'print(Base.JLOptions().code_coverage)'`) == "2"
+            @test !success(pipeline(`$cov_exename_hit --code-coverage=- -e 0`, stderr=devnull))
         end
 
         # Source and report filenames must support Unicode on Windows as well.
-        let unicode_dir = mkdir(joinpath(dir, "coverage λ space"))
+        let unicode_dir = realpath(mkdir(joinpath(dir, "coverage λ space")))
             srcfile = joinpath(unicode_dir, "source λ.jl")
             cp(inputfile, srcfile)
             outfile = joinpath(unicode_dir, "coverage λ.info")
@@ -741,9 +877,10 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             hits = Dict(parse(Int, m[1]) => parse(Int, m[2])
                         for m in eachmatch(r"^DA:(\d+),(\d+)$"m, read(outfile, String)))
             rm(outfile)
+            # (the `local y` and `let z` lines themselves don't run any code)
             covered = [
-                8, 9, 10,       # `local` without an assignment (#39307)
-                14, 15, 16,     # `let` without an assignment (#39307)
+                9, 10,          # `local` without an assignment (#39307)
+                15, 16,         # `let` without an assignment (#39307)
                 22, 23,         # lines a macro adds (#41043)
                 28,
                 33, 35,         # implicit returns (#53557)
@@ -758,11 +895,12 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             @test !haskey(hits, 56)
         end
 
-        # coverage for a macro defined in another user file
+        # Macro expansions retain coverage in untracked callers, including after inlining.
         let macrofile = realpath(joinpath(helperdir, "coverage_macros.jl")),
             usefile = realpath(joinpath(helperdir, "coverage_macrouse.jl"))
             counts = Dict()
-            for extra in (``, `--compile=min`), mode in (`--code-coverage=user`, `--code-coverage=all`)
+            for extra in (``, `--inline=no`, `--compile=min`),
+                mode in (`--code-coverage=user`, `--code-coverage=all`, `--code-coverage=@$macrofile`)
                 outfile = joinpath(dir, "macro.info")
                 @test success(`$cov_exename $extra --code-coverage=$outfile $mode $usefile`)
                 record = only(filter(contains("SF:" * macrofile),
@@ -969,7 +1107,7 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             end
             do_test()
             """), """
-            DA:1,1
+            DA:1,2
             DA:2,1
             DA:3,1
             DA:5,1
@@ -998,8 +1136,8 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             cov_bug()
             """), """
             DA:1,2
-            DA:2,1
-            DA:3,1
+            DA:2,2
+            DA:3,2
             DA:4,1
             DA:5,0
             DA:8,0
@@ -1019,7 +1157,7 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             rm(outfile)
             hits = Dict(parse(Int, m[1]) => parse(Int, m[2])
                         for m in eachmatch(r"^DA:(\d+),(\d+)$"m, record))
-            for ln in 5:10
+            for ln in (5:8..., 10) # (not the loop's `end`, which doesn't run any code)
                 @test get(hits, ln, 0) > 0
             end
         end
@@ -1182,9 +1320,12 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             info = read(joinpath(dir, only(infos())), String)
             @test occursin(r"^SF:.*CovDep\.jl$"m, info)
             rm(joinpath(dir, only(infos())))
-            # count mode needs its own native image
+            # count mode needs its own native image, but the dependency outside the
+            # tracked path can use its plain image (unless the sysimage is instrumented)
             @test readchomp(`$pkg_exename --code-coverage=$covfile --code-coverage=@$pkgdir --code-coverage-mode=count -e $probe`) == "2 1 0 2"
             @test njis() == 3
+            instrumented_sysimage = Base.match_cache_coverage(Base.CacheFlags(coverage=0), Base.CacheFlags(coverage=1))
+            @test ndepjis() == (instrumented_sysimage ? 3 : 2)
             rm(joinpath(dir, only(infos())))
             # `all` uses the same variants; the sysimage is used as built either way
             @test readchomp(`$pkg_exename --code-coverage=$covfile --code-coverage=all -e $probe`) == "1 1 0 2"
@@ -1443,6 +1584,45 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
         @test occursin("precompile(Tuple{typeof(Main.foo), Int", _stderr)
     end
 
+    # a blocked write to the trace file doesn't block GC on other threads
+    if Sys.isunix()
+        mktempdir() do dir
+            testfile = joinpath(dir, "test.jl")
+            write(testfile, raw"""
+                warmup() = time_ns()
+                traced() = time_ns()
+                function test(@nospecialize(f), fd::Cint, fill::Bool)
+                    byte = Ref(0x00)
+                    while fill && @ccall(write(fd::Cint, byte::Ptr{UInt8}, 1::Csize_t)::Cssize_t) == 1
+                    end
+                    started = Threads.Atomic{Bool}(false)
+                    task = Threads.@spawn begin
+                        started[] = true
+                        Base.invokelatest(f)
+                    end
+                    while !started[]
+                        Libc.systemsleep(0.001)
+                    end
+                    for _ in 1:20
+                        Libc.systemsleep(0.01)
+                        GC.gc(false)
+                    end
+                    blocked = !istaskdone(task)
+                    while !istaskdone(task) # drain the pipe
+                        @ccall read(fd::Cint, byte::Ptr{UInt8}, 1::Csize_t)::Cssize_t
+                    end
+                    return blocked
+                end
+                const fd = @ccall open(ARGS[1]::Cstring, (Base.JL_O_RDWR | Base.JL_O_NONBLOCK)::Cint)::Cint
+                test(warmup, fd, false) # compile everything else before the pipe is full
+                exit(test(traced, fd, true) ? 0 : 1)
+                """)
+            fifo = joinpath(dir, "fifo")
+            run(`mkfifo $fifo`)
+            @test success(pipeline(`$exename --threads=2,0 --trace-compile=$fifo $testfile $fifo`; stderr))
+        end
+    end
+
     # --trace-eval
     let
         # Test --trace-eval=loc (location only)
@@ -1498,6 +1678,19 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             lines = split(err, '\n')
             y_lines = filter(line -> occursin("y = x * 2", line), lines)
             @test length(y_lines) == 0  # No eval trace for y assignment
+        end
+    end
+
+    # CI debug variables enable `--trace-eval=loc` and `JULIA_TEST_VERBOSE`; values that do
+    # not parse as booleans are ignored instead of stopping startup
+    let cmd = `$exename -e 'print(Base.TRACE_EVAL, " ", get(ENV, "JULIA_TEST_VERBOSE", "unset"))'`
+        unset = ("RUNNER_DEBUG" => nothing, "CI_DEBUG_TRACE" => nothing,
+                 "SYSTEM_DEBUG" => nothing, "JULIA_TEST_VERBOSE" => nothing)
+        @test readchomperrors(addenv(cmd, unset...))[1:2] == (true, "nothing unset")
+        for var in ("RUNNER_DEBUG", "CI_DEBUG_TRACE", "SYSTEM_DEBUG")
+            @test readchomperrors(addenv(cmd, unset..., var => "true"))[1:2] == (true, "loc true")
+            @test readchomperrors(addenv(cmd, unset..., var => "0"))[1:2] == (true, "nothing unset")
+            @test readchomperrors(addenv(cmd, unset..., var => "on"))[1:2] == (true, "nothing unset")
         end
     end
 
@@ -1610,8 +1803,7 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
 
     # issue #12671, starting from a non-directory
     # rm(dir) fails on windows with Permission denied
-    # and was an upstream bug in llvm <= v3.3
-    if !Sys.iswindows() && Base.libllvm_version > v"3.3"
+    if !Sys.iswindows()
         testdir = mktempdir()
         cd(testdir) do
             rm(testdir)
@@ -1664,16 +1856,19 @@ end
         invalid_results = Base.get_bool_env("CI", false) ? ("", "native", "sysimage") : ("", "sysimage",)
         @test !in(v, invalid_results)
     end
+
+    # The clone selected at load time is one of the `;`-separated targets the
+    # system image was built with.
+    let matched = Sys.matched_sysimage_target()
+        @test matched isa String
+        @test !isempty(matched)
+        @test matched in split(Sys.sysimage_target(), ";")
+    end
 end
 
 # Find the path of libjulia (or libjulia-debug, as the case may be)
 # to use as a dummy shlib to open
-libjulia = if Base.DARWIN_FRAMEWORK
-    abspath(Libdl.dlpath(Base.DARWIN_FRAMEWORK_NAME *
-        (Base.isdebugbuild() ? "_debug" : "")))
-else
-    abspath(Libdl.dlpath(Base.isdebugbuild() ? "libjulia-debug" : "libjulia"))
-end
+libjulia = abspath(Libdl.dlpath(Base.isdebugbuild() ? "libjulia-debug" : "libjulia"))
 
 
 # test error handling code paths of running --sysimage
@@ -1900,12 +2095,14 @@ end
 # test --bug-report=rr
 if Sys.islinux() && Sys.ARCH in (:i686, :x86_64) # rr is only available on these platforms
     mktempdir() do temp_trace_dir
-        cmd = setenv(`$(Base.julia_cmd()) --bug-report=rr-local -e 'exit()'`,
+        cmd = addenv(`$(Base.julia_cmd()) --bug-report=rr-local -e 'exit()'`,
                      "JULIA_RR_RECORD_ARGS" => "-n --nested=ignore",
                      "_RR_TRACE_DIR" => temp_trace_dir)
         success, out, err = readchomperrors(cmd)
-        # rr cannot read perf counters if running in containers, allow it to fail in this case
-        allowed_failure = occursin("Unable to open performance counter", err)
+        # rr cannot read perf counters if running in containers or if the host's
+        # perf_event_paranoid setting is too restrictive, allow it to fail in these cases
+        allowed_failure = occursin("Unable to open performance counter", err) ||
+                            occursin("perf_event_paranoid", err)
         @testset let cmd=cmd, stdout=out, stderr=err
             @test success || allowed_failure
         end
@@ -2004,6 +2201,147 @@ end
     end
 end
 
+# A build script chooses the function that writes the requested output, and writes its image
+# itself, linking some foreign symbols natively
+@testset "write the image from a script" begin
+    mktempdir() do dir
+        o_file = joinpath(dir, "img.o.a")
+        asm_file = joinpath(dir, "img.s")
+        result = joinpath(dir, "result.txt")
+        script = """
+            module ImageScript
+            global hname::Symbol = :image_script_h
+            const lazylib = Base.Libc.Libdl.LazyLibrary("libimagescript_lazy")
+            function answer()
+                ccall(:image_script_collect, Cvoid, (Cint,), 0)
+                ccall(:image_script_name, Ptr{UInt8}, (Any,), :answer)
+                return ccall((:image_script_f, "libimagescript"), Cint, ()) +
+                       ccall((hname, "libimagescript_rt"), Cint, ()) +
+                       ccall((:image_script_g, "libimagescript_rt"), Cint, ()) +
+                       ccall((:image_script_r, "libimagescript_rt"), Cint, ()) +
+                       ccall((:image_script_l, lazylib), Cint, ()) +
+                       unsafe_load(Ptr{Cint}(cglobal((:image_script_v, "libimagescript"))))
+            end
+            end
+            Base.Experimental.entrypoint(ImageScript.answer, ())
+            const asm_file, result = ARGS
+            const Compiler = Base.Compiler
+            const finalized = Ref(false)
+            const holder = Ref{Any}(nothing)
+            function build()
+            o_file = unsafe_string(Base.JLOptions().outputo)
+            Compiler.wait_for_other_tasks()
+            GC.gc()
+            GC.enable_finalizers(false)
+            Compiler.wait_for_other_tasks()
+            # finalizers do not run until they are enabled again (the object escapes, so that its
+            # finalizer is not called where its lifetime ends)
+            holder[] = finalizer(_ -> (finalized[] = true), Ref(0))
+            holder[] = nothing
+            GC.gc()
+            finalized_before = finalized[]
+            code = Compiler.collect_and_infer_code(UInt[Base.get_world_counter()]; trim = true,
+                                                   compile_all = false)
+            Compiler.TrimVerifier.verify_typeinf_trim(devnull, code.codeinfos, true)
+            LinkPolicy = Compiler.LinkPolicy
+            link_policy = Pair{Compiler.ForeignCallID,LinkPolicy}[]
+            libraries = String[]
+            for (id, (; symbol, library)) in Compiler.foreign_calls(code)
+                library = library isa Core.Const ? library.val : library
+                if library isa String
+                    push!(libraries, library)
+                    if library == "libimagescript"
+                        push!(link_policy, id => LinkPolicy(:dynamic))
+                    elseif library == "libimagescript_rt" && symbol === nothing
+                        push!(link_policy, id => LinkPolicy(:dynamic, :image_script_h2))
+                    elseif symbol === :image_script_r
+                        push!(link_policy, id => LinkPolicy(:dynamic, :image_script_r2))
+                    end
+                elseif symbol === :image_script_l
+                    push!(link_policy, id => LinkPolicy(:static))
+                elseif library === Compiler.JuliaRuntimeLibrary(:default)
+                    # Keep the exact linker name even for a runtime alias and a codegen intrinsic.
+                    if symbol === :image_script_collect
+                        push!(link_policy, id => LinkPolicy(:static, :jl_gc_collect))
+                    elseif symbol === :image_script_name
+                        push!(link_policy, id => LinkPolicy(:static, :jl_symbol_name))
+                    end
+                end
+            end
+            names = join(sort(unique(libraries)), ",")
+            native = Compiler.create_native(code; use_method_roots = false, link_policy)
+            # native code that reuses method roots, as for an image that keeps its IR
+            unstripped = Compiler.create_native(Compiler.ImageCode())
+            stripped = try Compiler.serialize_heap(Compiler.ImageCode(), unstripped; strip_ir = true); "serialized" catch e; sprint(showerror, e) end
+            # the hooks run before the image is written, and are not stored in it
+            hook_ran = Ref(false)
+            atexit(() -> (hook_ran[] = true))
+            Base.__finish_build()
+            hooks = hook_ran[] && isempty(Base.atexit_hooks) ? "hooks ran" : "hooks did not run"
+            late = try atexit(() -> nothing); "registered" catch e; sprint(showerror, e) end
+            # serializing changes neither the code nor the native code, so it can be repeated
+            unwritten = Compiler.serialize_heap(code, native; trim = true, strip_ir = true)
+            heap = Compiler.serialize_heap(code, native; trim = true, strip_ir = true,
+                                           strip_metadata = true)
+            # a heap is written with the native code it was serialized with
+            mismatched = try Compiler.write_image!(heap, unstripped; o = o_file); "written" catch e; sprint(showerror, e) end
+            Compiler.write_image!(heap, native; o = o_file, asm = asm_file)
+            # which frees both
+            again = try Compiler.write_image!(heap, native; o = o_file); "written again" catch e; sprint(showerror, e) end
+            reused = try Compiler.serialize_heap(code, native; trim = true, strip_ir = true); "serialized" catch e; sprint(showerror, e) end
+            GC.enable_finalizers(true)
+            GC.gc()
+            finalizers = "finalized before writing: \$finalized_before, after: \$(finalized[])"
+            write(result, again, "\n", stripped, "\n", names, "\n",
+                  hooks, "\n", late, "\n", finalizers, "\n", mismatched, "\n", reused)
+            end
+            # called in place of the compiler's own function once the program returns
+            var"#__write_compiler_output__#" = build
+            """
+        @test success(`$(Base.julia_cmd()) --startup-file=no -t1,0
+                       --strip-ir --strip-metadata --output-o $o_file
+                       -e $script $asm_file $result`)
+        lines = readlines(result)
+        @test lines[1] == "the heap was written already"
+        @test endswith(lines[2], "needs its native code generated with `use_method_roots = false`")
+        # (the image also calls libraries of Base)
+        @test ["libimagescript", "libimagescript_rt"] ⊆ split(lines[3], ",")
+        @test lines[4] == "hooks ran"
+        @test endswith(lines[5], "cannot register new atexit hook; already exiting.")
+        @test lines[6] == "finalized before writing: false, after: true"
+        @test lines[7] == "the heap must be written with the native code it was serialized with"
+        @test lines[8] == "the native code was written already"
+        @test filesize(o_file) > 0
+        # the symbols linked natively are referenced directly, the other one is looked up by name
+        asm = read(asm_file, String)
+        @test occursin(r"\b_?jl_gc_collect\b", asm)
+        @test occursin(r"\b_?jl_symbol_name\b", asm)
+        for name in ("image_script_f", "image_script_v", "image_script_h2", "image_script_l")
+            @test occursin(name, asm) && !occursin(Regex("\"$name(\\\\000)?\""), asm)
+        end
+        @test occursin(r"\"image_script_g(\\000)?\"", asm)
+        # ... but only once its `LazyLibrary` is opened
+        @test occursin("jl_lazy_load_and_lookup", asm)
+        @test occursin("image_script_r2", asm) && !occursin(r"image_script_r(?!2)", asm)
+    end
+end
+
+# The image is written once the program returns, so exiting before that is an error
+@testset "exit before the image is written" begin
+    mktempdir() do dir
+        o_file = joinpath(dir, "img.o.a")
+        script = "module ImageScript end; atexit(code -> println(\"hook ran with \$code\")); exit()"
+        out = IOBuffer()
+        p = run(pipeline(ignorestatus(`$(Base.julia_cmd()) --startup-file=no --output-o $o_file
+                                       -e $script`); stdout=out, stderr=out))
+        output = String(take!(out))
+        @test p.exitcode == 1
+        @test occursin("exited before writing the image requested by --output", output)
+        @test occursin("hook ran with 1", output)
+        @test !isfile(o_file)
+    end
+end
+
 # Build and use a system image, exercising both split (--output-o together with
 # --output-ji, heap goes into the .ji) and non-split (--output-o only, heap goes
 # into the .so) layouts, with --compress-sysimage on and off in each.
@@ -2012,7 +2350,7 @@ These tests are disabled because they significantly increase CI time.
 @testset "system image: split=$split compress=$compress" for split in (true, false), compress in (true, false)
     mktempdir() do dir
         o_file  = joinpath(dir, "sys.o.a")
-        ji_file = joinpath(dir, "sys.ji")
+        ji_file = joinpath(dir, "sys.so.ji")
         so_file = joinpath(dir, "sys.so")
         cmd = `$(Base.julia_cmd()) --strip-metadata -t1,0
                --compress-sysimage=$(compress ? "yes" : "no")
@@ -2036,13 +2374,48 @@ These tests are disabled because they significantly increase CI time.
 end
 =#
 
+# The .ji of a split image has the full name of the library with ".ji" appended.
+let so_file = unsafe_string(Base.JLOptions().image_file), ji_file = so_file * ".ji"
+    if isfile(ji_file)
+        @testset "split system image .ji lookup" begin
+            mktempdir() do dir
+                dir = realpath(dir)
+                so = joinpath(dir, "sys.v1." * Libdl.dlext)
+                cp(so_file, so)
+                cmd = `$(Base.julia_cmd()) -J $so --startup-file=no -e 'print(1+1)'`
+                # the name with the extension replaced is not used
+                cp(ji_file, joinpath(dir, "sys.ji"))
+                success, out, err = readchomperrors(cmd)
+                @test !success
+                @test occursin("heap image (.ji) of the system image is missing", err)
+                @test occursin(so * ".ji", err)
+                cp(ji_file, so * ".ji")
+                @test readchomp(cmd) == "2"
+                if !Sys.iswindows()
+                    # a symlink uses the .ji of the library it points to
+                    link = joinpath(mkdir(joinpath(dir, "link")), "sys." * Libdl.dlext)
+                    symlink(so, link)
+                    @test readchomp(`$(Base.julia_cmd()) -J $link --startup-file=no -e 'print(1+1)'`) == "2"
+                end
+                # a .ji that was not built with the library is not loaded
+                bytes = read(ji_file)
+                bytes[fieldoffset(Base.JIHeader, Base.fieldindex(Base.JIHeader, :checksum)) + 1] ⊻= 0x01
+                write(so * ".ji", bytes)
+                success, out, err = readchomperrors(cmd)
+                @test !success
+                @test occursin("was not compiled for use with it", err)
+            end
+        end
+    end
+end
+
 # Precompile and load a package, exercising the split pkgimage layout
 # (--pkgimages=yes: native code goes into the ocachefile, the heap stays in the
 # .ji) and the plain serialized .ji (--pkgimages=no), with --compress-sysimage
 # (which precompile workers inherit through julia_cmd) on and off in each.
 # Compression requires the split layout, so with --pkgimages=no the worker must
-# warn and emit an uncompressed heap.
-@testset "pkgimage: native=$native compress=$compress" for native in (true, false), compress in (true, false)
+# warn and emit an uncompressed heap. A package with no code gets no ocachefile.
+@testset "pkgimage: native=$native code=$code compress=$compress" for (native, code) in ((true, true), (true, false), (false, false)), compress in (true, false)
     mktempdir() do dir
         pkgdir = joinpath(dir, "CompressMe")
         mkpath(joinpath(pkgdir, "src"))
@@ -2056,6 +2429,7 @@ end
             """
             module CompressMe
             f() = 42
+            $(code ? "precompile(f, ())" : "")
             end
             """)
         cmd = addenv(`$(Base.julia_cmd()) --pkgimages=$(native ? "yes" : "no")
@@ -2070,22 +2444,20 @@ end
 
         compiled = joinpath(dir, "depot", "compiled", "v$(VERSION.major).$(VERSION.minor)", "CompressMe")
         ji_file = only(filter(endswith(".ji"), readdir(compiled; join=true)))
-        @test isfile(Base.ocachefile_from_cachefile(ji_file)) == native
+        @test isfile(Base.ocachefile_from_cachefile(ji_file)) == (native && code)
 
         # The heap payload in the .ji must be zstd-compressed exactly when a
-        # compressed split pkgimage was requested.
+        # compressed split pkgimage with code was requested.
         open(ji_file) do io
-            flags = Ref{UInt32}()
-            checksum = Ref{UInt32}()
-            dataendpos = Ref{Int64}()
-            datastartpos = Ref{Int64}()
-            err = ccall(:jl_read_verify_header, Cint, (Ptr{Cvoid}, Ptr{UInt32}, Ptr{UInt32}, Ptr{Int64}, Ptr{Int64}), io.ios, flags, checksum, dataendpos, datastartpos)
-            @test err == 0
-            @test flags[] & Base.JI_FLAG_PKGIMAGE != 0
-            @test (flags[] & Base.JI_FLAG_SPLIT != 0) == native
-            seek(io, datastartpos[])
+            h = Base.read_cache_header(io)
+            @test h !== nothing
+            @test (h.flags & Base.JI_FLAG_SPLIT != 0) == (native && code)
+            # the CPU target is recorded with --pkgimages=yes, even without code
+            clone_targets = Base._parse_cache_header(io, ji_file)[6]
+            @test isempty(clone_targets) == !native
+            seek(io, h.payload_start)
             zstd_magic = UInt8[0x28, 0xb5, 0x2f, 0xfd]
-            @test (read(io, 4) == zstd_magic) == (native && compress)
+            @test (read(io, 4) == zstd_magic) == (native && code && compress)
         end
 
         # Load again in a fresh process from the existing cache, without
@@ -2113,4 +2485,4 @@ let n = 6000
 end
 
 # https://github.com/JuliaLang/julia/issues/59103
-@test test_read_success(setenv(`$(Base.julia_cmd()) -g2 -e 'println("done")'`, "ENABLE_GDBLISTENER" => "1")) == "done"
+@test test_read_success(addenv(`$(Base.julia_cmd()) -g2 -e 'println("done")'`, "ENABLE_GDBLISTENER" => "1")) == "done"

@@ -76,6 +76,30 @@ Equivalent to the native `char` c-type.
 """
 Cchar
 
+"""
+    unsafe_string(p::Ptr{UInt8}, [length::Integer])
+    unsafe_string(p::Cstring)
+
+Copy a string from the address of a C-style (NUL-terminated) string encoded as UTF-8.
+(The pointer can be safely freed afterwards.) If `length` is specified
+(the length of the data in bytes), the string does not have to be NUL-terminated.
+
+This function is labeled "unsafe" because it will crash if `p` is not
+a valid memory address to data of the requested length.
+"""
+function unsafe_string(p::Union{Ptr{UInt8},Ptr{Int8}}, len::Integer)
+    p == C_NULL && throw(ArgumentError("cannot convert NULL to string"))
+    ccall(:jl_pchar_to_string, Ref{String}, (Ptr{UInt8}, Int), p, len)
+end
+function unsafe_string(p::Union{Ptr{UInt8},Ptr{Int8}})
+    p == C_NULL && throw(ArgumentError("cannot convert NULL to string"))
+    ccall(:jl_cstr_to_string, Ref{String}, (Ptr{UInt8},), p)
+end
+
+containsnul(p::Ptr, len) =
+    C_NULL != ccall(:memchr, Ptr{Cchar}, (Ptr{Cchar}, Cint, Csize_t), p, 0, len)
+containsnul(s::String) = containsnul(unsafe_convert(Ptr{Cchar}, s), sizeof(s))
+
 # The ccall here is equivalent to Sys.iswindows(), but that's not defined yet
 if ccall(:jl_get_UNAME, Any, ()) === :NT
     const Clong = Int32
@@ -134,7 +158,7 @@ sigatomic_end() = ccall(:jl_sigatomic_end, Cvoid, ())
 """
     disable_sigint(f::Function)
 
-Disable Ctrl-C handler during execution of a function on the current task,
+Disable Ctrl-C handler during execution of a function,
 for calling external code that may call julia code that is not interrupt safe.
 Intended to be called using `do` block syntax as follows:
 
@@ -143,17 +167,17 @@ Intended to be called using `do` block syntax as follows:
         ...
     end
 
+Within `f`, the scoped cancellation token ([`Base.CANCEL_TOKEN`](@ref)) is
+`nothing`, so neither Ctrl-C nor any other cancellation of the enclosing
+computation unwinds `f`: it is observed at the first cancellation point after
+`f` returns. Tasks started within `f` inherit this.
+
 External functions that do not call julia code or julia runtime
 automatically disable sigint during their execution.
 """
-function disable_sigint(f::Function)
-    depwarn("`disable_sigint` no longer defers Ctrl-C: SIGINT is delivered as a " *
-            "cancellation of the current ^C scope and observed at cancellation " *
-            "points regardless of the sigatomic region this establishes. Shield " *
-            "a region from cancellation by scoping " *
-            "`Base.CANCEL_TOKEN => nothing` over it instead.", :disable_sigint)
+function disable_sigint(f::F) where {F<:Function}
     sigatomic_begin()
-    res = f()
+    res = ScopedValues.with(f, CANCEL_TOKEN => nothing, _sigint_shielded_token => CANCEL_TOKEN[])
     # Exception unwind sigatomic automatically
     sigatomic_end()
     res
@@ -167,7 +191,9 @@ Temporarily reverses the effect of [`disable_sigint`](@ref).
 """
 function reenable_sigint(f::Function)
     sigatomic_end()
-    res = f()
+    # a bare sigatomic region shields no token
+    shielded = ScopedValues.get(_sigint_shielded_token)
+    res = shielded === nothing ? f() : ScopedValues.with(f, CANCEL_TOKEN => something(shielded))
     # Exception unwind sigatomic automatically
     sigatomic_begin()
     res
@@ -240,6 +266,9 @@ Make the annotated function be callable from C using its name. This can, for exa
 be used to expose functionality as a C API when creating a custom Julia sysimage.
 
 If the first argument is a string, it is used as the external name of the function.
+
+The external name must be unique: generating an image in which two methods are
+exported with the same name is an error.
 """
 macro ccallable(def)
     expand_ccallable(nothing, nothing, def)
@@ -371,21 +400,13 @@ end
 
 function ccall_macro_lower(convention, func, rettype, types, args, gc_safe, cancel, nreq)
     have_cancel = cancel !== nothing
-    # `Base.@assume_effects :reset_safe @ccall ...` arrives as the
-    # CCALL_EFFECT_RESET_SAFE bit above the standard effects overrides in
-    # the `@ccall_effects` word (see `@assume_effects` in expr.jl): split it
-    # back out into its dedicated calling-convention slot here.
-    reset_safe = false
     if convention isa Tuple
-        cc_sym, effects = convention
-        reset_safe = (effects & CCALL_EFFECT_RESET_SAFE) != 0x0000
-        base_cconv = (cc_sym, effects & ~CCALL_EFFECT_RESET_SAFE, gc_safe)
+        base_cconv = (convention..., gc_safe)
     else
         base_cconv = (convention, UInt16(0), gc_safe)
     end
     if !have_cancel
-        cconv = reset_safe ? Expr(:cconv, (base_cconv..., false, true), nreq) :
-                             Expr(:cconv, base_cconv, nreq)
+        cconv = Expr(:cconv, base_cconv, nreq)
         return Expr(:call, :ccall, esc(func), cconv, esc(rettype),
                      Expr(:tuple, map!(esc, types, types)...), map!(esc, args, args)...)
     end
@@ -394,7 +415,7 @@ function ccall_macro_lower(convention, func, rettype, types, args, gc_safe, canc
     # ordinary ABI without the extra arguments.
     fex, sex = cancel
     nreq > 0 && (nreq += 2)
-    cconv = Expr(:cconv, reset_safe ? (base_cconv..., true, true) : (base_cconv..., true), nreq)
+    cconv = Expr(:cconv, (base_cconv..., true), nreq)
     return Expr(:call, :ccall, esc(func), cconv, esc(rettype),
                 Expr(:tuple, :(Ptr{Cvoid}), :(Ptr{Cvoid}), map!(esc, types, types)...),
                 esc(fex), esc(sex), map!(esc, args, args)...)
@@ -464,40 +485,9 @@ the `ccall` may block outside of julia.
 
 # Extended help
 
-## Cancellation
-
-### Semantics of reset_safe annotation
-
-When annotated `@assume_effects :reset_safe`, e.g.:
-
-    Base.@assume_effects :reset_safe @ccall libgmp.__gmpz_mul(x::mpz_t, a::mpz_t, b::mpz_t)::Cvoid
-
-The compiler has license to extend an earlier reset region through the entire
-execution of the called C function. In particular, as a result, the function
-may be abandoned at any point (and reset to the appropriate cancellation
-point).
-
-This imposes strict requirements on the foreign code. In particular, it is
-generally unsafe to call into most C standard library functions (the Julia
-runtime will handle properly protecting the symbol lookup itself), modify
-memory other than allocated since the most recent cancellation point (or
-which the cancellation will explicitly clean up). Additionally, any memory
-access to memory that may be read after a reset must be annotated
-`volatile`. This list of conditions is meant to be illustrative, not
-exhaustive and may be extended with additional warnings in the future.
-
-Co-operating foreign code may use the Julia C API to temporarily protect
-regions from reset, although this API is not yet stable and requires source
-modifications.
-
-!!! compat "Julia 1.14"
-    The `:reset_safe` effect requires Julia 1.14 or higher.
-
 ## Cancellation handlers
 
-Because the `:reset_safe` effect imposes such strict requirements, another
-option is provided to allow for cancellation of cooperating foreign code.
-In particular, a long-running foreign call can be made cancellable with the
+A long-running foreign call can be made cancellable with the
 `cancel_handler = (handler, state)` option:
 
     @ccall cancel_handler=(CANCEL_FPTR, ref) lib.solve(ref::Ptr{Cvoid})::Cvoid
@@ -516,20 +506,12 @@ cancellation entry point.
 Both `CANCEL_FPTR` and `ref` are handled as ordinary ccall arguments (both
 of C type `Ptr{Cvoid}`), including for purposes of rooting. Note that since
 `CANCEL_FPTR` runs as a signal handler, it must be async-signal-safe in the
-ordinary sense, although unlike `:reset_safe`, no requirements are imposed
-on the called function itself.
+ordinary sense; no requirements are imposed on the called function itself.
 
-A function may be annotated with both `:reset_safe` and `cancel_handler`,
-in which case the cancel_handler takes precedence. However, in such a
-situation, the compiler will attempt to preserve the reset region into the
-ccall and it may be read by the cancel_handler (which can then perform some
-library specific cleanup before performing the reset as usual). However,
-this is not required nor assumed. A cancel handler could instead cause the
-function to return early with an error code. Note however, that there is no
-automatic cancellation point implied by the `cancel_handler` attribute. It
-is the responsibility of the user to set an appropriate cancellation point
-either before or after (possibly conditional on an appropriate error return
-code) the ccall.
+The foreign call is never abandoned by the runtime, and no cancellation
+point is implied by the `cancel_handler` option. It is the responsibility
+of the user to place an appropriate cancellation point either before or
+after (possibly conditional on an appropriate error return code) the ccall.
 
 !!! compat "Julia 1.14"
     The `cancel_handler` option requires Julia 1.14 or higher.

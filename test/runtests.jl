@@ -1,15 +1,30 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
+include("testenv.jl")
+
+# Stdlib pkgimages for `--check-bounds=yes` are not bundled by default. Build any missing
+# ones for this process and the workers up front, before loading any stdlib, instead of
+# having every process that loads one wait for it to be built.
+let project = mktempdir(),
+    script = "Base.Precompilation.precompilepkgs(; strict=true)",
+    load_path = "JULIA_LOAD_PATH" => join(["@", "@stdlib"], Sys.iswindows() ? ';' : ':')
+    stdlibs = [name => Base.parsed_toml(joinpath(Sys.STDLIB, name, "Project.toml"))["uuid"]
+               for name in readdir(Sys.STDLIB) if isfile(joinpath(Sys.STDLIB, name, "Project.toml"))]
+    write(joinpath(project, "Project.toml"), "[deps]\n",
+          (string(name, " = \"", uuid, "\"\n") for (name, uuid) in stdlibs)...)
+    run(addenv(`$(Base.julia_cmd()) --startup-file=no --project=$project -e $script`, load_path))
+    run(addenv(`$test_exename $test_exeflags --project=$project -e $script`, load_path))
+end
+
 using Test
 using Distributed
-using Dates
+using Dates: Dates
 using Printf: @sprintf
 using StyledStrings: @styled_str
 using Base: Experimental
 using Base.ScopedValues
 
 include("choosetests.jl")
-include("testenv.jl")
 include("buildkitetestjson.jl")
 
 const longrunning_delay = parse(Int, get(ENV, "JULIA_TEST_LONGRUNNING_DELAY", "45")) * 60 # minutes
@@ -57,7 +72,10 @@ else
     global running_under_rr() = false
 end
 
-const rmwait_timeout = running_under_rr() ? 300 : 30
+# Distributed gives a removed worker 15 s to exit before it signals it, and SIGKILLs it
+# after 36 s. Wait longer, so that a worker that is slow to exit gets killed instead of
+# failing the whole test run.
+const rmwait_timeout = running_under_rr() ? 300 : 60
 
 ENV["JULIA_TEST_BUILDROOT"] = buildroot
 if use_revise
@@ -83,13 +101,6 @@ if isempty(tests)
     exit()
 end
 
-const max_worker_rss = if haskey(ENV, "JULIA_TEST_MAXRSS_MB")
-    parse(Int, ENV["JULIA_TEST_MAXRSS_MB"]) * 2^20
-else
-    typemax(Csize_t)
-end
-limited_worker_rss = max_worker_rss != typemax(Csize_t)
-
 # Check all test files exist
 isfiles = isfile.(test_path.(tests) .* ".jl")
 if !all(isfiles)
@@ -106,29 +117,51 @@ function move_to_node1(t)
     nothing
 end
 
-# Base.compilecache only works from node 1, so precompile test is handled specially
-move_to_node1("ccall")
-move_to_node1("precompile")
+# These add worker processes, which only node 1 can do
+move_to_node1("precompile_distributed")
 move_to_node1("SharedArrays")
-move_to_node1("threads")
 move_to_node1("Distributed")
-move_to_node1("gc")
-# Ensure things like consuming all kernel pipe memory doesn't interfere with other tests
-move_to_node1("stress")
+if Sys.WORD_SIZE == 32
+    # On 32-bit workers that have used a lot of memory, `@threadcall` fails to allocate
+    # signal stacks (`ccall`) and allocations fail (`gc`)
+    move_to_node1("ccall")
+    move_to_node1("gc")
+end
 
-# In a constrained memory environment, run the "distributed" test after all other tests
-# since it starts a lot of workers and can easily exceed the maximum memory
-limited_worker_rss && move_to_node1("Distributed")
+# These leave state behind on their worker (`Pkg`: purged temporary files that other
+# stdlibs cached the paths of, `precompile`: packages loaded and methods added to Base,
+# `threads`: exited adopted threads, `SparseArrays`/`SuiteSparse`: methods added to Base
+# functions like `hvcat`), which breaks later tests on the same worker, so the worker is
+# replaced once they finish. Without workers they run after all other tests instead, in
+# this order (see below)
+const recycle_worker_tests = ["Pkg", "precompile", "threads", "SparseArrays", "SuiteSparse"]
 
-# Move LinearAlgebra and Pkg tests to the front, because they take a while, so we might
-# as well get them all started early. JuliaLowering_stdlibs both takes a while and
-# uses a lot of memory at the beginning so try to run it early to keep total memory
-# use flatter.
-for prependme in ["LinearAlgebra", "Pkg", "JuliaLowering_stdlibs"]
-    prependme_test_ids = findall(x->occursin(prependme, x), tests)
-    prependme_tests = tests[prependme_test_ids]
-    deleteat!(tests, prependme_test_ids)
-    prepend!(tests, prependme_tests)
+# Start the longest tests first, so that they don't end up running alone at the end while
+# the other workers sit idle. Roughly in decreasing order of their duration on CI (Linux,
+# macOS and Windows, October 2026); tests that are not listed keep their order and run
+# after these. A package name also covers its test groups.
+const longest_tests = [
+    "Pkg", "LinearAlgebra", "SparseArrays", "threads", "cmdlineargs", "subarray",
+    "compileall", "Compiler/AbstractInterpreter", "precompile", "jit",
+    "loading", "arrayops", "JuliaLowering", "bitarray", "sorting",
+    "Random", "abstractarray", "iterators", "core", "ranges", "LibGit2/libgit2",
+    "FileWatching", "atomics", "math", "rounding", "apint", "JuliaSyntax",
+    "Compiler/inference", "reducedim", "numbers", "misc", "broadcast", "REPL", "Profile",
+    "rational", "cancellation", "gc", "InteractiveUtils", "sets", "ccall",
+]
+# `gc` takes several times longer when julia doesn't use the stock GC
+Base.USING_STOCK_GC || pushfirst!(longest_tests, "gc")
+function expected_rank(test)
+    rank = findfirst(name -> test == name || startswith(test, name * "/"), longest_tests)
+    return something(rank, length(longest_tests) + 1)
+end
+sort!(tests; by=expected_rank) # stable, so unlisted tests keep their order
+
+# `ambiguous` must be the first test on its worker, as methods defined by other tests can
+# make Base methods ambiguous
+if "ambiguous" in tests
+    splice!(tests, findfirst(isequal("ambiguous"), tests))
+    pushfirst!(tests, "ambiguous")
 end
 
 import LinearAlgebra
@@ -143,15 +176,39 @@ cd(@__DIR__) do
     #   * https://github.com/JuliaLang/julia/issues/6722
     #   * https://github.com/JuliaLang/julia/pull/29384
     #   * https://github.com/JuliaLang/julia/pull/40348
-    n = 1
-    JULIA_TEST_USE_MULTIPLE_WORKERS = Base.get_bool_env("JULIA_TEST_USE_MULTIPLE_WORKERS", false)
     # If the `JULIA_TEST_USE_MULTIPLE_WORKERS` environment variable is set to `true`, we use
-    # multiple worker processes regardless of the value of `net_on`.
-    # Otherwise, we use multiple worker processes if and only if `net_on` is true.
-    if net_on || JULIA_TEST_USE_MULTIPLE_WORKERS
+    # worker processes regardless of the value of `net_on`. If it is set to `false`, we do
+    # not use them and run all tests in this process, e.g. to run a test under a debugger.
+    # Otherwise, we use worker processes if and only if `net_on` is true.
+    use_workers = Base.get_bool_env("JULIA_TEST_USE_MULTIPLE_WORKERS", net_on; throw=true)
+    # Workers whose RSS exceeds this are replaced. Without workers nothing can replace
+    # this process, so there is no limit unless one is requested.
+    # The limit is a `UInt64` so that it does not overflow on 32-bit builds.
+    MiB = UInt64(2)^20
+    max_worker_rss = if haskey(ENV, "JULIA_TEST_MAXRSS_MB")
+        parse(UInt64, ENV["JULIA_TEST_MAXRSS_MB"]) * MiB
+    elseif !use_workers
+        typemax(UInt64)
+    else
+        MiB * if Sys.WORD_SIZE == 64
+            3800
+        else # 32-bit builds
+            1536
+        end
+    end
+    # Number of workers that run tests. A serial run still uses one worker, so that this
+    # process only coordinates and the worker can be replaced (see `max_worker_rss` and
+    # `recycle_worker_tests`). If workers are not allowed, or if all tests only run on
+    # node 1, no workers are added and the tests run in this process.
+    n = 0
+    if use_workers
         n = min(Sys.EFFECTIVE_CPU_THREADS, length(tests))
-        n > 1 && addprocs_with_testenv(n)
+        n > 0 && addprocs_with_testenv(n)
         LinearAlgebra.BLAS.set_num_threads(1)
+    else
+        # Without workers, nothing can replace the process that the tests in
+        # `recycle_worker_tests` leave state behind in, so run them after all other tests
+        foreach(move_to_node1, recycle_worker_tests)
     end
     prefix_id_width[] = ndigits(n + 1) # worker ids start at 2, so `n + 1` is the widest
     skipped = 0
@@ -163,8 +220,21 @@ cd(@__DIR__) do
         Distributed.remotecall_eval(Main, workers(), revise_init_expr)
     end
 
+    function disk_sizes(path...)
+        try
+            d = diskstat(path...)
+            return Base.format_bytes(d.total), Base.format_bytes(d.available)
+        catch err
+            err isa Base.IOError || rethrow()
+            return "(unavailable)", "(unavailable)"
+        end
+    end
+    disk_total, disk_available = disk_sizes()
+    tmp_total, tmp_available = disk_sizes(tempdir())
     println("""
         Running parallel tests with:
+          gethostname() = $(Libc.gethostname())
+          BUILDKITE_AGENT_NAME = $(get(ENV, "BUILDKITE_AGENT_NAME", "(not set)"))
           getpid() = $(getpid())
           nworkers() = $(nworkers())
           nthreads(:interactive) = $(Threads.threadpoolsize(:interactive))
@@ -172,6 +242,10 @@ cd(@__DIR__) do
           Sys.CPU_THREADS = $(Sys.CPU_THREADS)
           Sys.total_memory() = $(Base.format_bytes(Sys.total_memory()))
           Sys.free_memory() = $(Base.format_bytes(Sys.free_memory()))
+          diskstat().total = $disk_total
+          diskstat().available = $disk_available
+          diskstat(tempdir()).total = $tmp_total
+          diskstat(tempdir()).available = $tmp_available
           Sys.uptime() = $(Sys.uptime()) ($(round(Sys.uptime() / (60 * 60), digits=1)) hours)
         """)
 
@@ -225,7 +299,7 @@ cd(@__DIR__) do
         lock(print_lock)
         try
             printstyled(master_stdout, name, at, " |", " "^elapsed_align, color=:white)
-            printstyled(master_stdout, "started at $(now())",
+            printstyled(master_stdout, "started at $(Dates.now())",
                     (pid > 0 ? " on pid $pid" : ""),
                     "\n", color=:light_black)
         finally
@@ -239,7 +313,7 @@ cd(@__DIR__) do
         try
             printstyled(master_stdout, name, color=:red)
             printstyled(master_stdout, lpad("($wrkr)", name_align - textwidth(name) + 1, " "), " |",
-                " "^elapsed_align, " failed at $(now())\n", color=:red)
+                " "^elapsed_align, " failed at $(Dates.now())\n", color=:red)
             if isa(e, Test.TestSetException)
                 for t in e.errors_and_fails
                     show(master_stdout, t)
@@ -263,7 +337,7 @@ cd(@__DIR__) do
     try
         # Monitor stdin and kill this task on ^C
         # but don't do this on Windows, because it may deadlock in the kernel
-        running_tests = Dict{String, DateTime}()
+        running_tests = Dict{String, Dates.DateTime}()
 
         # Track timeout timers for each test
         test_timers = Dict{String, Timer}()
@@ -376,7 +450,7 @@ cd(@__DIR__) do
                             println("Currently running: ")
                             tests = sort(collect(running_tests), by=x->x[2])
                             foreach(tests) do (test, date)
-                                println(test, " (running for ", round(now()-date, Minute), ")")
+                                println(test, " (running for ", round(Dates.now()-date, Dates.Minute), ")")
                             end
                         end
                     end
@@ -395,7 +469,7 @@ cd(@__DIR__) do
                     push!(all_tasks, current_task())
                     while length(tests) > 0
                         test = popfirst!(tests)
-                        running_tests[test] = now()
+                        running_tests[test] = Dates.now()
                         wrkr = p
                         running_on[test] = wrkr
                         @lock worker_prefixes_lock (worker_prefixes[wrkr] = output_prefix(test, wrkr))
@@ -404,7 +478,7 @@ cd(@__DIR__) do
                         test_timers[test] = Timer(longrunning_delay, interval=longrunning_interval) do timer
                             if haskey(running_tests, test)  # Check test is still running
                                 start_time = running_tests[test]
-                                elapsed = now() - start_time
+                                elapsed = Dates.now() - start_time
                                 elapsed_minutes = elapsed.value ÷ (1000 * 60)
 
                                 elapsed_str = if elapsed_minutes >= 60
@@ -415,8 +489,8 @@ cd(@__DIR__) do
                                 end
 
                                 @lock print_lock begin
-                                    print(master_stdout, test)
-                                    print(master_stdout, lpad("($(wrkr))", name_align - textwidth(test) + 1, " "), " | ")
+                                    printstyled(master_stdout, test, color=:white)
+                                    printstyled(master_stdout, lpad("($(wrkr))", name_align - textwidth(test) + 1, " "), " | ", color=:white)
                                     # Calculate total width of data columns: "Time (s) | GC (s) | GC % | Alloc (MB) | RSS (MB)"
                                     # This is: elapsed_align + 3 + gc_align + 3 + percent_align + 3 + alloc_align + 3 + rss_align
                                     data_width = elapsed_align + gc_align + percent_align + alloc_align + rss_align + 12  # 12 = 4 * " | "
@@ -447,11 +521,11 @@ cd(@__DIR__) do
                             if exit_on_error
                                 skipped = length(tests)
                                 empty!(tests)
-                            elseif n > 1
+                            elseif n > 0
                                 # the worker encountered some failure, recycle it
                                 # so future tests get a fresh environment
                                 rmprocs_with_testenv(wrkr, waitfor=rmwait_timeout)
-                                p = addprocs_with_testenv(1)[1]
+                                p = addprocs_with_testenv(1; pool_size=n)[1]
                                 remotecall_fetch(include, p, "testdefs.jl")
                                 if use_revise
                                     Distributed.remotecall_eval(Main, p, revise_init_expr)
@@ -459,17 +533,18 @@ cd(@__DIR__) do
                             end
                         else
                             print_testworker_stats(test, wrkr, resp)
-                            if resp[end] > max_worker_rss
-                                # the worker has reached the max-rss limit, recycle it
-                                # so future tests start with a smaller working set
-                                if n > 1
+                            if resp[end] > max_worker_rss || test in recycle_worker_tests
+                                # the worker has reached the max-rss limit or holds state
+                                # left behind by the test, recycle it so future tests start
+                                # with a smaller working set and a fresh environment
+                                if n > 0
                                     rmprocs_with_testenv(wrkr, waitfor=rmwait_timeout)
-                                    p = addprocs_with_testenv(1)[1]
+                                    p = addprocs_with_testenv(1; pool_size=n)[1]
                                     remotecall_fetch(include, p, "testdefs.jl")
                                     if use_revise
                                         Distributed.remotecall_eval(Main, p, revise_init_expr)
                                     end
-                                else # single process testing
+                                elseif resp[end] > max_worker_rss # testing without workers
                                     error("Halting tests. Memory limit reached : $resp > $max_worker_rss")
                                 end
                             end
@@ -483,7 +558,7 @@ cd(@__DIR__) do
             end
         end
 
-        n > 1 && length(node1_tests) > 1 && print("\nExecuting tests that run on node 1 only:\n")
+        n > 0 && length(node1_tests) > 1 && print("\nExecuting tests that run on node 1 only:\n")
         for t in node1_tests
             # As above, try to run each test
             # which must run on node 1. If

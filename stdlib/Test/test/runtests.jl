@@ -5,7 +5,7 @@ using Test: guardseed, _should_escape_call, _escape_call, _to_pair_iterator
 using Serialization
 using Distributed: RemoteException
 
-import Logging: Debug, Info, Warn, with_logger
+import Logging: Debug, Info, Warn, AboveMaxLevel, with_logger, @logmsg
 
 @test isempty(Test.detect_closure_boxes(Test))
 
@@ -30,6 +30,12 @@ import Logging: Debug, Info, Warn, with_logger
     ..(x, y) = x == y
     @test 'a' .. 'a'
     @test !('a' .. 'b')
+    @test 1 .< 2 .< 3
+    @test 1 < 2 .== 2
+    @test !(1 .< 2 .< 2)
+    # Test a function whose name starts with a `.`
+    var".f"(x) = x
+    @test var".f"(true)
 end
 
 
@@ -103,6 +109,26 @@ end
     @test isapprox(1, 3, atol=0; atol=2) atol=1
     @test isapprox(1, 2, atol=0; atol)
     @test isapprox(1, 3, atol=0; atol) atol=1
+end
+@testset "malformed test macro calls" begin
+    # arguments after the test expression must be keyword arguments
+    @test_throws "invalid test macro call: @test 1 == 1 foo" macroexpand(@__MODULE__, :(@test 1 == 1 foo))
+    @test_throws "invalid test macro call: @test 1 == 1 broken(true)" macroexpand(@__MODULE__, :(@test 1 == 1 broken(true)))
+    for (msg, ex) in (
+            "cannot set broken keyword multiple times" => :(@test 1 == 1 broken=true broken=true),
+            "cannot set both skip and broken keywords" => :(@test 1 == 1 broken=true skip=true),
+            "invalid test macro call: @test_broken 1 == 1 2" => :(@test_broken 1 == 1 2),
+            "@test_throws requires at least 2 arguments" => :(@test_throws ErrorException),
+            "@test_throws expects 2 or 3 positional arguments" => :(@test_throws ErrorException 1 2 3),
+            "invalid @test_throws call: cannot set both skip and broken keywords" =>
+                :(@test_throws ErrorException f() broken=true skip=true),
+            "invalid @test_warn call: expected keyword argument, got foo" => :(@test_warn "x" f() foo),
+            "Expected function call, begin/end block or for loop as argument to @testset" => :(@testset 1),
+            "Malformed `let` expression is given" => :(@testset let x; end),
+            "@testset with a `let` argument cannot be customized" => :(@testset "a" let x = 1; end),
+            "Unexpected argument 1 to @testset" => :(@testset 1 begin end))
+        @test_throws msg macroexpand(@__MODULE__, ex)
+    end
 end
 @testset "@test should only evaluate the arguments once" begin
     g = Int[]
@@ -1118,7 +1144,7 @@ uninferable_small_union(i) = (1, nothing)[i]
 let T = Core.TypeVar(:T)
     f_free_typevar_result() = Rational{T}
     err = @test_throws ErrorException @inferred(f_free_typevar_result())
-    @test occursin("return type Type{Rational{T}} does not match inferred return type", err.value.msg)
+    @test occursin("return type Core.TypeEgal{Rational{T}} does not match inferred return type", err.value.msg)
 end
 
 # Ensure @inferred only evaluates the arguments once
@@ -1254,56 +1280,57 @@ end
     @test count(contains("Error During Test"), split(msg, '\n')) == 1 # 1 error
     test_properties_macro_source = runtests * ":6"
     test_properties2_macro_source = utils * ":2"
+    # Frames at `file:line` or `file:line:column`
+    atline(file, line) = contains(Regex("\\Q$(file):$(line)\\E(?!\\d)"))
 
     fail = failures[1]; lines = split(fail.stacktrace, '\n')
     @test length(lines)/2 ≤ 6
     @test fail.testset == "Tests" && fail.source == test_properties_macro_source && fail.ex == "isodd(value)"
-    @test count(contains(runtests * ":10"), lines) == 2 # @testset + test
+    @test count(atline(runtests, 9), lines) == 1 # @testset
+    @test count(atline(runtests, 10), lines) == 1 # test
 
     fail = failures[2]; lines = split(fail.stacktrace, '\n')
     @test length(lines)/2 ≤ 6
     @test fail.testset == "Tests" && fail.source == test_properties_macro_source && fail.ex == "isodd(value)"
-    @test count(contains(runtests * ":10"), lines) == 1 # @testset
-    @test count(contains(runtests * ":11"), lines) == 1 # test
+    @test count(atline(runtests, 9), lines) == 1 # @testset
+    @test count(atline(runtests, 11), lines) == 1 # test
 
     fail = failures[3]; lines = split(fail.stacktrace, '\n')
     @test length(lines)/2 ≤ 6
     @test fail.testset == "Tests" && fail.source == test_properties2_macro_source && fail.ex == "isodd(value)"
-    @test count(contains(runtests * ":10"), lines) == 1 # @testset
-    @test count(contains(runtests * ":12"), lines) == 1 # test
+    @test count(atline(runtests, 9), lines) == 1 # @testset
+    @test count(atline(runtests, 12), lines) == 1 # test
 
     fail = failures[4]; lines = split(fail.stacktrace, '\n')
     @test length(lines)/2 ≤ 5
     @test fail.testset == "Other tests" && fail.source == included * ":2" && fail.ex == "1 + 1 == 3"
-    @test count(contains(included * ":2"), lines) == 2 # @testset + test
-    @test count(contains(runtests * ":10"), lines) == 0 # @testset (stop at the innermost testset)
+    @test count(atline(included, 1), lines) == 1 # @testset
+    @test count(contains(runtests), lines) == 0 # @testset (stop at the innermost testset)
 
     fail = failures[5]; lines = split(fail.stacktrace, '\n')
     @test length(lines)/2 ≤ 6
     @test fail.testset == "Other tests" && fail.source == test_properties2_macro_source && fail.ex == "isodd(value)"
-    @test count(contains(included * ":2"), lines) == 1 # @testset
-    @test count(contains(included * ":3"), lines) == 1 # test
-    @test count(contains(runtests * ":10"), lines) == 0 # @testset (stop at the innermost testset)
+    @test count(atline(included, 1), lines) == 1 # @testset
+    @test count(atline(included, 3), lines) == 1 # test
+    @test count(contains(runtests), lines) == 0 # @testset (stop at the innermost testset)
 
     fail = failures[6]; lines = split(fail.stacktrace, '\n')
     @test length(lines)/2 ≤ 8
     @test fail.testset == "Tests" && fail.source == test_properties2_macro_source && fail.ex == "isodd(value)"
-    @test count(contains(runtests * ":10"), lines) == 1 # @testset
-    @test count(contains(runtests * ":14"), lines) == 1 # include
-    @test count(contains(included * ":5"), lines) == 1 # test
+    @test count(atline(runtests, 9), lines) == 1 # @testset
+    @test count(atline(runtests, 14), lines) == 1 # include
+    @test count(atline(included, 5), lines) == 1 # test
 
     fail = failures[7]; lines = split(fail.stacktrace, '\n')
     @test length(lines)/2 ≤ 9
     @test fail.testset == "Tests" && fail.source == "none:0" && fail.ex == "false"
-    @test count(contains(runtests * ":10"), lines) == 1 # @testset
-    @test count(contains(runtests * ":14"), lines) == 1 # include
-    @test count(contains(included * ":8"), lines) == 1 # test
+    @test count(atline(runtests, 14), lines) == 1 # include
+    @test count(atline(included, 8), lines) == 1 # test
 
     fail = failures[8]; lines = split(fail.stacktrace, '\n')
     @test length(lines)/2 ≤ 5
     @test fail.testset == "Testset without source" && fail.source == included * ":10" && fail.ex == "false"
-    @test count(contains(included * ":10"), lines) == 2 # @testset + test
-    @test count(contains(runtests * ":10"), lines) == 0 # @testset (stop at the innermost testset)
+    @test count(contains(runtests), lines) == 0 # @testset (stop at the innermost testset)
 end
 
 let io = IOBuffer()
@@ -1453,6 +1480,12 @@ erronce() = @error "an error" maxlog=1
 
     # Respect `maxlog` (#41625). We check we only find one logging message.
     @test_logs (:error, "an error") (erronce(); erronce())
+    # Non-positive `maxlog` (#65914)
+    for m in (0, -1, typemin(Int))
+        @test_logs for i in 1:3
+            @info "suppressed" maxlog=m
+        end
+    end
 
     # Test `respect_maxlog=false`:
     test_logger = Test.TestLogger(; respect_maxlog=false)
@@ -1463,18 +1496,68 @@ erronce() = @error "an error" maxlog=1
     @test length(test_logger.logs) == 2
 
     # Test failures
+    ran = Ref(false)
     fails = @testset NoThrowTestSet "check that @test_logs detects bad input" begin
         @test_logs (Warn,) foo(1)
         @test_logs (Warn,) match_mode=:any @info "foo"
         @test_logs (Debug,) @debug "foo"
         @test_logs (Warn,) error()
+        @test_logs (:nosuchlevel,) @info "foo"
+        @test_logs (Info,) match_mode=:exact (ran[] = true; @info "foo")
     end
-    @test length(fails) == 4
+    @test length(fails) == 6
     @test fails[1] isa Test.LogTestFailure
     @test fails[2] isa Test.LogTestFailure
     @test fails[3] isa Test.LogTestFailure
     @test fails[4] isa Test.Error
     @test startswith(fails[4].value, "ErrorException")
+    @test occursin("Unknown log level nosuchlevel", fails[5].value)
+    # an invalid `match_mode` is rejected before the expression is evaluated
+    @test fails[6] isa Test.Error
+    @test startswith(fails[6].value, "ArgumentError")
+    @test !ran[]
+
+    # Other fields of the pattern, matched by value, by regex or not at all
+    @test_logs (:abovemaxlevel,) @logmsg AboveMaxLevel "foo"
+    @test_logs (:info, "foo", @__MODULE__, r"^gr", r"^my") @info "foo" _group=:group _id=:my_id
+    @test_logs (:info, "foo", Test.Ignored(), :group) @info "foo" _group=:group
+    record = Test.LogRecord(Info, "foo", @__MODULE__, :group, :id, "file", 1; key=2)
+    @test record.kwargs[:key] == 2
+    @test occursin((:info, r"^fo", @__MODULE__, r"^gr", r"^i", r"^fi", 1), record)
+    @test !occursin((:info, r"^fo", @__MODULE__, r"^nope"), record)
+end
+
+# How a failed `@test_logs` is reported, in a separate process so this suite does not fail
+@testset "@test_logs failure reporting" begin
+    run_src(src) = read(pipeline(ignorestatus(`$(Base.julia_cmd()) --startup-file=no --color=no -e $src`), stderr=devnull), String)
+    function check_report(msg)
+        @test occursin(r"Log Test Failed at none:\d+\n", msg)
+        @test occursin("@info \"actual\"\n", msg)
+        @test occursin("Log Pattern: (:warn, \"expected\")\n", msg)
+        @test occursin("Captured Logs: \n    LogRecord(Info, \"actual\", Main,", msg)
+    end
+
+    # A test set counts the failure and carries on.
+    msg = run_src("""
+    using Test
+    @testset "Foo" begin
+        @test_logs (:warn, "expected") @info "actual"
+        println("kept going")
+    end
+    """)
+    check_report(msg)
+    @test occursin("Foo: Log Test Failed", msg)
+    @test occursin("kept going", msg)
+    @test occursin(r"Test Summary: \| Fail  Total +Time\nFoo +\| +1 +1 ", msg)
+
+    # Without a test set the failure is thrown straight away.
+    msg = run_src("""
+    using Test
+    @test_logs (:warn, "expected") @info "actual"
+    println("kept going")
+    """)
+    check_report(msg)
+    @test !occursin("kept going", msg)
 end
 
 @testset "@test_logs broken/skip keywords" begin
@@ -1527,12 +1610,26 @@ let code = quote
             42
         end
         @deprecate oldfunc newfunc
+        struct HasOldField end
+        Base.getproperty(::HasOldField, ::Symbol) = (Base.depwarn("`old` is deprecated", :old); 42)
 
         @testset "@test_deprecated" begin
             @test_deprecated oldfunc()
             @test Base.JLOptions().depwarn == 1
 
             @test (@test_deprecated oldfunc()) == 42
+
+            # A block is the expression to run, not the pattern (issue #62197)
+            @test (@test_deprecated begin
+                oldfunc()
+            end) == 42
+            @test (@test_deprecated r"deprecated" begin
+                oldfunc()
+            end) == 42
+            # so are a property access and a bare name (issue #62595)
+            @test (@test_deprecated HasOldField().old) == 42
+            @test (@test_deprecated r"`old`" HasOldField().old) == 42
+            @test macroexpand(@__MODULE__, :(@test_deprecated OldName)) isa Expr
 
             fails = @testset NoThrowTestSet "check that @test_deprecated detects bad input" begin
                 @test_deprecated newfunc()
@@ -1566,6 +1663,15 @@ let code = quote
             @test length(results) == 1
             @test results[1] isa Test.Broken
             @test results[1].test_type === :skipped
+
+            # keywords combine with a block expression
+            results = @testset NoThrowTestSet begin
+                @test_deprecated begin
+                    newfunc()
+                end broken=true
+            end
+            @test length(results) == 1
+            @test results[1] isa Test.Broken
         end
     end
     incl = "include($(repr(joinpath(@__DIR__, "nothrow_testset.jl"))))"
@@ -1917,6 +2023,18 @@ end
             result = read(pipeline(ignorestatus(cmd), stderr=devnull), String)
             @test occursin(expected, result)
         end
+    end
+    @testset "failfast with @test_logs" begin
+        src = """
+        using Test
+        @testset "Foo" failfast=true begin
+            @test_logs (:warn,) @info "wrong level"
+            println("kept going")
+        end
+        """
+        result = read(pipeline(ignorestatus(`$(Base.julia_cmd()) --startup-file=no --color=no -e $src`), stderr=devnull), String)
+        @test occursin("Log Test Failed", result)
+        @test !occursin("kept going", result)
     end
     @testset "failfast for-loop" begin
         expected = r"""
@@ -2553,6 +2671,24 @@ end
         # Should not contain verbose messages
         @test !occursin("Starting testset:", output)
         @test !occursin("Finished testset:", output)
+    end
+end
+
+@testset "non-boolean JULIA_TEST_* environment variables" begin
+    script = """
+        using Test
+        @testset "a" begin
+            @test true
+        end
+        """
+    for var in ("JULIA_TEST_VERBOSE", "JULIA_TEST_FAILFAST", "JULIA_TEST_RECORD_PASSES")
+        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --color=no -e $script`, var => "on")
+        buf = IOBuffer()
+        proc = run(pipeline(ignorestatus(cmd), stdout=buf, stderr=buf))
+        @test !success(proc)
+        output = String(take!(buf))
+        @test occursin("Value for environment variable `$var` could not be parsed as Boolean: \"on\"", output)
+        @test !occursin("non-boolean (Nothing)", output)
     end
 end
 

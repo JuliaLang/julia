@@ -1,243 +1,144 @@
-Julia v1.14 Release Notes
+Julia v1.15 Release Notes
 =========================
 
 New language features
 ---------------------
 
-* It is now possible to control which version of the Julia syntax will be used to parse a package by setting the
-  `compat.julia` or `syntax.julia_version` key in Project.toml. This feature is similar to the notion of "editions"
-  in other language ecosystems and will allow non-breaking evolution of Julia syntax in future versions.
-  See the "Syntax Versioning" section in the code loading documentation ([#60018]).
-* `ᵅ` (U+U+1D45), `ᵋ` (U+1D4B), `ᶲ` (U+1DB2), `˱` (U+02F1), `˲` (U+02F2), and `ₔ` (U+2094) can now also be used as
-  operator suffixes, accessible as `\^alpha`, `\^epsilon`, `\^ltphi`, `\_<`, `\_>`, and `\_schwa` at the REPL
-  ([#60285]).
-* Latex expansions can now be searched like `\?search<tab>` to show all symbols *containing* rather than starting
-    with the search string ([#61464]).
-* The `@label` macro can now create labeled blocks that can be exited early with `break name [value]`. Use
-  `@label name expr` for named blocks or `@label expr` for anonymous blocks. Anonymous `@label` blocks
-  participate in the default break scope: a plain `break` or `break _` exits the innermost breakable scope,
-  whether it is a loop or an `@label` block. The `continue` statement also supports labels with
-  `continue name` to continue a labeled loop ([#60481]).
-* `typegroup` blocks allow defining mutually recursive struct types that reference each other in their
-  field types. All types in the group are resolved atomically at the end of the block ([#60569]).
-* A macrocall directly inside parens — e.g.  `(@info "msg" x=1)` — may now
-  continue its arguments on subsequent lines, so each argument of a long macro
-  call can be placed on its own line without switching to the comma separated
-  call syntax ([#60181]).
-* Primitive types with non-byte-multiple logical widths can now be defined ([#61359]).
-* Introduced explicitly wrapping arithmetic operators `+%`, `-%`, `*%` to annotate arithmetic operations
-  that are semantically safe to wrap/overflow. Their behavior is currently identical to the default `+`, `-`, `*`
-  operators. However, in a future version, there may be opt-in support to detect unannotated wrapping
-  in the default operators ([#50790]).
-
-* `@sync`, `Threads.@threads` and `Experimental.@sync` blocks now scope a cancellation source
-  (see `Base.CancellationTokenSource`) over their children, so cancelling an enclosing scope
-  reaches everything spawned within, and the blocks' teardown awaits internal tasks per the
-  requested cancellation severity ([#60281]).
-* Task cancellation is now supported, organized around cancellation tokens:
-  `Base.CancellationTokenSource` is a level-triggered, tree-structured cancellation scope
-  (cancelling a source cancels its whole subtree, at monotonically escalating severities), and
-  `Base.CancellationToken` is its observe/wait view. The token governing a computation is carried
-  as a scoped value (`Base.CANCEL_TOKEN`, established with the standard `ScopedValues` API) that
-  propagates to child tasks; blocking operations
-  (`wait`, `lock`, Channel operations, `sleep`, stream and command I/O, Sockets, FileWatching,
-  ...) accept a `cancel` keyword argument defaulting to the scoped token and throw a
-  `Base.CancellationRequest` while it is cancelled. Cancellation is uniformly level-triggered:
-  cleanup code that must block under a cancelled scope shields itself with `cancel = nothing`
-  (or by scoping `Base.CANCEL_TOKEN => nothing` over a whole block). Compute-bound code can opt into cancellation with the
-  `Base.@cancel_check` cancellation point.
-  A long-running foreign call can be made cancellable with
-  `@ccall cancel_handler=(fn, state) ...`: cancelling the governing token runs the
-  C-callable `fn(state, severity)` on the thread executing the call, signal-handler-style,
-  so it can tell the library to return early (the pending cancellation is then thrown at
-  the next cancellation point). Calls into libraries audited for asynchronous unwinding
-  can be annotated `@ccall reset_safe=true ...` instead, letting a cancellation unwind
-  the foreign computation at an arbitrary instruction; `BigInt` (GMP) arithmetic uses
-  this, so checkless bignum loops now cancel cleanly at the first ^C.
-  In interactive sessions, ^C now cancels the current evaluation's cancellation scope
-  (instead of throwing an `InterruptException` into whatever code happened to be running),
-  and a fresh ^C epoch is re-armed at each prompt; a script that catches a ^C
-  cancellation continues under the cancelled scope unless it re-arms one itself
-  (`ScopedValues.@with Base.CANCEL_TOKEN => Base.sigint_new_episode!() ...`) ([#60281]).
-
 Language changes
 ----------------
 
-* `Type{T} <: S` now holds only if every type `==` to `T` is an instance of `S`, fixing a
-  long-standing soundness hole where e.g. `Type{Int} <: DataType` held even though types like
-  `Tuple{S} where S<:Int` are `==` (and `isa`) their canonical spelling without being `DataType`s.
-  In particular `Type{T}` is no longer a subtype of any single kind: use a union of kinds instead
-  (e.g. `Type{Int} <: Union{DataType,UnionAll}` holds). `isa` and dispatch of type *values* are
-  unaffected, and a method on `Type{Int}` remains more specific than one on `DataType`
-  ([#33136], [#62141]).
+* On Windows, code loading now requires the names of project, manifest and source files to have
+  the same case as the name that is looked up, also when the name does not fit the 8.3 format
+  (more than 8 characters before the extension, or more than 3 in it). A file `project.toml` is
+  no longer found as `Project.toml`, and a file `mylongpackage.jl` no longer as the entry point of
+  `MyLongPackage`. Shorter names were already checked this way, as are all names on macOS.
+* `Slices` exposes `dataids` of its parent array to properly identify aliasing in broadcasting ([#49182]).
+* Redefining a constant (including a module or a type) with a different value during incremental
+  precompilation is an error, as is overwriting a method; the package is then not precompiled. Such
+  a redefinition is usually caused by `include`ing a file twice. Explicitly deleting the binding
+  with `Base.delete_binding` before defining it again remains permitted ([#65562]).
+* The classification of operators that printing uses (`Base.isoperator`, `Base.operator_precedence`
+  etc.) comes from JuliaSyntax, and `Base.operator_precedence` returns its precedence levels, which
+  are those of before for all operators except `.`, whose precedence is now `18` rather than `17`.
+* `==` for tuples throws a `TypeError` if comparing two elements returns neither a `Bool` nor
+  `missing`, as it already did for tuples with more than 32 elements and for arrays. Tuples
+  with fewer elements used to treat any such result as `true`, so that, for example, two tuples
+  of SIMD vectors compared as equal when their elements differed ([#65678]).
 
 Compiler/Runtime improvements
 -----------------------------
 
-* Type inference now refines field types through conditional checks and call signatures.
-  For example, after `if !isnothing(x.field)`, inference knows `x.field` is not `nothing` within the branch.
-  Similarly, after a call like `func(x.field)` where `func(::Int)` is the only matching method, inference
-  refines `x.field` to `Int`. This works for immutable struct fields and `const` fields of mutable structs.
-  Mutable (non-`const`) fields are not supported due to the lack of per-object memory effect tracking;
-  for those, the recommended pattern remains storing the field value in a local variable before the check
-  (e.g. `val = x.field; if !isnothing(val) ... end`) ([#41199], [#47574]).
-* Stack traces now show full method signatures with argument types for inlined frames, matching the display
-  of non-inlined frames ([#53925]).
-* Stack traces of errors raised while loading code no longer show the internals of the
-  code loading machinery, which are collapsed to the single frame that entered loading.
-  Frames for user code that runs during loading are unaffected. Set the
-  `JULIA_STACKTRACE_FULL_LOADING` environment variable to `true` to show them ([#52988]).
-* Parallel package precompilation now coordinates CPU usage across both the precompile worker processes and
-  the LLVM threads each spawns to compile its native image, sharing a single thread budget so idle cores are
-  filled during the long tail without oversubscribing the machine when many packages compile at once. The total
-  budget can be set with the new `JULIA_PRECOMPILE_THREADS` environment variable ([#61958]).
-* Parallel package precompilation no longer attempts packages whose dependencies failed to precompile;
-  they are reported as skipped instead, and extensions of a failed package are dropped silently. Pass
-  `skip_dependents=false` to `Base.Precompilation.precompilepkgs` to attempt the packages anyway. A new `force`
-  keyword recompiles packages whose cache files are already fresh ([#63122]).
-* Coverage reports now include code executed by the interpreter, such as top-level statements and method
-  bodies run with `--compile=min`. Consequently, LCOV output and `.cov` files may contain source lines that
-  were absent in earlier releases ([#62514]).
-* Coverage and allocation tracking use separate unordered atomic loads and stores. This avoids the atomic
-  read-modify-write overhead reported in [#62424] while keeping concurrent accesses well-defined; execution
-  counts may still be inaccurate when the same source line runs on multiple threads ([#62724]).
-* `--code-coverage=user` no longer includes inlined Base methods whose module cannot be recovered from debug
-  information. This prevents coverage from writing `.cov` files for Base sources into the Julia installation
-  ([#62514]).
-* Coverage now records only whether each source line ran by default, and reports a count of 1 for executed
-  lines in `.cov` files and LCOV tracefiles. Use `--code-coverage-mode=count` to collect execution counts
-  instead. The default `hit` mode avoids the load and increment at each instrumentation point ([#62724]).
-* Coverage runs can reuse instrumented package images across processes. The counter mode is part of
-  the cache identity; `user`, `all`, and `@path` select the same image variants and filter the counters
-  reported. Count images can also serve hit requests ([#62724]).
-* `--code-coverage=all` no longer invalidates system-image code at startup. To collect coverage from
-  that code, build Julia with `JULIA_COVERAGE_IMAGES=1`, which instruments the system image and bundled
-  package images in hit mode. `@path` instruments newly compiled and interpreted code like `user`,
-  while also reporting compatible image counters under the selected path ([#62724]).
-* Resolved global variable accesses now carry the binding partition they act on through lowered code, instead
-  of code generation re-deriving it by scanning a binding's partitions. After optimization, an access that
-  previously appeared as a `GlobalRef`, `getglobal` or `setglobal!` may instead appear as a
-  `Core.BindingPartition`, as the left-hand side of an assignment to one, or as a call to one of the new
-  `Core.getglobal_partition`, `Core.setglobal_partition`, `Core.swapglobal_partition`,
-  `Core.modifyglobal_partition`, `Core.replaceglobal_partition`, `Core.setglobalonce_partition`,
-  `Core.isdefinedglobal_partition` or `Core.depwarn_partition` builtin function. This does not change the
-  meaning of the program, but packages that inspect optimized IR (e.g. from `code_typed`) will encounter
-  these new forms. See the "Lowered form" section of the developer documentation for their semantics ([#62452]).
+* On macOS, Julia now maps package images directly to speed up package loading.
+  Julia's backtraces and profiler still work by default. To see package code in
+  LLDB, Instruments or macOS crash reports, set `JULIA_PKGIMAGE_DLOPEN=1` before
+  starting Julia ([#65219]).
+* After a sweep, Julia's default garbage collector now lets any thread reuse the free cells of
+  pages that still hold live objects, instead of only the thread that allocated the page. This
+  reduces the memory footprint of workloads that allocate many small objects on many threads and
+  keep few of them, such as a language server that runs type inference repeatedly ([#63512]).
+* `@code_typed` (and IR printing in general) no longer prints the `::Any` annotation on SSA
+  values whose call result is unused. Inference deliberately widens the return type of unused
+  calls to `Any` to avoid committing a backedge, so the annotation carried no real information
+  ([#52772]).
+* Julia now starts much faster when loading a system image, even when it is very large, and many
+  pages of the image can be shared between processes, reducing memory consumption on machines
+  running many instances of Julia ([#64840]).
 
 Command-line option changes
 ---------------------------
 
-* `-P <project>` is now a shorthand for `--project <project>` ([#59867]).
-* `--code-coverage=@<path>` and `--track-allocation=@<path>` now restrict tracking to the specified file or
-  directory tree. For example, `@/src/Foo` tracks `/src/Foo/x.jl`, but not `/src/Foobar/x.jl`. Specifying the
-  filesystem root as `@/` tracks every absolute path. `Base.is_file_tracked` now returns `false` when Julia was
-  not started with either `@<path>` option ([#62514]).
+* `--code-coverage=-<paths>` records no coverage for files under the given paths, and
+  optimizes their code as if coverage were off, so that instrumenting a test suite does not change
+  how its own functions are compiled.
+* `--code-coverage=@<paths>` and `--track-allocation=@<paths>` accept a list of paths ([#54698]).
+* The experimental `--trim` option has been removed. Existing trim support is still available
+  via the new `Compiler.collect_and_infer_code` and `Compiler.write_image!` APIs and via JuliaC.jl
 
 Multi-threading changes
 -----------------------
 
-* The return type of `fetch(::Task)` is now inferred precisely when inference can determine the code
-  the task was created to run (for example `fetch(Threads.@spawn f(x))`), instead of always being
-  `Any`. Correspondingly, assigning to the `result` field of a `Task` via property syntax
-  (`t.result = v`) now throws an error: the result of a task is determined by the return value of its
-  code, and the runtime and the compiler now rely on this correspondence. To pass a value to a
-  suspended task, use `schedule(t, val)` or `yieldto(t, val)` ([#59221]).
-* New functions `Threads.atomic_fence_heavy` and `Threads.atomic_fence_light` provide support for
-  asymmetric atomic fences, speeding up atomic synchronization where one side of the synchronization
-  runs significantly less often than the other ([#60311]).
-* `Threads.@threads` now supports array comprehensions with syntax like `@threads [f(i) for i in 1:n]`,
-  filtered comprehensions like `@threads [f(i) for i in 1:n if condition(i)]`, typed comprehensions
-  like `@threads Float64[f(i) for i in 1:n]`, and multi-dimensional comprehensions like
-  `@threads [f(i,j) for i in 1:n, j in 1:m]` (preserves dimensions). All scheduling options
-  (`:static`, `:dynamic`, `:greedy`) are supported. Results preserve element order for `:static`
-  and `:dynamic` scheduling; `:greedy` does not guarantee order. Non-indexable iterators are
-  also supported ([#59019]).
-* The task scheduler now avoids O(nthreads) wake overhead on every `@spawn`, significantly reducing
-  threading overhead particularly on highly oversubscribed machines. Benchmarks show up to 1000x
-  reduction in spawn time in such scenarios ([#61826]).
-* `Threads.Atomic` now supports the reference form of the `@atomic`, `@atomicswap`, `@atomicreplace`,
-  and `@atomiconce` macros (e.g. `@atomic a[]`, `@atomic a[] = v`, `@atomic a[] += 1`), which allows
-  the memory ordering to be specified explicitly and makes atomic read-modify-write operations
-  syntactically clear ([#62382]).
+* `--threads=auto`, `--procs=auto`, `JULIA_NUM_THREADS=auto` and the default number of GC threads
+  now honour `JULIA_CPU_THREADS`, matching `Sys.EFFECTIVE_CPU_THREADS` ([#64613]).
+* With `JULIA_EXCLUSIVE=1`, default-pool threads are pinned to the CPUs of the inherited affinity
+  mask, in order, instead of to CPUs `0` to `N-1`. Their number is limited by that mask rather
+  than by `Sys.EFFECTIVE_CPU_THREADS` ([#64613]).
+* The floating-point control state (the rounding mode set by `setrounding`, together with the
+  exception masks and flush-to-zero bits) is now saved and restored on every task switch, so it
+  behaves as task-local state: a new task inherits the state of the task that created it, and a
+  task resumes with the state it had when it last yielded, regardless of which thread runs it.
+  Type inference, code generation, generated-function generators and finalizers always run under
+  the default control state, so for example unmasking floating-point exceptions with
+  `feenableexcept` no longer makes compilation fail. The sticky exception status flags are not
+  preserved across task switches, nor across any of those runtime entries ([#51277], [#63570]).
 
 Build system changes
 --------------------
 
+* `make install` now makes standard library files read-only, like the sources of `Base`
+  and the files of installed packages.
+* `base/userimg.jl` is no longer supported, and the build now fails if it exists. To build a
+  system image with additional code, use PackageCompiler.jl, or run a script on top of an existing
+  system image with `julia --sysimage <image> --output-o <file> <script>`.
+
+* Julia no longer builds or ships openlibm, and links against the system libm instead. The
+  `USE_SYSTEM_LIBM` and `USE_SYSTEM_OPENLIBM` build options are gone, and `OpenLibm_jll` is no longer
+  a standard library. Packages that need it can depend on it as a regular package. Math functions
+  that used to resolve to openlibm across the process, including those called with `ccall` or by
+  binary dependencies, now come from the system libm, so their results can differ slightly.
+  `Base.libm_name` names that library, which is `ucrtbase` on Windows ([#56875]).
+* The build system now produces a split image (introduced in [#61649]) by default.  Binary
+  distributions of Julia now contain both `lib/julia/sys.{so,dll,dylib}` and its heap image, the
+  same name with `.ji` appended, which must be kept in the same directory.  Putting `SPLIT_SYSIMAGE=0` in `Make.user` returns to
+  the old behavior ([#64840]).
+
 New library functions
 ---------------------
 
-* `Base.decompose(x::Real)` has been made `public` (but not exported); it is the point
-  where rational-valued `Real` subtypes that support hashing hook into the hashing protocol ([#63262]).
-* `tap(f)` creates a function that calls `f(x)` for side effects and returns `x` ([#61340]).
-* `unsplat(f)` creates a function that bundles its arguments into a tuple and passes them to `f`;
-  it is the inverse of `splat` ([#62714]).
-* `Base.set_binding_visibility!` sets the declared visibility (`:none`, `:public`, or `:export`) of a name
-  in a module, allowing an `export` or `public` declaration to be retracted programmatically ([#62131]).
-* `Base.generating_output()` has been made `public` (but not exported) to allow checking whether the current
-  process is performing compilation for a pkgimage/sysimage ([#61224]).
-* `Base.isfieldatomic(t, s)` has been made `public` (but not exported); it reports whether a field `s` of a
-  type `t` is declared `@atomic`.
-* `Base.raw_substring` is an unexported, public constructor to build a `SubString` without checking for
-  valid string indices.
-* `Base.unannotate(::AnnotatedString)` returns the underlying un-annotated string of the input string.
-* `Base.include_mapexprs(mod)` is an unexported, public function returning the non-identity
-  `mapexpr` functions used by `include(mapexpr, …)` calls while loading the package rooted at
-  `mod`, keyed by `(including_module, absolute_path)`. The table is stored inside the package
-  image, so it survives precompilation; revision tools (e.g. Revise) use it to re-apply the
-  original transform when an `include(mapexpr, …)`-ed file is edited.
+* `bitsizeof(x)` returns the declared width in bits of a primitive type, or of the primitive type
+  of `x`, excluding the padding that `sizeof` includes. It throws for any other type or value ([#61359]).
+* `filterfirst(f, itr)` returns the first element of `itr` for which `f` returns `true` ([#60913]).
+* `growat!(a::Vector, i, delta)` grows `a` by `delta` uninitialized elements inserted at index `i` ([#63573]).
+* `pkgrevision(m::Module)` returns the git revision a package was added at, as recorded in the manifest, without going through `Pkg.dependencies()` ([#64100]).
 
 New library features
 --------------------
 
-* `IOContext` supports a new boolean `hexunsigned` option that allows for printing unsigned integers in
-  decimal instead of hexadecimal ([#60267]).
-* `lazy"..."` strings now support a flag `lazy"..."c` that adds `compact` and `limit` flags to the
-  `IOContext` for final output-string generation ([#61887]).
-* The `StringView` type wraps an `AbstractVector{UInt8}` and interprets it as a UTF-8 encoded string,
-  superseding the [StringViews.jl](https://github.com/JuliaStrings/StringViews.jl) package ([#60526]).
-* Package precompilation now supports running precompilation in
-  a background task and has new interactive keyboard controls:
-  `c` to cleanly cancel immediately, `d` to detach, `i` for a profile peek,
-  `v` to toggle verbose mode showing elapsed time, CPU%, and memory usage, and `?` for help ([#60943]).
-* Instances of an `Enum` can now be given their own docstrings within the `@enum` definition ([#61955]).
-* New methods `readdir(path, DirEntry)` and `readdir(::DirEntry, DirEntry)` return directory contents
-  along with the type of the entries in a vector of new `DirEntry` objects to provide more efficient `isfile`
-  etc. checks. `readdir(::DirEntry)` accepts a `DirEntry` as input and, like `readdir(::AbstractString)`,
-  returns a `Vector{String}` of names. `DirEntry` is exported from `Base` ([#55358]).
-* New public but unexported function `Base.unsetindex!` unsets the reference from an array
-  or a `MemoryRef` to its value, making it as if it was uninitialized.
-* Calls to `wait` on one-shot `Timer`s that have already triggered no longer throw `EOFError`. Previously
-  only the first `wait` returned and subsequent `wait` calls would throw ([#62539])
-* When the display height is too small to show any array entries, the `text/plain` array display
-  (used e.g. by the REPL and when logging values with `@info` etc.) now shows as many entries as
-  fit on a single line, truncated to the display width, instead of showing no data at all ([#62543]).
-* The element type of broadcast expressions now uses regular inference machinery rather than an idiosyncratic
-  heuristic. This can help fused or empty broadcasts infer to more precise element types ([#62564]).
+* Unary `+` on an `AbstractArray` now applies `+` elementwise, like unary `-`
+  does, so `+view(Bool[1, 0], :)` returns an `Int` array rather than the same
+  object ([#58295]).
+* An unquoted `*`, `?` or `[` in a command literal makes a glob, which expands to the matching
+  paths when the command is created. Julia calls a `glob` function provided by a package,
+  such as Glob.jl, to match the pattern, so globbing works after `using Glob` ([#20401]).
+* `unescape_string` accepts a `hex_as_char` keyword argument that decodes a `\x` escape
+  sequence as the Unicode code point U+0000 to U+00FF instead of as a raw byte ([#65023]).
+* A command literal can copy one of a command's standard streams to another with `N>&M`, as in
+  a shell, so that, for example, ``` `cmd >log 2>&1` ``` sends both streams of `cmd` to `log`.
+  The redirections of a command are applied in the order they are written ([#20401]).
+* `pipeline(cmd; stdout=x, stderr=x)`, with the same object or path string for both, now opens `x`
+  once and shares it between both streams, as in ``` `cmd >x 2>&1` ```. Before, the streams
+  could overwrite each other's output, and a not-yet-open `PipeEndpoint` received only one of them.
+* `Base.enumerate(itr; from=1)` now accepts an optional starting point `from` for the enumeration.
+
+* In a command literal, a redirection to `/dev/null` now means `devnull` on every system,
+  including Windows, so that, for example, ``` `cmd 2>/dev/null` ``` is portable.
 
 Standard library changes
 ------------------------
 
-* `codepoint(c)` now succeeds for overlong encodings.  `Base.ismalformed`, `Base.isoverlong`, and
-  `Base.show_invalid` are now `public` and documented (but not exported) ([#55152]).
-* The `Precompiling` messages printed while loading name packages without their uuid when the
-  name is unambiguous in the environment, name extensions by their parent package, and say which
-  dependency is already loaded at a different version when that is why a cache was not reused ([#63185]).
-* Precompile cache file names now also include the `environment_id` that Pkg records in the manifest
-  (the project uuid, or a generated one), so containers sharing a depot with different projects mounted
-  at the same path keep their caches from overwriting each other. Loading is unaffected, as it checks
-  file contents rather than names ([#63268]).
+
+#### Dates
+
+#### InteractiveUtils
 
 #### JuliaSyntaxHighlighting
+
+#### Libdl
 
 #### LinearAlgebra
 
 #### Markdown
 
-* Support "raw" or "inline" HTML inside Markdown data ([#60629], [#60632], [#60732]).
-* Support autolinks for email addresses ([#60570]).
-* Many improvements and bugfixes for rendering Markdown lists in a terminal ([#55456], [#60519]).
-* Strikethrough text via `~strike~` or `~~through~~` is now supported by the Markdown parser ([#60537]).
-* Many, many bug fixes and minor tweaks; overall behavior is now much closer to CommonMark ([#59977], [#60502]).
+#### Mmap
 
 #### Profile
 
@@ -245,69 +146,35 @@ Standard library changes
 
 #### REPL
 
-* Tab completion now supports `\escape` for `⎋` and `\xmark` for `✗`.
-* The Julia REPL now emits OSC 133 semantic prompt markers for terminal integration.
-* A `using`/`import` statement that loads several packages, such as `using A, B, C`, now precompiles
-  all of them (and the extensions they make loadable) in a single parallel session, rather than one
-  session per package ([#63185]).
-
-#### Sockets
-
-* `getsockname` now also accepts a `UDPSocket`, returning the address and port it is bound to ([#63091]).
+* In shell mode, commands can be joined with `&&`, `||` and `;`, which run them as in a shell,
+  so that, for example, `cd build && make` works. In command literals these operators still
+  have to be quoted. Shell mode now also requires the characters that command literals reject
+  unquoted to be quoted, such as `(`, `)`, `#` and a single `&`.
+* Shell mode now runs every command directly, as Julia's command literals do, instead of running
+  commands without pipes or redirections through `$SHELL -c` on systems other than Windows. It no
+  longer reads the `JULIA_SHELL` environment variable. The new `export NAME=value` and `unset NAME`
+  commands in shell mode set and remove environment variables for later commands ([#20401]).
 
 #### SharedArrays
 
-* `close(::SharedArray)` eagerly releases the shared-memory mappings referenced through the
-  array on all processes, e.g. so the file backing a file-backed `SharedArray` can be deleted
-  immediately ([#62488]).
+#### Sockets
 
 #### Test
-* Pressing `^C` twice at an empty `julia>` prompt now cancels all still-running
-  work started by earlier evaluations (e.g. a runaway `@async` task spewing
-  output): each REPL evaluation runs under its own cancellation source, linked
-  under one session-level source that the repeated press cancels ([#47839]).
-
-#### Test
-
-* `@test`, `@test_throws`, and `@test_broken` now support a `context` keyword argument that provides
-  additional information displayed on test failure. This is useful for debugging which specific case failed
-  in parameterized tests ([#60501]).
-* `@test_throws`, `@test_warn`, `@test_nowarn`, `@test_logs`, and `@test_deprecated` now support
-  `broken` and `skip` keyword arguments for consistency with `@test` ([#60543]).
-* New functions `detect_closure_boxes` and `detect_closure_boxes_all` find methods that allocate `Core.Box`
-  in their lowered code, which can indicate performance issues from captured variables in closures ([#60478]).
-
-* `detect_unbound_args` now uses a conservative rule derived from how subtyping assigns values
-  to static parameters, instead of older heuristics. It detects previously missed
-  possibly-unbound parameters (such as `f(::Type{<:T}) where {T}`, which leaves `T`
-  unbound when called with `Union{}`, or `f(::Vector{<:T}) where {T}` with a
-  `Vector{Union{}}` argument), and no longer reports methods whose problematic calls are
-  all shadowed by more specific methods (such as a `f(::Type{Union{}})` fallback), or
-  whose lowered bodies never read the possibly-unbound parameters. Parameters left
-  unbound only by calls with `Union{}` type parameters are reported only with the new
-  `ambiguous_bottom=true` keyword argument, as for `detect_ambiguities` ([#62405]).
-
-#### Dates
-
-* `unix2datetime` now accepts a keyword argument `localtime=true` to use the host system's local time zone instead of UTC ([#50296]).
-
-#### InteractiveUtils
-
-* `less`/`@less` and `edit`/`@edit` are now supported for documented variables ([#53539]).
-* A new `@methods` macro lists all methods applicable to a call expression, using the types of
-  the given arguments, e.g. `@methods isvalid('a', 1)` or `@methods isvalid(::AbstractChar, ::Integer)` ([#62311]).
-
-#### Dates
 
 #### TOML
 
-* The parsing functions (`TOML.parsefile`, `TOML.parse`, and their `try` variants) can now capture
-  the comments of a document into a `TOML.Comments` object via the new `comments` keyword argument,
-  and `TOML.print` can write them back out via its new `comments` keyword argument. This allows
-  modifying a TOML file without losing its comments ([#62672]).
+#### UUIDs
+
+* `uuid5` now hashes the bytes of `name` as specified by RFC 4122, instead of first processing
+  backslash escape sequences in it with `unescape_string`. This changes the result for names
+  containing a backslash, which previously could also throw an `ArgumentError`.
 
 External dependencies
 ---------------------
+
+* On Linux and Windows, the garbage collector now allocates large objects with mimalloc instead of
+  the system allocator. Tools that intercept `malloc` no longer see these allocations; build with
+  `WITH_MIMALLOC=0` to use the system allocator ([#60568]).
 
 Tooling Improvements
 --------------------
@@ -315,9 +182,8 @@ Tooling Improvements
 Deprecated or removed
 ---------------------
 
-* Storing into a `Threads.Atomic` with the plain `a[] = v` form (i.e. `setindex!`) is deprecated in
-  favor of `@atomic a[] = v`. The plain form makes read-modify-write expressions such as `a[] += 1`
-  look atomic even though they expand to a separate, non-atomic load and store; use `@atomic a[] += 1`
-  or `Threads.atomic_add!` for an atomic update. Reading with `a[]` is unchanged ([#62382]).
+* The C functions `jl_is_operator`, `jl_is_unary_operator`, `jl_is_unary_and_binary_operator`,
+  `jl_is_syntactic_operator` and `jl_operator_precedence` have been removed; use `Base.isoperator`,
+  `Base.isunaryoperator`, `Base.isbinaryoperator` and `Base.operator_precedence` instead.
 
 <!--- generated by NEWS-update.jl: -->

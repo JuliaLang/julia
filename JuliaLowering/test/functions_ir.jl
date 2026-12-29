@@ -22,7 +22,7 @@ end
 4   (call core.TypeEqOf %₃)
 5   (call core.svec %₄ core.Any core.Any core.Any)
 6   (call core.svec)
-7   SourceLocation::1:1
+7   SourceLocation:1
 8   (call core.svec %₅ %₆ %₇)
 9   (call core.define_method TestMod TestMod.f %₈
     --- code_info
@@ -47,7 +47,7 @@ end
 5   TestMod.T
 6   (call core.svec %₄ %₅ core.Any)
 7   (call core.svec)
-8   SourceLocation::1:1
+8   SourceLocation:1
 9   (call core.svec %₆ %₇ %₈)
 10  (call core.define_method TestMod TestMod.f %₉
     --- code_info
@@ -71,7 +71,7 @@ end
 5   TestMod.T
 6   (call core.svec %₄ core.Any %₅)
 7   (call core.svec)
-8   SourceLocation::1:1
+8   SourceLocation:1
 9   (call core.svec %₆ %₇ %₈)
 10  (call core.define_method TestMod TestMod.f %₉
     --- code_info
@@ -95,7 +95,7 @@ end
 5   (call core.apply_type core.Vararg core.Any)
 6   (call core.svec %₄ core.Any %₅)
 7   (call core.svec)
-8   SourceLocation::1:1
+8   SourceLocation:1
 9   (call core.svec %₆ %₇ %₈)
 10  (call core.define_method TestMod TestMod.f %₉
     --- code_info
@@ -120,7 +120,7 @@ end
 6   (call core.apply_type core.Vararg %₅)
 7   (call core.svec %₄ core.Any %₆)
 8   (call core.svec)
-9   SourceLocation::1:1
+9   SourceLocation:1
 10  (call core.svec %₇ %₈ %₉)
 11  (call core.define_method TestMod TestMod.f %₁₀
     --- code_info
@@ -137,9 +137,10 @@ function f(xs..., y)
     body
 end
 #---------------------
-LoweringError:
+syntax: `...` may only be used on the final parameter
+@ :1
 function f(xs..., y)
-#          └───┘ ── `...` may only be used on the final parameter
+#          └───┘
     body
 end
 
@@ -158,7 +159,7 @@ end
 7   (call core.TypeEqOf %₆)
 8   (call core.svec %₇ %₅ %₃ %₄)
 9   (call core.svec %₃ %₄ %₅)
-10  SourceLocation::1:1
+10  SourceLocation:1
 11  (call core.svec %₈ %₉ %₁₀)
 12  (call core.define_method TestMod TestMod.f %₁₁
     --- code_info
@@ -189,7 +190,7 @@ end
 9   (call core.apply_type %₈ %₅)
 10  (call core.svec %₇ %₉)
 11  (call core.svec %₅)
-12  SourceLocation::1:1
+12  SourceLocation:1
 13  (call core.svec %₁₀ %₁₁ %₁₂)
 14  (call core.define_method TestMod TestMod.f %₁₃
     --- code_info
@@ -216,7 +217,7 @@ end
 8   (call core.apply_type %₇ %₄)
 9   (call core.svec %₆ %₈)
 10  (call core.svec %₄)
-11  SourceLocation::1:1
+11  SourceLocation:1
 12  (call core.svec %₉ %₁₀ %₁₁)
 13  (call core.define_method TestMod TestMod.f %₁₂
     --- code_info
@@ -244,7 +245,7 @@ end
 8   (call core.TypeEqOf %₇)
 9   (call core.svec %₈ core.Any %₆)
 10  (call core.svec %₃ %₆)
-11  SourceLocation::1:1
+11  SourceLocation:1
 12  (call core.svec %₉ %₁₀ %₁₁)
 13  (call core.define_method TestMod TestMod.f %₁₂
     --- code_info
@@ -263,9 +264,10 @@ function f(x::_) where _
     return _
 end
 #---------------------
-LoweringError:
+syntax: all-underscore identifiers are write-only and their values cannot be used in expressions
+@ :1
 function f(x::_) where _
-#             ╙ ── all-underscore identifiers are write-only and their values cannot be used in expressions
+#             ⊔
     return _
 end
 
@@ -273,25 +275,28 @@ end
 # Error: underscore sparam is not readable in a default arg value
 f(x::_, y=_) where _ = x
 #---------------------
-LoweringError:
+syntax: all-underscore identifiers are write-only and their values cannot be used in expressions
+@ :1
 f(x::_, y=_) where _ = x
-#    ╙ ── all-underscore identifiers are write-only and their values cannot be used in expressions
+#    ⊔
 
 ########################################
 # Error: underscore sparam is not readable in a default kwarg value
 f(x::_; y=_) where _ = x
 #---------------------
-LoweringError:
+syntax: all-underscore identifiers are write-only and their values cannot be used in expressions
+@ :1
 f(x::_; y=_) where _ = x
-#    ╙ ── all-underscore identifiers are write-only and their values cannot be used in expressions
+#    ⊔
 
 ########################################
 # Error: underscore sparam is not readable in the return type
 (f(x)::_) where _ = x
 #---------------------
-LoweringError:
+syntax: all-underscore identifiers are write-only and their values cannot be used in expressions
+@ :1
 (f(x)::_) where _ = x
-#      ╙ ── all-underscore identifiers are write-only and their values cannot be used in expressions
+#      ⊔
 
 ########################################
 # Return types
@@ -308,7 +313,7 @@ end
 4   (call core.TypeEqOf %₃)
 5   (call core.svec %₄ core.Any)
 6   (call core.svec)
-7   SourceLocation::1:1
+7   SourceLocation:1
 8   (call core.svec %₅ %₆ %₇)
 9   (call core.define_method TestMod TestMod.f %₈
     --- code_info
@@ -345,7 +350,7 @@ end
 4   (call core.TypeEqOf %₃)
 5   (call core.svec %₄ core.Any core.Any core.Any)
 6   (call core.svec)
-7   SourceLocation::1:1
+7   SourceLocation:1
 8   (call core.svec %₅ %₆ %₇)
 9   (call core.define_method TestMod TestMod.f %₈
     --- code_info
@@ -397,7 +402,7 @@ end
 1   TestMod.T
 2   (call core.svec %₁ core.Any)
 3   (call core.svec)
-4   SourceLocation::1:1
+4   SourceLocation:1
 5   (call core.svec %₂ %₃ %₄)
 6   (call core.define_method TestMod core.nothing %₅
     --- code_info
@@ -416,7 +421,7 @@ end
 1   TestMod.T
 2   (call core.svec %₁ core.Any)
 3   (call core.svec)
-4   SourceLocation::1:1
+4   SourceLocation:1
 5   (call core.svec %₂ %₃ %₄)
 6   (call core.define_method TestMod core.nothing %₅
     --- code_info
@@ -432,10 +437,11 @@ function f(x)
     (::T)(y) = x + y
 end
 #---------------------
-LoweringError:
+syntax: adding methods to callable type only allowed at top level
+@ :2
 function f(x)
     (::T)(y) = x + y
-#    └─┘ ── adding methods to callable type only allowed at top level
+#    └─┘
 end
 
 ########################################
@@ -449,7 +455,7 @@ end
 3   (call core.apply_type %₂ %₁)
 4   (call core.svec %₃)
 5   (call core.svec %₁)
-6   SourceLocation::1:1
+6   SourceLocation:1
 7   (call core.svec %₄ %₅ %₆)
 8   (call core.define_method TestMod core.nothing %₇
     --- code_info
@@ -469,7 +475,7 @@ end
 3   (call core.TypeEqOf %₂)
 4   (call core.svec %₃)
 5   (call core.svec)
-6   SourceLocation::1:1
+6   SourceLocation:1
 7   (call core.svec %₄ %₅ %₆)
 8   (call core.define_method TestMod core.nothing %₇
     --- code_info
@@ -479,13 +485,29 @@ end
 10  (return core.nothing)
 
 ########################################
+# Error: Function with module ref in name not at top level
+function f()
+    function A.g()
+    end
+end
+#---------------------
+syntax: global method definition must be placed at top level, or use eval
+@ :2
+function f()
+    function A.g()
+#            └─┘
+    end
+end
+
+########################################
 # Error: Invalid dotop function name
 function (.+)(x,y)
 end
 #---------------------
-LoweringError:
+syntax: invalid function name
+@ :1
 function (.+)(x,y)
-#         └┘ ── invalid function name
+#         └┘
 end
 
 ########################################
@@ -493,9 +515,10 @@ end
 function var".+"(x,y)
 end
 #---------------------
-LoweringError:
+syntax: dotted operator is not a valid function name
+@ :1
 function var".+"(x,y)
-#            └┘ ── dotted operator is not a valid function name
+#            └┘
 end
 
 ########################################
@@ -508,7 +531,7 @@ function var".f"(); end
 4   (call core.TypeEqOf %₃)
 5   (call core.svec %₄)
 6   (call core.svec)
-7   SourceLocation::1:1
+7   SourceLocation:1
 8   (call core.svec %₅ %₆ %₇)
 9   (call core.define_method TestMod TestMod..f %₈
     --- code_info
@@ -523,9 +546,10 @@ function var".f"(); end
 function f[](x,y)
 end
 #---------------------
-LoweringError:
+syntax: invalid function name
+@ :1
 function f[](x,y)
-#        └─┘ ── invalid function name
+#        └─┘
 end
 
 ########################################
@@ -541,7 +565,7 @@ end
 5   TestMod.T
 6   (call core.svec %₄ %₅)
 7   (call core.svec)
-8   SourceLocation::1:1
+8   SourceLocation:1
 9   (call core.svec %₆ %₇ %₈)
 10  (call core.define_method TestMod TestMod.f %₉
     --- code_info
@@ -557,7 +581,7 @@ end
 15  TestMod.S
 16  (call core.svec %₁₃ %₁₄ %₁₅)
 17  (call core.svec)
-18  SourceLocation::1:1
+18  SourceLocation:1
 19  (call core.svec %₁₆ %₁₇ %₁₈)
 20  (call core.define_method TestMod TestMod.f %₁₉
     --- code_info
@@ -572,7 +596,7 @@ end
 26  TestMod.U
 27  (call core.svec %₂₃ %₂₄ %₂₅ %₂₆)
 28  (call core.svec)
-29  SourceLocation::1:1
+29  SourceLocation:1
 30  (call core.svec %₂₇ %₂₈ %₂₉)
 31  (call core.define_method TestMod TestMod.f %₃₀
     --- code_info
@@ -595,7 +619,7 @@ end
 4   (call core.TypeEqOf %₃)
 5   (call core.svec %₄)
 6   (call core.svec)
-7   SourceLocation::1:1
+7   SourceLocation:1
 8   (call core.svec %₅ %₆ %₇)
 9   (call core.define_method TestMod TestMod.f %₈
     --- code_info
@@ -609,7 +633,7 @@ end
 12  (call core.TypeEqOf %₁₁)
 13  (call core.svec %₁₂ core.Any)
 14  (call core.svec)
-15  SourceLocation::1:1
+15  SourceLocation:1
 16  (call core.svec %₁₃ %₁₄ %₁₅)
 17  (call core.define_method TestMod TestMod.f %₁₆
     --- code_info
@@ -621,7 +645,7 @@ end
 20  (call core.TypeEqOf %₁₉)
 21  (call core.svec %₂₀ core.Any core.Any)
 22  (call core.svec)
-23  SourceLocation::1:1
+23  SourceLocation:1
 24  (call core.svec %₂₁ %₂₂ %₂₃)
 25  (call core.define_method TestMod TestMod.f %₂₄
     --- code_info
@@ -645,7 +669,7 @@ end
 5   TestMod.Int
 6   (call core.svec %₄ %₅)
 7   (call core.svec)
-8   SourceLocation::1:1
+8   SourceLocation:1
 9   (call core.svec %₆ %₇ %₈)
 10  (call core.define_method TestMod TestMod.f %₉
     --- code_info
@@ -660,7 +684,7 @@ end
 14  TestMod.Int
 15  (call core.svec %₁₃ %₁₄ core.Any)
 16  (call core.svec)
-17  SourceLocation::1:1
+17  SourceLocation:1
 18  (call core.svec %₁₅ %₁₆ %₁₇)
 19  (call core.define_method TestMod TestMod.f %₁₈
     --- code_info
@@ -673,7 +697,7 @@ end
 23  TestMod.Int
 24  (call core.svec %₂₂ %₂₃ core.Any core.Any)
 25  (call core.svec)
-26  SourceLocation::1:1
+26  SourceLocation:1
 27  (call core.svec %₂₄ %₂₅ %₂₆)
 28  (call core.define_method TestMod TestMod.f %₂₇
     --- code_info
@@ -697,7 +721,7 @@ end
 5   TestMod.Int
 6   (call core.svec %₄ %₅)
 7   (call core.svec)
-8   SourceLocation::1:1
+8   SourceLocation:1
 9   (call core.svec %₆ %₇ %₈)
 10  (call core.define_method TestMod TestMod.f %₉
     --- code_info
@@ -710,7 +734,7 @@ end
 14  TestMod.Int
 15  (call core.svec %₁₃ %₁₄ core.Any)
 16  (call core.svec)
-17  SourceLocation::1:1
+17  SourceLocation:1
 18  (call core.svec %₁₅ %₁₆ %₁₇)
 19  (call core.define_method TestMod TestMod.f %₁₈
     --- code_info
@@ -736,7 +760,7 @@ end
 7   (call core.TypeEqOf %₆)
 8   (call core.svec %₇ %₃)
 9   (call core.svec %₃)
-10  SourceLocation::1:1
+10  SourceLocation:1
 11  (call core.svec %₈ %₉ %₁₀)
 12  (call core.define_method TestMod TestMod.f %₁₁
     --- code_info
@@ -750,7 +774,7 @@ end
 15  (call core.TypeEqOf %₁₄)
 16  (call core.svec %₁₅ %₃ %₄)
 17  (call core.svec %₃ %₄)
-18  SourceLocation::1:1
+18  SourceLocation:1
 19  (call core.svec %₁₆ %₁₇ %₁₈)
 20  (call core.define_method TestMod TestMod.f %₁₉
     --- code_info
@@ -762,7 +786,7 @@ end
 23  (call core.TypeEqOf %₂₂)
 24  (call core.svec %₂₃ %₃ %₄ %₅)
 25  (call core.svec %₃ %₄ %₅)
-26  SourceLocation::1:1
+26  SourceLocation:1
 27  (call core.svec %₂₄ %₂₅ %₂₆)
 28  (call core.define_method TestMod TestMod.f %₂₇
     --- code_info
@@ -792,7 +816,7 @@ end
 9   (call core.TypeEqOf %₈)
 10  (call core.svec %₉ core.Any)
 11  (call core.svec)
-12  SourceLocation::1:1
+12  SourceLocation:1
 13  (call core.svec %₁₀ %₁₁ %₁₂)
 14  (call core.define_method TestMod TestMod.f %₁₃
     --- code_info
@@ -806,7 +830,7 @@ end
 17  (call core.TypeEqOf %₁₆)
 18  (call core.svec %₁₇ core.Any %₆)
 19  (call core.svec %₃ %₆)
-20  SourceLocation::1:1
+20  SourceLocation:1
 21  (call core.svec %₁₈ %₁₉ %₂₀)
 22  (call core.define_method TestMod TestMod.f %₂₁
     --- code_info
@@ -818,7 +842,7 @@ end
 25  (call core.TypeEqOf %₂₄)
 26  (call core.svec %₂₅ core.Any %₆ %₇)
 27  (call core.svec %₃ %₆ %₇)
-28  SourceLocation::1:1
+28  SourceLocation:1
 29  (call core.svec %₂₆ %₂₇ %₂₈)
 30  (call core.define_method TestMod TestMod.f %₂₉
     --- code_info
@@ -844,7 +868,7 @@ end
 4   (call core.TypeEqOf %₃)
 5   (call core.svec %₄)
 6   (call core.svec)
-7   SourceLocation::1:1
+7   SourceLocation:1
 8   (call core.svec %₅ %₆ %₇)
 9   (call core.define_method TestMod TestMod.f %₈
     --- code_info
@@ -857,7 +881,7 @@ end
 13  (call core.apply_type core.Vararg core.Any)
 14  (call core.svec %₁₂ core.Any %₁₃)
 15  (call core.svec)
-16  SourceLocation::1:1
+16  SourceLocation:1
 17  (call core.svec %₁₄ %₁₅ %₁₆)
 18  (call core.define_method TestMod TestMod.f %₁₇
     --- code_info
@@ -874,9 +898,10 @@ function f(x=1, ys, z=2)
     ys
 end
 #---------------------
-LoweringError:
+syntax: all function parameters after an optional parameter must also be optional
+@ :1
 function f(x=1, ys, z=2)
-#               └┘ ── all function parameters after an optional parameter must also be optional
+#               └┘
     ys
 end
 
@@ -892,7 +917,7 @@ end
 4   (call core.TypeEqOf %₃)
 5   (call core.svec %₄)
 6   (call core.svec)
-7   SourceLocation::1:1
+7   SourceLocation:1
 8   (call core.svec %₅ %₆ %₇)
 9   (call core.define_method TestMod TestMod.f %₈
     --- code_info
@@ -905,7 +930,7 @@ end
 13  (call core.apply_type core.Vararg core.Any)
 14  (call core.svec %₁₂ %₁₃)
 15  (call core.svec)
-16  SourceLocation::1:1
+16  SourceLocation:1
 17  (call core.svec %₁₄ %₁₅ %₁₆)
 18  (call core.define_method TestMod TestMod.f %₁₇
     --- code_info
@@ -928,11 +953,11 @@ end
 4   (call core.TypeEqOf %₃)
 5   (call core.svec %₄)
 6   (call core.svec)
-7   SourceLocation::1:1
+7   SourceLocation:1
 8   (call core.svec %₅ %₆ %₇)
 9   (call core.define_method TestMod TestMod.f %₈
     --- code_info
-    slots: [slot₁/#self#]
+    slots: [slot₁/#self#(called)]
     1   (call core.tuple 1 2)
     2   (call core._apply_iterate top.iterate slot₁/#self# %₁)
     3   (return %₂)
@@ -942,7 +967,7 @@ end
 13  (call core.apply_type core.Vararg core.Any)
 14  (call core.svec %₁₂ %₁₃)
 15  (call core.svec)
-16  SourceLocation::1:1
+16  SourceLocation:1
 17  (call core.svec %₁₄ %₁₅ %₁₆)
 18  (call core.define_method TestMod TestMod.f %₁₇
     --- code_info
@@ -964,18 +989,17 @@ end
 4   (call core.TypeEqOf %₃)
 5   (call core.svec %₄ core.Any core.Any core.Any)
 6   (call core.svec)
-7   SourceLocation::1:1
+7   SourceLocation:1
 8   (call core.svec %₅ %₆ %₇)
 9   (call core.define_method TestMod TestMod.f %₈
     --- code_info
-    slots: [slot₁/#self#(!read) slot₂/x(!read) slot₃/destructured#3 slot₄/w(!read) slot₅/iterstate(single_assign) slot₆/y(!read,single_assign) slot₇/z(!read,single_assign)]
-    1   (call top.indexed_iterate slot₃/destructured#3 1)
-    2   (= slot₆/y (call core.getfield %₁ 1))
-    3   (= slot₅/iterstate (call core.getfield %₁ 2))
-    4   slot₅/iterstate
-    5   (call top.indexed_iterate slot₃/destructured#3 2 %₄)
-    6   (= slot₇/z (call core.getfield %₅ 1))
-    7   (return core.nothing)
+    slots: [slot₁/#self#(!read) slot₂/x(!read) slot₃/#arg#destructured#3 slot₄/w(!read) slot₅/y(!read,single_assign) slot₆/z(!read,single_assign) slot₇/(single_assign)]
+    1   (call top.indexed_iterate slot₃/#arg#destructured#3 1)
+    2   (= slot₅/y (call core.getfield %₁ 1))
+    3   (= slot₇/ (call core.getfield %₁ 2))
+    4   (call top.indexed_iterate slot₃/#arg#destructured#3 2 slot₇/)
+    5   (= slot₆/z (call core.getfield %₄ 1))
+    6   (return core.nothing)
 10  latestworld
 11  TestMod.f
 12  (return %₁₁)
@@ -991,7 +1015,7 @@ end
 4   (call core.TypeEqOf %₃)
 5   (call core.svec %₄)
 6   (call core.svec)
-7   SourceLocation::1:1
+7   SourceLocation:1
 8   (call core.svec %₅ %₆ %₇)
 9   (call core.define_method TestMod TestMod.f %₈
     --- code_info
@@ -1006,12 +1030,12 @@ end
 14  (call core.apply_type core.Vararg %₁₃)
 15  (call core.svec %₁₂ %₁₄)
 16  (call core.svec)
-17  SourceLocation::1:1
+17  SourceLocation:1
 18  (call core.svec %₁₅ %₁₆ %₁₇)
 19  (call core.define_method TestMod TestMod.f %₁₈
     --- code_info
-    slots: [slot₁/#self#(!read) slot₂/destructured#2 slot₃/x(!read,single_assign)]
-    1   (call top.indexed_iterate slot₂/destructured#2 1)
+    slots: [slot₁/#self#(!read) slot₂/#arg#destructured#2 slot₃/x(!read,single_assign)]
+    1   (call top.indexed_iterate slot₂/#arg#destructured#2 1)
     2   (= slot₃/x (call core.getfield %₁ 1))
     3   (return core.nothing)
 20  latestworld
@@ -1022,137 +1046,154 @@ end
 # Error: multiple destructuring in destructured arg
 function f(_,(x...,y...)); end
 #---------------------
-LoweringError:
+syntax: multiple `...` in destructured parameter is ambiguous
+@ :1
 function f(_,(x...,y...)); end
-#            └─────────┘ ── multiple `...` in destructured parameter is ambiguous
+#            └─────────┘
 
 ########################################
 # Error: multiple destructuring in var-destructured arg
 function f(_,(x...,y...)...); end
 #---------------------
-LoweringError:
+syntax: multiple `...` in destructured parameter is ambiguous
+@ :1
 function f(_,(x...,y...)...); end
-#            └─────────┘ ── multiple `...` in destructured parameter is ambiguous
+#            └─────────┘
 
 ########################################
 # Error: type in destructured arg
 function f(_,(x,y::Int)); end
 #---------------------
-LoweringError:
+syntax: cannot have type in destructured argument
+@ :1
 function f(_,(x,y::Int)); end
-#               └────┘ ── cannot have type in destructured argument
+#               └────┘
 
 ########################################
 # Error: type in destructured arg, nested
 function f(_,(x,(y,(z::Int,)))...); end
 #---------------------
-LoweringError:
+syntax: cannot have type in destructured argument
+@ :1
 function f(_,(x,(y,(z::Int,)))...); end
-#                   └────┘ ── cannot have type in destructured argument
+#                   └────┘
 
 ########################################
 # Error: type on splat
 function (_,((a,b)...)::Int); end
 #---------------------
-LoweringError:
+syntax: expected identifier
+@ :1
 function (_,((a,b)...)::Int); end
-#            └──────┘ ── expected identifier
+#            └──────┘
 
 ########################################
 # Error: destructured arg with kw
 function f(_,(x,y=1)); end
 #---------------------
-LoweringError:
+syntax: expected identifier or tuple
+@ :1
 function f(_,(x,y=1)); end
-#               └─┘ ── expected identifier or tuple
+#               └─┘
 
 ########################################
 # Error: destructured arg with ;kw
 function f(_,(;x,y=1)); end
 #---------------------
-LoweringError:
+syntax: expected identifier
+@ :1
 function f(_,(;x,y=1)); end
-#                └─┘ ── expected identifier
+#                └─┘
 
 ########################################
 # Error: destructured arg with other lhs-likes after ; (call)
 function f(_,(;x,y())); end
 #---------------------
-LoweringError:
+syntax: expected identifier
+@ :1
 function f(_,(;x,y())); end
-#                └─┘ ── expected identifier
+#                └─┘
 
 ########################################
 # Error: destructured arg with other lhs-likes after ; (ref)
 function f(_,(;x,y())); end
 #---------------------
-LoweringError:
+syntax: expected identifier
+@ :1
 function f(_,(;x,y())); end
-#                └─┘ ── expected identifier
+#                └─┘
 
 ########################################
 # Error: destructured arg with other lhs-likes after ; (tuple)
 function f(_,(;x,(y,z))); end
 #---------------------
-LoweringError:
+syntax: expected identifier
+@ :1
 function f(_,(;x,(y,z))); end
-#                └───┘ ── expected identifier
+#                └───┘
 
 ########################################
 # Error: destructured arg with other lhs-likes after ; (...)
 function f(_,(;x,y...)); end
 #---------------------
-LoweringError:
+syntax: expected identifier
+@ :1
 function f(_,(;x,y...)); end
-#                └──┘ ── expected identifier
+#                └──┘
 
 ########################################
 # Error: destructuring mixed tuple
 function f(_,(x,;y=1)); end
 #---------------------
-LoweringError:
+syntax: cannot mix tuple `(a,b,c)` and named tuple `(;a,b,c)` syntax
+@ :1
 function f(_,(x,;y=1)); end
-#               └──┘ ── cannot mix tuple `(a,b,c)` and named tuple `(;a,b,c)` syntax
+#               └──┘
 
 ########################################
 # Error: ref in arg tuple (flisp allows this)
 function f(_,(_,x[])); end
 #---------------------
-LoweringError:
+syntax: expected identifier or tuple
+@ :1
 function f(_,(_,x[])); end
-#               └─┘ ── expected identifier or tuple
+#               └─┘
 
 ########################################
 # Error: call in arg tuple (flisp allows this; args ignored)
 function f(_,(_,x(y))); end
 #---------------------
-LoweringError:
+syntax: expected identifier or tuple
+@ :1
 function f(_,(_,x(y))); end
-#               └──┘ ── expected identifier or tuple
+#               └──┘
 
 ########################################
 # Error: curly in arg tuple (flisp allows this)
 function f(_,(_,x{y})); end
 #---------------------
-LoweringError:
+syntax: expected identifier or tuple
+@ :1
 function f(_,(_,x{y})); end
-#               └──┘ ── expected identifier or tuple
+#               └──┘
 
 ########################################
 # Error: splat on non-final default positional arg
 function f(x=1...,y=2); end
 #---------------------
-LoweringError:
+syntax: splat only allowed on final positional default arg
+@ :1
 function f(x=1...,y=2); end
-#            └──┘ ── splat only allowed on final positional default arg
+#            └──┘
 
 ########################################
 # Error: splat on non-final default positional arg 2
 function f(x=(1,2)...,y=(3,4)...); end
 #---------------------
-LoweringError:
+syntax: splat only allowed on final positional default arg
+@ :1
 function f(x=(1,2)...,y=(3,4)...); end
-#            └──────┘ ── splat only allowed on final positional default arg
+#            └──────┘
 
 ########################################
 # Function argument destructuring combined with splats, types and defaults
@@ -1165,7 +1206,7 @@ end
 4   (call core.TypeEqOf %₃)
 5   (call core.svec %₄)
 6   (call core.svec)
-7   SourceLocation::1:1
+7   SourceLocation:1
 8   (call core.svec %₅ %₆ %₇)
 9   (call core.define_method TestMod TestMod.f %₈
     --- code_info
@@ -1178,7 +1219,7 @@ end
 12  (call core.TypeEqOf %₁₁)
 13  (call core.svec %₁₂ core.Any)
 14  (call core.svec)
-15  SourceLocation::1:1
+15  SourceLocation:1
 16  (call core.svec %₁₃ %₁₄ %₁₅)
 17  (call core.define_method TestMod TestMod.f %₁₆
     --- code_info
@@ -1206,7 +1247,7 @@ function f(_, _); end
 4   (call core.TypeEqOf %₃)
 5   (call core.svec %₄ core.Any core.Any)
 6   (call core.svec)
-7   SourceLocation::1:1
+7   SourceLocation:1
 8   (call core.svec %₅ %₆ %₇)
 9   (call core.define_method TestMod TestMod.f %₈
     --- code_info
@@ -1227,14 +1268,14 @@ end
 4   (call core.TypeEqOf %₃)
 5   (call core.svec %₄ core.Any core.Any)
 6   (call core.svec)
-7   SourceLocation::1:1
+7   SourceLocation:1
 8   (call core.svec %₅ %₆ %₇)
 9   (call core.define_method TestMod TestMod.f %₈
     --- code_info
-    slots: [slot₁/#self#(!read) slot₂/destructured#2 slot₃/destructured#3]
-    1   (call top.indexed_iterate slot₂/destructured#2 1)
+    slots: [slot₁/#self#(!read) slot₂/#arg#destructured#2 slot₃/#arg#destructured#3]
+    1   (call top.indexed_iterate slot₂/#arg#destructured#2 1)
     2   (call core.getfield %₁ 1)
-    3   (call top.indexed_iterate slot₃/destructured#3 1)
+    3   (call top.indexed_iterate slot₃/#arg#destructured#3 1)
     4   (call core.getfield %₃ 1)
     5   (return core.nothing)
 10  latestworld
@@ -1253,7 +1294,7 @@ end
 4   (call core.TypeEqOf %₃)
 5   (call core.svec %₄ core.Any core.Any core.Any)
 6   (call core.svec)
-7   SourceLocation::1:1
+7   SourceLocation:1
 8   (call core.svec %₅ %₆ %₇)
 9   (call core.define_method TestMod TestMod.f %₈
     --- code_info
@@ -1279,9 +1320,10 @@ function f_bad_nospecialize(@nospecialize(x)=1); end
 # Error: nospecialize should be outermost expr in arg
 function f_bad_nospecialize(;@nospecialize(x)=1); end
 #---------------------
-LoweringError:
+syntax: expected identifier or `identifier::type`
+@ :1
 function f_bad_nospecialize(;@nospecialize(x)=1); end
-#                            └──────────────┘ ── expected identifier or `identifier::type`
+#                            └──────────────┘
 
 ########################################
 # FIXME: Error: nospecialize should be outermost expr in arg
@@ -1295,25 +1337,46 @@ function f_bad_nospecialize(@nospecialize(x)...); end
 # Error: nospecialize should be outermost expr in arg
 function f_bad_nospecialize(;@nospecialize(x)...); end
 #---------------------
-LoweringError:
+syntax: expected identifier
+@ :1
 function f_bad_nospecialize(;@nospecialize(x)...); end
-#                            └──────────────┘ ── expected identifier
+#                            └──────────────┘
 
 ########################################
 # Error: nospecialize should be outermost expr in arg
 function f_bad_nospecialize(@nospecialize(x)::T); end
 #---------------------
-LoweringError:
+syntax: expected identifier
+@ :1
 function f_bad_nospecialize(@nospecialize(x)::T); end
-#                           └──────────────┘ ── expected identifier
+#                           └──────────────┘
 
 ########################################
 # Error: nospecialize should be outermost expr in arg
 function f_bad_nospecialize(;@nospecialize(x)::T); end
 #---------------------
-LoweringError:
+syntax: expected identifier
+@ :1
 function f_bad_nospecialize(;@nospecialize(x)::T); end
-#                            └──────────────┘ ── expected identifier
+#                            └──────────────┘
+
+########################################
+# Error: nospecialize wrapping function is invalid
+@nospecialize function f_bad_nospecialize(); end
+#---------------------
+syntax: `nospecialize` cannot wrap a function definition; apply it to individual arguments, e.g. `function f(@nospecialize(x)); end`
+@ :1
+@nospecialize function f_bad_nospecialize(); end
+#             └────────────────────────────────┘
+
+########################################
+# Error: nospecialize wrapping non-arg assignment is invalid
+@nospecialize x = 1
+#---------------------
+syntax: expected identifier
+@ :1
+@nospecialize x = 1
+#            └────┘
 
 ########################################
 # Function return without arguments
@@ -1328,7 +1391,7 @@ end
 4   (call core.TypeEqOf %₃)
 5   (call core.svec %₄)
 6   (call core.svec)
-7   SourceLocation::1:1
+7   SourceLocation:1
 8   (call core.svec %₅ %₆ %₇)
 9   (call core.define_method TestMod TestMod.f %₈
     --- code_info
@@ -1352,7 +1415,7 @@ end
 4   (call core.TypeEqOf %₃)
 5   (call core.svec %₄)
 6   (call core.svec)
-7   SourceLocation::1:1
+7   SourceLocation:1
 8   (call core.svec %₅ %₆ %₇)
 9   (call core.define_method TestMod TestMod.f %₈
     --- code_info
@@ -1379,7 +1442,7 @@ end
 6   (call core.TypeEqOf %₅)
 7   (call core.svec %₆)
 8   (call core.svec)
-9   SourceLocation:nothing:4:0
+9   SourceLocation:4
 10  (call core.svec %₇ %₈ %₉)
 11  (call core.define_method TestMod TestMod.f %₁₀
     --- code_info
@@ -1390,7 +1453,7 @@ end
 14  (= slot₁/val %₁₃)
 15  (call Base.Docs.Binding TestMod :f)
 16  (call Core.svec "some docs\n")
-17  (call Dict{Symbol, Any} :path => "none" :linenumber => 1 :module => TestMod)
+17  (call Dict{Symbol, Any} :path => "" :linenumber => 1 :module => TestMod)
 18  (call Base.Docs.docstr %₁₆ %₁₇)
 19  TestMod.Union
 20  TestMod.Tuple
@@ -1415,7 +1478,7 @@ end
 3   TestMod.T
 4   (call core.svec %₃)
 5   (call core.svec)
-6   SourceLocation:nothing:4:0
+6   SourceLocation:4
 7   (call core.svec %₄ %₅ %₆)
 8   (call core.define_method TestMod core.nothing %₇
     --- code_info
@@ -1425,7 +1488,7 @@ end
 10  (= slot₁/val core.nothing)
 11  (call Base.Docs.Binding TestMod :T)
 12  (call Core.svec "some docs\n")
-13  (call Dict{Symbol, Any} :path => "none" :linenumber => 1 :module => TestMod)
+13  (call Dict{Symbol, Any} :path => "" :linenumber => 1 :module => TestMod)
 14  (call Base.Docs.docstr %₁₂ %₁₃)
 15  TestMod.Union
 16  TestMod.Tuple
@@ -1465,7 +1528,7 @@ end
 12  TestMod.Float64
 13  (call core.svec %₆ %₇ %₈ %₁₀ %₁₁ %₁₂)
 14  (call core.svec)
-15  SourceLocation::1:1
+15  SourceLocation:1
 16  (call core.svec %₁₃ %₁₄ %₁₅)
 17  (call core.define_method TestMod TestMod.#f_kw_simple#kw_body#1 %₁₆
     --- code_info
@@ -1478,7 +1541,7 @@ end
 20  (call core.TypeEqOf %₁₉)
 21  (call core.svec %₂₀)
 22  (call core.svec)
-23  SourceLocation::1:1
+23  SourceLocation:1
 24  (call core.svec %₂₁ %₂₂ %₂₃)
 25  (call core.define_method TestMod TestMod.f_kw_simple %₂₄
     --- code_info
@@ -1493,7 +1556,7 @@ end
 29  TestMod.Int
 30  (call core.svec %₂₈ %₂₉)
 31  (call core.svec)
-32  SourceLocation::1:1
+32  SourceLocation:1
 33  (call core.svec %₃₀ %₃₁ %₃₂)
 34  (call core.define_method TestMod TestMod.f_kw_simple %₃₃
     --- code_info
@@ -1507,7 +1570,7 @@ end
 39  TestMod.Float64
 40  (call core.svec %₃₇ %₃₈ %₃₉)
 41  (call core.svec)
-42  SourceLocation::1:1
+42  SourceLocation:1
 43  (call core.svec %₄₀ %₄₁ %₄₂)
 44  (call core.define_method TestMod TestMod.f_kw_simple %₄₃
     --- code_info
@@ -1521,7 +1584,7 @@ end
 48  (call core.TypeEqOf %₄₇)
 49  (call core.svec %₄₆ core.NamedTuple %₄₈)
 50  (call core.svec)
-51  SourceLocation::1:1
+51  SourceLocation:1
 52  (call core.svec %₄₉ %₅₀ %₅₁)
 53  (call core.define_method TestMod TestMod.f_kw_simple %₅₂
     --- code_info
@@ -1537,7 +1600,7 @@ end
 58  TestMod.Int
 59  (call core.svec %₅₅ core.NamedTuple %₅₇ %₅₈)
 60  (call core.svec)
-61  SourceLocation::1:1
+61  SourceLocation:1
 62  (call core.svec %₅₉ %₆₀ %₆₁)
 63  (call core.define_method TestMod TestMod.f_kw_simple %₆₂
     --- code_info
@@ -1552,7 +1615,7 @@ end
 69  TestMod.Float64
 70  (call core.svec %₆₅ core.NamedTuple %₆₇ %₆₈ %₆₉)
 71  (call core.svec)
-72  SourceLocation::1:1
+72  SourceLocation:1
 73  (call core.svec %₇₀ %₇₁ %₇₂)
 74  (call core.define_method TestMod TestMod.f_kw_simple %₇₃
     --- code_info
@@ -1689,7 +1752,7 @@ end
 9   (call core.TypeEqOf %₈)
 10  (call core.svec %₆ %₇ %₉)
 11  (call core.svec)
-12  SourceLocation::1:1
+12  SourceLocation:1
 13  (call core.svec %₁₀ %₁₁ %₁₂)
 14  (call core.define_method TestMod TestMod.#f_kw_slurp_simple#kw_body#2 %₁₃
     --- code_info
@@ -1702,7 +1765,7 @@ end
 17  (call core.TypeEqOf %₁₆)
 18  (call core.svec %₁₇)
 19  (call core.svec)
-20  SourceLocation::1:1
+20  SourceLocation:1
 21  (call core.svec %₁₈ %₁₉ %₂₀)
 22  (call core.define_method TestMod TestMod.f_kw_slurp_simple %₂₁
     --- code_info
@@ -1718,14 +1781,14 @@ end
 26  (call core.TypeEqOf %₂₅)
 27  (call core.svec %₂₄ core.NamedTuple %₂₆)
 28  (call core.svec)
-29  SourceLocation::1:1
+29  SourceLocation:1
 30  (call core.svec %₂₇ %₂₈ %₂₉)
 31  (call core.define_method TestMod TestMod.f_kw_slurp_simple %₃₀
     --- code_info
-    slots: [slot₁/#unused#(!read) slot₂/kws slot₃/#self#]
-    1   (call top.pairs slot₂/kws)
+    slots: [slot₁/#unused#(!read) slot₂/kws slot₃/#self# slot₄/all_kws...(single_assign)]
+    1   (= slot₄/all_kws... (call top.pairs slot₂/kws))
     2   TestMod.#f_kw_slurp_simple#kw_body#2
-    3   (call %₂ %₁ slot₃/#self#)
+    3   (call %₂ slot₄/all_kws... slot₃/#self#)
     4   (return %₃)
 32  latestworld
 33  TestMod.f_kw_slurp_simple
@@ -1748,7 +1811,7 @@ end
 9   (call core.TypeEqOf %₈)
 10  (call core.svec %₆ core.Any %₇ %₉)
 11  (call core.svec)
-12  SourceLocation::1:1
+12  SourceLocation:1
 13  (call core.svec %₁₀ %₁₁ %₁₂)
 14  (call core.define_method TestMod TestMod.#f_kw_slurp#kw_body#3 %₁₃
     --- code_info
@@ -1761,7 +1824,7 @@ end
 17  (call core.TypeEqOf %₁₆)
 18  (call core.svec %₁₇)
 19  (call core.svec)
-20  SourceLocation::1:1
+20  SourceLocation:1
 21  (call core.svec %₁₈ %₁₉ %₂₀)
 22  (call core.define_method TestMod TestMod.f_kw_slurp %₂₁
     --- code_info
@@ -1778,11 +1841,11 @@ end
 26  (call core.TypeEqOf %₂₅)
 27  (call core.svec %₂₄ core.NamedTuple %₂₆)
 28  (call core.svec)
-29  SourceLocation::1:1
+29  SourceLocation:1
 30  (call core.svec %₂₇ %₂₈ %₂₉)
 31  (call core.define_method TestMod TestMod.f_kw_slurp %₃₀
     --- code_info
-    slots: [slot₁/#unused#(!read) slot₂/kws slot₃/#self# slot₄/x(!read) slot₅/#kwtmp#]
+    slots: [slot₁/#unused#(!read) slot₂/kws slot₃/#self# slot₄/x(!read) slot₅/#kwtmp# slot₆/non_x_kws...(single_assign)]
     1   (newvar slot₄/x)
     2   (newvar slot₅/#kwtmp#)
     3   (call core.isdefined slot₂/kws :x)
@@ -1795,9 +1858,9 @@ end
     10  (call core.tuple :x)
     11  (call core.apply_type core.NamedTuple %₁₀)
     12  (call top.structdiff slot₂/kws %₁₁)
-    13  (call top.pairs %₁₂)
+    13  (= slot₆/non_x_kws... (call top.pairs %₁₂))
     14  TestMod.#f_kw_slurp#kw_body#3
-    15  (call %₁₄ %₉ %₁₃ slot₃/#self#)
+    15  (call %₁₄ %₉ slot₆/non_x_kws... slot₃/#self#)
     16  (return %₁₅)
 32  latestworld
 33  TestMod.f_kw_slurp
@@ -1823,7 +1886,7 @@ end
 9   (call core.TypeEqOf %₈)
 10  (call core.svec %₆ core.Any core.Any %₇ %₉)
 11  (call core.svec)
-12  SourceLocation::1:1
+12  SourceLocation:1
 13  (call core.svec %₁₀ %₁₁ %₁₂)
 14  (call core.define_method TestMod TestMod.#f_kw_slurp_dep#kw_body#4 %₁₃
     --- code_info
@@ -1836,7 +1899,7 @@ end
 17  (call core.TypeEqOf %₁₆)
 18  (call core.svec %₁₇)
 19  (call core.svec)
-20  SourceLocation::1:1
+20  SourceLocation:1
 21  (call core.svec %₁₈ %₁₉ %₂₀)
 22  (call core.define_method TestMod TestMod.f_kw_slurp_dep %₂₁
     --- code_info
@@ -1856,11 +1919,11 @@ end
 26  (call core.TypeEqOf %₂₅)
 27  (call core.svec %₂₄ core.NamedTuple %₂₆)
 28  (call core.svec)
-29  SourceLocation::1:1
+29  SourceLocation:1
 30  (call core.svec %₂₇ %₂₈ %₂₉)
 31  (call core.define_method TestMod TestMod.f_kw_slurp_dep %₃₀
     --- code_info
-    slots: [slot₁/#unused#(!read) slot₂/kws slot₃/#self# slot₄/#kwtmp# slot₅/a(single_assign) slot₆/b(single_assign)]
+    slots: [slot₁/#unused#(!read) slot₂/kws slot₃/#self# slot₄/#kwtmp# slot₅/a(single_assign) slot₆/b(single_assign) slot₇/kws...(single_assign)]
     1   (newvar slot₄/#kwtmp#)
     2   (call core.isdefined slot₂/kws :a)
     3   (gotoifnot %₂ label₆)
@@ -1880,9 +1943,9 @@ end
     17  (call core.tuple :a :b)
     18  (call core.apply_type core.NamedTuple %₁₇)
     19  (call top.structdiff slot₂/kws %₁₈)
-    20  (call top.pairs %₁₉)
+    20  (= slot₇/kws... (call top.pairs %₁₉))
     21  TestMod.#f_kw_slurp_dep#kw_body#4
-    22  (call %₂₁ slot₅/a slot₆/b %₂₀ slot₃/#self#)
+    22  (call %₂₁ slot₅/a slot₆/b slot₇/kws... slot₃/#self#)
     23  (return %₂₂)
 32  latestworld
 33  TestMod.f_kw_slurp_dep
@@ -1910,7 +1973,7 @@ end
 10  (call core.TypeEqOf %₉)
 11  (call core.svec %₈ %₆ %₅ %₁₀ %₅)
 12  (call core.svec %₅ %₆)
-13  SourceLocation::1:1
+13  SourceLocation:1
 14  (call core.svec %₁₁ %₁₂ %₁₃)
 15  (call core.define_method TestMod TestMod.#f_kw_sparams#kw_body#5 %₁₄
     --- code_info
@@ -1926,7 +1989,7 @@ end
 19  (call core.TypeEqOf %₁₈)
 20  (call core.svec %₁₉ %₁₇)
 21  (call core.svec %₁₇)
-22  SourceLocation::1:1
+22  SourceLocation:1
 23  (call core.svec %₂₀ %₂₁ %₂₂)
 24  (call core.define_method TestMod TestMod.f_kw_sparams %₂₃
     --- code_info
@@ -1943,7 +2006,7 @@ end
 29  (call core.TypeEqOf %₂₈)
 30  (call core.svec %₂₇ core.NamedTuple %₂₉ %₂₆)
 31  (call core.svec %₂₆)
-32  SourceLocation::1:1
+32  SourceLocation:1
 33  (call core.svec %₃₀ %₃₁ %₃₂)
 34  (call core.define_method TestMod TestMod.f_kw_sparams %₃₃
     --- code_info
@@ -2004,24 +2067,24 @@ end
 9   (call core.TypeEqOf %₈)
 10  (call core.svec %₆ core.Any core.Any %₇ %₉ core.Any)
 11  (call core.svec)
-12  SourceLocation::1:1
+12  SourceLocation:1
 13  (call core.svec %₁₀ %₁₁ %₁₂)
 14  (call core.define_method TestMod TestMod.#f_kw_slurp#kw_body#6 %₁₃
     --- code_info
-    slots: [slot₁/#f_kw_slurp#kw_body#6(!read) slot₂/kw1(nospecialize,!read) slot₃/kw2(nospecialize,!read) slot₄/restkw(nospecialize,!read) slot₅/#self#(!read) slot₆/a(nospecialize,!read)]
-    1   (meta :nospecialize slot₂/kw1 slot₃/kw2 slot₄/restkw slot₆/a)
-    2   (meta :nkw 3)
+    slots: [slot₁/#f_kw_slurp#kw_body#6(!read) slot₂/kw1(!read) slot₃/kw2(!read) slot₄/restkw(!read) slot₅/#self#(!read) slot₆/a(!read)]
+    1   (meta :nkw 3)
+    2   (meta :nospecialize)
     3   (return core.nothing)
 15  latestworld
 16  TestMod.f_kw_slurp
 17  (call core.TypeEqOf %₁₆)
 18  (call core.svec %₁₇ core.Any)
 19  (call core.svec)
-20  SourceLocation::1:1
+20  SourceLocation:1
 21  (call core.svec %₁₈ %₁₉ %₂₀)
 22  (call core.define_method TestMod TestMod.f_kw_slurp %₂₁
     --- code_info
-    slots: [slot₁/#self# slot₂/a(nospecialize)]
+    slots: [slot₁/#self# slot₂/a]
     1   (meta :nospecialize)
     2   TestMod.#f_kw_slurp#kw_body#6
     3   (call core.UndefKeywordError :kw1)
@@ -2036,15 +2099,15 @@ end
 26  (call core.TypeEqOf %₂₅)
 27  (call core.svec %₂₄ core.NamedTuple %₂₆ core.Any)
 28  (call core.svec)
-29  SourceLocation::1:1
+29  SourceLocation:1
 30  (call core.svec %₂₇ %₂₈ %₂₉)
 31  (call core.define_method TestMod TestMod.f_kw_slurp %₃₀
     --- code_info
-    slots: [slot₁/#unused#(!read) slot₂/kws slot₃/#self# slot₄/a(nospecialize) slot₅/kw1(!read) slot₆/kw2(!read) slot₇/#kwtmp#]
-    1   (meta :nospecialize slot₄/a)
-    2   (newvar slot₅/kw1)
-    3   (newvar slot₆/kw2)
-    4   (newvar slot₇/#kwtmp#)
+    slots: [slot₁/#unused#(!read) slot₂/kws slot₃/#self# slot₄/a slot₅/kw1(!read) slot₆/kw2(!read) slot₇/#kwtmp# slot₈/restkw...(single_assign)]
+    1   (newvar slot₅/kw1)
+    2   (newvar slot₆/kw2)
+    3   (newvar slot₇/#kwtmp#)
+    4   (meta :nospecialize)
     5   (call core.isdefined slot₂/kws :kw1)
     6   (gotoifnot %₅ label₉)
     7   (= slot₇/#kwtmp# (call core.getfield slot₂/kws :kw1))
@@ -2061,9 +2124,9 @@ end
     18  (call core.tuple :kw1 :kw2)
     19  (call core.apply_type core.NamedTuple %₁₈)
     20  (call top.structdiff slot₂/kws %₁₉)
-    21  (call top.pairs %₂₀)
+    21  (= slot₈/restkw... (call top.pairs %₂₀))
     22  TestMod.#f_kw_slurp#kw_body#6
-    23  (call %₂₂ %₁₁ %₁₇ %₂₁ slot₃/#self# slot₄/a)
+    23  (call %₂₂ %₁₁ %₁₇ slot₈/restkw... slot₃/#self# slot₄/a)
     24  (return %₂₃)
 32  latestworld
 33  TestMod.f_kw_slurp
@@ -2074,9 +2137,10 @@ end
 function f_kw_destruct(; (x,y)=10)
 end
 #---------------------
-LoweringError:
+syntax: expected identifier or `identifier::type`
+@ :1
 function f_kw_destruct(; (x,y)=10)
-#                        └───┘ ── expected identifier or `identifier::type`
+#                        └───┘
 end
 
 ########################################
@@ -2084,9 +2148,10 @@ end
 function f_kw_slurp_default(; kws...=def)
 end
 #---------------------
-LoweringError:
+syntax: expected identifier or `identifier::type`
+@ :1
 function f_kw_slurp_default(; kws...=def)
-#                             └────┘ ── expected identifier or `identifier::type`
+#                             └────┘
 end
 
 ########################################
@@ -2094,9 +2159,10 @@ end
 function f_kw_slurp_type(; kws::T...)
 end
 #---------------------
-LoweringError:
+syntax: keyword parameter with `...` may not be given a type
+@ :1
 function f_kw_slurp_type(; kws::T...)
-#                          └────┘ ── keyword parameter with `...` may not be given a type
+#                          └────┘
 end
 
 ########################################
@@ -2104,9 +2170,10 @@ end
 function f_kw_slurp_not_last(; kws..., x=1)
 end
 #---------------------
-LoweringError:
+syntax: `...` may only be used for the final keyword parameter
+@ :1
 function f_kw_slurp_not_last(; kws..., x=1)
-#                              └────┘ ── `...` may only be used for the final keyword parameter
+#                              └────┘
 end
 
 ########################################
@@ -2117,13 +2184,14 @@ function foo()
     end
 end
 #---------------------
-LoweringError:
+syntax: if-generated requires both true and false cases
+@ :2
 function foo()
 #   ┌────────────
     if @generated
         1
     end
-#─────┘ ── if-generated requires both true and false cases
+#─────┘
 end
 
 ########################################
@@ -2140,9 +2208,9 @@ end
 6   latestworld
 7   TestMod.#f_only_generated@generator##0
 8   (call core.TypeEqOf %₇)
-9   (call core.svec %₈ JuliaSyntax.SyntaxContext core.Any core.Any core.Any)
+9   (call core.svec %₈ SyntaxContext core.Any core.Any core.Any)
 10  (call core.svec)
-11  SourceLocation::1:1
+11  SourceLocation:1
 12  (call core.svec %₉ %₁₀ %₁₁)
 13  (call core.define_method TestMod TestMod.#f_only_generated@generator##0 %₁₂
     --- code_info
@@ -2150,20 +2218,22 @@ end
     1   (meta :nospecialize slot₃/#self# slot₄/x slot₅/y)
     2   TestMod.generator_code
     3   (call %₂ slot₄/x slot₅/y)
-    4   (call core.tuple %₃)
-    5   (call JuliaLowering.interpolate_syntax (syntaxinert (block (syntaxunquote (block (call generator_code x y))))) %₄)
-    6   (return %₅)
+    4   (call JuliaLowering.generated_assert_syntax %₃)
+    5   (call core.svec %₄)
+    6   (call core.svec %₅)
+    7   (call JuliaLowering.interpolate_syntax (syntaxinert (block (syntaxunquote (call JuliaLowering.generated_assert_syntax (block (call generator_code x y)))))) %₆)
+    8   (return %₇)
 14  latestworld
 15  TestMod.f_only_generated
 16  (call core.TypeEqOf %₁₅)
 17  (call core.svec %₁₆ core.Any core.Any)
 18  (call core.svec)
-19  SourceLocation::1:1
+19  SourceLocation:1
 20  (call core.svec %₁₇ %₁₈ %₁₉)
 21  (call core.define_method TestMod TestMod.f_only_generated %₂₀
     --- code_info
     slots: [slot₁/#self#(!read) slot₂/x(!read) slot₃/y(!read)]
-    1   (meta :generated (new JuliaLowering.GeneratedFunctionStub SyntaxContext(#=omitted=#) TestMod.#f_only_generated@generator##0 SourceRef::1:1 (call core.svec :#self# :x :y) (call core.svec)))
+    1   (meta :generated (new Base.SyntaxGeneratedFunctionStub SyntaxContext(#=omitted=#) #f_only_generated@generator##0 SourceRef:1 (call core.svec :#self# :x :y) (call core.svec)))
     2   (meta :generated_only)
     3   (return core.nothing)
 22  latestworld
@@ -2192,37 +2262,37 @@ end
 6   latestworld
 7   TestMod.#f_partially_generated@generator##0
 8   (call core.TypeEqOf %₇)
-9   (call core.svec %₈ JuliaSyntax.SyntaxContext core.Any core.Any core.Any)
+9   (call core.svec %₈ SyntaxContext core.Any core.Any core.Any)
 10  (call core.svec)
-11  SourceLocation::1:1
+11  SourceLocation:1
 12  (call core.svec %₉ %₁₀ %₁₁)
 13  (call core.define_method TestMod TestMod.#f_partially_generated@generator##0 %₁₂
     --- code_info
     slots: [slot₁/#self#(!read) slot₂/__context__(!read) slot₃/#self#(nospecialize,!read) slot₄/x(nospecialize,!read) slot₅/y(nospecialize,!read)]
     1   (meta :nospecialize slot₃/#self# slot₄/x slot₅/y)
-    2   (call JuliaLowering.interpolate_expr (inert (block (= maybe_gen_stuff (call some_gen_stuff x y)))))
-    3   (call core.tuple %₂)
-    4   (call JuliaLowering.interpolate_syntax (syntaxinert (block (= nongen_stuff (call bothgen x y)) (syntaxunquote (block (call JuliaLowering.interpolate_expr (inert (block (= maybe_gen_stuff (call some_gen_stuff x y))))))) (tuple nongen_stuff maybe_gen_stuff))) %₃)
-    5   (return %₄)
+    2   (copyast (inert (block (= maybe_gen_stuff (call some_gen_stuff x y)))))
+    3   (call JuliaLowering.generated_assert_syntax %₂)
+    4   (call core.svec %₃)
+    5   (call core.svec %₄)
+    6   (call JuliaLowering.interpolate_syntax (syntaxinert (block (= nongen_stuff (call bothgen x y)) (syntaxunquote (call JuliaLowering.generated_assert_syntax (block (copyast (inert (block (= maybe_gen_stuff (call some_gen_stuff x y)))))))) (tuple nongen_stuff maybe_gen_stuff))) %₅)
+    7   (return %₆)
 14  latestworld
 15  TestMod.f_partially_generated
 16  (call core.TypeEqOf %₁₅)
 17  (call core.svec %₁₆ core.Any core.Any)
 18  (call core.svec)
-19  SourceLocation::1:1
+19  SourceLocation:1
 20  (call core.svec %₁₇ %₁₈ %₁₉)
 21  (call core.define_method TestMod TestMod.f_partially_generated %₂₀
     --- code_info
     slots: [slot₁/#self#(!read) slot₂/x slot₃/y slot₄/maybe_gen_stuff(single_assign) slot₅/nongen_stuff(single_assign)]
-    1   (meta :generated (new JuliaLowering.GeneratedFunctionStub SyntaxContext(#=omitted=#) TestMod.#f_partially_generated@generator##0 SourceRef::1:37 (call core.svec :#self# :x :y) (call core.svec)))
+    1   (meta :generated (new Base.SyntaxGeneratedFunctionStub SyntaxContext(#=omitted=#) #f_partially_generated@generator##0 SourceRef:1 (call core.svec :#self# :x :y) (call core.svec)))
     2   TestMod.bothgen
     3   (= slot₅/nongen_stuff (call %₂ slot₂/x slot₃/y))
     4   TestMod.some_nongen_stuff
     5   (= slot₄/maybe_gen_stuff (call %₄ slot₂/x slot₃/y))
-    6   slot₅/nongen_stuff
-    7   slot₄/maybe_gen_stuff
-    8   (call core.tuple %₆ %₇)
-    9   (return %₈)
+    6   (call core.tuple slot₅/nongen_stuff slot₄/maybe_gen_stuff)
+    7   (return %₆)
 22  latestworld
 23  TestMod.f_partially_generated
 24  (return %₂₃)
@@ -2231,6 +2301,7 @@ end
 # Error: juxtapose-assignment
 4a = 1
 #---------------------
-LoweringError:
+syntax: expected identifier or `identifier::type`
+@ :1
 4a = 1
-╙ ── expected identifier or `identifier::type`
+⊔

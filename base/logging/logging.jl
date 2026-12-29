@@ -116,10 +116,15 @@ The log level provides a key against which potential log records may be
 filtered, before any other work is done to construct the log record data
 structure itself.
 
+The numeric level is available with `convert(Int32, level)`.
+
 # Examples
 ```jldoctest; setup = :(import Logging)
 julia> Logging.LogLevel(0) == Logging.Info
 true
+
+julia> convert(Int32, Logging.Warn)
+1000
 ```
 """
 struct LogLevel
@@ -704,7 +709,7 @@ function handle_message(logger::SimpleLogger, level::LogLevel, message, _module,
     if maxlog isa Core.BuiltinInts
         @lock logger.lock begin
             remaining = get!(logger.message_limits, id, Int(maxlog)::Int)
-            remaining == 0 && return
+            remaining <= 0 && return
             logger.message_limits[id] = remaining - 1
         end
     end

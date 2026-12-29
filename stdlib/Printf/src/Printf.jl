@@ -1,6 +1,10 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 """
-The `Printf` module provides formatted output functions similar to the C standard library's `printf`. It allows formatted printing to an output stream or to a string.
+    Printf
+
+Formatted output in the style of C's `printf`. [`@printf`](@ref) prints and
+[`@sprintf`](@ref) returns a string, while [`Printf.Format`](@ref) and
+[`Printf.format`](@ref) work with formats made at run time.
 """
 module Printf
 
@@ -132,7 +136,7 @@ function Format(f::AbstractString)
     numarguments = 0
 
     b = 0x00
-    local last_percent_pos
+    last_percent_pos = 0
 
     # skip ahead to first format specifier
     while pos <= len
@@ -240,8 +244,8 @@ function Format(f::AbstractString)
         # parse type
         !(b in b"diouxXDOUeEfFgGaAcCsSpn") && throw(InvalidFormatStringError("'$(Char(b))' is not a valid type specifier", f, last_percent_pos, pos-1))
         type = Val{Char(b)}
-        if type <: Ints && precision > 0
-            # note - we should also set zero to false if dynamic precision > 0
+        if type <: Ints && parsedprecdigits && !dynamic_precision
+            # note - we should also set zero to false if dynamic precision >= 0
             # this is taken care of in fmt() for Ints
             zero = false
         elseif (type <: Strings || type <: Chars) && !parsedprecdigits
@@ -302,7 +306,9 @@ end
     end
     if spec.dynamic_precision
         precision = args[argp]::Integer
-        if zero && T <: Ints && precision > 0
+        if precision < 0
+            precision = T <: Ints ? 0 : T <: Floats && !(T <: HexBases) ? 6 : -1
+        elseif zero && T <: Ints
             zero = false
         end
         argp += 1
@@ -338,7 +344,8 @@ end
 # strings
 function fmt(buf, pos, arg, spec::Spec{T}) where {T <: Strings}
     leftalign, hash, width, prec = spec.leftalign, spec.hash, spec.width, spec.precision
-    str = string(arg)
+    # a zero-width character, like a newline, would fit into a precision of 0
+    str = prec == 0 ? "" : string(arg)
     slen = textwidth(str)::Int + (hash ? arg isa AbstractString ? 2 : 1 : 0)
     op = p = prec == -1 ? slen : min(slen, prec)
     if !leftalign && width > p
@@ -347,7 +354,7 @@ function fmt(buf, pos, arg, spec::Spec{T}) where {T <: Strings}
             pos += 1
         end
     end
-    if hash
+    if hash && p > 0
         if arg isa Symbol
             buf[pos] = UInt8(':')
             pos += 1
@@ -421,21 +428,10 @@ function fmt(buf, pos, arg, spec::Spec{T}) where {T <: Ints}
         buf[pos + 1] = UInt8('X')
         pos += 2
     end
-    if zero && arglen2 < width
-        for _ = 1:(width - arglen2)
-            buf[pos] = UInt8('0')
-            pos += 1
-        end
-    elseif n < prec
-        for _ = 1:(prec - n)
-            buf[pos] = UInt8('0')
-            pos += 1
-        end
-    elseif arglen < arglen2
-        for _ = 1:(arglen2 - arglen)
-            buf[pos] = UInt8('0')
-            pos += 1
-        end
+    # `%p` can have both the `0` flag and a precision
+    for _ = 1:max(prec - n, zero && width > arglen ? width - arglen : 0)
+        buf[pos] = UInt8('0')
+        pos += 1
     end
     while i > 0
         @inbounds buf[pos + i - 1] = bs == 16 ?
@@ -488,8 +484,8 @@ tofloat(x::Base.IEEEFloat) = x
 tofloat(x::BigFloat) = x
 
 _snprintf(ptr, siz, str, arg) =
-    @ccall "libmpfr".mpfr_snprintf(ptr::Ptr{UInt8}, siz::Csize_t, str::Ptr{UInt8};
-                                   arg::Ref{BigFloat})::Cint
+    @ccall gc_safe=true Base.MPFR.libmpfr.mpfr_snprintf(ptr::Ptr{UInt8}, siz::Csize_t, str::Ptr{UInt8};
+                                             arg::Ref{BigFloat})::Cint
 
 # Arbitrary constant for a maximum number of bytes we want to output for a BigFloat.
 # 8KiB seems like a reasonable default. Larger BigFloat representations should probably
@@ -504,13 +500,15 @@ function fmt(buf, pos, arg, spec::Spec{T}) where {T <: Floats}
     if x isa BigFloat
         if isfinite(x)
             GC.@preserve buf begin
-                siz = length(buf) - pos + 1
+                # only use what is reserved for `arg`, the rest is for what follows
+                # (which can overwrite the NUL at the end)
+                siz = min(length(buf) - pos + 1, plength(spec, arg) + 1)
                 str = string(spec; modifier="R")
                 required_length = _snprintf(pointer(buf, pos), siz, str, x)
-                if required_length > siz
+                if required_length >= siz
                     required_length > __BIG_FLOAT_MAX__ &&
                         throw(ArgumentError("The given BigFloat requires $required_length bytes to be printed, which is more than the maximum of $__BIG_FLOAT_MAX__ bytes supported."))
-                    resize!(buf, required_length + 1)
+                    resize!(buf, length(buf) + required_length + 1 - siz)
                     required_length = _snprintf(pointer(buf, pos), required_length + 1, str, x)
                 end
                 required_length > 0 || throw(ArgumentError("The given BigFloat would produce less than the maximum allowed number of bytes $__BIG_FLOAT_MAX__, but still couldn't be printed fully for an unknown reason."))
@@ -581,7 +579,7 @@ function fmt(buf, pos, arg, spec::Spec{T}) where {T <: Floats}
             if arg == 0
                 buf[newpos] = UInt8('0')
                 newpos += 1
-                if prec > 0
+                if prec > 0 || hash
                     buf[newpos] = UInt8('.')
                     newpos += 1
                     while prec > 0
@@ -596,7 +594,8 @@ function fmt(buf, pos, arg, spec::Spec{T}) where {T <: Floats}
                 newpos += 3
             else
                 if prec > -1
-                    s, p = frexp(x)
+                    # scale in Float64, since ldexp(s, 1 + sigbits) can overflow narrower types
+                    s, p = frexp(Float64(x))
                     sigbits = 4 * min(prec, 13)
                     s = 0.25 * round(ldexp(s, 1 + sigbits))
                     # ensure last 2 exponent bits either 01 or 10
@@ -642,6 +641,8 @@ function fmt(buf, pos, arg, spec::Spec{T}) where {T <: Floats}
                 newpos += n
             end
         end
+    else
+        error("$T is not a valid float type specifier")
     end
     if newpos - pos < width
         # need to pad
@@ -655,7 +656,8 @@ function fmt(buf, pos, arg, spec::Spec{T}) where {T <: Floats}
             # right aligned
             n = width - (newpos - pos)
             if zero && isfinite(x)
-                ex = (arg < 0 || (plus | space)) + (T <: Union{Val{'a'}, Val{'A'}} ? 2 : 0)
+                # check the written sign rather than `arg < 0`, which is false for -0.0
+                ex = (buf[pos] == UInt8('-') || (plus | space)) + (T <: Union{Val{'a'}, Val{'A'}} ? 2 : 0)
                 so = pos + ex
                 len = (newpos - pos) - ex
                 copyto!(buf, so + n, buf, so, len)
@@ -679,14 +681,17 @@ end
 fmt(buf, pos, arg, spec::Spec{Pointer}) = fmt(buf, pos, UInt64(arg), ptrfmt(spec, arg))
 
 # position counters
-function fmt(buf, pos, arg::Ref{<:Integer}, ::Spec{PositionCounter})
+function fmt(_, pos, arg::Ref{<:Integer}, ::Spec{PositionCounter})
     arg[] = pos - 1
     pos
 end
 
-# old Printf compat
-function fix_dec end
-function ini_dec end
+# old Printf compat: a number type formatted with `fmtfallback` implements these, which
+# write the decimal digits of `x` to `buf` and return `(ndigits, pt, neg)`, where the
+# decimal point follows the first `pt` digits and `neg` is the sign of `x`.
+# `fix_dec` rounds `x` to `prec` digits after the point and `ini_dec` to `n` significant digits.
+fix_dec(x, prec, buf) = throw(MethodError(fix_dec, (x, prec, buf)))
+ini_dec(x, n, buf) = throw(MethodError(ini_dec, (x, n, buf)))
 
 # generic fallback
 function fmtfallback(buf, pos, arg, spec::Spec{T}) where {T}
@@ -704,13 +709,19 @@ function fmtfallback(buf, pos, arg, spec::Spec{T}) where {T}
     end
     n, pt, neg = isf ? fix_dec(arg, prec, buf2) : ini_dec(arg, min(prec + ise, length(buf2) - 1), buf2)
     if isg && !hash
-        while buf2[n] == UInt8('0')
+        while n > 1 && buf2[n] == UInt8('0')
             n -= 1
         end
     end
     expform = ise || (isg && !(-4 < pt <= prec))
-    n2 = n + (expform ? 4 : 0) + (prec > 0 || hash) + (neg || (plus | space)) +
-        (isf && pt >= n ? prec + 1 : 0)
+    expdigits = expform ? max(ndigits(pt - 1), 2) : 0
+    # For `%g` the precision counts significant digits, and the integer part has used some of them
+    nzeros = isf ? prec : max(prec - pt, 0)
+    n2 = (neg || (plus | space)) + (
+        expform ? n + (n > 1 || hash) + 2 + expdigits :
+        pt <= 0 ? n + 2 - pt :
+        pt >= n ? pt + (hash || (isf && prec > 0) ? nzeros + 1 : 0) :
+        n + 1)
     if !leftalign && !zero && n2 < width
         # pad left w/ spaces
         for _ = 1:(width - n2)
@@ -748,15 +759,11 @@ function fmtfallback(buf, pos, arg, spec::Spec{T}) where {T}
         buf[pos] = exp < 0 ? UInt8('-') : UInt8('+')
         pos += 1
         exp = abs(exp)
-        if exp < 10
-            buf[pos] = UInt8('0')
-            buf[pos + 1] = 48 + exp
-            pos += 2
-        else
-            buf[pos] = 48 + div(exp, 10)
-            buf[pos + 1] = 48 + rem(exp, 10)
-            pos += 2
+        for i = expdigits-1:-1:0
+            buf[pos + i] = 48 + rem(exp, 10)
+            exp = div(exp, 10)
         end
+        pos += expdigits
     elseif pt <= 0
         buf[pos] = UInt8('0')
         buf[pos + 1] = UInt8('.')
@@ -783,10 +790,9 @@ function fmtfallback(buf, pos, arg, spec::Spec{T}) where {T}
         if hash || (isf && prec > 0)
             buf[pos] = UInt8('.')
             pos += 1
-            while prec > 0
+            for _ = 1:nzeros
                 buf[pos] = UInt8('0')
                 pos += 1
-                prec -= 1
             end
         end
     else
@@ -875,7 +881,7 @@ function plength(f::Spec{T}, x) where {T <: Chars}
     return Base.checked_add(max(f.width, w), ncodeunits(c) - w)
 end
 
-plength(f::Spec{Pointer}, x) = max(f.width, 2 * sizeof(x) + 2)
+plength(f::Spec{Pointer}, x) = plength(ptrfmt(f, x), UInt64(x))
 
 function plength(f::Spec{T}, x) where {T <: Strings}
     str = string(x)
@@ -892,11 +898,11 @@ function plength(f::Spec{T}, x) where {T <: Ints}
     )
 end
 
-plength(f::Spec{T}, x::AbstractFloat) where {T <: Ints} =
+plength(f::Spec{T}, ::AbstractFloat) where {T <: Ints} =
     max(f.width, Base.checked_add(Int(f.hash), MAX_INTEGER_PART_WIDTH, MAX_FMT_CHARS_WIDTH))
-plength(f::Spec{T}, x) where {T <: Floats} =
+plength(f::Spec{T}, _) where {T <: Floats} =
     max(f.width, Base.checked_add(Int(f.hash), MAX_INTEGER_PART_WIDTH, f.precision, MAX_FMT_CHARS_WIDTH))
-plength(::Spec{PositionCounter}, x) = 0
+plength(::Spec{PositionCounter}, _) = 0
 
 @inline function computelen(substringranges, formats, args)
     len = sum(length, substringranges)

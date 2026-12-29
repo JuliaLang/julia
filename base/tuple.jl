@@ -32,7 +32,7 @@ size(@nospecialize(t::Tuple), d::Integer) = (d == 1) ? length(t) : throw(Argumen
 axes(@nospecialize t::Tuple) = (OneTo(length(t)),)
 getindex(@nospecialize(t::Tuple), i::Int) = getfield(t, i, @_boundscheck)
 getindex(@nospecialize(t::Tuple), i::Integer) = getfield(t, convert(Int, i), @_boundscheck)
-__safe_getindex(@nospecialize(t::Tuple), i::Int) = (@_nothrow_noub_meta; getfield(t, i, false))
+__inbounds_getindex(@nospecialize(t::Tuple), i::Int) = getfield(t, i, false)
 getindex(t::Tuple, r::AbstractArray{<:Any,1}) = (eltype(t)[t[ri] for ri in r]...,)
 getindex(t::Tuple, b::AbstractArray{Bool,1}) = length(b) == length(t) ? getindex(t, findall(b)) : throw(BoundsError(t, b))
 getindex(t::Tuple, c::Colon) = t
@@ -253,9 +253,10 @@ function split_rest(itr, n::Int, state...)
 end
 _split_rest(itr, n::Int) = _split_rest(collect(itr), n)
 function _check_length_split_rest(len, n)
-    len < n && throw(ArgumentError(
-        "The iterator only contains $len elements, but at least $n were requested."
-    ))
+    n < 0 && throw(ArgumentError(LazyString("n cannot be negative: ", n)))
+    len < n && throw(ArgumentError(LazyString(
+        "The iterator only contains ", len, " elements, but at least ", n, " were requested."
+    )))
 end
 function _split_rest(a::Union{AbstractArray, Core.SimpleVector}, n::Int)
     _check_length_split_rest(length(a), n)
@@ -264,7 +265,11 @@ end
 
 @eval _split_tuple(t::Tuple, n::Int, i::Int=1) = ($(Expr(:meta, :aggressive_constprop)); (t[i:n], t[n+1:end]))
 
-@eval split_rest(t::Tuple, n::Int, i=1) = ($(Expr(:meta, :aggressive_constprop)); _split_tuple(t, length(t)-n, Int(i)))
+@eval function split_rest(t::Tuple, n::Int, i=1)
+    $(Expr(:meta, :aggressive_constprop))
+    _check_length_split_rest(length(t) - Int(i) + 1, n)
+    return _split_tuple(t, length(t)-n, Int(i))
+end
 
 # Use dispatch to avoid a branch in first
 first(::Tuple{}) = throw(ArgumentError("tuple must be non-empty"))
@@ -298,7 +303,7 @@ function _compute_eltype(@nospecialize t)
         return promote_typejoin(_compute_eltype(rewrap_unionall(t´.a, t)),
                                 _compute_eltype(rewrap_unionall(t´.b, t)))
     end
-    p = (t´::DataType).parameters
+    p = (t´::DataType).parameters::Core.SimpleVector
     length(p) == 0 && return Union{}
     elt = rewrap_unionall(unwrapva(p[1]), t)
     elt isa Type || return Union{} # Tuple{2} is legal as a Type, but the eltype is Union{} since it is uninhabited
@@ -379,8 +384,16 @@ end
 
 function front(t::Any32)
     n = length(t) - 1
-    r = ntuple(i -> getfield(t, i), n)
-    return r::Tuple{Vararg{eltype(typeof(t))}}
+    r = ntuple(i -> getfield(t, i), n)::Tuple{Vararg{eltype(typeof(t))}}
+    return r::_front_type(typeof(t))
+end
+
+# Preserve inference without recursively rebuilding the tuple.
+function _front_type(@nospecialize T::Type{<:Tuple})
+    @_foldable_meta
+    (T isa DataType && !isvatuple(T)) || return Tuple
+    params = (T::DataType).parameters::Core.SimpleVector
+    return Tuple{params[1:(length(params) - 1)]...}
 end
 
 function map(f, t::Any32)
@@ -566,6 +579,7 @@ function _eq(t1::Tuple, t2::Tuple)
     elseif ismissing(eq)
         return _eq_missing(tail(t1), tail(t2))
     else
+        eq::Bool  # throw a TypeError if `eq` is neither `Bool` nor `missing`
         return _eq(tail(t1), tail(t2))
     end
 end
@@ -574,6 +588,7 @@ function _eq_missing(t1::Tuple, t2::Tuple)
     if eq === false
         return false
     else
+        ismissing(eq) || eq::Bool  # throw a TypeError if `eq` is neither `Bool` nor `missing`
         return _eq_missing(tail(t1), tail(t2))
     end
 end

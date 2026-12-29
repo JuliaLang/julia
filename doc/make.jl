@@ -36,6 +36,7 @@ end
 
 using Documenter
 import LibGit2
+using Logging: with_logger, NullLogger
 
 baremodule GenStdLib end
 
@@ -45,12 +46,15 @@ symlink_q(tgt, link) = isfile(link) || symlink(tgt, link)
 cp_q(src, dest) = isfile(dest) || cp(src, dest)
 
 # make links for stdlib package docs, this is needed until #552 in Documenter.jl is finished
+link_stdlib_doc(src, dest) = Sys.iswindows() ? cp_q(src, dest) : symlink_q(src, dest)
 const STDLIB_DOCS = []
 const EXT_STDLIB_DOCS = ["Pkg"]
 cd(joinpath(buildrootdoc, "src")) do
     Base.rm("stdlib"; recursive=true, force=true)
     mkdir("stdlib")
     for dir in readdir(STDLIB_DIR)
+        # The page documents the solvers, which a build without GPL libraries leaves out
+        dir == "SuiteSparse" && !Base.USE_GPL_LIBS && continue
         sourcefile = joinpath(STDLIB_DIR, dir, "docs", "src")
         if dir in EXT_STDLIB_DOCS
             sourcefile = joinpath(sourcefile, "basedocs.md")
@@ -60,11 +64,7 @@ cd(joinpath(buildrootdoc, "src")) do
         if isfile(sourcefile)
             targetfile = joinpath("stdlib", dir * ".md")
             push!(STDLIB_DOCS, (stdlib = Symbol(dir), targetfile = targetfile))
-            if Sys.iswindows()
-                cp_q(sourcefile, targetfile)
-            else
-                symlink_q(sourcefile, targetfile)
-            end
+            link_stdlib_doc(sourcefile, targetfile)
         end
     end
 end
@@ -363,6 +363,7 @@ Manual = [
     "manual/environment-variables.md",
     "manual/embedding.md",
     "manual/code-loading.md",
+    "manual/editions.md",
     "manual/profile.md",
     "manual/stacktraces.md",
     "manual/memory-management.md",
@@ -405,7 +406,7 @@ StdlibDocs = [stdlib.targetfile for stdlib in STDLIB_DOCS]
 # HACK: get nicer sorting here, even though we don't have the header
 # of the .md files at hand.
 sort!(StdlibDocs, by=function(x)
-    x = replace(x, "stdlib/" => "")
+    x = chopsuffix(replace(x, "stdlib/" => ""), ".md")
     startswith(x, "Libdl") && return lowercase("Dynamic Linker")
     startswith(x, "Test") && return lowercase("Unit Testing")
     return lowercase(x)
@@ -428,6 +429,7 @@ DevDocs = [
         "devdocs/isbitsunionarrays.md",
         "devdocs/sysimg.md",
         "devdocs/pkgimg.md",
+        "devdocs/trim.md",
         "devdocs/llvm-passes.md",
         "devdocs/llvm.md",
         "devdocs/stdio.md",
@@ -540,11 +542,25 @@ end
 # A few standard libraries need more than just the module itself in the DocTestSetup.
 # This overwrites the existing ones from above though, hence the warn=false.
 DocMeta.setdocmeta!(
+    Dates,
+    :DocTestSetup,
+    maybe_revise(:(using Dates; using Dates: Timestamp));
+    recursive=true, warn=false,
+)
+DocMeta.setdocmeta!(
     SparseArrays,
     :DocTestSetup,
     maybe_revise(:(using SparseArrays, LinearAlgebra));
     recursive=true, warn=false,
 )
+if Base.USE_GPL_LIBS
+    DocMeta.setdocmeta!(
+        SuiteSparse,
+        :DocTestSetup,
+        maybe_revise(:(using SuiteSparse, SparseArrays, LinearAlgebra));
+        recursive=true, warn=false,
+    )
+end
 DocMeta.setdocmeta!(
     UUIDs,
     :DocTestSetup,
@@ -592,8 +608,11 @@ else
     )
 end
 
+# Pkg has its own manual.
+const CHECKDOCS_IGNORED_MODULES = Module[Pkg]
+
 const output_path = joinpath(buildrootdoc, "_build", (render_pdf ? "pdf" : "html"), "en")
-makedocs(
+doc = makedocs(
     source    = joinpath(buildrootdoc, "src"),
     build     = output_path,
     modules   = [Main, Base, Core, [Base.root_module(Base, stdlib.stdlib) for stdlib in STDLIB_DOCS]...],
@@ -601,14 +620,39 @@ makedocs(
     doctest   = ("doctest=fix" in ARGS) ? (:fix) : ("doctest=only" in ARGS) ? (:only) : ("doctest=true" in ARGS) ? true : false,
     linkcheck = "linkcheck=true" in ARGS,
     linkcheck_ignore = ["https://bugs.kde.org/show_bug.cgi?id=136779"], # fails to load from nanosoldier?
-    checkdocs = :none,
+    checkdocs = :public,
+    checkdocs_ignored_modules = CHECKDOCS_IGNORED_MODULES,
+    warnonly  = :missing_docs, # the count is checked below instead
     format    = format,
     sitename  = "The Julia Language",
     authors   = "The Julia Project",
     pages     = PAGES,
     remotes   = documenter_stdlib_remotes,
     meta      = Dict(:DocTestSyntax => VERSION),
+    debug     = true, # makes makedocs return the Document for the check below
 )
+
+# Update this when the number of public docstrings missing from the manual changes.
+const known_missing_from_manual = 316
+
+# Documenter skips the document checks when only running doctests.
+if doc.user.doctest ∉ (:fix, :only)
+    # The list was already logged during `makedocs`; only the count is needed here.
+    missing_from_manual = with_logger(NullLogger()) do
+        Documenter.missingdocs(doc)
+    end
+    if missing_from_manual > known_missing_from_manual
+        error("""
+            $(missing_from_manual - known_missing_from_manual) public docstring(s) are not included in the manual \
+            (expected $known_missing_from_manual, found $missing_from_manual). See the `missing_docs` \
+            warning above for the full list, and add the new ones to the manual.""")
+    elseif missing_from_manual < known_missing_from_manual
+        error("""
+            The number of public docstrings missing from the manual has decreased from \
+            $known_missing_from_manual to $missing_from_manual. Update `known_missing_from_manual` \
+            in doc/make.jl to $missing_from_manual.""")
+    end
+end
 
 # Update URLs to external stdlibs (JuliaLang/julia#43199)
 for (root, _, files) in walkdir(output_path), file in joinpath.(root, files)

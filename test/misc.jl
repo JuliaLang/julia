@@ -6,7 +6,7 @@ include("testhelpers/withlocales.jl")
 # Tests that do not really go anywhere else
 
 # Modify when (intentionally) changing the number of boxes in Base methods
-@test length(Test.detect_closure_boxes(Base)) == 3
+@test length(Test.detect_closure_boxes(Base)) == 0
 
 # test @assert macro
 @test_throws AssertionError (@assert 1 == 2)
@@ -130,6 +130,21 @@ let l = ReentrantLock()
     @test unlock(l) === nothing
     @test get_finalizers_inhibited() == 0
     @test_throws ErrorException unlock(l)
+end
+
+let l = ReentrantLock()
+    lock(l)
+    l.reentrancy_cnt = typemax(UInt32) - 1
+    @test trylock(l)
+    @test l.reentrancy_cnt == typemax(UInt32)
+    @test_throws ErrorException("lock count overflow") lock(l)
+    @test_throws ErrorException("lock count overflow") trylock(l)
+    @test l.reentrancy_cnt == typemax(UInt32)
+    @test islocked(l) && l.locked_by === current_task()
+    @test !fetch(@async trylock(l))
+    l.reentrancy_cnt = 0x0000_0001
+    @test unlock(l) === nothing
+    @test !islocked(l)
 end
 
 # Lockable{T, L<:AbstractLock}
@@ -389,6 +404,8 @@ end
 @test sprint(Base.time_print, 1e9, 0, 0, 0, 333) == "  1.000000 seconds (333 lock conflicts)"
 @test sprint(Base.time_print, 1e9, 111, 0, 222, 333, 0.25e9) == "  1.000000 seconds (222 allocations: 111 bytes, 333 lock conflicts, 25.00% compilation time)"
 @test sprint(Base.time_print, 1e9, 111, 0.5e9, 222, 333, 0.25e9, 0.175e9) == "  1.000000 seconds (222 allocations: 111 bytes, 50.00% gc time, 333 lock conflicts, 25.00% compilation time: 70% of which was recompilation)"
+@test sprint(Base.time_print, 1e9, 1024, 0, 1000) == "  1.000000 seconds (1.00 k allocations: 1.000 KiB)"
+@test sprint(Base.time_print, 1e9, -111, 0, -222) == "  1.000000 seconds (-222 allocations: -111 bytes)"
 
 # @showtime
 @test @showtime true
@@ -419,6 +436,12 @@ function timev_macro_scope()
     end
 end
 @test timev_macro_scope() == 1
+
+function lock_conflicts_macro_scope()
+    @lock_conflicts (lock_conflicts_macro_local_var = 1)
+    return lock_conflicts_macro_local_var
+end
+@test lock_conflicts_macro_scope() == 1
 
 before_comp, before_recomp = Base.cumulative_compile_time_ns() # no need to turn timing on, @time will do that
 
@@ -555,6 +578,7 @@ let f = gensym("f"), callf = gensym("callf"), call2f = gensym("call2f")
 
         out = @capture_stdout @timev $call2f(c64)
         @test occursin("% compilation time", out)
+        @test occursin(r"^elapsed time \(ns\): +\d+$"m, out)
         out = @capture_stdout @timev $call2f(c64)
         @test occursin("% compilation time", out) == false
 
@@ -573,6 +597,12 @@ let f = gensym("f"), callf = gensym("callf"), call2f = gensym("call2f")
         @test occursin("% compilation time:", out)
         @test occursin("% of which was recompilation", out)
     end
+end
+
+# the description is evaluated before the timed expression
+let i = 0
+    @test startswith(@capture_stdout(@time "i=$i" (i += 1)), "i=0: ")
+    @test startswith(@capture_stdout(@timev "i=$i" (i += 1)), "i=1: ")
 end
 
 # interactive utilities
@@ -608,6 +638,8 @@ end
 @test summarysize(Vector{Union{Nothing,Missing}}(undef, 16)) < summarysize(Vector{Union{Nothing,Missing}}(undef, 32))
 @test summarysize(Vector{Nothing}(undef, 16)) == summarysize(Vector{Nothing}(undef, 32))
 @test summarysize(S32881()) == sizeof(Int)
+# issue #64767
+@test summarysize(Type{Int8}) == sizeof(Int)
 
 # issue #33675
 let vec = vcat(missing, ones(100000))
@@ -643,6 +675,20 @@ end
 # issue #57506
 let len = 100, m1 = Memory{UInt8}(1:len), m2 = Memory{Union{Nothing,UInt8}}(1:len)
     @test summarysize(m2) == summarysize(m1) + len
+end
+# boxed elements with unassigned slots, in plain and atomic memory
+let r = Ref(1), m = Memory{Any}(undef, 4), a = AtomicMemory{Any}(undef, 4)
+    m[2] = r
+    @atomic a[2] = r
+    @test summarysize(m) == summarysize(Memory{Any}(undef, 4)) + summarysize(r)
+    @test summarysize(a) == summarysize(m)
+    # boxed atomic union elements, and inline elements behind a lock
+    u = AtomicMemory{Union{Int,Nothing}}(undef, 2)
+    @atomic u[1] = 1000
+    @test summarysize(u) == summarysize(AtomicMemory{Union{Int,Nothing}}(undef, 2)) + sizeof(Int)
+    l = AtomicMemory{Tuple{String,Int,Int}}(undef, 2)
+    @atomic l[2] = ("abcd", 1, 2)
+    @test summarysize(l) == summarysize(AtomicMemory{Tuple{String,Int,Int}}(undef, 2)) + summarysize("abcd")
 end
 
 ## test conversion from UTF-8 to UTF-16 (for Windows APIs)
@@ -1129,6 +1175,25 @@ let call_test() = begin
     end
     xs = setindex!_test()
     @test xs.xs[1] == 1
+
+    @testset "@invokelatest assignment syntax" begin
+        A = zeros(Int, 2, 2)
+        M = Any[0 0; 0 0]
+        b = atinvokelatest.X(nothing)
+        r = Ref(0)
+        @invokelatest A[1, 2] = 99
+        @test A == [0 99; 0 0]
+        I = (2,)
+        @invokelatest A[2, I...] = 5
+        @test A == [0 99; 0 5]
+        @invokelatest M[1] = (99, 2)
+        @test M == [(99, 2) 0; 0 0]
+        @test @invokelatest(Dict((1,) => :ok)[(1,)]) === :ok
+        @invokelatest b.x = (1, 2)
+        @test getfield(b, :x) == (1, 2)
+        @invokelatest r[] = 42
+        @test r[] == 42
+    end
 end
 
 abstract type InvokeX end
@@ -1186,6 +1251,14 @@ Base.setindex!(xs::InvokeXs2, @nospecialize(v::Any), idx::Int) = xs.xs[idx] = v
         @test 3 == @invoke f(1::Any; kw1 = 1, kw2 = 2)
     end
 
+    # splatted arguments get the types of their elements
+    let f(x, ys...; kw = 0) = (ys, kw)
+        f(::Integer, ys...; kw = 0) = error("don't call me")
+        @test @invoke(f(1::Any, ()...)) === ((), 0)
+        @test @invoke(f(1::Any, (2, 3)...)) === ((2, 3), 0)
+        @test @invoke(f(1::Any, [2, 3]...; kw = 1)) === ((2, 3), 1)
+    end
+
     # additional syntax test
     let x = InvokeX2(nothing)
         @test_throws "overload InvokeX" @invoke (x::InvokeX).x
@@ -1200,6 +1273,20 @@ Base.setindex!(xs::InvokeXs2, @nospecialize(v::Any), idx::Int) = xs.xs[idx] = v
         @test_throws "overload InvokeXs" @invoke (xs::InvokeXs)[1] = 42
         @invoke xs[1] = 42
         @test 42 == xs.xs[1]
+    end
+
+    let A = zeros(Int, 2, 2), M = Any[0 0; 0 0], x = InvokeX2(nothing), r = Ref(0)
+        @invoke (A::Matrix{Int})[1::Int, 2::Int] = 77::Int
+        @test A == [0 77; 0 0]
+        @invoke A[2, 1] = 55
+        @test A == [0 77; 55 0]
+        @invoke M[1] = (99, 2)
+        @test M == [(99, 2) 0; 0 0]
+        @test @invoke(Dict((1,) => :ok)[(1,)]) === :ok
+        @invoke x.x = (1, 2)
+        @test x.x == (1, 2)
+        @invoke r[] = 42
+        @test r[] == 42
     end
 end
 
@@ -1615,14 +1702,19 @@ end
 
     # Test the output of `format_bytes()`
     inputs = [(factor * (Int64(1000)^e),binary) for binary in (false,true), factor in (1,2), e in 0:6][:]
-    expected_output = ["1 byte", "1 byte", "2 bytes", "2 bytes", "1000 bytes", "1000 bytes", "2.000 kB", "1.953 KiB",
-                        "1000.000 kB", "976.562 KiB", "2.000 MB", "1.907 MiB", "1000.000 MB", "953.674 MiB",
-                        "2.000 GB", "1.863 GiB", "1000.000 GB", "931.323 GiB", "2.000 TB", "1.819 TiB",
-                        "1000.000 TB", "909.495 TiB", "2.000 PB", "1.776 PiB", "1000.000 PB", "888.178 PiB",
+    expected_output = ["1 byte", "1 byte", "2 bytes", "2 bytes", "1.000 kB", "1000 bytes", "2.000 kB", "1.953 KiB",
+                        "1.000 MB", "976.562 KiB", "2.000 MB", "1.907 MiB", "1.000 GB", "953.674 MiB",
+                        "2.000 GB", "1.863 GiB", "1.000 TB", "931.323 GiB", "2.000 TB", "1.819 TiB",
+                        "1.000 PB", "909.495 TiB", "2.000 PB", "1.776 PiB", "1000.000 PB", "888.178 PiB",
                         "2000.000 PB", "1776.357 PiB"]
     for ((n, binary), expected) in zip(inputs, expected_output)
         @test Base.format_bytes(n; binary) == expected
     end
+    @test Base.format_bytes(1023) == "1023 bytes"
+    @test Base.format_bytes(1024^2) == "1.000 MiB"
+    @test Base.format_bytes(-1) == "-1 bytes"
+    @test Base.format_bytes(-2048) == "-2.000 KiB"
+    @test Base.format_bytes(0.5) == "0.500 bytes"
 end
 
 @testset "in_finalizer" begin
@@ -1689,6 +1781,56 @@ let errs = IOBuffer()
     @test occursin("disable_new_worlds", String(take!(errs)))
 end
 
+# every library the runtime loads from this installation must be declared
+@testset "Base.Linking.runtime_libraries" begin
+    libs = Base.Linking.runtime_libraries()
+    @test !isempty(libs)
+    @test allunique(libs)
+    @test all(isabspath, libs)
+    @test all(isfile, libs)
+    root = normpath(Sys.BINDIR, "..")
+    @test all(p -> startswith(p, root), libs)
+    for name in ("libjulia", "libjulia-internal")
+        name = Base.isdebugbuild() ? name * "-debug" : name
+        @test any(p -> first(Base.BinaryPlatforms.parse_dl_name_version(basename(p))) == name, libs)
+    end
+    nocodegen = Base.Linking.runtime_libraries(; optional_components=())
+    @test issubset(nocodegen, libs)
+    @test !any(p -> startswith(basename(p), "libLLVM") || startswith(basename(p), "libjulia-codegen"), nocodegen)
+    # unknown components are rejected
+    @test_throws ArgumentError Base.Linking.runtime_libraries(; optional_components=(:codgen,))
+
+    # `library_files` matches whole names, not prefixes
+    internal = "libjulia-internal" * (Base.isdebugbuild() ? "-debug" : "")
+    @test !isempty(Base.Linking.library_files(internal))
+    @test issubset(Base.Linking.library_files(internal), libs)
+    @test Base.Linking.library_files("libthis-is-not-shipped-anywhere") == String[]
+    @test allunique(Base.Linking.library_files(["libjulia", "libjulia"]))
+    for name in ("libz", "libgmp", "libjulia")
+        files = basename.(Base.Linking.library_files(name))
+        @test all(f -> Base.BinaryPlatforms.parse_dl_name_version(f)[1] == name, files)
+    end
+
+    # a missing required library is an error
+    listings = Base.Linking.library_listings()
+    @test_throws "installation is incomplete" Base.Linking.resolve_libraries(["libnope"], String[], listings)
+
+    # a fresh process, so libraries other tests loaded (e.g. `libccalltest`) don't count
+    script = """
+        declared = Set(basename.(Base.Linking.runtime_libraries()))
+        root = normpath(Sys.BINDIR, "..")
+        image = normpath(Base.unsafe_string(Base.JLOptions().image_file))
+        for lib in Base.Libc.Libdl.dllist()
+            occursin(string('.', Base.Libc.Libdl.dlext), basename(lib)) || continue
+            path = normpath(lib)
+            startswith(path, root) || continue # provided by the system, not ours to ship
+            path == image && continue # the system image is not a runtime library
+            basename(path) in declared || println(path)
+        end
+    """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $script`) == ""
+end
+
 @testset "`@constprop`, `@assume_effects` handling of an unknown setting" begin
     for x ∈ ("constprop", "assume_effects")
         try
@@ -1719,13 +1861,12 @@ if !Sys.iswindows() && !running_under_rr()
     has_internal_err(s) = occursin(r"internal task error"i, s)
     expect_output(output, pat; timeout=60) =
         timedwait(() -> occursin(pat, output[]), timeout) === :ok
+    # The bare executable, not julia_cmd(): these tests probe SIGINT delivery,
+    # not the flag matrix, and the suite's `--check-bounds=yes` would make the
+    # child recompile the code paths whose timing they depend on.
+    interrupt_test_exe() = joinpath(Sys.BINDIR, Base.julia_exename())
     function spawn_interrupt_test_repl()
-        # Use the bare executable with default flags, NOT julia_cmd(): the
-        # suite's inherited `--check-bounds=yes` invalidates the sysimage's
-        # native code, putting the child in recompile-everything mode where
-        # this testset's interactive timing expectations are meaningless.
-        # These tests probe SIGINT delivery semantics, not the flag matrix.
-        exe = joinpath(Sys.BINDIR, Base.julia_exename())
+        exe = interrupt_test_exe()
         cmd = addenv(`$exe -q -i --startup-file=no`, Dict("TERM" => "dumb"))
         pts, ptm = Main.FakePTYs.open_fake_pty()
         p = run(cmd, pts, pts, pts; wait=false)
@@ -1776,6 +1917,11 @@ if !Sys.iswindows() && !running_under_rr()
             @test alive
             @test process_running(p)
             @test !has_internal_err(output[])
+        catch
+            sleep(1) # let the exit status arrive
+            println(stderr, "idle-SIGINT session failed: ", p, "; transcript tail:\n",
+                    last(output[], 16000))
+            rethrow()
         finally
             cleanup_interrupt_test_repl(p, ptm)
         end
@@ -1825,26 +1971,33 @@ if !Sys.iswindows() && !running_under_rr()
             sleep(600)
             """
         iob = Base.BufferStream() # unbounded buffer, so we can read after exit
-        p = run(`$(Base.julia_cmd()) --startup-file=no -e $script`, devnull, devnull, iob; wait=false)
+        p = run(`$(interrupt_test_exe()) --startup-file=no -e $script`, devnull, devnull, iob; wait=false)
         reader = @async try # monitor task to set EOF on iob after p exits
             wait(p)
         finally
             closewrite(iob)
         end
         try
-            @test occursin("READY", readuntil(iob, "READY", keep=true))
-            # even 1.11 needed a 2nd SIGINT here, so allow a few attempts
-            for i in 1:3
+            @test readline(iob) == "READY"
+            # A press can be missed (even 1.11 needed a 2nd SIGINT here), so
+            # resend until the interrupt visibly arrives: the child starts
+            # reporting it on stderr, or exits. Stop pressing then - a repeat
+            # press would only cancel the report in progress - and allow the
+            # report and exit a generous amount of time on a loaded machine.
+            arrived() = bytesavailable(iob) > 0 || process_exited(p)
+            for _ in 1:5
                 kill(p, 2) # SIGINT
-                timedwait(() -> process_exited(p), 10) === :ok && break
+                timedwait(arrived, 10) === :ok && break
             end
-            @test process_exited(p)
+            @test arrived()
+            @test timedwait(() -> process_exited(p), 120) === :ok
+            process_running(p) && kill(p, Base.SIGKILL) # so the reader below terminates
             wait(reader) # wait for iob to reach EOF
             err = read(iob, String)
             # ^C is delivered as a cancellation request (InterruptException is
-            # what packages may still rethrow it as). A repeat press may land
-            # while the first one's error report is being displayed, cancelling
-            # the report itself - the fallback note is an acceptable outcome.
+            # what packages may still rethrow it as). If an early press was only
+            # slow to show, a later one may still cancel the report itself - the
+            # fallback note is an acceptable outcome.
             @test occursin(r"InterruptException|CancellationRequest|displaying the error report failed", err)
             @test !has_internal_err(err)
         finally

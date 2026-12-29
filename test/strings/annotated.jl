@@ -107,6 +107,19 @@ end
     chr = Base.annotate!(Base.AnnotatedChar('m'), :attr, "h0m1")
     @test chr == Base.AnnotatedChar('m', [(:attr, "h0m1")])
     @test Base.annotate!(chr, :attr, "m1m2") == Base.AnnotatedChar('m', [(:attr, "h0m1"), (:attr, "m1m2")])
+    @test Base.annotatedstring("x", Base.AnnotatedChar('é', [(:a, 1)])) ==
+        Base.AnnotatedString("xé", [(2:3, :a, 1)])
+end
+
+@testset "Unstyled display fallback" begin
+    # In a fresh process, so that StyledStrings' `ansi_write` methods can't mask the fallback
+    script = """
+        s = SubString(Base.AnnotatedString("αb", [(1:3, :face, :red)]), 3, 3)
+        c = Base.AnnotatedChar('γ', [(:face, :red)])
+        print(any(m -> nameof(m) === :StyledStrings, Base.loaded_modules_array()), ' ',
+              String(s), sprint(print, c))
+        """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $script`) == "false bγ"
 end
 
 @testset "Styling preservation" begin
@@ -140,6 +153,7 @@ end
                       (6:9, :label, 5)])
     @test join((String(str1), str1), ' ') ==
         Base.AnnotatedString("test test", [(6:9, :label, 5)])
+    @test join(("test", Base.AnnotatedString("case")), ' ') isa Base.AnnotatedString{String}
     @test repeat(str1, 2) == Base.AnnotatedString("testtest", [(1:8, :label, 5)])
     @test repeat(str2, 2) == Base.AnnotatedString("casecase", [(2:3, :label, "oomph"),
                                                        (6:7, :label, "oomph")])
@@ -823,6 +837,15 @@ end
             # Check that green annotation is offset correctly
             green_annots = filter(a -> a.value == :green, Base.annotations(result3))
             @test all(a -> first(a.region) >= pos + 1, green_annots)
+
+            # Replacing mid-buffer keeps the annotations of the preceding byte
+            buf4 = Base.AnnotatedIOBuffer()
+            write(buf4, astr("XYZW", (1:1, :red), (2:4, :green)))
+            seek(buf4, 1)
+            replace(buf4, astr("ab", (1:2, :blue)), "a" => "c")
+            @test Base.annotations(buf4) == [(region=1:1, label=:face, value=:red),
+                                             (region=4:4, label=:face, value=:green),
+                                             (region=3:3, label=:face, value=:blue)]
         end
     end
 end

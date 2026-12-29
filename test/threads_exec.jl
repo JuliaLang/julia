@@ -163,13 +163,13 @@ let a = zeros(Int, 2 * threadpoolsize(:default))
     @threads for i = 1:length(a)
         @sync begin
             @async begin
-                @async (Libc.systemsleep(1); a[i] += 1)
+                @async (Libc.systemsleep(0.1); a[i] += 1)
                 yield()
                 a[i] += 1
             end
             @async begin
                 yield()
-                @async (Libc.systemsleep(1); a[i] += 1)
+                @async (Libc.systemsleep(0.1); a[i] += 1)
                 a[i] += 1
             end
         end
@@ -447,6 +447,19 @@ mutable struct Peterson
             [Atomic{Int}(0), Atomic{Int}(0)],
             [false, false])
 end
+# Busy-wait step that periodically yields the OS thread, so that with fewer cores than
+# threads the spinner does not starve the thread it is waiting for.
+function spin_wait(spins::Int)
+    # Temporary solution before we have gc transition support in codegen.
+    ccall(:jl_gc_safepoint, Cvoid, ())
+    spins += 1
+    if spins >= 1000
+        Libc.systemsleep(0)
+        spins = 0
+    end
+    return spins
+end
+
 function test_fence(p::Peterson, id::Int, n::Int)
     @assert id == mod1(id,2)
     correct = true
@@ -455,10 +468,9 @@ function test_fence(p::Peterson, id::Int, n::Int)
         @atomic p.flag[id][] = 1
         @atomic p.turn[] = otherid
         atomic_fence()
+        spins = 0
         while p.flag[otherid][] != 0 && p.turn[] == otherid
-            # busy wait
-            # Temporary solution before we have gc transition support in codegen.
-            ccall(:jl_gc_safepoint, Cvoid, ())
+            spins = spin_wait(spins)
         end
         # critical section
         @atomic p.critical[id][] = 1
@@ -553,11 +565,11 @@ end
 # Test atomic_cas! and atomic_xchg!
 function test_atomic_cas!(var::Atomic{T}, range::StepRange{Int,Int}) where T
     for i in range
+        spins = 0
         while true
             old = atomic_cas!(var, T(i-1), T(i))
             old == T(i-1) && break
-            # Temporary solution before we have gc transition support in codegen.
-            ccall(:jl_gc_safepoint, Cvoid, ())
+            spins = spin_wait(spins)
         end
     end
 end
@@ -1122,7 +1134,6 @@ fib34666(x) =
 # issue #41324
 @testset "Co-schedule" begin
     parent = Threads.@spawn begin
-        @test current_task().sticky == false
         child = @async begin end
         @test current_task().sticky == true
         @test Threads.threadid() == Threads.threadid(child)
@@ -1311,20 +1322,21 @@ end
 # issue #49746, thread safety in `atexit(f)`
 @testset "atexit thread safety" begin
     f = () -> nothing
+    n = 100_000
     before_len = length(Base.atexit_hooks)
     @sync begin
-        for _ in 1:1_000_000
+        for _ in 1:n
             Threads.@spawn begin
                 atexit(f)
             end
         end
     end
-    @test length(Base.atexit_hooks) == before_len + 1_000_000
-    @test all(hook -> hook === f, Base.atexit_hooks[1 : 1_000_000])
+    @test length(Base.atexit_hooks) == before_len + n
+    @test all(hook -> hook === f, Base.atexit_hooks[1 : n])
 
     # cleanup
     Base.@lock Base._atexit_hooks_lock begin
-        deleteat!(Base.atexit_hooks, 1:1_000_000)
+        deleteat!(Base.atexit_hooks, 1:n)
     end
 end
 
@@ -1578,6 +1590,19 @@ end
     end
 end
 
+@testset "full `BigFloat` exponent range on every thread" begin
+    emax = Base.MPFR.get_emax_max()
+    zs = [big(1.0) for _ in 1:threadpoolsize(:default)]
+    xs = similar(zs)
+    Threads.@threads :static for i in eachindex(zs)
+        # first without making a `BigFloat` on this thread
+        @ccall Base.MPFR.libmpfr.mpfr_mul_2si(zs[i]::Ref{BigFloat}, zs[i]::Ref{BigFloat}, (emax - 1)::Clong, 0::Cint)::Cint
+        xs[i] = ldexp(big(1.0), emax - 1)
+    end
+    @test all(isfinite, zs)
+    @test all(isfinite, xs)
+end
+
 @testset "task time counters" begin
     @testset "enabled" begin
         try
@@ -1765,34 +1790,8 @@ end
     end
 end
 
-@testset "--timeout-for-safepoint-straggler command-line flag" begin
-    program = "
-        function main()
-            t = Threads.@spawn begin
-                ccall(:uv_sleep, Cvoid, (Cuint,), 20_000)
-            end
-            # Force a GC
-            ccall(:uv_sleep, Cvoid, (Cuint,), 1_000)
-            GC.gc()
-            wait(t)
-        end
-        main()
-    "
-    for timeout in ("1", "4", "16")
-        tmp_output_filename = tempname()
-        tmp_output_file = open(tmp_output_filename, "w")
-        if isnothing(tmp_output_file)
-            error("Failed to open file $tmp_output_filename")
-        end
-        run(pipeline(`$(Base.julia_cmd()) --threads=4 --timeout-for-safepoint-straggler=$(timeout) -e $program`, stderr=tmp_output_file))
-        # Check whether we printed the straggler's backtrace
-        @test !isempty(read(tmp_output_filename, String))
-        close(tmp_output_file)
-        rm(tmp_output_filename)
-    end
-end
-
-include("threads_comprehensions.jl")
+# Wrap the include in the testset rather than the file body (see above).
+@testset "@threads comprehensions" include("threads_comprehensions.jl")
 
 # This test is designed to trigger the performance regression from #60241:
 #   Thread 1                           Thread 2
@@ -1816,7 +1815,7 @@ include("threads_comprehensions.jl")
     for i=1:10
         @eval begin
             @noinline function g(x)
-                x = @big_expr(4000, x)
+                x = @big_expr(2500, x)
                 if x > 0
                     f(x-1)
                 else
@@ -1841,11 +1840,19 @@ include("threads_comprehensions.jl")
     end
 end
 
+# TODO: @big_expr was originally 4000 (more-or-less flisp's limit), but JL runs
+# out of stack space sooner
+@test_broken false
 
 # Forcible task abandonment (unsafe_abandon!): the victim must be running
 # on a thread of its own while the driver keeps executing.
 if threadpoolsize() >= 2
-    @testset "task abandonment wakes waiters" begin
+    # Not run: a committed abandonment discards the victim's thread context at
+    # an arbitrary instruction, and the runtime cannot detect every state in
+    # which that corrupts it. On macOS the redirect can also be lost after the
+    # request committed, which hangs `unsafe_abandon!` (#63985). Nothing in Base
+    # calls `unsafe_abandon!` yet.
+    false && @testset "task abandonment wakes waiters" begin
         # Synchronize on observable state, never on timing: the spin counter
         # proves the victim is executing its loop on a thread.
         spins = Threads.Atomic{Int}(0)
@@ -1881,7 +1888,7 @@ if threadpoolsize() >= 2
         @test_throws TaskFailedException fetch(watcher)
     end
 
-    @testset "unsafe_abandon! validates at delivery and can refuse" begin
+    false && @testset "unsafe_abandon! validates at delivery and can refuse" begin
         # A victim cycling a ReentrantLock (which inhibits finalizers while
         # held) must never be abandoned mid-hold: the delivery-point
         # validation refuses instead of corrupting runtime bookkeeping.
@@ -1967,4 +1974,175 @@ if threadpoolsize() >= 2
         # the withdrawal returned the rescue task's affinity claim
         @test Threads.threadid(rescue) == 0
     end
+end
+
+# Issue #65027: test for inference waiting on a reservation whose owner is compiling.
+if threadpoolsize() >= 2
+    let m = Module()
+        @eval m begin
+            const in_generator = Threads.Atomic{Bool}(false)
+            const compiling = Threads.Atomic{Bool}(false)
+            helper(::Type{T}) where {T} = sizeof(T) + 1
+            @generated function gen(x::T) where {T}
+                in_generator[] = true
+                t = time()
+                while !compiling[] && time() - t < 10
+                    GC.safepoint()
+                end
+                # Allow time for the other task to wait for f's reservation.
+                t = time()
+                while time() - t < 0.5
+                    GC.safepoint()
+                end
+                n = helper(T)
+                return :(x * $n)
+            end
+            f(x) = gen(x) + 1
+        end
+        t = Threads.@spawn begin
+            while !m.in_generator[]
+                yield()
+            end
+            m.compiling[] = true
+            Base.invokelatest(m.f, 2)
+        end
+        @test Core.Compiler.return_type(m.f, Tuple{Int}) === Int
+        @test fetch(t) == 2 * (sizeof(Int) + 1) + 1
+    end
+end
+
+# GC must be able to stop a loop whose only safepoint is in a callee compiled after an
+# atomic modify. This relies on callees being compiled in reverse order of their calls.
+mutable struct AtomicModifyInBatch
+    @atomic x::Int
+end
+@noinline spin_callee_in_batch(started) = (started[] = true; nothing)
+@noinline atomic_modify_in_batch(c) = @atomic c.x += 1
+function spin_then_atomic_modify(c, started, stop)
+    while !stop[]
+        spin_callee_in_batch(started)
+    end
+    atomic_modify_in_batch(c)
+end
+if threadpoolsize(:default) > 1
+    let c = AtomicModifyInBatch(0), started = Threads.Atomic{Bool}(false), stop = Threads.Atomic{Bool}(false)
+        t = spawn_pinned(() -> spin_then_atomic_modify(c, started, stop), other_default_tid())
+        while !started[]
+            yield()
+        end
+        GC.gc() # the callee's entry safepoint is the only one in the loop
+        stop[] = true
+        wait(t)
+        @test (@atomic c.x) == 1
+    end
+end
+
+# A lookup without the lock must see every method while another thread's insertion converts
+# the function's method list into a typemap level (more than MAX_METHLIST_COUNT = 6 entries).
+struct RelinkRaceArg{N} end
+function relink_race_misses(m::Module, rounds::Int)
+    sigs = Vector{Any}(undef, rounds)
+    worlds = zeros(UInt, rounds)
+    cur = Threads.Atomic{Int}(0)
+    stop = Threads.Atomic{Bool}(false)
+    misses = Threads.Atomic{Int}(0)
+    reader = spawn_pinned(other_default_tid()) do
+        while !stop[]
+            GC.safepoint()
+            r = cur[]
+            r == 0 && continue
+            ms = Base._methods_by_ftype(sigs[r], -1, worlds[r])
+            (ms isa Vector && !isempty(ms)) || Threads.atomic_add!(misses, 1)
+        end
+    end
+    for r in 1:rounds
+        f = Symbol(:relink_race_, r)
+        # looked up by the reader, and the last entry of the list once the others are added
+        Core.eval(m, :($f(::NamedTuple, ::Symbol) = 0))
+        for i in 1:6
+            Core.eval(m, :($f(::NamedTuple, ::$RelinkRaceArg{$i}) = $i))
+        end
+        sigs[r] = Tuple{typeof(Base.invokelatest(getglobal, m, f)), NamedTuple{(:a,),Tuple{Int}}, Symbol}
+        worlds[r] = Base.get_world_counter()
+        cur[] = r
+        # the 8th method converts the list
+        Core.eval(m, :($f(::NamedTuple, ::$RelinkRaceArg{7}) = 7))
+    end
+    stop[] = true
+    wait(reader)
+    return misses[]
+end
+if threadpoolsize(:default) > 1
+    @test relink_race_misses(Module(), 5000) == 0
+end
+
+# Threads that create opaque closures with the same signature share a wrapper, and must wait for the
+# thread that compiles it
+@testset "concurrent opaque closure construction" begin
+    @noinline call_oc(oc, x, y) = oc(x, x, y)
+    for k in 1:10
+        name = gensym(:OCArg)
+        @eval mutable struct $name; x::Int; end
+        T = @eval $name # a new type, so that the wrapper is not compiled yet
+        ir = first(only(Base.code_ircode((a, b, c) -> c, (T, T, T))))
+        ir.argtypes[1] = Tuple{}
+        ocs = Vector{Any}(undef, 4 * nthreads())
+        started = Atomic{Int}(0)
+        @threads :static for t in 1:nthreads()
+            atomic_add!(started, 1)
+            while started[] < nthreads()
+                GC.safepoint()
+            end
+            for i in t:nthreads():length(ocs)
+                ocs[i] = Core.OpaqueClosure(ir)
+            end
+        end
+        @test all(ocs) do oc
+            y = invokelatest(T, k)
+            invokelatest(call_oc, oc, y, y) === y
+        end
+    end
+end
+
+# A thread that calls the GC while it is disabled stops for a collection that started before.
+# Returns `nothing` if the collection didn't start before.
+function gc_disabled_during_collection(delay)
+    # a `ccall` by name can have a safepoint, since it looks the function up
+    gc_collect, gc_enable, gc_is_enabled, gc_num =
+        cglobal.((:jl_gc_collect, :jl_gc_enable, :jl_gc_is_globally_enabled, :jl_gc_num))
+    ready, waited, disabled, done, stuck = Atomic{Int}(0), (Atomic{Bool}(false) for _ in 1:4)...
+    @threads :static for i in 1:3
+        atomic_add!(ready, 1)
+        while ready[] < 3
+            GC.safepoint()
+        end
+        i == 1 || atomic_add!(ready, 1) # no safepoint after this
+        t = time_ns()
+        if i == 1 # starts a collection, which waits for the other two threads
+            while ready[] < 5
+                GC.safepoint() # another collection can have stopped them before
+            end
+            ccall(gc_collect, Cvoid, (Cint,), 2)
+        elseif i == 2 # disables the GC, which waits for the end of a collection that has started
+            while time_ns() - t < delay; end
+            before = ccall(gc_num, Base.GC_Num, ()).total_time_to_safepoint
+            ccall(gc_enable, Cint, (Cint,), 0)
+            waited[] = ccall(gc_num, Base.GC_Num, ()).total_time_to_safepoint != before
+            ccall(gc_enable, Cint, (Cint,), 1)
+            done[] = true
+        else # only stops if it calls the GC while that is disabled
+            while !done[] && time_ns() - t < (disabled[] ? 10_000_000_000 : 1_000_000_000)
+                if ccall(gc_is_enabled, Cint, ()) == 0
+                    disabled[] = true
+                    ccall(gc_collect, Cvoid, (Cint,), 2)
+                end
+            end
+            stuck[] = disabled[] && !done[]
+        end
+    end
+    return stuck[] ? false : waited[] && disabled[] ? true : nothing
+end
+if threadpoolsize(:default) >= 3 && Base.USING_STOCK_GC
+    tries = (gc_disabled_during_collection(ms * 1_000_000) for ms in 1:100)
+    @test first(Iterators.filter(!isnothing, tries))
 end

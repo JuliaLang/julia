@@ -33,6 +33,7 @@ extern "C" {
 #endif
 
 static uv_async_t signal_async;
+static uv_async_t signal_watch_async;
 static uv_timer_t wait_empty_worker;
 
 static void walk_print_cb(uv_handle_t *h, void *arg)
@@ -118,7 +119,22 @@ void jl_wake_libuv(void)
     uv_async_send(&signal_async);
 }
 
+// Called with the IO lock held. Signal handlers may still use the handle after it is closed at exit.
+void jl_init_signal_watchers(uv_async_cb cb)
+{
+    if (signal_watch_async.type != UV_ASYNC) {
+        uv_async_init(jl_io_loop, &signal_watch_async, cb);
+        uv_unref((uv_handle_t*)&signal_watch_async);
+    }
+}
+
+void jl_wake_signal_watchers(void)
+{
+    uv_async_send(&signal_watch_async);
+}
+
 jl_mutex_t jl_uv_mutex;
+int jl_uv_loop_unwatched = 0;
 
 void jl_init_uv(void)
 {
@@ -155,7 +171,22 @@ JL_DLLEXPORT void jl_iolock_begin(void) JL_CANSAFEPOINT
  */
 JL_DLLEXPORT void jl_iolock_end(void) JL_CANSAFEPOINT
 {
+    // if we leave work in the loop while nobody runs it, wake the event loop thread
+    // (before unlocking, which can throw)
+    if (jl_uv_mutex.count == 1 && jl_uv_loop_unwatched && uv_loop_alive(jl_io_loop)) {
+        jl_uv_loop_unwatched = 0;
+        jl_wake_io_loop_thread();
+    }
+    // a thread outside the thread pools never returns to the scheduler, so inside a threaded
+    // region it must hand the event loop back to any pool thread that went to sleep because
+    // we held the iolock
+    jl_task_t *ct = jl_current_task;
+    int handoff = jl_uv_mutex.count == 1 && jl_threadpoolid(jl_atomic_load_relaxed(&ct->tid)) == -1;
     JL_UV_UNLOCK();
+    // after the unlock, so a thread that saw the iolock held is already marked sleeping,
+    // and a threaded region entered after this load finds the iolock free
+    if (handoff && jl_atomic_load(&_threadedregion))
+        jl_wake_io_loop_thread();
 }
 
 
@@ -194,7 +225,7 @@ static void jl_uv_closeHandle(uv_handle_t *handle) JL_CANSAFEPOINT
     }
     if (handle == (uv_handle_t*)&wait_empty_worker)
         handle->type = UV_UNKNOWN_HANDLE;
-    else if (handle == (uv_handle_t*)&signal_async)
+    else if (handle == (uv_handle_t*)&signal_async || handle == (uv_handle_t*)&signal_watch_async)
         return;
     else
         free(handle);
@@ -417,8 +448,9 @@ static void jl_proc_exit_cleanup_cb(uv_process_t *process, int64_t exit_status, 
  */
 JL_DLLEXPORT void jl_close_uv(uv_handle_t *handle)
 {
-    JL_UV_LOCK();
-    if (handle->type == UV_PROCESS && ((uv_process_t*)handle)->pid != 0) {
+    jl_iolock_begin();
+    if (handle->type == UV_PROCESS && ((uv_process_t*)handle)->pid != 0 &&
+            uv_process_kill((uv_process_t*)handle, 0) != UV_ESRCH) {
         // take ownership of this handle,
         // so we can waitpid for the resource to exit and avoid leaving zombies
         assert(handle->data == NULL); // make sure Julia has forgotten about it already
@@ -445,7 +477,7 @@ JL_DLLEXPORT void jl_close_uv(uv_handle_t *handle)
             uv_close(handle, &jl_uv_closeHandle);
         }
     }
-    JL_UV_UNLOCK();
+    jl_iolock_end();
 }
 
 /**
@@ -456,11 +488,11 @@ JL_DLLEXPORT void jl_close_uv(uv_handle_t *handle)
 JL_DLLEXPORT void jl_forceclose_uv(uv_handle_t *handle) JL_CANSAFEPOINT
 {
     if (!uv_is_closing(handle)) { // avoid double-closing the stream
-        JL_UV_LOCK();
+        jl_iolock_begin();
         if (!uv_is_closing(handle)) { // double-check
             uv_close(handle, &jl_uv_closeHandle);
         }
-        JL_UV_UNLOCK();
+        jl_iolock_end();
     }
 }
 
@@ -541,9 +573,9 @@ JL_DLLEXPORT int jl_spawn(char *name, char **argv,
         }
     }
     opts.exit_cb = cb;
-    JL_UV_LOCK();
+    jl_iolock_begin();
     int r = uv_spawn(loop, proc, &opts);
-    JL_UV_UNLOCK();
+    jl_iolock_end();
     return r;
 }
 
@@ -692,10 +724,10 @@ JL_DLLEXPORT int jl_uv_write(uv_stream_t *stream, const char *data, size_t n,
     uv_buf_t buf[1];
     buf[0].base = (char*)data;
     buf[0].len = n;
-    JL_UV_LOCK();
+    jl_iolock_begin();
     JL_SIGATOMIC_BEGIN();
     int err = uv_write(uvw, stream, buf, 1, writecb);
-    JL_UV_UNLOCK();
+    jl_iolock_end();
     JL_SIGATOMIC_END();
     return err;
 }
@@ -709,7 +741,7 @@ static void jl_uv_writecb(uv_write_t *req, int status) JL_NOTSAFEPOINT
     }
 }
 
-JL_DLLEXPORT void jl_uv_puts(uv_stream_t *stream, const char *str, size_t n)
+JL_DLLEXPORT void jl_uv_puts(uv_stream_t *stream, const char *str, size_t n) JL_NO_SAFEPOINT_ANALYSIS
 {
     assert(stream);
     static_assert(offsetof(uv_stream_t,type) == offsetof(ios_t,bm) &&
@@ -760,11 +792,14 @@ JL_DLLEXPORT void jl_uv_puts(uv_stream_t *stream, const char *str, size_t n)
         buf[0].base = data;
         buf[0].len = n;
         req->data = NULL;
-        JL_UV_LOCK();
+        jl_ptls_t ptls = jl_current_task->ptls;
+        int8_t gc_state = jl_gc_unsafe_enter(ptls); // releasing the iolock may run finalizers
+        jl_iolock_begin();
         JL_SIGATOMIC_BEGIN();
         int status = uv_write(req, stream, buf, 1, (uv_write_cb)jl_uv_writecb);
-        JL_UV_UNLOCK();
+        jl_iolock_end();
         JL_SIGATOMIC_END();
+        jl_gc_unsafe_leave(ptls, gc_state);
         if (status < 0) {
             jl_uv_writecb(req, status);
         }
@@ -1142,8 +1177,8 @@ static inline int ishexchar(char c)
 
 JL_DLLEXPORT int jl_ispty(uv_pipe_t *pipe)
 {
-    char namebuf[0];
-    size_t len = 0;
+    char namebuf[1];
+    size_t len = sizeof(namebuf);
     if (pipe->type != UV_NAMED_PIPE)
         return 0;
     if (uv_pipe_getpeername(pipe, namebuf, &len) != UV_ENOBUFS)
@@ -1246,16 +1281,16 @@ JL_DLLEXPORT int jl_queue_work(work_cb_t work_func, void *work_ctx,
     baton->notify_data1 = notify_data1;
     baton->notify_data2 = notify_data2;
 
-    JL_UV_LOCK();
+    jl_iolock_begin();
     uv_queue_work(jl_io_loop, &baton->req, jl_work_wrapper, jl_work_notifier);
-    JL_UV_UNLOCK();
+    jl_iolock_end();
 
     return 0;
 }
 
 #ifndef _OS_WINDOWS_
 #if defined(__APPLE__)
-int uv___stream_fd(uv_stream_t *handle);
+extern int uv___stream_fd(uv_stream_t *handle);
 #define uv__stream_fd(handle) (uv___stream_fd((uv_stream_t*)(handle)))
 #else
 #define uv__stream_fd(handle) ((handle)->io_watcher.fd)

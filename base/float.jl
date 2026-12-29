@@ -229,6 +229,8 @@ Return the absolute value of `x`, possibly returning a different type should the
 operation be susceptible to overflow. This typically arises when `x` is a two's complement
 signed integer, so that `abs(typemin(x)) == typemin(x) < 0`, in which case the result of
 `uabs(x)` will be an unsigned integer of the same size.
+
+See also: [`abs`](@ref), [`Base.Checked.checked_abs`](@ref).
 """
 uabs(x::Integer) = abs(x)
 uabs(x::BitSigned) = unsigned(abs(x))
@@ -795,13 +797,15 @@ function precision end
 _precision_with_base_2(::Type{Float16}) = 11
 _precision_with_base_2(::Type{Float32}) = 24
 _precision_with_base_2(::Type{Float64}) = 53
-function _precision(x, base::Integer)
+function _precision_in_base(p, base::Integer)
     base > 1 || throw(DomainError(base, "`base` cannot be less than 2."))
-    p = _precision_with_base_2(x)
     return base == 2 ? Int(p) : floor(Int, p / log2(base))
 end
+_precision(x, base::Integer) = _precision_in_base(_precision_with_base_2(x), base)
+_precision(::Type{T}, base::Integer) where {T} = _precision_in_base(_precision_with_base_2(T), base)
 precision(::Type{T}; base::Integer=2) where {T<:AbstractFloat} = _precision(T, base)
 precision(::T; base::Integer=2) where {T<:AbstractFloat} = precision(T; base)
+precision(::Type{Union{}}, slurp...; kwargs...) = throw(MethodError(precision, (Union{}, slurp...)))
 
 
 function _nextfloat(f::IEEEFloat, dneg::Bool, da::Integer)
@@ -903,11 +907,13 @@ for Ti in (Int8, Int16, Int32, Int64, Int128, UInt8, UInt16, UInt32, UInt64, UIn
         else
             # Here `eps(Tf(typemin(Ti))) > 1`, so the only value which can be truncated to
             # `Tf(typemin(Ti)` is itself. Similarly, `Tf(typemax(Ti))` is inexact and will
-            # be rounded up. This assumes that `Tf(typemin(Ti)) > -Inf`, which is true for
-            # these types, but not for `Float16` or larger integer types.
+            # be rounded up. For `Float16` and larger integer types, `Tf(typemin(Ti))` is
+            # `-Inf`, so the lower bound is made strict to exclude it.
+            lo = Tf(typemin(Ti))
+            lo_cmp = lo === Tf(-Inf) ? :(<) : :(<=)
             @eval begin
                 function round(::Type{$Ti},x::$Tf,::RoundingMode{:ToZero})
-                    if $(Tf(typemin(Ti))) <= x < $(Tf(typemax(Ti)))
+                    if $lo_cmp($lo, x) && x < $(Tf(typemax(Ti)))
                         return unsafe_trunc($Ti,x)
                     else
                         throw(InexactError(:round, $Ti, x, RoundToZero))
@@ -988,12 +994,14 @@ function eps(x::T) where T<:IEEEFloat
     # for Inf/NaN values.
     return abs(x - y)
 end
+eps(::Type{Union{}}, slurp...) = throw(MethodError(eps, (Union{}, slurp...)))
 
 """
     floatmin(T = Float64)
+    floatmin(::T)
 
 Return the smallest positive normal number representable by the floating-point
-type `T`.
+type `T`.  The argument can alternatively be an instance of `T`.
 
 See also: [`typemin`](@ref), [`maxintfloat`](@ref), [`floatmax`](@ref), [`eps`](@ref).
 
@@ -1002,7 +1010,7 @@ See also: [`typemin`](@ref), [`maxintfloat`](@ref), [`floatmax`](@ref), [`eps`](
 julia> floatmin(Float16)
 Float16(6.104e-5)
 
-julia> floatmin(Float32)
+julia> floatmin(1.0f0) # a Float32 instance
 1.1754944f-38
 
 julia> floatmin()
@@ -1013,8 +1021,10 @@ floatmin(x::T) where {T<:AbstractFloat} = floatmin(T)
 
 """
     floatmax(T = Float64)
+    floatmax(::T)
 
 Return the largest finite number representable by the floating-point type `T`.
+The argument can alternatively be an instance of `T`.
 
 See also: [`typemax`](@ref), [`maxintfloat`](@ref), [`floatmin`](@ref), [`eps`](@ref).
 
@@ -1023,7 +1033,7 @@ See also: [`typemax`](@ref), [`maxintfloat`](@ref), [`floatmin`](@ref), [`eps`](
 julia> floatmax(Float16)
 Float16(6.55e4)
 
-julia> floatmax(Float32)
+julia> floatmax(1.0f0) # a Float32 instance
 3.4028235f38
 
 julia> floatmax()
@@ -1037,6 +1047,8 @@ floatmax(x::T) where {T<:AbstractFloat} = floatmax(T)
 
 floatmin() = floatmin(Float64)
 floatmax() = floatmax(Float64)
+floatmin(::Type{Union{}}, slurp...) = throw(MethodError(floatmin, (Union{}, slurp...)))
+floatmax(::Type{Union{}}, slurp...) = throw(MethodError(floatmax, (Union{}, slurp...)))
 
 """
     eps(::Type{T}) where T<:AbstractFloat
@@ -1063,11 +1075,11 @@ julia> 1.0 + eps()/2
 ```
 
 More generally, for any floating-point numeric type, `eps` corresponds to an
-upper bound on the distance to the nearest floating-point value: if ``\text{fl}(x)`` is the closest
-floating-point value to a number ``x`` (e.g. an arbitrary real number), then ``\text{fl}(x)``
-satisfies ``|x - \text{fl}(x)| ≤ \text{eps}(x)/2``, not including overflow cases.
+upper bound on the distance to the nearest floating-point value: if ``\\text{fl}(x)`` is the closest
+floating-point value to a number ``x`` (e.g. an arbitrary real number), then ``\\text{fl}(x)``
+satisfies ``|x - \\text{fl}(x)| ≤ \\text{eps}(x)/2``, not including overflow cases.
 This allows the definition of `eps` to be extended to complex numbers,
-for which ``\text{fl}(a + ib) = \text{fl}(a) + i \text{fl}(b)``.
+for which ``\\text{fl}(a + ib) = \\text{fl}(a) + i \\text{fl}(b)``.
 """
 eps(::Type{<:AbstractFloat})
 

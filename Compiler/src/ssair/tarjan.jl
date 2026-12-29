@@ -66,6 +66,7 @@ function _bb_externally_reachable(reach::CFGReachability, cfg::CFG, bb::Int; fil
     (; scc) = reach
     bb == 1 && return true
     for pred in cfg.blocks[bb].preds
+        pred == 0 && continue # virtual edge does not count
         scc[pred] <= 0 && continue
         !filter(pred, bb) && continue
         @assert scc[pred] != scc[bb]
@@ -130,8 +131,8 @@ function tarjan!(reach::CFGReachability, cfg::CFG; root::Int=1,
                 child_preorder = stack[-scc[succ]].preorder
 
                 # only need to update `minpreorder` for `v`
-                stack[cursor] = item = SCCStackItem(item;
-                                                    minpreorder=min(minpreorder, child_preorder))
+                stack[cursor] = SCCStackItem(item;
+                                             minpreorder=min(minpreorder, child_preorder))
             elseif scc[succ] == 0
                 # next child is a new element in DFS tree
                 preorder_id += 1

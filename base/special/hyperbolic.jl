@@ -124,21 +124,41 @@ function cosh(x::T) where T<:Union{Float32,Float64}
     return T(.5)*(E + 1/E)
 end
 
+# Once cosh and sinh overflow, their inverses 2exp(-|x|) can still be subnormal, so
+# compute them as (2E)*E with E = exp(-|x|/2), which rounds once.
+function sech(x::T) where T<:Union{Float32,Float64}
+    absx = abs(x)
+    absx >= H_LARGE_X(T) || return inv(cosh(x))
+    E = exp(T(-.5)*absx)
+    return (2*E)*E
+end
+function csch(x::T) where T<:Union{Float32,Float64}
+    absx = abs(x)
+    absx >= H_LARGE_X(T) || return inv(sinh(x))
+    E = exp(T(-.5)*absx)
+    return copysign((2*E)*E, x)
+end
+# cosh and sinh overflow Float16 well before sech and csch underflow it
+sech(x::Float16) = Float16(sech(Float32(x)))
+csch(x::Float16) = Float16(csch(Float32(x)))
+
 # tanh methods
 TANH_LARGE_X(::Type{Float64}) = 44.0
 TANH_LARGE_X(::Type{Float32}) = 18.0f0
 TANH_SMALL_X(::Type{Float64}) = 1.0
 TANH_SMALL_X(::Type{Float32}) = 1.3862944f0       #2*log(2)
 @inline function tanh_kernel(x::Float64)
-    return evalpoly(x, (1.0, -0.33333333333332904, 0.13333333333267555,
-                        -0.05396825393066753, 0.02186948742242217,
-                        -0.008863215974794633, 0.003591910693118715,
-                        -0.0014542587440487815, 0.0005825521659411748,
-                        -0.00021647574085351332, 5.5752458452673005e-5))
+    return x*evalpoly(x*x, (1.0, -0.33333333333332904, 0.13333333333267555,
+                            -0.05396825393066753, 0.02186948742242217,
+                            -0.008863215974794633, 0.003591910693118715,
+                            -0.0014542587440487815, 0.0005825521659411748,
+                            -0.00021647574085351332, 5.5752458452673005e-5))
 end
 @inline function tanh_kernel(x::Float32)
-    return evalpoly(x, (1.0f0, -0.3333312f0, 0.13328037f0,
-                        -0.05350336f0, 0.019975215f0, -0.0050525228f0))
+    x2 = x*x
+    q = evalpoly(x2, (-0.3333312f0, 0.13328037f0,
+                      -0.05350336f0, 0.019975215f0, -0.0050525228f0))
+    return muladd(x*x2, q, x)
 end
 function tanh(x::T) where T<:Union{Float32, Float64}
     # Method
@@ -153,7 +173,7 @@ function tanh(x::T) where T<:Union{Float32, Float64}
     #            return 1
     abs2x = abs(2x)
     abs2x >= TANH_LARGE_X(T) && return copysign(one(T), x)
-    abs2x <= TANH_SMALL_X(T) && return x*tanh_kernel(x*x)
+    abs2x <= TANH_SMALL_X(T) && return copysign(tanh_kernel(x), x)
     k = exp(abs2x)
     return copysign(1 - 2/(k+1), x)
 end

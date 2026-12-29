@@ -177,25 +177,29 @@ static void * lookup_symbol(const void * lib_handle, const char * symbol_name) {
 
 #if defined(_OS_WINDOWS_)
 static char *win32_formatmessage(DWORD code) {
-    DWORD res;
-    LPWSTR errmsg;
-    res = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER |
-                         FORMAT_MESSAGE_FROM_SYSTEM |
-                         FORMAT_MESSAGE_IGNORE_INSERTS |
-                         FORMAT_MESSAGE_MAX_WIDTH_MASK,
-                         NULL, code,
-                         MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US),
-                         (LPWSTR)&errmsg, 0, NULL);
-    if (!res && (GetLastError() == ERROR_MUI_FILE_NOT_FOUND ||
-                 GetLastError() == ERROR_RESOURCE_TYPE_NOT_FOUND)) {
-      res = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER |
-                           FORMAT_MESSAGE_FROM_SYSTEM |
-                           FORMAT_MESSAGE_IGNORE_INSERTS |
-                           FORMAT_MESSAGE_MAX_WIDTH_MASK,
-                           NULL, code,
-                           0, (LPWSTR)&errmsg, 0, NULL);
+    const DWORD flags = FORMAT_MESSAGE_ALLOCATE_BUFFER |
+                        FORMAT_MESSAGE_FROM_SYSTEM |
+                        FORMAT_MESSAGE_IGNORE_INSERTS |
+                        FORMAT_MESSAGE_MAX_WIDTH_MASK;
+    LPWSTR errmsg = NULL;
+    // Prefer the English message, but fall back to the default language
+    // search order if that is not available (see src/dlload.c).
+    DWORD res = FormatMessageW(flags, NULL, code,
+                               MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US),
+                               (LPWSTR)&errmsg, 0, NULL);
+    if (!res)
+        res = FormatMessageW(flags, NULL, code, 0, (LPWSTR)&errmsg, 0, NULL);
+    if (!res) {
+        // No message is available: report the numeric code instead
+        // (there is no snprintf in the loader, so let FormatMessage format it).
+        DWORD_PTR args[] = { code };
+        res = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER |
+                             FORMAT_MESSAGE_FROM_STRING |
+                             FORMAT_MESSAGE_ARGUMENT_ARRAY,
+                             L"Windows error code %1!lu!", 0, 0,
+                             (LPWSTR)&errmsg, 0, (va_list*)args);
     }
-    char *utf8msg = wchar_to_utf8(errmsg);
+    char *utf8msg = wchar_to_utf8(res ? errmsg : L"unknown error");
     LocalFree(errmsg);
     return utf8msg;
 }
@@ -378,15 +382,17 @@ __attribute__((constructor)) void jl_load_libjulia_internal(void) {
                     const char *cxxpath = libstdcxxprobe();
                     if (cxxpath) {
                         void *cxx_handle = dlopen(cxxpath, RTLD_LAZY);
-                        (void)cxx_handle;
-                        const char *dlr = dlerror();
-                        if (dlr) {
-                            jl_loader_print_stderr("ERROR: Unable to dlopen(cxxpath) in parent!\n");
-                            jl_loader_print_stderr3("Message: ", dlr, "\n");
-                            exit(1);
+                        if (cxx_handle == NULL) {
+                            const char *dlr = dlerror();
+                            // The probed library turned out not to be loadable
+                            // after all; fall back to our bundled libstdc++.
+                            jl_loader_print_stderr("WARNING: Unable to load probed system libstdc++:\n");
+                            jl_loader_print_stderr3("Message: ", dlr ? dlr : "unknown error", "\n");
+                        }
+                        else {
+                            probe_successful = 1;
                         }
                         free((void *)cxxpath);
-                        probe_successful = 1;
                     }
                 }
                 // If the probe rejected the system libstdc++ (or didn't find one!)
@@ -456,7 +462,7 @@ __attribute__((constructor)) void jl_load_libjulia_internal(void) {
         (*jl_codegen_exported_func_addrs[symbol_idx]) = addr;
     }
     // Next, if we're on Linux/FreeBSD, set up fast TLS.
-#if !defined(_OS_WINDOWS_) && !defined(_OS_OPENBSD_)
+#if !defined(_OS_WINDOWS_) && !defined(_OS_DARWIN_) && !defined(_OS_OPENBSD_)
     void (*jl_pgcstack_setkey)(void*, void*(*)(void)) = lookup_symbol(libjulia_internal, "jl_pgcstack_setkey");
     if (jl_pgcstack_setkey == NULL) {
         jl_loader_print_stderr("ERROR: Cannot find jl_pgcstack_setkey() function within libjulia-internal!\n");

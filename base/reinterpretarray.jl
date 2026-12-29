@@ -1,10 +1,14 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
 """
-Gives a reinterpreted view (of element type T) of the underlying array (of element type S).
+    ReinterpretArray{T,N,S,A<:AbstractArray{S},IsReshaped} <: AbstractArray{T,N}
+
+Array type typically returned by [`reinterpret(T, a)`](@ref reinterpret) for an array `a`: a
+reinterpreted view (of element type `T`) of the parent array `a` (of type `A` with element
+type `S`).
 If the size of `T` differs from the size of `S`, the array will be compressed/expanded in
-the first dimension. The variant `reinterpret(reshape, T, a)` instead adds or consumes the first dimension
-depending on the ratio of element sizes.
+the first dimension. The variant `reinterpret(reshape, T, a)` (with `IsReshaped == true`)
+instead adds or consumes the first dimension depending on the ratio of element sizes.
 """
 struct ReinterpretArray{T,N,S,A<:AbstractArray{S},IsReshaped} <: AbstractArray{T, N}
     parent::A
@@ -104,7 +108,7 @@ struct ReinterpretArray{T,N,S,A<:AbstractArray{S},IsReshaped} <: AbstractArray{T
     reinterpret(::Type{T}, a::AbstractArray{T}) where {T} = a
 
     # With reshaping
-    function reinterpret(::typeof(reshape), ::Type{T}, a::A) where {T,S,A<:AbstractArray{S}}
+    function ReinterpretArray{T}(::typeof(reshape), a::A) where {T,S,A<:AbstractArray{S}}
         function throwintmult(S::Type, T::Type)
             @noinline
             throw(ArgumentError(LazyString("`reinterpret(reshape, T, a)` requires that one of `Base.elsize(Array{T})` (got ",
@@ -185,10 +189,13 @@ julia> reinterpret(reshape, Int, a)             # the result is a matrix
  3  6
 ```
 """
-reinterpret(::typeof(reshape), T::Type, a::AbstractArray)
+reinterpret(::typeof(reshape), ::Type{T}, a::AbstractArray) where {T} = ReinterpretArray{T}(reshape, a)
 
 reinterpret(::Type{T}, a::NonReshapedReinterpretArray) where {T} = reinterpret(T, a.parent)
-reinterpret(::typeof(reshape), ::Type{T}, a::ReshapedReinterpretArray) where {T} = reinterpret(reshape, T, a.parent)
+function reinterpret(::typeof(reshape), ::Type{T}, a::ReshapedReinterpretArray{S,N,P}) where {T,S,N,P}
+    t, s, p = aligned_sizeof(T), aligned_sizeof(S), aligned_sizeof(P)
+    return t == s || t == p || s == p ? reinterpret(reshape, T, a.parent) : ReinterpretArray{T}(reshape, a)
+end
 
 # Definition of StridedArray
 StridedFastContiguousSubArray{T,N,A<:DenseArray} = FastContiguousSubArray{T,N,A}
@@ -265,7 +272,7 @@ function IndexStyle(::Type{ReinterpretArray{T,N,S,A,true}}) where {T,N,S,A<:Abst
         IndexStyle(A) === IndexLinear() && return IndexSCartesian2{aligned_sizeof(S) ÷ aligned_sizeof(T)}()
         return IndexCartesian()
     end
-    return IndexStyle(A)
+    return IndexStyle(A) === IndexLinear() ? IndexLinear() : IndexCartesian()
 end
 IndexStyle(::IndexSCartesian2{K}, ::IndexSCartesian2{K}) where {K} = IndexSCartesian2{K}()
 
@@ -274,6 +281,10 @@ struct SCartesianIndex2{K}   # can't make <:AbstractCartesianIndex without N, an
     j::Int
 end
 to_index(i::SCartesianIndex2) = i
+nextind(::AbstractArray, i::SCartesianIndex2{K}) where {K} =
+    i.i < K ? SCartesianIndex2{K}(i.i + 1, i.j) : SCartesianIndex2{K}(1, i.j + 1)
+prevind(::AbstractArray, i::SCartesianIndex2{K}) where {K} =
+    i.i > 1 ? SCartesianIndex2{K}(i.i - 1, i.j) : SCartesianIndex2{K}(K, i.j - 1)
 
 struct SCartesianIndices2{K,R<:AbstractUnitRange{Int}} <: AbstractMatrix{SCartesianIndex2{K}}
     indices2::R
@@ -337,28 +348,22 @@ function _setindex!(::IndexSCartesian2, A::AbstractArray, v, I::Vararg{Int, N}) 
 end
 # fallbacks for array types that use "pass-through" indexing (e.g., `IndexStyle(A) = IndexStyle(parent(A))`)
 # but which don't handle SCartesianIndex2
-function _getindex(::IndexSCartesian2, A::AbstractArray{T,N}, ind::SCartesianIndex2) where {T,N}
+function _getindex(style::IndexSCartesian2, A::AbstractArray, ind::SCartesianIndex2)
     @_propagate_inbounds_meta
-    J = _ind2sub(tail(axes(A)), ind.j)
-    getindex(A, ind.i, J...)
+    getindex(A, first(axes(A, 1)) + ind.i - 1, _scartesian2_trailing(style, A, ind)...)
 end
 
-function _getindex(::IndexSCartesian2{2}, A::AbstractArray{T,2}, ind::SCartesianIndex2) where {T}
+function _setindex!(style::IndexSCartesian2, A::AbstractArray, v, ind::SCartesianIndex2)
     @_propagate_inbounds_meta
-    J = first(axes(A, 2)) + ind.j - 1
-    getindex(A, ind.i, J)
+    setindex!(A, v, first(axes(A, 1)) + ind.i - 1, _scartesian2_trailing(style, A, ind)...)
 end
 
-function _setindex!(::IndexSCartesian2, A::AbstractArray{T,N}, v, ind::SCartesianIndex2) where {T,N}
-    @_propagate_inbounds_meta
-    J = _ind2sub(tail(axes(A)), ind.j)
-    setindex!(A, v, ind.i, J...)
-end
-
-function _setindex!(::IndexSCartesian2{2}, A::AbstractArray{T,2}, v, ind::SCartesianIndex2) where {T}
-    @_propagate_inbounds_meta
-    J = first(axes(A, 2)) + ind.j - 1
-    setindex!(A, v, ind.i, J)
+# `ind.j` is a linear index of the innermost reinterpreted parent, which may not start at 1.
+# Convert it to the matching indices in the trailing axes of `A`.
+@propagate_inbounds function _scartesian2_trailing(style::IndexSCartesian2, A::AbstractArray, ind::SCartesianIndex2)
+    k = ind.j - first(eachindex(style, A).indices2)
+    ax = tail(axes(A))
+    return length(ax) == 1 ? (first(ax[1]) + k,) : Tuple(CartesianIndices(ax)[k + 1])
 end
 
 eachindex(style::IndexSCartesian2, A::AbstractArray) = eachindex(style, parent(A))
@@ -370,9 +375,25 @@ dataids(a::ReinterpretArray) = dataids(a.parent)
 unaliascopy(a::NonReshapedReinterpretArray{T}) where {T} = reinterpret(T, unaliascopy(a.parent))
 unaliascopy(a::ReshapedReinterpretArray{T}) where {T} = reinterpret(reshape, T, unaliascopy(a.parent))
 
+_reinterpret_div(nbytes, divisor) = div(nbytes, divisor)
+_reinterpret_div(nbytes::BitSigned, divisor) = div(nbytes & typemax(nbytes), divisor)
+
+function _reinterpret_ratio(::Type{T}, ::Type{S}) where {T,S}
+    s, t = aligned_sizeof(S), aligned_sizeof(T)
+    s != 0 && t % s == 0 && return (1, div(t, s))
+    t != 0 && s % t == 0 && return (div(s, t), 1)
+    return (s, t)
+end
+
+function _reinterpret_length(len, ::Type{T}, ::Type{S}) where {T,S}
+    (issingletontype(T) || aligned_sizeof(T) == aligned_sizeof(S)) && return len
+    num, den = _reinterpret_ratio(T, S)
+    return _reinterpret_div(len * num, den)
+end
+
 function size(a::NonReshapedReinterpretArray{T,N,S} where {N}) where {T,S}
     psize = size(a.parent)
-    size1 = issingletontype(T) ? psize[1] : div(psize[1]*aligned_sizeof(S), aligned_sizeof(T))
+    size1 = _reinterpret_length(psize[1], T, S)
     tuple(size1, tail(psize)...)
 end
 function size(a::ReshapedReinterpretArray{T,N,S} where {N}) where {T,S}
@@ -383,10 +404,16 @@ function size(a::ReshapedReinterpretArray{T,N,S} where {N}) where {T,S}
 end
 size(a::NonReshapedReinterpretArray{T,0}) where {T} = ()
 
+function length(a::NonReshapedReinterpretArray{T,N,S} where {N}) where {T,S}
+    num, den = _reinterpret_ratio(T, S)
+    (num == 1 || den == 1) || return prod(size(a))
+    return _reinterpret_length(length(a.parent), T, S)
+end
+
 function axes(a::NonReshapedReinterpretArray{T,N,S} where {N}) where {T,S}
     paxs = axes(a.parent)
     f, l = first(paxs[1]), length(paxs[1])
-    size1 = issingletontype(T) ? l : div(l*aligned_sizeof(S), aligned_sizeof(T))
+    size1 = _reinterpret_length(l, T, S)
     tuple(oftype(paxs[1], f:f+size1-1), tail(paxs)...)
 end
 function axes(a::ReshapedReinterpretArray{T,N,S} where {N}) where {T,S}
@@ -423,8 +450,17 @@ function check_ptr_indexable(a::ReinterpretArray{T,<:Any,S}) where {T,S}
 end
 check_ptr_indexable(a::ReshapedArray) = check_ptr_indexable(parent(a))
 check_ptr_indexable(a::FastContiguousSubArray) = check_ptr_indexable(parent(a))
-check_ptr_indexable(a::Union{Array, Memory}) = true
+check_ptr_indexable(a::Union{Array{S},Memory{S}}) where {S} = aligned_sizeof(S) > 0
 check_ptr_indexable(a::AbstractArray) = false
+
+_memoryref_and_byteoffset(a::Array) = (a.ref, 0)
+_memoryref_and_byteoffset(a::Memory) = (memoryref(a), 0)
+_memoryref_and_byteoffset(a::Union{ReinterpretArray,ReshapedArray}) = _memoryref_and_byteoffset(parent(a))
+@inline function _memoryref_and_byteoffset(a::FastContiguousSubArray)
+    ref, offset = _memoryref_and_byteoffset(parent(a))
+    offset += (Int(first_index(a)) - Int(firstindex(parent(a)))) * elsize(parent(a))
+    return ref, offset
+end
 
 @propagate_inbounds getindex(a::ReshapedReinterpretArray{T,0}) where {T} = a[firstindex(a)]
 
@@ -460,13 +496,19 @@ end
 @inline function _getindex_ptr(a::ReinterpretArray{T}, inds...) where {T}
     @boundscheck checkbounds(a, inds...)
     li = _to_linear_index(a, inds...)
-    ap = cconvert(Ptr{T}, a)
-    p = unsafe_convert(Ptr{T}, ap) + elsize(a) * (li - firstindex(a))
-    GC.@preserve ap return unsafe_load(p)
+    ref, offset = _memoryref_and_byteoffset(a)
+    return Core.unsafe_memoryrefload(ref, T, offset + elsize(a) * (Int(li) - Int(firstindex(a))), false)
 end
 
 function _is_scalar_reinterpret_applicable(T, S)
-    isprimitivetype(S) && isprimitivetype(T) && Core.bitsizeof(T) === Core.bitsizeof(S)
+    # a `Bool` is reinterpreted as the byte that it is stored in
+    isprimitivetype(S) && isprimitivetype(T) && cld(Core.bitsizeof(T), 8) === cld(Core.bitsizeof(S), 8)
+end
+
+function _reinterpret_offset(i, ::Type{T}, ::Type{S}) where {T,S}
+    s, t = aligned_sizeof(S), aligned_sizeof(T)
+    s == t && return (i - 1, 0)
+    return divrem((i - 1) * t, s)
 end
 
 @propagate_inbounds function _getindex_ra(a::NonReshapedReinterpretArray{T,N,S}, i1::Int, tailinds::TT) where {T,N,S,TT}
@@ -477,7 +519,7 @@ end
         return reinterpret(T, a.parent[i1, tailinds...])
     else
         @boundscheck checkbounds(a, i1, tailinds...)
-        ind_start, sidx = divrem((i1-1)*aligned_sizeof(T), aligned_sizeof(S))
+        ind_start, sidx = _reinterpret_offset(i1, T, S)
         # Optimizations that avoid branches
         if aligned_sizeof(T) % aligned_sizeof(S) == 0
             # T is bigger than S and contains an integer number of them
@@ -607,11 +649,11 @@ end
 end
 
 @inline function _setindex_ptr!(a::ReinterpretArray{T}, v, inds...) where {T}
+    v = convert(T, v)::T
     @boundscheck checkbounds(a, inds...)
     li = _to_linear_index(a, inds...)
-    ap = cconvert(Ptr{T}, a)
-    p = unsafe_convert(Ptr{T}, ap) + elsize(a) * (li - firstindex(a))
-    GC.@preserve ap unsafe_store!(p, v)
+    ref, offset = _memoryref_and_byteoffset(a)
+    Core.unsafe_memoryrefstore!(ref, v, offset + elsize(a) * (Int(li) - Int(firstindex(a))), false)
     return a
 end
 
@@ -624,7 +666,7 @@ end
         setindex!(a.parent, reinterpret(S, v), i1, tailinds...)
     else
         @boundscheck checkbounds(a, i1, tailinds...)
-        ind_start, sidx = divrem((i1-1)*aligned_sizeof(T), aligned_sizeof(S))
+        ind_start, sidx = _reinterpret_offset(i1, T, S)
         # Optimizations that avoid branches
         if aligned_sizeof(T) % aligned_sizeof(S) == 0
             # T is bigger than S and contains an integer number of them
@@ -732,6 +774,22 @@ end
     return a
 end
 
+function _fill!(a::ReinterpretArray{T,N,S}, x::T) where {T,N,S}
+    s, t = aligned_sizeof(S), aligned_sizeof(T)
+    if t != 0 && s % t == 0
+        isempty(a) && return a
+        for i in 0:div(s, t)-1
+            a[begin + i] = x
+        end
+        fill!(a.parent, first(a.parent))
+    else
+        for i in eachindex(a)
+            a[i] = x
+        end
+    end
+    return a
+end
+
 struct PaddingError <: Exception
     S::Type
     T::Type
@@ -744,10 +802,12 @@ end
 # Return a byte index to Bool map for each byte of an aligned `T`
 # if false, that byte is undefined padding that should not be observed.
 # Preconditions, already checked by the `reinterpret` constructors and `_reinterpret`:
-# `isbitstype(T)` and `!has_bit_padding(T)`
+# `isbitstype(T)` and `!has_bit_padding(T)`. A byte holding both value and padding
+# bits is neither, so the latter is checked here as well.
 function non_padding_bytes(T::DataType)::Memory{Bool}
     # @assert isbitstype(T)
-    # @assert !has_bit_padding(T)
+    has_bit_padding(T) && throw(ArgumentError(LazyString("type `", T,
+        "` contains non-byte-aligned primitive fields, so its padding bytes are not defined")))
     used = Memory{Bool}(undef, aligned_sizeof(T))
     fill!(used, false)
     fill_nonpadding_bytes!(T, 0, used)
@@ -755,7 +815,9 @@ function non_padding_bytes(T::DataType)::Memory{Bool}
 end
 function fill_nonpadding_bytes!(T::DataType, offset::Int, used::Memory{Bool})
     if isprimitivetype(T)
-        for i in 1:sizeof(T)
+        # sizeof rounds the value bytes up to a multiple of the alignment, so the
+        # bytes past them are padding
+        for i in 1:cld(Core.bitsizeof(T), 8)
             used[i + offset] = true
         end
     else
@@ -765,22 +827,18 @@ function fill_nonpadding_bytes!(T::DataType, offset::Int, used::Memory{Bool})
     end
 end
 
-@assume_effects :foldable function isarraypacked(T)
-    !datatype_haspadding(T) && sizeof(T) == aligned_sizeof(T)
-end
-
 # Preconditions, already checked by the `reinterpret` constructors:
 # `isbitstype(T/S)` and `!has_bit_padding(T/S)`
 @assume_effects :foldable function array_subpadding(S, T)
     # Fast path: if every byte of `T` is a non-padding byte, any byte can be
     # read. This also covers zero-size `T`.
-    if isarraypacked(T)
+    if ispacked(T)
         return true
     end
     # `T` has at least one padding byte here. If `S` has none, the byte cycle
     # below visits every byte of `T`, so some readable byte of `S` must land on
     # padding in `T`. This also covers zero-size `S`.
-    if isarraypacked(S)
+    if ispacked(S)
         return false
     end
     s_used, t_used = non_padding_bytes(S), non_padding_bytes(T)
@@ -829,7 +887,8 @@ end
 
 @assume_effects :foldable function has_bit_padding(::Type{T}) where T
     if isprimitivetype(T)
-        return Core.bitsizeof(T) % 8 != 0
+        # the unused bits of a `Bool` are not padding
+        return datatype_haspadding(T) && Core.bitsizeof(T) % 8 != 0
     end
     T isa Union && return any(has_bit_padding, uniontypes(T))
     for i in 1:fieldcount(T)
@@ -838,36 +897,29 @@ end
     return false
 end
 
-function _copytopacked!(ptr_out::Ptr{Out}, ptr_in::Ptr{In}) where {Out, In}
-    writeoffset = 0
-    for i ∈ 1:fieldcount(In)
-        readoffset = fieldoffset(In, i)
-        fT = fieldtype(In, i)
-        if ispacked(fT)
-            readsize = sizeof(fT)
-            memcpy(ptr_out + writeoffset, ptr_in + readoffset, readsize)
-            writeoffset += readsize
-        else # nested padded type
-            _copytopacked!(ptr_out + writeoffset, Ptr{fT}(ptr_in + readoffset))
-            writeoffset += packedsize(fT)
+# The copies that move each non-padding byte of `In` to the corresponding one of `Out`, as
+# `(source offset, destination offset, size)` triples. The plan is returned as a type
+# parameter: as a value, a plan of more than a few copies would exceed the size of constants
+# the optimizer embeds in code, and the plan would be recomputed on every call.
+# Precondition, already checked by `_reinterpret`: `packedsize(Out) == packedsize(In)`.
+@assume_effects :foldable function packed_copies(Out, In)
+    src, dst = non_padding_bytes(In), non_padding_bytes(Out)
+    copies = Tuple{Int,Int,Int}[]
+    s = t = 1
+    while true
+        s = findnext(src, s)
+        s === nothing && break
+        t = findnext(dst, t)::Int
+        # extend the copy while both sides stay contiguous
+        n = 1
+        while s + n <= length(src) && src[s + n] && dst[t + n]
+            n += 1
         end
+        push!(copies, (s - 1, t - 1, n))
+        s += n
+        t += n
     end
-end
-
-function _copyfrompacked!(ptr_out::Ptr{Out}, ptr_in::Ptr{In}) where {Out, In}
-    readoffset = 0
-    for i ∈ 1:fieldcount(Out)
-        writeoffset = fieldoffset(Out, i)
-        fT = fieldtype(Out, i)
-        if ispacked(fT)
-            writesize = sizeof(fT)
-            memcpy(ptr_out + writeoffset, ptr_in + readoffset, writesize)
-            readoffset += writesize
-        else # nested padded type
-            _copyfrompacked!(Ptr{fT}(ptr_out + writeoffset), ptr_in + readoffset)
-            readoffset += packedsize(fT)
-        end
-    end
+    return Val((copies...,))
 end
 
 @inline function _reinterpret(::Type{Out}, x::In) where {Out, In}
@@ -902,27 +954,20 @@ end
 # If the code reaches this part, it needs to handle padding and is unlikely
 # to compile to a noop. Therefore, we don't forcibly inline it.
 function _reinterpret_padding(::Type{Out}, x::In) where {Out, In}
-    inpackedsize = packedsize(In)
     in = Ref{In}(x)
     out = Ref{Out}()
     GC.@preserve in out begin
-        ptr_in = unsafe_convert(Ptr{In}, in)
-        ptr_out = unsafe_convert(Ptr{Out}, out)
-
-        if fieldcount(In) > 0 && ispacked(Out)
-            _copytopacked!(ptr_out, ptr_in)
-        elseif fieldcount(Out) > 0 && ispacked(In)
-            _copyfrompacked!(ptr_out, ptr_in)
-        else
-            packed = Ref{NTuple{inpackedsize, UInt8}}()
-            GC.@preserve packed begin
-                ptr_packed = unsafe_convert(Ptr{NTuple{inpackedsize, UInt8}}, packed)
-                _copytopacked!(ptr_packed, ptr_in)
-                _copyfrompacked!(ptr_out, ptr_packed)
-            end
-        end
+        ptr_in = Ptr{UInt8}(unsafe_convert(Ptr{In}, in))
+        ptr_out = Ptr{UInt8}(unsafe_convert(Ptr{Out}, out))
+        _copy_packed!(ptr_out, ptr_in, packed_copies(Out, In))
     end
     return out[]
+end
+
+@inline function _copy_packed!(ptr_out::Ptr{UInt8}, ptr_in::Ptr{UInt8}, ::Val{copies}) where {copies}
+    for (src, dst, n) in copies
+        memcpy(ptr_out + dst, ptr_in + src, n)
+    end
 end
 
 function String(v::ReinterpretArray{UInt8,1,S,<:Union{Vector{S},Memory{S}},IsReshaped}) where {S,IsReshaped}
@@ -982,7 +1027,7 @@ function _totuple(T::Type{All32{E,N}}, itr::Union{Array,Memory}) where {E,N}
     len = N + 32
     length(itr) >= len || _totuple_err(T)
     if isbitstype(E) && eltype(itr) === E
-        v = length(itr) == len ? itr : view(itr, 1:len)
+        v = length(itr) == len ? vec(itr) : view(itr, 1:len)
         return @inbounds reinterpret(T, v)[1]
     end
     elts = collect(E, Iterators.take(itr, len))

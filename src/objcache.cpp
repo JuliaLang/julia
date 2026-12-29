@@ -1,11 +1,15 @@
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 #include "objcache.h"
 
+#include <chrono>
+#include <thread>
+
 #include <llvm/Support/Endian.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/SHA1.h>
+#include <llvm/Support/xxhash.h>
 
-#include "jl_codegen_hash.inc"
+#include <jl_codegen_hash.inc>
 #include "jitlayers.h"
 #include "julia.h"
 #include "julia_internal.h"
@@ -19,6 +23,9 @@ namespace endian = llvm::support::endian;
 using endianness = llvm::endianness;
 
 static constexpr int OBJCACHE_SCHEMA = 1;
+
+// part of every key, so that builds with another value format can share the database
+static constexpr uint8_t OBJCACHE_VALUE_FORMAT = 1;
 
 // Skip atime refreshes when the existing access time is within this many
 // nanoseconds of the new one, to avoid excessive LRU bookkeeping writes.
@@ -51,6 +58,7 @@ static const size_t OBJCACHE_CAPACITY =
 static constexpr size_t OBJCACHE_EVICT_PAGE_BUDGET = 128;
 static constexpr size_t OBJCACHE_EVICT_ENTRY_BUDGET = 64;
 static constexpr size_t OBJCACHE_EVICT_MAX_ENTRY_PAGES = 8192;
+static constexpr size_t OBJCACHE_PRUNE_ENTRY_BUDGET = 256;
 
 static size_t objectPageEstimate(size_t Bytes, size_t PageSize) JL_NOTSAFEPOINT
 {
@@ -112,18 +120,44 @@ static std::optional<std::string> getCachePath() JL_CANSAFEPOINT
         .str();
 }
 
+// Errors that mean the database is damaged, which MDB_NOSYNC allows after a system
+// crash. MDB_BAD_TXN is one: mdb_cursor_init discards the error from reading a named
+// database's root, and the next operation only sees the failed transaction.
+static bool isFatalMDB(int Err) JL_NOTSAFEPOINT
+{
+    return Err == MDB_CORRUPTED || Err == MDB_PAGE_NOTFOUND || Err == MDB_PANIC ||
+           Err == MDB_INVALID || Err == MDB_PROBLEM || Err == MDB_BAD_TXN;
+}
+
+// The first fatal LMDB error, which disables the cache for the rest of the process.
+static std::atomic<int> Damaged = 0;
+// LMDB frees its copy when mdb_env_open fails. Never destroyed, as the writer thread
+// can outlive static destructors.
+static std::string &DBPath = *new std::string;
+
 #define checkMDB(Err) (checkMDB_(Err, __LINE__))
 
 static int checkMDB_(int Err, int Line) JL_NOTSAFEPOINT
 {
     if (Err == 0)
         return Err;
-    jl_safe_printf("objcache error (%d): %s\n", Line, mdb_strerror(Err));
+    if (!isFatalMDB(Err)) {
+        jl_safe_printf("objcache error (%d): %s\n", Line, mdb_strerror(Err));
+        return Err;
+    }
+    // Other processes may still have the database open, so leave removal to the user.
+    int Expected = 0;
+    if (Damaged.compare_exchange_strong(Expected, Err, memory_order_relaxed))
+        jl_safe_printf("objcache: the database in %s appears to be corrupted (for example "
+                       "by a system crash), so the cache is disabled; if this message "
+                       "persists, remove that directory (%s)\n",
+                       DBPath.c_str(), mdb_strerror(Err));
     return Err;
 }
 
 class MDBTxn {
 public:
+    MDBTxn() JL_NOTSAFEPOINT = default;
     MDBTxn(MDB_env *Env, unsigned Flags = 0) JL_NOTSAFEPOINT
     {
         if (checkMDB(mdb_txn_begin(Env, nullptr, Flags, &Txn)))
@@ -187,6 +221,7 @@ void ObjCache::initDB()
     jl_gc_unsafe_leave(ct->ptls, gc_state);
 
     std::unique_lock<std::mutex> Lock{Mutex};
+    int OpenErr;
 
     if (Initialized.load(memory_order_acquire))
         return;
@@ -205,6 +240,8 @@ void ObjCache::initDB()
         goto done;
     }
 
+    DBPath = std::move(*CachePath);
+    llvm::sys::fs::create_directories(DBPath);
     if (checkMDB(mdb_env_create(&Env))) {
         Env = nullptr;
         goto done;
@@ -212,50 +249,85 @@ void ObjCache::initDB()
     checkMDB(mdb_env_set_maxreaders(Env, 510));
     checkMDB(mdb_env_set_maxdbs(Env, 128));
     checkMDB(mdb_env_set_mapsize(Env, OBJCACHE_CAPACITY * 2));
-    llvm::sys::fs::create_directories(*CachePath);
-    if (int Err = mdb_env_open(Env, CachePath->c_str(), MDB_NOSYNC | MDB_NOTLS, 0640)) {
-        // These two are expected conditions, not errors: record them so the
+    OpenErr = mdb_env_open(Env, DBPath.c_str(), MDB_NOSYNC | MDB_NOTLS, 0640);
+    if (int Err = OpenErr) {
+        // These are expected conditions, not errors: record them so the
         // REPL banner can explain why the cache is disabled.
         if (Err == MDB_REMOTE_FS)
-            DisabledNotice = "the cache directory is on a network filesystem";
+            DisabledNotice = "the cache directory is on a network, cluster or FUSE "
+                             "filesystem (JULIA_OBJCACHE_PATH can name a local directory)";
         else if (Err == MDB_PIDNS_MISMATCH)
             DisabledNotice = "it is in use by a process in a different pid namespace";
+        // The data file was written by another LMDB version, or the lock region
+        // was set up by an LMDB build with another version, lock layout or lock
+        // backend (Apple and BSD builds used SysV semaphores or pthread mutexes
+        // before flock() locks). A lock region mismatch lasts only while the
+        // other build has it open.
+        else if (Err == MDB_VERSION_MISMATCH)
+            DisabledNotice = "it was created by, or is in use by, an incompatible build of LMDB";
+        else if (Err == ENOSPC)
+            DisabledNotice = "no space is left for its lock files";
         // EPERM/EACCES: sandboxes (e.g. sandbox-exec on macOS CI) may deny
-        // access to the SysV semaphores LMDB uses on Apple platforms; the
-        // cache cannot work in such environments, so disable it quietly.
+        // access to the lock files LMDB uses; the cache cannot work in
+        // such environments, so disable it quietly.
         else if (Err != ENOENT && Err != EPERM && Err != EACCES)
             checkMDB(Err);
         mdb_env_close(Env);
         goto cleanup;
     }
 
-    {
-        MDBTxn Txn{Env};
+    // Every process starts here on its first lookup, so only take LMDB's
+    // cross-process write lock when the databases still need to be created:
+    // writers in other processes can hold it for a long time.
+    for (unsigned TxnFlags : {(unsigned)MDB_RDONLY, 0u}) {
+        MDBTxn Txn{Env, TxnFlags};
         if (!Txn.Txn)
             goto cleanup_env;
-        if (checkMDB(mdb_dbi_open(Txn.Txn, "objcache", MDB_CREATE, &ObjCacheDbi)))
-            goto cleanup_env;
-        if (checkMDB(mdb_dbi_open(Txn.Txn, "objmeta", MDB_CREATE, &ObjMetaDbi)))
+        unsigned DbiFlags = TxnFlags & MDB_RDONLY ? 0 : MDB_CREATE;
+        int Err = mdb_dbi_open(Txn.Txn, "objcache", DbiFlags, &ObjCacheDbi);
+        if (!Err)
+            Err = mdb_dbi_open(Txn.Txn, "objmeta", DbiFlags, &ObjMetaDbi);
+        if (Err == MDB_NOTFOUND && (TxnFlags & MDB_RDONLY))
+            continue;
+        if (checkMDB(Err))
             goto cleanup_env;
 
         MDB_stat Stat;
-        checkMDB(mdb_stat(Txn.Txn, ObjCacheDbi, &Stat));
+        if (checkMDB(mdb_stat(Txn.Txn, ObjCacheDbi, &Stat)))
+            goto cleanup_env;
         PageSize = Stat.ms_psize;
 
         int Version = OBJCACHE_SCHEMA;
         MDB_val Key = mdbVal("schema");
         MDB_val Ver = mdbVal(Version);
-        int Err = mdb_put(Txn.Txn, ObjMetaDbi, &Key, &Ver, MDB_NOOVERWRITE);
-        if (Err == MDB_KEYEXIST && *static_cast<int *>(Ver.mv_data) != OBJCACHE_SCHEMA)
+        if (TxnFlags & MDB_RDONLY)
+            Err = mdb_get(Txn.Txn, ObjMetaDbi, &Key, &Ver);
+        else
+            Err = mdb_put(Txn.Txn, ObjMetaDbi, &Key, &Ver, MDB_NOOVERWRITE);
+        if (Err == MDB_NOTFOUND && (TxnFlags & MDB_RDONLY))
+            continue;
+        if (Err && Err != MDB_KEYEXIST) {
+            checkMDB(Err);
+            goto cleanup_env;
+        }
+        if (Ver.mv_size != sizeof Version || memcmp(Ver.mv_data, &Version, sizeof Version))
             goto cleanup_env;
 
-        checkMDB(Txn.commit());
+        // Committing (also a read-only transaction) keeps the database
+        // handles open for the environment.
+        if (checkMDB(Txn.commit()))
+            goto cleanup_env;
+        break;
     }
-
 
 #ifndef __clang_gcanalyzer__
     uv_thread_create(
-        &WriterThread, [](void *arg) { static_cast<ObjCache *>(arg)->writerThread(); },
+        &WriterThread,
+        [](void *arg) {
+            auto *OC = static_cast<ObjCache *>(arg);
+            OC->writerThread();
+            OC->WriterExited.store(true, memory_order_release);
+        },
         this);
 #endif
     Started = true;
@@ -278,6 +350,23 @@ ObjCache::~ObjCache()
     mdb_env_close(Env);
 }
 
+bool ObjCache::enqueue(const Hash &H, std::unique_ptr<llvm::MemoryBuffer> Obj) JL_NOTSAFEPOINT
+{
+    {
+        std::unique_lock<std::mutex> Lock{Mutex};
+        if (Damaged.load(memory_order_relaxed))
+            return false;
+        ObjQueue.push_back({H, std::move(Obj)});
+    }
+    QueueCond.notify_one();
+    return true;
+}
+
+MDBTxn ObjCache::beginTxn(unsigned Flags) JL_NOTSAFEPOINT
+{
+    return MDBTxn{Env, Flags};
+}
+
 static std::atomic<size_t> NWrite = 0, NRead = 0, NMiss = 0, NHit = 0, NEvicted = 0;
 
 static ObjCache::Hash hashModule(const llvm::Module &M) JL_NOTSAFEPOINT
@@ -292,6 +381,7 @@ static ObjCache::Hash hashModule(const llvm::Module &M) JL_NOTSAFEPOINT
     BW.writeSymtab();
     BW.writeStrtab();
 
+    Hasher.update(OBJCACHE_VALUE_FORMAT);
     Hasher.update(LLVM_VERSION_STRING);
     Hasher.update(JL_CODEGEN_SRC_HASH);
     Hasher.update(jl_gc_image_abi());
@@ -305,7 +395,8 @@ static ObjCache::Hash hashModule(const llvm::Module &M) JL_NOTSAFEPOINT
 /*
  * The objcache is stored using two LMDB databases.  The "objcache" database
  * contains an entry for every cached object, with the key being an objkey
- * (O\0<hash>) and the value being the object file contents.  The "objmeta"
+ * (O\0<hash>) and the value being the object file contents and their checksum
+ * (LMDB does not notice when a system crash damages a value).  The "objmeta"
  * database contains two entries for every cached object, an objkey with the
  * access time (up-to-date to within OBJCACHE_ATIME_GRANULARITY seconds), and a
  * metakey (M\0<big endian time><hash>) with an empty value.  The purpose of
@@ -315,8 +406,8 @@ static ObjCache::Hash hashModule(const llvm::Module &M) JL_NOTSAFEPOINT
  * - Retrieve the hashes of the N least recently used cache entries.
  *
  * objcache
- *   ObjKey(Hash1) => <data>
- *   ObjKey(Hash2) => <data>
+ *   ObjKey(Hash1) => <data><checksum>
+ *   ObjKey(Hash2) => <data><checksum>
  *
  * objmeta
  *   MetaKey(ATime2, Hash2)
@@ -360,6 +451,21 @@ static std::pair<int64_t, ObjCache::Hash> fromMetaKey(const char *Key) JL_NOTSAF
     return {Time, Hash};
 }
 
+int ObjCache::lookup(MDBTxn &Txn, const Hash &H, MDB_val &Data) JL_NOTSAFEPOINT
+{
+    auto ObjKey = toObjKey(H);
+    MDB_val Key = mdbVal(ObjKey);
+    if (int Err = mdb_get(Txn.Txn, ObjCacheDbi, &Key, &Data))
+        return Err;
+    uint64_t Sum;
+    if (Data.mv_size < sizeof Sum)
+        return MDB_NOTFOUND;
+    Data.mv_size -= sizeof Sum;
+    memcpy(&Sum, (const char *)Data.mv_data + Data.mv_size, sizeof Sum);
+    llvm::StringRef Value((const char *)Data.mv_data, Data.mv_size);
+    return llvm::xxh3_64bits(Value) == Sum ? 0 : MDB_NOTFOUND;
+}
+
 std::unique_ptr<llvm::MemoryBuffer> ObjCache::get(llvm::Module &M, CompileFn Compile) JL_CANSAFEPOINT_ENTER_LEAVE
 {
     auto doCompile = [&]() JL_CANSAFEPOINT_ENTER_LEAVE
@@ -374,7 +480,7 @@ std::unique_ptr<llvm::MemoryBuffer> ObjCache::get(llvm::Module &M, CompileFn Com
     if (!Initialized.load(memory_order_acquire))
         initDB();
 
-    if (!Env)
+    if (!isEnabled())
         return doCompile();
 
     size_t Weight = 0;
@@ -387,15 +493,13 @@ std::unique_ptr<llvm::MemoryBuffer> ObjCache::get(llvm::Module &M, CompileFn Com
     uint64_t LookupStart = jl_hrtime();
 
     auto Hash = hashModule(M);
-    auto ObjKey = toObjKey(Hash);
 
-    MDBTxn Txn{Env, MDB_RDONLY};
+    MDBTxn Txn = beginTxn(MDB_RDONLY);
     if (!Txn.Txn)
         return doCompile();
 
     MDB_val Data;
-    MDB_val Key = mdbVal(ObjKey);
-    if (int Err = mdb_get(Txn.Txn, ObjCacheDbi, &Key, &Data)) {
+    if (int Err = lookup(Txn, Hash, Data)) {
         if (Err != MDB_NOTFOUND) {
             checkMDB(Err);
             return doCompile();
@@ -418,21 +522,12 @@ std::unique_ptr<llvm::MemoryBuffer> ObjCache::get(llvm::Module &M, CompileFn Com
                     Obj->getBufferSize(), Weight);
         }
 
-        auto ObjCopy = llvm::MemoryBuffer::getMemBufferCopy(Obj->getBuffer());
-        {
-            std::unique_lock<std::mutex> Lock{Mutex};
-            ObjQueue.push_back({Hash, std::move(ObjCopy)});
-        }
-        QueueCond.notify_one();
+        enqueue(Hash, llvm::MemoryBuffer::getMemBufferCopy(Obj->getBuffer()));
 
         return Obj;
     }
 
-    {
-        std::unique_lock<std::mutex> Lock{Mutex};
-        ObjQueue.push_back({Hash, nullptr});
-    }
-    QueueCond.notify_one();
+    enqueue(Hash, nullptr);
 
     auto Buf = std::make_unique<MDBMemoryBuffer>(
         std::move(Txn), llvm::StringRef{(const char *)Data.mv_data, Data.mv_size});
@@ -456,6 +551,7 @@ static ObjCache::Hash hashKVKey(const char *Ns, const uint8_t *Key,
 {
     llvm::SHA1 Hasher;
     Hasher.update(llvm::StringRef("JLKV\0", 5));
+    Hasher.update(OBJCACHE_VALUE_FORMAT);
     uint64_t NsLen = strlen(Ns);
     uint8_t Len[sizeof NsLen];
     endian::write(Len, NsLen, endianness::big);
@@ -470,21 +566,19 @@ jl_value_t *ObjCache::kvGet(const char *Ns, const uint8_t *Key,
 {
     if (!Initialized.load(memory_order_acquire))
         initDB();
-    if (!Env)
+    if (!isEnabled())
         return jl_nothing;
 
     auto Hash = hashKVKey(Ns, Key, KeyLen);
-    auto ObjKey = toObjKey(Hash);
 
     jl_array_t *Ret = nullptr;
     {
-        MDBTxn Txn{Env, MDB_RDONLY};
+        MDBTxn Txn = beginTxn(MDB_RDONLY);
         if (!Txn.Txn)
             return jl_nothing;
 
         MDB_val Data;
-        MDB_val MKey = mdbVal(ObjKey);
-        if (int Err = mdb_get(Txn.Txn, ObjCacheDbi, &MKey, &Data)) {
+        if (int Err = lookup(Txn, Hash, Data)) {
             if (Err != MDB_NOTFOUND)
                 checkMDB(Err);
             return jl_nothing;
@@ -505,11 +599,7 @@ jl_value_t *ObjCache::kvGet(const char *Ns, const uint8_t *Key,
     NRead.fetch_add(jl_array_len(Ret), memory_order_relaxed);
 
     // Queue an atime refresh for LRU bookkeeping.
-    {
-        std::unique_lock<std::mutex> Lock{Mutex};
-        ObjQueue.push_back({Hash, nullptr});
-    }
-    QueueCond.notify_one();
+    enqueue(Hash, nullptr);
 
     return (jl_value_t *)Ret;
 }
@@ -519,37 +609,127 @@ int ObjCache::kvPut(const char *Ns, const uint8_t *Key, size_t KeyLen,
 {
     if (!Initialized.load(memory_order_acquire))
         initDB();
-    if (!Env)
+    if (!isEnabled())
         return 0;
 
     auto Hash = hashKVKey(Ns, Key, KeyLen);
     auto Buf = llvm::MemoryBuffer::getMemBufferCopy(
         llvm::StringRef((const char *)Val, ValLen));
-    {
-        std::unique_lock<std::mutex> Lock{Mutex};
-        ObjQueue.push_back({Hash, std::move(Buf)});
-    }
-    QueueCond.notify_one();
-    return 1;
+    return enqueue(Hash, std::move(Buf));
 }
 
 int ObjCache::kvEnabled() JL_CANSAFEPOINT_ENTER_LEAVE
 {
     if (!Initialized.load(memory_order_acquire))
         initDB();
-    return Env != nullptr;
+    return isEnabled();
 }
 
 bool ObjCache::isEnabled() const
 {
-    return Env;
+    return Env && !Damaged.load(memory_order_relaxed);
 }
 
 const char *ObjCache::disabledNotice()
 {
     if (!Initialized.load(memory_order_acquire))
         initDB();
+    if (Damaged.load(memory_order_relaxed))
+        return "its database appears to be corrupted";
     return DisabledNotice;
+}
+
+int64_t ObjCache::prune(int64_t Cutoff)
+{
+    if (!Initialized.load(memory_order_acquire))
+        initDB();
+    if (!isEnabled())
+        return 0;
+
+    // Access times are only refreshed when they are older than the granularity,
+    // so an entry used shortly after Cutoff may still record an earlier time.
+    Cutoff -= OBJCACHE_ATIME_GRANULARITY;
+    if (Cutoff <= 0)
+        return 0;
+
+    int64_t Removed = 0;
+    // Entries that have been hit sort after all entries that have only been
+    // written, so the two ranges are scanned separately.
+    for (int64_t Hit : {(int64_t)0, (int64_t)1 << 62}) {
+        while (true) {
+            MDBTxn Txn{Env};
+            MDB_cursor *MetaCur;
+            if (!Txn.Txn || checkMDB(mdb_cursor_open(Txn.Txn, ObjMetaDbi, &MetaCur))) {
+                Removed = -1;
+                goto done;
+            }
+            auto LowMeta = toMetaKey(Hit, {});
+            MDB_val MetaKey = mdbVal(LowMeta);
+            int Ret = mdb_cursor_get(MetaCur, &MetaKey, nullptr, MDB_SET_RANGE);
+            size_t InTxn = 0;
+            while (Ret == 0 && InTxn < OBJCACHE_PRUNE_ENTRY_BUDGET &&
+                   MetaKey.mv_size == METAKEY_SIZE &&
+                   ((const char *)MetaKey.mv_data)[0] == METAKEY_TAG) {
+                auto [Time, Hash] = fromMetaKey((const char *)MetaKey.mv_data);
+                if (Time >= (Hit | Cutoff))
+                    break;
+                auto ObjKey = toObjKey(Hash);
+                MDB_val Key = mdbVal(ObjKey);
+                int Err = mdb_del(Txn.Txn, ObjCacheDbi, &Key, nullptr);
+                if (Err == 0 || Err == MDB_NOTFOUND) {
+                    Key = mdbVal(ObjKey);
+                    Err = mdb_del(Txn.Txn, ObjMetaDbi, &Key, nullptr);
+                }
+                if (Err == 0 || Err == MDB_NOTFOUND)
+                    Err = mdb_cursor_del(MetaCur, 0);
+                if (Err) {
+                    checkMDB(Err);
+                    Removed = -1;
+                    goto done;
+                }
+                ++InTxn;
+                Ret = mdb_cursor_get(MetaCur, &MetaKey, nullptr, MDB_NEXT);
+            }
+            if (Ret != 0 && Ret != MDB_NOTFOUND) {
+                checkMDB(Ret);
+                Removed = -1;
+                goto done;
+            }
+            if (InTxn == 0)
+                break;
+            if (checkMDB(Txn.commit())) {
+                Removed = -1;
+                goto done;
+            }
+            Removed += InTxn;
+            if (LogFile) {
+                std::unique_lock<std::mutex> Lock{LogMutex};
+                fprintf(LogFile, "prune_batch,%zu\n", InTxn);
+            }
+        }
+    }
+done:
+    return Removed;
+}
+
+std::string ObjCache::compact(const char *Dir)
+{
+    if (!Initialized.load(memory_order_acquire))
+        initDB();
+    if (!isEnabled())
+        return "the native code cache is disabled";
+    if (std::error_code EC = llvm::sys::fs::create_directories(Dir))
+        return EC.message();
+    // never replace an existing cache, whatever the platform
+    std::string Path = (llvm::Twine(Dir) + "/data.mdb").str();
+    if (llvm::sys::fs::exists(Path))
+        return Path + " already exists";
+    if (int Err = mdb_env_copy2(Env, Dir, MDB_CP_COMPACT)) {
+        if (isFatalMDB(Err))
+            checkMDB(Err);
+        return mdb_strerror(Err);
+    }
+    return {};
 }
 
 void ObjCache::shutdown()
@@ -564,8 +744,31 @@ void ObjCache::shutdown()
             ObjQueue.clear();
         }
         QueueCond.notify_one();
-        uv_thread_join(&WriterThread);
-        Started = false;
+        // The writer checks Exiting between steps, but it cannot be
+        // interrupted while it waits for LMDB's write lock, which other
+        // processes may hold for a long time, or while it commits. Leave it
+        // to process exit in that case: an unfinished transaction is never
+        // published, and LMDB recovers the lock from a dead owner.
+        // Poll rather than wait on a condition variable: after a fatal signal
+        // this may run on a thread interrupted inside a condition variable
+        // wait, and FreeBSD aborts that thread's next one. Yield first: the
+        // writer normally exits within microseconds, and a sleep costs a timer
+        // tick.
+        using namespace std::chrono;
+        auto Start = steady_clock::now();
+        while (!WriterExited.load(memory_order_acquire)) {
+            auto Elapsed = steady_clock::now() - Start;
+            if (Elapsed >= milliseconds(100))
+                break;
+            if (Elapsed < milliseconds(1))
+                std::this_thread::yield();
+            else
+                uv_sleep(1);
+        }
+        if (WriterExited.load(memory_order_acquire)) {
+            uv_thread_join(&WriterThread);
+            Started = false;
+        }
     }
 
     if (LogFile) {
@@ -590,6 +793,10 @@ void ObjCache::writerThread()
             });
             if (Exiting.load(memory_order_relaxed))
                 return;
+            if (Damaged.load(memory_order_relaxed)) {
+                ObjQueue.clear();
+                return;
+            }
             std::swap(LocalQueue, ObjQueue);
         }
 
@@ -618,14 +825,17 @@ void ObjCache::writerThread()
                 }
                 if (!maybeEvictLRU(Txn, Obj->getBufferSize()))
                     goto abort;
-                MDB_val Data{Obj->getBufferSize(), (void *)Obj->getBufferStart()};
-                if (int Err = mdb_put(Txn.Txn, ObjCacheDbi, &Key, &Data, 0)) {
+                uint64_t Sum = llvm::xxh3_64bits(Obj->getBuffer());
+                MDB_val Data{Obj->getBufferSize() + sizeof Sum, nullptr};
+                if (int Err = mdb_put(Txn.Txn, ObjCacheDbi, &Key, &Data, MDB_RESERVE)) {
                     // If this fails because of MDB_MAP_FULL, we can't find
                     // enough contiguous pages in the database.  Skip it.
                     if (Err != MDB_MAP_FULL)
                         checkMDB(Err);
                     goto abort;
                 }
+                memcpy(Data.mv_data, Obj->getBufferStart(), Obj->getBufferSize());
+                memcpy((char *)Data.mv_data + Obj->getBufferSize(), &Sum, sizeof Sum);
                 NWrite.fetch_add(Obj->getBufferSize(), memory_order_relaxed);
                 auto _ = std::move(Obj);
                 if (!updateATime(Txn, H, Tv.tv_sec, true))
@@ -878,8 +1088,9 @@ bool ObjCache::maybeEvictLRU(MDBTxn &Txn, size_t RoomFor)
 
 size_t ObjCache::dbiSize(MDBTxn &Txn, MDB_dbi Dbi)
 {
-    MDB_stat Stat;
-    mdb_stat(Txn.Txn, Dbi, &Stat);
+    // zero on an error, so that nothing is evicted; the next write fails as well
+    MDB_stat Stat{};
+    checkMDB(mdb_stat(Txn.Txn, Dbi, &Stat));
     return (Stat.ms_leaf_pages + Stat.ms_branch_pages + Stat.ms_overflow_pages) *
            Stat.ms_psize;
 }

@@ -160,6 +160,7 @@ static void allocate_mach_handler(void)
 #if defined(_CPU_X86_64_)
 typedef x86_thread_state64_t host_thread_state_t;
 typedef x86_exception_state64_t host_exception_state_t;
+typedef x86_float_state64_t host_float_state_t;
 #define MACH_THREAD_STATE x86_THREAD_STATE64
 #define MACH_THREAD_STATE_COUNT x86_THREAD_STATE64_COUNT
 #define HOST_EXCEPTION_STATE x86_EXCEPTION_STATE64
@@ -168,14 +169,15 @@ typedef x86_exception_state64_t host_exception_state_t;
 #elif defined(_CPU_AARCH64_)
 typedef arm_thread_state64_t host_thread_state_t;
 typedef arm_exception_state64_t host_exception_state_t;
+typedef arm_neon_state64_t host_float_state_t;
 #define MACH_THREAD_STATE ARM_THREAD_STATE64
 #define MACH_THREAD_STATE_COUNT ARM_THREAD_STATE64_COUNT
 #define HOST_EXCEPTION_STATE ARM_EXCEPTION_STATE64
 #define HOST_EXCEPTION_STATE_COUNT ARM_EXCEPTION_STATE64_COUNT
 #endif
 
-#ifdef LLVMLIBUNWIND
 volatile mach_port_t mach_profiler_thread = 0;
+#ifdef LLVMLIBUNWIND
 static kern_return_t profiler_segv_handler(
     mach_port_t exception_port,
     mach_port_t thread,
@@ -187,37 +189,14 @@ static kern_return_t profiler_segv_handler(
     mach_msg_type_number_t *new_stateCnt);
 #endif
 
-// Create a fake function that describes the register manipulations in jl_noreturn_call_in_state
+// A fake function that describes the register manipulations in jl_noreturn_call_in_state
 // The callee-saved registers still may get smashed (by the cdecl fptr), since we didn't explicitly copy all of the
 // state to the stack (to build a real sigreturn frame).
-__attribute__((naked, used)) void jl_fake_signal_return(void)
-{
-#if defined(_CPU_X86_64_)
-__asm__(
-    "  .cfi_signal_frame\n"
-    "  .cfi_def_cfa %rsp, 0\n" // CFA here uses %rsp directly
-    "  .cfi_offset %rip, 0\n" // previous value of %rip at CFA
-    "  .cfi_offset %rsp, 8\n" // previous value of %rsp at CFA
-    "  ud2\n"
-    "  ud2\n"
-);
-#elif defined(_CPU_AARCH64_)
-__asm__(
-    "  .cfi_signal_frame\n"
-    "  .cfi_def_cfa sp, 0\n" // use sp as fp here
-    // This is not quite valid, since the AArch64 DWARF spec lacks the ability to define how to restore the LR register correctly,
-    // so normally libunwind implementations on linux detect this function specially and hack around the invalid info:
-    // https://github.com/llvm/llvm-project/commit/c82deed6764cbc63966374baf9721331901ca958
-    "  .cfi_offset lr, 0\n"
-    "  .cfi_offset sp, 8\n"
-    "  brk #1\n"
-    "  brk #1\n"
-);
-#endif
-}
+// Defined in arch/<arch>/macos_call_frame_unwind.S
+extern void jl_fake_signal_return(void);
 
 // Optimized version of `jl_call_in_state` that avoids saving most CPU registers.
-static void jl_noreturn_call_in_state(host_thread_state_t *state, void (*fptr)(void), uintptr_t arg0, uintptr_t arg1)
+static void jl_noreturn_call_in_state(host_thread_state_t *state, void (*fptr)(void), uintptr_t arg0, uintptr_t arg1) JL_NOTSAFEPOINT
 {
 #ifdef _CPU_X86_64_
     uintptr_t sp = state->__rsp;
@@ -237,6 +216,8 @@ static void jl_noreturn_call_in_state(host_thread_state_t *state, void (*fptr)(v
     *(uintptr_t*)sp = (uintptr_t)&jl_fake_signal_return + 1;
     state->__rsp = sp; // set stack pointer
     state->__rip = (uint64_t)fptr; // "call" the function
+    // the interrupted code may have set the direction flag, which C code expects clear
+    state->__rflags &= ~0x400;
     state->__rdi = arg0;
     state->__rsi = arg1;
 #elif defined(_CPU_AARCH64_)
@@ -255,13 +236,54 @@ static void jl_noreturn_call_in_state(host_thread_state_t *state, void (*fptr)(v
 #endif
 }
 
-static void jl_longjmp_in_state(host_thread_state_t *state, jl_jmp_buf jmpbuf, int val)
+// Rewrite `state` (and `fpstate`) to resume as if by `longjmp(jmpbuf, val)`.
+// Returns 0 if `fpstate` was left unchanged and need not be written back.
+static int jl_longjmp_in_state(host_thread_state_t *state, host_float_state_t *fpstate, jl_jmp_buf jmpbuf, int val)
 {
     if (!jl_simulate_longjmp(jmpbuf, (bt_context_t*)state, val)) {
         // for sanitizer builds, fallback to calling longjmp on the original stack
         // (this will fail for stack overflow, but that is hardly sanitizer-legal anyways)
         jl_noreturn_call_in_state(state, (void (*)(void))longjmp, (uintptr_t)jmpbuf, val);
+        return 0;
     }
+#if defined(_CPU_AARCH64_)
+    jl_simulate_longjmp_neon(jmpbuf, fpstate);
+    return 1;
+#else
+    // no callee-saved vector registers in the SysV x86-64 ABI
+    (void)fpstate;
+    return 0;
+#endif
+}
+
+// For a thread stopped in a Mach exception: the reply carries only the
+// MACH_THREAD_STATE flavor, so the FP state has to be set separately.
+static void jl_longjmp_in_thread(thread_port_t thread, host_thread_state_t *state, jl_jmp_buf jmpbuf, int val)
+{
+    host_float_state_t fpstate;
+#if defined(_CPU_AARCH64_)
+    mach_msg_type_number_t count = ARM_NEON_STATE64_COUNT;
+    kern_return_t ret = thread_get_state(thread, ARM_NEON_STATE64, (thread_state_t)&fpstate, &count);
+    HANDLE_MACH_ERROR("thread_get_state", ret);
+    if (jl_longjmp_in_state(state, &fpstate, jmpbuf, val)) {
+        ret = thread_set_state(thread, ARM_NEON_STATE64, (thread_state_t)&fpstate, count);
+        HANDLE_MACH_ERROR("thread_set_state", ret);
+    }
+#else
+    (void)thread;
+    jl_longjmp_in_state(state, &fpstate, jmpbuf, val);
+#endif
+}
+
+// The FP state that the kernel restores on return from a signal handler.
+static host_float_state_t *jl_to_float_state(void *sigctx) JL_NOTSAFEPOINT
+{
+#if defined(_CPU_AARCH64_)
+    return &((ucontext64_t*)sigctx)->uc_mcontext64->__ns;
+#else
+    (void)sigctx;
+    return NULL; // unused
+#endif
 }
 
 #ifdef _CPU_X86_64_
@@ -279,10 +301,10 @@ int is_write_fault(host_exception_state_t exc_state) {
 }
 #endif
 
-static void jl_throw_in_state(jl_ptls_t ptls2, host_thread_state_t *state, jl_value_t *exception)
+static void jl_throw_in_state(jl_ptls_t ptls2, thread_port_t thread, host_thread_state_t *state, jl_value_t *exception)
 {
     if (ptls2->safe_restore) {
-        jl_longjmp_in_state(state, *ptls2->safe_restore, 1);
+        jl_longjmp_in_thread(thread, state, *ptls2->safe_restore, 1);
     }
     else {
         assert(exception);
@@ -303,7 +325,7 @@ static void jl_throw_in_state(jl_ptls_t ptls2, host_thread_state_t *state, jl_va
         jl_handler_t *eh = ct->eh;
         if (eh != NULL) {
             asan_unpoison_task_stack(ct, &eh->eh_ctx);
-            jl_longjmp_in_state(state, eh->eh_ctx, 1);
+            jl_longjmp_in_thread(thread, state, eh->eh_ctx, 1);
         }
         else {
             jl_no_exc_handler(exception, ct);
@@ -315,7 +337,7 @@ static void jl_throw_in_state(jl_ptls_t ptls2, host_thread_state_t *state, jl_va
 // Mach exception handler for a safepoint hit. This uses the same codepath
 // as the Unix signal handler (jl_set_gc_and_wait), so the faulting thread
 // participates in GC synchronization directly.
-static void mach_safepoint_trampoline(jl_ptls_t ptls)
+static void mach_safepoint_trampoline(jl_ptls_t ptls) JL_CANSAFEPOINT
 {
     // note: jl_current_task cannot be used here, since __thread variables
     //       may already be destroyed during thread teardown
@@ -328,30 +350,12 @@ static void mach_safepoint_trampoline(jl_ptls_t ptls)
     // and nothing arms the sigint page anymore.)
 }
 
-#if defined(_CPU_AARCH64_)
-__attribute__((naked, used)) static void jl_mach_restore_trigger(void)
-{
-    __asm__(
-        "  adrp x16, _jl_mach_restore_page@PAGE\n"
-        "  ldr x16, [x16, _jl_mach_restore_page@PAGEOFF]\n"
-        "  ldr x17, [x16]\n"  // EXC_BAD_ACCESS here
-        "  brk #1\n"          // should never reach here
-    );
-}
-#elif defined(_CPU_X86_64_)
-__attribute__((naked, used)) static void jl_mach_restore_trigger(void)
-{
-    __asm__(
-        "  movq _jl_mach_restore_page(%rip), %r11\n"
-        "  movq (%r11), %r11\n"  // EXC_BAD_ACCESS here
-        "  ud2\n"                // should never reach here
-    );
-}
-#endif
+// Defined in arch/<arch>/macos_restore_trigger.S
+extern void jl_mach_restore_trigger(void);
 
 // Set up state to call fptr(arg0) on the target thread.
 static void jl_call_in_state(host_thread_state_t *state, void (*fptr)(void),
-                             uintptr_t arg0, const void *float_state)
+                             uintptr_t arg0, const void *float_state) JL_NOTSAFEPOINT
 {
     size_t float_size = jl_mach_float_state_info.count * sizeof(natural_t);
     size_t total_size = sizeof(host_thread_state_t) + float_size;
@@ -367,9 +371,12 @@ static void jl_call_in_state(host_thread_state_t *state, void (*fptr)(void),
     memcpy((void*)(sp + sizeof(host_thread_state_t)), float_state, float_size);
     // Push the return address for the restore trigger
     sp -= sizeof(void*);
-    *(uintptr_t*)sp = (uintptr_t)&jl_mach_restore_trigger;
+    // past its first instruction, so that unwinders find its unwind info
+    *(uintptr_t*)sp = (uintptr_t)&jl_mach_restore_trigger + 1;
     state->__rsp = sp;
     state->__rip = (uint64_t)fptr;
+    // the interrupted code may have set the direction flag, which C code expects clear
+    state->__rflags &= ~0x400;
     state->__rdi = arg0;
 #elif defined(_CPU_AARCH64_)
     uintptr_t sp = state->__sp;
@@ -380,19 +387,20 @@ static void jl_call_in_state(host_thread_state_t *state, void (*fptr)(void),
     memcpy((void*)(sp + sizeof(host_thread_state_t)), float_state, float_size);
     state->__sp = sp;
     state->__pc = (uint64_t)fptr;
-    state->__lr = (uintptr_t)&jl_mach_restore_trigger;
+    // past its first instruction, so that unwinders find its unwind info
+    state->__lr = (uintptr_t)&jl_mach_restore_trigger + 4;
     state->__x[0] = arg0;
 #else
 #error "julia: call-in-state not supported on this platform"
 #endif
 }
 
-static void segv_handler(int sig, siginfo_t *info, void *context)
+static void segv_handler(int sig, siginfo_t *info, void *context) JL_CANSAFEPOINT
 {
     assert(sig == SIGSEGV || sig == SIGBUS);
     jl_jmp_buf *saferestore = jl_get_safe_restore();
     if (saferestore) { // restarting jl_ or jl_unwind_stepn
-        jl_longjmp_in_state((host_thread_state_t*)jl_to_bt_context(context), *saferestore, 1);
+        jl_longjmp_in_state((host_thread_state_t*)jl_to_bt_context(context), jl_to_float_state(context), *saferestore, 1);
         return;
     }
     jl_task_t *ct = jl_get_current_task();
@@ -435,17 +443,25 @@ kern_return_t catch_mach_exception_raise_state_identity(
     // Copy old state to new state — we'll modify new_state in place
     memcpy(new_state, old_state, old_stateCnt * sizeof(natural_t));
     *new_stateCnt = old_stateCnt;
-#ifdef LLVMLIBUNWIND
     if (thread == mach_profiler_thread) {
+#ifdef LLVMLIBUNWIND
         return profiler_segv_handler(exception_port, thread, task, exception, code, codeCnt,
                                      state, new_stateCnt);
-    }
+#else
+        // no DWARF retry: leave the fault to segv_handler
+        return KERN_FAILURE;
 #endif
+    }
     jl_ptls_t ptls2 = NULL;
     int nthreads = jl_atomic_load_acquire(&jl_n_threads);
     for (int16_t tid = 0; tid < nthreads; tid++) {
         jl_ptls_t _ptls2 = jl_atomic_load_relaxed(&jl_all_tls_states)[tid];
         if (_ptls2 == NULL)
+            continue;
+        // Skip exited threads, whose pthread id may have been reused.
+        // No profile lock is needed: the faulting thread is already stopped,
+        // so an id reused during this scan cannot belong to it.
+        if (jl_atomic_load_relaxed(&_ptls2->current_task) == NULL)
             continue;
         if (pthread_mach_thread_np(_ptls2->system_id) == thread) {
             ptls2 = _ptls2;
@@ -460,13 +476,13 @@ kern_return_t catch_mach_exception_raise_state_identity(
         return KERN_INVALID_ARGUMENT;
     }
     if (ptls2->safe_restore) {
-        jl_throw_in_state(ptls2, state, NULL);
+        jl_throw_in_state(ptls2, thread, state, NULL);
         return KERN_SUCCESS;
     }
     if (jl_atomic_load_acquire(&ptls2->gc_state) == JL_GC_STATE_WAITING)
         return KERN_FAILURE;
     if (exception == EXC_ARITHMETIC) {
-        jl_throw_in_state(ptls2, state, jl_diverror_exception);
+        jl_throw_in_state(ptls2, thread, state, jl_diverror_exception);
         return KERN_SUCCESS;
     }
     assert(exception == EXC_BAD_ACCESS); // SIGSEGV or SIGBUS
@@ -521,7 +537,7 @@ kern_return_t catch_mach_exception_raise_state_identity(
         excpt = jl_readonlymemory_exception;
     else
         return KERN_FAILURE;
-    jl_throw_in_state(ptls2, state, excpt);
+    jl_throw_in_state(ptls2, thread, state, excpt);
     return KERN_SUCCESS;
 }
 
@@ -563,7 +579,7 @@ static void attach_exception_port(thread_port_t thread, int segv_only)
     HANDLE_MACH_ERROR("thread_set_exception_ports", ret);
 }
 
-static int jl_thread_suspend_and_get_state2(int tid, host_thread_state_t *ctx) JL_NOTSAFEPOINT
+static int jl_thread_suspend_and_get_state2(int tid, host_thread_state_t *ctx) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER_CONDITIONAL(1)
 {
     if (tid < 0 || tid >= jl_atomic_load_acquire(&jl_n_threads))
         return 0;
@@ -588,18 +604,18 @@ static int jl_thread_suspend_and_get_state2(int tid, host_thread_state_t *ctx) J
     return 1;
 }
 
-static int jl_thread_suspend_and_get_state(int tid, int timeout, bt_context_t *ctx)
+static int jl_thread_suspend_and_get_state(int tid, int timeout, bt_context_t *ctx) JL_NOTSAFEPOINT_ENTER_CONDITIONAL(1)
 {
     (void)timeout;
     host_thread_state_t state;
     if (!jl_thread_suspend_and_get_state2(tid, &state)) {
         return 0;
     }
-    *ctx = *(unw_context_t*)&state;
+    *ctx = *(bt_context_t*)&state;
     return 1;
 }
 
-void jl_thread_resume(int tid)
+void jl_thread_resume(int tid) JL_NO_SAFEPOINT_ANALYSIS
 {
     jl_ptls_t ptls2 = jl_atomic_load_relaxed(&jl_all_tls_states)[tid];
     mach_port_t thread = pthread_mach_thread_np(ptls2->system_id);
@@ -821,11 +837,20 @@ void jl_send_abandon_signal(int16_t tid) JL_NOTSAFEPOINT
     pthread_mutex_unlock(&ctx_rewrite_lock);
 }
 
-static void jl_exit_thread0_cb(int signo)
+static void jl_exit_thread0_cb(int signo) JL_CANSAFEPOINT
 {
+    jl_gc_enable_from_nonmutator(1);
     jl_fprint_critical_error(ios_safe_stderr, signo, 0, NULL, jl_current_task);
     jl_atexit_hook(128);
     jl_raise(signo);
+}
+
+void jl_exit_thread0_pending_cb(void) JL_CANSAFEPOINT
+{
+    // clear the request before the exit hooks can reenter the scheduler
+    int signo = jl_atomic_exchange(&jl_exit_thread0_pending, 0);
+    if (signo)
+        jl_exit_thread0_cb(signo);
 }
 
 static void jl_exit_thread0(int signo, jl_bt_element_t *bt_data, size_t bt_size)
@@ -839,20 +864,24 @@ static void jl_exit_thread0(int signo, jl_bt_element_t *bt_data, size_t bt_size)
         jl_raise(signo);
     }
 
+    ptls2->bt_size = bt_size; // <= JL_MAX_BT_SIZE
+    memcpy(ptls2->bt_data, bt_data, ptls2->bt_size * sizeof(bt_data[0]));
+
+    if (jl_atomic_load_relaxed(&ptls2->sleep_parked)) {
+        jl_exit_thread0_wake(ptls2, signo);
+        return;
+    }
+
     // This aborts `sleep` and other syscalls.
     kern_return_t ret = thread_abort(thread);
     HANDLE_MACH_ERROR("thread_abort", ret);
-
-    ptls2->bt_size = bt_size; // <= JL_MAX_BT_SIZE
-    memcpy(ptls2->bt_data, bt_data, ptls2->bt_size * sizeof(bt_data[0]));
 
     jl_noreturn_call_in_state(&state, (void (*)(void))&jl_exit_thread0_cb, signo, 0);
     unsigned int count = MACH_THREAD_STATE_COUNT;
     ret = thread_set_state(thread, MACH_THREAD_STATE, (thread_state_t)&state, count);
     HANDLE_MACH_ERROR("thread_set_state", ret);
 
-    ret = thread_resume(thread);
-    HANDLE_MACH_ERROR("thread_resume", ret);
+    jl_thread_resume(0);
 }
 
 static int profile_started = 0;
@@ -915,7 +944,7 @@ static kern_return_t profiler_segv_handler(
 #endif
 
 // WARNING: we are unable to handle sigsegv while the dlsymlock is held
-static int jl_lock_profile_mach(int dlsymlock)
+static int jl_lock_profile_mach(int dlsymlock) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER
 {
     jl_lock_profile();
     // workaround for old keymgr bugs
@@ -932,7 +961,7 @@ static int jl_lock_profile_mach(int dlsymlock)
     return keymgr_locked;
 }
 
-static void jl_unlock_profile_mach(int dlsymlock, int keymgr_locked)
+static void jl_unlock_profile_mach(int dlsymlock, int keymgr_locked) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_LEAVE
 {
     if (dlsymlock && _dyld_atfork_prepare != NULL && _dyld_atfork_parent != NULL)
         _dyld_atfork_parent();
@@ -972,7 +1001,7 @@ void jl_profile_thread_mach(int tid)
         _dyld_atfork_prepare(); // briefly acquire the dlsym lock
     host_thread_state_t state;
     int valid_thread = jl_thread_suspend_and_get_state2(tid, &state);
-    unw_context_t *uc = (unw_context_t*)&state;
+    bt_context_t *uc = (bt_context_t*)&state;
     if (_dyld_atfork_prepare != NULL && _dyld_atfork_parent != NULL)
         _dyld_atfork_parent(); // quickly release the dlsym lock
     if (_dyld_dlopen_atfork_prepare != NULL && _dyld_dlopen_atfork_parent != NULL)
@@ -980,6 +1009,7 @@ void jl_profile_thread_mach(int tid)
     if (!valid_thread)
         return;
     if (profile_running) {
+        size_t bt_size_start = profile_bt_size_cur;
 #ifdef LLVMLIBUNWIND
         /*
             *  Unfortunately compact unwind info is incorrectly generated for quite a number of
@@ -995,7 +1025,6 @@ void jl_profile_thread_mach(int tid)
             *  and during stack unwinding we only ever read memory, but never write it.
             */
 
-        size_t bt_size_start = profile_bt_size_cur;
         forceDwarf = 0;
         unw_getcontext(&profiler_uc); // will resume from this point if the next lines segfault at any point
 
@@ -1047,9 +1076,7 @@ void *mach_profile_listener(void *arg)
     (void)arg;
     const int max_size = 512;
     attach_exception_port(mach_thread_self(), 1);
-#ifdef LLVMLIBUNWIND
     mach_profiler_thread = mach_thread_self();
-#endif
     mig_reply_error_t *bufRequest = (mig_reply_error_t*)malloc_s(max_size);
     while (1) {
         kern_return_t ret = mach_msg(&bufRequest->Head, MACH_RCV_MSG,

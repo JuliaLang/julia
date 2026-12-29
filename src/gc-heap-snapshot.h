@@ -131,6 +131,9 @@ static inline void gc_heap_snapshot_record_finlist(jl_value_t *finlist, size_t i
 JL_DLLEXPORT void jl_gc_take_heap_snapshot(ios_t *nodes, ios_t *edges,
     ios_t *strings, ios_t *json, char all_one, char redact_data) JL_CANSAFEPOINT;
 
+// Write the `len` bytes at `s` as a quoted JSON string. Bytes that are not valid UTF-8 are
+// written as they are.
+void print_str_escape_json(ios_t *stream, const char *s, size_t len) JL_NOTSAFEPOINT;
 
 #ifdef __cplusplus
 }

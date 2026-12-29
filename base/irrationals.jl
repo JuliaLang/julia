@@ -187,13 +187,11 @@ end
 
 cmp(::Irrational{s}, ::Irrational{s}) where {s} = 0
 cmp(x::AbstractIrrational, y::AbstractIrrational) = x < y ? -1 : 1
-cmp(x::AbstractIrrational, y::Real) = x < y ? -1 : 1
-cmp(x::Real, y::AbstractIrrational) = x < y ? -1 : 1
+cmp(x::AbstractIrrational, y::Real) = isnan(y) || x < y ? -1 : 1
+cmp(x::Real, y::AbstractIrrational) = !isnan(x) && x < y ? -1 : 1
 
 cmp(<, ::Irrational{s}, ::Irrational{s}) where {s} = 0
 cmp(<, x::AbstractIrrational, y::AbstractIrrational) = x < y ? -1 : 1
-cmp(<, x::AbstractIrrational, y::Real) = x < y ? -1 : 1
-cmp(<, x::Real, y::AbstractIrrational) = x < y ? -1 : 1
 
 isfinite(::AbstractIrrational) = true
 isinteger(::AbstractIrrational) = false
@@ -273,8 +271,8 @@ function irrational(sym, val, def)
     bigconvert = isa(def,Symbol) ? quote
         function Base.BigFloat(::Irrational{$qsym}, r::MPFR.MPFRRoundingMode=Rounding.rounding_raw(BigFloat); precision=precision(BigFloat))
             c = BigFloat(;precision=precision)
-            ccall(($(string("mpfr_const_", def)), Base.MPFR.libmpfr),
-                  Cint, (Ref{BigFloat}, MPFR.MPFRRoundingMode), c, r)
+            @ccall gc_safe=true Base.MPFR.libmpfr.$(Symbol("mpfr_const_", def))(
+                c::Ref{BigFloat}, r::MPFR.MPFRRoundingMode)::Cint
             return c
         end
     end : quote

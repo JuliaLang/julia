@@ -493,7 +493,7 @@ static jl_value_t *scm_to_julia_(fl_context_t *fl_ctx, value_t e, jl_module_t *m
             jl_enternode_scope(temp) = NULL;
             jl_enternode_catch_dest(temp) = jl_unbox_long(ex);
             if (n == 2) {
-                jl_enternode_scope(temp) = scm_to_julia(fl_ctx, car_(cdr_(e)), mod);
+                jl_gc_write(temp, jl_enternode_scope(temp), jl_value_t, scm_to_julia(fl_ctx, car_(cdr_(e)), mod));
             }
         }
         else if (sym == jl_newvar_sym) {
@@ -859,7 +859,7 @@ JL_DLLEXPORT jl_value_t *jl_copy_ast(jl_value_t *expr)
     return expr;
 }
 
-JL_DLLEXPORT int jl_is_operator(const char *sym)
+JL_DLLEXPORT int jl_frontend_is_operator(const char *sym)
 {
     jl_ast_context_t *ctx = jl_ast_ctx_enter(NULL);
     fl_context_t *fl_ctx = &ctx->fl;
@@ -868,7 +868,7 @@ JL_DLLEXPORT int jl_is_operator(const char *sym)
     return res;
 }
 
-JL_DLLEXPORT int jl_is_unary_operator(const char *sym)
+JL_DLLEXPORT int jl_frontend_is_unary_operator(const char *sym)
 {
     jl_ast_context_t *ctx = jl_ast_ctx_enter(NULL);
     fl_context_t *fl_ctx = &ctx->fl;
@@ -877,7 +877,7 @@ JL_DLLEXPORT int jl_is_unary_operator(const char *sym)
     return res;
 }
 
-JL_DLLEXPORT int jl_is_unary_and_binary_operator(const char *sym)
+JL_DLLEXPORT int jl_frontend_is_unary_and_binary_operator(const char *sym)
 {
     jl_ast_context_t *ctx = jl_ast_ctx_enter(NULL);
     fl_context_t *fl_ctx = &ctx->fl;
@@ -886,7 +886,7 @@ JL_DLLEXPORT int jl_is_unary_and_binary_operator(const char *sym)
     return res;
 }
 
-JL_DLLEXPORT int jl_is_syntactic_operator(const char *sym)
+JL_DLLEXPORT int jl_frontend_is_syntactic_operator(const char *sym)
 {
     jl_ast_context_t *ctx = jl_ast_ctx_enter(NULL);
     fl_context_t *fl_ctx = &ctx->fl;
@@ -895,7 +895,7 @@ JL_DLLEXPORT int jl_is_syntactic_operator(const char *sym)
     return res;
 }
 
-JL_DLLEXPORT int jl_operator_precedence(const char *sym)
+JL_DLLEXPORT int jl_frontend_operator_precedence(const char *sym)
 {
     jl_ast_context_t *ctx = jl_ast_ctx_enter(NULL);
     fl_context_t *fl_ctx = &ctx->fl;
@@ -987,21 +987,9 @@ static jl_value_t *jl_invoke_julia_macro(jl_array_t *args, jl_module_t *inmodule
     margs[0] = jl_array_ptr_ref(args, 0);
     // __source__ argument
     jl_value_t *lno = jl_array_ptr_ref(args, 1);
-    jl_value_t *retry_lno = NULL;
     if (!jl_is_linenumbernode(lno)) {
-        if (lno != jl_nothing) {
-            // Special case: The magic @VERSION macro currently gets a special
-            // Core.MacroSource for its __source__ argument. However, to avoid
-            // giving this to macros that do not expect it, we check for that
-            // special case and retry with just the LineNumberNode if needed.
-            if (jl_typeof(lno) == jl_get_global(jl_core_module, jl_symbol("MacroSource"))) {
-                retry_lno = jl_fieldref_noalloc(lno, 0);
-                goto lno_ok;
-            }
-        }
         lno = jl_new_struct(jl_linenumbernode_type, jl_box_long(0), jl_nothing);
     }
-lno_ok:
     margs[1] = lno;
     margs[2] = (jl_value_t*)inmodule;
     for (i = 3; i < nargs; i++)
@@ -1013,24 +1001,14 @@ lno_ok:
         ct->world_age = world;
     jl_value_t *result;
     JL_TRY {
-        jl_module_t *ctx_module = *ctx;
-        JL_GC_PROMISE_ROOTED(ctx_module);
-        margs[0] = jl_toplevel_eval(ctx_module, margs[0]);
-        jl_method_instance_t *mfunc = NULL;
-        mfunc = jl_apply_lookup(margs, nargs, ct->world_age);
+        margs[0] = jl_toplevel_eval(*ctx, margs[0]);
+        jl_method_instance_t *mfunc = jl_apply_lookup(margs, nargs, ct->world_age);
         JL_GC_PROMISE_ROOTED(mfunc);
-        if (mfunc == NULL && retry_lno != NULL) {
-            margs[1] = retry_lno;
-            mfunc = jl_apply_lookup(margs, nargs, ct->world_age);
-            JL_GC_PROMISE_ROOTED(mfunc);
-        }
         if (mfunc == NULL) {
             jl_method_error(margs[0], &margs[1], nargs, ct->world_age);
             // unreachable
         }
-        // margs[1] may still be a MacroSource; timing wants the inner LineNumberNode
-        jl_timing_show_macro(mfunc, retry_lno != NULL ? retry_lno : margs[1],
-                             inmodule, JL_TIMING_DEFAULT_BLOCK);
+        jl_timing_show_macro(mfunc, margs[1], inmodule, JL_TIMING_DEFAULT_BLOCK);
         *ctx = mfunc->def.method->module;
         result = jl_invoke_fromdispatch(margs[0], &margs[1], nargs - 1, mfunc);
     }
@@ -1164,10 +1142,13 @@ JL_DLLEXPORT jl_value_t *jl_macroexpand(jl_value_t *expr, jl_module_t *inmodule,
 }
 
 // warn: Print any lowering warnings returned; otherwise ignore
-JL_DLLEXPORT jl_value_t *jl_fl_lower(jl_value_t *expr, jl_module_t *inmodule,
-                                     const char *filename, int line, size_t world, bool_t warn) JL_CANSAFEPOINT
+JL_DLLEXPORT jl_value_t *jl_fl_lower(jl_module_t *inmodule, jl_value_t *expr, size_t world,
+                                     bool_t warn, jl_value_t *loc) JL_CANSAFEPOINT
 {
     JL_TIMING(LOWERING, LOWERING);
+    int line = jl_linenode_line(loc);
+    jl_value_t *file = jl_linenode_file(loc);
+    const char *filename = jl_is_symbol(file) ? jl_symbol_name((jl_sym_t*)file) : "none";
     jl_timing_show_location(filename, line, inmodule, JL_TIMING_DEFAULT_BLOCK);
     jl_array_t *kwargs = NULL;
     JL_GC_PUSH3(&expr, &kwargs, &inmodule);
@@ -1215,32 +1196,27 @@ JL_DLLEXPORT jl_value_t *jl_fl_lower(jl_value_t *expr, jl_module_t *inmodule,
 
 // Main C entry point to lowering.  Calls jl_fl_lower during bootstrap, and
 // Core._lower otherwise (this is also jl_fl_lower unless we have JuliaLowering)
-JL_DLLEXPORT jl_value_t *jl_lower(jl_value_t *expr, jl_module_t *inmodule,
-                                  const char *filename, int line, size_t world, bool_t warn)
+JL_DLLEXPORT jl_value_t *jl_lower(jl_module_t *inmodule, jl_value_t *expr, size_t world,
+                                  bool_t warn, jl_value_t *loc)
 {
     jl_value_t *julia_lower = NULL;
-    if (inmodule) {
-        julia_lower = jl_get_global(inmodule, jl_symbol("_internal_julia_lower"));
-    }
     if ((!julia_lower || julia_lower == jl_nothing) && jl_core_module)
         julia_lower = jl_get_global_value(jl_core_module, jl_symbol("_lower"), jl_current_task->world_age);
     if (!julia_lower || julia_lower == jl_nothing) {
-        return jl_fl_lower(expr, inmodule, filename, line, world, warn);
+        return jl_fl_lower(inmodule, expr, world, warn, loc);
     }
     jl_value_t **args;
-    JL_GC_PUSHARGS(args, 7);
+    JL_GC_PUSHARGS(args, 6);
     args[0] = julia_lower;
-    args[1] = expr;
-    args[2] = (jl_value_t*)inmodule;
-    args[3] = jl_cstr_to_string(filename);
-    args[4] = jl_box_long(line);
-    args[5] = jl_box_ulong(world);
-    args[6] = warn ? jl_true : jl_false;
+    args[1] = (jl_value_t*)inmodule;
+    args[2] = expr;
+    args[3] = jl_box_ulong(world);
+    args[4] = warn ? jl_true : jl_false;
+    args[5] = loc;
     jl_task_t *ct = jl_current_task;
     size_t last_age = ct->world_age;
-    size_t lowering_world = jl_lowering_world;
-    ct->world_age = lowering_world ? lowering_world : jl_atomic_load_acquire(&jl_world_counter);
-    jl_value_t *result = jl_apply(args, 7);
+    ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
+    jl_value_t *result = jl_apply(args, 6);
     ct->world_age = last_age;
     args[0] = result; // root during error check below
     JL_TYPECHK(parse, simplevector, result);
@@ -1257,41 +1233,32 @@ JL_DLLEXPORT jl_value_t *jl_parse(const char *text, size_t text_len, jl_value_t 
                                   jl_module_t *inmodule)
 {
     JL_TYPECHK(parse, module, (jl_value_t*)inmodule)
-    jl_value_t *parser = NULL;
+    jl_value_t *parse = NULL;
     int lno = 1;
     int offset = 0;
     jl_value_t *options = (jl_value_t *)jl_all_sym;
     jl_value_t **args;
     jl_task_t *ct = jl_current_task;
-    JL_GC_PUSHARGS(args, 6);
+    JL_GC_PUSHARGS(args, 5);
     if (jl_base_module) {
-        size_t last_age = ct->world_age;
-        ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
-        jl_value_t *pfm = jl_get_global(jl_base_module, jl_symbol("parser_for_module"));
-        if (pfm) {
-            args[0] = pfm;
-            args[1] = (jl_value_t*)inmodule;
-            parser = jl_apply(args, 2);
-        }
-        ct->world_age = last_age;
+        parse = jl_get_global(jl_base_module, jl_symbol("_c_parseall_expr"));
     }
-    if (!parser || parser == jl_nothing) {
+    if (!parse) {
         // In bootstrap, directly call the builtin parser.
         JL_GC_POP();
         jl_value_t *result = jl_fl_parse(text, text_len, filename, lno, offset, options);
         return result;
     }
-    args[0] = parser;
+    args[0] = parse;
     args[1] = (jl_value_t*)jl_alloc_svec(2);
     jl_svecset(args[1], 0, jl_box_uint8pointer((uint8_t*)text));
     jl_svecset(args[1], 1, jl_box_long(text_len));
     args[2] = filename;
     args[3] = jl_box_long(lno);
-    args[4] = jl_box_long(offset);
-    args[5] = options;
+    args[4] = (jl_value_t*)inmodule;
     size_t last_age = ct->world_age;
     ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
-    jl_value_t *result = jl_apply(args, 6);
+    jl_value_t *result = jl_apply(args, 5);
     ct->world_age = last_age;
     args[0] = result; // root during error checks below
     JL_TYPECHK(parse, simplevector, result);

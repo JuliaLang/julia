@@ -239,6 +239,7 @@ void GCChecker::checkEndFunction(const clang::ReturnStmt *RS,
   if (State->get<SafepointDisabledAt>() == CurrentHeight) {
     if (!isFDAnnotatedNotSafepoint(FD, getSM(C)) &&
         !(FD && (declHasAnnotation(FD, "julia_notsafepoint_enter") ||
+                 declHasAnnotation(FD, "julia_can_callback") ||
                  declHasIndexedAnnotation(FD, "julia_notsafepoint_enter_conditional:")))) {
       report_error(C, "Safepoints disabled at end of function");
     }
@@ -493,7 +494,6 @@ bool GCChecker::isSafepoint(const CallEvent &Call, CheckerContext &C) const {
       if (Decl && declHasAnnotation(Decl, "julia_not_safepoint"))
         notSafepoint = true;
       if (Callee) {
-#if LLVM_VERSION_MAJOR >= 22
         // Clang 22 removed ElaboratedType; a typedef'd type is now a
         // TypedefType directly, with no elaborated wrapper to unpeel.
         if (const TypedefType *TDT =
@@ -501,16 +501,6 @@ bool GCChecker::isSafepoint(const CallEvent &Call, CheckerContext &C) const {
           if (declHasAnnotation(TDT->getDecl(), "julia_not_safepoint"))
             notSafepoint = true;
         } else if (isa<CXXPseudoDestructorExpr>(Callee)) {
-#else
-        if (const ElaboratedType *ET =
-                dyn_cast<ElaboratedType>(Callee->getType())) {
-          if (const TypedefType *TDT =
-                  dyn_cast<TypedefType>(ET->getNamedType())) {
-            if (declHasAnnotation(TDT->getDecl(), "julia_not_safepoint"))
-              notSafepoint = true;
-          }
-        } else if (isa<CXXPseudoDestructorExpr>(Callee)) {
-#endif
           // A pseudo-destructor is an expression that looks like a member
           // access to a destructor of a scalar type. It has no run-time
           // semantics beyond evaluating the base expression (which would have
@@ -1389,7 +1379,11 @@ void GCChecker::checkPreCall(const CallEvent &Call, CheckerContext &C) const {
       C.addTransition(State);
     }
   }
-  if (!safepointEnabledHere(State) && isCalleeSafepoint) {
+  // A JL_CANCALLBACK function may be called from a gc-safe region. This state
+  // doesn't distinguish that from holding a no-gc lock, which is left for the
+  // thread safety analysis to report.
+  if (!safepointEnabledHere(State) && isCalleeSafepoint &&
+      !(FD && declHasAnnotation(FD, "julia_can_callback"))) {
     // Suppress this warning if the function is noreturn.
     // We could separate out "not safepoint, except for noreturn functions",
     // but that seems like a lot of effort with little benefit.
@@ -1761,13 +1755,8 @@ bool GCChecker::evalCall(const CallEvent &Call, CheckerContext &C) const {
   return false;
 }
 
-#if LLVM_VERSION_MAJOR >= 22
 void GCChecker::checkBind(SVal LVal, SVal RVal, const clang::Stmt *S,
                           bool /*AtDeclInit*/, CheckerContext &C) const {
-#else
-void GCChecker::checkBind(SVal LVal, SVal RVal, const clang::Stmt *S,
-                          CheckerContext &C) const {
-#endif
   auto State = C.getState();
   const MemRegion *R = LVal.getAsRegion();
   if (!R) {

@@ -17,7 +17,7 @@ extern "C" {
 struct _jl_tls_states_t;
 struct JL_GC_TRACKED_TYPE _jl_task_t;
 struct JL_GC_TRACKED_TYPE _jl_value_t;
-struct _jl_weakref_t;
+struct JL_GC_TRACKED_TYPE _jl_weakref_t;
 struct JL_GC_TRACKED_TYPE _jl_datatype_t;
 struct JL_GC_TRACKED_TYPE _jl_genericmemory_t;
 
@@ -60,7 +60,7 @@ typedef struct {
     // (GC internal) Per-thread allocation quota before triggering a GC
     // NOTE: This field is no longer used by the heuristics in the stock GC
     size_t interval;
-    // Duration of the last GC pause in nanoseconds
+    // Number of GC pauses completed so far (never reset by the runtime)
     int pause;
     // Number of full GC sweeps completed so far (never reset by the runtime)
     int full_sweep;
@@ -79,7 +79,8 @@ typedef struct {
     uint64_t sweep_time;
     // Time spent in the last GC marking phase in nanoseconds
     uint64_t mark_time;
-    // Time spent sweeping stack pools in the last GC in nanoseconds
+    // Time spent in the parallel per-thread sweep (stack pools, malloc'd buffers and big objects)
+    // in the last GC in nanoseconds
     uint64_t stack_pool_sweep_time;
     // Total time spent in sweeping phase across all GCs in nanoseconds
     uint64_t total_sweep_time;
@@ -87,11 +88,13 @@ typedef struct {
     uint64_t total_sweep_page_walk_time;
     // Total time spent in madvise calls during sweeping phase across all GCs in nanoseconds
     uint64_t total_sweep_madvise_time;
-    // Total time spent in freeing malloc'd memory during sweeping phase across all GCs in nanoseconds
+    // Total time spent in the serial part of sweeping big objects (the oldest generation,
+    // and all of them when swept serially) across all GCs in nanoseconds
     uint64_t total_sweep_free_mallocd_memory_time;
     // Total time spent in marking phase across all GCs in nanoseconds
     uint64_t total_mark_time;
-    // Total time spent sweeping stack pools across all GCs in nanoseconds
+    // Total time spent in the parallel per-thread sweep (stack pools, malloc'd buffers and big
+    // objects) across all GCs in nanoseconds
     uint64_t total_stack_pool_sweep_time;
     // Timestamp of the last full GC sweep in nanoseconds
     uint64_t last_full_sweep;
@@ -134,6 +137,8 @@ typedef enum {
     JL_GC_AUTO = 0, // use heuristics to determine the collection type
     JL_GC_FULL = 1, // force a full collection
     JL_GC_INCREMENTAL = 2, // force an incremental collection
+    // Flag for `JL_GC_FULL`: do a full sweep even if the last sweep was a full one
+    JL_GC_FORCE_FULL_SWEEP = 4,
 } jl_gc_collection_t;
 // Enables or disables (depending on the value of the argument) the collector. Returns
 // whether GC was previously enabled.
@@ -216,18 +221,17 @@ struct _jl_value_t *jl_gc_alloc_(struct _jl_tls_states_t * ptls, size_t sz, void
 // offset to the arena in which we're allocating is passed in the second parameter, and the
 // object size in the third parameter. If thread-local allocators are used, then this
 // function should allocate in the thread-local allocator of the thread referenced by the
-// jl_ptls_t argument. An additional (last) parameter containing information about the type
-// of the object being allocated may be used to record an allocation of that type in the
-// allocation profiler.
+// jl_ptls_t argument. The function must set the object's type to the last parameter, which
+// may also be used to record an allocation of that type in the allocation profiler.
 JL_DLLEXPORT struct _jl_value_t *jl_gc_small_alloc(struct _jl_tls_states_t *ptls,
                                                    int offset, int osize,
                                                    struct _jl_value_t *type) JL_CANSAFEPOINT;
 // Description: Allocates large objects and increments Julia allocation counters. Size of
 // the object header must be included in the object size. If thread-local allocators are
 // used, then this function should allocate in the thread-local allocator of the thread
-// referenced by the jl_ptls_t argument. An additional (last) parameter containing
-// information about the type of the object being allocated may be used to record an
-// allocation of that type in the allocation profiler.
+// referenced by the jl_ptls_t argument. The function must set the object's type to the last
+// parameter, which may also be used to record an allocation of that type in the allocation
+// profiler.
 JL_DLLEXPORT struct _jl_value_t *jl_gc_big_alloc(struct _jl_tls_states_t *ptls, size_t sz,
                                                  struct _jl_value_t *type) JL_CANSAFEPOINT;
 // Reset-safe variants of jl_gc_small_alloc/jl_gc_big_alloc/jl_gc_alloc_typed/
@@ -244,18 +248,13 @@ JL_DLLEXPORT struct _jl_value_t *jl_gc_big_alloc_reset_safe(struct _jl_tls_state
 JL_DLLEXPORT void *jl_gc_alloc_typed_reset_safe(struct _jl_tls_states_t *ptls, size_t sz,
                                                 void *ty) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_gc_queue_root_reset_safe(const struct _jl_value_t *ptr);
-// Wrapper around Libc malloc that updates Julia allocation counters.
-JL_DLLEXPORT void *jl_gc_counted_malloc(size_t sz) JL_CANSAFEPOINT;
-// Wrapper around Libc calloc that updates Julia allocation counters.
-JL_DLLEXPORT void *jl_gc_counted_calloc(size_t nm, size_t sz) JL_CANSAFEPOINT;
-// Wrapper around Libc free that updates Julia allocation counters.
-JL_DLLEXPORT void jl_gc_counted_free_with_size(void *p, size_t sz);
-// Wrapper around Libc realloc that updates Julia allocation counters.
-JL_DLLEXPORT void *jl_gc_counted_realloc_with_old_size(void *p, size_t old, size_t sz) JL_CANSAFEPOINT;
-// Special reset-safe variants of the above functions for use by GMP.
-JL_DLLEXPORT void *jl_gmp_counted_malloc(size_t sz) JL_CANSAFEPOINT;
-JL_DLLEXPORT void *jl_gmp_counted_realloc_with_old_size(void *p, size_t old, size_t sz) JL_CANSAFEPOINT;
-JL_DLLEXPORT void jl_gmp_counted_free_with_size(void *p, size_t sz) JL_CANSAFEPOINT;
+// Wrappers around Libc malloc, calloc, free and realloc that update Julia allocation counters.
+// They must never collect or reach a safepoint: libraries call them while holding their own
+// locks, from gc-safe regions concurrently with a collection, and from foreign threads.
+JL_DLLEXPORT void *jl_gc_counted_malloc(size_t sz) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void *jl_gc_counted_calloc(size_t nm, size_t sz) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_gc_counted_free_with_size(void *p, size_t sz) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void *jl_gc_counted_realloc_with_old_size(void *p, size_t old, size_t sz) JL_NOTSAFEPOINT;
 // Wrapper around Libc malloc that's used to dynamically allocate memory for Arrays and
 // Strings. It increments Julia allocation counters and should check whether we're close to
 // the Julia heap target, and therefore, whether we should run a collection. Note that this
@@ -264,6 +263,9 @@ JL_DLLEXPORT void jl_gmp_counted_free_with_size(void *p, size_t sz) JL_CANSAFEPO
 // assume that there is already a field in the Julia object being allocated that we may use
 // to store the size of the memory buffer.
 JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz) JL_CANSAFEPOINT;
+// Like `jl_gc_managed_malloc`, for the data of a `GenericMemory`. The result may point past the
+// start of the allocation: `flags` receives the `GC_MALLOCD_*` flags to track and free it with.
+void *jl_gc_malloc_genericmemory_data(size_t sz, int *flags) JL_CANSAFEPOINT;
 // Allocates a new weak-reference, assigns its value and increments Julia allocation
 // counters. If thread-local allocators are used, then this function should allocate in the
 // thread-local allocator of the thread referenced by the first jl_ptls_t argument.

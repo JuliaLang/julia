@@ -75,7 +75,8 @@
 //   JL_CANCALLBACK    The function can call arbitrary user/foreign callback.
 //                     This is a close dual of JL_CANSAFEPOINT_ENTER_LEAVE,
 //                     when the body doesn't care about the incoming state of
-//                     jl_gcunsaferegion.
+//                     jl_gcunsaferegion, so it may be called from a gc-safe or
+//                     a gc-unsafe region.
 //   JL_NO_SAFEPOINT_ANALYSIS   Opt this function's body out of the thread-safety analysis
 //                     entirely, either because it is buggy or because it implements some of
 //                     the primitives.
@@ -166,7 +167,7 @@
 #define JL_NOTSAFEPOINT_ENTER_CONDITIONAL(success) __attribute__((annotate("julia_notsafepoint_enter_conditional:" #success)))
 #define JL_NOTSAFEPOINT_LEAVE __attribute__((annotate("julia_notsafepoint_leave")))
 #define JL_NOTSAFEPOINT_LEAVE_WITH_CANSAFEPOINT __attribute__((annotate("julia_notsafepoint_leave")))
-#define JL_CANCALLBACK __attribute__((annotate("julia_can_safepoint")))
+#define JL_CANCALLBACK __attribute__((annotate("julia_can_safepoint"),annotate("julia_can_callback")))
 #define JL_MAYBE_UNROOTED __attribute__((annotate("julia_maybe_unrooted")))
 #define JL_GLOBALLY_ROOTED __attribute__((annotate("julia_globally_rooted")))
 #define JL_ROOTED_VARARGS __attribute__((annotate("julia_rooted_varargs")))

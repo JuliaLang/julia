@@ -47,9 +47,10 @@ end
 
 function push!(bsbmp::BitSetBoundedMinPrioritySet, idx::Int)
     if idx <= bsbmp.min
-        if bsbmp.min_exact && bsbmp.min < bsbmp.max && idx != bsbmp.min
+        if bsbmp.min_exact && bsbmp.min <= bsbmp.max && idx != bsbmp.min
             push!(bsbmp.elems, bsbmp.min)
         end
+        bsbmp.min_exact || delete!(bsbmp.elems, idx)
         bsbmp.min = idx
         bsbmp.min_exact = true
         return nothing
@@ -65,7 +66,13 @@ function in(idx::Int, bsbmp::BitSetBoundedMinPrioritySet)
     return idx in bsbmp.elems
 end
 
-iterate(bsbmp::BitSetBoundedMinPrioritySet, s...) = iterate(bsbmp.elems, s...)
+function iterate(bsbmp::BitSetBoundedMinPrioritySet, idx::Int=bsbmp.min)
+    if !(bsbmp.min_exact && idx == bsbmp.min)
+        idx = _bits_findnext(bsbmp.elems.bits, idx)::Int
+    end
+    0 <= idx <= bsbmp.max || return nothing
+    return idx, idx + 1
+end
 
 function append!(bsbmp::BitSetBoundedMinPrioritySet, itr)
     for val in itr
@@ -229,6 +236,7 @@ end
 const CACHE_MODE_NULL     = 0x00      # not cached, optimization optional
 const CACHE_MODE_GLOBAL   = 0x01 << 0 # cached globally, optimization required
 const CACHE_MODE_LOCAL    = 0x01 << 1 # cached locally, optimization required
+const CACHE_MODE_ROOT     = 0x01 << 2 # cached globally under the owner of `result.ci`, optimization required
 
 abstract type Handler end
 get_enter_idx(handler::Handler) = get_enter_idx_impl(handler)::Int
@@ -293,6 +301,7 @@ mutable struct InferenceState{I<:AbstractInterpreter}
     ip::BitSet#=TODO BoundedMinPrioritySet=# # current active instruction pointers
     handler_info::Union{Nothing,HandlerInfo{TryCatchFrame}}
     ssavalue_uses::SSAUses # ssavalue sparsity and restart info
+    slot_defs::SSAUses # the statements that assign each slot (see `find_slot_defs`)
     # Per-basic-block entry state. `nothing` if the BB has not been analyzed yet.
     # Populated lazily during the main inference loop by `update_bbstate!`, which merges
     # the current exit state into each successor. Both the variable-type table and the
@@ -320,6 +329,8 @@ mutable struct InferenceState{I<:AbstractInterpreter}
     pclimitations::IdSet{InferenceState} # causes of precision restrictions (LimitedAccuracy) on currpc ssavalue
     limitations::IdSet{InferenceState} # causes of precision restrictions (LimitedAccuracy) on return
     cycle_backedges::Vector{Tuple{InferenceState{I}, Int}} # call-graph backedges connecting from callee to caller
+    # limited results of callees, reusable for later calls made by this frame
+    limited_results::Union{Nothing,IdDict{MethodInstance,LimitedInferenceResult}}
 
     # IPO tracking of in-process work, shared with all frames given AbstractInterpreter
     callstack::Vector{Union{InferenceState{I},IRInterpretationState{I}}}
@@ -357,7 +368,7 @@ mutable struct InferenceState{I<:AbstractInterpreter}
     function InferenceState{I}(result::InferenceResult, src::CodeInfo, cache_mode::UInt8,
                                interp::I) where {I<:AbstractInterpreter}
         mi = result.linfo
-        world = get_inference_world(interp)
+        world = get_inference_world(interp)::UInt
         if world == typemax(UInt)
             error("Entering inference from a generated function with an invalid world")
         end
@@ -378,6 +389,7 @@ mutable struct InferenceState{I<:AbstractInterpreter}
         stmt_info = CallInfo[ NoCallInfo() for _ = 1:nstmts ]
 
         nslots = length(src.slotflags)
+        slot_defs = find_slot_defs(code, nslots)
         slottypes = Vector{Any}(undef, nslots)
         bb_saw_latestworld = Bool[false for _ = 1:length(cfg.blocks)]
         bb_vartable1 = VarTable(undef, nslots)
@@ -402,8 +414,9 @@ mutable struct InferenceState{I<:AbstractInterpreter}
         unreachable = BitSet()
         pclimitations = IdSet{InferenceState}()
         limitations = IdSet{InferenceState}()
-        cycle_backedges = Tuple{InferenceState{I},Int}[]
-        callstack = Union{InferenceState{I},IRInterpretationState{I}}[]
+        cycle_backedges = Vector{Tuple{InferenceState{I},Int}}(undef, 0)
+        limited_results = nothing
+        callstack = Vector{Union{InferenceState{I},IRInterpretationState{I}}}(undef, 0)
         tasks = WorkThunk[]
 
         valid_worlds = WorldRange(1, get_world_counter())
@@ -429,8 +442,9 @@ mutable struct InferenceState{I<:AbstractInterpreter}
 
         this = new(
             mi, valid_worlds, mod, sptypes, slottypes, src, cfg, spec_info,
-            currbb, currpc, ip, handler_info, ssavalue_uses, bb_states, bb_saw_latestworld, ssavaluetypes, ssaflags, edges, stmt_info,
-            tasks, pclimitations, limitations, cycle_backedges, callstack, parentid, frameid, cycleid,
+            currbb, currpc, ip, handler_info, ssavalue_uses, slot_defs, bb_states, bb_saw_latestworld, ssavaluetypes, ssaflags, edges, stmt_info,
+            tasks, pclimitations, limitations, cycle_backedges, limited_results, callstack,
+            parentid, frameid, cycleid,
             result, unreachable, bestguess, exc_bestguess, ipo_effects,
             _time_ns(), 0.0, 0, 0,
             restrict_abstract_call_sites, cache_mode, insert_coverage,
@@ -494,12 +508,12 @@ mutable struct IRInterpretationState{I<:AbstractInterpreter}
         ssa_refined = BitSet()
         lazyreachability = LazyCFGReachability(ir)
         valid_worlds = WorldRange(min_world, max_world == typemax(UInt) ? get_world_counter() : max_world)
-        if !(get_inference_world(interp) in valid_worlds)
+        if !(get_inference_world(interp)::UInt in valid_worlds)
             error("invalid age range update")
         end
         tasks = WorkThunk[]
         edges = Any[]
-        callstack = Union{InferenceState{I},IRInterpretationState{I}}[]
+        callstack = Vector{Union{InferenceState{I},IRInterpretationState{I}}}(undef, 0)
         return new{I}(spec_info, ir, mi, valid_worlds,
                 curridx, 0.0, 0, argtypes_refined, ir.sptypes, tpdum,
                 ssa_refined, lazyreachability, tasks, edges, callstack, 0, 0, interp)
@@ -546,6 +560,9 @@ try/catch handler, and the current exception stack top. This function returns a 
        `(catch_handler, exception_stack)`, which are indices into `handlers`
 
     2. `handler_info.handlers`: A `Handler` vector of handlers
+
+Statements that control flow cannot reach from the first statement are not visited, and
+`handler_at` is not meaningful for them.
 """
 function (::ComputeTryCatch{Handler})(code::Vector{Any}, bbs::Union{Vector{BasicBlock},Nothing}=nothing) where Handler
     # The goal initially is to record the frame like this for the state at exit:
@@ -556,12 +573,10 @@ function (::ComputeTryCatch{Handler})(code::Vector{Any}, bbs::Union{Vector{Basic
     # then we can find all `try`s by walking backwards from :enter statements,
     # and all `catch`es by looking at the statement after the :enter
     n = length(code)
-    ip = BitSet()
-    ip.offset = 0 # for _bits_findnext
-    push!(ip, n + 1)
     handler_info = nothing
 
-    # start from all :enter statements and record the location of the try
+    # give a number to the handler of each :enter statement and record it at the start of
+    # the try and catch blocks
     for pc = 1:n
         stmt = code[pc]
         if isa(stmt, EnterNode)
@@ -572,10 +587,8 @@ function (::ComputeTryCatch{Handler})(code::Vector{Any}, bbs::Union{Vector{Basic
             push!(handlers, Handler(stmt, pc))
             handler_id = length(handlers)
             handler_at[pc + 1] = (handler_id, 0)
-            push!(ip, pc + 1)
             if l != 0
                 handler_at[l] = (0, handler_id)
-                push!(ip, l)
             end
         end
     end
@@ -584,28 +597,33 @@ function (::ComputeTryCatch{Handler})(code::Vector{Any}, bbs::Union{Vector{Basic
         return nothing
     end
 
-    # now forward those marks to all :leave statements
+    # Now follow control flow from the entry. A :leave or :pop_exception restores the state at
+    # its :enter, so that state has to be known by then. It is, whatever the order of the visits,
+    # because the only way into a try or catch block is through its :enter.
     (;handlers, handler_at) = handler_info
-    while true
+    ip = Int[1] # reached, but not visited yet (with `bbs`, these are blocks)
+    reached = fill(false, n) # whether `handler_at` is final
+    reached[1] = true
+    while !isempty(ip)
         # make progress on the active ip set
-        pc = _bits_findnext(ip.bits, 0)::Int
-        pc > n && break
+        pc = pop!(ip)
+        (bbs !== nothing) && (bb = pc; pc = first(bbs[bb].stmts))
         while true # inner loop optimizes the common case where it can run straight from pc to pc + 1
             pc´ = pc + 1 # next program-counter (after executing instruction)
-            delete!(ip, pc)
             cur_stacks = handler_at[pc]
-            @assert cur_stacks != (0, 0) "unbalanced try/catch"
             stmt = code[pc]
             if isa(stmt, GotoNode)
                 pc´ = stmt.label
-                (bbs !== nothing) && (pc´ = first(bbs[pc´].stmts))
+                (bbs !== nothing) && (bb = pc´; pc´ = first(bbs[bb].stmts))
             elseif isa(stmt, GotoIfNot)
                 l = stmt.dest::Int
                 (bbs !== nothing) && (l = first(bbs[l].stmts))
-                if handler_at[l] != cur_stacks
-                    @assert handler_at[l][1] == 0 || handler_at[l][1] == cur_stacks[1] "unbalanced try/catch"
+                if reached[l]
+                    @assert handler_at[l] == cur_stacks "unbalanced try/catch"
+                else
                     handler_at[l] = cur_stacks
-                    push!(ip, l)
+                    reached[l] = true
+                    push!(ip, stmt.dest)
                 end
             elseif isa(stmt, ReturnNode)
                 @assert !isdefined(stmt, :val) || cur_stacks[1] == 0 "unbalanced try/catch"
@@ -616,8 +634,12 @@ function (::ComputeTryCatch{Handler})(code::Vector{Any}, bbs::Union{Vector{Basic
                 # We assigned a handler number above. Here we just merge that
                 # with our current handler information.
                 if l != 0
+                    @assert !reached[l] "unbalanced try/catch"
                     handler_at[l] = (cur_stacks[1], handler_at[l][2])
+                    reached[l] = true
+                    push!(ip, stmt.catch_dest)
                 end
+                @assert !reached[pc´] "unbalanced try/catch"
                 cur_stacks = (handler_at[pc´][1], cur_stacks[2])
             elseif isa(stmt, Expr)
                 head = stmt.head
@@ -641,37 +663,58 @@ function (::ComputeTryCatch{Handler})(code::Vector{Any}, bbs::Union{Vector{Basic
                         cur_hand = handler_at[get_enter_idx(handlers[cur_hand])][1]
                     end
                     cur_stacks = (cur_hand, cur_stacks[2])
-                    cur_stacks == (0, 0) && break
                 elseif head === :pop_exception
                     cur_stacks = (cur_stacks[1], handler_at[(stmt.args[1]::SSAValue).id][2])
-                    cur_stacks == (0, 0) && break
                 end
             end
 
-            pc´ > n && break # can't proceed with the fast-path fall-through
-            if handler_at[pc´] != cur_stacks
-                handler_at[pc´] = cur_stacks
-            elseif !in(pc´, ip)
-                break  # already visited
+            if bbs !== nothing && pc == last(bbs[bb].stmts) && !isa(stmt, GotoNode)
+                # a block that ends with a call that throws can have no successors
+                isempty(bbs[bb].succs) && break
+                bb += 1
             end
+            pc´ > n && break # can't proceed with the fast-path fall-through
+            if reached[pc´] # already visited, or about to be
+                @assert handler_at[pc´] == cur_stacks "unbalanced try/catch"
+                break
+            end
+            handler_at[pc´] = cur_stacks
+            reached[pc´] = true
             pc = pc´
         end
     end
 
-    @assert first(ip) == n + 1
     return handler_info
 end
 
 # check if coverage mode is enabled
-should_insert_coverage(mod::Module, debuginfo::DebugInfo) = should_instrument(mod, debuginfo, true)
+should_insert_coverage(mod::Module, debuginfo::DebugInfo) =
+    should_instrument(mod, debuginfo, true) && !is_coverage_excluded(debuginfo)
+
+# Images are instrumented for every path, so exclusions do not apply while generating one.
+# Allocation tracking relies on the same markers, so they stay while it is on.
+function is_coverage_excluded(debuginfo::DebugInfo)
+    (generating_output() || JLOptions().coverage_exclude == C_NULL || JLOptions().malloc_log != 0) && return false
+    file = debuginfo_file(debuginfo)
+    return file isa Symbol && ccall(:jl_is_file_coverage_excluded, Cint, (Any,), file) != 0
+end
+
+debuginfo_file(info::DebugInfo) = debuginfo_file(info.def)
+debuginfo_file(file::Symbol) = file
+debuginfo_file(m::Method) = m.file
+debuginfo_file(mi::MethodInstance) = debuginfo_file(mi.def)
+debuginfo_file(::Any) = nothing
 
 function should_instrument(mod::Module, debuginfo::DebugInfo, only_if_affects_optimizer::Bool=false)
     instrumentation_enabled(mod, only_if_affects_optimizer) && return true
     # an instrumented image covers every path (see instrumentation_enabled)
     generating_output() && return false
-    JLOptions().malloc_log == 3 || return false
-    # Path-specific allocation tracking: instrument methods with a matching source file.
-    return _should_instrument(debuginfo)
+    # Path-specific tracking: instrument methods with a matching source file.
+    if JLOptions().code_coverage == 3
+        is_user_module(mod) && _should_instrument(debuginfo, true) && return true
+    end
+    # allocations are only tracked in the outer method's file, so macro expansions do not count
+    return JLOptions().malloc_log == 3 && _should_instrument(debuginfo, false)
 end
 
 _should_instrument(loc::Symbol) = is_file_tracked(loc)
@@ -679,12 +722,18 @@ _should_instrument(loc::Method) = _should_instrument(loc.file)
 _should_instrument(loc::MethodInstance) = _should_instrument(loc.def)
 _should_instrument(::Module) = false
 _should_instrument(::Nothing) = false
-function _should_instrument(info::DebugInfo)
+function _should_instrument(info::DebugInfo, macros::Bool)
     linetable = info.linetable
     # a byte-precise linetable is a compressed `String` that carries no file
     # information of its own; only recurse into nested `DebugInfo`
-    linetable isa DebugInfo && _should_instrument(linetable) && return true
+    linetable isa DebugInfo && _should_instrument(linetable, macros) && return true
     _should_instrument(info.def) && return true
+    macros || return false
+    # Macro expansions belong to this frame; inlined methods decide instrumentation separately.
+    for edge in info.edges
+        edge = edge::DebugInfo
+        edge.def isa Symbol && _should_instrument(edge, macros) && return true
+    end
     return false
 end
 
@@ -978,8 +1027,10 @@ function sptype_for_tvar(vᵢ::TypeVar, output_tvar::TypeVar, sigtypes::Core.Sim
     end
     if output_tvar.lb === output_tvar.ub
         lb = output_tvar.lb
-        # `TypeVar` bounds are declared `Union{TypeVar, Type}`, so a pinned
-        # plain value (which would be egal-keyed and `Const`-able) cannot occur.
+        # `TypeVar` bounds are declared `Union{TypeVar, Type, TypeApp}`, where
+        # a `TypeApp` only occurs while a typegroup is defined (never in method
+        # signatures), so a pinned plain value (which would be egal-keyed and
+        # `Const`-able) cannot occur.
         @assert isa(lb, Union{Type, TypeVar})
         # A pinned TypeVar compares by identity (`==` is `===` for TypeVars),
         # but denotes a stable object only when it is free in `specTypes` (part
@@ -1072,7 +1123,6 @@ function sptypes_from_meth_instance(mi::MethodInstance)
     temp = sig
     for i = 1:nvals
         v = spvals[i]
-        undef = true
         # An `svec(inner, constrained)` marker from subtyping/intersection
         # means the sparam value is uncertain; `inner` is either the env
         # TypeVar (carrying identity and bounds) or a DataType with free
@@ -1330,7 +1380,7 @@ has_mustalias(𝕃::AbstractLattice, ::InferenceState) = has_mustalias(𝕃)
 has_mustalias(::AbstractLattice, ::IRInterpretationState) = false
 
 # work towards converging the valid age range for sv
-function update_valid_age!(sv::AbsIntState, world, valid_worlds::WorldRange)
+function update_valid_age!(sv::AbsIntState, world::UInt, valid_worlds::WorldRange)
     valid_worlds = intersect(sv.valid_worlds, valid_worlds)
     if !(world in valid_worlds)
         error("invalid age range update")
@@ -1402,9 +1452,6 @@ end
 add_curr_ssaflag!(sv::InferenceState, flag::UInt32) = sv.ssaflags[sv.currpc] |= flag
 add_curr_ssaflag!(sv::IRInterpretationState, flag::UInt32) = add_flag!(sv.ir.stmts[sv.curridx], flag)
 
-sub_curr_ssaflag!(sv::InferenceState, flag::UInt32) = sv.ssaflags[sv.currpc] &= ~flag
-sub_curr_ssaflag!(sv::IRInterpretationState, flag::UInt32) = sub_flag!(sv.ir.stmts[sv.curridx], flag)
-
 function merge_effects!(::AbstractInterpreter, caller::InferenceState, effects::Effects)
     if effects.effect_free === EFFECT_FREE_GLOBALLY
         # This tracks the global effects
@@ -1467,6 +1514,9 @@ function get_max_methods_for_func(@nospecialize(f))
     return nothing
 end
 
+max_methods_callee(@nospecialize(f), argtypes::Vector{Any}) =
+    f === Core.kwcall && length(argtypes) >= 3 ? singleton_type(argtypes[3]) : f
+
 # Whether `f` is marked to only allow inference of call sites with fully concrete
 # argument types. `f === nothing` means the callee value is unknown.
 function is_concrete_only(@nospecialize(f))
@@ -1520,7 +1570,7 @@ function Future{T}(f, immediate::Bool, interp::AbstractInterpreter, sv::AbsIntSt
     if immediate
         return Future{T}(f(interp, sv))
     else
-        @assert applicable(f, interp, sv)
+        @assert Core._hasmethod(Tuple{Core.Typeof(f), typeof(interp), typeof(sv)})
         result = Future{T}()
         push!(sv.tasks, function (interp, sv)
             result[] = f(interp, sv)
@@ -1536,7 +1586,7 @@ function Future{T}(f, prev::Future{S}, interp::AbstractInterpreter, sv::AbsIntSt
     else
         @assert Core._hasmethod(Tuple{Core.Typeof(f), S, typeof(interp), typeof(sv)})
         result = Future{T}()
-        @assert !isa(sv, InferenceState) || interp === sv.interp
+        @assert !isa(sv, InferenceState) || sv.interp::typeof(interp) === interp
         push!(sv.tasks, function (interp, sv)
             result[] = f(later[], interp, sv) # capture just later, instead of all of prev
             return true
@@ -1560,7 +1610,9 @@ function doworkloop(interp::AbstractInterpreter, sv::AbsIntState)
     prevcallstack = length(sv.callstack)
     prev == 0 && return false
     task = pop!(tasks)
-    completed = task(interp, sv)
+    # pass the field (already boxed) rather than `interp`, which may be a concrete
+    # immutable that this dynamic call would box again
+    completed = task(sv.interp, sv)
     tasks = sv.tasks # allow dropping gc root over the previous call
     completed isa Bool || throw(TypeError(:return, "", Bool, task)) # print the task on failure as part of the error message, instead of just "@ workloop:line"
     if !completed

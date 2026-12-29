@@ -296,12 +296,12 @@ syntaxes:
 
 ```jldoctest
 julia> x -> x^2 + 2x - 1
-#2 (generic function with 1 method)
+#1 (generic function with 1 method)
 
 julia> function (x)
            x^2 + 2x - 1
        end
-#5 (generic function with 1 method)
+#3 (generic function with 1 method)
 ```
 
 Each statement creates a function taking one argument `x` and returning the value of the polynomial `x^2 +
@@ -554,8 +554,9 @@ as that does not affect method dispatch:
 
 ```jldoctest
 julia> f(x..., y) = x
-ERROR: syntax: invalid "..." on non-final argument
-Stacktrace:
+ERROR: syntax: `...` may only be used on the final parameter
+@ none:1
+└───Expression: (... x)
 [...]
 
 julia> f((x..., y)) = x
@@ -979,6 +980,23 @@ A `do` block, like any other inner function, can "capture" variables from its
 enclosing scope. For example, the variable `data` in the above example of
 `open...do` is captured from the outer scope. Captured variables
 can create performance challenges as discussed in [performance tips](@ref man-performance-captured).
+
+Since the body of a `do` block is just an anonymous function, a [`return`](@ref) inside it returns
+from that anonymous function, not from the enclosing function. Similarly, `break` and `continue`
+can only refer to loops inside the `do` block; using them to exit a loop surrounding the `do` block
+is a syntax error. For example:
+
+```julia
+function test2(xs)
+    map(xs) do x
+        iseven(x) && return 2x
+        x
+    end
+end
+```
+
+Here `return 2x` exits only the anonymous function and gives `2x` back to `map`, so
+`test2([5,6,7])` returns `[5, 12, 7]`, not `12`.
 
 ## Function composition and piping
 

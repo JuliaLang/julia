@@ -112,8 +112,11 @@ function signature!(tv::Vector{Any}, expr::Expr)
         if isexpr(expr.args[1], :curly) && isempty(tv)
             append!(tv, mapany(tvar, (expr.args[1]::Expr).args[2:end]))
         end
+        allargs = sig.args[end]
         for i = length(tv):-1:1
-            push!(sig.args, :(Tuple{$((tv[i]::Expr).args[1])}))
+            # keep type parameters that no argument uses, e.g. in `S{T}(x) where T`, in the signature (#21016)
+            T = (tv[i]::Expr).args[1]
+            occurs(T, allargs) || push!(sig.args, :(Tuple{$T}))
         end
         for i = length(tv):-1:1
             sig = Expr(:where, sig, tv[i])
@@ -145,6 +148,7 @@ argtype(@nospecialize other) = :Any
 
 tvar(x::Expr)   = x
 tvar(s::Symbol) = :($s <: Any)
+occurs(s, @nospecialize ex) = ex === s || (ex isa Expr && any(a -> occurs(s, a), ex.args))
 
 # Docsystem types.
 # ================
@@ -309,9 +313,7 @@ elseif head === :call && length(x.args) >= 1 && isexpr(x.args[1], :(::))
         # `Expr(:overlay, mt, f)`: extract the name from f
         astname(x.args[end], ismacro)
     else
-        n = if isexpr(x, :module)
-            isa(x.args[1], Bool) ? 2 : 3
-        elseif isexpr(x, :struct)
+        n = if isexpr(x, (:module, :struct))
             2
         elseif isexpr(x, (:call, :macrocall, :function, :(=), :macro, :where, :curly,
                           :(::), :(<:), :(>:), :local, :global, :const, :atomic,
@@ -371,10 +373,15 @@ function metadata(__source__, __module__, expr, ismodule)
         last_docstr = nothing
         for each in (expr.args[3]::Expr).args
             eachex = unescape(each)
-            if isa(eachex, Symbol) || isexpr(eachex, :(::))
+            # look through `const` and `@atomic` (already expanded by `docm`) field modifiers
+            fieldex = eachex
+            while isexpr(fieldex, (:const, :atomic), 1)
+                fieldex = unescape(fieldex.args[1])
+            end
+            if isa(fieldex, Symbol) || isexpr(fieldex, :(::))
                 # a field declaration
                 if last_docstr !== nothing
-                    push!(fields, P(namify(eachex)::Symbol, last_docstr))
+                    push!(fields, P(namify(fieldex)::Symbol, last_docstr))
                     last_docstr = nothing
                 end
             elseif isexpr(eachex, :function) || isexpr(eachex, :(=))
@@ -446,10 +453,9 @@ function moduledoc(__source__, __module__, meta, def, def′::Expr)
     if def === nothing
         esc(:(Core.eval($name, $(quot(docex)))))
     else
-        has_version = !isa(def.args[1], Bool)
         def = unblock(def)
-        block = def.args[3 + has_version].args
-        if !def.args[1 + has_version]
+        block = def.args[3].args
+        if !def.args[1]
             pushfirst!(block, :(import Base: @doc))
         end
         push!(block, docex)
@@ -581,8 +587,10 @@ end
 # Walk expression tree `def` and call `λ` when any `@__doc__` markers are found. Returns
 # `true` to signify that at least one `@__doc__` has been found, and `false` otherwise.
 function finddoc(λ, mod::Module, def::Expr; expand_toplevel::Bool=false)
-    if isexpr(def, :block, 2) && isexpr(def.args[1], :meta, 1) && (def.args[1]::Expr).args[1] === :doc
+    args = isexpr(def, :block) ? filter(x -> !isa(x, LineNumberNode), def.args) : def.args
+    if isexpr(def, :block) && length(args) == 2 && isexpr(args[1], :meta, 1) && (args[1]::Expr).args[1] === :doc
         # Found the macroexpansion of an `@__doc__` expression.
+        def.args = args
         λ(def)
         true
     else

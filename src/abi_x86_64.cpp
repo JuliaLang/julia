@@ -165,6 +165,10 @@ void classifyType(Classification& accum, jl_datatype_t *dt, uint64_t offset) con
     else if (jl_datatype_size(dt) <= 16 && dt->layout && !jl_is_layout_opaque(dt->layout)) {
         size_t i;
         for (i = 0; i < jl_datatype_nfields(dt); ++i) {
+            // a zero-size field adds no class, and its declared type may be
+            // `Type{Union{}}`, which is not a DataType
+            if (jl_field_size(dt, i) == 0)
+                continue;
             jl_value_t *ty = jl_field_type(dt, i);
             if (jl_field_isptr(dt, i))
                 ty = (jl_value_t*)jl_voidpointer_type;
@@ -286,6 +290,18 @@ Type *preferred_llvm_type(jl_datatype_t *dt, bool isret, LLVMContext &ctx) const
     // Silence GCC
     assert(0);
     return NULL;
+}
+
+bool caller_extends_param(unsigned nbits, const Triple &TT) const override
+{
+    // The psABI leaves the unused bits unspecified. On Darwin, the ABI is
+    // whatever clang does, which is to extend.
+    return TT.isOSDarwin() && nbits < 32;
+}
+
+bool callee_extends_return(unsigned nbits, const Triple &TT) const override
+{
+    return TT.isOSDarwin() && nbits < 32;
 }
 
 };

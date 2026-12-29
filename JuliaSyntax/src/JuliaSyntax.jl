@@ -99,12 +99,13 @@ include("julia/literal_parsing.jl")
 include("porcelain/green_node.jl")
 include("porcelain/syntax_node.jl")
 include("integration/expr.jl")
-if VERSION >= v"1.12"
+if isdefined(Base, :Syntax)
     include("porcelain/syntax.jl")
 end
 
 # Hooks to integrate the parser with Base
 include("integration/hooks.jl")
+include("integration/operator_queries.jl")
 include("precompile.jl")
 
 end

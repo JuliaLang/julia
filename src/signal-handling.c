@@ -107,6 +107,30 @@ JL_DLLEXPORT int jl_profile_is_running(void)
 // separately manage the re-entrant count behavior for safety across platforms
 // Note that we cannot safely upgrade read->write
 uv_rwlock_t debuginfo_asyncsafe;
+#ifdef _OS_WINDOWS_
+// SRW locks are not fair: a writer woken by the last reader still has to acquire
+// the lock, and a thread that keeps unwinding (e.g. throwing in a loop) can take it
+// again first, starving writers such as the JIT. So new (non-nested) readers give
+// pending writers a head start, yielding (or spinning, if nothing else is runnable)
+// for about 20 ms. The bound matters because a thread that suspended a pending
+// writer (the profiler, for one) would otherwise wait for it forever.
+static _Atomic(int) debuginfo_writers_pending = 0;
+static LONGLONG debuginfo_head_start_ticks; // 20 ms of QueryPerformanceCounter
+
+static void jl_wait_for_pending_writers(void) JL_NOTSAFEPOINT
+{
+    LARGE_INTEGER start, now;
+    start.QuadPart = 0;
+    while (jl_atomic_load_relaxed(&debuginfo_writers_pending) != 0) {
+        QueryPerformanceCounter(&now);
+        if (start.QuadPart == 0)
+            start = now;
+        else if (now.QuadPart - start.QuadPart >= debuginfo_head_start_ticks)
+            break;
+        SwitchToThread();
+    }
+}
+#endif
 #ifndef _OS_WINDOWS_
 pthread_key_t debuginfo_asyncsafe_held;
 #else
@@ -121,6 +145,9 @@ void jl_init_profile_lock(void)
     pthread_key_create(&debuginfo_asyncsafe_held, NULL);
 #else
     debuginfo_asyncsafe_held = TlsAlloc();
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
+    debuginfo_head_start_ticks = freq.QuadPart / 50;
 #endif
 }
 
@@ -135,11 +162,14 @@ static uintptr_t jl_lock_profile_rd_held(void) JL_NOTSAFEPOINT
 
 void jl_lock_profile(void)
 {
-    int got = jl_trylock_profile();
-    assert(got); (void)got;
+    if (!jl_lock_profile_rd())
+        abort();
 }
 
-int jl_trylock_profile(void)
+// Take the debuginfo read lock, nesting if this thread already holds it. This blocks
+// like any read lock; it returns 0 only when this thread holds the write lock (or was
+// interrupted while acquiring the read lock), where waiting would deadlock.
+int jl_lock_profile_rd(void)
 {
     uintptr_t held = jl_lock_profile_rd_held();
     if (held == -1)
@@ -150,6 +180,7 @@ int jl_trylock_profile(void)
         pthread_setspecific(debuginfo_asyncsafe_held, (void*)held);
 #else
         TlsSetValue(debuginfo_asyncsafe_held, (void*)held);
+        jl_wait_for_pending_writers();
 #endif
         uv_rwlock_rdlock(&debuginfo_asyncsafe);
         held = 0;
@@ -187,8 +218,12 @@ int jl_lock_profile_wr(void)
     pthread_setspecific(debuginfo_asyncsafe_held, (void*)held);
 #else
     TlsSetValue(debuginfo_asyncsafe_held, (void*)held);
+    jl_atomic_fetch_add(&debuginfo_writers_pending, 1);
 #endif
     uv_rwlock_wrlock(&debuginfo_asyncsafe);
+#ifdef _OS_WINDOWS_
+    jl_atomic_fetch_add(&debuginfo_writers_pending, -1);
+#endif
     return 1;
 }
 
@@ -365,10 +400,20 @@ static int jl_ignore_sigint(void)
     return 0;
 }
 
-static int exit_on_sigint = 0;
+// what ^C does
+enum jl_sigint_policy {
+    JL_SIGINT_CANCEL, // cancel the current ^C episode (if any) and notify the listener
+    JL_SIGINT_EXIT,   // terminate the process
+};
+static _Atomic(int) sigint_policy = JL_SIGINT_CANCEL;
 JL_DLLEXPORT void jl_exit_on_sigint(int on)
 {
-    exit_on_sigint = on;
+    jl_atomic_store_relaxed(&sigint_policy, on ? JL_SIGINT_EXIT : JL_SIGINT_CANCEL);
+}
+
+static enum jl_sigint_policy jl_sigint_get_policy(void) JL_NOTSAFEPOINT
+{
+    return (enum jl_sigint_policy)jl_atomic_load_relaxed(&sigint_policy);
 }
 
 static uintptr_t jl_get_pc_from_ctx(const void *_ctx);
@@ -437,6 +482,14 @@ static void jl_check_profile_autostop(void) JL_NOTSAFEPOINT
 // source cancelled and pings this async condition; the Base-side listener
 // task performs the remaining delivery work.
 static _Atomic(uv_async_t *) sigint_cond_loc = NULL;
+
+enum jl_sigint_cond_state {
+    JL_SIGINT_COND_NONE,
+    JL_SIGINT_COND_INSTALLED,
+    JL_SIGINT_COND_REMOVED,
+};
+static _Atomic(int) sigint_cond_state = JL_SIGINT_COND_NONE;
+
 JL_DLLEXPORT void jl_set_sigint_cond(uv_async_t *cond) JL_NOTSAFEPOINT
 {
     // The lock pairs with deliver_sigint_notification: a notification in
@@ -444,6 +497,10 @@ JL_DLLEXPORT void jl_set_sigint_cond(uv_async_t *cond) JL_NOTSAFEPOINT
     // handle. (Lock-free readers only probe for NULL.)
     uv_mutex_lock(&sigint_state_lock);
     jl_atomic_store_relaxed(&sigint_cond_loc, cond);
+    if (cond != NULL)
+        jl_atomic_store_relaxed(&sigint_cond_state, JL_SIGINT_COND_INSTALLED);
+    else if (jl_atomic_load_relaxed(&sigint_cond_state) == JL_SIGINT_COND_INSTALLED)
+        jl_atomic_store_relaxed(&sigint_cond_state, JL_SIGINT_COND_REMOVED);
     uv_mutex_unlock(&sigint_state_lock);
 }
 
@@ -452,6 +509,10 @@ JL_DLLEXPORT void jl_set_sigint_cond(uv_async_t *cond) JL_NOTSAFEPOINT
 // over running the event loop if its owning thread cannot (e.g. it is blocked
 // in a long-running foreign call) - see jl_task_get_next.
 _Atomic(int) jl_sigint_dispatch_pending = 0;
+
+// The fatal signal that jl_exit_thread0_wake (Unix) left for thread 0 to handle
+// from jl_task_get_next, or 0.
+_Atomic(int) jl_exit_thread0_pending = 0;
 
 // Atomically claim a pending ^C notification: the sigint listener (one per
 // threadpool) that wins the claim processes the episode; others re-park.
@@ -603,9 +664,12 @@ static void jl_cancel_subtree_mark(jl_cancel_source_t *root, uint8_t sev) JL_NOT
 // source cancelled, mark the interrupt as pending, and notify the sigint
 // listener task, which performs the remaining (Julia-side) delivery work.
 // Callable from non-Julia threads; must not allocate GC memory or take
-// Julia-side locks.
-static void jl_sigint_request_cancellation(void) JL_NOTSAFEPOINT
+// Julia-side locks. Returns 0 if no listener is installed to receive the
+// cancellation.
+static int jl_sigint_request_cancellation(void) JL_NOTSAFEPOINT
 {
+    if (jl_atomic_load_relaxed(&sigint_cond_state) == JL_SIGINT_COND_NONE)
+        return 0;
     // Mark the episode source cancelled (SAFE severity) here rather than
     // leaving it to the julia-side listener: the state byte is what every
     // cancellation point and signal-delivery gate reads, so the signal-based
@@ -670,6 +734,7 @@ static void jl_sigint_request_cancellation(void) JL_NOTSAFEPOINT
     }
     jl_atomic_store_release(&sigint_pending_gen, gen);
     deliver_sigint_notification();
+    return 1;
 }
 
 static void stack_overflow_warning(void)
@@ -684,104 +749,155 @@ static void stack_overflow_warning(void)
 // string literals avoids gettext/malloc entirely and is portable across libc flavors
 // (musl/BSD/macOS lack glibc's sigdescr_np/sigabbrev_np). Cases are #ifdef-guarded so this
 // compiles wherever a given signal is (or is not) defined.
-static const char *jl_strsignal(int sig) JL_NOTSAFEPOINT
+typedef struct {
+    const char *name;
+    const char *description;
+} jl_signal_names_t;
+
+#define SIGNAL_CASE(sig, description) case sig: return (jl_signal_names_t){#sig, description}
+
+static jl_signal_names_t jl_signal_names(int sig) JL_NOTSAFEPOINT
 {
     switch (sig) {
 #ifdef SIGHUP
-    case SIGHUP:     return "Hangup";
+    SIGNAL_CASE(SIGHUP, "Hangup");
 #endif
 #ifdef SIGINT
-    case SIGINT:     return "Interrupt";
+    SIGNAL_CASE(SIGINT, "Interrupt");
 #endif
 #ifdef SIGQUIT
-    case SIGQUIT:    return "Quit";
+    SIGNAL_CASE(SIGQUIT, "Quit");
 #endif
 #ifdef SIGILL
-    case SIGILL:     return "Illegal instruction";
+    SIGNAL_CASE(SIGILL, "Illegal instruction");
 #endif
 #ifdef SIGTRAP
-    case SIGTRAP:    return "Trace/breakpoint trap";
+    SIGNAL_CASE(SIGTRAP, "Trace/breakpoint trap");
 #endif
 #ifdef SIGABRT
-    case SIGABRT:    return "Aborted";
+    SIGNAL_CASE(SIGABRT, "Aborted");
 #endif
 #if defined(SIGABRT_COMPAT) && (!defined(SIGABRT) || SIGABRT_COMPAT != SIGABRT)
-    case SIGABRT_COMPAT: return "Aborted";
+    case SIGABRT_COMPAT: return (jl_signal_names_t){"SIGABRT", "Aborted"};
 #endif
 #ifdef SIGBUS
-    case SIGBUS:     return "Bus error";
+    SIGNAL_CASE(SIGBUS, "Bus error");
 #endif
 #ifdef SIGFPE
-    case SIGFPE:     return "Floating point exception";
+    SIGNAL_CASE(SIGFPE, "Floating point exception");
 #endif
 #ifdef SIGKILL
-    case SIGKILL:    return "Killed";
+    SIGNAL_CASE(SIGKILL, "Killed");
 #endif
 #ifdef SIGUSR1
-    case SIGUSR1:    return "User defined signal 1";
+    SIGNAL_CASE(SIGUSR1, "User defined signal 1");
 #endif
 #ifdef SIGSEGV
-    case SIGSEGV:    return "Segmentation fault";
+    SIGNAL_CASE(SIGSEGV, "Segmentation fault");
 #endif
 #ifdef SIGUSR2
-    case SIGUSR2:    return "User defined signal 2";
+    SIGNAL_CASE(SIGUSR2, "User defined signal 2");
 #endif
 #ifdef SIGPIPE
-    case SIGPIPE:    return "Broken pipe";
+    SIGNAL_CASE(SIGPIPE, "Broken pipe");
 #endif
 #ifdef SIGALRM
-    case SIGALRM:    return "Alarm clock";
+    SIGNAL_CASE(SIGALRM, "Alarm clock");
 #endif
 #ifdef SIGTERM
-    case SIGTERM:    return "Terminated";
+    SIGNAL_CASE(SIGTERM, "Terminated");
 #endif
 #ifdef SIGBREAK
-    case SIGBREAK:   return "Break";
+    SIGNAL_CASE(SIGBREAK, "Break");
 #endif
 #ifdef SIGSTKFLT
-    case SIGSTKFLT:  return "Stack fault";
+    SIGNAL_CASE(SIGSTKFLT, "Stack fault");
 #endif
 #ifdef SIGCHLD
-    case SIGCHLD:    return "Child exited";
+    SIGNAL_CASE(SIGCHLD, "Child exited");
 #endif
 #ifdef SIGCONT
-    case SIGCONT:    return "Continued";
+    SIGNAL_CASE(SIGCONT, "Continued");
 #endif
 #ifdef SIGSTOP
-    case SIGSTOP:    return "Stopped (signal)";
+    SIGNAL_CASE(SIGSTOP, "Stopped (signal)");
 #endif
 #ifdef SIGTSTP
-    case SIGTSTP:    return "Stopped";
+    SIGNAL_CASE(SIGTSTP, "Stopped");
 #endif
 #ifdef SIGTTIN
-    case SIGTTIN:    return "Stopped (tty input)";
+    SIGNAL_CASE(SIGTTIN, "Stopped (tty input)");
 #endif
 #ifdef SIGTTOU
-    case SIGTTOU:    return "Stopped (tty output)";
+    SIGNAL_CASE(SIGTTOU, "Stopped (tty output)");
 #endif
 #ifdef SIGURG
-    case SIGURG:     return "Urgent I/O condition";
+    SIGNAL_CASE(SIGURG, "Urgent I/O condition");
 #endif
 #ifdef SIGXCPU
-    case SIGXCPU:    return "CPU time limit exceeded";
+    SIGNAL_CASE(SIGXCPU, "CPU time limit exceeded");
 #endif
 #ifdef SIGXFSZ
-    case SIGXFSZ:    return "File size limit exceeded";
+    SIGNAL_CASE(SIGXFSZ, "File size limit exceeded");
 #endif
 #ifdef SIGVTALRM
-    case SIGVTALRM:  return "Virtual timer expired";
+    SIGNAL_CASE(SIGVTALRM, "Virtual timer expired");
 #endif
 #ifdef SIGPROF
-    case SIGPROF:    return "Profiling timer expired";
+    SIGNAL_CASE(SIGPROF, "Profiling timer expired");
 #endif
 #ifdef SIGWINCH
-    case SIGWINCH:   return "Window changed";
+    SIGNAL_CASE(SIGWINCH, "Window changed");
 #endif
 #ifdef SIGSYS
-    case SIGSYS:     return "Bad system call";
+    SIGNAL_CASE(SIGSYS, "Bad system call");
 #endif
-    default:         return "Unknown signal";
+#ifdef SIGIO
+    SIGNAL_CASE(SIGIO, "I/O possible");
+#endif
+#ifdef SIGINFO
+    SIGNAL_CASE(SIGINFO, "Information request");
+#endif
+#if defined(SIGPWR) && (!defined(SIGINFO) || SIGPWR != SIGINFO)
+    SIGNAL_CASE(SIGPWR, "Power failure");
+#endif
+#ifdef SIGEMT
+    SIGNAL_CASE(SIGEMT, "EMT trap");
+#endif
+    default:         return (jl_signal_names_t){NULL, "Unknown signal"};
     }
+}
+#undef SIGNAL_CASE
+
+static const char *jl_strsignal(int sig) JL_NOTSAFEPOINT
+{
+    return jl_signal_names(sig).description;
+}
+
+JL_DLLEXPORT const char *jl_signal_name(int sig)
+{
+    return jl_signal_names(sig).name;
+}
+
+// Above the largest real-time signal on any supported platform.
+#define JL_MAX_WATCHED_SIGNAL 128
+
+// Counts of the open `SignalCondition`s, all of them and those that replace the usual effect.
+static _Atomic(int) signal_watchers[JL_MAX_WATCHED_SIGNAL + 1];
+static _Atomic(int) signal_interceptors[JL_MAX_WATCHED_SIGNAL + 1];
+static _Atomic(int) signal_pending[JL_MAX_WATCHED_SIGNAL + 1];
+
+// Safe to call from a signal handler. Returns whether the signal's usual effect should be skipped.
+static int jl_notify_signal_watchers(int sig) JL_NOTSAFEPOINT
+{
+    if (sig <= 0 || sig > JL_MAX_WATCHED_SIGNAL || jl_atomic_load_acquire(&signal_watchers[sig]) == 0)
+        return 0;
+    // Read this before waking the watchers: they may close the condition right away, which must
+    // not turn this already-intercepted signal into a fatal one.
+    int intercepted = jl_atomic_load_relaxed(&signal_interceptors[sig]) > 0;
+    jl_atomic_store_release(&signal_pending[sig], 1);
+    jl_wake_signal_watchers();
+    return intercepted;
 }
 
 #if defined(_WIN32)
@@ -789,6 +905,45 @@ static const char *jl_strsignal(int sig) JL_NOTSAFEPOINT
 #else
 #include "signals-unix.c"
 #endif
+
+// The following are called with the IO lock held.
+
+JL_DLLEXPORT int jl_signal_watch_start(int sig, int intercept, uv_async_cb cb)
+{
+    if (jl_signal_is_reserved(sig) || sig > JL_MAX_WATCHED_SIGNAL)
+        return UV_EINVAL;
+    jl_init_signal_watchers(cb);
+    // with --handle-signals=no, leave signal dispositions alone and never notify watchers
+    if (jl_options.handle_signals == JL_OPTIONS_HANDLE_SIGNALS_ON &&
+            jl_atomic_load_relaxed(&signal_watchers[sig]) == 0) {
+        int err = jl_signal_watch_install(sig);
+        if (err != 0)
+            return err;
+    }
+    if (intercept)
+        jl_atomic_fetch_add_relaxed(&signal_interceptors[sig], 1);
+    jl_atomic_fetch_add(&signal_watchers[sig], 1);
+    return 0;
+}
+
+JL_DLLEXPORT void jl_signal_watch_stop(int sig, int intercept)
+{
+    if (intercept)
+        jl_atomic_fetch_add_relaxed(&signal_interceptors[sig], -1);
+    if (jl_atomic_fetch_add(&signal_watchers[sig], -1) == 1 &&
+            jl_options.handle_signals == JL_OPTIONS_HANDLE_SIGNALS_ON)
+        jl_signal_watch_uninstall(sig);
+}
+
+// Returns a signal that arrived since it was last returned, or 0 if there is none.
+JL_DLLEXPORT int jl_signal_take_pending(void)
+{
+    for (int sig = 1; sig <= JL_MAX_WATCHED_SIGNAL; sig++) {
+        if (jl_atomic_load_relaxed(&signal_pending[sig]) && jl_atomic_exchange(&signal_pending[sig], 0))
+            return sig;
+    }
+    return 0;
+}
 
 // jl_send_reset_signal is the static per-platform delivery defined by the
 // file included above; `reset_code` becomes the reset point's setjmp return.

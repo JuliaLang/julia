@@ -291,7 +291,7 @@ function replace(out::AnnotatedIOBuffer, str::AnnotatedString, pat_f::Pair...; c
     # replacements ordered by their match start position.
     # This means that the start of `.region`s in
     # `replacements` is monotonically increasing.
-    isappending || _clear_annotations_in_region!(out.annotations, first(replacements).offset:position(out))
+    isappending || _clear_annotations_in_region!(out.annotations, first(replacements).offset+1:position(out))
     for (; region, label, value) in str.annotations
         start, stop = first(region), last(region)
         prioridx = searchsortedlast(
@@ -348,11 +348,13 @@ function printstyled end
 module AnnotatedDisplay
 
 using ..Base: IO, SubString, AnnotatedString, AnnotatedChar, AnnotatedIOBuffer
-using ..Base: eachregion, invoke_in_world, tls_world_age
+using ..Base: eachregion, invoke_in_world, tls_world_age, unannotate
 
 # Write
 
-ansi_write(f::Function, io::IO, x::Any) = f(io, String(x))
+# Unstyled fallback for when StyledStrings is not loaded.
+ansi_write(f::Function, io::IO, x::Any) =
+    f(io, x isa AnnotatedChar ? x.char : unannotate(x))
 
 ansi_write_(f::Function, io::IO, @nospecialize(x::Any)) =
     invoke_in_world(tls_world_age(), ansi_write, f, io, x)

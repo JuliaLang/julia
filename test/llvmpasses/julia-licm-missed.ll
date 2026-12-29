@@ -85,11 +85,9 @@ declare void @llvm.lifetime.end.p0i8(i64 immarg, i8* nocapture) #2
 ; Function Attrs: inaccessiblemem_or_argmemonly
 declare void @ijl_gc_queue_root({} addrspace(10)*) #3
 
-; Function Attrs: allocsize(1)
-declare noalias nonnull {} addrspace(10)* @ijl_gc_small_alloc(i8*, i32, i32, i8*) #1
+declare noalias nonnull {} addrspace(10)* @ijl_gc_small_alloc(i8*, i32, i32, i8*)
 
-; Function Attrs: allocsize(1)
-declare noalias nonnull {} addrspace(10)* @ijl_gc_big_alloc(i8*, i64) #1
+declare noalias nonnull {} addrspace(10)* @ijl_gc_big_alloc(i8*, i64)
 
 ; COM: escape to make it easy to find
 declare nonnull {} addrspace(10)* @escape({} addrspace(10)*)

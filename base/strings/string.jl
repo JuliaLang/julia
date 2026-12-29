@@ -65,12 +65,14 @@ function showerror(io::IO, exc::StringIndexError)
     if firstindex(s) <= exc.index <= ncodeunits(s)
         iprev = thisind(s, exc.index)
         inext = nextind(s, iprev)
-        escprev = escape_string(s[iprev:iprev])
-        if inext <= ncodeunits(s)
-            escnext = escape_string(s[inext:inext])
-            print(io, ", valid nearby indices [$iprev]=>'$escprev', [$inext]=>'$escnext'")
-        else
-            print(io, ", valid nearby index [$iprev]=>'$escprev'")
+        if isvalid(s, iprev)
+            escprev = escape_string(s[iprev:iprev])
+            if inext <= ncodeunits(s) && isvalid(s, inext)
+                escnext = escape_string(s[inext:inext])
+                print(io, ", valid nearby indices [$iprev]=>'$escprev', [$inext]=>'$escnext'")
+            else
+                print(io, ", valid nearby index [$iprev]=>'$escprev'")
+            end
         end
     end
 end
@@ -158,31 +160,11 @@ true
 """
 takestring!(v::Vector{UInt8}) = String(v)
 
-"""
-    unsafe_string(p::Ptr{UInt8}, [length::Integer])
-    unsafe_string(p::Cstring)
-
-Copy a string from the address of a C-style (NUL-terminated) string encoded as UTF-8.
-(The pointer can be safely freed afterwards.) If `length` is specified
-(the length of the data in bytes), the string does not have to be NUL-terminated.
-
-This function is labeled "unsafe" because it will crash if `p` is not
-a valid memory address to data of the requested length.
-"""
-function unsafe_string(p::Union{Ptr{UInt8},Ptr{Int8}}, len::Integer)
-    p == C_NULL && throw(ArgumentError("cannot convert NULL to string"))
-    ccall(:jl_pchar_to_string, Ref{String}, (Ptr{UInt8}, Int), p, len)
-end
-function unsafe_string(p::Union{Ptr{UInt8},Ptr{Int8}})
-    p == C_NULL && throw(ArgumentError("cannot convert NULL to string"))
-    ccall(:jl_cstr_to_string, Ref{String}, (Ptr{UInt8},), p)
-end
-
 # This is `@assume_effects :total !:consistent @ccall jl_alloc_string(n::Csize_t)::Ref{String}`,
 # but the macro is not available at this time in bootstrap, so we write it manually.
 const _string_n_override = 0x04ee
 @eval _string_n(n::Integer) = $(Expr(:foreigncall, QuoteNode(:jl_alloc_string), Ref{String},
-    :(Core.svec(Csize_t)), 1, QuoteNode((:ccall, _string_n_override, false)), :(convert(Csize_t, n))))
+    :(Core.svec(Csize_t)), 0, QuoteNode((:ccall, _string_n_override, false)), :(convert(Csize_t, n))))
 
 """
     String(s::AbstractString)
@@ -210,7 +192,8 @@ ncodeunits(s::String) = Core.sizeof(s)
 codeunit(s::String) = UInt8
 
 codeunit(s::String, i::Integer) = codeunit(s, Int(i)::Int)
-@assume_effects :foldable @inline function codeunit(s::String, i::Int)
+# not `:noub` when the bounds check is elided by `@inbounds`
+@assume_effects :foldable !:noub :noub_if_noinbounds @inline function codeunit(s::String, i::Int)
     @boundscheck checkbounds(s, i)
     b = GC.@preserve s unsafe_load(pointer(s, i))
     return b
@@ -462,15 +445,15 @@ end
 function byte_string_classify(bytes::AbstractVector{UInt8})
     chunk_size = 1024
     chunk_threshold =  chunk_size + (chunk_size ÷ 2)
-    n = length(bytes)
-    if n > chunk_threshold
-        start = _find_nonascii_chunk(chunk_size,bytes,1,n)
+    first, last = firstindex(bytes), lastindex(bytes)
+    if length(bytes) > chunk_threshold
+        start = _find_nonascii_chunk(chunk_size,bytes,first,last)
         isnothing(start) && return 1
     else
-        _isascii(bytes,1,n) && return 1
-        start = 1
+        _isascii(bytes,first,last) && return 1
+        start = first
     end
-    return _byte_string_classify_nonascii(bytes,start,n)
+    return _byte_string_classify_nonascii(bytes,start,last)
 end
 
 function _byte_string_classify_nonascii(bytes::AbstractVector{UInt8}, first::Int, last::Int)
@@ -507,10 +490,11 @@ is_valid_continuation(c) = c & 0xc0 == 0x80
 
 @inline function iterate(s::Union{String, StringView}, i::Int=firstindex(s))
     (i % UInt) - 1 < ncodeunits(s) || return nothing
-    b = @inbounds codeunit(s, i)
+    # :noub because `i` was just checked
+    b = @assume_effects :noub @inbounds codeunit(s, i)
     u = UInt32(b) << 24
     between(b, 0x80, 0xf7) || return reinterpret(Char, u), i+1
-    return @noinline iterate_continued(s, i, u)
+    return @assume_effects :noub @noinline iterate_continued(s, i, u)
 end
 
 # duck-type s so that external UTF-8 string packages like StringViews can hook in
@@ -604,7 +588,7 @@ function length(s::StringView)
 end
 
 # effects needed because @inbounds
-@assume_effects :consistent :effect_free @inline function length(s::String, i::Int, j::Int)
+@assume_effects :consistent :effect_free :noub_if_noinbounds @inline function length(s::String, i::Int, j::Int)
     _length(s, i, j)
 end
 
@@ -680,7 +664,7 @@ julia> repeat('A', 3)
 ```
 """
 function repeat(c::AbstractChar, r::Integer)
-    r < 0 && throw(ArgumentError("can't repeat a character $r times"))
+    r < 0 && throw(ArgumentError(LazyString("can't repeat a character ", r, " times")))
     r = UInt(r)::UInt
     c = Char(c)::Char
     r == 0 && return ""

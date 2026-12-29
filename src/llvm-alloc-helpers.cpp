@@ -5,6 +5,7 @@
 #include "llvm-codegen-shared.h"
 #include "julia_assert.h"
 
+#include <llvm/Analysis/LoopInfo.h>
 #include <llvm/IR/IntrinsicInst.h>
 
 #define DEBUG_TYPE "escape-analysis"
@@ -77,6 +78,16 @@ AllocUseInfo::getField(uint32_t offset, uint32_t size, Type *elty)
     }
     memops.erase(lb, ub);
     return *memops.emplace(new_offset, std::move(field)).first;
+}
+
+bool AllocUseInfo::hasPartialMemset(uint32_t offset, uint32_t size) const
+{
+    for (auto [start, len] : memsets) {
+        if (start < offset + size && start + len > offset &&
+            (start > offset || start + len < offset + size))
+            return true;
+    }
+    return false;
 }
 
 bool AllocUseInfo::addMemOp(Instruction *inst, unsigned opno, uint32_t offset,
@@ -227,6 +238,10 @@ void jl_alloc::runEscapeAnalysis(llvm::CallInst *I, EscapeAnalysisRequiredArgs r
                              UINT32_MAX - cur.offset)) {
                             LLVM_DEBUG(dbgs() << "Memset inst has unknown offset\n");
                             required.use_info.hasunknownmem = true;
+                        }
+                        else {
+                            uint32_t size = cast<ConstantInt>(call->getArgOperand(2))->getLimitedValue();
+                            required.use_info.memsets.push_back({cur.offset, size});
                         }
                         return true;
                     }
@@ -397,7 +412,7 @@ void jl_alloc::runEscapeAnalysis(llvm::CallInst *I, EscapeAnalysisRequiredArgs r
             required.use_info.escaped = true;
             return;
         }
-        if (!options.valid_set || options.valid_set->contains(inst->getParent())) {
+        if (!options.valid_loop || options.valid_loop->contains(inst->getParent())) {
             if (!check_inst(inst, use))
                 return;
             required.use_info.uses.insert(inst);

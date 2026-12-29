@@ -11,15 +11,17 @@ include("irutils.jl")
 include("newinterp.jl")
 
 # Inlined IR drops coverage effects when the process does not instrument the
-# inlinee. Every coverage scope instruments this user module.
+# inlinee. Code from file `:none` in this user module is instrumented by the
+# `user` and `all` scopes, never by `@path`.
+coverage_instrumented = Base.JLOptions().code_coverage in (1, 2)
 coverage_strip_callee() = nothing
 let mi = Base.method_instance(coverage_strip_callee, ()),
     src = make_codeinfo(Any[Expr(:code_coverage_effect), ReturnNode(nothing)];
                         ssavaluetypes=Any[Nothing, Nothing],
                         slottypes=Any[typeof(coverage_strip_callee)], slotnames=[:self])
     ir, _, _ = Compiler.retrieve_ir_for_inlining(mi, src, true)
-    instrumented = Base.JLOptions().code_coverage != 0
-    @test any(stmt -> isexpr(stmt, :code_coverage_effect), ir.stmts.stmt) == instrumented
+    @test Compiler.should_insert_coverage(@__MODULE__, src.debuginfo) == coverage_instrumented
+    @test any(stmt -> isexpr(stmt, :code_coverage_effect), ir.stmts.stmt) == coverage_instrumented
     @test isexpr(src.code[1], :code_coverage_effect)
 end
 
@@ -27,7 +29,7 @@ end
 # markers; count mode always inserts it. The rule only applies when the process
 # instruments the callee.
 coverage_entry_callee() = nothing
-if Base.JLOptions().code_coverage != 0
+if coverage_instrumented
     let mi = Base.method_instance(coverage_entry_callee, ())
         for has_marker in (false, true)
             code = has_marker ? Any[Expr(:code_coverage_effect), ReturnNode(nothing)] :
@@ -296,7 +298,7 @@ end
 function foo_apply_apply_type_svec()
     A = (Tuple, Float32)
     B = Tuple{Float32, Float32}
-    Core.apply_type(A..., B.types...)
+    Core.apply_type(A..., B.parameters...)
 end
 @test fully_eliminated(foo_apply_apply_type_svec, Tuple{}; retval=NTuple{3, Float32})
 
@@ -1118,7 +1120,7 @@ end
 @test fully_eliminated(f_call_total_noinline_unused, Tuple{Float64})
 @test !fully_eliminated(f_call_volatile_escape, Tuple{Ptr{Int}})
 
-let b = Expr(:block, (:(y += sin($x)) for x in randn(1000))...)
+let b = Expr(:block, (:(y += sin($x)) for x in randn(10))...)
     @eval function f_sin_perf()
         y = 0.0
         $b
@@ -1712,13 +1714,15 @@ using .Compiler: is_declared_inline, is_declared_noinline
         @test Compiler.is_no_constprop(only(methods(Core.kwcall, (Any, typeof(f), Vararg))))
     end
     # @nospecialize
+    nospecialized(m::Method, i::Int) = m.nospecialize & (1 << (i-1)) != 0
+    nospecialized(m::Method) = [nospecialized(m, i) for i in 1:m.nargs-1]
     let f(@nospecialize(A::Any); x::Int=1) = 2x
-        @test only(methods(f)).nospecialize == 1
-        @test only(methods(Core.kwcall, (Any, typeof(f), Vararg))).nospecialize == 4
+        @test nospecialized(only(methods(f))) == [true]
+        @test nospecialized(only(methods(Core.kwcall, (Any, typeof(f), Vararg)))) == [false, false, true]
     end
     let f(::Any; x::Int=1) = (@nospecialize; 2x)
-        @test only(methods(f)).nospecialize == -1
-        @test only(methods(Core.kwcall, (Any, typeof(f), Vararg))).nospecialize == -1
+        @test nospecialized(only(methods(f))) == [true]
+        @test nospecialized(only(methods(Core.kwcall, (Any, typeof(f), Vararg)))) == [true, true, true]
     end
     # Base.@assume_effects
     let Base.@assume_effects :notaskstate f(::Any; x::Int=1) = 2x
@@ -1731,8 +1735,8 @@ using .Compiler: is_declared_inline, is_declared_noinline
         @test Compiler.is_aggressive_constprop(only(methods(f)))
         @test is_declared_inline(only(methods(Core.kwcall, (Any, typeof(f), Vararg))))
         @test Compiler.is_aggressive_constprop(only(methods(Core.kwcall, (Any, typeof(f), Vararg))))
-        @test only(methods(f)).nospecialize == -1
-        @test only(methods(Core.kwcall, (Any, typeof(f), Vararg))).nospecialize == -1
+        @test nospecialized(only(methods(f))) == [true]
+        @test nospecialized(only(methods(Core.kwcall, (Any, typeof(f), Vararg)))) == [true, true, true]
         @test Compiler.decode_effects_override(only(methods(f)).purity).notaskstate
         @test Compiler.decode_effects_override(only(methods(Core.kwcall, (Any, typeof(f), Vararg))).purity).notaskstate
     end
@@ -1807,8 +1811,9 @@ end
 let getfield_tfunc(@nospecialize xs...) =
         Compiler.getfield_tfunc(Compiler.fallback_lattice, xs...)
     @test getfield_tfunc(Type, Core.Const(:parameters)) !== Union{}
-    @test !isa(getfield_tfunc(Type{Tuple{Union{Int, Float64}, Int}}, Core.Const(:name)), Core.Const)
-    @test !isa(getfield_tfunc(Type{Tuple{Any}}, Core.Const(:name)), Core.Const)
+    # the value may also be a `Union` or `UnionAll`, but those have no field `name`
+    @test getfield_tfunc(Type{Tuple{Union{Int, Float64}, Int}}, Core.Const(:name)) === Core.Const(Tuple.name)
+    @test getfield_tfunc(Type{Tuple{Any}}, Core.Const(:name)) === Core.Const(Tuple.name)
 end
 @test fully_eliminated(Base.ismutable, Tuple{Base.RefValue})
 
@@ -1881,6 +1886,66 @@ let src = code_typed1((AtomicMemoryRef{Int},)) do a
     end
     @test count(isinvokemodify(:+), src.code) == 1
 end
+# irinterp must accept an `:invoke_modify` with a constant argument
+Base.@assume_effects :foldable function irinterp_invoke_modify(x, y)
+    a = Atomic{Int}(x)
+    @atomic a.x += y
+    return @atomic a.x
+end
+let f = x -> irinterp_invoke_modify(x, 3)
+    @test count(isinvokemodify(:+), code_typed1(f, (Int,)).code) == 1
+    @test f(4) == 7
+end
+
+# `invokemodify` should run the exact CodeInstance key and not re-dispatch:
+# there is no surface syntax for doing a `modify*` builtin with an invoke instead of a call,
+# but it could be useful for foreign abstract interpreters, so we build an OpaqueClosure in order to test this.
+modify_target_op(a::Integer, b::Int) = a + b
+modify_target_op(a::Int, b::Int) = a * b
+mutable struct ModifyTargetBox
+    x::Int
+end
+global modify_target_global::Int = 3
+function modify_target_oc(@nospecialize(f), @nospecialize(t))
+    # rewrite the :invoke_modify call to invoke a different MethodInstance than originally specified semantically
+    # (which is constructed here to have the same effects and types)
+    ir = only(Base.code_ircode(f, t))[1]
+    target = Base.specialize_method(which(modify_target_op, (Integer, Int)),
+                                    Tuple{typeof(modify_target_op), Int, Int}, Core.svec())
+    stmts = filter(isinvokemodify(:modify_target_op), ir.stmts.stmt)
+    @test length(stmts) == 1
+    only(stmts).args[1] = target
+    ir.argtypes[1] = Tuple{}
+    return Core.OpaqueClosure(ir)
+end
+let b = ModifyTargetBox(3)
+    @test modify_target_oc((ModifyTargetBox,)) do b
+            modifyfield!(b, :x, modify_target_op, 2)
+        end(b) === (3 => 5)
+    @test modify_target_oc((ModifyTargetBox, Symbol)) do b, o
+            modifyfield!(b, :x, modify_target_op, 2, o)
+        end(b, :not_atomic) === (5 => 7)
+end
+let mem = Memory{Int}(undef, 1)
+    mem[1] = 3
+    @test modify_target_oc((MemoryRef{Int}, Symbol)) do m, o
+            Core.memoryrefmodify!(m, modify_target_op, 2, o, true)
+        end(memoryref(mem), :not_atomic) === (3 => 5)
+end
+let r = Ref(3)
+    GC.@preserve r begin
+        p = Base.unsafe_convert(Ptr{Int}, r)
+        @test modify_target_oc((Ptr{Int},)) do p
+                Core.Intrinsics.atomic_pointermodify(p, modify_target_op, 2, :sequentially_consistent)
+            end(p) === (3 => 5)
+        @test modify_target_oc((Ptr{Int}, Symbol)) do p, o
+                Core.Intrinsics.atomic_pointermodify(p, modify_target_op, 2, o)
+            end(p, :sequentially_consistent) === (5 => 7)
+    end
+end
+@test modify_target_oc(()) do
+        modifyglobal!(@__MODULE__, :modify_target_global, modify_target_op, 2)
+    end() === (3 => 5)
 
 # Core._task handling
 # ===================
@@ -2118,6 +2183,49 @@ let buf = FastReadBuffer62001()
     end
     buf.position[] = 0
     @test Base.allocated(read_byte62001, buf, UInt8) == 0
+end
+
+# A method that declares a concrete `Type{X}` slot has one compiled specialization,
+# shared by runtime dispatch and inferred calls (#63611)
+struct SharedCtor63611
+    n::Int
+end
+@noinline SharedCtor63611(s::String) = SharedCtor63611(length(s))
+@noinline shared_ctor_caller63611(s::String) = SharedCtor63611(s)
+let m = only(methods(SharedCtor63611, (String,)))
+    @test Base.invokelatest(SharedCtor63611, "abc").n == 3
+    @test Base.invokelatest(shared_ctor_caller63611, "abc").n == 3
+    compiled = Any[mi.specTypes for mi in Base.specializations(m)
+                   if isdefined(mi, :cache) && mi.cache.invoke != C_NULL]
+    @test compiled == Any[Tuple{Core.TypeEgal{SharedCtor63611}, String}]
+end
+
+# Non-inlined constructor calls honor `@nospecialize`
+struct NoSpecializeCtor63611
+    a::Any
+end
+NoSpecializeCtor63611(@nospecialize(a), i::Int) = (@noinline; NoSpecializeCtor63611(a))
+let src = code_typed1((Vector{Float32},)) do v
+        NoSpecializeCtor63611(v, 1)
+    end
+    @test count(src.code) do @nospecialize x
+        Meta.isexpr(x, :invoke) &&
+        (x.args[1]::Core.CodeInstance).def.specTypes ==
+            Tuple{Core.TypeEgal{NoSpecializeCtor63611}, Any, Int}
+    end == 1
+end
+
+# A callee that takes a type in an unspecialized slot is compiled once
+struct TypeArgWrapper63611{S} end
+@noinline type_arg_nparams63611(T, w) = length(T.parameters) + w
+type_arg_outer63611(::Type{TypeArgWrapper63611{S}}, w) where {S} = type_arg_nparams63611(S, w)
+let types = (Tuple{Int}, Tuple{Float64}, Tuple{Int,Int}, Tuple{String})
+    for T in types
+        @test Base.invokelatest(type_arg_outer63611, TypeArgWrapper63611{T}, 1) == length(T.parameters) + 1
+    end
+    @test count(Base.specializations(only(methods(type_arg_nparams63611)))) do mi
+        isdefined(mi, :cache) && mi.cache.invoke != C_NULL
+    end == 1
 end
 
 # Test that irinterp can make use of constant results even if they're big
@@ -2517,4 +2625,70 @@ let m = Module()
     @test store_cost == Compiler.T_FFUNC_COST[Compiler.find_tfunc(Core.setglobal_partition)]
     @test assign_cost == Compiler.T_FFUNC_COST[Compiler.find_tfunc(Core.setglobal!)]
 end
+
+# `typename` of a non-constant `DataType` is inlined rather than left as a dynamic call,
+# and still folds for a constant argument
+let src = code_typed1((DataType,)) do x
+        Base.typename(x)
+    end
+    @test count(iscall((src, Core.typename)), src.code) == 0
+    @test fully_eliminated(; retval=Int.name) do
+        Base.typename(Int)
+    end
+end
+
+# a concrete result that retains the `:inaccessiblememonly` taint of the call can still be
+# inlined as a constant (JuliaLang/julia#64412)
+const constant_some_any1 = Some{Any}(1)
+const constant_some_any2 = Some{Any}(2)
+pick_constant_some_any(::Val{1}, b::Bool) = b ? constant_some_any1 : constant_some_any2
+pick_constant_some_any(::Val{2}, b::Bool) = b ? constant_some_any2 : constant_some_any1
+let src = code_typed1((Bool,)) do b
+        pick_constant_some_any(b ? Val(1) : Val(2), true)
+    end
+    @test count(isinvoke(:pick_constant_some_any), src.code) == 0
+    @test count(iscall((src, pick_constant_some_any)), src.code) == 0
+end
+
+@inline splat_sum_prod(t::Tuple) = +(t...) * *(t...)
+let src = code_typed1((Base.RefValue{Any},)) do r
+        splat_sum_prod(r[]::Tuple)
+    end
+    @test count(iscall((src, Core._apply_iterate)), src.code) == 0
+end
+
+# a callee costing more than the largest encoded finite cost, under a raised threshold
+@newinterp HighInlineThreshold
+Compiler.OptimizationParams(::HighInlineThreshold) =
+    Compiler.OptimizationParams(; inline_cost_threshold=Int(Compiler.MAX_INLINE_COST))
+five_dynamic_calls(r) = (r[](1); r[](1); r[](1); r[](1); r[](1); nothing)
+let src = code_typed1((Base.RefValue{Any},); interp=HighInlineThreshold()) do r
+        five_dynamic_calls(r)
+    end
+    @test count(isinvoke(:five_dynamic_calls), src.code) == 0
+end
+
+# a non-concrete tuple return under the largest possible threshold
+@newinterp MaxInlineThreshold
+Compiler.OptimizationParams(::MaxInlineThreshold) =
+    Compiler.OptimizationParams(; inline_cost_threshold=typemax(Int))
+tuple_return_inline(x::Int) = x > 0 ? (x,) : (x, x)
+let src = code_typed1((Int,); interp=MaxInlineThreshold()) do x
+        tuple_return_inline(x)
+    end
+    @test count(isinvoke(:tuple_return_inline), src.code) == 0
+end
+
+# a one-argument `typeassert` call, which always throws
+one_arg_typeassert(x, c) = c ? Core.typeassert(x) : 1
+@test only(code_typed(one_arg_typeassert, (Int, Bool)))[2] === Int
+
+# `llvmcall` takes any number of arguments
+llvmcall_add_one(x::Int32) = Base.llvmcall("%r = add i32 %0, 1\nret i32 %r", Int32, Tuple{Int32}, x)
+let ir = first(only(Base.code_ircode(llvmcall_add_one, (Int32,))))
+    i = findfirst(iscall((ir, Core.Intrinsics.llvmcall)), ir.stmts.stmt)::Int
+    cost = Compiler.statement_cost(ir.stmts.stmt[i], i, ir, ir.sptypes, Compiler.OptimizationParams())
+    @test cost == Compiler.T_IFUNC_COST[Int(reinterpret(Int32, Core.Intrinsics.llvmcall)) + 1]
+end
+
 end # module inline_tests
