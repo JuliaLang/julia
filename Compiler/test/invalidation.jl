@@ -472,3 +472,17 @@ let isvalid(mi) = isdefined(mi, :cache) && mi.cache.max_world == typemax(UInt)
     @eval Base.sizeof(::Type{ExtendedSizeof.Sized}) = 1
     @test all(isvalid, mis)
 end
+
+# Packages extend `>=`, which must not invalidate `add_one_edge!`.
+module ExtendedGeq
+    struct Tracked end
+end
+let isvalid(mi) = isdefined(mi, :cache) && mi.cache.max_world == typemax(UInt)
+    f = Compiler.add_one_edge!
+    types = (Vector{Any}, Core.CodeInstance)
+    @test precompile(f, types)
+    mi = only(Base.method_instances(f, types, Base.get_world_counter()))
+    @test isvalid(mi)
+    @eval Base.:(>=)(::ExtendedGeq.Tracked, ::Integer) = false
+    @test isvalid(mi)
+end

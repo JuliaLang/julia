@@ -126,11 +126,12 @@ function add_one_edge!(edges::Vector{Any}, edge::CodeInstance)
                 # found edge we can upgrade
                 edges[i] = edge
                 return
-            elseif edgeᵢ_orig === edge ||
-                   # existing edge has more restrictions (narrower worlds and same edges)
-                   (edgeᵢ_orig.min_world >= edge.min_world &&
-                    edgeᵢ_orig.max_world <= edge.max_world &&
-                    edgeᵢ_orig.edges == edge.edges)
+            elseif edgeᵢ_orig isa CodeInstance &&
+                   (edgeᵢ_orig === edge ||
+                    # existing edge has more restrictions (narrower worlds and same edges)
+                    (edgeᵢ_orig.min_world >= edge.min_world &&
+                     edgeᵢ_orig.max_world <= edge.max_world &&
+                     edgeᵢ_orig.edges == edge.edges))
                 # existing CodeInstance is identical
                 return
             end
