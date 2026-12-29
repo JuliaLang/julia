@@ -331,6 +331,8 @@ eachindex(A::AbstractVector) = (@inline(); axes1(A))
 
 
 # we unroll the join for easier inference
+_join_comma_and() = ""
+_join_comma_and(indsA) = indsA
 _join_comma_and(indsA, indsB) = LazyString(indsA, " and ", indsB)
 _join_comma_and(indsA, indsB, indsC...) = LazyString(indsA, ", ", _join_comma_and(indsB, indsC...))
 @noinline function throw_eachindex_mismatch_indices(indices_str, indsA, indsBs::Vararg{Any,N}) where {N}
@@ -3385,6 +3387,7 @@ values in the slice without affecting `A`.
     # Apply the function to the first slice in order to determine the next steps
     idx1 = ntuple(d -> d in dims ? (:) : firstindex(A,d), ndims(A))
     Aslice = A[idx1...]
+    slice_axes = axes(Aslice)
     r1 = f(Aslice)
 
     res1 = if r1 isa AbstractArray && ndims(r1) > 0
@@ -3430,17 +3433,19 @@ values in the slice without affecting `A`.
     safe_for_reuse = isa(Aslice, StridedArray) &&
                      (isa(r1, Number) || (isa(r1, AbstractArray) && eltype(r1) <: Number))
 
-    _inner_mapslices!(R, indices, f, A, dim_mask, Aslice, safe_for_reuse)
+    _inner_mapslices!(R, indices, f, A, dim_mask, Aslice, slice_axes, safe_for_reuse)
     return R
 end
 
-@noinline function _inner_mapslices!(R, indices, f, A, dim_mask, Aslice, safe_for_reuse)
+@noinline function _inner_mapslices!(R, indices, f, A, dim_mask, Aslice, slice_axes, safe_for_reuse)
     must_extend = any(dim_mask .& (size(R) .> 1))
     if safe_for_reuse
         # when f returns an array, R[ridx...] = f(Aslice) line copies elements,
         # so we can reuse Aslice
         for I in indices
             idx = ifelse.(dim_mask, Slice.(axes(A)), Tuple(I))
+            # f may have resized Aslice
+            axes(Aslice) == slice_axes || (Aslice = similar(Aslice, slice_axes))
             _unsafe_getindex!(Aslice, A, idx...)
             r = f(Aslice)
             if r isa AbstractArray || must_extend

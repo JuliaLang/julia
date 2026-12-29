@@ -881,7 +881,7 @@ not a `DataType`. Any other type or object throws an error.
 
 This may differ from `8*sizeof(T)`: `sizeof` rounds the value bytes up to a multiple of the type's
 alignment (see the manual section on primitive types), and the bits past the declared width are
-padding.
+unused. For example, a `Bool` has one bit, but is stored in a byte.
 
 See also [`sizeof`](@ref).
 

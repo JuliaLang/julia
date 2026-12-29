@@ -80,7 +80,14 @@ JL_DLLEXPORT uint64_t jl_full_sweep_reasons[FULL_SWEEP_NUM_REASONS];
 
 // Flag that tells us whether we need to support conservative marking
 // of objects.
+// While conservative marking is requested, the GC keeps the pages in the state that
+// `jl_gc_internal_obj_base_ptr` relies on. This holds for all objects only after a full sweep, so the
+// next one makes it ready to be used.
+#define GC_CONSERVATIVE_REQUESTED 1
+#define GC_CONSERVATIVE_READY 2
 static _Atomic(int) support_conservative_marking = 0;
+// Whether it was requested when the current collection started
+static int conservative_requested = 0;
 
 /**
  * Note about GC synchronization:
@@ -521,6 +528,10 @@ static void sweep_weak_processing(void) JL_NOTSAFEPOINT
                 }
                 links[j].pprev = NULL;
             }
+            // The parents may be freed already, but the cell of a pool object stays until the next
+            // sweep. A conservative scan must not find it, so give it the tag of a buffer, which
+            // `jl_gc_internal_obj_base_ptr` skips.
+            jl_astaggedvalue(s)->header = jl_buff_tag;
         }
         lst->len = 0;
     }
@@ -1308,6 +1319,8 @@ FORCE_INLINE int gc_sweep_page_cells(gc_page_profiler_serializer_t *s, jl_gc_pag
     int freedall = 1;
     int has_marked = 0;
     int has_young = 0;
+    // The quick sweep after a full one finds the pages with dead cells by their `prev_nold`.
+    const int revisit_promoted = !current_sweep_full && conservative_requested;
     // recomputed from the page's live contents: a page keeps its
     // has_weak_processing flag only while it still holds a live source
     // that future sweeps must detect (one with parents) or retain (one
@@ -1364,6 +1377,9 @@ FORCE_INLINE int gc_sweep_page_cells(gc_page_profiler_serializer_t *s, jl_gc_pag
         else { // marked young or old
             if (current_sweep_full || bits == GC_MARKED) { // old enough
                 bits = v->bits.gc = GC_OLD; // promote
+                // The next quick sweep must free this cell if it is dead by then. A conservative
+                // scan could find it later, when the objects it references are already freed.
+                has_young |= revisit_promoted;
             }
             prev_nold++;
             has_marked |= gc_marked(bits);
@@ -3748,6 +3764,10 @@ static void _report_gc_finished(uint64_t pause, uint64_t freed, int full, int re
 // Only one thread should be running in this function
 static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTSAFEPOINT
 {
+    int force_full_sweep = collection & JL_GC_FORCE_FULL_SWEEP;
+    collection = (jl_gc_collection_t)(collection & ~JL_GC_FORCE_FULL_SWEEP);
+    conservative_requested = (jl_atomic_load(&support_conservative_marking) & GC_CONSERVATIVE_REQUESTED) != 0;
+
     consume_thread_gc_counts();
 
     // We separate the update of the graph from the update of live_bytes here
@@ -3842,7 +3862,7 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
         promoted_now = perm_scanned_bytes - perm_scanned_before_mark;
         // Conservative marking relies on age to tell allocated objects
         // and freelist entries apart.
-        mark_reset_age = !jl_gc_conservative_gc_support_enabled();
+        mark_reset_age = !conservative_requested;
         // Reset the age and old bit for any unmarked objects referenced by the
         // `to_finalize` list. These objects are only reachable from this list
         // and should not be referenced by any old objects so this won't break
@@ -3916,7 +3936,7 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
         sweep_full = 1;
         gc_record_full_sweep_reason(FULL_SWEEP_REASON_SWEEP_ALWAYS_FULL);
     }
-    if (collection == JL_GC_FULL && !prev_sweep_full) {
+    if (collection == JL_GC_FULL && (!prev_sweep_full || force_full_sweep)) {
         sweep_full = 1;
         recollect = 1;
         gc_record_full_sweep_reason(FULL_SWEEP_REASON_FORCED_FULL_SWEEP);
@@ -4029,7 +4049,9 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
         uint64_t min_target_allocs = heap_size / 20; // minimum 5% of current heap
         if (min_target_allocs < default_collect_interval / 8) // unless the heap is small
             min_target_allocs = default_collect_interval / 8;
-        uint64_t max_target_allocs = overallocation(before_free_heap_size, heap_size, user_max);
+        // the target may rise by at most `overallocation` above the heap size before this collection
+        uint64_t max_target_allocs = freed_diff +
+            overallocation(before_free_heap_size, before_free_heap_size, user_max);
         if (max_target_allocs < min_target_allocs)
             max_target_allocs = min_target_allocs;
         // respect max_total_memory first
@@ -4221,6 +4243,8 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
             heap_size, target_heap);
     }
 
+    if (conservative_requested && sweep_full)
+        jl_atomic_store(&support_conservative_marking, GC_CONSERVATIVE_REQUESTED | GC_CONSERVATIVE_READY);
     prev_sweep_full = sweep_full;
     prev_sweep_full_auto = sweep_full_auto;
     prev_collection_forced = collection == JL_GC_FULL;
@@ -4279,7 +4303,8 @@ JL_DLLEXPORT int jl_gc_is_globally_enabled(void)
 
 JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection)
 {
-    JL_PROBE_GC_BEGIN(collection);
+    int kind = collection & ~JL_GC_FORCE_FULL_SWEEP; // what probes and callbacks get
+    JL_PROBE_GC_BEGIN(kind);
 
     jl_task_t *ct = jl_current_task;
     jl_ptls_t ptls = ct->ptls;
@@ -4287,6 +4312,10 @@ JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection)
         size_t localbytes = jl_atomic_exchange_relaxed(&ptls->gc_tls_common.gc_num.allocd, -(int64_t)gc_num.interval) + gc_num.interval;
         static_assert(sizeof(_Atomic(uint64_t)) == sizeof(gc_num.deferred_alloc), "");
         jl_atomic_fetch_add_relaxed((_Atomic(uint64_t)*)&gc_num.deferred_alloc, localbytes);
+        // A collection that started before the GC was disabled can still be waiting for this thread.
+        // `maybe_collect` relies on this function for a safepoint.
+        if (jl_atomic_load_relaxed(&ptls->gc_state) == JL_GC_STATE_UNSAFE)
+            jl_gc_safepoint_(ptls);
         return;
     }
     if (GC_DEBUG_ENV_ENABLED)
@@ -4339,7 +4368,7 @@ JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection)
     gc_num.total_time_to_safepoint += duration;
 
     gc_invoke_callbacks(jl_gc_cb_pre_gc_t,
-        gc_cblist_pre_gc, (collection));
+        gc_cblist_pre_gc, (kind));
 
     if (!jl_atomic_load_acquire(&jl_gc_disable_counter)) {
         JL_LOCK_NOGC(&finalizers_lock); // all the other threads are stopped, so this does not make sense, right? otherwise, failing that, this seems like plausibly a deadlock
@@ -4371,7 +4400,7 @@ JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection)
     JL_PROBE_GC_FINALIZER();
 
     gc_invoke_callbacks(jl_gc_cb_post_gc_t,
-        gc_cblist_post_gc, (collection));
+        gc_cblist_post_gc, (kind));
     if (under_pressure)
         gc_invoke_callbacks(jl_gc_cb_notify_gc_pressure_t,
             gc_cblist_notify_gc_pressure, ());
@@ -4907,26 +4936,26 @@ jl_value_t *jl_gc_permobj(jl_ptls_t _ptls, size_t sz, void *ty, unsigned align) 
 
 JL_DLLEXPORT int jl_gc_enable_conservative_gc_support(void)
 {
-    if (jl_is_initialized()) {
-        int result = jl_atomic_fetch_or(&support_conservative_marking, 1);
-        if (!result) {
-            // Do a full collection to ensure that age bits are updated
-            // properly. We don't have to worry about race conditions
-            // for this part, as allocation itself is unproblematic and
-            // a collection will wait for safepoints.
-            jl_gc_collect(JL_GC_FULL);
-        }
-        return result;
-    } else {
-        int result = jl_atomic_load(&support_conservative_marking);
-        jl_atomic_store(&support_conservative_marking, 1);
-        return result;
-    }
+    const int ready = GC_CONSERVATIVE_REQUESTED | GC_CONSERVATIVE_READY;
+    if (!jl_is_initialized()) // there are no dead objects yet
+        return jl_atomic_exchange(&support_conservative_marking, ready) == ready;
+    if (jl_gc_conservative_gc_support_enabled())
+        return 1;
+    do {
+        jl_atomic_fetch_or(&support_conservative_marking, GC_CONSERVATIVE_REQUESTED);
+        // If another thread is collecting, this only waits for that. So try again then.
+        jl_gc_collect((jl_gc_collection_t)(JL_GC_FULL | JL_GC_FORCE_FULL_SWEEP));
+        if (jl_gc_conservative_gc_support_enabled())
+            return 0;
+    } while (jl_gc_is_globally_enabled());
+    int state = GC_CONSERVATIVE_REQUESTED;
+    jl_atomic_cmpswap(&support_conservative_marking, &state, 0);
+    return state == ready ? 0 : -1;
 }
 
 JL_DLLEXPORT int jl_gc_conservative_gc_support_enabled(void) JL_NOTSAFEPOINT
 {
-    return jl_atomic_load(&support_conservative_marking);
+    return (jl_atomic_load(&support_conservative_marking) & GC_CONSERVATIVE_READY) != 0;
 }
 
 JL_DLLEXPORT jl_value_t *jl_gc_internal_obj_base_ptr(void *p)

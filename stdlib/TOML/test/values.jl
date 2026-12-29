@@ -204,6 +204,15 @@ end
     @test failval("\"x\\\ny\"", Internals.ErrInvalidEscapeCharacter)
     @test failval("\"x\\\r\ny\"", Internals.ErrInvalidEscapeCharacter)
     @test testval("\"\"\"x\\\ny\"\"\"", "xy")
+    # whitespace may follow the backslash
+    @test testval("\"\"\"x \\ \t\n  y\"\"\"", "x y")
+    @test testval("\"\"\"x \\ \r\n\n  y\"\"\"", "x y")
+    @test failval("\"\"\"x \\ y\"\"\"", Internals.ErrInvalidEscapeCharacter)
+    @test failval("\"x \\ \ny\"", Internals.ErrInvalidEscapeCharacter)
+    # a line does not end with only a carriage return
+    @test failval("\"\"\"x\\\ry\"\"\"", Internals.ErrInvalidEscapeCharacter)
+    @test failval("\"\"\"x \\ \ry\"\"\"", Internals.ErrInvalidEscapeCharacter)
+    @test failval("\"\"\"x \\ \n\ry\"\"\"", Internals.ErrInvalidEscapeCharacter)
 
     # Up to two quotes right before the closing delimiter of a multiline
     # string are part of its content (#64174)

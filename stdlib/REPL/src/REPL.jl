@@ -587,7 +587,7 @@ end
 Base.displaysize(io::LimitIO) = _displaysize(io.io)
 
 function Base.write(io::LimitIO, v::UInt8)
-    io.n > io.maxbytes && throw(LimitIOException(io.maxbytes))
+    io.n >= io.maxbytes && throw(LimitIOException(io.maxbytes))
     n_bytes = write(io.io, v)
     io.n += n_bytes
     return n_bytes
@@ -603,7 +603,7 @@ function Base.unsafe_write(limiter::LimitIO, p::Ptr{UInt8}, nb::UInt)
     # Not enough bytes left; we will print up to the limit, then throw
     if remaining < nb
         if remaining > 0
-            Base.unsafe_write(limiter.io, p, remaining)
+            limiter.n += Base.unsafe_write(limiter.io, p, remaining)
         end
         throw(LimitIOException(limiter.maxbytes))
     end

@@ -1179,6 +1179,11 @@ end
     @test issorted(range(1, stop=1, length=0))
     @test issorted(range(1, stop=1, length=1))
 end
+@testset "sorting a range whose length overflows" begin
+    r = typemax(Int):-1:typemin(Int)
+    @test !issorted(r)
+    @test sort(r) == typemin(Int):1:typemax(Int)
+end
 # near-equal ranges
 @test 0.0:0.1:1.0 != 0.0f0:0.1f0:1.0f0
 

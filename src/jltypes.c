@@ -325,7 +325,8 @@ static int free_typevar_visit(jl_value_t *v, int pos, jl_typeenv_t *binders, voi
 
 JL_TYPE_WALKER(free_typevars_walk, free_typevar_visit)
 
-JL_DLLEXPORT int jl_has_free_typevars(jl_value_t *v) JL_NOTSAFEPOINT
+extern JL_DLLEXPORT int jl_has_free_typevars(jl_value_t *v) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_has_free_typevars_slow(jl_value_t *v) JL_NOTSAFEPOINT
 {
     return free_typevars_walk(v, 0, NULL, NULL);
 }
@@ -437,7 +438,8 @@ int jl_has_bound_typevars(jl_value_t *v, jl_typeenv_t *env) JL_NOTSAFEPOINT
     return bound_typevars_walk(v, 0, NULL, env);
 }
 
-JL_DLLEXPORT int jl_has_typevar(jl_value_t *t, jl_tvar_t *v) JL_NOTSAFEPOINT
+extern JL_DLLEXPORT int jl_has_typevar(jl_value_t *t, jl_tvar_t *v) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_has_typevar_slow(jl_value_t *t, jl_tvar_t *v) JL_NOTSAFEPOINT
 {
     jl_typeenv_t env = { v, NULL, NULL };
     return jl_has_bound_typevars(t, &env);
@@ -2438,12 +2440,7 @@ jl_value_t *jl_substitute_var(jl_value_t *t, jl_tvar_t *var, jl_value_t *val)
     return inst_type_w_(t, &env, NULL, 1, 0);
 }
 
-jl_value_t *jl_unwrap_unionall(jl_value_t *v)
-{
-    while (jl_is_unionall(v))
-        v = ((jl_unionall_t*)v)->body;
-    return v;
-}
+extern JL_DLLEXPORT jl_value_t *jl_unwrap_unionall(jl_value_t *v) JL_NOTSAFEPOINT;
 
 // wrap `t` in the same unionalls that surround `u`
 // where `t` is derived from `u`, so the error checks in jl_type_unionall are unnecessary
@@ -4653,7 +4650,10 @@ void jl_init_types(void) JL_GC_DISABLED
 
     jl_bool_type = NULL;
     jl_bool_type = jl_new_primitivetype((jl_value_t*)jl_symbol("Bool"), core,
-                                        jl_any_type, jl_emptysvec, 8);
+                                        jl_any_type, jl_emptysvec, 1);
+    // Unlike in other types, the unused bits have to be zero, so they are not padding
+    static const jl_datatype_layout_t bool_layout = {1, 0, 0, -1, 1, { .isbitsegal=1, .unused_bits=7 }};
+    jl_bool_type->layout = &bool_layout;
     XX(bool);
     jl_false = jl_permbox8(jl_bool_type, jl_bool_tag, 0);
     jl_true  = jl_permbox8(jl_bool_type, jl_bool_tag, 1);

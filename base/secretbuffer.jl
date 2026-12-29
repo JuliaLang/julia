@@ -34,7 +34,8 @@ mutable struct SecretBuffer <: IO
     ptr::Int
 
     function SecretBuffer(; sizehint=128)
-        s = new(Memory{UInt8}(undef, sizehint), 0, 1)
+        # Zero the data, since copies and serialization include the unused part
+        s = new(fill!(Memory{UInt8}(undef, sizehint), 0x00), 0, 1)
         finalizer(final_shred!, s)
         return s
     end
@@ -133,7 +134,7 @@ end
 function write(io::SecretBuffer, b::UInt8)
     if io.ptr > length(io.data)
         # We need to resize! the array: do this manually to ensure no copies are left behind
-        newdata = Memory{UInt8}(undef, (io.size+16)*2)
+        newdata = fill!(Memory{UInt8}(undef, (io.size+16)*2), 0x00)
         copyto!(newdata, io.data)
         securezero!(io.data)
         io.data = newdata

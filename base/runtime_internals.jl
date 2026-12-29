@@ -1350,9 +1350,11 @@ function fieldindex(t::UnionAll, name::Symbol, err::Bool=true)
     return _fieldindex(t, name, err)
 end
 
-function fieldindex(t::Union, name::Symbol, err::Bool=true)
+function fieldindex(t::Union{Union,TypeEq,Core.TypeofBottom}, name::Symbol, err::Bool=true)
     return _fieldindex(t, name, err)
 end
+
+fieldindex(t::Core.TypeEgal, name::Symbol, err::Bool=true) = fieldindex(typeof(type_parameter(t)), name, err)
 
 function _fieldindex(@nospecialize(t), name::Symbol, err::Bool)
     idx = _fieldindex_noerror(t, name)

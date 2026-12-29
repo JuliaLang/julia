@@ -12,6 +12,7 @@
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Value.h>
+#include <llvm/IR/ValueHandle.h>
 #include <llvm/IR/PassManager.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/PassTimingInfo.h>
@@ -456,7 +457,11 @@ public:
     DenseMap<AttributeList, std::map<
         std::tuple<GlobalVariable*, FunctionType*, CallingConv::ID>,
         GlobalVariable*>> allPltMap;
-    SmallVector<std::unique_ptr<Module>, 0> llvmcall_modules;
+    struct jl_llvmcall_module_t {
+        std::unique_ptr<Module> M;
+        SmallVector<WeakTrackingVH, 0> globals;
+    };
+    SmallVector<jl_llvmcall_module_t, 0> llvmcall_modules;
 
     // inputs
     const DataLayout &DL;

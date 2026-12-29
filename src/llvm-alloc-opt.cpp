@@ -283,7 +283,8 @@ void Optimizer::optimizeAll()
                 has_ref = true;
                 // This can be relaxed a little based on hasload
                 // TODO: add support for hasaggr load/store
-                if (field.hasaggr || field.multiloc || field.size != sizeof(void*)) {
+                if (field.hasaggr || field.multiloc || field.size != sizeof(void*) ||
+                    use_info.hasPartialMemset(memop.first, field.size)) {
                     has_refaggr = true;
                     break;
                 }
@@ -1328,7 +1329,10 @@ void Optimizer::splitOnStack(CallInst *orig_inst)
                         uint32_t size = size_arg->getLimitedValue();
                         for (unsigned idx = find_slot(offset); idx < nslots; idx++) {
                             auto &slot = slots[idx];
-                            if (slot.offset + slot.size <= offset || slot.offset >= offset + size)
+                            // `find_slot` returns the slot before `offset` if none contains it
+                            if (slot.offset + slot.size <= offset)
+                                continue;
+                            if (slot.offset >= offset + size)
                                 break;
                             if (slot.isref) {
                                 assert(slot.offset >= offset &&

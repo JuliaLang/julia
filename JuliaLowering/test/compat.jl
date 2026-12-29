@@ -448,7 +448,9 @@ test_programs = [
     "..(..,..)",
     "@.",
     "@..",
-    "@..."
+    "@...",
+    "@:= x",
+    "@A.:b x"
 ]
 test_toplevel_programs = [
     "\"docstr\"\nthing_to_be_documented",

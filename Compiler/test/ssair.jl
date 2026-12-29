@@ -1304,3 +1304,15 @@ function deleted_phi_before_phi()
     return b + t
 end
 @test deleted_phi_before_phi() == 12
+
+# A φ-node that loses all its edges, but is still an operand of another φ-node
+@noinline lost_phi_edges_load(r) = r[]
+function lost_phi_edges(x, reset, other, r)
+    extra = lost_phi_edges_load(r)
+    reset && (extra = nothing)
+    other && (extra = 7)
+    return extra === nothing ? x : extra
+end
+Base.@constprop :none lost_phi_edges2(x, reset, other, r) = lost_phi_edges(x, reset, other, r)
+call_lost_phi_edges(x, other, r) = lost_phi_edges2(x, true, other, r)
+@test call_lost_phi_edges(5, false, Ref{Union{Int,String}}("a")) == 5

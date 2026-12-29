@@ -555,6 +555,8 @@ end # parse
              RoundToZero, RoundUp, RoundDown]
         @test round(1//0, r) === 1//0
         @test round(-1//0, r) === -1//0
+        @test round(0x01//0x00, r) === 0x01//0x00
+        @test round(Float64, 0x01//0x00, r) === Inf
     end
 
     @test @inferred(round(1//0, digits=1)) === Inf

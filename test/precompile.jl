@@ -3208,6 +3208,65 @@ precompile_test_harness("llvmcall validation") do load_path
     end
 end
 
+precompile_test_harness("llvmcall 3-tuple global relocations") do load_path
+    al = sizeof(Ptr{Cvoid})
+    write(joinpath(load_path, "LLVMCallReloc.jl"),
+        """
+        module LLVMCallReloc
+        using Base: llvmcall
+
+        struct CustomType
+            x::Int
+        end
+
+        const MY_REF = Ref(123)
+        const MY_BITS = (987654, 321)
+        const MY_SYM = :llvmcall_precompile_sym
+        const MY_BINDING = convert(Core.Binding, GlobalRef(@__MODULE__, :MY_REF))
+
+        const LOAD_IR = \"\"\"
+            @llvmcall_jl_global_0 = external global ptr
+            define ptr addrspace(10) @entry() {
+                %v = load ptr addrspace(10), ptr @llvmcall_jl_global_0, align $al
+                ret ptr addrspace(10) %v
+            }
+        \"\"\"
+
+        @noinline get_ref() = llvmcall((LOAD_IR, "entry", (MY_REF,)), Any, Tuple{})
+        @noinline get_bits() = llvmcall((LOAD_IR, "entry", (MY_BITS,)), Any, Tuple{})
+        @noinline get_smalltag() = llvmcall((LOAD_IR, "entry", (Int64,)), Any, Tuple{})
+        @noinline get_custom_type() = llvmcall((LOAD_IR, "entry", (CustomType,)), Any, Tuple{})
+        @noinline get_sym() = llvmcall((LOAD_IR, "entry", (MY_SYM,)), Any, Tuple{})
+        @noinline get_nothing() = llvmcall((LOAD_IR, "entry", (nothing,)), Any, Tuple{})
+        @noinline get_binding() = llvmcall((LOAD_IR, "entry", (MY_BINDING,)), Any, Tuple{})
+
+        @noinline function check_all()
+            return (
+                get_ref() === MY_REF,
+                get_bits() === MY_BITS,
+                get_smalltag() === Int64,
+                get_custom_type() === CustomType,
+                get_sym() === MY_SYM,
+                get_nothing() === nothing,
+                get_binding() === MY_BINDING,
+            )
+        end
+
+        check_all()
+        end
+        """)
+    testcode = """
+        insert!(LOAD_PATH, 1, $(repr(load_path)))
+        insert!(DEPOT_PATH, 1, $(repr(load_path)))
+        using LLVMCallReloc
+        LLVMCallReloc.check_all()
+    """
+    for pkgimages in ("yes", "no")
+        @test readchomp(`$(Base.julia_cmd()) --startup-file=no --pkgimages=$pkgimages -E $(testcode)`) ==
+              "(true, true, true, true, true, true, true)"
+    end
+end
+
 precompile_test_harness("inlined frames of code compiled after loading") do load_path
     write(joinpath(load_path, "InlinedFrames.jl"),
         """
@@ -5742,6 +5801,7 @@ precompile_test_harness("pkgimage type cache dedup with unset supertype") do dir
               struct S{T} <: A{Vector{T}} end
               const V{T} = S{Vector{T}}
               const P0 = S{Tuple{Int}}
+              const P1 = S{Tuple{Char}}
           end
           """)
     write(joinpath(dir, "UnsetSuperUser.jl"),
@@ -5759,6 +5819,11 @@ precompile_test_harness("pkgimage type cache dedup with unset supertype") do dir
     @test !isdefined(T, :super)
     # a raw read of the unset slot is not folded to a throw
     @test invokelatest(() -> Base.infer_return_type(() -> getfield(UnsetSuperDep.P0, :super))) !== Union{}
+    # nor is it moved out of a loop, in front of the call that fills the slot
+    last_supertype(t::DataType, n) = (s = nothing; for _ in 1:n; s = supertype(t); end; s)
+    P1 = invokelatest(() -> UnsetSuperDep.P1)
+    @test !isdefined(P1, :super)
+    @test invokelatest(last_supertype, P1, 1) === supertype(P1)
     @eval using UnsetSuperUser
     invokelatest() do
         @test UnsetSuperUser.P[2] === T

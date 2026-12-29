@@ -1954,6 +1954,44 @@ function typeegal_apply_type_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any})
     return Core.TypeEgal
 end
 
+# is the type parameter `ai` known up to `==`
+function is_known_tparam(@nospecialize(ai))
+    ai = widenslotwrapper(ai)
+    return isa(ai, Const) || (isTypeEq(ai) && !has_free_typevars(type_parameter(ai)))
+end
+
+# Given a valid argument type, can this field rule out a concrete Tuple?
+# A nonconcrete type object alone is insufficient: e.g. Tuple{T} where T<:Int
+# normalizes to Tuple{Int} when used as a parameter.
+function tuple_field_nonconcrete(@nospecialize(t))
+    isa(t, Union) && return tuple_field_nonconcrete(t.a) && tuple_field_nonconcrete(t.b)
+    isa(t, DataType) && return true # valid_typeof_tparam accepted a non-type value
+    isType(t) || return false
+    u = unwrap_unionall(type_parameter(t))
+    return isa(u, DataType) && isabstracttype(u)
+end
+
+# A `Tuple` takes any valid parameter as a field, save `Union{}`; only the last may be a `Vararg`.
+function tuple_apply_type_nothrow(argtypes::Vector{Any})
+    # `apply_type_tfunc` has already made this type if every parameter is known
+    all(i::Int -> is_known_tparam(argtypes[i]), 2:length(argtypes)) && return true
+    nonconcrete = false
+    for i = 2:length(argtypes)
+        ai = widenconditional(argtypes[i])
+        if isa(ai, Const) && isvarargtype(ai.val)
+            i == length(argtypes) && unwrapva(ai.val) !== Union{} || return false
+            # A fixed-length Vararg expands to fields and may disappear entirely.
+            nonconcrete |= !isdefined(ai.val, :N)
+            continue
+        end
+        ai = widenconst(ai)
+        valid_tparam_type(ai) && !(Union{} isa ai) || return false
+        nonconcrete |= tuple_field_nonconcrete(ai)
+    end
+    # Computing a concrete tuple's field offsets or vector alignment can throw.
+    return nonconcrete
+end
+
 function apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospecialize(rt))
     rt === Type && return false
     length(argtypes) >= 1 || return false
@@ -1970,9 +2008,11 @@ function apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospe
     (headtype === Union) && return true
     headtype === TypeEq && return typeeq_apply_type_nothrow(𝕃, argtypes)
     headtype === Core.TypeEgal && return typeegal_apply_type_nothrow(𝕃, argtypes)
+    # before looking at `rt`, which is also a `Const` if one arm of a union split throws
+    headtype === Tuple && return tuple_apply_type_nothrow(argtypes)
     isa(rt, Const) && return true
     u = headtype
-    # TODO: implement optimization for isvarargtype(u) and istuple occurrences (which are valid but are not UnionAll)
+    # TODO: implement optimization for isvarargtype(u) occurrences (which are valid but are not UnionAll)
     for i = 2:length(argtypes)
         isa(u, UnionAll) || return false
         ai = widenconditional(argtypes[i])
@@ -2710,7 +2750,7 @@ function unsafe_memoryref_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, 
     memtype = widenconst(argtypes[1])
     isconcretetype(memtype) && memtype <: MemoryRef || return false
     S = memtype.parameters[2]
-    isbitstype(S) && sizeof(S) > 0 || return false
+    isbitstype(S) && Core.sizeof(S) > 0 || return false
     widenconst(argtypes[3]) <: Int || return false
     if isget
         typ = argtypes[2]
@@ -3619,7 +3659,12 @@ function intrinsic_exct(𝕃::AbstractLattice, f::IntrinsicFunction, argtypes::V
         if !isconcrete
             return Union{ErrorException, TypeError}
         end
-        if !(isprimitivetype(ty) && isprimitivetype(xty) && primitive_bitsizeof(ty) === primitive_bitsizeof(xty))
+        if !(isprimitivetype(ty) && isprimitivetype(xty))
+            return ErrorException
+        end
+        nbits, xnbits = primitive_bitsizeof(ty), primitive_bitsizeof(xty)
+        # a `Bool` can also be cast from and to 8 bits
+        if !(nbits === xnbits || (ty === Bool && xnbits === 8) || (xty === Bool && nbits === 8))
             return ErrorException
         end
         return Union{}

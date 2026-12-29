@@ -11,8 +11,8 @@
 
 How a name classifies as an operator (see [`operator_info`](@ref)): whether
 it is an operator, a unary operator, both a unary and a binary operator, or a
-syntactic operator, and its precedence as a binary operator (a
-`PrecedenceLevel`, or `0` for none).
+syntactic operator, its precedence as a binary operator (a `PrecedenceLevel`,
+or `0` for none), and whether it is another operator with a `.` prefix.
 """
 struct OperatorInfo
     isop::Bool
@@ -20,7 +20,10 @@ struct OperatorInfo
     unary_binary::Bool
     syntactic::Bool
     prec::Cint
+    dotted::Bool
 end
+OperatorInfo(isop, unary, unary_binary, syntactic, prec) =
+    OperatorInfo(isop, unary, unary_binary, syntactic, prec, false)
 const NOT_AN_OP = OperatorInfo(false, false, false, false, 0)
 
 # Operators with their own token kind whose RawToken does not carry a usable
@@ -137,9 +140,9 @@ function _operator_info(s::String)
     elseif s == "..."
         return OperatorInfo(true, false, false, true, 0)
     elseif s == ".="
-        return OperatorInfo(true, false, false, true, Cint(PREC_ASSIGNMENT))
+        return OperatorInfo(true, false, false, true, Cint(PREC_ASSIGNMENT), true)
     elseif s == ".'"
-        return OperatorInfo(true, false, false, false, 0)
+        return OperatorInfo(true, false, false, false, 0, true)
     end
     dotted = false
     if startswith(s, ".") && !startswith(s, "..")
@@ -148,11 +151,6 @@ function _operator_info(s::String)
     end
     s, suffixed = _strip_suffix(s)
     isempty(s) && return NOT_AN_OP
-    if !dotted && s == "🢲"
-        # an identifier character (see jl_id_start_char), but still present
-        # in the flisp precedence table; the dotted form is a normal operator
-        return OperatorInfo(false, false, false, false, Cint(PREC_ARROW))
-    end
     if _compound_assign(s)
         # `\$` cannot be dotted, including in its compound-assignment form
         (dotted && startswith(s, "\$")) && return NOT_AN_OP
@@ -180,7 +178,7 @@ function _operator_info(s::String)
         end
         info = OperatorInfo(true, false, false, false, info.prec)
     end
-    return info
+    return OperatorInfo(info.isop, info.unary, info.unary_binary, info.syntactic, info.prec, dotted)
 end
 
 #-------------------------------------------------------------------------------

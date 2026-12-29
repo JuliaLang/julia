@@ -247,6 +247,10 @@ let vals_expr = :(Any[Vector, (Array{T,1} where T), 1, 2, Union{Int, String}, Un
         @test (a === b) == (objectid(a) == objectid(b))
     end
 end
+let a = TypeVar(:T), b = TypeVar(:T)
+    @test UnionAll(a, UnionAll(b, Pair{a,b})) !== UnionAll(b, UnionAll(a, Pair{a,b}))
+    @test UnionAll(a, Pair{a,b}) !== UnionAll(b, Pair{b,b})
+end
 
 # issue #26038
 let p1 = Ptr{Int8}(1), p2 = Ptr{Int32}(1), p3 = Ptr{Int8}(2)

@@ -65,6 +65,7 @@ end
 global bootstrapping_compiler::Bool = false
 function bootstrap!()
     global bootstrapping_compiler = true
+    ccall(:jl_start_bootstrap, Cvoid, ())
     let time() = ccall(:jl_clock_now, Float64, ())
         println("Compiling the compiler. This may take several minutes ...")
 

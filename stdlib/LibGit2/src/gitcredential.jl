@@ -198,15 +198,21 @@ end
 
 function run!(helper::GitCredentialHelper, operation::AbstractString, cred::GitCredential)
     cmd = `$(helper.cmd) $operation`
-    open(cmd, "r+") do p
-        # Provide the helper with the credential information we know
-        write(p, cred)
-        write(p, "\n")
-        t = @async close(p.in)
+    try
+        open(cmd, "r+") do p
+            # Provide the helper with the credential information we know
+            write(p, cred)
+            write(p, "\n")
+            t = @async close(p.in)
 
-        # Process the response from the helper
-        Base.read!(p, cred)
-        wait(t)
+            # Process the response from the helper
+            Base.read!(p, cred)
+            wait(t)
+        end
+    catch err
+        # Like Git, ignore a helper that fails, so that the next one is tried
+        err isa Union{Base.ProcessFailedException, Base.IOError} || rethrow()
+        @debug "Git credential helper failed" helper operation exception=err
     end
 
     return cred

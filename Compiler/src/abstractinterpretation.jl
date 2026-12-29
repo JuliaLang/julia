@@ -3875,7 +3875,7 @@ function abstract_eval_isdefinedglobal(interp::AbstractInterpreter, sv::AbsIntSt
     elseif length(argtypes) > 6
         return CallMeta(Union{}, ArgumentError, EFFECTS_THROWS, NoCallInfo())
     else
-        return CallMeta(Bool, Union{ConcurrencyViolationError, TypeError, UndefVarError}, generic_isdefinedglobal_effects, NoCallInfo())
+        return CallMeta(Bool, generic_getglobal_exct, generic_isdefinedglobal_effects, NoCallInfo())
     end
 end
 
@@ -4582,8 +4582,10 @@ end
 end
 @nospecializeinfer function bool_rt_to_conditional(@nospecialize(rt), slot_id::Int, info::BestguessInfo)
     ⊑ᵢ = ⊑(typeinf_lattice(info.interp))
+    change = info.changes[slot_id]
+    change.ssadef == 0 || return rt # the slot no longer holds the argument
     old = info.slottypes[slot_id]
-    new = widenslotwrapper(info.changes[slot_id].typ) # avoid nested conditional
+    new = widenslotwrapper(change.typ) # avoid nested conditional
     if isvarargtype(old) || isvarargtype(new)
         return rt
     end

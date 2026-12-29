@@ -699,16 +699,18 @@ function prevpow(a::T, x::Real) where T <: Real
     a <= 1 && throw(DomainError(a, "`a` must be greater than 1."))
     n = floor(Integer,log(a, x))
     # round-off error of log can go either direction, so need some checks
-    p = a^n
+    # `a^n` can overflow if `n` is too large, so integers start from `a^(n-1)`
+    p = a isa Integer ? a^max(n-1, 0) : a^n
     hastypemax(typeof(p)) && x > typemax(p) &&
         throw(DomainError(x,"argument is beyond the range of type of the base"))
     if a isa Integer
         wp, overflow = mul_with_overflow(promote(a, p)...)
-        wp <= x && !overflow && return wp
-    else
-        wp = a^(n+1)
-        wp <= x && return wp
+        (overflow || wp > x) && return p
+        wwp, overflow = mul_with_overflow(promote(a, wp)...)
+        return overflow || wwp > x ? wp : wwp
     end
+    wp = a^(n+1)
+    wp <= x && return wp
     p <= x && return p
     return a^(n-1)
 end
@@ -1166,6 +1168,7 @@ function bitstring(x::T) where {T}
     end
     return str
 end
+bitstring(x::Bool) = bitstring(UInt8(x)) # the byte that it is stored in
 
 """
     digits([T<:Integer], n::Integer; base::T = 10, pad::Integer = 1)

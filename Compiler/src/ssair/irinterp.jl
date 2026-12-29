@@ -219,6 +219,9 @@ function reprocess_instruction!(interp::AbstractInterpreter, inst::Instruction, 
             return false
         elseif head === :leave
             return false
+        elseif head === :invoke_modify
+            # Currently not modeled
+            return false
         elseif head === :(=)
             # a store (which should be to a global at this point) is not refinable
             return false

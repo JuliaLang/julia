@@ -47,9 +47,10 @@ end
 
 function push!(bsbmp::BitSetBoundedMinPrioritySet, idx::Int)
     if idx <= bsbmp.min
-        if bsbmp.min_exact && bsbmp.min < bsbmp.max && idx != bsbmp.min
+        if bsbmp.min_exact && bsbmp.min <= bsbmp.max && idx != bsbmp.min
             push!(bsbmp.elems, bsbmp.min)
         end
+        bsbmp.min_exact || delete!(bsbmp.elems, idx)
         bsbmp.min = idx
         bsbmp.min_exact = true
         return nothing
@@ -65,7 +66,13 @@ function in(idx::Int, bsbmp::BitSetBoundedMinPrioritySet)
     return idx in bsbmp.elems
 end
 
-iterate(bsbmp::BitSetBoundedMinPrioritySet, s...) = iterate(bsbmp.elems, s...)
+function iterate(bsbmp::BitSetBoundedMinPrioritySet, idx::Int=bsbmp.min)
+    if !(bsbmp.min_exact && idx == bsbmp.min)
+        idx = _bits_findnext(bsbmp.elems.bits, idx)::Int
+    end
+    0 <= idx <= bsbmp.max || return nothing
+    return idx, idx + 1
+end
 
 function append!(bsbmp::BitSetBoundedMinPrioritySet, itr)
     for val in itr
@@ -407,9 +414,9 @@ mutable struct InferenceState{I<:AbstractInterpreter}
         unreachable = BitSet()
         pclimitations = IdSet{InferenceState}()
         limitations = IdSet{InferenceState}()
-        cycle_backedges = Tuple{InferenceState{I},Int}[]
+        cycle_backedges = Vector{Tuple{InferenceState{I},Int}}(undef, 0)
         limited_results = nothing
-        callstack = Union{InferenceState{I},IRInterpretationState{I}}[]
+        callstack = Vector{Union{InferenceState{I},IRInterpretationState{I}}}(undef, 0)
         tasks = WorkThunk[]
 
         valid_worlds = WorldRange(1, get_world_counter())
@@ -506,7 +513,7 @@ mutable struct IRInterpretationState{I<:AbstractInterpreter}
         end
         tasks = WorkThunk[]
         edges = Any[]
-        callstack = Union{InferenceState{I},IRInterpretationState{I}}[]
+        callstack = Vector{Union{InferenceState{I},IRInterpretationState{I}}}(undef, 0)
         return new{I}(spec_info, ir, mi, valid_worlds,
                 curridx, 0.0, 0, argtypes_refined, ir.sptypes, tpdum,
                 ssa_refined, lazyreachability, tasks, edges, callstack, 0, 0, interp)

@@ -8688,7 +8688,7 @@ let VS = Tuple{Vararg{Symbol}}, VI = Tuple{Vararg{Int}}
         ((m, s) -> isdefinedglobal(m, s, true, :not_an_order), (Module, Symbol), Bool, Union{CVE, UndefVarError}),
         ((m, s) -> isdefinedglobal(m, s, true, :unordered, 1), (Module, Symbol), Union{}, ArgumentError),
         ((m, xs) -> isdefinedglobal(m, :x, true, :unordered, 1, xs...), (Module, VI), Union{}, ArgumentError),
-        ((m, xs) -> isdefinedglobal(m, xs...), (Module, VS), Bool, Union{CVE, TypeError, UndefVarError}),
+        ((m, xs) -> isdefinedglobal(m, xs...), (Module, VS), Bool, Union{ArgumentError, CVE, TypeError, UndefVarError}),
     ]
         @test Base.infer_return_type(f, argtypes) === rt
         @test Base.infer_exception_type(f, argtypes) === exct
@@ -9605,5 +9605,62 @@ function reassigned_load_assigned_copy(x)
 end
 @test Base.infer_return_type(reassigned_load_assigned_copy, (Any,)) == Int
 @test reassigned_load_assigned_copy(1.5) === 0
+
+# a callee that assigns its argument slot says nothing about the argument of the caller
+const reassigned_argument_ref = Ref(true)
+function gen_reassigned_argument(world::UInt, source, _, x)
+    ci = make_codeinfo(Any[
+        Expr(:(=), SlotNumber(2), 1),
+        Expr(:call, getindex, GlobalRef(@__MODULE__, :reassigned_argument_ref)),
+        ReturnNode(SSAValue(2)),
+    ]; slottypes=Any[Any, Any])
+    ci.slotnames = Symbol[:var"#self#", :x]
+    ci.nargs = 2
+    ci.isva = false
+    ci
+end
+@eval function reassigned_argument(x)
+    $(Expr(:meta, :generated, gen_reassigned_argument))
+    $(Expr(:meta, :generated_only))
+end
+reassigned_argument_caller(x) = reassigned_argument(x) ? x + 10 : 0
+@test reassigned_argument_caller(3) === 13
+
+# In a recursive cycle, the type of a call can become `Union{}` only after inference went on to the
+# code after it. This code has to be marked as unreachable then, in the same block and in later ones.
+@newinterp UnreachableInterp
+function Compiler.optimize(interp::UnreachableInterp, opt::Compiler.OptimizationState, caller::Compiler.InferenceResult)
+    (; cfg, src, unreachable) = opt
+    reached, worklist = BitSet(), Int[1]
+    while !isempty(worklist)
+        i = pop!(worklist)
+        (i in reached || i in unreachable) && continue
+        push!(reached, i)
+        src.ssavaluetypes[i] === Union{} && !isa(src.code[i], Core.PhiNode) && continue
+        (; stmts, succs) = cfg.blocks[Compiler.block_for_inst(cfg, i)]
+        i < last(stmts) ? push!(worklist, i + 1) : append!(worklist, first(cfg.blocks[bb].stmts) for bb in succs)
+    end
+    @test length(reached) + length(unreachable) == length(src.code)
+    # assignments that can't be reached don't count for the type of a slot
+    opt.linfo.def.name === :cycle_try3 && @test opt.slottypes[4] === Union{} # `y`
+    @invoke Compiler.optimize(interp::Compiler.AbstractInterpreter, opt::Compiler.OptimizationState, caller::Compiler.InferenceResult)
+end
+cycle_noreturn(x, y) = x == y ? (y,) : cycle_noreturn(cycle_noreturn(1, x), x)
+@test last(only(code_typed(cycle_noreturn, (Tuple{Int}, Int); interp=UnreachableInterp()))) === Union{}
+cycle_check(x) = x isa Tuple ? error() : x
+cycle_try1(x, n) = n == 0 ? cycle_check(x) : cycle_try3(x, n)
+cycle_try2(x, n) = cycle_try1(x, n)
+function cycle_try3(x, n)
+    cycle_try1(1, n - 1)
+    y = cycle_try1((x,), n - 1)
+    while true # the end of the loop leads back to its start, but nothing gets there
+        try
+            y += 1
+        catch
+            n == 5 && cycle_try2((x,), n - 1)
+        end
+    end
+end
+@test last(only(code_typed(cycle_try1, (Tuple{Int}, Int); interp=UnreachableInterp()))) === Union{}
 
 end # module inference

@@ -559,6 +559,31 @@ end
 @test f33590(true, (3,)) == (3,)
 @test f33590(false, (3,)) == (4,)
 
+# ifelse on two values of the same union with references, of which only one is boxed
+@noinline ifelse_load(r) = r[]
+function ifelse_split_box(c, r, s)
+    x = ifelse(c, ifelse_load(r), s[])
+    return x isa Tuple{Symbol,Int} && x[1] === (c ? :a : :b)
+end
+function ifelse_box_split(c, r, s)
+    x = ifelse(c, r[], ifelse_load(s))
+    return x isa Tuple{Symbol,Int} && x[1] === (c ? :a : :b)
+end
+let T = Union{Tuple{Symbol,Int},Missing,Nothing}, r = Ref{T}((:a, 1)), s = Ref{T}((:b, 2))
+    for c in (true, false)
+        @test ifelse_split_box(c, r, s)
+        @test ifelse_box_split(c, r, s)
+    end
+end
+
+# ifelse on a condition that only codegen knows, so that the type index of the result can be a constant
+function ifelse_known_cond(x, r)
+    y = Ref{Union{Int,String}}(x)[] # a union for inference, but codegen sees that it is `x`
+    z = ifelse(y isa Int, 0, r[])
+    return z isa Tuple{Symbol,Int} && z[1] === :a
+end
+@test ifelse_known_cond("", Ref{Union{Tuple{Symbol,Int},Missing,Nothing}}((:a, 1)))
+
 # ifelse on two values of the same isbits union, with a wider result type.
 # Assigning y in a closure keeps its inferred type wider than its value's.
 function ifelse_union_narrow(c, v)
@@ -586,6 +611,31 @@ let v = Union{Int8,Int16,Int32,Int64,Float64}[Int8(1), 2.5]
     @test ifelse_union_large(true, v) === 2.5
     @test ifelse_union_large(false, v) === Int8(1)
 end
+
+# ifelse on two values whose union types are equal, but not the same object, doesn't box them
+ifelse_equal_unions(c, x) = something(Core.ifelse(c, x < 0 ? nothing : 2x, x > 9 ? nothing : 3x), 0.0)
+@test !occursin("jl_gc_small_alloc", get_llvm(ifelse_equal_unions, Tuple{Bool,Float64}))
+# also if they are only equal after the conversion to the type of the result
+ifelse_converted_unions(c, s, t, x) = Core.ifelse(c, x < 0 ? nothing : x > 5 ? s : x > 4 ? 1 : 2x, x > 9 ? nothing : x > 7 ? t : x > 6 ? 2 : 3x) === 6.0
+@test !occursin("jl_gc_small_alloc", get_llvm(ifelse_converted_unions, Tuple{Bool,String,AbstractString,Float64}))
+
+# ifelse of two constants of different types that contain references
+ifelse_constants(c) = ifelse(c, (:a, 1), (2.0, :b))
+@test ifelse_constants(true) === (:a, 1)
+@test ifelse_constants(false) === (2.0, :b)
+
+# ifelse with a condition that excludes the type of one of the values from the result type
+function ifelse_excluded(x)
+    y = Ref{Any}(x)[]
+    return ifelse(y isa Float64, y, 0.5), ifelse(!(y isa Float64), 0.5, y),
+           ifelse(y isa Float64, y, nothing), ifelse(!(y isa Float64), nothing, y)
+end
+@test ifelse_excluded(1) === (0.5, 0.5, nothing, nothing)
+function ifelse_excluded_string(x) # `y` never is a `String`, but its type includes it
+    y = Core.ifelse(x > 0, Ref{Union{Nothing,String}}(nothing)[], x)
+    return Core.ifelse(y isa String, y, "default")
+end
+@test ifelse_excluded_string(1) === "default"
 
 # issue 29864
 const c29864 = VecElement{Union{Int,Nothing}}(2)
@@ -1041,6 +1091,13 @@ end
 # issue 48917, hoisting load to above the parent
 f48917(x, w) = (y = (a=1, b=x); z = (; a=(a=(1, w), b=(3, y))))
 @test f48917(1,2) == (a = (a = (1, 2), b = (3, (a = 1, b = 1))),)
+# the result of the store is the stored tuple, but it is used more often
+mutable struct AtomicTriple; @atomic t::NTuple{3,Int}; end
+function store_and_use_twice(a, x)
+    t = @atomic a.t = (x, 2, 3)
+    return (t, x), t
+end
+@test store_and_use_twice(AtomicTriple((0, 0, 0)), 1) === (((1, 2, 3), 1), (1, 2, 3))
 
 # https://github.com/JuliaLang/julia/issues/50317 getproperty allocation on struct with 1 field
 struct Wrapper50317
@@ -1286,6 +1343,16 @@ let io = IOBuffer()
     str = String(take!(io))
     @test !occursin("jtbaa_unionselbyte", str)
 end
+
+# The runtime computes the field types and the layout of a type with free type variables when
+# they are first needed, so a load of them isn't constant
+struct LazyTypeFields{T,N}; x::NTuple{N,Int}; y::Vector{T}; end
+function lazy_type_fields(T::DataType)
+    before = isdefined(T, :types), getfield(T, :layout) === C_NULL
+    fieldoffset(T, 1)
+    return before, (isdefined(T, :types), getfield(T, :layout) === C_NULL)
+end
+@test lazy_type_fields(Core.apply_type(LazyTypeFields, TypeVar(:T), 2)) === ((false, true), (true, false))
 
 # JIT-compiled code refers to the installed Base sources in its debug info,
 # while relative file names of user code are left alone
@@ -1887,6 +1954,19 @@ end
     @test switch_table_tuples(-1) == [0, 1, 0, -1, 0, 0, 0, 0, 1]
     @test switch_table_tuples(7) == [1, 0, 0, 0, 1, 0, 0, 0, 1]
 end
+
+# LLVM hoists `julia.gc_loaded` out of the loop, to where `r` may be unassigned
+function hoisted_gc_loaded(c, m, use)
+    c && (r = memoryref(m))
+    s = 0
+    for i in 1:3
+        if @inbounds use[i]
+            s += @inbounds r[]
+        end
+    end
+    return c ? s : -1
+end
+@test hoisted_gc_loaded(false, Memory{Int}(undef, 1), fill(false, 3)) == -1
 
 # MemorySanitizer: Clang checks `noundef` arguments and return values before passing them
 # along, and then doesn't pass their shadow, so our C ABI signatures must mark the same

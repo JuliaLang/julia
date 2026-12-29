@@ -10,6 +10,9 @@
 #include "julia_internal.h"
 #include "threading.h"
 #include "julia_assert.h"
+#ifndef _OS_WINDOWS_
+#include <dlfcn.h>
+#endif
 
 // define `jl_unw_get` as a macro, since (like setjmp)
 // returning from the callee function will invalidate the context
@@ -46,6 +49,24 @@ typedef bt_context_t jl_unw_here_t;
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+typedef int (*unw_ensure_tls_func_t)(void) JL_NOTSAFEPOINT;
+
+// Allocate libunwind's TLS for the calling thread, which holds its register state cache.
+// If the first unwind did that instead, the dynamic linker might take its lock and call
+// `malloc`. This isn't async-signal-safe, and it deadlocks when the thread that is being
+// unwound was suspended while it held that lock (e.g. in `dlsym`).
+void jl_unw_ensure_tls(void)
+{
+#if !defined(_OS_WINDOWS_) && !defined(JL_DISABLE_LIBUNWIND) && !defined(LLVMLIBUNWIND) && !defined(JL_USE_FRAMEHOP)
+    // Only our patched libunwind has this function. Don't use `jl_RTLD_DEFAULT_handle` here:
+    // the signal listener thread starts before that is set.
+    unw_ensure_tls_func_t ensure_tls = NULL;
+    jl_dlsym(RTLD_DEFAULT, "unw_ensure_tls", (void**)&ensure_tls, 0, 1);
+    if (ensure_tls)
+        ensure_tls();
+#endif
+}
 
 static int jl_unw_init(bt_cursor_t *cursor, bt_context_t *context, int from_signal_handler) JL_NOTSAFEPOINT;
 static int jl_unw_step(bt_cursor_t *cursor, int from_signal_handler, uintptr_t *ip, uintptr_t *sp) JL_NOTSAFEPOINT;

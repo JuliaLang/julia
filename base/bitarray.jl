@@ -715,6 +715,7 @@ function _unsafe_setindex!(B::BitArray, X::AbstractArray, I::BitArray)
     lc = length(Bc)
     last_chunk_len = _mod64(length(B)-1)+1
 
+    X = unalias(B, X)
     lx = length(X)
     c = 0
     Xi = first(eachindex(X))

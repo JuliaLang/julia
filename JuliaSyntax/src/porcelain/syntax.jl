@@ -226,23 +226,17 @@ function _green_to_est(parent::Syntax, parent_i::Int,
         # "M.@x" => (. M (macro_name x)) => (. M @x)
         # "@M.x" => (macro_name (. M x)) => (. M @x)
         #           (macro_name else) => else
-        if head(cs[1]) === :identifier
-            return symleaf(lower_identifier_name(syntax_name(cs[1]), :macro_name))
-        else
-            inner_st = cs[1]
-            inner_cs = preprocessed_green_children(inner_st)
-            if (length(inner_cs) === 2 && head(inner_st) === :. &&
-                head(inner_cs[2]) === :identifier)
-                (lhs, raw_m) = _green_to_est(cs[1], 1, inner_cs[1]), inner_cs[2]
-                mname_s = lower_identifier_name(syntax_name(raw_m), :macro_name)
-                mname = @mknode(raw_m; children=nothing, value=mname_s)
-                mname_inert = @mknode(;source=raw_m, context, head=:inert,
-                                      children=SyntaxList(mname))
-                return @mknode(inner_st; children=SyntaxList(lhs, mname_inert))
-            else
-                return _green_to_est(parent, 1, inner_st)
-            end
+        inner = _green_to_est(st, 1, cs[1])
+        if head(inner) === :identifier
+            return symleaf(lower_identifier_name(syntax_name(inner), :macro_name))
+        elseif (head(inner) === :. && numchildren(inner) === 2 &&
+                head(inner[2]) === :inert && head(inner[2][1]) === :identifier)
+            mname_s = lower_identifier_name(syntax_name(inner[2][1]), :macro_name)
+            mname = @mknode(inner[2][1]; value=mname_s)
+            mname_inert = @mknode(inner[2]; children=SyntaxList(mname))
+            return @mknode(inner; children=SyntaxList(inner[1], mname_inert))
         end
+        return inner
     elseif k === :?
         ret_k = :if
     elseif k === :var"op=" && n_cs === 3
