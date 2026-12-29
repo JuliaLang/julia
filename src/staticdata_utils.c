@@ -81,6 +81,50 @@ JL_DLLEXPORT jl_array_t* jl_compute_new_used_ci(void) JL_CANSAFEPOINT
     return new_used;
 }
 
+static void collect_foreign_cis_mi(jl_method_instance_t *mi, jl_array_t *cis) JL_CANSAFEPOINT
+{
+    jl_code_instance_t *ci = jl_atomic_load_relaxed(&mi->cache);
+    for (; ci; ci = jl_atomic_load_relaxed(&ci->next)) {
+        if (ci->owner != jl_nothing && jl_atomic_load_relaxed(&ci->max_world) == ~(size_t)0)
+            jl_array_ptr_1d_push(cis, (jl_value_t*)ci);
+    }
+}
+
+static int collect_foreign_cis_method(jl_typemap_entry_t *def, void *env) JL_CANSAFEPOINT
+{
+    jl_array_t *cis = (jl_array_t*)env;
+    jl_value_t *specializations = jl_atomic_load_relaxed(&def->func.method->specializations);
+    if (!jl_is_svec(specializations)) {
+        collect_foreign_cis_mi((jl_method_instance_t*)specializations, cis);
+        return 1;
+    }
+    size_t i, l = jl_svec_len(specializations);
+    for (i = 0; i < l; i++) {
+        jl_value_t *mi = jl_svecref(specializations, i);
+        if (mi != jl_nothing)
+            collect_foreign_cis_mi((jl_method_instance_t*)mi, cis);
+    }
+    return 1;
+}
+
+static int collect_foreign_cis_mt(jl_methtable_t *mt, void *env) JL_CANSAFEPOINT
+{
+    return jl_typemap_visitor(jl_atomic_load_relaxed(&mt->defs), collect_foreign_cis_method, env);
+}
+
+// Collect the valid CodeInstances of foreign interpreters (`owner !== nothing`) from the
+// caches of all methods, including those in external method tables.
+JL_DLLEXPORT jl_array_t *jl_collect_foreign_cis(void) JL_CANSAFEPOINT
+{
+    jl_array_t *mod_array = NULL, *cis = NULL;
+    JL_GC_PUSH2(&mod_array, &cis);
+    mod_array = jl_get_loaded_modules();
+    cis = jl_alloc_vec_any(0);
+    jl_foreach_reachable_mtable(collect_foreign_cis_mt, mod_array, (void*)cis);
+    JL_GC_POP();
+    return cis;
+}
+
 JL_DLLEXPORT void jl_push_newly_inferred(jl_value_t* ci)
 {
     if (!newly_inferred)
