@@ -42,8 +42,10 @@ end
 function print(io::IO, xs...)
     lock(io)
     try
-        for x in xs
-            print(io, x)
+        # xs[i] might be a known Union, and under --trim that gets split regardless of length.
+        # In contrast, `for x in xs` will fall back to Any for unions longer than 3.
+        for i in 1:nfields(xs)
+            print(io, xs[i])
         end
     finally
         unlock(io)
@@ -139,8 +141,8 @@ function print_to_string(xs...)
     end
     # specialized for performance reasons
     s = IOBuffer(sizehint=siz)
-    for x in xs
-        print(s, x)
+    for i in 1:nfields(xs)
+        print(s, xs[i])
     end
     takestring!(s)
 end
@@ -156,8 +158,8 @@ function string_with_env(env, xs...)
     # specialized for performance reasons
     s = IOBuffer(sizehint=siz)
     env_io = IOContext(s, env)
-    for x in xs
-        print(env_io, x)
+    for i in 1:nfields(xs)
+        print(env_io, xs[i])
     end
     takestring!(s)
 end
@@ -191,6 +193,13 @@ print(io::IO, s::AbstractString) = for c in s; print(io, c); end
 write(io::IO, s::AbstractString) = (len = 0; for c in s; len += Int(write(io, c))::Int; end; len)
 show(io::IO, s::AbstractString) = print_quoted(io, s)
 
+@inline function escaped_char_width(c::AbstractChar)
+    ' ' <= c <= '~' && return c in ('"', '\\', '$') ? 2 : 1
+    c == '\0' && return textwidth(escape_nul('0'))
+    !isoverlong(c) && isprint(c) && return textwidth(c)
+    return textwidth(escape_string(string(c), ('"', '$'); fullhex=true))
+end
+
 # show elided string if more than `limit` characters
 function show(
     io    :: IO,
@@ -208,7 +217,7 @@ function show(
     limit = max(0, limit-2) # quote chars
 
     # early out for short strings
-    check_textwidth(str, limit) && return show(io, str)
+    check_textwidth(str, limit, escaped_char_width) && return show(io, str)
 
     # these don't depend on string data
     units = codeunit(str) == UInt8 ? "bytes" : "code units"
@@ -217,14 +226,14 @@ function show(
     # longest possible replacement string for omitted chars
     max_replacement = skip_text(ncodeunits(str) * 100) # *100 for 2 inner quote chars
 
-    head, tail = string_truncate_boundaries(str, limit, max_replacement, Val(:center))
+    head, tail = string_truncate_boundaries(str, limit, max_replacement, Val(:center), true, escaped_char_width)
 
     # threshold: min chars skipped to make elision worthwhile
     afterhead = nextind(str, head)
     n = tail - afterhead # skipped code units
     replacement = skip_text(n)
-    t = ncodeunits(replacement) # length of replacement (textwidth == ncodeunits here)
-    @views if 4t ≤ n || t ≤ n && t ≤ textwidth(str[afterhead:prevind(str,tail)])
+    t = ncodeunits(replacement) # length of replacement
+    @views if 4t ≤ n || !check_textwidth(str[afterhead:prevind(str,tail)], textwidth(replacement) + 2, escaped_char_width)
         show(io, str[begin:head])
         printstyled(io, replacement; color=:light_yellow, bold=true)
         show(io, str[tail:end])
@@ -234,8 +243,13 @@ function show(
 end
 
 # optimized methods to avoid iterating over chars
-write(io::IO, s::Union{String,SubString{String}}) =
-    GC.@preserve s (unsafe_write(io, pointer(s), reinterpret(UInt, sizeof(s))) % Int)::Int
+# (an explicit token is forwarded to unsafe_write, whose cancellable methods
+# accept it; the default sentinel keeps the plain call, which any IO's
+# unsafe_write method supports)
+write(io::IO, s::Union{String,SubString{String}}; cancel::CancelTokenArg=DEFAULT_CANCEL) =
+    cancel === DEFAULT_CANCEL ?
+        GC.@preserve(s, (unsafe_write(io, pointer(s), reinterpret(UInt, sizeof(s))) % Int)::Int) :
+        GC.@preserve(s, (unsafe_write(io, pointer(s), reinterpret(UInt, sizeof(s)); cancel) % Int)::Int)
 print(io::IO, s::Union{String,SubString{String}}) = (write(io, s); nothing)
 
 """
@@ -307,7 +321,9 @@ IOBuffer(s::SubString{String}) = IOBuffer(view(unsafe_wrap(Vector{UInt8}, s.stri
 Join any `iterator` into a single string, inserting the given delimiter (if any) between
 adjacent items.  If `last` is given, it will be used instead of `delim` between the last
 two items.  Each item of `iterator` is converted to a string via `print(io::IOBuffer, x)`.
-If `io` is given, the result is written to `io` rather than returned as a `String`.
+If `io` is given, the result is written to `io` rather than returned as a `String` (or as an
+[`AnnotatedString`](@ref Base.AnnotatedString) when needed to preserve annotations of the
+items, `delim` or `last`).
 
 # Examples
 ```jldoctest
@@ -347,7 +363,9 @@ end
 function _join_preserve_annotations(iterator, args...)
     et = @default_eltype(iterator)
     if isconcretetype(et) && !_isannotated(et) && !any(_isannotated, args)
-        sprint(join, iterator, args...)
+        io = IOBuffer()
+        join(io, iterator, args...)
+        takestring!(io)
     else
         io = AnnotatedIOBuffer()
         join(io, iterator, args...)
@@ -361,6 +379,19 @@ function _join_preserve_annotations(iterator, args...)
         else
             String(take!(io.io))
         end
+    end
+end
+
+# The type of each tuple element is known, so decide by those types directly; this
+# stays precise even when the tuple length is not (e.g. `Tuple{Vararg{String}}`).
+function _join_preserve_annotations(iterator::Tuple, args...)
+    if !any(_isannotated, iterator) && !any(_isannotated, args)
+        sprint(join, iterator, args...)
+    else
+        io = AnnotatedIOBuffer()
+        join(io, iterator, args...)
+        seekstart(io)
+        read(io, AnnotatedString{String})
     end
 end
 
@@ -386,10 +417,12 @@ characters are escaped either with their standard C escape codes, `"\\0"` for NU
 unambiguous), unicode code point (`"\\u"` prefix) or hex (`"\\x"` prefix).
 
 The optional `esc` argument specifies any additional characters that should also be
-escaped by a prepending backslash (`\"` is also escaped by default in the first form).
+escaped by a prepending backslash. In the first form, `esc` defaults to `('\"',)`, so
+`\"` is escaped unless `esc` is passed explicitly without it (e.g. `escape_string(str, ())`).
 
 The argument `keep` specifies a collection of characters which are to be kept as
-they are. Notice that `esc` has precedence here.
+they are. Notice that `esc` has precedence here, so adding `\"` to `keep` does not prevent
+it from being escaped by the default `esc` of the first form.
 
 The argument `ascii` can be set to `true` to escape all non-ASCII characters,
 whereas the default `ascii=false` outputs printable Unicode characters as-is.
@@ -415,6 +448,12 @@ julia> escape_string("aaa\\nbbb")
 
 julia> escape_string("aaa\\nbbb"; keep = '\\n')
 "aaa\\nbbb"
+
+julia> escape_string("\\"a\\"")
+"\\\\\\"a\\\\\\""
+
+julia> escape_string("\\"a\\"", ()) # do not escape `"`
+"\\"a\\""
 
 julia> escape_string("\\xfe\\xff") # invalid utf-8
 "\\\\xfe\\\\xff"
@@ -468,13 +507,15 @@ end
 
 # TODO: handle unescaping invalid UTF-8 sequences
 """
-    unescape_string(str::AbstractString, keep = ())::AbstractString
-    unescape_string(io, s::AbstractString, keep = ())::Nothing
+    unescape_string(str::AbstractString, keep = (); hex_as_char::Bool = false)::AbstractString
+    unescape_string(io, s::AbstractString, keep = (); hex_as_char::Bool = false)::Nothing
 
 General unescaping of traditional C and Unicode escape sequences. The first form returns
-the escaped string, the second prints the result to `io`.
-The argument `keep` specifies a collection of characters which (along with backlashes) are
+the unescaped string, the second prints the result to `io`.
+The argument `keep` specifies a collection of characters which (along with backslashes) are
 to be kept as they are.
+If `hex_as_char` is `true`, a `\\x` escape sequence is decoded as the Unicode code point
+U+0000 to U+00FF it denotes rather than as a raw byte, so the result is always valid UTF-8.
 
 The following escape sequences are recognised:
  - Escaped backslash (`\\\\`)
@@ -500,9 +541,18 @@ julia> unescape_string("\\\\101") # octal
 
 julia> unescape_string("aaa \\\\g \\\\n", ['g']) # using `keep` argument
 "aaa \\\\g \\n"
+
+julia> unescape_string("\\\\xe9") # hex byte
+"\\xe9"
+
+julia> unescape_string("\\\\xe9"; hex_as_char=true) # hex code point
+"é"
 ```
+
+!!! compat "Julia 1.15"
+    The `hex_as_char` keyword argument requires Julia 1.15 or later.
 """
-function unescape_string(io::IO, s::AbstractString, keep = ())
+function unescape_string(io::IO, s::AbstractString, keep = (); hex_as_char::Bool = false)
     a = Iterators.Stateful(s)
     for c in a
         if !isempty(a) && c == '\\'
@@ -525,7 +575,7 @@ function unescape_string(io::IO, s::AbstractString, keep = ())
                     throw(ArgumentError("invalid $(m == 2 ? "hex (\\x)" :
                                         "unicode (\\$u)") escape sequence"))
                 end
-                if m == 2 # \x escape sequence
+                if m == 2 && !hex_as_char # \x escape sequence as a raw byte
                     write(io, UInt8(n))
                 else
                     print(io, Char(n))
@@ -559,8 +609,8 @@ function unescape_string(io::IO, s::AbstractString, keep = ())
         end
     end
 end
-unescape_string(s::AbstractString, keep = ()) =
-    sprint(unescape_string, s, keep; sizehint=lastindex(s))
+unescape_string(s::AbstractString, keep = (); hex_as_char::Bool = false) =
+    sprint(io -> unescape_string(io, s, keep; hex_as_char), sizehint=lastindex(s))
 
 """
     @b_str
@@ -730,7 +780,7 @@ function unindent(str::AbstractString, indent::Int; tabwidth=8)
                 col = div(col + tabwidth, tabwidth) * tabwidth
             elseif ch == '\n'
                 # Now we need to output enough indentation
-                for i = 1:col-indent
+                for _ = 1:col-indent
                     print(buf, ' ')
                 end
                 col = 0
@@ -739,7 +789,7 @@ function unindent(str::AbstractString, indent::Int; tabwidth=8)
                 cutting = false
                 # Now we need to output enough indentation to get to
                 # correct place
-                for i = 1:col-indent
+                for _ = 1:col-indent
                     print(buf, ' ')
                 end
                 col += 1
@@ -749,7 +799,7 @@ function unindent(str::AbstractString, indent::Int; tabwidth=8)
             upd = div(col + tabwidth, tabwidth) * tabwidth
             # output the number of spaces that would have been seen
             # with original indentation
-            for i = 1:(upd-col)
+            for _ = 1:(upd-col)
                 print(buf, ' ')
             end
             col = upd
@@ -765,7 +815,7 @@ function unindent(str::AbstractString, indent::Int; tabwidth=8)
     # If we were still "cutting" when we hit the end of the string,
     # we need to output the right number of spaces for the indentation
     if cutting
-        for i = 1:col-indent
+        for _ = 1:col-indent
             print(buf, ' ')
         end
     end
@@ -792,6 +842,41 @@ function String(chars::AbstractVector{<:AbstractChar})
         end
     end
 end
+
+"""
+    String(iterable)::String
+
+Create a `String` from `iterable`. Each element is converted to `Char` via `convert(Char, c)::Char`
+and written to the resulting string.
+
+# Examples
+```jldoctest
+julia> String(Iterators.map(c -> c+1, "Hello, world"))
+"Ifmmp-!xpsme"
+
+julia> String(Iterators.take("Hello, world", 5))
+"Hello"
+
+julia> String(c for c in "Julia" if c != 'i')
+"Jula"
+```
+
+!!! compat "Julia 1.15"
+    Constructing a `String` from an arbitrary iterable requires Julia 1.15 or later.
+"""
+String(itr) = _string_from_itr(IteratorSize(itr), itr)
+
+_string_from_itr(::Union{HasLength, HasShape}, itr) = _string_from_itr(length(itr), itr)
+_string_from_itr(::SizeUnknown, itr) = _string_from_itr(0, itr)
+
+function _string_from_itr(sizehint::Integer, itr)
+    sprint(sizehint=sizehint) do io
+        for c in itr
+            write(io, convert(Char, c)::Char)
+        end
+    end
+end
+
 
 function AnnotatedString(chars::AbstractVector{C}) where {C<:AbstractChar}
     str = if C <: AnnotatedChar

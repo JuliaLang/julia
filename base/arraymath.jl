@@ -2,18 +2,20 @@
 
 ## Binary arithmetic operators ##
 
-function _broadcast_preserving_zero_d(f, A, B)
+# `f` is only passed on, not called, so these methods force specialization on it with
+# `f::F` (#65904)
+function _broadcast_preserving_zero_d(f::F, A, B) where {F}
     broadcast_preserving_zero_d(f, A, B)
 end
 
 # Using map over broadcast enables vectorization for wide matrices with few rows.
 # This is because we use linear indexing in `map` as opposed to Cartesian indexing in broadcasting.
 # https://github.com/JuliaLang/julia/issues/47873#issuecomment-1352472461
-function _broadcast_preserving_zero_d(f, A::Array{<:Any,N}, B::Array{<:Any,N}, Cs::Array{<:Any,N}...) where {N}
+function _broadcast_preserving_zero_d(f::F, A::Array{<:Any,N}, B::Array{<:Any,N}, Cs::Array{<:Any,N}...) where {F,N}
     map(f, A, B, Cs...)
 end
 
-function _broadcast_preserving_zero_d(f, A::Array, B::Array, Cs::Array...)
+function _broadcast_preserving_zero_d(f::F, A::Array, B::Array, Cs::Array...) where {F}
     # we already know that the shapes are compatible.
     # We just need to select the size corresponding to the highest ndims
     # and reshape all the arrays to that size
@@ -24,11 +26,11 @@ function _broadcast_preserving_zero_d(f, A::Array, B::Array, Cs::Array...)
     map(f, arrays_sameshape...)
 end
 
-function _broadcast_preserving_zero_d(f, A::Array, B::Number)
+function _broadcast_preserving_zero_d(f::F, A::Array, B::Number) where {F}
     map(Fix2(f, B), A)
 end
 
-function _broadcast_preserving_zero_d(f, A::Number, B::Array)
+function _broadcast_preserving_zero_d(f::F, A::Number, B::Array) where {F}
     map(Fix1(f, A), B)
 end
 
@@ -206,15 +208,7 @@ julia> rot180(a)
  2  1
 ```
 """
-function rot180(A::AbstractMatrix)
-    B = similar(A)
-    ind1, ind2 = axes(A,1), axes(A,2)
-    m, n = first(ind1)+last(ind1), first(ind2)+last(ind2)
-    for j=ind2, i=ind1
-        B[m-i,n-j] = A[i,j]
-    end
-    return B
-end
+rot180(A::AbstractMatrix) = reverse(A)
 """
     rotl90(A, k)
 

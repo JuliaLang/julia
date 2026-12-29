@@ -26,6 +26,7 @@ using AddrspaceRemapFunction = std::function<unsigned(unsigned)>;
 // Helpers
 //
 
+namespace {
 class AddrspaceRemoveTypeRemapper : public ValueMapTypeRemapper {
     AddrspaceRemapFunction ASRemapper;
 
@@ -106,8 +107,10 @@ public:
 private:
     DenseMap<Type *, Type *> MappedTypes;
 };
+}  // anonymous namespace
 
 
+namespace {
 class AddrspaceRemoveValueMaterializer : public ValueMaterializer {
     ValueToValueMapTy &VM;
     RemapFlags Flags;
@@ -177,8 +180,9 @@ private:
         return MapValue(V, VM, Flags, TypeMapper, this);
     }
 };
+}  // anonymous namespace
 
-bool RemoveNoopAddrSpaceCasts(Function *F)
+static bool RemoveNoopAddrSpaceCasts(Function *F)
 {
     bool Changed = false;
 
@@ -220,12 +224,12 @@ static void copyComdat(GlobalObject *Dst, const GlobalObject *Src)
 // Actual pass
 //
 
-unsigned removeAllAddrspaces(unsigned AS)
+static unsigned removeAllAddrspaces(unsigned AS)
 {
     return AddressSpace::Generic;
 }
 
-bool removeAddrspaces(Module &M, AddrspaceRemapFunction ASRemapper)
+static bool removeAddrspaces(Module &M, AddrspaceRemapFunction ASRemapper)
 {
     ValueToValueMapTy VMap;
     AddrspaceRemoveTypeRemapper TypeRemapper(ASRemapper);
@@ -353,17 +357,32 @@ bool removeAddrspaces(Module &M, AddrspaceRemapFunction ASRemapper)
             VMap[&*I] = &*DestI++;
         }
 
-        SmallVector<ReturnInst *, 8> Returns; // Ignore returns cloned.
-        CloneFunctionInto(
-                NF,
-                F,
-                VMap,
-                CloneFunctionChangeType::GlobalChanges,
-                Returns,
-                "",
-                nullptr,
-                &TypeRemapper,
-                &Materializer);
+        if (llvm::any_of(*F, [](BasicBlock &BB) { return BB.hasAddressTaken(); })) {
+            SmallVector<ReturnInst *, 8> Returns; // Ignore returns cloned.
+            CloneFunctionInto(
+                    NF,
+                    F,
+                    VMap,
+                    CloneFunctionChangeType::GlobalChanges,
+                    Returns,
+                    "",
+                    nullptr,
+                    &TypeRemapper,
+                    &Materializer);
+        } else {
+            // Moved locals are absent from VMap and keep their identity.
+            const RemapFlags Flags = RF_ReuseAndMutateDistinctMDs | RF_IgnoreMissingLocals;
+            // A DILocation only refers to scopes, which are distinct and mutated in place.
+            MetadataPredicate IdentityMD = [](const Metadata *MD) { return isa<DILocation>(MD); };
+            CloneFunctionAttributesInto(NF, F, VMap, true, &TypeRemapper, &Materializer);
+            CloneFunctionMetadataInto(*NF, *F, VMap, Flags, &TypeRemapper, &Materializer);
+            NF->splice(NF->begin(), F);
+            ValueMapper Mapper(VMap, Flags, &TypeRemapper, &Materializer, &IdentityMD);
+            for (Instruction &I : instructions(NF)) {
+                Mapper.remapInstruction(I);
+                Mapper.remapDbgRecordRange(&M, I.getDbgRecordRange());
+            }
+        }
 
         // Update function attributes that contain types
         AttributeList Attrs = F->getAttributes();
@@ -443,7 +462,7 @@ PreservedAnalyses RemoveAddrspacesPass::run(Module &M, ModuleAnalysisManager &AM
 // Julia-specific pass
 //
 
-unsigned removeJuliaAddrspaces(unsigned AS)
+static unsigned removeJuliaAddrspaces(unsigned AS)
 {
     if (AddressSpace::FirstSpecial <= AS && AS <= AddressSpace::LastSpecial)
         return AddressSpace::Generic;

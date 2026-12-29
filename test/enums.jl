@@ -14,6 +14,7 @@ using Main.MacroCalls
 @test_throws ArgumentError("no arguments given for Enum Foo") @macrocall(@enum Foo)
 @test_throws ArgumentError("invalid base type for Enum Foo2, Foo2::Float64=::Float64; base type must be an integer primitive type") @macrocall(@enum Foo2::Float64 apple=1.)
 
+const fruit_enum_line = @__LINE__() + 1
 @enum Fruit apple orange kiwi
 @test typeof(Fruit) == DataType
 @test isbitstype(Fruit)
@@ -37,6 +38,10 @@ using Main.MacroCalls
 @test Fruit(2) == kiwi
 @test_throws ArgumentError Fruit(3)
 @test_throws ArgumentError Fruit(-1)
+let m = only(methods(Fruit))
+    @test m.file == Symbol(@__FILE__)
+    @test m.line == fruit_enum_line
+end
 @test UInt8(apple) === 0x00
 @test UInt16(orange) === 0x0001
 @test UInt128(kiwi) === 0x00000000000000000000000000000002
@@ -72,6 +77,9 @@ end
 @enum Negative _neg1=-1 _neg2=-2
 @test Int(_neg1) === -1
 @test Int(_neg2) === -2
+# Enum extrema follow numeric value regardless of declaration order (#64217).
+@test typemin(Negative) === _neg2
+@test typemax(Negative) === _neg1
 @test_throws InexactError UInt8(_neg1)
 @enum Negative2 _neg5=-5 _neg4 _neg3
 @test Int(_neg5) === -5
@@ -100,6 +108,13 @@ end
 
 @enum Test4::UInt16 _one_Test4=0x01 _two_Test4=0x0002 _three_Test4=0x03
 @test Core.sizeof(Test4) == 2
+
+# an enum of `Bool`s has the size and the bits of a byte, also in vectors
+@enum TestBool::Bool no_TestBool=false yes_TestBool=true
+@test sizeof(NTuple{3,VecElement{TestBool}}) == sizeof(NTuple{3,VecElement{Bool}}) == 4
+@test reinterpret(UInt8, yes_TestBool) === 0x01
+@test TestBool(true) === yes_TestBool
+@test Bool(yes_TestBool) === true
 
 @enum Test5::UInt32 _one_Test5=0x01 _two_Test5=0x00000002 _three_Test5=0x00000003
 @test Core.sizeof(Test5) == 4
@@ -158,6 +173,8 @@ let b = IOBuffer()
 end
 
 @enum UI8::UInt8 ten=0x0A thr=0x03 sevn=0x07 fiftn=0xF0
+@test typemin(UI8) === thr
+@test typemax(UI8) === fiftn
 @test repr("text/plain", UI8)   == "Enum $(string(UI8)):\nten = 0x0a\nthr = 0x03\nsevn = 0x07\nfiftn = 0xf0"
 @test repr("text/plain", ten)   == "$(string(ten))::UI8 = 0x0a"
 @test repr("text/plain", thr)   == "$(string(thr))::UI8 = 0x03"
@@ -190,7 +207,7 @@ struct HashEnum4 <: Enum{Int} end
 
 @test (Vector{Fruit}(undef, 3) .= apple) == [apple, apple, apple]
 
-# long, discongruous
+# long, discontiguous
 @enum Alphabet begin
     alphabet_a
     alphabet_b
@@ -229,4 +246,29 @@ let b = IOBuffer()
     str = String(take!(b))
     p = string(@__MODULE__)
     @test str == "Union{$p.Alphabet, $p.BritishFood}" || str == "Union{$p.BritishFood, $p.Alphabet}"
+end
+
+module TestDocumentedEnums
+using REPL, Test  # REPL is needed for retrieving docstrings
+"""
+Ancestral species of citrus
+"""
+@enum Citrus begin
+    "C. reticulata"
+    mandarin
+    "C. maxima"
+    pomelo = 8
+    "C. medica"
+    citron
+    "C. japonica"
+    kumquat
+end
+
+_gimmedoc(x::Enum) = _gimmedoc(Symbol(x))
+_gimmedoc(T::Type) = _gimmedoc(nameof(T))
+_gimmedoc(x) = strip(sprint(show, MIME"text/plain"(), Docs.doc(Docs.Binding(@__MODULE__, x))))
+
+@test Int.(instances(Citrus)) == (0, 8, 9, 10)
+@test _gimmedoc.(instances(Citrus)) == "C. " .* ("reticulata", "maxima", "medica", "japonica")
+@test _gimmedoc(Citrus) == "Ancestral species of citrus"
 end

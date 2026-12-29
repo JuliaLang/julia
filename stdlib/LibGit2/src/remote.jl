@@ -3,7 +3,7 @@
 """
     GitRemote(repo::GitRepo, rmt_name::AbstractString, rmt_url::AbstractString)::GitRemote
 
-Look up a remote git repository using its name and URL. Uses the default fetch refspec.
+Create a remote git repository entry using its name and URL. Uses the default fetch refspec.
 
 # Examples
 ```julia
@@ -23,7 +23,7 @@ end
 """
     GitRemote(repo::GitRepo, rmt_name::AbstractString, rmt_url::AbstractString, fetch_spec::AbstractString)::GitRemote
 
-Look up a remote git repository using the repository's name and URL,
+Create a remote git repository entry using the repository's name and URL,
 as well as specifications for how to fetch from the remote
 (e.g. which remote branch to fetch from).
 
@@ -46,7 +46,7 @@ end
 """
     GitRemoteAnon(repo::GitRepo, url::AbstractString)::GitRemote
 
-Look up a remote git repository using only its URL, not its name.
+Create a remote git repository using only its URL, not its name.
 
 # Examples
 ```julia
@@ -266,6 +266,7 @@ String["+refs/heads/*:refs/remotes/upstream/*"]
 """
 function add_fetch!(repo::GitRepo, rmt::GitRemote, fetch_spec::String)
     ensure_initialized()
+    @assert repo.ptr != C_NULL
     @check ccall((:git_remote_add_fetch, libgit2), Cint,
                  (Ptr{Cvoid}, Cstring, Cstring), repo,
                  name(rmt), fetch_spec)
@@ -295,6 +296,7 @@ String["refs/heads/master"]
 """
 function add_push!(repo::GitRepo, rmt::GitRemote, push_spec::String)
     ensure_initialized()
+    @assert repo.ptr != C_NULL
     @check ccall((:git_remote_add_push, libgit2), Cint,
                  (Ptr{Cvoid}, Cstring, Cstring), repo,
                  name(rmt), push_spec)
@@ -340,6 +342,12 @@ The keyword arguments are:
 function push(rmt::GitRemote, refspecs::Vector{<:AbstractString};
               force::Bool = false, options::PushOptions = PushOptions())
     ensure_initialized()
+    if force
+        # a refspec with a leading `+` updates the remote reference even if the update is
+        # not a fast-forward; without `refspecs`, the configured push refspecs are used
+        refspecs = [startswith(refspec, '+') ? refspec : "+" * refspec
+                    for refspec in (isempty(refspecs) ? push_refspecs(rmt) : refspecs)]
+    end
     @check ccall((:git_remote_push, libgit2), Cint,
                  (Ptr{Cvoid}, Ptr{StrArrayStruct}, Ptr{PushOptions}),
                  rmt, isempty(refspecs) ? C_NULL : refspecs, Ref(options))

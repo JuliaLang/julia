@@ -74,8 +74,7 @@ end
 """
 Like `Base.parse(Union{Float64,Float32}, str)`, but permits float underflow
 
-Parse a Float64. str[firstind:lastind] must be a valid floating point literal
-string. If the value is outside Float64 range.
+Parse a floating point value of type T. str[firstind:lastind] must be a valid floating point literal string. Returns a tuple (value, status) where status is :ok, :overflow, or :underflow.
 """
 function parse_float_literal(::Type{T}, str::Union{String,SubString,Vector{UInt8}},
         firstind::Integer, endind::Integer) where {T} # force specialize with where {T}
@@ -333,8 +332,7 @@ end
 # stdlib under the name `Unicode.julia_chartransform`. See
 # https://github.com/JuliaLang/julia/pull/42561
 #
-# To allow use on older Julia versions and to workaround the bug
-# https://github.com/JuliaLang/julia/issues/45716
+# To work around the bug https://github.com/JuliaLang/julia/issues/45716
 # we reproduce a specialized version of that logic here.
 
 # static wrapper around user callback function
@@ -408,9 +406,6 @@ function parse_julia_literal(txtbuf::Vector{UInt8}, head::SyntaxHead, srcrange)
         return had_error ? ErrorVal() : String(take!(io))
     elseif k == K"Bool"
         return txtbuf[first(srcrange)] == u8"t"
-    elseif k == K"VERSION"
-        nv = numeric_flags(head)
-        return VersionNumber(1, nv ÷ 10, nv % 10)
     end
 
     # TODO: Avoid allocating temporary String here

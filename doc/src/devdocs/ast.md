@@ -295,7 +295,19 @@ types exist in lowered form:
 
   * `GlobalRef`
 
-    Refers to global variable `name` in module `mod`.
+    Refers to global variable `name` in module `mod`. A `GlobalRef` appears in the IR as a
+    reference to a binding that has not (yet) been resolved to any particular binding partition.
+
+  * `Core.BindingPartition`
+
+    Refers to a specific binding partition of a `GlobalRef`. A `BindingPartition` in the IR encodes
+    an optimized access to a `GlobalRef`. A `BindingPartition` can recover its owning `Core.Binding`
+    (and thus its `name`/`mod` and current value) by walking the circular partition chain to its end.
+    This form is used only where that owner is the binding the source named; a read through an
+    import is emitted as a `Core.getglobal_partition` call instead, which carries the access as a
+    `GlobalRef` so an `UndefVarError` names what the source asked for rather than the import target.
+    A `BindingPartition` may also appear nested inside a `foreigncall`/`foreignglobal` target
+    tuple, in place of the `GlobalRef` naming the library.
 
   * `SSAValue`
 
@@ -321,13 +333,21 @@ These symbols appear in the `head` field of [`Expr`](@ref)s in lowered form.
     Function call (static dispatch). `args[1]` is the MethodInstance to call, `args[2:end]` are the
     arguments (including the function that is being called, at `args[2]`).
 
+  * `invoke_modify`
+
+    Read-modify-write call (`modifyfield!`, `modifyglobal!` or its resolved form
+    `Core.modifyglobal_partition`, `Core.memoryrefmodify!`, or the `atomic_pointermodify`
+    intrinsic) whose reduce function is statically dispatched. `args[1]`
+    is the CodeInstance for that function, `args[2:end]` are as for the `call`.
+
   * `static_parameter`
 
     Reference a static parameter by index.
 
   * `=`
 
-    Assignment. In the IR, the first argument is always a `SlotNumber` or a `GlobalRef`.
+    Assignment. In the IR, the first argument must be a `SlotNumber`, a `GlobalRef`, or a
+    `Core.BindingPartition`. For the latter two, equivalent to a call to `setglobal!` or `Core.setglobal_partition`, respectively.
 
   * `method`
 
@@ -423,14 +443,20 @@ These symbols appear in the `head` field of [`Expr`](@ref)s in lowered form.
 
   * `new`
 
-    Allocates a new struct-like object. First argument is the type. The [`new`](@ref) pseudo-function is lowered
-    to this, and the type is always inserted by the compiler. This is very much an internal-only
-    feature, and does no checking. Evaluating arbitrary `new` expressions can easily segfault.
+    Allocates a new struct-like object. First argument is the type, and the rest are the values
+    of its leading fields. The [`new`](@ref) pseudo-function is lowered to this, and the type is
+    always inserted by the compiler. This is very much an internal-only feature, and it does not
+    `convert` the values (lowering inserts those calls). It throws if the type is not a concrete
+    `DataType` or is one that only the runtime may allocate, if it is given fewer values than the
+    fields that every instance has initialized (all of them, unless the `new` calls of the inner
+    constructors leave some uninitialized) or more values than fields, or if a value is not an
+    instance of its field type. The fields without a value are left uninitialized.
 
   * `splatnew`
 
-    Similar to `new`, except field values are passed as a single tuple. Works similarly to
-    `splat(new)` if `new` were a first-class function, hence the name.
+    Similar to `new`, except field values are passed as a single tuple, which must hold a value
+    for every field. Works similarly to `splat(new)` if `new` were a first-class function, hence
+    the name.
 
   * `isdefined`
 
@@ -474,6 +500,27 @@ These symbols appear in the `head` field of [`Expr`](@ref)s in lowered form.
     Marks the end of the a loop. Contains metadata that is passed to `LowerSimdLoop` to either mark
     the inner loop of `@simd` expression, or to propagate information to LLVM loop passes.
 
+  * `gc_preserve_begin`
+
+    Part of the implementation of [`GC.@preserve`](@ref). The arguments are values to keep rooted
+    (alive) until the matching `gc_preserve_end`. Yields a token which is consumed by
+    `gc_preserve_end`. See also [Keeping values alive in the absence of uses](@ref).
+
+  * `gc_preserve_end`
+
+    Ends the region started by a `gc_preserve_begin`. `args[1]` is the token from the associated
+    `gc_preserve_begin`.
+
+  * `aliasscope`
+
+    Part of the implementation of `Base.Experimental.@aliasscope`. Has no arguments. Starts a region
+    (ended by the matching `popaliasscope`) in which the compiler may assume that `Const` arrays are
+    not modified through stores within the region. Regions may be nested.
+
+  * `popaliasscope`
+
+    Ends the region started by the innermost `aliasscope`. Has no arguments.
+
   * `copyast`
 
     Part of the implementation of quasi-quote. The argument is a surface syntax AST that is simply
@@ -486,13 +533,23 @@ These symbols appear in the `head` field of [`Expr`](@ref)s in lowered form.
 
       * `:inline` and `:noinline`: Inlining hints.
 
+  * `foreignglobal`
+
+    Takes the address of a global for `cglobal`. Its arguments are the name of the global, as
+    for `foreigncall`, and optionally a `QuoteNode` of its [ID](@ref foreign-call-id)
+    `Core.svec(owner, k)`.
+
   * `foreigncall`
 
     Statically-computed container for `ccall` information. The fields are:
 
       * `args[1]` : name
 
-        The expression that'll be parsed for the foreign function.
+        The expression that'll be parsed for the foreign function. When it names a library as
+        well as a symbol, it is an `Expr(:tuple, name, library)`. That tuple is not an operand
+        position, and it has special semantics (it accepts non-constant `GlobalRef`, as well as
+        `Core.BindingPartition` after optimizations run, and evaluates it an unspecified number of
+        times in at least one world encountered at runtime).
 
       * `args[2]::Type` : RT
 
@@ -506,9 +563,12 @@ These symbols appear in the `head` field of [`Expr`](@ref)s in lowered form.
 
         The number of required arguments for a varargs function definition.
 
-      * `args[5]::QuoteNode{<:Union{Symbol,Tuple{Symbol,UInt16}, Tuple{Symbol,UInt16,Bool}}`: calling convention
+      * `args[5]::QuoteNode` : calling convention
 
-        The calling convention for the call, optionally with effects, and `gc_safe` (safe to execute concurrently to GC.).
+        The quoted value is either the convention itself or `Core.svec(owner, k, convention)`
+        when the call has an [ID](@ref foreign-call-id). The convention is a `Symbol` or
+        a tuple `(cconv, effects, gc_safe[, cancel_guard])`. The optional `cancel_guard` flag
+        indicates that the first two arguments specify a cancellation handler and its state.
 
       * `args[6:5+length(args[3])]` : arguments
 
@@ -554,6 +614,14 @@ These symbols appear in the `head` field of [`Expr`](@ref)s in lowered form.
     !!! compat "Julia 1.7"
         Opaque closures were added in Julia 1.7
 
+
+### [Foreign call IDs](@id foreign-call-id)
+
+At method definition, each `foreigncall` and `foreignglobal` without an ID receives an
+`(owner, k)` pair, including calls through pointers. The owner is the defining `Method`
+or, for code returned by a generator, the `MethodInstance`. The index `k::Int` counts
+the expressions given an ID, from one in statement order. Copies of such an expression
+keep its ID across inlining and specialization, even when its target varies at runtime.
 
 ### [Method](@id ast-lowered-method)
 
@@ -619,7 +687,7 @@ for important details on how to modify these fields safely.
 
   * `backedges`
 
-    We store the reverse-list of cache dependencies for efficient tracking of incremental reanalysis/recompilation work that may be needed after a new method definitions.
+    We store the reverse-list of cache dependencies for efficient tracking of incremental reanalysis/recompilation work that may be needed after new method definitions.
     This works by keeping a list of the other `MethodInstance` that have been inferred or optimized to contain a possible call to this `MethodInstance`.
     Those optimization results might be stored somewhere in the `cache`, or it might have been the result of something we didn't want to cache, such as constant propagation.
     Thus we merge all of those backedges to various cache entries here (there's almost always only the one applicable cache entry with a sentinel value for max_world anyways).
@@ -627,6 +695,10 @@ for important details on how to modify these fields safely.
   * `cache`
 
     Cache of `CodeInstance` objects that share this template instantiation.
+
+  * `precompile`
+
+    If set, this `MethodInstance` will be compiled and added to the output system image.
 
 ### CodeInstance
 
@@ -649,7 +721,7 @@ for important details on how to modify these fields safely.
     May contain a cache of the inferred source for this function,
     or it could be set to `nothing` to just indicate `rettype` is inferred.
 
-  * `ftpr`
+  * `fptr`
 
     The generic jlcall entry point.
 
@@ -709,7 +781,6 @@ A (usually temporary) container for holding lowered (and possibly inferred) sour
       * 0x02 - assigned (only false if there are *no* assignment statements with this var on the left)
       * 0x08 - used (if there is any read or write of the slot)
       * 0x10 - statically assigned once
-      * 0x20 - might be used before assigned. This flag is only valid after type inference.
 
   * `ssavaluetypes`
 

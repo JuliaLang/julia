@@ -3,7 +3,7 @@
 using Test
 using Dates
 
-using TOML: TOML, parse, tryparse, ParserError, Internals, print
+using TOML: Internals, ParserError, TOML, parse, tryparse
 
 @test isempty(Test.detect_closure_boxes(TOML))
 
@@ -24,6 +24,7 @@ include("invalids.jl")
 include("error_printing.jl")
 include("print.jl")
 include("parse.jl")
+include("comments.jl")
 
 @inferred TOML.parse("foo = 3")
 

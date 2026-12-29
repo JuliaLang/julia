@@ -21,7 +21,9 @@ convert(::Type{AbstractArray{T,N}}, a::AbstractArray{<:Any,N}) where {T,N} = Abs
     size(A::AbstractArray, [dim])
 
 Return a tuple containing the dimensions of `A`. Optionally you can specify a
-dimension to just get the length of that dimension.
+dimension to just get the length of that dimension. For `dim > ndims(A)`,
+`size(A, dim)` is `1`, consistent with arrays accepting extra trailing indices
+equal to `1` (see [Omitted and extra indices](@ref)).
 
 Note that `size` may not be defined for arrays with non-standard indices, in which case [`axes`](@ref)
 may be useful. See the manual chapter on [arrays with custom indices](@ref man-custom-indices).
@@ -37,6 +39,9 @@ julia> size(A)
 
 julia> size(A, 2)
 3
+
+julia> size(A, 5)
+1
 ```
 """
 function size(t::AbstractArray, dim)
@@ -326,9 +331,11 @@ eachindex(A::AbstractVector) = (@inline(); axes1(A))
 
 
 # we unroll the join for easier inference
+_join_comma_and() = ""
+_join_comma_and(indsA) = indsA
 _join_comma_and(indsA, indsB) = LazyString(indsA, " and ", indsB)
 _join_comma_and(indsA, indsB, indsC...) = LazyString(indsA, ", ", _join_comma_and(indsB, indsC...))
-@noinline function throw_eachindex_mismatch_indices(indices_str, indsA, indsBs...)
+@noinline function throw_eachindex_mismatch_indices(indices_str, indsA, indsBs::Vararg{Any,N}) where {N}
     throw(DimensionMismatch(
             LazyString("all inputs to eachindex must have the same ", indices_str, ", got ",
                 _join_comma_and(indsA, indsBs...))))
@@ -457,8 +464,12 @@ firstindex(a, d) = (@inline; first(axes(a, d)))
 """
     first(coll)
 
-Get the first element of an iterable collection. Return the start point of an
-[`AbstractRange`](@ref) even if it is empty.
+Get the first element of an iterable collection.
+
+!!! note
+    For an [`AbstractRange`](@ref) the start point is always returned,
+    even if the range is empty. For other empty collections, an error
+    is thrown.
 
 See also [`only`](@ref), [`firstindex`](@ref), [`last`](@ref).
 
@@ -615,27 +626,6 @@ function isstored(A::AbstractArray{<:Any,N}, I::Vararg{Integer,N}) where {N}
     return true
 end
 
-# used to compute "end" for last index
-function trailingsize(A, n)
-    s = 1
-    for i=n:ndims(A)
-        s *= size(A,i)
-    end
-    return s
-end
-function trailingsize(inds::Indices, n)
-    s = 1
-    for i=n:length(inds)
-        s *= length(inds[i])
-    end
-    return s
-end
-# This version is type-stable even if inds is heterogeneous
-function trailingsize(inds::Indices)
-    @inline
-    prod(map(length, inds))
-end
-
 ## Bounds checking ##
 
 # The overall hierarchy is
@@ -721,7 +711,7 @@ See also [`checkbounds`](@ref).
 """
 function checkbounds_indices(::Type{Bool}, inds::Tuple, I::Tuple{Any, Vararg})
     @inline
-    return checkindex(Bool, get(inds, 1, OneTo(1)), I[1])::Bool &&
+    return checkindex(Bool, get(inds, 1, OneTo(1)), I[1])::Bool &
         checkbounds_indices(Bool, safe_tail(inds), tail(I))
 end
 
@@ -750,7 +740,7 @@ false
 checkindex(::Type{Bool}, inds, i) = throw(ArgumentError(LazyString("unable to check bounds for indices of type ", typeof(i))))
 checkindex(::Type{Bool}, inds::AbstractUnitRange, i::Real) = (first(inds) <= i) & (i <= last(inds))
 checkindex(::Type{Bool}, inds::IdentityUnitRange, i::Real) = checkindex(Bool, inds.indices, i)
-checkindex(::Type{Bool}, inds::OneTo{T}, i::T) where {T<:BitInteger} = unsigned(i - one(i)) < unsigned(last(inds))
+checkindex(::Type{Bool}, inds::OneTo{T}, i::T) where {T<:BitInteger} = unsigned(i -% one(i)) < unsigned(last(inds))
 checkindex(::Type{Bool}, inds::AbstractUnitRange, ::Colon) = true
 checkindex(::Type{Bool}, inds::AbstractUnitRange, ::Slice) = true
 checkindex(::Type{Bool}, inds::AbstractUnitRange, i::AbstractRange) =
@@ -953,7 +943,10 @@ end
 function copyto!(dest::AbstractArray, dstart::Integer, src)
     i = Int(dstart)
     if haslength(src) && length(dest) > 0
-        @boundscheck checkbounds(dest, i:(i + length(src) - 1))
+        n = length(src)
+        n == 0 && return dest
+        @boundscheck checkbounds(dest, i)
+        @boundscheck n <= lastindex(dest) - i + 1 || throw_boundserror(dest, i)
         for x in src
             @inbounds dest[i] = x
             i += 1
@@ -1001,13 +994,13 @@ function copyto!(dest::AbstractArray, dstart::Integer, src, sstart::Integer, n::
     n < 0 && throw(ArgumentError(LazyString("tried to copy n=",n,
         ", elements, but n should be non-negative")))
     n == 0 && return dest
-    dmax = dstart + n - 1
     inds = LinearIndices(dest)
-    if (dstart ∉ inds || dmax ∉ inds) | (sstart < 1)
-        sstart < 1 && throw(ArgumentError(LazyString("source start offset (",
-            sstart,") is < 1")))
-        throw(BoundsError(dest, dstart:dmax))
-    end
+    sstart < 1 && throw(ArgumentError(LazyString("source start offset (",
+        sstart,") is < 1")))
+    (dstart ∈ inds && n <= last(inds) - dstart + 1) || throw_boundserror(dest, dstart)
+    dstart = Int(dstart)
+    n = Int(n)
+    dmax = dstart + n - 1
     y = iterate(src)
     for j = 1:(sstart-1)
         if y === nothing
@@ -1023,7 +1016,7 @@ function copyto!(dest::AbstractArray, dstart::Integer, src, sstart::Integer, n::
             "expected at least ",sstart," got ", sstart-1)))
     end
     val, st = y
-    i = Int(dstart)
+    i = dstart
     @inbounds dest[i] = val
     for val in Iterators.take(Iterators.rest(src, st), n-1)
         i += 1
@@ -1067,17 +1060,21 @@ julia> y
 ```
 """
 function copyto!(dest::AbstractArray, src::AbstractArray)
+    @_propagate_inbounds_meta
     isempty(src) && return dest
+    @boundscheck length(src) <= length(dest) || throw_boundserror(dest, LinearIndices(src))
+    src′ = unalias(dest, src)
     if dest isa BitArray
         # avoid ambiguities with other copyto!(::AbstractArray, ::SourceArray) methods
-        return _copyto_bitarray!(dest, src)
+        return _copyto_bitarray!(dest, src′)
     end
-    src′ = unalias(dest, src)
     copyto_unaliased!(IndexStyle(dest), dest, IndexStyle(src′), src′)
 end
 
 function copyto!(deststyle::IndexStyle, dest::AbstractArray, srcstyle::IndexStyle, src::AbstractArray)
+    @_propagate_inbounds_meta
     isempty(src) && return dest
+    @boundscheck length(src) <= length(dest) || throw_boundserror(dest, LinearIndices(src))
     src′ = unalias(dest, src)
     copyto_unaliased!(deststyle, dest, srcstyle, src′)
 end
@@ -1087,8 +1084,6 @@ function copyto_unaliased!(deststyle::IndexStyle, dest::AbstractArray, srcstyle:
     destinds, srcinds = LinearIndices(dest), LinearIndices(src)
     idf, isf = first(destinds), first(srcinds)
     Δi = idf - isf
-    (checkbounds(Bool, destinds, isf+Δi) & checkbounds(Bool, destinds, last(srcinds)+Δi)) ||
-        throw(BoundsError(dest, srcinds))
     if deststyle isa IndexLinear
         if srcstyle isa IndexLinear
             # Single-index implementation
@@ -1098,8 +1093,8 @@ function copyto_unaliased!(deststyle::IndexStyle, dest::AbstractArray, srcstyle:
         else
             # Dual-index implementation
             i = idf - 1
-            @inbounds for a in src
-                dest[i+=1] = a
+            @inbounds for I in eachindex(src)
+                dest[i+=1] = src[I]
             end
         end
     else
@@ -1107,6 +1102,11 @@ function copyto_unaliased!(deststyle::IndexStyle, dest::AbstractArray, srcstyle:
         if iterdest == itersrc
             # Shared-iterator implementation
             for I in iterdest
+                @inbounds dest[I] = src[I]
+            end
+        elseif axes(dest) == axes(src)
+            # Same shape: one Cartesian iteration keeps the inner loop contiguous
+            for I in CartesianIndices(dest)
                 @inbounds dest[I] = src[I]
             end
         else
@@ -1120,27 +1120,38 @@ function copyto_unaliased!(deststyle::IndexStyle, dest::AbstractArray, srcstyle:
 end
 
 function copyto!(dest::AbstractArray, dstart::Integer, src::AbstractArray)
+    @_propagate_inbounds_meta
     copyto!(dest, dstart, src, first(LinearIndices(src)), length(src))
 end
 
 function copyto!(dest::AbstractArray, dstart::Integer, src::AbstractArray, sstart::Integer)
+    @_propagate_inbounds_meta
     srcinds = LinearIndices(src)
-    checkbounds(Bool, srcinds, sstart) || throw(BoundsError(src, sstart))
+    @boundscheck checkbounds(Bool, srcinds, sstart) || throw_boundserror(src, sstart)
     copyto!(dest, dstart, src, sstart, last(srcinds)-sstart+1)
 end
 
 function copyto!(dest::AbstractArray, dstart::Integer,
                  src::AbstractArray, sstart::Integer,
                  n::Integer)
+    @_propagate_inbounds_meta
     n == 0 && return dest
     n < 0 && throw(ArgumentError(LazyString("tried to copy n=",
         n," elements, but n should be non-negative")))
     destinds, srcinds = LinearIndices(dest), LinearIndices(src)
-    (checkbounds(Bool, destinds, dstart) && checkbounds(Bool, destinds, dstart+n-1)) || throw(BoundsError(dest, dstart:dstart+n-1))
-    (checkbounds(Bool, srcinds, sstart)  && checkbounds(Bool, srcinds, sstart+n-1))  || throw(BoundsError(src,  sstart:sstart+n-1))
+    @boundscheck (checkbounds(Bool, destinds, dstart) && n <= last(destinds) - dstart + 1) || throw_boundserror(dest, dstart)
+    @boundscheck (checkbounds(Bool, srcinds, sstart)  && n <= last(srcinds) - sstart + 1)  || throw_boundserror(src, sstart)
+    dstart = Int(dstart)
+    sstart = Int(sstart)
+    n = Int(n)
     src′ = unalias(dest, src)
-    @inbounds for i = 0:n-1
-        dest[dstart+i] = src′[sstart+i]
+    return _copyto_loops!(dest, dstart:dstart+n-1, src′, sstart:sstart+n-1)
+end
+
+function _copyto_loops!(dest::AbstractArray, Rdest::UnitRange{Int}, src::AbstractArray, Rsrc::UnitRange{Int})
+    Δi = first(Rsrc) - first(Rdest)
+    for i in Rdest
+        @inbounds dest[i] = src[i + Δi]
     end
     return dest
 end
@@ -1152,6 +1163,7 @@ end
 
 function copyto!(B::AbstractVecOrMat{R}, ir_dest::AbstractRange{Int}, jr_dest::AbstractRange{Int},
                A::AbstractVecOrMat{S}, ir_src::AbstractRange{Int}, jr_src::AbstractRange{Int}) where {R,S}
+    @_propagate_inbounds_meta
     if length(ir_dest) != length(ir_src)
         throw(ArgumentError(LazyString("source and destination must have same size (got ",
             length(ir_src)," and ",length(ir_dest),")")))
@@ -1163,11 +1175,16 @@ function copyto!(B::AbstractVecOrMat{R}, ir_dest::AbstractRange{Int}, jr_dest::A
     @boundscheck checkbounds(B, ir_dest, jr_dest)
     @boundscheck checkbounds(A, ir_src, jr_src)
     A′ = unalias(B, A)
+    return _copyto_loops!(B, ir_dest, jr_dest, A′, ir_src, jr_src)
+end
+
+function _copyto_loops!(B::AbstractVecOrMat, ir_dest::AbstractRange{Int}, jr_dest::AbstractRange{Int},
+                        A::AbstractVecOrMat, ir_src::AbstractRange{Int}, jr_src::AbstractRange{Int})
     jdest = first(jr_dest)
     for jsrc in jr_src
         idest = first(ir_dest)
         for isrc in ir_src
-            @inbounds B[idest,jdest] = A′[isrc,jsrc]
+            @inbounds B[idest,jdest] = A[isrc,jsrc]
             idest += step(ir_dest)
         end
         jdest += step(jr_dest)
@@ -1239,9 +1256,11 @@ oneunit(x::AbstractMatrix{T}) where {T} = _one(oneunit(T), x)
 iterate_starting_state(A) = iterate_starting_state(A, IndexStyle(A))
 iterate_starting_state(A, ::IndexLinear) = firstindex(A)
 iterate_starting_state(A, ::IndexStyle) = (eachindex(A),)
+# avoid fragile edges from union-splitting these helpers for abstract arrays (#61667)
+typeof(iterate_starting_state).name.max_methods = UInt8(1)
 @inline iterate(A::AbstractArray, state = iterate_starting_state(A)) = _iterate_abstractarray(A, state)
 @inline function _iterate_abstractarray(A::AbstractArray, state::Tuple)
-    y = iterate(state...)
+    y = iterate(state...)::Union{Nothing,Tuple}
     y === nothing && return nothing
     A[y[1]], (state[1], tail(y)...)
 end
@@ -1249,6 +1268,7 @@ end
     checkbounds(Bool, A, state) || return nothing
     A[state], state + one(state)
 end
+typeof(_iterate_abstractarray).name.max_methods = UInt8(1)
 
 isempty(a::AbstractArray) = (length(a) == 0)
 
@@ -1403,7 +1423,7 @@ function _getindex(::IndexCartesian, A::AbstractArray{T,N}, I::Vararg{Int, N}) w
     getindex(A, I...)
 end
 _to_subscript_indices(A::AbstractArray, i::Integer) = (@inline; _unsafe_ind2sub(A, i))
-_to_subscript_indices(A::AbstractArray{T,N}) where {T,N} = (@inline; fill_to_length((), 1, Val(N)))
+_to_subscript_indices(A::AbstractArray{T,N}) where {T,N} = (@inline; map(first, axes(A)))
 _to_subscript_indices(A::AbstractArray{T,0}) where {T} = ()
 _to_subscript_indices(A::AbstractArray{T,0}, i::Integer) where {T} = ()
 _to_subscript_indices(A::AbstractArray{T,0}, I::Integer...) where {T} = ()
@@ -1494,7 +1514,19 @@ function _setindex!(::IndexCartesian, A::AbstractArray, v, I::Vararg{Int,M}) whe
     r
 end
 
-_unsetindex!(A::AbstractArray, i::Integer) = _unsetindex!(A, to_index(i))
+"""
+    unsetindex!(A::AbstractArray, i::Integer) -> A
+
+Unset the reference from `A` at index `i` to its value and return `A`.
+The value left in `A[i]`, if any, is implementation-dependent, but after
+calling this function, `A` at index `i` no longer holds any reference to a value,
+so it no longer protects any underlying resources from being freed (i.e. garbage collected,
+or finalizers run).
+
+!!! compat "Julia 1.14"
+    This function requires at least Julia 1.14.
+"""
+function unsetindex! end
 
 """
     parent(A)
@@ -1625,8 +1657,8 @@ function get!(X::AbstractVector{T}, A::AbstractVector, I::Union{AbstractRange,Ab
     ind = findall(in(axes1(A)), I)
     X[ind] = A[I[ind]]
     Xind = axes1(X)
-    X[first(Xind):first(ind)-1] = default
-    X[last(ind)+1:last(Xind)] = default
+    fill!(view(X, first(Xind):first(ind)-1), default)
+    fill!(view(X, last(ind)+1:last(Xind)), default)
     X
 end
 function get!(X::AbstractArray{T}, A::AbstractArray, I::Union{AbstractRange,AbstractVector{Int}}, default::T) where T
@@ -1716,14 +1748,18 @@ vcat(V::AbstractVector{T}...) where {T} = typed_vcat(T, V...)
 # but that solution currently fails (see #27188 and #27224)
 AbstractVecOrTuple{T} = Union{AbstractVector{<:T}, Tuple{Vararg{T}}}
 
-_typed_vcat_similar(V, ::Type{T}, n) where T = similar(V[1], T, n)
-_typed_vcat(::Type{T}, V::AbstractVecOrTuple{AbstractVector}) where T =
-    _typed_vcat!(_typed_vcat_similar(V, T, sum(map(length, V))), V)
+_typed_vcat_similar(V, ::Type{T}, n) where T = similar(first(V), T, n)
+function _typed_vcat(::Type{T}, V::AbstractVecOrTuple{AbstractVector}) where T
+    n = 0
+    for Vk in V
+        n += Int(length(Vk))::Int
+    end
+    return _typed_vcat!(_typed_vcat_similar(V, T, n), V)
+end
 
-function _typed_vcat!(a::AbstractVector{T}, V::AbstractVecOrTuple{AbstractVector}) where T
+function _typed_vcat!(a::AbstractArray{T}, V::AbstractVecOrTuple{AbstractArray}) where T
     pos = 1
-    for k=1:Int(length(V))::Int
-        Vk = V[k]
+    for Vk in V
         p1 = pos + Int(length(Vk))::Int - 1
         a[pos:p1] = Vk
         pos = p1+1
@@ -1745,55 +1781,28 @@ hcat(A::AbstractVecOrMat...) = typed_hcat(promote_eltype(A...), A...)
 hcat(A::AbstractVecOrMat{T}...) where {T} = typed_hcat(T, A...)
 
 function _typed_hcat(::Type{T}, A::AbstractVecOrTuple{AbstractVecOrMat}) where T
-    nargs = length(A)
-    nrows = size(A[1], 1)
+    nrows = size(first(A), 1)
     ncols = 0
-    dense = true
-    for j = 1:nargs
-        Aj = A[j]
+    for Aj in A
         if size(Aj, 1) != nrows
-            throw(DimensionMismatch("number of rows of each array must match (got $(map(x->size(x,1), A)))"))
+            throw(DimensionMismatch("number of rows of each array must match (got $nrows and $(size(Aj, 1)))"))
         end
-        dense &= isa(Aj,Array)
-        nd = ndims(Aj)
-        ncols += (nd==2 ? size(Aj,2) : 1)
+        ncols += size(Aj, 2)
     end
-    B = similar(A[1], T, nrows, ncols)
-    pos = 1
-    if dense
-        for k=1:nargs
-            Ak = A[k]
-            n = length(Ak)
-            copyto!(B, pos, Ak, 1, n)
-            pos += n
-        end
-    else
-        for k=1:nargs
-            Ak = A[k]
-            p1 = pos+(isa(Ak,AbstractMatrix) ? size(Ak, 2) : 1)-1
-            B[:, pos:p1] = Ak
-            pos = p1+1
-        end
-    end
-    return B
+    return _typed_vcat!(similar(first(A), T, nrows, ncols), A)
 end
 
 vcat(A::AbstractVecOrMat...) = typed_vcat(promote_eltype(A...), A...)
 vcat(A::AbstractVecOrMat{T}...) where {T} = typed_vcat(T, A...)
 
 function _typed_vcat(::Type{T}, A::AbstractVecOrTuple{AbstractVecOrMat}) where T
-    nargs = length(A)
     nrows = sum(a->size(a, 1), A)::Int
-    ncols = size(A[1], 2)
-    for j = 2:nargs
-        if size(A[j], 2) != ncols
-            throw(DimensionMismatch("number of columns of each array must match (got $(map(x->size(x,2), A)))"))
-        end
-    end
-    B = similar(A[1], T, nrows, ncols)
+    ncols = size(first(A), 2)
+    all(a -> size(a, 2) == ncols, A) ||
+        throw(DimensionMismatch("number of columns of each array must match (got $(map(x->size(x,2), A)))"))
+    B = similar(first(A), T, nrows, ncols)
     pos = 1
-    for k=1:nargs
-        Ak = A[k]
+    for Ak in A
         p1 = pos+size(Ak,1)::Int-1
         B[pos:p1, :] = Ak
         pos = p1+1
@@ -1881,7 +1890,9 @@ function dims2cat(dims)
     ntuple(in(dims), maximum(dims))
 end
 
-_cat(dims, X...) = _cat_t(dims, promote_eltypeof(X...), X...)
+# `_cat` and `__cat` are inlined so that a call with few arguments reaches `__cat_offset!`
+# with concrete types: on their own they would be compiled for `Vararg{Any}`
+@inline _cat(dims, X...) = _cat_t(dims, promote_eltypeof(X...), X...)
 
 @inline function _cat_t(dims, ::Type{T}, X...) where {T}
     catdims = dims2cat(dims)
@@ -1897,7 +1908,8 @@ end
 @inline cat_t(::Type{T}, X...; dims) where {T} = _cat_t(dims, T, X...)
 
 # Why isn't this called `__cat!`?
-__cat(A, shape, catdims, X...) = __cat_offset!(A, shape, catdims, ntuple(Returns(0), length(shape)), X...)
+@inline __cat(A, shape, catdims, X...) =
+    __cat_offset!(A, shape, catdims, ntuple(Returns(0), length(shape)), X...)
 
 function __cat_offset!(A, shape, catdims, offsets, x, X...)
     # splitting the "work" on x from X... may reduce latency (fewer costly specializations)
@@ -2109,7 +2121,7 @@ julia> cat([1 2; 3 4], [pi, pi], fill(10, 2,3,1); dims=2)  # same as hcat
 ```
 
 Construct a block diagonal matrix:
-```
+```jldoctest
 julia> cat(true, trues(2,2), trues(4)', dims=(1,2))  # block-diagonal
 4×7 Matrix{Bool}:
  1  0  0  0  0  0  0
@@ -2118,7 +2130,7 @@ julia> cat(true, trues(2,2), trues(4)', dims=(1,2))  # block-diagonal
  0  0  0  1  1  1  1
 ```
 
-```
+```jldoctest
 julia> cat(1, [2], [3;;]; dims=Val(2))
 1×3 Matrix{Int64}:
  1  2  3
@@ -2147,7 +2159,7 @@ julia> a * b
 """
 @inline cat(A...; dims) = _cat(dims, A...)
 # `@constprop :aggressive` allows `catdims` to be propagated as constant improving return type inference
-@constprop :aggressive _cat(catdims, A::AbstractArray{T}...) where {T} = _cat_t(catdims, T, A...)
+@constprop :aggressive @inline _cat(catdims, A::AbstractArray{T}...) where {T} = _cat_t(catdims, T, A...)
 
 # The specializations for 1 and 2 inputs are important
 # especially when running with --inline=no, see #11158
@@ -2456,7 +2468,7 @@ function _typed_hvncat(::Type{T}, ::Val{N}, as...) where {T, N}
     for a ∈ as
         if a isa AbstractArray
             lena = length(a)
-            copyto!(A, k, a, 1, lena)
+            copyto!(A, k, a, firstindex(a), lena)
             k += lena
         else
             A[k] = a
@@ -2616,86 +2628,40 @@ function _typed_hvncat_dims(::Type{T}, dims::NTuple{N, Int}, row_first::Bool, as
         throw(ArgumentError("must have at least one element"))
     all(>(0), dims) ||
         throw(ArgumentError("`dims` argument must contain positive integers"))
+    nblocks = Core.checked_dims(dims...)
+    length(as) == nblocks ||
+        throw(ArgumentError("argument count does not match specified shape (expected $nblocks, got $(length(as)))"))
 
     d1 = row_first ? 2 : 1
     d2 = row_first ? 1 : 2
 
     outdims = zeros(Int, N)
-
-    # validate shapes for lowest level of concatenation
-    d = findfirst(>(1), dims)
-    if d !== nothing # all dims are 1
-        if row_first && d < 3
-            d = d == 1 ? 2 : 1
-        end
-        nblocks = length(as) ÷ dims[d]
-        for b ∈ 1:nblocks
-            offset = ((b - 1) * dims[d])
-            startelementi = offset + 1
-            for i ∈ offset .+ (2:dims[d])
-                for dd ∈ 1:N
-                    dd == d && continue
-                    if cat_size(as[startelementi], dd) != cat_size(as[i], dd)
-                        throw(DimensionMismatch("incompatible shape in element $i"))
-                    end
-                end
-            end
-        end
-    end
-
-    # discover number of rows or columns
-    # d1 dimension is increased by 1 to appropriately handle 0-length arrays
-    for i ∈ 1:dims[d1]
-        outdims[d1] += cat_size(as[i], d1)
-    end
-
-    # adjustment to handle 0-length arrays
-    first_dim_zero = outdims[d1] == 0
-    if first_dim_zero
-        outdims[d1] = dims[d1]
-    end
-
     currentdims = zeros(Int, N)
-    blockcount = 0
-    elementcount = 0
+    closed = N
+    prev = as[1]
     for i ∈ eachindex(as)
-        elementcount += cat_length(as[i])
-        currentdims[d1] += first_dim_zero ? 1 : cat_size(as[i], d1)
-        if currentdims[d1] == outdims[d1]
-            currentdims[d1] = 0
-            for d ∈ (d2, 3:N...)
-                currentdims[d] += cat_size(as[i], d)
-                if outdims[d] == 0 # unfixed dimension
-                    blockcount += 1
-                    if blockcount == dims[d]
-                        outdims[d] = currentdims[d]
-                        currentdims[d] = 0
-                        blockcount = 0
-                    else
-                        break
-                    end
-                else # fixed dimension
-                    if currentdims[d] == outdims[d] # end of dimension
-                        currentdims[d] = 0
-                    elseif currentdims[d] < outdims[d] # dimension in progress
-                        break
-                    else # exceeded dimension
-                        throw(DimensionMismatch("argument $i has too many elements along axis $d"))
-                    end
-                end
+        a = as[i]
+        for k ∈ closed+2:N
+            d = k == 2 ? d2 : k
+            cat_size(a, d) == cat_size(prev, d) ||
+                throw(DimensionMismatch("incompatible shape in element $i"))
+        end
+        prev = a
+        closed = 0
+        n = i
+        for d ∈ (d1, d2, 3:N...)
+            currentdims[d] = checked_add(currentdims[d], cat_size(a, d))
+            n % dims[d] == 0 || break
+            n ÷= dims[d]
+            if n == 1
+                outdims[d] = currentdims[d]
+            elseif currentdims[d] != outdims[d]
+                throw(DimensionMismatch("argument $i has a mismatched number of elements along axis $d"))
             end
-        elseif currentdims[d1] > outdims[d1] # exceeded dimension
-            throw(DimensionMismatch("argument $i has too many elements along axis $d1"))
+            currentdims[d] = 0
+            closed += 1
         end
     end
-    # restore 0-length adjustment
-    if first_dim_zero
-        outdims[d1] = 0
-    end
-
-    outlen = prod(outdims)
-    elementcount == outlen ||
-        throw(DimensionMismatch("mismatched number of elements; expected $(outlen), got $(elementcount)"))
 
     # copy into final array
     A = cat_similar(as[1], T, ntuple(i -> outdims[i], N))
@@ -2746,7 +2712,7 @@ function _typed_hvncat_shape(::Type{T}, shape::NTuple{N, Tuple}, row_first, as::
 
     elementcount = 0
     for i ∈ eachindex(as)
-        elementcount += cat_length(as[i])
+        elementcount = checked_add(elementcount, cat_length(as[i]))
         wasstartblock = false
         for d ∈ 1:N
             ad = (d < 3 && row_first) ? (d == 1 ? 2 : 1) : d
@@ -2754,7 +2720,7 @@ function _typed_hvncat_shape(::Type{T}, shape::NTuple{N, Tuple}, row_first, as::
             blockcounts[d] += 1
 
             if d == 1 || i == 1 || wasstartblock
-                currentdims[d] += dsize
+                currentdims[d] = checked_add(currentdims[d], dsize)
             elseif dsize != cat_size(as[i - 1], ad)
                 throw(DimensionMismatch("argument $i has a mismatched number of elements along axis $ad; \
                                          expected $(cat_size(as[i - 1], ad)), got $dsize"))
@@ -2780,7 +2746,7 @@ function _typed_hvncat_shape(::Type{T}, shape::NTuple{N, Tuple}, row_first, as::
         end
     end
 
-    outlen = prod(outdims)
+    outlen = Core.checked_dims(ntuple(i -> outdims[i], Val(N))...)
     elementcount == outlen ||
         throw(ArgumentError("mismatched number of elements; expected $(outlen), got $(elementcount)"))
 
@@ -3029,7 +2995,7 @@ _typed_stack(dims::Integer, ::Type{T}, ::Type{S}, ::IteratorSize, A) where {T,S}
 
 _vec_axis(A, ax=_iterator_axes(A)) = length(ax) == 1 ? only(ax) : OneTo(prod(length, ax; init=1))
 
-@constprop :aggressive function _dim_stack(dims::Integer, ::Type{T}, ::Type{S}, A) where {T,S}
+function _dim_stack(dims::Integer, ::Type{T}, ::Type{S}, A) where {T,S}
     xit = Iterators.peel(A)
     nothing === xit && return _empty_stack(dims, T, S, A)
     x1, xrest = xit
@@ -3040,29 +3006,73 @@ _vec_axis(A, ax=_iterator_axes(A)) = length(ax) == 1 ? only(ax) : OneTo(prod(len
     newaxis = _vec_axis(A)
     outax = ntuple(d -> d==dims ? newaxis : ax1[d - (d>dims)], N1)
     B = similar(_ensure_array(x1), T, outax...)
-
-    if dims == 1
-        _dim_stack!(Val(1), B, x1, xrest)
-    elseif dims == 2
-        _dim_stack!(Val(2), B, x1, xrest)
-    else
-        _dim_stack!(Val(dims), B, x1, xrest)
-    end
+    _dim_stack!(Int(dims), B, x1, xrest)
     B
 end
 
-function _dim_stack!(::Val{dims}, B::AbstractArray, x1, xrest) where {dims}
-    before = ntuple(Returns(Colon()), dims - 1)
-    after = ntuple(Returns(Colon()), ndims(B) - dims)
-
-    i = firstindex(B, dims)
-    copyto!(view(B, before..., i, after...), x1)
-
-    for x in xrest
-        _stack_size_check(x, _iterator_axes(x1))
-        i += 1
-        @inbounds copyto!(view(B, before..., i, after...), x)
+# Fill the preallocated output `B` with the slices `x1, xrest...`, the k'th slice going
+# to `selectdim(B, dims, k)`. `x1` is the first slice, and `xrest` iterates the rest.
+# In linear (column-major) order, B can be seen as an array of size (before, n, after), where
+# `before` and `after` are the products of the sizes of B before and after dimension `dims`,
+# and n = size(B, dims) is the number of slices. Each slice, of length before * after,
+# then occupies B[:, k, :] of this array.
+function _dim_stack!(dims::Int, B::AbstractArray, x1, xrest)
+    before = after = 1
+    for d in 1:ndims(B)
+        if d < dims
+            before *= size(B, d)
+        elseif d > dims
+            after *= size(B, d)
+        end
     end
+    # Linear distance in B between consecutive blocks of `before` elements of one slice
+    stride = before * size(B, dims)
+    # Linear index in B of the first element of the current slice
+    off = firstindex(B)
+    _dim_stack_slice!(B, x1, off, before, after, stride)
+    ax1 = _iterator_axes(x1)
+    for x in xrest
+        _stack_size_check(x, ax1)
+        off += before
+        _dim_stack_slice!(B, x, off, before, after, stride)
+    end
+    return nothing
+end
+
+# Copy the single slice `x` into `B`. With B seen as an array of size (before, n, after) as
+# in `_dim_stack!`, x is copied in `after` blocks of `before` consecutive elements each.
+# Block `hi` (counting from 0) is written to linear indices `off + hi*stride .+ (0:before-1)` of B.
+# `off` is the linear index of B where the first element of x goes.
+@inline function _dim_stack_slice!(B::AbstractArray, x, off::Int, before::Int, after::Int, stride::Int)
+    if x isa AbstractArray && IndexStyle(B, x) isa IndexLinear
+        # The size check guarantees length(x) == before * after
+        xi = firstindex(x)  # linear index in x of the start of the current block
+        if before == 1  # e.g. dims == 1: a strided copy
+            @inbounds for j in 0:after-1
+                B[off + j * stride] = x[xi + j]
+            end
+            return nothing
+        end
+        for hi in 0:after-1
+            @inbounds for lo in 0:before-1
+                B[off + lo] = x[xi + lo]
+            end
+            off += stride
+            xi += before
+        end
+    else
+        # Same as above, but for slices which can only be iterated
+        lo = 0  # position within the current block
+        for v in x
+            B[off + lo] = v
+            lo += 1
+            if lo == before
+                lo = 0
+                off += stride
+            end
+        end
+    end
+    return nothing
 end
 
 @inline function _stack_size_check(x, ax1::Tuple)
@@ -3122,6 +3132,8 @@ Return `true` when `A` is less than `B`. Vectors are first compared by
 their starting indices, and then lexicographically by their elements.
 """
 isless(A::AbstractVector, B::AbstractVector) = cmp(A, B) < 0
+
+OrderStyle(::Type{<:AbstractVector{T}}) where {T} = OrderStyle(T)
 
 function (==)(A::AbstractArray, B::AbstractArray)
     if axes(A) != axes(B)
@@ -3375,6 +3387,7 @@ values in the slice without affecting `A`.
     # Apply the function to the first slice in order to determine the next steps
     idx1 = ntuple(d -> d in dims ? (:) : firstindex(A,d), ndims(A))
     Aslice = A[idx1...]
+    slice_axes = axes(Aslice)
     r1 = f(Aslice)
 
     res1 = if r1 isa AbstractArray && ndims(r1) > 0
@@ -3420,22 +3433,24 @@ values in the slice without affecting `A`.
     safe_for_reuse = isa(Aslice, StridedArray) &&
                      (isa(r1, Number) || (isa(r1, AbstractArray) && eltype(r1) <: Number))
 
-    _inner_mapslices!(R, indices, f, A, dim_mask, Aslice, safe_for_reuse)
+    _inner_mapslices!(R, indices, f, A, dim_mask, Aslice, slice_axes, safe_for_reuse)
     return R
 end
 
-@noinline function _inner_mapslices!(R, indices, f, A, dim_mask, Aslice, safe_for_reuse)
-    must_extend = any(dim_mask .& size(R) .> 1)
+@noinline function _inner_mapslices!(R, indices, f, A, dim_mask, Aslice, slice_axes, safe_for_reuse)
+    must_extend = any(dim_mask .& (size(R) .> 1))
     if safe_for_reuse
         # when f returns an array, R[ridx...] = f(Aslice) line copies elements,
         # so we can reuse Aslice
         for I in indices
             idx = ifelse.(dim_mask, Slice.(axes(A)), Tuple(I))
+            # f may have resized Aslice
+            axes(Aslice) == slice_axes || (Aslice = similar(Aslice, slice_axes))
             _unsafe_getindex!(Aslice, A, idx...)
             r = f(Aslice)
             if r isa AbstractArray || must_extend
                 ridx = ifelse.(dim_mask, Slice.(axes(R)), Tuple(I))
-                R[ridx...] = r
+                concatenate_setindex!(R, r, ridx...)
             else
                 ridx = ifelse.(dim_mask, first.(axes(R)), Tuple(I))
                 R[ridx...] = r
@@ -3603,14 +3618,15 @@ they must all have the same [`axes`](@ref), and the answer will too.
 See also [`broadcast`](@ref), which allows mismatched sizes.
 
 # Examples
-```
+```jldoctest
 julia> map(//, [1 2; 3 4], [4 3; 2 1])
 2×2 Matrix{Rational{$Int}}:
  1//4  2//3
- 3//2  4//1
+ 3//2   4
 
 julia> map(+, [1 2; 3 4], zeros(2,1))
-ERROR: DimensionMismatch
+ERROR: DimensionMismatch: a has size (2, 2), b has size (2, 1), mismatch at dim 2
+[...]
 
 julia> map(+, [1 2; 3 4], [1,10,100,1000], zeros(3,1))  # iterates until 3rd is exhausted
 3-element Vector{Float64}:

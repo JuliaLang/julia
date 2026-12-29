@@ -51,7 +51,7 @@ JL_DLLEXPORT jl_datatype_t *jl_new_foreign_type(
         jl_markfunc_t markfunc,
         jl_sweepfunc_t sweepfunc,
         int haspointers,
-        int large);
+        int large) JL_CANSAFEPOINT;
 
 
 #define HAVE_JL_REINIT_FOREIGN_TYPE 1
@@ -74,7 +74,7 @@ typedef struct {
 } jl_fielddescdyn_t;
 
 // Allocate an object of a foreign type.
-JL_DLLEXPORT void *jl_gc_alloc_typed(jl_ptls_t ptls, size_t sz, void *ty);
+JL_DLLEXPORT void *jl_gc_alloc_typed(jl_ptls_t ptls, size_t sz, void *ty) JL_CANSAFEPOINT;
 
 // Queue an object or array of objects for scanning by the garbage collector.
 // These functions must only be called from within a root scanner callback
@@ -109,15 +109,21 @@ JL_DLLEXPORT void jl_gc_schedule_foreign_sweepfunc(jl_ptls_t ptls, jl_value_t *b
 // reason is that array contents aren't marked separately, so if the
 // object itself is not visible to the GC, neither are the contents.
 
-// Enable support for conservative marking. The function returns
-// whether support was already enabled. The function may implicitly
-// trigger a full garbage collection to properly update all internal
-// data structures.
-JL_DLLEXPORT int jl_gc_enable_conservative_gc_support(void);
+// Enable support for conservative marking. The function returns 1 if
+// support was already enabled, and 0 if it wasn't, but is now. It
+// returns a negative value if the GC in use doesn't have this support.
+//
+// If Julia is initialized, this takes a full garbage collection. If the
+// GC is disabled, the function returns a negative value as well, and
+// can be called again later.
+//
+// A scanner that is registered earlier is also called during this
+// collection, before support is enabled. It must not mark conservatively
+// until jl_gc_conservative_gc_support_enabled() returns 1.
+JL_DLLEXPORT int jl_gc_enable_conservative_gc_support(void) JL_CANSAFEPOINT;
 
 // This function returns whether support for conservative scanning has
-// been enabled. The return values are the same as for
-// jl_gc_enable_conservative_gc_support().
+// been enabled.
 JL_DLLEXPORT int jl_gc_conservative_gc_support_enabled(void) JL_NOTSAFEPOINT;
 
 // Returns the base address of a memory block, assuming it is stored in
@@ -135,9 +141,8 @@ JL_DLLEXPORT int jl_gc_conservative_gc_support_enabled(void) JL_NOTSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_gc_internal_obj_base_ptr(void *p) JL_NOTSAFEPOINT;
 
 // Query the active and total stack range for the given task, and set
-// *active_start and *active_end respectively *total_start and *total_end
-// accordingly. The range for the active part is a best-effort approximation
-// and may not be tight.
+// *active_start and *active_end, and *total_start and *total_end, respectively. The range
+// for the active part is a best-effort approximation and may not be tight.
 JL_DLLEXPORT void jl_active_task_stack(jl_task_t *task,
                                        char **active_start, char **active_end,
                                        char **total_start, char **total_end) JL_NOTSAFEPOINT;

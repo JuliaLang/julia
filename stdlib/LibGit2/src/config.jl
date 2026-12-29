@@ -34,6 +34,7 @@ used.
 function GitConfig(repo::GitRepo)
     ensure_initialized()
     cfg_ptr_ptr = Ref{Ptr{Cvoid}}(C_NULL)
+    @assert repo.ptr != C_NULL
     @check ccall((:git_repository_config, libgit2), Cint,
                   (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}), cfg_ptr_ptr, repo)
     return GitConfig(repo, cfg_ptr_ptr[])
@@ -222,7 +223,7 @@ function GitConfigIter(cfg::GitConfig, name::Regex)
     return GitConfigIter(ci_ptr[])
 end
 
-function Base.iterate(ci::GitConfigIter, state=nothing)
+function Base.iterate(ci::GitConfigIter, _state=nothing)
     ensure_initialized()
     entry_ptr_ptr = Ref{Ptr{ConfigEntry}}(C_NULL)
     err = ccall((:git_config_next, libgit2), Cint,

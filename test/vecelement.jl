@@ -44,6 +44,14 @@ let b = Bunch((VecElement(1.0), VecElement(2.0)))
     @test rewrap(b) === VecElement(1.0)
 end
 
+# `===` for a `VecElement` that contains a vector
+egal(x, y) = x === y
+let v = VecElement((VecElement(1.0), VecElement(2.0))), w = VecElement((VecElement(1.0), VecElement(3.0)))
+    @test egal(v, v)
+    @test !egal(v, w)
+    @test egal(VecElement(v), VecElement(v))
+end
+
 struct Herd{N,T}
     elts::NTuple{N,Base.VecElement{T}}
     Herd{N,T}(elts::NTuple{N,T}) where {N,T} = new(ntuple(i->Base.VecElement{T}(elts[i]), N))
@@ -73,6 +81,17 @@ end
 
 @test isa(VecElement((1,2)), VecElement{Tuple{Int,Int}})
 
+# a constant with a type of one bit that is stored in a byte
+const_vecelement_bool() = Ref(VecElement(true))[]
+@test const_vecelement_bool() === VecElement(true)
+
+# constants with nested `VecElement`s
+primitive type P7 7 end
+for x in (Core.Intrinsics.trunc_int(P7, 0x05), (1, 0x02))
+    v = VecElement(VecElement(x))
+    @test @eval((() -> Ref($v)[])()) === v
+end
+
 # test for alignment agreement (#32414)
 @noinline function bar32414(a)
     v = ntuple(w -> VecElement(Float64(10w)), Val(8))
@@ -80,7 +99,7 @@ end
 end
 @test bar32414(-35.0) === (-35.0, ((VecElement(10.0), VecElement(20.0), VecElement(30.0), VecElement(40.0), VecElement(50.0), VecElement(60.0), VecElement(70.0), VecElement(80.0)), (-35.0, (1.0e6, 1.0e9))))
 
-# The following test mimic SIMD.jl
+# The following test mimics SIMD.jl
 const _llvmtypes = Dict{DataType, String}(
     Float64 => "double",
     Float32 => "float",

@@ -215,10 +215,11 @@ primitive type declarations:
 
 ```julia
 primitive type Char 32 end
-primitive type Bool <: Integer 8 end
+primitive type Bool <: Integer 1 end
 ```
-The number after the name indicates how many bits of storage the type requires. Currently,
-only sizes that are multiples of 8 bits are supported.
+The number after the name indicates how many bits a value of the type has. Values are stored in
+whole bytes, so `bitsizeof(Bool)` is 1, but `sizeof(Bool)` is also 1. Widths that are not
+multiples of 8 bits are an expert-only feature.
 The [`Bool`](@ref) declaration shows how a primitive type can be optionally
 declared to be a subtype of some supertype.
 """
@@ -513,6 +514,9 @@ variables defined inside modules.
 
 In general, `a.b` calls `getproperty(a, :b)` (see [`getproperty`](@ref Base.getproperty)).
 
+The dot also denotes [broadcasting](@ref man-vectorized). For example, `f.(xs)`
+broadcasts `f` over `xs`, and `xs .+ ys` broadcasts `+` over `xs` and `ys`.
+
 # Examples
 ```jldoctest
 julia> z = 1 + 2im; z.im
@@ -702,11 +706,13 @@ A multi-line comment begins with `#=` and ends with `=#`, and may be nested.
 kw"#=", kw"=#"
 
 """
-    ;
+    `
 
-Semicolons are used as statement separators and mark the beginning of keyword arguments in function declarations or calls.
+Surround a command with backticks, as in ``` `echo hello` ```, to construct a
+[`Cmd`](@ref) object. Pass the object to [`run`](@ref) to execute the command.
+See [Running External Programs](@ref Running-External-Programs).
 """
-kw";"
+kw"`"
 
 """
     Expr(head::Symbol, args...)
@@ -962,11 +968,17 @@ kw"?", kw"?:"
     for
 
 `for` loops repeatedly evaluate a block of statements while
-iterating over a sequence of values.
+iterating over a sequence of values. The sequence can be any iterable object, such as a
+range (`1:3`, or `1:2:9` with a step of 2), an array, a tuple, a string, or a
+[user-defined iterator](@ref man-interface-iteration).
+`for i = x`, `for i in x` and `for i ∈ x` are equivalent.
 
 The iteration variable is always a new variable, even if a variable of the same name
 exists in the enclosing scope.
 Use [`outer`](@ref) to reuse an existing local variable for iteration.
+
+Multiple nested loops can be combined into a single `for` by separating the iteration
+specifications with commas. A `break` inside such a loop exits all of the nested loops.
 
 # Examples
 ```jldoctest
@@ -976,6 +988,21 @@ julia> for i in [1, 4, 0]
 1
 4
 0
+
+julia> for i = 1:2:5
+           println(i)
+       end
+1
+3
+5
+
+julia> for i = 1:2, j = 3:4
+           println((i, j))
+       end
+(1, 3)
+(1, 4)
+(2, 3)
+(2, 4)
 ```
 """
 kw"for"
@@ -1279,6 +1306,9 @@ map(1:10, 11:20) do x, y
     x + y
 end
 ```
+
+Since the `do` block is an anonymous function, `return` inside it returns from that
+function, not from the enclosing one.
 """
 kw"do"
 
@@ -1472,9 +1502,22 @@ In most cases, this simply results in a call to `convert(argtype, argvalue)`.
 kw"ccall"
 
 """
+    cglobal((symbol, library) [, type=Cvoid])
+
+Obtain a pointer to a global variable in a C-exported shared library, specified
+exactly as in [`ccall`](@ref).
+Returns a `Ptr{Type}`, defaulting to `Ptr{Cvoid}` if no `Type` argument is supplied.
+The values can be read or written by [`unsafe_load`](@ref) or [`unsafe_store!`](@ref),
+respectively.
+"""
+Core.Intrinsics.cglobal
+
+"""
     llvmcall(fun_ir::String, returntype, Tuple{argtype1, ...}, argvalue1, ...)
     llvmcall((mod_ir::String, entry_fn::String), returntype, Tuple{argtype1, ...}, argvalue1, ...)
     llvmcall((mod_bc::Vector{UInt8}, entry_fn::String), returntype, Tuple{argtype1, ...}, argvalue1, ...)
+    llvmcall((mod_ir::String, entry_fn::String, globals::Tuple), returntype, Tuple{argtype1, ...}, argvalue1, ...)
+    llvmcall((mod_bc::Vector{UInt8}, entry_fn::String, globals::Tuple), returntype, Tuple{argtype1, ...}, argvalue1, ...)
 
 Call the LLVM code provided in the first argument. There are several ways to specify this
 first argument:
@@ -1483,7 +1526,13 @@ first argument:
   with arguments are available as consecutive unnamed SSA variables (%0, %1, etc.);
 - as a 2-element tuple, containing a string of module IR and a string representing the name
   of the entry-point function to call;
-- as a 2-element tuple, but with the module provided as an `Vector{UInt8}` with bitcode.
+- as a 2-element tuple, but with the module provided as an `Vector{UInt8}` with bitcode;
+- as a 3-element tuple, adding `globals::Tuple` of Julia values. Any external pointer- or
+  word-typed global declaration in address space 0 named `@llvmcall_jl_global_0`,
+  `@llvmcall_jl_global_1`, ... in the module is bound to a read-only relocatable slot
+  holding the `jl_value_t*` pointer to the corresponding element of `globals` (0-indexed,
+  loaded via e.g. `load ptr addrspace(10), ptr @llvmcall_jl_global_0`). These slots are
+  rooted and relocated automatically in both JIT and precompiled image builds.
 
 Note that contrary to `ccall`, the argument types must be specified as a tuple type, and not
 a tuple of types. All types, as well as the LLVM code, should be specified as literals, and
@@ -1595,10 +1644,54 @@ See the manual section on [Composite Types](@ref) for more information.
 kw"mutable struct"
 
 """
+    typegroup
+
+`typegroup` introduces a block in which mutually recursive [`struct`](@ref) and
+[`mutable struct`](@ref) definitions can refer to each other in their field types.
+All types declared inside the block are atomically defined together at the end of
+the block.
+
+```julia
+typegroup
+    struct Node
+        edges::Vector{Edge}
+    end
+    struct Edge
+        from::Node
+        to::Node
+    end
+end
+```
+
+Only `struct` or `mutable struct` definitions are allowed inside a `typegroup` block;
+other declarations, including method definitions, are disallowed. Inner constructor
+definitions are allowed inside the `struct` definitions and will semantically run
+after all types have been atomically instantiated.
+
+!!! compat "Julia 1.14"
+    The `typegroup` keyword requires at least Julia 1.14.
+
+See the manual section on [Mutually Recursive Types](@ref) for more details.
+"""
+kw"typegroup"
+
+"""
     new, or new{A,B,...}
 
 Special function available to inner constructors which creates a new object
-of the type. The form new{A,B,...} explicitly specifies values of parameters for parametric types.
+of the type.
+
+The form `new{A,B,...}` explicitly specifies values of parameters for parametric types.
+
+For constructors that have all of their type parameters after the function name, the
+contents between the `{...}` are passed on to the short form `new()` automatically:
+
+```julia
+struct NewExample{A,B}
+    NewExample{A,B}() where {A,B} = new()
+end
+```
+
 See the manual section on [Inner Constructor Methods](@ref man-inner-constructor-methods)
 for more information.
 """
@@ -1622,6 +1715,9 @@ Variables can also have lower bounds:
 Vector{T} where T>:Int
 Vector{T} where Int<:T<:Real
 ```
+When only one bound is given, the variable being introduced must be on the left-hand side:
+`where Int<:T` does not introduce `T`, but a new variable named `Int` with upper bound `T`.
+
 There is also a concise syntax for nested `where` expressions. For example, this:
 
 ```julia
@@ -1710,7 +1806,8 @@ Core.TypeofBottom
 
 `Core.Type` is an abstract type which has all type objects as its instances.
 The only instance of the singleton type `Core.Type{T}` is the object
-`T`.
+`T`. This holds only when `T` is a type: if `T` is some other valid type parameter
+(e.g. a module), `Core.Type{T}` has no instances.
 
 # Examples
 ```jldoctest
@@ -2082,19 +2179,16 @@ TypeError
 """
     InterruptException()
 
-The process was stopped by a terminal interrupt (CTRL+C).
+The exception historically thrown when the process was stopped by a terminal
+interrupt (CTRL+C). A terminal interrupt is now delivered as a cancellation
+of the current ^C episode's scope and observed at cancellation points as a
+[`Base.CancellationRequest`](@ref); `InterruptException` remains for code
+that throws it explicitly (e.g. to signal an interruption to another task).
 
-Note that, in Julia script started without `-i` (interactive) option,
-`InterruptException` is not thrown by default.  Calling
-[`Base.exit_on_sigint(false)`](@ref Base.exit_on_sigint) in the script
-can recover the behavior of the REPL.  Alternatively, a Julia script
-can be started with
-
-```sh
-julia -e "include(popfirst!(ARGS))" script.jl
-```
-
-to let `InterruptException` be thrown by CTRL+C during the execution.
+Note that, in a Julia script started without the `-i` (interactive) option,
+CTRL+C terminates the process by default.  Calling
+[`Base.exit_on_sigint(false)`](@ref Base.exit_on_sigint) in the script makes
+CTRL+C observable again as a cancellation.
 """
 InterruptException
 
@@ -2121,12 +2215,13 @@ true
 applicable
 
 """
-    invoke(f, argtypes::Type, args...; kwargs...)
+    invoke(f, argtypes::Type{<:Tuple}, args...; kwargs...)
     invoke(f, argtypes::Method, args...; kwargs...)
     invoke(f, argtypes::CodeInstance, args...; kwargs...)
 
 Invoke a method for the given generic function `f` matching the specified types `argtypes` on the
-specified arguments `args` and passing the keyword arguments `kwargs`. The arguments `args` must
+specified arguments `args` and passing the keyword arguments `kwargs`. The argument types are
+given as a tuple type, e.g. `Tuple{Real}` for a single argument. The arguments `args` must
 conform with the specified types in `argtypes`, i.e. conversion is not automatically performed.
 This method allows invoking a method other than the most specific matching method, which is useful
 when the behavior of a more general definition is explicitly needed (often as part of the
@@ -2135,7 +2230,7 @@ the runtime must do more work, `invoke` is generally also slower--sometimes sign
 so--than doing normal dispatch with a regular call.
 
 Be careful when using `invoke` for functions that you don't write. What definition is used
-for given `argtypes` is an implementation detail unless the function is explicitly states
+for given `argtypes` is an implementation detail unless the function explicitly states
 that calling with certain `argtypes` is a part of public API.  For example, the change
 between `f1` and `f2` in the example below is usually considered compatible because the
 change is invisible by the caller with a normal (non-`invoke`) call.  However, the change is
@@ -2269,7 +2364,7 @@ Abstract supertype for all integers (e.g. [`Signed`](@ref), [`Unsigned`](@ref), 
 See also [`isinteger`](@ref), [`trunc`](@ref), [`div`](@ref).
 
 # Examples
-```
+```jldoctest
 julia> 42 isa Integer
 true
 
@@ -2298,7 +2393,7 @@ Built-in unsigned integers are printed in hexadecimal, with prefix `0x`,
 and can be entered in the same way.
 
 # Examples
-```
+```jldoctest
 julia> typemax(UInt8)
 0xff
 
@@ -2538,7 +2633,7 @@ compatible with the stores to that location.
 Otherwise, if not declared as `@atomic`, this parameter must be `:not_atomic` if specified.
 
 The bounds check may be disabled, in which case the behavior of this function is
-undefined if `i` is out of bounds.
+undefined if `i` is out of bounds or `name` is not a field of `value`.
 
 See also [`getproperty`](@ref Base.getproperty), [`fieldnames`](@ref).
 
@@ -2874,11 +2969,34 @@ See also [`const`](@ref).
 Core.declare_const
 
 """
-   _import(to::Module, from::Module, asname::Symbol, [sym::Symbol, imported::Bool])
+    define_method(module::Module, name::Symbol)
+    define_method(module::Module, fname_or_mt, argdata, code)
 
-With all five arguments, imports `sym` from module `from` into `to` with name
-`asname`.  `imported` is true for bindings created with `import` (set it to
+Define a method. The 2-argument form declares a new generic function with the given `name`.
+The 4-argument form defines a method for a function, where `fname_or_mt` is either the function
+or its method table, `argdata` is the signature information, and `code` is the method body.
+
+This function is typically generated by lowering `function` definitions and should not
+be called directly in most cases.
+
+!!! compat "Julia 1.14"
+    This function requires Julia 1.14 or later.
+
+See also [`function`](@ref).
+"""
+Core.define_method
+
+"""
+   _import(to::Module, from::Module, asname::Symbol, [sym::Symbol, imported::Bool, [flags::UInt8]])
+
+With at least five arguments, imports `sym` from module `from` into `to` with
+name `asname`.  `imported` is true for bindings created with `import` (set it to
 false for `using A: ...`).
+
+If `to` already imports the binding explicitly and `from` got it from there,
+this does not change where `to` imports it from. With `flags` set to
+`Base.JL_MODULE_IMPORT_ALLOW_CYCLE`, it does. The two imports then form a cycle,
+in which the binding is undefined.
 
 With only the first three arguments, creates a binding for the module `from`
 with name `asname` in `to`.
@@ -3221,7 +3339,9 @@ Array{T,N}(::Missing, dims)
 Singleton type used in array initialization, indicating the array-constructor-caller
 would like an uninitialized array.
 
-See also [`undef`](@ref), an alias for `UndefInitializer()`.
+See the section in the manual on uninitialized memory.
+
+See also: [`undef`](@ref), an alias for `UndefInitializer()`.
 
 # Examples
 ```julia-repl
@@ -3241,7 +3361,9 @@ Alias for `UndefInitializer()`, which constructs an instance of the singleton ty
 [`UndefInitializer`](@ref), used in array initialization to indicate the
 array-constructor-caller would like an uninitialized array.
 
-See also [`missing`](@ref), [`similar`](@ref).
+See the section in the manual on uninitialized memory.
+
+See also: [`missing`](@ref), [`similar`](@ref).
 
 # Examples
 ```julia-repl
@@ -3292,6 +3414,30 @@ true
 (+)(x, y...)
 
 """
+    +%(x::Integer, y::Integer...)
+
+Addition operator with semantic wrapping. In the default Julia environment, this
+is equivalent to the regular addition operator `+`. However, some users may choose to overwrite
+`+` in their local environment to perform checked arithmetic instead (e.g. using
+[`Experimental.@make_all_arithmetic_checked`](@ref)). The `+%` operator may be used to indicate
+that wrapping behavior is semantically expected and correct and should thus be exempted from
+any opt-in overflow checking.
+
+# Examples
+```jldoctest
+julia> 1 +% 20 +% 4
+25
+
+julia> +%(1, 20, 4)
+25
+
+julia> typemax(Int) +% 1
+-9223372036854775808
+```
+"""
+(+%)(x, y...)
+
+"""
     -(x)
 
 Unary minus operator.
@@ -3337,6 +3483,28 @@ julia> -(2, 4.5)
 -(x, y)
 
 """
+    -%(x::Integer)
+    -%(x::Integer, y::Integer)
+
+Subtraction operator with semantic wrapping. In the default Julia environment, this
+is equivalent to the regular subtraction operator `-`. However, some users may choose to overwrite
+`-` in their local environment to perform checked arithmetic instead (e.g. using
+[`Experimental.@make_all_arithmetic_checked`](@ref)). The `-%` operator may be used to indicate
+that wrapping behavior is semantically expected and correct and should thus be exempted from
+any opt-in overflow checking.
+
+# Examples
+```jldoctest
+julia> 2 -% 3
+-1
+
+julia> -%(typemin(Int))
+-9223372036854775808
+```
+"""
+(-%)(x, y...)
+
+"""
     *(x, y...)
 
 Multiplication operator.
@@ -3373,6 +3541,30 @@ julia> x = [1, 2]; x'x  # adjoint vector * vector
 ```
 """
 (*)(x, y...)
+
+"""
+    *%(x::Integer, y::Integer...)
+
+Multiplication operator with semantic wrapping. In the default Julia environment, this
+is equivalent to the regular multiplication operator `*`. However, some users may choose to overwrite
+`*` in their local environment to perform checked arithmetic instead (e.g. using
+[`Experimental.@make_all_arithmetic_checked`](@ref)). The `*%` operator may be used to indicate
+that wrapping behavior is semantically expected and correct and should thus be exempted from
+any opt-in overflow checking.
+
+# Examples
+```jldoctest
+julia> 2 *% 7 *% 8
+112
+
+julia> *%(2, 7, 8)
+112
+
+julia> 0xff *% 0xff
+0x01
+```
+"""
+(*%)(x, y...)
 
 """
     /(x, y)
@@ -4006,7 +4198,7 @@ Base.donotdelete
 """
     Base.blackbox(x) -> x
 
-Return `x` unchanged but the returned value will be treated as if it
+This function returns `x` unchanged, but treats the returned value as if it
 came from an unknowable black-box source. The optimizer may not make any
 assumptions about the output: it cannot be constant-folded, common-subexpression
 eliminated (CSE'd), or treated as loop-invariant.
@@ -4113,6 +4305,30 @@ The current differences are:
 - `Core.finalizer` returns `nothing` rather than `o`.
 """
 Core.finalizer
+
+"""
+    Core._task(f, size) -> Task
+    Core._task(f, size, invoked) -> Task
+
+Create a new `Task` that will execute function `f` with the specified stack size.
+The optional third argument `invoked` can be a `Method`, `CodeInstance`, or tuple
+`Type` that will be used for optimized task invocation via `Core.invoke`.
+
+This builtin is an implementation detail used by the `Task` constructor and should
+not be called directly by end-users. Use `Task(f)` instead. It is a low-level
+interface that bypasses safety checks and initialization performed by the public
+`Task` constructor.
+"""
+Core._task
+
+"""
+    Core.task_result_type(task) -> Type
+
+Return a conservative upper bound for the return type of the closure provided when
+`task` was created. At runtime this builtin always returns the type `Any`; however,
+inference may replace calls to it with a more precise result type.
+"""
+Core.task_result_type
 
 """
     ConcurrencyViolationError(msg) <: Exception

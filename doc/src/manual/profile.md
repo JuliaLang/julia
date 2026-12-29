@@ -463,6 +463,7 @@ Notice how many of the samples contain `sum_of_sqrt`, which is the expensive com
 In the current implementation, the wall-time profiler attempts to sample from tasks that have been alive since the last garbage collection, along with those created afterward. However, if most tasks are extremely short-lived, you may end up sampling tasks that have already completed, resulting in missed backtrace captures.
 
 If you encounter samples containing `failed_to_sample_task_fun` or `failed_to_stop_thread_fun`, this likely indicates a high volume of short-lived tasks, which prevented their backtraces from being collected.
+Samples containing `failed_to_unwind_fun`, which can also appear in CPU profiles, are ones where the profiler stopped a thread but could not walk its stack; this happens occasionally on some platforms.
 
 Let's consider this simple example:
 
@@ -667,8 +668,9 @@ files.
 
 Currently Julia supports `Intel VTune`, `OProfile` and `perf` as external profiling tools.
 
-Depending on the tool you choose, compile with `USE_INTEL_JITEVENTS`, `USE_OPROFILE_JITEVENTS` and
-`USE_PERF_JITEVENTS` set to 1 in `Make.user`. Multiple flags are supported.
+Support for `perf` is built in by default on Linux, and support for `Intel VTune` on x86-64 Linux. For
+other cases, compile with `USE_INTEL_JITEVENTS`, `USE_OPROFILE_JITEVENTS` or `USE_PERF_JITEVENTS` set to 1
+in `Make.user`. Multiple flags are supported.
 
 Before running Julia set the environment variable [`ENABLE_JITPROFILING`](@ref ENABLE_JITPROFILING) to 1.
 

@@ -54,16 +54,18 @@ function count_const_size(@nospecialize(x), count_self::Bool = true)
     end
     isbits(x) && return Core.sizeof(x)
     dt = typeof(x)
-    sz = count_self ? sizeof(dt) : 0
+    sz = count_self ? Core.sizeof(dt) : 0
     sz > MAX_INLINE_CONST_SIZE && return MAX_INLINE_CONST_SIZE + 1
     dtfd = DataTypeFieldDesc(dt)
     for i = 1:Int(datatype_nfields(dt))
         isdefined(x, i) || continue
-        f = getfield(x, i)
-        if !dtfd[i].isptr && datatype_pointerfree(typeof(f))
-            continue
+        isptr = dtfd[i].isptr
+        if !isptr
+            # Don't read inline fields without pointers, since they may never have been assigned
+            ft = fieldtype(dt, i)
+            isa(ft, DataType) && !datatype_pointerfree(ft) || continue
         end
-        sz += count_const_size(f, dtfd[i].isptr)
+        sz += count_const_size(getfield(x, i), isptr)
         sz > MAX_INLINE_CONST_SIZE && return MAX_INLINE_CONST_SIZE + 1
     end
     return sz
@@ -110,13 +112,9 @@ end
 function retrieve_code_info(mi::MethodInstance, world::UInt)
     def = mi.def
     if !isa(def, Method)
-        ci = get_cached_uninferred(mi, world)
-        src = ci.inferred
-        # Inference may corrupt the src, which is fine, because this is a
-        # (short-lived) top-level thunk, but set it to NULL anyway, so we
-        # can catch it if somebody tries to read it again by accident.
-        # @atomic ci.inferred = C_NULL
-        return src
+        # Inference modifies the source, but the original is still needed: it is what runs
+        # if inference fails, and the caller of `eval` may evaluate the same thunk again.
+        return copy(get_cached_uninferred(mi, world).inferred::CodeInfo)
     end
     c = hasgenerator(def) ? get_staged(mi, world) : nothing
     if c === nothing && isdefined(def, :source)
@@ -214,7 +212,7 @@ is_no_constprop(method::Union{Method,CodeInfo}) = method.constprop == 0x02
     if isa(ft, Const)
         return ft.val
     elseif isconstType(ft)
-        return ft.parameters[1]
+        return type_parameter(ft)
     elseif issingletontype(ft)
         return ft.instance
     end
@@ -222,12 +220,10 @@ is_no_constprop(method::Union{Method,CodeInfo}) = method.constprop == 0x02
 end
 
 @nospecializeinfer function maybe_singleton_const(@nospecialize(t))
-    if isa(t, DataType)
-        if issingletontype(t)
-            return Const(t.instance)
-        elseif isconstType(t)
-            return Const(t.parameters[1])
-        end
+    if isa(t, DataType) && issingletontype(t)
+        return Const(t.instance)
+    elseif isconstType(t)
+        return Const(type_parameter(t))
     end
     return t
 end
@@ -267,8 +263,93 @@ function foreach_anyssa(@specialize(f), @nospecialize(stmt))
     end
 end
 
+# Uses of each SSA value, in compressed-sparse-row form: the uses of ssa `i` are
+# `data[offsets[i]:offsets[i+1]-1]`. Entries are use occurrences, not distinct
+# statement indices, so a statement using the same value twice lists its line
+# twice; harmless for the consumers (`isempty` and idempotent block re-enqueue).
+struct SSAUses
+    offsets::Vector{Int}
+    data::Vector{Int}
+end
+
+# Non-escaping view over one value's uses; supports `isempty` and iteration.
+struct SSAUseList
+    data::Vector{Int}
+    start::Int
+    stop::Int
+end
+
+@inline function getindex(uses::SSAUses, i::Int)
+    offsets = uses.offsets
+    return SSAUseList(uses.data, offsets[i], offsets[i+1] - 1)
+end
+
+@inline isempty(l::SSAUseList) = l.stop < l.start
+@inline length(l::SSAUseList) = l.stop - l.start + 1
+@inline function iterate(l::SSAUseList, i::Int = l.start)
+    i > l.stop && return nothing
+    return (l.data[i], i + 1)
+end
+
 function find_ssavalue_uses(body::Vector{Any}, nvals::Int)
-    uses = BitSet[ BitSet() for _ = 1:nvals ]
+    # count uses per value
+    counts = zeros(Int, nvals)
+    foreach_ssavalue_use(body) do id::Int, _line::Int
+        counts[id] += 1
+    end
+    # prefix-sum the counts into row pointers
+    offsets = Vector{Int}(undef, nvals + 1)
+    tot = 1
+    for i = 1:nvals
+        offsets[i] = tot
+        tot += counts[i]
+    end
+    offsets[nvals + 1] = tot
+    # scatter line numbers into `data`, reusing `counts` as write cursors
+    data = Vector{Int}(undef, tot - 1)
+    fill!(counts, 0)
+    foreach_ssavalue_use(body) do id::Int, line::Int
+        data[offsets[id] + counts[id]] = line
+        counts[id] += 1
+    end
+    return SSAUses(offsets, data)
+end
+
+# The statements that define each slot (`x = ...` or `NewvarNode(x)`), in the same
+# compressed-sparse-row form as `SSAUses`, with each slot's statements in order.
+function find_slot_defs(body::Vector{Any}, nslots::Int)
+    offsets = zeros(Int, nslots + 1)
+    for e in body
+        id = slot_def_id(e)
+        id == 0 || (offsets[id + 1] += 1)
+    end
+    offsets[1] = 1
+    for i = 1:nslots
+        offsets[i + 1] += offsets[i]
+    end
+    data = Vector{Int}(undef, offsets[nslots + 1] - 1)
+    cursors = offsets[1:nslots]
+    for line = 1:length(body)
+        id = slot_def_id(body[line])
+        id == 0 && continue
+        data[cursors[id]] = line
+        cursors[id] += 1
+    end
+    return SSAUses(offsets, data)
+end
+
+function slot_def_id(@nospecialize e)
+    if isexpr(e, :(=))
+        lhs = e.args[1]
+        isa(lhs, SlotNumber) && return slot_id(lhs)
+    elseif isa(e, NewvarNode)
+        return slot_id(e.slot)
+    end
+    return 0
+end
+
+# Call `f(ssa_id, line)` for each SSA value used as an operand in `body`.
+function foreach_ssavalue_use(@specialize(f), body::Vector{Any})
     for line in 1:length(body)
         e = body[line]
         if isa(e, ReturnNode)
@@ -278,17 +359,17 @@ function find_ssavalue_uses(body::Vector{Any}, nvals::Int)
             e = e.cond
         end
         if isa(e, SSAValue)
-            push!(uses[e.id], line)
+            f(e.id, line)
         elseif isa(e, Expr)
-            find_ssavalue_uses!(uses, e, line)
+            foreach_ssavalue_use(f, e, line)
         elseif isa(e, PhiNode)
-            find_ssavalue_uses!(uses, e, line)
+            foreach_ssavalue_use(f, e, line)
         end
     end
-    return uses
+    return nothing
 end
 
-function find_ssavalue_uses!(uses::Vector{BitSet}, e::Expr, line::Int)
+function foreach_ssavalue_use(@specialize(f), e::Expr, line::Int)
     head = e.head
     is_meta_expr_head(head) && return
     skiparg = (head === :(=))
@@ -296,22 +377,24 @@ function find_ssavalue_uses!(uses::Vector{BitSet}, e::Expr, line::Int)
         if skiparg
             skiparg = false
         elseif isa(a, SSAValue)
-            push!(uses[a.id], line)
+            f(a.id, line)
         elseif isa(a, Expr)
-            find_ssavalue_uses!(uses, a, line)
+            foreach_ssavalue_use(f, a, line)
         end
     end
+    return nothing
 end
 
-function find_ssavalue_uses!(uses::Vector{BitSet}, e::PhiNode, line::Int)
+function foreach_ssavalue_use(@specialize(f), e::PhiNode, line::Int)
     values = e.values
     for i = 1:length(values)
         isassigned(values, i) || continue
         val = values[i]
         if isa(val, SSAValue)
-            push!(uses[val.id], line)
+            f(val.id, line)
         end
     end
+    return nothing
 end
 
 # using a function to ensure we can infer this
@@ -326,24 +409,30 @@ end
 
 inlining_enabled() = (JLOptions().can_inline == 1)
 
+function is_user_module(m::Module)
+    m = moduleroot(m)
+    m === Core && return false
+    isdefined(Main, :Base) && m === Main.Base && return false
+    return true
+end
+
 function instrumentation_enabled(m::Module, only_if_affects_optimizer::Bool)
-    generating_output() && return false # don't alter caches
+    if generating_output()
+        # an image is instrumented for every scope or not at all
+        # (jl_image_coverage_config), and the scope is applied when its counters
+        # are registered; the generating process itself is not instrumented
+        return only_if_affects_optimizer && ccall(:jl_image_coverage_config, UInt8, ()) != 0
+    end
     cov = JLOptions().code_coverage
     if cov == 1 # user
-        m = moduleroot(m)
-        m === Core && return false
-        isdefined(Main, :Base) && m === Main.Base && return false
-        return true
+        return is_user_module(m)
     elseif cov == 2 # all
         return true
     end
     if !only_if_affects_optimizer
         log = JLOptions().malloc_log
         if log == 1 # user
-            m = moduleroot(m)
-            m === Core && return false
-            isdefined(Main, :Base) && m === Main.Base && return false
-            return true
+            return is_user_module(m)
         elseif log == 2 # all
             return true
         end
@@ -358,6 +447,6 @@ function inbounds_option()
     return :off
 end
 
-is_asserts() = ccall(:jl_is_assertsbuild, Cint, ()) == 1
+is_asserts() = !iszero(ccall(:jl_is_assertsbuild, Int8, ()))
 
 _time_ns() = ccall(:jl_hrtime, UInt64, ())

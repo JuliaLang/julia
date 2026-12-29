@@ -13,11 +13,16 @@
 #include <string.h>
 
 // https://stackoverflow.com/a/33799784/751061
-static void print_str_escape_json(ios_t *stream, const char *s, size_t len) JL_NOTSAFEPOINT
+void print_str_escape_json(ios_t *stream, const char *s, size_t len) JL_NOTSAFEPOINT
 {
     ios_putc('"', stream);
+    size_t start = 0; // start of the characters that are not written yet
     for (size_t i = 0; i < len; i++) {
         char c = s[i];
+        if (((unsigned char)c > '\x1f') & (c != '"') & (c != '\\'))
+            continue;
+        ios_write(stream, &s[start], i - start);
+        start = i + 1;
         switch (c) {
         case '"':  ios_write(stream, "\\\"", 2); break;
         case '\\': ios_write(stream, "\\\\", 2); break;
@@ -26,15 +31,10 @@ static void print_str_escape_json(ios_t *stream, const char *s, size_t len) JL_N
         case '\n': ios_write(stream, "\\n",  2); break;
         case '\r': ios_write(stream, "\\r",  2); break;
         case '\t': ios_write(stream, "\\t",  2); break;
-        default:
-            if (('\x00' <= c) & (c <= '\x1f')) {
-                ios_printf(stream, "\\u%04x", (int)(unsigned char)c);
-            }
-            else {
-                ios_putc(c, stream);
-            }
+        default:   ios_printf(stream, "\\u%04x", (int)(unsigned char)c);
         }
     }
+    ios_write(stream, &s[start], len - start);
     ios_putc('"', stream);
 }
 
@@ -181,6 +181,7 @@ typedef struct {
     size_t internal_root_idx; // node index of the internal root node
     size_t _gc_root_idx; // node index of the GC roots node
     size_t _gc_finlist_root_idx; // node index of the GC finlist roots node
+    size_t _gc_image_node_idx; // node index of the combined [image] node
 } HeapSnapshot;
 
 // global heap snapshot, mutated by garbage collector
@@ -339,11 +340,33 @@ static void _add_synthetic_root_entries(HeapSnapshot *snapshot) JL_NOTSAFEPOINT
         snapshot->_gc_finlist_root_idx // to
     };
     serialize_edge(snapshot, root_to_gc_finlist_roots);
+
+    // Add a synthetic node representing all sysimage/pkgimage objects.
+    // Image objects are permanently marked and never traced by the GC mark
+    // phase, so we collapse them into a single node rather than recording
+    // their internal structure.
+    snapshot->_gc_image_node_idx = snapshot->num_nodes;
+    Node gc_image_node = {
+        (uint8_t)st_find_or_create(&snapshot->node_types, "synthetic"),
+        st_find_or_serialize(&snapshot->names, snapshot->strings, "[image]"), // name
+        snapshot->_gc_image_node_idx, // id
+        0, // size (image memory is not GC-managed)
+        0, // size_t trace_node_id (unused)
+        0 // int detachedness;  // 0 - unknown,  1 - attached;  2 - detached
+    };
+    serialize_node(snapshot, gc_image_node);
+    Edge root_to_image = {
+        (uint8_t)st_find_or_create(&snapshot->edge_types, "internal"),
+        st_find_or_serialize(&snapshot->names, snapshot->strings, "[image]"), // edge label
+        snapshot->internal_root_idx, // from
+        snapshot->_gc_image_node_idx // to
+    };
+    serialize_edge(snapshot, root_to_image);
 }
 
 // mimicking https://github.com/nodejs/node/blob/5fd7a72e1c4fbaf37d3723c4c81dce35c149dc84/deps/v8/src/profiler/heap-snapshot-generator.cc#L597-L597
 // returns the index of the new node
-size_t record_node_to_gc_snapshot(jl_value_t *a) JL_NOTSAFEPOINT
+static size_t record_node_to_gc_snapshot(jl_value_t *a) JL_NOTSAFEPOINT
 {
     size_t idx;
     if (!snapshot_insert_node(g_snapshot, a, &idx))
@@ -351,6 +374,7 @@ size_t record_node_to_gc_snapshot(jl_value_t *a) JL_NOTSAFEPOINT
 
     ios_t str_;
     int ios_need_close = 0;
+    int unbounded_name = 0;
 
     // Insert a new Node
     size_t self_size = 0;
@@ -362,6 +386,9 @@ size_t record_node_to_gc_snapshot(jl_value_t *a) JL_NOTSAFEPOINT
     if (jl_is_string(a)) {
         node_type = "String";
         name = gc_heap_snapshot_redact_data ? "<redacted>" : jl_string_data(a);
+        // the contents have no size bound: write them out without copying them
+        // into the `names` table, at the cost of duplicates in the output
+        unbounded_name = !gc_heap_snapshot_redact_data;
         self_size = jl_string_len(a);
     }
     else if (jl_is_symbol(a)) {
@@ -383,6 +410,20 @@ size_t record_node_to_gc_snapshot(jl_value_t *a) JL_NOTSAFEPOINT
         node_type = "jl_task_t";
         name = "Task";
         self_size = sizeof(jl_task_t);
+    }
+    else if (jl_is_cancel_source(a)) {
+        // variable-sized: one link entry per parent follows the fixed fields
+        node_type = "jl_cancel_source_t";
+        name = "CancellationTokenSource";
+        self_size = sizeof(jl_cancel_source_t) +
+                    ((jl_cancel_source_t*)a)->nparents * sizeof(jl_cancel_parent_link_t);
+    }
+    else if (jl_is_wait_entry(a)) {
+        // variable-sized: one wait slot per waitable follows the fixed fields
+        node_type = "jl_wait_entry_t";
+        name = "WaitEntryN";
+        self_size = sizeof(jl_wait_entry_t) +
+                    ((jl_wait_entry_t*)a)->nslots * sizeof(jl_wait_slot_t);
     }
     else if (jl_is_datatype(a)) {
         ios_need_close = 1;
@@ -410,7 +451,7 @@ size_t record_node_to_gc_snapshot(jl_value_t *a) JL_NOTSAFEPOINT
             jl_genericmemory_t *mem = (jl_genericmemory_t*)a;
             int how = jl_genericmemory_how(mem);
             if (how != JL_GENERICMEMORY_STRINGOWNED && how != JL_GENERICMEMORY_MALLOCD) {
-                // Memory's that are string-owned or point to foreign memory have
+                // `Memory`s that are string-owned or point to foreign memory have
                 // explicit snapshot edges to pointee data. Otherwise the array
                 // contents are treated as part of the Memory itself.
                 self_size += jl_genericmemory_nbytes(mem);
@@ -429,7 +470,8 @@ size_t record_node_to_gc_snapshot(jl_value_t *a) JL_NOTSAFEPOINT
 
     Node node = {
         (uint32_t)st_find_or_create(&g_snapshot->node_types, node_type), // size_t type;
-        st_serialize(&g_snapshot->names, g_snapshot->strings, name), // size_t name;
+        unbounded_name ? st_serialize(&g_snapshot->names, g_snapshot->strings, name)
+                       : st_find_or_serialize(&g_snapshot->names, g_snapshot->strings, name), // size_t name;
         (size_t)a,     // size_t id;
         // We add 1 to self-size for the type tag that all heap-allocated objects have.
         // Also because the Chrome Snapshot viewer ignores size-0 leaves!
@@ -442,6 +484,18 @@ size_t record_node_to_gc_snapshot(jl_value_t *a) JL_NOTSAFEPOINT
     if (ios_need_close)
         ios_close(&str_);
 
+    // Image objects are permanently marked and never traced by the GC mark
+    // phase, so they would otherwise appear as orphan nodes. Root them under
+    // the synthetic [image] node with a label indicating which image they belong to.
+    if (jl_object_in_image(a)) {
+        jl_value_t *top_mod = jl_object_top_module(a);
+        const char *label = "[image]";
+        if (top_mod != (jl_value_t*)jl_nothing && jl_is_module((jl_module_t*)top_mod))
+            label = jl_symbol_name_(((jl_module_t*)top_mod)->name);
+        _record_gc_just_edge("internal", g_snapshot->_gc_image_node_idx, idx,
+                             st_find_or_serialize(&g_snapshot->names, g_snapshot->strings, label));
+    }
+
     return idx;
 }
 
@@ -453,7 +507,7 @@ static size_t record_pointer_to_gc_snapshot(void *a, size_t bytes, const char *n
 
     Node node = {
         (uint32_t)st_find_or_create(&g_snapshot->node_types, "object"), // size_t type;
-        st_serialize(&g_snapshot->names, g_snapshot->strings, name), // size_t name;
+        st_find_or_serialize(&g_snapshot->names, g_snapshot->strings, name), // size_t name;
         (size_t)a,     // size_t id;
         bytes,         // size_t self_size;
         0,             // size_t trace_node_id (unused)
@@ -495,7 +549,7 @@ static void _fieldpath_for_slot(void *obj, void *slot, ios_t *result) JL_NOTSAFE
 void _gc_heap_snapshot_record_root(jl_value_t *root, char *name) JL_NOTSAFEPOINT
 {
     size_t to_node_idx = record_node_to_gc_snapshot(root);
-    size_t edge_label = st_serialize(&g_snapshot->names, g_snapshot->strings, name);
+    size_t edge_label = st_find_or_serialize(&g_snapshot->names, g_snapshot->strings, name);
 
     _record_gc_just_edge("internal", g_snapshot->internal_root_idx, to_node_idx, edge_label);
 }
@@ -503,7 +557,7 @@ void _gc_heap_snapshot_record_root(jl_value_t *root, char *name) JL_NOTSAFEPOINT
 void _gc_heap_snapshot_record_gc_roots(jl_value_t *root, char *name) JL_NOTSAFEPOINT
 {
     size_t to_node_idx = record_node_to_gc_snapshot(root);
-    size_t edge_label = st_serialize(&g_snapshot->names, g_snapshot->strings, name);
+    size_t edge_label = st_find_or_serialize(&g_snapshot->names, g_snapshot->strings, name);
 
     _record_gc_just_edge("internal", g_snapshot->_gc_root_idx, to_node_idx, edge_label);
 }
@@ -521,7 +575,7 @@ void _gc_heap_snapshot_record_finlist(jl_value_t *obj, size_t index) JL_NOTSAFEP
 // Each task points at a stack frame, which points at the stack frame of
 // the function it's currently calling, forming a linked list.
 // Stack frame nodes point at the objects they have as local variables.
-size_t _record_stack_frame_node(HeapSnapshot *snapshot, void *frame) JL_NOTSAFEPOINT
+static size_t _record_stack_frame_node(HeapSnapshot *snapshot, void *frame) JL_NOTSAFEPOINT
 {
     size_t idx;
     if (!snapshot_insert_node(g_snapshot, frame, &idx))
