@@ -927,6 +927,11 @@ end
     @test sum(0:100) == 5050
     @test sum(-100:100) == 0
     @test sum(0:2:100) == 2550
+    # the sum of a `StepRangeLen` of small integers may not fit in the element type
+    @test @inferred(sum(range(0x00, length=0xff))) === UInt(32385)
+    @test @inferred(sum(Int8(1) .* (Int8(1):Int8(100)))) === 5050
+    @test sum(StepRangeLen{UInt8,UInt8,UInt8,UInt8}(0x64, 0x01, 0x0a)) === UInt(1045)
+    @test_throws InexactError sum(range(0xff, length=0x02)) # the last element does not fit
 end
 @testset "overflowing sums (see #5798)" begin
     if Sys.WORD_SIZE == 64

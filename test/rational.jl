@@ -770,6 +770,9 @@ end
         @test_throws ArgumentError gcd(T(1)//T(1), T(1)//T(0))
         @test_throws ArgumentError gcd(T(1)//T(0), T(0)//T(1))
     end
+
+    # the numerators over the common denominator do not fit
+    @test_throws OverflowError gcdx(Int8(100)//Int8(1), Int8(7)//Int8(3))
 end
 
 @testset "gcdx for 1 and 3+ arguments" begin

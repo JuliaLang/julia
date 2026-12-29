@@ -2407,6 +2407,10 @@ end
     @test rotl90(a,4) == a
     @test rotr90(a,4) == a
     @test rot180(a,2) == a
+    u = UpperTriangular([1 2; 0 3])
+    @test rot180(u) == rotl90(u, 2) == rotr90(u, 2) == [3 0; 2 1]
+    @test rot180(Diagonal([1, 2])) == Diagonal([2, 1])
+    @test rot180(Diagonal([π, π])) isa Diagonal
 end
 
 # issue #9648

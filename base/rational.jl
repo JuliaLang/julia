@@ -667,7 +667,7 @@ function gcdx(x::Rational, y::Rational)
         a = ifelse(iszero(x.den), one(c.den), c.den)
         b = ifelse(iszero(y.den), one(c.den), c.den)
     else
-        idiv(x, c) = div(x.num, c.num) * div(c.den, x.den)
+        idiv(x, c) = checked_mul(div(x.num, c.num), div(c.den, x.den))
         _, a, b = gcdx(idiv(x, c), idiv(y, c))
     end
     c, a, b
