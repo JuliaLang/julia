@@ -871,11 +871,21 @@ end
 
 @testset "Specific algorithms" begin
     let
+        legacy_tree = Base.Sort.SubArrayOptimization(
+            Base.Sort.MissingOptimization(
+                Base.Sort.BoolOptimization(
+                    Base.Sort.Small{10}(
+                        Base.Sort.IEEEFloatOptimization(
+                            Base.Sort.IsUIntMappable(
+                                Base.Sort._DEFAULT_UINT_ALG,
+                                Base.Sort.StableCheckSorted(
+                                    Base.Sort.ScratchQuickSort())))))))
+
         requires_uint_mappable = Union{Base.Sort.RadixSort, Base.Sort.ConsiderRadixSort,
             Base.Sort.CountingSort, Base.Sort.ConsiderCountingSort,
-            typeof(Base.Sort._DEFAULT_ALGORITHMS_FOR_VECTORS.next.next.next.big.next.yes),
-            typeof(Base.Sort._DEFAULT_ALGORITHMS_FOR_VECTORS.next.next.next.big.next.yes.big),
-            typeof(Base.Sort._DEFAULT_ALGORITHMS_FOR_VECTORS.next.next.next.big.next.yes.big.next)}
+            typeof(Base.Sort._DEFAULT_UINT_ALG),
+            typeof(Base.Sort._DEFAULT_UINT_ALG.big),
+            typeof(Base.Sort._DEFAULT_UINT_ALG.big.next)}
 
         function test_alg(kw, alg, float=true)
             for order in [Base.Forward, Base.Reverse, Base.By(x -> x^2)]
@@ -916,6 +926,12 @@ end
         end
 
         test_alg_rec(Base.Sort._DEFAULT_ALGORITHMS_FOR_VECTORS)
+        test_alg_rec(legacy_tree)
+
+        # BoolOptimization must return scratch (not v) even when false and true compare equal
+        b = [true, false, true]
+        @test Base.Sort._sort!(b, Base.Sort.BoolOptimization(InsertionSort), Base.Order.Lt((x, y) -> false), (;)) === nothing
+        @test Base.Sort._sort!(b, Base.Sort.InitialOptimizations(InsertionSort), Base.Order.Lt((x, y) -> false), (;)) === nothing
     end
 end
 
