@@ -596,7 +596,7 @@ function finddoc(λ, mod::Module, def::Expr; expand_toplevel::Bool=false)
     else
         if expand_toplevel && isexpr(def, :toplevel)
             for i = 1:length(def.args)
-                def.args[i] = macroexpand(mod, def.args[i])
+                def.args[i] = macroexpand(mod, def.args[i]; legacyscope=true)
             end
         end
         found = false
@@ -698,7 +698,7 @@ function docm(source::LineNumberNode, mod::Module, meta, ex, define::Bool = true
     @nospecialize meta ex
     # Some documented expressions may be decorated with macro calls which obscure the actual
     # expression. Expand the macro calls.
-    x = macroexpand(mod, ex)
+    x = macroexpand(mod, ex; legacyscope=true)
     return _docm(source, mod, meta, x, define)
 end
 
