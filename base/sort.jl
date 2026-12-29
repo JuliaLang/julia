@@ -471,35 +471,24 @@ insorted(x, v::AbstractVector; kw...) = !isempty(searchsorted(v, x; kw...))
 ## Alternative keyword management
 
 macro getkw(syms...)
-    Expr(:block, (begin
+    block = Expr(:block)
+    for sym in syms
         getter = getproperty(Sort, Symbol(:_, sym))
-        if sym === :scratch || sym === :legacy_dispatch_entry
-            :($(esc(:((kw, $sym) = $getter(kw)))))
-        else
-            :($(esc(:((kw, $sym) = $getter(v, kw)))))
-        end
-    end for sym in syms)...)
+        v = sym in (:scratch, :legacy_dispatch_entry) ? nothing : :v
+        push!(block.args, :((kw, $sym) = $getter($v, kw)))
+    end
+    esc(block)
 end
 
 for (sym, exp, type) in [
         (:lo, :(firstindex(v)), Integer),
         (:hi, :(lastindex(v)),  Integer),
         (:mn, :(throw(ArgumentError("mn is needed but has not been computed"))), :(eltype(v))),
-        (:mx, :(throw(ArgumentError("mx is needed but has not been computed"))), :(eltype(v)))]
-    usym = Symbol(:_, sym)
-    @eval @inline function $usym(v, kw)
-        # using missing instead of nothing because scratch could === nothing.
-        res = get(kw, $(Expr(:quote, sym)), missing)
-        res !== missing && return kw, res::$type
-        $sym = $exp
-        (;kw..., $sym), $sym::$type
-    end
-end
-for (sym, exp, type) in [
+        (:mx, :(throw(ArgumentError("mx is needed but has not been computed"))), :(eltype(v))),
         (:scratch, nothing, :(Union{Nothing, Vector})), # could have different eltype
         (:legacy_dispatch_entry, nothing, Union{Nothing, Algorithm})]
     usym = Symbol(:_, sym)
-    @eval @inline function $usym(kw)
+    @eval @inline function $usym(v, kw)
         # using missing instead of nothing because scratch could === nothing.
         res = get(kw, $(Expr(:quote, sym)), missing)
         res !== missing && return kw, res::$type
@@ -540,7 +529,7 @@ end
 ## sorting algorithm components ##
 
 """
-    _sort!(v::AbstractVector, a::Base.Sort.Algorithm, o::Base.Order.Ordering, kw; t, offset)
+    _sort!(v::AbstractVector, a::Base.Sort.Algorithm, o::Base.Order.Ordering, kw)
 
 An internal function that sorts `v` using the algorithm `a` under the ordering `o`,
 subject to specifications provided in `kw` (such as `lo` and `hi` in which case it only
@@ -555,10 +544,6 @@ no scratch space is present.
 A returned scratch space will be a `Vector{T}` where `T` is usually the eltype of `v`. There
 are some exceptions, for example if `eltype(v) == Union{Missing, T}` then the scratch space
 may be a `Vector{T}` due to `MissingOptimization` changing the eltype of `v` to `T`.
-
-`t` is an appropriate scratch space for the algorithm at hand, to be accessed as
-`t[i + offset]`. `t` is used for an algorithm to pass a scratch space back to itself in
-internal or recursive calls.
 """
 function _sort! end
 
@@ -1167,13 +1152,7 @@ end
 function _sort!(v::AbstractVector, a::ScratchQuickSort, o::Ordering, kw)
     @getkw lo hi scratch
     hi < lo && return scratch
-    if hi - lo <= SMALL_THRESHOLD
-        if a.next isa InsertionSortAlg
-            insertion_sort!(v, lo, hi, o)
-            return scratch
-        end
-        return _sort!(v, a.next, o, (;kw..., lo, hi))
-    end
+    hi - lo <= SMALL_THRESHOLD && return _sort!(v, a.next, o, kw)
     scratch, t = make_scratch(scratch, eltype(v), hi-lo+1)
     offset = 1 - lo
     sub_kw = a.next isa InsertionSortAlg ? nothing : (;kw..., scratch)
