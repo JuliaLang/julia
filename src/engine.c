@@ -66,6 +66,7 @@ static reservation_info_t *try_insert_reservation(infer_key_t key, reservation_i
 jl_code_instance_t *jl_engine_reserve(jl_method_instance_t *mi, jl_value_t *owner)
 {
     jl_task_t *ct = jl_current_task;
+    jl_typeinf_timing_compiles();
     ct->ptls->engine_nqueued++; // disables finalizers until inference is finished on this method graph
     jl_code_instance_t *ci = jl_new_codeinst_uninit(mi, owner); // allocate a placeholder
     JL_GC_PUSH1(&ci);

@@ -1733,6 +1733,8 @@ function register_restored_modules(sv::SimpleVector, pkg::PkgId, path::String; i
     # up looking at the cache path during the init callback.
     get!(PkgOrigin, pkgorigins, pkg).cachepath = path
 
+    CodeCache.on_load() # before `__init__` runs, which may use saved code
+
     inits = sv[2]::Vector{Any}
     if !isempty(inits)
         unlock(require_lock) # temporarily _unlock_ during these callbacks
@@ -3099,12 +3101,24 @@ See also: [Command-line Interface](@ref cli) for the `--trace-eval` option.
 """
 TRACE_EVAL::Union{Symbol,Nothing} = nothing
 
+# Count the time `ex` takes as loading time; nested uses count once.
+macro time_load(ex)
+    quote
+        local t = ccall(:jl_load_timing_begin, UInt64, ())
+        try
+            $(esc(ex))
+        finally
+            ccall(:jl_load_timing_end, Cvoid, (UInt64,), t)
+        end
+    end
+end
+
 function require(into::Module, mod::Symbol)
     world = _require_world_age[]
     if world == typemax(UInt)
         world = get_world_counter()
     end
-    return Compiler.@zone "LOAD_Require" invoke_in_world(world, __require, into, mod)
+    @time_load return Compiler.@zone "LOAD_Require" invoke_in_world(world, __require, into, mod)
 end
 
 function check_for_hint(into, mod)
@@ -3238,7 +3252,7 @@ function require(uuidkey::PkgId)
     if world == typemax(UInt)
         world = get_world_counter()
     end
-    return invoke_in_world(world, __require, uuidkey)
+    @time_load return invoke_in_world(world, __require, uuidkey)
 end
 function __require(uuidkey::PkgId)
     @lock require_lock begin
@@ -3648,7 +3662,7 @@ function __require_stdlib(package_uuidkey::PkgId, ext::Union{Nothing, String}, f
         # Otherwise this would lead to awkward dependency issues by loading a package that isn't in the Project/Manifest
         error("This interactive function requires a stdlib to be loaded, and package code should instead use it directly from that stdlib.")
     end
-    @lock require_lock begin
+    @time_load @lock require_lock begin
     # the PkgId of the ext, or package if not an ext
     this_uuidkey = ext isa String ? PkgId(uuid5(package_uuidkey.uuid, ext), ext) : package_uuidkey
     env = Sys.STDLIB

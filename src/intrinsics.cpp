@@ -319,6 +319,8 @@ static Constant *julia_const_to_llvm(jl_codectx_t &ctx, jl_value_t *e)
     jl_value_t *bt = jl_typeof(e);
     if (!jl_is_pointerfree(bt))
         return NULL;
+    if (jl_has_address(e))
+        ctx.emission_context.relinkable = false;
     return julia_const_to_llvm(ctx, e, (jl_datatype_t*)bt);
 }
 

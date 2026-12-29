@@ -345,6 +345,10 @@ let
     @test isa(stats.time, Real) && stats.time >= 0
     @test isa(stats.compile_time, Real) && stats.compile_time >= 0
     @test isa(stats.recompile_time, Real) && stats.recompile_time >= 0
+    @test isa(stats.load_time, Real) && stats.load_time >= 0
+    Base64_key = Base.PkgId(Base.UUID("2a0f44e3-6c83-55bd-87e4-b1978d98bd5f"), "Base64")
+    @test 0 < (@timed Base.require_stdlib(Base64_key)).load_time
+    @test 0 < (@timed @eval using Base64).load_time
     @test stats.compile_time <= stats.time
 
     # The return type of gcstats was changed in Julia 1.4 (# 34147)
@@ -404,6 +408,8 @@ end
 @test sprint(Base.time_print, 1e9, 0, 0, 0, 333) == "  1.000000 seconds (333 lock conflicts)"
 @test sprint(Base.time_print, 1e9, 111, 0, 222, 333, 0.25e9) == "  1.000000 seconds (222 allocations: 111 bytes, 333 lock conflicts, 25.00% compilation time)"
 @test sprint(Base.time_print, 1e9, 111, 0.5e9, 222, 333, 0.25e9, 0.175e9) == "  1.000000 seconds (222 allocations: 111 bytes, 50.00% gc time, 333 lock conflicts, 25.00% compilation time: 70% of which was recompilation)"
+@test sprint(io -> Base.time_print(io, 1e9, 111, 0, 222, 0, 0.25e9; load_time = 0.5e9)) == "  1.000000 seconds (222 allocations: 111 bytes, 25.00% compilation time, 50.00% loading time)"
+@test sprint(io -> Base.time_print(io, 1e9; load_time = 0.5e9)) == "  1.000000 seconds (50.00% loading time)"
 @test sprint(Base.time_print, 1e9, 1024, 0, 1000) == "  1.000000 seconds (1.00 k allocations: 1.000 KiB)"
 @test sprint(Base.time_print, 1e9, -111, 0, -222) == "  1.000000 seconds (-222 allocations: -111 bytes)"
 

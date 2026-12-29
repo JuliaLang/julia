@@ -516,6 +516,7 @@ function repl_backend_loop(backend::REPLBackend, get_module::Function)
             # of the previous evaluation, issue #58689) a no-op. The idle wait
             # itself is not cancellable.
             Base.sigint_close_episode!()
+            idle_save = Base.CodeCache.save_when_idle()
             ast_or_func, show_value = try
                 take!(backend.repl_channel; cancel=nothing)
             catch e
@@ -525,6 +526,8 @@ function repl_backend_loop(backend::REPLBackend, get_module::Function)
                 # REPL session.
                 e isa InterruptException && continue
                 rethrow()
+            finally
+                idle_save === nothing || close(idle_save)
             end
             if show_value == -1
                 # exit flag
