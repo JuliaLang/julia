@@ -689,6 +689,13 @@ let str = """
     @test success(`$(Base.julia_cmd()) --startup-file=no -e $str`)
 end
 
+# `===` doesn't need to box such values
+either_without_box(c, x) = Core.ifelse(c, Ref{Union{Nothing,String}}(nothing)[], x)
+egal_without_box(c, d, x, y) = either_without_box(c, x) === either_without_box(d, y)
+@test !occursin("box_int64", get_llvm(egal_without_box, Tuple{Bool,Bool,Int64,Int64}))
+@test egal_without_box(false, false, Int64(1), Int64(1)) && egal_without_box(true, true, Int64(1), Int64(2))
+@test !egal_without_box(false, false, Int64(1), Int64(2)) && !egal_without_box(true, false, Int64(1), Int64(1))
+
 @noinline g37262(x) = (x ? error("intentional") : (0x1, "v", "1", ".", "2"))
 function f37262(x)
     try

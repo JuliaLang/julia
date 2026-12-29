@@ -4313,7 +4313,7 @@ static Value *emit_bitsunion_compare(jl_codectx_t &ctx, const jl_cgval_t &arg1, 
         },
         arg1.typ,
         counter);
-    assert(allunboxed); (void)allunboxed;
+    assert(allunboxed || (!arg1.Vboxed && !arg2.Vboxed)); (void)allunboxed;
     ctx.builder.SetInsertPoint(defaultBB);
     Function *trap_func = Intrinsic::getOrInsertDeclaration(
         ctx.f->getParent(),
@@ -4523,9 +4523,9 @@ static Value *emit_f_is(jl_codectx_t &ctx, const jl_cgval_t &arg1, const jl_cgva
     }
 
     // TODO: handle the case where arg1.typ is not exactly arg2.typ, or when
-    // one of these isn't union, or when the union can be pointer
-    if (arg1.TIndex && arg2.TIndex && jl_egal(arg1.typ, arg2.typ) &&
-        jl_is_uniontype(arg1.typ) && is_uniontype_allunboxed(arg1.typ))
+    // one of these isn't union, or when one of the values can be a pointer
+    if (arg1.TIndex && arg2.TIndex && jl_egal(arg1.typ, arg2.typ) && jl_is_uniontype(arg1.typ) &&
+        ((!arg1.Vboxed && !arg2.Vboxed) || is_uniontype_allunboxed(arg1.typ)))
         return emit_nullcheck_guard2(ctx, nullcheck1, nullcheck2, [&] () JL_CANSAFEPOINT {
             return emit_bitsunion_compare(ctx, arg1, arg2);
         });
