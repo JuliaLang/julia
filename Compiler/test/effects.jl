@@ -2197,3 +2197,13 @@ end
     @test !Compiler.is_better_effects(Compiler.Effects(total; nothrow=false),
                                       Compiler.Effects(total; terminates=false))
 end
+
+# a condition that is only a `Bool` the first time around the loop
+function condition_changes_type(k)
+    x = true
+    for _ in 1:k
+        x ? nothing : nothing
+        x = 1
+    end
+end
+@test !Compiler.is_nothrow(Base.infer_effects(condition_changes_type, (Int,)))
