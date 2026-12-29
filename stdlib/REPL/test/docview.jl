@@ -49,6 +49,15 @@ end
     @test occursin("Couldn't find 'mutable s'", str)
 end
 
+@testset "help corrections in narrow terminals" begin
+    # Keep the first suggestion visible even when it cannot fit after the prefix.
+    correction(cols) = sprint(REPL.print_correction, "mutable struc", Main;
+                              context=:displaysize => (24, cols))
+    @test startswith(correction(20), "Perhaps you meant\n'mutable struct'")
+    @test correction(10) == "Perhaps you meant\n'mutable struct'\n"
+    @test startswith(correction(34), "Perhaps you meant 'mutable struct'")
+end
+
 @testset "non-loaded packages in doc search" begin
     temp_package = mktempdir()
     write(joinpath(temp_package, "Project.toml"),
