@@ -11,6 +11,17 @@ function get_help_io(input, mod=Main)
 end
 get_help_standard(input) = string(eval(REPL.helpmode(IOBuffer(), input)))
 
+@testset "help for incomplete calls" begin
+    # Look up the function without evaluating the unfinished argument list.
+    @test get_help_standard("sin(") == get_help_standard("sin")
+    @test get_help_standard("map(f, xs") == get_help_standard("map")
+    @test get_help_standard("Base.map(f, g(") == get_help_standard("Base.map")
+    @test get_help_standard("sin(error(\"not evaluated\")") == get_help_standard("sin")
+    @test get_help_standard("?sin(x,") == get_help_standard("?sin")
+    @test occursin("Couldn't find", get_help_io("sin(x) + cos("))
+    @test occursin("Couldn't find", get_help_io("factory().f("))
+end
+
 @testset "symbol completion" begin
     @test startswith(get_help_io("α"), "\"α\" can be typed by \\alpha<tab>\n")
     @test startswith(get_help_io("🐨"), "\"🐨\" can be typed by \\:koala:<tab>\n")
