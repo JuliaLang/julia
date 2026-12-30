@@ -1181,7 +1181,7 @@ function copyto!(B::AbstractVecOrMat{R}, ir_dest::AbstractRange{Int}, jr_dest::A
     return B
 end
 
-@noinline _checkaxs(axd, axs) = axd == axs || throw(DimensionMismatch("axes must agree, got $axd and $axs"))
+@noinline _checkaxs(axd, axs) = axd == axs || throw(DimensionMismatch(LazyString("axes must agree, got ", axd, " and ", axs)))
 
 function copyto_axcheck!(dest, src)
     _checkaxs(axes(dest), axes(src))
