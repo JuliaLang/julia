@@ -3122,7 +3122,7 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
                 fargs_reverse = nothing
             end
             argtypes_reverse = Any[typeof(<:), argtypes[3], argtypes[2]]
-            call_reverse = abstract_call_known(interp, <:, ArgInfo(fargs_reverse, argtypes_reverse), si, vtypes, sv, max_methods)
+            call_reverse = abstract_call_known(interp, <:, ArgInfo(fargs_reverse, argtypes_reverse), si, vtypes, sv, max_methods)::Future
             return Future{CallMeta}(isready(call) && isready(call_reverse), interp, sv) do interp, sv
                 return call_reverse[]
             end
