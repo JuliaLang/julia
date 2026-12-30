@@ -159,6 +159,9 @@ function link_symbol(info::ForeignCallInfo, policy::LinkPolicy)
     return info.symbol
 end
 
+# Use `invokelatest`, so that methods of `show` that packages add cannot invalidate the caller
+show_id(id::ForeignCallID) = invokelatest(Base.repr, id)::String
+
 # Throw an `ArgumentError` if `link_policy` is invalid for the provided foreign calls
 function validate_link_policy(calls::IdDict{ForeignCallID,ForeignCallInfo},
                               link_policy::Vector{Pair{ForeignCallID,LinkPolicy}})
@@ -167,20 +170,20 @@ function validate_link_policy(calls::IdDict{ForeignCallID,ForeignCallInfo},
     for (id, policy) in link_policy
         # Count explicit `:lazy` policies when checking for duplicates.
         if in!(id, seen)
-            throw(ArgumentError("`link_policy` has the same foreign call twice: $(Base.repr(id))"))
+            throw(ArgumentError("`link_policy` has the same foreign call twice: $(show_id(id))"))
         end
         info = get(calls, id, nothing)
-        info === nothing && throw(ArgumentError("not a foreign call of the code: $(Base.repr(id))"))
+        info === nothing && throw(ArgumentError("not a foreign call of the code: $(show_id(id))"))
         if info.kind === :llvmcall
-            throw(ArgumentError("`link_policy` cannot link $(Base.repr(id)): an `llvmcall` is linked by LLVM"))
+            throw(ArgumentError("`link_policy` cannot link $(show_id(id)): an `llvmcall` is linked by LLVM"))
         end
         if info.pointer
-            throw(ArgumentError("`link_policy` cannot link $(Base.repr(id)): it calls through a pointer"))
+            throw(ArgumentError("`link_policy` cannot link $(show_id(id)): it calls through a pointer"))
         end
         policy.mode === :lazy && continue
         symbol = link_symbol(info, policy)
         if symbol === nothing
-            throw(ArgumentError("`link_policy` requires a redirect for $(Base.repr(id)) because its symbol is only known at runtime"))
+            throw(ArgumentError("`link_policy` requires a redirect for $(show_id(id)) because its symbol is only known at runtime"))
         end
         # Check the mode after redirects: two names may redirect to the same symbol.
         mode = get!(modes, symbol, policy.mode)

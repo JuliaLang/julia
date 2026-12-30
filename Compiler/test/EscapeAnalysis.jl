@@ -1752,6 +1752,13 @@ end
           hash(EscapeInfo(NoEscape(), IndexableFields(2)))
     @test hash(EscapeInfo(NoEscape(), Unindexable())) ==
           hash(EscapeInfo(NoEscape(), Unindexable()))
+    # elements are compared by identity, in any order
+    x, y = Ref(1), Ref(1)
+    ainfo(xs...) = EscapeInfo(NoEscape(), Unindexable(union!(Base.IdSet{Any}(), xs)))
+    @test ainfo(x, y) == ainfo(y, x)
+    @test hash(ainfo(x, y)) == hash(ainfo(y, x))
+    @test ainfo(x) != ainfo(y)
+    @test hash(ainfo(x)) != hash(ainfo(y))
     @test allunique(hash.([NoEscape(), ArgEscape(), ReturnEscape(1), ThrownEscape(1),
                            AllEscape(), EscapeInfo(NoEscape(), IndexableFields(2)),
                            EscapeInfo(NoEscape(), Unindexable())]))

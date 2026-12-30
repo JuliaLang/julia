@@ -218,6 +218,16 @@ x::EscapeInfo == y::EscapeInfo = begin
     return true
 end
 
+const hashai_seed = 0x5d1c7a93b46e02f9 % UInt
+# `AInfo` compares its elements by identity, so do not call `hash` for elements of any type
+function hash_ainfo(info::AInfo, h::UInt)
+    elements = hashai_seed # distinguishes an empty set from `false`
+    for x in info
+        elements ⊻= Base.objectid(x)
+    end
+    return hash(elements, h)
+end
+
 const hashei_seed = 0x2fe2deaeb40ac445 % UInt
 function hash(x::EscapeInfo, h::UInt)
     h ⊻= hashei_seed
@@ -228,9 +238,11 @@ function hash(x::EscapeInfo, h::UInt)
     if isa(xa, Bool)
         h = hash(xa, h)
     elseif isa(xa, IndexableFields)
-        h = hash(xa.infos, h)
+        for info in xa.infos
+            h = hash_ainfo(info, h)
+        end
     else
-        h = hash((xa::Unindexable).info, h)
+        h = hash_ainfo((xa::Unindexable).info, h)
     end
     h = hash(x.Liveness, h)
     return h
