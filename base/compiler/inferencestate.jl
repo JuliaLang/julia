@@ -248,7 +248,7 @@ mutable struct InferenceState
     function InferenceState(result::InferenceResult, src::CodeInfo, cache::Symbol,
                             interp::AbstractInterpreter)
         linfo = result.linfo
-        world = get_world_counter(interp)
+        world = get_world_counter(interp)::UInt
         def = linfo.def
         mod = isa(def, Method) ? def.module : def
         sptypes = sptypes_from_meth_instance(linfo)

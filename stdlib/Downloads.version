@@ -1,4 +1,4 @@
 DOWNLOADS_BRANCH = release-1.10
-DOWNLOADS_SHA1 = d4b89b1e595f6123a11ea9f0d73db9b6744ed90d
+DOWNLOADS_SHA1 = bf0d36f8c9f7dd21c9535e69f2f0aad8383c7677
 DOWNLOADS_GIT_URL := https://github.com/JuliaLang/Downloads.jl.git
 DOWNLOADS_TAR_URL = https://api.github.com/repos/JuliaLang/Downloads.jl/tarball/$1

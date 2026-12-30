@@ -114,7 +114,7 @@ function InliningState(sv::InferenceState, interp::AbstractInterpreter)
     return InliningState(edges, sv.world, interp)
 end
 function InliningState(interp::AbstractInterpreter)
-    return InliningState(Any[], get_world_counter(interp), interp)
+    return InliningState(Any[], get_world_counter(interp)::UInt, interp)
 end
 
 # get `code_cache(::AbstractInterpreter)` from `state::InliningState`

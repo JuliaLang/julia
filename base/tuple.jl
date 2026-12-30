@@ -219,7 +219,7 @@ function _tuple_unique_fieldtypes(@nospecialize t)
         union!(types, _tuple_unique_fieldtypes(rewrap_unionall(t´.a, t)))
         union!(types, _tuple_unique_fieldtypes(rewrap_unionall(t´.b, t)))
     else
-        for ti in (t´::DataType).parameters
+        for ti in (t´::DataType).parameters::Core.SimpleVector
             push!(types, rewrap_unionall(unwrapva(ti), t))
         end
     end
