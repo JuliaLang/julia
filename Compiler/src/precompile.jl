@@ -282,7 +282,13 @@ function enqueue_specializations!(all::Bool, newmethods, worklist)
         end
 
         # Check for special methods that should always be compiled
-        if (method.name === :__init__ || isdefined(method, :ccallable)) && isdispatchtuple(method.sig)
+        always = isdefined(method, :ccallable)
+        if !always && method.name === :__init__
+            # `__init__` is always compiled, unless its module opts out of compilation
+            setting = ccall(:jl_get_module_compile, Cint, (Any,), method.module)
+            always = setting != JL_OPTIONS_COMPILE_OFF && setting != JL_OPTIONS_COMPILE_MIN
+        end
+        if always && isdispatchtuple(method.sig)
             # Get method instance for __init__ methods and @ccallable functions
             mi = specialize_method(method, method.sig, Core.svec())::MethodInstance
             push!(worklist, mi)
@@ -310,6 +316,12 @@ function enqueue_specialization!(all::Bool, worklist, mi::MethodInstance)
     if mi.precompile
         push!(worklist, mi)
         return true
+    end
+    def = mi.def
+    if def isa Method
+        # skip modules that opt out of compilation
+        setting = ccall(:jl_get_module_compile, Cint, (Any,), def.module)
+        (setting == JL_OPTIONS_COMPILE_OFF || setting == JL_OPTIONS_COMPILE_MIN) && return true
     end
     codeinst = isdefined(mi, :cache) ? mi.cache : nothing
     while codeinst !== nothing
