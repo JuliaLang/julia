@@ -1,0 +1,51 @@
+Fix overflow in ELF section table bounds check
+https://github.com/libunwind/libunwind/commit/e744f4449ed79e08096b6383be6fc081169b0526
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: J-P Nurmi <jpnurmi@gmail.com>
+Date: Thu, 27 Aug 2026 12:11:30 +0200
+Subject: [PATCH] Fix overflow in ELF section table bounds check
+
+The section count and entry size are 16-bit ELF fields, so integer
+promotion evaluates their product as int. Large values can overflow
+before the result is converted to the section offset type.
+
+Calculate the product as size_t and compare it against the remaining
+image size. This also avoids overflow when adding the table size to the
+section offset.
+
+Reported by CodeQL:
+
+> [!WARNING]
+> ### Multiplication result converted to larger type
+> Multiplication result may overflow 'int' before it is converted to 'unsigned long'.
+
+https://codeql.github.com/codeql-query-help/cpp/cpp-integer-multiplication-cast-to-long/
+
+(cherry picked from commit e744f4449ed79e08096b6383be6fc081169b0526)
+---
+ src/elfxx.c | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/src/elfxx.c b/src/elfxx.c
+index 7d15accb..6e504d60 100644
+--- a/src/elfxx.c
++++ b/src/elfxx.c
+@@ -67,12 +67,14 @@ elf_w (section_table) (const struct elf_image *ei)
+ {
+   Elf_W (Ehdr) *ehdr = ei->image;
+   Elf_W (Off) soff;
++  size_t table_size;
+ 
+   soff = ehdr->e_shoff;
+-  if (soff + ehdr->e_shnum * ehdr->e_shentsize > ei->size)
++  table_size = (size_t) ehdr->e_shnum * ehdr->e_shentsize;
++  if (soff > ei->size || table_size > ei->size - (size_t) soff)
+     {
+-      Debug (1, "section table outside of image? (%lu > %lu)\n",
+-             (unsigned long) (soff + ehdr->e_shnum * ehdr->e_shentsize),
++      Debug (1, "section table outside of image? (%lu + %lu > %lu)\n",
++             (unsigned long) soff, (unsigned long) table_size,
+              (unsigned long) ei->size);
+       return NULL;
+     }

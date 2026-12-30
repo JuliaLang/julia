@@ -1,0 +1,29 @@
+riscv: Fix dwarf_getfp return value
+https://github.com/libunwind/libunwind/commit/fb57bc8e0bc5d4cfe940df0be64ed8f3475711e0
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Adam Lackorzynski <adam@l4re.org>
+Date: Thu, 2 Apr 2026 23:29:13 +0200
+Subject: [PATCH] riscv: Fix dwarf_getfp return value
+
+"val" is already a pointer, pointing to the storage where the return
+value shall be put. Do not take another pointer to the pointer.
+
+(cherry picked from commit fb57bc8e0bc5d4cfe940df0be64ed8f3475711e0)
+---
+ include/tdep-riscv/libunwind_i.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/include/tdep-riscv/libunwind_i.h b/include/tdep-riscv/libunwind_i.h
+index 951de12a..1fe23612 100644
+--- a/include/tdep-riscv/libunwind_i.h
++++ b/include/tdep-riscv/libunwind_i.h
+@@ -162,7 +162,7 @@ dwarf_put (struct dwarf_cursor *c, dwarf_loc_t loc, unw_word_t val)
+ static inline int
+ dwarf_getfp (struct dwarf_cursor *c, dwarf_loc_t loc, unw_fpreg_t *val)
+ {
+-  char *valp = (char *) &val;
++  char *valp = (char *) val;
+   unw_word_t addr;
+ 
+   if (DWARF_IS_NULL_LOC (loc))

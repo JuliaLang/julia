@@ -1,0 +1,477 @@
+elf: keep the dynamic symbol lookup inside the image
+https://github.com/libunwind/libunwind/commit/9d14cce0e2b88a9e4935b3c2f25ca6fa3224a802
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: basavaraj-sm05 <basavaraj@digiscrypt.com>
+Date: Wed, 2 Dec 2026 12:08:25 +0530
+Subject: [PATCH] elf: keep the dynamic symbol lookup inside the image
+
+The dynamic section of an ELF image names its symbol table, string
+table and hash tables by virtual address, and the hash table supplies
+the symbol count.  lookup_symbol_from_dynamic() turned those addresses
+into pointers with an offset taken from PT_PHDR and never checked that
+the result lies inside the image, so a crafted binary made the symbol
+walk, the name copy and the hash chain walk read past the mapping.  A
+DT_GNU_HASH outside every PT_LOAD silently resolved to offset 0 and the
+ELF header was parsed as a hash table.  The walk of the dynamic section
+itself relied on a DT_NULL that an image need not contain, and four
+places used the program header table at e_phoff without checking that
+e_phnum entries fit in the image.
+
+Resolve every address through the PT_LOAD segments with
+get_program_segment(), stop the dynamic section walks at the end of
+their segment, give dynamic_symtab_count() the size of each hash table
+so the GNU hash bucket and chain reads stay inside it, and reject a
+symbol count that does not fit in the segment holding the symbol
+table.  A new program_header_table() helper performs the e_phoff check
+for lookup_symbol_from_dynamic(), get_load_offset(),
+find_build_id_path() and dwarf_find_unwind_table().
+
+Add test-elf32-dynamic-symtab and test-elf64-dynamic-symtab, which
+build an image whose dynamic section points outside the loaded segment
+and whose hash table claims more symbols than the segment holds, and
+extend the gnu-hash tests with an unterminated chain and an oversized
+bucket array.
+
+(cherry picked from commit 99a6d4b2dbabc8c5f1ddc5f6b6e53cb11bb6f3ba)
+Signed-off-by: Stephen M. Webb <stephen.webb@bregmasoft.ca>
+(cherry picked from commit 9d14cce0e2b88a9e4935b3c2f25ca6fa3224a802)
+
+Backport to 1.8.4: dropped the tests and added src/elfxx_i.h, which 1.8
+does not have. Also use get_program_segment() for the .eh_frame_hdr and
+build-id note segments (from upstream fb917e18), and check the program
+header table in load_debug_frame(), which 1.10 no longer reads there.
+See libunwind-coredump-program-headers.patch for two more places.
+---
+ src/dwarf/Gfind_proc_info-lsb.c |   4 +-
+ src/dwarf/Gfind_unwind_table.c  |  26 ++++--
+ src/elfxx.c                     | 136 ++++++++++++++++++++++----------
+ src/elfxx.h                     |  15 ++++
+ src/elfxx_i.h                   | 108 +++++++++++++++++++++++++
+ 5 files changed, 237 insertions(+), 52 deletions(-)
+ create mode 100644 src/elfxx_i.h
+
+diff --git a/src/dwarf/Gfind_proc_info-lsb.c b/src/dwarf/Gfind_proc_info-lsb.c
+index 3e346cf5..4268c2a6 100644
+--- a/src/dwarf/Gfind_proc_info-lsb.c
++++ b/src/dwarf/Gfind_proc_info-lsb.c
+@@ -202,9 +202,9 @@ load_debug_frame (const char *file, char **buf, size_t *bufsize, int is_local,
+ #endif
+ 
+   ehdr = ei.image;
+-  phdr = (Elf_W (Phdr) *) ((char *) ei.image + ehdr->e_phoff);
++  phdr = elf_w (program_header_table) (&ei);
+ 
+-  for (i = 0; i < ehdr->e_phnum; ++i)
++  for (i = 0; phdr && i < ehdr->e_phnum; ++i)
+     if (phdr[i].p_type == PT_LOAD)
+       {
+         *load_offset = segbase - phdr[i].p_vaddr;
+diff --git a/src/dwarf/Gfind_unwind_table.c b/src/dwarf/Gfind_unwind_table.c
+index a7c4dfd3..91172fbf 100644
+--- a/src/dwarf/Gfind_unwind_table.c
++++ b/src/dwarf/Gfind_unwind_table.c
+@@ -63,7 +63,9 @@ dwarf_find_unwind_table (struct elf_dyn_info *edi,
+     return -UNW_ENOINFO;
+ 
+   ehdr = edi->ei.image;
+-  phdr = (Elf_W(Phdr) *) ((char *) edi->ei.image + ehdr->e_phoff);
++  phdr = elf_w (program_header_table) (&edi->ei);
++  if (!phdr)
++    return -UNW_ENOINFO;
+ 
+   for (i = 0; i < ehdr->e_phnum; ++i)
+     {
+@@ -114,14 +116,17 @@ dwarf_find_unwind_table (struct elf_dyn_info *edi,
+ 
+   if (peh_hdr)
+     {
+-      if (pdyn)
++      const uint8_t *dyn_end;
++      Elf_W(Dyn) *dyn = (Elf_W(Dyn) *)elf_w (get_program_segment) (&edi->ei, pdyn, &dyn_end);
++      if (dyn)
+         {
+           /* For dynamically linked executables and shared libraries,
+              DT_PLTGOT is the value that data-relative addresses are
+-             relative to for that object.  We call this the "gp".  */
+-                Elf_W(Dyn) *dyn = (Elf_W(Dyn) *)(pdyn->p_offset
+-                                                 + (char *) edi->ei.image);
+-          for (; dyn->d_tag != DT_NULL; ++dyn)
++             relative to for that object.  We call this the "gp".  The
++             section comes from the file, so stop at the segment end.  */
++
++          for (; (size_t) (dyn_end - (const uint8_t *) dyn) >= sizeof (*dyn)
++                 && dyn->d_tag != DT_NULL; ++dyn)
+             if (dyn->d_tag == DT_PLTGOT)
+               {
+                 /* Assume that _DYNAMIC is writable and GLIBC has
+@@ -136,8 +141,13 @@ dwarf_find_unwind_table (struct elf_dyn_info *edi,
+            absolute.  */
+         edi->di_cache.gp = 0;
+ 
+-      hdr = (struct dwarf_eh_frame_hdr *) (peh_hdr->p_offset
+-                                           + (char *) edi->ei.image);
++      hdr = (struct dwarf_eh_frame_hdr *) elf_w (get_program_segment) (&edi->ei, peh_hdr, NULL);
++      if (!hdr)
++        {
++          Debug (1, "table `%s' missing\n", path);
++          return -UNW_ENOINFO;
++        }
++
+       if (hdr->version != DW_EH_VERSION)
+         {
+           Debug (1, "table `%s' has unexpected version %d\n",
+diff --git a/src/elfxx.c b/src/elfxx.c
+index 6e504d60..dc865cba 100644
+--- a/src/elfxx.c
++++ b/src/elfxx.c
+@@ -25,6 +25,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.  */
+ 
+ #include "libunwind_i.h"
++#include "elfxx_i.h"
+ 
+ #include <stdio.h>
+ #include <sys/param.h>
+@@ -115,6 +116,39 @@ elf_w (string_table) (const struct elf_image *ei, Elf_W (Word) section)
+   return ei->image + str_shdr->sh_offset;
+ }
+ 
++/* Return a pointer to the SIZE bytes at virtual address VA, which a dynamic
++   section entry names, if the file contents of a PT_LOAD segment inside the
++   image cover them, or NULL otherwise.  *AVAIL receives the number of bytes
++   from VA to the end of that segment's file contents.  */
++static const void *
++elf_w (dynamic_va_to_pointer) (const struct elf_image *ei, Elf_W (Addr) va,
++                               size_t size, const Elf_W (Phdr) *phdr,
++                               size_t phnum, size_t *avail)
++{
++  for (size_t i = 0; i < phnum; ++i)
++    {
++      const uint8_t *seg, *seg_end;
++      Elf_W (Addr) seg_off;
++      size_t seg_size;
++
++      if (phdr[i].p_type != PT_LOAD || va < phdr[i].p_vaddr)
++        continue;
++
++      seg = elf_w (get_program_segment) (ei, &phdr[i], &seg_end);
++      if (!seg)
++        continue;
++
++      seg_off = va - phdr[i].p_vaddr;
++      seg_size = (size_t) (seg_end - seg);
++      if (seg_off > seg_size || size > seg_size - (size_t) seg_off)
++        continue;
++
++      *avail = seg_size - (size_t) seg_off;
++      return seg + seg_off;
++    }
++  return NULL;
++}
++
+ static int
+ elf_w (lookup_symbol_from_dynamic) (unw_addr_space_t as UNUSED,
+                                     const struct symbol_lookup_context *context,
+@@ -125,76 +159,89 @@ elf_w (lookup_symbol_from_dynamic) (unw_addr_space_t as UNUSED,
+ {
+   struct elf_image *ei = context->ei;
+   Elf_W (Addr) load_offset = context->load_offset;
+-  Elf_W (Addr) file_offset = 0;
+   Elf_W (Ehdr) *ehdr = ei->image;
+-  Elf_W (Sym) *sym = NULL, *symtab = NULL;
+-  Elf_W (Phdr) *phdr;
+-  Elf_W (Word) sym_num;
+-  Elf_W (Word) *hash = NULL, *gnu_hash = NULL;
++  const Elf_W (Sym) *sym = NULL, *symtab = NULL;
++  const Elf_W (Phdr) *phdr;
++  Elf_W (Word) sym_num = 0;
++  const Elf_W (Word) *hash = NULL;
++  const uint32_t *gnu_hash = NULL;
++  Elf_W (Addr) symtab_va = 0, strtab_va = 0, hash_va = 0, gnu_hash_va = 0;
++  size_t symtab_size = 0, strtab_size = 0, hash_size = 0, gnu_hash_size = 0;
+   Elf_W (Addr) val;
+   const char *strtab = NULL;
+   int ret = -UNW_ENOINFO;
+   size_t i;
+-  Elf_W(Dyn) *dyn = NULL;
++  const Elf_W (Dyn) *dyn = NULL;
++  const uint8_t *dyn_end = NULL;
++
++  phdr = elf_w (program_header_table) (ei);
++  if (!phdr)
++    return -UNW_ENOINFO;
+ 
+-  phdr = (Elf_W (Phdr) *) ((char *) ei->image + ehdr->e_phoff);
+   for (i = 0; i < ehdr->e_phnum; ++i)
+-    if (phdr[i].p_type == PT_PHDR)
+-      {
+-        file_offset = phdr[i].p_vaddr - phdr[i].p_offset;
+-      }
+-    else if (phdr[i].p_type == PT_DYNAMIC)
++    if (phdr[i].p_type == PT_DYNAMIC)
+       {
+-        dyn = (Elf_W (Dyn) *) ((char *)ei->image + phdr[i].p_offset);
++        dyn = (const Elf_W (Dyn) *) elf_w (get_program_segment) (ei, &phdr[i],
++                                                                 &dyn_end);
+         break;
+       }
+ 
+   if (!dyn)
+     return -UNW_ENOINFO;
+ 
+-  for (; dyn->d_tag != DT_NULL; ++dyn)
++  /* The dynamic section comes from the file, so stop the walk at the end
++     of its segment rather than at a DT_NULL that may never come.  */
++  for (; (size_t) (dyn_end - (const uint8_t *) dyn) >= sizeof (*dyn)
++         && dyn->d_tag != DT_NULL; ++dyn)
+     {
+       switch (dyn->d_tag)
+         {
+         case DT_SYMTAB:
+-          symtab = (Elf_W (Sym) *) ((char *) ei->image + dyn->d_un.d_ptr - file_offset);
++          symtab_va = dyn->d_un.d_ptr;
+           break;
+         case DT_STRTAB:
+-          strtab = (const char *) ((char *) ei->image + dyn->d_un.d_ptr - file_offset);
++          strtab_va = dyn->d_un.d_ptr;
+           break;
+         case DT_HASH:
+-          hash = (Elf_W (Word) *) ((char *) ei->image + dyn->d_un.d_ptr - file_offset);
++          hash_va = dyn->d_un.d_ptr;
+           break;
+         case DT_GNU_HASH:
+-          gnu_hash = (Elf_W (Word) *) ((char *) ei->image + dyn->d_un.d_ptr - file_offset);
++          gnu_hash_va = dyn->d_un.d_ptr;
+           break;
+         default:
+           break;
+         }
+     }
+ 
++  if (!symtab_va || !strtab_va || (!hash_va && !gnu_hash_va))
++      return -UNW_ENOINFO;
++
++  /* The addresses come from the file as well.  Resolve each through the
++     PT_LOAD segments so that whatever it names is known to be in the image.  */
++  symtab = elf_w (dynamic_va_to_pointer) (ei, symtab_va, sizeof (*symtab),
++                                          phdr, ehdr->e_phnum, &symtab_size);
++  strtab = elf_w (dynamic_va_to_pointer) (ei, strtab_va, 1,
++                                          phdr, ehdr->e_phnum, &strtab_size);
++  if (hash_va)
++    hash = elf_w (dynamic_va_to_pointer) (ei, hash_va, 2 * sizeof (*hash),
++                                          phdr, ehdr->e_phnum, &hash_size);
++  if (gnu_hash_va)
++    gnu_hash = elf_w (dynamic_va_to_pointer) (ei, gnu_hash_va,
++                                              4 * sizeof (*gnu_hash),
++                                              phdr, ehdr->e_phnum,
++                                              &gnu_hash_size);
++
+   if (!symtab || !strtab || (!hash && !gnu_hash))
+       return -UNW_ENOINFO;
+ 
+-  if (gnu_hash)
+-    {
+-        uint32_t *buckets = gnu_hash + 4 + (gnu_hash[2] * sizeof(size_t)/4);
+-        uint32_t *hashval;
+-        for (i = sym_num = 0; i < gnu_hash[0]; i++)
+-          if (buckets[i] > sym_num)
+-            sym_num = buckets[i];
+-
+-        if (sym_num)
+-          {
+-            hashval = buckets + gnu_hash[0] + (sym_num - gnu_hash[1]);
+-            do sym_num++;
+-            while (!(*hashval++ & 1));
+-          }
+-    }
+-  else
+-    {
+-      sym_num = hash[1];
+-    }
++  if (elf_w (dynamic_symtab_count) (hash, hash_size, gnu_hash, gnu_hash_size,
++                                    &sym_num) < 0)
++    return -UNW_ENOINFO;
++
++  /* The count comes from the hash table; keep the walk inside the segment
++     that holds the symbol table.  */
++  if (sym_num > symtab_size / sizeof (*symtab))
++    return -UNW_ENOINFO;
+ 
+   for (i = 0; i < sym_num; ++i)
+     {
+@@ -431,7 +478,9 @@ elf_w (get_load_offset) (struct elf_image *ei, unsigned long segbase)
+   unsigned long pagesize_alignment_mask = ~(unw_page_size - 1UL);
+ 
+   ehdr = ei->image;
+-  phdr = (Elf_W (Phdr) *) ((char *) ei->image + ehdr->e_phoff);
++  phdr = elf_w (program_header_table) (ei);
++  if (!phdr)
++    return offset;
+ 
+   for (i = 0; i < ehdr->e_phnum; ++i)
+     if (phdr[i].p_type == PT_LOAD && phdr[i].p_flags & PF_X)
+@@ -814,9 +863,11 @@ elf_w (find_build_id_path) (const struct elf_image *ei, char *path, unsigned pat
+   if (!elf_w (valid_object) (ei))
+     return -1;
+ 
+-  phdr = (Elf_W (Phdr) *) ((uint8_t *) ehdr + ehdr->e_phoff);
++  phdr = elf_w (program_header_table) (ei);
++  if (!phdr)
++    return -1;
+ 
+-  for (i = 0; i < ehdr->e_phnum; ++i, phdr = (const Elf_W (Phdr) *) (((const uint8_t *) phdr) + ehdr->e_phentsize))
++  for (i = 0; i < ehdr->e_phnum; ++i, ++phdr)
+     {
+       const uint8_t *notes;
+       const uint8_t *notes_end;
+@@ -825,8 +876,9 @@ elf_w (find_build_id_path) (const struct elf_image *ei, char *path, unsigned pat
+       if (phdr->p_type != PT_NOTE)
+         continue;
+ 
+-      notes = ((const uint8_t *) ehdr) + phdr->p_offset;
+-      notes_end = notes + phdr->p_memsz;
++      notes = elf_w (get_program_segment) (ei, phdr, &notes_end);
++      if (!notes)
++        continue;
+ 
+       while((size_t) (notes_end - notes) >= sizeof(Elf_W(Nhdr)))
+         {
+diff --git a/src/elfxx.h b/src/elfxx.h
+index da8635a0..13b69d1b 100644
+--- a/src/elfxx.h
++++ b/src/elfxx.h
+@@ -132,4 +132,19 @@ static inline const uint8_t* elf_w (get_program_segment) (const struct elf_image
+   return result;
+ }
+ 
++/* Return the program header table of EI, or NULL if the ELF header
++   describes one that does not fit in the image.  The entries are
++   sizeof (Elf_W (Phdr)) apart, the only e_phentsize producers emit.  */
++static inline Elf_W (Phdr) *
++elf_w (program_header_table) (const struct elf_image *ei)
++{
++  const Elf_W (Ehdr) *ehdr = ei->image;
++
++  if (ei->size < sizeof (*ehdr) || ehdr->e_phoff > ei->size
++      || ehdr->e_phnum > (ei->size - ehdr->e_phoff) / sizeof (Elf_W (Phdr)))
++    return NULL;
++
++  return (Elf_W (Phdr) *) ((char *) ei->image + ehdr->e_phoff);
++}
++
+ #endif /* elfxx_h */
+diff --git a/src/elfxx_i.h b/src/elfxx_i.h
+new file mode 100644
+index 00000000..fbcd5f39
+--- /dev/null
++++ b/src/elfxx_i.h
+@@ -0,0 +1,108 @@
++/* libunwind - a platform-independent unwind library
++   Copyright (C) 2003, 2005 Hewlett-Packard Co
++   Copyright (C) 2007 David Mosberger-Tang
++        Contributed by David Mosberger-Tang <dmosberger@gmail.com>
++
++This file is part of libunwind.
++
++Permission is hereby granted, free of charge, to any person obtaining
++a copy of this software and associated documentation files (the
++"Software"), to deal in the Software without restriction, including
++without limitation the rights to use, copy, modify, merge, publish,
++distribute, sublicense, and/or sell copies of the Software, and to
++permit persons to whom the Software is furnished to do so, subject to
++the following conditions:
++
++The above copyright notice and this permission notice shall be
++included in all copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
++NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
++LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
++OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
++WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.  */
++
++#ifndef elfxx_i_h
++#define elfxx_i_h
++
++/* Compute the number of dynamic symbols from the SYSV hash table HASH or,
++   failing that, the GNU hash table GNU_HASH.  HASH_SIZE and GNU_HASH_SIZE
++   are the bytes available at each table.  The tables come from the file,
++   so neither the header fields nor the chain walk may read past them.  */
++static inline int
++elf_w (dynamic_symtab_count) (const Elf_W (Word) *hash, size_t hash_size,
++                              const uint32_t *gnu_hash, size_t gnu_hash_size,
++                              Elf_W (Word) *sym_num)
++{
++
++  if (!sym_num || (!hash && !gnu_hash))
++    return -UNW_ENOINFO;
++
++  /* Prefer the SYSV hash table when present since, unlike the GNU
++     hash, it directly encodes the symbol count. */
++  if (hash)
++    {
++      if (hash_size < 2 * sizeof (*hash))
++	return -UNW_ENOINFO;
++      *sym_num = hash[1];
++    }
++  else
++    {
++      const size_t bloom_word_size = sizeof (Elf_W (Addr)) / sizeof (uint32_t);
++      size_t words = gnu_hash_size / sizeof (uint32_t);
++      uint32_t nbuckets, symoffset, bloom_size;
++      const uint32_t *buckets;
++      uint32_t i;
++      Elf_W (Word) count;
++
++      if (words < 4)
++	return -UNW_ENOINFO;
++      nbuckets   = gnu_hash[0];
++      symoffset  = gnu_hash[1];
++      bloom_size = gnu_hash[2];
++      words -= 4;
++
++      /* The bloom filter and the buckets must fit in the table; what is
++	 left after them holds the chains. */
++      if (bloom_size > words / bloom_word_size)
++	return -UNW_ENOINFO;
++      words -= bloom_size * bloom_word_size;
++      if (nbuckets > words)
++	return -UNW_ENOINFO;
++      buckets = gnu_hash + 4 + bloom_size * bloom_word_size;
++      words -= nbuckets;
++
++      for (i = 0, count = 0; i < nbuckets; ++i)
++	if (buckets[i] != 0)
++	  {
++	    if (buckets[i] < count)
++	      return -UNW_ENOINFO;
++	    count = buckets[i];
++	  }
++
++      if (count)
++	{
++	  const uint32_t *hashval, *chain_end = buckets + nbuckets + words;
++
++	  if (count < symoffset || count - symoffset >= words)
++	    return -UNW_ENOINFO;
++
++	  hashval = buckets + nbuckets + (count - symoffset);
++	  do
++	    {
++	      ++count;
++	      if (hashval >= chain_end)
++		return -UNW_ENOINFO;
++	    }
++	  while (!(*hashval++ & 1));
++	}
++
++      *sym_num = count;
++    }
++
++  return 0;
++}
++
++#endif /* elfxx_i_h */

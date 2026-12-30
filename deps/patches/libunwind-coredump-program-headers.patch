@@ -1,0 +1,105 @@
+coredump: check the program headers in _get_text_offset()
+No upstream commit, libunwind 1.10 removed this code
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] coredump: check the program headers in _get_text_offset()
+
+Both copies of _get_text_offset() walked e_phnum program headers at
+e_phoff without checking that they lie inside the image. The image is a
+backing file or comes from the core file, so its contents are untrusted.
+
+There is no upstream commit to pick: libunwind 1.10 removed these
+functions in 3eb7af94 and 5538de45, which depend on a larger series.
+---
+ src/coredump/_UCD_get_elf_filename.c | 14 ++++++++++++--
+ src/coredump/_UCD_get_proc_name.c    | 14 ++++++++++++--
+ 2 files changed, 24 insertions(+), 4 deletions(-)
+
+diff --git a/src/coredump/_UCD_get_elf_filename.c b/src/coredump/_UCD_get_elf_filename.c
+index a6519a1a..0e36fa53 100644
+--- a/src/coredump/_UCD_get_elf_filename.c
++++ b/src/coredump/_UCD_get_elf_filename.c
+@@ -29,8 +29,9 @@
+ #endif
+ 
+ static off_t
+-_get_text_offset (uint8_t *image)
++_get_text_offset (const struct elf_image *ei)
+ {
++  uint8_t *image = ei->image;
+   off_t offset = 0;
+   typedef union
+   {
+@@ -38,10 +39,19 @@ _get_text_offset (uint8_t *image)
+     Elf64_Ehdr h64;
+   } elf_header_t;
+ 
++  /* The image comes from a file: keep the reads below inside it.  */
++  if (!image || ei->size < sizeof (elf_header_t))
++    return 0;
++
+   elf_header_t *elf_header = (elf_header_t *)image;
+   bool _64bits     = (elf_header->h32.e_ident[EI_CLASS] == ELFCLASS64);
+   off_t e_phofs    = _64bits ? elf_header->h64.e_phoff  : elf_header->h32.e_phoff;
+   unsigned e_phnum = _64bits ? elf_header->h64.e_phnum  : elf_header->h32.e_phnum;
++  size_t phdr_size = _64bits ? sizeof (Elf64_Phdr) : sizeof (Elf32_Phdr);
++
++  if (e_phofs < 0 || (size_t) e_phofs > ei->size
++      || e_phnum > (ei->size - (size_t) e_phofs) / phdr_size)
++    return 0;
+ 
+   for (unsigned i = 0; i < e_phnum; ++i)
+     {
+@@ -105,7 +115,7 @@ elf_w (CD_get_elf_filename) (struct UCD_info *ui, unw_addr_space_t as, unw_word_
+ 
+   /* Adjust IP to be relative to start of the .text section of the ELF file */
+   if (offp)
+-    *offp = ip - cphdr->p_vaddr + _get_text_offset (ui->edi.ei.image);
++    *offp = ip - cphdr->p_vaddr + _get_text_offset (&ui->edi.ei);
+ 
+   return ret;
+ }
+diff --git a/src/coredump/_UCD_get_proc_name.c b/src/coredump/_UCD_get_proc_name.c
+index f5d544e5..873045a8 100644
+--- a/src/coredump/_UCD_get_proc_name.c
++++ b/src/coredump/_UCD_get_proc_name.c
+@@ -32,8 +32,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.  */
+ 
+ 
+ static off_t
+-_get_text_offset (uint8_t *image)
++_get_text_offset (const struct elf_image *ei)
+ {
++  uint8_t *image = ei->image;
+   off_t offset = 0;
+   typedef union
+   {
+@@ -41,10 +42,19 @@ _get_text_offset (uint8_t *image)
+     Elf64_Ehdr h64;
+   } elf_header_t;
+ 
++  /* The image comes from a file: keep the reads below inside it.  */
++  if (!image || ei->size < sizeof (elf_header_t))
++    return 0;
++
+   elf_header_t *elf_header = (elf_header_t *)image;
+   bool _64bits     = (elf_header->h32.e_ident[EI_CLASS] == ELFCLASS64);
+   off_t e_phofs    = _64bits ? elf_header->h64.e_phoff  : elf_header->h32.e_phoff;
+   unsigned e_phnum = _64bits ? elf_header->h64.e_phnum  : elf_header->h32.e_phnum;
++  size_t phdr_size = _64bits ? sizeof (Elf64_Phdr) : sizeof (Elf32_Phdr);
++
++  if (e_phofs < 0 || (size_t) e_phofs > ei->size
++      || e_phnum > (ei->size - (size_t) e_phofs) / phdr_size)
++    return 0;
+ 
+   for (unsigned i = 0; i < e_phnum; ++i)
+     {
+@@ -103,7 +113,7 @@ elf_w (CD_get_proc_name) (struct UCD_info *ui, unw_addr_space_t as, unw_word_t i
+ 
+   segbase = 0; /* everything is relative to the beginning of the ELF file */
+   /* Adjust IP to be relative to start of the .text section of the ELF file */
+-  ip = ip - cphdr->p_vaddr + _get_text_offset (ui->edi.ei.image);
++  ip = ip - cphdr->p_vaddr + _get_text_offset (&ui->edi.ei);
+   ret = elf_w (get_proc_name_in_image) (as, &ui->edi.ei, segbase, ip, buf, buf_len, offp);
+   if (ret == -UNW_ENOINFO)
+     {

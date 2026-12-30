@@ -1,0 +1,44 @@
+coredump: fix write before an empty filename buffer
+https://github.com/libunwind/libunwind/commit/c45451b18795a1b1fae4c9b62412253263046435
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tommi Rantala <tommi.rantala@cujo.com>
+Date: Tue, 1 Dec 2026 18:51:14 +0200
+Subject: [PATCH] coredump: fix write before an empty filename buffer
+
+_UCD_get_elf_filename() wrote the terminator to buf[buf_len - 1], which
+is buf[-1] when buf_len is zero. Return the truncation error without
+writing to the buffer.
+
+test-coredump-unwind calls _UCD_get_elf_filename() with a zero-length
+buffer for the crashing frame and checks that the byte in front of the
+buffer is unchanged. It fails without this change.
+
+Signed-off-by: Tommi Rantala <tommi.rantala@cujo.com>
+(cherry picked from commit e5237be09686efcc3681f9471df12f53c9b16dbd)
+Signed-off-by: Stephen M. Webb <stephen.webb@bregmasoft.ca>
+(cherry picked from commit c45451b18795a1b1fae4c9b62412253263046435)
+
+Backport to 1.8.4: dropped the test.
+---
+ src/coredump/_UCD_get_elf_filename.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/src/coredump/_UCD_get_elf_filename.c b/src/coredump/_UCD_get_elf_filename.c
+index 31146c55..a6519a1a 100644
+--- a/src/coredump/_UCD_get_elf_filename.c
++++ b/src/coredump/_UCD_get_elf_filename.c
+@@ -94,8 +94,11 @@ elf_w (CD_get_elf_filename) (struct UCD_info *ui, unw_addr_space_t as, unw_word_
+ 
+   if (buf)
+     {
+-      strncpy(buf, ucd_file->filename, buf_len);
+-      buf[buf_len - 1] = '\0';
++      if (buf_len > 0)
++        {
++          strncpy (buf, ucd_file->filename, buf_len);
++          buf[buf_len - 1] = '\0';
++        }
+       if (strlen(ucd_file->filename) >= buf_len)
+         ret = -UNW_ENOMEM;
+     }

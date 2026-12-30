@@ -1,0 +1,262 @@
+Fix dwarf_getfp() writing through the address of its own parameter
+https://github.com/libunwind/libunwind/commit/a42a35f4dfa84883afb67eb8f6729d713d077188
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Turner <mattst88@gmail.com>
+Date: Sun, 16 Aug 2026 18:26:48 -0400
+Subject: [PATCH] Fix dwarf_getfp() writing through the address of its own
+ parameter
+
+The remote (!UNW_LOCAL_ONLY) dwarf_getfp() set
+
+  char *valp = (char *) &val;
+
+where val is the unw_fpreg_t pointer parameter, so the two access_mem()
+calls wrote the register value over the pointer variable itself and over
+whatever followed it on the stack, instead of into the caller's buffer.
+The caller then got an uninitialized floating-point value.
+
+AddressSanitizer catches this as a stack-buffer-overflow when unwinding
+out of a signal handler, e.g. in Gtest-resume-sig on i686:
+
+  ERROR: AddressSanitizer: stack-buffer-overflow
+    #0 access_mem src/x86/Ginit.c:96
+    #1 dwarf_getfp include/tdep-x86/libunwind_i.h:157
+    #2 _Ux86_access_fpreg src/x86/Gregs.c:177
+    #3 establish_machine_state src/x86/Gresume.c:57
+  [48, 52) 'val' <== Memory access at offset 52 overflows this variable
+
+The same code is in every tdep header with a two-word dwarf_getfp():
+aarch64, arm, hppa, mips, or1k, sh and x86.
+
+While here, step to the second half of the register by sizeof
+(unw_word_t) rather than by a hardcoded 4 bytes.  The two are the same
+on the 32-bit targets, but on aarch64 and mips n64 the second
+access_mem() call in dwarf_getfp() and dwarf_putfp() was reading and
+writing four bytes into the first word.
+
+(cherry picked from commit 6df9a8eaddd8487568b6babe5a511e3861eda30b)
+Signed-off-by: Stephen M. Webb <stephen.webb@bregmasoft.ca>
+(cherry picked from commit a42a35f4dfa84883afb67eb8f6729d713d077188)
+
+Backport to 1.8.4: dropped the or1k part, 1.8 has no such target.
+riscv has the same bug, see libunwind-riscv-getfp.patch.
+---
+ include/tdep-aarch64/libunwind_i.h | 10 +++++-----
+ include/tdep-arm/libunwind_i.h     | 10 +++++-----
+ include/tdep-hppa/libunwind_i.h    | 10 +++++-----
+ include/tdep-mips/libunwind_i.h    | 10 +++++-----
+ include/tdep-sh/libunwind_i.h      | 10 +++++-----
+ include/tdep-x86/libunwind_i.h     | 10 +++++-----
+ 6 files changed, 30 insertions(+), 30 deletions(-)
+
+diff --git a/include/tdep-aarch64/libunwind_i.h b/include/tdep-aarch64/libunwind_i.h
+index 07df7b29..96e83567 100644
+--- a/include/tdep-aarch64/libunwind_i.h
++++ b/include/tdep-aarch64/libunwind_i.h
+@@ -189,7 +189,7 @@ dwarf_is_null_loc(dwarf_loc_t l)
+ static inline int
+ dwarf_getfp (struct dwarf_cursor *c, dwarf_loc_t loc, unw_fpreg_t *val)
+ {
+-  char *valp = (char *) &val;
++  char *valp = (char *) val;
+   unw_word_t addr;
+   int ret;
+ 
+@@ -205,8 +205,8 @@ dwarf_getfp (struct dwarf_cursor *c, dwarf_loc_t loc, unw_fpreg_t *val)
+                                        0, c->as_arg)) < 0)
+     return ret;
+ 
+-  return (*c->as->acc.access_mem) (c->as, addr + 4, (unw_word_t *) valp + 1, 0,
+-                                   c->as_arg);
++  return (*c->as->acc.access_mem) (c->as, addr + sizeof (unw_word_t),
++                                   (unw_word_t *) valp + 1, 0, c->as_arg);
+ }
+ 
+ static inline int
+@@ -228,8 +228,8 @@ dwarf_putfp (struct dwarf_cursor *c, dwarf_loc_t loc, unw_fpreg_t val)
+                                        1, c->as_arg)) < 0)
+     return ret;
+ 
+-  return (*c->as->acc.access_mem) (c->as, addr + 4, (unw_word_t *) valp + 1,
+-                                   1, c->as_arg);
++  return (*c->as->acc.access_mem) (c->as, addr + sizeof (unw_word_t),
++                                   (unw_word_t *) valp + 1, 1, c->as_arg);
+ }
+ 
+ static inline int
+diff --git a/include/tdep-arm/libunwind_i.h b/include/tdep-arm/libunwind_i.h
+index d8820fe3..20db63ca 100644
+--- a/include/tdep-arm/libunwind_i.h
++++ b/include/tdep-arm/libunwind_i.h
+@@ -178,7 +178,7 @@ dwarf_is_null_loc(dwarf_loc_t l)
+ static inline int
+ dwarf_getfp (struct dwarf_cursor *c, dwarf_loc_t loc, unw_fpreg_t *val)
+ {
+-  char *valp = (char *) &val;
++  char *valp = (char *) val;
+   unw_word_t addr;
+   int ret;
+ 
+@@ -194,8 +194,8 @@ dwarf_getfp (struct dwarf_cursor *c, dwarf_loc_t loc, unw_fpreg_t *val)
+                                        0, c->as_arg)) < 0)
+     return ret;
+ 
+-  return (*c->as->acc.access_mem) (c->as, addr + 4, (unw_word_t *) valp + 1, 0,
+-                                   c->as_arg);
++  return (*c->as->acc.access_mem) (c->as, addr + sizeof (unw_word_t),
++                                   (unw_word_t *) valp + 1, 0, c->as_arg);
+ }
+ 
+ static inline int
+@@ -217,8 +217,8 @@ dwarf_putfp (struct dwarf_cursor *c, dwarf_loc_t loc, unw_fpreg_t val)
+                                        1, c->as_arg)) < 0)
+     return ret;
+ 
+-  return (*c->as->acc.access_mem) (c->as, addr + 4, (unw_word_t *) valp + 1,
+-                                   1, c->as_arg);
++  return (*c->as->acc.access_mem) (c->as, addr + sizeof (unw_word_t),
++                                   (unw_word_t *) valp + 1, 1, c->as_arg);
+ }
+ 
+ static inline int
+diff --git a/include/tdep-hppa/libunwind_i.h b/include/tdep-hppa/libunwind_i.h
+index 1b6757fb..3428e0f4 100644
+--- a/include/tdep-hppa/libunwind_i.h
++++ b/include/tdep-hppa/libunwind_i.h
+@@ -138,7 +138,7 @@ dwarf_put (struct dwarf_cursor *c, dwarf_loc_t loc, unw_word_t val)
+ static inline int
+ dwarf_getfp (struct dwarf_cursor *c, dwarf_loc_t loc, unw_fpreg_t *val)
+ {
+-  char *valp = (char *) &val;
++  char *valp = (char *) val;
+   unw_word_t addr;
+   int ret;
+ 
+@@ -154,8 +154,8 @@ dwarf_getfp (struct dwarf_cursor *c, dwarf_loc_t loc, unw_fpreg_t *val)
+                                        0, c->as_arg)) < 0)
+     return ret;
+ 
+-  return (*c->as->acc.access_mem) (c->as, addr + 4, (unw_word_t *) valp + 1, 0,
+-                                   c->as_arg);
++  return (*c->as->acc.access_mem) (c->as, addr + sizeof (unw_word_t),
++                                   (unw_word_t *) valp + 1, 0, c->as_arg);
+ }
+ 
+ static inline int
+@@ -177,8 +177,8 @@ dwarf_putfp (struct dwarf_cursor *c, dwarf_loc_t loc, unw_fpreg_t val)
+                                        1, c->as_arg)) < 0)
+     return ret;
+ 
+-  return (*c->as->acc.access_mem) (c->as, addr + 4, (unw_word_t *) valp + 1,
+-                                   1, c->as_arg);
++  return (*c->as->acc.access_mem) (c->as, addr + sizeof (unw_word_t),
++                                   (unw_word_t *) valp + 1, 1, c->as_arg);
+ }
+ 
+ static inline int
+diff --git a/include/tdep-mips/libunwind_i.h b/include/tdep-mips/libunwind_i.h
+index b0e62349..f9af566c 100644
+--- a/include/tdep-mips/libunwind_i.h
++++ b/include/tdep-mips/libunwind_i.h
+@@ -187,7 +187,7 @@ write_s32 (struct dwarf_cursor *c, unw_word_t addr, const unw_word_t *val)
+ static inline int
+ dwarf_getfp (struct dwarf_cursor *c, dwarf_loc_t loc, unw_fpreg_t *val)
+ {
+-  char *valp = (char *) &val;
++  char *valp = (char *) val;
+   unw_word_t addr;
+   int ret;
+ 
+@@ -203,8 +203,8 @@ dwarf_getfp (struct dwarf_cursor *c, dwarf_loc_t loc, unw_fpreg_t *val)
+                                        0, c->as_arg)) < 0)
+     return ret;
+ 
+-  return (*c->as->acc.access_mem) (c->as, addr + 4, (unw_word_t *) valp + 1, 0,
+-                                   c->as_arg);
++  return (*c->as->acc.access_mem) (c->as, addr + sizeof (unw_word_t),
++                                   (unw_word_t *) valp + 1, 0, c->as_arg);
+ }
+ 
+ static inline int
+@@ -226,8 +226,8 @@ dwarf_putfp (struct dwarf_cursor *c, dwarf_loc_t loc, unw_fpreg_t val)
+                                        1, c->as_arg)) < 0)
+     return ret;
+ 
+-  return (*c->as->acc.access_mem) (c->as, addr + 4, (unw_word_t *) valp + 1,
+-                                   1, c->as_arg);
++  return (*c->as->acc.access_mem) (c->as, addr + sizeof (unw_word_t),
++                                   (unw_word_t *) valp + 1, 1, c->as_arg);
+ }
+ 
+ static inline int
+diff --git a/include/tdep-sh/libunwind_i.h b/include/tdep-sh/libunwind_i.h
+index 4f4a5cdd..c4a10b5f 100644
+--- a/include/tdep-sh/libunwind_i.h
++++ b/include/tdep-sh/libunwind_i.h
+@@ -139,7 +139,7 @@ dwarf_put (struct dwarf_cursor *c, dwarf_loc_t loc, unw_word_t val)
+ static inline int
+ dwarf_getfp (struct dwarf_cursor *c, dwarf_loc_t loc, unw_fpreg_t *val)
+ {
+-  char *valp = (char *) &val;
++  char *valp = (char *) val;
+   unw_word_t addr;
+   int ret;
+ 
+@@ -155,8 +155,8 @@ dwarf_getfp (struct dwarf_cursor *c, dwarf_loc_t loc, unw_fpreg_t *val)
+                                        0, c->as_arg)) < 0)
+     return ret;
+ 
+-  return (*c->as->acc.access_mem) (c->as, addr + 4, (unw_word_t *) valp + 1, 0,
+-                                   c->as_arg);
++  return (*c->as->acc.access_mem) (c->as, addr + sizeof (unw_word_t),
++                                   (unw_word_t *) valp + 1, 0, c->as_arg);
+ }
+ 
+ static inline int
+@@ -178,8 +178,8 @@ dwarf_putfp (struct dwarf_cursor *c, dwarf_loc_t loc, unw_fpreg_t val)
+                                        1, c->as_arg)) < 0)
+     return ret;
+ 
+-  return (*c->as->acc.access_mem) (c->as, addr + 4, (unw_word_t *) valp + 1,
+-                                   1, c->as_arg);
++  return (*c->as->acc.access_mem) (c->as, addr + sizeof (unw_word_t),
++                                   (unw_word_t *) valp + 1, 1, c->as_arg);
+ }
+ 
+ static inline int
+diff --git a/include/tdep-x86/libunwind_i.h b/include/tdep-x86/libunwind_i.h
+index 58e583c3..ebd0c2c5 100644
+--- a/include/tdep-x86/libunwind_i.h
++++ b/include/tdep-x86/libunwind_i.h
+@@ -136,7 +136,7 @@ dwarf_putfp (struct dwarf_cursor *c, dwarf_loc_t loc, unw_fpreg_t val)
+ static inline int
+ dwarf_getfp (struct dwarf_cursor *c, dwarf_loc_t loc, unw_fpreg_t *val)
+ {
+-  char *valp = (char *) &val;
++  char *valp = (char *) val;
+   unw_word_t addr;
+   int ret;
+ 
+@@ -152,8 +152,8 @@ dwarf_getfp (struct dwarf_cursor *c, dwarf_loc_t loc, unw_fpreg_t *val)
+                                        0, c->as_arg)) < 0)
+     return ret;
+ 
+-  return (*c->as->acc.access_mem) (c->as, addr + 4, (unw_word_t *) valp + 1, 0,
+-                                   c->as_arg);
++  return (*c->as->acc.access_mem) (c->as, addr + sizeof (unw_word_t),
++                                   (unw_word_t *) valp + 1, 0, c->as_arg);
+ }
+ 
+ static inline int
+@@ -175,8 +175,8 @@ dwarf_putfp (struct dwarf_cursor *c, dwarf_loc_t loc, unw_fpreg_t val)
+                                        1, c->as_arg)) < 0)
+     return ret;
+ 
+-  return (*c->as->acc.access_mem) (c->as, addr + 4, (unw_word_t *) valp + 1,
+-                                   1, c->as_arg);
++  return (*c->as->acc.access_mem) (c->as, addr + sizeof (unw_word_t),
++                                   (unw_word_t *) valp + 1, 1, c->as_arg);
+ }
+ 
+ #endif /* !UNW_LOCAL_ONLY */
