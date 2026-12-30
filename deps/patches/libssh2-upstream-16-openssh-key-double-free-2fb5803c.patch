@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Will Cosgrove <will@panic.com>
+Date: Wed, 26 Feb 2025 10:07:33 -0800
+Subject: [PATCH 16/17] Fix possible double free if key in error cases (#1550)
+
+Notes:
+Fix possible double free of key in certain error cases. #1549
+
+Credit:
+Stanislav Osipov
+
+Upstream commit: https://github.com/libssh2/libssh2/commit/2fb5803ce1fadf03065da7d260fae6e1826f1acd
+Applies to 1.11.1 unchanged.
+---
+ src/pem.c | 3 ---
+ 1 file changed, 3 deletions(-)
+
+diff --git a/src/pem.c b/src/pem.c
+index c9ab7746..4af51dad 100644
+--- a/src/pem.c
++++ b/src/pem.c
+@@ -554,7 +554,6 @@ _libssh2_openssh_pem_parse_data(LIBSSH2_SESSION * session,
+                 (_libssh2_get_u32(&kdf_buf, &rounds) != 0)) {
+                 ret = _libssh2_error(session, LIBSSH2_ERROR_PROTO,
+                                      "kdf contains unexpected values");
+-                LIBSSH2_FREE(session, key);
+                 goto out;
+             }
+ 
+@@ -564,14 +563,12 @@ _libssh2_openssh_pem_parse_data(LIBSSH2_SESSION * session,
+                                      keylen + ivlen, rounds) < 0) {
+                 ret = _libssh2_error(session, LIBSSH2_ERROR_DECRYPT,
+                                      "invalid format");
+-                LIBSSH2_FREE(session, key);
+                 goto out;
+             }
+         }
+         else {
+             ret = _libssh2_error(session, LIBSSH2_ERROR_KEYFILE_AUTH_FAILED,
+                                  "bcrypted without passphrase");
+-            LIBSSH2_FREE(session, key);
+             goto out;
+         }
+ 

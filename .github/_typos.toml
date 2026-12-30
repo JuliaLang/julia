@@ -2,3 +2,7 @@
 [default.extend-words]
 # allowlist for typo check
 invokee = "invokee"
+
+[default.extend-identifiers]
+# spelled like this in libssh2, which deps/patches/libssh2-* patch
+bytes_transfered = "bytes_transfered"

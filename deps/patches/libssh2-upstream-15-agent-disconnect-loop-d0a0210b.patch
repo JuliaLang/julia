@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Viktor Szakats <commit@vsz.me>
+Date: Thu, 23 Jul 2026 20:11:00 +0200
+Subject: [PATCH 15/17] agent: fix potential infinite loop while receiving data
+ from SSH agent
+
+If the local SSH agent terminates while we are receiving data from it.
+
+Refs:
+https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-readfile#pipes
+https://linux.die.net/man/2/recv
+https://www.man7.org/linux/man-pages/man2/recv.2.html
+
+Reported-by: afldl on github
+
+Closes #2414
+
+Upstream commit: https://github.com/libssh2/libssh2/commit/d0a0210bd42e63f39eaf4ccf983697fcd4422982
+Backported to 1.11.1: adapted to the old names and formatting.
+---
+ src/agent.c     | 2 ++
+ src/agent_win.c | 5 ++++-
+ 2 files changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/src/agent.c b/src/agent.c
+index dd709eb1..dafb1aa9 100644
+--- a/src/agent.c
++++ b/src/agent.c
+@@ -212,6 +212,8 @@ agent_connect_unix(LIBSSH2_AGENT *agent)
+                       flags, abstract);                              \
+             if(rc < 0)                                               \
+                 return rc;                                           \
++            else if(!rc)                                             \
++                return LIBSSH2_ERROR_SOCKET_DISCONNECT;              \
+                                                                      \
+             finished += rc;                                          \
+         }                                                            \
+diff --git a/src/agent_win.c b/src/agent_win.c
+index 3764fe43..e6d56f2b 100644
+--- a/src/agent_win.c
++++ b/src/agent_win.c
+@@ -209,10 +209,13 @@ cleanup:
+     int rc;                                                            \
+                                                                        \
+     while(*total < length) {                                           \
+-        if(!agent->pending_io)                                         \
++        if(!agent->pending_io) {                                       \
+             ret = func(agent->pipe, (char *)buffer + *total,           \
+                        (DWORD)(length - *total), &bytes_transfered,    \
+                        &agent->overlapped);                            \
++            if(ret && !bytes_transfered)                               \
++                return LIBSSH2_ERROR_SOCKET_DISCONNECT;                \
++        }                                                              \
+         else                                                           \
+             ret = GetOverlappedResult(agent->pipe, &agent->overlapped, \
+                                       &bytes_transfered, FALSE);       \

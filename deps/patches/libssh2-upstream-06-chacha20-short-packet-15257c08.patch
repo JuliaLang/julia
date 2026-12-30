@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: syed abdul khaliq <abdul@bugqore.com>
+Date: Wed, 22 Jul 2026 11:57:14 +0530
+Subject: [PATCH 06/17] crypt: fix length underflow on short chacha20-poly1305
+ packets
+
+crypt_encrypt_chacha20_poly_buffer() strips the 4 byte size field with
+memmove(buf, buf + 4, buf_len - 4), where buf_len is the packet_length
+the server sent, and ssh2_transport_read() only rejects a packet_length
+of 0. A server that sends an authenticated chacha20-poly1305 packet with
+a length field of 1 to 3 therefore wraps that subtraction, and
+AddressSanitizer reports negative-size-param (size=-3) at the memmove;
+the poly1305 tag check ahead of it passes because the peer holds the
+negotiated keys. Checking the length in the decrypt branch keeps the
+guard next to the arithmetic that needs it; valid-length packets still
+round-trip byte for byte, and I did not find an open or closed PR
+already covering this.
+
+Reported-by: vnth4nhnt from CyStack
+Fixes GHSA-x4g5-mgfc-cxvv
+
+Closes #2389
+
+Upstream commit: https://github.com/libssh2/libssh2/commit/15257c08f842705211b5b78013c5fc46fb545ad1
+Backported to 1.11.1: adapted to the old names and formatting.
+---
+ src/crypt.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/crypt.c b/src/crypt.c
+index 6c816eb4..b566a7fa 100644
+--- a/src/crypt.c
++++ b/src/crypt.c
+@@ -449,6 +449,9 @@ crypt_encrypt_chacha20_poly_buffer(LIBSSH2_SESSION * session,
+         else {
+             /* buf is full packet including size and auth tag but buf_len
+                doesn't include size */
++            if(buf_len < 4)
++                return 1; /* too short to drop the size field below */
++
+             ret = chachapoly_crypt(&ctx->chachapoly_ctx, seqno, buf, buf,
+                                    ((u_int)buf_len), 4, ctx->encrypt);
+ 

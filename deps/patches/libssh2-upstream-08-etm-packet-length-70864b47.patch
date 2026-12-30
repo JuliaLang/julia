@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lexi Haley <lhaley@meditech.com>
+Date: Mon, 2 Nov 2026 10:48:53 -0500
+Subject: [PATCH 08/17] Check for valid packet_length when using etm
+ GHSA-949f-w9qj-9q6h, #2676
+
+Validate packet length on ETM code path.
+
+Credit:
+Lexi Haley
+
+Upstream commit: https://github.com/libssh2/libssh2/commit/70864b47b33ba330a6ba0fa5e7da9a9a6da8efb7
+Backported to 1.11.1: adapted to the old names and formatting.
+---
+ src/transport.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/transport.c b/src/transport.c
+index b3b8277c..e598afdc 100644
+--- a/src/transport.c
++++ b/src/transport.c
+@@ -627,6 +627,12 @@ int _libssh2_transport_read(LIBSSH2_SESSION * session)
+                     /* we collect entire undecrypted packet including the
+                      packet length field that we run MAC over */
+                     p->packet_length = _libssh2_ntohu32(block);
++
++                    if(p->packet_length < 1)
++                        return LIBSSH2_ERROR_DECRYPT;
++                    else if(p->packet_length > LIBSSH2_PACKET_MAXPAYLOAD)
++                        return LIBSSH2_ERROR_OUT_OF_BOUNDARY;
++
+                     total_num = 4 + p->packet_length +
+                     remote_mac->mac_len;
+                 }
