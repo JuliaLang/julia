@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Viktor Szakats <commit@vsz.me>
+Date: Thu, 3 Sep 2026 19:50:03 +0200
+Subject: [PATCH 04/17] sftp: fix handling unexpected EOF in
+ `sftp_packet_read()`
+
+If the server failed to serve the promised amount of data,
+`sftp_packet_read()` could be stuck in a loop, prior to this patch.
+
+Report-and-patch-by: RELAUNCH DEPT.
+Fixes GHSA-2q3j-q544-xxp7
+
+Closes #2581
+
+Upstream commit: https://github.com/libssh2/libssh2/commit/9438f90ae03f52d54297f15ef23b05ebb7c5f598
+Backported to 1.11.1: adapted to the old names and formatting.
+---
+ src/sftp.c | 16 +++++++++++++---
+ 1 file changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/src/sftp.c b/src/sftp.c
+index 2ebbbba8..e7c4afa9 100644
+--- a/src/sftp.c
++++ b/src/sftp.c
+@@ -307,6 +307,12 @@ sftp_packet_read(LIBSSH2_SFTP *sftp)
+                 return (int)rc;
+             else if(rc < 0)
+                 return _libssh2_error(session, (int)rc, "channel read");
++            else if(rc == 0) {
++                sftp->packet_header_len = 0;
++                return _libssh2_error(session, LIBSSH2_ERROR_SOCKET_RECV,
++                                      "Unexpected channel EOF while reading "
++                                      "SFTP packet header");
++            }
+ 
+             sftp->packet_header_len += rc;
+ 
+@@ -387,11 +393,15 @@ window_adjust:
+                 sftp->packet_state = libssh2_NB_state_sent1;
+                 return (int)rc;
+             }
+-            else if(rc < 0) {
++            else if(rc <= 0) {
+                 LIBSSH2_FREE(session, packet);
+                 sftp->partial_packet = NULL;
+-                return _libssh2_error(session, (int)rc,
+-                                      "Error waiting for SFTP packet");
++                if(rc < 0)
++                    return _libssh2_error(session, (int)rc,
++                                          "Error waiting for SFTP packet");
++                return _libssh2_error(session, LIBSSH2_ERROR_SOCKET_RECV,
++                                      "Unexpected channel EOF while reading "
++                                      "SFTP packet body");
+             }
+             sftp->partial_received += rc;
+         }
