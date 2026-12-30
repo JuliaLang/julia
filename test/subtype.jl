@@ -1489,6 +1489,16 @@ let f(::Tuple{T,Vararg{T}}) where {T} = Val(@isdefined(T)), g(r) = f(r[]::Vararg
     @test Base.infer_return_type(g, (Ref{Any},)) == Val{true}
 end
 
+# `V` isn't diagonal in `Tuple{V,V} where V>:T` (#26453), and must not become so when `T` gets a value
+struct NonDiagonalField{T}
+    x::Ref{Tuple{V,V} where V>:T}
+end
+let V2(T) = Tuple{V,V} where V>:T, N = Ref{Tuple{Any,Any}}
+    @test (Ref{V2(T)} where T){Int} == fieldtype(NonDiagonalField{Int}, :x) == N != Ref{V2(Int)}
+    @test (Tuple{Ref{>:V2(T)},T} where T){Int} == Tuple{Ref{>:Tuple{Any,Any}},Int}
+    @test (Tuple{Type{V2(T)},T} where T){Int} == Tuple{Type{Tuple{Any,Any}},Int}
+end
+
 # issue #20121
 @test NTuple{170,Matrix{Int}} <: (Tuple{Vararg{Union{Vector{T},Matrix{T},Array{T,3}}}} where T)
 
