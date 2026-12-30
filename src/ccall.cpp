@@ -1194,6 +1194,18 @@ static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nar
             }
         }
 
+        // only system images support sharing a definition between modules
+        if (!ctx.emission_context.imaging_mode || ctx.external_linkage) {
+            for (GlobalValue &GV : Mod->global_values()) {
+                if (!isa<Function>(GV) && !GV.isDeclarationForLinker() && !GV.hasLocalLinkage() && !GV.hasAppendingLinkage()) {
+                    emit_error(ctx, "Global '" + GV.getName().str() +
+                                    "' defined in llvmcall must have internal or private linkage");
+                    JL_GC_POP();
+                    return jl_cgval_t();
+                }
+            }
+        }
+
         f = Mod->getFunction(jl_string_data(entry));
         if (!f) {
             emit_error(ctx, "Module IR does not contain specified entry function");
@@ -1222,10 +1234,15 @@ static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nar
 
             // ensure we only depwarn once per method
             // TODO: lift this into a reusable codegen-level depwarn utility
+            static std::mutex depwarn_mutex;
             static std::set<jl_method_t*> llvmcall_depwarns;
             jl_method_t *m = ctx.linfo->def.method;
-            if (llvmcall_depwarns.find(m) == llvmcall_depwarns.end()) {
-                llvmcall_depwarns.insert(m);
+            bool warn;
+            {
+                std::lock_guard<std::mutex> guard(depwarn_mutex);
+                warn = llvmcall_depwarns.insert(m).second;
+            }
+            if (warn) {
                 jl_printf(JL_STDERR,
                         "WARNING: llvmcall with integer pointers is deprecated.\n"
                         "Use actual pointers instead, replacing i32 or i64 with i8* or ptr\n"

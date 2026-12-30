@@ -24,6 +24,9 @@ Language changes
   `missing`, as it already did for tuples with more than 32 elements and for arrays. Tuples
   with fewer elements used to treat any such result as `true`, so that, for example, two tuples
   of SIMD vectors compared as equal when their elements differed ([#65678]).
+* Global variables defined in the LLVM IR of an `llvmcall` must have `internal` or `private`
+  linkage, except in code compiled into a system image. Other definitions now throw an error;
+  they could previously crash Julia with a duplicate symbol ([#66330]).
 
 Compiler/Runtime improvements
 -----------------------------
