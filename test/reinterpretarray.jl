@@ -630,3 +630,23 @@ end
     @test reinterpret(reshape, UInt8, fill(x)) == [0x67, 0x45, 0x23, 0x01, 0xef, 0xcd, 0xab, 0x00]
     @test reinterpret(reshape, UInt8, [x]) == [0x67; 0x45; 0x23; 0x01; 0xef; 0xcd; 0xab; 0x00;;]
 end
+
+@testset "reinterpret unsafe_convert invalidations" begin
+    # Packages such as StaticArrays define `unsafe_convert(::Type{Ptr{T}}, ::RefValue{SA})`.
+    # Reinterpreting with non-concrete type parameters should not be invalidated by such methods.
+    isvalid(mi) = isdefined(mi, :cache) && mi.cache.max_world == typemax(UInt)
+    f_r(T::Type, x::UInt16) = Base._reinterpret(T, x)
+    f_rp(T::Type, x::UInt16) = Base._reinterpret_padding(T, x)
+    @test precompile(f_r, (Type, UInt16))
+    @test precompile(f_rp, (Type, UInt16))
+    w = Base.get_world_counter()
+    mi1 = only(Base.method_instances(Base._reinterpret, (Type, UInt16), w))
+    mi2 = only(Base.method_instances(Base._reinterpret_padding, (Type, UInt16), w))
+    @test isvalid(mi1)
+    @test isvalid(mi2)
+    @eval abstract type FakeStaticArrayForReinterpretTest{T} end
+    @eval Base.unsafe_convert(::Type{Ptr{T}}, a::Base.RefValue{SA}) where {T, SA<:FakeStaticArrayForReinterpretTest{T}} =
+        Ptr{T}(pointer_from_objref(a))
+    @test isvalid(mi1)
+    @test isvalid(mi2)
+end
