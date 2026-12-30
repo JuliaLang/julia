@@ -945,3 +945,67 @@ let interp = NoInferInterp()
     @test ci.max_world == typemax(UInt)
     @test get(Compiler.code_cache(interp), mi, nothing) === ci
 end
+
+# Cross-interpreter guards in `Future`, `edge_matches_sv`, `is_same_frame`,
+# and `abstract_eval_globalref`
+@newinterp CrossInterpA
+@newinterp CrossInterpB
+struct ParamCrossInterp{T} <: Compiler.AbstractInterpreter
+    world::UInt
+    inf_params::Compiler.InferenceParams
+end
+Compiler.get_inference_world(interp::ParamCrossInterp) = interp.world
+Compiler.InferenceParams(interp::ParamCrossInterp) = interp.inf_params
+Compiler.cache_owner(::ParamCrossInterp) = :ParamCrossInterp
+_cross_interp_target(x::Int) = x + 1
+const _CROSS_INTERP_GLOBAL = 42
+
+@testset "cross-interpreter Future, cycle checks, and globalref" begin
+    interp_a = CrossInterpA()
+    interp_b = CrossInterpB()
+    ninterp = Compiler.NativeInterpreter()
+    mi = Base.method_instance(_cross_interp_target, (Int,))
+    sv = Compiler.InferenceState(Compiler.InferenceResult(mi), :no, interp_a)
+    @test sv !== nothing
+
+    # `Future{T}(f, prev, interp, sv)` resolves eagerly when `prev` is already assigned
+    # even if `prev.later !== nothing` and `interp` differs from `sv.interp`.
+    cm = Compiler.CallMeta(Int, Union{}, Compiler.EFFECTS_TOTAL, Compiler.NoCallInfo())
+    prev = Compiler.Future{Compiler.CallMeta}()
+    prev[] = cm
+    res = Compiler.Future{Compiler.CallMeta}((x, _, _) -> x, prev, interp_b, sv)
+    @test Compiler.isready(res)
+    @test res.later === nothing
+    @test res[] === cm
+    @test isempty(sv.tasks)
+
+    # `is_same_frame` and `edge_matches_sv` match for the same interpreter and
+    # return `false` (not `TypeError`) when `interp` has a different type from `frame.interp`.
+    @test Compiler.is_same_frame(interp_a, mi, sv)
+    @test !Compiler.is_same_frame(interp_b, mi, sv)
+    @test !Compiler.is_same_frame(ninterp, mi, sv)
+    @test Compiler.edge_matches_sv(interp_a, sv, mi.def::Method, mi.specTypes, mi.sparam_vals, true, sv)
+    @test !Compiler.edge_matches_sv(interp_b, sv, mi.def::Method, mi.specTypes, mi.sparam_vals, true, sv)
+    @test !Compiler.edge_matches_sv(ninterp, sv, mi.def::Method, mi.specTypes, mi.sparam_vals, true, sv)
+
+    # Parametric custom interpreters must preserve static `cache_owner` dispatch after
+    # `frame_interp isa I` (avoiding dynamic `cache_owner(::AbstractInterpreter)` calls
+    # and invalidations when another `AbstractInterpreter` is loaded).
+    for (f, sig) in (
+        (Compiler.is_same_frame, (ParamCrossInterp, Core.MethodInstance, Compiler.InferenceState)),
+        (Compiler.edge_matches_sv, (ParamCrossInterp, Compiler.AbsIntState, Method, Any,
+                                    Core.SimpleVector, Bool, Compiler.AbsIntState)),
+    )
+        src = only(code_typed(f, sig))[1]
+        @test !any(src.code) do stmt
+            Meta.isexpr(stmt, :call) && (stmt.args[1] === GlobalRef(Compiler, :cache_owner) ||
+                                         stmt.args[1] === Compiler.cache_owner)
+        end
+    end
+
+    # `abstract_eval_globalref` does not require `interp` to match `sv`'s interpreter type.
+    rte = Compiler.abstract_eval_globalref(interp_b, GlobalRef(@__MODULE__, :_CROSS_INTERP_GLOBAL), false, sv)
+    @test rte.rt === Compiler.Const(42)
+    rte_native = Compiler.abstract_eval_globalref(ninterp, GlobalRef(@__MODULE__, :_CROSS_INTERP_GLOBAL), false, sv)
+    @test rte_native.rt === Compiler.Const(42)
+end

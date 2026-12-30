@@ -1250,7 +1250,9 @@ function add_cycle_backedge!(caller::InferenceState, frame::InferenceState)
 end
 
 function is_same_frame(interp::I, mi::MethodInstance, frame::InferenceState) where {I<:AbstractInterpreter}
-    return mi === frame_instance(frame) && cache_owner(interp) === cache_owner(frame.interp::I)
+    mi === frame_instance(frame) || return false
+    frame_interp = frame.interp
+    return frame_interp isa I && cache_owner(interp) === cache_owner(frame_interp::I)
 end
 
 function poison_callstack!(infstate::InferenceState, topmost::InferenceState)

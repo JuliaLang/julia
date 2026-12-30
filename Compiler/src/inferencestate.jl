@@ -1582,7 +1582,9 @@ end
 function Future{T}(f, prev::Future{S}, interp::AbstractInterpreter, sv::AbsIntState) where {T, S}
     later = prev.later
     if later === nothing
-        return Future{T}(f(prev[], interp, sv))
+        val = prev.now::S
+    elseif isassigned(later)
+        val = later[]
     else
         @assert Core._hasmethod(Tuple{Core.Typeof(f), S, typeof(interp), typeof(sv)})
         result = Future{T}()
@@ -1593,6 +1595,7 @@ function Future{T}(f, prev::Future{S}, interp::AbstractInterpreter, sv::AbsIntSt
         end)
         return result
     end
+    return Future{T}(f(val, interp, sv))
 end
 
 """

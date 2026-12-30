@@ -820,9 +820,13 @@ function edge_matches_sv(interp::I, frame::AbsIntState,
     end
     # Frames in one callstack share the same interpreter type (enforced by the
     # `AbsIntState{I}` parameter), but distinct instances of that type may still
-    # have different cache owners.
-    if isa(frame, InferenceState) && cache_owner(frame.interp::I) !== cache_owner(interp)
-        return false
+    # have different cache owners, and a foreign interpreter may inspect a
+    # caller's callstack during cross-interpreter call delegation.
+    if isa(frame, InferenceState)
+        frame_interp = frame.interp
+        if !(frame_interp isa I) || cache_owner(frame_interp::I) !== cache_owner(interp)
+            return false
+        end
     end
     if !hardlimit || InferenceParams(interp).ignore_recursion_hardlimit
         # if this is a soft limit,
@@ -4349,14 +4353,14 @@ function binding_access_range(binding::Core.Binding, wwr::WorldWithRange, write:
     return total_validity, leaf
 end
 
-function abstract_eval_globalref(interp::AbstractInterpreter, g::GlobalRef, saw_latestworld::Bool, sv::AbsIntState{I}) where {I<:AbstractInterpreter}
+function abstract_eval_globalref(interp::AbstractInterpreter, g::GlobalRef, saw_latestworld::Bool, sv::AbsIntState)
     if saw_latestworld
         return RTEffects(Any, Any, generic_getglobal_effects)
     end
     # For inference purposes, we don't particularly care which global partition we end up loading, we
     # only care about its type, but we still narrow `valid_worlds` to the binding's access range.
     # The optimizer would have to narrow to that anyways in order to be valid to optimize this load to a single pointer.
-    world = get_inference_world(interp::I)
+    world = get_inference_world(interp)::UInt
     valid_worlds, leaf = binding_access_range(g, binding_world_hints(world, sv), false)
     update_valid_age!(sv, world, valid_worlds)
     return abstract_eval_partition_load(interp, leaf)
