@@ -2886,9 +2886,58 @@ static jl_value_t *extract_wrapper(jl_value_t *t JL_PROPAGATES_ROOT) JL_NOTSAFEP
 }
 
 typedef struct {
+    jl_value_t *var;
+    int element; // whether `var` is an element of a tuple, or can become one with the whole type
+} element_use_ctx_t;
+
+// stops at a use of `var` as an invariant parameter
+static int element_use_visit(jl_value_t *t, int pos, jl_typeenv_t *binders, void *ctx_) JL_NOTSAFEPOINT
+{
+    element_use_ctx_t *ctx = (element_use_ctx_t*)ctx_;
+    if (jl_is_unionall(t) && (jl_value_t*)((jl_unionall_t*)t)->var == ctx->var)
+        return -1; // shadowed
+    if (t != ctx->var || (pos & (JL_WALK_LB | JL_WALK_UB)))
+        return 0;
+    ctx->element = 1;
+    return (pos & JL_WALK_INVARIANT) != 0;
+}
+
+JL_TYPE_WALKER(element_use_walk, element_use_visit)
+
+typedef struct {
+    jl_value_t *body;
     jl_tvar_t *var;
+    jl_typeenv_t *outer; // the variables of the `where`s directly around `body where var`
+    int in_tuple; // whether the type in these `where`s is an element of a tuple
     int cov_count;
 } may_substitute_ub_ctx_t;
+
+// stops at a variable in the bound of `ctx->var` that may become diagonal if the bound replaces it
+static int may_become_diagonal_visit(jl_value_t *t, int pos, jl_typeenv_t *binders, void *ctx_) JL_NOTSAFEPOINT
+{
+    may_substitute_ub_ctx_t *ctx = (may_substitute_ub_ctx_t*)ctx_;
+    if (!jl_is_typevar(t) || (pos & JL_WALK_INVARIANT))
+        return 0;
+    if ((pos & (JL_WALK_LB | JL_WALK_UB)) && !(pos & JL_WALK_PARAM))
+        return 0; // a whole bound isn't an element
+    if (jl_is_concrete_type(((jl_tvar_t*)t)->ub))
+        return 0; // it can only be concrete or `Union{}` anyway
+    for (; binders != NULL; binders = binders->prev) {
+        if ((jl_value_t*)binders->var == t)
+            return 0;
+    }
+    element_use_ctx_t use = { t, 0 };
+    if (element_use_walk(ctx->body, 0, NULL, &use))
+        return 0; // never diagonal
+    jl_typeenv_t *env = ctx->outer;
+    while (env != NULL && (jl_value_t*)env->var != t)
+        env = env->prev;
+    if (env == NULL)
+        return ctx->in_tuple; // it can also be used outside of the element. A parameter is invariant.
+    return use.element;
+}
+
+JL_TYPE_WALKER(may_become_diagonal, may_become_diagonal_visit)
 
 // stops at an occurrence of `var` that forbids the substitution
 static int may_substitute_ub_visit(jl_value_t *v, int pos, jl_typeenv_t *binders, void *ctx_) JL_NOTSAFEPOINT
@@ -2899,7 +2948,10 @@ static int may_substitute_ub_visit(jl_value_t *v, int pos, jl_typeenv_t *binders
         if ((pos & JL_WALK_INVARIANT) || ((pos & JL_WALK_VARARG) && !jl_is_concrete_type(ctx->var->ub)))
             return 1;
         ctx->cov_count++;
-        return !(ctx->cov_count <= 1 || jl_is_concrete_type(ctx->var->ub));
+        if (ctx->cov_count > 1 && !jl_is_concrete_type(ctx->var->ub))
+            return 1;
+        // `A` isn't diagonal in `Tuple{A,B} where {A,B<:A}`, but would be with `A` for `B`
+        return !(pos & (JL_WALK_LB | JL_WALK_UB)) && may_become_diagonal(ctx->var->ub, 0, NULL, ctx);
     }
     if (jl_is_unionall(v) && ((jl_unionall_t*)v)->var == ctx->var)
         return -1; // shadowed
@@ -2911,23 +2963,27 @@ static int may_substitute_ub_visit(jl_value_t *v, int pos, jl_typeenv_t *binders
 //  * `var` does not appear in invariant position
 //  * `var` appears at most once (in covariant position) and not in a `Vararg`
 //    unless the upper bound is concrete (diagonal rule)
+//  * no variable in the upper bound becomes diagonal, if `var` appears outside of other bounds
 JL_TYPE_WALKER(may_not_substitute_ub_walk, may_substitute_ub_visit)
 
-static int may_substitute_ub(jl_value_t *v, jl_tvar_t *var) JL_NOTSAFEPOINT
+static int may_substitute_ub(jl_value_t *v, jl_tvar_t *var, jl_typeenv_t *outer, int in_tuple) JL_NOTSAFEPOINT
 {
-    may_substitute_ub_ctx_t ctx = { var, 0 };
+    may_substitute_ub_ctx_t ctx = { v, var, outer, in_tuple, 0 };
     return !may_not_substitute_ub_walk(v, 0, NULL, &ctx);
 }
 
-static jl_value_t *normalize_unionalls(jl_value_t *t, jl_typestack_t *stack) JL_CANSAFEPOINT
+// `outer` has the variables of the `where`s directly around `t`, and `in_tuple` is whether this is an
+// element of a tuple, not a parameter of another type
+static jl_value_t *normalize_unionalls(jl_value_t *t, int in_tuple, jl_typeenv_t *outer, jl_typestack_t *stack) JL_CANSAFEPOINT
 {
     if (jl_is_uniontype(t)) {
         jl_uniontype_t *u = (jl_uniontype_t*)t;
         jl_value_t *a = NULL;
         jl_value_t *b = NULL;
         JL_GC_PUSH2(&a, &b);
-        a = normalize_unionalls(u->a, stack);
-        b = normalize_unionalls(u->b, stack);
+        in_tuple |= outer != NULL; // these `where`s can have an element that isn't in `u->a`
+        a = normalize_unionalls(u->a, in_tuple, NULL, stack);
+        b = normalize_unionalls(u->b, in_tuple, NULL, stack);
         if (a != u->a || b != u->b) {
             t = jl_new_struct(jl_uniontype_type, a, b);
         }
@@ -2935,7 +2991,7 @@ static jl_value_t *normalize_unionalls(jl_value_t *t, jl_typestack_t *stack) JL_
     }
     else if (jl_is_typeeq(t)) {
         jl_typeeq_t *te = (jl_typeeq_t*)t;
-        jl_value_t *T = normalize_unionalls(te->T, stack);
+        jl_value_t *T = normalize_unionalls(te->T, 0, NULL, stack);
         JL_GC_PUSH1(&T);
         if (T != te->T && jl_typeof(T) == jl_typeof(te->T))
             t = (jl_value_t*)jl_wrap_Type(T);
@@ -2948,14 +3004,15 @@ static jl_value_t *normalize_unionalls(jl_value_t *t, jl_typestack_t *stack) JL_
     }
     else if (jl_is_unionall(t)) {
         jl_unionall_t *u = (jl_unionall_t*)t;
-        jl_value_t *body = normalize_unionalls(u->body, stack);
+        jl_typeenv_t inner = { u->var, NULL, outer };
+        jl_value_t *body = normalize_unionalls(u->body, in_tuple, &inner, stack);
         JL_GC_PUSH2(&body, &t);
         if (body != u->body) {
             t = jl_new_unionall(u->var, body);
             u = (jl_unionall_t*)t;
         }
 
-        if (u->var->lb == u->var->ub || may_substitute_ub(body, u->var)) {
+        if (u->var->lb == u->var->ub || may_substitute_ub(body, u->var, outer, in_tuple)) {
             body = (jl_value_t*)u;
             JL_TRY {
                 jl_typeenv_t env = { u->var, u->var->ub, NULL };
@@ -2988,7 +3045,7 @@ static jl_value_t *jl_tupletype_fill(size_t n, jl_value_t *t, int check, int not
             jl_type_error_rt("Vararg", "type", (jl_value_t*)jl_type_type, t);
         }
         // jl_wrap_vararg sometimes simplifies the type, so we only do this 1 time, instead of for each n later
-        t = normalize_unionalls(t, stack);
+        t = normalize_unionalls(t, 1, NULL, stack);
         p = t;
         jl_value_t *tw = extract_wrapper(t);
         if (tw && t != tw && !jl_has_free_typevars(t) && jl_types_equal(t, tw))
@@ -3261,7 +3318,7 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
         size_t i;
         for (i = 0; i < ntp; i++) {
             jl_value_t *pi = iparams[i];
-            jl_value_t *newp = normalize_unionalls(pi, stack);
+            jl_value_t *newp = normalize_unionalls(pi, istuple, NULL, stack);
             if (newp != pi) {
                 jl_gc_write(p, iparams[i], jl_value_t, newp);
                 changed = 1;
@@ -4067,7 +4124,7 @@ static jl_vararg_t *wrap_vararg_(jl_value_t *t, jl_value_t *n, int check, int no
                 valid = 0;
             }
             if (valid) {
-                t = normalize_unionalls(t, stack);
+                t = normalize_unionalls(t, 1, NULL, stack);
                 jl_value_t *tw = extract_wrapper(t);
                 if (tw && t != tw && !jl_has_free_typevars(t) && jl_types_equal(t, tw))
                     t = tw;
