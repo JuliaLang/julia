@@ -72,7 +72,7 @@ JL_DLLEXPORT void jl_emit_codeinsts_to_jit_fallback(jl_code_instance_t **codeins
     }
 }
 
-JL_DLLEXPORT uint32_t jl_get_LLVM_VERSION_fallback(void)
+JL_DLLEXPORT uint32_t jl_get_LLVM_VERSION_fallback(void) JL_NOTSAFEPOINT
 {
     return 0;
 }
