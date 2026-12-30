@@ -765,6 +765,14 @@ function compileable_specialization(code::Union{MethodInstance,CodeInstance}, ef
     if OptimizationParams(state.interp).compilesig_invokes
         new_atype = get_compileable_sig(method, atype, sparams)
         new_atype === nothing && return nothing
+        # Calling a type argument needs its value. Let dispatch specialize it at runtime.
+        if new_atype isa DataType && new_atype <: Tuple
+            for i in 1:min(length(new_atype.parameters) - 1, 8)
+                if new_atype.parameters[i + 1] === Type && !iszero(method.called & (UInt32(1) << (i - 1)))
+                    return nothing
+                end
+            end
+        end
         if atype !== new_atype
             (_, sparams) = typeintersect_env(new_atype, method.sig)
             mi_invoke = specialize_method(method, new_atype, sparams)

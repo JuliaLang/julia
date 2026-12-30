@@ -10,6 +10,24 @@ include("setup_Compiler.jl")
 include("irutils.jl")
 include("newinterp.jl")
 
+
+# A forwarded type should specialize the callee when the callee calls it.
+@noinline function sum_as_66339(T, n)
+    s = T(0)
+    for i in 1:n
+        s += T(i)
+    end
+    return s
+end
+caller_66339(T, n) = sum_as_66339(T, n)
+let code = code_typed(caller_66339, (Type, Int))[1][1].code
+    @test !any(isinvoke(:sum_as_66339), code)
+    concrete = code_typed(caller_66339, (Type{Float64}, Int))[1][1].code
+    @test any(isinvoke(:sum_as_66339), concrete)
+    @test caller_66339(Float32, 10) == Float32(55)
+    @test caller_66339(Float64, 10) == 55.0
+end
+
 # Inlined IR drops coverage effects when the process does not instrument the
 # inlinee. Code from file `:none` in this user module is instrumented by the
 # `user` and `all` scopes, never by `@path`.
