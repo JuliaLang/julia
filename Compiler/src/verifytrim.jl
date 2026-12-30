@@ -450,7 +450,8 @@ function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance,
                     foreigncall = QuoteNode(Symbol(foreigncall))
                 end
                 if foreigncall isa QuoteNode
-                    if foreigncall.value in runtime_functions
+                    name = foreigncall.value
+                    if name isa Symbol && name in runtime_functions
                         error = "disallowed ccall into a runtime function"
                     end
                 else

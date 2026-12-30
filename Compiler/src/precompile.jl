@@ -454,7 +454,8 @@ function _collect_and_infer_code(worlds::Vector{UInt}; trim::Bool, compile_all::
     # the output image.
     codeinfos, ci_order, on_load_callback_cis = typeinf_ext_toplevel(tocompile, worlds, trim, package_image;
                                                                      callbacks = on_load_callbacks)
-    return ImageCode(codeinfos, ci_order, ext_foreign_cis, package_image, on_load_callback_cis)
+    return ImageCode(codeinfos::Vector{Any}, ci_order::Vector{Any}, ext_foreign_cis, package_image,
+                     on_load_callback_cis::IdSet{CodeInstance})
 
 end
 

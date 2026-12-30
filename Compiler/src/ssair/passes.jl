@@ -1022,7 +1022,7 @@ function lift_leaves_keyvalue(compact::IncrementalCompact, @nospecialize(key),
                 else
                     return nothing
                 end
-                if set_key === key || (egal_tfunc(𝕃ₒ, argextype(key, compact), argextype(set_key, compact)) == Const(true))
+                if set_key === key || (egal_tfunc(𝕃ₒ, argextype(key, compact), argextype(set_key, compact)) === Const(true))
                     lift_arg!(compact, leaf, cache_key, def, set_val_idx, lifted_leaves)
                     continue
                 end
@@ -1053,7 +1053,7 @@ function keyvalue_predecessors(@nospecialize(key), 𝕃ₒ::AbstractLattice)
             else
                 return nothing
             end
-            if set_key === key || (egal_tfunc(𝕃ₒ, argextype(key, compact), argextype(set_key, compact)) == Const(true))
+            if set_key === key || (egal_tfunc(𝕃ₒ, argextype(key, compact), argextype(set_key, compact)) === Const(true))
                 # This is an actual def
                 return nothing
             end

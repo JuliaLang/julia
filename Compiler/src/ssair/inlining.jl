@@ -1184,7 +1184,7 @@ function handle_invoke_call!(todo::Vector{Pair{Int,Any}},
     if info isa InvokeCICallInfo
         invoke_ci_argtypes_valid(argtypes_to_type(invoke_rewrite(sig.argtypes)), info.edge) || return nothing
         stmt.head = :invoke
-        stmt.args = [info.edge, stmt.args[2], stmt.args[4:end]...]
+        stmt.args = Any[info.edge, stmt.args[2], stmt.args[4:end]...]
         return nothing
     end
     nspl = nsplit(info)
@@ -1276,7 +1276,7 @@ end
 # For primitives, we do that right here. For proper calls, we will
 # discover this when we consult the caches.
 add_inst_flag!(inst::Instruction, ir::IRCode, state::InliningState) =
-    add_inst_flag!(inst, ir, optimizer_lattice(state.interp))
+    add_inst_flag!(inst, ir, optimizer_lattice(state.interp)::AbstractLattice)
 function add_inst_flag!(inst::Instruction, ir::IRCode, 𝕃ₒ::AbstractLattice)
     flags = recompute_effects_flags(𝕃ₒ, inst[:stmt], inst[:type], ir)
     add_flag!(inst, flags)

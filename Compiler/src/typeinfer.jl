@@ -2624,7 +2624,7 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
 end
 
 has_force_compile(src::CodeInfo) =
-    any(stmt -> isexpr(stmt, :meta) && :force_compile in stmt.args, src.code)
+    any(stmt -> isexpr(stmt, :meta) && any(@nospecialize(arg) -> arg === :force_compile, stmt.args), src.code)
 
 # A callee left to be compiled when first called keeps its optimized source until then, as
 # do the callees it calls, which were inferred along with it: inference otherwise discards

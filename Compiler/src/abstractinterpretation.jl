@@ -29,10 +29,10 @@ function propagate_conditional(rt::InterConditional, cond::Conditional)
     new_thentype = rt.thentype === Const(false) ? cond.elsetype : cond.thentype
     new_elsetype = rt.elsetype === Const(true) ? cond.thentype : cond.elsetype
     if rt.thentype == Bottom
-        @assert rt.elsetype != Bottom
+        @assert rt.elsetype !== Bottom
         return Conditional(cond.slot, cond.ssadef, Bottom, new_elsetype)
     elseif rt.elsetype == Bottom
-        @assert rt.thentype != Bottom
+        @assert rt.thentype !== Bottom
         return Conditional(cond.slot, cond.ssadef, new_thentype, Bottom)
     end
     return Conditional(cond.slot, cond.ssadef, new_thentype, new_elsetype)
@@ -3838,7 +3838,7 @@ function abstract_eval_isdefinedglobal(interp::AbstractInterpreter, @nospecializ
     if allow_import_arg !== nothing
         if !isa(allow_import_arg, Const)
             allow_import = nothing
-            if widenconst(allow_import_arg) != Bool
+            if widenconst(allow_import_arg) !== Bool
                 exct = Union{exct, TypeError}
             end
         else
