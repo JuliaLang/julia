@@ -859,13 +859,13 @@ end
     inpackedsize == outpackedsize ||
         throw(ArgumentError(LazyString("Packed sizes of types ", Out, " and ", In,
             " do not match; got ", outpackedsize, " and ", inpackedsize, ", respectively.")))
-    in = Ref{In}(x)
-    out = Ref{Out}()
+    in = RefValue{In}(x)
+    out = RefValue{Out}()
     if struct_subpadding(Out, In)
         # if packed the same, just copy
         GC.@preserve in out begin
-            ptr_in = unsafe_convert(Ptr{In}, in)
-            ptr_out = unsafe_convert(Ptr{Out}, out)
+            ptr_in = pointer_from_objref(in)
+            ptr_out = pointer_from_objref(out)
             memcpy(ptr_out, ptr_in, sizeof(Out))
         end
         return out[]
@@ -879,20 +879,20 @@ end
 # to compile to a noop. Therefore, we don't forcibly inline it.
 function _reinterpret_padding(::Type{Out}, x::In) where {Out, In}
     inpackedsize = packedsize(In)
-    in = Ref{In}(x)
-    out = Ref{Out}()
+    in = RefValue{In}(x)
+    out = RefValue{Out}()
     GC.@preserve in out begin
-        ptr_in = unsafe_convert(Ptr{In}, in)
-        ptr_out = unsafe_convert(Ptr{Out}, out)
+        ptr_in = bitcast(Ptr{In}, pointer_from_objref(in))
+        ptr_out = bitcast(Ptr{Out}, pointer_from_objref(out))
 
         if fieldcount(In) > 0 && ispacked(Out)
             _copytopacked!(ptr_out, ptr_in)
         elseif fieldcount(Out) > 0 && ispacked(In)
             _copyfrompacked!(ptr_out, ptr_in)
         else
-            packed = Ref{NTuple{inpackedsize, UInt8}}()
+            packed = RefValue{NTuple{inpackedsize, UInt8}}()
             GC.@preserve packed begin
-                ptr_packed = unsafe_convert(Ptr{NTuple{inpackedsize, UInt8}}, packed)
+                ptr_packed = bitcast(Ptr{NTuple{inpackedsize, UInt8}}, pointer_from_objref(packed))
                 _copytopacked!(ptr_packed, ptr_in)
                 _copyfrompacked!(ptr_out, ptr_packed)
             end
