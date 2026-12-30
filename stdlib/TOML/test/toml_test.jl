@@ -73,7 +73,6 @@ end
 failures_valid = [
     # Cannot represent timezone offsets with Julia DateTime
     "valid/comment/everywhere.toml",
-    "valid/datetime/datetime.toml",
     "valid/datetime/milliseconds.toml",
     "valid/datetime/no-seconds.toml",
     "valid/datetime/timezone.toml",

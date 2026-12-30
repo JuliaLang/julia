@@ -1238,8 +1238,9 @@ function parse_datetime(l)
 
     h, m, s, ms = @try _parse_local_time(l)
 
-    # Julia doesn't support offset times
-    if !accept(l, 'Z')
+    # Julia doesn't support offset times. A UTC offset may be written as
+    # either "Z" or "z" (RFC 3339 section 5.6, which TOML follows).
+    if !(accept(l, 'Z') || accept(l, 'z'))
         if accept(l, '+') || accept(l, '-')
             return ParserError(ErrOffsetDateNotSupported)
         end
