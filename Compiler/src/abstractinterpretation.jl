@@ -3287,6 +3287,86 @@ function abstract_call(interp::AbstractInterpreter, arginfo::ArgInfo, si::StmtIn
     return abstract_call_known(interp, f, arginfo, si, vtypes, sv, max_methods)
 end
 
+# Finish a standalone statement, including child inference that may still be
+# pending after the result future becomes ready.
+function drain_call_tasks!(interp::AbstractInterpreter, sv::AbsIntState)
+    reverse!(sv.tasks)
+    while true
+        if length(sv.callstack) > sv.frameid
+            typeinf(interp, sv.callstack[sv.frameid + 1])
+        elseif !doworkloop(interp, sv)
+            break
+        end
+    end
+    @assert length(sv.callstack) == sv.frameid && isempty(sv.tasks)
+    return nothing
+end
+
+# A single statement context for abstract_call. This root is never inferred or cached.
+_external_call_root() = nothing
+const external_call_mi = specialize_method(first(methods(_external_call_root)),
+    Tuple{typeof(_external_call_root)}, Core.svec())
+
+# Keep constants, but don't export slot identities or the contents of partial objects.
+function external_call_value(@nospecialize(x))
+    x isa LimitedAccuracy && return Any
+    x = widenslotwrapper(x)
+    return x isa Const || isvarargtype(x) ? x : widenconst(x)
+end
+
+"""
+    abstract_call_external(interp, arginfo, si, caller, [max_methods]) -> Future{CallMeta}
+
+Infer a call synchronously in a different interpreter at the caller's world.
+Use this from an abstract call hook when the delegated interpreter describes the
+semantics of this call, including its effects. Both interpreters must understand
+the standard type and constant lattice elements.
+
+Only argument values cross into the query. The caller receives return and exception
+types, effects and invalidation dependencies, without slot refinements or inlining
+information. Delegation back to an active interpreter type gives an unknown result
+because the independent inference stacks cannot resolve a common cycle.
+"""
+function abstract_call_external(interp::AbstractInterpreter, arginfo::ArgInfo, si::StmtInfo,
+                                caller::AbsIntState{I}, max_methods::Int=typemin(Int)) where {I}
+    world = get_inference_world(interp)::UInt
+    world == get_inference_world(caller.interp::I) ||
+        throw(ArgumentError("delegated inference requires the caller's world age"))
+
+    active = get(task_local_storage(), abstract_call_external, Core.svec())::SimpleVector
+    if interp isa I || typeof(interp) in active
+        return Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
+    end
+    args = ArgInfo(nothing, Any[external_call_value(x) for x in arginfo.argtypes])
+    flag = get_curr_ssaflag(caller)
+    result = task_local_storage(abstract_call_external, Core.svec(active..., I)) do
+        infer_external_call(interp, args, si, flag, max_methods)
+    end
+    result === nothing && return Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
+    call, proof = result
+    update_valid_age!(caller, world, proof.valid_worlds)
+    add_inference_proof!(caller.edges, proof)
+    return Future(call)
+end
+
+function infer_external_call(interp::AbstractInterpreter, args::ArgInfo, si::StmtInfo,
+                             flag::UInt32, max_methods::Int)
+    root = InferenceState(InferenceResult(external_call_mi), :no, interp)
+    root === nothing && return nothing
+    root.ssaflags[1] = flag
+    result = abstract_call(interp, args, si, nothing, root, max_methods)
+    drain_call_tasks!(interp, root)
+    isempty(root.pclimitations) || return nothing
+    call = result[]
+
+    # Both the frame and the call info can carry dependencies. Consume the
+    # latter here since the caller's optimizer will never see it.
+    add_edges!(root.edges, call.info)
+    proof = LocalInferenceProof(root.valid_worlds, Core.svec(root.edges...))
+    return CallMeta(external_call_value(call.rt), external_call_value(call.exct),
+                    call.effects, NoCallInfo()), proof
+end
+
 function sp_type_rewrap(@nospecialize(T), mi::MethodInstance, isreturn::Bool)
     isref = false
     if unwrapva(T) === Bottom

@@ -945,3 +945,56 @@ let interp = NoInferInterp()
     @test ci.max_world == typemax(UInt)
     @test get(Compiler.code_cache(interp), mi, nothing) === ci
 end
+
+# External calls isolate the delegate's work queue and preserve dependencies even
+# when the caller cannot use the delegate's CallInfo for optimization.
+@newinterp ExternalCaller
+@newinterp ExternalDelegate
+external_leaf(x::Int) = x
+external_caller(x::Int) = external_leaf(x)
+external_warm(x::Int) = external_leaf(x)
+external_choice(b::Bool) = b ? 1 : "no"
+external_const() = external_choice(true)
+external_ping(x::Int) = external_pong(x)
+external_pong(x::Int) = external_ping(x)
+
+function Compiler.abstract_call_known(interp::ExternalCaller,
+        f::Union{typeof(external_leaf),typeof(external_choice),typeof(external_pong)},
+        args::Compiler.ArgInfo, si::Compiler.StmtInfo, vt::Union{Compiler.VarTable,Nothing},
+        sv::Compiler.AbsIntState, n::Int)
+    delegate = f === external_pong ? ExternalDelegate(; world=interp.world) :
+        Compiler.NativeInterpreter(interp.world)
+    return Compiler.abstract_call_external(delegate, args, si, sv, n)
+end
+function Compiler.abstract_call_known(interp::ExternalDelegate, f::typeof(external_ping),
+        args::Compiler.ArgInfo, si::Compiler.StmtInfo, vt::Union{Compiler.VarTable,Nothing},
+        sv::Compiler.AbsIntState, n::Int)
+    return Compiler.abstract_call_external(ExternalCaller(; world=interp.world), args, si, sv, n)
+end
+
+@testset "external abstract calls" begin
+    interp = ExternalCaller()
+    mi = Base.method_instance(external_caller, (Int,))
+    ci = Compiler.typeinf_ext(interp, mi, Compiler.SOURCE_MODE_NOT_REQUIRED)
+    @test ci.rettype === Int
+    @test ci.max_world == typemax(UInt)
+    @test Base.infer_return_type(external_warm, (Int,); interp) === Int
+    @test Base.infer_return_type(external_const, (); interp) === Int
+    @test Base.infer_return_type(external_ping, (Int,); interp) === Any
+    sv = Compiler.InferenceState(Compiler.InferenceResult(mi), :no, interp)
+    args = Compiler.ArgInfo(nothing, Any[Compiler.Const(external_leaf), Int])
+    si = Compiler.StmtInfo(true, false)
+    native = Compiler.NativeInterpreter(interp.world)
+    result = Compiler.abstract_call_external(native, args, si, sv)
+    @test isready(result)
+    @test result[].rt === Int
+    @test result[].info isa Compiler.NoCallInfo
+    @test result[].refinements === nothing
+    @test isempty(sv.tasks) && isempty(sv.callstack)
+
+    @eval external_leaf(x::Int) = :changed
+    @test_throws ArgumentError Compiler.abstract_call_external(
+        Compiler.NativeInterpreter(Base.get_world_counter()), args, si, sv)
+    @test ci.max_world != typemax(UInt)
+    @test Base.infer_return_type(external_caller, (Int,); interp=ExternalCaller()) === Symbol
+end
