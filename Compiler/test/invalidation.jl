@@ -689,3 +689,36 @@ let cmd = `$(Base.julia_cmd()) --startup-file=no $(joinpath(@__DIR__, "invalidat
     cmd = addenv(cmd, "JULIA_LOAD_PATH" => join(Base.load_path(), Sys.iswindows() ? ';' : ':'))
     @test success(pipeline(cmd; stdout, stderr))
 end
+
+# `reprocess_instruction!` must narrow the child frame from `irsv.callstack` to
+# `InferenceState{typeof(interp)}` before calling `typeinf`, so hooks on an unrelated
+# `AbstractInterpreter` do not invalidate callers with an unparameterized `IRInterpretationState`.
+module ReprocessPreservesInterp
+    import ..Compiler
+    struct ParamInterp{H} <: Compiler.AbstractInterpreter
+        world::UInt
+        inf_cache::Compiler.InferenceCache
+    end
+    Compiler.InferenceParams(::ParamInterp) = Compiler.InferenceParams()
+    Compiler.OptimizationParams(::ParamInterp) = Compiler.OptimizationParams()
+    Compiler.get_inference_world(interp::ParamInterp) = interp.world
+    Compiler.get_inference_cache(interp::ParamInterp) = interp.inf_cache
+    Compiler.cache_owner(::ParamInterp) = :ReprocessPreservesInterp
+
+    struct UnrelatedInterp <: Compiler.AbstractInterpreter end
+end
+let
+    m = which(Compiler.reprocess_instruction!,
+              (Compiler.AbstractInterpreter, Compiler.Instruction, Int,
+               Union{Int,Nothing}, Compiler.IRInterpretationState))
+    cis = map((Int, Nothing)) do bbT
+        sig = Tuple{typeof(Compiler.reprocess_instruction!), ReprocessPreservesInterp.ParamInterp,
+                    Compiler.Instruction, Int, bbT, Compiler.IRInterpretationState}
+        mi = Compiler.specialize_method(m, sig, Core.svec())
+        Compiler.typeinf_ext_toplevel(Compiler.NativeInterpreter(), mi,
+                                      Compiler.SOURCE_MODE_NOT_REQUIRED)
+    end
+    @test all(ci -> ci.max_world == typemax(UInt), cis)
+    @eval Compiler.codegen_cache(::ReprocessPreservesInterp.UnrelatedInterp) = nothing
+    @test all(ci -> ci.max_world == typemax(UInt), cis)
+end
