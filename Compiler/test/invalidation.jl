@@ -640,3 +640,45 @@ let isvalid(mi) = isdefined(mi, :cache) && mi.cache.max_world == typemax(UInt)
     @eval Base.:(!=)(::ExtendedNotEqual.Tracked, ::Integer) = true
     @test all(isvalid, mis)
 end
+
+# Packages extend `isready` (e.g., `Distributed.isready(::WorkerPool)`), which must not
+# invalidate `abstract_call_known` for custom `AbstractInterpreter`s.
+module ExtendedIsReady
+    import ..Compiler
+    struct DummyInterp{H} <: Compiler.AbstractInterpreter
+        world::UInt
+        handler::H
+    end
+    Compiler.InferenceParams(::DummyInterp) = Compiler.InferenceParams()
+    Compiler.OptimizationParams(::DummyInterp) = Compiler.OptimizationParams()
+    Compiler.get_inference_world(interp::DummyInterp) = interp.world
+    Compiler.get_inference_cache(::DummyInterp) = Compiler.InferenceCache()
+    Compiler.cache_owner(::DummyInterp) = :ExtendedIsReady
+    function Compiler.abstract_call_known(
+            interp::DummyInterp, @nospecialize(f), arginfo::Compiler.ArgInfo,
+            si::Compiler.StmtInfo, vtypes::Union{Nothing, Vector{Compiler.VarState}},
+            sv::Compiler.AbsIntState, max_methods::Int)
+        if interp.handler !== nothing
+            return interp.handler(interp, f, arginfo, si, vtypes, sv, max_methods)
+        end
+        return Base.@invoke Compiler.abstract_call_known(
+            interp::Compiler.AbstractInterpreter, f::Any, arginfo::Compiler.ArgInfo,
+            si::Compiler.StmtInfo, vtypes::Union{Nothing, Vector{Compiler.VarState}},
+            sv::Compiler.AbsIntState, max_methods::Int)
+    end
+    struct CustomPool end
+end
+let
+    m = which(Compiler.abstract_call_known,
+              (Compiler.AbstractInterpreter, Any, Compiler.ArgInfo, Compiler.StmtInfo,
+               Union{Nothing, Vector{Compiler.VarState}}, Compiler.AbsIntState, Int))
+    sig = Tuple{typeof(Compiler.abstract_call_known), ExtendedIsReady.DummyInterp, Any,
+                Compiler.ArgInfo, Compiler.StmtInfo, Nothing,
+                Compiler.IRInterpretationState{ExtendedIsReady.DummyInterp{Nothing}}, Int}
+    mi = Compiler.specialize_method(m, sig, Core.svec())
+    ci = Compiler.typeinf_ext_toplevel(Compiler.NativeInterpreter(), mi,
+                                       Compiler.SOURCE_MODE_NOT_REQUIRED)
+    @test ci.max_world == typemax(UInt)
+    @eval Base.isready(::ExtendedIsReady.CustomPool) = true
+    @test ci.max_world == typemax(UInt)
+end
