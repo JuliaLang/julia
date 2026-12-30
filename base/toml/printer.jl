@@ -37,70 +37,143 @@ const BaseTOMLValue = Union{AbstractVector, AbstractDict, Bool, Integer, Abstrac
 
 is_valid_toml_value(@nospecialize(::Any)) = false
 is_valid_toml_value(@nospecialize(::BaseTOMLValue)) = true
-# Packages (e.g. Dates) extend `is_valid_toml_value`. Call it dynamically, so that doing
-# so does not invalidate the printer, which also runs while loading packages.
-_is_valid_toml_value(@nospecialize(x)) =
-    x isa BaseTOMLValue || (@invokelatest is_valid_toml_value(x))::Bool
+
+# Printing takes two steps, so that methods defined in packages cannot invalidate it:
+# `lower` turns the data into the nodes below, and is the only code that calls functions on
+# values of unknown type. The printing itself only sees the nodes.
+
+struct TableNode
+    keys::Vector{String}
+    values::Vector{Any} # nodes
+    inline::Bool        # in `inline_tables`
+    header::Bool        # empty, or with an entry that was not tabular before conversion
+end
+
+struct ArrayNode
+    values::Vector{Any} # nodes
+    tables::Bool        # not empty and only tables, none of them inline
+end
+
+const Node = Union{TableNode, ArrayNode, String} # a `String` is a printed scalar
+
+is_tabular(@nospecialize(node)) =
+    node isa TableNode ? !node.inline : node isa ArrayNode && node.tables
+
+function is_array_of_tables end # TODO: remove once Pkg's precompile statements do not name it
+
+############
+# Lowering #
+############
+
+struct Lowering{F<:Function, B<:Function, S<:IdSet}
+    f::F
+    sorted::Bool
+    by::B
+    inline_tables::S
+    buf::IOBuffer
+end
+
+# `from` is the type of the value that the conversion function returned `value` for
+function lower(l::Lowering, @nospecialize(value), @nospecialize(from=nothing))
+    # The types the parser returns are told apart here, without dynamic dispatch
+    value isa String && return lower_value(l, value, from)
+    value isa Dict{String, Any} && return lower_value(l, value, from)
+    value isa Vector{Any} && return lower_value(l, value, from)
+    value isa Vector{String} && return lower_value(l, value, from)
+    value isa Vector{Int64} && return lower_value(l, value, from)
+    value isa Vector{Float64} && return lower_value(l, value, from)
+    value isa Vector{Bool} && return lower_value(l, value, from)
+    value isa Vector{UInt64} && return lower_value(l, value, from)
+    value isa Bool && return lower_value(l, value, from)
+    value isa Int64 && return lower_value(l, value, from)
+    value isa Float64 && return lower_value(l, value, from)
+    value isa UInt64 && return lower_value(l, value, from)
+    value isa Int128 && return lower_value(l, value, from)
+    value isa UInt128 && return lower_value(l, value, from)
+    value isa Base.TOML.DateTime && return lower_value(l, value, from)
+    value isa Base.TOML.Date && return lower_value(l, value, from)
+    value isa Base.TOML.Time && return lower_value(l, value, from)
+    return lower_dynamic(l, value, from)
+end
+
+# Runs `lower_value` for the type of `value`, so that it is not compiled for an abstract one.
+# This is the only dynamic call of the printer: an override for JuliaC under `--trim`.
+@noinline lower_dynamic(l::Lowering, @nospecialize(value), @nospecialize(from)) =
+    (@invokelatest lower_value(l, value, from))::Node
+
+function lower_value(l::Lowering, a::AbstractDict, @nospecialize(from))
+    ks = collect(keys(a))
+    l.sorted && sort!(ks; by = l.by)
+    names = String[]
+    values = Any[]
+    header = isempty(ks)
+    for k in ks
+        v = a[k]
+        node = isconcretetype(valtype(a)) ? lower_value(l, v, nothing) : lower(l, v)
+        header |= !((v isa AbstractDict || v isa AbstractVector) && is_tabular(node))
+        push!(names, String(k)::String)
+        push!(values, node)
+    end
+    return TableNode(names, values, a in l.inline_tables, header)
+end
+
+function lower_value(l::Lowering, a::AbstractVector, @nospecialize(from))
+    values = Any[]
+    tables = !isempty(a)
+    for x in a
+        node = isconcretetype(eltype(a)) ? lower_value(l, x, nothing) : lower(l, x)
+        tables &= x isa AbstractDict && !(node::TableNode).inline
+        push!(values, node)
+    end
+    return ArrayNode(values, tables)
+end
+
+function lower_value(l::Lowering, value, @nospecialize(from))
+    if !is_valid_toml_value(value)
+        if from !== nothing
+            error(lazy"TOML syntax function for type `$from` did not return a valid TOML type but a `$(typeof(value))`")
+        elseif l.f === identity
+            error(lazy"type `$(typeof(value))` is not a valid TOML type, pass a conversion function to `TOML.print`")
+        end
+        return lower(l, l.f(value), typeof(value))
+    end
+    printvalue(l.f, l.buf, value, l.sorted)
+    return String(take!(l.buf))
+end
 
 ########
 # Keys #
 ########
 
-function printkey(io::IO, keys::Vector{String})
-    for (i, k) in enumerate(keys)
-        i != 1 && Base.print(io, ".")
-        if length(k) == 0
-            # empty key
-            Base.print(io, "\"\"")
-        elseif any(!isvalid_barekey_char, k)
-            # quoted key
-            Base.print(io, "\"")
-            print_toml_escaped(io, k)
-            Base.print(io, "\"")
-        else
-            Base.print(io, k)
-        end
+function printkey(io::IO, k::String)
+    if length(k) == 0
+        # empty key
+        Base.print(io, "\"\"")
+    elseif any(!isvalid_barekey_char, k)
+        # quoted key
+        Base.print(io, "\"")
+        print_toml_escaped(io, k)
+        Base.print(io, "\"")
+    else
+        Base.print(io, k)
     end
 end
 
-function to_toml_value(@nospecialize(f::Function), value)
-    if f === identity
-        error(lazy"type `$(typeof(value))` is not a valid TOML type, pass a conversion function to `TOML.print`")
+function printkey(io::IO, keys::Vector{String})
+    for (i, k) in enumerate(keys)
+        i != 1 && Base.print(io, ".")
+        printkey(io, k)
     end
-    toml_value = f(value)
-    if !_is_valid_toml_value(toml_value)
-        error(lazy"TOML syntax function for type `$(typeof(value))` did not return a valid TOML type but a `$(typeof(toml_value))`")
-    end
-    return toml_value
 end
 
 ##########
 # Values #
 ##########
 
-# Fallback
-function printvalue(f::Function, io::IO, value, sorted::Bool)
-    toml_value = to_toml_value(f, value)
-    @invokelatest printvalue(f, io, toml_value, sorted)
-end
-
-# Only arrays and tables use `by`. Packages add methods without it for other types.
-function printvalue(f::Function, io::IO, value, sorted::Bool, by::Function)
-    if sorted && f !== identity && !_is_valid_toml_value(value)
-        # the converted value can be an array or a table
-        return @invokelatest printvalue(f, io, to_toml_value(f, value), sorted, by)
-    end
-    return printvalue(f, io, value, sorted)
-end
-
-function printvalue(f::Function, io::IO, value::AbstractVector, sorted::Bool, by::Function=identity)
-    Base.print(io, "[")
-    for (i, x) in enumerate(value)
-        i != 1 && Base.print(io, ", ")
-        printvalue(f, io, x, sorted, by)
-    end
-    Base.print(io, "]")
-end
+# Prints a scalar. Packages add methods for the types that they declare with
+# `is_valid_toml_value`.
+printvalue(f::Function, io::IO, value, sorted::Bool) =
+    error(lazy"no method to print a `$(typeof(value))` as a TOML value")
 
 function printvalue(f::Function, io::IO, value::Base.TOML.DateTime, sorted::Bool)
     printvalue(f, io, value.date, sorted)
@@ -161,22 +234,28 @@ function printvalue(f::Function, io::IO, value::AbstractString, sorted::Bool)
     Base.print(io, qmark)
 end
 
-function printvalue(f::Function, io::IO, value::AbstractDict, sorted::Bool, by::Function=identity)
-    print_inline_table(f, io, value, sorted, by)
+function print_value(io::IO, @nospecialize(node))
+    if node isa String
+        Base.print(io, node)
+    elseif node isa ArrayNode
+        Base.print(io, "[")
+        for (i, x) in enumerate(node.values)
+            i != 1 && Base.print(io, ", ")
+            print_value(io, x)
+        end
+        Base.print(io, "]")
+    else
+        print_inline_table(io, node::TableNode)
+    end
 end
 
-function print_inline_table(f::Function, io::IO, value::AbstractDict, sorted::Bool, by::Function)
-    vkeys = collect(keys(value))::AbstractArray
-    if sorted
-        @invokelatest sort!(vkeys; by)
-    end
+function print_inline_table(io::IO, table::TableNode)
     Base.print(io, "{")
-    for (i, k) in enumerate(vkeys)
-        v = value[k]
+    for (i, k) in enumerate(table.keys)
         i != 1 && Base.print(io, ", ")
-        printkey(io, [String(k)])
+        printkey(io, k)
         Base.print(io, " = ")
-        printvalue(f, io, v, sorted, by)
+        print_value(io, table.values[i])
     end
     Base.print(io, "}")
 end
@@ -234,19 +313,16 @@ has_comments(comments::Comments, path::CommentPath) =
     haskey(comments.items, path) || haskey(comments.floating, path)
 
 # Hoist nested comments to an inline table's owning entry.
-function print_hoisted_inline_comments(io::IO, comments::Comments, a::AbstractDict,
-                                       path::CommentPath, indentstr::String,
-                                       sorted::Bool, by::Function)
+function print_hoisted_inline_comments(io::IO, comments::Comments, table::TableNode,
+                                       path::CommentPath, indentstr::String)
     floating = get(comments.floating, path, nothing)
     if floating !== nothing
         for line in floating
             print_comment_line(io, indentstr, line)
         end
     end
-    vkeys = collect(keys(a))
-    sorted && @invokelatest sort!(vkeys; by)
-    for k in vkeys
-        kpath = [path; String(k)]
+    for (i, k) in enumerate(table.keys)
+        kpath = [path; k]
         block = get(comments.items, kpath, nothing)
         if block !== nothing
             for line in block.above
@@ -254,8 +330,8 @@ function print_hoisted_inline_comments(io::IO, comments::Comments, a::AbstractDi
             end
             block.inline === nothing || print_comment_line(io, indentstr, block.inline)
         end
-        v = a[k]
-        v isa AbstractDict && print_hoisted_inline_comments(io, comments, v, kpath, indentstr, sorted, by)
+        v = table.values[i]
+        v isa TableNode && print_hoisted_inline_comments(io, comments, v, kpath, indentstr)
     end
 end
 
@@ -272,28 +348,10 @@ end
 # Tables #
 ##########
 
-is_table(@nospecialize(value)) = isa(value, AbstractDict)
-is_array_of_tables(@nospecialize(value)) =
-    isa(value, AbstractArray) &&
-    length(value) > 0 && (isa(value, AbstractArray{<:AbstractDict}) ||
-                          all(v -> isa(v, AbstractDict), value))
-is_tabular(@nospecialize(value), inline_tables::IdSet) =
-    is_table(value) ? !(value in inline_tables) :
-    @invokelatest(is_array_of_tables(value))::Bool &&
-        (isempty(inline_tables) || !@invokelatest(any(in(inline_tables), value))::Bool)
-
-function print_table(f::Function, io::IO, a::AbstractDict,
-    ks::Vector{String} = String[];
-    indent::Int = 0,
-    first_block::Bool = true,
-    sorted::Bool = false,
-    inline_tables::IdSet,
-    by::Function = identity,
-    comments::Union{Comments, Nothing} = nothing,
-)
-
-    if a in inline_tables
-        @invokelatest print_inline_table(f, io, a, sorted, by)
+function print_table(io::IO, table::TableNode, comments::Union{Comments, Nothing},
+                     ks::Vector{String} = String[], indent::Int = 0, first_block::Bool = true)
+    if table.inline
+        print_inline_table(io, table)
         return
     end
 
@@ -304,49 +362,35 @@ function print_table(f::Function, io::IO, a::AbstractDict,
         end
     end
 
-    akeys = keys(a)
-    if sorted
-        akeys = sort!(collect(akeys); by)
-    end
-
     # First print non-tabular entries
-    for key in akeys
-        value = a[key]
-        if !_is_valid_toml_value(value)
-            value = to_toml_value(f, value)
-        end
-        if is_tabular(value, inline_tables)
-            continue
-        end
+    for (i, key) in enumerate(table.keys)
+        value = table.values[i]
+        is_tabular(value) && continue
 
         if comments !== nothing
-            entry_path = [ks; String(key)]
+            entry_path = [ks; key]
             print_comments_above(io, comments, entry_path, entry_indentstr)
-            if value isa AbstractDict && value in inline_tables
-                print_hoisted_inline_comments(io, comments, value, entry_path, entry_indentstr, sorted, by)
+            if value isa TableNode
+                print_hoisted_inline_comments(io, comments, value, entry_path, entry_indentstr)
             end
         end
         Base.print(io, entry_indentstr)
-        printkey(io, [String(key)])
+        printkey(io, key)
         Base.print(io, " = ") # print separator
-        printvalue(f, io, value, sorted, by)
+        print_value(io, value)
         if comments !== nothing
-            print_comment_inline(io, comments, [ks; String(key)])
+            print_comment_inline(io, comments, [ks; key])
         end
         Base.print(io, "\n")  # new line?
         first_block = false
     end
 
-    for key in akeys
-        value = a[key]
-        if !_is_valid_toml_value(value)
-            value = to_toml_value(f, value)
-        end
-        is_tabular(value, inline_tables) || continue
-        if is_table(value)
-            push!(ks, String(key))
-            _values = @invokelatest values(value)
-            header = isempty(value) || !all(is_tabular(v, inline_tables) for v in _values)::Bool
+    for (i, key) in enumerate(table.keys)
+        value = table.values[i]
+        is_tabular(value) || continue
+        push!(ks, key)
+        if value isa TableNode
+            header = value.header
             if !header && comments !== nothing
                 # Preserve headers that anchor comments.
                 header = has_comments(comments, ks)
@@ -367,29 +411,25 @@ function print_table(f::Function, io::IO, a::AbstractDict,
                 end
                 Base.print(io,"\n")
             end
-            # Use runtime dispatch here since the type of value seems not to be enforced other than as AbstractDict
-            @invokelatest print_table(f, io, value, ks; indent = indent + header, first_block = header, sorted, by, inline_tables, comments)
-            pop!(ks)
+            print_table(io, value, comments, ks, indent + header, header)
         else
             # print array of tables
             first_block || println(io)
             first_block = false
-            push!(ks, String(key))
             if comments !== nothing
                 print_comments_above(io, comments, ks, ' '^4indent)
             end
-            for v in value
+            for v in (value::ArrayNode).values
                 Base.print(io, ' '^4indent)
                 Base.print(io,"[[")
                 printkey(io, ks)
                 Base.print(io,"]]\n")
-                # TODO, nicer error here
-                !isa(v, AbstractDict) && error("array should contain only tables")
-                @invokelatest print_table(f, io, v, ks; indent = indent + 1, sorted, by, inline_tables, comments)
+                print_table(io, v::TableNode, comments, ks, indent + 1)
             end
-            pop!(ks)
         end
+        pop!(ks)
     end
+    return
 end
 
 
@@ -397,11 +437,13 @@ end
 # API #
 #######
 
-print(f::Function, io::IO, a::AbstractDict; sorted::Bool=false, by=identity, inline_tables::IdSet{<:AbstractDict}=IdSet{Dict{String}}(), comments::Union{Comments, Nothing}=nothing) =
-    print_table(f, io, a; sorted, by, inline_tables, comments)
-print(f::Function, a::AbstractDict; sorted::Bool=false, by=identity, inline_tables::IdSet{<:AbstractDict}=IdSet{Dict{String}}(), comments::Union{Comments, Nothing}=nothing) =
+function print(f::F, io::IO, a::AbstractDict; sorted::Bool=false, by::B=identity, inline_tables::IdSet{<:AbstractDict}=IdSet{Dict{String}}(), comments::Union{Comments, Nothing}=nothing) where {F<:Function, B}
+    table = lower(Lowering(f, sorted, by, inline_tables, IOBuffer()), a)::TableNode
+    print_table(io, table, comments)
+end
+print(f::F, a::AbstractDict; sorted::Bool=false, by::B=identity, inline_tables::IdSet{<:AbstractDict}=IdSet{Dict{String}}(), comments::Union{Comments, Nothing}=nothing) where {F<:Function, B} =
     print(f, stdout, a; sorted, by, inline_tables, comments)
-print(io::IO, a::AbstractDict; sorted::Bool=false, by=identity, inline_tables::IdSet{<:AbstractDict}=IdSet{Dict{String}}(), comments::Union{Comments, Nothing}=nothing) =
-    print_table(identity, io, a; sorted, by, inline_tables, comments)
-print(a::AbstractDict; sorted::Bool=false, by=identity, inline_tables::IdSet{<:AbstractDict}=IdSet{Dict{String}}(), comments::Union{Comments, Nothing}=nothing) =
+print(io::IO, a::AbstractDict; sorted::Bool=false, by::B=identity, inline_tables::IdSet{<:AbstractDict}=IdSet{Dict{String}}(), comments::Union{Comments, Nothing}=nothing) where {B} =
+    print(identity, io, a; sorted, by, inline_tables, comments)
+print(a::AbstractDict; sorted::Bool=false, by::B=identity, inline_tables::IdSet{<:AbstractDict}=IdSet{Dict{String}}(), comments::Union{Comments, Nothing}=nothing) where {B} =
     print(identity, stdout, a; sorted, by, inline_tables, comments)

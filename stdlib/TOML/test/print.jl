@@ -279,3 +279,29 @@ a = \"\"\"lorem ipsum
 alpha\"\"\"
 """
 @test roundtrip(s)
+
+# methods that packages define for their types do not invalidate the printer
+let script = """
+        using TOML
+        log = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)
+        struct Arr <: AbstractVector{Any} end
+        struct Tab <: AbstractDict{String,Any} end
+        struct Val end
+        for f in (:any, :all, :in)
+            @eval Base.\$f(x, ::Arr) = error()
+        end
+        for f in (:sort!, :isempty, :length, :size, :iterate, :keys, :values, :collect)
+            @eval Base.\$f(::Arr; kws...) = error()
+            @eval Base.\$f(::Tab; kws...) = error()
+        end
+        Base.getindex(::Tab, k) = error()
+        Base.in(::Tab, ::AbstractSet) = error()
+        Base.TOML.Printer.is_valid_toml_value(::Val) = true
+        Base.TOML.Printer.printvalue(::Function, io::IO, ::Val, ::Bool) = error()
+        ccall(:jl_debug_method_invalidation, Any, (Cint,), 0)
+        mi(x) = x isa Core.CodeInstance ? x.def : x
+        print(any(x -> (m = mi(x); m isa Core.MethodInstance && m.def isa Method &&
+                        m.def.module === Base.TOML.Printer), log))
+        """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $script`) == "false"
+end
