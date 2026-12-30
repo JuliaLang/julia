@@ -1,9 +1,11 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-# Environments, as code loading sees them. An `ExplicitEnv` (a project file and its
-# manifest) or an `ImplicitEnv` (a directory of packages) is read for each entry of the
-# load path, and an `EnvironmentStack` searches them in order. See the "Code Loading"
-# chapter of the manual for the roots, graph and paths that an environment provides.
+# Parsing and resolving environments
+# See the "Code Loading" chapter of the manual for more info.
+
+################
+# TOML caching #
+################
 
 mutable struct CachedTOMLDict
     path::String
@@ -82,7 +84,10 @@ function parsed_toml(project_file::AbstractString, toml_cache::TOMLCache, toml_l
     end
 end
 
-## generic project & manifest API ##
+
+##################################
+# generic project & manifest API #
+##################################
 
 const project_names = ("JuliaProject.toml", "Project.toml")
 const manifest_names = (
@@ -194,6 +199,36 @@ function find_base_project(project_file)
     end
 end
 
+# find project file's corresponding manifest file
+function project_file_manifest_path(project_file::String)::Union{Nothing,String}
+    isfile_casesensitive(project_file) || return nothing
+    return project_file_manifest_path(project_file, parsed_toml(project_file))
+end
+function project_file_manifest_path(project_file::String, d::Dict{String, Any})::Union{Nothing,String}
+    # a workspace member uses the manifest of the workspace
+    base = base_project(project_file)
+    if base !== nothing
+        manifest_file = project_file_manifest_path(base)
+        manifest_file === nothing || return manifest_file
+    end
+    dir = abspath(dirname(project_file))
+    explicit_manifest = get(d, "manifest", nothing)::Union{String, Nothing}
+    if explicit_manifest !== nothing
+        manifest_file = normpath(joinpath(dir, explicit_manifest))
+        isfile_casesensitive(manifest_file) && return manifest_file
+    end
+    for mfst in manifest_names
+        manifest_file = joinpath(dir, mfst)
+        isfile_casesensitive(manifest_file) && return manifest_file
+    end
+    return nothing
+end
+
+
+############
+# Editions #
+############
+
 supported_edition(v::Union{Tuple{Int, Int}, VersionNumber}) =
     min(normalized_edition(v), LATEST_EDITION)
 
@@ -257,27 +292,31 @@ function edition_for_active_project(default)
     ed
 end
 
-# find project file's corresponding manifest file
-function project_file_manifest_path(project_file::String)::Union{Nothing,String}
-    isfile_casesensitive(project_file) || return nothing
-    return project_file_manifest_path(project_file, parsed_toml(project_file))
+#########################
+# Explicit environments #
+#########################
+
+function project_uuids(project_d::Dict{String, Any}, section::String)
+    uuids = Dict{String, UUID}()
+    for (name, uuid) in get(Dict{String, Any}, project_d, section)::Dict{String, Any}
+        uuids[name] = UUID(uuid::String)
+    end
+    return uuids
 end
-function project_file_manifest_path(project_file::String, d::Dict{String, Any})::Union{Nothing,String}
-    # a workspace member uses the manifest of the workspace
-    base = base_project(project_file)
-    if base !== nothing
-        manifest_file = project_file_manifest_path(base)
-        manifest_file === nothing || return manifest_file
+
+# The [deps] and [weakdeps] of a project file. A package in both is only a weak dependency.
+function project_deps_weakdeps(project_d::Dict{String, Any})
+    deps = project_uuids(project_d, "deps")
+    weakdeps = project_uuids(project_d, "weakdeps")
+    for (name, uuid) in weakdeps
+        get(deps, name, nothing) == uuid && delete!(deps, name)
     end
-    dir = abspath(dirname(project_file))
-    explicit_manifest = get(d, "manifest", nothing)::Union{String, Nothing}
-    if explicit_manifest !== nothing
-        manifest_file = normpath(joinpath(dir, explicit_manifest))
-        isfile_casesensitive(manifest_file) && return manifest_file
-    end
-    for mfst in manifest_names
-        manifest_file = joinpath(dir, mfst)
-        isfile_casesensitive(manifest_file) && return manifest_file
+    return deps, weakdeps
+end
+
+function find_dep(names::Dict{UUID, String}, deps::Vector{UUID}, name::String)
+    for uuid in deps
+        names[uuid] == name && return uuid
     end
     return nothing
 end
@@ -296,10 +335,6 @@ end
 
 # TOML reads an empty array as `Any[]`, but in a manifest it is an empty list of names
 manifest_dep_names(names) = names isa Vector{Any} && isempty(names) ? String[] : names
-
-#########################
-# Explicit environments #
-#########################
 
 # A project file and its manifest.
 struct ExplicitEnv
@@ -338,31 +373,6 @@ function ExplicitEnv(envpath::String)
     project_d = parsed_toml(envpath)
     manifest = project_file_manifest_path(envpath, project_d)
     return ExplicitEnv(envpath, project_d, manifest, manifest === nothing ? nothing : parsed_toml(manifest))
-end
-
-function project_uuids(project_d::Dict{String, Any}, section::String)
-    uuids = Dict{String, UUID}()
-    for (name, uuid) in get(Dict{String, Any}, project_d, section)::Dict{String, Any}
-        uuids[name] = UUID(uuid::String)
-    end
-    return uuids
-end
-
-# The [deps] and [weakdeps] of a project file. A package in both is only a weak dependency.
-function project_deps_weakdeps(project_d::Dict{String, Any})
-    deps = project_uuids(project_d, "deps")
-    weakdeps = project_uuids(project_d, "weakdeps")
-    for (name, uuid) in weakdeps
-        get(deps, name, nothing) == uuid && delete!(deps, name)
-    end
-    return deps, weakdeps
-end
-
-function find_dep(names::Dict{UUID, String}, deps::Vector{UUID}, name::String)
-    for uuid in deps
-        names[uuid] == name && return uuid
-    end
-    return nothing
 end
 
 function ExplicitEnv(envpath::String, project_d::Dict{String, Any},
@@ -854,7 +864,10 @@ function uninit_environments()
     nothing
 end
 
-## Identify ##
+
+############################
+# Identify (name -> pkgid) #
+############################
 
 # For a package `where` and the name of one of its dependencies, an environment gives
 # - the dependency,
@@ -946,7 +959,10 @@ function _identify_package_env(stack::EnvironmentStack, name::String)::Union{Not
     return nothing
 end
 
-## Locate ##
+
+#################################
+# Locate (pkgid -> PkgLoadSpec) #
+#################################
 
 # For a package, an environment gives
 # - where its source is,
@@ -1019,6 +1035,7 @@ function _locate_package(stack::EnvironmentStack, pkg::PkgId, stopenv::Union{Not
     (found === nothing || !isfile_casesensitive(found.spec.path)) && return nothing
     return stack.located[key] = found
 end
+
 
 ###############
 # Preferences #

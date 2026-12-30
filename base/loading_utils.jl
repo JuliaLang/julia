@@ -1,8 +1,7 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-# What environments and code loading both build on.
+# util functions used by code loading and environment parsing
 
-# Protects the state of code loading: what is read from environments and what is loaded.
 const require_lock = ReentrantLock()
 
 ## SHA1 and SHA256 ##
