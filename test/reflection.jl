@@ -1498,6 +1498,8 @@ end
     f(1)
     f("hello")
     @test length(Base.specializations(only(methods(f)))) == 2
+    @test Base.return_types(iterate, (Base.MethodSpecializations, Int)) ==
+          Any[Union{Nothing, Tuple{Core.MethodInstance, Int}}]
 end
 
 # https://github.com/JuliaLang/julia/issues/48856

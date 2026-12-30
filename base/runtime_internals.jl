@@ -2134,7 +2134,7 @@ function iterate(specs::MethodSpecializations, i::Int)
         item = s[i+=1]
     end
     item === nothing && return nothing
-    return (item, i)
+    return (item::Core.MethodInstance, i)
 end
 length(specs::MethodSpecializations) = count(Returns(true), specs)
 
