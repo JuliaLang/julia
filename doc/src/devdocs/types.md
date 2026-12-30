@@ -531,12 +531,13 @@ its upper bound must also fit in one concrete type. For example, in
 allows `S` to range over nonconcrete types, so the propagated constraint
 fails and the type is not a subtype of `Tuple{T,T,Any} where T`.
 
-These checks are heuristic and can miss valid subtypings.
-The difficulty is that whether a lower bound is concrete might depend on the values
-of other type variable bounds.
-For example, `Vector{T}` is equivalent to the concrete type `Vector{Int}` only if
-both the upper and lower bounds of `T` equal `Int`.
-We have not yet worked out a complete algorithm for this.
+For a parametric data type, `is_diagonal_bound` substitutes variables on the
+left whose bounds fix their value up to type equality. For example, under
+`Signed<:R<:Signed`, `Vector{R}` is the concrete type `Vector{Signed}` even
+though `Signed` is abstract. In contrast, `Type{R}` still has to pass the
+single runtime type check. Substitution proceeds from inner to outer
+variables because an inner bound can mention an outer variable. These
+checks can still miss valid subtypings when the bounds do not fix a value.
 
 ## Introduction to the internal machinery
 

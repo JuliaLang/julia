@@ -3862,6 +3862,50 @@ let A = Tuple{V, Tuple{S, S} where S>:Tuple{Tuple{T, T} where T<:V}} where V, B 
     @test X <: typeintersect(B, A)
 end
 
+# PR #65583: equal bounds fix the parameter of a concrete wrapper, but
+# Type{R} can still contain objects with different runtime types.
+struct Box65583{T}
+    x::T
+end
+@testset "diagonal bounds with fixed parameters" begin
+    D = Tuple{T,T} where T
+    V = Tuple{Vararg{T}} where T
+    P = Tuple{Box65583{R},Box65583{R}} where Signed<:R<:Signed
+    Q = Tuple{Box65583{Signed},Box65583{Signed}}
+    @test P == Q
+    for target in (D, V)
+        @test Q <: target
+        @test P <: target
+        @test !((Tuple{Box65583{R},Box65583{Int}} where Signed<:R<:Signed) <: target)
+        @test !((Tuple{Box65583{R},Box65583{Int}} where Int<:R<:Signed) <: target)
+        @test !((Tuple{Type{R},Type{R}} where Signed<:R<:Signed) <: target)
+    end
+    @test (Tuple{Tuple{R},Tuple{R}} where Int<:R<:Int) <: D
+    @test (Tuple{S,S,Ref{S}} where {Signed<:R<:Signed,S<:Box65583{R}}) <: (Tuple{T,T,Any} where T)
+    @test (Tuple{Box65583{R},Box65583{R}} where Union{Int,Nothing}<:R<:Union{Int,Nothing}) <: D
+    @test (Tuple{Box65583{R},Box65583{R}} where Tuple{Int}<:R<:(Tuple{S} where S<:Int)) <: D
+    @test (Tuple{Box65583{S},Box65583{S}} where {Int<:R<:Int,Ref{R}<:S<:Ref{R}}) <: D
+    @test (Tuple{Union{Box65583{R},Box65583{Int}},Union{Box65583{R},Box65583{Int}}} where Int<:R<:Int) <: V
+end
+
+# Matching Type{T} against TypeofBottom requires T == Union{} in both directions.
+bound65583(::Ref{Type{T}}) where T = T
+bound65583(::Any) = :fallback
+@testset "TypeofBottom and Type{T}" begin
+    X = Type{Type{T}} where T
+    @test Core.TypeofBottom isa X
+    @test Type{Core.TypeofBottom} <: X
+    @test Type{Type{Union{}}} <: X
+    A = Ref{Core.TypeofBottom}
+    B = Ref{Type{T}} where T
+    @test A <: B
+    @test typeintersect(A, B) == A
+    @test typeintersect(B, A) == A
+    @test A <: (Ref{Type{Union{S,T}}} where {S,T})
+    @test !(A <: (Ref{Type{T}} where T>:Int))
+    @test bound65583(Ref{Core.TypeofBottom}(Union{})) === Union{}
+end
+
 @testset "issue #65629" begin
     # A TypeEq whose ==-class spans type tags is not a concrete diagonal bound.
     U = Tuple{T,T} where T
