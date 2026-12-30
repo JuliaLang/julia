@@ -536,6 +536,22 @@ end
 # Source layout #
 #################
 
+"""
+    struct PkgLoadSpec
+
+A PkgLoadSpec is the result of a `locate_package` operation and specifies how
+and wherefrom to load a julia package.
+"""
+struct PkgLoadSpec
+    path::String
+    julia_edition::Tuple{Int, Int}
+
+    function PkgLoadSpec(path::String, julia_edition::Tuple{Int, Int})
+        @assert normalized_edition(julia_edition) == julia_edition
+        new(path, julia_edition)
+    end
+end
+
 function find_ext_path(project_path::String, extname::String)
     extfiledir = joinpath(project_path, "ext", extname, extname * ".jl")
     isfile(extfiledir) && return extfiledir
@@ -744,22 +760,6 @@ end
 #####################
 # Environment stack #
 #####################
-
-"""
-    struct PkgLoadSpec
-
-A PkgLoadSpec is the result of a `locate_package` operation and specifies how
-and wherefrom to load a julia package.
-"""
-struct PkgLoadSpec
-    path::String
-    julia_edition::Tuple{Int, Int}
-
-    function PkgLoadSpec(path::String, julia_edition::Tuple{Int, Int})
-        @assert normalized_edition(julia_edition) == julia_edition
-        new(path, julia_edition)
-    end
-end
 
 # The source of a package and the environment that has it.
 struct LocatedPackage
