@@ -332,6 +332,9 @@ mutable struct InferenceState{I<:AbstractInterpreter}
     # limited results of callees, reusable for later calls made by this frame
     limited_results::Union{Nothing,IdDict{MethodInstance,LimitedInferenceResult}}
 
+    # Only set on the root of an independent abstract_call_external query.
+    external_caller::Union{Nothing,InferenceState,IRInterpretationState}
+
     # IPO tracking of in-process work, shared with all frames given AbstractInterpreter
     callstack::Vector{Union{InferenceState{I},IRInterpretationState{I}}}
     parentid::Int # index into callstack of the parent frame that originally added this frame (call cycle_parent to extract the current parent of the SCC)
@@ -443,7 +446,7 @@ mutable struct InferenceState{I<:AbstractInterpreter}
         this = new(
             mi, valid_worlds, mod, sptypes, slottypes, src, cfg, spec_info,
             currbb, currpc, ip, handler_info, ssavalue_uses, slot_defs, bb_states, bb_saw_latestworld, ssavaluetypes, ssaflags, edges, stmt_info,
-            tasks, pclimitations, limitations, cycle_backedges, limited_results, callstack,
+            tasks, pclimitations, limitations, cycle_backedges, limited_results, nothing, callstack,
             parentid, frameid, cycleid,
             result, unreachable, bestguess, exc_bestguess, ipo_effects,
             _time_ns(), 0.0, 0, 0,

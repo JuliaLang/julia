@@ -957,19 +957,36 @@ external_choice(b::Bool) = b ? 1 : "no"
 external_const() = external_choice(true)
 external_ping(x::Int) = external_pong(x)
 external_pong(x::Int) = external_ping(x)
+external_revisit(x) = external_back(x)
+external_back(x::Int) = external_revisit(Float64(x))
+external_back(x::Float64) = 1
+external_start(x::Int) = external_middle(x)
+external_middle(x::Int) = external_end(x)
+external_end(x::Int) = x
+external_region(f, x) = f(x)
+external_inline(x) = external_region(identity, x)
+external_invoke(x) = @noinline external_region(identity, x)
+external_inner(b, x) = b ? external_region(identity, x) : "no"
+external_outer(x) = external_inner(true, x)
+external_narrow(x) = external_region(isnothing, x) ? 0 : x
 
 function Compiler.abstract_call_known(interp::ExternalCaller,
-        f::Union{typeof(external_leaf),typeof(external_choice),typeof(external_pong)},
+        f::Union{typeof(external_leaf),typeof(external_choice),typeof(external_region),
+                 typeof(external_pong),typeof(external_middle),typeof(external_back)},
         args::Compiler.ArgInfo, si::Compiler.StmtInfo, vt::Union{Compiler.VarTable,Nothing},
         sv::Compiler.AbsIntState, n::Int)
-    delegate = f === external_pong ? ExternalDelegate(; world=interp.world) :
+    delegate = if f === external_pong || f === external_middle || f === external_back
+        ExternalDelegate(; world=interp.world)
+    else
         Compiler.NativeInterpreter(interp.world)
-    return Compiler.abstract_call_external(delegate, args, si, sv, n)
+    end
+    return Compiler.abstract_call_external(delegate, args, si, vt, sv, n; keep_callinfo=f === external_region)
 end
-function Compiler.abstract_call_known(interp::ExternalDelegate, f::typeof(external_ping),
+function Compiler.abstract_call_known(interp::ExternalDelegate,
+        f::Union{typeof(external_ping),typeof(external_end),typeof(external_revisit)},
         args::Compiler.ArgInfo, si::Compiler.StmtInfo, vt::Union{Compiler.VarTable,Nothing},
         sv::Compiler.AbsIntState, n::Int)
-    return Compiler.abstract_call_external(ExternalCaller(; world=interp.world), args, si, sv, n)
+    return Compiler.abstract_call_external(ExternalCaller(; world=interp.world), args, si, vt, sv, n)
 end
 
 @testset "external abstract calls" begin
@@ -981,20 +998,67 @@ end
     @test Base.infer_return_type(external_warm, (Int,); interp) === Int
     @test Base.infer_return_type(external_const, (); interp) === Int
     @test Base.infer_return_type(external_ping, (Int,); interp) === Any
+    delegate = ExternalDelegate()
+    pong = Base.method_instance(external_pong, (Int,))
+    @test get(Compiler.code_cache(delegate), pong, nothing) === nothing
+    # A second visit with a different specialization hits the delegation limit.
+    # The intermediate results must still be inferable independently.
+    @test Base.infer_return_type(external_revisit, (Int,); interp) === Any
+    back = Base.method_instance(external_back, (Int,))
+    @test get(Compiler.code_cache(delegate), back, nothing) === nothing
+    @test Base.infer_return_type(external_back, (Int,); interp=delegate) === Int
+    @test Base.infer_return_type(external_start, (Int,); interp) === Int
+    @test Base.infer_return_type(external_middle, (Int,); interp=delegate) === Int
+    @test fully_eliminated(external_inline, (Int,); interp, retval=Argument(2))
+    @test any(get_code(external_invoke, (Int,); interp)) do stmt
+        isexpr(stmt, :invoke) || return false
+        edge = stmt.args[1]
+        target = edge isa Core.MethodInstance ? edge : Base.get_ci_mi(edge)
+        target.def.name === :external_region
+    end
+    @test Base.infer_return_type(external_outer, (Int,); interp) === Int
+    @test Base.infer_return_type(external_narrow, (Union{Nothing,Int},); interp) === Int
+
     sv = Compiler.InferenceState(Compiler.InferenceResult(mi), :no, interp)
     args = Compiler.ArgInfo(nothing, Any[Compiler.Const(external_leaf), Int])
     si = Compiler.StmtInfo(true, false)
     native = Compiler.NativeInterpreter(interp.world)
-    result = Compiler.abstract_call_external(native, args, si, sv)
+    result = Compiler.abstract_call_external(native, args, si, nothing, sv)
     @test isready(result)
     @test result[].rt === Int
     @test result[].info isa Compiler.NoCallInfo
     @test result[].refinements === nothing
     @test isempty(sv.tasks) && isempty(sv.callstack)
 
+    for _ in 1:100
+        Compiler.abstract_call_external(native, args, si, sv)
+    end
+    @test length(sv.edges) == 1
+
+    # A slot can be referenced by a wrapper even when it is not itself an argument.
+    vt = Compiler.VarState[Compiler.VarState(Any, 0, false), Compiler.VarState(Union{Nothing,Int}, 7, false)]
+    cond = Compiler.Conditional(2, 7, Nothing, Int)
+    conditional_args = Compiler.ArgInfo(Any[nothing, nothing], Any[Compiler.Const(Core.Intrinsics.not_int), cond])
+    negated = Compiler.abstract_call_external(native, conditional_args, si, vt, sv)[]
+    @test negated.rt === Compiler.Conditional(2, 7, Int, Nothing)
+    vt[2] = Compiler.VarState(Int, 8, false)
+    @test Compiler.abstract_call_external(native, conditional_args, si, vt, sv)[].rt === Bool
+
+    tupletype = Tuple{Union{Nothing,Int}}
+    vt[2] = Compiler.VarState(tupletype, 9, false)
+    field_args = Compiler.ArgInfo(Any[nothing, Core.SlotNumber(2), nothing],
+        Any[Compiler.Const(getfield), tupletype, Compiler.Const(1)])
+    field = Compiler.abstract_call_external(native, field_args, si, vt, sv)[]
+    @test field.rt === Compiler.MustAlias(2, 9, tupletype, 1, Union{Nothing,Int})
+    assert_args = Compiler.ArgInfo(Any[nothing, Core.SlotNumber(2), nothing],
+        Any[Compiler.Const(typeassert), Any, Compiler.Const(Int)])
+    vt[2] = Compiler.VarState(Any, 10, false)
+    asserted = Compiler.abstract_call_external(native, assert_args, si, vt, sv)[]
+    @test asserted.refinements === Compiler.SlotRefinement(Core.SlotNumber(2), Int)
+
     @eval external_leaf(x::Int) = :changed
     @test_throws ArgumentError Compiler.abstract_call_external(
-        Compiler.NativeInterpreter(Base.get_world_counter()), args, si, sv)
+        Compiler.NativeInterpreter(Base.get_world_counter()), args, si, nothing, sv)
     @test ci.max_world != typemax(UInt)
     @test Base.infer_return_type(external_caller, (Int,); interp=ExternalCaller()) === Symbol
 end

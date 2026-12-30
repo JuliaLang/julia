@@ -3314,57 +3314,168 @@ function external_call_value(@nospecialize(x))
     return x isa Const || isvarargtype(x) ? x : widenconst(x)
 end
 
-"""
-    abstract_call_external(interp, arginfo, si, caller, [max_methods]) -> Future{CallMeta}
-
-Infer a call synchronously in a different interpreter at the caller's world.
-Use this from an abstract call hook when the delegated interpreter describes the
-semantics of this call, including its effects. Both interpreters must understand
-the standard type and constant lattice elements.
-
-Only argument values cross into the query. The caller receives return and exception
-types, effects and invalidation dependencies, without slot refinements or inlining
-information. Delegation back to an active interpreter type gives an unknown result
-because the independent inference stacks cannot resolve a common cycle.
-"""
-function abstract_call_external(interp::AbstractInterpreter, arginfo::ArgInfo, si::StmtInfo,
-                                caller::AbsIntState{I}, max_methods::Int=typemin(Int)) where {I}
-    world = get_inference_world(interp)::UInt
-    world == get_inference_world(caller.interp::I) ||
-        throw(ArgumentError("delegated inference requires the caller's world age"))
-
-    active = get(task_local_storage(), abstract_call_external, Core.svec())::SimpleVector
-    if interp isa I || typeof(interp) in active
-        return Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
+# The external root is a boundary for scheduling and cycle resolution. Follow
+# the link only to detect repeated delegation sites, independent of specialization
+# and interpreter type (both may change on every trip around the cycle).
+external_call_pc(sv::InferenceState) = sv.currpc
+external_call_pc(sv::IRInterpretationState) = sv.curridx
+function limit_external_call!(caller::AbsIntState, frame::AbsIntState=caller)
+    isempty(frame.callstack) && return false
+    root = first(frame.callstack)
+    root isa InferenceState || return false
+    parent = root.external_caller
+    parent === nothing && return false
+    if (frame_instance(parent).def === frame_instance(caller).def &&
+            external_call_pc(parent) == external_call_pc(caller)) ||
+            limit_external_call!(caller, parent)
+        # Limit each intermediate query relative to its own root. Otherwise
+        # a delegate could publish the cutoff as its final inference result.
+        while frame isa IRInterpretationState
+            frame = frame_parent(frame)
+        end
+        poison_callstack!(frame, root)
+        return true
     end
-    args = ArgInfo(nothing, Any[external_call_value(x) for x in arginfo.argtypes])
-    flag = get_curr_ssaflag(caller)
-    result = task_local_storage(abstract_call_external, Core.svec(active..., I)) do
-        infer_external_call(interp, args, si, flag, max_methods)
-    end
-    result === nothing && return Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
-    call, proof = result
-    update_valid_age!(caller, world, proof.valid_worlds)
-    add_inference_proof!(caller.edges, proof)
-    return Future(call)
+    return false
 end
 
-function infer_external_call(interp::AbstractInterpreter, args::ArgInfo, si::StmtInfo,
-                             flag::UInt32, max_methods::Int)
-    root = InferenceState(InferenceResult(external_call_mi), :no, interp)
-    root === nothing && return nothing
-    root.ssaflags[1] = flag
-    result = abstract_call(interp, args, si, nothing, root, max_methods)
-    drain_call_tasks!(interp, root)
-    isempty(root.pclimitations) || return nothing
-    call = result[]
+# Give each referenced caller slot a single input slot in the query. This
+# includes slots mentioned only by a Conditional or MustAlias, as in f(x isa T).
+function external_slot!(slots::Vector{Int}, id::Int)
+    i = findfirst(==(id), slots)
+    i !== nothing && return i
+    push!(slots, id)
+    return length(slots)
+end
 
-    # Both the frame and the call info can carry dependencies. Consume the
-    # latter here since the caller's optimizer will never see it.
-    add_edges!(root.edges, call.info)
-    proof = LocalInferenceProof(root.valid_worlds, Core.svec(root.edges...))
-    return CallMeta(external_call_value(call.rt), external_call_value(call.exct),
-                    call.effects, NoCallInfo()), proof
+function external_call_args(arginfo::ArgInfo, vtypes::VarTable, caller::InferenceState)
+    slots = Int[]
+    fargs = arginfo.fargs
+    if fargs !== nothing
+        fargs = copy(fargs)
+        for i in eachindex(fargs)
+            slot = ssa_def_slot(fargs[i], vtypes, caller)
+            fargs[i] = slot === nothing ? nothing : SlotNumber(external_slot!(slots, slot_id(slot)))
+        end
+    end
+    types = copy(arginfo.argtypes)
+    for i in eachindex(types)
+        x = widen_stale_slotwrapper(types[i], vtypes)
+        if x isa Union{Conditional,MustAlias}
+            x = rebind_slotwrapper(x, external_slot!(slots, x.slot), 0)
+        end
+        types[i] = x
+    end
+    vars = VarState[VarState(widenslotwrapper(vtypes[s].typ), 0, vtypes[s].undef) for s in slots]
+    return ArgInfo(fargs, types), vars, slots
+end
+
+function restore_external_value(@nospecialize(x), slots::Vector{Int}, vtypes::VarTable)
+    if x isa Union{Conditional,MustAlias}
+        x.ssadef == 0 || return widenslotwrapper(x)
+        id = slots[x.slot]
+        return rebind_slotwrapper(x, id, vtypes[id].ssadef)
+    end
+    return x
+end
+
+function restore_external_refinements(refs, slots::Vector{Int}, vtypes::VarTable)
+    refs === nothing && return nothing
+    if refs isa SlotRefinement
+        return SlotRefinement(SlotNumber(slots[slot_id(refs.slot)]),
+                              restore_external_value(refs.typ, slots, vtypes))
+    end
+    out = fill!(Vector{Any}(undef, length(vtypes)), nothing)
+    for i in eachindex(slots)
+        out[slots[i]] = restore_external_value(refs[i], slots, vtypes)
+    end
+    return out
+end
+
+# A fresh root can produce an equivalent proof on every visit to a statement.
+# Compare the entire edge stream, including the boundaries of lookup groups.
+function record_external_edges!(caller::AbsIntState, root::InferenceState)
+    isempty(root.edges) && return
+    edges = materialize_inference_edges(root.edges)
+    for proof in caller.edges
+        proof isa LocalInferenceProof || continue
+        length(proof.edges) == length(edges) || continue
+        all(i -> proof.edges[i] === edges[i], 1:length(edges)) && return
+    end
+    push!(caller.edges, LocalInferenceProof(root.valid_worlds, edges))
+    return
+end
+
+"""
+    abstract_call_external(interp, arginfo, si, [vtypes,] caller, [max_methods];
+                           keep_callinfo=false) -> Future{CallMeta}
+
+Infer a call synchronously in an independent interpreter at the caller's world.
+The delegate must describe the semantics of the call, including its effects.
+Pass the current variable table to preserve slot refinements between interpreters
+using the standard inference lattice. Without a common lattice, only constants
+and widened types cross the boundary.
+
+By default only the dependencies of the delegate's call info are retained.
+Set `keep_callinfo=true` when the caller's optimizer can consume that information
+and the delegate's cached source, and may inline or invoke the delegated target.
+Repeated delegation from an active call site gives an unknown result.
+"""
+function abstract_call_external(interp::AbstractInterpreter, arginfo::ArgInfo, si::StmtInfo,
+                                vtypes::Union{VarTable,Nothing}, caller::AbsIntState{I},
+                                max_methods::Int=typemin(Int); keep_callinfo::Bool=false) where {I}
+    world = get_inference_world(interp)::UInt
+    outer = caller.interp::I
+    world == get_inference_world(outer) ||
+        throw(ArgumentError("delegated inference requires the caller's world age"))
+    unknown = Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
+    limit_external_call!(caller) && return unknown
+    root = InferenceState(InferenceResult(external_call_mi), :no, interp)
+    root === nothing && return unknown
+    push!(root.callstack, root)
+    root.cycleid = root.frameid = 1
+    root.ssaflags[1] = get_curr_ssaflag(caller)
+
+    compatible = typeinf_lattice(outer) === fallback_lattice &&
+                 typeinf_lattice(interp) === fallback_lattice
+    if compatible && vtypes !== nothing && caller isa InferenceState
+        args, vars, slots = external_call_args(arginfo, vtypes, caller)
+        root.slottypes = Any[v.typ for v in vars]
+    else
+        vars = slots = nothing
+        args = ArgInfo(nothing, Any[compatible ? widenslotwrapper(x) : external_call_value(x)
+                                     for x in arginfo.argtypes])
+    end
+    root.external_caller = caller
+    call = try
+        result = abstract_call(interp, args, si, vars, root, max_methods)
+        drain_call_tasks!(interp, root)
+        result[]
+    finally
+        root.external_caller = nothing
+        caller.time_caches += root.time_caches
+        caller.time_paused += root.time_paused
+    end
+    isempty(root.pclimitations) || return unknown
+
+    update_valid_age!(caller, world, root.valid_worlds)
+    keep_callinfo || add_edges!(root.edges, call.info)
+    record_external_edges!(caller, root)
+    info = keep_callinfo ? call.info : NoCallInfo()
+    if slots !== nothing
+        rt = restore_external_value(call.rt, slots, vtypes)
+        refs = restore_external_refinements(call.refinements, slots, vtypes)
+        return Future(CallMeta(rt, call.exct, call.effects, info, refs))
+    end
+    rt = compatible ? widenslotwrapper(call.rt) : external_call_value(call.rt)
+    exct = compatible ? call.exct : external_call_value(call.exct)
+    return Future(CallMeta(rt, exct, call.effects, info))
+end
+
+function abstract_call_external(interp::AbstractInterpreter, arginfo::ArgInfo, si::StmtInfo,
+                                caller::AbsIntState, max_methods::Int=typemin(Int);
+                                keep_callinfo::Bool=false)
+    return abstract_call_external(interp, arginfo, si, nothing, caller, max_methods; keep_callinfo)
 end
 
 function sp_type_rewrap(@nospecialize(T), mi::MethodInstance, isreturn::Bool)

@@ -759,6 +759,11 @@ end
 # state management #
 ####################
 
+rebind_slotwrapper(w::Conditional, slot::Int, def::Int) =
+    Conditional(slot, def, w.thentype, w.elsetype; w.isdefined)
+rebind_slotwrapper(w::MustAlias, slot::Int, def::Int) =
+    MustAlias(slot, def, w.vartyp, w.fldidx, w.fldtyp)
+
 # If the referenced `ssadef` lost dominance, renumber to the effective phi node
 # where sound or otherwise drop the wrapper. This effectively checks the slotwrapper
 # validity at the CFG join point, where dominance was lost.
@@ -770,10 +775,8 @@ end
     w.ssadef == ssadef == to[w.slot].ssadef && return typ
     if w.ssadef != ssadef
         w = widenslotwrapper(w)
-    elseif isa(w, Conditional)
-        w = Conditional(w.slot, join_pc, w.thentype, w.elsetype; w.isdefined)
     else
-        w = MustAlias(w.slot, join_pc, w.vartyp, w.fldidx, w.fldtyp)
+        w = rebind_slotwrapper(w, w.slot, join_pc)
     end
     return isa(typ, LimitedAccuracy) ? LimitedAccuracy(w, typ.causes) : w
 end
