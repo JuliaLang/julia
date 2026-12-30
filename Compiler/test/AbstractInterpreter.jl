@@ -1009,3 +1009,50 @@ const _CROSS_INTERP_GLOBAL = 42
     rte_native = Compiler.abstract_eval_globalref(ninterp, GlobalRef(@__MODULE__, :_CROSS_INTERP_GLOBAL), false, sv)
     @test rte_native.rt === Compiler.Const(42)
 end
+
+# End-to-end cross-interpreter delegation: a custom `AbstractInterpreter` that delegates
+# `abstract_call_known` directly to `NativeInterpreter` on a foreign `AbsIntState`.
+@newinterp DelegatingNativeInterp
+function Compiler.abstract_call_known(
+    interp::DelegatingNativeInterp, @nospecialize(f),
+    arginfo::Compiler.ArgInfo, si::Compiler.StmtInfo, vtypes::Union{Compiler.VarTable,Nothing},
+    sv::Compiler.AbsIntState, max_methods::Int = Compiler.get_max_methods(interp, f, sv)
+)
+    ninterp = Compiler.NativeInterpreter(Compiler.get_inference_world(interp))
+    return Compiler.abstract_call_known(ninterp, f, arginfo, si, vtypes, sv, max_methods)
+end
+
+_cross_interp_leaf(x::Int) = x + 1
+_cross_interp_miss(x::Int) = _cross_interp_leaf(x) * 2
+_cross_interp_self(n::Int) = n <= 0 ? 1 : _cross_interp_self(n - 1)
+_cross_interp_even(n::Int) = n <= 0 ? true : _cross_interp_odd(n - 1)
+_cross_interp_odd(n::Int) = n <= 0 ? false : _cross_interp_even(n - 1)
+_cross_interp_mutual(n::Int) = (_cross_interp_self(n), _cross_interp_even(n))
+const _CROSS_INTERP_REF = Ref(1)
+@noinline _cross_interp_constprop_callee(flag::Bool) = flag ? _CROSS_INTERP_REF[] : "no"
+_cross_interp_constprop_caller() = _cross_interp_constprop_callee(true)
+@inline _cross_interp_semiconcrete_callee(flag::Bool, x::Int) = flag ? x + 1 : Float64(x)
+_cross_interp_semiconcrete_caller(x::Int) = _cross_interp_semiconcrete_callee(true, x)
+_cross_interp_splat_callee(a::Int, b::Int) = a + b
+_cross_interp_splat_caller(t::Tuple{Int,Int}) =
+    _cross_interp_splat_callee(t...) + getglobal(@__MODULE__, :_CROSS_INTERP_GLOBAL)
+
+@testset "cross-interpreter delegation to NativeInterpreter" begin
+    interp = DelegatingNativeInterp()
+    # Cache miss with nested native calls (runs `typeinf_edge` cross-interpreter path)
+    @test Base.infer_return_type(_cross_interp_miss, (Int,); interp) === Int
+    # Same-method self-recursion across the interpreter boundary (`edge_matches_sv` / `is_same_frame`)
+    @test Base.infer_return_type(_cross_interp_self, (Int,); interp) === Int
+    # Mutual recursion inside delegated native inference
+    @test Base.infer_return_type(_cross_interp_mutual, (Int,); interp) === Tuple{Int,Bool}
+    # Constant propagation (`const_prop_call`) across the interpreter boundary
+    @test Base.infer_return_type(_cross_interp_constprop_caller, (); interp) === Int
+    # Semi-concrete interpretation (`semi_concrete_eval_call`) across the interpreter boundary
+    @test Base.infer_return_type(_cross_interp_semiconcrete_caller, (Int,); interp) === Int
+    # Splatting (`Core._apply_iterate`) and `getglobal` across the interpreter boundary
+    @test Base.infer_return_type(_cross_interp_splat_caller, (Tuple{Int,Int},); interp) === Int
+    # Full inference + optimization pipeline (`code_typed`)
+    src, rt = only(code_typed(_cross_interp_semiconcrete_caller, (Int,); interp))
+    @test rt === Int
+    @test src isa Core.CodeInfo
+end

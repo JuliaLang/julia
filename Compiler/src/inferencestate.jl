@@ -1580,12 +1580,10 @@ function Future{T}(f, immediate::Bool, interp::AbstractInterpreter, sv::AbsIntSt
     end
 end
 function Future{T}(f, prev::Future{S}, interp::AbstractInterpreter, sv::AbsIntState) where {T, S}
-    later = prev.later
-    if later === nothing
-        val = prev.now::S
-    elseif isassigned(later)
-        val = later[]
+    if isready(prev)
+        return Future{T}(f(prev[], interp, sv))
     else
+        later = prev.later::RefValue{S}
         @assert Core._hasmethod(Tuple{Core.Typeof(f), S, typeof(interp), typeof(sv)})
         result = Future{T}()
         @assert !isa(sv, InferenceState) || sv.interp::typeof(interp) === interp
@@ -1595,7 +1593,6 @@ function Future{T}(f, prev::Future{S}, interp::AbstractInterpreter, sv::AbsIntSt
         end)
         return result
     end
-    return Future{T}(f(val, interp, sv))
 end
 
 """

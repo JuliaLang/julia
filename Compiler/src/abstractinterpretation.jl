@@ -1394,8 +1394,8 @@ function const_prop_methodinstance_heuristic(interp::AbstractInterpreter,
     return false # the cache isn't inlineable, so this constant-prop' will most likely be unfruitful
 end
 
-function semi_concrete_eval_call(interp::AbstractInterpreter,
-    mi::MethodInstance, result::MethodCallResult, arginfo::ArgInfo, sv::AbsIntState)
+function semi_concrete_eval_call(interp::I,
+    mi::MethodInstance, result::MethodCallResult, arginfo::ArgInfo, sv::AbsIntState) where {I<:AbstractInterpreter}
     call_result = result.call_result
     call_result isa LocalInferenceResult || return nothing
     inf_result = call_result.result
@@ -1407,7 +1407,12 @@ function semi_concrete_eval_call(interp::AbstractInterpreter,
     irsv = IRInterpretationState(interp, edge, mi, arginfo.argtypes, inferred,
                                  proof_worlds(proof))
     irsv === nothing && return nothing
-    assign_parentchild!(irsv, sv)
+    if sv isa AbsIntState{I}
+        assign_parentchild!(irsv, sv::AbsIntState{I})
+    else
+        push!(irsv.callstack, irsv)
+        irsv.frameid = 1
+    end
     rt, (nothrow, noub) = ir_abstract_constant_propagation(interp, irsv)
     @assert !(rt isa Conditional || rt isa MustAlias) "invalid lattice element returned from irinterp"
     if !(isa(rt, Type) && hasintersect(rt, Bool))
@@ -1478,9 +1483,9 @@ function compute_forwarded_argtypes(interp::AbstractInterpreter, arginfo::ArgInf
     return SimpleArgtypes(arginfo.argtypes)
 end
 
-function const_prop_call(interp::AbstractInterpreter,
+function const_prop_call(interp::I,
     mi::MethodInstance, result::MethodCallResult, arginfo::ArgInfo, sv::AbsIntState,
-    concrete_eval_result::Union{Nothing,ConstCallResult}=nothing)
+    concrete_eval_result::Union{Nothing,ConstCallResult}=nothing) where {I<:AbstractInterpreter}
     𝕃ᵢ = typeinf_lattice(interp)
     forwarded_argtypes = compute_forwarded_argtypes(interp, arginfo, sv)
     # use `cache_argtypes` that has been constructed for fresh regular inference if available
@@ -1526,7 +1531,13 @@ function const_prop_call(interp::AbstractInterpreter,
         add_remark!(interp, sv, "[constprop] Could not retrieve the source")
         return nothing # this is probably a bad generated function (unsound), but just ignore it
     end
-    assign_parentchild!(frame, sv)
+    same_interp = sv isa AbsIntState{I}
+    if same_interp
+        assign_parentchild!(frame, sv::AbsIntState{I})
+    else
+        push!(frame.callstack, frame)
+        frame.cycleid = frame.frameid = 1
+    end
     if !typeinf(interp, frame)
         sv.time_caches += frame.time_caches
         sv.time_paused += frame.time_paused
@@ -1548,7 +1559,7 @@ function const_prop_call(interp::AbstractInterpreter,
         return nothing
     end
     @assert frame.frameid != 0 && frame.cycleid == frame.frameid
-    @assert frame.parentid == sv.frameid
+    @assert frame.parentid == (same_interp ? sv.frameid : 0)
     @assert inf_result.result !== nothing
     # ForwardableArgtypes is allowed, because the only case in which it modifies
     # the argtypes is when one of the argtypes is a `Conditional` or `MustAlias`, in
