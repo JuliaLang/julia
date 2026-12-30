@@ -1729,6 +1729,10 @@ JL_NORETURN void jl_abandon_task_cb(void) JL_CANSAFEPOINT
 // jl_abandon_task_cb, which publishes the task state and settles the slot.
 // On refusal (or no pending request) 0 is returned; the requester observes
 // REFUSED and settles. Async-signal-safe: loads, stores and CAS only.
+//
+// WARNING: These checks have known gaps, e.g. native mutexes and foreign calls.
+// Any proposed fix should address the whole class of unsafe state (e.g. holding any
+// native mutex), rather than protect one piece of code that can be in that state.
 int jl_abandon_try_commit(jl_ptls_t ptls2) JL_NOTSAFEPOINT
 {
     uint8_t st = JL_ABANDON_PENDING;
