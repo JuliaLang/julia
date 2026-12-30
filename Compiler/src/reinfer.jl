@@ -26,7 +26,7 @@ struct VerifyMethodInitialState
     mi::MethodInstance
     def::Method
     callees::Core.SimpleVector
-    image::UInt # linkage blob owning `codeinst`, or typemax(UInt) if it is in no image
+    image::UInt # linkage blob owning `codeinst`, or typemax(UInt) if no precompile worker made it
 end
 
 struct VerifyMethodWorkState
@@ -85,7 +85,7 @@ end
 function VerifyMethodInitialState(codeinst::CodeInstance)
     mi = get_ci_mi(codeinst)
     def = mi.def::Method
-    image = external_blob_index(codeinst)
+    image = ccall(:jl_worker_blob_index, Csize_t, (Any,), codeinst)
     VerifyMethodInitialState(codeinst, mi, def, codeinst.edges, image)
 end
 

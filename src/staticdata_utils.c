@@ -663,6 +663,8 @@ typedef struct _jl_ji_header_t {
 static const uint32_t JI_FLAG_INCREMENTAL = 1 << 0;
 // This .ji must be loaded from the associated native image (.so/.dylib/.dll).
 static const uint32_t JI_FLAG_SPLIT = 1 << 1;
+// This .ji holds the code of a running session, not a package.
+static const uint32_t JI_FLAG_LIVE = 1 << 2;
 
 static void jl_image_compat(char compat[JI_COMPAT_SIZE], uint32_t flags) JL_NOTSAFEPOINT
 {
@@ -897,7 +899,9 @@ static void jl_activate_methods(jl_array_t *external, jl_array_t *records, jl_ar
     }
 }
 
-static int jl_copy_roots(jl_array_t *method_roots_list, uint64_t key) JL_CANSAFEPOINT
+// Images that one live session saved share its key, and each holds the first roots the session
+// gave a method, so only the ones that an earlier image didn't hold are added.
+static int jl_copy_roots(jl_array_t *method_roots_list, uint64_t key, int live) JL_CANSAFEPOINT
 {
     size_t i, l = jl_array_nrows(method_roots_list);
     int failed = 0;
@@ -906,7 +910,16 @@ static int jl_copy_roots(jl_array_t *method_roots_list, uint64_t key) JL_CANSAFE
         jl_array_t *roots = (jl_array_t*)jl_array_ptr_ref(method_roots_list, i+1);
         if (roots) {
             assert(jl_is_array(roots));
-            if (m->root_blocks) {
+            if (live) {
+                size_t have = nroots_with_key(m, key);
+                size_t n = jl_array_nrows(roots);
+                if (have >= n)
+                    continue;
+                for (size_t j = have; j < n; j++)
+                    jl_array_ptr_set(roots, j - have, jl_array_ptr_ref(roots, j));
+                jl_array_del_end(roots, have);
+            }
+            else if (m->root_blocks) {
                 // check for key collision
                 uint64_t *blocks = jl_array_data(m->root_blocks, uint64_t);
                 size_t nx2 = jl_array_nrows(m->root_blocks);

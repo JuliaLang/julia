@@ -2555,6 +2555,13 @@ JL_DLLEXPORT void jl_restore_system_image(jl_image_t *image, jl_image_buf_t buf)
 JL_DLLEXPORT jl_value_t *jl_restore_incremental(const char *fname, jl_array_t *depmods, int complete, const char *pkgimage) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_object_top_module(jl_value_t* v) JL_NOTSAFEPOINT;
 
+JL_DLLEXPORT void jl_start_live_image(jl_module_t *mod) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_stop_live_image(void) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_saving_live_image(void) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_live_image_can_save(jl_value_t *v) JL_NOTSAFEPOINT;
+JL_DLLEXPORT jl_value_t *jl_save_live_image(jl_module_t *mod, jl_array_t *cis, jl_array_t *mods) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_value_t *jl_restore_live_image(const char *data, size_t size, jl_array_t *depmods, const char *name) JL_CANSAFEPOINT;
+
 JL_DLLEXPORT void jl_set_newly_inferred(jl_value_t *newly_inferred) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_push_newly_inferred(jl_value_t *ci) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_set_inference_entrance_backtraces(jl_value_t *inference_entrance_backtraces) JL_CANSAFEPOINT;
