@@ -1870,6 +1870,20 @@ end
     end
 end
 
+@testset "return type: $def" for (def, call, result) in [
+        # The return type, the body and closures in them share the variables
+        ("f(x)::typeof(x) = (foreach(i -> x += i, 1:3); x)", "f(1)", 7),
+        ("f(x)::(x = 2; Any) = x", "f(1)", 2),
+        ("f(x)::(T = Any; (() -> T = Tuple)(); T) = (T, x)", "f(1)", (Tuple, 1)),
+        # An empty body returns `nothing`, also after an assignment in the return type
+        ("f(x)::(T = Nothing; T) = begin end", "f(1)", nothing),
+        # A `return` in the return type (`finally` generates one, too) isn't converted to it
+        ("f(x)::(try; x === 1 && return \"early\"; Int; finally; sin(1); end) = x",
+         "(f(1), f(2.0))", ("early", 2)),
+    ]
+    @test jl_eval(@newmod(), "$def; $call") === result
+end
+
 @testset "Generated functions" begin; for edition in (JL_NEW_EDITION, JL_OLD_EDITION)
     local genfunc_s, genfunc_f
     @eval test_mod import JuliaLowering.@legacy_quote_to_syntax

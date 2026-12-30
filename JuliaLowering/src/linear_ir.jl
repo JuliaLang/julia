@@ -1084,6 +1084,14 @@ function compile(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
             # TODO: also exclude deleted vars
             emit(ctx, ex)
         end
+    elseif k == :return_type
+        tmp = ssavar(ctx, ex, "rett")
+        compile(ctx, @ast(ctx, ex, [:(=) tmp ex[1]]), false, false)
+        # Each `return` compiled from here on converts its value.  One in the return type
+        # itself (`try ... finally` generates one too) doesn't, as the type may not be
+        # computed yet when it runs
+        ctx.rettype_ssa[] = tmp
+        nothing
     elseif k == :latestworld
         emit_latestworld(ctx, ex)
         if needs_value
@@ -1306,11 +1314,6 @@ function compile_lambda(outer_ctx, ex)
     static_parameters = ex[3]
     ctx = LinearIRContext(
         outer_ctx, k === :toplevel_lambda, lbs)
-    if numchildren(ex) == 5
-        tmp = ssavar(ctx, ex[5], "rett")
-        ctx.rettype_ssa[] = tmp
-        compile(ctx, @ast(ctx, ex[5], [:(=) tmp ex[5]]), false, false)
-    end
     for arg in children(lambda_args)
         head(arg) == :placeholder && continue
         @jl_assert head(arg) == :bindingid ex

@@ -1,416 +1,450 @@
 #-------------------------------------------------------------------------------
-# Syntactic-block-local dominance analysis to optimize Box allocations.
-# Nearly identical (by design) to flisp's `lambda-optimize-vars!` in julia-syntax.scm.
+# Flow analysis of local variables, to avoid boxing them when captured
 #
-# This pass attempts to prove
-# (for the special case of assigned-once variables):
-#   1. A variable is always defined at every use / capture
-#   2. A variable will not be modified anywhere after any capture
+# In general, a captured variable is shared between its lambda and the closures
+# through a `Core.Box`.  The closures can hold its value instead when
 #
-# Within inner syntactic blocks, an outer assignment effectively "guards" the
-# variable so that uses / captures do not taint the "always-defined" status.
+#   1. no closure assigns the variable,
+#   2. it is always assigned where a closure capturing it is created, and
+#   3. it is never assigned after a closure capturing it was created.
 #
-# This "guard" behavior is disabled when a variable was introduced outside of
-# an enclosing loop, since that would allow condition (2) to be violated. In
-# contrast, straight-line captures (i.e. an assignment followed by a capture
-# in the same block) is allowed even in loops, since it's unconditional.
+# This is about one instance of the variable.  Whenever execution enters the
+# scope of a local, e.g. in each iteration of a loop, there is a new instance,
+# which is of no concern to the closures that captured an earlier one.
 #
-# In the implementation, any variables in `unused` / `live` are considered
-# "always-defined- when-used-or-captured-and-only-modified-once-dynamically".
-# These variables may temporarily lose their status when considering uses /
-# captures in inner blocks, but this is restored later if dominated by an
-# outer assignment.
+# (1) is found by looking at the assignments in inner lambdas.  For (2) and (3),
+# each lambda body is flattened into a list of `FlowOp`s: what happens to the
+# variables, in evaluation order, and the jumps in between.  This models the code
+# that `linearize_ir` will produce, and has every path which that can take, except
+# that closure conversion moves some code to top level, such as the signatures of
+# local methods.  A forward dataflow analysis then finds whether any path leads to
+#
+#   - a use or capture of a variable which might not be assigned, or
+#   - an assignment to a variable which might have been captured.
+
+# `kind` is one of
+#   :local, :assign, :use, :capture   happens to variable `arg`
+#   :label                            label `arg` is here
+#   :goto, :branch                    always, or possibly, go to label `arg`
+# where label 0 stands for leaving the lambda.
+struct FlowOp
+    kind::Symbol
+    arg::Int
+end
+
+struct FinallyBlock
+    label::Int
+    # Where to continue after the block, see `flow_exit!`
+    exits::Vector{Tuple{Int,Int}}
+end
+
+mutable struct FlowState
+    const ctx::VariableAnalysisContext
+    const lambda_bindings::LambdaBindings
+    # Variables which are assigned by a lambda other than their own, and others which
+    # are in no lambda's `vars`
+    const assigned_by_closure::Set{IdTag}
+    # The variables of this lambda which are of interest, and their numbers
+    const vars::Vector{IdTag}
+    const var_numbers::Dict{IdTag,Int}
+    # Index in `ops` of the last assignment to each variable and the last label
+    const last_assign::Vector{Int}
+    last_label::Int
+    const ops::Vector{FlowOp}
+    n_labels::Int
+    # Label where exceptions continue
+    handler::Int
+    const finally_blocks::Vector{FinallyBlock}
+    # Label of each enclosing :symbolicblock, and the number of `finally_blocks`
+    # which enclose that
+    const break_targets::Dict{NameKey,Tuple{Int,Int}}
+    const goto_targets::Dict{NameKey,Int}
+    # The :function_decl creating each closure, and the :method_defs after which
+    # it is assigned to the name of the function
+    const closure_decls::Dict{ClosureKey,SyntaxTree}
+    const closure_defs::Dict{ClosureKey,SyntaxTree}
+    # In the second copy of a `finally` block, whose lambdas are analyzed already
+    in_copy::Bool
+end
+
+function FlowState(ctx, lambda_bindings, assigned_by_closure)
+    vars = Vector{IdTag}()
+    for (id, is_capt) in lambda_bindings.locals_capt
+        b = get_binding(ctx, id)
+        if !is_capt && b.is_assigned &&
+                (b.kind === :local && (b.is_captured || b.is_assigned_once) ||
+                 b.kind === :argument && b.is_captured)
+            push!(vars, id)
+        end
+    end
+    var_numbers = Dict{IdTag,Int}(id => i for (i, id) in enumerate(vars))
+    FlowState(ctx, lambda_bindings, assigned_by_closure, vars, var_numbers,
+              zeros(Int, length(vars)), 0, FlowOp[], 0, 0, FinallyBlock[],
+              Dict{NameKey,Tuple{Int,Int}}(), Dict{NameKey,Int}(),
+              Dict{ClosureKey,SyntaxTree}(), Dict{ClosureKey,SyntaxTree}(), false)
+end
+
+function new_flow_label!(s::FlowState)
+    s.n_labels += 1
+end
+
+function flow_op!(s::FlowState, kind::Symbol, arg::Int)
+    push!(s.ops, FlowOp(kind, arg))
+    if kind === :label
+        s.last_label = length(s.ops)
+    end
+    # An exception can occur anywhere, but it is enough to go to the handler
+    # wherever more variables might have become unassigned or captured
+    if s.handler != 0 && kind in (:local, :capture, :label)
+        push!(s.ops, FlowOp(:branch, s.handler))
+    end
+    nothing
+end
+
+function flow_var!(s::FlowState, kind::Symbol, id::IdTag)
+    i = get(s.var_numbers, id, 0)
+    i == 0 && return
+    if kind === :use && s.last_assign[i] > s.last_label
+        # Obviously assigned.  A variable with only such uses, and no capture, can be
+        # left out of the dataflow problem, see `analyze_def_and_use!`.
+        return
+    end
+    flow_op!(s, kind, i)
+    if kind === :local
+        s.last_assign[i] = 0
+    elseif kind === :assign
+        s.last_assign[i] = length(s.ops)
+    end
+    nothing
+end
+
+function flow_assign!(s::FlowState, b::BindingInfo)
+    (b.kind === :local || b.kind === :argument) && !b.is_ssa || return
+    flow_declared_type!(s, b)
+    if haskey(s.var_numbers, b.id)
+        flow_var!(s, :assign, b.id)
+    else
+        push!(s.assigned_by_closure, b.id)
+    end
+    nothing
+end
+
+function flow_capture!(s::FlowState, lbs::LambdaBindings)
+    for (id, is_capt) in lbs.locals_capt
+        is_capt && flow_var!(s, :capture, id)
+    end
+end
+
+# Closure conversion evaluates the declared type of a local in every assignment,
+# and when reading from a box
+function flow_declared_type!(s::FlowState, b::BindingInfo)
+    in_analysis = s.ctx.types_in_analysis
+    if !isnothing(b.type) && !(b.id in in_analysis)
+        push!(in_analysis, b.id)
+        flow!(s, binding_type_ex(s.ctx, b))
+        delete!(in_analysis, b.id)
+    end
+end
+
+# Go to a label enclosed by the outermost `depth` of the current
+# `finally_blocks`, which needs to run the others first
+function flow_exit!(s::FlowState, kind::Symbol, label::Int, depth::Int)
+    if length(s.finally_blocks) > depth
+        f = last(s.finally_blocks)
+        push!(f.exits, (label, depth))
+        label = f.label
+    end
+    flow_op!(s, kind, label)
+end
+
+function flow_try!(s::FlowState, ex, handler::Int)
+    outer_handler = s.handler
+    s.handler = handler
+    flow_op!(s, :branch, handler)
+    flow!(s, ex)
+    s.handler = outer_handler
+    flow_op!(s, :branch, outer_handler)
+end
+
+# Evaluate a condition and go to one of the labels, like `compile_conditional`
+function flow_condition!(s::FlowState, ex, true_label::Int, false_label::Int)
+    k = head(ex)
+    n = numchildren(ex)
+    if k === :block && n >= 1
+        foreach(e->flow!(s, e), ex[1:n-1])
+        flow_condition!(s, ex[n], true_label, false_label)
+    elseif (k === :&& || k === :||) && n >= 1
+        for e in ex[1:n-1]
+            next = new_flow_label!(s)
+            k === :&& ? flow_condition!(s, e, next, false_label) :
+                flow_condition!(s, e, true_label, next)
+            flow_op!(s, :label, next)
+        end
+        flow_condition!(s, ex[n], true_label, false_label)
+    else
+        flow!(s, ex)
+        flow_op!(s, :branch, true_label)
+        flow_op!(s, :goto, false_label)
+    end
+end
+
+# Append what happens when evaluating `ex` to `s.ops`
+function flow!(s::FlowState, ex)
+    ctx = s.ctx
+    k = head(ex)
+    if k === :bindingid
+        b = get_binding(ctx, ex)
+        b.is_captured && b.kind !== :global && flow_declared_type!(s, b)
+        flow_var!(s, :use, b.id)
+    elseif k === :isdefined
+        # Unlike a read, this doesn't evaluate the declared type
+        head(ex[1]) === :bindingid && flow_var!(s, :use, syntax_id(ex[1]))
+    elseif k === :symboliclabel
+        flow_op!(s, :label, get!(()->new_flow_label!(s), s.goto_targets, NameKey(ex)))
+    elseif k === :symbolicgoto
+        flow_op!(s, :goto, get!(()->new_flow_label!(s), s.goto_targets, NameKey(ex)))
+    elseif !needs_resolution(ex)
+        # No local variables here
+    elseif k === :local
+        flow_var!(s, :local, syntax_id(ex[1]))
+    elseif k === :decl
+        # For locals, see `flow_declared_type!`
+        get_binding(ctx, ex[1]).kind === :global && flow!(s, ex[2])
+    elseif k === :(=)
+        flow!(s, ex[2])
+        head(ex[1]) === :bindingid && flow_assign!(s, get_binding(ctx, ex[1]))
+    elseif k === :lambda || k === :toplevel_lambda || k === :generated_lambda
+        s.in_copy || analyze_def_and_use!(ctx, ex, s.assigned_by_closure)
+        flow_capture!(s, lambda_bindings(ex[1]))
+    elseif k === :function_decl
+        # The first of these creates the closure, for all methods of the function
+        ck = ClosureKey(syntax_id(ex[1]), s.lambda_bindings.scope_id)
+        if haskey(ctx.closure_bindings, ck) && get!(s.closure_decls, ck, ex) === ex
+            foreach(lbs->flow_capture!(s, lbs), ctx.closure_bindings[ck].lambdas)
+        end
+    elseif k === :method_defs || k === :no_method_defs
+        foreach(e->flow!(s, e), ex[2:end])
+        if head(ex[1]) === :bindingid
+            ck = ClosureKey(syntax_id(ex[1]), s.lambda_bindings.scope_id)
+            if haskey(ctx.closure_bindings, ck) && get!(s.closure_defs, ck, ex) === ex
+                flow_assign!(s, get_binding(ctx, ex[1]))
+            end
+        end
+    elseif k === :method || k === :function_type
+        # The name of a local function is not a use of the variable here
+        is_local = head(ex[1]) === :bindingid && get_binding(ctx, ex[1]).kind === :local
+        foreach(e->flow!(s, e), is_local ? ex[2:end] : children(ex))
+    elseif (k === :&& || k === :||) && numchildren(ex) >= 1
+        n = numchildren(ex)
+        done = new_flow_label!(s)
+        for e in ex[1:n-1]
+            next = new_flow_label!(s)
+            k === :&& ? flow_condition!(s, e, next, done) :
+                flow_condition!(s, e, done, next)
+            flow_op!(s, :label, next)
+        end
+        flow!(s, ex[n])
+        flow_op!(s, :label, done)
+    elseif k === :if || k === :elseif
+        then, else_, done = new_flow_label!(s), new_flow_label!(s), new_flow_label!(s)
+        flow_condition!(s, ex[1], then, else_)
+        flow_op!(s, :label, then)
+        flow!(s, ex[2])
+        flow_op!(s, :goto, done)
+        flow_op!(s, :label, else_)
+        numchildren(ex) > 2 && flow!(s, ex[3])
+        flow_op!(s, :label, done)
+    elseif k === :_while
+        top, body, done = new_flow_label!(s), new_flow_label!(s), new_flow_label!(s)
+        flow_op!(s, :label, top)
+        if !(head(ex[1]) === :value && ex[1].value === true)
+            flow_condition!(s, ex[1], body, done)
+        end
+        flow_op!(s, :label, body)
+        flow!(s, ex[2])
+        flow_op!(s, :goto, top)
+        flow_op!(s, :label, done)
+    elseif k === :_do_while
+        top, done = new_flow_label!(s), new_flow_label!(s)
+        flow_op!(s, :label, top)
+        flow!(s, ex[1])
+        flow_condition!(s, ex[2], top, done)
+        flow_op!(s, :label, done)
+    elseif k === :symbolicblock
+        name = NameKey(ex[1])
+        outer_target = get(s.break_targets, name, nothing)
+        done = new_flow_label!(s)
+        s.break_targets[name] = (done, length(s.finally_blocks))
+        flow!(s, ex[2])
+        flow_op!(s, :label, done)
+        if isnothing(outer_target)
+            delete!(s.break_targets, name)
+        else
+            s.break_targets[name] = outer_target
+        end
+    elseif k === :break
+        numchildren(ex) > 1 && flow!(s, ex[2])
+        # If there is no target, `linearize_ir` will throw an error
+        target = get(s.break_targets, NameKey(ex[1]), nothing)
+        isnothing(target) || flow_exit!(s, :goto, target[1], target[2])
+    elseif k === :return
+        flow!(s, ex[1])
+        flow_exit!(s, :goto, 0, 0)
+    elseif k === :trycatchelse
+        # `catch` before `else`, as in closure conversion, which creates a closure at
+        # the first :function_decl that it gets to
+        catch_, else_, done = new_flow_label!(s), new_flow_label!(s), new_flow_label!(s)
+        flow_try!(s, ex[1], catch_)
+        flow_op!(s, :goto, else_)
+        flow_op!(s, :label, catch_)
+        flow!(s, ex[2])
+        flow_op!(s, :goto, done)
+        flow_op!(s, :label, else_)
+        numchildren(ex) > 2 && flow!(s, ex[3])
+        flow_op!(s, :label, done)
+    elseif k === :tryfinally
+        finally_, done = new_flow_label!(s), new_flow_label!(s)
+        numchildren(ex) > 2 && flow!(s, ex[3]) # dynamic scope
+        push!(s.finally_blocks, FinallyBlock(finally_, Tuple{Int,Int}[]))
+        flow_try!(s, ex[1], finally_)
+        f = pop!(s.finally_blocks)
+        # One copy of the block for the normal end of the `try`, where more is
+        # known to be assigned, and one for all other ways to leave it
+        flow!(s, ex[2])
+        flow_op!(s, :goto, done)
+        flow_op!(s, :label, finally_)
+        outer_in_copy = s.in_copy
+        s.in_copy = true
+        flow!(s, ex[2])
+        s.in_copy = outer_in_copy
+        for (label, depth) in f.exits
+            flow_exit!(s, :branch, label, depth)
+        end
+        flow_op!(s, :goto, s.handler)
+        flow_op!(s, :label, done)
+    else
+        foreach(e->flow!(s, e), children(ex))
+    end
+    nothing
+end
+
+# Solve the dataflow problem for the variables from `i0` to `i0+63`.  Sets of
+# them are represented by the bits of an integer.
+function solve_flow(ops::Vector{FlowOp}, n_labels::Int, i0::Int, args::UInt64)
+    undef_use = undef_capture = assigned_after_capture = UInt64(0)
+    # Variables which might be unassigned, or captured, at each label
+    undef_at = zeros(UInt64, n_labels)
+    captured_at = zeros(UInt64, n_labels)
+    is_reached = falses(n_labels)
+    is_passed = falses(n_labels)
+    # Go through all of `ops` until jumping backwards adds nothing
+    again = true
+    while again
+        again = false
+        fill!(is_passed, false)
+        live = true
+        undef, captured = ~args, UInt64(0)
+        for op in ops
+            k, i = op.kind, op.arg
+            if k === :label
+                if live
+                    undef_at[i] |= undef
+                    captured_at[i] |= captured
+                    is_reached[i] = true
+                end
+                is_passed[i] = true
+                live = is_reached[i]
+                undef, captured = undef_at[i], captured_at[i]
+            elseif !live
+                continue
+            elseif k === :goto || k === :branch
+                live = k === :branch
+                i == 0 && continue
+                again |= is_passed[i] && (!is_reached[i] || undef & ~undef_at[i] != 0 ||
+                                          captured & ~captured_at[i] != 0)
+                undef_at[i] |= undef
+                captured_at[i] |= captured
+                is_reached[i] = true
+            else
+                var = i0 <= i < i0 + 64 ? UInt64(1) << (i - i0) : UInt64(0)
+                if k === :local
+                    undef |= var
+                    captured &= ~var
+                elseif k === :assign
+                    undef &= ~var
+                    assigned_after_capture |= captured & var
+                elseif k === :use
+                    undef_use |= undef & var
+                else # :capture
+                    undef_capture |= undef & var
+                    captured |= var
+                end
+            end
+        end
+    end
+    return undef_use, undef_capture, assigned_after_capture
+end
 
 """
     analyze_def_and_use!(ctx, ex)
 
-Perform tree-based def-use analysis to find captured variables that are assigned
-before any closure captures them and not modified afterward. For such variables,
-as an abuse of binding flags we can mark them as `unboxed=true` to avoid
-unnecessary `Core.Box` allocations during closure conversion.
-
-This is called on the outermost lambda, and recursively processes nested lambdas.
+Find variables which are always assigned before they are used, and mark them as
+`is_always_defined`; and variables which closures can capture by value, and mark
+them as `unboxed`.  This is called on the outermost lambda, and includes the
+lambdas within it.
 """
-function analyze_def_and_use!(ctx, ex)
-    @stm ex begin
-        [:lambda _ _ _ body _...] -> begin
-            _analyze_nested_lambdas!(ctx, body)
-            _analyze_lambda_vars!(ctx, ex)
-        end
-        [:toplevel_lambda _ _ _ body _...] -> begin
-            _analyze_nested_lambdas!(ctx, body)
-            _analyze_lambda_vars!(ctx, ex)
-        end
-        [:generated_lambda _ _ _ body _...] -> begin
-            _analyze_nested_lambdas!(ctx, body)
-            _analyze_lambda_vars!(ctx, ex)
-        end
-    end
-end
+function analyze_def_and_use!(ctx::VariableAnalysisContext, ex,
+                              assigned_by_closure::Set{IdTag}=Set{IdTag}())
+    s = FlowState(ctx, lambda_bindings(ex[1]), assigned_by_closure)
+    flow!(s, ex[4])
 
-function _analyze_nested_lambdas!(ctx, ex)
-    k = head(ex)
-    if k === :lambda || k === :toplevel_lambda || k === :generated_lambda
-        analyze_def_and_use!(ctx, ex)
-    elseif !is_leaf(ex) && !is_quoted(ex)
-        for child in children(ex)
-            _analyze_nested_lambdas!(ctx, child)
+    # Renumber, leaving out the variables with nothing left to find out
+    vars = Vector{IdTag}()
+    numbers = zeros(Int, length(s.vars))
+    for op in s.ops
+        if (op.kind === :use || op.kind === :capture) && numbers[op.arg] == 0
+            push!(vars, s.vars[op.arg])
+            numbers[op.arg] = length(vars)
         end
     end
-end
+    for (i, id) in enumerate(s.vars)
+        if numbers[i] == 0 && !(id in assigned_by_closure)
+            get_binding(ctx, id).is_always_defined = true
+        end
+    end
+    isempty(vars) && return
+    ops = Vector{FlowOp}()
+    for op in s.ops
+        if op.kind in (:label, :goto, :branch)
+            push!(ops, op)
+        elseif numbers[op.arg] != 0
+            push!(ops, FlowOp(op.kind, numbers[op.arg]))
+        end
+    end
 
-"""
-    DefUseState
-
-State for def-use analysis (flisp-compatible tables for tracking variable def and use).
-
-Fields:
-- `unused`: candidate variables not yet used (read) in current block
-- `live`: variables that have been assigned in current block
-- `seen`: all variables we've seen assigned
-- `decl`: variables scoped in current scope (via `local` or an argument)
-- `decl_outside_loop`: variables scoped in scope outside loop (via `local` or an argument)
-- `args`: argument variables (never undefined, special handling in mark_used!)
-"""
-mutable struct DefUseState
-    const lambda_id::ScopeId
-    const unused::Set{IdTag}
-    const live::Set{IdTag}
-    const seen::Set{IdTag}
-    decl::Set{IdTag}
-    decl_outside_loop::Set{IdTag}
-    const args::Set{IdTag}
-
-    function DefUseState(lambda_id, ctx, candidates)
-        unused = copy(candidates)
-        live = Set{IdTag}()
-        seen = Set{IdTag}()
-        decl = Set{IdTag}()
-        decl_outside_loop = Set{IdTag}()
-        args = Set{IdTag}()
-        # Initialize decl and args with arguments since they're implicitly declared outside any loop
-        for id in candidates
-            binfo = get_binding(ctx, id)
-            if binfo.kind == :argument
-                push!(decl, id)
-                push!(args, id)
+    for i0 in 1:64:length(vars)
+        chunk = vars[i0:min(i0 + 63, length(vars))]
+        args = UInt64(0)
+        for (j, id) in enumerate(chunk)
+            if get_binding(ctx, id).kind === :argument
+                args |= UInt64(1) << (j - 1)
             end
         end
-        return new(lambda_id, unused, live, seen, decl, decl_outside_loop, args)
-    end
-end
-
-# At CFG merge points, we lose certainty about which path was taken,
-# so variables assigned in one branch may not have been assigned.
-# Move live variables back to unused to require re-assignment.
-# NOTE: This is NOT needed at branch points (return/break/goto) because
-# code after them is unreachable - only at merge points (if/while/label).
-function du_kill!(state::DefUseState)
-    union!(state.unused, state.live)
-    empty!(state.live)
-end
-
-# Restore live to a previous state, moving new additions back to unused
-function du_restore!(state::DefUseState, prev)
-    for id in state.decl_outside_loop
-        if (id in prev) && !(id in state.unused)
-            # This variable was 'used' inside this branch, but it's declared
-            # outside of a loop so it may see the dominating assignment execute
-            # multiple times. Invalidate it here for soundness.
-            delete!(prev, id)
-        end
-    end
-    for id in state.live
-        if !(id in prev)
-            push!(state.unused, id)
-        end
-    end
-    empty!(state.live)
-    union!(state.live, prev)
-end
-
-# At the beginning of a loop, move all active decls into the "decl_outside_loop" set.
-function du_enter_loop!(state::DefUseState)
-    prev_decl_outside_loop = state.decl_outside_loop
-    state.decl_outside_loop = state.decl
-    state.decl = copy(state.decl)
-    return prev_decl_outside_loop
-end
-
-# At the end of a loop, restore the previous set of "declared" variables.
-function du_leave_loop!(state::DefUseState, prev_decl_outside_loop)
-    state.decl = state.decl_outside_loop
-    state.decl_outside_loop = prev_decl_outside_loop
-end
-
-# When a variable is used (read), remove from unused.
-# Note: arguments are only "used" for purposes of this analysis when
-# they are captured, since they are never undefined.
-function du_mark_used!(state::DefUseState, var_id)
-    if var_id in state.unused && !(var_id in state.args)
-        delete!(state.unused, var_id)
-    end
-end
-
-# When a variable is captured by a nested lambda before being assigned
-function du_mark_captured!(state::DefUseState, var_id)
-    if var_id in state.unused
-        delete!(state.unused, var_id)
-    end
-end
-
-# When a variable is assigned, move from unused to live
-function du_assign!(state::DefUseState, var_id)
-    if var_id in state.unused
-        push!(state.live, var_id)
-        push!(state.seen, var_id)
-        delete!(state.unused, var_id)
-    end
-end
-
-# Track local declarations for loop handling
-function du_declare!(state::DefUseState, var_id)
-    if var_id in state.unused
-        push!(state.decl, var_id)
-    end
-end
-
-function du_visit_test!(ctx, state::DefUseState, e)
-    k = head(e)
-    has_label = false
-    if k === :&&
-        for term in children(flatten_ex(e))
-            has_label |= du_visit!(ctx, state, term)
-        end
-        return has_label
-    elseif k === :block && numchildren(e) >= 1
-        for child in children(e)[1:end-1]
-            has_label |= du_visit!(ctx, state, child)
-        end
-        return has_label | du_visit_test!(ctx, state, e[end])
-    else
-        return du_visit!(ctx, state, e)
-    end
-end
-
-# Returns whether e contained a symboliclabel
-function du_visit!(ctx, state::DefUseState, e)
-    k = head(e)
-
-    if k == :bindingid
-        du_mark_used!(state, syntax_id(e))
-        return false
-
-    elseif k == :symboliclabel
-        # Must check BEFORE is_leaf since symboliclabel is a leaf node
-        du_kill!(state)
-        return true
-
-    elseif k == :label
-        du_kill!(state)
-        return false
-
-    elseif k === :break || k === :symbolicgoto
-        # this kill!() is not required for soundness since these are branch points
-        # not merge points, but it's here for parity with flisp
-        du_kill!(state)
-        return false
-
-    elseif k == :(=)
-        # Visit RHS first, then record assignment
-        has_label = du_visit!(ctx, state, e[2])
-        lhs = e[1]
-        if head(lhs) == :bindingid
-            du_assign!(state, syntax_id(lhs))
-        end
-        return has_label
-
-    elseif k == :lambda
-        # Check captures from nested lambda
-        for (id, is_capt) in lambda_bindings(e[1]).locals_capt
-            if is_capt
-                du_mark_captured!(state, id)
-            end
-        end
-        # Don't recurse into nested lambdas - they have their own analysis
-        return false
-
-    elseif k == :local
-        # Track local declarations for loop handling
-        # Note: For typed locals like `local x::T`, the :local node only
-        # contains the BindingId after desugaring. The type info is in
-        # a separate :decl node. So we only need to handle :bindingid here.
-        for child in children(e)
-            if head(child) == :bindingid
-                du_declare!(state, syntax_id(child))
-            end
-        end
-        return false
-
-    elseif k == :decl
-        # Don't recurse into decl nodes - the BindingId is just a declaration,
-        # not a use. We only need to visit the type expression.
-        if numchildren(e) >= 2
-            return du_visit!(ctx, state, e[2])
-        end
-        return false
-
-    elseif k == :function_decl
-        # [function_decl] defines and instantiates the closure type
-        @assert head(e[1]) == :bindingid
-        func_id = syntax_id(e[1])
-        func_id in state.seen && return false
-        ck = ClosureKey(func_id, state.lambda_id)
-        if haskey(ctx.closure_bindings, ck)
-            for lam in ctx.closure_bindings[ck].lambdas
-                for (id, capt) in lam.locals_capt
-                    capt && du_mark_captured!(state, id)
-                end
-            end
-        end
-        return false
-
-    elseif k == :method_defs
-        # XXX: the assignment is executed after the body, but flisp also makes
-        # the mistake of modelling the assignment as dominating the body, so we
-        # introduce boxes if it's corrected.
-        if head(e[1]) === :bindingid
-            du_assign!(state, syntax_id(e[1]))
-        end
-        has_label = false
-        for child in children(e)
-            has_label |= du_visit!(ctx, state, child)
-        end
-        return has_label
-
-    elseif k == :no_method_defs
-        du_assign!(state, syntax_id(e[1]))
-        return false
-
-    elseif k == :return
-        has_label = numchildren(e) >= 1 ? du_visit!(ctx, state, e[1]) : false
-        du_kill!(state) # not necessary, but included for flisp parity
-        return has_label
-
-    elseif k === :&& || k === :||
-        prevs = Set{IdTag}[]
-        has_label = false
-        for (i, term) in enumerate(children(flatten_ex(e)))
-            if i > 1
-                push!(prevs, copy(state.live))
-                du_kill!(state)
-            end
-            has_label |= du_visit!(ctx, state, term)
-        end
-        while !isempty(prevs)
-            du_kill!(state)
-            prev = pop!(prevs)
-            has_label || du_restore!(state, prev)
-        end
-        return has_label
-
-    elseif k === :if || k === :elseif || k === :trycatchelse || k === :tryfinally
-        prev = copy(state.live)
-        has_label = false
-        for (i, child) in enumerate(children(e))
-            has_label |= i == 1 && (k === :if || k === :elseif) ?
-                du_visit_test!(ctx, state, child) : du_visit!(ctx, state, child)
-            du_kill!(state)
-        end
-        if has_label
-            # If there's a label inside, we could have skipped a prior
-            # variable initialization
-            return true
-        else
-            du_restore!(state, prev)
-            return false
-        end
-
-    elseif k === :_while || k === :_do_while
-        prev = copy(state.live)
-        old_decl = du_enter_loop!(state)
-        has_label = false
-        for (i, child) in enumerate(children(e))
-            has_label |= i == 1 && k === :_while ?
-                du_visit_test!(ctx, state, child) : du_visit!(ctx, state, child)
-        end
-        du_leave_loop!(state, old_decl)
-        if has_label
-            du_kill!(state)
-            return true
-        else
-            du_restore!(state, prev)
-            return false
-        end
-
-    elseif k == :symbolicblock
-        # Skip the first child (break target label) - it's not a @goto target
-        # No save/restore needed: the body always executes (break just exits early)
-        has_label = false
-        for child in children(e)[2:end]
-            has_label |= du_visit!(ctx, state, child)
-        end
-        return has_label
-
-    elseif is_leaf(e) || is_quoted(e) ||
-        k in (:local, :always_defined, :meta, :inbounds, :boundscheck, :noinline,
-              :loopinfo, :decl, :with_static_parameters, :toplevel_butfirst, :global,
-              :globalref, :constdecl, :atomic, :toplevel, :module, :error,
-              :gc_preserve_begin, :gc_preserve_end, :export, :public, :inline)
-
-        # Forms that don't interact with locals or affect control flow (likely more than is necessary).
-        # flisp: `lambda-opt-ignored-exprs`
-        return false
-
-    else
-        has_label = false
-        for child in children(e)
-            has_label |= du_visit!(ctx, state, child)
-        end
-        return has_label
-    end
-end
-
-function _analyze_lambda_vars!(ctx::VariableAnalysisContext, ex)
-    candidates = Set{IdTag}()
-    for (id, from_outer_lambda) in lambda_bindings(ex[1]).locals_capt
-        b = get_binding(ctx, id)
-        from_outer_lambda && continue
-        if b.is_assigned_once && b.kind in (:local, :argument)
-            push!(candidates, id)
-        end
-    end
-    isempty(candidates) && return
-
-    state = DefUseState(lambda_bindings(ex[1]).scope_id, ctx, candidates)
-    @stm ex begin
-        [:lambda _ _ _ body] -> du_visit!(ctx, state, body)
-        [:lambda _ _ _ body rett] -> (du_visit!(ctx, state, body);
-                                      du_visit!(ctx, state, rett))
-        [:toplevel_lambda _ _ _ body] -> du_visit!(ctx, state, body)
-        [:generated_lambda _ _ _ body] -> du_visit!(ctx, state, body)
-    end
-
-    for id in union(state.live, state.unused)
-        if id in state.seen
+        undef_use, undef_capture, assigned_after_capture =
+            solve_flow(ops, s.n_labels, i0, args)
+        for (j, id) in enumerate(chunk)
+            id in assigned_by_closure && continue
             b = get_binding(ctx, id)
-            b.unboxed = true
-            b.is_always_defined = true
+            var = UInt64(1) << (j - 1)
+            if b.is_captured && (undef_capture | assigned_after_capture) & var == 0
+                b.unboxed = true
+            end
+            # `@goto` can skip the start of a scope, where boxes are created
+            if (undef_use | undef_capture) & var == 0 &&
+                    (!is_boxed(b) || isempty(s.goto_targets))
+                b.is_always_defined = true
+            end
         end
     end
-
-    # A single (scope-dominating) assignment implies unboxed even if we gave up above
-    for id in candidates
-        b = get_binding(ctx, id)
-        # XXX: This uses is-always-defined to imply that the assignment is defined
-        #      everywhere in its scope, which then implies that the one definition
-        #      executes only once dynamically.
-        #      (i.e. it forbids single-assignment to `x` in an inner loop)
-        #
-        #      If this flag becomes broader and only considers definedness-at-use
-        #      then this check (taken from `julia-syntax.scm`) becomes unsound.
-        if b.kind === :local && b.is_always_defined && b.is_assigned_once
-            b.unboxed = true
-        end
-    end
+    nothing
 end

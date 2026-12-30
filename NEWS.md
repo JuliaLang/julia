@@ -24,6 +24,11 @@ Language changes
   `missing`, as it already did for tuples with more than 32 elements and for arrays. Tuples
   with fewer elements used to treat any such result as `true`, so that, for example, two tuples
   of SIMD vectors compared as equal when their elements differed ([#65678]).
+* Closures created in a loop now always see later assignments to a captured variable that is
+  declared outside of that loop. They used to keep the value from their own iteration in some loops
+  with `break`, `continue`, `try` or `@goto`, and in Julia 1.14 also in simpler ones, such as
+  `local x; for i in 1:3; x = i; push!(fs, () -> x); end`. To keep that value, capture a new
+  variable instead, with `let x = x` around the closure ([#37690]).
 
 Compiler/Runtime improvements
 -----------------------------
@@ -43,6 +48,12 @@ Compiler/Runtime improvements
 * Julia now starts much faster when loading a system image, even when it is very large, and many
   pages of the image can be shared between processes, reducing memory consumption on machines
   running many instances of Julia ([#64840]).
+* Fewer captured variables are boxed: a variable that is always assigned before the closures
+  capturing it are created, and never afterwards, is now captured by value also when it is assigned
+  in several places, such as in both branches of an `if` ([#15276]). On the other hand, a variable
+  that is declared outside of a loop, but assigned and captured in it, is now boxed if a later
+  iteration can assign it again. This can make the loop much slower, which `let x = x` around the
+  closure avoids.
 
 Command-line option changes
 ---------------------------
