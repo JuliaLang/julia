@@ -682,3 +682,37 @@ let
     @eval Base.isready(::ExtendedIsReady.CustomPool) = true
     @test ci.max_world == typemax(UInt)
 end
+
+# Packages extend `isready`, `:`, `>`, `>=`, and `<=`, which must not invalidate
+# `abstract_call_gf_by_type`, `abstract_apply`, or `InferIterate2Arg` for abstract
+# `AbstractInterpreter`s and `Union{Nothing, Vector{VarState}}` `vtypes`.
+module ExtendedContinuations
+    struct Pool end
+    struct Bound end
+    struct Tracked <: Real end
+end
+let
+    vtypes_t = Union{Nothing, Vector{Compiler.VarState}}
+    sigs = [Tuple{typeof(Compiler.abstract_call_gf_by_type), Compiler.AbstractInterpreter,
+                  Any, Compiler.ArgInfo, Compiler.StmtInfo, Any, vtypes_t,
+                  Compiler.IRInterpretationState{Compiler.NativeInterpreter}, Int},
+            Tuple{typeof(Compiler.abstract_apply), Compiler.AbstractInterpreter,
+                  Vector{Any}, Compiler.StmtInfo, vtypes_t,
+                  Compiler.IRInterpretationState{Compiler.NativeInterpreter}},
+            Tuple{Compiler.InferIterate2Arg, Compiler.AbstractInterpreter,
+                  Compiler.IRInterpretationState{Compiler.NativeInterpreter}}]
+    cis = map(sigs) do sig
+        m = only(Base._methods_by_ftype(sig, -1, Base.get_world_counter())).method
+        mi = Compiler.specialize_method(m, sig, Core.svec())
+        Compiler.typeinf_ext_toplevel(Compiler.NativeInterpreter(), mi,
+                                      Compiler.SOURCE_MODE_NOT_REQUIRED)
+    end
+    @test all(ci -> ci.max_world == typemax(UInt), cis)
+    @eval Base.isready(::ExtendedContinuations.Pool) = true
+    @eval Base.:(:)(::Int, ::ExtendedContinuations.Bound) = 1:0
+    @eval Base.:(>)(::ExtendedContinuations.Tracked, ::Integer) = true
+    @eval Base.:(>)(::Integer, ::ExtendedContinuations.Tracked) = true
+    @eval Base.:(>=)(::Int, ::ExtendedContinuations.Tracked) = true
+    @eval Base.:(<=)(::Int, ::ExtendedContinuations.Tracked) = true
+    @test all(ci -> ci.max_world == typemax(UInt), cis)
+end
