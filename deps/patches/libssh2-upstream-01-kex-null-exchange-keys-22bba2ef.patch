@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Will Cosgrove <will@panic.com>
+Date: Fri, 6 Nov 2026 09:20:59 -0800
+Subject: [PATCH 01/17] kex: do not match sudo KEX methods from server (#2707)
+
+Don't match on sudo KEX methods sent from a compromised server. Security
+advisory GHSA-92x4-f995-pjxq.
+
+Credit:
+[t31m0](https://github.com/t31m0)
+
+---------
+
+Co-authored-by: Viktor Szakats <vszakats@users.noreply.github.com>
+
+Upstream commit: https://github.com/libssh2/libssh2/commit/22bba2ef5b0e189ad16db4c4e7da4a7c55683465
+Backported to 1.11.1: adapted to the old names and formatting.
+---
+ src/kex.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/src/kex.c b/src/kex.c
+index 4ca9c34c..a410d230 100644
+--- a/src/kex.c
++++ b/src/kex.c
+@@ -3706,7 +3706,8 @@ static int kex_agree_kex_hostkey(LIBSSH2_SESSION * session, unsigned char *kex,
+                 /* We've agreed on a key exchange method,
+                  * Can we agree on a hostkey that works with this kex?
+                  */
+-                if(kex_agree_hostkey(session, method->flags, hostkey,
++                if(method->exchange_keys &&
++                   kex_agree_hostkey(session, method->flags, hostkey,
+                                      hostkey_len) == 0) {
+                     session->kex = method;
+                     if(session->burn_optimistic_kexinit && (kex == q)) {
+@@ -4150,8 +4151,12 @@ _libssh2_kex_exchange(LIBSSH2_SESSION * session, int reexchange,
+ 
+     if(rc == 0 && session->kex) {
+         if(key_state->state == libssh2_NB_state_sent2) {
+-            retcode = session->kex->exchange_keys(session,
++            if(session->kex->exchange_keys)
++                retcode = session->kex->exchange_keys(session,
+                                                   &key_state->key_state_low);
++            else
++                retcode = LIBSSH2_ERROR_PROTO; /* No exchange keys present */
++
+             if(retcode == LIBSSH2_ERROR_EAGAIN) {
+                 session->state &= ~LIBSSH2_STATE_KEX_ACTIVE;
+                 return retcode;

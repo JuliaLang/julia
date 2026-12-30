@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Will Cosgrove <will@panic.com>
+Date: Fri, 6 Mar 2026 09:30:28 -0800
+Subject: [PATCH 07/17] transport.c: Handle invalid etm packet padding (#1814)
+
+1) Make sure `padding_length` is reset when using etm encryption when we
+get the first packet data.
+2) Validate `padding_length` coming from the packet payload is less than
+the packet length when using etm encryption.
+3) Make sure various variables are initialized to default values in
+error cases.
+
+Credit:
+wilfried.pascault@orange.com
+
+Co-authored-by: Will Cosgrove <will@everydaysoftware.net>
+
+Upstream commit: https://github.com/libssh2/libssh2/commit/18c3a345520be0ec00194cd1401815574dbcb559
+Backported to 1.11.1: adapted to the old names and formatting.
+Also frees the payload, from https://github.com/libssh2/libssh2/commit/d69ee04ea10ef1e289eda42bbb0a28a5aae9bf54
+---
+ src/transport.c | 17 +++++++++++++++--
+ 1 file changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/src/transport.c b/src/transport.c
+index fdde64b9..b3b8277c 100644
+--- a/src/transport.c
++++ b/src/transport.c
+@@ -189,6 +189,8 @@ fullpacket(LIBSSH2_SESSION * session, int encrypted /* 1 or 0 */ )
+     const LIBSSH2_MAC_METHOD *remote_mac = NULL;
+     uint32_t seq = session->remote.seqno;
+ 
++    memset(macbuf, '\0', sizeof(macbuf));
++
+     if(!encrypted || (!CRYPT_FLAG_R(session, REQUIRES_FULL_PACKET) &&
+                       !CRYPT_FLAG_R(session, INTEGRATED_MAC))) {
+         remote_mac = session->remote.mac;
+@@ -263,6 +265,13 @@ fullpacket(LIBSSH2_SESSION * session, int encrypted /* 1 or 0 */ )
+                 /* grab padding length and copy anything else
+                    into target buffer */
+                 p->padding_length = first_block[0];
++
++                if(p->padding_length > p->packet_length - 1) {
++                    LIBSSH2_FREE(session, decrypt_buffer);
++                    LIBSSH2_FREE(session, p->payload);
++                    return LIBSSH2_ERROR_PROTO;
++                }
++
+                 if(blocksize > 1) {
+                     memcpy(decrypt_buffer, first_block + 1, blocksize - 1);
+                 }
+@@ -306,8 +315,8 @@ fullpacket(LIBSSH2_SESSION * session, int encrypted /* 1 or 0 */ )
+              * cannot decompress.
+              */
+ 
+-            unsigned char *data;
+-            size_t data_len;
++            unsigned char *data = NULL;
++            size_t data_len = 0;
+             rc = session->remote.comp->decomp(session,
+                                               &data, &data_len,
+                                               LIBSSH2_PACKET_MAXDECOMP,
+@@ -611,6 +620,10 @@ int _libssh2_transport_read(LIBSSH2_SESSION * session)
+                 }
+ 
+                 if(etm) {
++                    /* don't know what padding is until we decrypt the full
++                     packet */
++                    p->padding_length = 0;
++
+                     /* we collect entire undecrypted packet including the
+                      packet length field that we run MAC over */
+                     p->packet_length = _libssh2_ntohu32(block);

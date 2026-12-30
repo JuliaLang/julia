@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Viktor Szakats <commit@vsz.me>
+Date: Fri, 24 Apr 2026 12:14:25 +0200
+Subject: [PATCH 10/17] userauth: various fixes to
+ `_libssh2_key_sign_algorithm()` (cont.)
+
+- size the `filtered-algs` buffer by the server list rather than the
+  supported list, since the output is always a subset of the server list
+  byte-for-byte.
+  Report-and-patch-by: Kit Knox
+
+- use `strttol()` to extract minor version too.
+  Pointed out by GitHub Code Quality.
+
+Also:
+- rename a variable.
+- simplify an expression.
+- inline an `if` block.
+- drop redundant parentheses.
+
+Follow-up to ba2a7ff9cbc0212d85e42a4986ace17bfe20837e #1881
+Follow-up to 3a6ab70dcfeb87a3acbb5af7ea6fc783c3981e04 #1314
+
+Closes #1885
+
+Upstream commit: https://github.com/libssh2/libssh2/commit/b671ac9bdd7fa4dc321c9c07d553bdea68bed727
+Backported to 1.11.1: only the size of the `filtered_algs` buffer, which
+the server could overflow by repeating an algorithm.
+---
+ src/userauth.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/userauth.c b/src/userauth.c
+index 588b83f2..5164e022 100644
+--- a/src/userauth.c
++++ b/src/userauth.c
+@@ -1392,7 +1392,8 @@ _libssh2_key_sign_algorithm(LIBSSH2_SESSION *session,
+         return LIBSSH2_ERROR_NONE;
+     }
+ 
+-    filtered_algs = LIBSSH2_ALLOC(session, strlen(supported_algs) + 1);
++    filtered_algs = LIBSSH2_ALLOC(session,
++                                  strlen(session->server_sign_algorithms) + 1);
+     if(!filtered_algs) {
+         rc = _libssh2_error(session, LIBSSH2_ERROR_ALLOC,
+                             "Unable to allocate filtered algs");
