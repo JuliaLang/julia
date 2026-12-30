@@ -935,13 +935,13 @@ end
     inpackedsize == outpackedsize ||
         throw(ArgumentError(LazyString("Packed sizes of types ", Out, " and ", In,
             " do not match; got ", outpackedsize, " and ", inpackedsize, ", respectively.")))
-    in = Ref{In}(x)
-    out = Ref{Out}()
+    in = RefValue{In}(x)
+    out = RefValue{Out}()
     if (ispacked(In) && ispacked(Out)) || struct_subpadding(Out, In)
         # if packed the same, just copy
         GC.@preserve in out begin
-            ptr_in = unsafe_convert(Ptr{In}, in)
-            ptr_out = unsafe_convert(Ptr{Out}, out)
+            ptr_in = pointer_from_objref(in)
+            ptr_out = pointer_from_objref(out)
             memcpy(ptr_out, ptr_in, sizeof(Out))
         end
         return out[]
@@ -954,11 +954,11 @@ end
 # If the code reaches this part, it needs to handle padding and is unlikely
 # to compile to a noop. Therefore, we don't forcibly inline it.
 function _reinterpret_padding(::Type{Out}, x::In) where {Out, In}
-    in = Ref{In}(x)
-    out = Ref{Out}()
+    in = RefValue{In}(x)
+    out = RefValue{Out}()
     GC.@preserve in out begin
-        ptr_in = Ptr{UInt8}(unsafe_convert(Ptr{In}, in))
-        ptr_out = Ptr{UInt8}(unsafe_convert(Ptr{Out}, out))
+        ptr_in = Ptr{UInt8}(pointer_from_objref(in))
+        ptr_out = Ptr{UInt8}(pointer_from_objref(out))
         _copy_packed!(ptr_out, ptr_in, packed_copies(Out, In))
     end
     return out[]
