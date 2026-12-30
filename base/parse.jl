@@ -330,7 +330,7 @@ function tryparse_internal(::Type{Complex{T}}, s::Union{String,SubString{String}
     iᵢ = something(findprev(in(('m','i','j')), s, e), 0)
     if iᵢ > 0 && s[iᵢ] == 'm' # im
         iᵢ = prevind(s, iᵢ)
-        if s[iᵢ] != 'i'
+        if iᵢ < i || s[iᵢ] != 'i'
             raise && throw(ArgumentError("expected trailing \"im\", found only \"m\""))
             return nothing
         end

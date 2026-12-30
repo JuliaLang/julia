@@ -30,6 +30,10 @@ using Test, Printf
     @test @sprintf("%p", 0x1234) == "0x00001234"
     @test @sprintf("%-12p|", true) == "0x00000001  |"
 
+    # the `0` flag adds digits to the minimum number
+    @test @sprintf("%020p", UInt64(0x12)) == "0x000000000000000012"
+    @test @sprintf("%+020p", UInt64(0x12)) == "+0x00000000000000012"
+
 end
 
 @testset "%a" begin
@@ -473,6 +477,10 @@ end
     @test Printf.@sprintf("%320f", big"2.0") == " "^312 * "2.000000"
     @test Printf.@sprintf("%s%320f", "a"^100, big"2.0") == "a"^100 * " "^312 * "2.000000"
     @test Printf.@sprintf("%s%f", "a"^100, big"1e400") == "a"^100 * Printf.@sprintf("%f", big"1e400")
+    # and with something behind the BigFloat, if it needs new room or fits into the rest of the buffer
+    @test Printf.@sprintf("%f m", big"1e400") == Printf.@sprintf("%f", big"1e400") * " m"
+    @test Printf.@sprintf("%f%s", big"1e400", "b"^1000) == Printf.@sprintf("%f", big"1e400") * "b"^1000
+    @test Printf.@sprintf("%8193f!", big"2.0") == " "^8185 * "2.000000!"
 
     # Check bug with precision > length of string
     @test Printf.@sprintf("%4.2s", "a") == "   a"
@@ -822,6 +830,7 @@ end
     @test Printf.@sprintf("%*.*d", 10, 4, 12)    == "      0012"
     @test Printf.@sprintf("%+*.*d", 10, 4, 12)   == "     +0012"
     @test Printf.@sprintf("%0*.*d", 10, 4, 12)   == "      0012"
+    @test Printf.@sprintf("%0*d", typemin(Int), 12) == "12"
 
     @test Printf.@sprintf("%*d%*d%*d", 4, 12, 4, 13, 4, 14)  == "  12  13  14"
     @test Printf.@sprintf("%*d%*d%*d", 4, 12, 5, 13, 6, 14)  == "  12   13    14"

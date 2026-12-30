@@ -2298,6 +2298,9 @@ end
 # issue 57143
 @testset "binary 🢲" begin
     @test Meta.parse("a 🢲 b") == Expr(:call, :🢲, :a, :b)
+    @test Meta.parse("a🢲b") == Expr(:call, :🢲, :a, :b)
+    @test repr(:(M.:🢲)) == ":(M.:🢲)"
+    @test Core.eval(Module(), :(let 🢲 = +; [1] .🢲 [2]; end)) == [3]
 end
 
 # only allow certain characters after interpolated vars (#25231)

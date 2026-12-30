@@ -421,21 +421,10 @@ function fmt(buf, pos, arg, spec::Spec{T}) where {T <: Ints}
         buf[pos + 1] = UInt8('X')
         pos += 2
     end
-    if zero && arglen2 < width
-        for _ = 1:(width - arglen2)
-            buf[pos] = UInt8('0')
-            pos += 1
-        end
-    elseif n < prec
-        for _ = 1:(prec - n)
-            buf[pos] = UInt8('0')
-            pos += 1
-        end
-    elseif arglen < arglen2
-        for _ = 1:(arglen2 - arglen)
-            buf[pos] = UInt8('0')
-            pos += 1
-        end
+    # `%p` can have both the `0` flag and a precision
+    for _ = 1:max(prec - n, zero && width > arglen ? width - arglen : 0)
+        buf[pos] = UInt8('0')
+        pos += 1
     end
     while i > 0
         @inbounds buf[pos + i - 1] = bs == 16 ?
@@ -504,13 +493,15 @@ function fmt(buf, pos, arg, spec::Spec{T}) where {T <: Floats}
     if x isa BigFloat
         if isfinite(x)
             GC.@preserve buf begin
-                siz = length(buf) - pos + 1
+                # only use what is reserved for `arg`, the rest is for what follows
+                # (which can overwrite the NUL at the end)
+                siz = min(length(buf) - pos + 1, plength(spec, arg) + 1)
                 str = string(spec; modifier="R")
                 required_length = _snprintf(pointer(buf, pos), siz, str, x)
                 if required_length >= siz
                     required_length > __BIG_FLOAT_MAX__ &&
                         throw(ArgumentError("The given BigFloat requires $required_length bytes to be printed, which is more than the maximum of $__BIG_FLOAT_MAX__ bytes supported."))
-                    resize!(buf, pos + required_length)
+                    resize!(buf, length(buf) + required_length + 1 - siz)
                     required_length = _snprintf(pointer(buf, pos), required_length + 1, str, x)
                 end
                 required_length > 0 || throw(ArgumentError("The given BigFloat would produce less than the maximum allowed number of bytes $__BIG_FLOAT_MAX__, but still couldn't be printed fully for an unknown reason."))

@@ -6136,6 +6136,12 @@ static void emit_ssaval_assign(jl_codectx_t &ctx, ssize_t ssaidx_0based, jl_valu
             }
         }
     }
+    if (ctx.ssavalue_usecount[ssaidx_0based] != 1) {
+        // Some statements only pass on another ssavalue, e.g. a PiNode, `ifelse` or `setfield!`. That value can be
+        // promotable because it has one use, but the memory must not be promoted for each use of this one.
+        slot.promotion_point = nullptr;
+        slot.promotion_ssa = -1;
+    }
     ctx.SAvalues[ssaidx_0based] = slot; // now SAvalues[ssaidx_0based] contains the SAvalue
     ctx.ssavalue_assigned[ssaidx_0based] = true;
 }

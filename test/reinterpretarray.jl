@@ -766,3 +766,23 @@ end
     copyto!(O3, src3)
     @test [O3[i, j, k] for i in 1:4, j in 6:7, k in -1:0] == src3
 end
+
+@testset "reinterpret unsafe_convert invalidations" begin
+    # Packages such as StaticArrays define `unsafe_convert(::Type{Ptr{T}}, ::RefValue{SA})`.
+    # Reinterpreting with non-concrete type parameters should not be invalidated by such methods.
+    isvalid(mi) = isdefined(mi, :cache) && mi.cache.max_world == typemax(UInt)
+    f_r(T::Type, x::UInt16) = Base._reinterpret(T, x)
+    f_rp(T::Type, x::UInt16) = Base._reinterpret_padding(T, x)
+    @test precompile(f_r, (Type, UInt16))
+    @test precompile(f_rp, (Type, UInt16))
+    w = Base.get_world_counter()
+    mi1 = only(Base.method_instances(Base._reinterpret, (Type, UInt16), w))
+    mi2 = only(Base.method_instances(Base._reinterpret_padding, (Type, UInt16), w))
+    @test isvalid(mi1)
+    @test isvalid(mi2)
+    @eval abstract type FakeStaticArrayForReinterpretTest{T} end
+    @eval Base.unsafe_convert(::Type{Ptr{T}}, a::Base.RefValue{SA}) where {T, SA<:FakeStaticArrayForReinterpretTest{T}} =
+        Ptr{T}(pointer_from_objref(a))
+    @test isvalid(mi1)
+    @test isvalid(mi2)
+end

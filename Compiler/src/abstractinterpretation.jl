@@ -1775,17 +1775,18 @@ function (inferiterate_2arg::InferIterate2Arg)(interp, sv)
     # Try to unroll the iteration up to max_tuple_splat, which covers any finite
     # length iterators, or interesting prefix
     while true
-        if state.stateordonet_widened === Nothing
+        stateordonet_widened = state.stateordonet_widened
+        if stateordonet_widened === Nothing
             iterateresult[] = AbstractIterationResult(ret, AbstractIterationInfo(calls, true))
             return true
         end
-        if Nothing <: state.stateordonet_widened || length(ret) >= InferenceParams(interp).max_tuple_splat
+        if Nothing <: stateordonet_widened || length(ret) >= InferenceParams(interp).max_tuple_splat
             break
         end
-        if (!isa(state.stateordonet_widened, DataType) ||
-            !(state.stateordonet_widened <: Tuple) ||
-            isvatuple(state.stateordonet_widened) ||
-            length(state.stateordonet_widened.parameters) != 2)
+        if (!isa(stateordonet_widened, DataType) ||
+            !(stateordonet_widened <: Tuple) ||
+            isvatuple(stateordonet_widened) ||
+            length(stateordonet_widened.parameters) != 2)
             break
         end
         nstatetype = getfield_tfunc(𝕃ᵢ, state.stateordonet, Const(2))
@@ -3547,7 +3548,7 @@ function abstract_eval_isdefinedglobal(interp::AbstractInterpreter, sv::AbsIntSt
     elseif length(argtypes) > 6
         return CallMeta(Union{}, ArgumentError, EFFECTS_THROWS, NoCallInfo())
     else
-        return CallMeta(Bool, Union{ConcurrencyViolationError, TypeError, UndefVarError}, generic_isdefinedglobal_effects, NoCallInfo())
+        return CallMeta(Bool, generic_getglobal_exct, generic_isdefinedglobal_effects, NoCallInfo())
     end
 end
 

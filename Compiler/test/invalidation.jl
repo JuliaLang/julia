@@ -456,3 +456,51 @@ let M = LimitedResultBackedges
     depths = Int[x for x in invlog if x isa Int32]
     @test maximum(depths) < M.ncallers
 end
+
+# Packages extend `sizeof(::Type)`, which must not invalidate the compiler.
+module ExtendedSizeof
+    struct Sized end
+end
+let isvalid(mi) = isdefined(mi, :cache) && mi.cache.max_world == typemax(UInt)
+    mis = map([(Compiler.count_const_size, (Any, Bool)),
+               (Compiler.is_valid_type_for_apply_rewrite,
+                (Any, Compiler.OptimizationParams))]) do (f, types)
+        @test precompile(f, types)
+        only(Base.method_instances(f, types, Base.get_world_counter()))
+    end
+    @test all(isvalid, mis)
+    @eval Base.sizeof(::Type{ExtendedSizeof.Sized}) = 1
+    @test all(isvalid, mis)
+end
+
+# Packages extend `>=`, which must not invalidate `add_one_edge!`.
+module ExtendedGeq
+    struct Tracked end
+end
+let isvalid(mi) = isdefined(mi, :cache) && mi.cache.max_world == typemax(UInt)
+    f = Compiler.add_one_edge!
+    types = (Vector{Any}, Core.CodeInstance)
+    @test precompile(f, types)
+    mi = only(Base.method_instances(f, types, Base.get_world_counter()))
+    @test isvalid(mi)
+    @eval Base.:(>=)(::ExtendedGeq.Tracked, ::Integer) = false
+    @test isvalid(mi)
+end
+
+# Packages extend `!=`, which must not invalidate abstract iteration.
+module ExtendedNotEqual
+    struct Tracked end
+end
+let isvalid(mi) = isdefined(mi, :cache) && mi.cache.max_world == typemax(UInt)
+    sigs = [Tuple{Compiler.InferIterate2Arg, Compiler.NativeInterpreter,
+                  Compiler.InferenceState},
+            Tuple{Compiler.InferIterate2Arg, Compiler.NativeInterpreter,
+                  Compiler.IRInterpretationState}]
+    mis = map(sigs) do sig
+        @test precompile(sig)
+        only(Base.method_instances(sig, Base.get_world_counter()))
+    end
+    @test all(isvalid, mis)
+    @eval Base.:(!=)(::ExtendedNotEqual.Tracked, ::Integer) = true
+    @test all(isvalid, mis)
+end
