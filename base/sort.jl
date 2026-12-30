@@ -639,18 +639,10 @@ function send_to_end!(f::F, v::AbstractVector; lo=firstindex(v), hi=lastindex(v)
     i - 1
 end
 function send_to_end_rev!(f::F, v::AbstractVector, lo::Integer, hi::Integer) where F <: Function
-    lo <= hi || return lo
     i = hi
-    @inbounds while true
-        !f(v[i]) || break
-        i == lo && return lo
-        i -= 1
-    end
-    j = i
-    @inbounds while j > lo
-        j -= 1
+    @inbounds for j in hi:-1:lo
         if !f(v[j])
-            v[i], v[j] = v[j], v[i]
+            i != j && ((v[i], v[j]) = (v[j], v[i]))
             i -= 1
         end
     end
@@ -1155,7 +1147,7 @@ function _sort!(v::AbstractVector, a::ScratchQuickSort, o::Ordering, kw)
     hi - lo <= SMALL_THRESHOLD && return _sort!(v, a.next, o, kw)
     scratch, t = make_scratch(scratch, eltype(v), hi-lo+1)
     offset = 1 - lo
-    sub_kw = a.next isa InsertionSortAlg ? nothing : (;kw..., scratch)
+    sub_kw = a.next isa InsertionSortAlg ? (;) : (;kw..., scratch)
     _scratch_quicksort!(v, lo, hi, a, o, t, offset, false, false, sub_kw)
     scratch
 end
@@ -1196,11 +1188,7 @@ function _scratch_quicksort!(v::AbstractVector, lo::Integer, hi::Integer,
     hi < lo && return nothing
     swap && copyto!(v, lo, t, lo+offset, hi-lo+1)
     rev && reverse!(v, lo, hi)
-    if a.next isa InsertionSortAlg
-        insertion_sort!(v, lo, hi, o)
-    else
-        _sort!(v, a.next, o, (;kw..., lo, hi))
-    end
+    _sort!(v, a.next, o, (;kw..., lo, hi))
     nothing
 end
 
@@ -2360,9 +2348,6 @@ function uint_map!(v::AbstractVector, lo::Integer, hi::Integer, order::Ordering)
     end
     u
 end
-for T in BitUnsigned_types
-    @eval uint_map!(v::AbstractVector{$T}, lo::Integer, hi::Integer, ::ForwardOrdering) = v
-end
 
 function uint_unmap!(v::AbstractVector, u::AbstractVector{U}, lo::Integer, hi::Integer,
                      order::Ordering, offset::U=zero(U),
@@ -2523,8 +2508,7 @@ end
 function _quicksort!(v::AbstractVector, lo::Integer, hi::Integer, a::QuickSortAlg, o::Ordering)
     @inbounds while lo < hi
         if hi-lo <= SMALL_THRESHOLD
-            insertion_sort!(v, lo, hi, o)
-            return v
+            return insertion_sort!(v, lo, hi, o)
         end
         j = partition!(v, lo, hi, o)
         if j-lo < hi-j
@@ -2546,27 +2530,20 @@ sort!(v::AbstractVector{T}, lo::Integer, hi::Integer, a::MergeSortAlg, o::Orderi
 function sort!(v::AbstractVector{T}, lo::Integer, hi::Integer, a::MergeSortAlg, o::Ordering,
         t0::Union{AbstractVector{T}, Nothing}=nothing) where T
     checkbounds(v, lo:hi)
-    if lo < hi
-        if hi - lo <= SMALL_THRESHOLD
-            insertion_sort!(v, lo, hi, o)
-            return v
-        end
-        m = midpoint(lo, hi)
-        len = m - lo + 1
-        t = t0 === nothing ? similar(v, len) : t0
-        length(t) < len && resize!(t, len)
-        require_one_based_indexing(t)
-        _mergesort!(v, lo, hi, a, o, t)
-    end
-    return v
+    lo < hi || return v
+    hi - lo <= SMALL_THRESHOLD && return insertion_sort!(v, lo, hi, o)
+    len = midpoint(lo, hi) - lo + 1
+    t = t0 === nothing ? similar(v, len) : t0
+    length(t) < len && resize!(t, len)
+    require_one_based_indexing(t)
+    return _mergesort!(v, lo, hi, a, o, t)
 end
 
 function _mergesort!(v::AbstractVector{T}, lo::Integer, hi::Integer, a::MergeSortAlg, o::Ordering,
         t::AbstractVector{T}) where T
     @inbounds if lo < hi
         if hi-lo <= SMALL_THRESHOLD
-            insertion_sort!(v, lo, hi, o)
-            return v
+            return insertion_sort!(v, lo, hi, o)
         end
 
         m = midpoint(lo, hi)
@@ -2612,8 +2589,7 @@ function _partialquicksort!(v::AbstractVector, lo::Integer, hi::Integer, a::Part
                             o::Ordering)
     @inbounds while lo < hi
         if hi-lo <= SMALL_THRESHOLD
-            insertion_sort!(v, lo, hi, o)
-            return v
+            return insertion_sort!(v, lo, hi, o)
         end
         j = partition!(v, lo, hi, o)
 
