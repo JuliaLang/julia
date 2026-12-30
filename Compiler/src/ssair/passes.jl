@@ -145,8 +145,7 @@ function has_safe_def(
         # still defined after an exception. (The walk ends at the `new` before it gets to the
         # predecessor 0 of the entry block.)
         pred == 0 && continue
-        # if this block has already been examined, bail out to avoid infinite cycles
-        pred in seen && return false
+        pred in seen && continue
         idx = last(ir.cfg.blocks[pred].stmts)
         # NOTE `idx` isn't a load, thus we can use inclusive condition within the `find_def_for_use`
         def, _, _ = find_def_for_use(ir, domtree, allblocks, du, idx, true)

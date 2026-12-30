@@ -477,6 +477,27 @@ let src = code_typed1((Bool, Any,)) do cnd, a
     @test count(iscall((src, setfield!)), src.code) == 1
 end
 
+# conditional stores in a loop
+let src = code_typed1((Int,)) do n
+        r = Ref{Any}()
+        r[] = 0
+        for i in 1:n
+            isodd(i) && (r[] = (r[]::Int) + i)
+        end
+        return r[]
+    end
+    @test is_scalar_replaced(src)
+end
+let src = code_typed1((Int,)) do n
+        r = Ref{Any}()
+        for i in 1:n
+            isodd(i) && (r[] = i)
+        end
+        return r[] # undefined for `n < 1`
+    end
+    @test count(isnew, src.code) == 1
+end
+
 callit(f, args...) = f(args...)
 function isdefined_elim()
     local arr::Vector{Any}
@@ -2837,3 +2858,15 @@ end.code)
     parse_in_try(s)
     return r[]
 end.code)
+# the same in a loop
+function last_odd_with_try(n)
+    r = Ref{Any}()
+    r[] = 0
+    for i in 1:n
+        isodd(i) && (r[] = i)
+        parse_in_try("a")
+    end
+    return r[]
+end
+@test !any(isnew, code_typed1(last_odd_with_try, (Int,)).code)
+@test last_odd_with_try(6) == 5
