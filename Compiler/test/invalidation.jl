@@ -486,3 +486,21 @@ let isvalid(mi) = isdefined(mi, :cache) && mi.cache.max_world == typemax(UInt)
     @eval Base.:(>=)(::ExtendedGeq.Tracked, ::Integer) = false
     @test isvalid(mi)
 end
+
+# Packages extend `!=`, which must not invalidate abstract iteration.
+module ExtendedNotEqual
+    struct Tracked end
+end
+let isvalid(mi) = isdefined(mi, :cache) && mi.cache.max_world == typemax(UInt)
+    sigs = [Tuple{Compiler.InferIterate2Arg, Compiler.NativeInterpreter,
+                  Compiler.InferenceState},
+            Tuple{Compiler.InferIterate2Arg, Compiler.NativeInterpreter,
+                  Compiler.IRInterpretationState}]
+    mis = map(sigs) do sig
+        @test precompile(sig)
+        only(Base.method_instances(sig, Base.get_world_counter()))
+    end
+    @test all(isvalid, mis)
+    @eval Base.:(!=)(::ExtendedNotEqual.Tracked, ::Integer) = true
+    @test all(isvalid, mis)
+end
