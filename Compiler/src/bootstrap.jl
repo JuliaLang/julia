@@ -67,7 +67,7 @@ function bootstrap!()
     global bootstrapping_compiler = true
     ccall(:jl_start_bootstrap, Cvoid, ())
     let time() = ccall(:jl_clock_now, Float64, ())
-        println("Compiling the compiler. This may take several minutes ...")
+        println("Compiling the compiler...")
 
         ssa_inlining_pass!_tt = Tuple{typeof(ssa_inlining_pass!), IRCode, InliningState{NativeInterpreter}, Bool}
         optimize_tt = Tuple{typeof(optimize), NativeInterpreter, OptimizationState{NativeInterpreter}, InferenceResult}
@@ -121,7 +121,10 @@ function bootstrap!()
             end
         end
         endtime = time()
-        println("Base.Compiler ──── ", sub_float(endtime,starttime), " seconds")
+        # float printing isn't loaded yet, so format in C
+        ccall(:jl_printf, Cint, (Ptr{Cvoid}, Ptr{UInt8}, Float64...),
+              unsafe_load(cglobal(:jl_uv_stdout, Ptr{Cvoid})),
+              "Base.Compiler ──── %.3f seconds\n", sub_float(endtime, starttime))
     end
     activate_codegen!()
     global bootstrapping_compiler = false

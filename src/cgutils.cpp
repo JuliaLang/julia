@@ -1629,11 +1629,10 @@ static Value *emit_typeof(jl_codectx_t &ctx, const jl_cgval_t &p, bool maybenull
         return emit_typeof(ctx, p.V, maybenull, justtag, notag(p.typ));
     if (p.TIndex) {
         Value *tindex = p.TIndex;
-        bool allunboxed = is_uniontype_allunboxed(p.typ);
         Type *expr_type = justtag ? ctx.types().T_size : ctx.types().T_pjlvalue;
         Value *datatype_or_p = Constant::getNullValue(PointerType::getUnqual(expr_type->getContext()));
         unsigned counter = 0;
-        for_each_uniontype_small(
+        bool allunboxed = for_each_uniontype_small(
             [&](unsigned idx, jl_datatype_t *jt) JL_CANSAFEPOINT {
                 Value *cmp = ctx.builder.CreateICmpEQ(tindex, ConstantInt::get(getInt8Ty(ctx.builder.getContext()), idx));
                 Constant *ptr;
@@ -1655,7 +1654,8 @@ static Value *emit_typeof(jl_codectx_t &ctx, const jl_cgval_t &p, bool maybenull
             return justtag ? datatype : track_pjlvalue(ctx, datatype);
         };
         Value *res;
-        if (!allunboxed) {
+        // a value without a box is unboxed, even if `p.typ` has members that would need one
+        if (p.Vboxed && !allunboxed) {
             Value *isnull = ctx.builder.CreateIsNull(datatype_or_p);
             setName(ctx.emission_context, isnull, "typetag_isnull");
             BasicBlock *boxBB = BasicBlock::Create(ctx.builder.getContext(), "boxed", ctx.f);
