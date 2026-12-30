@@ -2111,7 +2111,14 @@ void jl_unw_init_framehop(void) JL_NOTSAFEPOINT;
 #pragma GCC visibility push(default)
 #  include <libunwind.h>
 #pragma GCC visibility pop
+#  if defined(_OS_LINUX_) && defined(_CPU_ARM_)
+// On ARM, libunwind defines its own `unw_context_t` instead of using `ucontext_t`.
+// jl_unw_init converts between them.
+#    include <ucontext.h>
+typedef ucontext_t bt_context_t;
+#  else
 typedef unw_context_t bt_context_t;
+#  endif
 typedef unw_cursor_t bt_cursor_t;
 #  if (!defined(SYSTEM_LIBUNWIND) || UNW_VERSION_MAJOR > 1 ||   \
        (UNW_VERSION_MAJOR == 1 && UNW_VERSION_MINOR != 0 && UNW_VERSION_MINOR != 1))
