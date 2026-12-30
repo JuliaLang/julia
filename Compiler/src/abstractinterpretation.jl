@@ -3307,12 +3307,45 @@ _external_call_root() = nothing
 const external_call_mi = specialize_method(first(methods(_external_call_root)),
     Tuple{typeof(_external_call_root)}, Core.svec())
 
-# Keep constants, but don't export slot identities or the contents of partial objects.
-function external_call_value(@nospecialize(x))
+# Project onto the receiving lattice in each direction. A shared outer
+# representation alone doesn't guarantee that a nested value is portable.
+function external_call_value(𝕃::AbstractLattice, @nospecialize(x))
     x isa LimitedAccuracy && return Any
-    x = widenslotwrapper(x)
-    return x isa Const || isvarargtype(x) ? x : widenconst(x)
+    (x isa Type || isvarargtype(x)) && return x
+    if x isa PartialStruct && is_valid_lattice(𝕃, x)
+        fields = x.fields
+        for i in eachindex(fields)
+            field = external_call_value(𝕃, fields[i])
+            if field !== fields[i]
+                fields === x.fields && (fields = copy(fields))
+                fields[i] = field
+            end
+        end
+        return fields === x.fields ? x : PartialStruct(𝕃, x.typ, _getundefs(x), fields)
+    elseif x isa Conditional
+        if is_valid_lattice(𝕃, x) && external_call_value(𝕃, x.thentype) === x.thentype &&
+                external_call_value(𝕃, x.elsetype) === x.elsetype
+            return x
+        end
+        return external_call_value(𝕃, widenconditional(x))
+    elseif x isa MustAlias
+        if is_valid_lattice(𝕃, x) && external_call_value(𝕃, x.vartyp) === x.vartyp &&
+                external_call_value(𝕃, x.fldtyp) === x.fldtyp
+            return x
+        end
+        return external_call_value(𝕃, widenmustalias(x))
+    elseif x isa PartialOpaque
+        is_valid_lattice(𝕃, x) && external_call_value(𝕃, x.env) === x.env && return x
+    elseif x isa PartialTask
+        is_valid_lattice(𝕃, x) && external_call_value(𝕃, x.fetch_type) === x.fetch_type && return x
+    elseif x isa Union{Const,PartialTypeVar} && is_valid_lattice(𝕃, x)
+        return x
+    end
+    return widenconst(x)
 end
+
+# Standard inference on both sides needs only the slot translation.
+external_call_value(::Nothing, @nospecialize(x)) = x isa LimitedAccuracy ? Any : x
 
 # The external root is a boundary for scheduling and cycle resolution. Follow
 # the link only to detect repeated delegation sites, independent of specialization
@@ -3323,7 +3356,8 @@ function limit_external_call!(caller::AbsIntState, frame::AbsIntState=caller)
     isempty(frame.callstack) && return false
     root = first(frame.callstack)
     root isa InferenceState || return false
-    parent = root.external_caller
+    root.external_calls === nothing && return false
+    parent = root.external_calls.caller
     parent === nothing && return false
     if (frame_instance(parent).def === frame_instance(caller).def &&
             external_call_pc(parent) == external_call_pc(caller)) ||
@@ -3343,12 +3377,12 @@ end
 # includes slots mentioned only by a Conditional or MustAlias, as in f(x isa T).
 function external_slot!(slots::Vector{Int}, id::Int)
     i = findfirst(==(id), slots)
-    i !== nothing && return i
+    i !== nothing && return i + 1
     push!(slots, id)
-    return length(slots)
+    return length(slots) + 1 # slot 1 is the root's #self#
 end
 
-function external_call_args(arginfo::ArgInfo, vtypes::VarTable, caller::InferenceState)
+function external_call_args(𝕃, arginfo::ArgInfo, vtypes::VarTable, caller::InferenceState)
     slots = Int[]
     fargs = arginfo.fargs
     if fargs !== nothing
@@ -3360,48 +3394,77 @@ function external_call_args(arginfo::ArgInfo, vtypes::VarTable, caller::Inferenc
     end
     types = copy(arginfo.argtypes)
     for i in eachindex(types)
-        x = widen_stale_slotwrapper(types[i], vtypes)
+        x = external_call_value(𝕃, widen_stale_slotwrapper(types[i], vtypes))
         if x isa Union{Conditional,MustAlias}
             x = rebind_slotwrapper(x, external_slot!(slots, x.slot), 0)
         end
         types[i] = x
     end
-    vars = VarState[VarState(widenslotwrapper(vtypes[s].typ), 0, vtypes[s].undef) for s in slots]
-    return ArgInfo(fargs, types), vars, slots
+    return ArgInfo(fargs, types), slots
 end
 
-function restore_external_value(@nospecialize(x), slots::Vector{Int}, vtypes::VarTable)
+function external_call_root(interp::AbstractInterpreter, world::UInt, 𝕃, slots, vtypes)
+    src = retrieve_code_info(external_call_mi, world)
+    src === nothing && return nothing
+    # Declare the projected locals before computing slot definitions and block
+    # entry states. Keep the stub's own argument in slot 1.
+    if slots !== nothing && !isempty(slots)
+        src.slotnames = vcat(src.slotnames, fill(:none, length(slots)))
+        src.slotflags = vcat(src.slotflags, zeros(UInt8, length(slots)))
+    end
+    root = InferenceState(InferenceResult(external_call_mi), src, :no, interp)
+    if slots !== nothing
+        vars = root.bb_states[1].vartable
+        for i in eachindex(slots)
+            v = vtypes[slots[i]]
+            typ = external_call_value(𝕃, widenslotwrapper(v.typ))
+            root.slottypes[i+1] = typ
+            vars[i+1] = VarState(typ, 0, v.undef)
+        end
+    end
+    push!(root.callstack, root)
+    root.cycleid = root.frameid = 1
+    return root
+end
+
+function restore_external_value(𝕃, @nospecialize(x), slots::Vector{Int}, vtypes::VarTable)
+    x = external_call_value(𝕃, x)
     if x isa Union{Conditional,MustAlias}
-        x.ssadef == 0 || return widenslotwrapper(x)
-        id = slots[x.slot]
+        x.ssadef == 0 && x.slot > 1 || return widenslotwrapper(x)
+        id = slots[x.slot-1]
         return rebind_slotwrapper(x, id, vtypes[id].ssadef)
     end
     return x
 end
 
-function restore_external_refinements(refs, slots::Vector{Int}, vtypes::VarTable)
+function restore_external_refinements(𝕃, refs, slots::Vector{Int}, vtypes::VarTable)
     refs === nothing && return nothing
     if refs isa SlotRefinement
-        return SlotRefinement(SlotNumber(slots[slot_id(refs.slot)]),
-                              restore_external_value(refs.typ, slots, vtypes))
+        id = slot_id(refs.slot)
+        id == 1 && return nothing
+        return SlotRefinement(SlotNumber(slots[id-1]),
+                              restore_external_value(𝕃, refs.typ, slots, vtypes))
     end
     out = fill!(Vector{Any}(undef, length(vtypes)), nothing)
     for i in eachindex(slots)
-        out[slots[i]] = restore_external_value(refs[i], slots, vtypes)
+        ref = refs[i+1]
+        ref === nothing && continue
+        out[slots[i]] = restore_external_value(𝕃, ref, slots, vtypes)
     end
     return out
 end
 
 # A fresh root can produce an equivalent proof on every visit to a statement.
-# Compare the entire edge stream, including the boundaries of lookup groups.
+# Index the entire edge stream, including the boundaries of lookup groups.
 function record_external_edges!(caller::AbsIntState, root::InferenceState)
     isempty(root.edges) && return
     edges = materialize_inference_edges(root.edges)
-    for proof in caller.edges
-        proof isa LocalInferenceProof || continue
-        length(proof.edges) == length(edges) || continue
-        all(i -> proof.edges[i] === edges[i], 1:length(edges)) && return
-    end
+    state = caller.external_calls
+    state === nothing && (state = caller.external_calls = ExternalCallState(nothing, nothing))
+    proofs = state.proofs
+    proofs === nothing && (proofs = state.proofs = IdSet{SimpleVector}())
+    # SimpleVector identity compares the individual entries with ===.
+    in!(edges, proofs) && return
     push!(caller.edges, LocalInferenceProof(root.valid_worlds, edges))
     return
 end
@@ -3412,13 +3475,16 @@ end
 
 Infer a call synchronously in an independent interpreter at the caller's world.
 The delegate must describe the semantics of the call, including its effects.
-Pass the current variable table to preserve slot refinements between interpreters
-using the standard inference lattice. Without a common lattice, only constants
-and widened types cross the boundary.
+Pass the current variable table to preserve slot refinements. Standard lattice
+elements are preserved when supported by the receiving interpreter. Custom
+elements are widened before crossing the boundary.
 
 By default only the dependencies of the delegate's call info are retained.
-Set `keep_callinfo=true` when the caller's optimizer can consume that information
-and the delegate's cached source, and may inline or invoke the delegated target.
+Set `keep_callinfo=true` only when delegating the statement's own call and the
+caller's optimizer can use the delegate's call info and cached source to inline
+or invoke that target. Leave it disabled for queries about a different call,
+such as a helper used to model the statement.
+
 Repeated delegation from an active call site gives an unknown result.
 """
 function abstract_call_external(interp::AbstractInterpreter, arginfo::ArgInfo, si::StmtInfo,
@@ -3430,29 +3496,28 @@ function abstract_call_external(interp::AbstractInterpreter, arginfo::ArgInfo, s
         throw(ArgumentError("delegated inference requires the caller's world age"))
     unknown = Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
     limit_external_call!(caller) && return unknown
-    root = InferenceState(InferenceResult(external_call_mi), :no, interp)
-    root === nothing && return unknown
-    push!(root.callstack, root)
-    root.cycleid = root.frameid = 1
-    root.ssaflags[1] = get_curr_ssaflag(caller)
-
-    compatible = typeinf_lattice(outer) === fallback_lattice &&
-                 typeinf_lattice(interp) === fallback_lattice
-    if compatible && vtypes !== nothing && caller isa InferenceState
-        args, vars, slots = external_call_args(arginfo, vtypes, caller)
-        root.slottypes = Any[v.typ for v in vars]
+    outer_lattice, inner_lattice = typeinf_lattice(outer), typeinf_lattice(interp)
+    if outer_lattice === fallback_lattice && inner_lattice === fallback_lattice
+        outer_lattice = inner_lattice = nothing
+    end
+    if vtypes !== nothing && caller isa InferenceState
+        args, slots = external_call_args(inner_lattice, arginfo, vtypes, caller)
     else
-        vars = slots = nothing
-        args = ArgInfo(nothing, Any[compatible ? widenslotwrapper(x) : external_call_value(x)
+        slots = nothing
+        args = ArgInfo(nothing, Any[external_call_value(inner_lattice, widenslotwrapper(x))
                                      for x in arginfo.argtypes])
     end
-    root.external_caller = caller
+    root = external_call_root(interp, world, inner_lattice, slots, vtypes)
+    root === nothing && return unknown
+    vars = slots === nothing ? nothing : root.bb_states[1].vartable
+    root.ssaflags[1] = get_curr_ssaflag(caller)
+    root.external_calls = ExternalCallState(caller, nothing)
     call = try
         result = abstract_call(interp, args, si, vars, root, max_methods)
         drain_call_tasks!(interp, root)
         result[]
     finally
-        root.external_caller = nothing
+        root.external_calls = nothing
         caller.time_caches += root.time_caches
         caller.time_paused += root.time_paused
     end
@@ -3462,13 +3527,13 @@ function abstract_call_external(interp::AbstractInterpreter, arginfo::ArgInfo, s
     keep_callinfo || add_edges!(root.edges, call.info)
     record_external_edges!(caller, root)
     info = keep_callinfo ? call.info : NoCallInfo()
+    exct = external_call_value(outer_lattice, call.exct)
     if slots !== nothing
-        rt = restore_external_value(call.rt, slots, vtypes)
-        refs = restore_external_refinements(call.refinements, slots, vtypes)
-        return Future(CallMeta(rt, call.exct, call.effects, info, refs))
+        rt = restore_external_value(outer_lattice, call.rt, slots, vtypes)
+        refs = restore_external_refinements(outer_lattice, call.refinements, slots, vtypes)
+        return Future(CallMeta(rt, exct, call.effects, info, refs))
     end
-    rt = compatible ? widenslotwrapper(call.rt) : external_call_value(call.rt)
-    exct = compatible ? call.exct : external_call_value(call.exct)
+    rt = external_call_value(outer_lattice, widenslotwrapper(call.rt))
     return Future(CallMeta(rt, exct, call.effects, info))
 end
 

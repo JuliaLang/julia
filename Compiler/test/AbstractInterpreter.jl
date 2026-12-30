@@ -998,7 +998,7 @@ end
     @test Base.infer_return_type(external_warm, (Int,); interp) === Int
     @test Base.infer_return_type(external_const, (); interp) === Int
     @test Base.infer_return_type(external_ping, (Int,); interp) === Any
-    delegate = ExternalDelegate()
+    delegate = ExternalDelegate(; world=interp.world)
     pong = Base.method_instance(external_pong, (Int,))
     @test get(Compiler.code_cache(delegate), pong, nothing) === nothing
     # A second visit with a different specialization hits the delegation limit.
@@ -1034,6 +1034,10 @@ end
         Compiler.abstract_call_external(native, args, si, sv)
     end
     @test length(sv.edges) == 1
+    other = Compiler.ArgInfo(nothing, Any[Compiler.Const(external_choice), Bool])
+    Compiler.abstract_call_external(native, other, si, sv)
+    Compiler.abstract_call_external(native, args, si, sv)
+    @test length(sv.edges) == 2
 
     # A slot can be referenced by a wrapper even when it is not itself an argument.
     vt = Compiler.VarState[Compiler.VarState(Any, 0, false), Compiler.VarState(Union{Nothing,Int}, 7, false)]
@@ -1041,6 +1045,8 @@ end
     conditional_args = Compiler.ArgInfo(Any[nothing, nothing], Any[Compiler.Const(Core.Intrinsics.not_int), cond])
     negated = Compiler.abstract_call_external(native, conditional_args, si, vt, sv)[]
     @test negated.rt === Compiler.Conditional(2, 7, Int, Nothing)
+    tainted = Compiler.InferenceState(Compiler.InferenceResult(mi), :no, TaintInterpreter(; world=interp.world))
+    @test Compiler.abstract_call_external(native, conditional_args, si, vt, tainted)[].rt === negated.rt
     vt[2] = Compiler.VarState(Int, 8, false)
     @test Compiler.abstract_call_external(native, conditional_args, si, vt, sv)[].rt === Bool
 
@@ -1055,6 +1061,22 @@ end
     vt[2] = Compiler.VarState(Any, 10, false)
     asserted = Compiler.abstract_call_external(native, assert_args, si, vt, sv)[]
     @test asserted.refinements === Compiler.SlotRefinement(Core.SlotNumber(2), Int)
+
+    # The source, block entry and definition lookup agree even without an explicit VarTable.
+    root = Compiler.external_call_root(native, interp.world, nothing, [2, 1], vt)
+    @test length(root.src.slotnames) == length(root.src.slotflags) == length(root.slottypes) == 3
+    @test Compiler.slot_ssadef_before(root, SlotNumber(3), 1) == 0
+    @test Compiler.slot_has_def(SlotNumber(3), 0, nothing, root)
+
+    # Project nested custom elements without dropping the whole partial struct.
+    partial = Compiler.PartialStruct(Compiler.typeinf_lattice(tainted.interp),
+        Tuple{Int,Int}, Any[Compiler.Const(42), Taint(Int, 2)])
+    firstfield = Compiler.ArgInfo(nothing, Any[Compiler.Const(getfield), partial, Compiler.Const(1)])
+    @test Compiler.abstract_call_external(native, firstfield, si, tainted)[].rt === Compiler.Const(42)
+    @test Compiler.external_call_value(Compiler.fallback_lattice, partial).fields[2] === Int
+    @test partial.fields[2] isa Taint
+    plain = Compiler.InferenceState(Compiler.InferenceResult(mi), :no, NonconditionalInterpreter(; world=interp.world))
+    @test Compiler.abstract_call_external(native, field_args, si, vt, plain)[].rt === Union{Nothing,Int}
 
     @eval external_leaf(x::Int) = :changed
     @test_throws ArgumentError Compiler.abstract_call_external(

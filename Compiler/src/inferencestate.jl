@@ -284,6 +284,12 @@ intersect(world::WorldWithRange, valid_worlds::WorldRange) =
 # the shared `AbsIntState{I}` is a `Union` type alias (defined further below).
 typegroup
 
+# Allocated only for external queries and frames recording their dependencies.
+mutable struct ExternalCallState
+    caller::Union{Nothing,InferenceState,IRInterpretationState}
+    proofs::Union{Nothing,IdSet{SimpleVector}}
+end
+
 mutable struct InferenceState{I<:AbstractInterpreter}
     #= information about this method instance =#
     linfo::MethodInstance
@@ -332,8 +338,7 @@ mutable struct InferenceState{I<:AbstractInterpreter}
     # limited results of callees, reusable for later calls made by this frame
     limited_results::Union{Nothing,IdDict{MethodInstance,LimitedInferenceResult}}
 
-    # Only set on the root of an independent abstract_call_external query.
-    external_caller::Union{Nothing,InferenceState,IRInterpretationState}
+    external_calls::Union{Nothing,ExternalCallState}
 
     # IPO tracking of in-process work, shared with all frames given AbstractInterpreter
     callstack::Vector{Union{InferenceState{I},IRInterpretationState{I}}}
@@ -485,6 +490,7 @@ mutable struct IRInterpretationState{I<:AbstractInterpreter}
     const lazyreachability::LazyCFGReachability
     const tasks::Vector{WorkThunk}
     const edges::Vector{Any}
+    external_calls::Union{Nothing,ExternalCallState}
     callstack::Vector{Union{InferenceState{I},IRInterpretationState{I}}}
     frameid::Int
     parentid::Int
@@ -519,7 +525,7 @@ mutable struct IRInterpretationState{I<:AbstractInterpreter}
         callstack = Vector{Union{InferenceState{I},IRInterpretationState{I}}}(undef, 0)
         return new{I}(spec_info, ir, mi, valid_worlds,
                 curridx, 0.0, 0, argtypes_refined, ir.sptypes, tpdum,
-                ssa_refined, lazyreachability, tasks, edges, callstack, 0, 0, interp)
+                ssa_refined, lazyreachability, tasks, edges, nothing, callstack, 0, 0, interp)
     end
 end
 
