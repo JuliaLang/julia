@@ -455,7 +455,7 @@ Returns a method table this `interp` uses for method lookup.
 External `AbstractInterpreter` can optionally return `OverlayMethodTable` here
 to incorporate customized dispatches for the overridden methods.
 """
-method_table(interp::AbstractInterpreter) = InternalMethodTable(get_inference_world(interp))
+method_table(interp::AbstractInterpreter) = InternalMethodTable(get_inference_world(interp)::UInt)
 method_table(interp::NativeInterpreter) = interp.method_table
 
 """
