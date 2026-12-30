@@ -168,7 +168,7 @@ end
 function print_inline_table(f::Function, io::IO, value::AbstractDict, sorted::Bool, by::Function)
     vkeys = collect(keys(value))::AbstractArray
     if sorted
-        sort!(vkeys; by)
+        @invokelatest sort!(vkeys; by)
     end
     Base.print(io, "{")
     for (i, k) in enumerate(vkeys)
@@ -244,7 +244,7 @@ function print_hoisted_inline_comments(io::IO, comments::Comments, a::AbstractDi
         end
     end
     vkeys = collect(keys(a))
-    sorted && sort!(vkeys; by)
+    sorted && @invokelatest sort!(vkeys; by)
     for k in vkeys
         kpath = [path; String(k)]
         block = get(comments.items, kpath, nothing)
@@ -279,8 +279,8 @@ is_array_of_tables(@nospecialize(value)) =
                           all(v -> isa(v, AbstractDict), value))
 is_tabular(@nospecialize(value), inline_tables::IdSet) =
     is_table(value) ? !(value in inline_tables) :
-    @invokelatest(is_array_of_tables(value)) &&
-        (isempty(inline_tables) || !any(in(inline_tables), value))
+    @invokelatest(is_array_of_tables(value))::Bool &&
+        (isempty(inline_tables) || !@invokelatest(any(in(inline_tables), value))::Bool)
 
 function print_table(f::Function, io::IO, a::AbstractDict,
     ks::Vector{String} = String[];
