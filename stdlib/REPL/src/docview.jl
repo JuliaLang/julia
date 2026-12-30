@@ -20,10 +20,8 @@ using Unicode: normalize
 # This is split into helpmode and _helpmode to more easily unit test _helpmode
 function helpmode(io::IO, line::AbstractString, mod::Module=Main)
     internal_accesses = Set{Pair{Module,Symbol}}()
-    quote
-        docs = $Markdown.insert_hlines($(REPL._helpmode(io, line, mod, internal_accesses)))
-        $REPL.insert_internal_warning(docs, $internal_accesses)
-    end
+    docs = :($Markdown.insert_hlines($(REPL._helpmode(io, line, mod, internal_accesses))))
+    return :($REPL.insert_internal_warning($docs, $internal_accesses))
 end
 helpmode(line::AbstractString, mod::Module=Main) = helpmode(stdout, line, mod)
 

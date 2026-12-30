@@ -317,3 +317,10 @@ end
         end
     end
 end
+
+@testset "help mode does not assign variables in the active module" begin
+    m = Module()
+    Core.eval(m, :(docs = "my data"))
+    Core.eval(m, REPL.helpmode(IOBuffer(), "sin", m))
+    @test invokelatest(getglobal, m, :docs) == "my data"
+end
