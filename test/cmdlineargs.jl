@@ -206,6 +206,9 @@ end
 
                             ("--pkgimages=yes", true),
                             ("--pkgimages=no",  false),
+
+                            ("--cache-definitions=yes", false),
+                            ("--cache-definitions=no",  true),
                         )
         @testset "$arg" begin
             str = arg isa Cmd ? join(arg.exec, ' ') : arg

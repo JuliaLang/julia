@@ -44,7 +44,8 @@ end
     if !(st isa SyntaxTree)
         st = expr_to_est(st)
     end
-    return _eval(mod, lower_init(st), true, false)
+    recorder = _has_statement_recorder ? Base.take_statement_recorder!(st) : nothing
+    return _eval(mod, lower_init(st, recorder), true, false)
 end
 
 # TODO: JL tests expect @eval to run with JL as the active lowerer.  Once it is

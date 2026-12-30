@@ -89,12 +89,18 @@ end
 # We might consider changing at least the second of these choices, depending on
 # how we end up putting this into Base.
 
+# Before 1.15, Base does not record the statements it evaluates
+const _has_statement_recorder = isdefined(Base, :StatementRecorder)
+const StatementRecorder = _has_statement_recorder ? Base.StatementRecorder : Nothing
+
 struct LoweringIterator
     todo::Vector{Tuple{SyntaxTree, Bool, Int}}
+    # Notified of each statement in the body of a module
+    recorder::Union{Nothing, StatementRecorder}
 end
 
-function lower_init(ex::SyntaxTree)
-    LoweringIterator([(ex, false, 0)])
+function lower_init(ex::SyntaxTree, recorder=nothing)
+    LoweringIterator([(ex, false, 0)], recorder)
 end
 
 function lower_step(iter::LoweringIterator, mod::Module, world::UInt,
@@ -108,7 +114,10 @@ function lower_step(iter::LoweringIterator, mod::Module, world::UInt,
         if child_idx <= numchildren(top_ex)
             push!(iter.todo, (top_ex, is_module_body, child_idx + 1))
             ex = top_ex[child_idx]
+            is_module_body && iter.recorder !== nothing &&
+                Base.record_statement!(iter.recorder, mod, ex)
         elseif is_module_body
+            iter.recorder === nothing || Base.record_module_end!(iter.recorder)
             return Core.svec(:end_module)
         else
             return lower_step(iter, mod, world, softscope)
@@ -141,6 +150,7 @@ function lower_step(iter::LoweringIterator, mod::Module, world::UInt,
         coverage_visit_line(mod, ex)
         loc = first_linenode(ex)
         push!(iter.todo, (body, true, 1))
+        iter.recorder === nothing || Base.record_module_begin!(iter.recorder, ex)
         return Core.svec(:begin_module, newmod_name, notbare, loc)
     elseif k === :thunk && numchildren(ex) == 1
         return Core.svec(:thunk, Expr(:thunk, ex[1].value))

@@ -316,6 +316,66 @@ function mapchildren(f::Function, ex::Syntax)
 end
 
 #-------------------------------------------------------------------------------
+# Hashing
+
+_hash_utf8(s::String, h::UInt64) =
+    GC.@preserve s hash_bytes(pointer(s), sizeof(s), h, HASH_SECRET)
+_hash_utf8(s::Symbol, h::UInt64) =
+    GC.@preserve s hash_bytes(unsafe_convert(Ptr{UInt8}, s), sizeof(s), h, HASH_SECRET)
+
+# One-to-one in `h` for a given `x`, so no input can discard the state accumulated so far
+_mix_syntax_hash(x::UInt64, h::UInt64) = hash_64_64(3 *% h -% x)
+
+"""
+    syntax_hash(st::Syntax)::Union{UInt64, Nothing}
+
+A reproducible hash of the content of `st`: heads, tree structure, names, and
+literal values. Source positions, whitespace, comments, `context`, `meta` and
+`syntax_flags` do not contribute.
+
+Unlike [`hash`](@ref), the result may be stored in a file and compared in
+another process, as long as both run the same build of Julia.  Returns `nothing`
+if `st` lacks a reproducible hash: a `:value` that is not a literal the parser
+can produce, or a name in a module other than `Core` or `Base`.
+"""
+syntax_hash(st::Syntax) = _syntax_hash(st, 0x9ae16a3b2f90404f)
+
+function _syntax_hash(st::Syntax, h::UInt64)
+    h = _hash_utf8(st.head, h)
+    mod = st.mod
+    if mod !== nothing
+        mod === Core || mod === Base || return nothing
+        h = _hash_utf8(nameof(mod), h)
+    end
+    v = st.value
+    if v !== nothing
+        # The type name distinguishes values with the same bits
+        h = _hash_utf8(nameof(typeof(v)), h)
+        if v isa String
+            h = _hash_utf8(v, h)
+        elseif v isa Union{Bool, BitInteger64}
+            h = _mix_syntax_hash(v % UInt64, h)
+        elseif v isa Float64
+            h = _mix_syntax_hash(bitcast(UInt64, v), h)
+        elseif v isa Union{Float32, Char}
+            h = _mix_syntax_hash(UInt64(bitcast(UInt32, v)), h)
+        else
+            return nothing
+        end
+    end
+    # The number of children makes the encoding of the tree unambiguous
+    cs = st.children
+    n = cs === nothing ? typemax(UInt64) : UInt64(length(cs))
+    h = _mix_syntax_hash(n, h)
+    cs === nothing && return h
+    for c in cs
+        h = _syntax_hash(c, h)
+        h === nothing && return nothing
+    end
+    return h
+end
+
+#-------------------------------------------------------------------------------
 # Context and layers
 
 is_base_layer(sc::SyntaxContext) = (sc.layer::ScopeLayer).escaped === nothing

@@ -3722,10 +3722,12 @@ actually evaluates `mapexpr(expr)`.  If it is omitted, `mapexpr` defaults to [`i
 function include_string(mapexpr::Function, mod::Module, code::AbstractString,
                         filename::AbstractString="string")
     loc = LineNumberNode(1, filename)
+    recorder = take_statement_recorder!(filename)
     try
         s = Meta.parseall(code; filename, mod, type=Syntax)
         isnothing(s) && return
         s::Syntax
+        enclosing_record = current_task().definition_record
         result = nothing
         for c in children(s)
             loc = first_linenode(c)
@@ -3738,7 +3740,14 @@ function include_string(mapexpr::Function, mod::Module, code::AbstractString,
                 tel === :full && println(stderr, "eval: ", Expr(:toplevel, loc, c_ex))
                 tel === :loc && println(stderr, "eval: ", loc)
             end
-            result = Core.eval(mod, c)
+            if recorder === nothing
+                result = Core.eval(mod, c)
+            else
+                record_statement!(recorder, mod, c)
+                pass_statement_recorder!(c, recorder)
+                result = Core.eval(mod, c)
+                current_task().definition_record = enclosing_record
+            end
         end
         return result
     catch exc
@@ -3798,9 +3807,13 @@ function _include(mapexpr::Function, mod::Module, _path::AbstractString)
     code = read(path, String)
     tls = task_local_storage()
     tls[:SOURCE_PATH] = path
+    enclosing_record = current_task().definition_record
     try
+        recorder = record_include(mod, path)
+        recorder === nothing || pass_statement_recorder!(path, recorder)
         return include_string(mapexpr, mod, code, path)
     finally
+        current_task().definition_record = enclosing_record
         if prev === nothing
             delete!(tls, :SOURCE_PATH)
         else
