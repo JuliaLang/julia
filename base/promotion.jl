@@ -423,11 +423,15 @@ not_sametype(x::T, y::T) where {T} = sametype_error(x)
 
 not_sametype(x, y) = nothing
 
+# we unroll the join for easier inference
+_join_comma_and() = ""
+_join_comma_and(x) = x
+_join_comma_and(x, y) = LazyString(x, " and ", y)
+_join_comma_and(x, y, zs...) = LazyString(x, ", ", _join_comma_and(y, zs...))
+
 function sametype_error(input)
     @noinline
-    error("promotion of types ",
-          join(map(x->string(typeof(x)), input), ", ", " and "),
-          " failed to change any arguments")
+    error(LazyString("promotion of types ", _join_comma_and(map(typeof, input)...), " failed to change any arguments"))
 end
 
 +(x::Number, y::Number) = +(promote(x,y)...)

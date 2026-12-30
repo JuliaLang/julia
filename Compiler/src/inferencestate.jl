@@ -322,7 +322,7 @@ mutable struct InferenceState
     function InferenceState(result::InferenceResult, src::CodeInfo, cache_mode::UInt8,
                             interp::AbstractInterpreter)
         mi = result.linfo
-        world = get_inference_world(interp)
+        world = get_inference_world(interp)::UInt
         if world == typemax(UInt)
             error("Entering inference from a generated function with an invalid world")
         end
@@ -1199,14 +1199,14 @@ Each task will be run repeatedly when returning `false`, until it returns `true`
 function doworkloop(interp::AbstractInterpreter, sv::AbsIntState)
     tasks = sv.tasks
     prev = length(tasks)
-    prevcallstack = length(sv.callstack)
+    prevcallstack = length(sv.callstack::Vector{AbsIntState})
     prev == 0 && return false
     task = pop!(tasks)
     completed = task(interp, sv)
     tasks = sv.tasks # allow dropping gc root over the previous call
     completed isa Bool || throw(TypeError(:return, "", Bool, task)) # print the task on failure as part of the error message, instead of just "@ workloop:line"
     if !completed
-        @assert (length(tasks) >= prev || length(sv.callstack) > prevcallstack) "Task did not complete, but also did not create any child tasks"
+        @assert (length(tasks) >= prev || length(sv.callstack::Vector{AbsIntState}) > prevcallstack) "Task did not complete, but also did not create any child tasks"
         push!(tasks, task)
     end
     # efficient post-order visitor: items pushed are executed in reverse post order such
