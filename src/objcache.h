@@ -115,7 +115,7 @@ protected:
     bool writeEntry(MDBTxn &Txn, const Hash &H, llvm::StringRef Data, int64_t Time) JL_NOTSAFEPOINT;
     bool writeValue(MDBTxn &Txn, const Hash &H, llvm::StringRef Val, int64_t Time) JL_NOTSAFEPOINT;
     size_t maxPieceSize() const JL_NOTSAFEPOINT;
-    bool canGrowBy(size_t Size) JL_NOTSAFEPOINT;
+    bool canGrowBy(MDBTxn &Txn, size_t Size) JL_NOTSAFEPOINT;
     // Queues an object write or, for a null object, an access time update. Returns
     // false if a fatal error disabled the cache.
     bool enqueue(const Hash &H, std::unique_ptr<llvm::MemoryBuffer> Obj) JL_NOTSAFEPOINT;

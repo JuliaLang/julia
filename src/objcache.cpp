@@ -171,10 +171,12 @@ public:
     }
     MDBTxn(const MDBTxn &) = delete;
     MDBTxn &operator=(const MDBTxn &) = delete;
-    MDBTxn(MDBTxn &&RHS) JL_NOTSAFEPOINT : Txn(std::exchange(RHS.Txn, nullptr)) {}
+    MDBTxn(MDBTxn &&RHS) JL_NOTSAFEPOINT
+        : Txn(std::exchange(RHS.Txn, nullptr)), NewPages(RHS.NewPages) {}
     MDBTxn &operator=(MDBTxn &&RHS) JL_NOTSAFEPOINT
     {
         std::swap(Txn, RHS.Txn);
+        std::swap(NewPages, RHS.NewPages);
         return *this;
     }
     void abort() JL_NOTSAFEPOINT
@@ -189,6 +191,7 @@ public:
         return Ret;
     }
     MDB_txn *Txn{};
+    size_t NewPages{}; // most pages that the writes so far can have added to the file
 };
 
 template<typename T>
@@ -503,9 +506,11 @@ namespace {
 struct PiecesHead {
     ObjCache::Hash Tag; // specific to this key, so no other value starts with it
     uint8_t Size[sizeof(uint64_t)];
-    PiecesHead(const ObjCache::Hash &H, uint64_t Len) JL_NOTSAFEPOINT : Tag(hashPiece(H, UINT64_MAX))
+    uint8_t Sum[sizeof(uint64_t)]; // of the whole value, in case the pieces come from different writes
+    PiecesHead(const ObjCache::Hash &H, llvm::StringRef Val) JL_NOTSAFEPOINT : Tag(hashPiece(H, UINT64_MAX))
     {
-        endian::write(Size, Len, endianness::big);
+        endian::write(Size, uint64_t(Val.size()), endianness::big);
+        endian::write(Sum, uint64_t(llvm::xxh3_64bits(Val)), endianness::big);
     }
 };
 } // anonymous namespace
@@ -514,10 +519,11 @@ int ObjCache::readValue(MDBTxn &Txn, const Hash &H, StoredValue &Val) JL_NOTSAFE
 {
     if (int Err = lookup(Txn, H, Val.Data))
         return Err;
-    PiecesHead Head(H, 0);
+    PiecesHead Head(H, {});
     if (Val.Data.size() != sizeof Head || memcmp(Val.Data.data(), &Head.Tag, sizeof Head.Tag))
         return 0;
-    uint64_t Size = endian::read<uint64_t>(Val.Data.data() + sizeof Head.Tag, endianness::big);
+    memcpy(&Head, Val.Data.data(), sizeof Head);
+    uint64_t Size = endian::read<uint64_t>(Head.Size, endianness::big);
     while (Val.Joined.size() < Size) {
         Val.Pieces.push_back(hashPiece(H, Val.Pieces.size()));
         llvm::StringRef Piece;
@@ -530,6 +536,8 @@ int ObjCache::readValue(MDBTxn &Txn, const Hash &H, StoredValue &Val) JL_NOTSAFE
     if (Val.Joined.size() != Size)
         return MDB_NOTFOUND;
     Val.Data = {Val.Joined.data(), Val.Joined.size()};
+    if (llvm::xxh3_64bits(Val.Data) != endian::read<uint64_t>(Head.Sum, endianness::big))
+        return MDB_NOTFOUND;
     return 0;
 }
 
@@ -1102,6 +1110,7 @@ bool ObjCache::writeEntry(MDBTxn &Txn, const Hash &H, llvm::StringRef Data, int6
     }
     memcpy(Val.mv_data, Data.data(), Data.size());
     memcpy((char *)Val.mv_data + Data.size(), &Sum, sizeof Sum);
+    Txn.NewPages += objectPageEstimate(Val.mv_size, PageSize);
     return updateATime(Txn, H, Time, true);
 }
 
@@ -1111,19 +1120,21 @@ size_t ObjCache::maxPieceSize() const
     return PageSize - 64;
 }
 
-bool ObjCache::canGrowBy(size_t Size)
+bool ObjCache::canGrowBy(MDBTxn &Txn, size_t Size)
 {
     MDB_envinfo Info;
     if (checkMDB(mdb_env_info(Env, &Info)))
         return false;
-    return (Info.me_last_pgno + 1 + objectPageEstimate(Size, PageSize)) * PageSize <= Info.me_mapsize;
+    // the last page is from before this transaction
+    return (Info.me_last_pgno + 1 + Txn.NewPages + objectPageEstimate(Size, PageSize)) * PageSize <=
+        Info.me_mapsize;
 }
 
 bool ObjCache::writeValue(MDBTxn &Txn, const Hash &H, llvm::StringRef Val, int64_t Time)
 {
-    if (Val.size() <= maxPieceSize() || canGrowBy(Val.size()))
+    if (Val.size() <= maxPieceSize() || canGrowBy(Txn, Val.size()))
         return writeEntry(Txn, H, Val, Time);
-    PiecesHead Head(H, Val.size());
+    PiecesHead Head(H, Val);
     if (!writeEntry(Txn, H, {(const char *)&Head, sizeof Head}, Time))
         return false;
     for (uint64_t I = 0; !Val.empty(); I++) {
