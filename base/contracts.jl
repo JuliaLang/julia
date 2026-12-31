@@ -328,6 +328,9 @@ function _strip_lnns(ex)
         return length(stmts) == 1 ? stmts[1] : Expr(:block, stmts...)
     elseif ex.head === :(->) && length(ex.args) == 2
         return Expr(:(->), _strip_lnns(ex.args[1]), _strip_lnns(ex.args[2]))
+    elseif ex.head === :macrocall && length(ex.args) >= 2
+        return Expr(:macrocall, _strip_lnns(ex.args[1]), nothing,
+                    Any[_strip_lnns(a) for a in ex.args[3:end] if !(a isa LineNumberNode)]...)
     end
     return Expr(ex.head, Any[_strip_lnns(a) for a in ex.args if !(a isa LineNumberNode)]...)
 end

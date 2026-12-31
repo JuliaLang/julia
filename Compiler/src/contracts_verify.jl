@@ -328,6 +328,13 @@ Stage 1 native abstract state combining:
 5. Edge-sensitive boolean & integer merge `PhiNode` tracking,
 6. Fact-loss provenance log for actionable diagnostics.
 """
+# Runtime-enforced upper bounds:
+# - `GenericMemory` / `Vector` length (`src/genericmemory.c`: `nel < MAXINTVAL - 1`): `typemax - 2`.
+# - Individual dimensions of N>=2 arrays (`Core.checked_dims` rejects `>= typemax(Int)` when
+#   another dimension is 0, allowing `typemax - 1`).
+const _MAX_ARRAY_LEN = typemax(Int64) - Int64(2)
+const _MAX_DIM       = typemax(Int64) - Int64(1)
+
 mutable struct FactState
     aliases::Dict{AbstractTerm, AbstractTerm}
     intervals::Dict{AbstractTerm, Tuple{Int64, Int64}}
@@ -353,6 +360,20 @@ mutable struct FactState
     arg_names::Dict{Int, Symbol}
     # Provenance notes for established facts
     established_notes::Dict{AbstractTerm, String}
+    # 2-variable sum upper bounds: `(a, b) => (u, c)` means `a + b <= u + c` in Z
+    sum_upper::Dict{Tuple{AbstractTerm, AbstractTerm}, Tuple{AbstractTerm, Int64}}
+    # 2-variable sum lower bounds: `(a, b, e1, e2)` means `a + b >= e1 + e2` in Z
+    sum_lower::Vector{Tuple{AbstractTerm, AbstractTerm, AbstractTerm, AbstractTerm}}
+    # Exact no-overflow sum decomposition: `t => (x, y, off)` means `t == x + y + off` in Z
+    add_decomp::Dict{AbstractTerm, Tuple{AbstractTerm, AbstractTerm, Int64}}
+    # Unsigned difference `d = sub_int(hi, lo)` with `lo <= hi`: `UInt64(d) == hi - lo >= 0`
+    unsigned_diff::Dict{AbstractTerm, Tuple{AbstractTerm, AbstractTerm}}
+    # Non-negative sum `s = add_int(a, b)` with `a >= 0, b >= 0`: `UInt64(s) == a + b`
+    nonneg_sum::Dict{AbstractTerm, Tuple{AbstractTerm, AbstractTerm}}
+    # Halved unsigned difference `h = (hi - lo) >>> 1` with `lo <= hi`: `0 <= h && 2*h <= hi - lo`
+    half_diff::Dict{AbstractTerm, Tuple{AbstractTerm, AbstractTerm}}
+    # Midpoint upper bound `m => (u1, u2)` means `2 * m <= u1 + u2` in Z
+    midpoint_upper::Dict{AbstractTerm, Tuple{AbstractTerm, AbstractTerm}}
 end
 
 function FactState(arg_names::Dict{Int, Symbol}=Dict{Int, Symbol}())
@@ -373,6 +394,13 @@ function FactState(arg_names::Dict{Int, Symbol}=Dict{Int, Symbol}())
         Dict{Int, Vector{Tuple{AbstractTerm, FactState}}}(),
         arg_names,
         Dict{AbstractTerm, String}(),
+        Dict{Tuple{AbstractTerm, AbstractTerm}, Tuple{AbstractTerm, Int64}}(),
+        Tuple{AbstractTerm, AbstractTerm, AbstractTerm, AbstractTerm}[],
+        Dict{AbstractTerm, Tuple{AbstractTerm, AbstractTerm, Int64}}(),
+        Dict{AbstractTerm, Tuple{AbstractTerm, AbstractTerm}}(),
+        Dict{AbstractTerm, Tuple{AbstractTerm, AbstractTerm}}(),
+        Dict{AbstractTerm, Tuple{AbstractTerm, AbstractTerm}}(),
+        Dict{AbstractTerm, Tuple{AbstractTerm, AbstractTerm}}(),
     )
 end
 
@@ -394,6 +422,13 @@ function _copy_state(st::FactState)
         copy(st.int_phi_branches),
         st.arg_names,
         copy(st.established_notes),
+        copy(st.sum_upper),
+        copy(st.sum_lower),
+        copy(st.add_decomp),
+        copy(st.unsigned_diff),
+        copy(st.nonneg_sum),
+        copy(st.half_diff),
+        copy(st.midpoint_upper),
     )
 end
 
@@ -447,7 +482,9 @@ function _get_interval(st::FactState, t::AbstractTerm)
     t = _canon(st, t)
     t isa ConstTerm && return (t.val, t.val)
     haskey(st.intervals, t) && return st.intervals[t]
-    (t isa LenTerm || t isa DimTerm) && return (Int64(0), typemax(Int64))
+    inner = t isa EntryTerm ? t.inner : t
+    inner isa LenTerm && return (Int64(0), _MAX_ARRAY_LEN)
+    inner isa DimTerm && return (Int64(0), _MAX_DIM)
     return (typemin(Int64), typemax(Int64))
 end
 
@@ -455,7 +492,20 @@ function _tighten_interval!(st::FactState, t::AbstractTerm, lo::Int64, hi::Int64
     t = _canon(st, t)
     t isa ConstTerm && return st
     cur_lo, cur_hi = _get_interval(st, t)
-    st.intervals[t] = (max(cur_lo, lo), min(cur_hi, hi))
+    new_lo, new_hi = max(cur_lo, lo), min(cur_hi, hi)
+    st.intervals[t] = (new_lo, new_hi)
+    # If `t` became non-negative (or tightened lower bound >= 0), tighten any `sum_upper` partner
+    if new_lo >= 0 && new_lo > cur_lo && !isempty(st.sum_upper)
+        for ((a, b), (u, c)) in collect(st.sum_upper)
+            if a == t
+                nc, ovf = Base.Checked.sub_with_overflow(c, new_lo)
+                !ovf && _add_diff!(st, b, u, nc)
+            elseif b == t
+                nc, ovf = Base.Checked.sub_with_overflow(c, new_lo)
+                !ovf && _add_diff!(st, a, u, nc)
+            end
+        end
+    end
     return st
 end
 
@@ -487,11 +537,11 @@ function _add_diff!(st::FactState, a::AbstractTerm, b::AbstractTerm, c::Int64)
 
     a_lo, a_hi = _get_interval(st, a)
     b_lo, b_hi = _get_interval(st, b)
-    if b_hi < typemax(Int64) ÷ 2
+    if b_hi < typemax(Int64) || c < 0
         nhi = _safe_add_diff(b_hi, c)
         nhi !== nothing && _tighten_interval!(st, a, typemin(Int64), nhi)
     end
-    if a_lo > typemin(Int64) ÷ 2
+    if a_lo > typemin(Int64) || c < 0
         nlo, ovf = Base.Checked.sub_with_overflow(a_lo, c)
         !ovf && _tighten_interval!(st, b, nlo, typemax(Int64))
     end
@@ -526,31 +576,149 @@ function _add_eq!(st::FactState, a::AbstractTerm, b::AbstractTerm)
     return st
 end
 
-function _proves_diff(st::FactState, a::AbstractTerm, b::AbstractTerm, c::Int64)
+# Tightest proved `c::Int64` such that `a - b <= c` in Z (or `nothing` if unproved).
+function _best_diff(st::FactState, a::AbstractTerm, b::AbstractTerm)
     a = _canon(st, a)
     b = _canon(st, b)
-    a == b && return 0 <= c
+    a == b && return Int64(0)
+    best = typemax(Int64)
+    found = false
 
     a_lo, a_hi = _get_interval(st, a)
     b_lo, b_hi = _get_interval(st, b)
-    if a_hi < typemax(Int64) ÷ 2 && b_lo > typemin(Int64) ÷ 2
-        d, ovf = Base.Checked.sub_with_overflow(a_hi, b_lo)
-        !ovf && d <= c && return true
+    d_int, ovf = Base.Checked.sub_with_overflow(a_hi, b_lo)
+    if !ovf
+        best = d_int
+        found = true
     end
 
     d_ab = get(st.diffs, (a, b), typemax(Int64))
-    d_ab <= c && return true
+    if d_ab < typemax(Int64) && (!found || d_ab < best)
+        best = d_ab
+        found = true
+    end
 
     for ((x, y), c1) in st.diffs
         if x == a
             c2 = get(st.diffs, (y, b), typemax(Int64))
             if c2 < typemax(Int64)
                 s = _safe_add_diff(c1, c2)
-                s !== nothing && s <= c && return true
+                if s !== nothing && (!found || s < best)
+                    best = s
+                    found = true
+                end
             end
         end
     end
+    return found ? best : nothing
+end
+
+function _proves_diff(st::FactState, a::AbstractTerm, b::AbstractTerm, c::Int64)
+    d = _best_diff(st, a, b)
+    return d !== nothing && d <= c
+end
+
+# Record `a + b <= u + c` in Z and propagate single-variable bounds when `a >= 0` or `b >= 0`.
+function _add_sum_upper!(st::FactState, a::AbstractTerm, b::AbstractTerm, u::AbstractTerm, c::Int64)
+    a = _canon(st, a)
+    b = _canon(st, b)
+    u = _canon(st, u)
+    if haskey(st.sum_upper, (a, b))
+        u0, c0 = st.sum_upper[(a, b)]
+        if u0 == u && c >= c0
+            return st
+        end
+    elseif haskey(st.sum_upper, (b, a))
+        u0, c0 = st.sum_upper[(b, a)]
+        if u0 == u && c >= c0
+            return st
+        end
+        st.sum_upper[(b, a)] = (u, c)
+    else
+        length(st.sum_upper) < 128 && (st.sum_upper[(a, b)] = (u, c))
+    end
+    if haskey(st.sum_upper, (a, b))
+        st.sum_upper[(a, b)] = (u, c)
+    end
+    a_lo = _get_interval(st, a)[1]
+    if a_lo >= 0
+        nc, ovf = Base.Checked.sub_with_overflow(c, a_lo)
+        !ovf && _add_diff!(st, b, u, nc)
+    end
+    b_lo = _get_interval(st, b)[1]
+    if b_lo >= 0
+        nc, ovf = Base.Checked.sub_with_overflow(c, b_lo)
+        !ovf && _add_diff!(st, a, u, nc)
+    end
+    return st
+end
+
+function _proves_sum_upper(st::FactState, a::AbstractTerm, b::AbstractTerm, u::AbstractTerm, c::Int64)
+    a = _canon(st, a)
+    b = _canon(st, b)
+    u = _canon(st, u)
+    for ((x, y), (u0, c0)) in st.sum_upper
+        du = _best_diff(st, u0, u)
+        du === nothing && continue
+        cu = _safe_add_diff(c0, du)
+        cu === nothing && continue
+        # Match (a <= x + d1, b <= y + d2)
+        d1 = _best_diff(st, a, x)
+        d2 = _best_diff(st, b, y)
+        if d1 !== nothing && d2 !== nothing
+            d12 = _safe_add_diff(d1, d2)
+            tot = d12 === nothing ? nothing : _safe_add_diff(cu, d12)
+            tot !== nothing && tot <= c && return true
+        end
+        # Symmetric match (a <= y + d1, b <= x + d2)
+        e1 = _best_diff(st, a, y)
+        e2 = _best_diff(st, b, x)
+        if e1 !== nothing && e2 !== nothing
+            e12 = _safe_add_diff(e1, e2)
+            tot = e12 === nothing ? nothing : _safe_add_diff(cu, e12)
+            tot !== nothing && tot <= c && return true
+        end
+    end
     return false
+end
+
+# Propagate consequences of `sum_lower` (`p1 + p2 >= e1 + e2`) with `midpoint_upper` (`2*m <= u1 + u2`):
+# If `u1 + u2 <= e1 + e2 + c_u` and `p1 <= m + d`, then `2*m <= (m + d) + p2 + c_u => m - p2 <= d + c_u`.
+function _propagate_sum_lower!(st::FactState)
+    (isempty(st.sum_lower) || isempty(st.midpoint_upper)) && return st
+    for (p1, p2, e1, e2) in st.sum_lower
+        for (m, (u1, u2)) in st.midpoint_upper
+            # Try both pairings `(u1 vs e1, u2 vs e2)` and `(u1 vs e2, u2 vs e1)`
+            best_cu = nothing
+            d_a1 = _best_diff(st, u1, e1)
+            d_a2 = _best_diff(st, u2, e2)
+            if d_a1 !== nothing && d_a2 !== nothing
+                s = _safe_add_diff(d_a1, d_a2)
+                s !== nothing && (best_cu = s)
+            end
+            d_b1 = _best_diff(st, u1, e2)
+            d_b2 = _best_diff(st, u2, e1)
+            if d_b1 !== nothing && d_b2 !== nothing
+                s = _safe_add_diff(d_b1, d_b2)
+                if s !== nothing && (best_cu === nothing || s < best_cu)
+                    best_cu = s
+                end
+            end
+            best_cu === nothing && continue
+
+            d1 = _best_diff(st, p1, m)
+            if d1 !== nothing && d1 <= Int64(1024)
+                rhs = _safe_add_diff(best_cu, d1)
+                rhs !== nothing && rhs <= Int64(1024) && _add_diff!(st, m, p2, rhs)
+            end
+            d2 = _best_diff(st, p2, m)
+            if d2 !== nothing && d2 <= Int64(1024)
+                rhs = _safe_add_diff(best_cu, d2)
+                rhs !== nothing && rhs <= Int64(1024) && _add_diff!(st, m, p1, rhs)
+            end
+        end
+    end
+    return st
 end
 
 _proves_le(st::FactState, a::AbstractTerm, b::AbstractTerm) = _proves_diff(st, a, b, Int64(0))
@@ -663,6 +831,33 @@ function _join_states(s1::FactState, s2::FactState)
     for (k, v1) in s1.int_phi_branches
         get(s2.int_phi_branches, k, nothing) === v1 && (out.int_phi_branches[k] = v1)
     end
+    for (pair, (u1, c1)) in s1.sum_upper
+        if haskey(s2.sum_upper, pair)
+            u2, c2 = s2.sum_upper[pair]
+            u1 == u2 && (out.sum_upper[pair] = (u1, max(c1, c2)))
+        elseif haskey(s2.sum_upper, (pair[2], pair[1]))
+            u2, c2 = s2.sum_upper[(pair[2], pair[1])]
+            u1 == u2 && (out.sum_upper[pair] = (u1, max(c1, c2)))
+        end
+    end
+    for sl in s1.sum_lower
+        sl in s2.sum_lower && push!(out.sum_lower, sl)
+    end
+    for (k, v) in s1.add_decomp
+        get(s2.add_decomp, k, nothing) == v && (out.add_decomp[k] = v)
+    end
+    for (k, v) in s1.unsigned_diff
+        get(s2.unsigned_diff, k, nothing) == v && (out.unsigned_diff[k] = v)
+    end
+    for (k, v) in s1.nonneg_sum
+        get(s2.nonneg_sum, k, nothing) == v && (out.nonneg_sum[k] = v)
+    end
+    for (k, v) in s1.half_diff
+        get(s2.half_diff, k, nothing) == v && (out.half_diff[k] = v)
+    end
+    for (k, v) in s1.midpoint_upper
+        get(s2.midpoint_upper, k, nothing) == v && (out.midpoint_upper[k] = v)
+    end
     append!(out.lost_facts, s1.lost_facts)
     for lf in s2.lost_facts
         lf in out.lost_facts || push!(out.lost_facts, lf)
@@ -679,6 +874,12 @@ function _import_pure_facts!(dst::FactState, src::FactState)
     end
     for ((a, b), c) in src.diffs
         _add_diff!(dst, a, b, c)
+    end
+    for ((a, b), (u, c)) in src.sum_upper
+        _add_sum_upper!(dst, a, b, u, c)
+    end
+    for (k, v) in src.midpoint_upper
+        haskey(dst.midpoint_upper, k) || (dst.midpoint_upper[k] = v)
     end
     # Also import elem_bounds and non_aliasing ONLY if heap versions match!
     for (k, eb) in src.elem_bounds
@@ -716,6 +917,13 @@ const _PURE_INTRINSICS = Set{Any}([
     Base.Intrinsics.ne_float, Base.Intrinsics.lt_float, Base.Intrinsics.le_float,
     Base.Intrinsics.abs_float, Base.Intrinsics.copysign_float, Base.Intrinsics.flipsign_int,
     Base.Intrinsics.fpext, Base.Intrinsics.fptrunc, Base.Intrinsics.have_fma, Base.Intrinsics.fma_float,
+])
+
+# Arithmetic intrinsics that never mutate heap memory (effect-free) but may throw `DivideError`,
+# so kept separate from `_PURE_INTRINSICS` (which `_find_all_bounds_checks_in_region` treats as nothrow).
+const _EFFECT_FREE_THROWING_INTRINSICS = Set{Any}([
+    Base.Intrinsics.checked_sdiv_int, Base.Intrinsics.checked_srem_int,
+    Base.Intrinsics.checked_udiv_int, Base.Intrinsics.checked_urem_int,
 ])
 
 const _PURE_BUILTINS = Set{Any}([
@@ -844,8 +1052,8 @@ function _classify_stmt_effect(ir::IRCode, idx::Int)
             return (:element_write, owner, _array_eltype(ir, args[1]))
         end
 
-        # Allowlisted pure intrinsics and builtins
-        if callee in _PURE_INTRINSICS || callee in _PURE_BUILTINS
+        # Allowlisted pure intrinsics and builtins (never mutate heap memory)
+        if callee in _PURE_INTRINSICS || callee in _EFFECT_FREE_THROWING_INTRINSICS || callee in _PURE_BUILTINS
             return (:pure, nothing, Any)
         end
 
@@ -984,6 +1192,8 @@ function _constraint_is_exportable(cf)
     elseif k === :le || k === :lt || k === :eq || k === :mightalias ||
            k === :checkbounds_arr || k === :checkbounds_scalar
         return _is_exportable_term(cf[2]) && _is_exportable_term(cf[3])
+    elseif k === :le_off || k === :lt_off || k === :eq_off
+        return _is_exportable_term(cf[2]) && _is_exportable_term(cf[4])
     end
     return false
 end
@@ -1100,6 +1310,7 @@ function _analyze_predicate_ir(pir::IRCode, arg_names::Dict{Int, Symbol}, line::
     has_unmodeled_cond = false
 
     p_len = Dict{Int, AbstractTerm}()
+    p_affine = Dict{Int, Tuple{AbstractTerm, Int64}}()
     p_bool = Dict{Int, Any}()
     old_values_ssas = Set{Int}()
     has_snap = snap_terms !== nothing
@@ -1122,6 +1333,13 @@ function _analyze_predicate_ir(pir::IRCode, arg_names::Dict{Int, Symbol}, line::
     end
 
     pterm(x) = (x isa SSAValue && haskey(p_len, x.id)) ? p_len[x.id] : map_val(x)
+    function paffine(x)
+        if x isa SSAValue && haskey(p_affine, x.id)
+            return p_affine[x.id]
+        end
+        t = pterm(x)
+        return t === nothing ? nothing : (t, Int64(0))
+    end
 
     for i in 1:length(pir.stmts)
         stmt = pir.stmts.stmt[i]
@@ -1143,6 +1361,46 @@ function _analyze_predicate_ir(pir::IRCode, arg_names::Dict{Int, Symbol}, line::
                (_is_vector_type(pir, args[1]) || _is_memory_type(pir, args[1]))
             at = map_val(args[1])
             at !== nothing && (p_len[i] = LenTerm(at, 0))
+        elseif (callee === Base.:(+) || callee === Base.Intrinsics.add_int) && length(args) == 2 &&
+               _is_int64(pir, args[1]) && _is_int64(pir, args[2])
+            a1, a2 = paffine(args[1]), paffine(args[2])
+            if a1 !== nothing && a2 !== nothing
+                if a2[1] isa ConstTerm
+                    c_add, o1 = Base.Checked.add_with_overflow(a2[1].val, a2[2])
+                    if !o1
+                        if a1[1] isa ConstTerm
+                            v1, o2 = Base.Checked.add_with_overflow(a1[1].val, a1[2])
+                            v2, o3 = Base.Checked.add_with_overflow(v1, c_add)
+                            (!o2 && !o3) && (p_len[i] = ConstTerm(v2))
+                        else
+                            noff, o2 = Base.Checked.add_with_overflow(a1[2], c_add)
+                            !o2 && (p_affine[i] = (a1[1], noff))
+                        end
+                    end
+                elseif a1[1] isa ConstTerm
+                    c_add, o1 = Base.Checked.add_with_overflow(a1[1].val, a1[2])
+                    if !o1
+                        noff, o2 = Base.Checked.add_with_overflow(a2[2], c_add)
+                        !o2 && (p_affine[i] = (a2[1], noff))
+                    end
+                end
+            end
+        elseif (callee === Base.:(-) || callee === Base.Intrinsics.sub_int) && length(args) == 2 &&
+               _is_int64(pir, args[1]) && _is_int64(pir, args[2])
+            a1, a2 = paffine(args[1]), paffine(args[2])
+            if a1 !== nothing && a2 !== nothing && a2[1] isa ConstTerm
+                c_sub, o1 = Base.Checked.add_with_overflow(a2[1].val, a2[2])
+                if !o1
+                    if a1[1] isa ConstTerm
+                        v1, o2 = Base.Checked.add_with_overflow(a1[1].val, a1[2])
+                        v2, o3 = Base.Checked.sub_with_overflow(v1, c_sub)
+                        (!o2 && !o3) && (p_len[i] = ConstTerm(v2))
+                    else
+                        noff, o2 = Base.Checked.sub_with_overflow(a1[2], c_sub)
+                        !o2 && (p_affine[i] = (a1[1], noff))
+                    end
+                end
+            end
         elseif callee === Base.isempty && length(args) == 1 &&
                (_is_vector_type(pir, args[1]) || _is_memory_type(pir, args[1]))
             at = map_val(args[1])
@@ -1179,24 +1437,39 @@ function _analyze_predicate_ir(pir::IRCode, arg_names::Dict{Int, Symbol}, line::
             end
         elseif (callee === Base.:(<=) || callee === Base.Intrinsics.sle_int) && length(args) == 2 &&
                _is_int64(pir, args[1]) && _is_int64(pir, args[2])
-            t1, t2 = pterm(args[1]), pterm(args[2])
-            t1 !== nothing && t2 !== nothing && (p_bool[i] = (:le, t1, t2))
+            a1, a2 = paffine(args[1]), paffine(args[2])
+            if a1 !== nothing && a2 !== nothing
+                p_bool[i] = (a1[2] == 0 && a2[2] == 0) ? (:le, a1[1], a2[1]) :
+                            (:le_off, a1[1], a1[2], a2[1], a2[2])
+            end
         elseif (callee === Base.:(<) || callee === Base.Intrinsics.slt_int) && length(args) == 2 &&
                _is_int64(pir, args[1]) && _is_int64(pir, args[2])
-            t1, t2 = pterm(args[1]), pterm(args[2])
-            t1 !== nothing && t2 !== nothing && (p_bool[i] = (:lt, t1, t2))
+            a1, a2 = paffine(args[1]), paffine(args[2])
+            if a1 !== nothing && a2 !== nothing
+                p_bool[i] = (a1[2] == 0 && a2[2] == 0) ? (:lt, a1[1], a2[1]) :
+                            (:lt_off, a1[1], a1[2], a2[1], a2[2])
+            end
         elseif callee === Base.:(>=) && length(args) == 2 &&
                _is_int64(pir, args[1]) && _is_int64(pir, args[2])
-            t1, t2 = pterm(args[1]), pterm(args[2])
-            t1 !== nothing && t2 !== nothing && (p_bool[i] = (:le, t2, t1))
+            a1, a2 = paffine(args[1]), paffine(args[2])
+            if a1 !== nothing && a2 !== nothing
+                p_bool[i] = (a1[2] == 0 && a2[2] == 0) ? (:le, a2[1], a1[1]) :
+                            (:le_off, a2[1], a2[2], a1[1], a1[2])
+            end
         elseif callee === Base.:(>) && length(args) == 2 &&
                _is_int64(pir, args[1]) && _is_int64(pir, args[2])
-            t1, t2 = pterm(args[1]), pterm(args[2])
-            t1 !== nothing && t2 !== nothing && (p_bool[i] = (:lt, t2, t1))
+            a1, a2 = paffine(args[1]), paffine(args[2])
+            if a1 !== nothing && a2 !== nothing
+                p_bool[i] = (a1[2] == 0 && a2[2] == 0) ? (:lt, a2[1], a1[1]) :
+                            (:lt_off, a2[1], a2[2], a1[1], a1[2])
+            end
         elseif (callee === Base.:(==) || callee === Core.:(===)) && length(args) == 2 &&
                _is_int64(pir, args[1]) && _is_int64(pir, args[2])
-            t1, t2 = pterm(args[1]), pterm(args[2])
-            t1 !== nothing && t2 !== nothing && (p_bool[i] = (:eq, t1, t2))
+            a1, a2 = paffine(args[1]), paffine(args[2])
+            if a1 !== nothing && a2 !== nothing
+                p_bool[i] = (a1[2] == 0 && a2[2] == 0) ? (:eq, a1[1], a2[1]) :
+                            (:eq_off, a1[1], a1[2], a2[1], a2[2])
+            end
         end
     end
 
@@ -1325,6 +1598,19 @@ function _export_state_facts!(dst::FactState, src::FactState, ret_term::Union{Ab
     return dst
 end
 
+# Check whether `t + off` provably cannot overflow or underflow `Int64` in `st`.
+function _term_offset_no_ovf(st::FactState, t::AbstractTerm, off::Int64)
+    off == 0 && return true
+    lo, hi = _get_interval(st, t)
+    if off > 0
+        _, ovf = Base.Checked.add_with_overflow(hi, off)
+        return !ovf
+    else
+        _, ovf = Base.Checked.add_with_overflow(lo, off)
+        return !ovf
+    end
+end
+
 # Check whether a single conjunctive constraint `cf` is proved by `st` under `(ret_term, arg_map)`
 function _proves_constraint(st::FactState, cf, ret_term::Union{AbstractTerm, Nothing}, arg_map::Dict{Int, AbstractTerm})
     k = cf[1]
@@ -1336,6 +1622,10 @@ function _proves_constraint(st::FactState, cf, ret_term::Union{AbstractTerm, Not
             return _proves_constraint(st, (:lt, inner[3], inner[2]), ret_term, arg_map)
         elseif inner[1] === :lt
             return _proves_constraint(st, (:le, inner[3], inner[2]), ret_term, arg_map)
+        elseif inner[1] === :le_off
+            return _proves_constraint(st, (:lt_off, inner[4], inner[5], inner[2], inner[3]), ret_term, arg_map)
+        elseif inner[1] === :lt_off
+            return _proves_constraint(st, (:le_off, inner[4], inner[5], inner[2], inner[3]), ret_term, arg_map)
         elseif inner[1] === :mightalias
             sa = _subst_term(inner[2], ret_term, arg_map, st.h_size)
             sb = _subst_term(inner[3], ret_term, arg_map, st.h_size)
@@ -1354,6 +1644,35 @@ function _proves_constraint(st::FactState, cf, ret_term::Union{AbstractTerm, Not
         sa = _subst_term(cf[2], ret_term, arg_map, st.h_size)
         sb = _subst_term(cf[3], ret_term, arg_map, st.h_size)
         return sa !== nothing && sb !== nothing && _proves_le(st, sa, sb) && _proves_le(st, sb, sa)
+    elseif k === :le_off
+        sa = _subst_term(cf[2], ret_term, arg_map, st.h_size)
+        o1 = cf[3]::Int64
+        sb = _subst_term(cf[4], ret_term, arg_map, st.h_size)
+        o2 = cf[5]::Int64
+        (sa === nothing || sb === nothing) && return false
+        (_term_offset_no_ovf(st, sa, o1) && _term_offset_no_ovf(st, sb, o2)) || return false
+        c, ovf = Base.Checked.sub_with_overflow(o2, o1)
+        return !ovf && _proves_diff(st, sa, sb, c)
+    elseif k === :lt_off
+        sa = _subst_term(cf[2], ret_term, arg_map, st.h_size)
+        o1 = cf[3]::Int64
+        sb = _subst_term(cf[4], ret_term, arg_map, st.h_size)
+        o2 = cf[5]::Int64
+        (sa === nothing || sb === nothing) && return false
+        (_term_offset_no_ovf(st, sa, o1) && _term_offset_no_ovf(st, sb, o2)) || return false
+        c1, ovf1 = Base.Checked.sub_with_overflow(o2, o1)
+        c, ovf2 = Base.Checked.sub_with_overflow(c1, Int64(1))
+        return !ovf1 && !ovf2 && _proves_diff(st, sa, sb, c)
+    elseif k === :eq_off
+        sa = _subst_term(cf[2], ret_term, arg_map, st.h_size)
+        o1 = cf[3]::Int64
+        sb = _subst_term(cf[4], ret_term, arg_map, st.h_size)
+        o2 = cf[5]::Int64
+        (sa === nothing || sb === nothing) && return false
+        (_term_offset_no_ovf(st, sa, o1) && _term_offset_no_ovf(st, sb, o2)) || return false
+        c, ovf1 = Base.Checked.sub_with_overflow(o2, o1)
+        nc, ovf2 = Base.Checked.sub_with_overflow(o1, o2)
+        return !ovf1 && !ovf2 && _proves_diff(st, sa, sb, c) && _proves_diff(st, sb, sa, nc)
     elseif k === :checkbounds_arr
         stgt = _subst_term(cf[2], ret_term, arg_map, st.h_size)
         sidx = _subst_term(cf[3], ret_term, arg_map, st.h_size)
@@ -1457,7 +1776,48 @@ function _apply_bool_fact!(st::FactState, fact, truth::Bool, line::Int, desc::St
             _refine_int_phi_from_cmp!(st, b, a, false)
         end
     elseif kind === :eq
-        truth && _add_eq!(st, fact[2], fact[3])
+        a, b = fact[2], fact[3]
+        if truth
+            _add_eq!(st, a, b)
+        else
+            if _proves_le(st, a, b)
+                _add_diff!(st, a, b, Int64(-1))
+            elseif _proves_le(st, b, a)
+                _add_diff!(st, b, a, Int64(-1))
+            end
+        end
+    elseif kind === :le_off
+        a, o1, b, o2 = fact[2], fact[3]::Int64, fact[4], fact[5]::Int64
+        if !truth
+            return _apply_bool_fact!(st, (:lt_off, b, o2, a, o1), true, line, desc)
+        end
+        # Soundness under Int64 wrap:
+        # - LHS `a + o1`: safe if `o1 <= 0` (underflow makes LHS larger, strengthening `<=`), or no-overflow when `o1 > 0`.
+        # - RHS `b + o2`: safe if `o2 >= 0` (overflow makes RHS smaller, strengthening `<=`), or no-underflow when `o2 < 0`.
+        lhs_safe = o1 <= 0 || _term_offset_no_ovf(st, a, o1)
+        rhs_safe = o2 >= 0 || _term_offset_no_ovf(st, b, o2)
+        if lhs_safe && rhs_safe
+            c, ovf = Base.Checked.sub_with_overflow(o2, o1)
+            !ovf && _add_diff!(st, a, b, c)
+        end
+    elseif kind === :lt_off
+        a, o1, b, o2 = fact[2], fact[3]::Int64, fact[4], fact[5]::Int64
+        if !truth
+            return _apply_bool_fact!(st, (:le_off, b, o2, a, o1), true, line, desc)
+        end
+        lhs_safe = o1 <= 0 || _term_offset_no_ovf(st, a, o1)
+        rhs_safe = o2 >= 0 || _term_offset_no_ovf(st, b, o2)
+        if lhs_safe && rhs_safe
+            c1, ovf1 = Base.Checked.sub_with_overflow(o2, o1)
+            c, ovf2 = Base.Checked.sub_with_overflow(c1, Int64(1))
+            (!ovf1 && !ovf2) && _add_diff!(st, a, b, c)
+        end
+    elseif kind === :eq_off
+        a, o1, b, o2 = fact[2], fact[3]::Int64, fact[4], fact[5]::Int64
+        if truth
+            _apply_bool_fact!(st, (:le_off, a, o1, b, o2), true, line, desc)
+            _apply_bool_fact!(st, (:le_off, b, o2, a, o1), true, line, desc)
+        end
     elseif kind === :ult_bounds
         # SOUNDNESS: `ult_int(UInt(idx - 1), UInt(len))` implies `1 <= idx <= len` ONLY when `len >= 0`!
         idx, len = fact[2], fact[3]
@@ -1571,27 +1931,80 @@ function _loop_written_effects(ir::IRCode, body_bbs::Set{Int})
 end
 
 struct _InductiveCand
-    phi_id::Int
-    is_lower::Bool       # true => `bound <= phi`, false => `phi <= bound`
-    bound::AbstractTerm
+    kind::Symbol         # :var_lb | :var_ub | :phi_diff | :sum_lb | :sum_ub
+    phi1_id::Int         # primary header phi SSA id
+    phi2_id::Int         # secondary header phi SSA id (0 for :var_lb / :var_ub)
+    bound1::AbstractTerm # bound for :var_lb/:var_ub, e1 for :sum_lb, upper u for :sum_ub, ConstTerm(0) for :phi_diff
+    bound2::AbstractTerm # e2 for :sum_lb, ConstTerm(0) otherwise
+    offset::Int64        # c for :phi_diff (phi1 - phi2 <= c) or :sum_ub (phi1 + phi2 <= bound1 + c)
 end
 
-function _check_cand(st::FactState, c::_InductiveCand, val::AbstractTerm)
-    return c.is_lower ? _proves_le(st, c.bound, val) : _proves_le(st, val, c.bound)
+function _phi_back_term(ir::IRCode, phi::PhiNode, bp::Int)
+    for k in 1:length(phi.edges)
+        if Int(phi.edges[k]) == bp && isassigned(phi.values, k)
+            v = _unwrap_trivial_phi(ir, phi.values[k])
+            return _val_to_term(v)
+        end
+    end
+    return nothing
+end
+
+function _check_cand(st::FactState, c::_InductiveCand, val1::AbstractTerm, val2::Union{AbstractTerm, Nothing}=nothing)
+    if c.kind === :var_lb
+        return _proves_le(st, c.bound1, val1)
+    elseif c.kind === :var_ub
+        return _proves_le(st, val1, c.bound1)
+    elseif c.kind === :phi_diff
+        val2 === nothing && return false
+        return _proves_diff(st, val1, val2, c.offset)
+    elseif c.kind === :sum_lb
+        val2 === nothing && return false
+        # Prove `val1 + val2 >= phi1 + phi2` (which by IH >= bound1 + bound2):
+        # `(phi1 - val1) + (phi2 - val2) <= 0`
+        d1 = _best_diff(st, SSATerm(c.phi1_id), val1)
+        d2 = _best_diff(st, SSATerm(c.phi2_id), val2)
+        if d1 !== nothing && d2 !== nothing
+            s = _safe_add_diff(d1, d2)
+            s !== nothing && s <= 0 && return true
+        end
+        return false
+    elseif c.kind === :sum_ub
+        val2 === nothing && return false
+        return _proves_sum_upper(st, val1, val2, c.bound1, c.offset)
+    end
+    return false
 end
 
 function _apply_cand!(st::FactState, c::_InductiveCand)
-    pt = SSATerm(c.phi_id)
-    if c.is_lower
-        _add_diff!(st, c.bound, pt, Int64(0))
-    else
-        _add_diff!(st, pt, c.bound, Int64(0))
+    pt1 = SSATerm(c.phi1_id)
+    if c.kind === :var_lb
+        _add_diff!(st, c.bound1, pt1, Int64(0))
+    elseif c.kind === :var_ub
+        _add_diff!(st, pt1, c.bound1, Int64(0))
+    elseif c.kind === :phi_diff
+        _add_diff!(st, pt1, SSATerm(c.phi2_id), c.offset)
+    elseif c.kind === :sum_lb
+        push!(st.sum_lower, (pt1, SSATerm(c.phi2_id), c.bound1, c.bound2))
+    elseif c.kind === :sum_ub
+        _add_sum_upper!(st, pt1, SSATerm(c.phi2_id), c.bound1, c.offset)
     end
     return st
 end
 
+function _apply_all_cands!(st::FactState, cands::Vector{_InductiveCand})
+    for c in cands
+        c.kind === :sum_lb || _apply_cand!(st, c)
+    end
+    for c in cands
+        c.kind === :sum_lb && _apply_cand!(st, c)
+    end
+    _propagate_sum_lower!(st)
+    return st
+end
+
 function _propose_loop_candidates(ir::IRCode, header_bb::Int, body_bbs::Set{Int},
-                                  entry_st::FactState, in_edges::Dict{Tuple{Int, Int}, FactState})
+                                  entry_st::FactState, in_edges::Dict{Tuple{Int, Int}, FactState},
+                                  dead_edges::Set{Tuple{Int, Int}})
     hblock = ir.cfg.blocks[header_bb]
     cands = _InductiveCand[]
 
@@ -1619,14 +2032,40 @@ function _propose_loop_candidates(ir::IRCode, header_bb::Int, body_bbs::Set{Int}
         end
     end
 
+    # Collect known structural `LenTerm`s at `entry_st.h_size` as candidate upper bounds
+    known_lens = AbstractTerm[]
+    for t in keys(entry_st.intervals)
+        if t isa LenTerm && t.h_size == entry_st.h_size && !(t in known_lens)
+            push!(known_lens, t)
+        end
+    end
+    for ((a, b), _) in entry_st.diffs
+        if a isa LenTerm && a.h_size == entry_st.h_size && !(a in known_lens)
+            push!(known_lens, a)
+        end
+        if b isa LenTerm && b.h_size == entry_st.h_size && !(b in known_lens)
+            push!(known_lens, b)
+        end
+    end
+    for (_, (arr_t, is_vec, hs)) in entry_st.size_tuple_info
+        if is_vec && hs == entry_st.h_size
+            lt = LenTerm(arr_t, hs)
+            lt in known_lens || push!(known_lens, lt)
+        end
+    end
+
     header_phis = Int[]
+    int_header_phis = Int[]
     phi_entry_terms = Dict{Int, Vector{Tuple{Int, AbstractTerm}}}()
+    phi_entry_map = Dict{Int, Dict{Int, AbstractTerm}}()
     phi_sig = Dict{Int, Tuple{Any, Any}}()
     for idx in hblock.stmts
         phi = ir.stmts.stmt[idx]
         phi isa PhiNode || break
         push!(header_phis, idx)
+        _is_int64(ir, SSAValue(idx)) && push!(int_header_phis, idx)
         ent = Tuple{Int, AbstractTerm}[]
+        emap = Dict{Int, AbstractTerm}()
         e_raw = Any[]
         b_raw = Any[]
         for k in 1:length(phi.edges)
@@ -1638,13 +2077,29 @@ function _propose_loop_candidates(ir::IRCode, header_bb::Int, body_bbs::Set{Int}
             else
                 push!(e_raw, (pred, v))
                 vt = _val_to_term(v)
-                vt !== nothing && push!(ent, (pred, vt))
+                if vt !== nothing
+                    push!(ent, (pred, vt))
+                    emap[pred] = vt
+                end
             end
         end
+        # SOUNDNESS: Only propose invariants for a header PHI if EVERY live non-body
+        # entry predecessor has a valid entry term (never drop `nothing` / `#undef` edges!).
+        complete = !(0 in hblock.preds) && all(hblock.preds) do p
+            (p in body_bbs) || ((p, header_bb) in dead_edges) || haskey(emap, p)
+        end
+        if !complete
+            empty!(ent)
+            empty!(emap)
+        end
         phi_entry_terms[idx] = ent
+        phi_entry_map[idx] = emap
         phi_sig[idx] = (e_raw, b_raw)
     end
 
+    # 1. Single-variable lower/upper bound candidates
+    c0 = ConstTerm(0)
+    c1 = ConstTerm(1)
     for idx in header_phis
         ent = phi_entry_terms[idx]
         isempty(ent) && continue
@@ -1661,6 +2116,11 @@ function _propose_loop_candidates(ir::IRCode, header_bb::Int, body_bbs::Set{Int}
                 end
             end
         end
+        for lt in known_lens
+            lt in bound_terms || push!(bound_terms, lt)
+        end
+        c0 in bound_terms || push!(bound_terms, c0)
+        c1 in bound_terms || push!(bound_terms, c1)
 
         for bt in bound_terms
             lb_ok = true
@@ -1671,7 +2131,7 @@ function _propose_loop_candidates(ir::IRCode, header_bb::Int, body_bbs::Set{Int}
                     break
                 end
             end
-            lb_ok && push!(cands, _InductiveCand(idx, true, bt))
+            lb_ok && push!(cands, _InductiveCand(:var_lb, idx, 0, bt, c0, Int64(0)))
 
             ub_ok = true
             for (pred, et) in ent
@@ -1681,7 +2141,76 @@ function _propose_loop_candidates(ir::IRCode, header_bb::Int, body_bbs::Set{Int}
                     break
                 end
             end
-            ub_ok && push!(cands, _InductiveCand(idx, false, bt))
+            ub_ok && push!(cands, _InductiveCand(:var_ub, idx, 0, bt, c0, Int64(0)))
+        end
+    end
+
+    # 2. 2-variable relational candidates across Int64 header PHIs (capped at 8 PHIs for O(1) cost)
+    n_int = min(length(int_header_phis), 8)
+    for i in 1:n_int
+        p1 = int_header_phis[i]
+        ent1 = phi_entry_terms[p1]
+        emap1 = phi_entry_map[p1]
+        isempty(ent1) && continue
+        for j in 1:n_int
+            i == j && continue
+            p2 = int_header_phis[j]
+            emap2 = phi_entry_map[p2]
+            length(emap1) == length(emap2) || continue
+
+            # 2a. Ordered difference invariants: `p1 < p2` (offset -1) and `p1 <= p2` (offset 0)
+            lt_ok = true
+            le_ok = true
+            all_shared = true
+            for (pred, e1) in ent1
+                if !haskey(emap2, pred)
+                    all_shared = false
+                    break
+                end
+                e2 = emap2[pred]
+                pst = get(in_edges, (pred, header_bb), entry_st)
+                _proves_diff(pst, e1, e2, Int64(-1)) || (lt_ok = false)
+                _proves_le(pst, e1, e2) || (le_ok = false)
+                (!lt_ok && !le_ok) && break
+            end
+            if all_shared
+                lt_ok && push!(cands, _InductiveCand(:phi_diff, p1, p2, c0, c0, Int64(-1)))
+                le_ok && push!(cands, _InductiveCand(:phi_diff, p1, p2, c0, c0, Int64(0)))
+            end
+
+            # Unordered pair invariants (`i < j` only): `:sum_lb` and `:sum_ub`
+            i < j || continue
+            all_shared || continue
+
+            # 2b. `:sum_lb` (`p1 + p2 >= e1 + e2`) when all entry edges agree on `(e1, e2)`
+            if length(ent1) == 1 && phi_sig[p1] != phi_sig[p2]
+                pred, e1 = ent1[1]
+                e2 = emap2[pred]
+                pst = get(in_edges, (pred, header_bb), entry_st)
+                ce1, ce2 = _canon(pst, e1), _canon(pst, e2)
+                push!(cands, _InductiveCand(:sum_lb, p1, p2, ce1, ce2, Int64(0)))
+            end
+
+            # 2c. `:sum_ub` (`p1 + p2 <= u + c`) from entry `sum_upper` bounds
+            first_pred, first_e1 = ent1[1]
+            first_pst = get(in_edges, (first_pred, header_bb), entry_st)
+            seen_su = Set{Tuple{AbstractTerm, Int64}}()
+            for ((sx, sy), (su, sc)) in first_pst.sum_upper
+                (su, sc) in seen_su && continue
+                all_su_ok = true
+                for (pred, e1) in ent1
+                    e2 = emap2[pred]
+                    pst = get(in_edges, (pred, header_bb), entry_st)
+                    if !_proves_sum_upper(pst, e1, e2, su, sc)
+                        all_su_ok = false
+                        break
+                    end
+                end
+                if all_su_ok
+                    push!(seen_su, (su, sc))
+                    push!(cands, _InductiveCand(:sum_ub, p1, p2, su, c0, sc))
+                end
+            end
         end
     end
 
@@ -1796,7 +2325,7 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
                     n_term = st.tuple1_elem[csz]
                     lterm = LenTerm(lhs, st.h_size)
                     _add_eq!(st, lterm, n_term)
-                    _tighten_interval!(st, lterm, Int64(0), typemax(Int64))
+                    _tighten_interval!(st, lterm, Int64(0), _MAX_ARRAY_LEN)
                 end
             end
             ref_t = _val_to_term(stmt.args[2])
@@ -1831,7 +2360,7 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
         if nt !== nothing
             lterm = LenTerm(lhs, st.h_size)
             _add_eq!(st, lterm, _canon(st, nt))
-            _tighten_interval!(st, lterm, Int64(0), typemax(Int64))
+            _tighten_interval!(st, lterm, Int64(0), _MAX_ARRAY_LEN)
         end
         for at in arg_terms
             push!(st.non_aliasing, (lhs, at))
@@ -1851,17 +2380,17 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
             elseif fld === :length && _is_memory_type(ir, args[1])
                 lt = LenTerm(cobj, st.h_size)
                 st.aliases[lhs] = lt
-                _tighten_interval!(st, lt, Int64(0), typemax(Int64))
+                _tighten_interval!(st, lt, Int64(0), _MAX_ARRAY_LEN)
             elseif fld isa Integer && haskey(st.size_tuple_info, cobj)
                 arr_t, is_vec, loaded_hsize = st.size_tuple_info[cobj]
                 if is_vec && fld == 1
                     lt = LenTerm(arr_t, loaded_hsize)
                     st.aliases[lhs] = lt
-                    _tighten_interval!(st, lt, Int64(0), typemax(Int64))
+                    _tighten_interval!(st, lt, Int64(0), _MAX_ARRAY_LEN)
                 else
                     dt = DimTerm(arr_t, Int(fld), loaded_hsize)
                     st.aliases[lhs] = dt
-                    _tighten_interval!(st, dt, Int64(0), typemax(Int64))
+                    _tighten_interval!(st, dt, Int64(0), _MAX_DIM)
                 end
             elseif fld === :ref && _is_array_or_memory_type(ir, args[1])
                 st.memref_owner[lhs] = cobj
@@ -1907,15 +2436,55 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
         if t1 !== nothing && t2 !== nothing
             t1, t2 = _canon(st, t1), _canon(st, t2)
             t2 isa ConstTerm && t2.val == 1 && (st.bool_exprs[idx] = (:sub1, t1))
+            t2_le_t1 = _proves_le(st, t2, t1)
+            if t2_le_t1
+                st.unsigned_diff[lhs] = (t1, t2)
+            end
             lo1, hi1 = _get_interval(st, t1)
             lo2, hi2 = _get_interval(st, t2)
             rlo, o1 = Base.Checked.sub_with_overflow(lo1, hi2)
             rhi, o2 = Base.Checked.sub_with_overflow(hi1, lo2)
+            exact_sub = false
+            exact_lo = typemin(Int64)
+            exact_hi = typemax(Int64)
             if !o1 && !o2
-                _tighten_interval!(st, lhs, rlo, rhi)
+                exact_sub = true
+                exact_lo = t2_le_t1 ? max(rlo, Int64(0)) : rlo
+                exact_hi = rhi
+            elseif t2_le_t1 && lo1 >= 0 && lo2 >= 0
+                # `0 <= t2 <= t1 <= hi1 <= typemax(Int64)` => `0 <= t1 - t2 <= hi1 - lo2 <= hi1` (no overflow!)
+                exact_sub = true
+                exact_lo = Int64(0)
+                exact_hi = !o2 ? rhi : hi1
+            end
+            if exact_sub
+                _tighten_interval!(st, lhs, exact_lo, exact_hi)
                 if t2 isa ConstTerm
-                    _add_diff!(st, lhs, t1, -t2.val)
+                    t2.val != typemin(Int64) && _add_diff!(st, lhs, t1, -t2.val)
                     _add_diff!(st, t1, lhs, t2.val)
+                else
+                    lo2 >= 0 && _add_diff!(st, lhs, t1, -lo2)
+                    _add_sum_upper!(st, lhs, t2, t1, Int64(0))
+                    # Sum-upper cancellation: if `t1 + other <= su + sc` and `z == other + w + aoff`
+                    # with `w - t2 <= dw`, then `lhs + z == (t1 - t2) + (other + w + aoff) <= su + sc + dw + aoff`!
+                    if !isempty(st.sum_upper) && !isempty(st.add_decomp)
+                        for ((sx, sy), (su, sc)) in collect(st.sum_upper)
+                            if sx == t1 || sy == t1
+                                other = sx == t1 ? sy : sx
+                                for (z, (ax, ay, aoff)) in st.add_decomp
+                                    w = ax == other ? ay : (ay == other ? ax : nothing)
+                                    w === nothing && continue
+                                    dw = _best_diff(st, w, t2)
+                                    dw === nothing && continue
+                                    d1 = _safe_add_diff(dw, aoff)
+                                    d2 = d1 === nothing ? nothing : _safe_add_diff(sc, d1)
+                                    if d2 !== nothing && d2 <= Int64(1024)
+                                        _add_sum_upper!(st, lhs, z, su, d2)
+                                    end
+                                end
+                            end
+                        end
+                    end
                 end
             end
         end
@@ -1927,16 +2496,86 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
             t1, t2 = _canon(st, t1), _canon(st, t2)
             lo1, hi1 = _get_interval(st, t1)
             lo2, hi2 = _get_interval(st, t2)
+            if lo1 >= 0 && lo2 >= 0
+                st.nonneg_sum[lhs] = (t1, t2)
+            end
+
+            # Midpoint pattern: `lo + ((hi - lo) >>> 1)` when `lo <= hi` (never overflows Int64!)
+            hd_pair = nothing
+            if haskey(st.half_diff, t2) && st.half_diff[t2][2] == t1
+                hd_pair = st.half_diff[t2]
+            elseif haskey(st.half_diff, t1) && st.half_diff[t1][2] == t2
+                hd_pair = st.half_diff[t1]
+            end
+            if hd_pair !== nothing
+                hi_m, lo_m = hd_pair
+                _add_diff!(st, lo_m, lhs, Int64(0))
+                _add_diff!(st, lhs, hi_m, Int64(0))
+                _proves_lt(st, lo_m, hi_m) && _add_diff!(st, lhs, hi_m, Int64(-1))
+                _proves_diff(st, lo_m, hi_m, Int64(-2)) && _add_diff!(st, lo_m, lhs, Int64(-1))
+                _tighten_interval!(st, lhs, _get_interval(st, lo_m)[1], _get_interval(st, hi_m)[2])
+                st.midpoint_upper[lhs] = (lo_m, hi_m)
+            end
+
+            # Sum-upper overflow-free addition: if `t1 + t2 <= su + rhs_off` and `lo1 + lo2` / `hi(su) + rhs_off` don't overflow
+            if !isempty(st.sum_upper) && !(t1 isa ConstTerm) && !(t2 isa ConstTerm)
+                rlo_s, o_lo_s = Base.Checked.add_with_overflow(lo1, lo2)
+                if !o_lo_s
+                    for ((sx, sy), (su, sc)) in collect(st.sum_upper)
+                        d_tot = nothing
+                        d1 = _best_diff(st, t1, sx)
+                        d2 = _best_diff(st, t2, sy)
+                        if d1 !== nothing && d2 !== nothing
+                            d12 = _safe_add_diff(d1, d2)
+                            s = d12 === nothing ? nothing : _safe_add_diff(sc, d12)
+                            s !== nothing && (d_tot = s)
+                        end
+                        e1 = _best_diff(st, t1, sy)
+                        e2 = _best_diff(st, t2, sx)
+                        if e1 !== nothing && e2 !== nothing
+                            e12 = _safe_add_diff(e1, e2)
+                            s = e12 === nothing ? nothing : _safe_add_diff(sc, e12)
+                            if s !== nothing && (d_tot === nothing || s < d_tot)
+                                d_tot = s
+                            end
+                        end
+                        d_tot === nothing && continue
+                        d_tot <= Int64(1024) || continue
+                        hi_u = _get_interval(st, su)[2]
+                        rhi_s, o_hi_s = Base.Checked.add_with_overflow(hi_u, d_tot)
+                        if !o_hi_s
+                            _tighten_interval!(st, lhs, rlo_s, rhi_s)
+                            _add_diff!(st, lhs, su, d_tot)
+                            lo2 >= 0 && _add_diff!(st, t1, lhs, -lo2)
+                            lo1 >= 0 && _add_diff!(st, t2, lhs, -lo1)
+                            st.add_decomp[lhs] = (t1, t2, Int64(0))
+                        end
+                    end
+                end
+            end
+
             rlo, o1 = Base.Checked.add_with_overflow(lo1, lo2)
             rhi, o2 = Base.Checked.add_with_overflow(hi1, hi2)
             if !o1 && !o2
                 _tighten_interval!(st, lhs, rlo, rhi)
                 if t2 isa ConstTerm
                     _add_diff!(st, lhs, t1, t2.val)
-                    _add_diff!(st, t1, lhs, -t2.val)
+                    t2.val != typemin(Int64) && _add_diff!(st, t1, lhs, -t2.val)
+                    if haskey(st.add_decomp, t1)
+                        ax, ay, aoff = st.add_decomp[t1]
+                        noff = _safe_add_diff(aoff, t2.val)
+                        noff !== nothing && (st.add_decomp[lhs] = (ax, ay, noff))
+                    end
                 elseif t1 isa ConstTerm
                     _add_diff!(st, lhs, t2, t1.val)
-                    _add_diff!(st, t2, lhs, -t1.val)
+                    t1.val != typemin(Int64) && _add_diff!(st, t2, lhs, -t1.val)
+                    if haskey(st.add_decomp, t2)
+                        ax, ay, aoff = st.add_decomp[t2]
+                        noff = _safe_add_diff(aoff, t1.val)
+                        noff !== nothing && (st.add_decomp[lhs] = (ax, ay, noff))
+                    end
+                else
+                    st.add_decomp[lhs] = (t1, t2, Int64(0))
                 end
             elseif t2 isa ConstTerm && t2.val == 1
                 can_no_ovf = hi1 < typemax(Int64)
@@ -1952,6 +2591,11 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
                     _add_diff!(st, lhs, t1, Int64(1))
                     _add_diff!(st, t1, lhs, Int64(-1))
                     lo1 > typemin(Int64) && _tighten_interval!(st, lhs, lo1 + 1, typemax(Int64))
+                    if haskey(st.add_decomp, t1)
+                        ax, ay, aoff = st.add_decomp[t1]
+                        noff = _safe_add_diff(aoff, Int64(1))
+                        noff !== nothing && (st.add_decomp[lhs] = (ax, ay, noff))
+                    end
                 end
             end
         end
@@ -1960,12 +2604,69 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
            _is_int64(ir, args[1])
         t1 = _val_to_term(args[1])
         if t1 !== nothing && args[2] isa Integer && args[2] >= 0 && args[2] < 64
+            t1 = _canon(st, t1)
             sh = Int(args[2])
+            if callee === Base.Intrinsics.lshr_int && sh == 1
+                if haskey(st.unsigned_diff, t1)
+                    hi_d, lo_d = st.unsigned_diff[t1]
+                    _tighten_interval!(st, lhs, Int64(0), typemax(Int64))
+                    st.half_diff[lhs] = (hi_d, lo_d)
+                end
+                if haskey(st.nonneg_sum, t1)
+                    a, b = st.nonneg_sum[t1]
+                    _tighten_interval!(st, lhs, Int64(0), typemax(Int64))
+                    if _proves_le(st, a, b)
+                        _add_diff!(st, a, lhs, Int64(0))
+                        _add_diff!(st, lhs, b, Int64(0))
+                        _proves_lt(st, a, b) && _add_diff!(st, lhs, b, Int64(-1))
+                        _proves_diff(st, a, b, Int64(-2)) && _add_diff!(st, a, lhs, Int64(-1))
+                        st.midpoint_upper[lhs] = (a, b)
+                    elseif _proves_le(st, b, a)
+                        _add_diff!(st, b, lhs, Int64(0))
+                        _add_diff!(st, lhs, a, Int64(0))
+                        _proves_lt(st, b, a) && _add_diff!(st, lhs, a, Int64(-1))
+                        _proves_diff(st, b, a, Int64(-2)) && _add_diff!(st, b, lhs, Int64(-1))
+                        st.midpoint_upper[lhs] = (b, a)
+                    end
+                end
+            end
             lo1, hi1 = _get_interval(st, t1)
             if lo1 >= 0
                 _tighten_interval!(st, lhs, lo1 >>> sh, hi1 >>> sh)
                 sh >= 1 && lo1 >= 1 && _add_diff!(st, lhs, t1, Int64(-1))
                 sh >= 1 && lo1 == 0 && _add_diff!(st, lhs, t1, Int64(0))
+            end
+        end
+        return st
+    elseif (callee === Base.Intrinsics.sdiv_int || callee === Base.Intrinsics.checked_sdiv_int ||
+            callee === Base.div) && length(args) == 2 &&
+           _is_int64(ir, args[1]) && _is_int64(ir, args[2])
+        t1, t2 = _val_to_term(args[1]), _val_to_term(args[2])
+        if t1 !== nothing && t2 !== nothing
+            t1, t2 = _canon(st, t1), _canon(st, t2)
+            if t2 isa ConstTerm && t2.val >= 2
+                lo1, hi1 = _get_interval(st, t1)
+                if lo1 >= 0
+                    d = t2.val
+                    _tighten_interval!(st, lhs, div(lo1, d), div(hi1, d))
+                    lo1 >= 1 && _add_diff!(st, lhs, t1, Int64(-1))
+                    lo1 == 0 && _add_diff!(st, lhs, t1, Int64(0))
+                end
+            end
+        end
+        return st
+    elseif callee === Base.midpoint && length(args) == 2 &&
+           _is_int64(ir, args[1]) && _is_int64(ir, args[2])
+        t1, t2 = _val_to_term(args[1]), _val_to_term(args[2])
+        if t1 !== nothing && t2 !== nothing
+            t1, t2 = _canon(st, t1), _canon(st, t2)
+            if _proves_le(st, t1, t2)
+                _add_diff!(st, t1, lhs, Int64(0))
+                _add_diff!(st, lhs, t2, Int64(0))
+                _proves_lt(st, t1, t2) && _add_diff!(st, lhs, t2, Int64(-1))
+                _proves_diff(st, t1, t2, Int64(-2)) && _add_diff!(st, t1, lhs, Int64(-1))
+                _tighten_interval!(st, lhs, _get_interval(st, t1)[1], _get_interval(st, t2)[2])
+                st.midpoint_upper[lhs] = (t1, t2)
             end
         end
         return st
@@ -2013,6 +2714,31 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
             lo2, hi2 = _get_interval(st, c2)
             lo3, hi3 = _get_interval(st, c3)
             _tighten_interval!(st, lhs, min(lo2, lo3), max(hi2, hi3))
+            # Propagate common relational bounds across both branches of `ifelse(cond, c2, c3)`
+            if _is_int64(ir, SSAValue(idx))
+                cand_tgts = Set{AbstractTerm}()
+                push!(cand_tgts, c2)
+                push!(cand_tgts, c3)
+                for ((a, b), _) in st.diffs
+                    (a == c2 || a == c3) && push!(cand_tgts, b)
+                    (b == c2 || b == c3) && push!(cand_tgts, a)
+                end
+                for tgt in cand_tgts
+                    tgt isa ConstTerm && continue
+                    d2 = _best_diff(st, c2, tgt)
+                    d3 = _best_diff(st, c3, tgt)
+                    if d2 !== nothing && d3 !== nothing
+                        dm = max(d2, d3)
+                        dm <= Int64(1024) && _add_diff!(st, lhs, tgt, dm)
+                    end
+                    e2 = _best_diff(st, tgt, c2)
+                    e3 = _best_diff(st, tgt, c3)
+                    if e2 !== nothing && e3 !== nothing
+                        em = max(e2, e3)
+                        em <= Int64(1024) && _add_diff!(st, tgt, lhs, em)
+                    end
+                end
+            end
             if c_fact !== nothing && c_fact[1] === :le && c2 == _canon(st, c_fact[3]) &&
                _proves_diff(st, c3, _canon(st, c_fact[2]), Int64(-1)) &&
                _proves_ge(st, _canon(st, c_fact[2]), typemin(Int64) + 1)
@@ -2149,7 +2875,52 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
         end
     end
 
+    # Capture pre-havoc length info for sound `Base.push!(v::Vector{T}, x)` (strictly concrete
+    # `Vector{T}` with `xT <: T` and standard Base method, preventing user `convert` side effects!)
+    # and inlined `Core.setfield!(v::Vector, :size, tuple(n))` with `0 <= n <= _MAX_DIM`.
+    # SOUNDNESS: Both STILL run full `_havoc_all_heap!` so aliasing vectors & `elem_bounds` are invalidated,
+    # and post-havoc facts are recorded ONLY if `st.h_size` actually incremented!
+    push_vec_term = nothing
+    push_old_len = nothing
+    if callee === Base.push! && length(args) == 2 &&
+       Meta.isexpr(stmt, :invoke) && !isempty(stmt.args) && stmt.args[1] isa Core.CodeInstance
+        vecT_p = try widenconst(argextype(args[1], ir)) catch; Any end
+        if isconcretetype(vecT_p) && vecT_p <: Vector
+            mi_p = get_ci_mi(stmt.args[1]::Core.CodeInstance)
+            if mi_p.def isa Method && mi_p.def.module === Base
+                elT_p = eltype(vecT_p)
+                valT_p = try widenconst(argextype(args[2], ir)) catch; Any end
+                vt_p = _val_to_term(args[1])
+                if valT_p <: elT_p && vt_p !== nothing
+                    push_vec_term = _canon(st, vt_p)
+                    push_old_len = LenTerm(push_vec_term, st.h_size)
+                end
+            end
+        end
+    end
+
+    setfield_vec_term = nothing
+    setfield_new_len = nothing
+    if callee === Core.setfield! && length(args) >= 3 && _is_vector_type(ir, args[1])
+        fld_sf = args[2] isa QuoteNode ? args[2].value : args[2]
+        if fld_sf === :size
+            vt_sf = _val_to_term(args[1])
+            szt_sf = _val_to_term(args[3])
+            if vt_sf !== nothing && szt_sf !== nothing
+                csz_sf = _canon(st, szt_sf)
+                if haskey(st.tuple1_elem, csz_sf)
+                    nt_sf = _canon(st, st.tuple1_elem[csz_sf])
+                    if _proves_ge(st, nt_sf, Int64(0)) && _proves_le(st, nt_sf, ConstTerm(_MAX_DIM))
+                        setfield_vec_term = _canon(st, vt_sf)
+                        setfield_new_len = nt_sf
+                    end
+                end
+            end
+        end
+    end
+
     # Apply the shared sound effect classifier for ALL remaining statements!
+    old_h_size = st.h_size
     eff_kind, info, elT = _classify_stmt_effect(ir, idx)
     if eff_kind === :element_write
         owner = info === nothing ? nothing : _canon(st, info)
@@ -2158,6 +2929,20 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
         _havoc_all_heap!(st, ln, "$info at line $ln is not effect_free and may mutate memory")
         if callee !== nothing && string(callee) == "threading_run"
             push!(warnings, "line $ln: closure boundary (`Threads.@threads`) prevents propagating outer facts; consider extracting a `@contract` kernel function")
+        end
+    end
+
+    # Record post-havoc length effect ONLY if `h_size` actually advanced!
+    if st.h_size > old_h_size
+        if push_vec_term !== nothing && push_old_len !== nothing
+            new_len = LenTerm(push_vec_term, st.h_size)
+            _tighten_interval!(st, new_len, Int64(1), _MAX_ARRAY_LEN)
+            _add_diff!(st, new_len, push_old_len, Int64(1))
+            _add_diff!(st, push_old_len, new_len, Int64(-1))
+        elseif setfield_vec_term !== nothing && setfield_new_len !== nothing
+            new_len = LenTerm(setfield_vec_term, st.h_size)
+            _add_eq!(st, new_len, setfield_new_len)
+            _tighten_interval!(st, new_len, Int64(0), min(_get_interval(st, setfield_new_len)[2], _MAX_DIM))
         end
     end
 
@@ -2324,6 +3109,9 @@ function _handle_nonloop_phis!(bb_idx::Int, st::FactState, ir::IRCode,
                                in_edges::Dict{Tuple{Int, Int}, FactState},
                                dead_edges::Set{Tuple{Int, Int}})
     bb = ir.cfg.blocks[bb_idx]
+    has_catch_pred = 0 in bb.preds
+    live_preds = Int[p for p in bb.preds if p != 0 && !((p, bb_idx) in dead_edges)]
+    int_phi_edge_info = Tuple{Int, Vector{Tuple{Int, AbstractTerm, FactState}}}[]
     for idx in bb.stmts
         phi = ir.stmts.stmt[idx]
         phi isa PhiNode || break
@@ -2357,13 +3145,44 @@ function _handle_nonloop_phis!(bb_idx::Int, st::FactState, ir::IRCode,
             continue
         end
 
-        # 2. Edge-sensitive `Bool` merge `PhiNode` (e.g., `φ (#5 => false, #6 => true)`)!
-        all_bool_consts = all(av -> av[2] isa Bool, assigned)
-        if all_bool_consts
+        # 2. Edge-sensitive `Bool` merge `PhiNode` (handles both `φ(#5 => false, #6 => true)`
+        #    and short-circuit `&&`/`||` merges like `φ(#3 => %8, #4 => false)`)!
+        phi_typ = try widenconst(argextype(SSAValue(idx), ir)) catch; Any end
+        if phi_typ === Bool
+            # SOUNDNESS: require all live predecessors to be assigned (no partial `#undef` merge!)
+            bool_covers_all = !has_catch_pred && all(p -> any(av -> av[1] == p, assigned), live_preds)
+            bool_covers_all || continue
             branches = Tuple{Bool, FactState}[]
-            for (pred, bval) in assigned
+            _, pln = _stmt_line_info(ir, idx, :unknown, 0)
+            for (pred, val) in assigned
                 (pred, bb_idx) in dead_edges && continue
-                push!(branches, (bval::Bool, in_edges[(pred, bb_idx)]))
+                pst = in_edges[(pred, bb_idx)]
+                if val isa Bool
+                    push!(branches, (val::Bool, pst))
+                elseif val isa SSAValue
+                    cf = get(pst.bool_exprs, val.id, nothing)
+                    pb = get(pst.bool_phi_branches, val.id, nothing)
+                    if cf !== nothing
+                        st_t = _copy_state(pst)
+                        _apply_bool_fact!(st_t, cf, true, pln, "phi merge")
+                        push!(branches, (true, st_t))
+                        st_f = _copy_state(pst)
+                        _apply_bool_fact!(st_f, cf, false, pln, "phi merge")
+                        push!(branches, (false, st_f))
+                    elseif pb !== nothing
+                        for (b, bs) in pb
+                            st_b = _copy_state(pst)
+                            _import_pure_facts!(st_b, bs)
+                            push!(branches, (b, st_b))
+                        end
+                    else
+                        push!(branches, (true, pst))
+                        push!(branches, (false, pst))
+                    end
+                else
+                    push!(branches, (true, pst))
+                    push!(branches, (false, pst))
+                end
             end
             !isempty(branches) && (st.bool_phi_branches[idx] = branches)
             continue
@@ -2385,11 +3204,20 @@ function _handle_nonloop_phis!(bb_idx::Int, st::FactState, ir::IRCode,
             continue
         end
 
+        # SOUNDNESS: Only emit relational diffs / coupled `sum_upper` / `int_phi_branches`
+        # if EVERY live predecessor in `bb.preds` is covered by `feasible`! Otherwise a
+        # partial `#undef` merge PHI would bridge `1 <= x <= n` onto paths where `x` is `#undef`!
+        covers_all_live = !has_catch_pred && all(p -> any(e -> e[1] == p, feasible), live_preds)
+        if !covers_all_live
+            continue
+        end
+
         lo_hull = typemax(Int64)
         hi_hull = typemin(Int64)
         any_valid = true
         int_branches = Tuple{AbstractTerm, FactState}[]
-        for (_, val, pst) in feasible
+        edge_terms = Tuple{Int, AbstractTerm, FactState}[]
+        for (pred, val, pst) in feasible
             vt = _val_to_term(val)
             if vt === nothing
                 any_valid = false
@@ -2397,6 +3225,7 @@ function _handle_nonloop_phis!(bb_idx::Int, st::FactState, ir::IRCode,
             end
             cvt = _canon(pst, vt)
             push!(int_branches, (cvt, pst))
+            push!(edge_terms, (pred, cvt, pst))
             vlo, vhi = _get_interval(pst, cvt)
             lo_hull = min(lo_hull, vlo)
             hi_hull = max(hi_hull, vhi)
@@ -2406,6 +3235,7 @@ function _handle_nonloop_phis!(bb_idx::Int, st::FactState, ir::IRCode,
         end
         if any_valid && 2 <= length(int_branches) <= 4
             st.int_phi_branches[idx] = int_branches
+            push!(int_phi_edge_info, (idx, edge_terms))
         end
 
         if any_valid
@@ -2431,6 +3261,38 @@ function _handle_nonloop_phis!(bb_idx::Int, st::FactState, ir::IRCode,
             end
         end
     end
+
+    # 4. Coupled 2-variable `sum_upper` preservation across parallel Int64 merge PHIs in the same BB
+    n_ip = min(length(int_phi_edge_info), 8)
+    for i in 1:n_ip
+        p1, et1 = int_phi_edge_info[i]
+        for j in (i + 1):n_ip
+            p2, et2 = int_phi_edge_info[j]
+            length(et1) == length(et2) || continue
+            # Build map pred -> v2 for et2
+            m2 = Dict{Int, AbstractTerm}(pred => v2 for (pred, v2, _) in et2)
+            all(e -> haskey(m2, e[1]), et1) || continue
+            # Candidate `(u, c)` bounds from the first branch's `sum_upper`
+            _, _, first_pst = et1[1]
+            seen_su = Set{Tuple{AbstractTerm, Int64}}()
+            for (_, (su, sc)) in first_pst.sum_upper
+                (su, sc) in seen_su && continue
+                all_ok = true
+                for (pred, v1, pst) in et1
+                    v2 = m2[pred]
+                    if !_proves_sum_upper(pst, v1, v2, su, sc)
+                        all_ok = false
+                        break
+                    end
+                end
+                if all_ok
+                    push!(seen_su, (su, sc))
+                    _add_sum_upper!(st, SSATerm(p1), SSATerm(p2), su, sc)
+                end
+            end
+        end
+    end
+
     return st
 end
 
@@ -2560,23 +3422,21 @@ function _analyze_ircode(ir::IRCode, m::Union{Method, Nothing}, argtypes::Tuple,
             body_bbs = loop_bodies[bb_idx]
             hblock = ir.cfg.blocks[bb_idx]
 
-            cands = _propose_loop_candidates(ir, bb_idx, body_bbs, st, in_edges)
+            cands = _propose_loop_candidates(ir, bb_idx, body_bbs, st, in_edges, dead_edges)
             base_header_st = _copy_state(st)
             _apply_loop_header_havoc!(base_header_st, ir, bb_idx, body_bbs, fallback_file, fallback_line)
 
             loop_rpo = Int[b for b in rpo if b in body_bbs]
             back_preds = Int[p for p in hblock.preds if p in body_bbs]
 
-            for _iter in 1:4
+            for _iter in 1:8
                 trial_edges = copy(in_edges)
                 trial_dead = copy(dead_edges)
                 trial_stmts = Dict{Int, FactState}()
                 trial_warns = String[]
 
                 hst = _copy_state(base_header_st)
-                for c in cands
-                    _apply_cand!(hst, c)
-                end
+                _apply_all_cands!(hst, cands)
 
                 _run_block!(bb_idx, hst, ir, trial_edges, trial_dead, trial_stmts, fallback_file, fallback_line, trial_warns, arg_terms, nothing; world=world, for_codegen=for_codegen)
 
@@ -2594,8 +3454,10 @@ function _analyze_ircode(ir::IRCode, m::Union{Method, Nothing}, argtypes::Tuple,
 
                 surviving = _InductiveCand[]
                 for c in cands
-                    phi = ir.stmts.stmt[c.phi_id]
-                    phi isa PhiNode || continue
+                    phi1 = ir.stmts.stmt[c.phi1_id]
+                    phi1 isa PhiNode || continue
+                    phi2 = c.phi2_id != 0 ? ir.stmts.stmt[c.phi2_id] : nothing
+                    (c.phi2_id != 0 && !(phi2 isa PhiNode)) && continue
                     all_ok = true
                     for bp in back_preds
                         if !haskey(trial_edges, (bp, bb_idx))
@@ -2603,15 +3465,10 @@ function _analyze_ircode(ir::IRCode, m::Union{Method, Nothing}, argtypes::Tuple,
                             break
                         end
                         bp_st = trial_edges[(bp, bb_idx)]
-                        bval = nothing
-                        for k in 1:length(phi.edges)
-                            if Int(phi.edges[k]) == bp && isassigned(phi.values, k)
-                                bval = _unwrap_trivial_phi(ir, phi.values[k])
-                                break
-                            end
-                        end
-                        bt = bval === nothing ? nothing : _val_to_term(bval)
-                        if bt === nothing || !_check_cand(bp_st, c, bt)
+                        bt1 = _phi_back_term(ir, phi1, bp)
+                        bt2 = phi2 isa PhiNode ? _phi_back_term(ir, phi2, bp) : nothing
+                        if bt1 === nothing || (c.phi2_id != 0 && bt2 === nothing) ||
+                           !_check_cand(bp_st, c, bt1, bt2)
                             all_ok = false
                             break
                         end
@@ -2628,9 +3485,7 @@ function _analyze_ircode(ir::IRCode, m::Union{Method, Nothing}, argtypes::Tuple,
             end
 
             final_hst = _copy_state(base_header_st)
-            for c in get(verified_loop_cands, bb_idx, _InductiveCand[])
-                _apply_cand!(final_hst, c)
-            end
+            _apply_all_cands!(final_hst, get(verified_loop_cands, bb_idx, _InductiveCand[]))
             _run_block!(bb_idx, final_hst, ir, in_edges, dead_edges, stmt_states, fallback_file, fallback_line, warnings, arg_terms, callee_obs; world=world, for_codegen=for_codegen)
         else
             if !haskey(loop_bodies, bb_idx)

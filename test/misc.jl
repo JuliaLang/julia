@@ -2060,9 +2060,10 @@ end
         @test bare_err isa LoadError && bare_err.error isa ContractDefinitionError
         @test occursin("((q, r),) ->", bare_err.error.msg)
 
-        # Clean `ClauseMeta.expr_str` (no LineNumberNode / `begin ... end` clutter)
+        # Clean `ClauseMeta.expr_str` (no LineNumberNode / `begin ... end` clutter, `@old(...)` preserved intact)
         @test contract_of(which(clamped_add, (Int, Int))).ensures[1].expr_str == "r -> r >= x"
         @test contract_of(which(my_divrem, (Int, Int))).ensures[1].expr_str == "((q, r),) -> q * b + r == a"
+        @test contract_of(which(push_unique!, (Vector{Int}, Int))).ensures[1].expr_str == "length(v) <= @old(length(v)) + 1"
 
         # `@old` immutability checks on snapshot helpers
         struct _ImmBox
@@ -2228,6 +2229,7 @@ end
         end
 
         rep_pg = @test_verified perm_gather!(Vector{Float64}, Vector{Float64}, Vector{Int})
+        @test contract_of(which(perm_gather!, (Vector{Float64}, Vector{Float64}, Vector{Int}))).ensures[1].expr_str == "length(y) == @old(length(y))"
         @test any(o -> o.kind === :ensures && o.status === :proved, rep_pg.obligations)
         @test_verified perm_gather_int_noalias!(Vector{Int}, Vector{Int}, Vector{Int})
         @test_verified slice_sum(Vector{Float64}, Int, Int)
@@ -2455,6 +2457,44 @@ end
         s_float_nan_pred(v::Vector{Int}, i::Int, x::Float64) = @inbounds v[i]
         @contract s_float_nan_pred(v::Vector{Int}, i::Int, x::Float64) @requires(i >= 1 && !(x < i) && !(length(v) < x))
 
+        # Soundness traps for constant-offset overflow, `push!` aliasing, and broken 2-var loops
+        s_off_ovf_req(v::Vector{Int}, hi::Int, lo::Int) = @inbounds v[lo]
+        @contract s_off_ovf_req(v::Vector{Int}, hi::Int, lo::Int) begin
+            @requires hi >= 0 && hi + 1 <= lo && lo <= length(v)
+        end
+        s_off_ovf_ens(lo::Int, hi::Int) = lo
+        @contract s_off_ovf_ens(lo::Int, hi::Int) begin
+            @requires lo <= hi
+            @ensures r -> r <= hi + 1
+        end
+        function s_push_alias_elem!(x::Vector{Int}, y::Vector{Int}, perm::Vector{Int})
+            push!(y, 10^9)
+            return length(perm) >= 1 ? (@inbounds x[perm[1]]) : 0
+        end
+        @contract s_push_alias_elem!(x::Vector{Int}, y::Vector{Int}, perm::Vector{Int}) begin
+            @requires checkbounds(Bool, x, perm)
+        end
+        function s_bad_reverse_step!(v::Vector{Float64}, s::Int, n::Int)
+            if s < n
+                (1 <= s <= length(v)) || throw(BoundsError(v, s))
+                (1 <= n <= length(v)) || throw(BoundsError(v, n))
+                r = n
+                @inbounds for i in s:Base.midpoint(s, n - 1)
+                    v[i], v[r] = v[r], v[i]
+                    r -= 2
+                end
+            end
+            return v
+        end
+        function s_bad_filter_step!(a::Vector{Int})
+            j = 1
+            for x in a
+                @inbounds a[j] = x
+                j += 2
+            end
+            return a
+        end
+
         @test all(s -> s.status !== :proved, audit_inbounds(s_setfield_resize, (Vector{Int},)).sites)
         @test count(s -> s.status === :proved, audit_inbounds(s_cond_checkbounds, (Bool, Vector{Float64}, Vector{Int})).sites) <= 1
         @test all(s -> s.status !== :proved, audit_inbounds(s_while_true_empty, (Vector{Int},)).sites)
@@ -2467,15 +2507,121 @@ end
         @test_throws ErrorException @test_verified s_memref_skip(Memory{Int}, Int)
         @test all(s -> s.status !== :proved, audit_inbounds(s_custom_setindex, (Vector{Int},)).sites)
         @test all(s -> s.status !== :proved, audit_inbounds(s_float_nan_pred, (Vector{Int}, Int, Float64)).sites)
+        @test all(s -> s.status !== :proved, audit_inbounds(s_off_ovf_req, (Vector{Int}, Int, Int)).sites)
+        @test any(o -> o.kind === :ensures && o.status === :failed, verify(s_off_ovf_ens, (Int, Int)).obligations)
+        rep_pae = audit_inbounds(s_push_alias_elem!, (Vector{Int}, Vector{Int}, Vector{Int}))
+        @test length(rep_pae.sites) == 2 && count(s -> s.status === :proved, rep_pae.sites) == 1 && any(s -> s.status === :needs_precondition, rep_pae.sites)
+        @test any(s -> s.status !== :proved, audit_inbounds(s_bad_reverse_step!, (Vector{Float64}, Int, Int)).sites)
+        @test any(s -> s.status !== :proved, audit_inbounds(s_bad_filter_step!, (Vector{Int},)).sites)
 
-        # Real Base Phase 0 @inbounds auditing
+        # Constant-offset `@requires`/`@ensures` & `Base.push!` length effect
+        function offset_range_get(v::Vector{Int}, lo::Int, hi::Int)
+            lo <= hi && return @inbounds v[lo]
+            return 0
+        end
+        @contract offset_range_get(v::Vector{Int}, lo::Int, hi::Int) begin
+            @requires 1 <= lo && hi <= length(v) && lo <= hi + 1
+        end
+        @test_verified offset_range_get(Vector{Int}, Int, Int)
+
+        push_and_get_last!(v::Vector{Int}, x::Int) = (push!(v, x); @inbounds v[length(v)])
+        @contract push_and_get_last!(v::Vector{Int}, x::Int) begin
+            @ensures length(v) == @old(length(v)) + 1
+        end
+        @test contract_of(which(push_and_get_last!, (Vector{Int}, Int))).ensures[1].expr_str == "length(v) == @old(length(v)) + 1"
+        @test_verified push_and_get_last!(Vector{Int}, Int)
+
+        # Real Base & Compiler Phase 0 @inbounds auditing and contract verification
         @test all(s -> s.status === :proved, audit_inbounds(Base.map!, (typeof(sin), Vector{Float64}, Vector{Float64})).sites)
         @test all(s -> s.status === :proved, audit_inbounds(Base.invperm, (Vector{Int},)).sites)
         @test all(s -> s.status === :proved, audit_inbounds(Base.sum, (Vector{Float64},)).sites)
         @test all(s -> s.status === :proved, audit_inbounds(Base.minimum, (Vector{Float64},)).sites)
         @test all(s -> s.status === :proved, audit_inbounds(Base.maximum, (Vector{Float64},)).sites)
         @test all(s -> s.status === :proved, audit_inbounds(Base.extrema, (Vector{Int},)).sites)
+        rep_flt = audit_inbounds(Base.filter!, (typeof(isodd), Vector{Int}))
+        @test !isempty(rep_flt.sites) && all(s -> s.status === :proved, rep_flt.sites)
+        rep_rev = audit_inbounds(Base.reverse!, (Vector{Float64}, Int, Int))
+        @test length(rep_rev.sites) == 4 && all(s -> s.status === :proved, rep_rev.sites)
         @test any(s -> s.status === :needs_precondition, audit_inbounds(Base.mapreduce_impl, (typeof(identity), typeof(Base.add_sum), Vector{Float64}, Int, Int, Int)).sites)
+
+        @contract Base.searchsortedfirst(v::AbstractVector, x, lo::T, hi::T, o::Base.Order.Ordering) where T<:Integer begin
+            @requires 1 <= lo && hi <= length(v) && lo <= hi + 1
+            @ensures r -> lo <= r && r <= hi + 1
+        end
+        rep_bsf = @test_verified Base.searchsortedfirst(Vector{Int}, Int, Int, Int, Base.Order.ForwardOrdering)
+        @test any(o -> o.kind === :ensures && o.status === :proved, rep_bsf.obligations)
+
+        CC_active = parentmodule(Base.Experimental.Contracts._verifier_module())
+        @contract CC_active.searchsortedfirst(v::AbstractVector, x, lo::T, hi::T, o::Base.Order.Ordering) where T<:Integer begin
+            @requires 1 <= lo && hi <= length(v) && lo <= hi + 1
+            @ensures r -> lo <= r && r <= hi + 1
+        end
+        rep_csf = @test_verified CC_active.searchsortedfirst(Vector{Int}, Int, Int, Int, Base.Order.ForwardOrdering)
+        @test any(o -> o.kind === :ensures && o.status === :proved, rep_csf.obligations)
+
+        @contract CC_active.heappush!(xs::Vector, x, o::Base.Order.Ordering) begin
+            @ensures length(xs) == @old(length(xs)) + 1
+        end
+        rep_hp = @test_verified CC_active.heappush!(Vector{Int}, Int, Base.Order.ForwardOrdering)
+        @test count(o -> o.kind === :boundscheck && o.status === :proved, rep_hp.obligations) == 4
+        @test any(o -> o.kind === :ensures && o.status === :proved, rep_hp.obligations)
+
+        # Round-3 Claude soundness regressions (all 6 MUST NOT be :proved!)
+        function s_oob_dim(A::Matrix{Int}, v::Vector{Int})
+            n = size(A, 1) + 2
+            n <= length(v) || return 0
+            return @inbounds v[n]
+        end
+        function s_oob_negmin(v::Vector{Int}, x::Int)
+            x >= 1 || return 0
+            y = x + typemin(Int)
+            y <= length(v) || return 0
+            return @inbounds v[x]
+        end
+        function s_oob_partial_loop(v::Vector{Int}, n::Int, c::Bool, k::Int)
+            n <= length(v) || return 0
+            s = 0; i = 0
+            if c
+                n >= 1 || return 0
+                x = n
+            else
+                x = nothing
+            end
+            while i < k
+                s += @inbounds v[n]
+                i += 1
+            end
+            return x === nothing ? s : s + x
+        end
+        function s_oob_undef_merge(v::Vector{Int}, n::Int, c::Int)
+            n <= length(v) || return 0
+            if c == 1
+                n >= 1 || return 0
+                x = 1
+            elseif c == 2
+                n >= 1 || return 0
+                x = n
+            end
+            s = @inbounds v[n]
+            return (c == 1 || c == 2) ? s + x : s
+        end
+        function s_stale_checkbounds(v::Vector{Int}, i::Int)
+            b = checkbounds(Bool, v, i)
+            empty!(v)
+            return b ? (@inbounds v[i]) : 0
+        end
+        function s_stale_checkbounds_phi(v::Vector{Int}, i::Int, flag::Bool)
+            b = flag && checkbounds(Bool, v, i)
+            empty!(v)
+            return b ? (@inbounds v[i]) : 0
+        end
+
+        @test all(s -> s.status !== :proved, audit_inbounds(s_oob_dim, (Matrix{Int}, Vector{Int})).sites)
+        @test all(s -> s.status !== :proved, audit_inbounds(s_oob_negmin, (Vector{Int}, Int)).sites)
+        @test all(s -> s.status !== :proved, audit_inbounds(s_oob_partial_loop, (Vector{Int}, Int, Bool, Int)).sites)
+        @test all(s -> s.status !== :proved, audit_inbounds(s_oob_undef_merge, (Vector{Int}, Int, Int)).sites)
+        @test all(s -> s.status !== :proved, audit_inbounds(s_stale_checkbounds, (Vector{Int}, Int)).sites)
+        @test all(s -> s.status !== :proved, audit_inbounds(s_stale_checkbounds_phi, (Vector{Int}, Int, Bool)).sites)
 
         # Task-local verify stack safety across concurrent tasks
         tasks = [Threads.@spawn verify(m_hist!, (Vector{Int}, Vector{Int}, Int, Int)) for _ in 1:4]
