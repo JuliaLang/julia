@@ -2801,7 +2801,7 @@ function cfg_simplify!(ir::IRCode)
                                     val = process_phinode_value(phi.values, old_index, late_fixup, already_inserted, compact.result_idx, ssa_rename, used_ssas, new_new_used_ssas, true, nothing)
                                     for p in 1:np
                                         push!(values, val)
-                                        p > 2 && count_added_node!(compact, val)
+                                        p > 1 && count_added_node!(compact, val)
                                     end
                                 else
                                     resize!(values, length(values)+np)

@@ -2744,3 +2744,28 @@ end
 @test lift_single_value_phi(1) === 1
 @test lift_single_value_phi(2) === nothing
 @test lift_single_value_phi(3) === 3
+
+@testset "cfg_simplify! phi edge count" begin
+    # cfg_simplify! must count every expanded PhiNode edge so simple_dce! does not delete live defs
+    r = Ref(0)
+    side1 = @noinline () -> (r[] += 1; nothing)
+    side2 = @noinline () -> (r[] += 2; nothing)
+    getbool = @noinline (n::Int) -> (r[] += n; isodd(n))
+    callee = @inline function (b::Bool, n::Int)
+        x = true
+        y = false
+        while n > 0
+            n -= 1
+            y = x
+            x = getbool(n)
+            b ? side1() : side2()
+        end
+        y && @goto done
+        @label done
+        return x
+    end
+    outer(b::Bool, n::Int) = callee(b, n)
+    src = code_typed1(outer, (Bool, Int))
+    ret = last(src.code)
+    @test ret isa Core.ReturnNode && ret.val isa Core.SSAValue && src.ssavaluetypes[ret.val.id] === Bool
+end
