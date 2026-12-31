@@ -258,11 +258,11 @@
       "mwe": "module Bug001; @noinline f_two_args(a::Int, z::Int) = (z == -1 && error(); a == 0); @noinline always_throw_on_zero(x::Int) = (x == 0 && error(\"boom\"); x); @noinline id_bool(c::Bool, n::Int) = (n == -1 && error(); c); Base.@assume_effects :terminates_locally @inline function callee(x::Int, n::Int); for _ in 1:n end; z = always_throw_on_zero(x); for k in 1:n; c = f_two_args(x, z); c && always_throw_on_zero(n); r = id_bool(c, n); k == n && return r; z = always_throw_on_zero(x); end; error(\"done\"); end; outer(n::Int) = callee(0, n); end; Base.return_types(Bug001.outer, (Int,)) # returns Any[Bool] instead of Any[Union{}]",
       "suspected_root_cause": "kill_def_use! loops `while idx < lastindex(range)` where `idx` is an absolute index into `tpdum.data` (starting at `first(range)`), but `lastindex(range)` is the length of `range` rather than `last(range)`. When `first(range) > length(range)`, the shift loop never runs and `0` is written mid-slice, causing `getindex(tpdum, def)` to stop early and drop all remaining uses.",
       "dev_status": {
-        "status": "branch_committed",
+        "status": "pr_draft",
         "branch": "fix-kill-def-use",
-        "commit": "11e2ab82ef",
-        "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-kill-def-use` (11e2ab82ef): Compiler: Fix `kill_def_use!` loop bound in `TwoPhaseDefUseMap`"
+        "commit": "bc3b012ed9",
+        "pr": "https://github.com/JuliaLang/julia/pull/66366",
+        "notes": "Draft PR opened (https://github.com/JuliaLang/julia/pull/66366, label `low priority CI`), Claude-reviewed on `fix-kill-def-use` (bc3b012ed9): Compiler: Fix `kill_def_use!` loop bound in `TwoPhaseDefUseMap`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -291,11 +291,11 @@
       "mwe": "const R = Ref(0); @noinline side1() = (R[] += 1; nothing); @noinline side2() = (R[] += 2; nothing); @noinline getbool(n::Int) = (R[] += n; isodd(n)); @inline function callee002(b::Bool, n::Int); x = true; y = false; while n > 0; n -= 1; y = x; x = getbool(n); if b; side1(); else; side2(); end; end; if y; @goto done; end; @label done; return x; end; outer002(b::Bool, n::Int) = callee002(b, n); outer002(true, 1) # INSTANT SIGILL (signal 4: Illegal instruction, exit 132)!",
       "suspected_root_cause": "When expanding a PhiNode edge from a dropped multi-predecessor empty block (`new_edge == -3`, `np >= 2`), `p > 2 && count_added_node!(compact, val)` skips counting the second predecessor edge (should be `p > 1`). `used_ssas` is undercounted by 1 per expanded edge, so subsequent `simple_dce!` deletes a live SSA definition.",
       "dev_status": {
-        "status": "branch_committed",
+        "status": "pr_draft",
         "branch": "fix-compiler-ssair-passes",
         "commit": "c33477f929",
-        "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-ssair-passes` (c33477f929): Compiler: Count all expanded `PhiNode` edges in `cfg_simplify!`"
+        "pr": "https://github.com/JuliaLang/julia/pull/66368",
+        "notes": "Draft PR opened (https://github.com/JuliaLang/julia/pull/66368, label `low priority CI`), Claude-reviewed on `fix-compiler-ssair-passes` (c33477f929): Compiler: Count all expanded `PhiNode` edges in `cfg_simplify!`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -326,11 +326,11 @@
       "mwe": "using Test; f003a(xs::Vector{Any}) = typeassert((1, xs...), Tuple{Int, String}); f003b(r::Ref{Any}) = typeassert((1, r[]), Tuple{T, T} where T); @inferred f003a(Any[\"a\"]) # FAILS: Tuple{Int64, Vararg}; @inferred f003b(Ref{Any}(2)) # FAILS: Tuple{Int64, Any}",
       "suspected_root_cause": "tmeet on PartialStruct copies trailing Vararg fields verbatim (ignoring the intersected target type `ti`) and calls `getfield_tfunc(lattice, t, Const(i))` using the original `t` instead of `ti`, violating the lattice meet law `tmeet(L, v, t) \u2291 t`.",
       "dev_status": {
-        "status": "branch_committed",
+        "status": "pr_draft",
         "branch": "fix-compiler-inference-misc",
         "commit": "4f5cf734a9",
-        "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-inference-misc` (4f5cf734a9): Compiler: Preserve lattice meet law for `PartialStruct` tuples in `tmeet`"
+        "pr": "https://github.com/JuliaLang/julia/pull/66371",
+        "notes": "Draft PR opened (https://github.com/JuliaLang/julia/pull/66371, label `low priority CI`), Claude-reviewed on `fix-compiler-inference-misc` (4f5cf734a9): Compiler: Preserve lattice meet law for `PartialStruct` tuples in `tmeet`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -1929,11 +1929,11 @@
       "mwe": "using Base.ScopedValues, Test; const SV52 = ScopedValue(1); f052() = @with SV52 => 2 Core.current_scope(); Base.return_types(f052, ()) # Any[Any] instead of Any[Base.Scope]; @inferred f052() # FAILS",
       "suspected_root_cause": "`foreach_ssavalue_use` (`utilities.jl:352-370`) omits `EnterNode.scope` (as well as `PiNode`/`UpsilonNode`/`PhiCNode`), so `record_ssa_assign!` never re-enqueues blocks whose `EnterNode` consumes a widened scope SSAValue and `call_result_unused` falsely marks scope producers unused.",
       "dev_status": {
-        "status": "branch_committed",
+        "status": "pr_draft",
         "branch": "fix-compiler-enternode",
         "commit": "3839f139b8",
-        "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-enternode` (3839f139b8): Compiler: Visit `EnterNode.scope` in `foreach_ssavalue_use`"
+        "pr": "https://github.com/JuliaLang/julia/pull/66367",
+        "notes": "Draft PR opened (https://github.com/JuliaLang/julia/pull/66367, label `low priority CI`), Claude-reviewed on `fix-compiler-enternode` (3839f139b8): Compiler: Visit `EnterNode.scope` in `foreach_ssavalue_use`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -1963,18 +1963,18 @@
       "mwe": "using Base.ScopedValues; const SV53 = ScopedValue{Any}(0); mutable struct Flag53; val::Bool; end; @noinline function f053(r::Flag53, b::Flag53, c::Flag53); @label top; if (while r.val; @with SV53 => 1 begin; if b.val; break _ 42; end; break; end; end) !== nothing; b.val = false; if c.val; c.val = false; @goto top; end; return 999; end; return 0; end; @noinline stomp53(n::Int, v::UInt64) = n > 0 ? Core.Intrinsics.add_int(ntuple(_ -> v, 16)[1], stomp53(n - 1, v)) : UInt64(0); @noinline driver53(r, b, c, v) = (stomp53(4, v); f053(r, b, c)); r, b, c = Flag53(true), Flag53(false), Flag53(false); driver53(r, b, c, UInt64(0)); (driver53(r, b, c, UInt64(0)), driver53(r, b, c, UInt64(0x0101010101010101))) # returns (0, 999) \u2014 reads uninitialized stack memory!",
       "suspected_root_cause": "`slot2ssa.jl:561` and `:815` call `block_for_inst(cfg, stmt.catch_dest)` without checking `catch_dest != 0`; `block_for_inst(cfg, 0)` returns `1`, falsely registering entry BB #1 as a catch entry block.",
       "dev_status": {
-        "status": "branch_committed",
-        "branch": "fix-compiler-enternode",
-        "commit": "27052b014f",
+        "status": "held_back_keno_overlap",
+        "branch": null,
+        "commit": null,
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-enternode` (27052b014f): Compiler: Ignore `EnterNode` with `catch_dest == 0` in `construct_ssa!`"
+        "notes": "Excluded from PR opening: already fixed in KenoAIStaging/julia@60779d0a (`slot2ssa: Fix crashes and wrong values with a @with that can't throw`) on `next`."
       },
       "upstream_tracking": {
         "known_issue": null,
-        "keno_ai_bugs_list": false,
-        "keno_branch": null,
+        "keno_ai_bugs_list": true,
+        "keno_branch": "https://github.com/KenoAIStaging/julia/commit/60779d0a",
         "related_issues": [],
-        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "notes": "Already fixed in KenoAIStaging/julia@60779d0a (`slot2ssa: Fix crashes and wrong values with a @with that can't throw`) on `next`. Held back from PR opening.",
         "last_checked": "2026-12-31",
         "open_prs": []
       }
@@ -2247,11 +2247,11 @@
       "mwe": "using Test; Base.@nospecializeinfer Base.@constprop :aggressive @noinline function f062(a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18,a19,a20,a21,a22,a23,a24,a25,a26,a27,a28,a29,a30,a31,@nospecialize(a32),a33); return a33 === 1 ? 1 : \"no\"; end; g062(x) = f062(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,x,1); @inferred g062(1) # FAILS: Union{Int64, String} instead of Int64 (passes if @nospecialize is on a31)",
       "suspected_root_cause": "`method.nospecialize` is `Int32`; when bit 31 is set (`0x80000000`), `method.nospecialize & (1 << (i_arg - 1))` sign-extends `Int32` to `Int64` (`0xffffffff80000000`), matching bits 32..63 instead of guarding `i_arg <= 32`.",
       "dev_status": {
-        "status": "branch_committed",
+        "status": "pr_draft",
         "branch": "fix-compiler-inference-misc",
         "commit": "a633d7ff94",
-        "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-inference-misc` (a633d7ff94): Compiler: Bound bit shift in `get_nospecializeinfer_argtypes` to 32 bits"
+        "pr": "https://github.com/JuliaLang/julia/pull/66371",
+        "notes": "Draft PR opened (https://github.com/JuliaLang/julia/pull/66371, label `low priority CI`), Claude-reviewed on `fix-compiler-inference-misc` (a633d7ff94): Compiler: Bound bit shift in `get_nospecializeinfer_argtypes` to 32 bits"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4195,11 +4195,11 @@
       "mwe": "mutable struct M2; x::Int; end; @noinline mutate2!(m::M2) = (m.x = 99; nothing); function sroa_intermediary_bug(b::Bool, y::Int); m = M2(1); wrap = (m, y); m_alias = wrap[1]; m2 = Core.ifelse(b, m, m_alias); t = (getfield(m2, :x), y); mutate2!(m); return m.x + getfield(t, 2); end; sroa_intermediary_bug(true, 10) # returns 11 instead of 109!",
       "suspected_root_cause": "After `simple_dce!`, `sroa_pass!` filters erased statements from `defuse.uses` but not from `intermediaries`. `sroa_mutables!` then under-counts `nuses_total` by 1 per dead intermediary, canceling out the escaping `mutate2!(m)` call and forwarding stale `1`.",
       "dev_status": {
-        "status": "branch_committed",
+        "status": "pr_draft",
         "branch": "fix-compiler-ssair-passes",
         "commit": "cef2ff4f43",
-        "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-ssair-passes` (cef2ff4f43): Compiler: Filter DCE'd intermediaries in `sroa_pass!`"
+        "pr": "https://github.com/JuliaLang/julia/pull/66368",
+        "notes": "Draft PR opened (https://github.com/JuliaLang/julia/pull/66368, label `low priority CI`), Claude-reviewed on `fix-compiler-ssair-passes` (cef2ff4f43): Compiler: Filter DCE'd intermediaries in `sroa_pass!`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4227,11 +4227,11 @@
       "mwe": "using Base.ScopedValues; const SV = ScopedValue(0); single_with_sv(s2::ScopedValue{Int}) = @with SV => 1 s2 => 2 SV[]; single_with_sv(SV) # returns 1 instead of 2! Also `f_pd(k::Symbol) = (d = Base.PersistentDict(:a => 1); d = Base.PersistentDict(d, k => 2); d[:a]); f_pd(:a)` returns 1 instead of 2",
       "suspected_root_cause": "`keyvalue_predecessors` only checks `set_key === key || egal_tfunc(...) == Const(true)` and otherwise unconditionally skips past `KeyValue.set(collection, set_key, val)` even when `set_key` may alias `key`, forwarding the stale earlier value.",
       "dev_status": {
-        "status": "branch_committed",
+        "status": "pr_draft",
         "branch": "fix-compiler-ssair-passes",
         "commit": "c1f0006862",
-        "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-ssair-passes` (c1f0006862): Compiler: Stop `keyvalue_predecessors` on potentially-aliasing `KeyValue.set`"
+        "pr": "https://github.com/JuliaLang/julia/pull/66368",
+        "notes": "Draft PR opened (https://github.com/JuliaLang/julia/pull/66368, label `low priority CI`), Claude-reviewed on `fix-compiler-ssair-passes` (c1f0006862): Compiler: Stop `keyvalue_predecessors` on potentially-aliasing `KeyValue.set`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4259,18 +4259,18 @@
       "mwe": "@inline function f_upsilon(c::Int, x::Int); y = 0; try getfield((1, 2), x); y = c; getfield((1,), x) catch; return y end; return y + x; end; g_upsilon(x::Int) = f_upsilon(42, x); g_upsilon(2) # returns 0 instead of 42 (invalid PhiCNode referencing literal 42)",
       "suspected_root_cause": "`UpsilonNode` carries `IR_FLAGS_REMOVABLE`, so `reprocess_instruction!` overwrites `UpsilonNode(c)` with `quoted(42)` when refined to `Const(42)`, breaking the referencing `PhiCNode` so codegen drops the store.",
       "dev_status": {
-        "status": "branch_committed",
-        "branch": "fix-compiler-irinterp",
-        "commit": "a2139ab10f",
+        "status": "held_back_keno_overlap",
+        "branch": null,
+        "commit": null,
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-irinterp` (a2139ab10f): Compiler: Preserve `UpsilonNode` statements in `irinterp`"
+        "notes": "Excluded from PR opening: already fixed in KenoAIStaging/julia@e3819683 (`fix/irinterp-upsilon`) on `next`."
       },
       "upstream_tracking": {
         "known_issue": null,
         "keno_ai_bugs_list": true,
         "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/irinterp-upsilon",
         "related_issues": [],
-        "notes": "Fixed in Keno's list (`fix/irinterp-upsilon`).",
+        "notes": "Already fixed in KenoAIStaging/julia@e3819683 (`fix/irinterp-upsilon`) on `next`. Held back from PR opening.",
         "last_checked": "2026-12-31",
         "open_prs": []
       }
@@ -4386,11 +4386,11 @@
       "mwe": "Base.@constprop :aggressive Base.@assume_effects :total @inline f_sc_fcall(x::Ref{T}, n::Int, p::Ptr{Cvoid}) where {T} = n == 1 ? ccall(:memcpy, Ptr{T}, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), p, p, Csize_t(0)) : Ptr{Nothing}(p); caller_fcall(x::Ref, p::Ptr{Cvoid}) = invoke(f_sc_fcall, Tuple{Ref, Int, Ptr{Cvoid}}, x, 1, p); (v -> caller_fcall(v[1], C_NULL))(Ref[Ref(1)]) # crashes ccall with unbound Ptr{<:T}; @cfunction variant materializes runtime value with Base.has_free_typevars(typeof(p)) === true",
       "suspected_root_cause": "`handle_invoke_call!` calls `semiconcrete_result_item` without checking `validate_sparams(mi.sparam_vals)`, leaving raw unbound `TypeVar`s in `:foreigncall`/`:cfunction` IR.",
       "dev_status": {
-        "status": "branch_committed",
+        "status": "pr_draft",
         "branch": "fix-compiler-inference-misc",
         "commit": "4b11c09672",
-        "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-inference-misc` (4b11c09672): Compiler: Validate sparams in `semiconcrete_result_item`"
+        "pr": "https://github.com/JuliaLang/julia/pull/66371",
+        "notes": "Draft PR opened (https://github.com/JuliaLang/julia/pull/66371, label `low priority CI`), Claude-reviewed on `fix-compiler-inference-misc` (4b11c09672): Compiler: Validate sparams in `semiconcrete_result_item`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4480,11 +4480,11 @@
       "mwe": "@noinline bug_bitsizeof(v::Vector{Union{Type{Int64}, Int32}}) = Core.bitsizeof(v[1]); bug_bitsizeof(Union{Type{Int64}, Int32}[Int32(0)]) # returns 64 instead of 32",
       "suspected_root_cause": "`bitsizeof_tfunc` does not split `Union` arguments and relies on `instanceof_tfunc`, which drops the non-`Type` `Int32` arm and folds to `Const(64)` even though `Core.bitsizeof` accepts primitive instances.",
       "dev_status": {
-        "status": "branch_committed",
+        "status": "pr_draft",
         "branch": "fix-compiler-tfuncs",
         "commit": "534c875b4d",
-        "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (534c875b4d): Compiler: Split `Union` arguments in `bitsizeof_tfunc`"
+        "pr": "https://github.com/JuliaLang/julia/pull/66370",
+        "notes": "Draft PR opened (https://github.com/JuliaLang/julia/pull/66370, label `low priority CI`), Claude-reviewed on `fix-compiler-tfuncs` (534c875b4d): Compiler: Split `Union` arguments in `bitsizeof_tfunc`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4580,18 +4580,18 @@
       "mwe": "Base.@assume_effects :terminates_locally @inline function two_loops_and(n::Int, y::Bool); s = 0; for j in 1:n; s += j; end; a = y; for i in 1:s; a = a & y; end; a; end; caller(n::Int) = two_loops_and(n, false); caller(5) # hangs forever at 100% CPU during compilation!",
       "suspected_root_cause": "In `reprocess_instruction!`, the `if isa(rt, Const)` branch unconditionally returns `true` even when `inst[:type]` was already `rt`, causing Slow Path Phase 2 def-use cycles to re-enqueue infinitely.",
       "dev_status": {
-        "status": "branch_committed",
-        "branch": "fix-compiler-irinterp",
-        "commit": "31d5030d28",
+        "status": "held_back_keno_overlap",
+        "branch": null,
+        "commit": null,
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-irinterp` (31d5030d28): Compiler: Avoid infinite loop on `Const` cycles in `irinterp`"
+        "notes": "Excluded from PR opening: already fixed in KenoAIStaging/julia@9bd57401 (`fix/irinterp-hang`) on `next`."
       },
       "upstream_tracking": {
         "known_issue": null,
         "keno_ai_bugs_list": true,
         "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/irinterp-hang",
         "related_issues": [],
-        "notes": "Fixed in Keno's list (`fix/irinterp-hang`).",
+        "notes": "Already fixed in KenoAIStaging/julia@9bd57401 (`fix/irinterp-hang`) on `next`. Held back from PR opening.",
         "last_checked": "2026-12-31",
         "open_prs": []
       }
@@ -4611,18 +4611,18 @@
       "mwe": "f_isdef_bool(a::Int) = isdefined(Ref(a), :x, true); f_isdef_bool(1) # returns true instead of TypeError; f_getfield5(a::Int, b::Int) = try getfield((a, b), 1, :monotonic, :not_atomic) catch e; typeof(e) end # code_typed emits unreachable (deleted throw -> UB!)",
       "suspected_root_cause": "`sroa_pass!` reads `field_ordering` from `stmt.args[5]` (the boundscheck slot) for 5-arg `getfield` and treats a `Bool` 3rd arg to `isdefined` as `:unspecified`.",
       "dev_status": {
-        "status": "branch_committed",
-        "branch": "fix-compiler-ssair-passes",
-        "commit": "bc8edc6a1d",
+        "status": "held_back_keno_overlap",
+        "branch": null,
+        "commit": null,
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-ssair-passes` (bc8edc6a1d): Compiler: Fix 5-arg `getfield` and 4-arg `isdefined` checks in `sroa_pass!`"
+        "notes": "Excluded from PR opening: already fixed in KenoAIStaging/julia@02391b2c (`fix/sroa-order-argument`) on `next`."
       },
       "upstream_tracking": {
         "known_issue": "https://github.com/KenoAIStaging/julia/issues/30",
         "keno_ai_bugs_list": true,
         "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/sroa-order-argument",
         "related_issues": [],
-        "notes": "Tracked in KenoAIStaging/julia#30 and fixed in `fix/sroa-order-argument`.",
+        "notes": "Already fixed in KenoAIStaging/julia@02391b2c (`fix/sroa-order-argument`) on `next`. Held back from PR opening.",
         "last_checked": "2026-12-31",
         "open_prs": []
       }
@@ -4642,18 +4642,18 @@
       "mwe": "struct S1 end; struct S2 end; struct S3 end; function f_local_ref(k::Int); r::Base.RefValue = k == 1 ? Ref(1) : k == 2 ? Ref(1.0) : k == 3 ? Ref(S1()) : k == 4 ? Ref(S2()) : Ref(S3()); setfield!(r, :x, \"not an Int\"); :did_not_throw; end; f_local_ref(1) # returns :did_not_throw instead of TypeError!",
       "suspected_root_cause": "For `UnionAll` `s0` (like `Base.RefValue`), `fieldtype(s0, :x)` returns the upper bound `Any`, so `v \u2291 fieldtype(s0, :x)` passes for any `v` and falsely certifies `setfield!` as `nothrow = true`.",
       "dev_status": {
-        "status": "branch_committed",
-        "branch": "fix-compiler-tfuncs",
-        "commit": "3fd23d2869",
+        "status": "held_back_keno_overlap",
+        "branch": null,
+        "commit": null,
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (3fd23d2869): Compiler: Reject parametric fields of `UnionAll` structs in `setfield!_nothrow`"
+        "notes": "Excluded from PR opening: already fixed in KenoAIStaging/julia@5c944125 (`fix/inference-field-upper-bound`) on `next`."
       },
       "upstream_tracking": {
         "known_issue": null,
-        "keno_ai_bugs_list": false,
-        "keno_branch": null,
+        "keno_ai_bugs_list": true,
+        "keno_branch": "https://github.com/KenoAIStaging/julia/commit/5c944125",
         "related_issues": [],
-        "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
+        "notes": "Already fixed in KenoAIStaging/julia@5c944125 (`fix/inference-field-upper-bound`) on `next`. Held back from PR opening.",
         "last_checked": "2026-12-31",
         "open_prs": []
       }
@@ -4674,11 +4674,11 @@
       "mwe": "f_union(v::Vector{Any}) = (Union{v[1]}; :ok); f_union(Any[1]) # returns :ok instead of TypeError; g_union(v::Vector{Union{Int, typeof(Union{})}}) = Union{v[1]}; g_union(Union{Int, typeof(Union{})}[1]) # returns Union{} instead of TypeError",
       "suspected_root_cause": "For 1-arg `Union{x}`, `apply_type_tfunc` returns `tmeet(widenconst(x), Union{Type, TypeVar})` (not `=== Type`), so `apply_type_nothrow` hits `(headtype === Union) && return true` without checking `argtypes[2] \u2291 Union{Type, TypeVar}`.",
       "dev_status": {
-        "status": "branch_committed",
+        "status": "pr_draft",
         "branch": "fix-compiler-tfuncs",
-        "commit": "643f7ba2bb",
-        "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (643f7ba2bb): Compiler: Validate `Union` arguments in `apply_type_nothrow`"
+        "commit": "a4297aa068",
+        "pr": "https://github.com/JuliaLang/julia/pull/66370",
+        "notes": "Draft PR opened (https://github.com/JuliaLang/julia/pull/66370, label `low priority CI`), Claude-reviewed on `fix-compiler-tfuncs` (a4297aa068): Compiler: Validate `Union` arguments in `apply_type_nothrow`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4802,11 +4802,11 @@
       "mwe": "@noinline bug_sizeof_mem(r::Ref{Type{Memory{T}} where T}) = (Core.sizeof(r[]); 42); bug_sizeof_mem(Ref{Type{Memory{T}} where T}(Memory{Int})) # returns 42 instead of ErrorException(\"Type GenericMemory does not have a definite size.\")",
       "suspected_root_cause": "`instanceof_tfunc` sets `isconcrete = true` for `Type{Memory{T}} where T`, and `sizeof_nothrow` skips the definite-size check when `x.layout == C_NULL`.",
       "dev_status": {
-        "status": "branch_committed",
+        "status": "pr_draft",
         "branch": "fix-compiler-tfuncs",
         "commit": "b641ba8edc",
-        "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (b641ba8edc): Compiler: Return `false` for `GenericMemory` types in `sizeof_nothrow`"
+        "pr": "https://github.com/JuliaLang/julia/pull/66370",
+        "notes": "Draft PR opened (https://github.com/JuliaLang/julia/pull/66370, label `low priority CI`), Claude-reviewed on `fix-compiler-tfuncs` (b641ba8edc): Compiler: Return `false` for `GenericMemory` types in `sizeof_nothrow`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4896,11 +4896,11 @@
       "mwe": "function pdict_call_crash(d::Base.PersistentDict, k::Symbol, v::Int); d2 = Core.OptimizedGenerics.KeyValue.set(d, k, v); Core.OptimizedGenerics.KeyValue.get(d2, k); end; code_typed(pdict_call_crash, (Base.PersistentDict, Symbol, Int)) # AssertionError: isexpr(def, :invoke)",
       "suspected_root_cause": "`keyvalue_predecessors` matches via `is_known_invoke_or_call` (which accepts `:call`) and immediately asserts `isexpr(def, :invoke)`.",
       "dev_status": {
-        "status": "branch_committed",
+        "status": "pr_draft",
         "branch": "fix-compiler-ssair-passes",
         "commit": "0862e789d0",
-        "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-ssair-passes` (0862e789d0): Compiler: Guard `KeyValue.set` matching on `:invoke` in `passes.jl`"
+        "pr": "https://github.com/JuliaLang/julia/pull/66368",
+        "notes": "Draft PR opened (https://github.com/JuliaLang/julia/pull/66368, label `low priority CI`), Claude-reviewed on `fix-compiler-ssair-passes` (0862e789d0): Compiler: Guard `KeyValue.set` matching on `:invoke` in `passes.jl`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4927,11 +4927,11 @@
       "mwe": "@noinline call_oc_typed(oc::Core.OpaqueClosure{Tuple{Int}, Int}, x::Int) = oc(x); Base.@assume_effects :foldable @inline function f_oc_ir(c::Int, x::Int); oc = Base.Experimental.@opaque (Tuple{Int}->Int) (y) -> y + c; call_oc_typed(oc, x); end; g_oc_ir(x::Int) = f_oc_ir(1, x); code_typed(g_oc_ir, (Int,)) # ErrorException(\"reprocess_instruction!: unhandled expression found\")",
       "suspected_root_cause": "`:new_opaque_closure` is omitted from the `head === ...` allowlist in `irinterp.jl:189`, falling through to `error(...)` during semi-concrete evaluation.",
       "dev_status": {
-        "status": "branch_committed",
+        "status": "pr_draft",
         "branch": "fix-compiler-irinterp",
-        "commit": "2581ac891e",
-        "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-irinterp` (2581ac891e): Compiler: Handle `:new_opaque_closure` and `:cfunction` in `irinterp`"
+        "commit": "1d8e2f1162",
+        "pr": "https://github.com/JuliaLang/julia/pull/66369",
+        "notes": "Draft PR opened (https://github.com/JuliaLang/julia/pull/66369, label `low priority CI`), Claude-reviewed on `fix-compiler-irinterp` (1d8e2f1162): Compiler: Handle `:new_opaque_closure` and `:cfunction` in `irinterp`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4993,7 +4993,7 @@
         "branch": null,
         "commit": null,
         "pr": null,
-        "notes": "Verified against src/datatype.c (`jl_new_structt` enforces `JL_NARGS(new, nf, nf)`): `:splatnew` always requires all fields to be supplied and cannot leave uninitialized `isbits` fields."
+        "notes": "Verified false positive: `jl_new_structt` in `src/datatype.c:1810` enforces `JL_NARGS(new, nf, nf)`."
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9080,11 +9080,11 @@
       "mwe": "const U_ua = Union{Tuple{T}, Tuple{Float64}} where Int<:T<:Int; const U_concrete = Union{Tuple{Int}, Tuple{Float64}}; bug_sizeof(s::Some{Type{U_ua}}) = Core.sizeof(s.value) + 100; bug_sizeof(Some{Type{U_ua}}(U_concrete)) # INSTANT SIGILL (signal 4)! (Core.sizeof(U_concrete) == 8)",
       "suspected_root_cause": "`sizeof_tfunc` calls `unwrap_unionall(t)` on an equality-only `TypeEq`, leaving a free `TypeVar` inside `Union`, so `uniontype_layout` returns `false` and `sizeof_tfunc` returns `Bottom` (`unreachable`).",
       "dev_status": {
-        "status": "branch_committed",
+        "status": "pr_draft",
         "branch": "fix-compiler-tfuncs",
         "commit": "285068aa0e",
-        "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (285068aa0e): Compiler: Return `Int` instead of `Bottom` for `Union` in `sizeof_tfunc`"
+        "pr": "https://github.com/JuliaLang/julia/pull/66370",
+        "notes": "Draft PR opened (https://github.com/JuliaLang/julia/pull/66370, label `low priority CI`), Claude-reviewed on `fix-compiler-tfuncs` (285068aa0e): Compiler: Return `Int` instead of `Bottom` for `Union` in `sizeof_tfunc`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9112,11 +9112,11 @@
       "mwe": "const A1 = Union{Tuple{Int}, Tuple{Float64}}; const A2 = Tuple{Union{Int, Float64}}; bug_apply_type_nt(s::Some{Type{A1}}) = NamedTuple{(:a,), s.value}((1,)); bug_apply_type_nt(Some{Type{A1}}(A2)) # INSTANT SIGILL (signal 4) in fresh process!",
       "suspected_root_cause": "On `TypeEq` (`anyeq = true, uncertain = false`), `apply_type(NamedTuple, (:a,), A1)` throws and the `catch` block returns `Union{}` without checking `!anyeq`, emitting LLVM `unreachable` even though `==`-equal `A2` succeeds.",
       "dev_status": {
-        "status": "branch_committed",
+        "status": "pr_draft",
         "branch": "fix-compiler-tfuncs",
-        "commit": "74d92d7a6c",
-        "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (74d92d7a6c): Compiler: Handle `TypeEq` catch and `NamedTuple` nothrow in `apply_type`"
+        "commit": "50f3a30641",
+        "pr": "https://github.com/JuliaLang/julia/pull/66370",
+        "notes": "Draft PR opened (https://github.com/JuliaLang/julia/pull/66370, label `low priority CI`), Claude-reviewed on `fix-compiler-tfuncs` (50f3a30641): Compiler: Handle `TypeEq` catch and `NamedTuple` nothrow in `apply_type`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9146,11 +9146,11 @@
       "mwe": "const C_FIELDS = Any[1]; @noinline make_pair(v::Vector{Union{Nothing, Bool}}) = (v, C_FIELDS); make_pair(Union{Nothing, Bool}[true]); caller_bug(v::Vector{Union{Nothing, Bool}}) = (p = make_pair(v); (p[2] === C_FIELDS, Base.inferencebarrier(p[2]) === C_FIELDS)); caller_bug(Union{Nothing, Bool}[true]) # returns (false, true)!",
       "suspected_root_cause": "`cached_return_type` distinguishes cached `PartialStruct` metadata from `Const` via `!(Tuple{Vector{Union{Nothing,Bool}}, Vector{Any}} <: rettype)`, which fails when the function genuinely returns that type, returning compiler metadata as `Const`.",
       "dev_status": {
-        "status": "branch_committed",
+        "status": "pr_draft",
         "branch": "fix-compiler-inference-misc",
         "commit": "f87658206a",
-        "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-inference-misc` (f87658206a): Compiler: Avoid `PartialStruct`/`Const` `rettype_const` collision"
+        "pr": "https://github.com/JuliaLang/julia/pull/66371",
+        "notes": "Draft PR opened (https://github.com/JuliaLang/julia/pull/66371, label `low priority CI`), Claude-reviewed on `fix-compiler-inference-misc` (f87658206a): Compiler: Avoid `PartialStruct`/`Const` `rettype_const` collision"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9177,11 +9177,11 @@
       "mwe": "function bug_div_exct(a, b); try Core.Intrinsics.checked_sdiv_int(a, b); :ok catch e; e isa DivideError ? :div : (e isa ErrorException, e isa TypeError, e.func) end; end; bug_div_exct(1, 2.0) # returns (false, true, Symbol(\": types of a and b must match\")) \u2014 reinterprets String as Symbol!",
       "suspected_root_cause": "`intrinsic_exct` returns `Union{TypeError, DivideError}` for mismatched operands on `checked_{s,u}{div,rem}_int`, whereas runtime throws `ErrorException`, causing full type confusion in `catch` blocks.",
       "dev_status": {
-        "status": "branch_committed",
-        "branch": "fix-compiler-exct",
-        "commit": "cc83f55f45",
+        "status": "held_back_keno_overlap",
+        "branch": null,
+        "commit": null,
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-exct` (cc83f55f45): Compiler: Fix `intrinsic_exct` for checked integer div/rem"
+        "notes": "Excluded from PR opening: already fixed in KenoAIStaging/julia@7604eefc (`fix/checked-div-exct`) on `next`."
       },
       "upstream_tracking": {
         "known_issue": "https://github.com/KenoAIStaging/julia/issues/40",
@@ -9189,7 +9189,7 @@
         "keno_ai_bugs_list": true,
         "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/checked-div-exct",
         "related_issues": [],
-        "notes": "Tracked in KenoAIStaging/julia#40 and fixed in `fix/checked-div-exct`.",
+        "notes": "Already fixed in KenoAIStaging/julia@7604eefc (`fix/checked-div-exct`) on `next`. Held back from PR opening.",
         "last_checked": "2026-12-31"
       }
     },
@@ -9208,11 +9208,11 @@
       "mwe": "function bug_svec_ref_typeerror(x::Int, y::Int); try Core._svec_ref(x, y); nothing catch e; (e isa BoundsError, typeof(e), e.a) end; end; bug_svec_ref_typeerror(1, 1) # returns (true, BoundsError, :_svec_ref) \u2014 reinterprets TypeError as BoundsError! 1-arg call reinterprets 1-field ArgumentError as 2-field BoundsError",
       "suspected_root_cause": "`builtin_exct` returns `BoundsError` unconditionally for `Core._svec_ref` without checking arity or argument types.",
       "dev_status": {
-        "status": "branch_committed",
-        "branch": "fix-compiler-exct",
-        "commit": "18fed28e26",
+        "status": "held_back_keno_overlap",
+        "branch": null,
+        "commit": null,
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-exct` (18fed28e26): Compiler: Fix `Core._svec_ref` exception types in `builtin_exct`"
+        "notes": "Excluded from PR opening: already fixed in KenoAIStaging/julia@3ba55d78 (`fix/svec-ref-exception-type`) on `next`."
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9220,7 +9220,7 @@
         "keno_ai_bugs_list": true,
         "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/svec-ref-exception-type",
         "related_issues": [],
-        "notes": "Fixed in Keno's list (`fix/svec-ref-exception-type`).",
+        "notes": "Already fixed in KenoAIStaging/julia@3ba55d78 (`fix/svec-ref-exception-type`) on `next`. Held back from PR opening.",
         "last_checked": "2026-12-31"
       }
     },
@@ -9240,11 +9240,11 @@
       "mwe": "module GMOrderBug; global x::Int = 1; end; (try Core.setglobalonce!(GMOrderBug, :x, 2, :monotonic, :sequentially_consistent); :no_throw catch e; (:caught, typeof(e)) end) # ConcurrencyViolationError escapes UNCAUGHT! replaceglobal! infers e::UndefVarError (type confusion)",
       "suspected_root_cause": "Both functions validate `success_order` and `failure_order` independently without checking `failure_order <= success_order`, deleting `try`/`catch` or omitting `ConcurrencyViolationError` from `exct`.",
       "dev_status": {
-        "status": "branch_committed",
-        "branch": "fix-compiler-exct",
-        "commit": "3f7a21657d",
+        "status": "held_back_keno_overlap",
+        "branch": null,
+        "commit": null,
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-exct` (3f7a21657d): Compiler: Check `failure_order <= success_order` for global atomics"
+        "notes": "Excluded from PR opening: already fixed in KenoAIStaging/julia@28aa1851 (`fix/global-order-pair`) on `next`."
       },
       "upstream_tracking": {
         "known_issue": "https://github.com/KenoAIStaging/julia/issues/27",
@@ -9252,7 +9252,7 @@
         "keno_ai_bugs_list": true,
         "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/global-order-pair",
         "related_issues": [],
-        "notes": "Tracked in KenoAIStaging/julia#27 and fixed in `fix/global-order-pair`.",
+        "notes": "Already fixed in KenoAIStaging/julia@28aa1851 (`fix/global-order-pair`) on `next`. Held back from PR opening.",
         "last_checked": "2026-12-31"
       }
     },
@@ -9271,11 +9271,11 @@
       "mwe": "const A1 = Union{Tuple{Tuple{Int}}, Tuple{Tuple{Float64}}}; const A2 = Tuple{Tuple{Union{Int, Float64}}}; bug_fieldtype_egal(s::Some{Type{A1}}) = (ft = fieldtype(s.value, 1); (ft === fieldtype(A1, 1), ft isa Union, typeof(ft))); bug_fieldtype_egal(Some{Type{A1}}(A2)) # returns (true, true, Union) instead of (false, false, DataType)!",
       "suspected_root_cause": "`_fieldtype_tfunc`'s `Union` branch returns `Const(Union{ta, tb})` on `exact && exacta && exactb` without checking `egal`.",
       "dev_status": {
-        "status": "branch_committed",
-        "branch": "fix-compiler-tfuncs",
-        "commit": "96465f26b8",
+        "status": "held_back_keno_overlap",
+        "branch": null,
+        "commit": null,
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (96465f26b8): Compiler: Tighten `Const` folding in `_fieldtype_tfunc` `Union` branch"
+        "notes": "Excluded from PR opening: already fixed in KenoAIStaging/julia@4ff0953b (`fix/new-fieldtype-tfunc-union-remaining`) on `next`."
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9283,7 +9283,7 @@
         "keno_ai_bugs_list": true,
         "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/new-fieldtype-tfunc-union-remaining",
         "related_issues": [],
-        "notes": "Likely covered by Keno's `fix/new-fieldtype-tfunc-union-remaining`.",
+        "notes": "Already fixed in KenoAIStaging/julia@4ff0953b (`fix/new-fieldtype-tfunc-union-remaining`) on `next`. Held back from PR opening.",
         "last_checked": "2026-12-31"
       }
     },
@@ -9303,11 +9303,11 @@
       "mwe": "const B1 = Union{Tuple{1}, Tuple{2}}; const B2 = Union{Tuple{1}, Tuple{Int}}; f_dead_ft_union(b::Bool) = (fieldtype(b ? B1 : B2, 1); 42); f_dead_ft_union(true) # returns 42 (silently deleted throwing fieldtype(B1, 1) call!)",
       "suspected_root_cause": "`_fieldtype_nothrow` never checks that each `Union` arm's field type is a `Type` (non-`Type` tuple value params throw `TypeError`), and `_fieldtype_tfunc` omits `istypea && istypeb`.",
       "dev_status": {
-        "status": "branch_committed",
-        "branch": "fix-compiler-tfuncs",
-        "commit": "54c340121f",
+        "status": "held_back_keno_overlap",
+        "branch": null,
+        "commit": null,
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (54c340121f): Compiler: Reject non-`Type` tuple params inside `Union`/`UnionAll` in `fieldtype`"
+        "notes": "Excluded from PR opening: already fixed in KenoAIStaging/julia@4ff0953b (`fix/new-fieldtype-tfunc-union-remaining`) on `next`."
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9315,7 +9315,7 @@
         "keno_ai_bugs_list": true,
         "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/new-fieldtype-tfunc-union-remaining",
         "related_issues": [],
-        "notes": "Likely covered by Keno's `fix/new-fieldtype-tfunc-union-remaining`.",
+        "notes": "Already fixed in KenoAIStaging/julia@4ff0953b (`fix/new-fieldtype-tfunc-union-remaining`) on `next`. Held back from PR opening.",
         "last_checked": "2026-12-31"
       }
     },
@@ -9366,11 +9366,11 @@
       "mwe": "const U_nt = Union{NamedTuple{N, T}, Tuple{Int}} where {N, T<:Tuple{Int, Int}}; bug_nfields(s::Some{U_nt}) = nfields(s.value); bug_nfields(Some{U_nt}((1,))) # Internal error: ErrorException(\"unhandled TypeVar\")",
       "suspected_root_cause": "`nfields_tfunc` unwraps outer `UnionAll`s and recurses on bare `x.a`/`x.b` instead of `rewrap_unionall`, passing a free `TypeVar` to `widenconst`.",
       "dev_status": {
-        "status": "branch_committed",
+        "status": "pr_draft",
         "branch": "fix-compiler-tfuncs",
         "commit": "389484c786",
-        "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (389484c786): Compiler: Rewrap outer `UnionAll`s on `Union` arms in `nfields_tfunc`"
+        "pr": "https://github.com/JuliaLang/julia/pull/66370",
+        "notes": "Draft PR opened (https://github.com/JuliaLang/julia/pull/66370, label `low priority CI`), Claude-reviewed on `fix-compiler-tfuncs` (389484c786): Compiler: Rewrap outer `UnionAll`s on `Union` arms in `nfields_tfunc`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9397,11 +9397,11 @@
       "mwe": "bug_order_alias(s::Some{Any}) = Core.getglobal(Main, :Int, s.value); bug_order_alias(Some{Any}(:sequentially_consistent)) # Internal error: TypeError expected Type, got MustAlias(...)",
       "suspected_root_cause": "`global_order_exct` calls `hasintersect(o, Symbol)` directly on non-`Const` extended lattice elements without `widenconst(o)`.",
       "dev_status": {
-        "status": "branch_committed",
-        "branch": "fix-compiler-exct",
-        "commit": "7380dab753",
+        "status": "held_back_keno_overlap",
+        "branch": null,
+        "commit": null,
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-exct` (7380dab753): Compiler: Widen non-`Const` order in `global_order_exct`"
+        "notes": "Excluded from PR opening: already fixed in KenoAIStaging/julia@b500be9a (`fix/global-order-conditional`) on `next`."
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9409,7 +9409,7 @@
         "keno_ai_bugs_list": true,
         "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/global-order-conditional",
         "related_issues": [],
-        "notes": "Fixed in Keno's list (`fix/global-order-conditional`).",
+        "notes": "Already fixed in KenoAIStaging/julia@b500be9a (`fix/global-order-conditional`) on `next`. Held back from PR opening.",
         "last_checked": "2026-12-31"
       }
     }
@@ -9418,6 +9418,12 @@
     {
       "branch": "fix-kill-def-use",
       "base_commit": "565d8bb70c",
+      "status": "pr_draft",
+      "pr": "https://github.com/JuliaLang/julia/pull/66366",
+      "pr_number": 66366,
+      "labels": [
+        "low priority CI"
+      ],
       "summary": "Fix kill_def_use! loop bound in TwoPhaseDefUseMap",
       "claude_reviewed": true,
       "tests_passed": [
@@ -9427,7 +9433,7 @@
       "commits": [
         {
           "bug_id": "BUG-001",
-          "commit": "11e2ab82ef",
+          "commit": "bc3b012ed9",
           "title": "Compiler: Fix `kill_def_use!` loop bound in `TwoPhaseDefUseMap`"
         }
       ]
@@ -9435,7 +9441,13 @@
     {
       "branch": "fix-compiler-enternode",
       "base_commit": "565d8bb70c",
-      "summary": "Fix EnterNode scope use tracking and catch_dest == 0 SSA construction",
+      "status": "pr_draft",
+      "pr": "https://github.com/JuliaLang/julia/pull/66367",
+      "pr_number": 66367,
+      "labels": [
+        "low priority CI"
+      ],
+      "summary": "Visit EnterNode.scope in foreach_ssavalue_use",
       "claude_reviewed": true,
       "tests_passed": [
         "Compiler/test/ssair.jl"
@@ -9445,18 +9457,19 @@
           "bug_id": "BUG-052",
           "commit": "3839f139b8",
           "title": "Compiler: Visit `EnterNode.scope` in `foreach_ssavalue_use`"
-        },
-        {
-          "bug_id": "BUG-053",
-          "commit": "27052b014f",
-          "title": "Compiler: Ignore `EnterNode` with `catch_dest == 0` in `construct_ssa!`"
         }
       ]
     },
     {
       "branch": "fix-compiler-ssair-passes",
       "base_commit": "565d8bb70c",
-      "summary": "Fix CFG simplification, SROA dead intermediaries, KeyValue lifting, and getfield/isdefined ordering checks",
+      "status": "pr_draft",
+      "pr": "https://github.com/JuliaLang/julia/pull/66368",
+      "pr_number": 66368,
+      "labels": [
+        "low priority CI"
+      ],
+      "summary": "Fix SSAIR pass bugs in cfg_simplify!, SROA dead intermediaries, and KeyValue lifting",
       "claude_reviewed": true,
       "tests_passed": [
         "Compiler/test/irpasses.jl"
@@ -9481,75 +9494,41 @@
           "bug_id": "BUG-144",
           "commit": "0862e789d0",
           "title": "Compiler: Guard `KeyValue.set` matching on `:invoke` in `passes.jl`"
-        },
-        {
-          "bug_id": "BUG-135",
-          "commit": "bc8edc6a1d",
-          "title": "Compiler: Fix 5-arg `getfield` and 4-arg `isdefined` checks in `sroa_pass!`"
         }
       ]
     },
     {
       "branch": "fix-compiler-irinterp",
       "base_commit": "565d8bb70c",
-      "summary": "Fix UpsilonNode preservation, Const def-use cycle termination, and :new_opaque_closure/:cfunction handling in irinterp",
+      "status": "pr_draft",
+      "pr": "https://github.com/JuliaLang/julia/pull/66369",
+      "pr_number": 66369,
+      "labels": [
+        "low priority CI"
+      ],
+      "summary": "Handle :new_opaque_closure and :cfunction in irinterp",
       "claude_reviewed": true,
       "tests_passed": [
         "Compiler/test/inline.jl"
       ],
       "commits": [
         {
-          "bug_id": "BUG-124",
-          "commit": "a2139ab10f",
-          "title": "Compiler: Preserve `UpsilonNode` statements in `irinterp`"
-        },
-        {
-          "bug_id": "BUG-134",
-          "commit": "31d5030d28",
-          "title": "Compiler: Avoid infinite loop on `Const` cycles in `irinterp`"
-        },
-        {
           "bug_id": "BUG-145",
-          "commit": "2581ac891e",
+          "commit": "1d8e2f1162",
           "title": "Compiler: Handle `:new_opaque_closure` and `:cfunction` in `irinterp`"
-        }
-      ]
-    },
-    {
-      "branch": "fix-compiler-exct",
-      "base_commit": "565d8bb70c",
-      "summary": "Fix exception type modeling for checked div/rem, Core._svec_ref, and atomic global order checks",
-      "claude_reviewed": true,
-      "tests_passed": [
-        "Compiler/test/inference.jl"
-      ],
-      "commits": [
-        {
-          "bug_id": "BUG-278",
-          "commit": "cc83f55f45",
-          "title": "Compiler: Fix `intrinsic_exct` for checked integer div/rem"
-        },
-        {
-          "bug_id": "BUG-279",
-          "commit": "18fed28e26",
-          "title": "Compiler: Fix `Core._svec_ref` exception types in `builtin_exct`"
-        },
-        {
-          "bug_id": "BUG-285",
-          "commit": "7380dab753",
-          "title": "Compiler: Widen non-`Const` order in `global_order_exct`"
-        },
-        {
-          "bug_id": "BUG-280",
-          "commit": "3f7a21657d",
-          "title": "Compiler: Check `failure_order <= success_order` for global atomics"
         }
       ]
     },
     {
       "branch": "fix-compiler-tfuncs",
       "base_commit": "565d8bb70c",
-      "summary": "Fix soundness and nothrow bugs in bitsizeof, sizeof, nfields, setfield!, apply_type, and fieldtype tfuncs",
+      "status": "pr_draft",
+      "pr": "https://github.com/JuliaLang/julia/pull/66370",
+      "pr_number": 66370,
+      "labels": [
+        "low priority CI"
+      ],
+      "summary": "Fix bitsizeof, sizeof, nfields, and apply_type tfuncs",
       "claude_reviewed": true,
       "tests_passed": [
         "Compiler/test/effects.jl",
@@ -9577,36 +9556,27 @@
           "title": "Compiler: Rewrap outer `UnionAll`s on `Union` arms in `nfields_tfunc`"
         },
         {
-          "bug_id": "BUG-136",
-          "commit": "3fd23d2869",
-          "title": "Compiler: Reject parametric fields of `UnionAll` structs in `setfield!_nothrow`"
-        },
-        {
           "bug_id": "BUG-137",
-          "commit": "643f7ba2bb",
+          "commit": "a4297aa068",
           "title": "Compiler: Validate `Union` arguments in `apply_type_nothrow`"
         },
         {
           "bug_id": "BUG-276",
-          "commit": "74d92d7a6c",
+          "commit": "50f3a30641",
           "title": "Compiler: Handle `TypeEq` catch and `NamedTuple` nothrow in `apply_type`"
-        },
-        {
-          "bug_id": "BUG-281",
-          "commit": "96465f26b8",
-          "title": "Compiler: Tighten `Const` folding in `_fieldtype_tfunc` `Union` branch"
-        },
-        {
-          "bug_id": "BUG-282",
-          "commit": "54c340121f",
-          "title": "Compiler: Reject non-`Type` tuple params inside `Union`/`UnionAll` in `fieldtype`"
         }
       ]
     },
     {
       "branch": "fix-compiler-inference-misc",
       "base_commit": "565d8bb70c",
-      "summary": "Fix PartialStruct rettype_const collision, @nospecialize bitmask width, semi-concrete sparam validation, and PartialStruct tuple tmeet",
+      "status": "pr_draft",
+      "pr": "https://github.com/JuliaLang/julia/pull/66371",
+      "pr_number": 66371,
+      "labels": [
+        "low priority CI"
+      ],
+      "summary": "Fix PartialStruct caching/tmeet, @nospecializeinfer mask, and semi-concrete sparams",
       "claude_reviewed": true,
       "tests_passed": [
         "Compiler/test/lattice.jl",
@@ -9633,6 +9603,39 @@
           "bug_id": "BUG-003",
           "commit": "4f5cf734a9",
           "title": "Compiler: Preserve lattice meet law for `PartialStruct` tuples in `tmeet`"
+        }
+      ]
+    },
+    {
+      "branch": "fix-compiler-exct",
+      "base_commit": "565d8bb70c",
+      "status": "held_back_keno_overlap",
+      "pr": null,
+      "summary": "Local branch only (not pushed): all 4 exception-type fixes are already in KenoAIStaging/julia `next`",
+      "claude_reviewed": true,
+      "tests_passed": [
+        "Compiler/test/inference.jl"
+      ],
+      "commits": [
+        {
+          "bug_id": "BUG-278",
+          "commit": "cc83f55f45",
+          "title": "Compiler: Fix `intrinsic_exct` for checked integer div/rem"
+        },
+        {
+          "bug_id": "BUG-279",
+          "commit": "18fed28e26",
+          "title": "Compiler: Fix `Core._svec_ref` exception types in `builtin_exct`"
+        },
+        {
+          "bug_id": "BUG-285",
+          "commit": "7380dab753",
+          "title": "Compiler: Widen non-`Const` order in `global_order_exct`"
+        },
+        {
+          "bug_id": "BUG-280",
+          "commit": "3f7a21657d",
+          "title": "Compiler: Check `failure_order <= success_order` for global atomics"
         }
       ]
     }
