@@ -84,6 +84,13 @@ end
 end
 
 @testset "Common Parsing Patterns" begin
+    # A pair of backslashes denotes a literal backslash before a date field (#31248).
+    for (fmt, str) in ((dateformat"yyyy\\mm-dd", raw"2019\03-27"),
+                       (dateformat"yyyy\\\mmm-dd", raw"2019\m03-27"))
+        @test Dates.format(Date(2019, 3, 27), fmt) == str
+        @test Date(str, fmt) == Date(2019, 3, 27)
+    end
+
     #'1996-January-15'
     dt = Dates.DateTime(1996, 1, 15)
     f = "yy-mm-dd"

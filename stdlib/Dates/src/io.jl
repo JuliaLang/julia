@@ -387,7 +387,8 @@ const CONVERSION_TRANSLATIONS = IdDict{Type, Any}(
 # threads simultaneously modify `CONVERSION_SPECIFIERS` and construct `DateFormat`s).
 function compute_dateformat_regex(conversion_specifiers)
     letters = String(collect(keys(conversion_specifiers)))
-    return Regex("(?<!\\\\)([\\Q$letters\\E])\\1*")
+    # Skip each escaped character, including an escaped backslash, before matching fields.
+    return Regex("\\\\.(*SKIP)(*F)|([\\Q$letters\\E])\\1*")
 end
 const DATEFORMAT_REGEX_LOCK = ReentrantLock()
 const DATEFORMAT_REGEX_HASH = Ref(hash(keys(CONVERSION_SPECIFIERS)))
