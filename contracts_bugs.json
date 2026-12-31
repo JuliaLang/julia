@@ -261,8 +261,8 @@
         "status": "branch_committed",
         "branch": "fix-kill-def-use",
         "commit": "2a5f269cd3",
-        "pr_url": null,
-        "notes": "Fix (`while idx < last(range)`) + unit test in Compiler/test/datastructures.jl + integration test KillDefUseIrInterp in Compiler/test/inference.jl committed off master 565d8bb70c and Claude-reviewed."
+        "pr": null,
+        "notes": "Claude-reviewed fix committed on `fix-kill-def-use` (2a5f269cd3): Compiler: Fix `kill_def_use!` loop bound in `TwoPhaseDefUseMap`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -291,11 +291,11 @@
       "mwe": "const R = Ref(0); @noinline side1() = (R[] += 1; nothing); @noinline side2() = (R[] += 2; nothing); @noinline getbool(n::Int) = (R[] += n; isodd(n)); @inline function callee002(b::Bool, n::Int); x = true; y = false; while n > 0; n -= 1; y = x; x = getbool(n); if b; side1(); else; side2(); end; end; if y; @goto done; end; @label done; return x; end; outer002(b::Bool, n::Int) = callee002(b, n); outer002(true, 1) # INSTANT SIGILL (signal 4: Illegal instruction, exit 132)!",
       "suspected_root_cause": "When expanding a PhiNode edge from a dropped multi-predecessor empty block (`new_edge == -3`, `np >= 2`), `p > 2 && count_added_node!(compact, val)` skips counting the second predecessor edge (should be `p > 1`). `used_ssas` is undercounted by 1 per expanded edge, so subsequent `simple_dce!` deletes a live SSA definition.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "branch_committed",
+        "branch": "fix-compiler-ssair-passes",
+        "commit": "f71ef88766",
+        "pr": null,
+        "notes": "Claude-reviewed fix committed on `fix-compiler-ssair-passes` (f71ef88766): Compiler: Count all expanded `PhiNode` edges in `cfg_simplify!`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -324,13 +324,13 @@
         "Compiler/src/typelattice.jl:649-659"
       ],
       "mwe": "using Test; f003a(xs::Vector{Any}) = typeassert((1, xs...), Tuple{Int, String}); f003b(r::Ref{Any}) = typeassert((1, r[]), Tuple{T, T} where T); @inferred f003a(Any[\"a\"]) # FAILS: Tuple{Int64, Vararg}; @inferred f003b(Ref{Any}(2)) # FAILS: Tuple{Int64, Any}",
-      "suspected_root_cause": "tmeet on PartialStruct copies trailing Vararg fields verbatim (ignoring the intersected target type `ti`) and calls `getfield_tfunc(lattice, t, Const(i))` using the original `t` instead of `ti`, violating the lattice meet law `tmeet(L, v, t) ⊑ t`.",
+      "suspected_root_cause": "tmeet on PartialStruct copies trailing Vararg fields verbatim (ignoring the intersected target type `ti`) and calls `getfield_tfunc(lattice, t, Const(i))` using the original `t` instead of `ti`, violating the lattice meet law `tmeet(L, v, t) \u2291 t`.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "branch_committed",
+        "branch": "fix-compiler-inference-misc",
+        "commit": "91ccb5a6c7",
+        "pr": null,
+        "notes": "Claude-reviewed fix committed on `fix-compiler-inference-misc` (91ccb5a6c7): Compiler: Preserve lattice meet law for `PartialStruct` tuples in `tmeet`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -457,8 +457,8 @@
         "base/strings/substring.jl:151-172",
         "base/strings/stringview.jl:67-79"
       ],
-      "mwe": "reverse(Base.raw_substring(\"😀\", 1, 1)) # 3 OOB unsafe_store! writes before pointer(out) corrupting heap header; repr(Base.raw_substring(\"αβ\", 1, 1)) # BoundsError",
-      "suspected_root_cause": "`SubString{String}` delegates `iterate`/`getindex`/`isvalid`/`length` to `s.string` without clamping to `s.offset+1:s.offset+s.ncodeunits`. In `reverse(Base.raw_substring(\"😀\", 1, 1))`, decoding reads past the 1-byte substring so `offs` becomes `-2` and `__unsafe_string!` executes 3 OOB `unsafe_store!` writes before `pointer(out)`.",
+      "mwe": "reverse(Base.raw_substring(\"\ud83d\ude00\", 1, 1)) # 3 OOB unsafe_store! writes before pointer(out) corrupting heap header; repr(Base.raw_substring(\"\u03b1\u03b2\", 1, 1)) # BoundsError",
+      "suspected_root_cause": "`SubString{String}` delegates `iterate`/`getindex`/`isvalid`/`length` to `s.string` without clamping to `s.offset+1:s.offset+s.ncodeunits`. In `reverse(Base.raw_substring(\"\ud83d\ude00\", 1, 1))`, decoding reads past the 1-byte substring so `offs` becomes `-2` and `__unsafe_string!` executes 3 OOB `unsafe_store!` writes before `pointer(out)`.",
       "dev_status": {
         "status": "unfixed",
         "branch": null,
@@ -1218,7 +1218,7 @@
         "base/regex.jl:447-449",
         "base/regex.jl:729-756"
       ],
-      "mwe": "collect(Iterators.take(eachmatch(r\"\\xa9\"a, \"é\"), 5)) # yields 5 empty RegexMatch(\"\"); collect(eachmatch(r\"\\xa9\"a, \"é\")) hangs forever; match(r\"\\xc3\"a, \"é\") returns RegexMatch(\"é\") (2 bytes); chopprefix(\"é\", r\"\\xc3\"a) == \"\"",
+      "mwe": "collect(Iterators.take(eachmatch(r\"\\xa9\"a, \"\u00e9\"), 5)) # yields 5 empty RegexMatch(\"\"); collect(eachmatch(r\"\\xa9\"a, \"\u00e9\")) hangs forever; match(r\"\\xc3\"a, \"\u00e9\") returns RegexMatch(\"\u00e9\") (2 bytes); chopprefix(\"\u00e9\", r\"\\xc3\"a) == \"\"",
       "suspected_root_cause": "`match` constructs `SubString(str, p[1]+1, prevind(str, p[2]+1))`; when an ASCII-mode regex matches a UTF-8 continuation byte, `prevind` backs up before `start`, yielding an empty `SubString` (`ncodeunits == 0`). `iterate(::RegexMatchIterator)` does not advance `offset` and retries with `PCRE.NOTEMPTY_ATSTART`, which succeeds again at the byte level, looping forever.",
       "dev_status": {
         "status": "unfixed",
@@ -1573,7 +1573,7 @@
       "locations": [
         "base/subarray.jl:518-525"
       ],
-      "mwe": "struct OffsetUnitRange{T<:Integer} <: AbstractUnitRange{T}; start::T; stop::T; end; Base.first(r::OffsetUnitRange) = r.start; Base.last(r::OffsetUnitRange) = r.stop; Base.axes(r::OffsetUnitRange) = (r,); Base.@propagate_inbounds Base.getindex(r::OffsetUnitRange, i::Integer) = (@boundscheck checkbounds(r, i); convert(eltype(r), i)); A = collect(reshape(1:100, 10, 10)); V = view(A, OffsetUnitRange(3, 5), OffsetUnitRange(4, 6)); (V[3, 4], unsafe_load(pointer(V)), unsafe_load(pointer(V, CartesianIndex(3, 4)))) # returns (33, 33, 65) — +256B wrong ptr even under --check-bounds=yes; for 9:10x9:10 points +608B past end of A",
+      "mwe": "struct OffsetUnitRange{T<:Integer} <: AbstractUnitRange{T}; start::T; stop::T; end; Base.first(r::OffsetUnitRange) = r.start; Base.last(r::OffsetUnitRange) = r.stop; Base.axes(r::OffsetUnitRange) = (r,); Base.@propagate_inbounds Base.getindex(r::OffsetUnitRange, i::Integer) = (@boundscheck checkbounds(r, i); convert(eltype(r), i)); A = collect(reshape(1:100, 10, 10)); V = view(A, OffsetUnitRange(3, 5), OffsetUnitRange(4, 6)); (V[3, 4], unsafe_load(pointer(V)), unsafe_load(pointer(V, CartesianIndex(3, 4)))) # returns (33, 33, 65) \u2014 +256B wrong ptr even under --check-bounds=yes; for 9:10x9:10 points +608B past end of A",
       "suspected_root_cause": "`pointer(V::SubArray, is::AbstractCartesianIndex{N})` computes `index += (is[d] - 1) * strds[d]` assuming 1-based axes instead of subtracting `first(axes(V, d))`, shifting the pointer past `V.parent`'s allocation.",
       "dev_status": {
         "status": "unfixed",
@@ -1768,7 +1768,7 @@
         "base/strings/util.jl:574"
       ],
       "mwe": "lpad(\"a\", typemin(Int)) # OutOfMemoryError() instead of \"a\"; rpad(\"a\", typemin(Int)) # OutOfMemoryError()",
-      "suspected_root_cause": "`m = signed(n) - Int(textwidth(s))::Int` underflows to `≈ typemax(Int)` when `n < typemin(Int) + textwidth(s)`, bypassing `m <= 0` and attempting an ~8 EB allocation.",
+      "suspected_root_cause": "`m = signed(n) - Int(textwidth(s))::Int` underflows to `\u2248 typemax(Int)` when `n < typemin(Int) + textwidth(s)`, bypassing `m <= 0` and attempting an ~8 EB allocation.",
       "dev_status": {
         "status": "unfixed",
         "branch": null,
@@ -1860,7 +1860,7 @@
       "locations": [
         "base/strings/io.jl:896"
       ],
-      "mwe": "using StyledStrings; c1 = AnnotatedChar('α', [(:face, :bold)]); c2 = AnnotatedChar('β', [(:face, :italic)]); AnnotatedString([c1, c2]) == annotatedstring(c1, c2) # false (annotations at 1:1, 3:3 instead of 1:2, 3:4)",
+      "mwe": "using StyledStrings; c1 = AnnotatedChar('\u03b1', [(:face, :bold)]); c2 = AnnotatedChar('\u03b2', [(:face, :italic)]); AnnotatedString([c1, c2]) == annotatedstring(c1, c2) # false (annotations at 1:1, 3:3 instead of 1:2, 3:4)",
       "suspected_root_cause": "Line 896 records `(point:point, annot...)` instead of `(point:(point + ncodeunits(c) - 1), annot...)` before advancing `point += ncodeunits(c)`.",
       "dev_status": {
         "status": "unfixed",
@@ -1929,11 +1929,11 @@
       "mwe": "using Base.ScopedValues, Test; const SV52 = ScopedValue(1); f052() = @with SV52 => 2 Core.current_scope(); Base.return_types(f052, ()) # Any[Any] instead of Any[Base.Scope]; @inferred f052() # FAILS",
       "suspected_root_cause": "`foreach_ssavalue_use` (`utilities.jl:352-370`) omits `EnterNode.scope` (as well as `PiNode`/`UpsilonNode`/`PhiCNode`), so `record_ssa_assign!` never re-enqueues blocks whose `EnterNode` consumes a widened scope SSAValue and `call_result_unused` falsely marks scope producers unused.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "branch_committed",
+        "branch": "fix-compiler-enternode",
+        "commit": "c0d4f59cba",
+        "pr": null,
+        "notes": "Claude-reviewed fix committed on `fix-compiler-enternode` (c0d4f59cba): Compiler: Visit `EnterNode.scope` in `foreach_ssavalue_use`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -1960,14 +1960,14 @@
         "Compiler/src/ssair/slot2ssa.jl:558-562",
         "Compiler/src/ssair/slot2ssa.jl:815"
       ],
-      "mwe": "using Base.ScopedValues; const SV53 = ScopedValue{Any}(0); mutable struct Flag53; val::Bool; end; @noinline function f053(r::Flag53, b::Flag53, c::Flag53); @label top; if (while r.val; @with SV53 => 1 begin; if b.val; break _ 42; end; break; end; end) !== nothing; b.val = false; if c.val; c.val = false; @goto top; end; return 999; end; return 0; end; @noinline stomp53(n::Int, v::UInt64) = n > 0 ? Core.Intrinsics.add_int(ntuple(_ -> v, 16)[1], stomp53(n - 1, v)) : UInt64(0); @noinline driver53(r, b, c, v) = (stomp53(4, v); f053(r, b, c)); r, b, c = Flag53(true), Flag53(false), Flag53(false); driver53(r, b, c, UInt64(0)); (driver53(r, b, c, UInt64(0)), driver53(r, b, c, UInt64(0x0101010101010101))) # returns (0, 999) — reads uninitialized stack memory!",
+      "mwe": "using Base.ScopedValues; const SV53 = ScopedValue{Any}(0); mutable struct Flag53; val::Bool; end; @noinline function f053(r::Flag53, b::Flag53, c::Flag53); @label top; if (while r.val; @with SV53 => 1 begin; if b.val; break _ 42; end; break; end; end) !== nothing; b.val = false; if c.val; c.val = false; @goto top; end; return 999; end; return 0; end; @noinline stomp53(n::Int, v::UInt64) = n > 0 ? Core.Intrinsics.add_int(ntuple(_ -> v, 16)[1], stomp53(n - 1, v)) : UInt64(0); @noinline driver53(r, b, c, v) = (stomp53(4, v); f053(r, b, c)); r, b, c = Flag53(true), Flag53(false), Flag53(false); driver53(r, b, c, UInt64(0)); (driver53(r, b, c, UInt64(0)), driver53(r, b, c, UInt64(0x0101010101010101))) # returns (0, 999) \u2014 reads uninitialized stack memory!",
       "suspected_root_cause": "`slot2ssa.jl:561` and `:815` call `block_for_inst(cfg, stmt.catch_dest)` without checking `catch_dest != 0`; `block_for_inst(cfg, 0)` returns `1`, falsely registering entry BB #1 as a catch entry block.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "branch_committed",
+        "branch": "fix-compiler-enternode",
+        "commit": "1a6fa244b4",
+        "pr": null,
+        "notes": "Claude-reviewed fix committed on `fix-compiler-enternode` (1a6fa244b4): Compiler: Ignore `EnterNode` with `catch_dest == 0` in `construct_ssa!`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -2005,7 +2005,7 @@
         "keno_ai_bugs_list": true,
         "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/escape-missed-escapes",
         "related_issues": [],
-        "notes": "Partially fixed in Keno's `fix/escape-missed-escapes` (adds `add_escape_change!(astate, args[2], ⊤)` for the closure `f`), but Keno's patch STILL leaves `args[3]` (`obj` itself, passed to `f(obj)`) unescaped!",
+        "notes": "Partially fixed in Keno's `fix/escape-missed-escapes` (adds `add_escape_change!(astate, args[2], \u22a4)` for the closure `f`), but Keno's patch STILL leaves `args[3]` (`obj` itself, passed to `f(obj)`) unescaped!",
         "last_checked": "2026-12-31",
         "open_prs": []
       }
@@ -2013,7 +2013,7 @@
     {
       "id": "BUG-055",
       "wave": 2,
-      "title": "EscapeAnalysis.EscapeInfo lattice checks === TOP_LIVENESS by pointer identity instead of -1 ∈ Liveness, broken by ignore_argescape(AllEscape())",
+      "title": "EscapeAnalysis.EscapeInfo lattice checks === TOP_LIVENESS by pointer identity instead of -1 \u2208 Liveness, broken by ignore_argescape(AllEscape())",
       "component": "Compiler",
       "severity": "high",
       "category": "lattice_soundness",
@@ -2026,8 +2026,8 @@
         "Compiler/src/ssair/EscapeAnalysis.jl:340-341",
         "Compiler/src/ssair/EscapeAnalysis.jl:743"
       ],
-      "mwe": "EA = Compiler.EscapeAnalysis; a = EA.ignore_argescape(EA.AllEscape()); z = EA.:⊔ₑ(a, EA.ArgEscape()); (z == EA.AllEscape(), EA.has_all_escape(z), EA.:⊑ₑ(EA.ReturnEscape(5), a)) # returns (false, false, false) instead of (true, true, true)",
-      "suspected_root_cause": "`ignore_argescape` allocates `delete!(copy(x.Liveness), 0)` (`BitSet([-1])`), whose join with `ArgEscape()` allocates a fresh `BitSet([-1, 0]) !== TOP_LIVENESS`, breaking `=== TOP_LIVENESS` pointer-identity checks across `==`, `⊑ₑ`, `⊔ₑ`, and `propagate_liveness_change!`.",
+      "mwe": "EA = Compiler.EscapeAnalysis; a = EA.ignore_argescape(EA.AllEscape()); z = EA.:\u2294\u2091(a, EA.ArgEscape()); (z == EA.AllEscape(), EA.has_all_escape(z), EA.:\u2291\u2091(EA.ReturnEscape(5), a)) # returns (false, false, false) instead of (true, true, true)",
+      "suspected_root_cause": "`ignore_argescape` allocates `delete!(copy(x.Liveness), 0)` (`BitSet([-1])`), whose join with `ArgEscape()` allocates a fresh `BitSet([-1, 0]) !== TOP_LIVENESS`, breaking `=== TOP_LIVENESS` pointer-identity checks across `==`, `\u2291\u2091`, `\u2294\u2091`, and `propagate_liveness_change!`.",
       "dev_status": {
         "status": "unfixed",
         "branch": null,
@@ -2247,11 +2247,11 @@
       "mwe": "using Test; Base.@nospecializeinfer Base.@constprop :aggressive @noinline function f062(a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18,a19,a20,a21,a22,a23,a24,a25,a26,a27,a28,a29,a30,a31,@nospecialize(a32),a33); return a33 === 1 ? 1 : \"no\"; end; g062(x) = f062(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,x,1); @inferred g062(1) # FAILS: Union{Int64, String} instead of Int64 (passes if @nospecialize is on a31)",
       "suspected_root_cause": "`method.nospecialize` is `Int32`; when bit 31 is set (`0x80000000`), `method.nospecialize & (1 << (i_arg - 1))` sign-extends `Int32` to `Int64` (`0xffffffff80000000`), matching bits 32..63 instead of guarding `i_arg <= 32`.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "branch_committed",
+        "branch": "fix-compiler-inference-misc",
+        "commit": "15ee28e844",
+        "pr": null,
+        "notes": "Claude-reviewed fix committed on `fix-compiler-inference-misc` (15ee28e844): Compiler: Bound bit shift in `get_nospecializeinfer_argtypes` to 32 bits"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -2407,7 +2407,7 @@
         "stdlib/SparseArrays-43e5265d50029f7cb2e31b4c9a60b4bbe7e09941/src/linalg.jl:1204-1220"
       ],
       "mwe": "using SparseArrays; A = spzeros(Float64, 1 << 60, 1); A[1, 1] = 2.0; B = spzeros(Float64, 16, 1); B[1, 1] = 3.0; K = kron(A, B); copy(transpose(K)) # K is 0x1 with rowval == [1]; transpose(K) crashes with instant SIGSEGV",
-      "suspected_root_cause": "`kron` computes `mC, nC = mA*mB, nA*nB` (and `length(x)*length(y)` for sparse vectors) without `Base.checked_mul`, producing a `0×1` `SparseMatrixCSC` with `rowval == [1] > mC` that causes OOB writes and SIGSEGV in downstream `@inbounds` CSC kernels.",
+      "suspected_root_cause": "`kron` computes `mC, nC = mA*mB, nA*nB` (and `length(x)*length(y)` for sparse vectors) without `Base.checked_mul`, producing a `0\u00d71` `SparseMatrixCSC` with `rowval == [1] > mC` that causes OOB writes and SIGSEGV in downstream `@inbounds` CSC kernels.",
       "dev_status": {
         "status": "unfixed",
         "branch": null,
@@ -2795,7 +2795,7 @@
         "stdlib/Tar-b10b88de8c6dedd373b30f191a0d25537a9666a5/src/extract.jl:840"
       ],
       "mwe": "using Tar; function tar_hdr(name, tf, sz); b = zeros(UInt8, 512); b[1:length(name)] .= codeunits(name); b[101:107] .= codeunits(\"0000644\"); b[109:115] .= codeunits(\"0000000\"); b[117:123] .= codeunits(\"0000000\"); b[125:135] .= codeunits(lpad(string(sz, base=8), 11, '0')); b[137:147] .= codeunits(\"00000000000\"); b[149:156] .= UInt8(' '); b[157] = UInt8(tf); b[258:265] .= codeunits(\"ustar\\000\"); b[149:154] .= codeunits(lpad(string(sum(Int, b), base=8), 6, '0')); b[155] = 0x00; b; end; pad512(s) = vcat(Vector{UInt8}(codeunits(s)), zeros(UInt8, mod(-ncodeunits(s), 512))); pax = \"28 size=9223372036854775807\\n\"; tar = vcat(tar_hdr(\"pax\", 'x', ncodeunits(pax)), pad512(pax), tar_hdr(\"f\", '0', 0), zeros(UInt8, 1024)); Tar.list(IOBuffer(tar)) # hangs forever until OOM (rewind via round_up overflow)",
-      "suspected_root_cause": "`round_up(size) = 512 * ((size + 511) ÷ 512)` wraps negative in `Int64` for `size > typemax(Int64) - 511`; `skip_data` then calls `skip(tar, negative)`, rewinding the stream and looping forever.",
+      "suspected_root_cause": "`round_up(size) = 512 * ((size + 511) \u00f7 512)` wraps negative in `Int64` for `size > typemax(Int64) - 511`; `skip_data` then calls `skip(tar, negative)`, rewinding the stream and looping forever.",
       "dev_status": {
         "status": "unfixed",
         "branch": null,
@@ -2883,7 +2883,7 @@
     {
       "id": "BUG-082",
       "wave": 2,
-      "title": "Statistics.quantile returns NaN for finite quantiles when an adjacent order statistic is ±Inf",
+      "title": "Statistics.quantile returns NaN for finite quantiles when an adjacent order statistic is \u00b1Inf",
       "component": "Stdlib.Statistics",
       "severity": "medium",
       "category": "wrong_result",
@@ -2893,7 +2893,7 @@
         "stdlib/Statistics-59c5fece0f641364caf14f91e7d18afc3b33403d/src/Statistics.jl:1072-1079"
       ],
       "mwe": "using Statistics; (quantile([1.0, 2.0, Inf], 0.5), quantile([1.0, Inf], 0.0), quantile([-Inf, 1.0], 1.0)) # returns (NaN, NaN, NaN) instead of (2.0, 1.0, 1.0)",
-      "suspected_root_cause": "When either endpoint `a = v[j]` or `b = v[j+1]` is non-finite, `_quantile` computes `(1 - γ) * a + γ * b` without checking `γ == 0` or `γ == 1`, producing `0.0 * Inf === NaN`.",
+      "suspected_root_cause": "When either endpoint `a = v[j]` or `b = v[j+1]` is non-finite, `_quantile` computes `(1 - \u03b3) * a + \u03b3 * b` without checking `\u03b3 == 0` or `\u03b3 == 1`, producing `0.0 * Inf === NaN`.",
       "dev_status": {
         "status": "unfixed",
         "branch": null,
@@ -2959,7 +2959,7 @@
         "stdlib/DelimitedFiles-9614b48b2450e766cc25cc20dc14c51276d3a373/src/DelimitedFiles.jl:652",
         "stdlib/DelimitedFiles-9614b48b2450e766cc25cc20dc14c51276d3a373/src/DelimitedFiles.jl:703"
       ],
-      "mwe": "using DelimitedFiles; readdlm(IOBuffer(\"1·2\\n3·4\\n\"), '·') # returns Any[\"1·\" 2; \"3·\" 4] instead of [1.0 2.0; 3.0 4.0]; readdlm(IOBuffer(\"1,2 §comment\\n3,4\\n\"), ','; comments=true, comment_char='§') # returns Any[1 \"2 §\"; 3 4]",
+      "mwe": "using DelimitedFiles; readdlm(IOBuffer(\"1\u00b72\\n3\u00b74\\n\"), '\u00b7') # returns Any[\"1\u00b7\" 2; \"3\u00b7\" 4] instead of [1.0 2.0; 3.0 4.0]; readdlm(IOBuffer(\"1,2 \u00a7comment\\n3,4\\n\"), ','; comments=true, comment_char='\u00a7') # returns Any[1 \"2 \u00a7\"; 3 4]",
       "suspected_root_cause": "`dlm_parse` hardcodes `idx - 2` as the field end byte after `iterate(dbuff, idx)`, assuming delimiters/EOL/comment chars are 1 byte wide; for multi-byte UTF-8 chars, `idx - 2` lands inside the delimiter and includes it in the cell.",
       "dev_status": {
         "status": "unfixed",
@@ -3024,7 +3024,7 @@
       "locations": [
         "stdlib/Printf/src/Printf.jl:111"
       ],
-      "mwe": "using Printf; try Printf.Format(\"%éa\") catch e; showerror(stdout, e) end # throws StringIndexError: invalid index [3]",
+      "mwe": "using Printf; try Printf.Format(\"%\u00e9a\") catch e; showerror(stdout, e) end # throws StringIndexError: invalid index [3]",
       "suspected_root_cause": "`showerror` slices `err.format[err.end_color+1:end]` assuming single-byte format characters instead of using `nextind(err.format, err.end_color)`.",
       "dev_status": {
         "status": "unfixed",
@@ -3358,7 +3358,7 @@
         "base/abstractdict.jl:540-546"
       ],
       "mwe": "a = IdSet{Any}(Any[1, 1.0]); b = Set([1, 2]); (a == b, b == a, isequal(a, b), hash(a) == hash(b)) # returns (true, false, true, false) instead of (false, false, false, false)",
-      "suspected_root_cause": "`==(a::AbstractSet, b::AbstractSet)` checks `length(a) == length(b) && a ⊆ b` assuming identical element equivalence relations; `AbstractDict` equality only special-cases `IdDict`, omitting `PersistentDict` and `WeakValueIdDict`.",
+      "suspected_root_cause": "`==(a::AbstractSet, b::AbstractSet)` checks `length(a) == length(b) && a \u2286 b` assuming identical element equivalence relations; `AbstractDict` equality only special-cases `IdDict`, omitting `PersistentDict` and `WeakValueIdDict`.",
       "dev_status": {
         "status": "unfixed",
         "branch": null,
@@ -4157,7 +4157,7 @@
         "Compiler/src/tfuncs.jl:1008-1021",
         "Compiler/src/abstractinterpretation.jl:2213-2228"
       ],
-      "mwe": "@noinline function bug_isa_cond(rx::Ref{Union{Int, Float64}}, v::Vector{Union{typeof(Union{}), Type{Int}}}); x = rx[]; T = v[1]; x isa T ? (:then, x) : (:else, x isa Float64, typeof(x), x); end; bug_isa_cond(Ref{Union{Int, Float64}}(1), Union{typeof(Union{}), Type{Int}}[Union{}]) # returns (:else, true, Float64, 5.0e-324) — full type confusion in 100% safe Julia! Also `1 isa v[1]` and `Int <: v[1]` return true for Union{}",
+      "mwe": "@noinline function bug_isa_cond(rx::Ref{Union{Int, Float64}}, v::Vector{Union{typeof(Union{}), Type{Int}}}); x = rx[]; T = v[1]; x isa T ? (:then, x) : (:else, x isa Float64, typeof(x), x); end; bug_isa_cond(Ref{Union{Int, Float64}}(1), Union{typeof(Union{}), Type{Int}}[Union{}]) # returns (:else, true, Float64, 5.0e-324) \u2014 full type confusion in 100% safe Julia! Also `1 isa v[1]` and `Int <: v[1]` return true for Union{}",
       "suspected_root_cause": "`instanceof_tfunc` drops `Bottom` arms in its `Union` branch while keeping `isexact = true` (returning `(Int, true, false, false)` for `Union{Core.TypeofBottom, Type{Int}}`). `isa_condition`, `isa_tfunc`, and `subtype_tfunc` trust `isexact == true` while ignoring `istype == false`, folding `isa`/`<:` to `true` and subtracting `Int` on the `else` branch.",
       "dev_status": {
         "status": "unfixed",
@@ -4195,11 +4195,11 @@
       "mwe": "mutable struct M2; x::Int; end; @noinline mutate2!(m::M2) = (m.x = 99; nothing); function sroa_intermediary_bug(b::Bool, y::Int); m = M2(1); wrap = (m, y); m_alias = wrap[1]; m2 = Core.ifelse(b, m, m_alias); t = (getfield(m2, :x), y); mutate2!(m); return m.x + getfield(t, 2); end; sroa_intermediary_bug(true, 10) # returns 11 instead of 109!",
       "suspected_root_cause": "After `simple_dce!`, `sroa_pass!` filters erased statements from `defuse.uses` but not from `intermediaries`. `sroa_mutables!` then under-counts `nuses_total` by 1 per dead intermediary, canceling out the escaping `mutate2!(m)` call and forwarding stale `1`.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "branch_committed",
+        "branch": "fix-compiler-ssair-passes",
+        "commit": "7b16f1bdb2",
+        "pr": null,
+        "notes": "Claude-reviewed fix committed on `fix-compiler-ssair-passes` (7b16f1bdb2): Compiler: Filter DCE'd intermediaries in `sroa_pass!`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4227,11 +4227,11 @@
       "mwe": "using Base.ScopedValues; const SV = ScopedValue(0); single_with_sv(s2::ScopedValue{Int}) = @with SV => 1 s2 => 2 SV[]; single_with_sv(SV) # returns 1 instead of 2! Also `f_pd(k::Symbol) = (d = Base.PersistentDict(:a => 1); d = Base.PersistentDict(d, k => 2); d[:a]); f_pd(:a)` returns 1 instead of 2",
       "suspected_root_cause": "`keyvalue_predecessors` only checks `set_key === key || egal_tfunc(...) == Const(true)` and otherwise unconditionally skips past `KeyValue.set(collection, set_key, val)` even when `set_key` may alias `key`, forwarding the stale earlier value.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "branch_committed",
+        "branch": "fix-compiler-ssair-passes",
+        "commit": "8120989929",
+        "pr": null,
+        "notes": "Claude-reviewed fix committed on `fix-compiler-ssair-passes` (8120989929): Compiler: Stop `keyvalue_predecessors` on potentially-aliasing `KeyValue.set`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4259,11 +4259,11 @@
       "mwe": "@inline function f_upsilon(c::Int, x::Int); y = 0; try getfield((1, 2), x); y = c; getfield((1,), x) catch; return y end; return y + x; end; g_upsilon(x::Int) = f_upsilon(42, x); g_upsilon(2) # returns 0 instead of 42 (invalid PhiCNode referencing literal 42)",
       "suspected_root_cause": "`UpsilonNode` carries `IR_FLAGS_REMOVABLE`, so `reprocess_instruction!` overwrites `UpsilonNode(c)` with `quoted(42)` when refined to `Const(42)`, breaking the referencing `PhiCNode` so codegen drops the store.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "branch_committed",
+        "branch": "fix-compiler-irinterp",
+        "commit": "800300d24f",
+        "pr": null,
+        "notes": "Claude-reviewed fix committed on `fix-compiler-irinterp` (800300d24f): Compiler: Preserve `UpsilonNode` statements in `irinterp`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4287,7 +4287,7 @@
       "locations": [
         "Compiler/src/optimize.jl:1043-1089"
       ],
-      "mwe": "const R_OPT = Ref(false); Base.@assume_effects :terminates_locally function f_ret_opt(); b = false; i = 1; while true; b && return 1; i >= 2 && return 2; b = R_OPT[]; i += 1; end; end; R_OPT[] = false; g_ret_opt() = f_ret_opt(); g_ret_opt(); R_OPT[] = true; (g_ret_opt(), f_ret_opt()) # returns (2, 1) — g_ret_opt() constant-folded stale 2!",
+      "mwe": "const R_OPT = Ref(false); Base.@assume_effects :terminates_locally function f_ret_opt(); b = false; i = 1; while true; b && return 1; i >= 2 && return 2; b = R_OPT[]; i += 1; end; end; R_OPT[] = false; g_ret_opt() = f_ret_opt(); g_ret_opt(); R_OPT[] = true; (g_ret_opt(), f_ret_opt()) # returns (2, 1) \u2014 g_ret_opt() constant-folded stale 2!",
       "suspected_root_cause": "The loop-backedge fixpoint `check_inconsistentcy!` never taints `all_retpaths_consistent` on inconsistent throws, divergence, or conditional returns (using `LazyDomtree(ir)` instead of `sv.lazyagdomtree`), certifying mutable-reading loops `:consistent`.",
       "dev_status": {
         "status": "unfixed",
@@ -4386,11 +4386,11 @@
       "mwe": "Base.@constprop :aggressive Base.@assume_effects :total @inline f_sc_fcall(x::Ref{T}, n::Int, p::Ptr{Cvoid}) where {T} = n == 1 ? ccall(:memcpy, Ptr{T}, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), p, p, Csize_t(0)) : Ptr{Nothing}(p); caller_fcall(x::Ref, p::Ptr{Cvoid}) = invoke(f_sc_fcall, Tuple{Ref, Int, Ptr{Cvoid}}, x, 1, p); (v -> caller_fcall(v[1], C_NULL))(Ref[Ref(1)]) # crashes ccall with unbound Ptr{<:T}; @cfunction variant materializes runtime value with Base.has_free_typevars(typeof(p)) === true",
       "suspected_root_cause": "`handle_invoke_call!` calls `semiconcrete_result_item` without checking `validate_sparams(mi.sparam_vals)`, leaving raw unbound `TypeVar`s in `:foreigncall`/`:cfunction` IR.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "branch_committed",
+        "branch": "fix-compiler-inference-misc",
+        "commit": "9e0c18eceb",
+        "pr": null,
+        "notes": "Claude-reviewed fix committed on `fix-compiler-inference-misc` (9e0c18eceb): Compiler: Validate sparams in `semiconcrete_result_item`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4415,7 +4415,7 @@
         "Compiler/src/ssair/passes.jl:2233-2241"
       ],
       "mwe": "f_ta(x::Int, v::Vector{Union{String, Type{Int}}}) = x::(v[1]); f_ta(42, Union{String, Type{Int}}[\"not a type\"]) # returns 42 instead of TypeError",
-      "suspected_root_cause": "`adce_pass!` deletes `typeassert` whenever `isexact && arg ⊑ ty`, ignoring the 4th return value `istype == false` from `instanceof_tfunc(Union{String, Type{Int}}, true)`.",
+      "suspected_root_cause": "`adce_pass!` deletes `typeassert` whenever `isexact && arg \u2291 ty`, ignoring the 4th return value `istype == false` from `instanceof_tfunc(Union{String, Type{Int}}, true)`.",
       "dev_status": {
         "status": "unfixed",
         "branch": null,
@@ -4480,11 +4480,11 @@
       "mwe": "@noinline bug_bitsizeof(v::Vector{Union{Type{Int64}, Int32}}) = Core.bitsizeof(v[1]); bug_bitsizeof(Union{Type{Int64}, Int32}[Int32(0)]) # returns 64 instead of 32",
       "suspected_root_cause": "`bitsizeof_tfunc` does not split `Union` arguments and relies on `instanceof_tfunc`, which drops the non-`Type` `Int32` arm and folds to `Const(64)` even though `Core.bitsizeof` accepts primitive instances.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "branch_committed",
+        "branch": "fix-compiler-tfuncs",
+        "commit": "333651c092",
+        "pr": null,
+        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (333651c092): Compiler: Split `Union` arguments in `bitsizeof_tfunc`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4580,11 +4580,11 @@
       "mwe": "Base.@assume_effects :terminates_locally @inline function two_loops_and(n::Int, y::Bool); s = 0; for j in 1:n; s += j; end; a = y; for i in 1:s; a = a & y; end; a; end; caller(n::Int) = two_loops_and(n, false); caller(5) # hangs forever at 100% CPU during compilation!",
       "suspected_root_cause": "In `reprocess_instruction!`, the `if isa(rt, Const)` branch unconditionally returns `true` even when `inst[:type]` was already `rt`, causing Slow Path Phase 2 def-use cycles to re-enqueue infinitely.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "branch_committed",
+        "branch": "fix-compiler-irinterp",
+        "commit": "270a6fe85f",
+        "pr": null,
+        "notes": "Claude-reviewed fix committed on `fix-compiler-irinterp` (270a6fe85f): Compiler: Avoid infinite loop on `Const` cycles in `irinterp`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4611,11 +4611,11 @@
       "mwe": "f_isdef_bool(a::Int) = isdefined(Ref(a), :x, true); f_isdef_bool(1) # returns true instead of TypeError; f_getfield5(a::Int, b::Int) = try getfield((a, b), 1, :monotonic, :not_atomic) catch e; typeof(e) end # code_typed emits unreachable (deleted throw -> UB!)",
       "suspected_root_cause": "`sroa_pass!` reads `field_ordering` from `stmt.args[5]` (the boundscheck slot) for 5-arg `getfield` and treats a `Bool` 3rd arg to `isdefined` as `:unspecified`.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "branch_committed",
+        "branch": "fix-compiler-ssair-passes",
+        "commit": "64823bfdcf",
+        "pr": null,
+        "notes": "Claude-reviewed fix committed on `fix-compiler-ssair-passes` (64823bfdcf): Compiler: Fix 5-arg `getfield` and 4-arg `isdefined` checks in `sroa_pass!`"
       },
       "upstream_tracking": {
         "known_issue": "https://github.com/KenoAIStaging/julia/issues/30",
@@ -4630,7 +4630,7 @@
     {
       "id": "BUG-136",
       "wave": 3,
-      "title": "setfield!_nothrow checks v ⊑ fieldtype(s0, field) on UnionAll mutable structs, silently deleting throwing setfield! calls",
+      "title": "setfield!_nothrow checks v \u2291 fieldtype(s0, field) on UnionAll mutable structs, silently deleting throwing setfield! calls",
       "component": "Compiler",
       "severity": "high",
       "category": "miscompilation",
@@ -4640,13 +4640,13 @@
         "Compiler/src/tfuncs.jl:1483-1502"
       ],
       "mwe": "struct S1 end; struct S2 end; struct S3 end; function f_local_ref(k::Int); r::Base.RefValue = k == 1 ? Ref(1) : k == 2 ? Ref(1.0) : k == 3 ? Ref(S1()) : k == 4 ? Ref(S2()) : Ref(S3()); setfield!(r, :x, \"not an Int\"); :did_not_throw; end; f_local_ref(1) # returns :did_not_throw instead of TypeError!",
-      "suspected_root_cause": "For `UnionAll` `s0` (like `Base.RefValue`), `fieldtype(s0, :x)` returns the upper bound `Any`, so `v ⊑ fieldtype(s0, :x)` passes for any `v` and falsely certifies `setfield!` as `nothrow = true`.",
+      "suspected_root_cause": "For `UnionAll` `s0` (like `Base.RefValue`), `fieldtype(s0, :x)` returns the upper bound `Any`, so `v \u2291 fieldtype(s0, :x)` passes for any `v` and falsely certifies `setfield!` as `nothrow = true`.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "branch_committed",
+        "branch": "fix-compiler-tfuncs",
+        "commit": "ffd5fc1bfe",
+        "pr": null,
+        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (ffd5fc1bfe): Compiler: Reject parametric fields of `UnionAll` structs in `setfield!_nothrow`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4672,13 +4672,13 @@
         "Compiler/src/tfuncs.jl:2069"
       ],
       "mwe": "f_union(v::Vector{Any}) = (Union{v[1]}; :ok); f_union(Any[1]) # returns :ok instead of TypeError; g_union(v::Vector{Union{Int, typeof(Union{})}}) = Union{v[1]}; g_union(Union{Int, typeof(Union{})}[1]) # returns Union{} instead of TypeError",
-      "suspected_root_cause": "For 1-arg `Union{x}`, `apply_type_tfunc` returns `tmeet(widenconst(x), Union{Type, TypeVar})` (not `=== Type`), so `apply_type_nothrow` hits `(headtype === Union) && return true` without checking `argtypes[2] ⊑ Union{Type, TypeVar}`.",
+      "suspected_root_cause": "For 1-arg `Union{x}`, `apply_type_tfunc` returns `tmeet(widenconst(x), Union{Type, TypeVar})` (not `=== Type`), so `apply_type_nothrow` hits `(headtype === Union) && return true` without checking `argtypes[2] \u2291 Union{Type, TypeVar}`.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "branch_committed",
+        "branch": "fix-compiler-tfuncs",
+        "commit": "dcd11a1ed0",
+        "pr": null,
+        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (dcd11a1ed0): Compiler: Validate `Union` arguments in `apply_type_nothrow`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4737,7 +4737,7 @@
         "Compiler/src/tfuncs.jl:2719-2769"
       ],
       "mwe": "f_mget(r::MemoryRef{Int}) = (Core.memoryrefget(r, :bogus, false); :ok); f_mget(memoryref(Memory{Int}(undef, 1))) # returns :ok instead of ConcurrencyViolationError; same for AtomicMemory with :not_atomic",
-      "suspected_root_cause": "`memoryref_builtin_common_typecheck` only checks `order ⊑ Symbol` without validating the ordering name or atomic-kind compatibility, so DCE deletes throwing `memoryrefget` calls when `boundscheck == false`.",
+      "suspected_root_cause": "`memoryref_builtin_common_typecheck` only checks `order \u2291 Symbol` without validating the ordering name or atomic-kind compatibility, so DCE deletes throwing `memoryrefget` calls when `boundscheck == false`.",
       "dev_status": {
         "status": "unfixed",
         "branch": null,
@@ -4802,11 +4802,11 @@
       "mwe": "@noinline bug_sizeof_mem(r::Ref{Type{Memory{T}} where T}) = (Core.sizeof(r[]); 42); bug_sizeof_mem(Ref{Type{Memory{T}} where T}(Memory{Int})) # returns 42 instead of ErrorException(\"Type GenericMemory does not have a definite size.\")",
       "suspected_root_cause": "`instanceof_tfunc` sets `isconcrete = true` for `Type{Memory{T}} where T`, and `sizeof_nothrow` skips the definite-size check when `x.layout == C_NULL`.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "branch_committed",
+        "branch": "fix-compiler-tfuncs",
+        "commit": "aeaaa77317",
+        "pr": null,
+        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (aeaaa77317): Compiler: Return `false` for `GenericMemory` types in `sizeof_nothrow`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4896,11 +4896,11 @@
       "mwe": "function pdict_call_crash(d::Base.PersistentDict, k::Symbol, v::Int); d2 = Core.OptimizedGenerics.KeyValue.set(d, k, v); Core.OptimizedGenerics.KeyValue.get(d2, k); end; code_typed(pdict_call_crash, (Base.PersistentDict, Symbol, Int)) # AssertionError: isexpr(def, :invoke)",
       "suspected_root_cause": "`keyvalue_predecessors` matches via `is_known_invoke_or_call` (which accepts `:call`) and immediately asserts `isexpr(def, :invoke)`.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "branch_committed",
+        "branch": "fix-compiler-ssair-passes",
+        "commit": "4ee1e2ad01",
+        "pr": null,
+        "notes": "Claude-reviewed fix committed on `fix-compiler-ssair-passes` (4ee1e2ad01): Compiler: Guard `KeyValue.set` matching on `:invoke` in `passes.jl`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4927,11 +4927,11 @@
       "mwe": "@noinline call_oc_typed(oc::Core.OpaqueClosure{Tuple{Int}, Int}, x::Int) = oc(x); Base.@assume_effects :foldable @inline function f_oc_ir(c::Int, x::Int); oc = Base.Experimental.@opaque (Tuple{Int}->Int) (y) -> y + c; call_oc_typed(oc, x); end; g_oc_ir(x::Int) = f_oc_ir(1, x); code_typed(g_oc_ir, (Int,)) # ErrorException(\"reprocess_instruction!: unhandled expression found\")",
       "suspected_root_cause": "`:new_opaque_closure` is omitted from the `head === ...` allowlist in `irinterp.jl:189`, falling through to `error(...)` during semi-concrete evaluation.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "branch_committed",
+        "branch": "fix-compiler-irinterp",
+        "commit": "394e663e0c",
+        "pr": null,
+        "notes": "Claude-reviewed fix committed on `fix-compiler-irinterp` (394e663e0c): Compiler: Handle `:new_opaque_closure` and `:cfunction` in `irinterp`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4989,11 +4989,11 @@
       "mwe": "struct SplatUninit; x::Int; y::Int; SplatUninit(args...) = new(args...); end; Base.infer_effects(SplatUninit, (Int,)) # falsely infers +c despite uninitialized y::Int!",
       "suspected_root_cause": "Unlike `abstract_eval_new`, `abstract_eval_splatnew` never checks whether any `isbits` field is left uninitialized before certifying `consistent = ALWAYS_TRUE`.",
       "dev_status": {
-        "status": "unfixed",
+        "status": "false_positive",
         "branch": null,
         "commit": null,
-        "pr_url": null,
-        "notes": null
+        "pr": null,
+        "notes": "Verified against src/datatype.c (`jl_new_structt` enforces `JL_NARGS(new, nf, nf)`): `:splatnew` always requires all fields to be supplied and cannot leave uninitialized `isbits` fields."
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -5074,7 +5074,7 @@
     {
       "id": "BUG-150",
       "wave": 3,
-      "title": "JuliaSyntaxHighlighting.highlight(\"α.∀()\") crashes with StringIndexError (and highlight(\"M.α()\") mis-highlights \".α\")",
+      "title": "JuliaSyntaxHighlighting.highlight(\"\u03b1.\u2200()\") crashes with StringIndexError (and highlight(\"M.\u03b1()\") mis-highlights \".\u03b1\")",
       "component": "Stdlib.JuliaSyntaxHighlighting",
       "severity": "high",
       "category": "crash",
@@ -5083,7 +5083,7 @@
       "locations": [
         "stdlib/JuliaSyntaxHighlighting-dae5817ad3ab9a90d8912153eb665022cb777a92/src/JuliaSyntaxHighlighting.jl:345-351"
       ],
-      "mwe": "using JuliaSyntaxHighlighting; JuliaSyntaxHighlighting.highlight(\"α.∀()\") # StringIndexError: invalid index [2]; highlight(\"M.α()\") highlights \".α\" instead of \"α\"",
+      "mwe": "using JuliaSyntaxHighlighting; JuliaSyntaxHighlighting.highlight(\"\u03b1.\u2200()\") # StringIndexError: invalid index [2]; highlight(\"M.\u03b1()\") highlights \".\u03b1\" instead of \"\u03b1\"",
       "suspected_root_cause": "Line 345 snaps byte-end `argoffset` via `thisind` and then subtracts raw byte `span(arg1[end])`, shifting left by `ncodeunits(lastchar) - 1` bytes into preceding multibyte chars.",
       "dev_status": {
         "status": "unfixed",
@@ -5145,7 +5145,7 @@
       "locations": [
         "base/strings/annotated.jl:326-334"
       ],
-      "mwe": "using StyledStrings; reverse(styled\"{red:a}β\") # region 2:2 (highlights 'β' instead of 'a'); reverse(styled\"a{red:β}\") # OOB region 0:1!",
+      "mwe": "using StyledStrings; reverse(styled\"{red:a}\u03b2\") # region 2:2 (highlights '\u03b2' instead of 'a'); reverse(styled\"a{red:\u03b2}\") # OOB region 0:1!",
       "suspected_root_cause": "`reverse(s::AnnotatedString)` computes reversed byte offsets from `lastindex(s)` instead of `ncodeunits(s)`, shifting every reversed range left by `ncodeunits(last(s)) - 1`.",
       "dev_status": {
         "status": "unfixed",
@@ -5493,7 +5493,7 @@
       "locations": [
         "stdlib/Markdown/src/render/terminal/formatting.jl:52-60"
       ],
-      "mwe": "using Markdown; sprint(Markdown.term, Markdown.parse(\"a\\u3000\" * \"あ\"^100 * \" b\")) # StringIndexError; count(==('α'), sprint(Markdown.term, Markdown.parse(\"a\\u3000\" * \"α\"^100 * \" b\"))) # 99 instead of 100!",
+      "mwe": "using Markdown; sprint(Markdown.term, Markdown.parse(\"a\\u3000\" * \"\u3042\"^100 * \" b\")) # StringIndexError; count(==('\u03b1'), sprint(Markdown.term, Markdown.parse(\"a\\u3000\" * \"\u03b1\"^100 * \" b\"))) # 99 instead of 100!",
       "suspected_root_cause": "Line 58 computes `lastwrap + nextbreak` instead of `nextind(s, lastwrap) + nextbreak - 1`, off by `ncodeunits(s[lastwrap]) - 1` bytes on multibyte whitespace.",
       "dev_status": {
         "status": "unfixed",
@@ -5590,7 +5590,7 @@
         "stdlib/Markdown/src/render/terminal/render.jl:198-200"
       ],
       "mwe": "using Markdown; Markdown.term(IOContext(IOBuffer(), :displaysize => (24, 2)), Markdown.parse(\"---\")) # ArgumentError: can't repeat a character -2 times",
-      "suspected_root_cause": "`'─'^(columns - 2margin)` does not clamp `columns - 2margin` to `>= 0`.",
+      "suspected_root_cause": "`'\u2500'^(columns - 2margin)` does not clamp `columns - 2margin` to `>= 0`.",
       "dev_status": {
         "status": "unfixed",
         "branch": null,
@@ -5687,7 +5687,7 @@
       "locations": [
         "stdlib/REPL/src/History/display.jl:189-216"
       ],
-      "mwe": "Interactive `REPL.History.runsearch` receiving \"α\\\\;β\" or \"\\u3000foo\" crashes with `StringIndexError: invalid index [6]`",
+      "mwe": "Interactive `REPL.History.runsearch` receiving \"\u03b1\\\\;\u03b2\" or \"\\u3000foo\" crashes with `StringIndexError: invalid index [6]`",
       "suspected_root_cause": "`redisplay_prompt` indexes `query[start]` / `query[patend+1]` using byte offsets from `lstrip`/unescaped `ConditionSet` substrings that misalign with multibyte UTF-8 boundaries in `query`.",
       "dev_status": {
         "status": "unfixed",
@@ -5719,8 +5719,8 @@
         "stdlib/REPL/src/LineEdit.jl:1630-1642",
         "stdlib/REPL/src/LineEdit.jl:2989"
       ],
-      "mwe": "using REPL; buf = IOBuffer(); write(buf, \"α\\nb\"); REPL.LineEdit.edit_transpose_lines_up!(buf, 3=>3) # StringIndexError: invalid index [2] (also triggered via Alt+Up in run_interface)",
-      "suspected_root_cause": "Line 1636 strips `'\\n'` with `line1[1:end-1]`, landing on the trailing UTF-8 continuation byte of `'α'` instead of `prevind(line1, end)`.",
+      "mwe": "using REPL; buf = IOBuffer(); write(buf, \"\u03b1\\nb\"); REPL.LineEdit.edit_transpose_lines_up!(buf, 3=>3) # StringIndexError: invalid index [2] (also triggered via Alt+Up in run_interface)",
+      "suspected_root_cause": "Line 1636 strips `'\\n'` with `line1[1:end-1]`, landing on the trailing UTF-8 continuation byte of `'\u03b1'` instead of `prevind(line1, end)`.",
       "dev_status": {
         "status": "unfixed",
         "branch": null,
@@ -6528,7 +6528,7 @@
       "locations": [
         "stdlib/ArgTools-9000f38a8f3d36bcf85b58e2052040ec6265c558/src/ArgTools.jl:121-147"
       ],
-      "mwe": "using ArgTools; mktempdir() do d; ed = joinpath(d, \"precious_dir\"); mkdir(ed); try arg_write(io -> write(io, \"x\"), ed) catch end; ro = joinpath(d, \"ro.txt\"); write(ro, \"keep\"); chmod(ro, 0o444); try arg_write(io -> write(io, \"x\"), ro) catch end; (ispath(ed), ispath(ro)); end # returns (false, false) — both deleted!",
+      "mwe": "using ArgTools; mktempdir() do d; ed = joinpath(d, \"precious_dir\"); mkdir(ed); try arg_write(io -> write(io, \"x\"), ed) catch end; ro = joinpath(d, \"ro.txt\"); write(ro, \"keep\"); chmod(ro, 0o444); try arg_write(io -> write(io, \"x\"), ro) catch end; (ispath(ed), ispath(ro)); end # returns (false, false) \u2014 both deleted!",
       "suspected_root_cause": "`arg_write` wraps `open(...)` inside `try ... catch; rm(arg, force=true); rethrow() end`, so `EISDIR`/`EACCES` open failures delete pre-existing paths.",
       "dev_status": {
         "status": "unfixed",
@@ -6813,7 +6813,7 @@
         "base/file.jl:366",
         "base/file.jl:471"
       ],
-      "mwe": "mktempdir() do d; srcf = joinpath(d,\"f\"); write(srcf,\"data\"); tgt = joinpath(d,\"dangling\"); l1 = joinpath(d,\"l1\"); symlink(tgt, l1); cp(srcf, l1; force=true); (islink(l1), isfile(tgt)) end # returns (true, true) — wrote through broken symlink instead of replacing it; cp/mv of dir throws EEXIST",
+      "mwe": "mktempdir() do d; srcf = joinpath(d,\"f\"); write(srcf,\"data\"); tgt = joinpath(d,\"dangling\"); l1 = joinpath(d,\"l1\"); symlink(tgt, l1); cp(srcf, l1; force=true); (islink(l1), isfile(tgt)) end # returns (true, true) \u2014 wrote through broken symlink instead of replacing it; cp/mv of dir throws EEXIST",
       "suspected_root_cause": "`checkfor_mv_cp_cptree` checks `ispath(dst)` instead of `ispath(dst) || islink(dst)`, missing broken symlinks so `force=true` fails to unlink `dst`.",
       "dev_status": {
         "status": "unfixed",
@@ -7489,7 +7489,7 @@
       "locations": [
         "base/task.jl:555-645"
       ],
-      "mwe": "t1 = @async waitall([current_task(), @async(1)]); t2 = @async waitany([current_task(), current_task()]); sleep(0.1); (istaskdone(t1), istaskdone(t2)) # (false, false) — deadlocked instead of ConcurrencyViolationError",
+      "mwe": "t1 = @async waitall([current_task(), @async(1)]); t2 = @async waitany([current_task(), current_task()]); sleep(0.1); (istaskdone(t1), istaskdone(t2)) # (false, false) \u2014 deadlocked instead of ConcurrencyViolationError",
       "suspected_root_cause": "The multi-task `DoneWait`/`park!` path in `_wait_multiple` skips `_wait`'s `t === current_task()` self-wait check, deadlocking forever.",
       "dev_status": {
         "status": "unfixed",
@@ -7583,7 +7583,7 @@
         "base/threadingconstructs.jl:432-444",
         "base/threadingconstructs.jl:451-476"
       ],
-      "mwe": "pt = Ref{Task}(); src = Channel{Int}(0; taskref=pt) do ch; for i in 1:100; put!(ch, i); end; end; try Threads.@threads :greedy for x in src; error(\"stop\"); end catch end; sleep(0.05); istaskdone(pt[]) # false — producer task leaked forever",
+      "mwe": "pt = Ref{Task}(); src = Channel{Int}(0; taskref=pt) do ch; for i in 1:100; put!(ch, i); end; end; try Threads.@threads :greedy for x in src; error(\"stop\"); end catch end; sleep(0.05); istaskdone(pt[]) # false \u2014 producer task leaked forever",
       "suspected_root_cause": "`greedy_func` and `greedy_comprehension_expr` never wrap `threading_run(...)` in `try ... finally close(c) end`, stranding the spawned producer on `put!` on early exit.",
       "dev_status": {
         "status": "unfixed",
@@ -7740,7 +7740,7 @@
         "base/broadcast.jl:1249"
       ],
       "mwe": "(1:3) .+ (1:1) # DimensionMismatch (whereas (1:3) .* (1:1) == [1,2,3] and (1:3) .+ [1] == [2,3,4]); same for (1:3) .- (5:5)",
-      "suspected_root_cause": "`broadcasted(::DefaultArrayStyle{1}, +/-, r1::AbstractRange, r2::AbstractRange)` delegates unconditionally to `r1 ± r2` without broadcasting length-1 ranges.",
+      "suspected_root_cause": "`broadcasted(::DefaultArrayStyle{1}, +/-, r1::AbstractRange, r2::AbstractRange)` delegates unconditionally to `r1 \u00b1 r2` without broadcasting length-1 ranges.",
       "dev_status": {
         "status": "unfixed",
         "branch": null,
@@ -7771,7 +7771,7 @@
         "base/broadcast.jl:1224-1244"
       ],
       "mwe": "(0x02:0x01) .- 0x02 # returns 0x00:0xff (length 256 instead of 0!); (Int8(1):Int8(0)) .+ Int8(127) # Int8(-128):Int8(127); isempty((1:0) .+ typemax(Int)) # false!",
-      "suspected_root_cause": "`broadcasted` builds `range(first(r) ± x, last(r) ± x)` without preserving `length(r)`, so shifting an empty range across `typemin`/`typemax` wraps it non-empty.",
+      "suspected_root_cause": "`broadcasted` builds `range(first(r) \u00b1 x, last(r) \u00b1 x)` without preserving `length(r)`, so shifting an empty range across `typemin`/`typemax` wraps it non-empty.",
       "dev_status": {
         "status": "unfixed",
         "branch": null,
@@ -8473,7 +8473,7 @@
         "base/twiceprecision.jl:638-643"
       ],
       "mwe": "L = typemax(Int) - 2000; reverse(range(0.0, 1.0, length=L)) + range(-1.0, 1e-17, length=L) # ArgumentError: offset got -2024",
-      "suspected_root_cause": "`(r1.offset + r2.offset)/2` overflows signed `Int` before halving when both offsets exceed `typemax(Int) ÷ 2`.",
+      "suspected_root_cause": "`(r1.offset + r2.offset)/2` overflows signed `Int` before halving when both offsets exceed `typemax(Int) \u00f7 2`.",
       "dev_status": {
         "status": "unfixed",
         "branch": null,
@@ -8600,7 +8600,7 @@
         "base/special/trig.jl:795"
       ],
       "mwe": "sinpi(typemax(Int)//3 + 0//1*im) # OverflowError (whereas real sinpi(typemax(Int)//3) succeeds); same for cospi, sincospi",
-      "suspected_root_cause": "`isinteger(2*zr)` performs checked integer multiplication on `Rational{Int}`, overflowing when `|numerator| > typemax(Int) ÷ 2` and denominator is odd.",
+      "suspected_root_cause": "`isinteger(2*zr)` performs checked integer multiplication on `Rational{Int}`, overflowing when `|numerator| > typemax(Int) \u00f7 2` and denominator is odd.",
       "dev_status": {
         "status": "unfixed",
         "branch": null,
@@ -8621,7 +8621,7 @@
     {
       "id": "BUG-261",
       "wave": 4,
-      "title": "asech and acsch overflow to ±Inf for all subnormal floats and asech(prevfloat(1.0)) has 41.4% relative error",
+      "title": "asech and acsch overflow to \u00b1Inf for all subnormal floats and asech(prevfloat(1.0)) has 41.4% relative error",
       "component": "Base.Math",
       "severity": "medium",
       "category": "wrong_result",
@@ -9005,7 +9005,7 @@
     {
       "id": "BUG-273",
       "wave": 4,
-      "title": "Unicode minus (−, U+2212) on Int128 / BigInt literals fails to evaluate (ArgumentError: invalid base 10 digit '−')",
+      "title": "Unicode minus (\u2212, U+2212) on Int128 / BigInt literals fails to evaluate (ArgumentError: invalid base 10 digit '\u2212')",
       "component": "JuliaSyntax",
       "severity": "high",
       "category": "wrong_result",
@@ -9015,8 +9015,8 @@
         "JuliaSyntax/src/integration/expr.jl:243-248",
         "JuliaSyntax/src/porcelain/syntax.jl:194-200"
       ],
-      "mwe": "include_string(Main, \"−9223372036854775809\") # ArgumentError: invalid base 10 digit '−' (whereas \"−9223372036854775808\" and flisp both succeed)",
-      "suspected_root_cause": "`expr.jl:243` and `syntax.jl:195` strip `'_'` but omit replacing `'−' => '-'` when emitting `@int128_str` / `@big_str`.",
+      "mwe": "include_string(Main, \"\u22129223372036854775809\") # ArgumentError: invalid base 10 digit '\u2212' (whereas \"\u22129223372036854775808\" and flisp both succeed)",
+      "suspected_root_cause": "`expr.jl:243` and `syntax.jl:195` strip `'_'` but omit replacing `'\u2212' => '-'` when emitting `@int128_str` / `@big_str`.",
       "dev_status": {
         "status": "unfixed",
         "branch": null,
@@ -9080,11 +9080,11 @@
       "mwe": "const U_ua = Union{Tuple{T}, Tuple{Float64}} where Int<:T<:Int; const U_concrete = Union{Tuple{Int}, Tuple{Float64}}; bug_sizeof(s::Some{Type{U_ua}}) = Core.sizeof(s.value) + 100; bug_sizeof(Some{Type{U_ua}}(U_concrete)) # INSTANT SIGILL (signal 4)! (Core.sizeof(U_concrete) == 8)",
       "suspected_root_cause": "`sizeof_tfunc` calls `unwrap_unionall(t)` on an equality-only `TypeEq`, leaving a free `TypeVar` inside `Union`, so `uniontype_layout` returns `false` and `sizeof_tfunc` returns `Bottom` (`unreachable`).",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "branch_committed",
+        "branch": "fix-compiler-tfuncs",
+        "commit": "6013c929ae",
+        "pr": null,
+        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (6013c929ae): Compiler: Return `Int` instead of `Bottom` for `Union` in `sizeof_tfunc`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9112,11 +9112,11 @@
       "mwe": "const A1 = Union{Tuple{Int}, Tuple{Float64}}; const A2 = Tuple{Union{Int, Float64}}; bug_apply_type_nt(s::Some{Type{A1}}) = NamedTuple{(:a,), s.value}((1,)); bug_apply_type_nt(Some{Type{A1}}(A2)) # INSTANT SIGILL (signal 4) in fresh process!",
       "suspected_root_cause": "On `TypeEq` (`anyeq = true, uncertain = false`), `apply_type(NamedTuple, (:a,), A1)` throws and the `catch` block returns `Union{}` without checking `!anyeq`, emitting LLVM `unreachable` even though `==`-equal `A2` succeeds.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "branch_committed",
+        "branch": "fix-compiler-tfuncs",
+        "commit": "f36bc0c42d",
+        "pr": null,
+        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (f36bc0c42d): Compiler: Handle `TypeEq` catch and `NamedTuple` nothrow in `apply_type`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9146,11 +9146,11 @@
       "mwe": "const C_FIELDS = Any[1]; @noinline make_pair(v::Vector{Union{Nothing, Bool}}) = (v, C_FIELDS); make_pair(Union{Nothing, Bool}[true]); caller_bug(v::Vector{Union{Nothing, Bool}}) = (p = make_pair(v); (p[2] === C_FIELDS, Base.inferencebarrier(p[2]) === C_FIELDS)); caller_bug(Union{Nothing, Bool}[true]) # returns (false, true)!",
       "suspected_root_cause": "`cached_return_type` distinguishes cached `PartialStruct` metadata from `Const` via `!(Tuple{Vector{Union{Nothing,Bool}}, Vector{Any}} <: rettype)`, which fails when the function genuinely returns that type, returning compiler metadata as `Const`.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "branch_committed",
+        "branch": "fix-compiler-inference-misc",
+        "commit": "7ddb933f89",
+        "pr": null,
+        "notes": "Claude-reviewed fix committed on `fix-compiler-inference-misc` (7ddb933f89): Compiler: Avoid `PartialStruct`/`Const` `rettype_const` collision"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9174,14 +9174,14 @@
       "locations": [
         "Compiler/src/tfuncs.jl:3618-3620"
       ],
-      "mwe": "function bug_div_exct(a, b); try Core.Intrinsics.checked_sdiv_int(a, b); :ok catch e; e isa DivideError ? :div : (e isa ErrorException, e isa TypeError, e.func) end; end; bug_div_exct(1, 2.0) # returns (false, true, Symbol(\": types of a and b must match\")) — reinterprets String as Symbol!",
+      "mwe": "function bug_div_exct(a, b); try Core.Intrinsics.checked_sdiv_int(a, b); :ok catch e; e isa DivideError ? :div : (e isa ErrorException, e isa TypeError, e.func) end; end; bug_div_exct(1, 2.0) # returns (false, true, Symbol(\": types of a and b must match\")) \u2014 reinterprets String as Symbol!",
       "suspected_root_cause": "`intrinsic_exct` returns `Union{TypeError, DivideError}` for mismatched operands on `checked_{s,u}{div,rem}_int`, whereas runtime throws `ErrorException`, causing full type confusion in `catch` blocks.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "branch_committed",
+        "branch": "fix-compiler-exct",
+        "commit": "a5e5f9eb1c",
+        "pr": null,
+        "notes": "Claude-reviewed fix committed on `fix-compiler-exct` (a5e5f9eb1c): Compiler: Fix `intrinsic_exct` for checked integer div/rem"
       },
       "upstream_tracking": {
         "known_issue": "https://github.com/KenoAIStaging/julia/issues/40",
@@ -9205,14 +9205,14 @@
       "locations": [
         "Compiler/src/tfuncs.jl:3569-3570"
       ],
-      "mwe": "function bug_svec_ref_typeerror(x::Int, y::Int); try Core._svec_ref(x, y); nothing catch e; (e isa BoundsError, typeof(e), e.a) end; end; bug_svec_ref_typeerror(1, 1) # returns (true, BoundsError, :_svec_ref) — reinterprets TypeError as BoundsError! 1-arg call reinterprets 1-field ArgumentError as 2-field BoundsError",
+      "mwe": "function bug_svec_ref_typeerror(x::Int, y::Int); try Core._svec_ref(x, y); nothing catch e; (e isa BoundsError, typeof(e), e.a) end; end; bug_svec_ref_typeerror(1, 1) # returns (true, BoundsError, :_svec_ref) \u2014 reinterprets TypeError as BoundsError! 1-arg call reinterprets 1-field ArgumentError as 2-field BoundsError",
       "suspected_root_cause": "`builtin_exct` returns `BoundsError` unconditionally for `Core._svec_ref` without checking arity or argument types.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "branch_committed",
+        "branch": "fix-compiler-exct",
+        "commit": "a08f74ea86",
+        "pr": null,
+        "notes": "Claude-reviewed fix committed on `fix-compiler-exct` (a08f74ea86): Compiler: Fix `Core._svec_ref` exception types in `builtin_exct`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9240,11 +9240,11 @@
       "mwe": "module GMOrderBug; global x::Int = 1; end; (try Core.setglobalonce!(GMOrderBug, :x, 2, :monotonic, :sequentially_consistent); :no_throw catch e; (:caught, typeof(e)) end) # ConcurrencyViolationError escapes UNCAUGHT! replaceglobal! infers e::UndefVarError (type confusion)",
       "suspected_root_cause": "Both functions validate `success_order` and `failure_order` independently without checking `failure_order <= success_order`, deleting `try`/`catch` or omitting `ConcurrencyViolationError` from `exct`.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "branch_committed",
+        "branch": "fix-compiler-exct",
+        "commit": "56beba5c6a",
+        "pr": null,
+        "notes": "Claude-reviewed fix committed on `fix-compiler-exct` (56beba5c6a): Compiler: Check `failure_order <= success_order` for global atomics"
       },
       "upstream_tracking": {
         "known_issue": "https://github.com/KenoAIStaging/julia/issues/27",
@@ -9271,11 +9271,11 @@
       "mwe": "const A1 = Union{Tuple{Tuple{Int}}, Tuple{Tuple{Float64}}}; const A2 = Tuple{Tuple{Union{Int, Float64}}}; bug_fieldtype_egal(s::Some{Type{A1}}) = (ft = fieldtype(s.value, 1); (ft === fieldtype(A1, 1), ft isa Union, typeof(ft))); bug_fieldtype_egal(Some{Type{A1}}(A2)) # returns (true, true, Union) instead of (false, false, DataType)!",
       "suspected_root_cause": "`_fieldtype_tfunc`'s `Union` branch returns `Const(Union{ta, tb})` on `exact && exacta && exactb` without checking `egal`.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "branch_committed",
+        "branch": "fix-compiler-tfuncs",
+        "commit": "096815612b",
+        "pr": null,
+        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (096815612b): Compiler: Tighten `Const` folding in `_fieldtype_tfunc` `Union` branch"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9303,11 +9303,11 @@
       "mwe": "const B1 = Union{Tuple{1}, Tuple{2}}; const B2 = Union{Tuple{1}, Tuple{Int}}; f_dead_ft_union(b::Bool) = (fieldtype(b ? B1 : B2, 1); 42); f_dead_ft_union(true) # returns 42 (silently deleted throwing fieldtype(B1, 1) call!)",
       "suspected_root_cause": "`_fieldtype_nothrow` never checks that each `Union` arm's field type is a `Type` (non-`Type` tuple value params throw `TypeError`), and `_fieldtype_tfunc` omits `istypea && istypeb`.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "branch_committed",
+        "branch": "fix-compiler-tfuncs",
+        "commit": "9fc0e5c8f5",
+        "pr": null,
+        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (9fc0e5c8f5): Compiler: Reject non-`Type` tuple params inside `Union`/`UnionAll` in `fieldtype`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9366,11 +9366,11 @@
       "mwe": "const U_nt = Union{NamedTuple{N, T}, Tuple{Int}} where {N, T<:Tuple{Int, Int}}; bug_nfields(s::Some{U_nt}) = nfields(s.value); bug_nfields(Some{U_nt}((1,))) # Internal error: ErrorException(\"unhandled TypeVar\")",
       "suspected_root_cause": "`nfields_tfunc` unwraps outer `UnionAll`s and recurses on bare `x.a`/`x.b` instead of `rewrap_unionall`, passing a free `TypeVar` to `widenconst`.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "branch_committed",
+        "branch": "fix-compiler-tfuncs",
+        "commit": "13a8a0f585",
+        "pr": null,
+        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (13a8a0f585): Compiler: Rewrap outer `UnionAll`s on `Union` arms in `nfields_tfunc`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9397,11 +9397,11 @@
       "mwe": "bug_order_alias(s::Some{Any}) = Core.getglobal(Main, :Int, s.value); bug_order_alias(Some{Any}(:sequentially_consistent)) # Internal error: TypeError expected Type, got MustAlias(...)",
       "suspected_root_cause": "`global_order_exct` calls `hasintersect(o, Symbol)` directly on non-`Const` extended lattice elements without `widenconst(o)`.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "branch_committed",
+        "branch": "fix-compiler-exct",
+        "commit": "860a640717",
+        "pr": null,
+        "notes": "Claude-reviewed fix committed on `fix-compiler-exct` (860a640717): Compiler: Widen non-`Const` order in `global_order_exct`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9412,6 +9412,229 @@
         "notes": "Fixed in Keno's list (`fix/global-order-conditional`).",
         "last_checked": "2026-12-31"
       }
+    }
+  ],
+  "fix_branches": [
+    {
+      "branch": "fix-kill-def-use",
+      "base_commit": "565d8bb70c",
+      "summary": "Fix kill_def_use! loop bound in TwoPhaseDefUseMap",
+      "claude_reviewed": true,
+      "tests_passed": [
+        "Compiler/test/datastructures.jl",
+        "Compiler/test/inference.jl"
+      ],
+      "commits": [
+        {
+          "bug_id": "BUG-001",
+          "commit": "2a5f269cd3",
+          "title": "Compiler: Fix `kill_def_use!` loop bound in `TwoPhaseDefUseMap`"
+        }
+      ]
+    },
+    {
+      "branch": "fix-compiler-enternode",
+      "base_commit": "565d8bb70c",
+      "summary": "Fix EnterNode scope use tracking and catch_dest == 0 SSA construction",
+      "claude_reviewed": true,
+      "tests_passed": [
+        "Compiler/test/ssair.jl"
+      ],
+      "commits": [
+        {
+          "bug_id": "BUG-052",
+          "commit": "c0d4f59cba",
+          "title": "Compiler: Visit `EnterNode.scope` in `foreach_ssavalue_use`"
+        },
+        {
+          "bug_id": "BUG-053",
+          "commit": "1a6fa244b4",
+          "title": "Compiler: Ignore `EnterNode` with `catch_dest == 0` in `construct_ssa!`"
+        }
+      ]
+    },
+    {
+      "branch": "fix-compiler-ssair-passes",
+      "base_commit": "565d8bb70c",
+      "summary": "Fix CFG simplification, SROA dead intermediaries, KeyValue lifting, and getfield/isdefined ordering checks",
+      "claude_reviewed": true,
+      "tests_passed": [
+        "Compiler/test/irpasses.jl"
+      ],
+      "commits": [
+        {
+          "bug_id": "BUG-002",
+          "commit": "f71ef88766",
+          "title": "Compiler: Count all expanded `PhiNode` edges in `cfg_simplify!`"
+        },
+        {
+          "bug_id": "BUG-122",
+          "commit": "7b16f1bdb2",
+          "title": "Compiler: Filter DCE'd intermediaries in `sroa_pass!`"
+        },
+        {
+          "bug_id": "BUG-123",
+          "commit": "8120989929",
+          "title": "Compiler: Stop `keyvalue_predecessors` on potentially-aliasing `KeyValue.set`"
+        },
+        {
+          "bug_id": "BUG-144",
+          "commit": "4ee1e2ad01",
+          "title": "Compiler: Guard `KeyValue.set` matching on `:invoke` in `passes.jl`"
+        },
+        {
+          "bug_id": "BUG-135",
+          "commit": "64823bfdcf",
+          "title": "Compiler: Fix 5-arg `getfield` and 4-arg `isdefined` checks in `sroa_pass!`"
+        }
+      ]
+    },
+    {
+      "branch": "fix-compiler-irinterp",
+      "base_commit": "565d8bb70c",
+      "summary": "Fix UpsilonNode preservation, Const def-use cycle termination, and :new_opaque_closure/:cfunction handling in irinterp",
+      "claude_reviewed": true,
+      "tests_passed": [
+        "Compiler/test/inline.jl"
+      ],
+      "commits": [
+        {
+          "bug_id": "BUG-124",
+          "commit": "800300d24f",
+          "title": "Compiler: Preserve `UpsilonNode` statements in `irinterp`"
+        },
+        {
+          "bug_id": "BUG-134",
+          "commit": "270a6fe85f",
+          "title": "Compiler: Avoid infinite loop on `Const` cycles in `irinterp`"
+        },
+        {
+          "bug_id": "BUG-145",
+          "commit": "394e663e0c",
+          "title": "Compiler: Handle `:new_opaque_closure` and `:cfunction` in `irinterp`"
+        }
+      ]
+    },
+    {
+      "branch": "fix-compiler-exct",
+      "base_commit": "565d8bb70c",
+      "summary": "Fix exception type modeling for checked div/rem, Core._svec_ref, and atomic global order checks",
+      "claude_reviewed": true,
+      "tests_passed": [
+        "Compiler/test/inference.jl"
+      ],
+      "commits": [
+        {
+          "bug_id": "BUG-278",
+          "commit": "a5e5f9eb1c",
+          "title": "Compiler: Fix `intrinsic_exct` for checked integer div/rem"
+        },
+        {
+          "bug_id": "BUG-279",
+          "commit": "a08f74ea86",
+          "title": "Compiler: Fix `Core._svec_ref` exception types in `builtin_exct`"
+        },
+        {
+          "bug_id": "BUG-285",
+          "commit": "860a640717",
+          "title": "Compiler: Widen non-`Const` order in `global_order_exct`"
+        },
+        {
+          "bug_id": "BUG-280",
+          "commit": "56beba5c6a",
+          "title": "Compiler: Check `failure_order <= success_order` for global atomics"
+        }
+      ]
+    },
+    {
+      "branch": "fix-compiler-tfuncs",
+      "base_commit": "565d8bb70c",
+      "summary": "Fix soundness and nothrow bugs in bitsizeof, sizeof, nfields, setfield!, apply_type, and fieldtype tfuncs",
+      "claude_reviewed": true,
+      "tests_passed": [
+        "Compiler/test/effects.jl",
+        "Compiler/test/inference.jl"
+      ],
+      "commits": [
+        {
+          "bug_id": "BUG-131",
+          "commit": "333651c092",
+          "title": "Compiler: Split `Union` arguments in `bitsizeof_tfunc`"
+        },
+        {
+          "bug_id": "BUG-141",
+          "commit": "aeaaa77317",
+          "title": "Compiler: Return `false` for `GenericMemory` types in `sizeof_nothrow`"
+        },
+        {
+          "bug_id": "BUG-275",
+          "commit": "6013c929ae",
+          "title": "Compiler: Return `Int` instead of `Bottom` for `Union` in `sizeof_tfunc`"
+        },
+        {
+          "bug_id": "BUG-284",
+          "commit": "13a8a0f585",
+          "title": "Compiler: Rewrap outer `UnionAll`s on `Union` arms in `nfields_tfunc`"
+        },
+        {
+          "bug_id": "BUG-136",
+          "commit": "ffd5fc1bfe",
+          "title": "Compiler: Reject parametric fields of `UnionAll` structs in `setfield!_nothrow`"
+        },
+        {
+          "bug_id": "BUG-137",
+          "commit": "dcd11a1ed0",
+          "title": "Compiler: Validate `Union` arguments in `apply_type_nothrow`"
+        },
+        {
+          "bug_id": "BUG-276",
+          "commit": "f36bc0c42d",
+          "title": "Compiler: Handle `TypeEq` catch and `NamedTuple` nothrow in `apply_type`"
+        },
+        {
+          "bug_id": "BUG-281",
+          "commit": "096815612b",
+          "title": "Compiler: Tighten `Const` folding in `_fieldtype_tfunc` `Union` branch"
+        },
+        {
+          "bug_id": "BUG-282",
+          "commit": "9fc0e5c8f5",
+          "title": "Compiler: Reject non-`Type` tuple params inside `Union`/`UnionAll` in `fieldtype`"
+        }
+      ]
+    },
+    {
+      "branch": "fix-compiler-inference-misc",
+      "base_commit": "565d8bb70c",
+      "summary": "Fix PartialStruct rettype_const collision, @nospecialize bitmask width, semi-concrete sparam validation, and PartialStruct tuple tmeet",
+      "claude_reviewed": true,
+      "tests_passed": [
+        "Compiler/test/lattice.jl",
+        "Compiler/test/inline.jl",
+        "Compiler/test/inference.jl"
+      ],
+      "commits": [
+        {
+          "bug_id": "BUG-277",
+          "commit": "7ddb933f89",
+          "title": "Compiler: Avoid `PartialStruct`/`Const` `rettype_const` collision"
+        },
+        {
+          "bug_id": "BUG-062",
+          "commit": "15ee28e844",
+          "title": "Compiler: Bound bit shift in `get_nospecializeinfer_argtypes` to 32 bits"
+        },
+        {
+          "bug_id": "BUG-128",
+          "commit": "9e0c18eceb",
+          "title": "Compiler: Validate sparams in `semiconcrete_result_item`"
+        },
+        {
+          "bug_id": "BUG-003",
+          "commit": "91ccb5a6c7",
+          "title": "Compiler: Preserve lattice meet law for `PartialStruct` tuples in `tmeet`"
+        }
+      ]
     }
   ]
 }
