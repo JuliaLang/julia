@@ -9663,4 +9663,10 @@ function cycle_try3(x, n)
 end
 @test last(only(code_typed(cycle_try1, (Tuple{Int}, Int); interp=UnreachableInterp()))) === Union{}
 
+@testset "bitsizeof_tfunc" begin
+    # bitsizeof_tfunc must split Union arguments
+    @test Compiler.bitsizeof_tfunc(Compiler.fallback_lattice, Union{Type{Int64}, Int32}) === Int
+    @test Compiler.bitsizeof_tfunc(Compiler.fallback_lattice, Union{Type{Int64}, Int64}) === Core.Const(64)
+end
+
 end # module inference

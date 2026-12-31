@@ -603,6 +603,11 @@ end
         bitsizeof_nothrow(x) || return Int
         return Const(Core.bitsizeof(x.val))
     end
+    xu = unwrap_unionall(x)
+    if isa(xu, Union)
+        return tmerge(𝕃, bitsizeof_tfunc(𝕃, rewrap_unionall(xu.a, x)),
+                         bitsizeof_tfunc(𝕃, rewrap_unionall(xu.b, x)))
+    end
     t, exact = instanceof_tfunc(x, false)
     if t === Bottom
         x = widenconst(x)
