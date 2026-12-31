@@ -9663,4 +9663,18 @@ function cycle_try3(x, n)
 end
 @test last(only(code_typed(cycle_try1, (Tuple{Int}, Int); interp=UnreachableInterp()))) === Union{}
 
+const CACHED_PS_FIELDS = Any[1]
+@noinline cached_ps_pair(v::Vector{Union{Nothing, Bool}}) = (v, CACHED_PS_FIELDS)
+cached_ps_caller(v::Vector{Union{Nothing, Bool}}) = cached_ps_pair(v)[1] === v
+@testset "cached PartialStruct rettype_const" begin
+    # cached PartialStruct metadata must not collide with Const(::Tuple{Vector{Union{Nothing,Bool}}, Vector{Any}})
+    interp = Compiler.NativeInterpreter()
+    mi = Base.method_instance(cached_ps_pair, (Vector{Union{Nothing, Bool}},))
+    ci = Compiler.typeinf_ext(interp, mi, Compiler.SOURCE_MODE_NOT_REQUIRED)
+    @test !isdefined(ci, :rettype_const)
+    @test !(Compiler.cached_return_type(ci) isa Core.Const)
+    src = only(code_typed(cached_ps_caller, (Vector{Union{Nothing, Bool}},); interp))[1]
+    @test !any(s -> isa(s, Core.ReturnNode) && isdefined(s, :val) && s.val === false, src.code)
+end
+
 end # module inference

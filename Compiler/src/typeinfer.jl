@@ -132,7 +132,7 @@ function finish!(interp::AbstractInterpreter, caller::InferenceState, validation
         elseif isconstType(result_type)
             rettype_const = type_parameter(result_type)
             const_flags = 0x2
-        elseif isa(result_type, PartialStruct)
+        elseif isa(result_type, PartialStruct) && can_cache_partialstruct_rettype(widenconst_split(result_type))
             rettype_const = (_getundefs(result_type), result_type.fields)
             const_flags = 0x2
         elseif isa(result_type, InterConditional)
@@ -1673,13 +1673,16 @@ end
 effects_for_cycle(frame::InferenceState, method::Method) =
     adjust_effects(Effects(frame.ipo_effects; terminates=false), method)
 
+can_cache_partialstruct_rettype(@nospecialize(rettype)) =
+    !(Tuple{Vector{Union{Nothing,Bool}}, Vector{Any}} <: rettype)
+
 function cached_return_type(code::CodeInstance)
     rettype = code.rettype
     isdefined(code, :rettype_const) || return rettype
     rettype_const = code.rettype_const
     # the second subtyping/egal conditions are necessary to distinguish usual cases
     # from rare cases when `Const` wrapped those extended lattice type objects
-    if isa(rettype_const, Tuple{Vector{Union{Nothing,Bool}}, Vector{Any}}) && !(Tuple{Vector{Union{Nothing,Bool}}, Vector{Any}} <: rettype)
+    if isa(rettype_const, Tuple{Vector{Union{Nothing,Bool}}, Vector{Any}}) && can_cache_partialstruct_rettype(rettype)
         undefs, fields = rettype_const
         return PartialStruct(fallback_lattice, rettype, undefs, fields)
     elseif isa(rettype_const, PartialOpaque) && rettype <: Core.OpaqueClosure
