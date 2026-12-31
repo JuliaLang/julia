@@ -1,0 +1,110 @@
+unwind: clear eh_valid_mask when initializing a cursor
+https://github.com/libunwind/libunwind/commit/5d9424620df097e4a5801516c30899dbdc440d83
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tommi Rantala <tommi.rantala@cujo.com>
+Date: Tue, 29 Dec 2026 18:50:31 -0500
+Subject: [PATCH] unwind: clear eh_valid_mask when initializing a cursor
+
+Initializing an x86 or AArch64 cursor did not clear eh_valid_mask, so it
+kept whatever the cursor memory held before, typically stack garbage in
+a fresh unw_cursor_t, or bits from the cursor's previous use. For each
+set bit, unw_get_reg() returned the saved exception argument in
+eh_args[] instead of the actual register: EAX and EDX on x86, X0-X3 on
+AArch64. On AArch64, unw_resume() into a signal frame also copies those
+eh_args[] into X0-X3 of the resumed context.
+
+x86_64 had the same problem, which 819bf51b fixed in 2017 by clearing
+the mask in common_init(). Do the same for x86 and AArch64. ARM, HPPA,
+PPC32, RISC-V and SPARC64 never read the mask, so clearing it there,
+including in the ARM and SPARC64 signal-frame paths, only makes every
+backend follow the same convention.
+
+Fixes: db1517609c21 ("(tdep_access_reg): Buffer writes to EH argument registers (EAX and EDX) in dwarf.eh_args[].")
+Fixes: ac6c0a653597 ("[PATCH] AArch64 port.")
+Signed-off-by: Tommi Rantala <tommi.rantala@cujo.com>
+
+(cherry picked from commit 5d9424620df097e4a5801516c30899dbdc440d83)
+
+Backport to 1.8.4: dropped the hppa and sparc64 parts.
+---
+ src/aarch64/init.h    | 1 +
+ src/arm/Ginit_local.c | 1 +
+ src/arm/init.h        | 1 +
+ src/ppc32/init.h      | 1 +
+ src/riscv/init.h      | 1 +
+ src/x86/init.h        | 1 +
+ 6 files changed, 6 insertions(+)
+
+diff --git a/src/aarch64/init.h b/src/aarch64/init.h
+index e7613296..04192c22 100644
+--- a/src/aarch64/init.h
++++ b/src/aarch64/init.h
+@@ -116,6 +116,7 @@ common_init (struct cursor *c, unsigned use_prev_instr)
+   c->sigcontext_pc = 0;
+ 
+   c->dwarf.args_size = 0;
++  c->dwarf.eh_valid_mask = 0;
+   c->dwarf.stash_frames = 0;
+   c->dwarf.use_prev_instr = use_prev_instr;
+   c->dwarf.pi_valid = 0;
+diff --git a/src/arm/Ginit_local.c b/src/arm/Ginit_local.c
+index 0d0d1f0d..c1002f34 100644
+--- a/src/arm/Ginit_local.c
++++ b/src/arm/Ginit_local.c
+@@ -110,6 +110,7 @@ unw_init_local_signal (unw_cursor_t *cursor, unw_context_t *uc)
+   c->sigcontext_pc = 0;
+ 
+   c->dwarf.args_size = 0;
++  c->dwarf.eh_valid_mask = 0;
+   c->dwarf.stash_frames = 0;
+   c->dwarf.use_prev_instr = 0;
+   c->dwarf.pi_valid = 0;
+diff --git a/src/arm/init.h b/src/arm/init.h
+index 44cf7c22..00c740ba 100644
+--- a/src/arm/init.h
++++ b/src/arm/init.h
+@@ -83,6 +83,7 @@ common_init (struct cursor *c, unsigned use_prev_instr)
+   /* FIXME: Initialisation for other registers.  */
+ 
+   c->dwarf.args_size = 0;
++  c->dwarf.eh_valid_mask = 0;
+   c->dwarf.stash_frames = 0;
+   c->dwarf.use_prev_instr = use_prev_instr;
+   c->dwarf.pi_valid = 0;
+diff --git a/src/ppc32/init.h b/src/ppc32/init.h
+index 17650d7a..5d89e090 100644
+--- a/src/ppc32/init.h
++++ b/src/ppc32/init.h
+@@ -61,6 +61,7 @@ common_init_ppc32 (struct cursor *c, unsigned use_prev_instr)
+   c->sigcontext_addr = 0;
+ 
+   c->dwarf.args_size = 0;
++  c->dwarf.eh_valid_mask = 0;
+   c->dwarf.stash_frames = 0;
+   c->dwarf.use_prev_instr = use_prev_instr;
+   c->dwarf.pi_valid = 0;
+diff --git a/src/riscv/init.h b/src/riscv/init.h
+index 163ddb42..383e1983 100644
+--- a/src/riscv/init.h
++++ b/src/riscv/init.h
+@@ -54,6 +54,7 @@ common_init (struct cursor *c, unsigned use_prev_instr)
+   c->sigcontext_pc = 0;
+ 
+   c->dwarf.args_size = 0;
++  c->dwarf.eh_valid_mask = 0;
+   c->dwarf.stash_frames = 0;
+   c->dwarf.use_prev_instr = use_prev_instr;
+   c->dwarf.pi_valid = 0;
+diff --git a/src/x86/init.h b/src/x86/init.h
+index b0db8d33..456f708a 100644
+--- a/src/x86/init.h
++++ b/src/x86/init.h
+@@ -58,6 +58,7 @@ common_init (struct cursor *c, unsigned use_prev_instr)
+   c->sigcontext_addr = 0;
+ 
+   c->dwarf.args_size = 0;
++  c->dwarf.eh_valid_mask = 0;
+   c->dwarf.stash_frames = 0;
+   c->dwarf.use_prev_instr = use_prev_instr;
+   c->dwarf.pi_valid = 0;
