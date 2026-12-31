@@ -1485,6 +1485,10 @@ Closest candidates are:
 [...]
 ```
 
+Here `Core.TypeEgal{T}` is an internal representation used in dispatch to identify the
+type object `T` by `===`. The error displays it for the union passed to `supertype`;
+the argument itself is still `Union{Float64,Int64}`.
+
 ## [Custom pretty-printing](@id man-custom-pretty-printing)
 
 Often, one wants to customize how instances of a type are displayed. This is accomplished by
