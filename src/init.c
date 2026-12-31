@@ -300,6 +300,12 @@ JL_DLLEXPORT void jl_atexit_hook(int exitcode) JL_NO_SAFEPOINT_ANALYSIS
     if (jl_options.malloc_log)
         jl_write_malloc_log();
 
+    if (ct && jl_global_event_loop() != NULL) {
+        JL_UV_LOCK();
+        jl_flush_stdio_queue();
+        JL_UV_UNLOCK();
+    }
+
     // replace standard output streams with something that we can still print to
     // after the finalizers from base/stream.jl close the TTY
     JL_STDOUT = (uv_stream_t*) STDOUT_FILENO;

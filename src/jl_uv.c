@@ -36,6 +36,22 @@ static uv_async_t signal_async;
 static uv_async_t signal_watch_async;
 static uv_timer_t wait_empty_worker;
 
+#ifndef _OS_WINDOWS_
+typedef struct {
+    uv_write_t req;
+    size_t len;
+    size_t cap;
+    char data[];
+} stdio_buf_t;
+
+// output of other threads to stdout and stderr that did not fit in the pipe
+static struct stdio_queue_t {
+    uv_mutex_t lock; // guards `buf`, no other lock is taken while holding it
+    _Atomic(stdio_buf_t*) buf; // not given to libuv yet
+    _Atomic(int) inflight; // number of buffers that libuv has not finished writing
+} stdio_queues[2];
+#endif
+
 static void walk_print_cb(uv_handle_t *h, void *arg)
 {
     if (!uv_is_active(h) || !uv_has_ref(h))
@@ -111,6 +127,7 @@ static void jl_signal_async_cb(uv_async_t *hdl)
     // This should abort the current loop and the julia code it returns to
     // or the safepoint in the callers of `uv_run` should throw the exception.
     (void)hdl;
+    jl_flush_stdio_queue();
     uv_stop(jl_io_loop);
 }
 
@@ -140,6 +157,10 @@ void jl_init_uv(void)
 {
     uv_async_init(jl_io_loop, &signal_async, jl_signal_async_cb);
     uv_unref((uv_handle_t*)&signal_async);
+#ifndef _OS_WINDOWS_
+    for (int i = 0; i < 2; i++)
+        uv_mutex_init(&stdio_queues[i].lock);
+#endif
     JL_MUTEX_INIT(&jl_uv_mutex, "jl_uv_mutex"); // a file-scope initializer can be used instead
 }
 
@@ -264,6 +285,20 @@ static void jl_uv_flush_close_callback(uv_write_t *req, int status)
     uv_close((uv_handle_t*)stream, &jl_uv_closeHandle);
 }
 
+// stdio streams can also be just a file descriptor number
+static int is_stdio_fd(uv_stream_t *stream) JL_NOTSAFEPOINT
+{
+    return stream == (void*)STDIN_FILENO ||
+           stream == (void*)STDOUT_FILENO ||
+           stream == (void*)STDERR_FILENO;
+}
+
+static int is_uv_stream(uv_stream_t *stream) JL_NOTSAFEPOINT
+{
+    return !is_stdio_fd(stream) &&
+           (stream->type == UV_TTY || stream->type == UV_TCP || stream->type == UV_NAMED_PIPE);
+}
+
 static void uv_flush_callback(uv_write_t *req, int status)
 {
     *(int*)(req->data) = 1;
@@ -283,15 +318,10 @@ static void uv_flush_callback(uv_write_t *req, int status)
  */
 JL_DLLEXPORT void jl_uv_flush(uv_stream_t *stream)
 {
-    if (stream == (void*)STDIN_FILENO ||
-        stream == (void*)STDOUT_FILENO ||
-        stream == (void*)STDERR_FILENO)
-        return;
-    if (stream->type != UV_TTY &&
-        stream->type != UV_TCP &&
-        stream->type != UV_NAMED_PIPE)
+    if (!is_uv_stream(stream))
         return;
     JL_UV_LOCK();
+    jl_flush_stdio_queue();
     while (uv_is_writable(stream) && stream->write_queue_size != 0) {
         int fired = 0;
         uv_buf_t buf;
@@ -469,6 +499,7 @@ JL_DLLEXPORT void jl_close_uv(uv_handle_t *handle)
     else if (!uv_is_closing(handle)) { // avoid double-closing the stream
         if (handle->type == UV_NAMED_PIPE || handle->type == UV_TCP || handle->type == UV_TTY) {
             // flush the stream write-queue first
+            jl_flush_stdio_queue();
             uv_write_t *req = (uv_write_t*)malloc_s(sizeof(uv_write_t));
             req->handle = (uv_stream_t*)handle;
             jl_uv_flush_close_callback(req, 0);
@@ -726,6 +757,7 @@ JL_DLLEXPORT int jl_uv_write(uv_stream_t *stream, const char *data, size_t n,
     buf[0].len = n;
     jl_iolock_begin();
     JL_SIGATOMIC_BEGIN();
+    jl_flush_stdio_queue(); // stay behind earlier output
     int err = uv_write(uvw, stream, buf, 1, writecb);
     jl_iolock_end();
     JL_SIGATOMIC_END();
@@ -739,6 +771,111 @@ static void jl_uv_writecb(uv_write_t *req, int status) JL_NOTSAFEPOINT
         jl_safe_printf("jl_uv_writecb() ERROR: %s %s\n",
                        uv_strerror(status), uv_err_name(status));
     }
+}
+
+#ifndef _OS_WINDOWS_
+static void stdio_writecb(uv_write_t *req, int status) JL_NOTSAFEPOINT
+{
+    struct stdio_queue_t *q = (struct stdio_queue_t*)req->data;
+    jl_atomic_fetch_add(&q->inflight, -1);
+    free(req); // ignore errors, like a direct write does
+}
+
+// Write what fits in the pipe and leave the rest to the event loop. The caller may hold
+// any lock, so this cannot wait for the reader or take the iolock.
+static void stdio_write(jl_task_t *ct, uv_os_fd_t fd, const char *str, size_t n) JL_NOTSAFEPOINT
+{
+    struct stdio_queue_t *q = &stdio_queues[fd == UV_STDERR_FD];
+    // stay behind earlier output (n.b. a buffer is in flight before it leaves `buf`)
+    if (jl_atomic_load(&q->buf) == NULL && jl_atomic_load(&q->inflight) == 0) {
+        while (n > 0) {
+            ssize_t r = write(fd, str, n);
+            if (r < 0) {
+                if (errno == EINTR)
+                    continue;
+                if (errno != EAGAIN)
+                    return;
+                break;
+            }
+            str += r;
+            n -= r;
+        }
+    }
+    if (n == 0)
+        return;
+    ct->ptls->defer_signal++; // a forced interrupt must not unwind past the lock
+    jl_signal_fence();
+    uv_mutex_lock(&q->lock);
+    stdio_buf_t *w = jl_atomic_load_relaxed(&q->buf);
+    int wake = w == NULL;
+    size_t len = wake ? 0 : w->len;
+    if (wake || w->cap - len < n) {
+        size_t cap = 2 * (len + n);
+        w = (stdio_buf_t*)realloc_s(w, sizeof(stdio_buf_t) + cap);
+        w->cap = cap;
+    }
+    memcpy(w->data + len, str, n);
+    w->len = len + n;
+    jl_atomic_store(&q->buf, w);
+    uv_mutex_unlock(&q->lock);
+    jl_signal_fence();
+    ct->ptls->defer_signal--;
+    if (wake) {
+        jl_wake_io_loop_thread(); // in case no thread is running the event loop
+        jl_wake_libuv(); // must be last, or that thread can be in `uv_run` but marked as awake
+    }
+}
+#endif
+
+int jl_stdio_queue_pending(void)
+{
+#ifndef _OS_WINDOWS_
+    return jl_atomic_load_relaxed(&stdio_queues[0].buf) != NULL ||
+           jl_atomic_load_relaxed(&stdio_queues[1].buf) != NULL;
+#else
+    return 0;
+#endif
+}
+
+// n.b. caller must be holding jl_uv_mutex
+JL_DLLEXPORT void jl_flush_stdio_queue(void)
+{
+#ifndef _OS_WINDOWS_
+    for (int i = 0; i < 2; i++) {
+        struct stdio_queue_t *q = &stdio_queues[i];
+        if (jl_atomic_load_relaxed(&q->buf) == NULL)
+            continue;
+        uv_mutex_lock(&q->lock);
+        stdio_buf_t *w = jl_atomic_load_relaxed(&q->buf);
+        jl_atomic_fetch_add(&q->inflight, 1);
+        jl_atomic_store(&q->buf, NULL);
+        uv_mutex_unlock(&q->lock);
+        w->req.data = q;
+        uv_stream_t *stream = i == 0 ? JL_STDOUT : JL_STDERR;
+        uv_buf_t buf;
+        buf.base = w->data;
+        buf.len = w->len;
+        if (!is_uv_stream(stream)) {
+            jl_fs_write(i == 0 ? UV_STDOUT_FD : UV_STDERR_FD, w->data, w->len, -1);
+            stdio_writecb(&w->req, 0);
+        }
+        else if (uv_write(&w->req, stream, &buf, 1, stdio_writecb) < 0) {
+            stdio_writecb(&w->req, 0);
+        }
+    }
+#endif
+}
+
+// n.b. caller must be holding jl_uv_mutex
+JL_DLLEXPORT void jl_redirect_stdio(int fd, uv_stream_t *stream)
+{
+    uv_stream_t **std = fd == 0 ? &JL_STDIN : fd == 1 ? &JL_STDOUT : &JL_STDERR;
+#ifndef _OS_WINDOWS_
+    // the old stream gets the output that was waiting for it
+    if (is_uv_stream(*std))
+        jl_flush_stdio_queue();
+#endif
+    *std = stream;
 }
 
 JL_DLLEXPORT void jl_uv_puts(uv_stream_t *stream, const char *str, size_t n) JL_NO_SAFEPOINT_ANALYSIS
@@ -770,6 +907,12 @@ JL_DLLEXPORT void jl_uv_puts(uv_stream_t *stream, const char *str, size_t n) JL_
         else if (stream == JL_STDERR) {
             fd = UV_STDERR_FD;
         }
+#ifndef _OS_WINDOWS_
+        if ((ssize_t)fd != -1 && is_uv_stream(stream) && ct != NULL && !jl_get_safe_restore()) {
+            stdio_write(ct, fd, str, n);
+            return;
+        }
+#endif
     }
 
     if ((ssize_t)fd != -1) {
@@ -796,6 +939,7 @@ JL_DLLEXPORT void jl_uv_puts(uv_stream_t *stream, const char *str, size_t n) JL_
         int8_t gc_state = jl_gc_unsafe_enter(ptls); // releasing the iolock may run finalizers
         jl_iolock_begin();
         JL_SIGATOMIC_BEGIN();
+        jl_flush_stdio_queue();
         int status = uv_write(req, stream, buf, 1, (uv_write_cb)jl_uv_writecb);
         jl_iolock_end();
         JL_SIGATOMIC_END();
