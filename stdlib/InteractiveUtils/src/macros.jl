@@ -818,7 +818,8 @@ See also: [`code_native`](@ref), [`@code_warntype`](@ref), [`@code_typed`](@ref)
     @time_imports
 
 A macro to execute an expression and produce a report of any time spent importing packages and their
-dependencies. Any compilation time will be reported as a percentage, and how much of which was recompilation, if any.
+dependencies. Any compilation time will be reported as a percentage, and how much of which was
+[recompilation](@ref man-method-invalidation), if any.
 
 One line is printed per package or package extension. The duration shown is the time to import that package itself, not including the time to load any of its dependencies.
 
