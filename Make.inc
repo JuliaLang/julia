@@ -994,6 +994,8 @@ endif
 ifneq ($(findstring $(OS),WINNT FreeBSD OpenBSD),)
   USE_LINKER_GC := 0
   USE_RT_STATIC_LIBGCC := 0
+endif
+ifneq ($(findstring $(OS),FreeBSD OpenBSD),)
   USE_RT_STATIC_LIBSTDCXX := 0
 endif
 
@@ -1795,6 +1797,13 @@ WIN_LD_EXE_CRT_START := $(build_private_libdir)/crt2.o $(build_private_libdir)/c
 WIN_LD_CRT_END_OBJ := $(build_private_libdir)/crtend.o
 WIN_LD_CRT_END := $(WIN_MINGW_CRT_LIBS) $(WIN_LD_CRT_END_OBJ)
 WIN_LD_STDCXX := $(build_shlibdir)/$(call versioned_libname,libstdc++,6)
+# libstdc++ for libjulia-internal. The static library comes from the compiler, so
+# that it matches the headers that the objects were compiled with.
+ifeq ($(USE_RT_STATIC_LIBSTDCXX),1)
+WIN_LD_RT_STDCXX = $(shell $(CXX) -print-file-name=libstdc++.a)
+else
+WIN_LD_RT_STDCXX = $(WIN_LD_STDCXX)
+endif
 WIN_SYSTEM_LIBS := -lpsapi -lkernel32 -lws2_32 -liphlpapi -lwinmm -ldbghelp -luserenv -lsecur32 -lsynchronization -latomic -lole32
 DLLTOOL := $(CROSS_COMPILE)dlltool
 ifeq ($(BINARY),64)
