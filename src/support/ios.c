@@ -93,8 +93,8 @@ static int _uv_err_to_errno(int uverr)
         return 0;
 
     switch (uverr) {
-    case UV_EACCES:       return EACCES;        // denied, or sharing violation
-    case UV_EBUSY:        return EBUSY;         // lock violation
+    case UV_EACCES:       return EACCES;        // access denied
+    case UV_EBUSY:        return EBUSY;         // sharing or lock violation
     case UV_EEXIST:       return EEXIST;        // O_CREAT|O_EXCL
     case UV_EINVAL:       return EINVAL;        // bad flag combination
     case UV_EIO:          return EIO;

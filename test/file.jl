@@ -2468,22 +2468,16 @@ end
 
 @testset "open files can be deleted and renamed" begin
     mktempdir() do dir
-        # An open file can be removed.
+        # Windows filesystems without POSIX delete support keep the name until close.
         p = joinpath(dir, "open_file")
         io = open(p, "w+")
         write(io, "hello")
         flush(io)
         @test rm(p) === nothing
-        if Sys.iswindows()
-            # on windows removing a file currently does not
-            # remove the file from the filesystem
-            @test basename(p) in readdir(dir)
-        end
-
         seekstart(io)
         @test read(io, String) == "hello" # the open stream keeps the data
         close(io)
-        @test !ispath(p) # on Windows the name goes away when the last handle closes
+        @test !ispath(p)
 
         # An open file can be renamed, and the stream stays usable under the new
         # name (#29658).
