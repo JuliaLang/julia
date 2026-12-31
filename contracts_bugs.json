@@ -260,9 +260,9 @@
       "dev_status": {
         "status": "branch_committed",
         "branch": "fix-kill-def-use",
-        "commit": "2a5f269cd3",
+        "commit": "11e2ab82ef",
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-kill-def-use` (2a5f269cd3): Compiler: Fix `kill_def_use!` loop bound in `TwoPhaseDefUseMap`"
+        "notes": "Claude-reviewed fix committed on `fix-kill-def-use` (11e2ab82ef): Compiler: Fix `kill_def_use!` loop bound in `TwoPhaseDefUseMap`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -293,9 +293,9 @@
       "dev_status": {
         "status": "branch_committed",
         "branch": "fix-compiler-ssair-passes",
-        "commit": "f71ef88766",
+        "commit": "c33477f929",
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-ssair-passes` (f71ef88766): Compiler: Count all expanded `PhiNode` edges in `cfg_simplify!`"
+        "notes": "Claude-reviewed fix committed on `fix-compiler-ssair-passes` (c33477f929): Compiler: Count all expanded `PhiNode` edges in `cfg_simplify!`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -328,9 +328,9 @@
       "dev_status": {
         "status": "branch_committed",
         "branch": "fix-compiler-inference-misc",
-        "commit": "91ccb5a6c7",
+        "commit": "4f5cf734a9",
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-inference-misc` (91ccb5a6c7): Compiler: Preserve lattice meet law for `PartialStruct` tuples in `tmeet`"
+        "notes": "Claude-reviewed fix committed on `fix-compiler-inference-misc` (4f5cf734a9): Compiler: Preserve lattice meet law for `PartialStruct` tuples in `tmeet`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -1931,9 +1931,9 @@
       "dev_status": {
         "status": "branch_committed",
         "branch": "fix-compiler-enternode",
-        "commit": "c0d4f59cba",
+        "commit": "3839f139b8",
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-enternode` (c0d4f59cba): Compiler: Visit `EnterNode.scope` in `foreach_ssavalue_use`"
+        "notes": "Claude-reviewed fix committed on `fix-compiler-enternode` (3839f139b8): Compiler: Visit `EnterNode.scope` in `foreach_ssavalue_use`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -1965,9 +1965,9 @@
       "dev_status": {
         "status": "branch_committed",
         "branch": "fix-compiler-enternode",
-        "commit": "1a6fa244b4",
+        "commit": "27052b014f",
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-enternode` (1a6fa244b4): Compiler: Ignore `EnterNode` with `catch_dest == 0` in `construct_ssa!`"
+        "notes": "Claude-reviewed fix committed on `fix-compiler-enternode` (27052b014f): Compiler: Ignore `EnterNode` with `catch_dest == 0` in `construct_ssa!`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -2249,9 +2249,9 @@
       "dev_status": {
         "status": "branch_committed",
         "branch": "fix-compiler-inference-misc",
-        "commit": "15ee28e844",
+        "commit": "a633d7ff94",
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-inference-misc` (15ee28e844): Compiler: Bound bit shift in `get_nospecializeinfer_argtypes` to 32 bits"
+        "notes": "Claude-reviewed fix committed on `fix-compiler-inference-misc` (a633d7ff94): Compiler: Bound bit shift in `get_nospecializeinfer_argtypes` to 32 bits"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4197,9 +4197,9 @@
       "dev_status": {
         "status": "branch_committed",
         "branch": "fix-compiler-ssair-passes",
-        "commit": "7b16f1bdb2",
+        "commit": "cef2ff4f43",
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-ssair-passes` (7b16f1bdb2): Compiler: Filter DCE'd intermediaries in `sroa_pass!`"
+        "notes": "Claude-reviewed fix committed on `fix-compiler-ssair-passes` (cef2ff4f43): Compiler: Filter DCE'd intermediaries in `sroa_pass!`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4229,9 +4229,9 @@
       "dev_status": {
         "status": "branch_committed",
         "branch": "fix-compiler-ssair-passes",
-        "commit": "8120989929",
+        "commit": "c1f0006862",
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-ssair-passes` (8120989929): Compiler: Stop `keyvalue_predecessors` on potentially-aliasing `KeyValue.set`"
+        "notes": "Claude-reviewed fix committed on `fix-compiler-ssair-passes` (c1f0006862): Compiler: Stop `keyvalue_predecessors` on potentially-aliasing `KeyValue.set`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4261,9 +4261,9 @@
       "dev_status": {
         "status": "branch_committed",
         "branch": "fix-compiler-irinterp",
-        "commit": "800300d24f",
+        "commit": "a2139ab10f",
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-irinterp` (800300d24f): Compiler: Preserve `UpsilonNode` statements in `irinterp`"
+        "notes": "Claude-reviewed fix committed on `fix-compiler-irinterp` (a2139ab10f): Compiler: Preserve `UpsilonNode` statements in `irinterp`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4388,9 +4388,9 @@
       "dev_status": {
         "status": "branch_committed",
         "branch": "fix-compiler-inference-misc",
-        "commit": "9e0c18eceb",
+        "commit": "4b11c09672",
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-inference-misc` (9e0c18eceb): Compiler: Validate sparams in `semiconcrete_result_item`"
+        "notes": "Claude-reviewed fix committed on `fix-compiler-inference-misc` (4b11c09672): Compiler: Validate sparams in `semiconcrete_result_item`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4482,9 +4482,9 @@
       "dev_status": {
         "status": "branch_committed",
         "branch": "fix-compiler-tfuncs",
-        "commit": "333651c092",
+        "commit": "534c875b4d",
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (333651c092): Compiler: Split `Union` arguments in `bitsizeof_tfunc`"
+        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (534c875b4d): Compiler: Split `Union` arguments in `bitsizeof_tfunc`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4582,9 +4582,9 @@
       "dev_status": {
         "status": "branch_committed",
         "branch": "fix-compiler-irinterp",
-        "commit": "270a6fe85f",
+        "commit": "31d5030d28",
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-irinterp` (270a6fe85f): Compiler: Avoid infinite loop on `Const` cycles in `irinterp`"
+        "notes": "Claude-reviewed fix committed on `fix-compiler-irinterp` (31d5030d28): Compiler: Avoid infinite loop on `Const` cycles in `irinterp`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4613,9 +4613,9 @@
       "dev_status": {
         "status": "branch_committed",
         "branch": "fix-compiler-ssair-passes",
-        "commit": "64823bfdcf",
+        "commit": "bc8edc6a1d",
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-ssair-passes` (64823bfdcf): Compiler: Fix 5-arg `getfield` and 4-arg `isdefined` checks in `sroa_pass!`"
+        "notes": "Claude-reviewed fix committed on `fix-compiler-ssair-passes` (bc8edc6a1d): Compiler: Fix 5-arg `getfield` and 4-arg `isdefined` checks in `sroa_pass!`"
       },
       "upstream_tracking": {
         "known_issue": "https://github.com/KenoAIStaging/julia/issues/30",
@@ -4644,9 +4644,9 @@
       "dev_status": {
         "status": "branch_committed",
         "branch": "fix-compiler-tfuncs",
-        "commit": "ffd5fc1bfe",
+        "commit": "3fd23d2869",
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (ffd5fc1bfe): Compiler: Reject parametric fields of `UnionAll` structs in `setfield!_nothrow`"
+        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (3fd23d2869): Compiler: Reject parametric fields of `UnionAll` structs in `setfield!_nothrow`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4676,9 +4676,9 @@
       "dev_status": {
         "status": "branch_committed",
         "branch": "fix-compiler-tfuncs",
-        "commit": "dcd11a1ed0",
+        "commit": "643f7ba2bb",
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (dcd11a1ed0): Compiler: Validate `Union` arguments in `apply_type_nothrow`"
+        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (643f7ba2bb): Compiler: Validate `Union` arguments in `apply_type_nothrow`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4804,9 +4804,9 @@
       "dev_status": {
         "status": "branch_committed",
         "branch": "fix-compiler-tfuncs",
-        "commit": "aeaaa77317",
+        "commit": "b641ba8edc",
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (aeaaa77317): Compiler: Return `false` for `GenericMemory` types in `sizeof_nothrow`"
+        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (b641ba8edc): Compiler: Return `false` for `GenericMemory` types in `sizeof_nothrow`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4898,9 +4898,9 @@
       "dev_status": {
         "status": "branch_committed",
         "branch": "fix-compiler-ssair-passes",
-        "commit": "4ee1e2ad01",
+        "commit": "0862e789d0",
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-ssair-passes` (4ee1e2ad01): Compiler: Guard `KeyValue.set` matching on `:invoke` in `passes.jl`"
+        "notes": "Claude-reviewed fix committed on `fix-compiler-ssair-passes` (0862e789d0): Compiler: Guard `KeyValue.set` matching on `:invoke` in `passes.jl`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4929,9 +4929,9 @@
       "dev_status": {
         "status": "branch_committed",
         "branch": "fix-compiler-irinterp",
-        "commit": "394e663e0c",
+        "commit": "2581ac891e",
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-irinterp` (394e663e0c): Compiler: Handle `:new_opaque_closure` and `:cfunction` in `irinterp`"
+        "notes": "Claude-reviewed fix committed on `fix-compiler-irinterp` (2581ac891e): Compiler: Handle `:new_opaque_closure` and `:cfunction` in `irinterp`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9082,9 +9082,9 @@
       "dev_status": {
         "status": "branch_committed",
         "branch": "fix-compiler-tfuncs",
-        "commit": "6013c929ae",
+        "commit": "285068aa0e",
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (6013c929ae): Compiler: Return `Int` instead of `Bottom` for `Union` in `sizeof_tfunc`"
+        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (285068aa0e): Compiler: Return `Int` instead of `Bottom` for `Union` in `sizeof_tfunc`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9114,9 +9114,9 @@
       "dev_status": {
         "status": "branch_committed",
         "branch": "fix-compiler-tfuncs",
-        "commit": "f36bc0c42d",
+        "commit": "74d92d7a6c",
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (f36bc0c42d): Compiler: Handle `TypeEq` catch and `NamedTuple` nothrow in `apply_type`"
+        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (74d92d7a6c): Compiler: Handle `TypeEq` catch and `NamedTuple` nothrow in `apply_type`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9148,9 +9148,9 @@
       "dev_status": {
         "status": "branch_committed",
         "branch": "fix-compiler-inference-misc",
-        "commit": "7ddb933f89",
+        "commit": "f87658206a",
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-inference-misc` (7ddb933f89): Compiler: Avoid `PartialStruct`/`Const` `rettype_const` collision"
+        "notes": "Claude-reviewed fix committed on `fix-compiler-inference-misc` (f87658206a): Compiler: Avoid `PartialStruct`/`Const` `rettype_const` collision"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9179,9 +9179,9 @@
       "dev_status": {
         "status": "branch_committed",
         "branch": "fix-compiler-exct",
-        "commit": "a5e5f9eb1c",
+        "commit": "cc83f55f45",
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-exct` (a5e5f9eb1c): Compiler: Fix `intrinsic_exct` for checked integer div/rem"
+        "notes": "Claude-reviewed fix committed on `fix-compiler-exct` (cc83f55f45): Compiler: Fix `intrinsic_exct` for checked integer div/rem"
       },
       "upstream_tracking": {
         "known_issue": "https://github.com/KenoAIStaging/julia/issues/40",
@@ -9210,9 +9210,9 @@
       "dev_status": {
         "status": "branch_committed",
         "branch": "fix-compiler-exct",
-        "commit": "a08f74ea86",
+        "commit": "18fed28e26",
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-exct` (a08f74ea86): Compiler: Fix `Core._svec_ref` exception types in `builtin_exct`"
+        "notes": "Claude-reviewed fix committed on `fix-compiler-exct` (18fed28e26): Compiler: Fix `Core._svec_ref` exception types in `builtin_exct`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9242,9 +9242,9 @@
       "dev_status": {
         "status": "branch_committed",
         "branch": "fix-compiler-exct",
-        "commit": "56beba5c6a",
+        "commit": "3f7a21657d",
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-exct` (56beba5c6a): Compiler: Check `failure_order <= success_order` for global atomics"
+        "notes": "Claude-reviewed fix committed on `fix-compiler-exct` (3f7a21657d): Compiler: Check `failure_order <= success_order` for global atomics"
       },
       "upstream_tracking": {
         "known_issue": "https://github.com/KenoAIStaging/julia/issues/27",
@@ -9273,9 +9273,9 @@
       "dev_status": {
         "status": "branch_committed",
         "branch": "fix-compiler-tfuncs",
-        "commit": "096815612b",
+        "commit": "96465f26b8",
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (096815612b): Compiler: Tighten `Const` folding in `_fieldtype_tfunc` `Union` branch"
+        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (96465f26b8): Compiler: Tighten `Const` folding in `_fieldtype_tfunc` `Union` branch"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9305,9 +9305,9 @@
       "dev_status": {
         "status": "branch_committed",
         "branch": "fix-compiler-tfuncs",
-        "commit": "9fc0e5c8f5",
+        "commit": "54c340121f",
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (9fc0e5c8f5): Compiler: Reject non-`Type` tuple params inside `Union`/`UnionAll` in `fieldtype`"
+        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (54c340121f): Compiler: Reject non-`Type` tuple params inside `Union`/`UnionAll` in `fieldtype`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9368,9 +9368,9 @@
       "dev_status": {
         "status": "branch_committed",
         "branch": "fix-compiler-tfuncs",
-        "commit": "13a8a0f585",
+        "commit": "389484c786",
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (13a8a0f585): Compiler: Rewrap outer `UnionAll`s on `Union` arms in `nfields_tfunc`"
+        "notes": "Claude-reviewed fix committed on `fix-compiler-tfuncs` (389484c786): Compiler: Rewrap outer `UnionAll`s on `Union` arms in `nfields_tfunc`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9399,9 +9399,9 @@
       "dev_status": {
         "status": "branch_committed",
         "branch": "fix-compiler-exct",
-        "commit": "860a640717",
+        "commit": "7380dab753",
         "pr": null,
-        "notes": "Claude-reviewed fix committed on `fix-compiler-exct` (860a640717): Compiler: Widen non-`Const` order in `global_order_exct`"
+        "notes": "Claude-reviewed fix committed on `fix-compiler-exct` (7380dab753): Compiler: Widen non-`Const` order in `global_order_exct`"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9427,7 +9427,7 @@
       "commits": [
         {
           "bug_id": "BUG-001",
-          "commit": "2a5f269cd3",
+          "commit": "11e2ab82ef",
           "title": "Compiler: Fix `kill_def_use!` loop bound in `TwoPhaseDefUseMap`"
         }
       ]
@@ -9443,12 +9443,12 @@
       "commits": [
         {
           "bug_id": "BUG-052",
-          "commit": "c0d4f59cba",
+          "commit": "3839f139b8",
           "title": "Compiler: Visit `EnterNode.scope` in `foreach_ssavalue_use`"
         },
         {
           "bug_id": "BUG-053",
-          "commit": "1a6fa244b4",
+          "commit": "27052b014f",
           "title": "Compiler: Ignore `EnterNode` with `catch_dest == 0` in `construct_ssa!`"
         }
       ]
@@ -9464,27 +9464,27 @@
       "commits": [
         {
           "bug_id": "BUG-002",
-          "commit": "f71ef88766",
+          "commit": "c33477f929",
           "title": "Compiler: Count all expanded `PhiNode` edges in `cfg_simplify!`"
         },
         {
           "bug_id": "BUG-122",
-          "commit": "7b16f1bdb2",
+          "commit": "cef2ff4f43",
           "title": "Compiler: Filter DCE'd intermediaries in `sroa_pass!`"
         },
         {
           "bug_id": "BUG-123",
-          "commit": "8120989929",
+          "commit": "c1f0006862",
           "title": "Compiler: Stop `keyvalue_predecessors` on potentially-aliasing `KeyValue.set`"
         },
         {
           "bug_id": "BUG-144",
-          "commit": "4ee1e2ad01",
+          "commit": "0862e789d0",
           "title": "Compiler: Guard `KeyValue.set` matching on `:invoke` in `passes.jl`"
         },
         {
           "bug_id": "BUG-135",
-          "commit": "64823bfdcf",
+          "commit": "bc8edc6a1d",
           "title": "Compiler: Fix 5-arg `getfield` and 4-arg `isdefined` checks in `sroa_pass!`"
         }
       ]
@@ -9500,17 +9500,17 @@
       "commits": [
         {
           "bug_id": "BUG-124",
-          "commit": "800300d24f",
+          "commit": "a2139ab10f",
           "title": "Compiler: Preserve `UpsilonNode` statements in `irinterp`"
         },
         {
           "bug_id": "BUG-134",
-          "commit": "270a6fe85f",
+          "commit": "31d5030d28",
           "title": "Compiler: Avoid infinite loop on `Const` cycles in `irinterp`"
         },
         {
           "bug_id": "BUG-145",
-          "commit": "394e663e0c",
+          "commit": "2581ac891e",
           "title": "Compiler: Handle `:new_opaque_closure` and `:cfunction` in `irinterp`"
         }
       ]
@@ -9526,22 +9526,22 @@
       "commits": [
         {
           "bug_id": "BUG-278",
-          "commit": "a5e5f9eb1c",
+          "commit": "cc83f55f45",
           "title": "Compiler: Fix `intrinsic_exct` for checked integer div/rem"
         },
         {
           "bug_id": "BUG-279",
-          "commit": "a08f74ea86",
+          "commit": "18fed28e26",
           "title": "Compiler: Fix `Core._svec_ref` exception types in `builtin_exct`"
         },
         {
           "bug_id": "BUG-285",
-          "commit": "860a640717",
+          "commit": "7380dab753",
           "title": "Compiler: Widen non-`Const` order in `global_order_exct`"
         },
         {
           "bug_id": "BUG-280",
-          "commit": "56beba5c6a",
+          "commit": "3f7a21657d",
           "title": "Compiler: Check `failure_order <= success_order` for global atomics"
         }
       ]
@@ -9558,47 +9558,47 @@
       "commits": [
         {
           "bug_id": "BUG-131",
-          "commit": "333651c092",
+          "commit": "534c875b4d",
           "title": "Compiler: Split `Union` arguments in `bitsizeof_tfunc`"
         },
         {
           "bug_id": "BUG-141",
-          "commit": "aeaaa77317",
+          "commit": "b641ba8edc",
           "title": "Compiler: Return `false` for `GenericMemory` types in `sizeof_nothrow`"
         },
         {
           "bug_id": "BUG-275",
-          "commit": "6013c929ae",
+          "commit": "285068aa0e",
           "title": "Compiler: Return `Int` instead of `Bottom` for `Union` in `sizeof_tfunc`"
         },
         {
           "bug_id": "BUG-284",
-          "commit": "13a8a0f585",
+          "commit": "389484c786",
           "title": "Compiler: Rewrap outer `UnionAll`s on `Union` arms in `nfields_tfunc`"
         },
         {
           "bug_id": "BUG-136",
-          "commit": "ffd5fc1bfe",
+          "commit": "3fd23d2869",
           "title": "Compiler: Reject parametric fields of `UnionAll` structs in `setfield!_nothrow`"
         },
         {
           "bug_id": "BUG-137",
-          "commit": "dcd11a1ed0",
+          "commit": "643f7ba2bb",
           "title": "Compiler: Validate `Union` arguments in `apply_type_nothrow`"
         },
         {
           "bug_id": "BUG-276",
-          "commit": "f36bc0c42d",
+          "commit": "74d92d7a6c",
           "title": "Compiler: Handle `TypeEq` catch and `NamedTuple` nothrow in `apply_type`"
         },
         {
           "bug_id": "BUG-281",
-          "commit": "096815612b",
+          "commit": "96465f26b8",
           "title": "Compiler: Tighten `Const` folding in `_fieldtype_tfunc` `Union` branch"
         },
         {
           "bug_id": "BUG-282",
-          "commit": "9fc0e5c8f5",
+          "commit": "54c340121f",
           "title": "Compiler: Reject non-`Type` tuple params inside `Union`/`UnionAll` in `fieldtype`"
         }
       ]
@@ -9616,22 +9616,22 @@
       "commits": [
         {
           "bug_id": "BUG-277",
-          "commit": "7ddb933f89",
+          "commit": "f87658206a",
           "title": "Compiler: Avoid `PartialStruct`/`Const` `rettype_const` collision"
         },
         {
           "bug_id": "BUG-062",
-          "commit": "15ee28e844",
+          "commit": "a633d7ff94",
           "title": "Compiler: Bound bit shift in `get_nospecializeinfer_argtypes` to 32 bits"
         },
         {
           "bug_id": "BUG-128",
-          "commit": "9e0c18eceb",
+          "commit": "4b11c09672",
           "title": "Compiler: Validate sparams in `semiconcrete_result_item`"
         },
         {
           "bug_id": "BUG-003",
-          "commit": "91ccb5a6c7",
+          "commit": "4f5cf734a9",
           "title": "Compiler: Preserve lattice meet law for `PartialStruct` tuples in `tmeet`"
         }
       ]
