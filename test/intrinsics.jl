@@ -128,7 +128,7 @@ end
     @eval ret129(x::UInt128) = Core.Intrinsics.zext_int($TestUInt129, x)
     ccall129(p::Ptr{Cvoid}, x::UInt128) = ccall(p, TestUInt129, (UInt128,), x)
     # codegen does not know `T`, so it boxes the result with the runtime type
-    ccallp24(@nospecialize(x::Vector{T}), p::Ptr{Cvoid}) where {T} = ccall(p, TestP24{T}, ())
+    ccallp24(@nospecialize(x::Vector{T}), p::Ptr{Cvoid}) where {T} = @ccall $p()::TestP24{T}
     @eval cfunction129() = @cfunction(ret129, $TestUInt129, (UInt128,))
     ccall_narrow(p::Ptr{Cvoid}, x::TestInt17, y::TestUInt24, z::TestUInt28) =
         ccall(p, Cvoid, (TestInt17, TestUInt24, TestUInt28), x, y, z)

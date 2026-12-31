@@ -18,7 +18,7 @@ julia> parentmodule(Base.Broadcast)
 Base
 ```
 """
-parentmodule(m::Module) = (@_total_meta; ccall(:jl_module_parent, Ref{Module}, (Any,), m))
+parentmodule(m::Module) = (@_total_meta; @_ccall(jl_module_parent(m::Any)::Ref{Module}))
 
 is_root_module(m::Module) = parentmodule(m) === m || m === Compiler || (isdefined(Main, :Base) && m === Main.Base)
 
@@ -83,7 +83,7 @@ Get the location of the `module` definition.
 """
 function moduleloc(m::Module)
     line = Ref{Int32}(0)
-    file = ccall(:jl_module_getloc, Ref{Symbol}, (Any, Ref{Int32}), m, line)
+    file = @_ccall jl_module_getloc(m::Any, line::Ref{Int32})::Ref{Symbol}
     return LineNumberNode(Int(line[]), file)
 end
 
@@ -122,7 +122,7 @@ See also [`Base.isexported`](@ref), [`Base.ispublic`](@ref), [`Base.@locals`](@r
 names(m::Module; kwargs...) = sort!(unsorted_names(m; kwargs...))
 unsorted_names(m::Module; all::Bool=false, imported::Bool=false, usings::Bool=false,
                world::UInt=tls_world_age()) =
-    ccall(:jl_module_names, Array{Symbol,1}, (Any, Cint, Cint, Cint, UInt), m, all, imported, usings, world)
+    @_ccall jl_module_names(m::Any, all::Cint, imported::Cint, usings::Cint, world::UInt)::Array{Symbol,1}
 
 """
     isexported(m::Module, s::Symbol)::Bool
@@ -148,7 +148,7 @@ julia> Base.isexported(Mod, :baz)
 false
 ```
 """
-isexported(m::Module, s::Symbol) = ccall(:jl_module_exports_p, Cint, (Any, Any), m, s) != 0
+isexported(m::Module, s::Symbol) = @_ccall(jl_module_exports_p(m::Any, s::Any)::Cint) != 0
 
 """
     ispublic(m::Module, s::Symbol)::Bool
@@ -179,7 +179,7 @@ julia> Base.ispublic(Mod, :baz)
 false
 ```
 """
-ispublic(m::Module, s::Symbol) = ccall(:jl_module_public_p, Cint, (Any, Any), m, s) != 0
+ispublic(m::Module, s::Symbol) = @_ccall(jl_module_public_p(m::Any, s::Any)::Cint) != 0
 
 """
     @__FUNCTION__
@@ -224,10 +224,10 @@ end
 # Reflects binding-partition deprecation (as set by `Base.deprecate` / `Base.@deprecate_binding`),
 # including a binding reached through an implicit `using`, transparently through reexports.
 # `@deprecate` deprecates a method rather than the binding, so it is intentionally not reported here.
-isdeprecated(m::Module, s::Symbol) = ccall(:jl_is_binding_deprecated, Cint, (Any, Any), m, s) != 0
+isdeprecated(m::Module, s::Symbol) = @_ccall(jl_is_binding_deprecated(m::Any, s::Any)::Cint) != 0
 
 function binding_module(m::Module, s::Symbol)
-    p = ccall(:jl_get_module_of_binding, Ptr{Cvoid}, (Any, Any), m, s)
+    p = @_ccall jl_get_module_of_binding(m::Any, s::Any)::Ptr{Cvoid}
     p == C_NULL && return m
     return unsafe_pointer_to_objref(p)::Module
 end
@@ -290,11 +290,11 @@ is_some_guard(kind::UInt8) = (kind == PARTITION_KIND_GUARD || kind == PARTITION_
 is_some_global(kind::UInt8) = (kind == PARTITION_KIND_GLOBAL || kind == PARTITION_KIND_DECLARED)
 
 function lookup_binding_partition(world::UInt, b::Core.Binding)
-    ccall(:jl_get_binding_partition, Ref{Core.BindingPartition}, (Any, UInt), b, world)
+    @_ccall jl_get_binding_partition(b::Any, world::UInt)::Ref{Core.BindingPartition}
 end
 
 function lookup_binding_partition(world::UInt, b::Core.Binding, previous_partition::Core.BindingPartition)
-    ccall(:jl_get_binding_partition_with_hint, Ref{Core.BindingPartition}, (Any, Any, UInt), b, previous_partition, world)
+    @_ccall jl_get_binding_partition_with_hint(b::Any, previous_partition::Any, world::UInt)::Ref{Core.BindingPartition}
 end
 
 convert(::Type{Core.Binding}, gr::Core.GlobalRef) = gr.binding
@@ -304,7 +304,8 @@ function lookup_binding_partition(world::UInt, gr::Core.GlobalRef)
     return lookup_binding_partition(world, b)
 end
 
-partition_restriction(bpart::Core.BindingPartition) = ccall(:jl_bpart_get_restriction_value, Any, (Any,), bpart)
+partition_restriction(bpart::Core.BindingPartition) = @_ccall jl_bpart_get_restriction_value(
+    bpart::Any)::Any
 
 # Recover the `Core.Binding` that owns `bpart` by walking the chain to its end: the
 # last (oldest) partition's `next` is a backreference to the owning binding, so the
@@ -336,7 +337,7 @@ information.
     this method on versions that contain this disclaimer except for testing.
 """
 function delete_binding(mod::Module, sym::Symbol)
-    ccall(:jl_disable_binding, Cvoid, (Any,), GlobalRef(mod, sym))
+    @_ccall jl_disable_binding(GlobalRef(mod, sym)::Any)::Cvoid
 end
 
 """
@@ -369,7 +370,7 @@ function set_binding_visibility!(mod::Module, sym::Symbol, vis::Symbol)
             vis === :public ? Cint(1) :
             vis === :export ? Cint(2) :
             throw(ArgumentError(LazyString("visibility must be :none, :public, or :export, got ", repr(vis))))
-    ccall(:jl_module_set_visibility, Cvoid, (Any, Any, Cint), mod, sym, state)
+    @_ccall jl_module_set_visibility(mod::Any, sym::Any, state::Cint)::Cvoid
     return nothing
 end
 
@@ -524,10 +525,10 @@ world age, so the result of this function may not be assumed to hold
 after a world age update.
 """
 isconst(m::Module, s::Symbol) =
-    ccall(:jl_is_const, Cint, (Any, Any), m, s) != 0
+    @_ccall(jl_is_const(m::Any, s::Any)::Cint) != 0
 
 function isconst(g::GlobalRef)
-    return ccall(:jl_globalref_is_const, Cint, (Any,), g) != 0
+    return @_ccall(jl_globalref_is_const(g::Any)::Cint) != 0
 end
 
 """
@@ -623,7 +624,7 @@ end
 
 # concrete datatype predicates
 
-datatype_fieldtypes(x::DataType) = ccall(:jl_get_fieldtypes, Core.SimpleVector, (Any,), x)
+datatype_fieldtypes(x::DataType) = @_ccall jl_get_fieldtypes(x::Any)::Core.SimpleVector
 
 struct DataTypeLayout
     size::UInt32
@@ -662,7 +663,7 @@ datatype_alignment(dtl::DataTypeLayout) = Int(dtl.alignment)
 function uniontype_layout(@nospecialize T::Type)
     sz = RefValue{Csize_t}(0)
     algn = RefValue{Csize_t}(0)
-    isinline = ccall(:jl_islayout_inline, Cint, (Any, Ptr{Csize_t}, Ptr{Csize_t}), T, sz, algn) != 0
+    isinline = @_ccall(jl_islayout_inline(T::Any, sz::Ptr{Csize_t}, algn::Ptr{Csize_t})::Cint) != 0
     (isinline, Int(sz[]), Int(algn[]))
 end
 
@@ -691,7 +692,7 @@ function aligned_sizeof(@nospecialize T::Type)
     return Core.sizeof(Ptr{Cvoid})
 end
 
-gc_alignment(sz::Integer) = Int(ccall(:jl_alignment, Cint, (Csize_t,), sz))
+gc_alignment(sz::Integer) = Int(@_ccall(jl_alignment(sz::Csize_t)::Cint))
 gc_alignment(T::Type) = gc_alignment(Core.sizeof(T))
 
 """
@@ -944,7 +945,7 @@ See also [`hash`](@ref), [`IdDict`](@ref).
 """
 function objectid(@nospecialize(x))
     @_total_meta
-    return ccall(:jl_object_id, UInt, (Any,), x)
+    return @_ccall jl_object_id(x::Any)::UInt
 end
 
 """
@@ -1227,10 +1228,12 @@ smallest such type or one close to it.
 A special case where exact behavior is guaranteed: when `T <: S`,
 `typeintersect(S, T) == T == typeintersect(T, S)`.
 """
-typeintersect(@nospecialize(a), @nospecialize(b)) = (@_total_meta; ccall(:jl_type_intersection, Any, (Any, Any), a::Type, b::Type))
+typeintersect(@nospecialize(a), @nospecialize(b)) = (@_total_meta; @_ccall(jl_type_intersection(
+    (a::Type)::Any, (b::Type)::Any)::Any))
 
-morespecific(@nospecialize(a), @nospecialize(b)) = (@_total_meta; ccall(:jl_type_morespecific, Cint, (Any, Any), a::Type, b::Type) != 0)
-morespecific(a::Method, b::Method) = ccall(:jl_method_morespecific, Cint, (Any, Any), a, b) != 0
+morespecific(@nospecialize(a), @nospecialize(b)) = (@_total_meta; @_ccall(jl_type_morespecific(
+    (a::Type)::Any, (b::Type)::Any)::Cint) != 0)
+morespecific(a::Method, b::Method) = @_ccall(jl_method_morespecific(a::Any, b::Any)::Cint) != 0
 
 """
     fieldoffset(type, name::Symbol | i::Integer)
@@ -1277,7 +1280,8 @@ julia> structinfo(Base.Filesystem.StatStruct)
 !!! compat "Julia 1.13"
     Specifying the field by name rather than index requires Julia 1.13 or later.
 """
-fieldoffset(x::DataType, idx::Integer) = (@_foldable_meta; ccall(:jl_get_field_offset, Csize_t, (Any, Cint), x, idx))
+fieldoffset(x::DataType, idx::Integer) = (@_foldable_meta; @_ccall(jl_get_field_offset(
+    x::Any, idx::Cint)::Csize_t))
 fieldoffset(x::DataType, name::Symbol) = fieldoffset(x, fieldindex(x, name))
 fieldoffset(x::Core.TypeEgal, idx::Union{Integer,Symbol}) = fieldoffset(typeof(type_parameter(x)), idx)
 
@@ -1337,13 +1341,13 @@ end
 function _fieldindex_maythrow(T::DataType, name::Symbol)
     @_foldable_meta
     @noinline
-    return Int(ccall(:jl_field_index, Cint, (Any, Any, Cint), T, name, true)+1)
+    return Int(@_ccall(jl_field_index(T::Any, name::Any, true::Cint)::Cint)+1)
 end
 
 function _fieldindex_nothrow(T::DataType, name::Symbol)
     @_total_meta
     @noinline
-    return Int(ccall(:jl_field_index, Cint, (Any, Any, Cint), T, name, false)+1)
+    return Int(@_ccall(jl_field_index(T::Any, name::Any, false::Cint)::Cint)+1)
 end
 
 # (at most 3 methods for `::Type`, or inference gives up on calls with an unknown type)
@@ -1370,13 +1374,13 @@ end
 function argument_datatype(@nospecialize t)
     @_total_meta
     @noinline
-    return ccall(:jl_argument_datatype, Any, (Any,), t)::Union{Nothing,DataType}
+    return @_ccall(jl_argument_datatype(t::Any)::Any)::Union{Nothing,DataType}
 end
 
 function argument_datatypename(@nospecialize t)
     @_total_meta
     @noinline
-    return ccall(:jl_argument_datatypename, Any, (Any,), t)::Union{Nothing,Core.TypeName}
+    return @_ccall(jl_argument_datatypename(t::Any)::Any)::Union{Nothing,Core.TypeName}
 end
 
 function datatype_fieldcount(t::DataType)
@@ -1600,7 +1604,7 @@ function hint_call_signature(@nospecialize(sig::Type))
 end
 
 function get_methodtable(m::Method)
-    mt = ccall(:jl_method_get_table, Any, (Any,), m)
+    mt = @_ccall jl_method_get_table(m::Any)::Any
     if mt === nothing
         return nothing
     end
@@ -1632,7 +1636,7 @@ has_bottom_parameter(t::TypeVar) = has_bottom_parameter(t.ub)
 has_bottom_parameter(::Any) = false
 
 function find_free_typevars(@nospecialize(t))
-    return ccall(:jl_find_free_typevars, Array{Any, 1}, (Any,), t)
+    return @_ccall jl_find_free_typevars(t::Any)::Array{Any, 1}
 end
 
 """
@@ -1668,7 +1672,7 @@ function rewrap_free_typevars(@nospecialize(t), pre=Core.svec())
 end
 
 function typeintersect_env(@nospecialize(a), @nospecialize(b))
-    (ti, env) = ccall(:jl_type_intersection_with_env, Any, (Any, Any), a, b)::SimpleVector
+    (ti, env) = @_ccall(jl_type_intersection_with_env(a::Any, b::Any)::Any)::SimpleVector
     Pair{Any, SimpleVector}(ti, env)
 end
 
@@ -1689,14 +1693,14 @@ increasing.
     age, rather than the global maximum world age. See [`tls_world_age`](@ref)
     as well as the [manual chapter of world age](@ref man-world-age).
 """
-get_world_counter() = ccall(:jl_get_world_counter, UInt, ())
+get_world_counter() = @_ccall jl_get_world_counter()::UInt
 
 """
     tls_world_age()
 
 Return the world the [`current_task`](@ref) is executing within.
 """
-tls_world_age() = ccall(:jl_get_tls_world_age, UInt, ())
+tls_world_age() = @_ccall jl_get_tls_world_age()::UInt
 
 get_require_world() = unsafe_load(cglobal(:jl_require_world, UInt))
 
@@ -1738,7 +1742,7 @@ hasproperty(x, s::Symbol) = s in propertynames(x)
 Make method `m` uncallable and force recompilation of any methods that use(d) it.
 """
 function delete_method(m::Method)
-    ccall(:jl_method_table_disable, Cvoid, (Any,), m)
+    @_ccall jl_method_table_disable(m::Any)::Cvoid
 end
 
 
@@ -1844,7 +1848,8 @@ function _methods_by_ftype(@nospecialize(t), mt::Union{Core.MethodTable, Nothing
     return _methods_by_ftype(t, mt, lim, world, false, RefValue{UInt}(typemin(UInt)), RefValue{UInt}(typemax(UInt)), Ptr{Int32}(C_NULL))
 end
 function _methods_by_ftype(@nospecialize(t), mt::Union{Core.MethodTable, Nothing}, lim::Int, world::UInt, ambig::Bool, min::Ref{UInt}, max::Ref{UInt}, has_ambig::Ref{Int32})
-    return ccall(:jl_matching_methods, Any, (Any, Any, Cint, Cint, UInt, Ptr{UInt}, Ptr{UInt}, Ptr{Int32}), t, mt, lim, ambig, world, min, max, has_ambig)::Union{Vector{Any},Nothing}
+    return @_ccall(jl_matching_methods(t::Any, mt::Any, lim::Cint, ambig::Cint, world::UInt,
+                                       min::Ptr{UInt}, max::Ptr{UInt}, has_ambig::Ptr{Int32})::Any)::Union{Vector{Any},Nothing}
 end
 
 hasgenerator(m::Method) = isdefined(m, :generator)
@@ -1854,13 +1859,13 @@ hasgenerator(m::Core.MethodInstance) = hasgenerator(m.def::Method)
 # replaces `m.source` by the uncompressed code (see `jl_code_or_ci_for_interpreter`).
 function _uncompressed_ir(m::Method, @nospecialize(s = m.source))
     if s isa String
-        s = ccall(:jl_uncompress_ir, Ref{CodeInfo}, (Any, Ptr{Cvoid}, Any), m, C_NULL, s)
+        s = @_ccall jl_uncompress_ir(m::Any, C_NULL::Ptr{Cvoid}, s::Any)::Ref{CodeInfo}
     end
     return s::CodeInfo
 end
 
 _uncompressed_ir(codeinst::CodeInstance, s::String) =
-    ccall(:jl_uncompress_ir, Ref{CodeInfo}, (Any, Any, Any), get_ci_mi(codeinst).def::Method, codeinst, s)
+    @_ccall jl_uncompress_ir((get_ci_mi(codeinst).def::Method)::Any, codeinst::Any, s::Any)::Ref{CodeInfo}
 
 function get_ci_mi(codeinst::CodeInstance)
     def = codeinst.def
@@ -1884,7 +1889,7 @@ when set to `false`, it will return `true` only for system image generation.
     This function requires at least Julia 1.11.
 """
 function generating_output(incremental::Union{Bool,Nothing}=nothing)
-    ccall(:jl_generating_output, Cint, ()) == 0 && return false
+    @_ccall(jl_generating_output()::Cint) == 0 && return false
     if incremental !== nothing
         JLOptions().incremental == incremental || return false
     end
@@ -1892,7 +1897,7 @@ function generating_output(incremental::Union{Bool,Nothing}=nothing)
 end
 
 const SLOT_USED = 0x8
-ast_slotflag(@nospecialize(code), i) = ccall(:jl_ir_slotflag, UInt8, (Any, Csize_t), code, i - 1)
+ast_slotflag(@nospecialize(code), i) = @_ccall jl_ir_slotflag(code::Any, (i - 1)::Csize_t)::UInt8
 
 """
     may_invoke_generator(method, atype, sparams)::Bool
@@ -1940,7 +1945,7 @@ function may_invoke_generator(method::Method, @nospecialize(atype), sparams::Sim
     nsparams = length(sparams)
     isdefined(generator_method, :source) || return false
     code = generator_method.source
-    nslots = ccall(:jl_ir_nslots, Int, (Any,), code)
+    nslots = @_ccall jl_ir_nslots(code::Any)::Int
     at = unwrap_unionall(atype)
     at isa DataType || return false
     (nslots >= firstarg + length(sparams) + length(at.parameters)) || return false
@@ -2012,8 +2017,8 @@ end
 
 function get_nospecializeinfer_sig(method::Method, @nospecialize(atype), sparams::SimpleVector)
     isa(atype, DataType) || return method.sig
-    return ccall(:jl_normalize_to_compilable_sig, Any, (Any, Any, Any, Cint),
-        atype, sparams, method, #=int return_if_compileable=#0)
+    return @_ccall jl_normalize_to_compilable_sig(atype::Any, sparams::Any, method::Any,
+                                                 #=return_if_compileable=# 0::Cint)::Any
 end
 
 is_nospecialized(method::Method) = method.nospecialize ≠ 0
@@ -2038,9 +2043,9 @@ function specialize_method(method::Method, @nospecialize(atype), sparams::Simple
     if preexisting
         # check cached specializations
         # for an existing result stored there
-        return ccall(:jl_specializations_lookup, Any, (Any, Any), method, atype)::Union{Nothing,MethodInstance}
+        return @_ccall(jl_specializations_lookup(method::Any, atype::Any)::Any)::Union{Nothing,MethodInstance}
     end
-    return ccall(:jl_specializations_get_linfo, Ref{MethodInstance}, (Any, Any, Any), method, atype, sparams)
+    return @_ccall jl_specializations_get_linfo(method::Any, atype::Any, sparams::Any)::Ref{MethodInstance}
 end
 
 function specialize_method(match::Core.MethodMatch; kwargs...)
@@ -2159,4 +2164,4 @@ function uncompressed_ir(m::Method)
     error("Code for this Method is not available.")
 end
 
-has_image_globalref(m::Method) = ccall(:jl_ir_flag_has_image_globalref, Bool, (Any,), m.source)
+has_image_globalref(m::Method) = @_ccall jl_ir_flag_has_image_globalref(m.source::Any)::Bool

@@ -417,7 +417,7 @@ function debuginfo_firstline(di::DebugInfoStream)
     end
 end
 function debuginfo_firstline(di::DebugInfo)
-    firstline = ccall(:jl_cdi_firstline_all, Int32, (Any,), di)
+    firstline = @ccall jl_cdi_firstline_all(di::Any)::Int32
     debuginfo_file(di), firstline
 end
 

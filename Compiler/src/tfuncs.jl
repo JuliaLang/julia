@@ -821,10 +821,10 @@ end
         if isa(unw, DataType) && unw.name === Ptr.body.name
             T = unw.parameters[1]
             valid_as_lattice(T) || return Bottom
-            return rewrap_unionall(ccall(:jl_apply_cmpswap_type, Any, (Any,), T), a)
+            return rewrap_unionall(@ccall(jl_apply_cmpswap_type(T::Any)::Any), a)
         end
     end
-    return ccall(:jl_apply_cmpswap_type, Any, (Any,), T) where T
+    return @ccall(jl_apply_cmpswap_type(T::Any)::Any) where T
 end
 add_tfunc(add_ptr, 2, 2, pointerarith_tfunc, 1)
 add_tfunc(sub_ptr, 2, 2, pointerarith_tfunc, 1)
@@ -1385,7 +1385,7 @@ end
     if s.name === _NAMEDTUPLE_NAME && !isconcretetype(s)
         if isa(name, Const) && isa(name.val, Symbol)
             if isa(s.parameters[1], Tuple)
-                name = Const(Int(ccall(:jl_field_index, Cint, (Any, Any, Cint), s, name.val, false)+1))
+                name = Const(Int(@ccall(jl_field_index(s::Any, name.val::Any, false::Cint)::Cint)+1))
             else
                 name = Int
             end
@@ -1528,7 +1528,7 @@ end
     egal = isa(o, Const) || exact
     T = _fieldtype_tfunc(𝕃, o′, f, exact, egal)
     T === Bottom && return Bottom
-    PT = Const(ccall(:jl_apply_cmpswap_type, Any, (Any,), T) where T)
+    PT = Const(@ccall(jl_apply_cmpswap_type(T::Any)::Any) where T)
     return instanceof_tfunc(apply_type_tfunc(𝕃, Any[PT, T]), true)[1]
 end
 @nospecs function setfieldonce!_tfunc(𝕃::AbstractLattice, o, f, v, success_order=Symbol, failure_order=Symbol)
@@ -2496,7 +2496,7 @@ end
     hasintersect(widenconst(failure_order), Symbol) || return Bottom
     T = _memoryref_elemtype(mem)
     T === Bottom && return Bottom
-    PT = Const(ccall(:jl_apply_cmpswap_type, Any, (Any,), T) where T)
+    PT = Const(@ccall(jl_apply_cmpswap_type(T::Any)::Any) where T)
     return instanceof_tfunc(apply_type_tfunc(𝕃, Any[PT, T]), true)[1]
 end
 @nospecs function memoryrefsetonce!_tfunc(𝕃::AbstractLattice, mem, v, success_order, failure_order, boundscheck)

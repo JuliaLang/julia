@@ -696,7 +696,7 @@ should_insert_coverage(mod::Module, debuginfo::DebugInfo) =
 function is_coverage_excluded(debuginfo::DebugInfo)
     (generating_output() || JLOptions().coverage_exclude == C_NULL || JLOptions().malloc_log != 0) && return false
     file = debuginfo_file(debuginfo)
-    return file isa Symbol && ccall(:jl_is_file_coverage_excluded, Cint, (Any,), file) != 0
+    return file isa Symbol && @ccall(jl_is_file_coverage_excluded(file::Any)::Cint) != 0
 end
 
 debuginfo_file(info::DebugInfo) = debuginfo_file(info.def)
@@ -1527,7 +1527,7 @@ end
 
 get_max_methods_for_module(sv::AbsIntState) = get_max_methods_for_module(frame_module(sv))
 function get_max_methods_for_module(mod::Module)
-    max_methods = ccall(:jl_get_module_max_methods, Cint, (Any,), mod) % Int
+    max_methods = @ccall(jl_get_module_max_methods(mod::Any)::Cint) % Int
     max_methods < 0 && return nothing
     return max_methods
 end

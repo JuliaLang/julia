@@ -198,9 +198,9 @@ struct StaticTrimLib end
 const static_trim_lib = StaticTrimLib()
 const static_trim_libname = "libjulia-internal"
 Base.Libc.Libdl.dlopen(::StaticTrimLib) =
-    ccall(:jl_load_dynamic_library, Ptr{Cvoid}, (Ptr{UInt8}, UInt32, Cint),
-          static_trim_libname, Base.Libc.Libdl.RTLD_LAZY, Cint(0))
-trim_ccall_static_lib() = ccall((:jl_getpid, static_trim_lib), Int32, ())
+    @ccall jl_load_dynamic_library(static_trim_libname::Ptr{UInt8},
+                                   Base.Libc.Libdl.RTLD_LAZY::UInt32, Cint(0)::Cint)::Ptr{Cvoid}
+trim_ccall_static_lib() = @ccall static_trim_lib.jl_getpid()::Int32
 
 let infos = typeinf_ext_toplevel(Any[Core.svec(Int32, Tuple{typeof(trim_ccall_static_lib)})],
                                  [Base.get_world_counter()], true, false)[1]
@@ -217,7 +217,7 @@ end
 
 # verification should fail if an imprecise library type blocks dispatch resolution
 global loose_trim_lib = static_trim_lib
-trim_ccall_loose_lib() = ccall((:jl_getpid, loose_trim_lib), Int32, ())
+trim_ccall_loose_lib() = @ccall loose_trim_lib.jl_getpid()::Int32
 trim_cglobal_loose_lib() = cglobal((:jl_n_threads, loose_trim_lib))
 
 for (f, rt, head) in ((trim_ccall_loose_lib, Int32, "ccall"), (trim_cglobal_loose_lib, Ptr{Cvoid}, "cglobal"))
@@ -235,11 +235,12 @@ end
 
 # a non-constant library is fine if its type resolves the `dlopen`, as is a non-constant name
 global typed_trim_lib::StaticTrimLib = static_trim_lib
-trim_ccall_typed_lib() = ccall((:jl_getpid, typed_trim_lib), Int32, ())
+trim_ccall_typed_lib() = @ccall typed_trim_lib.jl_getpid()::Int32
 global trim_libname::String = static_trim_libname
-trim_ccall_named_lib() = ccall((:jl_getpid, trim_libname), Int32, ())
+trim_ccall_named_lib() = @ccall trim_libname.jl_getpid()::Int32
 global trim_symname::Symbol = :jl_getpid
-trim_ccall_loose_name() = ccall((trim_symname, static_trim_libname), Int32, ())
+# `@ccall` only takes a literal name
+@eval trim_ccall_loose_name() = $(Expr(:foreigncall, :((trim_symname, static_trim_libname)), Int32, :(Core.svec()), 0, QuoteNode(:ccall)))
 
 for f in (trim_ccall_typed_lib, trim_ccall_named_lib, trim_ccall_loose_name)
     infos = typeinf_ext_toplevel(Any[Core.svec(Int32, Tuple{typeof(f)})],
@@ -307,28 +308,28 @@ end
 # the foreign symbol references of the code of an image
 const record_bundled_lib = Base.Libc.Libdl.LazyLibrary(
     Base.Libc.Libdl.BundledLazyLibraryPath("libtrimrecord.so"))
-record_bundled() = ccall((:trim_record_f, record_bundled_lib), Cint, ()) +
-                   ccall((:trim_record_f, record_bundled_lib), Cint, ())
-record_named() = ccall((:trim_record_g, :libtrimrecord), Cint, ())
-record_unnamed() = ccall(:trim_record_n, Cint, ())
+record_bundled() = @ccall(record_bundled_lib.trim_record_f()::Cint) +
+                   @ccall(record_bundled_lib.trim_record_f()::Cint)
+record_named() = @ccall "libtrimrecord".trim_record_g()::Cint
+record_unnamed() = @ccall trim_record_n()::Cint
 record_cglobal() = cglobal((:trim_record_v, record_bundled_lib))
 global record_libname::String = "libtrimrecord"
-record_typed_name() = ccall((:trim_record_h, record_libname), Cint, ())
+record_typed_name() = @ccall record_libname.trim_record_h()::Cint
 global record_lazy_lib::Base.Libc.Libdl.LazyLibrary = record_bundled_lib
-record_typed_lib() = ccall((:trim_record_t, record_lazy_lib), Cint, ())
+record_typed_lib() = @ccall record_lazy_lib.trim_record_t()::Cint
 module RecordLibs
 global imported_lib::String = "libtrimrecord"
 end
 using .RecordLibs: imported_lib
-record_imported_lib() = ccall((:trim_record_u, imported_lib), Cint, ())
-record_runtime() = ccall(:jl_get_current_task, Any, ())
+record_imported_lib() = @ccall imported_lib.trim_record_u()::Cint
+record_runtime() = @ccall jl_get_current_task()::Any
 record_public() = cglobal(:jl_n_threads)
 record_executable() = cglobal(:jl_get_pgcstack_static)
-record_default() = ccall((trim_symname,), Cint, ())
-record_llvmcall(x::Int64) = ccall("llvm.ctpop.i64", llvmcall, Int64, (Int64,), x)
-record_extern() = ccall("extern trim_record_e", llvmcall, Cint, ())
-record_pointer(p::Ptr{Cvoid}) = ccall(p, Cint, ())
-@inline record_inlined() = ccall((:trim_record_i, :libtrimrecord), Cint, ())
+@eval record_default() = $(Expr(:foreigncall, :((trim_symname,)), Cint, :(Core.svec()), 0, QuoteNode(:ccall)))
+@eval record_llvmcall(x::Int64) = $(Expr(:foreigncall, :(("llvm.ctpop.i64",)), Int64, :(Core.svec(Int64)), 0, QuoteNode(:llvmcall), :x))
+@eval record_extern() = $(Expr(:foreigncall, :(("extern trim_record_e",)), Cint, :(Core.svec()), 0, QuoteNode(:llvmcall)))
+record_pointer(p::Ptr{Cvoid}) = @ccall $p()::Cint
+@inline record_inlined() = @ccall "libtrimrecord".trim_record_i()::Cint
 record_inlined_twice() = record_inlined() + record_inlined()
 record_inlined_once() = record_inlined()
 
@@ -353,7 +354,7 @@ let infos = typeinf_ext_toplevel(Any[Core.svec(Cint, Tuple{typeof(record_bundled
     code = Compiler.ImageCode(infos, Any[], Any[], false)
     calls = Compiler.foreign_calls(code)
     ids = collect(keys(calls))
-    ids_in(f) = filter(id -> id.owner.sig <: Tuple{typeof(f), Vararg}, ids)
+    ids_in(f) = filter(id -> id.owner isa Method && id.owner.sig <: Tuple{typeof(f), Vararg}, ids)
     ids_of(symbol) = [id for (id, sym) in calls if sym.symbol === symbol]
     info_of(id) = calls[id]
     sym_of(symbol) = info_of(only(ids_of(symbol)))
@@ -425,8 +426,8 @@ end
 # the foreign calls of the code that only `LazyLibrary` on-load callbacks reach are marked
 abstract type LibCallback <: Base.Libc.Libdl.LazyLibraryCallback end
 struct LibInit <: LibCallback end
-@noinline lib_setup() = ccall((:trim_lib_setup, record_bundled_lib), Cint, ())
-@noinline lib_version() = ccall((:trim_lib_version, record_bundled_lib), Cint, ())
+@noinline lib_setup() = @ccall(record_bundled_lib.trim_lib_setup()::Cint)
+@noinline lib_version() = @ccall(record_bundled_lib.trim_lib_version()::Cint)
 (::LibInit)() = lib_setup() + lib_version()
 # as Libdl does when it opens a library: a call of some callback, which inference leaves alone
 # even though only one method matches

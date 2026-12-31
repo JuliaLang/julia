@@ -78,9 +78,9 @@ struct JLOptions
 end
 
 # This runs early in the sysimage when `!=` is not defined yet
-if sizeof(JLOptions) === ccall(:jl_sizeof_jl_options, Int, ())
+if sizeof(JLOptions) === @_ccall(jl_sizeof_jl_options()::Int)
 else
-    ccall(:jl_throw, Cvoid, (Any,), "Option structure mismatch")
+    @_ccall jl_throw("Option structure mismatch"::Any)::Cvoid
 end
 
 JLOptions() = unsafe_load(cglobal(:jl_options, JLOptions))
@@ -134,5 +134,5 @@ function unsafe_load_commands(v::Ptr{Ptr{UInt8}})
 end
 
 function is_file_tracked(file::Symbol)
-    return ccall(:jl_is_file_tracked, Cint, (Any,), file) == 1
+    return @_ccall(jl_is_file_tracked(file::Any)::Cint) == 1
 end

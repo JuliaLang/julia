@@ -31,7 +31,7 @@ end
 # (an inline `(top ...)`/`(core ...)` operand), even though that is unsound: the value is read by
 # a lookup at codegen/run time with no invalidation edge.
 value_position_globalref_from_lowering(gr::GlobalRef) = (m = gr.mod; m === Core || m === Core.Intrinsics || m === Base || is_top_module(m))
-is_top_module(m::Module) = ccall(:jl_istopmod, UInt8, (Any,), m) != 0
+is_top_module(m::Module) = @ccall(jl_istopmod(m::Any)::UInt8) != 0
 
 # Whether `gr` currently resolves (through imports, at the latest world) to a defined constant.
 # A single lookup, not a scan over `ir.valid_worlds`: the value-position exception this gates is

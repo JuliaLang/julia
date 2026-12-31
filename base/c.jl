@@ -64,7 +64,7 @@ macro cfunction(f, rt, at)
     return esc(cfun)
 end
 
-if ccall(:jl_is_char_signed, Ref{Bool}, ())
+if @_ccall jl_is_char_signed()::Ref{Bool}
     const Cchar = Int8
 else
     const Cchar = UInt8
@@ -89,19 +89,19 @@ a valid memory address to data of the requested length.
 """
 function unsafe_string(p::Union{Ptr{UInt8},Ptr{Int8}}, len::Integer)
     p == C_NULL && throw(ArgumentError("cannot convert NULL to string"))
-    ccall(:jl_pchar_to_string, Ref{String}, (Ptr{UInt8}, Int), p, len)
+    @_ccall jl_pchar_to_string(p::Ptr{UInt8}, len::Int)::Ref{String}
 end
 function unsafe_string(p::Union{Ptr{UInt8},Ptr{Int8}})
     p == C_NULL && throw(ArgumentError("cannot convert NULL to string"))
-    ccall(:jl_cstr_to_string, Ref{String}, (Ptr{UInt8},), p)
+    @_ccall jl_cstr_to_string(p::Ptr{UInt8})::Ref{String}
 end
 
 containsnul(p::Ptr, len) =
-    C_NULL != ccall(:memchr, Ptr{Cchar}, (Ptr{Cchar}, Cint, Csize_t), p, 0, len)
+    C_NULL != @_ccall(memchr(p::Ptr{Cchar}, 0::Cint, len::Csize_t)::Ptr{Cchar})
 containsnul(s::String) = containsnul(unsafe_convert(Ptr{Cchar}, s), sizeof(s))
 
 # The ccall here is equivalent to Sys.iswindows(), but that's not defined yet
-if ccall(:jl_get_UNAME, Any, ()) === :NT
+if @_ccall(jl_get_UNAME()::Any) === :NT
     const Clong = Int32
     const Culong = UInt32
     const Cwchar_t = UInt16
@@ -132,8 +132,8 @@ Equivalent to the native `wchar_t` c-type ([`Int32`](@ref)).
 """
 Cwchar_t
 
-if ccall(:jl_get_UNAME, Any, ()) !== :NT
-    const sizeof_mode_t = ccall(:jl_sizeof_mode_t, Cint, ())
+if @_ccall(jl_get_UNAME()::Any) !== :NT
+    const sizeof_mode_t = @_ccall jl_sizeof_mode_t()::Cint
     if sizeof_mode_t == 2
         const Cmode_t = Int16
     elseif sizeof_mode_t == 4
@@ -152,8 +152,8 @@ end
 # reennable_sigint is provided so that immediate ctrl-c handling is
 # re-enabled within a sigatomic region, e.g. inside a Julia callback function
 # within a long-running C routine.
-sigatomic_begin() = ccall(:jl_sigatomic_begin, Cvoid, ())
-sigatomic_end() = ccall(:jl_sigatomic_end, Cvoid, ())
+sigatomic_begin() = @_ccall jl_sigatomic_begin()::Cvoid
+sigatomic_end() = @_ccall jl_sigatomic_end()::Cvoid
 
 """
     disable_sigint(f::Function)
@@ -217,11 +217,11 @@ behavior in Julia script run without `-i` option.
     Function `exit_on_sigint` requires at least Julia 1.5.
 """
 function exit_on_sigint(on::Bool)
-    ccall(:jl_exit_on_sigint, Cvoid, (Cint,), on)
+    @_ccall jl_exit_on_sigint(on::Cint)::Cvoid
 end
 
 function _ccallable(name::Union{Nothing, String}, rt::Type, sigt::Type)
-    ccall(:jl_extern_c, Cvoid, (Any, Any, Any), name, rt, sigt)
+    @_ccall jl_extern_c(name::Any, rt::Any, sigt::Any)::Cvoid
 end
 
 function expand_ccallable(name, rt, def)

@@ -304,9 +304,9 @@ end
 
     @test sin(0) == 0  # force compilation of sin(::Int)
     dispatch_backtraces = []
-    ccall(:jl_set_inference_entrance_backtraces, Cvoid, (Any,), dispatch_backtraces)
+    @ccall jl_set_inference_entrance_backtraces(dispatch_backtraces::Any)::Cvoid
     caller(3)
-    ccall(:jl_set_inference_entrance_backtraces, Cvoid, (Any,), nothing)
+    @ccall jl_set_inference_entrance_backtraces(nothing::Any)::Cvoid
     ln = @__LINE__() - 2
     fl = Symbol(@__FILE__())
     @test length(dispatch_backtraces) == 4  # 2 ci-backtrace pairs, stored as 4 separate elements

@@ -29,7 +29,7 @@ elseif (isdefined(Base, :generating_output) && Base.generating_output(true) &&
     # There isn't much point in precompiling native code - downstream users will
     # specialize their own versions of the compiler code and we don't activate
     # the compiler by default anyway, so let's save ourselves some disk space.
-    ccall(:jl_suppress_precompile, Cvoid, (Cint,), 1)
+    @ccall jl_suppress_precompile(1::Cint)::Cvoid
 
 else
 
@@ -82,8 +82,8 @@ import Base: ==, _topmod, append!, convert, copy, copy!, findall, first, get, ge
     min_world, popfirst!, push!, resize!, setindex!, size, intersect
 
 # Needs to match UUID defined in Project.toml
-ccall(:jl_set_module_uuid, Cvoid, (Any, NTuple{2, UInt64}), Compiler,
-    (0x807dbc54_b67e_4c79, 0x8afb_eafe4df6f2e1))
+@ccall(jl_set_module_uuid(Compiler::Any,
+                          (0x807dbc54_b67e_4c79, 0x8afb_eafe4df6f2e1)::NTuple{2, UInt64})::Cvoid)
 
 const getproperty = Core.getfield
 const setproperty! = Core.setfield!
@@ -92,7 +92,7 @@ const modifyproperty! = Core.modifyfield!
 const replaceproperty! = Core.replacefield!
 const _DOCS_ALIASING_WARNING = ""
 
-ccall(:jl_set_istopmod, Cvoid, (Any, Bool), Compiler, false)
+@ccall(jl_set_istopmod(Compiler::Any, false::Bool)::Cvoid)
 
 eval(x) = Core.eval(Compiler, x)
 eval(m, x) = Core.eval(m, x)

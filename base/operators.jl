@@ -89,7 +89,7 @@ function supertype(T::DataType)
     # self-referential definition materializes its supertype graph lazily,
     # one level per demand, see issue #61347); idempotent, so still foldable.
     # The subsequent plain field read keeps `getfield`'s inference precision.
-    ccall(:jl_datatype_compute_super, Ptr{Cvoid}, (Any,), T)
+    @_ccall jl_datatype_compute_super(T::Any)::Ptr{Cvoid}
     return getfield(T, :super)
 end
 function getproperty(T::DataType, s::Symbol)
@@ -310,7 +310,7 @@ isunordered(_) = false
 isunordered(x::AbstractFloat) = isnan(x)
 isunordered(::Missing) = true
 
-==(T::Type, S::Type) = (@_total_meta; ccall(:jl_types_equal, Cint, (Any, Any), T, S) != 0)
+==(T::Type, S::Type) = (@_total_meta; @_ccall(jl_types_equal(T::Any, S::Any)::Cint) != 0)
 ==(T::TypeVar, S::Type) = false
 ==(T::Type, S::TypeVar) = false
 

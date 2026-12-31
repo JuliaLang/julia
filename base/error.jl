@@ -70,8 +70,8 @@ exception will continue propagation as if it had not been caught.
     `throw(e)` will preserve the root cause exception on the stack, as
     described in [`current_exceptions`](@ref).
 """
-rethrow() = ccall(:jl_rethrow, Bottom, ())
-rethrow(@nospecialize(e)) = ccall(:jl_rethrow_other, Bottom, (Any,), e)
+rethrow() = @_ccall jl_rethrow()::Bottom
+rethrow(@nospecialize(e)) = @_ccall jl_rethrow_other(e::Any)::Bottom
 
 struct InterpreterIP
     code::Union{CodeInfo,Core.MethodInstance,Core.CodeInstance,Nothing}
@@ -123,7 +123,7 @@ function backtrace()
     # skip frame for backtrace(). Note that for this to work properly,
     # backtrace() itself must not be interpreted nor inlined.
     skip = 1
-    bt1, bt2 = ccall(:jl_backtrace_from_here, Ref{SimpleVector}, (Cint, Cint), false, skip)
+    bt1, bt2 = @_ccall jl_backtrace_from_here(false::Cint, skip::Cint)::Ref{SimpleVector}
     return _reformat_bt(bt1::Vector{Ptr{Cvoid}}, bt2::Vector{Any})
 end
 
@@ -150,7 +150,7 @@ end
 ```
 """
 function catch_backtrace()
-    bt, bt2 = ccall(:jl_get_backtrace, Ref{SimpleVector}, ())
+    bt, bt2 = @_ccall jl_get_backtrace()::Ref{SimpleVector}
     return _reformat_bt(bt::Vector{Ptr{Cvoid}}, bt2::Vector{Any})
 end
 
@@ -177,7 +177,7 @@ uncaught exceptions.
     1.1–1.6, and had a plain Vector-of-tuples as a return type.
 """
 function current_exceptions(task::Task=current_task(); backtrace::Bool=true)
-    raw = ccall(:jl_get_excstack, Any, (Any,Cint,Cint), task, backtrace, typemax(Cint))::Vector{Any}
+    raw = @_ccall(jl_get_excstack(task::Any, backtrace::Cint, typemax(Cint)::Cint)::Any)::Vector{Any}
     formatted = NamedTuple{(:exception, :backtrace)}[]
     stride = backtrace ? 3 : 1
     for i = reverse(1:stride:length(raw))

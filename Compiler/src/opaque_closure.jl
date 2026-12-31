@@ -39,7 +39,7 @@ function Core.OpaqueClosure(ir::IRCode, @nospecialize env...;
     nargs = nargtypes-1
     sig = compute_oc_signature(ir, nargs, isva)
     rt = compute_ir_rettype(ir)
-    src = ccall(:jl_new_code_info_uninit, Ref{CodeInfo}, ())
+    src = @ccall jl_new_code_info_uninit()::Ref{CodeInfo}
     if slotnames === nothing
         src.slotnames = fill(:none, nargtypes)
     else

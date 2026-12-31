@@ -92,8 +92,7 @@ end
 
 function finalizer(f::Ptr{Cvoid}, o::T) where T @inline
     _check_mutable(o)
-    ccall(:jl_gc_add_ptr_finalizer, Cvoid, (Ptr{Cvoid}, Any, Ptr{Cvoid}),
-          Core.getptls(), o, f)
+    @_ccall jl_gc_add_ptr_finalizer(Core.getptls()::Ptr{Cvoid}, o::Any, f::Ptr{Cvoid})::Cvoid
     return o
 end
 
@@ -102,8 +101,7 @@ end
 
 Immediately run finalizers registered for object `x`.
 """
-finalize(@nospecialize(o)) = ccall(:jl_finalize_th, Cvoid, (Any, Any,),
-                                   current_task(), o)
+finalize(@nospecialize(o)) = @_ccall jl_finalize_th(current_task()::Any, o::Any)::Cvoid
 
 """
     Base.GC
@@ -134,7 +132,7 @@ requested.
     Excessive use will likely lead to poor performance.
 """
 gc(full::Bool=true) =
-    ccall(:jl_gc_collect, Cvoid, (Cint,), full ? GC_FULL : GC_INCREMENTAL)
+    Core.@_ccall jl_gc_collect((full ? GC_FULL : GC_INCREMENTAL)::Cint)::Cvoid
 
 """
     GC.enable(on::Bool)
@@ -146,7 +144,7 @@ Control whether garbage collection is enabled using a boolean argument (`true` f
     Disabling garbage collection should be used only with caution, as it can cause memory
     use to grow without bound.
 """
-enable(on::Bool) = ccall(:jl_gc_enable, Int32, (Int32,), on) != 0
+enable(on::Bool) = Core.@_ccall(jl_gc_enable(on::Int32)::Int32) != 0
 
 """
     GC.enable_finalizers(on::Bool)
@@ -159,14 +157,14 @@ another Task or thread.
 enable_finalizers(on::Bool) = on ? enable_finalizers() : disable_finalizers()
 
 function enable_finalizers() @inline
-    ccall(:jl_gc_enable_finalizers_internal, Cvoid, ())
+    Core.@_ccall jl_gc_enable_finalizers_internal()::Cvoid
     if unsafe_load(cglobal(:jl_gc_have_pending_finalizers, Cint), :monotonic) != 0
-        ccall(:jl_gc_run_pending_finalizers, Cvoid, (Ptr{Cvoid},), C_NULL)
+        Core.@_ccall jl_gc_run_pending_finalizers(C_NULL::Ptr{Cvoid})::Cvoid
     end
 end
 
 function disable_finalizers() @inline
-    ccall(:jl_gc_disable_finalizers_internal, Cvoid, ())
+    Core.@_ccall jl_gc_disable_finalizers_internal()::Cvoid
 end
 
 """
@@ -183,7 +181,7 @@ wait on a resource to become available; instead of polling the resource in a
 busy polling or an `@async` continuation could be used instead.
 """
 function in_finalizer() @inline
-    ccall(:jl_gc_is_in_finalizer, Int8, ()) > 0
+    Core.@_ccall(jl_gc_is_in_finalizer()::Int8) > 0
 end
 
 """
@@ -264,7 +262,7 @@ they can still degrade performance if called in a tight loop.
 !!! compat "Julia 1.4"
     This function is available as of Julia 1.4.
 """
-safepoint() = ccall(:jl_gc_safepoint, Cvoid, ())
+safepoint() = Core.@_ccall jl_gc_safepoint()::Cvoid
 
 """
     GC.enable_logging(on::Bool)
@@ -272,7 +270,7 @@ safepoint() = ccall(:jl_gc_safepoint, Cvoid, ())
 When turned on, print statistics about each GC to stderr.
 """
 function enable_logging(on::Bool=true)
-    ccall(:jl_enable_gc_logging, Cvoid, (Cint,), on)
+    Core.@_ccall jl_enable_gc_logging(on::Cint)::Cvoid
 end
 
 """
@@ -281,7 +279,7 @@ end
 Return whether GC logging has been enabled via [`GC.enable_logging`](@ref).
 """
 function logging_enabled()
-    ccall(:jl_is_gc_logging_enabled, Cint, ()) != 0
+    Core.@_ccall(jl_is_gc_logging_enabled()::Cint) != 0
 end
 
 """
@@ -291,7 +289,7 @@ Return a string stating which GC implementation is being used and possibly
 its version according to the list of supported GCs
 """
 function gc_active_impl()
-    unsafe_string(ccall(:jl_gc_active_impl, Ptr{UInt8}, ()))
+    unsafe_string(Core.@_ccall(jl_gc_active_impl()::Ptr{UInt8}))
 end
 
 

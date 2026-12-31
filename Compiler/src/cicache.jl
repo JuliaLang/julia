@@ -45,18 +45,20 @@ function setindex!(cache::InternalCodeCache, ci::CodeInstance, mi::MethodInstanc
     @assert ci.owner === cache.owner
     m = mi.def
     if isa(m, Method)
-        ccall(:jl_push_newly_inferred, Cvoid, (Any,), ci)
+        @ccall jl_push_newly_inferred(ci::Any)::Cvoid
     end
-    ccall(:jl_mi_cache_insert, Cvoid, (Any, Any), mi, ci)
+    @ccall jl_mi_cache_insert(mi::Any, ci::Any)::Cvoid
     return cache
 end
 
 function haskey(wvc::InternalCodeCache, mi::MethodInstance)
-    return ccall(:jl_rettype_inferred, Any, (Any, Any, UInt, UInt), wvc.owner, mi, first(wvc.worlds), last(wvc.worlds)) !== nothing
+    return @ccall(jl_rettype_inferred(wvc.owner::Any, mi::Any, first(wvc.worlds)::UInt,
+                                      last(wvc.worlds)::UInt)::Any) !== nothing
 end
 
 function get(wvc::InternalCodeCache, mi::MethodInstance, default)
-    r = ccall(:jl_rettype_inferred, Any, (Any, Any, UInt, UInt), wvc.owner, mi, first(wvc.worlds), last(wvc.worlds))
+    r = @ccall jl_rettype_inferred(wvc.owner::Any, mi::Any, first(wvc.worlds)::UInt,
+                                   last(wvc.worlds)::UInt)::Any
     if r === nothing
         return default
     end

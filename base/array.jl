@@ -208,7 +208,7 @@ function vect(X...)
     return T[X...]
 end
 
-allocatedinline(@nospecialize T::Type) = (@_total_meta; ccall(:jl_stored_inline, Cint, (Any,), T) != Cint(0))
+allocatedinline(@nospecialize T::Type) = (@_total_meta; @_ccall(jl_stored_inline(T::Any)::Cint) != Cint(0))
 
 """
     Base.isbitsunion(::Type{T})

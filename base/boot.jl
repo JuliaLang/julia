@@ -325,16 +325,43 @@ macro nospecialize(x)
     _expr(:escape, _expr(:meta, :nospecialize, x))
 end
 
+# `@ccall` for Core and the files of Base that are loaded before it. These run before inference
+# is available, so they should not depend on the `ccall` function. It only takes the name of a
+# function of the runtime, and a fixed number of arguments.
+macro _ccall(ex)
+    return _ccall_expr(_exprarg(ex, 2), (:x1, :x2, :x3, :x4, :x5, :x6, :x7, :x8, :x9, :x10, :x11, :x12, :x13, :x14),
+                       (), (), (), (), getfield(_exprarg(ex, 1), :args)...)
+end
+_exprarg(ex::Expr, i::Int) =
+    memoryrefget(memoryrefnew(getfield(getfield(ex, :args), :ref), i, false), :not_atomic, false)
+_ccall_expr(@nospecialize(rt), names::Tuple, stmts::Tuple, types::Tuple, values::Tuple, roots::Tuple, name::Symbol) =
+    _expr(:block, stmts...,
+         _expr(:foreigncall, _expr(:tuple, _expr(:inert, name)), _expr(:escape, rt),
+              _expr(:call, :svec, types...), 0, _expr(:inert, (:ccall, 0x0000, false)),
+              values..., roots...))
+function _ccall_expr(@nospecialize(rt), names::Tuple, stmts::Tuple, types::Tuple, values::Tuple, roots::Tuple,
+                     name::Symbol, arg::Expr, rest...)
+    x = _expr(:escape, _exprarg(arg, 1))
+    T = _expr(:escape, _exprarg(arg, 2))
+    if _exprarg(arg, 2) === :Any
+        return _ccall_expr(rt, names, stmts, (types..., T), (values..., x), roots, name, rest...)
+    end
+    root = getfield(names, Intrinsics.add_int(nfields(types), 1))
+    stmt = _expr(:local, _expr(:(=), root, _expr(:call, _expr(:top, :cconvert), T, x)))
+    value = _expr(:call, _expr(:top, :unsafe_convert), T, root)
+    return _ccall_expr(rt, names, (stmts..., stmt), (types..., T), (values..., value), (roots..., root), name, rest...)
+end
+
 # Create and declare the type of a closure, with a type parameter for each
 # captured static parameter (`capt_sp`, their names) and for each field that is
 # neither boxed nor `@nospecialize`d (see jl_eval_closure_type)
 eval_closure_type(mod::Module, name::Symbol, capt_sp::SimpleVector, field_names::SimpleVector,
                   field_is_box::SimpleVector, field_is_nospec=nothing) =
-    ccall(:jl_eval_closure_type, Any, (Any, Any, Any, Any, Any, Any),
-          mod, name, capt_sp, field_names, field_is_box, field_is_nospec)
+    @_ccall jl_eval_closure_type(mod::Any, name::Any, capt_sp::Any, field_names::Any,
+                                 field_is_box::Any, field_is_nospec::Any)::Any
 
 function replace_captured_locals(ci::CodeInfo, locals::SimpleVector)
-    ci = ccall(:jl_copy_ast, Any, (Any,), ci)::CodeInfo
+    ci = @_ccall(jl_copy_ast(ci::Any)::Any)::CodeInfo
     _replace_captured_locals!(getfield(ci, :code), locals)
     return ci
 end
@@ -365,7 +392,7 @@ function _replace_captured_local(@nospecialize(e), locals::SimpleVector)
         _replace_captured_locals!(args, locals)
     elseif isa(e, QuoteNode)
         # `jl_copy_ast` does not copy what a QuoteNode holds
-        v = ccall(:jl_copy_ast, Any, (Any,), getfield(e, :value))
+        v = @_ccall jl_copy_ast(getfield(e, :value)::Any)::Any
         return QuoteNode(_replace_captured_local(v, locals))
     end
     return e
@@ -416,7 +443,7 @@ macro _boundscheck() Expr(:boundscheck) end
 TypeVar(@nospecialize(n)) = _typevar(n::Symbol, Union{}, Any)
 TypeVar(@nospecialize(n), @nospecialize(ub)) = _typevar(n::Symbol, Union{}, ub)
 TypeVar(@nospecialize(n), @nospecialize(lb), @nospecialize(ub)) = _typevar(n::Symbol, lb, ub)
-UnionAll(@nospecialize(v), @nospecialize(t)) = ccall(:jl_type_unionall, Any, (Any, Any), v::TypeVar, t)
+UnionAll(@nospecialize(v), @nospecialize(t)) = @_ccall jl_type_unionall((v::TypeVar)::Any, t::Any)::Any
 
 const Memory{T} = GenericMemory{:not_atomic, T, CPU}
 const MemoryRef{T} = GenericMemoryRef{:not_atomic, T, CPU}
@@ -451,7 +478,7 @@ function resolve_typegroup(mod::Module, typevars::SimpleVector, struct_infos::Si
     if n === 0
         return ()
     end
-    return ccall(:jl_resolve_typegroup, Any, (Any, Any, Any, Any), mod, typevars, struct_infos, old_types)
+    return @_ccall jl_resolve_typegroup(mod::Any, typevars::Any, struct_infos::Any, old_types::Any)::Any
 end
 
 # n.b. TypeApp and apply_type_or_typeapp must be defined before the first
@@ -547,8 +574,8 @@ struct UndefVarError <: Exception
     var::Symbol
     world::UInt
     scope # a Module or Symbol or other object describing the context where this variable was looked for (e.g. Main or :local or :static_parameter)
-    UndefVarError(var::Symbol) = new(var, ccall(:jl_get_tls_world_age, UInt, ()))
-    UndefVarError(var::Symbol, @nospecialize scope) = new(var, ccall(:jl_get_tls_world_age, UInt, ()), scope)
+    UndefVarError(var::Symbol) = new(var, @_ccall(jl_get_tls_world_age()::UInt))
+    UndefVarError(var::Symbol, @nospecialize scope) = new(var, @_ccall(jl_get_tls_world_age()::UInt), scope)
 end
 struct ConcurrencyViolationError <: Exception
     msg::AbstractString
@@ -660,10 +687,10 @@ const Cvoid = Nothing
 Nothing() = nothing
 
 # This should always be inlined
-getptls() = ccall(:jl_get_ptls_states, Ptr{Cvoid}, ())
+getptls() = @_ccall jl_get_ptls_states()::Ptr{Cvoid}
 
-include(m::Module, fname::String) = (@noinline; ccall(:jl_load_, Any, (Any, Any), m, fname))
-eval(m::Module, @nospecialize(e)) = (@noinline; ccall(:jl_toplevel_eval_in, Any, (Any, Any), m, e))
+include(m::Module, fname::String) = (@noinline; @_ccall(jl_load_(m::Any, fname::Any)::Any))
+eval(m::Module, @nospecialize(e)) = (@noinline; @_ccall(jl_toplevel_eval_in(m::Any, e::Any)::Any))
 
 struct EvalInto <: Function
     m::Module
@@ -682,8 +709,7 @@ end
 mutable struct WeakRef
     value
     WeakRef() = WeakRef(nothing)
-    WeakRef(@nospecialize(v)) = ccall(:jl_gc_new_weakref_th, Ref{WeakRef},
-                                      (Ptr{Cvoid}, Any), getptls(), v)
+    WeakRef(@nospecialize(v)) = @_ccall jl_gc_new_weakref_th(getptls()::Ptr{Cvoid}, v::Any)::Ref{WeakRef}
 end
 
 Tuple{}() = ()
@@ -788,13 +814,14 @@ function CodeInstance(
     @nospecialize(inferred), const_flags::Int32, min_world::UInt, max_world::UInt,
     effects::UInt32, @nospecialize(analysis_results),
     di::Union{DebugInfo,Nothing}, edges::SimpleVector)
-    return ccall(:jl_new_codeinst, Ref{CodeInstance},
-        (Any, Any, Any, Any, Any, Any, Int32, UInt, UInt, UInt32, Any, Any, Any),
-        mi, owner, rettype, exctype, inferred_const, inferred, const_flags, min_world, max_world,
-        effects, analysis_results, di, edges)
+    return @_ccall jl_new_codeinst(mi::Any, owner::Any, rettype::Any, exctype::Any,
+                                   inferred_const::Any, inferred::Any, const_flags::Int32,
+                                   min_world::UInt, max_world::UInt, effects::UInt32,
+                                   analysis_results::Any, di::Any, edges::Any)::Ref{CodeInstance}
 end
-GlobalRef(m::Module, s::Symbol) = ccall(:jl_module_globalref, Ref{GlobalRef}, (Any, Any), m, s)
-Module(name::Symbol=:anonymous, std_imports::Bool=true, default_names::Bool=true) = ccall(:jl_f_new_module, Ref{Module}, (Any, Bool, Bool), name, std_imports, default_names)
+GlobalRef(m::Module, s::Symbol) = @_ccall jl_module_globalref(m::Any, s::Any)::Ref{GlobalRef}
+Module(name::Symbol=:anonymous, std_imports::Bool=true, default_names::Bool=true) = @_ccall jl_f_new_module(
+    name::Any, std_imports::Bool, default_names::Bool)::Ref{Module}
 
 const NTuple{N,T} = Tuple{Vararg{T,N}}
 
@@ -910,7 +937,7 @@ end)
 function Symbol(s::String)
     @_foldable_meta
     @noinline
-    return _Symbol(ccall(:jl_string_ptr, Ptr{UInt8}, (Any,), s), sizeof(s), s)
+    return _Symbol(@_ccall(jl_string_ptr(s::Any)::Ptr{UInt8}), sizeof(s), s)
 end
 function Symbol(a::Array{UInt8, 1})
     @noinline
@@ -1028,19 +1055,19 @@ io_pointer(::CoreSTDOUT) = Intrinsics.pointerref(cglobal(:jl_uv_stdout, Ptr{Cvoi
 io_pointer(::CoreSTDERR) = Intrinsics.pointerref(cglobal(:jl_uv_stderr, Ptr{Cvoid}), 1, 1)
 
 unsafe_write(io::IO, x::Ptr{UInt8}, nb::UInt) =
-    (ccall(:jl_uv_puts, Cvoid, (Ptr{Cvoid}, Ptr{UInt8}, UInt), io_pointer(io), x, nb); nb)
+    (@_ccall(jl_uv_puts(io_pointer(io)::Ptr{Cvoid}, x::Ptr{UInt8}, nb::UInt)::Cvoid); nb)
 unsafe_write(io::IO, x::Ptr{UInt8}, nb::Int) =
-    (ccall(:jl_uv_puts, Cvoid, (Ptr{Cvoid}, Ptr{UInt8}, Int), io_pointer(io), x, nb); nb)
+    (@_ccall(jl_uv_puts(io_pointer(io)::Ptr{Cvoid}, x::Ptr{UInt8}, nb::Int)::Cvoid); nb)
 write(io::IO, x::UInt8) =
-    (ccall(:jl_uv_putb, Cvoid, (Ptr{Cvoid}, UInt8), io_pointer(io), x); 1)
+    (@_ccall(jl_uv_putb(io_pointer(io)::Ptr{Cvoid}, x::UInt8)::Cvoid); 1)
 function write(io::IO, x::String)
     nb = sizeof(x)
-    unsafe_write(io, ccall(:jl_string_ptr, Ptr{UInt8}, (Any,), x), nb)
+    unsafe_write(io, @_ccall(jl_string_ptr(x::Any)::Ptr{UInt8}), nb)
     return nb
 end
 
-show(io::IO, @nospecialize x) = (ccall(:jl_static_show, UInt, (Ptr{Cvoid}, Any), io_pointer(io), x); nothing)
-print(io::IO, x::AbstractChar) = ccall(:jl_uv_putc, Cvoid, (Ptr{Cvoid}, Char), io_pointer(io), x)
+show(io::IO, @nospecialize x) = (@_ccall(jl_static_show(io_pointer(io)::Ptr{Cvoid}, x::Any)::UInt); nothing)
+print(io::IO, x::AbstractChar) = @_ccall jl_uv_putc(io_pointer(io)::Ptr{Cvoid}, x::Char)::Cvoid
 print(io::IO, x::String) = (write(io, x); nothing)
 print(io::IO, @nospecialize x) = show(io, x)
 print(io::IO, @nospecialize(x), @nospecialize a...) = (print(io, x); print(io, a...))
@@ -1319,8 +1346,8 @@ end
 function _hasmethod(@nospecialize(tt)) # this function has a special tfunc
     @nospecializeinfer
     @noinline
-    world = ccall(:jl_get_tls_world_age, UInt, ()) # tls_world_age()
-    return Intrinsics.not_int(ccall(:jl_gf_invoke_lookup, Any, (Any, Any, UInt), tt, nothing, world) === nothing)
+    world = @_ccall(jl_get_tls_world_age()::UInt) # tls_world_age()
+    return Intrinsics.not_int(@_ccall(jl_gf_invoke_lookup(tt::Any, nothing::Any, world::UInt)::Any) === nothing)
 end
 
 # for backward compat
@@ -1382,13 +1409,13 @@ function set_edition(mod::Module, ed::Tuple{Int, Int})
     maj = shl_int(UInt32(getfield(ed, 1)), 16)
     min = UInt32(getfield(ed, 2))
     n = or_int(maj, min)
-    ccall(:jl_set_module_edition, Nothing, (Any, UInt32), mod, n)
+    @_ccall jl_set_module_edition(mod::Any, n::UInt32)::Nothing
 end
 function get_edition(mod::Module)
-    n = ccall(:jl_get_module_edition, UInt32, (Any,), mod)
+    n = @_ccall jl_get_module_edition(mod::Any)::UInt32
     maj = Int(lshr_int(n, 16))
     min = Int(trunc_int(UInt16, n))
     (maj, min)
 end
 
-ccall(:jl_set_istopmod, Cvoid, (Any, Bool), Core, true)
+@_ccall jl_set_istopmod(Core::Any, true::Bool)::Cvoid

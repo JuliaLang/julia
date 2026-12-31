@@ -79,7 +79,7 @@ end
 # MethodInstance/CodeInfo #
 ###########################
 
-invoke_api(li::CodeInstance) = ccall(:jl_invoke_api, Cint, (Any,), li)
+invoke_api(li::CodeInstance) = @ccall jl_invoke_api(li::Any)::Cint
 use_const_api(li::CodeInstance) = invoke_api(li) == 2
 
 function get_staged(mi::MethodInstance, world::UInt)
@@ -97,16 +97,16 @@ end
 function call_get_staged(mi::MethodInstance, world::UInt, cache_ci::RefValue{CodeInstance})
     token = @_gc_preserve_begin cache_ci
     cache_ci_ptr = pointer_from_objref(cache_ci)
-    src = ccall(:jl_code_for_staged, Ref{CodeInfo}, (Any, UInt, Ptr{CodeInstance}), mi, world, cache_ci_ptr)
+    src = @ccall jl_code_for_staged(mi::Any, world::UInt, cache_ci_ptr::Ptr{CodeInstance})::Ref{CodeInfo}
     @_gc_preserve_end token
     return src
 end
 function call_get_staged(mi::MethodInstance, world::UInt, ::Nothing)
-    return ccall(:jl_code_for_staged, Ref{CodeInfo}, (Any, UInt, Ptr{Cvoid}), mi, world, C_NULL)
+    return @ccall jl_code_for_staged(mi::Any, world::UInt, C_NULL::Ptr{Cvoid})::Ref{CodeInfo}
 end
 
 function get_cached_uninferred(mi::MethodInstance, world::UInt)
-    ccall(:jl_cached_uninferred, Any, (Any, UInt), mi.cache, world)::CodeInstance
+    @ccall(jl_cached_uninferred(mi.cache::Any, world::UInt)::Any)::CodeInstance
 end
 
 function retrieve_code_info(mi::MethodInstance, world::UInt)
@@ -123,7 +123,7 @@ function retrieve_code_info(mi::MethodInstance, world::UInt)
             # can happen in images built with --strip-ir
             return nothing
         elseif isa(src, String)
-            c = ccall(:jl_uncompress_ir, Ref{CodeInfo}, (Any, Ptr{Cvoid}, Any), def, C_NULL, src)
+            c = @ccall jl_uncompress_ir(def::Any, C_NULL::Ptr{Cvoid}, src::Any)::Ref{CodeInfo}
         else
             c = copy(src::CodeInfo)
         end
@@ -144,7 +144,7 @@ function retrieve_code_info(mi::MethodInstance, world::UInt)
             #
             # However, the exact placement of this scan is not as important as
             # long as the above conditions are met.
-            ccall(:jl_scan_method_source_now, Cvoid, (Any, Any), def, c)
+            @ccall jl_scan_method_source_now(def::Any, c::Any)::Cvoid
         end
     end
     if c isa CodeInfo
@@ -156,13 +156,13 @@ end
 
 function get_compileable_sig(method::Method, @nospecialize(atype), sparams::SimpleVector)
     isa(atype, DataType) || return nothing
-    return ccall(:jl_normalize_to_compilable_sig, Any, (Any, Any, Any, Cint),
-        atype, sparams, method, #=int return_if_compileable=#1)
+    return @ccall jl_normalize_to_compilable_sig(atype::Any, sparams::Any, method::Any,
+                                                 #=return_if_compileable=# 1::Cint)::Any
 end
 
 
 isa_compileable_sig(@nospecialize(atype), sparams::SimpleVector, method::Method) =
-    !iszero(ccall(:jl_isa_compileable_sig, Int32, (Any, Any, Any), atype, sparams, method))
+    !iszero(@ccall(jl_isa_compileable_sig(atype::Any, sparams::Any, method::Any)::Int32))
 
 isa_compileable_sig(m::MethodInstance) = (def = m.def; !isa(def, Method) || isa_compileable_sig(m.specTypes, m.sparam_vals, def))
 isa_compileable_sig(::ABIOverride) = false
@@ -421,7 +421,7 @@ function instrumentation_enabled(m::Module, only_if_affects_optimizer::Bool)
         # an image is instrumented for every scope or not at all
         # (jl_image_coverage_config), and the scope is applied when its counters
         # are registered; the generating process itself is not instrumented
-        return only_if_affects_optimizer && ccall(:jl_image_coverage_config, UInt8, ()) != 0
+        return only_if_affects_optimizer && @ccall(jl_image_coverage_config()::UInt8) != 0
     end
     cov = JLOptions().code_coverage
     if cov == 1 # user
@@ -447,6 +447,6 @@ function inbounds_option()
     return :off
 end
 
-is_asserts() = !iszero(ccall(:jl_is_assertsbuild, Int8, ()))
+is_asserts() = !iszero(@ccall(jl_is_assertsbuild()::Int8))
 
-_time_ns() = ccall(:jl_hrtime, UInt64, ())
+_time_ns() = @ccall jl_hrtime()::UInt64

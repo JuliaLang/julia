@@ -166,7 +166,7 @@ end
 # ourselves to deprecate this in v2.0.
 # The following clause means `if VERSION < v"2.0-"` but it also works during
 # bootstrap. For the same reason, we need to write `Int32` instead of `Cint`.
-if ccall(:jl_ver_major, Int32, ()) < 2
+if @ccall(jl_ver_major()::Int32) < 2
     ordtype(o::ReverseOrdering, vs::AbstractArray) = ordtype(o.fwd, vs)
     ordtype(o::Perm,            vs::AbstractArray) = ordtype(o.order, o.data)
     # TODO: here, we really want the return type of o.by, without calling it

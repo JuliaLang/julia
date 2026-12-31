@@ -3,7 +3,7 @@
 module Rounding
 
 let fenv_consts = Array{Cint,1}(undef, 9)
-    ccall(:jl_get_fenv_consts, Cvoid, (Ptr{Cint},), fenv_consts)
+    Core.@_ccall jl_get_fenv_consts(fenv_consts::Ptr{Cint})::Cvoid
     global const JL_FE_INEXACT = fenv_consts[1]
     global const JL_FE_UNDERFLOW = fenv_consts[2]
     global const JL_FE_OVERFLOW = fenv_consts[3]
@@ -216,8 +216,9 @@ See [`RoundingMode`](@ref) for available modes.
 """
 :rounding
 
-setrounding_raw(::Type{<:Union{Float32,Float64}}, i::Integer) = ccall(:jl_set_fenv_rounding, Int32, (Int32,), i)
-rounding_raw(::Type{<:Union{Float32,Float64}}) = ccall(:jl_get_fenv_rounding, Int32, ())
+setrounding_raw(::Type{<:Union{Float32,Float64}}, i::Integer) = Core.@_ccall jl_set_fenv_rounding(
+    i::Int32)::Int32
+rounding_raw(::Type{<:Union{Float32,Float64}}) = Core.@_ccall jl_get_fenv_rounding()::Int32
 
 rounding(::Type{T}) where {T<:Union{Float32,Float64}} = from_fenv(rounding_raw(T))
 rounding(::Type{Union{}}, slurp...) = throw(MethodError(rounding, (Union{}, slurp...)))
@@ -312,7 +313,7 @@ break identities such as `(x-y==0) == (x==y)`.
     inherits the setting of the task that created it, and the setting is restored whenever
     the task resumes running, on whichever thread that happens.
 """
-set_zero_subnormals(yes::Bool) = ccall(:jl_set_zero_subnormals,Int32,(Int8,),yes)==0
+set_zero_subnormals(yes::Bool) = Core.@_ccall(jl_set_zero_subnormals(yes::Int8)::Int32)==0
 
 """
     get_zero_subnormals()::Bool
@@ -324,7 +325,7 @@ for IEEE arithmetic, and `true` if they might be converted to zeros.
 
     This setting is local to the current task; see [`set_zero_subnormals`](@ref).
 """
-get_zero_subnormals() = ccall(:jl_get_zero_subnormals,Int32,())!=0
+get_zero_subnormals() = Core.@_ccall(jl_get_zero_subnormals()::Int32)!=0
 
 end #module
 using .Rounding

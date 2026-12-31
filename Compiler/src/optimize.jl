@@ -116,7 +116,7 @@ end
 const TOP_TUPLE = GlobalRef(Core, :tuple)
 
 inlining_cost(@nospecialize src) =
-    src isa Union{MaybeCompressed,UInt8} ? ccall(:jl_ir_inlining_cost, InlineCostType, (Any,), src) : MAX_INLINE_COST
+    src isa Union{MaybeCompressed,UInt8} ? @ccall(jl_ir_inlining_cost(src::Any)::InlineCostType) : MAX_INLINE_COST
 is_inlineable(@nospecialize src) = inlining_cost(src) != MAX_INLINE_COST
 set_inlineable!(src::CodeInfo, val::Bool) =
     src.inlining_cost = (val ? MIN_INLINE_COST : MAX_INLINE_COST)
@@ -124,8 +124,8 @@ set_inlineable!(src::CodeInfo, val::Bool) =
 function inline_cost_clamp(x::Int)
     x > MAX_INLINE_COST && return MAX_INLINE_COST
     x < MIN_INLINE_COST && return MIN_INLINE_COST
-    x = ccall(:jl_encode_inlining_cost, UInt8, (InlineCostType,), x)
-    x = ccall(:jl_decode_inlining_cost, InlineCostType, (UInt8,), min(x, 0xfe)) # 0xff means never inline
+    x = @ccall jl_encode_inlining_cost(x::InlineCostType)::UInt8
+    x = @ccall(jl_decode_inlining_cost(min(x, 0xfe)::UInt8)::InlineCostType) # 0xff means never inline
     return x
 end
 
@@ -133,10 +133,10 @@ const SRC_FLAG_DECLARED_INLINE = 0x1
 const SRC_FLAG_DECLARED_NOINLINE = 0x2
 
 is_declared_inline(@nospecialize src::MaybeCompressed) =
-    ccall(:jl_ir_flag_inlining, UInt8, (Any,), src) == SRC_FLAG_DECLARED_INLINE
+    @ccall(jl_ir_flag_inlining(src::Any)::UInt8) == SRC_FLAG_DECLARED_INLINE
 
 is_declared_noinline(@nospecialize src::MaybeCompressed) =
-    ccall(:jl_ir_flag_inlining, UInt8, (Any,), src) == SRC_FLAG_DECLARED_NOINLINE
+    @ccall(jl_ir_flag_inlining(src::Any)::UInt8) == SRC_FLAG_DECLARED_NOINLINE
 
 #####################
 # OptimizationState #
@@ -644,7 +644,7 @@ abstract_eval_ssavalue(s::SSAValue, src::Union{IRCode,IncrementalCompact}) = typ
 Called at the end of optimization to store the resulting IR back into the OptimizationState.
 """
 function finishopt!(::AbstractInterpreter, opt::OptimizationState, ir::IRCode)
-    opt.optresult = OptimizationResult(ir, ccall(:jl_ir_flag_inlining, UInt8, (Any,), opt.src), false)
+    opt.optresult = OptimizationResult(ir, @ccall(jl_ir_flag_inlining(opt.src::Any)::UInt8), false)
     return nothing
 end
 

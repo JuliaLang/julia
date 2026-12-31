@@ -62,7 +62,7 @@ IdDict(kv) = dict_with_eltype((K, V) -> IdDict{K, V}, kv, eltype(kv))
 empty(d::IdDict, ::Type{K}, ::Type{V}) where {K, V} = IdDict{K,V}()
 
 function rehash!(d::IdDict, newsz::Integer = length(d.ht)%UInt)
-    d.ht = ccall(:jl_idtable_rehash, Memory{Any}, (Any, Csize_t), d.ht, newsz)
+    d.ht = @_ccall jl_idtable_rehash(d.ht::Any, newsz::Csize_t)::Memory{Any}
     d
 end
 
@@ -86,25 +86,25 @@ function setindex!(d::IdDict{K,V}, @nospecialize(val), @nospecialize(key)) where
         d.ndel = 0
     end
     inserted = RefValue{Cint}(0)
-    d.ht = ccall(:jl_eqtable_put, Memory{Any}, (Any, Any, Any, Ptr{Cint}), d.ht, key, val, inserted)
+    d.ht = @_ccall jl_eqtable_put(d.ht::Any, key::Any, val::Any, inserted::Ptr{Cint})::Memory{Any}
     d.count += inserted[]
     return d
 end
 
 function get(d::IdDict{K,V}, @nospecialize(key), @nospecialize(default)) where {K, V}
-    val = ccall(:jl_eqtable_get, Any, (Any, Any, Any), d.ht, key, default)
+    val = @_ccall jl_eqtable_get(d.ht::Any, key::Any, default::Any)::Any
     val === default ? default : val::V
 end
 
 function getindex(d::IdDict{K,V}, @nospecialize(key)) where {K, V}
-    val = ccall(:jl_eqtable_get, Any, (Any, Any, Any), d.ht, key, secret_table_token)
+    val = @_ccall jl_eqtable_get(d.ht::Any, key::Any, secret_table_token::Any)::Any
     val === secret_table_token && throw(KeyError(key))
     return val::V
 end
 
 function pop!(d::IdDict{K,V}, @nospecialize(key), @nospecialize(default)) where {K, V}
     found = RefValue{Cint}(0)
-    val = ccall(:jl_eqtable_pop, Any, (Any, Any, Any, Ptr{Cint}), d.ht, key, default, found)
+    val = @_ccall jl_eqtable_pop(d.ht::Any, key::Any, default::Any, found::Ptr{Cint})::Any
     if found[] === Cint(0)
         return default
     else
@@ -136,7 +136,7 @@ function empty!(d::IdDict)
     return d
 end
 
-_oidd_nextind(a, i) = reinterpret(Int, ccall(:jl_eqtable_nextind, Csize_t, (Any, Csize_t), a, i))
+_oidd_nextind(a, i) = reinterpret(Int, @_ccall(jl_eqtable_nextind(a::Any, i::Csize_t)::Csize_t))
 
 function iterate(d::IdDict{K,V}, idx=0) where {K, V}
     idx = _oidd_nextind(d.ht, idx%UInt)
@@ -149,7 +149,7 @@ length(d::IdDict) = d.count
 copy(d::IdDict) = typeof(d)(d)
 
 function get!(d::IdDict{K,V}, @nospecialize(key), @nospecialize(default)) where {K, V}
-    val = ccall(:jl_eqtable_get, Any, (Any, Any, Any), d.ht, key, secret_table_token)
+    val = @_ccall jl_eqtable_get(d.ht::Any, key::Any, secret_table_token::Any)::Any
     if val === secret_table_token
         val = isa(default, V) ? default : convert(V, default)::V
         setindex!(d, val, key)
@@ -160,7 +160,7 @@ function get!(d::IdDict{K,V}, @nospecialize(key), @nospecialize(default)) where 
 end
 
 function get(default::Callable, d::IdDict{K,V}, @nospecialize(key)) where {K, V}
-    val = ccall(:jl_eqtable_get, Any, (Any, Any, Any), d.ht, key, secret_table_token)
+    val = @_ccall jl_eqtable_get(d.ht::Any, key::Any, secret_table_token::Any)::Any
     if val === secret_table_token
         return default()
     else
@@ -169,7 +169,7 @@ function get(default::Callable, d::IdDict{K,V}, @nospecialize(key)) where {K, V}
 end
 
 function get!(default::Callable, d::IdDict{K,V}, @nospecialize(key)) where {K, V}
-    val = ccall(:jl_eqtable_get, Any, (Any, Any, Any), d.ht, key, secret_table_token)
+    val = @_ccall jl_eqtable_get(d.ht::Any, key::Any, secret_table_token::Any)::Any
     if val === secret_table_token
         val = default()
         if !isa(val, V)

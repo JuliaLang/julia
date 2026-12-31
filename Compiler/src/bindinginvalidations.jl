@@ -71,13 +71,13 @@ function invalidate_method_for_globalref!(gr::GlobalRef, method::Method, invalid
         invalidated = false
         while true
             if ci.max_world > new_max_world && (invalidate_all || scan_edge_list(ci, binding))
-                ccall(:jl_invalidate_code_instance, Cvoid, (Any, UInt), ci, new_max_world)
+                @ccall jl_invalidate_code_instance(ci::Any, new_max_world::UInt)::Cvoid
                 invalidated = true
             end
             isdefined(ci, :next) || break
             ci = ci.next
         end
-        invalidated && ccall(:jl_maybe_log_binding_invalidation, Cvoid, (Any,), mi)
+        invalidated && @ccall jl_maybe_log_binding_invalidation(mi::Any)::Cvoid
         invalidated_any |= invalidated
     end
     return invalidated_any
@@ -105,7 +105,8 @@ function invalidate_code_for_globalref!(b::Core.Binding, invalidated_bpart::Core
             source = lookup_binding_partition(new_max_world+1, source_binding)
         end
         if is_some_implicit(binding_kind(source)) && source.min_world <= new_max_world
-            new_source = ccall(:jl_maybe_reresolve_implicit, Any, (Any, Csize_t), source_binding, new_max_world)::Core.BindingPartition
+            new_source = @ccall(jl_maybe_reresolve_implicit(source_binding::Any,
+                                                            new_max_world::Csize_t)::Any)::Core.BindingPartition
             new_source === source || push!(queued_bindings, (source_binding, source, new_source))
         end
     end
@@ -132,18 +133,18 @@ function invalidate_code_for_globalref!(b::Core.Binding, invalidated_bpart::Core
     if need_to_invalidate_code
         scan_pending_images!(b)
         if (b.flags & BINDING_FLAG_ANY_IMPLICIT_EDGES) != 0
-            nmethods = ccall(:jl_module_scanned_methods_length, Csize_t, (Any,), gr.mod)
+            nmethods = @ccall jl_module_scanned_methods_length(gr.mod::Any)::Csize_t
             for i = 1:nmethods
-                method = ccall(:jl_module_scanned_methods_getindex, Any, (Any, Csize_t), gr.mod, i)::Method
+                method = @ccall(jl_module_scanned_methods_getindex(gr.mod::Any, i::Csize_t)::Any)::Method
                 invalidated_any |= invalidate_method_for_globalref!(gr, method, invalidated_bpart, new_max_world)
             end
         end
     end
 
     if need_to_invalidate_code || need_to_invalidate_export
-        nbackedges = ccall(:jl_binding_backedges_length, Csize_t, (Any,), b)
+        nbackedges = @ccall jl_binding_backedges_length(b::Any)::Csize_t
         for i = 1:nbackedges
-            edge = ccall(:jl_binding_backedges_getindex, Any, (Any, Csize_t), b, i)
+            edge = @ccall jl_binding_backedges_getindex(b::Any, i::Csize_t)::Any
             if isa(edge, Core.Binding)
                 # Modules that are `using` the importing module can be affected even if code is not
                 isdefined(edge, :partitions) || continue
@@ -159,14 +160,14 @@ function invalidate_code_for_globalref!(b::Core.Binding, invalidated_bpart::Core
                 latest_bpart.min_world > new_max_world && continue
                 new_bpart = latest_bpart
                 if is_some_cyclic_imported(kind)
-                    new_bpart = ccall(:jl_resolve_import_cycle, Any, (Any, Csize_t), edge, new_max_world)::Core.BindingPartition
+                    new_bpart = @ccall(jl_resolve_import_cycle(edge::Any, new_max_world::Csize_t)::Any)::Core.BindingPartition
                     new_bpart === latest_bpart && continue # still undefined
                 end
                 push!(queued_bindings, (edge, latest_bpart, new_bpart))
             elseif !need_to_invalidate_code
                 continue
             elseif isa(edge, CodeInstance)
-                ccall(:jl_invalidate_code_instance, Cvoid, (Any, UInt), edge, new_max_world)
+                @ccall jl_invalidate_code_instance(edge::Any, new_max_world::UInt)::Cvoid
                 invalidated_any = true
             else
                 invalidated_any |= invalidate_method_for_globalref!(gr, edge::Method, invalidated_bpart, new_max_world)
@@ -175,16 +176,17 @@ function invalidate_code_for_globalref!(b::Core.Binding, invalidated_bpart::Core
 
         # This binding was exported - we need to check all modules that `using` us to see if they
         # have a binding that is affected by this change.
-        usings_backedges = ccall(:jl_get_module_usings_backedges, Any, (Any,), gr.mod)
+        usings_backedges = @ccall jl_get_module_usings_backedges(gr.mod::Any)::Any
         if usings_backedges !== nothing
             for user::Module in usings_backedges::Vector{Any}
-                user_binding = ccall(:jl_get_module_binding_or_nothing, Any, (Any, Any), user, gr.name)::Union{Core.Binding, Nothing}
+                user_binding = @ccall(jl_get_module_binding_or_nothing(user::Any, gr.name::Any)::Any)::Union{Core.Binding, Nothing}
                 user_binding === nothing && continue
                 isdefined(user_binding, :partitions) || continue
                 latest_bpart = user_binding.partitions
                 latest_bpart.max_world == typemax(UInt) || continue
                 is_some_implicit(binding_kind(latest_bpart)) || continue
-                new_bpart = ccall(:jl_maybe_reresolve_implicit, Any, (Any, Csize_t), user_binding, new_max_world)
+                new_bpart = @ccall jl_maybe_reresolve_implicit(user_binding::Any,
+                                                               new_max_world::Csize_t)::Any
                 if latest_bpart.min_world > new_max_world
                     # Either this binding was already re-resolved in this world and queued then, because it
                     # reaches `b` through more than one `using` or because of another change in the same
@@ -199,7 +201,7 @@ function invalidate_code_for_globalref!(b::Core.Binding, invalidated_bpart::Core
             end
         end
     end
-    invalidated_any && ccall(:jl_maybe_log_binding_invalidation, Cvoid, (Any,), invalidated_bpart)
+    invalidated_any && @ccall jl_maybe_log_binding_invalidation(invalidated_bpart::Any)::Cvoid
     isempty(queued_bindings) && return nothing
     # The graph of imports can have cycles, so handle each of them only once
     visited === nothing && (visited = IdSet{Core.BindingPartition}())
@@ -242,12 +244,12 @@ end
 const PENDING_IMAGE_SCANS = PendingImageScans(nothing)
 
 image_depends_on(image::UInt, blob::UInt) =
-    ccall(:jl_linkage_blob_dep_world, Csize_t, (Csize_t, Csize_t), image, blob) != 0
+    @ccall(jl_linkage_blob_dep_world(image::Csize_t, blob::Csize_t)::Csize_t) != 0
 
 # All images depend on `Main`. Scan methods that reference it at load time,
 # since changes to its bindings do not trigger image scans.
 names_main(method::Method) = method.module === Core.Main || !isa(method.source, String) ||
-    ccall(:jl_method_has_root, Cint, (Any, Any), method, Core.Main) != 0
+    @ccall(jl_method_has_root(method::Any, Core.Main::Any)::Cint) != 0
 
 # Return whether the scan can be deferred, scanning methods that reference `Main` now.
 function defers_image_scan(method::Method, world::UInt)
@@ -288,7 +290,7 @@ function defer_image_scans!(internal_methods::Vector{Any}, image::UInt, world::U
     for method in deferred
         @atomic method.did_scan_source |= 0x1
     end
-    ccall(:jl_linkage_blob_deps_replaced_locked, Cint, (Csize_t,), image) == 0 && return
+    @ccall(jl_linkage_blob_deps_replaced_locked(image::Csize_t)::Cint) == 0 && return
     world = get_world_counter()
     for method in deferred
         _scan_method_source!(method, world, false)

@@ -6,8 +6,8 @@
 # since we won't be able to specialize & infer them at runtime
 
 function activate_codegen!()
-    ccall(:jl_set_typeinf_func, Cvoid, (Any,), typeinf_ext_toplevel)
-    ccall(:jl_set_write_compiler_output_func, Cvoid, (Any,), write_compiler_output)
+    @ccall jl_set_typeinf_func(typeinf_ext_toplevel::Any)::Cvoid
+    @ccall jl_set_write_compiler_output_func(write_compiler_output::Any)::Cvoid
     Core.eval(Compiler, quote
         Core.OptimizedGenerics.CompilerPlugins.typeinf(::Nothing, mi::MethodInstance, source_mode::UInt8) =
             Base.invoke_in_world(unsafe_load(cglobal(:jl_typeinf_world, UInt)), typeinf_ext_toplevel, mi, Base.tls_world_age(), source_mode)
@@ -22,8 +22,8 @@ function set_typeinf_world!()
     # first. Otherwise the compiler infers itself on first use, where recursion makes it give up
     # and compile that code without inference, which slows down all inference after.
     args = Any[compile_invalidated!, tls_world_age()]
-    ccall(:jl_call_in_typeinf_world, Any, (Ptr{Any}, Cint), args, length(args))
-    ccall(:jl_set_typeinf_func, Cvoid, (Any,), typeinf_ext_toplevel)
+    @ccall jl_call_in_typeinf_world(args::Ptr{Any}, length(args)::Cint)::Any
+    @ccall jl_set_typeinf_func(typeinf_ext_toplevel::Any)::Cvoid
     return nothing
 end
 
@@ -65,8 +65,8 @@ end
 global bootstrapping_compiler::Bool = false
 function bootstrap!()
     global bootstrapping_compiler = true
-    ccall(:jl_start_bootstrap, Cvoid, ())
-    let time() = ccall(:jl_clock_now, Float64, ())
+    @ccall jl_start_bootstrap()::Cvoid
+    let time() = @ccall jl_clock_now()::Float64
         println("Compiling the compiler...")
 
         ssa_inlining_pass!_tt = Tuple{typeof(ssa_inlining_pass!), IRCode, InliningState{NativeInterpreter}, Bool}
@@ -122,9 +122,9 @@ function bootstrap!()
         end
         endtime = time()
         # float printing isn't loaded yet, so format in C
-        ccall(:jl_printf, Cint, (Ptr{Cvoid}, Ptr{UInt8}, Float64...),
-              unsafe_load(cglobal(:jl_uv_stdout, Ptr{Cvoid})),
-              "Base.Compiler ──── %.3f seconds\n", sub_float(endtime, starttime))
+        @ccall jl_printf(unsafe_load(cglobal(:jl_uv_stdout, Ptr{Cvoid}))::Ptr{Cvoid},
+                         "Base.Compiler ──── %.3f seconds\n"::Ptr{UInt8};
+                         sub_float(endtime, starttime)::Float64)::Cint
     end
     activate_codegen!()
     global bootstrapping_compiler = false

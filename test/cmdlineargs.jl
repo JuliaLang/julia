@@ -2213,13 +2213,13 @@ end
             global hname::Symbol = :image_script_h
             const lazylib = Base.Libc.Libdl.LazyLibrary("libimagescript_lazy")
             function answer()
-                ccall(:image_script_collect, Cvoid, (Cint,), 0)
-                ccall(:image_script_name, Ptr{UInt8}, (Any,), :answer)
-                return ccall((:image_script_f, "libimagescript"), Cint, ()) +
-                       ccall((hname, "libimagescript_rt"), Cint, ()) +
-                       ccall((:image_script_g, "libimagescript_rt"), Cint, ()) +
-                       ccall((:image_script_r, "libimagescript_rt"), Cint, ()) +
-                       ccall((:image_script_l, lazylib), Cint, ()) +
+                @ccall image_script_collect(0::Cint)::Cvoid
+                @ccall image_script_name(:answer::Any)::Ptr{UInt8}
+                return @ccall("libimagescript".image_script_f()::Cint) +
+                       ccall(cglobal((hname, "libimagescript_rt")), Cint, ()) +
+                       @ccall("libimagescript_rt".image_script_g()::Cint) +
+                       @ccall("libimagescript_rt".image_script_r()::Cint) +
+                       @ccall(lazylib.image_script_l()::Cint) +
                        unsafe_load(Ptr{Cint}(cglobal((:image_script_v, "libimagescript"))))
             end
             end

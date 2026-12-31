@@ -580,9 +580,11 @@ get_inference_cache(interp::NativeInterpreter) = interp.inf_cache
 cache_owner(interp::NativeInterpreter) = interp.inf_params.cache_owner
 
 engine_reserve(interp::AbstractInterpreter, mi::MethodInstance) = engine_reserve(mi, cache_owner(interp))
-engine_reserve(mi::MethodInstance, @nospecialize owner) = ccall(:jl_engine_reserve, Any, (Any, Any), mi, owner)::CodeInstance
+engine_reserve(mi::MethodInstance, @nospecialize owner) = @ccall(jl_engine_reserve(
+    mi::Any, owner::Any)::Any)::CodeInstance
 # engine_fulfill(::AbstractInterpreter, ci::CodeInstance, src::CodeInfo) = ccall(:jl_engine_fulfill, Cvoid, (Any, Any), ci, src) # currently the same as engine_reject, so just use that one
-engine_reject(::AbstractInterpreter, ci::CodeInstance) = ccall(:jl_engine_fulfill, Cvoid, (Any, Ptr{Cvoid}), ci, C_NULL)
+engine_reject(::AbstractInterpreter, ci::CodeInstance) = @ccall jl_engine_fulfill(
+    ci::Any, C_NULL::Ptr{Cvoid})::Cvoid
 
 function already_inferred_quick_test end
 function lock_mi_inference end
@@ -601,7 +603,7 @@ may_optimize(::AbstractInterpreter) = true
 may_compress(::AbstractInterpreter) = true
 may_discard_trees(::AbstractInterpreter) = true
 may_discard_trees(::NativeInterpreter) =
-    ccall(:jl_get_type_infer_preserve_ir, Int8, ()) == 0
+    @ccall(jl_get_type_infer_preserve_ir()::Int8) == 0
 
 """
     method_table(interp::AbstractInterpreter)::MethodTableView

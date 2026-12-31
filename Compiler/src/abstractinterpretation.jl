@@ -347,9 +347,12 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
                                     local sig = match.spec_types
                                     local mi = get_ci_mi(edge)
                                     local vw = valid_worlds
-                                    ccall(:jl_recache_method_by_type, Cvoid, (Any, Any, Any, Any, UInt, UInt, UInt, UInt),
-                                            sig, match.sparams, mi, mi.specTypes, get_inference_world(interp)::UInt,
-                                            first(vw), last(vw), current_world)
+                                    @ccall jl_recache_method_by_type(sig::Any, match.sparams::Any,
+                                                                     mi::Any, mi.specTypes::Any,
+                                                                     (get_inference_world(interp)::UInt)::UInt,
+                                                                     first(vw)::UInt,
+                                                                     last(vw)::UInt,
+                                                                     current_world::UInt)::Cvoid
                                 end
                                 return true
                             end
@@ -2614,7 +2617,7 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
         update_valid_age!(sv, our_world, valid_worlds)
         method = matched.method
     end
-    tienv = ccall(:jl_type_intersection_with_env, Any, (Any, Any), nargtype, method.sig)::SimpleVector
+    tienv = @ccall(jl_type_intersection_with_env(nargtype::Any, method.sig::Any)::Any)::SimpleVector
     ti = tienv[1]
     env = tienv[2]::SimpleVector
     mresult = abstract_call_method(interp, method, ti, env, false, si, sv)::Future
@@ -2960,8 +2963,8 @@ function abstract_eval_replaceglobal!(interp::AbstractInterpreter, sv::AbsIntSta
             sg.rt === Bottom && return sg
             T = cm.second
             rt = T === nothing ?
-                ccall(:jl_apply_cmpswap_type, Any, (Any,), S) where S :
-                ccall(:jl_apply_cmpswap_type, Any, (Any,), T)
+                @ccall(jl_apply_cmpswap_type(S::Any)::Any) where S :
+                @ccall jl_apply_cmpswap_type(T::Any)::Any
             return CallMeta(rt, sg.exct, sg.effects, sg.info)
         else
             return CallMeta(Union{}, ArgumentError, EFFECTS_THROWS, NoCallInfo())
@@ -3309,7 +3312,7 @@ function sp_type_rewrap(@nospecialize(T), mi::MethodInstance, isreturn::Bool)
                 sparam_vals = Any[isvarargtype(v) ? TypeVar(:N, Union{}, Any) :
                                   v for v in  mi.sparam_vals]
                 free_sps_before = find_free_typevars(mi.specTypes)
-                T = ccall(:jl_instantiate_type_in_env, Any, (Any, Any, Ptr{Any}), T, spsig, sparam_vals)
+                T = @ccall jl_instantiate_type_in_env(T::Any, spsig::Any, sparam_vals::Ptr{Any})::Any
                 isref && isreturn && T === Any && return Bottom # catch invalid return Ref{T} where T = Any
                 T = rewrap_free_typevars(T, free_sps_before)
             else
@@ -3566,7 +3569,7 @@ function abstract_eval_new(interp::AbstractInterpreter, e::Expr, sstate::Stateme
                 for j in 1:nargs
                     argvals[j] = (ats[j]::Const).val
                 end
-                rt = Const(ccall(:jl_new_structv, Any, (Any, Ptr{Cvoid}, UInt32), rt, argvals, nargs))
+                rt = Const(@ccall(jl_new_structv(rt::Any, argvals::Ptr{Cvoid}, nargs::UInt32)::Any))
             elseif anyrefine || nargs > datatype_min_ninitialized(rt)
                 # propagate partially initialized struct as `PartialStruct` when:
                 # - any refinement information is available (`anyrefine`), or when
@@ -3630,7 +3633,7 @@ function abstract_eval_splatnew(interp::AbstractInterpreter, e::Expr, sstate::St
                 isa(atval, Tuple) && n == length(atval) && all_isa_fieldtypes(atval, rt)
             end)
             nothrow = isexact
-            rt = Const(ccall(:jl_new_structt, Any, (Any, Any), rt, at.val))
+            rt = Const(@ccall(jl_new_structt(rt::Any, at.val::Any)::Any))
         elseif at isa PartialStruct
             if ⊑(𝕃ᵢ, at, Tuple) && n > 0
                 fields = at.fields

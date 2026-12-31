@@ -15,12 +15,12 @@ If a string or symbol tag argument is specified, it is included in the generated
 Note that packages may be precompiled in separate processes, so names will not be unique
 between definition time and run time.
 """
-gensym() = ccall(:jl_gensym, Ref{Symbol}, ())
+gensym() = @_ccall jl_gensym()::Ref{Symbol}
 
-gensym(s::String) = ccall(:jl_tagged_gensym, Ref{Symbol}, (Ptr{UInt8}, Csize_t), s, sizeof(s))
+gensym(s::String) = @_ccall jl_tagged_gensym(s::Ptr{UInt8}, sizeof(s)::Csize_t)::Ref{Symbol}
 
 gensym(ss::String...) = map(gensym, ss)
-gensym(s::Symbol) = ccall(:jl_tagged_gensym, Ref{Symbol}, (Ptr{UInt8}, Csize_t), s, -1 % Csize_t)
+gensym(s::Symbol) = @_ccall jl_tagged_gensym(s::Ptr{UInt8}, (-1 % Csize_t)::Csize_t)::Ref{Symbol}
 
 """
     @gensym var1 var2 ...
@@ -82,7 +82,7 @@ copy_exprargs(x::Array{Any,1}) = Any[copy_exprs(@inbounds x[i]) for i in eachind
 
 # create copies of the CodeInfo definition, and any mutable fields
 function copy(c::CodeInfo)
-    cnew = ccall(:jl_copy_code_info, Ref{CodeInfo}, (Any,), c)
+    cnew = @_ccall jl_copy_code_info(c::Any)::Ref{CodeInfo}
     cnew.code = copy_exprargs(cnew.code)
     cnew.slotnames = copy(cnew.slotnames)
     cnew.slotflags = copy(cnew.slotflags)
@@ -207,7 +207,7 @@ julia> macroexpand(M, :(@m2()), recursive=false)
     The `legacyscope` keyword argument requires at least Julia 1.13.
 """
 function macroexpand(m::Module, @nospecialize(x); recursive=true, legacyscope=true)
-    ccall(:jl_macroexpand, Any, (Any, Any, Cint, Cint, Cint), x, m, recursive, false, legacyscope)
+    @_ccall jl_macroexpand(x::Any, m::Any, recursive::Cint, false::Cint, legacyscope::Cint)::Any
 end
 
 """
@@ -230,7 +230,7 @@ for in-place expansion as it can be called separately if needed.
     This function requires at least Julia 1.13.
 """
 function macroexpand!(m::Module, @nospecialize(x); recursive=true, legacyscope=false)
-    ccall(:jl_macroexpand, Any, (Any, Any, Cint, Cint, Cint), x, m, recursive, true, legacyscope)
+    @_ccall jl_macroexpand(x::Any, m::Any, recursive::Cint, true::Cint, legacyscope::Cint)::Any
 end
 
 """
@@ -1869,8 +1869,7 @@ function generated_body_to_codeinfo(ex::Expr, defmod::Module, isva::Bool,
     # TODO: This is the wrong world to pass to lowering (we actually want the
     # TLS/@generated age) but historically we've exposed "when" the generator
     # runs by allowing it to use macros defined in later worlds.  See #65558.
-    ci = ccall(:jl_lower, Any, (Any, Any, Csize_t, Cint, Any),
-               defmod, ex, world, 0, loc)[1]
+    ci = @_ccall(jl_lower(defmod::Any, ex::Any, world::Csize_t, 0::Cint, loc::Any)::Any)[1]
     if !isa(ci, CodeInfo)
         if isa(ci, Expr) && ci.head === :error
             msg = ci.args[1]

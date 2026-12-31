@@ -57,8 +57,8 @@ function unsafe_convert end
 # convert strings to String etc. to pass as pointers
 cconvert(::Type{Ptr{UInt8}}, s::AbstractString) = String(s)
 cconvert(::Type{Ptr{Int8}}, s::AbstractString) = String(s)
-unsafe_convert(::Type{Ptr{UInt8}}, x::Symbol) = ccall(:jl_symbol_name, Ptr{UInt8}, (Any,), x)
-unsafe_convert(::Type{Ptr{Int8}}, x::Symbol) = ccall(:jl_symbol_name, Ptr{Int8}, (Any,), x)
+unsafe_convert(::Type{Ptr{UInt8}}, x::Symbol) = @_ccall jl_symbol_name(x::Any)::Ptr{UInt8}
+unsafe_convert(::Type{Ptr{Int8}}, x::Symbol) = @_ccall jl_symbol_name(x::Any)::Ptr{Int8}
 
 cconvert(::Type{<:Ptr}, a::Array) = getfield(a, :ref)
 unsafe_convert(::Type{Ptr{S}}, a::AbstractArray{T}) where {S,T} = convert(Ptr{S}, unsafe_convert(Ptr{T}, a))
@@ -105,23 +105,21 @@ to the strict aliasing rule in C.
 """
 function unsafe_wrap(::Union{Type{Array},Type{Array{T}},Type{Array{T,N}}},
                      p::Ptr{T}, dims::NTuple{N,Int}; own::Bool = false) where {T,N}
-    ccall(:jl_ptr_to_array, Array{T,N}, (Any, Ptr{Cvoid}, Any, Int32),
-          Array{T,N}, p, dims, own)
+    @_ccall jl_ptr_to_array(Array{T,N}::Any, p::Ptr{Cvoid}, dims::Any, own::Int32)::Array{T,N}
 end
 function unsafe_wrap(::Union{Type{Array},Type{Array{T}},Type{Array{T,1}}},
                      p::Ptr{T}, d::Integer; own::Bool = false) where {T}
-    ccall(:jl_ptr_to_array_1d, Array{T,1},
-          (Any, Ptr{Cvoid}, Csize_t, Cint), Array{T,1}, p, d, own)
+    @_ccall jl_ptr_to_array_1d(Array{T,1}::Any, p::Ptr{Cvoid}, d::Csize_t, own::Cint)::Array{T,1}
 end
 function unsafe_wrap(::Union{Type{GenericMemory{kind,<:Any,Core.CPU}},Type{GenericMemory{kind,T,Core.CPU}}},
                      p::Ptr{T}, dims::Tuple{Int}; own::Bool = false) where {kind,T}
-    ccall(:jl_ptr_to_genericmemory, Ref{GenericMemory{kind,T,Core.CPU}},
-          (Any, Ptr{Cvoid}, Csize_t, Cint), GenericMemory{kind,T,Core.CPU}, p, dims[1], own)
+    @_ccall jl_ptr_to_genericmemory(GenericMemory{kind,T,Core.CPU}::Any, p::Ptr{Cvoid},
+                                    dims[1]::Csize_t, own::Cint)::Ref{GenericMemory{kind,T,Core.CPU}}
 end
 function unsafe_wrap(::Union{Type{GenericMemory{kind,<:Any,Core.CPU}},Type{GenericMemory{kind,T,Core.CPU}}},
                      p::Ptr{T}, d::Integer; own::Bool = false) where {kind,T}
-    ccall(:jl_ptr_to_genericmemory, Ref{GenericMemory{kind,T,Core.CPU}},
-          (Any, Ptr{Cvoid}, Csize_t, Cint), GenericMemory{kind,T,Core.CPU}, p, d, own)
+    @_ccall jl_ptr_to_genericmemory(GenericMemory{kind,T,Core.CPU}::Any, p::Ptr{Cvoid}, d::Csize_t,
+                                    own::Cint)::Ref{GenericMemory{kind,T,Core.CPU}}
 end
 unsafe_wrap(Atype::Union{Type{Array},Type{Array{T}},Type{Array{T,N}},Type{GenericMemory{kind,<:Any,Core.CPU}},Type{GenericMemory{kind,T,Core.CPU}}} where {kind},
             p::Ptr{T}, dims::NTuple{N,<:Integer}; own::Bool = false) where {T,N} =
@@ -282,7 +280,7 @@ considered "unsafe" and should be used with care.
 
 See also [`pointer_from_objref`](@ref).
 """
-unsafe_pointer_to_objref(x::Ptr) = ccall(:jl_value_ptr, Any, (Ptr{Cvoid},), x)
+unsafe_pointer_to_objref(x::Ptr) = @_ccall jl_value_ptr(x::Ptr{Cvoid})::Any
 
 """
     pointer_from_objref(x)
@@ -299,7 +297,7 @@ See also [`unsafe_pointer_to_objref`](@ref).
 function pointer_from_objref(@nospecialize(x))
     @inline
     ismutable(x) || error("pointer_from_objref cannot be used on immutable objects")
-    ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), x)
+    @_ccall jl_value_ptr(x::Any)::Ptr{Cvoid}
 end
 
 ## limited pointer arithmetic & comparison ##

@@ -19,7 +19,7 @@ using Core
 using Core: Builtin, IntrinsicFunction, SimpleVector, ifelse, sizeof
 using Core.IR
 using Base:       # Base definitions
-    @__MODULE__, @assert, @eval, @goto, @inbounds, @inline, @label, @noinline,
+    @__MODULE__, @assert, @ccall, @eval, @goto, @inbounds, @inline, @label, @noinline,
     @nospecialize, @specialize, BitSet, IdDict, IdSet, UnitRange, Vector,
     delete!, empty!, enumerate, first, get, get!, hasintersect, haskey, isassigned,
     isempty, length, max, min, missing, println, push!, pushfirst!,
@@ -33,7 +33,7 @@ using ..Compiler: # Compiler specific definitions
 function include(x::String)
     if !isdefined(Base, :end_base_include)
         # During bootstrap, all includes are relative to `base/`
-        x = ccall(:jl_prepend_string, Ref{String}, (Any, Any), "ssair/", x)
+        x = @ccall jl_prepend_string("ssair/"::Any, x::Any)::Ref{String}
     end
     Compiler.include(@__MODULE__, x)
 end

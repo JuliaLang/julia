@@ -1,6 +1,6 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-compile_hint(@nospecialize(argt::Type)) = ccall(:jl_compile_hint, Int32, (Any,), hint_call_signature(argt)) != 0
+compile_hint(@nospecialize(argt::Type)) = @ccall(jl_compile_hint(hint_call_signature(argt)::Any)::Int32) != 0
 
 # Utility functions for type manipulation
 function count_union_components(t::Union)
@@ -96,12 +96,11 @@ function compile_all_tvar_union(methsig)
 
         # Try to instantiate and compile
         sig = try
-                ccall(:jl_instantiate_type_with, Any, (Any, Ptr{Any}, Cint),
-                        sigbody, env, tvarslen)
+                @ccall jl_instantiate_type_with(sigbody::Any, env::Ptr{Any}, tvarslen::Cint)::Any
             catch
                 nothing
             end
-        if isa(sig, DataType) && ccall(:jl_has_concrete_subtype, Cint, (Any,), sig) != 0
+        if isa(sig, DataType) && @ccall(jl_has_concrete_subtype(sig::Any)::Cint) != 0
             success = compile_hint(sig)
             all_success = all_success && success
         else
@@ -216,7 +215,7 @@ function infer_all_method_defs!(all::Bool, allmeths, world::UInt, worklist)
         m = m::Method
 
         # Skip macro methods unless specifically requested
-        if !all && !iszero(ccall(:jl_method_is_macro, Cint, (Any,), m))
+        if !all && !iszero(@ccall(jl_method_is_macro(m::Any)::Cint))
             continue
         end
 
@@ -228,15 +227,15 @@ function infer_all_method_defs!(all::Bool, allmeths, world::UInt, worklist)
         if isa(m.sig, DataType) && isa_compileable_sig(m.sig, Core.svec(), m)
             # Method has a single compilable specialization, e.g. its definition
             # signature is concrete. in this case we can just hint it.
-            ccall(:jl_compile_method_sig, Cvoid, (Any, Any, Any, Csize_t),
-                  m, hint_call_signature(m.sig), Core.svec(), world)
+            @ccall jl_compile_method_sig(m::Any, hint_call_signature(m.sig)::Any, Core.svec()::Any,
+                                         world::Csize_t)::Cvoid
         else
             # Try to create leaf signatures using union expansion from the signature declaration and compile those
             compile_all_union(m.sig)
 
             if all
                 # Also compile fully generic fallback if requested
-                unspec = ccall(:jl_get_unspecialized, Any, (Any,), m)
+                unspec = @ccall jl_get_unspecialized(m::Any)::Any
                 if unspec !== nothing
                     push!(worklist, unspec)
                 end
@@ -277,7 +276,7 @@ function enqueue_specializations!(all::Bool, newmethods, worklist)
         method = method::Method
 
         # skip all macros
-        if !all && !iszero(ccall(:jl_method_is_macro, Cint, (Any,), method))
+        if !all && !iszero(@ccall(jl_method_is_macro(method::Any)::Cint))
             continue
         end
 
@@ -325,7 +324,7 @@ function enqueue_specialization!(all::Bool, worklist, mi::MethodInstance)
             # Check compilation options and inlining cost
             if (all || inferred === nothing ||
                 ((isa(inferred, String) || isa(inferred, CodeInfo) || isa(inferred, UInt8)) &&
-                 ccall(:jl_ir_inlining_cost, UInt16, (Any,), inferred) == typemax(UInt16)))
+                 @ccall(jl_ir_inlining_cost(inferred::Any)::UInt16) == typemax(UInt16)))
                 do_compile = true
             end
         end
@@ -353,8 +352,8 @@ function _collect_and_infer_code(worlds::Vector{UInt}; trim::Bool, compile_all::
     # as explicit knobs and use package versus system image only to determine the output
     # format / serialization (not policy).
     package_image = generating_package_image()
-    modules = ccall(:jl_image_worklist, Any, ())::Vector{Any}
-    init_order = ccall(:jl_image_init_order, Any, (Any,), modules)::Vector{Any}
+    modules = @ccall(jl_image_worklist()::Any)::Vector{Any}
+    init_order = @ccall(jl_image_init_order(modules::Any)::Any)::Vector{Any}
     worklist = package_image ? modules : nothing
 
     package_image && (trim || compile_all) &&
@@ -365,7 +364,7 @@ function _collect_and_infer_code(worlds::Vector{UInt}; trim::Bool, compile_all::
         if Core.invoke_in_world(latestworld, isdefined, mod, :__init__)
             f = Core.invoke_in_world(latestworld, getglobal, mod, :__init__)
             # Get module compile setting
-            setting = ccall(:jl_get_module_compile, Cint, (Any,), mod)
+            setting = @ccall jl_get_module_compile(mod::Any)::Cint
             # When trimming, the entrypoint list is the only thing that keeps `__init__`
             # alive so keep them regardless of compile option
             if setting != JL_OPTIONS_COMPILE_OFF && (trim || setting != JL_OPTIONS_COMPILE_MIN)
@@ -388,7 +387,7 @@ function _collect_and_infer_code(worlds::Vector{UInt}; trim::Bool, compile_all::
             infer_all_method_defs!(compile_all, newmethods, latestworld, specialization_worklist)
         else
             # Compute new_used using queue_used with global newly_inferred
-            new_used = ccall(:jl_compute_new_used_ci, Any, ())
+            new_used = @ccall jl_compute_new_used_ci()::Any
             if new_used !== nothing
                 for i in 1:length(new_used::Vector{Any})
                     ci = new_used[i]
@@ -479,7 +478,7 @@ image_code_as_svec(code::ImageCode) = Core.svec(code.codeinfos, code.ci_order, c
 
 Wait for all other tasks, pending I/O and timers to finish. Must run on the first thread.
 """
-wait_for_other_tasks() = ccall(:jl_task_wait_empty, Cvoid, ())
+wait_for_other_tasks() = @ccall jl_task_wait_empty()::Cvoid
 
 """
     Compiler.collect_and_infer_code(worlds; trim, compile_all) -> ImageCode
@@ -493,12 +492,12 @@ sysimages. For a sysimage, `trim` keeps only the code reachable from `entrypoint
 """
 function collect_and_infer_code(worlds::Vector{UInt}; trim::Bool, compile_all::Bool)
     typeinf_world = unsafe_load(cglobal(:jl_typeinf_world, UInt))
-    start = ccall(:jl_typeinf_timing_begin, UInt64, ())
+    start = @ccall jl_typeinf_timing_begin()::UInt64
     try
         return Base.invoke_in_world(typeinf_world, _collect_and_infer_code, worlds; trim,
                                     compile_all)
     finally
-        ccall(:jl_typeinf_timing_end, Cvoid, (UInt64, Cint), start, 0)
+        @ccall jl_typeinf_timing_end(start::UInt64, 0::Cint)::Cvoid
     end
 end
 
@@ -523,7 +522,7 @@ end
 NativeCode() = NativeCode(C_NULL, false)
 
 function free_native(native::NativeCode)
-    native.ptr == C_NULL || ccall(:jl_free_native, Cvoid, (Ptr{Cvoid},), native.ptr)
+    native.ptr == C_NULL || @ccall jl_free_native(native.ptr::Ptr{Cvoid})::Cvoid
     native.ptr = C_NULL
     return nothing
 end
@@ -553,8 +552,8 @@ function create_native(code::ImageCode; use_method_roots::Bool = true,
             symbol === nothing || push!(links, Core.svec(id.owner, id.k, symbol, policy.mode))
         end
     end
-    ptr = ccall(:jl_create_native, Ptr{Cvoid}, (Any, Cint, Cint, Any), code.codeinfos, code.package_image,
-                use_method_roots, links)
+    ptr = @ccall jl_create_native(code.codeinfos::Any, code.package_image::Cint,
+                                  use_method_roots::Cint, links::Any)::Ptr{Cvoid}
     return NativeCode(ptr, use_method_roots)
 end
 
@@ -576,7 +575,7 @@ mutable struct SerializedHeap
 end
 
 function free_serialized_heap(heap::SerializedHeap)
-    heap.ptr == C_NULL || ccall(:jl_free_serialized_heap, Cvoid, (Ptr{Cvoid},), heap.ptr)
+    heap.ptr == C_NULL || @ccall jl_free_serialized_heap(heap.ptr::Ptr{Cvoid})::Cvoid
     heap.ptr = C_NULL
     return nothing
 end
@@ -616,9 +615,9 @@ function serialize_heap(code::ImageCode, native::NativeCode = NativeCode();
     native.consumed && error("the native code was written already")
     native.ptr != C_NULL && strip_ir && native.use_method_roots &&
         error("stripping the IR of an image needs its native code generated with `use_method_roots = false`")
-    data = ccall(:jl_serialize_heap, Any, (Any, Ptr{Cvoid}, Cint, Cint, Cint, Cint, Cint, Cint),
-                 image_code_as_svec(code), native.ptr, trim, split, strip_ir,
-                 strip_metadata, compress, preserve_method_caches)::SimpleVector
+    data = @ccall(jl_serialize_heap(image_code_as_svec(code)::Any, native.ptr::Ptr{Cvoid},
+                                    trim::Cint, split::Cint, strip_ir::Cint, strip_metadata::Cint,
+                                    compress::Cint, preserve_method_caches::Cint)::Any)::SimpleVector
     return SerializedHeap(data[1]::Ptr{Cvoid}, data[2], split, native)
 end
 
@@ -660,19 +659,19 @@ function write_image!(heap::SerializedHeap, native::NativeCode = NativeCode();
     heap_ptr, native_ptr = heap.ptr, native.ptr
     heap.ptr = native.ptr = C_NULL
     native.consumed = has_native
-    ccall(:jl_write_image, Cvoid,
-          (Ptr{Cvoid}, Any, Ptr{Cvoid}, Ptr{UInt8}, Ptr{UInt8}, Ptr{UInt8}, Ptr{UInt8}, Ptr{UInt8}),
-          heap_ptr, heap.udeps, native_ptr, ji, o, bc, unopt_bc, asm)
+    @ccall jl_write_image(heap_ptr::Ptr{Cvoid}, heap.udeps::Any, native_ptr::Ptr{Cvoid},
+                          ji::Ptr{UInt8}, o::Ptr{UInt8}, bc::Ptr{UInt8}, unopt_bc::Ptr{UInt8},
+                          asm::Ptr{UInt8})::Cvoid
     return nothing
 end
 
 enable_finalizers(b::Bool) =
-    ccall(:jl_gc_enable_finalizers, Cvoid, (Ptr{Cvoid}, Cint), C_NULL, b ? 1 : 0)
+    @ccall jl_gc_enable_finalizers(C_NULL::Ptr{Cvoid}, (b ? 1 : 0)::Cint)::Cvoid
 
 function wait_and_disable_finalizers()
     wait_for_other_tasks() # wait for most work to finish (except possibly finalizers)
-    ccall(:jl_gc_collect, Cvoid, (Cint,), 1) # full
-    ccall(:jl_gc_collect, Cvoid, (Cint,), 2) # incremental, to sweep finalizers
+    @ccall(jl_gc_collect(1::Cint)::Cvoid) # full
+    @ccall(jl_gc_collect(2::Cint)::Cvoid) # incremental, to sweep finalizers
     enable_finalizers(false) # disable finalizers, which could otherwise schedule new tasks
     wait_for_other_tasks()   # then make sure we have finished all existing work
     return nothing
@@ -692,10 +691,10 @@ function write_compiler_output()
     wait_and_disable_finalizers()
     # a system image without native code saves its method caches as they are
     preserve_method_caches = !incremental && !emit_native &&
-        ccall(:jl_precompile_suppressed, Cint, ()) == 0
+        @ccall(jl_precompile_suppressed()::Cint) == 0
     code = if preserve_method_caches
         ImageCode()
-    elseif ccall(:jl_precompile_suppressed, Cint, ()) != 0
+    elseif @ccall(jl_precompile_suppressed()::Cint) != 0
         ImageCode() # the package asked for its image to store no code
     else
         compile_all = !incremental && opts.compile_enabled == Base.JL_OPTIONS_COMPILE_ALL
@@ -736,8 +735,7 @@ function process_method_instance_for_compilation(mi::MethodInstance, world::UInt
     if !(isdefined(method, :unspecialized) && mi === method.unspecialized)
         if !isa_compileable_sig(mi.specTypes, mi.sparam_vals, method)
             # Try to get a compileable specialization
-            mi = ccall(:jl_get_specialization1, Any, (Any, Csize_t),
-                         mi.specTypes, world)::Union{Nothing,MethodInstance}
+            mi = @ccall(jl_get_specialization1(mi.specTypes::Any, world::Csize_t)::Any)::Union{Nothing,MethodInstance}
         end
     end
     return mi
@@ -749,9 +747,7 @@ const _entrypoint_mis = Vector{MethodInstance}()
 function add_entrypoint(types::Type)
     world = get_world_counter()
     # Get the method instance for this signature
-    mi = ccall(:jl_get_compile_hint_specialization, Any,
-                   (Any, Csize_t),
-                   types, world)
+    mi = @ccall jl_get_compile_hint_specialization(types::Any, world::Csize_t)::Any
     if mi === nothing
         return false
     end

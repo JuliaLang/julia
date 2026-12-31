@@ -13,8 +13,8 @@ function fl_parse(text::Union{Core.SimpleVector,String},
     else
         text_len = sizeof(text)
     end
-    ccall(:jl_fl_parse, Any, (Ptr{UInt8}, Csize_t, Any, Csize_t, Csize_t, Any),
-          text, text_len, filename, lineno, offset, options)
+    @ccall jl_fl_parse(text::Ptr{UInt8}, text_len::Csize_t, filename::Any, lineno::Csize_t,
+                       offset::Csize_t, options::Any)::Any
 end
 
 function fl_parse(text::AbstractString, filename::AbstractString, lineno,
@@ -24,8 +24,7 @@ end
 
 function fl_lower(mod::Module, @nospecialize(ex), world::UInt, warn::Bool,
                   loc::LineNumberNode)
-    ccall(:jl_fl_lower, Any, (Any, Any, Csize_t, Cint, Any),
-          mod, ex, world, warn, loc)
+    @ccall jl_fl_lower(mod::Any, ex::Any, world::Csize_t, warn::Cint, loc::Any)::Any
 end
 
 # flisp lowering treats all syntax as FLISP_EDITION, so opt-in to flisp also
@@ -36,5 +35,5 @@ function fl_toplevel_eval(mod::Module, @nospecialize(x))
     else
         x
     end
-    ccall(:jl_toplevel_eval, Any, (Any, Any), mod, ex)
+    @ccall jl_toplevel_eval(mod::Any, ex::Any)::Any
 end

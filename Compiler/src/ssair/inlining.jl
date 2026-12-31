@@ -884,7 +884,7 @@ function may_have_fcalls(m::Method)
     isdefined(m, :source) || return true
     src = m.source
     isa(src, MaybeCompressed) || return true
-    return ccall(:jl_ir_flag_has_fcall, Bool, (Any,), src)
+    return @ccall jl_ir_flag_has_fcall(src::Any)::Bool
 end
 
 function has_coverage_effect(ir::IRCode)
@@ -1917,19 +1917,22 @@ function ssa_substitute_op!(insert_node!::Inserter, subst_inst::Instruction, @no
         elseif head === :cfunction && ssa_substitute.spvals_ssa === nothing
             msig = (ssa_substitute.mi.def::Method).sig
             @assert !isa(msig, UnionAll) || !isempty(sparam_vals)
-            e.args[3] = ccall(:jl_instantiate_type_in_env, Any, (Any, Any, Ptr{Any}), e.args[3], msig, sparam_vals)
+            e.args[3] = @ccall jl_instantiate_type_in_env(e.args[3]::Any, msig::Any,
+                                                          sparam_vals::Ptr{Any})::Any
             e.args[4] = svec(Any[
-                ccall(:jl_instantiate_type_in_env, Any, (Any, Any, Ptr{Any}), argt, msig, sparam_vals)
+                @ccall(jl_instantiate_type_in_env(argt::Any, msig::Any, sparam_vals::Ptr{Any})::Any)
                 for argt in e.args[4]::SimpleVector ]...)
         elseif head === :foreigncall && ssa_substitute.spvals_ssa === nothing
             msig = (ssa_substitute.mi.def::Method).sig
             @assert !isa(msig, UnionAll) || !isempty(sparam_vals)
             for i = 1:length(e.args)
                 if i == 2
-                    e.args[2] = ccall(:jl_instantiate_type_in_env, Any, (Any, Any, Ptr{Any}), e.args[2], msig, sparam_vals)
+                    e.args[2] = @ccall jl_instantiate_type_in_env(e.args[2]::Any, msig::Any,
+                                                                  sparam_vals::Ptr{Any})::Any
                 elseif i == 3
                     e.args[3] = svec(Any[
-                        ccall(:jl_instantiate_type_in_env, Any, (Any, Any, Ptr{Any}), argt, msig, sparam_vals)
+                        @ccall(jl_instantiate_type_in_env(argt::Any, msig::Any,
+                                                          sparam_vals::Ptr{Any})::Any)
                         for argt in e.args[3]::SimpleVector ]...)
                 end
             end

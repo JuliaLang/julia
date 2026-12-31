@@ -18,7 +18,7 @@ using ..Compiler:
      setproperty!, similar, singleton_type, sptypes_from_meth_instance, sp_type_rewrap,
      unsafe_pointer_to_objref, isconcretetype,
      # misc
-     @nospecialize, @assert, C_NULL
+     @nospecialize, @assert, @ccall, C_NULL
 using ..IRShow: LineInfoNode, print, show, println, append_scopes!, IOContext, IO, normalize_method_name, is_expected_union
 using ..Base: Base, sourceinfo_slotnames, printstyled
 using ..Base.StackTraces: StackFrame
@@ -515,7 +515,7 @@ function get_verify_typeinf_trim(codeinfos::Vector{Any})
         elseif item isa SimpleVector
             rt = item[1]::Type
             sig = item[2]::Type
-            mi = ccall(:jl_get_specialization1, Any, (Any, Csize_t), sig, this_world)
+            mi = @ccall jl_get_specialization1(sig::Any, this_world::Csize_t)::Any
             asrt = Any
             valid = if mi !== nothing
                 mi = mi::MethodInstance

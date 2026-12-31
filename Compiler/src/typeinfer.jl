@@ -194,10 +194,12 @@ function finish!(interp::AbstractInterpreter, caller::InferenceState, validation
         time_self_ns = caller.time_self_ns + (time_now - time_before)
         time_before = time_now
         time_total = (time_now - caller.time_start - caller.time_paused) * 1e-9
-        ccall(:jl_fill_codeinst, Cvoid, (Any, Any, Any, Any, Any, Int32, UInt, UInt, UInt32, Any, Float64, Float64, Float64, Any, Any),
-            ci, widenconst_split(result_type), widenconst_split(result.exc_result), rettype_const, inferred_result,
-            const_flags, min_world, max_world,
-            ipo_effects, result.analysis_results, time_total, caller.time_caches, time_self_ns * 1e-9, debuginfo, edges)
+        @ccall jl_fill_codeinst(ci::Any, widenconst_split(result_type)::Any,
+                                widenconst_split(result.exc_result)::Any, rettype_const::Any,
+                                inferred_result::Any, const_flags::Int32, min_world::UInt,
+                                max_world::UInt, ipo_effects::UInt32, result.analysis_results::Any,
+                                time_total::Float64, caller.time_caches::Float64,
+                                (time_self_ns * 1e-9)::Float64, debuginfo::Any, edges::Any)::Cvoid
         if unique_backedges
             @atomic :monotonic ci.flags |= CI_FLAGS_UNIQUE_BACKEDGES
         end
@@ -254,7 +256,7 @@ function promotecache!(interp::AbstractInterpreter, caller::InferenceState)
                     # when compiling the compiler to inject everything eagerly
                     # where codegen can start finding and using it right away
                     if mi.def isa Method && isa_compileable_sig(mi) && is_cached(caller)
-                        ccall(:jl_add_codeinsts_to_jit, Cvoid, (Any, Any), Any[ci], Any[uncompressed])
+                        @ccall jl_add_codeinsts_to_jit(Any[ci]::Any, Any[uncompressed]::Any)::Cvoid
                     end
                 end
             end
@@ -299,8 +301,10 @@ function finish!(interp::AbstractInterpreter, mi::MethodInstance, ci::CodeInstan
         # we can now widen our applicability in the global cache too
         unique_backedges = store_backedges(ci, edges)
     end
-    ccall(:jl_fill_codeinst, Cvoid, (Any, Any, Any, Any, Any, Int32, UInt, UInt, UInt32, Any, Float64, Float64, Float64, Any, Any),
-        ci, rettype, exctype, nothing, nothing, const_flags, min_world, max_world, ipo_effects, nothing, 0.0, 0.0, 0.0, di, edges)
+    @ccall jl_fill_codeinst(ci::Any, rettype::Any, exctype::Any, nothing::Any, nothing::Any,
+                            const_flags::Int32, min_world::UInt, max_world::UInt,
+                            ipo_effects::UInt32, nothing::Any, 0.0::Float64, 0.0::Float64,
+                            0.0::Float64, di::Any, edges::Any)::Cvoid
     if unique_backedges
         @atomic :monotonic ci.flags |= CI_FLAGS_UNIQUE_BACKEDGES
     end
@@ -338,7 +342,7 @@ function finish_nocycle(interp::AbstractInterpreter, frame::InferenceState{I}, t
         # After validation, under the world_counter_lock, set max_world to typemax(UInt) for all dependencies
         # (recursively). From that point onward the ordinary backedge mechanism is responsible for maintaining
         # validity.
-        ccall(:jl_promote_ci_to_current, Cvoid, (Any, UInt), frame.result.ci, validation_world)
+        @ccall jl_promote_ci_to_current(frame.result.ci::Any, validation_world::UInt)::Cvoid
     end
     if frame.cycleid != 0
         frames = frame.callstack
@@ -510,7 +514,8 @@ function finish_cycle(interp::AbstractInterpreter, frames::Vector{AbsIntState{I}
     # After validation, under the world_counter_lock, set max_world to typemax(UInt) for all dependencies
     # (recursively). From that point onward the ordinary backedge mechanism is responsible for maintaining
     # validity.
-    ccall(:jl_promote_cis_to_current, Cvoid, (Ptr{CodeInstance}, Csize_t, UInt), cis, length(cis), validation_world)
+    @ccall jl_promote_cis_to_current(cis::Ptr{CodeInstance}, length(cis)::Csize_t,
+                                     validation_world::UInt)::Cvoid
     resize!(frames, cycleid - 1)
     return time_before
 end
@@ -686,7 +691,7 @@ end
 # code stores it, or loading it means inferring them all again. Caches with native
 # code drop it on save (see should_store_source in staticdata.c).
 keep_source_for_output(mi::MethodInstance) =
-    ccall(:jl_generating_output, Cint, ()) != 0 && isa_compileable_sig(mi)
+    @ccall(jl_generating_output()::Cint) != 0 && isa_compileable_sig(mi)
 
 function maybe_compress_codeinfo(interp::AbstractInterpreter, mi::MethodInstance, ci::CodeInfo,
                                  ipo_effects::Effects)
@@ -699,11 +704,11 @@ function maybe_compress_codeinfo(interp::AbstractInterpreter, mi::MethodInstance
         # Compressing adds roots to the method, which the image keeps even if it drops
         # the source, so keep source that it drops uncompressed.
         cache_owner(interp) === nothing &&
-            ccall(:jl_image_drops_source, Cint, (Any, UInt32), def, encode_effects(ipo_effects)) != 0 &&
+            @ccall(jl_image_drops_source(def::Any, encode_effects(ipo_effects)::UInt32)::Cint) != 0 &&
             return ci
     end
     # TODO: do we want to augment edges here with any :invoke targets that we got from inlining (such that we didn't have a direct edge to it already)?
-    may_compress(interp) && return ccall(:jl_compress_ir, String, (Any, Any), def, ci)
+    may_compress(interp) && return @ccall jl_compress_ir(def::Any, ci::Any)::String
     return ci
 end
 
@@ -984,7 +989,7 @@ end
 
 function maybe_add_binding_backedge!(b::Core.Binding, edge::Union{Method, CodeInstance})
     meth = isa(edge, Method) ? edge : get_ci_mi(edge).def
-    ccall(:jl_maybe_add_binding_backedge, Cint, (Any, Any, Any), b, edge, meth)
+    @ccall jl_maybe_add_binding_backedge(b::Any, edge::Any, meth::Any)::Cint
     return nothing
 end
 
@@ -1019,10 +1024,10 @@ function add_backedge!(caller::CodeInstance, @nospecialize(invokesig), @nospecia
     if item isa Core.Binding
         maybe_add_binding_backedge!(item, caller)
     elseif item isa MethodTable
-        ccall(:jl_method_table_add_backedge, Cvoid, (Any, Any), invokesig, caller)
+        @ccall jl_method_table_add_backedge(invokesig::Any, caller::Any)::Cvoid
     else
         item::MethodInstance
-        ccall(:jl_method_instance_add_backedge, Cvoid, (Any, Any, Any), item, invokesig, caller)
+        @ccall jl_method_instance_add_backedge(item::Any, invokesig::Any, caller::Any)::Cvoid
     end
     return nothing
 end
@@ -1583,7 +1588,8 @@ function typeinf_edge(interp::AbstractInterpreter, method::Method, @nospecialize
         cache_mode = CACHE_MODE_LOCAL
         edge_ci = missing_source_edge
     end
-    if !InferenceParams(interp).force_enable_inference && ccall(:jl_get_module_infer, Cint, (Any,), method.module) == 0
+    if !InferenceParams(interp).force_enable_inference && @ccall(jl_get_module_infer(
+        method.module::Any)::Cint) == 0
         add_remark!(interp, caller, "[typeinf_edge] Inference is disabled for the target module")
         return Future(MethodCallResult(interp, caller, method, Any, Any, Effects(), nothing, edgecycle, edgelimited, edgerecursed))
     end
@@ -1627,8 +1633,7 @@ function typeinf_edge(interp::AbstractInterpreter, method::Method, @nospecialize
         if ci_from_engine !== nothing
             result.ci = ci_from_engine
         elseif !iszero(cache_mode & CACHE_MODE_GLOBAL)
-            result.ci = ccall(:jl_new_codeinst_uninit, Any, (Any, Any),
-                mi, cache_owner(interp))::CodeInstance
+            result.ci = @ccall(jl_new_codeinst_uninit(mi::Any, cache_owner(interp)::Any)::Any)::CodeInstance
         end
         frame = InferenceState(result, cache_mode, interp) # always use the cache for edge targets
         if frame === nothing
@@ -1707,10 +1712,10 @@ consistency and just synthesize a CodeInfo when the reflection APIs ask for them
 """
 function codeinfo_for_const(::AbstractInterpreter, mi::MethodInstance, worlds::WorldRange, edges::SimpleVector, @nospecialize(val))
     method = mi.def::Method
-    tree = ccall(:jl_new_code_info_uninit, Ref{CodeInfo}, ())
+    tree = @ccall jl_new_code_info_uninit()::Ref{CodeInfo}
     tree.code = Any[ ReturnNode(quoted(val)) ]
     nargs = Int(method.nargs)
-    tree.slotnames = ccall(:jl_uncompress_argnames, Vector{Symbol}, (Any,), method.slot_syms)
+    tree.slotnames = @ccall jl_uncompress_argnames(method.slot_syms::Any)::Vector{Symbol}
     tree.slotflags = fill(0x00, nargs)
     tree.ssavaluetypes = 1
     tree.debuginfo = DebugInfo(mi)
@@ -2043,11 +2048,11 @@ end
 
 # compute (and cache) an inferred AST and return type
 function typeinf_ext(interp::AbstractInterpreter, mi::MethodInstance, source_mode::UInt8)
-    start_time = ccall(:jl_typeinf_timing_begin, UInt64, ())
+    start_time = @ccall jl_typeinf_timing_begin()::UInt64
     valid_worlds = WorldRange(get_inference_world(interp)::UInt)
     let code = find_typeinf_cached_ci(interp, mi, valid_worlds, source_mode)
         if code !== nothing
-            ccall(:jl_typeinf_timing_end, Cvoid, (UInt64, Cint), start_time, 0)
+            @ccall jl_typeinf_timing_end(start_time::UInt64, 0::Cint)::Cvoid
             return code
         end
     end
@@ -2057,21 +2062,21 @@ function typeinf_ext(interp::AbstractInterpreter, mi::MethodInstance, source_mod
     let code = find_typeinf_cached_ci(interp, mi, valid_worlds, source_mode)
         if code !== nothing
             engine_reject(interp, ci)
-            ccall(:jl_typeinf_timing_end, Cvoid, (UInt64, Cint), start_time, 0)
+            @ccall jl_typeinf_timing_end(start_time::UInt64, 0::Cint)::Cvoid
             return code
         end
     end
     if !InferenceParams(interp).force_enable_inference
-        if isa(def, Method) && ccall(:jl_get_module_infer, Cint, (Any,), def.module) == 0
+        if isa(def, Method) && @ccall(jl_get_module_infer(def.module::Any)::Cint) == 0
             src = retrieve_code_info(mi, get_inference_world(interp))
             if src isa CodeInfo
                 finish!(interp, mi, ci, src)
             else
                 engine_reject(interp, ci)
-                ccall(:jl_typeinf_timing_end, Cvoid, (UInt64, Cint), start_time, 0)
+                @ccall jl_typeinf_timing_end(start_time::UInt64, 0::Cint)::Cvoid
                 return nothing
             end
-            ccall(:jl_typeinf_timing_end, Cvoid, (UInt64, Cint), start_time, 0)
+            @ccall jl_typeinf_timing_end(start_time::UInt64, 0::Cint)::Cvoid
             return ci
         end
     end
@@ -2080,11 +2085,11 @@ function typeinf_ext(interp::AbstractInterpreter, mi::MethodInstance, source_mod
     frame = InferenceState(result, #=cache_mode=#:global, interp)
     if frame === nothing
         engine_reject(interp, ci)
-        ccall(:jl_typeinf_timing_end, Cvoid, (UInt64, Cint), start_time, 0)
+        @ccall jl_typeinf_timing_end(start_time::UInt64, 0::Cint)::Cvoid
         return nothing
     end
     typeinf(interp, frame)
-    ccall(:jl_typeinf_timing_end, Cvoid, (UInt64, Cint), start_time, 0)
+    @ccall jl_typeinf_timing_end(start_time::UInt64, 0::Cint)::Cvoid
 
     publication_winner = result.replacement_ci
     ci = if (publication_winner !== nothing &&
@@ -2133,12 +2138,12 @@ function typeinf_ext(interp::AbstractInterpreter, result::InferenceResult,
     @assert !isdefined(result, :ci) "`result` has already been inferred"
     @assert root_owner !== nothing && root_owner !== cache_owner(interp) "`root_owner` must be dedicated to the root"
     mi = result.linfo
-    start_time = ccall(:jl_typeinf_timing_begin, UInt64, ())
+    start_time = @ccall jl_typeinf_timing_begin()::UInt64
     valid_worlds = WorldRange(get_inference_world(interp)::UInt)
     cache = InternalCodeCache(root_owner, valid_worlds)
     let code = find_cached_ci(interp, cache, mi, valid_worlds, source_mode)
         if code !== nothing
-            ccall(:jl_typeinf_timing_end, Cvoid, (UInt64, Cint), start_time, 0)
+            @ccall jl_typeinf_timing_end(start_time::UInt64, 0::Cint)::Cvoid
             return code
         end
     end
@@ -2151,7 +2156,7 @@ function typeinf_ext(interp::AbstractInterpreter, result::InferenceResult,
         code === nothing || return code
         def = mi.def
         if (!InferenceParams(interp).force_enable_inference && isa(def, Method) &&
-                ccall(:jl_get_module_infer, Cint, (Any,), def.module) == 0)
+                @ccall(jl_get_module_infer(def.module::Any)::Cint) == 0)
             # without inference, there are no constants to propagate
             return nothing
         end
@@ -2167,7 +2172,7 @@ function typeinf_ext(interp::AbstractInterpreter, result::InferenceResult,
         return ci
     finally
         engine_reject(interp, ci) # a no-op after successful inference
-        ccall(:jl_typeinf_timing_end, Cvoid, (UInt64, Cint), start_time, 0)
+        @ccall jl_typeinf_timing_end(start_time::UInt64, 0::Cint)::Cvoid
     end
 end
 
@@ -2190,7 +2195,7 @@ end
 # Method and return a compilable MethodInstance for the call, if
 # it will be runtime-dispatched to exactly that MethodInstance
 function compileable_specialization_for_call(interp::AbstractInterpreter, @nospecialize(argtype))
-    mt = ccall(:jl_method_table_for, Any, (Any,), argtype)
+    mt = @ccall jl_method_table_for(argtype::Any)::Any
     if mt === nothing
         # this would require scanning all method tables, so give up instead
         return nothing
@@ -2529,7 +2534,7 @@ freed). A custom cache whose entries are process-rooted by other means may
 override this with a no-op.
 """
 function jit_cache_root!(cache, ci::CodeInstance)
-    ccall(:jl_as_global_root, Any, (Any, Cint), ci, 1)
+    @ccall jl_as_global_root(ci::Any, 1::Cint)::Any
     return nothing
 end
 # Entries in the native `mi.cache` chain are already rooted for the lifetime of
@@ -2551,7 +2556,7 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
     # where it might not run is compiled the first time it is called. Also when generating
     # a package image: what goes into it is decided by what was inferred, not by what the
     # JIT compiled while its workload ran. Not when building a system image.
-    defer = iszero(ccall(:jl_generating_output, Cint, ())) || JLOptions().incremental != 0
+    defer = iszero(@ccall(jl_generating_output()::Cint)) || JLOptions().incremental != 0
     while !isempty(workqueue)
         # ci_has_real_invoke(ci) && return ci # optimization: cease looping if ci happens to get compiled (not just jl_fptr_wait_for_compiled, but fully jl_is_compiled_codeinst)
         callee = pop!(workqueue)
@@ -2561,7 +2566,8 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
             markinspected!(workqueue, callee)
             continue
         end
-        let cached = ccall(:jl_get_ci_equiv, Any, (Any, UInt), callee, get_inference_world(workqueue.interp)::UInt)::CodeInstance
+        let cached = @ccall(jl_get_ci_equiv(callee::Any,
+                                            (get_inference_world(workqueue.interp)::UInt)::UInt)::Any)::CodeInstance
             if cached !== callee
                 markinspected!(workqueue, callee)
                 continue
@@ -2595,7 +2601,7 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
                 push!(eager, workqueue.tocompile[i])
             end
         end
-        if iszero(ccall(:jl_mi_cache_has_ci, Cint, (Any, Any), mi, callee))
+        if iszero(@ccall(jl_mi_cache_has_ci(mi::Any, callee::Any)::Cint))
             valid_worlds = WorldRange(get_inference_world(workqueue.interp)::UInt)
             cached = find_equivalent_cached_ci(
                 workqueue.interp, callee, valid_worlds)
@@ -2615,9 +2621,9 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
         push!(codeinsts, callee)
         push!(srcs, src)
     end
-    ccall(:jl_add_codeinsts_to_jit, Cvoid, (Any, Any), codeinsts, srcs)
+    @ccall jl_add_codeinsts_to_jit(codeinsts::Any, srcs::Any)::Cvoid
     for callee in codeinsts
-        ccall(:jl_drop_deferred_source, Cint, (Any,), callee)
+        @ccall jl_drop_deferred_source(callee::Any)::Cint
     end
     keep_deferred_sources!(codegen, deferred)
     return ci
@@ -2641,9 +2647,9 @@ function keep_deferred_sources!(codegen::IdDict{CodeInstance,CodeInfo}, deferred
         def isa Method || continue
         # Compressing adds roots to the method, which an image keeps even if it drops the
         # source, so keep source that it drops uncompressed (see maybe_compress_codeinfo)
-        kept = ccall(:jl_generating_output, Cint, ()) != 0 &&
-            ccall(:jl_image_drops_source, Cint, (Any, UInt32), def, callee.ipo_purity_bits) != 0 ?
-            src : ccall(:jl_compress_ir, String, (Any, Any), def, src)
+        kept = @ccall(jl_generating_output()::Cint) != 0 &&
+            @ccall(jl_image_drops_source(def::Any, callee.ipo_purity_bits::UInt32)::Cint) != 0 ?
+            src : @ccall jl_compress_ir(def::Any, src::Any)::String
         (@atomicreplace :release :monotonic callee.inferred nothing => kept).success || continue
         for stmt in src.code
             isexpr(stmt, :(=)) && (stmt = stmt.args[2])
@@ -2653,7 +2659,7 @@ function keep_deferred_sources!(codegen::IdDict{CodeInstance,CodeInfo}, deferred
 end
 
 function typeinf_ext_toplevel(interp::AbstractInterpreter, mi::MethodInstance, source_mode::UInt8)
-    mi2 = ccall(:jl_normalize_to_compilable_mi, Any, (Any,), mi)::MethodInstance
+    mi2 = @ccall(jl_normalize_to_compilable_mi(mi::Any)::Any)::MethodInstance
     ci = typeinf_ext(interp, mi2, source_mode)
     ci = add_codeinsts_to_jit!(interp, ci, source_mode)
     return ci
@@ -2691,7 +2697,7 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
             invokelatest_queue === nothing && continue
             (rt::Type, sig::Type) = item
             # make a best-effort attempt to enqueue the relevant code for the ccallable
-            mi = ccall(:jl_get_specialization1, Any, (Any, Csize_t), sig, world)
+            mi = @ccall jl_get_specialization1(sig::Any, world::Csize_t)::Any
             if mi !== nothing
                 mi = mi::MethodInstance
                 ci = typeinf_ext(interp, mi, SOURCE_MODE_GET_SOURCE)
@@ -2731,7 +2737,7 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
                 collectinvokes!(workqueue, src, sptypes; invokelatest_queue,
                                 trim, external_linkage)
                 # try to reuse an existing CodeInstance from before to avoid making duplicates in the cache
-                if iszero(ccall(:jl_mi_cache_has_ci, Cint, (Any, Any), mi, callee))
+                if iszero(@ccall(jl_mi_cache_has_ci(mi::Any, callee::Any)::Cint))
                     cached = find_equivalent_cached_ci(
                         interp, callee, WorldRange(world))
                     if cached === nothing
@@ -2875,8 +2881,8 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim::
     filter!(cis) do ci
         ci = ci::CodeInstance
         mi = get_ci_mi(ci)
-        return !iszero(ccall(:jl_mi_cache_has_ci, Cint, (Any, Any), mi, ci)) ||
-            ccall(:jl_get_ci_equiv, Any, (Any, UInt), ci, 0x0)::CodeInstance !== ci
+        return !iszero(@ccall(jl_mi_cache_has_ci(mi::Any, ci::Any)::Cint)) ||
+            @ccall(jl_get_ci_equiv(ci::Any, 0x0::UInt)::Any)::CodeInstance !== ci
     end
 
     return Core.svec(codeinfos, cis, callback_cis)
@@ -2892,7 +2898,7 @@ function return_type(@nospecialize(f), t::DataType) # this method has a special 
     isa(f, Core.OpaqueClosure) && return _return_type_opaque_closure(f, t)
     world = tls_world_age()
     args = Any[_return_type, NativeInterpreter(world), Tuple{Core.Typeof(f), t.parameters...}]
-    return ccall(:jl_call_in_typeinf_world, Any, (Ptr{Any}, Cint), args, length(args))
+    return @ccall jl_call_in_typeinf_world(args::Ptr{Any}, length(args)::Cint)::Any
 end
 
 function return_type(@nospecialize(f), t::DataType, world::UInt)
@@ -2907,7 +2913,7 @@ end
 
 function return_type(t::DataType, world::UInt)
     args = Any[_return_type, NativeInterpreter(world), t]
-    return ccall(:jl_call_in_typeinf_world, Any, (Ptr{Any}, Cint), args, length(args))
+    return @ccall jl_call_in_typeinf_world(args::Ptr{Any}, length(args)::Cint)::Any
 end
 
 function _return_type(interp::AbstractInterpreter, t::DataType)

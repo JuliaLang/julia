@@ -42,13 +42,13 @@ emptymutable(s::IdSet{T}, ::Type{U}=T) where {T,U} = IdSet{U}()
 setop_eltype(s::IdSet, itrs...) = afoldl((T, i) -> promote_typejoin(T, eltype(i)), eltype(s), itrs...)
 copy(s::IdSet) = typeof(s)(s)
 
-haskey(s::IdSet, @nospecialize(key)) = ccall(:jl_idset_peek_bp, Int, (Any, Any, Any), s.list, s.idxs, key) != -1
+haskey(s::IdSet, @nospecialize(key)) = @_ccall(jl_idset_peek_bp(s.list::Any, s.idxs::Any, key::Any)::Int) != -1
 isempty(s::IdSet) = s.count == 0
 length(s::IdSet)  = s.count
 in(@nospecialize(x), s::IdSet) = haskey(s, x)
 function push!(s::IdSet{T}, @nospecialize(x)) where {T}
     x isa T || throw(KeyTypeError(T, x))
-    idx = ccall(:jl_idset_peek_bp, Int, (Any, Any, Any), s.list, s.idxs, x)
+    idx = @_ccall jl_idset_peek_bp(s.list::Any, s.idxs::Any, x::Any)::Int
     if idx >= 0
         s.list[idx + 1] = x
     else
@@ -60,18 +60,19 @@ function push!(s::IdSet{T}, @nospecialize(x)) where {T}
         else
             newidx = RefValue{Int}(0)
             newmax = RefValue{Csize_t}(s.max)
-            setfield!(s, :list, ccall(:jl_idset_put_key, Any, (Any, Any, Ptr{Csize_t}, Ptr{Int}), s.list, x, newmax, newidx))
+            setfield!(s, :list, @_ccall(jl_idset_put_key(s.list::Any, x::Any, newmax::Ptr{Csize_t},
+                                                         newidx::Ptr{Int})::Any))
             idx = newidx[]
             s.max = Int(newmax[])
         end
         @assert s.list[s.max] === x "unexpected object in bucket"
-        setfield!(s, :idxs, ccall(:jl_idset_put_idx, Any, (Any, Any, Int), s.list, s.idxs, idx))
+        setfield!(s, :idxs, @_ccall(jl_idset_put_idx(s.list::Any, s.idxs::Any, idx::Int)::Any))
         s.count += 1
     end
     s
 end
 function _pop!(s::IdSet, @nospecialize(x))
-    removed = ccall(:jl_idset_pop, Int, (Any, Any, Any), s.list, s.idxs, x)
+    removed = @_ccall jl_idset_pop(s.list::Any, s.idxs::Any, x::Any)::Int
     if removed != -1
         s.count -= 1
         while s.max > 0 && !isassigned(s.list, s.max)

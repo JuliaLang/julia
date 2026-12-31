@@ -163,8 +163,8 @@ end
 function _findsup(@nospecialize(sig::Type), mt::Union{Nothing,MethodTable}, world::UInt)
     min_valid = RefValue{UInt}(typemin(UInt))
     max_valid = RefValue{UInt}(typemax(UInt))
-    match = ccall(:jl_gf_invoke_lookup_worlds, Any, (Any, Any, UInt, Ptr{Csize_t}, Ptr{Csize_t}),
-                   sig, mt, world, min_valid, max_valid)::Union{MethodMatch, Nothing}
+    match = @ccall(jl_gf_invoke_lookup_worlds(sig::Any, mt::Any, world::UInt,
+                                              min_valid::Ptr{Csize_t}, max_valid::Ptr{Csize_t})::Any)::Union{MethodMatch, Nothing}
     valid_worlds = WorldRange(min_valid[], max_valid[])
     return match, valid_worlds
 end

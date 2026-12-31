@@ -40,7 +40,7 @@ function argtypes_to_type(argtypes::Vector{Any})
         return Tuple{resize!(types, nt)...}
     end
     # every parameter was checked above, so skip the checks and the splat of `apply_type`
-    return ccall(:jl_apply_tuple_type_v, Any, (Ptr{Any}, Csize_t), types, nt)
+    return @ccall jl_apply_tuple_type_v(types::Ptr{Any}, nt::Csize_t)::Any
 end
 
 function isknownlength(t::DataType)

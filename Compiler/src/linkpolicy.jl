@@ -117,7 +117,7 @@ function foreign_call_info(src::CodeInfo, x::Expr, in_callback::Bool)
     end
     if length(spec.args) == 1 # no explicit library
         library = JuliaRuntimeLibrary(symbol === nothing ? :default :
-                      ccall(:jl_foreignsymbol_library, Any, (Any,), symbol)::Symbol)
+                      @ccall(jl_foreignsymbol_library(symbol::Any)::Any)::Symbol)
     else
         lib = foreignsymbol_argextype(spec, 2, src)
         if lib isa Const

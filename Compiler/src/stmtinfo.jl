@@ -61,7 +61,7 @@ inference_proof(result::SemiConcreteResult) = something(result.proof, result.edg
 
 # Base.hash isn't available during bootstrap. Check signatures for equality on a hash hit:
 # all types without a stable hash, such as those containing a `Union`, hash to 0.
-edge_sig_hash(sig::Type) = ccall(:jl_type_hash, UInt, (Any,), sig)
+edge_sig_hash(sig::Type) = @ccall jl_type_hash(sig::Any)::UInt
 
 # Deduplicates pairs of a signature and its target, grouping the signatures by target. All
 # missing-method edges have the same target, so group those by signature hash instead.

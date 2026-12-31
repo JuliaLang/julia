@@ -209,10 +209,10 @@ end
 
 Core.DebugInfo(di::DebugInfoStream, nstmts::Int) =
     DebugInfo(something(di.def), di.linetable, Core.svec(di.edges...),
-        ccall(:jl_compress_codelocs, Any, (Int32, Any, Int), di.firstline, di.codelocs, nstmts)::String)
+        @ccall(jl_compress_codelocs(di.firstline::Int32, di.codelocs::Any, nstmts::Int)::Any)::String)
 
 function getdebugidx(debuginfo::DebugInfo, pc::Int)
-    ccall(:jl_uncompress1_codeloc, NTuple{3,Int32}, (Any, Int), debuginfo, pc)
+    @ccall jl_uncompress1_codeloc(debuginfo::Any, pc::Int)::NTuple{3,Int32}
 end
 
 function getdebugidx(debuginfo::DebugInfoStream, pc::Int)
@@ -263,12 +263,12 @@ function source_location(di::Union{DebugInfo,DebugInfoStream}, pc::Int)
         return SourceLocation(0,0,0,0,0,0)
     end
     @assert pc > 0 "no source for pc<=0"
-    (l1, c1) = ccall(:jl_cdi_firstxy, NTuple{2, Int32}, (Any, Int32), di, pc)
+    (l1, c1) = @ccall jl_cdi_firstxy(di::Any, pc::Int32)::NTuple{2, Int32}
     if c1 <= 0
         return SourceLocation(0,0,0,0,l1,0)
     end
-    (b1, b2) = ccall(:jl_cdi_bytespan, NTuple{2, Int32}, (Any, Int32), di, pc)
-    (l2, c2) = ccall(:jl_cdi_byte_to_xy, NTuple{2, Int32}, (Any, Int32), di, b2)
+    (b1, b2) = @ccall jl_cdi_bytespan(di::Any, pc::Int32)::NTuple{2, Int32}
+    (l2, c2) = @ccall jl_cdi_byte_to_xy(di::Any, b2::Int32)::NTuple{2, Int32}
     return SourceLocation(b1,b2,c1,c2,l1,l2)
 end
 

@@ -4,6 +4,7 @@ module Base
 
 Core._import(Base, Core, :_eval_import, :_eval_import, true)
 Core._import(Base, Core, :_eval_using, :_eval_using, true)
+Core._import(Base, Core, Symbol("@_ccall"), Symbol("@_ccall"), true)
 
 using .Core.Intrinsics, .Core.IR
 import .Core: JULIA_EDITIONS, OLDEST_EDITION, FLISP_EDITION, EXPERIMENTAL_EDITION
@@ -22,9 +23,10 @@ function include(mod::Module, path::String)
     else
         setfield!(_included_files, :size, (lenp1,))
     end
-    Core.memoryrefset!(Core.memoryref(_included_files.ref, lenp1), (mod, ccall(:jl_prepend_cwd, Any, (Any,), path)), :not_atomic, true)
+    Core.memoryrefset!(Core.memoryref(_included_files.ref, lenp1), (mod, @_ccall(jl_prepend_cwd(
+        path::Any)::Any)), :not_atomic, true)
     Core.println(path)
-    ccall(:jl_uv_flush, Nothing, (Ptr{Nothing},), Core.io_pointer(Core.stdout))
+    @_ccall jl_uv_flush(Core.io_pointer(Core.stdout)::Ptr{Nothing})::Nothing
     Core.include(mod, path)
 end
 include(path::String) = include(Base, path)
@@ -36,8 +38,8 @@ end
 (this::IncludeInto)(fname::AbstractString) = include(this.m, fname)
 
 # from now on, this is now a top-module for resolving syntax
-const is_primary_base_module = ccall(:jl_module_parent, Ref{Module}, (Any,), Base) === Core.Main
-ccall(:jl_set_istopmod, Cvoid, (Any, Bool), Base, is_primary_base_module)
+const is_primary_base_module = @_ccall(jl_module_parent(Base::Any)::Ref{Module}) === Core.Main
+@_ccall jl_set_istopmod(Base::Any, is_primary_base_module::Bool)::Cvoid
 
 # The @inline/@noinline macros that can be applied to a function declaration are not available
 # until after array.jl, and so we will mark them within a function body instead.
@@ -144,7 +146,7 @@ import Core: @doc, @__doc__, WrappedException, @int128_str, @uint128_str, @big_s
 # Export list
 include("exports.jl")
 
-_topmod(m::Module) = ccall(:jl_base_relative_to, Any, (Any,), m)::Module
+_topmod(m::Module) = @_ccall(jl_base_relative_to(m::Any)::Any)::Module
 
 # core docsystem
 include("docs/core.jl")
@@ -176,7 +178,7 @@ import Core: String
 # For OS specific stuff
 # We need to strcat things here, before strings are really defined
 function strcat(x::String, y::String)
-    out = ccall(:jl_alloc_string, Ref{String}, (Int,), Core.sizeof(x) + Core.sizeof(y))
+    out = @_ccall jl_alloc_string((Core.sizeof(x) + Core.sizeof(y))::Int)::Ref{String}
     gc_x = @_gc_preserve_begin(x)
     gc_y = @_gc_preserve_begin(y)
     gc_out = @_gc_preserve_begin(out)
@@ -200,7 +202,7 @@ but it may change arbitrarily across system reboots or suspensions.
 
 (Although the returned time is always in nanoseconds, the timing resolution is platform-dependent.)
 """
-time_ns() = ccall(:jl_hrtime, UInt64, ())
+time_ns() = @_ccall jl_hrtime()::UInt64
 
 # A warning to be interpolated in the docstring of every dangerous mutating function in Base, see PR #50824
 const _DOCS_ALIASING_WARNING = """
@@ -378,7 +380,7 @@ function normalized_edition(v::Tuple{Int, Int})
     return OLDEST_EDITION
 end
 const LATEST_EDITION = normalized_edition(
-    (Int(ccall(:jl_ver_major, Int32, ())), Int(ccall(:jl_ver_minor, Int32, ()))))
+    (Int(@_ccall(jl_ver_major()::Int32)), Int(@_ccall(jl_ver_minor()::Int32))))
 
 BUILDROOT::String = ""
 DATAROOT::String = ""
@@ -422,7 +424,7 @@ Core._setlowerer!(fl_lower)
 
 # Ensure this file is also tracked
 @assert !isassigned(_included_files, 1)
-_included_files[1] = (@__MODULE__, ccall(:jl_prepend_cwd, Any, (Any,), "Base_compiler.jl"))
+_included_files[1] = (@__MODULE__, @_ccall(jl_prepend_cwd("Base_compiler.jl"::Any)::Any))
 
 end # module Base
 using .Base

@@ -784,24 +784,24 @@ end
 
 macro trace_compile(ex)
     quote
-        ccall(:jl_force_trace_compile_timing_enable, Cvoid, ())
+        @ccall jl_force_trace_compile_timing_enable()::Cvoid
         @__tryfinally(
             # try
             $(esc(ex)),
             # finally
-            ccall(:jl_force_trace_compile_timing_disable, Cvoid, ())
+            @ccall jl_force_trace_compile_timing_disable()::Cvoid
         )
     end
 end
 
 macro trace_dispatch(ex)
     quote
-        ccall(:jl_force_trace_dispatch_enable, Cvoid, ())
+        @ccall jl_force_trace_dispatch_enable()::Cvoid
         @__tryfinally(
             # try
             $(esc(ex)),
             # finally
-            ccall(:jl_force_trace_dispatch_disable, Cvoid, ())
+            @ccall jl_force_trace_dispatch_disable()::Cvoid
         )
     end
 end

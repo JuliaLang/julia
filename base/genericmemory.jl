@@ -208,7 +208,8 @@ function unsafe_copyto!(dest::MemoryRef{T}, src::MemoryRef{T}, n) where {T}
         @_gc_preserve_end tdest
         @_gc_preserve_end tsrc
     else
-        ccall(:jl_genericmemory_copyto, Cvoid, (Any, Ptr{Cvoid}, Any, Ptr{Cvoid}, Int), dest.mem, dest.ptr_or_offset, src.mem, src.ptr_or_offset, Int(n))
+        @_ccall jl_genericmemory_copyto(dest.mem::Any, dest.ptr_or_offset::Ptr{Cvoid}, src.mem::Any,
+                                        src.ptr_or_offset::Ptr{Cvoid}, Int(n)::Int)::Cvoid
     end
     return dest
 end

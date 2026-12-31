@@ -15,11 +15,11 @@ debug_method_invalidation(onoff::Bool) =
 
 # Immutable structs for different categories of state data
 # The linkage blob owning `v`, or typemax(UInt) if it is in no image.
-external_blob_index(@nospecialize(v)) = ccall(:jl_external_blob_index, Csize_t, (Any,), v)
+external_blob_index(@nospecialize(v)) = @ccall jl_external_blob_index(v::Any)::Csize_t
 
 # Check whether `image` and its dependencies have no replaced bindings, allowing
 # fast validation. For an unknown image, check all images.
-image_deps_unreplaced(image::UInt) = ccall(:jl_linkage_blob_deps_replaced, Cint, (Csize_t,), image) == 0
+image_deps_unreplaced(image::UInt) = @ccall(jl_linkage_blob_deps_replaced(image::Csize_t)::Cint) == 0
 
 struct VerifyMethodInitialState
     codeinst::CodeInstance
@@ -201,7 +201,7 @@ function needs_instrumentation(codeinst::CodeInstance, mi::MethodInstance, def::
             isdefined(codeinst, :debuginfo) && should_instrument(def.module, codeinst.debuginfo)
             # Compatible image code already has the requested counters.
             # Allocation tracking still needs fresh instrumentation.
-            if JLOptions().malloc_log == 0 && ccall(:jl_codeinst_coverage_compatible, Cint, (Any,), codeinst) != 0
+            if JLOptions().malloc_log == 0 && @ccall(jl_codeinst_coverage_compatible(codeinst::Any)::Cint) != 0
                 return false
             end
             return true
@@ -603,7 +603,7 @@ function method_in_image_deps(m::Method, image::UInt)
     image == typemax(UInt) && return false # code of no image had no worker
     blob = external_blob_index(m)
     blob == typemax(UInt) && return false # a method of no image
-    return ccall(:jl_linkage_blob_dep_world, Csize_t, (Csize_t, Csize_t), image, blob) != 0
+    return @ccall(jl_linkage_blob_dep_world(image::Csize_t, blob::Csize_t)::Csize_t) != 0
 end
 
 # Return the world since which every method in `mt` that could match `sig` has been present,
@@ -611,12 +611,12 @@ end
 function sig_contributors_world(@nospecialize(sig), mt::Core.MethodTable, image::UInt)
     _jl_debug_method_invalidation[] === nothing || return UInt(0)
     image == typemax(UInt) && return UInt(0)
-    return ccall(:jl_sig_contributors_world, Csize_t, (Any, Any, Csize_t), sig, mt, image)
+    return @ccall jl_sig_contributors_world(sig::Any, mt::Any, image::Csize_t)::Csize_t
 end
 
 function promote_mi_to_current(mi::Union{Nothing,MethodInstance}, minworld::UInt, world::UInt)
     if mi isa MethodInstance
-        ccall(:jl_promote_mi_to_current, Cvoid, (Any, UInt, UInt), mi, minworld, world)
+        @ccall jl_promote_mi_to_current(mi::Any, minworld::UInt, world::UInt)::Cvoid
     end
     nothing
 end
@@ -975,5 +975,5 @@ end
 # Wrapper to call insert_backedges in typeinf_world for external calls
 function insert_backedges_typeinf(internal_methods::Vector{Any})
     args = Any[insert_backedges, internal_methods]
-    return ccall(:jl_call_in_typeinf_world, Any, (Ptr{Any}, Cint), args, length(args))
+    return @ccall jl_call_in_typeinf_world(args::Ptr{Any}, length(args)::Cint)::Any
 end

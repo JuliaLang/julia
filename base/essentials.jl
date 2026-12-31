@@ -185,11 +185,11 @@ macro isdefined(s::Symbol)
     return Expr(:escape, Expr(:isdefined, s))
 end
 
-_nameof(m::Module) = ccall(:jl_module_name, Ref{Symbol}, (Any,), m)
+_nameof(m::Module) = @_ccall jl_module_name(m::Any)::Ref{Symbol}
 
 function _is_internal(__module__)
     return _nameof(__module__) === :Base ||
-      _nameof(ccall(:jl_base_relative_to, Any, (Any,), __module__)::Module) === :Compiler
+      _nameof(@_ccall(jl_base_relative_to(__module__::Any)::Any)::Module) === :Compiler
 end
 
 # can be used in place of `@assume_effects :total` (supposed to be used for bootstrapping)
@@ -416,7 +416,7 @@ julia> nameof(Base.Broadcast)
 :Broadcast
 ```
 """
-nameof(m::Module) = (@_total_meta; ccall(:jl_module_name, Ref{Symbol}, (Any,), m))
+nameof(m::Module) = (@_total_meta; @_ccall(jl_module_name(m::Any)::Ref{Symbol}))
 
 typeof(function iterate end).name.constprop_heuristic = Core.ITERATE_HEURISTIC
 
@@ -612,7 +612,7 @@ end
 
 # remove concrete constraint on diagonal TypeVar if it comes from troot
 function widen_diagonal(@nospecialize(t), troot::UnionAll)
-    return ccall(:jl_widen_diagonal, Any, (Any, Any), t, troot)
+    return @_ccall jl_widen_diagonal(t::Any, troot::Any)::Any
 end
 
 function isvarargtype(@nospecialize(t))
@@ -771,8 +771,8 @@ cconvert(::Type{<:Ptr}, x) = x # but defer the conversion to Ptr to unsafe_conve
 unsafe_convert(::Type{T}, x::T) where {T} = x # unsafe_convert (like convert) defaults to assuming the convert occurred
 unsafe_convert(::Type{T}, x::T) where {T<:Ptr} = x  # to resolve ambiguity with the next method
 unsafe_convert(::Type{P}, x::Ptr) where {P<:Ptr} = convert(P, x)
-unsafe_convert(::Type{Ptr{UInt8}}, s::String) = ccall(:jl_string_ptr, Ptr{UInt8}, (Any,), s)
-unsafe_convert(::Type{Ptr{Int8}}, s::String) = ccall(:jl_string_ptr, Ptr{Int8}, (Any,), s)
+unsafe_convert(::Type{Ptr{UInt8}}, s::String) = @_ccall jl_string_ptr(s::Any)::Ptr{UInt8}
+unsafe_convert(::Type{Ptr{Int8}}, s::String) = @_ccall jl_string_ptr(s::Any)::Ptr{Int8}
 
 # We don't add any _reinterpret methods until we include reinterpretarray.jl,
 # but defining the function up front avoids a whole lot of invalidations when we
@@ -1339,7 +1339,7 @@ julia> .![true false true]
 
 length(a::Array{T,1}) where {T} = getfield(getfield(a, :size), 1)
 const C_NULL = bitcast(Ptr{Cvoid}, 0)
-has_typevar(@nospecialize(t), v::TypeVar) = ccall(:jl_has_typevar, Int32, (Any, Any), t, v) !== Int32(0)
+has_typevar(@nospecialize(t), v::TypeVar) = @_ccall(jl_has_typevar(t::Any, v::Any)::Int32) !== Int32(0)
 
 # Check whether all type parameters are constrained by fields or other constrained tvars.
 # `tvars` must be ordered from outermost to innermost `UnionAll`.
@@ -1399,12 +1399,12 @@ function _defaultctor_typeinfo(@nospecialize(ty::Type))
         ua = (ua::UnionAll).body
         i = i + 1
     end
-    fts = ccall(:jl_get_fieldtypes, Any, (Any,), dt)::Core.SimpleVector
+    fts = @_ccall(jl_get_fieldtypes(dt::Any)::Any)::Core.SimpleVector
     return dt, tvars, fts
 end
 
 function _is_all_underscore(s::Symbol)
-    p = ccall(:jl_symbol_name, Ptr{UInt8}, (Any,), s)
+    p = @_ccall jl_symbol_name(s::Any)::Ptr{UInt8}
     c = pointerref(p, 1, 1)
     i = 1
     while c === 0x5f
@@ -1437,7 +1437,7 @@ function _defaultctors(@nospecialize(ty), functionloc)
     nany = 0
     while i !== n + 1
         @inbounds argnames[i + 1] = let n = names[i]::Symbol
-            _is_all_underscore(n) ? ccall(:jl_gensym, Ref{Symbol}, ()) : n
+            _is_all_underscore(n) ? @_ccall(jl_gensym()::Ref{Symbol}) : n
         end
         if fts[i] === Any
             nany = nany + 1
@@ -1471,8 +1471,8 @@ function _defaultctors(@nospecialize(ty), functionloc)
         new_expr = Expr(:new, new_args...)
         lambda = Expr(:lambda, argnames,
             Expr(:block, functionloc, Expr(:return, new_expr)))
-        ci = ccall(:jl_lower, Any, (Any, Any, UInt, Int32, Any),
-                   mod, lambda, sub_int(UInt(0), UInt(1)), Int32(0), functionloc)[1]
+        ci = @_ccall(jl_lower(mod::Any, lambda::Any, sub_int(UInt(0), UInt(1))::UInt,
+                              Int32(0)::Int32, functionloc::Any)::Any)[1]
 
         # Build argdata: svec(svec(Type{ty}, ft1, ft2, ...), svec(tvars...), functionloc)
         atypes_arr = Array{Any,1}(Core.undef, n + 1)
@@ -1485,8 +1485,7 @@ function _defaultctors(@nospecialize(ty), functionloc)
         outer_atypes = Core.svec(atypes_arr...)
         outer_tvars = Core.svec(tvars...)
         argdata = Core.svec(outer_atypes, outer_tvars, functionloc)
-        ccall(:jl_method_def, Any, (Any, Ptr{Nothing}, Any, Any),
-              argdata, C_NULL, ci, mod)
+        @_ccall jl_method_def(argdata::Any, C_NULL::Ptr{Nothing}, ci::Any, mod::Any)::Any
 
         # For non-parametric types where all fields are Any, outer constructor suffices
         if nparams === 0
@@ -1539,8 +1538,8 @@ function _defaultctors(@nospecialize(ty), functionloc)
     body_args[nstmts] = Expr(:return, Expr(:new, argnames[1], new_args...))
     lambda = Expr(:lambda, argnames,
         Expr(:block, functionloc, body_args...))
-    ci = ccall(:jl_lower, Any, (Any, Any, UInt, Int32, Any),
-               mod, lambda, sub_int(UInt(0), UInt(1)), Int32(0), functionloc)[1]
+    ci = @_ccall(jl_lower(mod::Any, lambda::Any, sub_int(UInt(0), UInt(1))::UInt, Int32(0)::Int32,
+                          functionloc::Any)::Any)[1]
 
     # Build argdata: svec(svec(UnionAll...Type{dt}..., Any, Any, ...), svec(), functionloc)
     inner_atypes_arr = Array{Any,1}(Core.undef, n + 1)
@@ -1559,8 +1558,7 @@ function _defaultctors(@nospecialize(ty), functionloc)
     inner_atypes = Core.svec(inner_atypes_arr...)
     inner_tvars = Core.svec()
     argdata = Core.svec(inner_atypes, inner_tvars, functionloc)
-    ccall(:jl_method_def, Any, (Any, Ptr{Nothing}, Any, Any),
-          argdata, C_NULL, ci, mod)
+    @_ccall jl_method_def(argdata::Any, C_NULL::Ptr{Nothing}, ci::Any, mod::Any)::Any
     return
 end
 

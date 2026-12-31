@@ -11,7 +11,7 @@ Call `memcpy` from the C standard library.
 """
 function memcpy(dst::Ptr, src::Ptr, n::Integer)
     @_terminates_globally_meta
-    ccall(:memcpy, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), dst, src, n)
+    @_ccall memcpy(dst::Ptr{Cvoid}, src::Ptr{Cvoid}, n::Csize_t)::Ptr{Cvoid}
 end
 
 """
@@ -25,7 +25,7 @@ Call `memmove` from the C standard library.
 """
 function memmove(dst::Ptr, src::Ptr, n::Integer)
     @_terminates_globally_meta
-    ccall(:memmove, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), dst, src, n)
+    @_ccall memmove(dst::Ptr{Cvoid}, src::Ptr{Cvoid}, n::Csize_t)::Ptr{Cvoid}
 end
 
 """
@@ -39,7 +39,7 @@ Call `memset` from the C standard library.
 """
 function memset(p::Ptr, val, n::Integer)
     @_terminates_globally_meta
-    ccall(:memset, Ptr{Cvoid}, (Ptr{Cvoid}, Cint, Csize_t), p, val, n)
+    @_ccall memset(p::Ptr{Cvoid}, val::Cint, n::Csize_t)::Ptr{Cvoid}
 end
 
 """
@@ -53,5 +53,5 @@ Call `memcmp` from the C standard library.
 """
 function memcmp(a::Ptr, b::Ptr, n::Integer)
     @_terminates_globally_meta
-    ccall(:memcmp, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), a, b, n % Csize_t) % Int
+    @_ccall(memcmp(a::Ptr{Cvoid}, b::Ptr{Cvoid}, (n % Csize_t)::Csize_t)::Cint) % Int
 end
