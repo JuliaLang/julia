@@ -200,4 +200,34 @@ end
     @test met isa PartialOpaque && Compiler.is_lattice_equal(𝕃, met, po)
 end
 
+@testset "tmeet of PartialStruct" begin
+    # tmeet on PartialStruct tuples must satisfy tmeet(L, v, t) ⊑ t while preserving field info
+    𝕃 = Compiler.typeinf_lattice(Compiler.NativeInterpreter())
+    ps_va = PartialStruct(𝕃, Tuple{Int, Vararg{Any}}, Union{Nothing,Bool}[false, nothing], Any[Const(1), Vararg{Any}])
+    let met = Compiler.tmeet(𝕃, ps_va, Tuple{Int, String})
+        @test widenconst(met) === Tuple{Int, String}
+        @test met isa PartialStruct && met.fields[1] === Const(1)
+    end
+    let met = Compiler.tmeet(𝕃, ps_va, Tuple{Int, Vararg{Int}})
+        @test widenconst(met) === Tuple{Int, Vararg{Int}}
+        @test met isa PartialStruct && met.fields[1] === Const(1)
+    end
+    ps_pair = PartialStruct(𝕃, Tuple{Int, Any}, Union{Nothing,Bool}[false, false], Any[Const(1), Any])
+    let met = Compiler.tmeet(𝕃, ps_pair, Tuple{T, T} where T)
+        @test widenconst(met) === Tuple{Int, Int}
+        @test met isa PartialStruct && met.fields[1] === Const(1)
+    end
+    ps_triple = PartialStruct(𝕃, Tuple{Int, Any, Any}, Union{Nothing,Bool}[false, false, false], Any[Const(1), Any, Any])
+    let T3 = Tuple{Int, T, T} where T,
+        met = Compiler.tmeet(𝕃, ps_triple, T3)
+        @test widenconst(met) == T3
+        @test met isa PartialStruct && met.fields[1] === Const(1)
+    end
+    ps_type = PartialStruct(𝕃, Tuple{Type, Int}, Union{Nothing,Bool}[false, false], Any[Type{Int}, Const(1)])
+    let met = Compiler.tmeet(𝕃, ps_type, Tuple{DataType, Int})
+        @test widenconst(met) === Tuple{DataType, Int}
+        @test met isa PartialStruct && met.fields[2] === Const(1)
+    end
+end
+
 end # module lattice
