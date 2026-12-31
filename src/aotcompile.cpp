@@ -2312,6 +2312,10 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
 #ifdef _COMPILER_MSAN_ENABLED_
     Options.EmulatedTLS = false; // a workaround for the JIT; the linker and loader support TLS
 #endif
+    // the JIT traps after calls that do not return in its ELF objects on Windows (see
+    // createTargetMachine); in COFF objects LLVM keeps such calls from ending a function itself
+    if (TheTriple.isOSWindows())
+        Options.TrapUnreachable = false;
     std::unique_ptr<TargetMachine> SourceTM(
         jl_ExecutionEngine->getTarget().createTargetMachine(
             TheTriple,

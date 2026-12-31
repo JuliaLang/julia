@@ -461,3 +461,28 @@ end
     wait(p)
     @test finished && success(p)
 end
+
+# Windows looks up the unwind info of a frame by its return address. A call that does not return
+# could be the last instruction of a JIT-compiled function, so that its return address had no
+# function table entry, and an exception raised in the callee (e.g. a safepoint fault while it
+# allocates the exception) killed the process.
+@static if Sys.iswindows() && Sys.ARCH === :x86_64
+@noinline fails_typeassert(x) = x::Int
+@testset "return addresses of calls that do not return have unwind entries" begin
+    function_entry(addr) = ccall((:RtlLookupFunctionEntry, "kernel32"), Ptr{UInt32},
+                                 (UInt, Ref{UInt64}, Ptr{Cvoid}), addr, Ref{UInt64}(0), C_NULL)
+    bt = try
+        fails_typeassert(1.0)
+    catch
+        catch_backtrace()
+    end
+    i = findfirst(ip -> ip isa Ptr{Cvoid} &&
+                  any(fr -> fr.func === :fails_typeassert, lookup(ip)), bt)
+    @test i !== nothing
+    if i !== nothing
+        call_ip = UInt(bt[i]) # a backtrace holds the return address minus one
+        @test function_entry(call_ip) != C_NULL
+        @test function_entry(call_ip + 1) == function_entry(call_ip)
+    end
+end
+end
