@@ -9674,6 +9674,13 @@ end
     @test !Compiler.is_nothrow(Base.infer_effects((Some{Type{Memory{T}} where T},)) do s
         Core.sizeof(s.value)
     end)
+    # sizeof_tfunc must not infer Union{} for non-inline Union reps on TypeEq arguments
+    for U in (Union{Tuple{T}, Tuple{Float64}} where Int<:T<:Int,
+              Union{Tuple{Union{Int, Float64}}, Tuple{Char}})
+        @test Base.infer_return_type((Some{Type{U}},)) do s
+            Core.sizeof(s.value)
+        end === Int
+    end
 end
 
 end # module inference
