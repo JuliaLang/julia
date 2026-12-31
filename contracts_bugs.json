@@ -179,6 +179,66 @@
         "stdlib/ArgTools"
       ],
       "bugs_added": 110
+    },
+    {
+      "wave": 4,
+      "example_files": [
+        "contrib/contracts_examples/wave4_base_loading_sys.jl",
+        "contrib/contracts_examples/wave4_base_concurrency.jl",
+        "contrib/contracts_examples/wave4_base_broadcast_reflect_show.jl",
+        "contrib/contracts_examples/wave4_base_float_math_c.jl",
+        "contrib/contracts_examples/wave4_lowering_syntax_deep.jl",
+        "contrib/contracts_examples/wave4_compiler_deep.jl"
+      ],
+      "scope": [
+        "base/loading.jl",
+        "base/precompilation.jl",
+        "base/binaryplatforms.jl",
+        "base/env.jl",
+        "base/cmd.jl",
+        "base/file.jl",
+        "base/stat.jl",
+        "base/sysinfo.jl",
+        "base/path.jl",
+        "base/lock.jl",
+        "base/asyncevent.jl",
+        "base/task.jl",
+        "base/asyncmap.jl",
+        "base/threadingconstructs.jl",
+        "base/scopedvalues.jl",
+        "base/cancellation.jl",
+        "base/broadcast.jl",
+        "base/abstractarray.jl",
+        "base/abstractarraymath.jl",
+        "base/multidimensional.jl",
+        "base/reshapedarray.jl",
+        "base/arrayshow.jl",
+        "base/show.jl",
+        "base/errorshow.jl",
+        "base/reflection.jl",
+        "base/methodshow.jl",
+        "base/Enums.jl",
+        "base/cartesian.jl",
+        "base/div.jl",
+        "base/twiceprecision.jl",
+        "base/special/pow.jl",
+        "base/special/trig.jl",
+        "base/irrationals.jl",
+        "base/fastmath.jl",
+        "JuliaLowering/src/desugaring.jl",
+        "JuliaLowering/src/macro_expansion.jl",
+        "JuliaLowering/src/syntax_macros.jl",
+        "JuliaLowering/src/linear_ir.jl",
+        "JuliaLowering/src/validation.jl",
+        "JuliaSyntax/src/",
+        "Compiler/src/tfuncs.jl",
+        "Compiler/src/typeinfer.jl",
+        "Compiler/src/abstractinterpretation.jl",
+        "Compiler/src/typelattice.jl",
+        "Compiler/src/ssair/verify.jl",
+        "src/sys.c"
+      ],
+      "bugs_added": 84
     }
   ],
   "bugs": [
@@ -212,7 +272,8 @@
           "https://github.com/JuliaLang/julia/issues/56193"
         ],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -246,7 +307,8 @@
           "https://github.com/JuliaLang/julia/pull/66136"
         ],
         "notes": "Novel. Keno's `fix/cfg-simplify-phi-edges` (superseded by #66136) fixed interference across chained empty blocks, and `fix/compact-dead-use-count` fixed dead-code compaction; neither touches line 2804 `p > 2` in cfg_simplify!.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -276,7 +338,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not in JuliaLang/julia open issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -311,7 +374,8 @@
           "https://github.com/JuliaLang/julia/issues/44698"
         ],
         "notes": "Novel (#48172/#44698 were invalid non-strict-weak-order comparators; here the comparator is valid `Forward` and `Perm` is a public `Base.Order` type with unchecked indices).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -340,8 +404,11 @@
         "keno_ai_bugs_list": false,
         "keno_branch": null,
         "related_issues": [],
-        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "notes": "Covered by open PR #66161 (`sort: Fix too small scratch space in partialsort!`).",
+        "last_checked": "2026-12-31",
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/66161"
+        ]
       }
     },
     {
@@ -372,7 +439,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -407,7 +475,8 @@
           "https://github.com/KenoAIStaging/julia/tree/fix/new-raw-substring-start-inside-character"
         ],
         "notes": "Partially known: #64144 (OPEN) reports `iterate`/`collect` BoundsError on truncated `raw_substring`, and Keno's `fix/new-raw-substring-start-inside-character` covers `length`. Neither identifies the critical 3-byte heap buffer underflow in `reverse(::SubString{String})`.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -437,7 +506,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -469,7 +539,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -500,7 +571,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -531,7 +603,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -561,7 +634,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Keno's `fix/new-tryparse-annotatedstring-invalid-utf8` is unrelated.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -592,7 +666,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -624,7 +699,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Keno's `fix/new-compiler-oldssavalue-constant` is unrelated (quotes constants of marker types).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -656,7 +732,8 @@
           "https://github.com/KenoAIStaging/julia/tree/fix/bounded-min-set"
         ],
         "notes": "Novel. Keno's `fix/bounded-min-set` fixes a separate bug losing elements from BitSetBoundedMinPrioritySet.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -686,7 +763,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -717,7 +795,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -750,7 +829,8 @@
           "https://github.com/KenoAIStaging/julia/tree/fix/domtree-catch-pred"
         ],
         "notes": "Novel. #66074 and `fix/domtree-catch-pred` touched catch predecessors in domtree/tests, not `naive_idoms`.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -780,7 +860,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -818,7 +899,8 @@
           "https://github.com/JuliaLang/julia/issues/65877"
         ],
         "notes": "`intersect(::StepRange, ::StepRange)` overflow is tracked in #47577 / #64123 and fixed in Keno's List #7 (`fix/issue-47577-steprange-intersect-overflow`). The `checked_length` `typemin(Int)` step InexactError sub-bug is untracked.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -848,7 +930,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -878,7 +961,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -908,7 +992,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -938,7 +1023,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -970,8 +1056,11 @@
         "related_issues": [
           "https://github.com/JuliaLang/julia/issues/64164"
         ],
-        "notes": "Novel. #64164 (CLOSED) was a different EOF bug in the appending path.",
-        "last_checked": "2026-12-31"
+        "notes": "Covered by open PR #64304 (`iobuffer: strip empty-line newline in copyline into buffer middle`).",
+        "last_checked": "2026-12-31",
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/64304"
+        ]
       }
     },
     {
@@ -1003,7 +1092,8 @@
           "https://github.com/KenoAIStaging/julia/tree/fix/new-logical-index-trailing-dims-offset-vector"
         ],
         "notes": "Novel. Keno's `fix/new-logical-index-trailing-dims-offset-vector` is a different bug with trailing singleton dims on offset vectors.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -1032,8 +1122,11 @@
         "keno_ai_bugs_list": false,
         "keno_branch": null,
         "related_issues": [],
-        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "notes": "Covered by open PR #64772 (`permuteddimsarray: copy in linear order in copyto! for differently shaped sources`).",
+        "last_checked": "2026-12-31",
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/64772"
+        ]
       }
     },
     {
@@ -1073,8 +1166,11 @@
           "https://github.com/JuliaLang/julia/issues/64130",
           "https://github.com/JuliaLang/julia/pull/63399"
         ],
-        "notes": "Range `searchsorted*` overflow/empty-range issues relate to #64130 / #63399; `BoolOptimization` wrong return, `BracketedSort` empty range crash, and `accumulate.jl` missing dim check are untracked.",
-        "last_checked": "2026-12-31"
+        "notes": "`partialsort!` empty range & range `searchsorted` covered by open PR #65153 (and #64130); `cumsum!(..., dims=2)` remains untracked.",
+        "last_checked": "2026-12-31",
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/65153"
+        ]
       }
     },
     {
@@ -1104,7 +1200,8 @@
         "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/issue-65807-partition-overflow",
         "related_issues": [],
         "notes": "Tracked in #65807 (OPEN) and fixed in Keno's list (`fix/issue-65807-partition-overflow`). Our MWE also demonstrates OOB heap read through safe SubArray indexing on offset vectors.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -1138,7 +1235,8 @@
           "https://github.com/JuliaLang/julia/issues/64524"
         ],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -1170,7 +1268,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -1203,7 +1302,8 @@
           "https://github.com/JuliaLang/julia/issues/50380"
         ],
         "notes": "Novel. #55814/#50380 are closed older integer `isapprox` issues.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -1233,7 +1333,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -1265,7 +1366,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -1295,7 +1397,8 @@
         "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/issue-65805-iterators-drop-drop-count",
         "related_issues": [],
         "notes": "Tracked in #65805 and fixed in Keno's list (`fix/issue-65805-iterators-drop-drop-count`).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -1326,7 +1429,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -1355,8 +1459,11 @@
         "keno_ai_bugs_list": false,
         "keno_branch": null,
         "related_issues": [],
-        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "notes": "Covered by open PR #66162 (`namedtuple: Fix merge with a zip of repeated keys or unequal lengths`).",
+        "last_checked": "2026-12-31",
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/66162"
+        ]
       }
     },
     {
@@ -1385,8 +1492,11 @@
         "keno_ai_bugs_list": false,
         "keno_branch": null,
         "related_issues": [],
-        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "notes": "Covered by open PR #64457 (`regex: throw OverflowError for a too-large group number in s\"\\N\"`).",
+        "last_checked": "2026-12-31",
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/64457"
+        ]
       }
     },
     {
@@ -1416,7 +1526,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -1446,7 +1557,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -1476,7 +1588,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -1506,7 +1619,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -1536,7 +1650,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Keno's `fix/copyuntil-iolock` fixes a stream deadlock, not this overwrite bug.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -1568,7 +1683,8 @@
           "https://github.com/KenoAIStaging/julia/tree/fix/issue-30740-slice-eltype"
         ],
         "notes": "Novel for Bool logical range indexing (`fix/issue-30740-slice-eltype` addresses non-Int integer element types on Slice/IdentityUnitRange).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -1598,8 +1714,11 @@
         "keno_ai_bugs_list": false,
         "keno_branch": null,
         "related_issues": [],
-        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "notes": "Covered by open PR #66173 (`path: Fix joinpath for a vector that does not start at index 1`).",
+        "last_checked": "2026-12-31",
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/66173"
+        ]
       }
     },
     {
@@ -1628,8 +1747,11 @@
         "keno_ai_bugs_list": false,
         "keno_branch": null,
         "related_issues": [],
-        "notes": "Known open issue #66207; not in KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "notes": "Tracked in open issue #66207 and covered by open PR #66208.",
+        "last_checked": "2026-12-31",
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/66208"
+        ]
       }
     },
     {
@@ -1660,7 +1782,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -1690,7 +1813,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -1720,7 +1844,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -1752,7 +1877,8 @@
           "https://github.com/JuliaLang/julia/issues/55244"
         ],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -1782,7 +1908,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -1816,7 +1943,8 @@
           "https://github.com/KenoAIStaging/julia/tree/fix/enternode-scope-use"
         ],
         "notes": "Novel in Compiler.jl. Keno's `fix/enternode-scope-use` only patched `src/codegen.cpp` and did NOT touch `Compiler/src/utilities.jl` (`foreach_ssavalue_use`).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -1847,7 +1975,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -1877,7 +2006,8 @@
         "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/escape-missed-escapes",
         "related_issues": [],
         "notes": "Partially fixed in Keno's `fix/escape-missed-escapes` (adds `add_escape_change!(astate, args[2], ⊤)` for the closure `f`), but Keno's patch STILL leaves `args[3]` (`obj` itself, passed to `f(obj)`) unescaped!",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -1911,7 +2041,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -1941,7 +2072,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -1972,7 +2104,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -2002,7 +2135,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Sibling of BUG-019 (`tuple_tfunc`); not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -2032,7 +2166,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -2062,7 +2197,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -2092,7 +2228,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -2124,7 +2261,8 @@
           "https://github.com/JuliaLang/julia/issues/64985"
         ],
         "notes": "Novel. #64985 is a separate vararg bug in `@nospecializeinfer`.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -2155,7 +2293,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -2186,7 +2325,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/LinearAlgebra.jl, JuliaLang/julia, or KenoAIStaging/julia.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -2216,7 +2356,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaSparse/SparseArrays.jl, JuliaLang/julia, or KenoAIStaging/julia.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -2248,7 +2389,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaSparse/SparseArrays.jl, JuliaLang/julia, or KenoAIStaging/julia.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -2279,7 +2421,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaSparse/SparseArrays.jl, JuliaLang/julia, or KenoAIStaging/julia.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -2309,7 +2452,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaSparse/SparseArrays.jl or KenoAIStaging/julia.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -2339,7 +2483,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaSparse/SparseArrays.jl or KenoAIStaging/julia.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -2369,7 +2514,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/LinearAlgebra.jl or KenoAIStaging/julia.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -2400,7 +2546,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/LinearAlgebra.jl or KenoAIStaging/julia.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -2430,7 +2577,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/LinearAlgebra.jl or KenoAIStaging/julia.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -2461,7 +2609,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/LinearAlgebra.jl or KenoAIStaging/julia.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -2492,7 +2641,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/LinearAlgebra.jl or KenoAIStaging/julia.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -2525,7 +2675,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaSparse/SparseArrays.jl or KenoAIStaging/julia.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -2559,7 +2710,8 @@
           "https://github.com/JuliaLang/julia/pull/66230"
         ],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149; Keno's Printf PRs #66230/#66198 are BigFloat/%p fixes).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -2590,7 +2742,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -2620,8 +2773,11 @@
         "keno_ai_bugs_list": false,
         "keno_branch": null,
         "related_issues": [],
-        "notes": "Known open issue #64173 (not in KenoAIStaging/julia). Our report additionally confirms the `@inbounds d[0]` OOB read under `--check-bounds=yes` and `isequal_normalized(\"a\\u0301\", \"aa\", stripmark=true) == true`.",
-        "last_checked": "2026-12-31"
+        "notes": "Tracked in open issue #64173 and covered by open PR #64457 (`Unicode: handle stripped combining marks in isequal_normalized`).",
+        "last_checked": "2026-12-31",
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/64457"
+        ]
       }
     },
     {
@@ -2655,7 +2811,8 @@
           "https://github.com/JuliaIO/Tar.jl/issues/204"
         ],
         "notes": "Novel. Not specifically tracked in JuliaIO/Tar.jl or KenoAIStaging/julia.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -2685,7 +2842,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaCrypto/SHA.jl or KenoAIStaging/julia.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -2718,7 +2876,8 @@
           "https://github.com/JuliaStats/Statistics.jl/issues/216"
         ],
         "notes": "Known open issue in Statistics.jl #219 (duplicate of #216); not in KenoAIStaging/julia.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -2748,7 +2907,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaStats/Statistics.jl or KenoAIStaging/julia.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -2780,7 +2940,8 @@
           "https://github.com/JuliaLang/julia/issues/60294"
         ],
         "notes": "Tracked in #65881 (CLOSED, though still reproduces on local master 565d8bb70c); `typemin(Int64)+1` BoundsError is an additional crash case.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -2813,7 +2974,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaData/DelimitedFiles.jl or KenoAIStaging/julia.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -2843,8 +3005,11 @@
         "keno_ai_bugs_list": false,
         "keno_branch": null,
         "related_issues": [],
-        "notes": "Known open issue #65945; not in KenoAIStaging/julia.",
-        "last_checked": "2026-12-31"
+        "notes": "Tracked in open issue #65945 and covered by open PR #65946.",
+        "last_checked": "2026-12-31",
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/65946"
+        ]
       }
     },
     {
@@ -2873,8 +3038,11 @@
         "keno_ai_bugs_list": false,
         "keno_branch": null,
         "related_issues": [],
-        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "notes": "Covered by open PR #66165 (`Printf: Fix showing the error for a non-ASCII type specifier`).",
+        "last_checked": "2026-12-31",
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/66165"
+        ]
       }
     },
     {
@@ -2906,7 +3074,8 @@
           "https://github.com/JuliaIO/Tar.jl/issues/204"
         ],
         "notes": "Novel. Not specifically tracked in JuliaIO/Tar.jl or KenoAIStaging/julia.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -2937,7 +3106,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaCrypto/SHA.jl or KenoAIStaging/julia.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -2966,8 +3136,11 @@
         "keno_ai_bugs_list": false,
         "keno_branch": null,
         "related_issues": [],
-        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "notes": "Covered by open PR #66176 (`TOML: Parse all integers that fit in Int64 as Int64`).",
+        "last_checked": "2026-12-31",
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/66176"
+        ]
       }
     },
     {
@@ -3002,7 +3175,8 @@
           "https://github.com/JuliaStats/Statistics.jl/issues/215"
         ],
         "notes": "Related to older general NaN/empty discussions (#45, #63, #215), specific aliasing discrepancy `cor(x, x) != cor(x, copy(x))` and `quantile(..., NaN)` `InexactError` are untracked.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -3032,7 +3206,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -3061,8 +3236,11 @@
         "keno_ai_bugs_list": false,
         "keno_branch": null,
         "related_issues": [],
-        "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "notes": "Covered by open PR #66168 (`reducedim: Check all dimensions of the index array in findmin!`).",
+        "last_checked": "2026-12-31",
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/66168"
+        ]
       }
     },
     {
@@ -3095,7 +3273,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -3126,7 +3305,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -3159,7 +3339,8 @@
           "https://github.com/JuliaLang/julia/issues/59681"
         ],
         "notes": "Tracked in #45880 (OPEN) and fixed in Keno's list (`fix/nextpow-overflow`).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -3191,7 +3372,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -3221,7 +3403,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -3251,7 +3434,8 @@
         "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/atomic-memory-deepcopy",
         "related_issues": [],
         "notes": "Fixed in Keno's list (`fix/atomic-memory-deepcopy`).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -3282,7 +3466,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -3312,7 +3497,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -3342,7 +3528,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -3372,7 +3559,8 @@
         "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/gcd-lcm-mixed-signs",
         "related_issues": [],
         "notes": "Fixed in Keno's list (`fix/gcd-lcm-mixed-signs`).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -3403,7 +3591,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -3434,7 +3623,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -3465,7 +3655,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -3497,7 +3688,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -3529,7 +3721,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -3560,7 +3753,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -3591,7 +3785,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -3619,11 +3814,12 @@
       },
       "upstream_tracking": {
         "known_issue": null,
-        "keno_ai_bugs_list": false,
-        "keno_branch": null,
+        "keno_ai_bugs_list": true,
+        "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/new-labeled-break-skips-captured-assignment",
         "related_issues": [],
-        "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "notes": "Fixed in Keno's list (`fix/new-labeled-break-skips-captured-assignment`).",
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -3653,7 +3849,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -3684,7 +3881,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -3713,8 +3911,11 @@
         "keno_ai_bugs_list": false,
         "keno_branch": null,
         "related_issues": [],
-        "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "notes": "Likely covered by open PR #66137 (`lowering: Fix variables of a scope that @goto jumps into`).",
+        "last_checked": "2026-12-31",
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/66137"
+        ]
       }
     },
     {
@@ -3745,8 +3946,11 @@
         "keno_ai_bugs_list": true,
         "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/unbox-captures",
         "related_issues": [],
-        "notes": "Fixed in Keno's list (`fix/unbox-captures`).",
-        "last_checked": "2026-12-31"
+        "notes": "Covered by open PR #66150 (`JuliaLowering: Fix closures in loops, box fewer captured variables`) and Keno's `fix/unbox-captures`.",
+        "last_checked": "2026-12-31",
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/66150"
+        ]
       }
     },
     {
@@ -3776,7 +3980,8 @@
         "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/issue-65711-dotted-globalref",
         "related_issues": [],
         "notes": "Tracked in #65711 and fixed in Keno's list (`fix/issue-65711-dotted-globalref`).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -3806,7 +4011,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -3836,7 +4042,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -3867,7 +4074,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -3897,7 +4105,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -3926,8 +4135,11 @@
         "keno_ai_bugs_list": false,
         "keno_branch": null,
         "related_issues": [],
-        "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "notes": "Covered by open PR #66179 (`lowering: Fix ... typed comprehension scope`).",
+        "last_checked": "2026-12-31",
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/66179"
+        ]
       }
     },
     {
@@ -3959,8 +4171,12 @@
         "keno_ai_bugs_list": false,
         "keno_branch": null,
         "related_issues": [],
-        "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "notes": "Covered by open PR #65561 (`tfuncs: Don't take a type that may be Union{} as exact in instanceof_tfunc`) and #65584.",
+        "last_checked": "2026-12-31",
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/65561",
+          "https://github.com/JuliaLang/julia/pull/65584"
+        ]
       }
     },
     {
@@ -3991,7 +4207,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -4022,7 +4239,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -4053,7 +4271,8 @@
         "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/irinterp-upsilon",
         "related_issues": [],
         "notes": "Fixed in Keno's list (`fix/irinterp-upsilon`).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -4083,7 +4302,8 @@
         "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/consistent-loop-branch",
         "related_issues": [],
         "notes": "Fixed in Keno's list (`fix/consistent-loop-branch`).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -4115,7 +4335,8 @@
           "https://github.com/KenoAIStaging/julia/tree/fix/new-opaque-closure-return-type-unchecked"
         ],
         "notes": "Fixed in Keno's list (`fix/new-opaque-closure-return-type-unchecked` & `fix/opaque-closure-insert-checks`).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -4146,7 +4367,8 @@
         "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/opaque-closure-return-bound",
         "related_issues": [],
         "notes": "Fixed in Keno's list (`fix/opaque-closure-return-bound`).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -4176,7 +4398,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -4206,7 +4429,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -4237,7 +4461,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -4267,7 +4492,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -4298,8 +4524,11 @@
         "related_issues": [
           "https://github.com/KenoAIStaging/julia/tree/fix/finalizer-inline-conditions"
         ],
-        "notes": "Novel. Keno's `fix/finalizer-inline-conditions` only checks finalizer termination, not dominance/loops of registration.",
-        "last_checked": "2026-12-31"
+        "notes": "Covered by open PR #66088 (`optimizer: Run an inlined finalizer once, after the last use`).",
+        "last_checked": "2026-12-31",
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/66088"
+        ]
       }
     },
     {
@@ -4331,7 +4560,8 @@
           "https://github.com/KenoAIStaging/julia/tree/fix/finalizer-insert-point"
         ],
         "notes": "Novel. Keno's `fix/finalizer-insert-point` addresses `GC.@preserve` early exits, not cross-BB `max(insert_idx, defuse_idx)`.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -4362,7 +4592,8 @@
         "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/irinterp-hang",
         "related_issues": [],
         "notes": "Fixed in Keno's list (`fix/irinterp-hang`).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -4392,7 +4623,8 @@
         "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/sroa-order-argument",
         "related_issues": [],
         "notes": "Tracked in KenoAIStaging/julia#30 and fixed in `fix/sroa-order-argument`.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -4422,7 +4654,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -4455,7 +4688,8 @@
           "https://github.com/KenoAIStaging/julia/tree/fix/apply-type-nothrow"
         ],
         "notes": "Novel (Keno's `fix/apply-type-nothrow` checks TypeVar occurrences, separate from 1-arg `Union{x}`).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -4486,7 +4720,8 @@
         "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/apply-type-nothrow",
         "related_issues": [],
         "notes": "Partially covered by Keno's `fix/apply-type-nothrow` (`Union`-body TypeVar occurrence); `NamedTuple`/`NTuple`/`valid_tparam` checks may remain.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -4516,7 +4751,8 @@
         "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/memoryref-order-nothrow",
         "related_issues": [],
         "notes": "Tracked in KenoAIStaging/julia#28 and fixed in `fix/memoryref-order-nothrow`.",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -4546,7 +4782,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -4577,7 +4814,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -4607,7 +4845,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -4637,7 +4876,8 @@
         "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/phi-nest-ifelse-undef",
         "related_issues": [],
         "notes": "Fixed in Keno's list (`fix/phi-nest-ifelse-undef`).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -4668,7 +4908,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -4698,7 +4939,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -4728,7 +4970,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -4758,7 +5001,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -4788,8 +5032,11 @@
         "keno_ai_bugs_list": false,
         "keno_branch": null,
         "related_issues": [],
-        "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "notes": "Covered by open PR #65033 (`Compiler: verify task functions and atomic_pointermodify calls under --trim`).",
+        "last_checked": "2026-12-31",
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/65033"
+        ]
       }
     },
     {
@@ -4820,7 +5067,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -4850,7 +5098,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -4880,7 +5129,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -4909,8 +5159,11 @@
         "keno_ai_bugs_list": false,
         "keno_branch": null,
         "related_issues": [],
-        "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "notes": "Covered by open PR #66173 (`annotated: Fix regions in reverse for characters with several code ...`).",
+        "last_checked": "2026-12-31",
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/66173"
+        ]
       }
     },
     {
@@ -4940,7 +5193,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -4970,7 +5224,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -5000,7 +5255,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -5029,8 +5285,12 @@
         "keno_ai_bugs_list": false,
         "keno_branch": null,
         "related_issues": [],
-        "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "notes": "Covered by open PRs #64351 and #64352 (`write(::AnnotatedIOBuffer, ::AnnotatedIOBuffer)`).",
+        "last_checked": "2026-12-31",
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/64351",
+          "https://github.com/JuliaLang/julia/pull/64352"
+        ]
       }
     },
     {
@@ -5060,7 +5320,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -5091,7 +5352,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -5121,7 +5383,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -5151,7 +5414,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -5181,7 +5445,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -5212,7 +5477,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -5242,7 +5508,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -5272,7 +5539,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -5302,8 +5570,11 @@
         "keno_ai_bugs_list": false,
         "keno_branch": null,
         "related_issues": [],
-        "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "notes": "Covered by open PR #66047 (`Markdown: handle Image nodes in rst renderer`).",
+        "last_checked": "2026-12-31",
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/66047"
+        ]
       }
     },
     {
@@ -5333,7 +5604,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -5366,7 +5638,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -5395,8 +5668,11 @@
         "keno_ai_bugs_list": false,
         "keno_branch": null,
         "related_issues": [],
-        "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "notes": "Covered by open PR #66186 (`REPL: fix several REPL.History.update! parsing bugs`).",
+        "last_checked": "2026-12-31",
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/66186"
+        ]
       }
     },
     {
@@ -5426,7 +5702,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -5457,7 +5734,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -5487,7 +5765,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -5517,7 +5796,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -5552,7 +5832,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -5582,7 +5863,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -5615,7 +5897,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -5644,8 +5927,12 @@
         "keno_ai_bugs_list": false,
         "keno_branch": null,
         "related_issues": [],
-        "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "notes": "Covered by open PRs #64460 (reject malformed IPv6) and #66227 (leading/trailing `::`).",
+        "last_checked": "2026-12-31",
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/66227",
+          "https://github.com/JuliaLang/julia/pull/64460"
+        ]
       }
     },
     {
@@ -5675,7 +5962,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -5707,7 +5995,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -5737,7 +6026,8 @@
         "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/issue-52683-test-throws-undef-fields",
         "related_issues": [],
         "notes": "Tracked in #52683 (OPEN) and fixed in Keno's list (`fix/issue-52683-test-throws-undef-fields`).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -5767,7 +6057,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -5798,7 +6089,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -5828,7 +6120,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -5858,7 +6151,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -5889,7 +6183,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -5921,7 +6216,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -5952,7 +6248,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -5984,7 +6281,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -6016,7 +6314,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -6047,7 +6346,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -6077,7 +6377,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -6110,7 +6411,8 @@
           "https://github.com/JuliaLang/julia/issues/24464"
         ],
         "notes": "Fixed in Keno's list (`fix/new-libgit2-close-indexed-tree-entry`).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -6143,7 +6445,8 @@
           "https://github.com/JuliaLang/julia/issues/24464"
         ],
         "notes": "Novel (relates to general #24464 ownership tracking; not fixed in KenoAIStaging/julia).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -6176,7 +6479,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -6208,7 +6512,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -6238,7 +6543,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -6268,7 +6574,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -6301,7 +6608,8 @@
           "https://github.com/JuliaLang/Pkg.jl/issues/2028"
         ],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -6331,7 +6639,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -6362,7 +6671,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -6392,7 +6702,8 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31"
+        "last_checked": "2026-12-31",
+        "open_prs": []
       }
     },
     {
@@ -6422,6 +6733,2683 @@
         "keno_branch": null,
         "related_issues": [],
         "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31",
+        "open_prs": []
+      }
+    },
+    {
+      "id": "BUG-202",
+      "wave": 4,
+      "title": "Silent 32-bit truncation of 64-bit inode, device, and rdev in stat / lstat (breaking samefile uniqueness on 64-bit filesystems)",
+      "component": "Base.Filesystem",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/stat.jl:87-94",
+        "src/sys.c:232-265"
+      ],
+      "mwe": "st = stat(\"/usr/bin/env\"); real_ino = parse(UInt64, strip(read(`stat -f %i /usr/bin/env`, String))); (st.inode, real_ino, st.inode == real_ino) # on macOS APFS returns (0x00000000000a8da7, 0x10000000000a8da7, false)",
+      "suspected_root_cause": "`jl_stat_ino`/`jl_stat_dev`/`jl_stat_rdev` return 32-bit `unsigned int` and `base/stat.jl` ccalls them as `UInt32`, discarding the upper 32 bits of 64-bit `uv_stat_t` fields.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": "https://github.com/JuliaLang/julia/issues/36749",
+        "open_prs": [],
+        "keno_ai_bugs_list": true,
+        "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/issue-36749-stat-inode-64bit",
+        "related_issues": [],
+        "notes": "Tracked in #36749 and fixed in Keno's list (`fix/issue-36749-stat-inode-64bit`).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-203",
+      "wave": 4,
+      "title": "Unconditional native memory leak on every call to diskstat (missing uv_fs_req_cleanup)",
+      "component": "Base.Filesystem",
+      "severity": "high",
+      "category": "memory_leak",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/file.jl:1743-1750"
+      ],
+      "mwe": "GC.gc(); r0 = Sys.maxrss(); for _ in 1:100_000; diskstat(\"/\"); end; GC.gc(); Sys.maxrss() - r0 # leaks ~11.2 MB (~112 bytes/call)",
+      "suspected_root_cause": "`diskstat` calls `uv_fs_statfs`, which heap-allocates `req->ptr` (`uv_statfs_t`) and `req->path`, without ever calling `uv_fs_req_cleanup(req)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-204",
+      "wave": 4,
+      "title": "cp and mv with force=true fail with EEXIST or silently write through broken symlinks to dangling targets",
+      "component": "Base.Filesystem",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/file.jl:366",
+        "base/file.jl:471"
+      ],
+      "mwe": "mktempdir() do d; srcf = joinpath(d,\"f\"); write(srcf,\"data\"); tgt = joinpath(d,\"dangling\"); l1 = joinpath(d,\"l1\"); symlink(tgt, l1); cp(srcf, l1; force=true); (islink(l1), isfile(tgt)) end # returns (true, true) — wrote through broken symlink instead of replacing it; cp/mv of dir throws EEXIST",
+      "suspected_root_cause": "`checkfor_mv_cp_cptree` checks `ispath(dst)` instead of `ispath(dst) || islink(dst)`, missing broken symlinks so `force=true` fails to unlink `dst`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": "https://github.com/JuliaLang/julia/issues/64267",
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/64458"
+        ],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Tracked in open issue #64267 and covered by open PR #64458.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-205",
+      "wave": 4,
+      "title": "withenv leaks partial ENV mutations on setup error and throws MethodError on heterogeneous AbstractString keys",
+      "component": "Base.Env",
+      "severity": "high",
+      "category": "invariant_violation",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/env.jl:272-286"
+      ],
+      "mwe": "try withenv(\"WAVE4_LEAK\" => \"leaked\", \"BAD=KEY\" => \"2\") do end catch end; get(ENV, \"WAVE4_LEAK\", nothing) # returns \"leaked\" (never restored!); withenv(\"A\" => \"1\", SubString(\"B\") => \"2\") do end # MethodError",
+      "suspected_root_cause": "The `ENV[key] = val` loop runs before `try ... finally`, leaking earlier mutations on error; invariant `Pair{T}` rejects mixed `String`/`SubString` keys.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/66173"
+        ],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Mixed key types covered by open PR #66173 (`env: Accept different key types in withenv`); partial `ENV` mutation leak on setup error remains untracked.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-206",
+      "wave": 4,
+      "title": "Base.BinaryPlatforms.parse_dl_name_version suffers catastrophic ReDoS backtracking on Windows .dll paths (and lacks documented AbstractPlatform method)",
+      "component": "Base.BinaryPlatforms",
+      "severity": "high",
+      "category": "hang",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/binaryplatforms.jl:934",
+        "base/binaryplatforms.jl:953"
+      ],
+      "mwe": "using Base.BinaryPlatforms; parse_dl_name_version(\"libfoo-\" * \"1\"^26 * \"!x.dll\", \"windows\") # ErrorException(\"PCRE.exec error: match limit exceeded\"); parse_dl_name_version(\"libfoo.so.3.2\", Platform(\"x86_64\", \"linux\")) # MethodError",
+      "suspected_root_cause": "Windows regex contains nested quantifiers `((?:[\\.\\d]+)+)` causing exponential PCRE backtracking; no `AbstractPlatform` overload exists despite docstring.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-207",
+      "wave": 4,
+      "title": "ignorestatus throws MethodError on stderr command pipelines (ErrOrCmds)",
+      "component": "Base.Cmd",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/cmd.jl:388-392"
+      ],
+      "mwe": "ignorestatus(pipeline(`false`, stderr=`cat`)) # MethodError: no method matching ignorestatus(::Base.ErrOrCmds)",
+      "suspected_root_cause": "`ignorestatus(cmd::Union{OrCmds,AndCmds})` omits `ErrOrCmds`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": "https://github.com/JuliaLang/julia/issues/64219",
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/64294"
+        ],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Tracked in open issue #64219 and covered by open PR #64294.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-208",
+      "wave": 4,
+      "title": "1-argument relpath(::AbstractString) throws MethodError on SubString",
+      "component": "Base.Path",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/path.jl:1007",
+        "base/path.jl:1044-1047"
+      ],
+      "mwe": "relpath(SubString(\"/tmp\")) # MethodError: no method matching relpath(::SubString{String})",
+      "suspected_root_cause": "`AbstractString` adapter at line 1044 only defines 2-arg `relpath(path, startpath)` and omits 1-arg `relpath(path)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/66162"
+        ],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Covered by open PR #66162 (`path: Accept any AbstractString in relpath without a start path`).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-209",
+      "wave": 4,
+      "title": "Base.active_manifest(::AbstractString) throws MethodError on SubString",
+      "component": "Base.Loading",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/initdefs.jl:464-468",
+        "base/loading.jl:1105"
+      ],
+      "mwe": "Base.active_manifest(SubString(joinpath(pwd(), \"Compiler\", \"Project.toml\"))) # MethodError: no method matching project_file_manifest_path(::SubString{String})",
+      "suspected_root_cause": "`Base.active_manifest` accepts `AbstractString` and forwards directly to `project_file_manifest_path(::String)` without converting.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-210",
+      "wave": 4,
+      "title": "addenv(::Cmd, ::Vector{<:AbstractString}) throws MethodError on SubString elements (and addenv(::Cmd, ENV) fails)",
+      "component": "Base.Cmd",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/cmd.jl:434",
+        "base/cmd.jl:454",
+        "base/cmd.jl:476"
+      ],
+      "mwe": "addenv(`ls`, [SubString(\"A=1\")]) # MethodError(Base.splitenv, (SubString(\"A=1\"),)); addenv(`ls`, ENV) # MethodError",
+      "suspected_root_cause": "`addenv` calls `splitenv.(env)` where `splitenv` only accepts `String`, and `addenv(cmd, env::Dict)` excludes `AbstractDict` (`ENV`).",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/66164"
+        ],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "SubString entries covered by open PR #66164 (`cmd: Accept any AbstractString entries in addenv`).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-211",
+      "wave": 4,
+      "title": "Sys.which searches current working directory pwd() on Unix when ENV[\"PATH\"] is empty or unset",
+      "component": "Base.Sys",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/sysinfo.jl:537"
+      ],
+      "mwe": "mktempdir() do d; exe = joinpath(d, \"myexe\"); write(exe, \"#!/bin/sh\\n\"); chmod(exe, 0o755); cd(d) do; (withenv(() -> Sys.which(\"myexe\"), \"PATH\" => \"\"), withenv(() -> Sys.which(\"myexe\"), \"PATH\" => nothing)); end; end # returns (exe, exe) on Unix instead of (nothing, nothing)",
+      "suspected_root_cause": "`eachsplit(get(ENV, \"PATH\", \"\"), pathsep)` defaults to `keepempty=true`, producing `[\"\"]`, which `abspath` converts to `pwd()`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-212",
+      "wave": 4,
+      "title": "chmod(dir, mode; recursive=true) fails mid-operation with EACCES when removing search/read permission bits",
+      "component": "Base.Filesystem",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/file.jl:1671-1681"
+      ],
+      "mwe": "mktempdir() do d; sub = joinpath(d, \"s\"); mkdir(sub); write(joinpath(sub, \"f\"), \"x\"); try chmod(sub, 0o400; recursive=true) finally chmod(sub, 0o700) end; end # throws EACCES on sub/f leaving sub=0o400 and f untouched",
+      "suspected_root_cause": "`chmod` alters `path` permissions before calling `readdir(path)` and recursing into children.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-213",
+      "wave": 4,
+      "title": "Base.BinaryPlatforms.parse(Platform, ...) silently drops extra + components in extended tags",
+      "component": "Base.BinaryPlatforms",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/binaryplatforms.jl:794",
+        "base/binaryplatforms.jl:830-836"
+      ],
+      "mwe": "using Base.BinaryPlatforms; parse(Platform, \"x86_64-linux-gnu-foo+bar+baz\") # silently drops \"+baz\" leaving foo=\"bar\"",
+      "suspected_root_cause": "`triplet_regex` allows multiple `+` in tag values and `split_tags` takes only `v[1] => v[2]`, discarding everything after the second `+`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-214",
+      "wave": 4,
+      "title": "Base.BinaryPlatforms.triplet drops os_version for OpenBSD, breaking parse/triplet round-trip",
+      "component": "Base.BinaryPlatforms",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/binaryplatforms.jl:565",
+        "base/binaryplatforms.jl:595",
+        "base/binaryplatforms.jl:849-851"
+      ],
+      "mwe": "using Base.BinaryPlatforms; p = parse(Platform, \"x86_64-unknown-openbsd7.4\"); (os_version(p), triplet(p), parse(Platform, triplet(p)) == p) # returns (v\"7.4.0\", \"x86_64-unknown-openbsd\", false)",
+      "suspected_root_cause": "`os_str` omits `os_version(p)` for `openbsd` while `triplet` skips `\"os_version\"` in the extra tags loop.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-215",
+      "wave": 4,
+      "title": "Base.BinaryPlatforms.platform_name and show(..., ::Platform) crash with KeyError on custom OS values",
+      "component": "Base.BinaryPlatforms",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/binaryplatforms.jl:204",
+        "base/binaryplatforms.jl:438"
+      ],
+      "mwe": "using Base.BinaryPlatforms; p = Platform(\"x86_64\", \"custom_os\"); platform_name(p); repr(MIME\"text/plain\"(), p) # both throw KeyError(\"custom_os\")",
+      "suspected_root_cause": "`platform_name` indexes `platform_names[os(p)]` without a default fallback despite `Platform(..., validate_strict=false)` accepting custom OS strings.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-216",
+      "wave": 4,
+      "title": "Base.BinaryPlatforms.Platform mutates caller-supplied compare_strategies in-place and throws MethodError on narrowed Dict{String, <:Function}",
+      "component": "Base.BinaryPlatforms",
+      "severity": "medium",
+      "category": "invariant_violation",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/binaryplatforms.jl:46",
+        "base/binaryplatforms.jl:100-106"
+      ],
+      "mwe": "using Base.BinaryPlatforms; d = Dict{String, Function}(); Platform(\"x86_64\", \"linux\"; julia_version=\"1.11.0\", compare_strategies=d); collect(keys(d)) # returns [\"julia_version\"] (mutated caller dict!); narrowed Dict throws MethodError",
+      "suspected_root_cause": "`Platform` writes directly into the caller-passed `compare_strategies` dict without copying or widening value type to `Function`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-217",
+      "wave": 4,
+      "title": "Base.BinaryPlatforms.select_platform lexicographical triplet tie-breaker picks older versions (darwin9 over darwin14, libstdcxx9 over libstdcxx26)",
+      "component": "Base.BinaryPlatforms",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/binaryplatforms.jl:1278"
+      ],
+      "mwe": "using Base.BinaryPlatforms; h = HostPlatform(Platform(\"x86_64\", \"macos\"; os_version=\"20.0.0\")); select_platform(Dict(Platform(\"x86_64\", \"macos\"; os_version=\"9.0.0\") => :v9, Platform(\"x86_64\", \"macos\"; os_version=\"14.0.0\") => :v14), h) # returns :v9 instead of :v14",
+      "suspected_root_cause": "`select_platform` breaks ties with raw ASCII `triplet(a) > triplet(b)` where `\"9\" > \"1\"`, preferring single-digit older versions over two-digit newer ones.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-218",
+      "wave": 4,
+      "title": "Sys.cpu_summary throws BoundsError on empty or offset AbstractVector{Sys.CPUinfo}",
+      "component": "Base.Sys",
+      "severity": "low",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/sysinfo.jl:254-263"
+      ],
+      "mwe": "Sys.cpu_summary(IOBuffer(), Sys.CPUinfo[]) # BoundsError at index [1]",
+      "suspected_root_cause": "`cpu_summary` omits an `isempty(cpu)` guard and hardcodes `cpu[1]` and `2:length(cpu)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-219",
+      "wave": 4,
+      "title": "Base.Precompilation.WorkerLimiter._acquire_slot permanently deadlocks remaining workers when a high-priority waiter is interrupted",
+      "component": "Base.Precompilation",
+      "severity": "high",
+      "category": "hang",
+      "api_surface": "internal_valid_input",
+      "api_surface_notes": "Valid internal `Base.Precompilation.WorkerLimiter` acquire/interrupt sequence.",
+      "locations": [
+        "base/precompilation.jl:110-121"
+      ],
+      "mwe": "w = Base.Precompilation.WorkerLimiter(1, false); Base.acquire(w; priority=1.0); t_hi = @async Base.acquire(w; priority=10.0); t_lo = @async Base.acquire(w; priority=1.0); yield(); schedule(t_hi, InterruptException(); error=true); yield(); Base.release(w); sleep(0.05); (w.waiting, istaskdone(t_lo)) # t_lo deadlocks forever!",
+      "suspected_root_cause": "`_acquire_slot` pushes `key` into `w.waiting` before `wait(w.cond)` without `try ... finally` removal on exception, permanently blocking lower-priority waiters.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-220",
+      "wave": 4,
+      "title": "Base.identify_package_env crashes unconditionally with ConcurrencyViolationError when called directly without holding internal require_lock",
+      "component": "Base.Loading",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "internal_valid_input",
+      "api_surface_notes": "Documented internal `Base.identify_package_env` called directly.",
+      "locations": [
+        "base/loading.jl:375-463"
+      ],
+      "mwe": "Base.identify_package_env(\"Pkg\") # ConcurrencyViolationError(\"lock must be held\")",
+      "suspected_root_cause": "Despite having a standalone user-facing docstring, `identify_package_env` calls `assert_havelock(require_lock)` instead of `@lock require_lock`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-221",
+      "wave": 4,
+      "title": "OncePerProcess{T} omits convert(T, ...) before storing into Union{Nothing, T}, marking nothing as PerStateHasrun and permanently throwing TypeError",
+      "component": "Base.Locks",
+      "severity": "medium",
+      "category": "invariant_violation",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/lock.jl:810",
+        "base/lock.jl:840",
+        "base/lock.jl:851",
+        "base/lock.jl:856"
+      ],
+      "mwe": "f = Base.OncePerProcess{Int}(() -> nothing); (try f() catch e; e end, try f() catch e; e end, f.state) # state becomes PerStateHasrun (0x01) instead of PerStateErrored, throwing TypeError forever",
+      "suspected_root_cause": "`once.value = once.initializer()` omits `convert(T, ...)` on `Union{Nothing, T}`, publishing `PerStateHasrun` for `nothing` before failing `once.value::T`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-222",
+      "wave": 4,
+      "title": "OncePerProcess allows reentrant initialization via ReentrantLock, executing initializer twice, returning different values, and racing on once.value",
+      "component": "Base.Locks",
+      "severity": "high",
+      "category": "invariant_violation",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/lock.jl:832-854"
+      ],
+      "mwe": "calls = Ref(0); seen = Int[]; local f; f = Base.OncePerProcess{Int}() do; calls[] += 1; calls[] == 1 ? (push!(seen, f()); 2) : 1; end; push!(seen, f(), f()); (calls[], seen) # returns (2, [1, 2, 2])",
+      "suspected_root_cause": "`OncePerProcess` uses `ReentrantLock` without transitioning `once.state` to `PerStateConcurrent`, allowing reentrant calls to run the initializer twice and overwrite `once.value` after publishing `PerStateHasrun`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/63140"
+        ],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Covered by open PR #63140 (`locks: Use a compact non-reentrant lock for OncePerProcess`).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-223",
+      "wave": 4,
+      "title": "OncePerTask{T} omits convert(T, ...) and permanently poisons task_local_storage() with unconverted/wrong-typed values",
+      "component": "Base.Locks",
+      "severity": "medium",
+      "category": "invariant_violation",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/lock.jl:1069-1071"
+      ],
+      "mwe": "f = Base.OncePerTask{Int}(() -> 1.0); (try f() catch e; e end, task_local_storage()[f]) # throws TypeError and permanently caches 1.0 in task_local_storage (whereas OncePerProcess/OncePerThread convert 1.0 -> 1)",
+      "suspected_root_cause": "`OncePerTask` evaluates `get!(once.initializer, task_local_storage(), once)::T` without `convert(T, ...)`, inserting the unconverted value before `::T` throws.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-224",
+      "wave": 4,
+      "title": "timedwait hangs indefinitely on timeout = NaN, sleeps a full pollint on timeout <= 0, and leaks its repeating Timer on callback exception or cancellation",
+      "component": "Base.Tasks",
+      "severity": "high",
+      "category": "hang",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/asyncevent.jl:650-668"
+      ],
+      "mwe": "t = @async timedwait(() -> false, NaN; pollint=0.01); sleep(0.1); dt = @elapsed (r = timedwait(() -> false, 0; pollint=0.15)); (istaskdone(t), r, dt >= 0.14) # (false, :timed_out, true)",
+      "suspected_root_cause": "`timedwait` omits `timeout >= 0` validation (so `> NaN` is always `false`), sleeps a full `pollint` for `timeout <= 0`, and lacks `try ... finally close(t)` around the repeating `Timer`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-225",
+      "wave": 4,
+      "title": "waitall(tasks; failfast=true) and waitany(tasks) deadlock permanently when current_task() is in tasks with length(tasks) >= 2",
+      "component": "Base.Tasks",
+      "severity": "high",
+      "category": "hang",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/task.jl:555-645"
+      ],
+      "mwe": "t1 = @async waitall([current_task(), @async(1)]); t2 = @async waitany([current_task(), current_task()]); sleep(0.1); (istaskdone(t1), istaskdone(t2)) # (false, false) — deadlocked instead of ConcurrencyViolationError",
+      "suspected_root_cause": "The multi-task `DoneWait`/`park!` path in `_wait_multiple` skips `_wait`'s `t === current_task()` self-wait check, deadlocking forever.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-226",
+      "wave": 4,
+      "title": "asyncmap / asyncmap! throws TypeError for any non-Int Number ntasks despite verify_ntasks accepting Number",
+      "component": "Base.AsyncMap",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/asyncmap.jl:116-143"
+      ],
+      "mwe": "asyncmap(identity, 1:5; ntasks=Int32(2)) # TypeError: expected Int64, got Int32 (same for UInt(2) and () -> Int32(2))",
+      "suspected_root_cause": "`verify_ntasks` validates `isa(ntasks, Number)` without converting via `Int(ntasks)`, then `setup_chnl_and_tasks` asserts `ntasks::Int`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": "https://github.com/JuliaLang/julia/issues/42332",
+        "open_prs": [],
+        "keno_ai_bugs_list": true,
+        "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/issue-42332-asyncmap-ntasks-integer",
+        "related_issues": [],
+        "notes": "Tracked in #42332 and fixed in Keno's list (`fix/issue-42332-asyncmap-ntasks-integer`).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-227",
+      "wave": 4,
+      "title": "asyncmap(f, s::AbstractString) silently corrupts Integer return values into Char instead of rejecting non-AbstractChar results like map",
+      "component": "Base.AsyncMap",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/asyncmap.jl:192-196"
+      ],
+      "mwe": "asyncmap(Int, \"abc\") # returns \"abc\" (whereas map(Int, \"abc\") throws ArgumentError)",
+      "suspected_root_cause": "`asyncmap(f, s::AbstractString)` stores `f(c)` directly into `Vector{Char}` where `convert(Char, ::Integer)` silently converts integers back to `Char`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-228",
+      "wave": 4,
+      "title": "Threads.@threads :greedy (loops and comprehensions) never closes its internal producer Channel, permanently leaking a blocked spawned producer task on exception or break",
+      "component": "Base.Threads",
+      "severity": "medium",
+      "category": "hang",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/threadingconstructs.jl:432-444",
+        "base/threadingconstructs.jl:451-476"
+      ],
+      "mwe": "pt = Ref{Task}(); src = Channel{Int}(0; taskref=pt) do ch; for i in 1:100; put!(ch, i); end; end; try Threads.@threads :greedy for x in src; error(\"stop\"); end catch end; sleep(0.05); istaskdone(pt[]) # false — producer task leaked forever",
+      "suspected_root_cause": "`greedy_func` and `greedy_comprehension_expr` never wrap `threading_run(...)` in `try ... finally close(c) end`, stranding the spawned producer on `put!` on early exit.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-229",
+      "wave": 4,
+      "title": "show(::IO, ::LazyScopedValue) eagerly invokes OncePerProcess initializer, defeating laziness and permanently poisoning LazyScopedValue on display",
+      "component": "Base.ScopedValues",
+      "severity": "medium",
+      "category": "invariant_violation",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/scopedvalues.jl:196-209"
+      ],
+      "mwe": "using Base.ScopedValues; ran = Ref(false); lsv = LazyScopedValue(OncePerProcess{Int}(() -> (ran[] = true; error(\"not ready\")))); try repr(lsv) catch end; (ran[], try lsv[] catch e; e end) # (true, ErrorException(\"OncePerProcess initializer failed previously\"))",
+      "suspected_root_cause": "`show(io, val::AbstractScopedValue)` unconditionally calls `get(val)`, invoking `val.getdefault()` on unbound `LazyScopedValue`s during display.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-230",
+      "wave": 4,
+      "title": "Threads.@threads :greedy comprehension crashes with MethodError(reshape, ...) on custom non-1-based AbstractArrays",
+      "component": "Base.Threads",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/threadingconstructs.jl:448-449"
+      ],
+      "mwe": "On a custom offset `AbstractVector` `ov` where `[x+1 for x in ov]` and `Threads.@threads [x+1 for x in ov]` succeed: `Threads.@threads :greedy [x+1 for x in ov]` throws `MethodError(reshape, ([11,21,31], (IdentityUnitRange(6:8),)))`",
+      "suspected_root_cause": "`greedy_comprehension_expr` calls `reshape(vals, axes(iter))` on a 1-based `Vector` instead of allocating via `similar(..., axes(iter))`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-231",
+      "wave": 4,
+      "title": "asyncmap crashes with MethodError(reshape, ...) on custom non-1-based AbstractArrays that work with map",
+      "component": "Base.AsyncMap",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/asyncmap.jl:93-95"
+      ],
+      "mwe": "On a custom offset `AbstractVector` `ov` where `map(x->x+1, ov)` succeeds: `asyncmap(x->x+1, ov)` throws `MethodError(reshape, (Any[11,21,31], (IdentityUnitRange(6:8),)))`",
+      "suspected_root_cause": "`_asyncmap_result` calls `reshape(v, axes(c1))` on a 1-based `Vector{Any}`, failing for non-`OneTo` axes.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-232",
+      "wave": 4,
+      "title": "Silent data corruption, uninitialized heap memory disclosure (#undef), and BoundsError in Base.cat on offset-indexed arrays",
+      "component": "Base.Arrays",
+      "severity": "high",
+      "category": "memory_safety",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/abstractarray.jl:1915-1922"
+      ],
+      "mwe": "v = view([10, 20, 30, 40], Base.IdentityUnitRange(2:3)); cat(v, [100, 200]; dims=1) # returns [<uninit Int>, 20, 100, 200] (drops 30, leaks uninit mem even under --check-bounds=yes!); cat(v, v; dims=1) # BoundsError",
+      "suspected_root_cause": "`__cat_offset1!` computes destination indices as `offsets[i] .+ cat_indices(x, i)` using non-1-based `2:3` into a 1-based `cat_similar` output array.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-233",
+      "wave": 4,
+      "title": "Broadcasting + or - between two AbstractRanges fails with DimensionMismatch when one range has length 1",
+      "component": "Base.Broadcast",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/broadcast.jl:1236",
+        "base/broadcast.jl:1249"
+      ],
+      "mwe": "(1:3) .+ (1:1) # DimensionMismatch (whereas (1:3) .* (1:1) == [1,2,3] and (1:3) .+ [1] == [2,3,4]); same for (1:3) .- (5:5)",
+      "suspected_root_cause": "`broadcasted(::DefaultArrayStyle{1}, +/-, r1::AbstractRange, r2::AbstractRange)` delegates unconditionally to `r1 ± r2` without broadcasting length-1 ranges.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-234",
+      "wave": 4,
+      "title": "Scalar-range broadcast +/- on empty AbstractUnitRange/OrdinalRange wraps endpoints into full-width non-empty ranges",
+      "component": "Base.Broadcast",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/broadcast.jl:1224-1244"
+      ],
+      "mwe": "(0x02:0x01) .- 0x02 # returns 0x00:0xff (length 256 instead of 0!); (Int8(1):Int8(0)) .+ Int8(127) # Int8(-128):Int8(127); isempty((1:0) .+ typemax(Int)) # false!",
+      "suspected_root_cause": "`broadcasted` builds `range(first(r) ± x, last(r) ± x)` without preserving `length(r)`, so shifting an empty range across `typemin`/`typemax` wraps it non-empty.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-235",
+      "wave": 4,
+      "title": "copyto! and .= crash with BoundsError on SubArrays indexed by a length-1 offset vector",
+      "component": "Base.Arrays",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/multidimensional.jl:1190-1195"
+      ],
+      "mwe": "a = collect(1:10); S1 = view(a, view([2, 3], Base.IdentityUnitRange(2:2))); S2 = view(a, [3]); S1 .= S2 # BoundsError at index [1] (same for copyto!(S1, S2))",
+      "suspected_root_cause": "`_indicesmightoverlap` hardcodes `A[1][1]` and `B[1][1]` when length is 1 instead of `first(...)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-236",
+      "wave": 4,
+      "title": "diff on empty UInt/UInt128 ranges (UInt(1):UInt(0), Base.OneTo(UInt(0))) wraps to typemax(UInt) and crashes with InexactError",
+      "component": "Base.Arrays",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/multidimensional.jl:1134-1137"
+      ],
+      "mwe": "diff(UInt(1):UInt(0)) # InexactError(:convert, (Int64, 0xffffffffffffffff)) (whereas diff(1:0) == Int64[])",
+      "suspected_root_cause": "`diff(r::AbstractRange)` iterates `firstindex(r):lastindex(r)-1`, underflowing `UInt(0) - 1` to `typemax(UInt)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-237",
+      "wave": 4,
+      "title": "show / repr / display stack-overflows unconditionally on self-referential 0-dimensional arrays",
+      "component": "Base.Show",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/arrayshow.jl:460-484"
+      ],
+      "mwe": "x = Array{Any, 0}(undef); x[] = x; repr(x) # StackOverflowError! (same for repr(\"text/plain\", x))",
+      "suspected_root_cause": "`show(io, X::AbstractArray)` returns `show_zero_dim(io, X)` before checking `show_circular(io, X)` or binding `:SHOWN_SET`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-238",
+      "wave": 4,
+      "title": "Base.alignment types screen-width vector with array index eltypes Tuple{T,V}, crashing show with InexactError on narrow-integer axes",
+      "component": "Base.Show",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/arrayshow.jl:62"
+      ],
+      "mwe": "m = view([\"a\"^200 \"b\"], Base.IdentityUnitRange(Int8(1):Int8(1)), Base.IdentityUnitRange(Int8(1):Int8(2))); repr(\"text/plain\", m) # InexactError(:trunc, (Int8, 202))",
+      "suspected_root_cause": "`alignment` allocates `Tuple{T, V}[]` using index types `T, V` instead of `Tuple{Int, Int}[]`, overflowing when display width exceeds `typemax(T)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-239",
+      "wave": 4,
+      "title": "Base.type_depth_limit mis-tracks escaped backslashes before closing quotes, crashing showerror / stacktrace printing with BoundsError",
+      "component": "Base.Show",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/show.jl:2820-2854"
+      ],
+      "mwe": "f(::Int) = 1; try f(Val{Symbol(\"a\\\\\")}(), Val{Symbol(\"}}\")}(), Val{Symbol(\"a\\\"\")}(), Val{Int}()) catch e; sprint(showerror, e; context=(:stacktrace_types_limited => Ref(false))) end # BoundsError at index [-1]",
+      "suspected_root_cause": "`type_depth_limit` sets `st_backslash` without clearing it on `\\\\`, desynchronizing quote tracking so unmatched `}` drives `depth <= 0`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/64335"
+        ],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Covered by open PR #64335 (`show: treat an escaped backslash as ending the escape in type_depth_limit`).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-240",
+      "wave": 4,
+      "title": "show / string / repr crashes with BoundsError(\"\", 1) on valid parsed Julia ASTs and functions using var\"\" (Symbol(\"\"))",
+      "component": "Base.Show",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/show.jl:1277",
+        "base/show.jl:2178",
+        "base/show.jl:2291"
+      ],
+      "mwe": "string(Meta.parse(\"2 * var\\\"\\\"\")) # BoundsError(\"\", 1); string(Meta.parse(\"export var\\\"\\\"\")) # BoundsError; module M; var\"\"() = 1; end; repr(typeof(M.var\"\")) # BoundsError",
+      "suspected_root_cause": "All three call sites index `string(sym)[1]` without guarding `!isempty(...)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-241",
+      "wave": 4,
+      "title": "mapslices crashes with MethodError on the second slice when f returns a 0-dimensional array",
+      "component": "Base.Arrays",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/abstractarray.jl:3396",
+        "base/abstractarray.jl:3446"
+      ],
+      "mwe": "mapslices(x -> fill(sum(x)), [1 2; 3 4]; dims=1) # MethodError: Cannot convert Int64 to Array{Int64, 0}",
+      "suspected_root_cause": "Slice 1 treats 0-dim `AbstractArray` as a scalar element (`ndims(r1) > 0`), while `_inner_mapslices!` checks `r isa AbstractArray` without `ndims(r) > 0`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-242",
+      "wave": 4,
+      "title": "strides(::ReshapedArray) crashes with BoundsError on reshaped empty strided views",
+      "component": "Base.Arrays",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/reshapedarray.jl:399-407"
+      ],
+      "mwe": "A = view(zeros(6, 4), 1:2:4, 1:0); strides(reshape(A, 2, 0, 2)) # BoundsError(Tuple{Int64, Int64}, [3])",
+      "suspected_root_cause": "`_reshaped_strides` calls `merge_adjacent_dim(apsz, apst, n + 1)` without checking `n < length(apsz)` when `msz == 0`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-243",
+      "wave": 4,
+      "title": "hasmethod(f, t, kwnames) and methods(f) falsely report local variables inside keyword default expressions as keyword arguments",
+      "component": "Base.Reflection",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/reflection.jl:1150-1155",
+        "base/methodshow.jl:109"
+      ],
+      "mwe": "baz(x; a = (local_secret = 1; local_secret + 1)) = x + a; hasmethod(baz, Tuple{Int}, (:local_secret,)) # returns true (even though baz(1; local_secret=5) throws MethodError!)",
+      "suspected_root_cause": "`hasmethod` and `kwarg_decl` treat every non-positional slot in `Core.kwcall`'s `slot_syms` as a keyword parameter name.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-244",
+      "wave": 4,
+      "title": "showerror crashes on InexactError with Union type and errors in nonsetable_type_hint_handler on 0-arg setindex!()",
+      "component": "Base.Show",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/errorshow.jl:184",
+        "base/errorshow.jl:1485"
+      ],
+      "mwe": "sprint(showerror, InexactError(:convert, Union{Int, String}, 1.5)) # MethodError(nameof, (Union{Int, String},)); try setindex!() catch e; sprint(showerror, e) end # logs Hint-handler BoundsError",
+      "suspected_root_cause": "`showerror(::IO, ::InexactError)` calls `nameof` on `Union` types; `nonsetable_type_hint_handler` indexes `arg_types[1]` without checking `!isempty(arg_types)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/66162"
+        ],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "`InexactError` with `Union` covered by open PR #66162 (`errorshow: Fix showerror for an InexactError with a Union type`); 0-arg `setindex!()` hint handler remains untracked.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-245",
+      "wave": 4,
+      "title": "selectdim(A, d, i) for d > ndims(A) rejects valid : / 1:1 indices with BoundsError while accepting invalid float/complex indices",
+      "component": "Base.Arrays",
+      "severity": "low",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/abstractarraymath.jl:347-352"
+      ],
+      "mwe": "selectdim([1, 2, 3], 2, :) # BoundsError (whereas view([1,2,3], :, :) works); selectdim([1, 2, 3], 2, 1.0) # silently returns [1, 2, 3]!",
+      "suspected_root_cause": "`_selectdim` validates `i == 1` via numeric equality instead of index validity.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-246",
+      "wave": 4,
+      "title": "circshift!(::BitVector, shift) throws InexactError on large UInt/BigInt shifts",
+      "component": "Base.Arrays",
+      "severity": "low",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/bitarray.jl:1433"
+      ],
+      "mwe": "circshift!(BitVector([1, 0, 1, 0, 1]), typemax(UInt)) # InexactError (whereas Bool vector succeeds); same for big(10)^30",
+      "suspected_root_cause": "`circshift!(::BitVector, ::BitVector, i)` calls `Int(i)` before reducing modulo `length(dest)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-247",
+      "wave": 4,
+      "title": "@enum crashes with internal errors on empty begin end block and Bool base-type overflow",
+      "component": "Base.Enums",
+      "severity": "low",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/Enums.jl:78",
+        "base/Enums.jl:161-178",
+        "base/Enums.jl:206"
+      ],
+      "mwe": "@enum EmptyE begin end # ArgumentError(\"reducing over an empty collection...\"); @enum BoolE::Bool a b c # InexactError(:Bool, (Bool, 2))",
+      "suspected_root_cause": "`isempty(syms)` runs before unwrapping `begin ... end`, and `false + true` widens to `Int64` bypassing `Bool` overflow detection.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-248",
+      "wave": 4,
+      "title": "dropdims and insertdims reject tuples of non-Int Integers with MethodError",
+      "component": "Base.Arrays",
+      "severity": "low",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/abstractarraymath.jl:111",
+        "base/abstractarraymath.jl:169"
+      ],
+      "mwe": "dropdims(zeros(1, 2); dims=(Int32(1),)) # MethodError; insertdims(zeros(2); dims=(Int32(1),)) # MethodError",
+      "suspected_root_cause": "`_dropdims` and `_insertdims` only define methods for `Dims` (`NTuple{M, Int}`) and scalar `Integer`, omitting `NTuple{M, Integer}`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-249",
+      "wave": 4,
+      "title": "hvcat((), x) crashes with raw BoundsError and hvcat(0, ...) crashes with DivideError",
+      "component": "Base.Arrays",
+      "severity": "low",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/abstractarray.jl:2188-2194",
+        "base/abstractarray.jl:2244-2247",
+        "base/abstractarray.jl:2269-2271"
+      ],
+      "mwe": "hvcat((), 1) # BoundsError((), 1); hvcat(0, 1, 2) # DivideError()",
+      "suspected_root_cause": "`hvcat` indexes `rows[1]` without checking `!isempty(rows)` and calls `mod(n, nbc)` without validating `nbc > 0`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-250",
+      "wave": 4,
+      "title": "Base.Cartesian macros throw UndefVarError(:arg_out, :local) on programmatic Expr(:->, sym, body) without :block wrapper",
+      "component": "Base.Cartesian",
+      "severity": "low",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/cartesian.jl:396-411"
+      ],
+      "mwe": "ex = Expr(:macrocall, GlobalRef(Base.Cartesian, Symbol(\"@ntuple\")), LineNumberNode(1), 2, Expr(:->, :i, :(x[i]))); macroexpand(Main, ex) # UndefVarError(:arg_out, :local)",
+      "suspected_root_cause": "`arg_out = nothing` is initialized inside `if ex.head === :block`, then read outside the `if`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-251",
+      "wave": 4,
+      "title": "rem(x, y, RoundUp) and rem(x, y, RoundFromZero) return silently wrong results for y == typemin(T) and all Unsigned divisors",
+      "component": "Base.Div",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/div.jl:127",
+        "base/div.jl:134-136"
+      ],
+      "mwe": "rem(10, typemin(Int), RoundUp) # returns -9223372036854775798 instead of 10; rem(UInt(10), UInt(3), RoundUp) # returns 0x0a instead of 0xfffffffffffffffe; same for RoundFromZero",
+      "suspected_root_cause": "`rem(x, y, RoundUp) = mod(x, -y)` overflows wrapping negation `-y` on `typemin(T)` and all `Unsigned` divisors.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": true,
+        "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/rem-roundup-integer",
+        "related_issues": [],
+        "notes": "Fixed in Keno's list (`fix/rem-roundup-integer`).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-252",
+      "wave": 4,
+      "title": "div(x, y, RoundToZero) throws spurious InexactError on mixed Signed/Unsigned integers, and divrem(..., RoundToZero) returns wrong remainder type",
+      "component": "Base.Div",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/div.jl:296",
+        "base/div.jl:388-404",
+        "base/div.jl:450-458"
+      ],
+      "mwe": "div(-10, UInt(3), RoundToZero) # InexactError (whereas div(-10, UInt(3)) === -3); divrem(-10, UInt(3), RoundToZero) # (-3, 0xffffffffffffffff) instead of (-3, -1)",
+      "suspected_root_cause": "`base/div.jl` omits mixed `(Signed, Unsigned)` methods for `RoundToZero`, and `divrem(..., RoundToZero)` computes `a - d * b` promoting remainder to `UInt`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-253",
+      "wave": 4,
+      "title": "range(start, stop, length=n) throws spurious InexactError in _linspace for valid finite floats with close endpoints or length == typemax(Int)",
+      "component": "Base.TwicePrecision",
+      "severity": "high",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/twiceprecision.jl:666",
+        "base/twiceprecision.jl:701"
+      ],
+      "mwe": "range(1.0, nextfloat(1.0), length=2050) # InexactError(:Int64, ...); range(-1.0, 0.0, length=typemax(Int)) # InexactError",
+      "suspected_root_cause": "`_linspace` converts unclamped `tmin * lenn1 + 1` to `Int64` before clamping to `1:len`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-254",
+      "wave": 4,
+      "title": "range(-floatmax(T), floatmax(T), length=4) corrupts all elements to [NaN, NaN, Inf, Inf] across Float16/32/64, length=6 overshoots to Inf, and sum on length=2 returns NaN",
+      "component": "Base.TwicePrecision",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/twiceprecision.jl:684-691",
+        "base/twiceprecision.jl:616-628",
+        "base/twiceprecision.jl:308-311"
+      ],
+      "mwe": "collect(range(-floatmax(Float64), floatmax(Float64), length=4)) # [NaN, NaN, Inf, Inf] (same for Float32/Float16); last(range(-floatmax(Float64), floatmax(Float64), length=6)) # Inf; sum(range(-floatmax(Float64), floatmax(Float64), length=2)) # NaN",
+      "suspected_root_cause": "In `_linspace`, clamping `step_hi_pre` leaves residual `(stop - x2_hi) - (start - x1_hi)` overflowing to `+Inf`; for `length=2`, `TwicePrecision(-start, stop)` overflows inside `_tp_prod` during `sum`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-255",
+      "wave": 4,
+      "title": "StepRangeLen indexing with StepRange(true, -1, false) silently returns [last(r)] instead of [first(r)]",
+      "component": "Base.TwicePrecision",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/twiceprecision.jl:482-496"
+      ],
+      "mwe": "collect((0.0:0.1:0.1)[StepRange(true, -1, false)]) # returns [0.1] instead of [0.0]",
+      "suspected_root_cause": "`getindex(::StepRangeLen{T,<:TwicePrecision,<:TwicePrecision}, s::OrdinalRange{Bool})` assumes any length-2 `OrdinalRange{Bool}` is `false:true` and unconditionally returns `last(r)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-256",
+      "wave": 4,
+      "title": "+(r1::StepRangeLen, r2::StepRangeLen) overflows r1.offset + r2.offset before halving, throwing ArgumentError on valid large TwicePrecision ranges",
+      "component": "Base.TwicePrecision",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/twiceprecision.jl:638-643"
+      ],
+      "mwe": "L = typemax(Int) - 2000; reverse(range(0.0, 1.0, length=L)) + range(-1.0, 1e-17, length=L) # ArgumentError: offset got -2024",
+      "suspected_root_cause": "`(r1.offset + r2.offset)/2` overflows signed `Int` before halving when both offsets exceed `typemax(Int) ÷ 2`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-257",
+      "wave": 4,
+      "title": "(-0.0)^y for Float64 and Float32 returns wrong sign (+0.0 / +Inf instead of -0.0 / -Inf) for odd integer float exponents outside [-4096, 24576]",
+      "component": "Base.Math",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/special/pow.jl:22",
+        "base/special/pow.jl:45-52"
+      ],
+      "mwe": "((-0.0)^(-4097.0), (-0.0)^(24577.0), (-0.0f0)^(-4097.0f0), (-0.0f0)^(24577.0f0)) # returns (Inf, 0.0, Inf32, 0.0f0) instead of (-Inf, -0.0, -Inf32, -0.0f0)",
+      "suspected_root_cause": "Outside `use_power_by_squaring`, `Float64` ignores `signbit(x)`/`isodd(yint)` and `Float32` tests `x < 0` (false for `-0.0f0`).",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-258",
+      "wave": 4,
+      "title": "cosc(x) overflows intermediate (pi * x) * x and pi * x, returning 0.0 for |x| > ~7.56e153 and NaN for |x| > ~5.72e307",
+      "component": "Base.Math",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/special/trig.jl:891-894"
+      ],
+      "mwe": "(cosc(1.0e155), cosc(1.0e308), cosc(floatmax(Float32))) # returns (0.0, NaN, NaN32) instead of (1.0e-155, 1.0e-308, 2.938736f-39)",
+      "suspected_root_cause": "`_cosc_generic` divides by `pi_x * x`, overflowing to `Inf` above `sqrt(floatmax/pi)` and `Inf/Inf = NaN` above `floatmax/pi`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-259",
+      "wave": 4,
+      "title": "tanpi(z::Complex) underflows abs2(cz) to 0.0, returning NaN + Inf*im near half-integers with small imaginary part, and throws DomainError on Inf + Inf*im",
+      "component": "Base.Math",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/special/trig.jl:698-704"
+      ],
+      "mwe": "(tanpi(0.5 + 1e-200im), tanpi(ComplexF32(0.5f0, 1f-25))) # returns (NaN + Inf*im, NaN32 + Inf32*im); tanpi(Inf + Inf*im) # DomainError (cf. tan(Inf + Inf*im) === 0.0 + 1.0im)",
+      "suspected_root_cause": "`abs2(cz)` underflows `ti^2` to zero before dividing when `cr == 0` and `|ti| < sqrt(floatmin)`, and `sincospi(zr)` is called unconditionally even when `isinf(zi)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-260",
+      "wave": 4,
+      "title": "sinpi, cospi, and sincospi throw spurious OverflowError on valid finite Complex{Rational} arguments",
+      "component": "Base.Math",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/special/trig.jl:721",
+        "base/special/trig.jl:756",
+        "base/special/trig.jl:795"
+      ],
+      "mwe": "sinpi(typemax(Int)//3 + 0//1*im) # OverflowError (whereas real sinpi(typemax(Int)//3) succeeds); same for cospi, sincospi",
+      "suspected_root_cause": "`isinteger(2*zr)` performs checked integer multiplication on `Rational{Int}`, overflowing when `|numerator| > typemax(Int) ÷ 2` and denominator is odd.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-261",
+      "wave": 4,
+      "title": "asech and acsch overflow to ±Inf for all subnormal floats and asech(prevfloat(1.0)) has 41.4% relative error",
+      "component": "Base.Math",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/special/trig.jl:1043"
+      ],
+      "mwe": "(asech(nextfloat(0.0)), acsch(-nextfloat(0.0)), asech(prevfloat(1.0))) # returns (Inf, -Inf, 2.107e-8) instead of (745.133..., -745.133..., 1.490e-8)",
+      "suspected_root_cause": "`asech(y) = acosh(inv(y))` and `acsch(y) = asinh(inv(y))` overflow `inv(y)` on all subnormals and lose precision near `1.0`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-262",
+      "wave": 4,
+      "title": "ispow2(x::AbstractIrrational) crashes with StackOverflowError (and Rational{Bool}(pi) returns +Inf, div/rem(pi, pi) fail)",
+      "component": "Base.Irrationals",
+      "severity": "high",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/irrationals.jl:66",
+        "base/irrationals.jl:190",
+        "base/intfuncs.jl:623",
+        "base/div.jl:451"
+      ],
+      "mwe": "ispow2(pi) # StackOverflowError!; Rational{Bool}(pi) # true//false (+Inf) instead of InexactError; div(pi, pi) # MethodError; rem(pi, pi) # ErrorException",
+      "suspected_root_cause": "`ispow2(x::Number) = isreal(x) && ispow2(real(x))` recurses infinitely because `real(pi) === pi` and `ispow2(::AbstractIrrational) = false` is missing.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-263",
+      "wave": 4,
+      "title": "@fastmath rem(x, 0.0) executes unchecked integer urem_int(_, 0) (LLVM UB: SIGFPE on x86_64, garbage on AArch64)",
+      "component": "Base.FastMath",
+      "severity": "high",
+      "category": "memory_safety",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/fastmath.jl:318-320",
+        "base/float.jl:519-562"
+      ],
+      "mwe": "(@noinline rf(x, y) = @fastmath rem(x, y); rf(2.0, 0.0)) # executes `urem i64 _, 0` -> garbage 4.55e-305 on AArch64 / SIGFPE on x86_64!",
+      "suspected_root_cause": "`FastMath.rem_fast` calls `Base.rem_internal(abs(x), abs(y))` without guarding `iszero(y)`, feeding `m_y = 0` directly into LLVM `urem`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-264",
+      "wave": 4,
+      "title": "begin/end indexing inside a closure or generator crashes JuliaLowering with internal error \"syntax: Found unexpected binding of kind local\"",
+      "component": "JuliaLowering",
+      "severity": "high",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "JuliaLowering/src/desugaring.jl:743-753",
+        "JuliaLowering/src/scope_analysis.jl:189-208",
+        "JuliaLowering/src/linear_ir.jl:1221-1225"
+      ],
+      "mwe": "a = [10, 20, 30]; a[filter(i -> i <= end, 1:5)] # throws \"syntax: Found unexpected binding of kind local\" (flisp returns [10, 20, 30]); same for a[(() -> end)()]",
+      "suspected_root_cause": "`expand_ref_components` creates an SSA temp `arr` (`is_ssa == true`) referenced inside the closure, which `ensure_captured!` skips.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": "https://github.com/JuliaLang/julia/issues/48718",
+        "open_prs": [],
+        "keno_ai_bugs_list": true,
+        "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/issue-48718-end-in-closure",
+        "related_issues": [],
+        "notes": "Tracked in #48718 and fixed in Keno's list (`fix/issue-48718-end-in-closure`).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-265",
+      "wave": 4,
+      "title": "expand_macro misclassifies vararg/untyped/OpaqueClosure/Core.Builtin legacy macros as edition >1.14 MacroContext macros",
+      "component": "JuliaLowering",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "JuliaLowering/src/macro_expansion.jl:225-248"
+      ],
+      "mwe": "var\"@m\"(args...) = Expr(:call, :+, args[3], 1); @m 41 # BoundsError((MacroContext(...), 41), 3) instead of 42; OpaqueClosure macro throws MethodError",
+      "suspected_root_cause": "`macro_method(f, Tuple{typeof.(new_args)...}, ...)` matches `Vararg{Any}`/`OpaqueClosure`/`Builtin` without verifying the method expects `MacroContext`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-266",
+      "wave": 4,
+      "title": "@inline / @noinline on a macro defining a function drops :resolved_global_function_name (#32026), turning global definitions into unreachable local closures",
+      "component": "JuliaLowering",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "JuliaLowering/src/syntax_macros.jl:355-376",
+        "JuliaLowering/src/macro_expansion.jl:256",
+        "JuliaLowering/src/compat.jl:272-289"
+      ],
+      "mwe": "macro def_f(); :(h(x) = x + 1); end; @inline @def_f; h(5) # UndefVarError: h not defined (works without @inline and in flisp!)",
+      "suspected_root_cause": "`annotate_meta` constructs a fresh `[:(=) call ...]` node dropping `:resolved_global_function_name`, and `expand_macro` skips `_note_32026_hack!` on `MacroContext` macros.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-267",
+      "wave": 4,
+      "title": "rewrite_ctor_sig crashes with BoundsError on (f::(Type{} where T))() = f and drops named parameter f in (f::(Type{S{T}} where T))(x) = (f, x)",
+      "component": "JuliaLowering",
+      "severity": "high",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "JuliaLowering/src/desugaring.jl:3445-3455"
+      ],
+      "mwe": "struct S1; x; (f::(Type{} where T))() = f; end # BoundsError at index [2]; struct S2{T}; x::T; (f::(Type{S2{T}} where T))(x) = (f, x); end; S2{Int}(5) # UndefVarError: f not defined",
+      "suspected_root_cause": "`rewrite_ctor_sig` indexes `t[2]` without checking `numchildren(t) >= 2` and matches the parameter name with `_`, discarding `f`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-268",
+      "wave": 4,
+      "title": "new(args...; kwargs...) in inner constructors silently drops semicolon keyword arguments/side effects and miscomputes n_uninitialized",
+      "component": "JuliaLowering",
+      "severity": "high",
+      "category": "miscompilation",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "JuliaLowering/src/desugaring.jl:3561-3572",
+        "JuliaLowering/src/desugaring.jl:3664-3676"
+      ],
+      "mwe": "struct S1; x::Int; S1() = new(42; k = error(\"dropped\")); end; S1() # returns S1(42), dropping error(\"dropped\")! struct S2; x::String; y::String; S2() = new(\"a\"; k = 1); end; S2() # runtime \"invalid struct allocation\"",
+      "suspected_root_cause": "`_rewrite_ctor_new_calls` misses `:kw` inside `:parameters` and strips `:parameters`, while `_constructor_min_initialized` counts `:parameters` as an initialized field.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-269",
+      "wave": 4,
+      "title": "Plain break L after an aborted/overridden valued break L val inside try/finally leaks the stale break value instead of returning nothing",
+      "component": "JuliaLowering",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "JuliaLowering/src/linear_ir.jl:328-344"
+      ],
+      "mwe": "eval(Base.JuliaSyntax.parseall(Expr, \"function f(); @label L begin; try try break L 10 finally error(\\\"oops\\\") end catch; break L end; 99; end; end; f()\"; version=v\"1.14\")) # returns 10 instead of nothing",
+      "suspected_root_cause": "`emit_break` assigns `target.result_var = val` before entering `finally`, and plain `break L` never resets `target.result_var = nothing`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/66151"
+        ],
+        "keno_ai_bugs_list": true,
+        "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/labeled-break-value",
+        "related_issues": [],
+        "notes": "Covered by open PR #66151 (`lowering: Fix value of a labeled block after break without a value`) and Keno's `fix/labeled-break-value`.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-270",
+      "wave": 4,
+      "title": "validation.jl erroneously rejects nested tuple destructuring inside slurping assignment LHS (((a, b)..., c) = (1, 2, 3))",
+      "component": "JuliaLowering",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "JuliaLowering/src/validation.jl:994-996"
+      ],
+      "mwe": "function f(); ((a, b)..., c) = (1, 2, 3); (a, b, c); end; f() # syntax error (flisp returns (1, 2, 3))",
+      "suspected_root_cause": "The `[:... x]` arm in `vst1_assign_lhs` calls `vst1_assign_lhs_nontuple` instead of `vst1_assign_lhs`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": true,
+        "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/new-juliallowering-nested-slurp-assignment",
+        "related_issues": [],
+        "notes": "Fixed in Keno's list (`fix/new-juliallowering-nested-slurp-assignment`).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-271",
+      "wave": 4,
+      "title": "JuliaSyntax crashes with uncaught ErrorException(\"Numeric flags unable to hold large integer 256\") on >= 256 semicolons (even with ignore_errors=true)",
+      "component": "JuliaSyntax",
+      "severity": "high",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "JuliaSyntax/src/julia/julia_parse_stream.jl:61-66",
+        "JuliaSyntax/src/julia/parser.jl:3823"
+      ],
+      "mwe": "Base.JuliaSyntax.parseall(Expr, \"[1\" * \";\"^256 * \"2]\"; ignore_errors=true) # uncaught ErrorException(\"Numeric flags unable to hold large integer 256\")",
+      "suspected_root_cause": "`set_numeric_flags` enforces an 8-bit `0..255` limit via raw `error(...)` instead of emitting a diagnostic.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-272",
+      "wave": 4,
+      "title": "Base.JuliaSyntax.parseall(Expr, \"@1\") / @true / M.@1 crashes with MethodError(adjust_macro_name!, ::Int64) (and Meta.parse(\"@1\") silently accepts invalid macro names)",
+      "component": "JuliaSyntax",
+      "severity": "high",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "JuliaSyntax/src/integration/expr.jl:300-313"
+      ],
+      "mwe": "Base.JuliaSyntax.parseall(Expr, \"@1\") # MethodError(adjust_macro_name!, (1,)); Meta.parse(\"@1\") # silently yields Expr(:macrocall, 1, ...) instead of ParseError",
+      "suspected_root_cause": "Parser accepts numeric/boolean literals as `K\"macro_name\"` without error, and `adjust_macro_name!(::Union{Expr, Symbol})` crashes on literals.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-273",
+      "wave": 4,
+      "title": "Unicode minus (−, U+2212) on Int128 / BigInt literals fails to evaluate (ArgumentError: invalid base 10 digit '−')",
+      "component": "JuliaSyntax",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "JuliaSyntax/src/integration/expr.jl:243-248",
+        "JuliaSyntax/src/porcelain/syntax.jl:194-200"
+      ],
+      "mwe": "include_string(Main, \"−9223372036854775809\") # ArgumentError: invalid base 10 digit '−' (whereas \"−9223372036854775808\" and flisp both succeed)",
+      "suspected_root_cause": "`expr.jl:243` and `syntax.jl:195` strip `'_'` but omit replacing `'−' => '-'` when emitting `@int128_str` / `@big_str`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-274",
+      "wave": 4,
+      "title": "JuliaSyntax lexer omits isfloat = true after p/P exponent in hex floats, rejecting valid juxtaposed hex float literals (0x1p2im, 0x1p2x)",
+      "component": "JuliaSyntax",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "JuliaSyntax/src/julia/tokenize.jl:1054-1089"
+      ],
+      "mwe": "Meta.parse(\"0x1p2im\") # ParseError (whereas Meta.parse(\"0x1.0p2im\") == :(4.0 * im) and flisp parses 0x1p2im)",
+      "suspected_root_cause": "`if accept(l, \"pP\")` sets `kind = K\"Float\"` without setting `isfloat = true`, leaving `is_bin_oct_hex_int = true` to reject trailing identifiers.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-275",
+      "wave": 4,
+      "title": "sizeof_tfunc infers Union{} on Type{Union{...} where ...}, emitting LLVM unreachable (SIGILL) on ==-equal concrete Union types",
+      "component": "Compiler",
+      "severity": "critical",
+      "category": "miscompilation",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "Compiler/src/tfuncs.jl:547-555"
+      ],
+      "mwe": "const U_ua = Union{Tuple{T}, Tuple{Float64}} where Int<:T<:Int; const U_concrete = Union{Tuple{Int}, Tuple{Float64}}; bug_sizeof(s::Some{Type{U_ua}}) = Core.sizeof(s.value) + 100; bug_sizeof(Some{Type{U_ua}}(U_concrete)) # INSTANT SIGILL (signal 4)! (Core.sizeof(U_concrete) == 8)",
+      "suspected_root_cause": "`sizeof_tfunc` calls `unwrap_unionall(t)` on an equality-only `TypeEq`, leaving a free `TypeVar` inside `Union`, so `uniontype_layout` returns `false` and `sizeof_tfunc` returns `Bottom` (`unreachable`).",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-276",
+      "wave": 4,
+      "title": "_apply_type_tfunc returns Union{} on catch when anyeq == true (TypeEq argument), emitting LLVM unreachable (SIGILL) on NamedTuple application",
+      "component": "Compiler",
+      "severity": "critical",
+      "category": "miscompilation",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "Compiler/src/tfuncs.jl:2225-2231",
+        "Compiler/src/tfuncs.jl:2331-2339"
+      ],
+      "mwe": "const A1 = Union{Tuple{Int}, Tuple{Float64}}; const A2 = Tuple{Union{Int, Float64}}; bug_apply_type_nt(s::Some{Type{A1}}) = NamedTuple{(:a,), s.value}((1,)); bug_apply_type_nt(Some{Type{A1}}(A2)) # INSTANT SIGILL (signal 4) in fresh process!",
+      "suspected_root_cause": "On `TypeEq` (`anyeq = true, uncertain = false`), `apply_type(NamedTuple, (:a,), A1)` throws and the `catch` block returns `Union{}` without checking `!anyeq`, emitting LLVM `unreachable` even though `==`-equal `A2` succeeds.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [
+          "https://github.com/JuliaLang/julia/issues/61839"
+        ],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-277",
+      "wave": 4,
+      "title": "cached_return_type misinterprets cached PartialStruct (undefs, fields) metadata as Const((undefs, fields)) when Tuple{Vector{Union{Nothing,Bool}}, Vector{Any}} <: rettype",
+      "component": "Compiler",
+      "severity": "critical",
+      "category": "miscompilation",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "Compiler/src/typeinfer.jl:138-139",
+        "Compiler/src/typeinfer.jl:1683-1695"
+      ],
+      "mwe": "const C_FIELDS = Any[1]; @noinline make_pair(v::Vector{Union{Nothing, Bool}}) = (v, C_FIELDS); make_pair(Union{Nothing, Bool}[true]); caller_bug(v::Vector{Union{Nothing, Bool}}) = (p = make_pair(v); (p[2] === C_FIELDS, Base.inferencebarrier(p[2]) === C_FIELDS)); caller_bug(Union{Nothing, Bool}[true]) # returns (false, true)!",
+      "suspected_root_cause": "`cached_return_type` distinguishes cached `PartialStruct` metadata from `Const` via `!(Tuple{Vector{Union{Nothing,Bool}}, Vector{Any}} <: rettype)`, which fails when the function genuinely returns that type, returning compiler metadata as `Const`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-278",
+      "wave": 4,
+      "title": "intrinsic_exct returns Union{TypeError, DivideError} instead of ErrorException for checked_{s,u}{div,rem}_int, causing full type confusion",
+      "component": "Compiler",
+      "severity": "critical",
+      "category": "memory_safety",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "Compiler/src/tfuncs.jl:3618-3620"
+      ],
+      "mwe": "function bug_div_exct(a, b); try Core.Intrinsics.checked_sdiv_int(a, b); :ok catch e; e isa DivideError ? :div : (e isa ErrorException, e isa TypeError, e.func) end; end; bug_div_exct(1, 2.0) # returns (false, true, Symbol(\": types of a and b must match\")) — reinterprets String as Symbol!",
+      "suspected_root_cause": "`intrinsic_exct` returns `Union{TypeError, DivideError}` for mismatched operands on `checked_{s,u}{div,rem}_int`, whereas runtime throws `ErrorException`, causing full type confusion in `catch` blocks.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": "https://github.com/KenoAIStaging/julia/issues/40",
+        "open_prs": [],
+        "keno_ai_bugs_list": true,
+        "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/checked-div-exct",
+        "related_issues": [],
+        "notes": "Tracked in KenoAIStaging/julia#40 and fixed in `fix/checked-div-exct`.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-279",
+      "wave": 4,
+      "title": "builtin_exct unconditionally returns BoundsError for Core._svec_ref, causing full type confusion and OOB field reads on TypeError / ArgumentError",
+      "component": "Compiler",
+      "severity": "critical",
+      "category": "memory_safety",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "Compiler/src/tfuncs.jl:3569-3570"
+      ],
+      "mwe": "function bug_svec_ref_typeerror(x::Int, y::Int); try Core._svec_ref(x, y); nothing catch e; (e isa BoundsError, typeof(e), e.a) end; end; bug_svec_ref_typeerror(1, 1) # returns (true, BoundsError, :_svec_ref) — reinterprets TypeError as BoundsError! 1-arg call reinterprets 1-field ArgumentError as 2-field BoundsError",
+      "suspected_root_cause": "`builtin_exct` returns `BoundsError` unconditionally for `Core._svec_ref` without checking arity or argument types.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": true,
+        "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/svec-ref-exception-type",
+        "related_issues": [],
+        "notes": "Fixed in Keno's list (`fix/svec-ref-exception-type`).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-280",
+      "wave": 4,
+      "title": "abstract_eval_setglobalonce! and abstract_eval_replaceglobal! fail to check failure_order <= success_order, deleting try/catch handlers and causing type confusion",
+      "component": "Compiler",
+      "severity": "critical",
+      "category": "miscompilation",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "Compiler/src/abstractinterpretation.jl:2926-2933",
+        "Compiler/src/abstractinterpretation.jl:2952-2959"
+      ],
+      "mwe": "module GMOrderBug; global x::Int = 1; end; (try Core.setglobalonce!(GMOrderBug, :x, 2, :monotonic, :sequentially_consistent); :no_throw catch e; (:caught, typeof(e)) end) # ConcurrencyViolationError escapes UNCAUGHT! replaceglobal! infers e::UndefVarError (type confusion)",
+      "suspected_root_cause": "Both functions validate `success_order` and `failure_order` independently without checking `failure_order <= success_order`, deleting `try`/`catch` or omitting `ConcurrencyViolationError` from `exct`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": "https://github.com/KenoAIStaging/julia/issues/27",
+        "open_prs": [],
+        "keno_ai_bugs_list": true,
+        "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/global-order-pair",
+        "related_issues": [],
+        "notes": "Tracked in KenoAIStaging/julia#27 and fixed in `fix/global-order-pair`.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-281",
+      "wave": 4,
+      "title": "_fieldtype_tfunc Union branch omits egal check, folding fieldtype on Type{Union{...}} to Const even for ==-equal DataType values",
+      "component": "Compiler",
+      "severity": "high",
+      "category": "miscompilation",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "Compiler/src/tfuncs.jl:1767-1771"
+      ],
+      "mwe": "const A1 = Union{Tuple{Tuple{Int}}, Tuple{Tuple{Float64}}}; const A2 = Tuple{Tuple{Union{Int, Float64}}}; bug_fieldtype_egal(s::Some{Type{A1}}) = (ft = fieldtype(s.value, 1); (ft === fieldtype(A1, 1), ft isa Union, typeof(ft))); bug_fieldtype_egal(Some{Type{A1}}(A2)) # returns (true, true, Union) instead of (false, false, DataType)!",
+      "suspected_root_cause": "`_fieldtype_tfunc`'s `Union` branch returns `Const(Union{ta, tb})` on `exact && exacta && exactb` without checking `egal`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": true,
+        "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/new-fieldtype-tfunc-union-remaining",
+        "related_issues": [],
+        "notes": "Likely covered by Keno's `fix/new-fieldtype-tfunc-union-remaining`.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-282",
+      "wave": 4,
+      "title": "_fieldtype_nothrow and _fieldtype_tfunc mishandle non-Type tuple value parameters inside Union, silently deleting throwing fieldtype calls",
+      "component": "Compiler",
+      "severity": "high",
+      "category": "miscompilation",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "Compiler/src/tfuncs.jl:1682-1715",
+        "Compiler/src/tfuncs.jl:1767-1771"
+      ],
+      "mwe": "const B1 = Union{Tuple{1}, Tuple{2}}; const B2 = Union{Tuple{1}, Tuple{Int}}; f_dead_ft_union(b::Bool) = (fieldtype(b ? B1 : B2, 1); 42); f_dead_ft_union(true) # returns 42 (silently deleted throwing fieldtype(B1, 1) call!)",
+      "suspected_root_cause": "`_fieldtype_nothrow` never checks that each `Union` arm's field type is a `Type` (non-`Type` tuple value params throw `TypeError`), and `_fieldtype_tfunc` omits `istypea && istypeb`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": true,
+        "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/new-fieldtype-tfunc-union-remaining",
+        "related_issues": [],
+        "notes": "Likely covered by Keno's `fix/new-fieldtype-tfunc-union-remaining`.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-283",
+      "wave": 4,
+      "title": "abstract_iteration (InferIterate2Arg) returns EFFECTS_THROWS (+t) instead of !t for provably infinite iterators, causing ADCE to delete infinite loops in try/catch",
+      "component": "Compiler",
+      "severity": "high",
+      "category": "miscompilation",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "Compiler/src/abstractinterpretation.jl:1922-1925"
+      ],
+      "mwe": "struct PureInfIter end; Base.iterate(::PureInfIter) = (1, 1); Base.iterate(::PureInfIter, s::Int) = (1, 1); @noinline function f_inf_catch(); try tuple(PureInfIter()...) catch end; 42; end; f_inf_catch() # returns 42 (infinite loop deleted by ADCE!)",
+      "suspected_root_cause": "`InferIterate2Arg` returns `EFFECTS_THROWS` (which has `terminates = true`) instead of `Effects()` when unrolling proves non-termination, so `try/catch` upgrades it to `EFFECTS_TOTAL`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": "https://github.com/JuliaLang/julia/issues/46173",
+        "open_prs": [],
+        "keno_ai_bugs_list": true,
+        "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/issue-46173-collect-infinite-iterator",
+        "related_issues": [],
+        "notes": "Tracked in #46173 and fixed in Keno's list (`fix/issue-46173-collect-infinite-iterator`).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-284",
+      "wave": 4,
+      "title": "nfields_tfunc drops outer UnionAll wrappers on Union arms, crashing type inference with ErrorException(\"unhandled TypeVar\")",
+      "component": "Compiler",
+      "severity": "high",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "Compiler/src/tfuncs.jl:634",
+        "Compiler/src/tfuncs.jl:639-644"
+      ],
+      "mwe": "const U_nt = Union{NamedTuple{N, T}, Tuple{Int}} where {N, T<:Tuple{Int, Int}}; bug_nfields(s::Some{U_nt}) = nfields(s.value); bug_nfields(Some{U_nt}((1,))) # Internal error: ErrorException(\"unhandled TypeVar\")",
+      "suspected_root_cause": "`nfields_tfunc` unwraps outer `UnionAll`s and recurses on bare `x.a`/`x.b` instead of `rewrap_unionall`, passing a free `TypeVar` to `widenconst`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. No matching open issue, open PR, or KenoAIStaging/julia branch found.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-285",
+      "wave": 4,
+      "title": "global_order_exct passes non-Const extended lattice elements (MustAlias, Conditional, PartialStruct) directly to hasintersect without widenconst, crashing type inference",
+      "component": "Compiler",
+      "severity": "high",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "Compiler/src/tfuncs.jl:4006-4014"
+      ],
+      "mwe": "bug_order_alias(s::Some{Any}) = Core.getglobal(Main, :Int, s.value); bug_order_alias(Some{Any}(:sequentially_consistent)) # Internal error: TypeError expected Type, got MustAlias(...)",
+      "suspected_root_cause": "`global_order_exct` calls `hasintersect(o, Symbol)` directly on non-`Const` extended lattice elements without `widenconst(o)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": true,
+        "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/global-order-conditional",
+        "related_issues": [],
+        "notes": "Fixed in Keno's list (`fix/global-order-conditional`).",
         "last_checked": "2026-12-31"
       }
     }
