@@ -1413,6 +1413,9 @@ end
     @test mapslices(identity, [1 2; 3 4], dims=(2,2)) == [1 2; 3 4] # previously an error
     @test_broken @inferred(mapslices(identity, [1 2; 3 4], dims=(2,2))) == [1 2; 3 4]
     @test mapslices(x -> x[1] == 1 ? [7, 7] : 5, [1 2 3; 4 5 6], dims=1) == [7 5 5; 7 5 5]
+    # the function may resize the slice
+    @test mapslices(pop!, [1 2 3; 4 5 6], dims=1) == [4 5 6]
+    @test mapslices(x -> sum(push!(x, 100)), [1 2 3; 4 5 6], dims=1) == [105 107 109]
 
     # type inference in mapslices
     a_ = @inferred (a -> mapslices(identity, reshape(a, size(a)..., 1, 1), dims=(3,4)))(a)
@@ -1494,6 +1497,12 @@ end
     b = [3, 1, 4, 2]
     copyto!(view(a, b), a)
     @test a == [2 1; 4 3]
+
+    # a mask that spans more than one chunk of a BitArray
+    B = falses(65)
+    B[1] = true
+    B[trues(65)] = view(B, 65:-1:1)
+    @test findall(B) == [65]
 end
 
 @testset "Base.mightalias unit tests" begin
@@ -1529,6 +1538,8 @@ end
     @test @views mightalias(AA, AA[:])
     @test @views mightalias(AA[:], AA[:])
     @test @views mightalias(AA[1:1], AA[1:2])
+
+    @test @views !mightalias(zeros(0)[:], zeros(0, 0)[:, :])
 end
 
 @testset "lexicographic comparison" begin
@@ -2396,6 +2407,10 @@ end
     @test rotl90(a,4) == a
     @test rotr90(a,4) == a
     @test rot180(a,2) == a
+    u = UpperTriangular([1 2; 0 3])
+    @test rot180(u) == rotl90(u, 2) == rotr90(u, 2) == [3 0; 2 1]
+    @test rot180(Diagonal([1, 2])) == Diagonal([2, 1])
+    @test rot180(Diagonal([π, π])) isa Diagonal
 end
 
 # issue #9648
@@ -3706,4 +3721,26 @@ end
     @test !isassigned(m, 1) && m[3] == "c"
     @test_throws BoundsError Base.unsetindex!(m, 4)
     @test_throws BoundsError Base.unsetindex!(m, big(0))
+end
+
+@testset "array arithmetic specializes on the operator (#65904)" begin
+    x = [1.0, 2.0]
+    v = view([1.0, 2.0, 3.0, 4.0], 3:4)
+    add(a, b) = a + b
+    sub(a, b) = a - b
+    mul(a, b) = a * b
+    div(a, b) = a / b
+    bcast(a, b) = a .+ b
+    @test add(x, v) == [4.0, 6.0]
+    @test sub(x, v) == [-2.0, -2.0]
+    @test mul(2.0, v) == [6.0, 8.0]
+    @test div(v, 2.0) == [1.5, 2.0]
+    @test add(x, x) == [2.0, 4.0]
+    bcast(x, v)
+    nalloc = @allocated bcast(x, v)
+    for (f, a, b) in ((add, x, v), (add, v, x), (sub, x, v), (mul, 2.0, v), (div, v, 2.0),
+                      (add, x, x), (mul, 2.0, x), (div, x, 2.0))
+        f(a, b)
+        @test (@allocated f(a, b)) <= nalloc
+    end
 end

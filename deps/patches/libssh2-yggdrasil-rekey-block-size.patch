@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yggdrasil
+Date: Tue, 29 Dec 2026 12:00:00 +0000
+Subject: [PATCH 17/17] transport: pad for the cipher in use after a key
+ re-exchange
+
+_libssh2_transport_send() read the block size before finishing a pending
+key re-exchange, and then encrypted with the new cipher. When that needs
+larger blocks, e.g. going from chacha20-poly1305 to aes256-ctr, the server
+drops the connection with a padding error.
+
+Submitted upstream: https://github.com/libssh2/libssh2/pull/2823
+---
+ src/transport.c | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/src/transport.c b/src/transport.c
+index e598afdc..92409d74 100644
+--- a/src/transport.c
++++ b/src/transport.c
+@@ -1016,9 +1016,7 @@ int _libssh2_transport_send(LIBSSH2_SESSION *session,
+                             const unsigned char *data, size_t data_len,
+                             const unsigned char *data2, size_t data2_len)
+ {
+-    int blocksize =
+-        (session->state & LIBSSH2_STATE_NEWKEYS) ?
+-        session->local.crypt->blocksize : 8;
++    int blocksize;
+     ssize_t padding_length;
+     size_t packet_length;
+     ssize_t total_length;
+@@ -1074,6 +1072,9 @@ int _libssh2_transport_send(LIBSSH2_SESSION *session,
+ 
+     encrypted = (session->state & LIBSSH2_STATE_NEWKEYS) ? 1 : 0;
+ 
++    /* only now, the key exchange above can change the cipher */
++    blocksize = encrypted ? session->local.crypt->blocksize : 8;
++
+     if(encrypted && session->local.crypt &&
+         CRYPT_FLAG_R(session, REQUIRES_FULL_PACKET)) {
+         auth_len = session->local.crypt->auth_len;

@@ -7,11 +7,10 @@
 
 function activate_codegen!()
     ccall(:jl_set_typeinf_func, Cvoid, (Any,), typeinf_ext_toplevel)
-    # Register the new unified compile and emit function
-    ccall(:jl_set_compile_and_emit_func, Cvoid, (Any,), compile_and_emit_native)
+    ccall(:jl_set_write_compiler_output_func, Cvoid, (Any,), write_compiler_output)
     Core.eval(Compiler, quote
         Core.OptimizedGenerics.CompilerPlugins.typeinf(::Nothing, mi::MethodInstance, source_mode::UInt8) =
-            Base.invoke_in_world(unsafe_load(cglobal(:jl_typeinf_world, UInt)), typeinf_ext_toplevel, mi, Base.tls_world_age(), source_mode, Compiler.TRIM_NO)
+            Base.invoke_in_world(unsafe_load(cglobal(:jl_typeinf_world, UInt)), typeinf_ext_toplevel, mi, Base.tls_world_age(), source_mode)
     end)
 end
 
@@ -46,7 +45,7 @@ function compile_invalidated!(world::UInt)
         return true
     end
     for mi in mis
-        typeinf_ext_toplevel(mi, world, SOURCE_MODE_ABI, TRIM_NO)
+        typeinf_ext_toplevel(mi, world, SOURCE_MODE_ABI)
     end
     return nothing
 end
@@ -66,8 +65,9 @@ end
 global bootstrapping_compiler::Bool = false
 function bootstrap!()
     global bootstrapping_compiler = true
+    ccall(:jl_start_bootstrap, Cvoid, ())
     let time() = ccall(:jl_clock_now, Float64, ())
-        println("Compiling the compiler. This may take several minutes ...")
+        println("Compiling the compiler...")
 
         ssa_inlining_pass!_tt = Tuple{typeof(ssa_inlining_pass!), IRCode, InliningState{NativeInterpreter}, Bool}
         optimize_tt = Tuple{typeof(optimize), NativeInterpreter, OptimizationState{NativeInterpreter}, InferenceResult}
@@ -116,12 +116,15 @@ function bootstrap!()
                     end
                     mi = specialize_method(m.method, Tuple{params...}, m.sparams)
                     #isa_compileable_sig(mi) || println(stderr, "WARNING: inferring `", mi, "` which isn't expected to be called.")
-                    typeinf_ext_toplevel(mi, world, isa_compileable_sig(mi) ? SOURCE_MODE_ABI : SOURCE_MODE_NOT_REQUIRED, TRIM_NO)
+                    typeinf_ext_toplevel(mi, world, isa_compileable_sig(mi) ? SOURCE_MODE_ABI : SOURCE_MODE_NOT_REQUIRED)
                 end
             end
         end
         endtime = time()
-        println("Base.Compiler ──── ", sub_float(endtime,starttime), " seconds")
+        # float printing isn't loaded yet, so format in C
+        ccall(:jl_printf, Cint, (Ptr{Cvoid}, Ptr{UInt8}, Float64...),
+              unsafe_load(cglobal(:jl_uv_stdout, Ptr{Cvoid})),
+              "Base.Compiler ──── %.3f seconds\n", sub_float(endtime, starttime))
     end
     activate_codegen!()
     global bootstrapping_compiler = false

@@ -736,7 +736,8 @@ function closewrite(s::LibuvStream; cancel::CancelTokenArg=DEFAULT_CANCEL)
         iolock_end()
         return
     end
-    src = cancel_source(resolve_cancel_token(cancel))
+    tok = resolve_cancel_token(cancel)
+    src = cancel_source(tok)
     # entry check: throw before issuing the shutdown request
     _iolocked_checkcancel(src)
     req = Libc.malloc(_sizeof_uv_shutdown)
@@ -745,13 +746,27 @@ function closewrite(s::LibuvStream; cancel::CancelTokenArg=DEFAULT_CANCEL)
                 req, s, @cfunction(uv_shutdowncb_task, Cvoid, (Ptr{Cvoid}, Cint)))
     if err < 0
         Libc.free(req)
+        if err == UV_ENOTSOCK && ccall(:uv_is_readable, Cint, (Ptr{Cvoid},), s.handle) == 0
+            # a Windows named pipe cannot be half-closed: close a write-only one,
+            # which flushes the pending writes first
+            ccall(:jl_close_uv, Cvoid, (Ptr{Cvoid},), s.handle)
+            s.status = StatusClosing
+            iolock_end()
+            wait_close(s, tok)
+            return
+        end
+        iolock_end()
         uv_error("shutdown", err)
     end
     # A shutdown request itself cannot be cancelled, so an interrupted wait
     # detaches it (its completion callback frees it).
     status = _wait_uvreq(src, s, req, false, nothing)::Cint
     if isopen(s)
-        if status < 0 || ccall(:uv_is_readable, Cint, (Ptr{Cvoid},), s.handle) == 0
+        if ccall(:uv_is_readable, Cint, (Ptr{Cvoid},), s.handle) == 0
+            close(s)
+            # likewise for a write-only Unix pipe that is not a socket
+            status == UV_ENOTSOCK && (status = Cint(0))
+        elseif status < 0
             close(s)
         end
     end
@@ -761,7 +776,7 @@ function closewrite(s::LibuvStream; cancel::CancelTokenArg=DEFAULT_CANCEL)
     nothing
 end
 
-function wait_close(x::Union{LibuvStream, LibuvServer})
+function wait_close(x::Union{LibuvStream, LibuvServer}, tok::MaybeToken=nothing)
     preserve_handle(x)
     lock(x.cond)
     locked = true
@@ -769,9 +784,9 @@ function wait_close(x::Union{LibuvStream, LibuvServer})
         while isopen(x)
             # close is the cleanup primitive: its completion wait is shielded
             # from cancellation (completion depends only on the event loop,
-            # not on any peer, so this wait is bounded)
+            # not on any peer, so this wait is bounded) unless given a token
             locked = false
-            wait(x.cond, nothing)
+            wait(x.cond, tok)
             locked = true
         end
     finally
@@ -959,7 +974,10 @@ function uv_readcb(handle::Ptr{Cvoid}, nread::Cssize_t, buf::Ptr{Cvoid})
                 # remind the client that stream.buffer is full
                 notify(stream.cond)
             elseif nread == UV_EOF # libuv called uv_stop_reading already
-                if stream.status != StatusClosing
+                if stream.status == StatusPaused
+                    # nobody is reading: leave the EOF for the next reader to find
+                    stream.status = StatusOpen
+                elseif stream.status != StatusClosing
                     stream.status = StatusEOF
                     notify(stream.cond)
                     if stream isa TTY

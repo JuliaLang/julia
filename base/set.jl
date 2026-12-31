@@ -127,7 +127,9 @@ function in!(x, s::AbstractSet)
 end
 
 function in!(x, s::Set)
-    xT = convert(eltype(s), x)
+    T = eltype(s)
+    xT = convert(T, x)
+    isequal(x, xT) || throw(KeyTypeError(T, x))
     idx, sh = ht_keyindex2_shorthash!(s.dict, xT)
     idx > 0 && return true
     _setindex!(s.dict, nothing, xT, -idx, sh)
@@ -943,14 +945,14 @@ function _replace!(new::Callable, res::AbstractArray, A::AbstractArray, count::I
                 @inbounds A[i] = y
             end
         else
-            for i in eachindex(A)
+            for i in eachindex(A, res)
                 @inbounds Ai = A[i]
                 y = new(Ai)
                 @inbounds res[i] = y
             end
         end
     else
-        for i in eachindex(A)
+        for i in eachindex(A, res)
             @inbounds Ai = A[i]
             if c < count
                 y = new(Ai)

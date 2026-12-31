@@ -420,6 +420,9 @@ end
     @test prevpow(Int64(10), Int64(1234567890123456789)) === Int64(1000000000000000000)
     @test prevpow(10, 101.0) === 100
     @test prevpow(10.0, 101) === 100.0
+    # the logarithm is rounded up to the exponent of a power that overflows
+    @test prevpow(Int64(8), typemax(Int64)) === Int64(8)^20
+    @test prevpow(UInt64(4), typemax(UInt64)) === UInt64(4)^31
     @test_throws DomainError prevpow(0, 3)
     @test_throws DomainError prevpow(3, 0)
 
@@ -810,6 +813,22 @@ end
         # Arguments of different Integer types do not lead to computation of
         # generalized binomial coefficient (issue #54296)
         @test @inferred(binomial(Int64(5), T(2))) === Int64(10)
+
+        # negative n where k - 1 - n overflows (issue #64201)
+        @test binomial(typemin(T), one(T)) === typemin(T)
+        @test binomial(-T(2), typemax(T)) === typemin(T)
+        @test_throws OverflowError binomial(typemin(T), T(2))
+        @test_throws OverflowError binomial(typemin(T) + one(T), T(2))
+        @test_throws OverflowError binomial(-T(3), typemax(T))
+    end
+    # exhaustive check against BigInt for Int8
+    for n in typemin(Int8):typemax(Int8), k in Int8(0):typemax(Int8)
+        exact = binomial(big(n), big(k))
+        if typemin(Int8) <= exact <= typemax(Int8)
+            @test binomial(n, k) === Int8(exact)
+        else
+            @test_throws OverflowError binomial(n, k)
+        end
     end
     for x in ((false,false), (false,true), (true,false), (true,true))
         @test binomial(x...) == (x != (false,true))

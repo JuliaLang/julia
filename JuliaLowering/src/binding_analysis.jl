@@ -175,6 +175,24 @@ function du_declare!(state::DefUseState, var_id)
     end
 end
 
+function du_visit_test!(ctx, state::DefUseState, e)
+    k = head(e)
+    has_label = false
+    if k === :&&
+        for term in children(flatten_ex(e))
+            has_label |= du_visit!(ctx, state, term)
+        end
+        return has_label
+    elseif k === :block && numchildren(e) >= 1
+        for child in children(e)[1:end-1]
+            has_label |= du_visit!(ctx, state, child)
+        end
+        return has_label | du_visit_test!(ctx, state, e[end])
+    else
+        return du_visit!(ctx, state, e)
+    end
+end
+
 # Returns whether e contained a symboliclabel
 function du_visit!(ctx, state::DefUseState, e)
     k = head(e)
@@ -274,11 +292,29 @@ function du_visit!(ctx, state::DefUseState, e)
         du_kill!(state) # not necessary, but included for flisp parity
         return has_label
 
+    elseif k === :&& || k === :||
+        prevs = Set{IdTag}[]
+        has_label = false
+        for (i, term) in enumerate(children(flatten_ex(e)))
+            if i > 1
+                push!(prevs, copy(state.live))
+                du_kill!(state)
+            end
+            has_label |= du_visit!(ctx, state, term)
+        end
+        while !isempty(prevs)
+            du_kill!(state)
+            prev = pop!(prevs)
+            has_label || du_restore!(state, prev)
+        end
+        return has_label
+
     elseif k === :if || k === :elseif || k === :trycatchelse || k === :tryfinally
         prev = copy(state.live)
         has_label = false
-        for child in children(e)
-            has_label |= du_visit!(ctx, state, child)
+        for (i, child) in enumerate(children(e))
+            has_label |= i == 1 && (k === :if || k === :elseif) ?
+                du_visit_test!(ctx, state, child) : du_visit!(ctx, state, child)
             du_kill!(state)
         end
         if has_label
@@ -294,8 +330,9 @@ function du_visit!(ctx, state::DefUseState, e)
         prev = copy(state.live)
         old_decl = du_enter_loop!(state)
         has_label = false
-        for child in children(e)
-            has_label |= du_visit!(ctx, state, child)
+        for (i, child) in enumerate(children(e))
+            has_label |= i == 1 && k === :_while ?
+                du_visit_test!(ctx, state, child) : du_visit!(ctx, state, child)
         end
         du_leave_loop!(state, old_decl)
         if has_label

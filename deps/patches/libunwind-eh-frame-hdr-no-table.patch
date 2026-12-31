@@ -1,0 +1,83 @@
+handle .eh_frame_hdr with no binary search table
+https://github.com/libunwind/libunwind/commit/3ac60d40878f44e7ab0a93942a5b47f98035ebd9
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Fran=C3=A7ois=20Rigault?= <frigo@amadeus.com>
+Date: Thu, 4 Jan 2024 16:05:00 +0100
+Subject: [PATCH] handle .eh_frame_hdr with no binary search table
+
+as reported on
+https://github.com/libunwind/libunwind/issues/161
+and https://github.com/benfred/py-spy/issues/398
+
+some binaries contain table_enc=DW_EH_PE_omit which is valid according
+to https://refspecs.linuxfoundation.org/LSB_1.3.0/gLSB/gLSB/ehframehdr.html
+
+On my environment I read:
+```
+$ objdump  -s -j .eh_frame_hdr /usr/lib64/libc.so.6
+
+/usr/lib64/libc.so.6:     file format elf64-x86-64
+
+Contents of section .eh_frame_hdr:
+ 1c37bc 011bffff 08000000                    ........
+              ||<--- 0xff = table_enc
+```
+which causes py-spy to crash with sigabort.
+Return an error code instead.
+
+(cherry picked from commit 3ac60d40878f44e7ab0a93942a5b47f98035ebd9)
+
+Backport to 1.8.4: also return instead of calling abort() if the table
+has an unsupported encoding, as 1.10 does since upstream f020b240.
+---
+ src/dwarf/Gfind_unwind_table.c | 34 ++++++++++------------------------
+ 1 file changed, 10 insertions(+), 24 deletions(-)
+
+diff --git a/src/dwarf/Gfind_unwind_table.c b/src/dwarf/Gfind_unwind_table.c
+index 91172fbf..d9d47667 100644
+--- a/src/dwarf/Gfind_unwind_table.c
++++ b/src/dwarf/Gfind_unwind_table.c
+@@ -177,32 +177,18 @@ dwarf_find_unwind_table (struct elf_dyn_info *edi,
+                                              &fde_count, NULL)) < 0)
+         return -UNW_ENOINFO;
+ 
++      /* A value of DW_EH_PE_omit indicates the binary search table is not present. */
++      if (hdr->table_enc == DW_EH_PE_omit)
++        return -UNW_ENOINFO;
++
+       if (hdr->table_enc != (DW_EH_PE_datarel | DW_EH_PE_sdata4))
+         {
+-    #if 1
+-          abort ();
+-    #else
+-          unw_word_t eh_frame_end;
+-
+-          /* If there is no search table or it has an unsupported
+-             encoding, fall back on linear search.  */
+-          if (hdr->table_enc == DW_EH_PE_omit)
+-            Debug (4, "EH lacks search table; doing linear search\n");
+-          else
+-            Debug (4, "EH table has encoding 0x%x; doing linear search\n",
+-                   hdr->table_enc);
+-
+-          eh_frame_end = max_load_addr; /* XXX can we do better? */
+-
+-          if (hdr->fde_count_enc == DW_EH_PE_omit)
+-            fde_count = ~0UL;
+-          if (hdr->eh_frame_ptr_enc == DW_EH_PE_omit)
+-            abort ();
+-
+-          return linear_search (unw_local_addr_space, ip,
+-                                eh_frame_start, eh_frame_end, fde_count,
+-                                pi, need_unwind_info, NULL);
+-    #endif
++          Debug (4, "EH table has encoding 0x%x; cannot use binary search\n",
++                 hdr->table_enc);
++
++          /* Cannot build a binary search table for unsupported encoding;
++             return 0 so the caller can fall back to other methods.  */
++          return 0;
+         }
+ 
+       edi->di_cache.start_ip = start_ip;

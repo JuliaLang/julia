@@ -11,16 +11,14 @@ const dsymutil_exe = Sys.iswindows() ? "dsymutil.exe" : "dsymutil"
 if Sys.iswindows()
     const LIBPATH_env = "PATH"
     const LIBPATH_default = ""
-    const pathsep = ';'
 elseif Sys.isapple()
     const LIBPATH_env = "DYLD_FALLBACK_LIBRARY_PATH"
     const LIBPATH_default = "~/lib:/usr/local/lib:/lib:/usr/lib"
-    const pathsep = ':'
 else
     const LIBPATH_env = "LD_LIBRARY_PATH"
     const LIBPATH_default = ""
-    const pathsep = ':'
 end
+const pathsep = Base.Filesystem.path_list_separator
 
 function adjust_ENV!(env::Dict, PATH::String, LIBPATH::String, adjust_PATH::Bool, adjust_LIBPATH::Bool)
     if adjust_LIBPATH
@@ -102,7 +100,9 @@ function ld(; strict_definitions::Bool = false)
     elseif Sys.isapple()
         flavor = "darwin"
         arch = Sys.ARCH == :aarch64 ? :arm64 : Sys.ARCH
-        default_args = `-arch $arch -platform_version macos $(Base.MACOS_PRODUCT_VERSION) $(Base.MACOS_PLATFORM_VERSION)`
+        # `-fixup_chains` is needed because Julia's package image loader does not support
+        # the older LC_DYLD_INFO format (default in LLD for macOS ≤12)
+        default_args = `-arch $arch -platform_version macos $(Base.MACOS_PRODUCT_VERSION) $(Base.MACOS_PLATFORM_VERSION) -fixup_chains`
         if !strict_definitions
             default_args = `$default_args -undefined dynamic_lookup`
         end
@@ -183,11 +183,17 @@ function _find_static(lib)
     end
 end
 
-function _find_loaded(re::Regex)
+function _find_loaded_or_nothing(re::Regex)
     for p in Libdl.dllist()
         occursin(re, p) && return p
     end
-    error("no loaded shared object matching $re")
+    return nothing
+end
+
+function _find_loaded(re::Regex)
+    p = _find_loaded_or_nothing(re)
+    p === nothing && error(lazy"no loaded shared object matching $re")
+    return p
 end
 
 function link_image_cmd(path, out; is_sysimage::Bool = false, debug_runtime::Bool = isdebugbuild())
@@ -208,7 +214,7 @@ function link_image_cmd(path, out; is_sysimage::Bool = false, debug_runtime::Boo
     crtend = String[]
     @static if Sys.iswindows()
         # From `x86_64-w64-mingw32-gcc -shared -Wl,--verbose`.
-        append!(LIBS,     String["-lopenlibm"])
+        append!(LIBS,     String["-latomic"])
         # libmsvcrt-os.a contains MinGW CRT objects that can refer back to
         # libmingw32.a/libmingwex.a; keep the selected CRT last.
         append!(LIBS,     String["-lmingw32", "-lgcc_s", "-lgcc", "-lmoldname", "-lmingwex", "-lmsvcrt-os", "-lmingw32", "-lmingwex", "-lmsvcrt-os", "-lkernel32"])
@@ -227,11 +233,24 @@ function link_image_cmd(path, out; is_sysimage::Bool = false, debug_runtime::Boo
         libc           = _find_loaded(r"/(?:libc|ld-musl-[^/]+)\.so\.\d+$")     # system libc
         ld_linux       = _find_loaded(r"/ld-(?:linux|musl|elf)[^/]*\.so\.\d+$") # system ld
         libc_nonshared = _find_static("libc_nonshared.a")
-        append!(LIBS,     String["-lgcc", "--as-needed", "-lgcc_s", "-latomic", "-lopenlibm", "--no-as-needed", libc])
+        append!(LIBS,     String["-lgcc", "--as-needed", "-lgcc_s", "-latomic", "--no-as-needed"])
+        # musl has no separate libm: its math functions are part of libc
+        libm = _find_loaded_or_nothing(r"/libm\.so\.\d+$")               # system libm
+        libm === nothing || append!(LIBS, String["--as-needed", libm, "--no-as-needed"])
+        push!(LIBS, libc)
         isfile(libc_nonshared) && push!(LIBS, libc_nonshared)
         append!(LIBS,     String["--as-needed", ld_linux, "--no-as-needed"])
         append!(crtbegin, String[_find_static("crti.o"), _find_static("crtbeginS.o")])
         append!(crtend,   String[_find_static("crtendS.o"), _find_static("crtn.o")])
+    end
+
+    # Images instrumented for ASAN must link the Darwin runtime dylib, which
+    # deps/sanitizers.mk installs into the lib directory. On Linux, the main
+    # executable provides the runtime callbacks.
+    @static if Sys.isapple()
+        if Base.JLOptions().target_sanitize_address != 0
+            push!(LIBS, "-lclang_rt.asan_osx_dynamic")
+        end
     end
 
     V = verbose_linking() ? "--verbose" : ""

@@ -1,0 +1,42 @@
+aarch64: compare the Linux sigreturn trampoline exactly
+https://github.com/libunwind/libunwind/commit/ef97ad7c0ff7abe2369fdf6ac767b926698b254b
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gregory LEOCADIE <gregory.leocadie@datadoghq.com>
+Date: Tue, 24 Nov 2026 07:55:20 +0000
+Subject: [PATCH] aarch64: compare the Linux sigreturn trampoline exactly
+
+unw_is_signal_frame() compares the code at the IP with the trampoline
+"mov x8, #0x8b; svc #0" through a mask. Any code that has every bit of
+the trampoline set matches too, like "mov x8, #0xff; svc #0" or
+"movk x9, #0xffef, lsl #16; ldr d9, [x8, #368]". unw_step() then
+decodes a signal frame that does not exist.
+
+The Linux trampoline never changes, so compare it exactly. FreeBSD and
+QNX keep the masked compare.
+
+(cherry picked from commit ef97ad7c0ff7abe2369fdf6ac767b926698b254b)
+
+Backport to 1.8.4: dropped the test.
+---
+ src/aarch64/Gis_signal_frame.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/aarch64/Gis_signal_frame.c b/src/aarch64/Gis_signal_frame.c
+index ace0e166..0d75073f 100644
+--- a/src/aarch64/Gis_signal_frame.c
++++ b/src/aarch64/Gis_signal_frame.c
+@@ -78,7 +78,13 @@ unw_is_signal_frame (unw_cursor_t *cursor)
+   if (ret < 0)
+     return ret;
+ 
++#if defined(__linux__)
++  /* A masked compare also matches unrelated code that has every bit of
++     the stub set, like "movk x9, #0xffef, lsl #16; ldr d9, [x8, #368]".  */
++  if (w0 != SIGNAL_RETURN)
++#else
+   if ((w0 & SIGNAL_RETURN) != SIGNAL_RETURN)
++#endif
+   	return 0;
+ #if defined(__FreeBSD__)
+   ip += 8;

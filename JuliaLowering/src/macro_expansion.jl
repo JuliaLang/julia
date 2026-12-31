@@ -28,7 +28,7 @@ function replace_unquoted(eqset, st, d)
             found = true
             for cc in children(c)
                 eq = ExprQuote(cc)
-                push!(cs, @ast(_, cc, eq::value))
+                push!(cs, @ast(_, cc, eq::value(;context=st.context)))
                 push!(eqset, eq)
             end
         else
@@ -78,14 +78,14 @@ function expand_exprquote(ctx, st)
     end
     eqset = Set{ExprQuote}() # theoretically ExprQuote can show up in input
     st2, _ = replace_unquoted(eqset, st, 0)
-    ex = est_to_expr(st2)
+    ex = syntax_to_expr(st2)
     isempty(eqset) ? exprquote_inert(st, ex) : exprquote_builder(eqset, st, ex)
 end
 
 function collect_syntaxunquote!(ctx, unquoted, st, depth)
     if head(st) === :syntaxunquote && depth == 0
         numchildren(st) !== 1 && throw(LoweringError(st, "malformed syntaxunquote"))
-        push!(unquoted, @ast ctx st[1] [:tuple st[1]])
+        push!(unquoted, @ast ctx st[1] [:call [:core "svec"::identifier] st[1]])
     else
         inner_depth = head(st) == :syntaxquote ? depth + 1 :
                       head(st) == :syntaxunquote ? depth - 1 : depth
@@ -107,9 +107,12 @@ function expand_syntaxquote(ctx, st)
             st, raw"unexpected `...` in bare `syntaxunquote` expression"))
     end
     unquoted = collect_syntaxunquote!(ctx, SyntaxList(), st, 0)
-    length(unquoted) == 0 ? @ast(ctx, st, [:syntaxinert st]) :
+    if length(unquoted) == 0
+        @ast(ctx, st, [:syntaxinert st])
+    else
         @ast ctx st [:call interpolate_syntax::value
-                 [:syntaxinert st] unquoted...]
+            [:syntaxinert st] [:call [:core "svec"::identifier] unquoted...]]
+    end
 end
 
 struct MacroExpansionError <: Exception
@@ -137,7 +140,7 @@ function Base.showerror(io::IO, exc::MacroExpansionError)
         # calling sourcetext() though that won't work well if it's a
         # synthetically-generated macro name path.
         macname_str = string(Expr(
-            :macrocall, est_to_expr(ctx.macrocall[1]), nothing))
+            :macrocall, syntax_to_expr(ctx.macrocall[1], nothing), nothing))
         print(io, " while expanding ", macname_str,
               " in module ", syntax_module(ctx.macrocall))
     end
@@ -204,87 +207,73 @@ function eval_macro_name(ctx, mctx::MacroContext, st0::SyntaxTree)
     end
 end
 
-function _macrocall_expr_location(st::SyntaxTree)
-    @jl_assert head(st) === :macrocall st
-    if head(st[2]) === :value
-        loc = st[2].value
-        if loc isa MacroSource
-            loc
-        elseif loc isa LineNumberNode
-            # Some macros, e.g. @cmd, don't play nicely with file == nothing
-            isnothing(loc.file) ? LineNumberNode(loc.line, :var"") : loc
-        else
-            LineNumberNode(0, :var"")
-        end
-    elseif head(st[2]) === :version
-        loc = first_linenode(st)
-        @static isdefinedglobal(Core, :MacroSource) ? Core.MacroSource(loc, st[2].value) : loc
-    else
-        LineNumberNode(0, :var"")
+function find_mixed_context(st, sc)
+    st.context === sc || return st
+    for c in children(st)
+        x = find_mixed_context(c, sc)
+        x === nothing || return x
     end
+end
+@noinline function macro_downgrade_error(st, bad_in_st, marg_i)
+    sts = Syntax[st[1], bad_in_st]
+    msgs = String["this macrocall expects `Expr`", "this `Syntax` contains hygiene information"]
+    if st[marg_i] !== bad_in_st
+        insert!(sts, 2, st[marg_i])
+        insert!(msgs, 2, "this macrocall argument couldn't be downgraded")
+    end
+    LoweringError("""failed to downgrade `Syntax` to bare expression for edition-1.14 macro.  This macro expects `Expr`, but the `Syntax` provided to it contains enhanced hygiene information.  To fix this, do one of the following:
+- Remove or overwrite the existing context (if this can be done correctly)
+- Upgrade the old macro to accept Syntax so conversion isn't needed
+""", sts, msgs, false)
+    # TODO: add
+    # - Call `encode_expr_hygiene` to represent hygiene with `escape` and `hygienic-scope` forms
 end
 
 function expand_macro(ctx::MacroExpansionContext, st::SyntaxTree)
     @jl_assert head(st) === :macrocall st
-    numchildren(st) >= 2 || throw(LoweringError(
-        st, "`macrocall` requires a macro name and source location"))
-    sc_in = st.context
-    macname = st[1]
+    numchildren(st) >= 1 ||
+        throw(LoweringError(st, "`macrocall` requires a macro name"))
     mctx = MacroContext(st)
-    macfunc = eval_macro_name(ctx, mctx, macname)
-    raw_args = st[3:end]
-
-    # `ctx.world === typemax(UInt)` is our sentinel for "latest world"
-    macro_world = ctx.world === typemax(UInt) ? Base.get_world_counter() : ctx.world
-    has_new_macro = hasmethod(macfunc, Tuple{typeof(mctx), typeof.(raw_args)...}; world=macro_world)
-
-    if has_new_macro
-        macro_args = Any[mctx, raw_args...]
-        macro_mi = lookup_method_instance(macfunc, macro_args, macro_world)
-        expanded = try
-            _invoke_in_world(ctx.world, __script_entry_macro, macfunc, macro_args...)
-        catch exc
-            rethrow(MacroExpansionError(mctx, st, "Error expanding macro", exc))
+    f = eval_macro_name(ctx, mctx, st[1])
+    raw_args = st[2:end]
+    new_m, old_m, any_new_m = nothing, nothing, false
+    new_args = Any[mctx, raw_args...]
+    method = new_m = macro_method(f, Tuple{typeof.(new_args)...}, ctx.world, st)
+    if new_m === nothing
+        old_args = Any[first_linenode(st), base_layer(ctx.syntax_context).mod]
+        for a in raw_args
+            push!(old_args, syntax_to_expr(a, nothing))
         end
-        st_out = if expanded isa SyntaxTree
-            expanded
-        else
-            (expanded isa Expr || expanded isa Symbol) && throw(LoweringError(
-                st, "implicit expr->syntaxtree: may later be allowed, but is probably a mistake today"))
-            expr_to_est(expanded, st)
+        method = old_m = macro_method(
+            f, Tuple{Core.Typeof.(old_args)...}, ctx.world, st)
+        if old_m === nothing
+            any_new_m = nothing !== macro_method(
+                f, Tuple{typeof(mctx), Vararg{Syntax}}, ctx.world, st)
         end
-    else
-        macro_loc = _macrocall_expr_location(st)
-        macro_lnn = macro_loc isa MacroSource ? macro_loc.lno : macro_loc
-        macro_args = Any[macro_loc, base_layer(ctx.syntax_context).mod]
-        for arg in raw_args
-            @jl_assert head(arg) !== :version arg # handled in EST conversion
-            push!(macro_args, est_to_expr(arg))
-        end
-        macro_mi = lookup_method_instance(macfunc, macro_args, macro_world)
-        st_out = try
-            _invoke_in_world(ctx.world, __script_entry_macro, macfunc, macro_args...)
-        catch exc
-            if exc isa MethodError && exc.f === macfunc && !isempty(
-                methods_in_world(macfunc, Tuple{typeof(mctx), Vararg{Any}}, ctx.world, st))
-                # If the macro has at least some methods implemented in the
-                # new style, assume the user meant to call one of those
-                # rather than any old-style macro methods which might exist
-                exc = MethodError(macfunc, (mctx, raw_args...,), ctx.world)
-            end
-            rethrow(MacroExpansionError(mctx, st, "Error expanding macro", exc))
-        end
-        st_out = expr_to_est(st_out, macro_lnn)
     end
-    # Module scope for the returned AST is the module where this particular
-    # method was defined (may be different from `parentmodule(macfunc)`)
-    mod_for_ast = macro_mi !== nothing ? macro_mi.def.module : parentmodule(macfunc)
+    if new_m !== nothing || (old_m === nothing && any_new_m)
+        margs = new_args
+    else
+        margs = old_args
+        for i in eachindex(raw_args)
+            bad = find_mixed_context(raw_args[i], st.context)
+            bad isa Syntax && throw(macro_downgrade_error(st, bad, i+1))
+        end
+    end
+    expanded = try
+        _invoke_in_world(ctx.world, __script_entry_macro, f, margs...)
+    catch exc
+        rethrow(MacroExpansionError(mctx, st, "Error expanding macro", exc))
+    end
+    st_out = new_m === nothing ? expr_to_syntax(expanded, first_linenode(st)) :
+        expanded isa Syntax ? expanded : throw(LoweringError(st, """expected `Syntax` from macro defined with edition >1.14. Either change this macro to return `Syntax`, or ensure its definition uses an older edition."""))
+
     sc2 = SyntaxContext(
-        ScopeLayer(mod_for_ast, sc_in.layer), st,
-        (has_new_macro ? JL_NEW_EDITION : JL_OLD_EDITION), false)
+        ScopeLayer((method::Method).module, st.context.layer), st,
+        (new_m !== nothing ? JL_NEW_EDITION : JL_OLD_EDITION), false)
     st_out2 = apply_expansion_layer(ctx, st_out, sc2, true, 0, 0)
     st_out3 = !ctx.recursive ? st_out2 : expand_forms_1(ctx, st_out2)
-    has_new_macro || _note_32026_hack!(st_out3, sc2)
+    new_m !== nothing || _note_32026_hack!(st_out3, sc2)
     st_out3
 end
 
@@ -377,9 +366,8 @@ function expand_forms_1(ctx::MacroExpansionContext, st::SyntaxTree)
         mac_ex = @ast ctx st [
             :macrocall
             st[1][1] # mac name
-            st[1][2] # loc
             st[2]    # do-lambda
-            children(st[1])[3:end]...
+            children(st[1])[2:end]...
         ]
         expand_macro(ctx, mac_ex)
     elseif k === :inert || k === :syntaxinert || k === :toplevel || k === :module

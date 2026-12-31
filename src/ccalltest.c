@@ -183,6 +183,10 @@ typedef struct {
 } struct18;
 
 typedef struct {
+    struct { float v[4]; } x, y, z;
+} struct19;
+
+typedef struct {
     jint x;
     jint y;
     char z;
@@ -497,6 +501,16 @@ DLLEXPORT struct18 test_18(struct18 a, int8_t b) {
     a.a += b*1;
     a.b -= b*2;
     a.c += b*3;
+    return a;
+}
+
+DLLEXPORT struct19 test_19(struct19 a, float b) {
+    //Twelve floats: too many for a homogeneous aggregate
+    for (int i = 0; i < 4; i++) {
+        a.x.v[i] += b*1;
+        a.y.v[i] += b*2;
+        a.z.v[i] += b*3;
+    }
     return a;
 }
 
@@ -1007,6 +1021,23 @@ DLLEXPORT int64_t test_reg_32_va(int n, ...) {
     int64_t x = va_arg(ap, int64_t);
     va_end(ap);
     return x;
+}
+
+// Every supported C ABI returns this aggregate through a hidden result pointer.
+typedef struct {
+    double a;
+    int64_t b;
+    int64_t pad[6];
+} struct_va_sret;
+
+DLLEXPORT struct_va_sret test_va_sret(double a, ...) {
+    struct_va_sret r = {0};
+    va_list ap;
+    va_start(ap, a);
+    r.a = a;
+    r.b = va_arg(ap, int);
+    va_end(ap);
+    return r;
 }
 
 // Exercise ABI classification at register boundaries; sentinels detect miscounts.

@@ -325,13 +325,19 @@ function verify_ir(ir::IRCode, print::Bool=true,
                         raise_error()
                     end
                 end
-                if !(edge == 0 && bb == 1) && !(edge in ir.cfg.blocks[bb].preds)
+                if edge == 0
+                    # Edge 0 is the function entry, so it only leads to the first block. The predecessor 0
+                    # of a catch block stands for exceptions, which can't provide a value to a φ node.
+                    bb == 1 && continue
+                    @verify_error "φ node $idx has an edge from the function entry, but is not in the first block"
+                    raise_error()
+                end
+                if !(edge in ir.cfg.blocks[bb].preds)
                     #Base.@show ir.argtypes
                     #Base.@show ir
                     @verify_error "Edge $edge of φ node $idx not in predecessor list"
                     raise_error()
                 end
-                edge == 0 && continue
                 if bb_unreachable(domtree, Int(edge))
                     # TODO: Disallow?
                     #@verify_error "Unreachable edge from #$edge should have been cleaned up at idx $idx"
@@ -339,6 +345,12 @@ function verify_ir(ir::IRCode, print::Bool=true,
                     continue
                 end
                 isassigned(stmt.values, i) || continue
+                # Only a `PhiCNode` can take a value over the edge from an `:enter` to its catch block
+                terminator = ir[SSAValue(last(ir.cfg.blocks[edge].stmts))][:stmt]
+                if isa(terminator, EnterNode) && terminator.catch_dest == bb
+                    @verify_error "φ node $idx takes a value over the exception edge from block $(Int(edge))"
+                    raise_error()
+                end
                 val = stmt.values[i]
                 phiT = ir.stmts[idx][:type]
                 if isa(val, SSAValue)

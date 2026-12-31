@@ -346,7 +346,7 @@ function convert_local_function_decl(ctx, ex)
     nospec_arg = !any(field_is_nospec) ? nothing :
         @ast ctx ex [:call "svec"::core [f::value for f in field_is_nospec]...]
     define_clstruct = type_ex = @ast ctx ex [:call
-        eval_closure_type::value
+        "eval_closure_type"::core
         ctx.mod::value
         name_str::symbol
         [:call "svec"::core sp_syms...]
@@ -684,7 +684,7 @@ function closure_convert_lambda(ctx, ex, sps)
     lam = @mknode(ex; children=lambda_children)
     if !isnothing(interpolations) && !isempty(interpolations)
         @ast ctx ex [:call
-            replace_captured_locals::value
+            "replace_captured_locals"::core
             lam
             [:call
                 "svec"::core

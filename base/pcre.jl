@@ -5,17 +5,20 @@
 module PCRE
 
 import ..RefValue, ..DenseUTF8String
+import ..Libc.Libdl: LazyLibrary, BundledLazyLibraryPath
 
 # include($BUILDROOT/base/pcre_h.jl)
 include(string(Base.BUILDROOT, "pcre_h.jl"))
 
-if Sys.iswindows()
-    const PCRE_LIB = "libpcre2-8-0.dll"
-elseif Sys.isapple()
-    const PCRE_LIB = "@rpath/libpcre2-8.0.dylib"
-else
-    const PCRE_LIB = "libpcre2-8.so.0"
-end
+const PCRE_LIB = LazyLibrary(
+    if Sys.iswindows()
+        BundledLazyLibraryPath("libpcre2-8-0.dll")
+    elseif Sys.isapple()
+        BundledLazyLibraryPath("libpcre2-8.0.dylib")
+    else
+        BundledLazyLibraryPath("libpcre2-8.so.0")
+    end
+)
 
 function create_match_context()
     JIT_STACK_START_SIZE = 32768
@@ -174,6 +177,8 @@ function compile(pattern::AbstractString, options::Integer)
 end
 
 function jit_compile(regex::Ptr{Cvoid})
+    # MSAN doesn't see what the code from PCRE's JIT writes, such as the match offsets
+    Base.JLOptions().target_sanitize_memory != 0 && return false
     errno = ccall((:pcre2_jit_compile_8, PCRE_LIB), Cint,
                   (Ptr{Cvoid}, UInt32), regex, JIT_COMPLETE)
     errno == 0 && return true

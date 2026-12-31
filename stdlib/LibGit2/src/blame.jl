@@ -38,7 +38,7 @@ function Base.getindex(blame::GitBlame, i::Integer)
     GC.@preserve blame begin
         hunk_ptr = ccall((:git_blame_get_hunk_byindex, libgit2),
                           Ptr{BlameHunk},
-                          (Ptr{Cvoid}, Csize_t), blame.ptr, i-1)
+                          (Ptr{Cvoid}, UInt32), blame.ptr, i-1)
         elem = unsafe_load(hunk_ptr)
     end
     return elem

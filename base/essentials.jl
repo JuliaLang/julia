@@ -14,9 +14,9 @@ length(t::AbstractArray) = (@inline; prod(size(t)))
 size(a::GenericMemory) = (getfield(a, :length),)
 throw_boundserror(A) = (@noinline; throw(BoundsError(A, ())))
 throw_boundserror(A, I) = (@noinline; throw(BoundsError(A, I)))
-throw_boundserror(A, i1, i2, I...) = (@noinline; throw(BoundsError(A, (i1, i2, I...))))
+throw_boundserror(A, i1, i2, I::Vararg{Any,N}) where {N} = (@noinline; throw(BoundsError(A, (i1, i2, I...))))
 _throw_boundserror_indices(A) = (@noinline; throw(BoundsError(A, ())))
-_throw_boundserror_indices(A, i1, I...) = (@noinline; throw(BoundsError(A, (i1, I...))))
+_throw_boundserror_indices(A, i1, I::Vararg{Any,N}) where {N} = (@noinline; throw(BoundsError(A, (i1, I...))))
 
 # multidimensional getindex will be defined later on
 
@@ -822,6 +822,9 @@ function reinterpret(::Type{Out}, x) where {Out}
     return _reinterpret(Out, x)
 end
 
+# Avoid unintentional specialization for widened `x::Function`.
+reinterpret(::Type{Int32}, x::Core.IntrinsicFunction) = bitcast(Int32, x)
+
 """
     sizeof(T::DataType)
     sizeof(obj)
@@ -878,7 +881,7 @@ not a `DataType`. Any other type or object throws an error.
 
 This may differ from `8*sizeof(T)`: `sizeof` rounds the value bytes up to a multiple of the type's
 alignment (see the manual section on primitive types), and the bits past the declared width are
-padding.
+unused. For example, a `Bool` has one bit, but is stored in a byte.
 
 See also [`sizeof`](@ref).
 

@@ -1,0 +1,229 @@
+coredump: validate ELF note bounds against the segment
+https://github.com/libunwind/libunwind/commit/fb0bf688ec8e99a2a884f71ba3d96b5b0eae144a
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: basavaraj-sm05 <basavaraj@digiscrypt.com>
+Date: Fri, 6 Nov 2026 05:04:48 +0530
+Subject: [PATCH] coredump: validate ELF note bounds against the segment
+
+The coredump reader parses PT_NOTE segments straight from the core file
+opened by _UCD_create(), so the note sizes and counts it reads are
+untrusted when unwinding a core from an unknown source.
+
+_UCD_elf_visit_notes() only checked that a note began inside the segment
+before reading the fixed Elf64_Nhdr header and deriving the name and desc
+pointers from n_namesz and n_descsz, so a truncated or oversized note
+read its header and handed out-of-segment pointers to the callbacks.
+Bound the whole note, header plus aligned name and desc, to the segment.
+
+_handle_nt_file_note() trusted the note's entry count and walked the
+trailing file names with strlen(), both of which ran past the note. Pass
+the note size in and bound the count and each name scan to it.
+
+In _save_thread_notes() a register note arriving before any status note
+indexed threads[-1], and the register copies used the declared note size
+rather than the destination size. Guard the register notes on a thread
+being present and cap each copy, as the generic NT_PRSTATUS path already
+does.
+
+(cherry picked from commit fb0bf688ec8e99a2a884f71ba3d96b5b0eae144a)
+
+Backport to 1.8.4: includes the memcpy-based reads of the NT_FILE note
+from upstream ca2629bd, and the size check for NT_PRSTATUS from upstream
+f6ea4970, without its handling of a different timeval size.
+---
+ src/coredump/_UCD_corefile_elf.c            | 17 ++++++---
+ src/coredump/_UCD_get_mapinfo_linux.c       | 41 ++++++++++++++++-----
+ src/coredump/_UCD_get_threadinfo_prstatus.c | 37 +++++++++++++++----
+ 3 files changed, 71 insertions(+), 24 deletions(-)
+
+diff --git a/src/coredump/_UCD_corefile_elf.c b/src/coredump/_UCD_corefile_elf.c
+index 045e0437..214fe52c 100644
+--- a/src/coredump/_UCD_corefile_elf.c
++++ b/src/coredump/_UCD_corefile_elf.c
+@@ -98,7 +98,8 @@ _UCD_elf_visit_notes(uint8_t *segment, size_t segment_size, note_visitor_t visit
+ {
+   int ret = UNW_ESUCCESS;
+   size_t parsed_size = 0;
+-  while (parsed_size < segment_size)
++  const size_t header_size = sizeof(Elf64_Nhdr);
++  while (parsed_size + header_size <= segment_size)
+   {
+     /*
+      * Note that Elf32_Nhdr and Elf64_Nhdr are identical, so it doesn't matter which
+@@ -106,10 +107,14 @@ _UCD_elf_visit_notes(uint8_t *segment, size_t segment_size, note_visitor_t visit
+      * bigger is better.
+      */
+     Elf64_Nhdr *note = (Elf64_Nhdr *)(segment + parsed_size);
+-    unsigned header_size = sizeof(Elf64_Nhdr);
+-    unsigned name_size = UNW_ALIGN(note->n_namesz, 4);
+-    unsigned desc_size = UNW_ALIGN(note->n_descsz, 4);
+-    unsigned note_size = header_size + name_size + desc_size;
++    /* n_namesz and n_descsz come straight from the core file.  Compute the
++     * aligned sizes as size_t so they can't wrap, and make sure the name and
++     * desc both fall within the segment before handing them to the callback. */
++    size_t name_size = UNW_ALIGN(note->n_namesz, 4);
++    size_t desc_size = UNW_ALIGN(note->n_descsz, 4);
++    size_t avail = segment_size - parsed_size - header_size;
++    if (name_size > avail || desc_size > avail - name_size)
++      break;
+     char *name = (char *)(note) + header_size;
+     uint8_t *desc = (uint8_t *)(note) + header_size + name_size;
+ 
+@@ -119,7 +124,7 @@ _UCD_elf_visit_notes(uint8_t *segment, size_t segment_size, note_visitor_t visit
+       break;
+     }
+ 
+-    parsed_size += note_size;
++    parsed_size += header_size + name_size + desc_size;
+   }
+   return ret;
+ }
+diff --git a/src/coredump/_UCD_get_mapinfo_linux.c b/src/coredump/_UCD_get_mapinfo_linux.c
+index 1157ac14..80c4644b 100644
+--- a/src/coredump/_UCD_get_mapinfo_linux.c
++++ b/src/coredump/_UCD_get_mapinfo_linux.c
+@@ -80,22 +80,43 @@ static const size_t mapinfo_offset = sizeof (core_nt_file_hdr_t);
+  * Any file names that end in the string "(deleted)" are ignored.
+  */
+ static int
+-_handle_nt_file_note (uint8_t *desc, void *arg)
++_handle_nt_file_note (uint8_t *desc, uint32_t desc_size, void *arg)
+ {
+   struct UCD_info *ui = (struct UCD_info *)arg;
+-  core_nt_file_hdr_t *mapinfo = (core_nt_file_hdr_t *)desc;
+-  core_nt_file_entry_t *maps = (core_nt_file_entry_t *) (desc + mapinfo_offset);
+-  char *strings = (char *) (desc + mapinfo_offset + sizeof (core_nt_file_entry_t) * mapinfo->count);
+ 
+-  for (unsigned long i = 0; i < mapinfo->count; ++i)
++  /* desc may not be naturally aligned (it sits at an odd offset within the
++   * PT_NOTE segment), so use memcpy to read the header and each entry to
++   * avoid SIGBUS on strict-alignment architectures such as SPARC64. */
++  core_nt_file_hdr_t hdr;
++  if (desc_size < sizeof (hdr))
++    return UNW_ESUCCESS;
++  memcpy (&hdr, desc, sizeof (hdr));
++
++  /* count and the file names that follow the entry array all come from the
++   * core file.  Reject a count whose fixed-size entry array would already run
++   * past the note, and bound every file-name scan to the note so a missing
++   * terminator can't read off the end of the segment. */
++  uint8_t *desc_end = desc + desc_size;
++  uint8_t *entries_base = desc + mapinfo_offset;
++  if (hdr.count > (size_t) (desc_end - entries_base) / sizeof (core_nt_file_entry_t))
++    return UNW_ESUCCESS;
++  char *strings = (char *) (entries_base + sizeof (core_nt_file_entry_t) * hdr.count);
++
++  for (unsigned long i = 0; i < hdr.count; ++i)
+     {
+-      size_t len = strlen (strings);
++      core_nt_file_entry_t entry;
++      memcpy (&entry, entries_base + i * sizeof (core_nt_file_entry_t), sizeof (entry));
++
++      uint8_t *nul = memchr (strings, '\0', (size_t) (desc_end - (uint8_t *) strings));
++      if (nul == NULL)
++        break;
++      size_t len = (size_t) ((char *) nul - strings);
+ 
+       for (unsigned p = 0; p < ui->phdrs_count; ++p)
+         {
+           if (ui->phdrs[p].p_type == PT_LOAD
+-              && maps[i].start >= ui->phdrs[p].p_vaddr
+-              && maps[i].end <= ui->phdrs[p].p_vaddr + ui->phdrs[p].p_memsz)
++              && entry.start >= ui->phdrs[p].p_vaddr
++              && entry.end <= ui->phdrs[p].p_vaddr + ui->phdrs[p].p_memsz)
+             {
+               if (len > deleted_len && memcmp (strings + len - deleted_len, deleted, deleted_len))
+                 {
+@@ -131,7 +152,7 @@ _handle_nt_file_note (uint8_t *desc, void *arg)
+  */
+ static int
+ _handle_pt_note_segment (uint32_t  n_namesz UNUSED,
+-                         uint32_t  n_descsz UNUSED,
++                         uint32_t  n_descsz,
+                          uint32_t  n_type,
+                          char     *name,
+                          uint8_t  *desc,
+@@ -140,7 +161,7 @@ _handle_pt_note_segment (uint32_t  n_namesz UNUSED,
+ #ifdef NT_FILE
+   if (n_type == NT_FILE && strcmp (name, "CORE") == 0)
+     {
+-      return _handle_nt_file_note (desc, arg);
++      return _handle_nt_file_note (desc, n_descsz, arg);
+     }
+ #endif
+   return UNW_ESUCCESS;
+diff --git a/src/coredump/_UCD_get_threadinfo_prstatus.c b/src/coredump/_UCD_get_threadinfo_prstatus.c
+index c5927d9c..af6020d2 100644
+--- a/src/coredump/_UCD_get_threadinfo_prstatus.c
++++ b/src/coredump/_UCD_get_threadinfo_prstatus.c
+@@ -71,7 +71,7 @@ _count_thread_notes(uint32_t  n_namesz UNUSED,
+  */
+ static int
+ _save_thread_notes(uint32_t  n_namesz UNUSED,
+-                   uint32_t  n_descsz UNUSED,
++                   uint32_t  n_descsz,
+                    uint32_t  n_type,
+                    char     *name UNUSED,
+                    uint8_t  *desc,
+@@ -81,17 +81,34 @@ _save_thread_notes(uint32_t  n_namesz UNUSED,
+ #if defined(HAVE_PROCFS_STATUS)
+   if (0 == strcmp(name, QNX_NOTE_NAME))
+     {
++      /* n_descsz is attacker-controlled, so cap each copy at the destination
++         size, and don't touch threads[n_threads-1] for a register note that
++         arrives before any QNT_CORE_STATUS note (n_threads still zero). */
+       switch (n_type)
+ 	    {
+         case QNT_CORE_STATUS:
+-          ++ui->n_threads;
+-          memcpy(&ui->threads[ui->n_threads-1].prstatus.thread, desc, (size_t)n_descsz);
++          {
++            UCD_proc_status_t *dst = &ui->threads[ui->n_threads].prstatus;
++            size_t copy_sz = n_descsz < sizeof(dst->thread) ? n_descsz : sizeof(dst->thread);
++            memcpy(&dst->thread, desc, copy_sz);
++            ++ui->n_threads;
++          }
+           break;
+         case QNT_CORE_GREG:
+-          memcpy(&ui->threads[ui->n_threads-1].prstatus.greg, desc, (size_t)n_descsz);
++          if (ui->n_threads > 0)
++            {
++              UCD_proc_status_t *dst = &ui->threads[ui->n_threads-1].prstatus;
++              size_t copy_sz = n_descsz < sizeof(dst->greg) ? n_descsz : sizeof(dst->greg);
++              memcpy(&dst->greg, desc, copy_sz);
++            }
+           break;
+         case QNT_CORE_FPREG:
+-          memcpy(&ui->threads[ui->n_threads-1].prstatus.fpreg, desc, (size_t)n_descsz);
++          if (ui->n_threads > 0)
++            {
++              UCD_proc_status_t *dst = &ui->threads[ui->n_threads-1].prstatus;
++              size_t copy_sz = n_descsz < sizeof(dst->fpreg) ? n_descsz : sizeof(dst->fpreg);
++              memcpy(&dst->fpreg, desc, copy_sz);
++            }
+           break;
+         default:
+           break;
+@@ -100,14 +117,18 @@ _save_thread_notes(uint32_t  n_namesz UNUSED,
+ #else
+   if (n_type == NT_PRSTATUS)
+     {
+-      memcpy(&ui->threads[ui->n_threads].prstatus, desc, sizeof(UCD_proc_status_t));
++      size_t copy_sz = n_descsz < sizeof(UCD_proc_status_t) ? n_descsz : sizeof(UCD_proc_status_t);
++      UCD_proc_status_t *dst = &ui->threads[ui->n_threads].prstatus;
++      memset(dst, 0, sizeof(*dst));
++      memcpy(dst, desc, copy_sz);
+       ++ui->n_threads;
+     }
+ #endif
+ #ifdef HAVE_ELF_FPREGSET_T
+-  if (n_type == NT_FPREGSET)
++  if (n_type == NT_FPREGSET && ui->n_threads > 0)
+     {
+-      memcpy(&ui->threads[ui->n_threads-1].fpregset, desc, sizeof(elf_fpregset_t));
++      size_t copy_sz = n_descsz < sizeof(elf_fpregset_t) ? n_descsz : sizeof(elf_fpregset_t);
++      memcpy(&ui->threads[ui->n_threads-1].fpregset, desc, copy_sz);
+     }
+ #endif
+   return UNW_ESUCCESS;

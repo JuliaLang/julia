@@ -325,7 +325,7 @@ function list(stream::IO, block::MD)
         initial, regex =
             if m.captures[3] === nothing
                 # An unordered list. Use `-1` to flag the list as unordered.
-                -1, Regex("^ {0,3}(\\$(m.captures[1]))( |\$)")
+                -1, BULLETS
             elseif m.captures[3] == "."
                 # An ordered list with `1. ` style numbering.
                 Base.parse(Int, something(m.captures[2])), r"^ {0,3}([0-9]{1,9})\.( |$)"
@@ -355,12 +355,14 @@ function list(stream::IO, block::MD)
                 # Indented text that is part of the current list item.
                 print(buffer, readline(stream, keep=true))
             else
-                matched = matchstart(stream, regex)
-                if matched === nothing
-                    # Unindented text meaning we have left the current list.
+                matched = matchstart(stream, regex; eat = false)
+                if matched === nothing || (initial < 0 && matched.captures[1] != m.captures[1])
+                    # Unindented text, or a different bullet character, meaning we have
+                    # left the current list.
                     pushitem!(list, buffer)
                     break
                 end
+                skip(stream, ncodeunits(matched.match)) # list markers are ASCII-only
                 list.loose |= blank
 
                 # Start of a new list item.

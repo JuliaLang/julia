@@ -1193,6 +1193,25 @@ test_memory_undef(Union{Nothing,Integer})
 test_memory_undef(UndefComplex{Any})
 test_memory_undef(UndefComplex{UndefComplex{Any}})
 
+# If the modify callback moves an inline union to another arm, the runtime
+# modify must retry without writing, so the retry sees the callback's store.
+mutable struct ModifyUnionArm
+    y::Union{Nothing,Int8}
+end
+for T in (Nothing, Type{Union{}})
+    m = Memory{Union{T,Int8}}(undef, 1)
+    m[1] = T === Nothing ? nothing : Union{}
+    calls = 0
+    op = (old, new) -> (calls += 1; calls == 1 && (m[1] = Int8(7)); new)
+    @test Base.inferencebarrier(memoryrefmodify!)(memoryref(m), op, Int8(42), :not_atomic, false) === Pair{eltype(m),eltype(m)}(Int8(7), Int8(42))
+    @test calls == 2
+end
+let x = ModifyUnionArm(nothing), calls = 0
+    op = (old, new) -> (calls += 1; calls == 1 && (x.y = Int8(7)); new)
+    @test Base.inferencebarrier(modifyfield!)(x, :y, op, Int8(42), :not_atomic) === Pair{Union{Nothing,Int8},Union{Nothing,Int8}}(Int8(7), Int8(42))
+    @test calls == 2
+end
+
 # memoryrefunset! — every scenario below is exercised twice: once with `Ref(r)`
 # (the memref's type stays concrete, so emit_f_opmemory in src/codegen.cpp lowers
 # the call inline), and once with `Ref{Any}(r)` (the memref's static type is Any,
@@ -1613,4 +1632,68 @@ if Base.JLOptions().depwarn == 2
     @atomic a[] = 5                 # the supported replacement
     @test (@atomic a[]) == 5
     @test (@atomic a[] += 1) == 6   # atomic read-modify-write replacement for `a[] += 1`
+end
+
+# an atomic modify op that is a closure or a callable struct with fields
+# (https://github.com/JuliaLang/julia/issues/63924)
+struct AddScaled63924
+    w::Int
+end
+(f::AddScaled63924)(x, y) = x + y * f.w
+@testset "atomic modify with a non-singleton op" begin
+    r = ARefxy(1, 2)
+    function modify_closure(r, v, w)
+        op(x, y) = x + y * w
+        @atomic r.x op v
+    end
+    @test modify_closure(r, 2, 3) === (1 => 7)
+    @test (@atomic r.x) === 7
+    @test modifyfield!(r, :x, AddScaled63924(4), 2, :sequentially_consistent) === (7 => 15)
+    @test (@atomic r.x) === 15
+    p = Ptr{Int}(Libc.malloc(sizeof(Int)))
+    unsafe_store!(p, 1)
+    @test Base.unsafe_modify!(p, AddScaled63924(5), 2, :sequentially_consistent) === (1 => 11)
+    @test unsafe_load(p) === 11
+    Libc.free(p)
+end
+
+primitive type UnusedBits12 12 end
+primitive type UnusedBits17 17 end
+primitive type UnusedBits24 24 end # the padding is a whole byte
+primitive type UnusedBits129 129 end # atomic operations need a lock
+mutable struct UnusedBitsAtomic{T}; @atomic x::T; end
+mutable struct UnusedBitsPlain{T}; x::T; end
+@testset "the runtime zeroes the unused bits of $T" for T in (UnusedBits12, UnusedBits17, UnusedBits24, UnusedBits129)
+    trunc(x) = sizeof(T) > 16 ? Core.Intrinsics.zext_int(T, x) : Core.Intrinsics.trunc_int(T, x)
+    x, y = trunc(0x00000123), trunc(0x00000456)
+    bytes(p::Ptr) = [unsafe_load(Ptr{UInt8}(p), i) for i in 1:sizeof(T)]
+    bytes(@nospecialize(x)) = GC.@preserve x bytes(ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), x))
+    clean(x) = [reinterpret(UInt8, [x]); zeros(UInt8, sizeof(T) - 2)]
+    # set all the unused bits in memory
+    function dirty(r)
+        GC.@preserve r begin
+            p = Ptr{UInt8}(pointer_from_objref(r)) + fieldoffset(typeof(r), 1)
+            nbits = Core.bitsizeof(T)
+            for i in nbits:8sizeof(T)-1
+                b = unsafe_load(p, i ÷ 8 + 1)
+                unsafe_store!(p, b | (0x01 << (i % 8)), i ÷ 8 + 1)
+            end
+        end
+        return r
+    end
+    get, swap!, modify!, replace! = Any[getfield, swapfield!, modifyfield!, replacefield!]
+    right(_, x) = x
+    for (R, order) in ((UnusedBitsAtomic{T}, (:sequentially_consistent,)), (UnusedBitsPlain{T}, ()))
+        @test bytes(get(dirty(R(x)), :x, order...)) == clean(0x0123)
+        @test bytes(swap!(dirty(R(x)), :x, y, order...)) == clean(0x0123)
+        r = dirty(R(x))
+        old = modify!(r, :x, right, y, order...)
+        @test bytes(old) == clean(0x0123)
+        @test getfield(r, :x, order...) === y
+        for (expected, success) in ((y, false), (x, true))
+            old = replace!(dirty(R(x)), :x, expected, y, order...)
+            @test old.success === success
+            @test bytes(old) == clean(0x0123)
+        end
+    end
 end

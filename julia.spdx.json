@@ -171,18 +171,6 @@
             "summary": "Double precision SIMD-oriented Fast Mersenne Twister"
         },
         {
-            "name": "OpenLibm",
-            "SPDXID": "SPDXRef-OpenLibm",
-            "downloadLocation": "git+https://github.com/JuliaMath/openlibm.git",
-            "filesAnalyzed": false,
-            "homepage": "https://julialang.org",
-            "sourceInfo": "The git hash of the version in use can be found in the file deps/openlibm.version",
-            "licenseConcluded": "MIT",
-            "licenseDeclared": "MIT AND BSD-2-Clause-FreeBSD AND ISC",
-            "copyrightText": "Copyright (c) 2011-14 The Julia Project.  Copyright (c) 2008 Stephen L. Moshier steve@moshier.net  Copyright 1992-2011 The FreeBSD Project. All rights reserved.  Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.",
-            "summary": "High quality system independent, portable, open source libm implementation"
-        },
-        {
             "name": "GMP",
             "SPDXID": "SPDXRef-GMP",
             "downloadLocation": "https://gmplib.org/download/gmp/",
@@ -327,6 +315,18 @@
             "licenseDeclared": "MIT",
             "copyrightText": "Copyright (c) 2012, 2014, 2015, 2016 Tatsuhiro Tsujikawa\nCopyright (c) 2012, 2014, 2015, 2016 nghttp2 contributors",
             "summary": "nghttp2 is an implementation of HTTP/2 and its header compression algorithm HPACK in C."
+        },
+        {
+            "name": "mimalloc",
+            "SPDXID": "SPDXRef-mimalloc",
+            "downloadLocation": "git+https://github.com/microsoft/mimalloc.git",
+            "filesAnalyzed": false,
+            "homepage": "https://github.com/microsoft/mimalloc",
+            "sourceInfo": "The git hash of the version in use can be found in the file deps/mimalloc.version",
+            "licenseConcluded": "MIT",
+            "licenseDeclared": "MIT",
+            "copyrightText": "Copyright (c) 2018-2025 Microsoft Corporation, Daan Leijen",
+            "summary": "mimalloc is a general purpose memory allocator. Julia uses it for large garbage-collected objects on Linux and Windows."
         },
         {
             "name": "PicoSAT",
@@ -559,11 +559,6 @@
             "relatedSpdxElement": "SPDXRef-JuliaMain"
         },
         {
-            "spdxElementId": "SPDXRef-OpenLibm",
-            "relationshipType": "BUILD_DEPENDENCY_OF",
-            "relatedSpdxElement": "SPDXRef-JuliaMain"
-        },
-        {
             "spdxElementId": "SPDXRef-GMP",
             "relationshipType": "BUILD_DEPENDENCY_OF",
             "relatedSpdxElement": "SPDXRef-JuliaMain"
@@ -620,6 +615,11 @@
         },
         {
             "spdxElementId": "SPDXRef-NGHTTP2",
+            "relationshipType": "BUILD_DEPENDENCY_OF",
+            "relatedSpdxElement": "SPDXRef-JuliaMain"
+        },
+        {
+            "spdxElementId": "SPDXRef-mimalloc",
             "relationshipType": "BUILD_DEPENDENCY_OF",
             "relatedSpdxElement": "SPDXRef-JuliaMain"
         },

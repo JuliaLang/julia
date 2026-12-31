@@ -71,7 +71,6 @@ isfile("userimg.jl") && error("""
     system image with `julia --sysimage <image> --output-o <file> <script>`.""")
 
 Base.__init_build()
-atexit(Base.__uninit_build)
 
 # load some stdlib packages but don't put their names in Main
 let
@@ -79,7 +78,8 @@ let
     # Run with the `--exclude-jlls` option to filter out all JLL packages
     if isdefined(Base.BuildSettings, :INCLUDE_STDLIBS)
         # e.g. INCLUDE_STDLIBS = "FileWatching,Libdl,Artifacts,SHA,Sockets,LinearAlgebra,Random"
-        stdlibs = Symbol.(split(Base.BuildSettings.INCLUDE_STDLIBS, ","))
+        include_stdlibs = Base.BuildSettings.INCLUDE_STDLIBS
+        stdlibs = isempty(include_stdlibs) ? Symbol[] : Symbol.(split(include_stdlibs, ","))
     else
         # TODO: this is included for compatibility with PackageCompiler, which looks for it.
         # This should eventually be removed so we only use `BuildSettings`.
@@ -108,7 +108,7 @@ let
     m = Module()
     GC.@preserve m begin
         print_time = @eval m (mod, t) -> (print(rpad(string(mod) * "  ", $maxlen + 3, "─"));
-                                          Base.time_print(stdout, t * 10^9); println())
+                                          Base.time_print(stdout, t * 10^9; digits=3); println())
         print_time(Base, (Base.end_base_include - Base.start_base_include) * 10^(-9))
 
         Base._track_dependencies[] = true
@@ -133,9 +133,9 @@ let
     tot_time = tot_time_base + tot_time_stdlib
 
     println("Sysimage built. Summary:")
-    print("Base ──────── "); Base.time_print(stdout, tot_time_base    * 10^9); print(" "); show(IOContext(stdout, :compact=>true), (tot_time_base    / tot_time) * 100); println("%")
-    print("Stdlibs ───── "); Base.time_print(stdout, tot_time_stdlib  * 10^9); print(" "); show(IOContext(stdout, :compact=>true), (tot_time_stdlib  / tot_time) * 100); println("%")
-    print("Total ─────── "); Base.time_print(stdout, tot_time         * 10^9); println();
+    print("Base ──────── "); Base.time_print(stdout, tot_time_base    * 10^9; digits=3); print(" "); show(IOContext(stdout, :compact=>true), (tot_time_base    / tot_time) * 100); println("%")
+    print("Stdlibs ───── "); Base.time_print(stdout, tot_time_stdlib  * 10^9; digits=3); print(" "); show(IOContext(stdout, :compact=>true), (tot_time_stdlib  / tot_time) * 100); println("%")
+    print("Total ─────── "); Base.time_print(stdout, tot_time         * 10^9; digits=3); println();
 end
 
 @eval Base BUILDROOT = ""

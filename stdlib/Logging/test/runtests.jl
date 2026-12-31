@@ -60,6 +60,14 @@ end
         end
     end
     @test String(take!(buf)) == ""
+    for m in (-1, typemin(Int))
+        with_logger(ConsoleLogger(io)) do
+            for i in 1:3
+                @info "test" maxlog=m
+            end
+        end
+        @test String(take!(buf)) == ""
+    end
 
     # Check that the AnnotatedString path works too
     with_logger(logger) do

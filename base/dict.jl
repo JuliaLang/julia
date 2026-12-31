@@ -718,7 +718,7 @@ length(t::Dict) = t.count
     i == 0 && return nothing
     i = skip_deleted(v.dict, i)
     i == 0 && return nothing
-    vals = T <: KeySet ? v.dict.keys : v.dict.vals
+    vals = v isa KeySet ? v.dict.keys : v.dict.vals
     (@inbounds vals[i], i == typemax(Int) ? 0 : i+1)
 end
 

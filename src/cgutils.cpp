@@ -260,7 +260,7 @@ static DIType *_julia_type_to_di(jl_codegen_output_t *ctx, jl_debugcache_t &debu
         return ditype;
     const char *tname = jl_symbol_name(jdt->name->name);
     if (jl_is_primitivetype(jt)) {
-        uint64_t SizeInBits = jl_datatype_nbits(jdt);
+        uint64_t SizeInBits = 8 * jl_datatype_size(jdt);
         ditype = dbuilder->createBasicType(tname, SizeInBits, llvm::dwarf::DW_ATE_unsigned);
     }
     else if (jl_is_structtype(jt) && !jl_is_layout_opaque(jdt->layout) && !jl_is_array_type(jdt)) {
@@ -358,6 +358,16 @@ static Value *emit_pointer_from_objref(jl_codectx_t &ctx, Value *V)
     CallInst *Call = ctx.builder.CreateCall(F, V);
     Call->setAttributes(F->getAttributes());
     ++EmittedPointerFromObjref;
+    return Call;
+}
+
+// The reference to the object that the untracked pointer V points at (see `pointer_to_objref_func`)
+static Value *emit_pointer_to_objref(jl_codectx_t &ctx, Value *V)
+{
+    assert(V->getType() == ctx.types().T_ptr);
+    Function *F = prepare_call(pointer_to_objref_func);
+    CallInst *Call = ctx.builder.CreateCall(F, V);
+    Call->setAttributes(F->getAttributes());
     return Call;
 }
 
@@ -749,30 +759,6 @@ static unsigned julia_alignment(jl_value_t *jt)
 static size_t julia_memory_alignment(const jl_datatype_layout_t *layout)
 {
     return std::min((size_t)layout->alignment, (size_t)JL_HEAP_ALIGNMENT);
-}
-
-// Byte-rounded type for accessing an integer in Julia memory: an odd-bit
-// integer is stored zero-extended to whole bytes. Non-integers pass through.
-static Type *julia_primitive_storage_type(Type *register_type)
-{
-    auto *IT = dyn_cast<IntegerType>(register_type);
-    if (!IT)
-        return register_type;
-    unsigned storage_bits = alignTo(IT->getBitWidth(), 8);
-    if (storage_bits == IT->getBitWidth())
-        return register_type;
-    return IntegerType::get(IT->getContext(), storage_bits);
-}
-
-// The width `jt` occupies in memory. A primitive type's size is its value bytes
-// rounded up to a multiple of its alignment, so an odd-bit integer is reached with
-// one power-of-two access rather than several.
-static Type *julia_memory_access_type(Type *register_type, jl_value_t *jt)
-{
-    if (jl_is_primitivetype(jt) && register_type->isIntegerTy() &&
-            cast<IntegerType>(register_type)->getBitWidth() == jl_datatype_nbits((jl_datatype_t*)jt))
-        return Type::getIntNTy(register_type->getContext(), 8 * jl_datatype_size(jt));
-    return zext_struct_type(register_type);
 }
 
 static inline void maybe_mark_argument_dereferenceable(AttrBuilder &B, jl_value_t *jt) JL_CANSAFEPOINT
@@ -1209,7 +1195,8 @@ static bool for_each_uniontype_small(
         return allunbox;
     }
     else if (is_typeofbottom_typealias(ty)) {
-        f(++counter, jl_typeofbottom_type); // treat Tuple{union{}} as identical to typeof(Union{})
+        f(++counter, jl_typeofbottom_type); // treat Type{Union{}} as identical to typeof(Union{})
+        return true;
     }
     else if (!deserves_unionbox(ty)) {
         f(++counter, (jl_datatype_t*)ty);
@@ -1454,6 +1441,12 @@ static void split_value_into(jl_codectx_t &ctx, const jl_cgval_t &x, Align align
     }
     if (x.V == nullptr && x.constant == nullptr)
         return;
+    if (jl_is_primitivetype(typ) && typ->layout->flags.unused_bits) {
+        // don't copy the unused bits
+        Value *unboxed = emit_unbox(ctx, julia_type_to_llvm(ctx, x.typ), x, align_src);
+        emit_unbox_store(ctx, jl_cgval_t(unboxed, x.typ, NULL), dst, dst_ai, align_src, align_dst, isVolatileStore);
+        return;
+    }
     Value *src;
     std::tie(src, src_ai) = data_pointer_ai(ctx, value_to_pointer(ctx, x));
     bool hasptr = typ->layout->first_ptr >= 0;
@@ -1635,12 +1628,11 @@ static Value *emit_typeof(jl_codectx_t &ctx, const jl_cgval_t &p, bool maybenull
     if (p.isboxed)
         return emit_typeof(ctx, p.V, maybenull, justtag, notag(p.typ));
     if (p.TIndex) {
-        Value *tindex = ctx.builder.CreateAnd(p.TIndex, ConstantInt::get(getInt8Ty(ctx.builder.getContext()), (uint8_t)~UNION_BOX_MARKER));
-        bool allunboxed = is_uniontype_allunboxed(p.typ);
+        Value *tindex = p.TIndex;
         Type *expr_type = justtag ? ctx.types().T_size : ctx.types().T_pjlvalue;
         Value *datatype_or_p = Constant::getNullValue(PointerType::getUnqual(expr_type->getContext()));
         unsigned counter = 0;
-        for_each_uniontype_small(
+        bool allunboxed = for_each_uniontype_small(
             [&](unsigned idx, jl_datatype_t *jt) JL_CANSAFEPOINT {
                 Value *cmp = ctx.builder.CreateICmpEQ(tindex, ConstantInt::get(getInt8Ty(ctx.builder.getContext()), idx));
                 Constant *ptr;
@@ -1662,7 +1654,8 @@ static Value *emit_typeof(jl_codectx_t &ctx, const jl_cgval_t &p, bool maybenull
             return justtag ? datatype : track_pjlvalue(ctx, datatype);
         };
         Value *res;
-        if (!allunboxed) {
+        // a value without a box is unboxed, even if `p.typ` has members that would need one
+        if (p.Vboxed && !allunboxed) {
             Value *isnull = ctx.builder.CreateIsNull(datatype_or_p);
             setName(ctx.emission_context, isnull, "typetag_isnull");
             BasicBlock *boxBB = BasicBlock::Create(ctx.builder.getContext(), "boxed", ctx.f);
@@ -1732,56 +1725,6 @@ static Value *emit_datatype_size(jl_codectx_t &ctx, Value *dt, bool add_isunion=
     }
     return Size;
 }
-
-/* this is valid code, it's simply unused
-static Value *emit_sizeof(jl_codectx_t &ctx, const jl_cgval_t &p)
-{
-    if (p.TIndex) {
-        Value *tindex = ctx.builder.CreateAnd(p.TIndex, ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 0x7f));
-        Value *size = ConstantInt::get(getInt32Ty(ctx.builder.getContext()), -1, true);
-        unsigned counter = 0;
-        bool allunboxed = for_each_uniontype_small(
-                [&](unsigned idx, jl_datatype_t *jt) {
-                    Value *cmp = ctx.builder.CreateICmpEQ(tindex, ConstantInt::get(getInt8Ty(ctx.builder.getContext()), idx));
-                    size = ctx.builder.CreateSelect(cmp, ConstantInt::get(getInt32Ty(ctx.builder.getContext()), jl_datatype_size(jt)), size);
-                },
-                p.typ,
-                counter);
-        if (!allunboxed && p.ispointer() && p.V && !isa<AllocaInst>(p.V)) {
-            BasicBlock *currBB = ctx.builder.GetInsertBlock();
-            BasicBlock *dynloadBB = BasicBlock::Create(ctx.builder.getContext(), "dyn_sizeof", ctx.f);
-            BasicBlock *postBB = BasicBlock::Create(ctx.builder.getContext(), "post_sizeof", ctx.f);
-            Value *isboxed = ctx.builder.CreateICmpNE(
-                    ctx.builder.CreateAnd(p.TIndex, ConstantInt::get(getInt8Ty(ctx.builder.getContext()), UNION_BOX_MARKER)),
-                    ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 0));
-            ctx.builder.CreateCondBr(isboxed, dynloadBB, postBB);
-            ctx.builder.SetInsertPoint(dynloadBB);
-            Value *datatype = emit_typeof(ctx, p.V, false, false);
-            Value *dyn_size = emit_datatype_size(ctx, datatype);
-            ctx.builder.CreateBr(postBB);
-            dynloadBB = ctx.builder.GetInsertBlock(); // could have changed
-            ctx.builder.SetInsertPoint(postBB);
-            PHINode *sizeof_merge = ctx.builder.CreatePHI(getInt32Ty(ctx.builder.getContext()), 2);
-            sizeof_merge->addIncoming(dyn_size, dynloadBB);
-            sizeof_merge->addIncoming(size, currBB);
-            size = sizeof_merge;
-        }
-#ifndef NDEBUG
-        // try to catch codegen errors early, before it uses this to memcpy over the entire stack
-        CreateConditionalAbort(ctx.builder, ctx.builder.CreateICmpEQ(size, ConstantInt::get(getInt32Ty(ctx.builder.getContext()), -1, true)));
-#endif
-        return size;
-    }
-    else if (jl_is_concrete_type(p.typ)) {
-        return ConstantInt::get(getInt32Ty(ctx.builder.getContext()), jl_datatype_size(p.typ));
-    }
-    else {
-        Value *datatype = emit_typeof(ctx, p, false, false);
-        Value *dyn_size = emit_datatype_size(ctx, datatype);
-        return dyn_size;
-    }
-}
-*/
 
 static Value *emit_datatype_isprimitivetype(jl_codectx_t &ctx, Value *typ)
 {
@@ -1904,6 +1847,7 @@ static bool has_known_null_nullptr(Type *T)
 // ctx.builder.CreateIsNotNull(v) lowers incorrectly in non-standard
 // address spaces where null is not zero
 // TODO: adapt to https://github.com/llvm/llvm-project/pull/131557 once merged
+// true if `v` is not null
 static Value *null_pointer_cmp(jl_codectx_t &ctx, Value *v)
 {
     ++EmittedNullchecks;
@@ -2087,7 +2031,7 @@ static bool _can_optimize_isa(jl_value_t *type, int &counter) JL_CANSAFEPOINT
         return (_can_optimize_isa(((jl_uniontype_t*)type)->a, counter) &&
                 _can_optimize_isa(((jl_uniontype_t*)type)->b, counter));
     }
-    if (type == (jl_value_t*)jl_type_type)
+    if (type == (jl_value_t*)jl_type_type || type == (jl_value_t*)jl_anytype_type)
         return true;
     // a pointer test is only valid for the egality kind (#61323)
     if (is_uniquerep_Type(type) && jl_pointer_egal(type))
@@ -2118,18 +2062,15 @@ static Value *emit_exactly_isa(jl_codectx_t &ctx, const jl_cgval_t &arg, jl_data
         unsigned tindex = get_box_tindex(dt, arg.typ);
         if (tindex > 0) {
             // optimize more when we know that this is a split union-type where tindex = 0 is invalid
-            Value *xtindex = ctx.builder.CreateAnd(arg.TIndex, ConstantInt::get(getInt8Ty(ctx.builder.getContext()), (uint8_t)~UNION_BOX_MARKER));
-            auto isa = ctx.builder.CreateICmpEQ(xtindex, ConstantInt::get(getInt8Ty(ctx.builder.getContext()), tindex));
+            auto isa = ctx.builder.CreateICmpEQ(arg.TIndex, ConstantInt::get(getInt8Ty(ctx.builder.getContext()), tindex));
             setName(ctx.emission_context, isa, "exactly_isa");
             return isa;
         }
         else if (arg.Vboxed) {
-            // test for (arg.TIndex == UNION_BOX_MARKER && typeof(arg.V) == type)
-            Value *isboxed = ctx.builder.CreateICmpEQ(arg.TIndex, ConstantInt::get(getInt8Ty(ctx.builder.getContext()), UNION_BOX_MARKER));
-            if (could_be_null) {
-                isboxed = ctx.builder.CreateAnd(isboxed,
-                    ctx.builder.CreateNot(null_pointer_cmp(ctx, arg.Vboxed)));
-            }
+            // test for (arg.TIndex == 0 && typeof(arg.V) == type)
+            Value *isboxed = ctx.builder.CreateICmpEQ(arg.TIndex, ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 0));
+            if (could_be_null)
+                isboxed = ctx.builder.CreateAnd(isboxed, null_pointer_cmp(ctx, arg.Vboxed));
             setName(ctx.emission_context, isboxed, "isboxed");
             BasicBlock *currBB = ctx.builder.GetInsertBlock();
             BasicBlock *isaBB = BasicBlock::Create(ctx.builder.getContext(), "isa", ctx.f);
@@ -2155,9 +2096,9 @@ static Value *emit_exactly_isa(jl_codectx_t &ctx, const jl_cgval_t &arg, jl_data
             return ConstantInt::get(getInt1Ty(ctx.builder.getContext()), 0);
         }
     }
-    Value *isnull = NULL;
+    Value *notnull = NULL;
     if (could_be_null && arg.isboxed) {
-        isnull = null_pointer_cmp(ctx, arg.Vboxed);
+        notnull = null_pointer_cmp(ctx, arg.Vboxed);
     }
     Constant *Vfalse = ConstantInt::get(getInt1Ty(ctx.builder.getContext()), 0);
     if (is_uniquerep_Type((jl_value_t*)dt)) {
@@ -2165,7 +2106,7 @@ static Value *emit_exactly_isa(jl_codectx_t &ctx, const jl_cgval_t &arg, jl_data
         // its sole instance is the pinned type object, which is always boxed
         if (!arg.isboxed)
             return Vfalse;
-        return emit_guarded_test(ctx, isnull, Vfalse, [&] () JL_CANSAFEPOINT {
+        return emit_guarded_test(ctx, notnull, Vfalse, [&] () JL_CANSAFEPOINT {
             auto isa = ctx.builder.CreateICmpEQ(
                 decay_derived(ctx, arg.Vboxed),
                 decay_derived(ctx, literal_pointer_val(ctx, jl_some_Type_T((jl_value_t*)dt))));
@@ -2173,7 +2114,7 @@ static Value *emit_exactly_isa(jl_codectx_t &ctx, const jl_cgval_t &arg, jl_data
             return isa;
         });
     }
-    return emit_guarded_test(ctx, isnull, Vfalse, [&] () JL_CANSAFEPOINT{
+    return emit_guarded_test(ctx, notnull, Vfalse, [&] () JL_CANSAFEPOINT{
         auto isa = ctx.builder.CreateICmpEQ(emit_typeof(ctx, arg, false, true), emit_tagfrom(ctx, dt));
         setName(ctx.emission_context, isa, "exactly_isa");
         return isa;
@@ -2234,7 +2175,7 @@ static std::pair<Value*, bool> emit_isa(jl_codectx_t &ctx, const jl_cgval_t &x, 
         auto ptr = track_pjlvalue(ctx, literal_pointer_val(ctx, jl_some_Type_T(intersected_type)));
         return {ctx.builder.CreateICmpEQ(boxed(ctx, x), ptr), false};
     }
-    if (intersected_type == (jl_value_t*)jl_type_type) {
+    if (intersected_type == (jl_value_t*)jl_type_type || intersected_type == (jl_value_t*)jl_anytype_type) {
         // Inline jl_is_kind(jl_typeof(x))
         // N.B. We do the comparison with untracked pointers, because that gives
         // LLVM more optimization opportunities. That means it is possible for
@@ -2252,6 +2193,11 @@ static std::pair<Value*, bool> emit_isa(jl_codectx_t &ctx, const jl_cgval_t &x, 
                 ctx.builder.CreateOr(
                     ctx.builder.CreateICmpEQ(typ, emit_tagfrom(ctx, jl_typeeq_type)),
                     ctx.builder.CreateICmpEQ(typ, emit_tagfrom(ctx, jl_typeofbottom_type)))));
+        if (intersected_type == (jl_value_t*)jl_anytype_type) {
+            // the kinds are the subtypes of `AnyType`, together with `Intersect`
+            val = ctx.builder.CreateOr(val,
+                ctx.builder.CreateICmpEQ(typ, emit_tagfrom(ctx, jl_intersect_type)));
+        }
         setName(ctx.emission_context, val, "is_kind");
         return std::make_pair(val, false);
     }
@@ -2636,7 +2582,7 @@ static jl_cgval_t typed_load(jl_codectx_t &ctx, Value *ptr, Value *idx_0based, j
     // The GEP above indexes by the allocation size; the access itself covers the
     // whole element, which for a primitive type is wider than its register type.
     if (Order == AtomicOrdering::NotAtomic) {
-        elty = julia_memory_access_type(elty, jltype);
+        elty = zext_struct_type(ctx, elty);
     }
     else {
         if (!isboxed && !elty->isIntOrPtrTy()) {
@@ -2760,7 +2706,7 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
         }
     }
     auto store_union = [&](const jl_cgval_t &val, const jl_cgval_t &val_union) JL_CANSAFEPOINT {
-        Value *tindex = ctx.builder.CreateAnd(val_union.TIndex, ConstantInt::get(getInt8Ty(ctx.builder.getContext()), (uint8_t)~UNION_BOX_MARKER));
+        Value *tindex = val_union.TIndex;
         Value *stindex = ctx.builder.CreateNUWSub(tindex, ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 1));
         ai_tindex.decorateInst(ctx.builder.CreateAlignedStore(stindex, ptindex, Align(1)));
         if (!val.isghost)
@@ -2833,7 +2779,7 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
         realelty = elty;
         // Memory accesses cover the whole element; realelty stays the register width.
         if (Order == AtomicOrdering::NotAtomic)
-            elty = julia_memory_access_type(elty, jltype);
+            elty = zext_struct_type(ctx, elty);
         else if (isa<IntegerType>(elty)) {
             unsigned nb2 = PowerOf2Ceil(nb);
             unsigned bitwidth = cast<IntegerType>(elty)->getBitWidth();
@@ -2941,8 +2887,10 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
         store_ai.decorateInst(store);
         instr = store;
     }
-    else if (op == StoreKind::Modify && modifyop && !needlock && Order != AtomicOrdering::NotAtomic && !isboxed && realelty == elty && !intcast && elty->isIntegerTy() && !jl_type_hasptr(jltype)) {
+    else if (op == StoreKind::Modify && modifyop && !needlock && Order != AtomicOrdering::NotAtomic && !isboxed && realelty == elty && !intcast && elty->isIntegerTy() && !jl_type_hasptr(jltype) &&
+             (cmpop.isghost || cmpop.constant)) {
         // emit this only if we have a possibility of optimizing it
+        // (cmpop is used inside the helper function, so it cannot refer to a value of this function)
         if (Order == AtomicOrdering::Unordered)
             Order = AtomicOrdering::Monotonic;
         if (jl_is_pointerfree(rhs.typ) && !rhs.isghost && (rhs.constant || rhs.isboxed || rhs.ispointer())) {
@@ -3586,12 +3534,12 @@ static bool isLoadFromConstGV(LoadInst *LI)
 }
 
 
-static jl_aliasinfo_t best_field_aliasinfo(jl_codectx_t &ctx, const jl_cgval_t &strct, jl_datatype_t *jt, unsigned idx, size_t byte_offset)
+static jl_aliasinfo_t best_field_aliasinfo(jl_codectx_t &ctx, const jl_cgval_t &strct, jl_datatype_t *jt, unsigned idx)
 {
     jl_aliasinfo_t ai = strct.aliasinfo;
-    if (ai.tbaa == ctx.tbaa().tbaa_datatype)
-        if (byte_offset != offsetof(jl_datatype_t, types))
-            return ctx.alias().constant;
+    // The runtime can still set `super`, `types`, `layout` and `flags` when the type is already visible to code.
+    if (ai.tbaa == ctx.tbaa().tbaa_datatype && jl_field_isconst(jt, idx))
+        return ctx.alias().constant;
     if (ai.tbaa == ctx.tbaa().tbaa_memory && jl_is_genericmemory_type(jt)) {
         if (idx == 0)
             return ctx.alias().memorylen;
@@ -3654,7 +3602,7 @@ static jl_cgval_t emit_getfield_knownidx(jl_codectx_t &ctx, const jl_cgval_t &st
     size_t byte_offset = jl_field_offset(jt, idx);
     if (!strct.inline_roots.empty()) {
         assert(!isatomic && !needlock);
-        auto ai = best_field_aliasinfo(ctx, strct, jt, idx, byte_offset);
+        auto ai = best_field_aliasinfo(ctx, strct, jt, idx);
         auto offsets = split_value_field(jt, idx);
         bool hasptr = offsets.second >= 0;
         assert(hasptr == jl_field_isptr(jt, idx) || jl_type_hasptr(jfty));
@@ -3694,7 +3642,7 @@ static jl_cgval_t emit_getfield_knownidx(jl_codectx_t &ctx, const jl_cgval_t &st
             Value *ptr = emit_genericmemoryptr(ctx, boxed(ctx, strct), jt->layout, 0);
             return mark_julia_type(ctx, ptr, false, jfty);
         }
-        auto ai = best_field_aliasinfo(ctx, strct, jt, idx, byte_offset);
+        auto ai = best_field_aliasinfo(ctx, strct, jt, idx);
         Value *staddr = data_pointer(ctx, strct);
         Value *addr = (byte_offset == 0 ? staddr : emit_ptrgep(ctx, staddr, byte_offset));
         if (addr != staddr)
@@ -3716,7 +3664,7 @@ static jl_cgval_t emit_getfield_knownidx(jl_codectx_t &ctx, const jl_cgval_t &st
             size_t fsz = 0, al = 0;
             union_max = jl_islayout_inline(jfty, &fsz, &al);
         }
-        if (jl_field_isconst(jt, idx) && jfty != (jl_value_t*)jl_bool_type && !maybe_null) {
+        if (jl_field_isconst(jt, idx) && !isatomic && jfty != (jl_value_t*)jl_bool_type && !maybe_null) {
             // just compute the pointer and let user load it when necessary
             // TODO: insert maybe_null handling here?
             Value *tindex = ptindex ? emit_load_tindex(ctx, ptindex, union_max, strct.aliasinfo) : nullptr;
@@ -3888,7 +3836,8 @@ static Value *emit_genericmemoryptr(jl_codectx_t &ctx, Value *mem, const jl_data
     PointerType *PPT = cast<PointerType>(ctx.types().T_jlgenericmemory->getElementType(1));
     LoadInst *LI = ctx.builder.CreateAlignedLoad(PPT, addr, Align(sizeof(char*)));
     LI->setOrdering(AtomicOrdering::NotAtomic);
-    maybe_mark_load_dereferenceable(LI, false, 0, julia_memory_alignment(layout));
+    // `unsafe_wrap` can make an empty Memory with a null pointer, so only assert the alignment.
+    maybe_mark_load_dereferenceable(LI, true, 0, julia_memory_alignment(layout));
     jl_aliasinfo_t aliasinfo = ctx.alias().memoryptr;
     aliasinfo.decorateInst(LI);
     Value *ptr = LI;
@@ -3907,7 +3856,6 @@ static Value *emit_genericmemoryowner(jl_codectx_t &ctx, Value *t) JL_CANSAFEPOI
     Type *T_data = ctx.types().T_jlgenericmemory->getElementType(1);
     LoadInst *LI = ctx.builder.CreateAlignedLoad(T_data, addr, Align(sizeof(char*)));
     LI->setOrdering(AtomicOrdering::NotAtomic);
-    LI->setMetadata(LLVMContext::MD_nonnull, MDNode::get(ctx.builder.getContext(), {}));
     jl_aliasinfo_t aliasinfo_mem = ctx.alias().memoryown;
     aliasinfo_mem.decorateInst(LI);
     addr = emit_ptrgep(ctx, m, JL_SMALL_BYTE_ALIGNMENT);
@@ -4052,8 +4000,14 @@ static Value *load_i8box(jl_codectx_t &ctx, Value *v, jl_datatype_t *ty) JL_CANS
 static Value *_boxed_special(jl_codectx_t &ctx, const jl_cgval_t &vinfo, Type *t) JL_CANSAFEPOINT
 {
     jl_value_t *jt = vinfo.typ;
+    // A phi node may box an undefined value, whose bits are poison. Its box is never used, but it
+    // must still be an object, since it may be a gc root. So freeze the bits before they select one
+    // of the preallocated boxes: from a table, or for a `Bool`, `jl_true` or `jl_false`.
+    auto frozen_value = [&] () JL_CANSAFEPOINT {
+        return ctx.builder.CreateFreeze(as_value(ctx, t, vinfo));
+    };
     if (jt == (jl_value_t*)jl_bool_type)
-        return track_pjlvalue(ctx, julia_bool(ctx, ctx.builder.CreateTrunc(as_value(ctx, t, vinfo), getInt1Ty(ctx.builder.getContext()))));
+        return track_pjlvalue(ctx, julia_bool(ctx, ctx.builder.CreateTrunc(frozen_value(), getInt1Ty(ctx.builder.getContext()))));
 
     if (ctx.linfo && jl_is_method(ctx.linfo->def.method) && vinfo.V && vinfo.inline_roots.empty() && !vinfo.ispointer()) { // don't bother codegen pre-boxing for toplevel
         if (Constant *c = dyn_cast<Constant>(vinfo.V)) {
@@ -4071,7 +4025,7 @@ static Value *_boxed_special(jl_codectx_t &ctx, const jl_cgval_t &vinfo, Type *t
     assert(jl_is_datatype(jb));
     Value *box = NULL;
     if (jb == jl_int8_type)
-        box = track_pjlvalue(ctx, load_i8box(ctx, as_value(ctx, t, vinfo), jb));
+        box = track_pjlvalue(ctx, load_i8box(ctx, frozen_value(), jb));
     else if (jb == jl_int16_type)
         box = call_with_attrs(ctx, box_int16_func, as_value(ctx, t, vinfo));
     else if (jb == jl_int32_type)
@@ -4084,7 +4038,7 @@ static Value *_boxed_special(jl_codectx_t &ctx, const jl_cgval_t &vinfo, Type *t
     //  box = ctx.builder.CreateCall(box_float64_func, as_value(ctx, t, vinfo);
     // for Float64, fall through to generic case below, to inline alloc & init of Float64 box. cheap, I know.
     else if (jb == jl_uint8_type)
-        box = track_pjlvalue(ctx, load_i8box(ctx, as_value(ctx, t, vinfo), jb));
+        box = track_pjlvalue(ctx, load_i8box(ctx, frozen_value(), jb));
     else if (jb == jl_uint16_type)
         box = call_with_attrs(ctx, box_uint16_func, as_value(ctx, t, vinfo));
     else if (jb == jl_uint32_type)
@@ -4143,7 +4097,7 @@ static Value *compute_tindex_unboxed(jl_codectx_t &ctx, const jl_cgval_t &val, j
     if (val.constant)
         return ConstantInt::get(getInt8Ty(ctx.builder.getContext()), get_box_tindex((jl_datatype_t*)jl_typeof(val.constant), typ));
     if (val.TIndex)
-        return ctx.builder.CreateAnd(val.TIndex, ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 0x7f));
+        return val.TIndex;
     return compute_box_tindex(ctx, val, typ, maybenull);
 }
 
@@ -4199,9 +4153,8 @@ static AllocaInst *try_emit_union_alloca(jl_codectx_t &ctx, jl_uniontype_t *ut, 
 /*
  * Box unboxed values in a union. Optionally, skip certain unboxed values,
  * returning `Constant::getNullValue(ctx.types().T_pjlvalue)` in one of the skipped cases. If `skip` is not empty,
- * skip[0] (corresponding to unknown boxed) must always be set. In that
- * case, the calling code must separately deal with the case where
- * `vinfo` is already an unknown boxed union (union tag UNION_BOX_MARKER).
+ * skip[0] (corresponding to unknown boxed) must always be set. A value that is
+ * already boxed (`vinfo.Vboxed` is non-NULL at runtime) returns that box.
  */
 // Returns ctx.types().T_prjlvalue
 static Value *box_union(jl_codectx_t &ctx, const jl_cgval_t &vinfo, const SmallBitVector &skip) JL_CANSAFEPOINT
@@ -4221,7 +4174,14 @@ static Value *box_union(jl_codectx_t &ctx, const jl_cgval_t &vinfo, const SmallB
     // post_box_union:
     //   box = phi [ box1, box_union_1 ], [ box2, box_union_2 ], [ vinfo, box_union_isboxed ]
     //   ...
+    if (vinfo.isboxed)
+        return vinfo.Vboxed;
     Value *tindex = vinfo.TIndex;
+    if (vinfo.Vboxed) {
+        // a value that is boxed already goes to the default case, to keep its box
+        tindex = ctx.builder.CreateSelect(ctx.builder.CreateIsNotNull(vinfo.Vboxed),
+                ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 0), tindex);
+    }
     BasicBlock *defaultBB = BasicBlock::Create(ctx.builder.getContext(), "box_union_isboxed", ctx.f);
     SwitchInst *switchInst = ctx.builder.CreateSwitch(tindex, defaultBB);
     BasicBlock *postBB = BasicBlock::Create(ctx.builder.getContext(), "post_box_union", ctx.f);
@@ -4260,21 +4220,22 @@ static Value *box_union(jl_codectx_t &ctx, const jl_cgval_t &vinfo, const SmallB
             vinfo.typ,
             counter);
     ctx.builder.SetInsertPoint(defaultBB);
-    if (skip.size() > 0) {
-        assert(skip[0]);
+    assert(skip.size() == 0 || skip[0]);
+    if (vinfo.Vboxed) {
+        // NULL here exactly when this is a skipped unboxed value
+        box_merge->addIncoming(vinfo.Vboxed, defaultBB);
+        ctx.builder.CreateBr(postBB);
+    }
+    else if (skip.size() > 0) {
         box_merge->addIncoming(Constant::getNullValue(ctx.types().T_prjlvalue), defaultBB);
         ctx.builder.CreateBr(postBB);
     }
-    else if (!vinfo.Vboxed) {
+    else {
         Function *trap_func = Intrinsic::getOrInsertDeclaration(
                 ctx.f->getParent(),
                 Intrinsic::trap);
         ctx.builder.CreateCall(trap_func);
         ctx.builder.CreateUnreachable();
-    }
-    else {
-        box_merge->addIncoming(vinfo.Vboxed, defaultBB);
-        ctx.builder.CreateBr(postBB);
     }
     ctx.builder.SetInsertPoint(postBB);
     return box_merge;
@@ -4431,7 +4392,6 @@ static void emit_unionmove(jl_codectx_t &ctx, Value *dest, jl_value_t *desttype,
         }
     }
     else {
-        tindex = ctx.builder.CreateAnd(tindex, ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 0x7f));
         if (skip)
             tindex = ctx.builder.CreateSelect(skip, ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 0), tindex);
         BasicBlock *defaultBB = BasicBlock::Create(ctx.builder.getContext(), "union_move_skip", ctx.f);
@@ -4649,7 +4609,7 @@ static jl_cgval_t emit_setfield(jl_codectx_t &ctx,
     ++EmittedSetfield;
     assert(strct.ispointer());
     size_t byte_offset = jl_field_offset(sty, idx0);
-    auto ai = best_field_aliasinfo(ctx, strct, sty, idx0, byte_offset);
+    auto ai = best_field_aliasinfo(ctx, strct, sty, idx0);
     Value *addr = data_pointer(ctx, strct);
     if (byte_offset > 0) {
         addr = emit_ptrgep(ctx, addr, byte_offset);
@@ -4671,6 +4631,25 @@ static jl_cgval_t emit_setfield(jl_codectx_t &ctx,
         needlock, op,
         maybe_null, modifyop, fname, nullptr, nullptr,
         ptindex, strct.aliasinfo);
+}
+
+// Whether a struct stored inline as `ty` (or as a component of the union `ty`) has a field, at
+// any depth, that is a union stored inline
+static bool contains_union_field(jl_value_t *ty) JL_CANSAFEPOINT
+{
+    if (jl_is_uniontype(ty))
+        return contains_union_field(((jl_uniontype_t*)ty)->a) || contains_union_field(((jl_uniontype_t*)ty)->b);
+    if (!jl_is_datatype(ty) || !((jl_datatype_t*)ty)->zeroinit) // set for all types with such a field
+        return false;
+    jl_datatype_t *sty = (jl_datatype_t*)ty;
+    for (size_t i = 0; i < jl_datatype_nfields(sty); i++) {
+        if (jl_field_isptr(sty, i))
+            continue;
+        jl_value_t *ft = jl_field_type(sty, i);
+        if (jl_is_uniontype(ft) || contains_union_field(ft))
+            return true;
+    }
+    return false;
 }
 
 static jl_cgval_t emit_new_struct(jl_codectx_t &ctx, jl_value_t *ty, size_t nargs, ArrayRef<jl_cgval_t> argv, bool is_promotable)
@@ -4802,7 +4781,7 @@ static jl_cgval_t emit_new_struct(jl_codectx_t &ctx, jl_value_t *ty, size_t narg
                     jl_cgval_t rhs_union = convert_julia_type_to_union(ctx, fval_info, jtype, false);
                     if (rhs_union.typ == jl_bottom_type)
                         return jl_cgval_t();
-                    Value *tindex = ctx.builder.CreateAnd(rhs_union.TIndex, ConstantInt::get(getInt8Ty(ctx.builder.getContext()), (uint8_t)~UNION_BOX_MARKER));
+                    Value *tindex = rhs_union.TIndex;
                     Value *stindex = ctx.builder.CreateNUWSub(tindex, ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 1));
                     size_t fsz = 0, al = 0;
                     bool isptr = !jl_islayout_inline(jtype, &fsz, &al);
@@ -4929,15 +4908,19 @@ static jl_cgval_t emit_new_struct(jl_codectx_t &ctx, jl_value_t *ty, size_t narg
         jl_cgval_t strctinfo = mark_julia_type(ctx, strct, true, ty);
         strct = decay_derived(ctx, strct);
         undef_derived_strct(ctx, strct, sty);
+        // The selector of a union must be valid even if the field is not defined
         for (size_t i = nargs; i < nf; i++) {
-            if (!jl_field_isptr(sty, i) && jl_is_uniontype(jl_field_type(sty, i))) {
-                const jl_aliasinfo_t &ai = strctinfo.aliasinfo;
-                auto *store = ctx.builder.CreateAlignedStore(
-                        ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 0),
-                        emit_ptrgep(ctx, strct, jl_field_offset(sty, i) + jl_field_size(sty, i) - 1),
-                        Align(1));
-                ai.decorateInst(store);
-            }
+            if (jl_field_isptr(sty, i))
+                continue;
+            jl_value_t *ft = jl_field_type(sty, i);
+            const jl_aliasinfo_t &ai = strctinfo.aliasinfo;
+            Constant *zero = ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 0);
+            size_t offset = jl_field_offset(sty, i);
+            size_t fsz = jl_field_size(sty, i);
+            if (contains_union_field(ft))
+                ai.decorateInst(ctx.builder.CreateMemSet(emit_ptrgep(ctx, strct, offset), zero, fsz, Align(1)));
+            else if (jl_is_uniontype(ft))
+                ai.decorateInst(ctx.builder.CreateAlignedStore(zero, emit_ptrgep(ctx, strct, offset + fsz - 1), Align(1)));
         }
         // TODO: verify that nargs <= nf (currently handled by front-end)
         for (size_t i = 0; i < nargs; i++) {
@@ -5114,7 +5097,7 @@ static jl_cgval_t emit_memorynew(jl_codectx_t &ctx, jl_datatype_t *typ, jl_cgval
     }
     Value *negnel = ctx.builder.CreateICmpSLT(nel_unboxed, ConstantInt::get(T_size, 0));
     overflow = ctx.builder.CreateOr(overflow, negnel);
-    auto cg_typemax_int = ConstantInt::get(T_size, (((size_t)-1)>>1)-1);
+    auto cg_typemax_int = ConstantInt::get(T_size, APInt::getSignedMaxValue(T_size->getIntegerBitWidth()) - 1);
     Value *tobignel = ctx.builder.CreateICmpSLT(cg_typemax_int, elsz == 0 ? nel_unboxed: nbytes);
     overflow = ctx.builder.CreateOr(overflow, tobignel);
     Value *notoverflow = ctx.builder.CreateNot(overflow);

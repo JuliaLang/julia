@@ -258,6 +258,17 @@ begin
         Core.Compiler.store_backedges(ci, long_edges)
         N″ = length(callee_mi.backedges)
         @test N″ - N′ == 3
+
+        # Missing-method edges all have the same target, so only their signatures differ.
+        missing_edges = Any[]
+        for i in 1:40
+            push!(missing_edges, Tuple{typeof(deduped_callee), Val{i}}, Core.methodtable)
+        end
+        @test Core.Compiler.store_backedges(ci, Core.svec(missing_edges...))
+        @test !Core.Compiler.store_backedges(ci, Core.svec(missing_edges..., missing_edges[1:2]...))
+        @test ci.max_world == typemax(UInt)
+        @eval deduped_callee(::Val{40}) = 40
+        @test ci.max_world != typemax(UInt)
     end
 end
 
@@ -521,6 +532,25 @@ let RU = Compiler.ReinferUtils
     @test !RU.binding_changed_since_require_world(b, Base.get_world_counter())
 end
 
+# A method defined after a loaded code instance was activated, but before its edges are
+# verified, must invalidate it.
+module StaleActivationWorld
+    h(x::Integer) = 1
+    g(x) = h(x)
+end
+let RU = Compiler.ReinferUtils, M = StaleActivationWorld
+    mi_h = Base.specialize_method(only(methods(M.h)), Tuple{typeof(M.h),Int}, Core.svec())
+    mi_g = Base.specialize_method(only(methods(M.g)), Tuple{typeof(M.g),Int}, Core.svec())
+    activation_world = Base.get_world_counter()
+    @eval M h(x::Int) = 2
+    ci = Core.CodeInstance(mi_g, nothing, Any, Any, nothing, nothing, Int32(0), activation_world,
+                           activation_world, UInt32(0), nothing, nothing, Core.svec())
+    @atomic ci.max_world = RU.WORLD_AGE_REVALIDATION_SENTINEL
+    @atomic ci.edges = Core.svec(mi_h)
+    _, _, maxworld = RU.verify_method(ci, Base.get_world_counter(), RU.VerifyMethodWorkspace())
+    @test maxworld < Base.get_world_counter()
+end
+
 # A result with limited accuracy is never cached, and every new caller infers it again.
 # Its CodeInstance must not be registered as a backedge, or each caller adds another one.
 # Here the inner `memo` call is widened against the outer one, which limits the cycle
@@ -575,4 +605,80 @@ let interp = InvalidationTester()
     @eval M leaf() = 2
     @test ci.max_world != typemax(UInt)
     @test ci.max_world <= world
+end
+
+# Packages extend `sizeof(::Type)`, which must not invalidate the compiler.
+module ExtendedSizeof
+    struct Sized end
+end
+let isvalid(mi) = isdefined(mi, :cache) && mi.cache.max_world == typemax(UInt)
+    mis = map([(Compiler.count_const_size, (Any, Bool)),
+               (Compiler.is_valid_type_for_apply_rewrite,
+                (Any, Compiler.OptimizationParams))]) do (f, types)
+        @test precompile(f, types)
+        only(Base.method_instances(f, types, Base.get_world_counter()))
+    end
+    @test all(isvalid, mis)
+    @eval Base.sizeof(::Type{ExtendedSizeof.Sized}) = 1
+    @test all(isvalid, mis)
+end
+
+# Packages extend `!=`, which must not invalidate abstract iteration.
+module ExtendedNotEqual
+    struct Tracked end
+end
+let isvalid(mi) = isdefined(mi, :cache) && mi.cache.max_world == typemax(UInt)
+    sigs = [Tuple{Compiler.InferIterate2Arg, Compiler.NativeInterpreter,
+                  Compiler.InferenceState{Compiler.NativeInterpreter}},
+            Tuple{Compiler.InferIterate2Arg, Compiler.NativeInterpreter,
+                  Compiler.IRInterpretationState{Compiler.NativeInterpreter}}]
+    mis = map(sigs) do sig
+        @test precompile(sig)
+        only(Base.method_instances(sig, Base.get_world_counter()))
+    end
+    @test all(isvalid, mis)
+    @eval Base.:(!=)(::ExtendedNotEqual.Tracked, ::Integer) = true
+    @test all(isvalid, mis)
+end
+
+# Packages extend `isready` (e.g., `Distributed.isready(::WorkerPool)`), which must not
+# invalidate `abstract_call_known` for custom `AbstractInterpreter`s.
+module ExtendedIsReady
+    import ..Compiler
+    struct DummyInterp{H} <: Compiler.AbstractInterpreter
+        world::UInt
+        handler::H
+    end
+    Compiler.InferenceParams(::DummyInterp) = Compiler.InferenceParams()
+    Compiler.OptimizationParams(::DummyInterp) = Compiler.OptimizationParams()
+    Compiler.get_inference_world(interp::DummyInterp) = interp.world
+    Compiler.get_inference_cache(::DummyInterp) = Compiler.InferenceCache()
+    Compiler.cache_owner(::DummyInterp) = :ExtendedIsReady
+    function Compiler.abstract_call_known(
+            interp::DummyInterp, @nospecialize(f), arginfo::Compiler.ArgInfo,
+            si::Compiler.StmtInfo, vtypes::Union{Nothing, Vector{Compiler.VarState}},
+            sv::Compiler.AbsIntState, max_methods::Int)
+        if interp.handler !== nothing
+            return interp.handler(interp, f, arginfo, si, vtypes, sv, max_methods)
+        end
+        return Base.@invoke Compiler.abstract_call_known(
+            interp::Compiler.AbstractInterpreter, f::Any, arginfo::Compiler.ArgInfo,
+            si::Compiler.StmtInfo, vtypes::Union{Nothing, Vector{Compiler.VarState}},
+            sv::Compiler.AbsIntState, max_methods::Int)
+    end
+    struct CustomPool end
+end
+let
+    m = which(Compiler.abstract_call_known,
+              (Compiler.AbstractInterpreter, Any, Compiler.ArgInfo, Compiler.StmtInfo,
+               Union{Nothing, Vector{Compiler.VarState}}, Compiler.AbsIntState, Int))
+    sig = Tuple{typeof(Compiler.abstract_call_known), ExtendedIsReady.DummyInterp, Any,
+                Compiler.ArgInfo, Compiler.StmtInfo, Nothing,
+                Compiler.IRInterpretationState{ExtendedIsReady.DummyInterp{Nothing}}, Int}
+    mi = Compiler.specialize_method(m, sig, Core.svec())
+    ci = Compiler.typeinf_ext_toplevel(Compiler.NativeInterpreter(), mi,
+                                       Compiler.SOURCE_MODE_NOT_REQUIRED)
+    @test ci.max_world == typemax(UInt)
+    @eval Base.isready(::ExtendedIsReady.CustomPool) = true
+    @test ci.max_world == typemax(UInt)
 end

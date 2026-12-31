@@ -119,6 +119,7 @@ $(eval $(call copy_csl_static_private,libuuid.a))
 $(eval $(call copy_csl_static_private,libadvapi32.a))
 $(eval $(call copy_csl_static_private,libshell32.a))
 $(eval $(call copy_csl_static_private,libuser32.a))
+$(eval $(call copy_csl_static_private,libatomic.dll.a))
 $(eval $(call copy_csl_static_private,libpthread.dll.a))
 $(eval $(call copy_csl_static_private,libssp.dll.a))
 $(eval $(call copy_csl_static_private,crt2.o))
@@ -212,6 +213,7 @@ install-csl:
 	cp -a $(build_libdir)/gcc/$(BB_TRIPLET)/$(GCC_VERSION)/libadvapi32.a $(build_private_libdir)/
 	cp -a $(build_libdir)/gcc/$(BB_TRIPLET)/$(GCC_VERSION)/libshell32.a $(build_private_libdir)/
 	cp -a $(build_libdir)/gcc/$(BB_TRIPLET)/$(GCC_VERSION)/libuser32.a $(build_private_libdir)/
+	cp -a $(build_libdir)/gcc/$(BB_TRIPLET)/$(GCC_VERSION)/libatomic.dll.a $(build_private_libdir)/
 	cp -a $(build_libdir)/gcc/$(BB_TRIPLET)/$(GCC_VERSION)/libpthread.dll.a $(build_private_libdir)/
 	cp -a $(build_libdir)/gcc/$(BB_TRIPLET)/$(GCC_VERSION)/libssp.dll.a $(build_private_libdir)/
 	cp -a $(build_libdir)/gcc/$(BB_TRIPLET)/$(GCC_VERSION)/crt2.o $(build_private_libdir)/
@@ -258,6 +260,7 @@ uninstall-gcc-libraries:
 	-rm -f $(build_private_libdir)/libadvapi32.a
 	-rm -f $(build_private_libdir)/libshell32.a
 	-rm -f $(build_private_libdir)/libuser32.a
+	-rm -f $(build_private_libdir)/libatomic.dll.a
 	-rm -f $(build_private_libdir)/libpthread.dll.a
 	-rm -f $(build_private_libdir)/libssp.dll.a
 	-rm -f $(build_private_libdir)/crt2.o

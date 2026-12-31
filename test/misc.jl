@@ -6,7 +6,7 @@ include("testhelpers/withlocales.jl")
 # Tests that do not really go anywhere else
 
 # Modify when (intentionally) changing the number of boxes in Base methods
-@test length(Test.detect_closure_boxes(Base)) == 3
+@test length(Test.detect_closure_boxes(Base)) == 0
 
 # test @assert macro
 @test_throws AssertionError (@assert 1 == 2)
@@ -130,6 +130,21 @@ let l = ReentrantLock()
     @test unlock(l) === nothing
     @test get_finalizers_inhibited() == 0
     @test_throws ErrorException unlock(l)
+end
+
+let l = ReentrantLock()
+    lock(l)
+    l.reentrancy_cnt = typemax(UInt32) - 1
+    @test trylock(l)
+    @test l.reentrancy_cnt == typemax(UInt32)
+    @test_throws ErrorException("lock count overflow") lock(l)
+    @test_throws ErrorException("lock count overflow") trylock(l)
+    @test l.reentrancy_cnt == typemax(UInt32)
+    @test islocked(l) && l.locked_by === current_task()
+    @test !fetch(@async trylock(l))
+    l.reentrancy_cnt = 0x0000_0001
+    @test unlock(l) === nothing
+    @test !islocked(l)
 end
 
 # Lockable{T, L<:AbstractLock}
@@ -383,6 +398,7 @@ end
 
 # this is internal, but used for easy testing
 @test sprint(Base.time_print, 1e9) == "  1.000000 seconds"
+@test sprint(io -> Base.time_print(io, 1.23456e9; digits=3)) == "     1.235 seconds"
 @test sprint(Base.time_print, 1e9, 111, 0, 222) == "  1.000000 seconds (222 allocations: 111 bytes)"
 @test sprint(Base.time_print, 1e9, 111, 0.5e9, 222) == "  1.000000 seconds (222 allocations: 111 bytes, 50.00% gc time)"
 @test sprint(Base.time_print, 1e9, 111, 0, 222, 333) == "  1.000000 seconds (222 allocations: 111 bytes, 333 lock conflicts)"
@@ -623,6 +639,8 @@ end
 @test summarysize(Vector{Union{Nothing,Missing}}(undef, 16)) < summarysize(Vector{Union{Nothing,Missing}}(undef, 32))
 @test summarysize(Vector{Nothing}(undef, 16)) == summarysize(Vector{Nothing}(undef, 32))
 @test summarysize(S32881()) == sizeof(Int)
+# issue #64767
+@test summarysize(Type{Int8}) == sizeof(Int)
 
 # issue #33675
 let vec = vcat(missing, ones(100000))
@@ -658,6 +676,20 @@ end
 # issue #57506
 let len = 100, m1 = Memory{UInt8}(1:len), m2 = Memory{Union{Nothing,UInt8}}(1:len)
     @test summarysize(m2) == summarysize(m1) + len
+end
+# boxed elements with unassigned slots, in plain and atomic memory
+let r = Ref(1), m = Memory{Any}(undef, 4), a = AtomicMemory{Any}(undef, 4)
+    m[2] = r
+    @atomic a[2] = r
+    @test summarysize(m) == summarysize(Memory{Any}(undef, 4)) + summarysize(r)
+    @test summarysize(a) == summarysize(m)
+    # boxed atomic union elements, and inline elements behind a lock
+    u = AtomicMemory{Union{Int,Nothing}}(undef, 2)
+    @atomic u[1] = 1000
+    @test summarysize(u) == summarysize(AtomicMemory{Union{Int,Nothing}}(undef, 2)) + sizeof(Int)
+    l = AtomicMemory{Tuple{String,Int,Int}}(undef, 2)
+    @atomic l[2] = ("abcd", 1, 2)
+    @test summarysize(l) == summarysize(AtomicMemory{Tuple{String,Int,Int}}(undef, 2)) + summarysize("abcd")
 end
 
 ## test conversion from UTF-8 to UTF-16 (for Windows APIs)
@@ -1144,6 +1176,25 @@ let call_test() = begin
     end
     xs = setindex!_test()
     @test xs.xs[1] == 1
+
+    @testset "@invokelatest assignment syntax" begin
+        A = zeros(Int, 2, 2)
+        M = Any[0 0; 0 0]
+        b = atinvokelatest.X(nothing)
+        r = Ref(0)
+        @invokelatest A[1, 2] = 99
+        @test A == [0 99; 0 0]
+        I = (2,)
+        @invokelatest A[2, I...] = 5
+        @test A == [0 99; 0 5]
+        @invokelatest M[1] = (99, 2)
+        @test M == [(99, 2) 0; 0 0]
+        @test @invokelatest(Dict((1,) => :ok)[(1,)]) === :ok
+        @invokelatest b.x = (1, 2)
+        @test getfield(b, :x) == (1, 2)
+        @invokelatest r[] = 42
+        @test r[] == 42
+    end
 end
 
 abstract type InvokeX end
@@ -1201,6 +1252,14 @@ Base.setindex!(xs::InvokeXs2, @nospecialize(v::Any), idx::Int) = xs.xs[idx] = v
         @test 3 == @invoke f(1::Any; kw1 = 1, kw2 = 2)
     end
 
+    # splatted arguments get the types of their elements
+    let f(x, ys...; kw = 0) = (ys, kw)
+        f(::Integer, ys...; kw = 0) = error("don't call me")
+        @test @invoke(f(1::Any, ()...)) === ((), 0)
+        @test @invoke(f(1::Any, (2, 3)...)) === ((2, 3), 0)
+        @test @invoke(f(1::Any, [2, 3]...; kw = 1)) === ((2, 3), 1)
+    end
+
     # additional syntax test
     let x = InvokeX2(nothing)
         @test_throws "overload InvokeX" @invoke (x::InvokeX).x
@@ -1215,6 +1274,20 @@ Base.setindex!(xs::InvokeXs2, @nospecialize(v::Any), idx::Int) = xs.xs[idx] = v
         @test_throws "overload InvokeXs" @invoke (xs::InvokeXs)[1] = 42
         @invoke xs[1] = 42
         @test 42 == xs.xs[1]
+    end
+
+    let A = zeros(Int, 2, 2), M = Any[0 0; 0 0], x = InvokeX2(nothing), r = Ref(0)
+        @invoke (A::Matrix{Int})[1::Int, 2::Int] = 77::Int
+        @test A == [0 77; 0 0]
+        @invoke A[2, 1] = 55
+        @test A == [0 77; 55 0]
+        @invoke M[1] = (99, 2)
+        @test M == [(99, 2) 0; 0 0]
+        @test @invoke(Dict((1,) => :ok)[(1,)]) === :ok
+        @invoke x.x = (1, 2)
+        @test x.x == (1, 2)
+        @invoke r[] = 42
+        @test r[] == 42
     end
 end
 

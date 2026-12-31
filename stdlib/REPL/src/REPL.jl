@@ -587,7 +587,7 @@ end
 Base.displaysize(io::LimitIO) = _displaysize(io.io)
 
 function Base.write(io::LimitIO, v::UInt8)
-    io.n > io.maxbytes && throw(LimitIOException(io.maxbytes))
+    io.n >= io.maxbytes && throw(LimitIOException(io.maxbytes))
     n_bytes = write(io.io, v)
     io.n += n_bytes
     return n_bytes
@@ -603,7 +603,7 @@ function Base.unsafe_write(limiter::LimitIO, p::Ptr{UInt8}, nb::UInt)
     # Not enough bytes left; we will print up to the limit, then throw
     if remaining < nb
         if remaining > 0
-            Base.unsafe_write(limiter.io, p, remaining)
+            limiter.n += Base.unsafe_write(limiter.io, p, remaining)
         end
         throw(LimitIOException(limiter.maxbytes))
     end
@@ -838,7 +838,7 @@ function run_frontend(repl::BasicREPL, backend::REPLBackendRef)
                 catch e
                     if isa(e,InterruptException)
                         try # raise the debugger if present
-                            ccall(:jl_raise_debugger, Int, ())
+                            ccall(:jl_raise_debugger, Cvoid, ())
                         catch
                         end
                         line = ""
@@ -1645,6 +1645,11 @@ function setup_interface(
                         curr_prompt_len = sizeof(detected_pkg_prompt)
                         oldpos += curr_prompt_len
                         julia_prompt.keymap_dict[']'](s, o...)
+                        # pasted lines skip the Enter that swaps the placeholder Pkg mode for the real one
+                        if LineEdit.mode(s) === dummy_pkg_mode
+                            load_pkg()
+                            @invokelatest dummy_pkg_mode.on_enter(s)
+                        end
                         pasting_help = false
                     # Check if input line starts with "shell> ", remove it if we are in prompt paste mode and switch mode
                     elseif (firstline || isprompt_paste) && startswith(substr, SHELL_PROMPT)

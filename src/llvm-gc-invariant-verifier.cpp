@@ -112,7 +112,7 @@ void GCInvariantVerifier::visitLoadInst(LoadInst &LI) {
     if (Ty->isPtrOrPtrVectorTy()) {
         unsigned AS = Ty->getPointerAddressSpace();
         Check(AS != AddressSpace::CalleeRooted &&
-              AS != AddressSpace::Derived,
+              (AS != AddressSpace::Derived || isDerivedLoadFromConstMemory(&LI)),
               "Illegal load of gc relevant value", &LI);
     }
     Ty = LI.getPointerOperand()->getType();

@@ -30,3 +30,30 @@ define void @field_write_barrier_loaded_ok(ptr addrspace(10) %parent, ptr addrsp
   call void (ptr addrspace(10), ptr addrspace(13), ptr addrspace(10), ...) @julia.field_write_barrier.p13(ptr addrspace(10) %parent, ptr addrspace(13) %slot, ptr addrspace(10) %child, ptr addrspace(13) %slot, ptr addrspace(10) null)
   ret void
 }
+
+@const.a = private unnamed_addr constant i64 1
+@const.b = private unnamed_addr constant i64 2
+@switch.table = private unnamed_addr constant [2 x ptr addrspace(11)] [ptr addrspace(11) addrspacecast (ptr @const.a to ptr addrspace(11)), ptr addrspace(11) addrspacecast (ptr @const.b to ptr addrspace(11))]
+
+; A switch lookup table of casts from the untracked address space may be loaded
+; CHECK-LABEL: @load_derived_from_constant_table
+define i64 @load_derived_from_constant_table(i64 %i) {
+top:
+  %gep = getelementptr inbounds [2 x ptr addrspace(11)], ptr @switch.table, i64 0, i64 %i
+  %p = load ptr addrspace(11), ptr %gep, align 8
+  %v = load i64, ptr addrspace(11) %p, align 8
+  ret i64 %v
+}
+
+; So may a derived pointer in `jtbaa_const` memory
+; CHECK-LABEL: @load_derived_from_const_memory
+define i64 @load_derived_from_const_memory(ptr %table) {
+top:
+  %p = load ptr addrspace(11), ptr %table, align 8, !tbaa !0
+  %v = load i64, ptr addrspace(11) %p, align 8
+  ret i64 %v
+}
+
+!0 = !{!1, !1, i64 0, i64 1}
+!1 = !{!"jtbaa_const", !2}
+!2 = !{!"jtbaa"}

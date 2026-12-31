@@ -83,7 +83,6 @@ JL_DLLEXPORT jl_jmp_buf *jl_get_safe_restore(void)
 
 JL_DLLEXPORT void jl_set_safe_restore(jl_jmp_buf *sr)
 {
-#ifdef _OS_DARWIN_
     jl_task_t *ct = jl_get_current_task();
     if (ct != NULL && ct->ptls) {
         if (sr == NULL)
@@ -92,7 +91,6 @@ JL_DLLEXPORT void jl_set_safe_restore(jl_jmp_buf *sr)
         if (sr == NULL)
             return;
     }
-#endif
     pthread_setspecific(jl_safe_restore_key, (void*)sr);
 }
 #endif
@@ -187,6 +185,9 @@ JL_DLLEXPORT jl_jmp_buf *jl_get_safe_restore(void)
 JL_DLLEXPORT void jl_set_safe_restore(jl_jmp_buf *sr)
 {
     SAVE_ERRNO;
+    jl_task_t *ct = jl_get_current_task();
+    if (ct != NULL && ct->ptls)
+        ct->ptls->safe_restore = sr;
     TlsSetValue(jl_safe_restore_key, (void*)sr);
     LOAD_ERRNO;
 }
@@ -399,8 +400,6 @@ JL_DLLEXPORT uint64_t jl_get_ptls_rng(void) JL_NOTSAFEPOINT
     return jl_current_task->ptls->rngseed;
 }
 
-typedef void (*unw_tls_ensure_func)(void) JL_NOTSAFEPOINT;
-
 // set thread local rng
 JL_DLLEXPORT void jl_set_ptls_rng(uint64_t new_seed) JL_NOTSAFEPOINT
 {
@@ -483,14 +482,7 @@ jl_ptls_t jl_init_threadtls(int16_t tid)
     jl_fence();
     uv_mutex_unlock(&tls_lock);
 
-#if !defined(_OS_WINDOWS_) && !defined(JL_DISABLE_LIBUNWIND) && !defined(LLVMLIBUNWIND)
-    // ensures libunwind TLS space for this thread is allocated eagerly
-    // to make unwinding async-signal-safe even when using thread local caches.
-    unw_tls_ensure_func jl_unw_ensure_tls = NULL;
-    jl_dlsym(jl_RTLD_DEFAULT_handle, "unw_ensure_tls", (void**)&jl_unw_ensure_tls, 0, 1);
-    if (jl_unw_ensure_tls)
-        jl_unw_ensure_tls();
-#endif
+    jl_unw_ensure_tls();
 
     return ptls;
 }
@@ -1101,38 +1093,17 @@ void _jl_mutex_init(jl_mutex_t *lock, const char *name) JL_NOTSAFEPOINT
 #endif
 }
 
-void _jl_mutex_wait(jl_task_t *self, jl_mutex_t *lock, int safepoint) JL_NO_SAFEPOINT_ANALYSIS
+// Wait until the lock is free and take it, parking the thread while it is held.
+static NOINLINE void _jl_mutex_acquire_slow(jl_task_t *self, jl_mutex_t *lock, int safepoint) JL_CANSAFEPOINT JL_NO_SAFEPOINT_ANALYSIS
 {
-    jl_task_t *owner = jl_atomic_load_relaxed(&lock->owner);
-    if (jl_mutex_owner(owner) == self) {
-        lock->count++;
-        return;
-    }
-#ifdef _COMPILER_TSAN_ENABLED_
-    __tsan_mutex_pre_divert(lock, 0);
-#endif
-    // Don't use JL_TIMING for instant acquires, results in large blowup of events
-    jl_profile_lock_start_wait(lock);
-    if (owner == NULL && jl_atomic_cmpswap(&lock->owner, &owner, self)) {
-        lock->count = 1;
-        jl_profile_lock_acquired(lock);
-#ifdef _COMPILER_TSAN_ENABLED_
-        __tsan_mutex_post_divert(lock, 0);
-#endif
-        return;
-    }
     JL_TIMING(LOCK_SPIN, LOCK_SPIN);
+    jl_task_t *owner;
     uint32_t idx = jl_mutex_park_idx(lock);
     while (1) {
         owner = jl_atomic_load_relaxed(&lock->owner);
         if (jl_mutex_owner(owner) == NULL) {
             // Owner slot is free -- grab it.
             if (jl_atomic_cmpswap(&lock->owner, &owner, self)) {
-                lock->count = 1;
-                jl_profile_lock_acquired(lock);
-#ifdef _COMPILER_TSAN_ENABLED_
-                __tsan_mutex_post_divert(lock, 0);
-#endif
                 return;
             }
             continue; // raced; retry
@@ -1158,9 +1129,33 @@ void _jl_mutex_wait(jl_task_t *self, jl_mutex_t *lock, int safepoint) JL_NO_SAFE
         if (safepoint)
             jl_gc_safe_leave(self->ptls, gc_state);
     }
+}
+
+// Inlined into its callers, so that taking a free lock needs no further call.
+STATIC_INLINE void _jl_mutex_acquire(jl_task_t *self, jl_mutex_t *lock, int safepoint) JL_CANSAFEPOINT JL_NO_SAFEPOINT_ANALYSIS
+{
+    jl_task_t *owner = jl_atomic_load_relaxed(&lock->owner);
+    if (jl_mutex_owner(owner) == self) {
+        lock->count++;
+        return;
+    }
+#ifdef _COMPILER_TSAN_ENABLED_
+    __tsan_mutex_pre_divert(lock, 0);
+#endif
+    // Don't use JL_TIMING for instant acquires, results in large blowup of events
+    jl_profile_lock_start_wait(lock);
+    if (__unlikely(owner != NULL || !jl_atomic_cmpswap(&lock->owner, &owner, self)))
+        _jl_mutex_acquire_slow(self, lock, safepoint);
+    lock->count = 1;
+    jl_profile_lock_acquired(lock);
 #ifdef _COMPILER_TSAN_ENABLED_
     __tsan_mutex_post_divert(lock, 0);
 #endif
+}
+
+void _jl_mutex_wait(jl_task_t *self, jl_mutex_t *lock, int safepoint) JL_NO_SAFEPOINT_ANALYSIS
+{
+    _jl_mutex_acquire(self, lock, safepoint);
 }
 
 static void jl_lock_frame_push(jl_task_t *self, jl_mutex_t *lock) JL_NOTSAFEPOINT
@@ -1190,7 +1185,7 @@ void _jl_mutex_lock(jl_task_t *self, jl_mutex_t *lock)
     __tsan_mutex_pre_lock(lock, __tsan_mutex_write_reentrant);
 #endif
     JL_SIGATOMIC_BEGIN_self();
-    _jl_mutex_wait(self, lock, 1);
+    _jl_mutex_acquire(self, lock, 1);
     jl_lock_frame_push(self, lock);
 #ifdef _COMPILER_TSAN_ENABLED_
     __tsan_mutex_post_lock(lock, __tsan_mutex_write_reentrant, 1);

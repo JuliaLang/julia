@@ -346,7 +346,7 @@ function exec_options(opts)
         "SYSTEM_DEBUG",   # azure pipelines when UI "System diagnostics" is enabled
     )
     for v in debug_env_vars
-        if get_bool_env(v, false)
+        if get_bool_env(v, false) === true
             Base.TRACE_EVAL = Base.TRACE_EVAL === :full ? :full : :loc # Enable --trace-eval (location only)
             ENV["JULIA_TEST_VERBOSE"] = "true" # Set JULIA_TEST_VERBOSE for this session
             break
@@ -384,7 +384,7 @@ function exec_options(opts)
         let Distributed = require(PkgId(UUID((0x8ba89e20_285c_5b6f, 0x9357_94700520ee1b)), "Distributed"))
             MainInclude.Distributed = Distributed
             Core.eval(Main, :(using Base.MainInclude.Distributed))
-            invokelatest(Distributed.process_opts, opts)
+            @invokelatest Distributed.process_opts(opts)
         end
     end
 
@@ -421,8 +421,8 @@ function exec_options(opts)
                 __script_entry_include(Main, arg)
             else
                 # TODO: Move this logic to Distributed and use a callback
-                @sync for p in invokelatest(Main.procs)
-                    @async invokelatest(Main.remotecall_wait, include, p, Main, arg)
+                @sync for p in @invokelatest Main.procs()
+                    @async @invokelatest Main.remotecall_wait(include, p, Main, arg)
                 end
             end
         end
@@ -753,7 +753,7 @@ function run_main_repl(interactive::Bool, quiet::Bool, banner::Symbol, history_f
     else
         undo_early_prompt()
         if !fallback_repl && interactive && !quiet
-            @warn "REPL provider not available: using basic fallback" LOAD_PATH=join(Base.LOAD_PATH, Sys.iswindows() ? ';' : ':')
+            @warn "REPL provider not available: using basic fallback" LOAD_PATH=join(Base.LOAD_PATH, Filesystem.path_list_separator)
         end
         run_fallback_repl(interactive)
     end
@@ -853,7 +853,7 @@ end
 
 function init_frontend()
     JuliaSyntax.enable_in_core!(true; freeze_world_age=true)
-    if get_bool_env("JULIA_USE_FLISP_LOWERING", true) === true
+    if get_bool_env("JULIA_USE_FLISP_LOWERING", false) === true
         JuliaLowering.activate!(false)
     else
         JuliaLowering.activate!(true; freeze_world_age=true)
@@ -873,9 +873,8 @@ function _start()
     empty!(Base.postoutput_hooks)
     if generating_output(false)
         # `__init__` does not run when writing a system image, so set up enough to run user
-        # code here, and undo it before the image is written
+        # code here, and undo it before the image is written (see `__finish_build`)
         __init_build()
-        atexit(__uninit_build)
     end
     local ret = 0
     # `--project` has been processed, so use its edition if specified

@@ -3030,7 +3030,7 @@ AnyDict(
     "\ed" => (s::MIState,o...)->edit_delete_next_word(s),
     "^C" => (s::MIState,o...)->begin
         try # raise the debugger if present
-            ccall(:jl_raise_debugger, Int, ())
+            ccall(:jl_raise_debugger, Cvoid, ())
         catch
         end
         cancel_beep(s)

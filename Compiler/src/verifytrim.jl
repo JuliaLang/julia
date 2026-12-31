@@ -1,6 +1,6 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-import ..Compiler: verify_typeinf_trim, NativeInterpreter, argtypes_to_type, compileable_specialization_for_call,
+import ..Compiler: NativeInterpreter, argtypes_to_type, compileable_specialization_for_call,
     threads_deferred_call_type, is_threads_call_def, foreign_library_type, _libdl_dlopen, _compileable_methods, method_table
 
 using ..Compiler:
@@ -164,8 +164,8 @@ function print_stmt_colored(io::IO, codeinfo::CodeInfo, sptypes::Vector{VarState
         return print_value(io, codeinfo, stmt, stable)
     end
 
-    if stmt.head === :foreigncall
-        print_value(io, "ccall", stable)
+    if stmt.head === :foreigncall || stmt.head === :foreignglobal
+        print_value(io, stmt.head === :foreigncall ? "ccall" : "cglobal", stable)
         print(io, "(")
         length(stmt.args) >= 1 && print_value(io, codeinfo, stmt.args[1], stable)
         print(io, ")")
@@ -459,7 +459,7 @@ function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance,
             end
             if isempty(error)
                 # the runtime `dlopen(lib)` on first use is dispatched in this caller's world
-                library_type = foreign_library_type(spec, codeinfo, sptypes)
+                library_type = foreign_library_type(spec, codeinfo)
                 library_type === nothing && continue # no runtime `dlopen()` invocation
                 dlopen_fn = _libdl_dlopen()
                 if dlopen_fn !== nothing

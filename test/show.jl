@@ -5,6 +5,9 @@ using Test, LinearAlgebra
 # For curmod_*
 include("testenv.jl")
 
+isdefined(Main, :MSANHelpers) || @eval Main include("testhelpers/MSANHelpers.jl")
+using .Main.MSANHelpers
+
 replstr(x, kv::Pair...) = sprint((io,x) -> show(IOContext(io, :limit => true, :displaysize => (24, 80), kv...), MIME("text/plain"), x), x)
 showstr(x, kv::Pair...) = sprint((io,x) -> show(IOContext(io, :limit => true, :displaysize => (24, 80), kv...), x), x)
 
@@ -93,8 +96,8 @@ function test_repr(x::String, remove_linenums::Bool = false)
     end
 
     x4 = Base.remove_linenums!(Meta.parse(x))
-    x5 = eval(Base.remove_linenums!(Meta.parse(repr(x4))))
-    x6 = eval(Base.remove_linenums!(Meta.parse(repr(x5))))
+    x5 = Base.remove_linenums!(eval(Meta.parse(repr(x4))))
+    x6 = Base.remove_linenums!(eval(Meta.parse(repr(x5))))
     if ! (x4 == x5 == x6)
         error(string(
             "\nrepr test (Rule 2) without line numbers failed:",
@@ -559,6 +562,18 @@ end
 @test !Meta.isidentifier("a\xffb")
 @test !Meta.isoperator("'\x80")
 @test sprint(show, Symbol("\x80")) == "Symbol(\"\\x80\")"
+
+# issue #52641: A symbol's identifier spelling must survive parsing unchanged.
+@testset "Identifier normalization" begin
+    for (spelling, normalized) in (("e\u0301", "\u00e9"), ("\u00b5", "\u03bc"))
+        sym = Symbol(spelling)
+        @test Meta.isidentifier(spelling)
+        @test !Meta.isidentifier(sym)
+        @test Meta.isidentifier(Symbol(normalized))
+        @test Meta.parse(spelling) === Symbol(normalized)
+        @test repr(sym) == "Symbol($(repr(spelling)))"
+    end
+end
 
 # issue #32408: Printing of names which are invalid identifiers
 # Invalid identifiers which need `var` quoting:
@@ -1106,7 +1121,7 @@ end
             end
             lower = textwidth("\"\" ⋯ $(ncodeunits(str)) bytes ⋯ \"\"")
             limit = max(limit, lower)
-            if textwidth(str) + 2 ≤ limit+1 && !contains(out, '⋯')
+            if textwidth(str) + 2 ≤ limit && !contains(out, '⋯')
                 @test eval(Meta.parse(out)) == str
             else
                 @test limit-2 <= textwidth(out) <= limit
@@ -1121,6 +1136,19 @@ end
                     ncodeunits(head) + skip + ncodeunits(tail)
             end
         end
+    end
+
+    @testset "escaped characters" begin
+        for chunk in ("\0", "\"", "\\", "\$", "\xff", "\x01\n", "\0" * "7", "\u0085a", "\U0001FFFEF")
+            str = chunk^1000
+            out = sprint(io -> show(io, MIME"text/plain"(), str; limit=80))
+            @test occursin(r" ⋯ \d+ bytes ⋯ ", out) && textwidth(out) <= 80
+            @test sprint(io -> show(io, MIME"text/plain"(), chunk; limit=80)) == repr(chunk)
+        end
+        @test textwidth(sprint(io -> show(io, MIME"text/plain"(), "\""^82; limit=20))) <= 20
+        str = "\x01"^15
+        out = sprint(io -> show(io, MIME"text/plain"(), str; limit=25))
+        @test occursin(r" ⋯ \d+ bytes ⋯ ", out) && textwidth(out) <= 25
     end
 
     @testset "default elision limit" begin
@@ -1628,6 +1656,10 @@ test_repr("(:).a")
 @test repr(NTuple) == "NTuple{N, T} where {N, T}"
 @test repr(Tuple{NTuple{N}, Vararg{NTuple{N}, 4}} where N) == "NTuple{5, NTuple{N, T} where T} where N"
 @test repr(Tuple{Float64, NTuple{N}, Vararg{NTuple{N}, 4}} where N) == "Tuple{Float64, Vararg{NTuple{N, T} where T, 5}} where N"
+@test repr(Tuple{String, Vararg}) == "Tuple{String, Vararg}"
+@test repr(Tuple{String, Vararg{Any}}) == "Tuple{String, Vararg}"
+@test repr(Tuple{String, Vararg{Any, N}} where N) == "Tuple{String, Vararg{Any, N}} where N"
+@test repr(Vararg{Any}) == "Vararg{Any}"
 
 # Test printing of NamedTuples using the macro syntax
 @test repr(@NamedTuple{kw::Int64}) == "@NamedTuple{kw::Int64}"
@@ -1809,7 +1841,7 @@ end
 function static_shown(x)
     p = Pipe()
     Base.link_pipe!(p, reader_supports_async=true, writer_supports_async=true)
-    ccall(:jl_static_show, Cvoid, (Ptr{Cvoid}, Any), p.in, x)
+    ccall(:jl_static_show, Csize_t, (Ptr{Cvoid}, Any), p.in, x)
     @async close(p.in)
     return read(p.out, String)
 end
@@ -1835,30 +1867,44 @@ let m = Memory{StaticShowUInt24}(undef, 1), m17 = Memory{StaticShowUInt17}(undef
     @test occursin("StaticShowUInt17(0x01ffff)", static_shown(m17))
 end
 
+# `Type{Union{}}` is stored inline as `typeof(Union{})`
+struct StaticShowBottom
+    a::Type{Union{}}
+    b::Union{Type{Union{}},Int16}
+end
+@test endswith(static_shown(StaticShowBottom(Union{}, Union{})), "StaticShowBottom(a=Union{}, b=Union{})")
+@test endswith(static_shown(StaticShowBottom(Union{}, Int16(1))), "StaticShowBottom(a=Union{}, b=Int16(1))")
+@test static_shown((Union{}, 1)) == "(Union{}, 1)"
+@test endswith(static_shown(Memory{Type{Union{}}}(undef, 2)), "[Union{}, Union{}]")
+@test endswith(static_shown(Memory{Type{Union{}}}(undef, 3)), "[Union{}, ...]")
+@test endswith(static_shown(fill!(Memory{Union{Type{Union{}},Nothing}}(undef, 3), Union{})), "[Union{}, Union{}, Union{}]")
+@test endswith(static_shown(fill!(Memory{Union{Type{Union{}},Int16}}(undef, 1), Union{})), "[Union{}]")
+
 # PR #22160
 @test static_shown(:aa) == ":aa"
-@test static_shown(:+) == ":+"
-@test static_shown(://) == "://"
-@test static_shown(://=) == "://="
+# (a name that is not an identifier is shown as `var"..."`, operators too)
+@test static_shown(:+) == ":var\"+\""
+@test static_shown(://) == ":var\"//\""
+@test static_shown(://=) == ":var\"//=\""
 @test static_shown(Symbol("")) == ":var\"\""
 @test static_shown(Symbol("a/b")) == ":var\"a/b\""
 @test static_shown(Symbol("a-b")) == ":var\"a-b\""
 @test static_shown(UnionAll) == "UnionAll"
 @test static_shown(QuoteNode(:x)) == ":(:x)"
-@test static_shown(:!) == ":!"
+@test static_shown(:!) == ":var\"!\""
 @test static_shown("\"") == "\"\\\"\""
 @test static_shown("\$") == "\"\\\$\""
 @test static_shown("\\") == "\"\\\\\""
 @test static_shown("a\x80b") == "\"a\\x80b\""
 @test static_shown("a\x80\$\\b") == "\"a\\x80\\\$\\\\b\""
 @test static_shown(GlobalRef(Main, :var"a#b")) == "Main.var\"a#b\""
-@test static_shown(GlobalRef(Main, :+)) == "Main.:(+)"
-@test static_shown((a = 3, ! = 4, var"a b" = 5)) == "(a=3, (!)=4, var\"a b\"=5)"
+@test static_shown(GlobalRef(Main, :+)) == "Main.var\"+\""
+@test static_shown((a = 3, ! = 4, var"a b" = 5)) == "(a=3, var\"!\"=4, var\"a b\"=5)"
 
 # PR #38049
 @test static_shown(sum) == "Base.sum"
-@test static_shown(+) == "Base.:(+)"
-@test static_shown(typeof(+)) == "typeof(Base.:(+))"
+@test static_shown(+) == "Base.var\"+\""
+@test static_shown(typeof(+)) == "typeof(Base.var\"+\")"
 
 struct var"#X#" end
 var"#f#"() = 2
@@ -1921,12 +1967,13 @@ struct var"%X%" end  # Invalid name without '#'
             :var"a\"b",
             :var"a\"",
             :var"\\\"",
-            :+, :var"+-",
+            :+, :var"+-", ://, :!,
             :(=), :(:), :(::),  # Requires quoting
             Symbol("a\nb"),
 
             Val(Float16(1.0)), Val(1f0),      Val(1.0),
             Val(:abc),         Val(:(=)),     Val(:var"a\b"),
+            Val(:+),           (a = 3, ! = 4),
 
             Val(1),       Val(Int8(1)),  Val(Int16(1)),  Val(Int32(1)),  Val(Int64(1)),  Val(Int128(1)),
             Val(UInt(1)), Val(UInt8(1)), Val(UInt16(1)), Val(UInt32(1)), Val(UInt64(1)), Val(UInt128(1)),
@@ -2754,8 +2801,8 @@ end
     @test replstr(Array{String, 0}(undef)) == "0-dimensional Array{String, 0}:\n$(Base.undef_ref_str)"
 
     # "undef" with isbits type
-    @test startswith(showstr(Array{Int32, 0}(undef)), "fill(")
-    @test startswith(replstr(Array{Int32, 0}(undef)), "0-dimensional Array{Int32, 0}:\n")
+    @test startswith(showstr(msan_unpoison(Array{Int32, 0}(undef))), "fill(")
+    @test startswith(replstr(msan_unpoison(Array{Int32, 0}(undef))), "0-dimensional Array{Int32, 0}:\n")
 end
 
 # issue #31402, Print Symbol("true") as Symbol("true") instead of :true
@@ -3077,6 +3124,15 @@ end
     end
 end
 
+@testset "issue #52772: drop uninformative `::Any` on unused SSA values" begin
+    @noinline f_52772() = (println(); true)
+    caller_52772(x) = (f_52772(); return x + 1)
+    src = code_typed(caller_52772, (Int,))[1][1]
+    output = sprint(io -> show(io, src))
+    @test !occursin("::Any", output)
+    @test occursin("f_52772", output)
+end
+
 @testset "IRCode: fix coloring of invalid SSA values" begin
     # get some ir
     function foo(i)
@@ -3116,15 +3172,15 @@ end
     lines_shown(obj) = length(findall('\n', sprint(io->show(io, obj))))
     @test lines_shown(ir) == instructions
 
-    # insert a couple of instructions
+    # insert a couple of instructions, the last one first
     let inst = Core.Compiler.NewInstruction(Expr(:identity, 1), Nothing)
-        Core.Compiler.insert_node!(ir, 2, inst)
+        Core.Compiler.insert_node!(ir, 4, inst)
     end
     let inst = Core.Compiler.NewInstruction(Expr(:identity, 2), Nothing)
         Core.Compiler.insert_node!(ir, 2, inst)
     end
     let inst = Core.Compiler.NewInstruction(Expr(:identity, 3), Nothing)
-        Core.Compiler.insert_node!(ir, 4, inst)
+        Core.Compiler.insert_node!(ir, 2, inst)
     end
     instructions += 3
     @test lines_shown(ir) == instructions
@@ -3142,6 +3198,15 @@ end
 
     ir = Core.Compiler.complete(compact)
     @test lines_shown(compact) == instructions + 1
+
+    # a φ-node goes first, and what replaces it keeps that place
+    ir = only(Base.code_ircode(foo, (Int,)))[1]
+    Core.Compiler.insert_node!(ir, 1, Core.Compiler.NewInstruction(Expr(:identity, 4), Nothing))
+    phi = Core.Compiler.insert_node!(ir, 1, Core.Compiler.NewInstruction(Core.PhiNode(), Nothing))
+    compact = Core.Compiler.IncrementalCompact(ir)
+    compact[Core.Compiler.OldSSAValue(phi.id)][:stmt] = Expr(:identity, 5)
+    Core.Compiler.iterate(compact)
+    @test count(":identity, 4", sprint(show, compact)) == 1
 end
 
 @testset "#46424: IncrementalCompact displays wrong basic-block boundaries" begin
@@ -3273,12 +3338,11 @@ using .Issue49382
 @test sprint(show, methods(Issue49382.Type49382)) isa String
 
 # Showing of bad SlotNumber in Expr(:toplevel)
-let lowered = Meta.lower(Main, Expr(:let, Expr(:block), Expr(:block, Expr(:toplevel, :(x = 1)), :(y = 1))))
+let lowered = Meta.lower(Main, :(let y = 1; end))
     ci = lowered.args[1]
     @assert isa(ci, Core.CodeInfo)
     @test !isempty(ci.slotnames)
-    @assert ci.code[1].head === :toplevel
-    ci.code[1].args[1] = :($(Core.SlotNumber(1)) = 1)
+    ci.code[1] = Expr(:toplevel, Expr(:block, :($(Core.SlotNumber(1)) = 1)))
     # Check that this gets printed as `_1 = 1` not `y = 1`
     @test contains(sprint(show, ci), "_1 = 1")
 end

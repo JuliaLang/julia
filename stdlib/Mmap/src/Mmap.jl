@@ -8,10 +8,10 @@ and [`Mmap.sync!`](@ref) writes changes back to the file.
 """
 module Mmap
 
-import Base: OS_HANDLE, INVALID_OS_HANDLE, IOError
-import Base.Filesystem: JL_O_CREAT, JL_O_RDONLY, JL_O_RDWR, JL_O_EXCL, S_IRUSR, S_IWUSR
+import Base: INVALID_OS_HANDLE, IOError, OS_HANDLE
+import Base.Filesystem: JL_O_CREAT, JL_O_EXCL, JL_O_RDONLY, JL_O_RDWR, S_IRUSR, S_IWUSR
 using Base.Sys: PAGESIZE
-import Serialization: Serialization, AbstractSerializer
+import Serialization: AbstractSerializer, Serialization
 
 export mmap
 
@@ -314,9 +314,9 @@ function Base.open(::Type{SharedMemory}, name::AbstractString, size::Integer, mo
     throw(ArgumentError("invalid SharedMemory open mode: $mode; must be \"r\", \"r+\", or \"w+\""))
 end
 
-Base.position(io::SharedMemory) = 0
-Base.isfile(io::SharedMemory) = false
-Base.isreadable(io::SharedMemory) = true
+Base.position(::SharedMemory) = 0
+Base.isfile(::SharedMemory) = false
+Base.isreadable(::SharedMemory) = true
 Base.iswritable(io::SharedMemory) = !io.readonly
 Base.isopen(io::SharedMemory) = io.isopen
 isanonymous(io::SharedMemory) = isempty(io.name)
@@ -346,6 +346,7 @@ end
 function checked_bytesize(dims::Tuple, elsize::Integer)
     len = elsize
     for l in dims
+        l >= 0 || throw(ArgumentError("requested dimensions must be ≥ 0, got $dims"))
         len, overflow = Base.Checked.mul_with_overflow(promote(len, l)...)
         overflow && throw(ArgumentError("requested size prod($dims) * $elsize too large, would overflow typeof(size) == $(typeof(len))"))
     end
@@ -429,10 +430,9 @@ function mmap(io::IO,
 
     len = checked_bytesize(dims, Base.aligned_sizeof(T))
     len >= 0 || throw(ArgumentError("requested size must be ≥ 0, got $len"))
+    offset >= 0 || throw(ArgumentError("requested offset must be ≥ 0, got $offset"))
     len == 0 && return Array{T}(undef, dims)
     len < typemax(Int) - PAGESIZE || throw(ArgumentError("requested size must be < $(typemax(Int)-PAGESIZE), got $len"))
-
-    offset >= 0 || throw(ArgumentError("requested offset must be ≥ 0, got $offset"))
 
     # shift `offset` to start of page boundary
     offset_page::Int64 = div(offset, PAGESIZE) * PAGESIZE
@@ -555,6 +555,7 @@ function mmap(io::IO, ::Type{<:BitArray}, dims::NTuple{N,Integer},
     n = Core.checked_dims(dims...)
     nc = Base.num_bit_chunks(n)
     chunks = mmap(io, Vector{UInt64}, (nc,), offset; grow=grow, shared=shared)
+    n == 0 && return BitArray{N}(undef, dims)
     if !isreadonly(io)
         chunks[end] &= Base._msk_end(n)
     else
@@ -562,7 +563,7 @@ function mmap(io::IO, ::Type{<:BitArray}, dims::NTuple{N,Integer},
             throw(ArgumentError("the given file does not contain a valid BitArray of size $(join(dims, 'x')) (open with \"r+\" mode to override)"))
         end
     end
-    B = BitArray{N}(undef, ntuple(i->0,Val(N))...)
+    B = BitArray{N}(undef, ntuple(_->0,Val(N))...)
     B.chunks = chunks
     B.len = n
     if N != 1
@@ -626,6 +627,7 @@ Forces synchronization between the in-memory version of a memory-mapped `Array` 
 [`BitArray`](@ref) and the on-disk version.
 """
 function sync!(m::Array, flags::Integer=MS_SYNC)
+    sizeof(m) == 0 && return nothing # not a mapping
     ptr, len = page_aligned_region(pointer(m), sizeof(m))
     GC.@preserve m @static if Sys.isunix()
         systemerror("msync",
@@ -679,13 +681,14 @@ elseif Sys.isopenbsd() || Sys.isnetbsd()
     const MADV_FREE = 6
 end
 
-"""
+@doc """
     Mmap.madvise!(array, flag::Integer = Mmap.MADV_NORMAL)
 
 Advises the kernel on the intended usage of the memory-mapped `array`, with the intent
 `flag` being one of the available `MADV_*` constants.
 """
 function madvise!(m::Array, flag::Integer=MADV_NORMAL)
+    sizeof(m) == 0 && return nothing # not a mapping
     ptr, len = page_aligned_region(pointer(m), sizeof(m))
     GC.@preserve m begin
         systemerror("madvise",

@@ -1,0 +1,34 @@
+aarch64: don't read VG through an empty location
+https://github.com/libunwind/libunwind/commit/7bc6cecda1c8f22b2d830e6fcdd71f0528e1a6e5
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Stephen Webb <swebb@qnx.com>
+Date: Thu, 7 Aug 2025 11:25:06 -0400
+Subject: [PATCH] aarch64: don't read VG through an empty location
+
+tdep_access_reg() scales VG from the vector length saved in the signal
+context, and read it through the null pointer if no location was saved.
+
+This is only the src/aarch64/Gregs.c change of the upstream commit
+"Fix some QNX test failures due to syscall name".
+
+(cherry picked from commit 7bc6cecda1c8f22b2d830e6fcdd71f0528e1a6e5)
+---
+ src/aarch64/Gregs.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/aarch64/Gregs.c b/src/aarch64/Gregs.c
+index 68faafec..18b8cddb 100644
+--- a/src/aarch64/Gregs.c
++++ b/src/aarch64/Gregs.c
+@@ -108,6 +108,10 @@ tdep_access_reg (struct cursor *c, unw_regnum_t reg, unw_word_t *valp,
+           unw_accessors_t *a = unw_get_accessors_int (as);
+           void *arg = c->dwarf.as_arg;
+           unw_word_t addr = DWARF_GET_LOC (c->dwarf.loc[reg]);
++          if (addr == 0)
++            {
++              return -1;
++            }
+           uint16_t val16;
+ 
+           /*

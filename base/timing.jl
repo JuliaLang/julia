@@ -259,8 +259,8 @@ function format_bytes(bytes; binary=true) # also used by InteractiveUtils
 end
 
 function time_print(io::IO, elapsedtime, bytes=0, gctime=0, allocs=0, lock_conflicts=0, compile_time=0, recompile_time=0, newline=false;
-                    msg::Union{String,Nothing}=nothing)
-    timestr = Ryu.writefixed(Float64(elapsedtime/1e9), 6)
+                    msg::Union{String,Nothing}=nothing, digits::Int=6)
+    timestr = Ryu.writefixed(Float64(elapsedtime/1e9), digits)
     str = sprint() do io
         if msg isa String
             print(io, msg, ": ")
@@ -528,6 +528,7 @@ function gc_bytes()
 end
 
 @constprop :none function allocated(f, args::Vararg{Any,N}) where {N}
+    Experimental.@force_compile
     b0 = Ref{Int64}(0)
     b1 = Ref{Int64}(0)
     Base.gc_bytes(b0)
@@ -538,6 +539,7 @@ end
 only(methods(allocated)).called = 0xff
 
 @constprop :none function allocations(f, args::Vararg{Any,N}) where {N}
+    Experimental.@force_compile
     stats = Base.gc_num()
     @noinline f(args...)
     diff = Base.GC_Diff(Base.gc_num(), stats)

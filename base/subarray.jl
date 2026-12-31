@@ -112,15 +112,19 @@ parentindices(a::AbstractArray) = map(oneto, size(a))
 dataids(A::SubArray) = (dataids(A.parent)..., _splatmap(dataids, A.indices)...)
 _splatmap(f, ::Tuple{}) = ()
 _splatmap(f, t::Tuple) = (f(t[1])..., _splatmap(f, tail(t))...)
-unaliascopy(A::SubArray) = typeof(A)(unaliascopy(A.parent), map(unaliascopy, A.indices), A.offset1, A.stride1)
+unaliascopy(A::SubArray) = _untrimmedcopy(A)
+_untrimmedcopy(A::SubArray) = typeof(A)(unaliascopy(A.parent), map(unaliascopy, A.indices), A.offset1, A.stride1)
 
 # When the parent is an Array we can trim the size down a bit. In the future this
 # could possibly be extended to any mutable array.
 function unaliascopy(V::SubArray{T,N,A,I,LD}) where {T,N,A<:Array,I<:Tuple{Vararg{Union{ScalarIndex,AbstractRange{<:ScalarIndex},Array{<:Union{ScalarIndex,AbstractCartesianIndex}}}}},LD}
+    @noinline # rarely taken: keep the copy loop out of broadcast callers
+    all(_istrimmable, V.indices) || return _untrimmedcopy(V)
     dest = Array{T}(undef, _trimmedshape(V.indices...))
     trimmedpind = _trimmedpind(V.indices...)
     vdest = trimmedpind isa Tuple{Vararg{Union{Slice,Colon}}} ? dest : view(dest, trimmedpind...)
-    copyto!(vdest, view(V, _trimmedvind(V.indices...)...))
+    src = view(V, _trimmedvind(V.indices...)...)
+    copyto_unaliased!(IndexStyle(vdest), vdest, IndexStyle(src), src)
     indices = map(_trimmedindex, V.indices)
     if LD
         offset1, stride1 = _compute_linear_layout(dest, indices)
@@ -129,6 +133,9 @@ function unaliascopy(V::SubArray{T,N,A,I,LD}) where {T,N,A<:Array,I<:Tuple{Varar
     end
     SubArray{T,N,A,I,LD}(dest, indices, offset1, stride1)
 end
+# The positions `1:length(i)` have to fit in the element type of the index array
+_istrimmable(i) = true
+_istrimmable(i::Array{T}) where {T<:BitInteger} = length(i) <= typemax(T)
 # Get the proper trimmed shape
 _trimmedshape(::ScalarIndex, rest...) = (1, _trimmedshape(rest...)...)
 _trimmedshape(i::AbstractRange, rest...) = (isempty(i) ? zero(eltype(i)) : maximum(i), _trimmedshape(rest...)...)

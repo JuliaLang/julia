@@ -213,6 +213,15 @@ f26506(x::String) = 5
 # The entry we created above should not have been changed
 @test cache26506.max_world == w26506
 @test fetch(schedule(t26506)) === 3
+
+# A lookup by type finds a cache entry with a kind slot for the egality key
+# `TypeEgal{Int}`, but not for `Type{Int}`, which is not a subtype of `DataType`
+fkindslot(::DataType, ::Int) = 1
+Base.inferencebarrier(fkindslot)(Int, 1)
+let find(tt) = ccall(:jl_mt_find_cache_entry, Ptr{Cvoid}, (Any, Any, UInt), Core.methodtable.cache, tt, Base.get_world_counter())
+    @test find(Tuple{typeof(fkindslot), Core.TypeEgal{Int}, Int}) != C_NULL
+    @test find(Tuple{typeof(fkindslot), Type{Int}, Int}) == C_NULL
+end
 @test g26506(z26506) === 5
 
 # issue #38435
@@ -557,6 +566,20 @@ Base.delete_method(which(AmbiguousDeletion.f, (Any, Int)))
 @test_throws MethodError Base.invoke_in_world(wc_ambiguous, AmbiguousDeletion.f, nothing, 1)
 @test_throws MethodError Base.invoke_in_world(wc_ambiguous, AmbiguousDeletion.g, nothing, 1)
 
+# When a less specific method covers the rest of the caller's signature, the lookup drops
+# both ambiguous methods and the caller's only edge is to that less specific method.
+module AmbiguousDeletionFallback
+abstract type X end; struct N <: X end
+abstract type Y end; struct I <: Y end
+f(x, y) = :fallback
+f(::N, ::Union{I,String}) = 1
+f(::Union{N,Symbol}, ::I) = 2
+g(@nospecialize(a::X), @nospecialize(b::Y)) = f(a, b) isa Symbol
+end
+@test_throws "is ambiguous" AmbiguousDeletionFallback.g(AmbiguousDeletionFallback.N(), AmbiguousDeletionFallback.I())
+Base.delete_method(which(AmbiguousDeletionFallback.f, (Symbol, AmbiguousDeletionFallback.I)))
+@test AmbiguousDeletionFallback.g(AmbiguousDeletionFallback.N(), AmbiguousDeletionFallback.I()) === false
+
 # Generated functions without edges must have min_world = 1.
 # N.B.: If changing this, move this test to precompile and make sure
 # that the specialization survives revalidation.
@@ -636,6 +659,19 @@ end
 end
 @test_throws ErrorException("importing Random into M57965 conflicts with an existing global") M57965.f()
 
+# ... including when importing a single binding, from a world that predates it (#64555)
+let world = Base.get_world_counter()
+    src = Module(:Src64555)
+    Core.eval(src, :(global x = 1))
+    dst = Module(:Dst64555)
+    @test_nowarn Base.invoke_in_world(world, Core._import, dst, src, :x, :x, false)
+    # re-importing with `import` upgrades the `using` import rather than conflicting with it
+    @test_nowarn Base.invoke_in_world(world, Core._import, dst, src, :x, :x, true)
+    bpart = Base.lookup_binding_partition(Base.get_world_counter(), GlobalRef(dst, :x))
+    @test Base.binding_kind(bpart) == Base.PARTITION_KIND_IMPORTED
+    @test Core.eval(dst, :x) == 1
+end
+
 # issue #59429 - world age semantics with toplevel in macros
 module M59429
 using Test
@@ -704,6 +740,30 @@ let ci = method_instance(iter61667, ()).cache
     Base.eachindex(::IndexLinear, A::IterInval61667) = eachindex(A.v)
     Base.iterate(A::IterInval61667, y...) = iterate(A.v, y...)
     @test ci.max_world == typemax(UInt)
+end
+
+# The body of the scheduler task is inferred with `wait()`, which creates it, so it is reached
+# from everything that can block; the body of an `errormonitor` task is inferred with
+# `errormonitor`. An `IO` method in a package must not invalidate that code through their
+# error reports. In a new process, so that the methods of the test suite do not interfere.
+let script = """
+    roots = ((lock, (ReentrantLock,)), (wait, ()), (errormonitor, (Task,)))
+    cis = [Base.method_instance(f, tt).cache for (f, tt) in roots]
+    valid() = join((ci.max_world == typemax(UInt) for ci in cis), " ")
+    println(valid())
+    struct MyIO <: IO end
+    Base.write(::MyIO, ::AbstractVector{UInt8}) = 0
+    println(valid())
+    """
+    @test readlines(`$(Base.julia_cmd()) --startup-file=no -e $script`) ==
+        ["true true true", "true true true"]
+end
+# those error reports are called only through `invokelatest`, but are compiled into the image
+let script = """
+    hascode(f, tt) = (mi = only(Base.method_instances(f, tt, Base.get_world_counter())); isdefined(mi, :cache) && mi.cache.invoke != C_NULL)
+    print(hascode(Base.wait_forever_handle_error, (Any,)), " ", hascode(Base.report_task_failure, (Task,)))
+    """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $script`) == "true true"
 end
 
 # a new method that is only ambiguous with the callee does not invalidate a
@@ -858,3 +918,12 @@ let (match, worlds) = Core.Compiler._findsup(Tuple{typeof(ambigpair_f), Int, Int
     @test match === nothing
     @test worlds.min_world > wc_ambigpair
 end
+
+# a new method invalidates callers that it overlaps through a nested `Union`
+const NestedUnionRef = Ref{Union{Int,Tuple{T}}} where T
+nestedunion_f(::NestedUnionRef) = 1
+nestedunion_caller(xs) = nestedunion_f(xs[1]::NestedUnionRef)
+const nestedunion_args = Any[Ref{Union{Int,Tuple{Int}}}(1)]
+@test nestedunion_caller(nestedunion_args) === 1
+nestedunion_f(::Ref{K}) where {K<:Union{Int,Tuple{Int}}} = 2
+@test nestedunion_caller(nestedunion_args) === 2

@@ -411,4 +411,12 @@ end
     expected_multi = [x+y for x in r2, y in r2]
     @test result_multi == expected_multi
     @test axes(result_multi) == axes(expected_multi)
+
+    # The element type widens at the last index, which is `typemax(Int)`
+    for n in 1:2
+        r3 = OffsetArray(1:n, typemax(Int) - n)
+        result_last = @threads [x == n ? string(x) : x for x in r3]
+        @test parent(result_last) == [x == n ? string(x) : x for x in 1:n]
+        @test axes(result_last) == axes(r3)
+    end
 end

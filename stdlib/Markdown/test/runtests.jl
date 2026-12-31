@@ -482,6 +482,17 @@ end
     @test Markdown.htmlesc(:a_b) == "a_b"
     @test sprint(Markdown.htmlesc, "<", :b) == "&lt;b"
     @test Markdown.encode_uri_component(:a) == "a"
+    # existing percent escapes in URLs are kept, other unsafe characters are encoded
+    @test md"[a](https://example.com/a%20b)" |> html ==
+        "<p><a href=\"https://example.com/a%20b\">a</a></p>\n"
+    @test md"![chart](plot%201.png)" |> html ==
+        "<p><img src=\"plot%201.png\" alt=\"chart\" /></p>\n"
+    @test md"<https://example.com/a%20b>" |> html ==
+        "<p><a href=\"https://example.com/a%20b\">https://example.com/a%20b</a></p>\n"
+    @test md"[a](https://example.com/ä)" |> html ==
+        "<p><a href=\"https://example.com/%C3%A4\">a</a></p>\n"
+    @test html(MD(Paragraph([Markdown.Link(["a"], "my url")]))) ==
+        "<p><a href=\"my%20url\">a</a></p>\n"
     # line endings are normalised
     @test html(Markdown.parse("a\r\nb\rc")) == "<p>a\nb\nc</p>\n"
     # unterminated HTML comments, processing instructions, declarations and CDATA are text
@@ -1934,6 +1945,39 @@ end
 
 end
 
+@testset "rst and LaTeX rendering of strikethrough and raw HTML" begin
+    # Strikethrough and raw HTML are parsed into their own nodes, which the rst and
+    # LaTeX renderers must handle instead of throwing a MethodError
+    for (input, output) in (
+        "a ~~b~~ c"                  => "a ~~\\ b\\ ~~ c\n",
+        "~~a *b*~~"                  => "~~\\ a *b*\\ ~~\n",
+        "a ~s~ b"                    => "a ~~\\ s\\ ~~ b\n",
+        "~~a\\\\b~~"             => "~~\\ a\\\\b\\ ~~\n",
+        # markup nested directly inside strikethrough is still recognized
+        "~~*b*~~"                    => "~~\\ *b*\\ ~~\n",
+        "~~**b**~~"                  => "~~\\ **b**\\ ~~\n",
+        "~~`c`~~"                    => "~~\\ ``c``\\ ~~\n",
+        "~~[l](http://x)~~"           => "~~\\ `l <http://x>`_\\ ~~\n",
+        "text <span>x</span> end"    => "text <span>x</span> end\n",
+        "<div>\nblock\n</div>"      => "<div>\nblock\n</div>\n",
+        "# head ~~s~~ <i>x</i>"      => "head ~~\\ s\\ ~~ <i>x</i>\n***********************\n\n",
+        )
+        @test Markdown.rst(Markdown.parse(input)) == output
+    end
+    for (input, output) in (
+        "text <span>x</span> end"         => "text <span>x</span> end\n\n",
+        "text <b class=\"x_y\">a_b</b>" => "text <b class=\"x\\_y\">a\\_b</b>\n\n",
+        "<div>\nblock_1\n</div>"        => "<div>\nblock\\_1\n</div>\n\n",
+        "# head ~~s~~ <i>x</i>"           => "\\section{head \\sout{s} <i>x</i>}\n",
+        )
+        @test Markdown.latex(Markdown.parse(input)) == output
+    end
+    # nested in other blocks, such as tables
+    table = Markdown.parse("| a | b |\n|---|---|\n| ~~s~~ | <b>x</b> |")
+    @test Markdown.rst(table) == "+-----------+----------+\n| a         | b        |\n+===========+==========+\n| ~~\\ s\\ ~~ | <b>x</b> |\n+-----------+----------+\n"
+    @test Markdown.latex(table) == "\\begin{tabular}\n{l | l}\na & b \\\\\n\\hline\n\\sout{s} & <b>x</b> \\\\\n\\end{tabular}\n"
+end
+
 @testset "only spaces and tabs separate thematic breaks and end HTML blocks" begin
     # other Unicode whitespace is ordinary text in block structure, unlike `Base.isspace`
     for sp in (" ", "\t")
@@ -1952,6 +1996,19 @@ end
             @test only(md.content) isa Markdown.HTMLBlock
         end
     end
+end
+
+# a package adding a broad `similar` method must not invalidate showing a list
+let script = """
+        using Markdown
+        sprint(show, MIME"text/plain"(), md"- a\\n- b\\n\\n  c\\n\\n1. x\\n2. y")
+        log = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)
+        struct Num <: Real end
+        Base.similar(::Array, ::Type{Num}, ::NTuple{N,Int}) where {N} = error()
+        ccall(:jl_debug_method_invalidation, Any, (Cint,), 0)
+        print(any(x -> x isa Core.MethodInstance && x.def isa Method && x.def.name === :term, log))
+        """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $script`) == "false"
 end
 
 include("test_spec_roundtrip_common.jl")

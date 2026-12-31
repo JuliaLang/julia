@@ -471,7 +471,6 @@ end
 
 skip_ws(l::Parser) = accept_batch(l, iswhitespace)
 
-skip_ws_nl_no_comment(l::Parser)::Bool = accept_batch(l, x -> iswhitespace(x) || isnewline(x))
 
 function skip_ws_nl(l::Parser)::Bool
     skipped = false
@@ -1152,9 +1151,9 @@ for (name, T1, T2, n1, n2) in (("integer", Int64,  Int128,  17,  33),
         len = length(s)
         v = try
             if len ≤ $(n1)
-                Base.parse($(T1), s; base)
+                @something(Base.tryparse($(T1), s; base), Base.parse($(T2), s; base))
             elseif $(n1) < len ≤ $(n2)
-                Base.parse($(T2), s; base)
+                @something(Base.tryparse($(T2), s; base), Base.parse(BigInt, s; base))
             else
                 Base.parse(BigInt, s; base)
             end
@@ -1239,8 +1238,9 @@ function parse_datetime(l)
 
     h, m, s, ms = @try _parse_local_time(l)
 
-    # Julia doesn't support offset times
-    if !accept(l, 'Z')
+    # Julia doesn't support offset times. A UTC offset may be written as
+    # either "Z" or "z" (RFC 3339 section 5.6, which TOML follows).
+    if !(accept(l, 'Z') || accept(l, 'z'))
         if accept(l, '+') || accept(l, '-')
             return ParserError(ErrOffsetDateNotSupported)
         end
@@ -1389,7 +1389,7 @@ function parse_string_continue(l::Parser, multiline::Bool, quoted::Bool)::Err{St
     start_chunk = l.prevpos
     q = quoted ? '\'' : '"'
     contains_backslash = false
-    offset = multiline ? 3 : 1
+    ndelimiters = multiline ? 3 : 1
     while true
         if peek(l) == EOF_CHAR
             return ParserError(ErrUnexpectedEndString)
@@ -1404,18 +1404,33 @@ function parse_string_continue(l::Parser, multiline::Bool, quoted::Bool)::Err{St
         end
         next_slash = peek(l) == '\\'
         if !next_slash
-            # TODO: Doesn't handle values with e.g. format `""""str""""`
-            if accept(l, q) && (!multiline || (accept(l, q) && accept(l, q)))
-                push!(l.chunks, start_chunk:(l.prevpos-offset-1))
+            if accept_n(l, ndelimiters, q)
+                # A multiline string may end with one or two quotes right before
+                # the closing delimiter, e.g. `""""str""""`. These belong to the
+                # content, so the delimiter is the last three quotes.
+                multiline && accept_n(l, 2, q)
+                push!(l.chunks, start_chunk:(l.prevpos-ndelimiters-1))
                 return take_chunks(l, contains_backslash)
             end
         end
         c = eat_char(l) # eat the character we stopped at
         next_slash = c == '\\'
         if next_slash && !quoted
-            if multiline && (peek(l) == '\n' || peek(l) == '\r')
+            if multiline && (iswhitespace(peek(l)) || isnewline(peek(l)))
                 push!(l.chunks, start_chunk:(l.prevpos-1-1)) # -1 due to eating the slash
-                skip_ws_nl_no_comment(l)
+                # Only whitespace is allowed between the slash and the end of the line
+                found_newline = false
+                while true
+                    skip_ws(l)
+                    cr = accept(l, '\r')
+                    if accept(l, '\n')
+                        found_newline = true
+                    elseif cr || !found_newline
+                        return ParserError(ErrInvalidEscapeCharacter)
+                    else
+                        break
+                    end
+                end
                 start_chunk = l.prevpos
             else
                 c = eat_char(l) # eat the escaped character
@@ -1463,5 +1478,6 @@ function take_chunks(l::Parser, unescape::Bool)::String
         offset += n
     end
     empty!(l.chunks)
-    return unescape ? unescape_string(str) : str
+    # TOML defines `\xHH` as the code point U+00HH, not a raw byte
+    return unescape ? unescape_string(str; hex_as_char=true) : str
 end

@@ -443,7 +443,7 @@ jl_value_t *jl_bitcast(jl_value_t *ty, jl_value_t *v)
         jl_error("bitcast: target type not a leaf primitive type");
     if (!jl_is_primitivetype(jl_typeof(v)))
         jl_error("bitcast: value not a primitive type");
-    if (jl_datatype_nbits((jl_datatype_t*)jl_typeof(v)) != jl_datatype_nbits((jl_datatype_t*)ty))
+    if (!jl_bitcast_size_matches((jl_datatype_t*)jl_typeof(v), (jl_datatype_t*)ty))
         jl_error("bitcast: argument bitsize does not match bitsize of target type");
     if (ty == jl_typeof(v))
         return v;
@@ -458,7 +458,7 @@ jl_value_t *jl_pointerref(jl_value_t *p, jl_value_t *i, jl_value_t *align)
     JL_TYPECHK(pointerref, pointer, p);
     JL_TYPECHK(pointerref, long, i)
     JL_TYPECHK(pointerref, long, align);
-    jl_value_t *ety = jl_tparam0(jl_typeof(p));
+    jl_value_t *ety = normalize_typeofbottom_layout_alias(jl_tparam0(jl_typeof(p)));
     if (ety == (jl_value_t*)jl_any_type) {
         jl_value_t **pp = (jl_value_t**)(jl_unbox_long(p) + (jl_unbox_long(i)-1)*sizeof(void*));
         return *pp;
@@ -478,7 +478,7 @@ jl_value_t *jl_pointerset(jl_value_t *p, jl_value_t *x, jl_value_t *i, jl_value_
     JL_TYPECHK(pointerset, pointer, p);
     JL_TYPECHK(pointerset, long, i);
     JL_TYPECHK(pointerset, long, align);
-    jl_value_t *ety = jl_tparam0(jl_typeof(p));
+    jl_value_t *ety = normalize_typeofbottom_layout_alias(jl_tparam0(jl_typeof(p)));
     if (ety == (jl_value_t*)jl_any_type) {
         jl_value_t **pp = (jl_value_t**)(jl_unbox_long(p) + (jl_unbox_long(i)-1)*sizeof(void*));
         *pp = x;
@@ -501,7 +501,7 @@ jl_value_t *jl_atomic_pointerref(jl_value_t *p, jl_value_t *order)
     JL_TYPECHK(atomic_pointerref, pointer, p);
     JL_TYPECHK(atomic_pointerref, symbol, order)
     (void)jl_get_atomic_order_checked((jl_sym_t*)order, 1, 0);
-    jl_value_t *ety = jl_tparam0(jl_typeof(p));
+    jl_value_t *ety = normalize_typeofbottom_layout_alias(jl_tparam0(jl_typeof(p)));
     char *pp = (char*)jl_unbox_long(p);
     if (ety == (jl_value_t*)jl_any_type) {
         return jl_atomic_load((_Atomic(jl_value_t*)*)pp);
@@ -521,7 +521,7 @@ jl_value_t *jl_atomic_pointerset(jl_value_t *p, jl_value_t *x, jl_value_t *order
     JL_TYPECHK(atomic_pointerset, pointer, p);
     JL_TYPECHK(atomic_pointerset, symbol, order);
     (void)jl_get_atomic_order_checked((jl_sym_t*)order, 0, 1);
-    jl_value_t *ety = jl_tparam0(jl_typeof(p));
+    jl_value_t *ety = normalize_typeofbottom_layout_alias(jl_tparam0(jl_typeof(p)));
     char *pp = (char*)jl_unbox_long(p);
     if (ety == (jl_value_t*)jl_any_type) {
         jl_atomic_store((_Atomic(jl_value_t*)*)pp, x);
@@ -544,7 +544,7 @@ jl_value_t *jl_atomic_pointerswap(jl_value_t *p, jl_value_t *x, jl_value_t *orde
     JL_TYPECHK(atomic_pointerswap, pointer, p);
     JL_TYPECHK(atomic_pointerswap, symbol, order);
     (void)jl_get_atomic_order_checked((jl_sym_t*)order, 1, 1);
-    jl_value_t *ety = jl_tparam0(jl_typeof(p));
+    jl_value_t *ety = normalize_typeofbottom_layout_alias(jl_tparam0(jl_typeof(p)));
     jl_value_t *y;
     char *pp = (char*)jl_unbox_long(p);
     if (ety == (jl_value_t*)jl_any_type) {
@@ -568,7 +568,7 @@ jl_value_t *jl_atomic_pointermodify_invoke(jl_value_t *p, jl_value_t *f, jl_valu
     JL_TYPECHK(atomic_pointermodify, pointer, p);
     JL_TYPECHK(atomic_pointermodify, symbol, order)
     (void)jl_get_atomic_order_checked((jl_sym_t*)order, 1, 1);
-    jl_value_t *ety = jl_tparam0(jl_typeof(p));
+    jl_value_t *ety = normalize_typeofbottom_layout_alias(jl_tparam0(jl_typeof(p)));
     char *pp = (char*)jl_unbox_long(p);
     jl_value_t *expected;
     if (ety == (jl_value_t*)jl_any_type) {
@@ -629,7 +629,7 @@ jl_value_t *jl_atomic_pointerreplace(jl_value_t *p, jl_value_t *expected, jl_val
     if (failure_order > success_order)
         jl_atomic_error("atomic_pointerreplace: invalid atomic ordering");
     // TODO: filter other invalid orderings
-    jl_value_t *ety = jl_tparam0(jl_typeof(p));
+    jl_value_t *ety = normalize_typeofbottom_layout_alias(jl_tparam0(jl_typeof(p)));
     if (!is_valid_intrinsic_elptr(ety))
         jl_error("atomic_pointerreplace: invalid pointer");
     char *pp = (char*)jl_unbox_long(p);
@@ -702,7 +702,7 @@ jl_value_t *jl_lookup_foreignsymbol(jl_value_t *v)
             jl_error("cglobal function name tuple can have at most 2 elements");
         }
     }
-    void *ptr = jl_lazy_load_and_lookup(f_lib, v);
+    void *ptr = jl_lazy_load_and_lookup(f_lib, v, NULL);
     JL_GC_POP();
     jl_value_t *jv = jl_gc_alloc(jl_current_task->ptls, sizeof(void*), jl_voidpointer_type);
     *(void**)jl_data_ptr(jv) = ptr;
@@ -1018,10 +1018,7 @@ jl_value_t *jl_iintrinsic_1(jl_value_t *a, const char *name,
     jl_value_t *ty = jl_typeof(a);
     if (!jl_is_primitivetype(ty))
         jl_errorf("%s: value is not a primitive type", name);
-    jl_value_t *newv = lambda1(ty, jl_data_ptr(a), jl_datatype_size(ty), list);
-    if (ty == (jl_value_t*)jl_bool_type)
-        return *(uint8_t*)jl_data_ptr(newv) & 1 ? jl_true : jl_false;
-    return newv;
+    return lambda1(ty, jl_data_ptr(a), jl_datatype_size(ty), list);
 }
 
 static inline jl_value_t *jl_intrinsiclambda_ty1(jl_value_t *ty, void *pa, unsigned osize, const void *voidlist) JL_CANSAFEPOINT
@@ -1487,7 +1484,7 @@ static inline double fma_narrow(double a, double b, double c) JL_NOTSAFEPOINT
 
 // Base.fma_emulated(::Float32, ::Float32, ::Float32)
 // Used on all systems, since some libm fmaf (e.g. FreeBSD's) double round subnormal results.
-static float julia_fmaf(float a, float b, float c) JL_NOTSAFEPOINT
+JL_DLLEXPORT float julia_fmaf(float a, float b, float c) JL_NOTSAFEPOINT
 {
     return (float)fma_narrow(a, b, c);
 }
@@ -1549,7 +1546,7 @@ double fma_correction(double abhi, double ablo, double c, double r) {
 }
 
 // Base.fma_emulated(::Float64, ::Float64, ::Float64)
-double julia_fma(double a, double b, double c) {
+JL_DLLEXPORT double julia_fma(double a, double b, double c) {
     double abhi, ablo, r, s;
     two_mul(&abhi, &ablo, a, b);
     if (!isfinite(abhi+c) || fabs(abhi) < 2.0041683600089732e-292 ||
@@ -1591,6 +1588,26 @@ double julia_fma(double a, double b, double c) {
     s = fma_correction(abhi, ablo, c, r);
     return r+s;
 }
+
+// msvcrt.dll does not export these on every architecture, and the copies linked from
+// libmingwex are not visible to the JIT, so export them for the aliases in jitlayers.cpp.
+#if defined(__GNUC__) && !defined(__clang__)
+// GCC's inline rint/rintf expansion assumes round-to-nearest without -frounding-math.
+#pragma GCC push_options
+#pragma GCC optimize ("rounding-math")
+#endif
+JL_DLLEXPORT double julia_rint(double x) JL_NOTSAFEPOINT { return rint(x); }
+JL_DLLEXPORT float julia_rintf(float x) JL_NOTSAFEPOINT { return rintf(x); }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
+JL_DLLEXPORT double julia_trunc(double x) JL_NOTSAFEPOINT { return trunc(x); }
+JL_DLLEXPORT float julia_truncf(float x) JL_NOTSAFEPOINT { return truncf(x); }
+JL_DLLEXPORT float julia_floorf(float x) JL_NOTSAFEPOINT { return floorf(x); }
+JL_DLLEXPORT float julia_ceilf(float x) JL_NOTSAFEPOINT { return ceilf(x); }
+JL_DLLEXPORT float julia_fmodf(float x, float y) JL_NOTSAFEPOINT { return fmodf(x, y); }
+JL_DLLEXPORT float julia_powf(float x, float y) JL_NOTSAFEPOINT { return powf(x, y); }
+
 #define fma(a, b, c) \
     sizeof(a) == sizeof(float) ? julia_fmaf(a, b, c) : julia_fma(a, b, c)
 #else // On other systems use fma directly

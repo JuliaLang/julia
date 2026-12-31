@@ -1,6 +1,8 @@
 # Sparse and dense linear algebra that must stay statically dispatchable under `--trim`
 
 using SparseArrays
+# SparseArrays loads its solvers from `__init__`, which does not run while the app is built
+import SuiteSparse
 using LinearAlgebra
 
 # A = [1 0 4; 0 2 0; 0 0 3]

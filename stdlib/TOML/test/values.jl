@@ -77,6 +77,8 @@ end
     @test testval("0o1526535761042630654411", 0o1526535761042630654411 |> UInt64) # UInt64
     @test testval("0o3467204325743773607311464533371572447656531", 0o3467204325743773607311464533371572447656531 |> UInt128) # UInt128
     @test testval("0o34672043257437736073114645333715724476565312", 0o34672043257437736073114645333715724476565312 |> BigInt) # BigInt
+    @test testval("0o2000000000000000000000", UInt128(2)^64) # 22 digits, too large for UInt64
+    @test testval("0o4000000000000000000000000000000000000000000", big(2)^128) # 43 digits, too large for UInt128
 
     @test testval("0b10001010",0b10001010 |> UInt64) # UInt8
     @test testval("0b11111010001100",0b11111010001100 |> UInt64) # UInt16
@@ -131,12 +133,31 @@ end
     @test testval("2016-09-09 09:09Z"       , DateTime(2016 , 9 , 9 , 9 , 9 , 0))
     @test testval("1979-05-27T07:32"        , DateTime(1979 , 5 , 27 , 7 , 32 , 0))
 
+    # the "Z" UTC offset is case insensitive, like the "T" separator
+    @test testval("2016-09-09T09:09:09z"    , DateTime(2016 , 9 , 9 , 9 , 9 , 9))
+    @test testval("2016-09-09t09:09:09z"    , DateTime(2016 , 9 , 9 , 9 , 9 , 9))
+    @test testval("2016-09-09 09:09:09z"    , DateTime(2016 , 9 , 9 , 9 , 9 , 9))
+    @test testval("2016-09-09T09:09:09.012z", DateTime(2016 , 9 , 9 , 9 , 9 , 9  , 12))
+    @test testval("2016-09-09T09:09z"       , DateTime(2016 , 9 , 9 , 9 , 9 , 0))
+    @test testval("2016-09-09 09:09z"       , DateTime(2016 , 9 , 9 , 9 , 9 , 0))
+    @test TOML.parse("a = [1987-07-05t17:45:00z, 1987-07-05T17:45:00Z]")["a"] ==
+        [DateTime(1987, 7, 5, 17, 45), DateTime(1987, 7, 5, 17, 45)]
+    @test TOML.parse("a = {b = 1987-07-05t17:45:00z}")["a"]["b"] == DateTime(1987, 7, 5, 17, 45)
+    @test Base.TOML.parse(Base.TOML.Parser{nothing}("a = 1987-07-05t17:45:00.5z"))["a"] ==
+        Base.TOML.parse(Base.TOML.Parser{nothing}("a = 1987-07-05T17:45:00.5Z"))["a"]
+
     @test failval("2016-09-09T09:09:09.0+10:00"   , Internals.ErrOffsetDateNotSupported)
     @test failval("2016-09-09T09:09:09.012-02:00" , Internals.ErrOffsetDateNotSupported)
     @test failval("2016-09-09T09:09:09.0+10:00"   , Internals.ErrOffsetDateNotSupported)
     @test failval("2016-09-09T09:09:09.012-02:00" , Internals.ErrOffsetDateNotSupported)
 
     @test failval("2016-09-09T09:09:09.Z" , Internals.ErrParsingDateTime)
+    @test failval("2016-09-09T09:09:09.z" , Internals.ErrParsingDateTime)
+    @test failval("2016-09-09T09:09:09zz" , Internals.ErrParsingDateTime)
+    @test failval("2016-09-09T09:09:09Zz" , Internals.ErrParsingDateTime)
+    @test failval("2016-09-09z09:09:09"   , Internals.ErrParsingDateTime)
+    @test failval("2016-09-09T09:09:09z+01:00", Internals.ErrParsingDateTime)
+    @test failval("2016-02-31T09:09:09z"  , Internals.ErrParsingDateTime)
     @test failval("2016-9-09T09:09:09Z"   , Internals.ErrParsingDateTime)
     @test failval("2016-13-09T09:09:09Z"  , Internals.ErrParsingDateTime)
     @test failval("2016-02-31T09:09:09Z"  , Internals.ErrParsingDateTime)
@@ -183,9 +204,14 @@ end
     @test testval("\"\\x00\"", "\0")
     @test testval("\"\\x41\"", "A")
     @test testval("\"\\x7f\"", "\x7f")
-    @test testval("\"\\xff\"", "\xff")
-    @test testval("\"\\xFF\"", "\xff")
+    @test testval("\"\\xff\"", "\u00ff")
+    @test testval("\"\\xFF\"", "\u00ff")
     @test testval("\"\\x0A\"", "\n")
+    # \xHH is the code point U+00HH, not a raw byte (#64171)
+    @test testval("\"Jos\\xE9\"", "José")
+    @test testval("\"\\x80\\xe9\\u00e9\"", "\u0080éé")
+    @test testval("\"\\\\xE9\"", "\\xE9")
+    @test testval("\"\\\\\\xE9\"", "\\é")
 
     # \xHH in multiline strings
     @test testval("\"\"\"\\x41\"\"\"", "A")
@@ -197,31 +223,39 @@ end
     @test failval("\"x\\\ny\"", Internals.ErrInvalidEscapeCharacter)
     @test failval("\"x\\\r\ny\"", Internals.ErrInvalidEscapeCharacter)
     @test testval("\"\"\"x\\\ny\"\"\"", "xy")
+    # whitespace may follow the backslash
+    @test testval("\"\"\"x \\ \t\n  y\"\"\"", "x y")
+    @test testval("\"\"\"x \\ \r\n\n  y\"\"\"", "x y")
+    @test failval("\"\"\"x \\ y\"\"\"", Internals.ErrInvalidEscapeCharacter)
+    @test failval("\"x \\ \ny\"", Internals.ErrInvalidEscapeCharacter)
+    # a line does not end with only a carriage return
+    @test failval("\"\"\"x\\\ry\"\"\"", Internals.ErrInvalidEscapeCharacter)
+    @test failval("\"\"\"x \\ \ry\"\"\"", Internals.ErrInvalidEscapeCharacter)
+    @test failval("\"\"\"x \\ \n\ry\"\"\"", Internals.ErrInvalidEscapeCharacter)
 
-    #=
-    Found these examples of string tests somewhere
-    quot0=""" """    # valid
-    quot1=""" """"   # valid
-    quot2=""" """""  # valid
-    quot3=""" """""" # invalid
-    apos0=''' '''    # valid
-    apos1=''' ''''   # valid
-    apos2=''' '''''  # valid
-    apos3=''' '''''' # invalid
+    # Up to two quotes right before the closing delimiter of a multiline
+    # string are part of its content (#64174)
+    @test testval("\"\"\" \"\"\"", " ")
+    @test testval("\"\"\" \"\"\"\"", " \"")
+    @test testval("\"\"\" \"\"\"\"\"", " \"\"")
+    @test failval("\"\"\" \"\"\"\"\"\"", Internals.ErrExpectedNewLineKeyValue)
+    @test testval("''' '''", " ")
+    @test testval("''' ''''", " '")
+    @test testval("''' '''''", " ''")
+    @test failval("''' ''''''", Internals.ErrExpectedNewLineKeyValue)
 
-    quot4=""""""     # valid (6 in a row, empty string)
-    quot5="""" """   # valid
-    quot6=""""" """  # valid
-    quot7="""""" """ # invalid
-    apos4=''''''     # valid (6 in a row, empty string)
-    apos5='''' '''   # valid
-    apos6=''''' '''  # valid
-    apos7='''''' ''' # invalid
+    @test testval("\"\"\"\"\"\"", "")
+    @test testval("\"\"\"\" \"\"\"", "\" ")
+    @test testval("\"\"\"\"\" \"\"\"", "\"\" ")
+    @test failval("\"\"\"\"\"\" \"\"\"", Internals.ErrExpectedNewLineKeyValue)
+    @test testval("''''''", "")
+    @test testval("'''' '''", "' ")
+    @test testval("''''' '''", "'' ")
+    @test failval("'''''' '''", Internals.ErrExpectedNewLineKeyValue)
 
-    quot8="""""\""""""     # valid (5 at start, 6 at end)
-    quot9="""""\"""\"""""" # valid (3 in the middle 5 at start, 6 at end)
-
-    =#
+    # 5 quotes at the start and 6 at the end, one of them escaped
+    @test testval("\"\"\"\"\"\\\"\"\"\"\"\"", "\"\"\"\"\"")
+    @test testval("\"\"\"\"\"\\\"\"\"\\\"\"\"\"\"\"", "\"\"\"\"\"\"\"\"")
 end
 
 @testset "Array" begin

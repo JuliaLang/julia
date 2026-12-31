@@ -642,6 +642,7 @@ module SimilarUR
     function catch_exception(f, args...)
         try
             f(args...)
+            return nothing
         catch err
             return err
         end

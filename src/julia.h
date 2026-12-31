@@ -106,7 +106,6 @@ typedef struct uv_idle_s uv_idle_t;
 typedef struct uv_async_s uv_async_t;
 typedef struct uv_process_s uv_process_t;
 typedef struct uv_fs_event_s uv_fs_event_t;
-typedef struct uv_fs_poll_s uv_fs_poll_t;
 typedef struct uv_signal_s uv_signal_t;
 
 /* Request types. */
@@ -685,7 +684,6 @@ typedef struct JL_GC_TRACKED_TYPE {
     // the runtime's own constructor may allocate them
     uint8_t hiddenfields:1;
     uint8_t _unused:4;
-    _Atomic(uint8_t) cache_entry_count; // (approximate counter of TypeMapEntry for heuristics)
     uint8_t max_methods; // override for inference's max_methods setting (0 = no additional limit or relaxation)
     uint8_t constprop_heustic; // override for inference's constprop heuristic
     uint8_t concrete_only; // Bool: inference refuses to commit (records no backedge) at non-concrete call sites
@@ -803,7 +801,7 @@ typedef struct JL_GC_TRACKED_TYPE _jl_vararg_t {
 
 typedef struct JL_GC_TRACKED_TYPE _jl_weakref_t {
     JL_DATA_TYPE
-    jl_value_t *value;
+    _Atomic(jl_value_t*) value;
 } jl_weakref_t;
 
 // N.B: Needs to be synced with runtime_internals.jl
@@ -895,11 +893,18 @@ enum jl_partition_kind {
     // Backated constant. A constant that was backdated for compatibility. In all other
     // ways equivalent to PARTITION_KIND_CONST, but prints a warning on access
     PARTITION_KIND_BACKDATED_CONST = 0xb,
+    // Cyclic: Like _EXPLICIT and _IMPORTED, but following the imports from ->restriction leads back
+    // to this binding, so there is nothing that it could refer to and it is undefined. In each cycle
+    // of imports, exactly one partition has one of these kinds, and lookups end there. When one of
+    // the others changes, it is replaced by a regular import (see jl_resolve_import_cycle).
+    //  ->restriction holds the binding that it was imported from
+    PARTITION_KIND_CYCLIC_EXPLICIT = 0xc,
+    PARTITION_KIND_CYCLIC_IMPORTED = 0xd,
 
     // This is not a real binding kind, but can be used to ask for a re-resolution
     // of the implicit binding kind
-    PARTITION_FAKE_KIND_IMPLICIT_RECOMPUTE = 0xc,
-    PARTITION_FAKE_KIND_CYCLE = 0xd
+    PARTITION_FAKE_KIND_IMPLICIT_RECOMPUTE = 0xe,
+    PARTITION_FAKE_KIND_CYCLE = 0xf
 };
 
 static const uint8_t PARTITION_MASK_KIND = 0x0f;
@@ -1032,6 +1037,10 @@ struct _jl_module_using {
 
 // Flags for _jl_module_using.flags
 static const uint8_t JL_MODULE_USING_REEXPORT = 0x1;
+// Flags for jl_module_import
+// Let the latest import determine the source even if that is itself imported from the destination, which
+// makes them a cycle. Otherwise, an existing import that has another source keeps it.
+static const uint8_t JL_MODULE_IMPORT_ALLOW_CYCLE = 0x1;
 
 struct JL_GC_TRACKED_TYPE _jl_globalref_t {
     JL_DATA_TYPE
@@ -1045,7 +1054,6 @@ struct JL_GC_TRACKED_TYPE _jl_typemap_entry_t {
     JL_DATA_TYPE
     _Atomic(struct _jl_typemap_entry_t*) next; // invasive linked list
     jl_tupletype_t *sig; // the type signature for this entry
-    jl_tupletype_t *simplesig; // a simple signature for fast rejection
     jl_svec_t *guardsigs;
     _Atomic(size_t) min_world;
     _Atomic(size_t) max_world;
@@ -1056,7 +1064,7 @@ struct JL_GC_TRACKED_TYPE _jl_typemap_entry_t {
     } func;
     // memoized properties of sig:
     int8_t isleafsig; // isleaftype(sig) & !any(isType, sig) : unsorted and very fast
-    int8_t issimplesig; // all(isleaftype | isAny | isType | isVararg, sig) : sorted and fast
+    int8_t issimplesig; // !isa(sig, UnionAll) : sorted and fast, abstract slots are tested last
     int8_t va; // isVararg(sig)
 };
 
@@ -1080,11 +1088,7 @@ typedef struct JL_GC_TRACKED_TYPE _jl_typemap_level_t {
 
 typedef struct JL_GC_TRACKED_TYPE _jl_methcache_t {
     JL_DATA_TYPE
-    // hash map from dispatchtuple type to a linked-list of TypeMapEntry
-    // entry.sig == type for all entries in the linked-list
-    _Atomic(jl_genericmemory_t*) leafcache;
-
-    // cache for querying everything else (anything that didn't seem profitable to put into leafcache)
+    // dispatch cache: TypeMapEntry of each cached specialization, keyed by signature
     _Atomic(jl_typemap_t*) cache;
 
     jl_mutex_t writelock;
@@ -1694,7 +1698,13 @@ STATIC_INLINE int jl_is_layout_opaque(const jl_datatype_layout_t *l) JL_NOTSAFEP
     return l->nfields == 0 && l->npointers > 0;
 }
 
-JL_DLLEXPORT jl_value_t *jl_unwrap_unionall(jl_value_t *v JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT;
+// inline, as it is on the hot paths of subtyping and method lookup (emitted in jltypes.c)
+JL_DLLEXPORT_INLINE jl_value_t *jl_unwrap_unionall(jl_value_t *v JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT
+{
+    while (jl_typetagis(v, jl_unionall_tag << 4))
+        v = ((jl_unionall_t*)v)->body;
+    return v;
+}
 
 #define jl_inlinedatatype_layout(t) (((jl_datatype_t*)t)->layout)
 STATIC_INLINE const jl_datatype_layout_t *jl_datatype_layout(jl_datatype_t *t) JL_NOTSAFEPOINT
@@ -2123,8 +2133,24 @@ STATIC_INLINE int jl_egal_(const jl_value_t *a JL_MAYBE_UNROOTED, const jl_value
 #define jl_egal(a, b) jl_egal_((a), (b))
 
 // type predicates and basic operations
-JL_DLLEXPORT int jl_has_free_typevars(jl_value_t *v) JL_NOTSAFEPOINT;
-JL_DLLEXPORT int jl_has_typevar(jl_value_t *t, jl_tvar_t *v) JL_NOTSAFEPOINT;
+// The common cases of `jl_has_free_typevars` and `jl_has_typevar` are inline, as subtyping
+// calls them mostly on a datatype or a typevar (emitted in jltypes.c)
+JL_DLLEXPORT int jl_has_free_typevars_slow(jl_value_t *v) JL_NOTSAFEPOINT;
+JL_DLLEXPORT_INLINE int jl_has_free_typevars(jl_value_t *v) JL_NOTSAFEPOINT
+{
+    if (jl_is_datatype(v))
+        return ((jl_datatype_t*)v)->hasfreetypevars;
+    return jl_is_typevar(v) || jl_has_free_typevars_slow(v);
+}
+JL_DLLEXPORT int jl_has_typevar_slow(jl_value_t *t, jl_tvar_t *v) JL_NOTSAFEPOINT;
+JL_DLLEXPORT_INLINE int jl_has_typevar(jl_value_t *t, jl_tvar_t *v) JL_NOTSAFEPOINT
+{
+    if (jl_is_typevar(t))
+        return t == (jl_value_t*)v; // its bounds are not entered
+    if (jl_is_datatype(t) && !((jl_datatype_t*)t)->hasfreetypevars)
+        return 0;
+    return jl_has_typevar_slow(t, v);
+}
 JL_DLLEXPORT int jl_has_typevar_from_unionall(jl_value_t *t, jl_unionall_t *ua);
 JL_DLLEXPORT int jl_subtype_env_size(jl_value_t *t) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_subtype_env(jl_value_t *x, jl_value_t *y, jl_value_t **env, int envsz) JL_CANSAFEPOINT;
@@ -2366,7 +2392,7 @@ JL_DLLEXPORT jl_value_t *jl_checked_modify(jl_binding_t *b, jl_binding_partition
 JL_DLLEXPORT jl_value_t *jl_checked_assignonce(jl_binding_t *b, jl_binding_partition_t *bpart, jl_module_t *mod, jl_sym_t *var, jl_value_t *rhs) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_binding_partition_t *jl_declare_constant_val(jl_binding_t *b, jl_module_t *mod, jl_sym_t *var, jl_value_t *val JL_ROOTED_BY_ARG(1) JL_MAYBE_UNROOTED) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_binding_partition_t *jl_declare_constant_val2(jl_binding_t *b, jl_module_t *mod, jl_sym_t *var, jl_value_t *val JL_ROOTED_BY_ARG(1) JL_MAYBE_UNROOTED, enum jl_partition_kind) JL_CANSAFEPOINT;
-JL_DLLEXPORT void jl_module_import(jl_task_t *ct, jl_module_t *to, jl_module_t *from, jl_sym_t *asname, jl_sym_t *s, int explici) JL_CANSAFEPOINT;
+JL_DLLEXPORT void jl_module_import(jl_module_t *to, jl_module_t *from, jl_sym_t *asname, jl_sym_t *s, int explici, size_t flags) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_import_module(jl_task_t *ct, jl_module_t *m, jl_module_t *import, jl_sym_t *asname) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_module_using(jl_module_t *to, jl_module_t *from, size_t flags) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_module_public(jl_module_t *from, jl_value_t **symbols, size_t nsymbols, int exported) JL_CANSAFEPOINT;
@@ -2476,16 +2502,21 @@ typedef enum {
     JL_IMAGE_KIND_SO,
 } jl_image_kind_t;
 
-// A loaded, but unparsed .ji or .so image file
+struct _jl_ji_header_t;
+
 typedef struct {
     jl_image_kind_t kind;
-    const void *pointers; // jl_image_pointers_t *
-    const char *data;
-    size_t size;
-    uint64_t base;
-    uint32_t heap_checksum;
     bool_t is_split;
+    const char *ji_path;  // the heap image of a split package image, NULL to look beside the library
+    const char *data;     // the buffer to free() once the image is loaded, or NULL
+    const struct _jl_ji_header_t *header; // followed by the incremental header
+    const char *heap;     // non-owning pointer to uncompressed heap section (NULL if failed)
+    const char *loader;   // non-owning pointer to loader metadata section
+    const void *pointers; // jl_image_pointers_t *
     const void *coverage; // jl_image_coverage_t *, if built with coverage counters
+    uint64_t base;        // load address of the native library, 0 if non-native
+    size_t heap_size;
+    uint32_t heap_checksum;
 } jl_image_buf_t;
 
 struct _jl_image_t;
@@ -2510,7 +2541,6 @@ JL_DLLEXPORT const char *jl_get_libjulia_internal_path(void) JL_NOTSAFEPOINT;
 
 JL_DLLEXPORT jl_image_buf_t jl_preload_sysimg(const char *fname) JL_NOTSAFEPOINT;
 JL_DLLEXPORT jl_image_buf_t jl_set_sysimg_so(void *handle) JL_NOTSAFEPOINT;
-JL_DLLEXPORT uint32_t jl_create_system_image(void **, jl_array_t *worklist, bool_t emit_split, bool_t compress, ios_t **s, jl_array_t **udeps JL_REQUIRE_ROOTED_SLOT, int64_t *srctextpos, jl_array_t *module_init_order) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_restore_system_image(jl_image_t *image, jl_image_buf_t buf) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_restore_incremental(const char *fname, jl_array_t *depmods, int complete, const char *pkgimage) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_object_top_module(jl_value_t* v) JL_NOTSAFEPOINT;
@@ -2590,11 +2620,12 @@ JL_DLLEXPORT const char *jl_cdi_file(jl_debuginfo_t *di) JL_NOTSAFEPOINT;
 JL_DLLEXPORT uint8_t jl_encode_inlining_cost(uint16_t inlining_cost) JL_NOTSAFEPOINT;
 JL_DLLEXPORT uint16_t jl_decode_inlining_cost(uint8_t inlining_cost) JL_NOTSAFEPOINT;
 
-JL_DLLEXPORT int jl_is_operator(const char *sym) JL_CANSAFEPOINT;
-JL_DLLEXPORT int jl_is_unary_operator(const char *sym) JL_CANSAFEPOINT;
-JL_DLLEXPORT int jl_is_unary_and_binary_operator(const char *sym) JL_CANSAFEPOINT;
-JL_DLLEXPORT int jl_is_syntactic_operator(const char *sym) JL_CANSAFEPOINT;
-JL_DLLEXPORT int jl_operator_precedence(const char *sym) JL_CANSAFEPOINT;
+// flisp's classification of operators
+JL_DLLEXPORT int jl_frontend_is_operator(const char *sym) JL_CANSAFEPOINT;
+JL_DLLEXPORT int jl_frontend_is_unary_operator(const char *sym) JL_CANSAFEPOINT;
+JL_DLLEXPORT int jl_frontend_is_unary_and_binary_operator(const char *sym) JL_CANSAFEPOINT;
+JL_DLLEXPORT int jl_frontend_is_syntactic_operator(const char *sym) JL_CANSAFEPOINT;
+JL_DLLEXPORT int jl_frontend_operator_precedence(const char *sym) JL_CANSAFEPOINT;
 
 STATIC_INLINE int jl_vinfo_sa(uint8_t vi)
 {
@@ -2819,6 +2850,7 @@ JL_DLLEXPORT int jl_process_events(void) JL_CANSAFEPOINT;
 JL_DLLEXPORT struct uv_loop_s *jl_global_event_loop(void) JL_NOTSAFEPOINT;
 
 JL_DLLEXPORT void jl_close_uv(struct uv_handle_s *handle) JL_CANSAFEPOINT;
+JL_DLLEXPORT void jl_forceclose_uv(struct uv_handle_s *handle) JL_CANSAFEPOINT;
 
 JL_DLLEXPORT jl_array_t *jl_take_buffer(ios_t *s) JL_CANSAFEPOINT;
 
@@ -2841,7 +2873,7 @@ typedef struct {
 #define _JL_FORMAT_ATTR(str, arg)
 #endif
 
-JL_DLLEXPORT void jl_uv_puts(struct uv_stream_s *stream, const char *str, size_t n) JL_CANSAFEPOINT;
+JL_DLLEXPORT void jl_uv_puts(struct uv_stream_s *stream, const char *str, size_t n) JL_CANCALLBACK;
 JL_DLLEXPORT int jl_printf(struct uv_stream_s *s, const char *format, ...) JL_CANSAFEPOINT
     _JL_FORMAT_ATTR(2, 3);
 JL_DLLEXPORT int jl_vprintf(struct uv_stream_s *s, const char *format, va_list args) JL_CANSAFEPOINT
@@ -2964,11 +2996,6 @@ JL_DLLEXPORT int jl_generating_output(void) JL_NOTSAFEPOINT;
 #define JL_OPTIONS_USE_PKGIMAGES_YES 1
 #define JL_OPTIONS_USE_PKGIMAGES_NO 0
 
-#define JL_TRIM_NO 0
-#define JL_TRIM_SAFE 1
-#define JL_TRIM_UNSAFE 2
-#define JL_TRIM_UNSAFE_WARN 3
-
 #define JL_OPTIONS_TASK_METRICS_OFF 0
 #define JL_OPTIONS_TASK_METRICS_ON 1
 
@@ -3026,6 +3053,7 @@ typedef struct {
 
     // These options control the sanitizer passes and are used to AOT compile instrumented sysimages
     int sanitize_memory;
+    int sanitize_memory_origins;
     int sanitize_thread;
     int sanitize_address;
 

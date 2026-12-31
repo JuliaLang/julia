@@ -77,6 +77,13 @@ typedef enum {
     GC_finlist_chunk,   // for chunk of finalizer list
 } gc_chunk_id_t;
 
+// Shared by the chunks of an old array, which are scanned in parallel: the last
+// chunk to finish puts the array in the remset if any of them saw a young reference
+typedef struct {
+    _Atomic(int32_t) nchunks; // chunks that are not fully scanned yet
+    _Atomic(int32_t) young;   // whether a reference to a young object was seen
+} jl_gc_chunk_shared_t;
+
 typedef struct _jl_gc_chunk_t {
     gc_chunk_id_t cid;          // chunk type identifier
     struct _jl_value_t *parent; // array parent
@@ -86,11 +93,15 @@ typedef struct _jl_gc_chunk_t {
     void *elem_end;             // used to scan pointers within objects when marking `ary8` or `ary16`
     uint32_t step;              // step-size used when marking objarray
     uintptr_t nptr;             // (`nptr` & 0x1) if array has young element and (`nptr` & 0x2) if array owner is old
+    jl_gc_chunk_shared_t *shared; // set for the chunks of an old array that are scanned in parallel
 } jl_gc_chunk_t;
 
-#define GC_CHUNK_BATCH_SIZE (1 << 16)       // maximum number of references that can be processed
+#define GC_CHUNK_BATCH_SIZE (1 << 12)       // maximum number of references that can be processed
                                             // without creating a chunk
 
+#ifndef GC_PTR_STEAL_BATCH_SIZE
+#define GC_PTR_STEAL_BATCH_SIZE 32          // maximum number of pointers a thread steals at once
+#endif
 #define GC_PTR_QUEUE_INIT_SIZE (1 << 18)    // initial size of queue of `jl_value_t *`
 #define GC_CHUNK_QUEUE_INIT_SIZE (1 << 14)  // initial size of chunk-queue
 
@@ -98,8 +109,9 @@ typedef struct _jl_gc_chunk_t {
 
 // Metadata structure that is paired with each pool-allocated page
 typedef struct _jl_gc_pagemeta_t {
-    // Pointer to the next metadata structure in the linked list
-    struct _jl_gc_pagemeta_t *next;
+    // Pointer to the next metadata structure in the linked list. Atomic: a thread
+    // racing to pop a page reads the links of pages that another thread already took.
+    _Atomic(struct _jl_gc_pagemeta_t *) next;
     // Index of the size class, in the pool allocator, that this metadata structure belongs to
     uint8_t pool_n;
     // Whether any cell in the page is marked
@@ -178,7 +190,7 @@ extern jl_gc_page_stack_t global_page_pool_freed;
 STATIC_INLINE void push_lf_back_nosync(jl_gc_page_stack_t *pool, jl_gc_pagemeta_t *elt) JL_NOTSAFEPOINT
 {
     jl_gc_pagemeta_t *old_back = jl_atomic_load_relaxed(&pool->bottom);
-    elt->next = old_back;
+    jl_atomic_store_relaxed(&elt->next, old_back);
     jl_atomic_store_relaxed(&pool->bottom, elt);
 }
 
@@ -186,7 +198,7 @@ STATIC_INLINE void push_lf_back(jl_gc_page_stack_t *pool, jl_gc_pagemeta_t *elt)
 {
     while (1) {
         jl_gc_pagemeta_t *old_back = jl_atomic_load_relaxed(&pool->bottom);
-        elt->next = old_back;
+        jl_atomic_store_relaxed(&elt->next, old_back);
         if (jl_atomic_cmpswap(&pool->bottom, &old_back, elt)) {
             break;
         }
@@ -194,14 +206,38 @@ STATIC_INLINE void push_lf_back(jl_gc_page_stack_t *pool, jl_gc_pagemeta_t *elt)
     }
 }
 
-STATIC_INLINE jl_gc_pagemeta_t *try_pop_lf_back(jl_gc_page_stack_t *pool) JL_NOTSAFEPOINT
+// Push the chain of pages `head` ... `tail` (linked through `next`) with a single CAS
+STATIC_INLINE void push_lf_back_chain(jl_gc_page_stack_t *pool, jl_gc_pagemeta_t *head, jl_gc_pagemeta_t *tail) JL_NOTSAFEPOINT
+{
+    while (1) {
+        jl_gc_pagemeta_t *old_back = jl_atomic_load_relaxed(&pool->bottom);
+        jl_atomic_store_relaxed(&tail->next, old_back);
+        if (jl_atomic_cmpswap(&pool->bottom, &old_back, head)) {
+            break;
+        }
+        jl_cpu_pause();
+    }
+}
+
+// Pop up to `max` pages with a single CAS. They stay linked through `next`, and
+// `*plast` is the last of them (its `next` is not reset). Only for a stack that
+// nothing is pushed to meanwhile: `bottom` then never returns to a page that was
+// popped, so a successful CAS means that no page of the chain was taken.
+STATIC_INLINE jl_gc_pagemeta_t *try_pop_lf_back_batch(jl_gc_page_stack_t *pool, int max, jl_gc_pagemeta_t **plast) JL_NOTSAFEPOINT
 {
     for (int i = 0; i < (1 << 10); i++) {
         jl_gc_pagemeta_t *old_back = jl_atomic_load_relaxed(&pool->bottom);
         if (old_back == NULL) {
             return NULL;
         }
-        if (jl_atomic_cmpswap(&pool->bottom, &old_back, old_back->next)) {
+        jl_gc_pagemeta_t *last = old_back;
+        jl_gc_pagemeta_t *next = jl_atomic_load_relaxed(&last->next);
+        for (int n = 1; n < max && next != NULL; n++) {
+            last = next;
+            next = jl_atomic_load_relaxed(&last->next);
+        }
+        if (jl_atomic_cmpswap(&pool->bottom, &old_back, next)) {
+            *plast = last;
             return old_back;
         }
         jl_cpu_pause();
@@ -215,7 +251,7 @@ STATIC_INLINE jl_gc_pagemeta_t *pop_lf_back_nosync(jl_gc_page_stack_t *pool) JL_
     if (old_back == NULL) {
         return NULL;
     }
-    jl_atomic_store_relaxed(&pool->bottom, old_back->next);
+    jl_atomic_store_relaxed(&pool->bottom, jl_atomic_load_relaxed(&old_back->next));
     return old_back;
 }
 
@@ -223,11 +259,12 @@ STATIC_INLINE jl_gc_pagemeta_t *pop_lf_back_nosync(jl_gc_page_stack_t *pool) JL_
 STATIC_INLINE jl_gc_pagemeta_t *pop_lf_back(jl_gc_page_stack_t *pool) JL_NOTSAFEPOINT
 {
     while (1) {
-        jl_gc_pagemeta_t *old_back = jl_atomic_load_relaxed(&pool->bottom);
+        // acquire: orders the read of `next` after the push that published `old_back`
+        jl_gc_pagemeta_t *old_back = jl_atomic_load_acquire(&pool->bottom);
         if (old_back == NULL) {
             return NULL;
         }
-        if (jl_atomic_cmpswap(&pool->bottom, &old_back, old_back->next)) {
+        if (jl_atomic_cmpswap(&pool->bottom, &old_back, jl_atomic_load_relaxed(&old_back->next))) {
             return old_back;
         }
         jl_cpu_pause();
@@ -272,7 +309,8 @@ extern gc_heapstatus_t gc_heap_stats;
  * - Level 0: pagetable0_t
  *   - Lowest level of the page table.
  *   - Each entry in `meta` represents the state of a single GC page
- *     (GC_PAGE_UNMAPPED, GC_PAGE_ALLOCATED, etc.).
+ *     (GC_PAGE_UNMAPPED, GC_PAGE_ALLOCATED, etc.), and each entry in `pg`
+ *     points to the metadata of a mapped page.
  *   - Size is determined by REGION0_PG_COUNT, which varies by page size and
  *     architecture.
  *
@@ -330,6 +368,7 @@ extern gc_heapstatus_t gc_heap_stats;
 
 typedef struct {
     uint8_t meta[REGION0_PG_COUNT];
+    jl_gc_pagemeta_t *pg[REGION0_PG_COUNT];
 } pagetable0_t;
 
 typedef struct {
@@ -372,9 +411,10 @@ STATIC_INLINE void gc_alloc_map_set(char *_data, uint8_t v) JL_NOTSAFEPOINT
     r0->meta[i] = v;
 }
 
-STATIC_INLINE void gc_alloc_map_maybe_create(char *_data) JL_NOTSAFEPOINT
+// Record a newly mapped page, creating the tables for it if needed.
+STATIC_INLINE void gc_alloc_map_add_page(jl_gc_pagemeta_t *pg) JL_NOTSAFEPOINT
 {
-    uintptr_t data = ((uintptr_t)_data);
+    uintptr_t data = (uintptr_t)pg->data;
     unsigned i;
     i = REGION_INDEX(data);
     pagetable1_t *r1 = alloc_map.meta1[i];
@@ -388,6 +428,7 @@ STATIC_INLINE void gc_alloc_map_maybe_create(char *_data) JL_NOTSAFEPOINT
         r0 = (pagetable0_t*)calloc_s(sizeof(pagetable0_t));
         r1->meta0[i] = r0;
     }
+    r0->pg[REGION0_INDEX(data)] = pg;
 }
 
 /*
@@ -442,12 +483,20 @@ STATIC_INLINE jl_gc_pagemeta_t *page_metadata_unsafe(void *_data) JL_NOTSAFEPOIN
     return *(jl_gc_pagemeta_t**)(gc_page_data(_data));
 }
 
+// Unlike the copy in the page, the pointer in `alloc_map` is usually cached while marking.
 STATIC_INLINE jl_gc_pagemeta_t *page_metadata(void *_data) JL_NOTSAFEPOINT
 {
-    if (!gc_alloc_map_is_set((char*)_data)) {
+    uintptr_t data = ((uintptr_t)_data);
+    pagetable1_t *r1 = alloc_map.meta1[REGION_INDEX(data)];
+    if (r1 == NULL)
         return NULL;
-    }
-    return page_metadata_unsafe(_data);
+    pagetable0_t *r0 = r1->meta0[REGION1_INDEX(data)];
+    if (r0 == NULL)
+        return NULL;
+    unsigned i = REGION0_INDEX(data);
+    if (r0->meta[i] != GC_PAGE_ALLOCATED)
+        return NULL;
+    return r0->pg[i];
 }
 
 STATIC_INLINE void set_page_metadata(jl_gc_pagemeta_t *pg) JL_NOTSAFEPOINT
@@ -457,7 +506,7 @@ STATIC_INLINE void set_page_metadata(jl_gc_pagemeta_t *pg) JL_NOTSAFEPOINT
 
 STATIC_INLINE void push_page_metadata_back(jl_gc_pagemeta_t **ppg, jl_gc_pagemeta_t *elt) JL_NOTSAFEPOINT
 {
-    elt->next = *ppg;
+    jl_atomic_store_relaxed(&elt->next, *ppg);
     *ppg = elt;
 }
 
@@ -465,7 +514,7 @@ STATIC_INLINE jl_gc_pagemeta_t *pop_page_metadata_back(jl_gc_pagemeta_t **ppg) J
 {
     jl_gc_pagemeta_t *v = *ppg;
     if (*ppg != NULL) {
-        *ppg = (*ppg)->next;
+        *ppg = jl_atomic_load_relaxed(&(*ppg)->next);
     }
     return v;
 }

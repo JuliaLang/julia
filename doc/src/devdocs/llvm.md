@@ -304,6 +304,8 @@ First, only the following address space casts are allowed:
   others. However, do note that the optimizer has broad license to not root
   such a value. It is never safe to have a value in address space 0 in any part
   of the program if it is (or is derived from) a value that requires a GC root.
+  A pointer that has to become a GC root is converted with the
+  `julia.pointer_to_objref` intrinsic described below instead.
 - Tracked->Derived: This is the standard decay route for interior values. The placement
   pass will look for these to identify the base pointer for any use.
 - Tracked->CalleeRooted: Addrspace CalleeRooted serves merely as a hint that a GC root is not
@@ -385,6 +387,24 @@ for the function. As a result, the external rooting must be arranged while the
 value is still tracked by the system. I.e. it is not valid to attempt to use the
 result of this operation to establish a global root - the optimizer may have
 already dropped the value.
+
+### Supporting [`unsafe_pointer_to_objref`](@ref)
+
+[`unsafe_pointer_to_objref`](@ref) does the opposite. It takes a raw pointer and establishes
+GC ownership at the return of the function.
+Note that this is not the same as an address space cast from 0 to Tracked.
+In particular, an address space cast is not associated with a well-defined program point.
+As such, such an address space cast does not establish rooting (i.e. it is only allowed
+on pointers that are *legal* to use in GC slots, but that will be rooted externally for
+all uses of the result from such an address space cast).
+To address this, we introduce yet another intrinsic:
+```llvm
+declare ptr addrspace(10) @julia.pointer_to_objref(ptr)
+```
+The compiler will take care of rooting this object from the point of execution
+of the intrinsic. The caller remains responsible for the object being alive when the call is made.
+Note that in particular `@julia.pointer_to_objref(@julia.pointer_from_objref(%obj))` is not
+legal without additional external rooting.
 
 ### Keeping values alive in the absence of uses
 

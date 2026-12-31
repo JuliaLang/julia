@@ -140,7 +140,8 @@ julia> bytesavailable(io)
 ```
 """
 function bytesavailable end
-typeof(bytesavailable).name.max_methods = UInt8(1)
+# 2, not 1: a `LibuvStream` of unknown type matches its own method and that of `BufferStream`
+typeof(bytesavailable).name.max_methods = UInt8(2)
 
 """
     readavailable(stream)
@@ -767,9 +768,9 @@ function copyline(out::IO, s::IO; keep::Bool=false, cancel::CancelTokenArg=DEFAU
         while !eof(s)
             b = read(s, UInt8)
             b == 0x0a && break
-            if b == 0x0d && !eof(s)
+            while b == 0x0d && !eof(s)
                 b = read(s, UInt8)
-                b == 0x0a && break
+                b == 0x0a && return out
                 write(out, 0x0d)
             end
             write(out, b)
@@ -1013,7 +1014,7 @@ function read(s::IO, T::Union{Type{Int16},Type{UInt16},Type{Int32},Type{UInt32},
     return r[]
 end
 
-read(s::IO, ::Type{Bool}) = (read(s, UInt8) != 0)
+read(s::IO, ::Type{Bool}) = reinterpret(Bool, read(s, UInt8))
 read(s::IO, ::Type{Ptr{T}}) where {T} = convert(Ptr{T}, read(s, UInt))
 
 function read!(s::IO, A::AbstractArray{T}; cancel::CancelTokenArg=DEFAULT_CANCEL) where {T}

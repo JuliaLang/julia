@@ -39,6 +39,11 @@ recognize a variable, it uses a limited set of characters (greatly extended by
 Unicode). `isidentifier()` makes it possible to query the parser directly
 whether a symbol contains valid characters.
 
+!!! compat "Julia 1.15"
+    For a `Symbol`, the spelling must also match Julia's
+    [identifier normalization](@ref man-allowed-variable-names). Strings may
+    use spellings that Julia normalizes when parsing.
+
 # Examples
 ```jldoctest
 julia> Meta.isidentifier(:x), Meta.isidentifier("1x")
@@ -53,11 +58,24 @@ function isidentifier(s::AbstractString)
     is_id_start_char(c) || return false
     return all(is_id_char, rest)
 end
-isidentifier(s::Symbol) = isidentifier(string(s))
+function isidentifier(s::Symbol)
+    str = string(s)
+    isidentifier(str) || return false
+    isascii(str) && return true
+    # Map Julia-specific characters before NFC, without a utf8proc callback during bootstrap.
+    mapped = map(str) do c
+        codepoint = UInt32(c)
+        Char(get(Base.Unicode._julia_charmap, codepoint, codepoint))
+    end
+    return str == Base.Unicode.normalize(mapped, :NFC)
+end
 
 is_op_suffix_char(c::AbstractChar) = isvalid(c) && ccall(:jl_op_suffix_char, Cint, (UInt32,), c) != 0
 
-_isoperator(s) = ccall(:jl_is_operator, Cint, (Cstring,), s) != 0
+# How names classify as operators (for printing). These ask the runtime's
+# frontend, for bootstrapping: once Base has loaded JuliaSyntax, Base.jl
+# replaces them with ones that ask it (`JuliaSyntax.operator_info`).
+_isoperator(s) = ccall(:jl_frontend_is_operator, Cint, (Cstring,), s) != 0
 
 """
     isoperator(s::Symbol)
@@ -83,9 +101,11 @@ julia> Meta.isunaryoperator(:-), Meta.isunaryoperator(:√), Meta.isunaryoperato
 (true, true, false)
 ```
 """
-isunaryoperator(s::Symbol) = ccall(:jl_is_unary_operator, Cint, (Cstring,), s) != 0
-is_unary_and_binary_operator(s::Symbol) = ccall(:jl_is_unary_and_binary_operator, Cint, (Cstring,), s) != 0
-is_syntactic_operator(s::Symbol) = ccall(:jl_is_syntactic_operator, Cint, (Cstring,), s) != 0
+isunaryoperator(s::Symbol) = ccall(:jl_frontend_is_unary_operator, Cint, (Cstring,), s) != 0
+is_unary_and_binary_operator(s::Symbol) = ccall(:jl_frontend_is_unary_and_binary_operator, Cint, (Cstring,), s) != 0
+is_syntactic_operator(s::Symbol) = ccall(:jl_frontend_is_syntactic_operator, Cint, (Cstring,), s) != 0
+# whether `s` is another operator with a `.` prefix, like `:.+` (not needed for bootstrapping)
+function is_dotted_operator end
 
 """
     isbinaryoperator(s::Symbol)
@@ -575,7 +595,9 @@ function _partially_inline!(@nospecialize(x), slot_replacements::Vector{Any},
                 elseif i == 4
                     @assert isa(x.args[4], Int)
                 elseif i == 5
-                    @assert isa((x.args[5]::QuoteNode).value,
+                    cc = (x.args[5]::QuoteNode).value
+                    cc isa Core.SimpleVector && (cc = cc[3])
+                    @assert isa(cc,
                                 Union{Symbol, Tuple{Symbol, UInt16, Bool}, Tuple{Symbol, UInt16, Bool, Bool}})
                 else
                     x.args[i] = _partially_inline!(x.args[i], slot_replacements,

@@ -1220,6 +1220,7 @@ function (f::Fix{N})(args::Vararg{Any,M}; kws...) where {N,M}
 end
 
 # Special cases for improved constant propagation
+(f::Fix{1})(; kws...) = f.f(f.x; kws...)
 (f::Fix{1})(arg; kws...) = f.f(f.x, arg; kws...)
 (f::Fix{2})(arg; kws...) = f.f(arg, f.x; kws...)
 

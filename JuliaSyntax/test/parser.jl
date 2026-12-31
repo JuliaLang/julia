@@ -515,14 +515,6 @@ tests = [
         "@doc x\n\ny"  =>  "(macrocall (macro_name doc) x)"
         "@doc x\nend"  =>  "(macrocall (macro_name doc) x)"
 
-        # Special 1.14 @VERSION parsing rules
-        ((v=v"1.13",), "@VERSION")        =>  "(macrocall (macro_name VERSION))"
-        ((v=v"1.13",), "@A.B.VERSION")    =>  "(macrocall (macro_name (. (. A B) VERSION)))"
-        ((v=v"1.13",), "A.B.@VERSION")     =>  "(macrocall (. (. A B) (macro_name VERSION)))"
-        ((v=v"1.14",), "@VERSION")        =>  "(macrocall (macro_name VERSION) v\"1.14.0\")"
-        ((v=v"1.14",), "@A.B.VERSION")    =>  "(macrocall (macro_name (. (. A B) VERSION)) v\"1.14.0\")"
-        ((v=v"1.14",), "A.B.@VERSION")     =>  "(macrocall (. (. A B) (macro_name VERSION)) v\"1.14.0\")"
-
         # calls with brackets
         "f(a,b)"  => "(call f a b)"
         "f(a,)"   => "(call-, f a)"
@@ -693,6 +685,9 @@ tests = [
         "module A end"      =>  "(module A (block))"
         "baremodule A end"  =>  "(module-bare A (block))"
         "module do \n end"  =>  "(module (error do) (block))"
+        "module \n struct \n end"  =>  "(module (error struct) (block))"
+        "baremodule \n if \n end"  =>  "(module-bare (error if) (block))"
+        "module \n A \n end"  =>  "(module A (block))"
         "module \$A end"    =>  "(module (\$ A) (block))"
         "module A \n a \n b \n end"  =>  "(module A (block a b))"
         """module A \n "x"\na\n end""" => """(module A (block (doc (string "x") a)))"""

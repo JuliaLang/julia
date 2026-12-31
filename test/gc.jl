@@ -169,6 +169,7 @@ end
     run_gctest("gc/linkedlist.jl")
     run_gctest("gc/objarray.jl")
     run_gctest("gc/chunks.jl")
+    run_gctest("gc/old_array_chunks.jl")
     run_gctest("gc/copyto.jl")
 end
 
@@ -310,6 +311,17 @@ end
 end
 end
 
+# The only pointer of an element is more than a batch of the array scan into it on 32-bit.
+struct FarPointerElem
+    pad::NTuple{8000,Int32}
+    p::Any
+end
+@testset "old array of elements with a far pointer" begin
+    a = Vector{FarPointerElem}(undef, 4)
+    GC.gc(true); GC.gc(true); GC.gc(true)
+    @test length(a) == 4
+end
+
 @testset "Base.GC docstrings" begin
     @test isempty(Docs.undocumented_names(GC))
 end
@@ -327,3 +339,34 @@ end
 GC.enable(true); GC.gc(false) # incremental collection
 @test typeof(dims54422) == Vector{Any}
 @test isempty(dims54422)
+
+@testset "buffers from libc malloc" begin
+    # `jl_readuntil` reads a line longer than its inline buffer into a libc-malloc'd buffer that
+    # the GC takes over as a `Memory`
+    line = repeat("JuliaLang is a GitHub organization.", 100)
+    mktemp() do path, io
+        write(io, line, "\n")
+        close(io)
+        @test readline(path) == line
+    end
+    # `unsafe_wrap` with `own=true`, also when empty or of zero-size elements
+    let a = unsafe_wrap(Array, Ptr{Float64}(Libc.malloc(16)), 0; own=true),
+        b = unsafe_wrap(Array, Ptr{Nothing}(Libc.malloc(16)), 3; own=true),
+        c = unsafe_wrap(Array, Ptr{UInt8}(Libc.malloc(4000)), 4000; own=true)
+        @test isempty(a)
+        @test length(b) == 3
+        fill!(c, UInt8('a'))
+        @test String(c) == "a"^4000
+    end
+    GC.gc()
+    # C libraries use `jl_malloc` etc. as allocator hooks, and may already hold memory from libc
+    let p = Libc.malloc(16)
+        unsafe_store!(Ptr{Int}(p), 42)
+        p = ccall(:jl_realloc, Ptr{Cvoid}, (Ptr{Cvoid}, Csize_t), p, 4096)
+        @test unsafe_load(Ptr{Int}(p)) == 42
+        ccall(:jl_free, Cvoid, (Ptr{Cvoid},), p)
+        p = ccall(:jl_malloc, Ptr{Cvoid}, (Csize_t,), 16)
+        @test p != C_NULL
+        Libc.free(p)
+    end
+end

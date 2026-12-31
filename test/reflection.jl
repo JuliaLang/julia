@@ -660,6 +660,9 @@ function test_typed_ir_printing(Base.@nospecialize(f), Base.@nospecialize(types)
         for var in must_used_vars
             @test occursin(string(var), str)
         end
+        # _$i can happen in the path to the file to skip it
+        pos = findfirst("reflection.jl", str)
+        pos !== nothing && (str = str[last(pos)+1:end])
         # Check that we are not printing the bare slot numbers
         for i in 1:length(src.slotnames)
             name = src.slotnames[i]
@@ -924,6 +927,12 @@ end
 @test sizeof(Symbol("")) == 0
 @test_throws(ErrorException("Abstract type Real does not have a definite size."),
              sizeof(Real))
+# issue #64767
+@test_throws(ErrorException("Abstract type Type does not have a definite size."),
+             sizeof(Type{Int8}))
+@test_throws ErrorException sizeof(Type{Union{}})
+sizeof64767() = sizeof(Type{Int8})
+@test_throws ErrorException sizeof64767()
 @test sizeof(Union{ComplexF32,ComplexF64}) == 16
 @test sizeof(Union{Int8,UInt8}) == 1
 @test sizeof(MemoryRef{Int}) == 2 * sizeof(Int)
@@ -936,6 +945,14 @@ end
 @test_throws ErrorException sizeof(Tuple{Any,Any})
 @test_throws ErrorException sizeof(String)
 @test_throws ErrorException sizeof(Memory{false,Int})
+# issue #65404: non-concrete GenericMemory types have no layout
+@test_throws(ErrorException("Type GenericMemory does not have a definite size."),
+             sizeof(Memory))
+@test_throws ErrorException sizeof(GenericMemory)
+@test_throws ErrorException sizeof(AtomicMemory)
+@test_throws ErrorException sizeof(Memory{<:Integer})
+sizeof_memory_if(x::Bool) = x ? sizeof(Memory) : 0
+@test sizeof_memory_if(false) == 0
 @test_throws ErrorException sizeof(Symbol)
 @test_throws ErrorException sizeof(Core.SimpleVector)
 @test_throws ErrorException sizeof(Union{})
@@ -967,6 +984,14 @@ end
 @test fieldtype(Union{Core.TypeEgal{Int},Core.TypeEgal{Float64}}, 1) === fieldtype(DataType, 1)
 @test only(Base.return_types(() -> fieldtype(Core.TypeEgal{Int}, :name), ())) === Core.TypeEgal{fieldtype(DataType, 1)}
 @test fieldoffset(Core.TypeEgal{Int}, 2) == fieldoffset(Core.TypeEgal{Int}, :super) == fieldoffset(DataType, 2)
+@test fieldindex(Core.TypeEgal{Int}, :super) == fieldindex(DataType, :super)
+@test hasfield(Core.TypeEgal{Int}, :super)
+for T in (Type{Int}, Type{<:Integer}, Union{})
+    @test !hasfield(T, :super)
+    @test_throws ArgumentError fieldindex(T, :super)
+end
+@test Base.infer_return_type((T, name) -> fieldindex(T, name, false), (Type, Symbol)) === Int
+@test Base.infer_return_type(hasfield, (Type, Symbol)) === Bool
 @test_throws ArgumentError fieldcount(Type{Int})
 @test_throws ArgumentError fieldnames(Type{Int})
 @test_throws ArgumentError fieldname(Type{Int}, 1)
@@ -1229,6 +1254,11 @@ f20872(::Val, ::Val) = false
 @test_throws ErrorException which(f20872, Tuple{Any,Val{N}} where N)
 @test which(Tuple{typeof(f20872), Val{1}, Val{2}}).sig == Tuple{typeof(f20872), Val, Val}
 
+# issue #64245
+@test_throws ErrorException which(Tuple{})
+@test !Core._hasmethod(Tuple{})
+@test Base.method_instance(Tuple{}) === nothing
+
 # @locals
 using Base: @locals
 let
@@ -1476,6 +1506,8 @@ end
     f(1)
     f("hello")
     @test length(Base.specializations(only(methods(f)))) == 2
+    @test Base.return_types(iterate, (Base.MethodSpecializations, Int)) ==
+          Any[Union{Nothing, Tuple{Core.MethodInstance, Int}}]
 end
 
 # https://github.com/JuliaLang/julia/issues/48856
@@ -1572,6 +1604,28 @@ end
 
 @test Base.infer_return_type(code_lowered, (Any,)) == Vector{Core.CodeInfo}
 @test Base.infer_return_type(code_lowered, (Any,Any)) == Vector{Core.CodeInfo}
+
+# The interpreter keeps the uncompressed source of a method, so reflection must return a copy:
+# `code_lowered` removes the line numbers, and other callers modify the statements.
+module InterpretedMethod
+Base.Experimental.@compiler_options compile=min
+f(x) = x
+const oc = Base.Experimental.@opaque x -> x
+end
+let f = InterpretedMethod.f, m = only(methods(f))
+    @test invokelatest(f, 1) === 1
+    @test m.source isa Core.CodeInfo
+    code_lowered(f; debuginfo=:none)
+    @test !isempty(m.source.debuginfo.codelocs)
+    empty!(Base.uncompressed_ir(m).code)
+    @test !isempty(m.source.code)
+end
+let oc = InterpretedMethod.oc, m = oc.source
+    @test invokelatest(oc, 1) === 1
+    @test m.source isa Core.CodeInfo
+    code_typed(oc; optimize=false, debuginfo=:none)
+    @test !isempty(m.source.debuginfo.codelocs)
+end
 
 @test methods(Union{}) == Any[m.method for m in Base._methods_by_ftype(Tuple{Core.TypeofBottom, Vararg}, 1, Base.get_world_counter())] # issue #55187
 

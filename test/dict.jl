@@ -516,6 +516,10 @@ end
     # no extra reset when the last escape before the cut is already a reset
     @test Base._truncate_at_width_or_chars(true, "ab\e[0mcdefgh", 4) == "ab\e[0mc…"
     @test Base._truncate_at_width_or_chars(true, "ab\e[31mcdefgh", 4) == "ab\e[31mc\e[0m…"
+    @test textwidth(Base.ANSIIterator("α\e[?25l界\e[0m")) == 3
+    @test textwidth(Base.ANSIIterator("\eM\e[1 qx")) == 1
+    @test collect(Base.ANSIIterator("α\e[12")) == collect(pairs("α\e[12"))
+    @test collect(Base.ANSIIterator("a\xffβ")) == collect(pairs("a\xffβ"))
 end
 
 @testset "Issue #15739" begin # Compact REPL printouts of an `AbstractDict` use brackets when appropriate
@@ -807,6 +811,10 @@ end
     d = Dict('a'=>1, 'b'=>1, 'c'=> 3)
     @test [d[k] for k in keys(d)] == [d[k] for k in eachindex(d)] ==
           [v for (k, v) in d] == [d[x[1]] for (i, x) in enumerate(d)]
+
+    # the element of `values` is a value, not a key, even when the dict's type is not concrete
+    @test Base.infer_return_type(d -> first(values(d)), (Dict{Symbol,Vector{T}} where T,)) == Vector
+    @test Base.infer_return_type(d -> first(keys(d)), (Dict{Vector{T},Symbol} where T,)) == Vector
 end
 
 @testset "consistency of dict iteration order (issue #56841)" begin

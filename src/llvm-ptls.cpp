@@ -177,6 +177,7 @@ void LowerPTLS::fix_pgcstack_use(CallInst *pgcstack, Function *pgcstack_getter, 
                 XSTR(jl_autoinit_and_adopt_thread), M);
             adoptFunc->copyAttributesFrom(pgcstack_getter);
             adoptFunc->copyMetadata(pgcstack_getter, 0);
+            adoptFunc->addRetAttr(Attribute::NoUndef);
         }
         adopt->setCalledFunction(adoptFunc);
         adopt->insertBefore(slowTerm->getIterator());

@@ -666,7 +666,9 @@ code to help the user avoid other wrong-behavior situations:
    emitted when the incremental precompile flag is set.
 2. `global const` statements from local scope after `__init__()` has been started (see issue #12010
    for plans to add an error for this)
-3. Replacing a module is a runtime error while doing an incremental precompile.
+3. Redefining a constant, module or type with a different value (e.g. by `include`ing a file twice) is
+   an error while doing an incremental precompile, as is overwriting a method. The package is then
+   loaded without being precompiled, as with `__precompile__(false)`.
 
 A few other points to be aware of:
 

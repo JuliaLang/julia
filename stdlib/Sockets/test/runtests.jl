@@ -178,6 +178,10 @@ sockets_watchdog_timer = Timer(_ -> killjob("KILLING BY SOCKETS TEST WATCHDOG\n"
 
     @test_throws ArgumentError IPv4(-1)
     @test_throws ArgumentError IPv4(typemax(UInt32) + Int64(1))
+    @test IPv4(big(5)) == ip"0.0.0.5"
+    @test IPv6(big(5)) == ip"::5"
+    @test_throws "must fit within 32 bits" IPv4(big(2)^32)
+    @test_throws "must fit within 128 bits" IPv6(big(2)^128)
 
     @test ip"::1" == IPv6(1)
     @test ip"2605:2700:0:3::4713:93e3" == IPv6(parse(UInt128,"260527000000000300000000471393e3", base = 16))
@@ -237,6 +241,16 @@ end
     @test repr(ip"1:0:0:0:0:0:0:0") == "ip\"1::\""
 end
 
+# By default, a server must only be reachable from this machine (#23607). `getsockname` reports
+# the address that the operating system bound the server to, which for all interfaces would be
+# `0.0.0.0`.
+@testset "listen binds to localhost by default" begin
+    let s = listen(0)
+        @test getsockname(s)[1] == Sockets.localhost
+        close(s)
+    end
+end
+
 defaultport = rand(2000:4000)
 @testset "writing to/reading from a socket, getsockname and getpeername" begin
     for testport in [0, defaultport]
@@ -244,6 +258,7 @@ defaultport = rand(2000:4000)
         tsk = @async begin
             local (p, s) = listenany(testport)
             @test p != 0
+            # `listenany` also binds to localhost by default (#23607)
             @test getsockname(s) == (Sockets.localhost, p)
             put!(port, p)
             for i in 1:3
@@ -268,10 +283,6 @@ defaultport = rand(2000:4000)
         end
         wait(port)
         let p = fetch(port)
-            otherip = getipaddr()
-            if otherip != Sockets.localhost
-                @test_throws Base._UVError("connect", Base.UV_ECONNREFUSED) connect(otherip, p)
-            end
             for _ in 1:3
                 client = connect(p)
                 let name = getsockname(client)::Tuple{IPAddr, UInt16}

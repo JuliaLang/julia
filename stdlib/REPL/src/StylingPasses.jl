@@ -26,7 +26,7 @@ abstract type StylingPass end
 function merge_annotations(annotated_strings::Vector{<:AnnotatedString})
     isempty(annotated_strings) && return AnnotatedString("")
 
-    result = AnnotatedString(annotated_strings[1])
+    result = AnnotatedString(Base.unannotate(annotated_strings[1]))
 
     for source in annotated_strings
         for ann in annotations(source)

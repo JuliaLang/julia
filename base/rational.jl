@@ -613,7 +613,7 @@ round(x::Rational, r::RoundingMode=RoundNearest) = round(typeof(x), x, r)
 
 function round(::Type{T}, x::Rational{Tr}, r::RoundingMode=RoundNearest) where {T,Tr}
     if iszero(denominator(x)) && !(T <: Integer)
-        return convert(T, copysign(unsafe_rational(one(Tr), zero(Tr)), numerator(x)))
+        return convert(T, x)
     end
     _round_convert(T, div(numerator(x), denominator(x), r), x, r)
 end
@@ -667,7 +667,7 @@ function gcdx(x::Rational, y::Rational)
         a = ifelse(iszero(x.den), one(c.den), c.den)
         b = ifelse(iszero(y.den), one(c.den), c.den)
     else
-        idiv(x, c) = div(x.num, c.num) * div(c.den, x.den)
+        idiv(x, c) = checked_mul(div(x.num, c.num), div(c.den, x.den))
         _, a, b = gcdx(idiv(x, c), idiv(y, c))
     end
     c, a, b

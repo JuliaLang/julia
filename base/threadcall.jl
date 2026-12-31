@@ -96,7 +96,7 @@ function do_threadcall(wrapper::F, result::Ref{T}) where {F, T}
         preserve_handle(ct)
         preserve_handle(ctx)
         # queue up the work to be done
-        ccall(:jl_queue_work, Cvoid,
+        ccall(:jl_queue_work, Cint,
             (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Any, Ref{RefValue{Any}}),
             c_run, ctx, c_notify_fun, ct, ctx)
 

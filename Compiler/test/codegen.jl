@@ -89,12 +89,14 @@ end
         nothing
     end
     increment_reinterpret!(a) = (a .+= Int32(1); nothing)
-    for (f, T) in ((zigzag_reinterpret!, Int16), (increment_reinterpret!, Int32))
-        if !is_debug_build && opt_level >= 2 && !coverage && Sys.ARCH in (:x86_64, :i686, :aarch64)
+    if !is_debug_build && opt_level >= 2 && !coverage && Sys.ARCH in (:x86_64, :i686, :aarch64)
+        for (f, T) in ((zigzag_reinterpret!, Int16), (increment_reinterpret!, Int32))
             ir = get_llvm(f, Tuple{typeof(reinterpret(T, UInt8[]))})
             @test occursin(r"load <[0-9]+ x i(16|32)>", ir)
             @test occursin(r"store <[0-9]+ x i(16|32)>", ir)
         end
+        @test occursin(r"store <[0-9]+ x i16>", get_llvm(Base._fill!, Tuple{typeof(reinterpret(Int16, UInt8[])), Int16}))
+        @test occursin(r"store <[0-9]+ x i16>", get_llvm(Base._fill!, Tuple{typeof(reinterpret(UInt8, UInt16[])), UInt8}))
     end
 end
 
@@ -557,6 +559,31 @@ end
 @test f33590(true, (3,)) == (3,)
 @test f33590(false, (3,)) == (4,)
 
+# ifelse on two values of the same union with references, of which only one is boxed
+@noinline ifelse_load(r) = r[]
+function ifelse_split_box(c, r, s)
+    x = ifelse(c, ifelse_load(r), s[])
+    return x isa Tuple{Symbol,Int} && x[1] === (c ? :a : :b)
+end
+function ifelse_box_split(c, r, s)
+    x = ifelse(c, r[], ifelse_load(s))
+    return x isa Tuple{Symbol,Int} && x[1] === (c ? :a : :b)
+end
+let T = Union{Tuple{Symbol,Int},Missing,Nothing}, r = Ref{T}((:a, 1)), s = Ref{T}((:b, 2))
+    for c in (true, false)
+        @test ifelse_split_box(c, r, s)
+        @test ifelse_box_split(c, r, s)
+    end
+end
+
+# ifelse on a condition that only codegen knows, so that the type index of the result can be a constant
+function ifelse_known_cond(x, r)
+    y = Ref{Union{Int,String}}(x)[] # a union for inference, but codegen sees that it is `x`
+    z = ifelse(y isa Int, 0, r[])
+    return z isa Tuple{Symbol,Int} && z[1] === :a
+end
+@test ifelse_known_cond("", Ref{Union{Tuple{Symbol,Int},Missing,Nothing}}((:a, 1)))
+
 # ifelse on two values of the same isbits union, with a wider result type.
 # Assigning y in a closure keeps its inferred type wider than its value's.
 function ifelse_union_narrow(c, v)
@@ -584,6 +611,31 @@ let v = Union{Int8,Int16,Int32,Int64,Float64}[Int8(1), 2.5]
     @test ifelse_union_large(true, v) === 2.5
     @test ifelse_union_large(false, v) === Int8(1)
 end
+
+# ifelse on two values whose union types are equal, but not the same object, doesn't box them
+ifelse_equal_unions(c, x) = something(Core.ifelse(c, x < 0 ? nothing : 2x, x > 9 ? nothing : 3x), 0.0)
+@test !occursin("jl_gc_small_alloc", get_llvm(ifelse_equal_unions, Tuple{Bool,Float64}))
+# also if they are only equal after the conversion to the type of the result
+ifelse_converted_unions(c, s, t, x) = Core.ifelse(c, x < 0 ? nothing : x > 5 ? s : x > 4 ? 1 : 2x, x > 9 ? nothing : x > 7 ? t : x > 6 ? 2 : 3x) === 6.0
+@test !occursin("jl_gc_small_alloc", get_llvm(ifelse_converted_unions, Tuple{Bool,String,AbstractString,Float64}))
+
+# ifelse of two constants of different types that contain references
+ifelse_constants(c) = ifelse(c, (:a, 1), (2.0, :b))
+@test ifelse_constants(true) === (:a, 1)
+@test ifelse_constants(false) === (2.0, :b)
+
+# ifelse with a condition that excludes the type of one of the values from the result type
+function ifelse_excluded(x)
+    y = Ref{Any}(x)[]
+    return ifelse(y isa Float64, y, 0.5), ifelse(!(y isa Float64), 0.5, y),
+           ifelse(y isa Float64, y, nothing), ifelse(!(y isa Float64), nothing, y)
+end
+@test ifelse_excluded(1) === (0.5, 0.5, nothing, nothing)
+function ifelse_excluded_string(x) # `y` never is a `String`, but its type includes it
+    y = Core.ifelse(x > 0, Ref{Union{Nothing,String}}(nothing)[], x)
+    return Core.ifelse(y isa String, y, "default")
+end
+@test ifelse_excluded_string(1) === "default"
 
 # issue 29864
 const c29864 = VecElement{Union{Int,Nothing}}(2)
@@ -613,6 +665,28 @@ end
 @testset "#36422" begin
     str_36422 = "using InteractiveUtils; code_llvm(Base.ht_keyindex, (Dict{NTuple{65,Int64},Nothing}, NTuple{65,Int64}))"
     @test success(`$(Base.julia_cmd()) --startup-file=no -e $str_36422`)
+end
+
+# the type of a union that has members that are always boxed, but whose value never is,
+# in a subprocess because the compiler crashed
+let str = """
+    mutable struct Fields
+        a::Union{Nothing,Missing,String}
+        b::Union{Nothing,Missing,Int}
+    end
+    either(c, x) = Core.ifelse(c, Ref{Union{Nothing,AbstractString}}(nothing)[], x)
+    either_typeof(c, x) = typeof(Core.ifelse(c, Ref{Union{Nothing,String}}(nothing)[], x))
+    either_fields(c, x) = (s = Fields(nothing, x); typeof(ifelse(c, s.a, s.b)))
+    either_isa(c, x) = Core.ifelse(c, Ref{Union{Nothing,AbstractString}}(nothing)[], x) isa AbstractString
+    either_egal(c, x) = either(c, x) === either(!c, x)
+    either_nfields(c, x) = nfields(either(c, x))
+    @assert either_typeof(true, 1) === Nothing && either_typeof(false, 1) === Int
+    @assert either_fields(true, 1) === Nothing && either_fields(false, 1) === Int
+    @assert !either_isa(true, 1) && !either_isa(false, 1)
+    @assert !either_egal(true, 1) && either_egal(true, nothing)
+    @assert either_nfields(true, 1 => 2) === 0 && either_nfields(false, 1 => 2) === 2
+    """
+    @test success(`$(Base.julia_cmd()) --startup-file=no -e $str`)
 end
 
 @noinline g37262(x) = (x ? error("intentional") : (0x1, "v", "1", ".", "2"))
@@ -982,6 +1056,10 @@ f_isdefined_nospecialize(@nospecialize(x)) = isdefined(x, 1)
 f_isa_type(@nospecialize(x)) = isa(x, Type)
 @test !occursin("jl_isa", get_llvm(f_isa_type, Tuple{Any}, true, false, false))
 
+# Test codegen for isa(::Any, AnyType)
+f_isa_anytype(@nospecialize(x)) = isa(x, Core.AnyType)
+@test !occursin("jl_subtype", get_llvm(f_isa_anytype, Tuple{Any}, true, false, false))
+
 # Issue #47247
 f47247(a::Ref{Int}, b::Nothing) = setfield!(a, :x, b)
 @test_throws TypeError f47247(Ref(5), nothing)
@@ -1000,6 +1078,20 @@ function f34459(args...)
 end
 # only the egality type `TypeEgal{Int}` is a ghost that codegen can elide (#61323)
 @test !occursin("jl_f_tuple", get_llvm(f34459, Tuple{Ptr{Int}, Core.TypeEgal{Int}}, true, false, false))
+
+# splatting varargs next to other arguments costs the same however many arguments are splatted
+const splat_count = Ref(0)
+@noinline splat_set(args...) = (splat_count[] = length(args); nothing)
+splat_lead(V...) = splat_set(0, V...)
+splat_trail(V...) = splat_set(V..., 0)
+splat_middle(V...) = splat_set(0, V..., 0)
+splat_twice(V...) = splat_set(V..., V...)
+splat_req(x, V...) = splat_set(x, V..., x)
+splat_call(f, xs) = f(xs...)
+splat_allocs(f, xs) = (splat_call(f, xs); @allocated splat_call(f, xs))
+@testset "splat varargs next to other arguments: $f" for f in (splat_lead, splat_trail, splat_middle, splat_twice, splat_req)
+    @test splat_allocs(f, fill([1], 10)) == splat_allocs(f, fill([1], 200))
+end
 
 # issue #48394: incorrectly-inferred getproperty shouldn't introduce invalid cgval_t
 #               when dealing with unions of ghost values
@@ -1021,6 +1113,13 @@ end
 # issue 48917, hoisting load to above the parent
 f48917(x, w) = (y = (a=1, b=x); z = (; a=(a=(1, w), b=(3, y))))
 @test f48917(1,2) == (a = (a = (1, 2), b = (3, (a = 1, b = 1))),)
+# the result of the store is the stored tuple, but it is used more often
+mutable struct AtomicTriple; @atomic t::NTuple{3,Int}; end
+function store_and_use_twice(a, x)
+    t = @atomic a.t = (x, 2, 3)
+    return (t, x), t
+end
+@test store_and_use_twice(AtomicTriple((0, 0, 0)), 1) === (((1, 2, 3), 1), (1, 2, 3))
 
 # https://github.com/JuliaLang/julia/issues/50317 getproperty allocation on struct with 1 field
 struct Wrapper50317
@@ -1216,6 +1315,22 @@ let
    nothing
 end
 
+# The right side of an assignment to a variable can read its value from before an exception
+module UninferredSlotReads
+    Base.Experimental.@compiler_options infer=false
+    function isdefined_in_catch()
+        local x
+        try
+            x = 1
+            error()
+        catch
+            x = @isdefined(x)
+            return x
+        end
+    end
+end
+@test UninferredSlotReads.isdefined_in_catch()
+
 # Test that turning an implicit import into an explicit one doesn't pessimize codegen
 module TurnedIntoExplicit
     using Test
@@ -1266,6 +1381,16 @@ let io = IOBuffer()
     str = String(take!(io))
     @test !occursin("jtbaa_unionselbyte", str)
 end
+
+# The runtime computes the field types and the layout of a type with free type variables when
+# they are first needed, so a load of them isn't constant
+struct LazyTypeFields{T,N}; x::NTuple{N,Int}; y::Vector{T}; end
+function lazy_type_fields(T::DataType)
+    before = isdefined(T, :types), getfield(T, :layout) === C_NULL
+    fieldoffset(T, 1)
+    return before, (isdefined(T, :types), getfield(T, :layout) === C_NULL)
+end
+@test lazy_type_fields(Core.apply_type(LazyTypeFields, TypeVar(:T), 2)) === ((false, true), (true, false))
 
 # JIT-compiled code refers to the installed Base sources in its debug info,
 # while relative file names of user code are left alone
@@ -1421,6 +1546,72 @@ function union_phi_inline_roots(x::Bool)
     end
 end
 @test union_phi_inline_roots(true) === ("Q8", 1)
+
+# A union of a type with several references and an abstract type, narrowed so that a subtype
+# of the latter with fewer references is unboxed too, must keep the references of the former
+@noinline pair_or_abstract(c, a, b, v) = c ? (a, b) : v[1]
+@noinline function narrow_union_return(c, a, b, v)
+    x = pair_or_abstract(c, a, b, v)
+    return x isa Union{Tuple{String,String},SubString{String}} ? x : nothing
+end
+@noinline function narrow_union_phi(c, a, b, v)
+    x = pair_or_abstract(c, a, b, v)
+    y = 0
+    if x isa Union{Tuple{String,String},SubString{String}}
+        y = x
+    end
+    GC.gc(false)
+    return y
+end
+@noinline function narrow_union_ifelse(c, a, b, v)
+    x = pair_or_abstract(c, a, b, v)
+    x isa Union{Tuple{String,String},SubString{String}} || return nothing
+    return Core.ifelse(a == "a", x, 1)
+end
+# here the type with more references is not part of the narrower union
+abstract type AbstractNarrowed end
+struct NarrowedBits <: AbstractNarrowed
+    a::Int
+    b::Int
+end
+struct NarrowedRef <: AbstractNarrowed
+    a::String
+    b::UInt8
+end
+@noinline narrow_union_throw(c) = c && error()
+@noinline function narrow_union_phic(c, a, b, v)
+    x = Base.inferencebarrier(NarrowedRef("x", 0x01))::NarrowedRef
+    try
+        x = pair_or_abstract(c, a, b, v)
+        x isa NarrowedBits || return nothing
+        narrow_union_throw(x.a == 1)
+    catch
+    end
+    return x
+end
+# the narrower union is only the type of the `PhiCNode`, whose value the `catch` block returns
+@noinline function narrow_union_catch(c, r, s)
+    x = c ? s : r[]
+    try
+        x isa Union{typeof(s), Pair{String,Int}} || return
+        error()
+    catch
+        return x
+    end
+end
+@testset "narrowing a union with inline roots" begin
+    for f in (narrow_union_return, narrow_union_phi, narrow_union_ifelse)
+        @test f(true, "a", "b", AbstractString[]) === ("a", "b")
+        @test f(false, "a", "b", AbstractString[SubString("abc", 2)]) === SubString("abc", 2)
+    end
+    @test narrow_union_ifelse(true, "b", "a", AbstractString[]) === 1
+    @test narrow_union_phic(true, "a", "b", AbstractNarrowed[]) === nothing
+    @test narrow_union_phic(false, "a", "b", AbstractNarrowed[NarrowedBits(1, 2)]) === NarrowedBits(1, 2)
+    let s = (Ref(1), Ref(2)), r = Ref{Pair}("ok" => 1)
+        @test narrow_union_catch(true, r, s) === s
+        @test narrow_union_catch(false, r, s) === r[]
+    end
+end
 
 # issue #64090
 function filter_singleton_types(t)
@@ -1733,3 +1924,134 @@ end
     @test !occursin("jl_get_nth_field_checked", get_llvm(new_split_inline, Tuple{Int, Vector{Int}, Vector{Int}, Vector{Int}, Int}))
     @test !occursin("jl_get_nth_field_checked", get_llvm(new_split_allptr, Tuple{Vector{Int}, Vector{Int}, Vector{Int}, Int}))
 end
+
+# `rem` only guards the overflowing `typemin % -1`, so a numerator that can't be `typemin`
+# leaves a plain `srem`, which can be CSE'd and paired with a division
+srem_index(i::UInt16, n::Int) = rem(i % Int, n)
+@noinline srem_dynamic(x, y) = rem(x, y)
+@testset "checked srem" begin
+    ir = get_llvm(srem_index, Tuple{UInt16, Int}, false)
+    @test occursin(" = srem $Iptr ", ir)
+    @test !occursin("phi", ir)
+    for T in Base.BitSigned_types
+        x, y = Base.inferencebarrier(typemin(T)), Base.inferencebarrier(T(-1))
+        @test srem_dynamic(x, y) === T(0)
+        @test srem_dynamic(x + T(1), y) === T(0)
+        @test srem_dynamic(x, T(7)) === T(rem(big(typemin(T)), 7))
+        @test_throws DivideError srem_dynamic(x, zero(T))
+    end
+end
+
+# AllocOpt moves an object whose fields are all references, read at a runtime index, to the
+# stack as a whole; the fields that `new` left undefined must still read as undefined
+mutable struct UndefRefFields
+    a
+    b
+    UndefRefFields() = new()
+end
+undef_ref_fields_getfield(i) = getfield(UndefRefFields(), i, false)
+function undef_ref_fields_loop(i)
+    r = 0
+    for k in 1:2
+        s = UndefRefFields()
+        k == 1 && (s.a = k)
+        r += getfield(s, i)::Int
+    end
+    return r
+end
+@testset "undefined fields of an object moved to the stack" begin
+    @test_throws UndefRefError undef_ref_fields_getfield(1)
+    @test_throws UndefRefError undef_ref_fields_loop(1)
+end
+
+# SimplifyCFG can sink calls that pass different constants into one call and turn the
+# switch over the constants into a lookup table of derived pointers
+@noinline function switch_table_consume!(A::Vector{Int}, t::NTuple{9,Int})
+    for i in 1:9; A[i] = t[i]; end
+    A
+end
+function switch_table_tuples(d::Int)
+    A = Vector{Int}(undef, 9)
+    if d == -1
+        switch_table_consume!(A, (0, 1, 0, -1, 0, 0, 0, 0, 1))
+    elseif d == 1
+        switch_table_consume!(A, (0, 0, 1, 1, 0, 0, 0, 1, 0))
+    elseif d == -2
+        switch_table_consume!(A, (0, 0, 1, 0, -1, 0, 1, 0, 0))
+    elseif d == -3
+        switch_table_consume!(A, (1, 0, 0, 0, 0, -1, 0, 1, 0))
+    elseif d == 3
+        switch_table_consume!(A, (0, 1, 0, 0, 0, 1, 1, 0, 0))
+    else
+        switch_table_consume!(A, (1, 0, 0, 0, 1, 0, 0, 0, 1))
+    end
+    return A
+end
+@testset "switch lookup table of constant tuples" begin
+    @test switch_table_tuples(3) == [0, 1, 0, 0, 0, 1, 1, 0, 0]
+    @test switch_table_tuples(-1) == [0, 1, 0, -1, 0, 0, 0, 0, 1]
+    @test switch_table_tuples(7) == [1, 0, 0, 0, 1, 0, 0, 0, 1]
+end
+
+# LLVM hoists `julia.gc_loaded` out of the loop, to where `r` may be unassigned
+function hoisted_gc_loaded(c, m, use)
+    c && (r = memoryref(m))
+    s = 0
+    for i in 1:3
+        if @inbounds use[i]
+            s += @inbounds r[]
+        end
+    end
+    return c ? s : -1
+end
+@test hoisted_gc_loaded(false, Memory{Int}(undef, 1), fill(false, 3)) == -1
+
+# MemorySanitizer: Clang checks `noundef` arguments and return values before passing them
+# along, and then doesn't pass their shadow, so our C ABI signatures must mark the same
+# values `noundef` as Clang does.
+struct MSanABIPair
+    a::Cint
+    b::Cdouble
+end
+msan_abi_scalars(x::Int32, y::Float64, p::Ptr{Cvoid}) =
+    ccall(:msan_abi_scalars, Cint, (Cint, Cdouble, Ptr{Cvoid}), x, y, p)
+msan_abi_struct(s::MSanABIPair) = ccall(:msan_abi_struct, MSanABIPair, (MSanABIPair,), s)
+msan_abi_vararg(n::Int32) = ccall(:printf, Cint, (Cstring, Cint...), "%d", n)
+msan_abi_callback(x::Cint, s::MSanABIPair) = x + s.b
+msan_abi_cfunction() = @cfunction(msan_abi_callback, Cdouble, (Cint, MSanABIPair))
+@testset "msan parameter and return value ABI" begin
+    function msan_ir(f, t; sanitize_memory=true, sanitize_memory_origins=false, optimize=false)
+        params = Base.CodegenParams(; sanitize_memory, sanitize_memory_origins, debug_info_level=Cint(0))
+        return sprint(io -> code_llvm(io, f, t; raw=true, dump_module=true, optimize, params, debuginfo=:none))
+    end
+
+    scalars = (Int32, Float64, Ptr{Cvoid})
+    @test occursin(r"call noundef i32 [%@]\"?msan_abi_scalars\"?\(i32 noundef [^,]+, double noundef [^,]+, ptr noundef [^,]+\)",
+                   msan_ir(msan_abi_scalars, scalars))
+    @test !occursin(r"call noundef i32 [%@]\"?msan_abi_scalars", msan_ir(msan_abi_scalars, scalars; sanitize_memory=false))
+    cstring = "i$(Sys.WORD_SIZE)"
+    @test occursin(Regex("call noundef i32 \\($cstring, \\.\\.\\.\\) [^(]+\\($cstring noundef [^,]+, i32 noundef [^,]+\\)"),
+                   msan_ir(msan_abi_vararg, (Int32,)))
+    if Sys.ARCH === :x86_64 && !Sys.iswindows()
+        # Structs may have padding, so they are never `noundef`
+        @test occursin(r"call \{ i64, double \} [%@]\"?msan_abi_struct\"?\(\{ i64, double \} %", msan_ir(msan_abi_struct, (MSanABIPair,)))
+        @test occursin(r"define [^\n]*noundef double @\"?jlcapi_msan_abi_callback[^\n]*\(i32 noundef %0, \{ i64, double \} %1\)",
+                       msan_ir(msan_abi_cfunction, ()))
+    end
+
+    if Sys.islinux() && Sys.ARCH === :x86_64
+        # Origins are only tracked for `sanitize_memory_origins`
+        branch(p::Ptr{Int}) = unsafe_load(p) == 1 ? 1.0 : 2.0
+        ir = msan_ir(branch, (Ptr{Int},); optimize=true)
+        @test occursin("call void @__msan_warning_noreturn", ir)
+        @test !occursin("call void @__msan_warning_with_origin_noreturn", ir)
+        ir = msan_ir(branch, (Ptr{Int},); sanitize_memory_origins=true, optimize=true)
+        @test occursin("call void @__msan_warning_with_origin_noreturn", ir)
+    end
+end
+
+# a `const` field that is also `@atomic` keeps the requested ordering
+mutable struct ConstAtomicField
+    const @atomic x::Int
+end
+@test occursin(r"load atomic .* acquire", get_llvm(r -> getfield(r, :x, :acquire), Tuple{ConstAtomicField}))

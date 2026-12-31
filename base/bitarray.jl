@@ -469,6 +469,11 @@ function copyto!(dest::BitArray, src::Array)
     return unsafe_copyto!(dest, 1, src, 1, length(src))
 end
 
+function _copyto_loops!(dest::BitArray, Rdest::UnitRange{Int}, src::AbstractArray, Rsrc::UnitRange{Int})
+    copy_to_bitarray_chunks!(dest.chunks, first(Rdest), src, first(Rsrc), length(Rsrc))
+    return dest
+end
+
 function reshape(B::BitArray{N}, dims::NTuple{N,Int}) where N
     return dims == size(B) ? B : _bitreshape(B, dims)
 end
@@ -507,7 +512,6 @@ end
 function _copyto_bitarray!(B::BitArray, A::AbstractArray)
     l = length(A)
     l == 0 && return B
-    l > length(B) && throw(BoundsError(B, length(B)+1))
     Bc = B.chunks
     nc = num_bit_chunks(l)
     Ai = first(eachindex(A))
@@ -711,6 +715,7 @@ function _unsafe_setindex!(B::BitArray, X::AbstractArray, I::BitArray)
     lc = length(Bc)
     last_chunk_len = _mod64(length(B)-1)+1
 
+    X = unalias(B, X)
     lx = length(X)
     c = 0
     Xi = first(eachindex(X))

@@ -3,8 +3,10 @@
 include(joinpath(@__DIR__, "coverage_macros.jl"))
 using .CoverageMacros
 
-function usesmac(n)
+@inline function usesmac(n)
     return @twice(n)
 end
 
-exit(usesmac(21) == 42 ? 0 : 1)
+callsmac(n) = usesmac(n)
+
+exit(callsmac(21) == 42 ? 0 : 1)

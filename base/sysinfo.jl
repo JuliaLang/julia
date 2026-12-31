@@ -442,7 +442,7 @@ Get the process title. On some systems, will always return an empty string.
 """
 function get_process_title()
     buf = Vector{UInt8}(undef, 512)
-    err = ccall(:uv_get_process_title, Cint, (Ptr{UInt8}, Cint), buf, 512)
+    err = ccall(:uv_get_process_title, Cint, (Ptr{UInt8}, Csize_t), buf, 512)
     Base.uv_error("get_process_title", err)
     return unsafe_string(pointer(buf))
 end
@@ -529,7 +529,7 @@ function which(program_name::String)
     if isempty(program_dirname)
         # If we have been given just a program name (not a relative or absolute
         # path) then we should search `PATH` for it here:
-        pathsep = iswindows() ? ';' : ':'
+        pathsep = Base.Filesystem.path_list_separator
         path_dirs = map(abspath, eachsplit(get(ENV, "PATH", ""), pathsep))
 
         # On windows we always check the current directory as well

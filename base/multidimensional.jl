@@ -901,6 +901,15 @@ checkbounds(::Type{Bool}, A::AbstractArray, i::LogicalIndex) = checkbounds(Bool,
 checkindex(::Type{Bool}, inds::AbstractUnitRange, i::LogicalIndex) = checkindex(Bool, inds, i.mask)
 checkindex(::Type{Bool}, inds::Tuple, i::LogicalIndex) = checkindex(Bool, inds, i.mask)
 
+function copyto_unaliased!(::IndexLinear, dest::AbstractArray, ::IndexStyle, src::LogicalIndex)
+    isempty(src) && return dest
+    i = first(LinearIndices(dest)) - 1
+    @inbounds for a in src
+        dest[i+=1] = a
+    end
+    return dest
+end
+
 setindex!(A::Array, X::AbstractArray, I::LogicalIndex{Int}) =
     (@_propagate_inbounds_meta; _setindex!(IndexStyle(A), A, X, I))
 
@@ -1042,7 +1051,7 @@ end
     $(_generate_unsafe_getindex!_body(2))
 end
 
-@noinline throw_checksize_error(A, sz) = throw(DimensionMismatch("output array is the wrong size; expected $sz, got $(size(A))"))
+@noinline throw_checksize_error(A, sz) = throw(DimensionMismatch(LazyString("output array is the wrong size; expected ", sz, ", got ", size(A))))
 
 ## setindex! ##
 function _setindex!(l::IndexStyle, A::AbstractArray, x, I::Union{Real, AbstractArray}...)
@@ -1136,8 +1145,8 @@ function mightalias(A::SubArray, B::SubArray)
     #   3. One's parent is used in the other's indices
     # Note that it's ok for just the indices to alias each other as those should not be mutated,
     # so we can always do better than the default !_isdisjoint(dataids(A), dataids(B))
-    if isbits(A.parent) || isbits(B.parent)
-        return false # Quick out for immutables
+    if isbits(A.parent) || isbits(B.parent) || isempty(A) || isempty(B)
+        return false # Quick out for immutables and empty arrays
     elseif _parentsmatch(A.parent, B.parent)
         # Each SubArray unaliases its own parent from its own indices upon construction, so if
         # the two parents are the same, then by construction one cannot alias the other's indices
@@ -1161,22 +1170,22 @@ _indicesmightoverlap(A::Tuple{}, B::Tuple{}) = true
 _indicesmightoverlap(A::Tuple{}, B::Tuple) = error("malformed subarray")
 _indicesmightoverlap(A::Tuple, B::Tuple{}) = error("malformed subarray")
 # For ranges, it's relatively cheap to construct the intersection
-@inline function _indicesmightoverlap(A::Tuple{AbstractRange, Vararg{Any}}, B::Tuple{AbstractRange, Vararg{Any}})
+@inline function _indicesmightoverlap(A::Tuple{AbstractRange{<:Real}, Vararg{Any}}, B::Tuple{AbstractRange{<:Real}, Vararg{Any}})
     !isempty(intersect(A[1], B[1])) ? _indicesmightoverlap(tail(A), tail(B)) : false
 end
 # But in the common AbstractUnitRange case, there's an even faster shortcut
-@inline function _indicesmightoverlap(A::Tuple{AbstractUnitRange, Vararg{Any}}, B::Tuple{AbstractUnitRange, Vararg{Any}})
+@inline function _indicesmightoverlap(A::Tuple{AbstractUnitRange{<:Real}, Vararg{Any}}, B::Tuple{AbstractUnitRange{<:Real}, Vararg{Any}})
     max(first(A[1]),first(B[1])) <= min(last(A[1]),last(B[1])) ? _indicesmightoverlap(tail(A), tail(B)) : false
 end
 # And we can check scalars against each other and scalars against arrays quite easily
 @inline _indicesmightoverlap(A::Tuple{Real, Vararg{Any}}, B::Tuple{Real, Vararg{Any}}) =
     A[1] == B[1] ? _indicesmightoverlap(tail(A), tail(B)) : false
-@inline _indicesmightoverlap(A::Tuple{Real, Vararg{Any}}, B::Tuple{AbstractArray, Vararg{Any}}) =
+@inline _indicesmightoverlap(A::Tuple{Real, Vararg{Any}}, B::Tuple{AbstractArray{<:Real}, Vararg{Any}}) =
     A[1] in B[1] ? _indicesmightoverlap(tail(A), tail(B)) : false
-@inline _indicesmightoverlap(A::Tuple{AbstractArray, Vararg{Any}}, B::Tuple{Real, Vararg{Any}}) =
+@inline _indicesmightoverlap(A::Tuple{AbstractArray{<:Real}, Vararg{Any}}, B::Tuple{Real, Vararg{Any}}) =
     B[1] in A[1] ? _indicesmightoverlap(tail(A), tail(B)) : false
 # And small arrays are quick, too
-@inline function _indicesmightoverlap(A::Tuple{AbstractArray, Vararg{Any}}, B::Tuple{AbstractArray, Vararg{Any}})
+@inline function _indicesmightoverlap(A::Tuple{AbstractArray{<:Real}, Vararg{Any}}, B::Tuple{AbstractArray{<:Real}, Vararg{Any}})
     if length(A[1]) == 1
         return A[1][1] in B[1] ? _indicesmightoverlap(tail(A), tail(B)) : false
     elseif length(B[1]) == 1
@@ -1187,31 +1196,38 @@ end
     end
 end
 # And in general, checking the intersection is too much work
+# (arrays of CartesianIndex span several dimensions, so the indices after them don't line up)
 _indicesmightoverlap(A::Tuple{Any, Vararg{Any}}, B::Tuple{Any, Vararg{Any}}) = true
 
 function copyto!(dest::AbstractArray{T1,N}, Rdest::CartesianIndices{N},
                   src::AbstractArray{T2,N}, Rsrc::CartesianIndices{N}) where {T1,T2,N}
-    isempty(Rdest) && return dest
+    @_propagate_inbounds_meta
     if size(Rdest) != size(Rsrc)
-        throw(ArgumentError("source and destination must have same size (got $(size(Rsrc)) and $(size(Rdest)))"))
+        throw(ArgumentError(LazyString("source and destination must have same size (got ", size(Rsrc), " and ", size(Rdest), ")")))
     end
-    checkbounds(dest, first(Rdest))
-    checkbounds(dest, last(Rdest))
-    checkbounds(src, first(Rsrc))
-    checkbounds(src, last(Rsrc))
+    isempty(Rdest) && return dest
+    @boundscheck checkbounds(dest, first(Rdest))
+    @boundscheck checkbounds(dest, last(Rdest))
+    @boundscheck checkbounds(src, first(Rsrc))
+    @boundscheck checkbounds(src, last(Rsrc))
     src′ = unalias(dest, src)
+    return _copyto_loops!(dest, Rdest, src′, Rsrc)
+end
+
+function _copyto_loops!(dest::AbstractArray{T1,N}, Rdest::CartesianIndices{N},
+                        src::AbstractArray{T2,N}, Rsrc::CartesianIndices{N}) where {T1,T2,N}
     CRdest = CartesianIndices(Rdest)
     CRsrc = CartesianIndices(Rsrc)
     ΔI = first(CRdest) - first(CRsrc)
     if @generated
         quote
             @nloops $N i (n->CRsrc.indices[n]) begin
-                @inbounds @nref($N,dest,n->Rdest.indices[n][i_n+ΔI[n]]) = @nref($N,src′,n->Rsrc.indices[n][i_n])
+                @inbounds @nref($N,dest,n->Rdest.indices[n][i_n+ΔI[n]]) = @nref($N,src,n->Rsrc.indices[n][i_n])
             end
         end
     else
         for I in CRsrc
-            @inbounds dest[Rdest[I + ΔI]] = src′[Rsrc[I]]
+            @inbounds dest[Rdest[I + ΔI]] = src[Rsrc[I]]
         end
     end
     dest
@@ -1438,7 +1454,7 @@ end
 
 ## setindex!
 
-function copy_to_bitarray_chunks!(Bc::Vector{UInt64}, pos_d::Int, C::StridedArray, pos_s::Int, numbits::Int)
+function copy_to_bitarray_chunks!(Bc::Vector{UInt64}, pos_d::Int, C::AbstractArray, pos_s::Int, numbits::Int)
     bind = pos_d
     cind = pos_s
     lastind = pos_d + numbits - 1
@@ -1459,7 +1475,7 @@ end
     x == 0 || x == 1 || throw(InexactError(:try_bool_conversion, Bool, x))
 @inline unchecked_bool_convert(x::Real) = x == 1
 
-function copy_to_bitarray_chunks!(Bc::Vector{UInt64}, pos_d::Int, C::StridedArray{<:Real}, pos_s::Int, numbits::Int)
+function copy_to_bitarray_chunks!(Bc::Vector{UInt64}, pos_d::Int, C::AbstractArray{<:Real}, pos_s::Int, numbits::Int)
     @inbounds for i = (1:numbits) .+ (pos_s - 1)
         try_bool_conversion(C[i])
     end
@@ -1620,22 +1636,6 @@ fill!(V::SubArray{Bool, <:Any, <:BitArray, <:Tuple{AbstractUnitRange{Int}, Varar
 end
 
 ## isassigned
-
-@generated function isassigned(B::BitArray, I_0::Int, I::Int...)
-    N = length(I)
-    quote
-        @nexprs $N d->(I_d = I[d])
-        stride = 1
-        index = I_0
-        @nexprs $N d->begin
-            l = size(B,d)
-            stride *= l
-            @boundscheck 1 <= I_{d-1} <= l || return false
-            index += (I_d - 1) * stride
-        end
-        return isassigned(B, index)
-    end
-end
 
 @propagate_inbounds isassigned(A::AbstractArray, i::CartesianIndex) = isassigned(A, Tuple(i)...)
 @propagate_inbounds function isassigned(A::AbstractArray, i::Union{Integer, CartesianIndex}...)

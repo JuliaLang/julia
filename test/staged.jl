@@ -321,7 +321,7 @@ end
     end
 end
 
-@test_throws ErrorException("syntax: local variable name \"x\" conflicts with an argument") f30284(1)
+@test_throws "syntax: local variable name `x` conflicts with an existing argument" f30284(1)
 
 # issue #33243
 @generated function f33243()
@@ -347,7 +347,7 @@ let tup = g_vararg_generated()
     # the test only works if there is an unused that matches the position of
     # the inferencebarrier argument above (N.B. the generator function itself
     # shifts everything over by 1)
-    @test_broken only(code_lowered(only(methods(f_vararg_generated)).generator.gen)).slotflags[5] == 0x00
+    @test only(code_lowered(only(methods(f_vararg_generated)).generator.gen)).slotflags[5] == 0x00
 end
 
 # respect a given linetable in code generation
@@ -426,6 +426,15 @@ let mi = only(methods(doit54916)).specializations
         ci = ci.next
     end
     @test found
+    # `jl_code_for_staged` returns the cached CodeInstance through its `cache` argument
+    # also when it finds one, not only when it runs the generator: the interpreter relies
+    # on this when another thread fills the cache after the interpreter last looked.
+    world = Base.get_world_counter()
+    cache_ci = Ref{Core.CodeInstance}()
+    src = GC.@preserve cache_ci ccall(:jl_code_for_staged, Ref{Core.CodeInfo},
+        (Any, UInt, Ptr{Core.CodeInstance}), mi, world, pointer_from_objref(cache_ci))
+    @test src isa Core.CodeInfo
+    @test isassigned(cache_ci) && cache_ci[] === ci
 end
 
 # Test that writing a bad cassette-style pass gives the expected error (#49715)

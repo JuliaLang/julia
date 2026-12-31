@@ -18,6 +18,7 @@ _register_if_missing(Base.string_concatenation_hint_handler, MethodError)
 _register_if_missing(Base.string_replace_hint_handler, MethodError)
 _register_if_missing(Base.methods_on_iterable, MethodError)
 _register_if_missing(Base.nonsetable_type_hint_handler, MethodError)
+_register_if_missing(Base.transpose_adjoint_hint_handler, MethodError)
 _register_if_missing(Base.fielderror_listfields_hint_handler, FieldError)
 _register_if_missing(Base.fielderror_dict_hint_handler, FieldError)
 _register_if_missing(Base.apply_type_unionall_hint_handler, TypeError)
@@ -203,7 +204,7 @@ for f in [getindex, setindex!]
     @test String(take!(buf)) == ""
 end
 
-PR16155line = @__LINE__() + 2
+PR16155line = @__LINE__() + 1
 mutable struct PR16155
     a::Int64
     b
@@ -333,7 +334,7 @@ macro except_stackframe(expr, err_type)
            @testset let expr=$(repr(expr))
                $(Expr(:macrocall, Symbol("@test"), source_info, :(typeof(err) === $(esc(err_type)))))
            end
-           sprint(show, st[1])
+           replace(sprint(show, st[1]), r"(:\d+):\d+$" => s"\1")
        end
     end
 end
@@ -505,6 +506,22 @@ let err_str
     err_str = @except_str rand(5) - 1//3 MethodError
     @test occursin("MethodError: no method matching -(::Vector{Float64}, ::Rational{$Int})", err_str)
     @test occursin("For element-wise subtraction, use broadcasting with dot syntax: array .- scalar", err_str)
+end
+
+struct NoTransposeType39938 x::Int end
+struct NoAdjointType39938 x::Int end
+
+let err_str
+    v = [NoTransposeType39938(1)]
+    err_str = @except_str transpose(v)[1,1] MethodError
+    @test occursin("MethodError: no method matching transpose(", err_str)
+    @test occursin("transpose is a linear-algebra operation that applies recursively to elements.", err_str)
+    @test occursin("To permute dimensions of an array, use permutedims.", err_str)
+    v2 = [NoAdjointType39938(1)]
+    err_str = @except_str adjoint(v2)[1,1] MethodError
+    @test occursin("MethodError: no method matching adjoint(", err_str)
+    @test occursin("adjoint is a linear-algebra operation that applies recursively to elements.", err_str)
+    @test occursin("To permute dimensions of an array, use permutedims.", err_str)
 end
 
 import Core: String
@@ -882,10 +899,13 @@ end
 backtrace()
 
 # issue #28442
-@testset "Long stacktrace printing" begin
+bt28442 = let
     f28442(c) = g28442(c + 1)
     g28442(c) = c > 10000 ? (return backtrace()) : f28442(c+1)
-    bt = f28442(1)
+    f28442(1)
+end
+@testset "Long stacktrace printing" begin
+    bt = bt28442
     io = IOBuffer()
     Base.show_backtrace(io, bt)
     output = split(String(take!(io)), '\n')
@@ -900,11 +920,14 @@ backtrace()
     @test lstrip(output[8])[1:7] == "[10003]"
 end
 
-@testset "Long stacktrace printing - nested repeated single frame" begin
+bt28442a = let
     f28442a(n) = n ≤ 0 ? (return backtrace()) : g28442a(n - 1)
     g28442a(n) = 80 > n > 20 ? h28442a(n - 1) : f28442a(n - 1)
     h28442a(n) = n % 10 == 0 ? g28442a(n - 1) : h28442a(n - 1)
-    bt = f28442a(100)
+    f28442a(100)
+end
+@testset "Long stacktrace printing - nested repeated single frame" begin
+    bt = bt28442a
     io = IOBuffer()
     Base.show_backtrace(io, bt)
     output = split(String(take!(io)), '\n')
@@ -939,11 +962,14 @@ end
     @test lstrip(output[21])[1:5] == "[102]"
 end
 
-@testset "Long stacktrace printing - nested cycles" begin
+bt28442b = let
     f28442b(n) = n ≤ 0 ? (return backtrace()) : g28442b(n - 1)
     g28442b(n) = 80 > n > 60 || 40 > n > 20 ? h28442b(n - 1) : f28442b(n - 1)
     h28442b(n) = g28442b(n - 1)
-    bt = f28442b(100)
+    f28442b(100)
+end
+@testset "Long stacktrace printing - nested cycles" begin
+    bt = bt28442b
     io = IOBuffer()
     Base.show_backtrace(io, bt)
     output = split(String(take!(io)), '\n')
@@ -981,11 +1007,14 @@ end
     @test lstrip(output[21])[1:5] == "[102]"
 end
 
-@testset "Long stacktrace printing - cycle longer than two frames" begin
+bt59999 = let
     f59999(c) = g59999(c + 1)
     g59999(c) = h59999(c + 1)
     h59999(c) = c > 10000 ? (return backtrace()) : f59999(c + 1)
-    bt = f59999(1)
+    f59999(1)
+end
+@testset "Long stacktrace printing - cycle longer than two frames" begin
+    bt = bt59999
     io = IOBuffer()
     Base.show_backtrace(io, bt)
     output = split(String(take!(io)), '\n')
@@ -1038,7 +1067,8 @@ end
     output0 = split(String(take!(io)), '\n')
     function getline(output)
         idx = findfirst(str->occursin("getbt", str), output)
-        return parse(Int, match(r":(\d*)$", output[idx+1]).captures[1])
+        # (the location may end in a column: `file:line:col`)
+        return parse(Int, match(r":(\d+)(?::\d+)?$", output[idx+1]).captures[1])
     end
     @test getline(outputc) == getline(output0) + 2
 end
@@ -1173,6 +1203,13 @@ end
                               "with the module it should come from.")
     @test_throws expected_message X.x
 end
+
+redirect_stdio(stderr=devnull) do
+    @eval module ImportedUndef
+        using Base: imported_undefined_binding_60227
+    end
+end
+@test_throws "Suggestion: this global was imported from `Base.imported_undefined_binding_60227` but not assigned a value." Core.eval(ImportedUndef, :imported_undefined_binding_60227)
 
 # Module for UndefVarError world age testing
 module TestWorldAgeUndef end
@@ -1317,6 +1354,16 @@ end
                          ("__require", "loading.jl"), ("require", "loading.jl"),
                          ("eval_import_path", "module.jl"), ("_eval_using", "module.jl"),
                          ("top-level scope", "none")])) == ["require", "top-level scope"]
+
+    # the same with the frames of a real error
+    for ex in (:(using NotAPackage52988), :(import NotAPackage52988: a))
+        bt = try
+            Core.eval(Main, ex)
+        catch
+            catch_backtrace()
+        end
+        @test funcs(Base.process_backtrace(stacktrace(bt)))[1:2] == ["require", "top-level scope"]
+    end
 
     # user code that errors while the package is being loaded must be kept
     @test funcs(process([("inner", "BadPkg.jl"), ("top-level scope", "BadPkg.jl"),
@@ -1839,4 +1886,11 @@ end
     @test !occursin("Hint:", sprint(showerror, try typeassert(Int64, UnionAll) catch e; e end))
     @test_throws ErrorException("too many parameters for type `Array`: expected 2, got 4") Array{1,2,3,4}
     @test_throws ErrorException("too many parameters for type `BitArray`: expected 1, got 2") BitArray{1,2}
+end
+
+@testset "showerror_nostdio prints the message literally" begin
+    code = """Base.showerror_nostdio(ErrorException("boom"), "100%% full")"""
+    err = IOBuffer()
+    run(pipeline(`$(Base.julia_cmd()) --startup-file=no -e $code`; stderr=err))
+    @test occursin("100%% full:", String(take!(err)))
 end

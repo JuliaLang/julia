@@ -694,7 +694,7 @@ end
 if !Sys.iswindows() || Sys.windows_version() >= Sys.WINDOWS_VISTA_VER
     @test islink(dirlink) == true
     @test isdir(dirlink) == true
-    @test readlink(dirlink) == subdir * (Sys.iswindows() ? "\\" : "")
+    @test readlink(dirlink) == subdir
 end
 
 # rm recursive TODO add links
@@ -2084,6 +2084,16 @@ end
             out = joinpath(q, "link", "..", "out")
             @test cp(q, out) == out
             @test isfile(joinpath(dir, "elsewhere", "out", "f"))
+        end
+        if Sys.islinux()
+            # a source that exists but cannot be resolved (#64807)
+            p = Pipe()
+            Base.link_pipe!(p)
+            close(p.in)
+            out = joinpath(dir, "frompipe")
+            @test cp("/proc/self/fd/$(reinterpret(Cint, Base._fd(p.out)))", out; follow_symlinks=true) == out
+            @test isfile(out)
+            close(p)
         end
     end
 end

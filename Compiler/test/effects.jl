@@ -16,6 +16,41 @@ end
     nothing
 end
 
+# Splatting an `Array` or `Memory` reads its elements: an `#undef` element throws
+# `UndefRefError`, and the result depends on the current contents
+splat_any(xs...) = xs
+splat_one(x) = x
+for T in (Vector{Any}, Memory{Any}, Vector{Vector{Float64}}, Vector{Union{}},
+          Vector{Some{Any}}, # stored inline, but with a pointer that can be `#undef`
+          AtomicMemory{Union{Int,Nothing}}, GenericMemory{K,Union{Int,Nothing}} where K)
+    @test !Compiler.is_nothrow(Base.infer_effects(a -> splat_any(a...), (T,)))
+end
+for T in (Vector{Int}, Memory{Int}, AtomicMemory{Int}, Vector{Union{Int,Nothing}})
+    @test Compiler.is_nothrow(Base.infer_effects(a -> splat_any(a...), (T,)))
+    @test !Compiler.is_consistent(Base.infer_effects(a -> splat_any(a...), (T,)))
+end
+@test UndefRefError <: Base.infer_exception_type(a -> splat_one(a...), (Vector{Vector{Float64}},))
+splat_undef_unused() = (splat_any(Vector{Any}(undef, 1)...); nothing)
+@test !fully_eliminated(splat_undef_unused, ())
+@test_throws UndefRefError splat_undef_unused()
+const SPLAT_GLOBAL = Any[1]
+@test !Compiler.is_consistent(Base.infer_effects(() -> splat_one(SPLAT_GLOBAL...), ()))
+
+# `memoryrefget` throws `UndefRefError` for an `#undef` element: atomic memory boxes isbits
+# unions, so they can be `#undef` there
+for (T, order) in ((MemoryRef{Any}, :not_atomic), (MemoryRef{Some{Any}}, :not_atomic),
+                   (Core.AtomicMemoryRef{Any}, :monotonic),
+                   (Core.AtomicMemoryRef{Union{Int,Nothing}}, :monotonic))
+    argtypes = Any[T, Core.Const(order), Core.Const(false)]
+    @test !Compiler.builtin_nothrow(Compiler.fallback_lattice, Core.memoryrefget, argtypes, Any)
+end
+for (T, order) in ((MemoryRef{Int}, :not_atomic), (MemoryRef{Union{Int,Nothing}}, :not_atomic),
+                   (Core.AtomicMemoryRef{Int}, :monotonic))
+    argtypes = Any[T, Core.Const(order), Core.Const(false)]
+    @test Compiler.builtin_nothrow(Compiler.fallback_lattice, Core.memoryrefget, argtypes, Any)
+end
+@test UndefRefError <: Base.infer_exception_type(m -> m[1], (AtomicMemory{Union{Int,Nothing}},))
+
 # Test that effect modeling for return_type doesn't incorrectly pick
 # up the effects of the function being analyzed
 f_throws() = error()
@@ -145,6 +180,144 @@ end
 @test fully_eliminated(recur_termination2x)
 @test fully_eliminated() do; recur_termination2x(); end
 
+# the override of one method in a cycle covers the other cycle members it calls,
+# also for the other callers of the cycle
+Base.@assume_effects :terminates_globally function recur_termination31(x::Int)
+    x > 0 || return 0
+    return recur_termination32(x)
+end
+function recur_termination32(x::Int)
+    while x > 100
+        x -= 1
+    end
+    return recur_termination33(x - 1)
+end
+recur_termination33(x::Int) = recur_termination31(x)
+@test Compiler.is_terminates(Base.infer_effects(x -> recur_termination33(x), (Int,)))
+@test !Compiler.is_terminates(Base.infer_effects(x -> recur_termination32(x), (Int,)))
+
+global recur_consistent_state::Int = 0
+Base.@assume_effects :consistent function recur_consistent1(x::Int)
+    x > 0 || return 0
+    return recur_consistent2(x)
+end
+recur_consistent2(x::Int) = recur_consistent3(recur_consistent_state == 0 ? x - 1 : x - 2)
+recur_consistent3(x::Int) = recur_consistent1(x)
+@test Compiler.is_consistent(Base.infer_effects(x -> recur_consistent3(x), (Int,)))
+@test !Compiler.is_consistent(Base.infer_effects(x -> recur_consistent2(x), (Int,)))
+
+# and so does a call-site override
+recur_callsite1(x::Int) = x > 0 ? (Base.@assume_effects :terminates_globally recur_callsite2(x)) : 0
+function recur_callsite2(x::Int)
+    while x > 100
+        x -= 1
+    end
+    return recur_callsite1(x - 1)
+end
+@test Compiler.is_terminates(Base.infer_effects(x -> recur_callsite1(x), (Int,)))
+
+# the effects of a cycle member must not make a call into it look safer than it is:
+# this call throws a `MethodError` unless `length(xs) == 1`
+Base.@assume_effects :removable recur_removable1(x::Int) = x > 0 ? recur_removable2(Int[x - 1]) : nothing
+function recur_removable2(xs::Vector{Int})
+    recur_removable1(xs...)
+    return nothing
+end
+recur_removable3(xs::Vector{Int}) = recur_removable2(xs)
+@test !Compiler.is_nothrow(Base.infer_effects(recur_removable3, (Vector{Int},)))
+@test !fully_eliminated(recur_removable3, (Vector{Int},))
+
+# a taint that a cycle member only acquires after another member has called it still
+# reaches that caller, and the flags of its call
+global recur_late_state::Int = 0
+Base.@assume_effects :terminates_globally function recur_late1(x::Int)
+    x > 0 || return 0
+    recur_late2(x - 1)
+    global recur_late_state = x
+    return 0
+end
+recur_late2(x::Int) = (recur_late1(x); 0)
+recur_late3(x::Int) = recur_late2(x)
+Base.infer_effects(x -> recur_late1(x), (Int,)) # start the cycle at `recur_late1`
+@test !Compiler.is_effect_free(Base.infer_effects(recur_late3, (Int,)))
+@test !fully_eliminated(recur_late3, (Int,))
+
+# and so does a frame that calls itself
+const recur_self_count = Ref(0)
+Base.@assume_effects :terminates_globally function recur_self(x::Int)
+    x > 0 || return 0
+    recur_self(x - 1)
+    recur_self_count[] += 1
+    return 0
+end
+@test any(isinvoke(:recur_self), only(Base.code_typed(recur_self, (Int,)))[1].code)
+
+# a `:terminates_globally` caller lets an unused call into another cycle member be removed
+Base.@assume_effects :terminates_globally function recur_dce1(x::Int)
+    x > 0 || return 0
+    recur_dce2(x - 1)
+    return x
+end
+recur_dce2(x::Int) = (recur_dce1(x); 0)
+# (`recur_dce1` is inlined here, and then nothing is left to call)
+@test !any(x -> Meta.isexpr(x, :invoke), only(Base.code_typed(x -> recur_dce1(x), (Int,)))[1].code)
+
+# an `@inbounds` call keeps such a taint of `:noub`, rather than taking on the callee's
+# `:noub_if_noinbounds` override (`recur_noub_taint` keeps the return and exception types,
+# which would revisit the call)
+Base.@assume_effects :nothrow :terminates_globally recur_noub_taint() =
+    (Base.llvmcall("ret void", Cvoid, Tuple{}); nothing)
+Base.@assume_effects :noub_if_noinbounds function recur_noub1(x::Int)
+    x > 0 || return 0
+    recur_noub2(x - 1)
+    recur_noub_taint()
+    return 0
+end
+recur_noub2(x::Int) = (@inbounds recur_noub1(x); 0)
+recur_noub3(x::Int) = recur_noub2(x)
+Base.infer_effects(x -> recur_noub1(x), (Int,)) # start the cycle at `recur_noub1`
+@test Base.infer_effects(recur_noub3, (Int,)).noub === Compiler.ALWAYS_FALSE
+
+# while a `Base.@propagate_inbounds` caller leaves it conditional on its own caller
+Base.@assume_effects :noub_if_noinbounds function recur_noub_prop1(x::Int)
+    x > 0 || return 0
+    recur_noub_prop2(x - 1)
+    recur_noub_taint()
+    return 0
+end
+Base.@propagate_inbounds recur_noub_prop2(x::Int) = (recur_noub_prop1(x); 0)
+Base.@propagate_inbounds recur_noub_prop3(x::Int) = recur_noub_prop2(x)
+Base.infer_effects(x -> recur_noub_prop1(x), (Int,)) # start the cycle at `recur_noub_prop1`
+@test Base.infer_effects(recur_noub_prop3, (Int,)).noub === Compiler.NOUB_IF_NOINBOUNDS
+
+# a frame that calls itself under `@inbounds` turns the conditional `:noub` it only
+# acquires after that call into a taint, as a cycle would
+Base.@assume_effects :noub_if_noinbounds :nothrow :terminates_globally recur_noub_cond_taint() =
+    (Base.llvmcall("ret void", Cvoid, Tuple{}); nothing)
+Base.@propagate_inbounds function recur_noub_self(x::Int)
+    x > 0 || return 0
+    @inbounds recur_noub_self(x - 1)
+    recur_noub_cond_taint()
+    return 0
+end
+@test Base.infer_effects(x -> recur_noub_self(x), (Int,)).noub === Compiler.ALWAYS_FALSE
+
+# without overrides, a taint that a cycle member acquires late reaches all members, also
+# those that only call it through others
+function recur_reach1(x::Int)
+    x > 0 || return 0
+    recur_reach2(x - 1)
+    recur_noub_taint()
+    return 0
+end
+recur_reach2(x::Int) = (recur_reach3(x); 0)
+recur_reach3(x::Int) = (recur_reach1(x); 0)
+Base.infer_effects(x -> recur_reach1(x), (Int,)) # start the cycle at `recur_reach1`
+for f in (recur_reach1, recur_reach2, recur_reach3)
+    effects = Base.infer_effects(x -> f(x), (Int,))
+    @test !Compiler.is_noub(effects) && !Compiler.is_effect_free(effects)
+end
+
 # anonymous function support for `@assume_effects`
 @test fully_eliminated() do
     map((2,3,4)) do x
@@ -163,6 +336,11 @@ end
 # control flow backedge should taint `terminates`
 @test Base.infer_effects((Int,)) do n
     for i = 1:n; end
+end |> !Compiler.is_terminates
+@test Base.infer_effects((Bool,)) do c
+    c && return 1
+    @label L
+    @goto L
 end |> !Compiler.is_terminates
 
 # interprocedural-recursion should taint `terminates` **appropriately**
@@ -519,6 +697,19 @@ end |> !Compiler.is_nothrow
 @test Base.infer_effects((Some{Any},Any)) do some, boundscheck
     getfield(some, 1, :not_atomic, boundscheck)
 end |> !Compiler.is_nothrow
+mutable struct GetfieldNothrowAtomic; @atomic x::Int; end
+@test Base.infer_effects((GetfieldNothrowAtomic,)) do a
+    getfield(a, 1, :not_atomic, false)
+end |> !Compiler.is_nothrow
+@test Base.infer_effects((GetfieldNothrowAtomic,)) do a
+    getfield(a, 1, false)
+end |> Compiler.is_nothrow
+@test Base.infer_effects((GetfieldNothrowAtomic,)) do a
+    getfield(a, :x)
+end |> Compiler.is_nothrow
+@test Base.infer_effects((Tuple{Vararg{Int}},Int)) do t, i
+    getfield(t, i, :not_atomic, false)
+end |> Compiler.is_nothrow
 
 @test Compiler.is_consistent(Base.infer_effects(setindex!, (Base.RefValue{Int}, Int)))
 
@@ -995,6 +1186,39 @@ end
 @eval new_typeeq_rep(T::Type{NewTypeEqRep{Int}}, x::Int) = ($(Expr(:new, :T, :x)); nothing)
 @eval splatnew_typeeq_rep(T::Type{NewTypeEqRep{Int}}, x::Int) = ($(Expr(:splatnew, :T, :((x,)))); nothing)
 @eval splatnew_const_typeeq_rep(T::Type{NewTypeEqRep{Int}}) = ($(Expr(:splatnew, :T, :((1,)))); nothing)
+# `Tuple` parameter validity and layout
+tuple_apply_nothrow(f, @nospecialize(argtypes...)) = Compiler.is_nothrow(Base.infer_effects(x -> (f(x); nothing), argtypes))
+@test tuple_apply_nothrow(x -> Tuple{x, Vararg{Int}}, Type{AbstractVector{<:Real}})
+@test tuple_apply_nothrow(x -> Tuple{x}, Union{Symbol, Int})
+@test !tuple_apply_nothrow(x -> Tuple{x}, Type{<:Integer})        # `Union{}`
+@test !tuple_apply_nothrow(x -> Tuple{x}, Core.TypeofBottom)
+@test !tuple_apply_nothrow(x -> Tuple{x}, String)
+@test !tuple_apply_nothrow(x -> Tuple{Vararg{Int}, x}, Type{AbstractVector{<:Real}})
+@test !tuple_apply_nothrow(x -> Tuple{x, Vararg{Union{}, 1}}, Type{AbstractVector{<:Real}})
+# 2049 homogeneous 16-byte vector elements require 65536-byte alignment.
+const V66129 = VecElement{UInt128}
+function tuple_layout_66129(b::Bool)
+    x = b ? V66129 : Int
+    Tuple{x, x, Vararg{V66129, 2047}}
+    return 42
+end
+@test !Compiler.is_nothrow(Base.infer_effects(tuple_layout_66129, (Bool,)))
+@test_throws "alignment out of bounds" tuple_layout_66129(true)
+@test tuple_layout_66129(false) == 42
+@test !tuple_apply_nothrow(x -> Tuple{x, Vararg{V66129, 2048}}, Type{>:V66129})
+@test !tuple_apply_nothrow(b -> Tuple{b ? V66129 : Int, Vararg{V66129, 2048}}, Bool)
+# A nonconcrete spelling of V66129 normalizes to the same concrete field.
+const Alias66129 = VecElement{T} where UInt128<:T<:UInt128
+@test !tuple_apply_nothrow(x -> Tuple{x, Alias66129, Vararg{V66129, 2047}}, Type{>:V66129})
+# a signature that `invoke` has resolved is not built again at run time (#65904)
+invoke_sig(v, xs...) = v[1]
+for f in (v -> invoke(invoke_sig, Tuple{AbstractVector{<:Real}}, v),
+          v -> invoke(invoke_sig, Tuple{Vector{<:Real}}, v),
+          v -> invoke(invoke_sig, Tuple{Vector{<:Real}, Int}, v, 1),
+          v -> invoke(invoke_sig, Tuple{Union{Nothing, Vector{<:Real}}}, v))
+    ci = only(code_typed(f, (Vector{Float64},)))[1]
+    @test !any(x -> Meta.isexpr(x, :call) && x.args[1] == GlobalRef(Core, :apply_type), ci.code)
+end
 # `Core.apply_type(Union, T)` returns `T` itself, which is not necessarily a `DataType`
 @eval Base.@nospecializeinfer apply_union_typeeq_rep(@nospecialize(T::Type{NewTypeEqRep{Int}}), x::Int) =
     ($(Expr(:new, :(Core.apply_type(Union, T)), :x)); nothing)
@@ -1128,6 +1352,17 @@ function isdefined_alias_loop(t::Tuple)
     return s
 end
 @test Compiler.is_nothrow(Base.infer_effects(isdefined_alias_loop, (Tuple{String,String},)))
+
+# ... and when two `@isdefined` results of the same slot merge
+function isdefined_merged(b1::Bool, b2::Bool)
+    if b1
+        x = 1
+    end
+    c = b2 ? @isdefined(x) : @isdefined(x)
+    c && return x
+    return 0
+end
+@test Compiler.is_nothrow(Base.infer_effects(isdefined_merged, (Bool, Bool)))
 
 # Effects of Base.hasfield (#50198)
 hf50198(s) = hasfield(typeof((;x=1, y=2)), s)
@@ -1317,6 +1552,19 @@ callgetfield_inbounds(x, f) = @inbounds callgetfield2(x, f)
 @test Base.infer_effects(callgetfield_inbounds, (Some{Any},Symbol)).noub ===
       Base.infer_effects(callgetfield_inbounds, (Some{Any},Symbol)).noub ===
       Compiler.ALWAYS_FALSE
+# an unchecked `getfield` at an index that may be out of bounds is undefined behavior, not a throw
+uncheckedgetfield(t, i) = getfield(t, i, false)
+@test !Compiler.is_noub(Base.infer_effects(uncheckedgetfield, (Tuple{Int,Int},Int)))
+@test Compiler.is_noub(Base.infer_effects(t -> getfield(t, 2, false), (Tuple{Int,Int},)))
+@test !Compiler.is_noub(Base.infer_effects(t -> getfield(t, 3, false), (Tuple{Int,Int},)))
+@test !Compiler.is_noub(Base.infer_effects(t -> getfield(t, 2, false), (Tuple{Vararg{Int}},)))
+@test !Compiler.is_noub(Base.infer_effects(t -> getfield(t, 2, false), (Union{Tuple{Int},Tuple{Int,Int}},)))
+@test !Compiler.is_noub(Base.infer_effects(uncheckedgetfield, (Some{Int},Symbol)))
+# a field known to exist is checked when it is undefined, and may be read without an order when atomic
+mutable struct UncheckedGetfieldUndef; x::Any; UncheckedGetfieldUndef() = new(); end
+@test Compiler.is_noub(Base.infer_effects(x -> getfield(x, 1, false), (UncheckedGetfieldUndef,)))
+mutable struct UncheckedGetfieldAtomic; @atomic x::Int; end
+@test Compiler.is_noub(Base.infer_effects(x -> getfield(x, :x, false), (UncheckedGetfieldAtomic,)))
 
 # noub modeling for memory ops
 let (memoryrefnew, memoryrefget, const_memoryrefget, memoryref_isassigned, memoryrefset!) =
@@ -1357,6 +1605,14 @@ let (memoryrefnew, memoryrefget, const_memoryrefget, memoryref_isassigned, memor
     @test Compiler.is_noub(builtin_effects(memoryrefset!, Any[MemoryRef,Any,Symbol,Int]))
     @test !Compiler.is_noub(builtin_effects(memoryrefset!, Any[MemoryRef,Any,Symbol,Vararg{Bool}]))
     @test !Compiler.is_noub(builtin_effects(memoryrefset!, Any[MemoryRef,Vararg{Any}]))
+    # the runtime always checks bounds, so folding an unchecked out-of-bounds access
+    # must not turn its undefined behavior into a `:noub` throw
+    let ref = Core.Const(memoryrefnew(Memory{Int}(undef, 0)))
+        @test builtin_effects(memoryrefnew, Any[ref,Core.Const(1),Core.Const(true)]) === Compiler.EFFECTS_THROWS
+        argtypes = Any[ref,Core.Const(1),Core.Const(false)]
+        @test Compiler.builtin_tfunction(Compiler.NativeInterpreter(), memoryrefnew, argtypes, nothing) === Union{}
+        @test !Compiler.is_noub(builtin_effects(memoryrefnew, argtypes))
+    end
     # `:boundscheck` taint should be refined by post-opt analysis
     @test Base.infer_effects() do xs::Vector{Any}, i::Int
         memoryrefget(memoryrefnew(getfield(xs, :ref), i, Base.@_boundscheck), :not_atomic, Base.@_boundscheck)
@@ -1496,6 +1752,23 @@ let; Base.Experimental.@force_compile; func52843(); end
 @test !Compiler.is_consistent(Base.infer_effects(getindex, (UnitRange{Int},Int)))
 @test !Compiler.is_consistent(Base.infer_effects(getindex, (Base.OneTo{Int},Int)))
 
+# the only inconsistent statement reaches the return value through a loop phi
+const post_opt_loop_ref = Ref(1)
+Base.@assume_effects :terminates_locally function post_opt_loop_read(n::Int)
+    r = 0
+    i = 0
+    while i < n
+        r = post_opt_loop_ref[]
+        i += 1
+    end
+    return r
+end
+post_opt_loop_const() = post_opt_loop_read(3)
+@test !Compiler.is_consistent(Base.infer_effects(post_opt_loop_read, (Int,)))
+@test post_opt_loop_const() == 1
+post_opt_loop_ref[] = 2
+@test post_opt_loop_const() == 2
+
 @noinline f53613() = @assert isdefined(@__MODULE__, :v53613)
 g53613() = f53613()
 h53613() = g53613()
@@ -1510,10 +1783,10 @@ global v53613 = nothing
 @test h53613() === nothing
 
 # tuple/svec effects
-@test Base.infer_effects((Vector{Any},)) do xs
+@test Base.infer_effects((Tuple{Vararg{Any}},)) do xs
     Core.tuple(xs...)
 end |> Compiler.is_nothrow
-@test Base.infer_effects((Vector{Any},)) do xs
+@test Base.infer_effects((Tuple{Vararg{Any}},)) do xs
     Core.svec(xs...)
 end |> Compiler.is_nothrow
 
@@ -1799,6 +2072,7 @@ const const_field_effects = ConstFieldEffects("a", "b", C_NULL)
 @test !Compiler.is_consistent(Base.infer_effects(() -> const_field_effects.b, ()))
 abstract type AbstractConstFieldEffects end
 @test !Compiler.is_consistent(Base.infer_effects(x -> getfield(x, 1), (Any,)))
+@test !Compiler.is_immutable_type(Union{Nothing, T} where T)
 @test !Compiler.is_consistent(Base.infer_effects(x -> x.a, (AbstractConstFieldEffects,)))
 # `Memory` and `MemoryRef` data pointers are relocated by staticdata.c
 @test !Compiler.is_consistent(Base.infer_effects(x -> getfield(x, :ptr), (Memory{Int},)))
@@ -1828,3 +2102,108 @@ relocatable_ptr(m) = m.ptr
 @test !any(get_code(c -> getfield(c ? relocatable_refs[1] : relocatable_refs[2], :ptr_or_offset), (Bool,))) do x
     x isa PhiNode && any(v -> v isa Ptr, x.values)
 end
+
+# comparing effects whose `:consistent` conditions differ
+let c(v) = Compiler.Effects(Compiler.EFFECTS_TOTAL; consistent=v)
+    NR = Compiler.CONSISTENT_IF_NOTRETURNED
+    IM = Compiler.CONSISTENT_IF_INACCESSIBLEMEMONLY
+    AF = Compiler.ALWAYS_FALSE
+    @test !Compiler.is_better_effects(c(NR), c(IM))
+    @test !Compiler.is_better_effects(c(IM), c(NR))
+    @test !Compiler.is_better_effects(c(NR | IM), c(IM))
+    @test Compiler.is_better_effects(c(NR), c(NR | IM))
+    @test Compiler.is_better_effects(c(AF), Compiler.Effects(c(AF); nothrow=false))
+end
+
+# `GC.@preserve` markers are effect-free globally, not effect-free if inaccessiblememonly
+let src = code_typed1(x -> GC.@preserve(x, 1), (Vector{Int},); optimize=false)
+    i = findfirst(x -> isexpr(x, :gc_preserve_begin), src.code)::Int
+    @test iszero(src.ssaflags[i] & Compiler.IR_FLAG_EFIIMO)
+end
+
+# `new_opaque_closure` throws on an argument tuple whose arity does not fit the method, on an
+# argument type that is not a tuple `DataType` (a `Type{Tuple{Int}}`-typed value may be a
+# `UnionAll` rep, unlike the result of `Core.apply_type(Tuple, ...)`), and on free type variables
+# in the argument type or the bounds, so it must not be removed
+oc_arity_mismatch() = (Base.Experimental.@opaque Tuple{Int,Int}->_ (x)->x; nothing)
+@eval oc_arity_va() = ($(Expr(:opaque_closure, Tuple{Vararg{Int}}, Union{}, Any, false, :((x)->1))); nothing)
+@test Base.infer_return_type(oc_arity_mismatch, ()) === Union{}
+@test !Compiler.is_nothrow(Base.infer_effects(oc_arity_mismatch, ()))
+@test Base.infer_return_type(oc_arity_va, ()) === Union{}
+@test !Compiler.is_nothrow(Base.infer_effects(oc_arity_va, ()))
+let T = TypeVar(:T)
+    @eval oc_freetv_lb() = ($(Expr(:opaque_closure, Tuple{}, Vector{T}, Any, true, :(()->1))); nothing)
+    @eval oc_freetv_ub() = ($(Expr(:opaque_closure, Tuple{}, Union{}, Vector{T}, true, :(()->1))); nothing)
+    @eval oc_freetv_argt() = ($(Expr(:opaque_closure, Tuple{T}, Union{}, Any, false, :((x)->1))); nothing)
+end
+@eval oc_unionall_argt() = ($(Expr(:opaque_closure, Tuple{Vector{T}} where T, Union{}, Any, true, :((x)->1))); nothing)
+oc_abstract_ub(@nospecialize(T::Type)) = (Base.Experimental.@opaque Tuple{Int}->T (x)->x; nothing)
+@test !fully_eliminated(oc_freetv_lb, ())
+@test !fully_eliminated(oc_freetv_ub, ())
+@test !fully_eliminated(oc_freetv_argt, ())
+@test !fully_eliminated(oc_unionall_argt, ())
+@test !fully_eliminated(oc_abstract_ub, (Type,))
+struct OCArgtHolder; t::Type{Tuple{Int}}; end
+struct OCTypeHolder; t::Type{Int}; end
+@eval oc_typeeq_argt(h::OCArgtHolder) = ($(Expr(:opaque_closure, :(h.t), Union{}, Any, true, :((x)->1))); nothing)
+oc_typeeq_apply_type(h::OCTypeHolder) = (Base.Experimental.@opaque Tuple{h.t}->Int (x)->x; nothing)
+@test !fully_eliminated(oc_typeeq_argt, (OCArgtHolder,))
+@test !any(x -> isexpr(x, :new_opaque_closure), code_typed1(oc_typeeq_apply_type, (OCTypeHolder,)).code)
+oc_valid_dead() = (Base.Experimental.@opaque Tuple{Int}->Int (x)->x; nothing)
+@test fully_eliminated(oc_valid_dead, ())
+oc_valid_va_dead() = (Base.Experimental.@opaque Tuple{Int,Vararg{Int}}->Int (x, ys...)->x; nothing)
+oc_valid_va_fixed_dead() = (Base.Experimental.@opaque Tuple{Int,Int}->Int (ys...)->1; nothing)
+@test fully_eliminated(oc_valid_va_dead, ())
+@test fully_eliminated(oc_valid_va_fixed_dead, ())
+
+# free type variables in an exactly known argument type or bound make `new_opaque_closure`
+# throw, so it is inferred as `Union{}` rather than inferring the closure with them
+let T = TypeVar(:T)
+    @eval oc_freetv_argt_used() = $(Expr(:opaque_closure, Tuple{T}, Union{}, Any, true, :((x)->1)))
+    @eval oc_freetv_apply_type_used() = $(Expr(:opaque_closure, :(Core.apply_type(Tuple, $T)), Union{}, Any, true, :((x)->1)))
+    @eval oc_freetv_va_used() = $(Expr(:opaque_closure, Tuple{Vararg{T}}, Union{}, Any, true, :((xs...)->1)))
+    @eval oc_freetv_lb_used() = $(Expr(:opaque_closure, Tuple{}, Vector{T}, Any, true, :(()->1)))
+    @eval oc_freetv_ub_used() = $(Expr(:opaque_closure, Tuple{}, Union{}, Vector{T}, true, :(()->1)))
+end
+for f in (oc_freetv_argt_used, oc_freetv_apply_type_used, oc_freetv_va_used,
+          oc_freetv_lb_used, oc_freetv_ub_used)
+    @test Base.infer_return_type(f, ()) === Union{}
+    @test !Compiler.is_nothrow(Base.infer_effects(f, ()))
+end
+
+@testset "is_better_effects" begin
+    (; ALWAYS_TRUE, ALWAYS_FALSE) = Compiler
+    # each field's values, from best to worst
+    orders = (
+        :consistent => (ALWAYS_TRUE, Compiler.CONSISTENT_IF_NOTRETURNED, ALWAYS_FALSE),
+        :consistent => (ALWAYS_TRUE, Compiler.CONSISTENT_IF_INACCESSIBLEMEMONLY, ALWAYS_FALSE),
+        :effect_free => (ALWAYS_TRUE, Compiler.EFFECT_FREE_IF_INACCESSIBLEMEMONLY, ALWAYS_FALSE),
+        :reset_safe => (ALWAYS_TRUE, Compiler.RESET_SAFE_IF_INACCESSIBLEMEMONLY, ALWAYS_FALSE),
+        :nothrow => (true, false),
+        :terminates => (true, false),
+        :notaskstate => (true, false),
+        :inaccessiblememonly => (ALWAYS_TRUE, Compiler.INACCESSIBLEMEM_OR_ARGMEMONLY, ALWAYS_FALSE),
+        :noub => (ALWAYS_TRUE, Compiler.NOUB_IF_NOINBOUNDS, ALWAYS_FALSE),
+        :nonoverlayed => (ALWAYS_TRUE, Compiler.CONSISTENT_OVERLAY, ALWAYS_FALSE),
+        :nortcall => (true, false),
+    )
+    total = Compiler.EFFECTS_TOTAL
+    for (field, values) in orders, i in eachindex(values), j in eachindex(values)
+        new = Compiler.Effects(total; field => values[i])
+        old = Compiler.Effects(total; field => values[j])
+        @test Compiler.is_better_effects(new, old) == (i < j)
+    end
+    # better in one field but worse in another is not better
+    @test !Compiler.is_better_effects(Compiler.Effects(total; nothrow=false),
+                                      Compiler.Effects(total; terminates=false))
+end
+
+# a condition that is only a `Bool` the first time around the loop
+function condition_changes_type(k)
+    x = true
+    for _ in 1:k
+        x ? nothing : nothing
+        x = 1
+    end
+end
+@test !Compiler.is_nothrow(Base.infer_effects(condition_changes_type, (Int,)))

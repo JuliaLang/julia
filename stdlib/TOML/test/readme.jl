@@ -282,7 +282,7 @@ str3 = \"\"\"\\
        \"\"\"
 """
 @test roundtrip(str)
-d = @test parse(str)["str1"] == parse(str)["str2"] == parse(str)["str3"]
+@test parse(str)["str1"] == parse(str)["str2"] == parse(str)["str3"]
 
 str = """
 str4 = \"\"\"Here are two quotation marks: \"\". Simple enough.\"\"\"
@@ -299,7 +299,8 @@ str = """
 # "This," she said, "is just a pointless statement."
 str7 = \"\"\"\"This,\" she said, \"is just a pointless statement.\"\"\"\"
 """
-@test_broken parse(str)
+@test roundtrip(str)
+@test parse(str)["str7"] == "\"This,\" she said, \"is just a pointless statement.\""
 
 """
 str5 = \"\"\"Here are three quotation marks: \"\"\".\"\"\"  # INVALID
@@ -346,7 +347,11 @@ apos15 = "Here are fifteen apostrophes: '''''''''''''''"
 # 'That,' she said, 'is still pointless.'
 str = ''''That,' she said, 'is still pointless.''''
 """
-@test_broken parse(str)
+@test roundtrip(str)
+d = parse(str)
+@test d["quot15"] == "Here are fifteen quotation marks: \"\"\"\"\"\"\"\"\"\"\"\"\"\"\""
+@test d["apos15"] == "Here are fifteen apostrophes: '''''''''''''''"
+@test d["str"] == "'That,' she said, 'is still pointless.'"
 
 str = """
 apos15 = '''Here are fifteen apostrophes: ''''''''''''''''''  # INVALID

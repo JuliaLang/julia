@@ -4,6 +4,8 @@ using Test, Random
 
 include("buildkitetestjson.jl")
 
+Sys.isapple() && Libc.Libdl.dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+
 function runtests(name, path, isolate=true; seed=nothing)
     @Base.ScopedValues.with Test.TESTSET_PRINT_ENABLE=>false Test.TEST_RECORD_PASSES=>Base.get_bool_env("CI", false) begin
     # remove all hint_handlers, so that errorshow tests are not changed by which packages have been loaded on this worker already

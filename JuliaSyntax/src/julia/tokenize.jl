@@ -27,7 +27,6 @@ end
 function is_identifier_start_char(c::Char)
     c == EOF_CHAR && return false
     isvalid(c) || return false
-    c == '🢲' && return false  # First divergence from Base.is_id_start_char
     return Base.is_id_start_char(c)
 end
 
@@ -1300,7 +1299,6 @@ K"outer",
 K"primitive",
 K"type",
 K"var",
-K"VERSION"
 ]
 
 const _true_hash = simple_hash("true")

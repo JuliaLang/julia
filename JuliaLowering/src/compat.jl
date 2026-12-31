@@ -1,9 +1,5 @@
 # flisp: dot-operators
-function is_dotted_operator(s::AbstractString)
-    return length(s) >= 2 &&
-        s[1] === '.' && s[2] !== '.' &&
-        Base.isoperator(s[2:end])
-end
+is_dotted_operator(s::AbstractString) = JuliaSyntax.operator_info(s).dotted
 
 # Messy: expr uses a different head for every op `(a op= b)` and `(a .op= b)`.
 # RawGreenNode uses op= and .op= with an extra argument specifying `op`.  The
@@ -182,7 +178,8 @@ end
 split_generated(st::SyntaxTree, gen_part) = @stm st begin
     (_, when=is_leaf(st)||is_quoted(st)) -> st
     [:if [:generated] gen nongen] -> if gen_part
-        @ast(_, st, [:syntaxunquote gen])
+        @ast(_, st, [:syntaxunquote
+            is_flisp_compat(st) ? gen : [:call generated_assert_syntax::value gen]])
     else
         nongen
     end
@@ -326,6 +323,7 @@ function collect_body_meta(st)
             if numchildren(c) == 1
                 isnothing(mmetas) && (mmetas = SyntaxList())
                 push!(mmetas, @mknode(c[1]; head=:symbol))
+                argmeta = nothing # overrides any earlier `@[no]specialize x`
             else
                 isnothing(argmeta) && (argmeta = Dict{String, Symbol}())
                 for id in c[2:end]
@@ -439,8 +437,8 @@ function est_to_dst(ctx::SyntaxCompatContext, st::SyntaxTree)
         # tuple arg should not be converted or desugared
         [:foreigncall [:tuple _...] args...] ->
             @ast _ st [:foreigncall [:foreignsymbol st[1]] args...]
-        [:foreignglobal [:tuple _...]] ->
-            @ast _ st [:foreignglobal [:foreignsymbol st[1]]]
+        [:foreignglobal [:tuple _...] args...] ->
+            @ast _ st [:foreignglobal [:foreignsymbol st[1]] args...]
         ([:call [:identifier] sym args...],
          when=(syntax_name(st[1]) === "ccall" ||
                syntax_name(st[1]) === "cglobal")) -> if head(sym) === :tuple

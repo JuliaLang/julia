@@ -18,6 +18,13 @@ Compiler.may_optimize(::AbsIntOnlyInterp2) = false
 Compiler.transform_result_for_cache(::AbsIntOnlyInterp2, ::Compiler.InferenceResult, edges::Core.SimpleVector) = nothing
 @test Base.infer_return_type(Base.init_stdio, (Ptr{Cvoid},); interp=AbsIntOnlyInterp2()) >: IO
 
+# interpreter with constant propagation disabled
+@newinterp NoConstPropInterp
+Compiler.InferenceParams(::NoConstPropInterp) = Compiler.InferenceParams(; ipo_constant_propagation=false)
+@noinline noconstprop_callee(x::Int) = x == 1 ? 1 : "one"
+@test Base.infer_return_type(() -> noconstprop_callee(1)) === Int
+@test Base.infer_return_type(() -> noconstprop_callee(1); interp=NoConstPropInterp()) === Union{Int,String}
+
 # concrete evaluation of a call returning a const global mutable object should preserve
 # its `:inaccessiblememonly` taint (JuliaLang/julia#64412)
 # Here `getproperty(Issue64412, :live)` is not foldable in general, but const-prop' refines
@@ -228,6 +235,24 @@ end == Val{6}
 @test Base.infer_return_type(; interp=MTOverlayInterp()) do
     Val(gpu_factorial3(3))
 end == Val{6}
+
+# `@consistent_overlay` also covers the overlays it calls when they lead back into a cycle
+# with its callers, as with GPU exception runtimes that use checked conversions
+# (Int32(::Int) -> checked_trunc_sint -> throw_inexacterror) and device intrinsics
+cycle_intrinsic(x) = error("not available on the host")
+@overlay OVERLAY_MT cycle_intrinsic(x::Int) = cycle_convert(x)
+@noinline cycle_throw(x) = throw(ArgumentError("negative"))
+@consistent_overlay OVERLAY_MT @noinline cycle_throw(x) =
+    (cycle_intrinsic(1); throw(ArgumentError("negative")))
+cycle_convert(x::Int) = x < 0 ? cycle_throw(x) : x
+cycle_convert_direct(x::Int) = x < 0 ? cycle_throw(x) : cycle_intrinsic(x)
+# (`collect` keeps constant propagation from folding this, only concrete evaluation can)
+Base.@assume_effects :foldable cycle_foldable(x::Int) = length(collect(1:cycle_convert(x)))
+@test Base.infer_effects(x -> cycle_convert(x), (Int,); interp=MTOverlayInterp()) |> Compiler.is_consistent_overlay
+@test Base.infer_effects(x -> cycle_convert_direct(x), (Int,); interp=MTOverlayInterp()) |> !Compiler.is_consistent_overlay
+@test Base.infer_return_type(; interp=MTOverlayInterp()) do
+    Val(cycle_foldable(42))
+end == Val{42}
 
 # GPUCompiler needs accurate inference through kwfunc with the overlay of `Core.throw_inexacterror`
 # https://github.com/JuliaLang/julia/issues/48097
@@ -627,6 +652,55 @@ let interp = InvokeInterp()
     @test contains(result, "[1] error(::Char, ::Char, ::Char, ::Char)")
 end
 
+# A root inferred with constant arguments is published under an owner of its own, apart
+# from the generic CodeInstance of its MethodInstance and from recursive calls to it.
+@newinterp SeededRootInterp
+const seeded_root_codegen = IdDict{CodeInstance,CodeInfo}()
+Compiler.codegen_cache(::SeededRootInterp) = seeded_root_codegen
+struct SeededRootOwner
+    argtypes::Tuple
+end
+seeded_root_base() = :base
+seeded_root(n::Int) = n == 0 ? seeded_root_base() : (seeded_root(n - 1); n)
+function seeded_root_ci(interp, mi, n, source_mode=Compiler.SOURCE_MODE_NOT_REQUIRED)
+    argtypes = Any[Core.Const(seeded_root), Core.Const(n)]
+    𝕃 = Compiler.typeinf_lattice(interp)
+    defaults = Compiler.matching_cache_argtypes(𝕃, mi)
+    overridden = BitVector(map(i -> !Compiler.is_lattice_equal(𝕃, argtypes[i], defaults[i]),
+                               eachindex(argtypes)))
+    result = Compiler.InferenceResult(mi, argtypes, overridden)
+    owner = SeededRootOwner(Tuple(argtypes))
+    return Compiler.typeinf_ext(interp, result, owner, source_mode), owner
+end
+let interp = SeededRootInterp()
+    mi = Base.method_instance(seeded_root, (Int,))
+    # seeded before the generic MethodInstance is inferred: the recursive call infers
+    # it generically instead of joining the seeded root
+    ci, owner = seeded_root_ci(interp, mi, 1)
+    @test ci isa CodeInstance
+    @test ci.owner === owner
+    @test ci.rettype_const === 1
+    @test ci.max_world == typemax(UInt)
+    generic = get(Compiler.code_cache(interp), mi, nothing)
+    @test generic isa CodeInstance && generic !== ci
+    @test generic.rettype === Union{Int,Symbol}
+    @test seeded_root_ci(interp, mi, 1)[1] === ci
+
+    # seeded with the generic CodeInstance cached, and requiring source
+    ci2, owner2 = seeded_root_ci(interp, mi, 2, Compiler.SOURCE_MODE_GET_SOURCE)
+    @test ci2 !== ci && ci2 !== generic
+    @test ci2.owner === owner2
+    @test ci2.rettype_const === 2
+    @test Compiler.ci_has_source(interp, ci2)
+    @test seeded_root_ci(interp, mi, 2, Compiler.SOURCE_MODE_GET_SOURCE)[1] === ci2
+    @test get(Compiler.code_cache(interp), mi, nothing) === generic
+
+    # invalidated by a callee only the recursion reaches
+    @eval seeded_root_base() = :redefined
+    @test ci.max_world != typemax(UInt)
+    @test ci2.max_world != typemax(UInt)
+end
+
 # Global publication and per-interpreter source/ABI capability are selected separately,
 # including when a winner appears while inference is running.
 @newinterp SourceModeWinnerInterp
@@ -634,6 +708,7 @@ global source_mode_codegen::IdDict{CodeInstance,CodeInfo} = IdDict{CodeInstance,
 Compiler.codegen_cache(::SourceModeWinnerInterp) = source_mode_codegen
 
 source_mode_inadequate_winner(x::Int) = x + 1
+source_mode_inadequate_winner_other(x::Int) = x + 2
 let interp = SourceModeWinnerInterp()
     mi = Base.method_instance(source_mode_inadequate_winner, (Int,))
     inadequate = Core.CodeInstance(mi, Compiler.cache_owner(interp), Int, Any,
@@ -658,6 +733,16 @@ let interp = SourceModeWinnerInterp()
         valid_worlds, Compiler.SOURCE_MODE_ABI) === nothing
     @test Compiler.find_local_cached_ci(interp, mi,
         valid_worlds, Compiler.SOURCE_MODE_ABI) === ci
+    # executable lookups and stores go to the global cache only
+    @test haskey(overlay, mi)
+    @test overlay[mi] === get(overlay, mi, nothing) === inadequate
+    other_mi = Base.method_instance(source_mode_inadequate_winner_other, (Int,))
+    @test !haskey(overlay, other_mi)
+    other = Core.CodeInstance(other_mi, Compiler.cache_owner(interp), Any, Any,
+        nothing, nothing, zero(Int32), UInt(1), typemax(UInt), zero(UInt32),
+        nothing, nothing, Core.svec())
+    overlay[other_mi] = other
+    @test Compiler.code_cache(interp)[other_mi] === other
 
     # JIT compilation uses the local source to compile the ABI-equivalent global
     # winner; the local CI itself remains outside the executable cache.
@@ -765,4 +850,98 @@ using REPL.REPLCompletions: completions
         Base.tls_world_age()::Csize_t)::Ref{Core.MethodInstance}
     Compiler.typeinf_ext_toplevel(interp, mi, Compiler.SOURCE_MODE_NOT_REQUIRED)
     true
+end
+
+# A callee of another owner is compiled along with its caller even if it might not run,
+# as the JIT can only compile native code when it is first called
+@noinline deferred_foreign_callee(x) = x + 1.0
+deferred_foreign_caller(x, c) = c ? deferred_foreign_callee(x) : x
+let interp = InvokeInterp()
+    mi = Base.method_instance(deferred_foreign_caller, (Float64, Bool))
+    ci = Compiler.typeinf_ext_toplevel(interp, mi, Compiler.SOURCE_MODE_ABI)
+    @test invoke(deferred_foreign_caller, ci, 1.0, false) == 1.0
+    @test invoke(deferred_foreign_caller, ci, 1.0, true) == 2.0
+end
+
+# method lookups should be inferred as documented for `findall`, even if the type of the
+# method table view isn't known and packages have defined many views
+struct ViewInterp{V<:Compiler.MethodTableView} <: Compiler.AbstractInterpreter
+    view::V
+end
+Compiler.method_table(interp::ViewInterp) = interp.view
+for View in (:LookupView1, :LookupView2, :LookupView3)
+    @eval struct $View <: Compiler.MethodTableView end
+    @eval Compiler.findall(@nospecialize(sig::Type), ::$View; limit::Int=-1,
+                           include_ambiguous::Bool=false) = nothing
+end
+let f = Compiler.find_union_split_method_matches
+    body = Base.bodyfunction(only(methods(f)))
+    for (f, types, var) in (
+            (Compiler.find_simple_method_matches, (ViewInterp, Type, Int), :matches),
+            (body, (Nothing, typeof(f), ViewInterp, Vector{Any}, Int), :thismatches))
+        src = only(code_typed(f, types; optimize=false))[1]
+        matches = src.slottypes[findfirst(==(var), src.slotnames)]
+        @test Compiler.widenconst(matches) <: Union{Compiler.MethodLookupResult, Nothing}
+    end
+end
+
+# `get_inference_world` returns a `UInt`; asserting that avoids dynamic dispatch through
+# `WorldRange(::UnitRange)` -> `first(::UnitRange)` -> `convert` when `interp` is abstract
+# and packages have defined additional `AbstractInterpreter`s.
+for Interp in (:WorldAgeInterp1, :WorldAgeInterp2, :WorldAgeInterp3, :WorldAgeInterp4)
+    @eval struct $Interp <: Compiler.AbstractInterpreter
+        world::UInt
+    end
+    @eval Compiler.get_inference_world(interp::$Interp) = interp.world
+    @eval Compiler.cache_owner(::$Interp) = nothing
+end
+let
+    function has_call(src::Core.CodeInfo, target; include_invoke::Bool=false)
+        gr = GlobalRef(Compiler, nameof(target))
+        base_gr = GlobalRef(Base, nameof(target))
+        return any(src.code) do stmt
+            if Meta.isexpr(stmt, :call)
+                return stmt.args[1] === gr || stmt.args[1] === base_gr || stmt.args[1] === target
+            elseif include_invoke && Meta.isexpr(stmt, :invoke)
+                return stmt.args[2] === gr || stmt.args[2] === base_gr || stmt.args[2] === target
+            end
+            return false
+        end
+    end
+    typed = code_typed(Compiler.code_cache, (Compiler.AbstractInterpreter,))
+    @test !isempty(typed)
+    for (src, _) in typed
+        @test !has_call(src, Compiler.WorldRange)
+        @test !has_call(src, Compiler.InternalCodeCache)
+    end
+    typed = code_typed(Compiler.method_table, (Compiler.AbstractInterpreter,))
+    @test !isempty(typed)
+    for (src, _) in typed
+        @test !has_call(src, Compiler.InternalMethodTable)
+    end
+    typed = code_typed(Compiler.typeinf_ext, (Compiler.AbstractInterpreter, Core.MethodInstance, UInt8))
+    @test !isempty(typed)
+    for (src, _) in typed
+        @test !has_call(src, Compiler.WorldRange)
+    end
+    @test Compiler.WorldRange(UInt(1):UInt(5)) === Compiler.WorldRange(UInt(1), UInt(5))
+    @test Compiler.WorldRange(1:5) === Compiler.WorldRange(UInt(1), UInt(5))
+    @test Compiler.WorldRange(5:3) === Compiler.WorldRange(UInt(5), UInt(4))
+    src = only(code_typed(Compiler.WorldRange, (UnitRange,)))[1]
+    @test !has_call(src, first; include_invoke=true)
+    @test !has_call(src, last; include_invoke=true)
+end
+
+# a method of a module with inference disabled is cached without being inferred
+module NoInferModule
+Base.Experimental.@compiler_options infer=false
+f(x::Int) = x + 1
+end
+@newinterp NoInferInterp
+let interp = NoInferInterp()
+    mi = Base.method_instance(NoInferModule.f, (Int,))
+    ci = Compiler.typeinf_ext(interp, mi, Compiler.SOURCE_MODE_ABI)
+    @test ci.rettype === Any
+    @test ci.max_world == typemax(UInt)
+    @test get(Compiler.code_cache(interp), mi, nothing) === ci
 end

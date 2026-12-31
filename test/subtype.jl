@@ -625,6 +625,11 @@ function test_old()
     @test Core.TypeEq != (Type{Type{T}} where T)
     @test !((Type{Type{T}} where T) <: Core.TypeEq)
     @test !(DataType <: (Type{Type{T}} where T))
+    # a free `T` stands for one type, so `Type{Type{T}}` then holds one value
+    let T = TypeVar(:T)
+        @test !(Core.TypeEq <: Type{Type{T}})
+        @test Type{Type{T}} <: Core.TypeEq
+    end
     # a `Type{X}` never lies in a single kind, even when instantiated: its
     # members include `UnionAll` spellings such as `Ref{S} where Int<:S<:Int`
     @test !((Type{Ref{T}} where T<:Real) <: DataType)
@@ -1156,6 +1161,25 @@ function test_intersection()
     # tests for robustness after incorrect datatype allocation normalization
     @test typeintersect(Vector{Tuple{T, T} where Number<:T<:Number}, Vector{Tuple{Number, Number}}) === Vector{Tuple{T, T} where Number<:T<:Number}
     @test typeintersect(Vector{Tuple{Number, Number}}, Vector{Tuple{T, T} where Number<:T<:Number}) === Vector{Tuple{Number, Number}}
+
+    # A pinned variable inside an invariant constructor can constrain an outer variable.
+    sig = Tuple{Type{T},Type{Vector{T}}} where T
+    W = Union{A,B} where {A<:Int,B<:Int}
+    @test W == Int && W !== Int
+    for V in (Vector{X} where Int<:X<:Int, Vector{X} where Int<:X<:W)
+        for arg in (Type{V}, Core.TypeEgal{V})
+            @testintersect(Tuple{Any,arg}, sig, Tuple{Type{Int},arg})
+            @testintersect(Tuple{Any,arg}, Tuple{Type{T},Type{Vector{T}}} where T<:AbstractFloat, Bottom)
+        end
+    end
+    @testintersect(Tuple{Any,Core.TypeEgal{Vector{X} where Int<:X<:Real}}, sig, Bottom)
+end
+
+let
+    matches(::Type{T}, ::Type{Vector{T}}) where {T} = true
+    call(r) = matches(r[], Vector{X} where Int<:X<:Int)
+    @test call(Ref{Any}(Int))
+    @test_throws MethodError call(Ref{Any}(String))
 end
 
 function test_intersection_properties()
@@ -3143,6 +3167,15 @@ end
 # stays 0, exercising the static-`body_occurs_inv` check in env_unchanged.
 @test Tuple{NTuple{2,Int}, Int8} <: Tuple{<:Union{NTuple{2,T},Tuple{S,T},Ref{T}}, <:T} where {S,T>:Int}
 
+@testset "saved state of Union choices" begin
+    @test !((Ref{Tuple{Ref{Int},Val{T}}} where Ref{Int}<:T<:Ref{Int}) <: (Ref{Tuple{Union{Ref{U},String},Val{Ref{U}}}} where U))
+    @test (Ref{Tuple{Tuple{T,T},String}} where T) <: (Ref{S} where S<:Union{Tuple{Tuple{V,V} where V,Int},Tuple{Tuple{Any,Any},String}})
+    @test (Tuple{Ref{Tuple{T,T}},Ref{Tuple{T,T}}} where T) <: (Tuple{Ref{S},Ref{U}} where {U,S<:Union{Tuple{V,V} where V,U}})
+    @test Tuple{Ref{Any},Ref{Union{Tuple{Any,Tuple{V,V} where V,Ref},Tuple{Integer,Tuple{Any,Any},Ref{Int}}}}} <: (Tuple{Ref{S},Ref{U}} where {S,U>:Tuple{Int,Tuple{S,S},Ref{Int}}})
+    @test (Ref{Tuple{Tuple{T,T},Union{Int8,Int16,Int32,Int64}}} where T) <: (Ref{S} where S<:Union{Tuple{Tuple{V,V} where V,Any},Tuple{Tuple{Any,Any},Signed}})
+    @test !((Ref{Tuple{T,T}} where Union{Type{Int},Type{Float64}}<:T<:DataType) <: (Ref{S} where S<:(Tuple{V,V} where V)))
+end
+
 # An unused typevar in a method signature's `where` clause must be
 # reported in env at its declared index, not dropped or shifted.
 @test_warn "declares type variable pad but does not use it" @eval f61634(::Type{TW}, ::AbstractArray{T,N}) where {N, T, TW<:Real, pad} = T
@@ -3284,6 +3317,16 @@ typeintersect(Tuple{typeof(convert),
                     Type{B61876{T1,N,R} where {N, R<:(AbstractArray{<:AbstractArray{T1,N},N})}},
                     AbstractArray{T2,N}} where {T1,T2,N})
 
+@testset "variable whose only value makes an invalid type" begin
+    @test Tuple{Ref{Tuple{L}} where L<:Union{}} <: Tuple{Ref{T}} where T
+    @test Tuple{Ref{M} where {L<:Union{}, M<:Tuple{L}}} <: Tuple{Ref{T}} where T
+    @test Tuple{Ref{M} where {L<:Union{}, M>:Tuple{L}}} <: Tuple{Ref{T}} where T
+    @test !(Tuple{Int, Tuple{Ref{M} where M>:Tuple{L}} where L<:Union{}} <: Tuple{T, Tuple{T}} where T)
+    @test !(Tuple{Tuple{Ref{M} where M<:Union{Int,Tuple{L}}} where L<:Union{}, Ref{Ref{Union{}}}} <: Tuple{Tuple{T}, Ref{T}} where T)
+    @test Ref{Tuple{Ref{L}, Union{Int, Tuple{L}}} where L} <:
+        Ref{Union{Tuple{Ref{Union{}}, T}, Tuple{Ref{L}, Union{Int, Tuple{L}}} where L}} where T
+end
+
 # issue #61917: an existential var inside an invariant constructor must not be
 # equated with an outer universal var whose bound is disjoint, e.g. `Ref{Ref{Bar}}`
 # inhabits the LHS but not the RHS, so the `UnionAll`s are not in a subtype relation.
@@ -3351,6 +3394,34 @@ let X = Tuple{Union{Type{Int}, Type{Vector{T}} where T}, Union{Type{Int}, Type{V
     @test typeintersect(X, Y) != Union{}
 end
 
+# elements of a diagonal `Vararg` that are not concrete need not be related
+# to share a concrete supertype
+let Y = (Tuple{Vararg{T}} where T),
+    U = Union{Core.TypeEgal{Int}, Core.TypeEgal{Float64}}
+    for X in (Tuple{Core.TypeEgal{Vector}, Core.TypeEgal{Array}, Type{Matrix}},
+              Tuple{Type{Matrix}, Core.TypeEgal{Vector}, Core.TypeEgal{Array}},
+              Tuple{Type{Matrix}, UnionAll, UnionAll},
+              Tuple{DataType, DataType, U},
+              Tuple{U, DataType, DataType},
+              Tuple{Core.TypeEgal{Int}, Core.TypeEgal{Int}, U},
+              Tuple{DataType, U, Union{Core.TypeEgal{Int}, Core.TypeEgal{String}}})
+        @test X <: Y
+        @test X <: (Tuple{T,T,T} where T)
+        @test obvious_subtype_33136(X, Y) !== false
+    end
+    for X in (Tuple{Core.TypeEgal{Vector}, Core.TypeEgal{Array}, Type{Int}},
+              Tuple{UnionAll, UnionAll, U},
+              Tuple{U, UnionAll, UnionAll},
+              Tuple{Core.TypeEgal{Int}, Core.TypeEgal{Int}, Core.TypeEgal{Vector}},
+              Tuple{Int, Int, Float64})
+        @test !(X <: Y)
+        @test !(X <: (Tuple{T,T,T} where T))
+    end
+    # a concrete element still decides it
+    @test obvious_subtype_33136(Tuple{Int, Int, Float64}, Y) === false
+    @test obvious_subtype_33136(Tuple{Core.TypeEgal{Int}, Core.TypeEgal{Int}, Core.TypeEgal{Vector}}, Y) === false
+end
+
 # issue #62174: envout for tuple element matching must preserve TypeVar
 # identities in hoisted bounds.
 struct P62174{X} end
@@ -3362,6 +3433,21 @@ let X = Tuple{Vector{M62174{D,F,V,A}} where {D,F,V<:P62174{D},A<:P62174{F}}},
     p = v.parameters
     @test p[3].ub.parameters[1] === p[1]
     @test p[4].ub.parameters[1] === p[2]
+end
+
+# a tuple of `TypeEgal`s is not concrete, but has a concrete supertype
+let Y = (Tuple{Vararg{T}} where T)
+    for X in (Tuple{Tuple{Core.TypeEgal{Int}}, Tuple{DataType}},
+              Tuple{Tuple{Int, Tuple{Core.TypeEgal{Int}}}, Tuple{Int, Tuple{DataType}}})
+        @test X <: Y
+        @test X <: (Tuple{T,T} where T)
+        @test obvious_subtype_33136(X, Y) !== false
+    end
+    for X in (Tuple{Tuple{Integer}, Tuple{Int}},
+              Tuple{Tuple{Integer, Core.TypeEgal{Int}}, Tuple{Int, DataType}})
+        @test !(X <: Y)
+        @test obvious_subtype_33136(X, Y) === false
+    end
 end
 
 # Static-parameter values must not contain method variables left unresolved by dependent bounds.
@@ -3421,6 +3507,14 @@ let rejects(@nospecialize(x), @nospecialize(y)) =
     @test rejects(String, Type{Int})
 end
 
+struct ReusedTypeVar{T}
+    a::Tuple{Vararg{T}}
+    b::Tuple{Ref{T},Vararg{T}}
+end
+@testset "typevar bound in two places" begin
+    @test Tuple{Tuple{Int}, Tuple{Ref{Any},Any,Any}} <: Tuple{fieldtype(ReusedTypeVar, :a), fieldtype(ReusedTypeVar, :b)}
+end
+
 # `TypeEgal{T}`: the egality-based dual of `Type{T}`, whose only instance is `T`
 # itself (`===`); free typevars are disallowed
 _typeegal_id(::Type{T}) where {T} = T
@@ -3455,8 +3549,25 @@ _typeegal_id(::Type{T}) where {T} = T
     @test !(Type{Int} <: TE{Int})
     @test Union{} <: TE{Int}
     @test Base.iskindtype(TE)
-    # free typevars are disallowed inside `TypeEgal`, but closed parameters are fine
-    @test_throws TypeError TE{TypeVar(:T)}
+    # a `TypeEgal` parameter may have free typevars (it is the `Core.Typeof` of
+    # every type value), but a binder may not reach into it: the parameter is an
+    # egality key, not a pattern
+    let T = TypeVar(:T)
+        @test_throws TypeError TE{T} # a `TypeVar` is not a type
+        @test Core.Typeof(T) === TypeVar
+        @test Core.Typeof(Vector{T}) === TE{Vector{T}}
+        @test isa(Vector{T}, TE{Vector{T}})
+        @test !isa(Vector{TypeVar(:T)}, TE{Vector{T}})
+        @test Base.has_free_typevars(TE{Vector{T}})
+        @test_throws ErrorException UnionAll(T, TE{Vector{T}})
+        @test_throws ErrorException UnionAll(T, Tuple{T, TE{Vector{T}}})
+        @test_throws ErrorException UnionAll(T, Type{TE{Vector{T}}})
+        @test_throws ErrorException UnionAll(T, Union{Int, TE{Vector{T}}})
+        @test_throws ErrorException UnionAll(T, Tuple{Vararg{TE{Vector{T}}}})
+        @test_throws ErrorException UnionAll(T, Ref{S} where S<:TE{Vector{T}})
+        # a binder over a different variable is fine
+        @test isa(UnionAll(T, Tuple{T, TE{Vector{TypeVar(:S)}}}), UnionAll)
+    end
     @test isa(TE{Vector{S} where S}, TE)
     @test isa(Vector{S} where S, TE{Vector{S} where S})
     # intersection keeps the more-specific `TypeEgal`; wrappers are freshly
@@ -3661,6 +3772,16 @@ end
     end
 end
 
+# a variable bound inside an invariant parameter is diagonal in a tuple there
+let Y = (Val{Tuple{Vararg{T,N}} where T} where N)
+    @test !(Val{Tuple{Any,Any}} <: Y)
+    @test !(Val{Tuple{Int,Int}} <: Y)
+    @test Val{Tuple{Any}} <: Y
+    @test Val{Tuple{T,T} where T} <: Y
+    @test !(Val{Tuple{Any,Any}} <: (Val{Tuple{T,T,Vararg{T,N}} where T} where N))
+    @test !((Pair{Tuple{Any,Any},S} where S) <: (Pair{Tuple{Vararg{T,N}} where T,S} where {N,S}))
+end
+
 # issue #63037
 @testintersect(
     Matrix{S} where S<:(Union{Missing,U} where U<:Number),
@@ -3811,4 +3932,28 @@ struct Q61645{T,S} end
         @test typeintersect(X, Y) === Union{}
         @test typeintersect(Y, X) === Union{}
     end
+end
+
+@testset "intersection requiring T == Tuple{T}" begin
+    @test typeintersect(Tuple{Tuple{T},T} where T, Tuple{Vararg{T}} where T>:Int64) === Union{}
+    @test typeintersect(Tuple{Tuple{T},T,Any} where T, Tuple{S,S,U} where S where U) === Union{}
+end
+
+# issue #65566: each variable of a `Union` member used to be intersected twice, nested
+struct Cache65566{P, M} end
+struct Problem65566{A, B, C, D, E, F, G, H, I, J} end
+let A = Tuple{Problem65566, Int, Union{C1, C2}} where {
+            a1, b1, c1, d1, e1, f1, g1, h1, i1, j1, C1 <: Cache65566{Problem65566{a1, b1, c1, d1, e1, f1, g1, h1, i1, j1}, Int},
+            a2, b2, c2, d2, e2, f2, g2, h2, i2, j2, C2 <: Cache65566{Problem65566{a2, b2, c2, d2, e2, f2, g2, h2, i2, j2}, Int}},
+    B = Tuple{PT, MT, CT} where {PT, MT, CT <: Cache65566{PT, MT}}
+    @test @elapsed(typeintersect(A, B)) < 10
+end
+
+# `obviously_unequal` looks inside `Type{X}`
+let unequal(a, b) = ccall(:jl_obviously_unequal, Cint, (Any, Any), a, b) != 0
+    @test unequal(Type{Int}, Type{Integer})
+    @test unequal(Type{Int}, Type{Union{}})
+    @test !unequal(Type{Int}, Type{Int})
+    @test !unequal(Type{NTuple{N,Int} where N}, Type{Tuple{Vararg{Int}}})
+    @test Type{NTuple{N,Int} where N} == Type{Tuple{Vararg{Int}}}
 end

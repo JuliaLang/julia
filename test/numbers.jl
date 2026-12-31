@@ -4,6 +4,9 @@ using Base.MathConstants
 using Random
 using LinearAlgebra
 
+isdefined(Main, :MSANHelpers) || @eval Main include("testhelpers/MSANHelpers.jl")
+using .Main.MSANHelpers
+
 const ≣ = isequal # convenient for comparing NaNs
 
 @testset "basic booleans" begin
@@ -3041,8 +3044,8 @@ end
 f20065(B, i) = UInt8(B[i])
 @testset "issue 20065" begin
     # f20065 must be called from global scope to exhibit the buggy behavior
-    for B in (Vector{Bool}(undef, 10),
-                Matrix{Bool}(undef, 10,10),
+    for B in (msan_unpoison(Vector{Bool}(undef, 10)),
+                msan_unpoison(Matrix{Bool}(undef, 10,10)),
                 reinterpret(Bool, rand(UInt8, 10)))
         @test all(x-> x <= 1, (f20065(B, i) for i in eachindex(B)))
         for i in 1:length(B)
@@ -3388,6 +3391,13 @@ end
 @testset "irrational special values" begin
     for v ∈ (π, ℯ, γ, catalan, φ)
         @test v === typemin(v) === typemax(v)
+        for x in (NaN, NaN32, big(NaN))
+            @test cmp(v, x) == -1
+            @test cmp(x, v) == 1
+            @test cmp(<, v, x) == cmp(<, x, v) == 0
+            @test cmp(isless, v, x) == -1
+            @test cmp(isless, x, v) == 1
+        end
     end
 end
 
@@ -3430,4 +3440,15 @@ end
             end
         end
     end
+end
+
+@testset "rem and div just below a half with RoundNearestTiesAway" begin
+    for T in (Float16, Float32, Float64, BigFloat), y in (one(T), -one(T))
+        x = -copysign(prevfloat(T(0.5)), y)
+        @test isequal(rem(x, y, RoundNearestTiesAway), x)
+        @test iszero(div(x, y, RoundNearestTiesAway))
+    end
+    x, y = Float16(-2047), Float16(4096)
+    @test isequal(rem(x, y, RoundNearestTiesAway), x)
+    @test iszero(div(x, y, RoundNearestTiesAway))
 end

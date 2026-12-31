@@ -116,8 +116,12 @@ static void jl_prep_sanitizers(void) JL_NOTSAFEPOINT
 
     result = getrlimit(RLIMIT_STACK, &rl);
     if (result == 0) {
-        if (rl.rlim_cur < kStackSize) {
-            rl.rlim_cur = kStackSize;
+        // macOS caps the hard limit slightly below 64MiB.
+        rlim_t target = kStackSize;
+        if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < target)
+            target = rl.rlim_max;
+        if (rl.rlim_cur < target) {
+            rl.rlim_cur = target;
             result = setrlimit(RLIMIT_STACK, &rl);
             if (result != 0) {
                 fprintf(stderr, "setrlimit returned result = %d\n", result);
@@ -163,9 +167,9 @@ static void jl_close_item_atexit(uv_handle_t *handle) JL_CANSAFEPOINT
     case UV_PROCESS:
         // cause Julia to forget about the Process object
         handle->data = NULL;
-        // and make libuv think it is already dead
-        ((uv_process_t*)handle)->pid = 0;
-        // fall-through
+        // and close it without waiting for the child to exit
+        jl_forceclose_uv(handle);
+        break;
     case UV_TTY:
     case UV_UDP:
     case UV_TCP:
@@ -174,7 +178,6 @@ static void jl_close_item_atexit(uv_handle_t *handle) JL_CANSAFEPOINT
     case UV_TIMER:
     case UV_ASYNC:
     case UV_FS_EVENT:
-    case UV_FS_POLL:
     case UV_IDLE:
     case UV_PREPARE:
     case UV_CHECK:
@@ -190,9 +193,23 @@ static void jl_close_item_atexit(uv_handle_t *handle) JL_CANSAFEPOINT
     }
 }
 
+// set while the program runs, if it is to write the image requested by the `--output-*`
+// options once it returns (see `jl_repl_entrypoint`)
+static int compiler_output_pending = 0;
+
+void jl_set_compiler_output_pending(int pending) JL_NOTSAFEPOINT
+{
+    compiler_output_pending = pending;
+}
+
 // cause this process to exit with WEXITSTATUS(exitcode), after waiting to finish all julia, C, and C++ cleanup
 JL_DLLEXPORT void jl_exit(int exitcode)
 {
+    // the image is written when the program returns, not at exit
+    if (exitcode == 0 && compiler_output_pending && jl_module_init_order != NULL) {
+        jl_printf(JL_STDERR, "ERROR: exited before writing the image requested by --output\n");
+        exitcode = 1;
+    }
     jl_atexit_hook(exitcode);
     exit(exitcode);
 }
@@ -226,6 +243,8 @@ JL_DLLEXPORT void jl_raise(int signo)
 #endif
 }
 
+static int jl_image_restored = 0;
+
 JL_DLLEXPORT void jl_atexit_hook(int exitcode) JL_NO_SAFEPOINT_ANALYSIS
 {
     uv_tty_reset_mode();
@@ -233,9 +252,13 @@ JL_DLLEXPORT void jl_atexit_hook(int exitcode) JL_NO_SAFEPOINT_ANALYSIS
     if (jl_atomic_load_relaxed(&jl_all_tls_states) == NULL)
         return;
 
+    // the system image may still be restoring, and its objects are not valid yet
+    // n.b. the libuv cleanup must still run, since it flushes startup errors to stderr
+    jl_module_t *base = jl_image_restored ? jl_base_module : NULL;
+
     jl_task_t *ct = jl_get_current_task();
 
-    if (ct == NULL && jl_base_module) {
+    if (ct == NULL && base) {
         ct = container_of(jl_adopt_thread(), jl_task_t, gcstack);
     }
     else if (ct != NULL) {
@@ -246,10 +269,10 @@ JL_DLLEXPORT void jl_atexit_hook(int exitcode) JL_NO_SAFEPOINT_ANALYSIS
         jl_gc_safepoint_(ct->ptls);
     }
 
-    if (jl_base_module) {
+    if (base) {
         size_t last_age = ct->world_age;
         ct->world_age = jl_get_world_counter();
-        jl_value_t *f = jl_get_global_value(jl_base_module, jl_symbol("_atexit"), ct->world_age);
+        jl_value_t *f = jl_get_global_value(base, jl_symbol("_atexit"), ct->world_age);
         if (f != NULL) {
             jl_value_t **fargs;
             JL_GC_PUSHARGS(fargs, 2);
@@ -270,13 +293,6 @@ JL_DLLEXPORT void jl_atexit_hook(int exitcode) JL_NO_SAFEPOINT_ANALYSIS
         ct->world_age = last_age;
     }
 
-    if (ct && exitcode == 0) {
-        size_t last_age = ct->world_age;
-        ct->world_age = jl_get_world_counter();
-        jl_write_compiler_output();
-        ct->world_age = last_age;
-    }
-
     jl_print_gc_stats(JL_STDERR);
     // an image-generating process instruments the image, not itself
     if (jl_options.code_coverage && !jl_generating_output())
@@ -289,7 +305,7 @@ JL_DLLEXPORT void jl_atexit_hook(int exitcode) JL_NO_SAFEPOINT_ANALYSIS
     JL_STDOUT = (uv_stream_t*) STDOUT_FILENO;
     JL_STDERR = (uv_stream_t*) STDERR_FILENO;
 
-    if (ct)
+    if (ct && jl_image_restored)
         jl_gc_run_all_finalizers(ct);
 
     uv_loop_t *loop = jl_global_event_loop();
@@ -297,7 +313,7 @@ JL_DLLEXPORT void jl_atexit_hook(int exitcode) JL_NO_SAFEPOINT_ANALYSIS
         struct uv_shutdown_queue queue = {NULL, NULL};
         JL_UV_LOCK();
         uv_walk(loop, jl_uv_exitcleanup_walk, &queue);
-        struct uv_shutdown_queue_item *item = queue.first;
+        struct uv_shutdown_queue_item *volatile item = queue.first;
         if (ct) {
             while (item) {
                 JL_TRY {
@@ -334,7 +350,12 @@ JL_DLLEXPORT void jl_atexit_hook(int exitcode) JL_NO_SAFEPOINT_ANALYSIS
     }
     if (loop != NULL) {
         // TODO: consider uv_loop_close(loop) here, before shutdown?
+#ifndef _OS_WINDOWS_
+        // On Windows, this frees global state (such as TLS keys) that other threads may
+        // still be using, or that a starting thread is about to use. The OS reclaims all
+        // of it when the process exits.
         uv_library_shutdown();
+#endif
         // no JL_UV_UNLOCK(), since it is now torn down
     }
     if (ct)
@@ -574,9 +595,6 @@ static NOINLINE void _finish_jl_init_(jl_image_buf_t sysimage, jl_ptls_t ptls, j
 {
     JL_TIMING(JULIA_INIT, JULIA_INIT);
 
-    if (sysimage.kind == JL_IMAGE_KIND_SO)
-        jl_gc_notify_image_load(sysimage.data, sysimage.size);
-
     if (jl_options.cpu_target == NULL)
         jl_options.cpu_target = "native";
     if (jl_options.cpu_target[0] == '\0')
@@ -591,15 +609,17 @@ static NOINLINE void _finish_jl_init_(jl_image_buf_t sysimage, jl_ptls_t ptls, j
     jl_init_codegen();
 
     if (sysimage.kind != JL_IMAGE_KIND_NONE) {
-        // Load the .ji or .so sysimage
         jl_restore_system_image(&parsed_image, sysimage);
+        jl_init_common_symbols();
     }
     else {
         // No sysimage provided, init a minimal environment
+        jl_init_common_symbols();
         jl_init_types();
         jl_global_roots_list = (jl_genericmemory_t*)jl_an_empty_memory_any;
         jl_global_roots_keyset = (jl_genericmemory_t*)jl_an_empty_memory_any;
     }
+    jl_image_restored = 1;
 
     jl_init_flisp();
     jl_init_serializer();
@@ -627,11 +647,6 @@ static NOINLINE void _finish_jl_init_(jl_image_buf_t sysimage, jl_ptls_t ptls, j
     uv_barrier_wait(&thread_init_done);
 
     jl_gc_enable(1);
-
-    // Writing a sysimage infers code and later needs it again to emit it. Keep it
-    // until then; it is dropped again before the image is serialized.
-    if (jl_options.outputo && !jl_options.incremental)
-        jl_set_precompile_keep_ir(1);
 
     if ((sysimage.kind != JL_IMAGE_KIND_NONE) &&
             (!jl_generating_output() || jl_options.incremental) && jl_module_init_order) {
@@ -672,6 +687,11 @@ JL_DLLEXPORT jl_cgparams_t jl_default_cgparams = {
         /* sanitize_memory */ 1,
 #else
         /* sanitize_memory */ 0,
+#endif
+#ifdef _COMPILER_MSAN_ORIGINS_ENABLED_
+        /* sanitize_memory_origins */ 1,
+#else
+        /* sanitize_memory_origins */ 0,
 #endif
 #ifdef _COMPILER_TSAN_ENABLED_
         /* sanitize_thread */ 1,
@@ -786,6 +806,9 @@ JL_DLLEXPORT void jl_init_(jl_image_buf_t sysimage)
     jl_init_engine();
     jl_init_threading();
     jl_init_threadinginfra();
+#ifdef JL_USE_FRAMEHOP
+    jl_unw_init_framehop();
+#endif
     if (jl_options.handle_signals == JL_OPTIONS_HANDLE_SIGNALS_ON)
         jl_install_default_signal_handlers();
 
@@ -800,13 +823,16 @@ JL_DLLEXPORT void jl_init_(jl_image_buf_t sysimage)
         // enable before creating the root task so it gets timings too.
         jl_atomic_fetch_add(&jl_task_metrics_enabled, 1);
     }
-    // Initialize constant objects
-    jl_nothing = jl_gc_permobj(ptls, 0, jl_nothing_type, 0);
-    jl_set_typetagof(jl_nothing, jl_nothing_tag, GC_PERM_BITS);
+    if (sysimage.heap)
+        jl_gc_notify_image_load(sysimage.heap, sysimage.heap_size);
+    int from_image = jl_adopt_image_constants(sysimage);
+    if (!from_image) {
+        jl_nothing = jl_gc_permobj(ptls, 0, jl_nothing_type, 0);
+        jl_set_typetagof(jl_nothing, jl_nothing_tag, GC_PERM_BITS);
+    }
     // warning: this changes `jl_current_task`, so be careful not to call that from this function
     jl_task_t *ct = jl_init_root_task(ptls, stack_lo, stack_hi);
     jl_init_box_caches();
-    jl_init_common_symbols();
 #pragma GCC diagnostic pop
     JL_GC_PROMISE_ROOTED(ct);
     _finish_jl_init_(sysimage, ptls, ct);

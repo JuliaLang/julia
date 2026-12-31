@@ -25,6 +25,8 @@ Inspects the given UUID and returns its version
 
 # Examples
 ```jldoctest
+julia> using UUIDs
+
 julia> uuid_version(uuid4())
 4
 ```
@@ -56,12 +58,12 @@ detail that may change in the future.
 
 # Examples
 ```jldoctest; filter = r"[a-z0-9]{8}-([a-z0-9]{4}-){3}[a-z0-9]{12}"
-julia> using Random
+julia> using Random, UUIDs
 
 julia> rng = MersenneTwister(1234);
 
 julia> uuid1(rng)
-UUID("cfc395e8-590f-11e8-1f13-43a2532b2fa8")
+UUID("7721f454-f79e-11f1-baad-a3ebf6911431")
 ```
 """
 function uuid1(rng::AbstractRNG=Random.RandomDevice())
@@ -108,7 +110,7 @@ detail that may change in the future.
 
 # Examples
 ```jldoctest
-julia> using Random
+julia> using Random, UUIDs
 
 julia> rng = Xoshiro(123);
 
@@ -134,7 +136,7 @@ as specified by [RFC 4122](https://tools.ietf.org/html/rfc4122).
 
 # Examples
 ```jldoctest
-julia> using Random
+julia> using Random, UUIDs
 
 julia> rng = Xoshiro(123);
 

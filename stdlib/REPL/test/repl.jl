@@ -917,6 +917,29 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
     p = open(`$exename -q`, "r+")
     write(p, "1\nexit()\n")
     @test read(p, String) == "1\n"
+
+    # Pasted `pkg>` lines run in a fresh session, before Pkg mode has loaded
+    if !Sys.iswindows()
+        with_fake_pty() do pts, ptm
+            nENV = copy(ENV)
+            nENV["TERM"] = "xterm" # a dumb terminal gets the basic REPL, which has no modes
+            p = run(detach(setenv(`$exename -q --history-file=no`, nENV)), pts, pts, pts, wait=false)
+            Base.close_stdio(pts)
+            readuntil(ptm, "julia> ")
+            timer = kill_timer(60, ptm)
+            write(ptm, "\e[200~pkg> activate --temp\njulia> exit()\n\e[201~")
+            output = readuntil(ptm, "Activating new project at", keep=true)
+            @test endswith(output, "Activating new project at")
+            try
+                read(ptm) # let the child finish writing and exit
+            catch ex
+                (ex isa Base.IOError && ex.code == Base.UV_EIO) || rethrow() # linux reports EIO instead of EOF
+            end
+            wait(p)
+            @test isopen(timer)
+            close(timer)
+        end
+    end
 end # let exename
 
 # issue #19864
@@ -1384,6 +1407,11 @@ end
 # PR 35154
 @test occursin("|=", sprint(show, help_result("|=")))
 @test occursin("broadcast", sprint(show, help_result(".=")))
+
+# Punctuation help covers broadcasting, command literals, and concatenation.
+@test occursin("broadcasting", sprint(show, help_result(".")))
+@test occursin("Surround a command with backticks", sprint(show, help_result("`")))
+@test occursin("concatenated", sprint(show, help_result(";")))
 
 # PR 35277
 @test occursin("identical", sprint(show, help_result("===")))
@@ -2178,6 +2206,15 @@ end
         @test output == "…[printing stopped after displaying 0 bytes; $hint]"
         @test sprint(io -> show(REPL.LimitIO(io, 5), "abc")) == "\"abc\""
         @test_throws REPL.LimitIOException(1) sprint(io -> show(REPL.LimitIO(io, 1), "abc"))
+        # the limit holds for single bytes, and after it was reached
+        let buf = IOBuffer(), io = REPL.LimitIO(buf, 3)
+            for x in (UInt8('a'), "bcd", "efg", UInt8('h'))
+                try write(io, x) catch e; e isa REPL.LimitIOException || rethrow() end
+            end
+            @test String(take!(buf)) == "abc"
+            @test write(REPL.LimitIO(buf, 1), 0x61) == 1
+            @test_throws REPL.LimitIOException(0) write(REPL.LimitIO(buf, 0), 0x61)
+        end
 
         # displaying objects at the REPL sometimes needs access to displaysize, like Dict
         @test displaysize(IOContext(REPL.LimitIO(stdout, 100), stdout)) == displaysize(stdout)
@@ -2555,6 +2592,16 @@ end
     end
 end
 
+@testset "merge_annotations" begin
+    a = Base.AnnotatedString("abc", [(1:1, :face, :red)])
+    b = Base.AnnotatedString("abc", [(2:3, :face, :blue)])
+    merged = REPL.StylingPasses.merge_annotations([a, b])
+    @test merged == Base.AnnotatedString("abc", [(1:1, :face, :red), (2:3, :face, :blue)])
+    # the annotations refer to the indices of the string, so its type is kept
+    merged = REPL.StylingPasses.merge_annotations([Base.AnnotatedString(SubString("abc"))])
+    @test Base.unannotate(merged) isa SubString{String}
+end
+
 # Test find_enclosing_parens boundary conditions and multi-byte handling
 @testset "find_enclosing_parens" begin
     using REPL.StylingPasses: find_enclosing_parens
@@ -2600,8 +2647,8 @@ end
         proj2 = joinpath(tmpdir, "proj2")
         mkpath(proj1)
         mkpath(proj2)
-        write(joinpath(proj1, "Project.toml"), "syntax.julia_version = \"1.13\"\n")
-        write(joinpath(proj2, "Project.toml"), "syntax.julia_version = \"1.14\"\n")
+        write(joinpath(proj1, "Project.toml"), "julia.edition = \"1.13\"\n")
+        write(joinpath(proj2, "Project.toml"), "julia.edition = \"1.14\"\n")
         found_113 = found_114 = false
 
         old_active_project = Base.ACTIVE_PROJECT[]
@@ -2618,7 +2665,7 @@ end
                 readuntil(stdout_read, "julia> ")
 
                 # Check syntax version is 1.13 from proj1
-                write(stdin_write, "(Base.Experimental.@VERSION).syntax\r")
+                write(stdin_write, "VersionNumber(Core.get_edition(Main)...)\r")
                 readuntil(stdout_read, "v\"1.13")
                 found_113 = true
 
@@ -2630,7 +2677,7 @@ end
                 readuntil(stdout_read, "julia> ")
 
                 # Next prompt should use syntax version 1.14 from proj2
-                write(stdin_write, "(Base.Experimental.@VERSION).syntax\r")
+                write(stdin_write, "VersionNumber(Core.get_edition(Main)...)\r")
                 readuntil(stdout_read, "v\"1.14")
                 found_114 = true
 

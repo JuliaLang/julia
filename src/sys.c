@@ -199,6 +199,24 @@ JL_DLLEXPORT int32_t jl_lstat(const char *path, char *statbuf)
     return ret;
 }
 
+#ifdef _OS_WINDOWS_
+// Compare `name` with the case-preserved basename of `path`.
+// Return 1 for a match, 0 for a mismatch or missing entry, and -1 for other lookup errors.
+JL_DLLEXPORT int jl_win_filename_matches(const wchar_t *path, const wchar_t *name) JL_NOTSAFEPOINT
+{
+    WIN32_FIND_DATAW entry;
+    // GetLongPathNameW only resolves case for components that could be 8.3 short names.
+    HANDLE handle = FindFirstFileExW(path, FindExInfoBasic, &entry, FindExSearchNameMatch, NULL, 0);
+    if (handle == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? 0 : -1;
+    }
+    FindClose(handle);
+    // Wildcards in the query cannot match the literal filename in this comparison.
+    return wcscmp(entry.cFileName, name) == 0;
+}
+#endif
+
 JL_DLLEXPORT int32_t jl_fstat(uv_os_fd_t fd, char *statbuf)
 {
     uv_fs_t req;
@@ -300,6 +318,15 @@ JL_DLLEXPORT unsigned long jl_geteuid(void)
     return -1;
 #else
     return geteuid();
+#endif
+}
+
+JL_DLLEXPORT unsigned long jl_getegid(void)
+{
+#ifdef _OS_WINDOWS_
+    return -1;
+#else
+    return getegid();
 #endif
 }
 
@@ -602,12 +629,23 @@ JL_DLLEXPORT const char *jl_precompile_jobserver_create(int ntokens) JL_NOTSAFEP
     uv_mutex_lock(&jl_precompile_jobserver_lock);
     const char *name = NULL;
     if (!JL_PRECOMPILE_JOBSERVER_ACTIVE()) {
-        unsigned counter = ++jl_precompile_jobserver_counter;
 #ifdef _OS_WINDOWS_
-        snprintf(jl_precompile_jobserver_name, sizeof(jl_precompile_jobserver_name),
-                 "jl_pc_%lu_%u", (unsigned long)GetCurrentProcessId(), counter);
-        jl_precompile_jobserver_sem = CreateSemaphoreA(NULL, ntokens, ntokens, jl_precompile_jobserver_name);
+        // Windows reuses PIDs, and the pool of an exited process lives on while any of
+        // its workers still holds it. CreateSemaphore opens such a pool, with whatever
+        // tokens it has left, instead of failing, so move on to a name nobody holds.
+        for (int attempt = 0; attempt < 16; attempt++) {
+            unsigned counter = ++jl_precompile_jobserver_counter;
+            snprintf(jl_precompile_jobserver_name, sizeof(jl_precompile_jobserver_name),
+                     "jl_pc_%lu_%u", (unsigned long)GetCurrentProcessId(), counter);
+            HANDLE sem = CreateSemaphoreA(NULL, ntokens, ntokens, jl_precompile_jobserver_name);
+            if (sem == NULL || GetLastError() != ERROR_ALREADY_EXISTS) {
+                jl_precompile_jobserver_sem = sem;
+                break;
+            }
+            CloseHandle(sem);
+        }
 #else
+        unsigned counter = ++jl_precompile_jobserver_counter;
         // Name must start with '/' and stay short (macOS limits names to ~31 chars).
         snprintf(jl_precompile_jobserver_name, sizeof(jl_precompile_jobserver_name),
                  "/jl_pc_%ld_%u", (long)getpid(), counter);
@@ -872,6 +910,10 @@ JL_DLLEXPORT const char *jl_pathname_for_handle(void *handle) JL_NOTSAFEPOINT
         return NULL;
 
 #ifdef __APPLE__
+    Dl_info dlinfo;
+    if (jl_macho_is_handle(handle) && jl_macho_dladdr(handle, &dlinfo))
+        return dlinfo.dli_fname;
+
     // Iterate through all images currently in memory
     for (int32_t i = _dyld_image_count() - 1; i >= 0 ; i--) {
         // dlopen() each image, check handle.
@@ -982,7 +1024,7 @@ JL_DLLEXPORT const char *jl_pathname_for_symbol(void *symbol) JL_NOTSAFEPOINT
 #elif defined(__APPLE__)
     // dyld reports the real image path (including for the main executable).
     Dl_info info;
-    if (!dladdr(symbol, &info) || !info.dli_fname)
+    if (!jl_macho_dladdr(symbol, &info) && (!dladdr(symbol, &info) || !info.dli_fname))
         return NULL;
     return info.dli_fname;
 #elif defined(__GLIBC__)

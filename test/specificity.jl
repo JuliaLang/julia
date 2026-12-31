@@ -364,6 +364,17 @@ for bottom in (Tuple{Type{T}, Integer, Vector{T}} where T<:Union{},
     @test !args_morespecific(other, bottom)
 end
 
+struct SharedTypeVars{A,B}
+    a::Tuple{Pair{Tuple{A,Ref{A}},Int}}
+    b::Tuple{Pair{Tuple{A,Any},Int}}
+    c::Tuple{Tuple{A,B},B}
+    d::Tuple{Union{Int,Tuple{A,A}},A}
+end
+@testset "types that share a typevar" begin
+    @test args_morespecific(fieldtype(SharedTypeVars, :a), fieldtype(SharedTypeVars, :b))
+    @test !args_morespecific(Union{Tuple{Char}, fieldtype(SharedTypeVars, :c)}, fieldtype(SharedTypeVars, :d))
+end
+
 # requires assertions enabled
 let root = NTuple
     N = root.var

@@ -182,15 +182,15 @@ end
         @test count("zeroext", narrow_call) == (Sys.ARCH === :riscv64 ? 0 : 2)
         bitcast_ir = sprint(io -> code_llvm(io, bitcast17, Tuple{Any};
             debuginfo=:none, optimize=false))
-        @test occursin(r"\bload i24\b", bitcast_ir)
-        # Aggregate elements are still reached at the byte-rounded width. On
-        # 32-bit targets the tuple is returned through sret as a single memcpy
-        # instead, which never materializes the elements.
+        @test occursin(r"\bload i32\b", bitcast_ir)
+        # The elements of a tuple take their full size too. On 32-bit targets
+        # the tuple is returned through sret as a single memcpy instead, which
+        # never materializes the elements.
         if Sys.WORD_SIZE == 64
             tuple_ir = sprint(io -> code_llvm(io, load_tuple17, Tuple{Any};
                 debuginfo=:none, optimize=false))
-            @test occursin(r"\bload \[2 x i24\]", tuple_ir)
-            @test occursin(r"\btrunc i24\b", tuple_ir)
+            @test occursin(r"\bload \[2 x i32\]", tuple_ir)
+            @test occursin(r"\btrunc i32\b", tuple_ir)
         end
     end
 
@@ -472,7 +472,7 @@ let x = UInt63(0xc000_ba98_8765_4321), y = Int63(-1)
 end
 
 # bitsizeof is only defined for primitive types and their instances
-@test Core.bitsizeof(true) == 8
+@test Core.bitsizeof(true) == 1
 @test Core.bitsizeof(C_NULL) == Sys.WORD_SIZE
 for x in (Pair{Int32,Int16}, Tuple{UInt63}, Tuple{}, (), nothing, "abc", :abc, zeros(UInt8, 3),
           Memory{UInt8}(undef, 3), Union{Int8,Int16}, Ptr, Integer, Union{}, DataType)
@@ -668,6 +668,28 @@ end
 
 struct GhostStruct end
 @test unsafe_load(Ptr{GhostStruct}(rand(Int))) === GhostStruct()
+mutable struct EmptyMutable end
+let load_atomic(p) = unsafe_load(p, :sequentially_consistent)
+    @test load_atomic(Ptr{EmptyMutable}(0)) isa EmptyMutable
+end
+
+# `Ptr{Type{Union{}}}` is the same type as `Ptr{typeof(Union{})}`. Test the intrinsics in
+# compiled code and, if the type isn't known, in the runtime.
+for TT in (Ptr{Type{Union{}}}, Ptr)
+    (function (r, x)
+        p = r[]
+        T = Type{Union{}}
+        @test Core.Intrinsics.pointerref(p, 1, 1) === x
+        @test Core.Intrinsics.pointerset(p, x, 1, 1) === p
+        @test_throws TypeError Core.Intrinsics.pointerset(p, nothing, 1, 1)
+        @test Core.Intrinsics.atomic_pointerref(p, :sequentially_consistent) === x
+        @test Core.Intrinsics.atomic_pointerset(p, x, :sequentially_consistent) === p
+        @test Core.Intrinsics.atomic_pointerswap(p, x, :sequentially_consistent) === x
+        @test Core.Intrinsics.atomic_pointermodify(p, Returns(x), nothing, :sequentially_consistent) === Pair{T,T}(x, x)
+        @test Core.Intrinsics.atomic_pointerreplace(p, x, x, :sequentially_consistent, :sequentially_consistent) === ReplaceType{T}((x, true))
+        @test Core.Intrinsics.atomic_pointerreplace(p, nothing, x, :sequentially_consistent, :sequentially_consistent) === ReplaceType{T}((x, false))
+    end)(Ref{TT}(Ptr{Type{Union{}}}(0)), Union{})
+end
 
 # macro to verify and compare the compiled output of an intrinsic with its runtime version
 macro test_intrinsic(intr, args...)
@@ -1071,6 +1093,18 @@ end
     end
     @test _bitcast_trigger(1) === Ptr{Nothing}(0)
     @test _bitcast_trigger(3) === Ptr{Nothing}(0)
+
+@testset "bitcast float <-> pointer" begin
+    # issue #63218: codegen used to emit inttoptr on a float operand and
+    # abort in the LLVM verifier; coerce through an integer like the runtime does
+    ptrbits = 8 * sizeof(Ptr{Cvoid})
+    FT = ptrbits == 64 ? Float64 : Float32
+    UIT = ptrbits == 64 ? UInt64 : UInt32
+    x = Core.bitcast(FT, one(UIT))
+    p = Core.bitcast(Core.LLVMPtr{UInt8,1}, x)
+    y = Core.bitcast(FT, p)
+    @test y === x
+end
 end
 
 # Test unsafe_store! on union values with inline_roots (split representation)
@@ -1168,5 +1202,95 @@ primitive type UIntN256 <: Unsigned 256 end
         for cpu in ("generic", "generic-rv64")
             @test :d in CPUID._cpu_model_features(cpu)
         end
+    end
+end
+
+@testset "Bool has one bit" begin
+    outcome(f, args...) = try Base.invokelatest(f, args...) catch e; typeof(e) end
+    # The runtime function and compiled code have to agree. `args` may start with a type.
+    function check(op::Symbol, args...)
+        T = args[1] isa Type ? args[1:1] : ()
+        x = args[length(T)+1:end]
+        vars = (:a, :b)[1:length(x)]
+        compiled = @eval ($(vars...),) -> Core.Intrinsics.$op($(T...), $(vars...))
+        runtime = getglobal(Core.Intrinsics, op)
+        @test (op, args, outcome(runtime, args...)) === (op, args, outcome(compiled, x...))
+    end
+    for a in (false, true)
+        for op in (:not_int, :neg_int, :ctpop_int, :ctlz_int, :cttz_int)
+            check(op, a)
+        end
+        for op in (:add_int, :sub_int, :mul_int, :and_int, :or_int, :xor_int, :shl_int, :lshr_int,
+                   :ashr_int, :eq_int, :ne_int, :slt_int, :ult_int, :sle_int, :ule_int, :flipsign_int,
+                   :checked_sadd_int, :checked_uadd_int, :checked_ssub_int, :checked_usub_int,
+                   :checked_smul_int, :checked_umul_int, :checked_sdiv_int, :checked_udiv_int,
+                   :checked_srem_int, :checked_urem_int), b in (false, true)
+            check(op, a, b)
+        end
+        for (op, T) in ((:sext_int, Int8), (:zext_int, Int8), (:sitofp, Float64), (:uitofp, Float64))
+            check(op, T, a)
+        end
+    end
+    for (op, x) in ((:trunc_int, 0x03), (:trunc_int, 2), (:fptosi, 0.7), (:fptoui, 0.7))
+        check(op, Bool, x)
+    end
+    # `bitcast` also accepts the byte that a `Bool` is stored in, of which it only takes one bit
+    for (T, x) in ((UInt8, true), (Int8, true), (UInt8, false), (Bool, 0x00), (Bool, 0x01), (Bool, 0x02), (Bool, Int8(-1)))
+        check(:bitcast, T, x)
+    end
+    @test Core.bitcast(UInt8, true) === 0x01
+    @test Core.bitcast(Bool, 0xff) === true
+    # a type with more bits than a `Bool` has, but fewer than it is stored in
+    T, u = TestUInt5, Core.Intrinsics.trunc_int(TestUInt5, 0x15)
+    for (op, args, result) in ((:zext_int, (T, true), Core.Intrinsics.trunc_int(T, 0x01)),
+                               (:trunc_int, (Bool, u), true),
+                               (:trunc_int, (T, true), ErrorException),
+                               (:zext_int, (Bool, u), ErrorException),
+                               (:bitcast, (T, true), ErrorException),
+                               (:bitcast, (Bool, u), ErrorException))
+        check(op, args...)
+        @test outcome(getglobal(Core.Intrinsics, op), args...) === result
+        # Inference must not remove an unused call that throws.
+        discard = @eval x -> (Core.Intrinsics.$op($(args[1]), x); :ok)
+        @test outcome(discard, args[2]) === (result === ErrorException ? result : :ok)
+    end
+    # Its unused bits are no padding, unlike those of any other type.
+    OneBit = @eval module $(gensym())
+        primitive type Bool 1 end
+    end
+    @test !Base.datatype_haspadding(Bool)
+    @test Base.datatype_haspadding(OneBit.Bool)
+end
+
+primitive type UnusedBits5 5 end
+struct UnusedBitsField{T}; x::T; end
+mutable struct UnusedBitsUnion{T}; x::Union{T,Nothing}; end
+@testset "stores zero the unused bits" begin
+    T = UnusedBits5
+    x = Core.Intrinsics.trunc_int(T, 0x03)
+    firstbyte(r) = GC.@preserve r unsafe_load(Ptr{UInt8}(pointer_from_objref(r)))
+    dirty(r) = (GC.@preserve r unsafe_store!(Ptr{UInt8}(pointer_from_objref(r)), 0xe3); r)
+    @noinline to_tuple!(to, from) = (to[] = (from[].x, 7); to)
+    @noinline to_union!(to, from) = (to.x = from[].x; to)
+    @noinline copy_union!(to, from) = (to.x = from.x; to)
+    @noinline to_pointer!(to, from) = (GC.@preserve to unsafe_store!(Ptr{T}(pointer_from_objref(to)), from[].x); to)
+    from = dirty(Ref(UnusedBitsField{T}(x)))
+    @test firstbyte(to_tuple!(Ref((x, 0)), from)) === 0x03
+    @test firstbyte(to_union!(UnusedBitsUnion{T}(nothing), from)) === 0x03
+    @test firstbyte(copy_union!(UnusedBitsUnion{T}(nothing), dirty(UnusedBitsUnion{T}(x)))) === 0x03
+    @test firstbyte(to_pointer!(Ref(x), from)) === 0x03
+end
+
+primitive type UnusedBits24 24 end # the padding is a whole byte
+@testset "storing a returned tuple zeroes the padding of its elements" begin
+    @noinline tuple2(r) = (r[], r[])
+    @noinline store!(v, r) = (v[1] = tuple2(r); nothing)
+    v = Memory{NTuple{2,UnusedBits24}}(undef, 1)
+    GC.@preserve v begin
+        p = Ptr{UInt32}(pointer(v))
+        unsafe_store!(p, 0xffffffff, 1)
+        unsafe_store!(p, 0xffffffff, 2)
+        store!(v, Ref(Core.Intrinsics.trunc_int(UnusedBits24, 0x00123456)))
+        @test (unsafe_load(p, 1), unsafe_load(p, 2)) === (0x00123456, 0x00123456)
     end
 end

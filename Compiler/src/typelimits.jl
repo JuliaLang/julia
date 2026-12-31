@@ -371,7 +371,7 @@ const issimpleenoughtupleelem = issimpleenoughtype
 
 function n_initialized(t::Const)
     nf = nfields(t.val)
-    return something(findfirst(i::Int->!isdefined(t.val,i), 1:nf), nf+1)-1
+    return something(findfirst(i::Int->field_undef(t,i)!==false, 1:nf), nf+1)-1
 end
 function n_initialized(pstruct::PartialStruct)
     undefs = _getundefs(pstruct)
@@ -568,8 +568,13 @@ end
         if is_same_conditionals(typea, typeb)
             thentype = tmerge(widenlattice(lattice), typea.thentype, typeb.thentype)
             elsetype = tmerge(widenlattice(lattice), typea.elsetype, typeb.elsetype)
+            isdefined = typea.isdefined & typeb.isdefined
             if thentype !== elsetype
-                return Conditional(typea.slot, typea.ssadef, thentype, elsetype)
+                return Conditional(typea.slot, typea.ssadef, thentype, elsetype; isdefined)
+            elseif isdefined
+                # an `@isdefined` result still refines the slot when both branches have the same type
+                typea.thentype === thentype && typea.elsetype === elsetype && return typea
+                return Conditional(typea.slot, typea.ssadef, thentype, elsetype; isdefined)
             end
         end
         val = maybe_extract_const_bool(typea)
@@ -709,27 +714,9 @@ end
                 end
             end
             fields[i] = tyi
-            if typea isa PartialStruct
-                aundefᵢ = _getundefs(typea)[i]
-                if typeb isa PartialStruct
-                    if aundefᵢ === _getundefs(typeb)[i]
-                        undefs[i] = aundefᵢ
-                    end
-                else
-                    if aundefᵢ === !isdefined(typeb.val, i)
-                        undefs[i] = aundefᵢ
-                    end
-                end
-            elseif typeb isa PartialStruct
-                bundefᵢ = _getundefs(typeb)[i]
-                if !isdefined(typea.val, i) === bundefᵢ
-                    undefs[i] = bundefᵢ
-                end
-            else
-                aundefᵢ = isdefined(typea.val, i)
-                if aundefᵢ === isdefined(typeb.val, i)
-                    undefs[i] = !aundefᵢ
-                end
+            undefᵢ = field_undef(typea, i)
+            if undefᵢ === field_undef(typeb, i)
+                undefs[i] = undefᵢ
             end
             if !anyrefine
                 anyrefine = has_nontrivial_extended_info(𝕃, tyi) || # extended information

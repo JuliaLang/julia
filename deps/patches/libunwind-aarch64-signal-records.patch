@@ -1,0 +1,41 @@
+aarch64: stop at malformed signal frame records
+https://github.com/libunwind/libunwind/commit/149aab29bc0fc7fc3ebb7c0ad3ca1fbf7dadb59c
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gregory LEOCADIE <gregory.leocadie@datadoghq.com>
+Date: Tue, 24 Nov 2026 07:58:40 +0000
+Subject: [PATCH] aarch64: stop at malformed signal frame records
+
+get_sve_vl_signal_loc() walks the records in the reserved area of the
+sigcontext. It moves to the next record by adding the size of the
+current one. A record with a size of 0 never moves, so unw_step()
+loops forever. This happens when the unwinder decodes something that
+is not a real signal frame, for example after a wrong CFA.
+
+The kernel only writes records whose size is a non-zero multiple of
+16 bytes. Return an error for any other size.
+
+(cherry picked from commit 149aab29bc0fc7fc3ebb7c0ad3ca1fbf7dadb59c)
+
+Backport to 1.8.4: dropped the test.
+---
+ src/aarch64/Gstep.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/aarch64/Gstep.c b/src/aarch64/Gstep.c
+index b961573e..f37b6f8b 100644
+--- a/src/aarch64/Gstep.c
++++ b/src/aarch64/Gstep.c
+@@ -488,6 +488,12 @@ get_sve_vl_signal_loc (struct dwarf_cursor* dwarf, unw_word_t sc_addr)
+             /* Don't care about any of the other sections */
+             break;
+         }
++
++      /* Every record the kernel writes is a non-zero multiple of 16 bytes.
++         Anything else is not a signal frame, and a size of 0 would loop
++         here forever.  */
++      if (size < 16 || (size % 16) != 0)
++        return -UNW_EUNSPEC;
+    }
+    return 1;
+ }

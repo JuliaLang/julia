@@ -56,10 +56,10 @@ precompile(Tuple{typeof(Base.in!), Tuple{Module, String, UInt64, UInt32, Float64
 precompile(Tuple{typeof(Base.Compiler.ir_to_codeinf!), Base.Compiler.OptimizationState{Base.Compiler.NativeInterpreter}})
 precompile(Tuple{typeof(Base.getindex), Type{Pair{Base.PkgId, UInt128}}, Pair{Base.PkgId, UInt128}, Pair{Base.PkgId, UInt128}, Pair{Base.PkgId, UInt128}, Vararg{Pair{Base.PkgId, UInt128}}})
 precompile(Tuple{typeof(Base.Compiler.ir_to_codeinf!), Base.Compiler.OptimizationState{Base.Compiler.NativeInterpreter}, Core.SimpleVector})
-precompile(Base.include_package_for_output, (Base.PkgId, String, Tuple{Int, Int}, Vector{String}, Vector{String}, Vector{String}, typeof(Base._concrete_dependencies), Nothing))
-precompile(Base.include_package_for_output, (Base.PkgId, String, Tuple{Int, Int}, Vector{String}, Vector{String}, Vector{String}, typeof(Base._concrete_dependencies), String))
-precompile(Base.create_expr_cache, (Base.PkgId, Base.PkgLoadSpec, String, String, typeof(Base._concrete_dependencies), Cmd, Base.CacheFlags, IO, IO))
-precompile(Base.create_expr_cache, (Base.PkgId, Base.PkgLoadSpec, String, Nothing, typeof(Base._concrete_dependencies), Cmd, Base.CacheFlags, IO, IO))
+precompile(Base.include_package_for_output, (Base.PkgId, String, Tuple{Int, Int}, Vector{String}, Vector{String}, Vector{String}, Nothing, Vector{Base.PreresolvedPkg}))
+precompile(Base.include_package_for_output, (Base.PkgId, String, Tuple{Int, Int}, Vector{String}, Vector{String}, Vector{String}, String, Vector{Base.PreresolvedPkg}))
+precompile(Base.create_expr_cache, (Base.PkgId, Base.PkgLoadSpec, String, String, Cmd, Base.CacheFlags, Base.Redirectable, Base.Redirectable))
+precompile(Base.create_expr_cache, (Base.PkgId, Base.PkgLoadSpec, String, Nothing, Cmd, Base.CacheFlags, Base.Redirectable, Base.Redirectable))
 
 # LazyArtifacts (but more generally helpful)
 precompile(Tuple{Type{Base.Val{x} where x}, Module})
@@ -422,7 +422,7 @@ function generate_precompile_statements()
 
     tot_time = time_ns() - start_time
     println("Precompilation complete. Summary:")
-    print("Total ─────── "); Base.time_print(stdout, tot_time); println()
+    print("Total ─────── "); Base.time_print(stdout, tot_time; digits=3); println()
     GC.gc(true); GC.gc(false); # reduce memory footprint
     return
 end
@@ -435,7 +435,7 @@ println("Outputting sysimage file...")
 let pre_output_time = time_ns()
     Base.postoutput() do
         output_time = time_ns() - pre_output_time
-        print(Core.stdout, "Output ────── "); Base.time_print(Core.stdout, output_time); println(Core.stdout)
+        print(Core.stdout, "Output ────── "); Base.time_print(Core.stdout, output_time; digits=3); println(Core.stdout)
     end
 end
 

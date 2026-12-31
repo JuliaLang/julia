@@ -101,6 +101,13 @@ typedef intptr_t ssize_t;
 #ifndef JL_DLLEXPORT_CODEGEN
 # define JL_DLLEXPORT_CODEGEN JL_DLLIMPORT
 #endif
+// For inline definitions in headers. An `extern JL_DLLEXPORT` redeclaration in one
+// source file emits the exported function. GCC rejects `dllimport` on an inline function.
+#ifdef _OS_WINDOWS_
+# define JL_DLLEXPORT_INLINE inline
+#else
+# define JL_DLLEXPORT_INLINE JL_DLLEXPORT inline
+#endif
 
 #ifdef _OS_LINUX_
 #include <endian.h>

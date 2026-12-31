@@ -32,7 +32,7 @@ size(@nospecialize(t::Tuple), d::Integer) = (d == 1) ? length(t) : throw(Argumen
 axes(@nospecialize t::Tuple) = (OneTo(length(t)),)
 getindex(@nospecialize(t::Tuple), i::Int) = getfield(t, i, @_boundscheck)
 getindex(@nospecialize(t::Tuple), i::Integer) = getfield(t, convert(Int, i), @_boundscheck)
-__safe_getindex(@nospecialize(t::Tuple), i::Int) = (@_nothrow_noub_meta; getfield(t, i, false))
+__inbounds_getindex(@nospecialize(t::Tuple), i::Int) = getfield(t, i, false)
 getindex(t::Tuple, r::AbstractArray{<:Any,1}) = (eltype(t)[t[ri] for ri in r]...,)
 getindex(t::Tuple, b::AbstractArray{Bool,1}) = length(b) == length(t) ? getindex(t, findall(b)) : throw(BoundsError(t, b))
 getindex(t::Tuple, c::Colon) = t
@@ -303,7 +303,7 @@ function _compute_eltype(@nospecialize t)
         return promote_typejoin(_compute_eltype(rewrap_unionall(t´.a, t)),
                                 _compute_eltype(rewrap_unionall(t´.b, t)))
     end
-    p = (t´::DataType).parameters
+    p = (t´::DataType).parameters::Core.SimpleVector
     length(p) == 0 && return Union{}
     elt = rewrap_unionall(unwrapva(p[1]), t)
     elt isa Type || return Union{} # Tuple{2} is legal as a Type, but the eltype is Union{} since it is uninhabited
@@ -392,8 +392,8 @@ end
 function _front_type(@nospecialize T::Type{<:Tuple})
     @_foldable_meta
     (T isa DataType && !isvatuple(T)) || return Tuple
-    params = (T::DataType).parameters
-    return Tuple{params[1:(length(params)::Int - 1)]...}
+    params = (T::DataType).parameters::Core.SimpleVector
+    return Tuple{params[1:(length(params) - 1)]...}
 end
 
 function map(f, t::Any32)
@@ -579,6 +579,7 @@ function _eq(t1::Tuple, t2::Tuple)
     elseif ismissing(eq)
         return _eq_missing(tail(t1), tail(t2))
     else
+        eq::Bool  # throw a TypeError if `eq` is neither `Bool` nor `missing`
         return _eq(tail(t1), tail(t2))
     end
 end
@@ -587,6 +588,7 @@ function _eq_missing(t1::Tuple, t2::Tuple)
     if eq === false
         return false
     else
+        ismissing(eq) || eq::Bool  # throw a TypeError if `eq` is neither `Bool` nor `missing`
         return _eq_missing(tail(t1), tail(t2))
     end
 end

@@ -429,12 +429,16 @@ static int check_empty(jl_value_t *checkempty) JL_CANSAFEPOINT
 
 jl_task_t *wait_empty JL_GLOBALLY_ROOTED;
 
+// Wait until no other task is running. Only the first thread can wait for that.
 void jl_task_wait_empty(void)
 {
     jl_task_t *ct = jl_current_task;
-    if (jl_atomic_load_relaxed(&ct->tid) == 0 && jl_base_module) {
+    if (jl_base_module) {
+        if (jl_atomic_load_relaxed(&ct->tid) != 0)
+            jl_error("waiting for the other tasks needs to run on the first thread");
         jl_wait_empty_begin();
         size_t lastage = ct->world_age;
+        int finalizers_inhibited = ct->ptls->finalizers_inhibited;
         ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
         jl_value_t *f = jl_get_global_value(jl_base_module, jl_symbol("wait"), ct->world_age);
         wait_empty = ct;
@@ -453,6 +457,8 @@ void jl_task_wait_empty(void)
         JL_UV_LOCK();
         jl_wait_empty_end();
         JL_UV_UNLOCK();
+        // finalizers are inhibited when this task is woken up (see jl_task_get_next)
+        ct->ptls->finalizers_inhibited = finalizers_inhibited;
     }
 }
 
@@ -510,6 +516,14 @@ JL_DLLEXPORT jl_task_t *jl_task_get_next(jl_value_t *trypoptask, jl_value_t *q, 
         }
 
         jl_cpu_pause();
+#ifdef _OS_WINDOWS_
+        // Windows parks idle cores and queues a thread we wake on a core that
+        // is still running rather than unparking one, so several of our threads
+        // can share a core. Linux puts a woken thread on an idle core instead.
+        // Let a thread queued on this core run while we have no work; this
+        // returns immediately if there is none.
+        SwitchToThread();
+#endif
         jl_ptls_t ptls = ct->ptls;
         if (sleep_check_after_threshold(&start_cycles) || (ptls->tid == jl_atomic_load_relaxed(&io_loop_tid) && (!jl_atomic_load_relaxed(&_threadedregion) || wait_empty))) {
             // acquire sleep-check lock
@@ -589,12 +603,11 @@ JL_DLLEXPORT jl_task_t *jl_task_get_next(jl_value_t *trypoptask, jl_value_t *q, 
                         jl_gc_safepoint();
                     }
                     JL_UV_UNLOCK();
-                    if (enter_eventloop && !active) {
-                        // The unlock may have run finalizers, and those can take the
-                        // iolock (e.g. `uvfinalize`). A thread that armed a handle in
-                        // the meantime and found the iolock held relies on us to get
-                        // the loop serviced, so check again that it is idle, this
-                        // time without running finalizers.
+                    if (!active) {
+                        // The unlock can run a finalizer that takes the iolock. Another
+                        // thread can see the finalizer holding or waiting for the lock
+                        // and park, leaving us to service the loop. Check after
+                        // finalizers return, even if we skipped `uv_run` for a waiter.
                         active = 1;
                         if (jl_mutex_trylock_nogc(&jl_uv_mutex)) {
                             active = uv_loop_alive(jl_global_event_loop());
@@ -648,9 +661,16 @@ JL_DLLEXPORT jl_task_t *jl_task_get_next(jl_value_t *trypoptask, jl_value_t *q, 
                 // the other threads will just wait for an individual wake signal to resume
                 JULIA_DEBUG_SLEEPWAKE( ptls->sleep_enter = cycleclock() );
                 int8_t gc_state = jl_gc_safe_enter(ptls);
+                jl_atomic_store_relaxed(&ptls->sleep_parked, 1);
                 jl_safepoint_take_sleep_lock(ptls); // This puts the thread in GC_SAFE and takes the sleep lock
                 while (may_sleep(ptls)) {
                     if (ptls->tid == 0) {
+                        if (jl_atomic_load_relaxed(&jl_exit_thread0_pending)) {
+                            // woken by jl_exit_thread0_wake, which leaves the accounting to us
+                            jl_atomic_fetch_add_relaxed(&n_threads_running, 1);
+                            set_not_sleeping(ptls);
+                            break;
+                        }
                         task = wait_empty;
                         if (task && jl_atomic_load_relaxed(&n_threads_running) == 0) {
                             wasrunning = jl_atomic_fetch_add_relaxed(&n_threads_running, 1);
@@ -659,7 +679,7 @@ JL_DLLEXPORT jl_task_t *jl_task_get_next(jl_value_t *trypoptask, jl_value_t *q, 
                             assert(!wasrunning);
                             JL_PROBE_RT_SLEEP_CHECK_TASK_WAKE(ptls);
                             if (!ptls->finalizers_inhibited)
-                                ptls->finalizers_inhibited++; // this annoyingly is rather sticky (we should like to reset it at the end of jl_task_wait_empty)
+                                ptls->finalizers_inhibited++; // until the end of jl_task_wait_empty
                             break;
                         }
                         task = NULL;
@@ -671,9 +691,15 @@ JL_DLLEXPORT jl_task_t *jl_task_get_next(jl_value_t *trypoptask, jl_value_t *q, 
                 assert(jl_atomic_load_relaxed(&n_threads_running));
                 start_cycles = 0;
                 uv_mutex_unlock(&ptls->sleep_lock);
+                jl_atomic_store_relaxed(&ptls->sleep_parked, 0);
                 JULIA_DEBUG_SLEEPWAKE( ptls->sleep_leave = cycleclock() );
                 jl_gc_notify_task_resume(ct);
                 jl_gc_safe_leave(ptls, gc_state); // contains jl_gc_safepoint
+#ifndef _OS_WINDOWS_
+                // a fatal signal found this thread parked (see jl_exit_thread0_wake)
+                if (ptls->tid == 0 && jl_atomic_load_relaxed(&jl_exit_thread0_pending))
+                    jl_exit_thread0_pending_cb();
+#endif
                 if (task) {
                     assert(task == wait_empty);
                     wait_empty = NULL;

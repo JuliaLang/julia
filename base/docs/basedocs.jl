@@ -215,10 +215,11 @@ primitive type declarations:
 
 ```julia
 primitive type Char 32 end
-primitive type Bool <: Integer 8 end
+primitive type Bool <: Integer 1 end
 ```
-The number after the name indicates how many bits of storage the type requires. Currently,
-only sizes that are multiples of 8 bits are supported.
+The number after the name indicates how many bits a value of the type has. Values are stored in
+whole bytes, so `bitsizeof(Bool)` is 1, but `sizeof(Bool)` is also 1. Widths that are not
+multiples of 8 bits are an expert-only feature.
 The [`Bool`](@ref) declaration shows how a primitive type can be optionally
 declared to be a subtype of some supertype.
 """
@@ -513,6 +514,9 @@ variables defined inside modules.
 
 In general, `a.b` calls `getproperty(a, :b)` (see [`getproperty`](@ref Base.getproperty)).
 
+The dot also denotes [broadcasting](@ref man-vectorized). For example, `f.(xs)`
+broadcasts `f` over `xs`, and `xs .+ ys` broadcasts `+` over `xs` and `ys`.
+
 # Examples
 ```jldoctest
 julia> z = 1 + 2im; z.im
@@ -702,11 +706,13 @@ A multi-line comment begins with `#=` and ends with `=#`, and may be nested.
 kw"#=", kw"=#"
 
 """
-    ;
+    `
 
-Semicolons are used as statement separators and mark the beginning of keyword arguments in function declarations or calls.
+Surround a command with backticks, as in ``` `echo hello` ```, to construct a
+[`Cmd`](@ref) object. Pass the object to [`run`](@ref) to execute the command.
+See [Running External Programs](@ref Running-External-Programs).
 """
-kw";"
+kw"`"
 
 """
     Expr(head::Symbol, args...)
@@ -1510,6 +1516,8 @@ Core.Intrinsics.cglobal
     llvmcall(fun_ir::String, returntype, Tuple{argtype1, ...}, argvalue1, ...)
     llvmcall((mod_ir::String, entry_fn::String), returntype, Tuple{argtype1, ...}, argvalue1, ...)
     llvmcall((mod_bc::Vector{UInt8}, entry_fn::String), returntype, Tuple{argtype1, ...}, argvalue1, ...)
+    llvmcall((mod_ir::String, entry_fn::String, globals::Tuple), returntype, Tuple{argtype1, ...}, argvalue1, ...)
+    llvmcall((mod_bc::Vector{UInt8}, entry_fn::String, globals::Tuple), returntype, Tuple{argtype1, ...}, argvalue1, ...)
 
 Call the LLVM code provided in the first argument. There are several ways to specify this
 first argument:
@@ -1518,7 +1526,13 @@ first argument:
   with arguments are available as consecutive unnamed SSA variables (%0, %1, etc.);
 - as a 2-element tuple, containing a string of module IR and a string representing the name
   of the entry-point function to call;
-- as a 2-element tuple, but with the module provided as an `Vector{UInt8}` with bitcode.
+- as a 2-element tuple, but with the module provided as an `Vector{UInt8}` with bitcode;
+- as a 3-element tuple, adding `globals::Tuple` of Julia values. Any external pointer- or
+  word-typed global declaration in address space 0 named `@llvmcall_jl_global_0`,
+  `@llvmcall_jl_global_1`, ... in the module is bound to a read-only relocatable slot
+  holding the `jl_value_t*` pointer to the corresponding element of `globals` (0-indexed,
+  loaded via e.g. `load ptr addrspace(10), ptr @llvmcall_jl_global_0`). These slots are
+  rooted and relocated automatically in both JIT and precompiled image builds.
 
 Note that contrary to `ccall`, the argument types must be specified as a tuple type, and not
 a tuple of types. All types, as well as the LLVM code, should be specified as literals, and
@@ -2619,7 +2633,7 @@ compatible with the stores to that location.
 Otherwise, if not declared as `@atomic`, this parameter must be `:not_atomic` if specified.
 
 The bounds check may be disabled, in which case the behavior of this function is
-undefined if `i` is out of bounds.
+undefined if `i` is out of bounds or `name` is not a field of `value`.
 
 See also [`getproperty`](@ref Base.getproperty), [`fieldnames`](@ref).
 
@@ -2973,11 +2987,16 @@ See also [`function`](@ref).
 Core.define_method
 
 """
-   _import(to::Module, from::Module, asname::Symbol, [sym::Symbol, imported::Bool])
+   _import(to::Module, from::Module, asname::Symbol, [sym::Symbol, imported::Bool, [flags::UInt8]])
 
-With all five arguments, imports `sym` from module `from` into `to` with name
-`asname`.  `imported` is true for bindings created with `import` (set it to
+With at least five arguments, imports `sym` from module `from` into `to` with
+name `asname`.  `imported` is true for bindings created with `import` (set it to
 false for `using A: ...`).
+
+If `to` already imports the binding explicitly and `from` got it from there,
+this does not change where `to` imports it from. With `flags` set to
+`Base.JL_MODULE_IMPORT_ALLOW_CYCLE`, it does. The two imports then form a cycle,
+in which the binding is undefined.
 
 With only the first three arguments, creates a binding for the module `from`
 with name `asname` in `to`.
@@ -3464,7 +3483,8 @@ julia> -(2, 4.5)
 -(x, y)
 
 """
-    -%(x::Integer, y::Integer...)
+    -%(x::Integer)
+    -%(x::Integer, y::Integer)
 
 Subtraction operator with semantic wrapping. In the default Julia environment, this
 is equivalent to the regular subtraction operator `-`. However, some users may choose to overwrite
@@ -3478,7 +3498,7 @@ any opt-in overflow checking.
 julia> 2 -% 3
 -1
 
-julia> -(typemin(Int))
+julia> -%(typemin(Int))
 -9223372036854775808
 ```
 """
@@ -3523,7 +3543,7 @@ julia> x = [1, 2]; x'x  # adjoint vector * vector
 (*)(x, y...)
 
 """
-    *%(x::Integer, y::Integer, z::Integer...)
+    *%(x::Integer, y::Integer...)
 
 Multiplication operator with semantic wrapping. In the default Julia environment, this
 is equivalent to the regular multiplication operator `*`. However, some users may choose to overwrite
@@ -3537,14 +3557,14 @@ any opt-in overflow checking.
 julia> 2 *% 7 *% 8
 112
 
-julia> *(2, 7, 8)
+julia> *%(2, 7, 8)
 112
 
 julia> 0xff *% 0xff
 0x01
 ```
 """
-(*%)(x, y, z...)
+(*%)(x, y...)
 
 """
     /(x, y)

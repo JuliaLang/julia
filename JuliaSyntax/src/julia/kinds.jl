@@ -248,7 +248,6 @@ register_kinds!(JuliaSyntax, 0, [
             "public"
             "type"
             "var"
-            "VERSION"
         "END_CONTEXTUAL_KEYWORDS"
     "END_KEYWORDS"
 
@@ -434,9 +433,9 @@ register_kinds!(JuliaSyntax, 0, [
     PREC_PIPE_GT
     PREC_COLON
     PREC_PLUS
-    PREC_BITSHIFT
     PREC_TIMES
     PREC_RATIONAL
+    PREC_BITSHIFT
     PREC_POWER
     PREC_DECL
     PREC_WHERE

@@ -253,7 +253,7 @@ struct F49231{a,b,c,d,e,f,g} end
         stacktrace(catch_backtrace())
     end
     str = sprint(Base.show_backtrace, st, context = (:limit=>true, :stacktrace_types_limited => Ref(false), :color=>true, :displaysize=>(50,105)))
-    @test contains(str, "[5] \e[0m\e[1mcollect_to!\e[22m\e[0m\e[1m(\e[22m\e[90mdest\e[39m::\e[0mVector\e[90m{…}\e[39m, \e[90mitr\e[39m::\e[0mBase.Generator\e[90m{…}\e[39m, \e[90moffs\e[39m::\e[0m$Int, \e[90mst\e[39m::\e[0m$Int\e[0m\e[1m)\e[22m\n")
+    @test contains(str, "\e[0m\e[1mcollect_to!\e[22m\e[0m\e[1m(\e[22m\e[90mdest\e[39m::\e[0mVector\e[90m{…}\e[39m, \e[90mitr\e[39m::\e[0mBase.Generator\e[90m{…}\e[39m, \e[90moffs\e[39m::\e[0m$Int, \e[90mst\e[39m::\e[0m$Int\e[0m\e[1m)\e[22m\n")
 
     st = try
         F49231{Vector,Val{'}'},Vector{Vector{Vector{Vector}}},Tuple{Int,Int,Int,Int,Int,Int,Int},Int,Int,Int}()(1,2,3)
@@ -412,7 +412,36 @@ end
 end
 f_wrapped4_line = (@__LINE__) - 2
 let st = try f_wrapped4()() catch; stacktrace(catch_backtrace()) end
-    sf = st[findfirst(sf -> sf.line == f_wrapped4_line, st)]
-    @test sf.file === Symbol(@__FILE__)
+    i = findfirst(sf -> sf.line == f_wrapped4_line, st)
+    @test st[i].file === Symbol(@__FILE__)
+    sf = st[findnext(sf -> sf.linfo isa Core.MethodInstance, st, i)]
     @test sf.linfo.def === only(methods(f_wrapped4()))
+end
+
+# Compiled code that knows the type of an interpreted opaque closure calls it through a wrapper,
+# whose CodeInstance has no `debuginfo`. This closure is interpreted: the code compiled for it
+# returns `Int`, and Julia does not compile it again for the declared return type `Real`.
+interpreted_oc = Base.Experimental.@opaque Tuple{Int}->Real x -> x == 1 ? error("boom") : x
+@noinline call_interpreted_oc(oc) = oc(1)
+let bt = try call_interpreted_oc(interpreted_oc) catch; catch_backtrace() end
+    @test any(sf -> sf.linfo isa Core.CodeInstance && !isdefined(sf.linfo, :debuginfo), stacktrace(bt, true))
+    st = stacktrace(bt)
+    @test st[1].func === :error
+    @test any(sf -> sf.func === :call_interpreted_oc, st)
+end
+
+@testset "first lookups in a library from several threads" begin
+    script = """
+        ips = unique(backtrace())
+        go = Threads.Atomic{Bool}(false)
+        tasks = [Threads.@spawn begin
+                     while !go[]
+                     end
+                     StackTraces.lookup(ip)
+                 end for ip in ips]
+        go[] = true
+        first = fetch.(tasks)
+        print(count(i -> first[i] != StackTraces.lookup(ips[i]), eachindex(ips)))
+        """
+    @test read(`$(Base.julia_cmd()) --startup-file=no -t4 -e $script`, String) == "0"
 end

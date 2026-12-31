@@ -115,7 +115,7 @@ julia> cumsum(a, dims=2)
     widening happens and integer overflow results in `Int8[100, -128]`.
 """
 function cumsum(A::AbstractArray{T}; dims::Integer) where T
-    out = similar(A, _accumulate_promote_op(add_sum, A))
+    out = similar(A, _accumulate_promote_op(add_sum, A), axes(A))
     return cumsum!(out, A, dims=dims)
 end
 
@@ -290,7 +290,7 @@ function accumulate(op, A; dims::Union{Nothing,Integer}=nothing, kw...)
         throw(ArgumentError("accumulate does not support the keyword arguments $(setdiff(keys(nt), (:init,)))"))
     end
 
-    out = similar(A, _accumulate_promote_op(op, A; kw...))
+    out = similar(A, _accumulate_promote_op(op, A; kw...), axes(A))
     accumulate!(op, out, A; dims=dims, kw...)
 end
 

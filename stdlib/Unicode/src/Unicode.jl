@@ -214,7 +214,7 @@ function graphemes(s::AbstractString, r::AbstractUnitRange{<:Integer})
     return @view s[start:iprev]
 end
 
-using Base.Unicode: utf8proc_error, UTF8PROC_DECOMPOSE, UTF8PROC_CASEFOLD, UTF8PROC_STRIPMARK
+using Base.Unicode: UTF8PROC_CASEFOLD, UTF8PROC_DECOMPOSE, UTF8PROC_STRIPMARK, utf8proc_error
 
 function _decompose_char!(codepoint::Union{Integer,Char}, dest::Vector{UInt32}, offset::Integer, options::Integer)
     ret = GC.@preserve dest @ccall utf8proc_decompose_char(codepoint::UInt32, pointer(dest, 1+offset)::Ptr{UInt32}, (length(dest)-offset)::Int, options::Cint, C_NULL::Ptr{Cint})::Int
@@ -226,7 +226,7 @@ end
 # we could mirror the whole utf8proc_property_t struct in Julia, but that is annoying
 # because of the bitfields.
 combining_class(uc::Integer) =
-    0x000301 ≤ uc ≤ 0x10ffff ? unsafe_load(ccall(:utf8proc_get_property, Ptr{UInt16}, (UInt32,), uc), 2) : 0x0000
+    0x000300 ≤ uc ≤ 0x10ffff ? unsafe_load(ccall(:utf8proc_get_property, Ptr{UInt16}, (UInt32,), uc), 2) : 0x0000
 combining_class(c::AbstractChar) = Base.ismalformed(c) ? 0x0000 : combining_class(UInt32(c))
 
 """

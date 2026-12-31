@@ -188,13 +188,13 @@ static Constant *julia_const_to_llvm(jl_codectx_t &ctx, const void *ptr, jl_data
     // `ptr` can point to a inline field, do not read the tag from it.
     // make sure to return exactly the type specified by
     // julia_type_to_llvm as this will be assumed by the callee.
-    if (bt == jl_bool_type)
-        return ConstantInt::get(getInt8Ty(ctx.builder.getContext()), (*(const uint8_t*)ptr) ? 1 : 0);
-
     Type *lt = julia_struct_to_llvm(ctx, (jl_value_t*)bt, NULL);
 
-    if (jl_is_vecelement_type((jl_value_t*)bt) && !jl_is_uniontype(jl_tparam0(bt)))
+    while (jl_is_vecelement_type((jl_value_t*)bt) && !jl_is_uniontype(jl_tparam0(bt)))
         bt = (jl_datatype_t*)jl_tparam0(bt);
+
+    if (bt == jl_bool_type)
+        return ConstantInt::get(getInt8Ty(ctx.builder.getContext()), (*(const uint8_t*)ptr) ? 1 : 0);
 
     if (type_is_ghost(lt))
         return PoisonValue::get(lt);
@@ -333,28 +333,47 @@ static Constant *undef_value_for_type(Type *T) {
     return undef;
 }
 
-// The type an aggregate occupies in memory: every integer element byte-rounded
-// (e.g. i1 Bool in llvmcall types). Returns T itself when nothing widens, so
-// identified struct types survive the round trip.
-static Type *zext_struct_type(Type *T)
+// Change the width of each integer in T to `widen` of it. Returns T itself if none changes,
+// so identified struct types survive the round trip.
+template<typename F>
+static Type *map_integer_types(Type *T, F &&widen)
 {
     if (auto *AT = dyn_cast<ArrayType>(T)) {
-        return ArrayType::get(zext_struct_type(AT->getElementType()), AT->getNumElements());
+        return ArrayType::get(map_integer_types(AT->getElementType(), widen), AT->getNumElements());
     }
     else if (auto *ST = dyn_cast<StructType>(T)) {
         SmallVector<Type*> Elements(ST->element_begin(), ST->element_end());
         bool widened = false;
         for (size_t i = 0; i < Elements.size(); i++) {
-            Type *E = zext_struct_type(Elements[i]);
+            Type *E = map_integer_types(Elements[i], widen);
             widened |= E != Elements[i];
             Elements[i] = E;
         }
         return widened ? StructType::get(ST->getContext(), Elements, ST->isPacked()) : T;
     }
     else if (auto *VT = dyn_cast<VectorType>(T)) {
-        return VectorType::get(zext_struct_type(VT->getElementType()), VT);
+        return VectorType::get(map_integer_types(VT->getElementType(), widen), VT);
     }
-    return julia_primitive_storage_type(T);
+    else if (auto *IT = dyn_cast<IntegerType>(T)) {
+        return IntegerType::get(IT->getContext(), widen(IT));
+    }
+    return T;
+}
+
+// The type to access a T in memory that has the layout of Julia. Each integer has the
+// `sizeof` of its Julia type, so this includes the padding.
+static Type *zext_struct_type(jl_codectx_t &ctx, Type *T)
+{
+    const DataLayout &DL = jl_Module->getDataLayout();
+    return map_integer_types(T, [&](IntegerType *IT) -> unsigned { return DL.getTypeAllocSizeInBits(IT); });
+}
+
+// The type to access a T in memory from C, which can have less padding (or none) than Julia:
+// for example, `_BitInt(129)` has 24 bytes on x86-64, and 32 in Julia. So this only includes
+// the bytes that contain the value.
+static Type *c_storage_type(Type *T)
+{
+    return map_integer_types(T, [](IntegerType *IT) -> unsigned { return alignTo(IT->getBitWidth(), 8); });
 }
 
 // Rebuild a value to match zext_struct_type.
@@ -387,7 +406,7 @@ static Value *zext_struct_helper(jl_codectx_t &ctx, Value *V, Type *T2)
 
 static Value *zext_struct(jl_codectx_t &ctx, Value *V)
 {
-    return zext_struct_helper(ctx, V, zext_struct_type(V->getType()));
+    return zext_struct_helper(ctx, V, zext_struct_type(ctx, V->getType()));
 }
 
 // Inverse of zext_struct_helper: narrow a value loaded at its storage width
@@ -525,7 +544,7 @@ static Value *emit_unbox(jl_codectx_t &ctx, Type *to, const jl_cgval_t &x, Maybe
         ai = combined_ai;
     }
     assert(p); // clang-sa doesn't know that x.ispointer() implied this is true
-    Instruction *load = ctx.builder.CreateAlignedLoad(julia_memory_access_type(to, x.typ), p, alignment);
+    Instruction *load = ctx.builder.CreateAlignedLoad(zext_struct_type(ctx, to), p, alignment);
     setName(ctx.emission_context, load, p->getName() + ".unbox");
     ai.decorateInst(load);
     return trunc_struct_helper(ctx, load, to);
@@ -548,10 +567,17 @@ static void emit_unbox_store(jl_codectx_t &ctx, const jl_cgval_t &x, Value *dest
 
     if (!x.ispointer()) { // already unboxed, but sometimes need conversion (e.g. f32 -> i32)
         assert(x.V);
-        Value *unboxed = zext_struct_helper(ctx, x.V, julia_memory_access_type(x.V->getType(), x.typ));
+        Value *unboxed = zext_struct(ctx, x.V);
         StoreInst *store = ctx.builder.CreateAlignedStore(unboxed, dest, align_dst);
         store->setVolatile(isVolatile);
         dest_ai.decorateInst(store);
+        return;
+    }
+
+    if (jl_is_primitivetype(x.typ) && ((jl_datatype_t*)x.typ)->layout->flags.unused_bits) {
+        // don't copy the unused bits
+        Value *unboxed = emit_unbox(ctx, julia_type_to_llvm(ctx, x.typ), x, align_src);
+        emit_unbox_store(ctx, jl_cgval_t(unboxed, x.typ, NULL), dest, dest_ai, align_src, align_dst, isVolatile);
         return;
     }
 
@@ -620,7 +646,7 @@ static jl_cgval_t generic_bitcast(jl_codectx_t &ctx, ArrayRef<jl_cgval_t> argv) 
         error_unless(ctx, isprimitive, "bitcast: value not a primitive type");
         return emit_runtime_call(ctx, bitcast, argv, 2);
     }
-    if (jl_datatype_nbits((jl_datatype_t*)v.typ) != nbits) {
+    if (!jl_bitcast_size_matches((jl_datatype_t*)v.typ, bt)) {
         emit_error(ctx, "bitcast: argument bitsize does not match bitsize of target type");
         return jl_cgval_t();
     }
@@ -642,7 +668,7 @@ static jl_cgval_t generic_bitcast(jl_codectx_t &ctx, ArrayRef<jl_cgval_t> argv) 
         auto register_type = vxt->isIntegerTy(1) ? getInt8Ty(ctx.builder.getContext()) : vxt;
         jl_aliasinfo_t ai = v.aliasinfo;
         vx = ai.decorateInst(ctx.builder.CreateLoad(
-            zext_struct_type(register_type),
+            zext_struct_type(ctx, register_type),
             maybe_decay_tracked(ctx, v.V)));
         setName(ctx.emission_context, vx, "bitcast");
         vx = trunc_struct_helper(ctx, vx, register_type);
@@ -652,14 +678,19 @@ static jl_cgval_t generic_bitcast(jl_codectx_t &ctx, ArrayRef<jl_cgval_t> argv) 
     if (vxt != llvmt) {
         if (llvmt->isIntegerTy(1)) {
             vx = ctx.builder.CreateTrunc(vx, llvmt);
-        } else if (vxt->isIntegerTy(1) && llvmt->isIntegerTy(8)) {
+        } else if (vxt->isIntegerTy(1)) {
             vx = ctx.builder.CreateZExt(vx, llvmt);
         } else if (vxt->isPointerTy() && !llvmt->isPointerTy()) {
-            vx = ctx.builder.CreatePtrToInt(vx, llvmt);
+            Type *int_t = llvmt->isIntegerTy() ? llvmt : Type::getIntNTy(ctx.builder.getContext(), nbits);
+            vx = ctx.builder.CreatePtrToInt(vx, int_t);
+            if (vx->getType() != llvmt)
+                vx = emit_bitcast(ctx, vx, llvmt);
             if (isa<Instruction>(vx) && !vx->hasName())
                 // CreatePtrToInt may undo an IntToPtr
                 setName(ctx.emission_context, vx, "bitcast_coercion");
         } else if (!vxt->isPointerTy() && llvmt->isPointerTy()) {
+            if (!vxt->isIntegerTy())
+                vx = emit_bitcast(ctx, vx, Type::getIntNTy(ctx.builder.getContext(), nbits));
             vx = emit_inttoptr(ctx, vx, llvmt);
             if (isa<Instruction>(vx) && !vx->hasName())
                 // emit_inttoptr may undo an PtrToInt
@@ -848,7 +879,7 @@ static jl_cgval_t emit_pointerref(jl_codectx_t &ctx, ArrayRef<jl_cgval_t> argv) 
     jl_value_t *aty = e.typ;
     if (!jl_is_cpointer_type(aty))
         return emit_runtime_pointerref(ctx, argv);
-    jl_value_t *ety = jl_tparam0(aty);
+    jl_value_t *ety = normalize_typeofbottom_layout_alias(jl_tparam0(aty));
     if (jl_is_typevar(ety))
         return emit_runtime_pointerref(ctx, argv);
     if (!is_valid_intrinsic_elptr(ety)) {
@@ -925,7 +956,7 @@ static jl_cgval_t emit_pointerset(jl_codectx_t &ctx, ArrayRef<jl_cgval_t> argv) 
     jl_value_t *aty = e.typ;
     if (!jl_is_cpointer_type(aty))
         return emit_runtime_pointerset(ctx, argv);
-    jl_value_t *ety = jl_tparam0(aty);
+    jl_value_t *ety = normalize_typeofbottom_layout_alias(jl_tparam0(aty));
     if (jl_is_typevar(ety))
         return emit_runtime_pointerset(ctx, argv);
     if (align.constant == NULL || !jl_is_long(align.constant))
@@ -961,10 +992,7 @@ static jl_cgval_t emit_pointerset(jl_codectx_t &ctx, ArrayRef<jl_cgval_t> argv) 
         setName(ctx.emission_context, im1, "pointerset_offset");
         auto gep = emit_ptrgep(ctx, thePtr, im1);
         setName(ctx.emission_context, gep, "pointerset_ptr");
-        if (!x.inline_roots.empty())
-            recombine_value(ctx, x, gep, jl_aliasinfo_t(), Align(align_nb), false);
-        else
-            emit_memcpy(ctx, gep, jl_aliasinfo_t(), x, size, Align(align_nb), Align(julia_alignment(ety)));
+        emit_unbox_store(ctx, x, gep, jl_aliasinfo_t(), Align(julia_alignment(ety)), Align(align_nb), false);
     }
     else {
         bool isboxed;
@@ -1039,7 +1067,7 @@ static jl_cgval_t emit_atomic_pointerref(jl_codectx_t &ctx, ArrayRef<jl_cgval_t>
     jl_value_t *aty = e.typ;
     if (!jl_is_cpointer_type(aty) || !ord.constant || !jl_is_symbol(ord.constant))
         return emit_runtime_call(ctx, atomic_pointerref, argv, 2);
-    jl_value_t *ety = jl_tparam0(aty);
+    jl_value_t *ety = normalize_typeofbottom_layout_alias(jl_tparam0(aty));
     if (jl_is_typevar(ety))
         return emit_runtime_call(ctx, atomic_pointerref, argv, 2);
     enum jl_memory_order order = jl_get_atomic_order((jl_sym_t*)ord.constant, true, false);
@@ -1074,6 +1102,11 @@ static jl_cgval_t emit_atomic_pointerref(jl_codectx_t &ctx, ArrayRef<jl_cgval_t>
         assert(jl_is_datatype(ety));
         Value *strct = emit_allocobj(ctx, (jl_datatype_t*)ety, true);
         setName(ctx.emission_context, strct, "atomic_pointerref_box");
+        if (nb == 0) { // there is nothing to load
+            if (order > jl_memory_order_monotonic)
+                ctx.builder.CreateFence(llvm_order);
+            return mark_julia_type(ctx, strct, true, ety);
+        }
         Value *thePtr = emit_unbox(ctx, getPointerTy(ctx.builder.getContext()), e);
         Type *loadT = Type::getIntNTy(ctx.builder.getContext(), nb * 8);
         LoadInst *load = ctx.builder.CreateAlignedLoad(loadT, thePtr, Align(nb));
@@ -1136,7 +1169,7 @@ static bool emit_atomic_pointerop(jl_codectx_t &ctx, jl_cgval_t *ret, intrinsic 
         if (!failord.constant || !jl_is_symbol(failord.constant))
             return false;
     }
-    jl_value_t *ety = jl_tparam0(aty);
+    jl_value_t *ety = normalize_typeofbottom_layout_alias(jl_tparam0(aty));
     if (jl_is_typevar(ety))
         return false;
     enum jl_memory_order order = jl_get_atomic_order((jl_sym_t*)ord.constant, op != StoreKind::Set, true);
@@ -1217,21 +1250,27 @@ static Value *emit_checked_srem_int(jl_codectx_t &ctx, Value *x, Value *den) JL_
     raise_exception_unless(ctx,
             ndivby0,
             literal_pointer_val(ctx, jl_diverror_exception));
-    BasicBlock *m1BB = BasicBlock::Create(ctx.builder.getContext(), "minus1", ctx.f);
+    // For a nonzero divisor, `srem` is undefined only for `typemin % -1`, which Julia
+    // defines as 0. Branch on exactly that pair rather than on every divisor of -1: LLVM
+    // removes the branch when either operand rules the pair out, after which the remainder
+    // can be CSE'd, hoisted, and paired with a division of the same operands.
+    BasicBlock *ovfBB = BasicBlock::Create(ctx.builder.getContext(), "overflow", ctx.f);
     BasicBlock *okBB = BasicBlock::Create(ctx.builder.getContext(), "oksrem", ctx.f);
     BasicBlock *cont = BasicBlock::Create(ctx.builder.getContext(), "after_srem", ctx.f);
     PHINode *ret = PHINode::Create(t, 2);
-    auto divbym1 = ctx.builder.CreateICmpEQ(den, ConstantInt::get(t, -1, true));
-    setName(ctx.emission_context, divbym1, "divbym1");
-    ctx.builder.CreateCondBr(divbym1, m1BB, okBB);
-    ctx.builder.SetInsertPoint(m1BB);
+    Constant *typemin = ConstantInt::get(t, APInt::getSignedMinValue(t->getIntegerBitWidth()));
+    auto overflow = ctx.builder.CreateAnd(
+                        ctx.builder.CreateICmpEQ(den, ConstantInt::get(t, -1, true)),
+                        ctx.builder.CreateICmpEQ(x, typemin));
+    setName(ctx.emission_context, overflow, "srem_overflow");
+    ctx.builder.CreateCondBr(overflow, ovfBB, okBB);
+    ctx.builder.SetInsertPoint(ovfBB);
     ctx.builder.CreateBr(cont);
     ctx.builder.SetInsertPoint(okBB);
     Value *sremval = ctx.builder.CreateSRem(x, den);
     ctx.builder.CreateBr(cont);
     ctx.builder.SetInsertPoint(cont);
-    ret->addIncoming(// rem(typemin, -1) is undefined
-                     ConstantInt::get(t, 0), m1BB);
+    ret->addIncoming(ConstantInt::get(t, 0), ovfBB);
     ret->addIncoming(sremval, okBB);
     setName(ctx.emission_context, ret, "checked_srem");
     ctx.builder.Insert(ret);
@@ -1273,22 +1312,29 @@ static jl_cgval_t emit_ifelse(jl_codectx_t &ctx, jl_cgval_t c, jl_cgval_t x, jl_
     setName(ctx.emission_context, isfalse, "ifelse_cond");
     jl_value_t *t1 = x.typ;
     jl_value_t *t2 = y.typ;
-   if (t1 != t2) {
+    if (jl_egal(t1, t2)) {
+        t2 = t1; // equal unions can be different objects, but the code below compares addresses
+    }
+    else {
         // if they aren't the same type, use the expr type
         // to instantiate a union-split optimization
-        x = update_julia_type(ctx, x, rt_hint);
-        y = update_julia_type(ctx, y, rt_hint);
+        x = update_julia_type(ctx, x, rt_hint, true);
+        y = update_julia_type(ctx, y, rt_hint, true);
         t1 = x.typ;
         t2 = y.typ;
-        if (t1 == jl_bottom_type)
+        // the condition may exclude the type of one of the values from rt_hint:
+        // that value is never selected, so use the other one
+        if (t1 == jl_bottom_type || (jl_is_concrete_type(t1) && !jl_subtype(t1, rt_hint)))
             return y;
-        if (t2 == jl_bottom_type)
+        if (t2 == jl_bottom_type || (jl_is_concrete_type(t2) && !jl_subtype(t2, rt_hint)))
             return x;
         if (t1 != t2 && jl_is_uniontype(rt_hint) && is_uniontype_anyunboxed(rt_hint)) {
             x = convert_julia_type_to_union(ctx, x, rt_hint, false);
             y = convert_julia_type_to_union(ctx, y, rt_hint, false);
             t1 = x.typ;
             t2 = y.typ;
+            if (jl_egal(t1, t2)) // the conversion keeps a type that is equal to rt_hint
+                t2 = t1;
         }
     }
     if (t1 == jl_bottom_type)
@@ -1324,15 +1370,14 @@ static jl_cgval_t emit_ifelse(jl_codectx_t &ctx, jl_cgval_t c, jl_cgval_t x, jl_
             Value *y_vboxed = y.Vboxed;
             Value *x_ptr = NULL;
             Value *y_ptr = NULL;
-            if (!x.isghost && x.constant) {
+            // n.b. LLVM can fold loads from the `data_pointer` of a constant without references, but not from its box
+            if (!x.isghost && x.constant && x.inline_roots.empty()) {
                 x_ptr = data_pointer(ctx, x);
-                x_vboxed = boxed(ctx, x);
             } else if (!x.isghost && x.V != NULL) {
                 x_ptr = maybe_decay_tracked(ctx, x.V);
             }
-            if (!y.isghost && y.constant) {
+            if (!y.isghost && y.constant && y.inline_roots.empty()) {
                 y_ptr = data_pointer(ctx, y);
-                y_vboxed = boxed(ctx, y);
             } else if (!y.isghost && y.V != NULL) {
                 y_ptr = maybe_decay_tracked(ctx, y.V);
             }
@@ -1376,41 +1421,29 @@ static jl_cgval_t emit_ifelse(jl_codectx_t &ctx, jl_cgval_t c, jl_cgval_t x, jl_
                 }
             }
             Value *tindex;
-            if (!x_tindex && x.constant) {
-                x_tindex = ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 0x80 | get_box_tindex((jl_datatype_t*)jl_typeof(x.constant), t1));
-            }
-            if (!y_tindex && y.constant) {
-                y_tindex = ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 0x80 | get_box_tindex((jl_datatype_t*)jl_typeof(y.constant), t1));
-            }
             if (x_tindex && y_tindex) {
                 tindex = ctx.builder.CreateSelect(isfalse, y_tindex, x_tindex);
             }
             else {
-                PHINode *ret = PHINode::Create(getInt8Ty(ctx.builder.getContext()), 2);
-                BasicBlock *post = BasicBlock::Create(ctx.builder.getContext(), "post", ctx.f);
-                BasicBlock *compute = BasicBlock::Create(ctx.builder.getContext(), "compute_tindex", ctx.f);
-                // compute tindex if we select the previously-boxed value
-                if (x_tindex) {
-                    assert(y.isboxed && y.V);
-                    ctx.builder.CreateCondBr(isfalse, compute, post);
-                    ret->addIncoming(x_tindex, ctx.builder.GetInsertBlock());
-                    ctx.builder.SetInsertPoint(compute);
-                    tindex = compute_tindex_unboxed(ctx, y, t1);
-                }
-                else {
-                    assert(x.isboxed);
-                    ctx.builder.CreateCondBr(isfalse, post, compute);
-                    ret->addIncoming(y_tindex, ctx.builder.GetInsertBlock());
-                    ctx.builder.SetInsertPoint(compute);
-                    tindex = compute_tindex_unboxed(ctx, x, t1);
-                }
-                tindex = ctx.builder.CreateOr(tindex, ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 0x80));
-                compute = ctx.builder.GetInsertBlock(); // could have changed
-                ctx.builder.CreateBr(post);
-                ret->addIncoming(tindex, compute);
-                ctx.builder.SetInsertPoint(post);
-                ctx.builder.Insert(ret);
-                tindex = ret;
+                // one value is only a box: if it is selected, compute its tindex and load its roots
+                const jl_cgval_t &box = x_tindex ? y : x;
+                assert(box.isboxed && box.V);
+                bool allunbox;
+                size_t nbytes, align, min_align, union_roots;
+                union_alloca_type((jl_uniontype_t*)t1, allunbox, nbytes, align, min_align, union_roots);
+                assert(nroots <= union_roots);
+                ifelse_roots.resize(union_roots, Vnull);
+                ifelse_roots.push_back(x_tindex ? x_tindex : y_tindex);
+                Value *isbox = x_tindex ? isfalse : ctx.builder.CreateNot(isfalse);
+                emit_guarded_test(ctx, isbox, ifelse_roots, [&] () JL_CANSAFEPOINT {
+                    jl_cgval_t split = convert_julia_type_to_union(ctx, box, t1, false);
+                    SmallVector<Value *, 0> split_roots(union_roots, Vnull);
+                    for (size_t i = 0; i < split.inline_roots.size(); i++)
+                        split_roots[i] = split.inline_roots.get(ctx, i);
+                    split_roots.push_back(split.TIndex);
+                    return split_roots;
+                });
+                tindex = ifelse_roots.pop_back_val();
                 setName(ctx.emission_context, tindex, "ifelse_tindex");
             }
             jl_cgval_t ret = mark_julia_slot(ifelse_result, t1, tindex, ifelse_ai, jl_gc_roots_t(std::move(ifelse_roots)));
@@ -1559,7 +1592,9 @@ static jl_cgval_t emit_intrinsic(jl_codectx_t &ctx, intrinsic f, jl_value_t **ar
 
         // select the appropriate overloaded intrinsic
         std::string intr_name = "julia.cpu.have_fma.";
-        if (dt == jl_float32_type)
+        if (dt == jl_float16_type)
+            intr_name += "f16";
+        else if (dt == jl_float32_type)
             intr_name += "f32";
         else if (dt == jl_float64_type)
             intr_name += "f64";
@@ -1605,16 +1640,6 @@ static jl_cgval_t emit_intrinsic(jl_codectx_t &ctx, intrinsic f, jl_value_t **ar
         }
         if (!xtyp)
             return emit_runtime_call(ctx, f, argv, nargs);
-        ////Bool are required to be in the range [0,1]
-        ////so while they are represented as i8,
-        ////the operations need to be done in mod 1
-        ////we can either do that now, or truncate them
-        ////later into mod 1.
-        ////LLVM seems to emit better code if we do the latter,
-        ////(more likely to fold away the cast) so that's what we'll do.
-        //if (xtyp == (jl_value_t*)jl_bool_type)
-        //    r = getInt1Ty(ctx.builder.getContext());
-
         SmallVector<Type *, 0> argt(nargs);
         argt[0] = xtyp;
 
@@ -1640,9 +1665,7 @@ static jl_cgval_t emit_intrinsic(jl_codectx_t &ctx, intrinsic f, jl_value_t **ar
         // call the intrinsic
         jl_value_t *newtyp = xinfo.typ;
         Value *r = emit_untyped_intrinsic(ctx, f, argvalues, nargs, (jl_datatype_t**)&newtyp, xinfo.typ);
-        // Turn Bool operations into mod 1 now, if needed
-        if (newtyp == (jl_value_t*)jl_bool_type && !r->getType()->isIntegerTy(1))
-            r = ctx.builder.CreateTrunc(r, getInt1Ty(ctx.builder.getContext()));
+        assert(newtyp != (jl_value_t*)jl_bool_type || r->getType()->isIntegerTy(1));
         return mark_julia_type(ctx, r, false, newtyp);
     }
     }
@@ -1755,7 +1778,7 @@ static Value *emit_untyped_intrinsic(jl_codectx_t &ctx, intrinsic f, ArrayRef<Va
     }
 
     case checked_sdiv_int: {
-        Value *typemin = ctx.builder.CreateShl(ConstantInt::get(t, 1), t->getPrimitiveSizeInBits() - 1);
+        Constant *typemin = ConstantInt::get(t, APInt::getSignedMinValue(t->getIntegerBitWidth()));
         auto cond = ctx.builder.CreateAnd(
                         ctx.builder.CreateICmpNE(y, ConstantInt::get(t, 0)),
                         ctx.builder.CreateOr(
@@ -1889,7 +1912,7 @@ static Value *emit_untyped_intrinsic(jl_codectx_t &ctx, intrinsic f, ArrayRef<Va
         }
         if (cy) {
             APInt iy = cy->getValue();
-            return iy.isNonNegative() ? x : ctx.builder.CreateSub(ConstantInt::get(t, 0), x);
+            return iy.isNonNegative() ? x : ctx.builder.CreateNeg(x);
         }
         Value *tmp = ctx.builder.CreateAShr(y, ConstantInt::get(t, cast<IntegerType>(t)->getBitWidth() - 1));
         return ctx.builder.CreateXor(ctx.builder.CreateAdd(x, tmp), tmp);
