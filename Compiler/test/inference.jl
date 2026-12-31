@@ -9663,4 +9663,28 @@ function cycle_try3(x, n)
 end
 @test last(only(code_typed(cycle_try1, (Tuple{Int}, Int); interp=UnreachableInterp()))) === Union{}
 
+module KillDefUseIrInterp
+@noinline f_two_args(a::Int, z::Int) = (z == -1 && error(); a == 0)
+@noinline always_throw_on_zero(x::Int) = (x == 0 && error("boom"); x)
+@noinline id_bool(c::Bool, n::Int) = (n == -1 && error(); c)
+
+Base.@assume_effects :terminates_locally @inline function callee(x::Int, n::Int)
+    for _ in 1:n end
+    z = always_throw_on_zero(x)
+    for k in 1:n
+        c = f_two_args(x, z)
+        c && always_throw_on_zero(n)
+        r = id_bool(c, n)
+        k == n && return r
+        z = always_throw_on_zero(x)
+    end
+    error("done")
+end
+outer(n::Int) = callee(0, n)
+end # module KillDefUseIrInterp
+@testset "kill_def_use! in irinterp" begin
+    # kill_def_use! must not drop remaining uses in TwoPhaseDefUseMap
+    @test Base.infer_return_type(KillDefUseIrInterp.outer, (Int,)) === Union{}
+end
+
 end # module inference
