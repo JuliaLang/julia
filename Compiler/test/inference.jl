@@ -9669,4 +9669,11 @@ end
     @test Compiler.bitsizeof_tfunc(Compiler.fallback_lattice, Union{Type{Int64}, Int64}) === Core.Const(64)
 end
 
+@testset "sizeof tfunc and nothrow" begin
+    # sizeof_nothrow must return false for GenericMemory types (including Type{Memory{T}} where T)
+    @test !Compiler.is_nothrow(Base.infer_effects((Some{Type{Memory{T}} where T},)) do s
+        Core.sizeof(s.value)
+    end)
+end
+
 end # module inference

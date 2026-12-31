@@ -513,6 +513,7 @@ function sizeof_nothrow(@nospecialize(x))
     # instances are variable-sized, so the type itself has no definite size
     x === Core.CancellationTokenSource && return false
     x === Core.WaitEntryN && return false
+    isa(x, DataType) && x.name === GenericMemory.body.body.body.name && return false
     if isconcrete
         if isa(x, DataType) && x.layout != C_NULL
             # there's just a few concrete types with an opaque layout
