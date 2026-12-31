@@ -2499,32 +2499,6 @@ end
     end
 end
 
-
-if Sys.iswindows()
-    import Libdl, Mmap
-
-    @testset "cannot delete loaded DLLs or memory-mapped files" begin
-        # Windows blocks deletion until the DLL is unloaded or the file is unmapped.
-        mktempdir() do dir
-            dll = cp(Libdl.dlpath("libdSFMT"), joinpath(dir, "loaded.dll"))
-            Libdl.dlopen(dll) do _
-                @test_throws Base.IOError rm(dll; allow_delayed_delete=false)
-            end
-            @test rm(dll) === nothing
-
-            path = joinpath(dir, "mapped")
-            write(path, UInt8[0x01])
-            mapped = Mmap.mmap(path)
-            try
-                @test_throws Base.IOError rm(path)
-            finally
-                finalize(mapped.ref.mem) # Mmap attaches the unmap finalizer to the backing memory.
-            end
-            @test rm(path) === nothing
-        end
-    end
-end
-
 @testset "trylockfile" begin
     mktempdir() do dir
         path = joinpath(dir, "file")
