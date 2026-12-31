@@ -58,6 +58,18 @@ let err = try
     @test lines[end-1] == "  ambig_with_bounds(::$Int, ::$Int, ::T) where T<:Integer"
 end
 
+# both methods use the same type variable name (#40113)
+ambig_same_tvar(x::Vector{T}, y) where {T} = 0
+ambig_same_tvar(x, y::Vector{T}) where {T} = 1
+let err = try
+              ambig_same_tvar([1], [2.0])
+          catch _e_
+              _e_
+          end
+    errstr = sprint(showerror, err)
+    @test occursin("Possible fix, define\n  ambig_same_tvar(::Vector{T}, ::Vector{T1}) where {T, T1}", errstr)
+end
+
 ## Other ways of accessing functions
 # Test that non-ambiguous cases work
 let io = IOBuffer()
