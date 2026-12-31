@@ -665,7 +665,9 @@ let cmd = ["~", "~/x", "~root", "a~", "~'q"]
     @test eval(Meta.parse(string(`$cmd`))) == `$cmd`
 end
 let cmd = ["foo=bar", "baz"]
-    @test string(`$cmd`) == "`foo=bar baz`"
+    # quoted, since a leading `foo=bar` in a command literal is an environment assignment
+    @test string(`$cmd`) == "`'foo=bar' baz`"
+    @test eval(Meta.parse(string(`$cmd`))) == `$cmd`
     @test Base.shell_escape(`$cmd`) == "foo=bar baz"
     @test Base.shell_escape_posixly(`$cmd`) == "'foo=bar' baz"
 end
@@ -1149,6 +1151,89 @@ let sp(s) = eval(Base.shell_parse(s; special=Base.shell_special)[1])
     @test pp("echo hi | gr") == :((("gr",),))
     @test pp("cat 2>> lo") == :((("cat",), ("lo",)))
     @test pp("cat >") == :((("cat",),))
+end
+
+@testset "environment assignments before a command" begin
+    words(c) = (c.exec, c.nassign)
+    @test words(`FOO=bar cmd x`) == (["FOO=bar", "cmd", "x"], 1)
+    @test `FOO=bar cmd x`.env === nothing  # assignments apply when the command is run
+    @test words(`A=1 _b2=2 A=3 cmd`) == (["A=1", "_b2=2", "A=3", "cmd"], 3)
+    v = "x y"
+    @test `A='x y' cmd` == `A="x y" cmd` == `A=$v cmd` == `A="$v" cmd`
+    @test words(`A=$v cmd`) == (["A=x y", "cmd"], 1)
+    @test words(`A=pre$(v)post cmd`) == (["A=prex ypost", "cmd"], 1)
+    @test `A= cmd` == `A='' cmd`
+    @test words(`A= cmd`) == (["A=", "cmd"], 1)
+    @test words(`A==b cmd`) == (["A==b", "cmd"], 1)
+    @test words(`A=*.txt cmd`) == (["A=*.txt", "cmd"], 1)  # as in sh, a value is not a glob
+    @test words(`A=x[1]? cmd`) == (["A=x[1]?", "cmd"], 1)
+    @test words(`A=~/x cmd`) == (["A=" * `cmd ~/x`.exec[2], "cmd"], 1)
+    # only an unquoted `NAME=` before the program name is an assignment
+    @test words(`cmd A=1`) == (["cmd", "A=1"], 0)
+    @test words(`make CC=gcc A=1`) == (["make", "CC=gcc", "A=1"], 0)
+    for c in (`'A'=1 cmd`, `"A"=1 cmd`, `\A=1 cmd`, `A"=1" cmd`)
+        @test words(c) == (["A=1", "cmd"], 0)
+    end
+    n = "A"
+    @test words(`$n=1 cmd`) == (["A=1", "cmd"], 0)
+    @test words(`$("A=1") cmd`) == words(`$(["A=1"]) cmd`) == (["A=1", "cmd"], 0)
+    @test words(`1A=1 cmd`) == (["1A=1", "cmd"], 0)
+    @test words(`A-B=1 cmd`) == (["A-B=1", "cmd"], 0)
+    @test words(`=1 cmd`) == (["=1", "cmd"], 0)
+    @test Cmd(["A=1", "cmd"]).nassign == 0
+    # a command of only assignments is a fragment, which is an error only when run
+    @test words(`A=1`) == (["A=1"], 1)
+    @test words(`A=1 B=2`) == (["A=1", "B=2"], 2)
+    @test_throws "environment assignments without a command" run(`A=1`)
+    @test_throws "environment assignments without a command" run(pipeline(`A=1`, stdout=devnull))
+    # a command interpolated as a whole word keeps its assignments while it is in front
+    a = `A=1 B=2`
+    c = `C=3 prog x`
+    @test words(`$c`) == words(c)
+    @test words(`$a prog`) == (["A=1", "B=2", "prog"], 2)
+    @test words(`$a $c y`) == (["A=1", "B=2", "C=3", "prog", "x", "y"], 3)
+    @test words(`D=4 $a $c`) == (["D=4", "A=1", "B=2", "C=3", "prog", "x"], 4)
+    @test words(`$a $(String[]) $c`) == (["A=1", "B=2", "C=3", "prog", "x"], 3)
+    @test words(`$c $a`) == (["C=3", "prog", "x", "A=1", "B=2"], 1)
+    @test words(`sudo $c`) == (["sudo", "C=3", "prog", "x"], 0)
+    sudo = `sudo $c`
+    @test words(`$sudo z`) == (["sudo", "C=3", "prog", "x", "z"], 0)
+    @test words(`x$a`) == (["xA=1", "xB=2"], 0)
+    @test words(`$a$a`) == (["A=1A=1", "A=1B=2", "B=2A=1", "B=2B=2"], 0)
+    # the settings of a command keep its assignments, and equality compares them
+    @test ignorestatus(c).nassign == Cmd(c; dir="/").nassign == setenv(c; dir="/").nassign == 1
+    # a new environment replaces the assignments
+    @test words(setenv(c, "X" => "1")) == (["prog", "x"], 0)
+    @test words(Cmd(c; env=c.env)) == words(c)
+    @test words(`$(ignorestatus(c)) y`) == (["C=3", "prog", "x", "y"], 1)
+    @test c != Cmd(c.exec)
+    # printing
+    @test sprint(show, `A=1 B='x y' prog 'C=3' D=4`) == "`A=1 B='x y' prog C=3 D=4`"
+    @test sprint(show, `'A=1' prog`) == "`'A=1' prog`"
+    @test sprint(show, `A= B='~' prog`) == "`A= B='~' prog`"
+    q = `'A=1' prog`
+    @test sprint(show, `$a $q`) == "`A=1 B=2 'A=1' prog`"
+    for c in (`A=1 B='x y' prog 'C=3'`, `'A=1' prog`, `A= prog`, `A=1`, `$a $q`)
+        @test eval(Meta.parse(sprint(show, c))) == c
+    end
+    # with redirections and pipelines
+    @test `A=1 cmd >out` == `>out A=1 cmd` == pipeline(`A=1 cmd`, stdout="out")
+    @test `A=2>out cmd` == pipeline(`A=2 cmd`, stdout="out")  # `2` is not an fd
+    @test `cmd > A=1` == pipeline(`cmd`, stdout="A=1")
+    @test `A=1 a | B=2 b` == pipeline(`A=1 a`, `B=2 b`)
+    @test `a | B=2 b | c` == pipeline(`a`, `B=2 b`, `c`)
+    sp(s) = eval(Base.shell_parse(s; special=Base.shell_special)[1])
+    @test_throws "brace expansion in an environment assignment" sp("A={x,y} cmd")
+    # `shell_split` and a partial parse, for REPL completion, keep assignments as words
+    @test Base.shell_split("A=1 cmd") == ["A=1", "cmd"]
+    @test Base.shell_parse("A=1 cm"; partial=true)[1] == :((("A=1",), ("cm",)))
+    # the variables reach the process, on top of its environment, the last one winning
+    printenv = `$(Base.julia_cmd()) --startup-file=no -e 'print(get(ENV, "JL_A", "-"), get(ENV, "JL_B", "-"))'`
+    @test read(`JL_A=1 $printenv`, String) == "1-"
+    @test read(`JL_A=1 JL_B=2 JL_A=3 $printenv`, String) == "32"
+    a, b = `JL_A=1`, `JL_B=2 $printenv`
+    @test read(`$a $b`, String) == "12"
+    @test read(addenv(`JL_A=1 $printenv`, "JL_A" => "0", "JL_B" => "2"), String) == "02"
 end
 
 let roundtrip(s) = first(Base.shell_split(Base.shell_escape(s))) == s
@@ -1671,10 +1756,9 @@ end
         cmd2 = addenv(cmd, "BAR" => "bar"; inherit=true)
         @test strip(String(read(cmd2))) == "foo bar"
 
-        # Changing the environment doesn't affect the command,
-        # because it was baked in at `addenv()` time
+        # The mappings are added to the environment the command inherits when it is run
         withenv("FOO" => "baz") do
-            @test strip(String(read(cmd2))) == "foo bar"
+            @test strip(String(read(cmd2))) == "baz bar"
         end
 
         # Even with inheritance, `addenv()` dominates:
@@ -1699,6 +1783,60 @@ end
     cmd = addenv(setenv(``, "é" => "1"), "A" => "2"; inherit=false)
     @test issetequal(cmd.env, ["é=1", "A=2"])
     @test addenv(``, ["éa=1"], inherit=false).env == ["éa=1"]
+end
+
+@testset "addenv() is an environment assignment" begin
+    words(c) = (c.exec, c.nassign, c.assign_env)
+    # the mappings become leading assignments, in the order of their names
+    c = addenv(`prog x`, Dict("B" => "2", "A" => "1"))
+    @test words(c) == (["A=1", "B=2", "prog", "x"], 2, true)
+    @test c == addenv(`prog x`, "A" => "1", "B" => "2") == addenv(`prog x`, ["B=2", "A=1"])
+    @test c != `A=1 B=2 prog x`
+    @test words(addenv(`A=1 prog`, "B" => nothing)) == (["A=1", "B", "prog"], 2, true)
+    @test words(addenv(addenv(`prog`, "A" => "1"), "A" => "2")) == (["A=1", "A=2", "prog"], 2, true)
+    @test words(addenv(`A=1 prog`, Dict())) == (["A=1", "prog"], 1, false)
+    # without inheriting, or on top of a set environment, they are merged into the environment
+    c = addenv(`A=1 prog`, "B" => "2"; inherit=false)
+    @test words(c) == (["prog"], 0, false) && issetequal(c.env, ["A=1", "B=2"])
+    c = addenv(setenv(`prog`, "A" => "1"), "B" => "2")
+    @test words(c) == (["prog"], 0, false) && issetequal(c.env, ["A=1", "B=2"])
+    # such a command can be interpolated where its settings are kept, but not as arguments,
+    # since its environment could hold secrets
+    c = addenv(`prog`, "B" => "2")
+    @test words(`$c x`) == (["B=2", "prog", "x"], 1, true)
+    @test words(`A=1 $c x`) == (["A=1", "B=2", "prog", "x"], 2, true)
+    @test_throws ArgumentError `echo $c`
+    a = `A=1`
+    @test_throws ArgumentError `$a echo $c`
+    # literal assignments can still be interpolated as arguments
+    lit = `A=1 prog`
+    @test words(`echo $lit`) == (["echo", "A=1", "prog"], 0, false)
+    # a set environment replaces assignments
+    @test words(setenv(c, "C" => "3")) == (["prog"], 0, false)
+    # printing, with values hidden like those of `setenv`
+    c = addenv(`prog x`, "A" => "1", "B" => nothing)
+    @test sprint(show, c; context=:show_env=>:all) == "addenv(`prog x`, \"A\" => \"1\", \"B\" => nothing)"
+    @test eval(Meta.parse(sprint(show, c; context=:show_env=>:all))) == c
+    c = addenv(`prog`, "API_KEY" => "secret", "A" => "1")
+    @test sprint(show, c; context=:show_env=>:redact) == "addenv(`prog`, \"A\" => \"1\", \"API_KEY\")"
+    @test sprint(show, c; context=:show_env=>:keys) == "addenv(`prog`, \"A\", \"API_KEY\")"
+    @test sprint(show, c; context=:show_env=>:none) == "`prog`"
+    @test sprint(show, addenv(setenv(`prog`; dir="/tmp"), "A" => "1"); context=:show_env=>:all) ==
+        "addenv(setenv(`prog`; dir=\"/tmp\"), \"A\" => \"1\")"
+    @test sprint(show, pipeline(addenv(`a`, "A" => "1"), `b`); context=:show_env=>:all) ==
+        "pipeline(addenv(`a`, \"A\" => \"1\"), stdout=`b`)"
+    # the variables reach the process when it is run, on top of the environment it inherits then
+    printenv = `$(Base.julia_cmd()) --startup-file=no -e 'print(get(ENV, "JL_A", "-"), get(ENV, "JL_B", "-"))'`
+    withenv("JL_A" => nothing, "JL_B" => nothing) do
+        c = addenv(printenv, "JL_A" => "1")
+        @test read(c, String) == "1-"
+        withenv(() -> @test(read(c, String) == "12"), "JL_B" => "2")
+        withenv(() -> @test(read(c, String) == "1-"), "JL_A" => "3")
+        @test read(addenv(`JL_A=1 $printenv`, "JL_A" => "2"), String) == "2-"
+        @test read(addenv(c, "JL_A" => nothing), String) == "--"
+        withenv(() -> @test(read(addenv(printenv, "JL_B" => nothing), String) == "--"), "JL_B" => "2")
+        @test read(setenv(`JL_A=1 $printenv`, copy(ENV)), String) == "--"
+    end
 end
 
 @testset "setenv with dir (with tests for #42131)" begin
