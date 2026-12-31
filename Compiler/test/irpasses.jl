@@ -1949,10 +1949,16 @@ function kv_alias_pdict(k::Symbol)
     d = Base.PersistentDict(d, k => 2)
     return d[:a]
 end
+function kv_dynamic_set(d::Base.PersistentDict, k::Symbol, v::Int)
+    d2 = Core.OptimizedGenerics.KeyValue.set(d, k, v)
+    return Core.OptimizedGenerics.KeyValue.get(d2, k)
+end
 @testset "KeyValue lifting" begin
     # keyvalue_predecessors must not skip potentially-aliasing KeyValue.set calls
     @test any(isinvoke(:get), code_typed1(kv_alias_sv, (Base.ScopedValues.ScopedValue{Int},)).code)
     @test any(isinvoke(:get), code_typed1(kv_alias_pdict, (Symbol,)).code)
+    # keyvalue_predecessors must not crash on dynamic :call to KeyValue.set
+    @test code_typed1(kv_dynamic_set, (Base.PersistentDict, Symbol, Int)) isa Core.CodeInfo
 end
 
 # Test CFG simplify with try/catch blocks
