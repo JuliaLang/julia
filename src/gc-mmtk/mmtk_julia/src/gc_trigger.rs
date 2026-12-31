@@ -137,11 +137,10 @@ impl GCTriggerPolicy<JuliaVM> for JuliaGCTrigger {
         let user_max = self.user_max();
         let hard_heap_limit = self.hard_heap_limit.load(Ordering::Relaxed);
 
-        let alloc_diff = self.before_free_heap_size.load(Ordering::Relaxed)
-            - self.old_heap_size.load(Ordering::Relaxed);
-        let freed_diff = self
-            .before_free_heap_size
-            .load(Ordering::Relaxed) - heap_size;
+        let before_free_heap_size = self.before_free_heap_size.load(Ordering::Relaxed);
+        let alloc_diff = before_free_heap_size - self.old_heap_size.load(Ordering::Relaxed);
+        // The heap can be slightly larger after a collection that freed very little.
+        let freed_diff = before_free_heap_size.saturating_sub(heap_size);
         self.old_heap_size.store(heap_size, Ordering::Relaxed);
 
         let gc_auto = !mmtk.is_user_triggered_collection();
@@ -204,11 +203,9 @@ impl GCTriggerPolicy<JuliaVM> for JuliaGCTrigger {
             if min_target_allocs < DEFAULT_COLLECT_INTERVAL / 8 {
                 min_target_allocs = DEFAULT_COLLECT_INTERVAL / 8;
             }
-            let mut max_target_allocs = mmtk_overallocation(
-                self.before_free_heap_size.load(Ordering::Relaxed),
-                heap_size,
-                user_max,
-            );
+            // the target may rise by at most `overallocation` above the heap size before this collection
+            let mut max_target_allocs = freed_diff
+                + mmtk_overallocation(before_free_heap_size, before_free_heap_size, user_max);
             if max_target_allocs < min_target_allocs {
                 max_target_allocs = min_target_allocs;
             }
