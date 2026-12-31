@@ -931,14 +931,12 @@ static int jl_copy_roots(jl_array_t *method_roots_list, uint64_t key, int live) 
             assert(jl_is_array(roots));
             if (live) {
                 size_t have = nroots_with_key(m, key);
-                if (have >= jl_array_nrows(roots))
+                size_t n = jl_array_nrows(roots);
+                if (have >= n)
                     continue;
-                if (have) {
-                    size_t n = jl_array_nrows(roots);
-                    for (size_t j = have; j < n; j++)
-                        jl_array_ptr_set(roots, j - have, jl_array_ptr_ref(roots, j));
-                    jl_array_del_end(roots, have);
-                }
+                for (size_t j = have; j < n; j++)
+                    jl_array_ptr_set(roots, j - have, jl_array_ptr_ref(roots, j));
+                jl_array_del_end(roots, have);
             }
             else if (m->root_blocks) {
                 // check for key collision

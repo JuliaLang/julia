@@ -98,7 +98,7 @@ typedef struct {
     _Atomic(uint8_t) binding_replaced; // a binding of one of its modules has been replaced
     _Atomic(size_t) deps_unreplaced;   // n_images_replaced at the last check that found
                                      // no replaced bindings in `deps`
-    int live;                // a session saved it for the code cache, not a precompile worker
+    int live;                // a running session saved it, not a precompile worker
 } image_metadata_t;
 
 // number of images with `binding_replaced` set
@@ -5055,6 +5055,19 @@ static jl_value_t *save_live_image(jl_module_t *mod, jl_array_t *cis, jl_array_t
     return code;
 }
 
+// Returns `nothing` if the other threads could not be suspended.
+JL_DLLEXPORT jl_value_t *jl_save_live_image(jl_module_t *mod, jl_array_t *cis, jl_array_t *mods)
+{
+    // no Julia code runs until they resume, as it could wait for a suspended thread
+    if (!jl_safepoint_suspend_all_threads(jl_current_task, JL_SUSPEND_LOCK_AWARE))
+        return jl_nothing;
+    jl_value_t *image = save_live_image(mod, cis, mods);
+    JL_GC_PUSH1(&image);
+    jl_safepoint_resume_all_threads(jl_current_task);
+    JL_GC_POP();
+    return image;
+}
+
 // Save each of `groups`, a `svec(cis, mods, records, runs)`, as an image, with the last two in
 // `stash`, which `mod` holds. Returns the bytes or the failure of each, or `nothing` if the
 // other threads could not be suspended. A group that can only be saved without its records
@@ -5096,6 +5109,7 @@ JL_DLLEXPORT jl_value_t *jl_save_live_images(jl_module_t *mod, jl_array_t *group
     return (jl_value_t*)saved;
 }
 
+// Load an image that `jl_save_live_image` made. `depmods` are what was `mods` then.
 JL_DLLEXPORT jl_value_t *jl_restore_live_image(const char *data, size_t size, jl_array_t *depmods, const char *name)
 {
     // the data may not be aligned

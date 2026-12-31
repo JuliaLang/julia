@@ -394,13 +394,6 @@
     XX(jl_restore_excstack) \
     XX(jl_restore_incremental) \
     XX(jl_restore_live_image) \
-    XX(jl_save_live_images) \
-    XX(jl_saving_live_image) \
-    XX(jl_start_live_image) \
-    XX(jl_stop_live_image) \
-    XX(jl_live_image_can_save) \
-    XX(jl_live_image_close) \
-    XX(jl_live_image_nimages) \
     XX(jl_restore_package_image_from_file) \
     XX(jl_restore_system_image) \
     XX(jl_rethrow) \
@@ -409,6 +402,14 @@
     XX(jl_safe_printf) \
     XX(jl_safepoint_suspend_thread) \
     XX(jl_safepoint_resume_thread) \
+    XX(jl_save_live_image) \
+    XX(jl_save_live_images) \
+    XX(jl_saving_live_image) \
+    XX(jl_start_live_image) \
+    XX(jl_stop_live_image) \
+    XX(jl_live_image_can_save) \
+    XX(jl_live_image_close) \
+    XX(jl_live_image_nimages) \
     XX(jl_SC_CLK_TCK) \
     XX(jl_setaffinity) \
     XX(jl_set_ARGS) \
