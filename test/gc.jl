@@ -370,3 +370,22 @@ GC.enable(true); GC.gc(false) # incremental collection
         Libc.free(p)
     end
 end
+
+@static if !Base.USING_STOCK_GC
+@testset "MMTk uncounts the buffers of dead arrays" begin
+    # part of the heap size that the GC compares with its goal
+    malloc_bytes() = Int(unsafe_load(cglobal(:JULIA_MALLOC_BYTES, UInt)))
+    allocate(n) = for _ in 1:n
+        Base.donotdelete(Vector{UInt8}(undef, 2^20))
+    end
+    GC.gc()
+    before = malloc_bytes()
+    allocate(256)
+    GC.gc()
+    @test malloc_bytes() - before < 2^26
+    kept = [Vector{UInt8}(undef, 2^20) for _ in 1:64]
+    GC.gc()
+    @test malloc_bytes() >= 2^26
+    @test length(kept) == 64
+end
+end

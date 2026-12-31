@@ -800,10 +800,15 @@ static void jl_gc_free_memory(jl_genericmemory_t *m, int isaligned) JL_NOTSAFEPO
     char *d = (char*)m->ptr;
     size_t freed_bytes = memory_block_usable_size(d, isaligned);
     assert(freed_bytes != 0);
-    if (isaligned)
+    if (isaligned) {
         jl_free_aligned(d);
-    else
+        // from `jl_gc_managed_malloc`, which counted the usable size
+        jl_atomic_fetch_add_relaxed(&JULIA_MALLOC_BYTES, -freed_bytes);
+    }
+    else {
+        // a libc `malloc` buffer the GC took over, which `JULIA_MALLOC_BYTES` never included
         free(d);
+    }
     gc_num.freed += freed_bytes;
     gc_num.freecall++;
 }
@@ -1411,7 +1416,8 @@ JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz)
         jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.allocd) + allocsz);
     jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.malloc,
         jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.malloc) + 1);
-    jl_atomic_fetch_add_relaxed(&JULIA_MALLOC_BYTES, allocsz);
+    // `jl_gc_free_memory` only knows the usable size, so count that and not `allocsz`
+    jl_atomic_fetch_add_relaxed(&JULIA_MALLOC_BYTES, memory_block_usable_size(b, 1));
 #ifdef _OS_WINDOWS_
     SetLastError(last_error);
 #endif
