@@ -1,8 +1,10 @@
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 
+#include <inttypes.h>
 #include <limits.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <time.h>
 
 #include "julia.h"
 #include "julia_gcext.h"
@@ -381,7 +383,7 @@ jl_value_t *stk_make()
 {
     jl_value_t *hdr =
             jl_gc_alloc_typed(ptls, sizeof(jl_value_t *), datatype_stack);
-    JL_GC_PUSH1(hdr);
+    JL_GC_PUSH1(&hdr);
     *(dynstack_t **)hdr = NULL;
     dynstack_t *stk = allocate_stack_mem(8);
     *(dynstack_t **)hdr = stk;
@@ -559,9 +561,17 @@ uintptr_t mark_stack_data(jl_ptls_t ptls, jl_value_t *p)
     }
 }
 
+// Bitwise complements of pointers, so that they don't look like references.
+static uintptr_t dead_stack = 0;
+static uintptr_t dead_stack_data = 0;
+static int dead_stack_data_swept = 0;
+static int dead_stack_found = 0;
+
 void sweep_stack_data(jl_value_t *p)
 {
     obj_sweeps++;
+    if (~(uintptr_t)p == dead_stack_data)
+        dead_stack_data_swept = 1;
     dynstack_t *stk = (dynstack_t *)p;
     if (stk->size > stk->capacity) {
         assert(0 && "internal error during sweeping");
@@ -591,6 +601,70 @@ jl_value_t *checked_eval_string(const char *code)
 void abort_with_error(int full)
 {
     abort();
+}
+
+static int full_sweeps_before = 0;
+static int enabled_too_early = 0;
+static _Atomic(jl_ptls_t) other_ptls = NULL; // set when the other thread is ready to collect
+static _Atomic(int) other_thread = 0; // 1 when it may start to collect, 2 when it is done
+
+static void enabling_scanner(int full)
+{
+    enabled_too_early |= jl_gc_conservative_gc_support_enabled() && jl_gc_num().full_sweep == full_sweeps_before;
+}
+
+static void collect_on_other_thread(void *arg)
+{
+    jl_adopt_thread();
+    jl_atomic_store_release(&other_ptls, jl_current_task->ptls);
+    while (jl_atomic_load_acquire(&other_thread) != 1)
+        jl_gc_safepoint();
+    jl_gc_collect(JL_GC_INCREMENTAL);
+    jl_atomic_store_release(&other_thread, 2);
+}
+
+// Support for conservative scanning is enabled after a full sweep, also if another thread is collecting,
+// and not at all if the GC is disabled.
+static void test_enable_conservative_support(void)
+{
+    jl_gc_enable(0);
+    int failed = jl_gc_enable_conservative_gc_support() < 0 && !jl_gc_conservative_gc_support_enabled();
+    jl_gc_enable(1);
+
+    // `JL_GC_FULL` alone doesn't have a full sweep right after another one
+    jl_options.gc_sweep_always_full = 1;
+    jl_gc_collect(JL_GC_INCREMENTAL);
+    jl_options.gc_sweep_always_full = 0;
+    full_sweeps_before = jl_gc_num().full_sweep;
+    jl_gc_collect((jl_gc_collection_t)(JL_GC_FULL | JL_GC_FORCE_FULL_SWEEP));
+    int forced = jl_gc_num().full_sweep - full_sweeps_before;
+
+    full_sweeps_before = jl_gc_num().full_sweep;
+    char code[200];
+    snprintf(code, sizeof(code), "iszero(ccall(:uv_thread_create, Cint, (Ptr{Csize_t}, Ptr{Cvoid}, Ptr{Cvoid}), "
+             "Ref(Csize_t(0)), Ptr{Cvoid}(UInt(%" PRIuPTR ")), C_NULL)) || error(\"no thread\")",
+             (uintptr_t)collect_on_other_thread);
+    jl_gc_set_cb_root_scanner(enabling_scanner, 1);
+    checked_eval_string(code);
+    jl_ptls_t other;
+    while (!(other = jl_atomic_load_acquire(&other_ptls)))
+        jl_gc_safepoint();
+    // no safepoint from here on, so that the other thread's collection waits for this one to stop
+    jl_atomic_store_release(&other_thread, 1);
+    while (jl_atomic_load_acquire(&other_thread) == 1 &&
+           jl_atomic_load_acquire(&other->gc_state) != JL_GC_STATE_WAITING) { }
+    for (clock_t t0 = clock(); clock() - t0 < CLOCKS_PER_SEC / 10;) { }
+    int enabled = jl_gc_enable_conservative_gc_support();
+    int full_sweeps = jl_gc_num().full_sweep - full_sweeps_before;
+    while (jl_atomic_load_acquire(&other_thread) != 2)
+        jl_gc_safepoint();
+    jl_gc_set_cb_root_scanner(enabling_scanner, 0);
+    int again = jl_gc_enable_conservative_gc_support();
+    if (!failed || forced < 1 || enabled != 0 || full_sweeps < 1 || enabled_too_early || again != 1) {
+        fprintf(stderr, "enabling conservative scanning: %d %d %d %d %d %d\n",
+                failed, forced, enabled, full_sweeps, enabled_too_early, again);
+        exit(1);
+    }
 }
 
 static volatile int tagged_root_fins_ran = 0;
@@ -666,6 +740,66 @@ static void test_tagged_immediate_roots(void)
     check_fins_ran(1, "after JL_GC_PUSH frame was popped");
 }
 
+static void dead_stack_scanner(int full)
+{
+    if (jl_gc_internal_obj_base_ptr((void *)~dead_stack))
+        dead_stack_found = 1;
+}
+
+// A conservative scan must not find a dead object after a quick sweep has freed
+// what the object references.
+static void test_dead_object_not_found(void)
+{
+    // A quick sweep only frees objects that survived at most one collection, so keep the GC off here.
+    jl_gc_enable(0);
+    // Keep other objects on the same page alive.
+    for (size_t i = 0; i < NAUXROOTS; i++)
+        aux_roots[i] = stk_make();
+    jl_gc_enable(1);
+    size_t n = NAUXROOTS / 2;
+    dead_stack = ~(uintptr_t)aux_roots[n];
+    dead_stack_data = ~(uintptr_t)stk_blob(aux_roots[n]);
+    jl_gc_collect(JL_GC_INCREMENTAL);
+    aux_roots[n] = NULL;
+    jl_gc_collect(JL_GC_INCREMENTAL);
+    jl_gc_set_cb_root_scanner(dead_stack_scanner, 1);
+    jl_gc_collect(JL_GC_INCREMENTAL);
+    jl_gc_set_cb_root_scanner(dead_stack_scanner, 0);
+    if (!dead_stack_data_swept || dead_stack_found) {
+        fprintf(stderr, "dead object: data swept %d, found %d\n",
+                dead_stack_data_swept, dead_stack_found);
+        exit(1);
+    }
+}
+
+static uintptr_t dead_source = 0;
+static int dead_source_found = 0;
+
+static void dead_source_scanner(int full)
+{
+    if (jl_gc_internal_obj_base_ptr((void *)~dead_source))
+        dead_source_found = 1;
+}
+
+// A dead cancellation source stays in its page for one more collection than its parent.
+static void test_dead_cancel_source_not_found(void)
+{
+    jl_gc_enable(0);
+    aux_roots[0] = checked_eval_string("Core._new_cancel_source(Core._new_cancel_source())");
+    dead_source = ~(uintptr_t)aux_roots[0];
+    jl_gc_enable(1);
+    jl_gc_collect(JL_GC_INCREMENTAL);
+    aux_roots[0] = NULL;
+    jl_gc_collect(JL_GC_INCREMENTAL);
+    jl_gc_set_cb_root_scanner(dead_source_scanner, 1);
+    jl_gc_collect(JL_GC_INCREMENTAL);
+    jl_gc_set_cb_root_scanner(dead_source_scanner, 0);
+    if (dead_source_found) {
+        fprintf(stderr, "found a dead cancellation source\n");
+        exit(1);
+    }
+}
+
 int main()
 {
     // Install callbacks. This should happen before `jl_init()` and
@@ -682,9 +816,8 @@ int main()
     jl_options.nthreads_per_pool = ntpp;
 
     jl_init();
-    if (jl_gc_enable_conservative_gc_support() < 0)
-        abort();
     ptls = jl_get_ptls_states();
+    test_enable_conservative_support();
     jl_gc_set_cb_root_scanner(root_scanner, 1);
     jl_gc_set_cb_task_scanner(task_scanner, 1);
     jl_gc_set_cb_pre_gc(pre_gc_func, 1);
@@ -739,6 +872,8 @@ int main()
     // itself and keep their objects alive, so disable it for this test.
     jl_gc_set_cb_task_scanner(task_scanner, 0);
     test_tagged_immediate_roots();
+    test_dead_object_not_found();
+    test_dead_cancel_source_not_found();
     jl_gc_set_cb_task_scanner(task_scanner, 1);
 }
 

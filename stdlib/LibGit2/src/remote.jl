@@ -266,6 +266,7 @@ String["+refs/heads/*:refs/remotes/upstream/*"]
 """
 function add_fetch!(repo::GitRepo, rmt::GitRemote, fetch_spec::String)
     ensure_initialized()
+    @assert repo.ptr != C_NULL
     @check ccall((:git_remote_add_fetch, libgit2), Cint,
                  (Ptr{Cvoid}, Cstring, Cstring), repo,
                  name(rmt), fetch_spec)
@@ -295,6 +296,7 @@ String["refs/heads/master"]
 """
 function add_push!(repo::GitRepo, rmt::GitRemote, push_spec::String)
     ensure_initialized()
+    @assert repo.ptr != C_NULL
     @check ccall((:git_remote_add_push, libgit2), Cint,
                  (Ptr{Cvoid}, Cstring, Cstring), repo,
                  name(rmt), push_spec)

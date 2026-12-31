@@ -199,6 +199,8 @@ test_many_wrappers((A, Ars, B)) do (A, Ars, B)
         @test Bc == Complex{Int64}[5+6im, 7+8im, 9-5im]
         Brrs[last(eachindex(Brrs))] = 22
         @test Bc == Complex{Int64}[5+6im, 7+8im, 9+22im]
+        @test replace(Brrs, 22 => 0) == [5 7 9; 6 8 0]
+        @test replace(x -> x + 1, Brrs, count=1) == [6 7 9; 6 8 22]
 
         A1 = reinterpret(Float64, _A)
         A2 = reinterpret(ComplexF64, _A)
@@ -1080,4 +1082,22 @@ end
     src3 = reshape(UInt8.(1:16), 4, 2, 2)
     copyto!(O3, src3)
     @test [O3[i, j, k] for i in 1:4, j in 6:7, k in -1:0] == src3
+end
+
+@testset "reinterpret unsafe_convert invalidations" begin
+    # Packages such as StaticArrays define `unsafe_convert(::Type{Ptr{T}}, ::RefValue{SA})`.
+    # Reinterpreting with non-concrete type parameters should not be invalidated by such methods.
+    isvalid(mi) = isdefined(mi, :cache) && mi.cache.max_world == typemax(UInt)
+    @test precompile(Base._reinterpret, (Type, UInt16))
+    @test precompile(Base._reinterpret_padding, (Type, UInt16))
+    w = Base.get_world_counter()
+    mi1 = only(Base.method_instances(Base._reinterpret, (Type, UInt16), w))
+    mi2 = only(Base.method_instances(Base._reinterpret_padding, (Type, UInt16), w))
+    @test isvalid(mi1)
+    @test isvalid(mi2)
+    @eval abstract type FakeStaticArrayForReinterpretTest{T} end
+    @eval Base.unsafe_convert(::Type{Ptr{T}}, a::Base.RefValue{SA}) where {T, SA<:FakeStaticArrayForReinterpretTest{T}} =
+        Ptr{T}(pointer_from_objref(a))
+    @test isvalid(mi1)
+    @test isvalid(mi2)
 end

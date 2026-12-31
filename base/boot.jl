@@ -273,7 +273,7 @@ primitive type Float64 <: AbstractFloat 64 end
 
 primitive type BFloat16 <: AbstractFloat 16 end
 
-#primitive type Bool <: Integer 8 end
+#primitive type Bool <: Integer 1 end
 abstract type AbstractChar end
 primitive type Char <: AbstractChar 32 end
 
@@ -1126,7 +1126,7 @@ toInt8(x::UInt16)     = checked_trunc_sint(Int8, check_sign_bit(Int8, x))
 toInt8(x::UInt32)     = checked_trunc_sint(Int8, check_sign_bit(Int8, x))
 toInt8(x::UInt64)     = checked_trunc_sint(Int8, check_sign_bit(Int8, x))
 toInt8(x::UInt128)    = checked_trunc_sint(Int8, check_sign_bit(Int8, x))
-toInt8(x::Bool)       = bitcast(Int8, x)
+toInt8(x::Bool)       = zext_int(Int8, x)
 toInt16(x::Int8)      = sext_int(Int16, x)
 toInt16(x::Int16)     = x
 toInt16(x::Int32)     = checked_trunc_sint(Int16, x)
@@ -1181,7 +1181,7 @@ toUInt8(x::UInt16)    = checked_trunc_uint(UInt8, x)
 toUInt8(x::UInt32)    = checked_trunc_uint(UInt8, x)
 toUInt8(x::UInt64)    = checked_trunc_uint(UInt8, x)
 toUInt8(x::UInt128)   = checked_trunc_uint(UInt8, x)
-toUInt8(x::Bool)      = bitcast(UInt8, x)
+toUInt8(x::Bool)      = zext_int(UInt8, x)
 toUInt16(x::Int8)     = sext_int(UInt16, check_sign_bit(UInt16, x))
 toUInt16(x::Int16)    = bitcast(UInt16, check_sign_bit(UInt16, x))
 toUInt16(x::Int32)    = checked_trunc_uint(UInt16, x)

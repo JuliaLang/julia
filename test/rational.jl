@@ -555,6 +555,8 @@ end # parse
              RoundToZero, RoundUp, RoundDown]
         @test round(1//0, r) === 1//0
         @test round(-1//0, r) === -1//0
+        @test round(0x01//0x00, r) === 0x01//0x00
+        @test round(Float64, 0x01//0x00, r) === Inf
     end
 
     @test @inferred(round(1//0, digits=1)) === Inf
@@ -768,6 +770,9 @@ end
         @test_throws ArgumentError gcd(T(1)//T(1), T(1)//T(0))
         @test_throws ArgumentError gcd(T(1)//T(0), T(0)//T(1))
     end
+
+    # the numerators over the common denominator do not fit
+    @test_throws OverflowError gcdx(Int8(100)//Int8(1), Int8(7)//Int8(3))
 end
 
 @testset "gcdx for 1 and 3+ arguments" begin

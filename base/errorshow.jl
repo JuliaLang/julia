@@ -1288,7 +1288,7 @@ const _LOADING_INTERNAL_FUNCS = (
     :__require, :_require_prelocked, :__require_prelocked, :_require_from_serialized,
     :_tryrequire_from_serialized, :run_package_callbacks, :run_extension_callbacks,
     :retry_load_extensions, :eval_import_path, :eval_import_path_all, :_eval_import,
-    :_eval_using)
+    :_eval_using, :eval_import, :eval_using)
 
 # The frames a collapsed run is allowed to be represented by. A run without one of
 # these is left alone, so that frames which are only incidentally part of loading
@@ -1299,7 +1299,7 @@ function _is_loading_frame(frame::StackFrame)
     mod = parentmodule(frame)
     # Hack: allow `mod === nothing` as a workaround for inlined functions, as in
     # `_backtrace_simplify_include_frames!`
-    (mod === Base || mod === nothing) || return false
+    (mod === Base || mod === JuliaLowering || mod === nothing) || return false
     file = basename(string(frame.file))
     func = frame.func
     if func === Symbol("macro expansion")
@@ -1311,7 +1311,7 @@ function _is_loading_frame(frame::StackFrame)
         # `include`ing the package's own source, not a user-level `include`
         return file == "Base.jl" || file == "loading.jl"
     end
-    return (file == "loading.jl" || file == "module.jl") &&
+    return (file == "loading.jl" || file == "module.jl" || file == "runtime.jl") &&
            (func in _LOADING_INTERNAL_FUNCS || func in _LOADING_ANCHOR_FUNCS)
 end
 

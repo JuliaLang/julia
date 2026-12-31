@@ -203,7 +203,8 @@ cache.
 
 The cache is stored in `cache/v<major>.<minor>/objcache-lmdb1/<target>` in the first depot of
 [`JULIA_DEPOT_PATH`](@ref JULIA_DEPOT_PATH), or in the directory given by
-`JULIA_OBJCACHE_PATH`. It is disabled on network file systems.
+`JULIA_OBJCACHE_PATH`. It is disabled on network and cluster file systems, and on Linux on
+FUSE mounts. `JULIA_OBJCACHE_PATH` can name a directory on a local file system instead.
 
 `JULIA_OBJCACHE_CAPACITY` sets the size in bytes at which the least recently used entries
 start to be removed (512 MiB by default, 32 MiB on 32-bit systems). The file keeps its size

@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Syed Abdul Khaliq <abdul@bugqore.com>
+Date: Mon, 2 Nov 2026 21:03:19 +0530
+Subject: [PATCH 14/17] sftp: fix double free after failed write in
+ `sftp_mkdir()` (#2706)
+
+NULL `sftp->mkdir_packet` on a failed mkdir write.
+
+Credit:
+Syed Abdul Khaliq
+
+Upstream commit: https://github.com/libssh2/libssh2/commit/b9254798b6437af5dd43180c6d3b3db555f03f6e
+Backported to 1.11.1: adapted to the old names and formatting.
+---
+ src/sftp.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/sftp.c b/src/sftp.c
+index 5eb674b5..e3ca7bcd 100644
+--- a/src/sftp.c
++++ b/src/sftp.c
+@@ -3493,6 +3493,7 @@ static int sftp_mkdir(LIBSSH2_SFTP *sftp, const char *path,
+         }
+         if(packet_len != nwritten) {
+             LIBSSH2_FREE(session, packet);
++            sftp->mkdir_packet = NULL;
+             sftp->mkdir_state = libssh2_NB_state_idle;
+             return _libssh2_error(session, LIBSSH2_ERROR_SOCKET_SEND,
+                                   "_libssh2_channel_write() failed");

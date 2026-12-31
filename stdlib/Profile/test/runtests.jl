@@ -205,6 +205,7 @@ end
     @test Profile.callers("busywait") isa Vector
     let (data, lidict) = Profile.retrieve()
         @test Profile.callers("busywait", data, lidict) isa Vector
+        @test Profile.callers(busywait, data, lidict) isa Vector
     end
     # data saved on a host with a different word size is accepted (`UInt` there may
     # not be `UInt` here), rather than hitting a MethodError
@@ -232,25 +233,33 @@ end
         " ╎3 /a/file3.jl:3  f3",
         "1╎ 1 /a/file1.jl:1  f1",
         " ╎ 2 /a/file2.jl:2  f2",
-        "1╎  2 /a/file1.jl:1  f1"]
+        "2╎  2 /a/file1.jl:1  f1"]
     # children are sorted by count, smallest first
     @test printed(format = :tree, sortedby = :count) == [
         " ╎3 /a/file3.jl:3  f3",
         "1╎ 1 /a/file1.jl:1  f1",
         " ╎ 2 /a/file2.jl:2  f2",
-        " ╎  2 /a/file1.jl:1  f1",
+        "1╎  2 /a/file1.jl:1  f1",
         " ╎   1 /a/file2.jl:2  f2",
         "1╎    1 /a/file1.jl:1  f1"]
     # f2 has no overhead of its own, so it comes before f1 here
     @test printed(format = :tree, sortedby = :overhead)[[2, end]] ==
         [" ╎ 2 /a/file2.jl:2  f2", "1╎ 1 /a/file1.jl:1  f1"]
-    @test printed(format = :tree, sortedby = :flat_count) == printed(format = :tree, sortedby = :overhead)
+    @test printed(format = :tree, sortedby = :flat_count) == printed(format = :tree, sortedby = :count)
     @test printed(format = :flat, sortedby = :overhead) == [
         "     3         0 /a/file3.jl     3 f3",
         "     2         0 /a/file2.jl     2 f2",
-        "     3         2 /a/file1.jl     1 f1"]
+        "     3         3 /a/file1.jl     1 f1"]
     @test printed(format = :flat, C = true)[end] == "     1         1 libc.c          ? cfun"
     @test_throws "output format :bogus not recognized" printed(format = :bogus)
+    # the function column takes all the width that the other columns leave
+    for n in (25, 40)
+        io = IOBuffer()
+        func = "f"^n
+        Profile.print(IOContext(io, :displaysize => (50, 80)), Profile.add_fake_meta(UInt64[1, 0]),
+            Dict{UInt64,Vector{StackFrame}}(1 => [sf(Symbol(func), "f.jl", 1)]); format = :flat)
+        @test occursin(func, String(take!(io)))
+    end
 
     @test Profile.callers("f1", data, lidict; filename = "/a/file1.jl") == [(3, lidict[0x1002][1]), (1, lidict[0x1003][1])]
     @test Profile.callers("f2", data, lidict; filename = "/a/file2.jl", linerange = 1:5) == [(2, lidict[0x1003][1]), (1, lidict[0x1001][1])]
@@ -475,6 +484,27 @@ end
         good &= occursin("done", s)
     end
     good
+end
+
+if Sys.islinux()
+    # The first sample must not need the lock of the dynamic linker, since the thread that
+    # is being sampled may hold it
+    @testset "sampling a thread in `dlsym`" begin
+        script = """
+            using Profile
+            lookup() = while Profile.len_data() == 0
+                ccall(:dlsym, Ptr{Cvoid}, (Ptr{Cvoid}, Cstring), C_NULL, "jl_nonexistent_symbol")
+            end
+            precompile(lookup, ())
+            @profile lookup()
+            """
+        p = run(`$(Base.julia_cmd()) --startup-file=no -e $script`, devnull, stdout, stderr; wait=false)
+        # should be under 10 seconds, so give it 2 minutes then report failure
+        if timedwait(() -> process_exited(p), 120) !== :ok
+            kill(p, Base.SIGKILL) # a deadlocked process doesn't handle SIGQUIT
+        end
+        @test success(p)
+    end
 end
 
 if Sys.isbsd() || Sys.islinux()

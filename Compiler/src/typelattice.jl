@@ -499,19 +499,12 @@ end
                 nfields(a.val) == length(b.fields) || return false
             else
                 widea <: wideb || return false
-                # for structs we need to check that `a` does not have less information than `b` that may be partially initialized
-                n_initialized(a) ≥ n_initialized(b) || return false
             end
             nf = nfields(a.val)
             for i in 1:nf
-                if !isdefined(a.val, i)
-                    _getundefs(b)[i] === false && return false # conflicting defined-ness information
-                    continue # since ∀ T Union{} ⊑ T
-                end
-                i > length(b.fields) && break # `a` has more information than `b` that is partially initialized struct
-                if _getundefs(b)[i] === true
-                    return false # conflicting defined-ness information
-                end
+                bundefᵢ = _getundefs(b)[i]
+                bundefᵢ === nothing || field_undef(a, i) === bundefᵢ || return false
+                isdefined(a.val, i) || continue # since ∀ T Union{} ⊑ T
                 bfᵢ = b.fields[i]
                 if i == nf
                     bfᵢ = unwrapva(bfᵢ)
@@ -873,3 +866,15 @@ end
 # a special getter for `PartialStruct` to achieve better type stability:
 # `(x::PartialStruct).undefs` will be lowered to `getfield(x, :undefs)::Any` otherwise
 _getundefs(p::PartialStruct) = Base.getproperty(p, :undefs)
+
+# What is known about whether the `i`-th field is defined, encoded as in `undefs`
+field_undef(p::PartialStruct, i::Int) = _getundefs(p)[i]
+function field_undef(c::Const, i::Int)
+    t = typeof(c.val)
+    isconst(t, i) && return !isdefined(c.val, i)
+    # Any other field can be assigned later, and precompiled code can run in a process where an
+    # earlier assignment didn't happen. So only its type counts, not whether it is defined now.
+    i ≤ datatype_min_ninitialized(t) && return false
+    ft = fieldtype(t, i)
+    return ft === Union{} ? true : isbitstype(ft) ? false : nothing
+end

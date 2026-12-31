@@ -84,11 +84,20 @@ function printvalue(f::Function, io::IO, value, sorted::Bool)
     @invokelatest printvalue(f, io, toml_value, sorted)
 end
 
-function printvalue(f::Function, io::IO, value::AbstractVector, sorted::Bool)
+# Only arrays and tables use `by`. Packages add methods without it for other types.
+function printvalue(f::Function, io::IO, value, sorted::Bool, by::Function)
+    if sorted && f !== identity && !_is_valid_toml_value(value)
+        # the converted value can be an array or a table
+        return @invokelatest printvalue(f, io, to_toml_value(f, value), sorted, by)
+    end
+    return printvalue(f, io, value, sorted)
+end
+
+function printvalue(f::Function, io::IO, value::AbstractVector, sorted::Bool, by::Function=identity)
     Base.print(io, "[")
     for (i, x) in enumerate(value)
         i != 1 && Base.print(io, ", ")
-        printvalue(f, io, x, sorted)
+        printvalue(f, io, x, sorted, by)
     end
     Base.print(io, "]")
 end
@@ -152,14 +161,14 @@ function printvalue(f::Function, io::IO, value::AbstractString, sorted::Bool)
     Base.print(io, qmark)
 end
 
-function printvalue(f::Function, io::IO, value::AbstractDict, sorted::Bool)
-    print_inline_table(f, io, value, sorted)
+function printvalue(f::Function, io::IO, value::AbstractDict, sorted::Bool, by::Function=identity)
+    print_inline_table(f, io, value, sorted, by)
 end
 
-function print_inline_table(f::Function, io::IO, value::AbstractDict, sorted::Bool)
+function print_inline_table(f::Function, io::IO, value::AbstractDict, sorted::Bool, by::Function)
     vkeys = collect(keys(value))::AbstractArray
     if sorted
-        sort!(vkeys)
+        sort!(vkeys; by)
     end
     Base.print(io, "{")
     for (i, k) in enumerate(vkeys)
@@ -167,7 +176,7 @@ function print_inline_table(f::Function, io::IO, value::AbstractDict, sorted::Bo
         i != 1 && Base.print(io, ", ")
         printkey(io, [String(k)])
         Base.print(io, " = ")
-        printvalue(f, io, v, sorted)
+        printvalue(f, io, v, sorted, by)
     end
     Base.print(io, "}")
 end
@@ -226,7 +235,8 @@ has_comments(comments::Comments, path::CommentPath) =
 
 # Hoist nested comments to an inline table's owning entry.
 function print_hoisted_inline_comments(io::IO, comments::Comments, a::AbstractDict,
-                                       path::CommentPath, indentstr::String, sorted::Bool)
+                                       path::CommentPath, indentstr::String,
+                                       sorted::Bool, by::Function)
     floating = get(comments.floating, path, nothing)
     if floating !== nothing
         for line in floating
@@ -234,7 +244,7 @@ function print_hoisted_inline_comments(io::IO, comments::Comments, a::AbstractDi
         end
     end
     vkeys = collect(keys(a))
-    sorted && sort!(vkeys)
+    sorted && sort!(vkeys; by)
     for k in vkeys
         kpath = [path; String(k)]
         block = get(comments.items, kpath, nothing)
@@ -245,7 +255,7 @@ function print_hoisted_inline_comments(io::IO, comments::Comments, a::AbstractDi
             block.inline === nothing || print_comment_line(io, indentstr, block.inline)
         end
         v = a[k]
-        v isa AbstractDict && print_hoisted_inline_comments(io, comments, v, kpath, indentstr, sorted)
+        v isa AbstractDict && print_hoisted_inline_comments(io, comments, v, kpath, indentstr, sorted, by)
     end
 end
 
@@ -267,7 +277,10 @@ is_array_of_tables(@nospecialize(value)) =
     isa(value, AbstractArray) &&
     length(value) > 0 && (isa(value, AbstractArray{<:AbstractDict}) ||
                           all(v -> isa(v, AbstractDict), value))
-is_tabular(@nospecialize(value)) = is_table(value) || @invokelatest(is_array_of_tables(value))
+is_tabular(@nospecialize(value), inline_tables::IdSet) =
+    is_table(value) ? !(value in inline_tables) :
+    @invokelatest(is_array_of_tables(value)) &&
+        (isempty(inline_tables) || !any(in(inline_tables), value))
 
 function print_table(f::Function, io::IO, a::AbstractDict,
     ks::Vector{String} = String[];
@@ -280,7 +293,7 @@ function print_table(f::Function, io::IO, a::AbstractDict,
 )
 
     if a in inline_tables
-        @invokelatest print_inline_table(f, io, a, sorted)
+        @invokelatest print_inline_table(f, io, a, sorted, by)
         return
     end
 
@@ -302,7 +315,7 @@ function print_table(f::Function, io::IO, a::AbstractDict,
         if !_is_valid_toml_value(value)
             value = to_toml_value(f, value)
         end
-        if is_tabular(value) && !(value in inline_tables)
+        if is_tabular(value, inline_tables)
             continue
         end
 
@@ -310,13 +323,13 @@ function print_table(f::Function, io::IO, a::AbstractDict,
             entry_path = [ks; String(key)]
             print_comments_above(io, comments, entry_path, entry_indentstr)
             if value isa AbstractDict && value in inline_tables
-                print_hoisted_inline_comments(io, comments, value, entry_path, entry_indentstr, sorted)
+                print_hoisted_inline_comments(io, comments, value, entry_path, entry_indentstr, sorted, by)
             end
         end
         Base.print(io, entry_indentstr)
         printkey(io, [String(key)])
         Base.print(io, " = ") # print separator
-        printvalue(f, io, value, sorted)
+        printvalue(f, io, value, sorted, by)
         if comments !== nothing
             print_comment_inline(io, comments, [ks; String(key)])
         end
@@ -329,10 +342,11 @@ function print_table(f::Function, io::IO, a::AbstractDict,
         if !_is_valid_toml_value(value)
             value = to_toml_value(f, value)
         end
-        if is_table(value) && !(value in inline_tables)
+        is_tabular(value, inline_tables) || continue
+        if is_table(value)
             push!(ks, String(key))
             _values = @invokelatest values(value)
-            header = isempty(value) || !all(is_tabular(v) for v in _values)::Bool || any(v in inline_tables for v in _values)::Bool
+            header = isempty(value) || !all(is_tabular(v, inline_tables) for v in _values)::Bool
             if !header && comments !== nothing
                 # Preserve headers that anchor comments.
                 header = has_comments(comments, ks)
@@ -356,7 +370,7 @@ function print_table(f::Function, io::IO, a::AbstractDict,
             # Use runtime dispatch here since the type of value seems not to be enforced other than as AbstractDict
             @invokelatest print_table(f, io, value, ks; indent = indent + header, first_block = header, sorted, by, inline_tables, comments)
             pop!(ks)
-        elseif @invokelatest(is_array_of_tables(value))
+        else
             # print array of tables
             first_block || println(io)
             first_block = false

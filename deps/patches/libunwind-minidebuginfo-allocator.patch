@@ -1,0 +1,81 @@
+Fix crash when decompressing MiniDebugInfo section
+https://github.com/libunwind/libunwind/commit/cbbbbf5a5175b775ea3cc15a2e722876cba91b51
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lexi Kane <lexi.kane@arm.com>
+Date: Wed, 31 Jul 2024 13:59:00 +0100
+Subject: [PATCH] Fix crash when decompressing MiniDebugInfo section
+
+Libunwind may crash when decompressing the MiniDebugInfo section
+(.gnu_debugdata). The reason is that `allocator_data` in
+`extract_minidebuginfo` (in `elfxx.c`) is uninitialized.
+
+main.c:
+-------
+
+```
+void show_backtrace (void) {
+    unw_cursor_t cursor; unw_context_t uc;
+    unw_word_t ip, sp;
+
+    unw_getcontext(&uc);
+    unw_init_local(&cursor, &uc);
+    while (unw_step(&cursor) > 0) {
+        char buf[1024] = {0};
+        if (unw_get_proc_name(&cursor, buf, 1024, NULL) != 0) {
+            printf("ERROR\n");
+            return;
+        }
+        printf("%s\n", buf);
+    }
+}
+
+int main() {
+    show_backtrace();
+}
+```
+
+build.sh:
+---------
+
+```
+gcc main.c -lunwind -lunwind-x86_64 -fsanitize=address
+dd if=/dev/urandom bs=1M count=1 | xz -z > minidebug.xz
+rm minidebug
+cp a.out minidebug
+objcopy --add-section .gnu_debugdata=minidebug.xz minidebug
+```
+
+Instructions
+------------
+
+Build libunwind with options `CFLAGS=-fsanitize=address
+LDFLAGS=-fsanitize=address`
+
+Run the following
+
+```
+ASAN_OPTIONS=detect_odr_violation=0
+LD_LIBRARY_PATH=/path/to/libunwind/.libs ./minidebug
+```
+
+You will hopefully see a segfault within `xz_alloc`.
+
+Signed-off-by: Lexi Kane <lexi.kane@arm.com>
+(cherry picked from commit cbbbbf5a5175b775ea3cc15a2e722876cba91b51)
+---
+ src/elfxx.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/elfxx.c b/src/elfxx.c
+index f4dcb8c2..7d15accb 100644
+--- a/src/elfxx.c
++++ b/src/elfxx.c
+@@ -543,6 +543,7 @@ elf_w (extract_minidebuginfo) (struct elf_image *ei, struct elf_image *mdi)
+     .free   = xz_free,
+     .opaque = &allocator_data
+   };
++  memset (&allocator_data, 0, sizeof(allocator_data));
+ 
+   shdr = elf_w (find_section) (ei, ".gnu_debugdata");
+   if (!shdr)

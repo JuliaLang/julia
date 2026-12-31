@@ -601,6 +601,25 @@ isa_bottom_field(b::Bool) = 1 isa (b ? IsaBottomField(Int) : IsaBottomField(Unio
 @test isa_bottom_field(true)
 @test !isa_bottom_field(false)
 
+# a φ-node of a loop can have the lifted comparison itself as a value
+function lift_isa_loop(x)
+    for _ in 1:3
+        x = x isa Bool
+    end
+    return x
+end
+function lift_egal_loop(x)
+    for _ in 1:3
+        x = x === nothing
+    end
+    return x
+end
+let src = code_typed1(lift_isa_loop, (Float64,))
+    @test count(iscall((src, isa)), src.code) == 0
+end
+@test lift_isa_loop(2.0)
+@test !lift_egal_loop(nothing)
+
 let # lifting `isdefined` through PhiNode
     src = code_typed1((Bool,Some{Int},)) do c, x
         y = c ? x : nothing
@@ -832,6 +851,7 @@ function each_stmt_a_bb(stmts, preds, succs)
     empty!(ir.stmts.info); append!(ir.stmts.info, [NoCallInfo() for _ = 1:length(stmts)])
     empty!(ir.cfg.blocks); append!(ir.cfg.blocks, [BasicBlock(StmtRange(i, i), preds[i], succs[i]) for i = 1:length(stmts)])
     empty!(ir.cfg.index);  append!(ir.cfg.index,  [i for i = 2:length(stmts)])
+    append!(ir.argtypes, Any[Bool for _ = 1:6])
     Compiler.verify_ir(ir)
     return ir
 end
@@ -1030,6 +1050,152 @@ let ir = only(Base.code_ircode(loop_in_catch_caller2, (Int,)))[1]
     Compiler.verify_ir(ir)
     @test count(stmt -> isa(stmt, EnterNode), ir.stmts.stmt) == 1 # inlined
 end
+
+# `cfg_simplify!` must keep the error for a condition that is not a `Bool` if both ways of the
+# branch lead to the same block, but nothing if there can't be an error
+for code in (Any[
+            # Block 1
+            GotoIfNot(Argument(2), 3),
+            # Block 2 (dropped)
+            nothing,
+            # Block 3
+            ReturnNode(1)
+        ], Any[
+            # Block 1
+            GotoIfNot(Argument(2), 5),
+            # Block 2 (both ways of the branch lead here once block 4 is dropped)
+            Expr(:call, GlobalRef(Core, :donotdelete), 1),
+            GotoIfNot(Argument(3), 6),
+            # Block 3
+            ReturnNode(1),
+            # Block 4
+            GotoNode(2),
+            # Block 5
+            ReturnNode(2),
+        ], Any[
+            # Block 1
+            GotoNode(3),
+            # Block 2 (dropped, and stands before its predecessor)
+            GotoNode(4),
+            # Block 3
+            GotoIfNot(Argument(2), 2),
+            # Block 4 (both ways of the branch lead here once block 2 is dropped)
+            Expr(:call, GlobalRef(Core, :donotdelete), 1),
+            GotoIfNot(Argument(3), 7),
+            # Block 5
+            ReturnNode(1),
+            # Block 6
+            ReturnNode(2),
+        ]), T in (Bool, Any, Union{Nothing,Bool}, Nothing)
+    ir = make_ircode(copy(code); slottypes=Any[Tuple{}, T, Bool])
+    ir = Compiler.cfg_simplify!(ir)
+    Compiler.verify_ir(ir)
+    @test !any(stmt -> isa(stmt, GotoIfNot) && stmt.cond === Argument(2), ir.stmts.stmt)
+    @test count(iscall((ir, typeassert)), ir.stmts.stmt) == (T !== Bool)
+end
+# Inlining a const-propagated callee runs `cfg_simplify!` on it
+@inline function noop_branch_empty(@nospecialize(flag), verbose::Bool)
+    if flag
+        verbose && println("message")
+    end
+    return 1
+end
+noop_branch_empty_caller(flags::Vector{Any}) = noop_branch_empty(flags[1], false)
+@test noop_branch_empty_caller(Any[true]) == noop_branch_empty_caller(Any[false]) == 1
+@test_throws TypeError noop_branch_empty_caller(Any[nothing])
+@inline function noop_branch_backwards(@nospecialize(flag), verbose::Bool)
+    if flag
+        @label start
+        verbose && println("message")
+    else
+        @goto start
+    end
+    return 1
+end
+noop_branch_backwards_caller(flags::Vector{Any}) = noop_branch_backwards(flags[1], false)
+@test noop_branch_backwards_caller(Any[true]) == noop_branch_backwards_caller(Any[false]) == 1
+@test_throws TypeError noop_branch_backwards_caller(Any[nothing])
+# without an error to keep, nothing of the branch is left
+let src = code_typed1(flag -> noop_branch_empty(flag, false), (Bool,))
+    @test !any(x -> isa(x, GotoIfNot) || iscall((src, typeassert), x), src.code)
+end
+
+# Issue #66077: `cfg_simplify!` must keep a block of an empty endless loop
+@noinline cfg_simplify_ask(x::Bool) = Base.inferencebarrier(x)::Bool
+@inline function empty_loop_one_block(a::Bool, b::Bool, n::Int)
+    cfg_simplify_ask(a) && @goto dead
+    cfg_simplify_ask(b) && @goto dead
+    return n + 1
+    @label dead
+    @goto dead
+end
+@inline function empty_loop_two_blocks(a::Bool, b::Bool, n::Int)
+    cfg_simplify_ask(a) && @goto x
+    cfg_simplify_ask(b) && @goto y
+    return n + 1
+    @label x
+    @goto y
+    @label y
+    @goto x
+end
+for f in (empty_loop_one_block, empty_loop_two_blocks)
+    ir = only(Base.code_ircode(f, (Bool, Bool, Int)))[1]
+    ir = Compiler.cfg_simplify!(ir)
+    Compiler.verify_ir(ir)
+    @test any(((i, bb),) -> i in bb.succs, enumerate(ir.cfg.blocks))
+end
+# Inlining a const-propagated callee runs `cfg_simplify!` on it
+empty_loop_caller1(a::Bool, b::Bool) = empty_loop_one_block(a, b, 3)
+empty_loop_caller2(a::Bool, b::Bool) = empty_loop_two_blocks(a, b, 3)
+@test empty_loop_caller1(false, false) == 4
+@test empty_loop_caller2(false, false) == 4
+
+# `cfg_simplify!` must look through the empty blocks it already dropped: here the φ-node at `j`
+# takes different values from the `if ask(d)` block, directly and through `e1` and `e2`
+@inline function drop_two_empty_blocks(a::Bool, b::Bool, c::Bool, d::Bool, n::Int)
+    r = 1
+    if cfg_simplify_ask(a)
+        cfg_simplify_ask(b) && @goto e1
+        cfg_simplify_ask(c) && @goto e2
+        return 0
+    end
+    if cfg_simplify_ask(d)
+        @label j
+        return r + n
+    else
+        @label e1
+        n + 1 # unused, so this block becomes empty
+        @label e2
+        r = 2
+        @goto j
+    end
+end
+let ir = only(Base.code_ircode(drop_two_empty_blocks, (Bool, Bool, Bool, Bool, Int)))[1]
+    ir = Compiler.cfg_simplify!(ir)
+    Compiler.verify_ir(ir)
+    phi = only(stmt for stmt in ir.stmts.stmt if isa(stmt, PhiNode))
+    @test allunique(phi.edges)
+end
+# the same if there is a constant before the φ-node
+let ir = make_ircode(Any[
+        GotoIfNot(Argument(2), 5),
+        # block 2
+        1,
+        PhiNode(Int32[1, 5], Any[true, false]),
+        ReturnNode(SSAValue(3)),
+        # block 3, empty
+        GotoNode(2),
+    ]; slottypes=Any[Any, Bool])
+    ir = Compiler.cfg_simplify!(ir)
+    Compiler.verify_ir(ir)
+    phi = only(stmt for stmt in ir.stmts.stmt if isa(stmt, PhiNode))
+    @test allunique(phi.edges)
+end
+# Inlining a const-propagated callee runs `cfg_simplify!` on it
+drop_two_empty_blocks_caller(a::Bool, b::Bool, c::Bool, d::Bool) = drop_two_empty_blocks(a, b, c, d, 3)
+@test drop_two_empty_blocks_caller(false, false, false, true) == 4
+@test drop_two_empty_blocks_caller(false, false, false, false) == 5
+@test drop_two_empty_blocks_caller(true, true, false, false) == 5
 
 # Issue #29213
 function f_29213()
@@ -1364,6 +1530,10 @@ let src = code_typed1(named_tuple_elim, Tuple{Symbol, Tuple})
           count(iscall((src, Core._svec_ref)), src.code) == 0 &&
           count(iscall(x->!isa(argextype(x, src).val, Core.Builtin)), src.code) == 0
 end
+
+# A static parameter of a `Vararg` that the inlined call passes no arguments for
+vararg_sparam_isdefined(x, ys::T...) where {T} = @isdefined(T)
+@test code_typed1(x -> vararg_sparam_isdefined(x), (Int,)) isa Core.CodeInfo
 
 # Test that sroa works if the struct type is a PartialStruct
 mutable struct OneConstField
@@ -2368,6 +2538,16 @@ let src = code_typed1((Vector{Any},)) do xs
     end
     @test count(iscall((src, Core.svec)), src.code) == 1
 end
+# The φ-node for `n[]` has to go before the `svec`, which was inserted at the same place earlier
+function splat_after_branch(c, x, xs)
+    n = Ref(1)
+    c && (n[] = 2)
+    ys = (x..., xs...)
+    return n[], ys
+end
+let ir = only(Base.code_ircode(splat_after_branch, (Bool, Tuple{Int}, Vector{Int})))[1]
+    @test Compiler.verify_ir(ir) === nothing
+end
 
 # Negative NewSSAValue ids must be preserved during compaction
 function f_57827(op, init, x)
@@ -2539,3 +2719,28 @@ end
              stmt.args[1] === (>=))
     end
 end
+
+# A single-valued φ-node that SROA inserts can have a value that is a `NewSSAValue`. The dead loop
+# leaves the φ-node that gets lifted here.
+@inline function dead_loop_identity(@nospecialize x)
+    y = x
+    while Ref(false)[]
+        y = nothing
+    end
+    return y
+end
+function lift_single_value_phi(n)
+    x = nothing
+    y = 1
+    for i in 1:n
+        Base.inferencebarrier(y === nothing)
+        x === nothing || Base.inferencebarrier(1)
+        x = dead_loop_identity(y)
+        y = iseven(i) ? 3 : nothing
+    end
+    return x
+end
+@test code_typed1(lift_single_value_phi, (Int,)) isa Core.CodeInfo
+@test lift_single_value_phi(1) === 1
+@test lift_single_value_phi(2) === nothing
+@test lift_single_value_phi(3) === 3

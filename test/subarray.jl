@@ -871,6 +871,13 @@ end
     @test @inferred(Base.unaliascopy(V))::typeof(V) == V == A[i1, 1:5, i2, i3]
     V = view(A, i1, 1:5, i3, i2)
     @test @inferred(Base.unaliascopy(V))::typeof(V) == V == A[i1, 1:5, i3, i2]
+    # more indices than their element type can count
+    a = collect(1:256)
+    i4 = repeat(UInt8[3, 2], 128)
+    V = view(a, i4)
+    @test @inferred(Base.unaliascopy(V))::typeof(V) == V == a[i4]
+    @views a[1:256] .= a[i4]
+    @test a == i4
 
     @testset "custom ranges" begin
         struct MyStepRange{T} <: OrdinalRange{T,T}
@@ -1125,6 +1132,17 @@ end
     @test Base.mightalias(view(C, :, :, 1), view(A, :, :, 2)) # This is overly conservative
     @test Base.mightalias(@view(C[begin:2:end, :, 1]), view(A, :, :, 1))
     @test Base.mightalias(@view(C[begin:2:end, :, 1]), view(A, :, :, 2)) # This is overly conservative
+end
+
+@testset "aliasing checks with arrays of CartesianIndex" begin
+    M = [1 2 3; 4 5 6; 7 8 9]
+    inds = [CartesianIndex(3, 3), CartesianIndex(2, 2), CartesianIndex(1, 1)]
+    for row in (1, 1:1, [1]), I in (inds, StepRangeLen(inds[1], CartesianIndex(-1, -1), 3))
+        @test Base.mightalias(view(M, row, :), view(M, I))
+        @test Base.mightalias(view(M, I), view(M, row, :))
+    end
+    @views M[1, :] .= M[inds]
+    @test M == [9 5 1; 4 5 6; 7 8 9]
 end
 
 @testset "aliasing check with reshaped subarrays" begin

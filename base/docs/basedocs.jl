@@ -215,10 +215,11 @@ primitive type declarations:
 
 ```julia
 primitive type Char 32 end
-primitive type Bool <: Integer 8 end
+primitive type Bool <: Integer 1 end
 ```
-The number after the name indicates how many bits of storage the type requires. Currently,
-only sizes that are multiples of 8 bits are supported.
+The number after the name indicates how many bits a value of the type has. Values are stored in
+whole bytes, so `bitsizeof(Bool)` is 1, but `sizeof(Bool)` is also 1. Widths that are not
+multiples of 8 bits are an expert-only feature.
 The [`Bool`](@ref) declaration shows how a primitive type can be optionally
 declared to be a subtype of some supertype.
 """
@@ -1515,6 +1516,8 @@ Core.Intrinsics.cglobal
     llvmcall(fun_ir::String, returntype, Tuple{argtype1, ...}, argvalue1, ...)
     llvmcall((mod_ir::String, entry_fn::String), returntype, Tuple{argtype1, ...}, argvalue1, ...)
     llvmcall((mod_bc::Vector{UInt8}, entry_fn::String), returntype, Tuple{argtype1, ...}, argvalue1, ...)
+    llvmcall((mod_ir::String, entry_fn::String, globals::Tuple), returntype, Tuple{argtype1, ...}, argvalue1, ...)
+    llvmcall((mod_bc::Vector{UInt8}, entry_fn::String, globals::Tuple), returntype, Tuple{argtype1, ...}, argvalue1, ...)
 
 Call the LLVM code provided in the first argument. There are several ways to specify this
 first argument:
@@ -1523,7 +1526,13 @@ first argument:
   with arguments are available as consecutive unnamed SSA variables (%0, %1, etc.);
 - as a 2-element tuple, containing a string of module IR and a string representing the name
   of the entry-point function to call;
-- as a 2-element tuple, but with the module provided as an `Vector{UInt8}` with bitcode.
+- as a 2-element tuple, but with the module provided as an `Vector{UInt8}` with bitcode;
+- as a 3-element tuple, adding `globals::Tuple` of Julia values. Any external pointer- or
+  word-typed global declaration in address space 0 named `@llvmcall_jl_global_0`,
+  `@llvmcall_jl_global_1`, ... in the module is bound to a read-only relocatable slot
+  holding the `jl_value_t*` pointer to the corresponding element of `globals` (0-indexed,
+  loaded via e.g. `load ptr addrspace(10), ptr @llvmcall_jl_global_0`). These slots are
+  rooted and relocated automatically in both JIT and precompiled image builds.
 
 Note that contrary to `ccall`, the argument types must be specified as a tuple type, and not
 a tuple of types. All types, as well as the LLVM code, should be specified as literals, and

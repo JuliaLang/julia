@@ -809,6 +809,17 @@ struct C21923{T,N}; v::C21923{T,M} where M; end
 struct D21923{T,N}; v::D21923{T}; end
 @test fieldtype(D21923, 1) == D21923
 
+# the runtime function of `fieldtype` must not cut off the index to 32 bits
+let ft = Base.inferencebarrier(fieldtype)
+    @test_throws BoundsError ft(Tuple{Int,String}, typemin(Int))
+    @test_throws BoundsError ft(Tuple{Vararg{Int}}, typemin(Int))
+    if Sys.WORD_SIZE == 64
+        @test_throws BoundsError ft(Tuple{Int,String}, 2^32 + 1)
+        @test_throws BoundsError ft(Tuple{Int,String}, -2^32 + 1)
+        @test ft(Tuple{Int,Vararg{String}}, 2^32 + 1) === String
+    end
+end
+
 # issue #22624, more circular definitions
 struct T22624{A,B,C}; v::Vector{T22624{Int64,A}}; end
 let ft = Base.datatype_fieldtypes
@@ -2568,7 +2579,7 @@ for x in xs5165
 end
 
 # issue #31486
-f31486(x::Bool, y::Bool, z::Bool) = Core.Intrinsics.bitcast(UInt8, Core.Intrinsics.add_int(x, Core.Intrinsics.add_int(y, z)))
+f31486(x::Bool, y::Bool, z::Bool) = Core.Intrinsics.zext_int(UInt8, Core.Intrinsics.add_int(x, Core.Intrinsics.add_int(y, z)))
 @test f31486(false, false, true) == 0x01
 @test f31486(false, true, true) == 0x00
 @test f31486(true, true, true) == 0x01
@@ -7071,6 +7082,10 @@ let
         @test m == a
         @test m isa Memory{Int}
     end
+    # The data pointer of an empty `Memory` can be null
+    m = unsafe_wrap(Memory{Int}, Ptr{Int}(C_NULL), 0)
+    @test (m -> pointer(m) == C_NULL)(m)
+    @test (m -> pointer(memoryref(m)) == C_NULL)(m)
 end
 
 # copyto!
@@ -10243,4 +10258,12 @@ for _ in 1:2
     @test Base.inferencebarrier(vtail_t)(Int, Vector, Union{}) == 1
     @test Base.inferencebarrier(vtail_t)(Int, Vector, Union{}, Int) == 1
     @test Base.inferencebarrier(vtail_t)(Int, Vector, 1) == 2
+end
+
+# inferring a top-level expression must not change its source, which may run again
+let thk = Meta.lower(@__MODULE__, :(let s = 0; for i in 1:3; s += i; end; s; end))
+    src = thk.args[1]::Core.CodeInfo
+    @test Core.eval(@__MODULE__, thk) == 6
+    @test src.ssavaluetypes isa Int
+    @test Core.eval(@__MODULE__, thk) == 6
 end

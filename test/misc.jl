@@ -406,6 +406,7 @@ end
 
 # this is internal, but used for easy testing
 @test sprint(Base.time_print, 1e9) == "  1.000000 seconds"
+@test sprint(io -> Base.time_print(io, 1.23456e9; digits=3)) == "     1.235 seconds"
 @test sprint(Base.time_print, 1e9, 111, 0, 222) == "  1.000000 seconds (222 allocations: 111 bytes)"
 @test sprint(Base.time_print, 1e9, 111, 0.5e9, 222) == "  1.000000 seconds (222 allocations: 111 bytes, 50.00% gc time)"
 @test sprint(Base.time_print, 1e9, 111, 0, 222, 333) == "  1.000000 seconds (222 allocations: 111 bytes, 333 lock conflicts)"

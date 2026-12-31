@@ -698,7 +698,7 @@ function callers(funcname::String, bt::Vector, lidict::LineInfoDict; kwargs...)
     return callers(funcname, flatten(bt, lidict)...; kwargs...)
 end
 callers(funcname::String; kwargs...) = callers(funcname, retrieve()...; kwargs...)
-callers(func::Function, bt::Vector, lidict::LineInfoFlatDict; kwargs...) =
+callers(func::Function, bt::Vector, lidict::Union{LineInfoDict, LineInfoFlatDict}; kwargs...) =
     callers(string(func), bt, lidict; kwargs...)
 callers(func::Function; kwargs...) = callers(string(func), retrieve()...; kwargs...)
 
@@ -889,6 +889,9 @@ function parse_flat(::Type{T}, data::Vector{UInt64}, lidict::Union{LineInfoDict,
             end
         end
     end
+    if leaf != 0
+        m[leaf] += 1
+    end
     @assert length(lilist) == length(n) == length(m) == length(lilist_idx)
     return (lilist, n, m, totalshots, nsleeping, is_task_profile)
 end
@@ -995,13 +998,8 @@ function print_flat(io::IO, lilist::Vector{StackFrame},
     wline = max(5, ndigits(maxline))
     ntext = max(20, cols - wcounts - wself - wline - 3)
     maxfunc += 25 # for type signatures
-    if maxfile + maxfunc <= ntext
-        wfile = maxfile
-        wfunc = ntext - maxfunc # take the full width (for type sig)
-    else
-        wfile = 2*ntext÷5
-        wfunc = 3*ntext÷5
-    end
+    wfile = maxfile + maxfunc <= ntext ? maxfile : min(maxfile, 2*ntext÷5)
+    wfunc = ntext - wfile # take the full width (for type sig)
     println(io, lpad("Count", wcounts, " "), " ", lpad("Overhead", wself, " "), " ",
             rpad("File", wfile, " "), " ", lpad("Line", wline, " "), " Function")
     println(io, lpad("=====", wcounts, " "), " ", lpad("========", wself, " "), " ",
@@ -1159,6 +1157,7 @@ function tree!(root::StackFrameTree{T}, all::Vector{UInt64}, lidict::Union{LineI
                 threads::Union{Int,AbstractVector{Int},Nothing}=nothing, tasks::Union{UInt,AbstractVector{UInt},Nothing}=nothing) where {T}
     !isempty(all) && !has_meta(all) && error("Profile data is missing required metadata")
     parent = root
+    initial_count = root.count
     tops = Vector{StackFrameTree{T}}()
     build = Vector{StackFrameTree{T}}()
     startframe = length(all)
@@ -1166,6 +1165,29 @@ function tree!(root::StackFrameTree{T}, all::Vector{UInt64}, lidict::Union{LineI
     nsleeping = 0
     is_task_profile = false
     is_sleeping = true
+    # finish the backtrace that ended in the frame `leaf`
+    function finish!(leaf::StackFrameTree)
+        root.recur = 0
+        if recur !== :off
+            # We mark all visited nodes to so we'll only count those branches
+            # once for each backtrace. Reset that now for the next backtrace.
+            push!(tops, leaf)
+            for top in tops
+                while top.recur != 0
+                    top.max_recur < top.recur && (top.max_recur = top.recur)
+                    top.recur = 0
+                    top = top.up
+                end
+            end
+            empty!(tops)
+        end
+        leaf.overhead += 1
+        while leaf !== root
+            leaf.flat_count += 1
+            leaf = leaf.up
+        end
+        nothing
+    end
     for i in startframe:-1:1
         (startframe - 1) >= i >= (startframe - (nmeta + 1)) && continue # skip metadata (it's read ahead below) and extra block end NULL IP
         ip = all[i]
@@ -1188,27 +1210,7 @@ function tree!(root::StackFrameTree{T}, all::Vector{UInt64}, lidict::Union{LineI
             skip = false
             # sentinel value indicates the start of a new backtrace
             empty!(build)
-            root.recur = 0
-            if recur !== :off
-                # We mark all visited nodes to so we'll only count those branches
-                # once for each backtrace. Reset that now for the next backtrace.
-                push!(tops, parent)
-                for top in tops
-                    while top.recur != 0
-                        top.max_recur < top.recur && (top.max_recur = top.recur)
-                        top.recur = 0
-                        top = top.up
-                    end
-                end
-                empty!(tops)
-            end
-            let this = parent
-                while this !== root
-                    this.flat_count += 1
-                    this = this.up
-                end
-            end
-            parent.overhead += 1
+            root.count > initial_count && finish!(parent)
             parent = root
             root.count += 1
             startframe = i
@@ -1279,6 +1281,7 @@ function tree!(root::StackFrameTree{T}, all::Vector{UInt64}, lidict::Union{LineI
             insert!(builder_value, fastkey, this)
         end
     end
+    root.count > initial_count && finish!(parent)
     function cleanup!(node::StackFrameTree)
         stack = [node]
         while !isempty(stack)

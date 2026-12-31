@@ -133,12 +133,31 @@ end
     @test testval("2016-09-09 09:09Z"       , DateTime(2016 , 9 , 9 , 9 , 9 , 0))
     @test testval("1979-05-27T07:32"        , DateTime(1979 , 5 , 27 , 7 , 32 , 0))
 
+    # the "Z" UTC offset is case insensitive, like the "T" separator
+    @test testval("2016-09-09T09:09:09z"    , DateTime(2016 , 9 , 9 , 9 , 9 , 9))
+    @test testval("2016-09-09t09:09:09z"    , DateTime(2016 , 9 , 9 , 9 , 9 , 9))
+    @test testval("2016-09-09 09:09:09z"    , DateTime(2016 , 9 , 9 , 9 , 9 , 9))
+    @test testval("2016-09-09T09:09:09.012z", DateTime(2016 , 9 , 9 , 9 , 9 , 9  , 12))
+    @test testval("2016-09-09T09:09z"       , DateTime(2016 , 9 , 9 , 9 , 9 , 0))
+    @test testval("2016-09-09 09:09z"       , DateTime(2016 , 9 , 9 , 9 , 9 , 0))
+    @test TOML.parse("a = [1987-07-05t17:45:00z, 1987-07-05T17:45:00Z]")["a"] ==
+        [DateTime(1987, 7, 5, 17, 45), DateTime(1987, 7, 5, 17, 45)]
+    @test TOML.parse("a = {b = 1987-07-05t17:45:00z}")["a"]["b"] == DateTime(1987, 7, 5, 17, 45)
+    @test Base.TOML.parse(Base.TOML.Parser{nothing}("a = 1987-07-05t17:45:00.5z"))["a"] ==
+        Base.TOML.parse(Base.TOML.Parser{nothing}("a = 1987-07-05T17:45:00.5Z"))["a"]
+
     @test failval("2016-09-09T09:09:09.0+10:00"   , Internals.ErrOffsetDateNotSupported)
     @test failval("2016-09-09T09:09:09.012-02:00" , Internals.ErrOffsetDateNotSupported)
     @test failval("2016-09-09T09:09:09.0+10:00"   , Internals.ErrOffsetDateNotSupported)
     @test failval("2016-09-09T09:09:09.012-02:00" , Internals.ErrOffsetDateNotSupported)
 
     @test failval("2016-09-09T09:09:09.Z" , Internals.ErrParsingDateTime)
+    @test failval("2016-09-09T09:09:09.z" , Internals.ErrParsingDateTime)
+    @test failval("2016-09-09T09:09:09zz" , Internals.ErrParsingDateTime)
+    @test failval("2016-09-09T09:09:09Zz" , Internals.ErrParsingDateTime)
+    @test failval("2016-09-09z09:09:09"   , Internals.ErrParsingDateTime)
+    @test failval("2016-09-09T09:09:09z+01:00", Internals.ErrParsingDateTime)
+    @test failval("2016-02-31T09:09:09z"  , Internals.ErrParsingDateTime)
     @test failval("2016-9-09T09:09:09Z"   , Internals.ErrParsingDateTime)
     @test failval("2016-13-09T09:09:09Z"  , Internals.ErrParsingDateTime)
     @test failval("2016-02-31T09:09:09Z"  , Internals.ErrParsingDateTime)
@@ -204,6 +223,15 @@ end
     @test failval("\"x\\\ny\"", Internals.ErrInvalidEscapeCharacter)
     @test failval("\"x\\\r\ny\"", Internals.ErrInvalidEscapeCharacter)
     @test testval("\"\"\"x\\\ny\"\"\"", "xy")
+    # whitespace may follow the backslash
+    @test testval("\"\"\"x \\ \t\n  y\"\"\"", "x y")
+    @test testval("\"\"\"x \\ \r\n\n  y\"\"\"", "x y")
+    @test failval("\"\"\"x \\ y\"\"\"", Internals.ErrInvalidEscapeCharacter)
+    @test failval("\"x \\ \ny\"", Internals.ErrInvalidEscapeCharacter)
+    # a line does not end with only a carriage return
+    @test failval("\"\"\"x\\\ry\"\"\"", Internals.ErrInvalidEscapeCharacter)
+    @test failval("\"\"\"x \\ \ry\"\"\"", Internals.ErrInvalidEscapeCharacter)
+    @test failval("\"\"\"x \\ \n\ry\"\"\"", Internals.ErrInvalidEscapeCharacter)
 
     # Up to two quotes right before the closing delimiter of a multiline
     # string are part of its content (#64174)

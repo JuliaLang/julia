@@ -645,11 +645,10 @@ JL_DLLEXPORT void jl_ci_replace_nulldebuginfo(jl_code_instance_t *ci, jl_debugin
     jl_atomic_cmpswap_release(&ci->debuginfo, &debuginfo, di);
 }
 
-JL_DLLEXPORT jl_code_instance_t *jl_get_method_uninferred(
-        jl_method_instance_t *mi JL_PROPAGATES_ROOT, jl_value_t *rettype,
-        size_t min_world, size_t max_world, jl_debuginfo_t *di, jl_svec_t *edges)
+static jl_code_instance_t *lookup_method_uninferred(
+        jl_method_instance_t *mi JL_PROPAGATES_ROOT, jl_value_t *owner, jl_value_t *rettype,
+        size_t min_world, size_t max_world, jl_debuginfo_t *di, jl_svec_t *edges) JL_CANSAFEPOINT
 {
-    jl_value_t *owner = jl_nothing; // TODO: owner should be arg
     jl_code_instance_t *codeinst = jl_atomic_load_relaxed(&mi->cache);
     for (; codeinst; codeinst = jl_atomic_load_relaxed(&codeinst->next)) {
         if (jl_atomic_load_relaxed(&codeinst->min_world) <= min_world &&
@@ -671,10 +670,33 @@ JL_DLLEXPORT jl_code_instance_t *jl_get_method_uninferred(
                 return codeinst;
         }
     }
+    return NULL;
+}
+
+JL_DLLEXPORT jl_code_instance_t *jl_get_method_uninferred(
+        jl_method_instance_t *mi JL_PROPAGATES_ROOT, jl_value_t *rettype,
+        size_t min_world, size_t max_world, jl_debuginfo_t *di, jl_svec_t *edges)
+{
+    jl_value_t *owner = jl_nothing; // TODO: owner should be arg
+    jl_code_instance_t *codeinst = lookup_method_uninferred(mi, owner, rettype, min_world, max_world, di, edges);
+    if (codeinst)
+        return codeinst;
     codeinst = jl_new_codeinst(
         mi, owner, rettype, (jl_value_t*)jl_any_type, NULL, NULL,
         0, min_world, max_world, 0, NULL, di, edges);
-    jl_mi_cache_insert(mi, codeinst);
+    JL_GC_PUSH1(&codeinst);
+    // Look again under the lock, so that racing threads share one CodeInstance
+    jl_method_t *def = mi->def.method;
+    if (jl_is_method(def))
+        JL_LOCK(&def->writelock);
+    jl_code_instance_t *existing = lookup_method_uninferred(mi, owner, rettype, min_world, max_world, di, edges);
+    if (existing)
+        codeinst = existing;
+    else
+        jl_mi_cache_insert(mi, codeinst);
+    if (jl_is_method(def))
+        JL_UNLOCK(&def->writelock);
+    JL_GC_POP();
     return codeinst;
 }
 
@@ -925,13 +947,13 @@ static void foreach_top_nth_typename(void (*f)(jl_typename_t*, int, void*) JL_CA
     arraylist_new(&workqueue, 0);
 
     // Push initial work item as jl_value_t* then int (cast to void*)
-    arraylist_push(&workqueue, a);
-    arraylist_push(&workqueue, (void*)(uintptr_t)n);
+    arraylist_push_inline(&workqueue, a);
+    arraylist_push_inline(&workqueue, (void*)(uintptr_t)n);
 
     while (workqueue.len > 0) {
         // Pop int n then jl_value_t* a (reverse order)
-        int current_n = (int)(uintptr_t)arraylist_pop(&workqueue);
-        jl_value_t *current_a = (jl_value_t*)arraylist_pop(&workqueue);
+        int current_n = (int)(uintptr_t)arraylist_pop_inline(&workqueue);
+        jl_value_t *current_a = (jl_value_t*)arraylist_pop_inline(&workqueue);
         JL_GC_PROMISE_ROOTED(current_a);
 
         if (jl_is_some_Type(current_a)) {
@@ -942,8 +964,8 @@ static void foreach_top_nth_typename(void (*f)(jl_typename_t*, int, void*) JL_CA
                 *facts |= EXACTLY_TYPE;
             }
             else {
-                arraylist_push(&workqueue, jl_some_Type_T(current_a));
-                arraylist_push(&workqueue, (void*)(uintptr_t)-1);
+                arraylist_push_inline(&workqueue, jl_some_Type_T(current_a));
+                arraylist_push_inline(&workqueue, (void*)(uintptr_t)-1);
             }
         }
         else if (jl_is_datatype(current_a)) {
@@ -988,33 +1010,33 @@ static void foreach_top_nth_typename(void (*f)(jl_typename_t*, int, void*) JL_CA
                 jl_value_t *last = np > 0 ? jl_tparam(current_a, np - 1) : NULL;
                 if (last != NULL && jl_is_vararg(last) && np <= (size_t)current_n) {
                     // The nth argument, if there is one, comes from the trailing Vararg
-                    arraylist_push(&workqueue, jl_unwrap_vararg(last));
-                    arraylist_push(&workqueue, (void*)(uintptr_t)0);
+                    arraylist_push_inline(&workqueue, jl_unwrap_vararg(last));
+                    arraylist_push_inline(&workqueue, (void*)(uintptr_t)0);
                     *facts |= SHORT_TUPLE;
                 }
                 else if (np >= (size_t)current_n) {
-                    arraylist_push(&workqueue, jl_tparam(current_a, current_n - 1));
-                    arraylist_push(&workqueue, (void*)(uintptr_t)0);
+                    arraylist_push_inline(&workqueue, jl_tparam(current_a, current_n - 1));
+                    arraylist_push_inline(&workqueue, (void*)(uintptr_t)0);
                 }
                 else
                     *facts |= SHORT_TUPLE;
             }
         }
         else if (jl_is_typevar(current_a)) {
-            arraylist_push(&workqueue, ((jl_tvar_t*)current_a)->ub);
-            arraylist_push(&workqueue, (void*)(uintptr_t)current_n);
+            arraylist_push_inline(&workqueue, ((jl_tvar_t*)current_a)->ub);
+            arraylist_push_inline(&workqueue, (void*)(uintptr_t)current_n);
         }
         else if (jl_is_unionall(current_a)) {
-            arraylist_push(&workqueue, ((jl_unionall_t*)current_a)->body);
-            arraylist_push(&workqueue, (void*)(uintptr_t)current_n);
+            arraylist_push_inline(&workqueue, ((jl_unionall_t*)current_a)->body);
+            arraylist_push_inline(&workqueue, (void*)(uintptr_t)current_n);
         }
         else if (jl_is_uniontype(current_a)) {
             jl_uniontype_t *u = (jl_uniontype_t*)current_a;
             // Add both union branches to workqueue (push a second to visit first)
-            arraylist_push(&workqueue, u->b);
-            arraylist_push(&workqueue, (void*)(uintptr_t)current_n);
-            arraylist_push(&workqueue, u->a);
-            arraylist_push(&workqueue, (void*)(uintptr_t)current_n);
+            arraylist_push_inline(&workqueue, u->b);
+            arraylist_push_inline(&workqueue, (void*)(uintptr_t)current_n);
+            arraylist_push_inline(&workqueue, u->a);
+            arraylist_push_inline(&workqueue, (void*)(uintptr_t)current_n);
         }
     }
 
@@ -1152,9 +1174,57 @@ static void drop_all_methcache(jl_methcache_t *mc) JL_CANSAFEPOINT
     JL_UNLOCK(&mc->writelock);
 }
 
+static void end_uninferred(jl_method_instance_t *mi, size_t max_world) JL_NOTSAFEPOINT
+{
+    jl_code_instance_t *ci = jl_atomic_load_relaxed(&mi->cache);
+    for (; ci; ci = jl_atomic_load_relaxed(&ci->next)) {
+        if (jl_atomic_load_relaxed(&ci->max_world) == ~(size_t)0)
+            jl_atomic_store_relaxed(&ci->max_world, max_world);
+    }
+}
+
+static int end_uninferred_method(jl_typemap_entry_t *entry, void *closure) JL_CANSAFEPOINT
+{
+    jl_method_t *m = entry->func.method;
+    size_t max_world = *(size_t*)closure;
+    if (m->source == NULL)
+        return 1; // builtin
+    jl_method_instance_t *unspec = jl_atomic_load_relaxed(&m->unspecialized);
+    if (unspec)
+        end_uninferred(unspec, max_world);
+    jl_value_t *specs = jl_atomic_load_relaxed(&m->specializations);
+    if (!jl_is_svec(specs)) {
+        end_uninferred((jl_method_instance_t*)specs, max_world);
+        return 1;
+    }
+    for (size_t i = 0; i < jl_svec_len(specs); i++) {
+        jl_value_t *mi = jl_svecref(specs, i);
+        if (mi != jl_nothing)
+            end_uninferred((jl_method_instance_t*)mi, max_world);
+    }
+    return 1;
+}
+
+// the world that the compiler is being bootstrapped in, or 0 (only set while single-threaded)
+static size_t bootstrap_world = 0;
+
+// Start bootstrapping the compiler in the current world. Code compiled before this could not
+// resolve globals, so compile it again on its next use.
+JL_DLLEXPORT void jl_start_bootstrap(void) JL_CANSAFEPOINT
+{
+    if (jl_typeinf_func != NULL)
+        return; // replacing the compiler of a running session
+    size_t world = jl_get_tls_world_age();
+    size_t max_world = world - 1;
+    jl_typemap_visitor(jl_atomic_load_relaxed(&jl_method_table->defs), end_uninferred_method, &max_world);
+    drop_all_methcache(jl_method_table->cache);
+    bootstrap_world = world;
+}
+
 JL_DLLEXPORT void jl_set_typeinf_func(jl_value_t *f) JL_CANSAFEPOINT
 {
     if (jl_typeinf_func == NULL) {
+        bootstrap_world = 0;
         // drop the major caches, so that their structure can now be inferred
         drop_all_methcache(jl_method_table->cache);
     }
@@ -2049,9 +2119,9 @@ JL_DLLEXPORT void jl_promote_cis_to_current(jl_code_instance_t **cis, size_t n, 
         arraylist_t workqueue;
         arraylist_new(&workqueue, 0);
         for (size_t i = 0; i < n; i++)
-            arraylist_push(&workqueue, cis[i]);
+            arraylist_push_inline(&workqueue, cis[i]);
         while (workqueue.len > 0) {
-            jl_code_instance_t *current_ci = (jl_code_instance_t *)arraylist_pop(&workqueue);
+            jl_code_instance_t *current_ci = (jl_code_instance_t *)arraylist_pop_inline(&workqueue);
             if (jl_atomic_load_relaxed(&current_ci->max_world) != validated_world)
                 continue;
             jl_atomic_store_relaxed(&current_ci->max_world, ~(size_t)0);
@@ -2060,7 +2130,7 @@ JL_DLLEXPORT void jl_promote_cis_to_current(jl_code_instance_t **cis, size_t n, 
                 jl_value_t *edge = jl_svecref(edges, i);
                 if (!jl_is_code_instance(edge))
                     continue;
-                arraylist_push(&workqueue, edge);
+                arraylist_push_inline(&workqueue, edge);
             }
         }
         arraylist_free(&workqueue);
@@ -2437,8 +2507,12 @@ static int is_replacing(char ambig, jl_value_t *type, jl_method_t *m, jl_method_
     size_t k;
     for (k = 0; k < n; k++) {
         jl_method_t *m2 = d[k];
+        // without an ambiguity, a method m2 that covers the intersection too matters only if
+        // it is more specific than the new method (below): skip the subtype tests otherwise
+        if (m == m2 || (!ambig && !morespec[k]))
+            continue;
         // see if m2 also fully covered this intersection
-        if (m == m2 || !(jl_subtype(isect, m2->sig) || (isect2 && jl_subtype(isect2, m2->sig))))
+        if (!(jl_subtype(isect, m2->sig) || (isect2 && jl_subtype(isect2, m2->sig))))
             continue;
         if (morespec[k])
             // not actually shadowing this--m2 will still be better
@@ -3760,10 +3834,13 @@ void jl_method_table_activate_with_record(jl_method_t *method, jl_array_t *recor
     size_t rn = 0; // that replayed head
     size_t nrec = 0; // of which the record's own entries
     if (replaying) {
+        // allocated for a head that is not empty: most methods of an image have none
         nrec = jl_array_nrows(record);
-        oldvalue = (jl_value_t*)jl_alloc_vec_any(0);
-        for (size_t i = 0; i < nrec; i++)
-            jl_array_ptr_1d_push((jl_array_t*)oldvalue, jl_array_ptr_ref(record, i));
+        if (nrec > 0) {
+            oldvalue = (jl_value_t*)jl_alloc_vec_any(0);
+            for (size_t i = 0; i < nrec; i++)
+                jl_array_ptr_1d_push((jl_array_t*)oldvalue, jl_array_ptr_ref(record, i));
+        }
         size_t nint = jl_idset_max(interferences);
         for (size_t i = 0; i < nint; i++) {
             jl_method_t *m = (jl_method_t*)jl_genericmemory_ptr_ref(interferences, i);
@@ -3774,9 +3851,11 @@ void jl_method_table_activate_with_record(jl_method_t *method, jl_array_t *recor
                 j++;
             if (j < nrec)
                 continue; // ambiguous, listed above
+            if (oldvalue == NULL)
+                oldvalue = (jl_value_t*)jl_alloc_vec_any(0);
             jl_array_ptr_1d_push((jl_array_t*)oldvalue, (jl_value_t*)m);
         }
-        rn = jl_array_nrows(oldvalue);
+        rn = oldvalue == NULL ? 0 : jl_array_nrows(oldvalue);
         // a recorded method was deleted or replaced since, so scan everything
         for (size_t i = 0; i < rn && replaying; i++) {
             jl_method_t *m = (jl_method_t*)jl_array_ptr_ref(oldvalue, i);
@@ -4475,8 +4554,8 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
             // copy fptr from the template method definition, if present
             jl_method_instance_t *unspec = jl_atomic_load_relaxed(&def->unspecialized);
             if (unspec) {
-                codeinst = jl_atomic_load_relaxed(&unspec->cache);
-                if (codeinst && jl_atomic_load_acquire(&codeinst->invoke) != NULL) {
+                codeinst = jl_method_compiled(unspec, world);
+                if (codeinst) {
                     if (need_copy_to_mi_cache(mi->sparam_vals, unspec, cause)) {
                         codeinst = copy_to_mi_cache(mi, codeinst);
                         mi2 = mi;
@@ -4487,7 +4566,6 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
                     promote_cache_method(F, args, nargs, world, mi2, mi == mi2 ? mi->specTypes : normalize_to_cacheable_sig(mi), cause);
                     return codeinst;
                 }
-                codeinst = NULL;
             }
         }
     }
@@ -4603,7 +4681,10 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
                 else
                     codeinst = jl_method_compiled(unspec, world);
                 if (!codeinst || jl_atomic_load_relaxed(&codeinst->invoke) == NULL) {
-                    codeinst = jl_get_method_uninferred(unspec, (jl_value_t*)jl_any_type, 1, ~(size_t)0, NULL, NULL);
+                    // while bootstrapping, compile for this world only, so that global reads can be resolved
+                    int only_world = world == bootstrap_world && jl_is_method(def);
+                    codeinst = jl_get_method_uninferred(unspec, (jl_value_t*)jl_any_type,
+                        only_world ? world : 1, only_world ? world : ~(size_t)0, NULL, NULL);
                     // ask codegen to make the fptr for unspec
                     jl_callptr_t ucache_invoke = jl_atomic_load_acquire(&codeinst->invoke);
                     if (ucache_invoke == NULL) {

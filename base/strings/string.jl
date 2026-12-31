@@ -192,7 +192,8 @@ ncodeunits(s::String) = Core.sizeof(s)
 codeunit(s::String) = UInt8
 
 codeunit(s::String, i::Integer) = codeunit(s, Int(i)::Int)
-@assume_effects :foldable @inline function codeunit(s::String, i::Int)
+# not `:noub` when the bounds check is elided by `@inbounds`
+@assume_effects :foldable !:noub :noub_if_noinbounds @inline function codeunit(s::String, i::Int)
     @boundscheck checkbounds(s, i)
     b = GC.@preserve s unsafe_load(pointer(s, i))
     return b
@@ -489,10 +490,11 @@ is_valid_continuation(c) = c & 0xc0 == 0x80
 
 @inline function iterate(s::Union{String, StringView}, i::Int=firstindex(s))
     (i % UInt) - 1 < ncodeunits(s) || return nothing
-    b = @inbounds codeunit(s, i)
+    # :noub because `i` was just checked
+    b = @assume_effects :noub @inbounds codeunit(s, i)
     u = UInt32(b) << 24
     between(b, 0x80, 0xf7) || return reinterpret(Char, u), i+1
-    return @noinline iterate_continued(s, i, u)
+    return @assume_effects :noub @noinline iterate_continued(s, i, u)
 end
 
 # duck-type s so that external UTF-8 string packages like StringViews can hook in
@@ -586,7 +588,7 @@ function length(s::StringView)
 end
 
 # effects needed because @inbounds
-@assume_effects :consistent :effect_free @inline function length(s::String, i::Int, j::Int)
+@assume_effects :consistent :effect_free :noub_if_noinbounds @inline function length(s::String, i::Int, j::Int)
     _length(s, i, j)
 end
 

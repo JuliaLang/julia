@@ -471,7 +471,6 @@ end
 
 skip_ws(l::Parser) = accept_batch(l, iswhitespace)
 
-skip_ws_nl_no_comment(l::Parser)::Bool = accept_batch(l, x -> iswhitespace(x) || isnewline(x))
 
 function skip_ws_nl(l::Parser)::Bool
     skipped = false
@@ -1239,8 +1238,9 @@ function parse_datetime(l)
 
     h, m, s, ms = @try _parse_local_time(l)
 
-    # Julia doesn't support offset times
-    if !accept(l, 'Z')
+    # Julia doesn't support offset times. A UTC offset may be written as
+    # either "Z" or "z" (RFC 3339 section 5.6, which TOML follows).
+    if !(accept(l, 'Z') || accept(l, 'z'))
         if accept(l, '+') || accept(l, '-')
             return ParserError(ErrOffsetDateNotSupported)
         end
@@ -1416,9 +1416,21 @@ function parse_string_continue(l::Parser, multiline::Bool, quoted::Bool)::Err{St
         c = eat_char(l) # eat the character we stopped at
         next_slash = c == '\\'
         if next_slash && !quoted
-            if multiline && (peek(l) == '\n' || peek(l) == '\r')
+            if multiline && (iswhitespace(peek(l)) || isnewline(peek(l)))
                 push!(l.chunks, start_chunk:(l.prevpos-1-1)) # -1 due to eating the slash
-                skip_ws_nl_no_comment(l)
+                # Only whitespace is allowed between the slash and the end of the line
+                found_newline = false
+                while true
+                    skip_ws(l)
+                    cr = accept(l, '\r')
+                    if accept(l, '\n')
+                        found_newline = true
+                    elseif cr || !found_newline
+                        return ParserError(ErrInvalidEscapeCharacter)
+                    else
+                        break
+                    end
+                end
                 start_chunk = l.prevpos
             else
                 c = eat_char(l) # eat the escaped character

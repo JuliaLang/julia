@@ -580,11 +580,17 @@ function _run_atexit_hooks(exitcode::Cint)
                 f()
             end
         catch ex
-            showerror(stderr, ex)
-            show_backtrace(stderr, catch_backtrace())
-            println(stderr)
+            # `invokelatest`, so that new methods of what the error display calls do not
+            # invalidate `_atexit`, which every process runs
+            invokelatest(show_hook_error, ex, catch_backtrace())
         end
     end
+end
+
+function show_hook_error(@nospecialize(ex), bt)
+    showerror(stderr, ex)
+    show_backtrace(stderr, bt)
+    println(stderr)
 end
 
 ## system image setup ##
@@ -659,9 +665,7 @@ function _postoutput()
         try
             f()
         catch ex
-            showerror(stderr, ex)
-            show_backtrace(stderr, catch_backtrace())
-            println(stderr)
+            invokelatest(show_hook_error, ex, catch_backtrace())
         end
     end
 end

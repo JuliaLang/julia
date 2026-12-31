@@ -48,7 +48,7 @@ Assisted-by: Claude Code (Fable 5.2)
  1 file changed, 116 insertions(+), 10 deletions(-)
 
 diff --git a/libraries/liblmdb/mdb.c b/libraries/liblmdb/mdb.c
-index 25ae293..b8da944 100644
+index ac3adfe..8769aeb 100644
 --- a/libraries/liblmdb/mdb.c
 +++ b/libraries/liblmdb/mdb.c
 @@ -173,19 +173,20 @@ typedef SSIZE_T	ssize_t;
@@ -266,7 +266,7 @@ index 25ae293..b8da944 100644
  #endif
  
  	return MDB_SUCCESS;
-@@ -6705,6 +6797,16 @@ mdb_env_close_active(MDB_env *env, int excl)
+@@ -6718,6 +6810,16 @@ mdb_env_close_active(MDB_env *env, int excl)
  #endif
  		(void) close(env->me_lfd);
  	}
@@ -283,7 +283,7 @@ index 25ae293..b8da944 100644
  #if MDB_RPAGE_CACHE
  	if (MDB_REMAPPING(env->me_flags))
  	{
-@@ -6739,6 +6841,10 @@ mdb_env_close(MDB_env *env)
+@@ -6752,6 +6854,10 @@ mdb_env_close(MDB_env *env)
  	mdb_env_close_active(env, 0);
  #if MDB_RPAGE_CACHE
  	free(env->me_enckey.mv_data);

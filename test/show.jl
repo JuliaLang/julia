@@ -3172,15 +3172,15 @@ end
     lines_shown(obj) = length(findall('\n', sprint(io->show(io, obj))))
     @test lines_shown(ir) == instructions
 
-    # insert a couple of instructions
+    # insert a couple of instructions, the last one first
     let inst = Core.Compiler.NewInstruction(Expr(:identity, 1), Nothing)
-        Core.Compiler.insert_node!(ir, 2, inst)
+        Core.Compiler.insert_node!(ir, 4, inst)
     end
     let inst = Core.Compiler.NewInstruction(Expr(:identity, 2), Nothing)
         Core.Compiler.insert_node!(ir, 2, inst)
     end
     let inst = Core.Compiler.NewInstruction(Expr(:identity, 3), Nothing)
-        Core.Compiler.insert_node!(ir, 4, inst)
+        Core.Compiler.insert_node!(ir, 2, inst)
     end
     instructions += 3
     @test lines_shown(ir) == instructions
@@ -3198,6 +3198,15 @@ end
 
     ir = Core.Compiler.complete(compact)
     @test lines_shown(compact) == instructions + 1
+
+    # a φ-node goes first, and what replaces it keeps that place
+    ir = only(Base.code_ircode(foo, (Int,)))[1]
+    Core.Compiler.insert_node!(ir, 1, Core.Compiler.NewInstruction(Expr(:identity, 4), Nothing))
+    phi = Core.Compiler.insert_node!(ir, 1, Core.Compiler.NewInstruction(Core.PhiNode(), Nothing))
+    compact = Core.Compiler.IncrementalCompact(ir)
+    compact[Core.Compiler.OldSSAValue(phi.id)][:stmt] = Expr(:identity, 5)
+    Core.Compiler.iterate(compact)
+    @test count(":identity, 4", sprint(show, compact)) == 1
 end
 
 @testset "#46424: IncrementalCompact displays wrong basic-block boundaries" begin

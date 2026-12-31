@@ -352,7 +352,7 @@ function propagate_unpublished_cycle_proof!(
         frames::Vector{AbsIntState{I}}, cycleid::Int, world::UInt,
         cycle_valid_worlds::WorldRange
     ) where {I<:AbstractInterpreter}
-    unpublished = InferenceState{I}[]
+    unpublished = Vector{InferenceState{I}}(undef, 0)
     anchor = nothing
     for frameid = cycleid:length(frames)
         caller = frames[frameid]::InferenceState
@@ -1129,18 +1129,17 @@ function record_slot_assign!(sv::InferenceState)
     # look at all assignments to slots
     # and union the set of types stored there
     # to compute a lower bound on the storage required
+    # (`type_annotate!` has wrapped the unreachable ones in `Const`)
     body = sv.src.code::Vector{Any}
     slottypes = sv.slottypes::Vector{Any}
     ssavaluetypes = sv.ssavaluetypes
     for i = 1:length(body)
         expr = body[i]
         # find all reachable assignments to locals
-        if was_reached(sv, i) && isexpr(expr, :(=))
+        if isexpr(expr, :(=))
             lhs = expr.args[1]
             if isa(lhs, SlotNumber)
-                typ = ssavaluetypes[i]
-                @assert typ !== NOT_FOUND "active slot in unreached region"
-                vt = widenconst_split(typ)
+                vt = widenconst_split(ssavaluetypes[i])
                 if vt !== Bottom
                     id = slot_id(lhs)
                     otherTy = slottypes[id]
@@ -1159,6 +1158,25 @@ function record_slot_assign!(sv::InferenceState)
     return nothing
 end
 
+# Find the statements that can be reached according to the final types. Inference may have reached
+# more: in a recursive cycle, the type of a call can become `Bottom` after inference went on to the
+# code that follows the call.
+function find_reachable_stmts(sv::InferenceState)
+    reachable = BitSet()
+    worklist = Int[1]
+    while !isempty(worklist)
+        block = sv.cfg.blocks[pop!(worklist)]
+        first(block.stmts) in reachable && continue
+        for i in block.stmts
+            was_reached(sv, i) || break
+            push!(reachable, i)
+            sv.ssavaluetypes[i] === Bottom && !isa(sv.src.code[i], PhiNode) && break # must-throw
+            i == last(block.stmts) && append!(worklist, block.succs)
+        end
+    end
+    return reachable
+end
+
 # annotate types of all symbols in AST, preparing for optimization
 function type_annotate!(::AbstractInterpreter, sv::InferenceState)
     # widen slot wrappers from `slottypes`
@@ -1166,10 +1184,6 @@ function type_annotate!(::AbstractInterpreter, sv::InferenceState)
     for i = 1:length(slottypes)
         slottypes[i] = widenslotwrapper(slottypes[i])
     end
-
-    # compute the required type for each slot
-    # to hold all of the items assigned into it
-    record_slot_assign!(sv)
 
     # annotate variables load types
     src = sv.src
@@ -1181,9 +1195,11 @@ function type_annotate!(::AbstractInterpreter, sv::InferenceState)
     # widen slot wrappers (`Conditional` and `MustAlias`) and remove `NOT_FOUND` from `ssavaluetypes`
     # and mark any unreachable statements by wrapping them in Const(...), to distinguish them from
     # must-throw statements which also have type Bottom
+    has_bottom = any(@nospecialize(typ) -> typ === Bottom, ssavaluetypes)
+    reachable = has_bottom ? find_reachable_stmts(sv) : nothing
     for i = 1:nstmt
         expr = stmts[i]
-        if was_reached(sv, i)
+        if reachable === nothing ? was_reached(sv, i) : i in reachable
             ssavaluetypes[i] = widenslotwrapper(ssavaluetypes[i]) # 3
         else # i.e. any runtime execution will never reach this statement
             push!(sv.unreachable, i)
@@ -1196,6 +1212,10 @@ function type_annotate!(::AbstractInterpreter, sv::InferenceState)
             end
         end
     end
+
+    # compute the required type for each slot
+    # to hold all of the items assigned into it
+    record_slot_assign!(sv)
 
     # widen slot wrappers (`Conditional` and `MustAlias`) in `bb_states`
     for bbstate in sv.bb_states

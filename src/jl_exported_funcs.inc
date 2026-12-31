@@ -238,8 +238,10 @@
     XX(jl_global_event_loop) \
     XX(jl_has_empty_intersection) \
     XX(jl_has_free_typevars) \
+    XX(jl_has_free_typevars_slow) \
     XX(jl_has_so_reuseport) \
     XX(jl_has_typevar) \
+    XX(jl_has_typevar_slow) \
     XX(jl_has_typevar_from_unionall) \
     XX(jl_hrtime) \
     XX(jl_idtable_rehash) \

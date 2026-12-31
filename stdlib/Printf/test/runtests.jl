@@ -50,6 +50,18 @@ Printf.fmt(buf, pos, arg::DigitsNumber, spec::Printf.Spec{T}) where {T <: Printf
     #40318
     @test @sprintf("%p", 0xfffffffffffe0000) == "0xfffffffffffe0000"
 
+    # the sign flags and the minimum number of digits need room in the buffer
+    @test @sprintf("%+p", 0xfffffffffffe1234) == "+0xfffffffffffe1234"
+    @test @sprintf("% p", 0xfffffffffffe1234) == " 0xfffffffffffe1234"
+    @test @sprintf("%+p", 0xfffe1234) == "+0xfffe1234"
+    @test @sprintf("%p", 0x12) == "0x00000012"
+    @test @sprintf("%p", 0x1234) == "0x00001234"
+    @test @sprintf("%-12p|", true) == "0x00000001  |"
+
+    # the `0` flag adds digits to the minimum number
+    @test @sprintf("%020p", UInt64(0x12)) == "0x000000000000000012"
+    @test @sprintf("%+020p", UInt64(0x12)) == "+0x00000000000000012"
+
 end
 
 @testset "%a" begin
@@ -327,6 +339,17 @@ end
     @test (Printf.@sprintf "%-.3s" "test") == "tes"
     @test (Printf.@sprintf "%#-.3s" "test") == "\"te"
 
+    # issue #65941
+    @test (Printf.@sprintf "%#.0s" "test") == ""
+    @test (Printf.@sprintf "%#.0s" :test) == ""
+    @test (Printf.@sprintf "%#5.0s" "test") == "     "
+    @test (Printf.@sprintf "%#-5.0s" :test) == "     "
+    @test (Printf.@sprintf "%#.1s" "test") == "\""
+    @test (Printf.@sprintf "%#.1s" :test) == ":"
+    # nothing is printed, also no characters of width 0
+    @test (Printf.@sprintf "%#.0s" "\ntest") == ""
+    @test (Printf.@sprintf "%3.0s" "\ntest") == "   "
+
     # issue #41068
     @test Printf.@sprintf("%.2s", "föó") == "fö"
     @test Printf.@sprintf("%5s", "föó") == "  föó"
@@ -517,6 +540,15 @@ end
 
     # Check that Printf does not attempt to output more than 8KiB worth of digits
     @test_throws ArgumentError Printf.@sprintf("%f", parse(BigFloat, "1e99999"))
+
+    # Check BigFloat buffer resizing at exact capacity and with preceding output (#64204, #64185)
+    @test Printf.@sprintf("%320f", big"2.0") == " "^312 * "2.000000"
+    @test Printf.@sprintf("%s%320f", "a"^100, big"2.0") == "a"^100 * " "^312 * "2.000000"
+    @test Printf.@sprintf("%s%f", "a"^100, big"1e400") == "a"^100 * Printf.@sprintf("%f", big"1e400")
+    # and with something behind the BigFloat, if it needs new room or fits into the rest of the buffer
+    @test Printf.@sprintf("%f m", big"1e400") == Printf.@sprintf("%f", big"1e400") * " m"
+    @test Printf.@sprintf("%f%s", big"1e400", "b"^1000) == Printf.@sprintf("%f", big"1e400") * "b"^1000
+    @test Printf.@sprintf("%8193f!", big"2.0") == " "^8185 * "2.000000!"
 
     # Check bug with precision > length of string
     @test Printf.@sprintf("%4.2s", "a") == "   a"
@@ -866,6 +898,7 @@ end
     @test Printf.@sprintf("%*.*d", 10, 4, 12)    == "      0012"
     @test Printf.@sprintf("%+*.*d", 10, 4, 12)   == "     +0012"
     @test Printf.@sprintf("%0*.*d", 10, 4, 12)   == "      0012"
+    @test Printf.@sprintf("%0*d", typemin(Int), 12) == "12"
     @test Printf.@sprintf("%.*d", -6, 42)        == "42"
     @test Printf.@sprintf("%.*d", -24, typemax(Int64)) == string(typemax(Int64))
     @test Printf.@sprintf("%.*s", -6, "abc")     == "abc"

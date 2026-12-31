@@ -974,3 +974,9 @@ end
         @test (@allocated print_show(io, x)) == 0
     end
 end
+
+@testset "reading a Bool takes the lowest bit" begin
+    for b in (0x00, 0x01, 0x02, 0x03, 0xfe, 0xff)
+        @test read(IOBuffer([b]), Bool) === read!(IOBuffer([b]), [false])[1] === isodd(b)
+    end
+end

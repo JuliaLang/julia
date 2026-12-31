@@ -1500,6 +1500,23 @@ mktempdir() do dir
         end
     end
 
+    @testset "Use closed repo" begin
+        # These must throw, not crash
+        repo = LibGit2.GitRepo(cache_repo)
+        tree = LibGit2.GitTree(repo, "HEAD^{tree}")
+        close(repo)
+        @test_throws AssertionError LibGit2.GitConfig(repo)
+        @test_throws AssertionError LibGit2.default_signature(repo)
+        @test_throws AssertionError LibGit2.Signature(repo)
+        @test_throws AssertionError LibGit2.GitReference(repo, commit_oid1, "refs/heads/closed")
+        @test_throws AssertionError LibGit2.GitObject(tree[1])
+        LibGit2.with(LibGit2.GitRemoteDetached(repo_url)) do remote
+            refspec = "refs/heads/$default_branch"
+            @test_throws AssertionError LibGit2.add_fetch!(repo, remote, refspec)
+            @test_throws AssertionError LibGit2.add_push!(repo, remote, refspec)
+        end
+    end
+
     @testset "Show closed repo" begin
         # Make sure this doesn't crash
         buf = IOBuffer()
@@ -2228,6 +2245,27 @@ mktempdir() do dir
                     @test LibGit2.isfilled(cred)
                     @test cred.username == "bob"
                     Base.shred!(cred)
+                end
+
+                # a helper that fails is ignored
+                open(config_path, "w+") do fp
+                    write(fp, """
+                        [credential]
+                            helper = nonexistent-helper
+                        [credential]
+                            helper = $(store_helper(bob_store))
+                        """)
+                end
+                LibGit2.with(LibGit2.GitConfig(config_path, LibGit2.Consts.CONFIG_LEVEL_APP)) do cfg
+                    cred = GitCredential("https", "mygithost")
+                    LibGit2.fill!(cfg, cred)
+                    @test cred.username == "bob"
+                    Base.shred!(cred)
+
+                    Base.shred!(LibGit2.UserPasswordCredential("bob", "s3cre7")) do cred
+                        @test LibGit2.approve(cfg, cred, "https://mygithost") === nothing
+                        @test LibGit2.reject(cfg, cred, "https://mygithost") === nothing
+                    end
                 end
 
                 # no more helpers are tried once the credential is filled

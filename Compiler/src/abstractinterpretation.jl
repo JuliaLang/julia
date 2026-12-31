@@ -1915,17 +1915,18 @@ function (inferiterate_2arg::InferIterate2Arg)(interp, sv)
     # Try to unroll the iteration up to max_tuple_splat, which covers any finite
     # length iterators, or interesting prefix
     while true
-        if state.stateordonet_widened === Nothing
+        stateordonet_widened = state.stateordonet_widened
+        if stateordonet_widened === Nothing
             iterateresult[] = AbstractIterationResult(ret, AbstractIterationInfo(calls, true))
             return true
         end
-        if Nothing <: state.stateordonet_widened || length(ret) >= InferenceParams(interp).max_tuple_splat
+        if Nothing <: stateordonet_widened || length(ret) >= InferenceParams(interp).max_tuple_splat
             break
         end
-        if (!isa(state.stateordonet_widened, DataType) ||
-            !(state.stateordonet_widened <: Tuple) ||
-            isvatuple(state.stateordonet_widened) ||
-            length(state.stateordonet_widened.parameters) != 2)
+        if (!isa(stateordonet_widened, DataType) ||
+            !(stateordonet_widened <: Tuple) ||
+            isvatuple(stateordonet_widened) ||
+            length(stateordonet_widened.parameters) != 2)
             break
         end
         nstatetype = getfield_tfunc(𝕃ᵢ, state.stateordonet, Const(2))
@@ -3134,7 +3135,7 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
                 fargs_reverse = nothing
             end
             argtypes_reverse = Any[typeof(<:), argtypes[3], argtypes[2]]
-            call_reverse = abstract_call_known(interp, <:, ArgInfo(fargs_reverse, argtypes_reverse), si, vtypes, sv, max_methods)
+            call_reverse = abstract_call_known(interp, <:, ArgInfo(fargs_reverse, argtypes_reverse), si, vtypes, sv, max_methods)::Future
             return Future{CallMeta}(isready(call) && isready(call_reverse), interp, sv) do interp, sv
                 return call_reverse[]
             end
@@ -3885,7 +3886,7 @@ function abstract_eval_isdefinedglobal(interp::AbstractInterpreter, sv::AbsIntSt
     elseif length(argtypes) > 6
         return CallMeta(Union{}, ArgumentError, EFFECTS_THROWS, NoCallInfo())
     else
-        return CallMeta(Bool, Union{ConcurrencyViolationError, TypeError, UndefVarError}, generic_isdefinedglobal_effects, NoCallInfo())
+        return CallMeta(Bool, generic_getglobal_exct, generic_isdefinedglobal_effects, NoCallInfo())
     end
 end
 
@@ -4592,8 +4593,10 @@ end
 end
 @nospecializeinfer function bool_rt_to_conditional(@nospecialize(rt), slot_id::Int, info::BestguessInfo)
     ⊑ᵢ = ⊑(typeinf_lattice(info.interp))
+    change = info.changes[slot_id]
+    change.ssadef == 0 || return rt # the slot no longer holds the argument
     old = info.slottypes[slot_id]
-    new = widenslotwrapper(info.changes[slot_id].typ) # avoid nested conditional
+    new = widenslotwrapper(change.typ) # avoid nested conditional
     if isvarargtype(old) || isvarargtype(new)
         return rt
     end
@@ -4894,6 +4897,7 @@ function typeinf_local(interp::AbstractInterpreter, frame::InferenceState, nextr
                     if nothrow
                         add_curr_ssaflag!(frame, IR_FLAG_NOTHROW)
                     else
+                        set_curr_ssaflag!(frame, IR_FLAG_NULL, IR_FLAG_NOTHROW)
                         update_exc_bestguess!(interp, TypeError, frame)
                         propagate_to_error_handler!(𝕃ᵢ, currstate, slot_aliases, currsaw_latestworld, frame)
                         merge_effects!(interp, frame, EFFECTS_THROWS)

@@ -137,6 +137,8 @@ typedef enum {
     JL_GC_AUTO = 0, // use heuristics to determine the collection type
     JL_GC_FULL = 1, // force a full collection
     JL_GC_INCREMENTAL = 2, // force an incremental collection
+    // Flag for `JL_GC_FULL`: do a full sweep even if the last sweep was a full one
+    JL_GC_FORCE_FULL_SWEEP = 4,
 } jl_gc_collection_t;
 // Enables or disables (depending on the value of the argument) the collector. Returns
 // whether GC was previously enabled.

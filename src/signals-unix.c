@@ -1395,6 +1395,8 @@ static void *signal_listener(void *arg) JL_NOTSAFEPOINT
 {
     sigset_t sset;
     int sig, critical, profile;
+    // this thread unwinds other threads while they are suspended
+    jl_unw_ensure_tls();
     jl_sigsetset(&sset);
 #if defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 199309L
     siginfo_t info;

@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Will Cosgrove <will@panic.com>
+Date: Thu, 27 Feb 2025 11:46:52 -0800
+Subject: [PATCH 12/17] _libssh2_base64_decode() handle malformed data (#1551)
+
+Make sure to allocate enough space for malformed base64 encoded data.  Changed signed size values to unsigned to match input so we can't possibly truncate input.
+
+Credit:
+Stanislav Osipov
+
+Upstream commit: https://github.com/libssh2/libssh2/commit/8cad398b0fefbaa16cc950e2e248fd07c7d66ddc
+Applies to 1.11.1 unchanged.
+---
+ src/misc.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/misc.c b/src/misc.c
+index 6c28327c..f294c2d0 100644
+--- a/src/misc.c
++++ b/src/misc.c
+@@ -384,9 +384,9 @@ int _libssh2_base64_decode(LIBSSH2_SESSION *session,
+     unsigned char *d;
+     const char *s;
+     short v;
+-    ssize_t i = 0, len = 0;
++    size_t i = 0, len = 0;
+ 
+-    *data = LIBSSH2_ALLOC(session, ((src_len / 4) * 3) + 1);
++    *data = LIBSSH2_ALLOC(session, src_len);
+     d = (unsigned char *) *data;
+     if(!d) {
+         return _libssh2_error(session, LIBSSH2_ERROR_ALLOC,

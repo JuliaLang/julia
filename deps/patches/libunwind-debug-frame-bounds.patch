@@ -1,0 +1,104 @@
+dwarf: keep .debug_frame CIE/FDE walks inside the section
+https://github.com/libunwind/libunwind/commit/f3d3fda68c241772cb5a9a65cb5967fc7c4c1df5
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: basavaraj-sm05 <basavaraj@digiscrypt.com>
+Date: Thu, 19 Nov 2026 02:41:49 +0530
+Subject: [PATCH] dwarf: keep .debug_frame CIE/FDE walks inside the section
+
+debug_frame_index_make() walks the .debug_frame copy that
+load_debug_frame() reads from the object being unwound, through the
+local accessors, which do not validate addresses. That object can be a
+library named in another process's maps, a core file's backing file or a
+separate debug file, so its contents are untrusted.
+
+The walk read each entry's length word without checking that it fit in
+the buffer, trusted the 32- or 64-bit length to stay inside the section
+(a 64-bit length can wrap item_end backwards), and handed every FDE to
+dwarf_extract_proc_info_from_fde(), which follows the FDE's CIE pointer,
+a section offset, to buf + offset with no bound at all. Any of these
+reads past the heap buffer, and the indexed FDEs are later re-parsed by
+dwarf_search_unwind_table() and have their CFI run up to fde_instr_end.
+
+Add debug_frame_entry_end() to check that an entry's length field and
+body fit in the buffer. Stop the walk at the first entry that does not,
+and skip an FDE whose CIE pointer does not name an entry inside the
+section, so only FDEs with in-bounds extents reach the index.
+
+(cherry picked from commit 10cd681aee9ba10acd8fdb24da8146ae1e4539a5)
+Signed-off-by: Stephen M. Webb <stephen.webb@bregmasoft.ca>
+(cherry picked from commit f3d3fda68c241772cb5a9a65cb5967fc7c4c1df5)
+
+Backport to 1.8.4: context adjusted, no change to the added code.
+---
+ src/dwarf/Gfind_proc_info-lsb.c | 43 ++++++++++++++++++++++++++++++++-
+ 1 file changed, 42 insertions(+), 1 deletion(-)
+
+diff --git a/src/dwarf/Gfind_proc_info-lsb.c b/src/dwarf/Gfind_proc_info-lsb.c
+index ee043478..3e346cf5 100644
+--- a/src/dwarf/Gfind_proc_info-lsb.c
++++ b/src/dwarf/Gfind_proc_info-lsb.c
+@@ -319,6 +319,39 @@ locate_debug_info (unw_addr_space_t as, unw_word_t addr, unw_word_t segbase,
+   return fdesc;
+ }
+ 
++/* Return the offset just past the CIE or FDE that starts OFFSET bytes into
++   the .debug_frame buffer BUF, or 0 if the entry's length field or the body
++   it describes does not fit in the buffer.  */
++
++static size_t
++debug_frame_entry_end (const char *buf, size_t bufsize, uint64_t offset)
++{
++  uint32_t u32val;
++  uint64_t u64val;
++
++  if (offset > bufsize || bufsize - offset < sizeof (u32val))
++    return 0;
++  memcpy (&u32val, buf + offset, sizeof (u32val));
++  offset += sizeof (u32val);
++
++  if (u32val != 0xffffffff)
++    {
++      /* The body must at least hold the 32-bit CIE id or CIE pointer.  */
++      if (u32val < sizeof (uint32_t) || u32val > bufsize - offset)
++        return 0;
++      return offset + u32val;
++    }
++
++  if (bufsize - offset < sizeof (u64val))
++    return 0;
++  memcpy (&u64val, buf + offset, sizeof (u64val));
++  offset += sizeof (u64val);
++
++  if (u64val < sizeof (uint64_t) || u64val > bufsize - offset)
++    return 0;
++  return offset + u64val;
++}
++
+ static size_t
+ debug_frame_index_make (struct unw_debug_frame_list *fdesc)
+ {
+@@ -335,6 +368,11 @@ debug_frame_index_make (struct unw_debug_frame_list *fdesc)
+       uint64_t cie_id = 0;
+       uint64_t id_for_cie;
+ 
++      /* Stop at an entry that runs past the end of the section.  */
++      if (!debug_frame_entry_end (buf, bufsize,
++                                  item_start - (unw_word_t) (uintptr_t) buf))
++        break;
++
+       dwarf_readu32 (unw_local_addr_space, a, &addr, &u32val, NULL);
+ 
+       if (u32val == 0)
+@@ -368,7 +406,10 @@ debug_frame_index_make (struct unw_debug_frame_list *fdesc)
+           ;
+           /*Debug (1, "Found CIE at %.8x.\n", item_start);*/
+         }
+-      else
++      /* The CIE pointer of a .debug_frame FDE is a section offset, which
++         dwarf_extract_proc_info_from_fde() follows without a bound, so skip
++         an FDE whose CIE does not lie inside the section.  */
++      else if (debug_frame_entry_end (buf, bufsize, cie_id))
+         {
+           unw_word_t fde_addr = item_start;
+           unw_proc_info_t this_pi;

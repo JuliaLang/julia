@@ -3167,6 +3167,15 @@ end
 # stays 0, exercising the static-`body_occurs_inv` check in env_unchanged.
 @test Tuple{NTuple{2,Int}, Int8} <: Tuple{<:Union{NTuple{2,T},Tuple{S,T},Ref{T}}, <:T} where {S,T>:Int}
 
+@testset "saved state of Union choices" begin
+    @test !((Ref{Tuple{Ref{Int},Val{T}}} where Ref{Int}<:T<:Ref{Int}) <: (Ref{Tuple{Union{Ref{U},String},Val{Ref{U}}}} where U))
+    @test (Ref{Tuple{Tuple{T,T},String}} where T) <: (Ref{S} where S<:Union{Tuple{Tuple{V,V} where V,Int},Tuple{Tuple{Any,Any},String}})
+    @test (Tuple{Ref{Tuple{T,T}},Ref{Tuple{T,T}}} where T) <: (Tuple{Ref{S},Ref{U}} where {U,S<:Union{Tuple{V,V} where V,U}})
+    @test Tuple{Ref{Any},Ref{Union{Tuple{Any,Tuple{V,V} where V,Ref},Tuple{Integer,Tuple{Any,Any},Ref{Int}}}}} <: (Tuple{Ref{S},Ref{U}} where {S,U>:Tuple{Int,Tuple{S,S},Ref{Int}}})
+    @test (Ref{Tuple{Tuple{T,T},Union{Int8,Int16,Int32,Int64}}} where T) <: (Ref{S} where S<:Union{Tuple{Tuple{V,V} where V,Any},Tuple{Tuple{Any,Any},Signed}})
+    @test !((Ref{Tuple{T,T}} where Union{Type{Int},Type{Float64}}<:T<:DataType) <: (Ref{S} where S<:(Tuple{V,V} where V)))
+end
+
 # An unused typevar in a method signature's `where` clause must be
 # reported in env at its declared index, not dropped or shifted.
 @test_warn "declares type variable pad but does not use it" @eval f61634(::Type{TW}, ::AbstractArray{T,N}) where {N, T, TW<:Real, pad} = T
@@ -3307,6 +3316,16 @@ typeintersect(Tuple{typeof(convert),
               Tuple{typeof(convert),
                     Type{B61876{T1,N,R} where {N, R<:(AbstractArray{<:AbstractArray{T1,N},N})}},
                     AbstractArray{T2,N}} where {T1,T2,N})
+
+@testset "variable whose only value makes an invalid type" begin
+    @test Tuple{Ref{Tuple{L}} where L<:Union{}} <: Tuple{Ref{T}} where T
+    @test Tuple{Ref{M} where {L<:Union{}, M<:Tuple{L}}} <: Tuple{Ref{T}} where T
+    @test Tuple{Ref{M} where {L<:Union{}, M>:Tuple{L}}} <: Tuple{Ref{T}} where T
+    @test !(Tuple{Int, Tuple{Ref{M} where M>:Tuple{L}} where L<:Union{}} <: Tuple{T, Tuple{T}} where T)
+    @test !(Tuple{Tuple{Ref{M} where M<:Union{Int,Tuple{L}}} where L<:Union{}, Ref{Ref{Union{}}}} <: Tuple{Tuple{T}, Ref{T}} where T)
+    @test Ref{Tuple{Ref{L}, Union{Int, Tuple{L}}} where L} <:
+        Ref{Union{Tuple{Ref{Union{}}, T}, Tuple{Ref{L}, Union{Int, Tuple{L}}} where L}} where T
+end
 
 # issue #61917: an existential var inside an invariant constructor must not be
 # equated with an outer universal var whose bound is disjoint, e.g. `Ref{Ref{Bar}}`
@@ -3486,6 +3505,14 @@ let rejects(@nospecialize(x), @nospecialize(y)) =
     @test rejects(Int, Type{T} where T)
     @test rejects(Int, Type{Int})
     @test rejects(String, Type{Int})
+end
+
+struct ReusedTypeVar{T}
+    a::Tuple{Vararg{T}}
+    b::Tuple{Ref{T},Vararg{T}}
+end
+@testset "typevar bound in two places" begin
+    @test Tuple{Tuple{Int}, Tuple{Ref{Any},Any,Any}} <: Tuple{fieldtype(ReusedTypeVar, :a), fieldtype(ReusedTypeVar, :b)}
 end
 
 # `TypeEgal{T}`: the egality-based dual of `Type{T}`, whose only instance is `T`

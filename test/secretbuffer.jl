@@ -22,6 +22,19 @@ using Test, Random
         @test str == "foobar"
     end
 
+    @testset "unused data is zeroed" begin
+        # leave garbage in the memory that the buffers can get
+        garbage = [fill!(Memory{UInt8}(undef, n), 0xff) for n in (128, 288), _ in 1:1000]
+        garbage = nothing
+        GC.gc()
+        for n in (0, 5, 129), _ in 1:100
+            secret = SecretBuffer()
+            write(secret, "x"^n)
+            @test all(iszero, @view secret.data[n+1:end])
+            shred!(secret)
+        end
+    end
+
     @testset "finalizer" begin
         v = UInt8[1, 2]
         secret_a = SecretBuffer!(v)

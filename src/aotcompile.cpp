@@ -1653,7 +1653,11 @@ static void emit_native(Module &M, TargetMachine &TM, SmallVectorImpl<char> &buf
     legacy::PassManager emitter;
     addTargetPasses(&emitter, TM.getTargetTriple(), TM.getTargetIRAnalysis());
     auto type = asm_ ? CodeGenFileType::AssemblyFile : CodeGenFileType::ObjectFile;
-    if (TM.addPassesToEmitFile(emitter, OS, nullptr, type, false))
+    bool disable_verify = true;
+#ifdef JL_VERIFY_PASSES
+    disable_verify = false;
+#endif
+    if (TM.addPassesToEmitFile(emitter, OS, nullptr, type, disable_verify))
         jl_safe_printf("ERROR: target does not support generation of %s files\n",
                        asm_ ? "assembly" : "object");
     emitter.run(M);
@@ -2296,8 +2300,7 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
     }
 
     CodeModel::Model CMModel = CodeModel::Small;
-    if (TheTriple.isPPC() || TheTriple.isRISCV() ||
-        (TheTriple.isX86() && TheTriple.isArch64Bit() && TheTriple.isOSLinux())) {
+    if (TheTriple.isPPC() || TheTriple.isRISCV()) {
         // On PPC the small model is limited to 16bit offsets. For very large images the small code model
         CMModel = CodeModel::Medium; //  isn't good enough on x86 so use Medium, it has no cost because only the image goes in .ldata
     }

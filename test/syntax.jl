@@ -2384,6 +2384,9 @@ end
 # issue 57143
 @testset "binary 🢲" begin
     @test Meta.parse("a 🢲 b") == Expr(:call, :🢲, :a, :b)
+    @test Meta.parse("a🢲b") == Expr(:call, :🢲, :a, :b)
+    @test repr(:(M.:🢲)) == ":(M.:🢲)"
+    @test Core.eval(Module(), :(let 🢲 = +; [1] .🢲 [2]; end)) == [3]
 end
 
 # only allow certain characters after interpolated vars (#25231)
@@ -4964,6 +4967,8 @@ end
               (Char(u) for u in 0x00:0x10ffff if !(0xd800 <= u <= 0xdfff)))
     # (a suffix character is one that is valid UTF-8)
     @test _JS.operator_info("+\xe2\x82\x81").isop # +₁
+    @test all(s -> _JS.operator_info(s).dotted, (".+", ".+₁", ".=", ".&&", ".🢲"))
+    @test !any(s -> _JS.operator_info(s).dotted, ("+", ".", "..", "...", ".:", ".->", ".f"))
     @test all(s -> _JS.operator_info(s) == _JS.NOT_AN_OP,
               ["", "+\xb2", "+\xe2\x82", "+\xe2\x82\x81\x81", "+\xe2\x82\x81\x81\x81", "+\xf0\x82\x81",
                "+\xc0\x81", "+\xed\xa0\x80", "\xe2\x82\x81", ".\xe2\x82\x81"])

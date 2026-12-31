@@ -208,15 +208,7 @@ julia> rot180(a)
  2  1
 ```
 """
-function rot180(A::AbstractMatrix)
-    B = similar(A)
-    ind1, ind2 = axes(A,1), axes(A,2)
-    m, n = first(ind1)+last(ind1), first(ind2)+last(ind2)
-    for j=ind2, i=ind1
-        B[m-i,n-j] = A[i,j]
-    end
-    return B
-end
+rot180(A::AbstractMatrix) = reverse(A)
 """
     rotl90(A, k)
 
