@@ -146,6 +146,8 @@ else
 $(eval $(call copy_csl,$(call versioned_libname,libgcc_s,1)))
 endif
 endif
+# This is the static gcc runtime library, for linking static libraries built by gcc
+$(eval $(call copy_csl_static,libgcc.a))
 else
 # Other targets just use libgcc_s.1
 $(eval $(call copy_csl,$(call versioned_libname,libgcc_s,1)))
@@ -221,7 +223,10 @@ install-csl:
 	cp -a $(build_libdir)/gcc/$(BB_TRIPLET)/$(GCC_VERSION)/dllcrt2.o $(build_private_libdir)/
 	cp -a $(build_libdir)/gcc/$(BB_TRIPLET)/$(GCC_VERSION)/crtbegin.o $(build_private_libdir)/
 	cp -a $(build_libdir)/gcc/$(BB_TRIPLET)/$(GCC_VERSION)/crtend.o $(build_private_libdir)/
-else ifneq ($(OS),Darwin)
+else ifeq ($(OS),Darwin)
+install-csl:
+	cp -a $(build_libdir)/gcc/$(BB_TRIPLET)/$(GCC_VERSION)/libgcc.a $(build_libdir)/
+else
 install-csl:
 	cp -a $(build_libdir)/gcc/$(BB_TRIPLET)/$(GCC_VERSION)/libgcc.a $(build_libdir)/
 	cp -a $(build_libdir)/gcc/$(BB_TRIPLET)/$(GCC_VERSION)/crti.o $(build_libdir)/
@@ -269,7 +274,12 @@ uninstall-gcc-libraries:
 	-rm -f $(build_private_libdir)/crtbegin.o
 	-rm -f $(build_private_libdir)/crtend.o
 .PHONY: uninstall-gcc-libraries
-else ifneq ($(OS),Darwin)
+else ifeq ($(OS),Darwin)
+uninstall-csl: uninstall-gcc-libraries
+uninstall-gcc-libraries:
+	-rm -f $(build_libdir)/libgcc.a
+.PHONY: uninstall-gcc-libraries
+else
 uninstall-csl: uninstall-gcc-libraries
 uninstall-gcc-libraries:
 	-rm -f $(build_libdir)/libgcc.a
