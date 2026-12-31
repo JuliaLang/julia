@@ -794,4 +794,6 @@ function prune_objcache(dir::AbstractString; age::Real=7*24*60*60)
     return Int(removed)
 end
 
+include("contracts.jl")
+
 end # module

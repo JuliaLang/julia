@@ -208,15 +208,20 @@ end
 
 module IRShow end # relies on string and IO operations defined in Base
 baremodule TrimVerifier using Core end # relies on IRShow, so define this afterwards
+module ContractsVerifier end # relies on IRShow and Base, so define this afterwards
 
 if isdefined(Base, :end_base_include)
     # When this module is loaded as the standard library, include these files as usual
     include(IRShow, "ssair/show.jl")
     include(TrimVerifier, "verifytrim.jl")
+    include(ContractsVerifier, "contracts_verify.jl")
+    include("contracts_pass.jl")
 else
     function load_irshow!()
         include(IRShow, "ssair/show.jl")
         include(TrimVerifier, "verifytrim.jl")
+        include(ContractsVerifier, "contracts_verify.jl")
+        include("contracts_pass.jl")
     end
     # During bootstrap, skip including these files and defer to base/show.jl to include it later
 end

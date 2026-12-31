@@ -1,0 +1,429 @@
+# This file is a part of Julia. License is MIT: https://julialang.org/license
+
+using Test
+using InteractiveUtils: @activate
+
+include("setup_Compiler.jl")
+
+if !isdefined(Base.Experimental, :Contracts)
+    Base.include(Base.Experimental, joinpath(@__DIR__, "..", "..", "base", "contracts.jl"))
+end
+using Base.Experimental.Contracts
+using .Compiler.ContractsPass
+
+const CHECK_BOUNDS_YES = Base.JLOptions().check_bounds == 1
+
+# ============================================================================
+# Plain Julia Test Functions + Out-of-Line `@contract` (ZERO `@inbounds`, ZERO wrapper macros!)
+# ============================================================================
+
+function safe_perm_gather!(y::Vector{Float64}, x::Vector{Float64}, perm::Vector{Int})
+    for i in eachindex(y, perm)
+        y[i] = x[perm[i]]
+    end
+    return y
+end
+@contract safe_perm_gather!(y::Vector{Float64}, x::Vector{Float64}, perm::Vector{Int}) begin
+    @requires checkbounds(Bool, x, perm)
+end
+
+# Defensive variant: checks `checkbounds(x, perm)` once in body; public entry folds loop bounds
+# checks safely AND proved callers hand off to unchecked CodeInstance that elides the scan too!
+function guarded_perm_gather!(y::Vector{Float64}, x::Vector{Float64}, perm::Vector{Int})
+    checkbounds(Bool, x, perm) || throw(BoundsError(x, perm))
+    for i in eachindex(y, perm)
+        y[i] = x[perm[i]]
+    end
+    return y
+end
+@contract guarded_perm_gather!(y::Vector{Float64}, x::Vector{Float64}, perm::Vector{Int}) begin
+    @requires checkbounds(Bool, x, perm)
+end
+
+function unsafe_alias_int_gather!(y::Vector{Int}, x::Vector{Int}, perm::Vector{Int})
+    for i in eachindex(y, perm)
+        y[i] = x[perm[i]]
+    end
+    return y
+end
+@contract unsafe_alias_int_gather!(y::Vector{Int}, x::Vector{Int}, perm::Vector{Int}) begin
+    @requires checkbounds(Bool, x, perm)
+end
+
+function safe_noalias_int_gather!(y::Vector{Int}, x::Vector{Int}, perm::Vector{Int})
+    for i in eachindex(y, perm)
+        y[i] = x[perm[i]]
+    end
+    return y
+end
+@contract safe_noalias_int_gather!(y::Vector{Int}, x::Vector{Int}, perm::Vector{Int}) begin
+    @requires checkbounds(Bool, x, perm)
+    @requires !Base.mightalias(y, perm)
+end
+
+# Unit-range loop without `@inbounds` and without any `@contract`
+function unit_range_sum(x::Vector{Float64})
+    s = 0.0
+    for i in 1:length(x)
+        s += x[i]
+    end
+    return s
+end
+
+# Plain idiomatic Julia functions with out-of-line `@contract` -> dual-CodeInstance handoff!
+function checked_get(x::Vector{Float64}, i::Int)
+    return x[i]
+end
+@contract checked_get(x::Vector{Float64}, i::Int) begin
+    @requires 1 <= i <= length(x)
+end
+
+function checked_inc(n::Int)
+    n >= 1 || throw(ArgumentError("n must be >= 1"))
+    return n + 1
+end
+@contract checked_inc(n::Int) begin
+    @requires n >= 1
+    @ensures r -> r >= 2
+end
+
+function proved_sum_via_checked_get(x::Vector{Float64})
+    s = 0.0
+    for i in eachindex(x)
+        s += checked_get(x, i)
+    end
+    return s
+end
+
+function unproved_get_caller(x::Vector{Float64}, i::Int)
+    return checked_get(x, i)
+end
+
+function proved_inc_caller(n::Int)
+    if n >= 1
+        return checked_inc(n)
+    end
+    return 0
+end
+
+function unproved_inc_caller(n::Int)
+    return checked_inc(n)
+end
+
+function proved_gather_caller!(y::Vector{Float64}, x::Vector{Float64}, perm::Vector{Int})
+    checkbounds(Bool, x, perm) || throw(BoundsError(x, perm))
+    return safe_perm_gather!(y, x, perm)
+end
+
+# Soundness counterexamples (MUST NOT fold `@boundscheck`!)
+function mutating_size_get!(x::Vector{Float64}, i::Int)
+    Core.setfield!(x, :size, (0,))
+    return x[i]
+end
+@contract mutating_size_get!(x::Vector{Float64}, i::Int) begin
+    @requires 1 <= i <= length(x)
+end
+
+function mutating_size_gather!(y::Vector{Float64}, x::Vector{Float64}, perm::Vector{Int})
+    Core.setfield!(x, :size, (0,))
+    return x[perm[1]]
+end
+@contract mutating_size_gather!(y::Vector{Float64}, x::Vector{Float64}, perm::Vector{Int}) begin
+    @requires checkbounds(Bool, x, perm)
+end
+
+function cond_flag_and_checkbounds_scalar(x::Vector{Float64}, i::Int, flag::Bool)
+    if flag && checkbounds(Bool, x, i)
+    end
+    return x[i]
+end
+
+function cond_flag_and_checkbounds_gather!(y::Vector{Float64}, x::Vector{Float64}, perm::Vector{Int}, flag::Bool)
+    if flag && checkbounds(Bool, x, perm)
+    end
+    for i in eachindex(y, perm)
+        y[i] = x[perm[i]]
+    end
+    return y
+end
+
+function disjunctive_req_gather!(y::Vector{Float64}, x::Vector{Float64}, perm::Vector{Int}, flag::Bool)
+    for i in eachindex(y, perm)
+        y[i] = x[perm[i]]
+    end
+    return y
+end
+@contract disjunctive_req_gather!(y::Vector{Float64}, x::Vector{Float64}, perm::Vector{Int}, flag::Bool) begin
+    @requires flag || checkbounds(Bool, x, perm)
+end
+
+# Helper: collect all invoked `(method_name, owner)` pairs in an IRCode
+function invoked_targets(ir::Compiler.IRCode)
+    out = Tuple{Symbol, Any}[]
+    for i in 1:length(ir.stmts)
+        st = ir.stmts.stmt[i]
+        if Meta.isexpr(st, :invoke) && !isempty(st.args) && st.args[1] isa Core.CodeInstance
+            ci = st.args[1]::Core.CodeInstance
+            mi = Compiler.get_ci_mi(ci)
+            if mi.def isa Method
+                push!(out, (mi.def.name, ci.owner))
+            end
+        end
+    end
+    return out
+end
+
+# ============================================================================
+# Test Suite
+# ============================================================================
+
+@testset "ContractsPass (check_bounds=$(Base.JLOptions().check_bounds))" begin
+
+    @testset "1. Closure boxes hygiene across all 3 modules" begin
+        @test isempty(Test.detect_closure_boxes(Base.Experimental.Contracts))
+        @test isempty(Test.detect_closure_boxes(Compiler.ContractsVerifier))
+        @test isempty(Test.detect_closure_boxes(ContractsPass))
+    end
+
+    @testset "2. Public safety vs unchecked-root @boundscheck folding on safe_perm_gather!" begin
+        tt = (Vector{Float64}, Vector{Float64}, Vector{Int})
+
+        # (a) Default NativeInterpreter retains all 3 Expr(:boundscheck, true) and LLVM bounds checks
+        nat_ir, _ = code_ircode_verified(safe_perm_gather!, tt; interp=Compiler.NativeInterpreter())
+        nat_counts = count_boundschecks(nat_ir)
+        @test nat_counts.bc_true == 3
+        @test nat_counts.bc_false == 0
+
+        nat_compiled = compile_verified(safe_perm_gather!, tt; interp=Compiler.NativeInterpreter())
+        nat_llvm = llvm_ir_for(nat_compiled.mi, nat_compiled.src)
+        @test occursin("boundserror", lowercase(nat_llvm))
+
+        # (b) Public ContractVerifyingInterpreter NEVER assumes unverified `@requires`!
+        #     `y[i]` and `perm[i]` fold from `eachindex(y, perm)` (under auto), but `x[perm[i]]` MUST stay checked!
+        pub_ir, _ = code_ircode_verified(safe_perm_gather!, tt; interp=ContractVerifyingInterpreter())
+        pub_counts = count_boundschecks(pub_ir)
+        if CHECK_BOUNDS_YES
+            @test pub_counts.bc_true == 3
+            @test pub_counts.bc_false == 0
+        else
+            @test pub_counts.bc_true == 1
+            @test pub_counts.bc_false == 2
+        end
+        pub_compiled = compile_verified(safe_perm_gather!, tt; interp=ContractVerifyingInterpreter())
+        @test pub_compiled.ci.owner === ContractsCacheOwner()
+        @test_throws BoundsError invoke(safe_perm_gather!, pub_compiled.ci, zeros(4), [1.0, 2.0], [1, 2, 1, 99])
+
+        # (c) Guarded public entry (`checkbounds(Bool, x, perm) || throw(...)` in body):
+        #     Folds ALL 3/3 loop bounds checks purely from its own runtime control flow!
+        grd_ir, _ = code_ircode_verified(guarded_perm_gather!, tt; interp=ContractVerifyingInterpreter())
+        grd_counts = count_boundschecks(grd_ir)
+        grd_unchk_ir, _ = code_ircode_unchecked(guarded_perm_gather!, tt)
+        if CHECK_BOUNDS_YES
+            @test grd_counts.bc_true == 3
+            @test grd_counts.bc_false == 0
+        else
+            @test grd_counts.bc_true == 0
+            @test grd_counts.bc_false == 3
+            # And its unchecked CodeInstance ALSO elides the redundant O(N) `checkbounds` scan!
+            @test !any(t -> t[1] === :checkbounds, invoked_targets(grd_unchk_ir))
+        end
+
+        # (d) Proved-caller unchecked CodeInstance (`UncheckedContractCacheOwner(mi)`):
+        #     Assumes `@requires checkbounds(Bool, x, perm)` -> folds ALL 3/3 and eliminates all LLVM `boundserror`s!
+        unchk_ir, _ = code_ircode_unchecked(safe_perm_gather!, tt)
+        unchk_counts = count_boundschecks(unchk_ir)
+        unchk_compiled = compile_unchecked(safe_perm_gather!, tt)
+        @test unchk_compiled.ci.owner isa UncheckedContractCacheOwner
+        @test unchk_compiled.ci.owner.root === unchk_compiled.mi
+        unchk_llvm = llvm_ir_for(unchk_compiled.mi, unchk_compiled.src)
+
+        if CHECK_BOUNDS_YES
+            @test unchk_counts.bc_true == 3
+            @test unchk_counts.bc_false == 0
+            @test occursin("boundserror", lowercase(unchk_llvm))
+        else
+            @test unchk_counts.bc_true == 0
+            @test unchk_counts.bc_false == 3
+            @test !occursin("boundserror", lowercase(unchk_llvm))
+        end
+
+        # Native JIT execution of proved caller hands off to `UncheckedContractCacheOwner`
+        pcall_interp = ContractVerifyingInterpreter()
+        pcall_ir, _ = code_ircode_verified(proved_gather_caller!, tt; interp=pcall_interp)
+        pcall_targets = invoked_targets(pcall_ir)
+        @test any(t -> t[1] === :safe_perm_gather! && t[2] isa UncheckedContractCacheOwner, pcall_targets)
+        @test pcall_interp.stats.dual_entry_handoffs >= 1
+
+        pcall_compiled = compile_verified(proved_gather_caller!, tt; interp=ContractVerifyingInterpreter())
+        y = zeros(Float64, 4)
+        out = invoke(proved_gather_caller!, pcall_compiled.ci, y, [10.0, 20.0, 30.0, 40.0], [4, 2, 1, 3])
+        @test out === y && y == [40.0, 20.0, 10.0, 30.0]
+        @test_throws BoundsError invoke(proved_gather_caller!, pcall_compiled.ci, y, [10.0, 20.0], [1, 2, 1, 99])
+
+        # Unit-range loop without `@inbounds` or `@contract`
+        ur_ir, _ = code_ircode_verified(unit_range_sum, (Vector{Float64},); interp=ContractVerifyingInterpreter())
+        ur_counts = count_boundschecks(ur_ir)
+        if CHECK_BOUNDS_YES
+            @test ur_counts.bc_true == 1
+            @test ur_counts.bc_false == 0
+        else
+            @test ur_counts.bc_true == 0
+            @test ur_counts.bc_false == 1
+        end
+    end
+
+    @testset "3. Same-type Vector{Int} gather aliasing vs !Base.mightalias" begin
+        tt = (Vector{Int}, Vector{Int}, Vector{Int})
+
+        # WITHOUT `!Base.mightalias(y, perm)`: x[perm[i]] MUST NOT fold even in unchecked CodeInstance!
+        ir_alias, _ = code_ircode_unchecked(unsafe_alias_int_gather!, tt)
+        c_alias = count_boundschecks(ir_alias)
+        comp_alias = compile_unchecked(unsafe_alias_int_gather!, tt)
+        llvm_alias = llvm_ir_for(comp_alias.mi, comp_alias.src)
+
+        if CHECK_BOUNDS_YES
+            @test c_alias.bc_true == 3
+            @test c_alias.bc_false == 0
+        else
+            @test c_alias.bc_true == 1
+            @test c_alias.bc_false == 2
+        end
+        @test occursin("boundserror", lowercase(llvm_alias))
+
+        # WITH `!Base.mightalias(y, perm)`: ALL 3/3 fold in unchecked CodeInstance!
+        ir_noalias, _ = code_ircode_unchecked(safe_noalias_int_gather!, tt)
+        c_noalias = count_boundschecks(ir_noalias)
+        comp_noalias = compile_unchecked(safe_noalias_int_gather!, tt)
+        llvm_noalias = llvm_ir_for(comp_noalias.mi, comp_noalias.src)
+
+        if CHECK_BOUNDS_YES
+            @test c_noalias.bc_true == 3
+            @test c_noalias.bc_false == 0
+            @test occursin("boundserror", lowercase(llvm_noalias))
+        else
+            @test c_noalias.bc_true == 0
+            @test c_noalias.bc_false == 3
+            @test !occursin("boundserror", lowercase(llvm_noalias))
+        end
+
+        y = zeros(Int, 3)
+        invoke(safe_noalias_int_gather!, comp_noalias.ci, y, [100, 200, 300], [3, 1, 2])
+        @test y == [300, 100, 200]
+    end
+
+    @testset "4. Same-MethodInstance dual-CodeInstance handoff, guard pruning & :noub effects" begin
+        @test has_contract_requires(which(checked_get, (Vector{Float64}, Int)))
+        @test has_contract_requires(which(checked_inc, (Int,)))
+
+        # 4a. Unchecked CodeInstances MUST have noub === ALWAYS_FALSE (NOT :noub, NOT foldable!)
+        eff_unchk_inc = infer_effects_unchecked(checked_inc, (Int,))
+        @test eff_unchk_inc.noub === Compiler.ALWAYS_FALSE
+        @test !Compiler.is_noub(eff_unchk_inc)
+        @test !Compiler.is_noub_if_noinbounds(eff_unchk_inc)
+        @test !Compiler.is_foldable(eff_unchk_inc)
+
+        eff_unchk_get = infer_effects_unchecked(checked_get, (Vector{Float64}, Int))
+        @test eff_unchk_get.noub === Compiler.ALWAYS_FALSE
+        @test !Compiler.is_foldable(eff_unchk_get)
+
+        # Unchecked `checked_inc` ALSO prunes the redundant `n >= 1 || throw(ArgumentError(...))` guard!
+        ir_unchk_inc, _ = code_ircode_unchecked(checked_inc, (Int,))
+        @test !any(s -> s isa Compiler.ReturnNode && !isdefined(s, :val), ir_unchk_inc.stmts.stmt)
+
+        # 4b. Proved caller rewrites `:invoke ci_pub` -> `:invoke ci_unchk` on the SAME MethodInstance!
+        interp_sum = ContractVerifyingInterpreter()
+        ir_psum, _ = code_ircode_verified(proved_sum_via_checked_get, (Vector{Float64},); interp=interp_sum)
+        tgts_psum = invoked_targets(ir_psum)
+        @test any(t -> t[1] === :checked_get && t[2] isa UncheckedContractCacheOwner, tgts_psum)
+        @test !any(t -> t[1] === :checked_get && t[2] === ContractsCacheOwner(), tgts_psum)
+        @test interp_sum.stats.dual_entry_handoffs >= 1
+
+        comp_psum = compile_verified(proved_sum_via_checked_get, (Vector{Float64},); interp=ContractVerifyingInterpreter())
+        @test invoke(proved_sum_via_checked_get, comp_psum.ci, [1.5, 2.5, 3.0]) == 7.0
+
+        # Check `checked_get`'s unchecked CodeInstance folded its @boundscheck under auto (kept under yes)
+        ir_uget, _ = code_ircode_unchecked(checked_get, (Vector{Float64}, Int))
+        c_uget = count_boundschecks(ir_uget)
+        if CHECK_BOUNDS_YES
+            @test c_uget.bc_true == 1
+            @test c_uget.bc_false == 0
+        else
+            @test c_uget.bc_true == 0
+            @test c_uget.bc_false == 1
+        end
+
+        # 4c. Proved caller of `checked_inc` hands off to unchecked CodeInstance AND retains public `:noub` + `:foldable`!
+        eff_pub_inc = infer_effects_verified(checked_inc, (Int,); interp=ContractVerifyingInterpreter())
+        @test Compiler.is_noub(eff_pub_inc)
+
+        interp_pinc = ContractVerifyingInterpreter()
+        ir_pinc, _ = code_ircode_verified(proved_inc_caller, (Int,); interp=interp_pinc)
+        tgts_pinc = invoked_targets(ir_pinc)
+        @test any(t -> t[1] === :checked_inc && t[2] isa UncheckedContractCacheOwner, tgts_pinc)
+
+        eff_pinc = infer_effects_verified(proved_inc_caller, (Int,); interp=ContractVerifyingInterpreter())
+        @test Compiler.is_noub(eff_pinc)
+        @test Compiler.is_foldable(eff_pinc)
+
+        comp_pinc = compile_verified(proved_inc_caller, (Int,); interp=ContractVerifyingInterpreter())
+        @test invoke(proved_inc_caller, comp_pinc.ci, 10) == 11
+        @test invoke(proved_inc_caller, comp_pinc.ci, 0) == 0
+
+        # 4d. Unproved callers MUST stay on public `ContractsCacheOwner` and throw normal Julia errors!
+        interp_uget = ContractVerifyingInterpreter()
+        ir_unp_get, _ = code_ircode_verified(unproved_get_caller, (Vector{Float64}, Int); interp=interp_uget)
+        tgts_uget = invoked_targets(ir_unp_get)
+        @test any(t -> t[1] === :checked_get && t[2] === ContractsCacheOwner(), tgts_uget)
+        @test !any(t -> t[2] isa UncheckedContractCacheOwner, tgts_uget)
+        @test interp_uget.stats.dual_entry_handoffs == 0
+
+        comp_unp_get = compile_verified(unproved_get_caller, (Vector{Float64}, Int); interp=ContractVerifyingInterpreter())
+        @test invoke(unproved_get_caller, comp_unp_get.ci, [10.0, 20.0], 2) == 20.0
+        @test_throws BoundsError invoke(unproved_get_caller, comp_unp_get.ci, [10.0, 20.0], 5)
+        @test_throws BoundsError invoke(unproved_get_caller, comp_unp_get.ci, [10.0, 20.0], 0)
+
+        ir_unp_inc, _ = code_ircode_verified(unproved_inc_caller, (Int,); interp=ContractVerifyingInterpreter())
+        @test any(t -> t[1] === :checked_inc && t[2] === ContractsCacheOwner(), invoked_targets(ir_unp_inc))
+
+        comp_unp_inc = compile_verified(unproved_inc_caller, (Int,); interp=ContractVerifyingInterpreter())
+        @test invoke(unproved_inc_caller, comp_unp_inc.ci, 5) == 6
+        @test_throws ArgumentError invoke(unproved_inc_caller, comp_unp_inc.ci, 0)
+    end
+
+    @testset "5. Soundness traps: setfield!(:size), conditional checkbounds & disjunctions" begin
+        # 5a. setfield!(x, :size, (0,)) invalidates h_size -> MUST NOT fold @boundscheck!
+        ir_ms, _ = code_ircode_unchecked(mutating_size_get!, (Vector{Float64}, Int))
+        c_ms = count_boundschecks(ir_ms)
+        @test c_ms.bc_true == 1
+        @test c_ms.bc_false == 0
+        comp_ms = compile_unchecked(mutating_size_get!, (Vector{Float64}, Int))
+        @test_throws BoundsError invoke(mutating_size_get!, comp_ms.ci, [1.0, 2.0], 1)
+
+        # 5b. setfield!(x, :size, (0,)) invalidates elem_bounds for x[perm[1]] -> MUST NOT fold!
+        ir_mg, _ = code_ircode_unchecked(mutating_size_gather!, (Vector{Float64}, Vector{Float64}, Vector{Int}))
+        c_mg = count_boundschecks(ir_mg)
+        @test c_mg.bc_true == 2
+        @test c_mg.bc_false == 0
+
+        # 5c. Conditional `if flag && checkbounds(Bool, x, i); end; return x[i]` -> MUST NOT fold!
+        ir_cs, _ = code_ircode_verified(cond_flag_and_checkbounds_scalar, (Vector{Float64}, Int, Bool);
+                                        interp=ContractVerifyingInterpreter())
+        c_cs = count_boundschecks(ir_cs)
+        @test c_cs.bc_true == 1
+        @test c_cs.bc_false == 0
+
+        # 5d. Conditional `if flag && checkbounds(Bool, x, perm); end` before gather -> x[perm[i]] MUST NOT fold!
+        ir_cg, _ = code_ircode_verified(cond_flag_and_checkbounds_gather!,
+                                        (Vector{Float64}, Vector{Float64}, Vector{Int}, Bool);
+                                        interp=ContractVerifyingInterpreter())
+        c_cg = count_boundschecks(ir_cg)
+        @test c_cg.bc_true >= 1
+
+        # 5e. Disjunctive `@requires(flag || checkbounds(Bool, x, perm))` -> x[perm[i]] MUST NOT fold!
+        ir_dg, _ = code_ircode_unchecked(disjunctive_req_gather!,
+                                         (Vector{Float64}, Vector{Float64}, Vector{Int}, Bool))
+        c_dg = count_boundschecks(ir_dg)
+        @test c_dg.bc_true >= 1
+    end
+
+end
