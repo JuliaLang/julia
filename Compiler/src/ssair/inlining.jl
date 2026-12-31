@@ -1492,6 +1492,7 @@ function semiconcrete_result_item(result::SemiConcreteResult,
         @nospecialize(info::CallInfo), flag::UInt32, state::InliningState)
     code = result.edge
     mi = get_ci_mi(code)
+    validate_sparams(mi.sparam_vals) || return nothing
     et = InliningEdgeTracker(state)
     add_inlining_edge!(et, code)
     add_inference_proof!(et.edges, inference_proof(result), code)
@@ -1513,8 +1514,6 @@ end
 
 function handle_semi_concrete_result!(cases::Vector{InliningCase}, result::SemiConcreteResult,
     match::MethodMatch, @nospecialize(info::CallInfo), flag::UInt32, state::InliningState)
-    mi = get_ci_mi(result.edge)
-    validate_sparams(mi.sparam_vals) || return false
     item = semiconcrete_result_item(result, info, flag, state)
     item === nothing && return false
     push!(cases, InliningCase(match.spec_types, item))

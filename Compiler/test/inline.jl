@@ -2691,4 +2691,15 @@ let ir = first(only(Base.code_ircode(llvmcall_add_one, (Int32,))))
     @test cost == Compiler.T_IFUNC_COST[Int(reinterpret(Int32, Core.Intrinsics.llvmcall)) + 1]
 end
 
+Base.@constprop :aggressive Base.@assume_effects :total @inline function invoke_sc_fcall(x::Ref{T}, n::Int, p::Ptr{Cvoid}) where {T}
+    return n == 1 ? ccall(:memcpy, Ptr{T}, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), p, p, Csize_t(0)) : Ptr{Nothing}(p)
+end
+caller_invoke_sc_fcall(x::Ref, p::Ptr{Cvoid}) = invoke(invoke_sc_fcall, Tuple{Ref, Int, Ptr{Cvoid}}, x, 1, p)
+@testset "semiconcrete_result_item sparams" begin
+    # semiconcrete_result_item must validate sparams so handle_invoke_call! does not inline free TypeVars
+    src = code_typed1(caller_invoke_sc_fcall, (Ref, Ptr{Cvoid}))
+    @test !any(s -> isexpr(s, :foreigncall), src.code)
+    @test any(iscall((src, invoke)), src.code)
+end
+
 end # module inline_tests
