@@ -242,13 +242,34 @@ function ccall_macro_lower(ctx::MacroContext, ex::SyntaxTree,
     else
         cconv_tuple = (convention, UInt16(0), gc_safe)
     end
-    return @ast ctx ex [:call
-        "ccall"::identifier
-        func
-        [:cconv cconv_tuple::value num_required_args::value]
-        rettype
-        [:tuple types...]
-        args...
+    # Expand to the conversions and `foreigncall` directly, so that the signature is static
+    assigned_types, conversions, values, roots = SyntaxList(), SyntaxList(), SyntaxList(), SyntaxList()
+    mod = syntax_module(ctx.macrocall)
+    Any_is_Core = isdefined(mod, :Any) && getglobal(mod, :Any) === Any
+    for (i, (T, x)) in enumerate(zip(types, args))
+        if Any_is_Core && head(T) === :identifier && syntax_name(T) == "Any"
+            push!(values, x)
+        else
+            root = @ast ctx x "root$i"::identifier
+            type = @ast ctx T "type$i"::identifier
+            push!(assigned_types, @ast ctx T [:local [:(=) type T]])
+            push!(conversions, @ast ctx x [:local [:(=) root [:call Base.cconvert::value type x]]])
+            push!(values, @ast ctx x [:call Base.unsafe_convert::value type root])
+            push!(roots, root)
+        end
+    end
+    return @ast ctx ex [:block
+        assigned_types...
+        conversions...
+        [:foreigncall
+            func
+            rettype
+            [:call Core.svec::value types...]
+            num_required_args::value
+            [:inert cconv_tuple::value]
+            values...
+            roots...
+        ]
     ]
 end
 

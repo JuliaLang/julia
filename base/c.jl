@@ -398,27 +398,39 @@ function ccall_macro_parse(exprs)
 end
 
 
+# Expand to the conversions and `foreigncall` directly, so that the signature is evaluated when
+# the containing method is defined
 function ccall_macro_lower(convention, func, rettype, types, args, gc_safe, cancel, nreq)
-    have_cancel = cancel !== nothing
-    if convention isa Tuple
-        base_cconv = (convention..., gc_safe)
-    else
-        base_cconv = (convention, UInt16(0), gc_safe)
+    cconv = convention isa Tuple ? (convention..., gc_safe) : (convention, UInt16(0), gc_safe)
+    assigned_types, conversions, svec_types, values, roots = [], [], [], [], []
+    function pusharg!(T, x, is_any::Bool)
+        push!(svec_types, T)
+        if is_any
+            push!(values, x)
+        else
+            type, root = gensym("type"), gensym("root")
+            push!(assigned_types, :(local $type = $T))
+            push!(conversions, :(local $root = cconvert($type, $x)))
+            push!(values, :(unsafe_convert($type, $root)))
+            push!(roots, root)
+        end
     end
-    if !have_cancel
-        cconv = Expr(:cconv, base_cconv, nreq)
-        return Expr(:call, :ccall, esc(func), cconv, esc(rettype),
-                     Expr(:tuple, map!(esc, types, types)...), map!(esc, args, args)...)
+    if cancel !== nothing
+        # Our internal ABI for cancellation handlers is f(func, state, args...). Codegen
+        # inlines the establishment of the handler and the ultimate call to `f` has the
+        # ordinary ABI without the extra arguments.
+        cconv = (cconv..., true)
+        nreq > 0 && (nreq += 2)
+        for x in cancel
+            pusharg!(:(Ptr{Cvoid}), esc(x), false)
+        end
     end
-    # Our internal ABI for cancellation handlers is f(func, state, args...). Codegen
-    # inlines the establishment of the handler and the ultimate call to `f` has the
-    # ordinary ABI without the extra arguments.
-    fex, sex = cancel
-    nreq > 0 && (nreq += 2)
-    cconv = Expr(:cconv, (base_cconv..., true), nreq)
-    return Expr(:call, :ccall, esc(func), cconv, esc(rettype),
-                Expr(:tuple, :(Ptr{Cvoid}), :(Ptr{Cvoid}), map!(esc, types, types)...),
-                esc(fex), esc(sex), map!(esc, args, args)...)
+    for i in 1:length(types)
+        pusharg!(esc(types[i]), esc(args[i]), types[i] === :Any)
+    end
+    call = Expr(:foreigncall, esc(func), esc(rettype), Expr(:call, GlobalRef(Core, :svec), svec_types...),
+                nreq, QuoteNode(cconv), values..., roots...)
+    return Expr(:block, assigned_types..., conversions..., call)
 end
 
 """
@@ -516,10 +528,20 @@ after (possibly conditional on an appropriate error return code) the ccall.
 !!! compat "Julia 1.14"
     The `cancel_handler` option requires Julia 1.14 or higher.
 """
+# `ccall_macro_lower` passes an argument of type `:Any` as it is, so replace an `Any` that is
+# something else in `mod`
+function ccall_macro_parse_in(mod::Module, exprs)
+    parsed = ccall_macro_parse(exprs)
+    if !(isdefined(mod, :Any) && getglobal(mod, :Any) === Any)
+        replace!(T -> T === :Any ? GlobalRef(mod, :Any) : T, parsed[3])
+    end
+    return parsed
+end
+
 macro ccall(exprs...)
-    return ccall_macro_lower((:ccall), ccall_macro_parse(exprs)...)
+    return ccall_macro_lower((:ccall), ccall_macro_parse_in(__module__, exprs)...)
 end
 
 macro ccall_effects(effects::UInt16, exprs...)
-    return ccall_macro_lower((:ccall, effects), ccall_macro_parse(exprs)...)
+    return ccall_macro_lower((:ccall, effects), ccall_macro_parse_in(__module__, exprs)...)
 end

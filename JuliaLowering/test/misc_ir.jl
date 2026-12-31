@@ -419,30 +419,34 @@ end
 @ccall foo(x::X, y::Y)::R
 #---------------------
 1   TestMod.X
-2   TestMod.Y
-3   TestMod.x
-4   (call top.cconvert %₁ %₃)
-5   TestMod.y
-6   (call top.cconvert %₂ %₅)
-7   (call top.unsafe_convert %₁ %₄)
-8   (call top.unsafe_convert %₂ %₆)
-9   (foreigncall (foreignsymbol (tuple (inert foo))) (static_eval TestMod.R) (static_eval (call core.svec TestMod.X TestMod.Y)) 0 (inert (:ccall, 0x0000, false)) %₇ %₈ %₄ %₆)
-10  (return %₉)
+2   (= slot₁/type1 %₁)
+3   TestMod.Y
+4   (= slot₂/type2 %₃)
+5   TestMod.x
+6   (= slot₃/root1 (call Base.cconvert slot₁/type1 %₅))
+7   TestMod.y
+8   (= slot₄/root2 (call Base.cconvert slot₂/type2 %₇))
+9   (call Base.unsafe_convert slot₁/type1 slot₃/root1)
+10  (call Base.unsafe_convert slot₂/type2 slot₄/root2)
+11  (foreigncall (foreignsymbol (tuple (inert foo))) (static_eval TestMod.R) (static_eval (call Core.svec TestMod.X TestMod.Y)) 0 (inert (:ccall, 0x0000, false)) %₉ %₁₀ slot₃/root1 slot₄/root2)
+12  (return %₁₁)
 
 ########################################
 # @ccall lowering with gc_safe
 @ccall gc_safe=true foo(x::X; y::Y)::R
 #---------------------
 1   TestMod.X
-2   TestMod.Y
-3   TestMod.x
-4   (call top.cconvert %₁ %₃)
-5   TestMod.y
-6   (call top.cconvert %₂ %₅)
-7   (call top.unsafe_convert %₁ %₄)
-8   (call top.unsafe_convert %₂ %₆)
-9   (foreigncall (foreignsymbol (tuple (inert foo))) (static_eval TestMod.R) (static_eval (call core.svec TestMod.X TestMod.Y)) 1 (inert (:ccall, 0x0000, true)) %₇ %₈ %₄ %₆)
-10  (return %₉)
+2   (= slot₁/type1 %₁)
+3   TestMod.Y
+4   (= slot₂/type2 %₃)
+5   TestMod.x
+6   (= slot₃/root1 (call Base.cconvert slot₁/type1 %₅))
+7   TestMod.y
+8   (= slot₄/root2 (call Base.cconvert slot₂/type2 %₇))
+9   (call Base.unsafe_convert slot₁/type1 slot₃/root1)
+10  (call Base.unsafe_convert slot₂/type2 slot₄/root2)
+11  (foreigncall (foreignsymbol (tuple (inert foo))) (static_eval TestMod.R) (static_eval (call Core.svec TestMod.X TestMod.Y)) 1 (inert (:ccall, 0x0000, true)) %₉ %₁₀ slot₃/root1 slot₄/root2)
+12  (return %₁₁)
 
 ########################################
 # non-macro ccall with vararg in signature, but none provided

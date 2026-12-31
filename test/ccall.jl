@@ -2072,6 +2072,19 @@ let
 end
 
 
+# each type of an `@ccall` is evaluated once per call, before the arguments
+module CCallTypes
+    const log = []
+    logged(x, y=x) = (push!(log, x); y)
+    call() = @ccall abs(logged(:arg, 1)::logged(:type, Cint))::Cint
+end
+@testset "@ccall argument types" begin
+    empty!(CCallTypes.log) # the signature is evaluated at definition
+    @test CCallTypes.call() == 1
+    @test CCallTypes.log == [:type, :arg]
+    @test @eval(module OtherAny; const Any = Cint; call(x) = @ccall abs(x::Any)::Cint; end).call(-3.0) === Cint(3)
+end
+
 # @ccall macro
 using Base: ccall_macro_parse, ccall_macro_lower
 @testset "test basic ccall_macro_parse functionality" begin
@@ -2100,24 +2113,30 @@ using Base: ccall_macro_parse, ccall_macro_lower
     # prepended - the annotation implies no cancellation point of its own
     callx = ccall_macro_lower(:ccall, ccall_macro_parse((:(cancel_handler = (h, s)),
         :( foo(x::Cint)::Cvoid )))...)
-    @test Meta.isexpr(callx, :call)
-    @test callx.args[1] === :ccall
-    cconv = callx.args[3]
-    @test cconv.head === :cconv && cconv.args[1] == (:ccall, UInt16(0), false, true)
-    typetup = callx.args[5]
-    @test typetup.args[1] == :(Ptr{Cvoid}) && typetup.args[2] == :(Ptr{Cvoid}) && typetup.args[3] == Expr(:escape, :Cint)
-    @test callx.args[6] == Expr(:escape, :h) && callx.args[7] == Expr(:escape, :s)
-    @test callx.args[8] == Expr(:escape, :x)
+    call = callx.args[end]
+    @test Meta.isexpr(call, :foreigncall)
+    @test call.args[1] == Expr(:escape, :((:foo,)))
+    @test call.args[3].args[2:end] == [:(Ptr{Cvoid}), :(Ptr{Cvoid}), Expr(:escape, :Cint)]
+    @test call.args[5] == QuoteNode((:ccall, UInt16(0), false, true))
+    # each argument is converted once, in order, and is a root of the call
+    conversions = [stmt.args[1] for stmt in callx.args[4:end-1]] # after the 3 types
+    @test [c.args[2].args[3] for c in conversions] == [Expr(:escape, :h), Expr(:escape, :s), Expr(:escape, :x)]
+    @test call.args[end-2:end] == [c.args[1] for c in conversions]
 end
 
 @testset "ensure the base-case of @ccall works, including library name and pointer interpolation" begin
-    ccallmacro = ccall_macro_lower(:ccall, ccall_macro_parse( :( libstring.func(
+    call = ccall_macro_lower(:ccall, ccall_macro_parse( :( libstring.func(
         str::Cstring,
-        num1::Cint,
+        num1::Any,
         num2::Cint
-    )::Cstring))...)
-    ccallfunction = :(ccall($(Expr(:escape, :((:func, libstring)))), $(Expr(:cconv, (:ccall, UInt16(0), false), 0)), $(Expr(:escape, :Cstring)), ($(Expr(:escape, :Cstring)), $(Expr(:escape, :Cint)), $(Expr(:escape, :Cint))), $(Expr(:escape, :str)), $(Expr(:escape, :num1)), $(Expr(:escape, :num2))))
-    @test ccallmacro == ccallfunction
+    )::Cstring))...).args[end]
+    @test Meta.isexpr(call, :foreigncall)
+    @test call.args[1] == Expr(:escape, :((:func, libstring)))
+    @test call.args[2] == Expr(:escape, :Cstring)
+    @test call.args[3].args[2:end] == [Expr(:escape, T) for T in (:Cstring, :Any, :Cint)]
+    @test call.args[4] == 0
+    @test call.args[7] == Expr(:escape, :num1) # passed without a conversion or a root
+    @test length(call.args) == 5 + 3 + 2
 
     local fptr = :x
     @test_throws TypeError @ccall $fptr()::Cvoid

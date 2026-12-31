@@ -4553,7 +4553,8 @@ function expand_forms_2(ctx::DesugaringContext, ex::SyntaxTree, docs=nothing)
             if head(c) === :static_eval
                 push!(args, c)
             elseif i <= 3
-                push!(args, @ast ctx ex [:static_eval expand_forms_2(ctx, c)])
+                hint = i == 2 ? "ccall return type" : "ccall argument type"
+                push!(args, @ast ctx ex [:static_eval(;meta=name_hint(hint)) expand_forms_2(ctx, c)])
             else
                 push!(args, expand_forms_2(ctx, c))
             end

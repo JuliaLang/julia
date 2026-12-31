@@ -9621,7 +9621,7 @@ f_call_foreign(x::Int) = invoke(f_invoke_int, f_invoke_foreign_ci, x)
 @test_throws "Failed to invoke or compile external codeinst" f_call_foreign(1)
 
 
-myfun57023a(::Type{T}) where {T} = (x = @ccall mycfun()::Ptr{T}; x)
+@eval myfun57023a(::Type{T}) where {T} = (x = $(Expr(:foreigncall, QuoteNode(:mycfun), :(Ptr{T}), :(Core.svec()), 0, QuoteNode(:ccall))); x)
 @test only(code_lowered(myfun57023a)).has_fcall
 myfun57023b(::Type{T}) where {T} = (x = @cfunction myfun57023a Ptr{T} (Ref{T},); x)
 @test only(code_lowered(myfun57023b)).has_fcall
