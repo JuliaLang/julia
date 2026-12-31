@@ -1,0 +1,2977 @@
+{
+  "schema_version": 1,
+  "last_updated": "2026-12-31",
+  "repository": "JuliaLang/julia",
+  "base_commit": "565d8bb70c2e4856a803193b6632503f98c4c7f5",
+  "contracts_branch": "experimental-contracts-poc",
+  "contracts_commit": "9c73cbf7fa",
+  "upstream_references": {
+    "keno_ai_bugs_rollup_pr": "https://github.com/JuliaLang/julia/pull/66149",
+    "keno_ai_staging_repo": "https://github.com/KenoAIStaging/julia",
+    "keno_tracking_issues": [
+      "https://github.com/KenoAIStaging/julia/issues/5",
+      "https://github.com/KenoAIStaging/julia/issues/7",
+      "https://github.com/KenoAIStaging/julia/issues/8",
+      "https://github.com/KenoAIStaging/julia/issues/42"
+    ]
+  },
+  "waves_completed": [
+    {
+      "wave": 1,
+      "scope": [
+        "base/reduce.jl",
+        "base/array.jl",
+        "base/abstractarray.jl",
+        "base/accumulate.jl",
+        "base/sort.jl",
+        "base/ordering.jl",
+        "base/combinatorics.jl",
+        "base/strings/substring.jl",
+        "base/strings/stringview.jl",
+        "base/strings/search.jl",
+        "base/parse.jl",
+        "base/iobuffer.jl",
+        "base/dict.jl",
+        "base/bitset.jl",
+        "base/bitarray.jl",
+        "base/range.jl",
+        "base/multidimensional.jl",
+        "base/reinterpretarray.jl",
+        "base/permuteddimsarray.jl",
+        "Compiler/src/inferencestate.jl",
+        "Compiler/src/ssair/passes.jl",
+        "Compiler/src/ssair/domtree.jl",
+        "Compiler/src/ssair/ir.jl",
+        "Compiler/src/ssair/disjoint_set.jl",
+        "Compiler/src/typelattice.jl",
+        "Compiler/src/tfuncs.jl",
+        "Compiler/src/optimize.jl",
+        "Compiler/src/sort.jl"
+      ],
+      "bugs_added": 28
+    },
+    {
+      "wave": 2,
+      "scope": [
+        "base/int.jl",
+        "base/checked.jl",
+        "base/div.jl",
+        "base/rational.jl",
+        "base/complex.jl",
+        "base/math.jl",
+        "base/floatfuncs.jl",
+        "base/rounding.jl",
+        "base/iterators.jl",
+        "base/tuple.jl",
+        "base/namedtuple.jl",
+        "base/ryu/",
+        "base/regex.jl",
+        "base/pcre.jl",
+        "base/gmp.jl",
+        "base/mpfr.jl",
+        "base/channels.jl",
+        "base/locks-mt.jl",
+        "base/condition.jl",
+        "base/linked_list.jl",
+        "base/path.jl",
+        "base/filesystem.jl",
+        "base/stream.jl",
+        "base/iostream.jl",
+        "base/io.jl",
+        "base/secretbuffer.jl",
+        "base/strings/unicode.jl",
+        "base/strings/util.jl",
+        "base/strings/io.jl",
+        "base/strings/basic.jl",
+        "base/strings/string.jl",
+        "base/indices.jl",
+        "base/arraymath.jl",
+        "base/broadcast.jl",
+        "base/subarray.jl",
+        "base/reshapedarray.jl",
+        "Compiler/src/ssair/slot2ssa.jl",
+        "Compiler/src/ssair/verify.jl",
+        "Compiler/src/ssair/tarjan.jl",
+        "Compiler/src/ssair/inlining.jl",
+        "Compiler/src/ssair/EscapeAnalysis.jl",
+        "Compiler/src/effects.jl",
+        "Compiler/src/typelimits.jl",
+        "Compiler/src/typeutils.jl",
+        "Compiler/src/cicache.jl",
+        "Compiler/src/stmtinfo.jl",
+        "Compiler/src/inferenceresult.jl",
+        "Compiler/src/utilities.jl",
+        "stdlib/LinearAlgebra",
+        "stdlib/SparseArrays",
+        "stdlib/Dates",
+        "stdlib/Random",
+        "stdlib/Printf",
+        "stdlib/Base64",
+        "stdlib/CRC32c",
+        "stdlib/SHA",
+        "stdlib/TOML",
+        "stdlib/Unicode",
+        "stdlib/Serialization",
+        "stdlib/Statistics",
+        "stdlib/DelimitedFiles",
+        "stdlib/Tar"
+      ],
+      "bugs_added": 63
+    }
+  ],
+  "bugs": [
+    {
+      "id": "BUG-001",
+      "wave": 1,
+      "title": "Compiler.kill_def_use! truncates and drops subsequent uses in TwoPhaseDefUseMap",
+      "component": "Compiler",
+      "severity": "medium",
+      "category": "missed_inference",
+      "api_surface": "public",
+      "api_surface_notes": "100% pure public Julia integration reproducer (committed in fix-kill-def-use Compiler/test/inference.jl).",
+      "locations": [
+        "Compiler/src/inferencestate.jl:154",
+        "Compiler/src/ssair/irinterp.jl:164"
+      ],
+      "mwe": "module Bug001; @noinline f_two_args(a::Int, z::Int) = (z == -1 && error(); a == 0); @noinline always_throw_on_zero(x::Int) = (x == 0 && error(\"boom\"); x); @noinline id_bool(c::Bool, n::Int) = (n == -1 && error(); c); Base.@assume_effects :terminates_locally @inline function callee(x::Int, n::Int); for _ in 1:n end; z = always_throw_on_zero(x); for k in 1:n; c = f_two_args(x, z); c && always_throw_on_zero(n); r = id_bool(c, n); k == n && return r; z = always_throw_on_zero(x); end; error(\"done\"); end; outer(n::Int) = callee(0, n); end; Base.return_types(Bug001.outer, (Int,)) # returns Any[Bool] instead of Any[Union{}]",
+      "suspected_root_cause": "kill_def_use! loops `while idx < lastindex(range)` where `idx` is an absolute index into `tpdum.data` (starting at `first(range)`), but `lastindex(range)` is the length of `range` rather than `last(range)`. When `first(range) > length(range)`, the shift loop never runs and `0` is written mid-slice, causing `getindex(tpdum, def)` to stop early and drop all remaining uses.",
+      "dev_status": {
+        "status": "branch_committed",
+        "branch": "fix-kill-def-use",
+        "commit": "2a5f269cd3",
+        "pr_url": null,
+        "notes": "Fix (`while idx < last(range)`) + unit test in Compiler/test/datastructures.jl + integration test KillDefUseIrInterp in Compiler/test/inference.jl committed off master 565d8bb70c and Claude-reviewed."
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [
+          "https://github.com/JuliaLang/julia/issues/56193"
+        ],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-002",
+      "wave": 1,
+      "title": "Silent miscompilation (live SSA deletion) in Compiler.cfg_simplify!",
+      "component": "Compiler",
+      "severity": "critical",
+      "category": "miscompilation",
+      "api_surface": "public",
+      "api_surface_notes": "100% pure public Julia! Inlining runs cfg_simplify!, undercounts %2 via p > 2, delete_noop_branch! kills %3, simple_dce! deletes live %2, causing instant SIGILL at runtime.",
+      "locations": [
+        "Compiler/src/ssair/passes.jl:2804"
+      ],
+      "mwe": "const R = Ref(0); @noinline side1() = (R[] += 1; nothing); @noinline side2() = (R[] += 2; nothing); @noinline getbool(n::Int) = (R[] += n; isodd(n)); @inline function callee002(b::Bool, n::Int); x = true; y = false; while n > 0; n -= 1; y = x; x = getbool(n); if b; side1(); else; side2(); end; end; if y; @goto done; end; @label done; return x; end; outer002(b::Bool, n::Int) = callee002(b, n); outer002(true, 1) # INSTANT SIGILL (signal 4: Illegal instruction, exit 132)!",
+      "suspected_root_cause": "When expanding a PhiNode edge from a dropped multi-predecessor empty block (`new_edge == -3`, `np >= 2`), `p > 2 && count_added_node!(compact, val)` skips counting the second predecessor edge (should be `p > 1`). `used_ssas` is undercounted by 1 per expanded edge, so subsequent `simple_dce!` deletes a live SSA definition.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [
+          "https://github.com/JuliaLang/julia/issues/66077",
+          "https://github.com/JuliaLang/julia/issues/63994",
+          "https://github.com/JuliaLang/julia/pull/66136"
+        ],
+        "notes": "Novel. Keno's `fix/cfg-simplify-phi-edges` (superseded by #66136) fixed interference across chained empty blocks, and `fix/compact-dead-use-count` fixed dead-code compaction; neither touches line 2804 `p > 2` in cfg_simplify!.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-003",
+      "wave": 1,
+      "title": "Lattice soundness violation in Compiler.tmeet(::PartialsLattice, ::PartialStruct, ::AnyType)",
+      "component": "Compiler",
+      "severity": "high",
+      "category": "lattice_soundness",
+      "api_surface": "public",
+      "api_surface_notes": "100% pure public Julia via Test.@inferred / Base.return_types.",
+      "locations": [
+        "Compiler/src/typelattice.jl:649-659"
+      ],
+      "mwe": "using Test; f003a(xs::Vector{Any}) = typeassert((1, xs...), Tuple{Int, String}); f003b(r::Ref{Any}) = typeassert((1, r[]), Tuple{T, T} where T); @inferred f003a(Any[\"a\"]) # FAILS: Tuple{Int64, Vararg}; @inferred f003b(Ref{Any}(2)) # FAILS: Tuple{Int64, Any}",
+      "suspected_root_cause": "tmeet on PartialStruct copies trailing Vararg fields verbatim (ignoring the intersected target type `ti`) and calls `getfield_tfunc(lattice, t, Const(i))` using the original `t` instead of `ti`, violating the lattice meet law `tmeet(L, v, t) ⊑ t`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not in JuliaLang/julia open issues or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-004",
+      "wave": 1,
+      "title": "SIGSEGV in Base.sort! and OOB read in Base.partialsort! with Base.Order.Perm",
+      "component": "Base.Sort",
+      "severity": "critical",
+      "category": "memory_safety",
+      "api_surface": "public",
+      "api_surface_notes": "Base.Order is public; Base.Order.Perm & Base.Order.Forward are exported and documented in doc/src/base/sort.md without any UB/in-bounds precondition.",
+      "locations": [
+        "base/sort.jl:723-726",
+        "base/sort.jl:843-855",
+        "base/ordering.jl:123-127"
+      ],
+      "mwe": "sort!([1, 10^12]; order=Base.Order.Perm(Base.Order.Forward, [2, 1])) # SIGSEGV (signal 11) even under --check-bounds=yes; partialsort!([1, 100], 1; order=Base.Order.Perm(Base.Order.Forward, [2.0, 1.0])) # silent OOB read (returns 100) even under --check-bounds=yes",
+      "suspected_root_cause": "Public `Base.Order.Perm` marks `lt` as `@propagate_inbounds`, `sort!` never validates `checkbounds(o.data, v)`, and both `IEEEFloatOptimization` (`@inbounds o.data[i]`) and `InsertionSortAlg` (`@inbounds` around `lt(o, x, y)`) elide bounds checks into `o.data`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [
+          "https://github.com/JuliaLang/julia/issues/48172",
+          "https://github.com/JuliaLang/julia/issues/44698"
+        ],
+        "notes": "Novel (#48172/#44698 were invalid non-strict-weak-order comparators; here the comparator is valid `Forward` and `Perm` is a public `Base.Order` type with unchecked indices).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-005",
+      "wave": 1,
+      "title": "Heap buffer overflow and DivideError in Base.Sort.make_scratch",
+      "component": "Base.Sort",
+      "severity": "medium",
+      "category": "memory_safety",
+      "api_surface": "internal_valid_input",
+      "api_surface_notes": "The `scratch=` keyword on sort!/partialsort! and `Base.Sort.make_scratch` are undocumented internal APIs; all internal callers pass matching-sizeof or fresh buffers, so unreachable without undocumented `scratch=`. Downgraded from critical to medium as internal-only.",
+      "locations": [
+        "base/sort.jl:513-519"
+      ],
+      "mwe": "partialsort!(Int32.(25:-1:1), 1; scratch=Int64[]) # allocates 24-element scratch for 25 elements -> @inbounds OOB heap write in partition!; partialsort!(Int64.(25:-1:1), 1; scratch=Nothing[]) # DivideError",
+      "suspected_root_cause": "`make_scratch` computes `div(len_bytes, sizeof(eltype(scratch)))` which rounds down instead of `cld` (producing an undersized scratch buffer when `len_bytes` is not a multiple of `sizeof(eltype(scratch))`) and divides by zero for 0-byte eltypes like `Nothing`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-006",
+      "wave": 1,
+      "title": "SIGBUS / OOB read via typemax(Int) wrap in InsertionSortAlg and _issorted",
+      "component": "Base.Sort",
+      "severity": "critical",
+      "category": "memory_safety",
+      "api_surface": "public",
+      "api_surface_notes": "100% public AbstractVector interface with a valid 0-length UnitRange{Int} axis triggers SIGBUS in default `sort!`. (The `_issorted` half is internal-only since public `issorted` uses `iterate`.)",
+      "locations": [
+        "base/sort.jl:789",
+        "base/sort.jl:1449-1450"
+      ],
+      "mwe": "struct EmptyTypemaxVec <: AbstractVector{Int}; data::Vector{Int}; end; Base.size(::EmptyTypemaxVec) = (0,); Base.axes(::EmptyTypemaxVec) = (typemax(Int):typemax(Int)-1,); Base.@propagate_inbounds Base.getindex(v::EmptyTypemaxVec, i::Int) = (@boundscheck checkbounds(v, i); v.data[i]); Base.@propagate_inbounds Base.setindex!(v::EmptyTypemaxVec, x, i::Int) = (@boundscheck checkbounds(v, i); v.data[i] = x); sort!(EmptyTypemaxVec([1, 2, 3])) # SIGBUS (signal 10) under default; BoundsError at typemin(Int) under --check-bounds=yes",
+      "suspected_root_cause": "`checkbounds(v, lo:hi)` succeeds for an empty range `lo = typemax(Int), hi = typemax(Int) - 1`, after which `lo + 1` wraps around to `typemin(Int)` and enters the `@inbounds` loop with invalid indices.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-007",
+      "wave": 1,
+      "title": "Heap buffer underflow in reverse(::SubString{String}) and broken truncated Base.raw_substring",
+      "component": "Base.Strings",
+      "severity": "critical",
+      "category": "memory_safety",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/strings/substring.jl:144",
+        "base/strings/substring.jl:151-172",
+        "base/strings/stringview.jl:67-79"
+      ],
+      "mwe": "reverse(Base.raw_substring(\"😀\", 1, 1)) # 3 OOB unsafe_store! writes before pointer(out) corrupting heap header; repr(Base.raw_substring(\"αβ\", 1, 1)) # BoundsError",
+      "suspected_root_cause": "`SubString{String}` delegates `iterate`/`getindex`/`isvalid`/`length` to `s.string` without clamping to `s.offset+1:s.offset+s.ncodeunits`. In `reverse(Base.raw_substring(\"😀\", 1, 1))`, decoding reads past the 1-byte substring so `offs` becomes `-2` and `__unsafe_string!` executes 3 OOB `unsafe_store!` writes before `pointer(out)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": "https://github.com/JuliaLang/julia/issues/64144",
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [
+          "https://github.com/JuliaLang/julia/issues/64633",
+          "https://github.com/KenoAIStaging/julia/tree/fix/new-raw-substring-start-inside-character"
+        ],
+        "notes": "Partially known: #64144 (OPEN) reports `iterate`/`collect` BoundsError on truncated `raw_substring`, and Keno's `fix/new-raw-substring-start-inside-character` covers `length`. Neither identifies the critical 3-byte heap buffer underflow in `reverse(::SubString{String})`.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-008",
+      "wave": 1,
+      "title": "Uninitialized heap memory disclosure in copy(::GenericIOBuffer)",
+      "component": "Base.IO",
+      "severity": "critical",
+      "category": "memory_safety",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/iobuffer.jl:328-332"
+      ],
+      "mwe": "io = IOBuffer(); write(io, \"hi\"); closewrite(io); seekstart(io); bytesavailable(copy(io)) # returns 32 (leaks 30 uninit bytes); read(copy(IOBuffer(copy(b\"secret\"), read=true, write=false, truncate=true)), String) # returns \"secret\"",
+      "suspected_root_cause": "In `copy(b::GenericIOBuffer)`, the `!b.writable` branch constructs `ret` with `ret.size = length(b.data)` and omits `ret.size = b.size`, exposing trailing uninitialized or truncated bytes of `b.data`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-009",
+      "wave": 1,
+      "title": "Arbitrary OOB read & write (even under --check-bounds=yes) in ReinterpretArray SCartesianIndex2",
+      "component": "Base.Arrays",
+      "severity": "critical",
+      "category": "memory_safety",
+      "api_surface": "public",
+      "api_surface_notes": "100% exported Base APIs; safe (non-@inbounds) indexing must throw BoundsError, never perform unchecked unsafe_load/unsafe_store!.",
+      "locations": [
+        "base/reinterpretarray.jl:468",
+        "base/reinterpretarray.jl:489-494",
+        "base/reinterpretarray.jl:639-649"
+      ],
+      "mwe": "a = reinterpret(reshape, UInt8, UInt32[0x01020304]); b = reinterpret(reshape, UInt8, UInt64[0]); idx = last(eachindex(b)); a[idx] # OOB read even under --check-bounds=yes; a[idx] = 0xff # OOB write even under --check-bounds=yes; reinterpret(reshape, UInt64, UInt32[1, 2])[first(eachindex(b))] # reads 4 garbage bytes even under --check-bounds=yes",
+      "suspected_root_cause": "`getindex` and `setindex!` on `(ReshapedReinterpretArray, SCartesianIndex2)` never bounds-check `ind.i` or verify `aligned_sizeof(T) < aligned_sizeof(S)` before calling `unsafe_load`/`unsafe_store!`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-010",
+      "wave": 1,
+      "title": "Dict/Set sizehint! integer overflow causes infinite hang in rehash! and 0-empty-slot table",
+      "component": "Base.Collections",
+      "severity": "high",
+      "category": "hang",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/dict.jl:173",
+        "base/dict.jl:196-203"
+      ],
+      "mwe": "d = Dict(i => i for i in 1:17); sizehint!(d, div(typemax(Int), 3) + 1) # 100% CPU infinite hang in rehash!; for 1:16 creates 16/16 full table with 0 empty slots",
+      "suspected_root_cause": "`3 * newsz` overflows `Int64` to negative, causing `_tablesz` to return `16`. `rehash!` then attempts to shrink a >=17-element `Dict` into 16 slots and loops forever probing for a free slot.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-011",
+      "wave": 1,
+      "title": "Infinite loop + @inbounds v[0x00] on UInt8(255) axis in searchsortedlast/searchsorted (and internal 5-arg lo > hi + 1 SIGSEGV)",
+      "component": "Base.Sort",
+      "severity": "critical",
+      "category": "memory_safety",
+      "api_surface": "public",
+      "api_surface_notes": "100% public 2-arg `searchsortedlast`/`searchsorted` on a valid 1-based `UInt8(1):UInt8(255)` AbstractVector hits infinite loop + `@inbounds v[0x00]`. The 5-arg `lo > hi + 1` SIGSEGV sub-case is `internal_malformed_input`.",
+      "locations": [
+        "base/sort.jl:179-226",
+        "Compiler/src/sort.jl:8-23"
+      ],
+      "mwe": "mutable struct UInt8Vec <: AbstractVector{Int}; data::Vector{Int}; oob_hits::Int; end; Base.size(v::UInt8Vec) = (length(v.data),); Base.axes(v::UInt8Vec) = (UInt8(1):UInt8(length(v.data)),); Base.@propagate_inbounds function Base.getindex(v::UInt8Vec, i::Integer); @boundscheck checkbounds(v, i); i == 0 && (v.oob_hits += 1; v.oob_hits >= 5 && error(\"infinite loop + OOB v[0]\"); return 0); v.data[Int(i)]; end; searchsortedlast(UInt8Vec(collect(1:255), 0), 200) # infinite loop + @inbounds v[0x00] (BoundsError under --check-bounds=yes); same for searchsorted(v, 200)",
+      "suspected_root_cause": "`len = hi + 1 - lo` is negative when `lo > hi + 1`, entering `while len != 0` with `len >>> 1 == typemax(Int)` -> SIGSEGV. In `searchsortedlast`/`searchsorted`, `hi + u` wraps `UInt8(255) + 0x01 == 0x00`, causing an infinite loop and `@inbounds v[0]` on valid inputs.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-012",
+      "wave": 1,
+      "title": "Wrapping underflow -> OOB @inbounds read in Base.tryparse_internal",
+      "component": "Base.Parse",
+      "severity": "low",
+      "category": "memory_safety",
+      "api_surface": "internal_malformed_input",
+      "api_surface_notes": "Unreachable via public `parse`/`tryparse`: the vulnerable branch is restricted to 1-based `UTF8String` and every caller in base/parse.jl passes `startpos >= 1`. Downgraded from critical to low as malformed-internal-input-only.",
+      "locations": [
+        "base/parse.jl:176"
+      ],
+      "mwe": "Base.tryparse_internal(Int, \"1\", typemin(Int), 1, 10, false) # OOB read / segfault",
+      "suspected_root_cause": "`startpos - 1` wraps to `typemax(Int)` when `startpos == typemin(Int)`, making `startpos <= j` true and dereferencing `@inbounds codeunit(s, typemin(Int))`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Keno's `fix/new-tryparse-annotatedstring-invalid-utf8` is unrelated.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-013",
+      "wave": 1,
+      "title": "Compiler.DFS!(..., is_post_dominator=true) corrupts D.from_post length with uninitialized slot",
+      "component": "Compiler",
+      "severity": "high",
+      "category": "memory_safety",
+      "api_surface": "internal_valid_input",
+      "api_surface_notes": "Corrupts `D.from_post` on any valid postdomtree (and runs during normal compilation in `sroa_mutables!`), though no Compiler pass currently reads `D.from_post`.",
+      "locations": [
+        "Compiler/src/ssair/domtree.jl:145-151",
+        "Compiler/src/ssair/domtree.jl:191"
+      ],
+      "mwe": "D = Compiler.construct_postdomtree([Compiler.BasicBlock(1:1, Int[], [2]), Compiler.BasicBlock(2:2, [1], Int[])]).dfs_tree; (length(D.from_pre), length(D.from_post)) # returns (2, 3) with uninit garbage at D.from_post[end]",
+      "suspected_root_cause": "`post_num += 1` executes when popping the virtual exit node `-1`, inflating `post_num` by 1 and resizing `D.from_post` to `n + 1` leaving `D.from_post[end]` uninitialized.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-014",
+      "wave": 1,
+      "title": "Unconditional TypeError in 3 IncrementalCompact OldSSAValue methods",
+      "component": "Compiler",
+      "severity": "high",
+      "category": "crash",
+      "api_surface": "internal_valid_input",
+      "api_surface_notes": "Unconditionally throws `TypeError` on any valid `OldSSAValue` passed to `IncrementalCompact`; currently uncalled in the default pass pipeline.",
+      "locations": [
+        "Compiler/src/ssair/ir.jl:944",
+        "Compiler/src/ssair/ir.jl:981",
+        "Compiler/src/ssair/ir.jl:1250"
+      ],
+      "mwe": "ir, _ = only(Base.code_ircode(x -> x + 1, (Int,))); c = Compiler.IncrementalCompact(ir); iterate(c); c[Compiler.OldSSAValue(1)] # TypeError: expected Int64, got SSAValue",
+      "suspected_root_cause": "Three methods assert `compact.ssa_rename[id]::Int`, but `compact.ssa_rename` stores `Core.SSAValue` elements.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Keno's `fix/new-compiler-oldssavalue-constant` is unrelated (quotes constants of marker types).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-015",
+      "wave": 1,
+      "title": "BitSetBoundedMinPrioritySet reports max + 1 in empty_set == true",
+      "component": "Compiler",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "internal_valid_input",
+      "api_surface_notes": "Fails `in(max + 1, BitSetBoundedMinPrioritySet(max))` on valid empty set; default callers only use push!/popfirst!/isempty.",
+      "locations": [
+        "Compiler/src/inferencestate.jl:62-67"
+      ],
+      "mwe": "Compiler.in(11, Compiler.BitSetBoundedMinPrioritySet(10)) # returns true on an empty set",
+      "suspected_root_cause": "`in(idx, bbs::BitSetBoundedMinPrioritySet)` checks `bbs.min_exact && idx == bbs.min` without verifying `bbs.min <= bbs.max`, matching the empty sentinel (`min = max + 1, min_exact = true`).",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [
+          "https://github.com/KenoAIStaging/julia/tree/fix/bounded-min-set"
+        ],
+        "notes": "Novel. Keno's `fix/bounded-min-set` fixes a separate bug losing elements from BitSetBoundedMinPrioritySet.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-016",
+      "wave": 1,
+      "title": "EscapeAnalysis.push!(::IntDisjointSet{T}) returns Int64 instead of T",
+      "component": "Compiler",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "internal_valid_input",
+      "api_surface_notes": "Fails on any valid narrow `IntDisjointSet{T}` (e.g. `Int32`); default `EscapeAnalysis` instantiates `IntDisjointSet{Int}`.",
+      "locations": [
+        "Compiler/src/ssair/disjoint_set.jl:134"
+      ],
+      "mwe": "s = Compiler.EscapeAnalysis.IntDisjointSet{Int32}(0); Compiler.EscapeAnalysis.find_root!(s, Compiler.EscapeAnalysis.push!(s)) # MethodError",
+      "suspected_root_cause": "`length(s) + one(T)` promotes `Int64 + T` to `Int64`, breaking subsequent `find_root!(s, x)` / `union!` calls for narrow integer types `T`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-017",
+      "wave": 1,
+      "title": "Compiler.renumber_ir_elements! broken 3-arg wrapper and #undef PhiNode crash",
+      "component": "Compiler",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "internal_valid_input",
+      "api_surface_notes": "3-arg wrapper unconditionally throws `MethodError` on valid inputs; `#undef` PhiNode loop only runs pre-slot2reg in default compilation.",
+      "locations": [
+        "Compiler/src/optimize.jl:2012-2014",
+        "Compiler/src/optimize.jl:2070"
+      ],
+      "mwe": "Compiler.renumber_ir_elements!(Any[], nothing, Int[]) # MethodError; vals = Vector{Any}(undef, 2); vals[1] = Core.SSAValue(1); Compiler.renumber_ir_elements!(Any[nothing, Core.PhiNode(Int32[1, 2], vals)], [1, 0], [1, 0]) # UndefRefError",
+      "suspected_root_cause": "The 3-arg CFG wrapper invokes a non-existent 4-arg overload, and the loop over `PhiNode.values` accesses `values[i]` without an `isassigned` guard.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-018",
+      "wave": 1,
+      "title": "Compiler.naive_idoms crashes on catch blocks whose only predecessor is virtual edge 0",
+      "component": "Compiler",
+      "severity": "low",
+      "category": "crash",
+      "api_surface": "internal_valid_input",
+      "api_surface_notes": "Reference/test dominator implementation crashes on any valid CFG with catch block whose sole predecessor is virtual edge 0.",
+      "locations": [
+        "Compiler/src/ssair/domtree.jl:695"
+      ],
+      "mwe": "Compiler.naive_idoms([Compiler.BasicBlock(1:1, Int[], Int[]), Compiler.BasicBlock(2:2, Int[0], Int[])]) # TypeError: non-boolean / nothing destructuring",
+      "suspected_root_cause": "`naive_idoms` checks `isempty(edges)` before filtering out virtual catch edge `p != 0`, so `Iterators.peel` returns `nothing` and crashes.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [
+          "https://github.com/JuliaLang/julia/pull/66074",
+          "https://github.com/KenoAIStaging/julia/tree/fix/domtree-catch-pred"
+        ],
+        "notes": "Novel. #66074 and `fix/domtree-catch-pred` touched catch predecessors in domtree/tests, not `naive_idoms`.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-019",
+      "wave": 1,
+      "title": "Compiler.tuple_tfunc drops non-zero-length Vararg{Union{}, N}",
+      "component": "Compiler",
+      "severity": "medium",
+      "category": "lattice_soundness",
+      "api_surface": "internal_valid_input",
+      "api_surface_notes": "Real lattice bug on valid `Vararg{Union{}, 2}` in `tuple_tfunc`; in pure Julia, `N=2` on `Tuple{Vararg{T, 2}} where T<:Union{}` is already stripped upstream in `precise_container_type`/`most_general_argtypes`.",
+      "locations": [
+        "Compiler/src/tfuncs.jl:2393-2399"
+      ],
+      "mwe": "Compiler.tuple_tfunc(Compiler.PartialsLattice(Compiler.ConstsLattice()), Any[Vararg{Union{}, 2}]) # returns Core.Const(()) instead of Union{}",
+      "suspected_root_cause": "`tuple_tfunc` pops a trailing `Vararg{Union{}, N}` from `argtypes` without checking `!isdefined(va, :N) || va.N === 0`, silently treating an impossible tuple of length `N > 0` as empty `()`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-020",
+      "wave": 1,
+      "title": "Silent overflow/underflow in intersect(::StepRange, ...) and checked_length InexactError",
+      "component": "Base.Range",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/range.jl:851",
+        "base/range.jl:1232",
+        "base/range.jl:1238",
+        "base/range.jl:1263",
+        "base/range.jl:1277",
+        "base/range.jl:1282"
+      ],
+      "mwe": "intersect(0x00:0x01:0x05, 0x05:0x01:0x00) == 0x00:0x01:0xff; r1, r2 = 0:1000003:10^15, 10^12:1000033:10^15; ir = intersect(r1, r2); (first(ir) in r1, first(ir) in r2) == (false, false); Base.checked_length(StepRange(typemax(Int), typemin(Int), typemin(Int))) # InexactError",
+      "suspected_root_cause": "Unchecked wrapping in empty/unaligned StepRange constructors, unsigned `mod`, and `start1 - x * z * step1`; `-s` overflows at `step == typemin(Int)` in `checked_length`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": "https://github.com/JuliaLang/julia/issues/47577",
+        "keno_ai_bugs_list": true,
+        "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/issue-47577-steprange-intersect-overflow",
+        "related_issues": [
+          "https://github.com/JuliaLang/julia/issues/64123",
+          "https://github.com/JuliaLang/julia/issues/65877"
+        ],
+        "notes": "`intersect(::StepRange, ::StepRange)` overflow is tracked in #47577 / #64123 and fixed in Keno's List #7 (`fix/issue-47577-steprange-intersect-overflow`). The `checked_length` `typemin(Int)` step InexactError sub-bug is untracked.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-021",
+      "wave": 1,
+      "title": "intersect!(::BitSet, ::BitSet) leaves stale offset on empty BitSet causing OutOfMemoryError on push!",
+      "component": "Base.Collections",
+      "severity": "high",
+      "category": "oom",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/bitset.jl:243-247"
+      ],
+      "mwe": "s = intersect!(BitSet([0]), BitSet([typemax(Int)])); push!(s, typemin(Int)) # OutOfMemoryError()",
+      "suspected_root_cause": "`_matched_map!` empties `a1` via `_deletebeg!` while advancing `a1.offset` (`b1 += bdiff`) instead of resetting `a1.offset = NO_OFFSET` when the result becomes empty.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-022",
+      "wave": 1,
+      "title": "Silent no-op and input corruption on UInt permutations in Base._permute! / _invpermute!",
+      "component": "Base.Combinatorics",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "internal_valid_input",
+      "api_surface_notes": "Public exported `permute!` and `invpermute!` succeed on `UInt` permutations; `Base.permutecols!`/`_permute!`/`_invpermute!` are internal with no public callers.",
+      "locations": [
+        "base/combinatorics.jl:145-177"
+      ],
+      "mwe": "A = [1 2 3; 4 5 6]; p = UInt[2, 3, 1]; Base.permutecols!(A, p) # A is unchanged, p corrupted to UInt[0xfffffffffffffffe, ...]",
+      "suspected_root_cause": "`_permute!`/`_invpermute!` mark visited slots by negating `p .= .-p` and checking `p[i] > 0`, which wraps unsigned integers to positive values so every cycle is skipped while leaving `p` negated.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-023",
+      "wave": 1,
+      "title": "Base._simple_count crashes with MethodError on non-integer init",
+      "component": "Base.Reduce",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/reduce.jl:1114-1129"
+      ],
+      "mwe": "count([true, false, true]; init=0.0) # MethodError: no method matching rem(::Float64, ::Type{Float64})",
+      "suspected_root_cause": "`_simple_count` unconditionally applies `% T` (`rem`) on the accumulator of `init` type `T`, which is undefined for floating-point/non-integer types.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-024",
+      "wave": 1,
+      "title": "SubString(::SubString, i, j) offset overflow breaks chop",
+      "component": "Base.Strings",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/strings/substring.jl:108-115"
+      ],
+      "mwe": "chop(SubString(\"abcdef\", 3, 5); head=typemax(Int)) # BoundsError instead of empty SubString",
+      "suspected_root_cause": "`SubString(s::SubString, i::Int, j::Int)` computes wrapping `s.offset + i` before short-circuiting on `i > j`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-025",
+      "wave": 1,
+      "title": "Off-by-one in Base.copyline(::GenericIOBuffer, ::IO; keep=false) mid-buffer",
+      "component": "Base.IO",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/iobuffer.jl:1042",
+        "base/iobuffer.jl:1045"
+      ],
+      "mwe": "out = IOBuffer(); write(out, \"XXXX\"); seek(out, 1); Base.copyline(out, IOContext(IOBuffer(\"\\n\")); keep=false); String(take!(out)) # returns \"X\\nXX\" instead of \"XXXX\"",
+      "suspected_root_cause": "Mid-buffer path checks `length(v) > 1` instead of `!isempty(v)` before stripping `\\n` / `\\r\\n`, failing to strip a lone newline written mid-buffer.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [
+          "https://github.com/JuliaLang/julia/issues/64164"
+        ],
+        "notes": "Novel. #64164 (CLOSED) was a different EOF bug in the appending path.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-026",
+      "wave": 1,
+      "title": "LogicalIndex on BitArray{0} (trues()) crashes with ArgumentError",
+      "component": "Base.Arrays",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/multidimensional.jl:878-895"
+      ],
+      "mwe": "[10, 20][trues(), :] # ArgumentError: tuple length should be >= 0, got -1",
+      "suspected_root_cause": "`LogicalIndex` iteration calls `ntuple(one, ndims(L.mask) - 1)`, which passes `-1` when `L.mask` is a 0-dimensional `BitArray{0}`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [
+          "https://github.com/KenoAIStaging/julia/tree/fix/new-logical-index-trailing-dims-offset-vector"
+        ],
+        "notes": "Novel. Keno's `fix/new-logical-index-trailing-dims-offset-vector` is a different bug with trailing singleton dims on offset vectors.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-027",
+      "wave": 1,
+      "title": "copyto!(dest::PermutedDimsArray, src) copies in wrong Cartesian order and throws spurious BoundsError",
+      "component": "Base.Arrays",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/permuteddimsarray.jl:293-317"
+      ],
+      "mwe": "d = PermutedDimsArray(zeros(Int, 2, 2), (2, 1)); copyto!(d, [10 20]) # yields [10 20; 0 0] whereas Array gives [10 0; 20 0]; copyto!(PermutedDimsArray(zeros(Int, 2, 3), (2, 1)), [1 2 3; 4 5 6]) # BoundsError",
+      "suspected_root_cause": "For non-identity permutations, `copyto!(dest::PermutedDimsArray, src)` delegates to `_permutedims!` which copies by Cartesian coordinates instead of linear index order (violating `copyto!` semantics when shapes differ).",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-028",
+      "wave": 1,
+      "title": "Misc Base.Sort & Base.accumulate edge-case bugs (AbstractRange searchsorted* overflow, BoolOptimization wrong return, BracketedSort empty range crash, accumulate missing dim check)",
+      "component": "Base.Sort",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "All 3 remaining MWEs (`searchsortedfirst`, `partialsort!`, `cumsum!`) are 100% exported public APIs. The `BoolOptimization._sort!` return-value mismatch is internal-only and not observable publicly.",
+      "locations": [
+        "base/sort.jl:250",
+        "base/sort.jl:263",
+        "base/sort.jl:295",
+        "base/sort.jl:721",
+        "base/sort.jl:1012",
+        "base/sort.jl:1289",
+        "base/accumulate.jl:59",
+        "base/accumulate.jl:65",
+        "base/accumulate.jl:362"
+      ],
+      "mwe": "searchsortedfirst(-1e308:1e307:1e308, 9e307) # InexactError; partialsort!(collect(300:-1:1), 1:0) # ArgumentError; cumsum!(zeros(5), [1.0, 2.0]; dims=2) # silently skips DimensionMismatch",
+      "suspected_root_cause": "Multiple unchecked edge cases: overflow in AbstractRange `searchsorted*` arithmetic, missing empty-range guard in `BracketedSort`/`ScratchQuickSort`, wrong return value in `BoolOptimization._sort!`, and missing `dims > ndims(A)` dimension check in `accumulate.jl`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [
+          "https://github.com/JuliaLang/julia/issues/64130",
+          "https://github.com/JuliaLang/julia/pull/63399"
+        ],
+        "notes": "Range `searchsorted*` overflow/empty-range issues relate to #64130 / #63399; `BoolOptimization` wrong return, `BracketedSort` empty range crash, and `accumulate.jl` missing dim check are untracked.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-029",
+      "wave": 2,
+      "title": "Iterators.partition signed overflow in state + itr.n - 1 and r + 1 breaks @inbounds, enabling OOB heap reads via safe SubArray indexing and infinite loops",
+      "component": "Base.Iterators",
+      "severity": "critical",
+      "category": "memory_safety",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/iterators.jl:1477-1488"
+      ],
+      "mwe": "p = Iterators.partition(1:typemax(Int), typemax(Int) - 1); _, s1 = iterate(p); _, s2 = iterate(p, s1); iterate(p, s2) # returns (-3:9223372036854775802, ...) and loops forever; with OffsetVec([111, 222, 333], 1) and typemax(Int), safe sv2[end] reads heap OOB at data[-2]",
+      "suspected_root_cause": "`r = min(state + itr.n - 1, lastindex(itr.c))` overflows signed `Int` to negative when `state + itr.n - 1 > typemax(Int)`, and `r + 1` wraps to `typemin(Int)` when `r == typemax(Int)`. Unchecked `@inbounds` slicing/views then construct OOB `SubArray`s whose subsequent safe indexing skips parent bounds checks.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": "https://github.com/JuliaLang/julia/issues/65807",
+        "keno_ai_bugs_list": true,
+        "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/issue-65807-partition-overflow",
+        "related_issues": [],
+        "notes": "Tracked in #65807 (OPEN) and fixed in Keno's list (`fix/issue-65807-partition-overflow`). Our MWE also demonstrates OOB heap read through safe SubArray indexing on offset vectors.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-030",
+      "wave": 2,
+      "title": "eachmatch infinite loop / OOM hang and corrupt match/chopprefix slicing with ASCII-mode Regex on multi-byte UTF-8 strings",
+      "component": "Base.Regex",
+      "severity": "high",
+      "category": "hang",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/regex.jl:441",
+        "base/regex.jl:447-449",
+        "base/regex.jl:729-756"
+      ],
+      "mwe": "collect(Iterators.take(eachmatch(r\"\\xa9\"a, \"é\"), 5)) # yields 5 empty RegexMatch(\"\"); collect(eachmatch(r\"\\xa9\"a, \"é\")) hangs forever; match(r\"\\xc3\"a, \"é\") returns RegexMatch(\"é\") (2 bytes); chopprefix(\"é\", r\"\\xc3\"a) == \"\"",
+      "suspected_root_cause": "`match` constructs `SubString(str, p[1]+1, prevind(str, p[2]+1))`; when an ASCII-mode regex matches a UTF-8 continuation byte, `prevind` backs up before `start`, yielding an empty `SubString` (`ncodeunits == 0`). `iterate(::RegexMatchIterator)` does not advance `offset` and retries with `PCRE.NOTEMPTY_ATSTART`, which succeeds again at the byte level, looping forever.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [
+          "https://github.com/JuliaLang/julia/issues/64524"
+        ],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-031",
+      "wave": 2,
+      "title": "Rational{T}(::AbstractFloat) and rationalize silently return wrong result on typemin(Int64)/typemin(Int128) and spuriously throw InexactError on typemin(Int8..Int32)",
+      "component": "Base.Rational",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/rational.jl:204-208",
+        "base/rational.jl:240-296",
+        "base/rational.jl:336-343"
+      ],
+      "mwe": "Rational{Int64}(-9223372036854775808.0) # returns -9223372036854775807//1 instead of -9223372036854775808//1; Rational{Int8}(-128.0) # throws InexactError; rationalize(Bool, -1.0) # returns -1//1 :: Rational{Int64}",
+      "suspected_root_cause": "`rationalize` converts `abs(x) == 2^(B-1)` to `T`, overflowing `typemax(T)` so its catch handler clamps to `-typemax(T)//1`; for `Int64`/`Int128`, `Float64(-typemax(T)//1) == -2.0^(B-1)` fools the round-trip check. Also `T <: Unsigned` excludes `Bool`, widening `-one(Bool)` to `Int`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-032",
+      "wave": 2,
+      "title": "isapprox(::Integer, ::Integer; rtol=...) returns true for negative rtol on signed overflow and throws InexactError for same-width negative rtol",
+      "component": "Base.FloatFuncs",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/floatfuncs.jl:290-303"
+      ],
+      "mwe": "isapprox(Int8(-128), Int8(0); rtol=Int16(-1000)) # returns true (expected false); isapprox(1, 2; rtol=-1) # throws InexactError(:convert, (UInt64, -1)) (expected false)",
+      "suspected_root_cause": "`_scaled_rtol` promotes signed `rtol` with unsigned `scale` (throwing `InexactError` when `rtol < 0` and `sizeof(rtol) <= sizeof(scale)`), and for wider negative `rtol`, `mul_with_overflow` overflows negatively while line 301 returns `overflowed || ...` assuming overflow implies `rtol >= 2`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [
+          "https://github.com/JuliaLang/julia/issues/55814",
+          "https://github.com/JuliaLang/julia/issues/50380"
+        ],
+        "notes": "Novel. #55814/#50380 are closed older integer `isapprox` issues.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-033",
+      "wave": 2,
+      "title": "nextfloat / prevfloat on BigFloat crashes with StackOverflowError when n == typemin(T)",
+      "component": "Base.MPFR",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/mpfr.jl:1173-1188"
+      ],
+      "mwe": "nextfloat(BigFloat(1.0), typemin(Int8)) # StackOverflowError; prevfloat(BigFloat(1.0), typemin(Int8)) # StackOverflowError",
+      "suspected_root_cause": "`nextfloat!` and `prevfloat!` mutually dispatch via `signbit(n) && return prevfloat!(x, abs(n))`; for two's-complement `typemin(T)`, `abs(typemin(T)) == typemin(T)` remains negative, causing infinite mutual recursion.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-034",
+      "wave": 2,
+      "title": "^ on Complex{<:AbstractFloat}, Rational, and Complex{<:Rational} with typemin(T) exponent throws spurious DomainError",
+      "component": "Base.Complex",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/complex.jl:896-897",
+        "base/rational.jl:637-639",
+        "base/rational.jl:645-647"
+      ],
+      "mwe": "(2.0 + 0.0im) ^ typemin(Int) # DomainError (expected 0.0 + 0.0im); (0//1) ^ typemin(Int) # DomainError (expected 1//0); (1//1 + 1//1*im) ^ typemin(Int) # DomainError",
+      "suspected_root_cause": "All three methods negate `n < 0` via `power_by_squaring(inv(x), -n)`; when `n == typemin(T)`, `-n` overflows back to `typemin(T) < 0` and triggers a misleading `DomainError`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-035",
+      "wave": 2,
+      "title": "Iterators.drop(Iterators.drop(xs, m), n) accepts negative n (un-dropping elements) and overflows on Int(n) + xs.n",
+      "component": "Base.Iterators",
+      "severity": "medium",
+      "category": "invariant_violation",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/iterators.jl:874-875"
+      ],
+      "mwe": "collect(Iterators.drop(Iterators.drop(1:5, 3), -2)) # returns [2, 3, 4, 5] instead of ArgumentError; Iterators.drop(Iterators.drop(1:5, typemax(Int)), 1) # throws ArgumentError",
+      "suspected_root_cause": "`drop(xs::Drop, n::Integer) = Drop(xs.xs, Int(n) + xs.n)` skips validating `n >= 0` before adding and uses wrapping `+`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": "https://github.com/JuliaLang/julia/issues/65805",
+        "keno_ai_bugs_list": true,
+        "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/issue-65805-iterators-drop-drop-count",
+        "related_issues": [],
+        "notes": "Tracked in #65805 and fixed in Keno's list (`fix/issue-65805-iterators-drop-drop-count`).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-036",
+      "wave": 2,
+      "title": "digits!(a, n::BigInt; base=2^k) crashes with MethodError(resize!, ...) on non-resizable StridedVectors (SubArray/view, Memory)",
+      "component": "Base.GMP",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/gmp.jl:776-781",
+        "base/gmp.jl:284-292"
+      ],
+      "mwe": "digits!(view(zeros(Int, 5), 1:2), big(2)^100; base=64) # MethodError: no method matching resize!(::SubArray, ::Int64); digits!(Memory{Int}(undef, 2), big(2)^100; base=64) # same MethodError",
+      "suspected_root_cause": "The power-of-2 fast path in `digits!` calls `MPZ.export!` on any stride-1 `StridedVector{<:BitInteger}`, and `MPZ.export!` unconditionally calls `resize!(a, ndigits)` when `length(a) < ndigits`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-037",
+      "wave": 2,
+      "title": "merge(::NamedTuple, ::Iterators.Zip) throws on unequal-length zips and duplicate keys (inconsistent with generic iterable merge)",
+      "component": "Base.NamedTuple",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/namedtuple.jl:366"
+      ],
+      "mwe": "merge((a=1,), zip((:b, :c, :d), (10, 20))) # throws ErrorException instead of (a=1, b=10, c=20); merge((a=1,), zip((:b, :b), (10, 20))) # throws duplicate field name error instead of (a=1, b=20)",
+      "suspected_root_cause": "Specialized `merge(a::NamedTuple, b::Iterators.Zip{<:Tuple{Any,Any}})` bypasses the generic iterable loop and calls `NamedTuple{Tuple(b.is[1])}(b.is[2])`, failing on unequal lengths, duplicate keys, or infinite iterators.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-038",
+      "wave": 2,
+      "title": "Regex substitution s\"\\N\" silently wraps capture group numbers on Int64 overflow",
+      "component": "Base.Regex",
+      "severity": "low",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/regex.jl:677-684"
+      ],
+      "mwe": "replace(\"abc\", r\"(a)\" => s\"\\18446744073709551617\") # returns \"abc\" (2^64 + 1 wraps to group 1!) instead of OverflowError",
+      "suspected_root_cause": "`_replace` accumulates `\\N` digits via unchecked `group = 10group + parse(Int, repl[i])` instead of overflow-checked `parse(Int, ...)`, wrapping mod `2^64`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-039",
+      "wave": 2,
+      "title": "Ryu.writeshortest 10^(pt - olength) Int64 overflow corrupts fixed-vs-exponential format choice for precision >= 20",
+      "component": "Base.Ryu",
+      "severity": "low",
+      "category": "wrong_result",
+      "api_surface": "internal_valid_input",
+      "api_surface_notes": "`Base.Ryu.writeshortest` is internal; all public callers (`string`/`show`/`Printf`) pass `precision = -1`, so `pt - olength <= 5` and overflow is unreachable publicly.",
+      "locations": [
+        "base/ryu/shortest.jl:336-337"
+      ],
+      "mwe": "Base.Ryu.writeshortest(1.0e19, false, false, true, 25) # flips to exp due to Int64 10^19 overflow; Base.Ryu.writeshortest(1.0e64, false, false, true, 100) # flips BACK to fixed because 10^64 == 0 in Int64 -> mod == NaN",
+      "suspected_root_cause": "Line 337 computes `10^(pt - olength)` in `Int64`, overflowing for `pt - olength >= 19` and wrapping to `0` for `>= 64` (making `mod(x + 0.05, 0) === NaN`).",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-040",
+      "wave": 2,
+      "title": "round(x; sigdigits=typemin(Int)) underflows sigdigits - h to typemax(Int) and returns x unrounded",
+      "component": "Base.FloatFuncs",
+      "severity": "low",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/floatfuncs.jl:145-148"
+      ],
+      "mwe": "round(1.5; sigdigits=typemin(Int)) # returns 1.5 instead of 0.0",
+      "suspected_root_cause": "`_round_sigdigits` computes unchecked `sigdigits - h`; for `sigdigits == typemin(Int)` and `h > 0`, subtraction wraps to `typemax(Int) - (h - 1)`, leaving `x` unrounded.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-041",
+      "wave": 2,
+      "title": "pointer(V::SubArray, is::AbstractCartesianIndex) computes wrong / out-of-bounds pointer for offset-indexed SubArrays",
+      "component": "Base.Arrays",
+      "severity": "critical",
+      "category": "memory_safety",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API using valid custom `AbstractUnitRange` and exported `view`, `pointer`, `CartesianIndex` (no `Base.IdentityUnitRange`).",
+      "locations": [
+        "base/subarray.jl:518-525"
+      ],
+      "mwe": "struct OffsetUnitRange{T<:Integer} <: AbstractUnitRange{T}; start::T; stop::T; end; Base.first(r::OffsetUnitRange) = r.start; Base.last(r::OffsetUnitRange) = r.stop; Base.axes(r::OffsetUnitRange) = (r,); Base.@propagate_inbounds Base.getindex(r::OffsetUnitRange, i::Integer) = (@boundscheck checkbounds(r, i); convert(eltype(r), i)); A = collect(reshape(1:100, 10, 10)); V = view(A, OffsetUnitRange(3, 5), OffsetUnitRange(4, 6)); (V[3, 4], unsafe_load(pointer(V)), unsafe_load(pointer(V, CartesianIndex(3, 4)))) # returns (33, 33, 65) — +256B wrong ptr even under --check-bounds=yes; for 9:10x9:10 points +608B past end of A",
+      "suspected_root_cause": "`pointer(V::SubArray, is::AbstractCartesianIndex{N})` computes `index += (is[d] - 1) * strds[d]` assuming 1-based axes instead of subtracting `first(axes(V, d))`, shifting the pointer past `V.parent`'s allocation.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-042",
+      "wave": 2,
+      "title": "@_lock_ios lacks try...finally, permanently leaking IOStream.lock on any exception and deadlocking other tasks",
+      "component": "Base.IO",
+      "severity": "high",
+      "category": "hang",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/iostream.jl:37-47"
+      ],
+      "mwe": "tmp = tempname(); write(tmp, \"abc\"); open(tmp, \"r+\") do s; try truncate(s, -1) catch end; islocked(s.lock) end # returns true (lock permanently leaked; any other task using s deadlocks); same for seek/skip with Int128(1) << 70",
+      "suspected_root_cause": "`@_lock_ios` acquires `s.lock`, runs `expr`, and calls `unlock(temp)` without `try ... finally`, so any exception during argument conversion or execution exits holding `s.lock`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-043",
+      "wave": 2,
+      "title": "copyuntil(out::IOBuffer, s::IOStream, delim::UInt8; keep=false) corrupts the byte immediately following the written prefix in out",
+      "component": "Base.IO",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/iostream.jl:510-526"
+      ],
+      "mwe": "tmp = tempname(); write(tmp, \"ab\\n\"); open(tmp, \"r\") do s; out = IOBuffer(); write(out, \"0123456789\"); seekstart(out); copyuntil(out, s, UInt8('\\n'); keep=false); String(take!(out)) end # returns \"ab\\n3456789\" instead of \"ab23456789\"",
+      "suspected_root_cause": "`jl_readuntil_buf` writes directly into `out.data` including the delimiter byte at `d[ptr + n - 1]`; when `found && !keep`, line 523 decrements `ptr` without preserving/restoring the overwritten byte when `out` was rewound before `out.size`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Keno's `fix/copyuntil-iolock` fixes a stream deadlock, not this overwrite bug.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-044",
+      "wave": 2,
+      "title": "Logical range indexing (AbstractUnitRange{Bool} / StepRange{Bool}) on Base.Slice returns the Bool range unchanged instead of filtering",
+      "component": "Base.Indices",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% exported public API (`parentindices(view(...))[1]` and `to_indices([10, 20], (:,))[1]` return `Base.Slice`).",
+      "locations": [
+        "base/indices.jl:352-353"
+      ],
+      "mwe": "parentindices(view([10, 20], :))[1][false:true] # returns false:true instead of 2:2; parentindices(view([10], :))[1][false:false] # returns false:false (length 1) instead of empty range",
+      "suspected_root_cause": "Because `Bool <: Integer`, `getindex(S::Slice, i::AbstractUnitRange{<:Integer})` and `StepRange{<:Integer}` match `Bool` ranges (lacking the dedicated `Bool` methods defined on `IdentityUnitRange`), pass logical `checkbounds`, and blindly return `i`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [
+          "https://github.com/KenoAIStaging/julia/tree/fix/issue-30740-slice-eltype"
+        ],
+        "notes": "Novel for Bool logical range indexing (`fix/issue-30740-slice-eltype` addresses non-Int integer element types on Slice/IdentityUnitRange).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-045",
+      "wave": 2,
+      "title": "joinpath(paths::AbstractVector) hardcodes paths[1] instead of paths[firstindex(paths)], breaking offset vectors",
+      "component": "Base.Path",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/path.jl:421-422",
+        "base/path.jl:471-472"
+      ],
+      "mwe": "joinpath(OffVec([\"foo\", \"bar\"], 0)) # returns \"bar/bar\" instead of \"foo/bar\"; joinpath(OffVec([\"foo\"], 0)) # BoundsError",
+      "suspected_root_cause": "Both Windows and Unix implementations of `joinpath(paths::Union{Tuple, AbstractVector})` loop over `firstindex(paths)+1:lastindex(paths)` but initialize with hardcoded `paths[1]`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-046",
+      "wave": 2,
+      "title": "rsplit(\"\", \"\"; keepempty=false) / eachrsplit crashes with BoundsError(\"\", -1)",
+      "component": "Base.Strings",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/strings/util.jl:901-927"
+      ],
+      "mwe": "rsplit(\"\", \"\"; keepempty=false) # BoundsError: attempt to access empty String at index [-1] (expected SubString{String}[])",
+      "suspected_root_cause": "With empty string/splitter and `keepempty=false`, `next_to = -1` is assigned to `to` and the loop `continue`s without checking `to < 0`, calling `findprev(\"\", \"\", -1)` on the next iteration.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": "https://github.com/JuliaLang/julia/issues/66207",
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Known open issue #66207; not in KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-047",
+      "wave": 2,
+      "title": "lpad and rpad suffer signed integer overflow on negative n near typemin(Int), triggering OutOfMemoryError",
+      "component": "Base.Strings",
+      "severity": "medium",
+      "category": "oom",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/strings/util.jl:534",
+        "base/strings/util.jl:574"
+      ],
+      "mwe": "lpad(\"a\", typemin(Int)) # OutOfMemoryError() instead of \"a\"; rpad(\"a\", typemin(Int)) # OutOfMemoryError()",
+      "suspected_root_cause": "`m = signed(n) - Int(textwidth(s))::Int` underflows to `≈ typemax(Int)` when `n < typemin(Int) + textwidth(s)`, bypassing `m <= 0` and attempting an ~8 EB allocation.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-048",
+      "wave": 2,
+      "title": "seek(::SecretBuffer, n) and skip(::SecretBuffer, n) overflow n + 1, seeking to position 0 instead of end-of-buffer",
+      "component": "Base.IO",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "internal_valid_input",
+      "api_surface_notes": "`Base.SecretBuffer` is unexported, `ispublic=false`, and undocumented in `doc/`.",
+      "locations": [
+        "base/secretbuffer.jl:172-174"
+      ],
+      "mwe": "sb = Base.SecretBuffer(\"hello\"); seek(sb, typemax(Int)); position(sb) # returns 0 instead of 5; seek(sb, typemax(UInt)); position(sb) # returns 0",
+      "suspected_root_cause": "`seek(io::SecretBuffer, n::Integer)` computes `max(min(n + 1, io.size + 1), 1)`, where `n + 1` wraps to `typemin(Int)` or `0` before clamping, resetting `io.ptr = 1`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-049",
+      "wave": 2,
+      "title": "replace(io::IO, s, pat => repl) writes repr(repl) instead of print(io, repl) for non-seekable streams (Pipe, stdout)",
+      "component": "Base.Strings",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public minimal `IO` subtype (no `Base.link_pipe!`, OS-independent).",
+      "locations": [
+        "base/strings/util.jl:1016-1025"
+      ],
+      "mwe": "struct MiniWriter <: IO; buf::IOBuffer; end; Base.write(w::MiniWriter, b::UInt8) = write(w.buf, b); w = MiniWriter(IOBuffer()); replace(w, \"a\", \"a\" => :foo); String(take!(w.buf)) # returns \":foo\" instead of \"foo\" (also reproduces via open(`cat`, \"r+\"))",
+      "suspected_root_cause": "When `!applicable(position, io)`, `_replace` falls into an `else` branch that calls `write(io, repr(repl))` instead of `write(io, string(repl))`, switching from `print` to `repr` formatting.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-050",
+      "wave": 2,
+      "title": "Base.AnnotatedString(::AbstractVector{<:AbstractChar}) creates truncated 1-byte annotation ranges for multibyte AnnotatedChars",
+      "component": "Base.Strings",
+      "severity": "medium",
+      "category": "invariant_violation",
+      "api_surface": "public",
+      "api_surface_notes": "100% exported public API via `StyledStrings`.",
+      "locations": [
+        "base/strings/io.jl:896"
+      ],
+      "mwe": "using StyledStrings; c1 = AnnotatedChar('α', [(:face, :bold)]); c2 = AnnotatedChar('β', [(:face, :italic)]); AnnotatedString([c1, c2]) == annotatedstring(c1, c2) # false (annotations at 1:1, 3:3 instead of 1:2, 3:4)",
+      "suspected_root_cause": "Line 896 records `(point:point, annot...)` instead of `(point:(point + ncodeunits(c) - 1), annot...)` before advancing `point += ncodeunits(c)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [
+          "https://github.com/JuliaLang/julia/issues/55244"
+        ],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-051",
+      "wave": 2,
+      "title": "Base._split_rest(s::AbstractString, n::Int) throws raw BoundsError(s, -1) instead of ArgumentError when destructuring too few chars",
+      "component": "Base.Strings",
+      "severity": "low",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/strings/basic.jl:831-842"
+      ],
+      "mwe": "(a..., b, c) = \"x\" # throws BoundsError(\"x\", -1) instead of ArgumentError(\"The iterator only contains 1 elements, but at least 2 were requested.\")",
+      "suspected_root_cause": "`prevind(s, lastind, n)` returns a negative index without throwing for non-empty `s` when `n > length(s)`, causing the unguarded `nextind(s, i)` on line 839 to throw a raw `BoundsError`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-052",
+      "wave": 2,
+      "title": "find_ssavalue_uses ignores EnterNode.scope, causing silent miscompilation (stale handler.scopet) and false IR_FLAG_UNUSED on ScopedValues.@with",
+      "component": "Compiler",
+      "severity": "critical",
+      "category": "miscompilation",
+      "api_surface": "public",
+      "api_surface_notes": "100% pure public Julia! Every `ScopedValues.@with` marks its `Scope` producer `IR_FLAG_UNUSED`, widening `Core.current_scope()` to `Any` and failing `@inferred`. (The silent wrong-value variant additionally requires a loop-widened scope SSAValue in `EnterNode`.)",
+      "locations": [
+        "Compiler/src/utilities.jl:352-370",
+        "Compiler/src/inferencestate.jl:1232",
+        "Compiler/src/abstractinterpretation.jl:12-13"
+      ],
+      "mwe": "using Base.ScopedValues, Test; const SV52 = ScopedValue(1); f052() = @with SV52 => 2 Core.current_scope(); Base.return_types(f052, ()) # Any[Any] instead of Any[Base.Scope]; @inferred f052() # FAILS",
+      "suspected_root_cause": "`foreach_ssavalue_use` (`utilities.jl:352-370`) omits `EnterNode.scope` (as well as `PiNode`/`UpsilonNode`/`PhiCNode`), so `record_ssa_assign!` never re-enqueues blocks whose `EnterNode` consumes a widened scope SSAValue and `call_result_unused` falsely marks scope producers unused.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [
+          "https://github.com/KenoAIStaging/julia/tree/fix/enternode-scope-use"
+        ],
+        "notes": "Novel in Compiler.jl. Keno's `fix/enternode-scope-use` only patched `src/codegen.cpp` and did NOT touch `Compiler/src/utilities.jl` (`foreach_ssavalue_use`).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-053",
+      "wave": 2,
+      "title": "construct_ssa! maps EnterNode(0, scope) (catch_dest == 0) to BasicBlock #1, emitting uninitialized PhiCNodes that read uninitialized stack memory",
+      "component": "Compiler",
+      "severity": "critical",
+      "category": "memory_safety",
+      "api_surface": "public",
+      "api_surface_notes": "100% pure public Julia! Normal `ScopedValues.@with` lowers to `EnterNode(0, scope)` when nothrow, causing `construct_ssa!` to emit uninitialized entry `PhiCNode`s that read uninitialized stack memory.",
+      "locations": [
+        "Compiler/src/ssair/slot2ssa.jl:558-562",
+        "Compiler/src/ssair/slot2ssa.jl:815"
+      ],
+      "mwe": "using Base.ScopedValues; const SV53 = ScopedValue{Any}(0); mutable struct Flag53; val::Bool; end; @noinline function f053(r::Flag53, b::Flag53, c::Flag53); @label top; if (while r.val; @with SV53 => 1 begin; if b.val; break _ 42; end; break; end; end) !== nothing; b.val = false; if c.val; c.val = false; @goto top; end; return 999; end; return 0; end; @noinline stomp53(n::Int, v::UInt64) = n > 0 ? Core.Intrinsics.add_int(ntuple(_ -> v, 16)[1], stomp53(n - 1, v)) : UInt64(0); @noinline driver53(r, b, c, v) = (stomp53(4, v); f053(r, b, c)); r, b, c = Flag53(true), Flag53(false), Flag53(false); driver53(r, b, c, UInt64(0)); (driver53(r, b, c, UInt64(0)), driver53(r, b, c, UInt64(0x0101010101010101))) # returns (0, 999) — reads uninitialized stack memory!",
+      "suspected_root_cause": "`slot2ssa.jl:561` and `:815` call `block_for_inst(cfg, stmt.catch_dest)` without checking `catch_dest != 0`; `block_for_inst(cfg, 0)` returns `1`, falsely registering entry BB #1 as a catch entry block.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-054",
+      "wave": 2,
+      "title": "EscapeAnalysis fails to escape objects and closures registered via Core.finalizer",
+      "component": "Compiler",
+      "severity": "critical",
+      "category": "memory_safety",
+      "api_surface": "public",
+      "api_surface_notes": "100% pure public Julia! `sroa_mutables!` runs `EscapeAnalysis` by default and synchronously finalizes `leaked` inside `f054()` even though `leaked` is strongly captured by live `x`'s finalizer. Upgraded to critical memory_safety.",
+      "locations": [
+        "Compiler/src/ssair/EscapeAnalysis.jl:1402-1408"
+      ],
+      "mwe": "const GLOBAL54 = Ref{Int}(0); const KEEP54 = Ref{Any}(nothing); function f054(); leaked = Ref(99); finalizer(obj -> (obj[] = -999; nothing), leaked); x = Ref(42); finalizer(obj -> (GLOBAL54[] = leaked[]; nothing), x); KEEP54[] = x; return nothing; end; f054(); KEEP54[] = nothing; GC.gc(); GC.gc(); GLOBAL54[] # returns -999 instead of 99 (premature finalization / UAF on live object!)",
+      "suspected_root_cause": "`escape_builtin!(::typeof(Core.finalizer), ...)` only adds a `LivenessChange` on `args[3]` and returns `false`; when `Core.finalizer` is `IR_FLAG_NOTHROW`, neither `f` (`args[2]`) nor `obj` (`args[3]`) is escaped.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": "https://github.com/KenoAIStaging/julia/issues/18",
+        "keno_ai_bugs_list": true,
+        "keno_branch": "https://github.com/KenoAIStaging/julia/tree/fix/escape-missed-escapes",
+        "related_issues": [],
+        "notes": "Partially fixed in Keno's `fix/escape-missed-escapes` (adds `add_escape_change!(astate, args[2], ⊤)` for the closure `f`), but Keno's patch STILL leaves `args[3]` (`obj` itself, passed to `f(obj)`) unescaped!",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-055",
+      "wave": 2,
+      "title": "EscapeAnalysis.EscapeInfo lattice checks === TOP_LIVENESS by pointer identity instead of -1 ∈ Liveness, broken by ignore_argescape(AllEscape())",
+      "component": "Compiler",
+      "severity": "high",
+      "category": "lattice_soundness",
+      "api_surface": "internal_valid_input",
+      "api_surface_notes": "Real lattice law violation on valid `EscapeInfo`; currently masked in `NativeInterpreter` because `ignore_argescape` is only passed to `has_no_escape` at `optimize.jl:851`.",
+      "locations": [
+        "Compiler/src/ssair/EscapeAnalysis.jl:158",
+        "Compiler/src/ssair/EscapeAnalysis.jl:211-214",
+        "Compiler/src/ssair/EscapeAnalysis.jl:290-292",
+        "Compiler/src/ssair/EscapeAnalysis.jl:340-341",
+        "Compiler/src/ssair/EscapeAnalysis.jl:743"
+      ],
+      "mwe": "EA = Compiler.EscapeAnalysis; a = EA.ignore_argescape(EA.AllEscape()); z = EA.:⊔ₑ(a, EA.ArgEscape()); (z == EA.AllEscape(), EA.has_all_escape(z), EA.:⊑ₑ(EA.ReturnEscape(5), a)) # returns (false, false, false) instead of (true, true, true)",
+      "suspected_root_cause": "`ignore_argescape` allocates `delete!(copy(x.Liveness), 0)` (`BitSet([-1])`), whose join with `ArgEscape()` allocates a fresh `BitSet([-1, 0]) !== TOP_LIVENESS`, breaking `=== TOP_LIVENESS` pointer-identity checks across `==`, `⊑ₑ`, `⊔ₑ`, and `propagate_liveness_change!`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-056",
+      "wave": 2,
+      "title": "Compiler.union(::WorldRange, ::WorldRange) truncates max_world to b.max_world and underflows UInt(0) - 1",
+      "component": "Compiler",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "internal_valid_input",
+      "api_surface_notes": "Real bug on valid overlapping/0-starting `WorldRange`s; sole caller `binding_access_range` only passes disjoint contiguous `min_world >= 1` ranges.",
+      "locations": [
+        "Compiler/src/cicache.jl:22-28"
+      ],
+      "mwe": "Compiler.union(Compiler.WorldRange(UInt(1), UInt(100)), Compiler.WorldRange(UInt(5), UInt(10))) # returns WorldRange(0x1, 0xa) instead of WorldRange(0x1, 0x64); Compiler.union(Compiler.WorldRange(UInt(0), UInt(5)), Compiler.WorldRange(UInt(0), UInt(10))) # AssertionError",
+      "suspected_root_cause": "`cicache.jl:27` returns `WorldRange(a.min_world, b.max_world)` instead of `max(a.max_world, b.max_world)`, and line 26 computes `b.min_world - 1` on `UInt(0)`, wrapping to `typemax(UInt)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-057",
+      "wave": 2,
+      "title": "domsort_ssa! crashes with BoundsError on valid verify_ir-passing IRCode whose last BB ends in a throwing fallthrough statement",
+      "component": "Compiler",
+      "severity": "high",
+      "category": "crash",
+      "api_surface": "internal_valid_input",
+      "api_surface_notes": "Crashes on valid `verify_ir`-passing `IRCode`; sole caller `construct_ssa!` runs after `convert_to_ircode!` which normalizes `Union{}` terminators with `ReturnNode()`.",
+      "locations": [
+        "Compiler/src/ssair/slot2ssa.jl:375-386",
+        "Compiler/src/ssair/slot2ssa.jl:453-460"
+      ],
+      "mwe": "3-BB IRCode where BB3 ends with `Expr(:call, GlobalRef(Base, :error))::Union{}` and `succs == Int[]`: `Compiler.verify_ir(ir)` passes, then `Compiler.domsort_ssa!(ir, Compiler.construct_domtree(ir.cfg.blocks))` throws `BoundsError` at `bb_rename[4]`.",
+      "suspected_root_cause": "`domsort_ssa!` assumes every non-`GotoNode`/non-`ReturnNode` block falls through to `bb + 1` without checking `!isempty(ir.cfg.blocks[bb].succs)`, contradicting `verify_ir` which allows `Union{}` fallthrough terminators with empty `succs`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-058",
+      "wave": 2,
+      "title": "Compiler.argtypes_to_type silently drops fixed non-zero-length uninhabited Vararg{T, N} instead of returning Bottom",
+      "component": "Compiler",
+      "severity": "high",
+      "category": "lattice_soundness",
+      "api_surface": "internal_valid_input",
+      "api_surface_notes": "Real lattice bug on valid `Vararg{Union{}, 1}` in `argtypes_to_type`; in pure Julia `N=1` on `Tuple{Vararg{T, 1}} where T<:Union{}` is stripped earlier in `precise_container_type`/`most_general_argtypes`.",
+      "locations": [
+        "Compiler/src/typeutils.jl:29-36"
+      ],
+      "mwe": "Compiler.argtypes_to_type(Any[Int, Vararg{Union{}, 1}]) # returns Tuple{Int64} instead of Union{}; same for Vararg{Uninhabited, 1}",
+      "suspected_root_cause": "`typeutils.jl:30` unconditionally executes `valid_as_lattice(unwrapva(a), true) || continue` for any `Vararg` without checking `isdefined(a, :N) && a.N isa Int && a.N > 0`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Sibling of BUG-019 (`tuple_tfunc`); not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-059",
+      "wave": 2,
+      "title": "Compiler.call_sig on Expr(:invoke, ...) leaves argtypes[2] #undef and shifts all argument types right by 1",
+      "component": "Compiler",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "internal_valid_input",
+      "api_surface_notes": "Corrupts `argtypes` on any valid `:invoke` in `IRCode`; affects external `AbstractInterpreter`s that run `ssa_inlining_pass!` more than once.",
+      "locations": [
+        "Compiler/src/ssair/inlining.jl:1076-1097"
+      ],
+      "mwe": "@noinline g(x::Int) = x + 1; f(x::Int) = g(x); ir, _ = only(Base.code_ircode(f, (Int,))); sig = Compiler.call_sig(ir, ir.stmts[1][:stmt]); sig.argtypes # Any[Core.Const(g), #undef, Int64] instead of Any[Core.Const(g), Int64]",
+      "suspected_root_cause": "For `:invoke` (`offset = 2`), `inlining.jl:1089-1095` allocates `length(stmt.args)` instead of `length(stmt.args) - offset + 1` and writes into `argtypes[i]` instead of `argtypes[i - offset + 1]`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-060",
+      "wave": 2,
+      "title": "Compiler.tuplemerge crashes with AssertionError(\"!(tail === Union{})\") on Tuple{Vararg{T}} (T <: Union{}) merged with Tuple{}",
+      "component": "Compiler",
+      "severity": "high",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% pure public Julia compiler crash during normal execution! Upgraded to high.",
+      "locations": [
+        "Compiler/src/typelimits.jl:1042"
+      ],
+      "mwe": "const U1 = Tuple{Vararg{T, 1}} where T<:Union{}; const U2 = Tuple{Vararg{T, 2}} where T<:Union{}; const U3 = Tuple{Vararg{T, 3}} where T<:Union{}; const U4 = Tuple{Vararg{T, 4}} where T<:Union{}; function f060(k::Int, r::Ref{Any}); x = r[]; if k == 1 && x isa U1; return x; elseif k == 2 && x isa U2; return x; elseif k == 3 && x isa U3; return x; elseif k == 4 && x isa U4; return x; else; return (); end; end; f060(5, Ref{Any}(0)) # Internal error during type inference: AssertionError(\"!(tail === Union{})\")!",
+      "suspected_root_cause": "When merging `Tuple{}` with a `Vararg` whose unwrapped element type is `Union{}` (e.g., `TypeVar(:T, Union{}, Union{})`), `ti <: tail` holds while `tail === Union{}`, tripping `@assert !(tail === Union{})`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-061",
+      "wave": 2,
+      "title": "Compiler.tarjan! returns scc::Vector{Int} instead of false::Bool when scc[root] != 0",
+      "component": "Compiler",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "internal_valid_input",
+      "api_surface_notes": "Returns `Vector{Int}` instead of `Bool` on valid `CFGReachability` with `scc[root] != 0`; sole caller in `tarjan.jl:237` clears `scc[bb] = 0` immediately before calling.",
+      "locations": [
+        "Compiler/src/ssair/tarjan.jl:96"
+      ],
+      "mwe": "cfg = Compiler.CFG([Compiler.BasicBlock(Compiler.StmtRange(1, 1), Int[], Int[])], Int[]); reach = Compiler.CFGReachability(cfg, Compiler.construct_domtree(cfg.blocks)); Compiler.tarjan!(reach, cfg; root=1) # returns [1]::Vector{Int64} instead of false::Bool",
+      "suspected_root_cause": "Early-return guard on `tarjan.jl:96` writes `scc[root] != 0 && return scc` instead of `return false`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-062",
+      "wave": 2,
+      "title": "get_nospecializeinfer_argtypes sign-extends 32-bit method.nospecialize bitmask, falsely widening non-@nospecialize args 33..64 when arg 32 is @nospecialize",
+      "component": "Compiler",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% pure public Julia via `Test.@inferred`.",
+      "locations": [
+        "Compiler/src/inferenceresult.jl:18"
+      ],
+      "mwe": "using Test; Base.@nospecializeinfer Base.@constprop :aggressive @noinline function f062(a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18,a19,a20,a21,a22,a23,a24,a25,a26,a27,a28,a29,a30,a31,@nospecialize(a32),a33); return a33 === 1 ? 1 : \"no\"; end; g062(x) = f062(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,x,1); @inferred g062(1) # FAILS: Union{Int64, String} instead of Int64 (passes if @nospecialize is on a31)",
+      "suspected_root_cause": "`method.nospecialize` is `Int32`; when bit 31 is set (`0x80000000`), `method.nospecialize & (1 << (i_arg - 1))` sign-extends `Int32` to `Int64` (`0xffffffff80000000`), matching bits 32..63 instead of guarding `i_arg <= 32`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [
+          "https://github.com/JuliaLang/julia/issues/64985"
+        ],
+        "notes": "Novel. #64985 is a separate vararg bug in `@nospecializeinfer`.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-063",
+      "wave": 2,
+      "title": "merge_effects and is_better_effects violate effect lattice ordering for EFFECT_FREE_GLOBALLY (0x03)",
+      "component": "Compiler",
+      "severity": "low",
+      "category": "lattice_soundness",
+      "api_surface": "internal_valid_input",
+      "api_surface_notes": "Real lattice bug on valid `Effects`; masked in `NativeInterpreter` because `merge_effects!` rewrites `EFFECT_FREE_GLOBALLY -> ALWAYS_TRUE` before calling `merge_effects`.",
+      "locations": [
+        "Compiler/src/effects.jl:239-245",
+        "Compiler/src/effects.jl:316-321"
+      ],
+      "mwe": "e_glob = Compiler.Effects(Compiler.EFFECTS_TOTAL; effect_free=Compiler.EFFECT_FREE_GLOBALLY); e_inacc = Compiler.Effects(Compiler.EFFECTS_TOTAL; effect_free=Compiler.EFFECT_FREE_IF_INACCESSIBLEMEMONLY); (Compiler.merge_effects(e_glob, e_inacc).effect_free, Compiler.is_better_effects(e_inacc, e_glob), Compiler.is_better_effects(e_glob, Compiler.EFFECTS_MINIMAL)) # returns (0x03, true, false)",
+      "suspected_root_cause": "`EFFECT_FREE_GLOBALLY` is encoded as `0x03` (`ALWAYS_FALSE | EFFECT_FREE_IF_INACCESSIBLEMEMONLY`), so bitwise `old | new` collapses `0x03 | 0x02` back to `0x03`, and `is_better_effects` omits a case for `EFFECT_FREE_GLOBALLY`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-064",
+      "wave": 2,
+      "title": "lmul!(::Givens, A) and rmul!(A, ::Givens) omit lower-bound and i1 bounds checks, causing @inbounds OOB memory read/write and SIGSEGV",
+      "component": "Stdlib.LinearAlgebra",
+      "severity": "critical",
+      "category": "memory_safety",
+      "api_surface": "public",
+      "api_surface_notes": "`givens`, `lmul!`, `rmul!` are exported and `LinearAlgebra.Givens` is `public`; `@doc givens` documents no `i1 >= 1` precondition.",
+      "locations": [
+        "stdlib/LinearAlgebra-499d6d69fc6af93a5b53a383eadc5214ccaba070/src/givens.jl:288-298",
+        "stdlib/LinearAlgebra-499d6d69fc6af93a5b53a383eadc5214ccaba070/src/givens.jl:351-376"
+      ],
+      "mwe": "using LinearAlgebra; G, _ = givens(1.0, 2.0, -2, 2); lmul!(G, ones(3, 3)) # silent @inbounds OOB heap R/W (BoundsError under --check-bounds=yes); G2, _ = givens(1.0, 2.0, -10^12, 2); lmul!(G2, ones(3, 3)) # SIGSEGV (signal 11); lmul!(LinearAlgebra.Givens(10, 1, 1.0, 0.0), ones(3, 3)) # OOB R/W",
+      "suspected_root_cause": "`lmul!(::Givens, A)` and `rmul!(A, ::Givens)` only check `G.i2 > m` (or `G.i2 > n`) before `@inbounds` indexing `A[G.i1, i]` and `A[G.i2, i]`, never validating `1 <= G.i1 <= m` or `G.i2 >= 1`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/LinearAlgebra.jl, JuliaLang/julia, or KenoAIStaging/julia.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-065",
+      "wave": 2,
+      "title": "tril(::SparseMatrixCSC{Tv, UInt64}, k) wraps unsigned column pointer subtraction to typemax(UInt64), causing @inbounds OOB R/W and instant SIGSEGV",
+      "component": "Stdlib.SparseArrays",
+      "severity": "critical",
+      "category": "memory_safety",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "stdlib/SparseArrays-43e5265d50029f7cb2e31b4c9a60b4bbe7e09941/src/linalg.jl:465-491"
+      ],
+      "mwe": "using LinearAlgebra, SparseArrays; tril(spzeros(Float64, UInt64, 3, 3), 1) # instant SIGSEGV (exit 139); tril(spzeros(Float64, UInt64, 3, 3)) reads index [0] OOB (BoundsError under --check-bounds=yes)",
+      "suspected_root_cause": "For unsigned `Ti` (`UInt64`/`UInt128`), on an empty column (`colptr[col] == colptr[col+1] == 1`), `l1 = colptr[col+1] - 1 == 0`, so `l1 - colptr[col]` and `l2 - colptr[col]` underflow to `typemax(UInt64)` inside `@inbounds` loops.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaSparse/SparseArrays.jl, JuliaLang/julia, or KenoAIStaging/julia.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-066",
+      "wave": 2,
+      "title": "Sparse-dense mul! omits require_one_based_indexing and _FixedSizeMatrix disables bounds checks unconditionally, causing OOB heap R/W even under --check-bounds=yes",
+      "component": "Stdlib.SparseArrays",
+      "severity": "critical",
+      "category": "memory_safety",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "stdlib/SparseArrays-43e5265d50029f7cb2e31b4c9a60b4bbe7e09941/src/matmul.jl:47-68",
+        "stdlib/SparseArrays-43e5265d50029f7cb2e31b4c9a60b4bbe7e09941/src/matmul.jl:214-252",
+        "stdlib/SparseArrays-43e5265d50029f7cb2e31b4c9a60b4bbe7e09941/src/matmul.jl:305-397"
+      ],
+      "mwe": "mul!(zeros(3, 3), OffsetMat(reshape(1.0:9.0, 3, 3), 5, 0), sparse([1,2,3],[1,2,3],[1.0,2.0,3.0],3,3)) # silently writes OOB past end of C (indices 6..14 of 9-element matrix) even under --check-bounds=yes via _FixedSizeMatrix Core.memoryrefnew(..., false)",
+      "suspected_root_cause": "Sparse-dense `mul!` kernels never call `require_one_based_indexing` and mix offset `axes(A, 1)` with 1-based sparse indices under `@inbounds`; `_FixedSizeMatrix` uses `Core.memoryrefnew(A.ref, ..., false)` which bypasses bounds checks even under `--check-bounds=yes`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaSparse/SparseArrays.jl, JuliaLang/julia, or KenoAIStaging/julia.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-067",
+      "wave": 2,
+      "title": "kron(::SparseMatrixCSC, ::SparseMatrixCSC) overflows output dimensions without checking, violating CSC invariants and causing SIGSEGV on transpose",
+      "component": "Stdlib.SparseArrays",
+      "severity": "critical",
+      "category": "memory_safety",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "stdlib/SparseArrays-43e5265d50029f7cb2e31b4c9a60b4bbe7e09941/src/linalg.jl:1112-1143",
+        "stdlib/SparseArrays-43e5265d50029f7cb2e31b4c9a60b4bbe7e09941/src/linalg.jl:1204-1220"
+      ],
+      "mwe": "using SparseArrays; A = spzeros(Float64, 1 << 60, 1); A[1, 1] = 2.0; B = spzeros(Float64, 16, 1); B[1, 1] = 3.0; K = kron(A, B); copy(transpose(K)) # K is 0x1 with rowval == [1]; transpose(K) crashes with instant SIGSEGV",
+      "suspected_root_cause": "`kron` computes `mC, nC = mA*mB, nA*nB` (and `length(x)*length(y)` for sparse vectors) without `Base.checked_mul`, producing a `0×1` `SparseMatrixCSC` with `rowval == [1] > mC` that causes OOB writes and SIGSEGV in downstream `@inbounds` CSC kernels.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaSparse/SparseArrays.jl, JuliaLang/julia, or KenoAIStaging/julia.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-068",
+      "wave": 2,
+      "title": "copyto!(::SparseMatrixCSC, ::SparseMatrixCSC) throws InexactError and corrupts CSC buffers on unsigned index types when widelength(A) > widelength(B)",
+      "component": "Stdlib.SparseArrays",
+      "severity": "high",
+      "category": "invariant_violation",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "stdlib/SparseArrays-43e5265d50029f7cb2e31b4c9a60b4bbe7e09941/src/sparsematrix.jl:820-870"
+      ],
+      "mwe": "using SparseArrays; A = sparse(UInt32[1, 2, 3], UInt32[2, 2, 2], [10.0, 20.0, 30.0], 4, 4); B = spzeros(Float64, UInt32, 2, 3); copyto!(A, B) # throws InexactError(:trunc, (UInt32, -1)) AND leaves A with colptr=[1,1,4,4,4] while length(rowval)==1",
+      "suspected_root_cause": "Line 865 adjusts `getcolptr(A)[i] += nnzB - lastmodptrA` starting at `i = 2` instead of `lastmodcolA + 1`, producing a negative intermediate value for `i <= lastmodcolA` that fails unsigned conversion after `rowval`/`nzval` were already shrunk.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaSparse/SparseArrays.jl or KenoAIStaging/julia.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-069",
+      "wave": 2,
+      "title": "reverse! / reverse on SparseVector overflows start + stop for narrow integer indices, corrupting nzind with negative indices and enabling downstream OOB reads",
+      "component": "Stdlib.SparseArrays",
+      "severity": "high",
+      "category": "invariant_violation",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "stdlib/SparseArrays-43e5265d50029f7cb2e31b4c9a60b4bbe7e09941/src/sparsevector.jl:2102-2113"
+      ],
+      "mwe": "using SparseArrays, LinearAlgebra; x = sparsevec([60], [1.0], 100); reverse!(x, Int8(50), Int8(100)); x.nzind # [-166] (expected [90]); dot(x, Diagonal(ones(100)), ones(100)) # @inbounds OOB read at -166",
+      "suspected_root_cause": "`reverse!` computes `s = start + stop` in the narrow argument type (`Int8(50) + Int8(100) == Int8(-106)`) before `s - nzinds[k]`, storing negative out-of-range indices in `nzinds`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaSparse/SparseArrays.jl or KenoAIStaging/julia.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-070",
+      "wave": 2,
+      "title": "In-place structured broadcast copyto! into lower-triangular Symmetric/Hermitian writes into upper triangle when find_uplo(bc) != dest.uplo, zeroing off-diagonals",
+      "component": "Stdlib.LinearAlgebra",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "stdlib/LinearAlgebra-499d6d69fc6af93a5b53a383eadc5214ccaba070/src/structuredbroadcast.jl:477-504"
+      ],
+      "mwe": "using LinearAlgebra; A = [1.0 2.0 3.0; 2.0 4.0 5.0; 3.0 5.0 6.0]; dest = Symmetric(zeros(3, 3), :L); dest .= Symmetric(A, :U) .* 2; Matrix(dest) # returns diagonal [2 0 0; 0 8 0; 0 0 12], silently losing all off-diagonal entries",
+      "suspected_root_cause": "In `copyto!(dest::Union{Symmetric,Hermitian}, bc)`, the `else` branch for `find_uplo(bc) != dest.uplo` (line 496) falsely assumes `dest.uplo` is always `'U'` and writes only to `dest.data[1:j, j]`, leaving the active lower triangle untouched.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/LinearAlgebra.jl or KenoAIStaging/julia.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-071",
+      "wave": 2,
+      "title": "rmul!(::UpperOrLowerTriangular, ::Diagonal) and lmul!(::Diagonal, ::UpperOrLowerTriangular) omit dimension checks, silently accepting mismatched matrix sizes",
+      "component": "Stdlib.LinearAlgebra",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "stdlib/LinearAlgebra-499d6d69fc6af93a5b53a383eadc5214ccaba070/src/diagonal.jl:417-429",
+        "stdlib/LinearAlgebra-499d6d69fc6af93a5b53a383eadc5214ccaba070/src/diagonal.jl:466-478"
+      ],
+      "mwe": "using LinearAlgebra; U = UpperTriangular(ones(2, 2)); D = Diagonal([2.0, 3.0, 4.0]); rmul!(copy(U), D); lmul!(D, copy(U)) # both silently succeed on 2x2 and 3x3 matrices instead of throwing DimensionMismatch",
+      "suspected_root_cause": "`_rmul!(::UpperOrLowerTriangular, ::Diagonal)` and `_lmul!(::Diagonal, ::UpperOrLowerTriangular)` omit `matmul_size_check(size(A), size(D))` and iterate solely over `axes(A, 2)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/LinearAlgebra.jl or KenoAIStaging/julia.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-072",
+      "wave": 2,
+      "title": "ldiv!(::LDLtPivoted{<:Any,<:SymTridiagonal}, B) omits checkaliasing(B, F), silently corrupting F and returning wrong results on aliased inputs",
+      "component": "Stdlib.LinearAlgebra",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "stdlib/LinearAlgebra-499d6d69fc6af93a5b53a383eadc5214ccaba070/src/ldlt.jl:449-455"
+      ],
+      "mwe": "using LinearAlgebra; S = SymTridiagonal([1.0, 2.0, 3.0], [4.0, 1.0]); F = ldlt(S, BunchPivot()); ldiv!(F, F.data.dv) # silently corrupts F.data.dv and returns wrong solution instead of throwing ArgumentError",
+      "suspected_root_cause": "`ldiv!(::LDLtPivoted, B)` omits `checkaliasing(B, F)` even though `aliasparts(::LDLtPivoted)` is defined at `ldlt.jl:622` and `ldiv!(::LDLt, B)` calls `checkaliasing`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/LinearAlgebra.jl or KenoAIStaging/julia.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-073",
+      "wave": 2,
+      "title": "lmul!(::Bidiagonal, B) and rmul!(B, ::Bidiagonal) crash with BoundsError on 0x0 Bidiagonal multiplied by 0xN / Mx0 matrices",
+      "component": "Stdlib.LinearAlgebra",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "stdlib/LinearAlgebra-499d6d69fc6af93a5b53a383eadc5214ccaba070/src/bidiag.jl:543-563",
+        "stdlib/LinearAlgebra-499d6d69fc6af93a5b53a383eadc5214ccaba070/src/bidiag.jl:579-602"
+      ],
+      "mwe": "using LinearAlgebra; Bu = Bidiagonal(Float64[], Float64[], :U); lmul!(Bu, zeros(0, 2)); rmul!(zeros(2, 0), Bu) # both throw BoundsError instead of returning empty matrix",
+      "suspected_root_cause": "`lmul!(::Bidiagonal, B)` and `rmul!(B, ::Bidiagonal)` lack an `isempty(dv)` guard, indexing `dv[1]`/`dv[end]` and `B[i, 1]`/`B[i, end]` when `size(B, 2) > 0` or `size(B, 1) > 0`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/LinearAlgebra.jl or KenoAIStaging/julia.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-074",
+      "wave": 2,
+      "title": "rmul!(::Tridiagonal, ::Diagonal) and lmul!(::Diagonal, ::Tridiagonal) crash with BoundsError on 0x0 matrices",
+      "component": "Stdlib.LinearAlgebra",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "stdlib/LinearAlgebra-499d6d69fc6af93a5b53a383eadc5214ccaba070/src/diagonal.jl:401-411",
+        "stdlib/LinearAlgebra-499d6d69fc6af93a5b53a383eadc5214ccaba070/src/diagonal.jl:454-464"
+      ],
+      "mwe": "using LinearAlgebra; T = Tridiagonal(Float64[], Float64[], Float64[]); D = Diagonal(Float64[]); rmul!(T, D); lmul!(D, T) # both throw BoundsError(Float64[], (1,))",
+      "suspected_root_cause": "Both methods unconditionally index `d[1]` and `D.diag[1]` without checking `isempty(d)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/LinearAlgebra.jl or KenoAIStaging/julia.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-075",
+      "wave": 2,
+      "title": "Unchecked m * n / length(S) Int overflow in SparseArrays (dot, opnorm, map!, fill!) returns wrong 0.0 and corrupts colptr",
+      "component": "Stdlib.SparseArrays",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "stdlib/SparseArrays-43e5265d50029f7cb2e31b4c9a60b4bbe7e09941/src/linalg.jl:127",
+        "stdlib/SparseArrays-43e5265d50029f7cb2e31b4c9a60b4bbe7e09941/src/linalg.jl:706",
+        "stdlib/SparseArrays-43e5265d50029f7cb2e31b4c9a60b4bbe7e09941/src/higherorderfns.jl:350",
+        "stdlib/SparseArrays-43e5265d50029f7cb2e31b4c9a60b4bbe7e09941/src/sparsevector.jl:2020-2049"
+      ],
+      "mwe": "using LinearAlgebra, SparseArrays; S = spzeros(Float64, 1 << 60, 16); S[1, 1] = 5.0; V = view(S, 1:size(S,1), 1:size(S,2)); (dot(V, S), opnorm(S, 1)) # returns (0.0, 0.0) instead of (25.0, 5.0); map!(cos, S, S) silently skips; fill!(S, 1.0) corrupts S.colptr with negative pointers",
+      "suspected_root_cause": "`dot`, `opnorm`, `_haszeros`, and `_densestructure!` compute `m * n` / `length(S)` in machine `Int` (wrapping `2^60 * 16 == 0`) instead of `iszero(m) || iszero(n)` / `widelength(S)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaSparse/SparseArrays.jl or KenoAIStaging/julia.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-076",
+      "wave": 2,
+      "title": "Heap buffer overflow (@inbounds OOB write) and uninitialized memory disclosure in Printf.fmt via precision integer overflow in Printf.Format",
+      "component": "Stdlib.Printf",
+      "severity": "critical",
+      "category": "memory_safety",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "stdlib/Printf/src/Printf.jl:204",
+        "stdlib/Printf/src/Printf.jl:425",
+        "stdlib/Printf/src/Printf.jl:888-894"
+      ],
+      "mwe": "using Printf; f = Printf.Format(\"%.9999999999999999999d\"); repr(Printf.format(f, 1234567890123456789)) # default: writes 19 bytes OOB past 0-byte StringVector and leaks 19 uninit bytes; --check-bounds=yes: BoundsError at index [19]",
+      "suspected_root_cause": "`Printf.Format` parses width and precision without overflow checks, letting precision wrap negative (`-8446744073709551617`); `plength` then clamps to `0`, allocating a 0-byte buffer into which `fmt` writes digits via `@inbounds`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [
+          "https://github.com/JuliaLang/julia/pull/66230"
+        ],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149; Keno's Printf PRs #66230/#66198 are BigFloat/%p fixes).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-077",
+      "wave": 2,
+      "title": "Instant segmentation fault (@inbounds TAGS[0] OOB read) in Serialization.deserialize on UInt8[0x00, 0x00]",
+      "component": "Stdlib.Serialization",
+      "severity": "critical",
+      "category": "memory_safety",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "stdlib/Serialization/src/Serialization.jl:148",
+        "stdlib/Serialization/src/Serialization.jl:1054-1056"
+      ],
+      "mwe": "using Serialization; typeof(deserialize(IOBuffer(UInt8[0x00, 0x00]))) # default: instant SIGSEGV (exit 139, Fault at 0xc); --check-bounds=yes: BoundsError(TAGS, (0,))",
+      "suspected_root_cause": "When `handle_deserialize` reads tag `0x00`, it reads a second `UInt8` and passes it unchecked to `desertag(i::Int32) = @inbounds(TAGS[i])`; `0x00` indexes `TAGS[0]` OOB and returns heap header memory as a bogus `jl_value_t*`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-078",
+      "wave": 2,
+      "title": "@inbounds out-of-bounds read at d[0] and wrong results in Unicode.isequal_normalized(..., stripmark=true)",
+      "component": "Stdlib.Unicode",
+      "severity": "critical",
+      "category": "memory_safety",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "stdlib/Unicode/src/Unicode.jl:296",
+        "stdlib/Unicode/src/Unicode.jl:328-338"
+      ],
+      "mwe": "using Unicode; Unicode.isequal_normalized(\"a\\u0301\", \"aa\", stripmark=true) # returns true! (expected false); Unicode.isequal_normalized(\"\\u0301\", \"\", stripmark=true) # returns false (BoundsError at d[0] under --check-bounds=yes)",
+      "suspected_root_cause": "When `stripmark=true` strips a combining mark, `_decompose_char!` returns `n = 0`, causing `decompose_next_chars!` to evaluate `@inbounds d[0]`; the outer loop uses `if j1 > n1` instead of `while j1 > n1` and compares stale/uninit `d1[1]`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": "https://github.com/JuliaLang/julia/issues/64173",
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Known open issue #64173 (not in KenoAIStaging/julia). Our report additionally confirms the `@inbounds d[0]` OOB read under `--check-bounds=yes` and `isequal_normalized(\"a\\u0301\", \"aa\", stripmark=true) == true`.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-079",
+      "wave": 2,
+      "title": "Infinite loop / OOM hang in Tar.list (and bypassed size guard in Tar.read_data) via Int64 overflow in Tar.round_up",
+      "component": "Stdlib.Tar",
+      "severity": "high",
+      "category": "hang",
+      "api_surface": "public",
+      "api_surface_notes": "100% public `Tar.list(IOBuffer(...))` with zero internal `Tar.*` calls.",
+      "locations": [
+        "stdlib/Tar-b10b88de8c6dedd373b30f191a0d25537a9666a5/src/extract.jl:797",
+        "stdlib/Tar-b10b88de8c6dedd373b30f191a0d25537a9666a5/src/extract.jl:801",
+        "stdlib/Tar-b10b88de8c6dedd373b30f191a0d25537a9666a5/src/extract.jl:840"
+      ],
+      "mwe": "using Tar; function tar_hdr(name, tf, sz); b = zeros(UInt8, 512); b[1:length(name)] .= codeunits(name); b[101:107] .= codeunits(\"0000644\"); b[109:115] .= codeunits(\"0000000\"); b[117:123] .= codeunits(\"0000000\"); b[125:135] .= codeunits(lpad(string(sz, base=8), 11, '0')); b[137:147] .= codeunits(\"00000000000\"); b[149:156] .= UInt8(' '); b[157] = UInt8(tf); b[258:265] .= codeunits(\"ustar\\000\"); b[149:154] .= codeunits(lpad(string(sum(Int, b), base=8), 6, '0')); b[155] = 0x00; b; end; pad512(s) = vcat(Vector{UInt8}(codeunits(s)), zeros(UInt8, mod(-ncodeunits(s), 512))); pax = \"28 size=9223372036854775807\\n\"; tar = vcat(tar_hdr(\"pax\", 'x', ncodeunits(pax)), pad512(pax), tar_hdr(\"f\", '0', 0), zeros(UInt8, 1024)); Tar.list(IOBuffer(tar)) # hangs forever until OOM (rewind via round_up overflow)",
+      "suspected_root_cause": "`round_up(size) = 512 * ((size + 511) ÷ 512)` wraps negative in `Int64` for `size > typemax(Int64) - 511`; `skip_data` then calls `skip(tar, negative)`, rewinding the stream and looping forever.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [
+          "https://github.com/JuliaIO/Tar.jl/issues/204"
+        ],
+        "notes": "Novel. Not specifically tracked in JuliaIO/Tar.jl or KenoAIStaging/julia.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-080",
+      "wave": 2,
+      "title": "Silent wrong hash (truncated bytes / empty hash), UInt64 underflow, and InexactError in SHA.update! for non-1-based AbstractVector{UInt8}",
+      "component": "Stdlib.SHA",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "stdlib/SHA-b1aa926a09b6ecfbf293ff243496d9614b1e2768/src/common.jl:25-39"
+      ],
+      "mwe": "using SHA; v = Vector{UInt8}(b\"hello\"); bytes2hex(sha256(OffsetVec(v, 1))) == bytes2hex(sha256(b\"hell\")) # true (silently drops trailing byte!); OffsetVec(v, 5) hashes as empty b\"\"; OffsetVec(v, -1) throws InexactError",
+      "suspected_root_cause": "`SHA.update!` compares `len = convert(UIntXXX, length(data))` (a count) against `data_idx = convert(UIntXXX, firstindex(data) - 1)` (an offset index), computing `len - data_idx` which drops `firstindex - 1` bytes, underflows unsigned, or fails negative conversion.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaCrypto/SHA.jl or KenoAIStaging/julia.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-081",
+      "wave": 2,
+      "title": "Int64 overflow in Statistics.varm(::AbstractRange, m) produces negative variance and crashes std with DomainError",
+      "component": "Stdlib.Statistics",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "stdlib/Statistics-59c5fece0f641364caf14f91e7d18afc3b33403d/src/Statistics.jl:424",
+        "stdlib/Statistics-59c5fece0f641364caf14f91e7d18afc3b33403d/src/Statistics.jl:434"
+      ],
+      "mwe": "using Statistics; var(1:10^10) # -2.548569746763417e19; std(1:10^10) # DomainError(-2.548569746763417e19, ...)",
+      "suspected_root_cause": "`varm(::AbstractRange, ...)` computes `abs2(s) * (l + 1) * l / 12` and `abs2(s) * l * (2*l - 1) / 6` in `Int64` before dividing or converting to floating point, overflowing for `l >= 3_037_000_500`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": "https://github.com/JuliaStats/Statistics.jl/issues/219",
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [
+          "https://github.com/JuliaStats/Statistics.jl/issues/216"
+        ],
+        "notes": "Known open issue in Statistics.jl #219 (duplicate of #216); not in KenoAIStaging/julia.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-082",
+      "wave": 2,
+      "title": "Statistics.quantile returns NaN for finite quantiles when an adjacent order statistic is ±Inf",
+      "component": "Stdlib.Statistics",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "stdlib/Statistics-59c5fece0f641364caf14f91e7d18afc3b33403d/src/Statistics.jl:1072-1079"
+      ],
+      "mwe": "using Statistics; (quantile([1.0, 2.0, Inf], 0.5), quantile([1.0, Inf], 0.0), quantile([-Inf, 1.0], 1.0)) # returns (NaN, NaN, NaN) instead of (2.0, 1.0, 1.0)",
+      "suspected_root_cause": "When either endpoint `a = v[j]` or `b = v[j+1]` is non-finite, `_quantile` computes `(1 - γ) * a + γ * b` without checking `γ == 0` or `γ == 1`, producing `0.0 * Inf === NaN`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaStats/Statistics.jl or KenoAIStaging/julia.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-083",
+      "wave": 2,
+      "title": "Dates.week and Dates.isoweekdate return reversed/corrupted ISO weeks for all dates before 0001-01-01 and throw BoundsError at UTD(typemin(Int64) + 1)",
+      "component": "Stdlib.Dates",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% exported public `Dates` API (no `Dates.UTD`).",
+      "locations": [
+        "stdlib/Dates/src/accessors.jl:38-41"
+      ],
+      "mwe": "using Dates; (Dates.week(Date(0, 12, 25)), Dates.isoweekdate(Date(0, 12, 25))) # returns (2, (0, 2, 1)) instead of (52, (0, 52, 1)); Dates.week(Date(1, 1, 1) - Day(typemax(Int64)) - Day(1)) # BoundsError((15, 23, 3, 11), 0)",
+      "suspected_root_cause": "`week(days)` uses `div(abs(days - 1), 7) % 20871` instead of floored `mod(fld(days - 1, 7), 20871)`, mirroring negative `days` around `days = 1` and overflowing `abs(typemin(Int64))` to a negative tuple index.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": "https://github.com/JuliaLang/julia/issues/65881",
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [
+          "https://github.com/JuliaLang/julia/issues/60294"
+        ],
+        "notes": "Tracked in #65881 (CLOSED, though still reproduces on local master 565d8bb70c); `typemin(Int64)+1` BoundsError is an additional crash case.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-084",
+      "wave": 2,
+      "title": "DelimitedFiles.readdlm corrupts cell values by including multi-byte UTF-8 delimiter/EOL/comment characters",
+      "component": "Stdlib.DelimitedFiles",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "stdlib/DelimitedFiles-9614b48b2450e766cc25cc20dc14c51276d3a373/src/DelimitedFiles.jl:639",
+        "stdlib/DelimitedFiles-9614b48b2450e766cc25cc20dc14c51276d3a373/src/DelimitedFiles.jl:645",
+        "stdlib/DelimitedFiles-9614b48b2450e766cc25cc20dc14c51276d3a373/src/DelimitedFiles.jl:652",
+        "stdlib/DelimitedFiles-9614b48b2450e766cc25cc20dc14c51276d3a373/src/DelimitedFiles.jl:703"
+      ],
+      "mwe": "using DelimitedFiles; readdlm(IOBuffer(\"1·2\\n3·4\\n\"), '·') # returns Any[\"1·\" 2; \"3·\" 4] instead of [1.0 2.0; 3.0 4.0]; readdlm(IOBuffer(\"1,2 §comment\\n3,4\\n\"), ','; comments=true, comment_char='§') # returns Any[1 \"2 §\"; 3 4]",
+      "suspected_root_cause": "`dlm_parse` hardcodes `idx - 2` as the field end byte after `iterate(dbuff, idx)`, assuming delimiters/EOL/comment chars are 1 byte wide; for multi-byte UTF-8 chars, `idx - 2` lands inside the delimiter and includes it in the cell.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaData/DelimitedFiles.jl or KenoAIStaging/julia.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-085",
+      "wave": 2,
+      "title": "Printf.Format throws uncaught BoundsError on truncated width specifiers \"%*\" and \"%1\"",
+      "component": "Stdlib.Printf",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "stdlib/Printf/src/Printf.jl:181",
+        "stdlib/Printf/src/Printf.jl:187"
+      ],
+      "mwe": "using Printf; Printf.Format(\"%*\"); Printf.Format(\"%1\") # both throw BoundsError instead of Printf.InvalidFormatStringError",
+      "suspected_root_cause": "The width-parsing branch in `Printf.Format` reads `b = bytes[pos]` without first checking `pos > len`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": "https://github.com/JuliaLang/julia/issues/65945",
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Known open issue #65945; not in KenoAIStaging/julia.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-086",
+      "wave": 2,
+      "title": "Base.showerror(::IO, ::Printf.InvalidFormatStringError) crashes with StringIndexError on multi-byte UTF-8 invalid specifiers followed by text",
+      "component": "Stdlib.Printf",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "stdlib/Printf/src/Printf.jl:111"
+      ],
+      "mwe": "using Printf; try Printf.Format(\"%éa\") catch e; showerror(stdout, e) end # throws StringIndexError: invalid index [3]",
+      "suspected_root_cause": "`showerror` slices `err.format[err.end_color+1:end]` assuming single-byte format characters instead of using `nextind(err.format, err.end_color)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-087",
+      "wave": 2,
+      "title": "Tar.read_extended_metadata throws uncaught BoundsError on malformed PAX extended headers",
+      "component": "Stdlib.Tar",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public `Tar.list(IOBuffer(...))` with zero internal `Tar.*` calls.",
+      "locations": [
+        "stdlib/Tar-b10b88de8c6dedd373b30f191a0d25537a9666a5/src/extract.jl:577-596"
+      ],
+      "mwe": "using Tar; function tar_hdr(name, tf, sz); b = zeros(UInt8, 512); b[1:length(name)] .= codeunits(name); b[101:107] .= codeunits(\"0000644\"); b[109:115] .= codeunits(\"0000000\"); b[117:123] .= codeunits(\"0000000\"); b[125:135] .= codeunits(lpad(string(sz, base=8), 11, '0')); b[137:147] .= codeunits(\"00000000000\"); b[149:156] .= UInt8(' '); b[157] = UInt8(tf); b[258:265] .= codeunits(\"ustar\\000\"); b[149:154] .= codeunits(lpad(string(sum(Int, b), base=8), 6, '0')); b[155] = 0x00; b; end; pad512(s) = vcat(Vector{UInt8}(codeunits(s)), zeros(UInt8, mod(-ncodeunits(s), 512))); Tar.list(IOBuffer(vcat(tar_hdr(\"pax\", 'x', 5), pad512(\"12345\"), tar_hdr(\"f\", '0', 0), zeros(UInt8, 1024)))) # uncaught BoundsError(..., (6,)) instead of ErrorException (same for \"999 a=b\\n\" -> BoundsError(..., (999,)))",
+      "suspected_root_cause": "The space-scanning loop checks `while j <= size` before `data[j += 1]` (reading `data[size + 1]`), and `l = i + m` is never checked against `l <= size` before indexing `data[l]`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [
+          "https://github.com/JuliaIO/Tar.jl/issues/204"
+        ],
+        "notes": "Novel. Not specifically tracked in JuliaIO/Tar.jl or KenoAIStaging/julia.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-088",
+      "wave": 2,
+      "title": "SHA.shake128 / SHA.shake256 crash with StackOverflowError on large output lengths and omit GC.@preserve around pointer(M)",
+      "component": "Stdlib.SHA",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "stdlib/SHA-b1aa926a09b6ecfbf293ff243496d9614b1e2768/src/shake.jl:52-84",
+        "stdlib/SHA-b1aa926a09b6ecfbf293ff243496d9614b1e2768/src/shake.jl:95-111"
+      ],
+      "mwe": "using SHA; SHA.shake256(b\"abc\", UInt(20_000_000)) # StackOverflowError",
+      "suspected_root_cause": "`digest!(context, d, p)` squeezes each 136/168-byte block via non-tail recursion consuming `O(d / blocklen)` stack frames, and `shake128`/`shake256` pass `pointer(M)` without `GC.@preserve M`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaCrypto/SHA.jl or KenoAIStaging/julia.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-089",
+      "wave": 2,
+      "title": "TOML.parse widens valid Int64 integers (18-20 chars, including typemax/typemin(Int64)) to Int128, valid Int128 to BigInt, and leading-zero UInt64 hex to UInt128",
+      "component": "Stdlib.TOML",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "base/toml/parser.jl:1147-1161"
+      ],
+      "mwe": "using TOML; (typeof(TOML.parse(\"a = 9223372036854775807\")[\"a\"]), typeof(TOML.parse(\"a = [1, 9223372036854775807]\")[\"a\"]), typeof(TOML.parse(\"a = 0x00000000000000001\")[\"a\"])) # returns (Int128, Vector{Any}, UInt128) instead of (Int64, Vector{Int64}, UInt64)",
+      "suspected_root_cause": "`parse_integer` gates `tryparse(Int64, s)` on `length(s) <= 17` and `tryparse(Int128, s)` on `length(s) <= 33` (even though `Int64` spans up to 20 chars and `Int128` up to 40), and counts leading zeros in hex/oct/bin lengths.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-090",
+      "wave": 2,
+      "title": "Statistics.quantile throws InexactError instead of ArgumentError for p = NaN, and Statistics.cor(x, x) returns 1.0 for NaN or empty vectors",
+      "component": "Stdlib.Statistics",
+      "severity": "medium",
+      "category": "invariant_violation",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "stdlib/Statistics-59c5fece0f641364caf14f91e7d18afc3b33403d/src/Statistics.jl:763-768",
+        "stdlib/Statistics-59c5fece0f641364caf14f91e7d18afc3b33403d/src/Statistics.jl:1037"
+      ],
+      "mwe": "using Statistics; quantile([1.0, 2.0, 3.0], NaN) # InexactError instead of ArgumentError; x = [NaN, 1.0]; (cor(x, x), cor(x, copy(x))) # (1.0, NaN); e = Float64[]; cor(e, e) == 1.0 while cor(e, copy(e)) throws ArgumentError",
+      "suspected_root_cause": "`quantile!` calls `_quantilesort!` (`floor(Int, minp * lv)`) before validating `0 <= p <= 1`, and `cor(x, y)` short-circuits `if x === y; cor(x)` which returns `1.0` unconditionally without checking emptiness or `NaN`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [
+          "https://github.com/JuliaStats/Statistics.jl/issues/45",
+          "https://github.com/JuliaStats/Statistics.jl/issues/63",
+          "https://github.com/JuliaStats/Statistics.jl/issues/215"
+        ],
+        "notes": "Related to older general NaN/empty discussions (#45, #63, #215), specific aliasing discrepancy `cor(x, x) != cor(x, copy(x))` and `quantile(..., NaN)` `InexactError` are untracked.",
+        "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-091",
+      "wave": 2,
+      "title": "Random.randsubseq! crashes with InexactError on subnormal p when randexp(r) returns 0.0",
+      "component": "Stdlib.Random",
+      "severity": "low",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "100% public API reproducer.",
+      "locations": [
+        "stdlib/Random/src/misc.jl:127-134"
+      ],
+      "mwe": "using Random; struct ZeroRNG <: AbstractRNG end; Random.rand(::ZeroRNG, ::Random.SamplerType{UInt64}) = UInt64(0); Random.rng_native_52(::ZeroRNG) = UInt64; randsubseq(ZeroRNG(), [1, 2, 3], nextfloat(0.0)) # InexactError: Int64(NaN)",
+      "suspected_root_cause": "For positive subnormal `p`, `L = -1 / log1p(-p)` overflows to `Inf`; when `randexp(r) == 0.0`, `s = 0.0 * Inf === NaN`, bypassing `s >= n - i` and throwing in `ceil(Int, NaN)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr_url": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Novel. Not tracked in JuliaLang/julia or KenoAIStaging/julia (#66149).",
+        "last_checked": "2026-12-31"
+      }
+    }
+  ]
+}
