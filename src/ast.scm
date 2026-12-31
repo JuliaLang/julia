@@ -318,7 +318,7 @@
   (error (string #\" (deparse v) #\" " is not a valid function argument name")))
 
 (define (valid-name? s)
-  (not (memq s '(ccall cglobal))))
+  (not (eq? s 'cglobal)))
 
 (define (arg-name v)
   (cond ((and (symbol? v) (valid-name? v))

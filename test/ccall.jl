@@ -1758,48 +1758,35 @@ for i in 1:100
     @test_spill_n 10 int32args float32args
 end
 
-# issue #20835
-# JuliaLowering rejects this early
-@test_throws("local variable",
-             eval(:(f20835(x) = ccall(:fn, Cvoid, (Ptr{typeof(x)},), x))))
-@test_throws("local variable",
-             eval(:(f20835(x) = ccall(:fn, Something_not_defined_20835, (Ptr{typeof(x)},), x))))
-@test !isdefined(@__MODULE__, :f20835)
+# issue #20835, #21104: the types of a `ccall` are ordinary values
+f20835(x) = ccall(:jl_value_ptr, Ptr{Cvoid}, (Ref{typeof(x)},), x)
+@test f20835(1) isa Ptr{Cvoid}
+@test_throws UndefVarError ccall(:fn, Something_not_defined_20835, ())
 
-@test_throws(ErrorException("ccall method definition: argument 1 type doesn't correspond to a C type"),
-             @eval f21104(::Type{T}) where {T} = ccall(:fn, Cvoid, (Some{T},), Some(0)))
-@test_throws(ErrorException("ccall method definition: return type doesn't correspond to a C type"),
-             @eval f21104(::Type{T}) where {T} = ccall(:fn, Some{T}, ()))
-@test isempty(methods(f21104))
-@test_throws(ErrorException("ccall method definition: argument 1 type doesn't correspond to a C type"),
-             @eval if false; ccall(:fn, Cvoid, (Some.body,), Some(0)); end)
-@test_throws(ErrorException("ccall method definition: return type doesn't correspond to a C type"),
-             @eval if false; ccall(:fn, Some.body, ()); end)
-@test_throws(ErrorException("ccall method definition: return type doesn't correspond to a C type"),
-             @eval if false; ccall(:fn, Tuple, ()); end)
-## TODO: lowering is broken on this (throws "syntax: ssavalue with no def")
-#@test_throws(ErrorException("ccall method definition: return type doesn't correspond to a C type"),
-#             @eval if false; ccall(:fn, Tuple{Val{T}} where T, ()); end)
-@test_throws(ErrorException("ccall method definition: return type doesn't correspond to a C type"),
-             @eval if false; ccall(:fn, Tuple{Val}, ()); end)
-@test_throws(TypeError, @eval if false; ccall(:fn, Some.var, ()); end)
-@test_throws(TypeError, @eval if false; ccall(:fn, Cvoid, (Some.var,), Some(0)); end)
-@test_throws(ErrorException("ccall method definition: Vararg not allowed for argument list"),
-             @eval ccall(:fn, Int, (Vararg{Int},), 1))
-@test_throws(ErrorException("ccall method definition: argument 1 type doesn't correspond to a C type"),
-             @eval ccall(:fn, Int, (Integer,), 1))
-@test_throws(ErrorException("ccall method definition: argument 1 type doesn't correspond to a C type"),
-             @eval ccall(:fn, Int, (Ptr,), C_NULL))
-@test_throws(ErrorException("ccall method definition: return type doesn't correspond to a C type"),
-             @eval ccall(:fn, Integer, (Integer,), 1))
-@test_throws(ErrorException("ccall method definition: return type doesn't correspond to a C type"),
-             @eval ccall(:fn, Ptr, ()))
+f21104(::Type{T}) where {T} = ccall(:fn, Cvoid, (Some{T},), Some(0))
+g21104(::Type{T}) where {T} = ccall(:fn, Some{T}, ())
+let bad_return = ErrorException("ccall method definition: return type doesn't correspond to a C type"),
+    bad_arg = ErrorException("ccall method definition: argument 1 type doesn't correspond to a C type")
+    @test_throws ErrorException f21104(Any)
+    @test_throws ErrorException g21104(Any)
+    @test_throws "argument 1 type doesn't correspond to a C type" ccall(:fn, Cvoid, (Some.body,), Some(0))
+    @test_throws "return type doesn't correspond to a C type" ccall(:fn, Some.body, ())
+    @test_throws bad_return ccall(:fn, Tuple, ())
+    @test_throws bad_return ccall(:fn, Tuple{Val{T}} where T, ())
+    @test_throws bad_return ccall(:fn, Tuple{Val}, ())
+    @test_throws bad_arg ccall(:fn, Int, (Integer,), 1)
+    @test_throws bad_arg ccall(:fn, Int, (Ptr,), C_NULL)
+    @test_throws bad_return ccall(:fn, Integer, (Integer,), 1)
+    @test_throws bad_return ccall(:fn, Ptr, ())
+end
+@test_throws TypeError ccall(:fn, Some.var, ())
+@test_throws TypeError ccall(:fn, Cvoid, (Some.var,), Some(0))
 # This is hard to test: @test_throws(ErrorException("ccall argument 1 type doesn't correspond to a C type"),
 #                                    @eval ccall(:fn, Int, (Union{},), 1))
 @test_throws(ErrorException("ccall argument 1 type doesn't correspond to a C type"),
-             @eval ccall(:fn, Int, (Nothing,), nothing))
+             @eval ccall(C_NULL, Int, (Nothing,), nothing))
 @test_throws(ErrorException("ccall return type struct fields cannot contain a reference"),
-             @eval ccall(:fn, typeof(Ref("")), ()))
+             @eval ccall(C_NULL, typeof(Ref("")), ()))
 
 fn45187() = nothing
 
@@ -1814,29 +1801,85 @@ let err = ErrorException("error statically evaluating llvm IR argument")
     @test_throws err cglobal_bottom_ir("ret ptr null")
 end
 
-# test for malformed syntax errors
-lowers_to_error(lwr, msg) = Meta.isexpr(lwr, :error)
-@test lowers_to_error(Meta.lower(@__MODULE__, :(ccall(:fn, A, (), x))), "more arguments than types for ccall")
-@test lowers_to_error(Meta.lower(@__MODULE__, :(ccall(:fn, A, (B,), x, y))), "more arguments than types for ccall")
-@test lowers_to_error(Meta.lower(@__MODULE__, :(ccall(:fn, A, (B,), x, y, z))), "more arguments than types for ccall")
-@test lowers_to_error(Meta.lower(@__MODULE__, :(ccall(:fn, A, (B,), x, y))), "more arguments than types for ccall")
-@test lowers_to_error(Meta.lower(@__MODULE__, :(ccall(:fn, A, (B,), x, y, z))), "more arguments than types for ccall")
-@test lowers_to_error(Meta.lower(@__MODULE__, :(ccall(:fn, A, (B, C), x, y, z))), "more arguments than types for ccall")
-@test lowers_to_error(Meta.lower(@__MODULE__, :(ccall(:fn, A, (B,),))), "more types than arguments for ccall")
-@test lowers_to_error(Meta.lower(@__MODULE__, :(ccall(:fn, A, (B, C), ))), "more types than arguments for ccall")
-@test lowers_to_error(Meta.lower(@__MODULE__, :(ccall(:fn, A, (B..., C...), ))), "more types than arguments for ccall")
-@test lowers_to_error(Meta.lower(@__MODULE__, :(ccall(:fn, A, (B...,), x))), "C ABI prohibits vararg without one required argument")
-@test lowers_to_error(Meta.lower(@__MODULE__, :(ccall(:fn, A, (A, B..., C...), a, x))), "only the trailing ccall argument type should have \"...\"")
-@test lowers_to_error(Meta.lower(@__MODULE__, :(ccall(:fn, A, (A, B..., C...), a, x, y, z))), "only the trailing ccall argument type should have \"...\"")
-@test lowers_to_error(Meta.lower(@__MODULE__, :(ccall(:fn, A, (B, C...), ))), "more types than arguments for ccall")
+# test for malformed signatures
+@testset "ccall signature errors" begin
+    # the same errors with and without inference of the signature
+    call(args...) = Base.invokelatest(ccall, args...)
+    for f in (ccall, call)
+        @test_throws "more arguments than types for ccall" f(:fn, Cint, (), 1)
+        @test_throws "more arguments than types for ccall" f(:fn, Cint, (Cint, Cint), 1, 2, 3)
+        @test_throws "more types than arguments for ccall" f(:fn, Cint, (Cint,))
+        @test_throws "more types than arguments for ccall" f(:fn, Cint, (Cint, Cint...))
+        @test_throws "C ABI prohibits vararg without one required argument" f(:fn, Cint, (Cint...,), 1)
+        @test_throws "Vararg not allowed for argument list" f(:fn, Cint, (Cint, Cint..., Cint...), 1, 2)
+        @test_throws "ccall argument types must be a tuple; try `(T,)`" f(:fn, Cint, Cint, 1)
+        @test_throws "check if you specified a correct return type" f(:fn, (Cint,), 1)
+        @test_throws "invalid calling convention" f(:fn, :notaconvention, Cint, ())
+        @test_throws "function name cannot be empty tuple" f((), Cint, ())
+        @test_throws "function name tuple can have at most 2 elements" f((:a, :b, :c), Cint, ())
+        @test_throws TypeError f((1 + 2,), Cint, ())
+        @test_throws TypeError f((:a, 1 + 2), Cint, ())
+        @test_throws MethodError f(:fn, Cint)
+    end
+end
 
-# test for ccall first argument tuple validation errors
-@test_throws "ccall function name cannot be empty tuple" eval(:(f() = ccall((), A, (), )))
-@test_throws "ccall function name tuple can have at most 2 elements" eval(:(f() = ccall((:a, :b, :c), A, (), )))
-@test_throws "ccall function name tuple can have at most 2 elements" eval(:(f() = ccall((:a, :b, :c, :d), A, (), )))
-@test_throws TypeError eval(:(f() = ccall((1 + 2,), A, (), )))
-@test_throws TypeError eval(:(f() = ccall((:a, 1 + 2), A, (), )))
-@test_throws TypeError eval(:(ccall_lazy_lib_name(x) = ccall((:testUcharX, compute_lib_name()), Int32, (UInt8,), x % UInt8)))
+const lazy_libccalltest = Libdl.LazyLibrary(libccalltest)
+# each type of an `@ccall` is evaluated once per call, before the arguments
+module CCallTypes
+    const log = []
+    logged(x, y=x) = (push!(log, x); y)
+    call() = @ccall abs(logged(:arg, 1)::logged(:type, Cint))::Cint
+end
+@testset "@ccall argument types" begin
+    empty!(CCallTypes.log) # the signature is evaluated at definition
+    @test CCallTypes.call() == 1
+    @test CCallTypes.log == [:type, :arg]
+    @test @eval(module OtherAny; const Any = Cint; call(x) = @ccall abs(x::Any)::Cint; end).call(-3.0) === Cint(3)
+end
+
+# lowering needs `ccall`, so generating one must not need lowering
+@testset "ccall without compiled code" begin
+    script = "Base.drop_all_caches(); f(s) = ccall(:strlen, Csize_t, (Cstring,), s); print(f(\"abc\"))"
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $script`) == "3"
+end
+
+@testset "ccall is a function" begin
+    @test ccall === Core.ccall
+    # every part of the call may be a runtime value
+    dynamic(target, rt, at, args...) = ccall(target, rt, at, args...)
+    @test Base.invokelatest(dynamic, (:ctest, libccalltest), Complex{Int}, (Complex{Int},), 10 + 20im) === 11 + 18im
+    @test Base.invokelatest(dynamic, "strlen", Csize_t, (Cstring,), "abc") === Csize_t(3)
+    for (T, x) in Any[(Cint, 1), (Int64, 2), (Float64, 3.0)]
+        @test ccall(:jl_value_ptr, Ptr{Cvoid}, (Ref{T},), Ref{T}(x)) isa Ptr{Cvoid}
+    end
+    local_name(name) = ccall((name, libccalltest), Complex{Int}, (Complex{Int},), 10 + 20im)
+    @test local_name(:ctest) === 11 + 18im
+    @test_throws ErrorException local_name(:not_a_symbol_of_libccalltest)
+    @test ccall(:strlen, :cdecl, Csize_t, (Cstring,), "abcd") === Csize_t(4)
+    splatted(args...) = ccall(:strlen, Csize_t, (Cstring,), args...)
+    @test splatted("abcde") === Csize_t(5)
+    @test_throws ArgumentError Base.invokelatest(dynamic, :strlen, Csize_t, (Cstring,), "a\0b")
+
+    # a call with a constant signature has no dynamic call left
+    static_strlen(s) = ccall(:strlen, Csize_t, (Cstring,), s)
+    code, rt = only(code_typed(static_strlen, (String,)))
+    @test rt === Csize_t
+    @test any(x -> Meta.isexpr(x, :foreigncall), code.code)
+    @test !any(x -> Meta.isexpr(x, :call) && x.args[1] == GlobalRef(Core, :ccall), code.code)
+    # the type of the result is known if only the name is found at runtime
+    code, rt = only(code_typed(local_name, (Symbol,)))
+    @test rt === Complex{Int}
+    # a variadic call
+    variadic_static(s, i) = ccall(:snprintf, Cint, (Ptr{UInt8}, Csize_t, Cstring, Cint...), C_NULL, 0, s, i)
+    code, rt = only(code_typed(variadic_static, (String, Cint)))
+    @test count(x -> Meta.isexpr(x, :foreigncall) && x.args[4] == 3, code.code) == 1
+    @test variadic_static("%d", Cint(123)) === Cint(3)
+    # a library that is an object, whose symbol is only looked up once
+    lazy_library() = ccall((:ctest, lazy_libccalltest), Complex{Int}, (Complex{Int},), 10 + 20im)
+    code, _ = only(code_typed(lazy_library, ()))
+    @test any(x -> Meta.isexpr(x, :foreignglobal) && Meta.isexpr(x.args[1], :tuple), code.code)
+    @test lazy_library() === 11 + 18im
+end
 
 # cfunction on non-function singleton
 struct CallableSingleton
@@ -2071,19 +2114,6 @@ let
     @test all(==(0xab), C)
 end
 
-
-# each type of an `@ccall` is evaluated once per call, before the arguments
-module CCallTypes
-    const log = []
-    logged(x, y=x) = (push!(log, x); y)
-    call() = @ccall abs(logged(:arg, 1)::logged(:type, Cint))::Cint
-end
-@testset "@ccall argument types" begin
-    empty!(CCallTypes.log) # the signature is evaluated at definition
-    @test CCallTypes.call() == 1
-    @test CCallTypes.log == [:type, :arg]
-    @test @eval(module OtherAny; const Any = Cint; call(x) = @ccall abs(x::Any)::Cint; end).call(-3.0) === Cint(3)
-end
 
 # @ccall macro
 using Base: ccall_macro_parse, ccall_macro_lower
@@ -2370,14 +2400,14 @@ function foreign_metadata(code)
 end
 foreign_ids(code) = [(meta[1], meta[2]) for meta in foreign_metadata(code)]
 typed_foreign_ids(@nospecialize(f), @nospecialize(types)) = foreign_ids(only(code_typed(f, types))[1].code)
-@inline two_foreign_calls() = (ccall(:jl_object_id, UInt, (Any,), 1), cglobal((:global_var, libccalltest)))
+@inline two_foreign_calls() = (@ccall(jl_object_id(1::Any)::UInt), cglobal((:global_var, libccalltest)))
 calls_two_foreign_calls() = two_foreign_calls()
-spec_foreign_call(x) = ccall(:jl_object_id, UInt, (Any,), x)
-pointer_foreign_calls(p) = (ccall(p, Cvoid, ()), cglobal(p))
-@generated generated_foreign_call(x) = :(ccall(:jl_object_id, UInt, (Any,), x))
+spec_foreign_call(x) = @ccall jl_object_id(x::Any)::UInt
+pointer_foreign_calls(p) = (@ccall($p()::Cvoid), cglobal(p))
+@generated generated_foreign_call(x) = :(@ccall jl_object_id(x::Any)::UInt)
 llvm_foreign_call(x) = ccall("llvm.sqrt.f64", llvmcall, Float64, (Float64,), x)
 for T in (Int8, Int16) # both methods are defined from the same lowered `CodeInfo`
-    global loop_foreign_calls(::T) = (ccall(:jl_object_id, UInt, (Any,), 1), cglobal(:jl_n_threads))
+    global loop_foreign_calls(::T) = (@ccall(jl_object_id(1::Any)::UInt), cglobal(:jl_n_threads))
 end
 @testset "foreign call IDs" begin
     m = only(methods(two_foreign_calls))
@@ -2391,8 +2421,12 @@ end
     ((owner, k),) = foreign_ids(only(code_lowered(generated_foreign_call, (Int,))).code)
     @test owner isa Core.MethodInstance && owner.def === only(methods(generated_foreign_call))
     @test k == 1
-    @test only(foreign_metadata(only(code_lowered(llvm_foreign_call)).code))[3] === :llvmcall
+    @test only(foreign_metadata(only(code_typed(llvm_foreign_call, (Float64,)))[1].code))[3] === :llvmcall
     @test llvm_foreign_call(4.0) === 2.0
+    # calls of the `ccall` function with the same name and signature share an ID
+    ids = typed_foreign_ids(x -> ccall(:jl_object_id, UInt, (Any,), x), (Int,))
+    @test only(ids)[1] isa Core.MethodInstance
+    @test typed_foreign_ids(x -> [ccall(:jl_object_id, UInt, (Any,), x)], (Int,)) ⊇ ids
     @test all(m -> foreign_ids(Base.uncompressed_ir(m).code) == [(m, 1), (m, 2)], methods(loop_foreign_calls))
 end
 
@@ -2505,7 +2539,7 @@ function gc_safe_ccall()
 end
 
 let llvm = sprint(code_llvm, gc_safe_ccall, ())
-    cc = only(foreign_metadata(only(code_lowered(gc_safe_ccall)).code))[3]
+    cc = only(foreign_metadata(only(code_typed(gc_safe_ccall, ()))[1].code))[3]
     @test cc isa Tuple{Symbol, UInt16, Bool} && cc[3]
     # check that the call works
     @test gc_safe_ccall() isa UInt64

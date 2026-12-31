@@ -180,9 +180,10 @@ end
 @test vst1_ok(:(Mod._ = 1))
 
 @test !vst1_ok(:(local cglobal::Int))
-@test !vst1_ok(:(let ccall; end))
-@test !vst1_ok(:(let ccall::Int; end))
-@test !vst1_ok(:(try; catch ccall; end))
+@test !vst1_ok(:(let cglobal; end))
+@test !vst1_ok(:(let cglobal::Int; end))
+@test !vst1_ok(:(try; catch cglobal; end))
+@test vst1_ok(:(let ccall; end))
 
 @test !vst1_ok(Expr(:const, Expr(:global, :x)))
 

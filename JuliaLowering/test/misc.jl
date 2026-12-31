@@ -573,32 +573,37 @@ end
     machinery to reject everything it can't handle.
     """
 
-    # A same-frame local (declared in the method that runs the ccall) is a slot.
-    @test_throws LoweringError cc("""
+    # The arguments of `ccall` are ordinary expressions, so any local is allowed
+    @test cc("""
         function g()
             local rt = Csize_t
             ccall(:strlen, rt, (Cstring,), "asdfg")
         end
-        g()""")
-    # A genuine (local-name / escaping) closure captures the type as a *field*.
-    @test_throws ErrorException cc("""
-        let t = Csize_t
-            g() = ccall(:strlen, t, (Cstring,), "asdfg")
-            g()
-        end""")
-    @test_throws ErrorException cc("""
-        let a = Cstring
-            g(s) = ccall(:strlen, Csize_t, (a,), s)
+        g()""") == 5
+    @test cc("""
+        let t = Csize_t, a = Cstring
+            g(s) = ccall(:strlen, t, (a,), s)
             g("asdfg")
-        end""")
-    # A *reassigned* (boxed) top-level local can't be baked in as a constant.
-    @test_throws LoweringError cc("""
+        end""") == 5
+    @test cc("""
         begin
             local t = Csize_t
             t = Csize_t
             g() = ccall(:strlen, t, (Cstring,), "asdfg")
             g()
-        end""")
+        end""") == 5
+    @test cc("""
+        function g()
+            local lib = "libccalltest"
+            ccall((:ctest, lib), Complex{Int}, (Complex{Int},), 10+20im)
+        end
+        g()""") == 11 + 18im
+    @test cc("""
+        begin
+            local nm = :strlen
+            g() = ccall(nm, Csize_t, (Cstring,), "asdfg")
+            g()
+        end""") == 5
     # cfunction rejects the same shapes.
     @test_throws LoweringError cc("""
         function g()
@@ -613,45 +618,6 @@ end
             g() = @cfunction(fcb, RT, (Int,))
             g()
         end""")
-    # ...and so does the library position.
-    @test_throws LoweringError cc("""
-        function g()
-            local lib = "libccalltest"
-            ccall((:ctest, lib), Complex{Int}, (Complex{Int},), 10+20im)
-        end
-        g()""")
-    @test_throws TypeError cc("""
-        let lib = "libccalltest"
-            g() = ccall((:ctest, lib), Complex{Int}, (Complex{Int},), 10+20im)
-            g()
-        end""")
-
-    # A top-level ccall (no enclosing method) referencing a same-frame local: the
-    # static_eval can't be evaluated with no locals available.
-    @test_throws LoweringError cc("""
-        let rt = Csize_t
-            ccall(:strlen, rt, (Cstring,), "asdfg")
-        end""")
-    # The function *name* must be a literal symbol/string; a local holding a
-    # Symbol is only rejected later, at codegen.
-    @test_throws TypeError cc("""
-        function g()
-            local nm = :strlen
-            ccall(nm, Csize_t, (Cstring,), "asdfg")
-        end
-        g()""")
-    # A top-level local *library* likewise slips past lowering and fails later.
-    @test_throws LoweringError cc("""
-        let lib = "libccalltest"
-            ccall((:ctest, lib), Complex{Int}, (Complex{Int},), 10+20im)
-        end""")
-
-    @test_throws TypeError cc("""
-    begin
-        local nm = :strlen
-        g() = ccall(nm, Csize_t, (Cstring,), "asdfg")
-        g()
-    end""")
 end
 
 @testset "CodeInfo: has_image_globalref" begin

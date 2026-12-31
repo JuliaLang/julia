@@ -1786,161 +1786,12 @@ function expand_kw_call(ctx, st)
     ]
 end
 
-# Special rule: Any becomes core.Any regardless of the module
-# scope, and don't need GC roots.
-function expand_ccall_argtype(ctx, ex)
-    if is_same_identifier_like(ex, "Any")
-        @ast ctx ex "Any"::core
-    else
-        expand_forms_2(ctx, ex)
-    end
-end
-
-# Expand the (sym, lib) argument to ccall / cglobal
+# Expand the (sym, lib) argument to foreigncall / cglobal
 function expand_csymbol(ctx, ex)
     @stm ex begin
         [:static_eval _] -> ex # already done
         _ -> expand_forms_2(ctx, ex)
     end
-end
-
-function expand_ccall(ctx, ex)
-    @jl_assert head(ex) == :call ex
-    if numchildren(ex) < 4
-        throw(LoweringError(ex, "too few arguments to ccall"))
-    end
-    cfunc_name = ex[2]
-    # Detect calling convention if present.
-    known_conventions = ("cdecl", "stdcall", "fastcall", "thiscall", "llvmcall")
-    cconv = if head(ex[3]) === :cconv
-        ex[3]
-    elseif any(is_same_identifier_like(ex[3], id) for id in known_conventions)
-        ex[3]
-    else
-        nothing
-    end
-
-    if isnothing(cconv)
-        rt_idx = 3
-    else
-        rt_idx = 4
-        if numchildren(ex) < 5
-            throw(LoweringError(ex, "too few arguments to ccall with calling convention specified"))
-        end
-    end
-    return_type = ex[rt_idx]
-    arg_type_tuple = ex[rt_idx+1]
-    args = ex[rt_idx+2:end]
-    if head(arg_type_tuple) != :tuple
-        msg = "ccall argument types must be a tuple; try `(T,)`"
-        if head(return_type) == :tuple
-            throw(LoweringError(return_type, msg*" and check if you specified a correct return type"))
-        else
-            throw(LoweringError(arg_type_tuple, msg))
-        end
-    end
-    arg_types = children(arg_type_tuple)
-    vararg_type = nothing
-    if length(arg_types) >= 1
-        va = arg_types[end]
-        if head(va) == :...
-            @jl_assert numchildren(va) == 1 va
-            # Ok: vararg function
-            vararg_type = expand_ccall_argtype(ctx, va[1])
-            arg_types = arg_types[1:end-1]
-            if length(arg_types) === 0
-                throw(LoweringError(va, "C ABI prohibits vararg without one required argument"))
-            end
-        end
-    end
-    # todo: use multi-range errors here
-    if length(args) < length(arg_types)
-        throw(LoweringError(ex, "too few arguments in ccall compared to argument types"))
-    elseif length(args) > length(arg_types) && isnothing(vararg_type)
-        throw(LoweringError(ex, "more arguments than types in ccall"))
-    end
-    sctx = with_stmts(ctx)
-    expanded_types = SyntaxList()
-    for argt in arg_types
-        if head(argt) == :...
-            throw(LoweringError(argt, "only the trailing ccall argument type should have `...`"))
-        end
-        push!(expanded_types, expand_ccall_argtype(ctx, argt))
-    end
-    for _ in length(arg_types)+1:length(args)
-        push!(expanded_types, vararg_type)
-    end
-
-    # An improvement might be wrap the use of types in cconvert in a special
-    # :global_scope expression which modifies the scope resolution. This
-    # would at least make the rules self consistent if not pretty.
-    #
-    # One small improvement we make here is to emit temporaries for all the
-    # types used during expansion so at least we don't have their side effects
-    # more than once.
-    types_for_conv = SyntaxList()
-    for argt in expanded_types
-        push!(types_for_conv, emit_assign_tmp(sctx, argt))
-    end
-    gc_roots = SyntaxList()
-    unsafe_args  = SyntaxList()
-    for (i,arg) in enumerate(args)
-        if i > length(expanded_types)
-            raw_argt = expanded_types[end]
-            push!(expanded_types, raw_argt)
-            argt = types_for_conv[end]
-        else
-            raw_argt = expanded_types[i]
-            argt = types_for_conv[i]
-        end
-        exarg = expand_forms_2(ctx, arg)
-        if is_core_Any(raw_argt)
-            push!(unsafe_args, exarg)
-        else
-            cconverted_arg = emit_assign_tmp(sctx,
-                @ast ctx argt [:call
-                    "cconvert"::top
-                    argt
-                    exarg
-                ]
-            )
-            push!(gc_roots, cconverted_arg)
-            push!(unsafe_args,
-                @ast ctx argt [:call
-                    "unsafe_convert"::top
-                    argt
-                    cconverted_arg
-                ]
-            )
-        end
-    end
-    @ast ctx ex [:block
-        sctx.stmts...
-        [:foreigncall
-            expand_csymbol(ctx, cfunc_name)
-            [:static_eval(;meta=name_hint("ccall return type"))
-                expand_forms_2(ctx, return_type)
-            ]
-            [:static_eval(;meta=name_hint("ccall argument type"))
-                [:call
-                    "svec"::core
-                    expanded_types...
-                ]
-            ]
-            (cconv !== nothing && head(cconv) === :cconv ? cconv[2].value :
-                isnothing(vararg_type) ? 0 :
-                length(arg_types))::value
-            if isnothing(cconv)
-                "ccall"::symbol
-            elseif head(cconv) === :cconv
-                @ast ctx cconv [:inert cconv[1]]
-            else
-                cconv=>:symbol
-            end
-            unsafe_args...
-            gc_roots... # GC roots
-        ]
-    ]
 end
 
 function expand_cglobal(ctx, ex)
@@ -2001,9 +1852,7 @@ end
 
 function expand_call(ctx, ex)
     farg = ex[1]
-    if head(farg) === :identifier && syntax_name(farg) === "ccall"
-        return expand_ccall(ctx, ex)
-    elseif head(farg) === :identifier && syntax_name(farg) === "cglobal"
+    if head(farg) === :identifier && syntax_name(farg) === "cglobal"
         return expand_cglobal(ctx, ex)
     end
     args = copy(ex[2:end])
@@ -4544,6 +4393,9 @@ function expand_forms_2(ctx::DesugaringContext, ex::SyntaxTree, docs=nothing)
         ex
     elseif k == :foreignglobal
         @ast ctx ex [:foreignglobal expand_csymbol(ctx, ex[1]) children(ex)[2:end]...]
+    elseif k == :cconv
+        # the calling convention `((convention, effects, gc_safe), nreq)` of an `@ccall`
+        @ast ctx ex [:call "tuple"::core [:inert ex[1]] ex[2]]
     elseif k == :foreigncall
         # Assume user macros may produce this, but static_eval means desugaring
         # has already occurred.

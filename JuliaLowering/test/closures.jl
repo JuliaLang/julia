@@ -1285,13 +1285,15 @@ f_sp_in_sig_in_lam_in_optarg(1.)(2)
     end
     f_capt_sp_in_ccall_argtype([1, 2])
     """) == true
-    @test_throws LoweringError JuliaLowering.include_string(test_mod, """
+    # and so may any other captured local, as `ccall` is an ordinary function
+    @test JuliaLowering.include_string(test_mod, """
     function f_local_in_ccall_in_closure(v)
         T = typeof(v)
         g = () -> ccall(:memset, Ptr{T}, (Ptr{Cvoid}, Cint, Csize_t), v, 0, 0)
         g()
     end
-    """)
+    f_local_in_ccall_in_closure([1, 2]) isa Ptr{Vector{Int}}
+    """) == true
 end
 
 # Global methods are not lifted out of control flow.  Local methods also aren't,

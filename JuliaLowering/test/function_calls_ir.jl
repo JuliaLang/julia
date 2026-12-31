@@ -364,175 +364,74 @@ x --> y
 # basic ccall
 ccall(:strlen, Csize_t, (Cstring,), "asdfg")
 #---------------------
-1   TestMod.Cstring
-2   (call top.cconvert %₁ "asdfg")
-3   (call top.unsafe_convert %₁ %₂)
-4   (foreigncall :strlen (static_eval TestMod.Csize_t) (static_eval (call core.svec TestMod.Cstring)) 0 :ccall %₃ %₂)
-5   (return %₄)
+1   TestMod.ccall
+2   TestMod.Csize_t
+3   TestMod.Cstring
+4   (call core.tuple %₃)
+5   (call %₁ :strlen %₂ %₄ "asdfg")
+6   (return %₅)
 
 ########################################
 # ccall with library name as a global var
 ccall((:strlen, libc), Csize_t, (Cstring,), "asdfg")
 #---------------------
-1   TestMod.Cstring
-2   (call top.cconvert %₁ "asdfg")
-3   (call top.unsafe_convert %₁ %₂)
-4   (foreigncall (foreignsymbol (tuple (inert strlen) TestMod.libc)) (static_eval TestMod.Csize_t) (static_eval (call core.svec TestMod.Cstring)) 0 :ccall %₃ %₂)
-5   (return %₄)
+1   TestMod.ccall
+2   TestMod.libc
+3   (call core.tuple :strlen %₂)
+4   TestMod.Csize_t
+5   TestMod.Cstring
+6   (call core.tuple %₅)
+7   (call %₁ %₃ %₄ %₆ "asdfg")
+8   (return %₇)
 
 ########################################
 # ccall with a calling convention
 ccall(:foo, stdcall, Csize_t, ())
 #---------------------
-1   (foreigncall :foo (static_eval TestMod.Csize_t) (static_eval (call core.svec)) 0 :stdcall)
-2   (return %₁)
+1   TestMod.ccall
+2   TestMod.stdcall
+3   TestMod.Csize_t
+4   (call core.tuple)
+5   (call %₁ :foo %₂ %₃ %₄)
+6   (return %₅)
 
 ########################################
-# ccall with Any args become core.Any and don't need conversion or GC roots
+# ccall with Any args
 ccall(:foo, stdcall, Csize_t, (Any,), x)
 #---------------------
-1   core.Any
-2   TestMod.x
-3   (foreigncall :foo (static_eval TestMod.Csize_t) (static_eval (call core.svec core.Any)) 0 :stdcall %₂)
-4   (return %₃)
+1   TestMod.ccall
+2   TestMod.stdcall
+3   TestMod.Csize_t
+4   TestMod.Any
+5   (call core.tuple %₄)
+6   TestMod.x
+7   (call %₁ :foo %₂ %₃ %₅ %₆)
+8   (return %₇)
 
 ########################################
-# ccall with variable as function name (must eval to a pointer)
+# ccall with variable as function name
 ccall(ptr, Csize_t, (Cstring,), "asdfg")
 #---------------------
-1   TestMod.Cstring
-2   (call top.cconvert %₁ "asdfg")
-3   TestMod.ptr
-4   (call top.unsafe_convert %₁ %₂)
-5   (foreigncall %₃ (static_eval TestMod.Csize_t) (static_eval (call core.svec TestMod.Cstring)) 0 :ccall %₄ %₂)
-6   (return %₅)
+1   TestMod.ccall
+2   TestMod.ptr
+3   TestMod.Csize_t
+4   TestMod.Cstring
+5   (call core.tuple %₄)
+6   (call %₁ %₂ %₃ %₅ "asdfg")
+7   (return %₆)
 
 ########################################
 # ccall with varargs
 ccall(:printf, Cint, (Cstring, Cstring...), "%s = %s\n", "2 + 2", "5")
 #---------------------
-1   TestMod.Cstring
-2   TestMod.Cstring
+1   TestMod.ccall
+2   TestMod.Cint
 3   TestMod.Cstring
-4   (call top.cconvert %₁ "%s = %s\n")
-5   (call top.cconvert %₂ "2 + 2")
-6   (call top.cconvert %₃ "5")
-7   (call top.unsafe_convert %₁ %₄)
-8   (call top.unsafe_convert %₂ %₅)
-9   (call top.unsafe_convert %₃ %₆)
-10  (foreigncall :printf (static_eval TestMod.Cint) (static_eval (call core.svec TestMod.Cstring TestMod.Cstring TestMod.Cstring)) 1 :ccall %₇ %₈ %₉ %₄ %₅ %₆)
-11  (return %₁₀)
-
-########################################
-# Error: ccall with too few arguments
-ccall(:foo, Csize_t)
-#---------------------
-syntax: too few arguments to ccall
-@ :1
-ccall(:foo, Csize_t)
-└──────────────────┘
-
-########################################
-# Error: ccall with calling conv and too few arguments
-ccall(:foo, thiscall, Csize_t)
-#---------------------
-syntax: too few arguments to ccall with calling convention specified
-@ :1
-ccall(:foo, thiscall, Csize_t)
-└────────────────────────────┘
-
-########################################
-# Error: ccall without tuple for argument types
-ccall(:foo, Csize_t, Cstring)
-#---------------------
-syntax: ccall argument types must be a tuple; try `(T,)`
-@ :1
-ccall(:foo, Csize_t, Cstring)
-#                    └─────┘
-
-########################################
-# Error: ccall without tuple for argument types
-ccall(:foo, (Csize_t,), "arg")
-#---------------------
-syntax: ccall argument types must be a tuple; try `(T,)` and check if you specified a correct return type
-@ :1
-ccall(:foo, (Csize_t,), "arg")
-#           └────────┘
-
-########################################
-# Error: ccall with library name which is a local variable
-let libc = "libc"
-    ccall((:strlen, libc), Csize_t, (Cstring,), "asdfg")
-end
-#---------------------
-syntax: function name and library expression cannot reference local variable
-@ :2
-let libc = "libc"
-    ccall((:strlen, libc), Csize_t, (Cstring,), "asdfg")
-#                   └──┘
-end
-
-########################################
-# Error: ccall with return type which is a local variable
-let Csize_t = 1
-    ccall(:strlen, Csize_t, (Cstring,), "asdfg")
-end
-#---------------------
-syntax: ccall return type cannot reference local variable
-@ :2
-let Csize_t = 1
-    ccall(:strlen, Csize_t, (Cstring,), "asdfg")
-#                  └─────┘
-end
-
-########################################
-# Error: ccall with argument type which is a local variable
-let Cstring = 1
-    ccall(:strlen, Csize_t, (Cstring,), "asdfg")
-end
-#---------------------
-syntax: ccall argument type cannot reference local variable
-@ :2
-let Cstring = 1
-    ccall(:strlen, Csize_t, (Cstring,), "asdfg")
-#                            └─────┘
-end
-
-########################################
-# Error: ccall with too few arguments
-ccall(:strlen, Csize_t, (Cstring,))
-#---------------------
-syntax: too few arguments in ccall compared to argument types
-@ :1
-ccall(:strlen, Csize_t, (Cstring,))
-└─────────────────────────────────┘
-
-########################################
-# Error: ccall with too many arguments
-ccall(:strlen, Csize_t, (Cstring,), "asdfg", "blah")
-#---------------------
-syntax: more arguments than types in ccall
-@ :1
-ccall(:strlen, Csize_t, (Cstring,), "asdfg", "blah")
-└──────────────────────────────────────────────────┘
-
-########################################
-# Error: ccall varargs with too few args
-ccall(:foo, Csize_t, (Cstring...,), "asdfg")
-#---------------------
-syntax: C ABI prohibits vararg without one required argument
-@ :1
-ccall(:foo, Csize_t, (Cstring...,), "asdfg")
-#                     └────────┘
-
-########################################
-# Error: ccall with multiple varargs
-ccall(:foo, Csize_t, (Cstring..., Cstring...), "asdfg", "blah")
-#---------------------
-syntax: only the trailing ccall argument type should have `...`
-@ :1
-ccall(:foo, Csize_t, (Cstring..., Cstring...), "asdfg", "blah")
-#                     └────────┘
+4   (call core.tuple %₃)
+5   TestMod.Cstring
+6   (call core._apply_iterate top.iterate core.tuple %₄ %₅)
+7   (call %₁ :printf %₂ %₆ "%s = %s\n" "2 + 2" "5")
+8   (return %₇)
 
 ########################################
 # cglobal special support for (sym, lib) tuple
@@ -575,57 +474,6 @@ syntax: invalid syntax in left-hand side of assignment
 @ :1
 cglobal = 10
 └─────┘
-
-########################################
-# Error: assigning to `ccall`
-ccall = 10
-#---------------------
-syntax: invalid syntax in left-hand side of assignment
-@ :1
-ccall = 10
-└───┘
-
-########################################
-# Error: assigning to `var"ccall"`
-var"ccall" = 10
-#---------------------
-syntax: invalid syntax in left-hand side of assignment
-@ :1
-var"ccall" = 10
-#   └───┘
-
-########################################
-# Error: Invalid function name ccall
-function ccall()
-end
-#---------------------
-syntax: ccall is a reserved identifier
-@ :1
-function ccall()
-#        └───┘
-end
-
-########################################
-# Error: Invalid function name ccall
-function A.ccall()
-end
-#---------------------
-syntax: ccall is a reserved identifier
-@ :1
-function A.ccall()
-#          └───┘
-end
-
-########################################
-# Error: Invalid function name ccall
-function ccall{<:T}()
-end
-#---------------------
-syntax: ccall is a reserved identifier
-@ :1
-function ccall{<:T}()
-#        └───┘
-end
 
 ########################################
 # Nested splat: simple case

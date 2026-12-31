@@ -566,7 +566,7 @@ function _ident_str(vcx, st, s::String; lhs=false)
     if !lhs && (!vcx.readable_underscore || !is_flisp_compat(st)) &&
         is_writeonly_est_name(s)
         @fail(st, "all-underscore identifiers are write-only and their values cannot be used in expressions")
-    elseif lhs && s in ("ccall", "cglobal")
+    elseif lhs && s == "cglobal"
         @fail(st, string(s, " is a reserved identifier"))
     else
         pass()
@@ -730,7 +730,7 @@ vst1_macro(vcx, st) = @stm st begin
     _ -> unknown()
 end
 
-# Macros may have either underscore or reserved (ccall, cglobal) names
+# Macros may have either underscore or reserved (cglobal) names
 vst1_macro_calldecl_name(vcx, st) = @stm st begin
     [:. _ _] -> vst1_calldecl_dot_name(vcx, st)
     m -> @fail(st, "invalid macro name") |

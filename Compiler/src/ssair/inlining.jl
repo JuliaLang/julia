@@ -1739,10 +1739,24 @@ function linear_inline_eligible(ir::IRCode)
     return true
 end
 
+# The first argument of the `foreignglobal` for a call of the `cglobal` intrinsic with a constant
+# `target`, whose symbol is then only looked up once, or can be linked natively
+function foreign_symbol_spec(@nospecialize(target))
+    isa(target, Tuple) || (target = (target,))
+    1 <= length(target) <= 2 && isa(target[1], Union{Symbol,String}) || return nothing
+    return Expr(:tuple, Any[quoted(x) for x in target]...)
+end
+
 function early_inline_special_case(ir::IRCode, stmt::Expr, flag::UInt32,
                                    @nospecialize(type), sig::Signature, state::InliningState)
     OptimizationParams(state.interp).inlining || return nothing
     (; f, argtypes) = sig
+
+    if f === Intrinsics.cglobal && length(argtypes) >= 2 && widenconst(type) === Ptr{Cvoid}
+        target = argtypes[2]
+        spec = isa(target, Const) ? foreign_symbol_spec(target.val) : nothing
+        spec === nothing || return SomeCase(Expr(:foreignglobal, spec))
+    end
 
     if isa(type, Const) # || isconstType(type)
         val = type.val

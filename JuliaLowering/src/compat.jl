@@ -440,8 +440,7 @@ function est_to_dst(ctx::SyntaxCompatContext, st::SyntaxTree)
         [:foreignglobal [:tuple _...] args...] ->
             @ast _ st [:foreignglobal [:foreignsymbol st[1]] args...]
         ([:call [:identifier] sym args...],
-         when=(syntax_name(st[1]) === "ccall" ||
-               syntax_name(st[1]) === "cglobal")) -> if head(sym) === :tuple
+         when=syntax_name(st[1]) === "cglobal") -> if head(sym) === :tuple
              @ast _ st [:call st[1] [:foreignsymbol st[2]] map_est_to_dst(ctx, args)...]
          else
              @ast _ st [:call st[1] rec(ctx, sym) map_est_to_dst(ctx, args)...]

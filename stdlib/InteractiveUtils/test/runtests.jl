@@ -556,7 +556,7 @@ let _true = Ref(true), f, g, h
     @noinline g() = _true[] ? 0 : h()
     @noinline h() = (g(); f())
     @test g() == 0
-    @test_throws ErrorException h()
+    @test_throws ArgumentError h() # the name of the library contains a NUL
 end
 
 # manually generate a broken function, which will break codegen

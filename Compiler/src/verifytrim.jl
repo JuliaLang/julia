@@ -289,6 +289,14 @@ function may_dispatch(@nospecialize ftyp)
     end
 end
 
+# Whether the `dlopen(::library_type)` that the runtime calls is one of the compiled `caches`
+function is_dlopen_compiled(interp::NativeInterpreter, @nospecialize(library_type), caches::IdDict{MethodInstance,CodeInstance})
+    dlopen_fn = _libdl_dlopen()
+    dlopen_fn === nothing && return false
+    mi = compileable_specialization_for_call(interp, Tuple{typeof(dlopen_fn), library_type})
+    return mi !== nothing && get(caches, mi, nothing) isa CodeInstance
+end
+
 # `--trim` compiles every on-load callback method, so the dynamic call is covered as long as
 # each method it may dispatch to has a single compileable specialization (and so was compiled).
 # Returns the methods that are not covered, or `nothing` if they cannot be enumerated.
@@ -345,7 +353,9 @@ function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance,
             ftyp = argextype_widened(farg, codeinfo, sptypes)
             if ftyp <: IntrinsicFunction
                 #TODO: detect if f !== Core.Intrinsics.atomic_pointermodify (see statement_cost), otherwise error
-                continue
+                library_type = foreign_library_type(stmt, codeinfo, sptypes)
+                (library_type === nothing || is_dlopen_compiled(interp, library_type, caches)) && continue
+                error = "unresolved dlopen for ccall / cglobal"
             elseif ftyp <: Builtin
                 if !may_dispatch(ftyp)
                     continue
@@ -459,17 +469,9 @@ function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance,
             end
             if isempty(error)
                 # the runtime `dlopen(lib)` on first use is dispatched in this caller's world
-                library_type = foreign_library_type(spec, codeinfo)
-                library_type === nothing && continue # no runtime `dlopen()` invocation
-                dlopen_fn = _libdl_dlopen()
-                if dlopen_fn !== nothing
-                    atype = Tuple{typeof(dlopen_fn), library_type}
-                    mi = compileable_specialization_for_call(interp, atype)
-                    if mi !== nothing
-                        ci = get(caches, mi, nothing)
-                        ci isa CodeInstance && continue
-                    end
-                end
+                library_type = foreign_library_type(stmt, codeinfo, sptypes)
+                # may have no runtime `dlopen()` invocation
+                (library_type === nothing || is_dlopen_compiled(interp, library_type, caches)) && continue
                 error = "unresolved dlopen for ccall / cglobal"
             end
         elseif isexpr(stmt, :new_opaque_closure)

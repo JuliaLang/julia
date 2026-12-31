@@ -637,6 +637,9 @@ function inline_cost_model(interp::AbstractInterpreter, result::InferenceResult,
         # a few functions get special treatment
         if def.module === _topmod(def.module)
             name = def.name
+            if declared_inline && (name === :ccall || name === :foreigncall_dynamic || name === :foreigncall)
+                return MIN_INLINE_COST # an argument of unknown type only affects its own conversion
+            end
             if name === :iterate || name === :unsafe_convert || name === :cconvert
                 cost_threshold = plus_saturate(cost_threshold, times_saturate(4, default))
             end
@@ -2314,9 +2317,23 @@ function foreignsymbol_argextype(spec::Expr, i::Int, ci::CodeInfo)
     return Const(x)
 end
 
-# Returns the type of library that a foreigncall / foreignglobal spec (aka foreignsymbol)
-# makes the runtime `dlopen(lib)` on first use, or `nothing` if no such call is made
-function foreign_library_type(@nospecialize(spec), ci::CodeInfo)
+# Returns the type of library that `stmt` makes the runtime `dlopen(lib)`, or `nothing` if no
+# such call is made. A foreigncall / foreignglobal spec (aka foreignsymbol) does so on first use,
+# and a call of the `cglobal` intrinsic each time it runs.
+function foreign_library_type(stmt::Expr, ci::CodeInfo, sptypes::Vector{VarState})
+    if isexpr(stmt, :call)
+        length(stmt.args) >= 2 || return nothing
+        singleton_type(argextype(stmt.args[1], ci, sptypes)) === Intrinsics.cglobal || return nothing
+        target = widenconst(argextype(stmt.args[2], ci, sptypes))
+        target <: Union{Ptr,Symbol,String} && return nothing
+        (isa(target, DataType) && target <: Tuple && !isvatuple(target)) || return Any
+        length(target.parameters) == 2 || return nothing # no library
+        library_type = target.parameters[2]
+        library_type <: Union{Symbol,String} && return nothing
+        return library_type
+    end
+    (isexpr(stmt, :foreigncall) || isexpr(stmt, :foreignglobal)) || return nothing
+    spec = stmt.args[1]
     isexpr(spec, :tuple) || return nothing # a function pointer
     length(spec.args) == 1 && return nothing # no library
     library_type = widenconst(foreignsymbol_argextype(spec, 2, ci))
@@ -2455,10 +2472,10 @@ function collectinvokes!(workqueue::CompilationQueue, ci::CodeInfo, sptypes::Vec
                 mi === nothing || push!(invokelatest_queue, mi)
             end
         end
-        if trim && (isexpr(stmt, :foreigncall) || isexpr(stmt, :foreignglobal))
+        if trim && isa(stmt, Expr)
             # Enqueue (in this world) for `--trim`, but not otherwise since
             # this callback is relatively unlikely to run in any given world
-            library_type = foreign_library_type(stmt.args[1], ci)
+            library_type = foreign_library_type(stmt, ci, sptypes)
             dlopen_fn = library_type === nothing ? nothing : _libdl_dlopen()
             if dlopen_fn !== nothing
                 atype = Tuple{typeof(dlopen_fn), library_type}

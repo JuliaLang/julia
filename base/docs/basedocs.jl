@@ -1490,8 +1490,16 @@ where each component is either a string or symbol. Instead of specifying a libra
 one can also use a `function_name` symbol or string, which is resolved in the current process.
 Alternatively, `ccall` may also be used to call a function pointer `function_pointer`, such as one returned by `dlsym`.
 
-Note that the argument type tuple must be a literal tuple, and not a tuple-valued
-variable or expression.
+`ccall` is an ordinary function, and its arguments may be any expressions. A call is compiled to a
+direct call of the C function when its return and argument types can be inferred as constants. Otherwise
+the signature is processed each time the call runs, which is much slower. A library that is not a
+constant is also looked up on each call.
+
+The argument types of a variadic function end in `T...` (equivalently, `Vararg{T}`), as in `(Cstring, Cint...)`.
+
+An optional calling convention goes before `returntype`: one of [`cdecl`](@ref Core.cdecl),
+[`stdcall`](@ref Core.stdcall), [`fastcall`](@ref Core.fastcall), [`thiscall`](@ref Core.thiscall)
+or [`llvmcall`](@ref Base.llvmcall).
 
 Each `argvalue` to the `ccall` will be converted to the corresponding
 `argtype`, by automatic insertion of calls to `unsafe_convert(argtype,
@@ -1499,7 +1507,35 @@ cconvert(argtype, argvalue))`. (See also the documentation for
 [`unsafe_convert`](@ref Base.unsafe_convert) and [`cconvert`](@ref Base.cconvert) for further details.)
 In most cases, this simply results in a call to `convert(argtype, argvalue)`.
 """
-kw"ccall"
+ccall
+
+"""
+    cdecl
+
+The default C calling convention, for use as the second argument of [`ccall`](@ref).
+"""
+Core.cdecl
+
+"""
+    stdcall
+
+The calling convention of the 32-bit Windows API, for use as the second argument of [`ccall`](@ref).
+"""
+Core.stdcall
+
+"""
+    fastcall
+
+The `fastcall` calling convention of 32-bit x86, for use as the second argument of [`ccall`](@ref).
+"""
+Core.fastcall
+
+"""
+    thiscall
+
+The calling convention of C++ methods on 32-bit Windows, for use as the second argument of [`ccall`](@ref).
+"""
+Core.thiscall
 
 """
     cglobal((symbol, library) [, type=Cvoid])

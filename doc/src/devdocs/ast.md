@@ -620,7 +620,9 @@ These symbols appear in the `head` field of [`Expr`](@ref)s in lowered form.
 At method definition, each `foreigncall` and `foreignglobal` without an ID receives an
 `(owner, k)` pair, including calls through pointers. The owner is the defining `Method`
 or, for code returned by a generator, the `MethodInstance`. The index `k::Int` counts
-the expressions given an ID, from one in statement order. Copies of such an expression
+the expressions given an ID, from one in statement order. The `ccall`
+function generates a method instance for each function name and signature, so all of its calls with the same
+ones share an ID. Use `@ccall` to give a call its own. Copies of such an expression
 keep its ID across inlining and specialization, even when its target varies at runtime.
 
 ### [Method](@id ast-lowered-method)

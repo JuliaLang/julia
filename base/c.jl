@@ -398,8 +398,13 @@ function ccall_macro_parse(exprs)
 end
 
 
+# Splatting a type into a tuple gives a `Vararg`, so that `(Cstring, Cint...)` is the argument
+# types of a variadic `ccall`.
+iterate(::Type{T}) where {T} = (@_foldable_meta; (Vararg{T}, nothing))
+iterate(::Type, ::Nothing) = nothing
+
 # Expand to the conversions and `foreigncall` directly, so that the signature is evaluated when
-# the containing method is defined
+# the containing method is defined, unlike that of the `ccall` function
 function ccall_macro_lower(convention, func, rettype, types, args, gc_safe, cancel, nreq)
     cconv = convention isa Tuple ? (convention..., gc_safe) : (convention, UInt16(0), gc_safe)
     assigned_types, conversions, svec_types, values, roots = [], [], [], [], []

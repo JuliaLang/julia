@@ -3,6 +3,10 @@
 ```@docs
 @ccall
 ccall
+Core.cdecl
+Core.stdcall
+Core.fastcall
+Core.thiscall
 cglobal
 Base.@cfunction
 Base.CFunction

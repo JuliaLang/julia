@@ -109,6 +109,7 @@ COMPILER_SRCS := $(addprefix $(JULIAHOME)/, \
 		base/bitset.jl \
 		base/bool.jl \
 		base/c.jl \
+		base/ccall.jl \
 		base/checked.jl \
 		base/cmem.jl \
 		base/coreio.jl \

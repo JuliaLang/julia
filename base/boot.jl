@@ -252,6 +252,8 @@ export
     <:, typeof, isa, typeassert,
     # method reflection
     applicable, invoke,
+    # foreign calls
+    ccall, cdecl, stdcall, fastcall, thiscall, llvmcall,
     # constants
     nothing, Main,
     # backwards compatibility
@@ -259,6 +261,16 @@ export
 
 const getproperty = getfield # TODO: use `getglobal` for modules instead
 const setproperty! = setfield!
+
+# calling conventions, for the optional second argument of `ccall`
+const cdecl = :cdecl
+const stdcall = :stdcall
+const fastcall = :fastcall
+const thiscall = :thiscall
+_import(Core, Intrinsics, :llvmcall, :llvmcall, true) # the same binding, so that Base has one owner for it
+
+# the methods are in base/ccall.jl
+function ccall end
 
 abstract type Number end
 abstract type Real     <: Number end
@@ -294,36 +306,21 @@ else
     const UInt = UInt32
 end
 
+# defined like this since the definition of a named function or macro uses `Typeof`
+function var"@nospecialize" end
+(::typeof(var"@nospecialize"))(__source__::LineNumberNode, __module__::Module, x) =
+    _expr(:escape, _expr(:meta, :nospecialize, x))
+
 function Typeof end
-ccall(:jl_toplevel_eval_in, Any, (Any, Any),
-      Core, quote
-      (f::typeof(Typeof))(x) = begin
-          $(_expr(:meta,:nospecialize,:x))
-          if isa(x,Type)
-              TypeEgal{x}
-          else
-              typeof(x)
-          end
-      end
-      end)
+(f::typeof(Typeof))(@nospecialize(x)) = isa(x,Type) ? TypeEgal{x} : typeof(x)
 
 # like `Typeof`, but yields the equality kind `Type{x}` for type values; used
 # by lowering to spell the callee self-type of method definitions, so equal
 # UnionAll spellings share the constructor method they define
 function TypeEqOf end
-ccall(:jl_toplevel_eval_in, Any, (Any, Any),
-      Core, quote
-      (f::typeof(TypeEqOf))(x) = begin
-          $(_expr(:meta,:nospecialize,:x))
-          isa(x,Type) ? Type{x} : typeof(x)
-      end
-      end)
+(f::typeof(TypeEqOf))(@nospecialize(x)) = isa(x,Type) ? Type{x} : typeof(x)
 
 function iterate end
-
-macro nospecialize(x)
-    _expr(:escape, _expr(:meta, :nospecialize, x))
-end
 
 # `@ccall` for Core and the files of Base that are loaded before it. These run before inference
 # is available, so they should not depend on the `ccall` function. It only takes the name of a

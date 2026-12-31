@@ -1477,7 +1477,7 @@ end
 @test_parseerror "module module end"
 
 @test_loweringerror(:(global true), "invalid syntax in \"global\" declaration")
-@test_loweringerror(:(let ccall end), "invalid identifier name \"ccall\"")
+@test_loweringerror(:(let cglobal end), "invalid identifier name \"cglobal\"")
 @test_loweringerror(:(cglobal = 0), "invalid assignment location \"cglobal\"")
 
 # issue #26507
@@ -1770,16 +1770,7 @@ end
 # #6080
 @test_loweringerror(:(ccall(:a, Cvoid, (Cint,), &x)), "invalid syntax &x")
 
-@test_loweringerror(:(f(x) = (y = x + 1; ccall((:a, y), Cvoid, ()))), "ccall/cglobal function name and library expression cannot reference local variable")
-# #38907, #59324
-@test_loweringerror(:(let lib = nothing
-                          () -> (lib = "lib"; ccall((:a, lib), Cvoid, ()))
-                      end), "ccall/cglobal function name and library expression cannot reference local variable")
-@test_loweringerror(:(f(::Type{T}) where {T} = ccall(:a, (T where T), ())), "ccall return type cannot reference local variable")
-@test_loweringerror(:(f(T) = ccall(:a, T, ())), "ccall return type cannot reference local variable")
-@test_loweringerror(:(f(x, T) = ccall(:a, Cvoid, (T,), x)), "ccall argument type cannot reference local variable")
-@test_loweringerror(:(f(x) = ccall(:a, Cvoid, (Ref{<:Any},), x)), "ccall argument type cannot reference local variable")
-
+@test_loweringerror(:(f(x) = (y = x + 1; cglobal((:a, y)))), "ccall/cglobal function name and library expression cannot reference local variable")
 @test_parseerror "x.'"
 @test_parseerror "0.+1"
 
@@ -4864,7 +4855,7 @@ end
     @test_throws "syntax:" Core.eval(@__MODULE__, ex)
 end
 
-# issue #20392: the calling convention of `ccall` must survive macro hygiene
+# issue #20392: the calling convention of `ccall` is an ordinary name in a macro
 macro ccall_cdecl_20392()
     :(ccall(:jl_get_world_counter, cdecl, UInt, ()))
 end
@@ -4892,12 +4883,6 @@ end
     @test @ccall_conv_nested_20392() isa UInt
     @test ccall(:jl_get_world_counter, @cdecl_20392(), UInt, ()) isa UInt
     @test @ccall_esc_callee_20392() isa UInt
-    # hygiene must leave the convention a plain symbol for any lowerer
-    @test (@macroexpand @ccall_cdecl_20392()).args[3] === :cdecl
-    @test (@macroexpand @ccall_conv_nested_20392()).args[3] === :cdecl
-    @test (@macroexpand ccall(:jl_get_world_counter, @cdecl_20392(), UInt, ())).args[3] === :cdecl
-    @test (@macroexpand @ccall_esc_callee_20392()).args[3] === :cdecl
-    # but only there: the names are ordinary variables elsewhere
     @test (@macroexpand @call_cdecl_20392()).args[2] == GlobalRef(@__MODULE__, :cdecl)
 end
 

@@ -163,7 +163,7 @@ Julia function. The arguments to [`@cfunction`](@ref) are:
 3. A tuple of input types, corresponding to the function signature
 
 !!! note
-    As with `@ccall`, the return type and the input types must be literal constants.
+    Unlike with `ccall`, the return type and the input types must be literal constants.
 
 !!! note
     Currently, only the platform-default C calling convention is supported. This means that
@@ -1126,38 +1126,20 @@ The arguments to [`ccall`](@ref) are:
 
 
 !!! note
-    The `(:function, "library")` pair and the input type list must be syntactic tuples
-    (i.e., they can't be variables or values with a type of Tuple).
+    `ccall` is an ordinary function, so each of these can be any expression, including a local variable
+    or a splat. When the return type and argument types can be inferred as constants, the call compiles to a
+    direct call of the C function. Otherwise its signature is processed each time it runs, which is
+    much slower, and is not supported with `--trim`.
 
-    The rettype and argument type values are evaluated when the containing method is
-    defined, not runtime.
+!!! note "Function Name vs Pointer"
+    The value of the first argument to `ccall` determines what it calls:
+    * A `Ptr` is the address of the function.
+    * A `Symbol` or `String`, or a 1-tuple of one, is a name found by the default library lookup.
+    * A tuple `(name, library)` gives both. The `library` can be a `Symbol`, a `String`, or any other value
+      that `Libdl.dlopen` accepts.
 
-!!! note "Function Name vs Pointer Syntax"
-    The syntax of the first argument to `ccall` determines whether you're calling by **name** or by **pointer**:
-    * **Name-based calls** (tuple literal syntax):
-    - Both the function and library names can be a quoted Symbol, a String, a
-      variable name (a GlobalRef), or a dotted expression ending with a variable
-      name.
-    - Single name: `(:function_name,)` or `"function_name"` - uses default library lookup.
-    - Name with library: `(:function_name, "library")` - specifies both function and library.
-    - Symbol, string, and tuple literal constants (not expressions that evaluate to those constants,
-      but actual literals) are automatically normalized to tuple form.
-    * **Pointer-based calls** (non-tuple syntax):
-    - Anything that is not a literal tuple expression specified above is assumed to be an
-      expression that evaluates to a function pointers at runtime.
-    - Function pointer variables: `fptr` where `fptr` is a runtime pointer value.
-    - Function pointer computations: `dlsym(:something)` where the result is computed at
-      runtime every time (usually along with some caching logic).
-    * **Library name expressions**:
-    - When given as a variable, the library name can resolve to a `Symbol`, a `String`, or
-      any other value. The runtime will call `Libdl.dlopen(name)` on the value an
-      unspecified number of times, caching the result. The result is not invalidated if the
-      value of the binding changes or if it becomes undefined, as long as there exists any
-      value for that binding in any past or future worlds, that value may be used.
-    - Dot expressions, such as `A.B().c`, will be executed at method definition
-      time up to the final `c`. The first part must resolve to a Module, and the
-      second part to a quoted symbol. The value of that global will be resolved at
-      runtime when the `ccall` is first executed.
+    If the name and library are constants, the runtime looks them up an unspecified number of times
+    and caches the result. Otherwise it looks them up on each call.
 
 A table of translations between the macro and function interfaces is given below.
 

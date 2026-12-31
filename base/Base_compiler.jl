@@ -371,6 +371,7 @@ using .Order
 
 include("coreir.jl")
 include("module.jl")
+include("ccall.jl")
 
 function normalized_edition(v::Tuple{Int, Int})
     for ed in Iterators.reverse(JULIA_EDITIONS)

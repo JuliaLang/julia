@@ -452,16 +452,17 @@ end
 # non-macro ccall with vararg in signature, but none provided
 ccall(:fcntl, Cint, (RawFD, Cint, Cint...), s, F_GETFL)
 #---------------------
-1   TestMod.RawFD
+1   TestMod.ccall
 2   TestMod.Cint
-3   TestMod.s
-4   (call top.cconvert %₁ %₃)
-5   TestMod.F_GETFL
-6   (call top.cconvert %₂ %₅)
-7   (call top.unsafe_convert %₁ %₄)
-8   (call top.unsafe_convert %₂ %₆)
-9   (foreigncall :fcntl (static_eval TestMod.Cint) (static_eval (call core.svec TestMod.RawFD TestMod.Cint)) 2 :ccall %₇ %₈ %₄ %₆)
-10  (return %₉)
+3   TestMod.RawFD
+4   TestMod.Cint
+5   (call core.tuple %₃ %₄)
+6   TestMod.Cint
+7   (call core._apply_iterate top.iterate core.tuple %₅ %₆)
+8   TestMod.s
+9   TestMod.F_GETFL
+10  (call %₁ :fcntl %₂ %₇ %₈ %₉)
+11  (return %₁₀)
 
 ########################################
 # Error: No return annotation on @ccall

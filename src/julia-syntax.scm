@@ -1058,7 +1058,7 @@
                        (values name params super)) ex)
       (error "invalid type signature")))
 
-;; normalize ccall first argument to tuple form with basic error checking
+;; normalize foreigncall/cglobal first argument to tuple form with basic error checking
 (define (normalize-ccall-name raw-name)
   (cond
    ;; Already a tuple - keep as-is, validation will happen in C
@@ -1066,43 +1066,6 @@
     raw-name)
    ;; Otherwise it is an atom or pointer expression, which will be validated later in C
    (else (expand-forms raw-name))))
-
-;; insert calls to convert() in ccall, and pull out expressions that might
-;; need to be rooted before conversion.
-(define (lower-ccall name RT atypes args cconv nreq)
-  (let loop ((F atypes)  ;; formals
-             (A args)    ;; actuals
-             (stmts '()) ;; initializers
-             (T '())     ;; argument types (F converted)
-             (C '())     ;; argument values (A converted)
-             (GC '()))   ;; GC roots
-    (if (and (null? F) (not (null? A)))
-        (error "more arguments than types for ccall"))
-    (if (and (null? A) (not (or (null? F) (and (pair? F) (vararg? (car F)) (null? (cdr F))))))
-        (error "more types than arguments for ccall"))
-    (let ((isseq (and (not (null? F)) (vararg? (car F)))))
-      (if (and isseq (null? T))
-          (error "C ABI prohibits vararg without one required argument"))
-      (if (null? A)
-          `(block
-            ,.(reverse! stmts)
-            (foreigncall ,(normalize-ccall-name name) ,(expand-forms RT) (call (core svec) ,@(reverse! T))
-                         ;; 0 or number of arguments before ... in definition
-                         ,(or nreq
-                              (if isseq (- (length atypes) 1) 0))
-                         ',cconv
-                         ,.(reverse! C)
-                         ,@GC)) ; GC root ordering is arbitrary
-          (let* ((a     (expand-forms (car A)))
-                 (ty    (expand-forms (if isseq (cadar F) (car F)))))
-            (if (and isseq (not (null? (cdr F)))) (error "only the trailing ccall argument type should have \"...\""))
-            (if (eq? ty 'Any)
-                (loop (if isseq F (cdr F)) (cdr A) stmts (list* '(core Any) T) (list* a C) GC)
-                (let* ((g (make-ssavalue))
-                       (stmts (cons `(= ,g (call (top cconvert) ,ty ,a)) stmts))
-                       (ca `(call (top unsafe_convert) ,ty ,g)))
-                  (loop (if isseq F (cdr F)) (cdr A) stmts
-                        (list* ty T) (list* ca C) (list* g GC)))))))))
 
 (define (just-arglist? ex)
   (and (pair? ex)
@@ -2791,30 +2754,6 @@
                  ;; "(.op)(...)"
                  ((and (length= f 2) (eq? (car f) '|.|))
                   (expand-fuse-broadcast '() `(|.| ,(cadr f) (tuple ,@(cddr e)))))
-                 ((eq? f 'ccall)
-                  (if (not (length> e 4)) (error "too few arguments to ccall"))
-                  (let* ((cconv (cadddr e))
-                         (have-cconv-expr (and (pair? cconv) (eq? (car cconv) 'cconv)))
-                         (have-cconv (or have-cconv-expr
-                                         (memq cconv '(cdecl stdcall fastcall thiscall llvmcall))))
-                         (after-cconv (if have-cconv (cddddr e) (cdddr e)))
-                         (name (caddr e))
-                         (RT   (car after-cconv))
-                         (argtypes (cadr after-cconv))
-                         (args (cddr after-cconv)))
-                        (begin
-                          (if (not (tuple-syntax? argtypes))
-                              (if (tuple-syntax? RT)
-                                  (error "ccall argument types must be a tuple; try \"(T,)\" and check if you specified a correct return type")
-                                  (error "ccall argument types must be a tuple; try \"(T,)\"")))
-                          (lower-ccall name
-                                       RT (cdr argtypes) args
-                                       (if have-cconv
-                                           (if have-cconv-expr
-                                               (cadr cconv)
-                                               cconv)
-                                           'ccall)
-                                       (and have-cconv-expr (caddr cconv))))))
                  ((eq? f 'cglobal)
                   (cond ((length= e 3)
                          `(foreignglobal ,(normalize-ccall-name (caddr e))))
@@ -2861,6 +2800,11 @@
                  (else
                   (map expand-forms e))))
          (map expand-forms e)))
+
+   ;; the calling convention `((convention, effects, gc_safe), nreq)` of an `@ccall`
+   'cconv
+   (lambda (e)
+     `(call (core tuple) (inert ,(cadr e)) ,(caddr e)))
 
    'foreigncall
    (lambda (e)
