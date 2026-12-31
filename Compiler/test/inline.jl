@@ -2691,4 +2691,22 @@ let ir = first(only(Base.code_ircode(llvmcall_add_one, (Int32,))))
     @test cost == Compiler.T_IFUNC_COST[Int(reinterpret(Int32, Core.Intrinsics.llvmcall)) + 1]
 end
 
+@noinline call_oc_irinterp(oc::Core.OpaqueClosure{Tuple{Int}, Int}, x::Int) = oc(x)
+Base.@assume_effects :foldable @inline function irinterp_new_oc(c::Int, x::Int)
+    oc = Base.Experimental.@opaque (Tuple{Int}->Int) (y) -> y + c
+    return call_oc_irinterp(oc, x)
+end
+call_irinterp_new_oc(x::Int) = irinterp_new_oc(1, x)
+Base.@assume_effects :foldable @inline function irinterp_cfunction(b::Bool, x::Int)
+    f = b ? identity : abs
+    p = @cfunction($f, Int, (Int,))
+    return x == 0 ? C_NULL : p.ptr
+end
+call_irinterp_cfunction(x::Int) = irinterp_cfunction(true, x)
+@testset "irinterp" begin
+    # irinterp must handle :new_opaque_closure and :cfunction expressions
+    @test only(code_typed(call_irinterp_new_oc, (Int,)))[2] === Int
+    @test only(code_typed(call_irinterp_cfunction, (Int,)))[2] === Ptr{Cvoid}
+end
+
 end # module inline_tests

@@ -182,7 +182,7 @@ function reprocess_instruction!(interp::AbstractInterpreter, inst::Instruction, 
     if isa(stmt, Expr)
         head = stmt.head
         if (head === :call || head === :foreigncall || head === :foreignglobal || head === :new || head === :splatnew ||
-            head === :static_parameter || head === :isdefined || head === :boundscheck)
+            head === :new_opaque_closure || head === :static_parameter || head === :isdefined || head === :boundscheck)
             @assert isempty(irsv.tasks) # TODO: this whole function needs to be converted to a stackless design to be a valid AbsIntState, but this should work here for now
             result = abstract_eval_statement_expr(interp, stmt, StatementState(nothing, false), irsv)
             reverse!(irsv.tasks)
@@ -219,7 +219,7 @@ function reprocess_instruction!(interp::AbstractInterpreter, inst::Instruction, 
             return false
         elseif head === :leave
             return false
-        elseif head === :invoke_modify
+        elseif head === :invoke_modify || head === :cfunction
             # Currently not modeled
             return false
         elseif head === :(=)
