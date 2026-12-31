@@ -225,7 +225,9 @@ function link_image_cmd(path, out; is_sysimage::Bool = false, debug_runtime::Boo
         append!(LIBS,     String["-lmingwex", "-lmsvcrt-os", "-lmingw32", "-lmingwex", "-lmsvcrt-os"])
     elseif Sys.isapple()
         # From `clang -dynamiclib -Wl,-v`
-        append!(LIBS,     String[_find_static("libclang_rt.osx.a"), _find_static("libSystem.tbd")])
+        # `libgcc.a` has functions that code from GCC calls and compiler-rt lacks. It goes
+        # second, as compiler-rt follows the platform's ABI for those that they share.
+        append!(LIBS,     String[_find_static("libclang_rt.osx.a"), _find_static("libgcc.a"), _find_static("libSystem.tbd")])
     else
         # From `gcc -shared -Wl,--verbose`
         # but without repeated libraries (lld auto-resolves circular library references)
