@@ -644,9 +644,9 @@ add_tfunc(Core.bitsizeof, 1, 1, bitsizeof_tfunc, 1)
         return n === nothing ? Int : Const(n)
     end
     if isa(x, Union)
-        na = nfields_tfunc(𝕃, unwraptv(x.a))
+        na = nfields_tfunc(𝕃, rewrap_unionall(unwraptv(x.a), xt))
         na === Int && return Int
-        return tmerge(𝕃, na, nfields_tfunc(𝕃, unwraptv(x.b)))
+        return tmerge(𝕃, na, nfields_tfunc(𝕃, rewrap_unionall(unwraptv(x.b), xt)))
     end
     return Int
 end

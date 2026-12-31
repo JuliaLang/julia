@@ -9683,4 +9683,12 @@ end
     end
 end
 
+@testset "nfields_tfunc" begin
+    # nfields_tfunc must rewrap outer UnionAlls on Union arms
+    U = Union{NamedTuple{N, T}, Tuple{Int}} where {N, T<:Tuple{Int, Int}}
+    @test Base.infer_return_type((Some{U},)) do s
+        nfields(s.value)
+    end === Int
+end
+
 end # module inference
