@@ -1941,6 +1941,20 @@ function persistent_dict_elim_multiple_phi2(c::Bool)
 end
 @test persistent_dict_elim_multiple_phi2(true) == 1
 
+const KV_ALIAS_SV = Base.ScopedValues.ScopedValue(0)
+kv_alias_sv(s2::Base.ScopedValues.ScopedValue{Int}) =
+    Base.ScopedValues.@with KV_ALIAS_SV => 1 s2 => 2 KV_ALIAS_SV[]
+function kv_alias_pdict(k::Symbol)
+    d = Base.PersistentDict(:a => 1)
+    d = Base.PersistentDict(d, k => 2)
+    return d[:a]
+end
+@testset "KeyValue lifting" begin
+    # keyvalue_predecessors must not skip potentially-aliasing KeyValue.set calls
+    @test any(isinvoke(:get), code_typed1(kv_alias_sv, (Base.ScopedValues.ScopedValue{Int},)).code)
+    @test any(isinvoke(:get), code_typed1(kv_alias_pdict, (Symbol,)).code)
+end
+
 # Test CFG simplify with try/catch blocks
 let code = Any[
         # Block 1

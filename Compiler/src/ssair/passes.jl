@@ -1053,11 +1053,15 @@ function keyvalue_predecessors(@nospecialize(key), 𝕃ₒ::AbstractLattice)
             else
                 return nothing
             end
-            if set_key === key || (egal_tfunc(𝕃ₒ, argextype(key, compact), argextype(set_key, compact)) == Const(true))
+            if set_key === key
                 # This is an actual def
                 return nothing
             end
-            return Any[collection]
+            eq = egal_tfunc(𝕃ₒ, argextype(key, compact), argextype(set_key, compact))
+            if eq === Const(false)
+                return Any[collection]
+            end
+            return nothing
         end
         return phi_or_ifelse_predecessors(def, compact)
     end
