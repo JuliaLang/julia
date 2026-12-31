@@ -964,7 +964,7 @@ evolving aspect of the compiler, and it is likely that future releases
 will not require this degree of programmer annotation to attain performance.
 In the meantime, some user-contributed packages like
 [FastClosures](https://github.com/c42f/FastClosures.jl) automate the
-insertion of `let` statements as in `abmult3`. [`Test.detect_closure_boxes`]
+insertion of `let` statements as in `abmult3`. [`Test.detect_closure_boxes`](@ref)
 allows finding boxing automatically in lowered code.
 
 #### Use `@__FUNCTION__` for recursive closures
