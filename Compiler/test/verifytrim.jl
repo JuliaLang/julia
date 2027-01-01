@@ -73,6 +73,37 @@ let infos = typeinf_ext_toplevel(Any[Core.svec(Nothing, Tuple{typeof(finalizer),
     @test occursin(r"\[1\] finalizer\(f::Any, o::Any\)"s, repr)
 end
 
+# globals and field accesses are printed as in the source, not as optimized IR
+module TrimPrinting
+struct Loose; a; end
+struct Callback; f::Function; end
+global x::Any = 1
+for T in (Int, String, Symbol, Char, Float64)
+    @eval kwf(x::$T; scale::Int=1) = x # enough methods to be unresolved for `Any`
+end
+read_global() = x + 1
+call_global() = x(1)
+call_field(c::Callback) = c.f(1)
+modify_global() = @atomic TrimPrinting.x += 1
+kwcall(l::Loose) = kwf(l.a; scale=2)
+boxed() = (n = 0; f = () -> (n += 1); f(); n)
+end
+let M = string(TrimPrinting)
+    for (f, argtypes, expected) in (
+            (TrimPrinting.read_global, (), "statement +(\n  $M.x::Any,\n  1::$Int\n)::Any\n"),
+            (TrimPrinting.call_global, (), "statement ($M.x::Any)(1::$Int)::Any\n"),
+            (TrimPrinting.call_field, (TrimPrinting.Callback,), "statement (c.f::Function)(1::$Int)::Any\n"),
+            (TrimPrinting.modify_global, (), "builtin `Core.modifyglobal!` from statement modifyglobal!($M::Module, :x::Symbol, +::typeof(+), 1::$Int"),
+            (TrimPrinting.kwcall, (TrimPrinting.Loose,), "  l.a::Any\n)::Any\n"),
+            (TrimPrinting.boxed, (), "::Core.Box).contents::Any,\n  1::$Int\n)::Any\n"))
+        infos = typeinf_ext_toplevel(Any[Core.svec(Any, Tuple{typeof(f), argtypes...})], [Base.get_world_counter()], true, false)[1]
+        errors, parents = get_verify_typeinf_trim(infos)
+        reprs = String[sprint(verify_print_error, desc, parents, warn) for (warn, desc) in errors]
+        @test any(contains(expected), reprs)
+        @test !any(contains(r"BindingPartition|_partition|Base\.getfield"), reprs)
+    end
+end
+
 # test that basic `cfunction` generation is allowed, when the dispatch target can be resolved
 make_cfunction() = @cfunction(+, Float64, (Int64,Int64))
 let infos = typeinf_ext_toplevel(Any[Core.svec(Ptr{Cvoid}, Tuple{typeof(make_cfunction)})], [Base.get_world_counter()], true, false)[1]
