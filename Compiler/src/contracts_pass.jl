@@ -139,17 +139,10 @@ function _is_array_checkbounds(mi::Core.MethodInstance)
     return ps[2] <: Type{Bool} && ps[3] <: AbstractArray && ps[4] <: AbstractArray
 end
 
-function _is_contracts_disjoint(mi::Core.MethodInstance)
-    mi.def isa Method || return false
-    m = mi.def::Method
-    cmod = _contracts_mod_or_nothing()
-    return cmod !== nothing && m.name === :disjoint && m.module === cmod
-end
-
-# Keep contracted callees with `@requires` (and array `Base.checkbounds(Bool, A, I)` /
-# `Contracts.disjoint(A, B)` guards) as modular `:invoke` boundaries (unless explicitly
-# `@inline` at the call site) so the Stage 1 analyzer can prove array bounds & disjointness
-# facts and `handoff_dual_entries!` can rewrite proved edges to `UncheckedContractCacheOwner`.
+# Keep contracted callees with `@requires` and array `Base.checkbounds(Bool, A, I)` guards
+# as modular `:invoke` boundaries (unless explicitly `@inline` at the call site) so the
+# Stage 1 analyzer can prove array bounds facts and `handoff_dual_entries!` can rewrite
+# proved edges to `UncheckedContractCacheOwner`.
 function CC.src_inlining_policy(interp::ContractVerifyingInterpreter, mi::Core.MethodInstance,
                                 @nospecialize(src), @nospecialize(info::CC.CallInfo), stmt_flag::UInt32)
     if mi.def isa Method
@@ -157,7 +150,7 @@ function CC.src_inlining_policy(interp::ContractVerifyingInterpreter, mi::Core.M
             return false
         end
         if (has_contract_requires(mi.def::Method; world=interp.world) ||
-            _is_array_checkbounds(mi) || _is_contracts_disjoint(mi)) && !CC.is_stmt_inline(stmt_flag)
+            _is_array_checkbounds(mi)) && !CC.is_stmt_inline(stmt_flag)
             return false
         end
     end

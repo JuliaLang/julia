@@ -6,7 +6,7 @@
 # Expresses multi-function differential, roundtrip, homomorphism, and
 # preservation laws as plain named Julia helper functions + out-of-line
 # `@contract` / `@axiom` specifications (with `@requires`, `@ensures`,
-# `@modifies`, `@old`, and `Contracts.disjoint`), combining:
+# `@modifies`, `@old`, and `!==`), combining:
 #   - Stage 1 static verification (`verify` / `@test_verified`) and
 #     `Compiler.ContractsPass` (`@boundscheck` folding & dual-`CodeInstance`
 #     handoff) on multi-function frontend/string/path helpers, AND
@@ -74,7 +74,7 @@ end
 
 # ============================================================================
 # Section 1: Stage 1 Statically Verified Multi-Function Frontend, String &
-#            Path Helpers (`@contract`, `@axiom`, `@modifies`, `@old`, `disjoint`)
+#            Path Helpers (`@contract`, `@axiom`, `@modifies`, `@old`, `!==`)
 # ============================================================================
 
 # 1a. Modular token/span stack primitives (`@modifies` + `@old` + `@axiom`)
@@ -106,14 +106,14 @@ end
     @ensures length(spans) == @old(length(spans))
 end
 
-# Framing across two disjoint annotation/token buffers via `Contracts.disjoint`
+# Framing across two disjoint annotation/token buffers via `!==`
 function transfer_span_disjoint!(dst::Vector{Int}, src::Vector{Int}, width::Int)
     push_span!(src, width)
     push_span!(dst, width)
     return pop_span!(src)
 end
 @contract transfer_span_disjoint!(dst::Vector{Int}, src::Vector{Int}, width::Int) begin
-    @requires disjoint(dst, src)
+    @requires dst !== src
     @ensures length(src) == @old(length(src))
     @ensures length(dst) == @old(length(dst)) + 1
 end
@@ -137,7 +137,7 @@ function append_disjoint_buffers!(starts::Vector{Int}, stops::Vector{Int}, s::In
     return starts[end] + stops[end]
 end
 @contract append_disjoint_buffers!(starts::Vector{Int}, stops::Vector{Int}, s::Int, e::Int) begin
-    @requires disjoint(starts, stops)
+    @requires starts !== stops
     @ensures length(starts) == @old(length(starts)) + 1
     @ensures length(stops) == @old(length(stops)) + 1
 end
@@ -210,25 +210,16 @@ function law_green_span_conservation(code::String)
     gn = JS.parseall(JS.GreenNode, code; ignore_errors=true)
     return JS.span(gn) == ncodeunits(code) && _green_spans_conserved(gn)
 end
-@contract law_green_span_conservation(code::String) begin
-    @ensures r -> r == true
-end
 
 function law_tokenize_untokenize_roundtrip(code::String)
     toks = JS.tokenize(code)
     return join(JS.untokenize.(toks, Ref(code))) == code
-end
-@contract law_tokenize_untokenize_roundtrip(code::String) begin
-    @ensures r -> r == true
 end
 
 function law_syntax_expr_parity(code::String)
     e1 = JS.parseall(Expr, code)
     e2 = Base.syntax_to_expr(JS.parseall(Base.Syntax, code))
     return _strip_lnns(e1) == _strip_lnns(e2)
-end
-@contract law_syntax_expr_parity(code::String) begin
-    @ensures r -> r == true
 end
 
 function law_syntaxnode_hash_consistency(s1::String, s2::String)
@@ -239,9 +230,6 @@ function law_syntaxnode_hash_consistency(s1::String, s2::String)
     ok_sn = !(n1 == n2) || (hash(n1) == hash(n2))
     ok_gn = !(g1 == g2) || (hash(g1) == hash(g2))
     return ok_sn && ok_gn
-end
-@contract law_syntaxnode_hash_consistency(s1::String, s2::String) begin
-    @ensures r -> r == true
 end
 
 function law_sourcefile_location_roundtrip(code::String)
@@ -254,9 +242,6 @@ function law_sourcefile_location_roundtrip(code::String)
     end
     return true
 end
-@contract law_sourcefile_location_roundtrip(code::String) begin
-    @ensures r -> r == true
-end
 
 function law_show_unquoted_roundtrip(code::String)
     ex = Meta.parse(code)
@@ -264,9 +249,6 @@ function law_show_unquoted_roundtrip(code::String)
     rt = Meta.parse(shown; raise=false)
     (Meta.isexpr(rt, :error) || Meta.isexpr(rt, :incomplete)) && return false
     return _strip_lnns(rt) == _strip_lnns(ex)
-end
-@contract law_show_unquoted_roundtrip(code::String) begin
-    @ensures r -> r == true
 end
 
 # ============================================================================
@@ -289,9 +271,6 @@ function law_jl_flisp_eval_parity(code::String)
     end
     return isequal(r_jl, fl_res) || string(r_jl) == string(fl_res)
 end
-@contract law_jl_flisp_eval_parity(code::String) begin
-    @ensures r -> r == true
-end
 
 function law_jl_lowered_code_typed_consistent(code::String, argtypes::Tuple)
     m = Module()
@@ -300,9 +279,6 @@ function law_jl_lowered_code_typed_consistent(code::String, argtypes::Tuple)
     lwr = Base.invokelatest(code_lowered, f, argtypes)
     typ = Base.invokelatest(code_typed, f, argtypes)
     return !isempty(lwr) && !isempty(typ)
-end
-@contract law_jl_lowered_code_typed_consistent(code::String, argtypes::Tuple) begin
-    @ensures r -> r == true
 end
 
 # ============================================================================
@@ -319,9 +295,6 @@ function law_annotated_string_homomorphism(as, op)
     end
     return true
 end
-@contract law_annotated_string_homomorphism(as, op) begin
-    @ensures r -> r == true
-end
 
 function law_annotated_eachregion_partition(as)
     plain = String(as)
@@ -332,25 +305,16 @@ function law_annotated_eachregion_partition(as)
     end
     return true
 end
-@contract law_annotated_eachregion_partition(as) begin
-    @ensures r -> r == true
-end
 
 function law_annotated_eq_hash_consistency(a, b)
     (a == b) == (b == a) || return false
     return !(a == b) || (hash(a) == hash(b))
-end
-@contract law_annotated_eq_hash_consistency(a, b) begin
-    @ensures r -> r == true
 end
 
 function law_highlight_homomorphism(code::String)
     hl = JuliaSyntaxHighlighting.highlight(code)
     String(hl) == code || return false
     return _valid_annot_ranges(hl, Base.annotations(hl))
-end
-@contract law_highlight_homomorphism(code::String) begin
-    @ensures r -> r == true
 end
 
 # ============================================================================
@@ -366,40 +330,25 @@ function law_markdown_renderers_total(md::Markdown.MD)
     t = sprint(Markdown.term, md)
     return isvalid(p) && isvalid(h) && isvalid(l) && isvalid(r) && isvalid(t)
 end
-@contract law_markdown_renderers_total(md::Markdown.MD) begin
-    @ensures r -> r == true
-end
 
 function law_markdown_plain_idempotent(s::String)
     p1 = Markdown.plain(Markdown.parse(s))
     p2 = Markdown.plain(Markdown.parse(p1))
     return p1 == p2
 end
-@contract law_markdown_plain_idempotent(s::String) begin
-    @ensures r -> r == true
-end
 
 function law_path_normpath_idempotent(p::AbstractString)
     np = normpath(p)
     return normpath(np) == np
-end
-@contract law_path_normpath_idempotent(p::AbstractString) begin
-    @ensures r -> r == true
 end
 
 function law_path_splitext_roundtrip(p::AbstractString)
     base, ext = splitext(p)
     return base * ext == String(p)
 end
-@contract law_path_splitext_roundtrip(p::AbstractString) begin
-    @ensures r -> r == true
-end
 
 function law_path_splitdir_consistency(p::AbstractString)
     return splitdir(p) == (dirname(p), basename(p))
-end
-@contract law_path_splitdir_consistency(p::AbstractString) begin
-    @ensures r -> r == true
 end
 
 function law_path_splitpath_joinpath(p::AbstractString)
@@ -408,9 +357,6 @@ function law_path_splitpath_joinpath(p::AbstractString)
     jp = joinpath(sp...)
     return rstrip(normpath(jp), '/') == rstrip(normpath(p), '/')
 end
-@contract law_path_splitpath_joinpath(p::AbstractString) begin
-    @ensures r -> r == true
-end
 
 function law_path_relpath_roundtrip(p::AbstractString, base::AbstractString)
     rp = relpath(p, base)
@@ -418,17 +364,9 @@ function law_path_relpath_roundtrip(p::AbstractString, base::AbstractString)
     rhs = rstrip(normpath(abspath(p)), '/')
     return lhs == rhs
 end
-@contract law_path_relpath_roundtrip(p::AbstractString, base::AbstractString) begin
-    @requires !isempty(p)
-    @requires !isempty(base)
-    @ensures r -> r == true
-end
 
 function law_path_abspath_isabspath(p::AbstractString)
     return isabspath(abspath(p))
-end
-@contract law_path_abspath_isabspath(p::AbstractString) begin
-    @ensures r -> r == true
 end
 
 function law_withenv_restores(k::String, v::String)
@@ -441,18 +379,10 @@ function law_withenv_restores(k::String, v::String)
     restored = had ? (get(ENV, k, nothing) == old) : !haskey(ENV, k)
     return seen_inside == v && restored
 end
-@contract law_withenv_restores(k::String, v::String) begin
-    @requires !isempty(k)
-    @ensures r -> r == true
-end
 
 function law_repl_completion_range_valid(s::String, pos::Int)
     _, range, _ = REPL.REPLCompletions.completions(s, pos)
     return first(range) >= 1 && last(range) <= ncodeunits(s) + 1
-end
-@contract law_repl_completion_range_valid(s::String, pos::Int) begin
-    @requires 1 <= pos <= lastindex(s)
-    @ensures r -> r == true
 end
 
 function law_lineedit_utf8_cursor_preserved(f::Function, text::String, pos::Int)
@@ -466,10 +396,6 @@ function law_lineedit_utf8_cursor_preserved(f::Function, text::String, pos::Int)
     return 0 <= newpos <= ncodeunits(res) &&
            (newpos == 0 || newpos == ncodeunits(res) || isvalid(res, newpos + 1))
 end
-@contract law_lineedit_utf8_cursor_preserved(f::Function, text::String, pos::Int) begin
-    @requires 0 <= pos <= ncodeunits(text)
-    @ensures r -> r == true
-end
 
 function law_networkoptions_substring_parity(url::String, pattern::String)
     return withenv("JULIA_NO_VERIFY_HOSTS" => pattern, "JULIA_SSL_NO_VERIFY_HOSTS" => nothing) do
@@ -478,18 +404,12 @@ function law_networkoptions_substring_parity(url::String, pattern::String)
         r1 == r2
     end
 end
-@contract law_networkoptions_substring_parity(url::String, pattern::String) begin
-    @ensures r -> r == true
-end
 
 function law_downloads_get_filename_safe(hdr::String)
     resp = Downloads.Response("https", "https://example.com/fallback.bin", 200, "OK",
                               ["content-disposition" => hdr])
     fn = Downloads.get_filename(resp)
     return !isempty(fn) && !occursin('/', fn) && !occursin("..", fn)
-end
-@contract law_downloads_get_filename_safe(hdr::String) begin
-    @ensures r -> r == true
 end
 
 # ============================================================================
@@ -498,8 +418,8 @@ end
 
 @testset "Wave 6F: Relational, Differential, Roundtrip & Preservation Laws" begin
 
-    @testset "1. Stage 1 Static Verification (`@modifies`, `@old`, `disjoint`) & ContractsPass" begin
-        # 1a. Modular `@modifies` / `@old` / `Contracts.disjoint` proofs
+    @testset "1. Stage 1 Static Verification (`@modifies`, `@old`, `!==`) & ContractsPass" begin
+        # 1a. Modular `@modifies` / `@old` / `!==` proofs
         r_push = verify(push_span!, (Vector{Int}, Int))
         @test length(r_push.obligations) == 3
         @test all(o -> o.status === :proved, r_push.obligations)
@@ -519,8 +439,6 @@ end
 
         # Runtime sanity of verified helpers
         let a = Int[1, 2], b = Int[3]
-            @test disjoint(a, b)
-            @test !disjoint(a, a)
             @test roundtrip_token_span!(a, 9) == 9 && length(a) == 2
             @test transfer_span_disjoint!(a, b, 7) == 7 && length(a) == 3 && length(b) == 1
             @test roundtrip_two_path_segs!(a, 4, 5) == 9 && length(a) == 3

@@ -12,15 +12,65 @@ using ..Compiler: IRCode, CFG, BasicBlock, SSAValue, Argument, PhiNode, PiNode,
                   Effects, ALWAYS_TRUE, ALWAYS_FALSE, NOUB_IF_NOINBOUNDS,
                   IR_FLAG_INBOUNDS, IR_FLAG_EFFECT_FREE, has_flag, block_for_inst,
                   argextype, singleton_type, widenconst, get_ci_mi, decode_effects,
-                  construct_domtree, dominates, NativeInterpreter, userefs
+                  construct_domtree, dominates, NativeInterpreter, AbstractInterpreter,
+                  CachedMethodTable, InternalMethodTable, InferenceCache,
+                  InferenceParams, OptimizationParams, CallInfo, hasgenerator,
+                  may_invoke_generator, is_stmt_inline, userefs
+using ..Compiler: Compiler as CC
 using ..IRShow: buildLineInfoNode
 
 @inline _contracts_mod() = Base.Experimental.Contracts
 
+struct _VerifyCacheOwner end
+
+struct _VerifyInterpreter <: AbstractInterpreter
+    world::UInt
+    method_table::CachedMethodTable{InternalMethodTable}
+    inf_cache::InferenceCache
+    inf_params::InferenceParams
+    opt_params::OptimizationParams
+end
+
+function _VerifyInterpreter(world::UInt = Base.get_world_counter())
+    curr_max_world = Base.get_world_counter()
+    if world == typemax(UInt)
+        world = curr_max_world
+    end
+    mt = CachedMethodTable(InternalMethodTable(world))
+    return _VerifyInterpreter(world, mt, InferenceCache(), InferenceParams(), OptimizationParams())
+end
+
+CC.InferenceParams(interp::_VerifyInterpreter) = interp.inf_params
+CC.OptimizationParams(interp::_VerifyInterpreter) = interp.opt_params
+CC.get_inference_world(interp::_VerifyInterpreter) = interp.world
+CC.get_inference_cache(interp::_VerifyInterpreter) = interp.inf_cache
+CC.cache_owner(::_VerifyInterpreter) = _VerifyCacheOwner()
+CC.method_table(interp::_VerifyInterpreter) = interp.method_table
+CC.may_discard_trees(::_VerifyInterpreter) = false
+
+# Treat `@axiom` methods as modular `:invoke` boundaries during static `verify` so
+# ground-truth Base mutators (`Base._push!`, `Base.pop!`, `Base.empty!`, etc.) are
+# consumed via their `@axiom` specs instead of exposing internal `@inbounds` loops.
+function CC.src_inlining_policy(interp::_VerifyInterpreter, mi::Core.MethodInstance,
+                                @nospecialize(src), @nospecialize(info::CallInfo), stmt_flag::UInt32)
+    if mi.def isa Method
+        if hasgenerator(mi) && !may_invoke_generator(mi)
+            return false
+        end
+        if isdefined(Base.Experimental, :Contracts) && !is_stmt_inline(stmt_flag)
+            cmeta = _contracts_mod().contract_of(mi.def::Method; world=interp.world)
+            if cmeta !== nothing && cmeta.is_axiom
+                return false
+            end
+        end
+    end
+    return CC.src_inlining_policy(interp, src, info, stmt_flag)
+end
+
 function _get_ircode(@nospecialize(f), @nospecialize(argtypes::Tuple);
                      optimize_until::Union{Int, String, Nothing}=nothing,
                      world::UInt=Base.get_world_counter())
-    return Base.code_ircode(f, argtypes; interp=NativeInterpreter(world), optimize_until=optimize_until)
+    return Base.code_ircode(f, argtypes; interp=_VerifyInterpreter(world), optimize_until=optimize_until)
 end
 
 function _get_effects(@nospecialize(f), @nospecialize(argtypes::Tuple))
@@ -341,7 +391,7 @@ mutable struct FactState
     diffs::Dict{Tuple{AbstractTerm, AbstractTerm}, Int64}   # (a, b) => c means a - b <= c
     elem_bounds::Dict{AbstractTerm, ElemBound}
     non_aliasing::Set{Tuple{AbstractTerm, AbstractTerm}}
-    disjoint_mem::Set{Tuple{AbstractTerm, AbstractTerm}}  # resize-stable disjointness (`Contracts.disjoint`)
+    not_egal::Set{Tuple{AbstractTerm, AbstractTerm}}      # object-identity `a !== b` on Arrays/Memory (immutable across resizes)
     h_size::Int
     h_data::Dict{Any, Int}
     lost_facts::Vector{LostFact}
@@ -413,7 +463,7 @@ function _copy_state(st::FactState)
         copy(st.diffs),
         copy(st.elem_bounds),
         copy(st.non_aliasing),
-        copy(st.disjoint_mem),
+        copy(st.not_egal),
         st.h_size,
         copy(st.h_data),
         copy(st.lost_facts),
@@ -732,19 +782,18 @@ function _proves_inbounds(st::FactState, idx::AbstractTerm, len::AbstractTerm)
     return _proves_ge(st, idx, Int64(1)) && _proves_le(st, idx, len)
 end
 
-function _is_disjoint_mem(st::FactState, a::AbstractTerm, b::AbstractTerm)
+function _is_not_egal(st::FactState, a::AbstractTerm, b::AbstractTerm)
     a = _canon(st, a)
     b = _canon(st, b)
     a == b && return false
-    return (a, b) in st.disjoint_mem || (b, a) in st.disjoint_mem
+    return (a, b) in st.not_egal || (b, a) in st.not_egal
 end
 
 function _is_non_aliasing(st::FactState, a::AbstractTerm, b::AbstractTerm)
     a = _canon(st, a)
     b = _canon(st, b)
     a == b && return false
-    return (a, b) in st.non_aliasing || (b, a) in st.non_aliasing ||
-           (a, b) in st.disjoint_mem || (b, a) in st.disjoint_mem
+    return (a, b) in st.non_aliasing || (b, a) in st.non_aliasing
 end
 
 # Type- & field-split heap update on element write to `arr` of element type `elT`
@@ -782,9 +831,9 @@ function _havoc_all_heap!(st::FactState, line::Int, reason::String)
     for k in keys(st.h_data)
         st.h_data[k] = st.h_data[k] + 1
     end
-    # `:ref` of mutable Vectors may change on opaque writes, so clear non-aliasing & disjoint pairs too!
+    # `:ref` of mutable Vectors may change on opaque writes, so clear `!mightalias` pairs!
+    # (`st.not_egal` tracks object identity `a !== b`, which is immutable across all heap writes.)
     empty!(st.non_aliasing)
-    empty!(st.disjoint_mem)
     for (k, eb) in collect(st.elem_bounds)
         delete!(st.elem_bounds, k)
         push!(st.lost_facts, LostFact(eb.desc, eb.established_line, line, reason))
@@ -819,9 +868,14 @@ end
 
 # Framed heap havoc for a call with verified/axiomatized `@modifies mod_terms`:
 # Advances `h_size` and `h_data` so any potentially-aliasing array is safely havoc'd,
-# while preserving lengths, dimensions, non-aliasing pairs, and element bounds for
-# arrays provably non-aliasing with every term in `mod_terms`.
-function _havoc_with_modifies!(st::FactState, mod_terms::Vector{AbstractTerm}, line::Int, reason::String)
+# while preserving:
+# - lengths/dims of any `Array`/`GenericMemory` `cw` provably `cw !== cm` for every
+#   modified `Array`/`GenericMemory` `cm` (distinct `Array` structs have distinct `:size` fields),
+# - `elem_bounds` on `ck` ONLY when `ck`'s bounds rewrite through preserved lengths AND either
+#   `size_only` is true or for every `cm`, `!Base.mightalias(ck, cm)` AND `length(cm) >= 1`
+#   (preventing empty-vector shared-Memory aliasing via `Base.wrap(Array, mem, 0)`).
+function _havoc_with_modifies!(st::FactState, mod_terms::Vector{AbstractTerm}, line::Int, reason::String;
+                               all_mods_arr_mem::Bool=true, size_only::Bool=false)
     old_h_size = st.h_size
     cmods = AbstractTerm[_canon(st, m) for m in mod_terms]
 
@@ -839,44 +893,81 @@ function _havoc_with_modifies!(st::FactState, mod_terms::Vector{AbstractTerm}, l
         _collect_arr_terms_at_hsize!(cand_arrs, cand_dims, st, eb.lo, old_h_size)
         _collect_arr_terms_at_hsize!(cand_arrs, cand_dims, st, eb.hi, old_h_size)
     end
-    for (a, b) in st.disjoint_mem
+    for (a, b) in st.not_egal
         push!(cand_arrs, _canon(st, a))
         push!(cand_arrs, _canon(st, b))
     end
 
-    # SOUNDNESS: ONLY resize-stable `disjoint_mem` pairs (never `Base.mightalias`, which returns
-    # `false` for `mightalias(z, z)` on empty `z`!) may survive a resize or frame `@modifies`.
-    preserved = Set{AbstractTerm}()
-    for cw in cand_arrs
-        all_disjoint = true
-        for cm in cmods
-            if !_is_disjoint_mem(st, cw, cm)
-                all_disjoint = false
-                break
+    # SOUNDNESS: ONLY `a !== b` between `Array`/`GenericMemory` targets preserves `length`/`size`
+    # across resizes (never `Base.mightalias`, which returns `false` on `mightalias(Int[], Int[])`!).
+    preserved_len = Set{AbstractTerm}()
+    if all_mods_arr_mem || isempty(cmods)
+        for cw in cand_arrs
+            all_distinct = true
+            for cm in cmods
+                if !_is_not_egal(st, cw, cm)
+                    all_distinct = false
+                    break
+                end
             end
+            all_distinct && push!(preserved_len, cw)
         end
-        all_disjoint && push!(preserved, cw)
     end
 
-    old_disjoint_mem = copy(st.disjoint_mem)
+    # SOUNDNESS: `elem_bounds` on `ck` survives a resizing `@modifies` ONLY if for every `cm`,
+    # `!Base.mightalias(ck, cm)` AND `length(cm) >= 1` held BEFORE the call (or `size_only`).
+    preserved_elems = Set{AbstractTerm}()
+    if all_mods_arr_mem || isempty(cmods)
+        for (k, _) in st.elem_bounds
+            ck = _canon(st, k)
+            if isempty(cmods)
+                push!(preserved_elems, ck)
+            elseif size_only
+                (ck in preserved_len) && push!(preserved_elems, ck)
+            else
+                ok = true
+                for cm in cmods
+                    if !(_is_non_aliasing(st, ck, cm) && _proves_ge(st, LenTerm(cm, old_h_size), Int64(1)))
+                        ok = false
+                        break
+                    end
+                end
+                ok && push!(preserved_elems, ck)
+            end
+        end
+    end
+
+    old_non_aliasing = copy(st.non_aliasing)
     old_elem_bounds = copy(st.elem_bounds)
 
     st.h_size += 1
     for k in keys(st.h_data)
         st.h_data[k] = st.h_data[k] + 1
     end
-    # Clear `mightalias`-only pairs on any `h_size` advance!
-    empty!(st.non_aliasing)
-    # Keep a `disjoint_mem` pair `(a, b)` ONLY if at least one member is in `preserved` (unmodified);
-    # two simultaneously modified targets could both be assigned the same fresh `Memory`!
-    empty!(st.disjoint_mem)
-    for (a, b) in old_disjoint_mem
-        if (_canon(st, a) in preserved) || (_canon(st, b) in preserved)
-            push!(st.disjoint_mem, (a, b))
+    # Clear `mightalias` pairs whenever any target is modified, retaining `(a, b)` ONLY when:
+    # - neither `a` nor `b` was modified (`a_unmod && b_unmod`), OR
+    # - exactly one of `a`, `b` is unmodified AND BOTH were provably non-empty (`length >= 1`)
+    #   before the call (guaranteeing `!Base.mightalias` proved disjoint backing `Memory`s, and
+    #   `@modifies` promises no new memory sharing with unmodified arrays).
+    # `st.not_egal` (`a !== b`) is object identity and stays valid across all mutations!
+    if !isempty(cmods)
+        empty!(st.non_aliasing)
+        if all_mods_arr_mem
+            for (a, b) in old_non_aliasing
+                ca, cb = _canon(st, a), _canon(st, b)
+                a_unmod = ca in preserved_len
+                b_unmod = cb in preserved_len
+                if (a_unmod && b_unmod) ||
+                   ((a_unmod || b_unmod) &&
+                    _proves_ge(st, LenTerm(ca, old_h_size), Int64(1)) &&
+                    _proves_ge(st, LenTerm(cb, old_h_size), Int64(1)))
+                    push!(st.non_aliasing, (a, b))
+                end
+            end
         end
     end
 
-    for cw in preserved
+    for cw in preserved_len
         old_lt = LenTerm(cw, old_h_size)
         new_lt = LenTerm(cw, st.h_size)
         lo, hi = _get_interval(st, old_lt)
@@ -884,7 +975,7 @@ function _havoc_with_modifies!(st::FactState, mod_terms::Vector{AbstractTerm}, l
         _add_eq!(st, new_lt, old_lt)
     end
     for (cw, d) in cand_dims
-        if cw in preserved
+        if cw in preserved_len
             old_dt = DimTerm(cw, d, old_h_size)
             new_dt = DimTerm(cw, d, st.h_size)
             lo, hi = _get_interval(st, old_dt)
@@ -896,9 +987,9 @@ function _havoc_with_modifies!(st::FactState, mod_terms::Vector{AbstractTerm}, l
     empty!(st.elem_bounds)
     for (k, eb) in old_elem_bounds
         ck = _canon(st, k)
-        if ck in preserved
-            nlo = _rewrite_preserved_term(st, eb.lo, old_h_size, preserved)
-            nhi = _rewrite_preserved_term(st, eb.hi, old_h_size, preserved)
+        if ck in preserved_elems
+            nlo = _rewrite_preserved_term(st, eb.lo, old_h_size, preserved_len)
+            nhi = _rewrite_preserved_term(st, eb.hi, old_h_size, preserved_len)
             if nlo !== nothing && nhi !== nothing
                 st.elem_bounds[ck] = ElemBound(nlo, nhi, st.h_size, _data_ver(st, eb.elem_type),
                                                eb.elem_type, eb.established_line, eb.desc)
@@ -944,8 +1035,20 @@ function _lift_hsize_for_join(s_low::FactState, s_high::FactState)
     return lifted
 end
 
+function _lift_bound_term_for_join(t::AbstractTerm, from_h::Int, to_h::Int)
+    from_h == to_h && return t
+    if t isa LenTerm && t.h_size == from_h
+        return LenTerm(t.arr, to_h)
+    elseif t isa DimTerm && t.h_size == from_h
+        return DimTerm(t.arr, t.dim, to_h)
+    end
+    return t
+end
+
 # Conservative join (intersection of facts) of two FactStates at a CFG merge point
 function _join_states(s1::FactState, s2::FactState)
+    h1_orig = s1.h_size
+    h2_orig = s2.h_size
     if s1.h_size < s2.h_size
         s1 = _lift_hsize_for_join(s1, s2)
     elseif s2.h_size < s1.h_size
@@ -985,16 +1088,25 @@ function _join_states(s1::FactState, s2::FactState)
     for (k, eb1) in s1.elem_bounds
         if haskey(s2.elem_bounds, k)
             eb2 = s2.elem_bounds[k]
-            if eb1.lo == eb2.lo && eb1.hi == eb2.hi && eb1.h_size == eb2.h_size && eb1.h_data == eb2.h_data
-                out.elem_bounds[k] = eb1
+            if eb1.elem_type == eb2.elem_type &&
+               eb1.h_size == h1_orig && eb1.h_data == _data_ver(s1, eb1.elem_type) &&
+               eb2.h_size == h2_orig && eb2.h_data == _data_ver(s2, eb2.elem_type)
+                lo1 = _lift_bound_term_for_join(eb1.lo, h1_orig, out.h_size)
+                hi1 = _lift_bound_term_for_join(eb1.hi, h1_orig, out.h_size)
+                lo2 = _lift_bound_term_for_join(eb2.lo, h2_orig, out.h_size)
+                hi2 = _lift_bound_term_for_join(eb2.hi, h2_orig, out.h_size)
+                if lo1 == lo2 && hi1 == hi2
+                    out.elem_bounds[k] = ElemBound(lo1, hi1, out.h_size, _data_ver(out, eb1.elem_type),
+                                                   eb1.elem_type, eb1.established_line, eb1.desc)
+                end
             end
         end
     end
     for p in s1.non_aliasing
         p in s2.non_aliasing && push!(out.non_aliasing, p)
     end
-    for p in s1.disjoint_mem
-        p in s2.disjoint_mem && push!(out.disjoint_mem, p)
+    for p in s1.not_egal
+        p in s2.not_egal && push!(out.not_egal, p)
     end
     # Only keep bool_exprs and int_phi_branches that agree across both branches
     for (k, v1) in s1.bool_exprs
@@ -1059,12 +1171,12 @@ function _import_pure_facts!(dst::FactState, src::FactState)
             dst.elem_bounds[k] = eb
         end
     end
+    for p in src.not_egal
+        push!(dst.not_egal, p)
+    end
     if src.h_size == dst.h_size
         for p in src.non_aliasing
             push!(dst.non_aliasing, p)
-        end
-        for p in src.disjoint_mem
-            push!(dst.disjoint_mem, p)
         end
     end
     return dst
@@ -1365,7 +1477,7 @@ function _constraint_is_exportable(cf)
         return _constraint_is_exportable(cf[2]) && _constraint_is_exportable(cf[3])
     elseif k === :not
         return _constraint_is_exportable(cf[2])
-    elseif k === :le || k === :lt || k === :eq || k === :mightalias || k === :disjoint ||
+    elseif k === :le || k === :lt || k === :eq || k === :mightalias || k === :egal_arr ||
            k === :checkbounds_arr || k === :checkbounds_scalar
         return _is_exportable_term(cf[2]) && _is_exportable_term(cf[3])
     elseif k === :le_off || k === :lt_off || k === :eq_off
@@ -1603,11 +1715,11 @@ function _analyze_predicate_ir(pir::IRCode, arg_names::Dict{Int, Symbol}, line::
                _is_array_or_memory_type(pir, args[1]) && _is_array_or_memory_type(pir, args[2])
                 p_bool[i] = (:mightalias, t1, t2, 0)
             end
-        elseif callee === _contracts_mod().disjoint && length(args) == 2
-            t1, t2 = map_val(args[1]), map_val(args[2])
-            if t1 !== nothing && t2 !== nothing &&
+        elseif (callee === Core.:(===) || callee === Base.:(!==)) && length(args) == 2 &&
                _is_array_or_memory_type(pir, args[1]) && _is_array_or_memory_type(pir, args[2])
-                p_bool[i] = (:disjoint, t1, t2, 0)
+            t1, t2 = map_val(args[1]), map_val(args[2])
+            if t1 !== nothing && t2 !== nothing
+                p_bool[i] = callee === Core.:(===) ? (:egal_arr, t1, t2) : (:not, (:egal_arr, t1, t2))
             end
         elseif (callee === Base.:(!) || callee === Base.Intrinsics.not_int) && length(args) == 1
             if args[1] isa SSAValue && haskey(p_bool, args[1].id)
@@ -1779,11 +1891,11 @@ function _export_state_facts!(dst::FactState, src::FactState, ret_term::Union{Ab
         sb = _subst_term(b, ret_term, arg_map, dst.h_size, old_h_size)
         (sa !== nothing && sb !== nothing && sa != sb) && push!(dst.non_aliasing, (_canon(dst, sa), _canon(dst, sb)))
     end
-    for (a, b) in src.disjoint_mem
+    for (a, b) in src.not_egal
         (_is_exportable_term(a) && _is_exportable_term(b)) || continue
         sa = _subst_term(a, ret_term, arg_map, dst.h_size, old_h_size)
         sb = _subst_term(b, ret_term, arg_map, dst.h_size, old_h_size)
-        (sa !== nothing && sb !== nothing && sa != sb) && push!(dst.disjoint_mem, (_canon(dst, sa), _canon(dst, sb)))
+        (sa !== nothing && sb !== nothing && sa != sb) && push!(dst.not_egal, (_canon(dst, sa), _canon(dst, sb)))
     end
     return dst
 end
@@ -1820,6 +1932,10 @@ function _proves_constraint(st::FactState, cf, ret_term::Union{AbstractTerm, Not
             sa = _subst_term(inner[2], ret_term, arg_map, st.h_size)
             sb = _subst_term(inner[3], ret_term, arg_map, st.h_size)
             return sa !== nothing && sb !== nothing && _is_non_aliasing(st, sa, sb)
+        elseif inner[1] === :egal_arr
+            sa = _subst_term(inner[2], ret_term, arg_map, st.h_size)
+            sb = _subst_term(inner[3], ret_term, arg_map, st.h_size)
+            return sa !== nothing && sb !== nothing && _is_not_egal(st, sa, sb)
         end
         return false
     elseif k === :le
@@ -1863,10 +1979,6 @@ function _proves_constraint(st::FactState, cf, ret_term::Union{AbstractTerm, Not
         c, ovf1 = Base.Checked.sub_with_overflow(o2, o1)
         nc, ovf2 = Base.Checked.sub_with_overflow(o1, o2)
         return !ovf1 && !ovf2 && _proves_diff(st, sa, sb, c) && _proves_diff(st, sb, sa, nc)
-    elseif k === :disjoint
-        sa = _subst_term(cf[2], ret_term, arg_map, st.h_size)
-        sb = _subst_term(cf[3], ret_term, arg_map, st.h_size)
-        return sa !== nothing && sb !== nothing && _is_disjoint_mem(st, sa, sb)
     elseif k === :checkbounds_arr
         stgt = _subst_term(cf[2], ret_term, arg_map, st.h_size)
         sidx = _subst_term(cf[3], ret_term, arg_map, st.h_size)
@@ -2039,11 +2151,10 @@ function _apply_bool_fact!(st::FactState, fact, truth::Bool, line::Int, desc::St
         if !truth && hs == st.h_size && a != b
             push!(st.non_aliasing, (a, b))
         end
-    elseif kind === :disjoint
-        a, b, hs = _canon(st, fact[2]), _canon(st, fact[3]), fact[4]
-        if truth && hs == st.h_size && a != b
-            push!(st.disjoint_mem, (a, b))
-            push!(st.non_aliasing, (a, b))
+    elseif kind === :egal_arr
+        a, b = _canon(st, fact[2]), _canon(st, fact[3])
+        if !truth && a != b
+            push!(st.not_egal, (a, b))
         end
     end
     return st
@@ -2672,7 +2783,11 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
             exact_sub = false
             exact_lo = typemin(Int64)
             exact_hi = typemax(Int64)
-            if !o1 && !o2
+            if t2_le_t1 && _proves_le(st, t1, t2)
+                exact_sub = true
+                exact_lo = Int64(0)
+                exact_hi = Int64(0)
+            elseif !o1 && !o2
                 exact_sub = true
                 exact_lo = t2_le_t1 ? max(rlo, Int64(0)) : rlo
                 exact_hi = rhi
@@ -3014,7 +3129,15 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
         elseif _is_int64(ir, args[1]) && _is_int64(ir, args[2])
             t1, t2 = _val_to_term(args[1]), _val_to_term(args[2])
             t1 !== nothing && t2 !== nothing && (st.bool_exprs[idx] = (:eq, _canon(st, t1), _canon(st, t2)))
+        elseif callee === Core.:(===) && _is_array_or_memory_type(ir, args[1]) && _is_array_or_memory_type(ir, args[2])
+            t1, t2 = _val_to_term(args[1]), _val_to_term(args[2])
+            t1 !== nothing && t2 !== nothing && (st.bool_exprs[idx] = (:egal_arr, _canon(st, t1), _canon(st, t2)))
         end
+        return st
+    elseif callee === Base.:(!==) && length(args) == 2 &&
+           _is_array_or_memory_type(ir, args[1]) && _is_array_or_memory_type(ir, args[2])
+        t1, t2 = _val_to_term(args[1]), _val_to_term(args[2])
+        t1 !== nothing && t2 !== nothing && (st.bool_exprs[idx] = (:not, (:egal_arr, _canon(st, t1), _canon(st, t2))))
         return st
     elseif callee === Base.Intrinsics.not_int && length(args) == 1 && args[1] isa SSAValue
         if haskey(st.bool_exprs, args[1].id)
@@ -3028,13 +3151,6 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
         if t1 !== nothing && t2 !== nothing &&
            _is_array_or_memory_type(ir, args[1]) && _is_array_or_memory_type(ir, args[2])
             st.bool_exprs[idx] = (:mightalias, _canon(st, t1), _canon(st, t2), st.h_size)
-        end
-        return st
-    elseif callee === _contracts_mod().disjoint && length(args) == 2
-        t1, t2 = _val_to_term(args[1]), _val_to_term(args[2])
-        if t1 !== nothing && t2 !== nothing &&
-           _is_array_or_memory_type(ir, args[1]) && _is_array_or_memory_type(ir, args[2])
-            st.bool_exprs[idx] = (:disjoint, _canon(st, t1), _canon(st, t2), st.h_size)
         end
         return st
     elseif callee === Base.checkbounds && length(args) == 3
@@ -3138,6 +3254,7 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
 
     # Check whether callee has an established `@modifies` frame at this call site
     callee_mod_terms = nothing
+    callee_mod_all_arr_mem = true
     if all_callee_req_proved && invoke_cmeta !== nothing && invoke_cmeta.modifies !== nothing
         mod_est = invoke_cmeta.is_axiom
         if !mod_est
@@ -3160,15 +3277,27 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
         if mod_est
             mterms = AbstractTerm[]
             all_mapped = true
+            all_arr_mem = true
             for k in invoke_cmeta.modifies
                 mt = get(invoke_arg_map, k, nothing)
                 if mt === nothing
                     all_mapped = false
                     break
                 end
+                if 1 <= k - 1 <= length(invoke_pred_argtypes)
+                    pT = invoke_pred_argtypes[k - 1]
+                    if !(pT isa Type && (pT <: Array || pT <: GenericMemory))
+                        all_arr_mem = false
+                    end
+                else
+                    all_arr_mem = false
+                end
                 push!(mterms, mt)
             end
-            all_mapped && (callee_mod_terms = mterms)
+            if all_mapped
+                callee_mod_terms = mterms
+                callee_mod_all_arr_mem = all_arr_mem
+            end
         end
     end
 
@@ -3192,10 +3321,12 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
     elseif eff_kind === :havoc
         if setfield_vec_term !== nothing
             _havoc_with_modifies!(st, AbstractTerm[setfield_vec_term], ln,
-                                  "setfield!(:size) at line $ln modifies $(_term_name(st, setfield_vec_term))")
+                                  "setfield!(:size) at line $ln modifies $(_term_name(st, setfield_vec_term))";
+                                  all_mods_arr_mem=true, size_only=true)
         elseif callee_mod_terms !== nothing
             _havoc_with_modifies!(st, callee_mod_terms, ln,
-                                  "$info at line $ln modifies declared `@modifies` target(s)")
+                                  "$info at line $ln modifies declared `@modifies` target(s)";
+                                  all_mods_arr_mem=callee_mod_all_arr_mem, size_only=false)
         else
             _havoc_all_heap!(st, ln, "$info at line $ln is not effect_free and may mutate memory")
             if callee !== nothing && string(callee) == "threading_run"
@@ -3650,8 +3781,19 @@ function _analyze_ircode(ir::IRCode, m::Union{Method, Nothing}, argtypes::Tuple,
     arg_terms = ArgTerm[ArgTerm(i) for i in 2:length(ir.argtypes)]
     warnings = String[]
 
-    # 1. Initialize entry FactState + ingest own `@requires` (soundly!)
+    # 1. Initialize entry FactState + seed type-disjoint `a !== b` pairs + ingest own `@requires`
     entry_state = FactState(arg_names)
+    for i in 2:length(ir.argtypes)
+        ti = widenconst(ir.argtypes[i])
+        (ti isa Type && (ti <: Array || ti <: GenericMemory)) || continue
+        for j in (i + 1):length(ir.argtypes)
+            tj = widenconst(ir.argtypes[j])
+            (tj isa Type && (tj <: Array || tj <: GenericMemory)) || continue
+            if !CC.hasintersect(ti, tj)
+                push!(entry_state.not_egal, (ArgTerm(i), ArgTerm(j)))
+            end
+        end
+    end
     own_meta = own_meta_override !== nothing ? own_meta_override :
                (m !== nothing ? cmod.contract_of(m; world=world) : nothing)
     if for_codegen && own_meta !== nothing && !own_meta.is_axiom && m !== nothing &&

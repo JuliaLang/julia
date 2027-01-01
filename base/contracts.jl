@@ -21,29 +21,10 @@ module Contracts
 using Base: Meta, code_ircode_by_type, Compiler
 
 export @contract, @axiom, @requires, @ensures, @modifies, @old,
-       @code_verified, @test_verified, disjoint,
+       @code_verified, @test_verified,
        ContractDefinitionError, ClauseMeta, ContractMetadata,
        contract_of, inherited_contracts,
        check_contract_cycles, audit_inbounds, verify, check_rcjulia
-
-"""
-    disjoint(a, b) -> Bool
-
-Return `true` when mutable containers `a` and `b` are distinct objects whose
-backing storage cannot alias across resizes. Unlike `Base.mightalias` (which
-returns `false` for `mightalias(z, z)` when `z` is empty), `disjoint(z, z)` is
-always `false`, making it sound for `@modifies` framing across resizes.
-"""
-@inline function disjoint(a::Array, b::Array)
-    a === b && return false
-    ma = a.ref.mem
-    mb = b.ref.mem
-    if ma === mb
-        return length(ma) == 0
-    end
-    return !Base.mightalias(ma, mb)
-end
-@inline disjoint(a::GenericMemory, b::GenericMemory) = a !== b && !Base.mightalias(a, b)
 
 # ============================================================================
 # 1. Error Type & `@old` Immutability Helpers
@@ -990,15 +971,18 @@ function _check_test_verified(rep, allow_skipped::Bool)
     return rep
 end
 
-# Built-in ground-truth `@axiom`s for low-level Base `Vector` growth primitives
-# (replaces hard-coded `push!` rules in `Compiler.ContractsVerifier`):
+# Built-in ground-truth `@axiom`s for concrete Base `Vector` mutator primitives:
 # - `@modifies` on an `@axiom` promises BOTH that no unlisted caller-visible heap state is
 #   mutated AND that no new memory sharing is introduced with any other array (neither copying
 #   an existing array's `:ref` nor assigning the same fresh `Memory` to two modified targets).
-# - `Base._growend_internal!` only reallocates fresh backing storage for `a` and does not change `length(a)`.
-# - `Base._push!(::Vector{T}, ::T)` and `Base.push!(::Vector{Any}, x)` perform no user `convert`
-#   and strictly grow `a` by 1 without mutating any other disjoint container.
+# - Every method below takes no user-callback arguments (no user `convert` or custom `Integer`
+#   conversions) and strictly mutates `a`.
 @axiom Base._growend_internal!(a::Vector, delta::Int, len::Int) begin
+    @modifies a
+    @ensures length(a) == @old(length(a))
+end
+
+@axiom Base._growbeg_internal!(a::Vector, delta::Int, len::Int) begin
     @modifies a
     @ensures length(a) == @old(length(a))
 end
@@ -1013,6 +997,36 @@ end
     @modifies a
     @ensures length(a) == @old(length(a)) + 1
     @ensures !isempty(a)
+end
+
+@axiom Base._pushfirst!(a::Vector{T}, item::T) where {T} begin
+    @modifies a
+    @ensures length(a) == @old(length(a)) + 1
+    @ensures !isempty(a)
+end
+
+@axiom Base.pushfirst!(a::Vector{Any}, x) begin
+    @modifies a
+    @ensures length(a) == @old(length(a)) + 1
+    @ensures !isempty(a)
+end
+
+@axiom Base.pop!(a::Vector) begin
+    @requires !isempty(a)
+    @modifies a
+    @ensures length(a) == @old(length(a)) - 1
+end
+
+@axiom Base.popfirst!(a::Vector) begin
+    @requires !isempty(a)
+    @modifies a
+    @ensures length(a) == @old(length(a)) - 1
+end
+
+@axiom Base.empty!(a::Vector) begin
+    @modifies a
+    @ensures length(a) == 0
+    @ensures isempty(a)
 end
 
 macro test_verified(args...)

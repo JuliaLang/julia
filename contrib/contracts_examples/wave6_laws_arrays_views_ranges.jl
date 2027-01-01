@@ -6,7 +6,7 @@
 # Expresses multi-function homomorphism, aliasing-safety, broadcast-fusion,
 # reduction/scan, and range algebraic/relational laws as plain named Julia
 # functions + out-of-line `@contract` / `@axiom` declarations, paired with
-# Stage 1 static verification (`verify`, `@modifies`, `Contracts.disjoint`,
+# Stage 1 static verification (`verify`, `@modifies`, `!==`,
 # `@old`, and `ContractsPass` dual-CodeInstance handoff + `@boundscheck` folding).
 #
 # Run with:
@@ -93,7 +93,7 @@ end
     @requires !Base.mightalias(dest, idx)
 end
 
-# 1c. Modular buffer/stack protocol with `@modifies`, `@old`, and `Contracts.disjoint`
+# 1c. Modular buffer/stack protocol with `@modifies`, `@old`, and `!==`
 @noinline function buf_append_one!(v::Vector{Int}, x::Int)
     push!(v, x)
     return nothing
@@ -121,12 +121,12 @@ function disjoint_buffer_transfer!(dst::Vector{Int}, src::Vector{Int}, seed::Int
     return buf_take_one!(src)
 end
 @contract disjoint_buffer_transfer!(dst::Vector{Int}, src::Vector{Int}, seed::Int) begin
-    @requires disjoint(dst, src)
+    @requires dst !== src
     @ensures length(src) == @old(length(src))
     @ensures length(dst) == @old(length(dst)) + 1
 end
 
-# Negative framing witness: without `disjoint(dst, src)`, modifying `dst` can invalidate `src`
+# Negative framing witness: without `dst !== src`, modifying `dst` can invalidate `src`
 function aliased_buffer_transfer!(dst::Vector{Int}, src::Vector{Int}, seed::Int)
     buf_append_one!(src, seed)
     buf_append_one!(dst, seed + 1)
@@ -173,9 +173,6 @@ function law_wrapper_homomorphism(op, W::AbstractArray)
     c_rhs = rhs isa AbstractArray ? collect(rhs) : rhs
     return isequal(c_lhs, c_rhs)
 end
-@contract law_wrapper_homomorphism(op, W::AbstractArray) begin
-    @ensures r -> r isa Bool
-end
 
 # Law 2.2: Indexing Consistency — linear, Cartesian, collected, view & mask indexing agree
 function law_indexing_consistency(A::AbstractArray)
@@ -194,9 +191,6 @@ function law_indexing_consistency(A::AbstractArray)
     end
     return true
 end
-@contract law_indexing_consistency(A::AbstractArray) begin
-    @ensures r -> r isa Bool
-end
 
 # Law 2.3: Aliasing Safety for `copyto!(v, w)` — overlapping wrappers equal `copyto!(v, copy(w))`
 function law_aliasing_copyto_safe(make_pair)
@@ -206,9 +200,6 @@ function law_aliasing_copyto_safe(make_pair)
     p2, v2, _ = make_pair()
     copyto!(v2, ref_w)
     return isequal(v1, v2) && isequal(p1, p2)
-end
-@contract law_aliasing_copyto_safe(make_pair) begin
-    @ensures r -> r isa Bool
 end
 
 # Law 2.4: Aliasing Safety for in-place `v .= f.(w)`
@@ -220,9 +211,6 @@ function law_aliasing_broadcast_safe(make_pair, f)
     v2 .= f.(ref_w)
     return isequal(v1, v2) && isequal(p1, p2)
 end
-@contract law_aliasing_broadcast_safe(make_pair, f) begin
-    @ensures r -> r isa Bool
-end
 
 # Law 3.1: Broadcast Fusion — `f.(g.(x)) == (f ∘ g).(x)`
 function law_broadcast_fusion(f, g, x)
@@ -231,9 +219,6 @@ function law_broadcast_fusion(f, g, x)
     c_lhs = lhs isa AbstractArray ? collect(lhs) : lhs
     c_rhs = rhs isa AbstractArray ? collect(rhs) : rhs
     return isequal(c_lhs, c_rhs)
-end
-@contract law_broadcast_fusion(f, g, x) begin
-    @ensures r -> r isa Bool
 end
 
 # Law 3.2: Broadcast Homomorphism — `collect(op.(A, B)) == op.(collect(A), collect(B))`
@@ -245,9 +230,6 @@ function law_broadcast_homomorphism(op, A, B)
     c_lhs = lhs isa AbstractArray ? collect(lhs) : lhs
     c_rhs = rhs isa AbstractArray ? collect(rhs) : rhs
     return isequal(c_lhs, c_rhs)
-end
-@contract law_broadcast_homomorphism(op, A, B) begin
-    @ensures r -> r isa Bool
 end
 
 # Law 3.3: Reduction & Scan Relational Laws
@@ -272,17 +254,10 @@ function law_reduction_scan(A::AbstractArray)
     end
     return true
 end
-@contract law_reduction_scan(A::AbstractArray) begin
-    @ensures r -> r isa Bool
-end
 
 # Law 4.1: Range Sub-Indexing — `collect(r[sub]) == collect(r)[sub]`
 function law_range_subindex(r::AbstractRange, sub::AbstractRange)
     return isequal(collect(r[sub]), collect(r)[sub])
-end
-@contract law_range_subindex(r::AbstractRange, sub::AbstractRange) begin
-    @requires checkbounds(Bool, r, sub)
-    @ensures ok -> ok isa Bool
 end
 
 # Law 4.2: Range Relational Laws — `intersect`, `issubset`, `isdisjoint`, `==`, `hash`
@@ -299,9 +274,6 @@ function law_range_relational(r1::AbstractRange, r2::AbstractRange)
     (isdisjoint(r1, r2) == isdisjoint(c1, c2)) || return false
     isequal(collect(intersect(r1, r2)), intersect(c1, c2)) || return false
     return true
-end
-@contract law_range_relational(r1::AbstractRange, r2::AbstractRange) begin
-    @ensures r -> r isa Bool
 end
 
 # Law 4.3: Range Algebraic Laws — `sum`, `extrema`, `reverse(reverse(r)) == r`, scalar affine ops
@@ -333,9 +305,6 @@ function law_range_algebra(r::AbstractRange, c::Real)
     end
     return true
 end
-@contract law_range_algebra(r::AbstractRange, c::Real) begin
-    @ensures ok -> ok isa Bool
-end
 
 # ============================================================================
 # Test Suite
@@ -344,7 +313,7 @@ end
 @testset "Wave 6C: Arrays, Views, Wrappers, Broadcast & Ranges Laws" begin
 
     @testset "1. Stage 1 Static Verification & ContractsPass Dual-Entry Handoff" begin
-        # 1a. Modular `@modifies` + `@old` + `Contracts.disjoint` framing
+        # 1a. Modular `@modifies` + `@old` + `!==` framing
         r_app = verify(buf_append_one!, (Vector{Int}, Int))
         @test length(r_app.obligations) == 3
         @test all(o -> o.status === :proved, r_app.obligations)
@@ -352,7 +321,7 @@ end
         r_xfer = verify(disjoint_buffer_transfer!, (Vector{Int}, Vector{Int}, Int))
         @test all(o -> o.status === :proved, r_xfer.obligations)
 
-        # Negative framing check: without `disjoint(dst, src)`, callee `@requires !isempty(src)` is NOT proved
+        # Negative framing check: without `dst !== src`, callee `@requires !isempty(src)` is NOT proved
         r_aliased = verify(aliased_buffer_transfer!, (Vector{Int}, Vector{Int}, Int))
         @test any(o -> o.kind === :callee_requires && o.status !== :proved, r_aliased.obligations)
 

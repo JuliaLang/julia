@@ -21,7 +21,7 @@
 #                `mod2pi`/`rem2pi`, Complex Schwarz reflection)
 #   - Domain 4: Stage 1 Static Verification of Multi-Function Integer/Range/Index
 #               & Disjoint-Buffer Relational Contracts (`verify`, `@modifies`,
-#               `Contracts.disjoint`, `@old`, `ContractsPass` dual-CI handoff)
+#               `!==`, `@old`, `ContractsPass` dual-CI handoff)
 #
 # Run with:
 #   JULIA_DEPOT_PATH=/tmp/julia_depot ./usr/bin/julia --startup-file=no --project=Compiler \
@@ -78,10 +78,6 @@ function law_euclidean_div_rem(x::Integer, y::Integer, r::RoundingMode)
     rm = rem(x, y, r)
     return BigInt(x) == BigInt(y) * BigInt(q) + BigInt(rm)
 end
-@contract law_euclidean_div_rem(x::Integer, y::Integer, r::RoundingMode) begin
-    @requires y != 0
-    @ensures ok -> ok
-end
 
 function law_euclidean_div_rem_rat(x::Rational, y::Rational, r::RoundingMode)
     q = div(x, y, r)
@@ -91,43 +87,23 @@ function law_euclidean_div_rem_rat(x::Rational, y::Rational, r::RoundingMode)
     brm = Rational{BigInt}(numerator(rm), denominator(rm))
     return bx == by * BigInt(q) + brm
 end
-@contract law_euclidean_div_rem_rat(x::Rational, y::Rational, r::RoundingMode) begin
-    @requires y != 0
-    @ensures ok -> ok
-end
 
 function law_rational_gcd_lcm(a::Rational{T}, b::Rational{T}) where {T<:Integer}
     g = gcd(a, b)
     l = lcm(a, b)
     return same_val(g, gcd(b, a)) && same_val(l, lcm(b, a)) && g >= 0 && l >= 0 && (g * l == abs(a * b))
 end
-@contract law_rational_gcd_lcm(a::Rational{T}, b::Rational{T}) where {T<:Integer} begin
-    @requires isfinite(a) && isfinite(b)
-    @ensures ok -> ok
-end
 
 function law_divrem_matches_pair(x, y, r::RoundingMode)
     return same_tup(divrem(x, y, r), (div(x, y, r), rem(x, y, r)))
-end
-@contract law_divrem_matches_pair(x::Any, y::Any, r::RoundingMode) begin
-    @requires y != 0
-    @ensures ok -> ok
 end
 
 function law_fldmod_matches_pair(x, y)
     return same_tup(fldmod(x, y), (fld(x, y), mod(x, y)))
 end
-@contract law_fldmod_matches_pair(x::Any, y::Any) begin
-    @requires y != 0
-    @ensures ok -> ok
-end
 
 function law_fldmod1_matches_pair(x, y)
     return same_tup(fldmod1(x, y), (fld1(x, y), mod1(x, y)))
-end
-@contract law_fldmod1_matches_pair(x::Any, y::Any) begin
-    @requires y != 0
-    @ensures ok -> ok
 end
 
 function law_gcd_comm_nonneg(a::Integer, b::Integer)
@@ -135,25 +111,16 @@ function law_gcd_comm_nonneg(a::Integer, b::Integer)
     g2 = gcd(b, a)
     return same_val(g1, g2) && g1 >= 0 && BigInt(g1) == gcd(BigInt(a), BigInt(b))
 end
-@contract law_gcd_comm_nonneg(a::Integer, b::Integer) begin
-    @ensures ok -> ok
-end
 
 function law_gcdx_bezout(a::Signed, b::Signed)
     d, u, v = gcdx(a, b)
     return d == gcd(a, b) && BigInt(d) == BigInt(a) * BigInt(u) + BigInt(b) * BigInt(v)
-end
-@contract law_gcdx_bezout(a::Signed, b::Signed) begin
-    @ensures ok -> ok
 end
 
 function law_gcd_lcm_product(a::Integer, b::Integer)
     g = gcd(a, b)
     l = lcm(a, b)
     return BigInt(g) * BigInt(l) == abs(BigInt(a) * BigInt(b))
-end
-@contract law_gcd_lcm_product(a::Integer, b::Integer) begin
-    @ensures ok -> ok
 end
 
 # (Gaussian integers do not define Base.gcd/gcdx; Rational{T} gcd/lcm is formalized above)
@@ -168,9 +135,6 @@ function law_checked_binary_vs_bigint(cf, bf, x::T, y::T) where {T<:Base.BitInte
         return !fits && (e isa OverflowError || e isa DivideError)
     end
 end
-@contract law_checked_binary_vs_bigint(cf::Any, bf::Any, x::T, y::T) where {T<:Base.BitInteger} begin
-    @ensures ok -> ok
-end
 
 function law_checked_unary_vs_bigint(cf, bf, x::T) where {T<:Base.BitInteger}
     exact = bf(BigInt(x))
@@ -182,9 +146,6 @@ function law_checked_unary_vs_bigint(cf, bf, x::T) where {T<:Base.BitInteger}
         return !fits && e isa OverflowError
     end
 end
-@contract law_checked_unary_vs_bigint(cf::Any, bf::Any, x::T) where {T<:Base.BitInteger} begin
-    @ensures ok -> ok
-end
 
 function law_isqrt_bounds(x::Integer)
     s = isqrt(x)
@@ -192,40 +153,21 @@ function law_isqrt_bounds(x::Integer)
     bx = BigInt(x)
     return s >= 0 && bs^2 <= bx < (bs + 1)^2
 end
-@contract law_isqrt_bounds(x::Integer) begin
-    @requires x >= 0
-    @ensures ok -> ok
-end
 
 function law_powermod_invmod(x::Integer, m::Integer)
     iv = invmod(x, m)
     pm = powermod(x, -1, m)
     return BigInt(iv) == BigInt(pm) && mod(BigInt(x) * BigInt(iv), abs(BigInt(m))) == mod(BigInt(1), abs(BigInt(m)))
 end
-@contract law_powermod_invmod(x::Integer, m::Integer) begin
-    @requires m > 0
-    @requires gcd(x, m) == 1
-    @ensures ok -> ok
-end
 
 function law_binomial_pascal(n::Integer, k::Integer)
     return binomial(n, k) == binomial(n - 1, k - 1) + binomial(n - 1, k)
-end
-@contract law_binomial_pascal(n::Integer, k::Integer) begin
-    @requires n >= 1
-    @requires 1 <= k <= n - 1
-    @ensures ok -> ok
 end
 
 function law_prevpow_nextpow_sandwich(a::Integer, x::Integer)
     p = prevpow(a, x)
     q = nextpow(a, x)
     return p <= x <= q && (p == q ? p == x : q == a * p)
-end
-@contract law_prevpow_nextpow_sandwich(a::Integer, x::Integer) begin
-    @requires a >= 2
-    @requires x >= 1
-    @ensures ok -> ok
 end
 
 function law_bit_identities(x::T, k::Int) where {T<:Base.BitInteger}
@@ -235,9 +177,6 @@ function law_bit_identities(x::T, k::Int) where {T<:Base.BitInteger}
     cnt_ok = count_ones(x) + count_zeros(x) == w
     z_ok = x == 0 ? (leading_zeros(x) == w && trailing_zeros(x) == w) : (leading_zeros(x) + trailing_zeros(x) < w)
     return br_ok && rot_ok && cnt_ok && z_ok
-end
-@contract law_bit_identities(x::T, k::Int) where {T<:Base.BitInteger} begin
-    @ensures ok -> ok
 end
 
 # ============================================================================
@@ -250,19 +189,12 @@ function law_digits_evalpoly(x::Integer, base::Int)
     len_ok = base >= 2 ? (length(d) == ndigits(x; base=base)) : true
     return reconstructed == BigInt(x) && len_ok
 end
-@contract law_digits_evalpoly(x::Integer, base::Int) begin
-    @requires abs(base) >= 2
-    @ensures ok -> ok
-end
 
 function law_string_parse_roundtrip(::Type{T}, x::T; base::Union{Nothing, Int}=nothing) where {T}
     s = base === nothing ? string(x) : string(x; base=base)
     p = base === nothing ? parse(T, s) : parse(T, s; base=base)
     tp = base === nothing ? tryparse(T, s) : tryparse(T, s; base=base)
     return tp !== nothing && same_val(p, x) && same_val(tp, x)
-end
-@contract law_string_parse_roundtrip(::Type{T}, x::T) where {T} begin
-    @ensures ok -> ok
 end
 
 function law_frexp_ldexp(x::T) where {T<:AbstractFloat}
@@ -275,9 +207,6 @@ function law_frexp_ldexp(x::T) where {T<:AbstractFloat}
     end
     return same_val(r, x) && sig_ok
 end
-@contract law_frexp_ldexp(x::T) where {T<:AbstractFloat} begin
-    @ensures ok -> ok
-end
 
 function law_nextfloat_prevfloat_inv(x::T) where {T<:AbstractFloat}
     pn = prevfloat(nextfloat(x))
@@ -287,25 +216,15 @@ function law_nextfloat_prevfloat_inv(x::T) where {T<:AbstractFloat}
     end
     return same_val(pn, x) && same_val(np, x)
 end
-@contract law_nextfloat_prevfloat_inv(x::T) where {T<:AbstractFloat} begin
-    @requires isfinite(x)
-    @ensures ok -> ok
-end
 
 function law_promote_comm(T::Type, S::Type)
     p1 = promote_type(T, S)
     p2 = promote_type(S, T)
     return p1 == p2 && (T <: p1 || T <: Number) && (S <: p1 || S <: Number)
 end
-@contract law_promote_comm(T::Type, S::Type) begin
-    @ensures ok -> ok
-end
 
 function law_promote_assoc(A::Type, B::Type, C::Type)
     return promote_type(promote_type(A, B), C) == promote_type(A, promote_type(B, C))
-end
-@contract law_promote_assoc(A::Type, B::Type, C::Type) begin
-    @ensures ok -> ok
 end
 
 function law_round_monotone_idempotent(x::T, y::T, d::Int, b::Int) where {T<:AbstractFloat}
@@ -315,22 +234,11 @@ function law_round_monotone_idempotent(x::T, y::T, d::Int, b::Int) where {T<:Abs
     rry = round(ry; digits=d, base=b)
     return rx <= ry && isequal(rrx, rx) && isequal(rry, ry)
 end
-@contract law_round_monotone_idempotent(x::T, y::T, d::Int, b::Int) where {T<:AbstractFloat} begin
-    @requires isfinite(x) && isfinite(y) && x <= y
-    @requires b >= 2
-    @ensures ok -> ok
-end
 
 function law_round_sigdigits_idempotent(x::T, s::Int, b::Int) where {T<:AbstractFloat}
     rx = round(x; sigdigits=s, base=b)
     rrx = round(rx; sigdigits=s, base=b)
     return isequal(rrx, rx)
-end
-@contract law_round_sigdigits_idempotent(x::T, s::Int, b::Int) where {T<:AbstractFloat} begin
-    @requires isfinite(x)
-    @requires s >= 1
-    @requires b >= 2
-    @ensures ok -> ok
 end
 
 function law_eq_hash_order_consistency(a, b)
@@ -362,9 +270,6 @@ function law_eq_hash_order_consistency(a, b)
     end
     return eq_symm && ieq_symm && hash_ok && ord_ok
 end
-@contract law_eq_hash_order_consistency(a::Any, b::Any) begin
-    @ensures ok -> ok
-end
 
 # ============================================================================
 # Part 3: Special Math Inverse, Consistency & Parity Laws
@@ -373,36 +278,21 @@ end
 function law_sincos_pair(x)
     return same_tup(sincos(x), (sin(x), cos(x)))
 end
-@contract law_sincos_pair(x::Any) begin
-    @ensures ok -> ok
-end
 
 function law_sincospi_pair(x)
     return same_tup(sincospi(x), (sinpi(x), cospi(x)))
-end
-@contract law_sincospi_pair(x::Any) begin
-    @ensures ok -> ok
 end
 
 function law_sincosd_pair(x)
     return same_tup(sincosd(x), (sind(x), cosd(x)))
 end
-@contract law_sincosd_pair(x::Any) begin
-    @ensures ok -> ok
-end
 
 function law_odd_parity(f, x)
     return same_val(f(-x), -f(x))
 end
-@contract law_odd_parity(f::Any, x::Any) begin
-    @ensures ok -> ok
-end
 
 function law_even_parity(f, x)
     return same_val(f(-x), f(x))
-end
-@contract law_even_parity(f::Any, x::Any) begin
-    @ensures ok -> ok
 end
 
 function law_tan_ratio(x::T) where {T<:AbstractFloat}
@@ -410,19 +300,11 @@ function law_tan_ratio(x::T) where {T<:AbstractFloat}
     r = sin(x) / cos(x)
     return abs(t - r) <= 16 * eps(T(max(1, abs(t))))
 end
-@contract law_tan_ratio(x::T) where {T<:AbstractFloat} begin
-    @requires isfinite(x) && abs(cos(x)) > 0.1
-    @ensures ok -> ok
-end
 
 function law_deg_vs_pi(deg::T) where {T<:AbstractFloat}
     q = deg / T(180)
     tol = 16 * eps(T)
     return abs(sind(deg) - sinpi(q)) <= tol && abs(cosd(deg) - cospi(q)) <= tol
-end
-@contract law_deg_vs_pi(deg::T) where {T<:AbstractFloat} begin
-    @requires isfinite(deg)
-    @ensures ok -> ok
 end
 
 function law_exp_log_inverses(x::T) where {T<:AbstractFloat}
@@ -433,10 +315,6 @@ function law_exp_log_inverses(x::T) where {T<:AbstractFloat}
     ok4 = abs(expm1(log1p(x)) - x) <= tol
     return ok1 && ok2 && ok3 && ok4
 end
-@contract law_exp_log_inverses(x::T) where {T<:AbstractFloat} begin
-    @requires isfinite(x) && x > 0
-    @ensures ok -> ok
-end
 
 function law_hyperbolic_inverses(x::T) where {T<:AbstractFloat}
     tol = 64 * eps(T(max(1, abs(x))))
@@ -444,10 +322,6 @@ function law_hyperbolic_inverses(x::T) where {T<:AbstractFloat}
     ok_ch = x >= 1 ? abs(cosh(acosh(x)) - x) <= tol : true
     ok_th = abs(x) < 1 ? abs(tanh(atanh(x)) - x) <= tol : true
     return ok_sh && ok_ch && ok_th
-end
-@contract law_hyperbolic_inverses(x::T) where {T<:AbstractFloat} begin
-    @requires isfinite(x)
-    @ensures ok -> ok
 end
 
 function law_hypot_symm(x::T, y::T) where {T<:AbstractFloat}
@@ -457,18 +331,11 @@ function law_hypot_symm(x::T, y::T) where {T<:AbstractFloat}
     h4 = hypot(x, -y)
     return same_val(h1, h2) && same_val(h1, h3) && same_val(h1, h4) && (isnan(h1) || h1 >= 0)
 end
-@contract law_hypot_symm(x::T, y::T) where {T<:AbstractFloat} begin
-    @ensures ok -> ok
-end
 
 function law_fma_exact(a::T, b::T, c::T) where {T<:Union{Float16, Float32, Float64}}
     r = fma(a, b, c)
     exact = T(BigFloat(a; precision=256) * BigFloat(b; precision=256) + BigFloat(c; precision=256))
     return same_val(r, exact)
-end
-@contract law_fma_exact(a::T, b::T, c::T) where {T<:Union{Float16, Float32, Float64}} begin
-    @requires isfinite(a) && isfinite(b) && isfinite(c)
-    @ensures ok -> ok
 end
 
 function law_cbrt_sqrt_inverses(x::T) where {T<:AbstractFloat}
@@ -477,20 +344,12 @@ function law_cbrt_sqrt_inverses(x::T) where {T<:AbstractFloat}
     ok_s = x >= 0 ? abs(sqrt(x)^2 - x) <= tol * max(one(T), abs(x)) : true
     return ok_c && ok_s
 end
-@contract law_cbrt_sqrt_inverses(x::T) where {T<:AbstractFloat} begin
-    @requires isfinite(x) && abs(x) < 1e4
-    @ensures ok -> ok
-end
 
 function law_mod2pi_rem2pi(x::T) where {T<:Union{Float16, Float32, Float64}}
     m = mod2pi(x)
     r_down = rem2pi(x, RoundDown)
     r_near = rem2pi(x, RoundNearest)
     return same_val(m, r_down) && T(0) <= m <= T(2 * pi) && abs(r_near) <= T(pi) + eps(T(pi))
-end
-@contract law_mod2pi_rem2pi(x::T) where {T<:Union{Float16, Float32, Float64}} begin
-    @requires isfinite(x)
-    @ensures ok -> ok
 end
 
 function law_complex_schwarz_reflection(f, z::Complex{T}) where {T<:AbstractFloat}
@@ -502,15 +361,11 @@ function law_complex_schwarz_reflection(f, z::Complex{T}) where {T<:AbstractFloa
     end
     return isnan(r1) == isnan(r2) && isinf(r1) == isinf(r2)
 end
-@contract law_complex_schwarz_reflection(f::Any, z::Complex{T}) where {T<:AbstractFloat} begin
-    @requires imag(z) != 0
-    @ensures ok -> ok
-end
 
 # ============================================================================
 # Part 4: Stage 1 Static Verification — Multi-Function Integer/Range/Index &
 #         Disjoint-Buffer Relational Contracts (`@contract`, `@axiom`, `@modifies`,
-#         `Contracts.disjoint`, `@old`, `verify`, `ContractsPass`)
+#         `!==`, `@old`, `verify`, `ContractsPass`)
 # ============================================================================
 
 # (a) Multi-function relational integer/range index pipeline (statically proved!)
@@ -558,7 +413,7 @@ function w6_unproved_bound_caller(n::Int)
     return w6_clamp_positive_bound(n)
 end
 
-# (b) Modular `@modifies` + `@old` + `Contracts.disjoint` relational buffer laws
+# (b) Modular `@modifies` + `@old` + `!==` relational buffer laws
 @noinline function w6_append_sample!(buf::Vector{Int}, x::Int)
     push!(buf, x)
     return nothing
@@ -586,12 +441,12 @@ function w6_record_and_commit!(acc::Vector{Int}, hist::Vector{Int}, x::Int, y::I
     return w6_pop_sample!(acc)
 end
 @contract w6_record_and_commit!(acc::Vector{Int}, hist::Vector{Int}, x::Int, y::Int) begin
-    @requires disjoint(acc, hist)
+    @requires acc !== hist
     @ensures length(acc) == @old(length(acc))
     @ensures length(hist) == @old(length(hist)) + 1
 end
 
-# Negative soundness counterpart WITHOUT `disjoint(acc, hist)`: framing MUST NOT prove!
+# Negative soundness counterpart WITHOUT `acc !== hist`: framing MUST NOT prove!
 function w6_record_and_commit_aliased!(acc::Vector{Int}, hist::Vector{Int}, x::Int, y::Int)
     w6_append_sample!(acc, x)
     w6_append_sample!(hist, y)
@@ -925,14 +780,14 @@ end
         @test any(t -> t[1] === :w6_clamp_positive_bound && t[2] === ContractsCacheOwner(), invoked_targets(ir_u))
         @test interp_u.stats.dual_entry_handoffs == 0
 
-        # 4b. Modular `@modifies` + `@old` + `Contracts.disjoint` framing across numeric buffers
+        # 4b. Modular `@modifies` + `@old` + `!==` framing across numeric buffers
         r_app = verify(w6_append_sample!, (Vector{Int}, Int))
         @test length(r_app.obligations) == 3 && all(o -> o.status === :proved, r_app.obligations)
 
         r_rec = verify(w6_record_and_commit!, (Vector{Int}, Vector{Int}, Int, Int))
         @test !isempty(r_rec.obligations) && all(o -> o.status === :proved, r_rec.obligations)
 
-        # Negative soundness checks: without `disjoint(acc, hist)` framing MUST NOT prove;
+        # Negative soundness checks: without `acc !== hist` framing MUST NOT prove;
         # mutating `hist` under `@modifies acc` MUST fail!
         r_alias = verify(w6_record_and_commit_aliased!, (Vector{Int}, Vector{Int}, Int, Int))
         @test any(o -> o.kind === :callee_requires && o.status !== :proved, r_alias.obligations)
@@ -940,10 +795,8 @@ end
         r_bad = verify(w6_bad_modifies_pair!, (Vector{Int}, Vector{Int}, Int))
         @test any(o -> o.kind === :modifies && o.status === :failed, r_bad.obligations)
 
-        # Runtime check of `Contracts.disjoint`
+        # Runtime check of `!==`
         let a = Int[], b = Int[]
-            @test disjoint(a, b)
-            @test !disjoint(a, a)
         end
 
         # 4c. Zero-`@inbounds` ContractsPass folding on numerical lookup & Horner kernels

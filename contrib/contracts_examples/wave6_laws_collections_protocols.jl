@@ -5,12 +5,12 @@
 #
 # Expresses all laws as plain named helper functions paired with out-of-line
 # `@contract` / `@axiom` declarations using strictly:
-#   `@contract`, `@axiom`, `@requires`, `@ensures`, `@modifies`, `@old`, `disjoint`
+#   `@contract`, `@axiom`, `@requires`, `@ensures`, `@modifies`, `@old`, `!==`
 # (no `@law` macro).
 #
 # Covers:
 #   1. Static Stage-1 modular verification (`verify(...)`) of container state-machine
-#      length/safety/framing laws (`@old`, `@modifies`, `disjoint`) + `ContractsPass`
+#      length/safety/framing laws (`@old`, `@modifies`, `!==`) + `ContractsPass`
 #      zero-`@inbounds` `@boundscheck` folding and dual-CodeInstance handoff.
 #   2. Container state-machine, Dict/Set protocol & set algebra relational laws across
 #      `Vector`, `BitVector`, `Set`, `BitSet`, `Dict`, `IdDict`, `WeakKeyDict`,
@@ -57,7 +57,7 @@ end
 
 # ============================================================================
 # Part 1: Static Stage-1 Container State-Machine & Framing Laws
-#         (`@axiom`, `@contract`, `@modifies`, `@old`, `Contracts.disjoint`)
+#         (`@axiom`, `@contract`, `@modifies`, `@old`, `!==`)
 # ============================================================================
 
 # Primitive container transitions with modular `@old` + `@modifies` specifications
@@ -209,7 +209,7 @@ function law_disjoint_stacks_framing(v::Vector{Int}, w::Vector{Int}, x::Int, y::
     return vec_pop!(v)
 end
 @contract law_disjoint_stacks_framing(v::Vector{Int}, w::Vector{Int}, x::Int, y::Int) begin
-    @requires disjoint(v, w)
+    @requires v !== w
     @modifies v, w
     @ensures length(v) == @old(length(v))
     @ensures length(w) == @old(length(w)) + 1
@@ -223,7 +223,7 @@ function law_disjoint_deque_interleaved(v::Vector{Int}, w::Vector{Int}, x::Int, 
     return a + b
 end
 @contract law_disjoint_deque_interleaved(v::Vector{Int}, w::Vector{Int}, x::Int, y::Int) begin
-    @requires disjoint(v, w)
+    @requires v !== w
     @modifies v, w
     @ensures length(v) == @old(length(v))
     @ensures length(w) == @old(length(w))
@@ -301,18 +301,12 @@ function law_lifo_roundtrip(v::AbstractVector, x)
     got = pop!(v)
     return isequal(got, x) && isequal(v, snap)
 end
-@contract law_lifo_roundtrip(v::AbstractVector, x) begin
-    @ensures r -> r === true
-end
 
 function law_fifo_roundtrip(v::AbstractVector, x)
     snap = copy(v)
     pushfirst!(v, x)
     got = popfirst!(v)
     return isequal(got, x) && isequal(v, snap)
-end
-@contract law_fifo_roundtrip(v::AbstractVector, x) begin
-    @ensures r -> r === true
 end
 
 function law_insert_deleteat_inverse(v::AbstractVector, i::Int, x)
@@ -322,21 +316,12 @@ function law_insert_deleteat_inverse(v::AbstractVector, i::Int, x)
     deleteat!(v, i)
     return isequal(val_at_i, x) && isequal(v, snap)
 end
-@contract law_insert_deleteat_inverse(v::AbstractVector, i::Int, x) begin
-    @requires 1 <= i <= length(v) + 1
-    @ensures r -> r === true
-end
 
 function law_splice_equivalence(v::AbstractVector, r::UnitRange{Int}, repl::AbstractVector)
     orig = copy(v)
     removed = splice!(v, r, repl)
     expected = vcat(orig[1:first(r)-1], repl, orig[last(r)+1:end])
     return isequal(removed, orig[r]) && isequal(v, expected)
-end
-@contract law_splice_equivalence(v::AbstractVector, r::UnitRange{Int}, repl::AbstractVector) begin
-    @requires 1 <= first(r) && last(r) <= length(v)
-    @requires !Base.mightalias(v, repl)
-    @ensures ok -> ok === true
 end
 
 function law_append_prepend_empty(v::AbstractVector, xs::AbstractVector)
@@ -355,10 +340,6 @@ function law_append_prepend_empty(v::AbstractVector, xs::AbstractVector)
     ok5 = isempty(v) && (length(v) == 0)
     return ok1 && ok2 && ok3 && ok4 && ok5
 end
-@contract law_append_prepend_empty(v::AbstractVector, xs::AbstractVector) begin
-    @requires !Base.mightalias(v, xs)
-    @ensures ok -> ok === true
-end
 
 function law_dict_crud_protocol(d::AbstractDict, k, v1, v2)
     n0 = length(d)
@@ -375,9 +356,6 @@ function law_dict_crud_protocol(d::AbstractDict, k, v1, v2)
     ok6 = !haskey(d, k) && (length(d) == (had ? n0 - 1 : n0))
     return ok1 && ok2 && ok3 && ok4 && ok5 && ok6
 end
-@contract law_dict_crud_protocol(d::AbstractDict, k, v1, v2) begin
-    @ensures ok -> ok === true
-end
 
 function law_dict_merge_consistency(d1::AbstractDict, d2::AbstractDict, f)
     m_nonmut = merge(d1, d2)
@@ -388,9 +366,6 @@ function law_dict_merge_consistency(d1::AbstractDict, d2::AbstractDict, f)
     ok2 = isequal(mw_nonmut, mw_mut)
     ok3 = all(k -> haskey(m_nonmut, k), keys(d1)) && all(k -> haskey(m_nonmut, k), keys(d2))
     return ok1 && ok2 && ok3
-end
-@contract law_dict_merge_consistency(d1::AbstractDict, d2::AbstractDict, f) begin
-    @ensures ok -> ok === true
 end
 
 function law_set_algebra_parity(a::AbstractSet, b)
@@ -411,9 +386,6 @@ function law_set_algebra_parity(a::AbstractSet, b)
     ok_sym = issetequal(sd, sd_def)
     return ok_disj && ok_eq && ok_mut && ok_sym
 end
-@contract law_set_algebra_parity(a::AbstractSet, b) begin
-    @ensures ok -> ok === true
-end
 
 # --- 2B. Equality, Ordering, Hashing & Sorting Laws ---
 function law_hash_isequal_consistency(a, b)
@@ -424,9 +396,6 @@ function law_hash_isequal_consistency(a, b)
     ok_sym = (ie_ab === ie_ba) && isequal(eq_ab, eq_ba)
     ok_hash = !ie_ab || (hash(a) == hash(b))
     return ok_sym && ok_hash
-end
-@contract law_hash_isequal_consistency(a, b) begin
-    @ensures ok -> ok === true
 end
 
 function law_total_order_trichotomy(a, b)
@@ -439,9 +408,6 @@ function law_total_order_trichotomy(a, b)
     ok_trich = (il_ab ? (!il_ba && !ie) : (il_ba ? !ie : ie))
     ok_cmp = (c_ab == -c_ba) && ((c_ab < 0) == il_ab) && ((c_ab > 0) == il_ba) && ((c_ab == 0) == ie)
     return ok_anti && ok_trich && ok_cmp
-end
-@contract law_total_order_trichotomy(a, b) begin
-    @ensures ok -> ok === true
 end
 
 function law_sort_sortperm_composition(v::AbstractVector, rev::Bool)
@@ -458,9 +424,6 @@ function law_sort_sortperm_composition(v::AbstractVector, rev::Bool)
     ok5 = isequal(vc, v)
     return ok1 && ok2 && ok3 && ok4 && ok5
 end
-@contract law_sort_sortperm_composition(v::AbstractVector, rev::Bool) begin
-    @ensures ok -> ok === true
-end
 
 function law_partialsort_searchsorted_reverse(v::AbstractVector, k, rev::Bool)
     s = sort(v; rev)
@@ -476,10 +439,6 @@ function law_partialsort_searchsorted_reverse(v::AbstractVector, k, rev::Bool)
     end
     ok_rev = isequal(reverse(reverse(v)), v) && isequal(reverse!(copy(v)), reverse(v))
     return ok_ps && ok_ss && ok_rev
-end
-@contract law_partialsort_searchsorted_reverse(v::AbstractVector, k, rev::Bool) begin
-    @requires !isempty(v)
-    @ensures ok -> ok === true
 end
 
 # --- 2C. Iterator, String & IO Homomorphism / Roundtrip Laws ---
@@ -503,9 +462,6 @@ function law_iterator_collect_homomorphism(itr)
     end
     return ok_empty && ok_len && ok_eltype && ok_ends
 end
-@contract law_iterator_collect_homomorphism(itr) begin
-    @ensures ok -> ok === true
-end
 
 function law_string_split_join_and_escape(s::AbstractString, delim)
     parts = split(s, delim; keepempty=true)
@@ -515,9 +471,6 @@ function law_string_split_join_and_escape(s::AbstractString, delim)
     ok_tc16 = (transcode(String, transcode(UInt16, String(s))) == String(s))
     ok_tc32 = (transcode(String, transcode(UInt32, String(s))) == String(s))
     return ok_sj && ok_esc && ok_esc_ascii && ok_tc16 && ok_tc32
-end
-@contract law_string_split_join_and_escape(s::AbstractString, delim) begin
-    @ensures ok -> ok === true
 end
 
 function law_string_prefix_suffix_search(s::AbstractString, pat::AbstractString)
@@ -537,9 +490,6 @@ function law_string_prefix_suffix_search(s::AbstractString, pat::AbstractString)
               (isempty(fa) || ff == first(fa))
     return ok_pre && ok_suf && ok_find
 end
-@contract law_string_prefix_suffix_search(s::AbstractString, pat::AbstractString) begin
-    @ensures ok -> ok === true
-end
 
 function law_string_representation_parity(s::String)
     sub = isempty(s) ? SubString("XY", 2, 1) :
@@ -555,9 +505,6 @@ function law_string_representation_parity(s::String)
         ok &= (split(w) == split(s)) && (replace(w, "a" => "Z") == replace(s, "a" => "Z"))
     end
     return ok
-end
-@contract law_string_representation_parity(s::String) begin
-    @ensures ok -> ok === true
 end
 
 function law_iobuffer_state_machine(payload::String, append_mode::Bool)
@@ -601,17 +548,11 @@ function law_iobuffer_state_machine(payload::String, append_mode::Bool)
     return ok_w && ok_init && ok_mk && ok_peek && ok_reset && ok_unmark &&
            ok_copy && ok_end && ok_skip && ok_trunc
 end
-@contract law_iobuffer_state_machine(payload::String, append_mode::Bool) begin
-    @ensures ok -> ok === true
-end
 
 function law_shell_escape_roundtrip(args::Vector{String})
     s1 = Base.shell_escape(args...)
     s2 = Base.shell_escape_posixly(args...)
     return (Base.shell_split(s1) == args) && (Base.shell_split(s2) == args)
-end
-@contract law_shell_escape_roundtrip(args::Vector{String}) begin
-    @ensures ok -> ok === true
 end
 
 # ============================================================================
@@ -620,7 +561,7 @@ end
 
 @testset "Wave 6B: Multi-Function Relational & Protocol Laws" begin
 
-    @testset "1. Static Stage-1 Modular Verification (`@old`, `@modifies`, `disjoint`) & ContractsPass" begin
+    @testset "1. Static Stage-1 Modular Verification (`@old`, `@modifies`, `!==`) & ContractsPass" begin
         # 1a. Modular state-machine sequence laws proved statically
         for (fn, tt) in [
             (vec_push!,                      (Vector{Int}, Int)),

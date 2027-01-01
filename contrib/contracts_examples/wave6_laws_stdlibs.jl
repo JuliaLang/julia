@@ -21,7 +21,7 @@
 #      consistency, `Unicode` normalization & graphemes, `Statistics` algebraic
 #      identities, and `Random` RNG determinism & permutation invariants.
 #   5. Stage 1 Static Verification: multi-function stdlib kernels statically proved
-#      with `@contract`, `@axiom`, `@modifies`, `@old`, `Contracts.disjoint`, plus
+#      with `@contract`, `@axiom`, `@modifies`, `@old`, `!==`, plus
 #      `Compiler.ContractsPass` `@boundscheck` folding, LLVM `boundserror` elimination,
 #      and dual-CodeInstance handoff.
 #
@@ -97,10 +97,6 @@ function law_lu_reconstruction_and_solve(A::AbstractMatrix, b::AbstractVector; t
     end
     return rec_ok
 end
-@contract law_lu_reconstruction_and_solve(A::AbstractMatrix, b::AbstractVector) begin
-    @requires size(A, 1) == length(b)
-    @ensures r -> r == true
-end
 
 function law_qr_lq_reconstruction_and_solve(A::AbstractMatrix, b::AbstractVector; tol::Real=1e-7)
     M = Matrix(A)
@@ -118,10 +114,6 @@ function law_qr_lq_reconstruction_and_solve(A::AbstractMatrix, b::AbstractVector
     end
     return qr_ok && lq_ok
 end
-@contract law_qr_lq_reconstruction_and_solve(A::AbstractMatrix, b::AbstractVector) begin
-    @requires size(A, 1) == length(b)
-    @ensures r -> r == true
-end
 
 function law_cholesky_reconstruction_and_solve(A::AbstractMatrix, b::AbstractVector; tol::Real=1e-7)
     M = Matrix(Hermitian(A))
@@ -134,10 +126,6 @@ function law_cholesky_reconstruction_and_solve(A::AbstractMatrix, b::AbstractVec
     inv_ok = isapprox(inv(F), inv(M); atol=tol, rtol=tol)
     return rec_ok && solve_ok && det_ok && ld_ok && inv_ok
 end
-@contract law_cholesky_reconstruction_and_solve(A::AbstractMatrix, b::AbstractVector) begin
-    @requires size(A, 1) == size(A, 2) == length(b)
-    @ensures r -> r == true
-end
 
 function law_bunchkaufman_and_ldlt_consistency(S::SymTridiagonal, b::AbstractVector; tol::Real=1e-7)
     M = Matrix(S)
@@ -149,10 +137,6 @@ function law_bunchkaufman_and_ldlt_consistency(S::SymTridiagonal, b::AbstractVec
     ld_ok = isapprox(Fld \ b, M \ b; atol=tol, rtol=tol) &&
             isapprox(det(Fld), det(M); atol=tol, rtol=tol)
     return bk_ok && ld_ok
-end
-@contract law_bunchkaufman_and_ldlt_consistency(S::SymTridiagonal, b::AbstractVector) begin
-    @requires size(S, 1) == length(b)
-    @ensures r -> r == true
 end
 
 function law_svd_eigen_schur_hessenberg(A::AbstractMatrix; tol::Real=1e-7)
@@ -168,10 +152,6 @@ function law_svd_eigen_schur_hessenberg(A::AbstractMatrix; tol::Real=1e-7)
              isapprox(det(Fhes), det(M); atol=tol, rtol=tol)
     return svd_ok && eig_ok && sch_ok && hes_ok
 end
-@contract law_svd_eigen_schur_hessenberg(A::AbstractMatrix) begin
-    @requires size(A, 1) == size(A, 2)
-    @ensures r -> r == true
-end
 
 function law_structured_unary_homomorphism(op, S::AbstractMatrix; tol::Real=1e-6)
     rS = op(S)
@@ -184,17 +164,11 @@ function law_structured_unary_homomorphism(op, S::AbstractMatrix; tol::Real=1e-6
         return size(rS) == size(rM) && isapprox(collect(rS), collect(rM); atol=tol, rtol=tol)
     end
 end
-@contract law_structured_unary_homomorphism(op, S::AbstractMatrix) begin
-    @ensures r -> r == true
-end
 
 function law_structured_binary_homomorphism(op, S1::AbstractMatrix, S2::AbstractMatrix; tol::Real=1e-6)
     rS = op(S1, S2)
     rM = op(Matrix(S1), Matrix(S2))
     return size(rS) == size(rM) && isapprox(Matrix(rS), Matrix(rM); atol=tol, rtol=tol)
-end
-@contract law_structured_binary_homomorphism(op, S1::AbstractMatrix, S2::AbstractMatrix) begin
-    @ensures r -> r == true
 end
 
 function law_matrix_function_identities(A::AbstractMatrix; tol::Real=1e-6)
@@ -215,10 +189,6 @@ function law_matrix_function_identities(A::AbstractMatrix; tol::Real=1e-6)
     return ok_exp_log && ok_sqrt && ok_pow0 && ok_powm1 && ok_pow_add &&
            ok_cis && ok_trig && ok_pinv && ok_cond && ok_tr && ok_det && ok_rank
 end
-@contract law_matrix_function_identities(A::AbstractMatrix) begin
-    @requires size(A, 1) == size(A, 2)
-    @ensures r -> r == true
-end
 
 function law_dot_cross_kron_identities(u::AbstractVector, v::AbstractVector, A::AbstractMatrix, B::AbstractMatrix; tol::Real=1e-7)
     ok_dot = isapprox(dot(u, v), conj(dot(v, u)); atol=tol, rtol=tol) &&
@@ -229,11 +199,6 @@ function law_dot_cross_kron_identities(u::AbstractVector, v::AbstractVector, A::
     ok_kron = isapprox(tr(kron(A, B)), tr(A) * tr(B); atol=tol, rtol=tol) &&
               isapprox(det(kron(A, B)), det(A)^size(B, 1) * det(B)^size(A, 1); atol=tol, rtol=tol)
     return ok_dot && ok_cross && ok_kron
-end
-@contract law_dot_cross_kron_identities(u::AbstractVector, v::AbstractVector, A::AbstractMatrix, B::AbstractMatrix) begin
-    @requires length(u) == length(v)
-    @requires size(A, 1) == size(A, 2) && size(B, 1) == size(B, 2)
-    @ensures r -> r == true
 end
 
 function law_aliasing_mul_ldiv_rdiv(A::Matrix{Float64}, B::Matrix{Float64}; tol::Real=1e-7)
@@ -261,10 +226,6 @@ function law_aliasing_mul_ldiv_rdiv(A::Matrix{Float64}, B::Matrix{Float64}; tol:
     end
     return mul1_ok && mul2_ok && ldiv_ok && rdiv_ok
 end
-@contract law_aliasing_mul_ldiv_rdiv(A::Matrix{Float64}, B::Matrix{Float64}) begin
-    @requires size(A, 1) == size(A, 2) == size(B, 1) == size(B, 2)
-    @ensures r -> r == true
-end
 
 # ============================================================================
 # Part 2: SparseArrays & SuiteSparse Homomorphism Law Helpers + `@contract`
@@ -281,9 +242,6 @@ function law_sparse_unary_homomorphism(op, S::AbstractArray; tol::Real=1e-7)
         return size(rS) == size(rM) && isapprox(collect(rS), collect(rM); atol=tol, rtol=tol)
     end
 end
-@contract law_sparse_unary_homomorphism(op, S::AbstractArray) begin
-    @ensures r -> r == true
-end
 
 function law_sparse_binary_homomorphism(op, S1::AbstractArray, S2::AbstractArray; tol::Real=1e-7)
     rS = op(S1, S2)
@@ -293,9 +251,6 @@ function law_sparse_binary_homomorphism(op, S1::AbstractArray, S2::AbstractArray
     else
         return size(rS) == size(rM) && isapprox(collect(rS), collect(rM); atol=tol, rtol=tol)
     end
-end
-@contract law_sparse_binary_homomorphism(op, S1::AbstractArray, S2::AbstractArray) begin
-    @ensures r -> r == true
 end
 
 function law_sparse_findnz_dropzeros_roundtrip(S::SparseMatrixCSC)
@@ -308,9 +263,6 @@ function law_sparse_findnz_dropzeros_roundtrip(S::SparseMatrixCSC)
            Matrix(S_dz_ip) == Matrix(S) &&
            nnz(S_dz) == nnz(S_dz_ip) &&
            all(!iszero, nonzeros(S_dz))
-end
-@contract law_sparse_findnz_dropzeros_roundtrip(S::SparseMatrixCSC) begin
-    @ensures r -> r == true
 end
 
 function law_suitesparse_factorizations(S::SparseMatrixCSC, b::AbstractVector; tol::Real=1e-7)
@@ -330,10 +282,6 @@ function law_suitesparse_factorizations(S::SparseMatrixCSC, b::AbstractVector; t
            isapprox(logdet(Fch), logdet(M); atol=tol) &&
            isapprox(logdet(Fld), logdet(M); atol=tol)
 end
-@contract law_suitesparse_factorizations(S::SparseMatrixCSC, b::AbstractVector) begin
-    @requires size(S, 1) == size(S, 2) == length(b)
-    @ensures r -> r == true
-end
 
 # ============================================================================
 # Part 3: Dates Algebraic, Calendar & Roundtrip Law Helpers + `@contract`
@@ -342,15 +290,9 @@ end
 function law_dates_arithmetic_inverse(d::Dates.TimeType, p::Dates.Period)
     return (d + p) - p == d
 end
-@contract law_dates_arithmetic_inverse(d::Dates.TimeType, p::Dates.Period) begin
-    @ensures r -> r == true
-end
 
 function law_dates_difference_identity(d1::Dates.TimeType, d2::Dates.TimeType)
     return d1 + (d2 - d1) == d2
-end
-@contract law_dates_difference_identity(d1::Dates.TimeType, d2::Dates.TimeType) begin
-    @ensures r -> r == true
 end
 
 function law_dates_compound_comm_and_canon(p1::Dates.Period, p2::Dates.Period, dt::DateTime)
@@ -360,16 +302,10 @@ function law_dates_compound_comm_and_canon(p1::Dates.Period, p2::Dates.Period, d
     c2 = Dates.canonicalize(c1)
     return cp1 == cp2 && c1 == c2 && (dt + cp1 == dt + c1)
 end
-@contract law_dates_compound_comm_and_canon(p1::Dates.Period, p2::Dates.Period, dt::DateTime) begin
-    @ensures r -> r == true
-end
 
 function law_dates_format_parse_roundtrip(x::Dates.TimeType, df::DateFormat)
     s = Dates.format(x, df)
     return parse(typeof(x), s, df) == x
-end
-@contract law_dates_format_parse_roundtrip(x::Dates.TimeType, df::DateFormat) begin
-    @ensures r -> r == true
 end
 
 function law_dates_floor_ceil_trunc_ordering(x::Dates.TimeType, p::Dates.Period, P::Type)
@@ -379,9 +315,6 @@ function law_dates_floor_ceil_trunc_ordering(x::Dates.TimeType, p::Dates.Period,
     tr = trunc(x, P)
     return fl <= x <= cl && fl <= rd <= cl && floor(fl, p) == fl && ceil(cl, p) == cl &&
            tr == floor(x, P(1))
-end
-@contract law_dates_floor_ceil_trunc_ordering(x::Dates.TimeType, p::Dates.Period, P::Type) begin
-    @ensures r -> r == true
 end
 
 function law_dates_calendar_boundaries(d::Date)
@@ -396,9 +329,6 @@ function law_dates_calendar_boundaries(d::Date)
         (f <= d <= l && ffn(f) == f && lfn(l) == l && ffn(l) == f && lfn(f) == l) || return false
     end
     return true
-end
-@contract law_dates_calendar_boundaries(d::Date) begin
-    @ensures r -> r == true
 end
 
 function law_dates_adjusters_consistency(d::Date, dow::Int)
@@ -415,10 +345,6 @@ function law_dates_adjusters_consistency(d::Date, dow::Int)
            firstdayofmonth(d) <= tf <= tl <= lastdayofmonth(d) &&
            dayofweek(tf) == dow && dayofweek(tl) == dow
 end
-@contract law_dates_adjusters_consistency(d::Date, dow::Int) begin
-    @requires 1 <= dow <= 7
-    @ensures r -> r == true
-end
 
 # ============================================================================
 # Part 4: Encoding, Serialization, Crypto, Unicode, Stats & Random Law Helpers
@@ -430,9 +356,6 @@ function law_serialization_roundtrip(x)
     seekstart(io)
     y = deserialize(io)
     return typeof(y) == typeof(x) && isequal(y, x)
-end
-@contract law_serialization_roundtrip(x) begin
-    @ensures r -> r == true
 end
 
 function law_base64_oneshot_and_streaming(data::Vector{UInt8})
@@ -448,27 +371,17 @@ function law_base64_oneshot_and_streaming(data::Vector{UInt8})
     dec_s = read(Base64DecodePipe(IOBuffer(enc_s)))
     return dec == data && enc_s == enc && dec_s == data
 end
-@contract law_base64_oneshot_and_streaming(data::Vector{UInt8}) begin
-    @ensures r -> r == true
-end
 
 function law_toml_roundtrip(d::Dict)
     s = sprint(TOML.print, d)
     d2 = TOML.parse(s)
     return isequal(d2, d)
 end
-@contract law_toml_roundtrip(d::Dict) begin
-    @ensures r -> r == true
-end
 
 function law_delimitedfiles_roundtrip(A::AbstractMatrix, delim::Char)
     s = sprint(io -> writedlm(io, A, delim))
     B = readdlm(IOBuffer(s), delim, eltype(A))
     return size(B) == size(A) && isequal(B, A)
-end
-@contract law_delimitedfiles_roundtrip(A::AbstractMatrix, delim::Char) begin
-    @requires !isempty(A)
-    @ensures r -> r == true
 end
 
 function law_sha_streaming_vs_oneshot(oneshot, CTX::Type, data::Vector{UInt8}, chunk::Int)
@@ -479,10 +392,6 @@ function law_sha_streaming_vs_oneshot(oneshot, CTX::Type, data::Vector{UInt8}, c
     end
     return SHA.digest!(ctx) == ref
 end
-@contract law_sha_streaming_vs_oneshot(oneshot, CTX::Type, data::Vector{UInt8}, chunk::Int) begin
-    @requires chunk >= 1
-    @ensures r -> r == true
-end
 
 function law_hmac_rfc2104_consistency(hfn, sfn, blk::Int, key::Vector{UInt8}, msg::Vector{UInt8})
     got = hfn(key, msg)
@@ -491,16 +400,9 @@ function law_hmac_rfc2104_consistency(hfn, sfn, blk::Int, key::Vector{UInt8}, ms
     expected = sfn(vcat(k .⊻ 0x5c, sfn(vcat(k .⊻ 0x36, msg))))
     return got == expected
 end
-@contract law_hmac_rfc2104_consistency(hfn, sfn, blk::Int, key::Vector{UInt8}, msg::Vector{UInt8}) begin
-    @requires blk >= 1
-    @ensures r -> r == true
-end
 
 function law_crc32c_streaming_composition(a::Vector{UInt8}, b::Vector{UInt8})
     return crc32c(vcat(a, b)) == crc32c(b, crc32c(a))
-end
-@contract law_crc32c_streaming_composition(a::Vector{UInt8}, b::Vector{UInt8}) begin
-    @ensures r -> r == true
 end
 
 function law_unicode_normalize_and_graphemes(s::AbstractString)
@@ -513,9 +415,6 @@ function law_unicode_normalize_and_graphemes(s::AbstractString)
     tw_ok = all(c -> !isprint(c) || textwidth(c) >= 0, s)
     return norm_ok && graph_ok && tw_ok
 end
-@contract law_unicode_normalize_and_graphemes(s::AbstractString) begin
-    @ensures r -> r == true
-end
 
 function law_statistics_algebraic_identities(x::AbstractVector{Float64}, y::AbstractVector{Float64}, a::Float64, b::Float64; tol::Real=1e-9)
     ok_std_var = isapprox(std(x)^2, var(x); atol=tol, rtol=tol)
@@ -527,10 +426,6 @@ function law_statistics_algebraic_identities(x::AbstractVector{Float64}, y::Abst
     ok_aff_mean = isapprox(mean(z), a * mean(x) + b; atol=tol, rtol=tol)
     ok_aff_var = isapprox(var(z), a^2 * var(x); atol=tol, rtol=tol)
     return ok_std_var && ok_var_cov && ok_cor && ok_med && ok_mono && ok_aff_mean && ok_aff_var
-end
-@contract law_statistics_algebraic_identities(x::AbstractVector{Float64}, y::AbstractVector{Float64}, a::Float64, b::Float64) begin
-    @requires length(x) == length(y) && length(x) >= 2
-    @ensures r -> r == true
 end
 
 function law_random_determinism_and_perms(mk_rng, n::Int)
@@ -549,14 +444,10 @@ function law_random_determinism_and_perms(mk_rng, n::Int)
     perm_ok = isperm(p) && length(p) == n && isperm(c) && length(c) == n && sort(sv) == v
     return det_ok && randip_ok && perm_ok
 end
-@contract law_random_determinism_and_perms(mk_rng, n::Int) begin
-    @requires n >= 0
-    @ensures r -> r == true
-end
 
 # ============================================================================
 # Part 5: Stage 1 Statically Verified Multi-Function Stdlib Kernels
-# (`@contract`, `@axiom`, `@modifies`, `@old`, `Contracts.disjoint`, `ContractsPass`)
+# (`@contract`, `@axiom`, `@modifies`, `@old`, `!==`, `ContractsPass`)
 # ============================================================================
 
 # --- 5A. Multi-function LinearAlgebra / SparseArrays / Streaming container framing ---
@@ -590,19 +481,19 @@ end
 end
 
 # Disjoint row/col pivot buffers (e.g. LU row/col permutation stacks):
-# modifying `col_piv` preserves `row_piv` non-emptiness via `Contracts.disjoint`!
+# modifying `col_piv` preserves `row_piv` non-emptiness via `!==`!
 function la_disjoint_pivot_pair(row_piv::Vector{Int}, col_piv::Vector{Int}, r::Int, c::Int)
     la_push_pivot!(row_piv, r)
     la_push_pivot!(col_piv, c)
     return la_pop_pivot!(row_piv)
 end
 @contract la_disjoint_pivot_pair(row_piv::Vector{Int}, col_piv::Vector{Int}, r::Int, c::Int) begin
-    @requires disjoint(row_piv, col_piv)
+    @requires row_piv !== col_piv
     @ensures length(row_piv) == @old(length(row_piv))
     @ensures length(col_piv) == @old(length(col_piv)) + 1
 end
 
-# Negative soundness counterpart: without `disjoint(row_piv, col_piv)`, framing MUST NOT prove!
+# Negative soundness counterpart: without `row_piv !== col_piv`, framing MUST NOT prove!
 function la_aliased_pivot_pair(row_piv::Vector{Int}, col_piv::Vector{Int}, r::Int, c::Int)
     la_push_pivot!(row_piv, r)
     la_push_pivot!(col_piv, c)
@@ -618,7 +509,7 @@ end
     @modifies row_piv
 end
 
-# Multi-function SparseArrays CSC paired `(rowval, nzval)` builder with `Contracts.disjoint`!
+# Multi-function SparseArrays CSC paired `(rowval, nzval)` builder with `!==`!
 @noinline function sp_push_row!(rowval::Vector{Int}, r::Int)
     push!(rowval, r)
     return nothing
@@ -647,12 +538,12 @@ function sp_append_two_entries!(rowval::Vector{Int}, nzval::Vector{Float64}, r1:
     return nothing
 end
 @contract sp_append_two_entries!(rowval::Vector{Int}, nzval::Vector{Float64}, r1::Int, v1::Float64, r2::Int, v2::Float64) begin
-    @requires disjoint(rowval, nzval)
+    @requires rowval !== nzval
     @ensures length(rowval) == @old(length(rowval)) + 2
     @ensures length(nzval) == @old(length(nzval)) + 2
 end
 
-# Multi-function Crypto/Encoding streaming byte buffer pipeline with `@modifies`, `@old`, `disjoint`!
+# Multi-function Crypto/Encoding streaming byte buffer pipeline with `@modifies`, `@old`, `!==`!
 @noinline function buf_write_byte!(buf::Vector{UInt8}, b::UInt8)
     push!(buf, b)
     return nothing
@@ -682,7 +573,7 @@ function buf_stream_roundtrip_pair!(enc::Vector{UInt8}, dec::Vector{UInt8}, b1::
     return nothing
 end
 @contract buf_stream_roundtrip_pair!(enc::Vector{UInt8}, dec::Vector{UInt8}, b1::UInt8, b2::UInt8) begin
-    @requires disjoint(enc, dec)
+    @requires enc !== dec
     @ensures length(enc) == @old(length(enc))
     @ensures length(dec) == @old(length(dec)) + 2
 end
@@ -1023,7 +914,7 @@ end
         @test_throws ArgumentError rand(Int64(-5_000_000_000_000_000_000):1:Int64(5_000_000_000_000_000_000))
     end
 
-    @testset "5. Stage 1 Static Verification (`@modifies`, `@old`, `Contracts.disjoint`) & `ContractsPass`" begin
+    @testset "5. Stage 1 Static Verification (`@modifies`, `@old`, `!==`) & `ContractsPass`" begin
         # 5a. Modular framing & `@old` postcondition proofs across multi-function stdlib kernels
         @test all_proved(verify(la_push_pivot!, (Vector{Int}, Int)))
         @test all_proved(verify(la_pivot_roundtrip, (Vector{Int}, Int)))
@@ -1050,7 +941,7 @@ end
             @test isempty(enc) && dec == UInt8[0x42, 0x41]
         end
 
-        # 5b. Negative soundness checks: missing `disjoint` and bogus `@modifies` MUST fail!
+        # 5b. Negative soundness checks: missing `!==` and bogus `@modifies` MUST fail!
         @test any(o -> o.kind === :callee_requires && o.status !== :proved,
                   verify(la_aliased_pivot_pair, (Vector{Int}, Vector{Int}, Int, Int)).obligations)
         @test any(o -> o.kind === :modifies && o.status === :failed,

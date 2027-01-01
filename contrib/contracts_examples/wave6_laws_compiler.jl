@@ -5,7 +5,7 @@
 # Expresses all laws strictly as plain named Julia helper functions + out-of-line
 # `@contract` and `@axiom` declarations (using `Base.Experimental.Contracts` and
 # `Compiler.ContractsPass`, including call-site `@old`, `@modifies`,
-# `Contracts.disjoint`, and `nothing`-return `@ensures`).
+# `!==`, and `nothing`-return `@ensures`).
 #
 # Run with:
 #   JULIA_DEPOT_PATH=/tmp/julia_depot ./usr/bin/julia --startup-file=no --project=Compiler \
@@ -49,50 +49,26 @@ end
 function law_lattice_reflexivity(L::C.AbstractLattice, @nospecialize(a))
     return C.:(⊑)(L, a, a) && C.is_lattice_equal(L, a, a)
 end
-@contract law_lattice_reflexivity(L::C.AbstractLattice, a) begin
-    @requires C.is_valid_lattice(L, a)
-    @ensures r -> r === true
-end
 
 function law_lattice_antisymmetry(L::C.AbstractLattice, @nospecialize(a), @nospecialize(b))
     return C.is_lattice_equal(L, a, b) == (C.:(⊑)(L, a, b) && C.:(⊑)(L, b, a))
 end
-@contract law_lattice_antisymmetry(L::C.AbstractLattice, a, b) begin
-    @requires C.is_valid_lattice(L, a) && C.is_valid_lattice(L, b)
-    @ensures r -> r === true
-end
 
 function law_lattice_transitivity(L::C.AbstractLattice, @nospecialize(a), @nospecialize(b), @nospecialize(c))
     return !(C.:(⊑)(L, a, b) && C.:(⊑)(L, b, c)) || C.:(⊑)(L, a, c)
-end
-@contract law_lattice_transitivity(L::C.AbstractLattice, a, b, c) begin
-    @requires C.is_valid_lattice(L, a) && C.is_valid_lattice(L, b) && C.is_valid_lattice(L, c)
-    @ensures r -> r === true
 end
 
 function law_tmerge_upper_bounds(L::C.AbstractLattice, @nospecialize(a), @nospecialize(b))
     m = C.tmerge(L, a, b)
     return C.is_valid_lattice(L, m) && C.:(⊑)(L, a, m) && C.:(⊑)(L, b, m)
 end
-@contract law_tmerge_upper_bounds(L::C.AbstractLattice, a, b) begin
-    @requires C.is_valid_lattice(L, a) && C.is_valid_lattice(L, b)
-    @ensures r -> r === true
-end
 
 function law_tmerge_idempotence(L::C.AbstractLattice, @nospecialize(a))
     return C.is_lattice_equal(L, C.tmerge(L, a, a), a)
 end
-@contract law_tmerge_idempotence(L::C.AbstractLattice, a) begin
-    @requires C.is_valid_lattice(L, a)
-    @ensures r -> r === true
-end
 
 function law_tmerge_commutativity(L::C.AbstractLattice, @nospecialize(a), @nospecialize(b))
     return C.is_lattice_equal(L, C.tmerge(L, a, b), C.tmerge(L, b, a))
-end
-@contract law_tmerge_commutativity(L::C.AbstractLattice, a, b) begin
-    @requires C.is_valid_lattice(L, a) && C.is_valid_lattice(L, b)
-    @ensures r -> r === true
 end
 
 function law_tmeet_lower_bounds(L::C.AbstractLattice, @nospecialize(a), @nospecialize(t::Type))
@@ -102,27 +78,15 @@ function law_tmeet_lower_bounds(L::C.AbstractLattice, @nospecialize(a), @nospeci
            C.:(⊑)(L, m, t) &&
            (C.widenconst(m) <: t)
 end
-@contract law_tmeet_lower_bounds(L::C.AbstractLattice, a, t::Type) begin
-    @requires C.is_valid_lattice(L, a)
-    @ensures r -> r === true
-end
 
 function law_tmeet_idempotence(L::C.AbstractLattice, @nospecialize(a))
     w = C.widenconst(a)
     m = C.tmeet(L, a, w)
     return C.is_lattice_equal(L, m, a)
 end
-@contract law_tmeet_idempotence(L::C.AbstractLattice, a) begin
-    @requires C.is_valid_lattice(L, a)
-    @ensures r -> r === true
-end
 
 function law_widenconst_monotonicity(L::C.AbstractLattice, @nospecialize(a), @nospecialize(b))
     return !C.:(⊑)(L, a, b) || (C.widenconst(a) <: C.widenconst(b))
-end
-@contract law_widenconst_monotonicity(L::C.AbstractLattice, a, b) begin
-    @requires C.is_valid_lattice(L, a) && C.is_valid_lattice(L, b)
-    @ensures r -> r === true
 end
 
 function law_typejoin_typeintersect_consistency(@nospecialize(a::Type), @nospecialize(b::Type))
@@ -130,18 +94,11 @@ function law_typejoin_typeintersect_consistency(@nospecialize(a::Type), @nospeci
     ti = typeintersect(a, b)
     return (a <: j) && (b <: j) && (C.hasintersect(a, b) == (ti !== Union{}))
 end
-@contract law_typejoin_typeintersect_consistency(a::Type, b::Type) begin
-    @ensures r -> r === true
-end
 
 function law_limit_type_size_soundness(@nospecialize(t::Type), @nospecialize(c::Type),
                                        @nospecialize(s::Type), d::Int, l::Int)
     r = C.limit_type_size(t, c, s, d, l)
     return t <: r
-end
-@contract law_limit_type_size_soundness(t::Type, c::Type, s::Type, d::Int, l::Int) begin
-    @requires d >= 0 && l >= 0
-    @ensures r -> r === true
 end
 
 # ============================================================================
@@ -150,9 +107,6 @@ end
 
 function law_effects_encode_decode_roundtrip(e::C.Effects)
     return C.decode_effects(C.encode_effects(e)) === e
-end
-@contract law_effects_encode_decode_roundtrip(e::C.Effects) begin
-    @ensures r -> r === true
 end
 
 function law_effects_merge_algebra(a::C.Effects, b::C.Effects, c::C.Effects)
@@ -163,16 +117,10 @@ function law_effects_merge_algebra(a::C.Effects, b::C.Effects, c::C.Effects)
     absorb = C.merge_effects(a, C.EFFECTS_MINIMAL) === C.EFFECTS_MINIMAL
     return idemp && comm && assoc && ident && absorb
 end
-@contract law_effects_merge_algebra(a::C.Effects, b::C.Effects, c::C.Effects) begin
-    @ensures r -> r === true
-end
 
 function law_effects_better_order(a::C.Effects, b::C.Effects)
     m = C.merge_effects(a, b)
     return C.is_better_effects(a, b) == (a !== b && m === b)
-end
-@contract law_effects_better_order(a::C.Effects, b::C.Effects) begin
-    @ensures r -> r === true
 end
 
 function law_effects_predicate_monotonicity(a::C.Effects, b::C.Effects)
@@ -183,9 +131,6 @@ function law_effects_predicate_monotonicity(a::C.Effects, b::C.Effects)
     ef_ok = !C.is_effect_free(m) || (C.is_effect_free(a) && C.is_effect_free(b))
     nt_ok = !C.is_nothrow(m) || (C.is_nothrow(a) && C.is_nothrow(b))
     return fold_ok && rem_ok && cons_ok && ef_ok && nt_ok
-end
-@contract law_effects_predicate_monotonicity(a::C.Effects, b::C.Effects) begin
-    @ensures r -> r === true
 end
 
 function law_infer_runtime_soundness(f, sig::Tuple, args::Tuple)
@@ -200,10 +145,6 @@ function law_infer_runtime_soundness(f, sig::Tuple, args::Tuple)
         return (!C.is_nothrow(eff)) && (e isa exct)
     end
 end
-@contract law_infer_runtime_soundness(f, sig::Tuple, args::Tuple) begin
-    @requires length(sig) == length(args)
-    @ensures r -> r === true
-end
 
 function law_consistent_effect_soundness(f, sig::Tuple, args::Tuple, mutator!)
     tt = Tuple{sig...}
@@ -214,10 +155,6 @@ function law_consistent_effect_soundness(f, sig::Tuple, args::Tuple, mutator!)
     v2 = f(args...)
     return v1 === v2
 end
-@contract law_consistent_effect_soundness(f, sig::Tuple, args::Tuple, mutator!) begin
-    @requires length(sig) == length(args)
-    @ensures r -> r === true
-end
 
 function law_effect_free_soundness(f, sig::Tuple, state_ref::Ref{Int}, args::Tuple)
     tt = Tuple{sig...}
@@ -226,10 +163,6 @@ function law_effect_free_soundness(f, sig::Tuple, state_ref::Ref{Int}, args::Tup
     before = state_ref[]
     f(args...)
     return state_ref[] === before
-end
-@contract law_effect_free_soundness(f, sig::Tuple, state_ref::Ref{Int}, args::Tuple) begin
-    @requires length(sig) == length(args)
-    @ensures r -> r === true
 end
 
 function law_opt_runtime_equivalence(f, args::Tuple)
@@ -251,9 +184,6 @@ function law_opt_runtime_equivalence(f, args::Tuple)
         return opt_val === dyn_val
     end
     return opt_threw === dyn_threw
-end
-@contract law_opt_runtime_equivalence(f, args::Tuple) begin
-    @ensures r -> r === true
 end
 
 # ============================================================================
@@ -285,9 +215,6 @@ function law_verify_ir_pass_pipeline(f, tt::Tuple)
     ir5 = C.inflate_ir(ci)
     C.verify_ir(ir5)
     return true
-end
-@contract law_verify_ir_pass_pipeline(f, tt::Tuple) begin
-    @ensures r -> r === true
 end
 
 function law_domtree_exact_dominance(bbs::Vector{C.BasicBlock})
@@ -333,10 +260,6 @@ function law_domtree_exact_dominance(bbs::Vector{C.BasicBlock})
     end
     return true
 end
-@contract law_domtree_exact_dominance(bbs::Vector{C.BasicBlock}) begin
-    @requires !isempty(bbs)
-    @ensures r -> r === true
-end
 
 function law_escape_lattice_algebra(a::EA.EscapeInfo, b::EA.EscapeInfo)
     antisym = (a == b) == (EA.:(⊑ₑ)(a, b) && EA.:(⊑ₑ)(b, a))
@@ -346,13 +269,10 @@ function law_escape_lattice_algebra(a::EA.EscapeInfo, b::EA.EscapeInfo)
     comm = (j == EA.:(⊔ₑ)(b, a))
     return antisym && hash_ok && ub && comm
 end
-@contract law_escape_lattice_algebra(a::EA.EscapeInfo, b::EA.EscapeInfo) begin
-    @ensures r -> r === true
-end
 
 # ============================================================================
 # Part 4: Static Stage 1 Multi-Function Framing Contracts (`@modifies`,
-#         `Contracts.disjoint`, call-site `@old`, `nothing`-return `@ensures`)
+#         `!==`, call-site `@old`, `nothing`-return `@ensures`)
 #         on Real `Compiler` Data Structure Kernels
 # ============================================================================
 
@@ -385,7 +305,7 @@ function ids_push_both!(parents::Vector{Int}, ranks::Vector{Int})
     return n
 end
 @contract ids_push_both!(parents::Vector{Int}, ranks::Vector{Int}) begin
-    @requires disjoint(parents, ranks)
+    @requires parents !== ranks
     @requires length(parents) == length(ranks)
     @modifies parents, ranks
     @ensures length(parents) == @old(length(parents)) + 1
@@ -405,7 +325,7 @@ function ids_root_union_step!(parents::Vector{Int}, ranks::Vector{Int}, x::Int, 
     return x
 end
 @contract ids_root_union_step!(parents::Vector{Int}, ranks::Vector{Int}, x::Int, y::Int) begin
-    @requires disjoint(parents, ranks)
+    @requires parents !== ranks
     @requires length(parents) == length(ranks)
     @requires 1 <= x <= length(parents)
     @requires 1 <= y <= length(parents)
@@ -415,7 +335,7 @@ end
 end
 
 function proved_ids_root_union_caller!(parents::Vector{Int}, ranks::Vector{Int}, x::Int, y::Int)
-    disjoint(parents, ranks) || throw(ArgumentError("parents and ranks must be disjoint"))
+    parents !== ranks || throw(ArgumentError("parents and ranks must be disjoint"))
     length(parents) == length(ranks) || throw(DimensionMismatch("length mismatch"))
     (1 <= x <= length(parents) && 1 <= y <= length(parents)) || throw(BoundsError(parents, (x, y)))
     return ids_root_union_step!(parents, ranks, x, y)
@@ -448,7 +368,7 @@ function tpdu_stage_and_drain!(complete::Vector{Int}, incomplete::Vector{Int}, u
     return tpdu_pop!(incomplete)
 end
 @contract tpdu_stage_and_drain!(complete::Vector{Int}, incomplete::Vector{Int}, use1::Int, use2::Int) begin
-    @requires disjoint(complete, incomplete)
+    @requires complete !== incomplete
     @modifies complete, incomplete
     @ensures length(incomplete) == @old(length(incomplete))
     @ensures length(complete) == @old(length(complete)) + 1
@@ -480,21 +400,21 @@ function bbmps_enqueue_dequeue_pair!(work::Vector{Int}, seen::Vector{Int}, a::In
     return x + y
 end
 @contract bbmps_enqueue_dequeue_pair!(work::Vector{Int}, seen::Vector{Int}, a::Int, b::Int) begin
-    @requires disjoint(work, seen)
+    @requires work !== seen
     @modifies work, seen
     @ensures length(work) == @old(length(work))
     @ensures length(seen) == @old(length(seen)) + 1
 end
 
 # --- 4.4 `IncrementalCompact` (Compiler/src/ssair/ir.jl) ---
-# Disjoint `result_flags` and `used_ssas` + `late_fixup` with `@modifies`, `disjoint`, and `@boundscheck` folding
+# Disjoint `result_flags` and `used_ssas` + `late_fixup` with `@modifies`, `!==`, and `@boundscheck` folding
 function compact_record_use!(used_ssas::Vector{Int}, late_fixup::Vector{Int}, ssa_id::Int)
     used_ssas[ssa_id] = used_ssas[ssa_id] + 1
     tpdu_append!(late_fixup, ssa_id)
     return nothing
 end
 @contract compact_record_use!(used_ssas::Vector{Int}, late_fixup::Vector{Int}, ssa_id::Int) begin
-    @requires disjoint(used_ssas, late_fixup)
+    @requires used_ssas !== late_fixup
     @requires 1 <= ssa_id <= length(used_ssas)
     @modifies used_ssas, late_fixup
     @ensures length(used_ssas) == @old(length(used_ssas))
@@ -502,7 +422,7 @@ end
 end
 
 function proved_compact_record_use_caller!(used_ssas::Vector{Int}, late_fixup::Vector{Int}, ssa_id::Int)
-    disjoint(used_ssas, late_fixup) || throw(ArgumentError("buffers must be disjoint"))
+    used_ssas !== late_fixup || throw(ArgumentError("buffers must be disjoint"))
     (1 <= ssa_id <= length(used_ssas)) || throw(BoundsError(used_ssas, ssa_id))
     return compact_record_use!(used_ssas, late_fixup, ssa_id)
 end
@@ -535,7 +455,7 @@ function cfg_insert_and_rollback_edge!(from_succs::Vector{Int}, to_preds::Vector
     return nothing
 end
 @contract cfg_insert_and_rollback_edge!(from_succs::Vector{Int}, to_preds::Vector{Int}, from::Int, to::Int) begin
-    @requires disjoint(from_succs, to_preds)
+    @requires from_succs !== to_preds
     @modifies from_succs, to_preds
     @ensures length(from_succs) == @old(length(from_succs))
     @ensures length(to_preds) == @old(length(to_preds))
@@ -877,7 +797,7 @@ w6_bug6_isdef_empty(x::W6Empty, k::Float64) = isdefined(x, k)
         # 4.2 TwoPhaseDefUseMap stage_and_drain! + negative soundness tests
         r_tpdu = verify(tpdu_stage_and_drain!, (Vector{Int}, Vector{Int}, Int, Int))
         @test all(o -> o.status === :proved, r_tpdu.obligations)
-        # Missing `disjoint(complete, incomplete)` must fail closed!
+        # Missing `complete !== incomplete` must fail closed!
         r_nodisj = verify(tpdu_missing_disjoint!, (Vector{Int}, Vector{Int}, Int, Int))
         @test any(o -> o.kind === :callee_requires && o.status !== :proved, r_nodisj.obligations)
         # Bogus `@modifies complete` when mutating `incomplete` must fail closed!

@@ -157,81 +157,83 @@ end
     @requires flag || checkbounds(Bool, x, perm)
 end
 
-# Wave 5 / Relational & Framing Contracts test functions (top-level methods)
-@noinline function stack_push!(v::Vector{Int}, x::Int)
+# Direct composition of Base `Vector` mutators (backed by built-in `@axiom`s in `base/contracts.jl`)
+function raw_push_pop!(v::Vector{Int}, x::Int)
     push!(v, x)
-    return nothing
-end
-@contract stack_push!(v::Vector{Int}, x::Int) begin
-    @modifies v
-    @ensures length(v) == @old(length(v)) + 1
-    @ensures !isempty(v)
-end
-
-@noinline function stack_pop!(v::Vector{Int})
     return pop!(v)
 end
-@axiom stack_pop!(v::Vector{Int}) begin
-    @requires !isempty(v)
+@contract raw_push_pop!(v::Vector{Int}, x::Int) begin
     @modifies v
-    @ensures length(v) == @old(length(v)) - 1
-end
-
-function seq_push_pop(v::Vector{Int}, x::Int)
-    stack_push!(v, x)
-    return stack_pop!(v)
-end
-@contract seq_push_pop(v::Vector{Int}, x::Int) begin
     @ensures length(v) == @old(length(v))
 end
 
-function seq_push2_pop2(v::Vector{Int}, x::Int, y::Int)
-    stack_push!(v, x)
-    stack_push!(v, y)
-    a = stack_pop!(v)
-    b = stack_pop!(v)
+function raw_push2_pop2!(v::Vector{Int}, x::Int, y::Int)
+    push!(v, x)
+    push!(v, y)
+    a = pop!(v)
+    b = pop!(v)
     return a + b
 end
-@contract seq_push2_pop2(v::Vector{Int}, x::Int, y::Int) begin
+@contract raw_push2_pop2!(v::Vector{Int}, x::Int, y::Int) begin
+    @modifies v
     @ensures length(v) == @old(length(v))
 end
 
-function seq_push1_pop2(v::Vector{Int}, x::Int)
-    stack_push!(v, x)
-    stack_pop!(v)
-    return stack_pop!(v)
+function raw_pushfirst_popfirst!(v::Vector{Int}, x::Int)
+    pushfirst!(v, x)
+    return popfirst!(v)
+end
+@contract raw_pushfirst_popfirst!(v::Vector{Int}, x::Int) begin
+    @modifies v
+    @ensures length(v) == @old(length(v))
 end
 
-function seq_pop_push(v::Vector{Int}, x::Int)
-    r = stack_pop!(v)
-    stack_push!(v, x)
+function raw_empty!(v::Vector{Int})
+    empty!(v)
+    return nothing
+end
+@contract raw_empty!(v::Vector{Int}) begin
+    @modifies v
+    @ensures length(v) == 0
+end
+
+function raw_push1_pop2!(v::Vector{Int}, x::Int)
+    push!(v, x)
+    pop!(v)
+    return pop!(v)
+end
+
+function raw_pop_push!(v::Vector{Int}, x::Int)
+    r = pop!(v)
+    push!(v, x)
     return r
 end
 
-function two_vecs_noalias(v::Vector{Int}, w::Vector{Int}, x::Int, y::Int)
-    stack_push!(v, x)
-    stack_push!(w, y)
-    return stack_pop!(v)
+function two_vecs_distinct(v::Vector{Int}, w::Vector{Int}, x::Int, y::Int)
+    push!(v, x)
+    push!(w, y)
+    return pop!(v)
 end
-@contract two_vecs_noalias(v::Vector{Int}, w::Vector{Int}, x::Int, y::Int) begin
-    @requires disjoint(v, w)
+@contract two_vecs_distinct(v::Vector{Int}, w::Vector{Int}, x::Int, y::Int) begin
+    @requires v !== w
+    @modifies v, w
     @ensures length(v) == @old(length(v))
     @ensures length(w) == @old(length(w)) + 1
 end
 
 function two_vecs_mightalias_only(v::Vector{Int}, w::Vector{Int}, x::Int, y::Int)
-    stack_push!(v, x)
-    stack_push!(w, y)
-    return stack_pop!(v)
+    push!(v, x)
+    push!(w, y)
+    return pop!(v)
 end
 @contract two_vecs_mightalias_only(v::Vector{Int}, w::Vector{Int}, x::Int, y::Int) begin
     @requires !Base.mightalias(v, w)
 end
 
 function two_vecs_aliased(v::Vector{Int}, w::Vector{Int}, x::Int, y::Int)
-    stack_push!(v, x)
-    stack_push!(w, y)
-    return stack_pop!(v)
+    push!(v, x)
+    push!(w, y)
+    return pop!(v)
 end
 
 function inlined_two_vecs_push(v::Vector{Int}, w::Vector{Int}, x::Int, y::Int)
@@ -240,13 +242,35 @@ function inlined_two_vecs_push(v::Vector{Int}, w::Vector{Int}, x::Int, y::Int)
     return v[end]
 end
 @contract inlined_two_vecs_push(v::Vector{Int}, w::Vector{Int}, x::Int, y::Int) begin
-    @requires disjoint(v, w)
+    @requires v !== w
     @ensures length(v) == @old(length(v)) + 1
     @ensures length(w) == @old(length(w)) + 1
 end
 
+# Empty `v` + `!Base.mightalias(v, p)` can still share backing Memory via `Base.wrap(Array, mem, 0)`:
+# `push!(v, 10^9)` must invalidate `elem_bounds(p)` unless `!isempty(v)` is also proved!
+function push_empty_may_alias_elem_oob(x::Vector{Float64}, v::Vector{Int}, p::Vector{Int})
+    checkbounds(Bool, x, p) || return 0.0
+    isempty(p) && return 0.0
+    push!(v, 10^9)
+    return x[p[1]]
+end
+@contract push_empty_may_alias_elem_oob(x::Vector{Float64}, v::Vector{Int}, p::Vector{Int}) begin
+    @requires v !== p && x !== v && !Base.mightalias(v, p)
+end
+
+function push_nonempty_noalias_elem_ok(x::Vector{Float64}, v::Vector{Int}, p::Vector{Int})
+    checkbounds(Bool, x, p) || return 0.0
+    isempty(p) && return 0.0
+    push!(v, 10^9)
+    return x[p[1]]
+end
+@contract push_nonempty_noalias_elem_ok(x::Vector{Float64}, v::Vector{Int}, p::Vector{Int}) begin
+    @requires v !== p && x !== v && !isempty(v) && !Base.mightalias(v, p)
+end
+
 function bogus_modifies!(v::Vector{Int}, w::Vector{Int}, x::Int)
-    stack_push!(w, x)
+    push!(w, x)
     return nothing
 end
 @contract bogus_modifies!(v::Vector{Int}, w::Vector{Int}, x::Int) begin
@@ -280,7 +304,7 @@ function after_tie_oob(x::Vector{Float64}, a::Vector{Int}, b::Vector{Int})
     return x[b[1]]
 end
 @contract after_tie_oob(x::Vector{Float64}, a::Vector{Int}, b::Vector{Int}) begin
-    @requires disjoint(a, b)
+    @requires a !== b && !Base.mightalias(a, b)
 end
 
 # Claude follow-up soundness counterexample #1: direct `p.ref[]` on empty `p` must NOT inherit `elem_bounds`
@@ -323,7 +347,7 @@ end
 @noinline function irr_push!(v::Vector{Int}, n::Int)
     n < 0 && @goto test
     @label body
-    stack_push!(v, n)
+    push!(v, n)
     n -= 1
     @label test
     n > 0 && @goto body
@@ -602,47 +626,53 @@ end
         @test c_dg.bc_true >= 1
     end
 
-    @testset "6. Modular @old postconditions, nothing-return @ensures & @modifies framing" begin
-        # 6a. Nothing-returning mutating function with `@modifies` + `@old` postcondition + `!isempty`
-        r_push = verify(stack_push!, (Vector{Int}, Int))
-        @test length(r_push.obligations) == 3
-        @test all(o -> o.status === :proved, r_push.obligations)
+    @testset "6. Built-in Base Vector axioms, @old postconditions & @modifies framing" begin
+        @test !isdefined(Base.Experimental.Contracts, :disjoint)
 
-        # 6b. Modular composition across push!/pop! sequences via callee `@old` postconditions
-        @test all(o -> o.status === :proved, verify(seq_push_pop, (Vector{Int}, Int)).obligations)
-        @test all(o -> o.status === :proved, verify(seq_push2_pop2, (Vector{Int}, Int, Int)).obligations)
+        # 6a. Direct composition of raw Base mutators (`push!`, `pop!`, `pushfirst!`, `popfirst!`, `empty!`)
+        @test_verified raw_push_pop!(Vector{Int}, Int)
+        @test_verified raw_push2_pop2!(Vector{Int}, Int, Int)
+        @test_verified raw_pushfirst_popfirst!(Vector{Int}, Int)
+        @test_verified raw_empty!(Vector{Int})
+
+        # `ContractsPass` dual-CodeInstance handoff on raw `push!(v, x); pop!(v)`
+        interp_pop = ContractVerifyingInterpreter()
+        ir_pop, _ = code_ircode_verified(raw_push_pop!, (Vector{Int}, Int); interp=interp_pop)
+        @test any(((nm, ow),) -> nm === :pop! && ow isa UncheckedContractCacheOwner, invoked_targets(ir_pop))
 
         # Negative soundness tests: push1_pop2 (2nd pop must fail) and pop_push (pop must fail)
-        r_p1p2 = verify(seq_push1_pop2, (Vector{Int}, Int))
+        r_p1p2 = verify(raw_push1_pop2!, (Vector{Int}, Int))
         @test count(o -> o.kind === :callee_requires && o.status === :proved, r_p1p2.obligations) == 1
         @test count(o -> o.kind === :callee_requires && o.status !== :proved, r_p1p2.obligations) == 1
 
-        r_pp = verify(seq_pop_push, (Vector{Int}, Int))
+        r_pp = verify(raw_pop_push!, (Vector{Int}, Int))
         @test any(o -> o.kind === :callee_requires && o.status !== :proved, r_pp.obligations)
 
-        # 6c. `@modifies` framing across disjoint containers (`Contracts.disjoint`, resize-stable!)
-        let z = Int[], v = [1, 2, 3], w = unsafe_wrap(Array, pointer(v), 3)
-            @test !disjoint(z, z)
-            @test disjoint(Int[], Int[])
-            @test !disjoint(v, w) # Claude follow-up #3: distinct Memory objects sharing pointer range!
-        end
-        @test all(o -> o.status === :proved,
-                  verify(two_vecs_noalias, (Vector{Int}, Vector{Int}, Int, Int)).obligations)
-        # `!Base.mightalias(v, w)` is NOT resize-stable (`mightalias(Int[], Int[]) == false`), so framing must fail!
+        # 6b. `@modifies` framing via standard Julia `v !== w` (length framing) and `!Base.mightalias`
+        @test_verified two_vecs_distinct(Vector{Int}, Vector{Int}, Int, Int)
+        # `!Base.mightalias(v, w)` alone is NOT resize-stable (`mightalias(Int[], Int[]) == false`), so framing must fail!
         @test any(o -> o.kind === :callee_requires && o.status !== :proved,
                   verify(two_vecs_mightalias_only, (Vector{Int}, Vector{Int}, Int, Int)).obligations)
         @test any(o -> o.kind === :callee_requires && o.status !== :proved,
                   verify(two_vecs_aliased, (Vector{Int}, Vector{Int}, Int, Int)).obligations)
-        @test all(o -> o.status === :proved,
-                  verify(inlined_two_vecs_push, (Vector{Int}, Vector{Int}, Int, Int)).obligations)
+        @test_verified inlined_two_vecs_push(Vector{Int}, Vector{Int}, Int, Int)
         @test any(o -> o.kind === :modifies && o.status === :failed,
                   verify(bogus_modifies!, (Vector{Int}, Vector{Int}, Int)).obligations)
 
-        # 6d. Adversarial soundness regressions from Claude audits
+        # Empty `v` + `!Base.mightalias(v, p)` must NOT preserve `elem_bounds(p)` across `push!(v, ...)`
+        ir_wrap_oob, _ = code_ircode_unchecked(push_empty_may_alias_elem_oob, (Vector{Float64}, Vector{Int}, Vector{Int}))
+        @test count_boundschecks(ir_wrap_oob).bc_true >= 1
+        # Non-empty `v` + `!Base.mightalias(v, p)` + `x !== v` proves `elem_bounds(p)` soundly!
+        ir_wrap_ok, _ = code_ircode_unchecked(push_nonempty_noalias_elem_ok, (Vector{Float64}, Vector{Int}, Vector{Int}))
+        if !CHECK_BOUNDS_YES
+            @test count_boundschecks(ir_wrap_ok).bc_true == 0
+        end
+
+        # 6c. Adversarial soundness regressions from Claude audits
         # Hole #1: inlined `memoryrefset!` with bogus `@modifies ()` must fail closed
         @test any(o -> o.kind === :modifies && o.status === :failed,
                   verify(poison_elem!, (Vector{Int},)).obligations)
-        # Hole #3: modifying both `a` and `b` must drop `disjoint(a, b)` even when `checkbounds` follows `tie_two!`
+        # Hole #3: modifying both `a` and `b` clears `non_aliasing` so `a[1] = ...` invalidates `elem_bounds(b)`
         ir_tie, _ = code_ircode_unchecked(after_tie_oob, (Vector{Float64}, Vector{Int}, Vector{Int}))
         @test count_boundschecks(ir_tie).bc_true >= 1
         # Hole #4: `invoke` to `k_invoke!(::AbstractVector{Int})` must NOT verify `k_invoke!(::Vector{Int})`
