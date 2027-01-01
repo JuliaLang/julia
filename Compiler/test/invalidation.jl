@@ -682,3 +682,10 @@ let
     @eval Base.isready(::ExtendedIsReady.CustomPool) = true
     @test ci.max_world == typemax(UInt)
 end
+
+# Packages extend functions of Base and define interpreters, which must not invalidate the
+# compiler. This needs a process without the interpreters that other tests define.
+let cmd = `$(Base.julia_cmd()) --startup-file=no $(joinpath(@__DIR__, "invalidation_interpreter.jl"))`
+    cmd = addenv(cmd, "JULIA_LOAD_PATH" => join(Base.load_path(), Sys.iswindows() ? ';' : ':'))
+    @test success(pipeline(cmd; stdout, stderr))
+end
