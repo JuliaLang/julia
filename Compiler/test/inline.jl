@@ -1663,6 +1663,158 @@ let src = code_typed1((Int,)) do x
     @test count(iscall((src, setfield!)), src.code) == 1
 end
 
+# An inlined finalizer must run once for each time it is registered, after the last use of the
+# object. This doesn't count calls by the GC.
+function count_inlined_finalizers(@nospecialize(f), args...)
+    Base.code_ircode(f, map(typeof, args)) # throws if the IR is invalid, instead of aborting
+    prev = GC.enable(false)
+    init_finalization_count!()
+    f(args...)
+    n = get_finalization_count()
+    GC.enable(prev)
+    return n
+end
+# so that an object can be the finalizer of another one
+(o::DoAllocWithFieldInter)(::DoAllocWithFieldInter) = add_to_field!(o, 1)
+@noinline add_to_field!(o, n) = (o.x += n; nothing)
+@testset "insertion point of inlined finalizers" begin
+    # the block after the last use is in a loop
+    function f1(n)
+        o = DoAllocWithField(1)
+        n[] > 5 && (o.x = 2)
+        while n[] > 0
+            n[] -= 1
+        end
+    end
+    @test count_inlined_finalizers(f1, Ref(3)) == 0
+    # registered in a loop
+    function f2(n)
+        o = DoAllocWithFieldInter(1)
+        @label again
+        register_finalizer!(o)
+        (n -= 1) > 0 && @goto again
+        return o.x
+    end
+    @test count_inlined_finalizers(f2, 3) == 0
+    # not always registered
+    function f3(c)
+        o = DoAllocWithFieldInter(1)
+        c && register_finalizer!(o)
+        return o.x
+    end
+    @test count_inlined_finalizers(f3, false) == 0
+    # read or written after a block that is on all paths
+    function f4(use, n)
+        s = 0
+        while true
+            o = DoAllocWithField(1)
+            n == 0 && return s
+            s += use(o)
+            n -= 1
+        end
+    end
+    @test count_inlined_finalizers(f4, o -> o.x, 3) == 0
+    @test count_inlined_finalizers(f4, o -> (o.x = 2), 3) == 0
+    # registered and used in one block, with a call that may throw in between
+    function f5()
+        o = DoAllocWithField(1)
+        yield()
+        return o.x
+    end
+    @test count_inlined_finalizers(f5) == 0
+    # The outer `try` is repeated after an exception. If this loop was written in `f6`, `o` would
+    # get φ-nodes, and its finalizer would not be inlined anyway.
+    @inline retry(f) = while true; try; return f(); catch; end; end
+    function f6()
+        o = DoAllocWithFieldInter(1)
+        retry() do
+            @inline
+            try
+                register_finalizer!(o)
+                o.x = 2
+                yield()
+            catch
+            end
+            yield()
+        end
+    end
+    @test count_inlined_finalizers(f6) == 0
+    # one loop was left before, and the other one allocates a new object
+    function f7()
+        while true
+            try
+                o = DoAllocWithFieldInter(1)
+                retry(yield)
+                register_finalizer!(o)
+                o.x = 2
+                yield()
+                return
+            catch
+            end
+        end
+    end
+    @test count_inlined_finalizers(f7) == 2
+    # a use in another block than the one that is on all paths (#65809)
+    function f8(c1, c2)
+        o = DoAllocWithField(1)
+        c1 && @goto first
+        c2 && @goto first
+        @label last
+        return o.x
+        @label first
+        o.x += 1
+        @goto last
+    end
+    @test count_inlined_finalizers(f8, false, false) == 1
+    # SROA inserts a φ-node for `y[]`
+    function f9(c)
+        y = Ref(0)
+        o = DoAllocWithField(0)
+        c ? (y[] = o.x = 1) : (y[] = o.x = 2)
+        return y[]
+    end
+    @test count_inlined_finalizers(f9, true) == 1
+    # The block has only φ-nodes. SROA replaces the one for `t`, and the finalizer needs a tuple.
+    function f10(c, n)
+        o = DoAllocWithFieldInter(0)
+        finalizer((os...) -> add_finalization_count!((@inbounds os[1]).x), o)
+        c ? (o.x = y = 1; t = (1, 2.0)) : (o.x = y = n; t = (n, 3.0))
+        i = 0
+        while i < n
+            i += t[1] + y
+        end
+        return i
+    end
+    @test count_inlined_finalizers(f10, true, 2) == 1
+    # an `r[]` that is never read is not an alias of `o`
+    function f11()
+        o = DoAllocWithField(1)
+        r = Ref{Any}()
+        r[] = o
+        return
+    end
+    @test count_inlined_finalizers(f11) == 1
+    # `o` is used in the finalizer of `o2`, which is inlined first, and after that. The two
+    # finalizers can run in any order.
+    function f12()
+        o2 = DoAllocWithFieldInter(0)
+        o = register_finalizer!(DoAllocWithFieldInter(0))
+        finalizer(o, o2)
+        add_to_field!(o, 10)
+        return
+    end
+    @test count_inlined_finalizers(f12) in (10, 11)
+    # the finalizer of `o2` is inlined in front of a `GotoIfNot`
+    function f13(c)
+        o2 = DoAllocWithFieldInter(0)
+        o = register_finalizer!(DoAllocWithFieldInter(1))
+        finalizer(o, o2)
+        y = c ? (o2.x = 1; false) : (o2.x = 2; true)
+        return y ? 1 : 2
+    end
+    @test count_inlined_finalizers(f13, true) in (1, 2)
+end
+
 # optimize `[push!|pushfirst!](::Vector{Any}, x...)`
 @testset "optimize `$f(::Vector{Any}, x...)`" for f = Any[push!, pushfirst!]
     @eval begin
