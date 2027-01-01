@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
-  "last_updated": "2026-12-31",
+  "last_updated": "2027-01-01",
   "repository": "JuliaLang/julia",
   "base_commit": "565d8bb70c2e4856a803193b6632503f98c4c7f5",
   "contracts_branch": "experimental-contracts-poc",
-  "contracts_commit": "9c73cbf7fa",
+  "contracts_commit": "a216c09605",
   "upstream_references": {
     "keno_ai_bugs_rollup_pr": "https://github.com/JuliaLang/julia/pull/66149",
     "keno_ai_staging_repo": "https://github.com/KenoAIStaging/julia",
@@ -323,6 +323,27 @@
         "contrib/contracts_examples/wave5_base_numerics_collections.jl",
         "contrib/contracts_examples/wave5_stdlibs_deep.jl",
         "contrib/contracts_examples/wave5_lowering_syntax_stdlibs.jl"
+      ]
+    },
+    {
+      "wave": 6,
+      "scope": [
+        "Multi-function & relational laws (plain named helpers + out-of-line @contract/@axiom, @modifies, @old, Contracts.disjoint)",
+        "Compiler: type-lattice partial order/join/meet, effects algebra, inference-vs-runtime soundness, SSAIR pipeline, DomTree, EscapeAnalysis, Compiler data-structure framing",
+        "Base: collection LIFO/FIFO/set/dict protocols, aliasing splice!, equality/hash/order laws, string/char/IO/SecretBuffer protocols, permutation algebra",
+        "Base: wrapper homomorphism, indexing/bounds/Slice laws, broadcast fusion/homomorphism, reduction/scan laws, range sub-indexing & algebra",
+        "Base: float/BigFloat/Rational/Complex/Int arithmetic, trig/hyperbolic/inverse identities, promotion/widen, parse/print roundtrips",
+        "Stdlibs: LinearAlgebra factorizations/structured matrices/matrix functions, SparseArrays, Dates calendar/period arithmetic, Serialization roundtrips, Random, Statistics, Printf, Base64, SHA, UUIDs, TOML",
+        "Frontend & Tools: JuliaSyntax/JuliaLowering/show_unquoted roundtrips & control-flow lowering, StyledStrings/AnnotatedString, Markdown HTML/plain/term, REPL, Filesystem"
+      ],
+      "bugs_added": 63,
+      "example_files": [
+        "contrib/contracts_examples/wave6_laws_compiler.jl",
+        "contrib/contracts_examples/wave6_laws_collections_protocols.jl",
+        "contrib/contracts_examples/wave6_laws_arrays_views_ranges.jl",
+        "contrib/contracts_examples/wave6_laws_numerics_math.jl",
+        "contrib/contracts_examples/wave6_laws_stdlibs.jl",
+        "contrib/contracts_examples/wave6_laws_frontend_tools.jl"
       ]
     }
   ],
@@ -13447,6 +13468,2305 @@
         "related_issues": [],
         "notes": "Wave 5 newly discovered; pending full upstream issue sweep.",
         "last_checked": "2026-12-31"
+      }
+    },
+    {
+      "id": "BUG-395",
+      "wave": 6,
+      "wave_agent": "Wave 6A",
+      "title": "typeegal_apply_type_tfunc returns Core.TypeEgal for non-Const Type arguments, ignoring Core.TypeEgal{Union{}} === Core.TypeofBottom::DataType and causing full type confusion",
+      "component": "Compiler",
+      "function": "Compiler.typeegal_apply_type_tfunc",
+      "severity": "critical",
+      "category": "type_confusion",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "Compiler/src/tfuncs.jl:1946-1955"
+      ],
+      "mwe": "f_field(T::Type) = getfield(Core.TypeEgal{T}, :T)\nf_checks(T::Type) = (typeof(Core.TypeEgal{T}), Core.TypeEgal{T} isa Core.TypeEgal, Core.TypeEgal{T} === Core.TypeofBottom)\n@show f_field(Union{})   # returns typename(Core.TypeofBottom)::Core.TypeName (inferred as Core.AnyType!)\n@show f_checks(Union{})  # returns (Core.TypeEgal, true, false)",
+      "observed": "f_field(Union{}) silently reads offset 0 of Core.TypeofBottom::DataType and returns typename(Core.TypeofBottom)::Core.TypeName typed as Core.AnyType instead of throwing FieldError(DataType, :T); f_checks(Union{}) returns (Core.TypeEgal, true, false) even though Core.TypeEgal{Union{}} === Core.TypeofBottom has typeof == DataType.",
+      "expected": "f_field(Union{}) throws FieldError(DataType, :T) (matching direct getfield(Core.TypeEgal{Union{}}, :T)), and f_checks(Union{}) returns (DataType, false, true).",
+      "suspected_root_cause": "Compiler/src/tfuncs.jl:1946-1955: `typeegal_apply_type_tfunc` unconditionally returns `Core.TypeEgal` when `argtypes[2]` is not a `Const`, forgetting that `Core.apply_type(Core.TypeEgal, Union{})` evaluates to `Core.TypeofBottom`, whose runtime type is `DataType` (not `Core.TypeEgal`). When `argtypes[2]` intersects `Core.TypeofBottom`, it must return `Union{Core.TypeEgal, Core.TypeEgal{Core.TypeofBottom}}` (or `Union{Core.TypeEgal, DataType}`).",
+      "contract_violated": "@contract law_infer_runtime_soundness(f, sig, args) (@ensures r -> val isa Base.infer_return_type(f, Tuple{sig...}))",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Audited against KenoAIStaging/julia next (Compiler/src/tfuncs.jl) and JuliaLang/julia open issues/PRs: novel and untracked.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-396",
+      "wave": 6,
+      "wave_agent": "Wave 6A",
+      "title": "intrinsic_exct and intrinsic_effects mark sdiv_int, udiv_int, srem_int, and urem_int as EFFECTS_TOTAL (+n, +u) with exct = Union{}, deleting DivideError try/catch handlers and emitting SIGILL",
+      "component": "Compiler",
+      "function": "Compiler.intrinsic_exct, Compiler.intrinsic_effects",
+      "severity": "high",
+      "category": "effects_soundness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "Compiler/src/tfuncs.jl:3615-3630"
+      ],
+      "mwe": "f(a::Bool, b::Bool) = (try; Core.Intrinsics.sdiv_int(a, b); return :ok; catch e; return e; end)\n@show Base.infer_effects(Core.Intrinsics.sdiv_int, (Bool, Bool))\n@show f(true, true)   # returns :ok (ADCE deleted sdiv_int + catch)\n@show f(true, false)  # returns :ok\nBase.invokelatest(Core.Intrinsics.sdiv_int, true, true) # throws DivideError()\n# Also: g(b::Bool) = (y = Core.Intrinsics.sdiv_int(true, true); b ? y : false); g(false) -> signal 4: Illegal instruction (SIGILL)",
+      "observed": "Base.infer_effects(Core.Intrinsics.sdiv_int, (Bool, Bool)) returns EFFECTS_TOTAL (+c,+e,+re,+n,+t,+s,+m,+u,+o,+r) and infer_exception_type returns Union{}; ADCE deletes throwing sdiv_int/udiv_int/srem_int/urem_int calls inside try/catch so f(true, true) and f(true, false) return :ok instead of DivideError(), and g(false) aborts with SIGILL on an unused branch.",
+      "expected": "Unchecked division/remainder intrinsics must not be inferred as both +n (nothrow) and +u (noub): they either throw DivideError() (violating :nothrow / exct = Union{}) or execute LLVM UB on division by zero or signed typemin/-1 overflow (violating :noub = ALWAYS_TRUE).",
+      "suspected_root_cause": "Compiler/src/tfuncs.jl:3615-3630, 3730-3761, 3816-3832: `intrinsic_exct` only special-cases `checked_{s,u}{div,rem}_int` and lets `sdiv_int`, `udiv_int`, `srem_int`, and `urem_int` fall through to the generic math/bits branch returning `Union{}` (nothrow), while `intrinsic_effects` unconditionally sets `noub = ALWAYS_TRUE`.",
+      "contract_violated": "@contract law_infer_runtime_soundness(f, sig, args) (@ensures throwing call implies !is_nothrow(infer_effects(f, tt)) && e isa infer_exception_type(f, tt))",
+      "dev_status": {
+        "status": "held_back_keno_overlap",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": "Overlaps KenoAIStaging/julia next commit be99ef71ba (fix/issue-56057-unchecked-div-effects)."
+      },
+      "upstream_tracking": {
+        "known_issue": "JuliaLang/julia#56057",
+        "open_prs": [],
+        "keno_ai_bugs_list": true,
+        "keno_branch": "KenoAIStaging/julia:next (fix/issue-56057-unchecked-div-effects, be99ef71ba)",
+        "related_issues": [
+          "JuliaLang/julia#56057"
+        ],
+        "notes": "Exact overlap with KenoAIStaging/julia next commit be99ef71ba (`inference: Taint :noub for unchecked integer division`).",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-397",
+      "wave": 6,
+      "wave_agent": "Wave 6A",
+      "title": "EscapeAnalysis.escape_call! treats pointer-storing intrinsics (unsafe_store!/pointerset, atomic_pointerset/swap/replace, llvmcall) as non-escaping, marking heap-escaped allocations NoEscape",
+      "component": "Compiler",
+      "function": "Compiler.EscapeAnalysis.escape_call!",
+      "severity": "high",
+      "category": "escape_analysis_soundness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "Compiler/src/ssair/EscapeAnalysis.jl:1105-1112"
+      ],
+      "mwe": "using InteractiveUtils: @activate; using Compiler; @activate Compiler\nmutable struct EAMut; x::Int; end\nf_us(p::Ptr{Any}) = (b = EAMut(42); unsafe_store!(p, b); nothing)\nir, _ = only(Base.code_ircode(f_us, (Ptr{Any},)))\nest = Compiler.EscapeAnalysis.analyze_escapes(ir, 2, Compiler.optimizer_lattice(Compiler.NativeInterpreter()), _ -> false)\n@show est[Core.SSAValue(1)] Compiler.EscapeAnalysis.has_no_escape(est[Core.SSAValue(1)])\n# Also: f_ap(p::Ptr{Any}) = (b = EAMut(42); Core.Intrinsics.atomic_pointerset(p, b, :sequentially_consistent); nothing) -> only ThrownEscape, !has_all_escape!",
+      "observed": "For `unsafe_store!(p, b)` (lowering to `Core.Intrinsics.pointerset(p, b, 1, 1)`), `EscapeAnalysis.analyze_escapes` marks `%1 = %new(EAMut, 42)` as `NoEscape()` (`has_no_escape == true`, `has_all_escape == false`, `has_arg_escape == false`) even though `b` is stored into an arbitrary external pointer `p`. For `atomic_pointerset`, `atomic_pointerswap`, `atomic_pointerreplace`, and `llvmcall`, it only adds `ThrownEscape` and never `AllEscape`.",
+      "expected": "Objects stored via `pointerset` (`unsafe_store!`), `atomic_pointerset`, `atomic_pointerswap`, `atomic_pointerreplace`, or passed to `llvmcall` must be marked `AllEscape()` (`has_all_escape == true`, `has_no_escape == false`).",
+      "suspected_root_cause": "Compiler/src/ssair/EscapeAnalysis.jl:1105-1112: `escape_call!` handles all `IntrinsicFunction`s uniformly\u2014calling only `add_liveness_changes!` when `is_nothrow(ir, pc)` (true for `pointerset` on `Ptr{Any}`) and `add_fallback_changes!` (`ThrownEscape` only) otherwise, with an unresolved `# TODO needs to account for pointer operations?` comment.",
+      "contract_violated": "@contract law_escape_soundness: any allocation written to an external pointer via unsafe_store!/pointerset/atomic_pointer* must satisfy !has_no_escape && has_all_escape",
+      "dev_status": {
+        "status": "held_back_keno_overlap",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": "Overlaps KenoAIStaging/julia next commit 4f69ac3522 (fix/escape-missed-escapes)."
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": true,
+        "keno_branch": "KenoAIStaging/julia:next (fix/escape-missed-escapes, 4f69ac3522)",
+        "related_issues": [],
+        "notes": "Exact overlap with KenoAIStaging/julia next commit 4f69ac3522 (`EscapeAnalysis: Account for more ways in which an object escapes`, explicitly covering unsafe_store!, atomic pointer intrinsics, and llvmcall).",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-398",
+      "wave": 6,
+      "wave_agent": "Wave 6A",
+      "title": "tmerge_limited / merge_causes takes the union of equal-length LimitedAccuracy cause sets, violating the lattice join law (a \u2291 tmerge(a, b)) and causing non-terminating schanged/smerge oscillation",
+      "component": "Compiler",
+      "function": "Compiler.merge_causes, Compiler.tmerge_limited",
+      "severity": "high",
+      "category": "lattice_soundness",
+      "api_surface": "internal",
+      "api_surface_notes": "Live-verified internal Compiler API reproducer.",
+      "locations": [
+        "Compiler/src/typelimits.jl:479-489",
+        "typelattice.jl:420"
+      ],
+      "mwe": "using InteractiveUtils: @activate; using Compiler; @activate Compiler\ninterp = Compiler.NativeInterpreter(); w = Compiler.get_inference_world(interp)\nmi1 = Base.method_instances(+, (Int, Int), w)[1]; mi2 = Base.method_instances(-, (Int, Int), w)[1]\nsv1 = Compiler.InferenceState(Compiler.InferenceResult(mi1), Compiler.retrieve_code_info(mi1, w), :no, interp)\nsv2 = Compiler.InferenceState(Compiler.InferenceResult(mi2), Compiler.retrieve_code_info(mi2, w), :no, interp)\nL = Compiler.typeinf_lattice(interp)\na = Compiler.LimitedAccuracy(Int, Compiler.IdSet{Compiler.InferenceState}([sv1]))\nb = Compiler.LimitedAccuracy(Int, Compiler.IdSet{Compiler.InferenceState}([sv2]))\nm = Compiler.tmerge(L, a, b)\n@show Compiler.:(\u2291)(L, a, m) Compiler.:(\u2291)(L, b, m) Compiler.:(\u2291)(L, m, a) Compiler.:(\u2291)(L, m, b)",
+      "observed": "`tmerge(L, a, b)` returns `LimitedAccuracy(Int, {sv1, sv2})`, so `a \u2291 m == false` and `b \u2291 m == false`, while `m \u2291 a == true` and `m \u2291 b == true` (moving downward in the lattice). Repeated `schanged`/`smerge` with alternating `a` and `b` oscillates `{sv1} -> {sv1, sv2} -> {sv1} -> {sv1, sv2} -> ...` indefinitely without reaching a fixed point.",
+      "expected": "`tmerge(L, a, b)` must be an upper bound (`a \u2291 m && b \u2291 m`): under the reverse-inclusion ordering `b.causes \u2286 a.causes`, joining equal-type `LimitedAccuracy` elements requires intersecting their cause sets (dropping to unlimited `typeb` when disjoint).",
+      "suspected_root_cause": "Compiler/src/typelimits.jl:479-489, 507-508: `\u2291(::InferenceLattice, a, b)` (`typelattice.jl:420`) defines `b.causes \u2286 a.causes` (more causes = lower in the lattice), but `merge_causes(causesa, causesb)` returns `union!(copy(causesa), causesb)` when `length(causesa) == length(causesb)`, computing a lower bound instead of an upper bound.",
+      "contract_violated": "@contract law_tmerge_upper_bounds(L, a, b) (@ensures r -> (a \u2291 tmerge(L, a, b)) && (b \u2291 tmerge(L, a, b)))",
+      "dev_status": {
+        "status": "held_back_keno_overlap",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": "Overlaps KenoAIStaging/julia next commit 4b69cc015a (fix/issue-48376-limited-accuracy-merge)."
+      },
+      "upstream_tracking": {
+        "known_issue": "JuliaLang/julia#48376",
+        "open_prs": [],
+        "keno_ai_bugs_list": true,
+        "keno_branch": "KenoAIStaging/julia:next (fix/issue-48376-limited-accuracy-merge, 4b69cc015a)",
+        "related_issues": [
+          "JuliaLang/julia#48376"
+        ],
+        "notes": "Exact overlap with KenoAIStaging/julia next commit 4b69cc015a (`inference: Fix endless loop when merging LimitedAccuracy`).",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-399",
+      "wave": 6,
+      "wave_agent": "Wave 6A",
+      "title": "tmeet(::ConditionalsLattice, ::Conditional, t) omits has_free_typevars(t) guard, breaking tmeet monotonicity and collapsing Conditional to Union{} on free-TypeVar types",
+      "component": "Compiler",
+      "function": "Compiler.tmeet(::ConditionalsLattice, ::Conditional, ::AnyType)",
+      "severity": "medium",
+      "category": "lattice_soundness",
+      "api_surface": "internal",
+      "api_surface_notes": "Live-verified internal Compiler API reproducer.",
+      "locations": [
+        "Compiler/src/typelattice.jl:688-696"
+      ],
+      "mwe": "using InteractiveUtils: @activate; using Compiler; @activate Compiler\nL = Compiler.fallback_lattice\nU = Union{TypeVar(:T), Int}\nc = Compiler.Conditional(2, 0, Any, Union{})\n@show Compiler.:(\u2291)(L, Compiler.Const(true), c)        # true\n@show Compiler.tmeet(L, Compiler.Const(true), U)       # Core.Const(true)\n@show Compiler.tmeet(L, c, U)                          # Union{}!\n@show Compiler.:(\u2291)(L, Compiler.tmeet(L, Compiler.Const(true), U), Compiler.tmeet(L, c, U)) # false!",
+      "observed": "Although `Const(true) \u2291 Conditional(2, 0, Any, Union{})` holds, `tmeet(L, Const(true), Union{T, Int})` returns `Const(true)` (and `tmeet(L, PartialTask(Int), U)` returns `PartialTask(Int)`), whereas `tmeet(L, Conditional(2, 0, Any, Union{}), Union{T, Int})` returns `Union{}`, violating `tmeet` monotonicity (`a \u2291 b => tmeet(a, t) \u2291 tmeet(b, t)`).",
+      "expected": "`tmeet(::ConditionalsLattice, v::Conditional, t)` should guard on `has_free_typevars(t) && return v`, matching `tmeet(::PartialsLattice, ...)` and `tmeet(::ConstsLattice, ...)`.",
+      "suspected_root_cause": "Compiler/src/typelattice.jl:688-696: `tmeet(::ConditionalsLattice, v, t)` checks `if !(Bool <: t); return Bottom; end` without first checking `has_free_typevars(t)` (unlike lines 639, 661, 669, and 680 in `PartialsLattice` and `ConstsLattice`).",
+      "contract_violated": "@contract tmeet monotonicity: a \u2291 b => tmeet(L, a, t) \u2291 tmeet(L, b, t)",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Audited against KenoAIStaging/julia next (Compiler/src/typelattice.jl) and JuliaLang/julia issues: novel and untracked.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-400",
+      "wave": 6,
+      "wave_agent": "Wave 6A",
+      "title": "isdefined_tfunc returns Const(false) for zero-field structs with non-Symbol/non-Int field arguments instead of Union{}, violating return-type soundness on guaranteed-throwing isdefined calls",
+      "component": "Compiler",
+      "function": "Compiler.isdefined_tfunc",
+      "severity": "medium",
+      "category": "inference_soundness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "Compiler/src/tfuncs.jl:477-478"
+      ],
+      "mwe": "struct Empty end\nf1(k::String) = isdefined((), k)\nf2(x::Empty, k::Float64) = isdefined(x, k)\n@show Base.infer_return_type(f1, (String,))           # Bool (code_typed folds return to `false`!)\n@show Base.infer_return_type(f2, (Empty, Float64))    # Bool (code_typed folds return to `false`!)\n@show Base.infer_effects(f1, (String,))               # (+c,+e,+re,!n,+t,+s,+m,+u,+o,+r)\nf1(\"bad\") # throws TypeError(:isdefined, \"\", Symbol, \"bad\")",
+      "observed": "`isdefined_tfunc` returns `Const(false)` for `isdefined((), k::String)` and `isdefined(x::Empty, k::Float64)`, so `Base.infer_return_type` returns `Bool` (with `code_typed` emitting `return false` after the call) and `isdefined_effects` upgrades `:consistent` to `ALWAYS_TRUE`, even though both calls deterministically throw `TypeError` for every input.",
+      "expected": "`isdefined_tfunc` should check `hasintersect(widenconst(sym), Union{Symbol, Int}) || return Bottom` before returning `Const(false)` for zero-field datatypes, so guaranteed-throwing calls infer `Union{}`.",
+      "suspected_root_cause": "Compiler/src/tfuncs.jl:477-478: when `sym` is not a `Const`, `isdefined_tfunc` skips the `isa(sym, Const)` type check and reaches `elseif datatype_fieldcount(a1) === 0; return Const(false)` without verifying `hasintersect(widenconst(sym), Union{Symbol, Int})`.",
+      "contract_violated": "@contract isdefined_tfunc(L, obj, sym) (@requires !hasintersect(widenconst(sym), Union{Symbol, Int}); @ensures r -> r === Union{})",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Audited against KenoAIStaging/julia next (Compiler/src/tfuncs.jl) and JuliaLang/julia issues: novel and untracked (distinct from fix/isdefined-bits-field).",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-401",
+      "wave": 6,
+      "wave_agent": "Wave 6A",
+      "title": "Lattice partial order \u2291 violates transitivity and is_lattice_equal antisymmetry across singleton PartialStruct/Const/DataType, Type{Union{}}/TypeofBottom/Const(Union{}), and Conditional(Union{},Union{})",
+      "component": "Compiler",
+      "function": "Compiler.\u2291(::PartialsLattice, ...), Compiler.\u2291(::ConstsLattice, ...), Compiler.is_lattice_equal",
+      "severity": "medium",
+      "category": "lattice_soundness",
+      "api_surface": "internal",
+      "api_surface_notes": "Live-verified internal Compiler API reproducer.",
+      "locations": [
+        "Compiler/src/typelattice.jl:523",
+        "typelattice.jl:555-558",
+        "typelattice.jl:289-293"
+      ],
+      "mwe": "using InteractiveUtils: @activate; using Compiler; @activate Compiler\nL = Compiler.fallback_lattice\nps = Compiler.PartialStruct(L, Tuple{Nothing}, Union{Nothing,Bool}[false], Any[Compiler.Const(nothing)])\nc = Compiler.Const((nothing,))\n@show (Compiler.:(\u2291)(L, ps, Tuple{Nothing}), Compiler.:(\u2291)(L, Tuple{Nothing}, c), Compiler.:(\u2291)(L, ps, c))\n@show (Compiler.:(\u2291)(L, Type{Union{}}, Core.TypeofBottom), Compiler.:(\u2291)(L, Core.TypeofBottom, Compiler.Const(Union{})), Compiler.:(\u2291)(L, Type{Union{}}, Compiler.Const(Union{})))\nc0 = Compiler.Conditional(2, 0, Union{}, Union{}); c1 = Compiler.Conditional(2, 0, Int, Union{})\n@show (Compiler.:(\u2291)(L, c0, c1), Compiler.:(\u2291)(L, c1, Compiler.Const(true)), Compiler.:(\u2291)(L, c0, Compiler.Const(true)))",
+      "observed": "All three triples evaluate to `(true, true, false)`, directly violating partial-order transitivity (`a \u2291 b && b \u2291 c => a \u2291 c`). Additionally, for `(ps, c)` we have `c \u2291 ps == true` while `is_lattice_equal(L, ps, c) == false`.",
+      "expected": "`\u2291` must be transitive across all valid lattice elements: (a) `PartialStruct` of a singleton type `\u2291 Const(typ.instance)`, (b) `Type{Union{}} \u2291 Const(Union{})`, and (c) `Conditional(slot, def, Union{}, Union{}) \u2291 Const(true)` and `\u2291 Const(false)`.",
+      "suspected_root_cause": "Compiler/src/typelattice.jl:523 (`\u2291(::PartialsLattice, ::PartialStruct, b)` checks `isa(b, Type) && a.typ <: b` without delegating to `widenlattice` for singleton `a.typ` vs `b::Const`); typelattice.jl:555-558 (`\u2291(::ConstsLattice, a, b::Const)` checks `issingletontype(a)` which is false for `Type{Union{}}::TypeEq`); typelattice.jl:289-293, 434 (`maybe_extract_const_bool` returns `nothing` when both `thentype` and `elsetype` are `Bottom`).",
+      "contract_violated": "@contract law_lattice_transitivity(L, a, b, c) (@ensures r -> !(a \u2291 b && b \u2291 c) || (a \u2291 c))",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Audited against KenoAIStaging/julia next (Compiler/src/typelattice.jl): novel and untracked.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-402",
+      "wave": 6,
+      "wave_agent": "Wave 6B",
+      "title": "splice! on Vector with self-aliased or view replacement discloses uninitialized heap memory, corrupts arrays with #undef, or throws BoundsError",
+      "component": "Base.Arrays",
+      "function": "Base.splice!(::Vector, ::Integer, ins) / Base.splice!(::Vector, ::AbstractUnitRange, ins)",
+      "severity": "high",
+      "category": "memory_safety",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/array.jl:2160",
+        "base/array.jl:2215"
+      ],
+      "mwe": "v = [1, 2, 3, 4]; splice!(v, 1, v); # or:\ns = [\"a\", \"b\", \"c\"]; splice!(s, 1, s); # or:\nv2 = [1, 2, 3, 4]; splice!(v2, 2:3, view(v2, 1:4))",
+      "observed": "`splice!([1,2,3,4], 1, v)` fills `v[1:3]` with raw uninitialized heap memory (e.g. `[578721382704613376, 70368758096960, 4638992928, 1, 2, 3, 4]`); `splice!([\"a\",\"b\",\"c\"], 1, s)` throws `UndefRefError()` leaving `[#undef, #undef, \"a\", \"b\", \"c\"]`; `splice!(v2, 2:3, view(v2, 1:4))` silently corrupts `v2` to `[1, 1, 1, 1, 1, 4]`; `splice!(v2, 2:3, v2)` throws `BoundsError`.",
+      "expected": "`splice!(v, 1, v)` should produce `[1, 2, 3, 4, 2, 3, 4]`, `splice!(s, 1, s)` should produce `[\"a\", \"b\", \"c\", \"b\", \"c\"]`, and `splice!(v2, 2:3, view(v2, 1:4))` should produce `[1, 1, 2, 3, 4, 4]` (matching `BitVector` `splice!`, `append!(v, v)`, and `prepend!(v, v)`).",
+      "suspected_root_cause": "`base/array.jl:2160` and `base/array.jl:2215` call `_growat!` / `_deleteat!` on `a` before iterating `ins` without `ins = unalias(a, ins)`, so growing `a` at the front exposes newly allocated uninitialized memory (or overwrites elements being read) when `ins` aliases `a`.",
+      "contract_violated": "Safe `Vector` mutation must never expose uninitialized heap memory or `#undef` slots, and `splice!(v, idx, ins)` should match `vcat(v[1:first(idx)-1], collect(ins), v[last(idx)+1:end])` as `BitVector` `splice!` already does.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-403",
+      "wave": 6,
+      "wave_agent": "Wave 6B",
+      "title": "BitSet lacks in(::Any, ::BitSet) and falls back to == instead of isequal, breaking ==/isequal/isdisjoint symmetry, hash consistency, and crashing intersect/issetequal on missing",
+      "component": "Base.Collections",
+      "function": "Base.in(::Any, ::BitSet) / Base.:(==) / Base.isequal / Base.isdisjoint / Base.issetequal / Base.intersect",
+      "severity": "high",
+      "category": "correctness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/bitset.jl:323-324"
+      ],
+      "mwe": "Set([-0.0]) == BitSet([0]), BitSet([0]) == Set([-0.0]),\nisequal(Set([-0.0]), BitSet([0])), isequal(BitSet([0]), Set([-0.0])),\nhash(Set([-0.0])) == hash(BitSet([0])),\nisdisjoint(Set([-0.0]), BitSet([0])), isdisjoint(BitSet([0]), Set([-0.0])),\nin(missing, BitSet([0, 1])),\nintersect(BitSet([1, 2]), [1, missing]),\nintersect!(BitSet([1, 2]), [1, missing])",
+      "observed": "`Set([-0.0]) == BitSet([0])` and `isequal(Set([-0.0]), BitSet([0]))` return `true` while the reversed comparisons return `false` and `hash(Set([-0.0])) != hash(BitSet([0]))`; `isdisjoint` is asymmetric (`false` vs `true`); `in(missing, BitSet([0, 1]))` returns `missing`, crashing `intersect(BitSet([1, 2]), [1, missing])` and `issetequal(Set(Any[1, missing]), BitSet([0, 1]))` with `TypeError(:if, \"\", Bool, missing)` while `intersect!` returns `BitSet([1])` and reversed `issetequal` returns `false`.",
+      "expected": "`in(x, ::BitSet)` must return `Bool` using `isequal` semantics (`in(-0.0, BitSet([0])) === false`, `in(missing, BitSet([0, 1])) === false`), preserving symmetry of `==`/`isequal`/`issetequal`/`isdisjoint`, `isequal(a, b) ==> hash(a) == hash(b)`, and `intersect`/`intersect!` parity.",
+      "suspected_root_cause": "`base/bitset.jl:323-324` only defines `in(n::Int, s::BitSet)` and `in(n::Integer, s::BitSet)`, omitting `in(x, s::BitSet)`. Non-`Integer` queries fall back to linear `Base.in(x, itr)` which uses `==` instead of `isequal`.",
+      "contract_violated": "`AbstractSet` membership uses `isequal` and returns `Bool`; `==`, `isequal`, `issetequal`, and `isdisjoint` must be symmetric; `isequal(a, b) ==> hash(a) == hash(b)`; `intersect` and `intersect!` must agree.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": "KenoAIStaging/julia:next (related: fix/issue-61893-set-functions-isequal, 65b4310b77)",
+        "related_issues": [
+          "JuliaLang/julia#61893"
+        ],
+        "notes": "Related to JuliaLang/julia#61893 / KenoAIStaging fix/issue-61893-set-functions-isequal; check whether BitSet in(::Any, ::BitSet) is also covered.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-404",
+      "wave": 6,
+      "wave_agent": "Wave 6B",
+      "title": "Empty offset-indexed AbstractArrays (Slice/IdentityUnitRange/SubArray) violate isequal(a, b) ==> hash(a) == hash(b) and cmp(a, b) == 0 && !isless(a, b)",
+      "component": "Base.Arrays",
+      "function": "Base.hash(::AbstractArray, ::UInt) / Base.hash_shaped / Base.cmp(::AbstractVector, ::AbstractVector) / Base.isless",
+      "severity": "high",
+      "category": "correctness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/multidimensional.jl:2087-2088",
+        "base/abstractarray.jl:3108-3109"
+      ],
+      "mwe": "a = Base.Slice(0:-1); b = Int[] # also Base.IdentityUnitRange(0:-1) or view(Int[], Base.IdentityUnitRange(0:-1))\n(a == b, b == a, isequal(a, b), hash(a) == hash(b), b in Set([a]), cmp(a, b), isless(a, b))",
+      "observed": "`a == b`, `b == a`, and `isequal(a, b)` are all `true`, yet `hash(a) != hash(b)` (`b in Set([a]) === false` and `Dict(a => 1)[b]` throws `KeyError`), and `cmp(a, b) == -1` with `isless(a, b) === true`.",
+      "expected": "Whenever `isequal(a, b)` is `true`, `hash(a) == hash(b)`, `b in Set([a]) === true`, `cmp(a, b) == 0`, and `isless(a, b) === false` must hold.",
+      "suspected_root_cause": "`axes(a) == axes(b)` evaluates `(0:-1,) == (1:0,)` as `true` because all empty `AbstractUnitRange`s compare equal, but `hash_shaped` (`base/multidimensional.jl:2087-2088`) unconditionally hashes `map(first, axes(A))` and `map(last, axes(A))` without canonicalizing empty axes, and `cmp(::AbstractVector, ::AbstractVector)` (`base/abstractarray.jl:3108-3109`) compares `firstindex(A)` vs `firstindex(B)` even when both vectors are empty.",
+      "contract_violated": "`isequal(a, b) ==> hash(a) == hash(b)` and `isequal(a, b) ==> cmp(a, b) == 0 && !isless(a, b)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-405",
+      "wave": 6,
+      "wave_agent": "Wave 6B",
+      "title": "Base.AnnotatedString and SubString{AnnotatedString} omit isequal, breaking reflexivity on NaN annotations, crashing with TypeError on missing annotations, and disagreeing with cmp/isless",
+      "component": "Base.Strings",
+      "function": "Base.isequal(::Base.AnnotatedString, ::Base.AnnotatedString) / Base.isequal(::SubString{<:Base.AnnotatedString}, ...) / Base.cmp",
+      "severity": "high",
+      "category": "correctness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/strings/annotated.jl:235-256"
+      ],
+      "mwe": "a1 = Base.AnnotatedString(\"abc\", [(1:3, :k, NaN)])\na2 = Base.AnnotatedString(\"abc\", [(1:3, :k, NaN)])\nisequal(a1, a1), a2 in Set([a1])\nm = Base.AnnotatedString(\"abc\", [(1:3, :k, missing)])\nisequal(m, m)",
+      "observed": "`isequal(a1, a1)` returns `false` and `a2 in Set([a1])` returns `false` (same for `SubString(a1, 1, 3)`); `isequal(m, m)` and `isequal(SubString(m, 1, 3), SubString(m, 1, 3))` crash with `TypeError(:typeassert, \"\", Bool, missing)` (breaking `Set`/`Dict` lookup); `-0.0` vs `0.0` annotation values return `isequal == true`; and two differently-annotated strings with identical text have `cmp(x, y) == 0 && !isless(x, y) && !isless(y, x)` despite `isequal(x, y) === false`.",
+      "expected": "`isequal` on `AnnotatedString` and `SubString{<:AnnotatedString}` must always return `Bool`, be reflexive (`isequal(a1, a1) === true`, `isequal(m, m) === true`), distinguish `-0.0` from `0.0` via elementwise `isequal` on annotations, and work in `Set`/`Dict` without throwing `TypeError`.",
+      "suspected_root_cause": "`base/strings/annotated.jl:235-256` defines `==` via `a.annotations == b.annotations` without defining `isequal`, so `isequal` falls back to `Base.isequal(x, y) = (x == y)::Bool`. Meanwhile `cmp` on lines 231-233 ignores annotations completely.",
+      "contract_violated": "`isequal(x, x) === true`, `isequal` must always return `Bool` (never throw `TypeError` on `missing`), `x in Set([x]) === true` for value-equal objects, and `cmp(x, y) == 0 <==> isequal(x, y)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-406",
+      "wave": 6,
+      "wave_agent": "Wave 6B",
+      "title": "merge and mergewith on IdDict hardcode Dict in _typeddict, silently collapsing distinct !== keys and breaking merge/merge! parity",
+      "component": "Base.Collections",
+      "function": "Base.merge(::IdDict, ::IdDict...) / Base.mergewith(::Any, ::IdDict, ::IdDict...) / Base._typeddict",
+      "severity": "high",
+      "category": "correctness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/abstractdict.jl:416-420"
+      ],
+      "mwe": "a, b = [1], [1]\nd1 = IdDict(a => 10); d2 = IdDict(b => 20)\nmerge(d1, d2), merge!(copy(d1), d2),\nmergewith(+, d1, d2), mergewith!(+, copy(d1), d2)",
+      "observed": "`merge(d1, d2)` returns `Dict([1] => 20)` of length 1 (silently dropping `a => 10`), whereas `merge!(copy(d1), d2)` returns `IdDict` of length 2 keeping both `a => 10` and `b => 20`. `mergewith(+, d1, d2)` wrongly combines the two distinct `!==` keys into `Dict([1] => 30)` of length 1, whereas `mergewith!(+, copy(d1), d2)` keeps both keys with values `10` and `20`. Even on symbol keys, `merge(IdDict(:a=>1), IdDict(:b=>2)) != merge!(copy(IdDict(:a=>1)), IdDict(:b=>2))`.",
+      "expected": "`merge` and `mergewith` on `IdDict` should preserve `IdDict` identity semantics (`===`) and satisfy `merge(d1, d2) == merge!(copy(d1), d2)` and `mergewith(f, d1, d2) == mergewith!(f, copy(d1), d2)`.",
+      "suspected_root_cause": "`base/abstractdict.jl:416-420` defines `_typeddict(d::AbstractDict, others::AbstractDict...)` to unconditionally construct `Dict{K,V}(d)` instead of using `empty(d, K, V)` / preserving `IdDict`.",
+      "contract_violated": "Non-mutating `merge`/`mergewith` must agree with mutating `merge!`/`mergewith!` on a copy and preserve key-equivalence semantics (`===` for `IdDict`).",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-407",
+      "wave": 6,
+      "wave_agent": "Wave 6B",
+      "title": "Base.SecretBuffer crashes with FieldError(:mark) on mark, unmark, reset, ismarked, and peek(sb, T) for any T != UInt8",
+      "component": "Base.IO",
+      "function": "Base.mark(::Base.SecretBuffer) / Base.unmark / Base.reset / Base.ismarked / Base.peek(::Base.SecretBuffer, ::Type{T})",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/secretbuffer.jl:31"
+      ],
+      "mwe": "sb = Base.SecretBuffer(\"hello\")\ntry peek(sb, Char) finally Base.shred!(sb) end # also mark(sb), ismarked(sb), unmark(sb), reset(sb), peek(sb, Int32)",
+      "observed": "`peek(sb, Char)`, `peek(sb, Int32)`, `mark(sb)`, `ismarked(sb)`, `unmark(sb)`, and `reset(sb)` all crash with `FieldError: type SecretBuffer has no field mark`.",
+      "expected": "`SecretBuffer` (an `IOBuffer`-like `IO` subtype) should support `mark`/`unmark`/`reset`/`ismarked` and multi-byte `peek(sb, T)` so `peek(sb, T) == read(copy(sb), T)` without advancing `position(sb)`.",
+      "suspected_root_cause": "`base/secretbuffer.jl:31` defines `SecretBuffer <: IO` with fields `(data, size, ptr)` and only implements `peek(::SecretBuffer, ::Type{UInt8})`. All other `peek(io, T)` and `mark`/`unmark`/`reset`/`ismarked` calls inherit `base/io.jl`'s default methods that directly access `s.mark`.",
+      "contract_violated": "`IO` protocol: `peek(io, T)` must return the next `T` without changing `position(io)`, and `mark`/`reset`/`unmark`/`ismarked` must not crash with internal `FieldError`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-408",
+      "wave": 6,
+      "wave_agent": "Wave 6B",
+      "title": "Base.cmp returns 0 for -0.0 against 0//1, BigInt(0), BigFloat(0.0), and Int(0), violating cmp(x, y) < 0 <==> isless(x, y)",
+      "component": "Base.Operators",
+      "function": "Base.cmp(::AbstractFloat, ::Rational) / Base.cmp(::AbstractFloat, ::BigInt) / Base.cmp(::BigFloat, ::Union{Integer, CdoubleMax})",
+      "severity": "medium",
+      "category": "correctness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/rational.jl:533-562",
+        "base/gmp.jl:647-648",
+        "base/mpfr.jl:1015-1035"
+      ],
+      "mwe": "[(cmp(-0.0, 0//1), isless(-0.0, 0//1)),\n (cmp(-0.0, BigInt(0)), isless(-0.0, BigInt(0))),\n (cmp(-0.0, BigFloat(0.0)), isless(-0.0, BigFloat(0.0))),\n (cmp(BigFloat(-0.0), 0), isless(BigFloat(-0.0), 0)),\n (cmp(BigFloat(-0.0), 0.0), isless(BigFloat(-0.0), 0.0))]",
+      "observed": "All five pairs return `(0, true)` (`cmp` returns `0` even though `isless` returns `true` and `isequal` returns `false`), contradicting `cmp(-0.0, 0.0) == -1`, `cmp(-0.0, 0) == -1`, and `cmp(BigFloat(-0.0), BigFloat(0.0)) == -1`.",
+      "expected": "`cmp(x, y)` must return `-1` whenever `isless(x, y)` is `true` (and `0` iff `isequal(x, y)`), as documented in `base/operators.jl:508-512` (\"Uses the total order implemented by `isless`\").",
+      "suspected_root_cause": "`base/rational.jl:533-562` flips `xd < 0` on `decompose(-0.0) == (0, 0, -1)` erasing the negative sign of `-0.0`; `base/gmp.jl:647-648` (`MPZ.cmp_d`) and `base/mpfr.jl:1015-1035` (`mpfr_cmp_*`) call C comparison routines that ignore `-0.0`'s sign bit.",
+      "contract_violated": "`cmp(x, y) < 0 <==> isless(x, y)` and `cmp(x, y) == 0 <==> isequal(x, y)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-409",
+      "wave": 6,
+      "wave_agent": "Wave 6B",
+      "title": "ImmutableDict (and PersistentDict) crash on copy/filter with MethodError(setindex!), crash on in(k=>missing) with TypeError, and Dict/merge silently overwrite active keys with shadowed values",
+      "component": "Base.Collections",
+      "function": "Base.copy(::Base.ImmutableDict) / Base.filter(::Any, ::Base.ImmutableDict) / Base.in(::Pair, ::Base.ImmutableDict) / Base.Dict(::Base.ImmutableDict) / Base.merge(::Base.ImmutableDict)",
+      "severity": "medium",
+      "category": "correctness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/abstractdict.jl:200",
+        "base/dict.jl:821",
+        "base/dict.jl:860"
+      ],
+      "mwe": "imd = Base.ImmutableDict(:a => 1, :a => 2)\n(imd[:a], Dict(imd)[:a], merge(imd)[:a])\ncopy(imd) # MethodError(setindex!, ...)\nfilter(Returns(true), imd) # MethodError(setindex!, ...)\n(:a => missing) in imd # TypeError(:typeassert, \"\", Bool, missing)",
+      "observed": "`copy(imd)` and `filter(Returns(true), imd)` (and likewise on `Base.PersistentDict(:a => 1)`) crash with `MethodError(setindex!, ...)`; `(:a => missing) in imd` crashes with `TypeError(:typeassert, \"\", Bool, missing)` (whereas `(:a => missing) in Dict(:a => 1) === missing`); and `Dict(imd)[:a]` and `merge(imd)[:a]` silently return the shadowed old value `1` even though `imd[:a] == 2`.",
+      "expected": "`copy(d)` should return an equal dictionary, `filter(f, d)` should work without mutating an immutable dictionary, `in(k => missing, d)` should return `missing` consistently with `Dict`, and `Dict(imd)[k]`/`merge(imd)[k]` should preserve the active value `imd[k]`.",
+      "suspected_root_cause": "`base/abstractdict.jl:200` (`copy`) and `filter` call `merge!(empty(a), a)` / `setindex!`, which fails on immutable `AbstractDict` subtypes; `base/dict.jl:821` evaluates `valcmp(value, dict.value) && return true` without handling `missing`; and `base/dict.jl:860` iterates newest-to-oldest (even commenting it should not be used for `merge`/`copy`/`filter`) while `Dict`/`merge` iterate forward, overwriting newer entries with older shadowed ones.",
+      "contract_violated": "`AbstractDict` protocol: `copy(d) == d`, `filter(f, d)` works on all `AbstractDict`s, `in(k => v, d)` handles `missing` values consistently, and `Dict(d)[k] == d[k]`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-410",
+      "wave": 6,
+      "wave_agent": "Wave 6B",
+      "title": "StringView one, oneunit, and typemin crash with MethodError for SubArray- and SubString-CodeUnits-backed StringViews",
+      "component": "Base.Strings",
+      "function": "Base.one(::StringView) / Base.oneunit(::StringView) / Base.typemin(::StringView)",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/strings/stringview.jl:98-101"
+      ],
+      "mwe": "sv = StringView(view(Vector{UInt8}(\"abc\"), 1:3))\none(sv) # also oneunit(sv), typemin(sv), prod(typeof(sv)[])",
+      "observed": "`one(sv)`, `oneunit(sv)`, `typemin(sv)`, and `prod(typeof(sv)[])` (and likewise for `StringView(codeunits(SubString(\"XabcY\", 2, 4)))`) crash with `MethodError: no method matching SubArray{UInt8, 1, Vector{UInt8}, Tuple{UnitRange{Int64}}, true}()`.",
+      "expected": "`one(sv)`, `oneunit(sv)`, and `typemin(sv)` should return an empty string satisfying `one(sv) * sv == sv` and `typemin(sv) <= sv` (matching `String` and `StringView(Vector{UInt8}(...))`).",
+      "suspected_root_cause": "`base/strings/stringview.jl:98-101` defines `typemin(::Type{StringView{V}}) where V = StringView(V())` (and forwards `one`/`oneunit` to it), assuming every backing byte vector type `V` has a 0-argument constructor `V()`.",
+      "contract_violated": "`AbstractString` monoid/order identity laws: `one(s) * s == s`, `s * one(s) == s`, `typemin(s) <= s`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-411",
+      "wave": 6,
+      "wave_agent": "Wave 6B",
+      "title": "reverse(::LazyString) throws MethodError despite LazyString <: AbstractString",
+      "component": "Base.Strings",
+      "function": "Base.reverse(::LazyString)",
+      "severity": "low",
+      "category": "missing_method",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/strings/stringview.jl:67"
+      ],
+      "mwe": "reverse(lazy\"abc\")",
+      "observed": "Throws `MethodError: no method matching reverse(::LazyString)`.",
+      "expected": "Returns `\"cba\"` (matching `reverse(String(s))` and `reverse(::AbstractString)` parity across `String`, `SubString`, `AnnotatedString`, `StringView`, `GenericString`).",
+      "suspected_root_cause": "`base/strings/stringview.jl:67` restricts `reverse` to `UTF8String` and requires custom `AbstractString` subtypes to implement `reverse`, but `base/strings/lazy.jl` omits a `reverse(::LazyString)` method.",
+      "contract_violated": "`AbstractString` representation parity: `reverse(s) == reverse(String(s))`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-412",
+      "wave": 6,
+      "wave_agent": "Wave 6B",
+      "title": "invperm(Any[2, 1]) crashes with MethodError(zero, (Any,)) despite isperm === true, isperm((2, 1, missing)) returns missing violating ::Bool, and Tuple dispatch breaks at length 33",
+      "component": "Base.Combinatorics",
+      "function": "Base.isperm / Base.invperm",
+      "severity": "medium",
+      "category": "correctness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/combinatorics.jl:290",
+        "base/combinatorics.jl:94-103"
+      ],
+      "mwe": "isperm(Any[2, 1]) # true\ninvperm(Any[2, 1]) # MethodError(zero, (Any,))\nisperm((2, 1, missing)) # missing (violates ::Bool)\ninvperm((2, 1, missing)) # TypeError(:if, \"\", Bool, missing)\nisperm((1.0, 2.0)), isperm((1.0, (2:33)...)) # true vs ArgumentError",
+      "observed": "`isperm(Any[2, 1])` is `true` yet `invperm(Any[2, 1])` crashes with `MethodError(zero, (Any,))`; `isperm((2, 1, missing))` returns `missing` instead of `Bool` and `invperm((2, 1, missing))` crashes with `TypeError` instead of `ArgumentError`; and `isperm`/`invperm` accept `Float64`/`Bool` elements in tuples of length <= 32 (`isperm((1.0, 2.0)) === true`, `invperm((1.0, 2.0)) === (1, 2)`) but crash with `ArgumentError(\"invalid index: 1.0 of type Float64\")` at length 33 (`Any32` fallback).",
+      "expected": "`isperm(p)` must always return `Bool`, `isperm(p) ==> isperm(invperm(p)) && invperm(invperm(p)) == p` must hold for valid `Vector{Any}` permutations, `invperm` on non-permutations must throw `ArgumentError`, and tuple validity must not change at length 32 vs 33.",
+      "suspected_root_cause": "`base/combinatorics.jl:290` initializes `b = fill!(similar(a), zero(eltype(a)))` which fails when `eltype(a) === Any`; `base/combinatorics.jl:94-103` (`isperm(P::Tuple)`) uses `P[j] == i` (three-valued with `missing`, accepts `Float64`/`Bool`) while `isperm(P::Any32)` and `invperm(P::Any32)` (`lines 105, 315`) dispatch to `_isperm`/`collect` using `used[a]` indexing.",
+      "contract_violated": "`isperm(p)::Bool`, `isperm(p) ==> invperm(invperm(p)) == p`, and length-invariant tuple semantics.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-413",
+      "wave": 6,
+      "wave_agent": "Wave 6C",
+      "title": "checkindex(::Type{Bool}, ::AbstractUnitRange, ::Slice) unconditionally returns true, enabling @inbounds OOB heap reads/writes via public API",
+      "component": "Base.Indices",
+      "function": "Base.checkindex(::Type{Bool}, ::AbstractUnitRange, ::Base.Slice)",
+      "severity": "critical",
+      "category": "memory_safety",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/abstractarray.jl:745"
+      ],
+      "mwe": "s = parentindices(view(zeros(Int, 5), :))[1]; v = [10, 20]; (checkbounds(Bool, v, s), (1:2)[s], collect(view(v, s)), [10 20; 30 40][s, 1], BitVector([true, false])[s])",
+      "observed": "checkbounds(Bool, v, s) returns true; (1:2)[s] returns 1:5 (even under --check-bounds=yes); under default --check-bounds=auto, collect(view(v, s)) returns 5 Int64s reading 3 unowned heap words past v (e.g. [10, 20, 0, 70368759718592, 4639793744]), [10 20; 30 40][s, 1] reads past the matrix column, and BitVector([true, false])[s] reads 5 elements; view(v, s)[5] = ... writes OOB.",
+      "expected": "checkbounds(Bool, v, s) should return false whenever s.indices is not a subset of axes(v, 1), and view(v, s), (1:2)[s], m[s, 1], and BitVector([true, false])[s] should all throw BoundsError.",
+      "suspected_root_cause": "base/abstractarray.jl:745 defines `checkindex(::Type{Bool}, inds::AbstractUnitRange, ::Slice) = true` without verifying `isempty(s.indices) || (first(s.indices) >= first(inds) && last(s.indices) <= last(inds))`.",
+      "contract_violated": "checkbounds(Bool, A, I) == true ==> all(i in axes(A, 1) for i in I); indexing with an out-of-bounds index must throw BoundsError and never read/write out-of-bounds memory.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Audited against KenoAIStaging/julia next (base/abstractarray.jl) and JuliaLang/julia issues/PRs: novel and untracked.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-414",
+      "wave": 6,
+      "wave_agent": "Wave 6C",
+      "title": "Unsigned offset wraparound in StepRangeLen unsafe_getindex silently corrupts descending unsigned range arithmetic to ~\u00b11.84e19 or throws InexactError/OverflowError",
+      "component": "Base.Range",
+      "function": "Base.unsafe_getindex(::StepRangeLen, ::Integer) / Base._getindex_hiprec(::StepRangeLen, ::Integer)",
+      "severity": "high",
+      "category": "data_corruption",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/range.jl:996",
+        "base/range.jl:1118",
+        "base/twiceprecision.jl:482"
+      ],
+      "mwe": "r = UInt64(10):-1:UInt64(2); (collect(r .+ 0.5), collect(r ./ 1), try r ./ 2 catch e; e end, try 0.5 .* r catch e; e end, try r .+ 1//2 catch e; e end, try collect(1//2 .* r) catch e; e end, collect(StepRangeLen(5.0, 1.0, UInt(5), UInt(3))))",
+      "observed": "collect(r .+ 0.5) returns [-1.8446744073709552e19, ..., -1.8446744073709552e19, 2.5]; collect(r ./ 1) returns [-1.8446744073709552e19, ..., 2.0]; r ./ 2 and 0.5 .* r throw InexactError(:UInt64, 1.8446744073709552e19); r .+ 1//2 throws OverflowError; collect(1//2 .* r) throws InexactError(:convert, (UInt64, -1)); StepRangeLen(5.0, 1.0, UInt(5), UInt(3)) collects to [1.8446744073709552e19, 1.8446744073709552e19, 5.0, 6.0, 7.0].",
+      "expected": "collect(r .+ 0.5) == 10.5:-1.0:2.5, collect(r ./ 1) == 10.0:-1.0:2.0, collect(r ./ 2) == collect(0.5 .* r) == 5.0:-0.5:1.0, collect(r .+ 1//2) == (21//2):-1:(5//2), collect(1//2 .* r) == (5//1):(-1//2):(1//1), and collect(StepRangeLen(5.0, 1.0, UInt(5), UInt(3))) == [3.0, 4.0, 5.0, 6.0, 7.0].",
+      "suspected_root_cause": "base/range.jl:996, base/range.jl:1118, and base/twiceprecision.jl:482 compute `u = oftype(r.offset, i) - r.offset`. When `r.offset` has an Unsigned type L (e.g. from `length(UInt64(10):-1:UInt64(2))::UInt64` with `offset == len`), any `i < r.offset` wraps `u` modulo 2^64 to ~1.8446744e19.",
+      "contract_violated": "collect(op.(r, c)) == op.(collect(r), c) and r[i] == r.ref + (Int(i) - Int(r.offset)) * r.step.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": "KenoAIStaging/julia:next (related: fix/new-ranges-combined, c4cb06c051)",
+        "related_issues": [],
+        "notes": "Likely related to KenoAIStaging fix/new-ranges-combined (new-range-unsigned-length-negative-integer-step); verify overlap before opening PR.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-415",
+      "wave": 6,
+      "wave_agent": "Wave 6C",
+      "title": "Range sub-indexing silently returns empty range on Unsigned StepRange with negative-step index, throws InexactError on mixed-sign narrow ranges, and throws OverflowError/InexactError on empty sub-slice at typemin(T)",
+      "component": "Base.Range",
+      "function": "Base.getindex(::StepRange, ::AbstractRange) / Base.getindex(::AbstractUnitRange, ::AbstractRange)",
+      "severity": "high",
+      "category": "data_corruption",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/range.jl:1064-1085",
+        "base/range.jl:1026-1085"
+      ],
+      "mwe": "(collect((UInt64(1):UInt64(3):UInt64(20))[5:-2:1]), try (Int8(-5):Int8(5))[UInt8(1):UInt8(3)] catch e; e end, try (UInt8(1):UInt8(2):UInt8(15))[Int8(3):Int8(-1):Int8(1)] catch e; e end, try (Int8(-128):Int8(127))[Base.OneTo(0)] catch e; e end, try (UInt8(0):UInt8(5))[Base.OneTo(0)] catch e; e end, try (false:true)[Base.OneTo(0)] catch e; e end)",
+      "observed": "(UInt64(1):UInt64(3):UInt64(20))[5:-2:1] silently returns empty UInt64[] (StepRange{UInt64, UInt64}(0x0d, 0xfffffffffffffffa, 0x01)); (Int8(-5):Int8(5))[UInt8(1):UInt8(3)] throws InexactError(:trunc, (Int8, 251)); (UInt8(1):UInt8(2):UInt8(15))[Int8(3):Int8(-1):Int8(1)] throws InexactError(:trunc, (UInt8, 513)); (Int8(-128):Int8(127))[Base.OneTo(0)] and (UInt8(0):UInt8(5))[Base.OneTo(0)] throw OverflowError; (false:true)[Base.OneTo(0)] throws InexactError(:Bool, -1).",
+      "expected": "r[sub] should agree with collect(r)[sub]: UInt64[13, 7, 1], Int8[-5, -4, -3], UInt8[5, 3, 1], and empty ranges of the respective eltypes for Base.OneTo(0).",
+      "suspected_root_cause": "In base/range.jl:1064-1085, `st *= step(s)` promotes Unsigned * negative Signed to Unsigned (wrapping to a huge positive step, making start > stop empty); in base/range.jl:1026-1085, `f + first(s) - firstindex(r)` mixes narrow signed/unsigned arithmetic before `oftype(f, ...)`; and `_empty_stop(start, step)` fails whenever `start == typemin(T)` (or `false`).",
+      "contract_violated": "collect(r[sub]) == collect(r)[sub] for all in-bounds AbstractRange sub-indices.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-416",
+      "wave": 6,
+      "wave_agent": "Wave 6C",
+      "title": "Adding/subtracting OrdinalRanges with Unsigned and negative Signed steps wraps step to Unsigned, causing InexactError on UInt8 and broken issorted/in on UInt64",
+      "component": "Base.Range",
+      "function": "Base.:+(::OrdinalRange, ::OrdinalRange) / Base.:-(::OrdinalRange, ::OrdinalRange)",
+      "severity": "high",
+      "category": "data_corruption",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/range.jl:1512-1518"
+      ],
+      "mwe": "r_u8 = (UInt8(1):UInt8(4)) + (UInt8(7):-Int8(2):UInt8(1)); r_u64 = (UInt64(1):UInt64(4)) + (UInt64(7):-2:UInt64(1)); (try collect(r_u8) catch e; e end, collect(r_u64), step(r_u64), issorted(r_u64), UInt64(7) in r_u64)",
+      "observed": "collect(r_u8) throws InexactError(:trunc, (UInt8, 263)) (and show/last throws InexactError(:trunc, (UInt8, 773))) even though collect(r1) + collect(r2) == UInt8[8, 7, 6, 5]; r_u64 collects to UInt64[8, 7, 6, 5] yet has step(r_u64) === 0xffffffffffffffff (> 0), issorted(r_u64) === true, and UInt64(7) in r_u64 === false.",
+      "expected": "collect(r_u8) == UInt8[8, 7, 6, 5] with step -1; r_u64 should have signed step -1, issorted(r_u64) == false, and UInt64(7) in r_u64 == true.",
+      "suspected_root_cause": "base/range.jl:1512-1518 computes `StepRangeLen(first(r1) + first(r2), step(r1) + step(r2), r1l)`, where `UInt8(1) + Int8(-2)` promotes to `UInt8(255)` and `UInt64(1) + Int64(-2)` promotes to `typemax(UInt64)` instead of preserving a signed step.",
+      "contract_violated": "collect(r1 + r2) == collect(r1) + collect(r2), issorted(r) == issorted(collect(r)), and (x in r) == (x in collect(r)).",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": "KenoAIStaging/julia:next (related: fix/new-ranges-combined, c4cb06c051)",
+        "related_issues": [],
+        "notes": "Likely related to KenoAIStaging fix/new-ranges-combined (new-range-sum-unsigned-length-negative-start); verify overlap before opening PR.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-417",
+      "wave": 6,
+      "wave_agent": "Wave 6C",
+      "title": "intersect on AbstractRange vs AbstractVector and mixed AbstractRanges swaps arguments, reversing output order and violating intersect(A, B) == intersect(collect(A), collect(B))",
+      "component": "Base.Range",
+      "function": "Base.intersect(::AbstractRange, ::AbstractRange) / Base.intersect(::AbstractRange, ::AbstractVector)",
+      "severity": "high",
+      "category": "logic_error",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/array.jl:3332",
+        "base/range.jl:1293"
+      ],
+      "mwe": "(intersect(1:5, [5, 3, 1]), intersect(1.0:5.0, 5.0:-1.0:3.0), intersect(1:5, 5.0:-1.0:3.0), intersect(LinRange(1.0, 5.0, 5), 5:-2:1))",
+      "observed": "Returns ([5, 3, 1], [5.0, 4.0, 3.0], [5.0, 4.0, 3.0], [5.0, 3.0, 1.0]) \u2014 ordered by the SECOND argument instead of the first.",
+      "expected": "([1, 3, 5], [3.0, 4.0, 5.0], [3.0, 4.0, 5.0], [1.0, 3.0, 5.0]), matching intersect(collect(a), collect(b)) and the documented order-preservation contract.",
+      "suspected_root_cause": "base/array.jl:3332 unconditionally defines `intersect(r::AbstractRange, v::AbstractVector) = intersect(v, r)`, and base/range.jl:1293 swaps `r1` and `r2` whenever `length(r1) > length(r2)` without restoring `r1`'s ordering.",
+      "contract_violated": "intersect(a, b) == intersect(collect(a), collect(b)) (preserving element order of the first argument).",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-418",
+      "wave": 6,
+      "wave_agent": "Wave 6C",
+      "title": "findfirst(f, A) and findlast(f, A) crash with BoundsError on every 0\u00d7N (N >= 2) matrix/array (plain Matrix, SubArray, PermutedDimsArray)",
+      "component": "Base.Arrays",
+      "function": "Base.findnext(::Function, ::Any, ::Any) / Base.findprev(::Function, ::Any, ::Any)",
+      "severity": "high",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/array.jl:2551-2556",
+        "base/array.jl:2751-2756"
+      ],
+      "mwe": "(try findfirst(isodd, zeros(Int, 0, 3)) catch e; e end, try findlast(isodd, zeros(Int, 0, 3)) catch e; e end, try findfirst(!iszero, view(zeros(Int, 3, 3), 1:0, 1:3)) catch e; e end, try findlast(!iszero, PermutedDimsArray(zeros(Int, 3, 0), (2, 1))) catch e; e end)",
+      "observed": "All four calls throw BoundsError at index [1, 1] (findfirst) or [0, 3] (findlast).",
+      "expected": "All four calls should return nothing (matching findfirst(isodd, zeros(Int, 3, 0)) === nothing).",
+      "suspected_root_cause": "base/array.jl:2551-2556 (`findnext`) and base/array.jl:2751-2756 (`findprev`) guard only with `i > l` / `i < f` and omit `isempty(A)`. On a 0\u00d73 array, `first(keys(A)) == CartesianIndex(1, 1)` and `last(keys(A)) == CartesianIndex(0, 3)`; because `CartesianIndex` compares in column-major order, `CartesianIndex(1, 1) < CartesianIndex(0, 3)`, so the guard does not trigger and `A[i]` throws BoundsError.",
+      "contract_violated": "isempty(A) ==> findfirst(f, A) === nothing && findlast(f, A) === nothing.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-419",
+      "wave": 6,
+      "wave_agent": "Wave 6C",
+      "title": "findfirst and findlast on non-integer StepRange{T,S} (Rational, Dates.Date) crash with MethodError(Base.maybe_unsigned, ...)",
+      "component": "Base.Arrays",
+      "function": "Base.findfirst(::Union{Fix2{typeof(isequal)}, Fix2{typeof(==)}}, ::StepRange) / Base.findlast",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/array.jl:2624-2635"
+      ],
+      "mwe": "using Dates; (try findfirst(==(1//3), (1//3):(2//3):(11//3)) catch e; e end, try findlast(==(1//3), (1//3):(2//3):(11//3)) catch e; e end, try findfirst(iszero, (-1//2):(1//2):(1//2)) catch e; e end, try findfirst(==(Date(2020, 1, 3)), Date(2020, 1, 1):Day(1):Date(2020, 1, 5)) catch e; e end)",
+      "observed": "All four calls throw MethodError: no method matching maybe_unsigned(::Rational{Int64}) or maybe_unsigned(::Day).",
+      "expected": "Should return (1, 1, 2, 3), matching findfirst/findlast on collect(r).",
+      "suspected_root_cause": "base/array.jl:2624-2635 and 2813-2816 dispatch on unconstrained `StepRange{T,S} where {T,S}` and call integer-only `maybe_unsigned` and `uabs` on `p.x - f` and `step(r)`.",
+      "contract_violated": "findfirst(p, r) == findfirst(p, collect(r)) and findlast(p, r) == findlast(p, collect(r)).",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-420",
+      "wave": 6,
+      "wave_agent": "Wave 6C",
+      "title": "circshift on any empty Memory{T}(undef, 0) crashes with ArgumentError(\"dest and src must be separate arrays\") due to 0-length Memory singleton aliasing",
+      "component": "Base.Memory",
+      "function": "Base.circshift(::Memory, ::Any) / Base.circshift!(::AbstractArray, ::Any, ::DimsInteger)",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/multidimensional.jl:1276"
+      ],
+      "mwe": "(try circshift(Memory{Int}(undef, 0), 1) catch e; e end, try circshift(Memory{Float64}(undef, 0), 0) catch e; e end)",
+      "observed": "Both calls throw ArgumentError(\"dest and src must be separate arrays\").",
+      "expected": "Should return an empty Memory{Int}(undef, 0) / Memory{Float64}(undef, 0), matching circshift(Int[], 1) == Int[].",
+      "suspected_root_cause": "All 0-length Memory{T} instances are interned to a single runtime singleton (`similar(m) === m`). `circshift` calls `circshift!(similar(a), a, shifts)` where base/multidimensional.jl:1276 checks `dest === src && throw(...)` BEFORE `isempty(src) && return dest` (line 1279).",
+      "contract_violated": "collect(circshift(M, k)) == circshift(collect(M), k) for Memory{T}.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-421",
+      "wave": 6,
+      "wave_agent": "Wave 6C",
+      "title": "mapslices crashes with BoundsError whenever an unreduced dimension has length 0",
+      "component": "Base.Arrays",
+      "function": "Base.mapslices(::Any, ::AbstractArray; dims)",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/abstractarray.jl:3386-3387"
+      ],
+      "mwe": "(try mapslices(sum, zeros(Int, 3, 0); dims=1) catch e; e end, try mapslices(identity, zeros(Int, 0, 3); dims=2) catch e; e end)",
+      "observed": "Throws BoundsError(Matrix{Int64}(undef, 3, 0), (Base.Slice(Base.OneTo(3)), 1)) and BoundsError(Matrix{Int64}(undef, 0, 3), (1, Base.Slice(Base.OneTo(3)))).",
+      "expected": "Should handle 0-length unreduced dimensions cleanly (returning an empty array of appropriate shape, consistent with sum(zeros(Int, 3, 0); dims=1) == zeros(Int, 1, 0) and mapslices(sum, zeros(Int, 0, 3); dims=1) == zeros(Int, 1, 3)).",
+      "suspected_root_cause": "base/abstractarray.jl:3386-3387 unconditionally constructs `idx1` using `firstindex(A, d)` for every `d \u2209 dims` and evaluates `A[idx1...]` without checking if any unreduced dimension is empty.",
+      "contract_violated": "mapslices(sum, A; dims=d) == sum(A; dims=d) across empty and non-empty dimensions.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-422",
+      "wave": 6,
+      "wave_agent": "Wave 6C",
+      "title": "permutedims(::StridedArray, perm) crashes with DimensionMismatch on built-in offset-indexed SubArrays (Base.IdentityUnitRange)",
+      "component": "Base.Arrays",
+      "function": "Base.permutedims(::StridedArray, ::Any)",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/multidimensional.jl:1672-1679"
+      ],
+      "mwe": "ov = view(reshape(collect(1:16), 4, 4), Base.IdentityUnitRange(2:3), Base.IdentityUnitRange(2:4)); (try permutedims(ov) catch e; e end, try permutedims(ov, (2, 1)) catch e; e end)",
+      "observed": "Both permutedims(ov) and permutedims(ov, (2, 1)) throw DimensionMismatch(\"destination tensor of incorrect size\").",
+      "expected": "Should return the 3\u00d72 transposed matrix [6 7; 10 11; 14 15] (or preserve permuted axes), not throw DimensionMismatch on an array allocated by permutedims itself.",
+      "suspected_root_cause": "base/multidimensional.jl:1672-1679 allocates 1-based `P = similar(B, dimsP)` using `size(B)`, then calls `permutedims!(P, B, perm)` whose `checkdims_perm(axes(P), axes(B), perm)` checks `axes(P)[i] == axes(B)[perm[i]]`, which always fails when `axes(B)` is offset.",
+      "contract_violated": "collect(permutedims(W)) == permutedims(collect(W)) for StridedArray views.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-423",
+      "wave": 6,
+      "wave_agent": "Wave 6C",
+      "title": "LinRange _lerp omits t == 0 left-endpoint guard, violating r[firstindex(r)] === first(r) on -0.0 and Inf endpoints",
+      "component": "Base.Range",
+      "function": "Base._lerp / Base.unsafe_getindex(::LinRange, ::Integer)",
+      "severity": "medium",
+      "category": "data_corruption",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/range.jl:1003-1009"
+      ],
+      "mwe": "r1 = LinRange(-0.0, 1.0, 3); r2 = LinRange(-0.0, -0.0, 3); r3 = LinRange(1.0, Inf, 3); ((first(r1), r1[1]), collect(r2), (first(r3), r3[1], collect(r3)))",
+      "observed": "first(r1) === -0.0 while r1[1] === 0.0; collect(r2) == [0.0, 0.0, -0.0] (breaking issorted(r2) vs issorted(collect(r2)) and extrema(r2) vs extrema(collect(r2))); first(r3) === 1.0 while r3[1] === NaN and collect(r3) == [NaN, Inf, Inf].",
+      "expected": "r[firstindex(r)] === first(r): r1[1] === -0.0, collect(r2) == [-0.0, -0.0, -0.0], and r3[1] === 1.0.",
+      "suspected_root_cause": "base/range.jl:1003-1009 (`_lerp(t, a, b)`) checks `ifelse(t == s, b, x)` for the right endpoint `t == 1`, but omits an `ifelse(t == 0, a, ...)` check for the left endpoint `t == 0`, so `(-0.0) + 0.0 * 0.0` yields `+0.0` and `0.0 * Inf` yields `NaN`.",
+      "contract_violated": "r[firstindex(r)] === first(r) and extrema(r) == extrema(collect(r)).",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-424",
+      "wave": 6,
+      "wave_agent": "Wave 6C",
+      "title": "Unary range negation produces completely bogus ranges on Int8(-128):Int8(127) and UInt8 descending StepRanges, and flips -0.0 to +0.0 on StepRangeLen",
+      "component": "Base.Range",
+      "function": "Base.:-(::OrdinalRange) / Base.:-(::StepRangeLen)",
+      "severity": "medium",
+      "category": "data_corruption",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/range.jl:1334",
+        "base/twiceprecision.jl:484"
+      ],
+      "mwe": "(-(Int8(-128):Int8(127)), -(UInt8(200):-Int8(50):UInt8(0)), first(-(range(0.0, 1.0, length=5))), -first(range(0.0, 1.0, length=5)))",
+      "observed": "-(Int8(-128):Int8(127)) returns -128:-1:-383 (matching neither -Int8.(r) nor -Int.(r)); -(UInt8(200):-Int8(50):UInt8(0)) returns 56:50:256 (last element 256); first(-(range(0.0, 1.0, length=5))) is +0.0 instead of -0.0 (breaking float.(-.(r)) === (float \u2218 -).(r)).",
+      "expected": "collect(-r) should agree elementwise with -collect(r) (and preserve -0.0 signbit on StepRangeLen).",
+      "suspected_root_cause": "base/range.jl:1334 computes `range(-first(r), step=negate(step(r)), length=length(r))`: `-Int8(-128)` wraps to `Int8(-128)` and `-UInt8(200)` wraps to `UInt8(56)`, while `negate(step(r))` widens to `Int`, so `range` promotes to `Int64` and counts to `-383`/`256`. On StepRangeLen, `add12` in base/twiceprecision.jl:484 drops the negative sign of `-0.0` at `u == 0`.",
+      "contract_violated": "collect(-r) === -collect(r) and f.(g.(r)) === (f \u2218 g).(r).",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-425",
+      "wave": 6,
+      "wave_agent": "Wave 6C",
+      "title": "Base.intersect(Vector{Int8}, Vector{UInt8}) crashes asymmetrically with InexactError on negative elements not in the intersection",
+      "component": "Base.Arrays",
+      "function": "Base.intersect(::Any, ::Any...)",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/array.jl:3314-3318"
+      ],
+      "mwe": "(intersect(UInt8[1, 2], Int8[-5, 1]), try intersect(Int8[-5, 1], UInt8[1, 2]) catch e; e end)",
+      "observed": "intersect(UInt8[1, 2], Int8[-5, 1]) returns UInt8[0x01], whereas intersect(Int8[-5, 1], UInt8[1, 2]) crashes with InexactError(:convert, (UInt8, -5)).",
+      "expected": "intersect(Int8[-5, 1], UInt8[1, 2]) should return UInt8[0x01] (since -5 is not in UInt8[1, 2]).",
+      "suspected_root_cause": "base/array.jl:3314-3318 computes `T = promote_eltype(itr, itrs...)` (UInt8) and eagerly inserts every element of `itr` into `Set{T}(itr)` before intersecting with `itrs...`, crashing on negative signed elements that cannot be represented in `T`.",
+      "contract_violated": "issetequal(intersect(a, b), intersect(b, a)) and intersect only converts elements actually present in the intersection.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-426",
+      "wave": 6,
+      "wave_agent": "Wave 6C",
+      "title": "findall(f, A) on 0-dimensional arrays returns Vector{Int} instead of keys(A) eltype CartesianIndex{0}, disagreeing with findall(A), findfirst(f, A), and findall(!iszero, trues())",
+      "component": "Base.Arrays",
+      "function": "Base.findall(::Function, ::AbstractArray)",
+      "severity": "medium",
+      "category": "api_inconsistency",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/array.jl:2876"
+      ],
+      "mwe": "(findall(isodd, fill(5)), findfirst(isodd, fill(5)), findall(fill(true)), findall(!iszero, fill(true)), findall(!iszero, trues()))",
+      "observed": "findall(isodd, fill(5)) returns [1]::Vector{Int64} and findall(!iszero, fill(true)) returns [1]::Vector{Int64}, whereas findfirst(isodd, fill(5)) === CartesianIndex(), findall(fill(true)) == [CartesianIndex()], and findall(!iszero, trues()) == [CartesianIndex()].",
+      "expected": "findall(f, A) should return [CartesianIndex()]::Vector{CartesianIndex{0}} on 0-dimensional arrays (matching eltype(keys(A)), findall(A), findfirst(f, A), and findall(!iszero, trues())).",
+      "suspected_root_cause": "base/array.jl:2876 defines `findall(testf::F, A::AbstractArray) = findall(testf.(A))`; for 0-dimensional arrays, `testf.(A)` unwraps to a scalar `Bool`, dispatching to `findall(::Bool)` which returns `[1]::Vector{Int}`, whereas `findall(!iszero, ::BitArray)` bypasses broadcast and calls `findall(::BitArray)` directly.",
+      "contract_violated": "eltype(findall(f, A)) == eltype(keys(A)) and findall(f, W) == findall(f, collect(W)).",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-427",
+      "wave": 6,
+      "wave_agent": "Wave 6D",
+      "title": "sin, cos, tan, sincos, sec, csc, and cot on large finite BigFloat (e.g., floatmax(BigFloat)) crash with SIGSEGV (NULL pointer dereference in libmpfr)",
+      "component": "Base.MPFR",
+      "function": "Base.sin(::BigFloat) / Base.cos(::BigFloat) / Base.tan(::BigFloat) / Base.sincos(::BigFloat) / Base.sec(::BigFloat) / Base.csc(::BigFloat) / Base.cot(::BigFloat)",
+      "severity": "critical",
+      "category": "segfault",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/gmp.jl:79-82",
+        "src/gc-stock.c:4676-4754"
+      ],
+      "mwe": "sin(floatmax(BigFloat)) # also cos/tan/sincos/sec/csc/cot(floatmax(BigFloat)) and sin(ldexp(BigFloat(1.0), Int64(1) << 61))",
+      "observed": "Immediate signal 11 (Segmentation fault) at memory address 0x0 inside libmpfr (mpfr_init2 / mpfr_set_prec).",
+      "expected": "Either compute the trigonometric value or throw a catchable OutOfMemoryError; never segfault on a valid finite BigFloat.",
+      "suspected_root_cause": "base/gmp.jl:79-82 registers jl_gc_counted_malloc and jl_gc_counted_realloc_with_old_size (src/gc-stock.c:4676-4754) via __gmp_set_memory_functions. Per GMP's allocator contract, custom allocate/reallocate functions must never return NULL, yet jl_gc_counted_malloc_ returns NULL when malloc fails. During trigonometric range reduction on huge-exponent BigFloats (exponent ~2^61..2^62-1), MPFR requests an unallocatable temporary buffer via mpfr_init2/mpfr_set_prec (bypassing GMP's 32-bit mpz alloc-overflow hook), receives NULL, and dereferences it.",
+      "contract_violated": "Crash-free totality of trigonometric functions on finite AbstractFloat values (isfinite(x) ==> sincos(x) == (sin(x), cos(x)) without UB/SIGSEGV).",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-428",
+      "wave": 6,
+      "wave_agent": "Wave 6D",
+      "title": "sincos(BigFloat(\u00b1Inf)) returns (NaN, NaN) instead of throwing DomainError, violating sincos(x) === (sin(x), cos(x))",
+      "component": "Base.MPFR",
+      "function": "Base.sincos(::BigFloat) / Base.MPFR.sincos_fast",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/mpfr.jl:847-853",
+        "base/mpfr.jl:966-974"
+      ],
+      "mwe": "(sincos(BigFloat(Inf)), try sin(BigFloat(Inf)) catch e; e end, try cos(BigFloat(Inf)) catch e; e end, try sincos(Inf) catch e; e end)",
+      "observed": "sincos(BigFloat(Inf)) and sincos(BigFloat(-Inf)) return (NaN, NaN), whereas sin(BigFloat(\u00b1Inf)), cos(BigFloat(\u00b1Inf)), and sincos(\u00b1Inf) on IEEE floats all throw DomainError.",
+      "expected": "sincos(BigFloat(\u00b1Inf)) should throw DomainError matching sin(BigFloat(\u00b1Inf)), cos(BigFloat(\u00b1Inf)), and sincos(::IEEEFloat).",
+      "suspected_root_cause": "base/mpfr.jl:847-853 (sincos_fast) calls mpfr_sin_cos and returns (s, c) directly without checking (!isnan(v) && (isnan(s) || isnan(c))) && throw(DomainError(v, ...)), unlike sin/cos in base/mpfr.jl:966-974.",
+      "contract_violated": "Multi-function equivalence law sincos(x) == (sin(x), cos(x)) (same value or same exception).",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-429",
+      "wave": 6,
+      "wave_agent": "Wave 6D",
+      "title": "prevpow(2, true) and nextpow(2, true) crash with internal ErrorException(\"bitcast: argument bitsize does not match bitsize of target type\")",
+      "component": "Base.Math",
+      "function": "Base.prevpow(::Real, ::Bool) / Base.nextpow(::Real, ::Bool) (Base._prevpow2 / Base._nextpow2)",
+      "severity": "high",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/intfuncs.jl:591"
+      ],
+      "mwe": "(try prevpow(2, true) catch e; e end, try nextpow(2, true) catch e; e end, prevpow(3, true), nextpow(3, true))",
+      "observed": "Both prevpow(2, true) and nextpow(2, true) (and for any a == 2, including 2.0, big(2), Int8(2)) throw internal ErrorException(\"bitcast: argument bitsize does not match bitsize of target type\"), whereas prevpow(3, true) === 1 and nextpow(3, true) === 1 succeed.",
+      "expected": "Return true (or 1) since 2^0 == 1 == true, without triggering an internal LLVM bitcast bitsize error.",
+      "suspected_root_cause": "base/intfuncs.jl:591,593 define _nextpow2(x::Integer) and _prevpow2(x::Integer) via reinterpret(typeof(x), _prevpow2(unsigned(x))). For x::Bool, unsigned(true) widens to UInt (64 bits on 64-bit platforms) rather than an 8-bit unsigned integer, so reinterpret(Bool, UInt(1)) fails the bitcast size check.",
+      "contract_violated": "prevpow(a, x) <= x <= nextpow(a, x) and crash-free totality for all a > 1, x >= 1 (Bool <: Integer).",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-430",
+      "wave": 6,
+      "wave_agent": "Wave 6D",
+      "title": "isapprox(::Rational, ::Unsigned) is asymmetric and throws OverflowError on small values (isapprox(1//1, UInt(2))), and throws InexactError/OverflowError on negative/extreme Rational-Integer pairs",
+      "component": "Base.FloatFuncs",
+      "function": "Base.isapprox(::Number, ::Number)",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/floatfuncs.jl:230-237"
+      ],
+      "mwe": "(try isapprox(1//1, UInt(2)) catch e; e end, isapprox(UInt(2), 1//1), try isapprox(-1//1, UInt(1)) catch e; e end, try isapprox(1//1, typemin(Int64)) catch e; e end)",
+      "observed": "isapprox(1//1, UInt(2)) throws OverflowError(\"1 - 2 overflowed for type UInt64\") while isapprox(UInt(2), 1//1) returns false; isapprox(-1//1, UInt(1)) and isapprox(UInt(1), -1//1) throw InexactError(:convert, (UInt64, -1)); isapprox(1//1, typemin(Int64)) throws OverflowError.",
+      "expected": "isapprox(a, b) === isapprox(b, a) === false for all of these pairs without throwing.",
+      "suspected_root_cause": "base/floatfuncs.jl:230-237 eagerly calls x\u2032, y\u2032 = promote(x, y) (which throws InexactError converting negative Rational{Int} to Rational{UInt} before checking x == y or isfinite) and then computes norm(x - y) in Rational{UInt} / Rational{Int64} using checked subtraction, which throws OverflowError whenever x < y for Rational{Int} vs Unsigned or when x - y overflows Int64.",
+      "contract_violated": "Symmetry law isapprox(x, y) === isapprox(y, x) and totality of isapprox on Real numbers.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-431",
+      "wave": 6,
+      "wave_agent": "Wave 6D",
+      "title": "parse(Complex{T}, s) silently wraps negative imaginary parts on Complex{Unsigned}, fails string roundtrip when imag == typemin(Signed), and rejects hex-float real parts",
+      "component": "Base.Parse",
+      "function": "Base.parse(::Type{Complex{T}}, ::AbstractString) / Base.tryparse(::Type{Complex{T}}, ::AbstractString)",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/parse.jl:302",
+        "base/parse.jl:339-342"
+      ],
+      "mwe": "(parse(Complex{UInt8}, \"1 - 2im\"), try parse(Complex{Int64}, string(Complex(0, typemin(Int64)))) catch e; e end, tryparse(Complex{Int64}, string(Complex(0, typemin(Int64)))), try parse(ComplexF64, \"0x1p-1 + 2.0im\") catch e; e end, parse(ComplexF64, \"1.0 + 0x1p-1im\"))",
+      "observed": "parse(Complex{UInt8}, \"1 - 2im\") silently wraps to 0x01 + 0xfe*im (whereas \"-1 + 2im\" throws ArgumentError); parse(Complex{Int64}, string(Complex(0, typemin(Int64)))) (\"0 - 9223372036854775808im\") throws OverflowError and tryparse returns nothing (whereas real == typemin(Int64) succeeds); parse(ComplexF64, \"0x1p-1 + 2.0im\") throws ArgumentError (whereas \"1.0 + 0x1p-1im\" returns 1.0 + 0.5im).",
+      "expected": "parse(Complex{UInt8}, \"1 - 2im\") should throw ArgumentError; parse(Complex{Int64}, string(Complex(0, typemin(Int64)))) === Complex(0, typemin(Int64)); parse(ComplexF64, \"0x1p-1 + 2.0im\") === 0.5 + 2.0im.",
+      "suspected_root_cause": "base/parse.jl:302 only skips \u00b1 after ('e','E') and omits ('p','P') for hex-float exponents; base/parse.jl:339-342 strips the '-' separator before parsing the imaginary substring as a positive T (overflowing on abs(typemin(Signed))) and then applies wrapping unary negation -im even when T <: Unsigned.",
+      "contract_violated": "Parse/print roundtrip law parse(T, string(x)) === x, tryparse(T, string(x)) === x, and consistent signedness/hex-float parsing across real and imaginary components.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-432",
+      "wave": 6,
+      "wave_agent": "Wave 6D",
+      "title": "rem and divrem on Rational throw MethodError for RoundNearestTiesAway and RoundNearestTiesUp even though div supports both modes",
+      "component": "Base.Div",
+      "function": "Base.rem(::Rational, ::Rational, ::RoundingMode) / Base.divrem(::Rational, ::Rational, ::RoundingMode)",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/div.jl:128",
+        "base/div.jl:130-149"
+      ],
+      "mwe": "(div(3//2, 1//1, RoundNearestTiesAway), try rem(3//2, 1//1, RoundNearestTiesAway) catch e; e end, try divrem(3//2, 1//1, RoundNearestTiesAway) catch e; e end, div(3//2, 1//1, RoundNearestTiesUp), try rem(3//2, 1//1, RoundNearestTiesUp) catch e; e end)",
+      "observed": "div(3//2, 1//1, RoundNearestTiesAway) === 2 and div(3//2, 1//1, RoundNearestTiesUp) === 2 succeed, while rem and divrem with those same arguments throw MethodError.",
+      "expected": "rem(3//2, 1//1, RoundNearestTiesAway) === -1//2, divrem(3//2, 1//1, RoundNearestTiesAway) === (2, -1//2), and rem(3//2, 1//1, RoundNearestTiesUp) === -1//2.",
+      "suspected_root_cause": "base/div.jl:128 provides the generic fallback rem(x, y, r::RoundingMode{:Nearest}) = x - y * div(x, y, r), but base/div.jl:130-149 only defines RoundNearestTiesAway and RoundNearestTiesUp methods for Integer and AbstractFloat, omitting a generic fallback or Rational method.",
+      "contract_violated": "Euclidean division identities divrem(x, y, r) === (div(x, y, r), rem(x, y, r)) and x == y * div(x, y, r) + rem(x, y, r) for all rounding modes supported by div.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-433",
+      "wave": 6,
+      "wave_agent": "Wave 6D",
+      "title": "divrem(::Bool, ::Bool) and fldmod(::Bool, ::Bool) return Tuple{Bool, Int} instead of Tuple{Bool, Bool}, violating divrem(x, y, r) === (div(x, y, r), rem(x, y, r))",
+      "component": "Base.Div",
+      "function": "Base.divrem(::Bool, ::Bool, ::RoundingMode) / Base.fldmod(::Bool, ::Bool) / Base.rem(::Bool, ::Bool, ::RoundingMode)",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/div.jl:288-303"
+      ],
+      "mwe": "(divrem(false, true), (div(false, true), rem(false, true)), fldmod(false, true), (fld(false, true), mod(false, true)), rem(false, true, RoundUp))",
+      "observed": "divrem(false, true) and fldmod(false, true) return (false, 0)::Tuple{Bool, Int64}, whereas (div(false, true), rem(false, true)) and (fld(false, true), mod(false, true)) return (false, false)::Tuple{Bool, Bool}; similarly rem(false, true, RoundUp/RoundNearest/...) returns 0::Int64 while rem(false, true, RoundToZero/RoundDown) returns false::Bool.",
+      "expected": "divrem(false, true) === (false, false) and fldmod(false, true) === (false, false), with rem(::Bool, ::Bool, r) consistently returning Bool.",
+      "suspected_root_cause": "base/div.jl:288-303 defines divrem(a::Integer, b::Integer, r::Union{typeof(RoundUp), typeof(RoundDown), typeof(RoundToZero)}) as (d, a - d * b). For Bool arguments, Bool - Bool promotes to Int, whereas rem(::Bool, ::Bool) and mod(::Bool, ::Bool) return Bool.",
+      "contract_violated": "divrem(x, y, r) === (div(x, y, r), rem(x, y, r)) and fldmod(x, y) === (fld(x, y), mod(x, y)).",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-434",
+      "wave": 6,
+      "wave_agent": "Wave 6D",
+      "title": "All 9 inverse reciprocal trig/hyperbolic functions throw spurious OverflowError on typemin(T)//1 for all signed Rational types",
+      "component": "Base.Math",
+      "function": "Base.acot / Base.asec / Base.acsc / Base.acotd / Base.asecd / Base.acscd / Base.acoth / Base.asech / Base.acsch",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/special/trig.jl:1079"
+      ],
+      "mwe": "([try f(typemin(Int8)//Int8(1)) catch e; e end for f in (acot, asec, acsc, acotd, asecd, acscd, acoth, asech, acsch)], acot(float(typemin(Int8)//Int8(1))))",
+      "observed": "All 9 functions throw OverflowError(\"0 - -128 overflowed for type Int8\") (and analogously for Int16/Int32/Int64/Int128) on valid finite Rational inputs typemin(T)//1, even though acot(float(typemin(Int8)//Int8(1))) === -0.007812341060101111.",
+      "expected": "Return the floating-point inverse trigonometric/hyperbolic value matching f(float(x)).",
+      "suspected_root_cause": "base/special/trig.jl:1079,1085 define asec(y::Number) = acos(inv(y)), acsc(y::Number) = asin(inv(y)), acot(y::Number) = atan(inv(y)) and the hyperbolic counterparts (with degree variants at line 1197 delegating to them). Evaluating inv(y) on y::Rational{<:BitSigned} before converting to float invokes Rational's checked_den(y.den, y.num), which overflows negating typemin(T).",
+      "contract_violated": "Domain consistency law f(q) \u2248 f(float(q)) for finite q::Rational in the real domain of f.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-435",
+      "wave": 6,
+      "wave_agent": "Wave 6D",
+      "title": "Rational(::Float16) throws MethodError while Rational(::Float32), Rational(::Float64), and Rational(::BigFloat) are all supported",
+      "component": "Base.Rational",
+      "function": "Base.Rational(::Float16)",
+      "severity": "low",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/rational.jl:223-224",
+        "mpfr.jl:424"
+      ],
+      "mwe": "(try Rational(Float16(1.5)) catch e; e end, Rational(Float32(1.5)), Rational(Float64(1.5)), Rational(BigFloat(1.5)))",
+      "observed": "Rational(Float16(1.5)) throws MethodError(Rational, (Float16(1.5),)), while Rational(Float32(1.5)) === 3//2, Rational(Float64(1.5)) === 3//2, and Rational(BigFloat(1.5)) === big(3)//big(2).",
+      "expected": "Rational(Float16(1.5)) should return 3//2 (Rational{Int}(Float16(1.5)) already works).",
+      "suspected_root_cause": "base/rational.jl:223-224 defines Rational(x::Float64) = Rational{Int64}(x) and Rational(x::Float32) = Rational{Int}(x) (and mpfr.jl:424 defines Rational(::BigFloat)), but omits Rational(x::Float16) = Rational{Int}(x).",
+      "contract_violated": "Conversion uniformity across all Base AbstractFloat types (Float16, Float32, Float64, BigFloat).",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-436",
+      "wave": 6,
+      "wave_agent": "Wave 6D",
+      "title": "rem2pi and mod2pi throw MethodError on Rational and AbstractIrrational inputs despite accepting Real/Integer/AbstractFloat",
+      "component": "Base.Math",
+      "function": "Base.rem2pi / Base.Math.mod2pi",
+      "severity": "low",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/special/pi_remainders.jl:238-248"
+      ],
+      "mwe": "(try mod2pi(1//2) catch e; e end, try rem2pi(1//2, RoundNearest) catch e; e end, try mod2pi(\u03c0) catch e; e end, try rem2pi(\u03c0, RoundNearest) catch e; e end)",
+      "observed": "mod2pi(1//2), rem2pi(1//2, RoundNearest), mod2pi(\u03c0), and rem2pi(\u03c0, RoundNearest) all throw MethodError(rem2pi, ...), whereas sin/cos/tan accept both Rational and AbstractIrrational.",
+      "expected": "Return the reduced angle modulo 2\u03c0 (e.g. mod2pi(1//2) === 0.5, rem2pi(1//2, RoundNearest) === 0.5, mod2pi(\u03c0) \u2248 Float64(\u03c0)).",
+      "suspected_root_cause": "base/special/pi_remainders.jl:238-248 defines rem2pi only for Float64, Float32, Float16, Int32, and Integer (plus BigFloat in mpfr.jl), with no fallback for Rational or AbstractIrrational (or generic Real).",
+      "contract_violated": "Real-domain consistency of mod2pi/rem2pi with trigonometric functions (sin(rem2pi(x, r)) \u2248 sin(x)) across Base Real subtypes.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-437",
+      "wave": 6,
+      "wave_agent": "Wave 6E",
+      "title": "Deserialized Core.OpaqueClosure zeroes invoke/specptr function pointers to C_NULL and causes instant SIGSEGV on call",
+      "component": "Stdlib.Serialization",
+      "function": "Serialization.serialize / Serialization.deserialize(::Core.OpaqueClosure)",
+      "severity": "critical",
+      "category": "memory_safety",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [],
+      "mwe": "using Serialization\noc = Base.Experimental.@opaque (x::Int) -> x + 1\nio = IOBuffer(); serialize(io, oc); seekstart(io)\noc2 = deserialize(io)\noc2(5)",
+      "observed": "deserialize returns an OpaqueClosure with oc2.invoke == Ptr{Nothing}(0x0) and oc2.specptr == Ptr{Nothing}(0x0); calling oc2(5) crashes with signal 11 (Segmentation fault) at ip 0x0 (exit code 139).",
+      "expected": "Either serialize/deserialize properly reconstructs a callable OpaqueClosure with valid invoke/specptr pointers (returning 6), or serialize/deserialize throws a clean exception rather than constructing a null-pointer callable that segfaults.",
+      "suspected_root_cause": "stdlib/Serialization/src/Serialization.jl has no custom serializer/deserializer for Core.OpaqueClosure, so it falls back to the generic DataType serializer which serializes the raw Ptr{Cvoid} fields :invoke and :specptr as C_NULL (0x0).",
+      "contract_violated": "Serialization roundtrip soundness: deserialize(serialize(x)) must preserve callable semantics or fail safely without dereferencing a null function pointer.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-438",
+      "wave": 6,
+      "wave_agent": "Wave 6E",
+      "title": "Deserializing a cyclic WeakKeyDict dereferences uninitialized NULL ReentrantLock and causes instant SIGSEGV",
+      "component": "Stdlib.Serialization",
+      "function": "Serialization.deserialize(::WeakKeyDict)",
+      "severity": "critical",
+      "category": "memory_safety",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "stdlib/Serialization/src/Serialization.jl:1890-1899"
+      ],
+      "mwe": "using Serialization\nd = WeakKeyDict(); d[d] = 1\nio = IOBuffer(); serialize(io, d); seekstart(io)\ndeserialize(io)",
+      "observed": "Instant signal 11 (Segmentation fault, Fault at memory address: 0x0, exit code 139) inside trylock -> lock(::WeakKeyDict) -> iterate(::WeakKeyDict) -> hash(::WeakKeyDict) -> setindex! -> deserialize_dict.",
+      "expected": "deserialize safely reconstructs the cyclic WeakKeyDict without crashing (or initializes d.lock before populating d.ht).",
+      "suspected_root_cause": "In stdlib/Serialization/src/Serialization.jl:1890-1899, generic deserialize(::AbstractSerializer, ::DataType) allocates WeakKeyDict via jl_new_struct_uninit (leaving field 2 lock::ReentrantLock as NULL/#undef), registers it via deserialize_cycle, and then deserializes field 1 (ht::Dict{WeakRef,V}). Inserting the cyclic key WeakRef(d) into ht invokes hash(d) -> iterate(d) -> lock(d) -> trylock(d.lock) on the uninitialized NULL lock.",
+      "contract_violated": "Serialization cyclic reference roundtrip: deserialize(serialize(d)) must safely reconstruct cyclic WeakKeyDicts without null-pointer dereference.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-439",
+      "wave": 6,
+      "wave_agent": "Wave 6E",
+      "title": "UniformScaling division (A \\ J and J / A) crashes with ArgumentError on Symmetric, Hermitian, UnitUpperTriangular, and UnitLowerTriangular matrices",
+      "component": "Stdlib.LinearAlgebra",
+      "function": "LinearAlgebra.\\(::AbstractMatrix, ::UniformScaling) / LinearAlgebra./(::UniformScaling, ::AbstractMatrix)",
+      "severity": "high",
+      "category": "correctness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "LinearAlgebra/src/uniformscaling.jl:288-299"
+      ],
+      "mwe": "using LinearAlgebra\nS = Symmetric([2.0 1.0; 1.0 3.0])\nS \\ (2.0I)\n(2.0I) / S\nH = Hermitian(ComplexF64[2.0 1.0+im; 1.0-im 3.0])\nH \\ (2.0I)\nU = UnitUpperTriangular([1.0 2.0; 0.0 1.0])\nU \\ (2.0I)",
+      "observed": "Throws ArgumentError(\"Cannot set a non-diagonal index in a symmetric matrix\") for Symmetric, ArgumentError(\"Cannot set a non-diagonal index in a Hermitian matrix\") for Hermitian, and ArgumentError(\"cannot set index (1, 1) on the diagonal of a UnitUpperTriangular matrix to a non-unit value (2.0)\") for UnitUpperTriangular/UnitLowerTriangular.",
+      "expected": "Returns inv(A) * J.\u03bb \u2248 Matrix(A) \\ Matrix(J, size(A)...) (and J.\u03bb * inv(A) for J / A) without error.",
+      "suspected_root_cause": "In LinearAlgebra/src/uniformscaling.jl:288-299, /(J::UniformScaling, A::AbstractMatrix) and \\(A::AbstractMatrix, J::UniformScaling) compute invA = inv(A) and call in-place lmul!(J.\u03bb, invA) / rmul!(invA, J.\u03bb) whenever eltype matches. Because inv(A) preserves the Symmetric, Hermitian, or Unit*Triangular wrapper, generic in-place lmul!/rmul! attempts illegal setindex! writes on off-diagonal entries of Symmetric/Hermitian or the unit diagonal of Unit*Triangular.",
+      "contract_violated": "Structured-matrix homomorphism law: S \\ (\u03bb*I) \u2248 Matrix(S) \\ (\u03bb*I) and (\u03bb*I) / S \u2248 (\u03bb*I) / Matrix(S).",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-440",
+      "wave": 6,
+      "wave_agent": "Wave 6E",
+      "title": "svd on 0\u00d7n matrices (n > 0) returns malformed thin SVD with (0, n) U and (n, n) Vt, crashing Matrix(F) with DimensionMismatch",
+      "component": "Stdlib.LinearAlgebra",
+      "function": "LinearAlgebra.svd!(::StridedMatrix{<:BlasFloat}) / LinearAlgebra.svd",
+      "severity": "medium",
+      "category": "correctness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "LinearAlgebra/src/svd.jl:102-104"
+      ],
+      "mwe": "using LinearAlgebra\nF = svd(zeros(0, 3))\nsize(F.U), size(F.S), size(F.Vt)\nMatrix(F)",
+      "observed": "size(F.U) == (0, 3), size(F.S) == (0,), size(F.Vt) == (3, 3); Matrix(F) crashes with DimensionMismatch(\"incompatible dimensions for matrix multiplication: tried to multiply a matrix of size (0, 3) with a matrix of size (0, 0)\").",
+      "expected": "For thin SVD (full=false) of an m\u00d7n matrix with k = min(m, n) = 0, size(F.U) == (0, 0), size(F.S) == (0,), size(F.Vt) == (0, 3), and Matrix(F) == zeros(0, 3).",
+      "suspected_root_cause": "In LinearAlgebra/src/svd.jl:102-104, the m == 0 || n == 0 fast path constructs u = Matrix{T}(I, m, full ? m : n) and vt = Matrix{T}(I, n, n) instead of using min(m, n) for the thin factor dimensions (m, full ? m : min(m, n)) and (full ? n : min(m, n), n).",
+      "contract_violated": "SVD reconstruction law: Matrix(svd(A)) == F.U * Diagonal(F.S) * F.Vt == A.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-441",
+      "wave": 6,
+      "wave_agent": "Wave 6E",
+      "title": "rank(::SVD) and nullspace(::SVD) crash with BoundsError on empty (0\u00d70, 0\u00d7n, m\u00d70) matrices",
+      "component": "Stdlib.LinearAlgebra",
+      "function": "LinearAlgebra.rank(::SVD) / LinearAlgebra.nullspace(::SVD)",
+      "severity": "medium",
+      "category": "bounds_safety",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "LinearAlgebra/src/svd.jl:292-295",
+        "svd.jl:662"
+      ],
+      "mwe": "using LinearAlgebra\nF = svd(zeros(0, 0))\nrank(F)\nnullspace(F)",
+      "observed": "Both rank(F) and nullspace(F) throw BoundsError(Float64[], (1,)), whereas rank(zeros(0, 0)) returns 0 and nullspace(zeros(0, 0)) returns zeros(0, 0).",
+      "expected": "rank(svd(A)) returns 0 for any empty matrix A, matching rank(A), and nullspace(svd(A)) returns an n\u00d7n identity matrix without throwing BoundsError.",
+      "suspected_root_cause": "LinearAlgebra/src/svd.jl:292-295 unconditionally evaluates tol = max(atol, rtol * S.S[1]) without checking isempty(S.S). nullspace(F::SVD) at svd.jl:662 calls rank(F) directly and inherits the crash.",
+      "contract_violated": "Factorization consistency law: rank(svd(A)) == rank(A) and nullspace(svd(A)) == nullspace(A).",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-442",
+      "wave": 6,
+      "wave_agent": "Wave 6E",
+      "title": "Pivoted qr(zeros(T, 0, n), ColumnNorm()) for BlasFloat returns invalid zero permutation F.p == [0, ..., 0], crashing Matrix(F) and F.P",
+      "component": "Stdlib.LinearAlgebra",
+      "function": "LinearAlgebra.qr(::AbstractMatrix{<:BlasFloat}, ::ColumnNorm) / LAPACK.geqp3!",
+      "severity": "medium",
+      "category": "correctness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [],
+      "mwe": "using LinearAlgebra\nF = qr(zeros(Float64, 0, 3), ColumnNorm())\nF.p\nisperm(F.p)\nMatrix(F)",
+      "observed": "F.p == [0, 0, 0] (isperm(F.p) == false), Matrix(F) throws ArgumentError(\"argument is not a permutation\"), and F.P throws BoundsError(Matrix{Float64}, (0, 1)). Generic Float16/BigFloat qr returns F.p == [1, 2, 3].",
+      "expected": "F.p == [1, 2, 3] (a valid permutation), Matrix(F) == zeros(0, 3), and F.P == Matrix(1.0I, 3, 3).",
+      "suspected_root_cause": "LAPACK.geqp3! initializes jpvt = zeros(BlasInt, n) and invokes LAPACK xgeqp3, which returns early when m == 0 without filling jpvt with 1:n.",
+      "contract_violated": "QRPivoted permutation and reconstruction invariants: isperm(F.p) and Matrix(F) == A.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-443",
+      "wave": 6,
+      "wave_agent": "Wave 6E",
+      "title": "kron(Diagonal, Bidiagonal/Tridiagonal/SymTridiagonal) crashes with BoundsError on 1\u00d71 right operand and negative GenericMemory ArgumentError on 0\u00d70 operands",
+      "component": "Stdlib.LinearAlgebra",
+      "function": "LinearAlgebra.kron(::Diagonal, ::Union{Bidiagonal, Tridiagonal, SymTridiagonal})",
+      "severity": "medium",
+      "category": "bounds_safety",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "LinearAlgebra/src/bidiag.jl:270-274",
+        "diagonal.jl:861-862"
+      ],
+      "mwe": "using LinearAlgebra\nkron(Diagonal([2.0]), Bidiagonal([3.0], Float64[], :U))\nkron(Diagonal([2.0, 3.0]), Tridiagonal(Float64[], [4.0], Float64[]))\nkron(Diagonal([2.0]), SymTridiagonal([3.0], Float64[]))\nkron(Diagonal(Float64[]), Bidiagonal(Float64[], Float64[], :U))",
+      "observed": "Throws BoundsError(Float64[], (1,)) whenever B is 1\u00d71 (for any Diagonal A of size m >= 1), and throws ArgumentError(\"invalid GenericMemory size: the number of elements is either negative or too large for system address width\") whenever either A or B is 0\u00d70.",
+      "expected": "Returns a structured matrix equal to kron(Matrix(A), Matrix(B)) (matching reversed kron(B, A) which succeeds for all these sizes).",
+      "suspected_root_cause": "In LinearAlgebra/src/bidiag.jl:270-274 (and tridiag.jl), kron allocates similar(kdv, length(kdv) - 1) (negative length -1 when length(kdv) == 0) and calls _diagonal_kron!(c, A.diag, B.ev) (diagonal.jl:861-862), which unconditionally evaluates first(a) * first(b) even when B.ev is empty (1\u00d71 B).",
+      "contract_violated": "Structured-matrix homomorphism law: Matrix(kron(D, B)) == kron(Matrix(D), Matrix(B)).",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-444",
+      "wave": 6,
+      "wave_agent": "Wave 6E",
+      "title": "All 24 matrix trig/hyperbolic/inverse functions crash with ArgumentError on diagonal UnitUpperTriangular and UnitLowerTriangular matrices (all 1\u00d71 and identity n\u00d7n)",
+      "component": "Stdlib.LinearAlgebra",
+      "function": "LinearAlgebra.applydiagonal / sin, cos, tan, sinh, cosh, tanh, asin, acos, atan, sec, csc, cot (on UnitUpperTriangular / UnitLowerTriangular)",
+      "severity": "medium",
+      "category": "correctness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "dense.jl:1211-1214"
+      ],
+      "mwe": "using LinearAlgebra\nsin(UnitUpperTriangular([1.0;;]))\ncos(UnitLowerTriangular(Matrix(1.0I, 3, 3)))",
+      "observed": "Throws ArgumentError(\"cannot set index (1, 1) on the diagonal of a UnitUpperTriangular matrix to a non-unit value (0.8414709848078965)\") (and similarly for cos, tan, sinh, cosh, tanh, asin, acos, atan, asinh, acosh, atanh, sec, csc, cot, sech, csch, coth, asec, acsc, acot, asech, acsch, acoth).",
+      "expected": "Returns a matrix equal to f(Matrix(U)) (e.g., Diagonal/UpperTriangular with f(1.0) on the diagonal), matching exp/log/cis and non-diagonal n >= 2 Unit*Triangular inputs.",
+      "suspected_root_cause": "Matrix functions in LinearAlgebra/src/dense.jl dispatch to applydiagonal(f, A) whenever isdiag(A) is true. applydiagonal (dense.jl:1211-1214) runs copyto!(similar(A, eltype(dinv)), dinv), where similar(::UnitUpperTriangular, T) returns another UnitUpperTriangular whose diagonal rejects any non-unit value f(1) != 1.",
+      "contract_violated": "Structured-matrix homomorphism law: Matrix(f(U)) \u2248 f(Matrix(U)) for matrix functions f.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-445",
+      "wave": 6,
+      "wave_agent": "Wave 6E",
+      "title": "tril/triu with default k=0 throw ArgumentError on 0\u00d70 Diagonal, Bidiagonal, Tridiagonal, and SymTridiagonal matrices",
+      "component": "Stdlib.LinearAlgebra",
+      "function": "LinearAlgebra.tril / tril! / triu / triu! (on Diagonal, Bidiagonal, Tridiagonal, SymTridiagonal)",
+      "severity": "low",
+      "category": "correctness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "diagonal.jl:284-304"
+      ],
+      "mwe": "using LinearAlgebra\ntril(Diagonal(Float64[]))\ntriu(Diagonal(Float64[]))\ntril(Bidiagonal(Float64[], Float64[], :U))\ntriu(Tridiagonal(Float64[], Float64[], Float64[]))\ntril(SymTridiagonal(Float64[], Float64[]))",
+      "observed": "tril throws ArgumentError(\"the requested diagonal, 0, must be at least -1 and at most -1 in an 0-by-0 matrix\") and triu throws ArgumentError(\"the requested diagonal, 0, must be at least 1 and at most 1 in an 0-by-0 matrix\").",
+      "expected": "Returns the 0\u00d70 structured matrix unchanged, matching tril(zeros(0, 0)) and triu(zeros(0, 0)).",
+      "suspected_root_cause": "In diagonal.jl:284-304 (and bidiag.jl/tridiag.jl), triu! validates !(-n + 1 <= k <= n + 1) and tril! validates !(-n - 1 <= k <= n - 1). For n == 0 these intervals collapse to [1, 1] and [-1, -1], rejecting k = 0.",
+      "contract_violated": "Structured-matrix homomorphism law: Matrix(tril(S)) == tril(Matrix(S)) and Matrix(triu(S)) == triu(Matrix(S)).",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-446",
+      "wave": 6,
+      "wave_agent": "Wave 6E",
+      "title": "Dates.coarserperiod omits Quarter, breaking canonicalize and CompoundPeriod algebraic equality across Year, Quarter, and Month",
+      "component": "Stdlib.Dates",
+      "function": "Dates.canonicalize / Dates.coarserperiod / ==(::Dates.CompoundPeriod, ::Dates.CompoundPeriod)",
+      "severity": "medium",
+      "category": "correctness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "stdlib/Dates/src/periods.jl:111-119"
+      ],
+      "mwe": "using Dates\nQuarter(1) == Month(3)\nYear(1) == Quarter(4)\nYear(1) - Quarter(4) == Year(0)\nQuarter(2) - Month(6) == Month(0)\nQuarter(1) + Month(1) == Month(4)\nDates.canonicalize(Quarter(4))",
+      "observed": "Quarter(1) == Month(3) and Year(1) == Quarter(4) are true, yet Year(1) - Quarter(4) == Year(0), Quarter(2) - Month(6) == Month(0), and Quarter(1) + Month(1) == Month(4) all return false, and Dates.canonicalize(Quarter(4)) returns 4 quarters instead of 1 year.",
+      "expected": "Year(1) - Quarter(4) == Year(0), Quarter(2) - Month(6) == Month(0), and Quarter(1) + Month(1) == Month(4) all return true, and canonicalize converts between Month, Quarter, and Year consistently.",
+      "suspected_root_cause": "stdlib/Dates/src/periods.jl:111-119 defines coarserperiod(::Type{Month}) = (Year, 12) and omits any method for Quarter (falling back to (Quarter, 1)). Because (==)(::CompoundPeriod, ::CompoundPeriod) compares canonicalize(x).periods == canonicalize(y).periods, mixed Year/Quarter/Month CompoundPeriods fail to cancel or combine.",
+      "contract_violated": "CompoundPeriod algebraic equivalence: a == b => a - b == zero(a) and canonicalize reduces equivalent periods to identical canonical forms.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-447",
+      "wave": 6,
+      "wave_agent": "Wave 6E",
+      "title": "rand(::StepRange) throws spurious ArgumentError(\"collection must be non-empty\") on valid non-empty integer StepRanges whose length overflows Int/UInt",
+      "component": "Stdlib.Random",
+      "function": "Random.Sampler(::Type{<:AbstractRNG}, ::AbstractArray, ::Repetition) / Random.rand(::StepRange)",
+      "severity": "medium",
+      "category": "integer_overflow",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "stdlib/Random/src/generation.jl:467-468"
+      ],
+      "mwe": "using Random\nr = Int64(-5_000_000_000_000_000_000):1:Int64(5_000_000_000_000_000_000)\nisempty(r)\nrand(r)\nrand(typemin(Int64):2:typemax(Int64))",
+      "observed": "isempty(r) is false and rand(first(r):last(r)) succeeds, but rand(r) and rand(typemin(Int64):2:typemax(Int64)) throw ArgumentError(\"collection must be non-empty\"). Same failure for typemin(Int64):1:typemax(Int64), typemin(UInt64):UInt64(1):typemax(UInt64), and typemin(Int128):1:typemax(Int128).",
+      "expected": "rand(r) returns a uniformly sampled element x with x in r, consistent with rand(first(r):last(r)) when step(r) == 1.",
+      "suspected_root_cause": "StepRange has no dedicated Random.Sampler method and falls back to Sampler(::Type{RNG}, r::AbstractArray, n) (stdlib/Random/src/generation.jl:467-468), which builds Sampler(RNG, firstindex(r):lastindex(r), n). For large integer StepRanges, lastindex(r) == length(r) silently overflows to a negative integer or 0, producing an empty index range that triggers empty_collection_error().",
+      "contract_violated": "Range sampling consistency: !isempty(r) => rand(r) in r, and rand(a:1:b) is consistent with rand(a:b).",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-448",
+      "wave": 6,
+      "wave_agent": "Wave 6F",
+      "title": "@goto jumping into a for loop body breaks SSA dominance, crashing type inference with AssertionError(\"val.id > 0\") and terminating Julia with SIGILL",
+      "component": "JuliaLowering",
+      "function": "Base.JuliaLowering.expand_for / Compiler.domsort_ssa!",
+      "severity": "critical",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "JuliaLowering/src/desugaring.jl:2092-2093"
+      ],
+      "mwe": "function f()\n    @goto inside\n    for j in 1:3\n        @label inside\n    end\nend\nf()",
+      "observed": "Type inference aborts with `Internal error: during type inference of f(): AssertionError(msg=\"val.id > 0\")` in `Compiler/src/ssair/slot2ssa.jl:54` (`renumber_ssa` <- `domsort_ssa!`), and then execution crashes the Julia process with `signal 4: Illegal instruction` (exit code 132) under both JuliaLowering and flisp.",
+      "expected": "Either lowering rejects jumping into a `for` loop body (matching `syntax: attempt to jump into try block`), or `collection`/`state` are lowered as local slots so SSA dominance holds and the function raises a clean runtime error without crashing the compiler or process.",
+      "suspected_root_cause": "`JuliaLowering/src/desugaring.jl:2092-2093` (`expand_for`) lowers `for`'s `collection` and `state` as raw `ssavar` (`Core.SSAValue`) definitions in the loop header BBs without forbidding `@goto` jumps into the loop body. Jumping straight to `@label inside` leaves the header BB unreachable/non-dominating, violating SSA dominance; `domsort_ssa!` maps the unreachable `collection` SSAValue to `new_id == 0`, triggering `@assert val.id > 0` in `renumber_ssa` and falling back to uninferred execution/codegen that hits `SIGILL`.",
+      "contract_violated": "Lowering-to-compiler IR validity law: every `CodeInfo` emitted by lowering satisfies SSA dominance and never crashes `Compiler.typeinf` / `slot2ssa` or triggers `SIGILL`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-449",
+      "wave": 6,
+      "wave_agent": "Wave 6F",
+      "title": "Multi-variable `for outer` destructuring (`for outer (x, y)` and `for outer (; x, y)`) crashes JuliaLowering with internal lowering bug `unrecognized form out of desugaring`",
+      "component": "JuliaLowering",
+      "function": "Base.JuliaLowering.expand_for / Base.JuliaLowering.valid_st2",
+      "severity": "high",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "JuliaLowering/src/desugaring.jl:2128-2131",
+        "scope_analysis.jl:581-587",
+        "JuliaLowering/src/validation.jl:1326"
+      ],
+      "mwe": "Base.JuliaLowering.include_string(Module(), \"let x = 0, y = 0; for outer (x, y) in [(1, 2)]; end; (x, y) end\")",
+      "observed": "Throws internal `Base.JuliaLowering.LoweringError(\"unrecognized form out of desugaring\", Base.Syntax[(assert :require_existing_locals x y)], ..., true)` at `JuliaLowering/src/desugaring.jl:4602` (likewise for `for outer (; x, y) in [(x=1, y=2)]`), even though single-variable `for outer (x,)` and `for outer (; x)` succeed.",
+      "expected": "Either succeeds and updates outer locals `x` and `y` (matching `for outer (x,)` and `scope_analysis.jl:582`) or raises a clean user-facing syntax error (like flisp), never an internal lowering bug.",
+      "suspected_root_cause": "`JuliaLowering/src/desugaring.jl:2128-2131` (`expand_for`) emits `[:assert :require_existing_locals lhs_outer_defs...]` with one child per LHS variable and `scope_analysis.jl:581-587` iterates `for v in ex[2:end]`, but `JuliaLowering/src/validation.jl:1326` (`vst2`) only matches single-argument `[:assert [:symbol] x]` instead of `[:assert [:symbol] xs...]`.",
+      "contract_violated": "JuliaLowering desugaring-to-validation consistency law: every AST emitted by `expand_forms_2` must pass `valid_st2` without triggering an internal lowering bug.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-450",
+      "wave": 6,
+      "wave_agent": "Wave 6F",
+      "title": "`show`/`string(::Expr)` omits parentheses on `:->` LHS containing `=` or `where`, silently re-parsing `(x = 1) -> x` as `x = (1 -> x)` and `((x::T) where T) -> x` as `(x::T) where (T -> x)`",
+      "component": "Base.Show",
+      "function": "Base.show_unquoted / Base.operator_precedence",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/show.jl:2172",
+        "base/show.jl:2634"
+      ],
+      "mwe": "e1 = Meta.parse(\"(x = 1) -> x\"); Meta.parse(string(e1)) == e1 # false: parses as :(x = (1 -> x))\ne2 = Meta.parse(\"((x::T) where T) -> x\"); Meta.parse(string(e2)) == e2 # false: parses as :((x::T) where (T -> x))",
+      "observed": "`string(Meta.parse(\"(x = 1) -> x\"))` prints `\"x = 1->begin\\n    #= none:1 =#\\n    x\\nend\"` (re-parsing as assignment `x = (1 -> x)`), and `string(Meta.parse(\"((x::T) where T) -> x\"))` prints `\"(x::T) where T->begin...\"` (re-parsing as `(x::T) where (T -> x)`).",
+      "expected": "`show_unquoted` parenthesizes lower-precedence LHS expressions of `:->`, emitting `\"(x = 1)->...\"` and `\"((x::T) where T)->...\"` so `Meta.parse(string(e))` preserves the AST.",
+      "suspected_root_cause": "`Base.operator_precedence(:->)` returns `0` (lower than `operator_precedence(:(=)) == 1`), so `base/show.jl:2172` passes `func_prec = 0` to `show_list`; both `=` (`1 <= 0` is false) and `where` (`1 <= prec` at `base/show.jl:2634` is false for `prec == 0`) consequently omit required parentheses on the LHS of `->`.",
+      "contract_violated": "AST print-parse roundtrip law: `strip_lnns(Meta.parse(string(e))) == strip_lnns(e)` for valid parsed `Expr`s.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-451",
+      "wave": 6,
+      "wave_agent": "Wave 6F",
+      "title": "`show`/`string(::Expr)` emits unparseable Julia code for operator macro definitions (`macro +(x)`, `macro +(x, y)`) and multi-iterator filtered comprehensions (`[x for x in 1:3, y in 1:3 if x > y]`)",
+      "component": "Base.Show",
+      "function": "Base.show_unquoted",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/show.jl:2382",
+        "base/show.jl:2365"
+      ],
+      "mwe": "Meta.parse(string(Meta.parse(\"macro +(x); x end\")); raise=false) # Expr(:error, ParseError(\"Invalid signature in macro definition\"))\nMeta.parse(string(Meta.parse(\"[x for x in 1:3, y in 1:3 if x > y]\")); raise=false) # Expr(:error, ParseError(\"invalid iteration spec\"))",
+      "observed": "`string(Meta.parse(\"macro +(x); x end\"))` outputs `\"macro +x\\n...\\nend\"` (and `macro +(x, y)` outputs `\"macro x + y\\n...\\nend\"`), which fail to parse; `string(Meta.parse(\"[x for x in 1:3, y in 1:3 if x > y]\"))` outputs `\"[x for $(Expr(:filter, :(x > y), :(x = 1:3), :(y = 1:3)))]\"`, which also fails to parse.",
+      "expected": "Emits valid parseable Julia syntax (`macro +(x) ... end` and `[x for x = 1:3, y = 1:3 if x > y]`) that roundtrips through `Meta.parse`.",
+      "suspected_root_cause": "`base/show.jl:2382` converts `:call` signatures to `:calldecl` only when `head === :function`, omitting `head === :macro`; `base/show.jl:2365` handles `:filter` only when `nargs == 2`, falling back to `show_unquoted_expr_fallback` whenever a filtered comprehension/generator has 2+ iterators (`nargs >= 3`).",
+      "contract_violated": "AST print-parse roundtrip law: `string(e)` of a validly parsed `Expr` must re-parse without `ParseError` to an equivalent AST.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-452",
+      "wave": 6,
+      "wave_agent": "Wave 6F",
+      "title": "`annotate!(::AnnotatedString, label, val)` and `repeat(::AnnotatedChar, r)` use `lastindex` instead of `ncodeunits`, truncating multibyte UTF-8 annotations and breaking `lpad`/`rpad` and `==`",
+      "component": "Base.Strings",
+      "function": "Base.annotate!(::AnnotatedString, ::Symbol, ::Any) / Base.repeat(::AnnotatedChar, ::Integer) / Base.repeat(::AnnotatedString, ::Integer)",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/strings/annotated.jl:318"
+      ],
+      "mwe": "s = Base.AnnotatedString(\"\u03b1\"); Base.annotate!(s, :a, 1); a1 = Base.annotations(s)\nac = Base.AnnotatedChar('\u03b1', [(:a, 1)]); a2 = Base.annotations(repeat(ac, 3)); eq = (repeat(ac, 1) == Base.annotatedstring(ac))\na3 = Base.annotations(lpad(Base.AnnotatedString(\"\u03b1\", [(1:2, :x, 1)]), 3, Base.AnnotatedChar('\u2605', [(:p, 1)])))\n(a1, a2, eq, a3)",
+      "observed": "`a1` has region `1:1` (instead of `1:2`), `a2` has region `1:5` (instead of `1:6`), `repeat(ac, 1) == Base.annotatedstring(ac)` is `false`, and `lpad(..., AnnotatedChar('\u2605', ...))` produces region `1:4` splitting the 3-byte `'\u2605'` at bytes 4..6.",
+      "expected": "Full-string annotation ranges span `1:ncodeunits(s)` (matching `Base.annotatedstring(::AnnotatedChar)`, `Base.annotate!(::SubString{<:AnnotatedString}, label, val)`, and `StyledStrings.styled`), preserving UTF-8 boundaries and `repeat(ac, 1) == Base.annotatedstring(ac)`.",
+      "suspected_root_cause": "`base/strings/annotated.jl:318,321,341,377` compute full-string ranges as `firstindex(...):lastindex(...)` instead of `1:ncodeunits(...)` (unlike lines 290 and 383 in the same file).",
+      "contract_violated": "AnnotatedString UTF-8 boundary & homomorphism laws: every annotation range must lie on valid UTF-8 character boundaries within `1:ncodeunits(s)`, and `repeat(ac, 1) == annotatedstring(ac)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-453",
+      "wave": 6,
+      "wave_agent": "Wave 6F",
+      "title": "`replace` crashes with `MethodError(pointer, ...)` on `AnnotatedString{S}` wrapping non-pointer `AbstractString`s (`GenericString`, `SubString{AnnotatedString}`)",
+      "component": "Base.Strings",
+      "function": "Base.replace(::AnnotatedIOBuffer, ::AnnotatedString, ::Pair...)",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/strings/annotated_io.jl:246"
+      ],
+      "mwe": "using Test: GenericString\nreplace(Base.AnnotatedString(GenericString(\"\u03b1\u03b2\u03b3\"), [(1:6, :a, 1)]), \"\u03b1\" => \"Z\")",
+      "observed": "Throws `MethodError: no method matching pointer(::GenericString, ::Int64)` (also fails on `Base.AnnotatedString(SubString(Base.AnnotatedString(\"\u03b1\u03b2\u03b3\"), 1, 5), [(1:6, :a, 1)])`), whereas `replace(GenericString(\"\u03b1\u03b2\u03b3\"), \"\u03b1\" => \"Z\")` succeeds.",
+      "expected": "Returns `AnnotatedString(\"Z\u03b2\u03b3\", ...)` satisfying `String(replace(as, pat)) == replace(String(as), pat)` for any `AbstractString` backing type.",
+      "suspected_root_cause": "`base/strings/annotated_io.jl:246` (`replace(::AnnotatedIOBuffer, ::AnnotatedString, ...)`) delegates directly to `_replace_init(str.string, ...)` / `_replace_once(out.io, str.string, ...)`, which require `pointer(str.string, ...)` and fail on generic `AbstractString` subtypes that do not implement `pointer`.",
+      "contract_violated": "AnnotatedString string-homomorphism law: `String(replace(AnnotatedString(s, ann), pat)) == replace(s, pat)` whenever `replace(s, pat)` is defined.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-454",
+      "wave": 6,
+      "wave_agent": "Wave 6F",
+      "title": "HTML rendering of `AnnotatedString` `:link` annotations emits raw unescaped `href` attributes, enabling HTML attribute injection / XSS",
+      "component": "Stdlib.StyledStrings",
+      "function": "Base.show(::IO, ::MIME\"text/html\", ::Base.AnnotatedString)",
+      "severity": "high",
+      "category": "security",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "stdlib/StyledStrings/src/io.jl:444"
+      ],
+      "mwe": "using StyledStrings\nsprint(show, MIME\"text/html\"(), Base.AnnotatedString(\"click\", [(1:5, :link, \"https://x.com\\\"onclick=\\\"alert(1)\")]))",
+      "observed": "Returns `\"<a href=\\\"https://x.com\\\"onclick=\\\"alert(1)\\\">click</a>\"` with unescaped `\"` breaking out of the `href` attribute and injecting `onclick=\"alert(1)\"`.",
+      "expected": "HTML-escapes `\"`, `&`, `<`, `>` in the `href` attribute value (consistent with `font-family` and text escaping in the same renderer).",
+      "suspected_root_cause": "`stdlib/StyledStrings/src/io.jl:444` executes `print(buf, \"<a href=\\\"\", link, \"\\\">\")` directly without escaping HTML attribute characters.",
+      "contract_violated": "HTML escaping law: rendering an `AnnotatedString` as `MIME\"text/html\"` must escape attribute metacharacters so untrusted `:link` values cannot break out of `href=\"...\"`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-455",
+      "wave": 6,
+      "wave_agent": "Wave 6F",
+      "title": "`Markdown.html` emits unescaped HTML in `Admonition` titles (and `Footnote` IDs), enabling raw `<script>` injection from parsed Markdown",
+      "component": "Stdlib.Markdown",
+      "function": "Markdown.html(::IO, ::Markdown.Admonition) / Markdown.html(::IO, ::Markdown.Footnote)",
+      "severity": "high",
+      "category": "security",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "stdlib/Markdown/src/render/html.jl:123"
+      ],
+      "mwe": "using Markdown\nMarkdown.html(Markdown.parse(\"!!! note \\\"x < y & <script>alert(1)</script>\\\"\\n    body\\n\"))",
+      "observed": "Returns `\"<div class=\\\"admonition note\\\"><p class=\\\"admonition-title\\\">x < y & <script>alert(1)</script></p><p>body</p>\\n</div>\\n\"` with unescaped `<`, `&`, `>` and raw `<script>` element.",
+      "expected": "Escapes HTML entities via `htmlesc` (`&lt;`, `&gt;`, `&amp;`) inside `<p class=\"admonition-title\">...</p>` and footnote title/link labels.",
+      "suspected_root_cause": "`stdlib/Markdown/src/render/html.jl:123` calls `print(io, md.title)` instead of `htmlesc(io, md.title)`, and lines 114 and 217 similarly call `print(io, f.id)` without `htmlesc`.",
+      "contract_violated": "Markdown HTML escaping law: `Markdown.html` must escape `<`, `>`, `&`, `\"` in parsed text/title fields such as admonition titles.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-456",
+      "wave": 6,
+      "wave_agent": "Wave 6F",
+      "title": "`Markdown.plain` renders display `LaTeX` blocks as `$$...$$`, which `Markdown.parse` mis-parses as interpolated `:$` symbols, breaking `parse(plain(parse(s))) == parse(s)` idempotence",
+      "component": "Stdlib.Markdown",
+      "function": "Markdown.plain(::IO, ::Markdown.LaTeX)",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "stdlib/Markdown/src/render/plain.jl:105-109"
+      ],
+      "mwe": "using Markdown\np1 = Markdown.plain(Markdown.parse(\"```math\\nx^2 + y^2\\n```\\n\"))\np2 = Markdown.plain(Markdown.parse(p1))\n(p1, p2, p1 == p2)",
+      "observed": "`p1` is `\"\\$\\$\\nx^2 + y^2\\n\\$\\$\\n\"`, which `Markdown.parse` (default `julia` flavor) parses as `[Symbol(\"$\"), Paragraph([\"x^2 + y^2\\n\", Symbol(\"$\")])]`, so `p2` becomes `\":\\$\\n\\nx^2 + y^2\\n:\\$\\n\"` (`p1 != p2`), and passing `Markdown.parse(p1)` to `Markdown.latex`/`Markdown.rst` crashes with `MethodError`.",
+      "expected": "`Markdown.plain` renders display `LaTeX` blocks using ```` ```math\\n...\\n``` ```` syntax so `Markdown.parse(Markdown.plain(md)) == md` holds under the default flavor.",
+      "suspected_root_cause": "`stdlib/Markdown/src/render/plain.jl:105-109` unconditionally writes `$$` fences (IPython flavor) even though `Markdown.parse` defaults to `flavor=julia` where `$` triggers Julia interpolation.",
+      "contract_violated": "Markdown plain-render idempotence law: `Markdown.plain(Markdown.parse(Markdown.plain(md))) == Markdown.plain(md)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
+      }
+    },
+    {
+      "id": "BUG-457",
+      "wave": 6,
+      "wave_agent": "Wave 6F",
+      "title": "`Markdown.term` hits unconditional `StackOverflowError` on inline `MarkdownElement`s at block level (`HTMLInline`, `Bold`) and `BoundsError` on `Header{l}` (`l > 6`); `Markdown.rst` hits `BoundsError` on 0-row `Table` and `Header{l}` (`l > 7`)",
+      "component": "Stdlib.Markdown",
+      "function": "Markdown.term(::IO, ::Markdown.MarkdownElement, _) / Markdown.term(::AnnotIO, ::Markdown.Header, _) / Markdown.rst",
+      "severity": "high",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "stdlib/Markdown/src/render/terminal/render.jl:203-207",
+        "render.jl:139",
+        "rst.jl:18"
+      ],
+      "mwe": "using Markdown\nsprint(Markdown.term, Markdown.MD([Markdown.HTMLInline(\"<b>hi</b>\")])) # StackOverflowError\nsprint(Markdown.term, Markdown.MD([Markdown.Header{7}([\"deep\"])]))     # BoundsError\nMarkdown.rst(Markdown.MD([Markdown.Table(Vector{Any}[], Symbol[])]))   # BoundsError",
+      "observed": "`term` infinitely recurses (`StackOverflowError` with runtime stack-corruption warning) on `MD([HTMLInline(...)])` or `MD([Bold(...)])`, and throws `BoundsError(['\u2261', '=', '\u2013', '-', '\u22c5', ' '], (7,))` on `Header{7}`; `rst` throws `BoundsError(Vector[], (1,))` on empty `Table` and `BoundsError(\"*=-~:.^\", 8)` on `Header{8}`.",
+      "expected": "Renderers are total on constructed `Markdown.MD` trees without infinite recursion or out-of-bounds indexing.",
+      "suspected_root_cause": "`stdlib/Markdown/src/render/terminal/render.jl:203-207` (`term(io::IO, md::MarkdownElement, columns)`) and `274-278` (`terminline(io::IO, md::MarkdownElement)`) wrap `io` in `IOContext(AnnotatedIOBuffer(), io)` and call themselves recursively; when no specialized `AnnotIO` method exists for `typeof(md)`, dispatch hits the exact same `::IO` method infinitely. `render.jl:139` and `rst.jl:18` index fixed-length underline tables by `l` without clamping, and `table.jl`'s `rst` method indexes `t.rows[1]` without checking `isempty(t.rows)`.",
+      "contract_violated": "Markdown renderer totality law: `plain`, `html`, `latex`, `rst`, and `term` must terminate without `StackOverflowError` or `BoundsError` on any constructed `Markdown.MD`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "last_checked": "2027-01-01"
       }
     }
   ],
