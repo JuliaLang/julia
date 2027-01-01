@@ -336,6 +336,24 @@ let src = code_typed1((Any,Any,Any)) do x, y, z
     @test_broken !any(isnew, src.code)
 end
 
+# A field that `new` has no value for throws only if it contains a reference
+struct MissingField{T}
+    x
+    y::T
+    z::Type{Union{}} # stored inline, but neither a `Union` nor a `DataType`
+    MissingField{T}(x) where T = new{T}(x)
+end
+let throws(args...) = any(x -> isexpr(x, :throw_undef_if_not), get_code(args...))
+    y(::Type{T}, x) where T = MissingField{T}(x).y
+    z(x) = MissingField{Int}(x).z
+    @test throws(y, (Type{Any}, Any))
+    @test throws(y, (Type{Some{Any}}, Any))
+    @test !throws(y, (Type{Union{Nothing,Int}}, Any))
+    @test !throws(y, (Type{Some{Union{Nothing,Int}}}, Any))
+    @test !throws(y, (Type, Any)) # the type of the field is only known at run time
+    @test !throws(z, (Any,))
+end
+
 let # should work with constant globals
     # immutable case
     # --------------

@@ -402,6 +402,15 @@ end
 const LiftedLeaves = IdDict{Any, Union{Nothing,LiftedValue}}
 const LiftedDefs = IdDict{Any, Bool}
 
+# Whether it is known that a field of type `ftyp` is undefined if `new` has no value for it.
+# A field that is stored inline and contains no reference is always defined.
+function is_undef_if_uninitialized(@nospecialize ftyp)
+    has_free_typevars(ftyp) && return false
+    allocatedinline(ftyp) || return true
+    # `Union`s and `Type{Union{}}` can be inline too, but then contain no reference
+    return isa(ftyp, DataType) && !datatype_pointerfree(ftyp)
+end
+
 # try to compute lifted values that can replace `getfield(x, field)` call
 # where `x` is an immutable struct that are defined at any of `leaves`
 function lift_leaves(compact::IncrementalCompact, field::Int,
@@ -428,7 +437,7 @@ function lift_leaves(compact::IncrementalCompact, field::Int,
                         return nothing
                     end
                     ftyp = fieldtype(typ, field)
-                    if !isbitstype(ftyp)
+                    if is_undef_if_uninitialized(ftyp)
                         # On this branch, this will be a guaranteed UndefRefError.
                         # We use the regular undef mechanic to lift this to a boolean slot
                         maybe_undef = true
