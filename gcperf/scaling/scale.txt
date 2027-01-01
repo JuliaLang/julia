@@ -1,0 +1,71 @@
+0.125GiB go rep1 exit=0 wall=8s peak_rss=0.4GiB     op 4.01 ms = running 0.16 + waiting for a core 3.73 + asleep 0.11    op 3.89 ms = running 0.05 + waiting for a core 3.79 + asleep 0.05    op 3.87 ms = running 0.10 + waiting for a core 3.84 + asleep -0.07    op 3.70 ms = running 0.46 + waiting for a core 3.54 + asleep -0.30    op 3.46 ms = running 0.74 + waiting for a core 3.21 + asleep -0.50
+     ops/s=47036 op p50=0.017 p99=0.047 p99.9=0.136 max=2.4 | random arrival p50=0.011 p90=0.02 p99=0.09 p99.9=0.48 | stalls>1ms: 3, share of time 0.1%
+0.125GiB v8 rep1 exit=0 wall=9s peak_rss=0.9GiB  full 6 longest 9.15 ms, young 312 longest 14.01 ms  ops/s 45371  over1ms 316  max 14.10  max without OS wait 14.10  slowest(total/run/oswait): 14.10/14.13/0.00  13.42/12.14/0.00  13.16/11.17/2.77
+     ops/s=45454 op p50=0.012 p99=0.024 p99.9=0.146 max=14.1 | random arrival p50=0.011 p90=7.30 p99=10.25 p99.9=11.94 | stalls>1ms: 316, share of time 38.9%
+0.125GiB stock rep1 exit=0 wall=9s peak_rss=0.7GiB  gcs 95 full 22  ops/s 36951  over1ms 94  max 56.17  max without OS wait 56.17  slowest(total/run/oswait): 56.17/54.92/0.0  52.66/31.92/20.07  52.23/49.77/1.71
+     ops/s=37125 op p50=0.017 p99=0.038 p99.9=0.054 max=56.2 | random arrival p50=0.013 p90=17.46 p99=43.24 p99.9=49.77 | stalls>1ms: 94, share of time 29.0%
+0.125GiB sticky rep1 exit=0 wall=10s peak_rss=1.2GiB  gcs 58 full 9  ops/s 26224  over1ms 58  max 275.16  max without OS wait 275.16  slowest(total/run/oswait): 275.16/0.31/0.0  241.61/0.16/0.0  235.31/0.58/0.0
+     ops/s=26225 op p50=0.017 p99=0.040 p99.9=0.067 max=275.2 | random arrival p50=0.039 p90=145.37 p99=227.04 p99.9=267.14 | stalls>1ms: 58, share of time 49.6%
+0.125GiB cimmix rep1 exit=0 wall=12s peak_rss=0.6GiB  gcs 66 full 66  ops/s 14368  over1ms 33  max 228.48  max without OS wait 228.46  slowest(total/run/oswait): 228.48/0.88/0.01  215.7/0.61/0.0  212.17/0.94/0.0
+     ops/s=14395 op p50=0.017 p99=0.038 p99.9=0.050 max=228.5 | random arrival p50=57.294 p90=154.47 p99=199.17 p99.9=220.48 | stalls>1ms: 33, share of time 73.7%
+0.125GiB go rep2 exit=0 wall=9s peak_rss=0.4GiB     op 11.65 ms = running 0.53 + waiting for a core 1.03 + asleep 10.10    op 9.49 ms = running 0.67 + waiting for a core 3.35 + asleep 5.47    op 6.72 ms = running 0.42 + waiting for a core 2.97 + asleep 3.33    op 6.13 ms = running 1.03 + waiting for a core 5.99 + asleep -0.89    op 6.11 ms = running 0.67 + waiting for a core 5.99 + asleep -0.54
+     ops/s=46965 op p50=0.017 p99=0.045 p99.9=0.094 max=10.6 | random arrival p50=0.011 p90=0.02 p99=0.10 p99.9=4.46 | stalls>1ms: 5, share of time 0.3%
+0.125GiB v8 rep2 exit=0 wall=9s peak_rss=0.9GiB  full 6 longest 10.16 ms, young 308 longest 15.96 ms  ops/s 44935  over1ms 326  max 16.69  max without OS wait 15.41  slowest(total/run/oswait): 16.69/7.98/3.06  15.41/1.44/0.00  14.49/14.86/0.00
+     ops/s=46155 op p50=0.012 p99=0.022 p99.9=0.154 max=15.4 | random arrival p50=0.011 p90=7.42 p99=10.75 p99.9=12.91 | stalls>1ms: 314, share of time 39.5%
+0.125GiB stock rep2 exit=0 wall=9s peak_rss=0.7GiB  gcs 91 full 21  ops/s 35385  over1ms 91  max 59.18  max without OS wait 55.28  slowest(total/run/oswait): 59.18/37.15/21.81  59.0/38.36/20.61  58.04/36.37/21.61
+     ops/s=36322 op p50=0.018 p99=0.038 p99.9=0.062 max=55.3 | random arrival p50=0.014 p90=17.52 p99=43.29 p99.9=51.96 | stalls>1ms: 91, share of time 28.9%
+0.125GiB sticky rep2 exit=0 wall=10s peak_rss=1.2GiB  gcs 56 full 8  ops/s 25806  over1ms 56  max 264.25  max without OS wait 264.25  slowest(total/run/oswait): 264.25/0.13/0.0  258.76/0.82/0.0  248.65/0.75/0.0
+     ops/s=25806 op p50=0.018 p99=0.041 p99.9=0.072 max=264.2 | random arrival p50=0.040 p90=147.18 p99=238.03 p99.9=257.48 | stalls>1ms: 56, share of time 49.6%
+0.125GiB cimmix rep2 exit=0 wall=13s peak_rss=0.6GiB  gcs 68 full 68  ops/s 14342  over1ms 34  max 237.17  max without OS wait 237.17  slowest(total/run/oswait): 237.17/0.96/0.0  228.84/0.34/0.0  221.81/1.02/0.0
+     ops/s=14343 op p50=0.017 p99=0.038 p99.9=0.064 max=237.2 | random arrival p50=57.815 p90=154.44 p99=208.26 p99.9=229.02 | stalls>1ms: 34, share of time 74.1%
+1GiB go rep1 exit=0 wall=11s peak_rss=1.8GiB     op 6.29 ms = running 0.85 + waiting for a core 0.00 + asleep 5.44    op 3.73 ms = running 0.35 + waiting for a core 3.65 + asleep -0.27    op 3.57 ms = running 0.51 + waiting for a core 3.49 + asleep -0.43    op 3.48 ms = running 0.62 + waiting for a core 3.39 + asleep -0.53    op 3.25 ms = running 0.82 + waiting for a core 3.17 + asleep -0.75
+     ops/s=45203 op p50=0.017 p99=0.055 p99.9=0.086 max=6.3 | random arrival p50=0.011 p90=0.03 p99=0.06 p99.9=1.32 | stalls>1ms: 4, share of time 0.2%
+1GiB v8 rep1 exit=0 wall=13s peak_rss=4.4GiB  full 1 longest 16.23 ms, young 341 longest 34.37 ms  [680275:0xc88e000]    11877 ms: Scavenge 4236.5 (4312.9) -> 4182.1 (4311.4) MB, pooled: 0 MB, 3.30 / 0.00 ms  (average mu = 0.929, current mu = 0.940) task;
+     ops/s=38958 op p50=0.012 p99=0.029 p99.9=0.175 max=34.5 | random arrival p50=0.019 p90=11.10 p99=14.74 p99.9=24.46 | stalls>1ms: 368, share of time 48.9%
+1GiB stock rep1 exit=0 wall=12s peak_rss=2.1GiB  gcs 39 full 7  ops/s 33963  over1ms 39  max 277.16  max without OS wait 277.14  slowest(total/run/oswait): 277.16/277.98/0.02  264.72/264.99/0.01  263.44/263.99/0.01
+     ops/s=34137 op p50=0.018 p99=0.037 p99.9=0.045 max=277.1 | random arrival p50=0.015 p90=94.97 p99=243.86 p99.9=267.20 | stalls>1ms: 39, share of time 33.6%
+1GiB sticky rep1 exit=0 wall=15s peak_rss=2.1GiB  gcs 14 full 7  ops/s 14238  over1ms 14  max 979.14  max without OS wait 979.14  slowest(total/run/oswait): 979.14/0.25/0.0  971.4/0.21/0.0  968.4/0.89/0.0
+     ops/s=14238 op p50=0.017 p99=0.040 p99.9=0.052 max=979.1 | random arrival p50=248.393 p90=819.82 p99=948.67 p99.9=970.27 | stalls>1ms: 14, share of time 73.2%
+1GiB cimmix rep1 exit=0 wall=22s peak_rss=2.1GiB  gcs 26 full 26  ops/s 11584  over1ms 12  max 726.81  max without OS wait 726.81  slowest(total/run/oswait): 726.81/0.2/0.0  693.62/0.67/0.0  664.69/0.57/0.0
+     ops/s=11584 op p50=0.017 p99=0.042 p99.9=0.068 max=726.8 | random arrival p50=223.841 p90=563.32 p99=661.71 p99.9=716.81 | stalls>1ms: 12, share of time 76.9%
+1GiB go rep2 exit=0 wall=12s peak_rss=1.7GiB     op 5.11 ms = running 1.03 + waiting for a core 5.00 + asleep -0.92    op 4.24 ms = running 1.00 + waiting for a core 4.15 + asleep -0.91    op 3.89 ms = running 0.21 + waiting for a core 3.78 + asleep -0.11    op 3.82 ms = running 0.43 + waiting for a core 3.50 + asleep -0.11    op 3.77 ms = running 0.32 + waiting for a core 3.68 + asleep -0.22
+     ops/s=44484 op p50=0.017 p99=0.059 p99.9=0.093 max=3.7 | random arrival p50=0.011 p90=0.03 p99=0.07 p99.9=0.97 | stalls>1ms: 6, share of time 0.2%
+1GiB v8 rep2 exit=0 wall=13s peak_rss=4.5GiB  full 2 longest 16.09 ms, young 355 longest 32.52 ms  [710319:0x17d57000]    12130 ms: Mark-Compact 4329.9 (4459.8) -> 1032.5 (3645.2) MB, pooled: 804 MB, 12.77 / 0.00 ms  (+ 224.5 ms in 226 steps since start of marking, biggest step 1.0 ms, walltime since start of marking 240 ms) (average mu = 0.970, current mu = 0.973) finalize incremental marking via task; GC in old space requested
+     ops/s=40899 op p50=0.012 p99=0.035 p99.9=0.121 max=32.6 | random arrival p50=0.013 p90=10.45 p99=14.44 p99.9=23.47 | stalls>1ms: 372, share of time 47.7%
+1GiB stock rep2 exit=0 wall=13s peak_rss=2.1GiB  gcs 39 full 7  ops/s 34380  over1ms 39  max 276.24  max without OS wait 276.24  slowest(total/run/oswait): 276.24/276.0/0.0  264.47/264.95/0.05  263.25/264.0/0.0
+     ops/s=34409 op p50=0.018 p99=0.038 p99.9=0.045 max=276.2 | random arrival p50=0.015 p90=92.94 p99=242.14 p99.9=266.25 | stalls>1ms: 39, share of time 33.4%
+1GiB sticky rep2 exit=0 wall=16s peak_rss=2.1GiB  gcs 15 full 8  ops/s 14496  over1ms 15  max 920.09  max without OS wait 920.09  slowest(total/run/oswait): 920.09/0.17/0.0  915.58/0.8/0.0  907.21/0.34/0.0
+     ops/s=14497 op p50=0.017 p99=0.039 p99.9=0.051 max=920.1 | random arrival p50=235.955 p90=766.92 p99=888.44 p99.9=912.53 | stalls>1ms: 15, share of time 73.1%
+1GiB cimmix rep2 exit=0 wall=22s peak_rss=2.0GiB  gcs 24 full 24  ops/s 11472  over1ms 12  max 702.0  max without OS wait 702.0  slowest(total/run/oswait): 702.0/0.41/0.0  667.95/0.08/0.0  667.23/0.73/0.0
+     ops/s=11472 op p50=0.017 p99=0.039 p99.9=0.065 max=702.0 | random arrival p50=229.241 p90=567.45 p99=653.67 p99.9=692.00 | stalls>1ms: 12, share of time 77.5%
+4GiB go rep1 exit=0 wall=20s peak_rss=6.0GiB     op 4.16 ms = running 1.26 + waiting for a core 3.77 + asleep -0.87    op 4.13 ms = running 1.03 + waiting for a core 4.00 + asleep -0.90    op 3.88 ms = running 4.00 + waiting for a core 0.00 + asleep -0.12    op 3.87 ms = running 0.21 + waiting for a core 3.80 + asleep -0.14    op 3.81 ms = running 0.28 + waiting for a core 3.73 + asleep -0.19
+     ops/s=45593 op p50=0.017 p99=0.051 p99.9=0.087 max=3.9 | random arrival p50=0.011 p90=0.03 p99=0.05 p99.9=1.17 | stalls>1ms: 10, share of time 0.2%
+4GiB v8 rep1 exit=0 wall=23s peak_rss=7.0GiB  full 1 longest 23.94 ms, young 483 longest 38.37 ms  ops/s 34197  over1ms 654  max 38.45  max without OS wait 38.45  slowest(total/run/oswait): 38.45/39.00/0.00  36.45/37.00/0.00  35.70/36.01/0.00
+     ops/s=34928 op p50=0.012 p99=0.022 p99.9=5.033 max=38.4 | random arrival p50=1.273 p90=13.06 p99=18.78 p99.9=33.14 | stalls>1ms: 654, share of time 55.3%
+4GiB stock rep1 exit=0 wall=23s peak_rss=10.1GiB  gcs 37 full 0  ops/s 36123  over1ms 37  max 172.29  max without OS wait 172.28  slowest(total/run/oswait): 172.29/171.98/0.01  128.41/127.98/0.0  126.85/127.0/0.0
+     ops/s=36124 op p50=0.017 p99=0.040 p99.9=0.100 max=172.3 | random arrival p50=0.014 p90=50.10 p99=109.01 p99.9=156.29 | stalls>1ms: 37, share of time 21.6%
+4GiB sticky rep1 exit=0 wall=33s peak_rss=6.6GiB  gcs 4 full 4  ops/s 6528  over1ms 6  max 3810.29  max without OS wait 3810.29  slowest(total/run/oswait): 3810.29/0.43/0.0  3636.06/0.92/0.0  3454.03/0.88/0.0
+     ops/s=6528 op p50=0.018 p99=0.044 p99.9=0.103 max=3810.3 | random arrival p50=1476.282 p90=3161.15 p99=3641.80 p99.9=3793.44 | stalls>1ms: 6, share of time 85.1%
+4GiB cimmix rep1 exit=0 wall=46s peak_rss=6.0GiB  gcs 16 full 16  ops/s 8945  over1ms 8  max 1968.75  max without OS wait 1968.75  slowest(total/run/oswait): 1968.75/0.35/0.0  1780.74/0.73/0.0  1773.83/0.66/0.0
+     ops/s=8945 op p50=0.018 p99=0.047 p99.9=0.085 max=1968.7 | random arrival p50=609.744 p90=1427.13 p99=1808.75 p99.9=1952.75 | stalls>1ms: 8, share of time 80.5%
+4GiB go rep2 exit=0 wall=20s peak_rss=6.1GiB     op 6.65 ms = running 0.44 + waiting for a core 6.57 + asleep -0.36    op 3.94 ms = running 0.11 + waiting for a core 3.80 + asleep 0.03    op 3.81 ms = running 0.30 + waiting for a core 3.61 + asleep -0.10    op 3.66 ms = running 0.45 + waiting for a core 3.55 + asleep -0.34    op 3.46 ms = running 0.61 + waiting for a core 3.39 + asleep -0.54
+     ops/s=44440 op p50=0.017 p99=0.052 p99.9=0.108 max=3.3 | random arrival p50=0.011 p90=0.03 p99=0.09 p99.9=1.42 | stalls>1ms: 11, share of time 0.2%
+4GiB v8 rep2 exit=0 wall=23s peak_rss=7.0GiB  full 1 longest 24.75 ms, young 491 longest 46.72 ms  ops/s 34676  over1ms 665  max 46.82  max without OS wait 46.82  slowest(total/run/oswait): 46.82/45.97/0.00  39.00/38.98/0.00  38.08/12.21/9.98
+     ops/s=35235 op p50=0.012 p99=0.020 p99.9=5.047 max=46.8 | random arrival p50=1.253 p90=12.90 p99=20.15 p99.9=36.25 | stalls>1ms: 663, share of time 55.3%
+4GiB stock rep2 exit=0 wall=23s peak_rss=10.0GiB  gcs 37 full 0  ops/s 35701  over1ms 37  max 183.47  max without OS wait 183.45  slowest(total/run/oswait): 183.47/182.98/0.02  136.73/136.97/0.03  135.83/136.0/0.0
+     ops/s=35705 op p50=0.017 p99=0.041 p99.9=0.122 max=183.5 | random arrival p50=0.014 p90=49.95 p99=113.69 p99.9=167.46 | stalls>1ms: 37, share of time 21.6%
+4GiB sticky rep2 exit=0 wall=35s peak_rss=6.6GiB  gcs 5 full 5  ops/s 7362  over1ms 7  max 3313.54  max without OS wait 3313.53  slowest(total/run/oswait): 3313.54/0.88/0.02  3296.15/0.89/0.0  3180.57/0.75/0.0
+     ops/s=7362 op p50=0.018 p99=0.050 p99.9=0.110 max=3313.5 | random arrival p50=1286.902 p90=2821.05 p99=3208.95 p99.9=3295.25 | stalls>1ms: 7, share of time 83.6%
+4GiB cimmix rep2 exit=0 wall=47s peak_rss=5.9GiB  gcs 16 full 16  ops/s 9942  over1ms 8  max 1754.97  max without OS wait 1754.97  slowest(total/run/oswait): 1754.97/0.34/0.0  1745.48/0.37/0.0  1729.24/0.93/0.0
+     ops/s=9943 op p50=0.017 p99=0.046 p99.9=0.074 max=1755.0 | random arrival p50=583.400 p90=1414.49 p99=1702.49 p99.9=1742.23 | stalls>1ms: 8, share of time 79.2%
+8GiB go rep1 exit=0 wall=32s peak_rss=11.9GiB     op 6.06 ms = running 1.00 + waiting for a core 6.00 + asleep -0.94    op 5.26 ms = running 2.08 + waiting for a core 2.92 + asleep 0.25    op 5.09 ms = running 1.00 + waiting for a core 5.00 + asleep -0.91    op 4.63 ms = running 5.00 + waiting for a core 0.00 + asleep -0.37    op 4.08 ms = running 1.00 + waiting for a core 4.00 + asleep -0.93
+     ops/s=44504 op p50=0.017 p99=0.051 p99.9=0.112 max=4.6 | random arrival p50=0.011 p90=0.03 p99=0.11 p99.9=1.00 | stalls>1ms: 13, share of time 0.2%
+8GiB v8 SKIPPED, 24 GiB free
+8GiB stock SKIPPED, 24 GiB free
+8GiB sticky SKIPPED, 24 GiB free
+8GiB cimmix SKIPPED, 24 GiB free
+8GiB go SKIPPED, 24 GiB free
+8GiB v8 SKIPPED, 24 GiB free
+8GiB stock SKIPPED, 24 GiB free
+8GiB sticky SKIPPED, 24 GiB free
+8GiB cimmix SKIPPED, 24 GiB free

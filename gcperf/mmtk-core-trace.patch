@@ -1,0 +1,155 @@
+diff --git a/src/scheduler/mod.rs b/src/scheduler/mod.rs
+index 970b9f66..4cc35d95 100644
+--- a/src/scheduler/mod.rs
++++ b/src/scheduler/mod.rs
+@@ -12,6 +12,7 @@ pub(crate) mod affinity;
+ 
+ #[allow(clippy::module_inception)]
+ mod scheduler;
++pub(crate) mod trace;
+ pub(crate) use scheduler::GCWorkScheduler;
+ 
+ mod stat;
+diff --git a/src/scheduler/scheduler.rs b/src/scheduler/scheduler.rs
+index 46cf3f61..f4404455 100644
+--- a/src/scheduler/scheduler.rs
++++ b/src/scheduler/scheduler.rs
+@@ -490,8 +490,26 @@ impl<VM: VMBinding> GCWorkScheduler<VM> {
+             }
+ 
+             let ordinal = worker.ordinal;
+-            self.worker_monitor
+-                .park_and_wait(ordinal, |goals| self.on_last_parked(worker, goals))?;
++            super::trace::park();
++            self.worker_monitor.park_and_wait(ordinal, |goals| {
++                let start = super::trace::now();
++                let result = self.on_last_parked(worker, goals);
++                if start != 0 {
++                    let found = match &result {
++                        LastParkedResult::ParkSelf => 0,
++                        LastParkedResult::WakeSelf => 1,
++                        LastParkedResult::Wake(n) => *n as u64,
++                        LastParkedResult::WakeAll => u64::MAX,
++                    };
++                    super::trace::emit(
++                        super::trace::ALL_PARKED,
++                        super::trace::now().saturating_sub(start),
++                        found,
++                    );
++                }
++                result
++            })?;
++            super::trace::emit(super::trace::UNPARK, 1, 0);
+         }
+     }
+ 
+@@ -566,6 +584,7 @@ impl<VM: VMBinding> GCWorkScheduler<VM> {
+         if next_goal.is_none() {
+             // No work now. Check if we would like to do a GC poll from GC workers.
+             if worker.mmtk.gc_trigger.poll_from_last_parked_worker() {
++                super::trace::emit(super::trace::REQUEST, 1, 0);
+                 goals.set_request(WorkerGoal::Gc);
+                 next_goal = goals.poll_next_goal();
+             }
+@@ -575,6 +594,7 @@ impl<VM: VMBinding> GCWorkScheduler<VM> {
+             // No requests, and the poll above did not ask for one either. If a concurrent phase
+             // was running, its work packets have now drained, tell the plan.
+             if worker.mmtk.state.gc_status.load() == crate::global_state::GcStatus::InConcurrentGC {
++                super::trace::emit(super::trace::DRAINED, 0, 0);
+                 let plan = worker.mmtk.get_plan().concurrent().unwrap();
+                 plan.on_concurrent_work_drained();
+             }
+diff --git a/src/scheduler/trace.rs b/src/scheduler/trace.rs
+new file mode 100644
+index 00000000..924e8a69
+--- /dev/null
++++ b/src/scheduler/trace.rs
+@@ -0,0 +1,60 @@
++//! Benchmark instrumentation: reports what GC workers do to Julia's GC event trace.
++//!
++//! The symbols come from libjulia-internal, so this version of mmtk-core only links into Julia.
++//! Kinds are from `jl_gc_trace_kind_t` in `gc-interface.h`.
++
++use std::cell::Cell;
++use std::sync::atomic::{AtomicI32, Ordering};
++
++extern "C" {
++    static jl_gc_trace_on: AtomicI32;
++    fn jl_gc_trace_event(kind: i32, a: u64, b: u64);
++    fn jl_hrtime() -> u64;
++}
++
++/// Something asked for a pause. a = 1 if the request came from a GC worker.
++pub(crate) const REQUEST: i32 = 14;
++/// A worker resumed. a = condition variable wake-ups it took.
++pub(crate) const UNPARK: i32 = 15;
++/// A worker is about to park. a = ns spent executing packets since it resumed, b = packets.
++pub(crate) const PARK: i32 = 16;
++/// Every worker was parked. a = ns the last one spent finding what to do next, b = packets found.
++pub(crate) const ALL_PARKED: i32 = 17;
++/// The packets of a concurrent phase have drained.
++pub(crate) const DRAINED: i32 = 18;
++
++thread_local! {
++    static BUSY: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
++}
++
++pub(crate) fn on() -> bool {
++    unsafe { jl_gc_trace_on.load(Ordering::Relaxed) != 0 }
++}
++
++/// The time, or 0 when the trace is off.
++pub(crate) fn now() -> u64 {
++    if on() {
++        unsafe { jl_hrtime() }
++    } else {
++        0
++    }
++}
++
++pub(crate) fn emit(kind: i32, a: u64, b: u64) {
++    if on() {
++        unsafe { jl_gc_trace_event(kind, a, b) }
++    }
++}
++
++/// Account one packet that began at `start` (from [`now`]).
++pub(crate) fn packet_done(start: u64) {
++    if start != 0 {
++        let ns = unsafe { jl_hrtime() } - start;
++        BUSY.with(|b| b.set((b.get().0 + ns, b.get().1 + 1)));
++    }
++}
++
++pub(crate) fn park() {
++    let (ns, packets) = BUSY.with(|b| b.replace((0, 0)));
++    emit(PARK, ns, packets);
++}
+diff --git a/src/scheduler/worker.rs b/src/scheduler/worker.rs
+index 718d5887..d26b76c3 100644
+--- a/src/scheduler/worker.rs
++++ b/src/scheduler/worker.rs
+@@ -262,7 +262,9 @@ impl<VM: VMBinding> GCWorker<VM> {
+                 self.ordinal,
+                 typename
+             );
++            let start = super::trace::now();
+             work.do_work_with_stat(&mut self, mmtk);
++            super::trace::packet_done(start);
+         }
+         debug!(
+             "Worker exiting. ordinal: {}, {}",
+diff --git a/src/scheduler/worker_monitor.rs b/src/scheduler/worker_monitor.rs
+index 87efaf09..1b7a78c1 100644
+--- a/src/scheduler/worker_monitor.rs
++++ b/src/scheduler/worker_monitor.rs
+@@ -152,6 +152,9 @@ impl WorkerMonitor {
+         let mut guard = self.sync.lock().unwrap();
+         let newly_requested = guard.goals.set_request(goal);
+         if newly_requested {
++            if matches!(goal, WorkerGoal::Gc) {
++                super::trace::emit(super::trace::REQUEST, 0, 0);
++            }
+             self.notify_work_available_while_locked(true);
+         }
+     }

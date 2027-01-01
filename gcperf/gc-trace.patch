@@ -1,0 +1,594 @@
+diff --git a/src/gc-common.c b/src/gc-common.c
+index 04c391bf37..fd648e06c8 100644
+--- a/src/gc-common.c
++++ b/src/gc-common.c
+@@ -1,5 +1,7 @@
+ // This file is a part of Julia. License is MIT: https://julialang.org/license
+ 
++#include <sys/syscall.h>
++#include <unistd.h>
+ #include "gc-common.h"
+ #include "julia.h"
+ #include "julia_atomics.h"
+@@ -17,6 +19,53 @@ extern "C" {
+ 
+ jl_gc_num_t gc_num = {0};
+ 
++typedef struct {
++    uint64_t time;
++    uint32_t kind;
++    uint32_t tid;
++    uint64_t a;
++    uint64_t b;
++} jl_gc_trace_entry_t;
++_Atomic(int) jl_gc_trace_on = 0;
++static jl_gc_trace_entry_t *gc_trace_entries = NULL;
++static size_t gc_trace_capacity = 0;
++static _Atomic(size_t) gc_trace_next = 0;
++
++JL_DLLEXPORT void jl_gc_trace_event(int kind, uint64_t a, uint64_t b) JL_NOTSAFEPOINT
++{
++    static __thread uint32_t tid = 0;
++    if (tid == 0)
++        tid = (uint32_t)syscall(SYS_gettid);
++    size_t i = jl_atomic_fetch_add_relaxed(&gc_trace_next, 1);
++    if (i >= gc_trace_capacity)
++        return; // jl_gc_trace_dump reports the number lost
++    gc_trace_entries[i] = (jl_gc_trace_entry_t){jl_hrtime(), (uint32_t)kind, tid, a, b};
++}
++
++JL_DLLEXPORT void jl_gc_trace_start(size_t capacity)
++{
++    if (gc_trace_entries == NULL) {
++        gc_trace_entries = (jl_gc_trace_entry_t*)calloc_s(capacity * sizeof(jl_gc_trace_entry_t));
++        gc_trace_capacity = capacity;
++    }
++    jl_atomic_store_release(&jl_gc_trace_on, 1);
++}
++
++// Writes the raw entries and returns how many events did not fit (or -1 on failure).
++JL_DLLEXPORT int64_t jl_gc_trace_dump(const char *path)
++{
++    jl_atomic_store_release(&jl_gc_trace_on, 0);
++    size_t total = jl_atomic_load_relaxed(&gc_trace_next);
++    size_t n = total < gc_trace_capacity ? total : gc_trace_capacity;
++    FILE *f = fopen(path, "wb");
++    if (f == NULL)
++        return -1;
++    size_t written = fwrite(gc_trace_entries, sizeof(jl_gc_trace_entry_t), n, f);
++    if (fclose(f) != 0 || written != n)
++        return -1;
++    return (int64_t)(total - n);
++}
++
+ JL_DLLEXPORT uint64_t jl_gc_total_hrtime(void)
+ {
+     return gc_num.total_time;
+diff --git a/src/gc-interface.h b/src/gc-interface.h
+index 4f954dd608..d35ac0d385 100644
+--- a/src/gc-interface.h
++++ b/src/gc-interface.h
+@@ -111,6 +111,38 @@ typedef struct {
+ // System-wide initialization function. Responsible for initializing global locks as well as
+ // global memory parameters (e.g. target heap size) used by the collector.
+ void jl_gc_init(void) JL_NOTSAFEPOINT;
++
++// Event trace for the GC performance testbench. Off by default: every call site then costs one
++// relaxed load and a predicted branch, and all call sites are per pause or per wait.
++typedef enum {
++    JL_GC_TRACE_ARM = 1,       // a = collection kind, b = heap size when collection work begins
++    JL_GC_TRACE_ALL_SAFE = 2,  // every mutator has reached a safe state
++    JL_GC_TRACE_MARK_BEGIN = 3,
++    JL_GC_TRACE_MARK_END = 4,  // a = bytes scanned, b = permanent bytes scanned
++    JL_GC_TRACE_SWEEP_BEGIN = 5, // a = full sweep
++    JL_GC_TRACE_SWEEP_END = 6,
++    JL_GC_TRACE_RELEASE = 7,   // a = heap size, b = concurrent marking continues after this pause
++    JL_GC_TRACE_WAIT_BEGIN = 8, // this thread starts waiting for a pause. a = 1 if it is an allocator
++    JL_GC_TRACE_WAIT_END = 9,
++    JL_GC_TRACE_POLICY = 10,   // a = heap size after collection, b = heap target
++    JL_GC_TRACE_POLICY_LIMIT = 11, // a = allocation budget the heuristic asked for, b = upper guardrail
++    JL_GC_TRACE_POLICY_ALLOC = 12, // a = smoothed bytes allocated, b = smoothed mutator ns
++    JL_GC_TRACE_POLICY_GC = 13,    // a = smoothed bytes freed, b = smoothed collection ns
++    JL_GC_TRACE_REQUEST = 14,  // a pause was asked for. a = 1 if by a GC worker
++    // A GC worker (or the thread running a stock collection) between two waits for work.
++    JL_GC_TRACE_WORKER_UNPARK = 15, // a = condition variable wake-ups it took
++    JL_GC_TRACE_WORKER_PARK = 16,   // a = ns spent on collection work since UNPARK, b = work items
++    JL_GC_TRACE_ALL_PARKED = 17,    // MMTk: a = ns the last parked worker used to go on, b = packets found
++    JL_GC_TRACE_DRAINED = 18,       // MMTk: concurrent marking has run out of work
++} jl_gc_trace_kind_t;
++JL_DLLEXPORT extern _Atomic(int) jl_gc_trace_on;
++JL_DLLEXPORT void jl_gc_trace_event(int kind, uint64_t a, uint64_t b) JL_NOTSAFEPOINT;
++JL_DLLEXPORT void jl_gc_trace_start(size_t capacity);
++JL_DLLEXPORT int64_t jl_gc_trace_dump(const char *path);
++#define JL_GC_TRACE(kind, a, b) do { \
++        if (__unlikely(jl_atomic_load_relaxed(&jl_gc_trace_on))) \
++            jl_gc_trace_event(kind, (uint64_t)(a), (uint64_t)(b)); \
++    } while (0)
+ // Spawns GC threads.
+ void jl_start_gc_threads(void);
+ 
+diff --git a/src/gc-mmtk/gc-mmtk.c b/src/gc-mmtk/gc-mmtk.c
+index 5390731a6b..66ef679d46 100644
+--- a/src/gc-mmtk/gc-mmtk.c
++++ b/src/gc-mmtk/gc-mmtk.c
+@@ -76,8 +76,12 @@ JL_DLLEXPORT void* MMTK_SIDE_VO_BIT_BASE_ADDRESS;
+ static small_arraylist_t orphaned_weak_processing_list;
+ static uv_mutex_t orphaned_weak_processing_lock;
+ 
++static int count_freed_arrays;
++
+ void jl_gc_init(void) {
+     jl_gc_init_malloc();
++    char *count_freed = getenv("JULIA_GC_COUNT_FREED_ARRAYS");
++    count_freed_arrays = count_freed != NULL && strcmp(count_freed, "1") == 0;
+     // TODO: use jl_options.heap_size_hint to set MMTk's fixed heap size? (see issue: https://github.com/mmtk/mmtk-julia/issues/167)
+     JL_MUTEX_INIT(&finalizers_lock, "finalizers_lock");
+ 
+@@ -259,6 +263,12 @@ JL_DLLEXPORT void jl_gc_set_max_memory(uint64_t max_mem) {
+     max_total_memory = max_mem;
+ }
+ 
++// `--heap-target-increment`, or 0 when it was not given.
++JL_DLLEXPORT size_t jl_gc_get_heap_target_increment(void)
++{
++    return jl_options.heap_target_increment;
++}
++
+ JL_DLLEXPORT uint64_t jl_gc_get_max_memory(void)
+ {
+     // FIXME: We should return the max heap size set in MMTk
+@@ -401,11 +411,14 @@ JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection) {
+ // This runs on whichever GC worker thread mmtk-core's own scheduler dedicates to running the
+ // current pause's `StopMutators` work -- never on a mutator, and never with a second concurrent
+ // caller, both guaranteed by mmtk-core.
++extern int mmtk_concurrent_marking_active(void);
++extern size_t mmtk_occupied_bytes(void);
+ JL_DLLEXPORT void jl_gc_mmtk_stop_the_world(int collection)
+ {
+     JL_PROBE_GC_BEGIN(collection);
+ 
+     uint64_t t0 = jl_hrtime();
++    JL_GC_TRACE(JL_GC_TRACE_ARM, collection, mmtk_occupied_bytes());
+     jl_safepoint_start_gc_from_gc_thread();
+ 
+     // We must sync here with the tls_lock operations, so that we have a
+@@ -417,6 +430,7 @@ JL_DLLEXPORT void jl_gc_mmtk_stop_the_world(int collection)
+     gc_all_tls_states = jl_atomic_load_relaxed(&jl_all_tls_states);
+     jl_gc_wait_for_the_world(gc_all_tls_states, gc_n_threads);
+     JL_PROBE_GC_STOP_THE_WORLD();
++    JL_GC_TRACE(JL_GC_TRACE_ALL_SAFE, 0, 0);
+ 
+     uint64_t t1 = jl_hrtime();
+     uint64_t duration = t1 - t0;
+@@ -438,6 +452,7 @@ JL_DLLEXPORT void jl_gc_mmtk_stop_the_world(int collection)
+ // `jl_gc_mmtk_run_pending_finalizers` runs them instead, from the waiting mutator itself.
+ JL_DLLEXPORT void jl_gc_mmtk_resume_the_world(void)
+ {
++    JL_GC_TRACE(JL_GC_TRACE_RELEASE, mmtk_occupied_bytes(), mmtk_concurrent_marking_active());
+     gc_n_threads = 0;
+     gc_all_tls_states = NULL;
+     jl_safepoint_end_gc();
+@@ -463,6 +478,7 @@ JL_DLLEXPORT int jl_gc_mmtk_defer_alloc_if_disabled(void)
+ // mark this task's own timing as suspended.
+ JL_DLLEXPORT void jl_gc_mmtk_block_for_gc_enter(void)
+ {
++    JL_GC_TRACE(JL_GC_TRACE_WAIT_BEGIN, 1, 0);
+ #if defined(ENABLE_TIMINGS) && defined(HAVE_TIMING_SUPPORT)
+     jl_timing_suspend_t suspend;
+     _jl_timing_suspend_ctor(&suspend, "GC", jl_current_task);
+@@ -473,6 +489,7 @@ JL_DLLEXPORT void jl_gc_mmtk_block_for_gc_enter(void)
+ // task's own timing, and tell mmtk-core this task has resumed.
+ JL_DLLEXPORT void jl_gc_mmtk_block_for_gc_leave(void)
+ {
++    JL_GC_TRACE(JL_GC_TRACE_WAIT_END, 1, 0);
+     jl_task_t *ct = jl_current_task;
+ #if defined(ENABLE_TIMINGS) && defined(HAVE_TIMING_SUPPORT)
+     jl_timing_suspend_t suspend;
+@@ -792,6 +809,10 @@ JL_DLLEXPORT void jl_gc_scan_julia_exc_obj(void* obj_raw, void* closure, Process
+ // This is used in mmtk_sweep_malloced_memory and it is slightly different
+ // from jl_gc_free_memory from gc-stock.c as the stock GC updates the
+ // information in the global variable gc_heap_stats (which is specific to the stock GC)
++// Set by JULIA_GC_COUNT_FREED_ARRAYS=1: subtract the buffers of dead arrays from JULIA_MALLOC_BYTES.
++// Both sides then use the usable size, so the counter cannot drift below zero.
++static int count_freed_arrays = 0;
++
+ static void jl_gc_free_memory(jl_genericmemory_t *m, int isaligned) JL_NOTSAFEPOINT
+ {
+     assert(jl_is_genericmemory(m));
+@@ -800,6 +821,9 @@ static void jl_gc_free_memory(jl_genericmemory_t *m, int isaligned) JL_NOTSAFEPO
+     char *d = (char*)m->ptr;
+     size_t freed_bytes = memory_block_usable_size(d, isaligned);
+     assert(freed_bytes != 0);
++    // only buffers from jl_gc_managed_malloc are aligned, and only those were counted
++    if (isaligned && count_freed_arrays)
++        jl_atomic_fetch_add_relaxed(&JULIA_MALLOC_BYTES, -freed_bytes);
+     if (isaligned)
+         jl_free_aligned(d);
+     else
+@@ -1411,7 +1435,8 @@ JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz)
+         jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.allocd) + allocsz);
+     jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.malloc,
+         jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.malloc) + 1);
+-    jl_atomic_fetch_add_relaxed(&JULIA_MALLOC_BYTES, allocsz);
++    jl_atomic_fetch_add_relaxed(&JULIA_MALLOC_BYTES,
++        count_freed_arrays ? memory_block_usable_size(b, 1) : allocsz);
+ #ifdef _OS_WINDOWS_
+     SetLastError(last_error);
+ #endif
+diff --git a/src/gc-mmtk/mmtk_julia/src/api.rs b/src/gc-mmtk/mmtk_julia/src/api.rs
+index 5d51f46981..464156f396 100644
+--- a/src/gc-mmtk/mmtk_julia/src/api.rs
++++ b/src/gc-mmtk/mmtk_julia/src/api.rs
+@@ -331,6 +331,21 @@ pub extern "C" fn mmtk_initialize_collection(tls: VMThread) {
+     memory_manager::initialize_collection(&SINGLETON, tls);
+ }
+ 
++/// Bytes the trigger compares with the heap target: spaces plus malloc'd array memory.
++#[no_mangle]
++pub extern "C" fn mmtk_occupied_bytes() -> usize {
++    mmtk::util::conversions::pages_to_bytes(SINGLETON.get_plan().get_reserved_pages())
++}
++
++/// Whether concurrent marking continues once the current pause ends. Always 0 for other plans.
++#[no_mangle]
++pub extern "C" fn mmtk_concurrent_marking_active() -> i32 {
++    #[cfg(feature = "concurrentimmix")]
++    return crate::collection::CONCURRENT_MARKING_ACTIVE.load(Ordering::SeqCst) as i32;
++    #[cfg(not(feature = "concurrentimmix"))]
++    return 0;
++}
++
+ #[no_mangle]
+ pub extern "C" fn mmtk_used_bytes() -> usize {
+     memory_manager::used_bytes(&SINGLETON)
+diff --git a/src/gc-mmtk/mmtk_julia/src/gc_trigger.rs b/src/gc-mmtk/mmtk_julia/src/gc_trigger.rs
+index bb0e3a3d96..fa09abd109 100644
+--- a/src/gc-mmtk/mmtk_julia/src/gc_trigger.rs
++++ b/src/gc-mmtk/mmtk_julia/src/gc_trigger.rs
+@@ -16,6 +16,20 @@ const ALLOC_SMOOTH_FACTOR: f64 = 0.95;
+ const COLLECT_SMOOTH_FACTOR: f64 = 0.5;
+ const TUNING_FACTOR: f64 = 2e4;
+ 
++// Kinds from `jl_gc_trace_kind_t` in `gc-interface.h`.
++const TRACE_POLICY: i32 = 10;
++const TRACE_POLICY_LIMIT: i32 = 11;
++const TRACE_POLICY_ALLOC: i32 = 12;
++const TRACE_POLICY_GC: i32 = 13;
++
++fn trace_event(kind: i32, a: usize, b: usize) {
++    unsafe {
++        if crate::jl_gc_trace_on.load(Ordering::Relaxed) != 0 {
++            crate::jl_gc_trace_event(kind, a as u64, b as u64);
++        }
++    }
++}
++
+ /// Julia-style heap sizing heuristics for MMTk.
+ ///
+ /// `max_total_memory` is a soft limit derived from Julia's heap size hint logic.
+@@ -39,6 +53,11 @@ pub struct JuliaGCTrigger {
+     next_sweep_full: AtomicBool,
+     pending_pages: AtomicUsize,
+     heap_size_after_last_full_gc: AtomicUsize,
++    /// Fixed float (`--heap-target-increment`), overriding the heuristic as the stock GC does.
++    heap_target_increment: usize,
++    /// Start concurrent marking once this fraction of the float is used
++    /// (`JULIA_GC_TRIGGER_FRACTION`), replacing mmtk-core's rule of half the whole heap target.
++    trigger_fraction: Option<f64>,
+ }
+ 
+ impl JuliaGCTrigger {
+@@ -72,6 +91,10 @@ impl JuliaGCTrigger {
+             next_sweep_full: AtomicBool::new(false),
+             pending_pages: AtomicUsize::new(0),
+             heap_size_after_last_full_gc: AtomicUsize::new(0),
++            heap_target_increment: unsafe { crate::jl_gc_get_heap_target_increment() },
++            trigger_fraction: std::env::var("JULIA_GC_TRIGGER_FRACTION")
++                .ok()
++                .and_then(|s| s.parse().ok()),
+         }
+     }
+ 
+@@ -209,10 +232,19 @@ impl GCTriggerPolicy<JuliaVM> for JuliaGCTrigger {
+                 heap_size,
+                 user_max,
+             );
++            if limit_growth_from_heap_before_gc() {
++                let before = self.before_free_heap_size.load(Ordering::Relaxed);
++                max_target_allocs = before.saturating_sub(heap_size)
++                    + mmtk_overallocation(before, before, user_max);
++            }
+             if max_target_allocs < min_target_allocs {
+                 max_target_allocs = min_target_allocs;
+             }
+ 
++            trace_event(TRACE_POLICY_ALLOC, alloc_mem, alloc_time);
++            trace_event(TRACE_POLICY_GC, gc_mem, gc_time);
++            trace_event(TRACE_POLICY_LIMIT, target_allocs as usize, max_target_allocs);
++
+             if target_heap > user_max as f64 {
+                 target_allocs = if heap_size < user_max {
+                     (user_max - heap_size) as f64
+@@ -245,6 +277,17 @@ impl GCTriggerPolicy<JuliaVM> for JuliaGCTrigger {
+             self.heap_target.store(hard_heap_limit, Ordering::Relaxed);
+         }
+ 
++        if self.heap_target_increment != 0 {
++            self.heap_target
++                .store(heap_size + self.heap_target_increment, Ordering::Relaxed);
++        }
++
++        trace_event(
++            TRACE_POLICY,
++            heap_size,
++            self.heap_target.load(Ordering::Relaxed),
++        );
++
+         if hard_heap_limit != 0 && heap_size > hard_heap_limit {
+             eprintln!("Heap size exceeded hard limit of {hard_heap_limit} bytes.");
+             std::process::abort();
+@@ -304,6 +347,17 @@ impl GCTriggerPolicy<JuliaVM> for JuliaGCTrigger {
+             return true;
+         }
+ 
++        if let (Some(fraction), Some(concurrent)) = (self.trigger_fraction, plan.concurrent()) {
++            if !space_full && !concurrent.concurrent_work_in_progress() {
++                let live = self.old_heap_size.load(Ordering::Relaxed);
++                let float = self.heap_target.load(Ordering::Relaxed).saturating_sub(live);
++                let used = conversions::pages_to_bytes(
++                    plan.get_reserved_pages() + self.pending_pages.load(Ordering::SeqCst),
++                );
++                return used as f64 >= live as f64 + fraction * float as f64;
++            }
++        }
++
+         plan.collection_required(space_full, space)
+     }
+ 
+@@ -347,6 +401,13 @@ fn mmtk_jl_gc_smooth(old_val: usize, new_val: usize, factor: f64) -> usize {
+     }
+ }
+ 
++/// Set by JULIA_GC_GROWTH_LIMIT_65852=1: like the stock GC since JuliaLang/julia#65852, let the
++/// goal rise `overallocation` above the heap size before the collection, not the size after it.
++fn limit_growth_from_heap_before_gc() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| std::env::var("JULIA_GC_GROWTH_LIMIT_65852").as_deref() == Ok("1"))
++}
++
+ fn mmtk_overallocation(old_val: usize, val: usize, max_val: usize) -> usize {
+     let exp2 = usize::BITS as usize - old_val.leading_zeros() as usize;
+     let inc = (1usize << (exp2 * 7 / 8)) * 4 + old_val / 8;
+diff --git a/src/gc-mmtk/mmtk_julia/src/lib.rs b/src/gc-mmtk/mmtk_julia/src/lib.rs
+index 6e98a57c0a..527d91efa9 100644
+--- a/src/gc-mmtk/mmtk_julia/src/lib.rs
++++ b/src/gc-mmtk/mmtk_julia/src/lib.rs
+@@ -126,6 +126,8 @@ extern "C" {
+     pub fn jl_gc_get_have_pending_finalizers() -> *mut i32;
+     pub fn jl_gc_scan_vm_specific_roots(closure: *mut crate::slots::RootsWorkClosure);
+     pub fn jl_gc_update_inlined_array(to: Address, from: Address);
++    pub fn jl_gc_trace_event(kind: i32, a: u64, b: u64);
++    pub static jl_gc_trace_on: std::sync::atomic::AtomicI32;
+     pub fn jl_gc_mmtk_stop_the_world(collection: i32);
+     pub fn jl_gc_mmtk_resume_the_world();
+     pub fn jl_gc_mmtk_defer_alloc_if_disabled() -> i32;
+@@ -137,6 +139,7 @@ extern "C" {
+     pub fn jl_gc_get_owner_address_to_mmtk(m: Address) -> Address;
+     pub fn jl_gc_genericmemory_how(m: Address) -> usize;
+     pub fn jl_gc_get_max_memory() -> usize;
++    pub fn jl_gc_get_heap_target_increment() -> usize;
+     pub fn jl_gc_get_hard_heap_limit() -> usize;
+     pub static mut MMTK_SIDE_LOG_BIT_BASE_ADDRESS: Address;
+ }
+diff --git a/src/gc-stock.c b/src/gc-stock.c
+index 5905631583..aba86ffd8d 100644
+--- a/src/gc-stock.c
++++ b/src/gc-stock.c
+@@ -1525,6 +1525,35 @@ static void gc_sweep_other(jl_ptls_t ptls, int sweep_full) JL_NOTSAFEPOINT
+ }
+ 
+ // wake up all threads for the per-thread sweep
++// For the event trace: how long this thread looked or waited for work since it last resumed.
++static __thread uint64_t gc_trace_resumed, gc_trace_idle_ns, gc_trace_items;
++
++static uint64_t gc_trace_clock(void) JL_NOTSAFEPOINT
++{
++    return __unlikely(jl_atomic_load_relaxed(&jl_gc_trace_on)) ? jl_hrtime() : 0;
++}
++
++static void gc_trace_idle(uint64_t t0) JL_NOTSAFEPOINT
++{
++    if (__unlikely(t0 != 0))
++        gc_trace_idle_ns += jl_hrtime() - t0;
++}
++
++static void gc_trace_unpark(int wakeups) JL_NOTSAFEPOINT
++{
++    gc_trace_resumed = gc_trace_clock();
++    gc_trace_idle_ns = gc_trace_items = 0;
++    JL_GC_TRACE(JL_GC_TRACE_WORKER_UNPARK, wakeups, 0);
++}
++
++static void gc_trace_park(void) JL_NOTSAFEPOINT
++{
++    uint64_t now = gc_trace_clock();
++    if (now != 0 && gc_trace_resumed != 0)
++        JL_GC_TRACE(JL_GC_TRACE_WORKER_PARK, now - gc_trace_resumed - gc_trace_idle_ns, gc_trace_items);
++    gc_trace_resumed = 0;
++}
++
+ static void gc_sweep_wake_all_per_thread(jl_ptls_t ptls) JL_NOTSAFEPOINT
+ {
+     uv_mutex_lock(&gc_threads_lock);
+@@ -1671,7 +1700,9 @@ static void gc_sweep_stack_pools(jl_ptls_t ptls, int force) JL_NOTSAFEPOINT
+     uv_mutex_lock(&live_tasks_lock);
+     gc_sweep_wake_all_per_thread(ptls);
+     sweep_per_thread_loop();
++    uint64_t trace_t0 = gc_trace_clock();
+     gc_sweep_wait_for_all_per_thread();
++    gc_trace_idle(trace_t0);
+     if (gc_trim_stack_pools)
+         gc_trim_shared_free_stacks();
+     sweep_mtarraylist_buffers();
+@@ -1958,7 +1989,9 @@ static void gc_sweep_pool(void) JL_NOTSAFEPOINT
+         gc_reset_fragmentation_data_for_size_classes();
+         gc_sweep_wake_all_pages(ptls, new_gc_allocd_scratch);
+         gc_sweep_pool_parallel(ptls);
++        uint64_t trace_t0 = gc_trace_clock();
+         gc_sweep_wait_for_all_pages();
++        gc_trace_idle(trace_t0);
+ 
+         int64_t pool_after = gc_compute_pool_stats();
+         // only the sum of `pool_live_bytes` over all threads is reported
+@@ -3380,10 +3413,13 @@ static void gc_mark_loop(jl_ptls_t ptls, int mark_loop_initiator) JL_NOTSAFEPOIN
+         jl_atomic_fetch_add(&gc_n_threads_marking, -1);
+     }
+     while (1) {
++        uint64_t trace_t0 = gc_trace_clock();
+         int should_mark = gc_should_mark();
++        gc_trace_idle(trace_t0);
+         if (!should_mark) {
+             break;
+         }
++        gc_trace_items++;
+         gc_mark_and_steal(ptls);
+         jl_atomic_fetch_add(&gc_n_threads_marking, -1);
+     }
+@@ -3763,6 +3799,7 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
+     int64_t perm_scanned_before_mark = perm_scanned_bytes;
+     int64_t promoted_now = 0;
+     JL_PROBE_GC_MARK_BEGIN();
++    JL_GC_TRACE(JL_GC_TRACE_MARK_BEGIN, 0, 0);
+     {
+         JL_TIMING(GC, GC_Mark);
+         assert(gc_n_threads != 0);
+@@ -3854,6 +3891,7 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
+     }
+ 
+     JL_PROBE_GC_MARK_END(scanned_bytes, perm_scanned_bytes);
++    JL_GC_TRACE(JL_GC_TRACE_MARK_END, scanned_bytes, perm_scanned_bytes);
+     if (GC_TIME_ENABLED || GC_FINAL_STATS_ENABLED)
+         gc_settime_premark_end();
+     if (GC_TIME_ENABLED)
+@@ -3936,6 +3974,7 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
+     // 5. start sweeping
+     uint64_t start_sweep_time = jl_hrtime();
+     JL_PROBE_GC_SWEEP_BEGIN(sweep_full);
++    JL_GC_TRACE(JL_GC_TRACE_SWEEP_BEGIN, sweep_full, 0);
+     {
+         JL_TIMING_CREATE_BLOCK(incremental_timing_block,
+                                GC, GC_IncrementalSweep);
+@@ -3964,6 +4003,7 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
+     }
+ 
+     JL_PROBE_GC_SWEEP_END();
++    JL_GC_TRACE(JL_GC_TRACE_SWEEP_END, 0, 0);
+ 
+     gc_end_time = jl_hrtime();
+     uint64_t pause = gc_end_time - gc_start_time;
+@@ -4034,6 +4074,9 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
+             overallocation(before_free_heap_size, before_free_heap_size, user_max);
+         if (max_target_allocs < min_target_allocs)
+             max_target_allocs = min_target_allocs;
++        JL_GC_TRACE(JL_GC_TRACE_POLICY_ALLOC, alloc_mem, alloc_time);
++        JL_GC_TRACE(JL_GC_TRACE_POLICY_GC, gc_mem, gc_time);
++        JL_GC_TRACE(JL_GC_TRACE_POLICY_LIMIT, target_allocs, max_target_allocs);
+         // respect max_total_memory first
+         if (target_heap > user_max) {
+             target_allocs = heap_size < user_max ? user_max - heap_size : 1;
+@@ -4068,6 +4111,8 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
+         target_heap = jl_atomic_load_relaxed(&gc_heap_stats.heap_target);
+     }
+ 
++    JL_GC_TRACE(JL_GC_TRACE_POLICY, heap_size, target_heap);
++
+     // Kill the process if we are above the hard heap limit
+     if (jl_options.hard_heap_limit != 0) {
+         if (heap_size > jl_options.hard_heap_limit) {
+@@ -4302,6 +4347,7 @@ JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection)
+ #endif
+     // `jl_safepoint_start_gc()` makes sure only one thread can run the GC.
+     uint64_t t0 = jl_hrtime();
++    JL_GC_TRACE(JL_GC_TRACE_REQUEST, 0, 0);
+     if (!jl_safepoint_start_gc(ct)) {
+         // either another thread is running GC, or the GC got disabled just now.
+         jl_gc_state_set(ptls, old_state, JL_GC_STATE_WAITING);
+@@ -4315,6 +4361,8 @@ JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection)
+         return;
+     }
+ 
++    JL_GC_TRACE(JL_GC_TRACE_ARM, collection, jl_atomic_load_relaxed(&gc_heap_stats.heap_size));
++    JL_GC_TRACE(JL_GC_TRACE_WAIT_BEGIN, 1, 0);
+     JL_TIMING_SUSPEND_TASK(GC, ct);
+     JL_TIMING(GC, GC);
+ 
+@@ -4332,6 +4380,8 @@ JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection)
+     gc_all_tls_states = jl_atomic_load_relaxed(&jl_all_tls_states);
+     jl_gc_wait_for_the_world(gc_all_tls_states, gc_n_threads);
+     JL_PROBE_GC_STOP_THE_WORLD();
++    JL_GC_TRACE(JL_GC_TRACE_ALL_SAFE, 0, 0);
++    gc_trace_unpark(0);
+ 
+     uint64_t t1 = jl_hrtime();
+     uint64_t duration = t1 - t0;
+@@ -4356,7 +4406,10 @@ JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection)
+ 
+     gc_n_threads = 0;
+     gc_all_tls_states = NULL;
++    gc_trace_park();
++    JL_GC_TRACE(JL_GC_TRACE_RELEASE, jl_atomic_load_relaxed(&gc_heap_stats.heap_size), 0);
+     jl_safepoint_end_gc();
++    JL_GC_TRACE(JL_GC_TRACE_WAIT_END, 1, 0);
+     jl_gc_state_set(ptls, old_state, JL_GC_STATE_WAITING);
+     JL_PROBE_GC_END();
+     jl_safepoint_wait_thread_resume(ct); // block in thread-suspend now if requested, after clearing the gc_state
+@@ -4515,20 +4568,26 @@ void jl_parallel_gc_threadfun(void *arg)
+     free(targ);
+ 
+     while (1) {
++        int wakeups = 0;
++        gc_trace_park();
+         uv_mutex_lock(&gc_threads_lock);
+         while (!may_mark() && !may_sweep(ptls) && !may_sweep_per_thread(ptls)) {
+             uv_cond_wait(&gc_threads_cond, &gc_threads_lock);
++            wakeups++;
+         }
+         uv_mutex_unlock(&gc_threads_lock);
++        gc_trace_unpark(wakeups);
+         assert(jl_atomic_load_relaxed(&ptls->gc_state) == JL_GC_PARALLEL_COLLECTOR_THREAD);
+         gc_mark_loop(ptls, 0);
+         if (may_sweep_per_thread(ptls)) {
+             assert(jl_atomic_load_relaxed(&ptls->gc_state) == JL_GC_PARALLEL_COLLECTOR_THREAD);
++            gc_trace_items++;
+             sweep_per_thread_loop();
+             jl_atomic_fetch_add(&ptls->gc_tls.gc_per_thread_sweep_requested, -1);
+         }
+         if (may_sweep(ptls)) {
+             assert(jl_atomic_load_relaxed(&ptls->gc_state) == JL_GC_PARALLEL_COLLECTOR_THREAD);
++            gc_trace_items++;
+             gc_sweep_pool_parallel(ptls);
+             jl_atomic_fetch_add(&ptls->gc_tls.gc_sweeps_requested, -1);
+         }
+diff --git a/src/safepoint.c b/src/safepoint.c
+index 7a70737f97..02f20e7d56 100644
+--- a/src/safepoint.c
++++ b/src/safepoint.c
+@@ -331,6 +331,9 @@ void jl_safepoint_wait_gc(jl_task_t *ct) JL_NOTSAFEPOINT
+         // The thread should have set this already
+         assert(jl_atomic_load_relaxed(&ct->ptls->gc_state) != JL_GC_STATE_UNSAFE);
+     }
++    int gc_waited = jl_atomic_load_relaxed(&jl_gc_running);
++    if (gc_waited)
++        JL_GC_TRACE(JL_GC_TRACE_WAIT_BEGIN, 0, 0);
+     // Use normal volatile load in the loop for speed until GC finishes.
+     // Then use an acquire load to make sure the GC result is visible on this thread.
+     while (jl_atomic_load_relaxed(&jl_gc_running) || jl_atomic_load_acquire(&jl_gc_running)) {
+@@ -342,6 +345,8 @@ void jl_safepoint_wait_gc(jl_task_t *ct) JL_NOTSAFEPOINT
+             uv_cond_wait(&safepoint_cond_end, &safepoint_lock);
+         uv_mutex_unlock(&safepoint_lock);
+     }
++    if (gc_waited)
++        JL_GC_TRACE(JL_GC_TRACE_WAIT_END, 0, 0);
+     if (ct != NULL)
+         jl_gc_notify_task_resume(ct);
+ }

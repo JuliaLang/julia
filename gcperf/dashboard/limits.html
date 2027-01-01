@@ -1,0 +1,9 @@
+<ul>
+<li><strong>Builds.</strong> One Julia source tree built for each collector, plus stock with JuliaLang/julia#65852 undone. All have added event tracing. The two recent mmtk-core fixes are not in these builds: false full collections on StickyImmix, and early final pauses on ConcurrentImmix.</li>
+<li><strong>Machine.</strong> Shared with other users. Each trial runs on the 9 quietest cores of one socket. Trial quality counts the trials where other programs still took over 25% of them.</li>
+<li><strong>ConcurrentImmix waits.</strong> Threads that wait while marking is still running are blocked by the early final pause bug, so much of that delay is not a cost of concurrent marking itself.</li>
+<li><strong>StickyImmix and ConcurrentImmix on 1 MiB arrays.</strong> As shipped, MMTk does not subtract dead array buffers, so its heap goal grows to many GiB. Compare the rows of that table, not the shipped row with stock.</li>
+<li><strong>Trace cost.</strong> With one pass, the difference between trace on and off is within noise.</li>
+<li><strong>Missing knobs.</strong> MMTk ignored <code>--heap-target-increment</code> until patched here. ConcurrentImmix's start rule cannot be configured upstream. MMTk has no per-phase timings, and no collector makes allocating threads help with marking.</li>
+<li><strong>Not covered.</strong> A hard memory limit, a live set that jumps while demand stays constant, and foreground work at raised priority.</li>
+</ul>

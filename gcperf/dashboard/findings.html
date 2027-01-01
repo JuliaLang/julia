@@ -1,0 +1,7 @@
+<h1>At the same load, 7% of events are late on Julia's stock GC and 46 to 94% on MMTk</h1>
+<p class="note"><strong>Preview.</strong> First of three passes, so most points are one trial and small differences may be noise. ConcurrentImmix is almost untuned: its numbers show where it is today, not what the design can do.</p>
+<div class="finds">
+<div><strong>45, 245 and 241 ms</strong><span>99th percentile delay for stock, StickyImmix and ConcurrentImmix at 1,200 MB/s of background churn.</span></div>
+<div><strong>99% to 0%</strong><span>JuliaLang/julia#65852 is visible: share of cycles that pulled the heap goal below the heap, before and after. Array throughput rose 1.9× on 1 thread, 1.04× on 4 and 1.5× on 8.</span></div>
+<div><strong>110 ms against 0.7 ms</strong><span>A full collection of an idle program, MMTk against stock, 4 collector threads. MMTk retraces the system image each time. Measured separately from this campaign.</span></div>
+</div>

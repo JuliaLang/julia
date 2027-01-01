@@ -1,0 +1,8 @@
+cores [(0.04, 17), (0.05, 5), (0.08, 27), (0.98, 23)]
+bg=1 alloc   GOGC=100 rep0 ops/s=29736 marking=18183 not=35675 | cores user=1.36 dedic=0.33 assist=0.015 idlemark=0.58 idle=1.41 | gcs=10 mark=33% stw=3.60 | req p50=1.26 p99=18.27 p999=21.2 max=21.3 svc50=0.41 svc99=4.23 | MB=1830
+bg=2 alloc   GOGC=100 rep0 ops/s=36801 marking=21397 not=49797 | cores user=2.26 dedic=0.45 assist=0.208 idlemark=0.28 idle=0.52 | gcs=10 mark=45% stw=0.14 | req p50=3.14 p99=25.06 p999=34.0 max=36.9 svc50=0.65 svc99=5.25 | MB=2045
+bg=4 alloc   GOGC=100 rep0 ops/s=38399 marking=19971 not=61039 | cores user=2.99 dedic=0.56 assist=0.524 idlemark=0.00 idle=0.00 | gcs=11 mark=56% stw=0.85 | req p50=10.98 p99=48.36 p999=55.5 max=62.2 svc50=0.81 svc99=21.70 | MB=2893
+bg=8 alloc   GOGC=100 rep0 ops/s=39390 marking=20678 not=58928 | cores user=3.00 dedic=0.57 assist=0.546 idlemark=0.00 idle=0.00 | gcs=12 mark=52% stw=0.37 | req p50=47.26 p99=334.62 p999=402.4 max=404.8 svc50=0.59 svc99=51.01 | MB=2260
+bg=4 compute GOGC=100 rep0 ops/s=266091 marking=203463 not=271833 | cores user=2.80 dedic=0.08 assist=0.000 idlemark=0.00 idle=0.00 | gcs=1 mark=8% stw=0.10 | req p50=10.07 p99=23.44 p999=34.8 max=38.1 svc50=0.45 svc99=0.89 | MB=1311
+(8, 'compute', 100) 0 FAILED TimeoutExpired(['nice', 'numactl', '--physcpubind=17,5,27,23', '--membind=0', './gosatbin', '21920', '8', 'compute', '8'], 90)
+bg=4 alloc   GOGC=400 rep0 ops/s=86690 marking=50014 not=102184 | cores user=3.97 dedic=0.28 assist=0.005 idlemark=0.00 idle=0.00 | gcs=4 mark=28% stw=0.27 | req p50=9.72 p99=48.32 p999=70.1 max=73.4 svc50=0.42 svc99=4.02 | MB=8755

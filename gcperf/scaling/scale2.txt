@@ -1,0 +1,20 @@
+16GiB go rep1 exit=0 wall=45s peak_rss=23.0GiB     op 12.27 ms = running 13.09 + waiting for a core 0.00 + asleep -0.82    op 7.53 ms = running 8.03 + waiting for a core 0.00 + asleep -0.50    op 6.11 ms = running 1.02 + waiting for a core 6.00 + asleep -0.91    op 6.06 ms = running 1.03 + waiting for a core 5.98 + asleep -0.95    op 6.06 ms = running 1.01 + waiting for a core 6.00 + asleep -0.95
+     ops/s=41534 op p50=0.018 p99=0.053 p99.9=0.132 max=12.3 | random arrival p50=0.012 p90=0.03 p99=0.14 p99.9=1.50 | stalls>1ms: 23, share of time 0.2%
+16GiB v8 rep1 exit=6 wall=26s peak_rss=16.4GiB  full 4 longest 1418.65 ms, young 521 longest 812.66 ms  13: 0x7bb601129b0c  [/lib/x86_64-linux-gnu/libc.so.6]
+     no data FileNotFoundError(2, 'No such file or directory')
+16GiB stock rep1 exit=0 wall=55s peak_rss=26.4GiB  gcs 25 full 0  ops/s 35105  over1ms 25  max 710.85  max without OS wait 710.84  slowest(total/run/oswait): 710.85/710.99/0.01  369.46/312.01/56.99  274.54/273.68/0.31
+     ops/s=35287 op p50=0.017 p99=0.044 p99.9=0.144 max=710.8 | random arrival p50=0.014 p90=136.69 p99=427.45 p99.9=682.50 | stalls>1ms: 25, share of time 22.1%
+16GiB sticky rep1 exit=0 wall=95s peak_rss=24.6GiB  gcs 2 full 2  ops/s 5410  over1ms 3  max 12538.91  max without OS wait 12538.91  slowest(total/run/oswait): 12538.91/0.37/0.0  12179.2/0.78/0.0  5.67/5.07/0.0
+     ops/s=5410 op p50=0.037 p99=0.055 p99.9=0.133 max=12538.9 | random arrival p50=4859.128 p90=10859.07 p99=12238.91 p99.9=12508.91 | stalls>1ms: 3, share of time 82.4%
+16GiB cimmix rep1 exit=0 wall=122s peak_rss=20.3GiB  gcs 10 full 10  ops/s 8536  over1ms 6  max 5392.12  max without OS wait 5392.12  slowest(total/run/oswait): 5392.12/0.73/0.0  5311.88/0.45/0.0  5285.97/0.17/0.0
+     ops/s=8536 op p50=0.017 p99=0.043 p99.9=0.109 max=5392.1 | random arrival p50=1957.641 p90=4458.63 p99=5225.78 p99.9=5360.86 | stalls>1ms: 6, share of time 81.3%
+32GiB go rep1 exit=0 wall=70s peak_rss=43.6GiB     op 27.55 ms = running 27.49 + waiting for a core 0.01 + asleep 0.05    op 16.29 ms = running 16.98 + waiting for a core 0.02 + asleep -0.71    op 9.08 ms = running 1.02 + waiting for a core 8.96 + asleep -0.90    op 9.08 ms = running 1.01 + waiting for a core 9.00 + asleep -0.93    op 7.07 ms = running 1.01 + waiting for a core 6.99 + asleep -0.92
+     ops/s=40316 op p50=0.021 p99=0.054 p99.9=0.115 max=27.5 | random arrival p50=0.012 p90=0.03 p99=0.12 p99.9=3.98 | stalls>1ms: 31, share of time 0.3%
+32GiB v8 rep1 exit=6 wall=25s peak_rss=16.4GiB  full 4 longest 1287.16 ms, young 519 longest 632.95 ms  13: 0x7977ef729b0c  [/lib/x86_64-linux-gnu/libc.so.6]
+     no data FileNotFoundError(2, 'No such file or directory')
+32GiB stock rep1 exit=0 wall=78s peak_rss=44.6GiB  gcs 13 full 0  ops/s 34765  over1ms 13  max 1454.81  max without OS wait 1454.79  slowest(total/run/oswait): 1454.81/1454.97/0.02  601.53/601.96/0.03  378.7/379.0/0.0
+     ops/s=34766 op p50=0.019 p99=0.042 p99.9=0.102 max=1454.8 | random arrival p50=0.014 p90=233.90 p99=1167.15 p99.9=1426.03 | stalls>1ms: 13, share of time 20.6%
+32GiB sticky rep1 exit=0 wall=196s peak_rss=45.8GiB  gcs 2 full 2  ops/s 5949  over1ms 2  max 23851.02  max without OS wait 23851.02  slowest(total/run/oswait): 23851.02/1.01/0.0  23402.52/0.72/0.0  0.78/1.34/0.0
+     ops/s=5949 op p50=0.035 p99=0.055 p99.9=0.292 max=23851.0 | random arrival p50=9339.591 p90=20769.34 p99=23341.03 p99.9=23793.88 | stalls>1ms: 2, share of time 82.7%
+32GiB cimmix rep1 exit=0 wall=195s peak_rss=40.2GiB  gcs 8 full 8  ops/s 7109  over1ms 5  max 10305.44  max without OS wait 10305.44  slowest(total/run/oswait): 10305.44/0.28/0.0  9679.44/0.54/0.0  9099.07/0.8/0.0
+     ops/s=7109 op p50=0.017 p99=0.046 p99.9=0.288 max=10305.4 | random arrival p50=3754.612 p90=8326.29 p99=9848.27 p99.9=10259.72 | stalls>1ms: 5, share of time 82.9%

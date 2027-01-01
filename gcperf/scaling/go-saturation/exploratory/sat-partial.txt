@@ -1,0 +1,18 @@
+cores [(0.02, 3), (0.02, 6), (0.02, 7), (0.02, 9), (0.02, 18)]
+stock  alloc   x1    r0 ops=8.01e+04 r_in=0 r_out=1.51e+05 active=0.471 stopped=0.471 gc_cores=1.74 assist=0 longest=336 gcs=23 mb=3.4e+03 hold=331 p50=5.81 p99=300 p999=324 max=331 svc50=0.248 svc99=0.911
+sticky alloc   x1    r0 ops=4.41e+04 r_in=0 r_out=1.22e+05 active=0.639 stopped=0.639 gc_cores=2.52 assist=0 longest=1.06e+03 gcs=18 mb=3.7e+03 hold=1.06e+03 p50=69.2 p99=979 p999=1.05e+03 max=1.06e+03 svc50=0.24 svc99=1.09
+cimmix alloc   x1    r0 ops=2.67e+04 r_in=0 r_out=1.31e+05 active=0.796 stopped=0.652 gc_cores=2.02 assist=0 longest=1.16e+03 gcs=11 mb=2.58e+03 hold=1.18e+03 p50=256 p99=1.14e+03 p999=1.18e+03 max=1.18e+03 svc50=0.222 svc99=0.503
+go     alloc   x1    r0 ops=7.33e+04 r_in=4.1e+04 r_out=1.05e+05 active=0.508 stopped=- gc_cores=1.09 assist=0.575 longest=0.1 gcs=20 mb=2.55e+03 hold=35.9 p50=6.6 p99=28.2 p999=33.9 max=36.5 svc50=0.414 svc99=6.33
+stock  alloc   x4    r0 ops=1.03e+05 r_in=0 r_out=1.39e+05 active=0.262 stopped=0.262 gc_cores=0.939 assist=0 longest=463 gcs=8 mb=6.91e+03 hold=464 p50=0.517 p99=389 p999=457 max=464 svc50=0.203 svc99=3.2
+sticky alloc   x4    r0 ops=7.35e+04 r_in=0 r_out=1.19e+05 active=0.383 stopped=0.383 gc_cores=1.52 assist=0 longest=489 gcs=7 mb=8.87e+03 hold=489 p50=1.18 p99=431 p999=485 max=489 svc50=0.456 svc99=1.17
+cimmix alloc   x4    r0 ops=4.54e+04 r_in=1.23e+04 r_out=1.31e+05 active=0.721 stopped=0.0721 gc_cores=1.02 assist=0 longest=127 gcs=5 mb=7e+03 hold=1.12e+03 p50=301 p99=1.08e+03 p999=1.11e+03 max=1.12e+03 svc50=0.237 svc99=3.22
+go     alloc   x4    r0 ops=1.1e+05 r_in=5.75e+04 r_out=1.29e+05 active=0.276 stopped=- gc_cores=0.29 assist=0.0124 longest=0.29 gcs=6 mb=7.62e+03 hold=35.1 p50=2.93 p99=22.7 p999=35.8 max=36.6 svc50=0.235 svc99=5.8
+stock  alloc   x0.25 r0 ops=5.4e+04 r_in=0 r_out=1.36e+05 active=0.605 stopped=0.605 gc_cores=2.29 assist=0 longest=326 gcs=47 mb=2.15e+03 hold=321 p50=26.5 p99=273 p999=310 max=322 svc50=0.21 svc99=3.21
+sticky alloc   x0.25 r0 ops=4.88e+03 r_in=0 r_out=1.19e+05 active=0.959 stopped=0.959 gc_cores=3.8 assist=0 longest=1.28e+03 gcs=17 mb=1.87e+03 hold=1.28e+03 p50=4.83e+03 p99=7.67e+03 p999=7.74e+03 max=8.1e+03 svc50=0.255 svc99=0.581
+cimmix alloc   x0.25 r0 ops=6.38e+03 r_in=0 r_out=1.16e+05 active=0.945 stopped=0.945 gc_cores=2.25 assist=0 longest=1.27e+03 gcs=16 mb=1.86e+03 hold=1.28e+03 p50=3.75e+03 p99=4.93e+03 p999=4.99e+03 max=5e+03 svc50=0.225 svc99=0.767
+go     alloc   x0.25 r0 ops=2.77e+04 r_in=1.29e+04 r_out=5.04e+04 active=0.644 stopped=- gc_cores=2.14 assist=1.47 longest=0.11 gcs=38 mb=1.17e+03 hold=41.8 p50=10.1 p99=82.1 p999=99.4 max=99.8 svc50=1.54 svc99=16.1
+stock  alloc   x1    r1 ops=7.91e+04 r_in=0 r_out=1.51e+05 active=0.476 stopped=0.476 gc_cores=1.75 assist=0 longest=354 gcs=23 mb=3.37e+03 hold=354 p50=12.9 p99=320 p999=349 max=354 svc50=0.2 svc99=3.21
+sticky alloc   x1    r1 ops=4.96e+04 r_in=0 r_out=1.24e+05 active=0.598 stopped=0.598 gc_cores=2.37 assist=0 longest=888 gcs=18 mb=3.65e+03 hold=882 p50=65.4 p99=863 p999=881 max=882 svc50=0.232 svc99=1.05
+cimmix alloc   x1    r1 ops=2.07e+04 r_in=0 r_out=1.28e+05 active=0.838 stopped=0.58 gc_cores=1.76 assist=0 longest=1.17e+03 gcs=9 mb=2.6e+03 hold=1.17e+03 p50=357 p99=1.13e+03 p999=1.17e+03 max=1.17e+03 svc50=0.224 svc99=0.498
+go     alloc   x1    r1 ops=7.18e+04 r_in=4.13e+04 r_out=1.03e+05 active=0.506 stopped=- gc_cores=1.05 assist=0.542 longest=3.5 gcs=20 mb=2.55e+03 hold=32.6 p50=5.98 p99=27.1 p999=33.1 max=35.4 svc50=0.431 svc99=6.18
+stock  alloc   x4    r1 ops=1.09e+05 r_in=0 r_out=1.53e+05 active=0.289 stopped=0.289 gc_cores=1.06 assist=0 longest=417 gcs=9 mb=6.47e+03 hold=417 p50=0.52 p99=341 p999=412 max=417 svc50=0.415 svc99=0.954

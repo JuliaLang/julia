@@ -1,0 +1,5 @@
+raw/
+__pycache__/
+loadgen
+gosatbin
+dashboard/data.js

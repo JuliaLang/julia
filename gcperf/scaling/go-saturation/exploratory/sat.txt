@@ -1,0 +1,11 @@
+cores [(0.0, 11), (0.0, 15), (0.01, 0), (0.01, 3), (0.01, 4)]
+stock  alloc   x1    r0 ops=7.65e+04 r_in=0 r_out=1.49e+05 active=0.486 stopped=0.486 gc_cores=1.8 assist=0 longest=372 gcs=22 mb=3.4e+03 hold=373 held=373 p50=18.7 p99=340 p999=370 max=373 svc50=0.29 svc99=1
+sticky alloc   x1    r0 ops=4.63e+04 r_in=0 r_out=1.22e+05 active=0.619 stopped=0.619 gc_cores=2.45 assist=0 longest=959 gcs=18 mb=3.69e+03 hold=956 held=962 p50=71.6 p99=915 p999=943 max=956 svc50=0.34 svc99=3.22
+cimmix alloc   x1    r0 ops=1.99e+04 r_in=0 r_out=1.05e+05 active=0.809 stopped=0.782 gc_cores=1.8 assist=0 longest=1.17e+03 gcs=9 mb=2.6e+03 hold=1.17e+03 held=1.18e+03 p50=428 p99=1.16e+03 p999=1.22e+03 max=1.23e+03 svc50=0.242 svc99=4.25
+go     alloc   x1    r0 ops=7.08e+04 r_in=4.04e+04 r_out=1.01e+05 active=0.496 stopped=- gc_cores=1.05 assist=0.546 longest=3.7 gcs=19 mb=2.52e+03 hold=33.3 held=21.1 p50=6.46 p99=27.8 p999=33.8 max=35.6 svc50=0.41 svc99=6.23
+stock  alloc   x4    r0 ops=1.13e+05 r_in=0 r_out=1.55e+05 active=0.268 stopped=0.268 gc_cores=0.984 assist=0 longest=346 gcs=9 mb=6.48e+03 hold=344 held=346 p50=0.543 p99=307 p999=342 max=344 svc50=0.43 svc99=1.01
+sticky alloc   x4    r0 ops=7.35e+04 r_in=0 r_out=1.16e+05 active=0.368 stopped=0.368 gc_cores=1.46 assist=0 longest=503 gcs=7 mb=8.87e+03 hold=504 held=504 p50=1.23 p99=426 p999=501 max=505 svc50=0.484 svc99=1.24
+cimmix alloc   x4    r0 ops=4.29e+04 r_in=1.06e+04 r_out=1.17e+05 active=0.697 stopped=0.183 gc_cores=1.31 assist=0 longest=1.03e+03 gcs=5 mb=7.11e+03 hold=1.14e+03 held=1.14e+03 p50=269 p99=1.07e+03 p999=1.12e+03 max=1.14e+03 svc50=0.251 svc99=3.26
+go     alloc   x4    r0 ops=1.1e+05 r_in=6.19e+04 r_out=1.26e+05 active=0.237 stopped=- gc_cores=0.249 assist=0.0119 longest=0.19 gcs=5 mb=8.16e+03 hold=31.4 held=16.8 p50=3.06 p99=25.5 p999=32.1 max=33.7 svc50=0.22 svc99=5.2
+stock  alloc   x0.25 r0 ops=5.46e+04 r_in=0 r_out=1.44e+05 active=0.621 stopped=0.621 gc_cores=2.36 assist=0 longest=320 gcs=47 mb=2.15e+03 hold=320 held=320 p50=26.7 p99=296 p999=317 max=321 svc50=0.209 svc99=3.21
+sticky alloc   x0.25 r0 ops=4.77e+03 r_in=0 r_out=1.17e+05 active=0.959 stopped=0.959 gc_cores=3.81 assist=0 longest=1.16e+03 gcs=16 mb=1.87e+03 hold=1.16e+03 held=1.16e+03 p50=3.72e+03 p99=7.36e+03 p999=7.41e+03 max=7.41e+03 svc50=0.241 svc99=0.501

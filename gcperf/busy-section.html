@@ -1,0 +1,8 @@
+<section>
+<h2>What happens when every core is busy</h2>
+<p class="how">Marking while the program runs is cheap if there are spare cores. A collector can also hold up a single thread without stopping the program, and to that thread it is the same as a stop. Here there are none: three threads allocate as fast as they can, one thread answers 300 requests per second in order, and the GC shares the same four cores. For Go the requests arrive over a socket. The bars use headroom equal to the live data, about 1 GiB. Go is included for reference. <b>These are real measurements</b>, averaged over two 8-second runs.</p>
+<div class="groups" id="busy"></div>
+<h3 style="margin-top:28px">Slow delay (p99) as headroom grows</h3>
+<p class="note">Lower is better. Each line up is 10× longer.</p>
+<svg id="b1" style="max-width:720px"></svg>
+</section>

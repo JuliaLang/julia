@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Julia GC testbench</title>
+<meta name="claude:search" content="Interactive benchmark dashboard comparing Julia's stock garbage collector with the MMTk StickyImmix and ConcurrentImmix plans. Three linked views cover application throughput and latency, pacing of the heap goal, and collection and scheduler cost. Click a point to open that trial's heap trace and worst latency episode.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#e7e4df,#171513);--panel:light-dark(#fff,#211f1c);--ink:light-dark(#141414,#f0ede8);--mute:light-dark(#5e5a54,#aaa49b);--rule:light-dark(#d9d5ce,#3a3632);--grid:light-dark(#eceae5,#2d2a26);--mark:light-dark(#c8371e,#ef6a50);--s1:light-dark(#257de0,#338ced);--s2:light-dark(#f47230,#e76624);--s3:light-dark(#00b894,#00a888);--soft:light-dark(#f4f2ee,#292622)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Schibsted Grotesk",system-ui,sans-serif;overflow-x:clip}
+main,.top>div{max-width:1240px;margin:0 auto;padding:0 16px}
+h1{font-size:clamp(30px,4.6vw,48px);line-height:1.05;margin:0 0 14px;letter-spacing:-.01em;max-width:30ch;text-wrap:balance}
+h2{font-size:28px;line-height:1.1;margin:52px 0 6px}h3{font-size:18px;line-height:1.25;margin:0 0 2px}
+p{margin:0 0 12px;max-width:72ch}.note{color:var(--mute);font-size:14px;max-width:78ch;margin:0 0 10px}
+.top{padding:34px 0 8px}
+.grid{display:grid;gap:16px;grid-template-columns:repeat(12,minmax(0,1fr));margin-top:16px}
+.card{background:var(--panel);padding:18px;grid-column:span 6}.w12{grid-column:span 12}.w4{grid-column:span 4}.w8{grid-column:span 8}
+@media(max-width:900px){.card,.w4,.w8{grid-column:span 12}}
+.legend{display:flex;flex-wrap:wrap;gap:4px 18px;font-size:14px;margin:6px 0}
+.legend i{display:inline-block;width:12px;height:12px;border-radius:50%;margin-right:6px;vertical-align:-1px;border:2px solid var(--c);background:var(--c)}.legend i.h{background:none}.legend i.q,.dot.q{border-radius:0;transform:rotate(45deg) scale(.85)}
+.ctl{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;margin:8px 0;font-size:14px}
+select,button{max-width:100%;font:inherit;font-size:16px;min-height:44px;color:var(--ink);background:var(--soft);border:1px solid var(--rule);padding:6px 12px;border-radius:0}
+button{cursor:pointer}button[aria-pressed=true]{background:var(--ink);color:var(--panel)}
+:focus-visible{outline:2px solid var(--mark);outline-offset:2px}
+svg{display:block;width:100%;overflow:visible;font-size:13px}svg text{fill:var(--mute);font-family:inherit}
+svg .hit{cursor:pointer}
+table{border-collapse:collapse;width:100%;font-size:14px}td+td{font-variant-numeric:tabular-nums}th,td{padding:7px 9px;border-bottom:1px solid var(--rule);text-align:right;vertical-align:top}th{font-weight:500;color:var(--mute);line-height:1.2}td:first-child,th:first-child{text-align:left;font-weight:500}
+.scroll{overflow-x:auto}#outcomes table{font-size:13px}#outcomes :is(th,td){padding:7px 5px}#qual .name{white-space:normal}.name{white-space:nowrap}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;border:2px solid var(--c);background:var(--c);margin-right:7px}.dot.h{background:none}
+#tip{position:fixed;z-index:9;pointer-events:none;background:var(--ink);color:var(--panel);padding:8px 11px;font-size:13px;line-height:1.4;max-width:310px;white-space:pre-line;display:none}
+details{margin-top:8px;font-size:14px}summary{cursor:pointer;color:var(--mute);min-height:28px}
+#sel{position:sticky;top:0;z-index:5;background:var(--ink);color:var(--panel);margin-top:16px;padding:10px 16px;font-size:14px;display:flex;gap:6px 18px;flex-wrap:wrap;align-items:baseline}
+#sel b{font-weight:700}
+.finds{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:2px;margin:22px 0 0}
+.finds>div{background:var(--panel);padding:18px}.finds strong{display:block;font-size:30px;line-height:1.1;margin-bottom:6px}.finds span{font-size:15px;line-height:1.4;display:block}
+ul{padding-left:20px;margin:0}li{margin:0 0 9px;max-width:80ch}
+.bar{display:flex;height:22px;gap:2px;background:none;margin:3px 0 12px}.bar i{display:block;height:100%;min-width:0}
+</style></head><body>
+<header class="top"><div>
+<!--FINDINGS-->
+</div></header>
+<main>
+<div class="legend" id="legend"></div>
+<div id="sel" role="status"></div>
+
+<h2>Application experience</h2>
+<p class="note">Work done, responsiveness, CPU and memory at the same operating point. Points are medians over seeds; whiskers span every trial. Click any point to open its trial in the views below.</p>
+<div class="grid">
+<section class="card"><h3>Capacity</h3><p class="note">Saturated throughput against mean resident memory. Lines join fixed-float settings; the ringed point is the default policy.</p><div class="ctl"><label>Workload <select id="capw"></select></label></div><div id="cap"></div></section>
+<section class="card"><h3>Responsiveness</h3><p class="note">Share of events still waiting, from scheduled arrival. The red line is one 60 Hz frame.</p><div class="ctl"><label>Background demand <select id="dem"></select></label><label>Events <select id="cls"></select></label></div><div id="surv"></div></section>
+<section class="card w12"><h3>All four outcomes at one operating point</h3><p class="note" id="outnote"></p><div class="scroll" id="outcomes"></div></section>
+<section class="card"><h3>Sustainable load</h3><p class="note">Share of events later than 16.7 ms, or never finished, as the arrival rate rises. Background demand is fixed at 600 MB/s.</p><div id="load"></div></section>
+<section class="card"><h3>Worst episode of the selected trial</h3><p class="note" id="worstnote"></p><div id="worst"></div></section>
+</div>
+
+<h2>Pacing envelope</h2>
+<p class="note">Within one collector: where the float goes, and what a different goal, trigger or worker count buys.</p>
+<div class="grid">
+<section class="card w8"><h3>Heap goal and occupancy of the selected trial</h3><p class="note">Each cycle: live after collection, occupancy when collection starts and ends, the goal in force, and the goal the heuristic asked for before its limits.</p><div id="trace"></div></section>
+<section class="card w4"><h3>Where its float went</h3><div id="split"></div></section>
+<section class="card w12"><h3>Float against collector threads</h3><p class="note">Colour: share of the offered 1,500 MB/s of background churn completed. Number: 99th percentile latency in ms at 200 events/s plus a 60 Hz frame.</p><div id="env"></div></section>
+<section class="card"><h3>Trigger placement, ConcurrentImmix</h3><p class="note">Goal fixed at live + 256 MiB. The trigger is the share of that float spent before marking starts. Left end: mmtk-core's built-in rule.</p><div class="ctl"><label>Show <select id="trigm"></select></label></div><div id="trig"></div></section>
+<section class="card"><h3>Two heaps sharing 512 MiB of float</h3><p class="note">A small busy heap and a large quiet one, in separate processes. Collector CPU of both together as float moves from one to the other. The mark on the axis is the square-root rule.</p><div id="two"></div></section>
+</div>
+
+<h2>Heap goal collapse: JuliaLang/julia#65852</h2>
+<p class="note">1 MiB arrays on every thread with almost nothing live. Before the change, the growth limit was applied to the heap left <em>after</em> a collection, so the goal could only fall. Diagnostic: the share of cycles that end with a goal below the occupancy they started from although the heuristic asked for more.</p>
+<div class="grid">
+<section class="card w4"><h3>Throughput</h3><div id="p1"></div></section>
+<section class="card w4"><h3>Goal pulled below the heap</h3><div id="p2"></div></section>
+<section class="card w4"><h3>Median heap goal</h3><div id="p3"></div></section>
+<section class="card w12"><h3>The same workload on MMTk, one fix at a time</h3><p class="note">MMTk's Julia binding has its own copy of the heuristic. As shipped, it never subtracts the buffers of dead arrays, so its heap estimate only grows and hides the collapse. Counting them exposes it. Porting the change on top removes it. Within a collector, the rows are one binary with switches off and on.</p><div class="ctl"><label>Threads <select id="mmt"></select></label></div><div class="scroll" id="mmtk"></div></section>
+</div>
+
+<h2>Collection benchmark</h2>
+<p class="note">Fixed graph, natural triggers, 256 MiB of float. Collections forced with GC.gc() are not used: on ConcurrentImmix they are a different, fully stop-the-world mode.</p>
+<div class="grid">
+<section class="card"><h3>Collector CPU per cycle against live heap</h3><p class="note">Four collector threads. Steeper means more cost per live byte.</p><div id="cpuwork"></div></section>
+<section class="card"><h3>Pause against collector threads</h3><p class="note">Median pause with 128 MiB live. Flat means the added threads do not help.</p><div class="ctl"><label>Graph <select id="shape"></select></label></div><div id="scale"></div></section>
+<section class="card w12"><h3>What the collector's threads do during a pause</h3><p class="note">Thread-time available from arming the safepoint to releasing it, per pause. Working is time inside marking, sweeping or work packets. Searching is polling and stealing. Parked is waiting on a condition variable. Fully idle is elapsed time in which no collector thread was awake.</p><div class="ctl"><label>Case <select id="schedc"></select></label></div><div id="sched"></div><div class="scroll" id="schedt"></div></section>
+<section class="card"><h3>Pauses</h3><p class="note">The selected case above, by kind of pause.</p><div class="scroll" id="kinds"></div></section>
+<section class="card"><h3>Mutator speed during concurrent marking</h3><p class="note">Median service time of the same request, with its own GC waits removed. ConcurrentImmix only: the others have no concurrent phase.</p><div class="scroll" id="probe"></div></section>
+<section class="card w12"><h3>Survival and old-heap mutation</h3><p class="note">Throughput with 256 MiB live and 128 MiB of float. Mutation adds 200 pointer swaps between old objects per 49 KB allocated.</p><div class="scroll" id="gen"></div></section>
+</div>
+
+<h2>Reading the evidence</h2>
+<div class="grid">
+<section class="card"><h3>Cost of the trace</h3><p class="note">The same trial with the event trace off and on.</p><div class="scroll" id="over"></div></section>
+<section class="card"><h3>Trial quality</h3><div id="qual"></div></section>
+<section class="card w12"><h3>Setup and limits</h3><!--LIMITS--></section>
+</div>
+<div style="height:60px"></div>
+</main>
+<div id="tip"></div>
+<script src="data.js"></script>
+<script>
+{
+const {head,trials}=GCPERF, $=i=>document.getElementById(i), NS='http://www.w3.org/2000/svg';
+const ARM={stock:{n:'Stock',c:'--s1'},'stock-pre':{n:'Stock before #65852',c:'--s1',h:1},sticky:{n:'StickyImmix',c:'--s2'},cimmix:{n:'ConcurrentImmix',c:'--s3'},'sticky-counted':{n:'StickyImmix, freed arrays counted',c:'--s2',h:1},'cimmix-counted':{n:'ConcurrentImmix, freed arrays counted',c:'--s3',h:1},'sticky-fixed':{n:'StickyImmix, counted and #65852 ported',c:'--s2',q:1},'cimmix-fixed':{n:'ConcurrentImmix, counted and #65852 ported',c:'--s3',q:1}};
+const ORDER=Object.keys(ARM), css=a=>`var(${ARM[a].c})`;
+const ok=t=>!t.failure, num=(v,d=1)=>v==null?'n/a':(+v).toLocaleString('en-US',{maximumFractionDigits:d}).replace(/^-0$/,'0');
+const pct=v=>v==null?'n/a':num(v*100,v<.01?2:1)+'%';
+const median=a=>{a=a.filter(v=>v!=null).sort((x,y)=>x-y);return a.length?(a[(a.length-1)>>1]+a[a.length>>1])/2:null};
+// ---- configurations: trials that differ only in seed
+const confs=new Map;
+for(const t of trials){const o={...t.opts};delete o.seed;const k=JSON.stringify([t.suite,t.arm,t.threads,t.gcthreads,t.float_mb||0,t.rate||0,t.trigger??null,t.heap||'',o]);if(!confs.has(k))confs.set(k,{...t,key:k,all:[]});confs.get(k).all.push(t)}
+const C=[...confs.values()];
+for(const c of C){c.good=c.all.filter(ok);c.failed=c.all.length-c.good.length}
+const get=(c,f)=>median(c.good.map(t=>{try{return f(t)??null}catch{return null}}));
+const range=(c,f)=>{const v=c.good.map(t=>{try{return f(t)}catch{return null}}).filter(x=>x!=null);return v.length?[Math.min(...v),Math.max(...v)]:null};
+const pick=(suite,f=()=>1)=>C.filter(c=>c.suite===suite&&f(c)).sort((a,b)=>ORDER.indexOf(a.arm)-ORDER.indexOf(b.arm));
+let sel=null;
+// ---- drawing
+const el=(n,a={},p)=>{const e=document.createElementNS(NS,n);for(const k in a)e.setAttribute(k,a[k]);p&&p.append(e);return e};
+const text=(p,x,y,s,a={})=>{const e=el('text',{x,y,...a},p);e.textContent=s;return e};
+const tip=$('tip');
+function hover(e,s){e.addEventListener('pointermove',v=>{tip.textContent=typeof s==='function'?s(v):s;tip.style.display='block';const w=tip.offsetWidth,h=tip.offsetHeight;tip.style.left=Math.max(4,Math.min(innerWidth-w-8,v.clientX+14))+'px';tip.style.top=(v.clientY+h+20>innerHeight?v.clientY-h-12:v.clientY+16)+'px'});e.addEventListener('pointerleave',()=>tip.style.display='none')}
+function choose(e,t,label){if(!t)return;e.setAttribute('class','hit');e.setAttribute('tabindex',0);e.setAttribute('role','button');e.setAttribute('aria-label',label);const go=()=>{sel=t;render()};e.addEventListener('click',go);e.addEventListener('keydown',v=>{if(v.key==='Enter'||v.key===' '){v.preventDefault();go()}})}
+const nice=(lo,hi,n)=>{if(!(hi>lo))hi=lo+1;const s=(hi-lo)/n,m=10**Math.floor(Math.log10(s)),k=[1,2,2.5,5,10].find(q=>q*m>=s)*m,o=[];for(let v=Math.ceil(lo/k-1e-9)*k;v<=hi+k*1e-6;v+=k)o.push(+v.toPrecision(12));return o};
+const logt=(lo,hi)=>{const o=[];for(let e=Math.floor(Math.log10(lo));e<=Math.log10(hi)+1e-9;e++)if(10**e>=lo*.999)o.push(10**e);return o};
+function plot(id,{h=290,x,y,l=56,r=14,b=44,draw}){
+  const box=$(id);box.replaceChildren();const W=box.clientWidth||400,g=el('svg',{height:h,viewBox:`0 0 ${W} ${h}`},box),t=22;
+  const mk=(a,p,q)=>{const f=a.log?Math.log10:v=>v,A=f(a.d[0]),B=f(a.d[1])||0;return v=>p+(f(a.log?Math.max(v,a.d[0]):v)-A)/((B-A)||1)*(q-p)};
+  const X=mk(x,l,W-r),Y=mk(y,h-b,t);
+  const yt=y.ticks||(y.log?logt(...y.d):nice(...y.d,5)),xt=x.ticks||(x.log?logt(...x.d):nice(...x.d,W<420?4:6));
+  for(const v of yt){el('line',{x1:l,x2:W-r,y1:Y(v),y2:Y(v),stroke:'var(--grid)'},g);text(g,l-7,Y(v)+4,(y.f||num)(v),{'text-anchor':'end'})}
+  for(const v of xt)text(g,X(v),h-b+18,(x.f||num)(v),{'text-anchor':'middle'});
+  el('line',{x1:l,x2:W-r,y1:h-b,y2:h-b,stroke:'var(--rule)'},g);
+  text(g,l,12,y.t);text(g,W-r,h-5,x.t,{'text-anchor':'end'});draw(g,X,Y,W,h-b,t,l,W-r);return g}
+const line=(g,p,a,x={})=>el('polyline',{points:p.map(q=>q.join()).join(' '),fill:'none',stroke:css(a),'stroke-width':2,'stroke-linejoin':'round',...(ARM[a].h||ARM[a].q?{'stroke-dasharray':ARM[a].h?'5 4':'2 4'}:{}),...x},g);
+function dot(g,x,y,a,s,t,big){const on=sel&&t&&confKey(sel)===confKey(t);if(on||big)el('circle',{cx:x,cy:y,r:9,fill:'none',stroke:on?'var(--ink)':css(a),'stroke-width':on?2.5:1.5},g);const m={fill:ARM[a].h?'var(--panel)':css(a),stroke:ARM[a].h?css(a):'var(--panel)','stroke-width':2};ARM[a].q?el('rect',{x:x-5,y:y-5,width:10,height:10,transform:`rotate(45 ${x} ${y})`,...m},g):el('circle',{cx:x,cy:y,r:5,...m},g);const q=el('circle',{cx:x,cy:y,r:14,fill:'transparent'},g);hover(q,s);choose(q,t,s.replace(/\n/g,', '))}
+const confKey=t=>{for(const c of C)if(c.all.includes(t))return c.key};
+const mid=c=>{const m=get(c,t=>t.elapsed_s);return [...c.good].sort((a,b)=>Math.abs(a.elapsed_s-m)-Math.abs(b.elapsed_s-m))[0]};
+const top_=(v,p=1.08)=>Math.max(...v.filter(Number.isFinite),1e-9)*p;
+function none(id,s='Not measured in this run.'){const p=document.createElement('p');p.className='note';p.textContent=s;$(id).replaceChildren(p)}
+// Generic lines by collector: cs grouped by arm, x from fx, y from fy
+function lines(id,cs,{fx,fy,x,y,name=c=>'',h,extra,ring}){
+  cs=cs.filter(c=>get(c,fy)!=null);if(!cs.length)return none(id);
+  const xs=cs.map(c=>fx(c)),yr=cs.flatMap(c=>range(c,fy));
+  plot(id,{h,x:{d:[Math.min(...xs),Math.max(...xs)],...x},y:{d:[0,top_(yr)],...y},l:x.l||56,draw(g,X,Y,...R){
+    extra&&extra(g,X,Y,...R);
+    for(const a of ORDER){const s=cs.filter(c=>c.arm===a).sort((p,q)=>fx(p)-fx(q));if(!s.length)continue;
+      const P=s.filter(c=>!ring||!ring(c)).map(c=>[X(fx(c)),Y(get(c,fy))]);if(P.length>1)line(g,P,a);
+      for(const c of s){const w=range(c,fy),px=X(fx(c));el('line',{x1:px,x2:px,y1:Y(w[0]),y2:Y(w[1]),stroke:css(a),'stroke-width':1.5,opacity:.6},g);
+        dot(g,px,Y(get(c,fy)),a,`${ARM[a].n}${name(c)}\n${y.t}: ${(y.f||num)(get(c,fy))}  (${(y.f||num)(w[0])} to ${(y.f||num)(w[1])})${c.failed?`\n${c.failed} of ${c.all.length} trials failed`:''}`,mid(c),ring&&ring(c))}}}})}
+function table(id,cols,rows){const t=document.createElement('table'),h=t.createTHead().insertRow();for(const c of cols){const e=document.createElement('th');e.textContent=c;h.append(e)}const b=t.createTBody();
+  for(const r of rows){const R=b.insertRow();r.forEach((v,i)=>{const d=R.insertCell();if(i===0){d.className='name';if(ARM[v]){const s=document.createElement('span');s.className='dot'+(ARM[v].h?' h':ARM[v].q?' q':'');s.style.setProperty('--c',css(v));d.append(s,ARM[v].n);return}}d.textContent=v??'n/a'})}
+  $(id).replaceChildren(t)}
+function options(id,o,v){const s=$(id);if(!s.options.length){for(const [k,n] of o)s.add(new Option(n,k));if(v!=null)s.value=v;s.onchange=render}return s.value}
+// ---- view 1
+const CAPS={capacity:['Live-set replacement',c=>c.float_mb?` with ${c.float_mb} MiB float`:', default policy'],arrays:['1 MiB arrays, by thread count',c=>`, ${c.threads} threads`],compile:['Compiling new functions',()=>''],fragment:['Mixed sizes and lifetimes',c=>`, ${c.opts.deaths} deaths`]};
+function capacity(){const w=options('capw',Object.entries(CAPS).filter(([k])=>C.some(c=>c.suite===k)).map(([k,v])=>[k,v[0]])),cs=pick(w).filter(c=>c.good.length&&get(c,t=>t.mem.mean_mb)!=null);if(!cs.length)return none('cap');
+  const fx=t=>t.mem.mean_mb,fy=t=>t.ops_per_s,xs=cs.flatMap(c=>range(c,fx)),ys=cs.flatMap(c=>range(c,fy));
+  plot('cap',{h:340,l:64,x:{d:[Math.min(...xs)*.95,Math.max(...xs)*1.04],t:'Mean resident memory, MiB'},y:{d:[0,top_(ys)],t:'Operations per second'},draw(g,X,Y){
+    for(const a of ORDER){const s=cs.filter(c=>c.arm===a),f=s.filter(c=>w!=='capacity'||c.float_mb).sort((p,q)=>(p.float_mb||p.threads)-(q.float_mb||q.threads));
+      if(f.length>1&&w!=='fragment')line(g,f.map(c=>[X(get(c,fx)),Y(get(c,fy))]),a);
+      for(const c of s){const px=X(get(c,fx)),py=Y(get(c,fy)),rx=range(c,fx),ry=range(c,fy);el('path',{d:`M${X(rx[0])} ${py}H${X(rx[1])}M${px} ${Y(ry[0])}V${Y(ry[1])}`,stroke:css(a),opacity:.6,'stroke-width':1.5},g);
+        dot(g,px,py,a,`${ARM[a].n}${CAPS[w][1](c)}\n${num(get(c,fy),0)} ops/s\n${num(get(c,t=>t.cpu_us_per_op),1)} µs CPU per op\nmemory ${num(get(c,fx),0)} MiB mean, ${num(get(c,t=>t.mem.peak_mb),0)} peak${c.failed?`\n${c.failed} trials failed`:''}`,mid(c),w==='capacity'&&!c.float_mb)}}}})}
+function survival(){const d=options('dem',[...new Set(pick('service').map(c=>c.opts.demand))].sort((a,b)=>a.split(':')[1]-b.split(':')[1]).map(k=>[k,num(k.split(':')[1])+' MB/s']),'0:1200');
+  const k=options('cls',[['all','All'],['alloc','Allocating'],['mutate','Pointer-mutating'],['compute','Neither'],['frame','60 Hz frames']]);
+  const cs=pick('service',c=>c.opts.demand===d&&c.good.length);if(!cs.length)return none('surv');const rec=t=>k==='all'?t.lat.all:t.lat.classes[k];
+  plot('surv',{h:340,x:{log:1,d:[.1,1000],t:'Delay, ms',f:v=>num(v,1)},y:{log:1,d:[1e-4,1],t:'Still waiting',f:v=>num(v*100,2)+'%'},draw(g,X,Y,W,B,T,L,R){
+    el('line',{x1:X(16.667),x2:X(16.667),y1:T,y2:B,stroke:'var(--mark)','stroke-width':1.5},g);
+    const cv=cs.map(c=>[c,head.delays_ms.map((_,i)=>c.good.reduce((s,t)=>s+rec(t).waiting[i]*rec(t).due,0)/c.good.reduce((s,t)=>s+rec(t).due,0))]);
+    for(const [c,v] of cv){const p=[];v.forEach((q,i)=>{if(q>0)p.push([X(head.delays_ms[i]),Y(q)])});line(g,p,c.arm)}
+    const z=el('rect',{x:L,y:T,width:R-L,height:B-T,fill:'transparent'},g);hover(z,e=>{const q=(e.clientX-g.getBoundingClientRect().left-L)/(R-L),i=Math.max(0,Math.min(head.delays_ms.length-1,Math.round(q*(head.delays_ms.length-1))));return `After ${num(head.delays_ms[i],2)} ms, still waiting:\n`+cv.map(([c,v])=>`${ARM[c.arm].n}: ${num(v[i]*100,3)}%`).join('\n')})}});
+  $('outnote').textContent=`Service at ${num(d.split(':')[1])} MB/s of offered background churn: ${num(cs[0].rate)} requests/s plus a 60 Hz frame, 128 MiB live, 8 CPUs. ${cs[0].all.length>1?`Medians over ${cs[0].all.length} trials, except the largest delay, longest run and unfinished, which are the worst of them.`:'One trial per collector.'} Click a row to open its trial below.`;
+  table('outcomes',['Collector','Churn completed','Mean ms','p50','p99','p99.9','Largest','Late (>16.7 ms)','Longest run of late frames','Unfinished','CPU s per s','Collector active, thread-s','Memory mean / peak MiB','World stopped','Foreground GC wait, ms','of it outside pauses'],cs.map(c=>{const m=f=>get(c,f);return [c.arm,pct(m(t=>t.background_done_share)),num(m(t=>rec(t).mean),2),num(m(t=>rec(t).p50),2),num(m(t=>rec(t).p99),1),num(m(t=>rec(t).p999),1),num(range(c,t=>rec(t).max)?.[1],1),pct(m(t=>rec(t).miss[2])),num(range(c,t=>t.lat.frame_miss_run)[1],0),num(range(c,t=>rec(t).pending)[1],0),num(m(t=>t.cpu_s/t.elapsed_s),2),num(m(t=>t.gc.active_s),2),num(m(t=>t.mem.mean_mb),0)+' / '+num(m(t=>t.mem.peak_mb),0),pct(m(t=>t.gc.stopped_share)),num(m(t=>t.gc.waits.foreground.total_ms),0),num(m(t=>t.gc.waits.foreground.outside_pause_ms),0)]}));
+  const T=$('outcomes').querySelectorAll('tbody tr');cs.forEach((c,i)=>{const r=T[i];r.style.cursor='pointer';r.tabIndex=0;r.onclick=()=>{sel=mid(c);render()};r.onkeydown=e=>{if(e.key==='Enter')r.onclick()}})}
+function loads(){lines('load',pick('load'),{fx:c=>c.rate,fy:t=>t.lat.all.miss[2],x:{t:'Offered requests per second',d:[0,2500]},y:{t:'Late or unfinished',f:v=>num(v*100,2)+'%'},name:c=>`, ${c.rate}/s`,h:330})}
+function worst(){const t=sel&&sel.worst?sel:null;if(!t){$('worstnote').textContent='';return none('worst','The selected trial has no foreground events. Pick one from Responsiveness or Sustainable load.')}
+  const w=t.worst,[a,b]=w.window;$('worstnote').textContent=`${b-a|0} ms around the event with the longest delay. Bars run from scheduled arrival to completion; the dark part is service.`;
+  plot('worst',{h:330,l:104,x:{d:[0,b-a],t:'ms'},y:{d:[0,1],ticks:[],t:''},draw(g,X,Y,W,B,T,L,R){const cx=v=>Math.max(L,Math.min(R,X(v-a))),row=(y,h,iv,f,s)=>{for(const i of iv){const p=cx(i[0]),q=cx(i[1]??b);const e=el('rect',{x:p,y,width:Math.max(1,q-p),height:h,fill:f},g);hover(e,s(i))}};
+    const c=css(t.arm);let y=T+2;const lab=s=>text(g,L-8,y+11,s,{'text-anchor':'end'});
+    lab('World stopped');row(y,14,w.pauses.map(p=>[p[0],p[2],p[1],p[3]]),'var(--mark)',i=>`${i[3]}\n${num(i[1]-i[0],2)} ms, ${num(i[2]-i[0],3)} ms to stop`);y+=22;
+    lab('Marking');row(y,14,w.marking,c,i=>`concurrent marking, ${num(i[1]-i[0],1)} ms`);y+=22;
+    lab('Foreground wait');row(y,14,w.fg_wait,'var(--mute)',i=>`waiting for GC ${num(i[1]-i[0],2)} ms`);y+=22;
+    w.bg_wait.forEach((v,k)=>{lab('Thread '+(k+1)+' wait');row(y,14,v,'var(--mute)',i=>`waiting for GC ${num(i[1]-i[0],2)} ms`);y+=20});y+=6;lab('Events');
+    const n=w.events.length,s=Math.min(8,(B-y-4)/Math.max(1,n));
+    for(const e of w.events){const s0=cx(e[0]),q=cx(e[2]??b),r=el('rect',{x:s0,y,width:Math.max(1.5,q-s0),height:Math.max(.4,s-.5),fill:'var(--rule)'},g);if(e[1]!=null)el('rect',{x:cx(e[1]),y,width:Math.max(1.5,q-cx(e[1])),height:Math.max(.4,s-.5),fill:'var(--ink)','pointer-events':'none'},g);hover(r,`${head.classes[e[3]]}: ${e[2]==null?'unfinished':num(e[2]-e[0],2)+' ms'}`);y+=s}}})}
+// ---- view 2
+function trace(){const t=sel,z=t&&t.cycles;if(!z||!z.length){none('trace','The selected trial has no complete collection cycle.');return none('split','')}
+  const X0=t.elapsed_s*1000,all=z.flatMap(c=>[c[2],c[3],c[4],c[7]]).filter(v=>v!=null),hi=top_(all,1.15);
+  plot('trace',{h:360,x:{d:[0,X0],t:'ms since measurement began'},y:{d:[0,hi],t:'MiB'},draw(g,X,Y,W,B,T){
+    const c=css(t.arm);
+    const want=z.filter(q=>q[5]!=null).map(q=>[X(q[8]),Math.max(T-4,Y(q[5]))]);if(want.length>1)el('polyline',{points:want.map(p=>p.join()).join(' '),fill:'none',stroke:'var(--mark)','stroke-width':1.5,'stroke-dasharray':'2 4'},g);
+    const goal=[];z.forEach((q,i)=>{if(q[7]!=null){goal.push([X(q[8]),Y(q[7])]);goal.push([X(z[i+1]?.[8]??X0),Y(q[7])])}});el('polyline',{points:goal.map(p=>p.join()).join(' '),fill:'none',stroke:'var(--ink)','stroke-width':1.5},g);
+    const thinned=z.length>=119;let p=[];z.forEach(q=>{p.push([X(q[0]),Y(q[3]??0)]);p.push([X(q[8]),Y(q[4]??0)]);if(q[6]!=null&&!thinned)p.push([X(q[8]),Y(q[6])])});el('polyline',{points:p.map(s=>s.join()).join(' '),fill:'none',stroke:c,'stroke-width':2},g);
+    if(thinned)el('polyline',{points:z.filter(q=>q[6]!=null).map(q=>[X(q[8]),Y(q[6])].join()).join(' '),fill:'none',stroke:c,'stroke-width':1.5,opacity:.55},g);
+    for(const q of z){const e=el('rect',{x:X(q[0])-5,y:T,width:10,height:B-T,fill:'transparent'},g);hover(e,`${q[9]} at ${num(q[0],0)} ms\nstarted at ${num(q[3])} MiB, ended at ${num(q[4])}\nlive after ${num(q[6])}\ngoal in force ${num(q[2])}, next ${num(q[7])}\nheuristic asked for ${num(q[5])}`)}}});
+  const lg=document.createElement('div');lg.className='legend';for(const [n,s] of [['Occupancy',css(t.arm)],['Goal','var(--ink)'],['Goal asked for, before limits (off scale if above)','var(--mark)']]){const q=document.createElement('span'),i=document.createElement('i');i.style.setProperty('--c',s);q.append(i,n);lg.append(q)}$('trace').append(lg);
+  const v=t.gc,box=document.createElement('div');const rows=[['Live after a cycle (L)',v.live_mb],['Goal (M)',v.goal_mb],['Occupancy at start (S)',v.start_mb],['Runway left at start (M − S)',v.runway_mb],['Slack left at the end',v.slack_mb],['Worst overshoot of the goal',v.overshoot_max_mb],['Goal the heuristic asked for',v.desired_mb]];
+  $('split').replaceChildren(box);box.id='splitb';table('splitb',['Median, MiB',''],rows.map(([a,b])=>[a,num(b)]));
+  const n=document.createElement('p');n.className='note';n.style.marginTop='10px';n.textContent=`${num(v.cycles)} cycles, ${num(v.pauses)} pauses. A limit overrode the heuristic in ${pct(v.limited_share)} of cycles. World stopped ${pct(v.stopped_share)} of the time, resident memory ${num(t.mem?.mean_mb,0)} MiB on average.`;$('split').append(n)}
+function envelope(){const cs=pick('envelope');if(!cs.length)return none('env');const arms=ORDER.filter(a=>cs.some(c=>c.arm===a)),fl=[...new Set(cs.map(c=>c.float_mb))].sort((a,b)=>a-b),gt=[...new Set(cs.map(c=>c.gcthreads))].sort((a,b)=>a-b);
+  const box=$('env');box.replaceChildren();const W=box.clientWidth,cols=W<760?1:3,w=(W-(cols-1)*24)/cols;box.style.cssText=`display:grid;grid-template-columns:repeat(${cols},minmax(0,1fr));gap:24px`;
+  for(const a of arms){const d=document.createElement('div');box.append(d);const L=46,ch=46,cw=(w-L)/fl.length,g=el('svg',{height:ch*gt.length+66,viewBox:`0 0 ${w} ${ch*gt.length+66}`},d);text(g,0,14,ARM[a].n,{style:'fill:var(--ink);font-weight:700;font-size:15px'});
+    gt.forEach((n,i)=>{text(g,L-8,26+ch*i+ch/2+5,n+(i?'':' thr'),{'text-anchor':'end'});fl.forEach((f,j)=>{const c=cs.find(c=>c.arm===a&&c.float_mb===f&&c.gcthreads===n);if(!c)return;const v=get(c,t=>t.background_done_share),p=get(c,t=>t.lat.all.p99),miss=get(c,t=>t.lat.all.miss[2]);const x=L+cw*j,y=26+ch*i,r=el('rect',{x:x+1,y:y+1,width:cw-2,height:ch-2,fill:`color-mix(in oklab, #1757ac ${v==null?0:Math.round(8+Math.max(0,v-.2)/.8*92)}%, var(--soft))`,stroke:sel&&confKey(sel)===c.key?'var(--ink)':'none','stroke-width':3},g);
+      text(g,x+cw/2,y+ch/2+5,p==null?'failed':num(p,p<10?1:0),{'text-anchor':'middle','pointer-events':'none',style:`fill:${v>.55?'#fff':'var(--ink)'};font-size:15px`});const s=`${ARM[a].n}, ${f} MiB float, ${n} threads\nchurn completed ${pct(v)}\np99 ${num(p,1)} ms, late ${pct(miss)}\nCPU ${num(get(c,t=>t.cpu_s/t.elapsed_s),2)} cores\nmemory ${num(get(c,t=>t.mem.mean_mb),0)} MiB`;hover(r,s);choose(r,mid(c),s)})});
+    fl.forEach((f,j)=>text(g,L+cw*(j+.5),26+ch*gt.length+17,f,{'text-anchor':'middle'}));text(g,w,26+ch*gt.length+36,'Float, MiB',{'text-anchor':'end'})}}
+const TM={wait:['Wait outside pauses, ms per background thread',t=>t.gc.waits.background.outside_pause_ms],p99:['p99 latency, ms',t=>t.lat.all.p99],runway:['Runway left when marking starts, MiB',t=>t.gc.runway_mb],slack:['Slack at the end of a cycle, MiB',t=>t.gc.slack_mb],cycles:['Collections',t=>t.gc.cycles],churn:['Churn completed',t=>t.background_done_share]};
+function trigger(){const m=TM[options('trigm',Object.entries(TM).map(([k,v])=>[k,v[0]]),'wait')],cs=pick('trigger').filter(c=>get(c,m[1])!=null);if(!cs.length)return none('trig');
+  const ys=cs.flatMap(c=>range(c,m[1])),lo=Math.min(0,...ys);plot('trig',{h:310,x:{d:[-.12,1],ticks:[-.05,.1,.25,.5,.75,.9],f:v=>v<0?'built-in':num(v*100,0)+'%',t:'Float used before marking starts'},y:{d:[lo*1.05,top_(ys)],t:m[0]},draw(g,X,Y,W,B,T,L,R){if(lo<0)el('line',{x1:L,x2:R,y1:Y(0),y2:Y(0),stroke:'var(--ink)'},g);
+    for(const live of [64,256]){const s=cs.filter(c=>c.opts.live===live).sort((a,b)=>(a.trigger??-1)-(b.trigger??-1)),px=c=>X(c.trigger??-.05),P=s.filter(c=>c.trigger!=null).map(c=>[px(c),Y(get(c,m[1]))]);line(g,P,'cimmix',live===64?{'stroke-dasharray':'5 4'}:{});if(P.length)text(g,P[P.length-1][0]+4,P[P.length-1][1]-12,live+' MiB live',{'text-anchor':'middle'});
+      for(const c of s)dot(g,px(c),Y(get(c,m[1])),'cimmix',`${live} MiB live, trigger ${c.trigger==null?'built-in':pct(c.trigger)}\n${m[0]}: ${num(get(c,m[1]),2)}\nlate ${pct(get(c,t=>t.lat.all.miss[2]))}`,mid(c))}}})}
+function twoheaps(){const by=new Map;for(const t of trials)if(t.suite==='twoheaps'&&t.pair){const k=t.pair;by.has(k)||by.set(k,[]);by.get(k).push(t)}
+  const pts=[...by.values()].filter(p=>p.length===2&&p.every(ok)).map(p=>{const s=p.find(t=>t.heap==='small busy'),l=p.find(t=>t.heap!=='small busy');return {arm:s.arm,f:s.float_mb,v:0,s,l,w:(s.gc.pause_work?.working_ms??0)+(l.gc.pause_work?.working_ms??0)+(s.gc.concurrent_work?.working_ms??0)+(l.gc.concurrent_work?.working_ms??0)}});if(!pts.length)return none('two');
+  const f=[...new Set(pts.map(p=>p.f))].sort((a,b)=>a-b),val=(a,x)=>median(pts.filter(p=>p.arm===a&&p.f===x).map(p=>p.w/1000)),rule=512*Math.sqrt(48*2500)/(Math.sqrt(48*2500)+Math.sqrt(384*250));
+  plot('two',{h:310,x:{d:[40,470],ticks:f,t:'Float given to the small busy heap, MiB'},y:{d:[0,top_(pts.map(p=>p.w/1000))],t:'Collection work, both heaps, CPU s'},draw(g,X,Y,W,B,T){el('line',{x1:X(rule),x2:X(rule),y1:B-10,y2:B,stroke:'var(--mark)','stroke-width':3},g);
+    for(const a of ORDER){const s=f.filter(x=>val(a,x)!=null);if(!s.length)continue;line(g,s.map(x=>[X(x),Y(val(a,x))]),a);for(const x of s){const q=pts.filter(p=>p.arm===a&&p.f===x),z=q[q.length>>1];dot(g,X(x),Y(val(a,x)),a,`${ARM[a].n}: ${x} / ${512-x} MiB\ncollection work ${num(val(a,x),2)} CPU s\ncollections ${num(median(q.map(p=>p.s.gc.cycles)))} small, ${num(median(q.map(p=>p.l.gc.cycles)))} large\np99 ${num(median(q.map(p=>p.s.lat.all.p99)),1)} ms small, ${num(median(q.map(p=>p.l.lat.all.p99)),1)} large\nmemory ${num(median(q.map(p=>p.s.mem.mean_mb+p.l.mem.mean_mb)),0)} MiB together`,z.s)}}}})}
+// ---- #65852
+function pr(){const cs=pick('arrays',c=>c.arm.startsWith('stock')),o={fx:c=>c.threads,name:c=>`, ${c.threads} threads`,h:270},x={t:'Threads',d:[0,8.6],ticks:[1,4,8]};
+  lines('p1',cs,{...o,x,fy:t=>t.ops_per_s/1000,y:{t:'Thousand arrays/s'}});lines('p2',cs,{...o,x,fy:t=>t.gc.pulled_down_share,y:{t:'Share of cycles',d:[0,1.05],ticks:[0,.25,.5,.75,1],f:v=>num(v*100,1)+'%'}});lines('p3',cs,{...o,x,fy:t=>t.gc.goal_mb,y:{t:'MiB'}});
+  const n=+options('mmt',[1,4,8].map(v=>[v,v]),4),ms=pick('arrays',c=>c.threads===n&&!c.arm.startsWith('stock')).sort((a,b)=>a.arm.slice(0,3).localeCompare(b.arm.slice(0,3))*-1);
+  table('mmtk',['Build','Arrays/s','Range','Goal, MiB','Heuristic asked for','Limit allowed','Goal pulled below heap','Median pause, ms','World stopped','Memory mean / peak MiB','Failed'],ms.map(c=>{const m=f=>get(c,f),r=range(c,t=>t.ops_per_s);return [c.arm,num(m(t=>t.ops_per_s),0),r?`${num(r[0],0)} to ${num(r[1],0)}`:null,num(m(t=>t.gc.goal_mb),0),num(m(t=>t.gc.desired_mb),0),num(m(t=>t.gc.allowed_mb),0),pct(m(t=>t.gc.pulled_down_share)),num(m(t=>t.gc.pause_ms.p50),1),pct(m(t=>t.gc.stopped_share)),num(m(t=>t.mem.mean_mb),0)+' / '+num(m(t=>t.mem.peak_mb),0),`${c.failed} of ${c.all.length}`]}))}
+// ---- view 3
+const coll=t=>(t.gc.pause_work.working_ms+(t.gc.concurrent_work?.working_ms||0))/t.gc.cycles;
+function collection(){const T=pick('tracing');lines('cpuwork',T.filter(c=>c.gcthreads===4&&c.opts.shape==null&&c.opts.live>0),{fx:c=>c.opts.live,fy:coll,x:{t:'Live heap, MiB',d:[0,400]},y:{t:'Working CPU ms per cycle'},name:c=>`, ${c.opts.live} MiB live`,h:310});
+  const s=options('shape',[['wide','Wide: many small trees'],['narrow','Narrow: three long chains']]);lines('scale',T.filter(c=>c.opts.live===128&&(c.opts.shape||'wide')===s),{fx:c=>c.gcthreads,fy:t=>t.gc.pause_ms.p50,x:{t:'Collector threads',d:[.7,4.3],ticks:[1,2,4]},y:{t:'Median pause, ms'},name:c=>`, ${c.gcthreads} threads`,h:270});
+  const cases={'live 0':['Nothing live: synchronization only',c=>c.suite==='tracing'&&c.opts.live===0]};for(const l of [32,128,384])for(const n of [1,2,4])cases[`${l}/${n}`]=[`${l} MiB live, ${n} thread${n>1?'s':''}`,c=>c.suite==='tracing'&&c.opts.live===l&&c.gcthreads===n&&!c.opts.shape];
+  cases.arrays=['1 MiB arrays, 8 threads',c=>c.suite==='arrays'&&c.threads===8&&!/counted/.test(c.arm)];cases.service=['Service at 1,200 MB/s',c=>c.suite==='service'&&c.opts.demand==='0:1200'];
+  const k=options('schedc',Object.entries(cases).map(([a,b])=>[a,b[0]]),'live 0'),cs=C.filter(cases[k][1]).filter(c=>c.good.length).sort((a,b)=>ORDER.indexOf(a.arm)-ORDER.indexOf(b.arm));if(!cs.length)return none('sched');
+  const w=f=>t=>t.gc.pause_work&&f(t.gc.pause_work),rows=cs.map(c=>{const n=get(c,t=>t.gc.pause_work?.windows);const per=f=>get(c,t=>t.gc.pause_work&&f(t.gc.pause_work)/t.gc.pause_work.windows);return {c,work:per(p=>p.working_ms),search:per(p=>p.searching_ms),park:per(p=>p.parked_ms),n}});
+  const mx=Math.max(...rows.map(r=>r.work+r.search+r.park));const box=$('sched');box.replaceChildren();
+  const lg=document.createElement('div');lg.className='legend';for(const [n,o] of [['Working',1],['Searching',.5],['Parked',.18]]){const q=document.createElement('span'),i=document.createElement('i');i.style.setProperty('--c','var(--ink)');i.style.opacity=o;i.style.borderRadius=0;q.append(i,n);lg.append(q)}box.append(lg);
+  for(const r of rows){const d=document.createElement('div'),sum=r.work+r.search+r.park;d.append(`${ARM[r.c.arm].n}: ${num(sum*1000,0)} µs of thread-time per pause, ${pct(r.work/sum)} working`);const b=document.createElement('div');b.className='bar';b.tabIndex=0;for(const [v,o,n] of [[r.work,1,'working'],[r.search,.5,'searching'],[r.park,.18,'parked']]){const i=document.createElement('i');i.style.cssText=`width:${v/mx*100}%;background:${css(r.c.arm)};opacity:${o}`;hover(i,`${n}: ${num(v*1000,1)} µs per pause (${pct(v/sum)})`);b.append(i)}d.append(b);box.append(d)}
+  table('schedt',['Collector','Request to arming, p50 / p99 µs','Arming to all stopped, p50 / p99 µs','Pause p50, µs','Fully idle per pause, µs','All-parked handoffs per pause','Handoff bookkeeping per pause, µs','Work items per pause','Mean item, µs','Effective parallelism','Concurrent phase working'],cs.map(c=>{const m=f=>get(c,f),u=v=>v==null?'n/a':num(v*1000,1),p=t=>t.gc.pause_work;return [c.arm,u(m(t=>t.gc.request_to_arm_ms.p50))+' / '+u(m(t=>t.gc.request_to_arm_ms.p99)),u(m(t=>t.gc.to_safe_ms.p50))+' / '+u(m(t=>t.gc.to_safe_ms.p99)),u(m(t=>t.gc.pause_ms.p50)),u(m(t=>p(t).nobody_ms/p(t).windows)),num(m(t=>p(t).handoffs_per_window)),u(m(t=>p(t).handoff_ms==null?null:p(t).handoff_ms/p(t).windows)),num(m(t=>p(t).items_per_window)),num(m(t=>p(t).item_us)),num(m(t=>p(t).parallelism),2),pct(m(t=>t.gc.concurrent_work?t.gc.concurrent_work.working_ms/t.gc.concurrent_work.capacity_ms:null))]}));
+  table('kinds',['Collector','Kind','Pauses','p50 ms','Longest ms'],cs.flatMap(c=>{const ks=[...new Set(c.good.flatMap(t=>Object.keys(t.gc.by_kind)))];return ks.map(q=>[c.arm,q,num(get(c,t=>t.gc.by_kind[q]?.n),0),num(get(c,t=>t.gc.by_kind[q]?.p50),3),num(range(c,t=>t.gc.by_kind[q]?.max)?.[1],2)])}));
+  const sv=C.filter(c=>c.arm==='cimmix'&&c.suite==='service').sort((a,b)=>a.opts.demand.split(':')[1]-b.opts.demand.split(':')[1]);const pr=[];for(const k of ['alloc','mutate','compute']){const q=[],m=[];let n=0;for(const c of [...sv,...pick('trigger')])for(const t of c.good){const x=t.lat.classes[k];if(x&&x.service_marking_n>=8&&x.service_quiet_n>=8){q.push(x.service_marking_ms/x.service_quiet_ms);m.push(x.service_quiet_ms);n+=x.service_marking_n}}pr.push([{alloc:'Allocating',mutate:'Pointer-mutating',compute:'Neither'}[k],num(median(m),3),q.length?num(median(q),2)+'×':'n/a',num(n,0),q.length])}
+  table('probe',['Request','Quiet, ms','During marking','Marking samples','Trials'],pr);
+  const G=pick('generational'),ks=[];for(const m of [0,200])for(const s of [.02,.2,.8])ks.push([m,s]);table('gen',['Collector',...ks.map(([m,s])=>`${num(s*100)}% survive${m?', mutating':''}`)],ORDER.filter(a=>G.some(c=>c.arm===a)).map(a=>[a,...ks.map(([m,s])=>{const c=G.find(c=>c.arm===a&&c.opts.mutations===m&&c.opts.survive===s);return c?`${num(get(c,t=>t.ops_per_s),0)}/s, ${num(get(c,t=>t.cpu_us_per_op),0)} µs`:'n/a'})]))}
+function quality(){table('over',['Collector','Off, ops/s','On, ops/s','Difference','Trial spread'],ORDER.filter(a=>C.some(c=>c.suite==='overhead'&&c.arm===a)).map(a=>{const q=v=>C.find(c=>c.suite==='overhead'&&c.arm===a&&c.opts.trace===v),x=q(0),y=q(1),f=t=>t.ops_per_s,A=get(x,f),B=get(y,f),r=range(x,f);return [a,num(A,0),num(B,0),pct(B/A-1),pct((r[1]-r[0])/A)]}));
+  const f=trials.filter(t=>t.failure),n=trials.filter(t=>t.foreign>.25),l=trials.filter(t=>t.gc&&t.gc.lost_events>0),s=trials.map(t=>t.lat?.sender_p99_ms).filter(v=>v!=null).sort((a,b)=>a-b);
+  table('qual',['Check',''],[['Trials',num(trials.length)],['Failed or crashed',num(f.length)],['Other processes used over 25% of the pinned CPUs',num(n.length)],['Interference on pinned CPUs, median and worst',pct(median(trials.map(t=>t.foreign)))+' / '+pct(Math.max(...trials.map(t=>t.foreign||0)))],['Load on their SMT siblings, median',pct(median(trials.map(t=>t.sibling)))],['Lost trace events',num(l.length)],['Event sender lateness, median trial p99',num(median(s),3)+' ms'],['Worst trial p99',num(s[s.length-1],3)+' ms']]);
+  if(f.length){const d=document.createElement('details'),m=document.createElement('summary');m.textContent='Failed trials';d.append(m,f.map(t=>`${t.id} (${ARM[t.arm].n}): ${t.failure}`).join('; '));$('qual').append(d)}}
+function banner(){const t=sel,b=$('sel');b.replaceChildren();if(!t)return;const s=document.createElement('b');s.textContent=ARM[t.arm].n;b.append('Selected ',s);for(const v of [t.id,`${t.threads} worker + 1 foreground thread, ${t.gcthreads} collector threads`,t.float_mb?`${t.float_mb} MiB float`:'default goal policy',t.trigger!=null?`trigger ${pct(t.trigger)}`:'',t.rate?`${t.rate} requests/s`:'',`${num(t.gc?.pauses)} pauses, longest ${num(t.gc?.pause_ms?.max,2)} ms`]){if(!v)continue;const e=document.createElement('span');e.textContent=v;b.append(e)}}
+function render(){for(const f of [banner,capacity,survival,loads,worst,trace,envelope,trigger,twoheaps,pr,collection,quality])try{f()}catch(e){console.error(f.name,e)}}
+for(const a of ORDER.filter(a=>!/counted|fixed/.test(a))){const s=document.createElement('span'),i=document.createElement('i');i.style.setProperty('--c',css(a));i.className=ARM[a].h?'h':ARM[a].q?'q':'';s.append(i,ARM[a].n);$('legend').append(s)}
+{const c=pick('service',c=>c.arm==='cimmix'&&c.opts.demand==='0:1200')[0]||C.find(c=>c.good.length);sel=c&&mid(c)}
+render();let width=innerWidth;addEventListener('resize',()=>{if(innerWidth!==width){width=innerWidth;render()}});document.fonts?.ready.then(render);
+}
+</script></body></html>
