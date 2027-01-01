@@ -557,14 +557,13 @@ public:
     virtual ~ROAllocator() JL_NOTSAFEPOINT {}
     // Copy the content of `allocations` from their write address to their
     // runtime address, if the two differ. Unlike `finalize`, this only touches
-    // memory that belongs to the given allocations, so it is safe to call while
-    // other allocations are still writing to the shared blocks.
+    // memory that belongs to the given allocations.
     virtual void flush(ArrayRef<Allocation> allocations) JL_NOTSAFEPOINT
     {
     }
     // Apply the page protections for every block used since the last call.
-    // This may only be called when no allocation is in flight anymore, since
-    // in-flight allocations may still be writing to those blocks.
+    // Only the link that these blocks belong to may call this, once it has
+    // written all of its memory.
     virtual void finalize() JL_NOTSAFEPOINT
     {
         completed.clear();
@@ -793,46 +792,34 @@ get_preferred_allocators() JL_NOTSAFEPOINT
         return {std::make_unique<SelfMemAllocator>(false),
                 std::make_unique<SelfMemAllocator>(true)};
 #endif
-    if (init_shared_map() != -1)
+    // Only once: this is called for every set of blocks, and starting another
+    // shared map would leave the blocks of the earlier sets behind.
+    static intptr_t shared_map = init_shared_map();
+    if (shared_map != -1)
         return {std::make_unique<DualMapAllocator>(false),
                 std::make_unique<DualMapAllocator>(true)};
 #endif
     return {};
 }
 
-// The ROAllocator blocks are shared between all of the allocations that are in
-// flight at the same time, and their page protections can only be applied once
-// none of them is writing to those blocks anymore. `InFlight` counts the
-// allocations that have been handed out but not completed yet, so that the last
-// one to complete applies the protections for the whole batch.
-//
-// A finalization callback must therefore be deferred to the end of the batch if
-// (and only if) the memory it describes is not usable before those protections
-// have been applied, which is the case for executable memory (it is mapped RW
-// while it is being written to). Read-only memory is already at its runtime
-// address once the allocation is flushed, so those callbacks run immediately.
-// That distinction matters: LLVM's ELFDebugObjectPlugin allocates the debug
-// object separately from the LinkGraph it belongs to and then blocks the linker
-// thread inside a post-fixup pass until that (read-only) allocation has been
-// finalized. Deferring it to the end of the batch would deadlock against the
-// LinkGraph's own allocation, which is not finalized until the linker thread
-// gets to run again.
+// No two allocations in flight share blocks. A link stays in flight while its external
+// symbols compile, and code in a block is usable only once nothing writes to the block.
+// A waiting thread also links code for others, so a set per thread is not enough.
 class JLJITLinkMemoryManager : public jitlink::JITLinkMemoryManager {
     using OnFinalizedFunction =
         jitlink::JITLinkMemoryManager::InFlightAlloc::OnFinalizedFunction;
 
-    // A finalization callback along with the allocations it covers.
-    struct PendingFinalize {
-        OnFinalizedFunction OnFinalized;
-        SmallVector<Allocation, 4> Allocs;
+    // The blocks that one allocation in flight writes to.
+    struct BlockSet {
+        std::unique_ptr<ROAllocator> ROAlloc;
+        std::unique_ptr<ROAllocator> ExeAlloc;
+        bool InUse{false};
     };
 
     std::mutex Mutex;
     RWAllocator RWAlloc;
-    std::unique_ptr<ROAllocator> ROAlloc;
-    std::unique_ptr<ROAllocator> ExeAlloc;
-    SmallVector<PendingFinalize> FinalizedCallbacks;
-    uint32_t InFlight{0};
+    // Allocations in flight point to their set, so no set may move.
+    SmallVector<std::unique_ptr<BlockSet>, 0> BlockSets;
 
 public:
     class InFlightAlloc;
@@ -841,8 +828,7 @@ public:
     {
         auto [ROAlloc, ExeAlloc] = get_preferred_allocators();
         if (ROAlloc && ExeAlloc)
-            return std::unique_ptr<JLJITLinkMemoryManager>(
-                new JLJITLinkMemoryManager(std::move(ROAlloc), std::move(ExeAlloc)));
+            return std::unique_ptr<JLJITLinkMemoryManager>(new JLJITLinkMemoryManager());
 
         return cantFail(
             orc::MapperJITLinkMemoryManager::CreateWithMapper<orc::InProcessMemoryMapper>(
@@ -860,111 +846,88 @@ public:
     }
 
 protected:
-    JLJITLinkMemoryManager(std::unique_ptr<ROAllocator> ROAlloc,
-                           std::unique_ptr<ROAllocator> ExeAlloc) JL_NOTSAFEPOINT
-      : ROAlloc(std::move(ROAlloc)), ExeAlloc(std::move(ExeAlloc))
+    JLJITLinkMemoryManager() JL_NOTSAFEPOINT = default;
+
+    // Must be called with `Mutex` held.
+    BlockSet &unusedBlocks() JL_NOTSAFEPOINT
     {
+        for (auto &Blocks : BlockSets)
+            if (!Blocks->InUse)
+                return *Blocks;
+        // `Create` succeeded with the same choice of allocators
+        auto [ROAlloc, ExeAlloc] = get_preferred_allocators();
+        BlockSets.push_back(std::make_unique<BlockSet>());
+        BlockSets.back()->ROAlloc = std::move(ROAlloc);
+        BlockSets.back()->ExeAlloc = std::move(ExeAlloc);
+        return *BlockSets.back();
     }
 
-    // Must be called with `Mutex` held. Applies the page protections for the
-    // whole batch and collects the callbacks that were waiting for them.
-    void completeBatch(SmallVectorImpl<PendingFinalize> &Ready) JL_NOTSAFEPOINT
+    // Applies the page protections. Must be called with `Mutex` held.
+    static void release(BlockSet &Blocks) JL_NOTSAFEPOINT
     {
-        assert(InFlight > 0);
-        if (--InFlight > 0)
-            return;
-        ROAlloc->finalize();
-        ExeAlloc->finalize();
-        for (auto &CB : FinalizedCallbacks)
-            Ready.push_back(std::move(CB));
-        FinalizedCallbacks.clear();
+        assert(Blocks.InUse);
+        Blocks.ROAlloc->finalize();
+        Blocks.ExeAlloc->finalize();
+        Blocks.InUse = false;
     }
 
-    static void runCallbacks(SmallVectorImpl<PendingFinalize> &Ready)
+    void finalize(BlockSet &Blocks, ArrayRef<Allocation> ROAllocs,
+                  ArrayRef<Allocation> ExeAllocs, OnFinalizedFunction OnFinalized)
     {
-        for (auto &CB : Ready) {
-            // Note: on some aarch64 platforms, like Apple CPUs, we need read
-            // permission in order to invalidate instruction cache lines.  We are
-            // not guaranteed to have read permission on the wr_addr when using
-            // DualMapAllocator.
-            for (auto &alloc : CB.Allocs)
+        {
+            std::unique_lock Lock{Mutex};
+            // Move the content to its runtime address.
+            Blocks.ROAlloc->flush(ROAllocs);
+            Blocks.ExeAlloc->flush(ExeAllocs);
+            release(Blocks);
+        }
+        // Note: on some aarch64 platforms, like Apple CPUs, we need read permission in
+        // order to invalidate instruction cache lines.  We are not guaranteed to have
+        // read permission on the wr_addr when using DualMapAllocator.
+        for (auto Allocs : {ROAllocs, ExeAllocs})
+            for (auto &alloc : Allocs)
                 sys::Memory::InvalidateInstructionCache(alloc.rt_addr, alloc.sz);
-            std::move(CB.OnFinalized)(FinalizedAlloc{});
-        }
+        std::move(OnFinalized)(FinalizedAlloc{});
     }
 
-    void finalize(SmallVector<Allocation, 4> ROAllocs,
-                  SmallVector<Allocation, 4> ExeAllocs,
-                  OnFinalizedFunction OnFinalized)
+    void abandon(BlockSet &Blocks) JL_NOTSAFEPOINT
     {
-        SmallVector<PendingFinalize> Ready;
-        {
-            std::unique_lock Lock{Mutex};
-            // Move this allocation's content to its runtime address. This does
-            // not touch any memory owned by the other in-flight allocations.
-            ROAlloc->flush(ROAllocs);
-            ExeAlloc->flush(ExeAllocs);
-
-            // Executable memory is only usable once the page protections have
-            // been applied, so those callbacks have to wait for the end of the
-            // batch. See the comment on this class for why everything else must
-            // not wait.
-            bool Deferred = !ExeAllocs.empty();
-            ROAllocs.append(ExeAllocs.begin(), ExeAllocs.end());
-            PendingFinalize P{std::move(OnFinalized), std::move(ROAllocs)};
-            if (Deferred)
-                FinalizedCallbacks.push_back(std::move(P));
-            else
-                Ready.push_back(std::move(P));
-
-            completeBatch(Ready);
-        }
-
-        runCallbacks(Ready);
-    }
-
-    void abandon()
-    {
-        SmallVector<PendingFinalize> Ready;
-        {
-            std::unique_lock Lock{Mutex};
-            completeBatch(Ready);
-        }
-
-        runCallbacks(Ready);
+        std::unique_lock Lock{Mutex};
+        release(Blocks);
     }
 };
 
 class JLJITLinkMemoryManager::InFlightAlloc
   : public jitlink::JITLinkMemoryManager::InFlightAlloc {
     JLJITLinkMemoryManager &MM;
+    BlockSet &Blocks;
     jitlink::LinkGraph &G;
     SmallVector<Allocation, 4> ROAllocs;
     SmallVector<Allocation, 4> ExeAllocs;
     bool Completed{false};
 
 public:
-    InFlightAlloc(JLJITLinkMemoryManager &MM, jitlink::LinkGraph &G,
+    InFlightAlloc(JLJITLinkMemoryManager &MM, BlockSet &Blocks, jitlink::LinkGraph &G,
                   SmallVector<Allocation, 4> ROAllocs,
                   SmallVector<Allocation, 4> ExeAllocs) JL_NOTSAFEPOINT
-        : MM(MM), G(G), ROAllocs(std::move(ROAllocs)),
+        : MM(MM), Blocks(Blocks), G(G), ROAllocs(std::move(ROAllocs)),
           ExeAllocs(std::move(ExeAllocs)) {}
 
     // LLVM does not guarantee that every InFlightAlloc is either finalized or
     // abandoned: ELFDebugObjectPlugin simply drops the allocation it made for
-    // an object whose sections did not survive linking. Release the batch
-    // reservation here too, otherwise the batch would never complete.
+    // an object whose sections did not survive linking. Give the blocks back here
+    // too, otherwise nothing would use them again.
     ~InFlightAlloc() override
     {
         if (!Completed)
-            MM.abandon();
+            MM.abandon(Blocks);
     }
 
     void abandon(OnAbandonedFunction OnAbandoned) override
     {
         assert(!Completed);
         Completed = true;
-        MM.abandon();
+        MM.abandon(Blocks);
         OnAbandoned(Error::success());
     }
 
@@ -973,7 +936,7 @@ public:
         assert(!Completed);
         Completed = true;
         auto *GP = &G;
-        MM.finalize(std::move(ROAllocs), std::move(ExeAllocs),
+        MM.finalize(Blocks, ROAllocs, ExeAllocs,
                     [GP, OnFinalized =
                              std::move(OnFinalized)](Expected<FinalizedAlloc> FA) mutable {
             if (!FA)
@@ -996,9 +959,12 @@ void JLJITLinkMemoryManager::allocate(const jitlink::JITLinkDylib *JD,
     jitlink::BasicLayout BL{G};
     SmallVector<Allocation, 4> ROAllocs;
     SmallVector<Allocation, 4> ExeAllocs;
+    BlockSet *Blocks;
 
     {
         std::unique_lock Lock{Mutex};
+        Blocks = &unusedBlocks();
+        Blocks->InUse = true;
         for (auto &[AG, Seg] : BL.segments()) {
             if (AG.getMemLifetime() == orc::MemLifetime::NoAlloc)
                 continue;
@@ -1011,23 +977,23 @@ void JLJITLinkMemoryManager::allocate(const jitlink::JITLinkDylib *JD,
             if (Prot == (MemProt::Read | MemProt::Write))
                 Alloc = RWAlloc.alloc(Size, Alignment);
             else if (Prot == MemProt::Read)
-                Alloc = ROAlloc->alloc(Size, Alignment, ROAllocs);
+                Alloc = Blocks->ROAlloc->alloc(Size, Alignment, ROAllocs);
             else if (Prot == (MemProt::Read | MemProt::Exec))
-                Alloc = ExeAlloc->alloc(Size, Alignment, ExeAllocs);
+                Alloc = Blocks->ExeAlloc->alloc(Size, Alignment, ExeAllocs);
             else
                 abort();
 
             Seg.Addr = orc::ExecutorAddr::fromPtr(Alloc.rt_addr);
             Seg.WorkingMem = (char *)Alloc.wr_addr;
         }
-
-        if (auto Err = BL.apply())
-            return OnAllocated(std::move(Err));
-
-        ++InFlight;
     }
 
-    OnAllocated(std::make_unique<InFlightAlloc>(*this, G, std::move(ROAllocs),
+    if (auto Err = BL.apply()) {
+        abandon(*Blocks);
+        return OnAllocated(std::move(Err));
+    }
+
+    OnAllocated(std::make_unique<InFlightAlloc>(*this, *Blocks, G, std::move(ROAllocs),
                                                 std::move(ExeAllocs)));
 }
 }
