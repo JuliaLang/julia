@@ -979,13 +979,19 @@ function parse_range(ps::ParseState)
     end
 
     # x...     ==>  (... x)
+    # x ...    ==>  (... x) # whitespace allowed before first dot, but not after
     # x:y...   ==>  (... (call-i x : y))
     # x..y...  ==>  (... (call-i x .. y))   # flisp parser fails here
-    if peek(ps) == K"." && peek(ps, 2) == K"." && peek(ps, 3) == K"."
-        bump(ps, TRIVIA_FLAG)
-        bump(ps, TRIVIA_FLAG) # second dot
-        bump(ps, TRIVIA_FLAG) # third dot
-        emit(ps, mark, K"...")
+    if peek(ps) == K"."
+        t2 = peek_token(ps, 2)
+        t3 = peek_token(ps, 3)
+        if kind(t2) == K"." && !preceding_whitespace(t2) &&
+           kind(t3) == K"." && !preceding_whitespace(t3)
+            bump(ps, TRIVIA_FLAG)
+            bump(ps, TRIVIA_FLAG) # second dot
+            bump(ps, TRIVIA_FLAG) # third dot
+            emit(ps, mark, K"...")
+        end
     end
 end
 
