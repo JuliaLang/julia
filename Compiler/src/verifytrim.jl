@@ -95,6 +95,13 @@ function unwrap_stmt(codeinfo::CodeInfo, @nospecialize(stmt))
             stmt = stmt.val
         elseif isexpr(stmt, :call, 4) && stmt.args[1] == GlobalRef(Core, :getglobal_partition)
             return (stmt.args[2]::QuoteNode).value::GlobalRef
+        elseif isexpr(stmt, :call) && stmt.args[1] == GlobalRef(Core, :modifyglobal_partition)
+            g = partition_owner((stmt.args[2]::QuoteNode).value::Core.BindingPartition).globalref
+            ex = Expr(:call, GlobalRef(Core, :modifyglobal!), g.mod, QuoteNode(g.name))
+            for i in 3:length(stmt.args)
+                push!(ex.args, stmt.args[i])
+            end
+            return ex
         else
             return stmt
         end
@@ -418,7 +425,7 @@ function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance,
                 elseif Core.modifyglobal! isa ftyp
                     error = "trim verification not yet implemented for builtin `Core.modifyglobal!`"
                 elseif Core.modifyglobal_partition isa ftyp
-                    error = "trim verification not yet implemented for builtin `Core.modifyglobal_partition`"
+                    error = "trim verification not yet implemented for builtin `Core.modifyglobal!`"
                 elseif Core.memoryrefmodify! isa ftyp
                     error = "trim verification not yet implemented for builtin `Core.memoryrefmodify!`"
                 else @assert false "unexpected builtin" end

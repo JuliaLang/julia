@@ -84,6 +84,7 @@ end
 read_global() = x + 1
 call_global() = x(1)
 call_field(c::Callback) = c.f(1)
+modify_global() = @atomic TrimPrinting.x += 1
 kwcall(l::Loose) = kwf(l.a; scale=2)
 boxed() = (n = 0; f = () -> (n += 1); f(); n)
 end
@@ -92,6 +93,7 @@ let M = string(TrimPrinting)
             (TrimPrinting.read_global, (), "statement +(\n  $M.x::Any,\n  1::$Int\n)::Any\n"),
             (TrimPrinting.call_global, (), "statement ($M.x::Any)(1::$Int)::Any\n"),
             (TrimPrinting.call_field, (TrimPrinting.Callback,), "statement (c.f::Function)(1::$Int)::Any\n"),
+            (TrimPrinting.modify_global, (), "builtin `Core.modifyglobal!` from statement modifyglobal!($M::Module, :x::Symbol, +::typeof(+), 1::$Int"),
             (TrimPrinting.kwcall, (TrimPrinting.Loose,), "  l.a::Any\n)::Any\n"),
             (TrimPrinting.boxed, (), "::Core.Box).contents::Any,\n  1::$Int\n)::Any\n"))
         infos = typeinf_ext_toplevel(Any[Core.svec(Any, Tuple{typeof(f), argtypes...})], [Base.get_world_counter()], true, false)[1]
