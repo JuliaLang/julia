@@ -964,6 +964,7 @@ function relpath(path::String, startpath::String = ".")
     if Sys.iswindows()
         path_drive, path_without_drive = splitdrive(path)
         startpath_drive, startpath_without_drive = splitdrive(startpath)
+        isempty(path_drive) && (path_drive = splitdrive(pwd())[1])
         isempty(startpath_drive) && (startpath_drive = path_drive) # by default assume same as path drive
         uppercase(path_drive) == uppercase(startpath_drive) || return abspath(path) # if drives differ return first path
         path_arr  = _split_at_separators(abspath(path_drive * path_without_drive))

@@ -437,6 +437,21 @@ using Main: samepath
             # issue 40237
             path = "..$(sep)a$(sep)b$(sep)c"
             @test relpath(abspath(path)) == path
+
+            # issue 66205
+            if Sys.iswindows()
+                @test relpath(".", pwd()) == "."
+                @test relpath("foo.jl", pwd()) == "foo.jl"
+                @test relpath("a\\b", abspath("a")) == "b"
+                @test relpath("a\\b", abspath("c")) == "..\\a\\b"
+                cur_drive, cur_rest = splitdrive(pwd())
+                other_drive = uppercase(cur_drive) == "C:" ? "D:" : "C:"
+                @test relpath("foo.jl", "$other_drive\\Windows") == abspath("foo.jl")
+                expected_from_root = joinpath("..", lstrip(cur_rest, '\\'), "a", "b")
+                @test relpath("a\\b", "\\Windows") == expected_from_root
+                @test relpath("$cur_drive\\a", "\\b") == "..\\a"
+                @test relpath("$other_drive\\a", "\\b") == "..\\a"
+            end
         end
         test_relpath()
     end
