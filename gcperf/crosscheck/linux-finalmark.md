@@ -133,3 +133,61 @@ So on Linux my "it is just hardware" prediction is in doubt: MMTk spends 7 times
 - P6. The fix helps only if the room at marking start outlasts marking: room / allocation rate > marking time. Needed here: about 235 ms at 3 to 5 GB/s, or 0.7 to 1.2 GB. So no gain at float 1024, and a large one at 4096 (held share at least halved).
 - P7. In the packet log, more than half of the marking time per cycle on Linux is spent on objects outside the two threads' live trees.
 - P8. The Mac runs the same test with a large "empty" cost for MMTk and about 1 ms for stock. The ratio between the machines is then similar for the image part and the live part.
+
+## Results for P6 and P7 (measured, 2 GC threads, 4 cores, interference at most 1.6%)
+
+P6, 3 runs of 8 s per setting. Held share is the run median (lowest to highest).
+
+| Headroom | Room at marking start | Held share without / with the fix | Held per cycle, ms |
+|---|---|---|---|
+| 1024 MiB | 240 MiB | 28 (28-30) / 27 (25-27) % | 167 / 153 |
+| 4096 MiB | about 1,600 MiB | 9 (8-10) / 5 (5-5) % | 144 / 85 |
+
+Mostly holds: no clear gain at 1024, and a gain in every run at 4096, though 41% per cycle and not the predicted half. With the fix the held time at 4096 is about the final stop itself (78 ms). That stop grows with headroom because there is more to sweep or process in it (not broken down yet).
+
+P7 holds. Packet log, float 256, 3 runs, 33 cycles:
+
+```
+cycles 33
+stop>12ms cycles 11
+   conc  overflow ms/cycle  161.8  packets   7.0  newly marked objects    872223
+   conc  roots    ms/cycle  224.2  packets   5.9  newly marked objects   2829276
+   final roots    ms/cycle   32.8  packets   4.1  newly marked objects    657216
+   final satb     ms/cycle   10.8  packets   3.3  newly marked objects    221402
+stop<=12ms cycles 22
+   conc  overflow ms/cycle  157.2  packets   6.5  newly marked objects    845177
+   conc  roots    ms/cycle  274.1  packets   7.2  newly marked objects   3726408
+   final roots    ms/cycle    0.0  packets   2.8  newly marked objects       553
+   final satb     ms/cycle    0.5  packets   2.6  newly marked objects      7974
+all: ms/cycle 426, objects/cycle 4579976, ns/object 93.1
+one cycle, packets over 1 ms: phase origin ms initial spilled marked start ns/object
+   conc  overflow  108.91   8192   0    660426  104.11  164.9
+   conc  roots     101.68    284   7    593257    0.03  171.4
+   conc  roots      56.00    209   0   1120112  101.71   50.0
+   conc  roots      45.73     29   0    937840    0.07   48.8
+   conc  roots      44.98     13   0    932612   59.13   48.2
+   conc  overflow   19.62   8192   0     71515  157.72  274.3
+   conc  overflow   14.33   8192   0     73293  177.34  195.5
+   conc  roots      13.31      2   0     79828   45.81  166.8
+   conc  overflow    8.90   8192   0     34034  191.67  261.6
+   conc  overflow    7.13   8192   0     29933  200.57  238.0
+   conc  overflow    5.63   8192   0     22094  207.70  255.0
+   conc  overflow    5.22   8192   0     20273  213.03  257.6
+tree blocks (over 300k objects, under 80 ns each): ms/cycle 144, objects 2977088, ns/object 48; everything else: ms/cycle 289, objects 1602468, ns/object 181
+long stops, ms in the pause: stop | roots satb overflow
+     56.9 |   91.6    8.6    0.0
+     49.7 |   46.0    9.0    0.0
+     49.3 |   55.8    0.3    0.0
+     49.0 |   46.9    9.1    0.0
+     48.7 |   55.2    0.5    0.0
+     32.8 |   29.0   26.8    0.0
+     32.0 |   28.2   27.7    0.0
+     13.6 |    1.9    8.9    0.0
+     13.6 |    1.9    9.3    0.0
+     13.5 |    1.9    9.7    0.0
+     12.3 |    1.9    9.1    0.0
+```
+
+- The live trees are about a third of the marking time. The rest goes to about 1.6 million objects outside them, at several times the cost per object. That is in line with the nearly empty process of `linux-markspeed.jl` (336 ms with one thread).
+- Leftover in long stops is roots and SATB buffers, never overflow, as on the Mac. SATB matters more here.
+- Not shown directly: that the other objects are the system image. No packet records which space its objects are in.
