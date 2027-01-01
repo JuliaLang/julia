@@ -644,6 +644,9 @@ struct DataTypeLayout
 end
 
 function DataTypeLayout(dt::DataType)
+    # The layout of a type with free type variables may not have been computed yet. The callers
+    # are foldable, so whether this throws must not depend on that.
+    ccall(:jl_struct_try_layout, Cint, (Any,), dt)
     layout = dt.layout::Ptr{Cvoid}
     layout == C_NULL && throw(UndefRefError())
     return unsafe_load(convert(Ptr{DataTypeLayout}, layout))
@@ -996,7 +999,20 @@ false
 """
 isdispatchtuple(@nospecialize(t)) = (@_total_meta; isa(t, DataType) && (t.flags & 0x0004) == 0x0004)
 
-datatype_ismutationfree(dt::DataType) = (@_total_meta; (dt.flags & 0x0100) == 0x0100)
+# Some of the `flags` are computed together with the layout, so compute that first if nothing has
+# done so before. If that throws, because the type is too large, they stay unset.
+function datatype_layout_flags(dt::DataType)
+    @_total_meta
+    if dt.layout === C_NULL
+        try
+            ccall(:jl_struct_try_layout, Cint, (Any,), dt)
+        catch
+        end
+    end
+    return dt.flags
+end
+
+datatype_ismutationfree(dt::DataType) = (datatype_layout_flags(dt) & 0x0100) == 0x0100
 
 """
     Base.ismutationfree(T)
@@ -1021,7 +1037,7 @@ function ismutationfree(@nospecialize(t))
     return false
 end
 
-datatype_isidentityfree(dt::DataType) = (@_total_meta; (dt.flags & 0x0200) == 0x0200)
+datatype_isidentityfree(dt::DataType) = (datatype_layout_flags(dt) & 0x0200) == 0x0200
 
 """
     Base.isidentityfree(T)
