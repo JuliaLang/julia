@@ -824,7 +824,8 @@ function base_project(project_file)
             return nothing
         end
 
-        base_project_file = env_project_file(parent_dir)
+        # `locate_project_file` tolerates ancestors that can't be read, unlike `env_project_file`
+        base_project_file = locate_project_file(parent_dir)
         if base_project_file isa String
             d = parsed_toml(base_project_file)
             workspace = get(d, "workspace", nothing)::Union{Dict{String, Any}, Nothing}
@@ -835,7 +836,7 @@ function base_project(project_file)
                     workspace_root = dirname(base_project_file)
                     for project in projects
                         project_path = joinpath(workspace_root, project)
-                        if isdir(project_path)
+                        if isaccessibledir(project_path)
                             if samefile(project_path, project_dir)
                                 return base_project_file
                             end

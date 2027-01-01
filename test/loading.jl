@@ -2910,6 +2910,42 @@ end
     end
 end
 
+# Directories that can't be read, such as those outside a sandbox, are skipped (#65043)
+if Sys.isunix() && Libc.geteuid() != 0
+    @testset "workspace search with unreadable directories" begin
+        mktempdir() do dir
+            dir = realpath(dir)
+            locked = joinpath(dir, "locked")
+            project_file = joinpath(dir, "project", "Project.toml")
+            nested_file = joinpath(locked, "parent", "nested", "Project.toml")
+            for file in (project_file, nested_file)
+                mkpath(dirname(file))
+                touch(file)
+            end
+            workspace_file = joinpath(dir, "Project.toml")
+            write(workspace_file, """
+                [workspace]
+                projects = ["locked/parent/nested", "project"]
+                """)
+            @test Base.base_project(project_file) == workspace_file
+            @test Base.base_project(nested_file) == workspace_file
+            chmod(locked, 0o000)
+            try
+                # an unreadable member doesn't hide the workspace from the others
+                @test Base.base_project(project_file) == workspace_file
+                # unreadable ancestors are skipped
+                write(workspace_file, """
+                    [workspace]
+                    projects = ["locked/parent/nested"]
+                    """)
+                @test Base.base_project(nested_file) === nothing
+            finally
+                chmod(locked, 0o700)
+            end
+        end
+    end
+end
+
 @testset "project path handling" begin
     old_load_path = copy(LOAD_PATH)
     try
