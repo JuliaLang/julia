@@ -132,6 +132,32 @@ If you are debugging a segfault with threaded code, you can set a breakpoint on 
 (`sigdie_handler` should also work on Linux and BSD) in order to only catch the actual segfault
 rather than the GC synchronization points.
 
+## Finding Julia's source files
+
+Julia records the paths of Base, the compiler and the standard libraries under the
+`share/julia` directory of the Julia that compiled the code. Debuggers can open these
+files directly in a source build and for code compiled locally after installation.
+
+For an installed system image and bundled package images, map the build directory to
+the installed one. The Julia you are debugging can print both directories.
+
+```
+$ julia -e 'println(dirname(dirname(normpath(Sys.BUILD_STDLIB_PATH)))); println(abspath(Sys.BINDIR, Base.DATAROOTDIR, "julia"))'
+/build/julia/usr/share/julia
+/opt/julia/share/julia
+```
+
+Use the first path as the source prefix and the second as its replacement.
+
+```
+(gdb) set substitute-path "/build/julia/usr/share/julia" "/opt/julia/share/julia"
+(lldb) settings set target.source-map "/build/julia/usr/share/julia" "/opt/julia/share/julia"
+```
+
+If you move Julia again, package images compiled at the previous location may need
+another mapping from there (use `settings append` in LLDB). On macOS, see also
+[`JULIA_PKGIMAGE_DLOPEN`](@ref JULIA_PKGIMAGE_DLOPEN).
+
 ## Debugging during Julia's build process (bootstrap)
 
 Errors that occur during `make` need special handling. Julia is built in two stages, constructing
