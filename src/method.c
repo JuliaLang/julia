@@ -910,41 +910,50 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
             // since enabling `needs_cache_for_correctness` is unsound in the presence of cache files
             uninferred = (jl_code_info_t*)jl_copy_ast((jl_value_t*)func);
             ci = jl_new_codeinst_for_uninferred(mi, uninferred);
+            // The backedges below report only the changes that come after them. Until they are
+            // stored, the code holds for certain only in the world that the generator looked in.
+            jl_svec_t *edges = jl_atomic_load_relaxed(&ci->edges);
+            size_t l = jl_svec_len(edges);
+            int has_edges = l > 0;
+            int opens = has_edges && uninferred->max_world == ~(size_t)0;
+            if (has_edges && uninferred->max_world > world)
+                jl_atomic_store_relaxed(&ci->max_world, world);
             jl_code_instance_t *cached_ci = jl_cache_uninferred(mi, cache_ci, world, ci);
             if (cached_ci != ci) {
                 func = (jl_code_info_t*)jl_copy_ast(jl_atomic_load_relaxed(&cached_ci->inferred));
                 assert(jl_is_code_info(func));
             }
-            else if (uninferred->edges != jl_nothing) {
-                // N.B.: This needs to match `store_backedges` on the julia side
-                jl_value_t *edges = uninferred->edges;
-                size_t l;
-                jl_value_t **data;
-                if (jl_is_svec(edges)) {
-                    l = jl_svec_len(edges);
-                    data = jl_svec_data(edges);
-                }
-                else {
-                    l = jl_array_dim0(edges);
-                    data = jl_array_data(edges, jl_value_t*);
-                }
+            else if (has_edges) {
+                // N.B.: This needs to match `ForwardToBackedgeIterator` on the julia side
                 for (size_t i = 0; i < l; ) {
-                    kind = data[i++];
-                    if (jl_is_method_instance(kind)) {
-                        jl_method_instance_add_backedge((jl_method_instance_t*)kind, jl_nothing, ci);
+                    jl_value_t *callee = jl_svecref(edges, i++);
+                    if (jl_is_method(callee) || jl_typetagis(callee, jl_possibly_ambiguous_type))
+                        continue;
+                    if (jl_is_long(callee)) { // a query (`count, sig`), followed by its matches
+                        i++;
+                        continue;
                     }
-                    else if (jl_is_binding(kind)) {
-                        jl_add_binding_backedge((jl_binding_t*)kind, (jl_value_t*)ci);
+                    if (jl_is_binding(callee)) {
+                        jl_add_binding_backedge((jl_binding_t*)callee, (jl_value_t*)ci);
+                        continue;
                     }
-                    else {
+                    kind = jl_nothing;
+                    if (!jl_is_code_instance(callee) && !jl_is_method_instance(callee)) {
                         assert(i < l);
-                        ex = data[i++];
-                        if (jl_is_mtable(ex)) // abstract dispatch (`invokesig, mt`)
-                            jl_method_table_add_backedge(kind, ci);
-                        else
-                            jl_method_instance_add_backedge((jl_method_instance_t*)ex, kind, ci);
+                        kind = callee; // the signature of an `invoke` or of an abstract dispatch
+                        callee = jl_svecref(edges, i++);
+                        if (jl_is_method(callee))
+                            continue;
                     }
+                    if (jl_is_mtable(callee))
+                        jl_method_table_add_backedge(kind, ci);
+                    else if (jl_is_code_instance(callee))
+                        jl_method_instance_add_backedge(jl_get_ci_mi((jl_code_instance_t*)callee), kind, ci);
+                    else
+                        jl_method_instance_add_backedge((jl_method_instance_t*)callee, kind, ci);
                 }
+                if (opens)
+                    jl_promote_ci_to_current(ci, world);
             }
             if (cache)
                 *cache = cached_ci;

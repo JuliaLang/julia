@@ -280,7 +280,7 @@ function promotecache!(interp::AbstractInterpreter, caller::InferenceState)
     nothing
 end
 
-function finish!(interp::AbstractInterpreter, mi::MethodInstance, ci::CodeInstance, src::CodeInfo)
+function finish!(interp::AbstractInterpreter, mi::MethodInstance, ci::CodeInstance, src::CodeInfo, validation_world::UInt)
     user_edges = src.edges
     edges = user_edges isa SimpleVector ? user_edges : user_edges === nothing ? Core.svec() : Core.svec(user_edges...)
     di = src.debuginfo
@@ -289,12 +289,10 @@ function finish!(interp::AbstractInterpreter, mi::MethodInstance, ci::CodeInstan
     const_flags = 0x0
     ipo_effects = zero(UInt32)
     min_world = src.min_world
-    max_world = src.max_world
-    if max_world >= get_world_counter()
-        max_world = typemax(UInt)
-    end
+    # Code without edges holds as long as its generator says.
+    max_world = isempty(edges) ? src.max_world : min(src.max_world, validation_world)
     unique_backedges = false
-    if max_world == typemax(UInt)
+    if max_world == validation_world
         # if we can record all of the backedges in the global reverse-cache,
         # we can now widen our applicability in the global cache too
         unique_backedges = store_backedges(ci, edges)
@@ -310,6 +308,8 @@ function finish!(interp::AbstractInterpreter, mi::MethodInstance, ci::CodeInstan
         codegen[ci] = src
     end
     engine_reject(interp, ci)
+    # The backedges report the changes from here on. Open the code only if none came before.
+    isempty(edges) || ccall(:jl_promote_ci_to_current, Cvoid, (Any, UInt), ci, validation_world)
     return nothing
 end
 
@@ -2063,9 +2063,10 @@ function typeinf_ext(interp::AbstractInterpreter, mi::MethodInstance, source_mod
     end
     if !InferenceParams(interp).force_enable_inference
         if isa(def, Method) && ccall(:jl_get_module_infer, Cint, (Any,), def.module) == 0
+            validation_world = get_world_counter() # from before a generator looks anything up
             src = retrieve_code_info(mi, get_inference_world(interp))
             if src isa CodeInfo
-                finish!(interp, mi, ci, src)
+                finish!(interp, mi, ci, src, validation_world)
             else
                 engine_reject(interp, ci)
                 ccall(:jl_typeinf_timing_end, Cvoid, (UInt64, Cint), start_time, 0)

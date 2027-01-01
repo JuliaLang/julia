@@ -955,3 +955,63 @@ let callee = Base.method_instance(unfinished_ambiguous, (Int, Int)), caller = Ba
     Base.Compiler.engine_reject(Base.Compiler.NativeInterpreter(), unfinished)
     @test_throws MethodError @invokelatest(unfinished_ambiguous_caller())
 end
+
+module NotInferred
+    using Test
+    Base.Experimental.@compiler_options infer=no
+    callee(x::Any) = 5
+    callee(x::Int) = 2
+    const special = which(callee, Tuple{Int})
+    function generator(world::UInt, source, self, _)
+        match = Base._which(Tuple{typeof(callee),Int}; world)
+        answer = match.method === special ? 2 : 5
+        # Stands in for another thread that deletes the method while the generator runs.
+        answer == 2 && ccall(:jl_method_table_disable, Cvoid, (Any,), special)
+        src = Core.GeneratedFunctionStub(identity, Core.svec(:self, :x), Core.svec())(world, source, answer)
+        src.edges = Core.svec(Base.specialize_method(match))
+        src.min_world = world
+        return src
+    end
+    @eval function generated(x)
+        $(Expr(:meta, :generated_only))
+        $(Expr(:meta, :generated, generator))
+    end
+    # Each call runs in the newest world at its start.
+    @test generated(1) == 2
+    @test generated(1) == callee(1) == 5
+
+    unrelated(x::Int) = 1
+    const unrelated_method = Ref{Union{Method,Nothing}}(which(unrelated, Tuple{Int}))
+    function edgeless_generator(world::UInt, source, self, _)
+        # A change on another thread does not end code that depends on nothing.
+        method = unrelated_method[]
+        unrelated_method[] = nothing
+        method === nothing || ccall(:jl_method_table_disable, Cvoid, (Any,), method)
+        src = Core.GeneratedFunctionStub(identity, Core.svec(:self, :x), Core.svec())(world, source, :x)
+        src.edges = nothing
+        src.min_world = 1
+        return src
+    end
+    @eval function edgeless(x)
+        $(Expr(:meta, :generated_only))
+        $(Expr(:meta, :generated, edgeless_generator))
+    end
+    @test edgeless(1) == 1
+    @test unrelated_method[] === nothing
+    @test Base.method_instance(edgeless, (Int,)).cache.max_world == typemax(UInt)
+
+    function limited_generator(world::UInt, source, self, _)
+        # Limits its answer to its own world in place of an edge.
+        src = Core.GeneratedFunctionStub(identity, Core.svec(:self, :x), Core.svec())(world, source, world)
+        src.edges = nothing
+        src.min_world = src.max_world = world
+        return src
+    end
+    @eval function limited(x)
+        $(Expr(:meta, :generated_only))
+        $(Expr(:meta, :generated, limited_generator))
+    end
+    @test limited(1) == Base.get_world_counter()
+    @eval limited_unrelated() = 1
+    @test limited(1) == Base.get_world_counter()
+end
