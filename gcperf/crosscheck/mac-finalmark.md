@@ -53,3 +53,36 @@ With 4 GC threads and the busy thread, 13% to 15% of CPU time was on slow cores,
 - M1. 256 MiB of headroom: no room when marking starts, so the request still comes at once because the heap is full. First request, stopped + blocked and p99 change by less than their spread between runs.
 - M2. 512 MiB: about 74 MiB of room fills in about 50 ms, before marking ends. The first request moves from 40 ms to about 50 ms, and blocked falls by 10 to 20 ms of about 75, not to the length of the stop.
 - M3. 256 MiB, marking started at 25% of the headroom: about 190 MiB of room, enough for the whole of marking. Without the fix the request comes long before marking ends. With it, blocked falls to about the stop itself (under 15 ms).
+
+## Results for the fix (measured, `mac-fix.py`, 3 runs each, builds alternating, median and range)
+
+| Headroom, start of marking | Fix | First request | Held per cycle | p99 delay |
+|---|---|---|---|---|
+| 256 MiB, default | no | 0.01 ms | 108 ms (103-108) | 114 ms (113-121) |
+| 256 MiB, default | yes | 0.01 ms | 104 ms (102-104) | 109 ms (103-109) |
+| 512 MiB, default | no | 40 ms | 71 ms (70-74) | 68 ms (67-69) |
+| 512 MiB, default | yes | 40 ms | 71 ms (71-72) | 67 ms (65-69) |
+| 256 MiB, at 25% | no | 85 ms (47-96) | 25 ms (11-59) | 60 ms (58-92) |
+| 256 MiB, at 25% | yes | 101 ms (100-102) | 5.3 ms (5.3-5.6) | 4.3 ms (3.9-4.5) |
+
+- M1: request and held time as predicted. The p99 ranges do not overlap, so "less than the spread" fails narrowly.
+- M2: wrong. The heap is already full at 40 ms, so the fix changes nothing.
+- M3: holds.
+- One of the three unfixed runs at 512 MiB had 6% of its CPU time on slow cores, over the limit of 5%.
+
+So the fix needs marking to start early enough, and starting early needs the fix. At 25% the peak memory was 804 MiB with the fix and 788 without, against 630 at the default start.
+
+## Service suite, 1,200 MB/s, no busy thread (measured, 4 runs each)
+
+| GC threads | stopped | blocked otherwise | cycles marked wholly in the pause | marking work per cycle |
+|---|---|---|---|---|
+| 2 | 11% | 62% | 0% | 217 ms |
+| 4 | 7% | 48% | 1% | 220 ms |
+
+The prediction that 4 threads move the split towards "stopped" fails here. The first worker wakes about 5 us after marking starts and the request comes at about 12 us, so a worker nearly always holds a root packet by then. All marking was left for the pause in 10 of 1,717 cycles, over all settings (`mac-first.py`).
+
+Predicted for Linux, where 74% of cycles are of that kind: the first worker mostly wakes after the request.
+
+## Time outside the live trees (measured, `mac-outside.py`, 64 cycles)
+
+29 ns per object in the trees and 56 ns outside, against 48 and 181 on Linux. Outside the trees: 136 ms per cycle, 2.42 M objects, which includes tree blocks that were split between packets.
