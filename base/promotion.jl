@@ -129,7 +129,12 @@ function typejoin(@nospecialize(a), @nospecialize(b))
         for i = 1:n
             ai = ap[min(i,lar)]; bi = bp[min(i,lbr)]
             ci = typejoin(unwrapva(ai), unwrapva(bi))
-            c[i] = i == length(c) && (isvarargtype(ai) || isvarargtype(bi)) ? Vararg{ci} : ci
+            if i == length(c) && (isvarargtype(ai) || isvarargtype(bi))
+                c[i] = Vararg{ci}
+            else
+                # no field can have the type `Union{}`: keep the TypeVar that has it as upper bound
+                c[i] = ci === Union{} ? unwrapva(ai) : ci
+            end
         end
         return Tuple{c...}
     elseif b.name === Tuple.name
