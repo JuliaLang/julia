@@ -27,7 +27,7 @@ func run(rate, secs int) ([]float64, float64) {
 }
 
 var sfd int
-func sched() (int64, int64) { var b [96]byte; n, _ := syscall.Pread(sfd, b[:], 0); var v [2]int64; k := 0; for _, c := range b[:n] { if c == ' ' { k++; if k == 2 { break }; continue }; v[k] = v[k]*10 + int64(c-'0') }; return v[0], v[1] }
+func sched() (int64, int64) { if sfd < 0 { return 0, 0 }; var b [96]byte; n, _ := syscall.Pread(sfd, b[:], 0); var v [2]int64; k := 0; for _, c := range b[:n] { if c == ' ' { k++; if k == 2 { break }; continue }; v[k] = v[k]*10 + int64(c-'0') }; return v[0], v[1] }
 
 func main() {
 	runtime.LockOSThread(); sfd, _ = syscall.Open("/proc/thread-self/schedstat", 0, 0)

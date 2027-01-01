@@ -107,18 +107,30 @@ end
 
 # ---- Recording ----------------------------------------------------------------------------
 
-gettid() = Int(@ccall gettid()::Cint)
 # A sleep that lets collections proceed.
-nap(ns) = @ccall gc_safe = true usleep((max(ns, 1000) ÷ 1000)::Cuint)::Cint
+@static if Sys.isapple()
+    const PROBE = joinpath(@__DIR__, "libprobe.dylib")
+    gettid() = Int(@ccall PROBE.probe_tid()::UInt64)
+    keep_fast() = (@ccall PROBE.probe_keep_fast()::Cint) == 0 || error("no keeper thread")
+    keeper_seconds() = (@ccall PROBE.probe_keeper_ns()::UInt64) / 1e9
+    nap(ns) = @ccall gc_safe = true PROBE.probe_sleep_until((time_ns() + UInt64(max(ns, 1000)))::UInt64)::UInt64
+else
+    gettid() = Int(@ccall gettid()::Cint)
+    keep_fast() = error("only needed on macOS")
+    keeper_seconds() = 0.0
+    nap(ns) = @ccall gc_safe = true usleep((max(ns, 1000) ÷ 1000)::Cuint)::Cint
+end
 
 function cpu_seconds()
-    ru = Vector{Clong}(undef, 18)
+    ru = zeros(Clong, 18)
     @ccall getrusage(0::Cint, ru::Ptr{Clong})::Cint
-    return (user=ru[1] + ru[2] / 1e6, sys=ru[3] + ru[4] / 1e6)
+    usec(x) = (x % Int32) / 1e6  # 32 bits wide on macOS, with padding
+    return (user=ru[1] + usec(ru[2]) - keeper_seconds(), sys=ru[3] + usec(ru[4]))
 end
 
 function thread_cpu()
     d = Dict{Int,Tuple{String,Int}}()
+    Sys.isapple() && return d  # not available: `roles_ns` is then all zero
     for t in readdir("/proc/self/task")
         try
             d[parse(Int, t)] = (strip(read("/proc/self/task/$t/comm", String)),
@@ -305,9 +317,11 @@ function service()
     foreach(wait, warm)
     tids = mutator_tids()
     costs = [minimum(@elapsed(handle!(fg, k)) for _ in 1:20) for k in 0:3]
-    t0 = time_ns() + 100_000_000
+    lead = round(Int, opt("lead", 0.1) * 1e9)  # time for the sender to start
+    t0 = time_ns() + lead
     stop_at = t0 + round(Int, seconds * 1e9)
     println("READY ", t0); flush(stdout)
+    lead > 100_000_000 && nap(lead - 100_000_000)
     measured((; events, class_cost_s=costs, sched_t0=Int(t0), seconds); background_tids=tids, foreground_tid=gettid()) do
         tasks = [Threads.@spawn :default background($(bg[i]), profile, t0, stop_at, $(logs[i])) for i in 1:nt]
         serve!(fg, started, finished, stop_at + 2_000_000_000)
@@ -317,4 +331,5 @@ function service()
     write(joinpath(OUT, "background.json"), json([[json_pair for json_pair in map(collect, l)] for l in logs]))
 end
 
+opt("keep", 0) == 1 && keep_fast()
 opt("mode", "batch") == "service" ? service() : batch()

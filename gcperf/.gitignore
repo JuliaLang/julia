@@ -3,3 +3,11 @@ __pycache__/
 loadgen
 gosatbin
 dashboard/data.js
+raw-mmu/
+.venv/
+libprobe.dylib
+raw-mmu-*/
+raw-sweeps/
+scaling/goattr
+scaling/k2.wasm
+scaling/julia.mjs

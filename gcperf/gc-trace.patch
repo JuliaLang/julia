@@ -1,16 +1,43 @@
+diff --git a/Make.inc b/Make.inc
+index f89cead1e0..78ecc33958 100644
+--- a/Make.inc
++++ b/Make.inc
+@@ -1096,14 +1096,11 @@ endif
+ 
+ 
+ ifeq (${USE_THIRD_PARTY_GC},mmtk)
+-# MMTk is only available on x86_64 Linux for now
+-ifeq ($(OS),Linux)
++# MMTk is only supported on x86_64 Linux. AArch64 macOS is enabled for the GC testbench.
++ifneq (,$(filter $(OS)-$(ARCH),Linux-x86_64 Darwin-aarch64 Darwin-arm64))
+ MMTK_LIB_NAME := libmmtk_julia.$(SHLIB_EXT)
+ else
+-$(error "Unsupported OS for MMTk")
+-endif
+-ifneq ($(ARCH),x86_64)
+-$(error "Unsupported build architecture for MMTk")
++$(error "Unsupported platform for MMTk")
+ endif
+ endif
+ 
 diff --git a/src/gc-common.c b/src/gc-common.c
-index 04c391bf37..fd648e06c8 100644
+index 04c391bf37..90287e050c 100644
 --- a/src/gc-common.c
 +++ b/src/gc-common.c
-@@ -1,5 +1,7 @@
+@@ -1,5 +1,12 @@
  // This file is a part of Julia. License is MIT: https://julialang.org/license
  
++#ifdef _OS_DARWIN_
++#include <pthread.h>
++#else
 +#include <sys/syscall.h>
++#endif
++#include <time.h>
 +#include <unistd.h>
  #include "gc-common.h"
  #include "julia.h"
  #include "julia_atomics.h"
-@@ -17,6 +19,53 @@ extern "C" {
+@@ -17,6 +24,73 @@ extern "C" {
  
  jl_gc_num_t gc_num = {0};
  
@@ -29,12 +56,32 @@ index 04c391bf37..fd648e06c8 100644
 +JL_DLLEXPORT void jl_gc_trace_event(int kind, uint64_t a, uint64_t b) JL_NOTSAFEPOINT
 +{
 +    static __thread uint32_t tid = 0;
-+    if (tid == 0)
++    if (tid == 0) {
++#ifdef _OS_DARWIN_
++        uint64_t id;
++        pthread_threadid_np(NULL, &id);
++        tid = (uint32_t)id;
++#else
 +        tid = (uint32_t)syscall(SYS_gettid);
++#endif
++    }
 +    size_t i = jl_atomic_fetch_add_relaxed(&gc_trace_next, 1);
 +    if (i >= gc_trace_capacity)
 +        return; // jl_gc_trace_dump reports the number lost
 +    gc_trace_entries[i] = (jl_gc_trace_entry_t){jl_hrtime(), (uint32_t)kind, tid, a, b};
++}
++
++// CPU time of the calling thread. Logged where a thread starts or stops being held, so that time
++// off a core can be told apart from time held by the collector.
++JL_DLLEXPORT uint64_t jl_gc_trace_cputime(void) JL_NOTSAFEPOINT
++{
++#ifdef _OS_DARWIN_
++    return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
++#else
++    struct timespec ts;
++    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
++    return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
++#endif
 +}
 +
 +JL_DLLEXPORT void jl_gc_trace_start(size_t capacity)
@@ -65,10 +112,10 @@ index 04c391bf37..fd648e06c8 100644
  {
      return gc_num.total_time;
 diff --git a/src/gc-interface.h b/src/gc-interface.h
-index 4f954dd608..d35ac0d385 100644
+index 4f954dd608..3db66c7129 100644
 --- a/src/gc-interface.h
 +++ b/src/gc-interface.h
-@@ -111,6 +111,38 @@ typedef struct {
+@@ -111,6 +111,41 @@ typedef struct {
  // System-wide initialization function. Responsible for initializing global locks as well as
  // global memory parameters (e.g. target heap size) used by the collector.
  void jl_gc_init(void) JL_NOTSAFEPOINT;
@@ -83,7 +130,7 @@ index 4f954dd608..d35ac0d385 100644
 +    JL_GC_TRACE_SWEEP_BEGIN = 5, // a = full sweep
 +    JL_GC_TRACE_SWEEP_END = 6,
 +    JL_GC_TRACE_RELEASE = 7,   // a = heap size, b = concurrent marking continues after this pause
-+    JL_GC_TRACE_WAIT_BEGIN = 8, // this thread starts waiting for a pause. a = 1 if it is an allocator
++    JL_GC_TRACE_WAIT_BEGIN = 8, // this thread starts waiting for the GC. a = 1 if it is an allocator, b = its CPU time
 +    JL_GC_TRACE_WAIT_END = 9,
 +    JL_GC_TRACE_POLICY = 10,   // a = heap size after collection, b = heap target
 +    JL_GC_TRACE_POLICY_LIMIT = 11, // a = allocation budget the heuristic asked for, b = upper guardrail
@@ -95,9 +142,12 @@ index 4f954dd608..d35ac0d385 100644
 +    JL_GC_TRACE_WORKER_PARK = 16,   // a = ns spent on collection work since UNPARK, b = work items
 +    JL_GC_TRACE_ALL_PARKED = 17,    // MMTk: a = ns the last parked worker used to go on, b = packets found
 +    JL_GC_TRACE_DRAINED = 18,       // MMTk: concurrent marking has run out of work
++    JL_GC_TRACE_COLLECT_BEGIN = 19, // stock: this application thread runs the collection. b = its CPU time
++    JL_GC_TRACE_COLLECT_END = 20,
 +} jl_gc_trace_kind_t;
 +JL_DLLEXPORT extern _Atomic(int) jl_gc_trace_on;
 +JL_DLLEXPORT void jl_gc_trace_event(int kind, uint64_t a, uint64_t b) JL_NOTSAFEPOINT;
++JL_DLLEXPORT uint64_t jl_gc_trace_cputime(void) JL_NOTSAFEPOINT;
 +JL_DLLEXPORT void jl_gc_trace_start(size_t capacity);
 +JL_DLLEXPORT int64_t jl_gc_trace_dump(const char *path);
 +#define JL_GC_TRACE(kind, a, b) do { \
@@ -108,7 +158,7 @@ index 4f954dd608..d35ac0d385 100644
  void jl_start_gc_threads(void);
  
 diff --git a/src/gc-mmtk/gc-mmtk.c b/src/gc-mmtk/gc-mmtk.c
-index 5390731a6b..66ef679d46 100644
+index 5390731a6b..7b20012987 100644
 --- a/src/gc-mmtk/gc-mmtk.c
 +++ b/src/gc-mmtk/gc-mmtk.c
 @@ -76,8 +76,12 @@ JL_DLLEXPORT void* MMTK_SIDE_VO_BIT_BASE_ADDRESS;
@@ -137,7 +187,27 @@ index 5390731a6b..66ef679d46 100644
  JL_DLLEXPORT uint64_t jl_gc_get_max_memory(void)
  {
      // FIXME: We should return the max heap size set in MMTk
-@@ -401,11 +411,14 @@ JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection) {
+@@ -294,7 +304,9 @@ JL_DLLEXPORT void jl_gc_enable_from_nonmutator(int on)
+                 assert(result == MMTK_DISABLE_COLLECTION_WAIT_FOR_NEW_GC_EPOCH);
+                 // Unlike jl_gc_enable(), this thread is not a registered mutator.
+                 // We don't need to enter GC safe region. Just block on the cond var.
++                JL_GC_TRACE(JL_GC_TRACE_WAIT_BEGIN, 2, jl_gc_trace_cputime());
+                 mmtk_wait_for_new_gc_epoch(gc_epoch);
++                JL_GC_TRACE(JL_GC_TRACE_WAIT_END, 2, jl_gc_trace_cputime());
+             }
+         }
+     }
+@@ -348,7 +360,9 @@ JL_DLLEXPORT int jl_gc_enable(int on)
+                 // the mmtk_julia binding). This mirrors the same jl_gc_safe_enter/leave pattern used around other
+                 // blocking waits elsewhere in the runtime (e.g. _jl_mutex_wait in threading.c).
+                 int8_t gc_state = jl_gc_safe_enter(ptls);
++                JL_GC_TRACE(JL_GC_TRACE_WAIT_BEGIN, 2, jl_gc_trace_cputime());
+                 mmtk_wait_for_new_gc_epoch(gc_epoch);
++                JL_GC_TRACE(JL_GC_TRACE_WAIT_END, 2, jl_gc_trace_cputime());
+                 jl_gc_safe_leave(ptls, gc_state);
+             }
+         }
+@@ -401,12 +415,15 @@ JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection) {
  // This runs on whichever GC worker thread mmtk-core's own scheduler dedicates to running the
  // current pause's `StopMutators` work -- never on a mutator, and never with a second concurrent
  // caller, both guaranteed by mmtk-core.
@@ -148,11 +218,12 @@ index 5390731a6b..66ef679d46 100644
      JL_PROBE_GC_BEGIN(collection);
  
      uint64_t t0 = jl_hrtime();
-+    JL_GC_TRACE(JL_GC_TRACE_ARM, collection, mmtk_occupied_bytes());
      jl_safepoint_start_gc_from_gc_thread();
++    JL_GC_TRACE(JL_GC_TRACE_ARM, collection, mmtk_occupied_bytes());
  
      // We must sync here with the tls_lock operations, so that we have a
-@@ -417,6 +430,7 @@ JL_DLLEXPORT void jl_gc_mmtk_stop_the_world(int collection)
+     // seq-cst order between these events now we know that either the new
+@@ -417,6 +434,7 @@ JL_DLLEXPORT void jl_gc_mmtk_stop_the_world(int collection)
      gc_all_tls_states = jl_atomic_load_relaxed(&jl_all_tls_states);
      jl_gc_wait_for_the_world(gc_all_tls_states, gc_n_threads);
      JL_PROBE_GC_STOP_THE_WORLD();
@@ -160,7 +231,7 @@ index 5390731a6b..66ef679d46 100644
  
      uint64_t t1 = jl_hrtime();
      uint64_t duration = t1 - t0;
-@@ -438,6 +452,7 @@ JL_DLLEXPORT void jl_gc_mmtk_stop_the_world(int collection)
+@@ -438,6 +456,7 @@ JL_DLLEXPORT void jl_gc_mmtk_stop_the_world(int collection)
  // `jl_gc_mmtk_run_pending_finalizers` runs them instead, from the waiting mutator itself.
  JL_DLLEXPORT void jl_gc_mmtk_resume_the_world(void)
  {
@@ -168,23 +239,23 @@ index 5390731a6b..66ef679d46 100644
      gc_n_threads = 0;
      gc_all_tls_states = NULL;
      jl_safepoint_end_gc();
-@@ -463,6 +478,7 @@ JL_DLLEXPORT int jl_gc_mmtk_defer_alloc_if_disabled(void)
+@@ -463,6 +482,7 @@ JL_DLLEXPORT int jl_gc_mmtk_defer_alloc_if_disabled(void)
  // mark this task's own timing as suspended.
  JL_DLLEXPORT void jl_gc_mmtk_block_for_gc_enter(void)
  {
-+    JL_GC_TRACE(JL_GC_TRACE_WAIT_BEGIN, 1, 0);
++    JL_GC_TRACE(JL_GC_TRACE_WAIT_BEGIN, 1, jl_gc_trace_cputime());
  #if defined(ENABLE_TIMINGS) && defined(HAVE_TIMING_SUPPORT)
      jl_timing_suspend_t suspend;
      _jl_timing_suspend_ctor(&suspend, "GC", jl_current_task);
-@@ -473,6 +489,7 @@ JL_DLLEXPORT void jl_gc_mmtk_block_for_gc_enter(void)
+@@ -473,6 +493,7 @@ JL_DLLEXPORT void jl_gc_mmtk_block_for_gc_enter(void)
  // task's own timing, and tell mmtk-core this task has resumed.
  JL_DLLEXPORT void jl_gc_mmtk_block_for_gc_leave(void)
  {
-+    JL_GC_TRACE(JL_GC_TRACE_WAIT_END, 1, 0);
++    JL_GC_TRACE(JL_GC_TRACE_WAIT_END, 1, jl_gc_trace_cputime());
      jl_task_t *ct = jl_current_task;
  #if defined(ENABLE_TIMINGS) && defined(HAVE_TIMING_SUPPORT)
      jl_timing_suspend_t suspend;
-@@ -792,6 +809,10 @@ JL_DLLEXPORT void jl_gc_scan_julia_exc_obj(void* obj_raw, void* closure, Process
+@@ -792,6 +813,10 @@ JL_DLLEXPORT void jl_gc_scan_julia_exc_obj(void* obj_raw, void* closure, Process
  // This is used in mmtk_sweep_malloced_memory and it is slightly different
  // from jl_gc_free_memory from gc-stock.c as the stock GC updates the
  // information in the global variable gc_heap_stats (which is specific to the stock GC)
@@ -195,7 +266,7 @@ index 5390731a6b..66ef679d46 100644
  static void jl_gc_free_memory(jl_genericmemory_t *m, int isaligned) JL_NOTSAFEPOINT
  {
      assert(jl_is_genericmemory(m));
-@@ -800,6 +821,9 @@ static void jl_gc_free_memory(jl_genericmemory_t *m, int isaligned) JL_NOTSAFEPO
+@@ -800,6 +825,9 @@ static void jl_gc_free_memory(jl_genericmemory_t *m, int isaligned) JL_NOTSAFEPO
      char *d = (char*)m->ptr;
      size_t freed_bytes = memory_block_usable_size(d, isaligned);
      assert(freed_bytes != 0);
@@ -205,7 +276,7 @@ index 5390731a6b..66ef679d46 100644
      if (isaligned)
          jl_free_aligned(d);
      else
-@@ -1411,7 +1435,8 @@ JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz)
+@@ -1411,7 +1439,8 @@ JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz)
          jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.allocd) + allocsz);
      jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.malloc,
          jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.malloc) + 1);
@@ -215,6 +286,40 @@ index 5390731a6b..66ef679d46 100644
  #ifdef _OS_WINDOWS_
      SetLastError(last_error);
  #endif
+diff --git a/src/gc-mmtk/mmtk_julia/build.rs b/src/gc-mmtk/mmtk_julia/build.rs
+index a8dee96744..0361a8f012 100644
+--- a/src/gc-mmtk/mmtk_julia/build.rs
++++ b/src/gc-mmtk/mmtk_julia/build.rs
+@@ -9,6 +9,12 @@ fn path_string(path: PathBuf) -> String {
+ }
+ 
+ fn main() {
++    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
++        // libjulia-internal links to this library and provides its jl_* symbols
++        println!("cargo:rustc-cdylib-link-arg=-Wl,-undefined,dynamic_lookup");
++        println!("cargo:rustc-cdylib-link-arg=-Wl,-install_name,@rpath/libmmtk_julia.dylib");
++    }
++
+     let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+     let mmtk_dir = crate_dir
+         .parent()
+@@ -138,10 +144,12 @@ fn main() {
+         .allowlist_item("MMTkMutatorContext")
+         // --opaque-type MMTkMutatorContext
+         .opaque_type("MMTkMutatorContext")
+-        // compile using c++
+-        .clang_arg("-x")
+-        .clang_arg("c++")
+-        .clang_arg("-std=c++14")
++        .clang_args(if cfg!(target_os = "macos") {
++            // libc++'s std::atomic is opaque to bindgen. C's _Atomic(T) has the layout of T.
++            ["-x", "c", "-std=gnu11"]
++        } else {
++            ["-x", "c++", "-std=c++14"]
++        })
+         // using MMTK types
+         .clang_arg("-DWITH_THIRD_PARTY_HEAP=1")
+         // using sticky, but it should not matter for the FFI bindings
 diff --git a/src/gc-mmtk/mmtk_julia/src/api.rs b/src/gc-mmtk/mmtk_julia/src/api.rs
 index 5d51f46981..464156f396 100644
 --- a/src/gc-mmtk/mmtk_julia/src/api.rs
@@ -359,6 +464,36 @@ index bb0e3a3d96..fa09abd109 100644
  fn mmtk_overallocation(old_val: usize, val: usize, max_val: usize) -> usize {
      let exp2 = usize::BITS as usize - old_val.leading_zeros() as usize;
      let inc = (1usize << (exp2 * 7 / 8)) * 4 + old_val / 8;
+diff --git a/src/gc-mmtk/mmtk_julia/src/julia_scanning.rs b/src/gc-mmtk/mmtk_julia/src/julia_scanning.rs
+index deb8201d81..daca0cb7dc 100644
+--- a/src/gc-mmtk/mmtk_julia/src/julia_scanning.rs
++++ b/src/gc-mmtk/mmtk_julia/src/julia_scanning.rs
+@@ -464,10 +464,10 @@ pub unsafe fn mmtk_scan_gcstack<EV: SlotVisitor<JuliaVMSlot>>(
+ 
+     #[cfg(feature = "julia_copy_stack")]
+     if !stkbuf.is_null() && copy_stack != 0 && (*ta).ptls.is_null() {
+-        if ((*ta).tid._M_i) < 0 {
++        if task_tid(ta) < 0 {
+             panic!("tid must be positive.")
+         }
+-        let stackbase = jl_gc_get_stackbase((*ta).tid._M_i);
++        let stackbase = jl_gc_get_stackbase(task_tid(ta));
+         ub = stackbase as u64;
+         lb = ub - ((*ta).ctx.copy_stack() as u64);
+         offset = (*ta).ctx.stkbuf as isize - lb as isize;
+@@ -722,3 +722,12 @@ pub unsafe fn mmtk_jl_bt_entry_jlvalue(
+     debug_assert!(!entry.is_null());
+     unsafe { ObjectReference::from_raw_address_unchecked(Address::from_mut_ptr(entry)) }
+ }
++
++#[cfg(target_os = "macos")]
++unsafe fn task_tid(ta: *const jl_task_t) -> i16 {
++    (*ta).tid
++}
++#[cfg(not(target_os = "macos"))]
++unsafe fn task_tid(ta: *const jl_task_t) -> i16 {
++    (*ta).tid._M_i
++}
 diff --git a/src/gc-mmtk/mmtk_julia/src/lib.rs b/src/gc-mmtk/mmtk_julia/src/lib.rs
 index 6e98a57c0a..527d91efa9 100644
 --- a/src/gc-mmtk/mmtk_julia/src/lib.rs
@@ -381,7 +516,7 @@ index 6e98a57c0a..527d91efa9 100644
      pub static mut MMTK_SIDE_LOG_BIT_BASE_ADDRESS: Address;
  }
 diff --git a/src/gc-stock.c b/src/gc-stock.c
-index 5905631583..aba86ffd8d 100644
+index 5905631583..ecf160e766 100644
 --- a/src/gc-stock.c
 +++ b/src/gc-stock.c
 @@ -1525,6 +1525,35 @@ static void gc_sweep_other(jl_ptls_t ptls, int sweep_full) JL_NOTSAFEPOINT
@@ -518,31 +653,33 @@ index 5905631583..aba86ffd8d 100644
      }
  
 +    JL_GC_TRACE(JL_GC_TRACE_ARM, collection, jl_atomic_load_relaxed(&gc_heap_stats.heap_size));
-+    JL_GC_TRACE(JL_GC_TRACE_WAIT_BEGIN, 1, 0);
++    JL_GC_TRACE(JL_GC_TRACE_WAIT_BEGIN, 1, jl_gc_trace_cputime());
      JL_TIMING_SUSPEND_TASK(GC, ct);
      JL_TIMING(GC, GC);
  
-@@ -4332,6 +4380,8 @@ JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection)
+@@ -4332,6 +4380,10 @@ JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection)
      gc_all_tls_states = jl_atomic_load_relaxed(&jl_all_tls_states);
      jl_gc_wait_for_the_world(gc_all_tls_states, gc_n_threads);
      JL_PROBE_GC_STOP_THE_WORLD();
 +    JL_GC_TRACE(JL_GC_TRACE_ALL_SAFE, 0, 0);
++    JL_GC_TRACE(JL_GC_TRACE_WAIT_END, 1, jl_gc_trace_cputime());
++    JL_GC_TRACE(JL_GC_TRACE_COLLECT_BEGIN, 0, jl_gc_trace_cputime());
 +    gc_trace_unpark(0);
  
      uint64_t t1 = jl_hrtime();
      uint64_t duration = t1 - t0;
-@@ -4356,7 +4406,10 @@ JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection)
+@@ -4356,7 +4408,10 @@ JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection)
  
      gc_n_threads = 0;
      gc_all_tls_states = NULL;
 +    gc_trace_park();
 +    JL_GC_TRACE(JL_GC_TRACE_RELEASE, jl_atomic_load_relaxed(&gc_heap_stats.heap_size), 0);
      jl_safepoint_end_gc();
-+    JL_GC_TRACE(JL_GC_TRACE_WAIT_END, 1, 0);
++    JL_GC_TRACE(JL_GC_TRACE_COLLECT_END, 0, jl_gc_trace_cputime());
      jl_gc_state_set(ptls, old_state, JL_GC_STATE_WAITING);
      JL_PROBE_GC_END();
      jl_safepoint_wait_thread_resume(ct); // block in thread-suspend now if requested, after clearing the gc_state
-@@ -4515,20 +4568,26 @@ void jl_parallel_gc_threadfun(void *arg)
+@@ -4515,20 +4570,26 @@ void jl_parallel_gc_threadfun(void *arg)
      free(targ);
  
      while (1) {
@@ -570,25 +707,29 @@ index 5905631583..aba86ffd8d 100644
              jl_atomic_fetch_add(&ptls->gc_tls.gc_sweeps_requested, -1);
          }
 diff --git a/src/safepoint.c b/src/safepoint.c
-index 7a70737f97..02f20e7d56 100644
+index 7a70737f97..228bc2a814 100644
 --- a/src/safepoint.c
 +++ b/src/safepoint.c
-@@ -331,6 +331,9 @@ void jl_safepoint_wait_gc(jl_task_t *ct) JL_NOTSAFEPOINT
+@@ -331,9 +331,13 @@ void jl_safepoint_wait_gc(jl_task_t *ct) JL_NOTSAFEPOINT
          // The thread should have set this already
          assert(jl_atomic_load_relaxed(&ct->ptls->gc_state) != JL_GC_STATE_UNSAFE);
      }
-+    int gc_waited = jl_atomic_load_relaxed(&jl_gc_running);
-+    if (gc_waited)
-+        JL_GC_TRACE(JL_GC_TRACE_WAIT_BEGIN, 0, 0);
++    int gc_waited = 0;
      // Use normal volatile load in the loop for speed until GC finishes.
      // Then use an acquire load to make sure the GC result is visible on this thread.
      while (jl_atomic_load_relaxed(&jl_gc_running) || jl_atomic_load_acquire(&jl_gc_running)) {
-@@ -342,6 +345,8 @@ void jl_safepoint_wait_gc(jl_task_t *ct) JL_NOTSAFEPOINT
++        if (!gc_waited)
++            JL_GC_TRACE(JL_GC_TRACE_WAIT_BEGIN, 0, jl_gc_trace_cputime());
++        gc_waited = 1;
+         // Use system mutexes rather than spin locking to minimize wasted CPU
+         // time on the idle cores while we wait for the GC to finish.
+         // This is particularly important when run under rr.
+@@ -342,6 +346,8 @@ void jl_safepoint_wait_gc(jl_task_t *ct) JL_NOTSAFEPOINT
              uv_cond_wait(&safepoint_cond_end, &safepoint_lock);
          uv_mutex_unlock(&safepoint_lock);
      }
 +    if (gc_waited)
-+        JL_GC_TRACE(JL_GC_TRACE_WAIT_END, 0, 0);
++        JL_GC_TRACE(JL_GC_TRACE_WAIT_END, 0, jl_gc_trace_cputime());
      if (ct != NULL)
          jl_gc_notify_task_resume(ct);
  }

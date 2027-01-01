@@ -1,0 +1,179 @@
+cost-04-s1 cimmix workers=2 room=96 {'trace': 1, 'sample': 1} foreign=0.10 ok
+cost-02-s1 sticky workers=2 room=96 {'trace': 1, 'sample': 1} foreign=0.12 ok
+cost-03-s1 sticky workers=2 room=96 {'trace': 0, 'sample': 0} foreign=0.10 ok
+cost-05-s1 cimmix workers=2 room=96 {'trace': 0, 'sample': 0} foreign=0.08 ok
+plant-01-s1 stock workers=4 room=384 {'kind': 'compute', 'fault': 'park'} foreign=0.41 ok
+cost-01-s1 stock workers=2 room=96 {'trace': 0, 'sample': 0} foreign=0.10 ok
+plant-03-s1 sticky workers=4 room=384 {'kind': 'compute', 'fault': 'park'} foreign=0.27 ok
+plant-06-s1 stock workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop', 'fault_ms': 0} foreign=0.03 ok
+plant-08-s1 cimmix workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop', 'fault_ms': 0} foreign=0.00 ok
+main-01-s1 stock workers=2 room=384  foreign=0.11 ok
+main-04-s1 stock workers=4 room=384  foreign=0.09 ok
+plant-02-s1 sticky workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop'} foreign=0.34 ok
+cost-00-s1 stock workers=2 room=96 {'trace': 1, 'sample': 1} foreign=0.10 ok
+main-06-s1 sticky workers=2 room=96  foreign=0.13 ok
+main-12-s1 cimmix workers=2 room=96  foreign=0.17 ok
+main-09-s1 sticky workers=4 room=96  foreign=0.10 ok
+plant-04-s1 cimmix workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop'} foreign=0.07 ok
+main-15-s1 cimmix workers=4 room=96  foreign=0.09 ok
+main-13-s1 cimmix workers=2 room=384  foreign=0.08 ok
+control-00-s1 stock workers=2 room=384 {'kind': 'compute'} foreign=0.14 ok
+plant-07-s1 sticky workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop', 'fault_ms': 0} foreign=0.00 ok
+main-08-s1 sticky workers=2 room=1536  foreign=0.10 ok
+main-02-s1 stock workers=2 room=1536  foreign=0.13 ok
+control-01-s1 stock workers=4 room=384 {'kind': 'compute'} foreign=0.18 ok
+plant-05-s1 cimmix workers=4 room=384 {'kind': 'compute', 'fault': 'park'} foreign=0.41 ok
+main-05-s1 stock workers=4 room=1536  foreign=0.14 ok
+main-11-s1 sticky workers=4 room=1536  foreign=0.12 ok
+plant-00-s1 stock workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop'} foreign=0.33 ok
+main-16-s1 cimmix workers=4 room=384  foreign=0.09 ok
+main-07-s1 sticky workers=2 room=384  foreign=0.10 ok
+main-03-s1 stock workers=4 room=96  foreign=0.09 ok
+main-10-s1 sticky workers=4 room=384  foreign=0.11 ok
+main-17-s1 cimmix workers=4 room=1536  foreign=0.10 ok
+main-00-s1 stock workers=2 room=96  foreign=0.13 ok
+main-14-s1 cimmix workers=2 room=1536  foreign=0.08 ok
+control-01-s2 stock workers=4 room=384 {'kind': 'compute'} foreign=0.15 ok
+plant-06-s2 stock workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop', 'fault_ms': 0} foreign=0.09 ok
+main-14-s2 cimmix workers=2 room=1536  foreign=0.10 ok
+plant-00-s2 stock workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop'} foreign=0.16 ok
+cost-00-s2 stock workers=2 room=96 {'trace': 1, 'sample': 1} foreign=0.11 ok
+main-07-s2 sticky workers=2 room=384  foreign=0.12 ok
+plant-07-s2 sticky workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop', 'fault_ms': 0} foreign=0.10 ok
+plant-08-s2 cimmix workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop', 'fault_ms': 0} foreign=0.43 ok
+main-05-s2 stock workers=4 room=1536  foreign=0.00 ok
+cost-01-s2 stock workers=2 room=96 {'trace': 0, 'sample': 0} foreign=0.10 ok
+main-03-s2 stock workers=4 room=96  foreign=0.11 ok
+main-06-s2 sticky workers=2 room=96  foreign=0.09 ok
+main-11-s2 sticky workers=4 room=1536  foreign=0.07 ok
+plant-02-s2 sticky workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop'} foreign=0.12 ok
+plant-04-s2 cimmix workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop'} foreign=1.06 other programs used 1.06 cores
+plant-04-s2 cimmix workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop'} foreign=0.47 ok
+main-15-s2 cimmix workers=4 room=96  foreign=0.08 ok
+cost-03-s2 sticky workers=2 room=96 {'trace': 0, 'sample': 0} foreign=0.02 ok
+main-09-s2 sticky workers=4 room=96  foreign=0.13 ok
+plant-05-s2 cimmix workers=4 room=384 {'kind': 'compute', 'fault': 'park'} foreign=0.16 ok
+main-13-s2 cimmix workers=2 room=384  foreign=0.09 ok
+plant-01-s2 stock workers=4 room=384 {'kind': 'compute', 'fault': 'park'} foreign=0.27 ok
+control-00-s2 stock workers=2 room=384 {'kind': 'compute'} foreign=0.12 ok
+main-17-s2 cimmix workers=4 room=1536  foreign=0.11 ok
+main-10-s2 sticky workers=4 room=384  foreign=0.10 ok
+main-04-s2 stock workers=4 room=384  foreign=0.13 ok
+cost-02-s2 sticky workers=2 room=96 {'trace': 1, 'sample': 1} foreign=0.14 ok
+plant-03-s2 sticky workers=4 room=384 {'kind': 'compute', 'fault': 'park'} foreign=0.13 ok
+cost-04-s2 cimmix workers=2 room=96 {'trace': 1, 'sample': 1} foreign=0.37 ok
+main-12-s2 cimmix workers=2 room=96  foreign=0.18 ok
+main-02-s2 stock workers=2 room=1536  foreign=0.14 ok
+main-00-s2 stock workers=2 room=96  foreign=0.07 ok
+main-01-s2 stock workers=2 room=384  foreign=0.09 ok
+main-16-s2 cimmix workers=4 room=384  foreign=0.09 ok
+main-08-s2 sticky workers=2 room=1536  foreign=0.09 ok
+cost-05-s2 cimmix workers=2 room=96 {'trace': 0, 'sample': 0} foreign=0.09 ok
+main-14-s3 cimmix workers=2 room=1536  foreign=0.11 ok
+plant-05-s3 cimmix workers=4 room=384 {'kind': 'compute', 'fault': 'park'} foreign=0.15 ok
+cost-03-s3 sticky workers=2 room=96 {'trace': 0, 'sample': 0} foreign=0.10 ok
+main-04-s3 stock workers=4 room=384  foreign=0.15 ok
+plant-00-s3 stock workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop'} foreign=0.24 ok
+main-01-s3 stock workers=2 room=384  foreign=0.12 ok
+cost-00-s3 stock workers=2 room=96 {'trace': 1, 'sample': 1} foreign=0.11 ok
+plant-02-s3 sticky workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop'} foreign=0.11 ok
+plant-04-s3 cimmix workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop'} foreign=0.07 ok
+main-08-s3 sticky workers=2 room=1536  foreign=0.12 ok
+main-16-s3 cimmix workers=4 room=384  foreign=0.11 ok
+main-11-s3 sticky workers=4 room=1536  foreign=0.00 ok
+main-07-s3 sticky workers=2 room=384  foreign=0.11 ok
+main-09-s3 sticky workers=4 room=96  foreign=0.11 ok
+control-00-s3 stock workers=2 room=384 {'kind': 'compute'} foreign=0.10 ok
+plant-08-s3 cimmix workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop', 'fault_ms': 0} foreign=0.34 ok
+main-13-s3 cimmix workers=2 room=384  foreign=0.09 ok
+control-01-s3 stock workers=4 room=384 {'kind': 'compute'} foreign=0.14 ok
+main-02-s3 stock workers=2 room=1536  foreign=0.12 ok
+main-15-s3 cimmix workers=4 room=96  foreign=0.11 ok
+main-03-s3 stock workers=4 room=96  foreign=0.10 ok
+plant-06-s3 stock workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop', 'fault_ms': 0} foreign=0.10 ok
+main-12-s3 cimmix workers=2 room=96  foreign=0.10 ok
+main-05-s3 stock workers=4 room=1536  foreign=0.11 ok
+plant-01-s3 stock workers=4 room=384 {'kind': 'compute', 'fault': 'park'} foreign=0.23 ok
+cost-01-s3 stock workers=2 room=96 {'trace': 0, 'sample': 0} foreign=0.11 ok
+main-06-s3 sticky workers=2 room=96  foreign=0.10 ok
+cost-02-s3 sticky workers=2 room=96 {'trace': 1, 'sample': 1} foreign=0.00 ok
+main-00-s3 stock workers=2 room=96  foreign=0.09 ok
+cost-04-s3 cimmix workers=2 room=96 {'trace': 1, 'sample': 1} foreign=0.08 ok
+cost-05-s3 cimmix workers=2 room=96 {'trace': 0, 'sample': 0} foreign=0.09 ok
+main-17-s3 cimmix workers=4 room=1536  foreign=0.10 ok
+main-10-s3 sticky workers=4 room=384  foreign=0.09 ok
+plant-07-s3 sticky workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop', 'fault_ms': 0} foreign=0.23 ok
+plant-03-s3 sticky workers=4 room=384 {'kind': 'compute', 'fault': 'park'} foreign=0.44 ok
+plant-04-s4 cimmix workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop'} foreign=0.06 ok
+main-16-s4 cimmix workers=4 room=384  foreign=0.10 ok
+main-08-s4 sticky workers=2 room=1536  foreign=0.11 ok
+cost-05-s4 cimmix workers=2 room=96 {'trace': 0, 'sample': 0} foreign=0.11 ok
+main-12-s4 cimmix workers=2 room=96  foreign=0.09 ok
+cost-01-s4 stock workers=2 room=96 {'trace': 0, 'sample': 0} foreign=0.10 ok
+plant-02-s4 sticky workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop'} foreign=0.23 ok
+control-00-s4 stock workers=2 room=384 {'kind': 'compute'} foreign=0.10 ok
+plant-05-s4 cimmix workers=4 room=384 {'kind': 'compute', 'fault': 'park'} foreign=0.16 ok
+main-06-s4 sticky workers=2 room=96  foreign=0.10 ok
+main-07-s4 sticky workers=2 room=384  foreign=0.11 ok
+cost-03-s4 sticky workers=2 room=96 {'trace': 0, 'sample': 0} foreign=0.10 ok
+plant-00-s4 stock workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop'} foreign=0.51 other programs used 0.51 cores
+plant-00-s4 stock workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop'} foreign=0.15 ok
+plant-03-s4 sticky workers=4 room=384 {'kind': 'compute', 'fault': 'park'} foreign=0.00 ok
+main-01-s4 stock workers=2 room=384  foreign=0.10 ok
+main-13-s4 cimmix workers=2 room=384  foreign=0.08 ok
+plant-08-s4 cimmix workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop', 'fault_ms': 0} foreign=0.26 ok
+main-02-s4 stock workers=2 room=1536  foreign=0.12 ok
+plant-07-s4 sticky workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop', 'fault_ms': 0} foreign=0.58 other programs used 0.58 cores
+plant-07-s4 sticky workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop', 'fault_ms': 0} foreign=0.13 ok
+main-10-s4 sticky workers=4 room=384  foreign=0.09 ok
+cost-04-s4 cimmix workers=2 room=96 {'trace': 1, 'sample': 1} foreign=0.09 ok
+main-05-s4 stock workers=4 room=1536  foreign=0.09 ok
+control-01-s4 stock workers=4 room=384 {'kind': 'compute'} foreign=0.16 ok
+main-14-s4 cimmix workers=2 room=1536  foreign=0.09 ok
+main-09-s4 sticky workers=4 room=96  foreign=0.01 ok
+cost-02-s4 sticky workers=2 room=96 {'trace': 1, 'sample': 1} foreign=0.08 ok
+main-03-s4 stock workers=4 room=96  foreign=0.14 ok
+plant-01-s4 stock workers=4 room=384 {'kind': 'compute', 'fault': 'park'} foreign=0.08 ok
+main-17-s4 cimmix workers=4 room=1536  foreign=0.10 ok
+plant-06-s4 stock workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop', 'fault_ms': 0} foreign=0.29 ok
+main-11-s4 sticky workers=4 room=1536  foreign=1.11 other programs used 1.11 cores
+main-11-s4 sticky workers=4 room=1536  foreign=0.21 ok
+main-00-s4 stock workers=2 room=96  foreign=0.16 ok
+cost-00-s4 stock workers=2 room=96 {'trace': 1, 'sample': 1} foreign=0.11 ok
+main-04-s4 stock workers=4 room=384  foreign=0.13 ok
+main-15-s4 cimmix workers=4 room=96  foreign=0.09 ok
+plant-05-s5 cimmix workers=4 room=384 {'kind': 'compute', 'fault': 'park'} foreign=0.08 ok
+plant-03-s5 sticky workers=4 room=384 {'kind': 'compute', 'fault': 'park'} foreign=0.39 ok
+plant-06-s5 stock workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop', 'fault_ms': 0} foreign=0.30 ok
+main-09-s5 sticky workers=4 room=96  foreign=0.10 ok
+main-06-s5 sticky workers=2 room=96  foreign=0.10 ok
+control-01-s5 stock workers=4 room=384 {'kind': 'compute'} foreign=0.00 ok
+cost-03-s5 sticky workers=2 room=96 {'trace': 0, 'sample': 0} foreign=0.12 ok
+cost-01-s5 stock workers=2 room=96 {'trace': 0, 'sample': 0} foreign=0.10 ok
+main-11-s5 sticky workers=4 room=1536  foreign=0.13 ok
+main-16-s5 cimmix workers=4 room=384  foreign=0.09 ok
+plant-02-s5 sticky workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop'} foreign=0.46 ok
+main-07-s5 sticky workers=2 room=384  foreign=0.13 ok
+main-15-s5 cimmix workers=4 room=96  foreign=0.11 ok
+control-00-s5 stock workers=2 room=384 {'kind': 'compute'} foreign=0.12 ok
+cost-00-s5 stock workers=2 room=96 {'trace': 1, 'sample': 1} foreign=0.11 ok
+plant-04-s5 cimmix workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop'} foreign=0.00 ok
+main-05-s5 stock workers=4 room=1536  foreign=0.15 ok
+main-10-s5 sticky workers=4 room=384  foreign=0.15 ok
+cost-04-s5 cimmix workers=2 room=96 {'trace': 1, 'sample': 1} foreign=0.15 ok
+main-12-s5 cimmix workers=2 room=96  foreign=0.09 ok
+main-03-s5 stock workers=4 room=96  foreign=0.12 ok
+plant-07-s5 sticky workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop', 'fault_ms': 0} foreign=0.05 ok
+cost-02-s5 sticky workers=2 room=96 {'trace': 1, 'sample': 1} foreign=0.11 ok
+main-00-s5 stock workers=2 room=96  foreign=0.11 ok
+plant-08-s5 cimmix workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop', 'fault_ms': 0} foreign=0.09 ok
+main-17-s5 cimmix workers=4 room=1536  foreign=0.13 ok
+plant-00-s5 stock workers=4 room=384 {'kind': 'compute', 'fault': 'gcstop'} foreign=0.00 ok
+main-13-s5 cimmix workers=2 room=384  foreign=0.10 ok
+plant-01-s5 stock workers=4 room=384 {'kind': 'compute', 'fault': 'park'} foreign=0.15 ok
+main-08-s5 sticky workers=2 room=1536  foreign=0.12 ok
+main-02-s5 stock workers=2 room=1536  foreign=0.11 ok
+main-14-s5 cimmix workers=2 room=1536  foreign=0.13 ok
+cost-05-s5 cimmix workers=2 room=96 {'trace': 0, 'sample': 0} foreign=0.09 ok
+main-04-s5 stock workers=4 room=384  foreign=0.13 ok
+main-01-s5 stock workers=2 room=384  foreign=0.10 ok

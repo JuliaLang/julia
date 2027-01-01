@@ -22,6 +22,22 @@ Open `dashboard/index.html`. It needs `data.js` beside it and no server.
 | `gc-trace.patch` | Event trace and switches for Julia, against 18e63d1b21 |
 | `mmtk-core-trace.patch` | Scheduler events for mmtk-core, against 5025c5c |
 
+## MMU on a Mac
+
+    ./build-mac.sh                              # three runtimes in worktrees, about 15 minutes
+    .venv/bin/python run_mmu.py --reps 5        # about an hour; continues where it was stopped. Leave the Mac alone meanwhile
+    .venv/bin/python check_plant.py raw-mmu
+    .venv/bin/python check_kernel.py stock      # also sticky and cimmix. Needs Xcode
+    .venv/bin/python analyze_mmu.py && python3 build_mmu_site.py
+
+The other sections of the page, which are those of the first campaign plus Go and V8:
+
+    scaling/build-mac.sh                        # needs go, node and julia +1.13
+    .venv/bin/python run_sweeps.py --reps 5     # about 70 minutes, the same rules
+    .venv/bin/python build_sweeps_site.py
+
+Then open `site-mmu/index.html`. `MMU_SPEC.md` has the definitions and, under "On macOS", the method.
+
 ## Builds
 
 `build.sh` expects worktrees of JuliaLang/julia at 18e63d1b21, already built, in

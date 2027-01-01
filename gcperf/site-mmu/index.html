@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Julia GC on a Mac: how much time the program gets</title>
+<meta name="claude:search" content="Dashboard of garbage collector benchmarks for Julia on an Apple M4 Mac. Compares the Stock, StickyImmix and ConcurrentImmix collectors, with Go and V8 for reference, on minimum mutator utilization (MMU), request delay, pauses, memory and CPU. Charts with selectors for threads, headroom and load.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#1d1d1f);--ink:light-dark(#17181a,#efeff0);--mute:light-dark(#5b5e63,#a9abb0);--rule:light-dark(#dcdee1,#3b3c40);--soft:light-dark(#f3f4f5,#28292c);--stop:light-dark(#d4351c,#f0604a);--stock:light-dark(#257de0,#338ced);--sticky:light-dark(#f47230,#e76624);--cimmix:light-dark(#00b894,#00a888);--go:light-dark(#8a4fd0,#a678e8);--v8:light-dark(#c2387f,#ea5a88);--g:light-dark(#d4351c,#f0604a);--b:light-dark(#8a4fd0,#a678e8);--q:light-dark(#b98a00,#b98a10)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Schibsted Grotesk",system-ui,sans-serif;overflow-x:clip}
+main,header{max-width:1160px;margin:auto;padding:0 20px}header{padding-top:28px}
+h1{font-size:26px;line-height:1.2;margin:0 0 4px}h2{font-size:22px;line-height:1.25;margin:0 0 4px}h3{font-size:16px;line-height:1.3;margin:0 0 2px}
+p{margin:0 0 12px;max-width:74ch}.mute,.how{color:var(--mute)}.how{font-size:15px}
+section{border-top:1px solid var(--rule);padding:28px 0 36px}
+.key{display:grid;grid-template-columns:repeat(3,1fr);gap:20px;margin:18px 0 28px;font-size:15px;line-height:1.4}.key b{display:block;font-size:16px}
+.d{display:inline-block;width:11px;height:11px;border-radius:50%;background:var(--c);margin-right:7px}
+.groups{display:grid;grid-template-columns:repeat(3,1fr);gap:26px 36px;margin-top:18px}
+.row{display:grid;grid-template-columns:136px 1fr 74px;gap:8px;align-items:center;font-size:14px;line-height:1.3;margin-top:7px}.row>span:last-child{text-align:right;font-variant-numeric:tabular-nums;font-weight:500}
+.track{height:16px;position:relative;background:var(--soft)}.track i{position:absolute;inset:0 auto 0 0;background:var(--c);min-width:2px}.track u{position:absolute;top:7px;height:2px;background:var(--ink);min-width:2px}.names{font-size:13px;display:flex;flex-wrap:wrap;gap:0 12px;margin:4px 0 8px}.names .d{width:9px;height:9px;margin-right:5px}
+.note{font-size:13px;color:var(--mute);margin:0}
+label{font-size:15px;font-weight:500}select{font:inherit;min-height:44px;color:var(--ink);background:var(--bg);border:1px solid var(--mute);padding:6px 10px;border-radius:4px;margin-left:6px;max-width:100%}
+.bar{position:sticky;top:0;z-index:2;background:var(--bg);padding:8px 0;display:flex;gap:8px 20px;flex-wrap:wrap;align-items:center}
+.three{display:grid;grid-template-columns:repeat(3,1fr);gap:28px;margin-top:16px}.two{display:grid;grid-template-columns:3fr 2fr;gap:36px;margin-top:16px}
+svg{display:block;width:100%;overflow:visible;font-size:13px}svg text{fill:var(--mute);font-family:inherit}svg .name{fill:var(--ink);font-weight:700;paint-order:stroke;stroke:var(--bg);stroke-width:4px}
+.strip{display:grid;grid-template-columns:170px 1fr;gap:20px;align-items:center;border-top:1px solid var(--rule);padding:14px 0}.strip b{font-size:16px}.strip p{font-size:14px;margin:4px 0 0;line-height:1.45}
+.lg{display:flex;flex-wrap:wrap;gap:6px 22px;font-size:14px;margin:12px 0}.lg span{display:flex;align-items:center;gap:7px}.lg i{width:22px;height:12px}
+.stack{display:flex;height:22px;gap:2px;background:var(--bg)}.stack i{background:var(--c)}.stack i:nth-child(2){opacity:.55}.stack i:nth-child(3){background:var(--rule)}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:14.5px;line-height:1.4}th,td{text-align:left;vertical-align:top;padding:10px 14px 10px 0;border-bottom:1px solid var(--rule);min-width:150px}th:first-child{min-width:110px}thead th{white-space:nowrap}tbody th{font-weight:500;color:var(--mute)}
+ul{margin:0;padding-left:20px}li{margin-bottom:8px;max-width:80ch}
+@media(max-width:860px){.key,.groups,.three,.two{grid-template-columns:minmax(0,1fr)}.strip{grid-template-columns:minmax(0,1fr);gap:8px}main,header{padding-inline:16px}.scroll th:first-child{position:sticky;left:0;background:var(--bg);min-width:92px}}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:36px;margin-top:16px}.parts{display:flex;height:16px;gap:2px;background:var(--soft)}.parts i{display:block}
+#tip{position:fixed;z-index:9;pointer-events:none;background:var(--ink);color:var(--bg);font-size:13px;line-height:1.4;padding:7px 10px;border-radius:4px;white-space:pre;display:none}
+details{margin-top:18px}summary{cursor:pointer;font-weight:500;min-height:32px}td{font-variant-numeric:tabular-nums}.tight th,.tight td{min-width:0;padding:7px 16px 7px 0}#live{font-weight:500}
+@media(max-width:860px){.pair{grid-template-columns:minmax(0,1fr)}}
+</style></head><body>
+<header>
+<h1>Julia GC on a Mac: how much time the program gets</h1>
+<p class="mute" id="status"></p>
+<div class="key">
+<div><b><i class="d" style="--c:var(--stock)"></i>Stock</b>Julia's default collector. Stops the program for every collection. Most trace only recently allocated objects.</div>
+<div><b><i class="d" style="--c:var(--sticky)"></i>StickyImmix</b>MMTk. Same approach as Stock, built on a different heap and scheduler.</div>
+<div><b><i class="d" style="--c:var(--cimmix)"></i>ConcurrentImmix</b>MMTk, not tuned yet. Finds live objects while the program runs, with a short stop before and after. When it falls behind, threads also wait for memory.</div>
+</div>
+<p class="note" style="max-width:none"><i class="d" style="--c:var(--go)"></i>Go and <i class="d" style="--c:var(--v8)"></i>V8 appear in the section on live data. They run the same program there: Go in its own language, V8 as WebAssembly compiled from the Julia source.</p>
+</header>
+<main>
+<section>
+<h2>The least time a thread gets</h2>
+<p class="how">Background threads always have work to do. Take any stretch of time of a given length, anywhere in the run: what is the smallest share of it that a thread spent running the program? This is the minimum mutator utilization (MMU). A curve that leaves zero further to the left means shorter worst freezes.</p>
+<div class="bar"><label>Background threads <select id="w"><option value="2">2, cores to spare</option><option value="4">4, more threads than fast cores</option></select></label><label>Headroom <select id="room"></select></label><label><input type="checkbox" id="fair" style="width:18px;height:18px;vertical-align:-3px"> Count time on slow cores at what it is worth on fast ones</label></div>
+<div class="names" id="names"></div>
+<div class="three">
+<div><h3>Worst thread</h3><p class="note">Higher is better. One held thread is enough to lower it.</p><svg id="thread"></svg></div>
+<div><h3>Whole program</h3><p class="note">Higher is better. All background threads together.</p><svg id="program"></svg></div>
+<div><h3>Worst 1% of moments</h3><p class="note">Higher is better. Tells frequent losses from one rare event.</p><svg id="p1"></svg></div>
+</div>
+<p class="note" style="margin-top:12px">Points are medians of the runs, thin vertical lines the full range. Headroom is how much the program may allocate before the next collection; 384 MiB of data stays live.</p>
+</section>
+<section>
+<h2>Who took the time</h2>
+<div class="lg"><span><i style="background:var(--g)"></i>Ran the collection on this thread</span><span><i style="background:var(--b)"></i>Held by the GC: stopped, or waiting for memory</span><span><i style="background:var(--q)"></i>Ready to run, but without a core</span></div>
+<div class="pair"><div><h3>In the worst stretch of <select id="ms" aria-label="length of the stretch" style="min-height:36px"></select></h3><div id="took"></div></div>
+<div><h3>Over the whole run</h3><p class="note" style="min-height:0">Share of the background threads' time</p><div id="lost"></div></div></div>
+</section>
+<section>
+<h2>What the program's user notices when threads never rest</h2>
+<p class="how">One more thread answers 300 requests per second, sent on a fixed schedule by another process. Delay counts from the moment a request was due, so waiting in line counts too.</p>
+<div class="groups" id="out"></div>
+</section>
+<section>
+<h2>Inside the collector</h2>
+<div class="scroll"><table class="tight" id="gc"></table></div>
+</section>
+<section>
+<h2>Does the program run slower between stops?</h2>
+<p class="how">The processor's own counters, read by each thread while it runs on a fast core. One operation builds a tree of 1,023 objects, reads it, and keeps one in five. Differences here come from how the compiler allocates and from write barriers, not from stops.</p>
+<div class="scroll"><table class="tight" id="speed"></table></div>
+</section>
+<div id="orig"><section>
+<h2>Same work, same load: what each collector costs</h2>
+<p class="how">A service answers 300 requests per second and draws 60 frames per second while 2 background threads allocate memory at a fixed rate. 128 MiB of data stays live, and each collector chooses its own heap size. In the section above, the threads allocate as fast as they can instead.</p>
+<div class="bar"><label>Background allocation <select id="o-load"></select></label></div>
+<p class="note">Bar and number: median of the runs. Thin line: full range.</p>
+<div class="groups" id="o-outcomes"></div>
+</section>
+<section>
+<h2>Pauses: how the program gets stopped</h2>
+<p class="how">Same runs as above (<span id="o-loadname"></span>). To collect, the GC asks every thread to stop, waits until they all have (time to safepoint), works, then lets them go. A thread can also be blocked while the program is not formally stopped, for example when it needs memory before marking is finished. For both MMTk collectors, time to safepoint also includes switching the safepoint on, so their numbers are not directly comparable with Stock yet.</p>
+<div class="groups" id="o-pauses"></div>
+</section>
+<section>
+<h2>How much load each collector can take</h2>
+<p class="how">The same service with requests arriving faster and faster, and 600 MB/s of background allocation. A collector has reached its limit when the delay climbs steeply, because requests then queue up faster than they are answered.</p>
+<div class="three"><div><h3>Typical delay (p50)</h3><p class="note">Lower is better. Each line up is 10× longer.</p><svg id="o-r1"></svg></div><div><h3>Slow delay (p99)</h3><p class="note">Lower is better. Each line up is 10× longer.</p><svg id="o-r2"></svg></div><div><h3>Events later than one 60 Hz frame</h3><p class="note">Lower is better.</p><svg id="o-r3"></svg></div></div>
+</section>
+<section>
+<h2>What more memory buys</h2>
+<p class="how">Headroom is how much a program may allocate before the next collection. Each line joins the same four settings, left to right: 64, 128, 256 and 512 MiB of headroom. Background allocation is 1,500 MB/s. Thin vertical lines show the range over all runs.</p>
+<div class="three"><div><h3>Slow delay (p99)</h3><p class="note">Lower is better. Each step up the scale is 10×.</p><svg id="o-m1"></svg></div><div><h3>Background work completed</h3><p class="note">Higher is better.</p><svg id="o-m2"></svg></div><div><h3>CPU used</h3><p class="note">Lower is better.</p><svg id="o-m3"></svg></div></div>
+</section>
+<section>
+<h2>One second in the life of each heap</h2>
+<p class="how">Read left to right. Memory in use climbs while the program allocates and drops when a collection frees it. Red and grey are time the program loses, so less of both is better. All three collectors run the same program with the same rule: live data plus 256 MiB of headroom. The line is drawn straight between measured points.</p>
+<div class="lg"><span><i style="height:3px;background:var(--ink)"></i>Memory in use</span><span><i style="height:0;border-top:2px dashed var(--mute)"></i>Limit</span><span><i style="background:var(--stop);opacity:.55"></i>Program stopped</span><span><i style="background:var(--mute);opacity:.35"></i>All threads waiting for the GC</span><span><i style="height:5px;background:var(--cimmix)"></i>ConcurrentImmix is marking</span></div>
+<div id="o-strips"></div>
+</section>
+<section>
+<h2>When should ConcurrentImmix start marking?</h2>
+<p class="how">Marking while the program runs only helps if it starts in time, but starting early frees less memory per collection for the same marking work. The other two collectors have no such setting. Each point starts marking when this share of a 256 MiB headroom is used.</p>
+<div class="three trig"><div><h3>Background work completed</h3><p class="note">Higher is better.</p><svg id="o-t1"></svg></div><div><h3>Slow delay (p99)</h3><p class="note">Lower is better. Each step up the scale is 10×.</p><svg id="o-t2"></svg></div><div><h3>Time threads could not run</h3><p class="note">Lower is better.</p><svg id="o-t3"></svg></div></div>
+</section>
+<section>
+<h2>What happens as live data grows</h2>
+<p class="how">One thread builds and drops small trees as fast as it can while more and more data stays live. Go and V8 run the same program for reference (V8 through WasmCodegen.jl). The program has one thread and 3 more fast cores for the collector. The chart shows the 99th percentile wait of a request that arrives at a random moment.</p>
+<div class="two"><div><h3>Slow wait (p99) against live data</h3><p class="note">Lower is better. Each line up is 10× longer. A flat line means the wait does not depend on heap size. Hollow points finished no full collection in at least one run, so they look better than they should.</p><svg id="o-scale"></svg></div><div><h3>Share of time in stalls over 1 ms</h3><p class="note" id="o-stallnote"></p><div id="o-stall"></div></div></div>
+<div class="bar" style="position:static;margin-top:24px"><label>Live data <select id="o-gib"></select></label></div>
+<div class="two"><div><h3>Least work done in any stretch of time</h3><p class="note">Higher is better. The same question as the first section, for all five: in the worst stretch of a given length, how much did the program get done, compared with its own normal speed? This counts everything that slows an operation down, such as help with marking.</p><svg id="o-least"></svg></div><div><h3>What it costs</h3><p class="note">Medians at the chosen size. Lower is better.</p><div class="scroll"><table class="tight" id="o-costs"></table></div></div></div>
+</section>
+<section>
+<h2>When does treating new objects separately pay off?</h2>
+<p class="how">Stock and StickyImmix mostly trace new objects, betting that few of them survive. This job does the same amount of work each time, but keeps a larger and larger share of its new objects. ConcurrentImmix makes no such bet, so its line should stay level.</p>
+<div class="three" style="grid-template-columns:repeat(auto-fit,minmax(min(100%,400px),1fr))"><div><h3>Time to finish the job</h3><p class="note">Lower is better.</p><svg id="o-g1"></svg></div><div><h3>CPU time used</h3><p class="note">Lower is better.</p><svg id="o-g2"></svg></div></div>
+</section>
+<section>
+<h2>How well the GC uses its own threads</h2>
+<div class="two" style="grid-template-columns:repeat(auto-fit,minmax(min(100%,400px),1fr))"><div><h3>Typical pause as GC threads are added</h3><p class="note">Lower is better. 128 MiB live, no new objects survive. A flat line means extra threads do not help. With 4, every fast core collects. ConcurrentImmix has a short and a longer kind of stop, and its median can be either.</p><svg id="o-speed"></svg></div><div><h3>What GC threads do during a pause</h3><p class="note">Two GC threads. Solid: collecting. Light: looking for work. Grey: asleep.</p><div id="o-threads"></div></div></div>
+</section>
+<section>
+<h2>Architecture: trade-offs and current weaknesses</h2>
+<div class="scroll"><table><thead><tr><th></th><th><i class="d" style="--c:var(--stock)"></i>Stock</th><th><i class="d" style="--c:var(--sticky)"></i>StickyImmix</th><th><i class="d" style="--c:var(--cimmix)"></i>ConcurrentImmix</th><th><i class="d" style="--c:var(--go)"></i>Go</th><th><i class="d" style="--c:var(--v8)"></i>V8</th></tr></thead><tbody>
+<tr><th>Finds live objects</th><td>With the program stopped</td><td>With the program stopped</td><td>Mostly while the program runs, sometimes inside the final stop</td><td>While the program runs</td><td>While the program runs, except new objects</td></tr>
+<tr><th>Treats new objects separately</th><td>Yes</td><td>Yes</td><td>No</td><td>No</td><td>Yes, and moves the survivors</td></tr>
+<tr><th>If allocation outruns the GC</th><td>Stops and collects</td><td>Stops and collects</td><td>Threads that need memory block until marking ends</td><td>Allocating threads help with marking</td><td>Allocating thread helps with marking</td></tr>
+<tr><th>What limits it here</th><td>Full collections stop the program for a time that grows with live data</td><td>Same, plus a fixed cost: a collection takes <span id="o-fixed"></span> even with almost nothing live</td><td>Every cycle is a full one, and threads spend much of it waiting for memory. See the section on when to start marking</td><td>Marking competes with the program for cores. How much this costs when no core is spare is not measured</td><td>Frequent stops to copy new objects</td></tr>
+</tbody></table></div>
+</section></div>
+<section>
+<h2>Can these numbers be trusted on macOS?</h2>
+<p class="how">macOS cannot pin threads to cores. So every thread measures itself: about every 20 µs it reads the time and its own CPU time, and the difference is exactly the time it was off a core.</p>
+<div class="scroll"><table class="tight" id="checks"></table></div>
+<ul id="about" style="margin-top:18px"></ul>
+<details><summary>All settings as a table</summary><div class="scroll"><table class="tight" id="all"></table></div></details>
+</section>
+</main><div id="tip" role="status"></div>
+<script src="data.js"></script>
+<script src="sweeps.js"></script>
+<script>
+{
+const N={stock:'Stock',sticky:'StickyImmix',cimmix:'ConcurrentImmix'},A=D.arms,$=i=>document.getElementById(i),c=a=>`var(--${a})`;
+const num=v=>v==null?'n/a':v>=100?Math.round(v).toLocaleString('en-US'):v>=10?v.toFixed(0):v>=1?v.toFixed(1):v===0?'0':v>=.1?v.toFixed(2):v.toFixed(3);
+const pc=v=>v==null?'n/a':v===0?'0%':v<1?'under 1%':v.toFixed(0)+'%',room=m=>m>=1024?m/1024+' GiB':m+' MiB',rng=(v,u='')=>v?`${num(v[0])}${u} <span class="mute">(${num(v[1])} to ${num(v[2])})</span>`:'n/a';
+D.rooms.forEach(m=>$('room').add(new Option(`${room(m)} (${m/D.live}× live data)`,m)));$('room').value=D.rooms[1];
+const S=()=>D.runs[$('w').value+'-'+$('room').value];
+D.runs['2-'+D.rooms[0]].stock.mmu.forEach(m=>$('ms').add(new Option(m.ms===1000?'1 s':m.ms+' ms',m.ms)));$('ms').value=100;
+$('names').innerHTML=A.map(a=>`<span><i class="d" style="--c:${c(a)}"></i>${N[a]}</span>`).join('');
+const tip=$('tip'),show=(e,t)=>{tip.textContent=t;tip.style.display='block';const r=tip.getBoundingClientRect();tip.style.left=Math.max(6,Math.min(innerWidth-r.width-8,e.clientX+14))+'px';tip.style.top=(e.clientY+r.height+20>innerHeight?e.clientY-r.height-12:e.clientY+16)+'px'},hide=()=>tip.style.display='none';
+document.addEventListener('pointermove',e=>{const t=e.target.closest?.('[data-tip]');if(t)show(e,t.dataset.tip);else if(!e.target.closest?.('svg'))hide()});
+const NS='http://www.w3.org/2000/svg',el=(n,at,g,t)=>{const e=document.createElementNS(NS,n);for(const k in at)e.setAttribute(k,at[k]);if(t!=null)e.textContent=t;g.append(e);return e};
+function curve(id,k0){const key=$('fair').checked?k0+'_fast':k0,g=$(id);g.replaceChildren();const W=g.clientWidth,H=280,L=44,R=12,T=12,B=H-42,X=v=>L+Math.log10(v)/3*(W-L-R),Y=v=>B-v/100*(B-T),s=S();g.setAttribute('viewBox',`0 0 ${W} ${H}`);g.style.height=H+'px';
+  for(const t of [0,25,50,75,100]){el('line',{x1:L,x2:W-R,y1:Y(t),y2:Y(t),stroke:'var(--rule)'},g);el('text',{x:L-7,y:Y(t)+4,'text-anchor':'end'},g,t+'%')}
+  for(const t of [1,10,100,1000])el('text',{x:X(t),y:B+18,'text-anchor':t===1000?'end':'middle'},g,t===1000?'1 s':t+' ms');el('text',{x:W-R,y:B+36,'text-anchor':'end'},g,'Length of the stretch');
+  const cross=el('line',{y1:T,y2:B,stroke:'var(--mute)',opacity:0},g);
+  for(const a of A){if(!s[a])continue;const P=s[a].mmu;el('polyline',{points:P.map(m=>X(m.ms)+','+Y(m[key][0])).join(' '),fill:'none',stroke:c(a),'stroke-width':2,'stroke-linejoin':'round'},g);
+    for(const m of P){el('line',{x1:X(m.ms),x2:X(m.ms),y1:Y(m[key][1]),y2:Y(m[key][2]),stroke:c(a),'stroke-width':1},g);el('circle',{cx:X(m.ms),cy:Y(m[key][0]),r:4,fill:c(a),stroke:'var(--bg)','stroke-width':2},g)}}
+  const ms=s.stock.mmu.map(m=>m.ms);g.onpointermove=e=>{const x=e.clientX-g.getBoundingClientRect().left,i=ms.reduce((b,m,j)=>Math.abs(X(m)-x)<Math.abs(X(ms[b])-x)?j:b,0);cross.setAttribute('x1',X(ms[i]));cross.setAttribute('x2',X(ms[i]));cross.setAttribute('opacity',.5);
+    show(e,`Any ${ms[i]===1000?'1 s':ms[i]+' ms'}\n`+A.filter(a=>s[a]).map(a=>{const v=s[a].mmu[i][key];return `${N[a]}: ${v[0].toFixed(1)}% (${v[1].toFixed(1)} to ${v[2].toFixed(1)})`}).join('\n'))};g.onpointerleave=()=>{cross.setAttribute('opacity',0);hide()}}
+const WHO=['Ran the collection','Held by the GC','Without a core'],parts=(a,v)=>`<div class="row"><span><i class="d" style="--c:${c(a)}"></i>${N[a]}</span><span class="parts">${v.map((x,i)=>x>.05?`<i style="width:${x}%;background:var(--${'gbq'[i]})" data-tip="${N[a]}\n${WHO[i]}: ${x.toFixed(1)}%"></i>`:'').join('')}</span><span>${v.reduce((p,q)=>p+q,0).toFixed(0)}%</span></div>`;
+const took=()=>$('took').innerHTML=A.filter(a=>S()[a]).map(a=>parts(a,S()[a].mmu.find(m=>m.ms==$('ms').value).took)).join('');
+const OUT=[['Typical delay (p50)','p50','ms'],['Slow delay (p99)','p99','ms'],['Longest delay','max','ms'],['Background work, thousand operations/s','ops','',1],['CPU time per operation','cpu_op','µs'],['Memory used, average','mem','MiB']];
+function draw(){const s=S();['thread','program','p1'].forEach(k=>curve(k,k));took();
+  $('lost').innerHTML=A.filter(a=>s[a]).map(a=>parts(a,s[a].lost.map(v=>v[0]))).join('');
+  $('out').innerHTML=OUT.map(([n,k,u,more])=>{const top=Math.max(...A.map(a=>s[a]?.[k]?.[2]||0));return `<div><h3>${n}</h3><p class="note">${more?'Higher':'Lower'} is better</p>`+A.map(a=>{const v=s[a]?.[k];return `<div class="row"><span><i class="d" style="--c:${c(a)}"></i>${N[a]}</span><span class="track" ${v?`data-tip="${N[a]}\nmedian ${num(v[0])} ${u}\nrange ${num(v[1])} to ${num(v[2])} ${u}"`:''}><i style="--c:${c(a)};width:${v?v[0]/top*100:0}%"></i>${v?`<u style="left:${v[1]/top*100}%;width:${(v[2]-v[1])/top*100}%"></u>`:''}</span><span>${v?num(v[0])+' '+u:'n/a'}</span></div>`}).join('')+'</div>'}).join('');
+  const head='<thead><tr><th></th>'+A.map(a=>`<th><i class="d" style="--c:${c(a)}"></i>${N[a]}</th>`).join('')+'</tr></thead>',row=(n,f)=>`<tr><th>${n}</th>${A.map(a=>`<td>${s[a]?f(s[a]):'n/a'}</td>`).join('')}</tr>`;
+  $('gc').innerHTML=head+'<tbody>'+[['Collections finished in 20 s',r=>rng(r.cycles)],['Program stopped, share of time',r=>rng(r.stopped,'%')],['Stop, typical',r=>rng(r.pause50,' ms')],['Stop, longest',r=>rng(r.pausemax,' ms')],['By kind, typical',r=>Object.entries(r.kinds).map(([k,v])=>`${k}: ${num(v[1]?.[0])} ms`).join('<br>')],['One thread held, longest',r=>rng(r.holdmax,' ms')],['All threads stopped after (p50)',r=>rng(r.safe50,' µs')],['Thread runs again after release (p50)',r=>rng(r.wake50,' µs')],['Marking while the program may run',r=>r.marking[0]?rng(r.marking,'%')+' of time':'never']].map(([n,f])=>row(n,f)).join('')+'</tbody>';
+  const sp=(w,i,u)=>r=>r.speed[w][i]?rng(r.speed[w][i],u):'too few samples';
+  $('speed').innerHTML=head+'<tbody>'+row('Time per operation',sp('quiet',0,' µs'))+row('Cycles per operation',sp('quiet',1))+row('Instructions per operation',sp('quiet',2))+row('Time per operation while marking',r=>r.marking[0]?sp('marking',0,' µs')(r):'does not apply')+row('Background threads: samples on slow cores',r=>rng(r.slow,'%'))+row('Whole program, GC included: CPU time on slow cores',r=>rng(r.slow_cpu,'%'))+row('Time lost to the slowness of those cores',r=>rng(r.slow_lost,'%'))+'</tbody>'}
+$('ms').onchange=took;$('w').onchange=$('room').onchange=$('fair').onchange=draw;
+$('status').textContent=`Three collectors running the same programs on an ${D.machine}, with Go and V8 for reference. Not comparable with the Linux results.`;
+const ck=(n,l,r)=>`<tr><th>${n}</th><td>${l}</td><td>${r}</td></tr>`,ctl=D.control,sgn=v=>(v>0?'+':v<0?'−':'')+Math.abs(v).toFixed(1)+'%';
+$('checks').innerHTML='<thead><tr><th>Check</th><th>Required</th><th>Result</th></tr></thead><tbody>'+
+ ck('Traces with known answers','exact','all match, and traces with a lost event are rejected')+
+ ck('Planted 50 ms stops and parks','within 1 ms',D.plant.length?`${D.plant.length} runs, largest error ${Math.max(...D.plant.map(p=>Math.abs(p.measured-p.planted-p.own))).toFixed(2)} ms`:'n/a')+
+ ck("The kernel's own record of when threads ran",'within 1%',D.kernel.length?`largest difference ${Math.max(...D.kernel.map(k=>Math.abs(k.pct))).toFixed(2)}% of the time`:'n/a')+
+ A.filter(a=>D.cost[a]).map(a=>ck(`Cost of measuring, ${N[a]}`,'work under 3%, p99 delay under 10%',`work ${sgn(D.cost[a].work[0])} (${sgn(D.cost[a].work[1])} to ${sgn(D.cost[a].work[2])}), p99 delay ${sgn(D.cost[a].p99[0])} (${sgn(D.cost[a].p99[1])} to ${sgn(D.cost[a].p99[2])}), ${D.cost[a].n} pairs`)).join('')+
+ [2,4].map(w=>ck(`Threads that allocate nothing, ${w} of them`,'for comparison',ctl[w]?`worst 1 ms: ${ctl[w].mmu[0].thread[0].toFixed(0)}%, worst 100 ms: ${ctl[w].mmu.find(m=>m.ms===100).thread[0].toFixed(0)}%, time without a core ${ctl[w].lost[2][0].toFixed(2)}%`:'n/a')).join('')+'</tbody>';
+$('about').innerHTML=[`${D.accepted} runs accepted, ${D.rejected.length} rejected${D.rejected.length?': '+D.rejected.map(r=>`${r.id} (${r.why})`).join('; '):''}. The rules look only at the machine: other programs, late requests, heat, and memory pressure.`,
+ `Other programs used ${num(D.foreign[0])} cores on average (at most ${num(D.foreign[2])}). Requests were sent at most ${num(D.late[2])} ms late.`,
+ 'macOS decides which core a thread runs on. With 2 background threads, all threads fit on the 4 fast cores, and a run is rejected if over 5% of its CPU time is on slow ones. With 4 they do not fit, so compare the collectors with the slow-core option above switched on. Every thread, the GC\'s included, asks for fast cores.','The MMTk collectors run through a macOS port made for this test. Confirm the gap on Linux before drawing conclusions about MMTk.','The same headroom is not the same memory use: compare the memory figures before comparing speed.',`The sections from "Same work, same load" on come from ${window.S.quality.trials} more runs, ${window.S.quality.rejected.length} rejected${window.S.quality.rejected.length?': '+window.S.quality.rejected.map(r=>`${r.id} ${r.arm} (${r.why})`).join('; '):''}. At light loads macOS moves the program to slow cores, more for some collectors than for others, and no priority prevents it. So one more thread of the process never sleeps there. It holds a fast core, and its CPU time is taken off. At most ${num(window.S.quality.slow)}% of the CPU time in those service runs was on slow cores. ${window.S.quality.spill} of them were over the limit of 5% and are included, because ConcurrentImmix marks on 2 more threads than fit on the fast cores.`,'Go and V8: compiler and object layout differ too, so compare delays, not speed. Go has 4 processors, Julia 3 GC threads, and V8 its own default.','Not covered: who took the time (running, stopped, without a core) for Go and V8, hard memory limits, and settings where cores are limited to an exact number.'].map(x=>`<li>${x}</li>`).join('');
+$('all').innerHTML='<thead><tr><th>Threads</th><th>Headroom</th><th>Collector</th><th>Runs</th>'+[10,50,100,200,500,1000].map(m=>`<th>MMU ${m===1000?'1 s':m+' ms'}</th>`).join('')+'<th>p99 delay</th><th>Longest delay</th><th>Thousand ops/s</th><th>Memory</th></tr></thead><tbody>'+D.workers.flatMap(w=>D.rooms.flatMap(m=>A.map(a=>{const r=D.runs[w+'-'+m][a];return r?`<tr><td>${w}</td><td>${room(m)}</td><td>${N[a]}</td><td>${r.n}</td>${[10,50,100,200,500,1000].map(x=>`<td>${r.mmu.find(q=>q.ms===x).thread[0].toFixed(0)}%</td>`).join('')}<td>${num(r.p99[0])} ms</td><td>${num(r.max[0])} ms</td><td>${num(r.ops[0])}</td><td>${num(r.mem[0])} MiB</td></tr>`:''}))).join('')+'</tbody>';
+let last=0;new ResizeObserver(()=>{const w=document.body.clientWidth;if(w!==last){last=w;requestAnimationFrame(draw)}}).observe(document.body);
+}
+</script>
+<script>{
+const N={stock:'Stock',sticky:'StickyImmix',cimmix:'ConcurrentImmix',go:'Go',v8:'V8'},D=window.S,A=D.arms,$=i=>document.getElementById('o-'+i),c=a=>`var(--${a})`;
+const num=v=>v==null?'n/a':v>=100?Math.round(v).toLocaleString('en-US'):v>=10?v.toFixed(0):v>=1?v.toFixed(1):v===0?'0':v>=.1?v.toFixed(2):v.toFixed(3);
+const pct=v=>v>0&&v<1?'under 1%':Math.round(v)+'%';
+const unit=u=>u==='%'?'%':u?' '+u:'';
+const bar=(a,w,t,r='')=>`<div class="row"><span><i class="d" style="--c:${c(a)}"></i>${N[a]}</span><span class="track"><i style="--c:${c(a)};width:${w}%"></i>${r}</span><span>${t}</span></div>`;
+function groups(id,rows){$(id).innerHTML=rows.filter(r=>A.some(a=>r.v[a])).map(r=>{const top=r.unit==='%'?100:Math.max(...A.map(a=>r.v[a]?.[2]||0)),pc=v=>v/top*100;
+  return `<div><h3>${r.name}</h3><p class="note">${r.more?'Higher is better':'Lower is better'}</p>`+A.map(a=>{const v=r.v[a];return v?bar(a,pc(v[0]),num(v[0])+unit(r.unit),`<u style="left:${pc(v[1])}%;width:${pc(v[2]-v[1])}%" title="All runs: ${num(v[1])} to ${num(v[2])}${unit(r.unit)}"></u>`):bar(a,0,'n/a')}).join('')+'</div>'}).join('')}
+const sel=$('load');D.loads.forEach((l,i)=>sel.add(new Option(l.name,i)));sel.value=2;
+function load(){const l=D.loads[+sel.value];$('loadname').textContent=l.name==='None'?'no background allocation':l.name+' of background allocation';groups('outcomes',l.outcomes);groups('pauses',l.pauses);
+  $('pauses').insertAdjacentHTML('beforeend','<div><h3>Time threads could not run</h3><p class="note">Lower is better. Red: program stopped. Grey: blocked otherwise.</p>'+A.map(a=>{const [s,w]=l.split[a];return `<div class="row" ><span><i class="d" style="--c:${c(a)}"></i>${N[a]}</span><span class="track" style="display:flex"><i style="position:static;width:${s}%;background:var(--stop)"></i><i style="position:static;min-width:0;width:${w}%;background:var(--mute)"></i></span><span title="${pct(s)} stopped, ${pct(w)} blocked otherwise">${pct(s+w)}</span></div>`}).join('')+'</div>')}
+sel.onchange=load;load();
+
+const NS='http://www.w3.org/2000/svg',el=(n,at,g,t)=>{const e=document.createElementNS(NS,n);for(const k in at)e.setAttribute(k,at[k]);if(t!=null)e.textContent=t;g.append(e);return e};
+const tip=(e,t)=>el('title',{},e,t);
+// series: [{a, pts:[[x,y,lo,hi,title,hollow]]}]
+function chart(id,S,o){const g=$(id);g.replaceChildren();const W=g.clientWidth,H=o.h||280,L=48,R=o.r??16,T=14,B=H-42;g.setAttribute('viewBox',`0 0 ${W} ${H}`);g.style.height=H+'px';
+  const f=(log,[a,b],p,q)=>v=>log?p+(Math.log(v/a)/Math.log(b/a))*(q-p):p+(v-a)/(b-a)*(q-p),X=f(o.xlog,o.x,L,W-R),Y=f(o.ylog,o.y,B,T);
+  for(const t of o.yt){el('line',{x1:L,x2:W-R,y1:Y(t),y2:Y(t),stroke:'var(--rule)'},g);el('text',{x:L-7,y:Y(t)+4,'text-anchor':'end'},g,o.yf?o.yf(t):t.toLocaleString('en-US'))}
+  for(const t of o.xt)el('text',{x:X(t),y:B+18,'text-anchor':'middle'},g,o.xf?o.xf(t):t);
+  el('text',{x:W-R,y:B+36,'text-anchor':'end'},g,o.xn);const lab=[];
+  for(const s of S){el('polyline',{points:s.pts.map(p=>X(p[0])+','+Y(p[1])).join(' '),fill:'none',stroke:c(s.a),'stroke-width':2.5,'stroke-dasharray':s.dash?'6 4':'none'},g);
+    for(const p of s.pts){el('line',{x1:X(p[0]),x2:X(p[0]),y1:Y(p[2]),y2:Y(p[3]),stroke:c(s.a),'stroke-width':1},g);const d=el('circle',{cx:X(p[0]),cy:Y(p[1]),r:5,fill:p[5]?'var(--bg)':c(s.a),stroke:p[5]?c(s.a):'var(--bg)','stroke-width':2},g);tip(d,N[s.a]+'\n'+p[4])}
+    const q=s.pts[s.pts.length-1];if(o.side)lab.push({n:s.n||N[s.a],x:X(q[0]),y:Y(q[1])+4})}
+  lab.sort((a,b)=>a.y-b.y);for(let i=1;i<lab.length;i++)lab[i].y=Math.max(lab[i].y,lab[i-1].y+17);
+  for(const l of lab)el('text',{class:'name',x:l.x+10,y:l.y},g,l.n)}
+
+function strips(){const top=1.08*Math.max(...A.flatMap(a=>D.strips[a].heap.concat(D.strips[a].limit).map(p=>p[1])));
+  $('strips').innerHTML=A.map(a=>{const s=D.strips[a];return `<div class="strip"><div><b><i class="d" style="--c:${c(a)}"></i>${N[a]}</b><p>${pct(s.stopped)} of time stopped<br>${pct(s.waiting)} blocked otherwise<br>${s.cycles} collections</p></div><svg id="o-s-${a}"></svg></div>`}).join('');
+  for(const a of A){const s=D.strips[a],g=$('s-'+a),W=g.clientWidth,H=170,L=48,B=H-26,T=6,X=v=>L+Math.max(0,Math.min(1,v/s.ms))*(W-L),Y=v=>B-v/top*(B-T);g.setAttribute('viewBox',`0 0 ${W} ${H}`);g.style.height=H+'px';
+    for(const t of [0,250,500,750].filter(t=>t<top)){el('line',{x1:L,x2:W,y1:Y(t),y2:Y(t),stroke:'var(--rule)'},g);el('text',{x:L-7,y:Y(t)+4,'text-anchor':'end'},g,t)}
+    for(const [iv,f,o,n] of [[s.blocked,'var(--mute)',.35,'All threads waiting for the GC'],[s.stop,'var(--stop)',.55,'Program stopped']])for(const [p,q] of iv){if(n!=='Program stopped'&&s.stop.some(z=>z[0]<=p&&z[1]>=q))continue;tip(el('rect',{x:X(p),y:T,width:Math.max(1.5,X(q)-X(p)),height:B-T,fill:f,opacity:o},g),`${n} for ${num(q-p)} ms`)}
+    for(const [p,q] of s.mark||[])tip(el('rect',{x:X(p),y:B-5,width:Math.max(2,X(q)-X(p)),height:5,fill:c(a)},g),`Marking for ${num(q-p)} ms`);
+    const cut=(P,step)=>{const o=[];for(let i=0;i<P.length;i++){const p=P[i],n=P[i+1];if(n&&n[0]<0)continue;if(p[0]>s.ms)break;let y=p[1];if(p[0]<0&&n&&!step)y=p[1]+(n[1]-p[1])*(-p[0])/(n[0]-p[0]);o.push([Math.max(0,p[0]),y]);if(n){const e=Math.min(n[0],s.ms),v=step?p[1]:p[1]+(n[1]-p[1])*(e-p[0])/(n[0]-p[0]);o.push([e,v])}else if(step)o.push([s.ms,p[1]])}return o.map(p=>X(p[0])+','+Y(p[1])).join(' ')};
+    el('polyline',{points:cut(s.limit,1),fill:'none',stroke:'var(--mute)','stroke-width':2,'stroke-dasharray':'6 4'},g);el('polyline',{points:cut(s.heap),fill:'none',stroke:'var(--ink)','stroke-width':2},g);
+    for(const t of [0,250,500,750,1000])el('text',{x:X(t),y:H-6,'text-anchor':t===1000?'end':t?'middle':'start'},g,t===1000?'1,000 ms':t);el('text',{x:0,y:T+6},g,'MiB')}}
+
+document.querySelectorAll('#orig .three:not(.trig) svg').forEach(s=>s.insertAdjacentHTML('beforebegin','<div class="names">'+A.map(a=>`<span><i class="d" style="--c:${c(a)}"></i>${N[a]}</span>`).join('')+'</div>'));
+const logy=vs=>{const lo=Math.min(...vs.map(v=>v[1]))/1.3,hi=Math.max(...vs.map(v=>v[2]))*1.3,yt=[.001,.01,.1,1,10,100,1000,10000].filter(t=>t>=lo&&t<=hi);return {ylog:1,y:[lo,hi],yt,yf:v=>v>=1000?v/1000+' s':v+' ms'}};
+const liny=(vs,u)=>{const hi=Math.max(...vs)*1.06,st=[.1,.2,.5,1,2,5,10,20,50,100,200].find(s=>hi/s<=5.5)||500,yt=[];for(let t=0;t<=hi;t+=st)yt.push(+t.toFixed(3));return {y:[0,hi],yt,yf:v=>v+u}};
+const five=['go','v8','stock','sticky','cimmix'].filter(a=>D.scaling[a]),gb=g=>g<1?g*1024+' MiB':g+' GiB';
+[...new Set(five.flatMap(a=>D.scaling[a].map(p=>p.gib)))].sort((a,b)=>a-b).forEach(g=>$('gib').add(new Option(gb(g),g)));$('gib').value=.5;
+function live(){const g=+$('gib').value,at=a=>D.scaling[a].find(p=>p.gib===g),on=five.filter(at);
+  chart('least',on.map(a=>({a,pts:D.windows.map((w,i)=>[w,...at(a).least[i],`any ${w} ms: ${num(at(a).least[i][0])}%`])})),{xlog:1,x:[1,1000],xt:[1,10,100,1000],xf:v=>v===1000?'1 s':v+' ms',xn:'Length of the stretch',y:[0,100],yt:[0,25,50,75,100],yf:v=>v+'%',side:1,r:130,h:340});
+  $('costs').innerHTML='<thead><tr><th></th><th>Longest stall</th><th>Peak memory</th><th>Cores</th></tr></thead><tbody>'+on.map(a=>{const p=at(a);return `<tr><td style="white-space:nowrap"><i class="d" style="--c:${c(a)}"></i>${N[a]}</td><td>${num(p.longest[0])} ms</td><td>${num(p.peak[0])} MiB</td><td>${num(p.cpu[0])}</td></tr>`}).join('')+'</tbody>'}
+$('gib').onchange=live;
+{const s=D.speedup,e=window.S.empty_pause;$('fixed').textContent=e&&e.sticky?`about ${num(e.sticky[0])} ms, against ${num(e.stock[0])} ms for Stock,`:'a fixed time'}
+function draw(){live();
+  const mem=(k,scale=1)=>A.map(a=>({a,pts:D.memory[a].map(p=>[p.mem[0],p[k][0]*scale,p[k][1]*scale,p[k][2]*scale,`${p.room} MiB headroom\n${num(p.mem[0])} MiB used\n${num(p[k][0])}`])})),MX=D.memory,all=Object.values(MX).flat(),x={x:[.95*Math.min(...all.map(p=>p.mem[1])),1.05*Math.max(...all.map(p=>p.mem[2]))],xt:[250,500,750,1000,1250,1500,2000].filter(v=>v>.95*Math.min(...all.map(p=>p.mem[1]))&&v<1.05*Math.max(...all.map(p=>p.mem[2]))),xn:'Memory used, MiB',h:300};
+  chart('m1',mem('p99'),{...x,...logy(all.map(p=>p.p99))});
+  chart('m2',mem('work'),{...x,y:[0,108],yt:[0,25,50,75,100],yf:v=>v+'%'});chart('m3',mem('cpu'),{...x,...liny(all.map(p=>p.cpu[2]),' cores')});
+  const T=k=>Object.entries(D.trigger).map(([l,v])=>({a:'cimmix',n:l+' MiB live',dash:l==='256',pts:v.map(p=>[p.at*100,...p[k],`marking starts at ${p.at*100}%\n${num(p[k][0])}`])})),tx={x:[5,95],xt:[10,25,50,75,90],xf:v=>v+'%',xn:'Headroom used when marking starts',h:280,side:1,r:92};
+  chart('t1',T('work'),{...tx,y:[0,108],yt:[0,25,50,75,100],yf:v=>v+'%'});chart('t2',T('p99'),{...tx,...logy(Object.values(D.trigger).flat().map(p=>p.p99))});chart('t3',T('blocked'),{...tx,y:[0,108],yt:[0,25,50,75,100],yf:v=>v+'%'});
+  const line=(src,at,k)=>A.map(a=>({a,pts:D[src][a].map(p=>[at(p),...p[k],num(p[k][0])])})),rx={xlog:1,x:[180,2600],xt:[200,400,800,2400],xn:'Requests per second'},ms=v=>v>=1000?v/1000+' s':v+' ms';
+  chart('r1',line('rates',p=>p.rate,'p50'),{...rx,...logy(Object.values(D.rates).flat().map(p=>p.p50))});chart('r2',line('rates',p=>p.rate,'p99'),{...rx,...logy(Object.values(D.rates).flat().map(p=>p.p99))});chart('r3',line('rates',p=>p.rate,'late'),{...rx,y:[0,105],yt:[0,25,50,75,100],yf:v=>v+'%'});
+  const top=k=>1.1*Math.max(...A.flatMap(a=>D.survive[a].map(p=>p[k][2]))),sx={x:[0,82],xt:[2,20,80],xf:v=>v+'%',xn:'New objects that survive'};
+  chart('g1',line('survive',p=>p.share*100,'time'),{...sx,...liny([top('time')],' s')});chart('g2',line('survive',p=>p.share*100,'cpu'),{...sx,...liny([top('cpu')],' s')});
+  strips();
+  const o=['go','v8','stock','cimmix','sticky'].filter(a=>D.scaling[a]),xs=[...new Set(o.flatMap(a=>D.scaling[a].map(p=>p.gib)))].sort((a,b)=>a-b);
+  chart('scale',o.map(a=>({a,pts:D.scaling[a].map(p=>[p.gib,...p.p99,`${num(p.gib)} GiB live\np99 wait ${num(p.p99[0])} ms${p.runs?`\n${p.runs} runs`:''}${p.full===0?'\nno full collection':''}${p.guess?'\nextended trend':''}`,p.full===0||p.guess])})),{xlog:1,ylog:1,x:[xs[0],xs[xs.length-1]],xt:xs,xf:v=>v<1?v*1024+' MiB':v+' GiB',xn:'Live data',...logy(o.flatMap(a=>D.scaling[a].map(p=>p.p99))),side:1,r:130,h:380});
+  const big=xs.filter(x=>o.every(a=>D.scaling[a].some(p=>p.gib===x&&!p.guess&&p.full!==0))).pop();$('stallnote').textContent=`With ${big<1?big*1024+' MiB':big+' GiB'} live. Lower is better.`;$('stall').innerHTML=o.map(a=>{const p=D.scaling[a].find(p=>p.gib===big);return bar(a,p.stall,num(p.stall)+'%')}).join('')+`<p class="note" style="margin-top:10px">A 99th percentile over operations would hide this: one 300 ms stall counts as one slow operation among thousands.</p>`;
+  chart('speed',A.map(a=>({a,pts:D.speedup[a].map(p=>[p[0],p[1],p[2],p[3],`${p[0]} GC threads\n${num(p[1])} ms`])})),{x:[1,4],xt:[1,2,4],xn:'GC threads',...liny(Object.values(D.speedup).flat().map(p=>p[3]),' ms'),side:1,r:130});
+  $('threads').innerHTML=[['empty','Almost nothing live: mostly fixed overhead'],['live','128 MiB live']].map(([k,n])=>`<p style="font-size:14px;font-weight:500;margin:14px 0 0">${n}</p>`+A.map(a=>{const v=D.threads[k][a];return `<div class="row"><span><i class="d" style="--c:${c(a)}"></i>${N[a]}</span><span class="stack" style="--c:${c(a)}">${v.map(x=>`<i style="width:${x}%"></i>`).join('')}</span><span>${num(v[0])}% busy</span></div>`}).join('')).join('')}
+let last=0;new ResizeObserver(()=>{const w=document.body.clientWidth;if(w!==last){last=w;requestAnimationFrame(draw)}}).observe(document.body);
+}
+</script></body></html>

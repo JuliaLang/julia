@@ -1,7 +1,9 @@
 include("kernel.jl")
 const trees,surv,secs = parse.(Int, ARGS[1:3]); const idle = haskey(ENV,"IDLE")
-const FD = ccall(:open, Cint, (Cstring, Cint), "/proc/thread-self/schedstat", 0); const B = zeros(UInt8, 96)
+const FD = ccall(:open, Cint, (Cstring, Cint), "/proc/thread-self/schedstat", 0) # -1 on macOS: then no time is taken off for waiting
+const B = zeros(UInt8, 96)
 @noinline function sched()
+    FD < 0 && return 0, 0
     n = ccall(:pread, Cssize_t, (Cint, Ptr{UInt8}, Csize_t, Clong), FD, B, 96, 0); a = 0; b = 0; k = 0
     for i in 1:n; c = B[i]; if c == 0x20; k += 1; k == 2 && break; elseif k == 0; a = 10a + (c - 0x30); else; b = 10b + (c - 0x30); end; end
     return a, b

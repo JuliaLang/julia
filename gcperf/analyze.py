@@ -11,7 +11,7 @@ CLASSES = ["alloc", "mutate", "compute", "frame"]
 DEADLINES_MS = [2, 5, 16.667, 50, 100]
 FRAME_NS = 16_666_667
 (ARM, ALL_SAFE, MARK_BEGIN, MARK_END, SWEEP_BEGIN, SWEEP_END, RELEASE, WAIT_BEGIN, WAIT_END,
- POLICY, POLICY_LIMIT, POLICY_ALLOC, POLICY_GC, REQUEST, UNPARK, PARK, ALL_PARKED, DRAINED) = range(1, 19)
+ POLICY, POLICY_LIMIT, POLICY_ALLOC, POLICY_GC, REQUEST, UNPARK, PARK, ALL_PARKED, DRAINED, COLLECT_BEGIN, COLLECT_END) = range(1, 21)
 DELAYS_MS = [round(0.1 * 10 ** (i / 12), 4) for i in range(49)]  # 0.1 ms to 1 s
 
 
@@ -54,7 +54,7 @@ def overlap(merged, a, b):
 def parse_trace(path, t1):
     """Pauses, heap cycles and per-thread waits from the runtime's event trace."""
     raw = open(path, "rb").read()
-    ev = sorted(struct.iter_unpack("<QIIQQ", raw))
+    ev = sorted(struct.iter_unpack("<QIIQQ", raw), key=lambda e: e[0])
     pauses, cycles, waits, open_waits = [], [], collections.defaultdict(list), {}
     cur, pol, marking = None, {}, False
     work = dict(spans=collections.defaultdict(list), handoffs=[], drained=[])
@@ -67,10 +67,10 @@ def parse_trace(path, t1):
             cur = dict(arm=t, kind=a, occ=b, full=None, request=req)
             asked = {}
             pol = {}
-        elif kind == WAIT_BEGIN:
+        elif kind in (WAIT_BEGIN, COLLECT_BEGIN):
             depth, begin = open_waits.get(tid, (0, t))
             open_waits[tid] = (depth + 1, begin if depth else t)
-        elif kind == WAIT_END:
+        elif kind in (WAIT_END, COLLECT_END):
             depth, begin = open_waits.get(tid, (0, t))
             if depth == 1:
                 waits[tid].append([begin, t])

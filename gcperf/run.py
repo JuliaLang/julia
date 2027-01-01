@@ -70,7 +70,7 @@ def quietest(pool, n):
     return sorted(sorted(pool, key=lambda c: load[c])[:n])
 
 
-def write_schedule(path, seed, seconds, rate):
+def write_schedule(path, seed, seconds, rate, frames=True):
     """Poisson arrivals for three request classes and a 60 Hz frame. Returns [(offset, class)]."""
     rng = random.Random(seed)
     events, t = [], 0.0
@@ -79,7 +79,8 @@ def write_schedule(path, seed, seconds, rate):
         if t >= seconds:
             break
         events.append((int(t * 1e9), rng.randrange(3)))
-    events += [(k * FRAME_NS, 3) for k in range(int(seconds * 1e9) // FRAME_NS)]
+    if frames:
+        events += [(k * FRAME_NS, 3) for k in range(int(seconds * 1e9) // FRAME_NS)]
     events.sort()
     with open(path, "wb") as f:
         for i, (t, c) in enumerate(events):
