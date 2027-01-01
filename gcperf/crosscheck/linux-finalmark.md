@@ -93,3 +93,43 @@ run        N float  n | kind      n |    a: con ms |  b1: first stage ms (packet
 31-s3     2   256   7 | short    6 |     543.3 |       0.6 (  8) |     10.9 (121) |   550/  555/  586 |  277.5 |  279.4
 31-s3     2   256   7 | long     1 |     638.9 |      13.4 (  8) |     12.1 (120) |   664/  664/  664 |  332.2 |  340.5
 ```
+
+## Corrections
+
+- Item 3 of the account and "leftover is overflow" are wrong. The Mac packet log shows the leftover is root packets no worker had taken (`mac-finalmark.md`).
+- "cut never occurred at float 256" holds only for the old campaign. In the quiet runs below it is 3 of 51 cycles. In all three, no worker was awake until microseconds before the request, 1.1 to 2.3 ms after marking should have begun.
+
+## With and without the fix (measured: 40 runs, builds alternating, 2 GC threads, 4 cores, interference at most 2.1%)
+
+Each line: held share is the run median/lowest/highest; room is goal minus occupancy when marking starts.
+
+```
+('cimmix', 2, 64) runs 5 cycles 67 | held share % run med/min/max 81/71/93 | held 235 period 256 work 439 stop 47.0 | room<1: n=62 req 0.028 ms  >=1: n=0 room nan req nan ms
+('cimmix', 2, 128) runs 5 cycles 54 | held share % run med/min/max 89/66/90 | held 230 period 264 work 444 stop 47.6 | room<1: n=49 req 0.031 ms  >=1: n=0 room nan req nan ms
+('cimmix', 2, 256) runs 5 cycles 52 | held share % run med/min/max 83/82/84 | held 237 period 286 work 453 stop 6.9 | room<1: n=0 req nan ms  >=1: n=47 room 4 req 1.20 ms
+('cimmix', 2, 512) runs 5 cycles 44 | held share % run med/min/max 70/63/74 | held 233 period 331 work 485 stop 17.5 | room<1: n=0 req nan ms  >=1: n=40 room 81 req 20.78 ms
+('cimmix-finalmark', 2, 64) runs 5 cycles 72 | held share % run med/min/max 91/81/92 | held 225 period 241 work 443 stop 46.3 | room<1: n=67 req 0.028 ms  >=1: n=0 room nan req nan ms
+('cimmix-finalmark', 2, 128) runs 5 cycles 59 | held share % run med/min/max 89/89/90 | held 228 period 256 work 447 stop 3.8 | room<1: n=54 req 0.034 ms  >=1: n=0 room nan req nan ms
+('cimmix-finalmark', 2, 256) runs 5 cycles 53 | held share % run med/min/max 85/83/86 | held 242 period 285 work 455 stop 16.6 | room<1: n=0 req nan ms  >=1: n=48 room 4 req 1.21 ms
+('cimmix-finalmark', 2, 512) runs 5 cycles 46 | held share % run med/min/max 73/70/74 | held 234 period 322 work 486 stop 16.3 | room<1: n=0 req nan ms  >=1: n=41 room 81 req 16.84 ms
+```
+
+P5 is not confirmed: the fix changed nothing at these settings, and my later guess of a large gain at float 512 was wrong. The first request comes when the room runs out (4 MiB in 1.2 ms, 81 MiB in 17 ms, so about 3 to 5 GB/s), long before marking ends (about 235 ms). A full heap asks for the pause by a path the fix does not touch.
+
+## Marking speed (measured, `linux-markspeed.jl`, two repetitions agree within 3%)
+
+One full, stopped collection, ms. "Empty" has the same process without the 128 MiB of trees.
+
+| GC threads | stock with / empty | StickyImmix with / empty | ConcurrentImmix with / empty |
+|---|---|---|---|
+| 1 | 86 / 1.2 | 683 / 363 | 632 / 336 |
+| 2 | 47 / 1.3 | 391 / 216 | 357 / 192 |
+| 4 | 27 / 1.1 | 209 / 115 | 190 / 102 |
+
+So on Linux my "it is just hardware" prediction is in doubt: MMTk spends 7 times stock's time on the same heap, over half of it with almost nothing live. Likely cause, not yet shown: MMTk marks through the system image, which stock treats as permanently old.
+
+## Predictions, written before the next runs
+
+- P6. The fix helps only if the room at marking start outlasts marking: room / allocation rate > marking time. Needed here: about 235 ms at 3 to 5 GB/s, or 0.7 to 1.2 GB. So no gain at float 1024, and a large one at 4096 (held share at least halved).
+- P7. In the packet log, more than half of the marking time per cycle on Linux is spent on objects outside the two threads' live trees.
+- P8. The Mac runs the same test with a large "empty" cost for MMTk and about 1 ms for stock. The ratio between the machines is then similar for the image part and the live part.
