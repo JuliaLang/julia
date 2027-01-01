@@ -109,6 +109,9 @@ JL_DLLEXPORT int jl_timing_enabled(void);
 #else
 
 #include "julia_assert.h"
+
+// These are external libraries, so exempt them from hidden visibility
+#pragma GCC visibility push(default)
 #ifdef USE_TRACY
 #include "tracy/TracyC.h"
 typedef struct ___tracy_source_location_data TracySrcLocData;
@@ -124,10 +127,9 @@ typedef struct ___tracy_source_location_data TracySrcLocData;
 #endif
 
 #ifdef USE_NVTX
-#pragma GCC visibility push(default)
 #include <nvtx3/nvToolsExt.h>
-#pragma GCC visibility pop
 #endif
+#pragma GCC visibility pop
 
 #ifdef __cplusplus
 extern "C" {
