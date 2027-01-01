@@ -1,4 +1,4 @@
 PKG_BRANCH = master
-PKG_SHA1 = 2b12e99515141344ec79a64962dabe34c6aa7439
+PKG_SHA1 = ef0e2036e00f344c0b6e0cf1d6f28e85966730e5
 PKG_GIT_URL := https://github.com/JuliaLang/Pkg.jl.git
 PKG_TAR_URL = https://api.github.com/repos/JuliaLang/Pkg.jl/tarball/$1
