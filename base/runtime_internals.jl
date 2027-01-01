@@ -1346,15 +1346,12 @@ function _fieldindex_nothrow(T::DataType, name::Symbol)
     return Int(ccall(:jl_field_index, Cint, (Any, Any, Cint), T, name, false)+1)
 end
 
-function fieldindex(t::UnionAll, name::Symbol, err::Bool=true)
+# (at most 3 methods for `::Type`, or inference gives up on calls with an unknown type)
+function fieldindex(t::Union{UnionAll,Union,TypeEq,Core.TypeofBottom}, name::Symbol, err::Bool=true)
     return _fieldindex(t, name, err)
 end
 
-function fieldindex(t::Union{Union,TypeEq,Core.TypeofBottom}, name::Symbol, err::Bool=true)
-    return _fieldindex(t, name, err)
-end
-
-fieldindex(t::Core.TypeEgal, name::Symbol, err::Bool=true) = fieldindex(typeof(type_parameter(t)), name, err)
+fieldindex(t::Core.TypeEgal, name::Symbol, err::Bool=true) = fieldindex(typeof(type_parameter(t)), name, err)::Int
 
 function _fieldindex(@nospecialize(t), name::Symbol, err::Bool)
     idx = _fieldindex_noerror(t, name)

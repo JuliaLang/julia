@@ -990,6 +990,8 @@ for T in (Type{Int}, Type{<:Integer}, Union{})
     @test !hasfield(T, :super)
     @test_throws ArgumentError fieldindex(T, :super)
 end
+@test Base.infer_return_type((T, name) -> fieldindex(T, name, false), (Type, Symbol)) === Int
+@test Base.infer_return_type(hasfield, (Type, Symbol)) === Bool
 @test_throws ArgumentError fieldcount(Type{Int})
 @test_throws ArgumentError fieldnames(Type{Int})
 @test_throws ArgumentError fieldname(Type{Int}, 1)

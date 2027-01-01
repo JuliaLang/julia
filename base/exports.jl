@@ -1050,6 +1050,7 @@ export
 # C interface
     @cfunction,
     @ccall,
+    @llvmcall,
     cglobal,
     disable_sigint,
     pointer,

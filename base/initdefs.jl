@@ -479,8 +479,8 @@ packages.
     returned vector.
 """
 function load_path()
-    cache = loading_cache()
-    cache !== nothing && return cache.load_path
+    stack = cached_env_stack()
+    stack !== nothing && return stack.load_path
     paths = String[]
     for env in LOAD_PATH
         path = load_path_expand(env)
@@ -633,6 +633,7 @@ function __uninit_build()
     _build_initialized || return nothing
     global _build_initialized = false
     uninit_toml_cache()
+    uninit_environments()
     uninit_exec_options()
     uninit_args()
     uninit_frontend()

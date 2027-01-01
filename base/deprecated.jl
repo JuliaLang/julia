@@ -631,12 +631,54 @@ for wop in (:*%, :+%, :-%)
         throw(MethodError($wop, (a, b)))
 end
 
-# Revise calls this
-function explicit_manifest_entry_path(args...)
-    spec = explicit_manifest_entry_load_spec(args...)
-    spec === nothing && return nothing
-    return spec.path
+# Loading internals that packages call
+
+# Revise
+function explicit_manifest_entry_path(manifest_file::String, pkg::PkgId, entry::Dict{String,Any})
+    path = get(entry, "path", nothing)::Union{Nothing, String}
+    hash = get(entry, "git-tree-sha1", nothing)::Union{Nothing, String}
+    if path !== nothing
+        root = normpath(abspath(dirname(manifest_file), path))
+    elseif hash !== nothing
+        root = find_installed_tree(pkg, SHA1(hash))
+        root === nothing && return missing
+        root = abspath(root)
+    else
+        spec = @lock require_lock _locate_package(stdlib_env(), pkg)
+        return spec !== nothing && isfile(spec.path) ? spec.path : nothing
+    end
+    return entry_path(root, pkg.name, get(entry, "entryfile", nothing)::Union{Nothing, String})
 end
+
+# Aqua
+function locate_package_env(pkg::PkgId, stopenv::Union{String, Nothing}=nothing)
+    assert_havelock(require_lock)
+    stack = current_env_stack()
+    found = _locate_package(stack, pkg, search_stopenv(stopenv))
+    found === nothing && return nothing
+    i = findfirst(env -> env === found.env, stack.envs)
+    return found.spec, (i === nothing ? Sys.STDLIB : stack.load_path[i])
+end
+
+# CondaPkg
+function project_file_name_uuid(project_file::String, name::String)::PkgId
+    d = parsed_toml(project_file)
+    uuid = get(d, "uuid", nothing)::Union{Nothing, String}
+    return PkgId(uuid === nothing ? dummy_uuid(project_file) : UUID(uuid), get(d, "name", name)::String)
+end
+
+function manifest_uuid_load_spec(env::String, pkg::PkgId)::Union{Nothing, Missing, PkgLoadSpec}
+    @lock require_lock begin
+        project_file = env_project_file(env)
+        project_file === false && return nothing
+        return _locate_package(project_file isa String ? explicit_env(project_file) :
+                               env == Sys.STDLIB ? stdlib_env() : ImplicitEnv(env), pkg)
+    end
+end
+
+# CodeTracking
+package_get_here(project_file::String, name::String) =
+    @something _identify_package(project_file, name) PkgId(name)
 
 # These functions get called from generated functions a lot where printing causes errors. We have the following options:
 # 1. Use ordinary depwarn. This breaks generated functions that use these deprecations, defeating the point.

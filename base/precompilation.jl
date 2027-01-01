@@ -1,8 +1,7 @@
 module Precompilation
 
 using Base: CoreLogging, PkgId, UUID, SHA1, StaleCacheKey, parsed_toml,
-            project_file_manifest_path, get_deps, preferences_names,
-            base_project, isdefined
+            base_project, isdefined, ExplicitEnv
 
 const Config = Pair{Cmd, Base.CacheFlags}
 const PkgConfig = Tuple{PkgId,Config}
@@ -542,291 +541,35 @@ end
 
 print_progress_bottom(io::IO) = print(io, "\e[S", ansi_moveup(1), ansi_clearline, ansi_movecol1)
 
-## ExplicitEnv
+## Environment
 
-# This is currently only used for pkgprecompile but the plan is to use this in code loading in the future
-# see the `kc/codeloading2.0` branch
-struct ExplicitEnv
-    path::String
-    project_deps::Dict{String, UUID}     # [deps] in the active project's Project.toml
-    project_weakdeps::Dict{String, UUID} # [weakdeps] in the active project's Project.toml
-    project_extras::Dict{String, UUID}   # [extras] in the active project's Project.toml
-    project_extensions::Dict{String, Vector{UUID}} # [extensions] in the active project's Project.toml
-    workspace_deps::Dict{UUID, String}   # packages and [deps] from all workspace member Project.tomls
-    deps::Dict{UUID, Vector{UUID}}       # full dependency graph from Manifest.toml
-    weakdeps::Dict{UUID, Vector{UUID}}   # full weak dependency graph from Manifest.toml
-    extensions::Dict{UUID, Dict{String, Vector{UUID}}}
-    # Lookup name for a UUID
-    names::Dict{UUID, String}
-    lookup_strategy::Dict{UUID, Union{
-                                      SHA1,     # `git-tree-sha1` entry
-                                      String,   # `path` entry
-                                      Nothing,  # stdlib (no `path` nor `git-tree-sha1`)
-                                      Missing}} # not present in the manifest
-    #prefs::Union{Nothing, Dict{String, Any}}
-    #local_prefs::Union{Nothing, Dict{String, Any}}
+# The environment whose packages get precompiled: the active one, with what code loading
+# falls back to for its stdlibs (see `fixup_stdlib_deps!`).
+function precompile_env(project_file::Union{Nothing, String}=Base.active_project())
+    project_file === nothing && return ExplicitEnv(nothing)
+    env = ExplicitEnv(project_file) # not shared with code loading, since it is modified
+    # only a project with a uuid is a package to precompile
+    isempty(env.project_deps) || haskey(parsed_toml(env.path), "uuid") ||
+        delete!(env.project_deps, get(parsed_toml(env.path), "name", "")::String)
+    if env.manifest_path === nothing
+        # A project of only stdlibs needs no manifest, since each stdlib's Project.toml lists its deps.
+        stdlibs_only = !isempty(env.project_deps) &&
+            all(((name, uuid),) -> Base.is_stdlib(PkgId(uuid, name)), env.project_deps)
+        stdlibs_only || return ExplicitEnv(nothing, env.path)
+        for uuid in values(env.project_deps)
+            env.lookup_strategy[uuid] = nothing
+        end
+    end
+    fixup_stdlib_deps!(env.deps, env.weakdeps, env.extensions, env.names, env.lookup_strategy)
+    return env
 end
 
-ExplicitEnv() = ExplicitEnv(Base.active_project())
-function ExplicitEnv(::Nothing, envpath::String="")
-    ExplicitEnv(envpath,
-        Dict{String, UUID}(),     # project_deps
-        Dict{String, UUID}(),     # project_weakdeps
-        Dict{String, UUID}(),     # project_extras
-        Dict{String, Vector{UUID}}(), # project_extensions
-        Dict{UUID, String}(),     # workspace_deps
-        Dict{UUID, Vector{UUID}}(),   # deps
-        Dict{UUID, Vector{UUID}}(),   # weakdeps
-        Dict{UUID, Dict{String, Vector{UUID}}}(), # extensions
-        Dict{UUID, String}(),     # names
-        Dict{UUID, Union{SHA1, String, Nothing, Missing}}())
-end
-function ExplicitEnv(envpath::String)
-    # Handle missing project file by creating an empty environment
-    if !isfile(envpath)
-        envpath = abspath(envpath)
-        return ExplicitEnv(nothing, envpath)
-    end
-    envpath = abspath(envpath)
-    project_d = parsed_toml(envpath)
-
-    # TODO: Perhaps verify that two packages with the same UUID do not have different names?
-    names = Dict{UUID, String}()
-    project_name_to_uuid = Dict{String, UUID}()
-
-    project_deps = Dict{String, UUID}()
-    project_weakdeps = Dict{String, UUID}()
-    project_extras = Dict{String, UUID}()
-
-    # Collect all direct dependencies of the project
-    for key in ["deps", "weakdeps", "extras"]
-        for (name, _uuid) in get(Dict{String, Any}, project_d, key)::Dict{String, Any}
-            v = key == "deps" ? project_deps :
-                key == "weakdeps" ? project_weakdeps :
-                key == "extras" ? project_extras :
-                error()
-            uuid = UUID(_uuid::String)
-            v[name] = uuid
-            names[uuid] = name
-            project_name_to_uuid[name] = uuid
-        end
-    end
-
-    # A package in both deps and weakdeps is in fact only a weakdep
-    for (name, _) in project_weakdeps
-        delete!(project_deps, name)
-    end
-
-    # This project might be a package, in that case, that is also a "dependency"
-    # of the project.
-    proj_name = get(project_d, "name", nothing)::Union{String, Nothing}
-    _proj_uuid = get(project_d, "uuid", nothing)::Union{String, Nothing}
-    proj_uuid = _proj_uuid === nothing ? nothing : UUID(_proj_uuid)
-
-    project_is_package = proj_name !== nothing && proj_uuid !== nothing
-    if project_is_package
-        # TODO: Error on missing uuid?
-        project_deps[proj_name] = proj_uuid
-        names[proj_uuid] = proj_name
-    end
-
-    manifest = project_file_manifest_path(envpath)
-    # A project of only stdlibs needs no manifest, since each stdlib's Project.toml lists its deps.
-    stdlibs_only = manifest === nothing && !project_is_package && !isempty(project_deps) &&
-        all(((name, uuid),) -> Base.is_stdlib(PkgId(uuid, name)), project_deps)
-    manifest === nothing && !stdlibs_only && return ExplicitEnv(nothing, envpath)
-
-    project_extensions = Dict{String, Vector{UUID}}()
-    # Collect all extensions of the project
-    for (name, triggers) in get(Dict{String, Any}, project_d, "extensions")::Dict{String, Any}
-        if triggers isa String
-            triggers = [triggers]
-        else
-            triggers = triggers::Vector{String}
-        end
-        uuids = UUID[]
-        for trigger in triggers
-            uuid = get(project_name_to_uuid, trigger, nothing)
-            if uuid === nothing
-                error("Trigger $trigger for extension $name not found in project")
-            end
-            push!(uuids, uuid)
-        end
-        project_extensions[name] = uuids
-    end
-
-    manifest_d = manifest === nothing ? Dict{String, Any}() : parsed_toml(manifest)
-
-    # Dependencies in a manifest can either be stored compressed (when name is unique among all packages)
-    # in which case it is a `Vector{String}` or expanded where it is a `name => uuid` mapping.
-    deps = Dict{UUID, Union{Vector{String}, Vector{UUID}}}()
-    weakdeps = Dict{UUID, Union{Vector{String}, Vector{UUID}}}()
-    extensions = Dict{UUID, Dict{String, Vector{String}}}()
-    name_to_uuid = Dict{String, UUID}()
-    lookup_strategy = Dict{UUID, Union{SHA1, String, Nothing, Missing}}()
-    if stdlibs_only
-        for uuid in values(project_deps)
-            lookup_strategy[uuid] = nothing
-        end
-    end
-
-    sizehint!(deps, length(manifest_d))
-    sizehint!(weakdeps, length(manifest_d))
-    sizehint!(extensions, length(manifest_d))
-    sizehint!(name_to_uuid, length(manifest_d))
-    sizehint!(lookup_strategy, length(manifest_d))
-
-    for (name, pkg_infos) in get_deps(manifest_d)
-        for pkg_info in pkg_infos::Vector{Any}
-            pkg_info = pkg_info::Dict{String, Any}
-            m_uuid = UUID(pkg_info["uuid"]::String)
-
-            # If we have multiple packages with the same name we will overwrite things here
-            # but that is fine since we will only use the information in here for packages
-            # with unique names
-            names[m_uuid] = name
-            name_to_uuid[name] = m_uuid
-
-            for key in ["deps", "weakdeps"]
-                deps_pkg = Base.manifest_dep_names(get(Vector{String}, pkg_info, key))::Union{Vector{String}, Dict{String, Any}}
-                d = key == "deps" ? deps :
-                    key == "weakdeps" ? weakdeps :
-                    error()
-
-                # Compressed format with unique names:
-                if deps_pkg isa Vector{String}
-                    d[m_uuid] = deps_pkg
-                # Expanded format:
-                else
-                    uuids = UUID[]
-                    for (name_dep, _dep_uuid) in deps_pkg
-                        dep_uuid = UUID(_dep_uuid::String)
-                        push!(uuids, dep_uuid)
-                        names[dep_uuid] = name_dep
-                    end
-                    d[m_uuid] = uuids
-                end
-            end
-
-            # Extensions
-            deps_pkg = get(Dict{String, Any}, pkg_info, "extensions")::Dict{String, Any}
-            deps_pkg_concrete = Dict{String, Vector{String}}()
-            for (ext, triggers) in deps_pkg
-                if triggers isa String
-                    triggers = [triggers]
-                else
-                    triggers = triggers::Vector{String}
-                end
-                deps_pkg_concrete[ext] = triggers
-            end
-            extensions[m_uuid] = deps_pkg_concrete
-
-            # Determine strategy to find package
-            lookup_strat = begin
-                if (path = get(pkg_info, "path", nothing)::Union{String, Nothing}) !== nothing
-                    path
-                elseif (git_tree_sha_str = get(pkg_info, "git-tree-sha1", nothing)::Union{String, Nothing}) !== nothing
-                    SHA1(git_tree_sha_str)
-                else
-                    nothing
-                end
-            end
-            lookup_strategy[m_uuid] = lookup_strat
-        end
-    end
-
-    # No matter if the deps were stored compressed or not in the manifest,
-    # we internally store them expanded
-    deps_expanded = Dict{UUID, Vector{UUID}}()
-    weakdeps_expanded = Dict{UUID, Vector{UUID}}()
-    extensions_expanded = Dict{UUID, Dict{String, Vector{UUID}}}()
-    sizehint!(deps_expanded, length(deps))
-    sizehint!(weakdeps_expanded, length(deps))
-    sizehint!(extensions_expanded, length(deps))
-
-    for key in ["deps", "weakdeps"]
-        d = key == "deps" ? deps :
-            key == "weakdeps" ? weakdeps :
-            error()
-        d_expanded = key == "deps" ? deps_expanded :
-                     key == "weakdeps" ? weakdeps_expanded :
-                     error()
-        for (pkg, deps) in d
-            # dependencies was already expanded so use it directly:
-            if deps isa Vector{UUID}
-                d_expanded[pkg] = deps
-                for dep in deps
-                    name_to_uuid[names[dep]] = dep
-                end
-            # find the (unique) UUID associated with the name
-            else
-                deps_pkg = UUID[]
-                sizehint!(deps_pkg, length(deps))
-                for dep in deps
-                    push!(deps_pkg, name_to_uuid[dep])
-                end
-                d_expanded[pkg] = deps_pkg
-            end
-        end
-    end
-
-    for (pkg, exts) in extensions
-        # a trigger names one of the package's own dependencies, which matters when a name is not unique
-        own = Dict{String, UUID}()
-        for d in (weakdeps_expanded, deps_expanded), uuid in get(Vector{UUID}, d, pkg)
-            own[names[uuid]] = uuid
-        end
-        exts_expanded = Dict{String, Vector{UUID}}()
-        for (ext, triggers) in exts
-            triggers_expanded = UUID[]
-            sizehint!(triggers_expanded, length(triggers))
-            for trigger in triggers
-                push!(triggers_expanded, get(() -> name_to_uuid[trigger], own, trigger))
-            end
-            exts_expanded[ext] = triggers_expanded
-        end
-        extensions_expanded[pkg] = exts_expanded
-    end
-
-    # Loading takes the project's dependencies and extensions from its own file, also when
-    # the manifest has an entry for it, as it does for a workspace member.
-    if proj_name !== nothing && proj_uuid !== nothing
-        deps_expanded[proj_uuid] = filter!(!=(proj_uuid), collect(values(project_deps)))
-        extensions_expanded[proj_uuid] = project_extensions
-        path = get(project_d, "path", nothing)::Union{String, Nothing}
-        entry_point = path !== nothing ? path : dirname(envpath)
-        lookup_strategy[proj_uuid] = entry_point
-    end
-
-    fixup_stdlib_deps!(deps_expanded, weakdeps_expanded, extensions_expanded, names, lookup_strategy)
-
-    # Everything that does not yet have a lookup_strategy is missing from the manifest
-    for (_, uuid) in project_deps
-        get!(lookup_strategy, uuid, missing)
-    end
-
-    #=
-    # Preferences:
-    prefs = get(project_d, "preferences", nothing)
-
-    # `(Julia)LocalPreferences.toml`
-    project_dir = dirname(envpath)
-    local_prefs = nothing
-    for name in preferences_names
-        toml_path = joinpath(project_dir, name)
-        if isfile(toml_path)
-            local_prefs = parsed_toml(toml_path)
-            break
-        end
-    end
-    =#
-
-    workspace_deps = collect_workspace_deps(envpath)
-
-    return ExplicitEnv(envpath, project_deps, project_weakdeps, project_extras,
-                       project_extensions, workspace_deps,
-                       deps_expanded, weakdeps_expanded, extensions_expanded,
-                       names, lookup_strategy, #=prefs, local_prefs=#)
+# The packages to precompile are what can be reached from these: the project and its
+# dependencies, or those of all the projects of its workspace.
+function root_packages(env::ExplicitEnv, workspace::Bool)
+    isempty(env.lookup_strategy) && return Dict{UUID, String}() # no manifest
+    workspace && return collect_workspace_deps(env.path)
+    return Dict{UUID, String}(uuid => name for (name, uuid) in env.project_deps)
 end
 
 function collect_workspace_deps(project_file::String)
@@ -847,8 +590,8 @@ function collect_workspace_deps!(workspace_deps::Dict{UUID, String}, seen::Set{S
     push!(seen, project_file)
 
     project = parsed_toml(project_file)
-    for (name, _uuid) in get(Dict{String, Any}, project, "deps")::Dict{String, Any}
-        workspace_deps[UUID(_uuid::String)] = name
+    for (name, uuid) in Base.project_deps_weakdeps(project)[1]
+        workspace_deps[uuid] = name
     end
 
     name = get(project, "name", nothing)::Union{String, Nothing}
@@ -873,30 +616,20 @@ end
 # stdlibs: a dependency or extension the stdlib gained later, a dependency that is not in
 # the manifest at all, or a git-tree-sha1 from when the package was not a stdlib yet.
 # Code loading tolerates this by falling back to the stdlib's own Project.toml (see
-# `Base.identify_stdlib_project_dep` and `Base.insert_extension_triggers`), so the
+# `Base._identify_package_env` and `Base.insert_extension_triggers`), so the
 # dependency graph must include those edges too, otherwise a missing dependency is never
 # precompiled before the stdlib that needs it and the strict precompile worker fails.
 function fixup_stdlib_deps!(deps::Dict{UUID, Vector{UUID}}, weakdeps::Dict{UUID, Vector{UUID}},
                             extensions::Dict{UUID, Dict{String, Vector{UUID}}}, names::Dict{UUID, String},
                             lookup_strategy::Dict{UUID, Union{SHA1, String, Nothing, Missing}})
-    stdlib_names = Set(readdir(Sys.STDLIB))
     stack = collect(keys(lookup_strategy))
     while !isempty(stack)
         uuid = pop!(stack)
         name = names[uuid]
-        # same check as `Base.is_stdlib`, but keeping the parsed Project.toml
-        name in stdlib_names || continue
-        project_file = Base.locate_project_file(joinpath(Sys.STDLIB, name))
-        project_file isa String || continue
-        project_d = parsed_toml(project_file)
-        project_uuid = get(project_d, "uuid", nothing)::Union{String, Nothing}
-        (project_uuid !== nothing && UUID(project_uuid) == uuid) || continue
-        project_deps = get(Dict{String, Any}, project_d, "deps")::Dict{String, Any}
-        project_weakdeps = get(Dict{String, Any}, project_d, "weakdeps")::Dict{String, Any}
-        project_extensions = get(Dict{String, Any}, project_d, "extensions")::Dict{String, Any}
+        stdlib = @lock Base.require_lock Base.implicit_env_pkg(Base.stdlib_env(), name)
+        (stdlib !== nothing && stdlib.uuid == uuid) || continue
         pkg_deps = get!(Vector{UUID}, deps, uuid)
-        for (dep_name, _dep_uuid) in project_deps
-            dep_uuid = UUID(_dep_uuid::String)
+        for (dep_name, dep_uuid) in stdlib.deps
             dep_uuid in pkg_deps && continue
             push!(pkg_deps, dep_uuid)
             if !haskey(lookup_strategy, dep_uuid)
@@ -907,8 +640,7 @@ function fixup_stdlib_deps!(deps::Dict{UUID, Vector{UUID}}, weakdeps::Dict{UUID,
             end
         end
         pkg_weakdeps = get!(Vector{UUID}, weakdeps, uuid)
-        for (dep_name, _dep_uuid) in project_weakdeps
-            dep_uuid = UUID(_dep_uuid::String)
+        for (dep_name, dep_uuid) in stdlib.weakdeps
             dep_uuid in pkg_weakdeps && continue
             push!(pkg_weakdeps, dep_uuid)
             get!(names, dep_uuid, dep_name)
@@ -919,13 +651,12 @@ function fixup_stdlib_deps!(deps::Dict{UUID, Vector{UUID}}, weakdeps::Dict{UUID,
         strategy isa String && continue
         strategy isa SHA1 && Base.find_installed_tree(PkgId(uuid, name), strategy) !== nothing && continue
         pkg_extensions = empty!(get!(Dict{String, Vector{UUID}}, extensions, uuid))
-        for (ext, triggers) in project_extensions
-            triggers = triggers isa String ? [triggers] : triggers::Vector{String}
+        for (ext, triggers) in stdlib.extensions
             trigger_uuids = UUID[]
             for trigger in triggers
-                _trigger_uuid = get(project_weakdeps, trigger, get(project_deps, trigger, nothing))::Union{String, Nothing}
-                _trigger_uuid === nothing && break
-                push!(trigger_uuids, UUID(_trigger_uuid))
+                trigger_uuid = Base.dep_uuid(stdlib, trigger, ext)
+                trigger_uuid === nothing && break
+                push!(trigger_uuids, trigger_uuid)
             end
             length(trigger_uuids) == length(triggers) || continue
             pkg_extensions[ext] = trigger_uuids
@@ -1054,10 +785,10 @@ function build_dep_graph(env::ExplicitEnv, manifest::Bool, _from_loading::Bool, 
 
     # Determine which packages to consider for precompilation by walking
     # transitive dependencies from the appropriate roots.
-    # `manifest` controls the scope: workspace_deps (all members) vs project_deps (current project).
-    root_uuids = manifest ? keys(env.workspace_deps) : values(env.project_deps)
+    # `manifest` controls the scope: all workspace members vs the current project.
+    roots = root_packages(env, manifest)
     pkg_uuids = Set{UUID}()
-    for uuid in root_uuids
+    for uuid in keys(roots)
         _collect_reachable!(pkg_uuids, env.deps, uuid)
     end
 
@@ -1100,16 +831,7 @@ function build_dep_graph(env::ExplicitEnv, manifest::Bool, _from_loading::Bool, 
         end
     end
 
-    project_deps = PkgId[]
-    if manifest
-        for (uuid, name) in env.workspace_deps
-            push!(project_deps, PkgId(uuid, name))
-        end
-    else
-        for (name, uuid) in env.project_deps
-            push!(project_deps, PkgId(uuid, name))
-        end
-    end
+    project_deps = PkgId[PkgId(uuid, name) for (uuid, name) in roots]
     filter!(!Base.in_sysimage, project_deps)
     # consider exts of project deps to be project deps so that errors are reported
     append!(project_deps, keys(filter(d -> last(d) in project_deps, ext_to_parent)))
@@ -1496,7 +1218,7 @@ function _precompile_for_loading(into::Module, names::Vector{Symbol})
     # Extensions the statement makes loadable: the parent is reachable from what is
     # being loaded or already loaded, at least one trigger is being loaded, and every
     # trigger is reachable, already loaded, or in the sysimage.
-    env = ExplicitEnv()
+    env = precompile_env()
     reachable = Set{UUID}()
     for pkg in pkgs
         pkg.uuid === nothing && continue
@@ -1523,22 +1245,16 @@ function _precompile_for_loading(into::Module, names::Vector{Symbol})
     reasons = Dict{Symbol,Int}()
     stale_cache = Dict{Base.StaleCacheKey,Bool}()
     cachepath_cache = Dict{PkgId, Vector{String}}()
-    @lock Base.require_lock begin
-        # one loading cache for all packages, so that each one is only located once
-        set_cache = Base.LOADING_CACHE[] === nothing
-        set_cache && (Base.LOADING_CACHE[] = Base.LoadingCache())
-        try
-            for pkg in pkgs
-                fresh = try
-                    Base.compilecache_freshest_path(pkg; ignore_loaded=false, stale_cache, cachepath_cache,
-                                                    remember_cachepaths=true, verify_checksums=false, reasons) !== nothing
-                catch
-                    true # e.g. no source located: leave it to `require` to report
-                end
-                fresh || push!(stale, pkg)
+    # one environment stack for all packages, so that each one is only located once
+    @lock Base.require_lock Base.ScopedValues.@with Base.SESSION_ENV_STACK => Base.current_env_stack() begin
+        for pkg in pkgs
+            fresh = try
+                Base.compilecache_freshest_path(pkg; ignore_loaded=false, stale_cache, cachepath_cache,
+                                                remember_cachepaths=true, verify_checksums=false, reasons) !== nothing
+            catch
+                true # e.g. no source located: leave it to `require` to report
             end
-        finally
-            set_cache && (Base.LOADING_CACHE[] = nothing)
+            fresh || push!(stale, pkg)
         end
     end
     isempty(stale) && return
@@ -2402,19 +2118,18 @@ function stacked_version_conflicts(s::PrecompileSession, pkgs)
     found = Dict{String, Tuple{Set{String}, Set{String}}}()
     for pkg in pkgs
         (pkg in s.serial_deps && pkg.uuid !== nothing) || continue
-        specenv = @lock Base.require_lock Base.locate_package_env(pkg)
-        specenv === nothing && continue
-        env = specenv[2]
-        project_file = Base.env_project_file(env)
-        project_file isa String || continue
-        penv = ExplicitEnv(project_file)
+        located = @lock Base.require_lock Base._locate_package(Base.current_env_stack(), pkg)
+        located === nothing && continue
+        penv = located.env
+        penv isa ExplicitEnv || continue
+        project_file = penv.path
         uuids = Set{UUID}()
         _collect_reachable!(uuids, penv.deps, pkg.uuid)
         for uuid in uuids
             uuid == pkg.uuid && continue
             dep = PkgId(uuid, get(penv.names, uuid, ""))
             Base.in_sysimage(dep) && continue
-            spec = Base.manifest_uuid_load_spec(env, dep)
+            spec = @lock Base.require_lock Base._locate_package(penv, dep)
             spec isa Base.PkgLoadSpec || continue
             env_version = Base.get_pkgversion_from_path(dirname(dirname(spec.path)))
             version = resolved_version(dep)
@@ -3073,7 +2788,7 @@ function drain_work_channel!(s::PrecompileSession, work_channel::Channel{Precomp
             request = try; take!(work_channel); catch; break; end
             waiter_spawned = false
             try
-                new_env = ExplicitEnv()
+                new_env = precompile_env()
                 req_pkgids = PkgId[]
                 if request.pkgs isa Vector{PkgId}
                     append!(req_pkgids, request.pkgs)
@@ -3455,7 +3170,7 @@ function do_precompile(pkgs::Union{Vector{String}, Vector{PkgId}},
     end
 
     time_start = time_ns()
-    env = ExplicitEnv()
+    env = precompile_env()
 
     # Windows sometimes hits a ReadOnlyMemoryError, so we halve the default number of tasks. Pkg.jl#2323
     # TODO: Investigate why this happens in windows and restore the full task limit
@@ -3593,9 +3308,9 @@ function do_precompile(pkgs::Union{Vector{String}, Vector{PkgId}},
     end
 
     try
-        # only tasks started here see the cache, since the environment can change while this runs
-        cache = _from_loading ? nothing : Base.LoadingCache()
-        Base.ScopedValues.@with Base.SESSION_LOADING_CACHE => cache begin
+        # only tasks started here see the stack, since the environment can change while this runs
+        stack = _from_loading ? nothing : @lock Base.require_lock Base.EnvironmentStack()
+        Base.ScopedValues.@with Base.SESSION_ENV_STACK => stack begin
             @debug "precompile: starting precompilation loop" graph.direct_deps graph.project_deps
 
             # Initial pass
