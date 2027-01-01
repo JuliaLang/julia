@@ -33,6 +33,9 @@
 #if defined(_CPU_ARM_)
 #include <sys/time.h>
 #endif
+#ifdef _OS_DARWIN_
+#include <dlfcn.h>
+#endif
 
 // Windows exports are selected by the linker; Clang's hidden visibility would
 // exclude these symbols even when they match the export map.
@@ -2246,7 +2249,6 @@ JL_DLLEXPORT void jl_init_rand(void) JL_NOTSAFEPOINT;
 
 JL_DLLEXPORT extern void *jl_exe_handle;
 #ifdef _OS_DARWIN_
-#include <dlfcn.h>
 // jl_macho_dlopen takes native RTLD_* flags. Its handles also work with
 // the runtime's library lookup and close functions.
 void *jl_macho_dlopen(const char *path, int flags, char *err, size_t errlen) JL_NOTSAFEPOINT;
