@@ -964,6 +964,12 @@ end
             for _ in 1:2
                 @test session(changed_run; JULIA_OBJCACHE_PATH = state_cache)[1] == result
             end
+            if i == 3 # but what another package changed is saved for sessions that load that too
+                out, _ = session("""$changed_run
+                    print(any(x -> x isa Core.CodeInstance && occursin("kinds", string(x.def)), Base.CodeCache.session[].inferred))
+                    """; JULIA_OBJCACHE_PATH = state_cache)
+                @test out == result * "false"
+            end
             out, nloaded, _ = session("using CodeCacheAfter; print(CodeCacheAfter.run())"; JULIA_OBJCACHE_PATH = state_cache)
             @test out == "1 $Int"
             @test nloaded > 0

@@ -48,11 +48,12 @@ mutable struct Session
     nnoted::Int                # how much of `inferred` is in `results`
     # how much code this session had inferred when each of the loaded modules was loaded
     const inferred_at_load::Vector{Int}
+    const world_at_load::Vector{UInt} # the world then, with the methods of that module
     loading::Bool              # loading an image may need code that another one has
     Session(owner::Module) = new(owner, Any[], Any[], Any[], 0, SavedImage[], Set{UInt64}(),
         SavedImage[], Dict{UInt128,SavedImage}(),
         Dict{Tuple{UInt64,Bool},UInt128}(), Module[], Module[], Set{UInt128}(),
-        IdDict{SimpleVector,SimpleVector}(), 0, Int[], false)
+        IdDict{SimpleVector,SimpleVector}(), 0, Int[], UInt[], false)
 end
 const session = Ref{Union{Nothing,Session}}(nothing)
 
@@ -177,6 +178,7 @@ function start(async::Bool)
     s = Session(Module(:CodeCacheImage, false, false))
     append!(s.waiting, read_index())
     append!(s.inferred_at_load, zeros(Int, length(loaded_modules_order)))
+    append!(s.world_at_load, fill(Base.get_world_counter(), length(loaded_modules_order)))
     session[] = s
     ccall(:jl_set_newly_inferred, Cvoid, (Any,), s.inferred)
     ccall(:jl_start_live_image, Cvoid, (Any,), s.owner)
@@ -201,6 +203,7 @@ function on_load()
     @lock Base.require_lock begin
         new = UInt128[module_build_id(m) for m in loaded_modules_order[length(s.inferred_at_load)+1:end]]
         append!(s.inferred_at_load, fill(length(s.inferred), length(new)))
+        append!(s.world_at_load, fill(Base.get_world_counter(), length(new)))
         isempty(s.waiting) && return
         # in the loading world, so that loaded packages can't invalidate this code
         world = Base._require_world_age[]
@@ -468,11 +471,12 @@ struct Notes
     order::IdDict{SimpleVector,Int}        # which run was first
     stable::IdDict{SimpleVector,Bool}      # whether it gives the same again
     unproven::IdDict{CodeInstance,Bool}
+    past_limit::IdDict{SimpleVector,Int}   # the loaded module that took a call past its limit
 end
 
 function Notes(inferred::Vector{Any})
     notes = Notes(IdDict{MethodInstance,Vector{InferenceRun}}(), IdDict{SimpleVector,Any}(), IdDict{SimpleVector,Int}(),
-        IdDict{SimpleVector,Bool}(), IdDict{CodeInstance,Bool}())
+        IdDict{SimpleVector,Bool}(), IdDict{CodeInstance,Bool}(), IdDict{SimpleVector,Int}())
     for x in inferred
         x isa SimpleVector || continue
         mi, run = x
@@ -541,6 +545,25 @@ function runs_to_check(cis::Vector{Any}, records::Vector{Any}, notes::Notes)
     return sort!(collect(Any, values(runs)); by = run -> notes.order[run_key(run)])
 end
 
+# A call was not inferred since more than `limit` methods match. That code may not refer to the
+# package that brought the last of them, but would be rejected without it, so add it to `uses`.
+# Returns false if this session added methods itself to get there.
+function can_save_too_many(@nospecialize(sig), limit::Int, uses::Uses, notes::Notes)
+    worlds = (session[]::Session).world_at_load
+    i = get!(notes.past_limit, Core.svec(sig, limit)) do
+        too_many(i) = Base._methods_by_ftype(sig, limit, worlds[i]) === nothing
+        lo, hi = 1, length(worlds) + 1
+        too_many(lo) && return lo # usual, as the methods are in the system image
+        while lo < hi
+            mid = (lo + hi) >>> 1
+            too_many(mid) ? (hi = mid) : (lo = mid + 1)
+        end
+        return lo
+    end
+    i <= length(worlds) || return false
+    return can_save(loaded_modules_order[i], uses)
+end
+
 # Whether `ci` refers to nothing that other sessions don't have, apart from the
 # `CodeInstance`s among its edges
 function can_save_alone(ci::CodeInstance, uses::Uses, debuginfos::DebugInfoUses, notes::Notes)
@@ -556,9 +579,10 @@ function can_save_alone(ci::CodeInstance, uses::Uses, debuginfos::DebugInfoUses,
         end
     end
     each_note(run -> can_save_run(run, uses, notes), ci, notes) || return false
-    for e in ci.edges
+    for (i, e) in enumerate(ci.edges)
         e isa CodeInstance && !in_image(e) && continue
         can_save(e, uses) || return false
+        e isa Core.TooManyMatches && !can_save_too_many(ci.edges[i-1], e.limit, uses, notes) && return false
     end
     ci.min_world >= unsafe_load(cglobal(:jl_first_image_replacement_world, UInt)) &&
         uses_changed_global(mi.def::Method) && return false
