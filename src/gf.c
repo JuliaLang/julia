@@ -1900,7 +1900,9 @@ static void cache_insert(
                     jl_atomic_store_relaxed(&newmeth->dispatch_status, METHOD_SIG_LATEST_ONLY);
                 }
                 if (unconstrained_max) {
-                    jl_atomic_store_relaxed(&newentry->max_world, ~(size_t)0);
+                    // keep the end that `jl_add_codeinsts_to_jit` can have given the entry since
+                    size_t expected = max_valid;
+                    jl_atomic_cmpswap_relaxed(&newentry->max_world, &expected, ~(size_t)0);
                 }
             }
             JL_UNLOCK(&world_counter_lock);
@@ -1941,6 +1943,8 @@ static jl_method_instance_t *cache_result(
     if (jl_is_builtinfunc(definition)) {
         newmeth = jl_atomic_load_relaxed(&definition->unspecialized);
         assert(newmeth != NULL); // handle builtin methods de-specialization (for invoke, or if the global cache entry somehow gets lost)
+        if (mc)
+            jl_atomic_fetch_or_relaxed(&newmeth->flags, JL_MI_FLAGS_MASK_IN_DISPATCH_CACHE);
         jl_tupletype_t *cachett = (jl_tupletype_t*)definition->sig;
         jl_datatype_t *simplett = NULL;
         jl_typemap_entry_t *newentry = jl_typemap_alloc(cachett, simplett, jl_emptysvec, (jl_value_t*)newmeth, min_valid, max_valid);
@@ -1984,6 +1988,8 @@ static void recache_method(
 {
     // caller must hold the parent->writelock, which this releases
     assert(jl_egal((jl_value_t*)sparams, (jl_value_t*)newmeth->sparam_vals));
+    if (mc && newmeth == jl_atomic_load_relaxed(&definition->unspecialized))
+        jl_atomic_fetch_or_relaxed(&newmeth->flags, JL_MI_FLAGS_MASK_IN_DISPATCH_CACHE);
     int8_t offs = mc ? jl_cachearg_offset() : 1;
     // check each cache this might be present in, and update it there
     // TODO: should/how do we check min/max valid on the previous entry before updating to newmeth?
@@ -3049,6 +3055,7 @@ struct invalidate_mt_env {
     jl_value_t *newentry_sig;
     jl_array_t *shadowed;
     size_t max_world;
+    size_t nkept; // matched entries that stay valid
 };
 
 // Whether a new method that shadows the specialization behind a dispatch cache entry can
@@ -3077,7 +3084,9 @@ static int invalidate_mt_cache(jl_typemap_entry_t *oldentry, void *closure0) JL_
 {
     struct invalidate_mt_env *env = (struct invalidate_mt_env*)closure0;
     JL_GC_PROMISE_ROOTED(env->newentry_sig);
-    if (jl_atomic_load_relaxed(&oldentry->max_world) == ~(size_t)0) {
+    size_t world = jl_atomic_load_acquire(&jl_world_counter); // before `max_world`, which `cache_insert` extends in this world only
+    size_t max_world = jl_atomic_load_relaxed(&oldentry->max_world);
+    if (max_world >= world && max_world != env->max_world) {
         jl_method_instance_t *mi = oldentry->func.linfo;
         int intersects = 0;
         jl_method_instance_t **d = (jl_method_instance_t**)jl_array_ptr_data(env->shadowed);
@@ -3088,8 +3097,10 @@ static int invalidate_mt_cache(jl_typemap_entry_t *oldentry, void *closure0) JL_
                 break;
             }
         }
-        if (intersects)
+        if (intersects) {
             intersects = mt_cache_entry_shadowed(oldentry, mi, env->newentry_sig);
+            env->nkept += !intersects;
+        }
         if (intersects) {
             if (_jl_debug_method_invalidation) {
                 jl_array_ptr_1d_push(_jl_debug_method_invalidation, (jl_value_t*)mi);
@@ -4138,6 +4149,7 @@ void jl_method_table_activate_with_record(jl_typemap_entry_t *newentry, jl_array
             mt_cache_env.max_world = max_world;
             mt_cache_env.shadowed = oldmi;
             mt_cache_env.newentry_sig = type;
+            mt_cache_env.nkept = 0;
 
             jl_typemap_visitor(jl_atomic_load_relaxed(&mc->cache), invalidate_mt_cache, (void*)&mt_cache_env);
             invalidate_leafcache(mc, max_world);
@@ -4484,13 +4496,9 @@ static void record_dispatch_statement(jl_method_instance_t *mi) JL_CANSAFEPOINT
 static void record_dispatch_statement_on_first_dispatch(jl_method_instance_t *mfunc) JL_CANSAFEPOINT {
     uint8_t force_trace_dispatch = jl_atomic_load_relaxed(&jl_force_trace_dispatch_enabled);
     if (force_trace_dispatch || jl_options.trace_dispatch != NULL) {
-        uint8_t miflags = jl_atomic_load_relaxed(&mfunc->flags);
-        uint8_t was_dispatched = miflags & JL_MI_FLAGS_MASK_DISPATCHED;
-        if (!was_dispatched) {
-            miflags |= JL_MI_FLAGS_MASK_DISPATCHED;
-            jl_atomic_store_relaxed(&mfunc->flags, miflags);
+        uint8_t miflags = jl_atomic_fetch_or_relaxed(&mfunc->flags, JL_MI_FLAGS_MASK_DISPATCHED);
+        if (!(miflags & JL_MI_FLAGS_MASK_DISPATCHED))
             record_dispatch_statement(mfunc);
-        }
     }
 }
 
@@ -4559,6 +4567,9 @@ JL_DLLEXPORT void jl_add_codeinsts_to_jit(jl_array_t *codeinsts, jl_array_t *src
         jl_method_instance_t *unspecialized = jl_atomic_load_relaxed(&m->unspecialized);
         if (unspecialized == NULL)
             continue;
+        // The search below visits the whole dispatch cache with its lock held
+        if (!(jl_atomic_load_relaxed(&unspecialized->flags) & JL_MI_FLAGS_MASK_IN_DISPATCH_CACHE))
+            continue;
         if (!shadowed)
             shadowed = jl_alloc_vec_any(1);
         jl_array_ptr_set(shadowed, 0, (jl_value_t*)unspecialized);
@@ -4566,6 +4577,7 @@ JL_DLLEXPORT void jl_add_codeinsts_to_jit(jl_array_t *codeinsts, jl_array_t *src
         mt_cache_env.max_world = 0;
         mt_cache_env.shadowed = shadowed;
         mt_cache_env.newentry_sig = mi->specTypes;
+        mt_cache_env.nkept = 0;
         jl_typemap_visitor(jl_atomic_load_relaxed(&mc->cache), invalidate_mt_cache, (void*)&mt_cache_env);
         jl_genericmemory_t *leafcache = jl_atomic_load_relaxed(&mc->leafcache);
         size_t i, l = leafcache->length;
@@ -4580,6 +4592,8 @@ JL_DLLEXPORT void jl_add_codeinsts_to_jit(jl_array_t *codeinsts, jl_array_t *src
                 }
             }
         }
+        if (mt_cache_env.nkept == 0)
+            jl_atomic_fetch_and_relaxed(&unspecialized->flags, (uint8_t)~JL_MI_FLAGS_MASK_IN_DISPATCH_CACHE);
     }
     JL_UNLOCK(&mc->writelock);
     JL_GC_POP();
@@ -5121,8 +5135,7 @@ JL_DLLEXPORT jl_value_t *jl_get_compile_hint_specialization(jl_tupletype_t *type
 
 JL_DLLEXPORT void jl_compile_method_instance(jl_method_instance_t *mi, jl_tupletype_t *types, size_t world)
 {
-    uint8_t miflags = jl_atomic_load_relaxed(&mi->flags) | JL_MI_FLAGS_MASK_PRECOMPILED;
-    jl_atomic_store_relaxed(&mi->flags, miflags);
+    jl_atomic_fetch_or_relaxed(&mi->flags, JL_MI_FLAGS_MASK_PRECOMPILED);
     if (jl_generating_output()) {
         jl_atomic_store_relaxed(&mi->precompile, 1);
         jl_push_newly_inferred((jl_value_t*)mi);
@@ -5667,13 +5680,9 @@ jl_value_t *jl_gf_invoke_by_method(jl_method_t *method, jl_value_t *gf, jl_value
     JL_GC_PROMISE_ROOTED(mfunc);
     uint8_t force_trace_dispatch = jl_atomic_load_relaxed(&jl_force_trace_dispatch_enabled);
     if (force_trace_dispatch || jl_options.trace_dispatch != NULL) {
-        uint8_t miflags = jl_atomic_load_relaxed(&mfunc->flags);
-        uint8_t was_dispatched = miflags & JL_MI_FLAGS_MASK_DISPATCHED;
-        if (!was_dispatched) {
-            miflags |= JL_MI_FLAGS_MASK_DISPATCHED;
-            jl_atomic_store_relaxed(&mfunc->flags, miflags);
+        uint8_t miflags = jl_atomic_fetch_or_relaxed(&mfunc->flags, JL_MI_FLAGS_MASK_DISPATCHED);
+        if (!(miflags & JL_MI_FLAGS_MASK_DISPATCHED))
             record_dispatch_statement(mfunc);
-        }
     }
     size_t world = jl_current_task->world_age;
     return _jl_invoke(gf, args, nargs - 1, mfunc, world, TRIGGER_INVOKE);

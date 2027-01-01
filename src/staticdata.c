@@ -127,6 +127,8 @@ static void *to_seroder_entry(size_t idx) JL_NOTSAFEPOINT
 }
 
 static htable_t new_methtables;
+// the `unspecialized` MethodInstances that the image's dispatch cache has entries for
+static htable_t dispatched_unspecialized;
 
 uintptr_t jl_sysimage_start = 0;
 uintptr_t jl_sysimage_size = 0;
@@ -2112,7 +2114,8 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
             else if (jl_is_method_instance(v)) {
                 assert(f == s->s);
                 jl_method_instance_t *newmi = (jl_method_instance_t*)&f->buf[reloc_offset];
-                jl_atomic_store_relaxed(&newmi->flags, 0);
+                int dispatched = ptrhash_get(&dispatched_unspecialized, v) != HT_NOTFOUND;
+                jl_atomic_store_relaxed(&newmi->flags, dispatched ? JL_MI_FLAGS_MASK_IN_DISPATCH_CACHE : 0);
                 if (s->incremental) {
                     jl_atomic_store_relaxed(&newmi->dispatch_status, 0);
                 }
@@ -3079,6 +3082,16 @@ static int jl_prune_internal_mtable(jl_methtable_t *mt, void *env)
     return 1;
 }
 
+static int collect_dispatched_unspecialized(jl_typemap_entry_t *entry, void *env)
+{
+    (void)env;
+    jl_method_instance_t *mi = entry->func.linfo;
+    if (jl_atomic_load_relaxed(&entry->max_world) == ~(size_t)0 && jl_is_method_instance(mi) &&
+        jl_is_method(mi->def.value) && jl_atomic_load_relaxed(&mi->def.method->unspecialized) == mi)
+        ptrhash_put(&dispatched_unspecialized, mi, mi);
+    return 1;
+}
+
 // Write the contents of `sec` to `f` at an 8-byte aligned offset.
 static void write_section(ios_t *f, size_t payload, jl_image_section_t *out, ios_t *sec, const char *name) JL_CANSAFEPOINT
 {
@@ -3158,6 +3171,17 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
     }
     if (image_options.strip_metadata || image_options.strip_ir)
         jl_strip_all_docmeta(mod_array);
+    htable_new(&dispatched_unspecialized, 0);
+    if (!worklist && !image_options.trim) { // other images do not keep the dispatch cache
+        jl_methcache_t *mc = jl_method_table->cache;
+        jl_typemap_visitor(jl_atomic_load_relaxed(&mc->cache), collect_dispatched_unspecialized, NULL);
+        jl_genericmemory_t *leafcache = jl_atomic_load_relaxed(&mc->leafcache);
+        for (size_t i = 1; i < leafcache->length; i++) { // slot 0 is the index
+            jl_value_t *entry = jl_genericmemory_ptr_ref(leafcache, i);
+            if (entry)
+                jl_typemap_visitor(entry, collect_dispatched_unspecialized, NULL);
+        }
+    }
     // collect needed methods and prepare method table replacements
     htable_new(&new_methtables, 0);
     arraylist_t MIs;
@@ -3548,6 +3572,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
     htable_free(&nullptrs);
     htable_free(&fptr_to_id);
     htable_free(&new_methtables);
+    htable_free(&dispatched_unspecialized);
 
     jl_gc_enable(en);
 }
