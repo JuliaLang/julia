@@ -2201,6 +2201,32 @@ end
     end
 end
 
+const libllvm = Base.libllvm_path()
+@testset "--output-bc uses one target triple" begin
+    Sys.isapple() || mktempdir() do dir # archives have a different format on macOS
+        file = joinpath(dir, "img.bc.a")
+        script = "@eval Base.__toplevel__ module OutputBC; f(x::Int) = x + 1; precompile(f, (Int,)); end"
+        @test "" == test_read_success(`$(Base.julia_cmd()) -t1,0 --output-incremental=yes --output-ji $(dir)/img.ji --output-bc $file -e $script`)
+        archive = read(file)
+        context = @ccall libllvm.LLVMContextCreate()::Ptr{Cvoid}
+        triples = String[]
+        pos = length("!<arch>\n")
+        while pos < length(archive)
+            size = parse(Int, String(archive[pos .+ (49:58)]))
+            member = archive[pos .+ 60 .+ (1:size)]
+            pos += 60 + size + isodd(size)
+            member[1:2] == b"BC" || continue # the symbol table
+            buffer = @ccall libllvm.LLVMCreateMemoryBufferWithMemoryRangeCopy(member::Ptr{UInt8}, size::Csize_t, ""::Cstring)::Ptr{Cvoid}
+            mod = Ref{Ptr{Cvoid}}()
+            @test 0 == @ccall libllvm.LLVMGetBitcodeModuleInContext2(context::Ptr{Cvoid}, buffer::Ptr{Cvoid}, mod::Ptr{Ptr{Cvoid}})::Cint
+            push!(triples, unsafe_string(@ccall libllvm.LLVMGetTarget(mod[]::Ptr{Cvoid})::Cstring))
+        end
+        @ccall libllvm.LLVMContextDispose(context::Ptr{Cvoid})::Cvoid
+        @test length(triples) >= 3
+        @test allequal(triples)
+    end
+end
+
 # A build script chooses the function that writes the requested output, and writes its image
 # itself, linking some foreign symbols natively
 @testset "write the image from a script" begin
