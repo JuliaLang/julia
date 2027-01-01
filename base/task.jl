@@ -1250,6 +1250,8 @@ const Workqueue = Workqueues[1] # default work queue is thread 1 // TODO: deprec
 
 workqueue_for(tid::Int) = Workqueues[tid]
 
+wakeup_threadpool(tp::Symbol) = ccall(:jl_wakeup_threadpool, Cvoid, (Int8,), Threads._sym_to_tpid(tp))
+
 function enq_work(t::Task)
     state = t._state
     if state === task_state_abandoned
@@ -1317,11 +1319,11 @@ function enq_work(t::Task)
                 # task is not sticky, so its tid may be cleared later, making it
                 # runnable by any pool thread.
                 if ccall(:jl_wakeup_thread, Cint, (Int16,), (tid - 1) % Int16) == 0
-                    ccall(:jl_wakeup_threadpool, Cvoid, (Int8,), Threads._sym_to_tpid(tp))
+                    wakeup_threadpool(tp)
                 end
             else
                 # Wake one sleeping thread in the task's pool rather than all of them. See #61820, #50425.
-                ccall(:jl_wakeup_threadpool, Cvoid, (Int8,), Threads._sym_to_tpid(tp))
+                wakeup_threadpool(tp)
             end
             return t
         end
@@ -1665,13 +1667,18 @@ function discard_stale_workqueue_task(t::Task)
     nothing
 end
 
-function trypoptask(W::StickyWorkqueue)
+function trypoptask(W::StickyWorkqueue, idle::Bool=false)
     while true
         t = trypopfirst!(W)
         t === nothing && break
         if t._state !== task_state_runnable
             discard_stale_workqueue_task(t)
             continue
+        end
+        # An idle worker may have been woken for the shared queue. If it
+        # takes local work instead, let another worker service the shared work.
+        if idle && !Partr.multiq_check_empty()
+            wakeup_threadpool(Threads.threadpool())
         end
         return t
     end
@@ -1686,6 +1693,7 @@ function trypoptask(W::StickyWorkqueue)
     end
 end
 
+trypoptask_idle(W::StickyWorkqueue) = trypoptask(W, true)
 checktaskempty = Partr.multiq_check_empty
 
 function wait()
@@ -1715,7 +1723,7 @@ function wait()
                 return yieldto(sched_task)
             end
         end
-        task = ccall(:jl_task_get_next, Ref{Task}, (Any, Any, Any), trypoptask, W, checktaskempty)
+        task = ccall(:jl_task_get_next, Ref{Task}, (Any, Any, Any), trypoptask_idle, W, checktaskempty)
     end
     set_next_task(task)
     return try_yieldto(ensure_rescheduled)
