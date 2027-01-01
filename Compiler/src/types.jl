@@ -554,11 +554,12 @@ struct NativeInterpreter <: AbstractInterpreter
     opt_params::OptimizationParams
 end
 
-function NativeInterpreter(world::UInt = get_world_counter();
+function NativeInterpreter(world::UInt = Base.get_world_counter();
                            inf_params::InferenceParams = InferenceParams(),
                            opt_params::OptimizationParams = OptimizationParams(),
                            codegen::IdDict{CodeInstance,CodeInfo} = IdDict{CodeInstance,CodeInfo}())
-    curr_max_world = get_world_counter()
+    # A generator gets `typemax(UInt)` here, so that its lookups throw as all its reflection does.
+    curr_max_world = Base.get_world_counter()
     # Sometimes the caller is lazy and passes typemax(UInt).
     # we cap it to the current world age for correctness
     if world == typemax(UInt)

@@ -1,5 +1,16 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
+"""
+    get_world_counter()
+
+Return the newest world.
+
+A generator may run inference. `Base.get_world_counter` returns `typemax(UInt)` there, because the
+result of a generator must not depend on the newest world. Inference has to know it: code is valid
+from now on only if no world came while it was inferred.
+"""
+get_world_counter() = atomic_pointerref(cglobal(:jl_world_counter, UInt), :acquire)
+
 struct WorldRange
     min_world::UInt
     max_world::UInt

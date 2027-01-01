@@ -945,3 +945,48 @@ let interp = NoInferInterp()
     @test ci.max_world == typemax(UInt)
     @test get(Compiler.code_cache(interp), mi, nothing) === ci
 end
+
+# A generator can run inference. Code inferred there must end with the worlds in which it was
+# inferred if a method changes meanwhile, and stay valid if none does.
+@newinterp InGeneratorInterp
+in_generator_callee(x::Any) = x
+in_generator_callee(x::Int) = x + 1
+in_generator_caller(x::Int) = in_generator_callee(x)
+const in_generator_method = which(in_generator_callee, Tuple{Int})
+const in_generator_edit = Ref(false)
+function Compiler.optimize(interp::InGeneratorInterp, opt::Compiler.OptimizationState, caller::Compiler.InferenceResult)
+    # Stands in for another thread that deletes a method while this one infers.
+    if in_generator_edit[] && caller.linfo.def.name === :in_generator_caller
+        in_generator_edit[] = false
+        ccall(:jl_method_table_disable, Cvoid, (Any,), in_generator_method)
+    end
+    return @invoke Compiler.optimize(interp::Compiler.AbstractInterpreter, opt, caller)
+end
+function in_generator_generator(world::UInt, source, self, _)
+    match = Base._which(Tuple{typeof(in_generator_caller),Int}; world)
+    mi = Base.specialize_method(match)
+    ci = Compiler.typeinf_ext(InGeneratorInterp(; world), mi, Compiler.SOURCE_MODE_NOT_REQUIRED)
+    @assert Base.get_world_counter() == typemax(UInt) # the generator itself does not learn the newest world
+    @assert world <= Compiler.get_world_counter() < typemax(UInt)
+    @assert Compiler.get_inference_world(Compiler.NativeInterpreter()) == typemax(UInt) # so its lookups throw
+    body = Core.GeneratedFunctionStub(identity, Core.svec(:self, :edited), Core.svec())
+    return body(world, source, ci)
+end
+@eval function infer_in_generator(edited::Val)
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, in_generator_generator))
+end
+let ci = infer_in_generator(Val(false))
+    @test ci.max_world == typemax(UInt)
+    @test ci.min_world <= Base.get_world_counter()
+    # Ending the code of the first call lets the second one infer it again.
+    ccall(:jl_invalidate_code_instance, Cvoid, (Any, UInt), ci, Base.get_world_counter())
+end
+@eval in_generator_unrelated() = 1 # the code above ended in the world before this one
+let world = Base.get_world_counter()
+    in_generator_edit[] = true
+    ci = @invokelatest infer_in_generator(Val(true))
+    @test !in_generator_edit[]
+    @test Base.get_world_counter() > world
+    @test ci.max_world == world
+end
