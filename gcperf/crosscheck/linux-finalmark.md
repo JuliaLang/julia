@@ -233,3 +233,18 @@ Proposed by the Mac session: a cycle is cut when the first worker wakes after th
 - Without a fit: packets with over 90% image objects take 259 ms, under 10% take 178 ms, and mixed ones 61 ms.
 
 So about 60% of marking goes to the image, which stock does not visit.
+
+## When a cycle is marked wholly in the pause: resolved (measured)
+
+Explanation by the Mac session: REQUEST is logged only after the mutator has the workers' lock, and by then the bucket is already disabled. So the head starts in the section above are measured to the wrong moment, and the "margin of about 3 us" there is an artefact.
+
+Existing quiet traces: a worker that woke and parked without a packet before the REQUEST appears in all 13 cut cycles with 4 threads and a long head start, and in none of the 419 cycles that were not cut.
+
+New runs with the disabling itself logged (`mac-disable.patch`; service, 1,200 MB/s, 4 GC threads, 4 runs, 62 cycles, interference under 1%). REQUEST is logged 4.7 us later at the median, 21.8 us at most. Cut / all cycles, by what came first:
+
+| First worker woke | cut / all |
+|---|---|
+| after the disabling | 42 / 42 |
+| before the disabling | 0 / 20 |
+
+So a cycle is marked in the pause exactly when a polling mutator disables the bucket before any worker has woken. On Linux the first worker wakes at about 22 to 34 us (p50), and on the Mac at about 5 us, which is why this is common here and rare there. Direct timing was done only with 4 GC threads.
