@@ -452,6 +452,7 @@ typedef struct {
     jl_array_t *module_init_order;
     jl_array_t *extext_methods;
     jl_array_t *extext_records;
+    jl_array_t *ext_trait_entries;
     jl_array_t *method_roots_list;
 } jl_incremental_specials_t;
 
@@ -3188,7 +3189,8 @@ static void write_relocs_section(ios_t *f, size_t payload, jl_image_section_t *o
 static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array_t *mod_array,
                                            jl_array_t *module_init_order,
                                            jl_array_t *worklist, jl_array_t *extext_methods,
-                                           jl_array_t *extext_records, jl_array_t *new_ext, jl_query_cache *query_cache) JL_CANSAFEPOINT
+                                           jl_array_t *extext_records, jl_array_t *new_ext, jl_array_t *ext_trait_entries,
+                                           jl_query_cache *query_cache) JL_CANSAFEPOINT
 {
     htable_new(&serialization_order, 25000);
     htable_new(&field_replace, 0);
@@ -3371,6 +3373,8 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
             jl_queue_for_serialization(&s, extext_records);
             // Queue the new specializations
             jl_queue_for_serialization(&s, new_ext);
+            // Queue the entries declared in the trait tables of other images
+            jl_queue_for_serialization(&s, ext_trait_entries);
         }
         jl_serialize_reachable(&s);
         // step 1.2: ensure all gvars are part of the sysimage too
@@ -3493,7 +3497,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
                 // verify that all these modules were saved
                 assert(ptrhash_get(&serialization_order, jl_array_ptr_ref(module_init_order, i)) != HT_NOTFOUND);
             }
-            jl_incremental_specials_t pkg = {worklist, module_init_order, extext_methods, extext_records, s.method_roots_list};
+            jl_incremental_specials_t pkg = {worklist, module_init_order, extext_methods, extext_records, ext_trait_entries, s.method_roots_list};
             for (i = 0; i < sizeof(pkg) / sizeof(void*); i++)
                 write_reloc(&s, &specials, ((jl_value_t**)&pkg)[i]);
         }
@@ -3686,8 +3690,8 @@ uint32_t jl_create_system_image(void *native_data, jl_value_t *code, jl_array_t 
     bool_t emit_split = opts->emit_split;
     jl_task_t *ct = jl_current_task;
 
-    jl_array_t *extext_methods = NULL, *extext_records = NULL, *new_ext = NULL;
-    JL_GC_PUSH3(&extext_methods, &extext_records, &new_ext);
+    jl_array_t *extext_methods = NULL, *extext_records = NULL, *new_ext = NULL, *ext_trait_entries = NULL;
+    JL_GC_PUSH4(&extext_methods, &extext_records, &new_ext, &ext_trait_entries);
     jl_ji_header_t h; // as `jl_prepare_system_image` wrote it
     memcpy(&h, f->buf, sizeof(h));
 
@@ -3760,8 +3764,9 @@ uint32_t jl_create_system_image(void *native_data, jl_value_t *code, jl_array_t 
 
     jl_query_cache query_cache;
     init_query_cache(&query_cache);
+    ext_trait_entries = jl_trait_prepare_serialization();
     jl_save_system_image_to_stream(f, &h, mod_array, module_init_order, worklist,
-                                   extext_methods, extext_records, new_ext, &query_cache);
+                                   extext_methods, extext_records, new_ext, ext_trait_entries, &query_cache);
     native_functions = NULL;
     image_code = NULL;
     // TODO: same as above, lock-aware suspend here
@@ -4694,7 +4699,7 @@ static jl_value_t *jl_restore_incremental_from_buf(const jl_image_buf_t *buf, jl
     jl_incremental_specials_t pkg = {0};
     jl_array_t *internal_methods = NULL;
     jl_svec_t *cachesizes_sv = NULL;
-    JL_GC_PUSH7(&pkg.worklist, &pkg.module_init_order, &pkg.extext_methods, &pkg.extext_records, &pkg.method_roots_list, &internal_methods, &cachesizes_sv);
+    JL_GC_PUSH8(&pkg.worklist, &pkg.module_init_order, &pkg.extext_methods, &pkg.extext_records, &pkg.ext_trait_entries, &pkg.method_roots_list, &internal_methods, &cachesizes_sv);
 
     {
         JL_SIGATOMIC_BEGIN();
@@ -4709,7 +4714,7 @@ static jl_value_t *jl_restore_incremental_from_buf(const jl_image_buf_t *buf, jl
             abort();
         }
         // Insert method extensions and handle edges
-        int new_methods = jl_array_nrows(pkg.extext_methods) > 0;
+        int new_methods = jl_array_nrows(pkg.extext_methods) > 0 || jl_array_nrows(pkg.ext_trait_entries) > 0;
         if (!new_methods) {
             size_t i, l = jl_array_nrows(internal_methods);
             for (i = 0; i < l; i++) {
@@ -4726,6 +4731,9 @@ static jl_value_t *jl_restore_incremental_from_buf(const jl_image_buf_t *buf, jl
         if (new_methods)
             world += 1;
         jl_atomic_store_relaxed(&meta->world, world); // before activation, which asks about this image's dependencies
+        // Which methods the new methods invalidate depends on the trait entries.
+        if (jl_atomic_load_relaxed(&allow_new_worlds))
+            jl_trait_activate_entries(pkg.ext_trait_entries, world, pkgname);
         jl_activate_methods(pkg.extext_methods, pkg.extext_records, internal_methods, world, pkgname, meta->idx);
         // TODO: inject internal_methods into caches here, so the system can see them immediately as potential candidates (before validation)
         // allow users to start running in this updated world
