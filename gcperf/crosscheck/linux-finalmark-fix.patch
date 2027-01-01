@@ -1,0 +1,321 @@
+# mmtk-core ct/concurrent-final-mark for 5025c5c. Apply after mmtk-core-trace.patch with: git apply
+commit 8d1e2b3f4c79f3c859da7a59575282b441e95b29
+Date:   Thu Dec 31 23:16:54 2026 +0000
+
+    Wait for ConcurrentImmix workers to park before requesting FinalMark
+    
+    Workers remove marking packets from the shared queue before tracing
+    their local objects. A mutator seeing an empty queue could request a
+    pause and block while the workers were still marking.
+    
+    Require all workers to be parked as well as the bucket drained. The
+    last worker polls in that state, and a mutator can retry if collection
+    was disabled. Keep heap and space pressure checks first.
+    
+    Recheck for barrier packets before sleeping so a flush racing with
+    parking cannot strand work. Disable concurrent execution when the last
+    worker requests the pause and finish any late packets in FinalMark.
+    
+    Assisted-by: Codex (gpt-6.3-astra)
+
+diff --git a/src/plan/concurrent/global.rs b/src/plan/concurrent/global.rs
+index fb5ec8ad9b..cf02d0248b 100644
+--- a/src/plan/concurrent/global.rs
++++ b/src/plan/concurrent/global.rs
+@@ -7,7 +7,8 @@ pub trait ConcurrentPlan: Plan {
+     fn concurrent_work_in_progress(&self) -> bool;
+     /// Return the current pause kind.  `None` if not in a pause.
+     fn current_pause(&self) -> Option<Pause>;
+-    /// Called when concurrent work is interrupted.
++    /// Called when a pause interrupts concurrent work or closes a drained phase.
++    /// The last worker may call this while holding the worker monitor lock.
+     fn on_concurrent_work_interrupted(&self);
+     /// Called when the concurrent phase's work packets have drained: every GC worker has parked,
+     /// so nothing is in progress, and no pause has been requested.
+diff --git a/src/plan/concurrent/immix/global.rs b/src/plan/concurrent/immix/global.rs
+index 885b6f974a..ceca28ad39 100644
+--- a/src/plan/concurrent/immix/global.rs
++++ b/src/plan/concurrent/immix/global.rs
+@@ -52,7 +52,6 @@ pub struct ConcurrentImmix<VM: VMBinding> {
+     previous_pause: Atomic<Option<Pause>>,
+     should_do_full_gc: AtomicBool,
+     concurrent_marking_active: AtomicBool,
+-    unfinished_concurrent_marking: AtomicBool,
+ }
+ 
+ /// The plan constraints for the concurrent immix plan.
+@@ -75,20 +74,16 @@ impl<VM: VMBinding> Plan for ConcurrentImmix<VM> {
+             return true;
+         }
+ 
+-        // Check stw for final mark
+-        let concurrent_marking_in_progress = self.concurrent_marking_in_progress();
+-        if concurrent_marking_in_progress
+-            && self.common.base.scheduler.work_buckets[WorkBucketStage::Concurrent].is_drained()
+-        {
+-            // After the Concurrent bucket is drained during concurrent marking,
+-            // we trigger the FinalMark pause at the next poll() site (here).
+-            // FIXME: Immediately trigger FinalMark when the Concurrent bucket is drained.
+-            return true;
++        if self.concurrent_marking_in_progress() {
++            // Workers can still be tracing local queues after taking the last packet.
++            // The last worker polls while parked. A later mutator poll can also close
++            // the cycle if collection was disabled during that poll.
++            let scheduler = &self.common.base.scheduler;
++            return scheduler.work_buckets[WorkBucketStage::Concurrent].is_drained()
++                && scheduler.worker_monitor.all_workers_parked();
+         }
+ 
+-        // Check stw for initial mark
+-
+-        // If concurrent marking is disbled, no need to check further.
++        // Check whether to start concurrent marking.
+         if self.concurrent_marking_is_disabled() {
+             return false;
+         }
+@@ -97,7 +92,7 @@ impl<VM: VMBinding> Plan for ConcurrentImmix<VM> {
+         let used_pages_after_last_gc = self.common.base.global_state.get_used_pages_after_last_gc();
+         let used_pages_now = self.get_used_pages();
+         let allocated = used_pages_now.saturating_sub(used_pages_after_last_gc);
+-        if !concurrent_marking_in_progress && allocated > threshold {
++        if allocated > threshold {
+             info!("Allocated {allocated} pages since last GC ({used_pages_now} - {used_pages_after_last_gc} > {threshold}): Do concurrent marking");
+             debug_assert!(
+                 self.common.base.scheduler.work_buckets[WorkBucketStage::Concurrent].is_empty()
+@@ -323,6 +318,13 @@ impl<VM: VMBinding> Plan for ConcurrentImmix<VM> {
+                     mutator.barrier.flush();
+                 }
+                 self.set_concurrent_marking_state(false);
++
++                // Even if marking drained, a barrier can add packets up to and
++                // including the flush above. Finish them before releasing the heap.
++                let remaining =
++                    mmtk.scheduler.work_buckets[WorkBucketStage::Concurrent].drain_all_packets();
++                mmtk.scheduler.work_buckets[WorkBucketStage::FinishConcurrentWork]
++                    .bulk_add(remaining);
+             }
+             Pause::RefCount => unreachable!(),
+         }
+@@ -333,22 +335,6 @@ impl<VM: VMBinding> Plan for ConcurrentImmix<VM> {
+             mmtk.gc_trigger.policy.on_gc_start(mmtk);
+         }
+ 
+-        // If we have unfinished concurrent marking work, do it here.
+-        if self.unfinished_concurrent_marking.load(Ordering::SeqCst) {
+-            info!(
+-                "Concurrent marking was interrupted. Moving remaining work to STW closure bucket."
+-            );
+-            // We have unfinihsed concurrent marking work, so this pause has to be the final mark pause.
+-            // If we want to allow full pause to interrupte concurrent marking, the unfinished work needs to be dropped.
+-            assert!(pause == Pause::FinalMark);
+-            let leftover_concurrent_work =
+-                mmtk.scheduler.work_buckets[WorkBucketStage::Concurrent].drain_all_packets();
+-            mmtk.scheduler.work_buckets[WorkBucketStage::FinishConcurrentWork]
+-                .bulk_add(leftover_concurrent_work);
+-            self.unfinished_concurrent_marking
+-                .store(false, Ordering::SeqCst);
+-        }
+-
+         info!("{:?} start", pause);
+     }
+ 
+@@ -399,7 +385,6 @@ impl<VM: VMBinding> ConcurrentImmix<VM> {
+             previous_pause: Atomic::new(None),
+             should_do_full_gc: AtomicBool::new(false),
+             concurrent_marking_active: AtomicBool::new(false),
+-            unfinished_concurrent_marking: AtomicBool::new(false),
+         }
+     }
+ 
+@@ -524,14 +509,8 @@ impl<VM: VMBinding> ConcurrentPlan for ConcurrentImmix<VM> {
+     }
+ 
+     fn on_concurrent_work_interrupted(&self) {
+-        assert!(!self.unfinished_concurrent_marking.load(Ordering::SeqCst));
+-        // A pause is requested when we are doing concurrent marking.
+-        // Set concurrent bucket as disabled now. Later (during collection scheduling),
+-        // we will move all the remaining work to a STW bucket and continue.
+-        // This preserves all marking progress already made; nothing is reset or re-traced.
++        // Leave any remaining packets for FinalMark once mutators have stopped.
+         self.common.base.scheduler.work_buckets[WorkBucketStage::Concurrent].set_enabled(false);
+-        self.unfinished_concurrent_marking
+-            .store(true, Ordering::SeqCst);
+     }
+ 
+     fn on_concurrent_work_drained(&self) {
+diff --git a/src/scheduler/scheduler.rs b/src/scheduler/scheduler.rs
+index 46cf3f6169..f0ed65d3a1 100644
+--- a/src/scheduler/scheduler.rs
++++ b/src/scheduler/scheduler.rs
+@@ -572,6 +572,13 @@ impl<VM: VMBinding> GCWorkScheduler<VM> {
+         }
+ 
+         let Some(goal) = next_goal else {
++            // A barrier may have flushed between the last worker's unsuccessful
++            // steal and parking, when there was nobody to receive its notification.
++            let bucket = &self.work_buckets[WorkBucketStage::Concurrent];
++            if bucket.is_enabled() && bucket.is_open() && !bucket.is_empty() {
++                return LastParkedResult::WakeAll;
++            }
++
+             // No requests, and the poll above did not ask for one either. If a concurrent phase
+             // was running, its work packets have now drained, tell the plan.
+             if worker.mmtk.state.gc_status.load() == crate::global_state::GcStatus::InConcurrentGC {
+diff --git a/src/scheduler/work_bucket.rs b/src/scheduler/work_bucket.rs
+index beb8f6ddd7..c69d08e664 100644
+--- a/src/scheduler/work_bucket.rs
++++ b/src/scheduler/work_bucket.rs
+@@ -216,7 +216,7 @@ impl<VM: VMBinding> WorkBucket<VM> {
+         self.open.store(true, Ordering::SeqCst);
+     }
+ 
+-    /// Test if the bucket is drained
++    /// Test if the queue is empty, excluding packets already taken by workers.
+     pub fn is_empty(&self) -> bool {
+         self.queue.is_empty()
+     }
+@@ -225,6 +225,8 @@ impl<VM: VMBinding> WorkBucket<VM> {
+         self.queue.len()
+     }
+ 
++    /// A disabled bucket is drained for scheduling purposes even if it holds work.
++    /// An open, empty bucket may still have packets executing on workers.
+     pub fn is_drained(&self) -> bool {
+         !self.is_enabled() || (self.is_open() && self.is_empty())
+     }
+diff --git a/src/scheduler/worker_monitor.rs b/src/scheduler/worker_monitor.rs
+index 87efaf09a5..9e219ff257 100644
+--- a/src/scheduler/worker_monitor.rs
++++ b/src/scheduler/worker_monitor.rs
+@@ -117,6 +117,11 @@ impl WorkerMonitor {
+         }
+     }
+ 
++    /// Includes the last worker while it decides what to do under the monitor lock.
++    pub(crate) fn all_workers_parked(&self) -> bool {
++        self.parker.parked_workers() == self.worker_count
++    }
++
+     pub(crate) fn active_workers(&self) -> usize {
+         self.active_workers.load(Ordering::SeqCst)
+     }
+@@ -274,21 +279,15 @@ impl WorkerMonitor {
+         // 1.  any work packet is available, or
+         // 2.  a goal (such as doing GC) is requested
+         //
+-        // But it is not used like the typical use pattern shown above, mainly because work
+-        // packets can be added without holding the mutex `self.sync`.  This means one worker
+-        // can add a new work packet (no mutex needed) right after another worker finds no work
+-        // packets are available and then park.  In other words, condition (1) can suddenly
+-        // become true after a worker sees it is false but before the worker blocks waiting on
+-        // the CondVar.  If this happens, the last parked worker will block forever and never
+-        // get notified.  This may happen if mutators or the previously existing "coordinator
+-        // thread" can add work packets.
++        // Packets can be added without holding self.sync. A notification sent
++        // between a worker's last unsuccessful poll and parking can be lost.
++        //
++        // During a stop-the-world pause, only GC workers can add work. Once all
++        // workers have parked, the last worker can open more buckets or declare
++        // the pause finished.
+         //
+-        // However, after the "coordinator thread" was removed, only GC worker threads can add
+-        // work packets during GC.  Parked workers (except the last parked worker) cannot make
+-        // more work packets availble (by adding new packets or opening buckets).  For this
+-        // reason, the **last** parked worker can be sure that after it finds no packets
+-        // available, no other workers can add another work packet (because they all parked).
+-        // So the **last** parked worker can open more buckets or declare GC finished.
++        // During concurrent marking, mutators can also flush barrier packets. The last
++        // worker rechecks the concurrent bucket in respond_to_requests before sleeping.
+         //
+         // Condition (2), i.e. goals added to `sync.goals`, is guarded by the monitor `sync`.
+         // When a mutator adds a goal via `WorkerMonitor::make_request`, it will notify a
+diff --git a/src/util/heap/gc_trigger.rs b/src/util/heap/gc_trigger.rs
+index 971fd9e7f7..78c74a1129 100644
+--- a/src/util/heap/gc_trigger.rs
++++ b/src/util/heap/gc_trigger.rs
+@@ -196,6 +196,9 @@ impl<VM: VMBinding> GCTrigger<VM> {
+                 // The caller of this function is holding a mutex, and if we do request() here,
+                 // we end up with deadlock. So we just return true to the caller, and let the caller do the request.
+                 Ok(_) => {
++                    // As in request(), stop concurrent execution before starting the
++                    // pause. Mutators may still flush packets after the drain check.
++                    concurrent_plan.on_concurrent_work_interrupted();
+                     probe!(mmtk, gc_requested);
+                     self.state.record_pause_requested_time();
+                     info!(
+diff --git a/src/vm/tests/mock_tests/mock_test_concurrent_mark_poll.rs b/src/vm/tests/mock_tests/mock_test_concurrent_mark_poll.rs
+new file mode 100644
+index 0000000000..49efdd532a
+--- /dev/null
++++ b/src/vm/tests/mock_tests/mock_test_concurrent_mark_poll.rs
+@@ -0,0 +1,58 @@
++// GITHUB-CI: MMTK_PLAN=ConcurrentImmix
++
++use super::mock_test_prelude::*;
++use crate::global_state::GcStatus;
++use crate::plan::AllocationSemantics;
++use crate::util::Address;
++use crossbeam::channel::bounded;
++use std::time::{Duration, Instant};
++
++#[test]
++fn poll_during_concurrent_scan() {
++    const SIZE: usize = 10 << 20;
++    const TIMEOUT: Duration = Duration::from_secs(5);
++    let (started, scanning) = bounded(1);
++    let (resume, suspended) = bounded(1);
++    with_mockvm(
++        || MockVM {
++            get_object_size: MockMethod::new_fixed(Box::new(|_| SIZE)),
++            scan_object: MockMethod::new_fixed(Box::new(move |_| {
++                started.send(()).unwrap();
++                suspended.recv_timeout(TIMEOUT).unwrap();
++            })),
++            ..MockVM::default()
++        },
++        || {
++            let fixture = MutatorFixture::create_with_heapsize(16 << 20);
++            let mmtk = fixture.mmtk();
++            let tls = fixture.mutator_tls();
++            // Cross the initial mark threshold with a single rooted object.
++            assert_eq!(mmtk.disable_collection(), Ok(true));
++            let los = AllocationSemantics::Los;
++            let addr = memory_manager::alloc(fixture.mutator(), SIZE, 8, 0, los);
++            let root = <MockVM>::object_start_to_ref(addr);
++            memory_manager::post_alloc(fixture.mutator(), root, SIZE, los);
++            <MockVM>::add_vm_specific_root_slot(Address::from_ptr(&root));
++            assert!(mmtk.enable_collection());
++            memory_manager::gc_poll(mmtk, tls);
++
++            // The only packet is executing, so the shared queue is empty.
++            scanning.recv_timeout(TIMEOUT).unwrap();
++            let requested = mmtk.gc_trigger.poll(false, None);
++            resume.send(()).unwrap();
++            assert!(!requested);
++
++            // The last worker must request FinalMark without another poll.
++            let start = Instant::now();
++            while mmtk.state.gc_status.load() != GcStatus::PauseRequested {
++                assert!(start.elapsed() < TIMEOUT);
++                std::thread::yield_now();
++            }
++            // FinalMark must also trace buffers flushed after the worker's poll.
++            fixture.mutator().barrier.load_weak_reference(root);
++            <MockVM>::block_for_gc(tls);
++            assert_eq!(mmtk.state.gc_status.load(), GcStatus::NotInGC);
++        },
++        no_cleanup,
++    )
++}
+diff --git a/src/vm/tests/mock_tests/mod.rs b/src/vm/tests/mock_tests/mod.rs
+index add09a039f..cf913102fa 100644
+--- a/src/vm/tests/mock_tests/mod.rs
++++ b/src/vm/tests/mock_tests/mod.rs
+@@ -37,6 +37,7 @@ mod mock_test_allocate_with_re_enable_collection;
+ mod mock_test_allocate_without_initialize_collection;
+ mod mock_test_allocator_info;
+ mod mock_test_barrier_slow_path_assertion;
++mod mock_test_concurrent_mark_poll;
+ #[cfg(feature = "vo_bit")]
+ mod mock_test_conservatism;
+ mod mock_test_debug_get_object_info;
