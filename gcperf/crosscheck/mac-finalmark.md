@@ -45,3 +45,11 @@ With a full heap every allocating thread waits, and the first to poll asks.
 | 4 | yes | 13% | 48% | 246 ms | 101 ms |
 
 With 4 GC threads and the busy thread, 13% to 15% of CPU time was on slow cores, over the limit of 5%.
+
+## Predictions for `linux-finalmark-fix.patch`, written before building it here
+
+2 GC threads, no busy thread, 128 MiB live, 1,500 MB/s. Marking takes about 110 ms, and the program allocates about 1.4 MiB per ms.
+
+- M1. 256 MiB of headroom: no room when marking starts, so the request still comes at once because the heap is full. First request, stopped + blocked and p99 change by less than their spread between runs.
+- M2. 512 MiB: about 74 MiB of room fills in about 50 ms, before marking ends. The first request moves from 40 ms to about 50 ms, and blocked falls by 10 to 20 ms of about 75, not to the length of the stop.
+- M3. 256 MiB, marking started at 25% of the headroom: about 190 MiB of room, enough for the whole of marking. Without the fix the request comes long before marking ends. With it, blocked falls to about the stop itself (under 15 ms).
