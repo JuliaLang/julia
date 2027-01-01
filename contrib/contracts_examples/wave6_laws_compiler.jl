@@ -313,7 +313,7 @@ end
     @ensures length(parents) == length(ranks)
 end
 
-function ids_root_union_step!(parents::Vector{Int}, ranks::Vector{Int}, x::Int, y::Int)
+@noinline function ids_root_union_step!(parents::Vector{Int}, ranks::Vector{Int}, x::Int, y::Int)
     xrank = ranks[x]
     yrank = ranks[y]
     if xrank < yrank
@@ -408,7 +408,7 @@ end
 
 # --- 4.4 `IncrementalCompact` (Compiler/src/ssair/ir.jl) ---
 # Disjoint `result_flags` and `used_ssas` + `late_fixup` with `@modifies`, `!==`, and `@boundscheck` folding
-function compact_record_use!(used_ssas::Vector{Int}, late_fixup::Vector{Int}, ssa_id::Int)
+@noinline function compact_record_use!(used_ssas::Vector{Int}, late_fixup::Vector{Int}, ssa_id::Int)
     used_ssas[ssa_id] = used_ssas[ssa_id] + 1
     tpdu_append!(late_fixup, ssa_id)
     return nothing

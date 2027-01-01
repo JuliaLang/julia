@@ -2019,6 +2019,8 @@ end
     @test !isdefined(Base.Experimental.Contracts, Symbol("@contract_level"))
     @test !isdefined(Base.Experimental.Contracts, :PreconditionError)
     @test !isdefined(Base.Experimental.Contracts, :PostconditionError)
+    @test !isdefined(Base.Experimental.Contracts, :disjoint)
+    @test !isdefined(Base.Experimental.Contracts, :check_contract_cycles)
 
     m_test = Module(:_ContractsUnitTestMod)
     Core.eval(m_test, :(using Test, Base.Experimental.Contracts))
@@ -2065,24 +2067,9 @@ end
         @test contract_of(which(my_divrem, (Int, Int))).ensures[1].expr_str == "((q, r),) -> q * b + r == a"
         @test contract_of(which(push_unique!, (Vector{Int}, Int))).ensures[1].expr_str == "length(v) <= @old(length(v)) + 1"
 
-        # `@old` immutability checks on snapshot helpers
-        struct _ImmBox
-            label::String
-            n::Int
-        end
-        struct _MutWrap
-            data::Vector{Int}
-        end
-        @test Base.Experimental.Contracts._is_deeply_immutable(42)
-        @test Base.Experimental.Contracts._is_deeply_immutable("hello")
-        @test Base.Experimental.Contracts._is_deeply_immutable(BigInt(5))
-        @test Base.Experimental.Contracts._is_deeply_immutable(_ImmBox("ok", 3))
-        @test !Base.Experimental.Contracts._is_deeply_immutable(Ptr{Int}(0))
-        @test !Base.Experimental.Contracts._is_deeply_immutable([1, 2])
-        @test !Base.Experimental.Contracts._is_deeply_immutable(view([1, 2], 1:1))
-        @test !Base.Experimental.Contracts._is_deeply_immutable(_MutWrap([1, 2]))
-        @test Base.Experimental.Contracts._check_copy_old([1, 2], :test, 1) == [1, 2]
-        @test_throws ContractDefinitionError Base.Experimental.Contracts._check_copy_old([[1], [2]], :test, 1)
+        # Predicate and snapshot functions are stored directly on `ClauseMeta` (no symbol lookup)
+        @test contract_of(which(clamped_add, (Int, Int))).ensures[1].pred_fn isa Function
+        @test contract_of(which(push_unique!, (Vector{Int}, Int))).ensures[1].snap_fn isa Function
 
         # Tail-call forwarder must not inherit callee contract
         tail_callee(x::Int) = x + 1
@@ -2105,14 +2092,6 @@ end
         meta_i32 = contract_of(which(abs_iface, (Int32,)))
         @test meta_i32 !== nothing && !meta_i32.inherit && meta_i32.inherit_reason == "signed passthrough"
         @test !meta_i32.is_axiom
-
-        # Cyclic contract detection
-        cyc_fn(x::Int) = x
-        @contract cyc_fn(x::Int) begin
-            @requires cyc_fn(x) > 0
-        end
-        @test_throws ContractDefinitionError check_contract_cycles(which(cyc_fn, (Int,)))
-        @test check_contract_cycles(which(clamped_add, (Int, Int)))
 
         # Callable struct with `where T`
         struct _ScaledAdder{T}
@@ -2148,7 +2127,7 @@ end
         @test contract_of(which(redef_clamp, (Int, Int, Int))) !== nothing
         @test any(o -> o.kind === :ensures && o.status === :failed, verify(redef_clamp, (Int, Int, Int)).obligations)
 
-        # Exact-signature, kwarg, and duplicate contract guards
+        # Exact-signature, kwarg, Revise same-file redefinition, and cross-module duplicate/foreign-axiom guards
         plain_real(x::Real) = x
         @test_throws ContractDefinitionError Core.eval(@__MODULE__, quote
             @contract plain_real(x::Int) begin
@@ -2160,9 +2139,25 @@ end
                 @requires x >= 0
             end
         end)
-        @test_throws ContractDefinitionError Core.eval(@__MODULE__, quote
+        # Same `(mod, file)` redefinition succeeds for Revise even when line shifts
+        @test Core.eval(@__MODULE__, quote
             @contract clamped_add(x::Int, y::Int) begin
                 @requires x >= 0
+                @ensures r -> r >= x
+            end
+        end) === which(clamped_add, (Int, Int))
+        # Conflicting `@axiom` on an already `@contract`-ed method is rejected
+        @test_throws ContractDefinitionError Core.eval(@__MODULE__, quote
+            @axiom clamped_add(x::Int, y::Int) begin
+                @requires x >= 0
+            end
+        end)
+        # Foreign `@axiom` from another root module is rejected at declaration time
+        foreign_mod = Module(:_ForeignAxiomMod)
+        Core.eval(foreign_mod, :(using Base.Experimental.Contracts))
+        @test_throws ContractDefinitionError Core.eval(foreign_mod, quote
+            @axiom Base.sin(x::Float64) begin
+                @ensures r -> r == r
             end
         end)
 

@@ -47,7 +47,7 @@ end
 # ============================================================================
 
 # 1a. Checked vector/range indexing + proved-caller dual-CodeInstance handoff
-function checked_vec_get(x::Vector{Float64}, i::Int)
+@noinline function checked_vec_get(x::Vector{Float64}, i::Int)
     return x[i]
 end
 @contract checked_vec_get(x::Vector{Float64}, i::Int) begin
@@ -67,7 +67,7 @@ function unproved_vec_get(x::Vector{Float64}, i::Int)
 end
 
 # 1b. Guarded permutation gather with aliasing discipline (`!Base.mightalias`) + proved-caller handoff
-function guarded_gather_f64!(dest::Vector{Float64}, src::Vector{Float64}, idx::Vector{Int})
+@noinline function guarded_gather_f64!(dest::Vector{Float64}, src::Vector{Float64}, idx::Vector{Int})
     for i in eachindex(dest, idx)
         dest[i] = src[idx[i]]
     end
@@ -143,7 +143,7 @@ end
 end
 
 # Range bounds helper with `@requires` + `@ensures` and dual-CodeInstance guard pruning
-function checked_slice_len(lo::Int, hi::Int)
+@noinline function checked_slice_len(lo::Int, hi::Int)
     lo >= 1 || throw(ArgumentError("lo must be >= 1"))
     hi >= lo || throw(ArgumentError("hi must be >= lo"))
     return hi - lo + 1

@@ -251,7 +251,7 @@ end
 end
 
 # Zero-`@inbounds` ContractsPass kernels (permute-gather & issorted check)
-function wave6_apply_perm!(dst::Vector{Float64}, src::Vector{Float64}, perm::Vector{Int})
+@noinline function wave6_apply_perm!(dst::Vector{Float64}, src::Vector{Float64}, perm::Vector{Int})
     for i in eachindex(dst, perm)
         dst[i] = src[perm[i]]
     end

@@ -369,7 +369,7 @@ end
 # ============================================================================
 
 # (a) Multi-function relational integer/range index pipeline (statically proved!)
-function w6_clamp_positive_bound(n::Int)
+@noinline function w6_clamp_positive_bound(n::Int)
     n >= 1 || throw(ArgumentError("n must be >= 1"))
     return n
 end
@@ -463,7 +463,7 @@ end
 end
 
 # (c) Zero-`@inbounds` numerical lookup & Horner-like polynomial/table kernels for `ContractsPass`
-function w6_eval_table_gather!(out::Vector{Float64}, lut::Vector{Float64}, idx::Vector{Int})
+@noinline function w6_eval_table_gather!(out::Vector{Float64}, lut::Vector{Float64}, idx::Vector{Int})
     for i in eachindex(out, idx)
         out[i] = lut[idx[i]]
     end

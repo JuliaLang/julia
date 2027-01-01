@@ -153,7 +153,7 @@ end
 
 # 1b. Contracted frontend/annotation kernels for `ContractsPass` `@boundscheck` folding
 #     and same-`MethodInstance` dual-`CodeInstance` handoff
-function gather_token_weights!(out::Vector{Float64}, weights::Vector{Float64}, order::Vector{Int})
+@noinline function gather_token_weights!(out::Vector{Float64}, weights::Vector{Float64}, order::Vector{Int})
     for i in eachindex(out, order)
         out[i] = weights[order[i]]
     end
@@ -168,7 +168,7 @@ function guarded_gather_token_weights!(out::Vector{Float64}, weights::Vector{Flo
     return gather_token_weights!(out, weights, order)
 end
 
-function count_valid_annot_spans(starts::Vector{Int}, stops::Vector{Int}, ncu::Int)
+@noinline function count_valid_annot_spans(starts::Vector{Int}, stops::Vector{Int}, ncu::Int)
     n = 0
     for i in eachindex(starts, stops)
         lo = starts[i]

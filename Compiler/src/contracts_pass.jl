@@ -43,30 +43,79 @@ export ContractVerifyingInterpreter, ContractsCacheOwner, UncheckedContractCache
 end
 
 # ============================================================================
-# 1. Unified Out-of-Line Contract Metadata Queries
+# 1. Unified Out-of-Line Contract Metadata Queries & Invalidation Edges
 # ============================================================================
 
 function _trusted_contract_of(m::Method; world::Union{UInt, Nothing}=nothing)
-    cmod = _contracts_mod_or_nothing()
-    cmod === nothing && return nothing
-    cmeta = cmod.contract_of(m; world=world)
-    cmeta === nothing && return nothing
-    # Ignore foreign `@contract`s in codegen (must share root module with `m`, unless `@axiom`)
-    if !cmeta.is_axiom && Base.moduleroot(cmeta.mod) !== Base.moduleroot(m.module)
-        return nothing
-    end
-    return cmeta
+    w = world === nothing ? Base.get_world_counter() : world
+    return CV._trusted_contract_of(m; world=w, for_codegen=true)
 end
 
 """
     has_contract_requires(m::Method; world::Union{UInt, Nothing}=nothing) -> Bool
 
-Return `true` if `m` has an out-of-line `@contract` (from its own root module) or
-`@axiom` with at least one `@requires` clause eligible for dual-`CodeInstance` handoff.
+Return `true` if `m` has an out-of-line `@contract` or `@axiom` (from its own root
+module) with at least one `@requires` clause eligible for dual-`CodeInstance` handoff.
 """
 function has_contract_requires(m::Method; world::Union{UInt, Nothing}=nothing)
     cmeta = _trusted_contract_of(m; world=world)
     return cmeta !== nothing && !isempty(cmeta.requires)
+end
+
+function _record_pred_ci_edge!(sv::CC.OptimizationState, interp::CC.AbstractInterpreter,
+                                 @nospecialize(fn), @nospecialize(argtypes::Tuple))
+    fn === nothing && return nothing
+    mt = CC.method_table(interp)
+    tt = Tuple{Core.Typeof(fn), argtypes...}
+    matches = try CC.findall(tt, mt) catch; nothing end
+    (matches !== nothing && CC.length(matches) == 1) || return nothing
+    mi = CC.specialize_method(matches[1])
+    # Infer via `typeinf_ext` so the predicate's own binding/method backedges (e.g. `const K`)
+    # attach to a cached `CodeInstance` and cascade invalidation to callers & unchecked entries!
+    ci = try CC.typeinf_ext(interp, mi, CC.SOURCE_MODE_NOT_REQUIRED) catch; nothing end
+    if ci isa Core.CodeInstance
+        push!(sv.inlining.edges, ci)
+        return ci
+    end
+    push!(sv.inlining.edges, mi)
+    return nothing
+end
+
+function _record_contract_edges!(sv::CC.OptimizationState, interp::CC.AbstractInterpreter,
+                                 m::Method, cmeta, @nospecialize(pred_argtypes::Tuple)=(),
+                                 @nospecialize(ret_t)=nothing)
+    cmod = _contracts_mod_or_nothing()
+    cmod === nothing && return nothing
+    mt = CC.method_table(interp)
+    for fn in (cmod._axiom_for, cmod._contract_for)
+        tt = Tuple{Core.Typeof(fn), Type{m.sig}}
+        # Record a Core.methodtable backedge on `tt` so adding/updating an `@axiom` or `@contract`
+        # for `m` invalidates and recompiles callers automatically.
+        push!(sv.inlining.edges, tt, Core.methodtable)
+        matches = try CC.findall(tt, mt) catch; nothing end
+        if matches !== nothing && CC.length(matches) == 1
+            mi_lk = CC.specialize_method(matches[1])
+            push!(sv.inlining.edges, mi_lk)
+        end
+    end
+    if cmeta !== nothing && !isempty(pred_argtypes)
+        for cl in cmeta.requires
+            _record_pred_ci_edge!(sv, interp, cl.pred_fn, pred_argtypes)
+        end
+        if ret_t !== nothing
+            for cl in cmeta.ensures
+                if cl.snap_fn !== nothing
+                    ci_snap = _record_pred_ci_edge!(sv, interp, cl.snap_fn, pred_argtypes)
+                    if ci_snap isa Core.CodeInstance
+                        _record_pred_ci_edge!(sv, interp, cl.pred_fn, (ret_t, ci_snap.rettype, pred_argtypes...))
+                    end
+                else
+                    _record_pred_ci_edge!(sv, interp, cl.pred_fn, (ret_t, pred_argtypes...))
+                end
+            end
+        end
+    end
+    return nothing
 end
 
 # ============================================================================
@@ -85,9 +134,9 @@ struct ContractsCacheOwner end
 
 struct UncheckedContractCacheOwner
     root::Core.MethodInstance
-    contract_hash::UInt
+    contract::Any
 end
-UncheckedContractCacheOwner(root::Core.MethodInstance) = UncheckedContractCacheOwner(root, UInt(0))
+UncheckedContractCacheOwner(root::Core.MethodInstance) = UncheckedContractCacheOwner(root, nothing)
 
 struct ContractVerifyingInterpreter <: CC.AbstractInterpreter
     world::UInt
@@ -96,18 +145,14 @@ struct ContractVerifyingInterpreter <: CC.AbstractInterpreter
     codegen::IdDict{Core.CodeInstance, Core.CodeInfo}
     inf_params::CC.InferenceParams
     opt_params::CC.OptimizationParams
-    owner::Any
-    trusted_root_mi::Union{Core.MethodInstance, Nothing}
     stats::PassStats
-    folded_with_requires::IdDict{Core.MethodInstance, Bool}
+    in_progress_methods::Set{Method}
 end
 
 function ContractVerifyingInterpreter(world::UInt = Base.get_world_counter();
                                       inf_params::CC.InferenceParams = CC.InferenceParams(),
                                       opt_params::CC.OptimizationParams = CC.OptimizationParams(),
                                       codegen::IdDict{Core.CodeInstance, Core.CodeInfo} = IdDict{Core.CodeInstance, Core.CodeInfo}(),
-                                      owner::Any = ContractsCacheOwner(),
-                                      trusted_root_mi::Union{Core.MethodInstance, Nothing} = nothing,
                                       stats::PassStats = PassStats())
     curr_max_world = Base.get_world_counter()
     if world == typemax(UInt)
@@ -117,15 +162,14 @@ function ContractVerifyingInterpreter(world::UInt = Base.get_world_counter();
     mt = CC.CachedMethodTable(CC.InternalMethodTable(world))
     return ContractVerifyingInterpreter(
         world, mt, CC.InferenceCache(), codegen,
-        inf_params, opt_params, owner, trusted_root_mi, stats,
-        IdDict{Core.MethodInstance, Bool}())
+        inf_params, opt_params, stats, Set{Method}())
 end
 
 CC.InferenceParams(interp::ContractVerifyingInterpreter) = interp.inf_params
 CC.OptimizationParams(interp::ContractVerifyingInterpreter) = interp.opt_params
 CC.get_inference_world(interp::ContractVerifyingInterpreter) = interp.world
 CC.get_inference_cache(interp::ContractVerifyingInterpreter) = interp.inf_cache
-CC.cache_owner(interp::ContractVerifyingInterpreter) = interp.owner
+CC.cache_owner(::ContractVerifyingInterpreter) = ContractsCacheOwner()
 CC.method_table(interp::ContractVerifyingInterpreter) = interp.method_table
 CC.codegen_cache(interp::ContractVerifyingInterpreter) = interp.codegen
 CC.may_discard_trees(::ContractVerifyingInterpreter) = false
@@ -139,18 +183,16 @@ function _is_array_checkbounds(mi::Core.MethodInstance)
     return ps[2] <: Type{Bool} && ps[3] <: AbstractArray && ps[4] <: AbstractArray
 end
 
-# Keep contracted callees with `@requires` and array `Base.checkbounds(Bool, A, I)` guards
-# as modular `:invoke` boundaries (unless explicitly `@inline` at the call site) so the
-# Stage 1 analyzer can prove array bounds facts and `handoff_dual_entries!` can rewrite
-# proved edges to `UncheckedContractCacheOwner`.
+# Inline-first policy: let cheap contracted callees inline normally (avoiding call/vectorization
+# overhead) and hand off to `UncheckedContractCacheOwner` only when inlining declines. Keep
+# array `Base.checkbounds(Bool, A, I)` guards uninlined so Stage 1 can recognize them.
 function CC.src_inlining_policy(interp::ContractVerifyingInterpreter, mi::Core.MethodInstance,
                                 @nospecialize(src), @nospecialize(info::CC.CallInfo), stmt_flag::UInt32)
     if mi.def isa Method
         if CC.hasgenerator(mi) && !CC.may_invoke_generator(mi)
             return false
         end
-        if (has_contract_requires(mi.def::Method; world=interp.world) ||
-            _is_array_checkbounds(mi)) && !CC.is_stmt_inline(stmt_flag)
+        if _is_array_checkbounds(mi) && !CC.is_stmt_inline(stmt_flag)
             return false
         end
     end
@@ -217,7 +259,10 @@ function _fold_proved_boundschecks_with_analysis!(ir::IRCode, stmt_states::Dict{
         end
         return (folded=0, total=total_active)
     end
+    total_active == 0 && return (folded=0, total=0)
 
+    use_counts = CV._compute_ssa_use_counts(ir)
+    dt = CC.construct_domtree(ir)
     folded = 0
     for idx in 1:length(ir.stmts)
         stmt = ir.stmts.stmt[idx]
@@ -225,7 +270,8 @@ function _fold_proved_boundschecks_with_analysis!(ir::IRCode, stmt_states::Dict{
         is_active = isempty(stmt.args) || stmt.args[1] === true
         is_active || continue
 
-        checks, has_unrec = CV._find_all_bounds_checks_in_region(ir, idx, stmt_states)
+        checks, has_unrec = CV._find_all_bounds_checks_in_region(ir, idx, stmt_states;
+                                                                 use_counts=use_counts, domtree=dt)
         (isempty(checks) || has_unrec) && continue
 
         st_bc = get(stmt_states, idx, checks[1].state)
@@ -277,7 +323,15 @@ function _eval_guard_fact(st::CV.FactState, fact, id_arg_map::Dict{Int, CV.Abstr
         (CV._proves_le(st, fact[2], fact[3]) && CV._proves_le(st, fact[3], fact[2])) && return false
     elseif ck === :checkbounds_arr
         Base.JLOptions().check_bounds == 1 && return nothing
+        # SOUNDNESS: Verify heap versions match current `st` so a stale guard is never pruned!
+        elT, hs, hd = fact[4], fact[5], fact[6]
+        (hs == st.h_size && hd == CV._data_ver(st, elT)) || return nothing
         CV._proves_constraint(st, (:checkbounds_arr, fact[2], fact[3]), nothing, id_arg_map) && return true
+    elseif ck === :checkbounds_scalar
+        Base.JLOptions().check_bounds == 1 && return nothing
+        hs = fact[4]
+        hs == st.h_size || return nothing
+        CV._proves_constraint(st, (:checkbounds_scalar, fact[2], fact[3]), nothing, id_arg_map) && return true
     end
     return nothing
 end
@@ -358,25 +412,33 @@ function fold_proved_boundschecks!(ir::IRCode, m::Union{Method, Nothing}, @nospe
             used_own_requires=(res.ingested_own_requires && fres.folded > 0))
 end
 
-# Prove every `@requires` clause of `cmeta` at the call site.
-function _all_requires_proved(st_call::CV.FactState, cmeta, @nospecialize(pred_argtypes::Tuple),
-                              arg_map::Dict{Int, CV.AbstractTerm}, world::UInt)
-    cmod = _contracts_mod_or_nothing()
-    cmod === nothing && return false
-    isempty(cmeta.requires) && return false
-    for cl in cmeta.requires
-        pf = cmod.predicate_function(cmeta, cl)
-        pf === nothing && return false
-        pirs = try CV._get_ircode(pf, pred_argtypes; optimize_until="CC: COMPACT_1", world=world) catch; Any[] end
-        (isempty(pirs) || !(pirs[1].first isa IRCode)) && return false
-        pir = pirs[1].first::IRCode
-        pres = CV._analyze_predicate_ir(pir, st_call.arg_names, cl.line, cl.expr_str; is_ensures=false)
-        pres.sufficient === nothing && return false
-        for cf in pres.sufficient
-            CV._proves_constraint(st_call, cf, nothing, arg_map) || return false
+# SOUNDNESS: `src/codegen.cpp:6555` compiles any self-invoke (both `:invoke` and `:invoke_modify`)
+# to the function currently being compiled regardless of `CodeInstance` owner. Until codegen
+# respects `CodeInstance` identity on self-calls, refuse unchecked handoff for any specialization
+# whose IR invokes itself!
+function _codeinfo_has_self_invoke(src::Core.CodeInfo, mi::Core.MethodInstance)
+    for st in src.code
+        if (Meta.isexpr(st, :invoke) || Meta.isexpr(st, :invoke_modify)) && !isempty(st.args)
+            arg1 = st.args[1]
+            if arg1 isa Core.CodeInstance && CC.get_ci_mi(arg1) === mi
+                return true
+            elseif arg1 === mi
+                return true
+            end
         end
     end
-    return true
+    return false
+end
+
+function _extract_ci_codeinfo(interp::CC.AbstractInterpreter, ci::Core.CodeInstance)
+    codegen = CC.codegen_cache(interp)
+    if codegen !== nothing && haskey(codegen, ci)
+        return codegen[ci]
+    end
+    if isdefined(ci, :inferred) && ci.inferred !== nothing
+        return ci.inferred isa Core.CodeInfo ? ci.inferred : Base._uncompressed_ir(ci, ci.inferred)
+    end
+    return nothing
 end
 
 """
@@ -384,9 +446,11 @@ end
                           stmt_states::Dict{Int, CV.FactState}) -> Int
 
 Rewrite proved `Expr(:invoke, ci_pub, f, args...)` call edges to an unchecked
-`CodeInstance` (`owner = UncheckedContractCacheOwner(mi_pub)`) of the **same**
-`MethodInstance` `mi_pub`, adding `ci_unchk` to `sv.inlining.edges` and preserving
-the public entry's `:noub` effect flag on the rewritten instruction.
+`CodeInstance` (`owner = UncheckedContractCacheOwner(mi_pub, cmeta)`) of the **same**
+`MethodInstance` `mi_pub` using `Compiler.typeinf_ext(..., root_owner, ...)`, recording
+contract/predicate invalidation edges and preserving `ci_pub`'s `:noub` flag.
+Refuses handoff on self-recursive callees (`src/codegen.cpp` self-invoke hazard) and
+breaks mutual-recursion cycles via `interp.in_progress`.
 """
 function handoff_dual_entries!(ir::IRCode, sv::CC.OptimizationState{ContractVerifyingInterpreter},
                                stmt_states::Dict{Int, CV.FactState})
@@ -397,53 +461,43 @@ function handoff_dual_entries!(ir::IRCode, sv::CC.OptimizationState{ContractVeri
 
     for idx in 1:length(ir.stmts)
         stmt = ir.stmts.stmt[idx]
-        Meta.isexpr(stmt, :invoke) && length(stmt.args) >= 2 && stmt.args[1] isa Core.CodeInstance || continue
-        ci_pub = stmt.args[1]::Core.CodeInstance
-        mi_pub = CC.get_ci_mi(ci_pub)
-        mi_pub === sv.linfo && continue
-        mi_pub.def isa Method || continue
-        m_pub = mi_pub.def::Method
-        cmeta = _trusted_contract_of(m_pub; world=world)
-        (cmeta !== nothing && !isempty(cmeta.requires)) || continue
-
         st_call = get(stmt_states, idx, nothing)
         st_call === nothing && continue
 
-        spec_params = Base.unwrap_unionall(mi_pub.specTypes).parameters
-        callee_argtypes = Tuple(spec_params[2:end])
-        cargs = stmt.args[3:end]
-        arg_map = Dict{Int, CV.AbstractTerm}()
+        rc = CV._resolve_contract_call(stmt, ir, st_call, world, true)
+        rc === nothing && continue
+        mi_pub = rc.mi
+        m_pub = rc.method
+        cmeta = rc.meta
+        ci_pub = rc.ci
 
-        if cmeta.has_self_param
-            pred_argtypes = Tuple(spec_params[1:end])
-            st_self = CV._val_to_term(stmt.args[2])
-            st_self !== nothing && (arg_map[2] = CV._canon(st_call, st_self))
-            for (ai, av) in enumerate(cargs)
-                at = CV._val_to_term(av)
-                at !== nothing && (arg_map[ai + 2] = CV._canon(st_call, at))
-            end
-        else
-            pred_argtypes = callee_argtypes
-            for (ai, av) in enumerate(cargs)
-                at = CV._val_to_term(av)
-                at !== nothing && (arg_map[ai + 1] = CV._canon(st_call, at))
-            end
+        # Record invalidation edges whenever a callee's contract is consulted (including `@requires`,
+        # `@ensures`, and snapshot `CodeInstance`s so redefining constants in predicates invalidates!)
+        call_ret_t = CC.widenconst(ir.stmts.type[idx])
+        _record_contract_edges!(sv, interp, m_pub, cmeta, rc.pred_argtypes, call_ret_t)
+
+        isempty(cmeta.requires) && continue
+        # Prevent self-handoff, mutual-recursion, and growing-type polymorphic recursion cycles
+        (mi_pub === sv.linfo || m_pub in interp.in_progress_methods) && continue
+
+        req_res = CV._check_callee_requires_at(st_call, cmeta, rc.pred_argtypes, rc.arg_map, idx, :unknown, 0; world=world)
+        req_res.all_proved || continue
+
+        # Compile ONLY `mi_pub` under `root_owner = UncheckedContractCacheOwner(mi_pub, cmeta)`;
+        # all callees of `mi_pub` remain under normal `ContractsCacheOwner()`!
+        root_owner = UncheckedContractCacheOwner(mi_pub, cmeta)
+        push!(interp.in_progress_methods, m_pub)
+        ci_unchk = try
+            res_unchk = CC.InferenceResult(mi_pub)
+            CC.typeinf_ext(interp, res_unchk, root_owner, CC.SOURCE_MODE_ABI)
+        finally
+            delete!(interp.in_progress_methods, m_pub)
         end
-
-        _all_requires_proved(st_call, cmeta, pred_argtypes, arg_map, world) || continue
-
-        # Compile the SAME `mi_pub` under `UncheckedContractCacheOwner(mi_pub, hash(cmeta))`
-        # so relaxing a `@contract` in place never reuses stale unchecked code.
-        unchk_interp = ContractVerifyingInterpreter(
-            world;
-            inf_params = interp.inf_params,
-            opt_params = interp.opt_params,
-            codegen = interp.codegen,
-            owner = UncheckedContractCacheOwner(mi_pub, hash(cmeta)),
-            trusted_root_mi = mi_pub,
-            stats = interp.stats)
-        ci_unchk = CC.typeinf_ext(unchk_interp, mi_pub, CC.SOURCE_MODE_ABI)
         ci_unchk isa Core.CodeInstance || continue
+
+        # Refuse handoff if the unchecked callee invokes itself (src/codegen.cpp self-invoke bug)
+        src_unchk = _extract_ci_codeinfo(interp, ci_unchk)
+        (src_unchk === nothing || _codeinfo_has_self_invoke(src_unchk, mi_pub)) && continue
 
         # Verify return type compatibility with caller's inferred SSA type
         expected_rt = CC.widenconst(ir.stmts.type[idx])
@@ -452,7 +506,6 @@ function handoff_dual_entries!(ir::IRCode, sv::CC.OptimizationState{ContractVeri
         new_args = Any[ci_unchk]
         append!(new_args, stmt.args[2:end])
         ir.stmts.stmt[idx] = Expr(:invoke, new_args...)
-        # Original `ci_pub` edge stays in `sv.inlining.edges`; add `ci_unchk` as well.
         push!(sv.inlining.edges, ci_unchk)
 
         # Preserve public entry's `:noub` flag on this proved call edge so the
@@ -478,47 +531,36 @@ function _extract_sv_method_and_argtypes(sv::CC.OptimizationState)
     return m, argtypes
 end
 
-# Hook into Compiler's IR optimization pipeline for `ContractVerifyingInterpreter`
-function CC.run_passes_ipo_safe(
-    ci::Core.CodeInfo,
-    sv::CC.OptimizationState{ContractVerifyingInterpreter},
-    optimize_until::Union{Nothing, Int, String} = nothing)
+function _run_contracts_passes!(ir::IRCode, sv::CC.OptimizationState{ContractVerifyingInterpreter},
+                                is_trusted_root::Bool)
+    _contracts_mod_or_nothing() === nothing && return ir
+    interp = sv.inlining.interp
+    world = CC.get_inference_world(interp)
+    m, argtypes = _extract_sv_method_and_argtypes(sv)
+    fb_file = m === nothing ? :unknown : m.file
+    fb_line = m === nothing ? 0 : Int(m.line)
 
-    if optimize_until !== nothing
-        return @invoke CC.run_passes_ipo_safe(ci::Core.CodeInfo, sv::CC.OptimizationState, optimize_until::Union{Nothing, Int, String})
+    # Record invalidation edges for own contract when present (so updating `@contract`/`@axiom` recompiles)
+    if m !== nothing
+        own_cmeta = _trusted_contract_of(m; world=world)
+        if own_cmeta !== nothing
+            own_pred_at = own_cmeta.has_self_param ? Tuple(Base.unwrap_unionall(sv.linfo.specTypes).parameters) : argtypes
+            _record_contract_edges!(sv, interp, m, own_cmeta, own_pred_at)
+        end
     end
 
-    ir = CC.convert_to_ircode!(ci, sv)
-    ir = CC.slot2reg(ir, ci, sv)
-    ir = CC.compact!(ir)
-    ir = CC.ssa_inlining_pass!(ir, sv.inlining, ci.propagate_inbounds)
-    ir = CC.compact!(ir)
-    ir = CC.sroa_pass!(ir, sv.inlining)
-    ir = CC.reformulate_globals_pass!(ir, sv)
-    ir, made_changes = CC.adce_pass!(ir, sv.inlining)
-    if made_changes || !isempty(ir.new_nodes)
-        ir = CC.compact!(ir, true)
+    pushed_m = false
+    if m !== nothing && !(m in interp.in_progress_methods)
+        push!(interp.in_progress_methods, m)
+        pushed_m = true
     end
-
-    # Contracts optimization passes on clean compacted IR
-    if _contracts_mod_or_nothing() !== nothing
-        interp = sv.inlining.interp
-        world = CC.get_inference_world(interp)
-        m, argtypes = _extract_sv_method_and_argtypes(sv)
-        fb_file = m === nothing ? :unknown : m.file
-        fb_line = m === nothing ? 0 : Int(m.line)
-        is_trusted_root = (interp.trusted_root_mi !== nothing && sv.linfo === interp.trusted_root_mi)
-
+    try
         analysis = CV._analyze_ircode(ir, m, argtypes, fb_file, fb_line;
                                       world=world, for_codegen=true,
                                       allow_own_requires=is_trusted_root)
         n_handoffs = handoff_dual_entries!(ir, sv, analysis.stmt_states)
         fres = _fold_proved_boundschecks_with_analysis!(ir, analysis.stmt_states, interp)
         n_guards = is_trusted_root ? _fold_proved_guards!(ir, analysis.stmt_states, interp) : 0
-
-        if analysis.ingested_own_requires && (fres.folded > 0 || n_guards > 0)
-            interp.folded_with_requires[sv.linfo] = true
-        end
 
         if n_handoffs > 0 || fres.folded > 0 || n_guards > 0
             ir, adce2 = CC.adce_pass!(ir, sv.inlining)
@@ -529,6 +571,8 @@ function CC.run_passes_ipo_safe(
                 ir = CC.cfg_simplify!(ir)
             end
         end
+    finally
+        pushed_m && delete!(interp.in_progress_methods, m)
     end
 
     if CC.is_asserts()
@@ -538,19 +582,35 @@ function CC.run_passes_ipo_safe(
     return ir
 end
 
+# Delegate to the stock `run_passes_ipo_safe` pipeline, then run Contracts passes when full
+# optimization is requested (used by `Base.code_ircode` / `typeinf_ircode`).
+function CC.run_passes_ipo_safe(
+    ci::Core.CodeInfo,
+    sv::CC.OptimizationState{ContractVerifyingInterpreter},
+    optimize_until::Union{Nothing, Int, String} = nothing)
+    ir = @invoke CC.run_passes_ipo_safe(ci::Core.CodeInfo, sv::CC.OptimizationState, optimize_until::Union{Nothing, Int, String})
+    if optimize_until === nothing
+        ir = _run_contracts_passes!(ir, sv, false)
+    end
+    return ir
+end
+
 function CC.optimize(interp::ContractVerifyingInterpreter,
                      opt::CC.OptimizationState{ContractVerifyingInterpreter},
                      caller::CC.InferenceResult)
-    ir = CC.run_passes_ipo_safe(opt.src, opt)
+    # Key unchecked trust strictly on THIS frame's `CodeInstance` owner (never on `interp`!).
+    is_trusted_root = isdefined(caller, :ci) &&
+                      caller.ci.owner isa UncheckedContractCacheOwner &&
+                      caller.ci.owner.root === opt.linfo
+
+    ir = @invoke CC.run_passes_ipo_safe(opt.src::Core.CodeInfo, opt::CC.OptimizationState, nothing::Nothing)
+    ir = _run_contracts_passes!(ir, opt, is_trusted_root)
     CC.ipo_dataflow_analysis!(interp, opt, ir, caller)
 
     # Enforce `:noub` soundness invariant:
-    # Any unchecked-root `CodeInstance` (or method folded under unchecked `@requires`)
-    # MUST NOT be marked `:noub`, preventing inference from concrete-evaluating it
-    # unsafely on dead branches with invalid constants.
-    must_taint_noub = (interp.trusted_root_mi !== nothing && opt.linfo === interp.trusted_root_mi) ||
-                      get(interp.folded_with_requires, opt.linfo, false)
-    if must_taint_noub
+    # Any unchecked-root `CodeInstance` MUST NOT be marked `:noub`, preventing inference from
+    # concrete-evaluating it unsafely on dead branches with invalid constants.
+    if is_trusted_root
         caller.ipo_effects = Effects(caller.ipo_effects; noub = ALWAYS_FALSE)
     end
 
@@ -570,17 +630,9 @@ function _specialize_unique(interp::CC.AbstractInterpreter, @nospecialize(f), @n
     return CC.specialize_method(matches[1])
 end
 
-function _unchecked_interp_for(@nospecialize(f), @nospecialize(argtypes::Tuple);
-                               world::UInt = Base.get_world_counter())
-    base_interp = ContractVerifyingInterpreter(world)
-    mi = _specialize_unique(base_interp, f, argtypes)
-    cmeta = mi.def isa Method ? _trusted_contract_of(mi.def::Method; world=world) : nothing
-    chash = cmeta === nothing ? UInt(0) : hash(cmeta)
-    unchk_interp = ContractVerifyingInterpreter(
-        world;
-        owner = UncheckedContractCacheOwner(mi, chash),
-        trusted_root_mi = mi)
-    return unchk_interp, mi
+function _root_owner_for(interp::ContractVerifyingInterpreter, mi::Core.MethodInstance)
+    cmeta = mi.def isa Method ? _trusted_contract_of(mi.def::Method; world=interp.world) : nothing
+    return UncheckedContractCacheOwner(mi, cmeta)
 end
 
 """
@@ -599,11 +651,18 @@ end
     code_ircode_unchecked(f, argtypes::Tuple) -> Pair{IRCode, Any}
 
 Compile `(f, argtypes)` as its proved-caller unchecked `CodeInstance`
-(`UncheckedContractCacheOwner(mi)`) and return `ir => rettype`.
+(`UncheckedContractCacheOwner(mi, cmeta)`) and return `ir => rettype`.
 """
-function code_ircode_unchecked(@nospecialize(f), @nospecialize(argtypes::Tuple))
-    interp, mi = _unchecked_interp_for(f, argtypes)
-    ir, rt = CC.typeinf_ircode(interp, mi, nothing)
+function code_ircode_unchecked(@nospecialize(f), @nospecialize(argtypes::Tuple);
+                               world::UInt = Base.get_world_counter())
+    interp = ContractVerifyingInterpreter(world)
+    mi = _specialize_unique(interp, f, argtypes)
+    frame = CC.typeinf_frame(interp, mi, false)
+    frame === nothing && error("inference failed for `$(f)$(argtypes)`")
+    opt = CC.OptimizationState(frame, interp)
+    ir = @invoke CC.run_passes_ipo_safe(opt.src::Core.CodeInfo, opt::CC.OptimizationState, nothing::Nothing)
+    ir = _run_contracts_passes!(ir, opt, true)
+    rt = CC.widenconst(CC.ignorelimited(frame.result.result))
     return ir => rt
 end
 
@@ -622,12 +681,16 @@ end
     infer_effects_unchecked(f, argtypes::Tuple) -> Effects
 
 Run effect inference for `(f, argtypes)` under its proved-caller unchecked
-`CodeInstance` (`UncheckedContractCacheOwner(mi)`).
+`CodeInstance` (`UncheckedContractCacheOwner(mi, cmeta)`).
 """
-function infer_effects_unchecked(@nospecialize(f), @nospecialize(argtypes::Tuple))
-    interp, _ = _unchecked_interp_for(f, argtypes)
-    tt = Tuple{Core.Typeof(f), argtypes...}
-    return CC._infer_effects(interp, tt, true)
+function infer_effects_unchecked(@nospecialize(f), @nospecialize(argtypes::Tuple);
+                                 world::UInt = Base.get_world_counter())
+    interp = ContractVerifyingInterpreter(world)
+    mi = _specialize_unique(interp, f, argtypes)
+    res = CC.InferenceResult(mi)
+    ci = CC.typeinf_ext(interp, res, _root_owner_for(interp, mi), CC.SOURCE_MODE_ABI)
+    ci isa Core.CodeInstance || error("unchecked inference failed for `$(f)$(argtypes)`")
+    return CC.decode_effects(ci.ipo_purity_bits)
 end
 
 """
@@ -643,11 +706,7 @@ function compile_verified(@nospecialize(f), @nospecialize(argtypes::Tuple);
     mi = _specialize_unique(interp, f, argtypes)
     ci = CC.typeinf_ext_toplevel(interp, mi, CC.SOURCE_MODE_ABI)
     ci isa Core.CodeInstance || error("compilation failed for `$(f)$(argtypes)`")
-    codegen = CC.codegen_cache(interp)
-    src = (codegen !== nothing && haskey(codegen, ci)) ? codegen[ci] :
-          (isdefined(ci, :inferred) && ci.inferred !== nothing ?
-              (ci.inferred isa Core.CodeInfo ? ci.inferred : Base._uncompressed_ir(ci, ci.inferred)) :
-              nothing)
+    src = _extract_ci_codeinfo(interp, ci)
     return (ci=ci, mi=mi, src=src, interp=interp)
 end
 
@@ -655,11 +714,19 @@ end
     compile_unchecked(f, argtypes::Tuple)
 
 Compile `(f, argtypes)` as its proved-caller unchecked `CodeInstance`
-(`UncheckedContractCacheOwner(mi)`).
+(`UncheckedContractCacheOwner(mi, cmeta)`).
 """
-function compile_unchecked(@nospecialize(f), @nospecialize(argtypes::Tuple))
-    interp, _ = _unchecked_interp_for(f, argtypes)
-    return compile_verified(f, argtypes; interp=interp)
+function compile_unchecked(@nospecialize(f), @nospecialize(argtypes::Tuple);
+                           world::UInt = Base.get_world_counter())
+    interp = ContractVerifyingInterpreter(world)
+    mi = _specialize_unique(interp, f, argtypes)
+    mi2 = ccall(:jl_normalize_to_compilable_mi, Any, (Any,), mi)::Core.MethodInstance
+    res = CC.InferenceResult(mi2)
+    ci = CC.typeinf_ext(interp, res, _root_owner_for(interp, mi2), CC.SOURCE_MODE_ABI)
+    ci isa Core.CodeInstance || error("unchecked compilation failed for `$(f)$(argtypes)`")
+    ci = CC.add_codeinsts_to_jit!(interp, ci, CC.SOURCE_MODE_ABI)
+    src = _extract_ci_codeinfo(interp, ci)
+    return (ci=ci, mi=mi2, src=src, interp=interp)
 end
 
 struct _LLVMFDump

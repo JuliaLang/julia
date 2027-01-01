@@ -609,7 +609,7 @@ function wave6_guarded_tridiag_mul!(y::Vector{Float64}, dl::Vector{Float64}, d::
 end
 
 # SparseArrays CSC gather-add kernel `y[rowval[k]] += alpha * nzval[k]` — ZERO `@inbounds`!
-function wave6_sp_scatter_axpy!(y::Vector{Float64}, rowval::Vector{Int}, nzval::Vector{Float64}, alpha::Float64)
+@noinline function wave6_sp_scatter_axpy!(y::Vector{Float64}, rowval::Vector{Int}, nzval::Vector{Float64}, alpha::Float64)
     for k in eachindex(rowval, nzval)
         y[rowval[k]] += alpha * nzval[k]
     end

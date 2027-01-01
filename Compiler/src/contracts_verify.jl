@@ -10,9 +10,11 @@ using Base
 using ..Compiler: IRCode, CFG, BasicBlock, SSAValue, Argument, PhiNode, PiNode,
                   GotoNode, GotoIfNot, ReturnNode, EnterNode, QuoteNode,
                   Effects, ALWAYS_TRUE, ALWAYS_FALSE, NOUB_IF_NOINBOUNDS,
-                  IR_FLAG_INBOUNDS, IR_FLAG_EFFECT_FREE, has_flag, block_for_inst,
-                  argextype, singleton_type, widenconst, get_ci_mi, decode_effects,
-                  construct_domtree, dominates, NativeInterpreter, AbstractInterpreter,
+                  IR_FLAG_INBOUNDS, IR_FLAG_EFFECT_FREE, IR_FLAG_NOTHROW,
+                  has_flag, block_for_inst, argextype, singleton_type, widenconst,
+                  get_ci_mi, decode_effects, construct_domtree, dominates,
+                  DFSTree, DFS!, stmt_effect_flags,
+                  NativeInterpreter, AbstractInterpreter,
                   CachedMethodTable, InternalMethodTable, InferenceCache,
                   InferenceParams, OptimizationParams, CallInfo, hasgenerator,
                   may_invoke_generator, is_stmt_inline, userefs
@@ -20,6 +22,19 @@ using ..Compiler: Compiler as CC
 using ..IRShow: buildLineInfoNode
 
 @inline _contracts_mod() = Base.Experimental.Contracts
+
+# Shared trusted-contract lookup:
+# - Foreign `@axiom`s (root module != target method's root module) are NEVER trusted.
+# - Foreign `@contract`s are ignored in `for_codegen` mode.
+function _trusted_contract_of(m::Method; world::UInt=Base.get_world_counter(), for_codegen::Bool=false)
+    isdefined(Base.Experimental, :Contracts) || return nothing
+    cmeta = _contracts_mod().contract_of(m; world=world)
+    cmeta === nothing && return nothing
+    if (cmeta.is_axiom || for_codegen) && Base.moduleroot(cmeta.mod) !== Base.moduleroot(m.module)
+        return nothing
+    end
+    return cmeta
+end
 
 struct _VerifyCacheOwner end
 
@@ -394,6 +409,7 @@ mutable struct FactState
     not_egal::Set{Tuple{AbstractTerm, AbstractTerm}}      # object-identity `a !== b` on Arrays/Memory (immutable across resizes)
     h_size::Int
     h_data::Dict{Any, Int}
+    h_data_any::Int
     lost_facts::Vector{LostFact}
     # Map SSA `MemoryRef` -> `(owning Array/Memory term, h_size when loaded, 1-based slot index or nothing)`
     memref_owner::Dict{AbstractTerm, Tuple{AbstractTerm, Int, Union{AbstractTerm, Nothing}}}
@@ -437,6 +453,7 @@ function FactState(arg_names::Dict{Int, Symbol}=Dict{Int, Symbol}())
         Set{Tuple{AbstractTerm, AbstractTerm}}(),
         0,
         Dict{Any, Int}(),
+        0,
         LostFact[],
         Dict{AbstractTerm, Tuple{AbstractTerm, Int, Union{AbstractTerm, Nothing}}}(),
         Dict{AbstractTerm, Tuple{AbstractTerm, Bool, Int}}(),
@@ -466,6 +483,7 @@ function _copy_state(st::FactState)
         copy(st.not_egal),
         st.h_size,
         copy(st.h_data),
+        st.h_data_any,
         copy(st.lost_facts),
         copy(st.memref_owner),
         copy(st.size_tuple_info),
@@ -506,7 +524,7 @@ function _canon(st::FactState, t::AbstractTerm)
     return t
 end
 
-_data_ver(st::FactState, @nospecialize(T)) = get(st.h_data, T, 0)
+_data_ver(st::FactState, @nospecialize(T)) = get(st.h_data, T, 0) + st.h_data_any
 
 function _term_name(st::FactState, t::AbstractTerm)
     t = _canon(st, t)
@@ -541,21 +559,24 @@ function _get_interval(st::FactState, t::AbstractTerm)
     return (typemin(Int64), typemax(Int64))
 end
 
-function _tighten_interval!(st::FactState, t::AbstractTerm, lo::Int64, hi::Int64)
+function _tighten_interval!(st::FactState, t::AbstractTerm, lo::Int64, hi::Int64, depth::Int=0)
+    depth >= 8 && return st
     t = _canon(st, t)
     t isa ConstTerm && return st
     cur_lo, cur_hi = _get_interval(st, t)
     new_lo, new_hi = max(cur_lo, lo), min(cur_hi, hi)
     st.intervals[t] = (new_lo, new_hi)
+    # Stop propagation on contradictory/dead intervals (`new_lo > new_hi`) to avoid negative-cycle loops
+    new_lo > new_hi && return st
     # If `t` became non-negative (or tightened lower bound >= 0), tighten any `sum_upper` partner
     if new_lo >= 0 && new_lo > cur_lo && !isempty(st.sum_upper)
         for ((a, b), (u, c)) in collect(st.sum_upper)
             if a == t
                 nc, ovf = Base.Checked.sub_with_overflow(c, new_lo)
-                !ovf && _add_diff!(st, b, u, nc)
+                !ovf && _add_diff!(st, b, u, nc, depth + 1)
             elseif b == t
                 nc, ovf = Base.Checked.sub_with_overflow(c, new_lo)
-                !ovf && _add_diff!(st, a, u, nc)
+                !ovf && _add_diff!(st, a, u, nc, depth + 1)
             end
         end
     end
@@ -568,7 +589,8 @@ function _safe_add_diff(a::Int64, b::Int64)
 end
 
 # Add difference bound `a - b <= c`, with bounded deterministic 1-hop transitive closure
-function _add_diff!(st::FactState, a::AbstractTerm, b::AbstractTerm, c::Int64)
+function _add_diff!(st::FactState, a::AbstractTerm, b::AbstractTerm, c::Int64, depth::Int=0)
+    depth >= 8 && return st
     a = _canon(st, a)
     b = _canon(st, b)
     a == b && return st
@@ -576,11 +598,11 @@ function _add_diff!(st::FactState, a::AbstractTerm, b::AbstractTerm, c::Int64)
         return st
     elseif b isa ConstTerm
         hi = _safe_add_diff(b.val, c)
-        hi !== nothing && _tighten_interval!(st, a, typemin(Int64), hi)
+        hi !== nothing && _tighten_interval!(st, a, typemin(Int64), hi, depth + 1)
         return st
     elseif a isa ConstTerm
         lo, ovf = Base.Checked.sub_with_overflow(a.val, c)
-        !ovf && _tighten_interval!(st, b, lo, typemax(Int64))
+        !ovf && _tighten_interval!(st, b, lo, typemax(Int64), depth + 1)
         return st
     end
 
@@ -592,11 +614,11 @@ function _add_diff!(st::FactState, a::AbstractTerm, b::AbstractTerm, c::Int64)
     b_lo, b_hi = _get_interval(st, b)
     if b_hi < typemax(Int64) || c < 0
         nhi = _safe_add_diff(b_hi, c)
-        nhi !== nothing && _tighten_interval!(st, a, typemin(Int64), nhi)
+        nhi !== nothing && _tighten_interval!(st, a, typemin(Int64), nhi, depth + 1)
     end
     if a_lo > typemin(Int64) || c < 0
         nlo, ovf = Base.Checked.sub_with_overflow(a_lo, c)
-        !ovf && _tighten_interval!(st, b, nlo, typemax(Int64))
+        !ovf && _tighten_interval!(st, b, nlo, typemax(Int64), depth + 1)
     end
 
     if length(st.diffs) <= 256
@@ -798,14 +820,11 @@ end
 
 # Type- & field-split heap update on element write to `arr` of element type `elT`
 function _record_element_write!(st::FactState, arr::Union{AbstractTerm, Nothing}, @nospecialize(elT), line::Int, reason::String)
-    new_ver = _data_ver(st, elT) + 1
-    st.h_data[elT] = new_ver
-    # If `elT === Any`, bump every tracked element-type version as well!
     if elT === Any
-        for k in keys(st.h_data)
-            k === Any && continue
-            st.h_data[k] = st.h_data[k] + 1
-        end
+        # Monotonic global data bump advances EVERY seen and future/unseen element-type version in O(1)!
+        st.h_data_any += 1
+    else
+        st.h_data[elT] = get(st.h_data, elT, 0) + 1
     end
     for (k, eb) in collect(st.elem_bounds)
         # Type-based alias separation: Memory{Float64} write cannot change Memory{Int}
@@ -828,9 +847,7 @@ end
 # Full heap havoc (for unmodeled writes, non-ALWAYS_TRUE calls, raw pointer stores, catch blocks)
 function _havoc_all_heap!(st::FactState, line::Int, reason::String)
     st.h_size += 1
-    for k in keys(st.h_data)
-        st.h_data[k] = st.h_data[k] + 1
-    end
+    st.h_data_any += 1
     # `:ref` of mutable Vectors may change on opaque writes, so clear `!mightalias` pairs!
     # (`st.not_egal` tracks object identity `a !== b`, which is immutable across all heap writes.)
     empty!(st.non_aliasing)
@@ -941,9 +958,7 @@ function _havoc_with_modifies!(st::FactState, mod_terms::Vector{AbstractTerm}, l
     old_elem_bounds = copy(st.elem_bounds)
 
     st.h_size += 1
-    for k in keys(st.h_data)
-        st.h_data[k] = st.h_data[k] + 1
-    end
+    st.h_data_any += 1
     # Clear `mightalias` pairs whenever any target is modified, retaining `(a, b)` ONLY when:
     # - neither `a` nor `b` was modified (`a_unmod && b_unmod`), OR
     # - exactly one of `a`, `b` is unmodified AND BOTH were provably non-empty (`length >= 1`)
@@ -1056,11 +1071,15 @@ function _join_states(s1::FactState, s2::FactState)
     end
     out = FactState(s1.arg_names)
     out.h_size = max(s1.h_size, s2.h_size)
-    for (T, v) in s1.h_data
-        out.h_data[T] = max(v, get(s2.h_data, T, 0))
+    out.h_data_any = max(s1.h_data_any, s2.h_data_any)
+    for (T, _) in s1.h_data
+        v = max(_data_ver(s1, T), _data_ver(s2, T)) - out.h_data_any
+        v > 0 && (out.h_data[T] = v)
     end
-    for (T, v) in s2.h_data
-        out.h_data[T] = max(get(out.h_data, T, 0), v)
+    for (T, _) in s2.h_data
+        haskey(out.h_data, T) && continue
+        v = max(_data_ver(s1, T), _data_ver(s2, T)) - out.h_data_any
+        v > 0 && (out.h_data[T] = v)
     end
     for (k, v) in s1.aliases
         get(s2.aliases, k, nothing) == v && (out.aliases[k] = v)
@@ -1186,40 +1205,6 @@ end
 # 4. Shared Statement Effect Classifier & IR Utilities (Default = HAVOC!)
 # ============================================================================
 
-const _PURE_INTRINSICS = Set{Any}([
-    Base.Intrinsics.bitcast, Base.Intrinsics.add_int, Base.Intrinsics.sub_int,
-    Base.Intrinsics.mul_int, Base.Intrinsics.sdiv_int, Base.Intrinsics.udiv_int,
-    Base.Intrinsics.srem_int, Base.Intrinsics.urem_int, Base.Intrinsics.neg_int,
-    Base.Intrinsics.lshr_int, Base.Intrinsics.ashr_int, Base.Intrinsics.shl_int,
-    Base.Intrinsics.and_int, Base.Intrinsics.or_int, Base.Intrinsics.xor_int,
-    Base.Intrinsics.not_int, Base.Intrinsics.slt_int, Base.Intrinsics.sle_int,
-    Base.Intrinsics.ult_int, Base.Intrinsics.ule_int, Base.Intrinsics.eq_int,
-    Base.Intrinsics.ne_int, Base.Intrinsics.zext_int, Base.Intrinsics.sext_int,
-    Base.Intrinsics.trunc_int, Base.Intrinsics.ctlz_int, Base.Intrinsics.cttz_int,
-    Base.Intrinsics.ctpop_int, Base.Intrinsics.checked_sadd_int, Base.Intrinsics.checked_ssub_int,
-    Base.Intrinsics.checked_smul_int, Base.Intrinsics.checked_uadd_int,
-    Base.Intrinsics.sitofp, Base.Intrinsics.uitofp, Base.Intrinsics.fptosi, Base.Intrinsics.fptoui,
-    Base.Intrinsics.add_float, Base.Intrinsics.sub_float, Base.Intrinsics.mul_float,
-    Base.Intrinsics.div_float, Base.Intrinsics.neg_float, Base.Intrinsics.eq_float,
-    Base.Intrinsics.ne_float, Base.Intrinsics.lt_float, Base.Intrinsics.le_float,
-    Base.Intrinsics.abs_float, Base.Intrinsics.copysign_float, Base.Intrinsics.flipsign_int,
-    Base.Intrinsics.fpext, Base.Intrinsics.fptrunc, Base.Intrinsics.have_fma, Base.Intrinsics.fma_float,
-])
-
-# Arithmetic intrinsics that never mutate heap memory (effect-free) but may throw `DivideError`,
-# so kept separate from `_PURE_INTRINSICS` (which `_find_all_bounds_checks_in_region` treats as nothrow).
-const _EFFECT_FREE_THROWING_INTRINSICS = Set{Any}([
-    Base.Intrinsics.checked_sdiv_int, Base.Intrinsics.checked_srem_int,
-    Base.Intrinsics.checked_udiv_int, Base.Intrinsics.checked_urem_int,
-])
-
-const _PURE_BUILTINS = Set{Any}([
-    Core.getfield, Core.tuple, Core.ifelse, Core.:(===), Core.isa, Core.typeof,
-    Core.typeassert, Core.memoryrefnew, Core.memoryrefget, Core.memoryrefoffset,
-    Core.memoryref_isassigned, Core.const_memoryrefget, Core.nfields, Core.isdefined,
-    Core.sizeof, Core.apply_type, Core.fieldtype, Core.svec, Core.memorynew,
-])
-
 function _val_to_term(x; pred_mode::Bool=false)
     if x isa SSAValue
         return pred_mode ? PredSSATerm(x.id) : SSATerm(x.id)
@@ -1340,11 +1325,6 @@ function _classify_stmt_effect(ir::IRCode, idx::Int)
             return (:element_write, owner, _array_eltype(ir, args[1]))
         end
 
-        # Allowlisted pure intrinsics and builtins (never mutate heap memory)
-        if callee in _PURE_INTRINSICS || callee in _EFFECT_FREE_THROWING_INTRINSICS || callee in _PURE_BUILTINS
-            return (:pure, nothing, Any)
-        end
-
         # Check `CodeInstance` effects for `:invoke` (ONLY `ALWAYS_TRUE` preserves heap!)
         if h === :invoke && !isempty(stmt.args) && stmt.args[1] isa Core.CodeInstance
             ci = stmt.args[1]::Core.CodeInstance
@@ -1366,12 +1346,25 @@ function _classify_stmt_effect(ir::IRCode, idx::Int)
             return (:havoc, cname, Any)
         end
 
-        # Statement-level `IR_FLAG_EFFECT_FREE` (only if not a raw foreigncall/atomic/setfield)
+        # Rely on Compiler's own `IR_FLAG_EFFECT_FREE` and `stmt_effect_flags` instead of
+        # hand-maintained pure intrinsic/builtin lists (while still guarding raw foreign/atomic/setfield).
         if !(h === :foreigncall || h === :invoke_modify || h === :cfunction) &&
            callee !== Core.setfield! && callee !== Core._apply_iterate &&
            callee !== Core.invoke && callee !== Core.invokelatest &&
-           has_flag(ir.stmts.flag[idx], IR_FLAG_EFFECT_FREE)
-            return (:pure, nothing, Any)
+           callee !== Core.memoryrefswap! && callee !== Core.memoryrefmodify! &&
+           callee !== Core.memoryrefreplace! && callee !== Core.memoryrefsetonce!
+            if has_flag(ir.stmts.flag[idx], IR_FLAG_EFFECT_FREE)
+                return (:pure, nothing, Any)
+            end
+            if callee isa Core.IntrinsicFunction || callee isa Core.Builtin
+                _, removable, _ = stmt_effect_flags(CC.fallback_lattice, stmt, ir.stmts.type[idx], ir)
+                removable && return (:pure, nothing, Any)
+                if callee === Base.Intrinsics.checked_sdiv_int || callee === Base.Intrinsics.checked_srem_int ||
+                   callee === Base.Intrinsics.checked_udiv_int || callee === Base.Intrinsics.checked_urem_int ||
+                   callee === Core.memorynew
+                    return (:pure, nothing, Any)
+                end
+            end
         end
 
         # Everything else (`setfield!`, `foreigncall`, `memoryrefswap!/modify!`,
@@ -1408,32 +1401,48 @@ function _arg_names_for_method(m::Union{Method, Nothing})
     return d
 end
 
-function _rpo_dfs!(u::Int, cfg::CFG, visited::BitVector, postorder::Vector{Int})
-    nbb = length(cfg.blocks)
-    visited[u] = true
-    for v in cfg.blocks[u].succs
-        if v >= 1 && v <= nbb && !visited[v]
-            _rpo_dfs!(v, cfg, visited, postorder)
-        end
-    end
-    push!(postorder, u)
-    return nothing
-end
-
-# Compute true Reverse Post-Order (RPO) over `ir.cfg` via DFS from BB 1
+# Compute iterative Reverse Post-Order (RPO) over `cfg` using Compiler's `DFSTree`/`DFS!`,
+# plus an iterative fallback for unreachable / catch blocks (with virtual pred 0).
 function _compute_rpo(cfg::CFG)
     nbb = length(cfg.blocks)
+    nbb == 0 && return Int[]
+    D = DFSTree(nbb)
+    DFS!(D, cfg.blocks, false)
     visited = falses(nbb)
-    postorder = Int[]
-    nbb >= 1 && _rpo_dfs!(1, cfg, visited, postorder)
-    # Include any unvisited blocks (e.g. catch blocks with virtual pred 0)
-    for b in 1:nbb
-        if !visited[b]
-            _rpo_dfs!(b, cfg, visited, postorder)
+    rpo = Int[]
+    sizehint!(rpo, nbb)
+    for k in length(D.from_post):-1:1
+        b = D.from_post[k]
+        if b >= 1 && b <= nbb && !visited[b]
+            visited[b] = true
+            push!(rpo, b)
         end
     end
-    reverse!(postorder)
-    return postorder
+    extra_post = Int[]
+    work = Tuple{Int, Bool}[]
+    for seed in 1:nbb
+        visited[seed] && continue
+        empty!(extra_post)
+        push!(work, (seed, false))
+        while !isempty(work)
+            u, done = pop!(work)
+            if done
+                push!(extra_post, u)
+            elseif !visited[u]
+                visited[u] = true
+                push!(work, (u, true))
+                for v in cfg.blocks[u].succs
+                    if v >= 1 && v <= nbb && !visited[v]
+                        push!(work, (v, false))
+                    end
+                end
+            end
+        end
+        for k in length(extra_post):-1:1
+            push!(rpo, extra_post[k])
+        end
+    end
+    return rpo
 end
 
 # ============================================================================
@@ -1558,7 +1567,7 @@ function _extract_snapshot_terms(sir::IRCode)
            (_is_vector_type(sir, args[1]) || _is_memory_type(sir, args[1]))
             at = resolve_sval(args[1])
             at !== nothing && (s_terms[i] = EntryTerm(LenTerm(at, 0)))
-        elseif callee === cmod._check_immutable_old && length(args) >= 1
+        elseif callee === cmod._old_capture && length(args) >= 1
             t = resolve_sval(args[1])
             t !== nothing && (s_terms[i] = t)
         elseif callee === Core.tuple
@@ -2002,6 +2011,42 @@ function _proves_constraint(st::FactState, cf, ret_term::Union{AbstractTerm, Not
     return false
 end
 
+# Thread-safe memoized predicate summary cache: `(pf, pf_argtypes, world, is_ensures, sf)` -> `(necessary, sufficient)`
+const _CACHE_LOCK = Base.ReentrantLock()
+const _PRED_SUMMARY_CACHE = Dict{Tuple{Any, Tuple, UInt, Bool, Any}, Any}()
+
+function _get_pred_summary(@nospecialize(pf), @nospecialize(pf_argtypes::Tuple),
+                           world::UInt, is_ensures::Bool,
+                           @nospecialize(sf), @nospecialize(sf_argtypes::Tuple),
+                           arg_names::Dict{Int, Symbol}, line::Int, desc::String)
+    key = (pf, pf_argtypes, world, is_ensures, sf)
+    cached = Base.@lock _CACHE_LOCK get(_PRED_SUMMARY_CACHE, key, nothing)
+    cached !== nothing && return cached
+
+    snap_terms = nothing
+    eff_argtypes = pf_argtypes
+    if sf !== nothing
+        sirs = try _get_ircode(sf, sf_argtypes; optimize_until="CC: COMPACT_1", world=world) catch; Any[] end
+        (isempty(sirs) || !(sirs[1].first isa IRCode)) && return nothing
+        sir = sirs[1].first::IRCode
+        srt = sirs[1].second
+        st_extracted = _extract_snapshot_terms(sir)
+        isempty(st_extracted) && return nothing
+        snap_terms = st_extracted
+        eff_argtypes = (pf_argtypes[1], srt, pf_argtypes[2:end]...)
+    end
+
+    pirs = try _get_ircode(pf, eff_argtypes; optimize_until="CC: COMPACT_1", world=world) catch; Any[] end
+    (isempty(pirs) || !(pirs[1].first isa IRCode)) && return nothing
+    pir = pirs[1].first::IRCode
+    res = _analyze_predicate_ir(pir, arg_names, line, desc; is_ensures=is_ensures, snap_terms=snap_terms)
+    Base.@lock _CACHE_LOCK begin
+        length(_PRED_SUMMARY_CACHE) > 2048 && empty!(_PRED_SUMMARY_CACHE)
+        _PRED_SUMMARY_CACHE[key] = res
+    end
+    return res
+end
+
 function _extract_predicate_facts_sound!(caller_st::FactState, pir::IRCode, line::Int, desc::String)
     res = _analyze_predicate_ir(pir, caller_st.arg_names, line, "@requires $desc"; is_ensures=false)
     res.necessary === nothing && return caller_st
@@ -2222,8 +2267,11 @@ function _find_natural_loops(ir::IRCode)
     return loop_bodies
 end
 
-# Uses the shared `_classify_stmt_effect` classifier!
-function _loop_written_effects(ir::IRCode, body_bbs::Set{Int})
+# Uses the shared `_classify_stmt_effect` classifier with staleness checks for loop writes!
+# SOUNDNESS: If a `memoryrefset!`/`memoryrefunset!` inside `body_bbs` writes through a ref loaded
+# outside `body_bbs` that is stale relative to `pre_st.h_size`, or cannot be traced strictly inside
+# `body_bbs` to a fresh `getfield(arr, :ref)`, conservatively report `owner = nothing` (havocs all `elT`).
+function _loop_written_effects(ir::IRCode, body_bbs::Set{Int}, pre_st::Union{FactState, Nothing}=nothing)
     written_targets = Tuple{Union{AbstractTerm, Nothing}, Any}[]
     has_havoc = false
     havoc_reason = ""
@@ -2234,7 +2282,46 @@ function _loop_written_effects(ir::IRCode, body_bbs::Set{Int})
                 has_havoc = true
                 isempty(havoc_reason) && (havoc_reason = string(info))
             elseif eff_kind === :element_write
-                push!(written_targets, (info, elT))
+                owner = info
+                stmt = ir.stmts.stmt[i]
+                callee = _resolve_callee(stmt, ir)
+                args = _call_args(stmt)
+                if (callee === Core.memoryrefset! || callee === Core.memoryrefunset!) && !isempty(args)
+                    ref_arg = args[1]
+                    owner = nothing
+                    cur = ref_arg
+                    seen = 0
+                    while cur isa SSAValue && cur.id >= 1 && cur.id <= length(ir.stmts) && seen < 8
+                        cur_bb = block_for_inst(ir, cur.id)
+                        if !(cur_bb in body_bbs)
+                            if pre_st !== nothing
+                                rinfo = get(pre_st.memref_owner, _canon(pre_st, SSATerm(cur.id)), nothing)
+                                if rinfo !== nothing && rinfo[2] == pre_st.h_size
+                                    owner = _canon(pre_st, rinfo[1])
+                                end
+                            end
+                            break
+                        end
+                        cst = ir.stmts.stmt[cur.id]
+                        ccallee = _resolve_callee(cst, ir)
+                        cargs = _call_args(cst)
+                        if ccallee === Core.memoryrefnew && length(cargs) >= 1
+                            cur = cargs[1]
+                            seen += 1
+                        elseif ccallee === Core.getfield && length(cargs) >= 2 &&
+                               (cargs[2] === QuoteNode(:ref) || cargs[2] === :ref) &&
+                               _is_array_or_memory_type(ir, cargs[1])
+                            owner = _val_to_term(cargs[1])
+                            break
+                        else
+                            break
+                        end
+                    end
+                    if owner === nothing && !(ref_arg isa SSAValue) && _is_array_or_memory_type(ir, ref_arg)
+                        owner = _val_to_term(ref_arg)
+                    end
+                end
+                push!(written_targets, (owner, elT))
             end
         end
     end
@@ -2533,6 +2620,10 @@ end
 # ============================================================================
 
 const _VERIFY_STACK_KEY = :_ContractsVerifier_verify_stack
+const _VERIFY_CYCLE_KEY = :_ContractsVerifier_cycle_hit
+# Key includes full `tt_full` (`Tuple{Core.Typeof(f), argtypes...}`) so callable structs with
+# different type parameters (`Act{Int}` vs `Act{String}`) NEVER collide in the memo cache!
+const _VERIFY_MEMO = Dict{Tuple{Any, UInt, Bool, Any}, VerificationReport}()
 
 function _get_verify_stack()
     tls = task_local_storage()
@@ -2543,6 +2634,60 @@ function _get_verify_stack()
     v = Method[]
     tls[_VERIFY_STACK_KEY] = v
     return v
+end
+
+function _mark_verify_cycle_hit!()
+    tls = task_local_storage()
+    flags = get(tls, _VERIFY_CYCLE_KEY, nothing)
+    if flags isa Vector{Bool}
+        for i in 1:length(flags)
+            flags[i] = true
+        end
+    end
+    return nothing
+end
+
+function _push_cycle_tracker!()
+    tls = task_local_storage()
+    flags = get(tls, _VERIFY_CYCLE_KEY, nothing)
+    if !(flags isa Vector{Bool})
+        flags = Bool[]
+        tls[_VERIFY_CYCLE_KEY] = flags
+    end
+    push!(flags, false)
+    return flags
+end
+
+# Shared call-site contract resolution used by `_step_stmt!`, `_verify_modifies`, and `ContractsPass`.
+function _resolve_contract_call(stmt, ir::IRCode, st::FactState, world::UInt, for_codegen::Bool)
+    (Meta.isexpr(stmt, :invoke) && !isempty(stmt.args) && stmt.args[1] isa Core.CodeInstance) || return nothing
+    ci = stmt.args[1]::Core.CodeInstance
+    mi = get_ci_mi(ci)
+    mi.def isa Method || return nothing
+    cm = mi.def::Method
+    cmeta = _trusted_contract_of(cm; world=world, for_codegen=for_codegen)
+    cmeta === nothing && return nothing
+    raw_params = Base.unwrap_unionall(mi.specTypes).parameters
+    callee_argtypes = Tuple(raw_params[2:end])
+    args = _call_args(stmt)
+    arg_map = Dict{Int, AbstractTerm}()
+    if cmeta.has_self_param
+        pred_argtypes = Tuple(raw_params[1:end])
+        st_self = _val_to_term(stmt.args[2])
+        st_self !== nothing && (arg_map[2] = _canon(st, st_self))
+        for (ai, av) in enumerate(args)
+            at = _val_to_term(av)
+            at !== nothing && (arg_map[ai + 2] = _canon(st, at))
+        end
+    else
+        pred_argtypes = callee_argtypes
+        for (ai, av) in enumerate(args)
+            at = _val_to_term(av)
+            at !== nothing && (arg_map[ai + 1] = _canon(st, at))
+        end
+    end
+    return (ci=ci, mi=mi, method=cm, meta=cmeta,
+            callee_argtypes=callee_argtypes, pred_argtypes=pred_argtypes, arg_map=arg_map)
 end
 
 function _is_report_clean_for_callee(rep::VerificationReport)
@@ -2576,15 +2721,13 @@ function _check_callee_requires_at(st_pre::FactState, cmeta, callee_argtypes::Tu
                                               "callee `$(cmeta.func_name)` `@requires $(req_cl.expr_str)` (predicate unavailable)", "", String[]))
             continue
         end
-        pirs = try _get_ircode(pf, callee_argtypes; optimize_until="CC: COMPACT_1", world=world) catch; Any[] end
-        if isempty(pirs) || !(pirs[1].first isa IRCode)
+        pres = _get_pred_summary(pf, callee_argtypes, world, false, nothing, (), st_pre.arg_names, ln, req_cl.expr_str)
+        if pres === nothing
             all_proved = false
             push!(obs, VerificationObligation(:callee_requires, :skipped, stmt_idx, f_sym, ln,
                                               "callee `$(cmeta.func_name)` `@requires $(req_cl.expr_str)` (predicate IR unavailable)", "", String[]))
             continue
         end
-        pir = pirs[1].first::IRCode
-        pres = _analyze_predicate_ir(pir, st_pre.arg_names, ln, req_cl.expr_str; is_ensures=false)
         if pres.sufficient === nothing
             all_proved = false
             push!(obs, VerificationObligation(:callee_requires, :skipped, stmt_idx, f_sym, ln,
@@ -3181,44 +3324,18 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
     invoke_arg_map = Dict{Int, AbstractTerm}()
     all_callee_req_proved = true
 
-    if Meta.isexpr(stmt, :invoke) && !isempty(stmt.args) && stmt.args[1] isa Core.CodeInstance
-        ci = stmt.args[1]::Core.CodeInstance
-        mi = get_ci_mi(ci)
-        if mi.def isa Method
-            cm = mi.def::Method
-            cmeta = cmod.contract_of(cm; world=world)
-            # In codegen mode, ignore foreign `@contract`s (must share root module with `cm`)
-            if for_codegen && cmeta !== nothing && !cmeta.is_axiom &&
-               Base.moduleroot(cmeta.mod) !== Base.moduleroot(cm.module)
-                cmeta = nothing
-            end
-            if cmeta !== nothing
-                invoke_cm = cm
-                invoke_cmeta = cmeta
-                raw_params = Base.unwrap_unionall(mi.specTypes).parameters
-                invoke_callee_argtypes = Tuple(raw_params[2:end])
-                if cmeta.has_self_param
-                    invoke_pred_argtypes = Tuple(raw_params[1:end])
-                    st_self = _val_to_term(stmt.args[2])
-                    st_self !== nothing && (invoke_arg_map[2] = _canon(st, st_self))
-                    for (ai, av) in enumerate(args)
-                        at = _val_to_term(av)
-                        at !== nothing && (invoke_arg_map[ai + 2] = _canon(st, at))
-                    end
-                else
-                    invoke_pred_argtypes = invoke_callee_argtypes
-                    for (ai, av) in enumerate(args)
-                        at = _val_to_term(av)
-                        at !== nothing && (invoke_arg_map[ai + 1] = _canon(st, at))
-                    end
-                end
-                if !isempty(cmeta.requires)
-                    req_res = _check_callee_requires_at(st, cmeta, invoke_pred_argtypes, invoke_arg_map, idx, f_sym, ln; world=world)
-                    all_callee_req_proved = req_res.all_proved
-                    if callee_obs !== nothing
-                        callee_obs[idx] = req_res.obligations
-                    end
-                end
+    rc = _resolve_contract_call(stmt, ir, st, world, for_codegen)
+    if rc !== nothing
+        invoke_cm = rc.method
+        invoke_cmeta = rc.meta
+        invoke_callee_argtypes = rc.callee_argtypes
+        invoke_pred_argtypes = rc.pred_argtypes
+        invoke_arg_map = rc.arg_map
+        if !isempty(invoke_cmeta.requires)
+            req_res = _check_callee_requires_at(st, invoke_cmeta, invoke_pred_argtypes, invoke_arg_map, idx, f_sym, ln; world=world)
+            all_callee_req_proved = req_res.all_proved
+            if callee_obs !== nothing
+                callee_obs[idx] = req_res.obligations
             end
         end
     end
@@ -3260,8 +3377,12 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
         if !mod_est
             if !sub_rep_computed
                 sub_rep_computed = true
-                if callee !== nothing && invoke_cm !== nothing && !(invoke_cm in vstack)
-                    cached_sub_rep = verify(callee, invoke_callee_argtypes; world=world, for_codegen=for_codegen)
+                if callee !== nothing && invoke_cm !== nothing
+                    if invoke_cm in vstack
+                        _mark_verify_cycle_hit!()
+                    else
+                        cached_sub_rep = verify(callee, invoke_callee_argtypes; world=world, for_codegen=for_codegen)
+                    end
                 end
             end
             if cached_sub_rep !== nothing && cached_sub_rep.method === invoke_cm &&
@@ -3357,8 +3478,12 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
             if !is_est
                 if !sub_rep_computed
                     sub_rep_computed = true
-                    if callee !== nothing && invoke_cm !== nothing && !(invoke_cm in vstack)
-                        cached_sub_rep = verify(callee, invoke_callee_argtypes; world=world, for_codegen=for_codegen)
+                    if callee !== nothing && invoke_cm !== nothing
+                        if invoke_cm in vstack
+                            _mark_verify_cycle_hit!()
+                        else
+                            cached_sub_rep = verify(callee, invoke_callee_argtypes; world=world, for_codegen=for_codegen)
+                        end
                     end
                 end
                 if cached_sub_rep !== nothing && cached_sub_rep.method === invoke_cm &&
@@ -3375,28 +3500,11 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
             is_est || continue
             pf = cmod.predicate_function(invoke_cmeta, cl)
             pf === nothing && continue
-
-            snap_terms = nothing
-            pf_argtypes = (ret_t, invoke_pred_argtypes...)
-            if cl.snap_sym !== :nothing
-                sf = cmod.snapshot_function(invoke_cmeta, cl)
-                sf === nothing && continue
-                sirs = try _get_ircode(sf, invoke_pred_argtypes; optimize_until="CC: COMPACT_1", world=world) catch; Any[] end
-                (isempty(sirs) || !(sirs[1].first isa IRCode)) && continue
-                sir = sirs[1].first::IRCode
-                srt = sirs[1].second
-                st_extracted = _extract_snapshot_terms(sir)
-                isempty(st_extracted) && continue
-                snap_terms = st_extracted
-                pf_argtypes = (ret_t, srt, invoke_pred_argtypes...)
-            end
-
-            pirs = try _get_ircode(pf, pf_argtypes; optimize_until="CC: COMPACT_1", world=world) catch; Any[] end
-            isempty(pirs) && continue
-            pir = pirs[1].first
-            pir isa IRCode || continue
-            pres = _analyze_predicate_ir(pir, st.arg_names, ln, "@ensures $(cl.expr_str) of $(invoke_cmeta.func_name)";
-                                         is_ensures=true, snap_terms=snap_terms)
+            sf = cl.snap_fn
+            pres = _get_pred_summary(pf, (ret_t, invoke_pred_argtypes...), world, true,
+                                     sf, invoke_pred_argtypes, st.arg_names, ln,
+                                     "@ensures $(cl.expr_str) of $(invoke_cmeta.func_name)")
+            pres === nothing && continue
             pres.necessary !== nothing && _export_state_facts!(st, pres.necessary, lhs, invoke_arg_map, ln,
                                                                "@ensures $(cl.expr_str) of $(invoke_cmeta.func_name)";
                                                                old_h_size=old_h_size)
@@ -3756,7 +3864,7 @@ end
 function _apply_loop_header_havoc!(st::FactState, ir::IRCode, header_bb::Int, body_bbs::Set{Int},
                                    fallback_file::Symbol, fallback_line::Int)
     hblock = ir.cfg.blocks[header_bb]
-    effs = _loop_written_effects(ir, body_bbs)
+    effs = _loop_written_effects(ir, body_bbs, st)
     _, hln = _stmt_line_info(ir, hblock.stmts.start, fallback_file, fallback_line)
     if effs.has_havoc
         _havoc_all_heap!(st, hln, "loop at line $hln contains $(effs.havoc_reason) which may mutate memory")
@@ -3795,11 +3903,7 @@ function _analyze_ircode(ir::IRCode, m::Union{Method, Nothing}, argtypes::Tuple,
         end
     end
     own_meta = own_meta_override !== nothing ? own_meta_override :
-               (m !== nothing ? cmod.contract_of(m; world=world) : nothing)
-    if for_codegen && own_meta !== nothing && !own_meta.is_axiom && m !== nothing &&
-       Base.moduleroot(own_meta.mod) !== Base.moduleroot(m.module)
-        own_meta = nothing
-    end
+               (m !== nothing ? _trusted_contract_of(m; world=world, for_codegen=for_codegen) : nothing)
     ingested_own_requires = false
     if allow_own_requires && own_meta !== nothing
         req_argtypes = own_meta.has_self_param ? (widenconst(ir.argtypes[1]), argtypes...) : argtypes
@@ -3934,7 +4038,23 @@ end
 # 8. Phase 0 Read-Only `@inbounds` Auditor & Single-Pass Analysis
 # ============================================================================
 
-# Count all uses of `SSAValue(target_id)` across `ir.stmts`.
+# Compute all SSA use counts in a single O(N) pass over `ir.stmts`.
+function _compute_ssa_use_counts(ir::IRCode)
+    n = length(ir.stmts)
+    counts = zeros(Int, n)
+    for i in 1:n
+        stmt = ir.stmts.stmt[i]
+        stmt === nothing && continue
+        for ur in userefs(stmt)
+            v = ur[]
+            if v isa SSAValue && 1 <= v.id <= n
+                counts[v.id] += 1
+            end
+        end
+    end
+    return counts
+end
+
 function _count_ssa_uses(ir::IRCode, target_id::Int)
     n = 0
     target = SSAValue(target_id)
@@ -3950,7 +4070,18 @@ function _count_ssa_uses(ir::IRCode, target_id::Int)
     return n
 end
 
-function _find_all_bounds_checks_in_region(ir::IRCode, bc_idx::Int, st_map::Dict{Int, FactState})
+function _phi_val_from_pred(phi::PhiNode, pred_bb::Int)
+    for k in 1:length(phi.edges)
+        if Int(phi.edges[k]) == pred_bb
+            return isassigned(phi.values, k) ? (true, phi.values[k]) : (false, nothing)
+        end
+    end
+    return (false, nothing)
+end
+
+function _find_all_bounds_checks_in_region(ir::IRCode, bc_idx::Int, st_map::Dict{Int, FactState};
+                                           use_counts::Union{Vector{Int}, Nothing}=nothing,
+                                           domtree=nothing)
     bc_bb_idx = block_for_inst(ir, bc_idx)
     bc_bb = ir.cfg.blocks[bc_bb_idx]
     term = ir.stmts.stmt[bc_bb.stmts.stop]
@@ -3959,12 +4090,13 @@ function _find_all_bounds_checks_in_region(ir::IRCode, bc_idx::Int, st_map::Dict
     end
     # Soundness guard: `%bc` must ONLY feed this `GotoIfNot` (never an unverified
     # `memoryrefnew` / `getfield` or return value!).
-    _count_ssa_uses(ir, bc_idx) == 1 || return (Any[], true)
+    n_uses = use_counts !== nothing ? use_counts[bc_idx] : _count_ssa_uses(ir, bc_idx)
+    n_uses == 1 || return (Any[], true)
     skip_bb = term.dest
     check_bb_idx = bc_bb_idx + 1
     check_bb_idx <= length(ir.cfg.blocks) || return (Any[], true)
 
-    domtree = construct_domtree(ir)
+    dt = domtree !== nothing ? domtree : construct_domtree(ir)
     visited = Set{Int}()
     work = Int[check_bb_idx]
     checks = Any[]
@@ -3974,7 +4106,11 @@ function _find_all_bounds_checks_in_region(ir::IRCode, bc_idx::Int, st_map::Dict
     while !isempty(work)
         b = pop!(work)
         (b == skip_bb || b in visited || b in throw_bbs) && continue
-        dominates(domtree, check_bb_idx, b) || continue
+        if !dominates(dt, check_bb_idx, b)
+            # Control flow escaped outside the check region to a block other than `skip_bb`!
+            has_unrecognized_throw = true
+            continue
+        end
         push!(visited, b)
         bb = ir.cfg.blocks[b]
         for i in bb.stmts
@@ -3991,21 +4127,72 @@ function _find_all_bounds_checks_in_region(ir::IRCode, bc_idx::Int, st_map::Dict
                 else
                     has_unrecognized_throw = true
                 end
+            elseif st isa ReturnNode
+                # ANY return (early value return OR unreachable/throw) inside the check region is observable!
+                has_unrecognized_throw = true
+            elseif st isa EnterNode || Meta.isexpr(st, :foreigncall) || Meta.isexpr(st, :cfunction) ||
+                   Meta.isexpr(st, :invoke_modify)
+                has_unrecognized_throw = true
             elseif Meta.isexpr(st, :invoke) && !isempty(st.args) && st.args[1] isa Core.CodeInstance
                 eff = decode_effects((st.args[1]::Core.CodeInstance).ipo_purity_bits)
-                !eff.nothrow && (has_unrecognized_throw = true)
-            elseif Meta.isexpr(st, :call)
-                callee = _resolve_callee(st, ir)
-                if !(callee in _PURE_INTRINSICS || callee in _PURE_BUILTINS)
-                    has_unrecognized_throw = true
-                end
-            elseif st isa ReturnNode && !isdefined(st, :val)
-                has_unrecognized_throw = true
+                (eff.nothrow && eff.effect_free === ALWAYS_TRUE) || (has_unrecognized_throw = true)
+            elseif st isa Expr || st isa GlobalRef
+                # SOUNDNESS: Every non-branch expression inside `@boundscheck` must be BOTH
+                # effect-free AND provably nothrow (rejects `typeassert`, undef `getfield`, writes, etc.)!
+                is_ef = _classify_stmt_effect(ir, i)[1] === :pure
+                is_nt = has_flag(ir.stmts.flag[i], IR_FLAG_NOTHROW) ||
+                        stmt_effect_flags(CC.fallback_lattice, st, ir.stmts.type[i], ir)[3]
+                (is_ef && is_nt) || (has_unrecognized_throw = true)
             end
         end
         for succ in bb.succs
             if succ != skip_bb && !(succ in visited) && !(succ in throw_bbs)
                 push!(work, succ)
+            end
+        end
+    end
+
+    # SOUNDNESS: Ensure no SSA value defined inside `visited` escapes outside `visited`,
+    # and no `PhiNode` in `skip_bb` observes a different incoming value from `visited` vs `bc_bb_idx`!
+    if !has_unrecognized_throw && !isempty(visited)
+        region_defs = Set{Int}()
+        for b in visited
+            for i in ir.cfg.blocks[b].stmts
+                push!(region_defs, i)
+            end
+        end
+        for b_out in 1:length(ir.cfg.blocks)
+            (b_out in visited || b_out in throw_bbs) && continue
+            for i in ir.cfg.blocks[b_out].stmts
+                st_out = ir.stmts.stmt[i]
+                st_out === nothing && continue
+                for ur in userefs(st_out)
+                    v = ur[]
+                    if v isa SSAValue && (v.id in region_defs)
+                        has_unrecognized_throw = true
+                        break
+                    end
+                end
+                has_unrecognized_throw && break
+            end
+            has_unrecognized_throw && break
+        end
+        if !has_unrecognized_throw && 1 <= skip_bb <= length(ir.cfg.blocks)
+            skip_block = ir.cfg.blocks[skip_bb]
+            for i in skip_block.stmts
+                phi = ir.stmts.stmt[i]
+                phi isa PhiNode || break
+                has_bc, val_bc = _phi_val_from_pred(phi, bc_bb_idx)
+                for b in visited
+                    if skip_bb in ir.cfg.blocks[b].succs
+                        has_b, val_b = _phi_val_from_pred(phi, b)
+                        if has_bc != has_b || (has_bc && val_bc !== val_b)
+                            has_unrecognized_throw = true
+                            break
+                        end
+                    end
+                end
+                has_unrecognized_throw && break
             end
         end
     end
@@ -4099,6 +4286,8 @@ function _audit_and_analyze(@nospecialize(f), @nospecialize(argtypes::Tuple);
         append!(all_warnings, res.warnings)
         push!(analyses, (ir=ir, ret_t=ret_t, method=cur_m, res=res))
         stmt_states = res.stmt_states
+        use_counts = _compute_ssa_use_counts(ir)
+        dt = construct_domtree(ir)
 
         for idx in 1:length(ir.stmts)
             stmt = ir.stmts.stmt[idx]
@@ -4109,7 +4298,8 @@ function _audit_and_analyze(@nospecialize(f), @nospecialize(argtypes::Tuple);
 
                 kind = is_false ? :boundscheck_false : :boundscheck_propagate
                 f_sym, ln = _stmt_line_info(ir, idx, fb_file, fb_line)
-                checks, has_unrec = _find_all_bounds_checks_in_region(ir, idx, stmt_states)
+                checks, has_unrec = _find_all_bounds_checks_in_region(ir, idx, stmt_states;
+                                                                      use_counts=use_counts, domtree=dt)
                 if isempty(checks) || has_unrec
                     push!(sites, AuditSite(kind, :skipped, idx, f_sym, ln,
                                            has_unrec ? "compound or custom @boundscheck with unmodeled check" :
@@ -4199,15 +4389,32 @@ function verify(@nospecialize(f), @nospecialize(argtypes::Tuple);
     tt_full = Tuple{Core.Typeof(f), argtypes...}
     matches = try Base._methods_by_ftype(tt_full, -1, world) catch; nothing end
     m_top = (matches !== nothing && length(matches) == 1) ? matches[1].method : nothing
+    own_meta = m_top !== nothing ? _trusted_contract_of(m_top; world=world, for_codegen=for_codegen) : nothing
+    memo_key = m_top !== nothing ? (tt_full, world, for_codegen, own_meta) : nothing
+    if memo_key !== nothing
+        cached = Base.@lock _CACHE_LOCK get(_VERIFY_MEMO, memo_key, nothing)
+        cached !== nothing && return cached
+    end
+
     vstack = _get_verify_stack()
     pushed = false
     if m_top !== nothing && !(m_top in vstack)
         push!(vstack, m_top)
         pushed = true
     end
+    cycle_flags = _push_cycle_tracker!()
     try
-        return _verify_impl(f, argtypes; world=world, for_codegen=for_codegen)
+        rep = _verify_impl(f, argtypes; world=world, for_codegen=for_codegen)
+        hit_cycle = cycle_flags[end]
+        if memo_key !== nothing && !hit_cycle
+            Base.@lock _CACHE_LOCK begin
+                length(_VERIFY_MEMO) > 2048 && empty!(_VERIFY_MEMO)
+                _VERIFY_MEMO[memo_key] = rep
+            end
+        end
+        return rep
     finally
+        pop!(cycle_flags)
         pushed && pop!(vstack)
     end
 end
@@ -4284,36 +4491,14 @@ function _verify_modifies(ir::IRCode, own_meta, stmt_states::Dict{Int, FactState
             return false
         end
 
-        if Meta.isexpr(stmt, :invoke) && !isempty(stmt.args) && stmt.args[1] isa Core.CodeInstance
-            ci = stmt.args[1]::Core.CodeInstance
-            mi = get_ci_mi(ci)
-            mi.def isa Method || return false
-            cm = mi.def::Method
-            cmeta = cmod.contract_of(cm; world=world)
-            if for_codegen && cmeta !== nothing && !cmeta.is_axiom &&
-               Base.moduleroot(cmeta.mod) !== Base.moduleroot(cm.module)
-                cmeta = nothing
-            end
-            (cmeta !== nothing && cmeta.modifies !== nothing) || return false
-
-            raw_params = Base.unwrap_unionall(mi.specTypes).parameters
-            c_callee_argtypes = Tuple(raw_params[2:end])
-            c_arg_map = Dict{Int, AbstractTerm}()
-            if cmeta.has_self_param
-                c_pred_argtypes = Tuple(raw_params[1:end])
-                st_self = _val_to_term(stmt.args[2])
-                st_self !== nothing && (c_arg_map[2] = _canon(st, st_self))
-                for (ai, av) in enumerate(args)
-                    at = _val_to_term(av)
-                    at !== nothing && (c_arg_map[ai + 2] = _canon(st, at))
-                end
-            else
-                c_pred_argtypes = c_callee_argtypes
-                for (ai, av) in enumerate(args)
-                    at = _val_to_term(av)
-                    at !== nothing && (c_arg_map[ai + 1] = _canon(st, at))
-                end
-            end
+        rc_m = _resolve_contract_call(stmt, ir, st, world, for_codegen)
+        if rc_m !== nothing
+            cm = rc_m.method
+            cmeta = rc_m.meta
+            cmeta.modifies === nothing && return false
+            c_callee_argtypes = rc_m.callee_argtypes
+            c_pred_argtypes = rc_m.pred_argtypes
+            c_arg_map = rc_m.arg_map
 
             if !isempty(cmeta.requires)
                 req_res = _check_callee_requires_at(st, cmeta, c_pred_argtypes, c_arg_map, idx, :unknown, 0; world=world)
@@ -4321,13 +4506,17 @@ function _verify_modifies(ir::IRCode, own_meta, stmt_states::Dict{Int, FactState
             end
 
             mod_est = cmeta.is_axiom
-            if !mod_est && callee !== nothing && !(cm in vstack)
-                srep = verify(callee, c_callee_argtypes; world=world, for_codegen=for_codegen)
-                if srep.method === cm && _is_report_clean_for_callee(srep)
-                    for o in srep.obligations
-                        if o.kind === :modifies && o.status === :proved
-                            mod_est = true
-                            break
+            if !mod_est && callee !== nothing
+                if cm in vstack
+                    _mark_verify_cycle_hit!()
+                else
+                    srep = verify(callee, c_callee_argtypes; world=world, for_codegen=for_codegen)
+                    if srep.method === cm && _is_report_clean_for_callee(srep)
+                        for o in srep.obligations
+                            if o.kind === :modifies && o.status === :proved
+                                mod_est = true
+                                break
+                            end
                         end
                     end
                 end
@@ -4411,42 +4600,14 @@ function _verify_impl(@nospecialize(f), @nospecialize(argtypes::Tuple);
                     continue
                 end
 
-                snap_terms = nothing
-                pf_argtypes = (ret_t, pred_base_argtypes...)
-                if cl.snap_sym !== :nothing
-                    sf = cmod.snapshot_function(own_meta, cl)
-                    if sf === nothing
-                        push!(obs, VerificationObligation(:ensures, :skipped, 0, cl.file, cl.line,
-                                                          "`@ensures $(cl.expr_str)` (stateful @old/@snapshot)", "", String[]))
-                        continue
-                    end
-                    sirs = try _get_ircode(sf, pred_base_argtypes; optimize_until="CC: COMPACT_1", world=world) catch; Any[] end
-                    if isempty(sirs) || !(sirs[1].first isa IRCode)
-                        push!(obs, VerificationObligation(:ensures, :skipped, 0, cl.file, cl.line,
-                                                          "`@ensures $(cl.expr_str)` (stateful @old/@snapshot)", "", String[]))
-                        continue
-                    end
-                    sir = sirs[1].first::IRCode
-                    srt = sirs[1].second
-                    st_extracted = _extract_snapshot_terms(sir)
-                    if isempty(st_extracted)
-                        push!(obs, VerificationObligation(:ensures, :skipped, 0, cl.file, cl.line,
-                                                          "`@ensures $(cl.expr_str)` (stateful @old/@snapshot)", "", String[]))
-                        continue
-                    end
-                    snap_terms = st_extracted
-                    pf_argtypes = (ret_t, srt, pred_base_argtypes...)
-                end
-
-                pirs = try _get_ircode(pf, pf_argtypes; optimize_until="CC: COMPACT_1", world=world) catch; Any[] end
-                if isempty(pirs) || !(pirs[1].first isa IRCode)
+                sf = cl.snap_fn
+                pres = _get_pred_summary(pf, (ret_t, pred_base_argtypes...), world, true,
+                                         sf, pred_base_argtypes, m_arg_names, cl.line, cl.expr_str)
+                if pres === nothing
                     push!(obs, VerificationObligation(:ensures, :skipped, 0, cl.file, cl.line,
-                                                      "`@ensures $(cl.expr_str)` (predicate IR unavailable)", "", String[]))
+                                                      "`@ensures $(cl.expr_str)` (predicate/snapshot IR unavailable)", "", String[]))
                     continue
                 end
-                pir = pirs[1].first::IRCode
-                pres = _analyze_predicate_ir(pir, m_arg_names, cl.line, cl.expr_str;
-                                             is_ensures=true, snap_terms=snap_terms)
                 if pres.sufficient === nothing || isempty(ret_nodes)
                     push!(obs, VerificationObligation(:ensures, :skipped, 0, cl.file, cl.line,
                                                       "`@ensures $(cl.expr_str)` (outside Stage 1)", "", String[]))

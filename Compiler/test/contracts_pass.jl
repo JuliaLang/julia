@@ -17,7 +17,7 @@ const CHECK_BOUNDS_YES = Base.JLOptions().check_bounds == 1
 # Plain Julia Test Functions + Out-of-Line `@contract` (ZERO `@inbounds`, ZERO wrapper macros!)
 # ============================================================================
 
-function safe_perm_gather!(y::Vector{Float64}, x::Vector{Float64}, perm::Vector{Int})
+@noinline function safe_perm_gather!(y::Vector{Float64}, x::Vector{Float64}, perm::Vector{Int})
     for i in eachindex(y, perm)
         y[i] = x[perm[i]]
     end
@@ -70,15 +70,32 @@ function unit_range_sum(x::Vector{Float64})
     return s
 end
 
-# Plain idiomatic Julia functions with out-of-line `@contract` -> dual-CodeInstance handoff!
-function checked_get(x::Vector{Float64}, i::Int)
+# Plain idiomatic Julia functions with out-of-line `@contract`:
+# - `@noinline` callees test dual-`CodeInstance` handoff when inlining declines;
+# - small non-`@noinline` callees (`inline_checked_get`) test inline-first (zero call overhead!).
+@noinline function checked_get(x::Vector{Float64}, i::Int)
     return x[i]
 end
 @contract checked_get(x::Vector{Float64}, i::Int) begin
     @requires 1 <= i <= length(x)
 end
 
-function checked_inc(n::Int)
+function inline_checked_get(x::Vector{Int}, i::Int)
+    return x[i]
+end
+@contract inline_checked_get(x::Vector{Int}, i::Int) begin
+    @requires 1 <= i <= length(x)
+end
+
+function proved_sum_inline_get(x::Vector{Int})
+    s = 0
+    for i in eachindex(x)
+        s += inline_checked_get(x, i)
+    end
+    return s
+end
+
+@noinline function checked_inc(n::Int)
     n >= 1 || throw(ArgumentError("n must be >= 1"))
     return n + 1
 end
@@ -355,6 +372,259 @@ end
 end
 @contract irr_push!(v::Vector{Int}, n::Int) begin
     @ensures length(v) <= @old(length(v)) + 1
+end
+
+# Claude architectural review regression fixtures (Bugs 1–8 & memoization)
+# Bug 1: self-recursive contracted callee must refuse unchecked handoff (src/codegen.cpp self-invoke)
+@noinline function rec_oob_walk(v::Vector{Int}, i::Int)
+    s = v[i]
+    return s + rec_oob_walk(v, i + 1)
+end
+@contract rec_oob_walk(v::Vector{Int}, i::Int) begin
+    @requires 1 <= i <= length(v)
+end
+function call_rec_oob_walk(v::Vector{Int})
+    isempty(v) && return 0
+    return rec_oob_walk(v, 1)
+end
+
+# Bug 2: mutually recursive contracted callees must not StackOverflowError in ContractsPass
+@noinline function mut_rec_a(v::Vector{Int}, i::Int)
+    i == length(v) && return v[i]
+    return v[i] + mut_rec_b(v, i + 1)
+end
+@noinline function mut_rec_b(v::Vector{Int}, i::Int)
+    i == length(v) && return v[i]
+    return v[i] + mut_rec_a(v, i + 1)
+end
+@contract mut_rec_a(v::Vector{Int}, i::Int) begin
+    @requires 1 <= i <= length(v)
+end
+@contract mut_rec_b(v::Vector{Int}, i::Int) begin
+    @requires 1 <= i <= length(v)
+end
+function call_mut_rec(v::Vector{Int})
+    isempty(v) && return 0
+    return mut_rec_a(v, 1)
+end
+
+# Bug 3: `@boundscheck` blocks with escaping value, early return, or `typeassert` must NEVER fold!
+function bc_escaping_val(v::Vector{Int}, i::Int)
+    flag = 0
+    @boundscheck begin
+        checkbounds(v, i)
+        flag = 99
+    end
+    return (@inbounds v[i]) + flag
+end
+@contract bc_escaping_val(v::Vector{Int}, i::Int) begin
+    @requires 1 <= i <= length(v)
+end
+
+function bc_early_return(v::Vector{Int}, i::Int)
+    @boundscheck begin
+        checkbounds(v, i)
+        return -777
+    end
+    return @inbounds v[i]
+end
+@contract bc_early_return(v::Vector{Int}, i::Int) begin
+    @requires 1 <= i <= length(v)
+end
+
+function bc_typeassert_throw(v::Vector{Int}, i::Int, x::Any)
+    @boundscheck begin
+        checkbounds(v, i)
+        x::Int
+    end
+    return @inbounds v[i]
+end
+@contract bc_typeassert_throw(v::Vector{Int}, i::Int, x::Any) begin
+    @requires 1 <= i <= length(v)
+end
+
+# Bug 4: updating an `@axiom` must invalidate callers via recorded edges
+@noinline function ax_edge_callee(v::Vector{Int})
+    return v[1]
+end
+@axiom ax_edge_callee(v::Vector{Int}) begin
+    @requires !isempty(v)
+end
+function ax_edge_caller(v::Vector{Int})
+    isempty(v) && return 0
+    return ax_edge_callee(v)
+end
+
+# Bug 6: checkbounds computed BEFORE unknown-eltype write, branched AFTER (unseen eltype `Int`)
+function write_unknown_vec_eltype!(u::Vector, x::Vector{Float64}, p::Vector{Int})
+    (isempty(p) || isempty(u)) && return 0.0
+    ok = checkbounds(Bool, x, p)
+    Core.memoryrefset!(u.ref, 50, :not_atomic, false)
+    ok || return 0.0
+    return x[p[1]]
+end
+
+# Bug 7: stale `ok == false` computed BEFORE repair, while current state proves the same check
+function stale_guard_after_write!(x::Vector{Float64}, p::Vector{Int})
+    ok = checkbounds(Bool, x, p)
+    p[1] = 1
+    checkbounds(Bool, x, p) || return -1.0
+    ok || throw(BoundsError(x, p))
+    return x[p[1]]
+end
+@contract stale_guard_after_write!(x::Vector{Float64}, p::Vector{Int}) begin
+    @requires !isempty(p)
+end
+
+# Bug 8: stale-ref write inside a loop after reallocation (old ref still shares memory with `p`)
+function stale_ref_loop_write!(x::Vector{Float64}, v::Vector{Int}, p::Vector{Int})
+    (isempty(v) || isempty(p)) && return 0.0
+    r = v.ref
+    push!(v, 1)
+    (@noinline Base.mightalias(v, p)) && return -1.0
+    (@noinline checkbounds(Bool, x, p)) || return 0.0
+    j = 0
+    while j < length(x)
+        j += 1
+        Core.memoryrefset!(r, 50, :not_atomic, false)
+    end
+    isempty(p) && return 0.0
+    return x[p[1]]
+end
+
+# Re-audit A: `_VERIFY_MEMO` must distinguish concrete callable struct specializations
+struct _MemoAct{T} end
+@noinline function (g::_MemoAct{T})(v::Vector{Int}) where {T}
+    push!(v, 1); pop!(v)
+    T === Int || empty!(v)
+    return nothing
+end
+@contract (g::_MemoAct{T})(v::Vector{Int}) where {T} begin
+    @ensures length(v) == @old(length(v))
+end
+function memo_callable_both(v::Vector{Int})
+    isempty(v) && return 0
+    _MemoAct{Int}()(v)
+    isempty(v) && return 0
+    _MemoAct{String}()(v)
+    return v[1]
+end
+
+# Re-audit B: `@atomic` `:invoke_modify` self-recursion must refuse unchecked handoff
+mutable struct _AtomicSelfBox; @atomic v::Vector{Int}; end
+const _ATOMIC_SELF_BOX = _AtomicSelfBox([1, 2, 3])
+@noinline function atomic_self_rec(v::Vector{Int}, i::Int)
+    s = v[i]
+    i < 3 && (@atomic _ATOMIC_SELF_BOX.v atomic_self_rec (i + 3))
+    return v
+end
+@contract atomic_self_rec(v::Vector{Int}, i::Int) begin
+    @requires 1 <= i <= length(v)
+end
+call_atomic_self_rec(v::Vector{Int}) = isempty(v) ? v : atomic_self_rec(v, 1)
+
+# Re-audit C: growing-type polymorphic recursion must not loop infinitely during handoff
+@noinline function poly_rec_walk(v::Vector{Int}, i::Int, x)
+    s = v[i]
+    i < length(v) || return s
+    return s + poly_rec_walk(v, i + 1, (x,))
+end
+@contract poly_rec_walk(v::Vector{Int}, i::Int, x) begin
+    @requires 1 <= i <= length(v)
+end
+call_poly_rec(v::Vector{Int}) = isempty(v) ? 0 : poly_rec_walk(v, 1, 0)
+
+# Re-audit D: redefining a `const` referenced by `@requires`/`@ensures` must invalidate caller & unchecked CI
+const _PRED_K_REQ = 4
+@noinline pred_k_get(v::Vector{Int}) = v[4]
+@contract pred_k_get(v::Vector{Int}) begin
+    @requires length(v) > _PRED_K_REQ - 1
+end
+pred_k_callA(v::Vector{Int}) = length(v) >= 4 ? pred_k_get(v) : 0
+pred_k_callB(v::Vector{Int}) = pred_k_get(v) + 0
+
+const _PRED_K_ENS = 3
+@noinline pred_k_ax(v::Vector{Int}) = (length(v) == 1 && empty!(v); nothing)
+@axiom pred_k_ax(v::Vector{Int}) begin
+    @modifies v
+    @ensures length(v) > _PRED_K_ENS - 1
+end
+pred_k_use_ax(v::Vector{Int}) = (pred_k_ax(v); v[1])
+
+# Re-audit F: contradictory difference/interval bounds must not StackOverflowError
+@noinline diff_cyc_guard(v::Vector{Int}, n::Int) =
+    (n <= length(v) || throw(ArgumentError("n")); n < 1 && return 0; v[n])
+@contract diff_cyc_guard(v::Vector{Int}, n::Int) begin
+    @requires 1 <= n
+    @requires n <= length(v)
+end
+function diff_interval_cycle(a::Vector{Int}, b::Vector{Int}, c::Vector{Int}, k::Int)
+    s = 0
+    if !(1 <= 2 <= length(c))
+        s += diff_cyc_guard(a, k - 1)
+    end
+    if 1 <= 2 <= length(b)
+        empty!(b)
+    end
+    return (s, k)
+end
+
+# Deep diamond call graph (depth 8, 2 calls per level -> 4^7 without memoization!)
+@noinline memo_lvl0(v::Vector{Int}, x::Int) = (push!(v, x); pop!(v); nothing)
+@contract memo_lvl0(v::Vector{Int}, x::Int) begin
+    @modifies v
+    @ensures length(v) == @old(length(v))
+end
+@noinline memo_lvl1(v::Vector{Int}, x::Int) = (memo_lvl0(v, x); memo_lvl0(v, x); nothing)
+@contract memo_lvl1(v::Vector{Int}, x::Int) begin
+    @modifies v
+    @ensures length(v) == @old(length(v))
+end
+@noinline memo_lvl2(v::Vector{Int}, x::Int) = (memo_lvl1(v, x); memo_lvl1(v, x); nothing)
+@contract memo_lvl2(v::Vector{Int}, x::Int) begin
+    @modifies v
+    @ensures length(v) == @old(length(v))
+end
+@noinline memo_lvl3(v::Vector{Int}, x::Int) = (memo_lvl2(v, x); memo_lvl2(v, x); nothing)
+@contract memo_lvl3(v::Vector{Int}, x::Int) begin
+    @modifies v
+    @ensures length(v) == @old(length(v))
+end
+@noinline memo_lvl4(v::Vector{Int}, x::Int) = (memo_lvl3(v, x); memo_lvl3(v, x); nothing)
+@contract memo_lvl4(v::Vector{Int}, x::Int) begin
+    @modifies v
+    @ensures length(v) == @old(length(v))
+end
+@noinline memo_lvl5(v::Vector{Int}, x::Int) = (memo_lvl4(v, x); memo_lvl4(v, x); nothing)
+@contract memo_lvl5(v::Vector{Int}, x::Int) begin
+    @modifies v
+    @ensures length(v) == @old(length(v))
+end
+@noinline memo_lvl6(v::Vector{Int}, x::Int) = (memo_lvl5(v, x); memo_lvl5(v, x); nothing)
+@contract memo_lvl6(v::Vector{Int}, x::Int) begin
+    @modifies v
+    @ensures length(v) == @old(length(v))
+end
+@noinline memo_lvl7(v::Vector{Int}, x::Int) = (memo_lvl6(v, x); memo_lvl6(v, x); nothing)
+@contract memo_lvl7(v::Vector{Int}, x::Int) begin
+    @modifies v
+    @ensures length(v) == @old(length(v))
+end
+
+# Differential oracle helper: require identical return value OR identical exception type
+function _run_outcome(f, args...)
+    try
+        return (:ok, f(args...))
+    catch e
+        return (:err, typeof(e))
+    end
+end
+function _run_ci_outcome(f, ci::Core.CodeInstance, args...)
+    try
+        return (:ok, invoke(f, ci, args...))
+    catch e
+        return (:err, typeof(e))
+    end
 end
 
 # Helper: collect all invoked `(method_name, owner)` pairs in an IRCode
@@ -635,10 +905,13 @@ end
         @test_verified raw_pushfirst_popfirst!(Vector{Int}, Int)
         @test_verified raw_empty!(Vector{Int})
 
-        # `ContractsPass` dual-CodeInstance handoff on raw `push!(v, x); pop!(v)`
+        # Inline-first: small `Base.pop!` inlines into `raw_push_pop!` and folds its bounds check!
         interp_pop = ContractVerifyingInterpreter()
         ir_pop, _ = code_ircode_verified(raw_push_pop!, (Vector{Int}, Int); interp=interp_pop)
-        @test any(((nm, ow),) -> nm === :pop! && ow isa UncheckedContractCacheOwner, invoked_targets(ir_pop))
+        @test !any(((nm, _),) -> nm === :pop!, invoked_targets(ir_pop))
+        if !CHECK_BOUNDS_YES
+            @test count_boundschecks(ir_pop).bc_true == 0
+        end
 
         # Negative soundness tests: push1_pop2 (2nd pop must fail) and pop_push (pop must fail)
         r_p1p2 = verify(raw_push1_pop2!, (Vector{Int}, Int))
@@ -693,6 +966,192 @@ end
         @test_throws ContractDefinitionError Base.Experimental.Contracts._expand_contract_decl(
             @__MODULE__, LineNumberNode(1, :test),
             (:(vararg_mod_fn(xs::Vararg{Vector{Int}})), :(begin @modifies xs end)), true)
+    end
+
+    @testset "7. Soundness Regressions (Bugs 1–8), Inline-First, Memoization & Differential Oracle" begin
+        # Inline-first: cheap contracted getter inlines into integer sum loop (zero call overhead, loop bc folded)
+        ir_isum, _ = code_ircode_verified(proved_sum_inline_get, (Vector{Int},); interp=ContractVerifyingInterpreter())
+        @test !any(((nm, _),) -> nm === :inline_checked_get, invoked_targets(ir_isum))
+        if !CHECK_BOUNDS_YES
+            @test count_boundschecks(ir_isum).bc_false >= 1
+        end
+        comp_isum = compile_verified(proved_sum_inline_get, (Vector{Int},); interp=ContractVerifyingInterpreter())
+        @test invoke(proved_sum_inline_get, comp_isum.ci, [1, 2, 3, 4]) == 10
+
+        # Bug 1: Self-recursive callee MUST refuse unchecked handoff and throw BoundsError (never OOB!)
+        ir_rec, _ = code_ircode_verified(call_rec_oob_walk, (Vector{Int},); interp=ContractVerifyingInterpreter())
+        @test !any(((nm, ow),) -> nm === :rec_oob_walk && ow isa UncheckedContractCacheOwner, invoked_targets(ir_rec))
+        comp_rec = compile_verified(call_rec_oob_walk, (Vector{Int},); interp=ContractVerifyingInterpreter())
+        @test_throws BoundsError invoke(call_rec_oob_walk, comp_rec.ci, [10, 20, 30])
+
+        # Bug 2: Mutually recursive contracted functions MUST compile cleanly without StackOverflowError
+        comp_mut = compile_verified(call_mut_rec, (Vector{Int},); interp=ContractVerifyingInterpreter())
+        @test invoke(call_mut_rec, comp_mut.ci, [1, 2, 3, 4]) == 10
+        @test invoke(call_mut_rec, comp_mut.ci, Int[]) == 0
+
+        # Bug 3: `@boundscheck` blocks with escaping values, early returns, or `typeassert` MUST NOT fold!
+        ir_esc, _ = code_ircode_unchecked(bc_escaping_val, (Vector{Int}, Int))
+        @test count_boundschecks(ir_esc).bc_prop >= 1
+        comp_esc = compile_unchecked(bc_escaping_val, (Vector{Int}, Int))
+        @test invoke(bc_escaping_val, comp_esc.ci, [10, 20], 1) == bc_escaping_val([10, 20], 1)
+
+        ir_ret, _ = code_ircode_unchecked(bc_early_return, (Vector{Int}, Int))
+        @test count_boundschecks(ir_ret).bc_prop >= 1
+        comp_ret = compile_unchecked(bc_early_return, (Vector{Int}, Int))
+        @test invoke(bc_early_return, comp_ret.ci, [10, 20], 1) == bc_early_return([10, 20], 1)
+
+        ir_ta, _ = code_ircode_unchecked(bc_typeassert_throw, (Vector{Int}, Int, Any))
+        @test count_boundschecks(ir_ta).bc_prop >= 1
+        comp_ta = compile_unchecked(bc_typeassert_throw, (Vector{Int}, Int, Any))
+        @test_throws TypeError invoke(bc_typeassert_throw, comp_ta.ci, [10, 20], 1, "not an int")
+
+        # Bug 4: Contract/axiom lookup edges recorded on caller `CodeInstance` -> updating `@axiom` invalidates caller!
+        comp_ax = compile_verified(ax_edge_caller, (Vector{Int},); interp=ContractVerifyingInterpreter())
+        @test invoke(ax_edge_caller, comp_ax.ci, [42, 99]) == 42
+        @test comp_ax.ci.max_world == typemax(UInt)
+        # Re-evaluating `@axiom ax_edge_callee` in the same file updates `_axiom_for` and invalidates `comp_ax.ci`!
+        @eval @axiom ax_edge_callee(v::Vector{Int}) begin
+            @requires length(v) >= 2
+        end
+        @test comp_ax.ci.max_world < Base.get_world_counter()
+
+        # Bug 5: Foreign `@axiom` rejected both at declaration time AND by `_trusted_contract_of`
+        foreign_ax_mod = Module(:_ForeignAxPiracyTest)
+        Core.eval(foreign_ax_mod, :(using Base.Experimental.Contracts))
+        @test_throws ContractDefinitionError Core.eval(foreign_ax_mod, quote
+            @axiom Base.cos(x::Float64) begin
+                @ensures r -> r == r
+            end
+        end)
+
+        # Bug 6: Unknown-eltype `::Vector` element write MUST invalidate `elem_bounds` on `p::Vector{Int}`
+        ir_unk, _ = code_ircode_verified(write_unknown_vec_eltype!, (Vector, Vector{Float64}, Vector{Int});
+                                         interp=ContractVerifyingInterpreter())
+        @test count_boundschecks(ir_unk).bc_true >= 1
+
+        # Bug 7: Stale `ok == false` guard MUST NOT be pruned even when current state proves `checkbounds`
+        ir_sg, _ = code_ircode_unchecked(stale_guard_after_write!, (Vector{Float64}, Vector{Int}))
+        @test any(s -> s isa Compiler.ReturnNode && !isdefined(s, :val), ir_sg.stmts.stmt)
+        comp_sg = compile_unchecked(stale_guard_after_write!, (Vector{Float64}, Vector{Int}))
+        @test_throws BoundsError invoke(stale_guard_after_write!, comp_sg.ci, [1.0, 2.0], [99])
+
+        # Bug 8: Stale-ref write inside a loop after reallocation MUST invalidate `elem_bounds` on `p::Vector{Int}`
+        comp_srl = compile_verified(stale_ref_loop_write!, (Vector{Float64}, Vector{Int}, Vector{Int});
+                                    interp=ContractVerifyingInterpreter())
+        @test count_boundschecks(comp_srl.src).bc_true >= 1
+        _mk_aliased() = (m = Memory{Int}(undef, 2); m .= 1; (Base.wrap(Array, m, (2,)), Base.wrap(Array, m, (2,))))
+        @test_throws BoundsError invoke(stale_ref_loop_write!, comp_srl.ci, [1.0, 2.0], _mk_aliased()...)
+
+        # Re-audit A: `_VERIFY_MEMO` must not collide `Act{Int}` with `Act{String}`
+        comp_ma = compile_verified(memo_callable_both, (Vector{Int},); interp=ContractVerifyingInterpreter())
+        @test count_boundschecks(comp_ma.src).bc_true >= 1
+        @test_throws BoundsError invoke(memo_callable_both, comp_ma.ci, [7, 8, 9])
+
+        # Re-audit B: `@atomic` `:invoke_modify` self-recursion must refuse handoff and throw BoundsError
+        comp_asr = compile_verified(call_atomic_self_rec, (Vector{Int},); interp=ContractVerifyingInterpreter())
+        @test !any(st -> Meta.isexpr(st, :invoke) && st.args[1] isa Core.CodeInstance &&
+                         st.args[1].owner isa UncheckedContractCacheOwner, comp_asr.src.code)
+        @test_throws BoundsError invoke(call_atomic_self_rec, comp_asr.ci, [1, 2, 3])
+
+        # Re-audit C: growing-type polymorphic recursion must compile quickly and produce exact result
+        t_poly = @elapsed begin
+            comp_poly = compile_verified(call_poly_rec, (Vector{Int},); interp=ContractVerifyingInterpreter())
+            @test invoke(call_poly_rec, comp_poly.ci, [1, 2, 3]) == 6
+        end
+        @test t_poly < 5.0
+
+        # Re-audit D: redefining `const` inside `@requires`/`@ensures` must invalidate caller & unchecked CI
+        comp_pkA = compile_verified(pred_k_callA, (Vector{Int},); interp=ContractVerifyingInterpreter())
+        unchk_pk = only([st.args[1] for st in comp_pkA.src.code
+                         if Meta.isexpr(st, :invoke) && st.args[1] isa Core.CodeInstance &&
+                            st.args[1].owner isa UncheckedContractCacheOwner])
+        @test comp_pkA.ci.max_world == typemax(UInt)
+        @test unchk_pk.max_world == typemax(UInt)
+        @eval const _PRED_K_REQ = 0
+        @test comp_pkA.ci.max_world < Base.get_world_counter()
+        @test unchk_pk.max_world < Base.get_world_counter()
+        comp_pkB = Base.invokelatest(compile_verified, pred_k_callB, (Vector{Int},);
+                                     interp=ContractVerifyingInterpreter())
+        @test !any(st -> Meta.isexpr(st, :invoke) && st.args[1] === unchk_pk, comp_pkB.src.code)
+        @test_throws BoundsError Base.invokelatest(invoke, pred_k_callB, comp_pkB.ci, [1, 2, 3])
+
+        comp_pke = compile_verified(pred_k_use_ax, (Vector{Int},); interp=ContractVerifyingInterpreter())
+        @test comp_pke.ci.max_world == typemax(UInt)
+        @eval const _PRED_K_ENS = 0
+        @test comp_pke.ci.max_world < Base.get_world_counter()
+        comp_pke2 = Base.invokelatest(compile_verified, pred_k_use_ax, (Vector{Int},);
+                                      interp=ContractVerifyingInterpreter())
+        @test comp_pke2.ci !== comp_pke.ci
+        @test_throws BoundsError Base.invokelatest(invoke, pred_k_use_ax, comp_pke2.ci, [7])
+
+        # Re-audit E: concurrent multi-threaded `compile_verified` must not corrupt verifier caches
+        mt_fns = Function[]
+        for k in 1:24
+            g = Symbol(:_mt_keeplen_, k)
+            f = Symbol(:_mt_caller_, k)
+            @eval @noinline $g(v::Vector{Int}, x::Int) = (push!(v, x); pop!(v); nothing)
+            @eval @contract $g(v::Vector{Int}, x::Int) begin
+                @modifies v
+                @ensures length(v) == @old(length(v))
+            end
+            @eval $f(v::Vector{Int}) = (isempty(v) && return 0; $g(v, $k); return v[1])
+            push!(mt_fns, getfield(@__MODULE__, f))
+        end
+        mt_ok = Threads.Atomic{Int}(0)
+        Threads.@threads :dynamic for k in 1:length(mt_fns)
+            c = Base.invokelatest(compile_verified, mt_fns[k], (Vector{Int},);
+                                  interp=ContractVerifyingInterpreter())
+            Base.invokelatest(invoke, mt_fns[k], c.ci, [k]) == k && Threads.atomic_add!(mt_ok, 1)
+        end
+        @test mt_ok[] == length(mt_fns)
+
+        # Re-audit F: contradictory difference/interval bounds must not StackOverflowError
+        comp_cyc = compile_verified(diff_interval_cycle, (Vector{Int}, Vector{Int}, Vector{Int}, Int);
+                                    interp=ContractVerifyingInterpreter())
+        @test invoke(diff_interval_cycle, comp_cyc.ci, [10, 20], [1, 2], [1], 2) == (10, 2)
+        @test_throws ArgumentError invoke(diff_interval_cycle, comp_cyc.ci, [10], [1, 2], [1], 5)
+
+        # Memoization: depth-8 diamond (`4^7 = 16,384` naive paths) verifies cleanly and fast (< 2s)
+        t_memo = @elapsed begin
+            @test_verified memo_lvl7(Vector{Int}, Int)
+        end
+        @test t_memo < 2.0
+
+        # Permanent differential oracle: Plain Julia vs `ContractsPass` (`compile_verified`)
+        # MUST return the exact same value or throw the exact same exception type!
+        diff_cases = Any[
+            (safe_perm_gather!, (Vector{Float64}, Vector{Float64}, Vector{Int}), ([0.0, 0.0], [10.0, 20.0], [2, 1])),
+            (safe_perm_gather!, (Vector{Float64}, Vector{Float64}, Vector{Int}), ([0.0, 0.0], [10.0, 20.0], [2, 99])),
+            (guarded_perm_gather!, (Vector{Float64}, Vector{Float64}, Vector{Int}), ([0.0, 0.0], [10.0, 20.0], [2, 1])),
+            (guarded_perm_gather!, (Vector{Float64}, Vector{Float64}, Vector{Int}), ([0.0, 0.0], [10.0, 20.0], [0, 1])),
+            (proved_gather_caller!, (Vector{Float64}, Vector{Float64}, Vector{Int}), ([0.0, 0.0], [10.0, 20.0], [2, 1])),
+            (proved_gather_caller!, (Vector{Float64}, Vector{Float64}, Vector{Int}), ([0.0, 0.0], [10.0, 20.0], [1, 5])),
+            (proved_sum_via_checked_get, (Vector{Float64},), ([1.5, 2.5, 3.0],)),
+            (proved_sum_via_checked_get, (Vector{Float64},), (Float64[],)),
+            (proved_sum_inline_get, (Vector{Int},), ([1, 2, 3, 4],)),
+            (unproved_get_caller, (Vector{Float64}, Int), ([10.0, 20.0], 2)),
+            (unproved_get_caller, (Vector{Float64}, Int), ([10.0, 20.0], 5)),
+            (proved_inc_caller, (Int,), (5,)),
+            (proved_inc_caller, (Int,), (0,)),
+            (unproved_inc_caller, (Int,), (5,)),
+            (unproved_inc_caller, (Int,), (0,)),
+            (call_rec_oob_walk, (Vector{Int},), ([1, 2, 3],)),
+            (call_rec_oob_walk, (Vector{Int},), (Int[],)),
+            (call_mut_rec, (Vector{Int},), ([1, 2, 3, 4],)),
+            (bc_escaping_val, (Vector{Int}, Int), ([10, 20], 1)),
+            (bc_escaping_val, (Vector{Int}, Int), ([10, 20], 5)),
+            (bc_early_return, (Vector{Int}, Int), ([10, 20], 1)),
+            (bc_early_return, (Vector{Int}, Int), ([10, 20], 5)),
+            (bc_typeassert_throw, (Vector{Int}, Int, Any), ([10, 20], 1, 5)),
+            (bc_typeassert_throw, (Vector{Int}, Int, Any), ([10, 20], 1, "bad")),
+            (raw_push_pop!, (Vector{Int}, Int), ([1, 2], 9)),
+        ]
+        for (fn, tt, args) in diff_cases
+            comp = compile_verified(fn, tt; interp=ContractVerifyingInterpreter())
+            a1 = deepcopy(args)
+            a2 = deepcopy(args)
+            @test _run_outcome(fn, a1...) == _run_ci_outcome(fn, comp.ci, a2...)
+        end
     end
 
 end

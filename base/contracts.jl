@@ -24,10 +24,10 @@ export @contract, @axiom, @requires, @ensures, @modifies, @old,
        @code_verified, @test_verified,
        ContractDefinitionError, ClauseMeta, ContractMetadata,
        contract_of, inherited_contracts,
-       check_contract_cycles, audit_inbounds, verify, check_rcjulia
+       audit_inbounds, verify, check_rcjulia
 
 # ============================================================================
-# 1. Error Type & `@old` Immutability Helpers
+# 1. Error Type & `@old` Capture Marker
 # ============================================================================
 
 struct ContractDefinitionError <: Exception
@@ -40,74 +40,8 @@ function Base.showerror(io::IO, e::ContractDefinitionError)
     print(io, "ContractDefinitionError (", e.file, ":", e.line, "): ", e.msg)
 end
 
-@noinline function _throw_mutable_old_error(file::Symbol, line::Int)
-    throw(ContractDefinitionError(
-        "`@old` captured a mutable or pointer-bearing value that may alias post-call mutations; " *
-        "capture an immutable projection (e.g. `@old(length(v))`), `@old(copy(v))` for immutable-element arrays, or `@old(deepcopy(v))`",
-        file, line))
-end
-
-# Deep immutability check for `@old`:
-# - Accepts `isbits` (excluding `Ptr`), `String`, `Symbol`, `BigInt`, `Type`.
-# - Accepts immutable structs (`isstructtype(T) && !ismutabletype(T)`) whose defined
-#   fields are recursively deeply immutable (with cycle guard for recursive types).
-# - Rejects `Ptr`, mutable objects, `MemoryRef`, `SubArray`/`view`, and tuples/structs
-#   referencing mutable memory.
-@inline function _is_deeply_immutable(val)
-    val isa Ptr && return false
-    (isbits(val) || val isa String || val isa Symbol || val isa BigInt || val isa Type) && return true
-    T = typeof(val)
-    if isstructtype(T) && !ismutabletype(T)
-        return _fields_deeply_immutable(val, Any[])
-    end
-    return false
-end
-
-function _fields_deeply_immutable(val, seen::Vector{Any})
-    for prev in seen
-        prev === val && return true
-    end
-    push!(seen, val)
-    nf = nfields(val)
-    for i in 1:nf
-        isdefined(val, i) || continue
-        fv = getfield(val, i)
-        fv isa Ptr && return false
-        (isbits(fv) || fv isa String || fv isa Symbol || fv isa BigInt || fv isa Type) && continue
-        FT = typeof(fv)
-        if isstructtype(FT) && !ismutabletype(FT)
-            _fields_deeply_immutable(fv, seen) || return false
-        else
-            return false
-        end
-    end
-    return true
-end
-
-function _is_deeply_immutable_eltype(@nospecialize(T))
-    T isa DataType || return false
-    T <: Ptr && return false
-    (isbitstype(T) || T === String || T === Symbol || T === BigInt) && return true
-    if isstructtype(T) && !ismutabletype(T) && !isabstracttype(T)
-        for ft in fieldtypes(T)
-            _is_deeply_immutable_eltype(ft) || return false
-        end
-        return true
-    end
-    return false
-end
-
-@inline function _check_immutable_old(val, file::Symbol, line::Int)
-    _is_deeply_immutable(val) || _throw_mutable_old_error(file, line)
-    return val
-end
-
-@inline function _check_copy_old(arr, file::Symbol, line::Int)
-    if (arr isa Array || arr isa GenericMemory) && _is_deeply_immutable_eltype(eltype(arr))
-        return copy(arr)
-    end
-    _throw_mutable_old_error(file, line)
-end
+# Static snapshot marker used inside generated `@old(...)` snapshot helpers.
+@inline _old_capture(val) = val
 
 # ============================================================================
 # 2. Method-Bound Contract Metadata (Precompile-Safe Out-of-Line Dispatch)
@@ -122,10 +56,8 @@ struct ClauseMeta
     expr_str::String           # cleaned source text of the clause
     file::Symbol
     line::Int
-    pred_sym::Symbol           # generated standalone predicate function name in `mod`
-    snap_sym::Symbol           # generated per-clause snapshot function name (or :nothing)
-    has_return_binder::Bool    # true when `@ensures res -> ...` or `((a, b),) -> ...`
-    tuple_arity::Int           # >0 when `@ensures ((a, b),) -> ...` exact tuple destructuring
+    pred_fn::Any               # generated standalone predicate function object
+    snap_fn::Any               # generated per-clause snapshot function object (or nothing)
 end
 
 """
@@ -182,15 +114,8 @@ function contract_of(m::Method; world::Union{UInt, Nothing}=nothing)
     return nothing
 end
 
-function predicate_function(meta::ContractMetadata, clause::ClauseMeta)
-    clause.pred_sym === :nothing && return nothing
-    return isdefined(meta.mod, clause.pred_sym) ? getfield(meta.mod, clause.pred_sym) : nothing
-end
-
-function snapshot_function(meta::ContractMetadata, clause::ClauseMeta)
-    clause.snap_sym === :nothing && return nothing
-    return isdefined(meta.mod, clause.snap_sym) ? getfield(meta.mod, clause.snap_sym) : nothing
-end
+predicate_function(meta::ContractMetadata, clause::ClauseMeta) = clause.pred_fn
+snapshot_function(meta::ContractMetadata, clause::ClauseMeta) = clause.snap_fn
 
 """
     inherited_contracts(m::Method) -> Vector{Pair{Method, ContractMetadata}}
@@ -367,29 +292,8 @@ function _normalize_param(arg, idx::Int)
     return (param=nm, type_expr=:Any, user_names=Symbol[])
 end
 
-function _classify_old_capture(inner)
-    if Meta.isexpr(inner, :call) && length(inner.args) == 2
-        fn = inner.args[1]
-        sym = fn isa Symbol ? fn :
-              (Meta.isexpr(fn, :(.)) && length(fn.args) == 2 && fn.args[2] isa QuoteNode ? fn.args[2].value : nothing)
-        sym === :deepcopy && return (:deepcopy, inner)
-        sym === :copy && return (:copy, inner.args[2])
-    end
-    return (:imm, inner)
-end
-
-function _emit_old_capture_expr(cap_kind::Symbol, cap_arg, ofile::Symbol, oline::Int)
-    if cap_kind === :deepcopy
-        return cap_arg
-    elseif cap_kind === :copy
-        return :($(_check_copy_old)($cap_arg, $(QuoteNode(ofile)), $oline))
-    else
-        return :($(_check_immutable_old)($cap_arg, $(QuoteNode(ofile)), $oline))
-    end
-end
-
 function _hoist_old_exprs(ex, local_bound::Set{Symbol},
-                          old_exprs::Vector{Tuple{Symbol, Symbol, Any, Symbol, Int}},
+                          old_exprs::Vector{Tuple{Symbol, Any, Symbol, Int}},
                           file::Symbol, line::Int)
     ex isa Expr || return ex
     (ex.head === :quote || ex.head === :inert || ex.head === :line) && return ex
@@ -407,9 +311,8 @@ function _hoist_old_exprs(ex, local_bound::Set{Symbol},
                     mfile, mline))
             end
         end
-        cap_kind, cap_arg = _classify_old_capture(inner)
         sym = Symbol("#contract_old_", length(old_exprs) + 1)
-        push!(old_exprs, (sym, cap_kind, cap_arg, mfile, mline))
+        push!(old_exprs, (sym, inner, mfile, mline))
         return sym
     end
     if ex.head === :(->)
@@ -715,8 +618,8 @@ function _expand_contract_decl(mod::Module, src::LineNumberNode, raw_args::Tuple
     end
 
     stmts = Meta.isexpr(block_expr, :block) ? block_expr.args : Any[block_expr]
-    req_metas = ClauseMeta[]
-    ens_metas = ClauseMeta[]
+    req_meta_exprs = Any[]
+    ens_meta_exprs = Any[]
     modifies_idxs = nothing
     helper_defs = Any[]
     uid = _deterministic_id(mod, sig_expr, file)
@@ -747,36 +650,36 @@ function _expand_contract_decl(mod::Module, src::LineNumberNode, raw_args::Tuple
         cl === nothing && throw(ContractDefinitionError("unexpected statement in `$tag_name`: `$st`", file, line))
 
         if cl.kind === :requires
-            psym = Symbol("#", pfx, "_req_", func_name, "_", uid, "_", length(req_metas) + 1)
+            psym = Symbol("#", pfx, "_req_", func_name, "_", uid, "_", length(req_meta_exprs) + 1)
             psig = _wrap_where(Expr(:call, psym, helper_params...), where_params)
             push!(helper_defs, esc(Expr(:function, psig, Expr(:block, LineNumberNode(cl.line, cl.file), Expr(:meta, :inline), cl.body_expr))))
-            push!(req_metas, ClauseMeta(:requires, cl.expr_str, cl.file, cl.line, psym, :nothing, false, 0))
+            push!(req_meta_exprs, :($(ClauseMeta)(:requires, $(cl.expr_str), $(QuoteNode(cl.file)), $(cl.line), $(esc(psym)), nothing)))
         else
-            old_exprs = Tuple{Symbol, Symbol, Any, Symbol, Int}[]
+            old_exprs = Tuple{Symbol, Any, Symbol, Int}[]
             rewritten_body = _hoist_old_exprs(cl.body_expr, Set{Symbol}(cl.binder_syms), old_exprs, cl.file, cl.line)
 
             needs_snap = !isempty(old_exprs)
-            ssym = :nothing
+            ssym = nothing
             old_arg_raw = nothing
             snap_unpack = Any[]
             if needs_snap
-                ssym = Symbol("#", pfx, "_snap_", func_name, "_", uid, "_", length(ens_metas) + 1)
+                ssym = Symbol("#", pfx, "_snap_", func_name, "_", uid, "_", length(ens_meta_exprs) + 1)
                 ssig = _wrap_where(Expr(:call, ssym, helper_params...), where_params)
                 snap_elems = Any[]
                 snap_stmts = Any[LineNumberNode(cl.line, cl.file), Expr(:meta, :inline)]
-                for (osym, cap_kind, cap_arg, ofile, oline) in old_exprs
-                    push!(snap_stmts, :(local $osym = $(_emit_old_capture_expr(cap_kind, cap_arg, ofile, oline))))
+                for (osym, inner_ex, _, _) in old_exprs
+                    push!(snap_stmts, :(local $osym = $(_old_capture)($inner_ex)))
                     push!(snap_elems, osym)
                 end
                 push!(snap_stmts, :(return $(OldState)(($(snap_elems...),))))
                 push!(helper_defs, esc(Expr(:function, ssig, Expr(:block, snap_stmts...))))
                 old_arg_raw = gensym(:old_state)
-                for (k, (osym, _, _, _, _)) in enumerate(old_exprs)
+                for (k, (osym, _, _, _)) in enumerate(old_exprs)
                     push!(snap_unpack, :(local $osym = $(old_arg_raw).values[$k]))
                 end
             end
 
-            psym = Symbol("#", pfx, "_ens_", func_name, "_", uid, "_", length(ens_metas) + 1)
+            psym = Symbol("#", pfx, "_ens_", func_name, "_", uid, "_", length(ens_meta_exprs) + 1)
             ret_arg_raw = gensym(:ret_val)
             extra = needs_snap ? Any[ret_arg_raw, Expr(:(::), old_arg_raw, OldState)] : Any[ret_arg_raw]
             psig = _wrap_where(Expr(:call, psym, extra..., helper_params...), where_params)
@@ -791,30 +694,38 @@ function _expand_contract_decl(mod::Module, src::LineNumberNode, raw_args::Tuple
                 end
             end
             push!(helper_defs, esc(Expr(:function, psig, Expr(:block, unpack..., snap_unpack..., rewritten_body))))
-            push!(ens_metas, ClauseMeta(:ensures, cl.expr_str, cl.file, cl.line,
-                                        psym, ssym, cl.binder_kind !== :none,
-                                        cl.binder_kind === :tuple ? length(cl.binder_syms) : 0))
+            snap_fn_expr = ssym === nothing ? nothing : esc(ssym)
+            push!(ens_meta_exprs, :($(ClauseMeta)(:ensures, $(cl.expr_str), $(QuoteNode(cl.file)), $(cl.line),
+                                                  $(esc(psym)), $snap_fn_expr)))
         end
     end
 
     modifies_tuple = modifies_idxs === nothing ? nothing : Tuple(sort!(modifies_idxs))
-    meta = ContractMetadata(func_name, mod, Tuple(req_metas), Tuple(ens_metas),
-                            modifies_tuple, inherit, inherit_reason, is_axiom,
-                            file, line, has_self_param)
+    meta_expr = :($(ContractMetadata)(
+        $(QuoteNode(func_name)), $mod,
+        ($(req_meta_exprs...),), ($(ens_meta_exprs...),),
+        $modifies_tuple, $inherit, $inherit_reason, $is_axiom,
+        $(QuoteNode(file)), $line, $has_self_param))
 
     decl_sig_expr = _wrap_where(Expr(:curly, :Tuple, head_type_expr, arg_types...), where_params)
-    dsym, msym, prevsym = esc(gensym(:decl_sig)), esc(gensym(:target_m)), esc(gensym(:prev_meta))
+    dsym, msym, prevsym, metasym = esc(gensym(:decl_sig)), esc(gensym(:target_m)), esc(gensym(:prev_meta)), esc(gensym(:meta))
     reg_expr = if is_axiom
         quote
             let $dsym = $(esc(decl_sig_expr))
                 $msym = $(_find_exact_method)($dsym, "@axiom", $(QuoteNode(file)), $line)
+                if Base.moduleroot($mod) !== Base.moduleroot($msym.module)
+                    throw($(ContractDefinitionError)(
+                        "`@axiom` may only be declared in the root module that owns the target method",
+                        $(QuoteNode(file)), $line))
+                end
                 $prevsym = $(contract_of)($msym)
-                if $prevsym !== nothing && !($prevsym.is_axiom && $prevsym.mod === $mod && $prevsym.file === $(QuoteNode(file)) && $prevsym.line == $line)
+                if $prevsym !== nothing && !($prevsym.is_axiom && $prevsym.mod === $mod && $prevsym.file === $(QuoteNode(file)))
                     throw($(ContractDefinitionError)(
                         "method already has a `@contract` or `@axiom`; duplicate contracts are disallowed",
                         $(QuoteNode(file)), $line))
                 end
-                $(Contracts)._axiom_for(::Type{$msym.sig}) = ($msym, $meta)
+                $metasym = $meta_expr
+                $(Contracts)._axiom_for(::Type{$msym.sig}) = ($msym, $metasym)
                 $msym
             end
         end
@@ -823,12 +734,13 @@ function _expand_contract_decl(mod::Module, src::LineNumberNode, raw_args::Tuple
             let $dsym = $(esc(decl_sig_expr))
                 $msym = $(_find_exact_method)($dsym, "@contract", $(QuoteNode(file)), $line)
                 $prevsym = $(contract_of)($msym)
-                if $prevsym !== nothing && !(!$prevsym.is_axiom && $prevsym.mod === $mod && $prevsym.file === $(QuoteNode(file)) && $prevsym.line == $line)
+                if $prevsym !== nothing && !(!$prevsym.is_axiom && $prevsym.mod === $mod && $prevsym.file === $(QuoteNode(file)))
                     throw($(ContractDefinitionError)(
                         "method already has a `@contract` or `@axiom`; duplicate contracts are disallowed",
                         $(QuoteNode(file)), $line))
                 end
-                $(Contracts)._contract_for(::Type{$dsym}) = ($dsym, $meta)
+                $metasym = $meta_expr
+                $(Contracts)._contract_for(::Type{$dsym}) = ($dsym, $metasym)
                 $msym
             end
         end
@@ -837,75 +749,7 @@ function _expand_contract_decl(mod::Module, src::LineNumberNode, raw_args::Tuple
 end
 
 # ============================================================================
-# 5. SSA-Aware Static Cycle Detection
-# ============================================================================
-
-@inline function _active_compiler()
-    rc = Base.REFLECTION_COMPILER[]
-    return rc === nothing ? Compiler : rc
-end
-
-function check_contract_cycles(m::Method)
-    meta = contract_of(m)
-    meta === nothing && return true
-    visited = Set{Method}()
-    for cl in (meta.requires..., meta.ensures...)
-        pf = predicate_function(meta, cl)
-        pf === nothing && continue
-        for pm in methods(pf)
-            _check_cycles_walk(m, meta, cl, pm, visited, 0)
-        end
-    end
-    return true
-end
-
-function _check_cycles_walk(root::Method, root_meta::ContractMetadata, cl::ClauseMeta,
-                            cur_m::Method, visited::Set{Method}, depth::Int)
-    depth > 16 && return true
-    cur_m in visited && return true
-    push!(visited, cur_m)
-
-    CC = _active_compiler()
-    irs = try code_ircode_by_type(cur_m.sig; optimize_until="CC: COMPACT_1") catch; Any[] end
-    if !isempty(irs) && irs[1].first isa CC.IRCode
-        ir = irs[1].first
-        for i in 1:length(ir.stmts)
-            st = ir.stmts.stmt[i]
-            if Meta.isexpr(st, :invoke) && st.args[1] isa Core.CodeInstance
-                mi = CC.get_ci_mi(st.args[1])
-                if mi.def isa Method
-                    cm = mi.def::Method
-                    cm === root && throw(ContractDefinitionError(
-                        "cyclic contract dependency detected: predicate `$(cl.expr_str)` transitively invokes `$(root_meta.func_name)`",
-                        cl.file, cl.line))
-                    _check_cycles_walk(root, root_meta, cl, cm, visited, depth + 1)
-                end
-            elseif Meta.isexpr(st, :call) && !isempty(st.args)
-                c = try CC.singleton_type(CC.argextype(st.args[1], ir)) catch; nothing end
-                if c isa Function
-                    at = Any[Core.Typeof(c)]
-                    for a in st.args[2:end]
-                        push!(at, try CC.widenconst(CC.argextype(a, ir)) catch; Any end)
-                    end
-                    mt = try Base._methods_by_ftype(Tuple{at...}, 8, Base.get_world_counter()) catch; nothing end
-                    if mt !== nothing
-                        for mm in mt
-                            cm = mm.method
-                            cm === root && throw(ContractDefinitionError(
-                                "cyclic contract dependency detected: predicate `$(cl.expr_str)` transitively invokes `$(root_meta.func_name)`",
-                                cl.file, cl.line))
-                            _check_cycles_walk(root, root_meta, cl, cm, visited, depth + 1)
-                        end
-                    end
-                end
-            end
-        end
-    end
-    return true
-end
-
-# ============================================================================
-# 6. Verifier Delegation Layer (`Compiler.ContractsVerifier`)
+# 5. Verifier Delegation Layer (`Compiler.ContractsVerifier`)
 # ============================================================================
 
 const _VERIFIER_MODULE = Ref{Union{Nothing, Module}}(nothing)
