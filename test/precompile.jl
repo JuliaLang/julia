@@ -3820,6 +3820,37 @@ end
     end
 end
 
+@testset "project dependencies that the manifest lacks (#66329)" begin
+    mktempdir() do dir
+        write(joinpath(dir, "Project.toml"), """
+            name = "Root"
+            uuid = "e1000000-0000-0000-0000-000000000001"
+
+            [deps]
+            TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
+            Example = "7876af07-990d-54b4-ab0e-23690620f79a"
+
+            [extensions]
+            RootExt = "Example"
+            """)
+        write(joinpath(dir, "Manifest.toml"), """
+            manifest_format = "2.0"
+
+            [[deps.Root]]
+            path = "."
+            uuid = "e1000000-0000-0000-0000-000000000001"
+            """)
+        mkdir(joinpath(dir, "src"))
+        write(joinpath(dir, "src", "Root.jl"), "module Root; using TOML; end")
+        mktempdir() do depot
+            @test success(addenv(
+                `$(Base.julia_cmd()) --project=$dir --startup-file=no -e 'using Root'`,
+                "JULIA_DEPOT_PATH" => depot * (Sys.iswindows() ? ';' : ':'),
+            ))
+        end
+    end
+end
+
 @testset "ExplicitEnv takes the project and stdlib extensions from where loading does" begin
     mktempdir() do dir
         root, dep1, dep2 = Base.UUID.("e1000000-0000-0000-0000-00000000000" .* ("1", "2", "3"))

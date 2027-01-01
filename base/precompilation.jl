@@ -664,11 +664,6 @@ function ExplicitEnv(envpath::String)
     extensions = Dict{UUID, Dict{String, Vector{String}}}()
     name_to_uuid = Dict{String, UUID}()
     lookup_strategy = Dict{UUID, Union{SHA1, String, Nothing, Missing}}()
-    if stdlibs_only
-        for uuid in values(project_deps)
-            lookup_strategy[uuid] = nothing
-        end
-    end
 
     sizehint!(deps, length(manifest_d))
     sizehint!(weakdeps, length(manifest_d))
@@ -796,6 +791,13 @@ function ExplicitEnv(envpath::String)
         path = get(project_d, "path", nothing)::Union{String, Nothing}
         entry_point = path !== nothing ? path : dirname(envpath)
         lookup_strategy[proj_uuid] = entry_point
+    end
+
+    # Loading finds a stdlib that the project lists also when the manifest lacks it
+    for (name, uuid) in project_deps
+        if !haskey(lookup_strategy, uuid) && Base.is_stdlib(PkgId(uuid, name))
+            lookup_strategy[uuid] = nothing
+        end
     end
 
     fixup_stdlib_deps!(deps_expanded, weakdeps_expanded, extensions_expanded, names, lookup_strategy)
@@ -1061,14 +1063,16 @@ function build_dep_graph(env::ExplicitEnv, manifest::Bool, _from_loading::Bool, 
         _collect_reachable!(pkg_uuids, env.deps, uuid)
     end
 
+    # skip packages that are missing from the manifest
+    filter!(uuid -> haskey(env.deps, uuid), pkg_uuids)
+
     for dep in pkg_uuids
-        haskey(env.deps, dep) || continue
         pkg = PkgId(dep, env.names[dep])
         Base.in_sysimage(pkg) && continue
         deps = [PkgId(x, env.names[x]) for x in env.deps[dep]]
         # a name is the first dependency listed with it, as in the manifest
         loadable[pkg] = unique(d -> d.name, deps)
-        direct_deps[pkg] = filter!(!Base.in_sysimage, deps)
+        direct_deps[pkg] = filter!(d -> d.uuid in pkg_uuids && !Base.in_sysimage(d), deps)
         extensions[pkg] = Pair{String, Vector{PkgId}}[]
         for (ext_name, trigger_uuids) in get(Dict{String, Vector{UUID}}, env.extensions, dep)
             ext_uuid = Base.uuid5(pkg.uuid, ext_name)
