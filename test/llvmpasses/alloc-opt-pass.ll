@@ -168,6 +168,55 @@ define void @lifetime_no_preserve_end(ptr noalias nocapture noundef nonnull sret
 ; CHECK-LABEL: }{{$}}
 
 
+; The object stays alive in the outer region when the inner one has ended.
+; CHECK-LABEL: @lifetime_nested_preserve
+; CHECK: call void @llvm.lifetime.start
+; CHECK-NOT: call void @llvm.lifetime.end
+define void @lifetime_nested_preserve(ptr %ptls) {
+  %v = call noalias ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 8, ptr addrspace(10) @tag)
+  %v11 = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  %p = call ptr @julia.pointer_from_objref(ptr addrspace(11) %v11)
+  %outer = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
+  %inner = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
+  br label %next
+
+next:
+  call void @llvm.julia.gc_preserve_end(token %inner)
+  call void @external_function()
+  ret void
+}
+; CHECK-LABEL: }{{$}}
+
+; %join is still in the region if it is reached from %loop, so the lifetime can't end there. It
+; ends where the next iteration starts.
+; CHECK-LABEL: @lifetime_preserve_end_on_one_path
+; CHECK: loop:
+; CHECK-NEXT: call void @llvm.lifetime.end
+; CHECK-NEXT: call void @llvm.lifetime.start
+; CHECK-NOT: call void @llvm.lifetime.end
+define void @lifetime_preserve_end_on_one_path(ptr %ptls, i1 %b) {
+  br label %loop
+
+loop:
+  %v = call noalias ptr addrspace(10) @julia.gc_alloc_obj(ptr %ptls, i64 8, ptr addrspace(10) @tag)
+  %v11 = addrspacecast ptr addrspace(10) %v to ptr addrspace(11)
+  %p = call ptr @julia.pointer_from_objref(ptr addrspace(11) %v11)
+  %token = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) %v)
+  br i1 %b, label %end, label %join
+
+end:
+  call void @llvm.julia.gc_preserve_end(token %token)
+  br i1 %b, label %loop, label %after
+
+after:
+  br label %join
+
+join:
+  call void @external_function()
+  br label %join
+}
+; CHECK-LABEL: }{{$}}
+
 ; CHECK-LABEL: @initializers
 ; Small allocations (1, 2, 3 bytes) all round up to 8 bytes, giving i64
 ; CHECK-DAG: alloca i64, align 16

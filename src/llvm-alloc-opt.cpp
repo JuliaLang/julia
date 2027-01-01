@@ -513,8 +513,6 @@ void Optimizer::insertLifetime(Value *ptr, Instruction *orig)
                 break;
             }
             auto bb = N->getBlock();
-            if (extra_use.count(bb))
-                continue;
             bool ended = false;
             for (auto end: preserve->users()) {
                 auto end_bb = cast<Instruction>(end)->getParent();
@@ -623,7 +621,11 @@ void Optimizer::insertLifetime(Value *ptr, Instruction *orig)
             }
         }
         for (auto succ: successors(bb)) {
-            first_dead.push_back(&*succ->begin());
+            // No use that we know of follows on this path. But a block in `extra_use` can also be
+            // reached inside of a region, where the object can be in use. `def_bb` is only in there
+            // if a region starts in it, and at its start, the object is dead.
+            if (succ == def_bb || !extra_use.count(succ))
+                first_dead.push_back(&*succ->begin());
         }
     }
 }
