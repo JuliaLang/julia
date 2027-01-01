@@ -1667,7 +1667,7 @@ function discard_stale_workqueue_task(t::Task)
     nothing
 end
 
-function trypoptask(W::StickyWorkqueue, idle::Bool=false)
+function trypoptask(W::StickyWorkqueue, idle::Bool)
     while true
         t = trypopfirst!(W)
         t === nothing && break
@@ -1693,7 +1693,8 @@ function trypoptask(W::StickyWorkqueue, idle::Bool=false)
     end
 end
 
-trypoptask_idle(W::StickyWorkqueue) = trypoptask(W, true)
+# JuliaC retains this one-argument entry point for the callback from jl_task_get_next.
+trypoptask(W::StickyWorkqueue) = trypoptask(W, true)
 checktaskempty = Partr.multiq_check_empty
 
 function wait()
@@ -1708,7 +1709,7 @@ function wait()
 
     # get the next task to run
     W = workqueue_for(Threads.threadid())
-    task = trypoptask(W)
+    task = trypoptask(W, false)
     if task === nothing
         # No tasks to run. If the current task is done, switch to the scheduler task
         # to run the thread sleep logic, so that this task's stack can be freed
@@ -1723,7 +1724,7 @@ function wait()
                 return yieldto(sched_task)
             end
         end
-        task = ccall(:jl_task_get_next, Ref{Task}, (Any, Any, Any), trypoptask_idle, W, checktaskempty)
+        task = ccall(:jl_task_get_next, Ref{Task}, (Any, Any, Any), trypoptask, W, checktaskempty)
     end
     set_next_task(task)
     return try_yieldto(ensure_rescheduled)
