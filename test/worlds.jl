@@ -927,3 +927,31 @@ const nestedunion_args = Any[Ref{Union{Int,Tuple{Int}}}(1)]
 @test nestedunion_caller(nestedunion_args) === 1
 nestedunion_f(::Ref{K}) where {K<:Union{Int,Tuple{Int}}} = 2
 @test nestedunion_caller(nestedunion_args) === 2
+
+unfinished_callee() = 1
+unfinished_middle() = @noinline unfinished_callee()
+unfinished_caller() = @noinline unfinished_middle()
+@test unfinished_middle() == 1
+let middle = Base.method_instance(unfinished_middle, ()), caller = Base.method_instance(unfinished_caller, ())
+    # Inference stores the backedges of a new `CodeInstance` before its edges. A method can
+    # change on another thread between the two.
+    unfinished = Base.Compiler.engine_reserve(caller, :unfinished)
+    Base.Compiler.add_backedge!(unfinished, nothing, middle)
+    @test !isdefined(unfinished, :edges)
+    @eval unfinished_callee() = 2 # invalidates `middle`, which has the unfinished caller
+    @test middle.cache.max_world < Base.get_world_counter()
+    Base.Compiler.engine_reject(Base.Compiler.NativeInterpreter(), unfinished)
+    @test @invokelatest(unfinished_caller()) == 2
+end
+
+unfinished_ambiguous(x::Int, y) = 1
+unfinished_ambiguous_caller() = unfinished_ambiguous(1, 1)
+@test unfinished_ambiguous_caller() == 1
+let callee = Base.method_instance(unfinished_ambiguous, (Int, Int)), caller = Base.method_instance(unfinished_ambiguous_caller, ())
+    # As above, for a new method that only makes a call ambiguous.
+    unfinished = Base.Compiler.engine_reserve(caller, :unfinished)
+    Base.Compiler.add_backedge!(unfinished, nothing, callee)
+    @eval unfinished_ambiguous(x, y::Int) = 2
+    Base.Compiler.engine_reject(Base.Compiler.NativeInterpreter(), unfinished)
+    @test_throws MethodError @invokelatest(unfinished_ambiguous_caller())
+end
