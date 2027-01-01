@@ -91,6 +91,72 @@ end
     end
 end
 
+@testset "rand from large integer StepRanges" begin
+    # The number of elements can exceed what the range's index type can represent.
+    # Membership is checked with BigInt to avoid the same overflow.
+    member = (r, x) -> begin
+        !isempty(r) || return false
+        a, b, s = BigInt(first(r)), BigInt(last(r)), BigInt(step(r))
+        return min(a, b) <= BigInt(x) <= max(a, b) && mod(BigInt(x) - a, s) == 0
+    end
+    for rng in (Xoshiro(1234), MersenneTwister(1234))
+        for T in (Int32, UInt32, Int64, UInt64, Int128, UInt128)
+            ranges = Any[
+                StepRange{T,T}(typemin(T), one(T), typemax(T)),
+                StepRange{T,T}(typemin(T), T(2), typemax(T)),
+                StepRange{T,T}(typemin(T), T(3), typemax(T) - one(T)),
+                StepRange{T,Int64}(typemax(T), -1, typemin(T)),
+                StepRange{T,Int64}(typemax(T), -2, typemin(T)),
+                StepRange{T,UInt8}(typemin(T), 0x01, typemax(T)),
+                StepRange{T,Bool}(typemin(T), true, typemax(T)),
+                StepRange{T,BigInt}(typemin(T), big(3), typemax(T)),
+                StepRange{T,BigInt}(typemax(T), big(-3), typemin(T)),
+                StepRange{T,T}(typemin(T), one(T), typemin(T)),
+                # A large step still describes a singleton range.
+                StepRange{T,BigInt}(typemin(T), big(2)^200, typemin(T) + one(T)),
+                StepRange{T,Int64}(one(T), 2, 11),
+                StepRange{T,Int64}(11, -2, one(T)),
+            ]
+            if T <: Signed
+                push!(ranges, StepRange{T,T}(typemin(T), one(T), zero(T)))
+                push!(ranges, StepRange{T,T}(typemin(T), one(T), -one(T)))
+                push!(ranges, StepRange{T,T}(zero(T), one(T), typemax(T)))
+                push!(ranges, StepRange{T,T}(typemax(T), typemin(T), typemin(T)))
+            end
+            for r in ranges
+                @test typeof(rand(rng, r)) === T
+                @test member(r, rand(rng, r))
+                @test typeof(rand(rng, r, 8)) === Vector{T}
+                @test all(y -> member(r, y), rand(rng, r, 8))
+                out = fill(zero(T), 3)
+                @test all(y -> member(r, y), rand!(rng, out, r))
+                @test member(r, rand(rng, Sampler(rng, r)))
+            end
+            @test rand(rng, StepRange{T,BigInt}(typemin(T), big(2)^200, typemin(T) + one(T))) === typemin(T)
+            @test_throws ArgumentError rand(rng, StepRange{T,Int64}(one(T), 1, zero(T)))
+            @test_throws ArgumentError rand(rng, StepRange{T,Int64}(zero(T), -1, one(T)))
+        end
+
+        # Preserved sampling for ranges whose indices do not overflow
+        r = 3:5:103
+        idx = [r[i] for i in rand(Xoshiro(42), 1:21, 20)]
+        @test rand(Xoshiro(42), r, 20) == idx
+
+        # Both halves of a full-width range should be sampled
+        full = StepRange{UInt64,UInt64}(0, 1, typemax(UInt64))
+        @test 50 < count(x -> x < 0x8000000000000000, rand(rng, full, 200)) < 150
+
+        # Descending range with two widely spaced elements
+        two = StepRange{Int64,BigInt}(typemax(Int64), -big(2)^64 + 1, typemin(Int64))
+        @test Set(rand(rng, two, 100)) == Set([typemin(Int64), typemax(Int64)])
+    end
+    # Ranges of BigInt elements keep their existing sampling behavior
+    for r in (big(-5):big(3):big(10), big(10):-big(3):big(-10))
+        expected = [r[i] for i in rand(Xoshiro(42), firstindex(r):lastindex(r), 10)]
+        @test rand(Xoshiro(42), r, 10) == expected
+    end
+end
+
 @test !any([(Random.maxmultiple(i)+i) > 0xFF for i in 0x00:0xFF])
 @test all([(Random.maxmultiple(i)+1) % i for i in 0x01:0xFF] .== 0)
 @test all([(Random.maxmultiple(i)+1+i) > 0xFF for i in 0x00:0xFF])

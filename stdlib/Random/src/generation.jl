@@ -463,6 +463,44 @@ function rand!(rng::AbstractRNG, x::BigInt, sp::SamplerBigInt)
 end
 
 
+## Random values from integer StepRanges whose length exceeds the index range
+
+const LargeStepRangeInteger = Int === Int64 ?
+    Union{Int64,UInt64,Int128,UInt128} :
+    Union{Int32,UInt32,Int64,UInt64,Int128,UInt128}
+
+struct SamplerLargeStepRange{T<:BitInteger,U<:BitUnsigned,SP} <: Sampler{T}
+    start::T
+    step::U
+    offsets::SP
+end
+
+function rand(rng::AbstractRNG, sp::SamplerLargeStepRange{T}) where {T}
+    k = rand(rng, sp.offsets)
+    return (unsigned(sp.start) + k * sp.step) % T
+end
+
+step_magnitude(s::Union{Bool,BitInteger}) = s < zero(s) ? zero(unsigned(s)) - unsigned(s) : unsigned(s)
+step_magnitude(s::BigInt) = abs(s)
+
+function Sampler(::Type{RNG}, r::StepRange{T,S}, n::Repetition) where
+        {RNG<:AbstractRNG,T<:LargeStepRangeInteger,S<:Union{Bool,BitInteger,BigInt}}
+    fi = firstindex(r)
+    li = lastindex(r)
+    if li < fi && !isempty(r)
+        # The number of indices overflowed. Sample zero-based offsets instead.
+        U = unsigned(T)
+        s = r.step
+        distance = s < zero(s) ? unsigned(r.start) - unsigned(r.stop) :
+                                 unsigned(r.stop) - unsigned(r.start)
+        magnitude = step_magnitude(s)
+        maxoffset = magnitude > distance ? zero(U) : div(distance, magnitude % U)
+        offsets = Sampler(RNG, zero(U):maxoffset, n)
+        return SamplerLargeStepRange{T,U,typeof(offsets)}(r.start, s % U, offsets)
+    end
+    return SamplerSimple(r, Sampler(RNG, fi:li, n))
+end
+
 ## random values from AbstractArray
 
 Sampler(::Type{RNG}, r::AbstractArray, n::Repetition) where {RNG<:AbstractRNG} =
