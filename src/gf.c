@@ -3104,7 +3104,7 @@ static int invalidate_mt_cache(jl_typemap_entry_t *oldentry, void *closure0) JL_
     return 1;
 }
 
-// End the validity of every entry in the leafcache at `max_world`, and empty it.
+// End the validity of every entry in the leafcache at `max_world` at the latest, and empty it.
 static void invalidate_leafcache(jl_methcache_t *mc, size_t max_world) JL_NOTSAFEPOINT
 {
     jl_genericmemory_t *leafcache = jl_atomic_load_relaxed(&mc->leafcache);
@@ -3113,7 +3113,9 @@ static void invalidate_leafcache(jl_methcache_t *mc, size_t max_world) JL_NOTSAF
         jl_value_t *entry = jl_genericmemory_ptr_ref(leafcache, i);
         if (entry) {
             while (entry != jl_nothing) {
-                jl_atomic_store_relaxed(&((jl_typemap_entry_t*)entry)->max_world, max_world);
+                // an entry that ended before must not hold in the worlds since
+                if (jl_atomic_load_relaxed(&((jl_typemap_entry_t*)entry)->max_world) == ~(size_t)0)
+                    jl_atomic_store_relaxed(&((jl_typemap_entry_t*)entry)->max_world, max_world);
                 entry = (jl_value_t*)jl_atomic_load_relaxed(&((jl_typemap_entry_t*)entry)->next);
             }
         }
