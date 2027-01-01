@@ -333,10 +333,6 @@ end
     @ensures length(v) <= @old(length(v)) + 1
 end
 
-@law push_pop_length_law(v::Vector{Int}, x::Int) = (stack_push!(v, x); stack_pop!(v)) begin
-    @ensures length(v) == @old(length(v))
-end
-
 # Helper: collect all invoked `(method_name, owner)` pairs in an IRCode
 function invoked_targets(ir::Compiler.IRCode)
     out = Tuple{Symbol, Any}[]
@@ -606,7 +602,7 @@ end
         @test c_dg.bc_true >= 1
     end
 
-    @testset "6. Modular @old postconditions, nothing-return @ensures, @modifies framing & @law" begin
+    @testset "6. Modular @old postconditions, nothing-return @ensures & @modifies framing" begin
         # 6a. Nothing-returning mutating function with `@modifies` + `@old` postcondition + `!isempty`
         r_push = verify(stack_push!, (Vector{Int}, Int))
         @test length(r_push.obligations) == 3
@@ -667,13 +663,6 @@ end
         @test_throws ContractDefinitionError Base.Experimental.Contracts._expand_contract_decl(
             @__MODULE__, LineNumberNode(1, :test),
             (:(vararg_mod_fn(xs::Vararg{Vector{Int}})), :(begin @modifies xs end)), true)
-
-        # 6e. `@law` thin check-only sugar (never assumed by codegen!)
-        r_law = verify(push_pop_length_law, (Vector{Int}, Int))
-        @test all(o -> o.status === :proved, r_law.obligations)
-        m_law = which(push_pop_length_law, (Vector{Int}, Int))
-        @test contract_of(m_law).is_law == true
-        @test ContractsPass._trusted_contract_of(m_law) === nothing
     end
 
 end

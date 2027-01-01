@@ -20,7 +20,7 @@ module Contracts
 
 using Base: Meta, code_ircode_by_type, Compiler
 
-export @contract, @axiom, @law, @requires, @ensures, @modifies, @old,
+export @contract, @axiom, @requires, @ensures, @modifies, @old,
        @code_verified, @test_verified, disjoint,
        ContractDefinitionError, ClauseMeta, ContractMetadata,
        contract_of, inherited_contracts,
@@ -166,7 +166,6 @@ struct ContractMetadata
     inherit::Bool
     inherit_reason::String
     is_axiom::Bool
-    is_law::Bool
     file::Symbol
     line::Int
     has_self_param::Bool       # true if predicates take callable `self` as leading arg
@@ -181,9 +180,8 @@ _contract_for(@nospecialize(::Type)) = nothing
 """
     contract_of(m::Method; world::Union{UInt, Nothing}=nothing) -> Union{ContractMetadata, Nothing}
 
-Return the **own** `ContractMetadata` attached to `m` (via `@contract`, `@axiom`,
-or `@law`), or `nothing`. Pass `world` when querying from compiler inference at a
-specific world age.
+Return the **own** `ContractMetadata` attached to `m` (via `@contract` or `@axiom`),
+or `nothing`. Pass `world` when querying from compiler inference at a specific world age.
 """
 function contract_of(m::Method; world::Union{UInt, Nothing}=nothing)
     ax = world === nothing ? _axiom_for(m.sig) : Base.invoke_in_world(world, _axiom_for, m.sig)
@@ -598,45 +596,13 @@ macro ensures(args...)
 end
 
 macro modifies(args...)
-    throw(ContractDefinitionError("`@modifies` must be used inside `@contract`, `@axiom`, or `@law`",
+    throw(ContractDefinitionError("`@modifies` must be used inside `@contract` or `@axiom`",
                                   __source__.file === nothing ? :none : __source__.file, __source__.line))
 end
 
 macro old(args...)
     throw(ContractDefinitionError("`@old` must be used inside an `@ensures` clause",
                                   __source__.file === nothing ? :none : __source__.file, __source__.line))
-end
-
-"""
-    @law name(args...) [where ...] = body begin
-        @requires ...
-        @ensures ...
-    end
-
-Define a named check-only algebraic/relational law as an ordinary Julia function
-together with a check-only `@contract` (`is_law = true`). Codegen never assumes
-`@law` contracts, so laws can safely relate arbitrary `Base` or cross-package
-operations without type piracy or invalidation hazards.
-"""
-macro law(def_expr, block_expr)
-    file = __source__.file === nothing ? :none : __source__.file
-    line = __source__.line
-    sig_expr = if Meta.isexpr(def_expr, :(=)) && length(def_expr.args) == 2
-        lhs = def_expr.args[1]
-        lhs_nw, _ = _strip_where(lhs)
-        Meta.isexpr(lhs_nw, :call) || throw(ContractDefinitionError(
-            "`@law` expects a function definition before the clause block, e.g. `@law f(x::Int) = g(x) begin @ensures ... end`",
-            file, line))
-        lhs
-    elseif Meta.isexpr(def_expr, :function) && length(def_expr.args) == 2
-        def_expr.args[1]
-    else
-        throw(ContractDefinitionError(
-            "`@law` expects a function definition followed by a clause block",
-            file, line))
-    end
-    contract_expr = _expand_contract_decl(__module__, __source__, (sig_expr, block_expr), false; is_law=true)
-    return Expr(:block, esc(def_expr), contract_expr)
 end
 
 """
@@ -668,11 +634,10 @@ macro axiom(sig_expr, block_expr)
     return _expand_contract_decl(__module__, __source__, (sig_expr, block_expr), true)
 end
 
-function _expand_contract_decl(mod::Module, src::LineNumberNode, raw_args::Tuple, is_axiom::Bool;
-                               is_law::Bool=false)
+function _expand_contract_decl(mod::Module, src::LineNumberNode, raw_args::Tuple, is_axiom::Bool)
     file = src.file === nothing ? :none : src.file
     line = src.line
-    tag_name = is_axiom ? "@axiom" : (is_law ? "@law" : "@contract")
+    tag_name = is_axiom ? "@axiom" : "@contract"
 
     inherit = true
     inherit_reason = ""
@@ -774,7 +739,7 @@ function _expand_contract_decl(mod::Module, src::LineNumberNode, raw_args::Tuple
     modifies_idxs = nothing
     helper_defs = Any[]
     uid = _deterministic_id(mod, sig_expr, file)
-    pfx = is_axiom ? "axiom" : (is_law ? "law" : "contract")
+    pfx = is_axiom ? "axiom" : "contract"
 
     for st in stmts
         st isa LineNumberNode && continue
@@ -853,7 +818,7 @@ function _expand_contract_decl(mod::Module, src::LineNumberNode, raw_args::Tuple
 
     modifies_tuple = modifies_idxs === nothing ? nothing : Tuple(sort!(modifies_idxs))
     meta = ContractMetadata(func_name, mod, Tuple(req_metas), Tuple(ens_metas),
-                            modifies_tuple, inherit, inherit_reason, is_axiom, is_law,
+                            modifies_tuple, inherit, inherit_reason, is_axiom,
                             file, line, has_self_param)
 
     decl_sig_expr = _wrap_where(Expr(:curly, :Tuple, head_type_expr, arg_types...), where_params)

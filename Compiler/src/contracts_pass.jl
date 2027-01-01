@@ -51,8 +51,6 @@ function _trusted_contract_of(m::Method; world::Union{UInt, Nothing}=nothing)
     cmod === nothing && return nothing
     cmeta = cmod.contract_of(m; world=world)
     cmeta === nothing && return nothing
-    # Check-only `@law`s are NEVER assumed by codegen
-    cmeta.is_law && return nothing
     # Ignore foreign `@contract`s in codegen (must share root module with `m`, unless `@axiom`)
     if !cmeta.is_axiom && Base.moduleroot(cmeta.mod) !== Base.moduleroot(m.module)
         return nothing

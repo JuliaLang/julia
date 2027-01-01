@@ -3071,9 +3071,9 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
         if mi.def isa Method
             cm = mi.def::Method
             cmeta = cmod.contract_of(cm; world=world)
-            # In codegen mode, ignore check-only `@law`s and foreign `@contract`s
-            if for_codegen && cmeta !== nothing &&
-               (cmeta.is_law || (!cmeta.is_axiom && Base.moduleroot(cmeta.mod) !== Base.moduleroot(cm.module)))
+            # In codegen mode, ignore foreign `@contract`s (must share root module with `cm`)
+            if for_codegen && cmeta !== nothing && !cmeta.is_axiom &&
+               Base.moduleroot(cmeta.mod) !== Base.moduleroot(cm.module)
                 cmeta = nothing
             end
             if cmeta !== nothing
@@ -3654,9 +3654,8 @@ function _analyze_ircode(ir::IRCode, m::Union{Method, Nothing}, argtypes::Tuple,
     entry_state = FactState(arg_names)
     own_meta = own_meta_override !== nothing ? own_meta_override :
                (m !== nothing ? cmod.contract_of(m; world=world) : nothing)
-    if for_codegen && own_meta !== nothing &&
-       (own_meta.is_law || (!own_meta.is_axiom && m !== nothing &&
-                            Base.moduleroot(own_meta.mod) !== Base.moduleroot(m.module)))
+    if for_codegen && own_meta !== nothing && !own_meta.is_axiom && m !== nothing &&
+       Base.moduleroot(own_meta.mod) !== Base.moduleroot(m.module)
         own_meta = nothing
     end
     ingested_own_requires = false
@@ -4153,7 +4152,7 @@ function _verify_modifies(ir::IRCode, own_meta, stmt_states::Dict{Int, FactState
                Base.moduleroot(cmeta.mod) !== Base.moduleroot(cm.module)
                 cmeta = nothing
             end
-            (cmeta !== nothing && !cmeta.is_law && cmeta.modifies !== nothing) || return false
+            (cmeta !== nothing && cmeta.modifies !== nothing) || return false
 
             raw_params = Base.unwrap_unionall(mi.specTypes).parameters
             c_callee_argtypes = Tuple(raw_params[2:end])
@@ -4328,7 +4327,7 @@ function _verify_impl(@nospecialize(f), @nospecialize(argtypes::Tuple);
             end
         end
 
-        # 3. Verify own `@modifies` framing clause (for untrusted `@contract` / `@law`; `@axiom` is trusted)
+        # 3. Verify own `@modifies` framing clause (for untrusted `@contract`; `@axiom` is trusted)
         if own_meta !== nothing && own_meta.modifies !== nothing
             mod_ok = own_meta.is_axiom || _verify_modifies(ir, own_meta, stmt_states, world; for_codegen=for_codegen)
             mod_desc = isempty(own_meta.modifies) ? "`@modifies ()`" :
