@@ -171,8 +171,7 @@ JL_DLLEXPORT void jl_push_newly_inferred(jl_value_t* ci)
         uint8_t tag_newly_inferred = jl_atomic_load_relaxed(&jl_tag_newly_inferred_enabled);
         if (tag_newly_inferred) {
             jl_method_instance_t *mi = jl_get_ci_mi((jl_code_instance_t*)ci);
-            uint8_t miflags = jl_atomic_load_relaxed(&mi->flags);
-            jl_atomic_store_relaxed(&mi->flags, miflags | JL_MI_FLAGS_MASK_PRECOMPILED);
+            jl_atomic_fetch_or_relaxed(&mi->flags, JL_MI_FLAGS_MASK_PRECOMPILED);
         }
     }
     JL_LOCK(&newly_inferred_mutex);

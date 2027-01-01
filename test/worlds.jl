@@ -663,6 +663,110 @@ let world = Base.get_world_counter()
     @test Core.eval(dst, :x) == 1
 end
 
+# Three tests share this source: two of them run it in a new process.
+const visit_entries_source = """
+    visit_entries(f, table) = nothing
+    visit_entries(f, entry::Core.TypeMapEntry) = (f(entry); visit_entries(f, entry.next))
+    visit_entries(f, table::Core.TypeMapLevel) =
+        foreach(i -> isdefined(table, i) && visit_entries(f, getfield(table, i)), 1:nfields(table))
+    visit_entries(f, table::Memory{Any}) =
+        foreach(i -> isassigned(table, i) && visit_entries(f, table[i]), eachindex(table))
+    function valid_targets()
+        targets = Base.IdSet{Any}()
+        for table in (Core.methodtable.cache.cache, Core.methodtable.cache.leafcache)
+            visit_entries(entry -> entry.max_world == typemax(UInt) && push!(targets, entry.func), table)
+        end
+        return targets
+    end
+    """
+include_string(@__MODULE__, visit_entries_source)
+
+module GenericThenCompiled
+macro pair(x)
+    return (x, 1)
+end
+const pair_macro = var"@pair"
+end
+@testset "compiled code ends the dispatch entries of the generic version" begin
+    (; pair_macro) = GenericThenCompiled
+    args = (LineNumberNode(1), Main, 2)
+    # a macro is not inferred before a call, so it runs through its generic version
+    @test Base.inferencebarrier(pair_macro)(args...) == (2, 1)
+    generic = only(methods(pair_macro)).unspecialized
+    @test generic in valid_targets()
+    @test generic.flags & 0x10 != 0
+    mi = Base.method_instance(pair_macro, typeof(args))
+    code = Base.Compiler.typeinf_ext_toplevel(mi, Base.get_world_counter(), Base.Compiler.SOURCE_MODE_ABI)
+    @test code isa Core.CodeInstance
+    @test !(generic in valid_targets())
+    @test generic.flags & 0x10 == 0
+    @test Base.inferencebarrier(pair_macro)(args...) == (2, 1)
+end
+
+@testset "a system image marks the generic versions that its dispatch cache holds" begin
+    script = """
+        $visit_entries_source
+        targets = valid_targets()
+        generic = Base.IdSet{Any}()
+        Base.visit(method -> isdefined(method, :unspecialized) && push!(generic, method.unspecialized), Core.methodtable)
+        held = intersect(generic, targets)
+        marked = filter(mi -> mi.flags & 0x10 != 0, generic)
+        println(length(held), " ", length(setdiff(held, marked)), " ", length(setdiff(marked, held)))
+        """
+    held, unmarked, stale = parse.(Int, split(read(`$(Base.julia_cmd()) --startup-file=no -e $script`, String)))
+    @test held > 0
+    @test unmarked == 0
+    @test stale < held
+end
+
+@testset "a search ends an entry whose store is in progress" begin
+    script = """
+        $visit_entries_source
+        module Work end
+        const numbers = 1:50
+        const macros = map(i -> Core.eval(Work, :(macro \$(Symbol(:m, i))(x); (x, \$i); end)), numbers)
+        # the owner keeps this code out of the calls below, which then run the generic version
+        const sources = [only(code_typed(f, (LineNumberNode, Module, Int)))[1] for f in macros]
+        const codes = map(macros, sources) do f, source
+            mi = Base.method_instance(f, (LineNumberNode, Module, Int))
+            code = Core.CodeInstance(mi, :other_owner, source.rettype, Any, nothing, nothing, Int32(0), source.min_world,
+                typemax(UInt), zero(UInt32), nothing, source.debuginfo, source.edges)
+            @ccall jl_mi_cache_insert(mi::Any, code::Any)::Cvoid
+            @ccall jl_add_codeinsts_to_jit(Any[code]::Any, Any[source]::Any)::Cvoid
+            code
+        end
+        const turn, finished = Threads.Atomic{Int}(0), Threads.Atomic{Bool}(false)
+        lock_world(held) = while !finished[]
+            # this holds the lock that a store needs to extend its entry
+            @ccall jl_promote_cis_to_current(held::Ptr{Any}, length(held)::Csize_t, Base.get_world_counter()::Csize_t)::Cvoid
+            Libc.systemsleep(0.001) # the others get a turn
+        end
+        is_marked(method) = isdefined(method, :unspecialized) && method.unspecialized.flags & 0x10 != 0
+        function search(i)
+            method = only(methods(macros[i]))
+            deadline = time() + 120
+            while turn[] < i || !is_marked(method)
+                time() < deadline || error("no entry of macro ", i, " has the mark")
+                GC.safepoint()
+            end
+            @ccall jl_add_codeinsts_to_jit(Any[codes[i]]::Any, Any[sources[i]]::Any)::Cvoid
+        end
+        foreach(precompile, (lock_world, search), ((Vector{Any},), (Int,)))
+        holder = Threads.@spawn lock_world(fill!(Vector{Any}(undef, 10^6), codes[1]))
+        searcher = Threads.@spawn foreach(search, numbers)
+        for i in numbers
+            turn[] = i
+            Base.invokelatest(macros[i], LineNumberNode(1), Main, "not an Int")
+        end
+        wait(searcher)
+        finished[] = true
+        wait(holder)
+        targets = valid_targets()
+        print(count(f -> only(methods(f)).unspecialized in targets, macros))
+        """
+    @test read(`$(Base.julia_cmd()) --startup-file=no -t4 -e $script`, String) == "0"
+end
+
 # issue #59429 - world age semantics with toplevel in macros
 module M59429
 using Test
