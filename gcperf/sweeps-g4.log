@@ -1,0 +1,69 @@
+envelope-08-s1 cimmix foreign=0.07 peak=430 ok
+envelope-10-s1 cimmix foreign=0.09 peak=630 ok
+envelope-03-s1 stock foreign=0.04 peak=957 15% of CPU time on slow cores
+envelope-03-s1 stock foreign=0.01 peak=957 14% of CPU time on slow cores
+envelope-03-s1 stock foreign=0.09 peak=956 10% of CPU time on slow cores
+envelope-02-s1 stock foreign=0.12 peak=686 ok
+envelope-06-s1 sticky foreign=0.10 peak=1142 ok
+envelope-11-s1 cimmix foreign=0.12 peak=981 ok
+envelope-05-s1 sticky foreign=0.10 peak=669 ok
+envelope-01-s1 stock foreign=0.00 peak=512 ok
+envelope-00-s1 stock foreign=0.00 peak=413 ok
+envelope-07-s1 sticky foreign=0.18 peak=1938 ok
+envelope-09-s1 cimmix foreign=0.12 peak=499 ok
+envelope-04-s1 sticky foreign=0.08 peak=498 ok
+envelope-02-s2 stock foreign=0.01 peak=682 ok
+envelope-10-s2 cimmix foreign=0.11 peak=626 ok
+envelope-03-s2 stock foreign=0.11 peak=953 6% of CPU time on slow cores
+envelope-03-s2 stock foreign=0.00 peak=950 14% of CPU time on slow cores
+envelope-03-s2 stock foreign=0.07 peak=954 27% of CPU time on slow cores
+envelope-07-s2 sticky foreign=0.12 peak=1933 ok
+envelope-06-s2 sticky foreign=0.13 peak=1133 ok
+envelope-05-s2 sticky foreign=0.08 peak=675 ok
+envelope-00-s2 stock foreign=0.00 peak=414 ok
+envelope-11-s2 cimmix foreign=0.09 peak=935 6% of CPU time on slow cores
+envelope-11-s2 cimmix foreign=0.00 peak=873 ok
+envelope-09-s2 cimmix foreign=0.15 peak=498 ok
+envelope-08-s2 cimmix foreign=0.10 peak=428 ok
+envelope-01-s2 stock foreign=0.12 peak=519 ok
+envelope-04-s2 sticky foreign=0.09 peak=506 ok
+envelope-09-s3 cimmix foreign=0.08 peak=493 ok
+envelope-01-s3 stock foreign=0.13 peak=519 ok
+envelope-11-s3 cimmix foreign=0.08 peak=899 ok
+envelope-08-s3 cimmix foreign=0.10 peak=430 ok
+envelope-00-s3 stock foreign=0.00 peak=412 ok
+envelope-07-s3 sticky foreign=0.10 peak=1928 ok
+envelope-06-s3 sticky foreign=0.11 peak=1129 ok
+envelope-05-s3 sticky foreign=0.10 peak=676 ok
+envelope-04-s3 sticky foreign=0.16 peak=501 ok
+envelope-10-s3 cimmix foreign=0.08 peak=625 ok
+envelope-02-s3 stock foreign=0.00 peak=678 ok
+envelope-03-s3 stock foreign=0.02 peak=951 16% of CPU time on slow cores
+envelope-03-s3 stock foreign=0.13 peak=951 16% of CPU time on slow cores
+envelope-03-s3 stock foreign=0.00 peak=951 6% of CPU time on slow cores
+envelope-11-s4 cimmix foreign=0.07 peak=933 ok
+envelope-03-s4 stock foreign=0.09 peak=953 ok
+envelope-07-s4 sticky foreign=0.16 peak=1926 ok
+envelope-01-s4 stock foreign=0.00 peak=520 ok
+envelope-04-s4 sticky foreign=0.10 peak=499 ok
+envelope-02-s4 stock foreign=0.08 peak=682 ok
+envelope-06-s4 sticky foreign=0.17 peak=1128 ok
+envelope-08-s4 cimmix foreign=0.07 peak=425 ok
+envelope-10-s4 cimmix foreign=0.08 peak=624 ok
+envelope-05-s4 sticky foreign=0.11 peak=673 ok
+envelope-09-s4 cimmix foreign=0.08 peak=497 ok
+envelope-00-s4 stock foreign=0.00 peak=413 ok
+envelope-05-s5 sticky foreign=0.09 peak=684 ok
+envelope-10-s5 cimmix foreign=0.10 peak=633 ok
+envelope-03-s5 stock foreign=0.10 peak=953 12% of CPU time on slow cores
+envelope-03-s5 stock foreign=0.00 peak=954 6% of CPU time on slow cores
+envelope-03-s5 stock foreign=0.15 peak=953 16% of CPU time on slow cores
+envelope-02-s5 stock foreign=0.00 peak=678 ok
+envelope-00-s5 stock foreign=0.09 peak=415 ok
+envelope-06-s5 sticky foreign=0.17 peak=1132 ok
+envelope-04-s5 sticky foreign=0.06 peak=497 ok
+envelope-08-s5 cimmix foreign=0.09 peak=430 ok
+envelope-07-s5 sticky foreign=0.13 peak=1936 ok
+envelope-11-s5 cimmix foreign=0.10 peak=881 ok
+envelope-09-s5 cimmix foreign=0.08 peak=500 ok
+envelope-01-s5 stock foreign=0.00 peak=518 ok

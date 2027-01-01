@@ -9,6 +9,9 @@ import analyze as A, build_site as B, mac, mmu
 HERE = B.HERE
 ARMS, FIVE = B.ARMS, ["go", "v8", *B.ARMS]
 RAW = sys.argv[1] if len(sys.argv) > 1 else HERE + "/raw-sweeps"
+# run_sweeps.py --suite envelope --gcthreads 4 --no-keeper --out raw-sweeps-g4: as on Linux. Replaces that suite.
+# The busy thread lengthens ConcurrentImmix's pauses, see crosscheck/mac-finalmark.md.
+ENVELOPE = RAW + "-g4"
 
 
 def arrival(d, p):
@@ -66,7 +69,8 @@ def val(ts, f):
 
 def main():
     B.val = val  # medians, where build_site.py takes the first run
-    dirs = sorted(d for d in glob.glob(RAW + "/*") if os.path.exists(d + "/trial.json") and ".rejected" not in d)
+    dirs = [d for d in glob.glob(RAW + "/*") if not (os.path.isdir(ENVELOPE) and "/envelope-" in d)] + glob.glob(ENVELOPE + "/*")
+    dirs = sorted(d for d in dirs if os.path.exists(d + "/trial.json") and ".rejected" not in d)
     with concurrent.futures.ProcessPoolExecutor(int(os.environ.get("JOBS", mac.CORES))) as pool:
         recs = list(pool.map(one, dirs))
     good = [r for r in recs if not r["rejected"]]
@@ -116,7 +120,7 @@ def main():
                     cpu=val(ts, lambda t: t["cpu"]), slow=val(ts, lambda t: 100 * (1 - t["cpu_fast"] / t["cpu"])), stall=val(ts, lambda t: t["stall"])[0], least=[val(ts, lambda t, i=i: t["least"][i]) for i in range(len(mmu.WINDOWS_MS))],
                     full=min(full) if full else None, runs=len(ts)))
     slow = [r["slow"] for r in good if r["suite"] in ("service", "load", "envelope", "trigger")]
-    out["quality"] = dict(trials=len(good), rejected=[dict(id=r["id"], arm=r["arm"], why=r["rejected"], gib=r.get("gib")) for r in recs if r["rejected"]], retried=len(glob.glob(RAW + "/*.rejected*")),
+    out["quality"] = dict(trials=len(good), rejected=[dict(id=r["id"], arm=r["arm"], why=r["rejected"], gib=r.get("gib")) for r in recs if r["rejected"]], retried=len(glob.glob(RAW + "/*.rejected*") + glob.glob(ENVELOPE + "/*.rejected*")),
                           slow=100 * max(slow, default=0), spill=sum(bool(r.get("spill")) for r in good), foreign=max((r["foreign"] for r in good), default=0))
     with open(HERE + "/site-mmu/sweeps.js", "w") as f:
         f.write("window.S=" + json.dumps(out, separators=(",", ":")) + ";\n")
