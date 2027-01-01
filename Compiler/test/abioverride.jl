@@ -64,3 +64,37 @@ end
 
 @test contains(repr(new_ci), "ABI Overridden")
 @test invoke(myplus, new_ci, 10) == 11
+
+# Self-invoking an ABIOverride CodeInstance must call using the overridden ABI,
+# and a native-owned ABIOverride invoking its underlying MethodInstance must not
+# treat it as a self-invoke.
+@noinline abirec(x::Int, y::Int) = x <= 0 ? y : 1 + abirec(x - 1, y)
+@noinline abirec_src(x::Int) = x <= 0 ? 10 : 1 + abirec(x - 1, 10)
+let
+    mi = only(Base.method_instances(abirec, (Int, Int), Base.get_world_counter()))
+    src = only(code_typed(abirec_src, (Int,)))[1]
+    rec_ci = Core.CodeInstance(Core.ABIOverride(Tuple{typeof(abirec), Int}, mi),
+        SecondArgConstOverride(10), src.rettype, Any, nothing, nothing, Int32(0),
+        src.min_world, typemax(UInt), UInt32(0), nothing, src.debuginfo, src.edges)
+    idx = findfirst(s -> isexpr(s, :invoke), src.code)
+    @assert idx !== nothing
+    src.code[idx] = Expr(:invoke, rec_ci, abirec, src.code[idx].args[3])
+    ccall(:jl_mi_cache_insert, Cvoid, (Any, Any), mi, rec_ci)
+    ccall(:jl_add_codeinsts_to_jit, Cvoid, (Any, Any), Any[rec_ci], Any[src])
+    @test invoke(abirec, rec_ci, 3) == 13
+end
+
+@noinline abinative(x::Int, y::Int) = x + y
+@noinline abinative_src(x::Int) = abinative(x, 10)
+let
+    mi = only(Base.method_instances(abinative, (Int, Int), Base.get_world_counter()))
+    src = only(code_typed(abinative_src, (Int,)))[1]
+    idx = findfirst(s -> isexpr(s, :invoke), src.code)
+    @assert idx !== nothing
+    src.code[idx] = Expr(:invoke, mi, abinative, Core.Argument(2), 10)
+    global nat_ci = Core.CodeInstance(Core.ABIOverride(Tuple{typeof(abinative), Int}, mi),
+        nothing, src.rettype, Any, nothing, nothing, Int32(0),
+        src.min_world, typemax(UInt), UInt32(0), nothing, src.debuginfo, src.edges)
+    ccall(:jl_add_codeinsts_to_jit, Cvoid, (Any, Any), Any[nat_ci], Any[src])
+    @test invoke(abinative, nat_ci, 5) == 15
+end

@@ -120,6 +120,17 @@ let (ci, _) = foreign_ci(M4.sp, (Vector,), M4.sp)
     @test_throws "Failed to invoke or compile external codeinst" oc([1])
 end
 
+# A foreign CodeInstance calling the native method of the same MethodInstance
+# must not be compiled as a self-recursive call.
+module M5
+    @noinline foo(n::Int) = n + 1
+    bar(n::Int) = n == 0 ? 0 : 100 + foo(n - 1)
+end
+let (ci, source) = foreign_ci(M5.foo, (Int,), M5.bar)
+    ccall(:jl_add_codeinsts_to_jit, Cvoid, (Any, Any), Any[ci], Any[source])
+    @test invoke(M5.foo, ci, 3) == 103
+end
+
 # When runtime dispatch caches compiled code onto an exact-signature
 # MethodInstance by copying it from the widened compileable MethodInstance
 # (`copy_to_mi_cache`), a specsig specptr must not be adopted: it is ABI'd to

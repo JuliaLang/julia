@@ -2276,6 +2276,7 @@ public:
     jl_noaliascache_t aliasscope_cache;
     jl_aliascache_t alias_cache;
     jl_method_instance_t *linfo = NULL;
+    jl_code_instance_t *codeinst = NULL;
     jl_value_t *rettype = NULL;
     jl_code_info_t *source = NULL;
     jl_array_t *code = NULL;
@@ -6552,8 +6553,14 @@ static jl_cgval_t emit_invoke(jl_codectx_t &ctx, const jl_cgval_t &lival, ArrayR
             return jl_cgval_t();
         }
         assert(jl_is_method_instance(mi));
-        if (mi == ctx.linfo) {
-            // handle self-recursion specially (TODO: assuming ci is a valid invoke for mi?)
+        auto is_native = [mi](jl_code_instance_t *c) JL_NOTSAFEPOINT {
+            return c == nullptr || (c->owner == jl_nothing && c->def == (jl_value_t*)mi);
+        };
+        bool is_self_invoke = ci && ctx.codeinst
+            ? ci == (jl_value_t*)ctx.codeinst
+            : mi == ctx.linfo && is_native((jl_code_instance_t*)ci) && is_native(ctx.codeinst);
+        if (is_self_invoke) {
+            // handle self-recursion specially
             Function *f = ctx.f;
             FunctionType *ft = f->getFunctionType();
             if (ft == ctx.types().T_jlfunc) {
@@ -6568,7 +6575,9 @@ static jl_cgval_t emit_invoke(jl_codectx_t &ctx, const jl_cgval_t &lival, ArrayR
                 unsigned return_roots = 0;
                 jl_returninfo_t::CallingConv cc = jl_returninfo_t::CallingConv::Boxed;
                 StringRef protoname = f->getName();
-                result = emit_call_specfun_other(ctx, mi, ctx.rettype, protoname, argv, nargs, &cc, &return_roots, rt);
+                result = ctx.codeinst
+                    ? emit_call_specfun_other(ctx, ctx.codeinst, protoname, argv, nargs, &cc, &return_roots, rt)
+                    : emit_call_specfun_other(ctx, mi, ctx.rettype, protoname, argv, nargs, &cc, &return_roots, rt);
             }
             handled = true;
         }
@@ -9563,6 +9572,7 @@ static jl_llvm_functions_t
 
     ctx.module = jl_is_method(lam->def.method) ? lam->def.method->module : lam->def.module;
     ctx.linfo = lam;
+    ctx.codeinst = codeinst;
     ctx.name = name_from_method_instance(lam);
     size_t nreq = src->nargs;
     int va = src->isva;
