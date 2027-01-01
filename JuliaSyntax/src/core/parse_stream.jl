@@ -489,7 +489,7 @@ function peek_token(stream::ParseStream, n::Integer=1;
     end
     i = _lookahead_index(stream, n, skip_newlines)
     if !skip_whitespace
-        i = stream.lookahead_index
+        i = stream.lookahead_index + n - 1
     end
     return @inbounds stream.lookahead[i]
 end
@@ -513,7 +513,7 @@ function peek_full_token(stream::ParseStream, n::Integer=1;
     end
     i = _lookahead_index(stream, n, skip_newlines)
     if !skip_whitespace
-        i = stream.lookahead_index
+        i = stream.lookahead_index + n - 1
     end
     t = stream.lookahead[i]
 
