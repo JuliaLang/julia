@@ -1,0 +1,12 @@
+diff --git a/src/plan/concurrent/immix/global.rs b/src/plan/concurrent/immix/global.rs
+index 885b6f974..931e63a82 100644
+--- a/src/plan/concurrent/immix/global.rs
++++ b/src/plan/concurrent/immix/global.rs
+@@ -525,6 +525,7 @@ impl<VM: VMBinding> ConcurrentPlan for ConcurrentImmix<VM> {
+ 
+     fn on_concurrent_work_interrupted(&self) {
+         assert!(!self.unfinished_concurrent_marking.load(Ordering::SeqCst));
++        crate::scheduler::trace::emit(23, 0, 0); // the Concurrent bucket is about to be disabled
+         // A pause is requested when we are doing concurrent marking.
+         // Set concurrent bucket as disabled now. Later (during collection scheduling),
+         // we will move all the remaining work to a STW bucket and continue.

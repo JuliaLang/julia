@@ -86,3 +86,16 @@ Predicted for Linux, where 74% of cycles are of that kind: the first worker most
 ## Time outside the live trees (measured, `mac-outside.py`, 64 cycles)
 
 29 ns per object in the trees and 56 ns outside, against 48 and 181 on Linux. Outside the trees: 136 ms per cycle, 2.42 M objects, which includes tree blocks that were split between packets.
+
+## Correction: cut cycles and the time of the request
+
+The rule above, that a cycle is cut when the first worker wakes after the request, was refuted on Linux. Long head starts were cut there too.
+
+Proposed reason: REQUEST is logged too late. `GCTrigger::request` first disables the bucket, then `make_request` takes the workers' lock, and only then is the event logged (read from code). Workers that are just waking hold that lock in turn, and more workers hold it longer.
+
+- Measured with an event just before the bucket is disabled (`mac-disable.patch`, `mac-disable.py`, 324 cycles, none cut): REQUEST is logged 0.2 us later at the median, and up to 18.8 us later.
+- Measured on existing traces (`mac-empty.py`, 3,270 cycles): a worker woke before REQUEST and parked without a packet in 12 of 13 cut cycles, and in 0 of 3,257 others. Root packets were waiting then, so the bucket was already closed to it.
+
+Prediction for Linux, with 4 GC threads above all: the same pattern in nearly all cut cycles with a long head start. With `mac-disable.patch`, those cycles have a short or negative head start over the disabling, and a long lag until REQUEST.
+
+Not shown: this link on a cut cycle with the new event, because the Mac had none in those runs.
