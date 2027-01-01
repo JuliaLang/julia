@@ -477,6 +477,27 @@ let src = code_typed1((Bool, Any,)) do cnd, a
     @test count(iscall((src, setfield!)), src.code) == 1
 end
 
+# conditional stores in a loop
+let src = code_typed1((Int,)) do n
+        r = Ref{Any}()
+        r[] = 0
+        for i in 1:n
+            isodd(i) && (r[] = (r[]::Int) + i)
+        end
+        return r[]
+    end
+    @test is_scalar_replaced(src)
+end
+let src = code_typed1((Int,)) do n
+        r = Ref{Any}()
+        for i in 1:n
+            isodd(i) && (r[] = i)
+        end
+        return r[] # undefined for `n < 1`
+    end
+    @test count(isnew, src.code) == 1
+end
+
 callit(f, args...) = f(args...)
 function isdefined_elim()
     local arr::Vector{Any}
@@ -1583,6 +1604,60 @@ let src = code_typed1(mut50285, Tuple{Bool, Int, Float64})
     @test count(isnew, src.code) == 0
     @test count(iscall((src, typeassert)), src.code) == 0
 end
+
+# The inserted phi nodes can use each other, and do so in a cycle if there is a loop
+function mut_loop50285(bs, x, y)
+    z = Ref{Any}(x)
+    for b in bs
+        if b
+            z[] = y
+        end
+    end
+    z[]::Union{Float64, Int}
+end
+
+function mut_seq50285(b1, b2, x, y)
+    z = Ref{Any}(x)
+    if b1
+        z[] = y
+    end
+    if b2
+        z[] = y
+    end
+    z[]::Union{Float64, Int}
+end
+
+@testset "#50285: types of inserted phi nodes that use each other" begin
+    let src = code_typed1(mut_loop50285, Tuple{Vector{Bool}, Int, Float64})
+        @test count(isnew, src.code) == 0
+        @test count(iscall((src, typeassert)), src.code) == 0
+    end
+    @test mut_loop50285([false, true, false], 1, 2.0) === 2.0
+    @test mut_loop50285([false, false], 1, 2.0) === 1
+
+    let src = code_typed1(mut_seq50285, Tuple{Bool, Bool, Int, Float64})
+        @test count(isnew, src.code) == 0
+        @test count(iscall((src, typeassert)), src.code) == 0
+    end
+    @test mut_seq50285(false, true, 1, 2.0) === 2.0
+    @test mut_seq50285(false, false, 1, 2.0) === 1
+end
+
+# The declared type of the field is a `TypeVar` here, which must not become the type of a phi node
+mutable struct MutTypeVar50285{T}
+    x::T
+end
+function mut_typevar50285(b1, b2, @nospecialize(x), @nospecialize(y))
+    z = MutTypeVar50285(x)
+    b1 && setfield!(z, :x, y)
+    b2 && setfield!(z, :x, y)
+    return z.x
+end
+let src = code_typed1(mut_typevar50285, Tuple{Bool, Bool, Any, Any})
+    @test all(@nospecialize(t) -> !isa(t, TypeVar), src.ssavaluetypes)
+end
+@test mut_typevar50285(true, false, 1, 2) === 2
+@test mut_typevar50285(false, false, 1, 2) === 1
 
 # Test that we can eliminate new{typeof(x)}(x)
 @eval struct TParamTypeofTest1{T}
@@ -2773,3 +2848,25 @@ end
     end
     return y
 end.code)
+
+# If `new` leaves the field undefined, SROA walks back through the catch block, which has the
+# virtual predecessor 0. The body of the `try` does not store to the object.
+@inline parse_in_try(s) = (try; parse(Int, s); catch; end; nothing)
+@test !any(isnew, code_typed1((String, Bool)) do s, c
+    r = Ref{Any}()
+    c ? (r[] = 5) : (r[] = 6)
+    parse_in_try(s)
+    return r[]
+end.code)
+# the same in a loop
+function last_odd_with_try(n)
+    r = Ref{Any}()
+    r[] = 0
+    for i in 1:n
+        isodd(i) && (r[] = i)
+        parse_in_try("a")
+    end
+    return r[]
+end
+@test !any(isnew, code_typed1(last_odd_with_try, (Int,)).code)
+@test last_odd_with_try(6) == 5
