@@ -637,18 +637,35 @@ int ios_trunc(ios_t *s, size_t size)
         return 0;
     }
     else {
+        int64_t p;
         ios_flush(s);
-        if (s->state == bst_rd) {
-            int64_t p = ios_pos(s);
-            if (size < p + (s->size - s->bpos))
-                s->size -= (p + (s->size - s->bpos) - size);
-        }
+        // Save the logical position first. In the read state the descriptor
+        // sits at the end of the buffer, which may be past the new end.
+        p = (s->state == bst_rd) ? ios_pos(s) : (int64_t)-1;
 #if !defined(_OS_WINDOWS_)
-        if (ftruncate(s->fd, size) == 0)
+        if (ftruncate(s->fd, size) == 0) {
 #else
-        if (_chsize_s(s->fd, size) == 0)
+        if (_chsize_s(s->fd, size) == 0) {
 #endif
+            // Keep buffered bytes that are still in the file. If the new end
+            // is below the current position, drop the buffer and restore the position.
+            // ios_pos can be negative after ungetc at the start of the buffer,
+            // so treat the position as known when the descriptor offset is known.
+            if (s->state == bst_rd && s->fpos != (int64_t)-1) {
+                int64_t bufend = p + (s->size - s->bpos);
+                if ((int64_t)size < bufend) {
+                    if ((int64_t)size < p) {
+                        ios_seek(s, p);
+                    }
+                    else {
+                        // Shorten the buffer, then put the descriptor at its new end.
+                        s->size -= (bufend - (int64_t)size);
+                        s->fpos = (int64_t)lseek(s->fd, (off_t)size, SEEK_SET);
+                    }
+                }
+            }
             return 0;
+        }
     }
     return 1;
 }

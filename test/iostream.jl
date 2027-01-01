@@ -203,3 +203,100 @@ end
         @test_throws ArgumentError write(file, "x")
     end
 end
+
+# Keep the IOStream position when truncate shortens the file. A later read past
+# the new end returns no data, and a later write leaves a zero filled gap.
+@testset "truncate IOStream position (#66359)" begin
+    payload = UInt8.(1:20)
+    nread = 15
+
+    for ntrunc in (5, nread, 18, 24)
+        mktemp() do path, _
+            write(path, payload)
+            open(path, "r+") do io
+                @test read(io, nread) == payload[1:nread]
+                truncate(io, ntrunc)
+                @test position(io) == nread
+                @test filesize(io) == ntrunc
+                @test bytesavailable(io) == max(0, min(ntrunc, length(payload)) - nread)
+                rest = if ntrunc <= nread
+                    UInt8[]
+                elseif ntrunc <= length(payload)
+                    payload[nread+1:ntrunc]
+                else
+                    vcat(payload[nread+1:end], zeros(UInt8, ntrunc - length(payload)))
+                end
+                @test eof(io) == (ntrunc <= nread)
+                @test read(io) == rest
+            end
+        end
+    end
+
+    mktemp() do path, _
+        write(path, payload)
+        io = open(path, "r+")
+        read(io, nread)
+        truncate(io, 5)
+        @test position(io) == nread
+        @test write(io, b"XYZ") == 3
+        close(io)
+        @test read(path) == vcat(payload[1:5], zeros(UInt8, 10), b"XYZ")
+    end
+
+    mktemp() do path, _
+        write(path, payload)
+        io = open(path, "r+")
+        read(io, nread)
+        truncate(io, 18)
+        @test position(io) == nread
+        @test bytesavailable(io) == 3
+        @test write(io, b"XYZ") == 3
+        close(io)
+        @test read(path) == vcat(payload[1:nread], b"XYZ")
+    end
+
+    mktemp() do path, io
+        write(io, payload)
+        truncate(io, 5)
+        @test position(io) == length(payload)
+        @test write(io, b"XYZ") == 3
+        close(io)
+        @test read(path) == vcat(payload[1:5], zeros(UInt8, 15), b"XYZ")
+    end
+
+    bufsz = 32768
+    big = UInt8[mod(i, 256) for i in 0:(bufsz + 39)]
+    mktemp() do path, _
+        write(path, big)
+        open(path, "r+") do io
+            seek(io, bufsz)
+            @test read(io, nread) == big[bufsz+1:bufsz+nread]
+            truncate(io, bufsz + 5)
+            @test position(io) == bufsz + nread
+            @test read(io) == UInt8[]
+            @test write(io, b"XYZ") == 3
+        end
+        @test read(path) == vcat(big[1:bufsz+5], zeros(UInt8, 10), b"XYZ")
+    end
+
+    mktemp() do path, _
+        write(path, big)
+        n = bufsz + nread
+        open(path, "r+") do io
+            @test read(io, n) == big[1:n]
+            truncate(io, 5)
+            @test position(io) == n
+            @test read(io) == UInt8[]
+        end
+    end
+
+    mktemp() do path, _
+        write(path, payload)
+        open(path, "r") do io
+            @test read(io, nread) == payload[1:nread]
+            @test_throws SystemError truncate(io, 5)
+            @test position(io) == nread
+            @test read(io) == payload[nread+1:end]
+        end
+    end
+end
