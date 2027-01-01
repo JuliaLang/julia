@@ -1278,6 +1278,9 @@ end
         # optimizer prove that typeassert and delete it, turning a field mutation into
         # silent type confusion instead of a runtime `TypeError`.
         s00 = Task
+    elseif isa(s00, PartialBox)
+        !setfield && is_box_contents(name) && return s00.contents
+        s00 = Core.Box
     end
     return _getfield_tfunc(widenlattice(𝕃), s00, name, setfield)
 end

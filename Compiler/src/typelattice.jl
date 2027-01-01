@@ -515,6 +515,12 @@ end
         end
         return a === Union{}
     end
+    if isa(b, PartialBox)
+        isa(a, PartialBox) || return a === Union{}
+        return a.site === b.site && a.contents <: b.contents
+    elseif isa(a, PartialBox)
+        a = Core.Box
+    end
     if isa(a, PartialOpaque)
         if isa(b, PartialOpaque)
             (a.parent === b.parent && a.source === b.source) || return false
@@ -593,6 +599,10 @@ end
         return true
     end
     isa(b, PartialStruct) && return false
+    if isa(a, PartialBox)
+        return isa(b, PartialBox) && a.site === b.site && a.contents == b.contents
+    end
+    isa(b, PartialBox) && return false
     if isa(a, PartialOpaque)
         isa(b, PartialOpaque) || return false
         widenconst(a) == widenconst(b) || return false
@@ -671,6 +681,9 @@ end
     elseif isa(v, PartialTask)
         has_free_typevars(t) && return v
         return Task <: t ? v : Bottom
+    elseif isa(v, PartialBox)
+        has_free_typevars(t) && return v
+        return Core.Box <: t ? v : Bottom
     end
     return tmeet(widenlattice(lattice), v, t)
 end
@@ -734,6 +747,7 @@ widenconst(::PartialTypeVar) = TypeVar
 widenconst(t::Core.PartialStruct) = t.typ
 widenconst(t::PartialOpaque) = t.typ
 widenconst(t::PartialTask) = Task
+widenconst(::PartialBox) = Core.Box
 @nospecializeinfer widenconst(@nospecialize t::AnyType) = t
 widenconst(::TypeVar) = error("unhandled TypeVar")
 widenconst(::TypeofVararg) = error("unhandled Vararg")
@@ -754,6 +768,103 @@ function widenconst_split(@nospecialize x)
     isa(x, MustAlias) && return widenconst(x)
     return widenconst(x)
 end
+
+################
+# box tracking #
+################
+
+function collect_box_sites!(sites::Vector{BoxSite}, @nospecialize(t))
+    t = ignorelimited(t)
+    if isa(t, MustAlias) || isa(t, InterMustAlias)
+        t = t.fldtyp
+    end
+    if isa(t, PartialBox)
+        contains_is(sites, t.site) || push!(sites, t.site)
+    elseif isa(t, PartialStruct)
+        for i = 1:length(t.fields)
+            collect_box_sites!(sites, t.fields[i])
+        end
+    end
+    return sites
+end
+
+# called for almost every value, so avoid allocating
+function has_box(@nospecialize(t))
+    isa(t, Type) && return false
+    isa(t, Const) && return false
+    isa(t, PartialBox) && return true
+    if isa(t, PartialStruct)
+        for i = 1:length(t.fields)
+            has_box(t.fields[i]) && return true
+        end
+        return false
+    end
+    isa(t, LimitedAccuracy) && return has_box(t.typ)
+    (isa(t, MustAlias) || isa(t, InterMustAlias)) && return has_box(t.fldtyp)
+    return false
+end
+function has_box(argtypes::Vector{Any})
+    for i = 1:length(argtypes)
+        has_box(argtypes[i]) && return true
+    end
+    return false
+end
+
+box_sites(@nospecialize(t)) = has_box(t) ? collect_box_sites!(BoxSite[], t) : nothing
+
+function box_sites(argtypes::Vector{Any})
+    has_box(argtypes) || return nothing
+    sites = BoxSite[]
+    for i = 1:length(argtypes)
+        collect_box_sites!(sites, argtypes[i])
+    end
+    return sites
+end
+
+# Give up on the boxes for which a reference is lost when a value of type `from` is given the
+# type `to`. Another reference to the same box doesn't make up for it.
+function check_box_flow!(@nospecialize(from), @nospecialize(to))
+    has_box(from) || return nothing
+    from, to = ignorelimited(widenslotwrapper(from)), ignorelimited(widenslotwrapper(to))
+    if isa(from, PartialBox) && isa(to, PartialBox)
+        from.site === to.site && return nothing
+    elseif isa(from, PartialStruct) && isa(to, PartialStruct) && length(from.fields) == length(to.fields)
+        for i = 1:length(from.fields)
+            check_box_flow!(from.fields[i], to.fields[i])
+        end
+        return nothing
+    end
+    return escape_boxes!(box_sites(from))
+end
+
+# how many calls to follow a box into before giving up on it
+const MAX_BOX_CALLS = 200
+
+function raise_box!(site::BoxSite, @nospecialize(t))
+    t <: site.contents && return nothing
+    contents = tmerge(JLTypeLattice(), site.contents, t)
+    # each new type makes inference revisit the allocation, so limit how many there can be
+    site.contents = unionlen(contents) > MAX_TYPEUNION_LENGTH ? Any : contents
+    revisit_box_owner!(site)
+    return nothing
+end
+escape_box!(site::BoxSite) = raise_box!(site, Any)
+escape_boxes!(::Nothing) = nothing
+escape_boxes!(sites::Vector{BoxSite}) = foreach(escape_box!, sites)
+
+function map_boxes(f, @nospecialize(t))
+    if isa(t, PartialBox)
+        return f(t)
+    elseif isa(t, PartialStruct) && has_box(t)
+        fields = Any[ map_boxes(f, t.fields[i]) for i = 1:length(t.fields) ]
+        return PartialStruct(fallback_lattice, t.typ, copy(_getundefs(t)), fields)
+    elseif isa(t, LimitedAccuracy) && has_box(t)
+        return LimitedAccuracy(map_boxes(f, t.typ), t.causes)
+    end
+    return t
+end
+widenbox(@nospecialize(t)) = map_boxes(::PartialBox -> Core.Box, t)
+current_boxes(@nospecialize(t)) = map_boxes(box::PartialBox -> PartialBox(box.site, box.site.contents), t)
 
 ####################
 # state management #

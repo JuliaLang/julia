@@ -106,9 +106,11 @@ mutable struct CallInferenceState
     # some additional fields for untyped objects (just to avoid capturing)
     const func
     const matches::Union{MethodMatches,UnionSplitMethodMatches}
-    function CallInferenceState(@nospecialize(func), matches::Union{MethodMatches,UnionSplitMethodMatches})
+    const boxes::Union{Nothing,Vector{BoxSite}} # tracked boxes in the arguments
+    function CallInferenceState(@nospecialize(func), matches::Union{MethodMatches,UnionSplitMethodMatches},
+                                boxes::Union{Nothing,Vector{BoxSite}})
         return new(#=inferidx=#1, #=rettype=#Bottom, #=exctype=#Bottom, #=all_effects=#EFFECTS_TOTAL,
-            #=conditionals=#nothing, #=slotrefinements=#nothing, func, matches)
+            #=conditionals=#nothing, #=slotrefinements=#nothing, func, matches, boxes)
     end
 end
 
@@ -163,7 +165,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
 
     # final result
     gfresult = Future{CallMeta}()
-    state = CallInferenceState(func, matches)
+    state = CallInferenceState(func, matches, tracked_boxes(argtypes, sv))
 
     # split the for loop off into a function, so that we can pause and restart it at will
     function infercalls(interp, sv)
@@ -201,6 +203,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
                 this_arginfo = ArgInfo(arginfo.fargs, this_argtypes)
                 const_call_result = abstract_call_method_with_const_args(interp,
                     mresult[], state.func, this_arginfo, si, match, sv)
+                const_result = nothing
                 if const_call_result !== nothing
                     this_const_conditional = ignorelimited(const_call_result.rt)
                     this_const_rt = widenwrappedconditional(const_call_result.rt)
@@ -209,7 +212,6 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
                         this_const_rt = narrowed
                         this_const_conditional = ignorelimited(narrowed)
                     end
-                    const_result = nothing
                     # compare the values only: `narrow_mustalias` above has put the alias of
                     # `this_rt` on `this_const_rt` where applicable
                     if this_const_rt ⊑ₚ widenwrappedmustalias(this_rt)
@@ -253,7 +255,14 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
                     this_rt = this_conditional
                 end
 
-                state.rettype = state.rettype ⊔ₚ this_rt
+                old_rettype = state.rettype
+                state.rettype = old_rettype ⊔ₚ this_rt
+                boxes = state.boxes
+                if boxes !== nothing
+                    check_call_boxes!(boxes, const_result, this_argtypes)
+                    check_box_flow!(old_rettype, state.rettype)
+                    const_call_result === nothing || check_box_flow!(const_call_result.rt, state.rettype)
+                end
                 state.exctype = state.exctype ⊔ₚ this_exct
                 if has_conditional(𝕃ₚ, sv) && this_conditional !== Bottom && is_lattice_bool(𝕃ₚ, state.rettype) && arginfo.fargs !== nothing
                     local conditionals = state.conditionals
@@ -366,7 +375,10 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
             infercalls2(interp, sv) || push!(sv.tasks, infercalls2)
         end
 
-        gfresult[] = CallMeta(state.rettype, state.exctype, state.all_effects, retinfo, state.slotrefinements)
+        # a `MethodError` holds the arguments
+        boxes_followed = state.boxes !== nothing && seenall && fully_covering(state.matches) && !any_ambig(state.matches)
+        gfresult[] = CallMeta(state.rettype, state.exctype, state.all_effects, retinfo,
+            state.slotrefinements, boxes_followed)
         return true
     end # function infercalls
     # start making progress on the first call
@@ -943,6 +955,10 @@ end
 function abstract_call_method_with_const_args(interp::AbstractInterpreter,
     result::MethodCallResult, @nospecialize(f), arginfo::ArgInfo, si::StmtInfo,
     match::MethodMatch, sv::AbsIntState, invokecall::Union{Nothing,InvokeCall}=nothing)
+    boxes = tracked_boxes(arginfo.argtypes, sv)
+    if boxes !== nothing && any(site::BoxSite -> site.contents !== Any, boxes)
+        return const_prop_boxes(interp, result, arginfo, match, boxes, sv::InferenceState)
+    end
     if bail_out_const_call(interp, result, si, match, sv)
         return nothing
     end
@@ -1003,6 +1019,38 @@ function abstract_call_method_with_const_args(interp::AbstractInterpreter,
     else
         return new_result
     end
+end
+
+# only constant propagation can see what a callee does to a box, so ignore the usual heuristics
+function const_prop_boxes(interp::AbstractInterpreter, result::MethodCallResult,
+                          arginfo::ArgInfo, match::MethodMatch, boxes::Vector{BoxSite},
+                          sv::InferenceState)
+    InferenceParams(interp).ipo_constant_propagation || return nothing
+    is_no_constprop(match.method) && return nothing
+    result.rt isa LimitedAccuracy && return nothing
+    # the signature may grow at each level of the recursion
+    result.edgelimited && is_constprop_method_recursed(match.method, sv) && return nothing
+    mi = specialize_method(match)
+    is_constprop_edge_recursed(mi, sv) && return nothing
+    for site in boxes
+        site.contents === Any && continue
+        site.ncalls[] += 1
+        site.ncalls[] > MAX_BOX_CALLS && return nothing
+    end
+    # use the latest contents, so that the revisit after a store finds this result in the cache
+    argtypes = Any[ current_boxes(t) for t in arginfo.argtypes ]
+    return const_prop_call(interp, mi, result, ArgInfo(arginfo.fargs, argtypes), sv)
+end
+
+# give up on the boxes that inference couldn't follow into the callee
+function check_call_boxes!(boxes::Vector{BoxSite}, @nospecialize(const_result), argtypes::Vector{Any})
+    const_result isa LocalInferenceResult || return escape_boxes!(boxes)
+    callee_argtypes = const_result.result.argtypes
+    length(callee_argtypes) == length(argtypes) || return escape_boxes!(boxes)
+    for i = 1:length(argtypes)
+        check_box_flow!(argtypes[i], callee_argtypes[i])
+    end
+    return nothing
 end
 
 function bail_out_const_call(interp::AbstractInterpreter, result::MethodCallResult,
@@ -2027,6 +2075,7 @@ function abstract_apply(interp::AbstractInterpreter, argtypes::Vector{Any}, si::
     (itft.contents === Bottom || aft === Bottom) && return Future(CallMeta(Bottom, Any, EFFECTS_THROWS, NoCallInfo()))
     aargtypes = argtype_tail(argtypes, 4)
     aftw = widenconst(aft)
+    boxes_followed = SafeBox{Bool}(tracked_boxes(argtypes, sv) !== nothing && can_follow_splat(argtypes))
     if !isa(aft, Const) && !isa(aft, PartialOpaque) && (!isType(aftw) || has_free_typevars(aftw))
         if !isconcretetype(aftw) || (aftw <: Builtin)
             add_remark!(interp, sv, "Core._apply_iterate called on a function of a non-concrete type")
@@ -2048,6 +2097,7 @@ function abstract_apply(interp::AbstractInterpreter, argtypes::Vector{Any}, si::
         # so be sure to manually hoist any values that must be preserved and do
         # not rely on program order.
         # This is a little more complex than the closure continuations often used elsewhere, but avoids needing to manage all of that indentation
+        boxes = tracked_boxes(argtypes, sv)
         if state.nextstate === 0x1
             state.nextstate = 0xff
             @goto state1
@@ -2156,9 +2206,17 @@ function abstract_apply(interp::AbstractInterpreter, argtypes::Vector{Any}, si::
                 return false
                 @label state3
             end
+            if boxes !== nothing && !state.callfuture[].boxes_followed
+                boxes_followed[] = false
+            end
             let (; info, rt, exct, effects) = state.callfuture[]
                 push!(retinfos, ApplyCallInfo(info, state.infos[state.i]))
-                state.res = tmerge(typeinf_lattice(interp), state.res, rt)
+                old_res = state.res
+                state.res = tmerge(typeinf_lattice(interp), old_res, rt)
+                if boxes !== nothing
+                    check_box_flow!(old_res, state.res)
+                    check_box_flow!(rt, state.res)
+                end
                 state.exctype = tmerge(typeinf_lattice(interp), state.exctype, exct)
                 state.all_effects = merge_effects(state.all_effects, effects)
             end
@@ -2166,7 +2224,8 @@ function abstract_apply(interp::AbstractInterpreter, argtypes::Vector{Any}, si::
         end
         # TODO: Add a special info type to capture all the iteration info.
         # For now, only propagate info if we don't also union-split the iteration
-        applyresult[] = CallMeta(state.res, state.exctype, state.all_effects, retinfo)
+        applyresult[] = CallMeta(state.res, state.exctype, state.all_effects, retinfo,
+            nothing, boxes_followed[])
         return true
     end # function infercalls
     # start making progress on the first call
@@ -3059,6 +3118,8 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
             exct = builtin_exct(𝕃ᵢ, f, argtypes, rt)
         end
         pushfirst!(argtypes, ft)
+        boxes_followed = tracked_boxes(argtypes, sv) !== nothing &&
+            follow_builtin_boxes!(f, argtypes, rt, effects.nothrow)
         refinements = nothing
         if sv isa InferenceState
             if f === typeassert
@@ -3083,10 +3144,17 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
                 end
             end
         end
-        return Future(CallMeta(rt, exct, effects, NoCallInfo(), refinements))
+        return Future(CallMeta(rt, exct, effects, NoCallInfo(), refinements, boxes_followed))
     elseif isa(f, Core.OpaqueClosure)
         # calling an OpaqueClosure about which we have no information returns no information
         return Future(CallMeta(typeof(f).parameters[2], Any, Effects(), NoCallInfo()))
+    elseif f === Core.Box && la <= 2 && !isvarargtype(argtypes[la]) && sv isa InferenceState && !sv.restrict_abstract_call_sites
+        let call = abstract_call_gf_by_type(interp, f, arginfo, si, argtypes_to_type(argtypes), vtypes, sv, max_methods)::Future
+            return Future{CallMeta}(call, interp, sv) do call, interp, sv
+                call.rt === Bottom && return call
+                return CallMeta(track_box!(sv, la == 1 ? Union{} : widenconst(argtypes[2])), call.exct, call.effects, call.info)
+            end
+        end
     elseif f === UnionAll
         let call = abstract_call_gf_by_type(interp, f, ArgInfo(nothing, Any[Const(UnionAll), Any, Any]), si, Tuple{Type{UnionAll}, Any, Any}, vtypes, sv, max_methods)::Future
             return Future{CallMeta}(call, interp, sv) do call, interp, sv
@@ -3460,8 +3528,9 @@ function abstract_eval_call(interp::AbstractInterpreter, e::Expr, sstate::Statem
     end
     arginfo = ArgInfo(ea, argtypes)
     call = abstract_call(interp, arginfo, sstate, sv)::Future
-    return Future{RTEffects}(call, interp, sv) do call, _, _
+    return Future{RTEffects}(call, interp, sv) do call, _, sv
         (; rt, exct, effects, refinements) = call
+        call.boxes_followed || escape_boxes!(tracked_boxes(argtypes, sv))
         return RTEffects(rt, exct, effects, refinements)
     end
 end
@@ -4416,6 +4485,100 @@ struct AbstractEvalBasicStatementResult
     end
 end
 
+is_box_contents(@nospecialize(name)) = isa(name, Const) && (name.val === :contents || name.val === 1)
+
+# returns false if the builtin may use the boxes in its arguments in some other way
+function follow_builtin_boxes!(@nospecialize(f), argtypes::Vector{Any}, @nospecialize(rt), nothrow::Bool)
+    nargs = length(argtypes)
+    isvarargtype(argtypes[nargs]) && return false
+    # an exception may hold the arguments, but not the one for an undefined field
+    nothrow || (f === getfield && nargs == 3) || return false
+    if f === (===) || f === isa || f === typeof || f === isdefined || f === nfields
+        return true # does not access the contents
+    elseif f === getfield && nargs >= 3
+        obj = widenslotwrapper(argtypes[2])
+        name = widenslotwrapper(argtypes[3])
+        isa(name, Const) || return false
+        isa(obj, PartialBox) && return is_box_contents(name)
+        isa(obj, PartialStruct) || return false
+        idx = try_compute_fieldidx(obj.typ, name.val)
+        idx === nothing && return false
+        check_box_flow!(obj.fields[idx], rt)
+        return true
+    elseif f === tuple
+        check_field_boxes!(argtypes, rt)
+        return true
+    elseif f === typeassert || f === Core.ifelse
+        for i = 2:nargs
+            check_box_flow!(argtypes[i], rt)
+        end
+        return true
+    elseif f === setfield! && nargs == 4
+        obj = widenslotwrapper(argtypes[2])
+        val = widenslotwrapper(argtypes[4])
+        isa(obj, PartialBox) && is_box_contents(widenslotwrapper(argtypes[3])) || return false
+        escape_boxes!(box_sites(val))
+        raise_box!(obj.site, widenconst(val))
+        return true
+    end
+    return false
+end
+
+# Whether the splatted arguments, up to the last one with a box, are all tuples of known length.
+# Iterating anything else may run arbitrary code, or widen an element that holds a box.
+function can_follow_splat(argtypes::Vector{Any})
+    has_box(argtypes[2]) && return false
+    for i = 4:something(findlast(has_box, argtypes), 3)
+        t = argtypes[i]
+        isa(t, Const) && isa(t.val, Tuple) && continue
+        isa(t, PartialStruct) && t.typ <: Tuple && !isvarargtype(t.fields[end]) || return false
+    end
+    return true
+end
+
+# for the arguments after the first, which become the fields of a new object
+function check_field_boxes!(argtypes::Vector{Any}, @nospecialize(rt))
+    for i = 2:length(argtypes)
+        known = isa(rt, PartialStruct) && i - 1 <= length(rt.fields)
+        check_box_flow!(argtypes[i], known ? rt.fields[i - 1] : Any)
+    end
+    return nothing
+end
+
+# The type of a closure may not be known, if it depends on the type of another captured variable.
+# Creating it may then throw, but the exception only holds a value that doesn't match its field.
+function box_fields_match(argtypes::Vector{Any}, @nospecialize(rt))
+    isa(rt, PartialStruct) || return false
+    typ = unwrap_unionall(rt.typ)
+    for i = 2:length(argtypes)
+        has_box(argtypes[i]) || continue
+        ft = fieldtype(typ, i - 1)
+        (!has_free_typevars(ft) && widenconst(argtypes[i]) <: ft) || return false
+    end
+    return true
+end
+
+# for statements other than calls
+function check_stmt_boxes!(interp::AbstractInterpreter, stmt::Expr, result::Future{RTEffects},
+                           sstate::StatementState, frame::InferenceState)
+    head = stmt.head
+    if head === :isdefined || head === :throw_undef_if_not || head === :boundscheck ||
+       head === :gc_preserve_begin || head === :gc_preserve_end
+        return nothing
+    end
+    argtypes = Any[ (isa(arg, SSAValue) || isa(arg, SlotNumber) || isa(arg, Argument)) ?
+        abstract_eval_value(interp, arg, sstate, frame) : Any for arg in stmt.args ]
+    nothrow = isready(result) && result[].effects.nothrow # an exception may hold the arguments
+    if head === :new && (nothrow || (isready(result) && box_fields_match(argtypes, result[].rt)))
+        check_field_boxes!(argtypes, result[].rt)
+    elseif nothrow && head === :splatnew
+        check_box_flow!(argtypes[2], result[].rt)
+    else
+        escape_boxes!(box_sites(argtypes))
+    end
+    return nothing
+end
+
 @inline function abstract_eval_basic_statement(
     interp::AbstractInterpreter, @nospecialize(stmt), sstate::StatementState, frame::InferenceState,
     result::Union{Nothing,Future{RTEffects}}=nothing)
@@ -4439,6 +4602,12 @@ end
         rt = abstract_eval_phi(interp, stmt, sstate, frame)
         old_rt = frame.ssavaluetypes[frame.currpc]
         rt = old_rt === NOT_FOUND ? rt : tmerge(typeinf_lattice(interp), old_rt, rt)
+        if frame.tracks_boxes
+            for i = 1:length(stmt.values)
+                isassigned(stmt.values, i) || continue
+                check_box_flow!(abstract_eval_value(interp, stmt.values[i], sstate, frame), rt)
+            end
+        end
     else
         lhs = nothing
         if isexpr(stmt, :(=))
@@ -4458,6 +4627,9 @@ end
                 rt = Nothing
             else
                 result = abstract_eval_statement_expr(interp, stmt, sstate, frame)::Future{RTEffects}
+                if frame.tracks_boxes && hd !== :call
+                    check_stmt_boxes!(interp, stmt, result, sstate, frame)
+                end
                 if !isready(result) || !isempty(frame.tasks)
                     return result
 
@@ -4630,6 +4802,9 @@ end
     elseif isa(rt, PartialTask)
         return rt # already widened, by construction
     end
+    if isa(rt, PartialBox)
+        return rt
+    end
     if isa(rt, PartialOpaque)
         return rt # XXX: this case was missed in #39512
     end
@@ -4694,7 +4869,15 @@ function update_bbstate!(
         pc = first(frame.cfg.blocks[bb].stmts)
         # Minus sign marks this as a "virtual" PC so that it is
         # not confused with a real assignment at this PC.
+        oldtable = frame.tracks_boxes ? copy(bbstate.vartable) : nothing
         changed = stupdate!(𝕃ᵢ, bbstate.vartable, vartable, -pc)
+        if oldtable !== nothing
+            for i = 1:length(vartable)
+                merged = bbstate.vartable[i].typ
+                check_box_flow!(oldtable[i].typ, merged)
+                check_box_flow!(vartable[i].typ, merged)
+            end
+        end
         changed |= intersect_alias_tables!(bbstate.aliases, slot_aliases)
         return changed
     end
@@ -4713,6 +4896,10 @@ function update_bestguess!(interp::AbstractInterpreter, frame::InferenceState,
     bestguess = frame.bestguess
     nargs = narguments(frame, #=include_va=#false)
     slottypes = frame.slottypes
+    given_rt = rt
+    if has_box(rt) # a box must not outlive the frame that allocates it
+        rt = map_boxes(box::PartialBox -> box.site.owner === frame ? Core.Box : box, widenslotwrapper(rt))
+    end
     rt = widenreturn(rt, BestguessInfo(interp, bestguess, nargs, slottypes, currstate))
     # narrow representation of bestguess slightly to prepare for tmerge with rt
     if rt isa InterConditional && bestguess isa Const && bestguess.val isa Bool
@@ -4745,8 +4932,13 @@ function update_bestguess!(interp::AbstractInterpreter, frame::InferenceState,
     if !⊑(𝕃ₚ, rt, bestguess)
         # TODO: if bestguess isa InterConditional && !interesting(bestguess); bestguess = widenconditional(bestguess); end
         frame.bestguess = tmerge(𝕃ₚ, bestguess, rt) # new (wider) return type for frame
+        if frame.tracks_boxes
+            check_box_flow!(given_rt, frame.bestguess)
+            check_box_flow!(bestguess, frame.bestguess)
+        end
         return true
     else
+        frame.tracks_boxes && check_box_flow!(given_rt, bestguess)
         return false
     end
 end
@@ -4754,7 +4946,7 @@ end
 function update_exc_bestguess!(interp::AbstractInterpreter, @nospecialize(exct), frame::InferenceState)
     𝕃ₚ = ipo_lattice(interp)
     handler = gethandler(frame)
-    exct = widenslotwrapper(exct)
+    exct = widenbox(widenslotwrapper(exct))
     if handler === nothing
         if !⊑(𝕃ₚ, exct, frame.exc_bestguess)
             frame.exc_bestguess = tmerge(𝕃ₚ, frame.exc_bestguess, exct)
@@ -4888,6 +5080,7 @@ function typeinf_local(interp::AbstractInterpreter, frame::InferenceState, nextr
                         add_curr_ssaflag!(frame, IR_FLAG_NOTHROW)
                     else
                         set_curr_ssaflag!(frame, IR_FLAG_NULL, IR_FLAG_NOTHROW)
+                        escape_boxes!(tracked_boxes(orig_condt, frame)) # held by the exception
                         update_exc_bestguess!(interp, TypeError, frame)
                         propagate_to_error_handler!(𝕃ᵢ, currstate, slot_aliases, currsaw_latestworld, frame)
                         merge_effects!(interp, frame, EFFECTS_THROWS)
@@ -4974,6 +5167,7 @@ function typeinf_local(interp::AbstractInterpreter, frame::InferenceState, nextr
                     add_curr_ssaflag!(frame, IR_FLAG_NOTHROW)
                     if isdefined(stmt, :scope)
                         scopet = abstract_eval_value(interp, stmt.scope, StatementState(currstate, currsaw_latestworld), frame)
+                        escape_boxes!(tracked_boxes(scopet, frame))
                         handler = gethandler(frame, currpc + 1)::TryCatchFrame
                         @assert handler.scopet !== nothing
                         if !⊑(𝕃ᵢ, scopet, handler.scopet)

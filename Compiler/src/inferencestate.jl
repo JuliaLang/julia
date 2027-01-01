@@ -332,6 +332,10 @@ mutable struct InferenceState{I<:AbstractInterpreter}
     # limited results of callees, reusable for later calls made by this frame
     limited_results::Union{Nothing,IdDict{MethodInstance,LimitedInferenceResult}}
 
+    #= inferring the contents of `Core.Box` =#
+    box_sites::Union{Nothing,IdDict{Int,BoxSite}} # boxes that this frame allocates, by pc
+    tracks_boxes::Bool # whether any value here may refer to a tracked box
+
     # IPO tracking of in-process work, shared with all frames given AbstractInterpreter
     callstack::Vector{Union{InferenceState{I},IRInterpretationState{I}}}
     parentid::Int # index into callstack of the parent frame that originally added this frame (call cycle_parent to extract the current parent of the SCC)
@@ -443,7 +447,8 @@ mutable struct InferenceState{I<:AbstractInterpreter}
         this = new(
             mi, valid_worlds, mod, sptypes, slottypes, src, cfg, spec_info,
             currbb, currpc, ip, handler_info, ssavalue_uses, slot_defs, bb_states, bb_saw_latestworld, ssavaluetypes, ssaflags, edges, stmt_info,
-            tasks, pclimitations, limitations, cycle_backedges, limited_results, callstack,
+            tasks, pclimitations, limitations, cycle_backedges, limited_results,
+            #=box_sites=#nothing, #=tracks_boxes=#has_box(argtypes), callstack,
             parentid, frameid, cycleid,
             result, unreachable, bestguess, exc_bestguess, ipo_effects,
             _time_ns(), 0.0, 0, 0,
@@ -1240,6 +1245,35 @@ function record_ssa_assign!(𝕃ᵢ::AbstractLattice, ssa_id::Int, @nospecialize
     end
     return nothing
 end
+
+# `contents` is the type of the initial value, or `Union{}` if there is none
+function track_box!(frame::InferenceState, @nospecialize(contents))
+    sites = frame.box_sites
+    if sites === nothing
+        sites = frame.box_sites = IdDict{Int,BoxSite}()
+        frame.tracks_boxes = true
+    end
+    site = get(sites, frame.currpc, nothing)
+    if site === nothing
+        outer = box_sites(frame.result.argtypes)
+        ncalls = outer === nothing ? RefValue{Int}(0) : outer[1].ncalls
+        ncalls[] > MAX_BOX_CALLS && return Core.Box
+        site = sites[frame.currpc] = BoxSite(contents, ncalls, frame, frame.currpc)
+    else
+        raise_box!(site, contents)
+    end
+    site.contents === Any && return Core.Box # nothing left to infer
+    return PartialBox(site, site.contents)
+end
+
+function revisit_box_owner!(site::BoxSite)
+    owner = site.owner::InferenceState
+    push!(owner.ip, block_for_inst(owner.cfg, site.pc))
+    return nothing
+end
+
+tracked_boxes(@nospecialize(x), sv::InferenceState) = sv.tracks_boxes ? box_sites(x) : nothing
+tracked_boxes(@nospecialize(x), ::IRInterpretationState) = nothing
 
 function narguments(sv::InferenceState, include_va::Bool=true)
     nargs = Int(sv.src.nargs)

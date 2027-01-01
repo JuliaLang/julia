@@ -833,6 +833,11 @@ function finishinfer!(me::InferenceState, interp::AbstractInterpreter, cycleid::
                       opt_cache::IdDict{MethodInstance, CodeInstance})
     # prepare to run optimization passes on fulltree
     @assert isempty(me.ip)
+    if me.box_sites !== nothing
+        for (_, site) in me.box_sites
+            site.owner = nothing # must not change anymore
+        end
+    end
     # inspect whether our inference had a limited result accuracy,
     # else it may be suitable to cache
     bestguess = me.bestguess = cycle_fix_limited(me.bestguess, me, cycleid)
@@ -1179,7 +1184,7 @@ function type_annotate!(::AbstractInterpreter, sv::InferenceState)
     # widen slot wrappers from `slottypes`
     slottypes = sv.slottypes
     for i = 1:length(slottypes)
-        slottypes[i] = widenslotwrapper(slottypes[i])
+        slottypes[i] = widenbox(widenslotwrapper(slottypes[i]))
     end
 
     # annotate variables load types
@@ -1197,7 +1202,7 @@ function type_annotate!(::AbstractInterpreter, sv::InferenceState)
     for i = 1:nstmt
         expr = stmts[i]
         if reachable === nothing ? was_reached(sv, i) : i in reachable
-            ssavaluetypes[i] = widenslotwrapper(ssavaluetypes[i]) # 3
+            ssavaluetypes[i] = widenbox(widenslotwrapper(ssavaluetypes[i])) # 3
         else # i.e. any runtime execution will never reach this statement
             push!(sv.unreachable, i)
             if is_meta_expr(expr) # keep any lexically scoped expressions
@@ -1220,7 +1225,7 @@ function type_annotate!(::AbstractInterpreter, sv::InferenceState)
             vartable = bbstate.vartable
             for slot in 1:nslots
                 vt = vartable[slot]
-                widened_type = widenslotwrapper(ignorelimited(vt.typ))
+                widened_type = widenbox(widenslotwrapper(ignorelimited(vt.typ)))
                 vartable[slot] = VarState(widened_type, vt.ssadef, vt.undef)
             end
         end
