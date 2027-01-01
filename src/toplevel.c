@@ -523,14 +523,25 @@ static jl_value_t *make_linenumbernode(const char *filename, int lineno) JL_CANS
 JL_DLLEXPORT jl_code_instance_t *jl_new_codeinst_for_uninferred(jl_method_instance_t *mi, jl_code_info_t *src)
 {
     jl_svec_t *edges = jl_emptysvec;
-    if (src->edges && jl_is_svec(src->edges))
+    JL_GC_PUSH1(&edges);
+    if (src->edges && jl_is_svec(src->edges)) {
         edges = (jl_svec_t*)src->edges;
+    }
+    else if (src->edges && jl_is_array(src->edges)) {
+        // an invalidation looks for its callee in this list
+        jl_array_t *list = (jl_array_t*)src->edges;
+        size_t l = jl_array_nrows(list);
+        edges = jl_alloc_svec(l);
+        for (size_t i = 0; i < l; i++)
+            jl_svecset(edges, i, jl_array_ptr_ref(list, i));
+    }
 
     // Do not compress this, we expect it to be shortlived.
     jl_code_instance_t *ci = jl_new_codeinst(mi, (jl_value_t*)jl_uninferred_sym,
         (jl_value_t*)jl_any_type, (jl_value_t*)jl_any_type, jl_nothing,
         (jl_value_t*)src, 0, src->min_world, src->max_world,
         0, NULL, NULL, edges);
+    JL_GC_POP();
     return ci;
 }
 

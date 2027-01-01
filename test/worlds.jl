@@ -927,3 +927,91 @@ const nestedunion_args = Any[Ref{Union{Int,Tuple{Int}}}(1)]
 @test nestedunion_caller(nestedunion_args) === 1
 nestedunion_f(::Ref{K}) where {K<:Union{Int,Tuple{Int}}} = 2
 @test nestedunion_caller(nestedunion_args) === 2
+
+unfinished_callee() = 1
+unfinished_middle() = @noinline unfinished_callee()
+unfinished_caller() = @noinline unfinished_middle()
+@test unfinished_middle() == 1
+let middle = Base.method_instance(unfinished_middle, ()), caller = Base.method_instance(unfinished_caller, ())
+    # Inference stores the backedges of a new `CodeInstance` before its edges. A method can
+    # change on another thread between the two.
+    unfinished = Base.Compiler.engine_reserve(caller, :unfinished)
+    Base.Compiler.add_backedge!(unfinished, nothing, middle)
+    @test !isdefined(unfinished, :edges)
+    @eval unfinished_callee() = 2 # invalidates `middle`, which has the unfinished caller
+    @test middle.cache.max_world < Base.get_world_counter()
+    Base.Compiler.engine_reject(Base.Compiler.NativeInterpreter(), unfinished)
+    @test @invokelatest(unfinished_caller()) == 2
+end
+
+unfinished_ambiguous(x::Int, y) = 1
+unfinished_ambiguous_caller() = unfinished_ambiguous(1, 1)
+@test unfinished_ambiguous_caller() == 1
+let callee = Base.method_instance(unfinished_ambiguous, (Int, Int)), caller = Base.method_instance(unfinished_ambiguous_caller, ())
+    # As above, for a new method that only makes a call ambiguous.
+    unfinished = Base.Compiler.engine_reserve(caller, :unfinished)
+    Base.Compiler.add_backedge!(unfinished, nothing, callee)
+    @eval unfinished_ambiguous(x, y::Int) = 2
+    Base.Compiler.engine_reject(Base.Compiler.NativeInterpreter(), unfinished)
+    @test_throws MethodError @invokelatest(unfinished_ambiguous_caller())
+end
+
+module NotInferred
+    using Test
+    Base.Experimental.@compiler_options infer=no
+    callee(x::Any) = 5
+    callee(x::Int) = 2
+    const special = which(callee, Tuple{Int})
+    function generator(world::UInt, source, self, _)
+        match = Base._which(Tuple{typeof(callee),Int}; world)
+        answer = match.method === special ? 2 : 5
+        # Stands in for another thread that deletes the method while the generator runs.
+        answer == 2 && ccall(:jl_method_table_disable, Cvoid, (Any,), special)
+        src = Core.GeneratedFunctionStub(identity, Core.svec(:self, :x), Core.svec())(world, source, answer)
+        src.edges = Core.svec(Base.specialize_method(match))
+        src.min_world = world
+        return src
+    end
+    @eval function generated(x)
+        $(Expr(:meta, :generated_only))
+        $(Expr(:meta, :generated, generator))
+    end
+    # Each call runs in the newest world at its start.
+    @test generated(1) == 2
+    @test generated(1) == callee(1) == 5
+
+    unrelated(x::Int) = 1
+    const unrelated_method = Ref{Union{Method,Nothing}}(which(unrelated, Tuple{Int}))
+    function edgeless_generator(world::UInt, source, self, _)
+        # A change on another thread does not end code that depends on nothing.
+        method = unrelated_method[]
+        unrelated_method[] = nothing
+        method === nothing || ccall(:jl_method_table_disable, Cvoid, (Any,), method)
+        src = Core.GeneratedFunctionStub(identity, Core.svec(:self, :x), Core.svec())(world, source, :x)
+        src.edges = nothing
+        src.min_world = 1
+        return src
+    end
+    @eval function edgeless(x)
+        $(Expr(:meta, :generated_only))
+        $(Expr(:meta, :generated, edgeless_generator))
+    end
+    @test edgeless(1) == 1
+    @test unrelated_method[] === nothing
+    @test Base.method_instance(edgeless, (Int,)).cache.max_world == typemax(UInt)
+
+    function limited_generator(world::UInt, source, self, _)
+        # Limits its answer to its own world in place of an edge.
+        src = Core.GeneratedFunctionStub(identity, Core.svec(:self, :x), Core.svec())(world, source, world)
+        src.edges = nothing
+        src.min_world = src.max_world = world
+        return src
+    end
+    @eval function limited(x)
+        $(Expr(:meta, :generated_only))
+        $(Expr(:meta, :generated, limited_generator))
+    end
+    @test limited(1) == Base.get_world_counter()
+    @eval limited_unrelated() = 1
+    @test limited(1) == Base.get_world_counter()
+end

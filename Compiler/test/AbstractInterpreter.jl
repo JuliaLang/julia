@@ -945,3 +945,230 @@ let interp = NoInferInterp()
     @test ci.max_world == typemax(UInt)
     @test get(Compiler.code_cache(interp), mi, nothing) === ci
 end
+
+# A generator can run inference. Code inferred there must end with the worlds in which it was
+# inferred if a method changes meanwhile, and stay valid if none does.
+@newinterp InGeneratorInterp
+in_generator_callee(x::Any) = x
+in_generator_callee(x::Int) = x + 1
+in_generator_caller(x::Int) = in_generator_callee(x)
+const in_generator_method = which(in_generator_callee, Tuple{Int})
+const in_generator_edit = Ref(false)
+function Compiler.optimize(interp::InGeneratorInterp, opt::Compiler.OptimizationState, caller::Compiler.InferenceResult)
+    # Stands in for another thread that deletes a method while this one infers.
+    if in_generator_edit[] && caller.linfo.def.name === :in_generator_caller
+        in_generator_edit[] = false
+        ccall(:jl_method_table_disable, Cvoid, (Any,), in_generator_method)
+    end
+    return @invoke Compiler.optimize(interp::Compiler.AbstractInterpreter, opt, caller)
+end
+function in_generator_generator(world::UInt, source, self, _)
+    match = Base._which(Tuple{typeof(in_generator_caller),Int}; world)
+    mi = Base.specialize_method(match)
+    ci = Compiler.typeinf_ext(InGeneratorInterp(; world), mi, Compiler.SOURCE_MODE_NOT_REQUIRED)
+    @assert Base.get_world_counter() == typemax(UInt) # the generator itself does not learn the newest world
+    @assert world <= Compiler.get_world_counter() < typemax(UInt)
+    @assert Compiler.get_inference_world(Compiler.NativeInterpreter()) == typemax(UInt) # so its lookups throw
+    body = Core.GeneratedFunctionStub(identity, Core.svec(:self, :edited), Core.svec())
+    return body(world, source, ci)
+end
+@eval function infer_in_generator(edited::Val)
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, in_generator_generator))
+end
+let ci = infer_in_generator(Val(false))
+    @test ci.max_world == typemax(UInt)
+    @test ci.min_world <= Base.get_world_counter()
+    # Ending the code of the first call lets the second one infer it again.
+    ccall(:jl_invalidate_code_instance, Cvoid, (Any, UInt), ci, Base.get_world_counter())
+end
+@eval in_generator_unrelated() = 1 # the code above ended in the world before this one
+let world = Base.get_world_counter()
+    in_generator_edit[] = true
+    ci = @invokelatest infer_in_generator(Val(true))
+    @test !in_generator_edit[]
+    @test Base.get_world_counter() > world
+    @test ci.max_world == world
+end
+
+"""
+The one method that a call with `sig` finds in `world`, for the generators below. Such a
+generator bakes in what it looked up in its world, and names the lookup in its edges. Every
+lookup answers 2, and 5 once the function in `lookup` has lost its method for `Int`.
+"""
+lookup_match(world, sig) = only(Base._methods_by_ftype(sig, 1, world))
+lookup_answer(match) = match.method.sig.parameters[2] === Int ? 2 : 5
+function looked_up_method(world, lookup, middle)
+    match = lookup_match(world, Tuple{lookup,Int})
+    return lookup_answer(match), Core.svec(Base.specialize_method(match))
+end
+function looked_up_invoke(world, lookup, middle)
+    match = lookup_match(world, Tuple{lookup,Int})
+    return lookup_answer(match), Core.svec(Tuple{lookup,Int}, Base.specialize_method(match))
+end
+function looked_up_count(world, lookup, middle)
+    matches = Base._methods_by_ftype(Tuple{lookup,Any}, -1, world)
+    return length(matches) == 2 ? 2 : 5, Core.svec(Tuple{lookup,Any}, Core.methodtable)
+end
+function looked_up_inferred(world, lookup, middle)
+    mi = Base.specialize_method(lookup_match(world, Tuple{middle}))
+    return Compiler.typeinf_type(Compiler.NativeInterpreter(world), mi) === Int ? 2 : 5, Any[mi]
+end
+function looked_up_matches(world, lookup, middle)
+    match = lookup_match(world, Tuple{lookup,Int})
+    return lookup_answer(match), Core.svec(Core.PossiblyAmbiguous(), 1, Tuple{lookup,Int}, Base.specialize_method(match))
+end
+function infer_lookup(interp, world, middle)
+    mi = Base.specialize_method(lookup_match(world, Tuple{middle}))
+    code = Compiler.typeinf_ext(interp, mi, Compiler.SOURCE_MODE_NOT_REQUIRED)
+    return code.rettype === Int ? 2 : 5, Any[code]
+end
+looked_up_instance(world, lookup, middle) = infer_lookup(Compiler.NativeInterpreter(world), world, middle)
+@newinterp LookedUpElsewhereInterp true # keeps its code out of the `MethodInstance`
+looked_up_elsewhere(world, lookup, middle) = infer_lookup(LookedUpElsewhereInterp(; world), world, middle)
+function looked_up_middle(world, lookup, middle)
+    return 2, Core.svec(Base.specialize_method(lookup_match(world, Tuple{middle})))
+end
+function looked_up_generator(world::UInt, source, self, look, lookup, middle, during)
+    answer, edges = look.instance(world, lookup, middle)
+    # Stands in for another thread that deletes the method while the generator runs.
+    answer == 2 && during === Val{true} &&
+        ccall(:jl_method_table_disable, Cvoid, (Any,), lookup_match(world, Tuple{lookup,Int}).method)
+    body = Core.GeneratedFunctionStub(identity, Core.svec(:self, :look, :lookup, :middle, :during), Core.svec())
+    src = body(world, source, answer)
+    src.edges = edges
+    src.min_world = world
+    return src
+end
+struct LookedUpCached <: Core.CachedGenerator end
+(::LookedUpCached)(args...) = looked_up_generator(args...)
+for (name, generator) in (:looked_up => looked_up_generator, :looked_up_cached => LookedUpCached())
+    @eval function $name(look, lookup, middle, during)
+        $(Expr(:meta, :generated_only))
+        $(Expr(:meta, :generated, generator))
+    end
+end
+function fresh_lookup()
+    lookup, middle = gensym(:lookup), gensym(:middle)
+    @eval begin
+        $lookup(x::Any) = "5"
+        $lookup(x::Int) = 2
+        $middle() = @noinline $lookup(1)
+    end
+    return @invokelatest(getglobal(@__MODULE__, lookup)), @invokelatest(getglobal(@__MODULE__, middle))
+end
+looked_up_code(baked, args...) = Base.method_instance(baked, typeof(args)).cache
+@testset "$baked, $look" for baked in (looked_up, looked_up_cached), look in (
+        looked_up_method, looked_up_invoke, looked_up_count, looked_up_inferred, looked_up_matches, looked_up_instance, looked_up_elsewhere)
+    # The deletion comes after the first call.
+    let args = (look, fresh_lookup()..., Val(false))
+        @test @invokelatest(baked(args...)) == 2
+        Base.delete_method(which(args[2], (Int,)))
+        @test @invokelatest(baked(args...)) == 5
+    end
+    let args = (look, fresh_lookup()..., Val(true)), before = Base.get_world_counter()
+        @test Base.invoke_in_world(before, baked, args...) == 2
+        @test Base.get_world_counter() > before
+        @test @invokelatest(baked(args...)) == 5
+    end
+    # A task that began before the deletion is the first to run the generator.
+    let args = (look, fresh_lookup()..., Val(false)), before = Base.get_world_counter()
+        Base.delete_method(which(args[2], (Int,)))
+        @test Base.invoke_in_world(before, baked, args...) == 2
+        @test @invokelatest(baked(args...)) == 5
+        # The answer from the newest world stays in use.
+        @test looked_up_code(baked, args...).max_world == typemax(UInt)
+    end
+    # The same without a deletion. The newer worlds share the answer.
+    let args = (look, fresh_lookup()..., Val(false)), before = Base.get_world_counter()
+        @eval looked_up_unrelated() = 1
+        @test Base.invoke_in_world(before, baked, args...) == 2
+        @test looked_up_code(baked, args...).max_world == typemax(UInt)
+        Base.delete_method(which(args[2], (Int,)))
+        @test @invokelatest(baked(args...)) == 5
+    end
+end
+# A generator may limit its answer itself. The answer still ends with what its edges name.
+const limited_worlds = Ref{UInt}(0)
+function limited_generator(world::UInt, source, self, look, lookup, middle, during)
+    src = looked_up_generator(world, source, self, look, lookup, middle, during)
+    src.max_world = limited_worlds[]
+    return src
+end
+@eval function limited(look, lookup, middle, during)
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, limited_generator))
+end
+let args = (looked_up_method, fresh_lookup()..., Val(false)), before = Base.get_world_counter()
+    Base.delete_method(which(args[2], (Int,)))
+    after = limited_worlds[] = Base.get_world_counter()
+    @eval looked_up_unrelated() = 2
+    @test Base.invoke_in_world(before, limited, args...) == 2
+    @test Base.invoke_in_world(after, limited, args...) == 5
+    @test looked_up_code(limited, args...).max_world == after
+end
+# An edge holds as long as the lookup finds its method, also in another method table.
+Base.Experimental.@MethodTable looked_up_table
+looked_up_overlaid(x) = 1
+Base.Experimental.@overlay looked_up_table looked_up_overlaid(x::Int) = 2
+let before = Base.get_world_counter()
+    match = only(Base._methods_by_ftype(Tuple{typeof(looked_up_overlaid),Int}, looked_up_table, 1, before))
+    edges = Core.svec(Base.specialize_method(match))
+    @eval looked_up_unrelated() = 3
+    @test Compiler.last_world_of_edges(edges, before) == Base.get_world_counter() > before
+    newest = Base.get_world_counter()
+    @eval Base.Experimental.@overlay looked_up_table looked_up_overlaid(x::Int) = 3
+    @test Compiler.last_world_of_edges(edges, before) == newest
+end
+# So does an edge to a generated function, whose uninferred code the generator may have used.
+let args = (looked_up_method, fresh_lookup()..., Val(false)), before = Base.get_world_counter()
+    @eval looked_up_unrelated() = 4
+    @test Base.invoke_in_world(before, looked_up_cached, args...) == 2
+    edges = Core.svec(Base.method_instance(looked_up_cached, typeof(args)))
+    newest = Base.get_world_counter()
+    @test Compiler.last_world_of_edges(edges, before) == newest
+    Base.delete_method(which(args[2], (Int,)))
+    @test Compiler.last_world_of_edges(edges, before) == newest
+end
+cached_instance(args) = Base.specialize_method(lookup_match(Base.get_world_counter(), Tuple{typeof(looked_up_cached),map(typeof, args)...}))
+# The uninferred code of a cached generator is open only with its backedges in place.
+@testset "another task has cached the code without backedges, $newer newer worlds" for newer in 0:1
+    args = (looked_up_method, fresh_lookup()..., Val(false))
+    world, mi = Base.get_world_counter(), cached_instance(args)
+    code = ccall(:jl_new_codeinst_for_uninferred, Ref{Core.CodeInstance}, (Any, Any), mi, Compiler.call_get_staged(mi, world, nothing))
+    @atomic code.max_world = world
+    @test code === ccall(:jl_cache_uninferred, Ref{Core.CodeInstance}, (Any, Ptr{Cvoid}, UInt, Any), mi, C_NULL, world, code)
+    newer == 1 && @eval looked_up_unrelated() = 5
+    Compiler.get_staged(mi, world)
+    @test code.max_world == typemax(UInt)
+    newest = Base.get_world_counter()
+    Base.delete_method(which(args[2], (Int,)))
+    @test code.max_world == newest
+end
+@testset "a change has removed the backedge" begin
+    args = (looked_up_middle, fresh_lookup()..., Val(false))
+    _, lookup, middle = args
+    world, mi, cached = Base.get_world_counter(), cached_instance(args), Ref{Core.CodeInstance}()
+    @eval (::$(typeof(lookup)))(x::Int) = 3
+    @test @invokelatest(middle()) == 3 # this code does not hold in `world`
+    Compiler.call_get_staged(mi, world, cached)
+    @test cached[].max_world == world
+    @eval (::$(typeof(lookup)))(x::Int) = 4 # ends the code of `middle` and takes its callers
+    Compiler.get_staged(mi, world)
+    @test cached[].max_world == typemax(UInt)
+    newest = Base.get_world_counter()
+    @eval (::$(typeof(middle)))() = 5
+    @test cached[].max_world == newest
+end
+# The edges of an ordinary generated function are the globals in its body.
+const looked_up_global = 2
+@generated reads_a_global(x) = :(x + looked_up_global)
+@generated reads_a_changed_global(x) = :(x + looked_up_changed)
+const looked_up_changed = 2
+let before = Base.get_world_counter()
+    @eval const looked_up_changed = 5
+    @test Base.invoke_in_world(before, reads_a_global, 1) == 3
+    @test looked_up_code(reads_a_global, 1).max_world == typemax(UInt)
+    @test Base.invoke_in_world(before, reads_a_changed_global, 1) == 3
+    @test @invokelatest(reads_a_changed_global(1)) == 6
+end
