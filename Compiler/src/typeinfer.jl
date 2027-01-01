@@ -1395,15 +1395,17 @@ would usually hit the same limitation, repeating the inference of the whole limi
 for every such call.
 """
 function lookup_limited_result(
-        interp::AbstractInterpreter, caller::AbsIntState, mi::MethodInstance
-    )
+        interp::I, caller::AbsIntState, mi::MethodInstance
+    ) where {I<:AbstractInterpreter}
     caller isa InferenceState || return nothing
     limited_results = caller.limited_results
     limited_results === nothing && return nothing
     limited = get(limited_results, mi, nothing)
     limited === nothing && return nothing
     get_inference_world(interp)::UInt in proof_worlds(limited.proof) || return nothing
-    cache_owner(caller.interp) === cache_owner(interp) || return nothing
+    caller_interp = caller.interp
+    caller_interp isa I || return nothing
+    cache_owner(caller_interp::I) === cache_owner(interp) || return nothing
     # The caller collects the limitation causes of the result, and only frames that finish
     # after the caller can resolve them.
     result = limited.result
@@ -2232,18 +2234,13 @@ end
 
 const QueueItems = Union{CodeInstance,MethodInstance,SimpleVector}
 
-struct CompilationQueue
+struct CompilationQueue{I<:AbstractInterpreter}
     tocompile::Vector{QueueItems}
     inspected::IdSet{QueueItems}
-    interp::Union{AbstractInterpreter,Nothing}
+    interp::I
 
-    CompilationQueue(;
-        interp::Union{AbstractInterpreter,Nothing}
-    ) = new(QueueItems[], IdSet{QueueItems}(), interp)
-
-    CompilationQueue(queue::CompilationQueue;
-        interp::Union{AbstractInterpreter,Nothing}
-    ) = new(empty!(queue.tocompile), empty!(queue.inspected), interp)
+    CompilationQueue(; interp::I) where {I<:AbstractInterpreter} =
+        new{I}(QueueItems[], IdSet{QueueItems}(), interp)
 end
 
 Base.push!(queue::CompilationQueue, item) = push!(queue.tocompile, item)
@@ -2775,9 +2772,8 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim::
     )
 
     codeinfos = []
-    workqueue = CompilationQueue(; interp = nothing)
     for this_world in reverse!(sort!(worlds))
-        workqueue = CompilationQueue(workqueue;
+        workqueue = CompilationQueue(;
             interp = NativeInterpreter(this_world; inf_params, codegen)
         )
 
